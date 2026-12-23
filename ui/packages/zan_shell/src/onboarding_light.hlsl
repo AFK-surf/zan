@@ -40,14 +40,19 @@ VOut vs_main(uint id : SV_VertexID, uint i : SV_InstanceID) {
   int k = (int)ceil((now - 5.0) * rate) + (int)i;
   float birth = (float)k / rate, age = now - birth;
   if (age <= 0.0 || age >= 5.0) return o;
+  float seen = ca(ht, 0.3, 1.2);
+  if (on > 0.0) seen = (seen + (1.0 - seen) * ca(st, 0.0, 1.0)) * (1.0 - ca(st, 1.595, 1.0));
+  float soft = lerp(5.0, 0.25, ca(ht, 0.055, 0.5)) + 1.75 * ca(st, 0.11, 0.616) * on;
+  float base_gain = seen * u_motes.y * u_time.w / (1.0 + soft * 0.6);
+  if (base_gain < 0.003) return o;
   uint seed = (uint)k * 1013904223u;
   float2 p = float2(576.41, 1803.44) +
              (float2(chance(seed), chance(seed + 1u)) - 0.5) * float2(1275.12, 757.68);
   float2 v = float2(0.0, 0.0);
   float t = birth;
   [loop]
-  for (int n = 0; n < 152 && t < now - 1e-6; n++) {
-    float dt = min(1.0 / 30.0, now - t);
+  for (int n = 0; n < 76 && t < now - 1e-6; n++) {
+    float dt = min(1.0 / 15.0, now - t);
     float stiff = t < 0.0 ? -2.0 : (t < begun ? 2.5 : -50.0);
     float2 to = float2(554.85, 2327.08) - p;
     float pull = stiff * max(1.0 - (length(to) + 1e-4) / 1084.16, 0.0) * 0.16;
@@ -59,10 +64,7 @@ VOut vs_main(uint id : SV_VertexID, uint i : SV_InstanceID) {
   float alpha = life < 0.0486 ? life / 0.0486 : (life > 0.957 ? (1.0 - life) / 0.043 : 1.0);
   alpha *= 1.0 + (chance(seed + 2u) - 0.5) * 0.4;
   float lit = 0.38 + max(1.0 - length(p - float2(533.29, 2348.63)) / 924.0, 0.0);
-  float seen = ca(ht, 0.3, 1.2);
-  if (on > 0.0) seen = (seen + (1.0 - seen) * ca(st, 0.0, 1.0)) * (1.0 - ca(st, 1.595, 1.0));
-  float soft = lerp(5.0, 0.25, ca(ht, 0.055, 0.5)) + 1.75 * ca(st, 0.11, 0.616) * on;
-  alpha *= min(lit, 1.0) * seen * u_motes.y * u_time.w / (1.0 + soft * 0.6);
+  alpha *= min(lit, 1.0) * base_gain;
   if (alpha < 0.004) return o;
   float size = 20.0 * max(0.15 + (chance(seed + 3u) - 0.5) * 0.5, 0.02) * 3.08 *
                (1.0 + soft * 0.35) * u_motes.z;

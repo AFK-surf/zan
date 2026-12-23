@@ -19,8 +19,8 @@ import "ui"
 import "view"
 
 ///| The wave's grid: fine down the screen (the way it travels), coarse across.
-let ob_wave_cols : Int = 24
-let ob_wave_rows : Int = 64
+let ob_wave_cols : Int = 12
+let ob_wave_rows : Int = 32
 
 ///| The one spring every part of the opening moves on (mass 2, damping 50, stiffness 300: its step from 0 to 1), each
 /// part with its own start (`begin`, s) and pace; `t`: seconds into the part's phase.
@@ -105,7 +105,7 @@ pub fn onboarding_wave_play(wid : Int, t : ObTune) -> Option[ui::BackdropWarp] {
   if !ui::backdrop_warp_supported() { return None }
   let total = t.of(OB_SHRINK_AT) + t.of(OB_SHRINK_MS)
   // (as many moments as the host takes, at most)
-  let n = dmath::min(560.0, dmath::max(8.0, total / 1000.0 * 72.0)).to_int()
+  let n = dmath::min(180.0, dmath::max(8.0, total / 1000.0 * 24.0)).to_int()
   let frames : Array[ui::WarpFrame] = []
   for i in 0..<n {
     frames.push(onboarding_opening_frame(total * i.to_double() / (n - 1).to_double(), t))
@@ -187,7 +187,8 @@ fn ob_mix(a : Double, b : Double, u : Double) -> Double {
 ///| `look`, thirty times a second for as long as `v` is there.
 fn ob_watch(v : view::View, look : () -> Unit) -> Unit {
   look()
-  let _ = v.at_moment(v.cause_at() + 33.0, fn() { ob_watch(v, look) })
+  let now = dmath::max(v.cause_at(), ui::clock_now())
+  let _ = v.at_moment(now + 33.0, fn() { ob_watch(v, look) })
 }
 
 ///| Whether the overlay is first run's.
@@ -383,6 +384,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
     // How much of the window's ground is there yet, as it draws in: its veil and the glass behind it come together.
     let ground_in = fn() { ob_smooth(t.of(OB_WHITE_FROM), dmath::max(t.of(OB_WHITE_FROM) + 0.01, t.of(OB_WHITE_BY)), drawn_in.get()) }
     // (the host puts the glass behind the window where it is drawn now: told whenever that moves or changes size)
+    let last_glass : signals::Ref[String] = signals::ref_new("")
     let glass_at = fn() {
       if !signals::untracked(staged) { return }
       let g = signals::untracked(ground_in)
@@ -391,7 +393,10 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
         if a <= 0 { return }
         let (mx, my) = moved.untracked()
         let (_, _, gw, gh) = signals::untracked(card)
-        (store.invoke)("onboardingGlass", "{\"w\":" + gw.round().to_int().to_string() + ",\"h\":" + gh.round().to_int().to_string() + ",\"dx\":" + mx.round().to_int().to_string() + ",\"dy\":" + my.round().to_int().to_string() + ",\"r\":" + (t.of(OB_RADIUS) * signals::untracked(u_in)).round().to_int().to_string() + ",\"a\":" + a.to_string() + ",\"dark\":" + (if signals::untracked(dark) { "true" } else { "false" }) + "}")
+        let payload = "{\"w\":" + gw.round().to_int().to_string() + ",\"h\":" + gh.round().to_int().to_string() + ",\"dx\":" + mx.round().to_int().to_string() + ",\"dy\":" + my.round().to_int().to_string() + ",\"r\":" + (t.of(OB_RADIUS) * signals::untracked(u_in)).round().to_int().to_string() + ",\"a\":" + a.to_string() + ",\"dark\":" + (if signals::untracked(dark) { "true" } else { "false" }) + "}"
+        if payload == last_glass.v { return }
+        last_glass.v = payload
+        (store.invoke)("onboardingGlass", payload)
       } else if win_acrylic {
         if g < 0.85 {
           clear_win_backdrop()
@@ -510,16 +515,19 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
     })
     // The coloured light that rides the ridge, over the whole display and under the scene.
     let light = ob_light(page)
-    let _ = ui::shader_view(page.box(fn(c : view::View) -> Unit {
-      let _ = c.over(true, edges=(Some(0.0), Some(0.0), None, None)).points(false)
-      .width(view::Live::By(fn() { Some(page.window_w()) }))
-      .height(view::Live::By(fn() { Some(page.window_h()) }))
-    }), light.picture())
+    page.show(fn() { clock.get() >= 0.0 }, at_once=true, fn(lc : view::View) -> Unit {
+      let _ = ui::shader_view(lc.box(fn(c : view::View) -> Unit {
+        let _ = c.over(true, edges=(Some(0.0), Some(0.0), None, None)).points(false)
+        .width(view::Live::By(fn() { Some(page.window_w()) }))
+        .height(view::Live::By(fn() { Some(page.window_h()) }))
+      }), light.picture())
+    })
     page.reacts(fn() {
       let (ht, st, on) = phase()
       (ht, st, on, live())
     }, fn(v : (Double, Double, Double, Double)) {
       let (ht, st, on, show) = v
+      if show <= 0.001 { return }
       let gl = t.of(OB_GLOW)
       light.draw(ht, st, show, rainbow=t.of(OB_RAINBOW), fringe=t.of(OB_CHROMA) * t.of(OB_REFRACT) * 0.4,
         ripple=t.of(OB_CHROMA) * t.of(OB_RECOIL) * 0.2, to=t.of(OB_RIDGE_TO), wide=t.of(OB_RIDGE_W), bow=t.of(OB_CURVE),
@@ -551,7 +559,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
         lg::alpha(if dark() { 0x1C1C1EFFL } else { 0xFFFFFFFFL }, ground_in() * wash)
       }))
       // Lifted off the desktop: a deep shadow under it, and a dark hairline about it that the bright rim inside sits against.
-      .shadow(view::Live::By(fn() { (ob_lift.0, ob_lift.1, lg::alpha(ob_lift.2, words_in.get())) }))
+      .shadow(view::Live::By(fn() { let k = words_in.get(); if k <= 0.001 { (0.0, 0.0, 0x00000000L) } else { (ob_lift.0, ob_lift.1, lg::alpha(ob_lift.2, k)) } }))
       .ring(view::Live::By(fn() { (1.0, 0.0, lg::alpha(ob_rim_dark, words_in.get())) }))
       // A press on the window itself drags it about the display (the overlay is the whole display, so the window is
       // moved inside it); the host hears where it was let go.
@@ -589,6 +597,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
         let _ = b.ground(view::Live::By(fn() { lg::alpha(if dark() { 0xFFFFFF0BL } else { 0xFFFFFF47L }, sky()) }))
         .inset_shadows(view::Live::By(fn() {
           let k = sky()
+          if k <= 0.001 { return [] }
           [paint::inset_shadow(color=lg::alpha(0x000000FFL, (if dark() { 0.30 } else { 0.12 }) * k), dy=-16.0, blur=32.0, spread=-16.0),
             paint::inset_shadow(color=lg::alpha(0x000000FFL, (if dark() { 0.16 } else { 0.06 }) * k), dy=-5.0, blur=10.0, spread=-5.0),
             // (and a glint along the foot itself, the lip of the page under it catching the light)
@@ -597,16 +606,19 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
         // (on Welcome; and, fainter, in the import while the cat has the banner)
         let lit = fn() { dmath::max(words_in.get() * (1.0 - ob_smooth(0.0, 0.6, to_icon.get())), 0.5 * ob_smooth(0.3, 1.0, free.get())) }
         // No ground of its own: the window's glass, with a low warm light behind the cat.
-        for haze in [(300.0, 150.0, 0.86, 0xFF8A5CFFL, 0.30), (240.0, 90.0, 1.0, 0xFFB03CFFL, 0.42)] {
-          let (hw, hh, at, ink, strength) = haze
-          let _ = b.box(fn(g : view::View) -> Unit {
-            let _ = g.over(true, edges=(Some(0.0), Some(0.0), None, None)).points(false)
-            .width(hw).height(hh).radius(hh / 2.0)
-            .offset(view::Live::By(fn() { let (_, _, w, _) = card(); ((w - hw) / 2.0, sky_h() * at - hh / 2.0) }))
-            .ground(view::Live::By(fn() { lg::alpha(ink, strength * lit()) }))
-            .blur(36.0)
-          })
-        }
+        b.show(fn() { lit() > 0.001 }, at_once=true, fn(hb : view::View) -> Unit {
+          let _ = hb.over(true).points(false)
+          for haze in [(300.0, 150.0, 0.86, 0xFF8A5CFFL, 0.30), (240.0, 90.0, 1.0, 0xFFB03CFFL, 0.42)] {
+            let (hw, hh, at, ink, strength) = haze
+            let _ = hb.box(fn(g : view::View) -> Unit {
+              let _ = g.over(true, edges=(Some(0.0), Some(0.0), None, None)).points(false)
+              .width(hw).height(hh).radius(hh / 2.0)
+              .offset(view::Live::By(fn() { let (_, _, w, _) = card(); ((w - hw) / 2.0, sky_h() * at - hh / 2.0) }))
+              .ground(view::Live::By(fn() { lg::alpha(ink, strength * lit()) }))
+              .blur(36.0)
+            })
+          }
+        })
       })
       // The import's banner: the browser brought from, the way across, and Zan's tile, which the cat comes to sit in.
       // The room the cat has in the import: Zan's tile, opening out into the whole banner (and a little under it, for
@@ -670,6 +682,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
         // (opened out, a shade rising from its foot: the banner lies a step behind the page under it)
         .inset_shadows(view::Live::By(fn() {
           let k = ob_smooth(0.5, 1.0, free.get()) * there()
+          if k <= 0.001 { return [] }
           [paint::inset_shadow(color=lg::alpha(0x000000FFL, (if dark() { 0.30 } else { 0.12 }) * k), dy=-16.0, blur=32.0, spread=-16.0),
             paint::inset_shadow(color=lg::alpha(0x000000FFL, (if dark() { 0.16 } else { 0.06 }) * k), dy=-5.0, blur=10.0, spread=-5.0),
             // (and a glint along the foot itself, the lip of the page under it catching the light)
@@ -861,6 +874,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
         .radius(view::Live::By(fn() { t.of(OB_RADIUS) * u_in() }))
         .inset_shadows(view::Live::By(fn() {
           let k = words_in.get()
+          if k <= 0.001 { return [] }
           // (dark: glass catches little light: a fine glint along the top, a trace along the foot, no lip of light)
           if dark() {
             return [

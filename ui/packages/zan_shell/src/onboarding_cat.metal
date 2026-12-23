@@ -31,7 +31,7 @@ struct VOut {
   float innerEar;
   float shade;
   float backlight;
-  float clearance;
+  float clip_dist [[clip_distance]];
   int piece [[flat]];
 };
 
@@ -412,11 +412,11 @@ vertex VOut vs_main(uint vertexId [[vertex_id]], uint instanceId [[instance_id]]
   o.innerEar = 0.;
   o.shade = 1.;
   o.backlight = 0.;
-  o.clearance = 0.;
+  o.clip_dist = 0.;
   return o;
 #elif PART == 3
-  o.piece = iid/48;
-  float2 uv = float2(float(vid/2)/48., float(iid/2%24 + vid%2)/24.);
+  o.piece = iid/24;
+  float2 uv = float2(float(vid/2)/24., float(iid/2%12 + vid%2)/12.);
   p = pawSurface(g,u,uv,o.piece,iid%2);
 #elif PART == 4
   int id = iid/2;
@@ -434,6 +434,11 @@ vertex VOut vs_main(uint vertexId [[vertex_id]], uint instanceId [[instance_id]]
   else if (piece >= 6) uv.y = .47+.145*uv.y;
   else uv.y = acos(1.-2.*uv.y)/pi;
   p = pawSurface(g,u,uv,piece,iid%2);
+  if (g.surface.z < -0.35 || p.y + entrance.x + entrance.y + .52 * g.overhang * smoothstep(-.067, -.027, entrance.x) < ledge - 0.12) {
+    o.position = float4(2., 2., 2., 1.);
+    o.clip_dist = -1.;
+    return o;
+  }
   float3 jitter = random3(float(id)+32768.);
   // Dense down and a few fine, longer hairs. Curl the tips in small groups, keeping the roots fixed while the paw
   // rolls.
@@ -452,15 +457,15 @@ vertex VOut vs_main(uint vertexId [[vertex_id]], uint instanceId [[instance_id]]
     growth.xy += .31*(jitter.xy-.5)*t;
     len = .009+.017*seed.z;
   }
-  float2 width = normalize(float2(-growth.y,growth.x))*(piece >= 6 ? .00085 : mix(.0014,.00081,guard));
+  float2 width = normalize(float2(-growth.y,growth.x))*(piece >= 6 ? .00085 : mix(.00172,.00099,guard));
   p += growth*len*t;
   p.xy += (vid%2 == 0 ? width : -width)*(1.-t);
   g.strand = (jitter.z-.5)*.6-.29+t*(.84+.36*guard)+.09*wave;
   g.normal = normalize(g.normal+growth*(.18*guard+.11*(jitter.z-.5)));
 #elif PART == 2
   o.piece = iid%2;
-  float angle = float(vid/2) * pi / 48.;
-  float lat = float(iid/2 + vid%2) * pi/48. - pi*.5;
+  float angle = float(vid/2) * pi / 24.;
+  float lat = float(iid/2 + vid%2) * pi/24. - pi*.5;
   g.local = float3(cos(angle)*cos(lat), sin(angle)*cos(lat), sin(lat));
   float3 radii = float3(.34, .321, .252);
   float3 center = eyeCenter;
@@ -480,7 +485,7 @@ vertex VOut vs_main(uint vertexId [[vertex_id]], uint instanceId [[instance_id]]
   float id = float(root);
   float3 seed = random3(id);
 #if PART == 0
-  uv = float2(float(vid/2)/96. - 1., float(iid + vid%2)/96. - .5) * pi;
+  uv = float2(float(vid/2)/48. - 1., float(iid + vid%2)/48. - .5) * pi;
 #else
   uv = float2((seed.x-.5)*4.4, seed.y*1.87-.4);
   // Extra roots on the stretched surfaces of the ears.
@@ -494,6 +499,13 @@ vertex VOut vs_main(uint vertexId [[vertex_id]], uint instanceId [[instance_id]]
   sculpt(uv, u.ears_sway.xy, g.local, n, ear, g.innerEar);
   g.normal = toWorld(n,pose);
   p = toWorld(g.local,pose);
+#if PART != 0
+  if (g.normal.z < -0.32 || p.y + u.shift_tilt.y + entrance.x < ledge - 0.14) {
+    o.position = float4(2., 2., 2., 1.);
+    o.clip_dist = -1.;
+    return o;
+  }
+#endif
   // As the eye closes, the short facial coat rolls over the globe. Use the same projection and crease as the
   // aperture in the fragment stage.
   float shut = g.local.x < 0. ? lids.x : lids.y;
@@ -565,7 +577,7 @@ vertex VOut vs_main(uint vertexId [[vertex_id]], uint instanceId [[instance_id]]
     float loft = .28+.22*jitter.y-.14*pressure;
     growth += g.normal*max(0.,loft-dot(g.normal,growth));
   }
-  float2 width = normalize(float2(-growth.y, growth.x))*mix(.00153,.00088,min(guard,1.));
+  float2 width = normalize(float2(-growth.y, growth.x))*mix(.00188,.00108,min(guard,1.));
   p += growth*hairLength*t;
   p.xy += (corner%2 == 0 ? width : -width)*(1.-t);
   g.strand = (jitter.z-.5)*.75 - .5 + t*(.98 + guard*.25);
@@ -593,7 +605,7 @@ vertex VOut vs_main(uint vertexId [[vertex_id]], uint instanceId [[instance_id]]
   o.innerEar = g.innerEar;
   o.shade = g.shade;
   o.backlight = g.backlight;
-  o.clearance = clearance;
+  o.clip_dist = clearance;
   return o;
 #endif
 }
@@ -702,7 +714,6 @@ fragment float4 fs_main(VOut f [[stage_in]], constant U &u [[buffer(0)]]) {
   float a = min(.94,cast)*smoothstep(-.067,-.027,entrance.x);
   return float4(float3(.055,.026,.039)*a,a);
 #else
-  if (f.clearance < 0.) discard_fragment();
   float3 n = normalize(f.normal);
 #if PART == 2
   // The lids move over the eye. Its pupil and catchlights keep their shape and disappear behind the upper lid first.

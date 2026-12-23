@@ -2394,7 +2394,7 @@ fn ob_spring(x : Double, k~ : Double = 9.0) -> Double {
 ///| `step` with 0..1 every frame of `ms` from `from`, then `done` (a moment asked for sooner than the next frame runs
 /// with it, so this keeps the display's own rate).
 fn ob_run(v : view::View, from : Double, ms : Double, step : (Double) -> Unit, done : () -> Unit) -> Unit {
-  let now = v.cause_at()
+  let now = dmath::max(v.cause_at(), ui::clock_now())
   let u = dmath::max(0.0, dmath::min(1.0, (now - from) / ms))
   step(u)
   if u >= 1.0 { done() } else { let _ = v.at_moment(now + 4.0, fn() { ob_run(v, from, ms, step, done) }) }

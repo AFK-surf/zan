@@ -58,12 +58,17 @@ vertex VOut vs_main(uint id [[vertex_id]], uint i [[instance_id]], constant U &u
   int k = int(ceil((now-5.)*rate))+int(i);
   float birth = float(k)/rate, age = now-birth;
   if (age <= 0. || age >= 5.) return o;
+  float seen = ca(ht, .3, 1.2);
+  if (on > 0.) seen = (seen+(1.-seen)*ca(st, 0., 1.))*(1.-ca(st, 1.595, 1.));
+  float soft = mix(5., .25, ca(ht, .055, .5))+1.75*ca(st, .11, .616)*on;
+  float base_gain = seen*u.motes.y*u.time.w/(1.+soft*.6);
+  if (base_gain < .003) return o;
   uint seed = uint(k)*1013904223u;
   float2 p = float2(576.41, 1803.44)+(float2(chance(seed), chance(seed+1u))-.5)*float2(1275.12, 757.68);
   float2 v = float2(0.);
   float t = birth;
-  for (int n = 0; n < 152 && t < now-1e-6; n++) {
-    float dt = min(1./30., now-t);
+  for (int n = 0; n < 76 && t < now-1e-6; n++) {
+    float dt = min(1./15., now-t);
     float stiff = t < 0. ? -2. : (t < begun ? 2.5 : -50.);
     float2 to = float2(554.85, 2327.08)-p;
     float pull = stiff*max(1.-(length(to)+1e-4)/1084.16, 0.)*.16;
@@ -75,13 +80,7 @@ vertex VOut vs_main(uint id [[vertex_id]], uint i [[instance_id]], constant U &u
   float alpha = life < .0486 ? life/.0486 : (life > .957 ? (1.-life)/.043 : 1.);
   alpha *= 1.+(chance(seed+2u)-.5)*.4;
   float lit = .38+max(1.-length(p-float2(533.29, 2348.63))/924., 0.);
-  float seen = ca(ht, .3, 1.2);
-  if (on > 0.) seen = (seen+(1.-seen)*ca(st, 0., 1.))*(1.-ca(st, 1.595, 1.));
-  // (they are soft before the hint, sharp through it, a little soft again in the shock: bigger and fainter for it)
-  float soft = mix(5., .25, ca(ht, .055, .5))+1.75*ca(st, .11, .616)*on;
-  // (the page is a phone's, far narrower than the screen it is laid over: spread that wide, as many motes would lie
-  // thin, so more are born, each fainter)
-  alpha *= min(lit, 1.)*seen*u.motes.y*u.time.w/(1.+soft*.6);
+  alpha *= min(lit, 1.)*base_gain;
   if (alpha < .004) return o;
   float size = 20.*max(.15+(chance(seed+3u)-.5)*.5, .02)*3.08*(1.+soft*.35)*u.motes.z;
   p.y += 94.*ca(st, 0., 1.)*on;

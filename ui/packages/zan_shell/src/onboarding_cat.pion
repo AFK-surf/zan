@@ -164,7 +164,7 @@ fn ob_cat_pipeline(part : Int, samples : Int) -> Option[ui::Gpu3dPipeline] {
 ///| The cat `width` points wide in `host` (ONBOARDING_CAT_ASPECT as tall), rising over its ledge once the GPU has it.
 /// `still`: the pose it settles in, drawn once, for reduced motion.
 pub fn onboarding_cat(host : view::View, width : Double, still~ : Bool = false) -> OnboardingCat {
-  let pw = dmath::min(1152.0, (width * 2.0).round()).to_int()
+  let pw = dmath::min(768.0, (width * 2.0).round()).to_int()
   let ph = (pw.to_double() * ONBOARDING_CAT_ASPECT).ceil().to_int()
   let target = ui::ShaderTarget::new(pw, ph)
   target.bind(host)
@@ -173,7 +173,7 @@ pub fn onboarding_cat(host : view::View, width : Double, still~ : Bool = false) 
     host, target, pipes: [], verts: None, uniforms: None, block: Bytes::new(144), samples: 1,
     drawn: signals::signal(false),
     // Part of the coat budget goes to longer, jointed hairs.
-    strands: if pw * 110 < 125000 { pw * 110 } else { 125000 },
+    strands: if pw * 84 < 64000 { pw * 84 } else { 64000 },
     width,
     eyes: ObSpring::new([ob_cat_star_x, ob_cat_star_y]),
     head: ObSpring::new([ob_cat_star_x, ob_cat_star_y]),
@@ -389,10 +389,10 @@ fn OnboardingCat::aim(self : OnboardingCat, x : Double, y : Double, pressed : Bo
 }
 
 fn OnboardingCat::tick(self : OnboardingCat) -> Unit {
-  let now = self.host.cause_at()
+  let now = dmath::max(self.host.cause_at(), ui::clock_now())
   let moving = self.update(now)
   // A blink and an ear flick now and then, the only thing that stirs it when nothing else does.
-  let wait = if moving { 16.0 } else { dmath::max(16.0, self.next_blink - now) }
+  let wait = if moving { 4.0 } else { dmath::max(4.0, self.next_blink - now) }
   if self.still {
     self.ticking = false
     return
@@ -590,9 +590,9 @@ fn OnboardingCat::draw(
   // Opaque shapes first, so hidden fur can fail the depth test early. The forelegs and folded coats hide all nine toe
   // and pad meshes.
   let pieces = if spread > 0.0 || p0.value[3] > 0.0 || p1.value[3] > 0.0 { 11 } else { 2 }
-  let draws = [ob_cat_part(ps[3], verts, uniforms, 288, 2 * pieces * 24)]
-  if left_lid < 1.0 || right_lid < 1.0 { draws.push(ob_cat_part(ps[2], verts, uniforms, 576, 96)) }
-  draws.push(ob_cat_part(ps[0], verts, uniforms, 1152, 96))
+  let draws = [ob_cat_part(ps[3], verts, uniforms, 144, 2 * pieces * 12)]
+  if left_lid < 1.0 || right_lid < 1.0 { draws.push(ob_cat_part(ps[2], verts, uniforms, 288, 48)) }
+  draws.push(ob_cat_part(ps[0], verts, uniforms, 576, 48))
   draws.push(ob_cat_part(ps[1], verts, uniforms, self.strands * 3, 1))
   draws.push(ob_cat_part(ps[5], verts, uniforms, 9, self.strands / 12))
   draws.push(ob_cat_part(ps[4], verts, uniforms, 9, 2 * (self.strands / 7)))

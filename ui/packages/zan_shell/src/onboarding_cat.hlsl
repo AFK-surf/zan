@@ -23,7 +23,7 @@ struct VOut {
   float innerEar : TEXCOORD4;
   float shade : TEXCOORD5;
   float backlight : TEXCOORD6;
-  float clearance : TEXCOORD7;
+  float clearance : SV_ClipDistance0;
   nointerpolation int piece : TEXCOORD8;
 };
 struct S {
@@ -365,8 +365,8 @@ VOut vs_main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) {
   o.clearance = 0.0;
   return o;
 #elif PART == 3
-  o.piece = (int)(iid / 48u);
-  float2 uv = float2((float)(vid / 2u) / 48.0, (float)((iid / 2u) % 24u + vid % 2u) / 24.0);
+  o.piece = (int)(iid / 24u);
+  float2 uv = float2((float)(vid / 2u) / 24.0, (float)((iid / 2u) % 12u + vid % 2u) / 12.0);
   p = pawSurface(g, uv, o.piece, (int)(iid % 2u));
 #elif PART == 4
   uint id = iid / 2u;
@@ -388,6 +388,11 @@ VOut vs_main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) {
   else if (piece >= 6) uv.y = 0.47 + 0.145 * uv.y;
   else uv.y = acos(1.0 - 2.0 * uv.y) / pi;
   p = pawSurface(g, uv, piece, (int)(iid % 2u));
+  if (g.surface.z < -0.35 || p.y + entrance.x + entrance.y + 0.52 * g.overhang * smoothstep(-0.067, -0.027, entrance.x) < ledge - 0.12) {
+    o.position = float4(2.0, 2.0, 2.0, 1.0);
+    o.clearance = -1.0;
+    return o;
+  }
   float3 jitter = random3((float)id + 32768.0);
   float wave = sin(dot(g.local, float3(8.0, 6.0, -5.0)));
   float lock = sin(dot(g.local, float3(18.0, -11.0, -9.0)) + 1.8 * wave);
@@ -404,15 +409,15 @@ VOut vs_main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) {
     growth.xy += 0.31 * (jitter.xy - 0.5) * t;
     len = 0.009 + 0.017 * seed.z;
   }
-  float2 width = normalize(float2(-growth.y, growth.x)) * (piece >= 6 ? 0.00085 : lerp(0.0014, 0.00081, guard));
+  float2 width = normalize(float2(-growth.y, growth.x)) * (piece >= 6 ? 0.00085 : lerp(0.00172, 0.00099, guard));
   p += growth * len * t;
   p.xy += (vid % 2u == 0u ? width : -width) * (1.0 - t);
   g.strand = (jitter.z - 0.5) * 0.6 - 0.29 + t * (0.84 + 0.36 * guard) + 0.09 * wave;
   g.normal = normalize(g.normal + growth * (0.18 * guard + 0.11 * (jitter.z - 0.5)));
 #elif PART == 2
   o.piece = (int)(iid % 2u);
-  float angle = (float)(vid / 2u) * pi / 48.0;
-  float lat = (float)(iid / 2u + vid % 2u) * pi / 48.0 - pi * 0.5;
+  float angle = (float)(vid / 2u) * pi / 24.0;
+  float lat = (float)(iid / 2u + vid % 2u) * pi / 24.0 - pi * 0.5;
   g.local = float3(cos(angle) * cos(lat), sin(angle) * cos(lat), sin(lat));
   float3 radii = float3(0.34, 0.321, 0.252);
   float3 center = eyeCenter;
@@ -431,7 +436,7 @@ VOut vs_main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) {
   float id = (float)root;
   float3 seed = random3(id);
 #if PART == 0
-  uv = float2((float)(vid / 2u) / 96.0 - 1.0, (float)(iid + vid % 2u) / 96.0 - 0.5) * pi;
+  uv = float2((float)(vid / 2u) / 48.0 - 1.0, (float)(iid + vid % 2u) / 48.0 - 0.5) * pi;
 #else
   uv = float2((seed.x - 0.5) * 4.4, seed.y * 1.87 - 0.4);
   if (root % 4u == 0u) {
@@ -444,6 +449,13 @@ VOut vs_main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) {
   sculpt(uv, u_ears_sway.xy, g.local, n, ear, g.innerEar);
   g.normal = toWorld(n, pose);
   p = toWorld(g.local, pose);
+#if PART != 0
+  if (g.normal.z < -0.32 || p.y + u_shift_tilt.y + entrance.x < ledge - 0.14) {
+    o.position = float4(2.0, 2.0, 2.0, 1.0);
+    o.clearance = -1.0;
+    return o;
+  }
+#endif
   float shut = g.local.x < 0.0 ? lids.x : lids.y;
   float lid = 0.0;
   if (shut > 0.0 && g.local.z > 0.0) {
@@ -507,7 +519,7 @@ VOut vs_main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) {
     float loft = 0.28 + 0.22 * jitter.y - 0.14 * pressure;
     growth += g.normal * max(0.0, loft - dot(g.normal, growth));
   }
-  float2 width = normalize(float2(-growth.y, growth.x)) * lerp(0.00153, 0.00088, min(guard, 1.0));
+  float2 width = normalize(float2(-growth.y, growth.x)) * lerp(0.00188, 0.00108, min(guard, 1.0));
   p += growth * hairLength * t;
   p.xy += (corner % 2u == 0u ? width : -width) * (1.0 - t);
   g.strand = (jitter.z - 0.5) * 0.75 - 0.5 + t * (0.98 + guard * 0.25);
@@ -637,7 +649,6 @@ float4 ps_main(VOut f) : SV_Target {
   float a = min(0.94, cast) * smoothstep(-0.067, -0.027, entrance.x);
   return float4(float3(0.055, 0.026, 0.039) * a, a);
 #else
-  if (f.clearance < 0.0) discard;
   float3 n = normalize(f.normal);
 #if PART == 2
   float2 mood = u_mood_lids.xy;
