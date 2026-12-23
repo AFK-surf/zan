@@ -310,26 +310,6 @@ fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal
   })
 }
 
-/// The part of the sidebar's own ground (the Space's colors, its paper and grain) a box laid over the sidebar `top` down
-/// from its top lies over, drawn over the whole of `parent`, so what it covers gives way to the same ground.
-/// (`window_frame`: the sidebar's place in the window, as its ground is drawn.)
-fn zan_sidebar_ground(parent : view::View, root : view::View, model : shell_ui::ShellModel, window_frame : () -> (Double, Double, Double, Double), top : () -> Double) -> Unit {
-  let _ = parent.box(fn(solid : view::View) -> Unit {
-    let _ = solid
-    .over(view::Live::Is(true))
-    .points(view::Live::Is(false))
-    .ground(view::Live::By(fn() {
-      let stops = shell_ui::shell_space_frame_stops(model)
-      (if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }) | 0xFFL
-    }))
-    let paper = fn() { shell_ui::shell_space_uses_sidebar_paper(model) }
-    shell_ui::build_space_theme_ground(solid, model, sidebar_paper=paper, window_frame=Some(fn() {
-      let (fx, fy, fw, fh) = shell_ui::space_theme_full_frame(window_frame(), root.window_w(), root.window_h(), paper())
-      (fx, fy + top(), fw, fh)
-    }))
-  })
-}
-
 /// The downloads' hover preview of the Library button, mounted over `root` (the sidebar's surface): the first of what
 /// it gives back is hung on the button (its `adorn`), the trigger. The preview opens 150ms after the pointer comes onto
 /// the button and closes 240ms after it has left both the button and the rows (`headless::HoverCard`), never while a

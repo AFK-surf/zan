@@ -6126,6 +6126,7 @@ fn build_sidebar_contents(
   favorites_drag~ : () -> Bool = fn() { false },
   space_tip_external~ : Option[SpaceTipExternal] = None,
   covered~ : () -> Bool = fn() { false },
+  cover_gone~ : Option[(view::View) -> Double] = None,
   cover_slot~ : Option[(view::View) -> Unit] = None,
   swipe~ : Option[ShellSpaceSwipe] = None,
   body_veil~ : Option[() -> (Double, Double)] = None,
@@ -6261,6 +6262,11 @@ fn build_sidebar_contents(
     .presses(view::Live::By(fn() { !covered() }))
     .in_use(view::Live::By(fn() { !covered() }))
     .hides(view::Live::By(covered))
+    // (and gone as far as the cover says: it draws no ground over this, so what is under it is the sidebar's own)
+    match cover_gone {
+      Some(gone) => { let _ = body.alpha(view::Live::By(fn() { 1.0 - gone(body) })) }
+      None => ()
+    }
     // (what the host lifts over its foot, the recent downloads: all of it under them gone, cut that far up from the
     // window's foot, and faded out towards the cut over the ramp above it. Nothing is drawn over it for that: what is
     // left there is the sidebar's own ground, whoever draws it, the host's tint over the system's backdrop too)
@@ -8360,12 +8366,27 @@ pub fn build_omnibox_palette(
 ///| (its toggle, Back / Forward / Reload, what the host put in it), its address, its rows, and its foot's Spaces and
 ///| trailing buttons are not shown, take no press, no keyboard focus and are read out by none; only the foot's leading
 ///| button stays, over the cover (the way out of it). `build` makes it in its slot (as wide as the sidebar, from the
-///| sidebar's top inset to its foot), told how far down from the sidebar's top the slot starts and the top row it
-///| lies over: the room over its buttons (down to the traffic lights' middle line, where the window has them) and
-///| the height of the buttons' own row under that.
+///| sidebar's top inset to its foot), told the top row it lies over: the room over its buttons (down to the traffic
+///| lights' middle line, where the window has them) and the height of the buttons' own row under that. It draws no
+///| ground of its own over what it covers: the top row, the address and the rows give way to it instead, as far as
+///| `gone` says as the node asking is drawn (0: all there; 1: gone; the cover's own way in and out), so it stands on
+///| the sidebar's ground, whoever draws that: the frame, or the host's one tint over the system's backdrop in a
+///| translucent window, where a ground drawn here would show as a slab beside the page's.
 pub struct ShellCover {
   pub on : () -> Bool
-  pub build : (view::View, () -> Double, () -> (Double, Double)) -> Unit
+  pub build : (view::View, () -> (Double, Double)) -> Unit
+  pub gone : (view::View) -> Double
+}
+
+///| Whether the ground under what a surface draws is the host's, none of the surface's own: a translucent window's one
+///| tint over the system's backdrop, which the docked sidebar draws nothing over (`build_embedded_sidebar`). Said by the
+///| surface for all it holds; false where none says (a ground of its own).
+let shell_host_ground : ui::Context[Bool] = ui::Context::new(fn() { false }, same=fn(a : Bool, b : Bool) { a == b })
+
+///| Whether `v` lies on the host's ground (`shell_host_ground`), followed. Glass there has nothing of its surface's
+///| under it to frost and comes out a flat grey: what floats over such a ground is drawn as its own ground alone.
+pub fn shell_on_host_ground(v : view::View) -> Bool {
+  shell_host_ground.get(v)
 }
 
 ///| building a page column. Reuses the exact Space-tinted frame ground,
@@ -8468,6 +8489,7 @@ pub fn build_embedded_sidebar(
     let d = (model.dock)()
     (model.window_translucent)() && (d.sidebar_open || rail_active()) && !d.sidebar_docking
   }
+  shell_host_ground.provide_by(root, surface_translucent)
   let _ = root.ground(view::Live::By(fn() {
     if surface_translucent() { 0x00000000L } else { frame_stops()[0] }
   })).fill()
@@ -8570,6 +8592,10 @@ pub fn build_embedded_sidebar(
         .presses(view::Live::By(fn() { !covered() }))
         .in_use(view::Live::By(fn() { !covered() }))
         .hides(view::Live::By(covered))
+        match cover {
+          Some(c) => { let _ = top.alpha(view::Live::By(fn() { 1.0 - (c.gone)(top) })) }
+          None => ()
+        }
 
         // (what the host puts before the sidebar toggle: Zen's `...` app menu button)
         match top_leading_slot {
@@ -8693,6 +8719,7 @@ pub fn build_embedded_sidebar(
           sidebar_paper=sidebar_paper,
           windows_flyout=windows_flyout,
           covered=covered,
+          cover_gone=match cover { Some(c) => Some(c.gone); None => None },
           body_veil=body_veil,
           window_id=window_id,
           // (the cover reaches out over the sidebar's own edges, from its top row down to its foot)
@@ -8700,7 +8727,7 @@ pub fn build_embedded_sidebar(
             Some(c) => Some(fn(outer : view::View) -> Unit {
               let _ = outer.box(fn(slot : view::View) -> Unit {
                 let _ = slot.over_at(view::Live::By(fn() { (Some(SP_0 - SP_8), Some(SP_0 - (toolbar_height() + lights_pad() + SP_4)), Some(SP_0 - eff_trailing_inset()), Some(SP_0 - SP_6)) }))
-                (c.build)(slot, eff_top_inset, fn() { (lights_pad(), toolbar_height()) })
+                (c.build)(slot, fn() { (lights_pad(), toolbar_height()) })
               })
             })
             None => None

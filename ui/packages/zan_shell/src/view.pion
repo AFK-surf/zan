@@ -6,6 +6,7 @@
 import "headless"
 import "icons"
 import "lg"
+import "motion"
 import "proto"
 import "shell_ui"
 import "signals"
@@ -2602,8 +2603,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   })
   let dl_menu = zan_download_menu(root, store, menu_opener)
   let (dl_peek, dl_veil) = zan_dl_peek(dl_body, store, dl_menu)
-  // (the Library laid over the sidebar by its button, the button kept to take the focus back: library_view.pion)
+  // (the Library laid over the sidebar by its button, the button kept to take the focus back: library_view.pion; how
+  // far the sidebar has given way to it, the Library's own way in and out, read by the sidebar it covers)
   let library_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let library_gone = motion::NodeWay::new(0.0)
   let trailing = fn() {
     if store.sidebar_pinned.get() {
       shell_ui::SHELL_DOCKED_TRAILING_INSET
@@ -2746,7 +2749,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }),
     cover=Some(shell_ui::ShellCover::{
       on: fn() { store.library_open.get() },
-      build: fn(slot, top, top_row) { build_zan_library(slot, root, store, spaced, top, top_row, trailing, sidebar_frame, library_opener, dl_menu) },
+      build: fn(slot, top_row) { build_zan_library(slot, root, store, spaced, top_row, trailing, library_gone, library_opener, dl_menu) },
+      gone: fn(v) { library_gone.shown(v) },
     }),
   )
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)

@@ -601,7 +601,8 @@ fn zan_lib_tab_cell(
       // Title
       let _ = b.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
-        let _ = <ui::Text in={tw} size={13.0} weight={if is_live && store.active_tab_id.untracked() == tid_int { 500 } else { 400 }} lines={1}
+        // (the sidebar's own words: a tab's size and weight there, a Split View half's smaller, whichever tab is shown)
+        let _ = <ui::Text in={tw} size={if split_half { shell_ui::TX_BODY } else { shell_ui::TX_ROW }} weight={shell_ui::TX_ROW_WEIGHT} lines={1}
           color_by=>{
             shell_ui::shell_tab_title_ink(col_dark(), col_paper(), is_active(), hovered(), t.unloaded || t.discarded)
           } text={t.title} />.allow_ellipsis(view::Live::Is(true))
@@ -735,7 +736,7 @@ fn zan_lib_folder_row(
       let _ = shell_ui::shell_folder_icon(b, col_accent, col_dark, fn(n) { turn.shown(n) }, marked=fn() { has_active_child })
       let _ = b.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
-        let _ = <ui::Text in={tw} size={13.0} weight={600} lines={1}
+        let _ = <ui::Text in={tw} size={shell_ui::TX_ROW} weight={600} lines={1}
           color_by=>{shell_ui::shell_frame_ink(col_dark())} text={folder.name} />.allow_ellipsis(view::Live::Is(true))
       })
     })
@@ -911,7 +912,7 @@ fn zan_lib_col_body(
         let _ = ic.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().center().points(view::Live::Is(false))
         let _ = shell_ui::shell_icon(ic, shell_ui::ICON_PLUS, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink_secondary(col_dark()) })
       })
-      let _ = <ui::Text in={b} size={13.0} weight={400} lines={1}
+      let _ = <ui::Text in={b} size={shell_ui::TX_ROW} weight={shell_ui::TX_ROW_WEIGHT} lines={1}
         color_by=>{shell_ui::shell_frame_ink_secondary(col_dark())} text={"New Tab"} />
     })
   })
@@ -1024,24 +1025,14 @@ fn zan_lib_space_col(
       let _ = h.rigid()
       if editing {
         let _ = h.padding(view::Live::Is((0.0, 12.0, 0.0, 0.0)))
-        zan_lib_space_editor(h, layer, store, fn() { sid }, fn() { false })
+        // (its icon as the head showed it, on no tile: only its name turns into a field)
+        zan_lib_space_editor(h, layer, store, fn() { sid }, fn() { false }, face=fn(b) { zan_lib_space_mark(b, fn() { se.icon.get() }, ink) })
         return
       }
       // (its icon's square clear of the column's corner: as far in as the corner is round)
       let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(ZAN_LIB_ROW_H + 12.0)))
       .padding(view::Live::Is((12.0, 12.0, 8.0, 0.0))).gap(view::Live::Is(2.0))
-      let mark = fn(face : view::View) -> Unit {
-        let _ = face.center()
-        let none = fn() { let i = sp().icon; i == "" || i.starts_with("icon:") && shell_ui::shell_space_icon_glyph(i) is None }
-        face.pick(none, at_once=true, fn(f : view::View, none : Bool) -> Unit {
-          let _ = f.points(view::Live::Is(false))
-          if none {
-            let _ = shell_ui::shell_icon(f, shell_ui::ICON_LAYERS, size=shell_ui::IC_MD, color_by=ink)
-          } else {
-            shell_ui::shell_space_icon_mark(f, fn() { sp().icon }, size=shell_ui::IC_MD, color_by=ink)
-          }
-        })
-      }
+      let mark = fn(face : view::View) -> Unit { zan_lib_space_mark(face, fn() { sp().icon }, ink) }
       h.pick(fn() { zan_space_can_edit(store, sid) }, at_once=true, fn(ib : view::View, can : Bool) -> Unit {
         let _ = ib.rigid()
         if can {
@@ -1150,10 +1141,13 @@ fn zan_lib_space_col(
   })
 }
 
-/// The inline placeholder column state when creating a Space from the Library's Spaces columns.
+/// The inline placeholder column state when creating a Space from the Library's Spaces columns. `theme`: the one
+/// drawn by lot as the column opened (zan_lib_space_theme_drawn), what the column is drawn in and Save sends; kept
+/// once it closes, so the next opening draws another.
 pub struct LibSpaceCreateState {
   pub open : signals::Signal[Bool]
   pub icon : signals::Signal[String]
+  pub theme : signals::Signal[proto::SpaceTheme]
   pub name : ui::Field
   pub picker : signals::Signal[Int]
   pub menu_at : signals::Signal[(Double, Double, Bool, Double)]
@@ -1161,12 +1155,15 @@ pub struct LibSpaceCreateState {
   pub error : signals::Signal[String]
   pub busy : signals::Signal[Bool]
   epoch : signals::Ref[Int]
+  // (the lot's last number: 0 till the first is drawn, which starts from the time of day)
+  lot : signals::Ref[Int64]
 }
 
 pub fn LibSpaceCreateState::new() -> LibSpaceCreateState {
   LibSpaceCreateState::{
     open: signals::signal(false),
     icon: signals::signal(""),
+    theme: signals::signal(proto::space_theme_unset()),
     name: ui::Field::new(),
     picker: signals::signal(0),
     menu_at: signals::signal((0.0, 0.0, false, 0.0)),
@@ -1174,7 +1171,40 @@ pub fn LibSpaceCreateState::new() -> LibSpaceCreateState {
     error: signals::signal(""),
     busy: signals::signal(false),
     epoch: signals::ref_new(1),
+    lot: signals::ref_new(0L),
   }
+}
+
+/// The lot's next number, 1 and up (Lehmer's minstd: 48271 x mod 2^31 - 1, started from the time of day, so no two
+/// runs draw alike; a test starts it where it says).
+fn LibSpaceCreateState::draws(self : LibSpaceCreateState) -> Int {
+  if self.lot.v <= 0L {
+    self.lot.v = signals::untracked(fn() { ui::wall_ms() }).to_int64() % 2147483646L + 1L
+  }
+  self.lot.v = self.lot.v * 48271L % 2147483647L
+  self.lot.v.to_int()
+}
+
+/// The theme a new Space's column opens in, by `lot` (any number 0 and up: what is left of it picks): one of the theme
+/// editor's swatches not yet shown by a Space here (any of them, once every one is), never the one drawn `last` while
+/// there is another, never Paper (no color of its own to tell a Space by).
+fn zan_lib_space_theme_drawn(store : SidebarStore, lot : Int, last : proto::SpaceTheme) -> proto::SpaceTheme {
+  let shown : Array[Int64] = []
+  for sid in store.space_ids.untracked() {
+    let th = signals::untracked(fn() { zan_space_theme_of(store, sid) })
+    if th.points.length() > 0 { shown.push(th.points[0].rgba | 0xFFL) }
+  }
+  let swatches : Array[proto::SpaceTheme] = []
+  let fresh : Array[proto::SpaceTheme] = []
+  for pr in proto::space_theme_presets() {
+    let th = pr.theme
+    if th.is_unset() || shell_ui::space_theme_is_paper(th) || th.same(last) { continue }
+    swatches.push(th)
+    if !shown.contains(th.points[0].rgba | 0xFFL) { fresh.push(th) }
+  }
+  let pool = if fresh.length() > 0 { fresh } else { swatches }
+  if pool.length() == 0 { return last }
+  pool[lot % pool.length()]
 }
 
 /// Opens the inline placeholder column at the end of the Library's Spaces strip without closing the Library.
@@ -1184,6 +1214,7 @@ pub fn zan_lib_space_create_open(store : SidebarStore) -> Unit {
   zan_space_edit_drop(store, "library")
   lsc.epoch.v += 1
   lsc.icon.set("")
+  lsc.theme.set(zan_lib_space_theme_drawn(store, lsc.draws(), lsc.theme.untracked()))
   lsc.name.set("")
   lsc.picker.set(0)
   lsc.error.set("")
@@ -1204,7 +1235,8 @@ pub fn zan_lib_space_create_close(store : SidebarStore) -> Unit {
   lsc.name.set("")
 }
 
-/// Sends `createSpace` for the inline placeholder column; keeps the Library open.
+/// Sends `createSpace` for the inline placeholder column, with the theme its column is drawn in (a host that knows
+/// none for a new Space leaves it the one its place gives); keeps the Library open.
 pub fn zan_lib_space_create_submit(store : SidebarStore) -> Unit {
   let lsc = store.lib_space_create
   if store.is_off_the_record.untracked() || !lsc.open.untracked() || lsc.busy.untracked() { return }
@@ -1218,7 +1250,8 @@ pub fn zan_lib_space_create_submit(store : SidebarStore) -> Unit {
   lsc.error.set("")
   lsc.picker.set(0)
   let pid = store.active_profile_id.untracked()
-  (store.invoke)("createSpace", json_obj_create_space(trimmed, pid, lsc.icon.untracked(), None))
+  let theme = lsc.theme.untracked()
+  (store.invoke)("createSpace", json_obj_create_space(trimmed, pid, lsc.icon.untracked(), if theme.is_unset() { None } else { Some(theme) }))
 }
 
 /// Handles the host reply to an inline Library `createSpace`: closes the placeholder on ok, keeps it with the error on refusal.
@@ -1251,17 +1284,23 @@ pub fn zan_lib_space_create_escape(store : SidebarStore) -> Bool {
   true
 }
 
-/// The placeholder column appended at the end of the Spaces strip when creating a Space inline in the Library.
+/// The placeholder column appended at the end of the Spaces strip when creating a Space inline in the Library, drawn
+/// as the Space it makes will be: on the ground of the theme this opening drew (a blend's every color), its icon on
+/// no tile as a column's head shows one, Save in the theme's own color.
 fn zan_lib_space_placeholder_col(c : view::View, layer : view::View, store : SidebarStore, model : shell_ui::ShellModel) -> Unit {
   let lsc = store.lib_space_create
-  let preset_theme = fn() { zan_space_preset_at(store.space_ids.get().length()).1 }
+  let theme = fn() {
+    let th = lsc.theme.get()
+    if th.is_unset() { zan_space_preset_at(store.space_ids.get().length()).1 } else { th }
+  }
   let col_dark = fn() {
-    match preset_theme().mode {
+    match theme().mode {
       proto::SpaceThemeMode::Light => false
       proto::SpaceThemeMode::Dark => true
       proto::SpaceThemeMode::Auto => (model.dark)()
     }
   }
+  let col_stops = fn() { shell_ui::shell_space_stops_of(theme(), col_dark()) }
   lg::provide_dark_by(c, fn() { Some(col_dark()) })
   let _ = c
   .width(view::Live::Is(Some(ZAN_LIB_COL_W)))
@@ -1269,11 +1308,18 @@ fn zan_lib_space_placeholder_col(c : view::View, layer : view::View, store : Sid
   .radius(view::Live::Is(12.0))
   .clips(view::Live::Is(true))
   .ground(view::Live::By(fn() {
-    let stops = shell_ui::shell_space_stops_of(preset_theme(), col_dark())
+    let stops = col_stops()
     (if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }) | 0xFFL
   }))
   .edge(view::Live::By(fn() { (0.5, if lg::is_dark_in(c) { 0xFFFFFF1FL } else { 0x0000001FL }) }))
   .says(view::Live::Is(Some(view::said(view::Role::Group, label="New Space Column"))))
+  shell_ui::build_space_theme_ground(
+    c,
+    shell_ui::ShellModel::{ ..model, dark: col_dark },
+    stops_by=col_stops,
+    grain_by=Some(fn() { shell_ui::shell_grain_alpha(theme().grain) }),
+    window_frame=None,
+  )
   // Head: icon button + name field, matching an existing column's head geometry.
   let _ = c.box(fn(h : view::View) -> Unit {
     let _ = h.rigid().row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -1281,7 +1327,7 @@ fn zan_lib_space_placeholder_col(c : view::View, layer : view::View, store : Sid
     .padding(view::Live::Is((12.0, 12.0, 12.0, 0.0))).gap(view::Live::Is(8.0))
     zan_lib_tile_btn(h, fn() { "New Space Icon" }, fn(v) {
       cs_hang(layer, v, lsc.menu_at, fn() { lsc.picker.set(if lsc.picker.get() == 0 { 1 } else { 0 }) }, up_h=CS_PICKER_H, arrow=true)
-    }, face=fn(b) { zan_lib_space_tile(b, preset_theme, fn() { lsc.icon.get() }) })
+    }, face=fn(b) { zan_lib_space_mark(b, fn() { lsc.icon.get() }, fn() { shell_ui::shell_frame_ink(col_dark()) }) })
     let _ = h.box(fn(fw : view::View) -> Unit {
       cs_row_look(fw, strong=true)
       let _ = fw.height(28.0).padding((8.0, 0.0, 8.0, 0.0)).radius(8.0).grow(1.0).basis(Some(0.0)).min_width(Some(0.0))
@@ -1312,24 +1358,30 @@ fn zan_lib_space_placeholder_col(c : view::View, layer : view::View, store : Sid
       let _ = <ui::Text in={b} size={12.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b))} text="Cancel" />
     })
     let disabled = fn() { lsc.name.text().trim() == "" || lsc.busy.get() }
+    // (Save in the theme's own color, the Space's to be; its label white or near-black, whichever reads on it; the
+    // pointer on it takes the color further from its label, never toward it)
+    let fill = fn() -> Int64 { let th = theme(); if th.is_unset() { lg::surface_in(c).accent } else { th.points[0].rgba | 0xFFL } }
+    let label = fn() -> Int64 { shell_ui::sk_ink_on(fill()) }
     let _ = headless::button(ft, fn() { "Save New Space" }, fn(_v) { zan_lib_space_create_submit(store) }, disabled=disabled, fn(b : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_ui::shell_fade(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
       let _ = b.height(view::Live::Is(Some(24.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).radius(view::Live::Is(12.0)).rigid().center()
       .ground(view::Live::By(fn() {
-        let a = shell_ui::shell_mix(lg::surface_in(b).accent, 0x000000FFL, if lg::is_dark_in(b) { 0.22 } else { 0.0 })
-        if disabled() { lg::alpha(a, 0.3) } else { shell_ui::shell_mix(a, 0x000000FFL, 0.1 * hover_t()) }
+        if disabled() { return lg::alpha(fill(), 0.3) }
+        shell_ui::shell_mix(fill(), if label() == 0xFFFFFFFFL { 0x000000FFL } else { 0xFFFFFFFFL }, 0.16 * hover_t())
       }))
       .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
       shell_ui::shell_press(b, fn() { btn.pressed() && !disabled() })
       let _ = <ui::Text in={b} size={12.0} weight={600} lines={1} color_by=>{
-        if disabled() { lg::alpha(0xFFFFFFFFL, if lg::is_dark_in(b) { 0.45 } else { 0.85 }) } else { 0xFFFFFFFFL }
+        if disabled() { lg::alpha(shell_ui::shell_frame_ink(col_dark()), 0.45) } else { label() }
       } text="Save" />
     })
   })
 }
 
-/// The `+` button after the last Space column: Liquid Glass circle, appends an inline placeholder column.
-fn zan_lib_space_add_btn(parent : view::View, store : SidebarStore, menu : LibSpaceMenu) -> Unit {
+/// The `+` button after the last Space column: a flat round plate, the selected tab's (no glass: the Library stands on
+/// the sidebar's ground, the host's in a translucent window, with nothing of this surface's under the button to
+/// frost); appends an inline placeholder column.
+fn zan_lib_space_add_btn(parent : view::View, store : SidebarStore, model : shell_ui::ShellModel, menu : LibSpaceMenu) -> Unit {
   let _ = parent.rigid().center()
   let _ = lg::liquid_icon_button_node(
     parent,
@@ -1342,6 +1394,8 @@ fn zan_lib_space_add_btn(parent : view::View, store : SidebarStore, menu : LibSp
       zan_lib_space_create_open(store)
     },
     side=ZAN_LIB_ADD_W,
+    flat=true,
+    surface_by=fn() { shell_ui::shell_tab_selected(model) },
     ink_by=fn() { shell_ui::shell_frame_ink(lg::is_dark_in(parent)) },
   )
 }
@@ -1391,7 +1445,7 @@ fn zan_lib_tab_drag_overlay(host : view::View, store : SidebarStore, model : she
     })
     let _ = ghost.box(fn(tw : view::View) -> Unit {
       let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
-      let _ = <ui::Text in={tw} size={13.0} weight={500} lines={1}
+      let _ = <ui::Text in={tw} size={shell_ui::TX_ROW} weight={shell_ui::TX_ROW_WEIGHT} lines={1}
         color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(tw))} text_by=>{tab_drag.title.get()} />.allow_ellipsis(view::Live::Is(true))
     })
   })
@@ -1429,7 +1483,7 @@ pub fn build_zan_lib_space_cols(
         zan_lib_space_placeholder_col(ph, layer, store, model)
       })
       strip.show(fn() { !store.is_off_the_record.get() && !store.lib_space_create.open.get() }, at_once=true, fn(add : view::View) -> Unit {
-        zan_lib_space_add_btn(add, store, menu)
+        zan_lib_space_add_btn(add, store, model, menu)
       })
     }, slop=ui::touch_slop(), fill=true)
   })

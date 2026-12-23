@@ -291,6 +291,40 @@ test "Create a Space fits a narrow sidebar: the pickers stay inside it, their sh
   })
 }
 
+test "Create a Space: over the host's ground (a translucent window) its icon picker and its Profile menu are their ground alone, never glass with nothing under it to frost; over the sidebar's own ground they keep their glass" {
+  with_zan_test_globals(fn() {
+    for translucent in [false, true] {
+      for dark in [false, true] {
+        let tag = (if translucent { "translucent" } else { "opaque" }) + (if dark { ", dark" } else { ", light" })
+        let store = csx_store([])
+        store.apply_snapshot(SidebarSnapshot::{ ..parse_snapshot_json(csx_snapshot()), dark_mode: dark, has_dark_mode: true, window_translucent: translucent })
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=280.0, h=720.0, theme=lg::ui_theme)
+        t.draw()
+        debug_assert((lib_slabs(t, 280.0) == 0) == translucent, "\{tag}: the ground under the sidebar is the host's only where the window is translucent (\{lib_slabs(t, 280.0)})")
+        zan_open_create_space(store)
+        t.run_for(300.0)
+        debug_assert(t.drawn_glass().length() == 0, "\{tag}: no glass in the view itself (\{t.drawn_glass().length()})")
+        let want = sidebar_menu_ground_for(dark)
+        for which in ["Space Icon", "Profile: Personal"] {
+          t.click(view::Role::Button, label=which)
+          t.run_for(300.0)
+          let inner = t.get(if which == "Space Icon" { view::Role::Dialog } else { view::Role::Menu }, label=if which == "Space Icon" { "Space Icon" } else { "Profiles" }).rect
+          let glass = t.drawn_glass().length()
+          debug_assert(glass == (if translucent { 0 } else { 1 }), "\{tag}, \{which}: its card is glass only over the sidebar's own ground (\{glass})")
+          if translucent {
+            debug_assert(lib_card_drawn(t, inner) is Some(d) && lib_ground_alone(d, want) && d.edge.0 > 0.0, "\{tag}, \{which}: its card its ground alone, a hairline round it")
+          }
+          t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="create-space-\{which}-\{tag}")
+          lg::assert_no_nested_glass(t, label="create-space-\{which}-\{tag}")
+          t.key(ui::key_escape)
+          t.run_for(300.0)
+        }
+        t.dispose()
+      }
+    }
+  })
+}
+
 test "Create a Space and the Library never lie over the sidebar together" {
   with_zan_test_globals(fn() {
     let store = csx_store([])
