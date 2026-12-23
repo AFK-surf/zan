@@ -2033,9 +2033,11 @@ main_case "$(commit_paths installer/ui/src/main.pion)" schedule-installer
 main_case "$(commit_paths updater/pion/src/launcher.pion)" schedule-updater_win-installer
 main_case "$(commit_paths engine/VERSION)" schedule-patch_cold
 main_case "$(commit_paths ui/deps.env)" schedule-ui-installer-updater_win
-for input in ui/deps.env installer/deps.env updater/pion/pion.toml updater/pion/pion.lock engine/VERSION \
-  engine-manifest.json engine/patches/manifest.json; do
+for input in ui/deps.env installer/deps.env updater/pion/pion.toml updater/pion/pion.lock; do
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "${input}"
+done
+for input in engine/VERSION engine-manifest.json engine/patches/manifest.json; do
+  main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "group-push-patch_cold:${input}"
 done
 for input in ui/packages/shell_ui/pion.lock ui/packages/zan_shell/pion.lock; do
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "group-push-ui:${input}"
