@@ -253,6 +253,10 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     if (auto it = ax_trees_.find(sid); it != ax_trees_.end() && !it->second.empty()) {
       input_views_[sid]->SyncAxTree(it->second);
     }
+    if (auto it = ime_states_.find(sid); it != ime_states_.end()) {
+      const auto& st = it->second;
+      input_views_[sid]->SetImeState(st.active, st.x, st.y, st.w, st.h);
+    }
     return true;
   }
   void SyncViewBounds(views::NativeViewHost* host, int32_t sid) {
@@ -271,6 +275,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   void OnSurfaceDetached(int32_t sid) {
     DetachView(sid);
     ax_trees_.erase(sid);
+    ime_states_.erase(sid);
     if (api_ && api_->detach) api_->detach(sid);
   }
   void SetTopResizePassthroughDip(int32_t sid, int dip) {
@@ -389,7 +394,11 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   }
   static void OnSetIme(void* ctx, int id, int active, double x, double y, double w, double h,
                        const char*, size_t, int, int) {
-    if (auto* v = static_cast<RemoteHostWin*>(ctx)->FindInputView(id)) v->SetImeState(active != 0, x, y, w, h);
+    if (id <= 0) return;
+    auto* self = static_cast<RemoteHostWin*>(ctx);
+    if (self->is_fallen_back()) return;
+    self->ime_states_[id] = {active != 0, x, y, w, h};
+    if (auto* v = self->FindInputView(id)) v->SetImeState(active != 0, x, y, w, h);
   }
   static int OnSetClipboard(void*, const char* utf8, size_t utf8_len) {
     if (utf8_len > 0 && !utf8) return 0;
@@ -533,6 +542,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     trip_notified_ = true;
     if (receipts_) cc::SetZanFrameObserver(nullptr);
     ax_trees_.clear();
+    ime_states_.clear();
     ResetGpu();
     fallback_callbacks_.Notify();
     while (!input_views_.empty()) {
@@ -575,6 +585,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       ApplyDecision(luid_check);
       return;
     }
+    const int64_t now_ms = NowMsInt();
+    int min_retry_delay_ms = 0;
     bool can_tick = false;
     for (auto it = surfaces_.begin(); it != surfaces_.end();) {
       auto& [id, s] = *it;
@@ -591,6 +603,13 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
         if (provider_) provider_->AddObserver(this);
       }
       if (s.scale != s.layer.device_scale_factor() || !mounted) s.dirty = true;
+      const int retry_rem = show ? s.encode_retry.DelayRemainingMs(now_ms) : 0;
+      if (retry_rem > 0) {
+        if (min_retry_delay_ms == 0 || retry_rem < min_retry_delay_ms)
+          min_retry_delay_ms = retry_rem;
+        ++it;
+        continue;
+      }
       if (s.NeedsBind()) {
         Rebind(s, id, show);
         if (!s.layer.parent() && !s.binding.serial) {
@@ -604,7 +623,10 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       can_tick |= show && !s.NeedsBind() && !s.flow.busy();
       ++it;
     }
-    if (!can_tick) return;
+    if (!can_tick) {
+      if (min_retry_delay_ms > 0) Schedule(min_retry_delay_ms);
+      return;
+    }
     if (!channel_) {
       if (!connecting_) {
         connecting_ = true;
@@ -629,6 +651,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       any_busy |= s.flow.busy();
     }
     if (!any_busy) SchedulePendingWake();
+    if (min_retry_delay_ms > 0) Schedule(min_retry_delay_ms);
   }
   void Connected(uint64_t epoch, scoped_refptr<gpu::GpuChannelHost> channel) {
     if (policy_.is_fallen_back() || epoch != policy_.epoch()) return;
@@ -675,6 +698,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       s.parked_serial = 0;
       s.parked_cancel.reset();
       s.pool.Clear();
+      s.encode_retry.Reset();
       s.flow = {};
       s.draw_verify = {};
       s.resizing = s.unbinding = false;
@@ -972,7 +996,13 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
           ApplyDecision(policy_.OnDeviceLost(NowMsInt()));
           return;
         }
-        Schedule(0);
+        const int retry_delay_ms = s.encode_retry.RecordFailure(NowMsInt());
+        if (retry_delay_ms <= 0) {
+          ApplyDecision(policy_.TripPermanentFailure(
+              WinRemoteFallbackReason::kPermanentHostFailure));
+          return;
+        }
+        Schedule(retry_delay_ms);
         return;
       } else if (s.dirty || !s.visible || !s.CanProduceFrame() || !token.verified_flush()) {
         if (!s.parked || !token.verified_flush()) s.dirty = true;
@@ -995,6 +1025,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
                                 buffer_id, key, buffer->image, watched),
             s.frame_target.size());
         policy_.OnPresentSuccess(NowMsInt());
+        s.encode_retry.Reset();
         if (!watched) api_->retire(key, 0);
         s.Shade(frame->shade);
         if (watched && !s.NeedsBind()) s.watch->Begin(key, s.layer, buffer->image, buffer->token, frame->ticket);
@@ -1043,7 +1074,15 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   std::map<int32_t, raw_ptr<ZanRemoteInputViewWin>> input_views_;
   std::map<int32_t, raw_ptr<views::NativeViewHost>> input_hosts_;
   std::map<int32_t, int> top_resize_passthrough_dip_;
+  struct RemoteImeState {
+    bool active = false;
+    double x = 0.0;
+    double y = 0.0;
+    double w = 0.0;
+    double h = 0.0;
+  };
   std::map<int32_t, RemoteAxTree> ax_trees_;
+  std::map<int32_t, RemoteImeState> ime_states_;
   std::vector<Lease> skipped_;
   WinRemoteWinPolicy policy_;
   bool connecting_ = false, receipts_ = false, lazy_boost_css_ = false, omnibox_delta_ = false,

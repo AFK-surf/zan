@@ -110,6 +110,49 @@ struct WinRemoteDecision {
   constexpr bool operator==(const WinRemoteDecision&) const = default;
 };
 
+// Per-surface exponential backoff and circuit-breaker state for
+// `device_preserved=true` GPU encode failures (e.g. deterministic IV_INVALID on
+// one surface while the D3D11 device stays healthy). Prevents 0ms spin-loops
+// even while sibling surfaces animate, and trips fallback after repeated
+// consecutive failures without a successful present.
+struct WinRemoteEncodeRetryState {
+  static constexpr uint32_t kMaxConsecutiveFailures = 8;
+  static constexpr int kInitialDelayMs = 16;
+  static constexpr int kMaxDelayMs = 200;
+
+  uint32_t consecutive_failures = 0;
+  int64_t retry_after_ms = 0;
+
+  // Records a preserved-device encode failure at `now_ms`. Returns a positive
+  // backoff delay (ms) before this surface may retry, or 0 once
+  // `kMaxConsecutiveFailures` is reached (caller must trip fallback).
+  int RecordFailure(int64_t now_ms) {
+    if (consecutive_failures < kMaxConsecutiveFailures)
+      ++consecutive_failures;
+    if (consecutive_failures >= kMaxConsecutiveFailures) {
+      retry_after_ms = 0;
+      return 0;
+    }
+    int delay = kInitialDelayMs;
+    for (uint32_t i = 1; i < consecutive_failures && delay < kMaxDelayMs; ++i)
+      delay = delay * 2 > kMaxDelayMs ? kMaxDelayMs : delay * 2;
+    retry_after_ms = now_ms + delay;
+    return delay;
+  }
+
+  void Reset() {
+    consecutive_failures = 0;
+    retry_after_ms = 0;
+  }
+
+  int DelayRemainingMs(int64_t now_ms) const {
+    if (consecutive_failures == 0 || retry_after_ms <= now_ms)
+      return 0;
+    const int64_t rem = retry_after_ms - now_ms;
+    return rem > kMaxDelayMs ? kMaxDelayMs : static_cast<int>(rem);
+  }
+};
+
 struct WinRemotePolicyConfig {
   // Number of IV_DEVICE_LOST events within `loss_window_ms` that trips the
   // circuit breaker and falls back to ADR-007 (`zan_invar_view_win.cc`).

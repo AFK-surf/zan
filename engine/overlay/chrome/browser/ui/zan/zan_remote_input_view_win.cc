@@ -421,28 +421,38 @@ bool ZanRemoteInputViewWin::DispatchAxAction(
 }
 
 void ZanRemoteInputViewWin::SetImeState(bool active, double x, double y, double w, double h) {
+  remote_ime_ = {active, x, y, w, h};
+  ApplyRemoteImeState(/*notify_input_method=*/true);
+}
+
+void ZanRemoteInputViewWin::ApplyRemoteImeState(bool notify_input_method) {
   gfx::Point origin;
-  if (active && GetWidget())
+  if (remote_ime_.active && GetWidget())
     views::View::ConvertPointToScreen(this, &origin);
   const auto changes = ime_.Update(
-      active, TextureScreenCaret(origin.x(), origin.y(), x, y, w, h),
+      remote_ime_.active,
+      TextureScreenCaret(origin.x(), origin.y(), remote_ime_.x, remote_ime_.y,
+                         remote_ime_.w, remote_ime_.h),
       kInvarImeActionNone);
   if (changes.canceled_composition) {
     ime_.TakeComposition();
     if (api_ && api_->input_text_utf16)
       api_->input_text_utf16(sid_, 1, nullptr, 0, 0, 0);
   }
-  if (!ime_.focused || (!changes.type && !changes.bounds))
+  if (!notify_input_method || !ime_.focused || (!changes.type && !changes.bounds))
     return;
   auto* input = GetInputMethod();
   if (!input || input->GetTextInputClient() != this)
     return;
+  auto weak = weak_factory_.GetWeakPtr();
   if (changes.type) {
     ++input_generation_;
     input->OnTextInputTypeChanged(this);
   }
-  if (changes.bounds)
+  if (weak && changes.bounds && ime_.focused && GetInputMethod() == input &&
+      input->GetTextInputClient() == this) {
     input->OnCaretBoundsChanged(this);
+  }
 }
 
 void ZanRemoteInputViewWin::RequestNativeDrag() {
@@ -554,11 +564,18 @@ void ZanRemoteInputViewWin::OnFocus() {
   views::View::OnFocus();
   if (ime_.focused || !api_ || !api_->input_focus)
     return;
+  auto weak = weak_factory_.GetWeakPtr();
   ime_.focused = true;
   api_->input_focus(sid_, 1);
+  if (!weak || !ime_.focused)
+    return;
   if (auto* input = GetInputMethod())
     input->SetFocusedTextInputClient(this);
-  wake_.Run();
+  if (!weak || !ime_.focused)
+    return;
+  ApplyRemoteImeState(/*notify_input_method=*/true);
+  if (weak)
+    wake_.Run();
 }
 
 void ZanRemoteInputViewWin::OnBlur() {

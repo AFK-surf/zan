@@ -557,6 +557,7 @@ struct SurfaceWin {
   uint64_t parked_serial = 0;
   std::optional<Lease> parked_cancel;
   FakePool pool;
+  WinRemoteEncodeRetryState encode_retry;
   FakeFlow flow;
   DrawVerify draw_verify;
   std::unique_ptr<FakeWatch> watch;
@@ -627,9 +628,9 @@ class RemoteHostWin {
       surfaces_.clear();
     }
   }
-  void Schedule(int) {
+  void Schedule(int delay) {
     ++schedule_calls_;
-    g_events.push_back("schedule");
+    g_events.push_back("schedule:" + std::to_string(delay));
   }
   void SchedulePendingWake(SurfaceWin*) { g_events.push_back("schedule_wake"); }
   void* FindVisibleCompositor(SurfaceWin*) { return nullptr; }
@@ -677,29 +678,31 @@ int main() {
 
   // 1. Ordinary encode failure with non-empty report:
   //    MUST deliver retire(IV_CANCELED) FIRST, then report SECOND (no intervening tick),
-  //    and MUST NOT consume OnDeviceLost budget.
+  //    schedule exponential backoff (16ms, never 0ms spin), and MUST NOT consume OnDeviceLost budget.
   g_events.clear();
   g_reports.clear();
   arm_draw(1, 10);
   host.Done(false, false, std::vector<uint8_t>{0x52, 0x50, 0x54});
-  assert(g_events == (std::vector<std::string>{"retire:10:1", "report:3", "schedule"}));
+  assert(g_events == (std::vector<std::string>{"retire:10:1", "report:3", "schedule:16"}));
   assert(g_reports.size() == 1 && g_reports[0] == (std::vector<uint8_t>{0x52, 0x50, 0x54}));
   assert(host.surfaces_[1].dirty);
   assert(host.device_lost_decisions_ == 0);
   assert(host.policy_.recent_loss_count() == 0);
   assert(host.policy_.epoch() == 1 && !host.policy_.is_fallen_back());
 
-  // 2. Four consecutive ordinary encode failures (non-empty + empty engaged reports)
-  //    NEVER trigger device loss, restart, or fallback.
+  // 2. Four more consecutive ordinary encode failures (non-empty + empty engaged reports)
+  //    back off exponentially (32, 64, 128, 200ms) and NEVER trigger device loss, restart, or fallback.
+  const int expected_backoff[] = {32, 64, 128, 200};
   for (uint64_t s = 11; s <= 14; ++s) {
     g_events.clear();
     arm_draw(1, s);
     std::vector<uint8_t> rep = (s % 2 == 0) ? std::vector<uint8_t>{} : std::vector<uint8_t>{0xAB};
     host.Done(false, false, rep);
+    const std::string sched = "schedule:" + std::to_string(expected_backoff[s - 11]);
     if (rep.empty()) {
-      assert(g_events == (std::vector<std::string>{"retire:" + std::to_string(s) + ":1", "schedule"}));
+      assert(g_events == (std::vector<std::string>{"retire:" + std::to_string(s) + ":1", sched}));
     } else {
-      assert(g_events == (std::vector<std::string>{"retire:" + std::to_string(s) + ":1", "report:1", "schedule"}));
+      assert(g_events == (std::vector<std::string>{"retire:" + std::to_string(s) + ":1", "report:1", sched}));
     }
   }
   assert(host.device_lost_decisions_ == 0 && host.policy_.recent_loss_count() == 0);
@@ -732,6 +735,39 @@ int main() {
   assert(g_events.size() >= 3 && g_events[0] == "report:56" &&
          g_events[1] == "report:72" && g_events[2] == "retire:21:0");
   assert(g_reports.size() == 2 && g_reports[0] == rep_enc && g_reports[1] == rep_ret);
+  // Successful present MUST reset per-surface preserved encode failure counter.
+  assert(host.surfaces_[1].encode_retry.consecutive_failures == 0);
+
+  // 4b. Repeated deterministic preserved-device encode failures (8 consecutive)
+  //     MUST trip permanent fallback instead of spinning indefinitely.
+  {
+    RemoteHostWin spin_host;
+    spin_host.api_ = &api;
+    assert(spin_host.policy_.EvaluateStart(env, {1, 0}).action == WinRemoteAction::kUseRemote);
+    spin_host.surfaces_[1] = SurfaceWin{};
+    const int seq[] = {16, 32, 64, 128, 200, 200, 200};
+    for (int i = 0; i < 7; ++i) {
+      g_events.clear();
+      auto& surf = spin_host.surfaces_[1];
+      surf.dirty = false;
+      surf.pool.buf.in_use = true;
+      surf.flow.active = true;
+      spin_host.replies_.ctx = {{1, 1, static_cast<uint64_t>(50 + i), 1, 0}, Action::kDraw, 1, false};
+      spin_host.Done(false, false, std::vector<uint8_t>{});
+      assert(g_events.back() == "schedule:" + std::to_string(seq[i]));
+      assert(!spin_host.policy_.is_fallen_back());
+    }
+    g_events.clear();
+    auto& surf = spin_host.surfaces_[1];
+    surf.dirty = false;
+    surf.pool.buf.in_use = true;
+    surf.flow.active = true;
+    spin_host.replies_.ctx = {{1, 1, 57, 1, 0}, Action::kDraw, 1, false};
+    spin_host.Done(false, false, std::vector<uint8_t>{});
+    assert(spin_host.policy_.is_fallen_back());
+    assert(spin_host.policy_.fallback_reason() == WinRemoteFallbackReason::kPermanentHostFailure);
+    assert(g_events == (std::vector<std::string>{"retire:57:1", "decision:fallback"}));
+  }
 
   // 5. Device loss (std::nullopt) DOES cancel lease without report and calls OnDeviceLost.
   g_events.clear();
@@ -748,7 +784,7 @@ int main() {
   host.Done(true, false, std::vector<uint8_t>{});
   assert(host.policy_.is_fallen_back());
   assert(host.surfaces_.empty());
-  assert(std::find(g_events.begin(), g_events.end(), "schedule") == g_events.end());
+  assert(std::find(g_events.begin(), g_events.end(), "schedule:0") == g_events.end());
   assert(std::find(g_events.begin(), g_events.end(), "schedule_wake") == g_events.end());
   return 0;
 }
@@ -1678,6 +1714,7 @@ struct FakeRemoteHost {
     struct Watch { void reset() {} } watch;
     struct Vis { void Reset() {} } visibility;
     struct Pool { void Clear() {} } pool;
+    struct EncodeRetry { void Reset() {} } encode_retry;
     int binding = 0;
     int parked_serial = 0;
     std::optional<int> parked_cancel;
@@ -1692,6 +1729,7 @@ struct FakeRemoteHost {
   std::map<int, int> top_resize_passthrough_dip_;
   std::map<int, int> input_views_;
   std::map<int, int> ax_trees_;
+  std::map<int, int> ime_states_;
   std::vector<int> detached_input_views;
   base::RepeatingClosureList fallback_callbacks_;
   void DetachVsync() {}
@@ -1730,6 +1768,7 @@ int main() {
   host.input_views_[1002] = 1;
   host.input_views_[1003] = 1;
   host.ax_trees_[1001] = 1;
+  host.ime_states_[1001] = 1;
 
   // Window A: starts in remote mode (invar_texture_view_ == nullptr, sidebar on remote sid 1001)
   // and currently holds focus.
@@ -1796,6 +1835,7 @@ int main() {
   assert(host.surfaces_.empty());
   assert(host.input_views_.empty());
   assert(host.ax_trees_.empty());
+  assert(host.ime_states_.empty());
   assert(host.detached_input_views.size() == 3);
   assert(cc::g_frame_observer_clears == 1);
 
@@ -2351,6 +2391,165 @@ int main() {
         compile_and_run(
             harness,
             "win_remote_r2_regressions_asan",
+            include_overlay=True,
+            sanitize=True,
+        )
+
+    def test_production_on_set_ime_cache_and_attach_replay(self):
+        attach_start = REMOTE_WIN_CC.index("  bool AttachView(")
+        attach_end = REMOTE_WIN_CC.index("  void SyncViewBounds(", attach_start)
+        attach_src = REMOTE_WIN_CC[attach_start:attach_end]
+
+        detach_start = REMOTE_WIN_CC.index("  void OnSurfaceDetached(")
+        detach_end = REMOTE_WIN_CC.index("  void SetTopResizePassthroughDip(", detach_start)
+        detach_src = REMOTE_WIN_CC[detach_start:detach_end]
+
+        on_ime_start = REMOTE_WIN_CC.index("  static void OnSetIme(")
+        on_ime_end = REMOTE_WIN_CC.index("  static int OnSetClipboard(", on_ime_start)
+        on_ime_src = REMOTE_WIN_CC[on_ime_start:on_ime_end]
+
+        harness = (
+            r"""
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <utility>
+
+namespace base {
+struct RepeatingClosure {};
+template <class Fn, class Obj, class Arg>
+RepeatingClosure BindRepeating(Fn, Obj, Arg) { return {}; }
+template <class T> T* Unretained(T* p) { return p; }
+}  // namespace base
+
+namespace views {
+struct Layer {
+  void SetFillsBoundsOpaquely(bool) {}
+};
+struct NativeViewHost {
+  Layer l;
+  bool has_layer = false;
+  std::unique_ptr<void, void(*)(void*)> owned{nullptr, +[](void*){}};
+  Layer* layer() { return has_layer ? &l : nullptr; }
+  void SetPaintToLayer() { has_layer = true; }
+  int GetLocalBounds() const { return 0; }
+  template <class T>
+  T* AddChildView(std::unique_ptr<T> v) {
+    T* raw = v.get();
+    owned = {v.release(), +[](void* p) { delete static_cast<T*>(p); }};
+    return raw;
+  }
+};
+}  // namespace views
+
+struct ZanRemoteWinApi {
+  void (*detach)(int) = nullptr;
+};
+
+struct RemoteAxTree {
+  bool empty() const { return true; }
+};
+
+struct ZanRemoteInputViewWin {
+  int32_t sid;
+  int ime_calls = 0;
+  bool last_active = false;
+  double last_x = 0, last_y = 0, last_w = 0, last_h = 0;
+  ZanRemoteInputViewWin(int32_t s, const ZanRemoteWinApi*, bool, base::RepeatingClosure) : sid(s) {}
+  void SetTopResizePassthroughDip(int) {}
+  void SetBoundsRect(int) {}
+  void SyncAxTree(const RemoteAxTree&) {}
+  void SetImeState(bool active, double x, double y, double w, double h) {
+    ++ime_calls;
+    last_active = active;
+    last_x = x; last_y = y; last_w = w; last_h = h;
+  }
+};
+
+struct FakeApiPtr {
+  ZanRemoteWinApi* ptr = nullptr;
+  ZanRemoteWinApi* get() const { return ptr; }
+  ZanRemoteWinApi* operator->() const { return ptr; }
+  explicit operator bool() const { return ptr != nullptr; }
+};
+
+static int g_api_detach_calls = 0;
+static void FakeApiDetach(int) { ++g_api_detach_calls; }
+
+class RemoteHostWin {
+ public:
+  struct Policy {
+    bool fallen_back = false;
+    bool is_fallen_back() const { return fallen_back; }
+  } policy_;
+  struct RemoteImeState {
+    bool active = false;
+    double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+  };
+  FakeApiPtr api_;
+  std::map<int32_t, ZanRemoteInputViewWin*> input_views_;
+  std::map<int32_t, views::NativeViewHost*> input_hosts_;
+  std::map<int32_t, int> top_resize_passthrough_dip_;
+  std::map<int32_t, RemoteAxTree> ax_trees_;
+  std::map<int32_t, RemoteImeState> ime_states_;
+
+  bool is_fallen_back() const { return policy_.is_fallen_back(); }
+  void Schedule(int) {}
+  void DetachView(int32_t sid) {
+    input_views_.erase(sid);
+    input_hosts_.erase(sid);
+    top_resize_passthrough_dip_.erase(sid);
+  }
+  ZanRemoteInputViewWin* FindInputView(int32_t sid) const {
+    auto it = input_views_.find(sid);
+    return it != input_views_.end() ? it->second : nullptr;
+  }
+"""
+            + attach_src
+            + detach_src
+            + on_ime_src
+            + r"""
+};
+
+int main() {
+  ZanRemoteWinApi api{FakeApiDetach};
+  RemoteHostWin host;
+  host.api_.ptr = &api;
+
+  // 1. OnSetIme arrives BEFORE AttachView: cached and replayed on mount.
+  RemoteHostWin::OnSetIme(&host, 2, 1, 56.0, 51.5, 2.0, 21.0, "", 0, 0, 0);
+  assert(host.ime_states_.count(2) == 1 && host.ime_states_[2].active);
+  views::NativeViewHost nvh;
+  assert(host.AttachView(&nvh, 2, false));
+  auto* v = host.FindInputView(2);
+  assert(v && v->ime_calls == 1 && v->last_active && v->last_x == 56.0 && v->last_y == 51.5);
+
+  // 2. Re-attaching (DetachView + AttachView) replays cached IME state onto new view.
+  views::NativeViewHost nvh2;
+  assert(host.AttachView(&nvh2, 2, false));
+  auto* v2 = host.FindInputView(2);
+  assert(v2 && v2->ime_calls == 1 && v2->last_active && v2->last_h == 21.0);
+
+  // 3. OnSurfaceDetached clears ime_states_ so a reused sid never sees stale IME state.
+  host.OnSurfaceDetached(2);
+  assert(host.ime_states_.empty() && g_api_detach_calls == 1);
+  views::NativeViewHost nvh3;
+  assert(host.AttachView(&nvh3, 2, false));
+  auto* v3 = host.FindInputView(2);
+  assert(v3 && v3->ime_calls == 0);
+
+  // 4. After fallback, OnSetIme ignores updates.
+  host.policy_.fallen_back = true;
+  RemoteHostWin::OnSetIme(&host, 3, 1, 1, 2, 3, 4, "", 0, 0, 0);
+  assert(host.ime_states_.empty());
+  return 0;
+}
+"""
+        )
+        compile_and_run(
+            harness,
+            "win_remote_on_set_ime_cache_replay",
             include_overlay=True,
             sanitize=True,
         )

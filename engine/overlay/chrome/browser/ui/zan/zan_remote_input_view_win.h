@@ -155,6 +155,14 @@ class ZanRemoteInputViewWin final : public views::View,
                                             bool) override {}
 
  private:
+  struct CachedImeState {
+    bool active = false;
+    double x = 0.0;
+    double y = 0.0;
+    double w = 0.0;
+    double h = 0.0;
+  };
+  void ApplyRemoteImeState(bool notify_input_method);
   void EndInput();
   TextureKey KeyForEvent(const ui::KeyEvent& event) const;
   void SendText(int kind, const std::u16string& text, int start = 0, int length = 0);
@@ -165,6 +173,7 @@ class ZanRemoteInputViewWin final : public views::View,
   const bool forward_shortcuts_;
   base::RepeatingClosure wake_;
   TextureImeState ime_;
+  CachedImeState remote_ime_;
   gfx::Range composition_selection_;
   uint64_t input_generation_ = 0;
   int cursor_kind_ = 0;

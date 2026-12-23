@@ -19,6 +19,7 @@
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #include "chrome/browser/ui/zan/zan_remote_receipt.h"
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
+#include "chrome/browser/ui/zan/zan_remote_win_policy.h"
 #include "components/viz/common/quads/compositor_frame.h"
 #include "components/viz/common/surfaces/local_surface_id.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
@@ -162,6 +163,7 @@ struct SurfaceWin final : public ui::CompositorObserver {
   std::optional<ZanRemoteLease> parked_cancel;
   RemoteFlow<base::ReadOnlySharedMemoryRegion> flow;
   WinRemotePool pool;
+  WinRemoteEncodeRetryState encode_retry;
   std::unique_ptr<RailPresentationWin> watch;
   struct DrawVerify {
     ZanRemoteLease key = {};
