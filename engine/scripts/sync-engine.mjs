@@ -8,6 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+const entryNow = performance.now();
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
 const argv = process.argv.slice(2);
@@ -406,6 +407,7 @@ async function tryIncrementalDeltaSync(stageDir, extractDir) {
 }
 
 const syncStart = performance.now();
+const syncStartWall = Date.now();
 fs.mkdirSync(engineRoot, { recursive: true });
 const stageDir = fs.mkdtempSync(path.join(engineRoot, `.stage-${platformKey}-`));
 const archiveUrl = resolveArtifactUrl(entry.url, manifest.r2BaseUrl);
@@ -447,5 +449,13 @@ try {
     `Synced Zan host ${manifest.engineVersion} (${platformKey}) via ${syncedByDelta ? "incremental delta" : "full archive"} to ${cacheDir}`,
   );
 } finally {
+  const tCleanup = performance.now();
   fs.rmSync(stageDir, { recursive: true, force: true });
+  const cleanupMs = Math.round(performance.now() - tCleanup);
+  const spawnMs = Number(process.env.ZAN_SYNC_SPAWN_MS);
+  const preSync = Number.isFinite(spawnMs) && spawnMs > 0 ? ` pre_sync_ms=${Math.round(syncStartWall - spawnMs)}` : "";
+  const entryMs = Math.round(syncStart - entryNow);
+  console.log(
+    `[timing] sync-engine-exit platform=${platformKey}${preSync} entry_ms=${entryMs} cleanup_ms=${cleanupMs} total_with_cleanup_ms=${Math.round(performance.now() - syncStart)}`,
+  );
 }

@@ -125,7 +125,7 @@ jobs:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}
         run: bash .github/scripts/classify-ci-changes.sh
-      - name: Check Windows browser pip wheelhouse cache
+      - name: Check Windows browser pip site-packages cache
         id: browser_pip_seed
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -136,14 +136,14 @@ jobs:
           set -euo pipefail
           seed=false
           if [[ "${EVENT_NAME}" == "push" && "${REF_NAME}" == "refs/heads/main" && -n "${REQ_HASH}" && -n "${GH_TOKEN}" ]]; then
-            key="zan-browser-pip-v1-Windows-X64-py312-${REQ_HASH}"
+            key="zan-browser-site-v1-Windows-X64-py312-${REQ_HASH}"
             if count="$(gh api "repos/${GITHUB_REPOSITORY}/actions/caches?key=${key}&ref=refs/heads/main" --jq '.total_count' 2>/dev/null)" && [[ "${count}" =~ ^[0-9]+$ ]]; then
               if [[ "${count}" -eq 0 ]]; then
                 seed=true
               fi
-              echo "browser pip cache ${key}: total_count=${count} -> seed=${seed}"
+              echo "browser pip site cache ${key}: total_count=${count} -> seed=${seed}"
             else
-              echo "::warning title=Browser pip cache check::gh api lookup failed; skipping seed (fail-open)"
+              echo "::warning title=Browser pip site cache check::gh api lookup failed; skipping seed (fail-open)"
             fi
           fi
           echo "seed_browser_pip_win=${seed}" >> "$GITHUB_OUTPUT"
@@ -2685,9 +2685,9 @@ jobs:
           fi
 
   seed-browser-pip-win:
-    # Runs only on push to main when the exact Windows-X64 browser pip wheelhouse cache is missing
+    # Runs only on push to main when the exact Windows-X64 preinstalled browser pip site-packages cache is missing
     # (99.9% of runs skip it at zero Windows cost). Keeps browser-desktops.yml strictly main-only cache.
-    name: Seed Browser Pip Wheelhouse (Windows)
+    name: Seed Browser Pip Site-Packages (Windows)
     needs: changes
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.seed_browser_pip_win == 'true'
     runs-on: windows-2022
@@ -2701,26 +2701,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: ui/scripts/real_browser
+          sparse-checkout: |
+            .github/scripts
+            ui/scripts/real_browser
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Download browser pip wheelhouse
-        id: download
+      - name: Install and verify browser pip site-packages
+        id: install
         shell: bash
         run: |
           set -euo pipefail
-          wheel_dir="$RUNNER_TEMP/zan-pip-wheels"
-          rm -rf -- "$wheel_dir"
-          mkdir -p "$wheel_dir"
-          python -m pip download --disable-pip-version-check --dest "$wheel_dir" -r ui/scripts/real_browser/requirements.txt
-          ls -la "$wheel_dir"
-      - name: Save pip wheelhouse (main only)
-        if: github.ref == 'refs/heads/main' && steps.download.outcome == 'success'
+          site_dir="$RUNNER_TEMP/zan-browser-site"
+          python .github/scripts/browser_desktops.py seed-site "$site_dir"
+      - name: Save preinstalled pip site-packages (main only)
+        if: github.ref == 'refs/heads/main' && steps.install.outcome == 'success'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/zan-pip-wheels
-          key: zan-browser-pip-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
+          path: ${{ runner.temp }}/zan-browser-site
+          key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
       - name: Check 60s duration target
         if: always()
         shell: bash

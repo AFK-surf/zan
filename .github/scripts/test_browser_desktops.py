@@ -7,9 +7,12 @@ from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
+import urllib.error
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import browser_desktops as gates
 
@@ -243,7 +246,7 @@ class DesktopTest(unittest.TestCase):
                 patch.dict("os.environ", ZAN_GIT_BASH=bash, PATH=r"C:\Windows\System32"), \
                 patch.object(gates, "Path", return_value=archive), \
                 patch.object(PureWindowsPath, "open", create=True, return_value=io.BytesIO()), \
-                patch.object(gates, "api", return_value=["gh"]), \
+                patch.object(gates, "_open_url", side_effect=lambda *_a, **_k: io.BytesIO(b"zip")), \
                 patch.object(subprocess, "run") as run, patch.object(zipfile, "ZipFile") as z:
             z.return_value.__enter__.return_value.namelist.return_value = ["setup.exe"]
             gates.download(row, "stage-win")
@@ -271,9 +274,9 @@ class DesktopTest(unittest.TestCase):
                 archive = Path(tmp, "fixture.zip")
                 with zipfile.ZipFile(archive, "w") as z:
                     z.writestr(name, "fixture")
-                row["digest"] = "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
-                with patch.object(gates, "api", return_value=[sys.executable, "-c",
-                                  "import sys;sys.stdout.buffer.write(open(sys.argv[1],'rb').read())", str(archive)]):
+                data = archive.read_bytes()
+                row["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+                with patch.object(gates, "_open_url", side_effect=lambda *_a, **_k: io.BytesIO(data)):
                     dest = Path(tmp, "out")
                     if name != "good.dll":
                         with self.assertRaises(ValueError):
@@ -291,65 +294,156 @@ class DesktopTest(unittest.TestCase):
             archive = Path(tmp, "fixture.zip")
             with zipfile.ZipFile(archive, "w") as z:
                 z.writestr("good.dll", "fixture")
-            row["digest"] = "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
-            counter = Path(tmp, "attempts.txt")
-            helper = (
-                "import pathlib, sys\n"
-                "c = pathlib.Path(sys.argv[1])\n"
-                "n = int(c.read_text()) + 1 if c.exists() else 1\n"
-                "c.write_text(str(n))\n"
-                "if n == 1:\n"
-                "    sys.stdout.buffer.write(b'corrupt-partial-zip-1')\n"
-                "    sys.stderr.write('read tcp 10.0.0.1:443: operation timed out\\n')\n"
-                "    sys.exit(1)\n"
-                "if n == 2:\n"
-                "    sys.stdout.buffer.write(b'corrupt-partial-zip-2')\n"
-                "    sys.stderr.write('tls handshake timeout\\n')\n"
-                "    sys.exit(1)\n"
-                "sys.stdout.buffer.write(pathlib.Path(sys.argv[2]).read_bytes())\n"
-            )
+            good_bytes = archive.read_bytes()
+            row["digest"] = "sha256:" + hashlib.sha256(good_bytes).hexdigest()
+            calls = []
+
+            class PartialStream(io.BytesIO):
+                def __init__(self, prefix, err):
+                    super().__init__(prefix)
+                    self._err = err
+                    self._raised = False
+
+                def read(self, size=-1):
+                    chunk = super().read(size)
+                    if chunk:
+                        return chunk
+                    if not self._raised:
+                        self._raised = True
+                        raise self._err
+                    return b""
+
+            def fake_open(*_args, **_kwargs):
+                calls.append(1)
+                if len(calls) == 1:
+                    return PartialStream(b"corrupt-partial-zip-1", TimeoutError("read tcp timed out"))
+                if len(calls) == 2:
+                    return PartialStream(b"corrupt-partial-zip-2", urllib.error.URLError("tls handshake timeout"))
+                return io.BytesIO(good_bytes)
+
             sleeps = []
             dest = Path(tmp, "out")
             err = io.StringIO()
-            with patch.object(gates, "api", return_value=[sys.executable, "-c", helper, str(counter), str(archive)]), \
+            with patch.object(gates, "_open_url", side_effect=fake_open), \
                     patch.object(gates.time, "sleep", side_effect=sleeps.append), \
                     redirect_stderr(err):
                 gates.download(row, dest)
-            self.assertEqual(int(counter.read_text()), 3)
+            self.assertEqual(len(calls), 3)
             self.assertEqual(sleeps, [2, 5])
             self.assertEqual((dest / "good.dll").read_text(), "fixture")
             log = err.getvalue()
-            self.assertIn("attempt 1/3 failed (exit 1): read tcp 10.0.0.1:443: operation timed out; retrying in 2s", log)
-            self.assertIn("attempt 2/3 failed (exit 1): tls handshake timeout; retrying in 5s", log)
+            self.assertIn("attempt 1/3 failed: read tcp timed out; retrying in 2s", log)
+            self.assertIn("attempt 2/3 failed: tls handshake timeout; retrying in 5s", log)
 
     def test_download_fails_after_exhausting_retries(self):
         row, _ = fixture("win32-x64")
         with tempfile.TemporaryDirectory() as tmp:
-            counter = Path(tmp, "attempts.txt")
-            helper = (
-                "import pathlib, sys\n"
-                "c = pathlib.Path(sys.argv[1])\n"
-                "n = int(c.read_text()) + 1 if c.exists() else 1\n"
-                "c.write_text(str(n))\n"
-                "sys.stdout.buffer.write(b'partial-bytes')\n"
-                "sys.stderr.write('read tcp 10.0.0.1:443: operation timed out\\n')\n"
-                "sys.exit(1)\n"
-            )
+            calls = []
+
+            def fake_open(*_args, **_kwargs):
+                calls.append(1)
+                raise urllib.error.HTTPError(
+                    "https://api.github.com/repos/x/y/actions/artifacts/31/zip",
+                    502,
+                    "Bad Gateway",
+                    None,
+                    io.BytesIO(b"upstream reset"),
+                )
+
             sleeps = []
             dest = Path(tmp, "out")
             err = io.StringIO()
-            with patch.object(gates, "api", return_value=[sys.executable, "-c", helper, str(counter)]), \
+            with patch.object(gates, "_open_url", side_effect=fake_open), \
                     patch.object(gates.time, "sleep", side_effect=sleeps.append), \
                     redirect_stderr(err), \
-                    self.assertRaises(subprocess.CalledProcessError):
+                    self.assertRaises(urllib.error.HTTPError):
                 gates.download(row, dest)
-            self.assertEqual(int(counter.read_text()), 3)
+            self.assertEqual(len(calls), 3)
             self.assertEqual(sleeps, [2, 5])
             self.assertFalse(dest.exists())
             log = err.getvalue()
-            self.assertIn("attempt 1/3 failed (exit 1): read tcp 10.0.0.1:443: operation timed out; retrying in 2s", log)
-            self.assertIn("attempt 2/3 failed (exit 1): read tcp 10.0.0.1:443: operation timed out; retrying in 5s", log)
-            self.assertIn("attempt 3/3 failed (exit 1): read tcp 10.0.0.1:443: operation timed out", log)
+            self.assertIn("attempt 1/3 failed: HTTP 502 Bad Gateway: upstream reset; retrying in 2s", log)
+            self.assertIn("attempt 2/3 failed: HTTP 502 Bad Gateway: upstream reset; retrying in 5s", log)
+            self.assertIn("attempt 3/3 failed: HTTP 502 Bad Gateway: upstream reset", log)
+
+    def test_http_client_strips_auth_on_cross_origin_redirect_and_refuses_downgrade(self):
+        import urllib.request
+
+        received = []
+
+        class TargetHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append(("target", dict(self.headers)))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"payload")
+
+            def log_message(self, *_args):
+                pass
+
+        target_srv = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        target_port = target_srv.server_address[1]
+
+        class OriginHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append(("origin", dict(self.headers)))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target_port}/blob.zip")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        origin_srv = ThreadingHTTPServer(("127.0.0.1", 0), OriginHandler)
+        origin_port = origin_srv.server_address[1]
+        t1 = threading.Thread(target=target_srv.serve_forever, daemon=True)
+        t2 = threading.Thread(target=origin_srv.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            opener = urllib.request.build_opener(gates._StripAuthRedirectHandler())
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{origin_port}/zip",
+                headers={
+                    "Authorization": "Bearer secret-tok",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "User-Agent": "zan-ci",
+                },
+            )
+            with opener.open(req, timeout=5) as resp:
+                self.assertEqual(resp.read(), b"payload")
+            self.assertEqual([r[0] for r in received], ["origin", "target"])
+            self.assertEqual(received[0][1].get("Authorization"), "Bearer secret-tok")
+            target_keys = {k.lower() for k in received[1][1]}
+            self.assertNotIn("authorization", target_keys)
+            self.assertNotIn("x-github-api-version", target_keys)
+            self.assertNotIn("accept", target_keys)
+            self.assertEqual(received[1][1].get("User-Agent"), "zan-ci")
+
+            # HTTPS -> HTTP downgrade must fail closed.
+            handler = gates._StripAuthRedirectHandler()
+            https_req = urllib.request.Request("https://api.github.com/repos/AFK-surf/zan/actions/artifacts/1/zip")
+            with self.assertRaisesRegex(ValueError, "insecure redirect"):
+                handler.redirect_request(https_req, None, 302, "Found", {}, "http://example.invalid/blob.zip")
+
+            # records() and api_json() use _open_url with token env and single gh auth token fallback.
+            with patch.dict("os.environ", {"GITHUB_REPOSITORY": "AFK-surf/zan", "GH_TOKEN": "tok-1"}, clear=False), \
+                    patch.object(gates, "_open_url", side_effect=lambda *_a, **_k: io.BytesIO(
+                        b'{"total_count": 1, "artifacts": [{"id": 1}]}'
+                    )):
+                self.assertEqual(gates.records("runs/42/artifacts", "artifacts"), [{"id": 1}])
+            with patch.object(gates, "_CACHED_GH_TOKEN", None), \
+                    patch.dict("os.environ", {}, clear=True), \
+                    patch.object(gates.subprocess, "check_output", return_value="fallback-tok\n") as co:
+                self.assertEqual(gates._github_token(), "fallback-tok")
+                self.assertEqual(gates._github_token(), "fallback-tok")
+                co.assert_called_once()
+        finally:
+            origin_srv.shutdown()
+            target_srv.shutdown()
+            origin_srv.server_close()
+            target_srv.server_close()
 
     def test_ci_trace_precedes_suites_and_counts_toward_wall_clock(self):
         def check(change=lambda d: None):
@@ -394,9 +488,9 @@ class DesktopTest(unittest.TestCase):
                 with zipfile.ZipFile(archive, "w") as z:
                     for name, data in files.items():
                         z.writestr(name, data)
-                row["digest"] = "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
-                with patch.object(gates, "api", return_value=[sys.executable, "-c",
-                                  "import sys;sys.stdout.buffer.write(open(sys.argv[1],'rb').read())", str(archive)]):
+                data = archive.read_bytes()
+                row["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+                with patch.object(gates, "_open_url", side_effect=lambda *_a, **_k: io.BytesIO(data)):
                     dest = Path(tmp, str(trace))
                     if error:
                         with self.assertRaisesRegex(ValueError, error):
@@ -413,9 +507,9 @@ class DesktopTest(unittest.TestCase):
             for trace in (False, True):
                 with zipfile.ZipFile(archive, "w") as z:
                     z.writestr("zan_invar_shell.dll", b"ZAN_TEST_ACTION_TRACE_FILE" if trace else b"production")
-                row["digest"] = "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
-                with patch.object(gates, "api", return_value=[sys.executable, "-c",
-                                  "import sys;sys.stdout.buffer.write(open(sys.argv[1],'rb').read())", str(archive)]):
+                data = archive.read_bytes()
+                row["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+                with patch.object(gates, "_open_url", side_effect=lambda *_a, **_k: io.BytesIO(data)):
                     dest = Path(tmp, str(trace))
                     with self.assertRaisesRegex(ValueError, "marker"):
                         gates.download(row, dest, "win32-x64", trace=not trace)
@@ -531,11 +625,11 @@ class DesktopTest(unittest.TestCase):
             self.assertNotIn("actions/cache@v", body, body_name)
             self.assertEqual(body.count("uses: actions/cache/restore@v4"), 1, body_name)
             self.assertEqual(body.count("uses: actions/cache/save@v4"), 1, body_name)
-            save_block = body.split("- name: Save pip wheelhouse (main only)", 1)[1].split("\n      - ", 1)[0]
+            save_block = body.split("- name: Save preinstalled pip site-packages (main only)", 1)[1].split("\n      - ", 1)[0]
             self.assertIn("github.ref == 'refs/heads/main'", save_block)
             self.assertIn("steps.pip_cache.outputs.cache-hit != 'true'", save_block)
-            self.assertIn("steps.verify_artifact.outputs.save_pip_wheels == '1'", save_block)
-            self.assertIn("key: zan-browser-pip-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}", body)
+            self.assertIn("steps.verify_artifact.outputs.save_pip_site == '1'", save_block)
+            self.assertIn("key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}", body)
         # Soak job uses a dedicated non-matrix job with its own real-browser preparation and trace gate.
         self.assertNotIn("strategy:", soak)
         self.assertEqual(soak.count("uses: ./.github/actions/real-browser"), 1)
@@ -818,18 +912,21 @@ class DesktopTest(unittest.TestCase):
         for body in (desktop, soak):
             self.assertIn('browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST" "${trace_args[@]}"', body)
             self.assertIn("PIP_CACHE_HIT: ${{ steps.pip_cache.outputs.cache-hit }}", body)
-            self.assertIn("PIP_WHEEL_DIR: ${{ runner.temp }}/zan-pip-wheels", body)
+            self.assertIn("PIP_SITE_DIR: ${{ runner.temp }}/zan-browser-site", body)
         self.assertIn("TRACE_ID: ${{ inputs.version == '' && inputs.trace_id || '' }}", desktop)
         self.assertIn("TRACE_ID: ${{ inputs.suites == 'all' && inputs.trace_id || '' }}", soak)
 
-        # Exercise browser_desktops.prefetch() timing, trace receipt, single records() fetch, and pip wheelhouse modes.
+        # Exercise browser_desktops.prefetch() timing, trace receipt, single records() fetch, and pip site-packages modes.
         with tempfile.TemporaryDirectory() as tmp:
             gh_env = Path(tmp, "gh.env")
             gh_out = Path(tmp, "gh.out")
-            wheel_dir = Path(tmp, "wheels")
+            site_dir = Path(tmp, "site")
+            host_purelib = Path(tmp, "host_purelib")
+            pth_path = host_purelib / gates.PIP_SITE_PTH
             called = []
             record_calls = []
             download_calls = []
+            sync_envs = []
             art_row = dict(id=31, digest="sha256:" + "b" * 64, name="zan-browser-darwin-arm64-attempt-2",
                            workflow_run={"id": 42}, expired=False)
             trace_row = dict(id=32, digest="sha256:" + "a" * 64, name="zan-trace-darwin-arm64-attempt-2",
@@ -847,12 +944,14 @@ class DesktopTest(unittest.TestCase):
                     log.write(f"[timing] download {row['name']} total=1ms\n")
                     log.flush()
 
-            def fake_run(cmd, stdout=None, stderr=None):
+            def fake_run(cmd, stdout=None, stderr=None, env=None):
                 called.append(cmd)
                 self.assertNotIn("browser_desktops.py", " ".join(str(c) for c in cmd))
-                if "download" in cmd and "pip" in cmd:
-                    wheel_dir.mkdir(parents=True, exist_ok=True)
-                    (wheel_dir / "demo.whl").write_bytes(b"whl")
+                if any("sync-engine.mjs" in str(x) for x in cmd):
+                    sync_envs.append(env)
+                if "--target" in cmd:
+                    site_dir.mkdir(parents=True, exist_ok=True)
+                    (site_dir / "demo_pkg.py").write_text("X = 1\n", encoding="utf-8")
                 if stdout is not None:
                     stdout.write(f"ran {cmd}\n")
                 return subprocess.CompletedProcess(cmd, 0)
@@ -860,12 +959,13 @@ class DesktopTest(unittest.TestCase):
             base_env = {
                 "RUNNER_TEMP": tmp, "GITHUB_ENV": str(gh_env), "GITHUB_OUTPUT": str(gh_out),
                 "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_REPOSITORY": "AFK-surf/zan",
-                "PIP_WHEEL_DIR": str(wheel_dir),
+                "PIP_SITE_DIR": str(site_dir),
             }
             buf = io.StringIO()
             with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "false"}), \
                     patch.object(gates, "records", side_effect=fake_records), \
                     patch.object(gates, "download", side_effect=fake_download), \
+                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
                     patch.object(gates.subprocess, "run", side_effect=fake_run), \
                     redirect_stdout(buf):
                 gates.prefetch("darwin-arm64", "31", "b" * 64, "32", "a" * 64)
@@ -875,6 +975,7 @@ class DesktopTest(unittest.TestCase):
                 self.assertIn(f"{name}=", text)
             self.assertIn("[timing] prefetch total=", text)
             self.assertIn("records_ms=", text)
+            self.assertIn("pip_mode=site-build", text)
             self.assertIn("[timing] download zan-browser-darwin-arm64-attempt-2 total=1ms", text)
             self.assertIn("[timing] download zan-trace-darwin-arm64-attempt-2 total=1ms", text)
             self.assertEqual(record_calls, [("runs/42/artifacts", "artifacts")])
@@ -884,57 +985,69 @@ class DesktopTest(unittest.TestCase):
             ])
             self.assertEqual((Path(tmp) / "zan-verified-trace").read_text(), f"32 sha256:{'a' * 64}\n")
             self.assertEqual(gh_env.read_text(), "ZAN_PREFETCHED=1\n")
-            self.assertEqual(gh_out.read_text(), "save_pip_wheels=1\n")
-            self.assertTrue(any("download" in c and "--dest" in c for c in called))
-            self.assertTrue(any("--no-index" in c and "--find-links" in c for c in called))
+            self.assertEqual(gh_out.read_text(), "save_pip_site=1\n")
+            self.assertTrue(any("--target" in c for c in called))
+            self.assertTrue(any(gates._SITE_IMPORT_CHECK in c for c in called))
+            self.assertTrue(sync_envs and sync_envs[0] and int(sync_envs[0]["ZAN_SYNC_SPAWN_MS"]) > 0)
+            self.assertEqual((site_dir / gates.PIP_SITE_MARKER).read_text().strip(), gates._requirements_sha256())
+            self.assertIn("site.addsitedir(", pth_path.read_text())
 
-            # Cache hit uses --no-index --find-links and never sets save_pip_wheels.
+            # Cache hit writes zan-browser-site.pth without invoking pip and never sets save_pip_site.
             called.clear()
             record_calls.clear()
             download_calls.clear()
             gh_env.write_text("")
             gh_out.write_text("")
+            pth_path.unlink(missing_ok=True)
+            hit_buf = io.StringIO()
             with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
                     patch.object(gates, "records", side_effect=fake_records), \
                     patch.object(gates, "download", side_effect=fake_download), \
+                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
                     patch.object(gates.subprocess, "run", side_effect=fake_run), \
-                    redirect_stdout(io.StringIO()):
+                    redirect_stdout(hit_buf):
                 gates.prefetch("darwin-arm64", "31", "b" * 64)
             self.assertEqual(record_calls, [("runs/42/artifacts", "artifacts")])
             self.assertEqual(download_calls, [(31, "ui/out", "darwin-arm64", False, True)])
             self.assertEqual(gh_out.read_text(), "")
-            self.assertFalse(any("--dest" in c for c in called))
-            self.assertTrue(any("--no-index" in c and "--find-links" in c for c in called))
+            self.assertIn("pip_mode=site-hit", hit_buf.getvalue())
+            self.assertFalse(any("pip" in c for c in called))
+            self.assertIn("site.addsitedir(", pth_path.read_text())
 
-            # Non-main cache miss installs online directly without building a wheelhouse.
+            # Non-main cache miss installs online directly without building a site cache.
             called.clear()
             record_calls.clear()
             download_calls.clear()
             gh_out.write_text("")
+            pth_path.unlink(missing_ok=True)
             with patch.dict("os.environ", {
                 **base_env, "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-1", "PIP_CACHE_HIT": "false",
             }), patch.object(gates, "records", side_effect=fake_records), \
                     patch.object(gates, "download", side_effect=fake_download), \
+                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
                     patch.object(gates.subprocess, "run", side_effect=fake_run), \
                     redirect_stdout(io.StringIO()):
                 gates.prefetch("win32-x64", "31", "b" * 64)
             self.assertEqual(record_calls, [("runs/42/artifacts", "artifacts")])
             self.assertEqual(download_calls, [(31, "ui/out", "win32-x64", False, True)])
             self.assertEqual(gh_out.read_text(), "")
-            self.assertFalse(any("--dest" in c or "--no-index" in c for c in called))
+            self.assertFalse(any("--target" in c for c in called))
+            self.assertFalse(pth_path.exists())
 
-            # Cache hit failure falls back to online pip install cleanly.
+            # Corrupt/mismatched site cache marker removes .pth and falls back to online pip install cleanly.
             called.clear()
-            def fail_noindex_once(cmd, stdout=None, stderr=None):
-                called.append(cmd)
-                return subprocess.CompletedProcess(cmd, 1 if "--no-index" in cmd else 0)
+            (site_dir / gates.PIP_SITE_MARKER).write_text("stale\n", encoding="utf-8")
+            pth_path.write_text("stale\n", encoding="utf-8")
             with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
                     patch.object(gates, "records", side_effect=fake_records), \
                     patch.object(gates, "download", side_effect=fake_download), \
-                    patch.object(gates.subprocess, "run", side_effect=fail_noindex_once), \
+                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
+                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
                     redirect_stdout(io.StringIO()):
                 gates.prefetch("win32-x64", "31", "b" * 64)
-            self.assertEqual(sum("pip" in c for c in called), 2)
+            self.assertEqual(sum("pip" in c for c in called), 1)
+            self.assertFalse(any("--target" in c for c in called))
+            self.assertFalse(pth_path.exists())
             self.assertEqual(gh_out.read_text(), "")
 
             # Download failure logs cleanly inside its group and exits non-zero without writing trace receipt.
@@ -949,6 +1062,7 @@ class DesktopTest(unittest.TestCase):
             with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
                     patch.object(gates, "records", side_effect=fake_records), \
                     patch.object(gates, "download", side_effect=fail_trace), \
+                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
                     patch.object(gates.subprocess, "run", side_effect=fake_run), \
                     redirect_stdout(err_buf), \
                     self.assertRaises(SystemExit) as ctx:
@@ -959,14 +1073,14 @@ class DesktopTest(unittest.TestCase):
             self.assertIn("simulated trace error", err_buf.getvalue())
 
             # records() must run concurrently with pip and sync, never blocking their start.
-            import threading
-            pip_started = threading.Event()
-            sync_started = threading.Event()
+            import threading as _threading
+            pip_started = _threading.Event()
+            sync_started = _threading.Event()
             def slow_records(path, key):
                 self.assertTrue(pip_started.wait(timeout=5), "pip blocked on records()")
                 self.assertTrue(sync_started.wait(timeout=5), "sync blocked on records()")
                 return [art_row, trace_row, win_row]
-            def signal_run(cmd, stdout=None, stderr=None):
+            def signal_run(cmd, stdout=None, stderr=None, env=None):
                 if any("sync-engine.mjs" in str(x) for x in cmd):
                     sync_started.set()
                 else:
@@ -975,6 +1089,7 @@ class DesktopTest(unittest.TestCase):
             with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
                     patch.object(gates, "records", side_effect=slow_records), \
                     patch.object(gates, "download", side_effect=fake_download), \
+                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
                     patch.object(gates.subprocess, "run", side_effect=signal_run), \
                     redirect_stdout(io.StringIO()):
                 gates.prefetch("darwin-arm64", "31", "b" * 64, "32", "a" * 64)
@@ -985,6 +1100,7 @@ class DesktopTest(unittest.TestCase):
             with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
                     patch.object(gates, "records", side_effect=RuntimeError("api boom")), \
                     patch.object(gates, "download", side_effect=fake_download), \
+                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
                     patch.object(gates.subprocess, "run", side_effect=fake_run), \
                     redirect_stdout(err_buf), \
                     self.assertRaises(SystemExit) as ctx:

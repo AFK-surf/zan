@@ -1586,18 +1586,19 @@ if (not seed_job
         or "    runs-on: windows-2022\n" not in seed_job
         or "    timeout-minutes: 3\n" not in seed_job
         or "    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.seed_browser_pip_win == 'true'\n" not in seed_job
-        or "key: zan-browser-pip-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}" not in seed_job):
+        or "python .github/scripts/browser_desktops.py seed-site \"$site_dir\"" not in seed_job
+        or "key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}" not in seed_job):
     sys.exit("ci.yml seed-browser-pip-win must be push-main cache-miss gated on windows-2022 with exact browser-desktops key")
 PY
 PASS_COUNT=$((PASS_COUNT + 1))
 
-# Verify the Windows browser pip cache check step in ci.yml (non-push/main, hit, miss, fail-open).
+# Verify the Windows browser pip site-packages cache check step in ci.yml (non-push/main, hit, miss, fail-open).
 python3 - "${CI_YML}" > "${WORK}/pip-seed-check.sh" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r"(?m)^      - name: Check Windows browser pip wheelhouse cache\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\n)+)", text)
+m = re.search(r"(?m)^      - name: Check Windows browser pip site-packages cache\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\n)+)", text)
 if not m:
-    sys.exit("ci.yml: Check Windows browser pip wheelhouse cache step run block not found")
+    sys.exit("ci.yml: Check Windows browser pip site-packages cache step run block not found")
 print("".join(line[10:] if line.strip() else "\n" for line in m.group("body").splitlines(True)), end="")
 PY
 pip_seed_case() {

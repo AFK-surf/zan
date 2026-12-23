@@ -1,14 +1,21 @@
 """Bind browser checks and publishing to one artifact on one workflow attempt."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ui/scripts/real_browser"))
@@ -20,12 +27,87 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def api(path):
-    return ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/{path}"]
+_TOKEN_LOCK = threading.Lock()
+_CACHED_GH_TOKEN = None
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "accept",
+    "x-github-api-version",
+})
+
+
+def _github_token():
+    global _CACHED_GH_TOKEN
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        return token
+    with _TOKEN_LOCK:
+        if _CACHED_GH_TOKEN is None:
+            _CACHED_GH_TOKEN = subprocess.check_output(
+                ["gh", "auth", "token"], text=True, stderr=subprocess.DEVNULL,
+            ).strip()
+        return _CACHED_GH_TOKEN
+
+
+def _origin(url):
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return scheme, host, port
+
+
+class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip credentials and API headers on cross-origin redirects; refuse HTTPS downgrades."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        src_origin = _origin(req.full_url)
+        dst_origin = _origin(target)
+        if src_origin[0] == "https" and dst_origin[0] != "https":
+            raise ValueError(f"Refusing insecure redirect from {req.full_url} to {target}")
+        new_req = super().redirect_request(req, fp, code, msg, headers, target)
+        if new_req is None:
+            return None
+        if dst_origin != src_origin:
+            new_req.headers = {
+                k: v for k, v in new_req.headers.items() if k.lower() not in _CROSS_ORIGIN_STRIP_HEADERS
+            }
+            new_req.unredirected_hdrs = {
+                k: v for k, v in new_req.unredirected_hdrs.items() if k.lower() not in _CROSS_ORIGIN_STRIP_HEADERS
+            }
+        return new_req
+
+
+def _api_url(path):
+    return f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/{path}"
+
+
+def _open_url(path, *, timeout=30):
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "zan-ci",
+    }
+    token = _github_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(_api_url(path), headers=headers)
+    opener = urllib.request.build_opener(_StripAuthRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
+def api_json(path, *, timeout=30):
+    with _open_url(path, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def records(path, key):
-    data = json.loads(subprocess.check_output(api(path + "?per_page=100")))
+    data = api_json(path + "?per_page=100")
     require(data["total_count"] == len(data[key]), f"Incomplete {key} for {path}")
     return data[key]
 
@@ -80,30 +162,41 @@ def download(row, dest, platform=None, *, trace=False, log=None):
                 "Expected an absolute Git Bash executable in ZAN_GIT_BASH")
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp, "candidate.zip")
-        cmd = api(f"artifacts/{row['id']}/zip")
+        api_path = f"artifacts/{row['id']}/zip"
         max_attempts = len(DOWNLOAD_RETRY_DELAYS) + 1
         for attempt in range(1, max_attempts + 1):
             try:
-                with archive.open("wb") as out:
-                    subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, check=True)
+                with _open_url(api_path, timeout=60) as resp, archive.open("wb") as out:
+                    shutil.copyfileobj(resp, out, length=256 * 1024)
                 break
-            except subprocess.CalledProcessError as exc:
-                err = (exc.stderr.decode("utf-8", errors="replace")
-                       if isinstance(exc.stderr, (bytes, bytearray)) else (exc.stderr or "")).strip()
-                detail = f": {err}" if err else ""
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                detail_parts = []
+                if isinstance(exc, urllib.error.HTTPError):
+                    detail_parts.append(f"HTTP {exc.code} {exc.reason}".strip())
+                    try:
+                        body = exc.read(512).decode("utf-8", errors="replace").strip()
+                    except Exception:
+                        body = ""
+                    if body:
+                        detail_parts.append(body)
+                else:
+                    msg = str(getattr(exc, "reason", exc) or exc).strip()
+                    if msg:
+                        detail_parts.append(msg)
+                detail = f": {': '.join(detail_parts)}" if detail_parts else ""
                 if attempt < max_attempts:
                     delay = DOWNLOAD_RETRY_DELAYS[attempt - 1]
                     print(
-                        f"artifact {row['id']} download attempt {attempt}/{max_attempts} failed "
-                        f"(exit {exc.returncode}){detail}; retrying in {delay}s",
+                        f"artifact {row['id']} download attempt {attempt}/{max_attempts} failed"
+                        f"{detail}; retrying in {delay}s",
                         file=log if log is not None else sys.stderr,
                         flush=True,
                     )
                     time.sleep(delay)
                 else:
                     print(
-                        f"artifact {row['id']} download attempt {attempt}/{max_attempts} failed "
-                        f"(exit {exc.returncode}){detail}",
+                        f"artifact {row['id']} download attempt {attempt}/{max_attempts} failed"
+                        f"{detail}",
                         file=log if log is not None else sys.stderr,
                         flush=True,
                     )
@@ -140,42 +233,137 @@ PIP_INSTALL_ARGS = (
     "--no-compile", "--no-warn-script-location",
 )
 PIP_REQUIREMENTS = "ui/scripts/real_browser/requirements.txt"
+PIP_SITE_MARKER = ".zan-site-ok"
+PIP_SITE_PTH = "zan-browser-site.pth"
+_SITE_IMPORT_CHECK = r"""
+import os, sys
+root = os.path.normcase(os.path.realpath(sys.argv[1]))
+def inside(mod):
+    path = getattr(mod, "__file__", None)
+    if not path:
+        raise AssertionError(f"{mod.__name__} missing __file__")
+    real = os.path.normcase(os.path.realpath(path))
+    if os.path.commonpath([root, real]) != root:
+        raise AssertionError(f"{mod.__name__} loaded outside {sys.argv[1]}: {path}")
+import psutil, websocket
+inside(psutil)
+inside(websocket)
+if sys.platform == "win32":
+    import comtypes, pywintypes, win32api, win32gui, win32process
+    from pywinauto import Desktop, ElementNotFoundError, controls, keyboard, mouse, uia_element_info
+    for mod in (comtypes, pywintypes, win32api, win32gui, win32process, uia_element_info):
+        inside(mod)
+    _ = (Desktop, ElementNotFoundError, controls, keyboard, mouse)
+elif sys.platform == "darwin":
+    import ApplicationServices
+    inside(ApplicationServices)
+print("SITE_IMPORT_OK")
+"""
 
 
-def install_requirements(log, *, wheel_dir=None, cache_hit=False, build_wheelhouse=False):
-    import shutil
+def _requirements_sha256():
+    return hashlib.sha256(Path(PIP_REQUIREMENTS).read_bytes()).hexdigest()
 
+
+def _site_pth_path():
+    return Path(sysconfig.get_path("purelib")) / PIP_SITE_PTH
+
+
+def _activate_site_dir(site_dir):
+    pth = _site_pth_path()
+    pth.parent.mkdir(parents=True, exist_ok=True)
+    resolved = str(Path(site_dir).resolve())
+    pth.write_text(f"import site; site.addsitedir({resolved!r})\n", encoding="utf-8")
+    return pth
+
+
+def _remove_site_pth(pth=None):
+    target = pth if pth is not None else _site_pth_path()
+    target.unlink(missing_ok=True)
+
+
+def _verify_site_imports(site_dir, log):
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    return subprocess.run(
+        [sys.executable, "-c", _SITE_IMPORT_CHECK, str(Path(site_dir).resolve())],
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        env=env,
+    ).returncode
+
+
+def build_site_dir(site_dir, log, *, keep_pth=False):
+    site_path = Path(site_dir)
+    if site_path.exists():
+        shutil.rmtree(site_path)
+    site_path.mkdir(parents=True, exist_ok=True)
+    req_hash = _requirements_sha256()
+    rc = subprocess.run(
+        [sys.executable, *PIP_INSTALL_ARGS, "--target", str(site_path), "-r", PIP_REQUIREMENTS],
+        stdout=log,
+        stderr=subprocess.STDOUT,
+    ).returncode
+    if rc != 0 or not any(site_path.iterdir()):
+        shutil.rmtree(site_path, ignore_errors=True)
+        return rc or 1
+    pth = None
+    try:
+        pth = _activate_site_dir(site_path)
+        rc = _verify_site_imports(site_path, log)
+        if rc != 0:
+            _remove_site_pth(pth)
+            shutil.rmtree(site_path, ignore_errors=True)
+            return rc
+        (site_path / PIP_SITE_MARKER).write_text(f"{req_hash}\n", encoding="utf-8")
+        if not keep_pth:
+            _remove_site_pth(pth)
+        return 0
+    except Exception as exc:
+        if pth is not None:
+            _remove_site_pth(pth)
+        shutil.rmtree(site_path, ignore_errors=True)
+        log.write(f"pip site build error: {exc}\n")
+        log.flush()
+        return 1
+
+
+def install_requirements(log, *, site_dir=None, cache_hit=False, build_site=False):
     def run_pip(args):
         return subprocess.run([sys.executable, *args], stdout=log, stderr=subprocess.STDOUT).returncode
 
-    if cache_hit and wheel_dir:
-        log.write("pip_mode=wheelhouse-hit\n")
+    if cache_hit and site_dir:
+        site_path = Path(site_dir)
+        marker = site_path / PIP_SITE_MARKER
+        pth = None
+        try:
+            want_hash = _requirements_sha256()
+            got_hash = marker.read_text(encoding="utf-8").strip() if marker.is_file() else ""
+            if site_path.is_dir() and got_hash == want_hash:
+                pth = _activate_site_dir(site_path)
+                log.write("pip_mode=site-hit\n")
+                log.flush()
+                return 0, False
+            reason = "missing directory" if not site_path.is_dir() else "marker mismatch"
+        except Exception as exc:
+            if pth is not None:
+                _remove_site_pth(pth)
+            reason = str(exc)
+        log.write(f"pip site cache invalid ({reason}); falling back to online pip install\n")
         log.flush()
-        rc = run_pip([*PIP_INSTALL_ARGS, "--no-index", "--find-links", str(wheel_dir), "-r", PIP_REQUIREMENTS])
-        if rc == 0:
-            return 0, False
-        log.write(f"pip wheelhouse install failed (exit {rc}); falling back to online pip install\n")
-        log.flush()
+        _remove_site_pth()
         rc = run_pip([*PIP_INSTALL_ARGS, "-r", PIP_REQUIREMENTS])
         return rc, False
 
-    if build_wheelhouse and wheel_dir:
-        log.write("pip_mode=wheelhouse-build\n")
+    if build_site and site_dir:
+        log.write("pip_mode=site-build\n")
         log.flush()
-        wheel_path = Path(wheel_dir)
-        if wheel_path.exists():
-            shutil.rmtree(wheel_path)
-        wheel_path.mkdir(parents=True, exist_ok=True)
-        rc = run_pip(["-m", "pip", "download", "--disable-pip-version-check",
-                      "--dest", str(wheel_path), "-r", PIP_REQUIREMENTS])
-        if rc == 0 and any(wheel_path.iterdir()):
-            rc = run_pip([*PIP_INSTALL_ARGS, "--no-index", "--find-links", str(wheel_path), "-r", PIP_REQUIREMENTS])
-            if rc == 0:
-                return 0, True
-        else:
-            rc = rc or 1
-        shutil.rmtree(wheel_path, ignore_errors=True)
-        return rc, False
+        rc = build_site_dir(site_dir, log, keep_pth=True)
+        if rc == 0:
+            return 0, True
+        log.write(f"pip site build failed (exit {rc}); falling back to online pip install\n")
+        log.flush()
+        _remove_site_pth()
+        return run_pip([*PIP_INSTALL_ARGS, "-r", PIP_REQUIREMENTS]), False
 
     log.write("pip_mode=online\n")
     log.flush()
@@ -188,16 +376,16 @@ def prefetch(platform, art_id, digest, trace_id="", trace_digest=""):
     log_dir = runner_temp / "zan-prep-logs"
     Path("ui/out/trace").mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
-    wheel_dir = os.environ.get("PIP_WHEEL_DIR") or None
+    site_dir = os.environ.get("PIP_SITE_DIR") or None
     cache_hit = os.environ.get("PIP_CACHE_HIT") == "true"
-    build_wheelhouse = os.environ.get("GITHUB_REF") == "refs/heads/main" and not cache_hit and bool(wheel_dir)
+    build_site = os.environ.get("GITHUB_REF") == "refs/heads/main" and not cache_hit and bool(site_dir)
     run, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
 
-    def run_cmd(name, cmd):
+    def run_cmd(name, cmd, *, env=None):
         start_ms = (time.monotonic() - t0) * 1000
         log_path = log_dir / f"{name}.log"
         with log_path.open("w", encoding="utf-8", errors="replace") as log:
-            rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
+            rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env).returncode
         end_ms = (time.monotonic() - t0) * 1000
         return name, rc, start_ms, end_ms, log_path, False
 
@@ -223,11 +411,11 @@ def prefetch(platform, art_id, digest, trace_id="", trace_digest=""):
         start_ms = (time.monotonic() - t0) * 1000
         log_path = log_dir / "pip.log"
         with log_path.open("w", encoding="utf-8", errors="replace") as log:
-            rc, save_wheels = install_requirements(
-                log, wheel_dir=wheel_dir, cache_hit=cache_hit, build_wheelhouse=build_wheelhouse,
+            rc, save_site = install_requirements(
+                log, site_dir=site_dir, cache_hit=cache_hit, build_site=build_site,
             )
         end_ms = (time.monotonic() - t0) * 1000
-        return "pip", rc, start_ms, end_ms, log_path, save_wheels
+        return "pip", rc, start_ms, end_ms, log_path, save_site
 
     def write_trace_receipt():
         (runner_temp / "zan-verified-trace").write_text(
@@ -262,20 +450,22 @@ def prefetch(platform, art_id, digest, trace_id="", trace_digest=""):
         with ThreadPoolExecutor(max_workers=len(dl_tasks)) as dl_pool:
             return [future.result() for future in [dl_pool.submit(fn) for fn in dl_tasks]]
 
+    sync_env = {**os.environ, "ZAN_SYNC_SPAWN_MS": str(int(time.time() * 1000))}
     with ThreadPoolExecutor(max_workers=3) as pool:
         art_future = pool.submit(run_artifacts_task)
         pip_future = pool.submit(run_pip_task)
         sync_future = pool.submit(
             run_cmd, "sync", ["node", "engine/scripts/sync-engine.mjs", "--platform", platform, "--no-delta"],
+            env=sync_env,
         )
         art_results = art_future.result()
         results = [art_results[0], pip_future.result(), sync_future.result(), *art_results[1:]]
 
     total_ms = (time.monotonic() - t0) * 1000
     status = 0
-    save_pip_wheels = False
+    save_pip_site = False
     summary = [f"total={total_ms:.0f}ms", f"records_ms={records_ms:.0f}ms"]
-    for name, rc, start_ms, end_ms, log_path, save_wheels in results:
+    for name, rc, start_ms, end_ms, log_path, save_site in results:
         dur_ms = end_ms - start_ms
         summary.append(f"{name}={dur_ms:.0f}ms")
         print(
@@ -285,8 +475,8 @@ def prefetch(platform, art_id, digest, trace_id="", trace_digest=""):
         if log_path.exists():
             print(log_path.read_text(encoding="utf-8", errors="replace"), end="", flush=True)
         print("::endgroup::", flush=True)
-        if name == "pip" and save_wheels:
-            save_pip_wheels = True
+        if name == "pip" and save_site:
+            save_pip_site = True
         if rc != 0 and status == 0:
             status = rc
     print(f"[timing] prefetch {' '.join(summary)}", flush=True)
@@ -295,9 +485,9 @@ def prefetch(platform, art_id, digest, trace_id="", trace_digest=""):
     if gh_env := os.environ.get("GITHUB_ENV"):
         with open(gh_env, "a", encoding="utf-8") as stream:
             stream.write("ZAN_PREFETCHED=1\n")
-    if save_pip_wheels and (gh_out := os.environ.get("GITHUB_OUTPUT")):
+    if save_pip_site and (gh_out := os.environ.get("GITHUB_OUTPUT")):
         with open(gh_out, "a", encoding="utf-8") as stream:
-            stream.write("save_pip_wheels=1\n")
+            stream.write("save_pip_site=1\n")
 
 
 def seconds(row, field):
@@ -466,6 +656,12 @@ def main(mode, *args):
         require(not os.environ.get("ZAN_VERSION"), "Trace is CI only")
         verify_library_dir("ui/out/trace", platform, trace=True)
         return
+    if mode == "seed-site":
+        (site_dir,) = args
+        rc = build_site_dir(site_dir, sys.stdout, keep_pth=False)
+        if rc != 0:
+            sys.exit(rc)
+        return
     if mode == "prefetch":
         require(not os.environ.get("ZAN_VERSION"), "Prefetch is CI only")
         prefetch(*args)
@@ -473,7 +669,7 @@ def main(mode, *args):
     run, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
     if mode == "stage":
         run, attempt = map(int, args)
-        source = json.loads(subprocess.check_output(api(f"runs/{run}")))
+        source = api_json(f"runs/{run}")
         require(source["run_attempt"] == attempt, "Obsolete release attempt")
         if run != int(os.environ["GITHUB_RUN_ID"]):
             require(source["status"] == "completed" and source["conclusion"] == "success",
