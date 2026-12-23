@@ -757,6 +757,29 @@ test "Library Spaces columns: right-click context menus on tabs, folders, and sa
     debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "the menu closed, the Library still open")
     // (no overlay opens for it here: called off)
     zan_delete_ask_drop(store)
+    // A folder of a Space the window is not showing that holds a subfolder and nothing else saved: asked about too,
+    // not unpacked (its subfolder is found among that Space's folders, not the current Space's). Work's Design gets
+    // a subfolder, Mocks, for it.
+    let rich = lib_spaces_rich_snapshot()
+    let with_sub : Array[FolderItem] = []
+    for fl in rich.folders { with_sub.push(fl) }
+    with_sub.push(FolderItem::{ id: "f-mocks", name: "Mocks", space_id: "sp-b", parent_id: "f-design", collapsed: false, items: [] })
+    store.apply_snapshot(SidebarSnapshot::{ ..rich, folders: with_sub })
+    t.run_for(200.0)
+    let work = t.get(view::Role::Group, label="Space Work Column")
+    let (gx, gy, gw, gh) = t.get(view::Role::Button, label="Design", within=work).rect
+    t.right_click(gx + gw * 0.5, gy + gh * 0.5)
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Remove Design") is Some(_) && t.query(view::Role::Button, label="Unpack Design") is None, "a folder holding only a subfolder, in another Space's column: Remove, not Unpack")
+    calls.clear()
+    t.click(view::Role::Button, label="Remove Design")
+    t.run_for(150.0)
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all")] && zan_delete_asked(store) == Some(ZanDeleteAsk::Folder("f-design")), "Remove asks the window's dialog about Design, nothing deleted: " + calls.join(","))
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "the menu closed, the Library still open")
+    zan_delete_ask_drop(store)
+    store.apply_snapshot(rich)
+    t.run_for(200.0)
+    let home = t.get(view::Role::Group, label="Space Home Column")
     // 3. Right-click a saved folder link in Home: opens fitem context menu.
     let (sx, sy, sw, sh) = t.get(view::Role::Button, label="Saved Ref", within=home).rect
     t.right_click(sx + sw * 0.5, sy + sh * 0.5)

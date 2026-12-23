@@ -1,6 +1,7 @@
 // Delete Space asked again (delete_dialog.pion) on the mock host: the window's overlay, opened for a Space this window
 // asked about, shows the dialog in the middle of the window in place of the Command Bar; Cancel, Escape and a press
-// outside send nothing but the overlay's close, Delete (and Return) sends `deleteSpace` once.
+// outside send nothing but the overlay's close, Delete (and Return) sends `deleteSpace` once. An ask is shown only in
+// the overlay opened next for it: one opened for something else drops it, and a host's own ask names its Space.
 
 import "lg"
 import "shell_ui"
@@ -175,6 +176,56 @@ test "delete space dialog: the host's own ask (a redo) opens it on the Space it 
     store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: ZAN_SPACE_DELETE_INTENT, ov_scope: "all", initial_query: "gone", anchor: PopupRect::empty() })
     t.run_for(400.0)
     debug_assert(calls.join(",") == "overlayClose:{}" && !zan_delete_on(store), "a Space gone since: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "delete space dialog: an ask not yet shown goes with the overlay opened next for something else; the host's own ask names its Space, whatever this window was left asking" {
+  with_zan_test_globals(fn() {
+    // What may open before the dialog's own overlay does: Tab Search, the address bar, the Command Bar with words of
+    // its own, a folder's deletion that names nothing. Each is left as it opened but the last, which has nothing to
+    // show and is closed, once.
+    let others : Array[(String, String, String)] = [("command", "tabs", ""), ("navigate", "all", ""), ("command", "all", "work"), (ZAN_FOLDER_DELETE_INTENT, "all", "")]
+    for other in others {
+      let (intent, sc, words) = other
+      let said = intent + "/" + sc + "/" + words
+      let calls : Array[String] = []
+      let store = SidebarStore::new(5704, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      store.apply_snapshot(sdx_snapshot())
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+      t.draw()
+      zan_ask_delete_space(store, "s0")
+      calls.clear()
+      store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: intent, ov_scope: sc, initial_query: words, anchor: PopupRect::empty() })
+      t.run_for(400.0)
+      debug_assert(zan_delete_ask.get().length() == 0 && !zan_delete_on(store), said + ": the ask dropped, never shown")
+      debug_assert(t.query(view::Role::AlertDialog, label="Delete “Work” Space?") is None, said + ": no dialog")
+      if intent == ZAN_FOLDER_DELETE_INTENT {
+        debug_assert(calls.join(",") == "overlayClose:{}", said + ": closed, with nothing to show: " + calls.join(","))
+      } else {
+        debug_assert(!calls.join(",").contains("overlayClose"), said + ": the overlay left as it opened: " + calls.join(","))
+      }
+      t.key(ui::key_enter)
+      t.run_for(100.0)
+      debug_assert(!calls.join(",").contains("deleteSpace"), said + ": Return deletes nothing: " + calls.join(","))
+      t.dispose()
+    }
+    // This window asked about Work and no overlay opened for it; then a redo of Home 1's deletion: the host opens the
+    // dialog's overlay on Home 1. The dialog is Home 1's, and Return deletes Home 1 alone.
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5705, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(sdx_snapshot(spaces=3))
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    zan_ask_delete_space(store, "s0")
+    calls.clear()
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: ZAN_SPACE_DELETE_INTENT, ov_scope: "all", initial_query: "s1", anchor: PopupRect::empty() })
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::AlertDialog, label="Delete “Home 1” Space?") is Some(_) && t.query(view::Role::AlertDialog, label="Delete “Work” Space?") is None, "the named Space's dialog, not the one left asked")
+    debug_assert(zan_delete_asked(store) == Some(ZanDeleteAsk::Space("s1")) && calls.length() == 0, "the ask left over replaced, nothing sent: " + calls.join(","))
+    t.key(ui::key_enter)
+    t.run_for(50.0)
+    debug_assert(calls.join(",") == "deleteSpace:{\"id\":\"s1\"},overlayClose:{}", "Return deletes the named Space alone: " + calls.join(","))
     t.dispose()
   })
 }
