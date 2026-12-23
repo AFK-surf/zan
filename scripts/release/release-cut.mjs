@@ -58,7 +58,7 @@ const ALLOWED_FLAGS = {
   plan: new Set(["--repo", "--head", "--json"]),
   "cut-hosts": new Set([
     "--repo", "--version", "--platform", "--out-dir", "--prev-mac", "--prev-win", "--baseline-dir",
-    "--min-free-gib", "--allow-open-engine-prs", "--skip-freeze", "--external-github-coordination",
+    "--min-free-gib", "--allow-open-engine-prs", "--allow-args-change", "--skip-freeze", "--external-github-coordination",
     "--dry-run", "--json",
   ]),
   prepare: new Set([
@@ -885,6 +885,7 @@ export async function runCutHosts(opts, deps = {}) {
       [
         path.join(repo, "engine", "scripts", "build-mac-host.mjs"),
         "--engine-version", engineVersion, "--out-dir", macStage, "--manifest-out", stagedMacManifest,
+        ...(opts.allowArgsChange ? ["--allow-args-change"] : []),
         ...(prevMac ? ["--prev-tarball", prevMac] : []),
       ],
       { cwd: repo, env, captureOutput: false },
@@ -1343,7 +1344,7 @@ export function parseCliArgs(argv) {
 
   const opts = {
     repo: "", head: "HEAD", version: "", platform: undefined, outDir: "", prevMac: "", prevWin: "", baselineDir: "",
-    minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", skipFreeze: false,
+    minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", allowArgsChange: false, skipFreeze: false,
     externalGithubCoordination: false, dryRun: false,
     manifestDir: "", updateManifest: false, dispatchDryRun: false, runId: "", allowChannelMismatch: "",
     confirmPublish: false, revokeGcloud: false, json: false,
@@ -1355,7 +1356,7 @@ export function parseCliArgs(argv) {
     ["--manifest-dir", "manifestDir"], ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"],
   ]);
   const boolFlags = new Map([
-    ["--skip-freeze", "skipFreeze"], ["--external-github-coordination", "externalGithubCoordination"],
+    ["--allow-args-change", "allowArgsChange"], ["--skip-freeze", "skipFreeze"], ["--external-github-coordination", "externalGithubCoordination"],
     ["--dry-run", "dryRun"], ["--update-manifest", "updateManifest"],
     ["--dispatch-dry-run", "dispatchDryRun"], ["--confirm-publish", "confirmPublish"],
     ["--revoke-gcloud", "revokeGcloud"], ["--json", "json"],
@@ -1421,7 +1422,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       "Usage: node scripts/release/release-cut.mjs <plan|cut-hosts|prepare|publish> [options]\n" +
         "  plan      [--repo PATH] [--head REV] [--json]\n" +
         "  cut-hosts --version X.Y.Z [--platform all|darwin-arm64|win32-x64] [--out-dir DIR] [--prev-mac PATH] [--prev-win PATH]\n" +
-        "            [--baseline-dir DIR] [--min-free-gib 40] [--allow-open-engine-prs REASON] [--skip-freeze]\n" +
+        "            [--baseline-dir DIR] [--min-free-gib 40] [--allow-open-engine-prs REASON] [--allow-args-change] [--skip-freeze]\n" +
         "            [--external-github-coordination] [--dry-run] [--json]\n" +
         "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--dispatch-dry-run]\n" +
         "            [--allow-channel-mismatch REASON] [--dry-run] [--json]\n" +

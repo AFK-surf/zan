@@ -561,6 +561,33 @@ describe("release-cut cut-hosts", () => {
       assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")));
       assert.equal(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")), false);
 
+      // Verify --allow-args-change defaults false and forwards to build-mac-host.mjs only when set.
+      assert.equal(parseCliArgs(["cut-hosts", "--version", "0.5.14"]).opts.allowArgsChange, false);
+      assert.equal(parseCliArgs(["cut-hosts", "--version", "0.5.14", "--allow-args-change"]).opts.allowArgsChange, true);
+      for (const allowArgsChange of [false, true]) {
+        const macBuildArgs = [];
+        const outDirArgs = path.join(fxBoth.tmp, `out-allow-args-${allowArgsChange ? "on" : "off"}`);
+        const runCapture = makeGitRunner(fxBoth, (cmd, args) => {
+          if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+          if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+          if (cmd === "gh" && args[0] === "variable") return "";
+          if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+            macBuildArgs.push(args);
+            const manifestOut = args[args.indexOf("--manifest-out") + 1];
+            fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fxBoth.repo, fxBoth.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+            return "";
+          }
+          if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) return "[]";
+          throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+        });
+        await runCutHosts(
+          { repo: fxBoth.repo, version: "0.5.14", platform: "darwin-arm64", outDir: outDirArgs, allowArgsChange },
+          { run: runCapture, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000502 },
+        );
+        assert.equal(macBuildArgs.length, 1);
+        assert.equal(macBuildArgs[0].includes("--allow-args-change"), allowArgsChange);
+      }
+
       // Zero Mac drift -> cleanly skipped without calling gcloud.
       const runWinOnly = makeGitRunner(fxWinOnly, (cmd, args) => {
         throw new Error(`Should skip before calling external commands: ${cmd} ${args.join(" ")}`);

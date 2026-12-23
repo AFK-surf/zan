@@ -20,11 +20,12 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | PDR-001 | Product | Headerless Arc-style Peek card + floating right 3-disc rail | Accepted | 2026-12-16 | #620 |
 | PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Superseded in part by PDR-008 | 2026-12-16 | #580, #576 |
 | PDR-003 | Product | Native Arc-style top address toolbar + Little Zan link window | Accepted | 2026-12-17 | #601, #645 |
-| PDR-004 | Product | Reference-first UX parity + permanent exclusions | Accepted | 2026-12-18 | `AGENTS.md` |
+| PDR-004 | Product | Reference-first UX parity + permanent exclusions | Superseded in part by PDR-009 | 2026-12-18 | `AGENTS.md` |
 | PDR-005 | Product | Keep `chrome://settings` as an explicit fallback entry | Accepted | 2026-12-18 | `overlay_view.pion` |
 | PDR-006 | Product | First run: an opening over the desktop, then Welcome and import in one window | Proposed | 2026-12-21 | `ui/packages/zan_shell/src/onboarding.pion`, `ZanOverlayWidget::ShowWelcome` |
 | PDR-007 | Product | A pinned tab stands for its page, and belongs to its Profile | Proposed | 2026-12-22 | `pinned_row.pion`, `ZanInvarSidebar::SyncPins` |
 | PDR-008 | Product | Collapsed icon-rail sidebar (52 DIP, Top Address Toolbar subordinate, Model Y + 2B) | Accepted | 2026-12-23 | `docs/decisions.md`, `zan_sidebar_mode_policy.h` |
+| PDR-009 | Product | Basic Widevine L3 via Chromium Component Updater (no bundled CDM, no VMP) | Accepted | 2026-12-23 | `engine/gn/common.gn`, `ui/scripts/check-pr-budget.sh` |
 
 Rules:
 - Add an entry in the same PR that lands a new architecture, packaging/release, or product-shape decision; never renumber IDs.
@@ -162,7 +163,7 @@ Rules:
 
 ## PDR-004 — Reference-first UX parity + permanent exclusions
 
-- **Status**: Accepted · **Date**: 2026-12-18 · **Ref**: `AGENTS.md` (Reference & real-window parity, Clean-room), `ui/scripts/check-pr-budget.sh` (Widevine gate)
+- **Status**: Accepted (Superseded in part by PDR-009 for basic dynamic Widevine L3) · **Date**: 2026-12-18 · **Ref**: `AGENTS.md` (Reference & real-window parity, Clean-room), `ui/scripts/check-pr-budget.sh` (Widevine gate)
 - **Decision**: Real Arc and Zen behavior is the reference for UI and interaction; no "Inspired by Arc & Zen" copy in the product UI. Permanently out of scope: Widevine DRM, a built-in ad blocker, a 1Password onboarding UI, Chromium binary size slimming, and migrating legacy user-data directories.
 - **Why**: Copying proven behavior beats inventing it; the excluded items are owner decisions, not backlog.
 - **Consequences**: Clean-room only: never copy code from Kaze or restrictive browsers. Proposals for excluded items are declined unless a new PDR supersedes this one.
@@ -200,3 +201,11 @@ Rules:
   - **ABI & Note on Bit 7**: Negotiate via a dedicated `ZAN_INVAR_CAP_*` bit across both local bridge and macOS/Windows remote hosts (ADR-001, ADR-002, ADR-012) so older/newer host-shell pairs safely degrade to `R = 0`. (Historical note: bit 7 referenced in PDR-002 is now `ZAN_INVAR_CAP_OMNIBOX_DELTA` in `zan_invar_abi.h`.)
 - **Why**: The retired `#471/#474/#475` icon rail failed because it hijacked expanded width to a static 60pt column without hover-flyout or a top address bar, and exploded settings with Left/Right placement. Gating collapsed icons on an active native Top Address Toolbar and reusing the existing Arc flyout card eliminates those conflicts and keeps a single left-edge sidebar architecture.
 - **Consequences (Real-Window Go/No-Go Gate)**: Because Arc's wide sidebar renders Favorites as a 2–3 column grid and Split View side-by-side whereas the `52 DIP` rail stacks them vertically (up to ~168 DIP vertical delta with 6 Favorites + 1 Split pair), **the user-facing Settings toggle must NOT be exposed until real macOS and Windows Chromium windows pass live verification** across 0/6/9 Favorites, Split View, long lists, fast click, hover-and-click, drag-to-reorder/split, rapid reverse, RTL, DPI scaling, fullscreen, and Windows Snap/static-strip fallback without mis-clicking a shifted tab on a stationary pointer. Masking shift bugs via swallowed first clicks, hidden-target redirection, or inflated hover delays is explicitly forbidden; if real-window feel fails the gate, stop at the dev-flagged prototype rather than shipping a degraded setting.
+
+## PDR-009 — Basic Widevine L3 via Chromium Component Updater (no bundled CDM, no VMP)
+
+- **Status**: Accepted · **Date**: 2026-12-23 · **Ref**: `engine/gn/common.gn`, `ui/scripts/check-pr-budget.sh` (rule 4a), `README.md`, `site/public/about/index.html`
+- **Supersedes**: PDR-004 (Widevine DRM clause only)
+- **Decision**: Enable `enable_widevine = true` in `engine/gn/common.gn` so Chromium's Component Updater dynamically fetches the Widevine L3 CDM at runtime (`enable_widevine_cdm_component = true`). Because Zan builds without Chrome branding, `bundle_widevine_cdm = false` and `enable_widevine_cdm_host_verification = false` remain off: Zan ships zero closed-source CDM binaries and performs no commercial VMP signing. This supports L3 audio/video sites such as Spotify Web. Strong DRM / VMP sites (such as Netflix and Disney+) and all other permanent exclusions in PDR-004 (built-in ad blocker, 1Password onboarding UI, Chromium binary size slimming, and migrating legacy user-data directories) remain permanently out of scope.
+- **Why**: Basic L3 playback covers everyday web audio/video (such as Spotify Web) via a single upstream GN flag, without shipping proprietary binaries or taking on VMP licensing overhead.
+- **Consequences**: `ui/scripts/check-pr-budget.sh` rule 4a allows only `enable_widevine = true` in `engine/gn/common.gn` and continues to block bundled CDMs, VMP host verification (`enable_cdm_host_verification` / `enable_widevine_cdm_host_verification`), `is_chrome_branded`, `is_chrome_for_testing_branded`, custom CDM downloaders/URLs, tracked CDM binaries, and any other `widevine` references in `engine/`, `scripts/`, or `ui/`. Takes effect on the next macOS and Windows Chromium host rebuild; the next macOS warm-tree host cut must pass `--allow-args-change` (forwarded as `gen-args.mjs --force` through `release-cut.mjs cut-hosts`, `ensure-mac-host.mjs`, and `build-mac-host.mjs`) because adding `enable_widevine = true` updates `args.gn`.

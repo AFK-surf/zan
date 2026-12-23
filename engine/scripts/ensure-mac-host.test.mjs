@@ -8,6 +8,7 @@ import { Readable } from "node:stream";
 import test from "node:test";
 import {
   LOCK_BUSY_EXIT_CODE,
+  buildLockedReenterArgs,
   ensureMacHost,
   findInPath,
   materializeHostFromTarball,
@@ -945,4 +946,51 @@ test("wrangler fallback passes --content-type and --cache-control for immutable 
   assert.ok(new URL(probedUrl).searchParams.get("cb"), "probeRemoteBuildJson must include cb= query param");
   assert.equal((await probeRemoteBuildJson("https://r2.test/dev/k/build.json", async () => ({ ok: false, status: 500 }))).state, "error");
   assert.equal((await probeRemoteBuildJson("https://r2.test/dev/k/build.json", async () => ({ ok: true, status: 200, json: async () => ({ bad: true }) }))).state, "error");
+});
+
+test("ensureMacHost --allow-args-change defaults false and forwards through lock re-entry and build-mac-host.mjs", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-ensure-allow-args-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const hostsDir = path.join(tmp, "hosts");
+
+  const defOpts = parseEnsureArgs(["--no-lock", "--hosts-dir", hostsDir], { repoDir: tmp, env: {}, homeDir: tmp, existsSync: () => false });
+  assert.equal(defOpts.allowArgsChange, false);
+  assert.equal(buildLockedReenterArgs(defOpts, "k1", path.join(tmp, "r.json")).includes("--allow-args-change"), false);
+
+  const allowOpts = parseEnsureArgs(["--no-lock", "--hosts-dir", hostsDir, "--allow-args-change"], {
+    repoDir: tmp,
+    env: {},
+    homeDir: tmp,
+    existsSync: () => false,
+  });
+  assert.equal(allowOpts.allowArgsChange, true);
+  assert.ok(buildLockedReenterArgs(allowOpts, "k1", path.join(tmp, "r.json")).includes("--allow-args-change"));
+
+  for (const allowArgsChange of [false, true]) {
+    const buildMacArgs = [];
+    const opts = parseEnsureArgs(
+      ["--no-lock", "--hosts-dir", hostsDir, "--r2-base-url", "https://r2.test", ...(allowArgsChange ? ["--allow-args-change"] : [])],
+      { repoDir: tmp, env: {}, homeDir: tmp, existsSync: () => false },
+    );
+    await assert.rejects(
+      ensureMacHost(opts, {
+        computeKey: () => FAKE_KEY_INFO,
+        fetchImpl: async () => ({ ok: false, status: 404 }),
+        existsSync: fs.existsSync,
+        run: (cmd, args) => {
+          if (cmd === "git" && args.includes("rev-parse")) return `${FAKE_KEY_INFO.zanCommit}\n`;
+          if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+            buildMacArgs.push(args);
+            throw new Error("STOP_AFTER_BUILD_MAC_HOST");
+          }
+          return "";
+        },
+        log: () => {},
+        env: {},
+      }),
+      /STOP_AFTER_BUILD_MAC_HOST/,
+    );
+    assert.equal(buildMacArgs.length, 1);
+    assert.equal(buildMacArgs[0].includes("--allow-args-change"), allowArgsChange);
+  }
 });

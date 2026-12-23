@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Offline unit tests for check-pr-budget.sh 4f Win32 SDK header ordering gate."""
+"""Offline unit tests for check-pr-budget.sh (4a Widevine boundary & 4f Win32 SDK header ordering gates)."""
 
 from __future__ import annotations
 
 import contextlib
 import io
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -376,7 +378,7 @@ def main() -> int:
             encoding="utf-8",
         )
         subprocess.run(["git", "add", "."], cwd=td_path, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=td_path, check=True)
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "base"], cwd=td_path, check=True)
 
         # Adding safe forms (comment, string, parenthesized, NOMINMAX .cc, #ifndef NOMINMAX .cc) passes.
         (ov / "safe.hpp").write_text(
@@ -485,8 +487,129 @@ def main() -> int:
     )
     assert res_repo.returncode == 0, f"real repo failed Win32 header check: {res_repo.stderr!r}"
 
-    print("CHECK_PR_BUDGET_WIN_SDK_HEADER_GATE_PASS (11/11 cases)")
+    # 12. Rule 4a Widevine boundary gate in check-pr-budget.sh (POSIX).
+    ran = 11
+    if sys.platform != "win32":
+        test_widevine_rule_4a()
+        ran = 12
+
+    print(f"CHECK_PR_BUDGET_GATE_PASS ({ran}/{ran} cases)")
     return 0
+
+
+def test_widevine_rule_4a() -> None:
+    with tempfile.TemporaryDirectory(prefix="zan_widevine_4a_") as td:
+        repo = pathlib.Path(td) / "repo"
+        tmp_sub = pathlib.Path(td) / "tmp"
+        repo.mkdir()
+        tmp_sub.mkdir()
+        for rel in (
+            "ui/scripts/check-pr-budget.sh",
+            "ui/scripts/check_win_sdk_headers.py",
+            "ui/scripts/check_retired_name.py",
+            "ui/scripts/check_contrast_workarounds.py",
+            "ui/scripts/check_macos_platform.py",
+            "engine/scripts/patch-manifest.mjs",
+            "engine/scripts/patch-manifest.test.mjs",
+            "engine/scripts/verify-child-probe-binding.mjs",
+            "engine/scripts/engine-build-id.mjs",
+            "engine/scripts/gen-args.mjs",
+            "engine/patches",
+            "engine/overlay",
+            "engine/gn",
+            "engine/VERSION",
+            "engine-manifest.json",
+        ):
+            src = ROOT / rel
+            dst = repo / rel
+            if src.is_dir():
+                shutil.copytree(src, dst)
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
+        stub_cxx = repo / "stub-cxx"
+        stub_cxx.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo clang; exit 0; fi\nexit 0\n', encoding="utf-8")
+        stub_cxx.chmod(0o755)
+
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "base"],
+            cwd=repo,
+            check=True,
+        )
+        base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+        env = {
+            **os.environ,
+            "CXX": str(stub_cxx),
+            "TMPDIR": str(tmp_sub),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "ZAN_ENGINE_FREEZE": "",
+            "EVENT_NAME": "pull_request",
+        }
+
+        def run_budget() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["bash", str(repo / "ui/scripts/check-pr-budget.sh"), "--require-base", base_sha],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+
+        def reset_repo() -> None:
+            subprocess.run(["git", "reset", "--hard", "-q", base_sha], cwd=repo, check=True)
+            subprocess.run(["git", "clean", "-fdq"], cwd=repo, check=True)
+
+        # Positive 1: current engine/gn/common.gn with `enable_widevine = true` passes.
+        ok = run_budget()
+        assert ok.returncode == 0, f"expected rule 4a pass for enable_widevine = true, got rc={ok.returncode}\n{ok.stderr}"
+
+        # Positive 2: Widevine doc link under docs/ and non-widevine .crx under docs/ are allowed.
+        (repo / "docs").mkdir(parents=True, exist_ok=True)
+        (repo / "docs" / "note.md").write_text("See https://example.com/widevine-docs for background.\n", encoding="utf-8")
+        (repo / "docs" / "sample_ext.crx").write_text("fake-extension\n", encoding="utf-8")
+        subprocess.run(["git", "add", "docs/note.md", "docs/sample_ext.crx"], cwd=repo, check=True)
+        ok_docs = run_budget()
+        assert ok_docs.returncode == 0, f"expected docs/ widevine URL & non-widevine .crx to pass, got rc={ok_docs.returncode}\n{ok_docs.stderr}"
+
+        # Negative cases: each must be rejected with its specific rule 4a error.
+        negatives = [
+            ("bundle_widevine_cdm=true", "engine/gn/common.gn", "bundle_widevine_cdm = true\n", True, "ERROR: rule 4a: forbidden GN assignment"),
+            ("host_verification=true", "engine/gn/common.gn", "enable_widevine_cdm_host_verification = true\n", True, "ERROR: rule 4a: forbidden GN assignment"),
+            ("cdm_host_verification=true", "engine/gn/profiles/release.gn", "enable_cdm_host_verification = true\n", True, "ERROR: rule 4a: forbidden GN assignment"),
+            ("cdm_host_verification_paren_true", "engine/gn/profiles/release.gn", "enable_cdm_host_verification = (true)\n", True, "ERROR: rule 4a: forbidden GN assignment"),
+            ("cdm_host_verification_multiline_1", "engine/gn/profiles/release.gn", "enable_cdm_host_verification =\n  1\n", True, "ERROR: rule 4a: forbidden GN assignment"),
+            ("is_chrome_branded=true", "engine/gn/common.gn", "is_chrome_branded = true\n", True, "ERROR: rule 4a: forbidden GN assignment"),
+            ("is_chrome_branded=1", "engine/gn/common.gn", "is_chrome_branded = 1\n", True, "ERROR: rule 4a: forbidden GN assignment"),
+            ("is_chrome_for_testing_branded=true", "engine/gn/profiles/release.gn", "is_chrome_for_testing_branded = true\n", True, "ERROR: rule 4a: forbidden GN assignment"),
+            ("is_chrome_for_testing_branded_paren", "engine/gn/common.gn", "is_chrome_for_testing_branded = (true)\n", True, "ERROR: rule 4a: forbidden GN assignment"),
+            ("enable_widevine=false", "engine/gn/common.gn", "enable_widevine = false\n", True, "ERROR: rule 4a: engine/gn/common.gn may only set 'enable_widevine = true'"),
+            ("duplicate_enable_widevine", "engine/gn/common.gn", "enable_widevine = true\n", True, "ERROR: rule 4a: duplicate 'enable_widevine = true'"),
+            ("custom_cdm_url", "scripts/tmp_url.mjs", "const u = 'https://dl.google.com/widevine-cdm/latest.zip';\n", False, "ERROR: rule 4a: forbidden custom Widevine CDM URL"),
+            ("scripts_widevine", "scripts/tmp_wv.mjs", "// fetch widevine cdm\n", False, "ERROR: rule 4a: Widevine reference outside engine/gn/common.gn"),
+            ("ui_widevine", "ui/tmp_wv.txt", "widevine\n", False, "ERROR: rule 4a: Widevine reference outside engine/gn/common.gn"),
+            ("engine_patch_widevine", "engine/patches/tmp_wv.txt", "enable_widevine = true\n", False, "ERROR: rule 4a: Widevine reference outside engine/gn/common.gn"),
+            ("tracked_cdm_binary", "engine/libwidevinecdm.dylib", "fake-binary\n", False, "ERROR: rule 4a: closed-source CDM or binary artifact tracked"),
+            ("tracked_non_ascii_binary", "engine/测试_widevine.crx", "fake-crx\n", False, "ERROR: rule 4a: closed-source CDM or binary artifact tracked"),
+        ]
+        for label, rel_path, content, append, want_err in negatives:
+            reset_repo()
+            target = repo / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if append:
+                target.write_text(target.read_text(encoding="utf-8") + content, encoding="utf-8")
+            else:
+                target.write_text(content, encoding="utf-8")
+            subprocess.run(["git", "add", rel_path], cwd=repo, check=True)
+            res = run_budget()
+            assert res.returncode != 0, f"expected rule 4a to reject {label}, but got rc=0"
+            assert want_err in res.stderr, f"expected {want_err!r} in stderr for {label}, got: {res.stderr!r}"
 
 
 if __name__ == "__main__":

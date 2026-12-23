@@ -107,6 +107,7 @@ export function buildLockedReenterArgs(
     ...(opts.prevEngineVersion ? ["--prev-engine-version", opts.prevEngineVersion] : []),
     ...(opts.expectedChromiumCommit ? ["--allow-chromium-commit", opts.expectedChromiumCommit] : []),
     ...(opts.manifestOut ? ["--manifest-out", opts.manifestOut] : []),
+    ...(opts.allowArgsChange ? ["--allow-args-change"] : []),
     ...(opts.skipCompile ? ["--skip-compile"] : []),
     ...(opts.uploadSymbols ? ["--upload-symbols"] : []),
   ];
@@ -153,6 +154,7 @@ export function parseBuildArgs(
     allowChromiumCommit: "",
     gnProfile: "default",
     manifestOut: "",
+    allowArgsChange: false,
     noLock: false,
     skipCompile: false,
     uploadSymbols: false,
@@ -177,6 +179,8 @@ export function parseBuildArgs(
     const a = argv[i];
     if (a === "--no-lock") {
       flags.noLock = true;
+    } else if (a === "--allow-args-change") {
+      flags.allowArgsChange = true;
     } else if (a === "--skip-compile") {
       flags.skipCompile = true;
     } else if (a === "--upload-symbols") {
@@ -238,6 +242,7 @@ export function parseBuildArgs(
     manifestOut,
     gitCachePath,
     lockCmd,
+    allowArgsChange: flags.allowArgsChange,
     noLock: flags.noLock,
     skipCompile: flags.skipCompile,
     uploadSymbols: flags.uploadSymbols,
@@ -417,6 +422,7 @@ export function runMacHostBuild(
     manifestOut: opts.manifestOut || null,
     gitCachePath: gitCachePath || null,
     lockCmd: lockCmd || null,
+    allowArgsChange: Boolean(opts.allowArgsChange),
     skipCompile: opts.skipCompile,
     uploadSymbols: Boolean(opts.uploadSymbols),
     prevTarball: opts.prevTarball || null,
@@ -429,7 +435,7 @@ export function runMacHostBuild(
         : [
             `verify Chromium HEAD === ${opts.expectedChromiumCommit}`,
             "snapshot mtimes, reset tree, apply patch-manifest.mjs twice, restore unchanged mtimes",
-            `gen-args.mjs mac --profile ${opts.gnProfile}`,
+            `gen-args.mjs mac --profile ${opts.gnProfile}${opts.allowArgsChange ? " --force" : ""}`,
             "gn gen out/Release",
             "gn check out/Release //chrome/browser/ui/zan:*",
             `${compileCmd.bin} ${compileCmd.args.join(" ")}`,
@@ -511,7 +517,14 @@ export function runMacHostBuild(
     const argsGnPath = path.join(opts.chromiumSrc, "out", "Release", "args.gn");
     run(
       process.execPath,
-      [path.join(opts.repoDir, "engine", "scripts", "gen-args.mjs"), "mac", argsGnPath, "--profile", opts.gnProfile],
+      [
+        path.join(opts.repoDir, "engine", "scripts", "gen-args.mjs"),
+        "mac",
+        argsGnPath,
+        "--profile",
+        opts.gnProfile,
+        ...(opts.allowArgsChange ? ["--force"] : []),
+      ],
       { stdio: "inherit", env: buildEnv },
     );
     run("gn", ["gen", "out/Release"], { cwd: opts.chromiumSrc, stdio: "inherit", env: buildEnv });

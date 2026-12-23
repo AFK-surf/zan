@@ -8,6 +8,9 @@ symbol_level = 0
 treat_warnings_as_errors = false
 proprietary_codecs = true
 ffmpeg_branding = "Chrome"
+# Basic Widevine L3 via Chromium's Component Updater (`enable_widevine_cdm_component = true`);
+# non-Chrome branding keeps `bundle_widevine_cdm = false` and `enable_widevine_cdm_host_verification = false` (no bundled CDM, no VMP).
+enable_widevine = true
 enable_remoting = false
 cc_wrapper = ""
 use_remoteexec = false

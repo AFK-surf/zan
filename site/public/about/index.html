@@ -98,7 +98,7 @@
       <div class="ab-body">
         <p>Zan is MIT-licensed and developed in the open at <a class="ab-repo" href="https://github.com/AFK-surf/zan">github.com/AFK-surf/zan</a>. Because the interface is its own program, it improves in small, fast releases without waiting on a Chromium rebuild.</p>
         <p>Updates arrive as <code>.zdelta</code> patches of about 10–16&nbsp;MB, not a fresh download of several hundred, and Zan checks each one against an Ed25519 signature before applying it.</p>
-        <p class="ab-limits">Zan runs on macOS with Apple Silicon and on Windows x64. It does not include Widevine DRM, so some streaming services will not play protected video. There is no built-in ad blocker (use the extension you trust) and no mobile app or sync.</p>
+        <p class="ab-limits">Zan runs on macOS with Apple Silicon and on Windows x64. It does not bundle closed-source CDM binaries or enable commercial VMP or hardware DRM; Chromium’s Component Updater can fetch basic Widevine L3 on demand for L3 sites such as Spotify Web (taking effect with the next engine host build), while strict DRM services such as Netflix and Disney+ are not supported. There is no built-in ad blocker (use the extension you trust) and no mobile app or sync.</p>
       </div>
     </section>
 
