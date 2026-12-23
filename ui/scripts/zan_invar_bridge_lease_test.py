@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from cpp_host_harness import cas_check_call, run_capture
+from cpp_host_harness import cas_build, cas_check_call, run_capture
 
 ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = "ui/packages/zan_shell/src/zan_invar_bridge.c"
@@ -112,21 +112,29 @@ def parity_targets(td: str) -> list:
     os.makedirs(shim, exist_ok=True)
     for h, text in _WIN32_SHIM.items():
         Path(shim, h).write_text(text, encoding="utf-8")
-    return [(platform.system().lower(), []), ("win32", [*_WIN32_TARGET, "-isystem", shim])]
+    return [(platform.system().lower(), []), ("win32", [*_WIN32_TARGET, "-I", shim])]
 
 
-def _compile_ir(probe: Path, includes: list, flags: list, td: str, tag: str):
+def _compile_ir(probe: Path, includes: list, flags: list, td: str, tag: str, *,
+                cas_work: str | None = None):
     out = os.path.join(td, f"{tag}.ll")
     cmd = [_ir_cc(), "-std=c11", "-Wall", "-Wextra", "-Werror", "-S", "-emit-llvm", "-O0",
            *[f"-I{i}" for i in includes], *flags, str(probe), "-o", out]
-    run = run_capture(cmd, prefix="zan_bridge_ir_")
-    if run.returncode != 0:
-        return None, f"{tag} (rc={run.returncode}, hex=0x{run.returncode & 0xFFFFFFFF:08x}): {' '.join(cmd)}\n{run.stdout}"
+
+    def _run_ir(run_cmd):
+        proc = run_capture(run_cmd, prefix="zan_bridge_ir_")
+        return proc.returncode, proc.stdout
+
+    # Only IR declaration/definition symbols are scanned from `out`, so the
+    # source_filename comment inside the .ll file does not affect behavior.
+    rc, output, _ = cas_build(cmd, out, work=cas_work or td, run=_run_ir)
+    if rc != 0:
+        return None, f"{tag} (rc={rc}, hex=0x{rc & 0xFFFFFFFF:08x}): {' '.join(cmd)}\n{output}"
     return Path(out).read_text(encoding="utf-8"), None
 
 
 def check_bridge_extern_stub_parity(probe: Path, includes: list, td: str,
-                                    extras=_EXTRA_MACROS):
+                                    extras=_EXTRA_MACROS, *, cas_work: str | None = None):
     """Compiles the probe (which #includes the bridge) to LLVM IR with clang
     for each target x {default, each extra macro}: an IR `declare` or
     `= external global` of an mb_render_*/mb_embed_*/zan_pion_* symbol is a
@@ -143,7 +151,8 @@ def check_bridge_extern_stub_parity(probe: Path, includes: list, td: str,
     # schedule test scripts in parallel; nested ThreadPoolExecutors spawning bursts
     # of clang subprocesses are a suspected contributor to intermittent Windows
     # 0xC0020043 crashes, so eliminate the nested burst and emit stage/rc diagnostics.
-    results = [(tag, *_compile_ir(probe, includes, job_flags, td, tag)) for tag, job_flags in jobs]
+    work = cas_work or td
+    results = [(tag, *_compile_ir(probe, includes, job_flags, td, tag, cas_work=work)) for tag, job_flags in jobs]
     missing, errors, stubbed = [], [], set()
     for tag, ir, err in results:
         if err:
@@ -239,7 +248,9 @@ void zan_pion_tick(void) {}
          ["mb_render_is_software_fallback"]),
     ]
     with tempfile.TemporaryDirectory() as td:
-        Path(td, "bridge.c").write_text(bridge, encoding="utf-8")
+        shared = os.path.join(td, "shared")
+        os.makedirs(shared, exist_ok=True)
+        Path(shared, "bridge.c").write_text(bridge, encoding="utf-8")
         results = []
         for idx, (name, probe_src, want) in enumerate(cases):
             d = os.path.join(td, f"case_{idx:02d}")
@@ -247,7 +258,7 @@ void zan_pion_tick(void) {}
             probe = Path(d, "probe.c")
             probe.write_text(probe_src, encoding="utf-8")
             missing, errors, _ = check_bridge_extern_stub_parity(
-                probe, [td, str(abi_include)], d, extras=())
+                probe, [shared, str(abi_include)], d, extras=(), cas_work=td)
             results.append((name, missing, errors, want))
     for name, missing, errors, want in results:
         if errors:
@@ -290,14 +301,26 @@ def main() -> int:
     else:
         libs = []
     with tempfile.TemporaryDirectory() as td:
+        obj = os.path.join(td, "probe.o")
         out = os.path.join(td, "probe.exe" if sys_name == "Windows" else "probe")
-        compile_cmd = [cc, *flags, str(probe), "-o", out, *libs]
+        compile_cmd = [cc, *flags, "-c", str(probe), "-o", obj]
+        link_flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sys_name in ("Darwin", "Linux") else []
+        link_cmd = [cc, *link_flags, obj, "-o", out, *libs]
         try:
-            cas_check_call(compile_cmd, out, work=td)
+            cas_check_call(compile_cmd, obj, work=td)
         except subprocess.CalledProcessError as exc:
             print(
                 f"zan_invar_bridge_lease_test: probe compile failed "
                 f"(rc={exc.returncode}, hex=0x{exc.returncode & 0xFFFFFFFF:08x}): {' '.join(compile_cmd)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        link = run_capture(link_cmd, prefix="zan_bridge_link_")
+        if link.returncode != 0:
+            print(
+                f"zan_invar_bridge_lease_test: probe link failed "
+                f"(rc={link.returncode}, hex=0x{link.returncode & 0xFFFFFFFF:08x}): {' '.join(link_cmd)}\n{link.stdout}",
                 file=sys.stderr,
                 flush=True,
             )
