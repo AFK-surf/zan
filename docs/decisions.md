@@ -18,12 +18,13 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | ADR-012 | Arch | Windows split remote UI host + D3D11 GPU replay (`zan_remote.dll` + `zan_invar_gpu.dll`) | Proposed | 2026-12-21 | #1030, #1035, #1036, #1051, #1056, #1059, #1060, #1097, #1111 |
 | ADR-013 | Arch | macOS GPU replay reports back to the UI host, and grants 3D pipelines | Proposed | 2026-12-20 | `engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h`, `engine/patches/0012-mac-gpu.patch` |
 | PDR-001 | Product | Headerless Arc-style Peek card + floating right 3-disc rail | Accepted | 2026-12-16 | #620 |
-| PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Accepted | 2026-12-16 | #580, #576 |
+| PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Superseded in part by PDR-008 | 2026-12-16 | #580, #576 |
 | PDR-003 | Product | Native Arc-style top address toolbar + Little Zan link window | Accepted | 2026-12-17 | #601, #645 |
 | PDR-004 | Product | Reference-first UX parity + permanent exclusions | Accepted | 2026-12-18 | `AGENTS.md` |
 | PDR-005 | Product | Keep `chrome://settings` as an explicit fallback entry | Accepted | 2026-12-18 | `overlay_view.pion` |
 | PDR-006 | Product | First run: an opening over the desktop, then Welcome and import in one window | Proposed | 2026-12-21 | `ui/packages/zan_shell/src/onboarding.pion`, `ZanOverlayWidget::ShowWelcome` |
 | PDR-007 | Product | A pinned tab stands for its page, and belongs to its Profile | Proposed | 2026-12-22 | `pinned_row.pion`, `ZanInvarSidebar::SyncPins` |
+| PDR-008 | Product | Collapsed icon-rail sidebar (52 DIP, Top Address Toolbar subordinate, Model Y + 2B) | Accepted | 2026-12-23 | `docs/decisions.md`, `zan_sidebar_mode_policy.h` |
 
 Rules:
 - Add an entry in the same PR that lands a new architecture, packaging/release, or product-shape decision; never renumber IDs.
@@ -146,7 +147,7 @@ Rules:
 
 ## PDR-002 — Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar
 
-- **Status**: Accepted · **Date**: 2026-12-16 · **Ref**: `39745378` (#580), `1c5f8de7` (#576)
+- **Status**: Superseded in part by PDR-008 · **Date**: 2026-12-16 · **Ref**: `39745378` (#580), `1c5f8de7` (#576)
 - **Decision**: The sidebar is either expanded (left, Arc-style) or hidden. The collapsed icon rail is disabled (`kCollapsedSidebarEnabled = false`; persisted `"icon_rail"` resolves to Arc) and its Settings rows are hidden. The right-hand Edge-style Web App sidebar is removed (ABI bit 7 stays reserved).
 - **Why**: Fewer sidebar modes to keep at Arc parity; one left sidebar layout.
 - **Supersedes**: icon rail on the right edge (`233f4622`); right Web App sidebar (`bcddf1f1`, `6f826fad`).
@@ -186,3 +187,16 @@ Rules:
 - **Decision**: As in Arc, a pinned tab keeps the URL it was pinned at. On another page its row shows a slash after that page's icon, and the icon's end of the row is the way back ("Back to Pinned URL"). Unloaded or restarted, it is its pinned page again, the page it was on behind it. Its menu replaces the pinned URL with the current one, and names it; a name stays wherever the tab goes. Pins are kept with the Profile, so each of its windows lists them all, those it has no tab for as unloaded rows.
 - **Why**: The session alone lost pins with their window, and brought back whatever page they had wandered to.
 - **Consequences**: Closing a window leaves its pins; closing or unpinning one takes it from the Profile, and another window's tab of it stays open unpinned. A wandered row says the page it is on, not its pin's title.
+
+## PDR-008 — Collapsed icon-rail sidebar (52 DIP, Top Address Toolbar subordinate, Model Y + 2B)
+
+- **Status**: Accepted · **Date**: 2026-12-23 · **Ref**: `engine/overlay/chrome/browser/ui/zan/zan_sidebar_mode_policy.h`, `engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h`
+- **Supersedes**: PDR-002 (icon-rail prohibition only; right-hand Web App sidebar and right-edge sidebar placement remain permanently excluded)
+- **Decision**: Reintroduce collapsed icon-rail mode strictly as a **collapsed state** (not a static expanded style), subordinate to an effective native Top Address Toolbar (PDR-003):
+  - **Scope & Settings**: Default OFF. Exposed only as a subordinate option under Top Address Toolbar ("Keep tab icons when sidebar is collapsed"). When Top Address Toolbar is turned OFF (or unavailable), the rail is automatically inactive and falls back to Arc 0px hidden while preserving the stored preference. Fullscreen keeps existing 0px hidden behavior; member windows never show a rail. Legacy persisted `zan.sidebar_mode = "icon_rail"` continues resolving to Arc so upgrades never silently enable the rail.
+  - **Geometry & Motion (Model Y)**: Resting collapsed width is `52 DIP` (real surface width, zero over-wide native clipping or per-frame `SetWindowRgn` hacks; preserves `ADR-007` Windows child-HWND fallback and `ADR-012` remote host parity). Hovering when `Expand Sidebar on Hover` is ON reuses the existing Arc floating flyout card over the page with zero web reflow (`R = 52`), and pinning reuses the existing `zan_pin_handoff` to dock into the exact same wide Arc sidebar with zero layout jump.
+  - **Button Ownership (2B)**: The `52 DIP` rail pins a single Expand button at its top, with Windows `Zan Menu (...)` directly below it (`Alt+F`/`F10` also opens it instead of being swallowed when collapsed); the Top Address Toolbar does not churn its fold button between `52 DIP` rail, flyout, and pinned states (it shows Toggle Sidebar only in 0px hidden mode).
+  - **Clean Slate**: Remove legacy `#471/#474/#475` right-edge sidebar (`zan.sidebar_side`), static 60 DIP `uncollapsed_width` hijacking, and mode-level resize disabling before landing the new collapsed-width engine path.
+  - **ABI & Note on Bit 7**: Negotiate via a dedicated `ZAN_INVAR_CAP_*` bit across both local bridge and macOS/Windows remote hosts (ADR-001, ADR-002, ADR-012) so older/newer host-shell pairs safely degrade to `R = 0`. (Historical note: bit 7 referenced in PDR-002 is now `ZAN_INVAR_CAP_OMNIBOX_DELTA` in `zan_invar_abi.h`.)
+- **Why**: The retired `#471/#474/#475` icon rail failed because it hijacked expanded width to a static 60pt column without hover-flyout or a top address bar, and exploded settings with Left/Right placement. Gating collapsed icons on an active native Top Address Toolbar and reusing the existing Arc flyout card eliminates those conflicts and keeps a single left-edge sidebar architecture.
+- **Consequences (Real-Window Go/No-Go Gate)**: Because Arc's wide sidebar renders Favorites as a 2–3 column grid and Split View side-by-side whereas the `52 DIP` rail stacks them vertically (up to ~168 DIP vertical delta with 6 Favorites + 1 Split pair), **the user-facing Settings toggle must NOT be exposed until real macOS and Windows Chromium windows pass live verification** across 0/6/9 Favorites, Split View, long lists, fast click, hover-and-click, drag-to-reorder/split, rapid reverse, RTL, DPI scaling, fullscreen, and Windows Snap/static-strip fallback without mis-clicking a shifted tab on a stationary pointer. Masking shift bugs via swallowed first clicks, hidden-target redirection, or inflated hover delays is explicitly forbidden; if real-window feel fails the gate, stop at the dev-flagged prototype rather than shipping a degraded setting.
