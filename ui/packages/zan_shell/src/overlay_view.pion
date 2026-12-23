@@ -3145,6 +3145,10 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
     fn() { omni_sig.get() },
   )
   lg::provide_dark_by(root, fn() { Some((model.dark)()) })
+  // Host-owned transient overlay window hides and parks immediately on overlayClose;
+  // closing panels must settle at once instead of leaving an unseen exit animation
+  // frozen in the parked surface to flash over the next overlay (e.g. Cmd+T).
+  shell_ui::shell_instant_close.provide_is(root, true)
   // (a private window's panels take its look too: shell_ui::shell_private_window)
   zan_follow_private(root, store)
   zan_track_window_omnibox_surface(root, store)

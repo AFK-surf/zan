@@ -171,3 +171,72 @@ test "build_settings_panel: lazy mount, warm keep-alive (builder count == 1 acro
     t.dispose()
   })
 }
+
+test "build_settings_panel: shell_instant_close settles dormant immediately on Escape and close button without ghost scrim" {
+  test_state::isolated(fn() {
+    let open = signals::signal(false)
+    let active_tab = signals::signal(SETTINGS_TAB_GENERAL)
+    let open_seq = signals::signal(0)
+    let banner_builds : signals::Ref[Int] = ui::ref_new(0)
+    let shade_seen : signals::Ref[Int] = ui::ref_new(-1)
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        shell_instant_close.provide_is(root, true)
+        card_observer.provide_is(root, Some(CardObserver::{
+          shade: fn(alpha) { shade_seen.v = alpha },
+          card: fn(_card, _rests, _settings, _outset) { () },
+        }))
+        build_settings_panel(
+          root,
+          SettingsPanelProps::{
+            open: fn() { open.get() },
+            dark: fn() { false },
+            active_tab: active_tab,
+            filter_field: None,
+            on_close: fn() -> Unit { open.set(false) },
+          },
+          banner=Some(fn(_pane : view::View) -> Unit { banner_builds.v = banner_builds.v + 1 }),
+          open_seq=fn() { open_seq.get() },
+        )
+      },
+      w=1280.0,
+      h=720.0,
+      theme=lg::ui_theme,
+    )
+    t.draw()
+
+    // Open Settings and settle.
+    open_seq.set(1)
+    open.set(true)
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(banner_builds.v == 1, "first open builds Settings once")
+    debug_assert(shade_seen.v > 0, "open Settings reports positive scrim shade (\{shade_seen.v})")
+
+    // Close via Escape: must become dormant immediately on the very next frame (no 120ms tail).
+    shade_seen.v = -1
+    t.key(ui::key_escape)
+    t.frame(ms=5.0)
+    debug_assert(!open.get(), "Escape must close Settings")
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is None, "shell_instant_close must put Settings dormant immediately")
+    debug_assert(shade_seen.v <= 0, "dormant Settings must not paint scrim on next frame (got shade=\{shade_seen.v})")
+
+    // Reopen still reuses warm subtree with 0 rebuild.
+    open_seq.set(2)
+    open.set(true)
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(banner_builds.v == 1, "reopen after instant close must still reuse warm Settings")
+
+    // Close via Close Settings button: must also become dormant immediately.
+    shade_seen.v = -1
+    t.click(view::Role::Button, label="Close Settings")
+    t.frame(ms=5.0)
+    debug_assert(!open.get(), "Close button must close Settings")
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is None, "Close button with shell_instant_close must put Settings dormant immediately")
+    debug_assert(shade_seen.v <= 0, "Close button must not leave scrim painting on next frame (got shade=\{shade_seen.v})")
+
+    t.dispose()
+  })
+}
