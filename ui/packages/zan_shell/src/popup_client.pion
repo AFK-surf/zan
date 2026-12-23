@@ -209,9 +209,10 @@ fn SidebarStore::measure_popup_opener(self : SidebarStore, height : Int) -> Unit
 
 fn SidebarStore::submit_popup_if_ready(self : SidebarStore, req : PopupAttempt) -> Unit {
   let card_w = if req.kind == "app" { APP_MENU_CARD_W } else { 196 }
+  let shadow = if req.kind == "app" { APP_MENU_SHADOW } else { POPUP_MENU_SHADOW }
   guard !req.submitted && self.context_menu_kind.untracked() == req.kind &&
       self.context_menu_target_id.untracked() == req.target && req.area is Some(area) &&
-      popup_placement(area, req.anchor, card_w, req.card_height, 8) is Some(bounds) else { return }
+      popup_placement(area, req.anchor, card_w, req.card_height, shadow) is Some(bounds) else { return }
   req.submitted = true
   (self.invoke)("popupOpen", popup_open_json(req.id, req.id, req.kind, req.target,
     req.keyboard, req.anchor, bounds))
@@ -376,7 +377,10 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
   build_context_menu_surface(root, store,
     fn() { match current() { Some(m) => m.kind; None => "" } },
     fn() { match current() { Some(m) => m.target; None => "" } },
-    fn() { (8.0, 8.0) }, fn() { (root.window_w(), root.window_h()) },
+    fn() {
+      let s = if current() is Some(m) && m.kind == "app" { APP_MENU_SHADOW.to_double() } else { POPUP_MENU_SHADOW_D }
+      (s, s)
+    }, fn() { (root.window_w(), root.window_h()) },
     fn(escape) { close(if escape { "escape" } else { "action" }) },
     outside=Some(fn() { close("outside") }),
     keys_by=fn() { match current() { Some(m) => m.keyboard; None => false } },
@@ -409,14 +413,16 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
     anchors_all=true,
     own_window=true,
     action_store~,
-    // (the window hangs its card 8pt in from its edges at the point the host placed it beside the anchor: the card
+    // (the window hangs its card `shadow` pt in from its edges at the point the host placed it beside the anchor: the card
     // unfolds from that anchor's point of it, below the pointer or flipped above it alike)
     pivot_by=Some(fn() {
       match current() {
         Some(m) => {
           let (a, b) = (m.anchor, m.bounds)
+          let s = if m.kind == "app" { APP_MENU_SHADOW } else { POPUP_MENU_SHADOW }
+          let sd = s.to_double()
           shell_ui::shell_menu_pivot(a.x.to_double() + a.w.to_double() / 2.0, a.y.to_double() + a.h.to_double() / 2.0,
-            b.x.to_double() + 8.0, b.y.to_double() + 8.0, (b.w - 16).to_double(), (b.h - 16).to_double())
+            b.x.to_double() + sd, b.y.to_double() + sd, (b.w - 2 * s).to_double(), (b.h - 2 * s).to_double())
         }
         None => (0.0, 0.0)
       }
@@ -432,7 +438,7 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
     }),
     measured=Some(fn(h) {
       guard store.popup.surface.untracked() is Some(m) && m.kind != "app" &&
-        popup_placement(m.area, m.anchor, 196, h, 8) is Some(bounds) else { return }
+        popup_placement(m.area, m.anchor, 196, h, POPUP_MENU_SHADOW) is Some(bounds) else { return }
       if m.bounds != bounds && store.popup.sent_bounds.v != Some(bounds) {
         store.popup.sent_bounds.v = Some(bounds)
         (store.invoke)("popupUpdate", m.message("", Some(bounds)))

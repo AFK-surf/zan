@@ -44,6 +44,7 @@ fn zan_menu_card_surface(
   own_window~ : Bool,
   shown~ : () -> Bool = fn() { true },
   reopen_key~ : () -> String = fn() { "" },
+  shadow_room~ : Double = 8.0,
 ) -> Unit {
   if !own_window || (ui::platform() != 3 && !proto::keys_are_macos(ui::platform())) {
     card
@@ -51,7 +52,7 @@ fn zan_menu_card_surface(
     .clips(view::Live::Is(true))
     .ground(view::Live::By(fn() { sidebar_menu_ground_for(dark()) }))
     .edge(view::Live::By(fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) }))
-    .shadow(view::Live::By(fn() { shell_ui::shell_popover_shadow(dark(), room=8.0) }))
+    .shadow(view::Live::By(fn() { shell_ui::shell_popover_shadow(dark(), room=shadow_room) }))
     .shadow_outside(view::Live::Is(true)) |> ignore
     return
   }
@@ -62,7 +63,15 @@ fn zan_menu_card_surface(
   .clips(view::Live::Is(true))
   .ground(view::Live::By(fn() { if backed.get() { zan_menu_backdrop_tint(dark()) } else { sidebar_menu_ground_for(dark()) } }))
   .edge(view::Live::By(fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) }))
-  .shadow(view::Live::By(fn() { shell_ui::shell_popover_shadow(dark(), room=8.0) }))
+  .shadow(view::Live::By(fn() {
+    // On macOS 26+, NSGlassEffectView renders its own native Liquid Glass drop shadow; skip the
+    // duplicate Invar shadow while backed so the card rim is never double-darkened.
+    if backed.get() && proto::keys_are_macos(ui::platform()) {
+      (0.0, 0.0, 0L)
+    } else {
+      shell_ui::shell_popover_shadow(dark(), room=shadow_room)
+    }
+  }))
   .shadow_outside(view::Live::Is(true)) |> ignore
   zan_menu_follow_backdrop(card, backed, dark, shown, reopen_key)
 }
