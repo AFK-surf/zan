@@ -3,8 +3,11 @@
 #include <utility>
 
 #include "base/auto_reset.h"
+#include "base/files/file_path.h"
 #include "base/functional/bind.h"
+#include "base/location.h"
 #include "base/memory/weak_ptr.h"
+#include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/content_settings/page_specific_content_settings_delegate.h"
 #include "chrome/browser/external_protocol/external_protocol_handler.h"
 #include "chrome/browser/external_protocol/external_protocol_observer.h"
@@ -18,10 +21,14 @@
 #include "components/content_settings/browser/page_specific_content_settings.h"
 #include "components/download/content/factory/navigation_monitor_factory.h"
 #include "components/download/content/public/download_navigation_observer.h"
+#include "components/download/public/common/download_interrupt_reasons.h"
 #include "components/find_in_page/find_tab_helper.h"
 #include "components/permissions/permission_request_manager.h"
 #include "components/web_modal/web_contents_modal_dialog_manager.h"
 #include "components/zoom/zoom_controller.h"
+#include "content/public/browser/download_item_utils.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/gfx/geometry/point.h"
@@ -49,10 +56,20 @@ void ZanStandaloneWebContentsHost::Attach(
       host_widget == host_widget_.get() &&
       content_view == content_view_.get()) {
     on_blocked_changed_ = std::move(on_blocked_changed);
+    active_primary_main_frame_nav_id_.reset();
+    download_auto_close_armed_ = false;
+    ++main_frame_nav_generation_;
+    InvalidatePendingDownloadAutoClose();
     if (host_widget_ && !host_widget_->IsClosed() &&
         !widget_observation_.IsObservingSource(host_widget_)) {
       widget_observation_.Reset();
       widget_observation_.Observe(host_widget_);
+    }
+    if (auto* download_manager = profile->GetDownloadManager();
+        download_manager &&
+        !download_manager_observation_.IsObservingSource(download_manager)) {
+      download_manager_observation_.Reset();
+      download_manager_observation_.Observe(download_manager);
     }
     return;
   }
@@ -70,6 +87,8 @@ void ZanStandaloneWebContentsHost::Attach(
   host_widget_ = host_widget;
   content_view_ = content_view;
   on_blocked_changed_ = std::move(on_blocked_changed);
+  active_primary_main_frame_nav_id_.reset();
+  download_auto_close_armed_ = false;
   Observe(web_contents);
 
   // External protocol launch permission tracking (calls PermitLaunchUrl on
@@ -119,6 +138,10 @@ void ZanStandaloneWebContentsHost::Attach(
   find_in_page::FindTabHelper::CreateForWebContents(web_contents);
   favicon::CreateContentFaviconDriverForWebContents(web_contents);
 
+  if (auto* download_manager = profile->GetDownloadManager()) {
+    download_manager_observation_.Observe(download_manager);
+  }
+
   if (host_widget_ && !host_widget_->IsClosed()) {
     widget_observation_.Observe(host_widget_);
   }
@@ -130,6 +153,11 @@ void ZanStandaloneWebContentsHost::DetachForPromoteOrDestroy(bool for_promote) {
   }
   base::AutoReset<bool> detaching(&detaching_, true);
 
+  active_primary_main_frame_nav_id_.reset();
+  download_auto_close_armed_ = false;
+  ++main_frame_nav_generation_;
+  InvalidatePendingDownloadAutoClose();
+  download_manager_observation_.Reset();
   widget_observation_.Reset();
   Observe(nullptr);
   external_protocol_observer_.reset();
@@ -170,8 +198,172 @@ void ZanStandaloneWebContentsHost::DetachForPromoteOrDestroy(bool for_promote) {
   }
 }
 
+void ZanStandaloneWebContentsHost::DidStartNavigation(
+    content::NavigationHandle* navigation_handle) {
+  if (navigation_handle &&
+      ShouldInvalidateStandaloneDownloadAutoCloseOnNavigation(
+          navigation_handle->IsInPrimaryMainFrame(),
+          navigation_handle->IsSameDocument())) {
+    active_primary_main_frame_nav_id_ = navigation_handle->GetNavigationId();
+    download_auto_close_armed_ = false;
+    ++main_frame_nav_generation_;
+    InvalidatePendingDownloadAutoClose();
+  }
+}
+
+void ZanStandaloneWebContentsHost::DidFinishNavigation(
+    content::NavigationHandle* navigation_handle) {
+  if (!navigation_handle || !navigation_handle->IsInPrimaryMainFrame() ||
+      navigation_handle->IsSameDocument()) {
+    return;
+  }
+  const bool navigation_id_matches =
+      active_primary_main_frame_nav_id_.has_value() &&
+      navigation_handle->GetNavigationId() ==
+          *active_primary_main_frame_nav_id_;
+  if (!navigation_id_matches) {
+    return;
+  }
+  download_auto_close_armed_ =
+      ShouldArmStandaloneDownloadAutoCloseOnNavigationFinish(
+          navigation_handle->IsInPrimaryMainFrame(),
+          navigation_handle->IsSameDocument(), navigation_id_matches,
+          navigation_handle->IsDownload(), navigation_handle->HasCommitted());
+}
+
 void ZanStandaloneWebContentsHost::WebContentsDestroyed() {
   DetachForPromoteOrDestroy();
+}
+
+void ZanStandaloneWebContentsHost::InvalidatePendingDownloadAutoClose() {
+  weak_ptr_factory_.InvalidateWeakPtrs();
+  download_close_scheduled_ = false;
+  download_item_observations_.RemoveAllObservations();
+}
+
+void ZanStandaloneWebContentsHost::OnDownloadCreated(
+    content::DownloadManager* manager,
+    download::DownloadItem* item) {
+  if (detaching_ || !manager ||
+      !download_manager_observation_.IsObservingSource(manager) || !item ||
+      !web_contents_) {
+    return;
+  }
+  const bool web_contents_matches =
+      content::DownloadItemUtils::GetWebContents(item) == web_contents_.get();
+  if (!ShouldObserveStandaloneDownloadItem(download_auto_close_armed_,
+                                           web_contents_matches,
+                                           item->IsTransient(),
+                                           item->IsSavePackageDownload())) {
+    return;
+  }
+  if (!download_item_observations_.IsObservingSource(item)) {
+    download_item_observations_.AddObservation(item);
+  }
+  MaybeAutoCloseForDownload(item);
+  if (item->GetState() != download::DownloadItem::IN_PROGRESS &&
+      download_item_observations_.IsObservingSource(item)) {
+    download_item_observations_.RemoveObservation(item);
+  }
+}
+
+void ZanStandaloneWebContentsHost::ManagerGoingDown(
+    content::DownloadManager* manager) {
+  if (!manager || !download_manager_observation_.IsObservingSource(manager)) {
+    return;
+  }
+  active_primary_main_frame_nav_id_.reset();
+  download_auto_close_armed_ = false;
+  ++main_frame_nav_generation_;
+  InvalidatePendingDownloadAutoClose();
+  download_manager_observation_.Reset();
+}
+
+void ZanStandaloneWebContentsHost::OnDownloadUpdated(
+    download::DownloadItem* item) {
+  if (!item) {
+    return;
+  }
+  MaybeAutoCloseForDownload(item);
+  const bool web_contents_matches =
+      web_contents_ &&
+      content::DownloadItemUtils::GetWebContents(item) == web_contents_.get();
+  if ((item->GetState() != download::DownloadItem::IN_PROGRESS ||
+       !ShouldObserveStandaloneDownloadItem(download_auto_close_armed_,
+                                            web_contents_matches,
+                                            item->IsTransient(),
+                                            item->IsSavePackageDownload())) &&
+      download_item_observations_.IsObservingSource(item)) {
+    download_item_observations_.RemoveObservation(item);
+  }
+}
+
+void ZanStandaloneWebContentsHost::OnDownloadRemoved(
+    download::DownloadItem* item) {
+  if (item && download_item_observations_.IsObservingSource(item)) {
+    download_item_observations_.RemoveObservation(item);
+  }
+}
+
+void ZanStandaloneWebContentsHost::OnDownloadDestroyed(
+    download::DownloadItem* item) {
+  if (item && download_item_observations_.IsObservingSource(item)) {
+    download_item_observations_.RemoveObservation(item);
+  }
+}
+
+void ZanStandaloneWebContentsHost::MaybeAutoCloseForDownload(
+    download::DownloadItem* item) {
+  if (!item || !web_contents_) {
+    return;
+  }
+  const bool is_blocked_with_notification =
+      item->GetLastReason() ==
+          download::DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED &&
+      item->GetInsecureDownloadStatus() !=
+          download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK;
+  const uint64_t expected_generation = main_frame_nav_generation_;
+  const StandaloneDownloadAutoCloseState state{
+      .download_auto_close_armed = download_auto_close_armed_,
+      .web_contents_matches =
+          content::DownloadItemUtils::GetWebContents(item) ==
+          web_contents_.get(),
+      .detaching = detaching_,
+      .close_scheduled = download_close_scheduled_,
+      .is_initial_navigation =
+          web_contents_->GetController().IsInitialNavigation(),
+      .is_save_package_download = item->IsSavePackageDownload(),
+      .is_transient = item->IsTransient(),
+      .is_modal_dialog_active = IsModalDialogActive(),
+      .target_path_determined = !item->GetTargetFilePath().empty(),
+      .is_cancelled = item->GetState() == download::DownloadItem::CANCELLED,
+      .is_blocked_with_notification = is_blocked_with_notification,
+      .expected_navigation_generation = expected_generation,
+      .current_navigation_generation = main_frame_nav_generation_,
+  };
+  if (!ShouldAutoCloseStandaloneOnDownload(state)) {
+    return;
+  }
+  download_close_scheduled_ = true;
+  if (download_item_observations_.IsObservingSource(item)) {
+    download_item_observations_.RemoveObservation(item);
+  }
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&ZanStandaloneWebContentsHost::CloseIfStillEmptyForDownload,
+                     weak_ptr_factory_.GetWeakPtr(), expected_generation));
+}
+
+void ZanStandaloneWebContentsHost::CloseIfStillEmptyForDownload(
+    uint64_t expected_generation) {
+  if (detaching_ || !web_contents_ || !download_auto_close_armed_ ||
+      expected_generation != main_frame_nav_generation_ ||
+      !web_contents_->GetController().IsInitialNavigation() ||
+      IsModalDialogActive()) {
+    download_close_scheduled_ = false;
+    return;
+  }
+  web_contents_->Close();
 }
 
 bool ZanStandaloneWebContentsHost::IsModalDialogActive() const {
