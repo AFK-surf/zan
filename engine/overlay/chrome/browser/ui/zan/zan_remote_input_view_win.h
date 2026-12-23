@@ -4,12 +4,15 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
+#include "chrome/browser/ui/zan/zan_remote_ax_tree.h"
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -17,6 +20,14 @@
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/view.h"
 #include "ui/views/view_targeter_delegate.h"
+
+namespace ui {
+struct AXActionData;
+}  // namespace ui
+
+namespace views {
+class AXVirtualView;
+}  // namespace views
 
 namespace zan {
 
@@ -43,6 +54,11 @@ class ZanRemoteInputViewWin final : public views::View,
     top_resize_passthrough_dip_ = dip > 0 ? dip : 0;
   }
   void SetImeState(bool active, double x, double y, double w, double h);
+  void SyncAxTree(const RemoteAxTree& tree);
+  void ClearAxTree();
+  bool DispatchAxAction(int32_t widget,
+                        std::string_view verb,
+                        std::optional<std::string_view> text = std::nullopt);
   void RequestNativeDrag();
   void SetBlurCallback(base::RepeatingClosure blur) { blur_ = std::move(blur); }
   void SetPopupShortcutTarget(base::RepeatingCallback<void*()> target) {
@@ -67,6 +83,7 @@ class ZanRemoteInputViewWin final : public views::View,
   ui::Cursor GetCursor(const ui::MouseEvent& event) override;
   void OnFocus() override;
   void OnBlur() override;
+  bool HandleAccessibleAction(const ui::AXActionData& action_data) override;
   bool SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) override;
   void OnKeyEvent(ui::KeyEvent* event) override;
 
@@ -155,6 +172,8 @@ class ZanRemoteInputViewWin final : public views::View,
   PopupPointerFocus<bool> pointer_focus_;
   base::RepeatingClosure blur_;
   base::RepeatingCallback<void*()> popup_target_;
+  std::unordered_map<int32_t, raw_ptr<views::AXVirtualView>> ax_nodes_;
+  int32_t focused_ax_id_ = 0;
   base::WeakPtrFactory<ZanRemoteInputViewWin> weak_factory_{this};
 };
 

@@ -122,6 +122,8 @@ typedef struct {
   void (*report)(const uint8_t* bytes, size_t length);
   // Appended for direct UI capability query (guarded via `struct_size`):
   zan_invar_capabilities_fn capabilities;
+  // Appended for Windows remote accessibility actions (guarded via `struct_size`):
+  void (*input_ax_action)(int sid, const char* utf8, size_t length);
 } ZanRemoteWinApi;
 
 typedef const ZanRemoteWinApi* (*zan_remote_win_v1_fn)(void);

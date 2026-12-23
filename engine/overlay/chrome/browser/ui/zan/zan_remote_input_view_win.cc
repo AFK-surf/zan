@@ -10,10 +10,14 @@
 
 #include <climits>
 #include <cstddef>
+#include <memory>
+#include <unordered_set>
 #include <utility>
 
 #include "base/functional/bind.h"
 #include "base/time/time.h"
+#include "ui/accessibility/ax_action_data.h"
+#include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/base/clipboard/clipboard.h"
 #include "ui/base/cursor/cursor.h"
 #include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
@@ -21,6 +25,9 @@
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/events/event.h"
 #include "ui/events/event_constants.h"
+#include "ui/gfx/geometry/rect_f.h"
+#include "ui/views/accessibility/ax_virtual_view.h"
+#include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/view_targeter.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_delegate.h"
@@ -61,6 +68,280 @@ ui::mojom::CursorType MapRemoteCursor(int kind) {
   }
 }
 
+ax::mojom::Role MapChromiumAxRole(RemoteAxRole role) {
+  switch (role) {
+    case RemoteAxRole::kStaticText: return ax::mojom::Role::kStaticText;
+    case RemoteAxRole::kGroup: return ax::mojom::Role::kGroup;
+    case RemoteAxRole::kButton: return ax::mojom::Role::kButton;
+    case RemoteAxRole::kLink: return ax::mojom::Role::kLink;
+    case RemoteAxRole::kCheckBox: return ax::mojom::Role::kCheckBox;
+    case RemoteAxRole::kSwitch: return ax::mojom::Role::kSwitch;
+    case RemoteAxRole::kRadioButton: return ax::mojom::Role::kRadioButton;
+    case RemoteAxRole::kRadioGroup: return ax::mojom::Role::kRadioGroup;
+    case RemoteAxRole::kSlider: return ax::mojom::Role::kSlider;
+    case RemoteAxRole::kProgressBar: return ax::mojom::Role::kProgressIndicator;
+    case RemoteAxRole::kMeter: return ax::mojom::Role::kMeter;
+    case RemoteAxRole::kTab: return ax::mojom::Role::kTab;
+    case RemoteAxRole::kTabList: return ax::mojom::Role::kTabList;
+    case RemoteAxRole::kTabPanel: return ax::mojom::Role::kTabPanel;
+    case RemoteAxRole::kDialog: return ax::mojom::Role::kDialog;
+    case RemoteAxRole::kAlertDialog: return ax::mojom::Role::kAlertDialog;
+    case RemoteAxRole::kTooltip: return ax::mojom::Role::kTooltip;
+    case RemoteAxRole::kMenu: return ax::mojom::Role::kMenu;
+    case RemoteAxRole::kMenuBar: return ax::mojom::Role::kMenuBar;
+    case RemoteAxRole::kMenuItem: return ax::mojom::Role::kMenuItem;
+    case RemoteAxRole::kMenuItemCheckBox: return ax::mojom::Role::kMenuItemCheckBox;
+    case RemoteAxRole::kMenuItemRadio: return ax::mojom::Role::kMenuItemRadio;
+    case RemoteAxRole::kListBox: return ax::mojom::Role::kListBox;
+    case RemoteAxRole::kListBoxOption: return ax::mojom::Role::kListBoxOption;
+    case RemoteAxRole::kComboBox: return ax::mojom::Role::kComboBoxSelect;
+    case RemoteAxRole::kToolbar: return ax::mojom::Role::kToolbar;
+    case RemoteAxRole::kSplitter: return ax::mojom::Role::kSplitter;
+    case RemoteAxRole::kImage: return ax::mojom::Role::kImage;
+    case RemoteAxRole::kTextField: return ax::mojom::Role::kTextField;
+    case RemoteAxRole::kStatus: return ax::mojom::Role::kStatus;
+    case RemoteAxRole::kRegion: return ax::mojom::Role::kRegion;
+    case RemoteAxRole::kNavigation: return ax::mojom::Role::kNavigation;
+    case RemoteAxRole::kForm: return ax::mojom::Role::kForm;
+    case RemoteAxRole::kHeading: return ax::mojom::Role::kHeading;
+    case RemoteAxRole::kScrollView: return ax::mojom::Role::kScrollView;
+    case RemoteAxRole::kTable: return ax::mojom::Role::kTable;
+    case RemoteAxRole::kRow: return ax::mojom::Role::kRow;
+    case RemoteAxRole::kColumnHeader: return ax::mojom::Role::kColumnHeader;
+    case RemoteAxRole::kCell: return ax::mojom::Role::kCell;
+    case RemoteAxRole::kList: return ax::mojom::Role::kList;
+    case RemoteAxRole::kListItem: return ax::mojom::Role::kListItem;
+    case RemoteAxRole::kAlert: return ax::mojom::Role::kAlert;
+    case RemoteAxRole::kTimer: return ax::mojom::Role::kTimer;
+    case RemoteAxRole::kTree: return ax::mojom::Role::kTree;
+    case RemoteAxRole::kTreeItem: return ax::mojom::Role::kTreeItem;
+    case RemoteAxRole::kGrid: return ax::mojom::Role::kGrid;
+    case RemoteAxRole::kRowHeader: return ax::mojom::Role::kRowHeader;
+    default: return ax::mojom::Role::kGenericContainer;
+  }
+}
+
+bool IsSelectableAxRole(ax::mojom::Role role) {
+  return role == ax::mojom::Role::kTab ||
+         role == ax::mojom::Role::kListBoxOption ||
+         role == ax::mojom::Role::kRadioButton ||
+         role == ax::mojom::Role::kTreeItem ||
+         role == ax::mojom::Role::kMenuItemRadio;
+}
+
+class RemoteAxVirtualView final : public views::AXVirtualView {
+ public:
+  RemoteAxVirtualView(ZanRemoteInputViewWin* owner,
+                      int32_t node_id,
+                      std::string role,
+                      std::string actions,
+                      bool has_selected_attr)
+      : owner_(owner),
+        node_id_(node_id),
+        role_key_(std::move(role)),
+        actions_(std::move(actions)),
+        has_selected_attr_(has_selected_attr) {}
+
+  int32_t node_id() const { return node_id_; }
+  bool MatchesShape(const RemoteAxNode& node) const {
+    const ax::mojom::Role ax_role = MapChromiumAxRole(MapRemoteAxRole(node.role));
+    const bool wants_selected = IsSelectableAxRole(ax_role) || node.HasFlag('s');
+    return node_id_ == node.id && role_key_ == node.role &&
+           actions_ == node.actions && has_selected_attr_ == wants_selected;
+  }
+
+  void SyncFromNode(const RemoteAxNode& node,
+                    const RemoteAxResolvedBounds& resolved) {
+    widget_id_ = node.widget;
+    offscreen_ = resolved.offscreen;
+    const ax::mojom::Role ax_role = MapChromiumAxRole(MapRemoteAxRole(node.role));
+    SetRole(ax_role);
+    if (!node.label.empty()) SetName(node.label);
+    else RemoveName();
+    if (!node.description.empty()) SetDescription(node.description);
+    else RemoveDescription();
+    if (!node.role_description.empty()) SetRoleDescription(node.role_description);
+    else RemoveRoleDescription();
+    const bool editable = ax_role == ax::mojom::Role::kTextField;
+    SetIsEditable(editable);
+    if (editable || !node.value.empty()) SetValue(node.value);
+    else RemoveValue();
+    SetBounds(gfx::RectF(static_cast<float>(resolved.x),
+                         static_cast<float>(resolved.y),
+                         static_cast<float>(resolved.w),
+                         static_cast<float>(resolved.h)));
+    SetIsEnabled(!node.HasFlag('d'));
+    if (has_selected_attr_) SetIsSelected(node.HasFlag('s'));
+    if (node.HasFlag('c')) {
+      SetCheckedState(node.HasFlag('C')   ? ax::mojom::CheckedState::kTrue
+                      : node.HasFlag('M') ? ax::mojom::CheckedState::kMixed
+                                          : ax::mojom::CheckedState::kFalse);
+    } else {
+      RemoveCheckedState();
+    }
+    if (node.HasFlag('e')) {
+      if (node.HasFlag('E')) SetIsExpanded();
+      else SetIsCollapsed();
+    } else {
+      RemoveExpandCollapseState();
+    }
+    if (node.has_range) {
+      SetMinValueForRange(static_cast<float>(node.low));
+      SetValueForRange(static_cast<float>(node.at));
+      SetMaxValueForRange(static_cast<float>(node.high));
+    }
+    // Never call ForceSetIsFocusable(false): under a focusable owner view,
+    // AXVirtualView::UpdateIgnoredState marks explicitly unfocusable children ignored.
+    if (node.HasAction('f')) ForceSetIsFocusable(true);
+    else ResetIsFocusable();
+    if (node.HasAction('a')) {
+      AddAction(ax::mojom::Action::kDoDefault);
+      SetDefaultActionVerb(ax::mojom::DefaultActionVerb::kPress);
+    } else {
+      RemoveDefaultActionVerb();
+    }
+    if (node.HasAction('f')) AddAction(ax::mojom::Action::kFocus);
+    if (node.HasAction('t')) AddAction(ax::mojom::Action::kSetValue);
+    if (node.HasAction('e')) AddAction(ax::mojom::Action::kExpand);
+    if (node.HasAction('c')) AddAction(ax::mojom::Action::kCollapse);
+    if (node.HasAction('i')) AddAction(ax::mojom::Action::kIncrement);
+    if (node.HasAction('d')) AddAction(ax::mojom::Action::kDecrement);
+  }
+
+  bool IsOffscreen() const override {
+    return offscreen_ || !parent_view_is_drawn();
+  }
+
+  gfx::NativeViewAccessible HitTestSync(int screen_x, int screen_y) const override {
+    if (offscreen_) return gfx::NativeViewAccessible();
+    return views::AXVirtualView::HitTestSync(screen_x, screen_y);
+  }
+
+  bool HandleAccessibleAction(const ui::AXActionData& action_data) override {
+    if (!owner_ || widget_id_ == 0 || !GetIsEnabled()) return false;
+    switch (action_data.action) {
+      case ax::mojom::Action::kDoDefault:
+        return actions_.find('a') != std::string::npos &&
+               owner_->DispatchAxAction(widget_id_, "activate");
+      case ax::mojom::Action::kFocus:
+        if (actions_.find('f') == std::string::npos) return false;
+        if (owner_->IsFocusable()) owner_->RequestFocus();
+        return owner_->DispatchAxAction(widget_id_, "focus");
+      case ax::mojom::Action::kSetValue:
+        return actions_.find('t') != std::string::npos &&
+               owner_->DispatchAxAction(widget_id_, "set_text", action_data.value);
+      case ax::mojom::Action::kExpand:
+        if (actions_.find('e') != std::string::npos)
+          return owner_->DispatchAxAction(widget_id_, "expand");
+        return actions_.find('a') != std::string::npos &&
+               owner_->DispatchAxAction(widget_id_, "activate");
+      case ax::mojom::Action::kCollapse:
+        if (actions_.find('c') != std::string::npos)
+          return owner_->DispatchAxAction(widget_id_, "collapse");
+        return actions_.find('a') != std::string::npos &&
+               owner_->DispatchAxAction(widget_id_, "activate");
+      case ax::mojom::Action::kIncrement:
+        return actions_.find('i') != std::string::npos &&
+               owner_->DispatchAxAction(widget_id_, "increment");
+      case ax::mojom::Action::kDecrement:
+        return actions_.find('d') != std::string::npos &&
+               owner_->DispatchAxAction(widget_id_, "decrement");
+      default:
+        return views::AXVirtualView::HandleAccessibleAction(action_data);
+    }
+  }
+
+ private:
+  raw_ptr<ZanRemoteInputViewWin> owner_ = nullptr;
+  int32_t node_id_ = 0;
+  int32_t widget_id_ = 0;
+  std::string role_key_;
+  std::string actions_;
+  bool has_selected_attr_ = false;
+  bool offscreen_ = false;
+};
+
+void EraseSubtreeIds(
+    const views::AXVirtualView& view,
+    std::unordered_map<int32_t, raw_ptr<views::AXVirtualView>>& index,
+    views::ViewAccessibility& owner_ax,
+    int32_t& focused_ax_id) {
+  for (const auto& child : view.children()) {
+    EraseSubtreeIds(*child, index, owner_ax, focused_ax_id);
+  }
+  const int32_t id = static_cast<const RemoteAxVirtualView&>(view).node_id();
+  if (focused_ax_id == id) {
+    owner_ax.ClearActiveDescendant();
+    focused_ax_id = 0;
+  }
+  auto it = index.find(id);
+  if (it != index.end() && it->second.get() == &view) index.erase(it);
+}
+
+void SyncVirtualChildren(
+    ZanRemoteInputViewWin* owner,
+    views::ViewAccessibility* real_parent,
+    RemoteAxVirtualView* virtual_parent,
+    const RemoteAxTree& tree,
+    int32_t parent_id,
+    std::unordered_map<int32_t, raw_ptr<views::AXVirtualView>>& index,
+    std::unordered_set<int32_t>& placed,
+    int32_t& focused_ax_id,
+    int depth) {
+  if (depth > 64) return;
+  std::vector<int32_t> desired;
+  for (int32_t child_id : tree.ShownChildren(parent_id)) {
+    if (tree.Find(child_id) && placed.insert(child_id).second) {
+      desired.push_back(child_id);
+    }
+  }
+  const auto& current =
+      real_parent ? real_parent->virtual_children() : virtual_parent->children();
+  bool reuse = current.size() == desired.size();
+  if (reuse) {
+    for (size_t i = 0; i < desired.size(); ++i) {
+      const RemoteAxNode* node = tree.Find(desired[i]);
+      const auto* existing =
+          static_cast<const RemoteAxVirtualView*>(current[i].get());
+      if (!node || !existing->MatchesShape(*node)) {
+        reuse = false;
+        break;
+      }
+    }
+  }
+  if (!reuse) {
+    auto& owner_ax = owner->GetViewAccessibility();
+    for (const auto& child : current) {
+      EraseSubtreeIds(*child, index, owner_ax, focused_ax_id);
+    }
+    if (real_parent) real_parent->RemoveAllVirtualChildViews();
+    else virtual_parent->RemoveAllChildViews();
+    for (int32_t child_id : desired) {
+      const RemoteAxNode* node = tree.Find(child_id);
+      const ax::mojom::Role ax_role = MapChromiumAxRole(MapRemoteAxRole(node->role));
+      const bool has_selected_attr =
+          IsSelectableAxRole(ax_role) || node->HasFlag('s');
+      auto vv = std::make_unique<RemoteAxVirtualView>(
+          owner, node->id, node->role, node->actions, has_selected_attr);
+      RemoteAxVirtualView* raw = vv.get();
+      if (real_parent) real_parent->AddVirtualChildView(std::move(vv));
+      else virtual_parent->AddChildView(std::move(vv));
+      index[node->id] = raw;
+      raw->SyncFromNode(*node, tree.ResolveBounds(node->id));
+      SyncVirtualChildren(owner, nullptr, raw, tree, node->id, index, placed,
+                          focused_ax_id, depth + 1);
+    }
+    return;
+  }
+  for (size_t i = 0; i < desired.size(); ++i) {
+    const RemoteAxNode* node = tree.Find(desired[i]);
+    auto* raw = static_cast<RemoteAxVirtualView*>(current[i].get());
+    raw->SyncFromNode(*node, tree.ResolveBounds(node->id));
+    SyncVirtualChildren(owner, nullptr, raw, tree, node->id, index, placed,
+                        focused_ax_id, depth + 1);
+  }
+}
+
 }  // namespace
 
 ZanRemoteInputViewWin::ZanRemoteInputViewWin(int32_t sid,
@@ -73,9 +354,71 @@ ZanRemoteInputViewWin::ZanRemoteInputViewWin(int32_t sid,
       wake_(std::move(wake)) {
   SetFocusBehavior(FocusBehavior::ALWAYS);
   SetEventTargeter(std::make_unique<views::ViewTargeter>(this));
+  GetViewAccessibility().SetRole(ax::mojom::Role::kGroup);
+  GetViewAccessibility().SetClassName(kWinRemoteAxSurfaceClassName);
 }
 
-ZanRemoteInputViewWin::~ZanRemoteInputViewWin() { EndInput(); }
+ZanRemoteInputViewWin::~ZanRemoteInputViewWin() {
+  ClearAxTree();
+  EndInput();
+}
+
+void ZanRemoteInputViewWin::SyncAxTree(const RemoteAxTree& tree) {
+  auto& ax = GetViewAccessibility();
+  views::AXVirtualView* prev_focus = nullptr;
+  if (focused_ax_id_ > 0) {
+    auto it = ax_nodes_.find(focused_ax_id_);
+    if (it != ax_nodes_.end()) prev_focus = it->second.get();
+  }
+  std::unordered_set<int32_t> placed;
+  placed.insert(0);
+  SyncVirtualChildren(this, &ax, nullptr, tree, 0, ax_nodes_, placed,
+                      focused_ax_id_, 0);
+  const int32_t next_focus = tree.EffectiveFocusId();
+  views::AXVirtualView* next_vv = nullptr;
+  if (next_focus > 0) {
+    auto it = ax_nodes_.find(next_focus);
+    if (it != ax_nodes_.end()) next_vv = it->second.get();
+  }
+  if (next_vv) {
+    if (next_vv != prev_focus || focused_ax_id_ != next_focus) {
+      ax.SetActiveDescendant(*next_vv);
+      focused_ax_id_ = next_focus;
+    }
+  } else if (focused_ax_id_ != 0) {
+    ax.ClearActiveDescendant();
+    focused_ax_id_ = 0;
+  }
+}
+
+void ZanRemoteInputViewWin::ClearAxTree() {
+  auto& ax = GetViewAccessibility();
+  if (focused_ax_id_ != 0) {
+    ax.ClearActiveDescendant();
+    focused_ax_id_ = 0;
+  }
+  ax_nodes_.clear();
+  ax.RemoveAllVirtualChildViews();
+}
+
+bool ZanRemoteInputViewWin::DispatchAxAction(
+    int32_t widget,
+    std::string_view verb,
+    std::optional<std::string_view> text) {
+  if (!api_ ||
+      api_->struct_size <
+          offsetof(ZanRemoteWinApi, input_ax_action) +
+              sizeof(api_->input_ax_action) ||
+      !api_->input_ax_action) {
+    return false;
+  }
+  const std::string json =
+      RemoteAxTree::FormatActionJson(sid_, widget, verb, text);
+  if (json.empty()) return false;
+  api_->input_ax_action(sid_, json.data(), json.size());
+  wake_.Run();
+  return true;
+}
 
 void ZanRemoteInputViewWin::SetImeState(bool active, double x, double y, double w, double h) {
   gfx::Point origin;
@@ -226,6 +569,17 @@ void ZanRemoteInputViewWin::OnBlur() {
     auto cb = blur_;
     cb.Run();
   }
+}
+
+bool ZanRemoteInputViewWin::HandleAccessibleAction(
+    const ui::AXActionData& action_data) {
+  if (action_data.action == ax::mojom::Action::kFocus) {
+    if (IsFocusable()) RequestFocus();
+    return true;
+  }
+  // Never delegate to views::View::HandleAccessibleAction, which synthesizes a
+  // center mouse click into OnMousePressed/input_pointer on kDoDefault.
+  return false;
 }
 
 bool ZanRemoteInputViewWin::SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) {
