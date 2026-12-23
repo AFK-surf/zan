@@ -42,6 +42,7 @@ class ZanSplitDropPreviewController : public ui::LayerAnimationObserver,
  public:
   using SetContainerCornersCallback =
       base::RepeatingCallback<void(views::View*, const gfx::RoundedCornersF&)>;
+  using ActiveChangedCallback = base::RepeatingCallback<void(bool)>;
 
   ZanSplitDropPreviewController();
   ZanSplitDropPreviewController(const ZanSplitDropPreviewController&) = delete;
@@ -52,6 +53,9 @@ class ZanSplitDropPreviewController : public ui::LayerAnimationObserver,
   void AttachToHost(views::View* host,
                     ZanInsetCornerMasks* corner_masks,
                     SetContainerCornersCallback set_container_corners_cb = {});
+  void SetActiveChangedCallback(ActiveChangedCallback cb) {
+    active_changed_cb_ = std::move(cb);
+  }
   void Detach();
 
   void SetTarget(SplitDropPreviewTarget target,
@@ -92,8 +96,10 @@ class ZanSplitDropPreviewController : public ui::LayerAnimationObserver,
   void OnViewIsDeleting(views::View* observed_view) override;
 
  private:
-  void EnsureLayersAttached();
+  bool EnsureLayersAttached();
   void TearDownLayers();
+  void HidePlaceholders();
+  void NotifyActiveChanged(bool active);
   void SyncPlaceholderGeometry(const SplitDropPreviewGeometry& geom,
                                bool reset_transforms);
   void ApplyTargetsImmediate(const SplitDropPreviewLayerTargets& targets);
@@ -111,6 +117,7 @@ class ZanSplitDropPreviewController : public ui::LayerAnimationObserver,
   raw_ptr<ZanInsetCornerMasks> corner_masks_ = nullptr;
   raw_ptr<views::View> active_container_ = nullptr;
   SetContainerCornersCallback set_container_corners_cb_;
+  ActiveChangedCallback active_changed_cb_;
 
   std::unique_ptr<ui::Layer> outer_clip_layer_;
   std::unique_ptr<ui::Layer> render_surface_sentinel_;
@@ -131,6 +138,7 @@ class ZanSplitDropPreviewController : public ui::LayerAnimationObserver,
   bool corner_masks_suppressed_ = false;
   bool pending_teardown_ = false;
   bool style_applied_ = false;
+  bool notified_active_ = false;
   std::optional<SkColor> last_frame_color_;
 
   base::ScopedObservation<views::View, views::ViewObserver> host_observation_{

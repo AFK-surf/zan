@@ -2120,6 +2120,1644 @@ int main() {{
     assert "WIN_CHILD_HWND_OBSTRUCTION_HOOKS_PASS" in out
 
 
+def run_zen_policy_probe(compiler: str, tmp_path: pathlib.Path) -> None:
+    src = r"""
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <initializer_list>
+// Simulate Windows headers without NOMINMAX to verify zero min/max macro clashes.
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#define max(a, b) (((a) > (b)) ? (a) : (b))
+#include "zan_compact_header_policy.h"
+#undef min
+#undef max
+
+static int g_checks = 0;
+static void check(bool cond, const char* msg) {
+  ++g_checks;
+  if (!cond) {
+    std::fprintf(stderr, "FAIL: %s\n", msg);
+    std::exit(1);
+  }
+}
+
+int main() {
+  using namespace zan;
+
+  // 1. Exact Zen constants.
+  static_assert(kZanCompactIdleHeightDip == 8);
+  static_assert(kZanCompactOpenHeightDip == 34);
+  static_assert(kZanCompactCurtainTravelDip == 26);
+  static_assert(kZanCompactRevealDelayMs == 200);
+  static_assert(kZanCompactHideDelayMs == 50);
+  static_assert(kZanCompactAnimDurationMs == 150);
+  static_assert(kZanCompactOvershootTopDip == 150);
+  static_assert(kZanCompactOvershootHorizontalSlopDip == 7);
+
+  // 2. Exact CSS cubic-bezier(0.42, 0, 0.58, 1) ease-in-out curve.
+  check(EvalCompactEaseInOut(-0.5) == 0.0 && EvalCompactEaseInOut(0.0) == 0.0,
+        "EaseInOut clamps <= 0 to 0");
+  check(EvalCompactEaseInOut(1.0) == 1.0 && EvalCompactEaseInOut(1.5) == 1.0,
+        "EaseInOut clamps >= 1 to 1");
+  check(std::fabs(EvalCompactEaseInOut(0.5) - 0.5) < 1e-6,
+        "EaseInOut(0.5) == 0.5");
+  double prev = 0.0;
+  for (int i = 1; i <= 100; ++i) {
+    const double t = static_cast<double>(i) / 100.0;
+    const double v = EvalCompactEaseInOut(t);
+    check(v >= prev, "EaseInOut is monotonically increasing");
+    const double sym = EvalCompactEaseInOut(1.0 - t);
+    check(std::fabs((v + sym) - 1.0) < 1e-6, "EaseInOut is symmetric around 0.5");
+    prev = v;
+  }
+  // CSS cubic-bezier(0.42, 0, 0.58, 1) starts slower than linear at t=0.25 (~0.129).
+  check(EvalCompactEaseInOut(0.25) > 0.12 && EvalCompactEaseInOut(0.25) < 0.14,
+        "EaseInOut(0.25) matches CSS cubic-bezier(0.42, 0, 0.58, 1)");
+
+  // 3. Single-timeline animation with mid-flight CSS reversal shortening.
+  CompactCurtainAnimation anim;
+  anim.Start(1000.0, 0.0, 1.0, false);
+  check(anim.active && std::fabs(anim.duration_ms - 150.0) < 1e-6,
+        "Full reveal duration is 150ms");
+  auto s_mid = anim.Sample(1075.0);
+  check(!s_mid.finished && std::fabs(s_mid.progress - 0.5) < 1e-6,
+        "Halfway through 150ms reveal is 0.5");
+  // Reverse mid-flight from 0.5 back to 0.0: duration shortens to 75ms.
+  anim.Start(1075.0, s_mid.progress, 0.0, false);
+  check(anim.active && std::fabs(anim.duration_ms - 75.0) < 1e-6,
+        "Mid-flight reversal from 0.5 shortens duration to 75ms");
+  auto s_rev0 = anim.Sample(1075.0);
+  check(std::fabs(s_rev0.progress - 0.5) < 1e-6,
+        "Mid-flight reversal starts continuously at 0.5 without jump");
+  auto s_rev_mid = anim.Sample(1112.5);
+  check(!s_rev_mid.finished && std::fabs(s_rev_mid.progress - 0.25) < 1e-6,
+        "Mid-flight reversal halfway reaches 0.25");
+  auto s_rev_end = anim.Sample(1150.0);
+  check(s_rev_end.finished && s_rev_end.progress == 0.0,
+        "Mid-flight reversal finishes cleanly at 0.0");
+  // Reduced Motion immediate snap.
+  anim.Start(2000.0, 0.0, 1.0, true);
+  check(!anim.active && anim.Sample(2000.0).progress == 1.0 &&
+            anim.Sample(2000.0).finished,
+        "Immediate snap settles directly at endpoint");
+
+  // 4. Full-width web-area logical bounds + LTR/RTL symmetry.
+  static_assert(ComputeCompactVisibleTopY(1, false) == 0);
+  static_assert(ComputeCompactVisibleTopY(0, false) == 0);
+  static_assert(ComputeCompactVisibleTopY(8, true) == 8);
+  const CompactHeaderRect ltr_sidebar{0, 0, 240, 800};
+  const CompactHeaderRect rtl_sidebar{1040, 0, 240, 800};
+  const CompactHeaderRect ltr_logical = ComputeCompactTopbarLogicalBounds(
+      1280, 0, ltr_sidebar, true, false);
+  const CompactHeaderRect rtl_logical = ComputeCompactTopbarLogicalBounds(
+      1280, 0, rtl_sidebar, true, true);
+  const CompactHeaderRect ltr_visual = MirrorCompactHeaderRect(ltr_logical, 1280, false);
+  const CompactHeaderRect rtl_visual = MirrorCompactHeaderRect(rtl_logical, 1280, true);
+  check(ltr_logical == (CompactHeaderRect{240, 0, 1040, 34}),
+        "LTR docked sidebar leaves full web width [240, 1280) x 34");
+  check(ltr_visual == (CompactHeaderRect{240, 0, 1040, 34}),
+        "LTR visual matches logical");
+  check(rtl_logical == (CompactHeaderRect{240, 0, 1040, 34}),
+        "RTL logical mirrors cleanly via Views GetMirroredRect");
+  check(rtl_visual == (CompactHeaderRect{0, 0, 1040, 34}),
+        "RTL visual spans [0, 1040) to the left of the trailing sidebar");
+  // Floating flyout does NOT shrink the full-width topbar.
+  const CompactHeaderRect flyout_card{4, 4, 232, 792};
+  const CompactHeaderRect flyout_bar = ComputeCompactTopbarLogicalBounds(
+      1280, 0, ltr_sidebar, true, false, flyout_card);
+  check(flyout_bar == (CompactHeaderRect{0, 0, 1280, 34}),
+        "Floating flyout keeps full window width [0, 1280)");
+  // Collapsed/no sidebar spans full window width.
+  check(ComputeCompactTopbarLogicalBounds(1280, 8, {}, false, false) ==
+            (CompactHeaderRect{0, 8, 1280, 34}),
+        "Maximized collapsed sidebar spans [0, 1280) at y=8..42");
+
+  // 5. Full-width 8 DIP top trigger band & Zen 150 DIP outside-window overshoot.
+  for (bool maximized : {false, true}) {
+    const int win_top = maximized ? 8 : 1;
+    const int vis_top = ComputeCompactVisibleTopY(win_top, maximized);
+    const CompactHeaderRect bar{240, vis_top, 1040, 34};
+    const CompactHeaderRect trig = ComputeCompactRevealTriggerRect(bar, vis_top);
+    check(trig == (CompactHeaderRect{240, vis_top, 1040, 8}),
+          "Trigger spans full web width x 8 DIP");
+    // Top-center and top-left of web area both trigger (NOT capsule-only).
+    check(ShouldRevealCompactHeaderOnMouseHover(240, vis_top, vis_top, bar, false),
+          "Leading edge of web area triggers reveal");
+    check(ShouldRevealCompactHeaderOnMouseHover(700, vis_top + 7, vis_top, bar, false),
+          "Top-center of web area triggers reveal");
+    check(!ShouldRevealCompactHeaderOnMouseHover(700, vis_top + 8, vis_top, bar, false),
+          "y == vis_top + 8 is below 8 DIP trigger band");
+    check(!ShouldRevealCompactHeaderOnMouseHover(239, vis_top, vis_top, bar, false),
+          "Over docked sidebar does not trigger topbar");
+    check(!ShouldRevealCompactHeaderOnMouseHover(700, vis_top, vis_top, bar, true),
+          "Mouse button held suppresses hover reveal");
+
+    // Outside-window top overshoot (150 DIP above vis_top, 7 DIP initial slop).
+    check(ShouldArmCompactTopOvershoot(233, vis_top - 1, vis_top, bar, false, true),
+          "Initial exit honors 7 DIP leading slop");
+    check(!ShouldArmCompactTopOvershoot(232, vis_top - 1, vis_top, bar, false, true),
+          "8 DIP outside trigger does not arm overshoot");
+    check(!ShouldArmCompactTopOvershoot(700, vis_top - 1, vis_top, bar, false, false),
+          "Inactive window never arms overshoot");
+    check(ShouldKeepCompactOutsideTopOvershoot(true, true, 10, vis_top - 150, vis_top, 1280),
+          "Armed overshoot keeps open up to 150 DIP across full window width");
+    check(!ShouldKeepCompactOutsideTopOvershoot(true, true, 10, vis_top - 151, vis_top, 1280),
+          "151 DIP above window exits overshoot");
+    check(!ShouldKeepCompactOutsideTopOvershoot(false, true, 700, vis_top - 10, vis_top, 1280),
+          "Without crossing top edge, cursor above window never activates overshoot");
+    check(!ShouldKeepCompactOutsideTopOvershoot(true, false, 700, vis_top - 10, vis_top, 1280),
+          "Window deactivation cancels overshoot");
+  }
+
+  // 6. Hard geometry invariants across 36 frames (240Hz) + Split View.
+  const CompactHeaderRect card_orig{240, 8, 1032, 784};
+  const CompactHeaderRect split_a{240, 8, 512, 784};
+  const CompactHeaderRect split_b{760, 8, 512, 784};
+  const CompactHeaderRect full_bar{240, 0, 1040, 34};
+  for (int step = 0; step <= 36; ++step) {
+    const double p = EvalCompactEaseInOut(static_cast<double>(step) / 36.0);
+    const CompactTopbarState st =
+        step == 0 ? CompactTopbarState::kHidden
+                  : (step == 36 ? CompactTopbarState::kVisible
+                                : CompactTopbarState::kRevealing);
+    const CompactFrameGeometry geom =
+        ComputeCompactFrameGeometry(0, full_bar, p, st);
+    const CompactCardClip clip = ComputeCompactCardClip(geom.edge_y, card_orig);
+    const CompactCardClip ca = ComputeCompactCardClip(geom.edge_y, split_a);
+    const CompactCardClip cb = ComputeCompactCardClip(geom.edge_y, split_b);
+
+    // Web card bounds/origin never change; clip bottom == card bottom; shadow/caption lockstep.
+    check(clip.clip_local.bottom() == card_orig.height,
+          "CCV clip bottom stays anchored to card height");
+    check(clip.visible_card_in_frame.bottom() == card_orig.bottom(),
+          "Visible card bottom never shifts");
+    check(clip.visible_card_in_frame.y == geom.edge_y,
+          "Visible card top equals exact curtain edge_y");
+    check(geom.caption_clip_local.bottom() == geom.edge_y - geom.visible_top_y,
+          "Caption clip bottom equals exact exposed titlebar height");
+    check(ca.visible_card_in_frame.y == cb.visible_card_in_frame.y &&
+              ca.visible_card_in_frame.y == geom.edge_y,
+          "Split View panes share exact edge_y");
+    if (step == 0) {
+      check(geom.edge_y == 8 && clip.cut == 0 && !geom.bar_visible &&
+                !geom.buttons_interactive && geom.web_intercept_visual.IsEmpty(),
+            "Hidden state has cut=0, bar hidden, no intercept");
+    }
+    if (step == 36) {
+      check(geom.edge_y == 34 && clip.cut == 26 && geom.bar_visible &&
+                geom.buttons_interactive &&
+                geom.web_intercept_visual == full_bar,
+            "Visible state has cut=26, edge_y=34, full bar intercept");
+    }
+  }
+  // Hiding mid-flight STILL protects clipped web pixels while disabling buttons.
+  const CompactFrameGeometry hiding_mid =
+      ComputeCompactFrameGeometry(0, full_bar, 0.5, CompactTopbarState::kHiding);
+  check(hiding_mid.edge_y == 21 && hiding_mid.bar_visible &&
+            !hiding_mid.buttons_interactive &&
+            hiding_mid.web_intercept_visual == (CompactHeaderRect{240, 0, 1040, 21}),
+        "kHiding at 50% blocks clicks on clipped web [0, 21) while buttons are non-interactive");
+  // RevealPending (200ms hover delay) exposes 0px and intercepts 0px.
+  const CompactFrameGeometry pending =
+      ComputeCompactFrameGeometry(0, full_bar, 0.0, CompactTopbarState::kRevealPending);
+  check(pending.edge_y == 8 && !pending.bar_visible &&
+            !pending.buttons_interactive && pending.web_intercept_visual.IsEmpty(),
+        "kRevealPending keeps bar invisible and non-intercepting");
+  // Tiny card fully clipped by curtain.
+  const CompactCardClip tiny = ComputeCompactCardClip(34, {240, 8, 100, 20});
+  check(tiny.fully_clipped && tiny.cut == 20, "Card shorter than cut reports fully_clipped");
+  // Split header fade-out removes 6 DIP sliver before progress == 1.0.
+  check(ComputeCompactSplitHeaderOpacity(0.0) == 1.0f &&
+            ComputeCompactSplitHeaderOpacity(0.25) == 0.5f &&
+            ComputeCompactSplitHeaderOpacity(0.5) == 0.0f &&
+            ComputeCompactSplitHeaderOpacity(1.0) == 0.0f,
+        "Split header fades smoothly to 0 by midpoint");
+
+  // 7. Static strip reservation, Snap Layouts, and top toolbar caption height.
+  check(!ShouldReserveStaticWinControlsStrip(true, true, false, false, false, false, false, false),
+        "Normal web page uses Zen curtain, not static strip");
+  check(ShouldReserveStaticWinControlsStrip(true, true, false, false, false, false, true, false) &&
+            ShouldReserveStaticWinControlsStrip(true, true, false, false, false, false, false, true),
+        "Legacy HWND / Route D reserve static strip");
+  check(!ShouldReserveStaticWinControlsStrip(true, true, true, false, false, false, true, true) &&
+            !ShouldReserveStaticWinControlsStrip(true, true, false, true, false, false, true, true),
+        "Toolbar visible or fullscreen disables static strip");
+  const CompactHeaderRect ltr_cap{1142, 0, 138, 34};
+  const CompactHeaderRect rtl_cap{0, 0, 138, 34};
+  check(IsInWin11SnapLayoutsZone(true, true, ltr_cap, 34, 1000, 120, false) &&
+            !IsInWin11SnapLayoutsZone(false, true, ltr_cap, 34, 1000, 120, false) &&
+            !IsInWin11SnapLayoutsZone(true, false, ltr_cap, 34, 1000, 120, false) &&
+            IsInWin11SnapLayoutsZone(true, true, rtl_cap, 34, 280, 120, true),
+        "Win11 Snap Layouts keep-open works in LTR and RTL");
+  check(ComputeTopToolbarCaptionHeight(0, 1) == 39 &&
+            ComputeTopToolbarCaptionHeight(8, 8) == 40,
+        "Top toolbar caption height stays aligned");
+
+  std::printf("POLICY_PROBE_PASS checks=%d\n", g_checks);
+  return 0;
+}
+"""
+    src_path = tmp_path / "zen_policy_probe.cc"
+    src_path.write_text(src, encoding="utf-8")
+    out = compile_and_run(compiler, src_path, tmp_path / "zen_policy_probe")
+    assert "POLICY_PROBE_PASS checks=" in out, out
+
+
+def run_curtain_probe(compiler: str, tmp_path: pathlib.Path) -> None:
+    """Compiles and runs the REAL zan_compact_curtain.cc with mock ui::Layer,
+    ui::LayerNinePatch, and views::View."""
+    curtain_h = (ZAN_DIR / "zan_compact_curtain.h").read_text(encoding="utf-8")
+    curtain_h_body = curtain_h[curtain_h.index("namespace zan {") : curtain_h.rindex("#endif")]
+    curtain_h_body = curtain_h_body.replace("raw_ptr<", "base::raw_ptr<")
+    curtain_cc = (ZAN_DIR / "zan_compact_curtain.cc").read_text(encoding="utf-8")
+    body_start = curtain_cc.index("namespace zan {")
+    curtain_body = curtain_cc[body_start:]
+
+    src = f"""
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "zan_compact_header_policy.h"
+#include "zan_inset_corner_policy.h"
+
+using SkColor = uint32_t;
+using SkScalar = float;
+inline constexpr SkColor SK_ColorBLACK = 0xFF000000u;
+inline constexpr SkColor SK_ColorTRANSPARENT = 0x00000000u;
+inline uint8_t SkColorGetR(SkColor c) {{ return (c >> 16) & 0xFF; }}
+inline uint8_t SkColorGetG(SkColor c) {{ return (c >> 8) & 0xFF; }}
+inline uint8_t SkColorGetB(SkColor c) {{ return c & 0xFF; }}
+inline SkColor SkColorSetA(SkColor c, uint8_t a) {{ return (c & 0x00FFFFFFu) | (static_cast<uint32_t>(a) << 24); }}
+struct SkColor4f {{ static SkColor4f FromColor(SkColor) {{ return {{}}; }} }};
+struct SkPoint {{ static SkPoint Make(float, float) {{ return {{}}; }} }};
+struct SkRect {{ static SkRect MakeLTRB(float, float, float, float) {{ return {{}}; }} }};
+struct SkRRect {{ static SkRRect MakeRectXY(SkRect, float, float) {{ return {{}}; }} }};
+enum class SkClipOp {{ kDifference }};
+
+namespace cc {{
+struct DrawLooper {{ static constexpr int kOverrideAlphaFlag = 1; }};
+struct DrawLooperBuilder {{
+  void AddShadow(SkPoint, float, SkColor4f, int) {{}}
+  int Detach() {{ return 0; }}
+}};
+struct PaintFlags {{
+  enum Style {{ kFill_Style }};
+  void setAntiAlias(bool) {{}}
+  void setStyle(Style) {{}}
+  void setColor(SkColor) {{}}
+  void setLooper(int) {{}}
+}};
+struct PaintCanvas {{
+  void save() {{}}
+  void restore() {{}}
+  void clipRRect(SkRRect, SkClipOp, bool) {{}}
+  void drawRRect(SkRRect, PaintFlags) {{}}
+}};
+}}  // namespace cc
+
+namespace base {{
+template <class T> struct raw_ptr {{
+  T* p = nullptr;
+  raw_ptr() = default;
+  raw_ptr(T* ptr) : p(ptr) {{}}
+  raw_ptr(std::nullptr_t) : p(nullptr) {{}}
+  T* get() const {{ return p; }}
+  T* operator->() const {{ return p; }}
+  operator T*() const {{ return p; }}
+  explicit operator bool() const {{ return p != nullptr; }}
+}};
+template <class Sig>
+struct RepeatingCallback {{
+  std::function<Sig> fn;
+  RepeatingCallback() = default;
+  RepeatingCallback(const RepeatingCallback&) = default;
+  RepeatingCallback(RepeatingCallback&&) = default;
+  RepeatingCallback& operator=(const RepeatingCallback&) = default;
+  RepeatingCallback& operator=(RepeatingCallback&&) = default;
+  template <class F>
+    requires (!std::is_same_v<std::decay_t<F>, RepeatingCallback>)
+  RepeatingCallback(F&& f) : fn(std::forward<F>(f)) {{}}
+  explicit operator bool() const {{ return static_cast<bool>(fn); }}
+  void Reset() {{ fn = nullptr; }}
+  template <class... Args> void Run(Args&&... args) const {{
+    if (fn) fn(std::forward<Args>(args)...);
+  }}
+}};
+}}  // namespace base
+using base::raw_ptr;
+
+namespace gfx {{
+struct Point {{
+  int x_ = 0, y_ = 0;
+  Point() = default;
+  Point(int x, int y) : x_(x), y_(y) {{}}
+  int x() const {{ return x_; }}
+  int y() const {{ return y_; }}
+}};
+struct Size {{
+  int w_ = 0, h_ = 0;
+  Size() = default;
+  Size(int w, int h) : w_(w), h_(h) {{}}
+  int width() const {{ return w_; }}
+  int height() const {{ return h_; }}
+}};
+struct Rect {{
+  int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
+  Rect() = default;
+  Rect(int x, int y, int w, int h) : x_(x), y_(y), w_(w), h_(h) {{}}
+  int x() const {{ return x_; }}
+  int y() const {{ return y_; }}
+  int width() const {{ return w_; }}
+  int height() const {{ return h_; }}
+  int bottom() const {{ return y_ + h_; }}
+  bool IsEmpty() const {{ return w_ <= 0 || h_ <= 0; }}
+  void Outset(int d) {{ x_ -= d; y_ -= d; w_ += 2 * d; h_ += 2 * d; }}
+  bool operator==(const Rect&) const = default;
+}};
+struct RoundedCornersF {{
+  float ul = 0, ur = 0, lr = 0, ll = 0;
+  RoundedCornersF() = default;
+  explicit RoundedCornersF(float r) : ul(r), ur(r), lr(r), ll(r) {{}}
+  bool IsEmpty() const {{ return ul == 0 && ur == 0 && lr == 0 && ll == 0; }}
+  bool operator==(const RoundedCornersF&) const = default;
+}};
+struct Transform {{
+  float ty = 0.0f;
+  void Translate(float, float y) {{ ty += y; }}
+  bool operator==(const Transform&) const = default;
+}};
+struct Canvas {{
+  cc::PaintCanvas sk;
+  cc::PaintCanvas* sk_canvas() {{ return &sk; }}
+}};
+struct ImageSkia {{}};
+struct CanvasImageSource {{
+  Size sz;
+  explicit CanvasImageSource(const Size& s) : sz(s) {{}}
+  virtual ~CanvasImageSource() = default;
+  const Size& size() const {{ return sz; }}
+  virtual void Draw(Canvas*) = 0;
+  template <class T, class... Args>
+  static ImageSkia MakeImageSkia(Args&&... args) {{
+    T src(std::forward<Args>(args)...);
+    Canvas c;
+    src.Draw(&c);
+    return ImageSkia{{}};
+  }}
+}};
+}}  // namespace gfx
+
+namespace ui {{
+enum LayerType {{ LAYER_NOT_DRAWN, LAYER_TEXTURED, LAYER_NINE_PATCH }};
+struct LayerNinePatch;
+struct Layer {{
+  LayerType t;
+  bool fills_opaquely = true;
+  bool masks_to_bounds = false;
+  bool fast_rc = false;
+  float op = 1.0f;
+  gfx::Rect clip;
+  gfx::RoundedCornersF rc;
+  gfx::Transform tr;
+  std::vector<Layer*> child_layers;
+  int np_image_updates = 0;
+  gfx::Rect np_aperture;
+  gfx::Rect np_border;
+  explicit Layer(LayerType type) : t(type) {{}}
+  virtual ~Layer() = default;
+  LayerType type() const {{ return t; }}
+  void SetFillsBoundsOpaquely(bool v) {{ fills_opaquely = v; }}
+  void SetMasksToBounds(bool v) {{ masks_to_bounds = v; }}
+  bool GetMasksToBounds() const {{ return masks_to_bounds; }}
+  void SetRoundedCornerRadius(const gfx::RoundedCornersF& r) {{ rc = r; }}
+  const gfx::RoundedCornersF& rounded_corner_radii() const {{ return rc; }}
+  void SetIsFastRoundedCorner(bool v) {{ fast_rc = v; }}
+  bool is_fast_rounded_corner() const {{ return fast_rc; }}
+  void SetOpacity(float v) {{ op = v; }}
+  float opacity() const {{ return op; }}
+  void SetClipRect(const gfx::Rect& r) {{ clip = r; }}
+  const gfx::Rect& clip_rect() const {{ return clip; }}
+  void SetTransform(const gfx::Transform& x) {{ tr = x; }}
+  const std::vector<Layer*>& children() const {{ return child_layers; }}
+  LayerNinePatch* AsNinePatch();
+}};
+struct LayerNinePatch : Layer {{
+  LayerNinePatch() : Layer(LAYER_NINE_PATCH) {{}}
+  void UpdateNinePatchLayerImage(const gfx::ImageSkia&) {{ ++np_image_updates; }}
+  void UpdateNinePatchLayerAperture(const gfx::Rect& r) {{ np_aperture = r; }}
+  void UpdateNinePatchLayerBorder(const gfx::Rect& r) {{ np_border = r; }}
+}};
+inline LayerNinePatch* Layer::AsNinePatch() {{
+  return t == LAYER_NINE_PATCH ? static_cast<LayerNinePatch*>(this) : nullptr;
+}}
+}}  // namespace ui
+
+namespace views {{
+inline constexpr int kViewIgnoredByLayoutKey = 1;
+struct View;
+struct ViewObserver {{
+  virtual ~ViewObserver() = default;
+  virtual void OnViewBoundsChanged(View*) {{}}
+  virtual void OnViewLayerBoundsSet(View*) {{}}
+  virtual void OnViewVisibilityChanged(View*, View*, bool) {{}}
+  virtual void OnViewIsDeleting(View*) {{}}
+}};
+struct ViewAccessibility {{ void SetIsInvisible(bool) {{}} }};
+struct Widget;
+struct View {{
+  int id_ = 0;
+  bool visible_ = true;
+  bool events_ = true;
+  bool clip_to_visible_ = false;
+  int layer_create_count = 0;
+  gfx::Rect bounds_;
+  View* parent_ = nullptr;
+  Widget* widget_ = nullptr;
+  std::unique_ptr<ui::Layer> layer_;
+  std::vector<std::unique_ptr<View>> owned_children_;
+  std::vector<View*> child_ptrs_;
+  std::vector<ViewObserver*> observers_;
+  ViewAccessibility a11y_;
+  ~View() {{
+    // Match M159 ui/views/view.cc:284-333: children are destroyed before
+    // notifying observers of the parent view.
+    child_ptrs_.clear();
+    owned_children_.clear();
+    auto obs = observers_;
+    for (auto* o : obs) o->OnViewIsDeleting(this);
+  }}
+  void DestroyChild(View* child) {{
+    std::erase(child_ptrs_, child);
+    std::erase_if(owned_children_,
+                  [child](const std::unique_ptr<View>& p) {{ return p.get() == child; }});
+  }}
+  void SetID(int id) {{ id_ = id; }}
+  int GetID() const {{ return id_; }}
+  void SetVisible(bool v) {{ visible_ = v; }}
+  bool GetVisible() const {{ return visible_; }}
+  void SetCanProcessEventsWithinSubtree(bool v) {{ events_ = v; }}
+  bool GetCanProcessEventsWithinSubtree() const {{ return events_; }}
+  void SetProperty(int, bool) {{}}
+  ViewAccessibility& GetViewAccessibility() {{ return a11y_; }}
+  bool GetClipLayerToVisibleBounds() const {{ return clip_to_visible_; }}
+  void SetPaintToLayer(ui::LayerType t) {{
+    ++layer_create_count;
+    layer_ = (t == ui::LAYER_NINE_PATCH)
+                 ? std::unique_ptr<ui::Layer>(std::make_unique<ui::LayerNinePatch>())
+                 : std::make_unique<ui::Layer>(t);
+  }}
+  void DestroyLayer() {{ layer_.reset(); }}
+  ui::Layer* layer() {{ return layer_.get(); }}
+  void SetBoundsRect(const gfx::Rect& r) {{ bounds_ = r; }}
+  const gfx::Rect& bounds() const {{ return bounds_; }}
+  int width() const {{ return bounds_.width(); }}
+  int height() const {{ return bounds_.height(); }}
+  const std::vector<View*>& children() const {{ return child_ptrs_; }}
+  Widget* GetWidget() const {{ return widget_; }}
+  template <class T> T* AddChildView(std::unique_ptr<T> v) {{
+    T* raw = v.get();
+    raw->parent_ = this;
+    raw->widget_ = widget_;
+    child_ptrs_.push_back(raw);
+    owned_children_.push_back(std::move(v));
+    return raw;
+  }}
+  View* GetViewByID(int id) {{
+    if (id_ == id) return this;
+    for (auto* c : child_ptrs_) {{
+      if (View* f = c->GetViewByID(id)) return f;
+    }}
+    return nullptr;
+  }}
+  void AddObserver(ViewObserver* o) {{ observers_.push_back(o); }}
+  void RemoveObserver(ViewObserver* o) {{ std::erase(observers_, o); }}
+  static void ConvertPointToWidget(const View* v, gfx::Point* p) {{
+    int x = 0, y = 0;
+    while (v) {{ x += v->bounds_.x(); y += v->bounds_.y(); v = v->parent_; }}
+    *p = gfx::Point(x, y);
+  }}
+}};
+struct Widget {{
+  View* root = nullptr;
+  View* GetRootView() {{ return root; }}
+}};
+}}  // namespace views
+
+namespace zan {{
+class ZanInsetCornerMasks {{
+ public:
+  bool curtain_suppressed = false;
+  void SetCurtainSuppressed(bool s) {{ curtain_suppressed = s; }}
+}};
+}}  // namespace zan
+
+{curtain_h_body}
+{curtain_body}
+
+static int g_checks = 0;
+static void check(bool cond, const char* msg) {{
+  ++g_checks;
+  if (!cond) {{
+    std::fprintf(stderr, "FAIL: %s\\n", msg);
+    std::exit(1);
+  }}
+}}
+
+int main() {{
+  using namespace zan;
+  views::View root;
+  views::Widget widget;
+  widget.root = &root;
+  root.widget_ = &widget;
+  root.bounds_ = gfx::Rect(0, 0, 1280, 800);
+
+  views::View* side_shadow = root.AddChildView(std::make_unique<views::View>());
+  side_shadow->SetID(kZanCardSideShadowViewId);
+  side_shadow->bounds_ = gfx::Rect(232, 0, 8, 800);
+  side_shadow->SetPaintToLayer(ui::LAYER_TEXTURED);
+
+  views::View* mcv = root.AddChildView(std::make_unique<views::View>());
+  mcv->bounds_ = gfx::Rect(240, 0, 1040, 800);
+
+  ZanInsetCornerMasks masks;
+  ZanCompactCurtain curtain;
+  curtain.AttachShadowToHost(mcv);
+  views::View* shadow_view = mcv->children().front();
+  views::View* ccv = mcv->AddChildView(std::make_unique<views::View>());
+  ccv->bounds_ = gfx::Rect(0, 8, 1032, 784);
+  views::View* empty_canvas = mcv->AddChildView(std::make_unique<views::View>());
+  empty_canvas->bounds_ = gfx::Rect(0, 8, 1032, 784);
+  empty_canvas->SetVisible(false);
+  views::View* empty_ntp_host = mcv->AddChildView(std::make_unique<views::View>());
+  empty_ntp_host->bounds_ = gfx::Rect(0, 8, 1032, 784);
+  empty_ntp_host->SetVisible(false);
+  empty_ntp_host->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+  ui::Layer remote_ntp_child(ui::LAYER_TEXTURED);
+  remote_ntp_child.SetRoundedCornerRadius(gfx::RoundedCornersF(10.0f));
+  empty_ntp_host->layer()->child_layers.push_back(&remote_ntp_child);
+
+  gfx::RoundedCornersF last_ccv_radii(6.0f);
+  int ccv_corner_calls = 0;
+  curtain.SetHostDeps(&masks, nullptr, [&](views::View*, const gfx::RoundedCornersF& r) {{
+    last_ccv_radii = r;
+    ++ccv_corner_calls;
+  }});
+
+  const std::vector<ZanCompactCurtain::Target> single_targets = {{
+      {{ccv, ZanCompactCurtain::TargetKind::kContentsContainer,
+        gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(6.0f)}},
+      {{empty_canvas, ZanCompactCurtain::TargetKind::kEmptyCanvas,
+        gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(10.0f)}},
+      {{empty_ntp_host, ZanCompactCurtain::TargetKind::kEmptyNtpHost,
+        gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(10.0f)}},
+  }};
+  curtain.SetTargets(single_targets, /*is_in_split=*/false, /*draw_card_shadow=*/true,
+                     10.0f, 0xFFEBEBEBu);
+
+  // 1. Entering compact mode attaches LAYER_NOT_DRAWN once & suppresses inner CCV corners.
+  curtain.UpdateEdge(/*compact_active=*/true, /*edge_y=*/8, /*progress=*/0.0);
+  check(ccv->layer() && ccv->layer()->type() == ui::LAYER_NOT_DRAWN &&
+            ccv->layer_create_count == 1,
+        "CCV gets LAYER_NOT_DRAWN attached once on compact entry");
+  check(curtain.IsSuppressingContainerCorners(ccv) && last_ccv_radii.IsEmpty(),
+        "Inner CCV rounded corners suppressed to eliminate nested mask conflict");
+  check(masks.curtain_suppressed, "ZanInsetCornerMasks suppressed while curtain owns shadow");
+  check(shadow_view->GetVisible() && shadow_view->layer()->np_image_updates == 1 &&
+            shadow_view->bounds() == gfx::Rect(-8, 0, 1048, 800),
+        "Nine-patch shadow built once and positioned around visible card");
+
+  // 2. 36-frame 240Hz sweep: 0 layer recreations, 0 nine-patch rebuilds, 0px CCV shift.
+  for (int i = 0; i <= 36; ++i) {{
+    const double p = EvalCompactEaseInOut(static_cast<double>(i) / 36.0);
+    const int edge = 8 + static_cast<int>(std::lround(26.0 * p));
+    curtain.UpdateEdge(true, edge, p);
+    check(ccv->bounds() == gfx::Rect(0, 8, 1032, 784),
+          "CCV layout bounds NEVER move during curtain animation");
+    check(ccv->layer()->clip_rect() == gfx::Rect(0, edge - 8, 1032, 784 - (edge - 8)),
+          "CCV clip_rect moves down smoothly in lockstep with edge_y");
+    check(shadow_view->bounds() ==
+              gfx::Rect(-8, edge - 8, 1048, 784 - (edge - 8) + 16),
+          "Nine-patch shadow top tracks visible card top");
+  }}
+  check(ccv->layer_create_count == 1 && shadow_view->layer()->np_image_updates == 1,
+        "Zero layer recreations and zero nine-patch raster rebuilds across 36 frames");
+  check(std::fabs(side_shadow->layer()->tr.ty - 26.0f) < 1e-3f &&
+            side_shadow->layer()->clip_rect() == gfx::Rect(0, 0, 8, 774),
+        "Sidebar side shadow shifts +26 DIP and bottom-clips with zero repaint");
+
+  // 3. Remote NTP child layer rounded corners cleared while active, restored on teardown.
+  empty_ntp_host->SetVisible(true);
+  curtain.UpdateEdge(true, 34, 1.0);
+  check(remote_ntp_child.rounded_corner_radii().IsEmpty() &&
+            empty_ntp_host->layer()->clip_rect() == gfx::Rect(0, 26, 1032, 758),
+        "Remote NTP clips outer host and clears inner child rounded corners");
+
+  // 4. Split drop preview mutual exclusion cleanly tears down & restores curtain.
+  curtain.SetSplitDropPreviewActive(true);
+  check(!curtain.IsActive() && !ccv->layer() && !masks.curtain_suppressed,
+        "Split drop preview cleanly releases CCV layer ownership");
+  curtain.SetSplitDropPreviewActive(false);
+  check(curtain.IsActive() && ccv->layer() && ccv->layer()->clip_rect().y() == 26,
+        "Exiting split drop preview re-attaches curtain cleanly");
+
+  // 5. Split View: dual CCVs + split header fades out + divider clipped from top.
+  views::View* ccv2 = mcv->AddChildView(std::make_unique<views::View>());
+  ccv2->bounds_ = gfx::Rect(520, 8, 512, 784);
+  views::View* split_hdr = ccv->AddChildView(std::make_unique<views::View>());
+  split_hdr->SetID(0x5A414E53);
+  split_hdr->bounds_ = gfx::Rect(0, 0, 512, 32);
+  views::View* divider = mcv->AddChildView(std::make_unique<views::View>());
+  divider->bounds_ = gfx::Rect(512, 8, 8, 784);
+  curtain.SetHostDeps(&masks, divider, [&](views::View*, const gfx::RoundedCornersF& r) {{
+    last_ccv_radii = r;
+  }});
+  const std::vector<ZanCompactCurtain::Target> split_targets = {{
+      {{ccv, ZanCompactCurtain::TargetKind::kContentsContainer,
+        gfx::RoundedCornersF(6.0f), gfx::RoundedCornersF(6.0f)}},
+      {{ccv2, ZanCompactCurtain::TargetKind::kContentsContainer,
+        gfx::RoundedCornersF(6.0f), gfx::RoundedCornersF(6.0f)}},
+  }};
+  curtain.SetTargets(split_targets, /*is_in_split=*/true, /*draw_card_shadow=*/false,
+                     6.0f, 0xFFEBEBEBu);
+  curtain.UpdateEdge(true, 34, 1.0);
+  check(ccv->layer()->clip_rect().y() == 26 && ccv2->layer()->clip_rect().y() == 26 &&
+            ccv->layer()->rounded_corner_radii() == gfx::RoundedCornersF(6.0f),
+        "Split View clips both panes to shared edge_y with 6 DIP split radius");
+  check(split_hdr->layer() && split_hdr->layer()->opacity() == 0.0f &&
+            !split_hdr->GetCanProcessEventsWithinSubtree(),
+        "Split header fades to 0 and disables input at progress==1.0");
+  check(divider->layer() && divider->layer()->clip_rect() == gfx::Rect(0, 26, 8, 758),
+        "Split divider is top-clipped below open titlebar");
+  curtain.UpdateEdge(true, 8, 0.0);
+  check(!split_hdr->layer() && split_hdr->GetCanProcessEventsWithinSubtree() &&
+            !divider->layer(),
+        "Returning to progress==0 restores split header and divider cleanly");
+
+  // 6. Exiting compact mode restores inner CCV corners and clears layers.
+  curtain.UpdateEdge(false, 8, 0.0);
+  check(!ccv->layer() && !ccv2->layer() && last_ccv_radii == gfx::RoundedCornersF(6.0f),
+        "Exiting compact mode destroys owned CCV layers and restores inner radii");
+
+  // 7. P1-1: Texture NTP child view destroyed before host must not UAF, and
+  //    observers must cover clipped_view / split_header / shadow_view_ / split_divider_ / host_.
+  views::View* tex_ntp_host = mcv->AddChildView(std::make_unique<views::View>());
+  tex_ntp_host->bounds_ = gfx::Rect(0, 8, 1032, 784);
+  views::View* tex_ntp_child = tex_ntp_host->AddChildView(std::make_unique<views::View>());
+  tex_ntp_child->bounds_ = gfx::Rect(0, 0, 1032, 784);
+  tex_ntp_child->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+  curtain.SetTargets({{{{tex_ntp_host, ZanCompactCurtain::TargetKind::kEmptyNtpHost,
+                        gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(10.0f)}}}},
+                     /*is_in_split=*/false, /*draw_card_shadow=*/true,
+                     10.0f, 0xFFEBEBEBu);
+  curtain.UpdateEdge(true, 34, 1.0);
+  check(!tex_ntp_child->observers_.empty() &&
+            tex_ntp_child->layer()->clip_rect().y() == 26,
+        "EmptyNtpHost child clipped_view is actively observed and clipped");
+  // Destroy child while host survives (mirrors Windows zan_empty_ntp_controller.cc).
+  tex_ntp_host->DestroyChild(tex_ntp_child);
+  tex_ntp_child = nullptr;
+  curtain.UpdateEdge(true, 24, 0.6);
+  check(tex_ntp_host->layer() && tex_ntp_host->layer()->clip_rect().y() == 16,
+        "After child deletion, next UpdateEdge cleanly falls back to host without UAF");
+  curtain.UpdateEdge(false, 8, 0.0);
+
+  // 8. P1-1: Callback re-entrancy inside set_container_corners_cb_ must not
+  //    invalidate slots_ iteration or overwrite newer corner state.
+  bool reentered = false;
+  curtain.SetHostDeps(&masks, nullptr, [&](views::View* v, const gfx::RoundedCornersF& r) {{
+    last_ccv_radii = r;
+    if (!reentered && v == ccv && r.IsEmpty()) {{
+      reentered = true;
+      // Mutate targets & collapse re-entrantly from inside corner callback.
+      curtain.SetTargets({{{{ccv, ZanCompactCurtain::TargetKind::kContentsContainer,
+                            gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(6.0f)}}}},
+                         false, true, 10.0f, 0xFFEBEBEBu);
+      curtain.UpdateEdge(false, 8, 0.0);
+    }}
+  }});
+  curtain.SetTargets({{{{ccv, ZanCompactCurtain::TargetKind::kContentsContainer,
+                        gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(6.0f)}},
+                       {{ccv2, ZanCompactCurtain::TargetKind::kContentsContainer,
+                        gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(6.0f)}}}},
+                     false, true, 10.0f, 0xFFEBEBEBu);
+  curtain.UpdateEdge(true, 34, 1.0);
+  check(reentered && !curtain.IsActive() && last_ccv_radii == gfx::RoundedCornersF(6.0f),
+        "Callback re-entrancy mutating slots_ and collapsing leaves restored corners intact");
+  curtain.SetHostDeps(&masks, nullptr, [&](views::View*, const gfx::RoundedCornersF& r) {{
+    last_ccv_radii = r;
+  }});
+
+  // 9. P2-1: Leaving Split View to single tab restores split_header, and
+  //    pre-existing split_divider_ layer properties are saved and restored.
+  divider->SetPaintToLayer(ui::LAYER_TEXTURED);
+  divider->layer()->SetOpacity(0.65f);
+  divider->layer()->SetMasksToBounds(false);
+  divider->layer()->SetClipRect(gfx::Rect(1, 2, 3, 4));
+  curtain.SetHostDeps(&masks, divider, [&](views::View*, const gfx::RoundedCornersF& r) {{
+    last_ccv_radii = r;
+  }});
+  curtain.SetTargets(split_targets, /*is_in_split=*/true, /*draw_card_shadow=*/false,
+                     6.0f, 0xFFEBEBEBu);
+  curtain.UpdateEdge(true, 34, 1.0);
+  check(split_hdr->layer() && split_hdr->layer()->opacity() == 0.0f &&
+            !split_hdr->GetCanProcessEventsWithinSubtree(),
+        "Split header hidden while in split mode at progress==1.0");
+  check(!split_hdr->observers_.empty() && !divider->observers_.empty(),
+        "split_header and split_divider_ are both observed while tracked");
+  check(divider->layer()->GetMasksToBounds() &&
+            divider->layer()->clip_rect() == gfx::Rect(0, 26, 8, 758) &&
+            std::fabs(divider->layer()->opacity() - 0.65f) < 1e-3f,
+        "Borrowed split_divider_ layer preserves original opacity while top-clipped");
+  // Leave split directly to single tab keeping the same ccv while still expanded.
+  curtain.SetTargets({{{{ccv, ZanCompactCurtain::TargetKind::kContentsContainer,
+                        gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(6.0f)}}}},
+                     /*is_in_split=*/false, /*draw_card_shadow=*/true,
+                     10.0f, 0xFFEBEBEBu);
+  check(!split_hdr->layer() && split_hdr->GetCanProcessEventsWithinSubtree(),
+        "Exiting Split View to single tab restores split_header opacity/layer/events");
+  check(divider->layer() && std::fabs(divider->layer()->opacity() - 0.65f) < 1e-3f &&
+            !divider->layer()->GetMasksToBounds() &&
+            divider->layer()->clip_rect() == gfx::Rect(1, 2, 3, 4),
+        "Borrowed split_divider_ layer restores exact original opacity/masks/clip_rect");
+
+  // 10. P2-2: Small card NinePatch guard hides shadow_view_ when output_bounds < border.
+  ccv->bounds_ = gfx::Rect(0, 8, 1032, 27);
+  curtain.UpdateEdge(true, 34, 1.0);  // cut=26 -> visible h=1 -> shadow h=17 < border 36
+  check(!shadow_view->GetVisible(),
+        "NinePatch shadow hidden when outset height (17) < border height (36)");
+  ccv->bounds_ = gfx::Rect(0, 8, 1032, 784);
+  curtain.UpdateEdge(true, 34, 1.0);
+  check(shadow_view->GetVisible(),
+        "NinePatch shadow returns visible once card exceeds minimum border size");
+
+  // 11. P2-3: Detach() + re-attach with identical radius & color rebuilds NinePatch image.
+  curtain.Detach();
+  views::View new_host;
+  new_host.widget_ = &widget;
+  new_host.bounds_ = gfx::Rect(240, 0, 1040, 800);
+  curtain.AttachShadowToHost(&new_host);
+  views::View* new_shadow = new_host.children().front();
+  curtain.SetHostDeps(&masks, nullptr, [&](views::View*, const gfx::RoundedCornersF& r) {{
+    last_ccv_radii = r;
+  }});
+  curtain.SetTargets({{{{ccv, ZanCompactCurtain::TargetKind::kContentsContainer,
+                        gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(6.0f)}}}},
+                     false, true, 10.0f, 0xFFEBEBEBu);
+  curtain.UpdateEdge(true, 34, 1.0);
+  check(new_shadow->GetVisible() && new_shadow->layer()->np_image_updates == 1,
+        "Re-attaching shadow_view_ after Detach uploads NinePatch image even with same key");
+  // Deleting shadow_view_ and host_ while active must not UAF.
+  new_host.DestroyChild(new_shadow);
+  curtain.UpdateEdge(true, 20, 0.5);
+
+  curtain.Detach();
+  std::printf("CURTAIN_PROBE_PASS checks=%d\\n", g_checks);
+  return 0;
+}}
+"""
+    src_path = tmp_path / "curtain_probe.cc"
+    src_path.write_text(src, encoding="utf-8")
+    out = compile_and_run(compiler, src_path, tmp_path / "curtain_probe")
+    assert "CURTAIN_PROBE_PASS checks=" in out, out
+
+
+def run_curtain_split_preview_interop_probe(compiler: str, tmp_path: pathlib.Path) -> None:
+    """Compiles and runs BOTH real zan_compact_curtain.cc AND real
+    zan_split_drop_preview.cc together to verify takeover ownership order,
+    teardown handback, active_container deletion recovery, and attach failure
+    rollback (Astra R1 P1-2)."""
+    curtain_h = (ZAN_DIR / "zan_compact_curtain.h").read_text(encoding="utf-8")
+    curtain_h_body = curtain_h[curtain_h.index("namespace zan {") : curtain_h.rindex("#endif")]
+    curtain_h_body = curtain_h_body.replace("raw_ptr<", "base::raw_ptr<")
+    curtain_cc = (ZAN_DIR / "zan_compact_curtain.cc").read_text(encoding="utf-8")
+    curtain_body = curtain_cc[curtain_cc.index("namespace zan {") :]
+
+    preview_h = (ZAN_DIR / "zan_split_drop_preview.h").read_text(encoding="utf-8")
+    preview_h_body = preview_h[preview_h.index("namespace zan {") : preview_h.rindex("#endif")]
+    preview_h_body = preview_h_body.replace("raw_ptr<", "base::raw_ptr<")
+    preview_cc = (ZAN_DIR / "zan_split_drop_preview.cc").read_text(encoding="utf-8")
+    preview_body = preview_cc[preview_cc.index("namespace zan {") :]
+
+    src = f"""
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "zan_compact_header_policy.h"
+#include "zan_inset_corner_policy.h"
+#include "zan_split_drop_preview_policy.h"
+
+#define BUILDFLAG_IS_MAC 0
+#define BUILDFLAG(x) BUILDFLAG_##x
+#define FROM_HERE 0
+
+using SkColor = uint32_t;
+using SkScalar = float;
+inline constexpr SkColor SK_ColorBLACK = 0xFF000000u;
+inline constexpr SkColor SK_ColorTRANSPARENT = 0x00000000u;
+inline uint8_t SkColorGetR(SkColor c) {{ return (c >> 16) & 0xFF; }}
+inline uint8_t SkColorGetG(SkColor c) {{ return (c >> 8) & 0xFF; }}
+inline uint8_t SkColorGetB(SkColor c) {{ return c & 0xFF; }}
+inline SkColor SkColorSetA(SkColor c, uint8_t a) {{
+  return (c & 0x00FFFFFFu) | (static_cast<uint32_t>(a) << 24);
+}}
+struct SkColor4f {{ static SkColor4f FromColor(SkColor) {{ return {{}}; }} }};
+struct SkPoint {{ static SkPoint Make(float, float) {{ return {{}}; }} }};
+struct SkRect {{ static SkRect MakeLTRB(float, float, float, float) {{ return {{}}; }} }};
+struct SkRRect {{ static SkRRect MakeRectXY(SkRect, float, float) {{ return {{}}; }} }};
+enum class SkClipOp {{ kDifference }};
+
+namespace cc {{
+struct DrawLooper {{ static constexpr int kOverrideAlphaFlag = 1; }};
+struct DrawLooperBuilder {{
+  void AddShadow(SkPoint, float, SkColor4f, int) {{}}
+  int Detach() {{ return 0; }}
+}};
+struct PaintFlags {{
+  enum Style {{ kFill_Style, kStroke_Style }};
+  void setAntiAlias(bool) {{}}
+  void setStyle(Style) {{}}
+  void setStrokeWidth(float) {{}}
+  void setColor(SkColor) {{}}
+  void setLooper(int) {{}}
+}};
+struct PaintCanvas {{
+  void save() {{}}
+  void restore() {{}}
+  void clipRRect(SkRRect, SkClipOp, bool) {{}}
+  void drawRRect(SkRRect, PaintFlags) {{}}
+}};
+}}  // namespace cc
+
+namespace base {{
+struct TimeDelta {{ int ms = 0; }};
+constexpr TimeDelta Milliseconds(int ms) {{ return {{ms}}; }}
+template <class T> struct raw_ptr {{
+  T* p = nullptr;
+  raw_ptr() = default;
+  raw_ptr(T* ptr) : p(ptr) {{}}
+  raw_ptr(std::nullptr_t) : p(nullptr) {{}}
+  T* get() const {{ return p; }}
+  T* operator->() const {{ return p; }}
+  operator T*() const {{ return p; }}
+  explicit operator bool() const {{ return p != nullptr; }}
+}};
+template <class Sig>
+struct RepeatingCallback {{
+  std::function<Sig> fn;
+  RepeatingCallback() = default;
+  RepeatingCallback(const RepeatingCallback&) = default;
+  RepeatingCallback(RepeatingCallback&&) = default;
+  RepeatingCallback& operator=(const RepeatingCallback&) = default;
+  RepeatingCallback& operator=(RepeatingCallback&&) = default;
+  template <class F>
+    requires (!std::is_same_v<std::decay_t<F>, RepeatingCallback>)
+  RepeatingCallback(F&& f) : fn(std::forward<F>(f)) {{}}
+  explicit operator bool() const {{ return static_cast<bool>(fn); }}
+  void Reset() {{ fn = nullptr; }}
+  template <class... Args> void Run(Args&&... args) const {{
+    if (fn) fn(std::forward<Args>(args)...);
+  }}
+}};
+template <class T> struct WeakPtr {{ T* p = nullptr; }};
+template <class T> struct WeakPtrFactory {{
+  T* p;
+  explicit WeakPtrFactory(T* ptr) : p(ptr) {{}}
+  WeakPtr<T> GetWeakPtr() {{ return {{p}}; }}
+  void InvalidateWeakPtrs() {{}}
+}};
+template <class Method, class T>
+std::function<void()> BindOnce(Method m, WeakPtr<T> w) {{
+  return [m, w]() {{ if (w.p) (w.p->*m)(); }};
+}}
+struct SequencedTaskRunner {{
+  static SequencedTaskRunner* GetCurrentDefault() {{
+    static SequencedTaskRunner r;
+    return &r;
+  }}
+  void PostTask(int, std::function<void()> fn) {{ if (fn) fn(); }}
+}};
+template <class Source, class Observer>
+class ScopedObservation {{
+ public:
+  explicit ScopedObservation(Observer* o) : obs_(o) {{}}
+  ~ScopedObservation() {{ Reset(); }}
+  void Observe(Source* s) {{
+    Reset();
+    src_ = s;
+    if (src_) src_->AddObserver(obs_);
+  }}
+  void Reset() {{
+    if (src_) src_->RemoveObserver(obs_);
+    src_ = nullptr;
+  }}
+ private:
+  Observer* obs_;
+  Source* src_ = nullptr;
+}};
+}}  // namespace base
+using base::raw_ptr;
+
+namespace gfx {{
+namespace Animation {{
+inline bool g_rich_anim = false;
+inline bool ShouldRenderRichAnimation() {{ return g_rich_anim; }}
+inline bool PrefersReducedMotion() {{ return false; }}
+}}  // namespace Animation
+namespace Tween {{
+enum Type {{ EASE_IN, FAST_OUT_SLOW_IN }};
+}}  // namespace Tween
+struct Point {{
+  int x_ = 0, y_ = 0;
+  Point() = default;
+  Point(int x, int y) : x_(x), y_(y) {{}}
+  int x() const {{ return x_; }}
+  int y() const {{ return y_; }}
+}};
+struct Size {{
+  int w_ = 0, h_ = 0;
+  Size() = default;
+  Size(int w, int h) : w_(w), h_(h) {{}}
+  int width() const {{ return w_; }}
+  int height() const {{ return h_; }}
+}};
+struct Rect {{
+  int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
+  Rect() = default;
+  Rect(int x, int y, int w, int h) : x_(x), y_(y), w_(w), h_(h) {{}}
+  Rect(const Point& o, const Size& s) : x_(o.x()), y_(o.y()), w_(s.width()), h_(s.height()) {{}}
+  explicit Rect(const Size& s) : w_(s.width()), h_(s.height()) {{}}
+  int x() const {{ return x_; }}
+  int y() const {{ return y_; }}
+  int width() const {{ return w_; }}
+  int height() const {{ return h_; }}
+  int bottom() const {{ return y_ + h_; }}
+  Point origin() const {{ return Point(x_, y_); }}
+  Size size() const {{ return Size(w_, h_); }}
+  bool IsEmpty() const {{ return w_ <= 0 || h_ <= 0; }}
+  void Outset(int d) {{ x_ -= d; y_ -= d; w_ += 2 * d; h_ += 2 * d; }}
+  bool operator==(const Rect&) const = default;
+}};
+struct RoundedCornersF {{
+  float ul = 0, ur = 0, lr = 0, ll = 0;
+  RoundedCornersF() = default;
+  explicit RoundedCornersF(float r) : ul(r), ur(r), lr(r), ll(r) {{}}
+  float upper_left() const {{ return ul; }}
+  bool IsEmpty() const {{ return ul == 0 && ur == 0 && lr == 0 && ll == 0; }}
+  bool operator==(const RoundedCornersF&) const = default;
+}};
+struct Transform {{
+  float tx = 0.0f, ty = 0.0f;
+  void Translate(float x, float y) {{ tx += x; ty += y; }}
+  bool operator==(const Transform&) const = default;
+}};
+struct Canvas {{
+  cc::PaintCanvas sk;
+  cc::PaintCanvas* sk_canvas() {{ return &sk; }}
+}};
+struct ImageSkia {{}};
+struct CanvasImageSource {{
+  Size sz;
+  explicit CanvasImageSource(const Size& s) : sz(s) {{}}
+  virtual ~CanvasImageSource() = default;
+  const Size& size() const {{ return sz; }}
+  virtual void Draw(Canvas*) = 0;
+  template <class T, class... Args>
+  static ImageSkia MakeImageSkia(Args&&... args) {{
+    T src(std::forward<Args>(args)...);
+    Canvas c;
+    src.Draw(&c);
+    return ImageSkia{{}};
+  }}
+}};
+}}  // namespace gfx
+
+namespace ui {{
+enum LayerType {{ LAYER_NOT_DRAWN, LAYER_TEXTURED, LAYER_NINE_PATCH }};
+struct LayerNinePatch;
+struct LayerAnimationSequence;
+struct LayerAnimationObserver {{
+  virtual ~LayerAnimationObserver() = default;
+  virtual void OnLayerAnimationEnded(LayerAnimationSequence*) = 0;
+  virtual void OnLayerAnimationAborted(LayerAnimationSequence*) = 0;
+  virtual void OnLayerAnimationScheduled(LayerAnimationSequence*) = 0;
+  void StopObserving() {{}}
+}};
+struct LayerAnimationElement {{
+  void set_tween_type(gfx::Tween::Type) {{}}
+  static std::unique_ptr<LayerAnimationElement> CreateTransformElement(
+      const gfx::Transform&, base::TimeDelta) {{
+    return std::make_unique<LayerAnimationElement>();
+  }}
+  static std::unique_ptr<LayerAnimationElement> CreateOpacityElement(
+      float, base::TimeDelta) {{
+    return std::make_unique<LayerAnimationElement>();
+  }}
+}};
+struct LayerAnimationSequence {{
+  void AddElement(std::unique_ptr<LayerAnimationElement>) {{}}
+  void AddObserver(LayerAnimationObserver*) {{}}
+}};
+struct LayerAnimator {{
+  enum PreemptionStrategy {{ IMMEDIATELY_ANIMATE_TO_NEW_TARGET }};
+  void set_preemption_strategy(PreemptionStrategy) {{}}
+  void StartAnimation(LayerAnimationSequence* s) {{ delete s; }}
+  void AbortAllAnimations() {{}}
+}};
+struct Layer {{
+  LayerType t;
+  Layer* parent_ = nullptr;
+  gfx::Rect bounds_;
+  bool fills_opaquely = true;
+  bool masks_to_bounds = false;
+  bool fast_rc = false;
+  float op = 1.0f;
+  gfx::Rect clip;
+  gfx::RoundedCornersF rc;
+  gfx::Transform tr;
+  std::vector<Layer*> child_layers;
+  LayerAnimator animator_;
+  int np_image_updates = 0;
+  gfx::Rect np_aperture;
+  gfx::Rect np_border;
+  explicit Layer(LayerType type) : t(type) {{}}
+  virtual ~Layer() {{
+    if (parent_) std::erase(parent_->child_layers, this);
+    for (Layer* c : child_layers) c->parent_ = nullptr;
+  }}
+  static std::unique_ptr<Layer> Create(LayerType type) {{
+    return std::make_unique<Layer>(type);
+  }}
+  LayerType type() const {{ return t; }}
+  Layer* parent() const {{ return parent_; }}
+  void Add(Layer* child) {{
+    if (!child) return;
+    if (child->parent_) std::erase(child->parent_->child_layers, child);
+    child->parent_ = this;
+    child_layers.push_back(child);
+  }}
+  void StackAbove(Layer*, Layer*) {{}}
+  void SetBounds(const gfx::Rect& r) {{ bounds_ = r; }}
+  const gfx::Rect& bounds() const {{ return bounds_; }}
+  void SetFillsBoundsOpaquely(bool v) {{ fills_opaquely = v; }}
+  void SetMasksToBounds(bool v) {{ masks_to_bounds = v; }}
+  bool GetMasksToBounds() const {{ return masks_to_bounds; }}
+  void SetRoundedCornerRadius(const gfx::RoundedCornersF& r) {{ rc = r; }}
+  const gfx::RoundedCornersF& rounded_corner_radii() const {{ return rc; }}
+  void SetIsFastRoundedCorner(bool v) {{ fast_rc = v; }}
+  bool is_fast_rounded_corner() const {{ return fast_rc; }}
+  void SetOpacity(float v) {{ op = v; }}
+  float opacity() const {{ return op; }}
+  void SetClipRect(const gfx::Rect& r) {{ clip = r; }}
+  const gfx::Rect& clip_rect() const {{ return clip; }}
+  void SetTransform(const gfx::Transform& x) {{ tr = x; }}
+  const gfx::Transform& transform() const {{ return tr; }}
+  const std::vector<Layer*>& children() const {{ return child_layers; }}
+  LayerAnimator* GetAnimator() {{ return &animator_; }}
+  LayerNinePatch* AsNinePatch();
+}};
+struct LayerNinePatch : Layer {{
+  LayerNinePatch() : Layer(LAYER_NINE_PATCH) {{}}
+  void UpdateNinePatchLayerImage(const gfx::ImageSkia&) {{ ++np_image_updates; }}
+  void UpdateNinePatchLayerAperture(const gfx::Rect& r) {{ np_aperture = r; }}
+  void UpdateNinePatchLayerBorder(const gfx::Rect& r) {{ np_border = r; }}
+}};
+inline LayerNinePatch* Layer::AsNinePatch() {{
+  return t == LAYER_NINE_PATCH ? static_cast<LayerNinePatch*>(this) : nullptr;
+}}
+}}  // namespace ui
+
+namespace views {{
+inline constexpr int kViewIgnoredByLayoutKey = 1;
+struct View;
+struct ViewObserver {{
+  virtual ~ViewObserver() = default;
+  virtual void OnViewBoundsChanged(View*) {{}}
+  virtual void OnViewLayerBoundsSet(View*) {{}}
+  virtual void OnViewVisibilityChanged(View*, View*, bool) {{}}
+  virtual void OnViewIsDeleting(View*) {{}}
+}};
+struct ViewAccessibility {{ void SetIsInvisible(bool) {{}} }};
+struct Widget;
+struct View {{
+  int id_ = 0;
+  bool visible_ = true;
+  bool events_ = true;
+  bool clip_to_visible_ = false;
+  int layer_create_count = 0;
+  int layer_destroy_count = 0;
+  gfx::Rect bounds_;
+  View* parent_ = nullptr;
+  Widget* widget_ = nullptr;
+  std::unique_ptr<ui::Layer> layer_;
+  std::vector<std::unique_ptr<View>> owned_children_;
+  std::vector<View*> child_ptrs_;
+  std::vector<ViewObserver*> observers_;
+  ViewAccessibility a11y_;
+  virtual ~View() {{
+    child_ptrs_.clear();
+    owned_children_.clear();
+    auto obs = observers_;
+    for (auto* o : obs) o->OnViewIsDeleting(this);
+  }}
+  virtual void OnPaint(gfx::Canvas*) {{}}
+  void SchedulePaint() {{}}
+  void DestroyChild(View* child) {{
+    std::erase(child_ptrs_, child);
+    std::erase_if(owned_children_,
+                  [child](const std::unique_ptr<View>& p) {{ return p.get() == child; }});
+  }}
+  void SetID(int id) {{ id_ = id; }}
+  int GetID() const {{ return id_; }}
+  void SetVisible(bool v) {{ visible_ = v; }}
+  bool GetVisible() const {{ return visible_; }}
+  void SetCanProcessEventsWithinSubtree(bool v) {{ events_ = v; }}
+  bool GetCanProcessEventsWithinSubtree() const {{ return events_; }}
+  void SetProperty(int, bool) {{}}
+  ViewAccessibility& GetViewAccessibility() {{ return a11y_; }}
+  bool GetClipLayerToVisibleBounds() const {{ return clip_to_visible_; }}
+  ui::Layer* FindAncestorLayer() const {{
+    for (View* p = parent_; p; p = p->parent_) {{
+      if (p->layer_) return p->layer_.get();
+    }}
+    return nullptr;
+  }}
+  void SetPaintToLayer(ui::LayerType t) {{
+    ++layer_create_count;
+    layer_ = (t == ui::LAYER_NINE_PATCH)
+                 ? std::unique_ptr<ui::Layer>(std::make_unique<ui::LayerNinePatch>())
+                 : std::make_unique<ui::Layer>(t);
+    layer_->SetBounds(bounds_);
+    if (ui::Layer* p = FindAncestorLayer()) p->Add(layer_.get());
+  }}
+  void DestroyLayer() {{
+    if (layer_) {{
+      ++layer_destroy_count;
+      layer_.reset();
+    }}
+  }}
+  ui::Layer* layer() {{ return layer_.get(); }}
+  void SetBoundsRect(const gfx::Rect& r) {{
+    bounds_ = r;
+    if (layer_) layer_->SetBounds(r);
+  }}
+  const gfx::Rect& bounds() const {{ return bounds_; }}
+  int width() const {{ return bounds_.width(); }}
+  int height() const {{ return bounds_.height(); }}
+  const std::vector<View*>& children() const {{ return child_ptrs_; }}
+  Widget* GetWidget() const {{ return widget_; }}
+  template <class T> T* AddChildView(std::unique_ptr<T> v) {{
+    T* raw = v.get();
+    raw->parent_ = this;
+    raw->widget_ = widget_;
+    child_ptrs_.push_back(raw);
+    owned_children_.push_back(std::move(v));
+    return raw;
+  }}
+  View* GetViewByID(int id) {{
+    if (id_ == id) return this;
+    for (auto* c : child_ptrs_) {{
+      if (View* f = c->GetViewByID(id)) return f;
+    }}
+    return nullptr;
+  }}
+  void AddObserver(ViewObserver* o) {{ observers_.push_back(o); }}
+  void RemoveObserver(ViewObserver* o) {{ std::erase(observers_, o); }}
+  static void ConvertPointToWidget(const View* v, gfx::Point* p) {{
+    int x = 0, y = 0;
+    while (v) {{ x += v->bounds_.x(); y += v->bounds_.y(); v = v->parent_; }}
+    *p = gfx::Point(x, y);
+  }}
+}};
+struct Widget {{
+  View* root = nullptr;
+  View* GetRootView() {{ return root; }}
+}};
+}}  // namespace views
+
+namespace zan {{
+class ZanInsetCornerMasks {{
+ public:
+  bool curtain_suppressed = false;
+  bool preview_suppressed = false;
+  void SetCurtainSuppressed(bool s) {{ curtain_suppressed = s; }}
+  void SetPreviewSuppressed(bool s) {{ preview_suppressed = s; }}
+}};
+}}  // namespace zan
+
+{curtain_h_body}
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
+{preview_h_body}
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+{curtain_body}
+{preview_body}
+
+static int g_checks = 0;
+static void check(bool cond, const char* msg) {{
+  ++g_checks;
+  if (!cond) {{
+    std::fprintf(stderr, "FAIL: %s\\n", msg);
+    std::exit(1);
+  }}
+}}
+
+int main() {{
+  using namespace zan;
+  views::View root;
+  views::Widget widget;
+  widget.root = &root;
+  root.widget_ = &widget;
+  root.bounds_ = gfx::Rect(0, 0, 1280, 800);
+  root.SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+
+  views::View* mcv = root.AddChildView(std::make_unique<views::View>());
+  mcv->bounds_ = gfx::Rect(240, 0, 1040, 800);
+  views::View* ccv = mcv->AddChildView(std::make_unique<views::View>());
+  ccv->bounds_ = gfx::Rect(0, 8, 1032, 784);
+
+  ZanInsetCornerMasks masks;
+  ZanCompactCurtain curtain;
+  ZanSplitDropPreviewController preview;
+
+  gfx::RoundedCornersF last_corners(10.0f);
+  auto set_corners = [&](views::View*, const gfx::RoundedCornersF& r) {{
+    last_corners = r;
+  }};
+
+  curtain.AttachShadowToHost(mcv);
+  curtain.SetHostDeps(&masks, nullptr, set_corners);
+  preview.AttachToHost(mcv, &masks, set_corners);
+  views::View* ph = mcv->children().back();
+
+  std::vector<bool> active_events;
+  preview.SetActiveChangedCallback([&](bool active) {{
+    active_events.push_back(active);
+    curtain.SetSplitDropPreviewActive(active);
+  }});
+
+  curtain.SetTargets({{{{ccv, ZanCompactCurtain::TargetKind::kContentsContainer,
+                        gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(10.0f)}}}},
+                     false, true, 10.0f, 0xFFEBEBEBu);
+  curtain.UpdateEdge(true, 34, 1.0);
+  check(curtain.IsActive() && ccv->layer() && ccv->layer()->clip_rect().y() == 26 &&
+            masks.curtain_suppressed,
+        "Curtain starts active and owns CCV layer");
+
+  // 1. Preview takes over while curtain is active: curtain MUST release BEFORE
+  //    preview attaches its layer so preview's layer survives intact!
+  preview.SetTarget(SplitDropPreviewTarget::kRight, /*suppress_animation=*/true,
+                    ccv, ccv->bounds(), 8, gfx::RoundedCornersF(10.0f),
+                    gfx::RoundedCornersF(10.0f), 0xFFEBEBEBu);
+  check(!curtain.IsActive() && preview.IsActive(),
+        "Preview suppresses curtain cleanly");
+  check(ccv->layer() != nullptr && ccv->layer()->parent() != nullptr &&
+            ccv->layer()->parent() != root.layer(),
+        "Preview container layer is ALIVE and reparented inside slide_clip_layer_");
+  check(ccv->layer()->transform().tx > 0.0f && masks.preview_suppressed &&
+            !masks.curtain_suppressed,
+        "Preview counter-translate and corner mask suppression are active");
+  check(active_events.size() == 1 && active_events[0] == true,
+        "ActiveChangedCallback fired true exactly once");
+
+  // 2. Preview ends -> curtain cleanly resumes ownership & re-applies clip.
+  preview.SetTarget(SplitDropPreviewTarget::kNone, /*suppress_animation=*/true,
+                    ccv, ccv->bounds(), 8, gfx::RoundedCornersF(10.0f),
+                    gfx::RoundedCornersF(10.0f), 0xFFEBEBEBu);
+  check(!preview.IsActive() && curtain.IsActive() && ccv->layer() &&
+            ccv->layer()->clip_rect().y() == 26 &&
+            masks.curtain_suppressed && !masks.preview_suppressed,
+        "Ending preview restores curtain ownership cleanly");
+  check(active_events.size() == 2 && active_events[1] == false,
+        "ActiveChangedCallback fired false cleanly on teardown");
+
+  // 3. Mid-preview deletion of active_container MUST notify Run(false) so
+  //    curtain is not permanently stuck suppressed.
+  views::View* ccv_keep = mcv->AddChildView(std::make_unique<views::View>());
+  ccv_keep->bounds_ = gfx::Rect(0, 8, 1032, 784);
+  curtain.SetTargets({{{{ccv, ZanCompactCurtain::TargetKind::kContentsContainer,
+                        gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(10.0f)}},
+                       {{ccv_keep, ZanCompactCurtain::TargetKind::kContentsContainer,
+                        gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(10.0f)}}}},
+                     false, true, 10.0f, 0xFFEBEBEBu);
+  preview.SetTarget(SplitDropPreviewTarget::kLeft, true, ccv, ccv->bounds(), 8,
+                    gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(10.0f),
+                    0xFFEBEBEBu);
+  check(!curtain.IsActive() && preview.IsActive() && active_events.size() == 3,
+        "Second preview takeover suppresses curtain");
+  mcv->DestroyChild(ccv);
+  ccv = nullptr;
+  check(!preview.IsActive() && curtain.IsActive() &&
+            active_events.size() == 4 && active_events[3] == false,
+        "Deleting active_container mid-preview fires Run(false) and revives curtain");
+  check(!ph->GetVisible() && ph->children()[0]->layer()->opacity() == 0.0f &&
+            ph->children()[1]->layer()->opacity() == 0.0f,
+        "Deleting active_container mid-preview hides placeholders cleanly");
+  check(ccv_keep->layer() && ccv_keep->layer()->clip_rect().y() == 26,
+        "Surviving target is re-clipped by revived curtain");
+
+  // 4. Attach failure rollback (detached container with no ancestor layer):
+  //    preview cleans up owned layer, clears target, hides placeholders, and
+  //    rolls back Run(false) so curtain stays active without corrupting its layer.
+  views::View detached_ccv;
+  detached_ccv.bounds_ = gfx::Rect(0, 8, 1032, 784);
+  preview.SetTarget(SplitDropPreviewTarget::kRight, true, &detached_ccv,
+                    detached_ccv.bounds(), 8, gfx::RoundedCornersF(10.0f),
+                    gfx::RoundedCornersF(10.0f), 0xFFEBEBEBu);
+  check(!detached_ccv.layer() && !preview.IsActive() && curtain.IsActive() &&
+            !ph->GetVisible() && ph->children()[0]->layer()->opacity() == 0.0f &&
+            ph->children()[1]->layer()->opacity() == 0.0f &&
+            active_events.size() == 6 && active_events[4] == true &&
+            active_events[5] == false,
+        "Attach failure clears target, hides placeholders, and rolls back Run(false)");
+  preview.SetTarget(SplitDropPreviewTarget::kNone, true, &detached_ccv,
+                    detached_ccv.bounds(), 8, gfx::RoundedCornersF(10.0f),
+                    gfx::RoundedCornersF(10.0f), 0xFFEBEBEBu);
+  check(!preview.IsActive() && !ph->GetVisible(),
+        "Follow-up kNone after attach failure keeps preview inactive and placeholders hidden");
+
+  // 5. Attach failure when curtain ALSO targets the same detached view:
+  //    curtain's revived layer must keep tx==0 and cut==26 untouched.
+  using Kind = ZanCompactCurtain::TargetKind;
+  auto make_target = [](views::View* v, float r) {{
+    return ZanCompactCurtain::Target{{v, Kind::kContentsContainer,
+                                      gfx::RoundedCornersF(10.0f),
+                                      gfx::RoundedCornersF(r)}};
+  }};
+  curtain.SetTargets({{make_target(&detached_ccv, 6.0f)}}, false, false, 10.0f, 0xFFEBEBEBu);
+  preview.SetTarget(SplitDropPreviewTarget::kRight, true, &detached_ccv,
+                    detached_ccv.bounds(), 8, gfx::RoundedCornersF(10.0f),
+                    gfx::RoundedCornersF(10.0f), 0xFFEBEBEBu);
+  check(!preview.IsActive() && curtain.IsActive() && !ph->GetVisible() &&
+            detached_ccv.layer() && detached_ccv.layer()->transform().tx == 0.0f &&
+            detached_ccv.layer()->clip_rect().y() == 26,
+        "Same-view attach failure leaves curtain's revived layer untouched (tx=0, cut=26)");
+  preview.SetTarget(SplitDropPreviewTarget::kNone, true, &detached_ccv,
+                    detached_ccv.bounds(), 8, gfx::RoundedCornersF(10.0f),
+                    gfx::RoundedCornersF(10.0f), 0xFFEBEBEBu);
+  check(detached_ccv.layer() && detached_ccv.layer()->transform().tx == 0.0f,
+        "Follow-up kNone on same-view failure leaves tx=0 intact");
+  // Also test the animated SetTarget branch failing EnsureLayersAttached().
+  gfx::Animation::g_rich_anim = true;
+  preview.SetTarget(SplitDropPreviewTarget::kRight, /*suppress_animation=*/false,
+                    &detached_ccv, detached_ccv.bounds(), 8,
+                    gfx::RoundedCornersF(10.0f), gfx::RoundedCornersF(10.0f),
+                    0xFFEBEBEBu);
+  gfx::Animation::g_rich_anim = false;
+  check(!preview.IsActive() && curtain.IsActive() && !ph->GetVisible() &&
+            detached_ccv.layer() && detached_ccv.layer()->transform().tx == 0.0f &&
+            detached_ccv.layer()->clip_rect().y() == 26,
+        "Animated-branch attach failure also clears target, hides placeholders, and keeps curtain layer intact");
+
+  // 6. Detach while preview is active fires paired Run(false) and revives curtain.
+  curtain.SetTargets({{make_target(ccv_keep, 6.0f)}}, false, true, 10.0f, 0xFFEBEBEBu);
+  preview.SetTarget(SplitDropPreviewTarget::kRight, true, ccv_keep,
+                    ccv_keep->bounds(), 8, gfx::RoundedCornersF(10.0f),
+                    gfx::RoundedCornersF(10.0f), 0xFFEBEBEBu);
+  const size_t ev_before_detach = active_events.size();
+  preview.Detach();
+  check(active_events.size() == ev_before_detach + 1 && !active_events.back() &&
+            curtain.IsActive(),
+        "preview.Detach() while active fires Run(false) and revives curtain");
+  curtain.Detach();
+
+  // 7. Re-entrant corner callback epoch invalidation + isolated death tracker
+  //    (Astra R2 P1: mode 0 destroys B, mode 1 Detach()+rebind B(9), mode 2 SetTargets B(9)).
+  for (int mode = 0; mode < 3; ++mode) {{
+    views::View box;
+    views::View* a = box.AddChildView(std::make_unique<views::View>());
+    views::View* b = box.AddChildView(std::make_unique<views::View>());
+    a->bounds_ = b->bounds_ = gfx::Rect(0, 8, 1032, 784);
+    ZanCompactCurtain c;
+    bool once = false;
+    std::vector<float> b_radii;
+    auto bcb = [&](views::View* v, const gfx::RoundedCornersF& r) {{
+      if (v == b) b_radii.push_back(r.ul);
+    }};
+    c.SetHostDeps(nullptr, nullptr, [&](views::View* v, const gfx::RoundedCornersF& r) {{
+      if (v == b && once) bcb(v, r);
+      if (v != a || r.IsEmpty() || once) return;
+      once = true;
+      if (mode == 0) {{
+        box.DestroyChild(b);
+        b = nullptr;
+        return;
+      }}
+      if (mode == 1) {{
+        c.Detach();
+        c.SetHostDeps(nullptr, nullptr, bcb);
+      }}
+      c.SetTargets({{make_target(b, 9.0f)}}, false, false, 10.0f, 0xFFEBEBEBu);
+      c.UpdateEdge(true, 34, 1.0);
+      c.UpdateEdge(false, 8, 0.0);
+    }});
+    c.SetTargets({{make_target(a, 6.0f), make_target(b, 6.0f)}}, true, false, 10.0f, 0xFFEBEBEBu);
+    c.UpdateEdge(true, 34, 1.0);
+    c.UpdateEdge(false, 8, 0.0);
+    check(once, "Re-entrant A callback ran");
+    if (mode == 0) {{
+      check(b_radii.empty(), "Destroyed sibling B receives no stale callback");
+    }} else {{
+      check(!b_radii.empty() && b_radii.back() == 9.0f &&
+                std::find(b_radii.begin(), b_radii.end(), 6.0f) == b_radii.end(),
+            "Re-bound B ends at 9.0 without any stale 6.0 delivery");
+      check(b->observers_.size() == 1,
+            "B retains its long-lived curtain observer after outer FlushPendingCorners exits");
+    }}
+    c.Detach();
+  }}
+
+  // 8. Re-entrant UpdateEdge / SetTargets / SetHostDeps / OnViewBoundsChanged
+  //    during A's callback must never drop sibling B's corner delivery or leak
+  //    old corner_masks_ suppression (Astra R3 edge.py modes 0..6).
+  for (int mode = 0; mode < 7; ++mode) {{
+    views::View box;
+    views::View* a = box.AddChildView(std::make_unique<views::View>());
+    views::View* b = box.AddChildView(std::make_unique<views::View>());
+    a->bounds_ = b->bounds_ = gfx::Rect(0, 8, 512, 784);
+    ZanInsetCornerMasks m1, m2;
+    ZanCompactCurtain c;
+    bool once = false;
+    float last_b = 6.0f;
+    int b_calls = 0, new_calls = 0;
+    auto bind2 = [&](views::View* v, const gfx::RoundedCornersF& r) {{
+      if (v == b) {{ ++new_calls; ++b_calls; last_b = r.ul; }}
+    }};
+    auto targets = std::vector<ZanCompactCurtain::Target>{{make_target(a, 6.0f), make_target(b, 6.0f)}};
+    c.SetHostDeps(&m1, nullptr, [&](views::View* v, const gfx::RoundedCornersF& r) {{
+      if (v == b) {{ last_b = r.ul; ++b_calls; }}
+      const bool on_restore = (mode == 1 || mode == 3);
+      if (v != a || (r.IsEmpty() == on_restore) || once) return;
+      once = true;
+      if (mode <= 1) c.UpdateEdge(!on_restore, on_restore ? 8 : 30, on_restore ? 0.0 : 0.85);
+      if (mode == 2 || mode == 3) c.SetTargets(targets, true, false, 10.0f, 0xFFEBEBEBu);
+      if (mode == 4) c.SetHostDeps(&m2, nullptr, bind2);
+      if (mode == 5 || mode == 6) {{
+        b->bounds_ = gfx::Rect(0, 8, 512, mode == 5 ? 600 : 0);
+        c.OnViewBoundsChanged(b);
+      }}
+    }});
+    c.SetTargets(targets, mode != 4, mode == 4, 10.0f, 0xFFEBEBEBu);
+    c.UpdateEdge(true, 34, 1.0);
+    if (mode == 1 || mode == 3) c.UpdateEdge(false, 8, 0.0);
+    c.UpdateEdge(c.IsActive(), c.IsActive() ? 29 : 8, c.IsActive() ? 0.8 : 0.0);
+    check(once, "Edge re-entrancy callback ran");
+    const bool expect_suppressed = (mode == 0 || mode == 2 || mode == 4 || mode == 5);
+    check(c.IsSuppressingContainerCorners(b) == expect_suppressed,
+          "Sibling B suppression state matches expected mode");
+    check(last_b == (expect_suppressed ? 0.0f : 6.0f) && b_calls >= 1,
+          "Sibling B receives its final corner radius without being dropped");
+    if (mode == 4) {{
+      check(new_calls == 1 && !m1.curtain_suppressed && m2.curtain_suppressed,
+            "SetHostDeps swaps corner_masks_ cleanly and delivers pending B to new callback");
+    }}
+    c.Detach();
+    if (mode == 4) {{
+      check(!m1.curtain_suppressed && !m2.curtain_suppressed,
+            "Detach clears swapped corner_masks_ suppression without leaking old mask");
+    }}
+  }}
+
+  std::printf("CURTAIN_PREVIEW_INTEROP_PASS checks=%d\\n", g_checks);
+  return 0;
+}}
+"""
+    src_path = tmp_path / "curtain_preview_interop_probe.cc"
+    src_path.write_text(src, encoding="utf-8")
+    out = compile_and_run(compiler, src_path, tmp_path / "curtain_preview_interop_probe")
+    print(out)
+    assert "CURTAIN_PREVIEW_INTEROP_PASS checks=" in out, out
+
+
+def run_zen_hooks_probe(compiler: str, tmp_path: pathlib.Path) -> None:
+    hooks_src = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
+    for sym in (
+        "SetWinStaticControlsStripActiveForBrowser",
+        "IsWinStaticControlsStripActiveForBrowser",
+        "RegisterCompactCurtainHandler",
+        "UnregisterCompactCurtainHandler",
+        "UpdateCompactCurtainForBrowser",
+        "SetCompactInterceptRectForBrowser",
+        "IsPointInCompactInterceptRectForBrowser",
+    ):
+        assert sym in hooks_src, f"missing {sym} in zan_hooks.cc"
+    assert "WinStaticControlsStripActive().erase(browser);" in hooks_src
+    assert "CompactCurtainHandlers().erase(browser);" in hooks_src
+    assert "CompactInterceptRects().erase(browser);" in hooks_src
+
+    s_map = hooks_src.index("std::set<const BrowserWindowInterface*>& WinStaticControlsStripActive()")
+    e_map = hooks_src.index("const Profile*& PendingMemberProfile()", s_map)
+    s_fn = hooks_src.index("void SetWinStaticControlsStripActiveForBrowser(")
+    e_fn = hooks_src.index("}  // namespace zan", s_fn)
+
+    probe = f"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <set>
+#include <utility>
+#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
+
+struct BrowserWindowInterface {{ virtual ~BrowserWindowInterface() = default; }};
+namespace base {{
+template <typename T>
+class NoDestructor {{ public: T& operator*() {{ return v_; }} private: T v_; }};
+template <typename Sig> class RepeatingCallback;
+template <typename R, typename... Args>
+class RepeatingCallback<R(Args...)> {{
+ public:
+  RepeatingCallback() = default;
+  RepeatingCallback(std::function<R(Args...)> fn) : fn_(std::move(fn)) {{}}
+  explicit operator bool() const {{ return static_cast<bool>(fn_); }}
+  R Run(Args... args) const {{ return fn_(std::forward<Args>(args)...); }}
+ private:
+  std::function<R(Args...)> fn_;
+}};
+}}  // namespace base
+
+namespace zan {{
+using CompactCurtainCallback = base::RepeatingCallback<void(bool, int, double)>;
+{hooks_src[s_map:e_map]}
+{hooks_src[s_fn:e_fn]}
+}}  // namespace zan
+
+int main() {{
+  BrowserWindowInterface b1, b2;
+  assert(!zan::IsWinStaticControlsStripActiveForBrowser(&b1));
+  zan::SetWinStaticControlsStripActiveForBrowser(&b1, true);
+  assert(zan::IsWinStaticControlsStripActiveForBrowser(&b1));
+  assert(!zan::IsWinStaticControlsStripActiveForBrowser(&b2));
+  zan::SetWinStaticControlsStripActiveForBrowser(&b1, false);
+  assert(!zan::IsWinStaticControlsStripActiveForBrowser(&b1));
+
+  bool got_active = false;
+  int got_edge = 0;
+  double got_prog = 0.0;
+  int calls = 0;
+  const uint64_t tok1 = zan::RegisterCompactCurtainHandler(
+      &b1, std::function<void(bool, int, double)>([&](bool a, int e, double p) {{
+        got_active = a; got_edge = e; got_prog = p; ++calls;
+      }}));
+  assert(tok1 > 0);
+  zan::UpdateCompactCurtainForBrowser(&b1, true, 34, 1.0);
+  assert(calls == 1 && got_active && got_edge == 34 && got_prog == 1.0);
+  // Stale token unregister must not remove a newer registration.
+  const uint64_t tok2 = zan::RegisterCompactCurtainHandler(
+      &b1, std::function<void(bool, int, double)>([&](bool a, int e, double p) {{
+        got_active = a; got_edge = e; got_prog = p; calls += 10;
+      }}));
+  zan::UnregisterCompactCurtainHandler(&b1, tok1);
+  zan::UpdateCompactCurtainForBrowser(&b1, false, 8, 0.0);
+  assert(calls == 11 && !got_active && got_edge == 8);
+  zan::UnregisterCompactCurtainHandler(&b1, tok2);
+  zan::UpdateCompactCurtainForBrowser(&b1, true, 20, 0.5);
+  assert(calls == 11);
+
+  assert(!zan::IsPointInCompactInterceptRectForBrowser(&b1, 300, 15));
+  zan::SetCompactInterceptRectForBrowser(&b1, {{260, 0, 1020, 34}});
+  assert(zan::IsPointInCompactInterceptRectForBrowser(&b1, 300, 15));
+  assert(!zan::IsPointInCompactInterceptRectForBrowser(&b1, 300, 35));
+  assert(!zan::IsPointInCompactInterceptRectForBrowser(&b2, 300, 15));
+  zan::SetCompactInterceptRectForBrowser(&b1, {{}});
+  assert(!zan::IsPointInCompactInterceptRectForBrowser(&b1, 300, 15));
+
+  std::printf("ZEN_COMPACT_HOOKS_PROBE_PASS\\n");
+  return 0;
+}}
+"""
+    cc_path = tmp_path / "zen_hooks_probe.cc"
+    cc_path.write_text(probe, encoding="utf-8")
+    out = compile_and_run(compiler, cc_path, tmp_path / "zen_hooks_probe")
+    print(out)
+    assert "ZEN_COMPACT_HOOKS_PROBE_PASS" in out
+
+
 def main() -> None:
     compiler = cxx_compiler()
     with tempfile.TemporaryDirectory(prefix="zan_compact_hdr_") as td:
@@ -2130,6 +3768,10 @@ def main() -> None:
         run_caption_contrast_probe(compiler, td_path)
         run_compact_topbar_opaque_and_acrylic_probe(compiler, td_path)
         run_child_hwnd_obstruction_hooks_probe(compiler, td_path)
+        run_zen_policy_probe(compiler, td_path)
+        run_curtain_probe(compiler, td_path)
+        run_curtain_split_preview_interop_probe(compiler, td_path)
+        run_zen_hooks_probe(compiler, td_path)
     print("COMPACT_HEADER_POLICY_TEST_PASS")
 
 

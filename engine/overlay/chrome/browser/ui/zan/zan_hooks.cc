@@ -126,6 +126,20 @@ FrameColorCallbacks() {
   return *map;
 }
 
+std::set<const BrowserWindowInterface*>& WinStaticControlsStripActive() {
+  static base::NoDestructor<std::set<const BrowserWindowInterface*>> active;
+  return *active;
+}
+using CompactCurtainEntry = std::pair<uint64_t, CompactCurtainCallback>;
+std::map<const BrowserWindowInterface*, CompactCurtainEntry>& CompactCurtainHandlers() {
+  static base::NoDestructor<std::map<const BrowserWindowInterface*, CompactCurtainEntry>> m;
+  return *m;
+}
+std::map<const BrowserWindowInterface*, CompactHeaderRect>& CompactInterceptRects() {
+  static base::NoDestructor<std::map<const BrowserWindowInterface*, CompactHeaderRect>> m;
+  return *m;
+}
+
 const Profile*& PendingMemberProfile() {
   static const Profile* profile = nullptr;
   return profile;
@@ -351,6 +365,9 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   FrameThemeMap().erase(browser);
   FrameColorCallbacks().erase(browser);
   WinChildHwndTopObstructions().erase(browser);
+  WinStaticControlsStripActive().erase(browser);
+  CompactCurtainHandlers().erase(browser);
+  CompactInterceptRects().erase(browser);
 }
 
 uint64_t RegisterShortcutHandler(const BrowserWindowInterface* browser,
@@ -1031,6 +1048,47 @@ bool TryHandleJumpListNewTabShortcut(const BrowserWindowInterface* browser) {
   }
   ShortcutHandler handler = it->second.handler;
   return handler.Run("new_tab");
+}
+
+void SetWinStaticControlsStripActiveForBrowser(const BrowserWindowInterface* b, bool active) {
+  if (!b) return;
+  if (active) WinStaticControlsStripActive().insert(b);
+  else WinStaticControlsStripActive().erase(b);
+}
+bool IsWinStaticControlsStripActiveForBrowser(const BrowserWindowInterface* b) {
+  return b && WinStaticControlsStripActive().contains(b);
+}
+uint64_t RegisterCompactCurtainHandler(const BrowserWindowInterface* b,
+                                       CompactCurtainCallback cb) {
+  if (!b || !cb) return 0;
+  static uint64_t next = 1;
+  const uint64_t token = next++;
+  CompactCurtainHandlers()[b] = {token, std::move(cb)};
+  return token;
+}
+void UnregisterCompactCurtainHandler(const BrowserWindowInterface* b, uint64_t token) {
+  if (!b || token == 0) return;
+  auto& m = CompactCurtainHandlers();
+  if (auto it = m.find(b); it != m.end() && it->second.first == token) m.erase(it);
+}
+void UpdateCompactCurtainForBrowser(const BrowserWindowInterface* b,
+                                    bool active, int edge_y, double progress) {
+  if (!b) return;
+  auto& m = CompactCurtainHandlers();
+  if (auto it = m.find(b); it != m.end() && it->second.second)
+    it->second.second.Run(active, edge_y, progress);
+}
+void SetCompactInterceptRectForBrowser(const BrowserWindowInterface* b,
+                                       const CompactHeaderRect& rect) {
+  if (!b) return;
+  if (rect.IsEmpty()) CompactInterceptRects().erase(b);
+  else CompactInterceptRects()[b] = rect;
+}
+bool IsPointInCompactInterceptRectForBrowser(const BrowserWindowInterface* b, int x, int y) {
+  if (!b) return false;
+  const auto& m = CompactInterceptRects();
+  auto it = m.find(b);
+  return it != m.end() && it->second.Contains(x, y);
 }
 
 }  // namespace zan

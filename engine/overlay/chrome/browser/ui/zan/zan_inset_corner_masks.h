@@ -85,6 +85,10 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   // layout or repaint.
   void SetPreviewSuppressed(bool suppressed);
 
+  // Hides the 8 host corner/shadow pieces while keeping the sidebar resize
+  // strip's side shadow visible for ZanCompactCurtain to synchronize.
+  void SetCurtainSuppressed(bool suppressed);
+
   // Clears raw child pointers before MultiContentsView destruction.
   void Detach();
 
