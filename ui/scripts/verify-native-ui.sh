@@ -554,15 +554,24 @@ PY
   #    First that the gate can fail, in a few rounds each: a setting that is not valid, a memory reading that fails
   #    (named by surface and stretch), and memory kept on one surface, which must fail that surface and no other.
   #    The 10 instant arg-validation checks run side by side; the 4 dlopen/Cocoa-window checks run in bounded pairs
-  #    (max 2 at a time) so they overlap with appkit_smoke without flooding a 3-core runner with Metal processes.
+  #    (max 2 at a time) inside one background subshell so they overlap with appkit_smoke and remote_test.sh without
+  #    blocking remote_test.sh or flooding a 3-core runner with Metal processes.
   SELF_CHECKS=()
-  leak_gate_fails() { # <exit code> <what its one FAIL line must hold> <settings...>
-    local n="${#SELF_CHECKS[@]}"
-    printf '%s\n%s\n%s\n' "$1" "$2" "${*:3}" >"$SELF_DIR/$n.want"
+  leak_gate_write_want() { # <n> <exit code> <what its one FAIL line must hold> <settings...>
+    printf '%s\n%s\n%s\n' "$2" "$3" "${*:4}" >"$SELF_DIR/$1.want"
+  }
+  leak_gate_run_one() { # <n> <settings...>
+    local n="$1" rc=0
+    shift
     # (ZAN_LEAK_SURFACE=, ZAN_LEAK_LONG= and ZAN_LEAK_BOTH= first: one set outside, as CI sets ZAN_LEAK_LONG, would
     # change what a check measures, and it could pass or fail for that)
-    (rc=0; env ZAN_LEAK_SURFACE= ZAN_LEAK_LONG= ZAN_LEAK_BOTH= "${@:3}" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 || rc=$?
-      echo "$rc" >"$SELF_DIR/$n.rc") &
+    env ZAN_LEAK_SURFACE= ZAN_LEAK_LONG= ZAN_LEAK_BOTH= "$@" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 || rc=$?
+    echo "$rc" >"$SELF_DIR/$n.rc"
+  }
+  leak_gate_fails() { # <exit code> <what its one FAIL line must hold> <settings...>
+    local n="${#SELF_CHECKS[@]}"
+    leak_gate_write_want "$n" "$@"
+    leak_gate_run_one "$n" "${@:3}" &
     SELF_CHECKS+=("$!")
   }
   leak_gate_fails 2 'ZAN_LEAK_STRETCH=oops is not' ZAN_LEAK_STRETCH=oops ZAN_LEAK_WARM=0
@@ -574,17 +583,43 @@ PY
     ZAN_LEAK_SURFACE=toast ZAN_LEAK_SELFTEST_SURFACE=overlay ZAN_LEAK_SELFTEST_KB=4096
   #    (the limit out of reach here: a surface over it is measured a second time, and at one round a stretch the
   #    sidebar often is, which would put the seventh reading in the sidebar's second measurement, not the overlay's first)
-  leak_gate_fails 5 'overlay: the process'"'"'s memory could not be read after stretch 2 of measurement 1' \
+  leak_gate_write_want 6 5 'overlay: the process'"'"'s memory could not be read after stretch 2 of measurement 1' \
     ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7
-  leak_gate_fails 80 "sidebar keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+  leak_gate_write_want 7 80 "sidebar keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
     ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="sidebar"
-  wait "${SELF_CHECKS[6]}" "${SELF_CHECKS[7]}" || true
-  SELF_CHECKS[6]=""
-  SELF_CHECKS[7]=""
-  leak_gate_fails 80 "overlay keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+  leak_gate_write_want 8 80 "overlay keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
     ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="overlay"
-  leak_gate_fails 80 "toast keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+  leak_gate_write_want 9 80 "toast keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
     ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast"
+  (
+    p6="" p7="" p8="" p9=""
+    _sc_stop() {
+      for _p in "${p6:-}" "${p7:-}" "${p8:-}" "${p9:-}"; do
+        if [ -n "$_p" ] && [ "$_p" -gt 0 ] 2>/dev/null; then
+          kill "$_p" 2>/dev/null || true
+        fi
+      done
+    }
+    trap '_sc_stop' EXIT
+    trap '_sc_stop; exit 143' TERM
+    trap '_sc_stop; exit 130' INT
+    leak_gate_run_one 6 ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7 &
+    p6=$!
+    leak_gate_run_one 7 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+      ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="sidebar" &
+    p7=$!
+    wait "$p6" "$p7" || true
+    p6="" p7=""
+    leak_gate_run_one 8 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+      ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="overlay" &
+    p8=$!
+    leak_gate_run_one 9 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+      ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast" &
+    p9=$!
+    wait "$p8" "$p9" || true
+    p8="" p9=""
+  ) &
+  SELF_CHECKS+=("$!" "" "" "")
   leak_gate_fails 2 'ZAN_LEAK_BOTH=yes is not' ZAN_LEAK_BOTH=yes
   leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LONG=1
   leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_STRETCH=10
