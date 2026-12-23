@@ -18,6 +18,19 @@ INPUT_MOUSE = 0
 MOUSE_FLAGS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
 # UIA_E_ELEMENTNOTAVAILABLE and E_INVALIDARG: the window closed between EnumWindows and wrapping.
 CLOSED_WINDOW_HRESULTS = (-2147220991, -2147024809)
+ERROR_INVALID_WINDOW_HANDLE = 1400
+
+
+def _is_invalid_window_handle(error):
+    """A window closed between enumeration/focus lookup and a Win32 HWND query."""
+    # Avoid importing pywintypes at top level so offline mock-host tests run without pywin32.
+    err_type = getattr(win32gui, "error", None)
+    if isinstance(err_type, type) and issubclass(err_type, BaseException) and not isinstance(error, err_type):
+        return False
+    winerror = getattr(error, "winerror", None)
+    if winerror is None and getattr(error, "args", ()):
+        winerror = error.args[0]
+    return winerror == ERROR_INVALID_WINDOW_HANDLE
 
 
 def _is_transient_uia_error(error):
@@ -95,16 +108,24 @@ class DesktopInput:
         handles = []
 
         def collect(hwnd, _):
-            if (win32gui.IsWindowVisible(hwnd)
-                    and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid):
-                if win32gui.GetClassName(hwnd) == "mbui":
-                    handles.append(hwnd)
+            try:
+                if (win32gui.IsWindowVisible(hwnd)
+                        and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid):
+                    if win32gui.GetClassName(hwnd) == "mbui":
+                        handles.append(hwnd)
+            except Exception as error:
+                if not _is_invalid_window_handle(error):
+                    raise
 
         def top(hwnd, _):
-            if (win32gui.IsWindowVisible(hwnd)
-                    and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid):
-                collect(hwnd, None)
-                win32gui.EnumChildWindows(hwnd, collect, None)
+            try:
+                if (win32gui.IsWindowVisible(hwnd)
+                        and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid):
+                    collect(hwnd, None)
+                    win32gui.EnumChildWindows(hwnd, collect, None)
+            except Exception as error:
+                if not _is_invalid_window_handle(error):
+                    raise
         win32gui.EnumWindows(top, None)
         return [root for root in map(_wrap_hwnd, handles) if root is not None]
 
@@ -114,15 +135,23 @@ class DesktopInput:
 
     def focus(self):
         fg = win32gui.GetForegroundWindow()
-        if fg and win32process.GetWindowThreadProcessId(fg)[1] == self.pid:
-            return True
+        try:
+            if fg and win32process.GetWindowThreadProcessId(fg)[1] == self.pid:
+                return True
+        except Exception as error:
+            if not _is_invalid_window_handle(error):
+                raise
         handles = []
 
         def collect(hwnd, _):
-            if (win32gui.IsWindowVisible(hwnd)
-                    and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
-                    and win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1"):
-                handles.append(hwnd)
+            try:
+                if (win32gui.IsWindowVisible(hwnd)
+                        and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
+                        and win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1"):
+                    handles.append(hwnd)
+            except Exception as error:
+                if not _is_invalid_window_handle(error):
+                    raise
 
         win32gui.EnumWindows(collect, None)
         if handles:
@@ -131,11 +160,21 @@ class DesktopInput:
             except Exception:
                 pass
         fg = win32gui.GetForegroundWindow()
-        return bool(fg and win32process.GetWindowThreadProcessId(fg)[1] == self.pid)
+        try:
+            return bool(fg and win32process.GetWindowThreadProcessId(fg)[1] == self.pid)
+        except Exception as error:
+            if not _is_invalid_window_handle(error):
+                raise
+            return False
 
     def diagnostics(self):
         fg = win32gui.GetForegroundWindow()
-        fg_pid = win32process.GetWindowThreadProcessId(fg)[1] if fg else None
+        try:
+            fg_pid = win32process.GetWindowThreadProcessId(fg)[1] if fg else None
+        except Exception as error:
+            if not _is_invalid_window_handle(error):
+                raise
+            fg_pid = None
         return dict(foreground_pid=fg_pid, own_pid=self.pid,
                     windows=self.window_titles(), labels=self.labels())
 
@@ -258,10 +297,14 @@ class DesktopInput:
         handles = []
 
         def collect(hwnd, _):
-            if (win32gui.IsWindowVisible(hwnd)
-                    and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
-                    and win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1"):
-                handles.append(hwnd)
+            try:
+                if (win32gui.IsWindowVisible(hwnd)
+                        and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
+                        and win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1"):
+                    handles.append(hwnd)
+            except Exception as error:
+                if not _is_invalid_window_handle(error):
+                    raise
 
         win32gui.EnumWindows(collect, None)
         for window in filter(None, map(_wrap_hwnd, handles)):
@@ -281,8 +324,13 @@ class DesktopInput:
 
     def fullscreen_focus(self):
         hwnd = win32gui.GetForegroundWindow()
-        return bool(hwnd and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
-                    and win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1")
+        try:
+            return bool(hwnd and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
+                        and win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1")
+        except Exception as error:
+            if not _is_invalid_window_handle(error):
+                raise
+            return False
 
     def fullscreen_settings(self, browser, until):
         until("foreground fullscreen browser window", self.fullscreen_focus, browser.proc)
@@ -313,8 +361,12 @@ class DesktopInput:
         titles = []
 
         def collect(hwnd, _):
-            if win32gui.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid:
-                titles.append(win32gui.GetWindowText(hwnd))
+            try:
+                if win32gui.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid:
+                    titles.append(win32gui.GetWindowText(hwnd))
+            except Exception as error:
+                if not _is_invalid_window_handle(error):
+                    raise
 
         win32gui.EnumWindows(collect, None)
         return titles
