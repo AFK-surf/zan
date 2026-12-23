@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -24,6 +25,7 @@ import pion_reach_cache
 import run_win_ci
 import run_win_tests
 import updater_wire_parity_test
+import win_subprocess
 from cpp_host_harness import with_probes
 from run_win_tests import execute_tasks, linker_flags, resolve_boost_workers, resolve_workers
 
@@ -74,7 +76,11 @@ class NativeCI(unittest.TestCase):
 
         def fake_run(cmd, **kwargs):
             seen.append(("run", list(cmd), ""))
-            return subprocess.CompletedProcess(cmd, 0, stdout="ran\n")
+            self.assertNotEqual(kwargs.get("stdout"), subprocess.PIPE)
+            self.assertEqual(kwargs.get("stderr"), subprocess.STDOUT)
+            kwargs["stdout"].write(b"ran\n")
+            kwargs["stdout"].flush()
+            return subprocess.CompletedProcess(cmd, 0)
 
         build = run_win_tests.CasBuild(["clang++", "x_test.cc", "-o", "ui/out/x_test.exe"], "ui/out/x_test.exe")
         self.assertEqual(build, ["clang++", "x_test.cc", "-o", "ui/out/x_test.exe"])
@@ -1847,14 +1853,14 @@ class NativeCI(unittest.TestCase):
             extra_env: dict[str, str] | None = None,
         ):
             run_env = dict(env, **(extra_env or {}))
-            return subprocess.run(
+            return win_subprocess.run_capture(
                 [
                     sys.executable, "-B", str(harness), "--cas-compile",
                     "--work", str(work_dir), "-o", str(cli_out or out_path), "--",
                     cc, "-O2", f"-DFLAG_VAL={flag_val}", f"-I{src_dir}", f"-I{work_dir}",
                     "-c", str(src_c), "-o", str(out_path),
                 ],
-                cwd=cwd, env=run_env, capture_output=True, text=True,
+                cwd=cwd, env=run_env, prefix="zan_cas_cli_test_",
             )
 
         import cpp_host_harness
@@ -1900,9 +1906,9 @@ class NativeCI(unittest.TestCase):
         # Mismatched --out vs -o and non-object invocations (missing -c) must fail closed.
         self.assertNotEqual(compile_obj(200, cli_out=out_dir / "other.o").returncode, 0)
         self.assertNotEqual(
-            subprocess.run(
+            win_subprocess.run_capture(
                 [sys.executable, "-B", str(harness), "--cas-compile", "-o", str(exe), "--", cc, str(src_c), "-o", str(exe)],
-                cwd=cwd_dir, env=env, capture_output=True, text=True,
+                cwd=cwd_dir, env=env, prefix="zan_cas_cli_test_",
             ).returncode,
             0,
         )
@@ -2028,6 +2034,483 @@ class NativeCI(unittest.TestCase):
         self.assertIn("zan_leak_judge_surface(", gate_text)
         self.assertTrue((SCRIPTS / "appkit_leak_judge.h").is_file())
         self.assertTrue((SCRIPTS / "appkit_leak_judge_test.cc").is_file())
+
+    @staticmethod
+    def _is_pid_alive(pid: int) -> bool:
+        if os.name == "nt":
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            WAIT_TIMEOUT = 0x00000102
+            handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not handle:
+                return False
+            try:
+                return ctypes.windll.kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        if sys.platform.startswith("linux"):
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return False
+            rparen = stat_text.rfind(") ")
+            if rparen >= 0 and rparen + 2 < len(stat_text) and stat_text[rparen + 2] in ("Z", "X", "x"):
+                return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    @classmethod
+    def _wait_pid_exit(cls, pid: int, timeout: float = 3.0) -> bool:
+        if os.name == "nt":
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            WAIT_OBJECT_0 = 0x00000000
+            handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not handle:
+                return True
+            try:
+                return ctypes.windll.kernel32.WaitForSingleObject(handle, int(timeout * 1000)) == WAIT_OBJECT_0
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not cls._is_pid_alive(pid):
+                return True
+            time.sleep(0.02)
+        return not cls._is_pid_alive(pid)
+
+    @staticmethod
+    def _wait_file(path: Path, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.is_file():
+                return True
+            time.sleep(0.01)
+        return path.is_file()
+
+    def _write_orphan_grandchild_script(self, name: str = "orphan_grandchild.py") -> Path:
+        script = self.root / name
+        script.write_text(
+            "import pathlib, sys, time\n"
+            "ready, stop, exited = map(pathlib.Path, sys.argv[1:4])\n"
+            "ready.write_text('ready\\n', encoding='utf-8')\n"
+            "end = time.monotonic() + 10.0\n"
+            "while time.monotonic() < end and not stop.exists():\n"
+            "    time.sleep(0.01)\n"
+            "exited.write_text('exited\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        return script
+
+    def test_win_ci_capture_does_not_block_on_orphan_grandchild(self):
+        gc_script = self._write_orphan_grandchild_script()
+        child_script = self.root / "spawn_orphan_child.py"
+        child_script.write_text(
+            "import pathlib, subprocess, sys, time\n"
+            "gc_script, pid_file, ready_file, stop_file, exited_file = sys.argv[1:6]\n"
+            "proc = subprocess.Popen([sys.executable, gc_script, ready_file, stop_file, exited_file], close_fds=False)\n"
+            "pathlib.Path(pid_file).write_text(str(proc.pid), encoding='utf-8')\n"
+            "end = time.monotonic() + 5.0\n"
+            "while time.monotonic() < end and not pathlib.Path(ready_file).is_file():\n"
+            "    time.sleep(0.01)\n"
+            "print('child-stdout-ok', flush=True)\n"
+            "print('child-stderr-ok', file=sys.stderr, flush=True)\n",
+            encoding="utf-8",
+        )
+
+        cases = (
+            ("run_win_ci._run_step", lambda cmd: run_win_ci._run_step(cmd, env=os.environ, cwd=str(self.root))),
+            ("run_win_tests._capture", lambda cmd: run_win_tests._capture(cmd)),
+        )
+        for idx, (label, runner) in enumerate(cases):
+            with self.subTest(label=label):
+                pid_file = self.root / f"grandchild_{idx}.pid"
+                ready_file = self.root / f"ready_{idx}.flag"
+                stop_file = self.root / f"stop_{idx}.flag"
+                exited_file = self.root / f"exited_{idx}.flag"
+                cmd = [
+                    sys.executable, str(child_script), str(gc_script),
+                    str(pid_file), str(ready_file), str(stop_file), str(exited_file),
+                ]
+                pid: int | None = None
+                try:
+                    rc, out = runner(cmd)
+                    # Double-flag handshake: proves grandchild was running and still blocked on stop_file
+                    # when capture returned (immune to Linux zombie kill(pid, 0) false positives).
+                    self.assertTrue(ready_file.is_file(), f"{label}: grandchild never became ready")
+                    self.assertFalse(stop_file.exists())
+                    self.assertFalse(exited_file.exists(), f"{label} waited until grandchild exited")
+                    pid = int(pid_file.read_text(encoding="utf-8").strip())
+                finally:
+                    stop_file.write_text("stop\n", encoding="utf-8")
+                    if ready_file.is_file():
+                        self.assertTrue(self._wait_file(exited_file), f"{label} grandchild did not observe stop")
+                    if pid is None and pid_file.is_file():
+                        try:
+                            pid = int(pid_file.read_text(encoding="utf-8").strip())
+                        except ValueError:
+                            pid = None
+                    if pid is not None:
+                        self.assertTrue(self._wait_pid_exit(pid), f"{label} test grandchild {pid} did not exit")
+                self.assertEqual(rc, 0, out)
+                self.assertIn("child-stdout-ok", out)
+                self.assertIn("child-stderr-ok", out)
+
+        # Normal run (no lingering grandchild) must clean up its temporary output directory.
+        created_dirs: list[str] = []
+        orig_mkdtemp = tempfile.mkdtemp
+
+        def tracking_mkdtemp(*args, **kwargs):
+            path = orig_mkdtemp(*args, **kwargs)
+            created_dirs.append(path)
+            return path
+
+        with mock.patch.object(tempfile, "mkdtemp", side_effect=tracking_mkdtemp):
+            rc1, out1 = run_win_ci._run_step([sys.executable, "-c", "print('clean1')"], env=os.environ)
+            rc2, out2 = run_win_tests._capture([sys.executable, "-c", "print('clean2')"])
+        self.assertEqual((rc1, out1.strip()), (0, "clean1"))
+        self.assertEqual((rc2, out2.strip()), (0, "clean2"))
+        self.assertEqual(len(created_dirs), 2)
+        for d in created_dirs:
+            self.assertFalse(os.path.exists(d), f"temp dir leaked: {d}")
+
+        # _clean_env injects official telemetry opt-out defaults, preserves caller overrides,
+        # and respects explicit unset_vars (unset_vars runs after defaults).
+        defaulted = run_win_ci._clean_env({"PATH": "x"})
+        self.assertEqual(defaulted["VSCMD_SKIP_SENDTELEMETRY"], "1")
+        self.assertEqual(defaulted["DOTNET_CLI_TELEMETRY_OPTOUT"], "1")
+        self.assertEqual(defaulted["VCPKG_DISABLE_METRICS"], "1")
+        preserved = run_win_ci._clean_env({"VSCMD_SKIP_SENDTELEMETRY": "0"})
+        self.assertEqual(preserved["VSCMD_SKIP_SENDTELEMETRY"], "0")
+        unset = run_win_ci._clean_env(
+            {"VSCMD_SKIP_SENDTELEMETRY": "1"},
+            unset_vars=("VSCMD_SKIP_SENDTELEMETRY", "DOTNET_CLI_TELEMETRY_OPTOUT"),
+        )
+        self.assertNotIn("VSCMD_SKIP_SENDTELEMETRY", unset)
+        self.assertNotIn("DOTNET_CLI_TELEMETRY_OPTOUT", unset)
+        self.assertEqual(unset["VCPKG_DISABLE_METRICS"], "1")
+
+    def test_run_capture_shared_offset_does_not_overwrite_child_output(self):
+        import win_subprocess
+
+        grandchild_script = self.root / "late_writer_grandchild.py"
+        grandchild_script.write_text(
+            "import pathlib, sys, time\n"
+            "go, done = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n"
+            "end = time.monotonic() + 10.0\n"
+            "while time.monotonic() < end and not go.exists():\n"
+            "    time.sleep(0.01)\n"
+            "sys.stdout.write('late!\\n')\n"
+            "sys.stdout.flush()\n"
+            "done.write_text('wrote\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        child_script = self.root / "late_writer_child.py"
+        child_script.write_text(
+            "import pathlib, subprocess, sys\n"
+            "gc_script, pid_file, go_file, done_file = sys.argv[1:5]\n"
+            "proc = subprocess.Popen([sys.executable, gc_script, go_file, done_file], close_fds=False)\n"
+            "pathlib.Path(pid_file).write_text(str(proc.pid), encoding='utf-8')\n"
+            "sys.stdout.write('FIRST:child finished\\n')\n"
+            "sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        pid_file = self.root / "late.pid"
+        go_file = self.root / "late.go"
+        done_file = self.root / "late.done"
+        orig_read = win_subprocess._read_bounded_bytes
+
+        def trigger_late_write_then_read(path: str, end_size: int) -> bytes:
+            go_file.write_text("go\n", encoding="utf-8")
+            self.assertTrue(self._wait_file(done_file), "grandchild did not write late output in time")
+            return orig_read(path, end_size)
+
+        pid: int | None = None
+        try:
+            with mock.patch.object(win_subprocess, "_read_bounded_bytes", side_effect=trigger_late_write_then_read):
+                proc = win_subprocess.run_capture(
+                    [sys.executable, str(child_script), str(grandchild_script), str(pid_file), str(go_file), str(done_file)],
+                )
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        finally:
+            go_file.write_text("go\n", encoding="utf-8")
+            if pid is None and pid_file.is_file():
+                try:
+                    pid = int(pid_file.read_text(encoding="utf-8").strip())
+                except ValueError:
+                    pid = None
+            if pid is not None:
+                self.assertTrue(self._wait_pid_exit(pid))
+
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue(proc.stdout.startswith("FIRST:child finished"), repr(proc.stdout))
+        self.assertEqual(proc.stdout, "FIRST:child finished\n")
+
+    def test_build_win_gpu_verify_exports_does_not_block_on_orphan_grandchild(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("build_win_gpu_r3", SCRIPTS / "build-win-gpu.py")
+        assert spec and spec.loader
+        build_win_gpu = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build_win_gpu)
+
+        gc_script = self._write_orphan_grandchild_script("dumpbin_gc.py")
+        pid_file = self.root / "dumpbin_gc.pid"
+        ready_file = self.root / "dumpbin_gc.ready"
+        stop_file = self.root / "dumpbin_gc.stop"
+        exited_file = self.root / "dumpbin_gc.exited"
+        helper_py = self.root / "fake_dumpbin.py"
+        helper_py.write_text(
+            "import pathlib, subprocess, sys, time\n"
+            f"gc_script = {str(gc_script)!r}\n"
+            f"pid_file = {str(pid_file)!r}\n"
+            f"ready_file = {str(ready_file)!r}\n"
+            f"stop_file = {str(stop_file)!r}\n"
+            f"exited_file = {str(exited_file)!r}\n"
+            "proc = subprocess.Popen([sys.executable, gc_script, ready_file, stop_file, exited_file], close_fds=False)\n"
+            "pathlib.Path(pid_file).write_text(str(proc.pid), encoding='utf-8')\n"
+            "end = time.monotonic() + 5.0\n"
+            "while time.monotonic() < end and not pathlib.Path(ready_file).is_file():\n"
+            "    time.sleep(0.01)\n"
+            "print('  ordinal hint RVA      name')\n"
+            "print('        1    0 000010A0 zan_gpu_device_lost')\n"
+            "print('        2    1 00001080 zan_gpu_v1')\n"
+            "print('        3    2 00001090 zan_gpu_v2')\n"
+            "print('  Summary', flush=True)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            fake_dumpbin = self.root / "fake_dumpbin.cmd"
+            fake_dumpbin.write_text(f'@echo off\r\n"{sys.executable}" "{helper_py}" %*\r\n', encoding="utf-8")
+        else:
+            fake_dumpbin = self.root / "fake_dumpbin.sh"
+            fake_dumpbin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper_py}" "$@"\n', encoding="utf-8")
+            os.chmod(fake_dumpbin, 0o755)
+
+        dll = self.root / "zan_invar_gpu.dll"
+        dll.write_bytes(b"MZ")
+        pid: int | None = None
+        try:
+            exports = build_win_gpu.verify_exports(dll, dumpbin=str(fake_dumpbin), test_faults=False)
+            self.assertTrue(ready_file.is_file())
+            self.assertFalse(stop_file.exists())
+            self.assertFalse(exited_file.exists(), "verify_exports waited for dumpbin grandchild to exit")
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        finally:
+            stop_file.write_text("stop\n", encoding="utf-8")
+            if ready_file.is_file():
+                self.assertTrue(self._wait_file(exited_file))
+            if pid is None and pid_file.is_file():
+                try:
+                    pid = int(pid_file.read_text(encoding="utf-8").strip())
+                except ValueError:
+                    pid = None
+            if pid is not None:
+                self.assertTrue(self._wait_pid_exit(pid))
+
+        self.assertEqual(exports, {"zan_gpu_v1", "zan_gpu_v2", "zan_gpu_device_lost"})
+
+    def test_pion_reach_cache_does_not_block_on_orphan_grandchild(self):
+        gc_script = self._write_orphan_grandchild_script("pionc_gc.py")
+        reach_dir = self.root / "reach"
+        reach_dir.mkdir()
+        inv_file = self.root / "inv.tsv"
+        pid1, ready1, stop1, exited1 = (
+            self.root / "p1.pid", self.root / "p1.ready", self.root / "p1.stop", self.root / "p1.exited",
+        )
+        pid2, ready2, stop2, exited2 = (
+            self.root / "p2.pid", self.root / "p2.ready", self.root / "p2.stop", self.root / "p2.exited",
+        )
+        snapshot = {
+            "format": "reach-snap-v1",
+            "hash_mode": "noline-v1",
+            "verified": True,
+            "packages": [{
+                "package": "zan_shell",
+                "stable_id": "zan_shell",
+                "env_fp": "a" * 64,
+                "tests": [{"name": "example", "fp": "b" * 64}],
+            }],
+        }
+        (reach_dir / "zan_shell.json").write_text(json.dumps(snapshot), encoding="utf-8")
+        helper_py = self.root / "fake_pionc.py"
+        helper_py.write_text(
+            "import json, os, pathlib, subprocess, sys, time\n"
+            f"gc_script = {str(gc_script)!r}\n"
+            f"snap = {json.dumps(snapshot)!r}\n"
+            "args = sys.argv[1:]\n"
+            "if '--filter' in args:\n"
+            f"    pf, rf, sf, ef = {str(pid2)!r}, {str(ready2)!r}, {str(stop2)!r}, {str(exited2)!r}\n"
+            "    report = {'ok': True, 'packages': ['zan_shell'], 'total': 1, 'passed': 1, 'failed': 0}\n"
+            "    pathlib.Path(os.environ['ZAN_RUNTIME_INVENTORY_OUT']).write_text('ZAN_ENTRY\\tok\\n', encoding='utf-8')\n"
+            "else:\n"
+            f"    pf, rf, sf, ef = {str(pid1)!r}, {str(ready1)!r}, {str(stop1)!r}, {str(exited1)!r}\n"
+            "    pathlib.Path(args[args.index('--write-reach') + 1]).write_text(snap, encoding='utf-8')\n"
+            "    report = {\n"
+            "        'ok': True, 'packages': ['zan_shell'], 'total': 0, 'passed': 0, 'failed': 0,\n"
+            "        'selection': {'mode': 'affected', 'packages': [\n"
+            "            {'package': 'zan_shell', 'selected': 0, 'candidates': 1, 'skipped': 1, 'fallback_reason': None},\n"
+            "        ]},\n"
+            "    }\n"
+            "proc = subprocess.Popen([sys.executable, gc_script, rf, sf, ef], close_fds=False)\n"
+            "pathlib.Path(pf).write_text(str(proc.pid), encoding='utf-8')\n"
+            "end = time.monotonic() + 5.0\n"
+            "while time.monotonic() < end and not pathlib.Path(rf).is_file():\n"
+            "    time.sleep(0.01)\n"
+            "print('diagnostic stderr noise that must not corrupt json', file=sys.stderr, flush=True)\n"
+            "print(json.dumps(report), flush=True)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            fake_pionc = self.root / "fake_pionc.cmd"
+            fake_pionc.write_text(f'@echo off\r\n"{sys.executable}" "{helper_py}" %*\r\n', encoding="utf-8")
+        else:
+            fake_pionc = self.root / "fake_pionc.sh"
+            fake_pionc.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper_py}" "$@"\n', encoding="utf-8")
+            os.chmod(fake_pionc, 0o755)
+
+        try:
+            with mock.patch.dict(os.environ, {pion_reach_cache.INVENTORY_ENV: str(inv_file)}), \
+                    mock.patch("sys.stdout", io.StringIO()):
+                rc = pion_reach_cache.run(str(fake_pionc), "zan_shell", reach_dir)
+            self.assertEqual(rc, 0)
+            for label, rf, sf, ef in (("main", ready1, stop1, exited1), ("inventory_rerun", ready2, stop2, exited2)):
+                self.assertTrue(rf.is_file(), f"{label} grandchild never became ready")
+                self.assertFalse(sf.exists())
+                self.assertFalse(ef.exists(), f"{label} blocked waiting for grandchild")
+        finally:
+            for pf, rf, sf, ef in ((pid1, ready1, stop1, exited1), (pid2, ready2, stop2, exited2)):
+                sf.write_text("stop\n", encoding="utf-8")
+                if rf.is_file():
+                    self.assertTrue(self._wait_file(ef))
+                if pf.is_file():
+                    try:
+                        self.assertTrue(self._wait_pid_exit(int(pf.read_text(encoding="utf-8").strip())))
+                    except ValueError:
+                        pass
+
+    def test_run_capture_pending_cleanup_dirs_retries_at_exit(self):
+        import win_subprocess
+
+        created: list[str] = []
+        orig_mkdtemp = tempfile.mkdtemp
+
+        def track_mkdtemp(*args, **kwargs):
+            d = orig_mkdtemp(*args, **kwargs)
+            created.append(d)
+            return d
+
+        def failing_rmtree(path, *args, **kwargs):
+            # Simulate Windows PermissionError leaving tmp_dir on disk while grandchild holds handle.
+            return None
+
+        with mock.patch.object(win_subprocess.tempfile, "mkdtemp", side_effect=track_mkdtemp), \
+                mock.patch.object(win_subprocess.shutil, "rmtree", side_effect=failing_rmtree):
+            proc = win_subprocess.run_capture([sys.executable, "-c", "print('pending')"])
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "pending"))
+        self.assertEqual(len(created), 1)
+        stuck_dir = created[0]
+        try:
+            self.assertTrue(os.path.isdir(stuck_dir))
+            self.assertIn(stuck_dir, win_subprocess._PENDING_CLEANUP_DIRS)
+            win_subprocess._cleanup_pending_dirs()
+            self.assertFalse(os.path.exists(stuck_dir))
+            self.assertNotIn(stuck_dir, win_subprocess._PENDING_CLEANUP_DIRS)
+        finally:
+            shutil.rmtree(stuck_dir, ignore_errors=True)
+            with win_subprocess._PENDING_CLEANUP_LOCK:
+                win_subprocess._PENDING_CLEANUP_DIRS.discard(stuck_dir)
+
+    @staticmethod
+    def _find_pipe_or_capture_violations(source: str, label: str, *, node_root: ast.AST | None = None) -> list[str]:
+        tree = node_root if node_root is not None else ast.parse(source, filename=label)
+        violations: list[str] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            is_safe_compile_and_run = (
+                (isinstance(func, ast.Name) and func.id == "compile_and_run")
+                or (isinstance(func, ast.Attribute) and func.attr == "compile_and_run")
+            )
+            for kw in node.keywords:
+                if kw.arg == "capture_output" and not is_safe_compile_and_run:
+                    if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                        violations.append(f"{label}:{node.lineno}: call(..., capture_output=...)")
+                if kw.arg in ("stdout", "stderr"):
+                    val = kw.value
+                    is_pipe = (
+                        (isinstance(val, ast.Attribute) and val.attr == "PIPE"
+                         and isinstance(val.value, ast.Name) and val.value.id == "subprocess")
+                        or (isinstance(val, ast.Name) and val.id == "PIPE")
+                    )
+                    if is_pipe:
+                        violations.append(f"{label}:{node.lineno}: call(..., {kw.arg}=PIPE)")
+        return violations
+
+    def test_win_ci_scripts_forbid_subprocess_pipe_and_capture_output(self):
+        # Self-test the AST gate: catches wrapper `run(..., stdout=subprocess.PIPE)` and
+        # `subprocess.run(..., capture_output=True)` while allowing delegated `compile_and_run`.
+        self.assertEqual(
+            len(self._find_pipe_or_capture_violations("run(cmd, stdout=subprocess.PIPE)\n", "synth")),
+            1,
+        )
+        self.assertEqual(
+            len(self._find_pipe_or_capture_violations("run(cmd, stderr=PIPE)\n", "synth")),
+            1,
+        )
+        self.assertEqual(
+            len(self._find_pipe_or_capture_violations("subprocess.run(cmd, capture_output=True)\n", "synth")),
+            1,
+        )
+        self.assertEqual(
+            self._find_pipe_or_capture_violations(
+                "compile_and_run(src, 'x', capture_output=True)\n"
+                "harness.compile_and_run(src, 'x', capture_output=True)\n",
+                "synth",
+            ),
+            [],
+        )
+
+        boundary_files = (
+            "win_subprocess.py",
+            "run_win_ci.py",
+            "run_win_tests.py",
+            "build-win-gpu.py",
+            "build-win-remote.py",
+            "pion_reach_cache.py",
+            "cpp_host_harness.py",
+            "real_browser/build_trace.py",
+            "win_ime_discard_test.py",
+            "win_prewarm_wiring_test.py",
+            "zan_invar_bridge_lease_test.py",
+            "peek_created_window_info_test.py",
+            "cpp_host_harness_test.py",
+        )
+        violations: list[str] = []
+        for rel in boundary_files:
+            path = SCRIPTS / rel
+            self.assertTrue(path.is_file(), f"missing boundary file: {rel}")
+            violations.extend(self._find_pipe_or_capture_violations(path.read_text(encoding="utf-8"), rel))
+
+        # Also guard the --cas-compile test method inside native_ci_test.py itself.
+        self_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename="native_ci_test.py")
+        cas_methods = [
+            n for n in ast.walk(self_tree)
+            if isinstance(n, ast.FunctionDef) and "cas_compile" in n.name
+        ]
+        self.assertTrue(cas_methods, "expected cas_compile test method(s) in native_ci_test.py")
+        for fn in cas_methods:
+            violations.extend(
+                self._find_pipe_or_capture_violations("", f"native_ci_test.py:{fn.name}", node_root=fn)
+            )
+
+        self.assertEqual(violations, [], "Forbidden PIPE/capture_output in Windows CI scripts:\n" + "\n".join(violations))
 
 
 if __name__ == "__main__":

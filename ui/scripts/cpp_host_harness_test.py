@@ -186,8 +186,8 @@ def test_parse_depfile() -> None:
 
 
 def _quiet(cmd: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    return proc.returncode, proc.stdout + proc.stderr
+    proc = harness.run_capture(cmd, merge_stderr=False, prefix="zan_cas_quiet_")
+    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
 class _Cas:

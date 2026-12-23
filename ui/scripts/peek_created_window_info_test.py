@@ -7,13 +7,16 @@ Catches C++20 non-aggregate designated-initializer regressions offline under
 `clang++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only`.
 """
 
-import os
 import pathlib
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
+
+_SCRIPT_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from win_subprocess import run_capture
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PATCH = ROOT / "engine/patches/0007-peek-entry-points.patch"
@@ -177,10 +180,9 @@ void Probe(MockWebContents* new_contents_impl,
             f"-I{tmp}",
             str(harness),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = run_capture(cmd, prefix="zan_wci_syntax_")
         if res.returncode != 0:
             sys.stderr.write(res.stdout)
-            sys.stderr.write(res.stderr)
             return res.returncode
 
     print("peek_created_window_info_test: PASS")

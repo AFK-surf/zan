@@ -13,10 +13,18 @@ import tempfile
 import time
 import traceback
 
-from cpp_host_harness import CAS_DIR_ENV, cas_build
+from cpp_host_harness import CAS_DIR_ENV, cas_build, run_capture
 
 DEFAULT_CDB_PATH = r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"
 DUMPBIN_TOKENS = ("entry point", "subsystem", "characteristics")
+# Official opt-out variables for Visual Studio / .NET / vcpkg telemetry so background uploaders
+# (such as vctip.exe) are less likely to spawn; temp-file output capture below eliminates the
+# PIPE EOF deadlock even if a toolchain grandchild still outlives its parent.
+DEFAULT_TELEMETRY_OPTOUT_ENV = {
+    "VSCMD_SKIP_SENDTELEMETRY": "1",
+    "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+    "VCPKG_DISABLE_METRICS": "1",
+}
 
 
 def _configure_utf8_streams() -> None:
@@ -36,6 +44,8 @@ def _normalize_exit_code(rc: int) -> int:
 def _clean_env(base_env: Mapping[str, str], *, set_vars: Mapping[str, str] | None = None,
                unset_vars: Sequence[str] = ()) -> dict[str, str]:
     env = dict(base_env)
+    for key, val in DEFAULT_TELEMETRY_OPTOUT_ENV.items():
+        env.setdefault(key, val)
     for key in unset_vars:
         env.pop(key, None)
     if set_vars:
@@ -44,14 +54,12 @@ def _clean_env(base_env: Mapping[str, str], *, set_vars: Mapping[str, str] | Non
 
 
 def _run_step(cmd: Sequence[str], *, env: Mapping[str, str], cwd: str | None = None) -> tuple[int, str]:
-    proc = subprocess.run(
+    proc = run_capture(
         list(cmd),
         cwd=cwd,
         env=dict(env),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        encoding="utf-8",
-        errors="replace",
+        prefix="zan_win_ci_out_",
+        runner=subprocess.run,
     )
     return proc.returncode, proc.stdout or ""
 

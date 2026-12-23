@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -204,6 +206,28 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
             seen_calls[-1][0],
             ["mock-pionc", "fetch", "--locked", "--json", "--offline", "packages/host_gpu3d"],
         )
+
+        # 2b. Real default run_capture keeps stderr separate so stderr warnings do not corrupt JSON.
+        noisy_py = self.root / "noisy_pionc.py"
+        noisy_py.write_text(
+            "import sys\n"
+            "print('warning: diagnostic stderr line', file=sys.stderr, flush=True)\n"
+            f"print({self._fake_fetch_payload(gpu_pkg_dir)!r}, flush=True)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            noisy_pionc = self.root / "noisy_pionc.cmd"
+            noisy_pionc.write_text(f'@echo off\r\n"{sys.executable}" "{noisy_py}" %*\r\n', encoding="utf-8")
+        else:
+            noisy_pionc = self.root / "noisy_pionc.sh"
+            noisy_pionc.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{noisy_py}" "$@"\n', encoding="utf-8")
+            os.chmod(noisy_pionc, 0o755)
+        got_noisy = build_win_gpu.resolve_gpu_native_dir(
+            self.root,
+            env={"PIONC": str(noisy_pionc)},
+            base_cwd=caller_cwd,
+        )
+        self.assertEqual(got_noisy, gpu_dir)
 
         # 3. Rejects non-git gpu package, duplicate git gpu packages, error payloads, or missing files.
         with self.assertRaisesRegex(RuntimeError, "unique git-sourced 'gpu' package"):

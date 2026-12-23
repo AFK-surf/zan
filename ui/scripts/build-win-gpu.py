@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
-import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile
+import argparse, hashlib, json, os, re, shutil, sys, tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from win_subprocess import run_capture
+
+REPO_ROOT = SCRIPT_DIR.parent.parent
 CAS_SCHEMA = "zan-win-gpu-cas-3"
 DEFAULT_PROD_OUT = "ui/out/zan_invar_gpu.dll"
 DEFAULT_TEST_OUT = "ui/out/zan_invar_gpu_test.dll"
@@ -48,9 +53,8 @@ def expected_exports(*, test_faults: bool) -> frozenset[str]:
     return TEST_EXPORTS if test_faults else PROD_EXPORTS
 
 
-def verify_exports(dll_path: Path, *, dumpbin: str, test_faults: bool, run=subprocess.run) -> set[str]:
-    proc = run([dumpbin, "/exports", str(dll_path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-               text=True, encoding="utf-8", errors="replace")
+def verify_exports(dll_path: Path, *, dumpbin: str, test_faults: bool, run=run_capture) -> set[str]:
+    proc = run([dumpbin, "/exports", str(dll_path)])
     if proc.returncode != 0:
         raise RuntimeError(f"{dumpbin} /exports failed (rc={proc.returncode}):\n{proc.stdout}")
     actual = parse_dumpbin_exports(proc.stdout or "")
@@ -75,7 +79,7 @@ def resolve_gpu_native_dir(root: Path, *, env: Mapping[str, str],
                            base_cwd: Path | None = None,
                            gpu_native_dir: Path | str | None = None,
                            offline: bool = False,
-                           run=subprocess.run) -> Path:
+                           run=run_capture) -> Path:
     cwd_anchor = Path.cwd() if base_cwd is None else base_cwd
     override = gpu_native_dir if gpu_native_dir is not None else env.get("ZAN_GPU_NATIVE_DIR", "").strip()
     if override:
@@ -97,10 +101,10 @@ def resolve_gpu_native_dir(root: Path, *, env: Mapping[str, str],
     if use_offline:
         cmd.append("--offline")
     cmd.append("packages/host_gpu3d")
-    proc = run(cmd, cwd=str(invar_root), env=child_env,
-               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    proc = run(cmd, cwd=str(invar_root), env=child_env, merge_stderr=False, prefix="zan_gpu_fetch_")
     if proc.returncode != 0:
-        raise RuntimeError(f"{' '.join(cmd)} failed (rc={proc.returncode}):\n{proc.stdout}")
+        detail = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+        raise RuntimeError(f"{' '.join(cmd)} failed (rc={proc.returncode}):\n{detail}")
     try:
         payload = json.loads((proc.stdout or "").strip())
     except json.JSONDecodeError as exc:
@@ -226,7 +230,7 @@ def _linker_flags(cxx: str) -> list[str]:
 def build_win_gpu(root: Path, out_path: Path, *, test_faults: bool = False,
                   env: dict[str, str] | None = None, base_cwd: Path | None = None,
                   gpu_native_dir: Path | str | None = None, offline: bool = False,
-                  run=subprocess.run) -> Path:
+                  run=run_capture) -> Path:
     env_map = dict(os.environ if env is None else env)
     cc = env_map.get("CC") or "clang.exe"
     cxx = env_map.get("CXX") or "clang++.exe"
@@ -257,8 +261,7 @@ def build_win_gpu(root: Path, out_path: Path, *, test_faults: bool = False,
         for label, cmd in steps:
             if label == "zan_invar_gpu.dll" and lld:
                 cmd = [cmd[0], *lld, *cmd[1:]]
-            proc = run(cmd, cwd=str(root), env=env_map, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       text=True, encoding="utf-8", errors="replace")
+            proc = run(cmd, cwd=str(root), env=env_map)
             if proc.stdout:
                 sys.stdout.write(proc.stdout)
             if proc.returncode != 0:

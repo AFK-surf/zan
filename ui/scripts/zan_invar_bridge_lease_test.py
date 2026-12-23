@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from cpp_host_harness import cas_check_call
+from cpp_host_harness import cas_check_call, run_capture
 
 ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = "ui/packages/zan_shell/src/zan_invar_bridge.c"
@@ -117,13 +117,7 @@ def _compile_ir(probe: Path, includes: list, flags: list, td: str, tag: str):
     out = os.path.join(td, f"{tag}.ll")
     cmd = [_ir_cc(), "-std=c11", "-Wall", "-Wextra", "-Werror", "-S", "-emit-llvm", "-O0",
            *[f"-I{i}" for i in includes], *flags, str(probe), "-o", out]
-    run = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        encoding="utf-8",
-        errors="replace",
-    )
+    run = run_capture(cmd, prefix="zan_bridge_ir_")
     if run.returncode != 0:
         return None, f"{tag} (rc={run.returncode}, hex=0x{run.returncode & 0xFFFFFFFF:08x}): {' '.join(cmd)}\n{run.stdout}"
     return Path(out).read_text(encoding="utf-8"), None
@@ -306,13 +300,7 @@ def main() -> int:
                 flush=True,
             )
             return 1
-        run = subprocess.run(
-            [out],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            encoding="utf-8",
-            errors="replace",
-        )
+        run = run_capture([out], prefix="zan_bridge_probe_")
     print(run.stdout, end="", flush=True)
     if run.returncode != 0 or "ZAN_INVAR_BRIDGE_LEASE_PASS" not in run.stdout:
         print(

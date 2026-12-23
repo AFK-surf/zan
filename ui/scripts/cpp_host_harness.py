@@ -22,13 +22,26 @@ OVERLAY_DIR = REPO_ROOT / "engine/overlay"
 ZAN_DIR = OVERLAY_DIR / "chrome/browser/ui/zan"
 
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from win_subprocess import (
+    _PENDING_CLEANUP_DIRS,
+    _PENDING_CLEANUP_LOCK,
+    _cleanup_pending_dirs,
+    _read_bounded_bytes,
+    run_capture,
+    run_capture_bytes,
+)
+
+
 def cxx_compiler(default: str = "clang++") -> str:
     return os.environ.get("CXX") or default
 
 
 @lru_cache(maxsize=8)
 def _compiler_version(compiler: str, path_env: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([compiler, "--version"], capture_output=True, text=True, errors="replace")
+    return run_capture([compiler, "--version"], merge_stderr=False, prefix="zan_cc_ver_", runner=subprocess.run)
 
 
 def is_clang(compiler: str) -> bool:
@@ -873,9 +886,9 @@ def _ensure_pch(cmd: Sequence[str], out: str) -> tuple[str, str] | None:
                         raise
             tmp_pch = f"{pch_path}.{os.getpid()}.{threading.get_ident()}.tmp"
             try:
-                proc = subprocess.run(
+                proc = run_capture(
                     [cmd[0], *flags, "-x", "c++-header", hdr_path, "-o", tmp_pch],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    prefix="zan_pch_",
                 )
                 if proc.returncode != 0:
                     if os.path.isfile(pch_path) and os.path.isfile(hdr_path):
@@ -1188,9 +1201,7 @@ def compile_and_run(
         if rc != 0:
             raise subprocess.CalledProcessError(rc, cmd)
         if capture_output:
-            proc = subprocess.run(
-                [str(exe_path), *args], check=True, capture_output=True, text=True
-            )
+            proc = run_capture([str(exe_path), *args], check=True, merge_stderr=False, prefix="zan_cpp_out_")
             return proc.stdout
         subprocess.run([str(exe_path), *args], check=True)
         return ""

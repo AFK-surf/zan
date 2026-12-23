@@ -19,11 +19,10 @@ Verifies:
 """
 
 import os
-import subprocess
 import tempfile
 from pathlib import Path
 
-from cpp_host_harness import REPO_ROOT as ROOT, ZAN_DIR, compile_and_run, extract_slice
+from cpp_host_harness import REPO_ROOT as ROOT, ZAN_DIR, compile_and_run, extract_slice, run_capture
 
 PATCH_0001 = (ROOT / "engine/patches/0001-startup-and-crash.patch").read_text(
     encoding="utf-8"
@@ -197,7 +196,7 @@ def check_loader_header_and_delegate_syntax() -> None:
             f"-I{ROOT / 'engine' / 'overlay'}",
             str(probe_cc),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = run_capture(cmd, merge_stderr=False, prefix="zan_prewarm_syntax_")
         assert res.returncode == 0, (
             f"loader syntax check failed:\n{res.stdout}\n{res.stderr}"
         )
