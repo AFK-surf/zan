@@ -44,6 +44,12 @@ class WinMruSwitcherMonitor : public ZanMruSwitcherPlatformMonitor,
       : callbacks_(std::move(callbacks)) {
     for (views::Widget* w : session_widgets) AttachWidget(w);
     g_active_win_mru_monitor = this;
+    // INFRA-WORKAROUND(invar): On Windows, when focus is inside an Invar native
+    // Win32 child HWND, keyboard messages bypass aura::Window::PreTargetHandler,
+    // so a thread-local WH_GETMESSAGE hook is required to intercept Ctrl+Tab,
+    // Esc, and Ctrl key-up across session windows. Retire once the Invar Win32
+    // host layer exposes a unified shortcut and modifier-release forwarding
+    // callback.
     get_msg_hook_ = ::SetWindowsHookExW(
         WH_GETMESSAGE, &WinMruSwitcherMonitor::GetMsgProc, nullptr,
         ::GetCurrentThreadId());

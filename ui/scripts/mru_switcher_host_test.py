@@ -58,6 +58,12 @@ MRU_HELPERS_SLICE = take(
     "bool ZanOverlayWidget::IsMruSwitcher() const {",
     "gfx::Rect ZanOverlayWidget::MruSwitcherBoundsFor(",
 )
+WIN_MONITOR_SLICE = take(
+    WIN_CC,
+    "namespace zan {\n",
+    "\n}  // namespace zan",
+    include_end=True,
+)
 
 HARNESS = (
     stubs.STD_INCLUDES
@@ -534,8 +540,14 @@ def check_source_contracts() -> None:
   assert "WM_NULL" in WIN_CC and "views::HWNDForWidget(" in WIN_CC
   assert "GetAncestor(" in WIN_CC and "GA_ROOT" in WIN_CC
   assert "ClassifyWinMruKeyMessage(" in WIN_CC and "ShouldConsumeWinMruKeyAction(" in WIN_CC
-  # Re-entrancy safety: save HHOOK before dispatching and clear msg->message before callbacks.
+  # INFRA-WORKAROUND(invar) contract: WH_GETMESSAGE hook must carry root cause & exit condition.
+  assert "// INFRA-WORKAROUND(invar):" in WIN_CC
+  assert WIN_CC.index("// INFRA-WORKAROUND(invar):") < WIN_CC.index("SetWindowsHookExW(")
+  assert "PreTargetHandler" in WIN_CC and "Retire once" in WIN_CC
+  # Re-entrancy safety: save HHOOK before dispatching, gate on HC_ACTION && PM_REMOVE,
+  # and clear msg->message before callbacks.
   get_msg_body = take(WIN_CC, "static LRESULT CALLBACK GetMsgProc(", "void HandleQueuedMessage(")
+  assert "code == HC_ACTION && wparam == PM_REMOVE" in get_msg_body
   assert get_msg_body.index("HHOOK hook") < get_msg_body.index("HandleQueuedMessage(")
   queued_body = take(WIN_CC, "void HandleQueuedMessage(", "void AttachWidget(")
   assert queued_body.index("msg->message = WM_NULL;") < queued_body.index("switch (action)")
@@ -568,10 +580,680 @@ def check_source_contracts() -> None:
   assert "IsMruSwitcher()" in OVERLAY_MAC_MM
 
 
+WIN_HOOK_HARNESS = (
+    r"""#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_mru_switcher_policy.h"
+
+// Minimal SDK-free Win32 & Chromium stubs to compile and execute the verbatim
+// WinMruSwitcherMonitor implementation from zan_mru_switcher_win.cc under
+// ASan/UBSan across Linux, macOS, and Windows.
+#ifndef CALLBACK
+#define CALLBACK
+#endif
+
+struct FakeHwnd {};
+struct FakeHhook {};
+using HWND = FakeHwnd*;
+using HHOOK = FakeHhook*;
+using UINT = uint32_t;
+using DWORD = uint32_t;
+using BOOL = int;
+using SHORT = int16_t;
+using WPARAM = uintptr_t;
+using LPARAM = intptr_t;
+using LRESULT = intptr_t;
+using HOOKPROC = LRESULT(CALLBACK*)(int, WPARAM, LPARAM);
+
+struct MSG {
+  HWND hwnd = nullptr;
+  UINT message = 0;
+  WPARAM wParam = 0;
+  LPARAM lParam = 0;
+};
+
+constexpr int WH_GETMESSAGE = 3;
+constexpr int HC_ACTION = 0;
+constexpr WPARAM PM_NOREMOVE = 0x0000;
+constexpr WPARAM PM_REMOVE = 0x0001;
+constexpr UINT GA_ROOT = 2;
+constexpr UINT WM_NULL = 0x0000;
+constexpr UINT WM_KEYDOWN = 0x0100;
+constexpr UINT WM_KEYUP = 0x0101;
+constexpr UINT WM_CHAR = 0x0102;
+constexpr int VK_TAB = 0x09;
+constexpr int VK_RETURN = 0x0D;
+constexpr int VK_SHIFT = 0x10;
+constexpr int VK_CONTROL = 0x11;
+constexpr int VK_ESCAPE = 0x1B;
+
+struct FakeWin32State {
+  bool ctrl_down = false;
+  bool shift_down = false;
+  bool fail_next_set_hook = false;
+  DWORD thread_id = 4242;
+  int next_hook_idx = 0;
+  FakeHhook hook_pool[8]{};
+  HOOKPROC installed_proc = nullptr;
+  int set_hook_calls = 0;
+  int unhook_calls = 0;
+  std::vector<HHOOK> unhooked_handles;
+  struct CallNextRecord {
+    HHOOK hook = nullptr;
+    int code = 0;
+    WPARAM wparam = 0;
+    LPARAM lparam = 0;
+  };
+  std::vector<CallNextRecord> call_next_records;
+  LRESULT call_next_return = 777;
+  std::unordered_map<HWND, HWND> ancestor_map;
+
+  void Reset() {
+    ctrl_down = false;
+    shift_down = false;
+    fail_next_set_hook = false;
+    next_hook_idx = 0;
+    installed_proc = nullptr;
+    set_hook_calls = 0;
+    unhook_calls = 0;
+    unhooked_handles.clear();
+    call_next_records.clear();
+    call_next_return = 777;
+    ancestor_map.clear();
+  }
+};
+
+static FakeWin32State g_win32;
+
+static SHORT GetKeyState(int vk) {
+  if (vk == VK_CONTROL) return g_win32.ctrl_down ? static_cast<SHORT>(0x8000) : 0;
+  if (vk == VK_SHIFT) return g_win32.shift_down ? static_cast<SHORT>(0x8000) : 0;
+  return 0;
+}
+
+static DWORD GetCurrentThreadId() { return g_win32.thread_id; }
+
+static HHOOK SetWindowsHookExW(int id_hook, HOOKPROC proc, void* hmod, DWORD tid) {
+  assert(id_hook == WH_GETMESSAGE);
+  assert(hmod == nullptr);
+  assert(tid == g_win32.thread_id);
+  ++g_win32.set_hook_calls;
+  if (g_win32.fail_next_set_hook) {
+    g_win32.fail_next_set_hook = false;
+    return nullptr;
+  }
+  g_win32.installed_proc = proc;
+  assert(g_win32.next_hook_idx < 8);
+  return &g_win32.hook_pool[g_win32.next_hook_idx++];
+}
+
+static BOOL UnhookWindowsHookEx(HHOOK hook) {
+  ++g_win32.unhook_calls;
+  g_win32.unhooked_handles.push_back(hook);
+  return 1;
+}
+
+static LRESULT CallNextHookEx(HHOOK hook, int code, WPARAM wparam, LPARAM lparam) {
+  g_win32.call_next_records.push_back({hook, code, wparam, lparam});
+  return g_win32.call_next_return;
+}
+
+static HWND GetAncestor(HWND hwnd, UINT flags) {
+  assert(flags == GA_ROOT);
+  auto it = g_win32.ancestor_map.find(hwnd);
+  return it != g_win32.ancestor_map.end() ? it->second : hwnd;
+}
+
+namespace base {
+struct Location {};
+#define FROM_HERE base::Location{}
+struct TimeDelta {
+  int ms = 0;
+};
+inline TimeDelta Milliseconds(int ms) { return {ms}; }
+
+template <typename Sig>
+class RepeatingCallback;
+
+template <typename R, typename... Args>
+class RepeatingCallback<R(Args...)> {
+ public:
+  RepeatingCallback() = default;
+  RepeatingCallback(const RepeatingCallback&) = default;
+  RepeatingCallback(RepeatingCallback&&) = default;
+  RepeatingCallback& operator=(const RepeatingCallback&) = default;
+  RepeatingCallback& operator=(RepeatingCallback&&) = default;
+  template <typename F,
+            std::enable_if_t<!std::is_same_v<std::decay_t<F>, RepeatingCallback>,
+                             int> = 0>
+  RepeatingCallback(F&& f) : fn_(std::forward<F>(f)) {}
+  explicit operator bool() const { return static_cast<bool>(fn_); }
+  R Run(Args... args) const { return fn_(std::forward<Args>(args)...); }
+
+ private:
+  std::function<R(Args...)> fn_;
+};
+
+using RepeatingClosure = RepeatingCallback<void()>;
+
+template <typename T>
+T* Unretained(T* ptr) {
+  return ptr;
+}
+
+template <typename T>
+RepeatingClosure BindRepeating(void (T::*method)(), T* obj) {
+  return RepeatingClosure([obj, method]() { (obj->*method)(); });
+}
+
+class RepeatingTimer {
+ public:
+  static inline std::vector<RepeatingTimer*> active_timers;
+
+  ~RepeatingTimer() { Stop(); }
+  void Start(Location, TimeDelta, RepeatingClosure cb) {
+    cb_ = std::move(cb);
+    running_ = true;
+    if (std::find(active_timers.begin(), active_timers.end(), this) ==
+        active_timers.end()) {
+      active_timers.push_back(this);
+    }
+  }
+  void Stop() {
+    running_ = false;
+    cb_ = {};
+    active_timers.erase(
+        std::remove(active_timers.begin(), active_timers.end(), this),
+        active_timers.end());
+  }
+  bool IsRunning() const { return running_; }
+  void FireForTest() {
+    if (!running_ || !cb_) return;
+    auto cb = cb_;
+    cb.Run();
+  }
+
+ private:
+  RepeatingClosure cb_;
+  bool running_ = false;
+};
+
+template <typename Source, typename Observer>
+class ScopedMultiSourceObservation {
+ public:
+  explicit ScopedMultiSourceObservation(Observer* observer) : observer_(observer) {}
+  ~ScopedMultiSourceObservation() { RemoveAllObservations(); }
+  void AddObservation(Source* src) {
+    if (!IsObservingSource(src)) {
+      sources_.push_back(src);
+      src->AddObserver(observer_);
+    }
+  }
+  bool IsObservingSource(Source* src) const {
+    return std::find(sources_.begin(), sources_.end(), src) != sources_.end();
+  }
+  void RemoveObservation(Source* src) {
+    auto it = std::find(sources_.begin(), sources_.end(), src);
+    if (it != sources_.end()) {
+      src->RemoveObserver(observer_);
+      sources_.erase(it);
+    }
+  }
+  void RemoveAllObservations() {
+    for (Source* src : sources_) src->RemoveObserver(observer_);
+    sources_.clear();
+  }
+
+ private:
+  Observer* observer_ = nullptr;
+  std::vector<Source*> sources_;
+};
+}  // namespace base
+
+namespace ui {
+enum class EventType { kKeyPressed, kKeyReleased };
+enum KeyboardCode {
+  VKEY_TAB = 0x09,
+  VKEY_CONTROL = 0x11,
+  VKEY_ESCAPE = 0x1B,
+  VKEY_LCONTROL = 0xA2,
+  VKEY_RCONTROL = 0xA3,
+};
+class KeyEvent {
+ public:
+  EventType type() const { return type_; }
+  KeyboardCode key_code() const { return code_; }
+  bool is_repeat() const { return repeat_; }
+  bool IsControlDown() const { return ctrl_; }
+  bool IsShiftDown() const { return shift_; }
+  void SetHandled() { handled_ = true; }
+  void StopPropagation() { stopped_ = true; }
+  EventType type_ = EventType::kKeyPressed;
+  KeyboardCode code_ = VKEY_TAB;
+  bool repeat_ = false;
+  bool ctrl_ = false;
+  bool shift_ = false;
+  bool handled_ = false;
+  bool stopped_ = false;
+};
+class EventHandler {
+ public:
+  virtual ~EventHandler() = default;
+  virtual void OnKeyEvent(KeyEvent* event) = 0;
+};
+struct EventTarget {
+  enum class Priority { kSystem };
+};
+}  // namespace ui
+
+namespace aura {
+class Window;
+class WindowObserver {
+ public:
+  virtual ~WindowObserver() = default;
+  virtual void OnWindowDestroying(Window* window) = 0;
+};
+class Window {
+ public:
+  Window* root_window = nullptr;
+  std::vector<ui::EventHandler*> pre_target_handlers;
+  std::vector<WindowObserver*> observers;
+
+  Window* GetRootWindow() { return root_window; }
+  void AddPreTargetHandler(ui::EventHandler* h, ui::EventTarget::Priority) {
+    pre_target_handlers.push_back(h);
+  }
+  void RemovePreTargetHandler(ui::EventHandler* h) {
+    pre_target_handlers.erase(
+        std::remove(pre_target_handlers.begin(), pre_target_handlers.end(), h),
+        pre_target_handlers.end());
+  }
+  void AddObserver(WindowObserver* obs) { observers.push_back(obs); }
+  void RemoveObserver(WindowObserver* obs) {
+    observers.erase(std::remove(observers.begin(), observers.end(), obs),
+                    observers.end());
+  }
+  void NotifyDestroying() {
+    auto copy = observers;
+    for (WindowObserver* obs : copy) obs->OnWindowDestroying(this);
+  }
+};
+}  // namespace aura
+
+namespace views {
+struct Widget {
+  aura::Window* native_window = nullptr;
+  HWND hwnd = nullptr;
+  aura::Window* GetNativeWindow() { return native_window; }
+};
+inline HWND HWNDForWidget(Widget* w) { return w ? w->hwnd : nullptr; }
+}  // namespace views
+
+namespace zan {
+struct MruSwitcherMonitorCallbacks {
+  base::RepeatingCallback<void(MruStepDirection)> on_step;
+  base::RepeatingClosure on_modifier_released;
+  base::RepeatingClosure on_cancel;
+};
+class ZanMruSwitcherPlatformMonitor {
+ public:
+  virtual ~ZanMruSwitcherPlatformMonitor() = default;
+  virtual void AttachOverlayWidget(views::Widget* overlay_widget) = 0;
+};
+std::unique_ptr<ZanMruSwitcherPlatformMonitor> CreateMruSwitcherPlatformMonitor(
+    const std::vector<views::Widget*>& session_widgets,
+    MruSwitcherMonitorCallbacks callbacks);
+bool IsMruModifierCurrentlyDownPlatform();
+}  // namespace zan
+
+"""
+    + WIN_MONITOR_SLICE
+    + r"""
+
+namespace {
+
+constexpr LPARAM kFreshLParam = 0x000F0001;
+constexpr LPARAM kRepeatLParam =
+    static_cast<LPARAM>(uint64_t{1} << 30) | 0x000F0001;
+
+// Group 1: Re-entrant synchronous destruction inside on_cancel and
+// on_modifier_released clears msg->message = WM_NULL first (for consumed
+// actions), calls CallNextHookEx with the saved HHOOK, and has 0 UAF under
+// ASan/UBSan. Also verifies g_active_win_mru_monitor == this guard.
+void TestGroup1ReentrantSyncDestroy() {
+  // 1a) Synchronous delete inside on_cancel (Escape).
+  {
+    g_win32.Reset();
+    FakeHwnd root_hwnd, child_hwnd;
+    g_win32.ancestor_map[&child_hwnd] = &root_hwnd;
+    aura::Window win;
+    views::Widget widget{&win, &root_hwnd};
+
+    std::unique_ptr<zan::ZanMruSwitcherPlatformMonitor> monitor;
+    MSG msg{&child_hwnd, WM_KEYDOWN, VK_ESCAPE, kFreshLParam};
+    bool cancel_called = false;
+    UINT msg_at_cancel = 0xFFFF;
+
+    zan::MruSwitcherMonitorCallbacks cbs;
+    cbs.on_cancel = [&]() {
+      cancel_called = true;
+      msg_at_cancel = msg.message;
+      monitor.reset();  // Synchronously destroy WinMruSwitcherMonitor!
+    };
+
+    monitor = zan::CreateMruSwitcherPlatformMonitor({&widget}, std::move(cbs));
+    assert(g_win32.set_hook_calls == 1 && g_win32.installed_proc != nullptr);
+    const HHOOK saved_hook = &g_win32.hook_pool[0];
+    assert(win.pre_target_handlers.size() == 1);
+
+    const LRESULT ret = g_win32.installed_proc(
+        HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&msg));
+    assert(ret == g_win32.call_next_return);
+    assert(cancel_called);
+    assert(msg_at_cancel == WM_NULL);
+    assert(msg.message == WM_NULL);
+    assert(monitor == nullptr);
+    assert(g_win32.unhook_calls == 1 && g_win32.unhooked_handles[0] == saved_hook);
+    assert(win.pre_target_handlers.empty());
+    assert(g_win32.call_next_records.size() == 1);
+    assert(g_win32.call_next_records[0].hook == saved_hook);
+    assert(g_win32.call_next_records[0].code == HC_ACTION);
+    assert(g_win32.call_next_records[0].wparam == PM_REMOVE);
+    assert(g_win32.call_next_records[0].lparam == reinterpret_cast<LPARAM>(&msg));
+    assert(base::RepeatingTimer::active_timers.empty());
+  }
+
+  // 1b) Synchronous delete inside on_modifier_released (Ctrl key-up).
+  {
+    g_win32.Reset();
+    g_win32.ctrl_down = false;
+    FakeHwnd root_hwnd, child_hwnd;
+    g_win32.ancestor_map[&child_hwnd] = &root_hwnd;
+    aura::Window win;
+    views::Widget widget{&win, &root_hwnd};
+
+    std::unique_ptr<zan::ZanMruSwitcherPlatformMonitor> monitor;
+    MSG msg{&child_hwnd, WM_KEYUP, VK_CONTROL, kFreshLParam};
+    bool released_called = false;
+    UINT msg_at_release = 0;
+
+    zan::MruSwitcherMonitorCallbacks cbs;
+    cbs.on_modifier_released = [&]() {
+      released_called = true;
+      msg_at_release = msg.message;
+      monitor.reset();  // Synchronously destroy WinMruSwitcherMonitor!
+    };
+
+    monitor = zan::CreateMruSwitcherPlatformMonitor({&widget}, std::move(cbs));
+    const HHOOK saved_hook = &g_win32.hook_pool[0];
+
+    const LRESULT ret = g_win32.installed_proc(
+        HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&msg));
+    assert(ret == g_win32.call_next_return);
+    assert(released_called);
+    // Modifier release is NOT consumed, so msg->message remains WM_KEYUP.
+    assert(msg_at_release == WM_KEYUP && msg.message == WM_KEYUP);
+    assert(monitor == nullptr);
+    assert(g_win32.unhook_calls == 1 && g_win32.unhooked_handles[0] == saved_hook);
+    assert(g_win32.call_next_records.size() == 1);
+    assert(g_win32.call_next_records[0].hook == saved_hook);
+  }
+
+  // 1c) g_active_win_mru_monitor == this guard: destroying an older monitor
+  //     does not clobber a newer active monitor.
+  {
+    g_win32.Reset();
+    g_win32.ctrl_down = true;
+    FakeHwnd root_hwnd;
+    aura::Window win1, win2;
+    views::Widget w1{&win1, &root_hwnd}, w2{&win2, &root_hwnd};
+    int steps_a = 0, steps_b = 0;
+
+    zan::MruSwitcherMonitorCallbacks cbs_a;
+    cbs_a.on_step = [&](zan::MruStepDirection) { ++steps_a; };
+    auto mon_a = zan::CreateMruSwitcherPlatformMonitor({&w1}, std::move(cbs_a));
+
+    zan::MruSwitcherMonitorCallbacks cbs_b;
+    cbs_b.on_step = [&](zan::MruStepDirection) { ++steps_b; };
+    auto mon_b = zan::CreateMruSwitcherPlatformMonitor({&w2}, std::move(cbs_b));
+
+    mon_a.reset();  // Must NOT clear g_active_win_mru_monitor (now mon_b).
+    MSG msg{&root_hwnd, WM_KEYDOWN, VK_TAB, kFreshLParam};
+    g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&msg));
+    assert(steps_a == 0 && steps_b == 1 && msg.message == WM_NULL);
+  }
+}
+
+// Group 2: PM_NOREMOVE, non-HC_ACTION, non-session HWND, and hwnd == nullptr
+// are never consumed and never trigger callbacks.
+void TestGroup2PmNoRemoveAndHwndIsolation() {
+  g_win32.Reset();
+  g_win32.ctrl_down = true;
+
+  FakeHwnd session_root, session_child, foreign_root, foreign_child;
+  g_win32.ancestor_map[&session_child] = &session_root;
+  g_win32.ancestor_map[&foreign_child] = &foreign_root;
+
+  aura::Window win;
+  views::Widget widget{&win, &session_root};
+
+  int steps = 0, cancels = 0, releases = 0;
+  zan::MruSwitcherMonitorCallbacks cbs;
+  cbs.on_step = [&](zan::MruStepDirection) { ++steps; };
+  cbs.on_cancel = [&]() { ++cancels; };
+  cbs.on_modifier_released = [&]() { ++releases; };
+
+  auto monitor = zan::CreateMruSwitcherPlatformMonitor({&widget}, std::move(cbs));
+  const HHOOK saved_hook = &g_win32.hook_pool[0];
+
+  // 2a) PeekMessage(..., PM_NOREMOVE): must not consume or step.
+  MSG peek_msg{&session_child, WM_KEYDOWN, VK_TAB, kFreshLParam};
+  g_win32.installed_proc(HC_ACTION, PM_NOREMOVE, reinterpret_cast<LPARAM>(&peek_msg));
+  assert(peek_msg.message == WM_KEYDOWN);
+  assert(steps == 0 && cancels == 0 && releases == 0);
+  assert(g_win32.call_next_records.back().hook == saved_hook);
+
+  // 2b) Negative hook code (< 0, != HC_ACTION): must forward without handling.
+  MSG neg_msg{&session_child, WM_KEYDOWN, VK_TAB, kFreshLParam};
+  g_win32.installed_proc(-1, PM_REMOVE, reinterpret_cast<LPARAM>(&neg_msg));
+  assert(neg_msg.message == WM_KEYDOWN);
+  assert(steps == 0 && cancels == 0 && releases == 0);
+
+  // 2c) Non-session window (foreign HWND): must not consume or trigger.
+  MSG foreign_tab{&foreign_child, WM_KEYDOWN, VK_TAB, kFreshLParam};
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&foreign_tab));
+  assert(foreign_tab.message == WM_KEYDOWN);
+  MSG foreign_esc{&foreign_root, WM_KEYDOWN, VK_ESCAPE, kFreshLParam};
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&foreign_esc));
+  assert(foreign_esc.message == WM_KEYDOWN);
+  assert(steps == 0 && cancels == 0 && releases == 0);
+
+  // 2d) msg.hwnd == nullptr and lparam == 0: safely ignored.
+  MSG null_hwnd_msg{nullptr, WM_KEYDOWN, VK_TAB, kFreshLParam};
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&null_hwnd_msg));
+  assert(null_hwnd_msg.message == WM_KEYDOWN);
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, 0);
+  assert(steps == 0 && cancels == 0 && releases == 0);
+
+  // 2e) Control check: same message on session_child with PM_REMOVE DOES step.
+  MSG ok_msg{&session_child, WM_KEYDOWN, VK_TAB, kFreshLParam};
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&ok_msg));
+  assert(ok_msg.message == WM_NULL && steps == 1);
+}
+
+// Group 3: Shared vs independent root HWND destruction and SetWindowsHookExW
+// returning nullptr fallback.
+void TestGroup3MultiWidgetHwndRefcountAndHookFailFallback() {
+  // 3a) Two widgets share root_shared; a third widget owns root_other.
+  {
+    g_win32.Reset();
+    g_win32.ctrl_down = true;
+    FakeHwnd root_shared, child_shared, root_other, child_other;
+    g_win32.ancestor_map[&child_shared] = &root_shared;
+    g_win32.ancestor_map[&child_other] = &root_other;
+
+    aura::Window win1, win2, win3;
+    views::Widget w1{&win1, &root_shared};
+    views::Widget w2{&win2, &root_shared};
+    views::Widget w3{&win3, &root_other};
+
+    int steps = 0;
+    zan::MruSwitcherMonitorCallbacks cbs;
+    cbs.on_step = [&](zan::MruStepDirection) { ++steps; };
+
+    auto monitor = zan::CreateMruSwitcherPlatformMonitor({&w1, &w2}, std::move(cbs));
+    monitor->AttachOverlayWidget(&w3);
+
+    // Destroy win1: root_shared is still referenced by win2 -> stays allowed.
+    win1.NotifyDestroying();
+    assert(win1.pre_target_handlers.empty());
+    MSG m1{&child_shared, WM_KEYDOWN, VK_TAB, kFreshLParam};
+    g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&m1));
+    assert(m1.message == WM_NULL && steps == 1);
+
+    // Destroy win2: root_shared has 0 remaining refs -> removed; root_other remains.
+    win2.NotifyDestroying();
+    MSG m2{&child_shared, WM_KEYDOWN, VK_TAB, kFreshLParam};
+    g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&m2));
+    assert(m2.message == WM_KEYDOWN && steps == 1);
+
+    MSG m3{&child_other, WM_KEYDOWN, VK_TAB, kFreshLParam};
+    g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&m3));
+    assert(m3.message == WM_NULL && steps == 2);
+
+    // Destroy win3: root_other removed as well.
+    win3.NotifyDestroying();
+    MSG m4{&child_other, WM_KEYDOWN, VK_TAB, kFreshLParam};
+    g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&m4));
+    assert(m4.message == WM_KEYDOWN && steps == 2);
+  }
+
+  // 3b) SetWindowsHookExW returns nullptr: destructor must NOT call
+  //     UnhookWindowsHookEx(nullptr), and modifier_poll_timer_ fallback still works.
+  {
+    g_win32.Reset();
+    g_win32.ctrl_down = true;
+    g_win32.fail_next_set_hook = true;
+
+    FakeHwnd root_hwnd;
+    aura::Window win;
+    views::Widget widget{&win, &root_hwnd};
+
+    std::unique_ptr<zan::ZanMruSwitcherPlatformMonitor> monitor;
+    int releases = 0;
+    zan::MruSwitcherMonitorCallbacks cbs;
+    cbs.on_modifier_released = [&]() {
+      ++releases;
+      monitor.reset();  // Also verify sync destruction from poll fallback.
+    };
+
+    monitor = zan::CreateMruSwitcherPlatformMonitor({&widget}, std::move(cbs));
+    assert(g_win32.set_hook_calls == 1);
+    assert(base::RepeatingTimer::active_timers.size() == 1);
+    base::RepeatingTimer* poll_timer = base::RepeatingTimer::active_timers[0];
+
+    // Ctrl still down -> timer tick is a no-op.
+    poll_timer->FireForTest();
+    assert(releases == 0 && monitor != nullptr);
+
+    // Ctrl released -> timer tick triggers on_modifier_released & destroys monitor.
+    g_win32.ctrl_down = false;
+    poll_timer->FireForTest();
+    assert(releases == 1 && monitor == nullptr);
+    assert(g_win32.unhook_calls == 0);
+    assert(base::RepeatingTimer::active_timers.empty());
+  }
+}
+
+// Group 4: WM_NULL consumption prevents double-dispatch to PreTargetHandler /
+// child HWNDs, while non-consumed messages preserve msg->message untouched.
+void TestGroup4WmNullConsumptionPreservesNonConsumed() {
+  g_win32.Reset();
+  g_win32.ctrl_down = true;
+
+  FakeHwnd root_hwnd, child_hwnd;
+  g_win32.ancestor_map[&child_hwnd] = &root_hwnd;
+  aura::Window win;
+  views::Widget widget{&win, &root_hwnd};
+
+  std::vector<zan::MruStepDirection> dirs;
+  int cancels = 0, releases = 0;
+  zan::MruSwitcherMonitorCallbacks cbs;
+  cbs.on_step = [&](zan::MruStepDirection d) { dirs.push_back(d); };
+  cbs.on_cancel = [&]() { ++cancels; };
+  cbs.on_modifier_released = [&]() { ++releases; };
+
+  auto monitor = zan::CreateMruSwitcherPlatformMonitor({&widget}, std::move(cbs));
+
+  // Consumed: Ctrl+Tab forward -> WM_NULL.
+  MSG fwd{&child_hwnd, WM_KEYDOWN, VK_TAB, kFreshLParam};
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&fwd));
+  assert(fwd.message == WM_NULL);
+  assert(dirs.size() == 1 && dirs.back() == zan::MruStepDirection::kForward);
+
+  // Consumed: Ctrl+Shift+Tab backward -> WM_NULL.
+  g_win32.shift_down = true;
+  MSG bwd{&child_hwnd, WM_KEYDOWN, VK_TAB, kFreshLParam};
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&bwd));
+  assert(bwd.message == WM_NULL);
+  assert(dirs.size() == 2 && dirs.back() == zan::MruStepDirection::kBackward);
+  g_win32.shift_down = false;
+
+  // Consumed: auto-repeat Tab (kConsumeNoop) -> WM_NULL, no extra step.
+  MSG rep{&child_hwnd, WM_KEYDOWN, VK_TAB, kRepeatLParam};
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&rep));
+  assert(rep.message == WM_NULL && dirs.size() == 2);
+
+  // Consumed: Escape -> WM_NULL.
+  MSG esc{&child_hwnd, WM_KEYDOWN, VK_ESCAPE, kFreshLParam};
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&esc));
+  assert(esc.message == WM_NULL && cancels == 1);
+
+  // Non-consumed: unrelated key (VK_RETURN) and WM_CHAR preserve msg->message.
+  MSG ret_key{&child_hwnd, WM_KEYDOWN, VK_RETURN, kFreshLParam};
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&ret_key));
+  assert(ret_key.message == WM_KEYDOWN);
+
+  MSG char_msg{&child_hwnd, WM_CHAR, VK_TAB, kFreshLParam};
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&char_msg));
+  assert(char_msg.message == WM_CHAR);
+
+  // Non-consumed: Ctrl release triggers callback but keeps WM_KEYUP intact.
+  g_win32.ctrl_down = false;
+  MSG ctrl_up{&child_hwnd, WM_KEYUP, VK_CONTROL, kFreshLParam};
+  g_win32.installed_proc(HC_ACTION, PM_REMOVE, reinterpret_cast<LPARAM>(&ctrl_up));
+  assert(ctrl_up.message == WM_KEYUP && releases == 1);
+}
+
+}  // namespace
+
+int main() {
+  TestGroup1ReentrantSyncDestroy();
+  TestGroup2PmNoRemoveAndHwndIsolation();
+  TestGroup3MultiWidgetHwndRefcountAndHookFailFallback();
+  TestGroup4WmNullConsumptionPreservesNonConsumed();
+  std::cout << "mru_switcher_win_hook_test OK\n";
+  return 0;
+}
+"""
+)
+
+
 def main() -> int:
   check_source_contracts()
   out = compile_and_run(HARNESS, "mru_switcher_host_test", capture_output=True)
   assert "mru_switcher_host_test OK" in out, out
+  win_out = compile_and_run(WIN_HOOK_HARNESS, "mru_switcher_win_hook_test", capture_output=True)
+  assert "mru_switcher_win_hook_test OK" in win_out, win_out
   print("mru_switcher_host_test.py OK")
   return 0
 
