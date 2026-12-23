@@ -94,7 +94,7 @@ static int g_failed = 0;
   do {                                                                       \
     g_checks++;                                                              \
     if (!(cond)) {                                                           \
-      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);        \
+      fprintf(stderr, "FAIL %s:%d: %s\n", "remote_win_gpu_test.cpp", __LINE__, #cond);        \
       g_failed++;                                                            \
     }                                                                        \
   } while (0)

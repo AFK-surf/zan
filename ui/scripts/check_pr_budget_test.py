@@ -14,7 +14,9 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "ui" / "scripts" / "check_win_sdk_headers.py"
+DRM_CHECKER = ROOT / "ui" / "scripts" / "check_drm_boundary.py"
 sys.path.insert(0, str(CHECKER.parent))
+import check_drm_boundary  # noqa: E402
 import check_win_sdk_headers  # noqa: E402
 
 
@@ -505,6 +507,7 @@ def test_widevine_rule_4a() -> None:
         tmp_sub.mkdir()
         for rel in (
             "ui/scripts/check-pr-budget.sh",
+            "ui/scripts/check_drm_boundary.py",
             "ui/scripts/check_win_sdk_headers.py",
             "ui/scripts/check_retired_name.py",
             "ui/scripts/check_contrast_workarounds.py",
@@ -562,11 +565,19 @@ def test_widevine_rule_4a() -> None:
                 text=True,
             )
 
+        def run_widevine() -> subprocess.CompletedProcess[str]:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = check_drm_boundary.main([str(DRM_CHECKER), str(repo)])
+            return subprocess.CompletedProcess(
+                [str(DRM_CHECKER), str(repo)], rc, stdout.getvalue(), stderr.getvalue()
+            )
+
         def reset_repo() -> None:
             subprocess.run(["git", "reset", "--hard", "-q", base_sha], cwd=repo, check=True)
             subprocess.run(["git", "clean", "-fdq"], cwd=repo, check=True)
 
-        # Positive 1: current engine/gn/common.gn with `enable_widevine = true` passes.
+        # Positive 1: current engine/gn/common.gn with `enable_widevine = true` passes (end-to-end via shell wrapper).
         ok = run_budget()
         assert ok.returncode == 0, f"expected rule 4a pass for enable_widevine = true, got rc={ok.returncode}\n{ok.stderr}"
 
@@ -575,7 +586,7 @@ def test_widevine_rule_4a() -> None:
         (repo / "docs" / "note.md").write_text("See https://example.com/widevine-docs for background.\n", encoding="utf-8")
         (repo / "docs" / "sample_ext.crx").write_text("fake-extension\n", encoding="utf-8")
         subprocess.run(["git", "add", "docs/note.md", "docs/sample_ext.crx"], cwd=repo, check=True)
-        ok_docs = run_budget()
+        ok_docs = run_widevine()
         assert ok_docs.returncode == 0, f"expected docs/ widevine URL & non-widevine .crx to pass, got rc={ok_docs.returncode}\n{ok_docs.stderr}"
 
         # Negative cases: each must be rejected with its specific rule 4a error.
@@ -598,6 +609,8 @@ def test_widevine_rule_4a() -> None:
             ("tracked_cdm_binary", "engine/libwidevinecdm.dylib", "fake-binary\n", False, "ERROR: rule 4a: closed-source CDM or binary artifact tracked"),
             ("tracked_non_ascii_binary", "engine/测试_widevine.crx", "fake-crx\n", False, "ERROR: rule 4a: closed-source CDM or binary artifact tracked"),
         ]
+        # Verify the full matrix in-process against check_drm_boundary.py, plus one negative end-to-end
+        # through check-pr-budget.sh to cover shell wiring and exit-code propagation.
         for label, rel_path, content, append, want_err in negatives:
             reset_repo()
             target = repo / rel_path
@@ -607,7 +620,7 @@ def test_widevine_rule_4a() -> None:
             else:
                 target.write_text(content, encoding="utf-8")
             subprocess.run(["git", "add", rel_path], cwd=repo, check=True)
-            res = run_budget()
+            res = run_budget() if label == "bundle_widevine_cdm=true" else run_widevine()
             assert res.returncode != 0, f"expected rule 4a to reject {label}, but got rc=0"
             assert want_err in res.stderr, f"expected {want_err!r} in stderr for {label}, got: {res.stderr!r}"
 
