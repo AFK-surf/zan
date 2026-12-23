@@ -207,13 +207,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Restore pip wheelhouse
+      - name: Restore preinstalled pip site-packages
         id: pip_cache
         if: inputs.version == ''
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/zan-pip-wheels
-          key: zan-browser-pip-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
+          path: ${{ runner.temp }}/zan-browser-site
+          key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
       - name: Verify artifact ${{ inputs.artifact_id }} sha256:${{ inputs.digest }}
         id: verify_artifact
         shell: bash
@@ -225,7 +225,7 @@ jobs:
           TRACE_ID: ${{ inputs.version == '' && inputs.trace_id || '' }}
           TRACE_DIGEST: ${{ inputs.trace_digest }}
           PIP_CACHE_HIT: ${{ steps.pip_cache.outputs.cache-hit }}
-          PIP_WHEEL_DIR: ${{ runner.temp }}/zan-pip-wheels
+          PIP_SITE_DIR: ${{ runner.temp }}/zan-browser-site
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
@@ -244,11 +244,11 @@ jobs:
             fi
             python .github/scripts/browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST" "${trace_args[@]}"
           fi
-      - name: Save pip wheelhouse (main only)
-        if: inputs.version == '' && github.ref == 'refs/heads/main' && steps.pip_cache.outputs.cache-hit != 'true' && steps.verify_artifact.outputs.save_pip_wheels == '1'
+      - name: Save preinstalled pip site-packages (main only)
+        if: inputs.version == '' && github.ref == 'refs/heads/main' && steps.pip_cache.outputs.cache-hit != 'true' && steps.verify_artifact.outputs.save_pip_site == '1'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/zan-pip-wheels
+          path: ${{ runner.temp }}/zan-browser-site
           key: ${{ steps.pip_cache.outputs.cache-primary-key }}
 
       - name: Unpack candidate app
@@ -474,12 +474,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Restore pip wheelhouse
+      - name: Restore preinstalled pip site-packages
         id: pip_cache
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/zan-pip-wheels
-          key: zan-browser-pip-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
+          path: ${{ runner.temp }}/zan-browser-site
+          key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
       - name: Verify artifact ${{ inputs.artifact_id }} sha256:${{ inputs.digest }}
         id: verify_artifact
         shell: bash
@@ -492,7 +492,7 @@ jobs:
           TRACE_ID: ${{ inputs.suites == 'all' && inputs.trace_id || '' }}
           TRACE_DIGEST: ${{ inputs.trace_digest }}
           PIP_CACHE_HIT: ${{ steps.pip_cache.outputs.cache-hit }}
-          PIP_WHEEL_DIR: ${{ runner.temp }}/zan-pip-wheels
+          PIP_SITE_DIR: ${{ runner.temp }}/zan-browser-site
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
@@ -507,11 +507,11 @@ jobs:
             trace_args=("$TRACE_ID" "$TRACE_DIGEST")
           fi
           python .github/scripts/browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST" "${trace_args[@]}"
-      - name: Save pip wheelhouse (main only)
-        if: github.ref == 'refs/heads/main' && steps.pip_cache.outputs.cache-hit != 'true' && steps.verify_artifact.outputs.save_pip_wheels == '1'
+      - name: Save preinstalled pip site-packages (main only)
+        if: github.ref == 'refs/heads/main' && steps.pip_cache.outputs.cache-hit != 'true' && steps.verify_artifact.outputs.save_pip_site == '1'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/zan-pip-wheels
+          path: ${{ runner.temp }}/zan-browser-site
           key: ${{ steps.pip_cache.outputs.cache-primary-key }}
 
       - name: Prepare browser
