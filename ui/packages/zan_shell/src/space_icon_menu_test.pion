@@ -747,9 +747,10 @@ test "space icon menu: it goes to the host's popup with its Space, hung on the p
     guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid space popup packet") }
     debug_assert(menu.kind == "space" && menu.target == "s1" && !menu.keyboard, "the popup carries the icon's Space: \{menu.kind} \{menu.target}")
     debug_assert(menu.anchor == PopupRect::{ x: px.to_int(), y: py.to_int(), w: 0, h: 0 }, "hung on the pointer: \{menu.anchor.x},\{menu.anchor.y} for \{px},\{py}")
-    // (no room under the pointer at the window's foot: the card ends on it, its shadow's 8pt past, and never lies
-    // under it)
-    debug_assert(menu.bounds.y + menu.bounds.h - 8 == py.to_int(), "the card ends at the pointer: \{menu.bounds.y}+\{menu.bounds.h} for \{py}")
+    // (no room under the pointer at the window's foot: the card ends on or just above it so its POPUP_MENU_SHADOW
+    // fits inside the 720pt work area, and never lies under the pointer)
+    let card_bottom = menu.bounds.y + menu.bounds.h - POPUP_MENU_SHADOW
+    debug_assert(card_bottom == py.to_int().min(720 - POPUP_MENU_SHADOW) && menu.bounds.y + menu.bounds.h <= 720, "the card ends at or clear of the pointer: \{menu.bounds.y}+\{menu.bounds.h} for \{py}")
     // The popup shown: the keys on the icon asking again close it.
     sb_store.track_invoke(2L, "popupOpen")
     sb_store.handle_invoke_reply(2L, true, "21")

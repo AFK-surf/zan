@@ -112,14 +112,15 @@ pub fn build_context_menu_surface(
         let max_top = if h - est_h - 8.0 > 8.0 { h - est_h - 8.0 } else { 8.0 }
         if raw_y < 8.0 { 8.0 } else if raw_y > max_top { max_top } else { raw_y }
       }
+      let shadow_pad = if own_window { POPUP_MENU_SHADOW_D } else { 8.0 }
       let list_max_h = fn() -> Double {
         let h = area_by().1
         let pad_v = 2.0 * CTX_CARD_PAD
-        // Card uses symmetric CTX_CARD_PAD padding + top_pad (>=8pt) + 8pt bottom shadow room.
-        if height_limit is Some(limit) { return (limit() - 16.0 - pad_v).max(0.0) }
+        // Card uses symmetric CTX_CARD_PAD padding + shadow_pad room on top and bottom.
+        if height_limit is Some(limit) { return (limit() - 2.0 * shadow_pad - pad_v).max(0.0) }
         // (a foot menu's list takes what lies between the window's top margin and its card's foot)
         if hung(kind_by()) { return (hung_bottom() - 8.0 - pad_v).max(64.0) }
-        let avail = if anchored() { h - 16.0 - pad_v } else { h - top_pad() - 8.0 - pad_v }
+        let avail = if anchored() { h - 2.0 * shadow_pad - pad_v } else { h - top_pad() - 8.0 - pad_v }
         if avail > 64.0 { avail } else { 64.0 }
       }
       if signals::untracked(kind_by) == "app" {
@@ -132,11 +133,11 @@ pub fn build_context_menu_surface(
         .margin(view::Live::By(fn() {
           if !anchored() { return (8.0, top_pad(), 8.0, 0.0) }
           let (w, h) = area_by()
-          let menu_w = (w - 16.0).max(0.0).min(196.0)
+          let menu_w = (w - 2.0 * shadow_pad).max(0.0).min(196.0)
           let menu_h = match pos.laid_size_told() { Some(size) => size.1, None => 0.0 }
-          let x = anchor_by().0.min(w - menu_w - 8.0).max(8.0)
-          let y = anchor_by().1.min(h - menu_h - 8.0).max(8.0)
-          (x, y, (w - x - menu_w).max(8.0), 0.0)
+          let x = anchor_by().0.min(w - menu_w - shadow_pad).max(shadow_pad)
+          let y = anchor_by().1.min(h - menu_h - shadow_pad).max(shadow_pad)
+          (x, y, (w - x - menu_w).max(shadow_pad), 0.0)
         }))
         .points(view::Live::Is(false))
         // (a foot menu's card lies at the end of a box that ends where the card must: no frame of it waits for the
@@ -153,7 +154,7 @@ pub fn build_context_menu_surface(
           .on_press(fn() -> Unit { () })
           .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
           // (in the host's popup, a window of its own: on Windows the system's acrylic, elsewhere opaque; menu_card_surface.pion)
-          zan_menu_card_surface(card, fn() { lg::is_dark_in(card) }, own_window~)
+          zan_menu_card_surface(card, fn() { lg::is_dark_in(card) }, own_window~, shadow_room=shadow_pad)
           // (one reader of the Space for every row: their washes, dividers and shortcuts take its color)
           zan_menu_hue_ctx.provide_by(card, fn() { zan_menu_hue(store) })
           // It unfolds from what opened it: a foot button (the card's foot), the app menu's button (its top), the
@@ -169,9 +170,9 @@ pub fn build_context_menu_surface(
               let x = if kind == "app" || kind == "fitem" { ax } else { w / 2.0 }
               return shell_ui::shell_menu_pivot(x, ay, 8.0, top_pad(), w - 16.0, card_h())
             }
-            let menu_w = (w - 16.0).max(0.0).min(196.0)
-            let x = ax.min(w - menu_w - 8.0).max(8.0)
-            let y = ay.min(h - card_h() - 8.0).max(8.0)
+            let menu_w = (w - 2.0 * shadow_pad).max(0.0).min(196.0)
+            let x = ax.min(w - menu_w - shadow_pad).max(shadow_pad)
+            let y = ay.min(h - card_h() - shadow_pad).max(shadow_pad)
             shell_ui::shell_menu_pivot(ax, ay, x, y, menu_w, card_h())
           }, ready_by=fn() { card_h() > 0.0 && !held_by() }) }
 
