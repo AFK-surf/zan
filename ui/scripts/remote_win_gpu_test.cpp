@@ -1277,6 +1277,114 @@ int main(int argc, char** argv) {
   remote->retire(pkt3.lease, 0);
   CHECK(refs_of(wt1.target) == wt1.target_base);
 
+  // ---- 4b. Overlay surface at fractional 1.5x DPI: full resize, zan_remote_card, and resize_region ----
+  // Regression for positional iv_bounds initialization putting scale into left and zeroing scale.
+  {
+    const int ov_sid = remote->attach("overlay", 7, 1, &vt, nullptr);
+    CHECK(ov_sid > 0);
+    constexpr double kOvW = 960.0;
+    constexpr double kOvH = 680.0;
+    constexpr double kOvScale = 1.5;
+    CHECK(remote->resize(ov_sid, kOvW, kOvH, kOvScale) == 1);
+    static const char kOvSnap[] =
+        R"({"overlay":{"open":true,"seq":1,"intent":"settings"}})";
+    remote->snapshot(ov_sid, kOvSnap, static_cast<uint32_t>(strlen(kOvSnap)));
+
+    CapturedPacket ov_pkt = {};
+    bool got_ov = false;
+    for (int step = 0; step < 30 && !got_ov; ++step) {
+      now_ms += 16.0;
+      CHECK(remote->tick(now_ms) == 1);
+      for (auto it = sink.packets.begin(); it != sink.packets.end();) {
+        if (it->lease.surface == static_cast<uint32_t>(ov_sid)) {
+          ov_pkt = std::move(*it);
+          sink.packets.erase(it);
+          got_ov = true;
+          break;
+        }
+        remote->retire(it->lease, 1);
+        it = sink.packets.erase(it);
+      }
+    }
+    CHECK(got_ov);
+    iv_frame ov_ins = {};
+    ov_ins.struct_size = sizeof(ov_ins);
+    CHECK(iv_wire_inspect(ov_pkt.bytes.data(), ov_pkt.bytes.size(), &ov_ins) == IV_OK);
+    const uint32_t expected_ov_w =
+        static_cast<uint32_t>(ZanRemotePixelExtent(0.0, kOvW, kOvScale));
+    const uint32_t expected_ov_h =
+        static_cast<uint32_t>(ZanRemotePixelExtent(0.0, kOvH, kOvScale));
+    CHECK(ov_ins.width == expected_ov_w);
+    CHECK(ov_ins.height == expected_ov_h);
+    CHECK(fabsf(ov_ins.scale - static_cast<float>(kOvScale)) < 1e-4f);
+
+    D3D11_TEXTURE2D_DESC ov_desc = {};
+    ov_desc.Width = expected_ov_w;
+    ov_desc.Height = expected_ov_h;
+    ov_desc.MipLevels = 1;
+    ov_desc.ArraySize = 1;
+    ov_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    ov_desc.SampleDesc.Count = 1;
+    ov_desc.Usage = D3D11_USAGE_DEFAULT;
+    ov_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ID3D11Texture2D* ov_tex = nullptr;
+    CHECK(SUCCEEDED(wt1.dev->CreateTexture2D(&ov_desc, nullptr, &ov_tex)) && ov_tex != nullptr);
+    CHECK(gpu_api->encode(gpu1, to_gpu_lease(ov_pkt.lease), wt1.ctx, ov_tex,
+                          ov_pkt.bytes.data(), ov_pkt.bytes.size()));
+    CHECK(gpu_api->retire(gpu1, to_gpu_lease(ov_pkt.lease)));
+    remote->retire(ov_pkt.lease, 0);
+    if (ov_tex) ov_tex->Release();
+
+    // Settings overlay reports a card region; box.scale must be non-zero for zan_remote_card to accept it.
+    const ZanRemoteRegion card_reg = remote->region(ov_sid);
+    CHECK(card_reg.width > 0 && card_reg.height > 0);
+    CHECK(card_reg.x >= 0 && card_reg.y >= 0);
+    CHECK(card_reg.x + card_reg.width <= static_cast<int>(kOvW));
+    CHECK(card_reg.y + card_reg.height <= static_cast<int>(kOvH));
+    CHECK(remote->resize_region(ov_sid, kOvW, kOvH, kOvScale, card_reg) == 1);
+
+    CapturedPacket reg_pkt = {};
+    bool got_reg = false;
+    for (int step = 0; step < 30 && !got_reg; ++step) {
+      now_ms += 16.0;
+      CHECK(remote->tick(now_ms) == 1);
+      for (auto it = sink.packets.begin(); it != sink.packets.end();) {
+        if (it->lease.surface == static_cast<uint32_t>(ov_sid)) {
+          reg_pkt = std::move(*it);
+          sink.packets.erase(it);
+          got_reg = true;
+          break;
+        }
+        remote->retire(it->lease, 1);
+        it = sink.packets.erase(it);
+      }
+    }
+    CHECK(got_reg);
+    iv_frame reg_ins = {};
+    reg_ins.struct_size = sizeof(reg_ins);
+    CHECK(iv_wire_inspect(reg_pkt.bytes.data(), reg_pkt.bytes.size(), &reg_ins) == IV_OK);
+    const uint32_t expected_reg_w = static_cast<uint32_t>(
+        ZanRemotePixelExtent(card_reg.x, card_reg.width, kOvScale));
+    const uint32_t expected_reg_h = static_cast<uint32_t>(
+        ZanRemotePixelExtent(card_reg.y, card_reg.height, kOvScale));
+    CHECK(reg_ins.width == expected_reg_w);
+    CHECK(reg_ins.height == expected_reg_h);
+
+    D3D11_TEXTURE2D_DESC reg_desc = ov_desc;
+    reg_desc.Width = expected_reg_w;
+    reg_desc.Height = expected_reg_h;
+    ID3D11Texture2D* reg_tex = nullptr;
+    CHECK(SUCCEEDED(wt1.dev->CreateTexture2D(&reg_desc, nullptr, &reg_tex)) && reg_tex != nullptr);
+    CHECK(gpu_api->encode(gpu1, to_gpu_lease(reg_pkt.lease), wt1.ctx, reg_tex,
+                          reg_pkt.bytes.data(), reg_pkt.bytes.size()));
+    CHECK(gpu_api->retire(gpu1, to_gpu_lease(reg_pkt.lease)));
+    remote->retire(reg_pkt.lease, 0);
+    if (reg_tex) reg_tex->Release();
+
+    CHECK(gpu_api->unbind(gpu1, to_gpu_lease(reg_pkt.lease)));
+    remote->detach(ov_sid);
+  }
+
   // ---- 5. Clean unbind + destroy on production zan_invar_gpu.dll -> 0 COM leak ----
   CHECK(gpu_api->unbind(gpu1, to_gpu_lease(pkt3.lease)));
   CHECK(gpu_api->destroy(gpu1));
