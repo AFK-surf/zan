@@ -822,15 +822,34 @@ class DesktopTest(unittest.TestCase):
         self.assertIn("TRACE_ID: ${{ inputs.version == '' && inputs.trace_id || '' }}", desktop)
         self.assertIn("TRACE_ID: ${{ inputs.suites == 'all' && inputs.trace_id || '' }}", soak)
 
-        # Exercise browser_desktops.prefetch() timing, trace receipt, and pip wheelhouse modes.
+        # Exercise browser_desktops.prefetch() timing, trace receipt, single records() fetch, and pip wheelhouse modes.
         with tempfile.TemporaryDirectory() as tmp:
             gh_env = Path(tmp, "gh.env")
             gh_out = Path(tmp, "gh.out")
             wheel_dir = Path(tmp, "wheels")
             called = []
+            record_calls = []
+            download_calls = []
+            art_row = dict(id=31, digest="sha256:" + "b" * 64, name="zan-browser-darwin-arm64-attempt-2",
+                           workflow_run={"id": 42}, expired=False)
+            trace_row = dict(id=32, digest="sha256:" + "a" * 64, name="zan-trace-darwin-arm64-attempt-2",
+                             workflow_run={"id": 42}, expired=False)
+            win_row = dict(id=31, digest="sha256:" + "b" * 64, name="zan-browser-win32-x64-attempt-2",
+                           workflow_run={"id": 42}, expired=False)
+
+            def fake_records(path, key):
+                record_calls.append((path, key))
+                return [art_row, trace_row, win_row]
+
+            def fake_download(row, dest, platform=None, *, trace=False, log=None):
+                download_calls.append((row["id"], dest, platform, trace, log is not None))
+                if log is not None:
+                    log.write(f"[timing] download {row['name']} total=1ms\n")
+                    log.flush()
 
             def fake_run(cmd, stdout=None, stderr=None):
                 called.append(cmd)
+                self.assertNotIn("browser_desktops.py", " ".join(str(c) for c in cmd))
                 if "download" in cmd and "pip" in cmd:
                     wheel_dir.mkdir(parents=True, exist_ok=True)
                     (wheel_dir / "demo.whl").write_bytes(b"whl")
@@ -838,17 +857,30 @@ class DesktopTest(unittest.TestCase):
                     stdout.write(f"ran {cmd}\n")
                 return subprocess.CompletedProcess(cmd, 0)
 
-            buf = io.StringIO()
-            with patch.dict("os.environ", {
+            base_env = {
                 "RUNNER_TEMP": tmp, "GITHUB_ENV": str(gh_env), "GITHUB_OUTPUT": str(gh_out),
-                "GITHUB_REF": "refs/heads/main", "PIP_WHEEL_DIR": str(wheel_dir), "PIP_CACHE_HIT": "false",
-            }), patch.object(gates.subprocess, "run", side_effect=fake_run), redirect_stdout(buf):
+                "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_REPOSITORY": "AFK-surf/zan",
+                "PIP_WHEEL_DIR": str(wheel_dir),
+            }
+            buf = io.StringIO()
+            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "false"}), \
+                    patch.object(gates, "records", side_effect=fake_records), \
+                    patch.object(gates, "download", side_effect=fake_download), \
+                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
+                    redirect_stdout(buf):
                 gates.prefetch("darwin-arm64", "31", "b" * 64, "32", "a" * 64)
             text = buf.getvalue()
             for name in ("artifact", "pip", "sync", "trace"):
                 self.assertIn(f"::group::prefetch {name} (exit 0, start=+", text)
                 self.assertIn(f"{name}=", text)
             self.assertIn("[timing] prefetch total=", text)
+            self.assertIn("[timing] download zan-browser-darwin-arm64-attempt-2 total=1ms", text)
+            self.assertIn("[timing] download zan-trace-darwin-arm64-attempt-2 total=1ms", text)
+            self.assertEqual(record_calls, [("runs/42/artifacts", "artifacts")])
+            self.assertEqual(sorted(download_calls), [
+                (31, "ui/out", "darwin-arm64", False, True),
+                (32, "ui/out/trace", "darwin-arm64", True, True),
+            ])
             self.assertEqual((Path(tmp) / "zan-verified-trace").read_text(), f"32 sha256:{'a' * 64}\n")
             self.assertEqual(gh_env.read_text(), "ZAN_PREFETCHED=1\n")
             self.assertEqual(gh_out.read_text(), "save_pip_wheels=1\n")
@@ -857,26 +889,36 @@ class DesktopTest(unittest.TestCase):
 
             # Cache hit uses --no-index --find-links and never sets save_pip_wheels.
             called.clear()
+            record_calls.clear()
+            download_calls.clear()
             gh_env.write_text("")
             gh_out.write_text("")
-            with patch.dict("os.environ", {
-                "RUNNER_TEMP": tmp, "GITHUB_ENV": str(gh_env), "GITHUB_OUTPUT": str(gh_out),
-                "GITHUB_REF": "refs/heads/main", "PIP_WHEEL_DIR": str(wheel_dir), "PIP_CACHE_HIT": "true",
-            }), patch.object(gates.subprocess, "run", side_effect=fake_run), redirect_stdout(io.StringIO()):
+            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
+                    patch.object(gates, "records", side_effect=fake_records), \
+                    patch.object(gates, "download", side_effect=fake_download), \
+                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
+                    redirect_stdout(io.StringIO()):
                 gates.prefetch("darwin-arm64", "31", "b" * 64)
+            self.assertEqual(record_calls, [("runs/42/artifacts", "artifacts")])
+            self.assertEqual(download_calls, [(31, "ui/out", "darwin-arm64", False, True)])
             self.assertEqual(gh_out.read_text(), "")
             self.assertFalse(any("--dest" in c for c in called))
             self.assertTrue(any("--no-index" in c and "--find-links" in c for c in called))
 
             # Non-main cache miss installs online directly without building a wheelhouse.
             called.clear()
+            record_calls.clear()
+            download_calls.clear()
             gh_out.write_text("")
             with patch.dict("os.environ", {
-                "RUNNER_TEMP": tmp, "GITHUB_ENV": str(gh_env), "GITHUB_OUTPUT": str(gh_out),
-                "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-1",
-                "PIP_WHEEL_DIR": str(wheel_dir), "PIP_CACHE_HIT": "false",
-            }), patch.object(gates.subprocess, "run", side_effect=fake_run), redirect_stdout(io.StringIO()):
+                **base_env, "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-1", "PIP_CACHE_HIT": "false",
+            }), patch.object(gates, "records", side_effect=fake_records), \
+                    patch.object(gates, "download", side_effect=fake_download), \
+                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
+                    redirect_stdout(io.StringIO()):
                 gates.prefetch("win32-x64", "31", "b" * 64)
+            self.assertEqual(record_calls, [("runs/42/artifacts", "artifacts")])
+            self.assertEqual(download_calls, [(31, "ui/out", "win32-x64", False, True)])
             self.assertEqual(gh_out.read_text(), "")
             self.assertFalse(any("--dest" in c or "--no-index" in c for c in called))
 
@@ -885,13 +927,71 @@ class DesktopTest(unittest.TestCase):
             def fail_noindex_once(cmd, stdout=None, stderr=None):
                 called.append(cmd)
                 return subprocess.CompletedProcess(cmd, 1 if "--no-index" in cmd else 0)
-            with patch.dict("os.environ", {
-                "RUNNER_TEMP": tmp, "GITHUB_ENV": str(gh_env), "GITHUB_OUTPUT": str(gh_out),
-                "GITHUB_REF": "refs/heads/main", "PIP_WHEEL_DIR": str(wheel_dir), "PIP_CACHE_HIT": "true",
-            }), patch.object(gates.subprocess, "run", side_effect=fail_noindex_once), redirect_stdout(io.StringIO()):
+            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
+                    patch.object(gates, "records", side_effect=fake_records), \
+                    patch.object(gates, "download", side_effect=fake_download), \
+                    patch.object(gates.subprocess, "run", side_effect=fail_noindex_once), \
+                    redirect_stdout(io.StringIO()):
                 gates.prefetch("win32-x64", "31", "b" * 64)
             self.assertEqual(sum("pip" in c for c in called), 2)
             self.assertEqual(gh_out.read_text(), "")
+
+            # Download failure logs cleanly inside its group and exits non-zero without writing trace receipt.
+            receipt = Path(tmp) / "zan-verified-trace"
+            receipt.unlink(missing_ok=True)
+            err_buf = io.StringIO()
+            def fail_trace(row, dest, platform=None, *, trace=False, log=None):
+                if log is not None:
+                    log.write("simulated trace error\n")
+                if trace:
+                    raise subprocess.CalledProcessError(7, ["verify"])
+            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
+                    patch.object(gates, "records", side_effect=fake_records), \
+                    patch.object(gates, "download", side_effect=fail_trace), \
+                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
+                    redirect_stdout(err_buf), \
+                    self.assertRaises(SystemExit) as ctx:
+                gates.prefetch("darwin-arm64", "31", "b" * 64, "32", "a" * 64)
+            self.assertEqual(ctx.exception.code, 7)
+            self.assertFalse(receipt.exists())
+            self.assertIn("::group::prefetch trace (exit 7,", err_buf.getvalue())
+            self.assertIn("simulated trace error", err_buf.getvalue())
+
+            # records() must run concurrently with pip and sync, never blocking their start.
+            import threading
+            pip_started = threading.Event()
+            sync_started = threading.Event()
+            def slow_records(path, key):
+                self.assertTrue(pip_started.wait(timeout=5), "pip blocked on records()")
+                self.assertTrue(sync_started.wait(timeout=5), "sync blocked on records()")
+                return [art_row, trace_row, win_row]
+            def signal_run(cmd, stdout=None, stderr=None):
+                if any("sync-engine.mjs" in str(x) for x in cmd):
+                    sync_started.set()
+                else:
+                    pip_started.set()
+                return subprocess.CompletedProcess(cmd, 0)
+            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
+                    patch.object(gates, "records", side_effect=slow_records), \
+                    patch.object(gates, "download", side_effect=fake_download), \
+                    patch.object(gates.subprocess, "run", side_effect=signal_run), \
+                    redirect_stdout(io.StringIO()):
+                gates.prefetch("darwin-arm64", "31", "b" * 64, "32", "a" * 64)
+
+            # records() failure reports cleanly under artifact group without writing trace receipt.
+            receipt.unlink(missing_ok=True)
+            err_buf = io.StringIO()
+            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
+                    patch.object(gates, "records", side_effect=RuntimeError("api boom")), \
+                    patch.object(gates, "download", side_effect=fake_download), \
+                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
+                    redirect_stdout(err_buf), \
+                    self.assertRaises(SystemExit) as ctx:
+                gates.prefetch("darwin-arm64", "31", "b" * 64, "32", "a" * 64)
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertFalse(receipt.exists())
+            self.assertIn("::group::prefetch artifact (exit 1,", err_buf.getvalue())
+            self.assertIn("api boom", err_buf.getvalue())
 
         verify_step = desktop.split("- name: Verify trace ", 1)[1].split("\n      - name:", 1)[0]
         verify_script = verify_step.split("run: |\n", 1)[1]

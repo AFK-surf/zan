@@ -30,16 +30,14 @@ def check_sidebar(browser, until):
     candidates = {}
 
     def buttons(label, sidebar):
-        matches = desktop.find(label, roots=[sidebar])
-        candidates[label] = [attr(node, "AXRole") for node in matches]
-        rects = [desktop.bounds(node) for node in matches if attr(node, "AXRole") == "AXButton"]
-        if rects:
-            candidates[label] = rects
+        matches = desktop.find(label, roots=[sidebar], role="AXButton")
+        rects = [desktop.bounds(node) for node in matches]
+        candidates[label] = rects if rects else []
         return rects
 
     def measure():
         candidates.clear()
-        sidebars = desktop.find("Sidebar")
+        sidebars = desktop.find("Sidebar", role="AXGroup")
         candidates["Sidebar"] = [attr(node, "AXRole") for node in sidebars]
         if len(sidebars) != 1:
             return None
@@ -73,12 +71,10 @@ def fixture(directory):
 
 def button(browser, title, until):
     def unique():
-        matches = browser.desktop.find(title)
         if sys.platform == "win32":
-            matches = [el for el in matches if el.element_info.control_type == "Button"]
+            matches = browser.desktop.find(title, control_type="Button")
         else:
-            from mac import attr
-            matches = [el for el in matches if attr(el, "AXRole") == "AXButton"]
+            matches = browser.desktop.find(title, role="AXButton")
         if len(matches) > 1:
             raise RuntimeError(f"Ambiguous native extension button {title}")
         return matches[0] if matches else None

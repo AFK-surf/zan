@@ -69,7 +69,7 @@ def verify_library_dir(dest, platform, *, trace=False):
         require(marked == (trace and name == expected[0]), "Wrong trace marker")
 
 
-def download(row, dest, platform=None, *, trace=False):
+def download(row, dest, platform=None, *, trace=False, log=None):
     t_total = time.monotonic()
     bash = "bash"
     if sys.platform == "win32":
@@ -96,7 +96,7 @@ def download(row, dest, platform=None, *, trace=False):
                     print(
                         f"artifact {row['id']} download attempt {attempt}/{max_attempts} failed "
                         f"(exit {exc.returncode}){detail}; retrying in {delay}s",
-                        file=sys.stderr,
+                        file=log if log is not None else sys.stderr,
                         flush=True,
                     )
                     time.sleep(delay)
@@ -104,13 +104,14 @@ def download(row, dest, platform=None, *, trace=False):
                     print(
                         f"artifact {row['id']} download attempt {attempt}/{max_attempts} failed "
                         f"(exit {exc.returncode}){detail}",
-                        file=sys.stderr,
+                        file=log if log is not None else sys.stderr,
                         flush=True,
                     )
                     raise
         t_api = time.monotonic()
+        verify_kwargs = {"stdout": log, "stderr": subprocess.STDOUT} if log is not None else {}
         subprocess.run([bash, ".github/scripts/verify-reuse-run-sha.sh", "--verify-zip-digest",
-                        row["name"], str(row["id"]), row["digest"], archive.as_posix()], check=True)
+                        row["name"], str(row["id"]), row["digest"], archive.as_posix()], check=True, **verify_kwargs)
         t_digest = time.monotonic()
         with zipfile.ZipFile(archive) as z:
             names = z.namelist()
@@ -129,6 +130,7 @@ def download(row, dest, platform=None, *, trace=False):
         f"[timing] download {row['name']} api={(t_api - t_total) * 1000:.0f}ms "
         f"digest={(t_digest - t_api) * 1000:.0f}ms zip={(t_zip - t_digest) * 1000:.0f}ms "
         f"total={(t_zip - t_total) * 1000:.0f}ms",
+        file=log if log is not None else sys.stdout,
         flush=True,
     )
 
@@ -189,15 +191,31 @@ def prefetch(platform, art_id, digest, trace_id="", trace_digest=""):
     wheel_dir = os.environ.get("PIP_WHEEL_DIR") or None
     cache_hit = os.environ.get("PIP_CACHE_HIT") == "true"
     build_wheelhouse = os.environ.get("GITHUB_REF") == "refs/heads/main" and not cache_hit and bool(wheel_dir)
-    script = str(Path(__file__).resolve())
+    run, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
 
-    def run_cmd(name, cmd, *, after_ok=None):
+    def run_cmd(name, cmd):
         start_ms = (time.monotonic() - t0) * 1000
         log_path = log_dir / f"{name}.log"
         with log_path.open("w", encoding="utf-8", errors="replace") as log:
             rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
-            if rc == 0 and after_ok is not None:
-                after_ok()
+        end_ms = (time.monotonic() - t0) * 1000
+        return name, rc, start_ms, end_ms, log_path, False
+
+    def run_download(name, target_row, dest, *, trace=False, after_ok=None):
+        start_ms = (time.monotonic() - t0) * 1000
+        log_path = log_dir / f"{name}.log"
+        rc = 0
+        with log_path.open("w", encoding="utf-8", errors="replace") as log:
+            try:
+                download(target_row, dest, platform, trace=trace, log=log)
+                if after_ok is not None:
+                    after_ok()
+            except subprocess.CalledProcessError as exc:
+                rc = exc.returncode or 1
+                log.write(f"{exc}\n")
+            except Exception as exc:
+                rc = 1
+                log.write(f"{exc}\n")
         end_ms = (time.monotonic() - t0) * 1000
         return name, rc, start_ms, end_ms, log_path, False
 
@@ -216,19 +234,36 @@ def prefetch(platform, art_id, digest, trace_id="", trace_digest=""):
             f"{trace_id} sha256:{trace_digest}\n", encoding="utf-8",
         )
 
-    tasks = [
-        lambda: run_cmd("artifact", [sys.executable, script, "download", platform, art_id, digest]),
-        run_pip_task,
-        lambda: run_cmd("sync", ["node", "engine/scripts/sync-engine.mjs", "--platform", platform, "--no-delta"]),
-    ]
-    if trace_id:
-        tasks.append(lambda: run_cmd(
-            "trace", [sys.executable, script, "trace", platform, trace_id, trace_digest],
-            after_ok=write_trace_receipt,
-        ))
+    def run_artifacts_task():
+        start_ms = (time.monotonic() - t0) * 1000
+        try:
+            artifacts = records(f"runs/{run}/artifacts", "artifacts")
+            row = artifact(artifacts, run, attempt, platform, False, (art_id, "sha256:" + digest))
+            trace_row = (
+                artifact(artifacts, run, attempt, platform, False, (trace_id, "sha256:" + trace_digest), trace=True)
+                if trace_id else None
+            )
+        except Exception as exc:
+            log_path = log_dir / "artifact.log"
+            log_path.write_text(f"{exc}\n", encoding="utf-8")
+            end_ms = (time.monotonic() - t0) * 1000
+            return [("artifact", 1, start_ms, end_ms, log_path, False)]
+        dl_tasks = [lambda: run_download("artifact", row, "ui/out")]
+        if trace_row is not None:
+            dl_tasks.append(lambda: run_download(
+                "trace", trace_row, "ui/out/trace", trace=True, after_ok=write_trace_receipt,
+            ))
+        with ThreadPoolExecutor(max_workers=len(dl_tasks)) as dl_pool:
+            return [future.result() for future in [dl_pool.submit(fn) for fn in dl_tasks]]
 
-    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-        results = [future.result() for future in [pool.submit(fn) for fn in tasks]]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        art_future = pool.submit(run_artifacts_task)
+        pip_future = pool.submit(run_pip_task)
+        sync_future = pool.submit(
+            run_cmd, "sync", ["node", "engine/scripts/sync-engine.mjs", "--platform", platform, "--no-delta"],
+        )
+        art_results = art_future.result()
+        results = [art_results[0], pip_future.result(), sync_future.result(), *art_results[1:]]
 
     total_ms = (time.monotonic() - t0) * 1000
     status = 0

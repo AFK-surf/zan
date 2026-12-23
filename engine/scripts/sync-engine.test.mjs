@@ -258,6 +258,10 @@ test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-25
         return;
       }
       if (parsed.pathname === `/dev/${engineKey}/zan-engine-${platform}.tar.gz`) {
+        if (mode === "corrupt-tar") {
+          res.end(Buffer.from("not-a-valid-gzip-stream"));
+          return;
+        }
         fs.createReadStream(r2Tar).pipe(res);
         return;
       }
@@ -314,7 +318,30 @@ test("sync-engine.mjs --dev supports local hosts fast path, R2 download + SHA-25
         ]),
       (err) => /SHA-256 mismatch/.test(err.stderr || err.message),
     );
+    assert.equal(fs.existsSync(path.join(engineDirBad, `dev-${engineKey}`, platform)), false);
     assertNoStageDirs(path.join(engineDirBad, `dev-${engineKey}`), "SHA mismatch");
+
+    // 3b. Corrupt gzip stream fails closed and leaves zero unpacked output or stage dirs
+    mode = "corrupt-tar";
+    const engineDirCorrupt = path.join(tmp, "engine-corrupt");
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, [
+          syncScript,
+          "--dev",
+          "--platform",
+          platform,
+          "--engine-dir",
+          engineDirCorrupt,
+          "--hosts-dir",
+          emptyHostsDir,
+          "--r2-base-url",
+          baseUrl,
+        ]),
+      (err) => /tar exited with code/.test(err.stderr || err.message),
+    );
+    assert.equal(fs.existsSync(path.join(engineDirCorrupt, `dev-${engineKey}`, platform)), false);
+    assertNoStageDirs(path.join(engineDirCorrupt, `dev-${engineKey}`), "corrupt tar.gz stream");
 
     // 4. 404 gives actionable error with engineKey and ensure-mac-host command
     mode = "404";

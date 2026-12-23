@@ -1,14 +1,40 @@
 """Locate an element in Zan's native AX tree and send input to its PID."""
 import ApplicationServices as AX
+try:
+    import CoreFoundation as _CF
+except ImportError:
+    _CF = None
 import Quartz as Q
 import time
 
 import frame_intervals
 
+_AX_VALUE_TYPE_ID = getattr(AX, "AXValueGetTypeID", lambda: None)()
+_AX_VALUE_ERROR_TYPE = getattr(AX, "kAXValueTypeAXError", getattr(AX, "kAXValueAXErrorType", 5))
+
+
+def _clean_ax_value(value):
+    if value is None:
+        return None
+    if _CF is not None and _AX_VALUE_TYPE_ID is not None:
+        try:
+            if _CF.CFGetTypeID(value) == _AX_VALUE_TYPE_ID and AX.AXValueGetType(value) == _AX_VALUE_ERROR_TYPE:
+                return None
+        except (TypeError, ValueError):
+            pass
+    return value
+
 
 def attr(node, name):
     error, value = AX.AXUIElementCopyAttributeValue(node, name, None)
     return value if error == 0 else None
+
+
+def attrs(node, names):
+    error, values = AX.AXUIElementCopyMultipleAttributeValues(node, names, 0, None)
+    if error != 0 or values is None or len(values) != len(names):
+        return (None,) * len(names)
+    return tuple(_clean_ax_value(value) for value in values)
 
 
 class DesktopInput:
@@ -21,7 +47,8 @@ class DesktopInput:
         AX.AXUIElementSetAttributeValue(self.app, "AXEnhancedUserInterface", True)
 
     def focus(self):
-        if attr(self.app, "AXFrontmost") and attr(self.app, "AXFocusedWindow"):
+        frontmost, focused = attrs(self.app, ("AXFrontmost", "AXFocusedWindow"))
+        if frontmost and focused:
             return True
         from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication
 
@@ -32,17 +59,18 @@ class DesktopInput:
         windows = attr(self.app, "AXWindows") or []
         if windows:
             AX.AXUIElementPerformAction(windows[0], "AXRaise")
-        return bool(attr(self.app, "AXFrontmost") and attr(self.app, "AXFocusedWindow"))
+        frontmost, focused = attrs(self.app, ("AXFrontmost", "AXFocusedWindow"))
+        return bool(frontmost and focused)
 
     def diagnostics(self):
-        focused = attr(self.app, "AXFocusedWindow")
-        frontmost = attr(self.app, "AXFrontmost")
-        roots = [focused] if focused else (attr(self.app, "AXWindows") or [])
+        focused, frontmost, windows = attrs(self.app, ("AXFocusedWindow", "AXFrontmost", "AXWindows"))
+        roots = [focused] if focused else (windows or [])
         sidebars = self.find("Sidebar", roots=roots, role="AXGroup")
         if not sidebars:
             sidebars = self.find("Sidebar", roots=roots)
-        sidebar_labels = [attr(node, "AXDescription") or attr(node, "AXTitle") or ""
-                          for node, role in self.nodes(sidebars) if role == "AXButton"]
+        sidebar_labels = [desc or title or ""
+                          for _node, role, (desc, title) in self.walk(sidebars, ("AXDescription", "AXTitle"))
+                          if role == "AXButton"]
         return dict(frontmost=bool(frontmost), focused_window=bool(focused),
                     focused_title=attr(focused, "AXTitle") if focused else None,
                     windows=self.window_titles(),
@@ -50,29 +78,31 @@ class DesktopInput:
                     sidebar_buttons=sidebar_labels)
 
     def sidebar_buttons(self, label):
-        window = attr(self.app, "AXFocusedWindow")
-        if not window or not attr(self.app, "AXFrontmost"):
+        window, frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
+        if not window or not frontmost:
             return []
         groups = self.find("Sidebar", roots=[window], role="AXGroup")
         if len(groups) > 1:
             raise RuntimeError("Ambiguous sidebar in focused window")
         buttons = self.find(label, roots=groups, role="AXButton")
-        return buttons if attr(self.app, "AXFocusedWindow") == window and attr(self.app, "AXFrontmost") else []
+        after_window, after_frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
+        return buttons if after_window == window and after_frontmost else []
 
     def focused_address(self):
-        window = attr(self.app, "AXFocusedWindow")
-        if not window or not attr(self.app, "AXFrontmost"):
+        window, frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
+        if not window or not frontmost:
             return None
         fields = self.find("Address Bar", roots=[window], role="AXTextField")
         if len(fields) > 1:
             raise RuntimeError("Ambiguous address field in focused window")
         if fields and attr(fields[0], "AXFocused"):
             value = self.field_value(fields[0])
-            if (attr(self.app, "AXFocusedWindow") == window and attr(self.app, "AXFrontmost")
-                    and attr(fields[0], "AXFocused")):
+            after_window, after_frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
+            if after_window == window and after_frontmost and attr(fields[0], "AXFocused"):
                 return window, value
 
-    def nodes(self, roots):
+    def walk(self, roots, extra=()):
+        names = ("AXRole", "AXChildren", *extra)
         stack = list(roots)
         visited = set()
         while stack:
@@ -80,45 +110,53 @@ class DesktopInput:
             if node in visited:
                 continue
             visited.add(node)
-            role = attr(node, "AXRole")
+            values = attrs(node, names)
+            role, children, rest = values[0], values[1], values[2:]
             if role in ("AXWebArea", "AXMenuBar"):
                 continue
             if role == "AXApplication":
                 # AXWindows can return the application itself. Walk only our root,
                 # never match its caption, and let visited break the self-cycle.
                 if node == self.app and node in roots:
-                    stack.extend(attr(node, "AXChildren") or [])
+                    stack.extend(children or [])
                 continue
+            yield node, role, rest
+            stack.extend(children or [])
+
+    def nodes(self, roots):
+        for node, role, _rest in self.walk(roots):
             yield node, role
-            stack.extend(attr(node, "AXChildren") or [])
 
     def find(self, label, *, roots=None, role=None):
         if roots is None:
             roots = attr(self.app, "AXWindows") or []
-        return [node for node, kind in self.nodes(roots)
-                if (role is None or kind == role)
-                and label in (attr(node, "AXTitle"), attr(node, "AXDescription"))]
+        return [node for node, kind, (title, desc) in self.walk(roots, ("AXTitle", "AXDescription"))
+                if (role is None or kind == role) and label in (title, desc)]
 
     def rename_profile_names(self):
         prefix = "Rename Profile "
         names = []
-        for node, kind in self.nodes(attr(self.app, "AXWindows") or []):
-            if kind != "AXButton" or attr(node, "AXHidden"):
+        for _node, kind, (hidden, title, desc) in self.walk(
+            attr(self.app, "AXWindows") or [], ("AXHidden", "AXTitle", "AXDescription")
+        ):
+            if kind != "AXButton" or hidden:
                 continue
-            for label in (attr(node, "AXTitle"), attr(node, "AXDescription")):
+            for label in (title, desc):
                 if isinstance(label, str) and label.startswith(prefix):
                     names.append(label[len(prefix):])
                     break
         return names
 
     def window_titles(self):
-        return [attr(node, "AXTitle") or ""
-                for node, role in self.nodes(attr(self.app, "AXWindows") or []) if role == "AXWindow"]
+        return [title or ""
+                for _node, role, (title,) in self.walk(attr(self.app, "AXWindows") or [], ("AXTitle",))
+                if role == "AXWindow"]
 
     def tab_buttons(self):
         # A window caption may repeat the active tab title. Only count sidebar buttons.
-        return [(attr(node, "AXDescription") or attr(node, "AXTitle") or "", node)
-                for node, role in self.nodes(self.find("Tabs")) if role == "AXButton"]
+        return [(desc or title or "", node)
+                for node, role, (desc, title) in self.walk(self.find("Tabs"), ("AXDescription", "AXTitle"))
+                if role == "AXButton"]
 
     @staticmethod
     def field_value(node):
@@ -131,8 +169,11 @@ class DesktopInput:
 
     @staticmethod
     def bounds(node):
-        point_ok, point = AX.AXValueGetValue(attr(node, "AXPosition"), AX.kAXValueCGPointType, None)
-        size_ok, size = AX.AXValueGetValue(attr(node, "AXSize"), AX.kAXValueCGSizeType, None)
+        pos, size_val = attrs(node, ("AXPosition", "AXSize"))
+        point_ok, point = (AX.AXValueGetValue(pos, AX.kAXValueCGPointType, None)
+                           if pos is not None else (False, None))
+        size_ok, size = (AX.AXValueGetValue(size_val, AX.kAXValueCGSizeType, None)
+                         if size_val is not None else (False, None))
         if not (point_ok and size_ok and size.width > 0 and size.height > 0):
             raise RuntimeError("Cannot locate the native control")
         return point.x, point.y, size.width, size.height
@@ -198,12 +239,13 @@ class DesktopInput:
     def native_address_visible(self):
         labels = {"AXToolbar": "Top Address Toolbar",
                   "AXTextField": "Address and search bar", "AXComboBox": "Address and search bar"}
-        for node, role in self.nodes(attr(self.app, "AXWindows") or []):
-            if role not in labels or labels[role] not in (attr(node, "AXTitle"), attr(node, "AXDescription")):
+        for _node, role, (title, desc, hidden, size) in self.walk(
+            attr(self.app, "AXWindows") or [], ("AXTitle", "AXDescription", "AXHidden", "AXSize")
+        ):
+            if role not in labels or labels[role] not in (title, desc):
                 continue
-            if attr(node, "AXHidden"):
+            if hidden:
                 continue
-            size = attr(node, "AXSize")
             if size is not None:
                 ok, bounds = AX.AXValueGetValue(size, AX.kAXValueTypeCGSize, None)
                 if ok and bounds.width > 0 and bounds.height > 0:
@@ -492,8 +534,8 @@ class DesktopInput:
         self.mouse(self.center(node), Q.kCGMouseButtonRight, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp)
 
     def settings_panel(self, roles):
-        window = attr(self.app, "AXFocusedWindow")
-        if not window or not attr(self.app, "AXFrontmost"):
+        window, frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
+        if not window or not frontmost:
             return
         panels = self.find("Settings", roots=[window], role="AXGroup")
         if len(panels) != 1:
@@ -505,13 +547,13 @@ class DesktopInput:
             return
         items = []
         focus = value = None
-        for node, kind in self.nodes([panel]):
-            if kind not in ("AXButton", "AXGroup", "AXTextField") or attr(node, "AXHidden"):
+        for node, kind, (hidden, desc, title) in self.walk([panel], ("AXHidden", "AXDescription", "AXTitle")):
+            if kind not in ("AXButton", "AXGroup", "AXTextField") or hidden:
                 continue
             role = "Edit" if kind == "AXTextField" else kind[2:]
-            label = attr(node, "AXDescription")
+            label = desc
             if roles.get(label) != role:
-                label = attr(node, "AXTitle")
+                label = title
             if roles.get(label) != role:
                 continue
             try:
@@ -529,7 +571,8 @@ class DesktopInput:
                     value = ""
                 elif error:
                     return
-        if attr(self.app, "AXFocusedWindow") == window and attr(self.app, "AXFrontmost"):
+        after_window, after_frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
+        if after_window == window and after_frontmost:
             return window, items, focus, value
 
     def pointer_click(self, node):

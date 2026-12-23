@@ -11,7 +11,7 @@ BROWSING = "Browsing Data & Privacy"
 GROUPS = {GENERAL, SHORTCUTS, ABOUT}
 ROLES = {**dict.fromkeys(GROUPS | {BROWSING, "Commands and workspace", "Sidebar & Toolbar"}, "Group"), FILTER: "Edit",
          **dict.fromkeys(("Shortcuts", "About", "General", "Clear", "Open History", "What's New"), "Button")}
-SETTLE_STEP = 0.3
+SETTLE_STEP = 0.1
 SETTLE_TIMEOUT = 3.0
 
 
