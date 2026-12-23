@@ -290,3 +290,160 @@ test "space rail: six to eleven Spaces are dots down the rail's five-icon height
     }
   })
 }
+
+test "space bar: a Space's icon asks for its menu, by a secondary press on it or the keys on it, as an icon and as a dot; it picks no Space, and nothing is asked where no menu is hung" {
+  test_state::isolated(fn() {
+    // (three Spaces between the foot's buttons: full icons; nine: dots)
+    for n in [3, 9] {
+      for hung in [true, false] {
+        let model = spi_bar_model(n)
+        let asked : Array[String] = []
+        let picked : Array[String] = []
+        let tips = space_tips_new()
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            let _ = root.box(fn(sb : view::View) -> Unit {
+              let _ = sb.fill().padding(view::Live::Is((SP_8, SP_0, SP_2, SP_6)))
+              build_space_carousel_bar(
+                sb,
+                model,
+                fn(i) { if i is ShellIntent::SelectSpace(id) { picked.push(id) } },
+                leading_slot=Some(fn(bar : view::View) -> Unit { spi_bar_button(bar, "Library") }),
+                trailing_slot=Some(fn(right : view::View) -> Unit { spi_bar_button(right, "Create New") }),
+                space_tips=Some(tips),
+                on_icon_menu=if hung {
+                  Some(fn(id : String, icon : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+                    let (ix, iy, iw, ih) = icon.placed_window_now()
+                    let inside = m.wx >= ix && m.wx <= ix + iw && m.wy >= iy && m.wy <= iy + ih
+                    asked.push("\{id} \{if by_keys { "keys" } else { "pointer" }} \{if inside { "on its icon" } else { "off its icon" }} at \{m.wx},\{m.wy}")
+                  })
+                } else {
+                  None
+                },
+              )
+            })
+          },
+          w=240.0,
+          h=80.0,
+          theme=lg::ui_theme,
+        )
+        t.run_for(300.0)
+        let tag = "\{n} Spaces\{if hung { "" } else { ", no menu hung" }}"
+        debug_assert(space_icons_compact(n, 154.0) == (n == 9), "\{tag}: \{if n == 9 { "dots" } else { "icons" }}")
+        // A secondary press on a Space that is not the active one, then on the active one: each asks for its own.
+        let want : Array[String] = []
+        for k in [1, 0] {
+          let (x, y, w, h) = t.get(view::Role::Button, label="Space Space \{k}").rect
+          let (px, py) = (x + w / 2.0, y + h / 2.0)
+          t.right_click(px, py)
+          t.run_for(100.0)
+          if hung { want.push("s\{k} pointer on its icon at \{px},\{py}") }
+        }
+        debug_assert(asked == want, "\{tag}: a secondary press asks for that Space's menu where it was made: " + asked.join(" | "))
+        // The keys on an icon: Shift+F10 and the Menu key ask for its menu at its middle.
+        asked.clear()
+        want.clear()
+        t.act(view::Role::Button, view::Action::Focus, label="Space Space 2")
+        t.run_for(100.0)
+        let (x, y, w, h) = t.get(view::Role::Button, label="Space Space 2").rect
+        t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+        t.run_for(100.0)
+        t.key(ui::key_code_context_menu)
+        t.run_for(100.0)
+        if hung {
+          want.push("s2 keys on its icon at \{x + w / 2.0},\{y + h / 2.0}")
+          want.push("s2 keys on its icon at \{x + w / 2.0},\{y + h / 2.0}")
+        }
+        debug_assert(asked == want, "\{tag}: the keys ask for the focused Space's menu at its icon: " + asked.join(" | "))
+        // The keys moving to an icon show its tip, and Escape closes it: the icon's own keys, which the menu's stand
+        // beside (hung on the slot the icon lies in). Asked for while its tip shows, the menu takes the tip's place.
+        let tip_now = fn() -> String { match tips.shown.get() { Some(k) => k, None => "-" } }
+        let keys_on = fn() -> String {
+          match t.focused() {
+            Some(f) => if f.label.starts_with("Space Space ") { "s" + f.label.slice(12, f.label.length()) } else { "-" }
+            None => "-"
+          }
+        }
+        t.key(ui::key_tab)
+        t.run_for(1500.0)
+        let first = keys_on()
+        debug_assert(first != "-" && tip_now() == first, "\{tag}: the keys moving to an icon show its tip (on \{first}, tip \{tip_now()})")
+        t.key(ui::key_escape)
+        t.run_for(300.0)
+        debug_assert(keys_on() == first && tip_now() == "-", "\{tag}: Escape closes the tip the keys opened, the keys staying on its icon (on \{keys_on()}, tip \{tip_now()})")
+        t.key(ui::key_tab)
+        t.run_for(1500.0)
+        let second = keys_on()
+        debug_assert(second != "-" && second != first && tip_now() == second, "\{tag}: the next icon's tip (on \{second}, tip \{tip_now()})")
+        asked.clear()
+        t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+        t.run_for(300.0)
+        if hung {
+          debug_assert(
+            asked.length() == 1 && asked[0].starts_with("\{second} keys on its icon") && tip_now() == "-",
+            "\{tag}: asked for while its tip shows, the menu takes the tip's place (tip \{tip_now()}): " + asked.join(" | "),
+          )
+        } else {
+          debug_assert(asked.length() == 0 && tip_now() == second, "\{tag}: nothing to ask, the tip stays (tip \{tip_now()}): " + asked.join(" | "))
+        }
+        // (none of it is a press: no Space was picked)
+        debug_assert(picked.length() == 0, "\{tag}: asking for a menu picks no Space: " + picked.join(","))
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "space bar: while a menu is up no Space's tip opens beside it and the one that shows closes; a tip opens again as the pointer comes back" {
+  test_state::isolated(fn() {
+    let model = spi_bar_model(3)
+    let tips = space_tips_new()
+    let menu_up = signals::signal(false)
+    tips.held = fn() { menu_up.get() }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.box(fn(sb : view::View) -> Unit {
+          let _ = sb.fill().padding(view::Live::Is((SP_8, SP_0, SP_2, SP_6)))
+          build_space_carousel_bar(
+            sb,
+            model,
+            fn(_i) { () },
+            leading_slot=Some(fn(bar : view::View) -> Unit { spi_bar_button(bar, "Library") }),
+            trailing_slot=Some(fn(right : view::View) -> Unit { spi_bar_button(right, "Create New") }),
+            space_tips=Some(tips),
+          )
+        })
+      },
+      w=240.0,
+      h=80.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(300.0)
+    let tip_now = fn() -> String { match tips.shown.get() { Some(k) => k, None => "-" } }
+    let over = fn(k : Int) -> Unit {
+      let (x, y, w, h) = t.get(view::Role::Button, label="Space Space \{k}").rect
+      t.move_to(x + w / 2.0, y + h / 2.0)
+    }
+    over(1)
+    t.run_for(900.0)
+    debug_assert(tip_now() == "s1", "the pointer at rest on an icon shows its tip (tip \{tip_now()})")
+    menu_up.set(true)
+    t.run_for(100.0)
+    debug_assert(tip_now() == "-", "a menu comes up: the tip that shows closes (tip \{tip_now()})")
+    over(0)
+    t.run_for(900.0)
+    debug_assert(tip_now() == "-", "a menu is up: the pointer at rest on another icon opens no tip (tip \{tip_now()})")
+    t.key(ui::key_tab)
+    t.run_for(900.0)
+    debug_assert(t.focused() is Some(f) && f.label.starts_with("Space Space ") && tip_now() == "-", "a menu is up: the keys on an icon open no tip (tip \{tip_now()})")
+    menu_up.set(false)
+    t.run_for(900.0)
+    debug_assert(tip_now() == "-", "the menu gone: none opens of itself (tip \{tip_now()})")
+    t.move_to(120.0, 6.0)
+    t.run_for(100.0)
+    over(2)
+    t.run_for(900.0)
+    debug_assert(tip_now() == "s2", "the pointer come back to an icon: its tip (tip \{tip_now()})")
+    t.dispose()
+  })
+}

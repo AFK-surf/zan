@@ -793,6 +793,62 @@ def layout_cases(exe, lib):
             print(f"Layout case {name} took {time.monotonic() - began:.1f}s", flush=True)
 
 
+def case_space_icon_menu(browser, name, space_id, shown):
+    # A Space's icon in the sidebar's foot, the window on another Space (`shown`): a secondary press on it opens
+    # that Space's menu (no Rename… or Change Icon…, the rows of the window's own Space alone) and picks no Space.
+    # Its Delete Space asks about that Space in the window's dialog from where the window is, and the dialog's
+    # Cancel keeps the Space. Each step counts after the one before it alone: the menu after this step's own
+    # secondary press, the dialog after one press on that menu's row (Delete Space there, no Rename… or
+    # Change Icon…), the window on `shown` each time.
+    here = "Hide Pinned Tabs of " + shown
+    browser.desktop.click(browser.control("Space " + shown, sidebar=True))
+    browser.control(here)
+    confirm, cancel = "Confirm Delete Space " + name, "Cancel Delete Space"
+    menu = {"Delete Space": 1, "Change Icon…": 0, "Rename…": 0, here: 1}
+    find = browser.desktop.find
+    last = {"menus": 0, "pressed": False}
+    asked_at = 0.0
+
+    def seen(labels):
+        return {label: len(find(label)) for label in labels}
+
+    def asked():
+        nonlocal asked_at
+        last["dialog"] = seen((confirm, cancel, here))
+        if last["pressed"]:
+            return last["dialog"] == {confirm: 1, cancel: 1, here: 1}
+        if last["dialog"][confirm]:
+            raise AssertionError("The Delete Space dialog came with no press on the menu's row")
+        rows = seen(menu)
+        if rows["Delete Space"]:
+            # (only that Space's menu, asked for here, is pressed, and once, on its row found anew: the window's
+            # own menu, one still closing beside it, or one up before the icon was asked is waited out)
+            last["rows"] = rows
+            row = find("Delete Space")
+            if last["menus"] and rows == menu and len(row) == 1:
+                browser.desktop.click(row[0])
+                last["pressed"] = True
+        elif time.monotonic() - asked_at >= .4 and len(icon := browser.desktop.sidebar_buttons("Space " + name)) == 1:
+            browser.desktop.context_menu(icon[0])
+            last["menus"] += 1
+            asked_at = time.monotonic()
+        return False
+
+    def kept():
+        last["after"] = seen((confirm, cancel, here))
+        return last["after"] == {confirm: 0, cancel: 0, here: 1} and space_id in stored_spaces(browser)
+
+    try:
+        until("Delete Space dialog for " + name + " from its icon", asked, browser.proc)
+        if space_id not in stored_spaces(browser):
+            raise AssertionError("The icon's menu deleted its Space without the dialog")
+        browser.desktop.click(browser.control(cancel))
+        until("space kept by its dialog's Cancel, the window where it was", kept, browser.proc)
+    finally:
+        print("Space icon menu", name, last, flush=True)
+    browser.check("space menu from its icon")
+
+
 def case_delete_space_menu(browser, name, space_id):
     # The Space's own menu, on the empty end of its tab list: Delete Space there asks again in the window's
     # dialog, drawn by the overlay the host opens for it, and only that dialog's Delete removes the Space.
@@ -967,6 +1023,7 @@ def check_sidebar_actions(exe, lib):
         with launch(exe, profile, lib, extension) as browser:
             # Deleting a space closes Settings to inspect the sole sidebar.
             case_delete_space(browser, spaces)
+            case_space_icon_menu(browser, "EveningSpace", spaces["EveningSpace"], "MorningSpace")
             case_delete_space_menu(browser, "EveningSpace", spaces["EveningSpace"])
             browser.settings()
             case_delete_folder(browser, retained)

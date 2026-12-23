@@ -1864,7 +1864,7 @@ fn build_sidebar_context_menu(
       })
     })
 
-    // 5a. The Space's menu, from the list's empty end (space_menu.pion).
+    // 5a. The Space's menu, from the list's empty end, the header's `...` or a Space's icon in the foot (space_menu.pion).
     build_space_menu_rows(body, root, store, kind_by, target_by, fn() { menu_opener.v is Some((_, true)) }, fn() {
       // (opened by the pointer: the Library takes the keys itself, its search no ring, Escape gives them back to no button)
       library_opener.v = None
@@ -2362,6 +2362,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.library_open.get() || store.context_menu_kind.get() != "" || store.boost_open.get() || store.extensions_menu_open.get() ||
       store.space_edit.place.get() == "sidebar"
     }),
+    menu_open: Some(fn() { store.context_menu_kind.get() != "" }),
     tab_selection: Some(store.tab_selection),
     row_session: Some(fn(key) {
       if zan_parse_int_opt(key) is Some(n) && n < -1 && store.row_sessions.get(-1 - n) is Some(sig) {
@@ -2489,7 +2490,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
     }),
     on_space_menu: Some(fn(button : view::View, by_keys : Bool) -> Unit {
-      if store.context_menu_kind.untracked() == "space" {
+      // (its own menu open, pressed again: closed. Another Space's, opened from that one's icon in the foot, gives
+      // way to it)
+      if store.context_menu_kind.untracked() == "space" &&
+          store.context_menu_target_id.untracked() == zan_effective_space_id(store.snapshot.untracked()) {
         store.close_context_menu()
         return
       }
@@ -2499,7 +2503,24 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         store.begin_popup("space", store.context_menu_target_id.untracked(), button, root, x + w / 2.0, y + h + 4.0, by_keys)
       }
     }),
-    space_menu_open: Some(fn() { store.context_menu_kind.get() == "space" }),
+    // (the header is lit for the menu of the Space it names: one opened for another Space, from its icon in the foot,
+    // leaves it as it is)
+    space_menu_open: Some(fn() {
+      store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == (model.active_space_id)()
+    }),
+    // A Space's icon in the foot asked for its menu: that Space's, hung where it was asked (the keys asking again
+    // for the one that is open close it: zan_menu_toggles). Escape gives the keys back to the icon.
+    on_space_icon_menu: Some(fn(sid : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+      if zan_menu_toggles(store, "space", sid, by_keys) {
+        store.close_context_menu()
+        return
+      }
+      if zan_open_space_menu(store, m.wx, m.wy, sid~) {
+        menu_opener.v = Some((button.id(), by_keys))
+        store.begin_popup("space", sid, button, root, m.wx, m.wy, by_keys,
+          back=Some(fn() { button.alive() && button.ask_focus(visible=by_keys) }))
+      }
+    }),
     space_header_rename: Some(shell_ui::ShellSpaceHeaderRename::{
       on: fn() { store.space_edit.place.get() == "sidebar" && store.space_edit.mode.get() == SPACE_EDIT_ROW },
       body: fn(edit_row : view::View) -> Unit {

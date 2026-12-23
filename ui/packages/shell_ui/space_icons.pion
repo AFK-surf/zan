@@ -241,6 +241,8 @@ struct SpaceTips {
   anchors : signals::Ref[Array[(String, view::View)]]
   on_open : signals::Ref[() -> Unit]
   mut enabled : () -> Bool
+  ///| While it holds no tip opens, and one that shows closes (a menu is up: no tip beside it).
+  mut held : () -> Bool
 }
 
 fn space_tips_new() -> SpaceTips {
@@ -260,6 +262,7 @@ fn space_tips_new() -> SpaceTips {
     anchors: signals::ref_new([]),
     on_open,
     enabled: fn() { true },
+    held: fn() { false },
   }
 }
 
@@ -410,7 +413,9 @@ fn SpaceTips::add(self : SpaceTips, node : view::View, id : String) -> Unit {
   }
   kept.push((id, node))
   self.anchors.v = kept
-  self.group.trigger(node, id)
+  // (held, no trigger opens its tip; the one that shows is closed for them all at once, SpaceTips::layer: an icon
+  // each reading what holds them would be one reader a Space of a signal the whole sidebar reads)
+  self.group.trigger(node, id, disabled=fn() { signals::untracked(fn() { (self.held)() }) })
   // (Escape closes a tip the keyboard opened)
   node.on_focused_key(fn(k) {
     if k.mods != 0 || k.code != ui::key_escape || self.shown.get() != Some(id) { return false }
@@ -430,6 +435,8 @@ fn SpaceTips::layer(
 ) -> Unit {
   let _ = parent.box(fn(layer : view::View) -> Unit {
     let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false))
+    // (held: the tip that shows closes, whichever icon's it is)
+    layer.reacts(fn() { (self.held)() }, at_start=false, fn(held) { if held { self.group.dismiss() } })
     let ext_on = fn() -> Bool {
       match external_tip {
         Some(ext) => (ext.enabled)()
@@ -596,6 +603,8 @@ struct SpaceHover {
 ///| when scrolling) where each slot independently animates its cell width (`4.5pt <-> 16pt`), icon/dot opacity
 ///| crossfade, and icon scale (`0.7->1` / `1->0.8`) over a 190ms ease-out curve. Clicking a Space snaps the old active
 ///| icon directly to a 2x dot that shrinks back to 1x over 110ms while its width narrows over 150ms.
+///| `on_menu`: a Space's icon asked for its menu (ShellHostHooks::on_space_icon_menu); without it a secondary press
+///| on an icon does nothing.
 fn space_icons(
   parent : view::View,
   model : ShellModel,
@@ -609,6 +618,7 @@ fn space_icons(
   cross~ : Double,
   vertical~ : Bool = false,
   swipe~ : Option[ShellSpaceSwipe] = None,
+  on_menu~ : Option[(String, view::View, view::Menu, Bool) -> Unit] = None,
 ) -> Unit {
   let slots_now = fn() -> Array[SpaceIconSlot] {
     // (a private window has no Spaces to move between: Arc's Incognito foot)
@@ -652,7 +662,7 @@ fn space_icons(
       fn(slot : view::View, slot_sig : signals::Signal[SpaceIconSlot]) -> Unit {
         let id = slot_sig.untracked().item.id
         let is_active = fn() { active_key.has(id) }
-        let _ = headless::button(
+        let icon = headless::button(
           slot,
           fn() { "Space " + slot_sig.get().item.name },
           fn(_e) -> Unit { emit(ShellIntent::SelectSpace(slot_sig.untracked().item.id)) },
@@ -978,6 +988,14 @@ fn space_icons(
             })
           },
         )
+        // (its menu, asked of the slot the icon lies in: the icon's own keys are its tip's, SpaceTips::add. The tip
+        // gives way to the menu)
+        if on_menu is Some(open) {
+          shell_context_trigger(slot, icon, fn(control, m, by_keys) {
+            if tips is Some(tt) { tt.group.dismiss() }
+            open(id, control, m, by_keys)
+          })
+        }
       },
       at_once=true,
     )
@@ -1071,6 +1089,7 @@ fn space_bar(
   tips~ : SpaceTips,
   strip_w~ : () -> Double,
   swipe~ : Option[ShellSpaceSwipe] = None,
+  on_icon_menu~ : Option[(String, view::View, view::Menu, Bool) -> Unit] = None,
 ) -> Unit {
   let count = fn() -> Int { if shell_private_on() { 0 } else { model.spaces().length() } }
   let room = fn() -> Double { dmath::max(SP_32, strip_w() - 2.0 * SHELL_FOCUS_RING_REACH) }
@@ -1104,7 +1123,7 @@ fn space_bar(
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .lies_along(view::Live::Is(view::Lies::Middle))
-        space_icons(body, model, emit, tips=tips, pitch~, compact~, scrolls~, span=room, hover~, cross=SP_32, swipe~)
+        space_icons(body, model, emit, tips=tips, pitch~, compact~, scrolls~, span=room, hover~, cross=SP_32, swipe~, on_menu=on_icon_menu)
       },
       slop=ui::touch_slop(),
       fill=false,

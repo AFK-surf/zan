@@ -2276,6 +2276,10 @@ pub struct SidebarStore {
   pub pending_invokes : Map[Int64, (String, String, Int, Int)]
   pub pending_select_fav_fid : signals::Ref[String]
   pub pending_select_favs : Map[Int64, String]
+  ///| What a row of another Space's menu does once the window shows that Space (space_menu.pion): told while the call
+  ///| that takes the window there is being made, and kept for that call alone (`track_invoke`) until its answer.
+  space_go_calling : signals::Ref[Option[(String, SpaceMenuAct)]]
+  space_go_then : signals::Ref[Option[(Int64, String, SpaceMenuAct)]]
   ///| The host's last snapshot while a tab dropped in the sidebar is drawn ahead of it (`draw_ahead`): put back if the
   ///| host refuses the change, dropped once the host tells a snapshot of its own.
   split_ahead_of : signals::Ref[Option[SidebarSnapshot]]
@@ -2661,6 +2665,8 @@ pub fn SidebarStore::new(
     pending_invokes: Map::new(),
     pending_select_fav_fid: signals::ref_new(""),
     pending_select_favs: Map::new(),
+    space_go_calling: signals::ref_new(None),
+    space_go_then: signals::ref_new(None),
     split_ahead_of: signals::ref_new(None),
     split_ahead_on: signals::ref_new(false),
     split_ahead_req: signals::ref_new(-1L),
@@ -2911,6 +2917,15 @@ pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : 
     self.pending_select_favs[req_id] = self.pending_select_fav_fid.v
     self.pending_select_fav_fid.v = ""
   }
+  // (the window asked to show a Space: what was to follow an earlier ask follows nothing now, and what follows
+  // this one is this call's own, taken here: another made while this one is on its way finds none)
+  if method == "showProfileInWindow" {
+    self.space_go_then.v = match self.space_go_calling.v {
+      Some((sid, what)) => Some((req_id, sid, what))
+      None => None
+    }
+    self.space_go_calling.v = None
+  }
 }
 
 fn format_invoke_error(method : String, raw_payload : String, window_command~ : String = "") -> String {
@@ -3099,6 +3114,8 @@ pub fn SidebarStore::handle_invoke_reply(
   }
   if method == "showProfileInWindow" {
     if origin_overlay_seq != self.last_overlay_seq.v {
+      // (an overlay came up since it was asked: what was to follow it there is let go with it)
+      zan_space_go_answered(self, req_id, false)
       return
     }
     if ok {
@@ -3112,6 +3129,8 @@ pub fn SidebarStore::handle_invoke_reply(
     } else if origin_profile == "" || origin_profile == self.active_profile_id.get() {
       self.status_notice.set(format_invoke_error(method, payload_json))
     }
+    // (what a row of another Space's menu was to do there, asked with this call: space_menu.pion)
+    zan_space_go_answered(self, req_id, ok && payload_json != "false")
     return
   }
   if method == "restartToUpdate" {
@@ -4189,8 +4208,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       // open through every snapshot of the same Profile and Space: focus, a title, a favicon, a download's progress; a
       // Profile, Space or tab switch closed them above)
       ctx_kind == "create" || ctx_kind == "spaces" || ctx_kind == "app" ||
-      // (the Space's menu is for the Space the window shows)
-      ctx_kind == "space" && ctx_id == zan_effective_space_id(snap)
+      // (the Space's menu is for the Space the window shows, or for another of its Spaces, whose icon in the foot
+      // asked: while that one is kept)
+      ctx_kind == "space" && (ctx_id == zan_effective_space_id(snap) || has_str_id(cur_spaces, ctx_id))
     }
     if !still_exists {
       if self.popup.opening.v is Some(req) && req.submitted && req.profile == snap.active_profile_id {
