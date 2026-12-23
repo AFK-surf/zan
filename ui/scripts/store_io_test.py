@@ -807,6 +807,21 @@ struct ZanSharedStore {
                                  base::DictValue patch);
   IoWriteResult DeleteSpaceOnIo(base::FilePath root, string space_id);
   IoWriteResult RestoreSpaceOnIo(base::FilePath root, base::DictValue snapshot);
+  IoWriteResult DeleteFolderOnIo(base::FilePath root,
+                                 string profile_id,
+                                 string folder_id,
+                                 bool only_if_empty);
+  IoWriteResult RestoreFolderOnIo(base::FilePath root,
+                                  string profile_id,
+                                  base::DictValue snapshot);
+  bool CommitProfileOnIo(const base::FilePath& root,
+                         const string& profile_id,
+                         base::DictValue candidate,
+                         string* error);
+  void OnFolderWriteDone(string profile_id,
+                         uintptr_t origin_id,
+                         WriteCallback callback,
+                         IoWriteResult result);
   IoWriteResult DeleteProfileOnIo(base::FilePath root,
                                   string profile_id,
                                   string fallback_profile_id);
@@ -1249,6 +1264,267 @@ int main() {
            "the Space is back at its place");
     Expect(!std::filesystem::exists(dir / "profiles" / "Default.json"),
            "no Profile file is made for a Profile that had nothing taken");
+  }
+
+  // DeleteFolderOnIo removes a folder with its nested subfolders as they are
+  // on disk and leaves the tab records filed in them in no folder;
+  // RestoreFolderOnIo puts back exactly what that delete took, each where it
+  // was. The replies version the change, tell every window and hand the
+  // snapshot to the caller alone.
+  {
+    auto dir = base_tmp / "delete_folder_restore";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    D init_global{{"spaces", L{D{{"id", "sp-a"}, {"profileId", "Default"}},
+                               D{{"id", "sp-b"}, {"profileId", "Other"}}}}};
+    base::ImportantFileWriter::WriteFileAtomically(
+        base::FilePath(dir / "global.json"), *base::WriteJson(init_global));
+    D init_prof{
+        {"favorites", L{D{{"id", "fav-1"}, {"url", "https://fav.test/"}}}},
+        {"folders",
+         L{D{{"id", "f-first"}, {"spaceId", "sp-a"}},
+           D{{"id", "f-top"}, {"name", "Reading"}, {"spaceId", "sp-a"}, {"collapsed", true},
+             {"items", L{D{{"id", "l1"}, {"title", "One"}, {"url", "https://one.test/"}}}}},
+           D{{"id", "f-mid"}, {"spaceId", "sp-a"}},
+           D{{"id", "f-sub"}, {"spaceId", "sp-a"}, {"parentId", "f-top"}},
+           D{{"id", "f-subsub"}, {"spaceId", "sp-a"}, {"parentId", "f-sub"},
+             {"items", L{D{{"id", "l2"}, {"url", "https://two.test/"}}}}},
+           D{{"id", "f-last"}, {"spaceId", "sp-a"}, {"parentId", "f-first"}}}},
+        {"tabMetaByUrl", D{{"https://in-top.test/", D{{"folderId", "f-top"}, {"spaceId", "sp-a"}}},
+                           {"https://in-sub.test/", D{{"folderId", "f-subsub"}}},
+                           {"https://in-mid.test/", D{{"folderId", "f-mid"}}},
+                           {"https://loose.test/", D{{"spaceId", "sp-a"}}}}},
+        {"pinnedTabs", L{D{{"id", "pin-1"}, {"url", "https://pin.test/"}, {"folderId", "f-top"}}}},
+    };
+    base::ImportantFileWriter::WriteFileAtomically(
+        base::FilePath(dir / "profiles" / "Default.json"), *base::WriteJson(init_prof));
+    auto folder_ids = [](const D& prof) {
+      string out;
+      if (const L* folders = prof.FindList("folders")) {
+        for (const auto& item : *folders) {
+          out += (out.empty() ? "" : ",") + *item.GetIfDict()->FindString("id");
+        }
+      }
+      return out;
+    };
+    // (the Profile as a store that has read nothing yet finds it on disk)
+    auto on_disk = [&] {
+      Store fresh;
+      fresh.EnsureProfileLoadedOnIo(root, "Default");
+      return fresh.io_profiles_["Default"].Clone();
+    };
+    auto filed_in = [](const D& prof, const string& url) {
+      const D* meta = prof.FindDict("tabMetaByUrl");
+      const D* record = meta ? meta->FindDict(url) : nullptr;
+      const string* folder = record ? record->FindString("folderId") : nullptr;
+      return folder ? *folder : string("(none)");
+    };
+
+    Store store;
+    auto missing = store.DeleteFolderOnIo(root, "Default", "f-nope", false);
+    Expect(!missing.ok && missing.error == "folder_not_found" &&
+               store.DeleteFolderOnIo(root, "Default", "", false).error == "missing_id",
+           "DeleteFolderOnIo refuses a folder that is not saved");
+    // Asked to delete it only while it holds nothing saved (a caller that saw
+    // it empty and deletes unasked): one holding a saved link, or only a
+    // subfolder, stays, and nothing is written.
+    auto holds_link = store.DeleteFolderOnIo(root, "Default", "f-subsub", true);
+    auto holds_sub = store.DeleteFolderOnIo(root, "Default", "f-first", true);
+    Expect(!holds_link.ok && holds_link.error == "folder_not_empty" && !holds_sub.ok &&
+               holds_sub.error == "folder_not_empty" && holds_sub.deleted_snapshot.empty() &&
+               folder_ids(store.io_profiles_["Default"]) == "f-first,f-top,f-mid,f-sub,f-subsub,f-last" &&
+               folder_ids(on_disk()) == "f-first,f-top,f-mid,f-sub,f-subsub,f-last",
+           "DeleteFolderOnIo asked for an empty folder only leaves one that holds a saved link or a subfolder");
+    auto removed = store.DeleteFolderOnIo(root, "Default", "f-top", false);
+    Expect(removed.ok && folder_ids(on_disk()) == "f-first,f-mid,f-last",
+           "DeleteFolderOnIo removes the folder and its nested subfolders on disk");
+    const D after = on_disk();
+    Expect(filed_in(after, "https://in-top.test/").empty() &&
+               filed_in(after, "https://in-sub.test/").empty() &&
+               filed_in(after, "https://in-mid.test/") == "f-mid" &&
+               filed_in(after, "https://loose.test/") == "(none)" &&
+               *after.FindDict("tabMetaByUrl")->FindDict("https://in-top.test/")->FindString("spaceId") == "sp-a",
+           "DeleteFolderOnIo leaves the tab records filed in them in no folder, and no other");
+    Expect(after.FindList("favorites")->size() == 1 &&
+               *after.FindList("pinnedTabs")->front().GetIfDict()->FindString("folderId") == "f-top",
+           "DeleteFolderOnIo leaves favorites and pins as they are");
+    Expect(folder_ids(removed.effective_patch) == "f-first,f-mid,f-last" &&
+               removed.effective_patch.FindDict("tabMetaByUrl")->size() == 4,
+           "DeleteFolderOnIo tells the folders and tab records it left");
+    const L* gone = removed.deleted_snapshot.FindList("folders");
+    const D* was_filed = removed.deleted_snapshot.FindDict("tabMetaFolders");
+    Expect(*removed.deleted_snapshot.FindString("folderId") == "f-top" && gone && gone->size() == 3 &&
+               (*gone)[0].GetIfDict()->FindInt("index") == 1 &&
+               (*gone)[1].GetIfDict()->FindInt("index") == 3 &&
+               (*gone)[2].GetIfDict()->FindInt("index") == 4 &&
+               *(*gone)[2].GetIfDict()->FindDict("folder")->FindString("id") == "f-subsub" &&
+               was_filed && was_filed->size() == 2 &&
+               *was_filed->FindString("https://in-sub.test/") == "f-subsub",
+           "DeleteFolderOnIo returns what it removed, each with its place");
+
+    // The reply: one more version, every window told what is left, and the
+    // caller alone handed the snapshot its undo needs.
+    Store::WriteCallback deleted_cb;
+    auto deleted_reply = deleted_cb.rec;
+    D snapshot = removed.deleted_snapshot.Clone();
+    store.OnFolderWriteDone("Default", 7, std::move(deleted_cb), std::move(removed));
+    Expect(deleted_reply->called && deleted_reply->ok && deleted_reply->version == 1 &&
+               store.version_ == 1 && deleted_reply->applied.FindDict("deletedSnapshot") &&
+               folder_ids(deleted_reply->applied) == "f-first,f-mid,f-last",
+           "the folder write's reply hands the caller what was left and the snapshot");
+    Expect(store.change_callbacks_.events.size() == 1 &&
+               store.change_callbacks_.events[0].first == 7 &&
+               *store.change_callbacks_.events[0].second.FindString("scope") == "profile" &&
+               *store.change_callbacks_.events[0].second.FindString("profileId") == "Default" &&
+               folder_ids(*store.change_callbacks_.events[0].second.FindDict("data")) == "f-first,f-mid,f-last" &&
+               !store.change_callbacks_.events[0].second.FindDict("data")->contains("deletedSnapshot"),
+           "the folder write's change event tells the windows, without the snapshot");
+    Store::WriteCallback failed_cb;
+    auto failed_reply = failed_cb.rec;
+    store.OnFolderWriteDone("Default", 7, std::move(failed_cb), std::move(missing));
+    Expect(failed_reply->called && !failed_reply->ok && failed_reply->error == "folder_not_found" &&
+               store.version_ == 1 && store.change_callbacks_.events.size() == 1,
+           "a refused folder write versions and tells nothing");
+
+    // What changed since the delete stays as it is: a tab record filed in
+    // another folder is not taken back.
+    Expect(store.WriteProfileOnIo(root, "Default",
+                                  D{{"__ops", D{{"tabMetaByUrl", D{{"upsert",
+                                      D{{"https://in-sub.test/", D{{"folderId", "f-mid"}}}}}}}}}}).ok,
+           "a tab record is filed elsewhere meanwhile");
+    Expect(store.RestoreFolderOnIo(root, "Default", D{}).error == "invalid_snapshot" &&
+               store.RestoreFolderOnIo(root, "Default", D{{"folderId", "f-top"}, {"folders", L{}}}).error ==
+                   "invalid_snapshot",
+           "RestoreFolderOnIo refuses a snapshot without its folder");
+    auto restored = store.RestoreFolderOnIo(root, "Default", snapshot.Clone());
+    const D back = on_disk();
+    Expect(restored.ok && folder_ids(back) == "f-first,f-top,f-mid,f-sub,f-subsub,f-last" &&
+               folder_ids(restored.effective_patch) == folder_ids(back),
+           "RestoreFolderOnIo puts the folder and its subfolders back at their places");
+    const D& top = *(*back.FindList("folders"))[1].GetIfDict();
+    Expect(*top.FindString("name") == "Reading" && top.FindBool("collapsed").value_or(false) &&
+               top.FindList("items")->size() == 1 &&
+               *top.FindList("items")->front().GetIfDict()->FindString("url") == "https://one.test/" &&
+               *(*back.FindList("folders"))[4].GetIfDict()->FindString("parentId") == "f-sub",
+           "RestoreFolderOnIo puts the folder back with its saved links, as it was");
+    Expect(filed_in(back, "https://in-top.test/") == "f-top" &&
+               filed_in(back, "https://in-sub.test/") == "f-mid" &&
+               restored.effective_patch.FindDict("tabMetaByUrl") && restored.deleted_snapshot.empty(),
+           "RestoreFolderOnIo files the tab records again that no folder holds since");
+    auto twice = store.RestoreFolderOnIo(root, "Default", snapshot.Clone());
+    Expect(!twice.ok && twice.error == "folder_exists" &&
+               folder_ids(on_disk()) == "f-first,f-top,f-mid,f-sub,f-subsub,f-last",
+           "RestoreFolderOnIo is not run twice");
+    // (deleted again, it goes as whole as the first time: a redo)
+    auto removed2 = store.DeleteFolderOnIo(root, "Default", "f-top", false);
+    Expect(removed2.ok && removed2.deleted_snapshot.FindList("folders")->size() == 3 &&
+               folder_ids(on_disk()) == "f-first,f-mid,f-last",
+           "the restored folder is deleted again whole");
+
+    // A write that fails changes nothing, on disk or in what the store holds.
+    base::g_write_call_count = 0;
+    base::g_fail_write_on_call = 1;
+    auto unwritten = store.RestoreFolderOnIo(root, "Default", snapshot.Clone());
+    base::g_fail_write_on_call = 0;
+    Expect(!unwritten.ok && unwritten.error == "disk_write_failed" &&
+               folder_ids(store.io_profiles_["Default"]) == "f-first,f-mid,f-last" &&
+               folder_ids(on_disk()) == "f-first,f-mid,f-last",
+           "a folder write that cannot reach the disk changes nothing");
+
+    // A subfolder deleted alone, then its parent: restored first, it comes back
+    // at the top of its Space (its parent is not there), its own subfolder
+    // under it still; places past the end of the list land at the end.
+    Expect(store.RestoreFolderOnIo(root, "Default", snapshot.Clone()).ok, "the folder is back");
+    auto sub_removed = store.DeleteFolderOnIo(root, "Default", "f-sub", false);
+    auto top_removed = store.DeleteFolderOnIo(root, "Default", "f-top", false);
+    // (the last one asked for only while empty, which it is: a tab record
+    // filed in a folder is not something saved in it)
+    Expect(sub_removed.ok && top_removed.ok && top_removed.deleted_snapshot.FindList("folders")->size() == 1 &&
+               store.DeleteFolderOnIo(root, "Default", "f-last", true).ok && folder_ids(on_disk()) == "f-first,f-mid",
+           "a subfolder, its parent and another folder are deleted one by one");
+    auto empty_filed = store.DeleteFolderOnIo(root, "Default", "f-mid", true);
+    Expect(empty_filed.ok && folder_ids(on_disk()) == "f-first" &&
+               *empty_filed.deleted_snapshot.FindDict("tabMetaFolders")->FindString("https://in-mid.test/") == "f-mid" &&
+               store.RestoreFolderOnIo(root, "Default", empty_filed.deleted_snapshot.Clone()).ok &&
+               folder_ids(on_disk()) == "f-first,f-mid",
+           "an empty folder goes when asked for an empty one only, the tab records filed in it noted as ever");
+    auto sub_back = store.RestoreFolderOnIo(root, "Default", sub_removed.deleted_snapshot.Clone());
+    const D orphaned = on_disk();
+    Expect(sub_back.ok && folder_ids(orphaned) == "f-first,f-mid,f-sub,f-subsub" &&
+               !(*orphaned.FindList("folders"))[2].GetIfDict()->contains("parentId") &&
+               *(*orphaned.FindList("folders"))[3].GetIfDict()->FindString("parentId") == "f-sub",
+           "a folder whose parent is gone comes back at the top of its Space");
+
+    // Whatever became of its Space since, the folder comes back as it was
+    // saved: the sidebar shows a folder whose Space is not one of the Profile's
+    // in every Space of it, so none is put back out of sight.
+    auto space_of = [&](const string& id) {
+      const D prof = on_disk();
+      for (const auto& item : *prof.FindList("folders")) {
+        if (*item.GetIfDict()->FindString("id") == id) {
+          const string* space = item.GetIfDict()->FindString("spaceId");
+          return space ? *space : string("(none)");
+        }
+      }
+      return string("(not saved)");
+    };
+    Expect(store.WriteGlobalOnIo(root, D{{"spaces", L{D{{"id", "sp-c"}, {"profileId", "Default"}},
+                                                      D{{"id", "sp-a"}, {"profileId", "Other"}}}}}).ok,
+           "the folder's Space is handed to another Profile");
+    auto other_space = store.RestoreFolderOnIo(root, "Default", top_removed.deleted_snapshot.Clone());
+    Expect(other_space.ok && folder_ids(on_disk()) == "f-first,f-top,f-mid,f-sub,f-subsub" &&
+               space_of("f-top") == "sp-a",
+           "RestoreFolderOnIo puts back a folder whose Space is another Profile's by now, as it was saved");
+    auto top_again = store.DeleteFolderOnIo(root, "Default", "f-top", false);
+    Expect(top_again.ok &&
+               store.WriteGlobalOnIo(root, D{{"spaces", L{D{{"id", "sp-c"}, {"profileId", "Default"}}}}}).ok,
+           "deleted again, and its Space is gone");
+    auto no_space = store.RestoreFolderOnIo(root, "Default", top_again.deleted_snapshot.Clone());
+    Expect(no_space.ok && folder_ids(on_disk()) == "f-first,f-top,f-mid,f-sub,f-subsub" &&
+               space_of("f-top") == "sp-a",
+           "RestoreFolderOnIo puts back a folder whose Space is gone, as it was saved");
+    // A Profile with no Space of its own makes its folders under the first
+    // Space there is, another Profile's (`createFolder` saves the Space the UI
+    // names, zan_effective_space_id): unpacked, such a folder is brought back as
+    // any other.
+    Expect(store.WriteGlobalOnIo(root, D{{"spaces", L{D{{"id", "sp-office"}, {"profileId", "Other"}}}}}).ok &&
+               store.WriteProfileOnIo(root, "Default",
+                                      D{{"__ops", D{{"folders", D{{"upsert",
+                                          L{D{{"id", "f-new"}, {"name", "New"}, {"spaceId", "sp-office"}}}}}}}}}).ok &&
+               space_of("f-new") == "sp-office",
+           "a Profile with no Space of its own makes a folder under another Profile's Space");
+    auto unpacked = store.DeleteFolderOnIo(root, "Default", "f-new", true);
+    Expect(unpacked.ok && space_of("f-new") == "(not saved)", "it is unpacked");
+    Expect(store.RestoreFolderOnIo(root, "Default", unpacked.deleted_snapshot.Clone()).ok &&
+               space_of("f-new") == "sp-office" &&
+               folder_ids(on_disk()) == "f-first,f-top,f-mid,f-sub,f-subsub,f-new",
+           "RestoreFolderOnIo brings back a folder made in a Profile with no Space of its own");
+    // (a folder of no Space, as older ones are, comes back whatever the Spaces)
+    D legacy{{"folderId", "f-legacy"},
+             {"folders", L{D{{"index", 0}, {"folder", D{{"id", "f-legacy"}, {"name", "Old"}}}}}},
+             {"tabMetaFolders", D{}}};
+    Expect(store.RestoreFolderOnIo(root, "Default", legacy.Clone()).ok &&
+               folder_ids(on_disk()) == "f-legacy,f-first,f-top,f-mid,f-sub,f-subsub,f-new",
+           "RestoreFolderOnIo puts a folder of no Space back");
+  }
+
+  // A Profile that never saved anything (no profiles/<id>.json) has no folder
+  // to delete, and none is put into it: no Profile file is made.
+  {
+    auto dir = base_tmp / "delete_folder_no_profile_file";
+    std::filesystem::create_directories(dir);
+    base::FilePath root(dir);
+    Store store;
+    auto removed = store.DeleteFolderOnIo(root, "Default", "f-1", false);
+    D snapshot{{"folderId", "f-1"},
+               {"folders", L{D{{"index", 0}, {"folder", D{{"id", "f-1"}}}}}},
+               {"tabMetaFolders", D{}}};
+    auto restored = store.RestoreFolderOnIo(root, "Default", std::move(snapshot));
+    Expect(!removed.ok && removed.error == "folder_not_found" && !restored.ok &&
+               restored.error == "profile_not_found",
+           "a Profile with no saved state has no folder deleted or restored");
+    Expect(!std::filesystem::exists(dir / "profiles" / "Default.json"),
+           "no Profile file is made by a folder write that is refused");
   }
 
   // 1. Real POSIX permission-recovery chain (Astra R2 P1 #1):

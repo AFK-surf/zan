@@ -1414,7 +1414,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
       if (RemoteHost::Get().space_tip())
         loader->capabilities_ |= ZAN_INVAR_CAP_SPACE_TIP;
       loader->capabilities_ |= RemoteHost::Get().ui_capabilities() &
-                               ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL;
+                               (ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL |
+                                ZAN_INVAR_CAP_FOLDER_DELETE_ASK);
       loader->loaded_ = true;
     }
   }

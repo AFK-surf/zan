@@ -76,6 +76,34 @@ class ZanSharedStore {
                     uintptr_t origin_id,
                     WriteCallback callback);
 
+  // Atomically deletes a folder of `profile_id` on the FIFO io_runner_, as it
+  // is on disk: its subfolders go with it (nested ones too), and the
+  // tabMetaByUrl entries filed in them are left in no folder. Fails with
+  // `folder_not_found` when no such folder is saved and, asked for
+  // `only_if_empty` (a caller that saw nothing saved in it and deletes
+  // unasked), with `folder_not_empty` when it holds a saved link or a
+  // subfolder by then: nothing is deleted. The callback alone is given what
+  // went, as `deletedSnapshot`.
+  void DeleteFolder(const std::string& profile_id,
+                    const std::string& folder_id,
+                    bool only_if_empty,
+                    uintptr_t origin_id,
+                    WriteCallback callback);
+
+  // Puts back what a DeleteFolder removed, from its `deletedSnapshot`, on the
+  // FIFO io_runner_: the folder and its subfolders, each at its old place and
+  // only where nothing with that id has taken it since, and the tabMetaByUrl
+  // entries filed in them again where they are in no folder since. Fails with
+  // `folder_exists` when the folder is already there and with
+  // `profile_not_found` when the Profile has no saved state any more; a folder
+  // whose parent is gone comes back at the top of its Space, and one whose
+  // Space is gone or another Profile's as it was saved (the sidebar shows such
+  // a folder in every Space of the Profile).
+  void RestoreFolder(const std::string& profile_id,
+                     base::DictValue snapshot,
+                     uintptr_t origin_id,
+                     WriteCallback callback);
+
   base::CallbackListSubscription RegisterChangeCallback(
       ChangeCallbackList::CallbackType callback);
 
@@ -106,8 +134,9 @@ class ZanSharedStore {
     base::DictValue effective_patch;
     bool global_updated = false;
     base::DictValue updated_global_patch;
-    // DeleteSpaceOnIo: all it removed (RestoreSpace's input). RestoreSpaceOnIo:
-    // the owner Profile's keys it wrote, for that Profile's change event.
+    // DeleteSpaceOnIo, DeleteFolderOnIo: all it removed (RestoreSpace's,
+    // RestoreFolder's input). RestoreSpaceOnIo: the owner Profile's keys it
+    // wrote, for that Profile's change event.
     base::DictValue deleted_snapshot;
     base::DictValue restored_profile_patch;
     std::string restored_profile_id;
@@ -137,6 +166,26 @@ class ZanSharedStore {
       std::string fallback_profile_id);
   IoWriteResult DeleteSpaceOnIo(base::FilePath root, std::string space_id);
   IoWriteResult RestoreSpaceOnIo(base::FilePath root, base::DictValue snapshot);
+  IoWriteResult DeleteFolderOnIo(base::FilePath root,
+                                 std::string profile_id,
+                                 std::string folder_id,
+                                 bool only_if_empty);
+  IoWriteResult RestoreFolderOnIo(base::FilePath root,
+                                  std::string profile_id,
+                                  base::DictValue snapshot);
+  // Writes `candidate` as the state of `profile_id` and keeps it (every
+  // Profile write's last step); false, with `error` set, when it cannot be
+  // written.
+  bool CommitProfileOnIo(const base::FilePath& root,
+                         const std::string& profile_id,
+                         base::DictValue candidate,
+                         std::string* error);
+  // The reply to both folder writes, on the UI thread: versions the change,
+  // tells every window of it and answers the caller.
+  void OnFolderWriteDone(std::string profile_id,
+                         uintptr_t origin_id,
+                         WriteCallback callback,
+                         IoWriteResult result);
 
   scoped_refptr<base::SequencedTaskRunner> io_runner_;
   base::FilePath root_dir_;

@@ -440,7 +440,7 @@ test "Library Spaces columns: right-click context menus on tabs, folders, and sa
     calls.clear()
     t.click(view::Role::Button, label="Unpack Design")
     t.run_for(150.0)
-    debug_assert(calls == ["deleteFolder:{\"id\":\"f-design\"}"] && store.library_open.get() && store.context_menu_kind.get() == "", "Unpack in Work's column deletes Design: " + calls.join(","))
+    debug_assert(calls == ["deleteFolder:{\"id\":\"f-design\",\"onlyIfEmpty\":true}"] && store.library_open.get() && store.context_menu_kind.get() == "", "Unpack in Work's column deletes Design: " + calls.join(","))
     let (px, py, pw, ph) = t.get(view::Role::Button, label="Projects", within=home).rect
     t.right_click(px + pw * 0.5, py + ph * 0.5)
     t.run_for(200.0)

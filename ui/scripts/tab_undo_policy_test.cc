@@ -656,8 +656,108 @@ void TestCloseTabUndoAndRedo() {
   Check(b_target && *b_target == 1, "batch undo: B' lands right after A and before C'");
 }
 
+void TestDeleteFolderUndoAndRedo() {
+  zan::TabUndoStack stack(4);
+  auto deleted = [](const std::string& fid) {
+    TabUndoEntry e;
+    e.kind = zan::TabUndoOpKind::kDeleteFolder;
+    e.delete_folder.folder_id = fid;
+    e.delete_folder.snapshot_json = "{}";
+    zan::DeletedFolderTabRecord tab;
+    tab.tab_id = 7;
+    tab.folder_id = fid + "-sub";
+    e.delete_folder.tabs.push_back(tab);
+    return e;
+  };
+  auto redo_of = [](const std::string& fid) {
+    zan::TabRedoEntry r;
+    r.kind = zan::TabUndoOpKind::kDeleteFolder;
+    r.folder_id = fid;
+    return r;
+  };
+  TabUndoEntry no_snapshot = deleted("f0");
+  no_snapshot.delete_folder.snapshot_json.clear();
+  stack.Push("p", no_snapshot);
+  stack.Push("p", deleted(""));
+  Check(stack.Empty("p"),
+        "a folder deletion without its snapshot or its id is not recorded");
+
+  stack.Push("p", deleted("f1"));
+  auto top = stack.Pop("p");
+  Check(top && top->kind == zan::TabUndoOpKind::kDeleteFolder &&
+            top->delete_folder.folder_id == "f1" &&
+            top->delete_folder.tabs.size() == 1 &&
+            top->delete_folder.tabs[0].tab_id == 7 &&
+            top->delete_folder.tabs[0].folder_id == "f1-sub",
+        "a folder deletion comes back off the stack whole");
+
+  stack.PushRedo("p", redo_of(""));
+  Check(stack.RedoSize("p") == 0, "a redo naming no folder is not recorded");
+
+  // A tab closure and two folder deletions undone: f2's is the next to redo.
+  zan::TabRedoEntry closed;
+  closed.kind = zan::TabUndoOpKind::kCloseTab;
+  closed.close_tab.tab_ids = {101};
+  stack.PushRedo("p", closed);
+  stack.PushRedo("p", redo_of("f1"));
+  stack.PushRedo("p", redo_of("f2"));
+  // f2 deleted again (asked again and confirmed, or an empty one at once): its
+  // redo is used up and the others stay.
+  stack.PushFolderDeletion("p", deleted("f2"));
+  Check(stack.Size("p") == 1 && stack.RedoSize("p") == 2 &&
+            stack.PeekRedo("p")->folder_id == "f1",
+        "the deletion next to be redone uses its redo up and leaves the others");
+  // A deletion that cannot be recorded leaves undo and redo as they were.
+  TabUndoEntry unrecorded = deleted("f1");
+  unrecorded.delete_folder.snapshot_json.clear();
+  stack.PushFolderDeletion("p", unrecorded);
+  Check(stack.Size("p") == 1 && stack.RedoSize("p") == 2,
+        "a folder deletion that is not recorded takes no redo with it");
+  // Another Profile's deletion of a folder so named is its own.
+  stack.PushFolderDeletion("q", deleted("f1"));
+  Check(stack.Size("q") == 1 && stack.RedoSize("p") == 2,
+        "a folder deletion is recorded per Profile");
+  // Any other folder deleted is a new operation: nothing is left to redo.
+  stack.PushFolderDeletion("p", deleted("f9"));
+  Check(stack.Size("p") == 2 && stack.RedoSize("p") == 0,
+        "another folder deleted clears what could be redone");
+  // A Space deletion's redo on top is not a folder's, whatever it names.
+  stack.PushRedo("p", {zan::TabUndoOpKind::kDeleteSpace, "f3", {}});
+  stack.PushFolderDeletion("p", deleted("f3"));
+  Check(stack.Size("p") == 3 && stack.RedoSize("p") == 0,
+        "a Space's redo is not used up by a folder's deletion");
+
+  Check(zan::FormatFolderDeletedToast(true) ==
+                "Folder deleted! Use \xE2\x8C\x98Z to undo." &&
+            zan::FormatFolderDeletedToast(false) ==
+                "Folder deleted! Use Ctrl+Z to undo.",
+        "the folder toast names the platform's undo key");
+
+  Check(zan::ShouldReturnTabToFolder("", "s1", "s1"),
+        "a tab no folder holds goes back into its folder");
+  Check(!zan::ShouldReturnTabToFolder("f2", "s1", "s1"),
+        "a tab filed elsewhere since stays where it is");
+  Check(!zan::ShouldReturnTabToFolder("", "s2", "s1"),
+        "a tab moved to another Space since stays there");
+  Check(zan::ShouldReturnTabToFolder("", "s2", ""),
+        "a folder of no Space takes its tab back from any");
+
+  Check(zan::PlanRedoDeleteFolder(false, false) ==
+                zan::RedoDeleteFolderDecision::kDrop &&
+            zan::PlanRedoDeleteFolder(false, true) ==
+                zan::RedoDeleteFolderDecision::kDrop,
+        "a folder gone since has nothing to delete again");
+  Check(zan::PlanRedoDeleteFolder(true, true) ==
+            zan::RedoDeleteFolderDecision::kAsk,
+        "a folder holding saved links or subfolders is asked about again");
+  Check(zan::PlanRedoDeleteFolder(true, false) ==
+            zan::RedoDeleteFolderDecision::kDeleteNow,
+        "an empty folder is deleted again at once, as its menu does");
+}
+
 int main() {
   TestDeleteSpaceUndoAndRedo();
+  TestDeleteFolderUndoAndRedo();
   TestCloseTabUndoAndRedo();
   TestRoundTripSamePartition();
   TestRoundTripCrossPinFolderSpace();

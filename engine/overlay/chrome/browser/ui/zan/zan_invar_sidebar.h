@@ -229,12 +229,14 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // Returns true if the active tab was pinned and handled (consumed).
   bool HandleClosePinnedTabShortcut();
   // Undoes the latest recorded tab operation for the active profile in this
-  // window (currently drag-to-split pairing). Returns true if an entry was
-  // applied, false if the stack had no valid entry.
+  // window (drag-to-split pairing, a Space's or a folder's deletion, closed
+  // tabs). Returns true if an entry was applied, false if the stack had no
+  // valid entry.
   bool HandleUndoTabOperationShortcut();
   // Shift+Cmd+Z / Ctrl+Shift+Z / Ctrl+Y: redoes the operation last undone in
   // this window. A Space deletion is asked again first (the window's Delete
-  // Space dialog); it deletes only once that is confirmed. Returns true when
+  // Space dialog), and so is a folder's while it holds saved links or
+  // subfolders; it deletes only once that is confirmed. Returns true when
   // there was something to redo.
   bool HandleRedoTabOperationShortcut();
   // Handles unhandled Cmd/Ctrl shortcuts forwarded from non-text sidebar focus.
@@ -498,6 +500,42 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnDeletedSpaceRestored(const std::string& pid,
                               zan::DeleteSpaceUndoRecord record,
                               const base::DictValue& applied);
+  // Whether `pid`'s folder is known here; `holds` (when asked for): whether it
+  // holds saved links or subfolders, what its menu asks about before removing
+  // it.
+  bool FindFolder(const std::string& pid,
+                  const std::string& folder_id,
+                  bool* holds) const;
+  // The folders (and tab records) a folder write left, known here at once: the
+  // store's change event only asks for a re-read, which lands later.
+  void TakeFolderWrite(const std::string& pid, const base::DictValue& applied);
+  // Deletes the folder (ZanSharedStore::DeleteFolder: its subfolders with it)
+  // and records that for undo; `done` is told how it went. `only_if_empty` is
+  // a caller that saw nothing saved in it and deletes unasked (its menu's
+  // Unpack, the redo of one, an older UI library's `deleteFolder` of a folder
+  // read here as holding nothing saved): once it holds something saved
+  // nothing is deleted, and it is asked about instead
+  // (AskToDeleteFolderAgain).
+  void DeleteFolderForUser(const std::string& pid,
+                           const std::string& folder_id,
+                           bool only_if_empty,
+                           ZanSharedStore::WriteCallback done);
+  // The host's own ask about a folder, before its deletion is redone or where
+  // one that was to go unasked holds something saved by now: the window's
+  // dialog on that folder, as its menu asks (`deleteFolder` from it is what
+  // deletes). False with no window to ask in, or with a UI library that
+  // cannot ask about a folder the host names: nothing is shown.
+  bool AskToDeleteFolderAgain(const std::string& folder_id);
+  // The folder is gone: the tabs it held here are left in no folder, it is
+  // recorded for undo under `pid`, and said in a toast.
+  void OnFolderDeletedByUser(const std::string& pid,
+                             const base::DictValue& applied);
+  // Puts the folder back (ZanSharedStore::RestoreFolder), then its tabs in it.
+  bool UndoDeleteFolder(const std::string& pid,
+                        zan::DeleteFolderUndoRecord record);
+  void OnDeletedFolderRestored(const std::string& pid,
+                               zan::DeleteFolderUndoRecord record,
+                               const base::DictValue& applied);
   // Restores tab(s) closed in one user operation and pushes a matching redo.
   bool UndoCloseTab(const std::string& pid, zan::CloseTabUndoRecord record);
   // Closes tab(s) previously restored by UndoCloseTab and re-pushes to undo.

@@ -64,6 +64,13 @@ extern "C" {
 // The UI renders a 52 DIP collapsed icon rail when enabled by the host
 // (PDR-008, subordinate to an effective native Top Address Toolbar).
 #define ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL (1u << 19)
+// The UI's delete dialog asks about a folder the host names: an overlay opened
+// by the host with intent `confirmDeleteFolder` and the folder as its initial
+// query (the redo of a folder's deletion). A library without it shows nothing
+// to confirm there, so the host does not ask it. A library with it also says
+// `onlyIfEmpty` on a `deleteFolder` it did not ask about (its menu's Unpack);
+// for one without it the host goes by what its window last read of the folder.
+#define ZAN_INVAR_CAP_FOLDER_DELETE_ASK (1u << 20)
 
 typedef struct ZanInvarRect {
   float x;

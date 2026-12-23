@@ -456,12 +456,19 @@ class ZanInvarSidebar {
                            int32_t reply_surface_id,
                            uint64_t req_id);
   bool HandleUndoTabOperationShortcut();
-  // (a Space deletion's undo and the redo key are the store's and the overlay's: counted here, run in the browser)
+  // (a Space deletion's undo and the redo key are the store's and the overlay's: counted here, run in the browser;
+  // a folder deletion's undo is the store's too, its own steps in pinned_rows_host_test.py)
   int space_undos = 0;
   int close_tab_undos = 0;
   int redos = 0;
+  std::vector<std::string> folder_undos;
+  bool folder_undo_runs = true;
   bool UndoDeleteSpace(const std::string&, zan::DeleteSpaceUndoRecord) { ++space_undos; return true; }
   bool UndoCloseTab(const std::string&, zan::CloseTabUndoRecord) { ++close_tab_undos; return true; }
+  bool UndoDeleteFolder(const std::string& pid, zan::DeleteFolderUndoRecord record) {
+    folder_undos.push_back(pid + ":" + record.folder_id);
+    return folder_undo_runs;
+  }
   bool HandleRedoTabOperationShortcut() { ++redos; return true; }
   bool HandleUnhandledKey(uint32_t key_code, uint32_t mods);
   void HandleUnsplitTab(TabStripModel* model,
@@ -855,6 +862,34 @@ int main() {
           "Cmd/Ctrl+Z via HandleUnhandledKey consumes event (returns true) and undoes split");
     Check(!sb.HandleUnhandledKey(undo_key, undo_mods),
           "Cmd/Ctrl+Z via HandleUnhandledKey returns false when undo stack is empty");
+
+    // A folder's deletion on the stack goes to its own undo, with this
+    // Profile's id and its record; one that cannot be undone any more (the
+    // folder back already) is passed over for the entry under it.
+    const auto folder_deleted = [](const char* id) {
+      zan::TabUndoEntry entry;
+      entry.kind = zan::TabUndoOpKind::kDeleteFolder;
+      entry.delete_folder.folder_id = id;
+      entry.delete_folder.snapshot_json = "{}";
+      return entry;
+    };
+    sb.tab_undo_stack_.Push("Default", folder_deleted("f1"));
+    sb.tab_undo_stack_.Push("Work", folder_deleted("other-profile"));
+    Check(sb.HandleUnhandledKey(undo_key, undo_mods) &&
+              sb.folder_undos == std::vector<std::string>{"Default:f1"} &&
+              sb.space_undos == 0 && sb.close_tab_undos == 0,
+          "Cmd/Ctrl+Z undoes this Profile's folder deletion, and nothing else");
+    Check(!sb.HandleUndoTabOperationShortcut() && sb.folder_undos.size() == 1,
+          "a folder deletion is undone once");
+    Check(pair(3, 1, "left") && !tab(3).split.empty(), "pair 3 onto 1 under a folder deletion");
+    sb.tab_undo_stack_.PushUndoPreservingRedo("Default", folder_deleted("f2"));
+    sb.folder_undo_runs = false;
+    Check(sb.HandleUndoTabOperationShortcut() && sb.folder_undos.size() == 2 &&
+              sb.folder_undos.back() == "Default:f2" && tab(3).split.empty(),
+          "a folder deletion that cannot be undone is passed over: the split under it is");
+    Check(!sb.HandleUndoTabOperationShortcut() && sb.folder_undos.size() == 2,
+          "and both entries are spent");
+    sb.folder_undo_runs = true;
 
     // Closing a tab before the split must not shift the undone tab to the wrong
     // index: [1(p), 10, 11, 12, 13, 14] -> pair 13 right of 14 -> close 10 ->

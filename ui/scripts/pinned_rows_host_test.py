@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Production C++20 host test of the Profile's pins in a window: rows with no tab opened by what is asked of them,
-moves past the strip's end, unloading a wandered pin, a refused write, a deleted Space brought back, and two Profiles
-with the same pages pinned.
+moves past the strip's end, unloading a wandered pin, a refused write, a deleted Space brought back, a deleted folder
+brought back and deleted again, and two Profiles with the same pages pinned.
 
 Compiles the real methods of `zan_invar_sidebar.cc`. Evidence tier: Mock host (no Chromium).
 """
@@ -20,7 +20,11 @@ PINS += extract_braced(CC, "bool ZanInvarSidebar::UnloadTabToPin(")
 PINS += extract_slice(CC, "zan::DeleteSpaceUndoRecord ZanInvarSidebar::CollectDeleteSpaceUndoRecord(",
                       "void ZanInvarSidebar::OnSpaceDeletedByUser(")
 PINS += extract_slice(CC, "void ZanInvarSidebar::OnDeletedSpaceRestored(", "void ZanInvarSidebar::OnTabWillBeRemoved(")
-RPCS = "".join(extract_braced(CC, f'if (method == "{m}")') for m in ("createTab", "moveTab", "setTabPinned", "unloadTab"))
+# (a folder's deletion recorded, undone and redone)
+PINS += extract_slice(CC, "bool ZanInvarSidebar::FindFolder(", "// Delete Space recorded, undone and redone")
+PINS += extract_braced(CC, "bool ZanInvarSidebar::HandleRedoTabOperationShortcut()")
+RPCS = "".join(extract_braced(CC, f'if (method == "{m}")')
+               for m in ("createTab", "moveTab", "setTabPinned", "unloadTab", "deleteFolder"))
 # (what a tab gone from the strip does to its pin)
 REMOVED = extract_slice(CC, "if (p_it != tab_placements_by_profile_.end()) {\n        // A pin closed",
                         "p_it->second.erase(tid);\n", include_end=True) + "}"
@@ -30,6 +34,7 @@ READ = extract_braced(CC, 'if (const base::ListValue* pins = prof->FindList("pin
 HARNESS = stubs.STD_INCLUDES + r"""
 #include <array>
 #include <span>
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_undo_policy.h"
 #include "chrome/browser/ui/zan/zan_webview_drag_policy.h"
@@ -46,6 +51,7 @@ void Drain() {
 }  // namespace
 
 #define FROM_HERE 0
+#define BUILDFLAG(flag) true
 namespace base {
 """ + stubs.BASE_VALUES + stubs.BASE_TAB_LIFETIME + stubs.BASE_NO_DESTRUCTOR + r"""
 struct DoNothing {
@@ -88,6 +94,12 @@ struct JSONReader {
     return it == said.end() ? std::nullopt : std::optional(it->second);
   }
 };
+// (written under a name of its own, which ReadDict reads back)
+std::optional<std::string> WriteJson(const DictValue& dict) {
+  const std::string json = "json-" + std::to_string(JSONReader::said.size());
+  JSONReader::said[json] = dict;
+  return json;
+}
 }  // namespace base
 
 struct GURL {
@@ -249,8 +261,64 @@ std::optional<int> FindTabIndexById(TabStripModel* model, int id) {
 
 // The Profile's file: `pinnedTabs` as the real store's item operations leave it.
 struct ZanSharedStore {
-  using WriteCallback = std::function<void(bool, uint64_t, std::string, base::DictValue)>;
+  struct WriteCallback : std::function<void(bool, uint64_t, std::string, base::DictValue)> {
+    using std::function<void(bool, uint64_t, std::string, base::DictValue)>::function;
+    void Run(bool ok, uint64_t ver, std::string err, base::DictValue applied) const {
+      (*this)(ok, ver, std::move(err), std::move(applied));
+    }
+  };
   base::ListValue pins;
+  // The Profile's folders, deleted and put back as the real store answers (store_io_test.py runs the real one).
+  base::ListValue folders;
+  int folder_writes = 0;
+  std::string fail_restore;  // What RestoreFolder answers instead of restoring, while set.
+  void DeleteFolder(const std::string&, const std::string& id, bool only_if_empty, uintptr_t, WriteCallback done) {
+    g_tasks.push_back([this, id, only_if_empty, done] {
+      ++folder_writes;
+      std::set<std::string> gone_ids;
+      bool holds_saved = false;
+      for (bool grew = true; std::exchange(grew, false);) {
+        for (const base::Value& folder : folders) {
+          const std::string* parent = folder.GetDict().FindString("parentId");
+          const std::string& fid = *folder.GetDict().FindString("id");
+          const base::ListValue* items = folder.GetDict().FindList("items");
+          if (fid == id && items && !items->empty()) holds_saved = true;
+          if ((fid == id || (parent && gone_ids.contains(*parent))) && gone_ids.insert(fid).second) grew = true;
+        }
+      }
+      if (gone_ids.empty()) { done(false, 1, "folder_not_found", {}); return; }
+      if (only_if_empty && (holds_saved || gone_ids.size() > 1)) { done(false, 1, "folder_not_empty", {}); return; }
+      base::ListValue kept, gone;
+      for (size_t at = 0; at < folders.size(); ++at) {
+        if (!gone_ids.contains(*folders[at].GetDict().FindString("id"))) { kept.Append(folders[at]); continue; }
+        base::DictValue entry;
+        entry.Set("index", static_cast<int>(at));
+        entry.Set("folder", folders[at]);
+        gone.Append(entry);
+      }
+      folders = kept;
+      base::DictValue snapshot, applied;
+      snapshot.Set("folderId", id);
+      snapshot.Set("folders", gone);
+      applied.Set("folders", folders);
+      applied.Set("deletedSnapshot", snapshot);
+      done(true, 1, "", applied);
+    });
+  }
+  void RestoreFolder(const std::string&, base::DictValue snapshot, uintptr_t, WriteCallback done) {
+    g_tasks.push_back([this, snapshot, done] {
+      ++folder_writes;
+      if (!fail_restore.empty()) { done(false, 1, fail_restore, {}); return; }
+      for (const base::Value& entry : *snapshot.FindList("folders")) {
+        const size_t was_at = static_cast<size_t>(*entry.GetDict().FindInt("index"));
+        folders.insert(folders.begin() + static_cast<ptrdiff_t>(was_at < folders.size() ? was_at : folders.size()),
+                       *entry.GetDict().Find("folder"));
+      }
+      base::DictValue applied;
+      applied.Set("folders", folders);
+      done(true, 1, "", applied);
+    });
+  }
   std::map<std::string, base::ListValue> others;  // (of the Profiles but "Default")
   bool refuse = false;
   static ZanSharedStore* GetInstance() { static ZanSharedStore store; return &store; }
@@ -290,9 +358,18 @@ struct ZanSharedStore {
   }
 };
 
+struct ZanInvarLoader {
+  unsigned capabilities = ZAN_INVAR_CAP_FOLDER_DELETE_ASK;
+  static ZanInvarLoader* ForSidebar() { static ZanInvarLoader loader; return &loader; }
+  bool HasCapability(unsigned cap) const { return (capabilities & cap) != 0; }
+};
 struct ShellView {
+  std::vector<std::string> asked;  // The overlays the host opened by itself: intent, scope, what it names.
   void DismissActionToast() {}
   void HandleBrowserShortcut(const char*) {}
+  void ShowCommandOverlay(const std::string& intent, const std::string& scope, const std::string& named) {
+    asked.push_back(intent + " " + scope + " " + named);
+  }
 };
 struct NavResolution { GURL url; };
 NavResolution ResolveNavUrl(Profile*, const std::string& raw) { return {GURL(raw)}; }
@@ -308,8 +385,9 @@ struct ZanInvarSidebar {
   BrowserWindowInterface* browser;
   int next_tab = 100;
   std::string rehome;  // The Space a tab of none is put in.
-  int pushes = 0, saves = 0;
+  int pushes = 0, saves = 0, tab_redos = 0;
   std::string reply;
+  std::vector<std::string> toasts;
   std::string active_space_id_ = "s1";
   std::string profile_id_ = "Default", cached_favorites_profile_id_ = profile_id_;
   bool folders_loaded_for_profile_ = true;
@@ -317,6 +395,7 @@ struct ZanInvarSidebar {
   bool suppress_background_tab_toast_ = false;
   int suppress_close_tab_undo_depth_ = 0;
   base::ListValue cached_spaces_, cached_folders_, cached_pins_;
+  base::DictValue cached_tab_meta_by_url_;
   mutable std::set<int> held_back_rows_;
   std::map<int, int> opened_pin_rows_;
   std::map<std::string, std::map<int, TabPlacement>> tab_placements_by_profile_;
@@ -327,7 +406,10 @@ struct ZanInvarSidebar {
   explicit ZanInvarSidebar(BrowserWindowInterface* b) : browser(b) {}
   BrowserWindowInterface* GetActiveBrowser() const { return browser; }
   std::string GetActiveProfileId() const { return profile_id_; }
-  std::string EffectiveSpaceId(const base::ListValue*) const { return active_space_id_; }
+  std::string EffectiveSpaceId(std::set<std::string>* profile_spaces) const {
+    if (profile_spaces) *profile_spaces = {"s1", "s2"};
+    return active_space_id_;
+  }
   bool IsTabBoundToEssential(const std::string& pid, int id) const {
     const auto& at = tab_placements_by_profile_.at(pid);
     return at.contains(id) && !at.at(id).essential_id.empty();
@@ -339,6 +421,11 @@ struct ZanInvarSidebar {
   void PushSnapshot() { ++pushes; }
   void ScheduleCoalescedSnapshot() {}
   void SaveSessionTab(content::WebContents*) { ++saves; SchedulePinSync(); }
+  void SaveSessionPlacements() {
+    for (int i = 0; i < browser->model->count(); ++i) SaveSessionTab(browser->model->GetWebContentsAt(i));
+  }
+  void ShowToastIfActive(const std::string& message) { toasts.push_back(message); }
+  bool RedoCloseTab(const std::string&, CloseTabRedoRecord) { ++tab_redos; return true; }
   void SaveTabPlacement(BrowserWindowInterface*, content::WebContents*, SessionPlacement) {}
   void ReadPins(const std::string& profile_id, const base::DictValue* prof);
   void RefreshSharedStoreState() {
@@ -374,6 +461,14 @@ struct ZanInvarSidebar {
   bool UnloadTabToPin(BrowserWindowInterface*, TabStripModel*, int);
   DeleteSpaceUndoRecord CollectDeleteSpaceUndoRecord(const std::string&) const;
   void OnDeletedSpaceRestored(const std::string&, DeleteSpaceUndoRecord, const base::DictValue&);
+  bool FindFolder(const std::string&, const std::string&, bool*) const;
+  void TakeFolderWrite(const std::string&, const base::DictValue&);
+  void DeleteFolderForUser(const std::string&, const std::string&, bool, ZanSharedStore::WriteCallback);
+  bool AskToDeleteFolderAgain(const std::string&);
+  void OnFolderDeletedByUser(const std::string&, const base::DictValue&);
+  bool UndoDeleteFolder(const std::string&, DeleteFolderUndoRecord);
+  void OnDeletedFolderRestored(const std::string&, DeleteFolderUndoRecord, const base::DictValue&);
+  bool HandleRedoTabOperationShortcut();
 
   content::WebContents* Insert(int index, bool pinned, const std::string& url, SessionPlacement at) {
     auto wc = std::make_unique<content::WebContents>();
@@ -393,6 +488,10 @@ struct ZanInvarSidebar {
     TabStripModel* model = browser->model;
     const int reply_surface_id = 1;
     const uint64_t req_id = 1;
+    const std::string pid = profile_id_;
+    ZanSharedStore::WriteCallback send_write_reply = [this](bool ok, uint64_t, std::string err, base::DictValue) {
+      Reply(1, 1, ok, ok ? base::Value(true) : base::Value(err));
+    };
     OpenHeldBackPins(browser, method, params);
     if (method == "renamePinnedTab" || method == "replacePinnedUrl") {
       HandlePinEdit(model, method, params, reply_surface_id, req_id);
@@ -480,7 +579,11 @@ struct World {
     }
     store.pins.clear();
     store.others.clear();
+    store.folders.clear();
+    store.folder_writes = 0;
+    store.fail_restore.clear();
     store.refuse = false;
+    zan::ZanInvarLoader::ForSidebar()->capabilities = ZAN_INVAR_CAP_FOLDER_DELETE_ASK;
     zan::ForgottenPins().clear();
     g_tasks.clear();
   }
@@ -737,6 +840,329 @@ int main() {
     w.model.CloseWebContentsAt(0, CLOSE_NONE);
     Drain();
     Check(zan::ForgottenPins().contains({"Default", "a"}) && w.store.pins.size() == 1, "a pin closed is gone");
+  }
+  {  // A folder deleted, brought back and deleted again (zan_tab_undo_policy.h): the tabs it and its subfolder held
+     // here stay open and go back in, a pinned one's record with them; its redo asks again while it holds saved links.
+    World w;
+    w.bar.shell_view_ = std::make_unique<zan::ShellView>();
+    D reading = Params({{"id", "f"}, {"name", "Reading"}, {"spaceId", "s1"}});
+    reading.Set("items", base::ListValue{Params({{"id", "l1"}, {"url", "https://saved.test/"}})});
+    for (const D& folder : {reading, Params({{"id", "f-sub"}, {"spaceId", "s1"}, {"parentId", "f"}}),
+                            Params({{"id", "g"}, {"spaceId", "s1"}})}) {
+      w.store.folders.Append(folder);
+      w.bar.cached_folders_.Append(folder);
+    }
+    w.Tab("https://a.test/", true, {"s1", "f", "https://a.test/", "", "a"});
+    w.Tab("https://b.test/", false, {"s1", "f"});
+    w.Tab("https://c.test/", false, {"s1", "f-sub"});
+    w.Tab("https://d.test/", false, {"s1", "g"});
+    w.Tab("https://e.test/");
+    w.Tab("https://h.test/", false, {"s1", "f"});
+    w.Tab("https://i.test/", false, {"s1", "f"});
+    w.Hold({Pin("a", "s1", "f")});
+    Drain();
+    std::string said;
+    const auto reply = [&](bool ok, uint64_t, std::string err, base::DictValue) { said = ok ? "ok" : err; };
+    w.bar.DeleteFolderForUser("Default", "nope", false, reply);
+    Drain();
+    Check(said == "folder_not_found" && w.bar.toasts.empty() && w.bar.tab_undo_stack_.Empty("Default") &&
+              w.At(1).folder_id == "f", "a folder that is not there: nothing recorded, said or moved");
+    const int pushes = w.bar.pushes;
+    w.bar.DeleteFolderForUser("Default", "f", false, reply);
+    Drain();
+    Check(said == "ok" && w.model.count() == 7 && w.At(0).folder_id.empty() && w.At(1).folder_id.empty() &&
+              w.At(2).folder_id.empty() && w.At(5).folder_id.empty() && w.At(3).folder_id == "g",
+          "the tabs the folder and its subfolder held stay open, in no folder");
+    Check(w.bar.cached_folders_.size() == 1 && w.bar.pushes > pushes && w.bar.toasts.size() == 1 &&
+              w.bar.toasts[0] == "Folder deleted! Use \xE2\x8C\x98Z to undo.", "known gone at once, and said in a toast");
+    Check(w.store.Said("a", "folderId").empty() && w.At(0).pin_id == "a", "its pinned tab's record is in no folder");
+    // Meanwhile: one tab is filed elsewhere, one moved to another Space, one closed.
+    w.At(1).folder_id = "g";
+    w.At(5).space_id = "s2";
+    w.model.CloseWebContentsAt(6, CLOSE_NONE);
+    Drain();
+    auto deleted = w.bar.tab_undo_stack_.Pop("Default");
+    Check(deleted && deleted->kind == zan::TabUndoOpKind::kDeleteFolder && deleted->delete_folder.folder_id == "f" &&
+              deleted->delete_folder.tabs.size() == 5 && w.bar.tab_undo_stack_.Empty("Default"),
+          "one undo entry, with the tabs the folder held");
+    Check(w.bar.UndoDeleteFolder("Default", deleted->delete_folder), "its undo asks the store for it back");
+    Drain();
+    Check(w.store.folders.size() == 3 && *w.store.folders[0].GetDict().FindString("id") == "f" &&
+              *w.store.folders[1].GetDict().FindString("id") == "f-sub" && w.bar.cached_folders_.size() == 3,
+          "the folder and its subfolder are back where they were");
+    Check(w.At(0).folder_id == "f" && w.At(2).folder_id == "f-sub" && w.model.count() == 6,
+          "the tabs they held are back in them");
+    Check(w.At(1).folder_id == "g" && w.At(5).folder_id.empty() && w.At(5).space_id == "s2" && w.At(4).folder_id.empty(),
+          "a tab filed elsewhere or moved to another Space since stays there, and a loose one loose");
+    Check(w.store.Said("a", "folderId") == "f", "its pinned tab's record is in the folder again");
+    Check(!w.bar.UndoDeleteFolder("Default", deleted->delete_folder) && w.store.folder_writes == 3,
+          "back already: nothing to undo");
+    // Redone: asked again in the window's dialog, nothing deleted until that is confirmed.
+    auto redo = w.bar.tab_undo_stack_.PopRedo("Default");
+    Check(redo && redo->kind == zan::TabUndoOpKind::kDeleteFolder && redo->folder_id == "f", "its redo is recorded");
+    zan::TabRedoEntry closed;
+    closed.kind = zan::TabUndoOpKind::kCloseTab;
+    closed.close_tab.tab_ids = {w.model.GetWebContentsAt(4)->id};
+    w.bar.tab_undo_stack_.PushRedo("Default", closed);
+    w.bar.tab_undo_stack_.PushRedo("Default", *redo);
+    Check(w.bar.HandleRedoTabOperationShortcut(), "the redo is taken");
+    Drain();
+    Check(w.bar.shell_view_->asked == std::vector<std::string>{"confirmDeleteFolder all f"} &&
+              w.store.folders.size() == 3 && w.bar.tab_undo_stack_.RedoSize("Default") == 2,
+          "a folder holding saved links is asked about again, and stays until that is confirmed");
+    w.bar.Dispatch("deleteFolder", Params({{"id", "f"}}));  // (the dialog's Delete: no `onlyIfEmpty`)
+    Drain();
+    Check(w.bar.reply == "ok" && w.store.folders.size() == 1 && w.At(0).folder_id.empty() && w.bar.toasts.size() == 2 &&
+              w.bar.tab_undo_stack_.Size("Default") == 1 && w.bar.tab_undo_stack_.RedoSize("Default") == 1,
+          "confirmed: deleted again and recorded for undo, its redo used up and the other left");
+    Check(w.bar.HandleRedoTabOperationShortcut() && w.bar.tab_redos == 1 && w.bar.shell_view_->asked.size() == 1,
+          "the redo under it is the next");
+  }
+  {  // An empty folder's deletion redone goes at once, as its menu's Unpack does; a folder gone since, or one to ask
+     // about with no window to ask in, has nothing to redo.
+    World w;
+    w.bar.shell_view_ = std::make_unique<zan::ShellView>();
+    const D empty = Params({{"id", "e"}, {"name", "Empty"}, {"spaceId", "s1"}});
+    w.store.folders.Append(empty);
+    w.bar.cached_folders_.Append(empty);
+    w.Tab("https://a.test/", false, {"s1", "e"});
+    Drain();
+    const auto undo = [&] {
+      auto entry = w.bar.tab_undo_stack_.Pop("Default");
+      const bool asked = entry && w.bar.UndoDeleteFolder("Default", entry->delete_folder);
+      Drain();
+      return asked;
+    };
+    w.bar.DeleteFolderForUser("Default", "e", false, base::DoNothing());
+    Drain();
+    Check(undo() && w.At(0).folder_id == "e" && w.bar.tab_undo_stack_.RedoSize("Default") == 1,
+          "an empty folder unpacked and brought back holds its tab again");
+    Check(w.bar.HandleRedoTabOperationShortcut() && w.bar.tab_undo_stack_.RedoSize("Default") == 1 &&
+              w.store.folders.size() == 1, "its redo deletes through the store, used up only once that is done");
+    Drain();
+    Check(w.bar.shell_view_->asked.empty() && w.store.folders.empty() && w.At(0).folder_id.empty() &&
+              w.bar.tab_undo_stack_.RedoSize("Default") == 0 && w.bar.tab_undo_stack_.Size("Default") == 1 &&
+              w.bar.toasts.size() == 2, "deleted again at once, unasked, and recorded for undo");
+    // Brought back once more, then deleted by another window: the redo has nothing to delete.
+    Check(undo() && w.bar.cached_folders_.size() == 1, "back again");
+    w.store.folders.clear();
+    w.bar.cached_folders_.clear();
+    const int writes = w.store.folder_writes;
+    Check(!w.bar.HandleRedoTabOperationShortcut() && w.bar.tab_undo_stack_.RedoSize("Default") == 0, "gone since: dropped");
+    Drain();
+    Check(w.store.folder_writes == writes && w.bar.toasts.size() == 2, "and nothing is asked of the store");
+    // A folder that holds only a subfolder is asked about as well, and one that holds a saved link is never deleted
+    // unasked: with no window to ask in, its redo is dropped.
+    D kept = Params({{"id", "k"}, {"spaceId", "s1"}});
+    kept.Set("items", base::ListValue{Params({{"id", "l1"}, {"url", "https://saved.test/"}})});
+    for (const D& folder : {kept, Params({{"id", "p"}, {"spaceId", "s1"}}),
+                            Params({{"id", "p-sub"}, {"spaceId", "s1"}, {"parentId", "p"}})}) {
+      w.store.folders.Append(folder);
+      w.bar.cached_folders_.Append(folder);
+    }
+    zan::TabRedoEntry again;
+    again.kind = zan::TabUndoOpKind::kDeleteFolder;
+    again.folder_id = "k";
+    w.bar.tab_undo_stack_.PushRedo("Default", again);
+    again.folder_id = "p";
+    w.bar.tab_undo_stack_.PushRedo("Default", again);
+    Check(w.bar.HandleRedoTabOperationShortcut() &&
+              w.bar.shell_view_->asked == std::vector<std::string>{"confirmDeleteFolder all p"} &&
+              w.bar.tab_undo_stack_.RedoSize("Default") == 2, "a folder holding only a subfolder is asked about");
+    // (a press drops the one redo it cannot ask about and is taken: the redo under it is the next press's)
+    w.bar.shell_view_.reset();
+    Check(w.bar.HandleRedoTabOperationShortcut() && w.bar.tab_undo_stack_.RedoSize("Default") == 1,
+          "no window to ask in: that redo is dropped, and it alone");
+    Check(w.bar.HandleRedoTabOperationShortcut() && w.bar.tab_undo_stack_.RedoSize("Default") == 0 &&
+              !w.bar.HandleRedoTabOperationShortcut(), "the next press drops the next, and one after has none to take");
+    Drain();
+    Check(w.store.folders.size() == 3 && w.store.folder_writes == writes, "the folders stay");
+    // What another Profile's folder write left is not this window's to show, nor its folders this Profile's.
+    D others_write;
+    others_write.Set("folders", base::ListValue{});
+    w.bar.TakeFolderWrite("Other", others_write);
+    Check(w.bar.cached_folders_.size() == 3 && !w.bar.FindFolder("Other", "k", nullptr) &&
+              w.bar.FindFolder("Default", "k", nullptr), "folders are kept and found per Profile");
+  }
+  {  // Where the store, another window or the window itself is not as the deleting window last saw them: a restore
+     // not written (the disk, or no room left in the Profile's file) is still there to undo; a folder seen empty here
+     // that holds something saved by now is not deleted unasked, by its redo or by its menu's Unpack; a Profile whose
+     // folders are not read yet loses no redo; a UI library that cannot ask is not asked, and that redo alone is
+     // dropped; a deletion answered after the window turned to another Profile is not said over that one.
+    World w;
+    w.bar.shell_view_ = std::make_unique<zan::ShellView>();
+    const D empty = Params({{"id", "e"}, {"name", "Empty"}, {"spaceId", "s1"}});
+    w.store.folders.Append(empty);
+    w.bar.cached_folders_.Append(empty);
+    Drain();
+    const auto undo = [&] {
+      auto entry = w.bar.tab_undo_stack_.Pop("Default");
+      const bool asked = entry && w.bar.UndoDeleteFolder("Default", entry->delete_folder);
+      Drain();
+      return asked;
+    };
+    w.bar.DeleteFolderForUser("Default", "e", false, base::DoNothing());
+    Drain();
+    for (const char* not_written : {"disk_write_failed", "payload_too_large"}) {
+      w.store.fail_restore = not_written;
+      Check(undo() && w.store.folders.empty() && w.bar.cached_folders_.empty() &&
+                w.bar.tab_undo_stack_.Size("Default") == 1 && w.bar.tab_undo_stack_.RedoSize("Default") == 0,
+            "a restore not written: nothing back, nothing to redo, and the deletion still there to undo");
+    }
+    w.store.fail_restore.clear();
+    Check(undo() && w.store.folders.size() == 1 && w.bar.cached_folders_.size() == 1 &&
+              w.bar.tab_undo_stack_.Empty("Default") && w.bar.tab_undo_stack_.RedoSize("Default") == 1,
+          "undone again, the folder is back");
+    // Another window puts a subfolder in it, which this window has not read yet.
+    w.store.folders.Append(Params({{"id", "e-sub"}, {"spaceId", "s1"}, {"parentId", "e"}}));
+    const size_t toasts = w.bar.toasts.size();
+    Check(w.bar.HandleRedoTabOperationShortcut(), "the redo of the folder seen empty is taken");
+    Drain();
+    Check(w.store.folders.size() == 2 && w.bar.toasts.size() == toasts && w.bar.tab_undo_stack_.Empty("Default") &&
+              w.bar.shell_view_->asked == std::vector<std::string>{"confirmDeleteFolder all e"} &&
+              w.bar.tab_undo_stack_.RedoSize("Default") == 1,
+          "holding something saved by now, it is asked about and nothing is deleted");
+    // (its menu's Unpack, `deleteFolder` with `onlyIfEmpty`, is refused as that redo is, and asked about in its place)
+    w.bar.shell_view_->asked.clear();
+    w.bar.Dispatch("deleteFolder", Params({{"id", "e"}, {"onlyIfEmpty", true}}));
+    Drain();
+    Check(w.bar.reply == "folder_not_empty" && w.store.folders.size() == 2 && w.bar.toasts.size() == toasts &&
+              w.bar.tab_undo_stack_.Empty("Default") && w.bar.tab_undo_stack_.RedoSize("Default") == 1 &&
+              w.bar.shell_view_->asked == std::vector<std::string>{"confirmDeleteFolder all e"},
+          "its menu's Unpack: asked about, nothing deleted, and its redo left");
+    // (a UI library that cannot ask about a folder the host names is not asked: once the window has read the
+    // subfolder, the redo has no way to go and is dropped, the folder kept)
+    zan::ZanInvarLoader::ForSidebar()->capabilities = 0;
+    w.bar.shell_view_->asked.clear();
+    Check(w.bar.HandleRedoTabOperationShortcut(), "seen empty still, its redo is tried again");
+    Drain();
+    Check(w.store.folders.size() == 2 && w.bar.shell_view_->asked.empty() &&
+              w.bar.tab_undo_stack_.RedoSize("Default") == 1, "refused again, with no dialog to ask in");
+    w.bar.cached_folders_ = w.store.folders.Clone();
+    const int writes = w.store.folder_writes;
+    // (with a closed tab's redo under it, which that press must not run in its place)
+    auto unaskable = w.bar.tab_undo_stack_.PopRedo("Default");
+    zan::TabRedoEntry closed;
+    closed.kind = zan::TabUndoOpKind::kCloseTab;
+    closed.close_tab.tab_ids = {7};
+    w.bar.tab_undo_stack_.PushRedo("Default", closed);
+    w.bar.tab_undo_stack_.PushRedo("Default", *unaskable);
+    Check(w.bar.HandleRedoTabOperationShortcut() && w.bar.shell_view_->asked.empty() && w.bar.tab_redos == 0 &&
+              w.bar.tab_undo_stack_.RedoSize("Default") == 1,
+          "a library that cannot ask: the redo is dropped, and the one under it is not run in its place");
+    Drain();
+    Check(w.store.folders.size() == 2 && w.store.folder_writes == writes, "and the folder stays");
+    Check(w.bar.HandleRedoTabOperationShortcut() && w.bar.tab_redos == 1 &&
+              w.bar.tab_undo_stack_.RedoSize("Default") == 0, "the redo under it is the next press's");
+    zan::ZanInvarLoader::ForSidebar()->capabilities = ZAN_INVAR_CAP_FOLDER_DELETE_ASK;
+    // A restore refused for what it is (its Profile's state gone) has nothing more to undo.
+    w.bar.DeleteFolderForUser("Default", "e", false, base::DoNothing());
+    Drain();
+    w.store.fail_restore = "profile_not_found";
+    Check(w.store.folders.empty() && undo() && w.store.folders.empty() && w.bar.tab_undo_stack_.Empty("Default") &&
+              w.bar.tab_undo_stack_.RedoSize("Default") == 0, "a restore refused for good is not kept");
+    w.store.fail_restore.clear();
+    // The window turned to a Profile whose folders it has not read yet: its redo stays, and nothing is done.
+    zan::TabRedoEntry again;
+    again.kind = zan::TabUndoOpKind::kDeleteFolder;
+    again.folder_id = "e";
+    w.bar.tab_undo_stack_.PushRedo("Default", again);
+    w.bar.cached_favorites_profile_id_.clear();
+    const int writes_unread = w.store.folder_writes;
+    Check(w.bar.HandleRedoTabOperationShortcut() && w.bar.tab_undo_stack_.RedoSize("Default") == 1,
+          "folders not read yet: the redo is kept");
+    Drain();
+    Check(w.store.folder_writes == writes_unread && w.bar.shell_view_->asked.empty(), "and nothing is asked or deleted");
+    w.bar.cached_favorites_profile_id_ = "Default";
+    // (nor where the read of them failed: an empty list that says nothing of the folder)
+    w.bar.folders_loaded_for_profile_ = false;
+    Check(w.bar.HandleRedoTabOperationShortcut() && w.bar.tab_undo_stack_.RedoSize("Default") == 1,
+          "folders that could not be read: the redo is kept");
+    Drain();
+    Check(w.store.folder_writes == writes_unread && w.bar.shell_view_->asked.empty(), "and nothing is asked or deleted then");
+    w.bar.folders_loaded_for_profile_ = true;
+    w.bar.tab_undo_stack_.DropRedo("Default");
+    // Deleted, and the window turned to another Profile before the store answered.
+    w.store.folders.Append(empty);
+    w.bar.cached_folders_ = w.store.folders.Clone();
+    const size_t said = w.bar.toasts.size();
+    w.bar.DeleteFolderForUser("Default", "e", false, base::DoNothing());
+    w.bar.profile_id_ = "Other";
+    w.bar.cached_favorites_profile_id_.clear();
+    Drain();
+    Check(w.store.folders.empty() && w.bar.toasts.size() == said && w.bar.tab_undo_stack_.Size("Default") == 1 &&
+              w.bar.tab_undo_stack_.Empty("Other"),
+          "answered after the window turned to another Profile: recorded under its own, and not said over the other");
+    // (nor is one refused by then, for the saved link it holds, asked about over the other Profile)
+    D held = Params({{"id", "h"}, {"spaceId", "s1"}});
+    held.Set("items", base::ListValue{Params({{"id", "l1"}, {"url", "https://saved.test/"}})});
+    w.store.folders.Append(held);
+    w.bar.profile_id_ = "Default";
+    w.bar.shell_view_->asked.clear();
+    w.bar.Dispatch("deleteFolder", Params({{"id", "h"}, {"onlyIfEmpty", true}}));
+    w.bar.profile_id_ = "Other";
+    Drain();
+    Check(w.bar.reply == "folder_not_empty" && w.store.folders.size() == 1 && w.bar.shell_view_->asked.empty(),
+          "refused after the window turned to another Profile: kept, and not asked about over the other");
+  }
+  {  // A UI library from before `onlyIfEmpty` (it has no ZAN_INVAR_CAP_FOLDER_DELETE_ASK) names only the folder, for
+     // its menu's Unpack as for a deletion it asked about: what this window last read of the folder stands in for what
+     // that library saw. Read empty, it goes only while nothing is saved in it, and there is no dialog to ask in;
+     // read holding something saved, it goes with its subfolders. What a library says is taken before that, and one
+     // with the bit at its word.
+    World w;
+    w.bar.shell_view_ = std::make_unique<zan::ShellView>();
+    zan::ZanInvarLoader::ForSidebar()->capabilities = 0;
+    const D folder = Params({{"id", "f"}, {"name", "Seen empty"}, {"spaceId", "s1"}});
+    const D sub = Params({{"id", "f-sub"}, {"spaceId", "s1"}, {"parentId", "f"}});
+    const D other = Params({{"id", "o"}, {"spaceId", "s1"}});
+    D linked = folder.Clone();
+    linked.Set("items", base::ListValue{Params({{"id", "l1"}, {"url", "https://saved.test/"}})});
+    const auto refused = [&](D named, const char* what) {
+      w.bar.Dispatch("deleteFolder", std::move(named));
+      Drain();
+      Check(w.bar.reply == "folder_not_empty" && w.store.folders.size() == 2 && w.bar.shell_view_->asked.empty() &&
+                w.bar.toasts.empty() && w.bar.tab_undo_stack_.Empty("Default"), what);
+    };
+    // Another window's undo puts its subfolder back, which this window has not read yet.
+    w.bar.cached_folders_.Append(folder);
+    w.store.folders.Append(folder);
+    w.store.folders.Append(sub);
+    refused(Params({{"id", "f"}}), "an older library's Unpack, a subfolder put back since: nothing deleted or asked");
+    // (so with a link saved in it since, beside a folder of its own that the window has read)
+    w.bar.cached_folders_.Append(other);
+    w.store.folders.clear();
+    w.store.folders.Append(linked);
+    w.store.folders.Append(other);
+    refused(Params({{"id", "f"}}), "an older library's Unpack, a link saved in it since: nothing deleted or asked");
+    // (what a request says of the folder is taken before what the window has read of it, whatever its library)
+    w.bar.cached_folders_ = w.store.folders.Clone();
+    refused(Params({{"id", "f"}, {"onlyIfEmpty", true}}), "`onlyIfEmpty` is kept to without the bit as well");
+    // Read holding the link, it was asked about in that library, or is its Settings' trash: it goes, and with the
+    // subfolder put in it since, as the dialog's Delete of a library with the bit does.
+    w.store.folders.Append(sub);
+    w.bar.Dispatch("deleteFolder", Params({{"id", "f"}}));
+    Drain();
+    Check(w.bar.reply == "ok" && w.store.folders.size() == 1 && w.bar.toasts.size() == 1 &&
+              w.bar.tab_undo_stack_.Size("Default") == 1 && w.bar.shell_view_->asked.empty(),
+          "an older library's deletion of a folder read holding something saved goes with its subfolders");
+    // Empty as read and as saved, its Unpack goes at once.
+    w.store.folders.Append(folder);
+    w.bar.cached_folders_ = w.store.folders.Clone();
+    w.bar.Dispatch("deleteFolder", Params({{"id", "f"}}));
+    Drain();
+    Check(w.bar.reply == "ok" && w.store.folders.size() == 1 && w.bar.toasts.size() == 2,
+          "an older library's Unpack of a folder still empty goes at once");
+    // A library with the bit says `onlyIfEmpty` itself: naming only the folder is its dialog's Delete, whatever this
+    // window has read of the folder.
+    zan::ZanInvarLoader::ForSidebar()->capabilities = ZAN_INVAR_CAP_FOLDER_DELETE_ASK;
+    w.store.folders.Append(folder);
+    w.bar.cached_folders_ = w.store.folders.Clone();
+    w.store.folders.Append(sub);
+    w.bar.Dispatch("deleteFolder", Params({{"id", "f"}}));
+    Drain();
+    Check(w.bar.reply == "ok" && w.store.folders.size() == 1 && w.bar.toasts.size() == 3,
+          "a library with the bit is taken at its word: no `onlyIfEmpty` is a deletion it asked about");
   }
   {  // Download commands carry download IDs, not tab IDs: OpenHeldBackPins must leave `id` intact and open 0 tabs.
     World w;
