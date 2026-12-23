@@ -115,7 +115,7 @@ pub fn shell_icon_names() -> Array[String] {
   names
 }
 
-///| The name of the icon pack this build draws: "central" or "invar".
+///| The name of the icon pack this build draws: "invar-icons", "central", or "invar".
 pub fn shell_icon_pack() -> String {
   icon_pack::pack_name()
 }

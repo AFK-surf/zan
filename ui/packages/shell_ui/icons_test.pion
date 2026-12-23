@@ -13,6 +13,13 @@ test "every icon Zan draws comes from this build's icon pack and has outlines" {
         }
       }
       debug_assert(found, "\{name} is missing from ui/scripts/icon_map.txt: a Central build would draw invar's glyph")
+    } else if shell_icon_pack() == "invar-icons" {
+      let scale = 16.0 / 24.0
+      let stroke = 1.75 * icon_pack::pack_stroke_ratio() * scale
+      debug_assert(
+        icon_pack::pack_shapes(name, scale, 0x01010100L, stroke) is Some(_),
+        "\{name} is missing from invar-icons adapter: an invar-icons build would fall back to invar's old glyph",
+      )
     }
   }
   debug_assert(shell_icon_filled("star") == "star-filled" && shell_icon_filled("star-filled") == "star-filled", "filled")
