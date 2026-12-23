@@ -163,7 +163,7 @@ mkdir -p "$GATE_TMP"
 # preserving deterministic output order (shell gates first, then auto-discovered tests).
 ROOT="$ROOT" CXX="$CXX_BIN" GATE_DIR="$GATE_DIR" TMPDIR="$GATE_TMP" \
 PR_BUDGET_BASE="$PR_BUDGET_BASE" SANITIZE_FLAGS_STR="${SANITIZE_FLAGS[*]:-}" python3 - <<'PY'
-import glob, os, re, subprocess, sys
+import glob, os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 root = os.environ["ROOT"]
@@ -229,10 +229,14 @@ budget_cmd = ["bash", f"{root}/ui/scripts/check-pr-budget.sh"]
 if pr_budget_base:
     budget_cmd.extend(["--require-base", pr_budget_base])
 
+skip_pr_budget = os.environ.get("ZAN_SKIP_PR_BUDGET") == "1" and not pr_budget_base
 tasks = [
     ("audit-surface-theme", f"{root}/ui/scripts/audit-surface-theme.sh", [["bash", f"{root}/ui/scripts/audit-surface-theme.sh"]], False),
-    ("check-pr-budget", f"{root}/ui/scripts/check-pr-budget.sh", [budget_cmd], False),
 ]
+if skip_pr_budget:
+    print("check-pr-budget: skipped (ZAN_SKIP_PR_BUDGET=1; covered by pr-redlines.yml)", flush=True)
+else:
+    tasks.append(("check-pr-budget", f"{root}/ui/scripts/check-pr-budget.sh", [budget_cmd], False))
 for src in cc_tests:
     base = os.path.basename(src)
     name = base[:-3]
@@ -256,6 +260,7 @@ def start_order(item):
 
 def run_task(item):
     name, cmds, is_unit_test = item
+    started = time.monotonic()
     out_chunks = []
     def capture(cmd):
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
@@ -271,12 +276,12 @@ def run_task(item):
                 out_chunks.append(exc.stdout if isinstance(exc.stdout, str) else exc.stdout.decode("utf-8", "replace"))
             label = f"C++20 unit test '{name}'" if is_unit_test else f"offline gate '{name}'"
             out_chunks.append(f"ERROR: {label} timed out after 180s\n")
-            return (name, 124, "".join(out_chunks), is_unit_test)
+            return (name, 124, "".join(out_chunks), is_unit_test, time.monotonic() - started)
         if out:
             out_chunks.append(out)
         if rc != 0:
-            return (name, rc, "".join(out_chunks), is_unit_test)
-    return (name, 0, "".join(out_chunks), is_unit_test)
+            return (name, rc, "".join(out_chunks), is_unit_test, time.monotonic() - started)
+    return (name, 0, "".join(out_chunks), is_unit_test, time.monotonic() - started)
 
 workers = max(1, min(os.cpu_count() or 2, 4))
 indexed = list(enumerate(tasks))
@@ -289,9 +294,10 @@ with ThreadPoolExecutor(max_workers=workers) as pool:
 
 failed = False
 unit_count = 0
-for name, rc, output, is_unit_test in results:
+for name, rc, output, is_unit_test, seconds in results:
     if is_unit_test:
         unit_count += 1
+    print(f"=== {name} (rc={rc}, {seconds:.1f}s) ===", flush=True)
     if output:
         sys.stdout.write(output)
         sys.stdout.flush()
@@ -299,14 +305,18 @@ for name, rc, output, is_unit_test in results:
         label = f"C++20 unit test '{name}'" if is_unit_test else f"offline gate '{name}'"
         sys.stderr.write(f"ERROR: {label} failed with exit code {rc}\n")
         failed = True
+slowest = ", ".join(
+    f"{name} {seconds:.1f}s"
+    for name, _, _, _, seconds in sorted(results, key=lambda r: -r[4])[:5]
+)
 cas = cas_summary(cas_stats_dir)
 if failed:
-    print(f"CPP20_OFFLINE_TESTS_FAILED ({cas})")
+    print(f"CPP20_OFFLINE_TESTS_FAILED ({cas}; slowest: {slowest})")
     sys.exit(1)
 if os.environ.get(CAS_DIR_ENV) and os.environ.get(CAS_PRUNE_ENV) == "1":
     removed_m, removed_b, kept = cas_prune_unused(os.environ[CAS_DIR_ENV], cas_stats_dir)
     cas += f" pruned={removed_m}/{removed_b} kept={kept / 1048576:.1f}MB"
-print(f"CPP20_OFFLINE_TESTS_OK: {unit_count}/{unit_count} passed (auto-discovered, {workers}-way parallel; {cas})")
+print(f"CPP20_OFFLINE_TESTS_OK: {unit_count}/{unit_count} passed (auto-discovered, {workers}-way parallel; {cas}; slowest: {slowest})")
 PY
 fi
 if [ "$STEPS" = offline ]; then

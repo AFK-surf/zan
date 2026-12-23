@@ -44,6 +44,7 @@ Compiles and executes five probes under `-std=c++20 -Wall -Wextra -Werror`
      no translucent_surface_fallback on topbar, retired clip files stay retired).
 """
 
+import concurrent.futures
 import json
 import pathlib
 import tempfile
@@ -2889,14 +2890,27 @@ int main() {{
 
 def main() -> None:
     compiler = cxx_compiler()
+    probes = (
+        run_policy_probe,
+        run_hittest_and_host_probe,
+        run_controller_probe,
+        run_curtain_probe,
+        run_curtain_split_preview_interop_probe,
+        run_hooks_and_manifest_probe,
+    )
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)
-        run_policy_probe(compiler, tmp)
-        run_hittest_and_host_probe(compiler, tmp)
-        run_controller_probe(compiler, tmp)
-        run_curtain_probe(compiler, tmp)
-        run_curtain_split_preview_interop_probe(compiler, tmp)
-        run_hooks_and_manifest_probe(compiler, tmp)
+
+        def _run(probe):
+            probe_dir = tmp / probe.__name__
+            probe_dir.mkdir()
+            probe(compiler, probe_dir)
+
+        # Cap at 2 workers so Lane B stays within 4 CPUs alongside Lane A on Windows runners.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(_run, probe) for probe in probes]
+            for fut in futs:
+                fut.result()
     print("COMPACT_HEADER_POLICY_TEST_PASS")
 
 
