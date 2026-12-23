@@ -98,17 +98,20 @@ def _wrap_hwnd(h):
 
 
 REMOTE_SURFACE_CLASS = "ZanRemoteInputViewWin"
+REMOTE_MISS_BACKOFF_S = 0.5
 
 
 class DesktopInput:
-    def __init__(self, pid):
+    def __init__(self, pid, *, allow_remote=True):
         self.pid = pid
         self.desktop = Desktop(backend="uia")
         self._user32 = windll.user32
         self._last_click = None
+        self._allow_remote = allow_remote
+        self._remote_miss_until = {}
 
     def _root_entries(self):
-        local_entries = []
+        entries = []
         top_windows = []
 
         def top(hwnd, _):
@@ -121,6 +124,17 @@ class DesktopInput:
                     raise
 
         win32gui.EnumWindows(top, None)
+        miss_until = getattr(self, "_remote_miss_until", None)
+        if miss_until is None:
+            miss_until = {}
+            self._remote_miss_until = miss_until
+        allow_remote = getattr(self, "_allow_remote", True)
+        live_top = set(top_windows)
+        for stale in list(miss_until):
+            if stale not in live_top:
+                del miss_until[stale]
+
+        now = time.monotonic()
         for top_hwnd in top_windows:
             handles = []
 
@@ -140,16 +154,16 @@ class DesktopInput:
             except Exception as error:
                 if not _is_invalid_window_handle(error):
                     raise
-            for handle in handles:
-                root = _wrap_hwnd(handle)
-                if root is not None:
-                    local_entries.append((top_hwnd, root))
+            if handles:
+                miss_until.pop(top_hwnd, None)
+                for handle in handles:
+                    root = _wrap_hwnd(handle)
+                    if root is not None:
+                        entries.append((top_hwnd, root))
+                continue
 
-        if local_entries:
-            return local_entries
-
-        remote_entries = []
-        for top_hwnd in top_windows:
+            if not allow_remote:
+                continue
             try:
                 if win32gui.GetClassName(top_hwnd) != "Chrome_WidgetWin_1":
                     continue
@@ -157,16 +171,23 @@ class DesktopInput:
                 if _is_invalid_window_handle(error):
                     continue
                 raise
+            if now < miss_until.get(top_hwnd, 0.0):
+                continue
             wrapper = _wrap_hwnd(top_hwnd)
             if wrapper is None:
                 continue
             try:
                 surfaces = wrapper.descendants(class_name=REMOTE_SURFACE_CLASS)
             except (COMError, KeyError, ElementNotFoundError):
+                miss_until[top_hwnd] = now + REMOTE_MISS_BACKOFF_S
                 continue
+            if not surfaces:
+                miss_until[top_hwnd] = now + REMOTE_MISS_BACKOFF_S
+                continue
+            miss_until.pop(top_hwnd, None)
             for surface in surfaces:
-                remote_entries.append((top_hwnd, surface))
-        return remote_entries
+                entries.append((top_hwnd, surface))
+        return entries
 
     def roots(self):
         return [root for _, root in self._root_entries()]

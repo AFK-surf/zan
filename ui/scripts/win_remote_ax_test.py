@@ -129,6 +129,29 @@ int main() {
   assert(tree.ApplyWireUpdate(clipped));
   assert(tree.ResolveBounds(2).offscreen);
 
+  // Transparent-node recursion stops at depth 64 while shallower chains still flatten.
+  std::string deep;
+  deep += row({"T", "1", "0"});
+  deep += row({"N", "0", "Group", "", "0", "0", "300", "300", "", "", "", "", "", "", "", "0", "1"});
+  for (int i = 1; i <= 70; ++i) {
+    deep += row({"N", std::to_string(i), "Group", "v", "0", "0", "300", "300", "", "", "", "", "", "", "", "0",
+                 std::to_string(i + 1)});
+  }
+  deep += row({"N", "71", "Button", "", "0", "0", "80", "24", "TooDeep", "", "", "", "", "", "a", "701", ""});
+  assert(tree.ApplyWireUpdate(deep));
+  assert(tree.ShownChildren(0).empty());
+
+  std::string shallow;
+  shallow += row({"T", "1", "0"});
+  shallow += row({"N", "0", "Group", "", "0", "0", "300", "300", "", "", "", "", "", "", "", "0", "1"});
+  for (int i = 1; i <= 10; ++i) {
+    shallow += row({"N", std::to_string(i), "Group", "v", "0", "0", "300", "300", "", "", "", "", "", "", "", "0",
+                    std::to_string(i + 1)});
+  }
+  shallow += row({"N", "11", "Button", "", "0", "0", "80", "24", "Reachable", "", "", "", "", "", "a", "702", ""});
+  assert(tree.ApplyWireUpdate(shallow));
+  assert((tree.ShownChildren(0) == std::vector<int32_t>{11}));
+
   // Action JSON formatting and escaping (including negative tree widget IDs).
   assert(RemoteAxTree::FormatActionJson(2, 0, "activate").empty());
   assert(RemoteAxTree::FormatActionJson(2, 101, "activate") ==
@@ -470,6 +493,25 @@ int main() {
   assert(ax.virtual_children().size() == 1);
   assert(ax.active_descendant_ == ax.virtual_children()[0].get());
 
+  // Deep visible nesting is capped at depth 64 without stack overflow.
+  std::string deep_vis;
+  deep_vis += row({"T", "1", "0"});
+  deep_vis += row({"N", "0", "Group", "", "0", "0", "300", "300", "", "", "", "", "", "", "", "0", "1"});
+  for (int i = 1; i <= 70; ++i) {
+    deep_vis += row({"N", std::to_string(i), "Group", "", "0", "0", "300", "300",
+                     "L" + std::to_string(i), "", "", "", "", "", "", "0",
+                     i < 70 ? std::to_string(i + 1) : ""});
+  }
+  assert(tree.ApplyWireUpdate(deep_vis));
+  view.SyncAxTree(tree);
+  int depth_seen = 0;
+  views::AXVirtualView* cur = ax.virtual_children().empty() ? nullptr : ax.virtual_children()[0].get();
+  while (cur) {
+    ++depth_seen;
+    cur = cur->children().empty() ? nullptr : cur->children()[0].get();
+  }
+  assert(depth_seen == 65);
+
   view.ClearAxTree();
   assert(ax.virtual_children().empty() && ax.active_descendant_ == nullptr);
   return 0;
@@ -609,14 +651,23 @@ class WinRemoteAxTest(unittest.TestCase):
         self.assertIn("&RemoteHostWin::OnSetAxTree", GPU_WIN_CC)
         self.assertIn("ax_trees_", GPU_WIN_CC)
         self.assertIn("loader->detach_ = &DetachWinRemoteSurfaceThunk;", GPU_WIN_CC)
+        attach_view_body = GPU_WIN_CC.split("bool AttachView(", 1)[1].split("void SyncViewBounds(", 1)[0]
+        self.assertLess(attach_view_body.index("DetachView(sid);"), attach_view_body.index("ax_trees_.find(sid)"))
+        self.assertLess(
+            attach_view_body.index("input_views_[sid] = host->AddChildView("),
+            attach_view_body.index("input_views_[sid]->SyncAxTree(it->second);"),
+        )
         detach_view_body = GPU_WIN_CC.split("void DetachView(int32_t sid)", 1)[1].split("void OnSurfaceDetached(", 1)[0]
         self.assertNotIn("ax_trees_.erase(sid)", detach_view_body)
         on_detached_body = GPU_WIN_CC.split("void OnSurfaceDetached(int32_t sid)", 1)[1].split("void SetTopResizePassthroughDip(", 1)[0]
         self.assertIn("DetachView(sid);", on_detached_body)
         self.assertIn("ax_trees_.erase(sid);", on_detached_body)
         self.assertIn("api_->detach(sid);", on_detached_body)
+        finish_trip_body = GPU_WIN_CC.split("void FinishTrip()", 1)[1].split("void Rebind(", 1)[0]
+        self.assertIn("ax_trees_.clear();", finish_trip_body)
         self.assertIn("iv_remote_input_ax_action", REMOTE_WIN_CPP)
         self.assertIn('REMOTE_SURFACE_CLASS = "ZanRemoteInputViewWin"', WINDOWS_PY.read_text(encoding="utf-8"))
+        self.assertIn('allow_remote=_WIN_REMOTE_MODE != "disable"', PROFILES_PY)
         zan_target = BUILD_GN.split('source_set("zan")', 1)[1]
         win_gn = zan_target.split("} else if (is_win) {", 1)[1].split("} else {", 1)[0]
         self.assertIn("zan_remote_ax_tree.h", win_gn)
@@ -627,9 +678,9 @@ class WinRemoteAxTest(unittest.TestCase):
         self.assertIn("zan_invar_gpu.dll", BROWSER_DESKTOPS_YML)
         self.assertIn("--win-remote-mode disable", BROWSER_DESKTOPS_YML)
 
-    def test_windows_py_local_and_remote_root_discovery(self):
+    def test_windows_py_local_remote_and_mixed_root_discovery(self):
         local_cls = "mb" + "ui"
-        # 1. Local ADR-007 mode: local child HWND wins and never walks UIA on sibling helper windows.
+        # 1. Explicit disable mode (--win-remote-mode disable): 0 UIA walks even on sibling Chrome_WidgetWin_1.
         mod, _, _, calls = load_windows_module_with_stubs(
             top_windows=[100, 200, 300],
             child_map={100: [101], 200: [201], 300: []},
@@ -642,30 +693,57 @@ class WinRemoteAxTest(unittest.TestCase):
             },
             uia_surfaces={300: ("com_error", -2147467259)},
         )
-        d = mod.DesktopInput(4242)
+        d = mod.DesktopInput(4242, allow_remote=False)
         self.assertEqual([r.handle for r in d.roots()], [101, 201])
         self.assertEqual([r.handle for r in d.foreground_roots(100)], [101])
         self.assertEqual([r.handle for r in d.foreground_roots(200)], [201])
         self.assertEqual(calls, [])
 
-        # 2. Remote ADR-012 mode: zero local child HWNDs -> discover ZanRemoteInputViewWin under Chrome_WidgetWin_1.
-        s1_sidebar = types.SimpleNamespace(name="sidebar-1", handle=0)
-        s1_overlay = types.SimpleNamespace(name="overlay-1", handle=0)
-        s2_sidebar = types.SimpleNamespace(name="sidebar-2", handle=0)
+        # 2. Local mode with default allow_remote=True: main windows with local child HWNDs do 0 UIA walks,
+        #    and an empty helper Chrome_WidgetWin_1 backs off instead of walking UIA on every poll.
         mod, _, _, calls = load_windows_module_with_stubs(
-            top_windows=[100, 200, 300],
-            child_map={100: [], 200: [], 300: []},
-            class_map={100: "Chrome_WidgetWin_1", 200: "Chrome_WidgetWin_1", 300: "OtherClass"},
-            uia_surfaces={100: [s1_sidebar, s1_overlay], 200: [s2_sidebar]},
+            top_windows=[100, 300],
+            child_map={100: [101], 300: []},
+            class_map={100: "Chrome_WidgetWin_1", 101: local_cls, 300: "Chrome_WidgetWin_1"},
+            uia_surfaces={100: ["never-walked"], 300: []},
         )
         d = mod.DesktopInput(4242)
-        self.assertEqual(d.roots(), [s1_sidebar, s1_overlay, s2_sidebar])
+        self.assertEqual([r.handle for r in d.roots()], [101])
+        self.assertEqual([r.handle for r in d.roots()], [101])
+        self.assertEqual([h for h, _ in calls], [300])
+        # Once backoff expires, a newly mounted remote surface on hwnd 300 is discovered.
+        d._remote_miss_until[300] = 0.0
+        self.assertEqual([r.handle for r in d.roots()], [101])
+        self.assertEqual([h for h, _ in calls], [300, 300])
+
+        # 3. Remote ADR-012 mode + local popup (context menu / space tip): per-window dispatch keeps
+        #    both the main window's remote ZanRemoteInputViewWin surfaces and the local popup root visible.
+        s1_sidebar = types.SimpleNamespace(name="sidebar-1", handle=0)
+        s1_overlay = types.SimpleNamespace(name="overlay-1", handle=0)
+        mod, _, _, calls = load_windows_module_with_stubs(
+            top_windows=[100, 200, 300],
+            child_map={100: [], 200: [201], 300: []},
+            class_map={
+                100: "Chrome_WidgetWin_1",
+                200: "Chrome_WidgetWin_1",
+                201: local_cls,
+                300: "OtherClass",
+            },
+            uia_surfaces={100: [s1_sidebar, s1_overlay], 200: ["never-walked"]},
+        )
+        d = mod.DesktopInput(4242)
+        roots = d.roots()
+        self.assertEqual(len(roots), 3)
+        self.assertIs(roots[0], s1_sidebar)
+        self.assertIs(roots[1], s1_overlay)
+        self.assertEqual(roots[2].handle, 201)
         self.assertEqual(d.foreground_roots(100), [s1_sidebar, s1_overlay])
-        self.assertEqual(d.foreground_roots(200), [s2_sidebar])
+        self.assertEqual([r.handle for r in d.foreground_roots(200)], [201])
         self.assertEqual(d.foreground_roots(0), [])
+        self.assertEqual([h for h, _ in calls], [100, 100, 100])
         self.assertTrue(all(kw.get("class_name") == "ZanRemoteInputViewWin" for _, kw in calls))
 
-        # 3. Remote mode skips both transient and non-transient COMError on helper/closing windows.
+        # 4. Remote mode skips both transient and non-transient COMError on helper/closing windows.
         s1_remote = types.SimpleNamespace(name="remote-win1", handle=0)
         mod, _, _, _ = load_windows_module_with_stubs(
             top_windows=[100, 200, 300],
