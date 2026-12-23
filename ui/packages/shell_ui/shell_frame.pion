@@ -6648,10 +6648,18 @@ fn build_sidebar_contents(
     let _ = p.fill().gap(SP_0).padding((edge, SP_0, SP_2, SP_0))
   })
   match swipe {
-    Some(sw) => sw.attach(pager, page, emit, fn() {
-      !covered() && !sidebar_taken_over(hooks) && dr.id.get() == "" && model.dock().sidebar_open && !shell_private_on() &&
-      !(hooks is Some(h) && h.space_swipe_held is Some(held) && held())
-    }, edge, match hooks { Some(h) => h.space_page, None => None })
+    Some(sw) => sw.attach(
+      pager,
+      page,
+      emit,
+      fn() {
+        !covered() && !sidebar_taken_over(hooks) && dr.id.get() == "" && model.dock().sidebar_open && !shell_private_on() &&
+        !(hooks is Some(h) && h.space_swipe_held is Some(held) && held())
+      },
+      edge,
+      match hooks { Some(h) => h.space_page, None => None },
+      slide_allowed=Some(fn() { !sidebar_taken_over(hooks) && model.dock().sidebar_open && !shell_private_on() }),
+    )
     None => ()
   }
   // (a private window has no Space: no name over its tabs, its Private mark in the divider below: Arc's Incognito)

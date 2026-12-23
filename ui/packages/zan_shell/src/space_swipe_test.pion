@@ -449,7 +449,7 @@ test "space swipe: the frame's color and the foot's Space icons go over to the S
   })
 }
 
-test "space swipe: landed, then another Space shown by a dot or a key: that Space's page at rest at once, swept again at once" {
+test "space swipe: landed, then another Space shown by a dot or a key: that Space's page slides in, and can be swept again at once" {
   with_zan_test_globals(fn() {
     let r = ss_rig(1)
     let rest_x = r.x("Home Today")
@@ -459,23 +459,26 @@ test "space swipe: landed, then another Space shown by a dot or a key: that Spac
     r.host_shows(2)
     r.t.run_for(600.0)
     r.at_rest(2, rest_x, "landed on Play")
-    // (Work shown from elsewhere before the host's wait would have ended)
+    // (Work shown from elsewhere: Work slides in from the left while Play slides out to the right, and a sweep interrupts it cleanly)
     r.host_shows(0)
     r.t.frame(ms=16.0)
-    r.at_rest(0, rest_x, "Work shown by a dot")
+    debug_assert(r.x("Work Today") < rest_x - 10.0, "Work slides in from the left (\{r.x("Work Today")})")
+    debug_assert(r.x("Play Today") > rest_x + 10.0, "Play slides out to the right (\{r.x("Play Today")})")
     r.sweep(ss_n(10, 6.0))
     r.t.frame(ms=16.0)
     debug_assert((r.x("Home Today") - (rest_x - 60.0 + 240.0)).abs() < 0.05, "Work swept toward Home at once (\{r.x("Home Today")})")
     r.lift(rest=60.0)
     r.t.run_for(600.0)
     r.at_rest(0, rest_x, "let go short")
-    // (a dot pressed while the page still goes onto a Space the host has not shown yet: that Space's page at rest)
+    // (a dot pressed while the page still goes onto a Space the host has not shown yet: cancels swipe commit and slides to the new Space)
     r.sweep(ss_n(15, 6.0))
     r.lift(rest=60.0)
     r.t.frame(ms=16.0)
     r.host_shows(2)
     r.t.frame(ms=16.0)
-    r.at_rest(2, rest_x, "a third Space shown mid-way")
+    debug_assert(r.x("Play Today") > rest_x + 10.0, "Play slides in from the right (\{r.x("Play Today")})")
+    r.t.run_for(300.0)
+    r.at_rest(2, rest_x, "a third Space shown mid-way settled")
     r.t.run_for(1200.0)
     r.at_rest(2, rest_x, "nothing comes back for it")
     r.t.dispose()
@@ -567,7 +570,7 @@ test "space swipe: a Space of a hundred tabs comes in with only the rows its pag
   })
 }
 
-test "space swipe: back to the Space it began on while the page still goes onto the next: that page at rest at once" {
+test "space swipe: back to the Space it began on while the page still goes onto the next: slides back cleanly and can be swept again at once" {
   with_zan_test_globals(fn() {
     let r = ss_rig(1)
     let rest_x = r.x("Home Today")
@@ -579,7 +582,7 @@ test "space swipe: back to the Space it began on while the page still goes onto 
     r.t.advance(80.0)
     r.host_shows(1)
     r.t.frame(ms=16.0)
-    r.at_rest(1, rest_x, "back to Home mid-way")
+    debug_assert(r.x("Home Today") < rest_x - 10.0, "Home slides back in from the left (\{r.x("Home Today")})")
     r.sweep(ss_n(10, -6.0))
     r.t.frame(ms=16.0)
     debug_assert((r.x("Work Today") - (rest_x + 60.0 - 240.0)).abs() < 0.05, "swept again at once (\{r.x("Work Today")})")
@@ -680,6 +683,131 @@ test "space swipe: discrete horizontal mouse wheel and Shift+wheel switch Spaces
     r.t.wheel_phase(120.0, 300.0, 0.0, 4, dx=40.0)
     debug_assert(r.switches() == ["s2", "s1"], "Library open blocks wheel switch")
     debug_assert(r.t.haptics() == [], "still no haptic after all wheel cases")
+    r.t.dispose()
+  })
+}
+
+
+test "space switch slide: dot click or host switch slides in target direction (light & dark, adjacent & jump), settles idle with zero faults" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let r = ss_rig(0, dark~)
+      let rest_x = r.x("Work Today")
+      // 1. Work (0) -> Home (1): Home enters from right, Work exits to left, monotonic every frame with zero overshoot.
+      r.host_shows(1)
+      let mut last = rest_x + 240.0
+      for f in 0..<15 {
+        r.t.frame(ms=16.0)
+        let hx = r.x("Home Today")
+        debug_assert(hx >= rest_x - 0.05 && hx <= last + 0.01, "dark=\{dark} 0->1 frame \{f}: Home \{last} -> \{hx}")
+        if f < 8 {
+          let wx = r.x("Work Today")
+          debug_assert((wx - (hx - 240.0)).abs() < 0.1, "dark=\{dark} 0->1 frame \{f}: Work sits 240pt left of Home (\{wx} vs \{hx})")
+        }
+        if f == 3 {
+          debug_assert(r.t.contrast_faults().length() == 0, "dark=\{dark} mid-slide contrast: \{r.t.contrast_faults().join(" | ")}")
+          debug_assert(r.t.fanout_faults().length() == 0, "dark=\{dark} mid-slide fanout: \{r.t.fanout_faults().join(" | ")}")
+        }
+        last = hx
+      }
+      r.t.run_for(120.0)
+      r.at_rest(1, rest_x, "dark=\{dark} 0->1 settled")
+      debug_assert(r.t.idle_said() is None, "dark=\{dark} 0->1 idle at rest")
+      // 2. Home (1) -> Work (0): Work enters from left, Home exits to right.
+      r.host_shows(0)
+      r.t.frame(ms=16.0)
+      debug_assert(r.x("Work Today") < rest_x - 10.0 && r.x("Home Today") > rest_x + 10.0, "dark=\{dark} 1->0 slides left-to-right")
+      r.t.run_for(300.0)
+      r.at_rest(0, rest_x, "dark=\{dark} 1->0 settled")
+      // 3. Non-adjacent jump Work (0) -> Play (2): slides by 1 page width, Home is never drawn.
+      r.host_shows(2)
+      r.t.frame(ms=16.0)
+      let px = r.x("Play Today")
+      debug_assert(px > rest_x + 10.0 && px < rest_x + 240.0, "dark=\{dark} 0->2 Play enters from right (\{px})")
+      debug_assert((r.x("Work Today") - (px - 240.0)).abs() < 0.1, "dark=\{dark} 0->2 Work exits left")
+      debug_assert(r.at("Home Today") is None, "dark=\{dark} 0->2 intermediate Home never drawn")
+      r.t.run_for(300.0)
+      r.at_rest(2, rest_x, "dark=\{dark} 0->2 settled")
+      debug_assert(r.t.idle_said() is None, "dark=\{dark} 0->2 idle at rest")
+      r.t.dispose()
+    }
+  })
+}
+
+test "space switch slide: mid-slide reversal continues seamlessly without jump, and reduced motion / deleted Space / Library skip slide" {
+  with_zan_test_globals(fn() {
+    // 1. Mid-slide reversal: Work -> Play, reverse to Work at 64ms -> Work continues from its live left offset (no jump to -240).
+    let r = ss_rig(0)
+    let rest_x = r.x("Work Today")
+    r.host_shows(2)
+    r.t.frame(ms=16.0)
+    r.t.frame(ms=16.0)
+    r.t.frame(ms=16.0)
+    r.t.frame(ms=16.0)
+    let work_before = r.x("Work Today")
+    debug_assert(work_before < rest_x - 40.0 && work_before > rest_x - 235.0, "Work mid-exit (\{work_before})")
+    r.host_shows(0)
+    r.t.frame(ms=16.0)
+    let work_after = r.x("Work Today")
+    debug_assert(work_after > work_before && work_after < rest_x, "Work reverses smoothly without jumping back (\{work_before} -> \{work_after})")
+    r.t.run_for(300.0)
+    r.at_rest(0, rest_x, "reversed to Work settled")
+    r.t.dispose()
+
+    // 2. Reduced motion skips programmatic slide (instant on frame 1).
+    let saved_rm = ui::reduced_motion_override()
+    ui::set_reduced_motion(Some(true))
+    let rm = ss_rig(0)
+    let rm_x = rm.x("Work Today")
+    rm.host_shows(2)
+    rm.t.frame(ms=16.0)
+    rm.at_rest(2, rm_x, "reduced motion instant")
+    rm.t.dispose()
+    ui::set_reduced_motion(saved_rm)
+
+    // 3. Deleted Space skips slide (no stale deleted Space drawn).
+    let del = ss_rig(2)
+    let del_x = del.x("Play Today")
+    del.store.apply_snapshot(parse_snapshot_json(ss_snapshot(0, n=2)))
+    del.t.frame(ms=16.0)
+    debug_assert((del.x("Work Today") - del_x).abs() < 0.05 && del.at("Play Today") is None, "deleted Space snaps cleanly")
+    del.t.dispose()
+
+    // 4. Library open skips slide underneath.
+    let lib = ss_rig(0)
+    let lib_x = lib.x("Work Today")
+    lib.store.library_open.set(true)
+    lib.t.run_for(300.0)
+    lib.host_shows(2)
+    lib.t.frame(ms=16.0)
+    lib.store.library_open.set(false)
+    lib.t.run_for(300.0)
+    lib.at_rest(2, lib_x, "Library open skipped slide")
+    lib.t.dispose()
+  })
+}
+
+
+test "space swipe: rapid same-direction Space switches stay continuous without jump" {
+  with_zan_test_globals(fn() {
+    let r = ss_rig(0, icons=true)
+    let rest_x = r.x("Work Today")
+    // Start Work -> Home slide, then mid-slide (40ms in, Home still >60pt right of rest) chain Home -> Play:
+    // Home must continue smoothly from its current x rather than snapping to rest_x.
+    r.host_shows(1)
+    r.t.advance(40.0)
+    r.t.frame(ms=1.0)
+    let home_before = r.x("Home Today")
+    debug_assert(home_before > rest_x + 60.0 && home_before < rest_x + 235.0, "Home mid-slide before chain (\{home_before}, rest=\{rest_x})")
+    r.host_shows(2)
+    r.t.frame(ms=1.0)
+    let home_after = r.x("Home Today")
+    debug_assert(home_after <= home_before && (home_before - home_after) < 12.0, "Home continuous across same-direction chain (\{home_before} -> \{home_after}, rest=\{rest_x})")
+    r.t.run_for(400.0)
+    r.at_rest(2, rest_x, "settled on Play after chained slide")
+    debug_assert(r.t.contrast_faults().length() == 0, "no contrast faults after chained slide")
+    debug_assert(r.t.fanout_faults().length() == 0, "no fanout faults after chained slide")
+    debug_assert(r.t.idle_said() is None, "idle after chained slide")
     r.t.dispose()
   })
 }
