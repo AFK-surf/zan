@@ -292,6 +292,16 @@ describe("release-cut cut-hosts", () => {
     headers: { get: (k) => (k.toLowerCase() === "content-length" ? "123456" : null) },
     body: { cancel: async () => {} },
   });
+  const head404 = async () => ({ status: 404, body: { cancel: async () => {} } });
+  const makeStatefulHead = (uploadedUrls) => async (url) => {
+    if (!uploadedUrls.has(url)) return { status: 404, body: { cancel: async () => {} } };
+    const len = uploadedUrls.get(url);
+    return {
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(len) : null) },
+      body: { cancel: async () => {} },
+    };
+  };
   const sha256Of = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
   const mockR2Fetch = (objectsByUrl) => async (url, init = {}) => {
     const entry = objectsByUrl.get(url);
@@ -451,7 +461,9 @@ describe("release-cut cut-hosts", () => {
         /R2 HEAD liveness check failed.*darwin-arm64/,
       );
       assert.equal(winStarted, false);
-      assert.equal(headUrls.length, 1);
+      assert.equal(headUrls.length, 2);
+      assert.ok(headUrls.some((u) => u.includes("0.5.14-m") && u.includes("win32-x64")));
+      assert.ok(headUrls.some((u) => u.includes("0.5.13-m") && u.includes("darwin-arm64")));
     } finally {
       fx.cleanup();
     }
@@ -483,6 +495,7 @@ describe("release-cut cut-hosts", () => {
         throw new Error(`Unexpected sync run: ${cmd} ${args.join(" ")}`);
       });
 
+      const uploadedParallel = new Map();
       const runAsync = async (cmd, args) => {
         if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
         if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
@@ -493,10 +506,19 @@ describe("release-cut cut-hosts", () => {
           await bothStarted;
           inFlight--;
           const manifestOut = args[args.indexOf("--manifest-out") + 1];
-          fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+          const snip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+          fs.writeFileSync(manifestOut, JSON.stringify(snip));
           return "";
         }
-        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) return "[]";
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+          for (let i = 0; i < args.length; i++) {
+            if (args[i] === "--file" && args[i + 1]) {
+              const r2Key = args[i + 1].slice(args[i + 1].lastIndexOf(":") + 1);
+              uploadedParallel.set(`https://engine.zan.bz/${r2Key}`, 123456);
+            }
+          }
+          return "[]";
+        }
         if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
           inFlight++;
           maxInFlight = Math.max(maxInFlight, inFlight);
@@ -505,14 +527,16 @@ describe("release-cut cut-hosts", () => {
           await bothStarted;
           inFlight--;
           const stageDir = args[args.indexOf("--out-dir") + 1];
-          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN)));
+          const snip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN);
+          uploadedParallel.set(`https://engine.zan.bz/${snip.url}`, snip.size);
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(snip));
           return "";
         }
         throw new Error(`Unexpected async run: ${cmd} ${args.join(" ")}`);
       };
 
       const res = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
-        run, runAsync, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000500,
+        run, runAsync, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(uploadedParallel), env: validEnv, nowSec: () => 1700000500,
       });
       assert.equal(res.platform, "all");
       assert.equal(maxInFlight, 2, "build-mac-host.mjs and gcp-win-release.mjs must overlap concurrently");
@@ -530,6 +554,7 @@ describe("release-cut cut-hosts", () => {
       const outDir = path.join(fxBoth.tmp, "out-mac-only");
       let gcloudCalls = 0;
       let winCalls = 0;
+      const uploadedMacOnly = new Map();
       const runNoGcloud = makeGitRunner(fxBoth, (cmd, args) => {
         if (cmd === "gcloud") {
           gcloudCalls++;
@@ -543,7 +568,15 @@ describe("release-cut cut-hosts", () => {
           fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fxBoth.repo, fxBoth.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
           return "";
         }
-        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) return "[]";
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+          for (let i = 0; i < args.length; i++) {
+            if (args[i] === "--file" && args[i + 1]) {
+              const r2Key = args[i + 1].slice(args[i + 1].lastIndexOf(":") + 1);
+              uploadedMacOnly.set(`https://engine.zan.bz/${r2Key}`, 123456);
+            }
+          }
+          return "[]";
+        }
         if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
           winCalls++;
           throw new Error("gcp-win-release.mjs must not be invoked for --platform darwin-arm64");
@@ -552,7 +585,7 @@ describe("release-cut cut-hosts", () => {
       });
 
       const res = await runCutHosts({ repo: fxBoth.repo, version: "0.5.14", platform: "darwin-arm64", outDir }, {
-        run: runNoGcloud, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000501,
+        run: runNoGcloud, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(uploadedMacOnly), env: validEnv, nowSec: () => 1700000501,
       });
       assert.equal(res.platform, "darwin-arm64");
       assert.equal(res.gcloudAccount, null);
@@ -566,6 +599,7 @@ describe("release-cut cut-hosts", () => {
       assert.equal(parseCliArgs(["cut-hosts", "--version", "0.5.14", "--allow-args-change"]).opts.allowArgsChange, true);
       for (const allowArgsChange of [false, true]) {
         const macBuildArgs = [];
+        const uploadedAllowArgs = new Map();
         const outDirArgs = path.join(fxBoth.tmp, `out-allow-args-${allowArgsChange ? "on" : "off"}`);
         const runCapture = makeGitRunner(fxBoth, (cmd, args) => {
           if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
@@ -577,12 +611,20 @@ describe("release-cut cut-hosts", () => {
             fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fxBoth.repo, fxBoth.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
             return "";
           }
-          if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) return "[]";
+          if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+            for (let i = 0; i < args.length; i++) {
+              if (args[i] === "--file" && args[i + 1]) {
+                const r2Key = args[i + 1].slice(args[i + 1].lastIndexOf(":") + 1);
+                uploadedAllowArgs.set(`https://engine.zan.bz/${r2Key}`, 123456);
+              }
+            }
+            return "[]";
+          }
           throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
         });
         await runCutHosts(
           { repo: fxBoth.repo, version: "0.5.14", platform: "darwin-arm64", outDir: outDirArgs, allowArgsChange },
-          { run: runCapture, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000502 },
+          { run: runCapture, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(uploadedAllowArgs), env: validEnv, nowSec: () => 1700000502 },
         );
         assert.equal(macBuildArgs.length, 1);
         assert.equal(macBuildArgs[0].includes("--allow-args-change"), allowArgsChange);
@@ -877,6 +919,7 @@ describe("release-cut cut-hosts", () => {
     const fx = createFixtureRepo({ driftMode: "both" });
     try {
       const outDir = path.join(fx.tmp, "out-partial");
+      const uploadedPartial = new Map();
       let cleanupCalled = false;
       const runPartial = makeGitRunner(fx, (cmd, args) => {
         if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
@@ -890,7 +933,15 @@ describe("release-cut cut-hosts", () => {
           fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
           return "";
         }
-        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) return "[]";
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+          for (let i = 0; i < args.length; i++) {
+            if (args[i] === "--file" && args[i + 1]) {
+              const r2Key = args[i + 1].slice(args[i + 1].lastIndexOf(":") + 1);
+              uploadedPartial.set(`https://engine.zan.bz/${r2Key}`, 123456);
+            }
+          }
+          return "[]";
+        }
         if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
           if (args.includes("--cleanup")) {
             cleanupCalled = true;
@@ -904,7 +955,7 @@ describe("release-cut cut-hosts", () => {
       let partialErr = null;
       try {
         await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
-          run: runPartial, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000504,
+          run: runPartial, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(uploadedPartial), env: validEnv, nowSec: () => 1700000504,
         });
       } catch (err) {
         partialErr = err;
@@ -920,6 +971,7 @@ describe("release-cut cut-hosts", () => {
 
       // Mac fails + fresh Win build succeeds -> Win manifest preserved & post-build GCP audit ran.
       const outDirMacFailWinFresh = path.join(fx.tmp, "out-mac-fail-win-fresh");
+      const uploadedMacFailWinFresh = new Map();
       let winAuditCalls = 0;
       const runMacFailWinFresh = makeGitRunner(fx, (cmd, args) => {
         if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
@@ -934,14 +986,16 @@ describe("release-cut cut-hosts", () => {
         if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) throw new Error("mac build broke");
         if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
           const stageDir = args[args.indexOf("--out-dir") + 1];
-          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN)));
+          const snip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN);
+          uploadedMacFailWinFresh.set(`https://engine.zan.bz/${snip.url}`, snip.size);
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(snip));
           return "";
         }
         throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
       });
       await assert.rejects(
         () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDirMacFailWinFresh }, {
-          run: runMacFailWinFresh, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000506,
+          run: runMacFailWinFresh, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(uploadedMacFailWinFresh), env: validEnv, nowSec: () => 1700000506,
         }),
         /darwin-arm64: failed; win32-x64: succeeded and preserved[\s\S]*mac build broke/,
       );
@@ -998,7 +1052,7 @@ describe("release-cut cut-hosts", () => {
       });
       await assert.rejects(
         () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDirDual }, {
-          run: runDualFail, getFreeBytes: plentyDisk, fetchImpl: head200, env: validEnv, nowSec: () => 1700000505,
+          run: runDualFail, getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv, nowSec: () => 1700000505,
         }),
         /mac compile error[\s\S]*win gcp error/,
       );
@@ -1099,10 +1153,10 @@ describe("release-cut cut-hosts", () => {
       // 1. True concurrent same-version cut-hosts (0.5.14 vs 0.5.14): only 1 enters build, other gets 409 on ZAN_RELEASE_CUT_LOCK
       const [s1, s2] = await Promise.allSettled([
         runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-s1") }, {
-          run: makeAtomicVarRunner("0.5.14-a"), getFreeBytes: plentyDisk, env: validEnv,
+          run: makeAtomicVarRunner("0.5.14-a"), getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv,
         }),
         runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-s2") }, {
-          run: makeAtomicVarRunner("0.5.14-b"), getFreeBytes: plentyDisk, env: validEnv,
+          run: makeAtomicVarRunner("0.5.14-b"), getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv,
         }),
       ]);
       assert.equal(buildCalls.length, 1);
@@ -1115,10 +1169,10 @@ describe("release-cut cut-hosts", () => {
       // 1b. True concurrent cross-version cut-hosts (0.5.14 vs 0.5.15): only 1 winner
       const [c1, c2] = await Promise.allSettled([
         runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-c1") }, {
-          run: makeAtomicVarRunner("0.5.14-x"), getFreeBytes: plentyDisk, env: validEnv,
+          run: makeAtomicVarRunner("0.5.14-x"), getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv,
         }),
         runCutHosts({ repo: fx.repo, version: "0.5.15", outDir: path.join(fx.tmp, "out-c2") }, {
-          run: makeAtomicVarRunner("0.5.15-x"), getFreeBytes: plentyDisk, env: validEnv,
+          run: makeAtomicVarRunner("0.5.15-x"), getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv,
         }),
       ]);
       assert.equal(buildCalls.length, 1);
@@ -1130,10 +1184,10 @@ describe("release-cut cut-hosts", () => {
       // 1c. Concurrent same-version cut-hosts with skipFreeze: true on 2nd caller still blocked by ZAN_RELEASE_CUT_LOCK
       const [sf1, sf2] = await Promise.allSettled([
         runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-sf1") }, {
-          run: makeAtomicVarRunner("0.5.14-sf-a"), getFreeBytes: plentyDisk, env: validEnv,
+          run: makeAtomicVarRunner("0.5.14-sf-a"), getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv,
         }),
         runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-sf2"), skipFreeze: true }, {
-          run: makeAtomicVarRunner("0.5.14-sf-b"), getFreeBytes: plentyDisk, env: validEnv,
+          run: makeAtomicVarRunner("0.5.14-sf-b"), getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv,
         }),
       ]);
       assert.equal(buildCalls.length, 1);
@@ -1162,7 +1216,7 @@ describe("release-cut cut-hosts", () => {
       // 3. First cut-hosts fails in build -> ZAN_RELEASE_CUT_LOCK released, ZAN_ENGINE_FREEZE kept -> sequential retry succeeds into build
       await assert.rejects(
         () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-r1") }, {
-          run: makeAtomicVarRunner("0.5.14-try1"), getFreeBytes: plentyDisk, env: validEnv,
+          run: makeAtomicVarRunner("0.5.14-try1"), getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv,
         }),
         /winner-0\.5\.14-try1-entered-build/,
       );
@@ -1172,7 +1226,7 @@ describe("release-cut cut-hosts", () => {
       // 3b. Different version rejected even after lock released (freeze still held by 0.5.14)
       await assert.rejects(
         () => runCutHosts({ repo: fx.repo, version: "0.5.15", outDir: path.join(fx.tmp, "out-other") }, {
-          run: makeAtomicVarRunner("0.5.15-blocked"), getFreeBytes: plentyDisk, env: validEnv,
+          run: makeAtomicVarRunner("0.5.15-blocked"), getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv,
         }),
         /ZAN_ENGINE_FREEZE is already held by "Cutting Zan 0\.5\.14 hosts"/,
       );
@@ -1181,7 +1235,7 @@ describe("release-cut cut-hosts", () => {
       // 3c. Same-version sequential retry acquires ZAN_RELEASE_CUT_LOCK, reuses ZAN_ENGINE_FREEZE, and enters build
       await assert.rejects(
         () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-r2") }, {
-          run: makeAtomicVarRunner("0.5.14-retry2"), getFreeBytes: plentyDisk, env: validEnv,
+          run: makeAtomicVarRunner("0.5.14-retry2"), getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv,
         }),
         /winner-0\.5\.14-retry2-entered-build/,
       );
@@ -1304,7 +1358,8 @@ describe("release-cut cut-hosts", () => {
       fs.writeFileSync(path.join(baselineDir, `zan-engine-0.5.13-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`), "cur");
       fs.writeFileSync(path.join(baselineDir, `zan-engine-0.5.13-m${CHROMIUM_VERSION}-win32-x64.zip`), "cur");
 
-      const headUrls = [];
+      const uploadedHappy = new Map();
+      const postUploadHeadUrls = [];
       const run = makeGitRunner(fx, (cmd, args) => {
         if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
         if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
@@ -1318,11 +1373,21 @@ describe("release-cut cut-hosts", () => {
           fs.writeFileSync(manifestOut, JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
           return "";
         }
-        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) return "[]";
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+          for (let i = 0; i < args.length; i++) {
+            if (args[i] === "--file" && args[i + 1]) {
+              const r2Key = args[i + 1].slice(args[i + 1].lastIndexOf(":") + 1);
+              uploadedHappy.set(`https://engine.zan.bz/${r2Key}`, 123456);
+            }
+          }
+          return "[]";
+        }
         if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
           const stageDir = args[args.indexOf("--out-dir") + 1];
           assert.ok(stageDir.includes(".staging"));
-          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN)));
+          const snip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN);
+          uploadedHappy.set(`https://engine.zan.bz/${snip.url}`, snip.size);
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(snip));
           return "";
         }
         throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
@@ -1331,16 +1396,17 @@ describe("release-cut cut-hosts", () => {
       const res = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir, baselineDir }, {
         run, getFreeBytes: plentyDisk, env: validEnv, nowSec: () => 1700000123,
         fetchImpl: async (url) => {
-          headUrls.push(url);
+          if (!uploadedHappy.has(url)) return { status: 404, body: { cancel: async () => {} } };
+          postUploadHeadUrls.push(url);
           return {
             status: 200,
-            headers: { get: (k) => (k.toLowerCase() === "content-length" ? "123456" : null) },
+            headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(uploadedHappy.get(url)) : null) },
             body: { cancel: async () => {} },
           };
         },
       });
       assert.equal(res.freezeSet, true);
-      assert.equal(headUrls.length, 2);
+      assert.equal(postUploadHeadUrls.length, 2);
       assert.ok(fs.existsSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json")));
       assert.ok(fs.existsSync(path.join(outDir, "0.5.14-win32-x64.manifest.json")));
       assert.equal(discoverBaselines(baselineDir)["darwin-arm64"][0].engineVersion, `0.5.13-m${CHROMIUM_VERSION}`);
@@ -1396,6 +1462,7 @@ describe("release-cut cut-hosts", () => {
         () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir }, {
           run: runOversize,
           getFreeBytes: plentyDisk,
+          fetchImpl: head404,
           env: wranglerEnv,
           existsSync: fakeExists,
           statSync: () => ({ isFile: () => true, size: 300 * 1024 * 1024 }),
@@ -1482,9 +1549,10 @@ describe("release-cut cut-hosts", () => {
       assert.equal(wranglerCalls[1][wranglerCalls[1].indexOf("--content-type") + 1], "application/octet-stream");
       assert.equal(wranglerCalls[1][wranglerCalls[1].indexOf("--cache-control") + 1], "public, max-age=31536000, immutable");
 
-      // 4) Existing immutable R2 object (HEAD 200 before wrangler put) -> fail closed with 0 wrangler calls.
+      // 4) Existing immutable R2 object appearing between pre-build check and wrangler put (TOCTOU) -> fail closed with 0 wrangler calls.
       const outDir3 = path.join(fx.tmp, "out-wrangler-exists");
       let wranglerCalledOnExisting = false;
+      let macBuiltForToctou = false;
       const runWranglerExisting = makeGitRunner(fx, (cmd, args) => {
         if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
         if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
@@ -1492,6 +1560,7 @@ describe("release-cut cut-hosts", () => {
         const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
         if (auth !== null) return auth;
         if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          macBuiltForToctou = true;
           const manifestOut = args[args.indexOf("--manifest-out") + 1];
           const snip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
           fs.writeFileSync(path.join(path.dirname(manifestOut), path.basename(snip.url)), "mac-bytes");
@@ -1511,7 +1580,7 @@ describe("release-cut cut-hosts", () => {
           env: wranglerEnv,
           existsSync: fakeExists,
           nowSec: () => 1700000202,
-          fetchImpl: head200,
+          fetchImpl: async () => (macBuiltForToctou ? head200() : { status: 404, body: { cancel: async () => {} } }),
         }),
         /Refusing to overwrite existing immutable R2 object/,
       );
@@ -1798,6 +1867,253 @@ describe("release-cut cut-hosts", () => {
         );
         assert.equal(headCalls, 0, `${tc.label}: must fail closed before HEAD verification`);
       }
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("blocks cut-hosts before lock, freeze, or Mac/Win builds when target R2 tarball, zip, or delta returns HEAD 200 without matching local manifest", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const baselineDir = path.join(fx.tmp, "baselines");
+      fs.mkdirSync(baselineDir, { recursive: true });
+      const prevMacPath = path.join(baselineDir, `zan-engine-0.5.13-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`);
+      const prevWinPath = path.join(baselineDir, `zan-engine-0.5.13-m${CHROMIUM_VERSION}-win32-x64.zip`);
+      fs.writeFileSync(prevMacPath, "prev-mac");
+      fs.writeFileSync(prevWinPath, "prev-win");
+
+      const macKey = `0.5.14-m${CHROMIUM_VERSION}/zan-engine-0.5.14-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`;
+      const macDeltaKey = `0.5.14-m${CHROMIUM_VERSION}/deltas/darwin-arm64-from-0.5.13-m${CHROMIUM_VERSION}.zdelta`;
+      const winKey = `0.5.14-m${CHROMIUM_VERSION}/zan-engine-0.5.14-m${CHROMIUM_VERSION}-win32-x64.zip`;
+
+      let forbiddenCalls = 0;
+      const runNoBuilds = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        forbiddenCalls++;
+        throw new Error(`Must fail before lock/freeze/build: ${cmd} ${args.join(" ")}`);
+      });
+
+      // 1) Main tarball HEAD 200 (no local manifest) -> fail fast before lock/freeze/builds, suggest next version & --prev-mac/--prev-win.
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-conflict-main"), baselineDir }, {
+          run: runNoBuilds,
+          getFreeBytes: plentyDisk,
+          env: validEnv,
+          fetchImpl: async (url) => (
+            url === `https://engine.zan.bz/${macKey}`
+              ? { status: 200, headers: { get: (k) => (k.toLowerCase() === "content-length" ? "9999" : null) }, body: { cancel: async () => {} } }
+              : { status: 404, body: { cancel: async () => {} } }
+          ),
+        }),
+        (err) => {
+          assert.match(err.message, /Refusing cut-hosts for 0\.5\.14/);
+          assert.ok(err.message.includes(macKey), `expected conflicting key in: ${err.message}`);
+          assert.match(err.message, /--version 0\.5\.15/);
+          assert.match(err.message, /--prev-mac/);
+          assert.match(err.message, /--prev-win/);
+          return true;
+        },
+      );
+      assert.equal(forbiddenCalls, 0);
+
+      // 2) Main tarball/zip HEAD 404, but target delta key HEAD 200 -> fail fast before lock/freeze/builds!
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-conflict-delta"), baselineDir }, {
+          run: runNoBuilds,
+          getFreeBytes: plentyDisk,
+          env: validEnv,
+          fetchImpl: async (url) => (
+            url === `https://engine.zan.bz/${macDeltaKey}`
+              ? { status: 200, headers: { get: (k) => (k.toLowerCase() === "content-length" ? "512" : null) }, body: { cancel: async () => {} } }
+              : { status: 404, body: { cancel: async () => {} } }
+          ),
+        }),
+        (err) => {
+          assert.match(err.message, /Refusing cut-hosts for 0\.5\.14/);
+          assert.ok(err.message.includes(macDeltaKey), `expected conflicting delta key in: ${err.message}`);
+          return true;
+        },
+      );
+      assert.equal(forbiddenCalls, 0);
+
+      // 3) Stale local manifest from an older engine commit (non-zero drift) + R2 HEAD 200 -> NOT resumable, fails before builds.
+      const prevCommit = git(fx.repo, ["rev-parse", "HEAD~1"]);
+      const outDirStale = path.join(fx.tmp, "out-stale-manifest");
+      fs.mkdirSync(outDirStale, { recursive: true });
+      const staleWinSnip = makeSnippet(fx.repo, prevCommit, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN);
+      fs.writeFileSync(path.join(outDirStale, "0.5.14-win32-x64.manifest.json"), JSON.stringify(staleWinSnip));
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDirStale }, {
+          run: runNoBuilds,
+          getFreeBytes: plentyDisk,
+          env: validEnv,
+          fetchImpl: async (url) => (
+            url === `https://engine.zan.bz/${winKey}`
+              ? { status: 200, headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(staleWinSnip.size) : null) }, body: { cancel: async () => {} } }
+              : { status: 404, body: { cancel: async () => {} } }
+          ),
+        }),
+        (err) => {
+          assert.match(err.message, /Refusing cut-hosts for 0\.5\.14/);
+          assert.ok(err.message.includes(winKey));
+          return true;
+        },
+      );
+      assert.equal(forbiddenCalls, 0);
+
+      // 4) Local manifest matches current HEAD, but remote HEAD 200 has different content-length -> fails before builds.
+      const outDirSizeDiff = path.join(fx.tmp, "out-size-diff");
+      fs.mkdirSync(outDirSizeDiff, { recursive: true });
+      const curMacSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+      fs.writeFileSync(path.join(outDirSizeDiff, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(curMacSnip));
+      await assert.rejects(
+        () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDirSizeDiff }, {
+          run: runNoBuilds,
+          getFreeBytes: plentyDisk,
+          env: validEnv,
+          fetchImpl: async (url) => (
+            url === `https://engine.zan.bz/${macKey}`
+              ? { status: 200, headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(curMacSnip.size + 1) : null) }, body: { cancel: async () => {} } }
+              : { status: 404, body: { cancel: async () => {} } }
+          ),
+        }),
+        /Refusing cut-hosts for 0\.5\.14/,
+      );
+      assert.equal(forbiddenCalls, 0);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("allows legitimate promoted/staged resume without rebuilding or duplicate GETs, and reports remote key conflicts accurately in --dry-run", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const baselineDir = path.join(fx.tmp, "baselines");
+      fs.mkdirSync(baselineDir, { recursive: true });
+      fs.writeFileSync(path.join(baselineDir, `zan-engine-0.5.13-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`), "prev-mac");
+      fs.writeFileSync(path.join(baselineDir, `zan-engine-0.5.13-m${CHROMIUM_VERSION}-win32-x64.zip`), "prev-win");
+
+      const macKey = `0.5.14-m${CHROMIUM_VERSION}/zan-engine-0.5.14-m${CHROMIUM_VERSION}-darwin-arm64.tar.gz`;
+      const macDeltaKey = `0.5.14-m${CHROMIUM_VERSION}/deltas/darwin-arm64-from-0.5.13-m${CHROMIUM_VERSION}.zdelta`;
+      const winKey = `0.5.14-m${CHROMIUM_VERSION}/zan-engine-0.5.14-m${CHROMIUM_VERSION}-win32-x64.zip`;
+      const winDeltaKey = `0.5.14-m${CHROMIUM_VERSION}/deltas/win32-x64-from-0.5.13-m${CHROMIUM_VERSION}.zdelta`;
+
+      const runDry = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        throw new Error(`Dry-run must not mutate or build: ${cmd} ${args.join(" ")}`);
+      });
+
+      // 1) --dry-run with all HEAD 404 -> no conflict, 0 GET calls.
+      const methodsClean = [];
+      const dryClean = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-dry-clean"), baselineDir, dryRun: true }, {
+        run: runDry,
+        getFreeBytes: plentyDisk,
+        env: validEnv,
+        fetchImpl: async (url, init = {}) => {
+          methodsClean.push(init.method || "GET");
+          return { status: 404, body: { cancel: async () => {} } };
+        },
+      });
+      assert.equal(dryClean.dryRun, true);
+      assert.equal(dryClean.wouldConflict, false);
+      assert.deepEqual(dryClean.existingRemoteKeys, []);
+      assert.deepEqual(dryClean.conflictingRemoteKeys, []);
+      assert.equal(dryClean.recommendedNextVersion, null);
+      assert.deepEqual(dryClean.plannedRemoteKeys, [macKey, macDeltaKey, winKey, winDeltaKey]);
+      assert.ok(methodsClean.every((m) => m === "HEAD"), "dry-run must use HEAD only");
+
+      // 2) --dry-run with existing remote tarball & delta and no local manifest -> wouldConflict: true, 0 GET calls.
+      const methodsConflict = [];
+      const dryConflict = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-dry-conflict"), baselineDir, dryRun: true }, {
+        run: runDry,
+        getFreeBytes: plentyDisk,
+        env: validEnv,
+        fetchImpl: async (url, init = {}) => {
+          methodsConflict.push(init.method || "GET");
+          if (url === `https://engine.zan.bz/${macKey}` || url === `https://engine.zan.bz/${winDeltaKey}`) {
+            return { status: 200, headers: { get: (k) => (k.toLowerCase() === "content-length" ? "1024" : null) }, body: { cancel: async () => {} } };
+          }
+          return { status: 404, body: { cancel: async () => {} } };
+        },
+      });
+      assert.equal(dryConflict.wouldConflict, true);
+      assert.deepEqual(dryConflict.existingRemoteKeys, [macKey, winDeltaKey]);
+      assert.deepEqual(dryConflict.conflictingRemoteKeys, [macKey, winDeltaKey]);
+      assert.equal(dryConflict.recommendedNextVersion, "0.5.15");
+      assert.ok(methodsConflict.every((m) => m === "HEAD"), "dry-run must use HEAD only");
+
+      // 3) --dry-run with existing remote Mac tarball matching local promoted manifest -> existingRemoteKeys lists it, wouldConflict: false!
+      const outDirResume = path.join(fx.tmp, "out-resume");
+      fs.mkdirSync(outDirResume, { recursive: true });
+      const macBytes = Buffer.from("resumable-mac-tarball");
+      const macSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", sha256Of(macBytes), TREE_MAC);
+      macSnip.size = macBytes.length;
+      fs.writeFileSync(path.join(outDirResume, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(macSnip));
+
+      const r2Objects = new Map([[`https://engine.zan.bz/${macSnip.url}`, macBytes]]);
+      const getCounts = new Map();
+      const countingFetch = async (url, init = {}) => {
+        if ((init.method || "GET") === "GET") {
+          getCounts.set(url, (getCounts.get(url) || 0) + 1);
+        }
+        return mockR2Fetch(r2Objects)(url, init);
+      };
+
+      const dryResume = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDirResume, dryRun: true }, {
+        run: runDry,
+        getFreeBytes: plentyDisk,
+        env: validEnv,
+        fetchImpl: countingFetch,
+      });
+      assert.deepEqual(dryResume.existingRemoteKeys, [macKey]);
+      assert.deepEqual(dryResume.conflictingRemoteKeys, []);
+      assert.equal(dryResume.wouldConflict, false);
+      assert.equal(dryResume.recommendedNextVersion, null);
+      assert.equal(getCounts.size, 0, "dry-run must not issue GET requests");
+
+      // 4) Real cut-hosts with same promoted Mac manifest + Win 404 -> reuses Mac (0 Mac builds, at most 1 GET) and builds Win.
+      let macBuildCalls = 0;
+      let winBuildCalls = 0;
+      const runResume = makeGitRunner(fx, (cmd, args) => {
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+        if (auth !== null) return auth;
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          macBuildCalls++;
+          throw new Error("Mac must be reused, not rebuilt");
+        }
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          winBuildCalls++;
+          const stageDir = args[args.indexOf("--out-dir") + 1];
+          const winBytes = Buffer.from("fresh-win-zip");
+          const winSnip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", sha256Of(winBytes), TREE_WIN);
+          winSnip.size = winBytes.length;
+          r2Objects.set(`https://engine.zan.bz/${winSnip.url}`, winBytes);
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(winSnip));
+          return "";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      });
+
+      const resResume = await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outDirResume }, {
+        run: runResume,
+        getFreeBytes: plentyDisk,
+        env: validEnv,
+        fetchImpl: countingFetch,
+        nowSec: () => 1700000600,
+      });
+      assert.equal(macBuildCalls, 0);
+      assert.equal(winBuildCalls, 1);
+      assert.equal(resResume.artifacts["darwin-arm64"].reused, true);
+      assert.equal(resResume.artifacts["win32-x64"].reused, false);
+      assert.equal(getCounts.get(`https://engine.zan.bz/${macSnip.url}`), 1, "verified SHA-256 cache must avoid duplicate GET downloads");
     } finally {
       fx.cleanup();
     }
