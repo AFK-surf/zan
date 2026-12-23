@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   assertCleanZanEngineTree,
+  assertExpectedZanCommit,
   buildCompileCommand,
   buildLockedReenterArgs,
   buildManifestSnippet,
@@ -806,4 +807,153 @@ test("build-mac-host --allow-args-change defaults false and forwards --force to 
     assert.equal(genArgsCalls.length, 1);
     assert.equal(genArgsCalls[0].includes("--force"), allowArgsChange);
   }
+});
+
+test("build-mac-host --expect-commit validates 40-hex, forwards through lock re-entry, and guards HEAD before build, packaging, and receipt", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-expect-commit-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const wantSha = "a".repeat(40);
+  const otherSha = "b".repeat(40);
+
+  for (const badArgv of [
+    ["--expect-commit", "not-a-sha"],
+    ["--expect-commit="],
+    ["--expect-commit", ""],
+    ["--expect-commit", "   "],
+  ]) {
+    assert.throws(
+      () => parseBuildArgs(badArgv, { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false }),
+      /Invalid --expect-commit/,
+      `must reject ${JSON.stringify(badArgv)}`,
+    );
+  }
+  assert.equal(
+    parseBuildArgs(["--dry-run"], { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false }).expectCommit,
+    "",
+  );
+
+  const opts = parseBuildArgs(["--expect-commit", wantSha.toUpperCase(), "--dry-run"], {
+    repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false,
+  });
+  assert.equal(opts.expectCommit, wantSha);
+  const reenter = buildLockedReenterArgs(opts);
+  const idx = reenter.indexOf("--expect-commit");
+  assert.ok(idx >= 0 && reenter[idx + 1] === wantSha, "lock re-entry must forward --expect-commit");
+
+  const dryRes = runMacHostBuild(opts, { run: () => { throw new Error("dry-run must not run"); }, log: () => {}, env: {} });
+  assert.equal(dryRes.plan.expectCommit, wantSha);
+
+  // 1) HEAD mismatch before build -> fails immediately before checking Chromium HEAD or compiling.
+  const outBefore = path.join(tmp, "out-before");
+  let chromiumChecked = false;
+  const beforeOpts = parseBuildArgs(["--no-lock", "--out-dir", outBefore, "--expect-commit", wantSha], {
+    repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false,
+  });
+  assert.throws(
+    () =>
+      runMacHostBuild(beforeOpts, {
+        run: (cmd, args) => {
+          if (cmd === "git" && args.includes("--porcelain")) return "";
+          if (cmd === "git" && args[1] === repoDir && args.includes("rev-parse")) return `${otherSha}\n`;
+          chromiumChecked = true;
+          return `${beforeOpts.expectedChromiumCommit}\n`;
+        },
+        log: () => {},
+        env: {},
+      }),
+    /does not match --expect-commit.*before build/,
+  );
+  assert.equal(chromiumChecked, false);
+  assert.equal(fs.existsSync(path.join(outBefore, "darwin-arm64.manifest.json")), false);
+
+  // 2) HEAD matches before build, drifts during compile -> fails before packaging, 0 manifest written.
+  const chromiumSrc = path.join(tmp, "chromium", "src");
+  const ver = fs.readFileSync(path.join(repoDir, "engine", "VERSION"), "utf8").trim();
+  const releaseDir = path.join(chromiumSrc, "out", "Release");
+  const appDir = path.join(releaseDir, "Chromium.app");
+  const fwDir = path.join(appDir, "Contents", "Frameworks", "Chromium Framework.framework", "Versions", ver);
+  fs.mkdirSync(path.join(appDir, "Contents", "MacOS"), { recursive: true });
+  fs.mkdirSync(fwDir, { recursive: true });
+  const writeExec = (p) => {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, "bin");
+    fs.chmodSync(p, 0o755);
+  };
+  writeExec(path.join(appDir, "Contents", "MacOS", "Chromium"));
+  writeExec(path.join(fwDir, "Chromium Framework"));
+  for (const h of ["Chromium Helper", "Chromium Helper (GPU)", "Chromium Helper (Renderer)", "Chromium Helper (Alerts)"]) {
+    writeExec(path.join(fwDir, "Helpers", `${h}.app`, "Contents", "MacOS", h));
+  }
+  fs.writeFileSync(path.join(releaseDir, "args.gn"), "enable_stripping = true\n");
+
+  const outMidCompile = path.join(tmp, "out-mid-compile");
+  let zanRevCalls = 0;
+  let packageCalled = false;
+  const compileOpts = parseBuildArgs(
+    ["--no-lock", "--chromium-src", chromiumSrc, "--out-dir", outMidCompile, "--expect-commit", wantSha],
+    { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false },
+  );
+  assert.throws(
+    () =>
+      runMacHostBuild(compileOpts, {
+        run: (cmd, args) => {
+          if (cmd === "git" && args.includes("--porcelain")) return "";
+          if (cmd === "git" && args[1] === repoDir && args.includes("rev-parse")) {
+            zanRevCalls++;
+            return zanRevCalls === 1 ? `${wantSha}\n` : `${otherSha}\n`;
+          }
+          if (cmd === "git" && args[1] === chromiumSrc && args.includes("rev-parse")) return `${compileOpts.expectedChromiumCommit}\n`;
+          if (cmd === "bash" && args[0].endsWith("package-mac.sh")) {
+            packageCalled = true;
+            return "";
+          }
+          return "";
+        },
+        log: () => {},
+        env: {},
+      }),
+    /does not match --expect-commit.*before packaging/,
+  );
+  assert.equal(packageCalled, false);
+  assert.equal(fs.existsSync(path.join(outMidCompile, "darwin-arm64.manifest.json")), false);
+
+  // 3) HEAD drifts during packaging (--skip-compile) -> fails before receipt/manifest write.
+  const outMidPkg = path.join(tmp, "out-mid-pkg");
+  const manifestOut = path.join(outMidPkg, "custom.manifest.json");
+  let skipRevCalls = 0;
+  const skipOpts = parseBuildArgs(
+    ["--no-lock", "--skip-compile", "--chromium-src", chromiumSrc, "--out-dir", outMidPkg, "--manifest-out", manifestOut, "--expect-commit", wantSha],
+    { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false },
+  );
+  assert.throws(
+    () =>
+      runMacHostBuild(skipOpts, {
+        run: (cmd, args, rOpts) => {
+          if (cmd === "git" && args.includes("--porcelain")) return "";
+          if (cmd === "git" && args[1] === repoDir && args.includes("rev-parse")) {
+            skipRevCalls++;
+            return skipRevCalls === 1 ? `${wantSha}\n` : `${otherSha}\n`;
+          }
+          if (cmd === "git" && args[1] === chromiumSrc && args.includes("rev-parse")) return `${skipOpts.expectedChromiumCommit}\n`;
+          if (cmd === "bash" && args[0].endsWith("package-mac.sh")) {
+            const rawTar = path.join(args[2], `zan-host-${args[3]}-darwin-arm64.tar.gz`);
+            execFileSync("tar", ["-C", path.dirname(args[1]), "-czf", rawTar, path.basename(args[1])]);
+            return "";
+          }
+          return execFileSync(cmd, args, rOpts);
+        },
+        log: () => {},
+        env: {},
+        computeTreeSha256: () => "c".repeat(64),
+      }),
+    /does not match --expect-commit.*before receipt/,
+  );
+  assert.equal(fs.existsSync(path.join(outMidPkg, "darwin-arm64.manifest.json")), false);
+  assert.equal(fs.existsSync(manifestOut), false);
+
+  // 4) Direct helper sanity check.
+  assert.doesNotThrow(() =>
+    assertExpectedZanCommit(repoDir, wantSha, () => `${wantSha}\n`, undefined, "direct"),
+  );
 });

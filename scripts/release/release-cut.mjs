@@ -677,7 +677,15 @@ function findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engi
 
 async function probeR2KeyHead(r2BaseUrl, r2Key, fetchImpl = fetch) {
   const url = `${r2BaseUrl}/${r2Key}`;
-  const res = await fetchImpl(url, { method: "HEAD", headers: { "Cache-Control": "no-cache" } });
+  let res;
+  try {
+    res = await fetchImpl(url, { method: "HEAD", headers: { "Cache-Control": "no-cache" } });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const wrapped = new Error(`Pre-build R2 HEAD probe failed for ${r2Key} (${url}): ${msg}`);
+    wrapped.cause = err;
+    throw wrapped;
+  }
   await res.body?.cancel?.().catch(() => {});
   if (res.status === 404) {
     return { r2Key, url, exists: false, status: 404, contentLength: null };
@@ -691,6 +699,69 @@ async function probeR2KeyHead(r2BaseUrl, r2Key, fetchImpl = fetch) {
   const err = new Error(`Pre-build R2 HEAD probe for ${r2Key} (${url}) returned unexpected HTTP ${res.status}`);
   err.httpStatus = res.status;
   throw err;
+}
+
+function selectResumableCandidate(candidates, probesByKey, platformExisting) {
+  for (const cand of candidates) {
+    const objByKey = new Map(cand.objects.map((o) => [o.url, o]));
+    if (!cand.staged) {
+      if (!cand.objects.every((o) => probesByKey.get(o.url)?.exists)) continue;
+      if (!platformExisting.every((k) => objByKey.has(k))) {
+        return { status: "conflict", candidate: cand, reason: "extra-remote-key" };
+      }
+      const badSize = cand.objects.find((o) => probesByKey.get(o.url).contentLength !== o.size);
+      if (badSize) {
+        return {
+          status: "size-mismatch",
+          candidate: cand,
+          object: badSize,
+          actualSize: probesByKey.get(badSize.url).contentLength,
+        };
+      }
+      return { status: "matched", candidate: cand, presentObjects: cand.objects, missingObjects: [] };
+    }
+
+    const presentObjects = cand.objects.filter((o) => probesByKey.get(o.url)?.exists);
+    if (presentObjects.length === 0) continue;
+    if (!platformExisting.every((k) => objByKey.has(k))) {
+      return { status: "conflict", candidate: cand, reason: "extra-remote-key" };
+    }
+    const badSize = presentObjects.find((o) => probesByKey.get(o.url).contentLength !== o.size);
+    if (badSize) {
+      return {
+        status: "size-mismatch",
+        candidate: cand,
+        object: badSize,
+        actualSize: probesByKey.get(badSize.url).contentLength,
+      };
+    }
+    const missingObjects = cand.objects.filter((o) => !probesByKey.get(o.url)?.exists);
+    return { status: "matched", candidate: cand, presentObjects, missingObjects };
+  }
+  return { status: "none", candidate: null, presentObjects: [], missingObjects: [] };
+}
+
+async function probePlatformCandidateKeys(r2BaseUrl, platform, keysToProbe, candidates, fetchImpl) {
+  const probesByKey = new Map();
+  for (const r2Key of keysToProbe) {
+    let probe;
+    try {
+      probe = await probeR2KeyHead(r2BaseUrl, r2Key, fetchImpl);
+    } catch (err) {
+      const isStagedKey = candidates.some((c) => c.staged && c.objects.some((o) => o.url === r2Key));
+      if (isStagedKey) {
+        const detail = err.httpStatus
+          ? `R2 HEAD liveness check failed for ${r2BaseUrl}/${r2Key}: HTTP ${err.httpStatus}`
+          : err.message;
+        throw new Error(
+          `Staging verification incomplete for ${platform} (${r2Key}): ${detail}; retry verification instead of rebuilding`,
+        );
+      }
+      throw err;
+    }
+    probesByKey.set(r2Key, probe);
+  }
+  return probesByKey;
 }
 
 async function checkPreBuildR2Conflicts({
@@ -719,22 +790,7 @@ async function checkPreBuildR2Conflicts({
       }
     }
 
-    const probesByKey = new Map();
-    for (const r2Key of keysToProbe) {
-      let probe;
-      try {
-        probe = await probeR2KeyHead(r2BaseUrl, r2Key, fetchImpl);
-      } catch (err) {
-        const isStagedKey = candidates.some((c) => c.staged && c.objects.some((o) => o.url === r2Key));
-        if (isStagedKey) {
-          throw new Error(
-            `Staging verification incomplete for ${platform} (${r2Key}): R2 HEAD liveness check failed for ${r2BaseUrl}/${r2Key}: HTTP ${err.httpStatus ?? "unknown"}; retry verification instead of rebuilding`,
-          );
-        }
-        throw err;
-      }
-      probesByKey.set(r2Key, probe);
-    }
+    const probesByKey = await probePlatformCandidateKeys(r2BaseUrl, platform, keysToProbe, candidates, fetchImpl);
 
     const platformExisting = keysToProbe.filter((k) => probesByKey.get(k)?.exists);
     for (const key of platformExisting) {
@@ -742,55 +798,15 @@ async function checkPreBuildR2Conflicts({
     }
     if (platformExisting.length === 0) continue;
 
-    let matchedCandidate = false;
-    for (const cand of candidates) {
-      const objByKey = new Map(cand.objects.map((o) => [o.url, o]));
-      if (!platformExisting.every((k) => objByKey.has(k))) continue;
-
-      if (!cand.staged) {
-        const allPresent = cand.objects.every((o) => probesByKey.get(o.url)?.exists);
-        if (!allPresent) continue;
-        let sizeMismatch = false;
-        for (const obj of cand.objects) {
-          if (probesByKey.get(obj.url).contentLength !== obj.size) {
-            sizeMismatch = true;
-            break;
-          }
-        }
-        if (sizeMismatch) continue;
-        if (!dryRun) {
-          for (const obj of cand.objects) {
-            const fullUrl = `${r2BaseUrl}/${obj.url}`;
-            const actual = await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
-            verifiedSha256Cache?.set(fullUrl, actual);
-          }
-        }
-        matchedCandidate = true;
-        break;
-      }
-
-      const presentObjects = cand.objects.filter((o) => probesByKey.get(o.url)?.exists);
-      if (presentObjects.length === 0) continue;
-      let sizeMismatch = false;
-      for (const obj of presentObjects) {
-        if (probesByKey.get(obj.url).contentLength !== obj.size) {
-          sizeMismatch = true;
-          break;
-        }
-      }
-      if (sizeMismatch) continue;
+    const selection = selectResumableCandidate(candidates, probesByKey, platformExisting);
+    if (selection.status === "matched") {
       if (!dryRun) {
-        for (const obj of presentObjects) {
+        for (const obj of selection.presentObjects) {
           const fullUrl = `${r2BaseUrl}/${obj.url}`;
           const actual = await verifyObjectSha256(fullUrl, obj.sha256, fetchImpl);
           verifiedSha256Cache?.set(fullUrl, actual);
         }
       }
-      matchedCandidate = true;
-      break;
-    }
-
-    if (matchedCandidate) {
       resumablePlatforms.push(platform);
     } else {
       for (const key of platformExisting) {
@@ -811,7 +827,7 @@ async function checkPreBuildR2Conflicts({
   };
 }
 
-async function verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache = null) {
+export async function verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache = null) {
   const fullUrl = `${r2BaseUrl}/${obj.url}`;
   const head = await verifyR2Head200(fullUrl, fetchImpl, { expectedSize: obj.size });
   const cached = verifiedSha256Cache?.get(fullUrl);
@@ -823,75 +839,81 @@ async function verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSh
 }
 
 async function tryReuseVerifiedSnippet({
-  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache = null,
+  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache = null, deferUpload = false,
 }) {
   const promotedPath = path.join(outDir, `${version}-${platform}.manifest.json`);
-  for (const { filePath, staged, snippet, objects } of findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform)) {
+  const candidates = findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform);
+  if (candidates.length === 0) return null;
 
-    if (!staged) {
-      const headChecks = [];
-      let allPresent = true;
-      for (const obj of objects) {
-        try {
-          headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache));
-        } catch (err) {
-          if (err.httpStatus === 404) { allPresent = false; break; }
-          throw err;
-        }
-      }
-      if (!allPresent) continue;
-      return { manifestPath: promotedPath, snippet, headChecks, reused: true, recoveredFromStaging: false };
+  const keysToProbe = [];
+  for (const cand of candidates) {
+    for (const obj of cand.objects) {
+      if (!keysToProbe.includes(obj.url)) keysToProbe.push(obj.url);
     }
-
-    // Staged recovery: probe every object; verify real GET SHA-256 on 200; backfill missing deltas without rebuilding
-    const headChecks = [];
-    const missing = [];
-    let presentCount = 0;
-    for (const obj of objects) {
-      try {
-        headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache));
-        presentCount++;
-      } catch (err) {
-        if (err.httpStatus === 404) {
-          missing.push(obj);
-        } else if (/SHA-256 mismatch|content-length mismatch/.test(err.message)) {
-          throw err;
-        } else {
-          throw new Error(`Staging verification incomplete for ${platform} (${obj.url}): ${err.message}; retry verification instead of rebuilding`);
-        }
-      }
-    }
-    if (presentCount === 0) continue;
-
-    if (missing.length > 0) {
-      const backfillFiles = [];
-      for (const obj of missing) {
-        const localPath = path.join(path.dirname(filePath), path.basename(obj.url));
-        if (!fs.existsSync(localPath)) {
-          throw new Error(`Partial R2 upload for ${platform}: ${obj.url} is missing on R2 and staged file ${localPath} is absent; manual recovery required`);
-        }
-        await verifyLocalFileIntegrity(localPath, obj.size, obj.sha256);
-        backfillFiles.push({ localPath, r2Key: obj.url });
-      }
-      await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: backfillFiles, run, runAsync, env, fetchImpl, existsSync, statSync });
-      for (const obj of missing) {
-        headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache));
-      }
-    }
-
-    if (platform === "win32-x64") {
-      const gcpConfig = loadReleaseConfig(repo);
-      const audit = await auditZeroGcpResources(gcpConfig.project, runAsync || ((c, a, o) => Promise.resolve(run(c, a, o))), gcloudEnv);
-      if (!audit.clean) {
-        const err = new Error(`Refusing to promote staged win32-x64 snippet: leftover GCP resources ${JSON.stringify(audit.remaining)}`);
-        err.cleanupAudit = audit;
-        throw err;
-      }
-    }
-    atomicWriteJson(promotedPath, snippet);
-    return { manifestPath: promotedPath, snippet, headChecks, reused: true, recoveredFromStaging: true, backfilled: missing.map((m) => m.url) };
   }
-  return null;
+  const probesByKey = await probePlatformCandidateKeys(r2BaseUrl, platform, keysToProbe, candidates, fetchImpl);
+  const existingKeys = keysToProbe.filter((k) => probesByKey.get(k)?.exists);
+  if (existingKeys.length === 0) return null;
+
+  const selection = selectResumableCandidate(candidates, probesByKey, existingKeys);
+  if (selection.status === "size-mismatch") {
+    const fullUrl = `${r2BaseUrl}/${selection.object.url}`;
+    const actual = selection.actualSize === null || selection.actualSize === undefined ? "missing" : JSON.stringify(String(selection.actualSize));
+    throw new Error(`R2 HEAD content-length mismatch for ${fullUrl}: got ${actual}, expected ${selection.object.size}`);
+  }
+  if (selection.status !== "matched") return null;
+
+  const { filePath, staged, snippet } = selection.candidate;
+  const headChecks = [];
+  for (const obj of selection.presentObjects) {
+    headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache));
+  }
+
+  if (!staged) {
+    return { manifestPath: promotedPath, snippet, headChecks, reused: true, recoveredFromStaging: false };
+  }
+
+  const missing = selection.missingObjects;
+  const backfillFiles = [];
+  if (missing.length > 0) {
+    for (const obj of missing) {
+      const localPath = path.join(path.dirname(filePath), path.basename(obj.url));
+      if (!fs.existsSync(localPath)) {
+        throw new Error(`Partial R2 upload for ${platform}: ${obj.url} is missing on R2 and staged file ${localPath} is absent; manual recovery required`);
+      }
+      await verifyLocalFileIntegrity(localPath, obj.size, obj.sha256);
+      backfillFiles.push({ localPath, r2Key: obj.url });
+    }
+    if (deferUpload) {
+      return {
+        deferred: true,
+        reused: false,
+        recoveredFromStaging: true,
+        stagedMacManifest: filePath,
+        snippet,
+        files: backfillFiles,
+        missing,
+        headChecks,
+        backfilled: missing.map((m) => m.url),
+      };
+    }
+    await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: backfillFiles, run, runAsync, env, fetchImpl, existsSync, statSync });
+    for (const obj of missing) {
+      headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache));
+    }
+  }
+
+  if (platform === "win32-x64") {
+    const gcpConfig = loadReleaseConfig(repo);
+    const audit = await auditZeroGcpResources(gcpConfig.project, runAsync || ((c, a, o) => Promise.resolve(run(c, a, o))), gcloudEnv);
+    if (!audit.clean) {
+      const err = new Error(`Refusing to promote staged win32-x64 snippet: leftover GCP resources ${JSON.stringify(audit.remaining)}`);
+      err.cleanupAudit = audit;
+      throw err;
+    }
+  }
+  atomicWriteJson(promotedPath, snippet);
+  return { manifestPath: promotedPath, snippet, headChecks, reused: true, recoveredFromStaging: true, backfilled: missing.map((m) => m.url) };
 }
 
 export async function runPlan(opts, deps = {}) {
@@ -1024,9 +1046,9 @@ export async function runCutHosts(opts, deps = {}) {
   const macManifestPath = path.join(outDir, `${version}-darwin-arm64.manifest.json`);
   const winManifestPath = path.join(outDir, `${version}-win32-x64.manifest.json`);
 
-  const platformsToCut = [
-    ...(needMac ? ["darwin-arm64"] : []),
-    ...(needWin ? ["win32-x64"] : []),
+  const platformsToProbe = [
+    ...(macHasDrift ? ["darwin-arm64"] : []),
+    ...(winHasDrift ? ["win32-x64"] : []),
   ];
   const verifiedSha256Cache = new Map();
   const preflight = await checkPreBuildR2Conflicts({
@@ -1036,7 +1058,7 @@ export async function runCutHosts(opts, deps = {}) {
     engineVersion,
     outDir,
     r2BaseUrl,
-    platformsToCut,
+    platformsToCut: platformsToProbe,
     prevPaths: { "darwin-arm64": prevMac, "win32-x64": prevWin },
     dryRun: Boolean(opts.dryRun),
     fetchImpl,
@@ -1054,13 +1076,14 @@ export async function runCutHosts(opts, deps = {}) {
       conflictingRemoteKeys: preflight.conflictingRemoteKeys,
       wouldConflict: preflight.wouldConflict,
       recommendedNextVersion: preflight.recommendedNextVersion,
+      sha256Verified: false,
     };
   }
 
   if (preflight.wouldConflict) {
     const prevHints = [
-      ...(needMac ? [`--prev-mac ${prevMac || "<path-to-prev-mac-tarball>"}`] : []),
-      ...(needWin ? [`--prev-win ${prevWin || "<path-to-prev-win-zip>"}`] : []),
+      ...(macHasDrift ? [`--prev-mac ${prevMac || "<path-to-prev-mac-tarball>"}`] : []),
+      ...(winHasDrift ? [`--prev-win ${prevWin || "<path-to-prev-win-zip>"}`] : []),
     ].join(" ");
     throw new Error(
       `Refusing cut-hosts for ${version} (${engineVersion}): target immutable R2 object(s) already exist on ${r2BaseUrl} with no matching local manifest to resume: ${preflight.conflictingRemoteKeys.join(", ")}. ` +
@@ -1073,12 +1096,50 @@ export async function runCutHosts(opts, deps = {}) {
   let freezeSet = false;
   const outputs = {};
 
-  const runMacPhase = async () => {
+  const assertSnippetCommit = (platform, snippet) => {
+    const actual = String(snippet?.build?.zanCommit || "").trim().toLowerCase();
+    const expected = String(headSha || "").trim().toLowerCase();
+    if (!actual || actual !== expected) {
+      throw new Error(
+        `Refusing ${platform} R2 upload/promote: manifest snippet build.zanCommit (${actual || "missing"}) does not match expected HEAD (${expected})`,
+      );
+    }
+  };
+
+  const uploadAndPromoteMac = async (staged) => {
+    if (staged.recoveredFromStaging) {
+      await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: staged.files, run, runAsync, env, fetchImpl, existsSync, statSync });
+      const headChecks = [...staged.headChecks];
+      for (const obj of staged.missing) {
+        headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache));
+      }
+      atomicWriteJson(macManifestPath, staged.snippet);
+      outputs["darwin-arm64"] = {
+        manifestPath: macManifestPath,
+        snippet: staged.snippet,
+        headChecks,
+        reused: true,
+        recoveredFromStaging: true,
+        backfilled: staged.backfilled,
+      };
+      return outputs["darwin-arm64"];
+    }
+    const { snippet: macSnippet, files: macFiles } = staged;
+    assertSnippetCommit("darwin-arm64", macSnippet);
+    await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: macFiles, run, runAsync, env, fetchImpl, existsSync, statSync });
+    const headChecks = await verifyArtifactHead200(r2BaseUrl, macSnippet, fetchImpl);
+    atomicWriteJson(macManifestPath, macSnippet);
+    outputs["darwin-arm64"] = { manifestPath: macManifestPath, snippet: macSnippet, headChecks, reused: false };
+    return outputs["darwin-arm64"];
+  };
+
+  const runMacPhase = async ({ deferUpload = false } = {}) => {
     const reused = await tryReuseVerifiedSnippet({
       repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir,
-      r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
+      r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache, deferUpload,
     });
     if (reused) {
+      if (reused.deferred) return reused;
       outputs["darwin-arm64"] = reused;
       return reused;
     }
@@ -1090,12 +1151,14 @@ export async function runCutHosts(opts, deps = {}) {
       [
         path.join(repo, "engine", "scripts", "build-mac-host.mjs"),
         "--engine-version", engineVersion, "--out-dir", macStage, "--manifest-out", stagedMacManifest,
+        "--expect-commit", headSha,
         ...(opts.allowArgsChange ? ["--allow-args-change"] : []),
         ...(prevMac ? ["--prev-tarball", prevMac] : []),
       ],
       { cwd: repo, env, captureOutput: false },
     );
     const macSnippet = readJsonFile(stagedMacManifest);
+    assertSnippetCommit("darwin-arm64", macSnippet);
     const macFiles = [
       { localPath: path.join(macStage, path.basename(macSnippet.url)), r2Key: macSnippet.url },
       ...(macSnippet.deltas || []).map((d) => ({
@@ -1103,11 +1166,10 @@ export async function runCutHosts(opts, deps = {}) {
         r2Key: d.url,
       })),
     ];
-    await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: macFiles, run, runAsync, env, fetchImpl, existsSync, statSync });
-    const headChecks = await verifyArtifactHead200(r2BaseUrl, macSnippet, fetchImpl);
-    atomicWriteJson(macManifestPath, macSnippet);
-    outputs["darwin-arm64"] = { manifestPath: macManifestPath, snippet: macSnippet, headChecks, reused: false };
-    return outputs["darwin-arm64"];
+    if (deferUpload) {
+      return { deferred: true, reused: false, macStage, stagedMacManifest, snippet: macSnippet, files: macFiles };
+    }
+    return await uploadAndPromoteMac({ snippet: macSnippet, files: macFiles });
   };
 
   const runWinPhase = async () => {
@@ -1137,12 +1199,13 @@ export async function runCutHosts(opts, deps = {}) {
         process.execPath,
         [
           path.join(repo, "engine", "scripts", "gcp-win-release.mjs"),
-          "--engine-version", engineVersion, "--run-id", runId, "--out-dir", winStage, "--upload-r2",
+          "--engine-version", engineVersion, "--ref", headSha, "--run-id", runId, "--out-dir", winStage, "--upload-r2",
           ...(prevWin ? ["--prev-zip", prevWin] : []),
         ],
         { cwd: repo, env: winEnv, captureOutput: false },
       );
       const winSnippet = readJsonFile(path.join(winStage, "win32-x64.manifest.json"));
+      assertSnippetCommit("win32-x64", winSnippet);
       const headChecks = await verifyArtifactHead200(r2BaseUrl, winSnippet, fetchImpl);
       const audit = await auditZeroGcpResources(gcpConfig.project, runAsync, gcloudEnv);
       if (!audit.clean) throw new Error(`Post-build GCP audit found leftover resources: ${JSON.stringify(audit.remaining)}`);
@@ -1178,11 +1241,14 @@ export async function runCutHosts(opts, deps = {}) {
         }
       }
       freezeSet = true;
-      assertSyncedWithRemoteMain(repo, run, env);
+      const postFreezeHeadSha = assertSyncedWithRemoteMain(repo, run, env);
+      if (postFreezeHeadSha.toLowerCase() !== headSha.toLowerCase()) {
+        throw new Error(`Repository HEAD changed after freeze (${headSha.slice(0, 12)} -> ${postFreezeHeadSha.slice(0, 12)}); refusing cut-hosts`);
+      }
     }
 
     if (needMac && needWin) {
-      const [macRes, winRes] = await Promise.allSettled([runMacPhase(), runWinPhase()]);
+      const [macRes, winRes] = await Promise.allSettled([runMacPhase({ deferUpload: true }), runWinPhase()]);
       if (macRes.status === "rejected" && winRes.status === "rejected") {
         const macErr = macRes.reason instanceof Error ? macRes.reason : new Error(String(macRes.reason));
         const winErr = winRes.reason instanceof Error ? winRes.reason : new Error(String(winRes.reason));
@@ -1195,13 +1261,18 @@ export async function runCutHosts(opts, deps = {}) {
       }
       if (winRes.status === "rejected") {
         const winErr = winRes.reason instanceof Error ? winRes.reason : new Error(String(winRes.reason));
+        const macVal = macRes.value;
+        const macDesc = macVal?.deferred
+          ? `built and staged locally at ${macVal.stagedMacManifest} (R2 upload skipped)`
+          : `succeeded and preserved at ${outputs["darwin-arm64"]?.manifestPath || macManifestPath}`;
         const wrapped = new Error(
-          `Parallel cut-hosts partially failed (darwin-arm64: succeeded and preserved at ${outputs["darwin-arm64"]?.manifestPath || macManifestPath}; win32-x64: failed): ${winErr.message}`,
+          `Parallel cut-hosts partially failed (darwin-arm64: ${macDesc}; win32-x64: failed): ${winErr.message}`,
         );
         wrapped.cleanupError = winErr.cleanupError;
         wrapped.cleanupAudit = winErr.cleanupAudit;
-        wrapped.platformStatus = { "darwin-arm64": "succeeded", "win32-x64": "failed" };
+        wrapped.platformStatus = { "darwin-arm64": macVal?.deferred ? "staged" : "succeeded", "win32-x64": "failed" };
         wrapped.artifacts = outputs;
+        if (macVal?.deferred) wrapped.stagedMacManifest = macVal.stagedMacManifest;
         throw wrapped;
       }
       if (macRes.status === "rejected") {
@@ -1212,6 +1283,19 @@ export async function runCutHosts(opts, deps = {}) {
         wrapped.platformStatus = { "darwin-arm64": "failed", "win32-x64": "succeeded" };
         wrapped.artifacts = outputs;
         throw wrapped;
+      }
+      if (macRes.value?.deferred) {
+        try {
+          await uploadAndPromoteMac(macRes.value);
+        } catch (uploadErr) {
+          const macErr = uploadErr instanceof Error ? uploadErr : new Error(String(uploadErr));
+          const wrapped = new Error(
+            `Parallel cut-hosts partially failed (darwin-arm64: upload failed after build; win32-x64: succeeded and preserved at ${outputs["win32-x64"]?.manifestPath || winManifestPath}): ${macErr.message}`,
+          );
+          wrapped.platformStatus = { "darwin-arm64": "failed", "win32-x64": "succeeded" };
+          wrapped.artifacts = outputs;
+          throw wrapped;
+        }
       }
       return;
     }
@@ -1233,7 +1317,7 @@ export async function runCutHosts(opts, deps = {}) {
       } else {
         const reusedMac = await tryReuseVerifiedSnippet({
           repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir,
-          r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync,
+          r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
         });
         if (!reusedMac) {
           throw new Error(
