@@ -312,14 +312,30 @@ test("parseReleaseArgs parses --deadline-minutes and rejects non-positive intege
   for (const bad of ["0", "-5", "1.5", "abc", ""]) {
     assert.throws(() => parseReleaseArgs(["--deadline-minutes", bad], { repoDir }), /Invalid --deadline-minutes/);
   }
+});
 
-  const wf = fs.readFileSync(path.join(repoDir, ".github", "workflows", "engine-release-win.yml"), "utf8");
-  assert.ok(wf.includes("./.github/actions/setup-linux-pion"), "workflow must setup Linux pionc");
-  assert.ok(wf.includes("--deadline-minutes 17"), "workflow must pass --deadline-minutes 17");
-  assert.ok(wf.includes("ZAN_AFK_GCP_WIF_PROVIDER"), "workflow must use dedicated afk-internal WIF var");
-  assert.ok(wf.includes("ZAN_AFK_GCP_CI_SA"), "workflow must use dedicated afk-internal SA var");
-  assert.equal(wf.includes("ZAN_GCP_WIF_PROVIDER"), false, "workflow must not reuse legacy ZAN_GCP_WIF_PROVIDER");
-  assert.equal(wf.includes("ZAN_GCP_CI_SA"), false, "workflow must not reuse legacy ZAN_GCP_CI_SA");
+test("retired WIF workflow engine-release-win.yml stays deleted and no workflow uses GCP WIF", () => {
+  const workflowsDir = path.join(repoDir, ".github", "workflows");
+  assert.equal(
+    fs.existsSync(path.join(workflowsDir, "engine-release-win.yml")),
+    false,
+    "retired WIF workflow engine-release-win.yml must stay deleted",
+  );
+  const workflowFiles = fs.readdirSync(workflowsDir).filter((name) => name.endsWith(".yml")).sort();
+  assert.ok(workflowFiles.length > 0, "expected workflow files under .github/workflows");
+  for (const name of workflowFiles) {
+    const content = fs.readFileSync(path.join(workflowsDir, name), "utf8");
+    assert.equal(
+      content.includes("google-github-actions/auth"),
+      false,
+      `${name} must not use google-github-actions/auth (WIF is permanently rejected)`,
+    );
+    assert.equal(
+      /id-token:\s*write/.test(content),
+      false,
+      `${name} must not request id-token: write (WIF is permanently rejected)`,
+    );
+  }
 });
 
 test("runWinRelease fails fast (including --dry-run) on snapshot mismatch and before GCP on missing R2 env", async () => {
