@@ -282,6 +282,7 @@ struct MockSidebar {{
 
 class ZanOverlayWidget {{
  public:
+  ZanInvarLoader* SurfaceLoader() const {{ return OverlayLoader(); }}
   struct PopupOwner {{
     uint64_t generation = 0;
   }};
@@ -1158,6 +1159,9 @@ def main() -> None:
         prefix="zan-win-pointer-gate-",
         include_overlay=True,
         mock_headers={
+            "base/callback_list.h": (
+                "namespace base { class CallbackListSubscription {}; }\n"
+            ),
             "base/functional/callback_forward.h": (
                 "namespace base {\n"
                 "class RepeatingClosure {};\n"

@@ -221,6 +221,7 @@ class WinRemoteHostContract(unittest.TestCase):
         extracted = REMOTE_WIN_CC[start:end].replace(" override {", " {")
         harness = (
             r"""
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -397,7 +398,8 @@ class RemoteHostWin {
   const ZanRemoteWinApi* api_ = nullptr;
   FakeChannel chan_;
   FakeChannel* channel_ = &chan_;
-  SurfaceWin surface_;
+  std::map<int, SurfaceWin> surfaces_;
+  bool trip_fallback_in_submit_next_ = false;
   bool reports_ = true;
   bool pacing_settling_ = false;
   int64_t now_ms_ = 1000;
@@ -405,12 +407,20 @@ class RemoteHostWin {
   int device_lost_decisions_ = 0;
 
   SurfaceWin* ForReply(Reply r) {
-    return (r.key.epoch == policy_.epoch() && r.key.surface == 1) ? &surface_ : nullptr;
+    auto it = surfaces_.find(r.key.surface);
+    return (r.key.epoch == policy_.epoch() && it != surfaces_.end()) ? &it->second : nullptr;
   }
   void Lost() { g_events.push_back("lost"); }
   void StartVerify(Reply, gpu::SyncToken) {}
   void Send(Action, Lease, FakeBuffer*, int, bool = false) {}
-  void SubmitNext(SurfaceWin&) { g_events.push_back("submit_next"); }
+  void SubmitNext(SurfaceWin&) {
+    g_events.push_back("submit_next");
+    if (trip_fallback_in_submit_next_) {
+      trip_fallback_in_submit_next_ = false;
+      policy_.TripPermanentFailure(WinRemoteFallbackReason::kDeviceLostBudgetExceeded);
+      surfaces_.clear();
+    }
+  }
   void Schedule(int) {
     ++schedule_calls_;
     g_events.push_back("schedule");
@@ -450,10 +460,12 @@ int main() {
   assert(host.policy_.EvaluateStart(env, {1, 0}).action == WinRemoteAction::kUseRemote);
   assert(host.policy_.epoch() == 1);
 
+  host.surfaces_[1] = SurfaceWin{};
   auto arm_draw = [&](uint64_t epoch, uint64_t serial) {
-    host.surface_.dirty = false;
-    host.surface_.pool.buf.in_use = true;
-    host.surface_.flow.active = true;
+    auto& surf = host.surfaces_[1];
+    surf.dirty = false;
+    surf.pool.buf.in_use = true;
+    surf.flow.active = true;
     host.replies_.ctx = {{epoch, 1, serial, 1, 0}, Action::kDraw, 1, false};
   };
 
@@ -466,7 +478,7 @@ int main() {
   host.Done(false, false, std::vector<uint8_t>{0x52, 0x50, 0x54});
   assert(g_events == (std::vector<std::string>{"retire:10:1", "report:3", "schedule"}));
   assert(g_reports.size() == 1 && g_reports[0] == (std::vector<uint8_t>{0x52, 0x50, 0x54}));
-  assert(host.surface_.dirty);
+  assert(host.surfaces_[1].dirty);
   assert(host.device_lost_decisions_ == 0);
   assert(host.policy_.recent_loss_count() == 0);
   assert(host.policy_.epoch() == 1 && !host.policy_.is_fallen_back());
@@ -521,6 +533,17 @@ int main() {
   host.Done(false, false, std::nullopt);
   assert(g_events == (std::vector<std::string>{"retire:22:1", "decision:rebuild"}));
   assert(host.device_lost_decisions_ == 1 && host.policy_.epoch() == 2);
+
+  // 6. P1 regression: SubmitNext(s) synchronously tripping fallback & clearing surfaces_
+  //    inside Resolve() must NOT UAF `s` after SubmitNext(s) returns (ASan/UBSan).
+  g_events.clear();
+  host.trip_fallback_in_submit_next_ = true;
+  arm_draw(2, 23);
+  host.Done(true, false, std::vector<uint8_t>{});
+  assert(host.policy_.is_fallen_back());
+  assert(host.surfaces_.empty());
+  assert(std::find(g_events.begin(), g_events.end(), "schedule") == g_events.end());
+  assert(std::find(g_events.begin(), g_events.end(), "schedule_wake") == g_events.end());
   return 0;
 }
 """
@@ -538,6 +561,7 @@ int main() {
 
         harness = (
             r"""
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <map>
@@ -809,6 +833,11 @@ int main() {
 """
         )
         mock_headers = {
+            "base/callback_list.h": (
+                "namespace base {\n"
+                "class CallbackListSubscription {};\n"
+                "}  // namespace base\n"
+            ),
             "base/functional/callback_forward.h": (
                 "namespace base {\n"
                 "class RepeatingClosure {};\n"
@@ -829,6 +858,1295 @@ int main() {
             include_overlay=True,
             mock_headers=mock_headers,
             sanitize=False,
+        )
+
+    def test_pre_a_contracts(self):
+        switches_h = (ZAN / "zan_switches.h").read_text(encoding="utf-8")
+        sidebar_cc = (ZAN / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
+        # 1. Default remote remains disabled in Pre-PR A (both host & prewarm).
+        self.assertIn("env.default_enabled = false;", REMOTE_WIN_CC)
+        self.assertIn("remote_env.default_enabled = false;", LOADER_CC)
+        # 2. New Windows switches and policy helpers are wired (--zan-gpu-lib removed).
+        for sym in (
+            "kZanRemoteLibSwitch",
+            "HasExplicitInvarLibSwitch",
+            "HasExplicitRemoteLibSwitch",
+        ):
+            self.assertIn(sym, switches_h)
+            self.assertIn(sym, SWITCHES_CC)
+        self.assertNotIn("kZanGpuLibSwitch", switches_h)
+        self.assertNotIn("kZanGpuLibSwitch", SWITCHES_CC)
+        split_cc = (ZAN / "zan_invar_split_header.cc").read_text(encoding="utf-8")
+        toolbar_cc = (ZAN / "zan_invar_top_toolbar.cc").read_text(encoding="utf-8")
+        self.assertNotIn("auto* owner = std::exchange(loader_, nullptr)", split_cc)
+        self.assertNotIn("auto* owner = std::exchange(loader_, nullptr)", toolbar_cc)
+        self.assertIn("ShouldSkipLegacyWinPrewarm(remote_env)", LOADER_CC)
+        self.assertIn("ShouldLogWinRemoteStartupDisabled(env)", REMOTE_WIN_CC)
+        self.assertIn("RegisterWinRemoteFallbackCallback(", REMOTE_WIN_H)
+        self.assertIn("RegisterWinRemoteFallbackCallback(", REMOTE_WIN_CC)
+        # 3. All persistent and transient Windows UI hosts subscribe to fallback.
+        for name in (
+            "zan_shell_view.cc",
+            "zan_invar_top_toolbar.cc",
+            "zan_invar_split_header.cc",
+            "zan_empty_ntp_controller.cc",
+            "zan_little_zan.cc",
+            "zan_overlay_widget.cc",
+            "zan_peek_rail_widget.cc",
+            "zan_toast_widget.cc",
+            "zan_space_tip_widget.cc",
+            "zan_drag_card_widget.cc",
+        ):
+            src = (ZAN / name).read_text(encoding="utf-8")
+            self.assertIn(
+                "RegisterWinRemoteFallbackCallback(",
+                src,
+                f"{name} must subscribe to runtime remote fallback",
+            )
+        # 4. Sidebar uses SurfaceLoader() rather than ForSidebar() for live surface ops.
+        self.assertIn("ReattachLocalAfterRemoteFallback()", sidebar_cc)
+        self.assertIn("ZanInvarLoader* ZanInvarSidebar::SurfaceLoader() const", sidebar_cc)
+        self.assertNotIn("ZanInvarLoader::ForSidebar()->detach()", sidebar_cc)
+        self.assertNotIn("ZanInvarLoader::ForSidebar()->push_snapshot()", sidebar_cc)
+        self.assertNotIn("ZanInvarLoader::ForSidebar()->set_insets()", sidebar_cc)
+
+    def test_production_win_switches_resolution(self):
+        # Compile the exact #if BUILDFLAG(IS_WIN) switch resolution block from zan_switches.cc.
+        win_block_start = SWITCHES_CC.index("#if BUILDFLAG(IS_WIN)\nbool HasExplicitInvarLibSwitch()")
+        win_block_end = SWITCHES_CC.index("\n#endif\n\n}  // namespace zan", win_block_start)
+        win_block = SWITCHES_CC[win_block_start + len("#if BUILDFLAG(IS_WIN)\n"):win_block_end]
+        harness = (
+            r"""
+#include <algorithm>
+#include <cassert>
+#include <map>
+#include <string>
+
+#include "chrome/browser/ui/zan/zan_remote_win_policy.h"
+
+namespace base {
+enum { DIR_EXE = 1 };
+struct FilePath {
+  std::string value;
+  FilePath() = default;
+  explicit FilePath(std::string v) : value(std::move(v)) {}
+  FilePath AppendASCII(const std::string& name) const {
+    return FilePath(value + "/" + name);
+  }
+  bool empty() const { return value.empty(); }
+};
+struct CommandLine {
+  std::map<std::string, std::string> switches;
+  static CommandLine* current;
+  static const CommandLine* ForCurrentProcess() { return current; }
+  bool HasSwitch(const char* name) const { return switches.count(name) != 0; }
+  FilePath GetSwitchValuePath(const char* name) const {
+    auto it = switches.find(name);
+    return it == switches.end() ? FilePath() : FilePath(it->second);
+  }
+};
+CommandLine* CommandLine::current = nullptr;
+struct PathService {
+  static bool ok;
+  static std::string exe_dir;
+  static bool Get(int key, FilePath* out) {
+    if (!ok || key != DIR_EXE) return false;
+    *out = FilePath(exe_dir);
+    return true;
+  }
+};
+bool PathService::ok = true;
+std::string PathService::exe_dir = "C:/Zan";
+}  // namespace base
+
+namespace zan {
+inline constexpr char kZanInvarLibSwitch[] = "zan-invar-lib";
+inline constexpr char kZanRemoteLibSwitch[] = "zan-remote-lib";
+inline constexpr char kZanWinRemoteGpuSwitch[] = "zan-win-remote-gpu";
+inline constexpr char kDisableZanWinRemoteGpuSwitch[] = "disable-zan-win-remote-gpu";
+"""
+            + win_block
+            + r"""
+bool IsWinRemoteGpuExplicitlyEnabled() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return cmd && cmd->HasSwitch(kZanWinRemoteGpuSwitch) &&
+         !cmd->HasSwitch(kDisableZanWinRemoteGpuSwitch);
+}
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+  base::CommandLine cmd;
+  base::CommandLine::current = &cmd;
+
+  // 1. Default DIR_EXE resolution when no override switches are passed.
+  assert(!HasExplicitInvarLibSwitch());
+  assert(!HasExplicitRemoteLibSwitch());
+  assert(GetRemoteLibraryPath().value == "C:/Zan/zan_remote.dll");
+  assert(GetGpuReplayLibraryPath().value == "C:/Zan/zan_invar_gpu.dll");
+
+  // 2. --zan-remote-lib overrides default remote path, while GetGpuReplayLibraryPath()
+  //    always resolves DIR_EXE/zan_invar_gpu.dll (no --zan-gpu-lib override).
+  cmd.switches[kZanRemoteLibSwitch] = "D:/cand/zan_remote.dll";
+  cmd.switches["zan-gpu-lib"] = "D:/cand/zan_invar_gpu.dll";
+  assert(HasExplicitRemoteLibSwitch());
+  assert(GetRemoteLibraryPath().value == "D:/cand/zan_remote.dll");
+  assert(GetGpuReplayLibraryPath().value == "C:/Zan/zan_invar_gpu.dll");
+
+  // 3. --zan-invar-lib alone sets local_lib_override = true and disables default remote.
+  cmd.switches.clear();
+  cmd.switches[kZanInvarLibSwitch] = "D:/cand/zan_invar_shell.dll";
+  assert(HasExplicitInvarLibSwitch());
+  assert(!HasExplicitRemoteLibSwitch());
+  {
+    WinRemoteEnvConfig env;
+    env.default_enabled = true;
+    env.gpu_compositing_available = true;
+    env.dlls_available = true;
+    env.explicit_enable = IsWinRemoteGpuExplicitlyEnabled();
+    env.local_lib_override = HasExplicitInvarLibSwitch() &&
+                             !HasExplicitRemoteLibSwitch() &&
+                             !env.explicit_enable;
+    assert(env.local_lib_override);
+    assert(EvaluateWinRemoteGate(env) == WinRemoteFallbackReason::kDisabledBySwitch);
+    assert(!ShouldSkipLegacyWinPrewarm(env));
+  }
+
+  // 4. --zan-invar-lib + --zan-remote-lib clears local_lib_override.
+  cmd.switches[kZanRemoteLibSwitch] = "D:/cand/zan_remote.dll";
+  {
+    WinRemoteEnvConfig env;
+    env.default_enabled = true;
+    env.gpu_compositing_available = true;
+    env.dlls_available = true;
+    env.explicit_enable = IsWinRemoteGpuExplicitlyEnabled();
+    env.local_lib_override = HasExplicitInvarLibSwitch() &&
+                             !HasExplicitRemoteLibSwitch() &&
+                             !env.explicit_enable;
+    assert(!env.local_lib_override);
+    assert(EvaluateWinRemoteGate(env) == WinRemoteFallbackReason::kNone);
+    assert(ShouldSkipLegacyWinPrewarm(env));
+  }
+
+  // 5. Missing DIR_EXE returns empty path when switch is absent.
+  cmd.switches.clear();
+  base::PathService::ok = false;
+  assert(GetRemoteLibraryPath().empty());
+  assert(GetGpuReplayLibraryPath().empty());
+  return 0;
+}
+"""
+        )
+        compile_and_run(
+            harness,
+            "win_remote_switches_asan",
+            include_overlay=True,
+            sanitize=True,
+        )
+
+    def test_production_runtime_trip_fallback_remount(self):
+        # Extract production FinishTrip(), ResetGpu() fallback layer cleanup,
+        # ZanInvarSidebar::ReattachLocalAfterRemoteFallback(), and
+        # ZanShellView::OnWinRemoteFallback() and run under ASan/UBSan with:
+        # - Separate remote (sid >= 1000) and local (sid < 1000) loaders asserting
+        #   ZERO cross-DLL surface ID mixups
+        # - Multi-window persistent hosts + window destroyed inside callback (no UAF)
+        # - Lazy invar_texture_view_ creation when IsWinTextureEmbedEnabled()
+        # - Transient popups detaching on their original remote loader
+        sidebar_cc = (ZAN / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
+        reattach_start = sidebar_cc.index("bool ZanInvarSidebar::ReattachLocalAfterRemoteFallback() {")
+        reattach_end = sidebar_cc.index("\n#endif\n\nvoid ZanInvarSidebar::OnHostBoundsChanged()", reattach_start)
+        reattach_src = sidebar_cc[reattach_start:reattach_end]
+
+        on_fb_start = SHELL_VIEW_CC.index("void ZanShellView::OnWinRemoteFallback() {")
+        on_fb_end = SHELL_VIEW_CC.index("\n}\n", on_fb_start) + 2
+        on_fb_src = SHELL_VIEW_CC[on_fb_start:on_fb_end]
+
+        finish_start = REMOTE_WIN_CC.index("  void FinishTrip() {")
+        finish_end = REMOTE_WIN_CC.index("  void Rebind(", finish_start)
+        finish_src = REMOTE_WIN_CC[finish_start:finish_end]
+
+        reset_gpu_start = REMOTE_WIN_CC.index("  void ResetGpu() {")
+        reset_gpu_end = REMOTE_WIN_CC.index("  static int Packet(", reset_gpu_start)
+        reset_gpu_src = REMOTE_WIN_CC[reset_gpu_start:reset_gpu_end]
+
+        reply_start = sidebar_cc.index("void ZanInvarSidebar::Reply(")
+        reply_end = sidebar_cc.index("\nnamespace {\n// Whether the window's chrome is dark", reply_start)
+        reply_src = sidebar_cc[reply_start:reply_end]
+
+        harness = (
+            r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <list>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#define LOG(sev) std::cerr
+#define BUILDFLAG(x) 0
+#define IS_MAC 0
+
+namespace base {
+struct CallbackListSubscription {
+  std::function<void()> cancel;
+  CallbackListSubscription() = default;
+  explicit CallbackListSubscription(std::function<void()> c) : cancel(std::move(c)) {}
+  CallbackListSubscription(CallbackListSubscription&& o) noexcept : cancel(std::move(o.cancel)) {
+    o.cancel = nullptr;
+  }
+  CallbackListSubscription& operator=(CallbackListSubscription&& o) noexcept {
+    if (this != &o) {
+      if (cancel) cancel();
+      cancel = std::move(o.cancel);
+      o.cancel = nullptr;
+    }
+    return *this;
+  }
+  ~CallbackListSubscription() {
+    if (cancel) cancel();
+  }
+};
+
+// Matches Chromium base::RepeatingClosureList semantics: safe against
+// unsubscribing self OR other entries (including destroying another subscriber)
+// during Notify().
+class RepeatingClosureList {
+ public:
+  struct Node {
+    std::function<void()> cb;
+    bool alive = true;
+  };
+  CallbackListSubscription Add(std::function<void()> cb) {
+    auto node = std::make_shared<Node>(Node{std::move(cb), true});
+    nodes_.push_back(node);
+    std::weak_ptr<Node> weak = node;
+    return CallbackListSubscription([weak] {
+      if (auto n = weak.lock()) {
+        n->alive = false;
+        n->cb = nullptr;
+      }
+    });
+  }
+  void Notify() {
+    std::vector<std::shared_ptr<Node>> snapshot = nodes_;
+    for (auto& n : snapshot) {
+      if (n->alive && n->cb) {
+        n->cb();
+      }
+    }
+    nodes_.erase(
+        std::remove_if(nodes_.begin(), nodes_.end(),
+                       [](const std::shared_ptr<Node>& n) { return !n->alive; }),
+        nodes_.end());
+  }
+
+ private:
+  std::vector<std::shared_ptr<Node>> nodes_;
+};
+
+template <class T>
+struct WeakPtr {
+  T* ptr = nullptr;
+  explicit operator bool() const { return ptr != nullptr; }
+  T* operator->() const { return ptr; }
+};
+template <class T>
+struct WeakPtrFactory {
+  T* owner;
+  explicit WeakPtrFactory(T* o) : owner(o) {}
+  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>{owner}; }
+};
+template <class R, class T, class... Args>
+std::function<void()> BindRepeating(R (T::*fn)(Args...), WeakPtr<T> self) {
+  return [fn, self] {
+    if (self) (self.operator->()->*fn)();
+  };
+}
+}  // namespace base
+
+namespace cc {
+static int g_frame_observer_clears = 0;
+void SetZanFrameObserver(void* p) {
+  assert(p == nullptr);
+  ++g_frame_observer_clears;
+}
+}  // namespace cc
+
+struct FakeLayer {
+  FakeLayer* parent_layer = nullptr;
+  std::vector<FakeLayer*> children;
+  FakeLayer* parent() const { return parent_layer; }
+  void Add(FakeLayer* child) {
+    child->parent_layer = this;
+    children.push_back(child);
+  }
+  void Remove(FakeLayer* child) {
+    child->parent_layer = nullptr;
+    children.erase(std::remove(children.begin(), children.end(), child), children.end());
+  }
+};
+
+namespace base {
+struct Value {
+  std::string text;
+  explicit Value(std::string s = "true") : text(std::move(s)) {}
+  explicit Value(bool b) : text(b ? "true" : "false") {}
+};
+std::optional<std::string> WriteJson(const Value& v) { return v.text; }
+}  // namespace base
+
+struct ZanInvarLoader {
+  bool is_remote = false;
+  bool loaded = true;
+  int32_t next_sid = 1;
+  std::vector<int32_t> attached_sids;
+  std::vector<int32_t> detached_sids;
+  std::vector<int32_t> insets_sids;
+  std::vector<int32_t> snapshot_sids;
+  std::vector<int32_t> native_view_sids;
+  std::vector<std::pair<int32_t, uint64_t>> reply_calls;
+
+  static ZanInvarLoader* g_local;
+  static ZanInvarLoader* g_remote;
+  static bool g_remote_active;
+
+  static ZanInvarLoader* Get() { return g_local; }
+  static ZanInvarLoader* RemoteIfLoaded() {
+    return (g_remote_active && g_remote && g_remote->loaded) ? g_remote : nullptr;
+  }
+
+  void AssertSidOwnership(int32_t sid) const {
+    if (is_remote) {
+      assert(sid >= 1000 && "LOCAL surface ID passed to REMOTE loader!");
+    } else {
+      assert(sid > 0 && sid < 1000 && "REMOTE surface ID passed to LOCAL loader!");
+    }
+  }
+
+  bool is_loaded() const { return loaded; }
+  bool EnsureLoaded() {
+    loaded = true;
+    return true;
+  }
+  bool HasCompositedSidebarSupport() const { return false; }
+
+  auto attach() {
+    return [this](const char*, size_t, int, const void*, void*) -> int32_t {
+      int32_t sid = next_sid++;
+      AssertSidOwnership(sid);
+      attached_sids.push_back(sid);
+      return sid;
+    };
+  }
+  auto attach_composited() {
+    return [this](const char*, size_t, const void*, void*, void (*)()) -> int32_t {
+      return attach()("sidebar", 7, 0, nullptr, nullptr);
+    };
+  }
+  auto detach() {
+    return [this](int32_t sid) {
+      AssertSidOwnership(sid);
+      detached_sids.push_back(sid);
+    };
+  }
+  auto native_view() {
+    return [this](int32_t sid) -> void* {
+      AssertSidOwnership(sid);
+      native_view_sids.push_back(sid);
+      return reinterpret_cast<void*>(static_cast<uintptr_t>(sid));
+    };
+  }
+  auto set_insets() {
+    return [this](int32_t sid, double, double) {
+      AssertSidOwnership(sid);
+      insets_sids.push_back(sid);
+    };
+  }
+  auto set_sidebar_corners() {
+    return [this](int32_t sid, float, float) { AssertSidOwnership(sid); };
+  }
+  auto push_snapshot() {
+    return [this](int32_t sid) {
+      AssertSidOwnership(sid);
+      snapshot_sids.push_back(sid);
+    };
+  }
+  auto invoke_reply() {
+    return [this](int32_t sid, uint64_t rid, int, const char*, uint32_t) {
+      AssertSidOwnership(sid);
+      reply_calls.emplace_back(sid, rid);
+    };
+  }
+};
+
+ZanInvarLoader* ZanInvarLoader::g_local = nullptr;
+ZanInvarLoader* ZanInvarLoader::g_remote = nullptr;
+bool ZanInvarLoader::g_remote_active = true;
+
+static int g_sync_remote_layer_clears = 0;
+static int g_detach_native_view_calls = 0;
+static bool g_texture_embed_enabled = true;
+static void* g_focused_native_view = nullptr;
+static std::vector<void*> g_focus_restored_views;
+
+bool InvarNativeViewHasFocusPlatform(void* nv) {
+  return nv != nullptr && nv == g_focused_native_view;
+}
+void FocusInvarNativeViewPlatform(void*, void* nv) {
+  g_focused_native_view = nv;
+  g_focus_restored_views.push_back(nv);
+}
+
+struct FakeWidget {
+  bool active = true;
+  bool IsActive() const { return active; }
+};
+struct FakeHostView {
+  FakeWidget widget;
+  FakeWidget* GetWidget() { return &widget; }
+};
+
+void SyncRemoteLayer(ZanInvarLoader* loader, int32_t sid, void* layer, int) {
+  if (layer == nullptr) {
+    loader->AssertSidOwnership(sid);
+    ++g_sync_remote_layer_clears;
+  }
+}
+void DetachInvarNativeViewPlatform(void*, void*) { ++g_detach_native_view_calls; }
+bool IsWinTextureEmbedEnabled() { return g_texture_embed_enabled; }
+
+struct ZanWinVsyncPump {
+  int unregister_calls = 0;
+  static ZanWinVsyncPump* Get() {
+    static ZanWinVsyncPump pump;
+    return &pump;
+  }
+  void UnregisterSurface(uint64_t) { ++unregister_calls; }
+};
+
+struct ZanOverlayWidget {
+  static bool ReclaimHiddenFor(ZanInvarLoader*) { return false; }
+  void SetInvarSidebar(void*) {}
+};
+struct ZanToastWidget {
+  static bool ReclaimOneToast() { return false; }
+};
+struct SnapshotGate {
+  int resets = 0;
+  void Reset() { ++resets; }
+};
+
+static const int g_vtable = 0;
+const int& GetHostVtable() { return g_vtable; }
+
+struct ZanInvarSidebar {
+  ZanInvarLoader* owner_ = nullptr;
+  int32_t surface_id_ = -1;
+  bool attached_to_host_view_ = true;
+  FakeHostView host_view_storage_;
+  FakeHostView* host_view_ = &host_view_storage_;
+  bool composited_corners_ = false;
+  std::optional<int> composed_;
+  bool flyout_visual_cleared_ = false;
+  uint64_t surface_instance_ = 1;
+  uint64_t mount_gen_ = 1;
+  std::string window_id_ = "win";
+  float flyout_top_corner_radius_dip_ = 0.f;
+  float flyout_bottom_corner_radius_dip_ = 0.f;
+  double top_inset_ = 10.0;
+  double leading_inset_ = 4.0;
+  SnapshotGate snapshot_gate_;
+  int on_added_calls = 0;
+  int host_bounds_calls = 0;
+  int push_snapshot_calls = 0;
+  bool attach_should_fail = false;
+
+  static void OnComposedThunk() {}
+  bool OnAddedToWidget() {
+    ++on_added_calls;
+    attached_to_host_view_ = true;
+    return !attach_should_fail;
+  }
+  void SyncAllOpenTabFavicons() {}
+  void PrefetchStoredFavicons() {}
+  void OnHostBoundsChanged() { ++host_bounds_calls; }
+  void PushSnapshot() {
+    ++push_snapshot_calls;
+    if (owner_ && surface_id_ > 0) owner_->push_snapshot()(surface_id_);
+  }
+  void Reply(int32_t target_surface_id, uint64_t req_id, bool ok, const base::Value& value);
+  void ReplyForMount(int32_t target_surface_id, uint64_t expected_mount_gen,
+                     uint64_t req_id, bool ok, const base::Value& value);
+  bool ReattachLocalAfterRemoteFallback();
+};
+"""
+            + reattach_src
+            + "\n"
+            + reply_src
+            + r"""
+
+struct TextureViewStub {
+  bool bounds_set = false;
+  bool blur_cb_set = false;
+  void SetBoundsRect(int) { bounds_set = true; }
+  void SetBlurCallback(std::function<void()>) { blur_cb_set = true; }
+};
+
+static int g_refresh_toolbar_calls = 0;
+static int g_set_top_toolbar_visible_calls = 0;
+void RefreshTopToolbar(void*) { ++g_refresh_toolbar_calls; }
+void SetTopToolbarVisible(void*, bool) { ++g_set_top_toolbar_visible_calls; }
+void UnregisterShortcutHandler(void*, int) {}
+void UnregisterToastHandler(void*, int) {}
+
+struct ZanShellView {
+  base::CallbackListSubscription win_remote_fallback_sub_;
+  std::unique_ptr<TextureViewStub> invar_texture_view_;
+  std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
+  std::unique_ptr<ZanOverlayWidget> overlay_;
+  std::unique_ptr<ZanOverlayWidget> mru_switcher_;
+  void* browser_ = reinterpret_cast<void*>(0xBEEF);
+  int shortcut_token_ = 0;
+  int toast_handler_token_ = 0;
+  bool needs_fallback_toolbar_ = false;
+  int sync_insets_calls = 0;
+  int sync_flyout_calls = 0;
+  base::WeakPtrFactory<ZanShellView> weak_factory_{this};
+  std::function<void()> on_extra_fallback_side_effect;
+
+  void EnsureWinTextureView() {
+    if (!invar_texture_view_ && IsWinTextureEmbedEnabled()) {
+      invar_texture_view_ = std::make_unique<TextureViewStub>();
+    }
+  }
+  int GetContentsBounds() const { return 1; }
+  void* GetWidget() const { return reinterpret_cast<void*>(0xCAFE); }
+  void DismissSidebarTransientPopovers() {}
+  void SyncInsets() { ++sync_insets_calls; }
+  void SyncWinFlyoutTextureHost() { ++sync_flyout_calls; }
+  void OnWinRemoteFallback();
+};
+"""
+            + on_fb_src
+            + r"""
+
+struct TransientPopup {
+  ZanInvarLoader* owner_ = nullptr;
+  int32_t sid_ = -1;
+  base::CallbackListSubscription sub_;
+  bool closed = false;
+  void OnWinRemoteFallback() {
+    sub_ = {};
+    if (sid_ > 0 && owner_ && owner_->is_loaded()) {
+      owner_->detach()(sid_);
+    }
+    sid_ = -1;
+    owner_ = nullptr;
+    closed = true;
+  }
+};
+
+struct FakeRemoteHost {
+  bool trip_notified_ = false;
+  bool receipts_ = true;
+  bool in_tick_ = false, pacing_settling_ = false, wake_pending_ = false;
+  bool wake_immediate_ = false, connecting_ = false;
+  struct Timer { void Stop() {} } timer_;
+  struct Replies { void Clear() {} } replies_;
+  struct Provider { void RemoveObserver(void*) {} };
+  std::unique_ptr<Provider> provider_;
+  struct Channel { void RemoveObserver(void*) {} };
+  std::unique_ptr<Channel> channel_;
+  std::unique_ptr<int> images_;
+  std::vector<int> skipped_;
+  struct Policy { bool fallen_back = true; bool is_fallen_back() const { return fallen_back; } } policy_;
+  struct Surf {
+    FakeLayer layer;
+    struct Watch { void reset() {} } watch;
+    struct Vis { void Reset() {} } visibility;
+    struct Pool { void Clear() {} } pool;
+    int binding = 0;
+    int parked_serial = 0;
+    std::optional<int> parked_cancel;
+    int flow = 0;
+    int draw_verify = 0;
+    bool resizing = false, unbinding = false, dirty = false;
+    void ReleaseShowLock() {}
+    void ResetWatch() {}
+    void Clear() {}
+  };
+  std::map<int, Surf> surfaces_;
+  std::map<int, int> top_resize_passthrough_dip_;
+  std::map<int, int> input_views_;
+  std::map<int, int> ax_trees_;
+  std::vector<int> detached_input_views;
+  base::RepeatingClosureList fallback_callbacks_;
+  void DetachVsync() {}
+"""
+            + reset_gpu_src
+            + r"""
+  void DetachView(int id) {
+    detached_input_views.push_back(id);
+    input_views_.erase(id);
+  }
+"""
+            + finish_src
+            + r"""
+};
+
+int main() {
+  ZanInvarLoader local;
+  local.is_remote = false;
+  local.loaded = false;
+  local.next_sid = 1;
+  ZanInvarLoader remote;
+  remote.is_remote = true;
+  remote.loaded = true;
+  remote.next_sid = 1001;
+  ZanInvarLoader::g_local = &local;
+  ZanInvarLoader::g_remote = &remote;
+  ZanInvarLoader::g_remote_active = true;
+
+  FakeRemoteHost host;
+  FakeLayer root_layer;
+  host.surfaces_[1001] = FakeRemoteHost::Surf{};
+  host.surfaces_[1002] = FakeRemoteHost::Surf{};
+  root_layer.Add(&host.surfaces_[1001].layer);
+  root_layer.Add(&host.surfaces_[1002].layer);
+  host.input_views_[1001] = 1;
+  host.input_views_[1002] = 1;
+  host.input_views_[1003] = 1;
+  host.ax_trees_[1001] = 1;
+
+  // Window A: starts in remote mode (invar_texture_view_ == nullptr, sidebar on remote sid 1001)
+  // and currently holds focus.
+  auto win_a = std::make_unique<ZanShellView>();
+  win_a->invar_sidebar_ = std::make_unique<ZanInvarSidebar>();
+  win_a->invar_sidebar_->owner_ = &remote;
+  win_a->invar_sidebar_->surface_id_ = remote.attach()("sidebar", 7, 0, nullptr, nullptr);
+  assert(win_a->invar_sidebar_->surface_id_ == 1001);
+  const uint64_t win_a_remote_gen = win_a->invar_sidebar_->mount_gen_;
+  g_focused_native_view = remote.native_view()(1001);
+
+  // Window B: second persistent window on remote sid 1002 (NOT focused).
+  auto win_b = std::make_unique<ZanShellView>();
+  win_b->invar_sidebar_ = std::make_unique<ZanInvarSidebar>();
+  win_b->invar_sidebar_->owner_ = &remote;
+  win_b->invar_sidebar_->surface_id_ = remote.attach()("sidebar", 7, 0, nullptr, nullptr);
+  assert(win_b->invar_sidebar_->surface_id_ == 1002);
+
+  // Window C: third persistent window that gets DESTROYED during callback notification
+  // (verifying safe unsubscription & zero UAF under ASan/UBSan).
+  auto win_c = std::make_unique<ZanShellView>();
+  win_c->invar_sidebar_ = std::make_unique<ZanInvarSidebar>();
+  win_c->invar_sidebar_->owner_ = &remote;
+  win_c->invar_sidebar_->surface_id_ = remote.attach()("sidebar", 7, 0, nullptr, nullptr);
+  assert(win_c->invar_sidebar_->surface_id_ == 1003);
+
+  // Transient popup on remote sid 1004.
+  auto popup = std::make_unique<TransientPopup>();
+  popup->owner_ = &remote;
+  popup->sid_ = remote.attach()("overlay", 7, 0, nullptr, nullptr);
+  assert(popup->sid_ == 1004);
+
+  // Register callbacks: Window A runs, then a closer destroys Window C before Window C's
+  // callback fires, then Window B and popup run.
+  win_a->win_remote_fallback_sub_ = host.fallback_callbacks_.Add(
+      [&] { win_a->OnWinRemoteFallback(); });
+  auto killer_sub = host.fallback_callbacks_.Add([&] {
+    // Destroy Window C mid-notification! Must detach its remote surface cleanly
+    // and cancel its subscription so Window C's callback does NOT UAF.
+    if (win_c) {
+      remote.detach()(win_c->invar_sidebar_->surface_id_);
+      win_c.reset();
+    }
+  });
+  win_c->win_remote_fallback_sub_ = host.fallback_callbacks_.Add([raw_c = win_c.get()] {
+    assert(false && "Destroyed Window C callback must NEVER fire (UAF guard)");
+    raw_c->OnWinRemoteFallback();
+  });
+  win_b->win_remote_fallback_sub_ = host.fallback_callbacks_.Add(
+      [&] { win_b->OnWinRemoteFallback(); });
+  popup->sub_ = host.fallback_callbacks_.Add(
+      [&] { popup->OnWinRemoteFallback(); });
+
+  // Simulate runtime TripFallback -> RemoteIfLoaded() becomes nullptr, then FinishTrip().
+  ZanInvarLoader::g_remote_active = false;
+  host.FinishTrip();
+
+  // Second FinishTrip() must be an idempotent no-op.
+  host.FinishTrip();
+
+  // Assertions:
+  // 1. Remote layers were removed from root_layer and surfaces_/input_views_ cleared.
+  assert(root_layer.children.empty());
+  assert(host.surfaces_.empty());
+  assert(host.input_views_.empty());
+  assert(host.ax_trees_.empty());
+  assert(host.detached_input_views.size() == 3);
+  assert(cc::g_frame_observer_clears == 1);
+
+  // 2. Original remote loader received exact detach for all 4 remote surface IDs.
+  assert(remote.detached_sids.size() == 4);
+  for (int32_t expected : {1001, 1002, 1003, 1004}) {
+    assert(std::find(remote.detached_sids.begin(), remote.detached_sids.end(), expected) !=
+           remote.detached_sids.end());
+  }
+
+  // 3. Local loader was loaded on demand and received exact attach + set_insets + push_snapshot
+  //    for the 2 surviving persistent windows (A and B), with ZERO remote IDs ever passed.
+  assert(local.loaded);
+  assert(local.attached_sids.size() == 2);
+  assert(local.insets_sids.size() == 2);
+  assert(local.snapshot_sids.size() == 2);
+  assert(local.detached_sids.empty());
+  assert(win_a->invar_sidebar_->owner_ == &local);
+  assert(win_a->invar_sidebar_->surface_id_ == 1);
+  assert(win_b->invar_sidebar_->owner_ == &local);
+  assert(win_b->invar_sidebar_->surface_id_ == 2);
+
+  // 4. invar_texture_view_ was lazily created on both surviving windows.
+  assert(win_a->invar_texture_view_ && win_a->invar_texture_view_->bounds_set &&
+         win_a->invar_texture_view_->blur_cb_set);
+  assert(win_b->invar_texture_view_ && win_b->invar_texture_view_->bounds_set &&
+         win_b->invar_texture_view_->blur_cb_set);
+  assert(win_a->sync_insets_calls == 1 && win_a->sync_flyout_calls == 1);
+  assert(win_b->sync_insets_calls == 1 && win_b->sync_flyout_calls == 1);
+  assert(win_a->invar_sidebar_->on_added_calls == 1);
+  assert(win_a->invar_sidebar_->host_bounds_calls == 1);
+  assert(win_a->invar_sidebar_->push_snapshot_calls == 1);
+  assert(g_refresh_toolbar_calls == 2);
+
+  // 5. Window C was destroyed cleanly with no UAF; transient popup closed cleanly.
+  assert(win_c == nullptr);
+  assert(popup->closed && popup->owner_ == nullptr && popup->sid_ == -1);
+
+  // 6. Focus preservation: ONLY Window A (which had focus before fallback) restored focus
+  //    to its new local native view (sid 1); unfocused Window B did NOT steal focus.
+  assert(g_focus_restored_views.size() == 1);
+  assert(g_focus_restored_views[0] == reinterpret_cast<void*>(uintptr_t{1}));
+
+  // 7. Non-macOS Reply + stale async reply guard (P0 + P1):
+  //    (a) Stale reply from old remote mount_gen is DROPPED for all surfaces (0/4).
+  for (int32_t sid : {1, 2, 3, 4}) {
+    win_a->invar_sidebar_->ReplyForMount(sid, win_a_remote_gen, 70 + sid, true, base::Value(true));
+  }
+  assert(local.reply_calls.empty());
+  //    (b) Default local mode (!IS_MAC): sidebar (sid=1) + overlay (sid=2) +
+  //        Empty NTP (sid=3) + flyout texture (sid=4) ALL deliver 4/4 via Reply().
+  for (int32_t sid : {1, 2, 3, 4}) {
+    win_a->invar_sidebar_->Reply(sid, 80 + sid, true, base::Value(true));
+  }
+  assert(local.reply_calls.size() == 4);
+  for (size_t i = 0; i < 4; ++i) {
+    assert(local.reply_calls[i].first == static_cast<int32_t>(i + 1));
+    assert(local.reply_calls[i].second == 81 + i);
+  }
+  local.reply_calls.clear();
+  //    (c) Current mount_gen via ReplyForMount delivers 4/4 on local loader.
+  for (int32_t sid : {1, 2, 3, 4}) {
+    win_a->invar_sidebar_->ReplyForMount(sid, win_a->invar_sidebar_->mount_gen_, 90 + sid, true, base::Value(true));
+  }
+  assert(local.reply_calls.size() == 4);
+  return 0;
+}
+"""
+        )
+        compile_and_run(
+            harness,
+            "win_remote_trip_fallback_remount_asan",
+            include_overlay=True,
+            sanitize=True,
+        )
+        compile_and_run(
+            harness,
+            "win_remote_trip_fallback_remount_nosan",
+            include_overlay=True,
+            sanitize=False,
+        )
+
+    def test_production_r2_regressions_raw_ptr_top_toolbar_little_zan_empty_ntp(self):
+        # Compile production snippets for:
+        # 1. P0: ZanInvarSplitHeader::Release with a non-pointer raw_ptr<T> class
+        #    (verifies no `auto* owner = std::exchange(loader_, nullptr)` regression).
+        # 2. P1/P2: LittleZan::NativeBar/ReplyIfCurrent/DetachBar/OnWinRemoteFallback
+        #    (verifies mount_gen_ drops stale queued tasks & replies, null owner_ never
+        #    derefs on failed local attach, and focus is restored only when had_focus).
+        # 3. P2: ZanInvarTopToolbar::OnWinRemoteFallback with separate weak_ & alive_weak_
+        #    (verifies Release(false) invalidating weak_ does NOT kill fallback recovery).
+        # 4. P2: ZanEmptyNtpController::OnWinRemoteFallback
+        #    (verifies cached snapshot is preserved across SyncMount->Unmount and focus
+        #    is never stolen when NTP did not hold focus before fallback).
+        split_cc = (ZAN / "zan_invar_split_header.cc").read_text(encoding="utf-8")
+        split_rel_start = split_cc.index("  void Release() {")
+        split_rel_end = split_cc.index("\n#if BUILDFLAG(IS_WIN)\n  void OnWinRemoteFallback()", split_rel_start)
+        split_rel_src = split_cc[split_rel_start:split_rel_end]
+
+        toolbar_cc = (ZAN / "zan_invar_top_toolbar.cc").read_text(encoding="utf-8")
+        tb_fb_start = toolbar_cc.index("  void OnWinRemoteFallback() {")
+        tb_fb_end = toolbar_cc.index("\n#endif\n\n  base::WeakPtr<BrowserWindowInterface>", tb_fb_start)
+        tb_fb_src = toolbar_cc[tb_fb_start:tb_fb_end]
+
+        ntp_cc = (ZAN / "zan_empty_ntp_controller.cc").read_text(encoding="utf-8")
+        ntp_fb_start = ntp_cc.index("void ZanEmptyNtpController::OnWinRemoteFallback() {")
+        ntp_fb_end = ntp_cc.index("\n#endif\n\nbool ZanEmptyNtpController::OwnsView()", ntp_fb_start)
+        ntp_fb_src = ntp_cc[ntp_fb_start:ntp_fb_end]
+        # Extract production pending_initial_focus_ expressions independently from
+        # AttachTexture()'s body and SyncMount()'s body (kills M7a if either is broken).
+        attach_body = ntp_cc[
+            ntp_cc.index("bool ZanEmptyNtpController::AttachTexture()") : ntp_cc.index(
+                "void ZanEmptyNtpController::RemoveTexture("
+            )
+        ]
+        ntp_attach_focus_start = attach_body.index("  pending_initial_focus_ =")
+        ntp_attach_focus_end = attach_body.index(";\n", ntp_attach_focus_start) + 2
+        ntp_attach_focus_src = attach_body[ntp_attach_focus_start:ntp_attach_focus_end]
+
+        sync_body = ntp_cc[
+            ntp_cc.index("void ZanEmptyNtpController::SyncMount()") : ntp_cc.index(
+                "bool ZanEmptyNtpController::Unmount("
+            )
+        ]
+        ntp_sync_focus_start = sync_body.index("  pending_initial_focus_ =")
+        ntp_sync_focus_end = sync_body.index(";\n", ntp_sync_focus_start) + 2
+        ntp_sync_focus_src = sync_body[ntp_sync_focus_start:ntp_sync_focus_end]
+
+        # Q1-Q7 contract checks: remaining sidebar async reply paths bind mount_gen_ and use ReplyForMount.
+        sidebar_cc = (ZAN / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
+        arc_block = sidebar_cc[
+            sidebar_cc.index("arc_import_->Handle(") : sidebar_cc.index("std::move(open_tabs_writer));")
+        ]
+        self.assertIn("&ZanInvarSidebar::ReplyForMount", arc_block)
+        self.assertIn("mount_gen_", arc_block)
+        copy_call_start = sidebar_cc.index('if (method == "copyCurrentUrl")')
+        copy_call = sidebar_cc[copy_call_start : copy_call_start + 320]
+        self.assertIn("OnCopyCurrentUrlFinished", copy_call)
+        self.assertIn("mount_gen_", copy_call)
+        copy_fn = sidebar_cc[
+            sidebar_cc.index("void ZanInvarSidebar::OnCopyCurrentUrlFinished(") : sidebar_cc.index(
+                "void ZanInvarSidebar::CancelPendingArchive("
+            )
+        ]
+        self.assertIn("ReplyForMount(", copy_fn)
+        self.assertNotIn("\n  Reply(", copy_fn)
+        cancel_fn = sidebar_cc[
+            sidebar_cc.index("void ZanInvarSidebar::CancelPendingArchive(") : sidebar_cc.index(
+                "void ZanInvarSidebar::EnsurePendingModelObserved("
+            )
+        ]
+        self.assertIn("ReplyForMount(pending.reply_surface_id, pending.mount_gen", cancel_fn)
+        self.assertNotIn("\n  Reply(", cancel_fn)
+        upd_fn = sidebar_cc[
+            sidebar_cc.index("void ZanInvarSidebar::OnCheckForUpdatesFinished(") : sidebar_cc.index(
+                "void ZanInvarSidebar::HandleSetDragRects("
+            )
+        ]
+        self.assertIn("ReplyForMount(reply_surface_id, expected_mount_gen, req_id, true,", upd_fn)
+        self.assertIn("ReplyForMount(reply_surface_id, expected_mount_gen, req_id, false,", upd_fn)
+        self.assertNotIn("\n  Reply(", upd_fn)
+        self.assertNotIn("\n    Reply(", upd_fn)
+        self.assertIn("if (self->is_fallen_back()) return;", (ZAN / "zan_remote_gpu_win.cc").read_text(encoding="utf-8"))
+
+        lz_cc = (ZAN / "zan_little_zan.cc").read_text(encoding="utf-8")
+        lz_helpers_start = lz_cc.index("  uint64_t SurfaceKey() const {")
+        lz_helpers_end = lz_cc.index("\n  void Layout() {", lz_helpers_start)
+        lz_helpers_src = lz_cc[lz_helpers_start:lz_helpers_end]
+        lz_handle_start = lz_cc.index("  void Handle(uint64_t mount_gen,")
+        lz_handle_end = lz_cc.index("    Kick();\n", lz_handle_start) + len("    Kick();\n")
+        lz_handle_guard_src = (
+            lz_cc[lz_handle_start:lz_handle_end]
+            + "    (void)method;\n    (void)json;\n    ++handle_calls;\n    ReplyIfCurrent(mount_gen, sid, request, true);\n  }\n"
+        )
+
+        harness = (
+            r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#define BUILDFLAG(x) BUILDFLAG_##x
+#define BUILDFLAG_IS_WIN 1
+#define BUILDFLAG_IS_MAC 0
+#define ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES 1
+
+// Real non-pointer raw_ptr<T> model: `auto* x = std::exchange(ptr, nullptr)`
+// MUST fail to compile, catching P0 regressions at compile time.
+template <class T>
+class raw_ptr {
+ public:
+  raw_ptr() = default;
+  raw_ptr(std::nullptr_t) : ptr_(nullptr) {}
+  raw_ptr(T* p) : ptr_(p) {}
+  raw_ptr& operator=(T* p) { ptr_ = p; return *this; }
+  raw_ptr& operator=(std::nullptr_t) { ptr_ = nullptr; return *this; }
+  T* get() const { return ptr_; }
+  T* operator->() const { return ptr_; }
+  operator T*() const { return ptr_; }
+  explicit operator bool() const { return ptr_ != nullptr; }
+ private:
+  T* ptr_ = nullptr;
+};
+
+namespace base {
+struct CallbackListSubscription {};
+struct DictValue {
+  std::string payload;
+  DictValue Clone() const { return *this; }
+};
+template <class T>
+struct WeakPtr {
+  T* ptr = nullptr;
+  std::shared_ptr<bool> alive;
+  explicit operator bool() const { return ptr != nullptr && alive && *alive; }
+  T* get() const { return *this ? ptr : nullptr; }
+};
+template <class T>
+struct WeakPtrFactory {
+  T* owner;
+  std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+  explicit WeakPtrFactory(T* o) : owner(o) {}
+  ~WeakPtrFactory() { *alive = false; }
+  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>{owner, alive}; }
+  void InvalidateWeakPtrs() {
+    *alive = false;
+    alive = std::make_shared<bool>(true);
+  }
+};
+}  // namespace base
+
+struct ZanInvarHostVtable {
+  size_t struct_size;
+  uint32_t flags;
+  void (*invoke)(void*, uint64_t, const char*, uint32_t, const char*, uint32_t);
+  void* drag_rects;
+  int32_t (*unhandled_key)(void*, uint32_t, uint32_t);
+};
+
+struct ZanInvarLoader {
+  bool loaded = true;
+  bool fail_attach = false;
+  int32_t next_sid = 1;
+  int detach_calls = 0;
+  int reply_calls = 0;
+  static ZanInvarLoader* g_local;
+  static ZanInvarLoader* Get() { return g_local; }
+  bool is_loaded() const { return loaded; }
+  auto attach_ex() {
+    return [this](const char*, size_t, int, int, const void*, void*) -> int32_t {
+      return fail_attach ? -1 : next_sid++;
+    };
+  }
+  auto native_view() {
+    return [](int32_t sid) -> void* {
+      return reinterpret_cast<void*>(static_cast<uintptr_t>(sid));
+    };
+  }
+  auto detach() {
+    return [this](int32_t) { ++detach_calls; };
+  }
+  auto invoke_reply() {
+    return [this](int32_t, uint64_t, int, const char*, uint32_t) { ++reply_calls; };
+  }
+};
+ZanInvarLoader* ZanInvarLoader::g_local = nullptr;
+
+static int g_focus_calls = 0;
+static void* g_focused_nv = nullptr;
+bool InvarNativeViewHasFocusPlatform(void* nv) { return nv != nullptr && nv == g_focused_nv; }
+void FocusInvarNativeViewPlatform(void*, void* nv) {
+  ++g_focus_calls;
+  g_focused_nv = nv;
+}
+bool AttachInvarNativeViewPlatform(void*, void*, bool, uint64_t) { return true; }
+void DetachInvarNativeViewPlatform(void*, void*) {}
+void SyncRemoteLayer(ZanInvarLoader*, int, void*, int) {}
+void SetInvarChildTopResizePassthroughDip(void*, int) {}
+void SetWinChildHwndTopObstruction(const void*, const void*, bool) {}
+
+struct ZanWinVsyncPump {
+  static ZanWinVsyncPump* Get() { static ZanWinVsyncPump p; return &p; }
+  void RegisterSurface(uint64_t, void*) {}
+  void UnregisterSurface(uint64_t) {}
+  void Kick(uint64_t) {}
+};
+
+// 1. P0 test: ZanInvarSplitHeader::Release with real non-pointer raw_ptr<ZanInvarLoader>.
+namespace views {
+struct NonClient { void InvalidateLayout() {} };
+struct Widget {
+  NonClient nc;
+  void* GetNativeWindow() { return nullptr; }
+  NonClient* non_client_view() { return &nc; }
+};
+}  // namespace views
+struct BrowserView {
+  static BrowserView* GetBrowserViewForNativeWindow(void*) { return nullptr; }
+  void InvalidateLayout() {}
+};
+
+struct SplitHeaderHarness {
+  struct BrowserWindowInterface {};
+  views::Widget w;
+  raw_ptr<ZanInvarLoader> loader_ = nullptr;
+  base::CallbackListSubscription remote_fallback_sub_;
+  uintptr_t obstruction_browser_key_ = 0;
+  int surface_ = 1;
+  void* host_ = reinterpret_cast<void*>(1);
+  std::string last_;
+  base::WeakPtrFactory<SplitHeaderHarness> weak_{this};
+  bool mounted() const { return surface_ > 0; }
+  uint64_t Key() const { return 1; }
+  views::Widget* GetWidget() { return &w; }
+"""
+            + split_rel_src
+            + r"""
+};
+
+// 2. P2 test: ZanInvarTopToolbar::OnWinRemoteFallback with separate weak_ & alive_weak_.
+static int g_toolbar_refresh_calls = 0;
+void RefreshTopToolbar(void*) { ++g_toolbar_refresh_calls; }
+
+struct TopToolbarHarness {
+  struct Parent {
+    int invalidates = 0;
+    void InvalidateLayout() { ++invalidates; }
+  } p;
+  int browser_obj = 1;
+  base::WeakPtrFactory<int> browser_factory{&browser_obj};
+  base::WeakPtr<int> browser_ = browser_factory.GetWeakPtr();
+  raw_ptr<ZanInvarLoader> loader_ = nullptr;
+  base::CallbackListSubscription remote_fallback_sub_;
+  int surface_ = 1001;
+  base::WeakPtrFactory<TopToolbarHarness> weak_{this};
+  base::WeakPtrFactory<TopToolbarHarness> alive_weak_{this};
+  bool mounted() const { return surface_ > 0; }
+  Parent* parent() { return &p; }
+  void Release(bool) {
+    surface_ = -1;
+    loader_ = nullptr;
+    // Matches production Release(): invalidates mount-scoped weak_, NOT alive_weak_!
+    weak_.InvalidateWeakPtrs();
+  }
+"""
+            + tb_fb_src
+            + r"""
+};
+
+// 3. P2 test: ZanEmptyNtpController::OnWinRemoteFallback snapshot & focus.
+struct ZanEmptyNtpController {
+  base::CallbackListSubscription remote_fallback_sub_;
+  raw_ptr<ZanInvarLoader> owner_ = nullptr;
+  int32_t surface_id_ = 1001;
+  uintptr_t native_view_ = 1001;
+  std::optional<base::DictValue> cached_snapshot_;
+  bool pending_initial_focus_ = false;
+  bool remounting_after_fallback_ = false;
+  bool fallback_had_focus_ = false;
+  int push_forced_calls = 0;
+  std::string last_pushed_payload;
+  struct Host {
+    struct W { bool active = true; bool IsActive() const { return active; } } w;
+    W* GetWidget() { return &w; }
+  } host_obj;
+  Host* host_ = &host_obj;
+  base::WeakPtrFactory<ZanEmptyNtpController> weak_factory_{this};
+  base::WeakPtrFactory<ZanEmptyNtpController> alive_weak_{this};
+
+  bool Unmount() {
+    // Matches production Unmount(): invalidates mount-scoped weak_factory_, NOT alive_weak_!
+    weak_factory_.InvalidateWeakPtrs();
+    owner_ = nullptr;
+    surface_id_ = -1;
+    native_view_ = 0;
+    cached_snapshot_.reset();
+    return true;
+  }
+  void SyncMount() {
+    // Production SyncMount() calls Unmount() first (wiping cached_snapshot_ and
+    // invalidating weak_factory_), then sets pending_initial_focus_ using the
+    // production expression extracted from AttachTexture()/SyncMount().
+    if (!Unmount()) return;
+    owner_ = ZanInvarLoader::Get();
+    surface_id_ = 1;
+    native_view_ = 1;
+"""
+            + ntp_sync_focus_src
+            + r"""
+  }
+  void EvalAttachTextureFocus() {
+"""
+            + ntp_attach_focus_src
+            + r"""
+  }
+  void PushCachedSnapshotLocked(bool force_push) {
+    if (force_push && cached_snapshot_) {
+      ++push_forced_calls;
+      last_pushed_payload = cached_snapshot_->payload;
+    }
+  }
+  void OnWinRemoteFallback();
+};
+"""
+            + ntp_fb_src
+            + r"""
+
+// 4. P1/P2 test: LittleZan mount_gen_ + null owner_ + focus preservation.
+static constexpr char kBarKind[] = "little_zan";
+static constexpr int kLittleZanTopResizeDip = 4;
+struct LittleZanHarness {
+  struct Widget {
+    bool closed = false;
+    bool active = true;
+    bool IsClosed() const { return closed; }
+    bool IsActive() const { return active; }
+  };
+  std::unique_ptr<Widget> widget_ = std::make_unique<Widget>();
+  void* bar_ = reinterpret_cast<void*>(0x10);
+  raw_ptr<ZanInvarLoader> owner_ = nullptr;
+  int32_t surface_ = -1;
+  uint64_t mount_gen_ = 1;
+  bool mounted_ = false;
+  base::CallbackListSubscription remote_fallback_sub_;
+  int layout_calls = 0;
+  int push_calls = 0;
+  int handle_calls = 0;
+  int contents_obj = 1;
+  int* contents_ = &contents_obj;
+  bool BarAvailable() const { return ZanInvarLoader::Get()->is_loaded(); }
+  bool ReclaimBarSlot() const { return false; }
+  void Layout() { ++layout_calls; }
+  void Push() { ++push_calls; }
+  static void Invoke(void*, uint64_t, const char*, uint32_t, const char*, uint32_t) {}
+  static int32_t UnhandledKey(void*, uint32_t, uint32_t) { return 0; }
+"""
+            + lz_helpers_src
+            + "\n"
+            + lz_handle_guard_src
+            + r"""
+};
+
+int main() {
+  ZanInvarLoader local;
+  ZanInvarLoader remote;
+  remote.next_sid = 1001;
+  ZanInvarLoader::g_local = &local;
+
+  // Test 1 (P0): SplitHeader::Release compiles with real raw_ptr<ZanInvarLoader> and detaches.
+  {
+    SplitHeaderHarness sh;
+    sh.loader_ = &remote;
+    sh.Release();
+    assert(sh.loader_.get() == nullptr && remote.detach_calls == 1);
+  }
+
+  // Test 2 (P2): TopToolbar::OnWinRemoteFallback reaches InvalidateLayout + RefreshTopToolbar
+  // even though Release(false) invalidates weak_.
+  {
+    TopToolbarHarness tb;
+    tb.loader_ = &remote;
+    tb.OnWinRemoteFallback();
+    assert(tb.p.invalidates == 1);
+    assert(g_toolbar_refresh_calls == 1);
+  }
+
+  // Test 3 (P2): Empty NTP preserves cached_snapshot_ across SyncMount->Unmount and
+  // does NOT steal focus when window is active but NTP was unfocused.
+  {
+    g_focused_nv = nullptr;  // NTP NOT focused
+    ZanEmptyNtpController ntp;
+    ntp.owner_ = &remote;
+    ntp.cached_snapshot_ = base::DictValue{"{\"spaces\":[1]}"};
+    ntp.OnWinRemoteFallback();
+    assert(ntp.owner_.get() == &local);
+    assert(!ntp.pending_initial_focus_);
+    assert(!ntp.remounting_after_fallback_);
+    assert(!ntp.fallback_had_focus_);
+    assert(ntp.push_forced_calls == 1 && ntp.last_pushed_payload == "{\"spaces\":[1]}");
+
+    // When NTP DID have focus before fallback, pending_initial_focus_ IS restored.
+    ZanEmptyNtpController ntp2;
+    ntp2.owner_ = &remote;
+    ntp2.native_view_ = 1002;
+    g_focused_nv = reinterpret_cast<void*>(uintptr_t{1002});
+    ntp2.cached_snapshot_ = base::DictValue{"{\"spaces\":[2]}"};
+    ntp2.OnWinRemoteFallback();
+    assert(ntp2.pending_initial_focus_);
+    assert(!ntp2.remounting_after_fallback_);
+    assert(!ntp2.fallback_had_focus_);
+    assert(ntp2.push_forced_calls == 1 && ntp2.last_pushed_payload == "{\"spaces\":[2]}");
+
+    // Independently verify AttachTexture()'s extracted pending_initial_focus_ expression
+    // (kills M7a if AttachTexture() diverges from SyncMount()).
+    ZanEmptyNtpController ntp_tex;
+    ntp_tex.remounting_after_fallback_ = true;
+    ntp_tex.fallback_had_focus_ = false;
+    ntp_tex.EvalAttachTextureFocus();
+    assert(!ntp_tex.pending_initial_focus_);
+    ntp_tex.fallback_had_focus_ = true;
+    ntp_tex.EvalAttachTextureFocus();
+    assert(ntp_tex.pending_initial_focus_);
+  }
+
+  // Test 4 (P1/P2): LittleZan mount_gen_ + null owner_ + focus preservation + Handle() guard.
+  {
+    // (a) Local attach fails -> owner_ is nullptr -> NativeBar() returns nullptr (no crash),
+    //     stale ReplyIfCurrent and queued Handle() from old mount_gen_ are dropped.
+    g_focus_calls = 0;
+    g_focused_nv = reinterpret_cast<void*>(uintptr_t{1001});
+    local.fail_attach = true;
+    LittleZanHarness lz;
+    lz.owner_ = &remote;
+    lz.surface_ = 1001;
+    lz.mounted_ = true;
+    const uint64_t old_gen = lz.mount_gen_;
+    lz.OnWinRemoteFallback();
+    assert(lz.owner_.get() == nullptr && lz.surface_ == -1 && !lz.mounted_);
+    assert(lz.NativeBar() == nullptr);
+    lz.ReplyIfCurrent(old_gen, 1001, 55, true);
+    lz.Handle(old_gen, 1001, 55, "copyUrl", "{}");
+    assert(lz.handle_calls == 0 && local.reply_calls == 0 && remote.reply_calls == 0);
+
+    // (b) Local attach succeeds & reuses surface_ == 1: stale mount_gen_ Handle()/ReplyIfCurrent
+    //     are dropped, mismatched sid is dropped, and current mount_gen_ + sid executes.
+    local.fail_attach = false;
+    LittleZanHarness lz2;
+    lz2.owner_ = &remote;
+    lz2.surface_ = 1;  // Same numeric ID as local will allocate!
+    lz2.mounted_ = true;
+    const uint64_t old_gen2 = lz2.mount_gen_;
+    g_focused_nv = reinterpret_cast<void*>(uintptr_t{1});
+    lz2.OnWinRemoteFallback();
+    assert(lz2.owner_.get() == &local && lz2.surface_ == 1 && lz2.mounted_);
+    assert(lz2.mount_gen_ != old_gen2);
+    assert(g_focus_calls == 1);
+    lz2.Handle(old_gen2, 1, 56, "copyUrl", "{}");
+    lz2.Handle(lz2.mount_gen_, 99, 57, "copyUrl", "{}");
+    assert(lz2.handle_calls == 0 && local.reply_calls == 0);
+    lz2.Handle(lz2.mount_gen_, 1, 58, "copyUrl", "{}");
+    assert(lz2.handle_calls == 1 && local.reply_calls == 1);
+  }
+  return 0;
+}
+"""
+        )
+        compile_and_run(
+            harness,
+            "win_remote_r2_regressions_asan",
+            include_overlay=True,
+            sanitize=True,
         )
 
 

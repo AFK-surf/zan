@@ -46,6 +46,7 @@ class WeakPtrFactory {
 '''
 MOCKS["base/functional/callback_forward.h"] = '#include "base/functional/callback.h"\n'
 MOCKS["chrome/browser/ui/zan/zan_remote_gpu_win.h"] = r'''#pragma once
+#include "base/callback_list.h"
 #include "base/functional/callback_forward.h"
 namespace views { class NativeViewHost; }
 namespace zan {
@@ -53,6 +54,7 @@ class ZanInvarLoader;
 inline void SyncRemoteLayer(ZanInvarLoader*, int, views::NativeViewHost*, int) {}
 inline void WatchRemotePresentation(ZanInvarLoader*, int, base::RepeatingClosure) {}
 inline bool RemoteLayerPresented(ZanInvarLoader*, int) { return false; }
+inline base::CallbackListSubscription RegisterWinRemoteFallbackCallback(base::RepeatingClosure) { return {}; }
 }
 '''
 MOCKS["ui/gfx/geometry/point.h"] = r'''#pragma once

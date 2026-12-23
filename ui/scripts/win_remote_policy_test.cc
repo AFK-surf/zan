@@ -865,6 +865,104 @@ int TestWinRemotePolicy() {
   return 0;
 }
 
+int TestWinRemotePrewarmAndLocalLibOverrideMatrix() {
+  using namespace zan;
+  // Exhaustive 2^7 = 128-state truth table for EvaluateWinRemoteGate,
+  // ShouldSkipLegacyWinPrewarm, and ShouldLogWinRemoteStartupDisabled.
+  for (int mask = 0; mask < 128; ++mask) {
+    WinRemoteEnvConfig env;
+    env.shell_enabled = (mask & 1) != 0;
+    env.explicit_enable = (mask & 2) != 0;
+    env.explicit_disable = (mask & 4) != 0;
+    env.default_enabled = (mask & 8) != 0;
+    env.local_lib_override = (mask & 16) != 0;
+    env.gpu_compositing_available = (mask & 32) != 0;
+    env.dlls_available = (mask & 64) != 0;
+
+    // 1. EvaluateWinRemoteGate precedence:
+    //    shell/disable > local_lib_override (unless explicit_enable) >
+    //    enable/default > gpu_compositing > dlls.
+    WinRemoteFallbackReason expected_gate = WinRemoteFallbackReason::kNone;
+    if (!env.shell_enabled || env.explicit_disable) {
+      expected_gate = WinRemoteFallbackReason::kDisabledBySwitch;
+    } else if (env.local_lib_override && !env.explicit_enable) {
+      expected_gate = WinRemoteFallbackReason::kDisabledBySwitch;
+    } else if (!env.explicit_enable && !env.default_enabled) {
+      expected_gate = WinRemoteFallbackReason::kDisabledBySwitch;
+    } else if (!env.gpu_compositing_available) {
+      expected_gate = WinRemoteFallbackReason::kGpuCompositingUnavailable;
+    } else if (!env.dlls_available) {
+      expected_gate = WinRemoteFallbackReason::kMissingDlls;
+    }
+    CHECK(EvaluateWinRemoteGate(env) == expected_gate);
+
+    // 2. ShouldSkipLegacyWinPrewarm must match EvaluateWinRemoteGate with
+    //    gpu_compositing_available forced true (and must NOT depend on
+    //    env.gpu_compositing_available).
+    const bool expected_skip =
+        env.shell_enabled && !env.explicit_disable &&
+        (!env.local_lib_override || env.explicit_enable) &&
+        (env.explicit_enable || env.default_enabled) && env.dlls_available;
+    CHECK(ShouldSkipLegacyWinPrewarm(env) == expected_skip);
+
+    // 3. ShouldLogWinRemoteStartupDisabled must NEVER log when !shell_enabled
+    //    or explicit_disable is set.
+    const bool expected_log = env.shell_enabled &&
+                              (env.explicit_enable || env.default_enabled) &&
+                              !env.explicit_disable;
+    CHECK(ShouldLogWinRemoteStartupDisabled(env) == expected_log);
+    if (!env.shell_enabled) {
+      CHECK(!ShouldLogWinRemoteStartupDisabled(env));
+    }
+  }
+
+  // Spot-check key scenarios explicitly:
+  // (a) default_enabled=true + --zan-invar-lib (local_lib_override=true) without
+  //     --zan-win-remote-gpu must fall back to local and NOT skip prewarm.
+  {
+    WinRemoteEnvConfig env;
+    env.default_enabled = true;
+    env.local_lib_override = true;
+    env.gpu_compositing_available = true;
+    env.dlls_available = true;
+    CHECK(EvaluateWinRemoteGate(env) ==
+          WinRemoteFallbackReason::kDisabledBySwitch);
+    CHECK(!ShouldSkipLegacyWinPrewarm(env));
+  }
+  // (b) default_enabled=true + --zan-invar-lib + --zan-win-remote-gpu
+  //     (explicit_enable=true) uses remote and skips legacy prewarm.
+  {
+    WinRemoteEnvConfig env;
+    env.default_enabled = true;
+    env.local_lib_override = true;
+    env.explicit_enable = true;
+    env.gpu_compositing_available = true;
+    env.dlls_available = true;
+    CHECK(EvaluateWinRemoteGate(env) == WinRemoteFallbackReason::kNone);
+    CHECK(ShouldSkipLegacyWinPrewarm(env));
+  }
+  // (c) default_enabled=true + missing remote DLLs -> must NOT skip legacy prewarm.
+  {
+    WinRemoteEnvConfig env;
+    env.default_enabled = true;
+    env.dlls_available = false;
+    CHECK(!ShouldSkipLegacyWinPrewarm(env));
+  }
+  // (d) --disable-zan-shell + default_enabled=true -> no startup log, no skip.
+  {
+    WinRemoteEnvConfig env;
+    env.shell_enabled = false;
+    env.default_enabled = true;
+    env.gpu_compositing_available = true;
+    env.dlls_available = true;
+    CHECK(EvaluateWinRemoteGate(env) ==
+          WinRemoteFallbackReason::kDisabledBySwitch);
+    CHECK(!ShouldSkipLegacyWinPrewarm(env));
+    CHECK(!ShouldLogWinRemoteStartupDisabled(env));
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -873,6 +971,8 @@ int main() {
   if (TestSubmissionsD3D11Sync() != 0)
     return 1;
   if (TestWinRemotePolicy() != 0)
+    return 1;
+  if (TestWinRemotePrewarmAndLocalLibOverrideMatrix() != 0)
     return 1;
   std::printf("win_remote_policy_test: OK (%d checks passed)\n", g_checks);
   return 0;

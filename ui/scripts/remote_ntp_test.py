@@ -105,6 +105,8 @@ struct ZanInvarSidebar {
     ZanEmptyNtpController page;
     auto* empty_ntp() { return &page; }
   } shell, *shell_view_ = &shell;
+  int32_t surface_id_ = 1;
+  ZanInvarLoader* owner_ = &remote;
   void Reply(int32_t, uint64_t, bool, const base::Value&);
 };
 ''' + extract_slice(source, "void ZanEmptyNtpController::SyncMount(", "bool ZanEmptyNtpController::Unmount(") + "\n".join(extract_braced(source, name) for name in [

@@ -25,6 +25,38 @@ from cpp_host_harness import ZAN_DIR, compile_and_run
 MOCKS = {
     "base/files/file_path.h": "#pragma once\nnamespace base { class FilePath {}; }\n",
     "base/location.h": "#pragma once\n#define FROM_HERE 0\n",
+    "base/callback_list.h": "#pragma once\nnamespace base { struct CallbackListSubscription {}; }\n",
+    "base/memory/weak_ptr.h": r'''#pragma once
+namespace base {
+template <typename T>
+class WeakPtr {
+ public:
+  WeakPtr() = default;
+  explicit WeakPtr(T* p) : p_(p) {}
+  explicit operator bool() const { return p_ != nullptr; }
+  T* get() const { return p_; }
+ private:
+  T* p_ = nullptr;
+};
+template <typename T>
+class WeakPtrFactory {
+ public:
+  explicit WeakPtrFactory(T* p) : p_(p) {}
+  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>(p_); }
+ private:
+  T* p_;
+};
+}  // namespace base
+''',
+    "base/functional/bind.h": r'''#pragma once
+#include "base/functional/callback_forward.h"
+namespace base {
+template <class Fn, class... Args>
+RepeatingClosure BindRepeating(Fn, Args...) { return {}; }
+template <class T>
+T* Unretained(T* p) { return p; }
+}  // namespace base
+''',
     "base/task/sequenced_task_runner.h": r'''#pragma once
 #include <functional>
 #include <memory>
@@ -479,6 +511,11 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
   if (host) host->Detach();
   ++g_detach_platform_calls;
   g_log.push_back("detach_platform");
+}
+
+base::CallbackListSubscription RegisterWinRemoteFallbackCallback(
+    base::RepeatingClosure) {
+  return {};
 }
 
 void SyncRemoteLayer(ZanInvarLoader* /*owner*/,

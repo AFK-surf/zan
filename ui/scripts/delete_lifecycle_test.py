@@ -513,9 +513,17 @@ struct SidebarHarness : public ProfileManagerObserver,
     BrowserWindowInterface* b = GetActiveBrowser();
     return b ? ProfileIdFor(b->GetProfile()) : string();
   }
+  uint64_t mount_gen_ = 0;
+  int reply_count = 0;
   void Reply(int32_t, uint64_t, bool ok, const base::Value& v) {
+    ++reply_count;
     last_reply_ok = ok;
     last_reply_err = v.GetIfString() ? *v.GetIfString() : (ok ? "ok" : "err");
+  }
+  void ReplyForMount(int32_t sid, uint64_t gen, uint64_t rid, bool ok,
+                     const base::Value& v) {
+    if (gen != mount_gen_) return;
+    Reply(sid, rid, ok, v);
   }
 
   void OnProfileManagerDestroying() override {
@@ -579,6 +587,7 @@ struct SidebarHarness : public ProfileManagerObserver,
     string space_id;
     int32_t reply_surface_id = 1;
     uint64_t req_id = 1;
+    uint64_t mount_gen = 0;
   };
   void RunPendingArchiveRemoval(PendingArchive pending, TabRemovedReason reason) {
     const bool transferred =
@@ -597,6 +606,7 @@ struct SidebarHarness : public ProfileManagerObserver,
     content::WebContents* created_wc = nullptr;
     SidebarHarness* self = this;
     int32_t sid = 1;
+    uint64_t gen = 0;
     uint64_t rid = 1;
 """
     + take(
@@ -1108,6 +1118,24 @@ int main() {
   Expect(store->write_profile_pids.empty() && g_reopened_urls.empty() &&
              sb_a.last_reply_err == "profile_deleting",
          "10e: committed kDeleting profile suppresses archive write and reopen rollback");
+  // Stale mount_gen on synchronous CommitPendingArchive branches drops replies (0 delivered):
+  {
+    const uint64_t saved_gen = sb_a.mount_gen_;
+    sb_a.mount_gen_ = saved_gen + 1;
+    const int before_replies = sb_a.reply_count;
+    sb_a.RunPendingArchiveRemoval(
+        {"Profile 1", prof_b.GetPath(), "https://dead.example", "Dead", "sp1", 1, 1, saved_gen},
+        TabRemovedReason::kInsertedIntoOtherTabStrip);
+    sb_a.RunPendingArchiveRemoval(
+        {"Profile 1", prof_b.GetPath(), "https://dead.example", "Dead", "sp1", 1, 1, saved_gen},
+        TabRemovedReason::kDeleted);
+    sb_a.RunPendingArchiveRemoval(
+        {"Default", prof_a.GetPath(), "about:blank", "Blank", "sp1", 1, 1, saved_gen},
+        TabRemovedReason::kDeleted);
+    Expect(sb_a.reply_count == before_replies,
+           "10e2: stale mount_gen drops synchronous CommitPendingArchive replies");
+    sb_a.mount_gen_ = saved_gen;
+  }
   sb_a.RunRestoreRollback("Profile 1", prof_b.GetPath(), base::DictValue());
   Expect(store->write_profile_pids.empty() &&
              sb_a.last_reply_err == "profile_deleting",

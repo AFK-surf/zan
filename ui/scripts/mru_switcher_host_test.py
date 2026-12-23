@@ -162,6 +162,7 @@ struct GlassOverlayHarness {
   } loader_{this};
 
   Loader* OverlayLoader() { return &loader_; }
+  Loader* SurfaceLoader() { return &loader_; }
 
   void SetWindowGlassRegionPlatform(views::Widget* w, int x, int y, int width, int height,
                                     int r, bool dark, double a) {

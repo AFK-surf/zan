@@ -13,10 +13,12 @@
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
 
+#include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/threading/platform_thread.h"
+#include "chrome/browser/ui/zan/zan_remote_win_policy.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 #include "chrome/browser/ui/zan/zan_win_prewarm_policy.h"
 #include "content/public/browser/gpu_data_manager.h"
@@ -93,7 +95,20 @@ void ShutdownWinInvarPrewarm() {
 }
 
 void ZanInvarLoader::StartWinPrewarmIfEligible() {
-  if (IsWinRemoteGpuExplicitlyEnabled()) {
+  const base::FilePath remote_dll = GetRemoteLibraryPath();
+  const base::FilePath gpu_dll = GetGpuReplayLibraryPath();
+  WinRemoteEnvConfig remote_env;
+  remote_env.shell_enabled = IsShellEnabled();
+  remote_env.explicit_enable = IsWinRemoteGpuExplicitlyEnabled();
+  remote_env.explicit_disable = IsWinRemoteGpuExplicitlyDisabled();
+  remote_env.default_enabled = false;
+  remote_env.local_lib_override = HasExplicitInvarLibSwitch() &&
+                                  !remote_env.explicit_enable &&
+                                  !HasExplicitRemoteLibSwitch();
+  remote_env.dlls_available = !remote_dll.empty() && !gpu_dll.empty() &&
+                              base::PathExists(remote_dll) &&
+                              base::PathExists(gpu_dll);
+  if (ShouldSkipLegacyWinPrewarm(remote_env)) {
     return;
   }
   const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();

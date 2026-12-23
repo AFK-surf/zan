@@ -80,6 +80,7 @@ class ZanDragCardWidget;
 class ZanSpaceTipWidget;
 class ZanExtensionsBridge;
 class ZanFaviconFetcher;
+class ZanInvarLoader;
 class ZanOmniboxSession;
 class ZanShellView;
 
@@ -219,6 +220,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   static void ApplyInitialWindowPreferences(BrowserWindowInterface* browser);
   bool OnAddedToWidget();
   void OnRemovedFromWidget();
+#if BUILDFLAG(IS_WIN)
+  bool ReattachLocalAfterRemoteFallback();
+#endif
   void DismissTransientPopovers();
   void OnHostBoundsChanged();
   void CancelActiveTabDrag(bool immediate, bool async_hide = false);
@@ -425,12 +429,15 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnInFlightUpdateStatusLoaded(uint64_t seq, UpdateStatusInfo info);
   void OnCheckForUpdatesFinished(uint64_t seq,
                                  int32_t reply_surface_id,
+                                 uint64_t expected_mount_gen,
                                  uint64_t req_id,
                                  UpdateStatusInfo info);
   void OnUpdaterRelaunchLaunched(int32_t reply_surface_id,
+                                 uint64_t expected_mount_gen,
                                  uint64_t req_id,
                                  bool launched);
   void OnCopyCurrentUrlFinished(int32_t reply_surface_id,
+                                uint64_t expected_mount_gen,
                                 uint64_t req_id,
                                 bool copied);
   void CancelPendingArchive(int tab_id);
@@ -579,6 +586,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
              uint64_t req_id,
              bool ok,
              const base::Value& value);
+  void ReplyForMount(int32_t target_surface_id,
+                     uint64_t expected_mount_gen,
+                     uint64_t req_id,
+                     bool ok,
+                     const base::Value& value);
   void SyncTopToolbar(const base::DictValue& snapshot);
   base::DictValue BuildSnapshot() const;
   std::optional<int> FindTabIndexById(TabStripModel* model, int tab_id) const;
@@ -738,6 +750,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void PrefetchStoredFavicons(const base::ListValue* previous_folders = nullptr);
   void PrefetchFaviconsForMatchList(const base::ListValue& matches);
   void DetachSurface();
+  ZanInvarLoader* SurfaceLoader() const;
 
   raw_ptr<ZanShellView> shell_view_;
   SidebarTransientDismissState transient_dismiss_;
@@ -754,7 +767,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   const std::string window_id_;
 
   uint64_t surface_instance_ = 1;
+  uint64_t mount_gen_ = 0;
   uint64_t profile_revision_ = 0;
+  raw_ptr<ZanInvarLoader> owner_ = nullptr;
   int32_t surface_id_ = -1;
   // Until the first before-frame report, a composited attach allows backdrop
   // in the snapshot but still needs the hard window region.
@@ -814,6 +829,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
     std::string title;
     std::string space_id;
     int32_t reply_surface_id = -1;
+    uint64_t mount_gen = 0;
     uint64_t req_id = 0;
     uint64_t clear_today_batch_id = 0;
     raw_ptr<TabStripModel> source_model = nullptr;

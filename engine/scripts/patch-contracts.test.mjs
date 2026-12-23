@@ -430,7 +430,8 @@ test("Windows Little Zan draws its own window buttons: the whole top row is the 
   assert.match(activation.slice(0, activation.indexOf("\n  }")), /active_ = active;[\s\S]*\n    Push\(\);$/);
   // minimize / toggleMaximize act after the reply; Minimize asks no focus of a window put away.
   const handle = after(raw, "  void Handle(");
-  inOrder(handle, "owner_->invoke_reply()(surface_, request, ok", "LittleZanWindowActFor(method, widget_->IsMaximized())");
+  assert.ok(host.includes("owner_->invoke_reply()(surface_, request, ok"));
+  inOrder(handle, "ReplyIfCurrent(mount_gen, sid, request, ok)", "LittleZanWindowActFor(method, widget_->IsMaximized())");
   assert.match(handle, /act == LittleZanWindowAct::kMaximize\) \{\s+widget_->Maximize\(\);\s+\} else if \(ok && act == LittleZanWindowAct::kRestore\) \{\s+widget_->Restore\(\);/);
   assert.match(handle, /act == LittleZanWindowAct::kMinimize\) \{\s+(\/\/[^\n]*\s+)*widget_->Minimize\(\);\s+\} else if \(ok && contents_ && widget_->IsActive\(\)/);
 });

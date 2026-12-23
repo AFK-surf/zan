@@ -141,6 +141,11 @@ bool ZanDragCardWidget::Attach() {
 #if BUILDFLAG(IS_WIN)
   ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
                                           widget_.get());
+  if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+    remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
+        base::BindRepeating(&ZanDragCardWidget::OnWinRemoteFallback,
+                            weak_factory_.GetWeakPtr()));
+  }
 #endif
   return true;
 }
@@ -282,13 +287,15 @@ void ZanDragCardWidget::End(bool popup_going) {
   }
   if (surface_id_ > 0) {
 #if BUILDFLAG(IS_WIN)
+    remote_fallback_sub_ = {};
     ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
     void* nv = ViewOfId();
     bool owns = Owns();
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-    // The popup can lose its native parent before its destruction callback.
-    if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+    // The popup can lose its native parent before its destruction callback
+    // or during a Windows remote-to-local fallback trip.
+    if (owner_ && owner_ != ZanInvarLoader::Get()) {
       owns = nv && reinterpret_cast<uintptr_t>(nv) == view_;
     }
 #endif
@@ -308,6 +315,15 @@ void ZanDragCardWidget::End(bool popup_going) {
   last_card_.reset();
   last_thumbnail_ = {};
 }
+
+#if BUILDFLAG(IS_WIN)
+void ZanDragCardWidget::OnWinRemoteFallback() {
+  remote_fallback_sub_ = {};
+  if (surface_id_ > 0 && owner_ && owner_ != ZanInvarLoader::Get()) {
+    End();
+  }
+}
+#endif
 
 void ZanDragCardWidget::OnWidgetDestroying(views::Widget* widget) {
   if (widget == parent_) {

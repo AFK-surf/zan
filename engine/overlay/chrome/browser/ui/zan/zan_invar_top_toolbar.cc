@@ -239,6 +239,11 @@ class ZanInvarTopToolbar final : public views::View {
     }
 #elif BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->RegisterSurface(Key(), GetWidget());
+    if (remote) {
+      remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
+          base::BindRepeating(&ZanInvarTopToolbar::OnWinRemoteFallback,
+                              alive_weak_.GetWeakPtr()));
+    }
 #endif
     ScheduleFrameRelayout();
     auto weak = weak_.GetWeakPtr();
@@ -340,13 +345,15 @@ class ZanInvarTopToolbar final : public views::View {
     if ((BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)) && relayout)
       ScheduleFrameRelayout();
 #if BUILDFLAG(IS_WIN)
+    remote_fallback_sub_ = {};
     ZanWinVsyncPump::Get()->UnregisterSurface(Key());
 #endif
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(loader_, id, nullptr, 0);
 #endif
     auto weak = weak_.GetWeakPtr();
-    auto* owner = loader_.get();
+    ZanInvarLoader* owner = loader_.get();
+    loader_ = nullptr;
     DetachInvarNativeViewPlatform(host_, owner->native_view()(id));
     owner->detach()(id);
     if (weak)
@@ -457,17 +464,41 @@ class ZanInvarTopToolbar final : public views::View {
     return sidebar_->RunTopToolbarIntent(*intent, id, anchor_, rect);
   }
 
+#if BUILDFLAG(IS_WIN)
+  void OnWinRemoteFallback() {
+    remote_fallback_sub_ = {};
+    if (!mounted() || !loader_ || loader_ == ZanInvarLoader::Get()) {
+      return;
+    }
+    auto alive = alive_weak_.GetWeakPtr();
+    Release(/*relayout=*/false);
+    if (!alive) {
+      return;
+    }
+    if (parent()) {
+      parent()->InvalidateLayout();
+    }
+    if (browser_) {
+      RefreshTopToolbar(browser_.get());
+    }
+  }
+#endif
+
   base::WeakPtr<BrowserWindowInterface> browser_;
   base::WeakPtr<ZanInvarSidebar> sidebar_;
   raw_ptr<views::NativeViewHost> host_;
   raw_ptr<views::View> anchor_;
   raw_ptr<ZanInvarLoader> loader_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+  base::CallbackListSubscription remote_fallback_sub_;
+#endif
   int surface_ = -1;
   ToolbarInsets insets_;
   ToolbarDragRects drag_{};
   base::DictValue state_;
   std::string last_;
   base::WeakPtrFactory<ZanInvarTopToolbar> weak_{this};
+  base::WeakPtrFactory<ZanInvarTopToolbar> alive_weak_{this};
 };
 
 BEGIN_METADATA(ZanInvarTopToolbar)

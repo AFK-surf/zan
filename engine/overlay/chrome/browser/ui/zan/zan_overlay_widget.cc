@@ -219,7 +219,7 @@ void ZanOverlayWidget::SetInvarSidebar(ZanInvarSidebar* sidebar) {
 }
 
 bool ZanOverlayWidget::CanPushOmniboxDelta() const {
-  ZanInvarLoader* loader = OverlayLoader();
+  ZanInvarLoader* loader = SurfaceLoader();
   return invar_surface_id_ > 0 && IsShowing() && popup_owner_.generation == 0 &&
          !IsFloatingBoost() && loader && loader->is_loaded() &&
          overlay_sync_state_.PlanOmniboxPush(
@@ -241,7 +241,7 @@ void ZanOverlayWidget::PushInvarOmniboxDeltaOnly(
     return;
   }
   last_omnibox_delta_json_ = *encoded;
-  OverlayLoader()->push_snapshot()(invar_surface_id_, encoded->data(),
+  SurfaceLoader()->push_snapshot()(invar_surface_id_, encoded->data(),
                                    static_cast<uint32_t>(encoded->size()));
   KickVsyncPump();
 }
@@ -284,7 +284,7 @@ void ZanOverlayWidget::OnSidebarSnapshotUpdated(
 #if BUILDFLAG(IS_WIN)
 void ZanOverlayWidget::SyncPopupShortcutTarget(const base::DictValue& request,
                                                bool open) {
-  auto* native_view = OverlayLoader()->native_view()(invar_surface_id_);
+  auto* native_view = SurfaceLoader()->native_view()(invar_surface_id_);
   if (!open || !request.FindDict("popup")) {
     SetInvarPopupShortcutTarget(native_view, {});
     return;
@@ -315,7 +315,7 @@ void ZanOverlayWidget::SyncPopupShortcutTarget(const base::DictValue& request,
 
 void ZanOverlayWidget::PushInvarOverlayDeltaOnly(const base::DictValue& request,
                                                  bool open) {
-  ZanInvarLoader* loader = OverlayLoader();
+  ZanInvarLoader* loader = SurfaceLoader();
   if (invar_surface_id_ <= 0 || !loader->is_loaded()) {
     return;
   }
@@ -350,7 +350,7 @@ void ZanOverlayWidget::PushInvarOverlayState(
     bool open,
     const base::DictValue* prebuilt_base) {
   if (!invar_sidebar_ || invar_surface_id_ <= 0 ||
-      !OverlayLoader()->is_loaded()) {
+      !SurfaceLoader()->is_loaded()) {
     return;
   }
 #if BUILDFLAG(IS_WIN)
@@ -371,7 +371,7 @@ void ZanOverlayWidget::PushInvarOverlayState(
     return;
   }
   last_omnibox_delta_json_.clear();
-  OverlayLoader()->push_snapshot()(
+  SurfaceLoader()->push_snapshot()(
       invar_surface_id_, encoded->data(),
       static_cast<uint32_t>(encoded->size()));
   if (open) {
@@ -403,7 +403,7 @@ static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_TAB_SEARCH));
 void ZanOverlayWidget::ReplyToOverlay(int address, uint64_t request, bool ok,
                                       const std::string& payload) {
   if (address == surface().slot && invar_surface_id_ > 0)
-    OverlayLoader()->invoke_reply()(invar_surface_id_, request, ok,
+    SurfaceLoader()->invoke_reply()(invar_surface_id_, request, ok,
                                     payload.data(), static_cast<uint32_t>(payload.size()));
 }
 
@@ -456,8 +456,8 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
           params->FindInt("rgb").value_or(0),
           params->FindInt("a").value_or(0) / 100.0);
     }
-    if (req_id != 0 && invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
-      OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, true, "true",
+    if (req_id != 0 && invar_surface_id_ > 0 && SurfaceLoader()->is_loaded())
+      SurfaceLoader()->invoke_reply()(invar_surface_id_, req_id, true, "true",
                                       4);
     return;
   }
@@ -479,8 +479,8 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
           params->FindBool("dark").value_or(false),
           params->FindInt("a").value_or(100) / 100.0);
     }
-    if (req_id != 0 && invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
-      OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, true, "true",
+    if (req_id != 0 && invar_surface_id_ > 0 && SurfaceLoader()->is_loaded())
+      SurfaceLoader()->invoke_reply()(invar_surface_id_, req_id, true, "true",
                                       4);
     return;
   }
@@ -498,8 +498,8 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
           p->FindInt("r").value_or(0), p->FindBool("dark").value_or(false),
           p->FindInt("a").value_or(100) / 100.0);
     }
-    if (req_id != 0 && invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
-      OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, true,
+    if (req_id != 0 && invar_surface_id_ > 0 && SurfaceLoader()->is_loaded())
+      SurfaceLoader()->invoke_reply()(invar_surface_id_, req_id, true,
                                       accepted ? "true" : "false", accepted ? 4 : 5);
     return;
   }
@@ -516,8 +516,8 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
                               params->FindInt("dy").value_or(0)));
     else
       EndStage();
-    if (req_id != 0 && invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
-      OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, true, "true",
+    if (req_id != 0 && invar_surface_id_ > 0 && SurfaceLoader()->is_loaded())
+      SurfaceLoader()->invoke_reply()(invar_surface_id_, req_id, true, "true",
                                       4);
     return;
   }
@@ -538,8 +538,8 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
       }
     }
     if (weak_self && caller.slot > 0 && weak_self->surface() == caller &&
-        req_id != 0 && OverlayLoader()->is_loaded()) {
-      OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, ok,
+        req_id != 0 && SurfaceLoader()->is_loaded()) {
+      SurfaceLoader()->invoke_reply()(invar_surface_id_, req_id, ok,
                                       ok ? "true" : "false", ok ? 4 : 5);
     }
     return;
@@ -551,9 +551,9 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
     if (accepted)
       Hide();
     if (weak_self && caller.slot > 0 && weak_self->surface() == caller &&
-        req_id != 0 && OverlayLoader()->is_loaded()) {
+        req_id != 0 && SurfaceLoader()->is_loaded()) {
       const char* result = accepted ? "true" : "false";
-      OverlayLoader()->invoke_reply()(invar_surface_id_, req_id, accepted,
+      SurfaceLoader()->invoke_reply()(invar_surface_id_, req_id, accepted,
                                             result, accepted ? 4 : 5);
     }
     return;
@@ -887,6 +887,9 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
   release_hidden_timer_.Stop();
   UnregisterHiddenWarm();
 
+  if (widget_ && owner_ && owner_ != OverlayLoader()) {
+    DestroyWidget();
+  }
   if (!widget_) {
     EnsureWidget();
     if (!lifecycle || revision != root_revision_)
@@ -902,7 +905,7 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     ++overlay_open_seq_;
     last_overlay_request_ = request.Clone();
     const bool has_delta_cap =
-        OverlayLoader()->HasCapability(ZAN_INVAR_CAP_OVERLAY_DELTA);
+        SurfaceLoader()->HasCapability(ZAN_INVAR_CAP_OVERLAY_DELTA);
     if (overlay_sync_state_.PlanOpenPush(invar_sidebar_->HasPendingSnapshot(),
                                          has_delta_cap) ==
         OverlayOpenPushMode::kDeltaOnly) {
@@ -950,7 +953,7 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     return false;
   }
   const bool was_showing = IsShowing();
-  ZanInvarLoader* loader = OverlayLoader();
+  ZanInvarLoader* loader = SurfaceLoader();
   if (!was_showing) {
     const WinPopupPresentMode present_mode = DecideWinPopupPresentMode({
         .visual_is_clean = visual_cleared_,
@@ -1242,8 +1245,8 @@ void ZanOverlayWidget::StageCard(const gfx::Size& size,
   // (the scene's window can be dragged about the display inside the overlay)
   card.Offset(moved);
   void* native_view =
-      invar_surface_id_ > 0 && OverlayLoader()->is_loaded()
-          ? OverlayLoader()->native_view()(invar_surface_id_)
+      invar_surface_id_ > 0 && SurfaceLoader()->is_loaded()
+          ? SurfaceLoader()->native_view()(invar_surface_id_)
           : nullptr;
   if (!SetWindowPointerGatePlatform(widget_.get(), native_view, card.x(),
                                     card.y(), card.width(), card.height())) {
@@ -1338,7 +1341,7 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
   }
   // Cocoa preserves the requested child visibility when its parent orders out.
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-  ParkRemoteLayer(OverlayLoader(), invar_surface_id_);
+  ParkRemoteLayer(SurfaceLoader(), invar_surface_id_);
 #endif
   if (widget_) SetWindowGlassRegionPlatform(widget_.get(), 0, 0, 0, 0, 0, false, 0.0);
   widget_->Hide();
@@ -1438,7 +1441,7 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
     PushInvarOverlayDeltaOnly(base::DictValue(), /*open=*/false);
     if (!weak_self || revision != root_revision_ || IsShowing())
       return true;
-    ZanInvarLoader* hide_loader = OverlayLoader();
+    ZanInvarLoader* hide_loader = SurfaceLoader();
     visual_cleared_ = (hide_loader->is_loaded() && hide_loader->clear_visual())
                           ? (hide_loader->clear_visual()(invar_surface_id_) != 0)
                           : false;
@@ -1460,16 +1463,20 @@ bool ZanOverlayWidget::ReclaimOneHiddenOverlay() {
 }
 
 bool ZanOverlayWidget::ReclaimHiddenFor(ZanInvarLoader* loader) {
-  if (HiddenWarmOverlays().empty() || loader != OverlayLoader())
-    return false;
   auto& hidden = HiddenWarmOverlays();
-  while (!hidden.empty()) {
-    ZanOverlayWidget* victim = hidden.front();
-    hidden.erase(hidden.begin());
-    if (victim && !victim->IsShowing() && victim->invar_surface_id_ > 0) {
-      victim->DestroyWidget();
-      return true;
+  for (auto it = hidden.begin(); it != hidden.end();) {
+    ZanOverlayWidget* victim = *it;
+    if (!victim || victim->IsShowing() || victim->invar_surface_id_ <= 0) {
+      it = hidden.erase(it);
+      continue;
     }
+    if (victim->owner_ != loader) {
+      ++it;
+      continue;
+    }
+    hidden.erase(it);
+    victim->DestroyWidget();
+    return true;
   }
   return false;
 }
@@ -1678,12 +1685,18 @@ void ZanOverlayWidget::EnsureWidget() {
     widget_.reset();
     return;
   }
+  owner_ = loader;
   invar_attached_ = true;
   visual_cleared_ = true;
   InstallParentFocusSubclass();
 #if BUILDFLAG(IS_WIN)
   ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
                                           widget_.get());
+  if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+    remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
+        base::BindRepeating(&ZanOverlayWidget::OnWinRemoteFallback,
+                            weak_factory_.GetWeakPtr()));
+  }
 #endif
   overlay_sync_state_.Reset();
   overlay_snapshot_gate_.Reset();
@@ -1704,6 +1717,19 @@ void ZanOverlayWidget::InvalidatePopupSurface() {
   RefreshPopupMouseAccess(false);
 }
 
+ZanInvarLoader* ZanOverlayWidget::SurfaceLoader() const {
+  return owner_ ? owner_.get() : OverlayLoader();
+}
+
+#if BUILDFLAG(IS_WIN)
+void ZanOverlayWidget::OnWinRemoteFallback() {
+  remote_fallback_sub_ = {};
+  if (invar_surface_id_ > 0 && owner_ && owner_ != ZanInvarLoader::Get()) {
+    DestroyWidget();
+  }
+}
+#endif
+
 void ZanOverlayWidget::DestroyWidget() {
   floating_boost_profile_id_.clear();
   last_overlay_request_.clear();
@@ -1715,18 +1741,20 @@ void ZanOverlayWidget::DestroyWidget() {
     invar_sidebar_->StopOmniboxSession();
   }
 #if BUILDFLAG(IS_WIN)
+  remote_fallback_sub_ = {};
   ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
   UninstallParentFocusSubclass();
   widget_observations_.RemoveAllObservations();
   browser_widget_ = nullptr;
   paint_as_active_lock_.reset();
+  ZanInvarLoader* loader = SurfaceLoader();
   if (invar_attached_ && invar_host_) {
-    void* nv = (invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
-                   ? OverlayLoader()->native_view()(invar_surface_id_)
+    void* nv = (invar_surface_id_ > 0 && loader->is_loaded())
+                   ? loader->native_view()(invar_surface_id_)
                    : nullptr;
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-    SyncRemoteLayer(OverlayLoader(), invar_surface_id_, nullptr, 0);
+    SyncRemoteLayer(loader, invar_surface_id_, nullptr, 0);
 #endif
 #if BUILDFLAG(IS_MAC)
     UnmountOverlayViewPlatform(invar_host_, nv);
@@ -1736,11 +1764,12 @@ void ZanOverlayWidget::DestroyWidget() {
     invar_attached_ = false;
   }
   if (invar_surface_id_ > 0) {
-    if (OverlayLoader()->is_loaded()) {
-      OverlayLoader()->detach()(invar_surface_id_);
+    if (loader->is_loaded()) {
+      loader->detach()(invar_surface_id_);
     }
     invar_surface_id_ = -1;
   }
+  owner_ = nullptr;
   visual_cleared_ = false;
   invar_host_ = nullptr;
   overlay_sync_state_.Reset();
@@ -1778,8 +1807,8 @@ void ZanOverlayWidget::SyncBounds() {
     return;
   }
   if (invar_attached_ && invar_host_ && invar_surface_id_ > 0 &&
-      OverlayLoader()->is_loaded()) {
-    void* nv = OverlayLoader()->native_view()(invar_surface_id_);
+      SurfaceLoader()->is_loaded()) {
+    void* nv = SurfaceLoader()->native_view()(invar_surface_id_);
     if (nv) {
       SyncInvarNativeViewBoundsPlatform(invar_host_, nv);
     }
@@ -1789,7 +1818,7 @@ void ZanOverlayWidget::SyncBounds() {
   }
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (invar_attached_)
-    SyncRemoteLayer(OverlayLoader(), invar_surface_id_, invar_host_, 0);
+    SyncRemoteLayer(SurfaceLoader(), invar_surface_id_, invar_host_, 0);
 #endif
   KickVsyncPump();
 }
@@ -1918,7 +1947,7 @@ void ZanOverlayWidget::HandleParentNativeSetFocus() {
 void ZanOverlayWidget::FocusInvarSurface(bool request_view_focus) {
   if (focusing_invar_surface_ || !IsShowing() || !widget_ ||
       !widget_->IsActive() || !invar_attached_ || !invar_host_ ||
-      invar_surface_id_ <= 0 || !OverlayLoader()->is_loaded()) {
+      invar_surface_id_ <= 0 || !SurfaceLoader()->is_loaded()) {
     return;
   }
   base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
@@ -1943,11 +1972,11 @@ void ZanOverlayWidget::FocusInvarSurface(bool request_view_focus) {
         weak_self->invar_surface_id_ != target_surface_id ||
         root_revision_ != revision || !IsShowing() || !widget_ ||
         !widget_->IsActive() || !invar_attached_ ||
-        !OverlayLoader()->is_loaded()) {
+        !SurfaceLoader()->is_loaded()) {
       return;
     }
   }
-  if (void* nv = OverlayLoader()->native_view()(invar_surface_id_)) {
+  if (void* nv = SurfaceLoader()->native_view()(invar_surface_id_)) {
     FocusInvarNativeViewPlatform(invar_host_, nv);
   }
 }
@@ -2130,16 +2159,18 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
       invar_sidebar_->StopOmniboxSession();
     }
 #if BUILDFLAG(IS_WIN)
+    remote_fallback_sub_ = {};
     ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
     UninstallParentFocusSubclass();
     widget_observations_.RemoveObservation(widget);
+    ZanInvarLoader* loader = SurfaceLoader();
     if (invar_attached_ && invar_host_) {
-      void* nv = (invar_surface_id_ > 0 && OverlayLoader()->is_loaded())
-                     ? OverlayLoader()->native_view()(invar_surface_id_)
+      void* nv = (invar_surface_id_ > 0 && loader->is_loaded())
+                     ? loader->native_view()(invar_surface_id_)
                      : nullptr;
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-      SyncRemoteLayer(OverlayLoader(), invar_surface_id_, nullptr, 0);
+      SyncRemoteLayer(loader, invar_surface_id_, nullptr, 0);
 #endif
 #if BUILDFLAG(IS_MAC)
       UnmountOverlayViewPlatform(invar_host_, nv);
@@ -2149,11 +2180,12 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
       invar_attached_ = false;
     }
     if (invar_surface_id_ > 0) {
-      if (OverlayLoader()->is_loaded()) {
-        OverlayLoader()->detach()(invar_surface_id_);
+      if (loader->is_loaded()) {
+        loader->detach()(invar_surface_id_);
       }
       invar_surface_id_ = -1;
     }
+    owner_ = nullptr;
 #if BUILDFLAG(IS_WIN)
     visual_cleared_ = false;
 #endif

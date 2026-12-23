@@ -1874,19 +1874,20 @@ void ZanInvarSidebar::HandlePinEdit(TabStripModel* model,
   WritePin(placement->pin_id, std::move(fields),
            base::BindOnce(
                [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid,
-                  uint64_t rid, bool ok, uint64_t /*ver*/, std::string err,
-                  base::DictValue /*applied*/) {
+                  uint64_t gen, uint64_t rid, bool ok, uint64_t /*ver*/,
+                  std::string err, base::DictValue /*applied*/) {
                  if (!self) {
                    return;
                  }
                  if (!ok) {
                    self->RefreshSharedStoreState();  // Back to what is kept.
                  }
-                 self->Reply(sid, rid, ok,
-                             ok ? base::Value(true)
-                                : base::Value(std::move(err)));
+                 self->ReplyForMount(sid, gen, rid, ok,
+                                     ok ? base::Value(true)
+                                        : base::Value(std::move(err)));
                },
-               weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
+               weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_,
+               req_id));
   PushSnapshot();
 }
 
@@ -2104,9 +2105,11 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
 }
 
 void ZanInvarSidebar::OnCopyCurrentUrlFinished(int32_t reply_surface_id,
+                                               uint64_t expected_mount_gen,
                                                uint64_t req_id,
                                                bool copied) {
-  Reply(reply_surface_id, req_id, copied, base::Value(copied));
+  ReplyForMount(reply_surface_id, expected_mount_gen, req_id, copied,
+                base::Value(copied));
 }
 
 void ZanInvarSidebar::CancelPendingArchive(int tab_id) {
@@ -2122,8 +2125,8 @@ void ZanInvarSidebar::CancelPendingArchive(int tab_id) {
   }
   // User cancelled beforeunload: never write a ghost archive record, and clear
   // pending entry so a later unrelated close will not archive it either.
-  Reply(pending.reply_surface_id, pending.req_id, false,
-        base::Value("tab_close_cancelled"));
+  ReplyForMount(pending.reply_surface_id, pending.mount_gen, pending.req_id,
+                false, base::Value("tab_close_cancelled"));
 }
 
 void ZanInvarSidebar::EnsurePendingModelObserved(TabStripModel* model) {
@@ -2186,23 +2189,24 @@ void ZanInvarSidebar::CommitPendingArchive(int tab_id, bool transferred) {
   if (transferred) {
     // Tab was transferred live to another window (e.g. MoveTabsToExistingWindow
     // during surviving-member rescue), NOT closed: never write a ghost archive.
-    Reply(pending.reply_surface_id, pending.req_id, false,
-          base::Value("tab_close_cancelled"));
+    ReplyForMount(pending.reply_surface_id, pending.mount_gen, pending.req_id,
+                  false, base::Value("tab_close_cancelled"));
     return;
   }
   if (IsProfileDeletionCommitted(pending.profile_id, pending.profile_path)) {
-    Reply(pending.reply_surface_id, pending.req_id, false,
-          base::Value("profile_deleting"));
+    ReplyForMount(pending.reply_surface_id, pending.mount_gen, pending.req_id,
+                  false, base::Value("profile_deleting"));
     return;
   }
   if (IsBlankOrInternalNewTab(pending.url)) {
-    Reply(pending.reply_surface_id, pending.req_id, true, base::Value(true));
+    ReplyForMount(pending.reply_surface_id, pending.mount_gen, pending.req_id,
+                  true, base::Value(true));
     return;
   }
   auto* store = ZanSharedStore::GetInstance();
   if (!store) {
-    Reply(pending.reply_surface_id, pending.req_id, false,
-          base::Value("profile_store_unavailable"));
+    ReplyForMount(pending.reply_surface_id, pending.mount_gen, pending.req_id,
+                  false, base::Value("profile_store_unavailable"));
     return;
   }
   base::DictValue archived;
@@ -2218,10 +2222,11 @@ void ZanInvarSidebar::CommitPendingArchive(int tab_id, bool transferred) {
       MakeCollectionUpsertPatch("archivedTabs", std::move(archived)),
       reinterpret_cast<uintptr_t>(this),
       base::BindOnce(
-          [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-             std::string restore_pid, base::FilePath restore_profile_path,
-             std::string restore_url, bool ok, uint64_t /*ver*/,
-             std::string err, base::DictValue /*applied*/) {
+          [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+             uint64_t rid, std::string restore_pid,
+             base::FilePath restore_profile_path, std::string restore_url,
+             bool ok, uint64_t /*ver*/, std::string err,
+             base::DictValue /*applied*/) {
             if (!ok) {
               // Roll back in the original Profile unless deletion has
               // irreversibly committed (a cancellable beforeunload Stay
@@ -2238,17 +2243,19 @@ void ZanInvarSidebar::CommitPendingArchive(int tab_id, bool transferred) {
                 }
               }
               if (self) {
-                self->Reply(sid, rid, false,
-                            base::Value(err.empty() ? "archive_write_failed"
+                self->ReplyForMount(sid, gen, rid, false,
+                                    base::Value(err.empty()
+                                                    ? "archive_write_failed"
                                                     : err));
               }
               return;
             }
             if (self) {
-              self->Reply(sid, rid, true, base::Value(true));
+              self->ReplyForMount(sid, gen, rid, true, base::Value(true));
             }
           },
-          weak_factory_.GetWeakPtr(), pending.reply_surface_id, pending.req_id,
+          weak_factory_.GetWeakPtr(), pending.reply_surface_id,
+          pending.mount_gen, pending.req_id,
           pending.profile_id, pending.profile_path, pending.url));
 }
 
@@ -2676,6 +2683,8 @@ bool ZanInvarSidebar::Init() {
                << window_id_;
     return false;
   }
+  owner_ = loader;
+  ++mount_gen_;
 
   if (browser_) {
     backdrop_callback_token_ = RegisterWindowBackdropChangedCallback(
@@ -2831,7 +2840,7 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   if (attached_to_host_view_) {
     return true;
   }
-  ZanInvarLoader* loader = ZanInvarLoader::ForSidebar();
+  ZanInvarLoader* loader = SurfaceLoader();
   if (!loader->is_loaded()) {
     return false;
   }
@@ -2906,21 +2915,115 @@ void ZanInvarSidebar::OnRemovedFromWidget() {
   ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
   if (attached_to_host_view_ && host_view_) {
+    ZanInvarLoader* loader = SurfaceLoader();
     void* native_view =
-        (surface_id_ > 0 && ZanInvarLoader::ForSidebar()->is_loaded())
-            ? ZanInvarLoader::ForSidebar()->native_view()(surface_id_)
+        (surface_id_ > 0 && loader->is_loaded())
+            ? loader->native_view()(surface_id_)
             : nullptr;
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-    SyncRemoteLayer(ZanInvarLoader::ForSidebar(), surface_id_, nullptr, 0);
+    SyncRemoteLayer(loader, surface_id_, nullptr, 0);
 #endif
     DetachInvarNativeViewPlatform(host_view_, native_view);
     attached_to_host_view_ = false;
   }
 }
 
+ZanInvarLoader* ZanInvarSidebar::SurfaceLoader() const {
+  return owner_ ? owner_.get() : ZanInvarLoader::ForSidebar();
+}
+
+#if BUILDFLAG(IS_WIN)
+bool ZanInvarSidebar::ReattachLocalAfterRemoteFallback() {
+  if (!owner_ || owner_ == ZanInvarLoader::Get()) {
+    return true;
+  }
+  const bool was_attached = attached_to_host_view_;
+  ZanInvarLoader* old_owner = owner_;
+  const int32_t old_sid = surface_id_;
+  bool had_focus = false;
+  ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+  if (attached_to_host_view_ && host_view_) {
+    void* old_nv = (old_sid > 0 && old_owner->is_loaded())
+                       ? old_owner->native_view()(old_sid)
+                       : nullptr;
+    had_focus = old_nv && InvarNativeViewHasFocusPlatform(old_nv);
+    SyncRemoteLayer(old_owner, old_sid, nullptr, 0);
+    DetachInvarNativeViewPlatform(host_view_, old_nv);
+    attached_to_host_view_ = false;
+  }
+  if (old_sid > 0 && old_owner->is_loaded()) {
+    old_owner->detach()(old_sid);
+  }
+  surface_id_ = -1;
+  owner_ = nullptr;
+  composited_corners_ = false;
+  composed_.reset();
+  flyout_visual_cleared_ = false;
+  ++surface_instance_;
+  ++mount_gen_;
+
+  ZanInvarLoader* local = ZanInvarLoader::Get();
+  if (!local->EnsureLoaded()) {
+    return false;
+  }
+  constexpr char kSidebarKind[] = "sidebar";
+  composited_corners_ = local->HasCompositedSidebarSupport();
+  const auto attach_local = [&] {
+    if (composited_corners_) {
+      const int32_t id = local->attach_composited()(
+          kSidebarKind, sizeof(kSidebarKind) - 1, &GetHostVtable(), this,
+          &ZanInvarSidebar::OnComposedThunk);
+      if (id > 0) {
+        return id;
+      }
+      composited_corners_ = false;
+      composed_.reset();
+    }
+    return local->attach()(kSidebarKind, sizeof(kSidebarKind) - 1,
+                           /*clear_bg=*/0, &GetHostVtable(), this);
+  };
+  surface_id_ = attach_local();
+  while (surface_id_ <= 0 &&
+         (ZanOverlayWidget::ReclaimHiddenFor(local) ||
+          ZanToastWidget::ReclaimOneToast())) {
+    surface_id_ = attach_local();
+  }
+  if (surface_id_ <= 0) {
+    LOG(ERROR) << "[zan-invar] local fallback attach failed for window "
+               << window_id_;
+    return false;
+  }
+  owner_ = local;
+  ++mount_gen_;
+  if (composited_corners_) {
+    local->set_sidebar_corners()(surface_id_, flyout_top_corner_radius_dip_,
+                                 flyout_bottom_corner_radius_dip_);
+  }
+  snapshot_gate_.Reset();
+  local->set_insets()(surface_id_, top_inset_, leading_inset_);
+  if (was_attached) {
+    if (!OnAddedToWidget()) {
+      return false;
+    }
+    if (had_focus && host_view_ && host_view_->GetWidget() &&
+        host_view_->GetWidget()->IsActive()) {
+      if (void* new_nv = local->native_view()(surface_id_)) {
+        FocusInvarNativeViewPlatform(host_view_, new_nv);
+      }
+    }
+    return true;
+  }
+  SyncAllOpenTabFavicons();
+  PrefetchStoredFavicons();
+  PushSnapshot();
+  return true;
+}
+#endif
+
 void ZanInvarSidebar::OnHostBoundsChanged() {
+  ZanInvarLoader* loader = SurfaceLoader();
   if (!attached_to_host_view_ || !host_view_ || surface_id_ <= 0 ||
-      !ZanInvarLoader::ForSidebar()->is_loaded()) {
+      !loader->is_loaded()) {
     return;
   }
 #if BUILDFLAG(IS_WIN)
@@ -2934,7 +3037,6 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
     return;
   }
 #endif
-  ZanInvarLoader* loader = ZanInvarLoader::ForSidebar();
   void* native_view = loader->native_view()(surface_id_);
   if (native_view) {
     auto weak = weak_factory_.GetWeakPtr();
@@ -3106,10 +3208,9 @@ void ZanInvarSidebar::SetFlyoutCornerRadii(int top_radius_dip,
   }
   flyout_top_corner_radius_dip_ = clamped_top;
   flyout_bottom_corner_radius_dip_ = clamped_bottom;
-  if (composited_corners_ && surface_id_ > 0 &&
-      ZanInvarLoader::ForSidebar()->is_loaded()) {
-    ZanInvarLoader::ForSidebar()->set_sidebar_corners()(surface_id_, clamped_top,
-                                                 clamped_bottom);
+  if (composited_corners_ && surface_id_ > 0 && SurfaceLoader()->is_loaded()) {
+    SurfaceLoader()->set_sidebar_corners()(surface_id_, clamped_top,
+                                           clamped_bottom);
   }
   OnHostBoundsChanged();
 }
@@ -3141,8 +3242,9 @@ void ZanInvarSidebar::OnComposed(bool composed) {
 #endif
   // Only the region: no snapshot or other call back into the DLL mid-frame.
   void* native_view =
-      attached_to_host_view_ && host_view_ && surface_id_ > 0
-          ? ZanInvarLoader::ForSidebar()->native_view()(surface_id_)
+      attached_to_host_view_ && host_view_ && surface_id_ > 0 &&
+              SurfaceLoader()->is_loaded()
+          ? SurfaceLoader()->native_view()(surface_id_)
           : nullptr;
   if (native_view) {
     auto weak = weak_factory_.GetWeakPtr();
@@ -3269,7 +3371,7 @@ PopupOrigin ZanInvarSidebar::CurrentPopupOrigin() const {
 }
 
 void* ZanInvarSidebar::NativePopupOpenerView(bool require_drawn) const {
-  auto* loader = ZanInvarLoader::ForSidebar();
+  auto* loader = SurfaceLoader();
   return attached_to_host_view_ && host_view_ && (!require_drawn || host_view_->IsDrawn()) &&
                  surface_id_ > 0 && loader->is_loaded()
              ? loader->native_view()(surface_id_)
@@ -3310,7 +3412,7 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
   };
   if (!is_current())
     return;
-  auto* loader = ZanInvarLoader::ForSidebar();
+  auto* loader = SurfaceLoader();
   const auto owns_window = [&] {
     auto* widget = shell_view_->GetWidget();
     return widget && CanFocusPopupWindowPlatform(widget->GetTopLevelWidget());
@@ -3381,7 +3483,7 @@ base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
   snapshot_gate_.ClearPending();
   base::DictValue snap = BuildSnapshot();
   SyncTopToolbar(snap);
-  if (surface_id_ > 0 && ZanInvarLoader::ForSidebar()->is_loaded()) {
+  if (surface_id_ > 0 && SurfaceLoader()->is_loaded()) {
     std::optional<std::string> encoded = base::WriteJson(snap);
     if (encoded) {
       ++snapshot_counters_.encodes;
@@ -3394,14 +3496,14 @@ base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
         shell_view_->OnSidebarSnapshotEncoded(*encoded);
       } else {
         legacy_snapshot_dirty_ = false;
-        ZanInvarLoader::ForSidebar()->push_snapshot()(
+        SurfaceLoader()->push_snapshot()(
             surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
         if (shell_view_) {
           shell_view_->OnSidebarSnapshotEncoded(*encoded);
         }
       }
 #else
-      ZanInvarLoader::ForSidebar()->push_snapshot()(
+      SurfaceLoader()->push_snapshot()(
           surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
 #endif
     }
@@ -3437,9 +3539,8 @@ void ZanInvarSidebar::HandleTextureSetDragRects(const ZanInvarRect* rects,
 void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
   top_inset_ = top_inset;
   leading_inset_ = leading_inset;
-  if (surface_id_ > 0 && ZanInvarLoader::ForSidebar()->is_loaded()) {
-    ZanInvarLoader::ForSidebar()->set_insets()(surface_id_, top_inset_,
-                                        leading_inset_);
+  if (surface_id_ > 0 && SurfaceLoader()->is_loaded()) {
+    SurfaceLoader()->set_insets()(surface_id_, top_inset_, leading_inset_);
   }
 }
 
@@ -3529,7 +3630,7 @@ void ZanInvarSidebar::PushSnapshot() {
     ++snapshot_counters_.held;
     return;
   }
-  if (surface_id_ <= 0 || !ZanInvarLoader::ForSidebar()->is_loaded()) {
+  if (surface_id_ <= 0 || !SurfaceLoader()->is_loaded()) {
     return;
   }
   ++snapshot_counters_.push_builds;
@@ -3558,7 +3659,7 @@ void ZanInvarSidebar::PushSnapshot() {
     }
   } else {
     legacy_snapshot_dirty_ = false;
-    ZanInvarLoader::ForSidebar()->push_snapshot()(
+    SurfaceLoader()->push_snapshot()(
         surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
     if (!weak) {
       return;
@@ -3572,7 +3673,7 @@ void ZanInvarSidebar::PushSnapshot() {
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
   }
 #else
-  ZanInvarLoader::ForSidebar()->push_snapshot()(
+  SurfaceLoader()->push_snapshot()(
       surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
   if (!weak) {
     return;
@@ -3620,8 +3721,8 @@ void ZanInvarSidebar::OnAsyncFaviconPushed() {
 }
 
 void ZanInvarSidebar::SyncAllOpenTabFavicons() {
-  if (surface_id_ <= 0 || !ZanInvarLoader::ForSidebar()->is_loaded() ||
-      !ZanInvarLoader::ForSidebar()->put_site_icon()) {
+  ZanInvarLoader* loader = SurfaceLoader();
+  if (surface_id_ <= 0 || !loader->is_loaded() || !loader->put_site_icon()) {
     return;
   }
   BrowserWindowInterface* active = GetActiveBrowser();
@@ -3693,7 +3794,7 @@ void ZanInvarSidebar::PrefetchStoredFavicons(
   if (!profile || !profile->IsRegularProfile()) {
     return;
   }
-  ZanInvarLoader* loader = ZanInvarLoader::ForSidebar();
+  ZanInvarLoader* loader = SurfaceLoader();
   if (!loader->is_loaded() || !loader->put_site_icon()) {
     return;
   }
@@ -3787,7 +3888,7 @@ void ZanInvarSidebar::PrefetchFaviconsForMatchList(
   if (!profile || !profile->IsRegularProfile()) {
     return;
   }
-  ZanInvarLoader* loader = ZanInvarLoader::ForSidebar();
+  ZanInvarLoader* loader = SurfaceLoader();
   if (!loader->is_loaded() || !loader->put_site_icon()) {
     return;
   }
@@ -4685,9 +4786,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                             ? browser_->GetWindow()->GetNativeWindow()
                             : gfx::NativeWindow(),
                         model->GetActiveWebContents(),
-                        base::BindOnce(&ZanInvarSidebar::Reply,
+                        base::BindOnce(&ZanInvarSidebar::ReplyForMount,
                                        weak_factory_.GetWeakPtr(),
-                                       reply_surface_id, req_id),
+                                       reply_surface_id, mount_gen_, req_id),
                         std::move(open_tabs_writer));
     return;
   }
@@ -4871,18 +4972,19 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         entry->GetPath(), /*incognito=*/false,
         base::BindOnce(
             [](base::WeakPtr<ZanInvarSidebar> self, int32_t reply_sid,
-               uint64_t rid, uint64_t seq, std::string requested_space_id,
-               GURL url, Profile* loaded) {
+               uint64_t gen, uint64_t rid, uint64_t seq,
+               std::string requested_space_id, GURL url, Profile* loaded) {
               if (!self || !self->browser_) {
                 return;
               }
               if (seq != self->show_profile_seq_) {
-                self->Reply(reply_sid, rid, true, base::Value(false));
+                self->ReplyForMount(reply_sid, gen, rid, true,
+                                    base::Value(false));
                 return;
               }
               if (!loaded) {
-                self->Reply(reply_sid, rid, false,
-                            base::Value("profile_load_failed"));
+                self->ReplyForMount(reply_sid, gen, rid, false,
+                                    base::Value("profile_load_failed"));
                 return;
               }
               self->RecordCurrentSpaceActiveTab(self->GetActiveBrowser(),
@@ -4920,11 +5022,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
               }
               self->RefreshSharedStoreState();
               self->PushSnapshot();
-              self->Reply(reply_sid, rid, ok,
-                          ok ? base::Value(true)
-                             : base::Value("profile_switch_failed"));
+              self->ReplyForMount(reply_sid, gen, rid, ok,
+                                  ok ? base::Value(true)
+                                     : base::Value("profile_switch_failed"));
             },
-            weak_factory_.GetWeakPtr(), reply_surface_id, req_id, seq,
+            weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id,
+            seq,
             std::move(requested_space_id), std::move(initial_url)));
     return;
   }
@@ -5315,8 +5418,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         method != "openCertificateViewer", live);
     const bool clear = method == "clearSiteData";
     SiteReply done = base::BindOnce(
-        [](base::WeakPtr<ZanInvarSidebar> self, int32_t surface, uint64_t id,
-           base::RepeatingCallback<bool()> live,
+        [](base::WeakPtr<ZanInvarSidebar> self, int32_t surface, uint64_t gen,
+           uint64_t id, base::RepeatingCallback<bool()> live,
            base::RepeatingCallback<bool()> current, bool refresh,
            base::Value result) {
           if (!self) {
@@ -5329,13 +5432,14 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
             return;
           }
           if (!current.Run()) {
-            self->Reply(surface, id, false, base::Value("stale_site"));
+            self->ReplyForMount(surface, gen, id, false,
+                                base::Value("stale_site"));
           } else {
-            self->Reply(surface, id, !result.is_none(), result);
+            self->ReplyForMount(surface, gen, id, !result.is_none(), result);
           }
         },
-        weak_factory_.GetWeakPtr(), reply_surface_id, req_id, live, current,
-        clear || uninstall);
+        weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id, live,
+        current, clear || uninstall);
     if (method == "openCertificateViewer") {
       const bool opened = OpenCertificateViewer(wc);
       std::move(done).Run(opened ? base::Value(true) : base::Value());
@@ -5697,7 +5801,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         base::BindOnce(&RunCheckForUpdatesBlocking, user_data_dir, exe_dir),
         base::BindOnce(&ZanInvarSidebar::OnCheckForUpdatesFinished,
                        weak_factory_.GetWeakPtr(), seq, reply_surface_id,
-                       req_id));
+                       mount_gen_, req_id));
     PollInFlightUpdateStatus(seq);
     return;
   }
@@ -5720,7 +5824,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
          base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
         base::BindOnce(&LaunchUpdaterRelaunch, user_data_dir, exe_dir),
         base::BindOnce(&ZanInvarSidebar::OnUpdaterRelaunchLaunched,
-                       weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
+                       weak_factory_.GetWeakPtr(), reply_surface_id,
+                       mount_gen_, req_id));
     return;
   }
 
@@ -5847,7 +5952,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
     shell_view_->CopyCurrentUrl(base::BindOnce(
         &ZanInvarSidebar::OnCopyCurrentUrlFinished, weak_factory_.GetWeakPtr(),
-        reply_surface_id, req_id));
+        reply_surface_id, mount_gen_, req_id));
     return;
   }
 
@@ -6156,16 +6261,17 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     auto send_write_reply = base::BindOnce(
-        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-           bool ok, uint64_t /*ver*/, std::string err,
+        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+           uint64_t rid, bool ok, uint64_t /*ver*/, std::string err,
            base::DictValue /*applied*/) {
           if (!self) {
             return;
           }
-          self->Reply(sid, rid, ok,
-                      ok ? base::Value(true) : base::Value(std::move(err)));
+          self->ReplyForMount(
+              sid, gen, rid, ok,
+              ok ? base::Value(true) : base::Value(std::move(err)));
         },
-        weak_factory_.GetWeakPtr(), reply_surface_id, req_id);
+        weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id);
 
     if (method == "reorderFavorites") {
       HandleReorderFavorites(params, reply_surface_id, req_id);
@@ -6261,8 +6367,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           pid, std::move(patch),
           reinterpret_cast<uintptr_t>(this),
           base::BindOnce(
-              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-                 std::string profile_id, std::string essential_id,
+              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+                 uint64_t rid, std::string profile_id, std::string essential_id,
                  std::string essential_url, int tab_id, bool ok,
                  uint64_t /*ver*/, std::string err, base::DictValue applied) {
                 if (!self) {
@@ -6281,11 +6387,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                     }
                   }
                 }
-                self->Reply(sid, rid, ok,
-                            ok ? base::Value(true) : base::Value(std::move(err)));
+                self->ReplyForMount(
+                    sid, gen, rid, ok,
+                    ok ? base::Value(true) : base::Value(std::move(err)));
               },
-              weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid, fav_id,
-              normalized_url, source_tab_id));
+              weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id,
+              pid, fav_id, normalized_url, source_tab_id));
       return;
     }
 
@@ -6300,9 +6407,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           pid, MakeCollectionRemovePatch("favorites", fav_id),
           reinterpret_cast<uintptr_t>(this),
           base::BindOnce(
-              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-                 std::string profile_id, std::string essential_id, bool ok,
-                 uint64_t /*ver*/, std::string err,
+              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+                 uint64_t rid, std::string profile_id, std::string essential_id,
+                 bool ok, uint64_t /*ver*/, std::string err,
                  base::DictValue /*applied*/) {
                 if (!self) {
                   return;
@@ -6311,11 +6418,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                   self->UnbindEssentialTabs(profile_id, essential_id);
                   self->PushSnapshot();
                 }
-                self->Reply(sid, rid, ok,
-                            ok ? base::Value(true) : base::Value(std::move(err)));
+                self->ReplyForMount(
+                    sid, gen, rid, ok,
+                    ok ? base::Value(true) : base::Value(std::move(err)));
               },
-              weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid,
-              fav_id));
+              weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id,
+              pid, fav_id));
       return;
     }
 
@@ -6573,6 +6681,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       pending.title = title;
       pending.space_id = space_id;
       pending.reply_surface_id = reply_surface_id;
+      pending.mount_gen = mount_gen_;
       pending.req_id = req_id;
       pending.source_model = model;
       pending.observer = std::make_unique<PendingArchiveObserver>(wc, this, tid);
@@ -6702,17 +6811,18 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           pid, MakeCollectionRemovePatch("archivedTabs", *id),
           reinterpret_cast<uintptr_t>(this),
           base::BindOnce(
-              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-                 std::string restore_pid, base::FilePath restore_profile_path,
-                 std::string archive_id, std::string restore_url,
-                 base::DictValue backup_item, bool ok, uint64_t /*ver*/,
-                 std::string err, base::DictValue applied) {
+              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+                 uint64_t rid, std::string restore_pid,
+                 base::FilePath restore_profile_path, std::string archive_id,
+                 std::string restore_url, base::DictValue backup_item, bool ok,
+                 uint64_t /*ver*/, std::string err, base::DictValue applied) {
                 if (self) {
                   self->restoring_archive_ids_.erase(archive_id);
                 }
                 if (!ok) {
                   if (self) {
-                    self->Reply(sid, rid, false, base::Value(std::move(err)));
+                    self->ReplyForMount(sid, gen, rid, false,
+                                        base::Value(std::move(err)));
                   }
                   return;
                 }
@@ -6729,8 +6839,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                 }
                 if (!actually_removed) {
                   if (self) {
-                    self->Reply(sid, rid, false,
-                                base::Value("archived_not_found"));
+                    self->ReplyForMount(sid, gen, rid, false,
+                                        base::Value("archived_not_found"));
                   }
                   return;
                 }
@@ -6773,10 +6883,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                     }
                   }
                   if (self) {
-                    self->Reply(sid, rid, false,
-                                base::Value(committed_delete
-                                                ? "profile_deleting"
-                                                : "profile_window_closed"));
+                    self->ReplyForMount(sid, gen, rid, false,
+                                        base::Value(committed_delete
+                                                        ? "profile_deleting"
+                                                        : "profile_window_closed"));
                   }
                   return;
                 }
@@ -6829,10 +6939,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                   }
                 }
                 if (self) {
-                  self->Reply(sid, rid, true, base::Value(true));
+                  self->ReplyForMount(sid, gen, rid, true, base::Value(true));
                 }
               },
-              weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid,
+              weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id,
+              pid,
               prof->GetPath(), *id, url, std::move(archived_backup)));
       return;
     }
@@ -6929,16 +7040,16 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           MakeCollectionUpsertPatch("spaces", std::move(sp)),
           reinterpret_cast<uintptr_t>(this),
           base::BindOnce(
-              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-                 std::string new_id, bool ok, uint64_t /*ver*/,
+              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+                 uint64_t rid, std::string new_id, bool ok, uint64_t /*ver*/,
                  std::string err, base::DictValue /*applied*/) {
                 if (self) {
-                  self->Reply(sid, rid, ok,
-                              base::Value(ok ? std::move(new_id)
-                                             : std::move(err)));
+                  self->ReplyForMount(sid, gen, rid, ok,
+                                      base::Value(ok ? std::move(new_id)
+                                                     : std::move(err)));
                 }
               },
-              weak_factory_.GetWeakPtr(), reply_surface_id, req_id,
+              weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id,
               std::move(new_id)));
       return;
     }
@@ -6949,10 +7060,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
     // (what its undo needs of this window, taken before its tabs are closed)
     auto send_write_reply = base::BindOnce(
-        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-           std::string undo_pid, zan::DeleteSpaceUndoRecord undo_record,
-           bool ok, uint64_t /*ver*/, std::string err,
-           base::DictValue applied) {
+        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+           uint64_t rid, std::string undo_pid,
+           zan::DeleteSpaceUndoRecord undo_record, bool ok, uint64_t /*ver*/,
+           std::string err, base::DictValue applied) {
           if (!self) {
             return;
           }
@@ -6960,10 +7071,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
             self->OnSpaceDeletedByUser(undo_pid, std::move(undo_record),
                                        applied);
           }
-          self->Reply(sid, rid, ok,
-                      ok ? base::Value(true) : base::Value(std::move(err)));
+          self->ReplyForMount(
+              sid, gen, rid, ok,
+              ok ? base::Value(true) : base::Value(std::move(err)));
         },
-        weak_factory_.GetWeakPtr(), reply_surface_id, req_id,
+        weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id,
         GetActiveProfileId(), CollectDeleteSpaceUndoRecord(*id));
     // Delegate atomically to ZanSharedStore::DeleteSpace on the FIFO io_runner_
     // so concurrent windows cannot delete the last Space and re-homing always
@@ -7012,8 +7124,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         MakeCollectionItemPatch("spaces", *id, std::move(fields), active_pid),
         reinterpret_cast<uintptr_t>(this),
         base::BindOnce(
-            [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-               bool ok, uint64_t /*ver*/, std::string err,
+            [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+               uint64_t rid, bool ok, uint64_t /*ver*/, std::string err,
                base::DictValue applied) {
               if (self) {
                 // WriteGlobal already notified all windows to refresh. Use the
@@ -7024,12 +7136,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                   }
                   self->ScheduleCoalescedSnapshot();
                 }
-                self->Reply(sid, rid, ok,
-                            ok ? base::Value(true)
-                               : base::Value(std::move(err)));
+                self->ReplyForMount(sid, gen, rid, ok,
+                                    ok ? base::Value(true)
+                                       : base::Value(std::move(err)));
               }
             },
-            weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
+            weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id));
     return;
   }
 
@@ -7066,8 +7178,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         MakeCollectionOrderPatch("spaces", std::move(order), active_pid),
         reinterpret_cast<uintptr_t>(this),
         base::BindOnce(
-            [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-               bool ok, uint64_t /*ver*/, std::string err,
+            [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+               uint64_t rid, bool ok, uint64_t /*ver*/, std::string err,
                base::DictValue applied) {
               if (self) {
                 if (ok) {
@@ -7076,12 +7188,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                   }
                   self->ScheduleCoalescedSnapshot();
                 }
-                self->Reply(sid, rid, ok,
-                            ok ? base::Value(true)
-                               : base::Value(std::move(err)));
+                self->ReplyForMount(sid, gen, rid, ok,
+                                    ok ? base::Value(true)
+                                       : base::Value(std::move(err)));
               }
             },
-            weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
+            weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id));
     return;
   }
 
@@ -7134,14 +7246,15 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     auto send_boost_reply = base::BindOnce(
-        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-           bool ok, std::string err) {
+        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+           uint64_t rid, bool ok, std::string err) {
           if (self) {
-            self->Reply(sid, rid, ok,
-                        ok ? base::Value(true) : base::Value(std::move(err)));
+            self->ReplyForMount(
+                sid, gen, rid, ok,
+                ok ? base::Value(true) : base::Value(std::move(err)));
           }
         },
-        weak_factory_.GetWeakPtr(), reply_surface_id, req_id);
+        weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id);
     if (method == "saveBoost") boost_manager_->SaveBoost(params, std::move(send_boost_reply));
     else if (method == "toggleBoost") boost_manager_->ToggleBoost(params, std::move(send_boost_reply));
     else if (method == "deleteBoost") boost_manager_->DeleteBoost(params, std::move(send_boost_reply));
@@ -7175,22 +7288,23 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     ProfileManager::CreateMultiProfileAsync(
         name16, profiles::GetPlaceholderAvatarIndex(), /*is_hidden=*/false,
         base::BindOnce(
-            [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-               Profile* created) {
+            [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+               uint64_t rid, Profile* created) {
               if (!self) {
                 return;
               }
               if (!created) {
-                self->Reply(sid, rid, false,
-                            base::Value("create_profile_failed"));
+                self->ReplyForMount(sid, gen, rid, false,
+                                    base::Value("create_profile_failed"));
                 return;
               }
               self->PushSnapshot();
               base::DictValue info;
               info.Set("id", ProfileIdFor(created));
-              self->Reply(sid, rid, true, base::Value(std::move(info)));
+              self->ReplyForMount(sid, gen, rid, true,
+                                  base::Value(std::move(info)));
             },
-            weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
+            weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id));
     return;
   }
 
@@ -7446,6 +7560,7 @@ void ZanInvarSidebar::OnInFlightUpdateStatusLoaded(uint64_t seq,
 
 void ZanInvarSidebar::OnCheckForUpdatesFinished(uint64_t seq,
                                                 int32_t reply_surface_id,
+                                                uint64_t expected_mount_gen,
                                                 uint64_t req_id,
                                                 UpdateStatusInfo info) {
   update_check_in_flight_ = false;
@@ -7454,8 +7569,8 @@ void ZanInvarSidebar::OnCheckForUpdatesFinished(uint64_t seq,
     cached_update_status_ = std::move(info);
     PushSnapshot();
   }
-  Reply(reply_surface_id, req_id, true,
-        base::Value(UpdateStatusToDict(cached_update_status_)));
+  ReplyForMount(reply_surface_id, expected_mount_gen, req_id, true,
+                base::Value(UpdateStatusToDict(cached_update_status_)));
   if (background_still_checking) {
     update_check_poll_count_ = 1;
     base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
@@ -7469,15 +7584,17 @@ void ZanInvarSidebar::OnCheckForUpdatesFinished(uint64_t seq,
 }
 
 void ZanInvarSidebar::OnUpdaterRelaunchLaunched(int32_t reply_surface_id,
+                                                uint64_t expected_mount_gen,
                                                 uint64_t req_id,
                                                 bool launched) {
   update_relaunch_in_flight_ = false;
   if (!launched) {
-    Reply(reply_surface_id, req_id, false,
-          base::Value("relaunch_helper_unavailable"));
+    ReplyForMount(reply_surface_id, expected_mount_gen, req_id, false,
+                  base::Value("relaunch_helper_unavailable"));
     return;
   }
-  Reply(reply_surface_id, req_id, true, base::Value(true));
+  ReplyForMount(reply_surface_id, expected_mount_gen, req_id, true,
+                base::Value(true));
   BrowserWindowInterface* target = GetActiveBrowser();
   if (!target) {
     return;
@@ -8994,18 +9111,20 @@ void ZanInvarSidebar::HandleReorderFavorites(const base::DictValue& params,
       pid, MakeCollectionOrderPatch("favorites", std::move(order), pid),
       reinterpret_cast<uintptr_t>(this),
       base::BindOnce(
-          [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-             std::string profile_id, bool ok, uint64_t /*ver*/, std::string err,
-             base::DictValue applied) {
+          [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+             uint64_t rid, std::string profile_id, bool ok, uint64_t /*ver*/,
+             std::string err, base::DictValue applied) {
             if (!self) {
               return;
             }
             self->TakeFavorites(profile_id, applied);
             self->PushSnapshot();
-            self->Reply(sid, rid, ok,
-                        ok ? base::Value(true) : base::Value(std::move(err)));
+            self->ReplyForMount(
+                sid, gen, rid, ok,
+                ok ? base::Value(true) : base::Value(std::move(err)));
           },
-          weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid));
+          weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id,
+          pid));
 }
 
 // The Space and folder a tab is to go to, as this window has them now: "" for
@@ -9104,8 +9223,8 @@ void ZanInvarSidebar::HandleReleaseFavorite(const base::DictValue& params,
       pid, MakeCollectionRemovePatch("favorites", *id),
       reinterpret_cast<uintptr_t>(this),
       base::BindOnce(
-          [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-             std::string profile_id, base::FilePath profile_path,
+          [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+             uint64_t rid, std::string profile_id, base::FilePath profile_path,
              std::string id, base::DictValue favorite, size_t slot,
              base::DictValue params, bool ok, uint64_t /*ver*/,
              std::string err, base::DictValue applied) {
@@ -9118,8 +9237,9 @@ void ZanInvarSidebar::HandleReleaseFavorite(const base::DictValue& params,
             }
             if (!claimed) {
               if (self) {
-                self->Reply(sid, rid, false,
-                            base::Value(ok ? "favorite_not_found" : err));
+                self->ReplyForMount(
+                    sid, gen, rid, false,
+                    base::Value(ok ? "favorite_not_found" : err));
               }
               return;
             }
@@ -9142,8 +9262,9 @@ void ZanInvarSidebar::HandleReleaseFavorite(const base::DictValue& params,
             err = self ? self->WhyFavoriteStays(profile_id, id, params)
                        : std::string("profile_window_closed");
             if (err.empty()) {
-              err = self->PlaceReleasedFavorite(sid, rid, profile_id, favorite,
-                                                params, applied);
+              err = self->PlaceReleasedFavorite(
+                  sid, gen == self->mount_gen_ ? rid : 0u, profile_id, favorite,
+                  params, applied);
             }
             if (err.empty()) {
               return;
@@ -9160,10 +9281,11 @@ void ZanInvarSidebar::HandleReleaseFavorite(const base::DictValue& params,
                       [](bool, uint64_t, std::string, base::DictValue) {}));
             }
             if (self) {
-              self->Reply(sid, rid, false, base::Value(std::move(err)));
+              self->ReplyForMount(sid, gen, rid, false,
+                                  base::Value(std::move(err)));
             }
           },
-          weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid,
+          weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id, pid,
           GetActiveBrowser()->GetProfile()->GetPath(), *id, favorite->Clone(),
           slot, params.Clone()));
 }
@@ -9233,8 +9355,7 @@ void ZanInvarSidebar::Reply(int32_t target_surface_id,
                             uint64_t req_id,
                             bool ok,
                             const base::Value& value) {
-  if (req_id == 0 || target_surface_id <= 0 ||
-      !ZanInvarLoader::ForSidebar()->is_loaded()) {
+  if (req_id == 0 || target_surface_id <= 0) {
     return;
   }
   std::optional<std::string> encoded = base::WriteJson(value);
@@ -9253,9 +9374,22 @@ void ZanInvarSidebar::Reply(int32_t target_surface_id,
     return;
   }
 #endif
-  ZanInvarLoader::ForSidebar()->invoke_reply()(
-      target_surface_id, req_id, ok ? 1 : 0, payload.data(),
-      static_cast<uint32_t>(payload.size()));
+  if (!owner_ || !owner_->is_loaded()) {
+    return;
+  }
+  owner_->invoke_reply()(target_surface_id, req_id, ok ? 1 : 0, payload.data(),
+                         static_cast<uint32_t>(payload.size()));
+}
+
+void ZanInvarSidebar::ReplyForMount(int32_t target_surface_id,
+                                    uint64_t expected_mount_gen,
+                                    uint64_t req_id,
+                                    bool ok,
+                                    const base::Value& value) {
+  if (expected_mount_gen != mount_gen_) {
+    return;
+  }
+  Reply(target_surface_id, req_id, ok, value);
 }
 
 namespace {
@@ -9840,6 +9974,7 @@ std::optional<int> ZanInvarSidebar::FindTabIndexById(TabStripModel* model,
 
 void ZanInvarSidebar::DetachSurface() {
   ++surface_instance_;
+  ++mount_gen_;
 #if BUILDFLAG(IS_WIN)
   flyout_visual_cleared_ = false;
   ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
@@ -9874,23 +10009,25 @@ void ZanInvarSidebar::DetachSurface() {
   startup_update_refresh_timer_.Stop();
   update_status_poll_timer_.Stop();
   snapshot_gate_.Reset();
+  ZanInvarLoader* loader = SurfaceLoader();
   if (attached_to_host_view_ && host_view_) {
     void* native_view =
-        (surface_id_ > 0 && ZanInvarLoader::ForSidebar()->is_loaded())
-            ? ZanInvarLoader::ForSidebar()->native_view()(surface_id_)
+        (surface_id_ > 0 && loader->is_loaded())
+            ? loader->native_view()(surface_id_)
             : nullptr;
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-    SyncRemoteLayer(ZanInvarLoader::ForSidebar(), surface_id_, nullptr, 0);
+    SyncRemoteLayer(loader, surface_id_, nullptr, 0);
 #endif
     DetachInvarNativeViewPlatform(host_view_, native_view);
     attached_to_host_view_ = false;
   }
   if (surface_id_ > 0) {
-    if (ZanInvarLoader::ForSidebar()->is_loaded()) {
-      ZanInvarLoader::ForSidebar()->detach()(surface_id_);
+    if (loader->is_loaded()) {
+      loader->detach()(surface_id_);
     }
     surface_id_ = -1;
   }
+  owner_ = nullptr;
   composited_corners_ = false;
   composed_.reset();
 }
@@ -11148,6 +11285,7 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
             now_us, GetDragFrameIntervalUs(),
             {.tab_id = tab_id,
              .reply_surface_id = reply_surface_id,
+             .mount_gen = mount_gen_,
              .req_id = req_id});
     FlushSupersededDragMoveReply(cr.superseded_pending);
     if (cr.action == zan::DragMoveCoalesceAction::kDeferToFrameBoundary) {
@@ -11471,14 +11609,15 @@ void ZanInvarSidebar::FlushSupersededDragMoveReply(
   res.Set("cardShown",
           active_drag_state_.active && active_drag_state_.cursor.has_value() &&
               drag_card_ && drag_card_->IsPresented());
-  Reply(req->reply_surface_id, req->req_id, true, base::Value(std::move(res)));
+  ReplyForMount(req->reply_surface_id, req->mount_gen, req->req_id, true,
+                base::Value(std::move(res)));
 }
 
 void ZanInvarSidebar::OnDragMoveFrameFlush() {
   const int64_t now_us =
       base::TimeTicks::Now().since_origin().InMicroseconds();
   auto req = drag_move_coalescer_.OnFrameBoundaryFlush(now_us);
-  if (!req.has_value()) return;
+  if (!req.has_value() || req->mount_gen != mount_gen_) return;
   BrowserWindowInterface* b = GetActiveBrowser();
   TabStripModel* model = b ? b->GetTabStripModel() : nullptr;
   if (!model) {

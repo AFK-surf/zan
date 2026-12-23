@@ -271,6 +271,7 @@ class ZanInvarSidebar {
   std::map<std::string, std::map<int, TabPlacement>> tab_placements_by_profile_;
   std::map<int, int> pending_archives_;
   int surface_id_ = 1;
+  ZanInvarLoader* SurfaceLoader() const { return ZanInvarLoader::ForSidebar(); }
   bool initial_snapshot_pushed_ = false;
   bool legacy_snapshot_dirty_ = false;
   FakeTimer snapshot_coalesce_timer_;

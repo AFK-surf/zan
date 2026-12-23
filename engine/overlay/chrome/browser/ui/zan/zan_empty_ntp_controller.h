@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 
+#include "base/callback_list.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
@@ -103,18 +104,23 @@ class ZanEmptyNtpController : public views::ViewObserver {
   std::optional<base::DictValue> cached_snapshot_;
   std::string last_pushed_;
 #if BUILDFLAG(IS_WIN)
+  void OnWinRemoteFallback();
   void SyncLegacyHwndObstruction(bool active);
   bool AttachTexture();
   void RemoveTexture(bool host_is_deleting);
   void OnTextureHalted();
   void OnTextureFrameChanged();
   raw_ptr<ZanInvarTextureViewWin> texture_view_ = nullptr;
+  base::CallbackListSubscription remote_fallback_sub_;
   bool texture_fallback_ = false;
   uintptr_t legacy_obstruction_browser_key_ = 0;
   bool pending_initial_focus_ = false;
+  bool remounting_after_fallback_ = false;
+  bool fallback_had_focus_ = false;
   bool preparing_reveal_ = false;
 #endif
   base::WeakPtrFactory<ZanEmptyNtpController> weak_factory_{this};
+  base::WeakPtrFactory<ZanEmptyNtpController> alive_weak_{this};
 };
 
 }  // namespace zan

@@ -2264,6 +2264,7 @@ struct ZanOverlayWidget {
   } weak_factory_{this};
   HWND GetBrowserWidget() { return browser; }
   auto OverlayLoader() { return this; }
+  auto SurfaceLoader() { return this; }
   auto native_view() { return [](HWND h) { return h; }; }
   void SyncPopupShortcutTarget(const base::DictValue&, bool);
   bool ClosePopup(const char*) {
@@ -3833,6 +3834,8 @@ struct DictValue {
 std::optional<std::string> WriteJson(const DictValue&) { return "{}"; }
 template <class F, class T>
 std::function<void()> BindOnce(F, T) { return [] {}; }
+template <class Fn, class... Args>
+auto BindRepeating(Fn, Args...) { return [] {}; }
 struct SingleThreadTaskRunner {
   static SingleThreadTaskRunner* GetCurrentDefault() {
     static SingleThreadTaskRunner runner;
@@ -4099,6 +4102,7 @@ struct ZanInvarSidebar {
   base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{this};
 
   bool FlyoutActive() const { return flyout_active_; }
+  static ZanInvarLoader* SurfaceLoader() { return ZanInvarLoader::ForSidebar(); }
   void PushSnapshot() {
     ++snapshot_pushes_;
     g_events.push_back("push_snapshot");
@@ -4120,8 +4124,16 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* host, void* view) {
   g_events.push_back("focus");
 }
 bool IsWinTextureEmbedEnabled() { return true; }
+bool InvarNativeViewHasFocusPlatform(void*) { return false; }
+struct CallbackListSubscriptionStub {};
+template <class Fn>
+CallbackListSubscriptionStub RegisterWinRemoteFallbackCallback(Fn) { return {}; }
 struct ZanEmptyNtpController {
   ZanInvarLoader* owner_ = nullptr;
+  CallbackListSubscriptionStub remote_fallback_sub_;
+  bool remounting_after_fallback_ = false;
+  bool fallback_had_focus_ = false;
+  void OnWinRemoteFallback();
   struct Clip {
     gfx::Rect bounds;
     float radius = -1;
@@ -4179,6 +4191,7 @@ struct ZanEmptyNtpController {
   static void OnInvokeThunk(void*, uint64_t, const char*, uint32_t, const char*, uint32_t) {}
   std::string last_pushed_;
   base::WeakPtrFactory<ZanEmptyNtpController> weak_factory_{this};
+  base::WeakPtrFactory<ZanEmptyNtpController> alive_weak_{this};
   bool OwnsView() const;
   bool CanPushSnapshot() const;
   void SyncMount();

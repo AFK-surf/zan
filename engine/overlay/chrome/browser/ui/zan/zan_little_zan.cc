@@ -378,6 +378,7 @@ class LittleZan final : public views::WidgetDelegate,
     if (surface_ <= 0) {
       return false;
     }
+    ++mount_gen_;
     SetTitle(u"Little Zan");
     // (CanMinimize, CanMaximize and CanResize: the bar's window buttons ask them)
     SetHasWindowSizeControls(true);
@@ -451,6 +452,11 @@ class LittleZan final : public views::WidgetDelegate,
 #elif BUILDFLAG(IS_WIN)
     SetInvarChildTopResizePassthroughDip(NativeBar(), kLittleZanTopResizeDip);
     ZanWinVsyncPump::Get()->RegisterSurface(SurfaceKey(), widget_.get());
+    if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+      remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
+          base::BindRepeating(&LittleZan::OnWinRemoteFallback,
+                              weak_.GetWeakPtr()));
+    }
 #endif
     root->AddObserver(this);
     widget_->AddObserver(this);
@@ -522,7 +528,19 @@ class LittleZan final : public views::WidgetDelegate,
 
   uint64_t SurfaceKey() const { return reinterpret_cast<uint64_t>(this); }
   void* NativeBar() const {
-    return owner_->native_view()(surface_);
+    return (owner_ && owner_->is_loaded() && surface_ > 0)
+               ? owner_->native_view()(surface_)
+               : nullptr;
+  }
+  void ReplyIfCurrent(uint64_t mount_gen,
+                      int32_t sid,
+                      uint64_t request,
+                      bool ok) {
+    if (request && mounted_ && owner_ && owner_->is_loaded() &&
+        mount_gen == mount_gen_ && sid == surface_) {
+      owner_->invoke_reply()(surface_, request, ok, ok ? "true" : "false",
+                             ok ? 4 : 5);
+    }
   }
   void Kick() {
 #if BUILDFLAG(IS_WIN)
@@ -534,19 +552,72 @@ class LittleZan final : public views::WidgetDelegate,
     if (surface_ <= 0) {
       return;
     }
+    ++mount_gen_;
     int id = std::exchange(surface_, -1);
+    ZanInvarLoader* owner = owner_.get();
+    owner_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+    remote_fallback_sub_ = {};
+#endif
     if (mounted_) {
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-      SyncRemoteLayer(owner_, id, nullptr, 0);
+      SyncRemoteLayer(owner, id, nullptr, 0);
 #endif
 #if BUILDFLAG(IS_WIN)
       ZanWinVsyncPump::Get()->UnregisterSurface(SurfaceKey());
 #endif
-      DetachInvarNativeViewPlatform(bar_, owner_->native_view()(id));
+      if (owner && owner->is_loaded()) {
+        DetachInvarNativeViewPlatform(bar_, owner->native_view()(id));
+      }
       mounted_ = false;
     }
-    owner_->detach()(id);
+    if (owner && owner->is_loaded()) {
+      owner->detach()(id);
+    }
   }
+
+#if BUILDFLAG(IS_WIN)
+  void OnWinRemoteFallback() {
+    remote_fallback_sub_ = {};
+    if (surface_ <= 0 || !owner_ || owner_ == ZanInvarLoader::Get()) {
+      return;
+    }
+    const bool had_focus = mounted_ && InvarNativeViewHasFocusPlatform(NativeBar());
+    DetachBar();
+    if (!bar_ || !widget_ || widget_->IsClosed() || !BarAvailable()) {
+      return;
+    }
+    ZanInvarLoader* local = ZanInvarLoader::Get();
+    static constexpr ZanInvarHostVtable kHost = {
+        sizeof(ZanInvarHostVtable), ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES,
+        &Invoke, nullptr, &UnhandledKey};
+    owner_ = local;
+    do {
+      surface_ = owner_->attach_ex()(kBarKind, sizeof(kBarKind) - 1,
+                                     /*clear_bg=*/1, /*flags=*/0, &kHost, this);
+    } while (surface_ <= 0 && ReclaimBarSlot());
+    if (surface_ <= 0) {
+      owner_ = nullptr;
+      return;
+    }
+    if (!AttachInvarNativeViewPlatform(bar_, NativeBar(), false,
+                                       SurfaceKey())) {
+      owner_->detach()(surface_);
+      surface_ = -1;
+      owner_ = nullptr;
+      return;
+    }
+    ++mount_gen_;
+    mounted_ = true;
+    SetInvarChildTopResizePassthroughDip(NativeBar(), kLittleZanTopResizeDip);
+    ZanWinVsyncPump::Get()->RegisterSurface(SurfaceKey(), widget_.get());
+    Layout();
+    Push();
+    if (had_focus && widget_->IsActive()) {
+      FocusInvarNativeViewPlatform(bar_, NativeBar());
+    }
+  }
+#endif
 
   void Layout() {
     if (!mounted_) {
@@ -1229,13 +1300,20 @@ class LittleZan final : public views::WidgetDelegate,
     }
     // Never detach the surface or mutate the tree from its own callback.
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, base::BindOnce(&LittleZan::Handle, self->weak_.GetWeakPtr(),
-                                  request, std::string(method, length),
-                                  params ? std::string(params, size) : "{}"));
+        FROM_HERE,
+        base::BindOnce(&LittleZan::Handle, self->weak_.GetWeakPtr(),
+                       self->mount_gen_, self->surface_, request,
+                       std::string(method, length),
+                       params ? std::string(params, size) : "{}"));
   }
 
-  void Handle(uint64_t request, std::string method, std::string json) {
-    if (!contents_ || widget_->IsClosed()) {
+  void Handle(uint64_t mount_gen,
+              int32_t sid,
+              uint64_t request,
+              std::string method,
+              std::string json) {
+    if (!contents_ || widget_->IsClosed() || !mounted_ || !owner_ ||
+        mount_gen != mount_gen_ || sid != surface_) {
       return;
     }
     Kick();
@@ -1243,10 +1321,7 @@ class LittleZan final : public views::WidgetDelegate,
     if (method == "setFrameColor") {
       // (not an action of the person's: focus stays where it is)
       bool set = params && SetFrame(*params);
-      if (request && mounted_) {
-        owner_->invoke_reply()(surface_, request, set, set ? "true" : "false",
-                               set ? 4 : 5);
-      }
+      ReplyIfCurrent(mount_gen, sid, request, set);
       return;
     }
     bool ok = false;
@@ -1303,16 +1378,11 @@ class LittleZan final : public views::WidgetDelegate,
         Push();
         ok = true;
       }
-      if (request && mounted_) {
-        owner_->invoke_reply()(surface_, request, ok, ok ? "true" : "false",
-                               ok ? 4 : 5);
-      }
+      ReplyIfCurrent(mount_gen, sid, request, ok);
       return;
     } else if (method == "omniboxStop") {
       StopOmnibox();
-      if (request && mounted_) {
-        owner_->invoke_reply()(surface_, request, true, "true", 4);
-      }
+      ReplyIfCurrent(mount_gen, sid, request, true);
       return;
     } else if (method == "navigate" && params && params->FindString("text")) {
       const GURL target = ResolveLittleZanNavUrl(Field(*params, "text"));
@@ -1336,10 +1406,7 @@ class LittleZan final : public views::WidgetDelegate,
       // (done once the bar has its reply, below)
       ok = true;
     }
-    if (request && mounted_) {
-      owner_->invoke_reply()(surface_, request, ok, ok ? "true" : "false",
-                             ok ? 4 : 5);
-    }
+    ReplyIfCurrent(mount_gen, sid, request, ok);
     // (maximized or restored, the bar is told by OnWidgetBoundsChanged, as it
     // is when the window is maximized another way: Win+Up, a double click)
     const auto act = LittleZanWindowActFor(method, widget_->IsMaximized());
@@ -1642,6 +1709,7 @@ class LittleZan final : public views::WidgetDelegate,
   // Surface IDs are unique only within the loader that attached the bar.
   raw_ptr<ZanInvarLoader> owner_ = nullptr;
   int32_t surface_ = -1;
+  uint64_t mount_gen_ = 0;
   bool mounted_ = false;
   bool before_unload_ = false;
   bool discard_ = false;
@@ -1664,6 +1732,9 @@ class LittleZan final : public views::WidgetDelegate,
   base::ListValue spaces_;
   base::CallbackListSubscription changes_;
   base::CallbackListSubscription closing_;
+#if BUILDFLAG(IS_WIN)
+  base::CallbackListSubscription remote_fallback_sub_;
+#endif
   views::UnhandledKeyboardEventHandler unhandled_keyboard_event_handler_;
   base::WeakPtrFactory<LittleZan> weak_{this};
 };
