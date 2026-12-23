@@ -398,6 +398,29 @@ int PinRowId(const std::string& profile_id, const std::string& pin_id) {
   return id;
 }
 
+// A tab at `url` made asleep where the pinned tabs end: nothing loads until it
+// is selected.
+content::WebContents* AddAsleepTab(BrowserWindowInterface* browser,
+                                   const std::string& url,
+                                   const std::string& title,
+                                   bool pinned,
+                                   const SessionPlacement& placement) {
+  sessions::SerializedNavigationEntry entry;
+  entry.set_index(0);
+  entry.set_virtual_url(GURL(url));
+  entry.set_title(base::UTF8ToUTF16(title));
+  entry.set_transition_type(ui::PAGE_TRANSITION_AUTO_BOOKMARK);
+  const std::array<sessions::SerializedNavigationEntry, 1> navs = {entry};
+  return chrome::AddRestoredTab(
+      browser, navs, browser->GetTabStripModel()->IndexOfFirstNonPinnedTab(),
+      /*selected_navigation=*/0, /*extension_app_id=*/std::string(),
+      /*group=*/std::nullopt, /*select=*/false, /*pin=*/pinned,
+      base::TimeTicks(), base::Time(), /*storage_namespace=*/nullptr,
+      sessions::SerializedUserAgentOverride(),
+      {{kTabPlacement, SerializePlacement(placement)}},
+      /*from_session_restore=*/false, /*is_active_browser=*/false);
+}
+
 // Discarded, or restored and not loaded yet.
 bool IsTabAsleep(content::WebContents* wc) {
   return IsTabDiscarded(wc) ||
@@ -1048,6 +1071,45 @@ void ZanInvarSidebar::StashTabPlacementsForRescue(
   }
 }
 
+void ZanInvarSidebar::HandOffPlacement(const std::string& profile_id,
+                                       int tab_id,
+                                       const std::string& space_id) {
+  const TabPlacement* own = IsTabBoundToEssential(profile_id, tab_id)
+                                ? FindTabPlacement(profile_id, tab_id)
+                                : nullptr;
+  // (a Profile with no Spaces of its own has the one, with no id)
+  if (space_id.empty() && !own) {
+    return;
+  }
+  GlobalTabPlacementHandoff().Stash(
+      profile_id, tab_id, space_id, std::string(),
+      own ? own->essential_id : std::string(),
+      own ? own->pinned_url : std::string());
+}
+
+bool ZanInvarSidebar::TakeHandedPlacement(const std::string& profile_id,
+                                          int tab_id) {
+  TabPlacement handed;
+  if (!GlobalTabPlacementHandoff().Take(
+          profile_id, tab_id, &handed.space_id, &handed.folder_id,
+          &handed.essential_id, &handed.pinned_url)) {
+    return false;
+  }
+  auto& placements = tab_placements_by_profile_[profile_id];
+  // One tab of a Favorite a window: a second is a pinned tab of its own.
+  for (const auto& [id, placement] : placements) {
+    if (placement.essential_id == handed.essential_id) {
+      handed.essential_id.clear();
+      break;
+    }
+  }
+  if (handed.space_id.empty()) {
+    handed.space_id = active_space_id_;
+  }
+  placements[tab_id] = std::move(handed);
+  return true;
+}
+
 void ZanInvarSidebar::ApplyTransferredPlacementOrDefault(
     const std::string& profile_id,
     int tab_id) {
@@ -1058,13 +1120,7 @@ void ZanInvarSidebar::ApplyTransferredPlacementOrDefault(
   if (placements.contains(tab_id)) {
     return;
   }
-  std::string space_id;
-  std::string folder_id;
-  if (GlobalTabPlacementHandoff().Take(profile_id, tab_id, &space_id,
-                                       &folder_id)) {
-    placements[tab_id] =
-        TabPlacement{std::move(space_id), std::move(folder_id)};
-  } else {
+  if (!TakeHandedPlacement(profile_id, tab_id)) {
     placements[tab_id] = TabPlacement{active_space_id_, std::string()};
   }
 }
@@ -1097,13 +1153,7 @@ void ZanInvarSidebar::RebindActiveTabStripObserver() {
         if (content::WebContents* wc = observed_model_->GetWebContentsAt(i)) {
           const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
           if (tid > 0 && !tab_placements_by_profile_[pid].contains(tid)) {
-            std::string space_id;
-            std::string folder_id;
-            if (GlobalTabPlacementHandoff().Take(pid, tid, &space_id,
-                                                 &folder_id)) {
-              tab_placements_by_profile_[pid][tid] =
-                  TabPlacement{std::move(space_id), std::move(folder_id)};
-            }
+            TakeHandedPlacement(pid, tid);
           }
         }
       }
@@ -1559,25 +1609,13 @@ int ZanInvarSidebar::OpenHeldBackPin(BrowserWindowInterface* browser,
         field(*pin, "folderId") != field(*target, "folderId")) {
       continue;
     }
-    const std::string title = field(*pin, "title");
-    sessions::SerializedNavigationEntry entry;
-    entry.set_index(0);
-    entry.set_virtual_url(GURL(field(*pin, "url")));
-    entry.set_title(base::UTF8ToUTF16(title));
-    entry.set_transition_type(ui::PAGE_TRANSITION_AUTO_BOOKMARK);
-    const std::array<sessions::SerializedNavigationEntry, 1> navs = {entry};
-    content::WebContents* wc = chrome::AddRestoredTab(
-        browser, navs, model->IndexOfFirstNonPinnedTab(),
-        /*selected_navigation=*/0, /*extension_app_id=*/std::string(),
-        /*group=*/std::nullopt, /*select=*/false, /*pin=*/true,
-        base::TimeTicks(), base::Time(), /*storage_namespace=*/nullptr,
-        sessions::SerializedUserAgentOverride(),
-        {{kTabPlacement, SerializePlacement(
-                             {.space_id = field(*pin, "spaceId"),
-                              .folder_id = field(*pin, "folderId"),
-                              .pinned_url = field(*pin, "url"),
-                              .pin_id = field(*pin, "id")})}},
-        /*from_session_restore=*/false, /*is_active_browser=*/false);
+    content::WebContents* wc =
+        AddAsleepTab(browser, field(*pin, "url"), field(*pin, "title"),
+                     /*pinned=*/true,
+                     {.space_id = field(*pin, "spaceId"),
+                      .folder_id = field(*pin, "folderId"),
+                      .pinned_url = field(*pin, "url"),
+                      .pin_id = field(*pin, "id")});
     if (!self) {
       return row_id;
     }
@@ -6029,26 +6067,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
     if (method == "splitFavorite") {
       if (!bound_idx) {
-        const GURL target(std::string(NormalizeEssentialUrl(*fav_url)));
-        if (!target.is_valid() || !target.SchemeIsHTTPOrHTTPS()) {
-          Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
-          return;
-        }
-        content::WebContents* created_wc = chrome::AddAndReturnTabAt(
-            active_browser, target, model->IndexOfFirstNonPinnedTab(),
-            /*foreground=*/false);
+        bound_idx = OpenFavoriteInBackground(active_browser, fav_id);
         if (!alive()) {
           return;
         }
-        const int ins_idx = created_wc ? model->GetIndexOfWebContents(created_wc)
-                                       : TabStripModel::kNoTab;
-        if (ins_idx != TabStripModel::kNoTab) {
-          BindTabToEssential(model, ins_idx, pid, fav_id, target.spec());
-        }
-        if (!alive()) {
-          return;
-        }
-        bound_idx = FindBoundTabIndexForEssential(model, pid, fav_id);
       }
       const bool ok = bound_idx && ToggleSplitAtIndex(model, *bound_idx);
       if (alive()) {
@@ -6063,6 +6085,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   }
 
   if (method == "addFavorite" || method == "removeFavorite" ||
+      method == "reorderFavorites" || method == "releaseFavorite" ||
       method == "createFolder" || method == "toggleFolderCollapsed" ||
       method == "moveFolder" || method == "deleteFolder" ||
       method == "moveTabToFolder" || method == "archiveTab" ||
@@ -6085,6 +6108,16 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                       ok ? base::Value(true) : base::Value(std::move(err)));
         },
         weak_factory_.GetWeakPtr(), reply_surface_id, req_id);
+
+    if (method == "reorderFavorites") {
+      HandleReorderFavorites(params, reply_surface_id, req_id);
+      return;
+    }
+
+    if (method == "releaseFavorite") {
+      HandleReleaseFavorite(params, reply_surface_id, req_id);
+      return;
+    }
 
     if (method == "addFavorite") {
       std::string url;
@@ -6148,18 +6181,36 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       fav.Set("id", fav_id);
       fav.Set("url", normalized_url);
       fav.Set("title", title.empty() ? normalized_url : title);
+      base::DictValue patch =
+          MakeCollectionUpsertPatch("favorites", std::move(fav));
+      // Before a Favorite, in the same write; else after them all.
+      if (const std::string* before = params.FindString("beforeFavoriteId");
+          before && FindFavorite(*before)) {
+        base::ListValue order;
+        for (const base::Value& item : cached_favorites_) {
+          const std::string* id = item.GetDict().FindString("id");
+          if (id && *id == *before) {
+            order.Append(fav_id);
+          }
+          if (id) {
+            order.Append(*id);
+          }
+        }
+        patch.FindDict("__ops")->FindDict("favorites")->Set("order",
+                                                            std::move(order));
+      }
       store->WriteProfile(
-          pid, MakeCollectionUpsertPatch("favorites", std::move(fav)),
+          pid, std::move(patch),
           reinterpret_cast<uintptr_t>(this),
           base::BindOnce(
               [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
                  std::string profile_id, std::string essential_id,
                  std::string essential_url, int tab_id, bool ok,
-                 uint64_t /*ver*/, std::string err,
-                 base::DictValue /*applied*/) {
+                 uint64_t /*ver*/, std::string err, base::DictValue applied) {
                 if (!self) {
                   return;
                 }
+                self->TakeFavorites(profile_id, applied);
                 if (ok && tab_id > 0 &&
                     self->GetActiveProfileId() == profile_id) {
                   if (BrowserWindowInterface* b = self->GetActiveBrowser()) {
@@ -8625,6 +8676,317 @@ void ZanInvarSidebar::CollectSpaceTabEntriesForMru(
   }
 }
 
+const base::DictValue* ZanInvarSidebar::FindFavorite(
+    const std::string& id) const {
+  for (const base::Value& item : cached_favorites_) {
+    const base::DictValue* favorite = item.GetIfDict();
+    const std::string* own = favorite ? favorite->FindString("id") : nullptr;
+    if (own && *own == id && !id.empty()) {
+      return favorite;
+    }
+  }
+  return nullptr;
+}
+
+// The Favorites a write of this window left, told with that write's own answer
+// instead of a read later.
+void ZanInvarSidebar::TakeFavorites(const std::string& profile_id,
+                                    base::DictValue& applied) {
+  if (base::ListValue* favorites = applied.FindList("favorites");
+      favorites && cached_favorites_profile_id_ == profile_id) {
+    cached_favorites_ = std::move(*favorites);
+  }
+}
+
+// The tab of a Favorite no tab here holds, opened behind the one shown.
+std::optional<int> ZanInvarSidebar::OpenFavoriteInBackground(
+    BrowserWindowInterface* browser,
+    const std::string& id) {
+  const std::string pid = GetActiveProfileId();
+  const GURL page(std::string(
+      NormalizeEssentialUrl(FindFavoriteUrlById(id).value_or(std::string()))));
+  TabStripModel* model = browser ? browser->GetTabStripModel() : nullptr;
+  if (!model || !page.is_valid() || !page.SchemeIsHTTPOrHTTPS()) {
+    return std::nullopt;
+  }
+  auto self = weak_factory_.GetWeakPtr();
+  auto live = browser->GetWeakPtr();
+  // (told once it is the Favorite's: never as a tab of its own first)
+  snapshot_batch_.Begin();
+  content::WebContents* wc = chrome::AddAndReturnTabAt(
+      browser, page, model->IndexOfFirstNonPinnedTab(), /*foreground=*/false);
+  if (self && live && wc) {
+    BindTabToEssential(model, model->GetIndexOfWebContents(wc), pid, id,
+                       page.spec());
+  }
+  if (!self) {
+    return std::nullopt;
+  }
+  if (snapshot_batch_.End()) {
+    PushSnapshot();
+  }
+  return self && live ? FindBoundTabIndexForEssential(model, pid, id)
+                      : std::nullopt;
+}
+
+// The Favorites in a new order (`ids`), among the places they hold when it is
+// written: one another window adds or removes meanwhile is neither lost nor
+// brought back.
+void ZanInvarSidebar::HandleReorderFavorites(const base::DictValue& params,
+                                             int32_t reply_surface_id,
+                                             uint64_t req_id) {
+  base::ListValue order;
+  if (const base::ListValue* ids = params.FindList("ids")) {
+    for (const base::Value& id : *ids) {
+      if (id.is_string() && IsValidEssentialId(id.GetString())) {
+        order.Append(id.GetString());
+      }
+    }
+  }
+  if (order.empty()) {
+    Reply(reply_surface_id, req_id, false, base::Value("missing_ids"));
+    return;
+  }
+  const std::string pid = GetActiveProfileId();
+  ZanSharedStore::GetInstance()->WriteProfile(
+      pid, MakeCollectionOrderPatch("favorites", std::move(order), pid),
+      reinterpret_cast<uintptr_t>(this),
+      base::BindOnce(
+          [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+             std::string profile_id, bool ok, uint64_t /*ver*/, std::string err,
+             base::DictValue applied) {
+            if (!self) {
+              return;
+            }
+            self->TakeFavorites(profile_id, applied);
+            self->PushSnapshot();
+            self->Reply(sid, rid, ok,
+                        ok ? base::Value(true) : base::Value(std::move(err)));
+          },
+          weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid));
+}
+
+// The Space and folder a tab is to go to, as this window has them now: "" for
+// the Space is the one shown, none told is the folder's own. Why not, if not.
+std::string ZanInvarSidebar::ResolveTabPlace(
+    const std::optional<std::string>& folder_id,
+    std::optional<std::string>& space_id) const {
+  std::set<std::string> profile_spaces;
+  const std::string effective_space = EffectiveSpaceId(&profile_spaces);
+  if (space_id.has_value()) {
+    if (space_id->empty()) {
+      space_id = effective_space;
+    } else if (*space_id != effective_space &&
+               !profile_spaces.contains(*space_id)) {
+      return "space_not_found";
+    }
+  }
+  if (!folder_id || folder_id->empty()) {
+    return std::string();
+  }
+  if (cached_favorites_profile_id_ == GetActiveProfileId()) {
+    for (const base::Value& item : cached_folders_) {
+      const base::DictValue* folder = item.GetIfDict();
+      const std::string* id = folder ? folder->FindString("id") : nullptr;
+      if (!id || *id != *folder_id) {
+        continue;
+      }
+      const std::string* space = folder->FindString("spaceId");
+      if (space && !space->empty()) {
+        if (space_id.has_value() && *space_id != *space) {
+          return "invalid_move";
+        }
+        space_id = *space;
+      }
+      return std::string();
+    }
+  }
+  return "folder_not_found";
+}
+
+// Why Favorite `id` cannot take the place `params` tell, as this window is now;
+// "" if it can. Asked before it leaves Favorites, and again once it has.
+std::string ZanInvarSidebar::WhyFavoriteStays(
+    const std::string& profile_id,
+    const std::string& id,
+    const base::DictValue& params) const {
+  BrowserWindowInterface* browser = GetActiveBrowser();
+  TabStripModel* model = browser ? browser->GetTabStripModel() : nullptr;
+  if (!model || GetActiveProfileId() != profile_id) {
+    return "profile_window_closed";
+  }
+  if (std::string err;
+      !ProfileStoreWritable(browser->GetProfile(), profile_id, &err)) {
+    return err;
+  }
+  const std::string* folder = params.FindString("folderId");
+  const std::string* space = params.FindString("spaceId");
+  std::optional<std::string> space_id = space ? *space : std::string();
+  if (std::string err = ResolveTabPlace(
+          folder ? std::make_optional(*folder) : std::nullopt, space_id);
+      !err.empty()) {
+    return err;
+  }
+  const auto bound = FindBoundTabIndexForEssential(model, profile_id, id);
+  return bound && folder && !folder->empty() &&
+                 IsBlankOrInternalNewTab(model->GetWebContentsAt(*bound)
+                                             ->GetVisibleURL()
+                                             .spec())
+             ? "invalid_url"
+             : std::string();
+}
+
+// A Favorite let go among the tabs leaves Favorites, and its tab takes the
+// place it was let go at (HandleUnsplitTab's terms; none told: the end): the
+// one open here, or one made asleep, which loads once selected. The write that
+// took it out is the one to place it, and puts it back where it was if by then
+// it cannot (the window closed or on another Profile, the folder gone).
+void ZanInvarSidebar::HandleReleaseFavorite(const base::DictValue& params,
+                                            int32_t reply_surface_id,
+                                            uint64_t req_id) {
+  const std::string pid = GetActiveProfileId();
+  const std::string* id = params.FindString("id");
+  const base::DictValue* favorite =
+      id && cached_favorites_profile_id_ == pid ? FindFavorite(*id) : nullptr;
+  if (std::string err = favorite ? WhyFavoriteStays(pid, *id, params)
+                                 : std::string("favorite_not_found");
+      !err.empty()) {
+    Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
+    return;
+  }
+  size_t slot = 0;
+  while (cached_favorites_[slot].GetIfDict() != favorite) {
+    ++slot;
+  }
+  ZanSharedStore::GetInstance()->WriteProfile(
+      pid, MakeCollectionRemovePatch("favorites", *id),
+      reinterpret_cast<uintptr_t>(this),
+      base::BindOnce(
+          [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+             std::string profile_id, base::FilePath profile_path,
+             std::string id, base::DictValue favorite, size_t slot,
+             base::DictValue params, bool ok, uint64_t /*ver*/,
+             std::string err, base::DictValue applied) {
+            const base::ListValue* removed =
+                applied.FindList("__removed_favorites");
+            bool claimed = false;
+            for (size_t i = 0; ok && removed && i < removed->size(); ++i) {
+              const std::string* gone = (*removed)[i].GetIfString();
+              claimed = claimed || (gone && *gone == id);
+            }
+            if (!claimed) {
+              if (self) {
+                self->Reply(sid, rid, false,
+                            base::Value(ok ? "favorite_not_found" : err));
+              }
+              return;
+            }
+            // Its old slot among those there are now.
+            base::ListValue order;
+            if (const base::ListValue* rest = applied.FindList("favorites")) {
+              for (const base::Value& item : *rest) {
+                if (order.size() == slot) {
+                  order.Append(id);
+                }
+                const base::DictValue* other = item.GetIfDict();
+                const std::string* own =
+                    other ? other->FindString("id") : nullptr;
+                order.Append(own ? *own : std::string());
+              }
+            }
+            if (order.size() <= slot) {
+              order.Append(id);
+            }
+            err = self ? self->WhyFavoriteStays(profile_id, id, params)
+                       : std::string("profile_window_closed");
+            if (err.empty()) {
+              err = self->PlaceReleasedFavorite(sid, rid, profile_id, favorite,
+                                                params, applied);
+            }
+            if (err.empty()) {
+              return;
+            }
+            if (!IsProfileDeletionCommitted(profile_id, profile_path)) {
+              base::DictValue patch =
+                  MakeCollectionUpsertPatch("favorites", std::move(favorite));
+              patch.FindDict("__ops")->FindDict("favorites")->Set(
+                  "order", std::move(order));
+              // (told to every window, this one too)
+              ZanSharedStore::GetInstance()->WriteProfile(
+                  profile_id, std::move(patch), 0,
+                  base::BindOnce(
+                      [](bool, uint64_t, std::string, base::DictValue) {}));
+            }
+            if (self) {
+              self->Reply(sid, rid, false, base::Value(std::move(err)));
+            }
+          },
+          weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid,
+          GetActiveBrowser()->GetProfile()->GetPath(), *id, favorite->Clone(),
+          slot, params.Clone()));
+}
+
+// Replies and returns "" once the tab of `favorite` has its place; else why it
+// has none, with nothing told or changed.
+std::string ZanInvarSidebar::PlaceReleasedFavorite(
+    int32_t reply_surface_id,
+    uint64_t req_id,
+    const std::string& profile_id,
+    const base::DictValue& favorite,
+    const base::DictValue& params,
+    base::DictValue& applied) {
+  BrowserWindowInterface* browser = GetActiveBrowser();
+  TabStripModel* model = browser->GetTabStripModel();
+  const auto text = [](const base::DictValue& from, const char* key) {
+    const std::string* value = from.FindString(key);
+    return value ? *value : std::string();
+  };
+  const std::string id = text(favorite, "id");
+  const std::string url(NormalizeEssentialUrl(text(favorite, "url")));
+  const bool pinned = params.FindBool("pinned").value_or(true);
+  auto self = weak_factory_.GetWeakPtr();
+  auto live = browser->GetWeakPtr();
+  snapshot_batch_.Begin();
+  content::WebContents* wc = nullptr;
+  if (const auto bound =
+          FindBoundTabIndexForEssential(model, profile_id, id)) {
+    wc = model->GetWebContentsAt(*bound);
+    UnbindEssentialTabs(profile_id, id);
+  } else {
+    const bool was_suppressed =
+        std::exchange(suppress_background_tab_toast_, true);
+    wc = AddAsleepTab(browser, url, text(favorite, "title"), pinned,
+                      {.space_id = text(params, "spaceId"),
+                       .folder_id = std::string(),
+                       .pinned_url = pinned ? url : std::string()});
+    if (!self) {
+      return "profile_window_closed";
+    }
+    suppress_background_tab_toast_ = was_suppressed;
+  }
+  const bool placed = live && wc;
+  if (placed) {
+    TakeFavorites(profile_id, applied);
+    base::DictValue place;
+    place.Set("id", sessions::SessionTabHelper::IdForTab(wc).id());
+    place.Set("pinned", pinned);
+    place.Set("folderId", text(params, "folderId"));
+    place.Set("spaceId", text(params, "spaceId"));
+    const std::optional<int> before = params.FindInt("beforeId");
+    if (before && FindTabIndexById(model, *before)) {
+      place.Set("beforeId", *before);
+    } else {
+      place.Set("toIndex", model->count() - 1);
+    }
+    HandleUnsplitTab(model, place, reply_surface_id, req_id);
+  }
+  if (self) {
+    snapshot_batch_.End();
+    PushSnapshot();
+  }
+  return placed ? std::string() : "tab_create_failed";
+}
+
 void ZanInvarSidebar::Reply(int32_t target_surface_id,
                             uint64_t req_id,
                             bool ok,
@@ -8684,6 +9046,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("webviewSplitDragV1", true);
   caps.Set("updateSpaceV1", true);
   caps.Set("reorderSpacesV1", true);
+  // (reorderFavorites, releaseFavorite, addFavorite's `beforeFavoriteId`,
+  // tabDragUpdate's `favoriteId`)
+  caps.Set("favoritesDragV1", true);
   caps.Set("privateWindowV1", true);
   caps.Set("sidebarTransientDismissV1", true);
   // (setSidebarPush; `sidebarPushDocked`)
@@ -10281,6 +10646,7 @@ void ZanInvarSidebar::CancelActiveTabDrag(bool immediate, bool async_hide) {
   active_drag_state_.source = {};
   active_drag_state_.active = false;
   active_drag_state_.tab_id = -1;
+  active_drag_state_.favorite_id.clear();
   active_drag_state_.prewarm_card = false;
   active_drag_state_.row_geom = {};
   active_drag_state_.row_active = false;
@@ -10494,7 +10860,12 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
     return;
   }
 
-  const std::optional<int> tab_id_opt = params.FindInt("tabId");
+  std::optional<int> tab_id_opt = params.FindInt("tabId");
+  // (a Favorite with no tab here goes by its own id; one is made as it drops)
+  const std::string* favorite_id = params.FindString("favoriteId");
+  if (!tab_id_opt && favorite_id && FindFavorite(*favorite_id)) {
+    tab_id_opt = kUnopenedFavoriteTabId;
+  }
   if (!tab_id_opt || *tab_id_opt <= 0) {
     Reply(reply_surface_id, req_id, false, base::Value("invalid_tab_id"));
     return;
@@ -10509,6 +10880,8 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
     active_drag_state_.row_bg.clear();
     active_drag_state_.has_cached_card_meta = false;
   }
+  active_drag_state_.favorite_id =
+      tab_id == kUnopenedFavoriteTabId ? *favorite_id : std::string();
   const zan::DragCardRowGeometry incoming_geom{
       params.FindDouble("rowW").value_or(0.0),
       params.FindDouble("rowH").value_or(0.0),
@@ -10614,7 +10987,13 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
     }
   }
 
-  const zan::SplitDragTabState source_state = ReadSplitDragTabState(model, pid, tab_id);
+  const std::string favorite_id = active_drag_state_.favorite_id;
+  const base::DictValue* unopened =
+      tab_id == kUnopenedFavoriteTabId ? FindFavorite(favorite_id) : nullptr;
+  zan::SplitDragTabState source_state = ReadSplitDragTabState(model, pid, tab_id);
+  if (unopened) {
+    source_state.exists = source_state.is_essential = source_state.pinned = true;
+  }
   const zan::SplitDragTabState active_state = ReadSplitDragTabState(model, pid, active_tab_id);
   const bool can_split =
       zan::PlanSplitDragPair(source_state, active_state, zan::SplitDragSide::kRight).action ==
@@ -10623,7 +11002,7 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
   tearoff_in.target_kind = zan::TabTearOffTargetKind::kNewWindow;
   tearoff_in.requested_ids = {tab_id};
   tearoff_in.strip_tabs = BuildStripTabsForTearOff(model);
-  const bool can_detach = zan::PlanTabTearOff(tearoff_in).ok;
+  const bool can_detach = unopened || zan::PlanTabTearOff(tearoff_in).ok;
 
   zan::WebViewDragZoneInput zone_in;
   zone_in.cursor_screen = cursor_screen;
@@ -10648,8 +11027,22 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
     // real Split View so they never coexist for a frame (pure Views Hide(true),
     // no Invar C-ABI re-entrancy).
     CancelActiveTabDrag(/*immediate=*/true, /*async_hide=*/false);
-    const zan::WebViewDragDropAction drop = zan::PlanWebViewDragDropAction(
+    zan::WebViewDragDropAction drop = zan::PlanWebViewDragDropAction(
         zone_res.zone, tab_id, active_tab_id, zone_res.target_window_id);
+    if (unopened && drop.kind != zan::WebViewDragDropActionKind::kNone) {
+      auto self = weak_factory_.GetWeakPtr();
+      const std::optional<int> opened =
+          OpenFavoriteInBackground(GetActiveBrowser(), favorite_id);
+      if (!self) {
+        return;
+      }
+      if (!opened) {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_create_failed"));
+        return;
+      }
+      drop.source_tab_id =
+          sessions::SessionTabHelper::IdForTab(model->GetWebContentsAt(*opened)).id();
+    }
     if (drop.kind == zan::WebViewDragDropActionKind::kPairLeft ||
         drop.kind == zan::WebViewDragDropActionKind::kPairRight) {
       base::DictValue p;
@@ -10693,7 +11086,7 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
               source_state.index < model->count()
           ? model->GetWebContentsAt(source_state.index)
           : nullptr;
-  if (!source) {
+  if (!source && !unopened) {
     CancelActiveTabDrag(/*immediate=*/true, /*async_hide=*/true);
     Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
     return;
@@ -10706,7 +11099,8 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
     active_drag_state_.tab_id = tab_id;
     active_drag_state_.prewarm_card = false;
     active_drag_state_.has_cached_card_meta = false;
-    active_drag_state_.source = source->GetWeakPtr();
+    active_drag_state_.source =
+        source ? source->GetWeakPtr() : base::WeakPtr<content::WebContents>();
     CaptureDragThumbnail(source);
   }
   if (phase == "prepare") {
@@ -10749,8 +11143,14 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
     }
   } else {
     active_drag_state_.prewarm_card = false;
-    const std::string title = base::UTF16ToUTF8(source->GetTitle());
-    const std::string url = source->GetVisibleURL().spec();
+    const auto told = [&](const char* key) {
+      const std::string* value = unopened->FindString(key);
+      return value ? *value : std::string();
+    };
+    const std::string title =
+        source ? base::UTF16ToUTF8(source->GetTitle()) : told("title");
+    const std::string url =
+        source ? source->GetVisibleURL().spec() : told("url");
     const bool dark = IsHostDark(host_bv);
     const bool meta_same =
         active_drag_state_.has_cached_card_meta &&
@@ -11458,50 +11858,10 @@ void ZanInvarSidebar::HandleUnsplitTab(TabStripModel* model,
   }
 
   const std::string pid = GetActiveProfileId();
-  std::set<std::string> profile_spaces;
-  const std::string effective_space = EffectiveSpaceId(&profile_spaces);
-  if (desired_space_id.has_value()) {
-    if (desired_space_id->empty()) {
-      desired_space_id = effective_space;
-    } else if (*desired_space_id != effective_space &&
-               !profile_spaces.contains(*desired_space_id)) {
-      Reply(reply_surface_id, req_id, false, base::Value("space_not_found"));
-      return;
-    }
-  }
-
-  if (desired_folder_id && !desired_folder_id->empty()) {
-    bool folder_found = false;
-    std::string folder_space_id;
-    if (cached_favorites_profile_id_ == pid) {
-      for (const base::Value& fitem : cached_folders_) {
-        if (const base::DictValue* fd = fitem.GetIfDict()) {
-          const std::string* fid = fd->FindString("id");
-          if (fid && *fid == *desired_folder_id) {
-            folder_found = true;
-            if (const std::string* fsp = fd->FindString("spaceId");
-                fsp && !fsp->empty()) {
-              folder_space_id = *fsp;
-            }
-            break;
-          }
-        }
-      }
-    }
-    if (!folder_found) {
-      Reply(reply_surface_id, req_id, false, base::Value("folder_not_found"));
-      return;
-    }
-    if (!folder_space_id.empty()) {
-      if (desired_space_id.has_value() &&
-          *desired_space_id != folder_space_id) {
-        Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
-        return;
-      }
-      if (!desired_space_id.has_value()) {
-        desired_space_id = folder_space_id;
-      }
-    }
+  if (std::string err = ResolveTabPlace(desired_folder_id, desired_space_id);
+      !err.empty()) {
+    Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
+    return;
   }
 
   std::optional<int> before_id;
@@ -12392,10 +12752,9 @@ void ZanInvarSidebar::HandleDetachTabToNewWindow(TabStripModel* model,
   std::string detached_space_id = active_space_id_;
 
   // Stash normalized cross-window placement: preserve Space (falling back to
-  // active_space_id_) and clear folder_id / essential binding so the new window
-  // never inherits a dangling folderId or stale essential binding.
+  // active_space_id_) and clear folder_id so the new window never inherits a
+  // dangling folderId; a Favorite's tab is that Favorite's there too.
   if (!pid.empty()) {
-    auto& handoff = GlobalTabPlacementHandoff();
     auto pit = tab_placements_by_profile_.find(pid);
     for (int tid : final_plan.movable_ids) {
       std::string space_id = active_space_id_;
@@ -12408,9 +12767,7 @@ void ZanInvarSidebar::HandleDetachTabToNewWindow(TabStripModel* model,
       if (tid == primary_tid && !space_id.empty()) {
         detached_space_id = space_id;
       }
-      if (!space_id.empty()) {
-        handoff.Stash(pid, tid, std::move(space_id), std::string());
-      }
+      HandOffPlacement(pid, tid, space_id);
     }
   }
 
@@ -12648,16 +13005,13 @@ void ZanInvarSidebar::HandleMoveTabToWindow(TabStripModel* model,
   }
 
   // Normalize placement into the destination window's active Space with no
-  // dangling folderId / essential binding.
+  // dangling folderId; a Favorite's tab is that Favorite's there too.
   if (!pid.empty()) {
     const std::string target_space = !target_sb_weak->active_space_id_.empty()
                                          ? target_sb_weak->active_space_id_
                                          : active_space_id_;
-    auto& handoff = GlobalTabPlacementHandoff();
     for (int tid : final_plan.movable_ids) {
-      if (!target_space.empty()) {
-        handoff.Stash(pid, tid, target_space, std::string());
-      }
+      HandOffPlacement(pid, tid, target_space);
     }
   }
 

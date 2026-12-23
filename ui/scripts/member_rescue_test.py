@@ -396,6 +396,8 @@ struct ZanInvarSidebar {
   struct TabPlacement {
     string space_id;
     string folder_id;
+    string pinned_url = {};
+    string essential_id = {};
     string pin_id = {};
   };
   void ForgetPin(const string&, const string&) {}
@@ -439,6 +441,15 @@ struct ZanInvarSidebar {
   static void StashTabPlacementsForRescue(BrowserWindowInterface* host,
                                           const std::string& profile_id,
                                           BrowserWindowInterface* member);
+
+  bool TakeHandedPlacement(const std::string& profile_id, int tab_id) {
+"""
+    + take(
+        SIDEBAR_SRC,
+        "bool ZanInvarSidebar::TakeHandedPlacement(",
+        "void ZanInvarSidebar::ApplyTransferredPlacementOrDefault(",
+    ).split("{\n", 1)[1]
+    + r"""
 
   void ApplyTransferredPlacementOrDefault(const std::string& profile_id,
                                           int tab_id) {
@@ -533,7 +544,7 @@ void ZanInvarSidebar::StashTabPlacementsForRescue(
     + take(
         SIDEBAR_SRC,
         "void ZanInvarSidebar::StashTabPlacementsForRescue(",
-        "void ZanInvarSidebar::ApplyTransferredPlacementOrDefault(",
+        "void ZanInvarSidebar::HandOffPlacement(",
     ).split("{\n", 1)[1]
     + r"""
 

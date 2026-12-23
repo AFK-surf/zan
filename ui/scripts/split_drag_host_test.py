@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Production C++20 host test of split-drag RPCs (`pairSplitTabs`, `unsplitTab`,
-and `moveTab` with `"unsplit": true`).
+and `moveTab` with `"unsplit": true`), and of Favorites carried in and out of
+their grid (`reorderFavorites`, `releaseFavorite`, `addFavorite`).
 
 Extracts and compiles the real production `ZanTabBatchStripWatch`,
 `ZanSnapshotBatchGuard`, `ReadSplitDragTabState`, `HandlePairSplitTabs`,
@@ -12,7 +13,7 @@ Evidence tier: Mock host (production sidebar methods; no Chromium).
 import sys
 
 import chromium_test_stubs as stubs
-from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced, extract_slice as take
 
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 
@@ -32,8 +33,29 @@ UNHANDLED_KEY_IMPL = take(
     "bool ZanInvarSidebar::HandleUnhandledKey(",
     "void ZanInvarSidebar::CloseTabsForDeletedSpace(",
 )
+FAVORITES_HELPERS = take(
+    SIDEBAR_CC,
+    "base::DictValue MakeCollectionUpsertPatch(",
+    "base::DictValue MakeCollectionFieldPatch(",
+) + extract_braced(SIDEBAR_CC, "content::WebContents* AddAsleepTab(")
+FAVORITES_IMPL = "\n".join(
+    extract_braced(SIDEBAR_CC, sig)
+    for sig in (
+        "std::optional<std::string> ZanInvarSidebar::FindFavoriteUrlById(",
+        "std::optional<int> ZanInvarSidebar::FindBoundTabIndexForEssential(",
+        "void ZanInvarSidebar::BindTabToEssential(",
+        "void ZanInvarSidebar::UnbindEssentialTabs(",
+    )
+) + take(
+    SIDEBAR_CC,
+    "const base::DictValue* ZanInvarSidebar::FindFavorite(",
+    "void ZanInvarSidebar::Reply(",
+)
+ADD_FAVORITE = extract_braced(SIDEBAR_CC, 'if (method == "addFavorite")')
 
 HARNESS = stubs.STD_INCLUDES + r"""
+#include <array>
+#include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_split_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_undo_policy.h"
@@ -51,11 +73,30 @@ namespace {
 
 namespace base {
 """ + stubs.BASE_VALUES + stubs.BASE_TAB_LIFETIME + r"""
+struct TimeTicks {};
+struct Time {};
+struct FilePath {};
+std::string UTF8ToUTF16(const std::string& s) { return s; }
+std::string UTF16ToUTF8(const std::string& s) { return s; }
+template <class F, class... B>
+auto BindOnce(F f, B... bound) {
+  return [f, bound...](auto&&... args) mutable {
+    if constexpr (std::is_member_function_pointer_v<F>) {
+      [&](auto weak, auto... rest) { if (weak) (weak.get()->*f)(rest...); }(bound..., std::move(args)...);
+    } else {
+      f(std::move(bound)..., std::move(args)...);
+    }
+  };
+}
 }  // namespace base
 
 struct GURL {
   std::string s;
+  GURL() = default;
+  explicit GURL(std::string_view v) : s(v) {}
   const std::string& spec() const { return s; }
+  bool is_valid() const { return !s.empty(); }
+  bool SchemeIsHTTPOrHTTPS() const { return s.starts_with("http"); }
 };
 
 namespace content {
@@ -63,7 +104,10 @@ struct WebContents {
   int id = 0;
   std::string url = "https://example.com";
   bool placeholder = false;
+  bool asleep = false;
+  std::string title = {};
   GURL GetVisibleURL() const { return GURL{url}; }
+  std::string GetTitle() const { return title; }
 };
 }  // namespace content
 
@@ -77,12 +121,18 @@ struct Profile {
   bool otr = false;
   bool writable = true;
   std::string err = "profile_store_unavailable";
+  base::FilePath GetPath() const { return {}; }
 };
 
 class TabStripModel {
  public:
 """ + stubs.TAB_STRIP_MEMBERS + r"""
+  static constexpr int kNoTab = -1;
   int next_split = 1;
+  int GetIndexOfWebContents(const content::WebContents* wc) const {
+    for (int i = 0; i < count(); ++i) if (GetWebContentsAt(i) == wc) return i;
+    return kNoTab;
+  }
   std::function<void()> on_split;
   std::function<void()> on_pin;
   std::function<void()> on_remove_split;
@@ -175,9 +225,119 @@ struct BrowserWindowInterface {
   TabStripModel* model = nullptr;
   Profile* GetProfile() const { return profile; }
   TabStripModel* GetTabStripModel() const { return model; }
+  std::shared_ptr<BrowserWindowInterface*> slot = std::make_shared<BrowserWindowInterface*>(this);
+  base::WeakPtr<BrowserWindowInterface> GetWeakPtr() { return {slot}; }
 };
 
+namespace sessions {
+struct SerializedUserAgentOverride {};
+struct SerializedNavigationEntry {
+  GURL url;
+  std::string title;
+  void set_index(int) {}
+  void set_virtual_url(GURL u) { url = std::move(u); }
+  void set_title(std::string t) { title = std::move(t); }
+  void set_transition_type(int) {}
+};
+}  // namespace sessions
+namespace ui { constexpr int PAGE_TRANSITION_AUTO_BOOKMARK = 0; }
+namespace chrome {
+// Tabs made here get ids from 100; `made` counts those that load at once.
+int next_id = 100, made = 0;
+bool refuse_restored = false;
+content::WebContents* Insert(BrowserWindowInterface* b, int index, bool pinned, std::string url, bool asleep) {
+  auto wc = std::make_unique<content::WebContents>();
+  wc->id = next_id++;
+  wc->url = std::move(url);
+  wc->asleep = asleep;
+  content::WebContents* out = wc.get();
+  b->model->tabs.insert(b->model->tabs.begin() + index, TabStripModel::Entry{std::move(wc), pinned, ""});
+  if (b->model->active >= index) ++b->model->active;
+  if (auto cb = b->model->on_change) cb();
+  return out;
+}
+content::WebContents* AddRestoredTab(BrowserWindowInterface* b,
+                                     const std::array<sessions::SerializedNavigationEntry, 1>& navs, int index, int,
+                                     std::string, std::nullopt_t, bool, bool pin, base::TimeTicks, base::Time,
+                                     std::nullptr_t, sessions::SerializedUserAgentOverride,
+                                     std::map<std::string, std::string>, bool, bool) {
+  return refuse_restored ? nullptr : Insert(b, index, pin, navs[0].url.spec(), true);
+}
+content::WebContents* AddAndReturnTabAt(BrowserWindowInterface* b, const GURL& url, int index, bool) {
+  ++made;
+  return Insert(b, index, false, url.spec(), false);
+}
+}  // namespace chrome
+
 namespace zan {
+
+constexpr char kTabPlacement[] = "zan.tabPlacement";
+struct SessionPlacement {
+  std::string space_id, folder_id;
+  std::string pinned_url = {}, essential_id = {}, pin_id = {}, reset_from_url = {};
+};
+std::string SerializePlacement(const SessionPlacement&) { return ""; }
+std::string FavoriteIdForUrl(const std::string& url) { return "fav-" + url.substr(8); }
+
+bool profile_deleted = false;
+bool IsProfileDeletionCommitted(const std::string&, const base::FilePath&) { return profile_deleted; }
+
+// The Profile's file: `favorites` as the real store's item operations leave it,
+// written in the order asked; its answers come at once, or (`hold`) on Settle.
+struct ZanSharedStore {
+  using WriteCallback = std::function<void(bool, uint64_t, std::string, base::DictValue)>;
+  base::ListValue favorites;
+  std::string refuse;
+  int writes = 0;
+  bool hold = false;
+  std::vector<std::function<void()>> answers;
+  void Settle() {
+    hold = false;
+    for (auto& answer : std::exchange(answers, {})) answer();
+  }
+  static ZanSharedStore* GetInstance() { static ZanSharedStore store; return &store; }
+  static std::string Id(const base::Value& item) { return *item.GetDict().FindString("id"); }
+  std::string Order() const {
+    std::string out;
+    for (const base::Value& item : favorites) out += (out.empty() ? "" : ",") + Id(item);
+    return out;
+  }
+  void WriteProfile(const std::string&, base::DictValue patch, uintptr_t, WriteCallback done) {
+    ++writes;
+    if (!refuse.empty()) { done(false, 1, refuse, {}); return; }
+    const base::DictValue* op = patch.FindDict("__ops")->FindDict("favorites");
+    base::DictValue applied;
+    if (const base::ListValue* gone = op->FindList("remove")) {
+      base::ListValue removed;
+      for (const base::Value& id : *gone)
+        favorites.EraseIf([&](const base::Value& f) {
+          if (Id(f) != id.GetString()) return false;
+          removed.Append(id);
+          return true;
+        });
+      if (!removed.empty()) applied.Set("__removed_favorites", removed);
+    }
+    if (const base::ListValue* more = op->FindList("upsert")) {
+      for (const base::Value& item : *more) {
+        auto at = std::find_if(favorites.begin(), favorites.end(), [&](const base::Value& f) { return Id(f) == Id(item); });
+        if (at == favorites.end()) favorites.Append(item); else *at = item;
+      }
+    }
+    if (const base::ListValue* order = op->FindList("order")) {
+      base::ListValue named;
+      std::vector<size_t> places;
+      for (const base::Value& id : *order)
+        for (const base::Value& f : favorites) if (Id(f) == id.GetString()) named.Append(f);
+      for (size_t i = 0; i < favorites.size(); ++i)
+        for (const base::Value& f : named) if (Id(f) == Id(favorites[i])) places.push_back(i);
+      Check(places.size() == named.size(), "an order names a Favorite once");
+      for (size_t i = 0; i < places.size(); ++i) favorites[places[i]] = named[i];
+    }
+    applied.Set("favorites", favorites);
+    if (hold) { answers.push_back([done, applied] { done(true, 1, "", applied); }); return; }
+    done(true, 1, "", std::move(applied));
+  }
+};
 
 bool IsEmptyPlaceholderTab(content::WebContents* wc) {
   return wc && wc->placeholder;
@@ -192,8 +352,10 @@ struct TabPlacement {
   std::string space_id;
   std::string folder_id;
   std::string essential_id;
+  std::string pinned_url = {};
 };
 
+""" + FAVORITES_HELPERS + r"""
 class ZanInvarSidebar {
  public:
   friend class ZanSnapshotBatchGuard;
@@ -203,7 +365,29 @@ class ZanInvarSidebar {
   std::string saved_window_space_;
   std::set<std::string> spaces_ = {"s1", "s2"};
   std::string cached_favorites_profile_id_ = "Default";
-  base::ListValue cached_folders_;
+  base::ListValue cached_folders_, cached_favorites_;
+  bool suppress_background_tab_toast_ = false;
+  void SaveSessionTab(content::WebContents*) {}
+  std::optional<std::string> FindFavoriteUrlById(const std::string& id) const;
+  std::optional<int> FindBoundTabIndexForEssential(TabStripModel*, const std::string&, const std::string&) const;
+  void BindTabToEssential(TabStripModel*, int, const std::string&, const std::string&, const std::string&);
+  void UnbindEssentialTabs(const std::string&, const std::string&);
+  const base::DictValue* FindFavorite(const std::string& id) const;
+  void TakeFavorites(const std::string&, base::DictValue&);
+  std::optional<int> OpenFavoriteInBackground(BrowserWindowInterface*, const std::string&);
+  void HandleReorderFavorites(const base::DictValue&, int32_t, uint64_t);
+  void HandleReleaseFavorite(const base::DictValue&, int32_t, uint64_t);
+  std::string PlaceReleasedFavorite(int32_t, uint64_t, const std::string&, const base::DictValue&,
+                                    const base::DictValue&, base::DictValue&);
+  std::string WhyFavoriteStays(const std::string&, const std::string&, const base::DictValue&) const;
+  std::string ResolveTabPlace(const std::optional<std::string>&, std::optional<std::string>&) const;
+  void AddFavorite(TabStripModel* model, const base::DictValue& params) {
+    const std::string method = "addFavorite", pid = active_profile_id_;
+    auto* store = ZanSharedStore::GetInstance();
+    const int32_t reply_surface_id = 1;
+    const uint64_t req_id = 1;
+""" + ADD_FAVORITE + r"""
+  }
   std::map<std::string, std::map<int, TabPlacement>> tab_placements_by_profile_;
   zan::TabUndoStack tab_undo_stack_;
   zan::SnapshotBatch snapshot_batch_;
@@ -299,7 +483,7 @@ class ZanInvarSidebar {
   }
 };
 
-""" + SPLIT_DRAG_IMPL + "\n" + UNHANDLED_KEY_IMPL + r"""
+""" + SPLIT_DRAG_IMPL + "\n" + UNHANDLED_KEY_IMPL + FAVORITES_IMPL + r"""
 
 }  // namespace zan
 
@@ -482,8 +666,10 @@ int main() {
     p_ess.Set("sourceId", 1);
     p_ess.Set("targetId", 2);
     w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", p_ess);
-    Check(!w.sidebar->last_ok && w.sidebar->last_val == "cannot_split",
-          "essential cannot pair into unpinned");
+    const auto& paired = w.sidebar->tab_placements_by_profile_["Default"][1];
+    Check(w.sidebar->last_ok && w.model->GetSplitForTab(0).has_value() &&
+              paired.essential_id == "ess-1" && paired.folder_id.empty(),
+          "a Favorite's tab pairs with any tab and stays the Favorite's");
 
     base::DictValue u_ess;
     u_ess.Set("id", 1);
@@ -702,6 +888,198 @@ int main() {
                 w2.model->tabs[static_cast<size_t>(at2(14))].split.empty() &&
                 at2(12) + 1 == at2(13) && at2(13) + 1 == at2(14),
             "anchor test: 13 restored between 12 and 14 instead of shifting past 14");
+    }
+  }
+
+  // Favorites carried in and out of their grid.
+  {
+    auto& store = *zan::ZanSharedStore::GetInstance();
+    const auto favorite = [](std::string id, std::string url) {
+      base::DictValue f;
+      f.Set("id", id);
+      f.Set("url", url);
+      f.Set("title", id);
+      return base::Value(f);
+    };
+    // Tabs 1 (Favorite b's), 2 pinned, 3 pinned in f1, 4 and 5 in Today.
+    const auto fresh = [&](World& w) {
+      store.favorites.clear();
+      for (const char* id : {"a", "b", "c"})
+        store.favorites.Append(favorite(id, std::string("https://") + id + ".test/"));
+      store.refuse.clear();
+      store.writes = 0;
+      store.hold = false;
+      store.answers.clear();
+      w.sidebar->cached_favorites_ = store.favorites;
+      w.AddTab(1, "https://b.test/deep", true, "s1", "", "b");
+      w.AddTab(2, "https://p.test", true);
+      w.AddTab(3, "https://q.test", true, "s1", "f1");
+      w.AddTab(4, "https://t.test");
+      w.AddTab(5, "https://u.test");
+      w.model->active = 3;
+    };
+    const auto strip = [](World& w) {
+      std::string out;
+      for (int i = 0; i < w.model->count(); ++i)
+        out += (i ? "," : "") + std::to_string(w.model->GetWebContentsAt(i)->id) + (w.model->IsTabPinned(i) ? "p" : "");
+      return out;
+    };
+    const auto release = [](World& w, const char* id, bool pinned, const char* folder, std::optional<int> before) {
+      base::DictValue p;
+      p.Set("id", id);
+      p.Set("pinned", pinned);
+      p.Set("folderId", folder);
+      p.Set("spaceId", "s1");
+      if (before) p.Set("beforeId", *before);
+      w.sidebar->pushes = 0;
+      w.sidebar->last_val.clear();
+      w.sidebar->HandleReleaseFavorite(p, 1, 1);
+    };
+    {
+      World w;
+      fresh(w);
+      base::DictValue p;
+      base::ListValue ids;
+      for (const char* id : {"c", "a", "b"}) ids.Append(id);
+      p.Set("ids", ids);
+      w.sidebar->HandleReorderFavorites(p, 1, 1);
+      Check(w.sidebar->last_ok && store.Order() == "c,a,b" && w.sidebar->pushes == 1 &&
+                zan::ZanSharedStore::Id(w.sidebar->cached_favorites_[0]) == "c" && strip(w) == "1p,2p,3p,4,5",
+            "a new order is kept, told once, and moves no tab");
+      w.sidebar->HandleReorderFavorites({}, 1, 1);
+      Check(!w.sidebar->last_ok && w.sidebar->last_val == "missing_ids", "no ids is refused");
+    }
+    {
+      World w;
+      fresh(w);
+      content::WebContents* page = w.model->GetWebContentsAt(0);
+      release(w, "b", false, "", 5);
+      Check(w.sidebar->last_ok && store.Order() == "a,c" && strip(w) == "2p,3p,4,1,5" &&
+                w.model->GetWebContentsAt(3) == page && page->url == "https://b.test/deep" &&
+                w.sidebar->tab_placements_by_profile_["Default"][1].essential_id.empty() && w.model->active == 2,
+            "an open Favorite's own page goes to Today where it was let go, the page shown kept");
+      Check(w.sidebar->pushes == 1, "leaving Favorites is told once, whole");
+    }
+    {
+      World w;
+      fresh(w);
+      const int loaded = chrome::made;
+      release(w, "a", true, "f1", std::nullopt);
+      const int id = chrome::next_id - 1;
+      Check(w.sidebar->last_ok && store.Order() == "b,c" && chrome::made == loaded &&
+                strip(w) == "1p,2p,3p," + std::to_string(id) + "p,4,5" && w.model->GetWebContentsAt(3)->asleep &&
+                w.sidebar->tab_placements_by_profile_["Default"][id].folder_id == "f1" && w.model->active == 4 &&
+                w.sidebar->pushes == 1,
+            "an unopened Favorite goes into a folder asleep, its page not loaded");
+      release(w, "c", true, "", 2);
+      Check(strip(w) == "1p," + std::to_string(id + 1) + "p,2p,3p," + std::to_string(id) + "p,4,5",
+            "and into Pinned before the row it was let go over");
+    }
+    {
+      World w;
+      fresh(w);
+      store.refuse = "write_failed";
+      release(w, "a", false, "", std::nullopt);
+      Check(!w.sidebar->last_ok && w.sidebar->last_val == "write_failed" && strip(w) == "1p,2p,3p,4,5",
+            "a refused write makes and moves nothing");
+      release(w, "gone", false, "", std::nullopt);
+      Check(!w.sidebar->last_ok && w.sidebar->last_val == "favorite_not_found" && store.writes == 1,
+            "a Favorite no longer there is refused before any write");
+    }
+    // What changes between the write that takes a Favorite out and its answer.
+    const auto stays = [&](World& w, const char* why) {
+      return !w.sidebar->last_ok && w.sidebar->last_val == why && store.Order() == "a,b,c" && strip(w) == "1p,2p,3p,4,5" &&
+             w.sidebar->tab_placements_by_profile_["Default"][1].essential_id == "b" &&
+             w.sidebar->cached_favorites_.size() == 3 && !w.sidebar->snapshot_batch_.Hold();
+    };
+    for (const char* id : {"a", "b", "c"}) {
+      const auto by_then = [&](const char* folder, auto change, const char* why, const char* what) {
+        World w;
+        fresh(w);
+        store.hold = true;
+        release(w, id, true, folder, std::nullopt);
+        Check(store.Order().size() == 3, "it left Favorites with that write");
+        change(w);
+        store.Settle();
+        Check(w.sidebar ? stays(w, why) : store.Order() == "a,b,c", what);
+      };
+      by_then("", [](World& w) { w.sidebar->active_profile_id_ = "Work"; }, "profile_window_closed",
+              "a window on another Profile by then puts it back in its slot");
+      by_then("", [](World& w) { w.sidebar->active_browser = nullptr; }, "profile_window_closed", "and one with no browser");
+      by_then("", [](World& w) { w.sidebar.reset(); }, "", "and one closed");
+      by_then("f1", [](World& w) { w.sidebar->cached_folders_.clear(); }, "folder_not_found",
+              "and one whose folder is gone, before any tab is made or let go");
+      World w;
+      fresh(w);
+      release(w, id, true, "gone", std::nullopt);
+      Check(stays(w, "folder_not_found") && store.writes == 0, "a folder gone before is refused before any write");
+    }
+    {
+      World w;
+      fresh(w);
+      store.hold = true;
+      release(w, "a", true, "", std::nullopt);
+      w.sidebar.reset();
+      zan::profile_deleted = true;
+      store.Settle();
+      Check(store.Order() == "b,c" && store.writes == 1, "a Profile being deleted is not written again");
+      zan::profile_deleted = false;
+    }
+    {
+      World w;
+      fresh(w);
+      chrome::refuse_restored = true;
+      release(w, "a", true, "", std::nullopt);
+      chrome::refuse_restored = false;
+      Check(stays(w, "tab_create_failed"), "a tab that cannot be made leaves it a Favorite");
+      w.model->GetWebContentsAt(0)->url = "chrome://newtab/";
+      release(w, "b", true, "f1", std::nullopt);
+      Check(stays(w, "invalid_url") && store.writes == 2, "so does a page no folder takes");
+      release(w, "b", true, "f2", std::nullopt);
+      Check(stays(w, "invalid_move") && store.writes == 2, "and a folder of another Space");
+    }
+    for (const char* id : {"a", "b"}) {
+      World w;
+      fresh(w);
+      store.hold = true;
+      release(w, id, true, "", std::nullopt);
+      release(w, id, true, "", std::nullopt);
+      std::vector<bool> told;
+      auto answers = std::exchange(store.answers, {});
+      for (auto& answer : answers) {
+        answer();
+        told.push_back(w.sidebar->last_ok);
+      }
+      Check(answers.size() == 2 && told[0] && !told[1] && w.sidebar->last_val == "favorite_not_found" &&
+                w.model->count() == (id[0] == 'a' ? 6 : 5) && store.Order() == (id[0] == 'a' ? "b,c" : "a,c") && store.writes == 2,
+            "let go twice at once it makes one tab, and is not brought back");
+    }
+    {
+      World w;
+      fresh(w);
+      base::DictValue p;
+      p.Set("url", "https://t.test/");
+      p.Set("title", "T");
+      p.Set("tabId", 4);
+      p.Set("beforeFavoriteId", "b");
+      w.sidebar->AddFavorite(w.model.get(), p);
+      Check(w.sidebar->last_ok && store.Order() == "a,fav-t.test/,b,c" && store.writes == 1 &&
+                w.sidebar->tab_placements_by_profile_["Default"][4].essential_id == "fav-t.test/",
+            "a tab let go in the grid is a Favorite at that slot, in one write");
+      base::DictValue last;
+      last.Set("url", "https://u.test/");
+      last.Set("tabId", 5);
+      last.Set("beforeFavoriteId", "no-longer-there");
+      w.sidebar->AddFavorite(w.model.get(), last);
+      Check(w.sidebar->last_ok && store.Order() == "a,fav-t.test/,b,c,fav-u.test/", "else after them all");
+    }
+    {
+      World w;
+      fresh(w);
+      w.sidebar->pushes = 0;
+      const auto at = w.sidebar->OpenFavoriteInBackground(&w.browser, "a");
+      Check(at && w.model->IsTabPinned(*at) && w.sidebar->pushes == 1 && w.model->GetWebContentsAt(w.model->active)->id == 4,
+            "a Favorite opened to drop on a page is told once, already the Favorite's, the page shown kept");
     }
   }
 

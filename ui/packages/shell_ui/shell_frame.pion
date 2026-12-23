@@ -639,6 +639,144 @@ struct TabDrag {
   ///| a Split View pairing of these two tabs is committing (None: none): rows of other tabs whose layout does not
   ///| move glide their live shift home
   glide_rest : signals::Ref[Option[(String, String)]]
+  ///| Whether the host moves Favorites (`favoritesDragV1`, followed): their tiles can be held, by `fav_key` ids.
+  fav_sorts : () -> Bool
+  ///| the grid as the drag has it: (the tab or Favorite it is of, "" none; whether a place is open for it there; the
+  ///| Favorite that place is before, "" the end)
+  fav_aim : signals::Signal[(String, Bool, String)]
+  ///| over the grid with no place of its own to take there (`FavDrop::Joins`): the grid is washed instead
+  fav_joins : signals::Signal[Bool]
+  ///| each Favorite's tile, by `fav_key`
+  fav_tiles : Map[String, view::View]
+  ///| the copy's tile shape where it was lifted (window terms), the shape it is lifted in, and the tab of a Favorite held
+  ghost_tile : signals::Ref[(Double, Double, Double, Double)]
+  ghost_from_tile : signals::Ref[Bool]
+  ghost_tab : signals::Ref[String]
+}
+
+///| A held Favorite's id in a drag, beside tabs' own.
+let FAV_KEY : String = "fav:"
+
+fn fav_key(id : String) -> String { FAV_KEY + id }
+
+///| The Favorite `k` is of ("" for a tab's id).
+fn fav_of_key(k : String) -> String {
+  if k.starts_with(FAV_KEY) { k.slice(FAV_KEY.length(), k.length()) } else { "" }
+}
+
+fn fav_ids(favs : Array[ShellFavoriteItem]) -> Array[String] {
+  let ids : Array[String] = []
+  for f in favs { ids.push(f.id) }
+  ids
+}
+
+///| What letting `held` go over the Favorites grid does: it takes a place of its own there, or none (its page is a
+///| Favorite already, or the host puts it last: the whole grid is lit), or the grid is full and the host says so.
+enum FavDrop {
+  Takes
+  Joins
+  Full
+}
+
+///| The most Favorites there are (the host's `kMaxEssentialsPerProfile`).
+let FAVS_MAX : Int = 12
+
+///| A tile's height, and a grid row's (its 4pt round it).
+let FAV_TILE_H : Double = 46.0
+let FAV_ROW_H : Double = 54.0
+
+fn TabDrag::fav_drop(self : TabDrag, model : ShellModel, held : String) -> FavDrop {
+  signals::untracked(fn() {
+    if !(self.fav_sorts)() { return FavDrop::Joins }
+    if fav_of_key(held) != "" { return FavDrop::Takes }
+    let favs = model.favorites()
+    let url = tab_title_url(model, held).1
+    for f in favs {
+      if f.url == url { return FavDrop::Joins }
+    }
+    if favs.length() >= FAVS_MAX { FavDrop::Full } else { FavDrop::Takes }
+  })
+}
+
+///| The tiles of Favorites `ids` in the order the drag (`TabDrag::fav_aim`) has them, "" the place open for a tab: the
+///| held one where it would land, or left out while it is held outside the grid.
+fn fav_order(ids : Array[String], aim : (String, Bool, String)) -> Array[String] {
+  let (held, inside, before) = aim
+  let own = fav_of_key(held)
+  if held == "" || (own != "" && !ids.contains(own)) || (own == "" && !inside) {
+    return ids
+  }
+  let out : Array[String] = []
+  let mut placed = !inside
+  for id in ids {
+    if id == own { continue }
+    if !placed && id == before {
+      out.push(own)
+      placed = true
+    }
+    out.push(id)
+  }
+  if !placed { out.push(own) }
+  out
+}
+
+///| How many columns `n` tiles take in `v`'s window (followed).
+fn TabDrag::fav_cols(self : TabDrag, v : view::View, n : Int) -> Int {
+  let ww = v.window_w()
+  shell_essentials_cols(n, (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - SP_12 - (self.trailing_seam)())
+}
+
+///| The Favorite the pointer at window `(wx, wy)` in grid `g` drops `held` before ("" the end).
+fn TabDrag::fav_before(self : TabDrag, model : ShellModel, g : view::View, held : String, wx : Double, wy : Double) -> String {
+  let ids = signals::untracked(fn() { fav_ids(model.favorites()) })
+  let own = fav_of_key(held)
+  let others : Array[String] = []
+  for id in ids { if id != own { others.push(id) } }
+  let (gx, gy, gw, _) = g.laid_window_now()
+  let cols = signals::untracked(fn() { self.fav_cols(g, others.length() + 1) })
+  let col = ((wx - gx) / (gw / cols.to_double())).to_int()
+  let row = ((wy - gy) / FAV_ROW_H).to_int()
+  let at = (if row < 0 { 0 } else { row }) * cols + (if col < 0 { 0 } else if col >= cols { cols - 1 } else { col })
+  if at < others.length() { others[at] } else { "" }
+}
+
+///| The grid as it rests, no place held open in it.
+fn TabDrag::fav_rest(self : TabDrag) -> Unit {
+  self.fav_aim.set(("", false, ""))
+}
+
+///| Once the host has answered a drop between the grid and the tabs, the id its copy lands as (None: not yet): the
+///| Favorite made of tab `id`, or the tab Favorite `id` became, there before `b` in `c`.
+fn TabDrag::fav_landed_as(self : TabDrag, model : ShellModel, id : String, c : String, b : String) -> Option[String] {
+  let own = fav_of_key(id)
+  let favs = model.favorites()
+  if own == "" {
+    for f in favs {
+      if f.tab_id == id { return Some(fav_key(f.id)) }
+    }
+    return None
+  }
+  for f in favs {
+    if f.id == own { return None }
+  }
+  let is_it = fn(tid : String) -> Bool {
+    if self.ghost_tab.v != "" { tid == self.ghost_tab.v } else { tab_title_url(model, tid).1 == self.ghost_url.v }
+  }
+  if c.starts_with(proto::TAB_DROP_FOLDER) {
+    for t in sidebar_folder_tabs(model, c.slice(proto::TAB_DROP_FOLDER.length(), c.length())) {
+      if is_it(t.id) { return Some(t.id) }
+    }
+    return None
+  }
+  let mut last = ""
+  for r in sidebar_drop_rows(model) {
+    let (rc, tid) = r
+    if rc == c {
+      if b != "" && tid == b { break }
+      last = tid
+    }
+  }
+  if last != "" && is_it(last) { Some(last) } else { None }
 }
 
 let sidebar_rows : ui::Context[TabDrag] = ui::Context::new(fn() { TabDrag::new(0.0) })
@@ -711,6 +849,7 @@ pub fn shell_tab_rows_snap_shifts(window_id~ : String = "") -> Unit {
       dr.shift_targets.v = Map::new()
       dr.shift_aim.v = ("", "")
       dr.glide_rest.v = None
+      dr.fav_rest()
       if had_pending_land {
         signals::start_batch()
         dr.ghost_on.set(false)
@@ -986,6 +1125,7 @@ fn TabDrag::new(
   external_enabled~ : () -> Bool = fn() { false },
   external_commits~ : () -> Bool = fn() { false },
   external_card_shown~ : () -> Bool = fn() { false },
+  fav_sorts~ : () -> Bool = fn() { false },
 ) -> TabDrag {
   TabDrag::{
     id: signals::signal(""),
@@ -1068,6 +1208,13 @@ fn TabDrag::new(
     split_dwell_due: view::ref_new(false),
     shift_returning: view::ref_new(false),
     glide_rest: view::ref_new(None),
+    fav_sorts,
+    fav_aim: signals::signal(("", false, "")),
+    fav_joins: signals::signal(false),
+    fav_tiles: Map::new(),
+    ghost_tile: view::ref_new((0.0, 0.0, 0.0, 0.0)),
+    ghost_from_tile: view::ref_new(false),
+    ghost_tab: view::ref_new(""),
   }
 }
 
@@ -1318,6 +1465,7 @@ fn TabDrag::clear_shifts(self : TabDrag, instant~ : Bool = false) -> Unit {
   self.shift_aim.v = ("", "")
   self.pending_commit.v = false
   self.glide_rest.v = None
+  self.fav_rest()
   // (rows going home: quicker than they made way; one left shifted outside the targets, a pairing's rows whose
   // targets it replaced, goes home too)
   self.shift_returning.v = true
@@ -1515,6 +1663,7 @@ fn TabDrag::rebase_shifts_for_commit(self : TabDrag, next_targets : Map[String, 
     }
     self.shift_aim.v = ("", "")
     self.pending_commit.v = false
+    self.fav_rest()
     self.pending_target.v = None
     self.commit_gen.v += 1
   }
@@ -1624,7 +1773,8 @@ fn TabDrag::sync_live_shifts(self : TabDrag, model : ShellModel, hid : String, c
   self.shift_aim.v = (c, b)
   let mut next : Map[String, Double] = Map::new()
   let between = hid != "" && (c == proto::TAB_DROP_PINNED || c == proto::TAB_DROP_TODAY)
-  if hid != "" && (c == TAB_DROP_SPLIT_LEFT || c == TAB_DROP_SPLIT_RIGHT) {
+  if hid != "" && (c == TAB_DROP_SPLIT_LEFT || c == TAB_DROP_SPLIT_RIGHT || (c == proto::TAB_DROP_FAVORITES && self.fav_aim.untracked().1)) {
+    // (a tab with its place open among the Favorites leaves the list the same way)
     // A Split View preview lays the rows out as the pairing will: the held row's own place closed (the rows after it
     // up by its height), every slot opened for a reorder closed (the rows before it home), so no room is left empty
     // and letting go moves nothing. (A tab with no place of its own in the list, a Split View half or a folder's,
@@ -1709,6 +1859,10 @@ fn TabDrag::sync_drop_keyed(self : TabDrag, model : ShellModel, hid : String, c 
   self.drop_swap_keyed.set(if swap { [b] } else { [] })
   let fid = if folder { c.slice(proto::TAB_DROP_FOLDER.length(), c.length()) } else { "" }
   self.drop_folder_keyed.set(if fid != "" { [fid] } else { [] })
+  let favs = if on && c == proto::TAB_DROP_FAVORITES { Some(self.fav_drop(model, hid)) } else { None }
+  let takes = favs is Some(FavDrop::Takes)
+  self.fav_joins.set(favs is Some(FavDrop::Joins))
+  self.fav_aim.set(if takes || fav_of_key(hid) != "" { (hid, takes, if takes { b } else { "" }) } else { ("", false, "") })
   self.sync_live_shifts(model, hid, c, b)
 }
 
@@ -2156,7 +2310,8 @@ fn tab_drag_hit(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
       let (gx, _, gw, _) = g.laid_window_now()
       let (on, _) = tab_drag_inside(g, wy, SP_4)
       if on && gw > 0.0 && wx >= gx && wx < gx + gw {
-        return (proto::TAB_DROP_FAVORITES, "", "", "")
+        let b = if dr.fav_drop(model, held) is FavDrop::Takes { dr.fav_before(model, g, held, wx, wy) } else { "" }
+        return (proto::TAB_DROP_FAVORITES, b, "", "")
       }
     }
     None => ()
@@ -2504,10 +2659,14 @@ fn tab_drag_needs_external_card(dr : TabDrag, wx : Double, wy : Double) -> Bool 
       if ptr_out {
         return true
       }
-      if tab_drop_on_tab(dr.target.untracked()) {
+      if tab_drop_on_tab(dr.target.untracked()) || dr.fav_aim.untracked().1 {
         return false
       }
       let (gx, gy, gw, gh) = dr.ghost_at.v
+      // (still turning from a tile into its row: the host's card, a row, would show beside it)
+      if signals::untracked(fn() { (dr.ghost_visual_now.v)() }).3 > gh + 0.5 {
+        return false
+      }
       let (sx, sy) = dr.start.v
       let rest_l = if gx > 0.0 { gx } else { 0.0 }
       let rest_r = if surf_w - (gx + gw) > 0.0 { surf_w - (gx + gw) } else { 0.0 }
@@ -2624,9 +2783,10 @@ fn tab_drag_move(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
       tab_drag_ext_cancel(dr, emit)
     } else if dr.ext_sent_geom.v is None {
       // Defer card prewarm until the pointer actually moves horizontally (>= 4pt) toward an edge,
-      // keeping pure vertical in-sidebar reorders free of `tabDragUpdate` IPCs.
+      // keeping pure vertical in-sidebar reorders free of `tabDragUpdate` IPCs. (A tile is a row past the sidebar's
+      // edge as soon as it leaves the grid, whichever way.)
       let (sx, _) = dr.start.v
-      if (wx - sx).abs() >= 4.0 {
+      if (wx - sx).abs() >= 4.0 || dr.ghost_from_tile.v {
         let geom = tab_drag_ext_geometry(dr, model)
         dr.ext_tab_id.v = hid
         dr.ext_sent_geom.v = Some(geom)
@@ -2638,6 +2798,11 @@ fn tab_drag_move(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
 
 ///| Whether landing `id` in `c` before `b` leaves it where it is.
 fn tab_drag_same_place(model : ShellModel, id : String, c : String, b : String) -> Bool {
+  let own = fav_of_key(id)
+  if own != "" {
+    let ids = signals::untracked(fn() { fav_ids(model.favorites()) })
+    return c == proto::TAB_DROP_FAVORITES && fav_order(ids, (id, true, b)) == ids
+  }
   if c.starts_with(proto::TAB_DROP_FOLDER) {
     return c == proto::TAB_DROP_FOLDER + sidebar_tab_folder_id(model, id)
   }
@@ -2687,6 +2852,12 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   }
   tab_drag_ext_cancel(dr, emit)
   let (c, b) = tab_drag_aim(dr, model, wx, wy)
+  // (between the grid and the tabs, both sides wait for the host as they were aimed)
+  let into_favs = c == proto::TAB_DROP_FAVORITES && dr.fav_drop(model, id) is FavDrop::Takes
+  let crosses = id != "" && c != "" && into_favs != (fav_of_key(id) != "")
+  if crosses {
+    dr.sync_drop_keyed(model, id, c, b)
+  }
   // Capture exact pre-release visual rects of both halves before clearing drag state so the newly
   // committed split row starts at the exact same window coordinates (< 1pt jump) and tightens smoothly.
   dr.split_settle.v = None
@@ -2841,7 +3012,7 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
     }
   }
   let holds_shifts = (will_move || will_pair) && !ui::reduced_motion() &&
-    (dr.shift_targets.v.length() > 0 || (will_pair && had_live_shifts))
+    (dr.shift_targets.v.length() > 0 || (will_pair && had_live_shifts) || crosses)
   // (the held tab stays held while what it was let go for is told: the rows that make way never count it, its own
   // place is never where a row eases from. When shifts are held for a commit, defer landing until the commit lands
   // or the fail-open timeout fires so an async cross-container snapshot never snaps shifted rows back mid-flight.)
@@ -2871,6 +3042,7 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   // (told at once, or awaiting the host's snapshot: kept for the commit that comes)
   if !dr.pending_commit.v {
     dr.glide_rest.v = None
+    dr.fav_rest()
   }
   if dr.shift_targets.v.length() > 0 || (holds_shifts && dr.pending_commit.v) {
     if holds_shifts && dr.pending_commit.v {
@@ -2914,6 +3086,17 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   if !lands {
     dr.held_keyed.set([])
   }
+}
+
+///| The tile a tab's copy becomes over the grid, held where the pointer holds the row (`ghost_tile`).
+fn TabDrag::fav_tile_shape(self : TabDrag, model : ShellModel) -> Unit {
+  let (gx, gy, gw, gh) = self.ghost_at.v
+  self.ghost_tile.v = self.ghost_at.v
+  guard self.favs.v is Some(g) && g.alive() && gw > 0.0 && gh > 0.0 else { return }
+  let cols = signals::untracked(fn() { self.fav_cols(g, model.favorites().length() + 1) })
+  let w = g.laid_window_now().2 / cols.to_double() - SP_8
+  let (sx, sy) = self.start.v
+  self.ghost_tile.v = (sx - (sx - gx) / gw * w, sy - (sy - gy) / gh * FAV_TILE_H, w, FAV_TILE_H)
 }
 
 ///| A press is a click only on release. Until then keep the current page as
@@ -2967,7 +3150,9 @@ fn tab_drag_gesture(
           dr.start.v = down_at.v
           tab_hover_call_off()
           signals::start_batch()
+          dr.ghost_from_tile.v = fav_of_key(id) != ""
           lifted()
+          if !dr.ghost_from_tile.v { dr.fav_tile_shape(model) }
           dr.id.set(id)
           dr.held_keyed.set(if id != "" { [id] } else { [] })
           signals::end_batch_in_turn()
@@ -5175,10 +5360,25 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     let is_half = dr.ghost_free.v
     // (a Split View half's copy keeps the half's insets, a row's the row's)
     let (pad0, gap0) = if is_half { (SP_6, SP_6) } else { (9.5, SP_10) }
-    // Where it is held: following the pointer 1:1 both horizontally and vertically (Arc parity).
-    let held_at = fn() -> (Double, Double) {
+    // Where it is held: following the pointer 1:1 both horizontally and vertically (Arc parity). With its place open
+    // among the Favorites, or on its way there, it is a tile (`tile_t`); anywhere else a row.
+    let (tx, ty, tw, th) = dr.ghost_tile.v
+    let tile_t = motion::NodeWay::new(if dr.ghost_from_tile.v { 1.0 } else { 0.0 })
+    g.reacts(fn() {
+      let lid = dr.landing.get()
+      if lid != "" { fav_of_key(lid) != "" } else { dr.fav_aim.get().1 }
+    }, fn(tile : Bool) -> Unit {
+      let to = if tile { 1.0 } else { 0.0 }
+      if signals::untracked(ui::reduced_motion) { tile_t.put(to) } else { tile_t.go(g, to, tab_split_motion_spec(MO_SPLIT_MERGE_MS)) }
+    })
+    let held_box = fn() -> (Double, Double, Double, Double) {
       let (dx, dy) = dr.moved()
-      (gx + dx, gy + dy)
+      let t = tile_t.shown(g)
+      if t <= 0.0 {
+        (gx + dx, gy + dy, gw, gh)
+      } else {
+        (gx + (tx - gx) * t + dx, gy + (ty - gy) * t + dy, gw + (tw - gw) * t, gh + (th - gh) * t)
+      }
     }
     // --- Split-merge / half-swap snap target (PR-B; independent of `held_at`) ---
     let snap_t = motion::NodeWay::new(0.0)
@@ -5259,10 +5459,10 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
       }
     }
     let ghost_visual = fn() -> (Double, Double, Double, Double) {
-      let (hx, hy) = held_at()
+      let (hx, hy, hw, hh) = held_box()
       let st = snap_t.shown(g)
       if st <= 0.0001 {
-        (hx, hy, gw, gh)
+        (hx, hy, hw, hh)
       } else {
         let ty = match pair_y() {
           Some(y) => y
@@ -5329,7 +5529,7 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
             })
           }
           // (a tab gone, or not laid out in sight a few frames on: on its place at once)
-          None if tries.v < 3 && signals::untracked(fn() { (model.tab_by_id)(id) }) is Some(_) => {
+          None if tries.v < 3 && (dr.tab_exists.v)(id) => {
             tries.v += 1
             (retry.v)()
           }
@@ -5363,17 +5563,21 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::By(fn() {
       let st = snap_t.shown(g)
-      let gp_now = gap0 + (SP_6 - gap0) * st
+      let gp_now = (gap0 + (SP_6 - gap0) * st) * (1.0 - tile_t.shown(g))
       match land_to.get() { Some((_, _, _, _, _, gp)) => mix(gp_now, gp); None => gp_now }
     }))
     .padding(view::Live::By(fn() {
       // (a half's insets are SP_6 both sides, a row's trailing one SP_8)
       let end0 = if pad0 == SP_6 { SP_6 } else { SP_8 }
       let st = snap_t.shown(g)
-      let pl_now = pad0 + (SP_6 - pad0) * st
-      let pr_now = end0 + (SP_6 - end0) * st
+      let t = tile_t.shown(g)
+      // (a tile's icon in its middle)
+      let mid = if t > 0.0 { (ghost_visual().2 - SP_16) / 2.0 } else { SP_0 }
+      let to_tile = fn(a : Double) -> Double { a + (mid - a) * t }
+      let pl_now = to_tile(pad0 + (SP_6 - pad0) * st)
+      let pr_now = to_tile(end0 + (SP_6 - end0) * st)
       match land_to.get() {
-        Some((_, _, _, _, pd, _)) => (mix(pl_now, pd), SP_0, mix(pr_now, if pd == SP_6 { SP_6 } else { SP_8 }), SP_0)
+        Some((_, _, _, _, pd, gp)) => (mix(pl_now, pd), SP_0, mix(pr_now, if pd == SP_6 || gp == SP_0 { pd } else { SP_8 }), SP_0)
         None => (pl_now, SP_0, pr_now, SP_0)
       }
     }))
@@ -5389,7 +5593,10 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
         if lt <= 0.0 { on } else { shell_mix_rgba(on, shell_over_sidebar_ground(model, shell_split_slot_hover_wash(d)), lt) }
       } else {
         let on = shell_drag_ghost_ground(model)
-        if lt <= 0.0 { on } else { shell_mix_rgba(on, shell_over_sidebar_ground(model, shell_wash_hover(d)), lt) }
+        if lt <= 0.0 { on } else {
+          let rest = if fav_of_key(land_id.v) != "" { sidebar_control_wash(d, shell_space_uses_sidebar_paper(model)) } else { shell_wash_hover(d) }
+          shell_mix_rgba(on, shell_over_sidebar_ground(model, rest), lt)
+        }
       }
       if snap_was_pair.v && st > 0.0001 {
         shell_mix_rgba(base, shell_over_sidebar_ground(model, shell_split_slot_active_wash(d)), st)
@@ -5444,7 +5651,7 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
         return 0.0
       }
       let lid = dr.landing.get()
-      if !active && lid != "" {
+      if !active && lid != "" && fav_of_key(lid) == "" {
         // Inactive ghost has no opaque card: suppress drawing during post-release landing while it is still
         // crossing other rows or a neighbor is still sliding out of the target slot (prevents text-on-text overlap).
         let (gy_now, to_y) = match to_now() {
@@ -5493,6 +5700,7 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
       .shrink(view::Live::Is(1.0))
       .clips(view::Live::Is(true))
       .lays_out_alone()
+      .alpha(view::Live::By(fn() { 1.0 - tile_t.shown(g) }))
       let words = <ui::Text
         in={fw}
         size={TX_ROW}
@@ -5520,6 +5728,11 @@ fn tab_land_place(dr : TabDrag, id : String) -> Option[(Double, Double, Double, 
       Some(vp) => tab_view_visible_in_vp(v, vp)
       None => v.alive() && v.was_placed()
     }
+  }
+  if fav_of_key(id) != "" {
+    guard dr.fav_tiles.get(id) is Some(v) && v.alive() && v.was_placed() else { return None }
+    let (x, y, w, hh) = v.laid_window_now()
+    return Some((x, y, w, hh, (w - SP_16) / 2.0, SP_0))
   }
   match dr.split_halves.get(id) {
     Some(h) if seen(h) => {
@@ -5930,6 +6143,7 @@ fn build_sidebar_contents(
   external_tab_drag~ : () -> Bool = fn() { false },
   external_tab_drag_commits~ : () -> Bool = fn() { false },
   external_card_shown~ : () -> Bool = fn() { false },
+  favorites_drag~ : () -> Bool = fn() { false },
   covered~ : () -> Bool = fn() { false },
   cover_slot~ : Option[(view::View) -> Unit] = None,
   swipe~ : Option[ShellSpaceSwipe] = None,
@@ -5944,6 +6158,7 @@ fn build_sidebar_contents(
     external_enabled=external_tab_drag,
     external_commits=external_tab_drag_commits,
     external_card_shown=external_card_shown,
+    fav_sorts=favorites_drag,
   )
   sidebar_rows.provide_is(sb, dr)
   dr.sb_box.v = Some(sb)
@@ -5974,6 +6189,7 @@ fn build_sidebar_contents(
     dr.list_vp.v = None
     dr.list_scroll.v = None
     dr.favs.v = None
+    dr.fav_tiles.clear()
     dr.divider.v = None
     dr.shifters.clear()
     dr.shift_rebasers.clear()
@@ -6118,32 +6334,91 @@ fn build_sidebar_contents(
   // (none in a private window: Arc's Incognito keeps no Favorites)
   sb.show(fn() { model.favorites().length() > 0 && !shell_private_on() }, fn(fav_grid : view::View) -> Unit {
     dr.favs.v = Some(fav_grid)
-    let drop_t = shell_fade(fav_grid, fn() { dr.id.get() != "" && dr.target.get() == proto::TAB_DROP_FAVORITES }, duration_ms=MO_KEY_MS)
-    let cols_c = signals::computed(fn(_prev) -> Int {
-      let ww = fav_grid.window_w()
-      shell_essentials_cols(model.favorites().length(), (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - SP_12 - trailing_seam())
+    let drop_t = shell_fade(fav_grid, fn() { dr.id.get() != "" && dr.fav_joins.get() }, duration_ms=MO_KEY_MS)
+    let order_c = signals::computed(fn(_prev) -> Array[String] { fav_order(fav_ids(model.favorites()), dr.fav_aim.get()) })
+    let cols_c = signals::computed(fn(_prev) -> Int { dr.fav_cols(fav_grid, order_c.get().length()) })
+    // (the tiles a drag moves glide to their new places from where they were drawn, their columns' middles apart, laid
+    // out there once; the held one goes by its copy)
+    let glides : Map[String, (Double, Double) -> Unit] = Map::new()
+    let was : signals::Ref[(Array[String], Int, Bool)] = view::ref_new(([], 1, false))
+    fav_grid.reacts(fn() { (order_c.get(), cols_c.get(), dr.fav_aim.get().0 != "") }, fn(now : (Array[String], Int, Bool)) -> Unit {
+      let (ids0, cols0, on0) = was.v
+      let (ids, cols, on) = now
+      was.v = now
+      if !(on || on0) || ids == ids0 || ui::reduced_motion() {
+        return
+      }
+      let (_, _, w, _) = fav_grid.laid_window_now()
+      let mid = fn(i : Int, n : Int) -> Double { ((i % n).to_double() + 0.5) * w / n.to_double() }
+      for i in 0..<ids.length() {
+        for j in 0..<ids0.length() {
+          if ids0[j] == ids[i] && !dr.held_keyed.peek(fav_key(ids[i])) && glides.get(ids[i]) is Some(glide) {
+            glide(mid(j, cols0) - mid(i, cols), (j / cols0 - i / cols).to_double() * FAV_ROW_H)
+          }
+        }
+      }
     })
     let _ = fav_grid
     .row(view::Live::Is(true))
     .wraps(view::Live::Is(Some(SP_0)))
     .rigid()
+    // (its one Favorite held out of it: the room to bring it back to)
+    .min_height(view::Live::By(fn() { if order_c.get().length() == 0 { Some(FAV_ROW_H) } else { None } }))
     .margin(view::Live::By(fn() {
       let inset = if windows_flyout() { 3.0 } else { SP_0 }
       (inset - SP_4, if windows_flyout() { 3.0 } else { SP_4 }, SP_0 - SP_4, SP_0)
     }))
     .radius(view::Live::Is(SP_8 + SP_4))
     .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), drop_t()) }))
-    // (the profile's favicons: read once here, the grid made anew when it changes, so no tile reads it)
-    fav_grid.pick(model.favicon_scope, at_once=true, contents=true, fn(fav_list : view::View, ns : String) -> Unit {
+    // (the tiles in the drag's order, the place open for a tab an empty one, "", and one held out of the grid last)
+    let tiles = fn() -> Array[ShellFavoriteItem] {
+      let favs = model.favorites()
+      let order = order_c.get()
+      let out : Array[ShellFavoriteItem] = []
+      for id in order {
+        if id == "" { out.push(ShellFavoriteItem::{ ..favs[0], id }) }
+        for f in favs { if f.id == id { out.push(f) } }
+      }
+      for f in favs { if !order.contains(f.id) { out.push(f) } }
+      out
+    }
+    // (the profile's favicons, and whether tiles can be held: read once here, the grid made anew when they change, so
+    // no tile reads them)
+    fav_grid.pick(fn() { (model.favicon_scope(), dr.fav_sorts()) }, at_once=true, contents=true, fn(fav_list : view::View, made : (String, Bool)) -> Unit {
+      let (ns, sorts) = made
       let fav_scope_by = fn() -> String { ns }
       let fav_model = ShellModel::{ ..model, favicon_scope: fav_scope_by }
       fav_list.each(
-      model.favorites,
+      tiles,
       fn(f : ShellFavoriteItem) -> String { f.id },
       fn(row : view::View, fav_sig : signals::Signal[ShellFavoriteItem]) -> Unit {
+        let fid = fav_sig.untracked().id
+        let key = fav_key(fid)
+        let off_x = motion::NodeWay::new(0.0)
+        let off_y = motion::NodeWay::new(0.0)
         let _ = row
         .width_share(view::Live::By(fn() { 1.0 / cols_c.get().to_double() }))
         .padding(view::Live::Is((SP_4, SP_4, SP_4, SP_4)))
+        if fid == "" {
+          let _ = row.height(view::Live::Is(Some(FAV_ROW_H)))
+          return
+        }
+        let _ = row
+        .over(view::Live::By(fn() { let (held, inside, _) = dr.fav_aim.get(); held == key && !inside }), edges=(Some(SP_0), Some(SP_0), None, None))
+        .alpha(view::Live::By(fn() { if dr.held_keyed.has(key) { 0.0 } else { 1.0 } }))
+        // (it still holds the pointer that drags it, and takes a press as its copy lands)
+        .takes_unseen(view::Live::By(fn() { dr.held_keyed.has(key) && (dr.id.get() != "" || dr.landing_armed.get()) }))
+        .offset(view::Live::By(fn() { (off_x.shown(row), off_y.shown(row)) }))
+        let glide = fn(dx : Double, dy : Double) -> Unit {
+          let (x, y) = signals::untracked(fn() { (off_x.shown(row), off_y.shown(row)) })
+          off_x.go_from(row, x + dx, 0.0, tab_drag_shift_spec())
+          off_y.go_from(row, y + dy, 0.0, tab_drag_shift_spec())
+        }
+        glides.set(fid, glide)
+        let _ = row.owns(fn() {
+          glides.remove(fid)
+          dr.fav_tiles.remove(key)
+        })
         let _ = headless::button(
           row,
           fn() { fav_sig.get().title },
@@ -6152,7 +6427,33 @@ fn build_sidebar_contents(
             let hover_t = shell_fade_asym(tile, fn() { btn.hovered() || btn.pressed() })
             // The open one is Zen's `essentials-favicon-bg` tile: the site's own color glowing 2pt round a plate.
             let act_t = shell_fade(tile, fn() { fav_sig.get().active }, duration_ms=MO_KEY_MS)
-            let _ = tile.fill().height(view::Live::Is(Some(46.0))).center()
+            let _ = tile.fill().height(view::Live::Is(Some(FAV_TILE_H))).center()
+            dr.fav_tiles.set(key, tile)
+            if sorts {
+              tab_drag_gesture(tile, dr, model, emit, fn() { key }, fn(mx : Double, my : Double) -> Unit {
+                if !ui::reduced_motion() { glide(mx, my) }
+              }, lifted=fn() {
+                shell_selection_end(hooks)
+                let f = fav_sig.untracked()
+                let (tx, ty, _, th) = tile.laid_window_now()
+                let (_, _, gw, _) = fav_grid.laid_window_now()
+                let (_, sy) = dr.start.v
+                // (a row as wide as the sidebar's once out of the grid, begun where the tile does so its icon stays by
+                // the pointer, and held as high up as the tile is)
+                dr.ghost_tile.v = tile.laid_window_now()
+                dr.ghost_at.v = (tx, sy - (sy - ty) / th * SHELL_ROW_H, gw - SP_8, SHELL_ROW_H)
+                dr.held_h.v = SHELL_ROW_SLOT_H
+                dr.ghost_title.v = f.title
+                dr.ghost_url.v = f.url
+                dr.ghost_tab.v = f.tab_id
+                dr.ghost_active.v = f.active
+                dr.ghost_discarded.v = false
+                dr.ghost_free.v = false
+                dr.ghost_seq.v += 1
+                dr.ghost_on.set(true)
+              })
+              let _ = tile.cursor(view::Live::By(fn() { if dr.held_keyed.has(key) { Some(view::Cursor::Grabbing) } else { None } }))
+            }
             shell_focus_ring(tile, fn() { btn.focus_shown() }, SP_8)
             shell_press(tile, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
             sidebar_tips.add(
@@ -6332,8 +6633,29 @@ fn build_sidebar_contents(
   sb.reacts(model.active_space_id, fn(_sid : String) -> Unit { pinned_folded.set(false) }, at_start=false)
   // (the Space's page, its name over its tabs: what two fingers across it sweep to the Space beside, reaching out to
   // the window edge and the sidebar's own edge as the list does, the page in it back in from them)
-  let pager = sb.box(fn(p : view::View) -> Unit {
+  // (it follows the Favorites grid a drag grows or shrinks by a row in the tiles' own time, cut at the bar under it)
+  let grid_h = signals::computed(fn(_prev) -> Double {
+    let favs = model.favorites()
+    if favs.length() == 0 || shell_private_on() { return SP_0 }
+    let n = fav_order(fav_ids(favs), dr.fav_aim.get()).length()
+    let cols = dr.fav_cols(sb, n)
+    SP_4 + (if n == 0 { 1 } else { (n + cols - 1) / cols }).to_double() * FAV_ROW_H
+  })
+  let lag = motion::NodeWay::new(0.0)
+  let foot = sb.box(fn(p : view::View) -> Unit { let _ = p.fill().gap(SP_0) })
+  let _ = foot.clips(view::Live::By(fn() { lag.shown(foot) > 0.0 }), down=true)
+  let grid_was = view::ref_new((SP_0, false))
+  foot.reacts(fn() { (grid_h.get(), dr.fav_aim.get().0 != "") }, fn(now : (Double, Bool)) -> Unit {
+    let (h0, on0) = grid_was.v
+    grid_was.v = now
+    if h0 != now.0 && (on0 || now.1) && !ui::reduced_motion() {
+      let at = signals::untracked(fn() { lag.shown(foot) })
+      lag.go_from(foot, at + h0 - now.0, 0.0, tab_drag_shift_spec())
+    }
+  })
+  let pager = foot.box(fn(p : view::View) -> Unit {
     let _ = p.fill().gap(SP_0).margin((SP_0 - edge, SP_0, SP_0 - SP_2, SP_0))
+    .offset(view::Live::By(fn() { (SP_0, lag.shown(p)) }))
   })
   let page = pager.box(fn(p : view::View) -> Unit {
     let _ = p.fill().gap(SP_0).padding((edge, SP_0, SP_2, SP_0))
@@ -6684,10 +7006,24 @@ fn build_sidebar_contents(
       })
     }
     dr.tab_exists.v = fn(tid : String) -> Bool {
-      signals::untracked(fn() { (model.tab_by_id)(tid) is Some(_) })
+      signals::untracked(fn() {
+        let own = fav_of_key(tid)
+        if own == "" { (model.tab_by_id)(tid) is Some(_) } else { fav_ids(model.favorites()).contains(own) }
+      })
     }
     dr.eval_pending.v = fn(d : TabDrag, id : String, c : String, b : String, is_pair : Bool) -> (Int, Map[String, Double]) {
       signals::untracked(fn() {
+        if fav_of_key(id) != "" || d.fav_aim.untracked().1 {
+          guard d.fav_landed_as(model, id, c, b) is Some(as_id) else {
+            let gone = fav_of_key(id) == "" && !(d.tab_exists.v)(id)
+            return (if gone { 2 } else { 0 }, d.shift_targets.v)
+          }
+          if d.pending_land.v != "" {
+            d.pending_land.v = as_id
+            d.held_keyed.set([as_id])
+          }
+          return (1, Map::new())
+        }
         if (model.tab_by_id)(id) is None {
           return (2, Map::new())
         }
@@ -6840,6 +7176,9 @@ fn build_sidebar_contents(
       let hid = if held != "" { held } else { dr.landing.get() }
       if hid == "" {
         return true
+      }
+      if fav_of_key(hid) != "" {
+        return fav_ids(model.favorites()).contains(fav_of_key(hid))
       }
       match (model.tab_by_id)(hid) {
         Some(t) => {
@@ -8073,6 +8412,7 @@ pub fn build_embedded_sidebar(
   external_tab_drag~ : () -> Bool = fn() { false },
   external_tab_drag_commits~ : () -> Bool = fn() { false },
   external_card_shown~ : () -> Bool = fn() { false },
+  favorites_drag~ : () -> Bool = fn() { false },
   rail~ : Option[ShellRail] = None,
   window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
   cover~ : Option[ShellCover] = None,
@@ -8381,6 +8721,7 @@ pub fn build_embedded_sidebar(
           external_tab_drag=external_tab_drag,
           external_tab_drag_commits=external_tab_drag_commits,
           external_card_shown=external_card_shown,
+          favorites_drag=favorites_drag,
           swipe=Some(swipe),
           address=Some(fn(p : view::View) -> Unit {
             p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {

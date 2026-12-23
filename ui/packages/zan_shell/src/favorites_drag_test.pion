@@ -1,0 +1,399 @@
+// Favorites dragged (a host with `favoritesDragV1`): sorted in their grid, let go among the tabs, a tab let go between
+// them, one carried out over the page; and an older host, which sees none of it.
+
+fn fd_fav(id : String, title : String, tab~ : Int = -1) -> String {
+  let t = if tab >= 0 { ",\"tabId\":\{tab}" } else { "" }
+  "{\"id\":\"\{id}\",\"title\":\"\{title}\",\"url\":\"https://\{id}.example/\"\{t}}"
+}
+
+///| The host's snapshot with these Favorites and tabs (`new_host`: it moves Favorites).
+fn fd_snap(favs : Array[String], tabs : Array[String], new_host~ : Bool = true, dark~ : Bool = false, folders~ : String = "[]") -> SidebarSnapshot {
+  let j = "{\"windowId\":\"w-fav\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"faviconScope\":\"p:FavTest\",\"darkMode\":\{dark},\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"sidebarWidth\":260,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[" +
+    favs.join(",") + "],\"folders\":" + folders + ",\"tabs\":[" + tabs.join(",") + "],\"hostCaps\":{\"webviewSplitDragV1\":true" +
+    (if new_host { ",\"favoritesDragV1\":true" } else { "" }) + "}}"
+  parse_snapshot_json(j)
+}
+
+fn fd_store(calls : Array[String], snap : SidebarSnapshot) -> SidebarStore {
+  let st = SidebarStore::new(4301, fn(m, p) {
+    if m != "setFrameColor" && m != "setAddressAnchor" { calls.push("\{m}:\{p}") }
+  }, fn(_, _, _, _) { () })
+  st.apply_snapshot(snap)
+  st
+}
+
+let FD_NAMES : Array[String] = ["Mail", "Notes", "Music", "Maps", "News", "Photos", "Board", "Wiki", "Chat", "Plan", "Code", "Docs"]
+
+fn fd_favs(n : Int, bound~ : Int = -1) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<n {
+    out.push(fd_fav("f\{i}", FD_NAMES[i], tab=if i == bound { 90 } else { -1 }))
+  }
+  out
+}
+
+fn fd_tabs() -> Array[String] {
+  [sd_tab(5, "Pinned One", pinned=true), sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")]
+}
+
+fn fd_mid(t : ui::Tester, label : String) -> (Double, Double) {
+  sd_at(t, label, 0.5, 0.5)
+}
+
+///| Takes `from` up by its middle and carries it to `(x, y)` in 8 moves, a frame each: a place opened and closed again
+///| as the pointer sweeps past it is the hand's own way, not judged.
+fn fd_carry(t : ui::Tester, from : String, x : Double, y : Double) -> Unit {
+  let (sx, sy) = fd_mid(t, from)
+  t.move_to(sx, sy)
+  t.press_at(sx, sy)
+  t.motion_unjudged(true)
+  for i in 1..=8 {
+    let f = i.to_double() / 8.0
+    t.hold_move(sx + (x - sx) * f, sy + (y - sy) * f)
+  }
+  t.motion_unjudged(false)
+}
+
+fn fd_near(a : (Double, Double), b : (Double, Double)) -> Bool {
+  (a.0 - b.0).abs() < 0.6 && (a.1 - b.1).abs() < 0.6
+}
+
+fn fd_only(calls : Array[String], method : String) -> Array[String] {
+  let out : Array[String] = []
+  for c in calls { if c.starts_with(method + ":") { out.push(c) } }
+  out
+}
+
+test "Favorites drag: a tile is sorted live, laid out once a place, let go where it is drawn and told to the host once" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = fd_store(calls, fd_snap(fd_favs(8), fd_tabs()))
+    let t = sd_tree(st)
+    let mail = fd_mid(t, "Mail")
+    let notes = fd_mid(t, "Notes")
+    let music = fd_mid(t, "Music")
+    let board = fd_mid(t, "Board")
+    debug_assert(board.1 > mail.1 + 40.0, "8 tiles wrap: \{mail.1} vs \{board.1}")
+    let alpha = dw_y(t, "Alpha")
+    // (taken to the third place: the two between move back one)
+    fd_carry(t, "Mail", music.0 + 3.0, music.1 + 2.0)
+    t.run_for(200.0)
+    debug_assert(fd_near(fd_mid(t, "Notes"), mail) && fd_near(fd_mid(t, "Music"), notes), "Notes and Music close up to where Mail and Notes were")
+    guard ui::view_tree() is Some(tree) else { panic("no tree") }
+    let laid = tree.work().laid
+    for i in 0..<6 {
+      t.hold_move(music.0 - 4.0 + i.to_double(), music.1 + 2.0)
+      t.run_for(8.0)
+    }
+    debug_assert(tree.work().laid == laid, "moves within one place lay out nothing: \{tree.work().laid - laid}")
+    // (across the wrap: the row above gives its last tile a place below)
+    t.hold_move(board.0, board.1)
+    t.run_for(200.0)
+    debug_assert(fd_near(fd_mid(t, "Board"), (board.0, board.1)) == false, "Board makes way")
+    t.hold_move(music.0, music.1)
+    t.run_for(200.0)
+    let drawn = [fd_mid(t, "Notes"), fd_mid(t, "Music"), fd_mid(t, "Maps"), fd_mid(t, "Wiki")]
+    t.release(music.0, music.1)
+    debug_assert(fd_only(calls, "reorderFavorites") == ["reorderFavorites:{\"ids\":[\"f1\",\"f2\",\"f0\",\"f3\",\"f4\",\"f5\",\"f6\",\"f7\"]}"], calls.join(","))
+    for i in 0..<20 {
+      t.run_for(1000.0 / 60.0)
+      let now = [fd_mid(t, "Notes"), fd_mid(t, "Music"), fd_mid(t, "Maps"), fd_mid(t, "Wiki")]
+      for k in 0..<4 { debug_assert(fd_near(now[k], drawn[k]), "frame \{i}: letting go moves no other tile (\{k})") }
+    }
+    debug_assert(fd_near(fd_mid(t, "Mail"), music), "Mail is where it was let go")
+    debug_assert((dw_y(t, "Alpha") - alpha).abs() < 0.5, "the tabs never moved")
+    // (the host's own snapshot, in that order, changes nothing; its no puts the last one back)
+    st.track_invoke(31L, "reorderFavorites")
+    debug_assert(!shell_ui::shell_tab_landing() && !shell_ui::shell_tab_drag_active(), "nothing left held")
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Favorites drag: let go where it was, called off by Escape, or over nothing, the grid is as it was and the host hears nothing" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = fd_store(calls, fd_snap(fd_favs(5), fd_tabs()))
+    let t = sd_tree(st)
+    let at = fn() -> Array[(Double, Double)] { [fd_mid(t, "Mail"), fd_mid(t, "Notes"), fd_mid(t, "Music"), fd_mid(t, "News"), fd_mid(t, "Alpha")] }
+    let rest = at()
+    let same = fn(why : String) -> Unit {
+      t.run_for(500.0)
+      let now = at()
+      for i in 0..<rest.length() { debug_assert(fd_near(now[i], rest[i]), "\{why}: \{i} back at rest") }
+      debug_assert(fd_only(calls, "reorderFavorites").length() == 0 && fd_only(calls, "releaseFavorite").length() == 0, why + ": " + calls.join(","))
+      debug_assert(!shell_ui::shell_tab_drag_active() && !shell_ui::shell_tab_landing(), why + ": nothing left held")
+    }
+    let (mx, my) = rest[0]
+    fd_carry(t, "Mail", mx + 9.0, my + 5.0)
+    t.release(mx + 9.0, my + 5.0)
+    same("let go on its own place")
+    fd_carry(t, "Mail", rest[2].0, rest[2].1)
+    t.run_for(60.0)
+    t.key(ui::key_escape)
+    t.release(rest[2].0, rest[2].1)
+    same("Escape half way")
+    let (ax, ay) = rest[4]
+    fd_carry(t, "Notes", ax, ay)
+    t.run_for(200.0)
+    t.key(ui::key_escape)
+    t.release(ax, ay)
+    same("Escape among the tabs")
+    // (a press that never moved still opens it)
+    t.move_to(mx, my)
+    t.press_at(mx, my)
+    t.release(mx, my)
+    t.run_for(100.0)
+    debug_assert(fd_only(calls, "selectFavorite").length() == 1, "a click still opens: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Favorites drag: let go among the tabs it leaves the grid for that place, the slot kept till the host tells its tab" {
+  with_zan_test_globals(fn() {
+    let folders = "[{\"id\":\"fld\",\"name\":\"Research\",\"spaceId\":\"sp-work\",\"collapsed\":false}]"
+    let tabs = [sd_tab(5, "Pinned One", pinned=true), sd_tab(6, "Inside", pinned=true, folder="fld"), sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")]
+    // (over, how far down it, what the host is asked, the tab it answers with and where that is told)
+    let cases : Array[(String, Double, String, Int)] = [
+      ("Beta", 0.1, "\"pinned\":false,\"folderId\":\"\",\"spaceId\":\"sp-work\",\"beforeId\":2", 3),
+      ("Pinned One", 0.1, "\"pinned\":true,\"folderId\":\"\",\"spaceId\":\"sp-work\",\"beforeId\":5", 0),
+      ("Inside", 0.5, "\"pinned\":true,\"folderId\":\"fld\",\"spaceId\":\"sp-work\"", 2),
+    ]
+    for bound in [false, true] {
+      for c in cases {
+        let (over, fy, want, at) = c
+        let calls : Array[String] = []
+        let live = if bound { [sd_tab(90, "Notes")] } else { [] }
+        let favs = fd_favs(5, bound=if bound { 1 } else { -1 })
+        let base = fd_snap(favs, tabs, folders~)
+        let st = fd_store(calls, base)
+        let t = sd_tree(st)
+        let maps = fd_mid(t, "Maps")
+        let (_, oy) = sd_at(t, over, 0.5, fy)
+        let (mx, _) = fd_mid(t, "Notes")
+        fd_carry(t, "Notes", mx, oy)
+        t.run_for(250.0)
+        // (the grid closed up by a row's worth of tiles or a place: the rows are hit where they are drawn now)
+        let (_, oy) = sd_at(t, over, 0.5, fy)
+        t.hold_move(mx, oy)
+        t.run_for(250.0)
+        debug_assert(!fd_near(fd_mid(t, "Maps"), maps), over + ": the grid closed up")
+        let tag = "\{over} bound=\{bound}"
+        let drawn = [fd_mid(t, "Alpha"), fd_mid(t, "Gamma"), fd_mid(t, "Maps")]
+        let (_, ry) = (0.0, oy)
+        t.release(mx, ry)
+        let asked = fd_only(calls, "releaseFavorite")
+        debug_assert(asked == ["releaseFavorite:{\"id\":\"f1\",\{want}}"], tag + ": " + calls.join(","))
+        t.run_for(60.0)
+        let now = [fd_mid(t, "Alpha"), fd_mid(t, "Gamma"), fd_mid(t, "Maps")]
+        for i in 0..<3 { debug_assert(fd_near(now[i], drawn[i]), tag + ": all kept as aimed till the host answers: \{i}") }
+        // (the host: the Favorite gone, its tab there)
+        let folder = if over == "Inside" { "fld" } else { "" }
+        let made = "{\"id\":90,\"title\":\"Notes\",\"url\":\"https://f1.example/\",\"spaceId\":\"sp-work\",\"pinned\":\{at < 3},\"folderId\":\"\{folder}\"}"
+        let after : Array[String] = []
+        for i in 0..<tabs.length() {
+          if i == at { after.push(made) }
+          after.push(tabs[i])
+        }
+        let left : Array[String] = []
+        for i in 0..<favs.length() { if i != 1 { left.push(favs[i]) } }
+        // (told in two steps too: the Favorite gone first)
+        st.apply_snapshot(fd_snap(left, tabs, folders~))
+        t.run_for(16.0)
+        st.apply_snapshot(fd_snap(left, after, folders~))
+        for i in 0..<24 {
+          t.run_for(1000.0 / 60.0)
+          let now = [fd_mid(t, "Alpha"), fd_mid(t, "Gamma"), fd_mid(t, "Maps")]
+          for k in 0..<3 {
+            if over != "Inside" || k == 2 { debug_assert(fd_near(now[k], drawn[k]), tag + ": commit frame \{i} moves nothing: \{k} \{now[k].1} vs \{drawn[k].1}") }
+          }
+        }
+        debug_assert(t.all(view::Role::Button, label="Notes").length() == 1, tag + ": one Notes, a tab's row")
+        debug_assert(!shell_ui::shell_tab_landing() && !shell_ui::shell_tab_drag_active(), tag + ": nothing left held")
+        debug_assert(t.fanout_faults().length() == 0, tag + ": fanout <= 64")
+        let _ = live
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Favorites drag: a host that never answers a release puts the Favorite and the rows back" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = fd_store(calls, fd_snap(fd_favs(5), fd_tabs()))
+    let t = sd_tree(st)
+    let rest = [fd_mid(t, "Notes"), fd_mid(t, "Maps"), fd_mid(t, "Beta"), fd_mid(t, "Gamma")]
+    let (bx, by) = sd_at(t, "Beta", 0.5, 0.1)
+    fd_carry(t, "Notes", bx, by)
+    t.run_for(200.0)
+    t.release(bx, by)
+    t.run_for(900.0)
+    let now = [fd_mid(t, "Notes"), fd_mid(t, "Maps"), fd_mid(t, "Beta"), fd_mid(t, "Gamma")]
+    for i in 0..<4 { debug_assert(fd_near(now[i], rest[i]), "\{i} is back: \{now[i].1} vs \{rest[i].1}") }
+    debug_assert(!shell_ui::shell_tab_landing(), "nothing left landing")
+    t.dispose()
+  })
+}
+
+test "Favorites drag: a tab let go between two Favorites goes there; a page already one, or a full grid, opens no place" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = fd_store(calls, fd_snap(fd_favs(5), fd_tabs()))
+    let t = sd_tree(st)
+    let gamma = fd_mid(t, "Gamma")
+    let alpha = fd_mid(t, "Alpha")
+    let (nx, ny) = fd_mid(t, "Notes")
+    fd_carry(t, "Alpha", nx, ny)
+    t.run_for(250.0)
+    let drawn = [fd_mid(t, "Mail"), fd_mid(t, "Notes"), fd_mid(t, "Maps"), fd_mid(t, "Beta")]
+    debug_assert(drawn[1].0 > nx + 20.0 || drawn[1].1 > ny + 20.0, "Notes makes way")
+    debug_assert(fd_mid(t, "Gamma").1 - fd_mid(t, "Beta").1 < 41.0 && fd_mid(t, "Beta").1 < alpha.1 + 54.0 + 0.6, "the rows under Alpha close up")
+    t.release(nx, ny)
+    debug_assert(fd_only(calls, "addFavorite") == ["addFavorite:{\"url\":\"https://t1.example\",\"title\":\"Alpha\",\"tabId\":1,\"beforeFavoriteId\":\"f1\"}"], calls.join(","))
+    t.run_for(50.0)
+    let favs = fd_favs(5)
+    favs.insert(1, "{\"id\":\"fn\",\"title\":\"Alpha\",\"url\":\"https://t1.example\",\"tabId\":1,\"active\":true}")
+    st.apply_snapshot(fd_snap(favs, [sd_tab(5, "Pinned One", pinned=true), sd_tab(2, "Beta"), sd_tab(3, "Gamma")]))
+    for i in 0..<20 {
+      t.run_for(1000.0 / 60.0)
+      let now = [fd_mid(t, "Mail"), fd_mid(t, "Notes"), fd_mid(t, "Maps"), fd_mid(t, "Beta")]
+      for k in 0..<4 { debug_assert(fd_near(now[k], drawn[k]), "commit frame \{i} moves nothing: \{k}") }
+    }
+    debug_assert(t.all(view::Role::Button, label="Alpha").length() == 1, "one Alpha, a tile")
+    debug_assert(!shell_ui::shell_tab_landing(), "landed")
+    let _ = gamma
+    t.dispose()
+    // Full, or a Favorite already.
+    for full in [true, false] {
+      calls.clear()
+      let tabs = [sd_tab(1, "Alpha"), "{\"id\":2,\"title\":\"Beta\",\"url\":\"https://f0.example/\",\"spaceId\":\"sp-work\"}"]
+      let st = fd_store(calls, fd_snap(fd_favs(if full { 12 } else { 5 }), tabs))
+      // (`corners`: the wash over the whole grid is the one it always had)
+      let t = sd_tree(st, corners=false)
+      let (nx, ny) = fd_mid(t, "Notes")
+      let rest = fd_mid(t, "Maps")
+      let from = if full { "Alpha" } else { "Beta" }
+      fd_carry(t, from, nx, ny)
+      t.run_for(200.0)
+      debug_assert(fd_near(fd_mid(t, "Maps"), rest) && fd_near(fd_mid(t, "Notes"), (nx, ny)), "no tile makes way (full=\{full})")
+      t.release(nx, ny)
+      let asked = fd_only(calls, "addFavorite")
+      debug_assert(asked.length() == 1 && !asked[0].contains("beforeFavoriteId"), "the host still answers for it: " + calls.join(","))
+      t.run_for(500.0)
+      debug_assert(!shell_ui::shell_tab_landing() && !shell_ui::shell_tab_drag_active(), "nothing left held")
+      t.dispose()
+    }
+  })
+}
+
+test "Favorites drag: carried out over the page it is told as its tab, or by its own id with none open, and comes back to its place" {
+  with_zan_test_globals(fn() {
+    for bound in [true, false] {
+      let calls : Array[String] = []
+      let st = fd_store(calls, fd_snap(fd_favs(5, bound=if bound { 1 } else { -1 }), fd_tabs()))
+      let t = sd_tree(st)
+      let rest = [fd_mid(t, "Notes"), fd_mid(t, "Maps"), fd_mid(t, "Alpha")]
+      let id = if bound { "\"tabId\":90" } else { "\"favoriteId\":\"f1\"" }
+      fd_carry(t, "Notes", 330.0, 300.0)
+      t.run_for(40.0)
+      let told = fd_only(calls, "tabDragUpdate")
+      debug_assert(told.length() > 0, "told")
+      let mut sized = false
+      for c in told {
+        if c.contains("\"cancel\"") { continue }
+        debug_assert(c.contains(id), "goes by \{id}: " + c)
+        if c.contains("\"rowW\":") && c.contains("\"rowH\":36") { sized = true }
+      }
+      debug_assert(sized, "the card out there is a row's: " + told.join(","))
+      calls.clear()
+      t.release(330.0, 300.0)
+      debug_assert(fd_only(calls, "tabDragUpdate") == ["tabDragUpdate:{\"phase\":\"drop\",\{id}}"], "let go: " + calls.join(","))
+      debug_assert(fd_only(calls, "releaseFavorite").length() == 0 && fd_only(calls, "reorderFavorites").length() == 0, "it stays a Favorite")
+      t.run_for(500.0)
+      let now = [fd_mid(t, "Notes"), fd_mid(t, "Maps"), fd_mid(t, "Alpha")]
+      for i in 0..<3 { debug_assert(fd_near(now[i], rest[i]), "\{i} is back at rest") }
+      debug_assert(!shell_ui::shell_tab_landing() && !shell_ui::shell_tab_drag_active(), "nothing left held")
+      t.dispose()
+    }
+  })
+}
+
+test "Favorites drag: the only Favorite held out keeps its room, and a Favorite gone while held ends the drag" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = fd_store(calls, fd_snap(fd_favs(1), fd_tabs()))
+    let t = sd_tree(st)
+    let (mx, my) = fd_mid(t, "Mail")
+    let alpha = fd_mid(t, "Alpha")
+    fd_carry(t, "Mail", alpha.0, alpha.1)
+    t.run_for(200.0)
+    debug_assert(fd_mid(t, "Pinned One").1 > 0.0 && (fd_mid(t, "Pinned One").1 - (alpha.1 - 80.0)).abs() < 80.0, "the tabs stay under its room")
+    t.hold_move(mx, my)
+    t.run_for(200.0)
+    t.release(mx, my)
+    t.run_for(400.0)
+    debug_assert(fd_near(fd_mid(t, "Mail"), (mx, my)) && fd_only(calls, "reorderFavorites").length() == 0, "back in its room: " + calls.join(","))
+    fd_carry(t, "Mail", alpha.0, alpha.1)
+    st.apply_snapshot(fd_snap([], fd_tabs()))
+    t.run_for(300.0)
+    debug_assert(!shell_ui::shell_tab_drag_active() && !shell_ui::shell_tab_landing(), "the drag ended with it")
+    t.release(alpha.0, alpha.1)
+    t.run_for(300.0)
+    debug_assert(fd_only(calls, "releaseFavorite").length() == 0, "nothing to release: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Favorites drag: an older host sees tiles that never lift and the add it always took" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = fd_store(calls, fd_snap(fd_favs(5), fd_tabs(), new_host=false))
+    let t = sd_tree(st, corners=false)
+    let maps = fd_mid(t, "Maps")
+    fd_carry(t, "Mail", maps.0, maps.1)
+    t.run_for(200.0)
+    debug_assert(!shell_ui::shell_tab_drag_active() && fd_near(fd_mid(t, "Maps"), maps), "no tile lifts")
+    t.release(maps.0, maps.1)
+    t.run_for(200.0)
+    debug_assert(calls.length() == 0, "nothing told: " + calls.join(","))
+    fd_carry(t, "Gamma", maps.0, maps.1)
+    t.run_for(200.0)
+    debug_assert(fd_near(fd_mid(t, "Maps"), maps), "no place opens")
+    t.release(maps.0, maps.1)
+    debug_assert(fd_only(calls, "addFavorite") == ["addFavorite:{\"url\":\"https://t3.example\",\"title\":\"Gamma\",\"tabId\":3}"], "the add it always took: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Favorites drag: held and let go, contrast, shadows, words and fanout pass in light and dark" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let calls : Array[String] = []
+      let st = fd_store(calls, fd_snap(fd_favs(12), fd_tabs(), dark~))
+      let t = sd_tree(st)
+      let maps = fd_mid(t, "Maps")
+      let beta = sd_at(t, "Beta", 0.5, 0.1)
+      for hold in [("in the grid", maps), ("among the tabs", beta)] {
+        let (what, at) = hold
+        let (x, y) = at
+        fd_carry(t, "Mail", x, y)
+        let tag = "\{what}, dark=\{dark}"
+        for i in 0..<14 {
+          t.run_for(1000.0 / 60.0)
+          let wof = t.words_over_faults()
+          debug_assert(wof.length() == 0, "\{tag} frame \{i}: words_over == 0: " + wof.join("; "))
+        }
+        lg::assert_apple_ui(t, label="favorites " + tag)
+        t.assert_shadow_clip(sigma=2.5, label=tag)
+        debug_assert(t.contrast_faults().length() == 0, tag + ": " + t.contrast_faults().join("; "))
+        t.key(ui::key_escape)
+        t.release(x, y)
+        t.run_for(400.0)
+      }
+      debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+      t.dispose()
+    }
+  })
+}

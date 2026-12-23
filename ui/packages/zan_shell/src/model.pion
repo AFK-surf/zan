@@ -263,6 +263,8 @@ pub struct SidebarSnapshot {
   pub tab_batch_v2 : Bool
   ///| The host supports dragging a sidebar tab out over the WebView / other windows (`tabDragUpdate`: webviewSplitDragV1).
   pub webview_split_drag_capable : Bool
+  ///| Favorites are dragged: reordered, let go among the tabs, a tab let go between them (`favoritesDragV1`).
+  pub favorites_drag_capable : Bool
   ///| The host changes a Space's name and icon (`updateSpace`, hostCaps.updateSpaceV1): what their editor waits for.
   pub update_space_capable : Bool
   ///| The host keeps this window's pins with the Profile, and changes one's page or name (top-level `pinEditCapable`).
@@ -383,7 +385,7 @@ pub struct SidebarSnapshot {
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, update_space_capable:false, pin_edit_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, update_space_capable:false, pin_edit_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
     app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
     host_ui_action_seq: 0, host_ui_action: "",
@@ -1273,6 +1275,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut tab_batch_capable = false
   let mut tab_batch_v2 = false
   let mut webview_split_drag_capable = false
+  let mut favorites_drag_capable = false
   let mut update_space_capable = false
   let mut pin_edit_capable = false
   let mut sidebar_push_capable = false
@@ -1433,7 +1436,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "pinEditCapable") { pin_edit_capable = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarPushDocked") { sidebar_push_docked = sj_read_int(j, 0) }
     else if sj_key_eq(j, "hostCaps") {
-      let (p, b, b2, wsd, us, si2, pw, dismiss, push, reorder, am2, bf1, wo1) = sj_host_caps(j)
+      let (p, b, b2, wsd, us, si2, pw, dismiss, push, reorder, am2, bf1, wo1, fd1) = sj_host_caps(j)
+      favorites_drag_capable = fd1
       app_menu_v2 = am2
       boost_floating_v1 = bf1
       welcome_overlay_v1 = wo1
@@ -1510,7 +1514,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
     sidebar_transient_dismiss_capable, sidebar_dismiss_seq,
-    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, update_space_capable, pin_edit_capable,
+    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, favorites_drag_capable, update_space_capable, pin_edit_capable,
     sidebar_push_capable, sidebar_push_docked: if sidebar_push_capable && sidebar_push_docked > 0 { sidebar_push_docked } else { 0 },
     reorder_spaces_capable,
     popup_surface, popup_closed,
@@ -1840,14 +1844,31 @@ pub fn json_obj_str2(k1 : String, v1 : String, k2 : String, v2 : String) -> Stri
   jw_end(sb)
 }
 
-/// Encodes `{"url": "<url>", "title": "<title>", "tabId": <id>}` for `addFavorite` (`tabId` left out when <= 0).
-pub fn json_obj_add_favorite(url : String, title : String, tab_id : Int) -> String {
+/// Encodes `{"url", "title", "tabId", "beforeFavoriteId"}` for `addFavorite` (`tabId` left out when <= 0,
+/// `beforeFavoriteId` when "": the end).
+pub fn json_obj_add_favorite(url : String, title : String, tab_id : Int, before~ : String = "") -> String {
   let sb = StringBuilder()
   jw_field(sb, "url", url)
   jw_field(sb, "title", title)
   if tab_id > 0 {
     jw_field(sb, "tabId", tab_id)
   }
+  if before != "" {
+    jw_field(sb, "beforeFavoriteId", before)
+  }
+  jw_end(sb)
+}
+
+/// Encodes `{"id", "pinned", "folderId", "spaceId", "beforeId", "afterId"}` for `releaseFavorite` (`beforeId` and
+/// `afterId` left out when < 0: the end; `zan_strip_end`'s row).
+pub fn json_obj_release_favorite(id : String, pinned : Bool, folder_id : String, space_id : String, before_id : Int, after_id : Int) -> String {
+  let sb = StringBuilder()
+  jw_field(sb, "id", id)
+  jw_field(sb, "pinned", pinned)
+  jw_field(sb, "folderId", folder_id)
+  jw_field(sb, "spaceId", space_id)
+  if before_id >= 0 { jw_field(sb, "beforeId", before_id) }
+  if after_id >= 0 { jw_field(sb, "afterId", after_id) }
   jw_end(sb)
 }
 
@@ -2019,6 +2040,22 @@ pub fn json_obj_tab_drag_geometry(phase : String, tab_id : Int, geom : shell_ui:
     row_discarded: geom.discarded,
     row_bg: shell_ui::drag_card_format_hex_rgba(geom.row_bg),
   })
+}
+
+/// As the two above, for a Favorite with no tab open yet: its `favoriteId` in place of a `tabId`.
+pub fn json_obj_tab_drag_favorite(phase : String, favorite_id : String, geom : shell_ui::TabDragExtGeometry) -> String {
+  let sb = StringBuilder()
+  jw_field(sb, "phase", phase)
+  jw_field(sb, "favoriteId", favorite_id)
+  if (phase == "prepare" || phase == "move") && geom.row_w > 0.0 && geom.row_h > 0.0 {
+    jw_field(sb, "rowW", geom.row_w)
+    jw_field(sb, "rowH", geom.row_h)
+    jw_field(sb, "grabX", geom.grab_x)
+    jw_field(sb, "grabY", geom.grab_y)
+    jw_field(sb, "rowActive", geom.active)
+    jw_field(sb, "rowBg", shell_ui::drag_card_format_hex_rgba(geom.row_bg))
+  }
+  jw_end(sb)
 }
 
 /// Encodes `unsplitTab`: the tab leaves its Split View for before `before_id` or `to_index` (each left out when < 0),
@@ -2775,6 +2812,14 @@ pub fn SidebarStore::space_signal(self : SidebarStore, sid : String) -> signals:
       sig
     }
   }
+}
+
+///| Favorite `fid` as the last snapshot has it.
+pub fn SidebarStore::favorite_by_id(self : SidebarStore, fid : String) -> Option[FavoriteItem] {
+  for f in self.snapshot.untracked().favorites {
+    if f.id == fid { return Some(f) }
+  }
+  None
 }
 
 pub fn SidebarStore::favorite_signal(self : SidebarStore, fid : String) -> signals::Signal[FavoriteItem] {
@@ -3614,7 +3659,8 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
   if had && !same_space && shell_ui::shell_tab_rows_has_pending_shifts(window_id=wid) {
     shell_ui::shell_tab_rows_snap_shifts(window_id=wid)
   }
-  if !self.split_ahead_on.v && had && same_space && snapshot_tabs_layout_changed(prev.tabs, snap.tabs) && shell_ui::shell_tab_rows_has_pending_shifts(window_id=wid) {
+  if !self.split_ahead_on.v && had && same_space &&
+    (snapshot_tabs_layout_changed(prev.tabs, snap.tabs) || prev.favorites != snap.favorites) && shell_ui::shell_tab_rows_has_pending_shifts(window_id=wid) {
     shell_ui::shell_tab_rows_settle(apply, window_id=wid)
   } else if snapshot_tabs_come_or_go(had, prev, snap) {
     shell_ui::shell_tab_list_transition(apply)
@@ -3628,13 +3674,18 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
 ///| (`shell_tab_rows_settle`). The host's own snapshot, or its yes to the call made with `call_ahead`, then stands; its
 ///| no puts its last snapshot back (`handle_invoke_reply`).
 pub fn SidebarStore::draw_ahead(self : SidebarStore, tabs : Array[TabItem]) -> Unit {
+  self.draw_snapshot_ahead(SidebarSnapshot::{ ..self.snapshot.untracked(), tabs })
+}
+
+///| As `draw_ahead`, for the whole of the sidebar as `next` has it (its Favorites in another order).
+pub fn SidebarStore::draw_snapshot_ahead(self : SidebarStore, next : SidebarSnapshot) -> Unit {
   // (neither carries the popup's close receipt: put back or drawn ahead, no popup closes again)
   let now = SidebarSnapshot::{ ..self.snapshot.untracked(), popup_closed: None }
   if self.split_ahead_of.v is None {
     self.split_ahead_of.v = Some(now)
   }
   self.split_ahead_on.v = true
-  shell_ui::shell_tab_rows_settle(fn() { self.apply_snapshot(SidebarSnapshot::{ ..now, tabs }) })
+  shell_ui::shell_tab_rows_settle(fn() { self.apply_snapshot(SidebarSnapshot::{ ..next, popup_closed: None }) })
   self.split_ahead_on.v = false
 }
 

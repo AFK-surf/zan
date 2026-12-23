@@ -146,18 +146,23 @@ TabPlacementHandoff::~TabPlacementHandoff() = default;
 void TabPlacementHandoff::Stash(const std::string& profile_id,
                                 int tab_id,
                                 std::string space_id,
-                                std::string folder_id) {
+                                std::string folder_id,
+                                std::string essential_id,
+                                std::string pinned_url) {
   if (profile_id.empty() || tab_id <= 0) {
     return;
   }
   entries_[{profile_id, tab_id}] =
-      Entry{std::move(space_id), std::move(folder_id)};
+      Entry{std::move(space_id), std::move(folder_id),
+            std::move(essential_id), std::move(pinned_url)};
 }
 
 bool TabPlacementHandoff::Take(const std::string& profile_id,
                                int tab_id,
                                std::string* space_id_out,
-                               std::string* folder_id_out) {
+                               std::string* folder_id_out,
+                               std::string* essential_id_out,
+                               std::string* pinned_url_out) {
   if (profile_id.empty() || tab_id <= 0) {
     return false;
   }
@@ -170,6 +175,12 @@ bool TabPlacementHandoff::Take(const std::string& profile_id,
   }
   if (folder_id_out) {
     *folder_id_out = std::move(it->second.folder_id);
+  }
+  if (essential_id_out) {
+    *essential_id_out = std::move(it->second.essential_id);
+  }
+  if (pinned_url_out) {
+    *pinned_url_out = std::move(it->second.pinned_url);
   }
   entries_.erase(it);
   return true;

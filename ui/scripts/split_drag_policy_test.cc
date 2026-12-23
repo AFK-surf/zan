@@ -197,15 +197,16 @@ void TestPairPolicy() {
     ess.is_essential = true;
     const auto ess_to_unpinned =
         PlanSplitDragPair(ess, unpinned, SplitDragSide::kRight);
-    Check(ess_to_unpinned.action == SplitDragPairAction::kReject &&
-              ess_to_unpinned.error == "cannot_split",
-          "essential tab cannot pair into unpinned target");
+    Check(ess_to_unpinned.action == SplitDragPairAction::kPair &&
+              !ess_to_unpinned.align_placement,
+          "a Favorite's tab pairs with an unpinned one");
 
     const auto ess_to_folder =
         PlanSplitDragPair(ess, pinned, SplitDragSide::kRight);
-    Check(ess_to_folder.action == SplitDragPairAction::kReject &&
-              ess_to_folder.error == "cannot_split",
-          "essential tab cannot pair into folder target");
+    Check(ess_to_folder.action == SplitDragPairAction::kPair &&
+              !ess_to_folder.align_placement &&
+              ess_to_folder.target_folder_id.empty(),
+          "a Favorite's tab pairs with one in a folder, and stays out of it");
 
     const auto pinned_plain = MakeTab(40, 1, true, "", "", "s1");
     const auto ess_to_pinned =

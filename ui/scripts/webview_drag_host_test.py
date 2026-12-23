@@ -505,6 +505,7 @@ class ZanInvarSidebar {{
   struct ActiveWebViewDragState {{
     bool active = false;
     int tab_id = -1;
+    std::string favorite_id;
     zan::WebViewDragZone last_zone = zan::WebViewDragZone::kSidebar;
     std::string target_window_id;
     std::string target_window_title;
@@ -549,6 +550,17 @@ class ZanInvarSidebar {{
   std::string window_id() const {{ return "w2"; }}
   static ZanInvarSidebar* FindSidebarForBrowser(BrowserWindowInterface*) {{ return dest; }}
   std::map<int, zan::SplitDragTabState> mock_split_states;
+  // One Favorite with no tab here, "f1": opening it adds `opened_favorite`.
+  base::DictValue favorite;
+  content::WebContents* opened_favorite = nullptr;
+  int favorite_opens = 0;
+  const base::DictValue* FindFavorite(const std::string& id) const {{ return id == "f1" ? &favorite : nullptr; }}
+  std::optional<int> OpenFavoriteInBackground(BrowserWindowInterface* b, const std::string& id) {{
+    if (id != "f1" || !opened_favorite) return std::nullopt;
+    ++favorite_opens;
+    b->model->tabs.push_back(opened_favorite);
+    return b->model->count() - 1;
+  }}
 
   int pair_calls = 0;
   std::string last_pair_side;
@@ -605,7 +617,9 @@ class ZanInvarSidebar {{
   void CollectOtherWindowsForDrag(const gfx::Point&, WebViewDragZoneInput&);
   zan::SplitDragTabState ReadSplitDragTabState(TabStripModel*, const std::string&, int id) const {{
     auto it = mock_split_states.find(id);
-    return it == mock_split_states.end() ? zan::SplitDragTabState{{}} : it->second;
+    zan::SplitDragTabState none;
+    none.id = id;
+    return it == mock_split_states.end() ? none : it->second;
   }}
   void HandlePairSplitTabs(TabStripModel*, const base::DictValue& params, int32_t s, uint64_t r) {{
     ++pair_calls;
@@ -938,6 +952,57 @@ int main() {{
   runner->RunAll();
   Check(zan::ZanDragCardWidget::ends == ends_before + 1,
         "redundant sidebar move does not re-end hidden card");
+
+  // 9. A Favorite with no tab here: its card from its own record; a tab is made of it only where it drops on a page.
+  {{
+    sb.favorite.Set("title", "Notes");
+    sb.favorite.Set("url", "https://notes.example/");
+    base::DictValue fav_move;
+    fav_move.Set("phase", "move");
+    fav_move.Set("favoriteId", "f1");
+    display::Screen::Get()->cursor = {{420, 300}};
+    sb.HandleTabDragUpdate(&model, fav_move, 1, 300);
+    runner->RunAll();
+    Check(sb.last_reply_ok && *zan::ZanDragCardWidget::last_card.FindString("title") == "Notes" &&
+              *zan::ZanDragCardWidget::last_card.FindString("url") == "https://notes.example/" &&
+              *zan::ZanDragCardWidget::last_card.FindString("zone") == "webview_left",
+          "an unopened Favorite follows as a card of its own");
+    sb.HandleTabDragUpdate(&model, cancel_p, 1, 301);
+    runner->RunAll();
+    Check(sb.favorite_opens == 0 && model.count() == 2 && sb.active_drag_state_.favorite_id.empty(),
+          "called off, it opened nothing");
+    base::DictValue fav_drop;
+    fav_drop.Set("phase", "drop");
+    fav_drop.Set("favoriteId", "f1");
+    sb.HandleTabDragUpdate(&model, fav_drop, 1, 302);
+    runner->RunAll();
+    Check(!sb.last_reply_ok && model.count() == 2, "a page that cannot open is refused");
+    content::WebContents opened{{77, "Notes", GURL{{"https://notes.example/"}}, false}};
+    sb.opened_favorite = &opened;
+    const int pairs = sb.pair_calls;
+    sb.HandleTabDragUpdate(&model, fav_drop, 1, 303);
+    runner->RunAll();
+    Check(sb.favorite_opens == 1 && sb.pair_calls == pairs + 1 && sb.last_pair_src == 77 &&
+              sb.last_pair_tgt == 1 && sb.last_pair_side == "left",
+          "let go at the page's edge it opens beside it");
+    model.tabs.pop_back();
+    display::Screen::Get()->cursor = {{1500, 300}};
+    const int detached = sb.detach_calls;
+    sb.HandleTabDragUpdate(&model, fav_drop, 1, 304);
+    runner->RunAll();
+    Check(sb.favorite_opens == 2 && sb.detach_calls == detached + 1, "let go outside it opens in a window of its own");
+    model.tabs.pop_back();
+    display::Screen::Get()->cursor = {{200, 300}};
+    sb.HandleTabDragUpdate(&model, fav_drop, 1, 305);
+    runner->RunAll();
+    Check(sb.favorite_opens == 2 && *sb.last_reply_val.GetIfDict()->FindString("action") == "none",
+          "let go over the sidebar the page side opens nothing");
+    base::DictValue gone;
+    gone.Set("phase", "move");
+    gone.Set("favoriteId", "f9");
+    sb.HandleTabDragUpdate(&model, gone, 1, 306);
+    Check(!sb.last_reply_ok, "a Favorite no longer there is refused");
+  }}
 
   // Surface callback and encoding may finish in either drag generation.
   auto start = [&] {{
