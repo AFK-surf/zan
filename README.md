@@ -53,7 +53,7 @@ The parts you touch all day are not a web page running inside the browser. There
 
 Underneath is Chromium's own browser, `//chrome` at the version pinned in [`engine/VERSION`](engine/VERSION), not an Electron or CEF shell around a web view. Pages, Chrome Web Store extensions, Passkeys, Autofill and the multi-process sandbox behave the way they do in Chrome.
 
-The two meet at a small, versioned C ABI ([`zan_invar_abi.h`](engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h)), so the interface and the updater ship in small, fast releases without a Chromium rebuild. Updates arrive as `.zdelta` patches, and Zan checks each one against an Ed25519 signature before applying it. [docs/architecture.md](docs/architecture.md) walks through the whole pipeline.
+The two meet at a small, versioned C ABI ([`zan_invar_abi.h`](engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h)), so the interface and the updater ship in small, fast releases without a Chromium rebuild. Updates arrive as `.zdelta` patches or full archives. Zan verifies the Ed25519 signature on the update manifest and checks each download against its size and SHA-256 digest. [docs/architecture.md](docs/architecture.md) walks through the whole pipeline.
 
 ## Repository
 
@@ -68,21 +68,21 @@ The two meet at a small, versioned C ABI ([`zan_invar_abi.h`](engine/overlay/chr
 
 ## Build from source
 
-You need **Clang with C++20**, **Node.js 24 LTS** and the pinned **Pion** toolchain (`ui/deps.env`).
+You need **Clang with C++20**, **Node.js 24 LTS** and the **Pion** toolchain pinned in [`ui/deps.env`](ui/deps.env). Set `PIONC` to the compiler executable.
 
 ```bash
 git clone https://github.com/AFK-surf/zan.git
 cd zan
 
-# Fetch the pinned Invar dependency and the icon pack (Central Icons by Iconists, licensed to AFK and never
+# Fetch Invar, the Pion standard library and the icon pack (Central Icons by Iconists, licensed to AFK and never
 # committed; ZAN_ICONS=invar draws Invar's own MIT icons instead, with no network)
 bash ui/scripts/fetch-deps.sh
 
-# Run the native UI unit tests and build the shared library
+# Run the native UI tests. On macOS this also builds the UI and GPU libraries.
 bash ui/scripts/verify-native-ui.sh
 
 # Run the updater tests
-"$PIONC" test --locked updater/pion
+PION_SRC="$PWD/ui/deps/pion" "$PIONC" test --locked updater/pion
 ```
 
 `bash ui/scripts/check-pr-budget.sh` runs on every pull request. Read [AGENTS.md](AGENTS.md) and [docs/decisions.md](docs/decisions.md) before sending one.

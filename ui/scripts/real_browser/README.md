@@ -1,34 +1,22 @@
 # Real Chromium UI gate
 
-Each platform uploads one production candidate for the current workflow
-attempt. Two independent desktops download it by artifact ID and verify the ZIP
-against the upload's SHA-256 and the Actions record before extraction. In CI each
-desktop pairs that UI library with the engine pinned in `engine-manifest.json`.
-For a release, each desktop unpacks the same macOS app or silently installs the
-same Windows Setup. Windows uninstalls it after the checks.
+For a standard run, one desktop job per platform verifies the candidate by
+artifact ID and SHA-256 for the current workflow attempt. CI pairs the UI with
+the pinned engine. Release runs unpack the macOS app or install the Windows
+Setup, then uninstall on Windows after the layout checks.
 
-Desktop A runs `--suite profiles` (profiles, tabs and navigation) within 180 seconds
-of job start, including preparation. CI then runs the multi-selection probe.
-In both CI and release, desktop A next runs `--suite sidebar` within 120 seconds
-using the same candidate and Python environment. A failure stops the remaining
-cases. Release skips the multi-selection probe.
+Each desktop runs these steps in order, with a 480-second limit including setup
+and cleanup (see [timing checks](../../../.github/scripts/browser_desktops.py)).
 
-Desktop B has up to 180 seconds to prepare
-and 120 seconds to run `--suite layout` (restart, fullscreen and per-profile layout
-in a shared window). In CI only, after layout passes, B downloads and verifies
-the separate trace library for this attempt. It runs a fresh process with the
-same pinned engine, explicit `--suite profiles` and `--ui` pointing to that library.
-Trace has at most 120 seconds within the same platform limit. Each desktop uses
-isolated user data. The platform limit
-is 300 seconds from the first job start to the last desktop's completion,
-including staggered starts, preparation and cleanup. Queue time before the first
-start is reported separately. The 60-second warnings do not change these limits.
+1. Prepare the browser and run `--suite profiles`. Each step has up to 180 seconds.
+   The combined limit is 180 seconds, or 240 for Windows release runs.
+2. Run the multi-selection probe in CI.
+3. Run `--suite sidebar`, then `--suite layout`, each within 120 seconds.
+4. In CI, verify the separate trace artifact and run `--suite profiles` with
+   that library in a fresh process. The trace suite has 120 seconds.
 
-Publishing checks the exact artifacts tested on both desktops. Reuse requires
-a successful release workflow's latest attempt, the original signing and source
-checks, and successful profiles, sidebar, layout and wall-clock checks on each platform. Older runs
-without this evidence, skipped steps and artifacts from another attempt are
-ineligible.
+Publishing reuses the exact signed artifacts from a successful release attempt
+with passing suite and wall-clock checks on both platforms.
 
 Without `--suite`, `profiles.py` runs profiles then sidebar and stops on
 the first failure. Use `--suite profiles` for recovery, search, windows,
@@ -112,7 +100,7 @@ These checks measure mounted scenarios. They do not enumerate source sites, ever
 
 The drag receipt moves inactive Row 2 before Row 1, requires exactly `moveTab` and checks that Row 1 stays visible. The two navigation receipts cover Address Bar opening the command overlay and Reload sending a command. Both paths require a unique button inside the foreground window's Sidebar group. After focus moves to the native address field, the test types the loopback URL once and requires the exact value in the same focused window before Return. The original tab must show the server's title, then a fresh response at the same URL after Reload. Each action accepts only titles issued for requests received after its dispatch boundary, immediately before Return or the Reload click. Earlier responses arriving late do not count. Production checks run after search and window checks. Tracing reuses the single Profile launch.
 
-On CI desktop B, the same trace launch filters Settings by Chromium after sidebar navigation and before Profile creation. It presses each Browsing Data & Privacy row and Close Settings once. Each row must dismiss Settings and load its own Chromium document in the original window. The test closes only that new tab and checks the original tab, URL and title. Close Settings must leave the page set unchanged. The mounted Tester checks the four command arguments in memory. Action traces still contain only the surface, phase and method.
+In CI, the same trace launch filters Settings by Chromium after sidebar navigation and before Profile creation. It presses each Browsing Data & Privacy row and Close Settings once. Each row must dismiss Settings and load its own Chromium document in the original window. The test closes only that new tab and checks the original tab, URL and title. Close Settings must leave the page set unchanged. The mounted Tester checks the four command arguments in memory. Action traces still contain only the surface, phase and method.
 
 In the first Settings panel, native pointer clicks select Shortcuts, About and General. The visible content cards must change in the original foreground window while the filter keeps focus. The test then presses Tab to move focus off the filter, clicks the unfocused filter, types Chromium, checks the exact value and filtered result, then clicks Clear and requires the empty focused field, no Clear button and restored Appearance card. The page set and native trace must stay unchanged. These five local actions produce no receipts.
 

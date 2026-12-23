@@ -7,7 +7,7 @@
 #      to `zan_shell_data_source.cc` (pure deletions are allowed for Stage 3C cleanup).
 #   3. Checks pure C++20 offline modules compile cleanly under `-Wunsafe-buffer-usage -Werror`
 #      when clang++ is available.
-#   4. Enforces the AGENTS.md §4 1,200-line non-test cap (patch-manifest.mjs budget, run from the base ref's copy).
+#   4. Enforces the 1,200-line non-test cap (patch-manifest.mjs budget, run from the base ref's copy).
 #      Lines of declared `.patch` files count as the diff they render on pinned Chromium; a change of carrier
 #      (apply.kind) must render byte-identical on the same pin and target set, whatever its size.
 #   5. When ZAN_ENGINE_FREEZE is non-empty (on non-push events with a base ref), blocks any change to
@@ -77,7 +77,7 @@ if [ "$BASE_OK" -eq 1 ]; then
 
   # 2c. Engine freeze gate during release cut windows: when ZAN_ENGINE_FREEZE is non-empty (repo var),
   #     block any PR or merge-group batch touching ENGINE_INPUTS (from engine/scripts/engine-build-id.mjs)
-  #     on non-push events. The release manager clears ZAN_ENGINE_FREEZE before merging the release PR.
+  #     on non-push events. After the release PR merges, prepare --dispatch-dry-run clears its matching freeze.
   FREEZE_REASON="$(printf '%s' "${ZAN_ENGINE_FREEZE:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
   if [ -n "$FREEZE_REASON" ] && [ "${EVENT_NAME:-}" != "push" ]; then
     FREEZE_PATHS_FILE="$STAGE_DIR/freeze-paths.z"
@@ -103,7 +103,7 @@ if [ "$BASE_OK" -eq 1 ]; then
     if [ "${#FREEZE_HITS[@]}" -gt 0 ]; then
       echo "ERROR: ZAN_ENGINE_FREEZE is active (${FREEZE_REASON}) — refusing ENGINE_INPUTS changes:" >&2
       printf '  %s\n' "${FREEZE_HITS[@]}" >&2
-      echo "Hint: Wait until the release freeze is lifted (clear repo variable ZAN_ENGINE_FREEZE before merging the release PR)." >&2
+      echo "Hint: Retry after the release freeze lifts. See docs/release-policy.md for the host cut procedure." >&2
       exit 1
     fi
   fi

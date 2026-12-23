@@ -269,43 +269,6 @@ fn ov_is_boost(store : SidebarStore) -> Bool {
   store.overlay_open.get() && store.overlay_intent.get() == "boost"
 }
 
-fn ov_word_prefix_ci(haystack : String, needle_lower : String) -> Bool {
-  if needle_lower == "" {
-    return false
-  }
-  let hl = ov_ascii_lower(haystack)
-  if hl.starts_with(needle_lower) {
-    return true
-  }
-  let hb = hl.to_bytes()
-  let nb = needle_lower.to_bytes()
-  let hlen = hb.length()
-  let nlen = nb.length()
-  if nlen > hlen {
-    return false
-  }
-  let mut i = 1
-  while i + nlen <= hlen {
-    let prev = hb[i - 1].to_int() & 0xFF
-    if prev == 0x20 || prev == 0x2F || prev == 0x5F || prev == 0x2D {
-      let mut ok = true
-      let mut j = 0
-      while j < nlen {
-        if hb[i + j] != nb[j] {
-          ok = false
-          break
-        }
-        j = j + 1
-      }
-      if ok {
-        return true
-      }
-    }
-    i = i + 1
-  }
-  false
-}
-
 let ov_builtin_actions_mac_base : signals::Ref[Array[(String, String, String)]] = signals::ref_new([])
 let ov_builtin_actions_other_base : signals::Ref[Array[(String, String, String)]] = signals::ref_new([])
 let ov_builtin_actions_mac_ready : signals::Ref[Array[(String, String, String)]] = signals::ref_new([])

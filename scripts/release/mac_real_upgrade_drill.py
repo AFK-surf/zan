@@ -24,7 +24,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from adr010_real_upgrade_drill import (  # noqa: E402
     ALLOWED_FEED_BASE_URLS, DEFAULT_ZAN_PREFS, CdpClient, LocalDrillServer, MinimalWebSocket,
-    _download_file, _extract_cookie, canonical_json_sha256, latest_feed_url,
+    _download_file, _extract_cookie, latest_feed_url,
     parse_signed_manifest, read_disk_persistence, seed_profile_files,
     validate_feed_base_url, validate_version,
 )
@@ -258,13 +258,6 @@ def _pid_matches_crashpad_identity(pid: int, root_path: Path, saved_lstart: str)
         _ps_pid_field(pid, "lstart=") == saved_lstart
         and _is_crashpad_under_root(_ps_pid_field(pid, "comm="), str(root_path))
     )
-
-
-def read_preferences_zan_sha256(profile: Path) -> tuple[dict[str, Any], str]:
-    pp = profile / "Default" / "Preferences"
-    prefs = json.loads(pp.read_text(encoding="utf-8")) if pp.is_file() else {}
-    zan = prefs.get("zan") if isinstance(prefs.get("zan"), dict) else {}
-    return zan, canonical_json_sha256(zan)
 
 
 def _classify_enc_format(prefix: Any) -> str:

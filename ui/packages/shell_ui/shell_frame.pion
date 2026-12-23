@@ -3349,38 +3349,6 @@ pub fn shell_menu_button(
   }) |> ignore
 }
 
-///| Renders a single sidebar tab row (keyed `Signal[ShellTabItem]`).
-///| The selected tab is a raised white wash with one soft lift; others are bare until hovered. The row's press
-///| reaches from the window edge (`dr.edge` left of the drawn wash, Fitts) to its trailing edge, and its lit area
-///| is its press area. The primary mouse button selects on its way down and the row answers the press with a
-///| wash while held; it drags (see `TabDrag`). The hover close button is overlaid on the trailing edge (`.over`),
-///| so the row and its press area never move; while hovered the title's box ends at the button's leading edge and
-///| fades out over its last SP_16 (`View::fades`), so no ink of the title is ever under the X. `indent` sets a
-///| folder's children in under its name.
-fn build_tab_row(
-  parent : view::View,
-  item_sig : signals::Signal[ShellTabItem],
-  model : ShellModel,
-  emit : (ShellIntent) -> Unit,
-  hooks : Option[ShellHostHooks],
-  dr : TabDrag,
-  indent~ : Double = SP_0,
-  list_scroll~ : Option[(view::Scroll, signals::Ref[Option[view::View]], signals::Ref[Bool])] = None,
-  active_keyed~ : Option[signals::Keyed[String]] = None,
-) -> Unit {
-  build_tab_row_by(
-    parent,
-    fn() { item_sig.get() },
-    model,
-    emit,
-    hooks,
-    dr,
-    indent=indent,
-    list_scroll=list_scroll,
-    active_keyed=active_keyed,
-  )
-}
-
 ///| How long a tab gone quiet keeps its speaker: a call's pause between speakers, a breath, the gap to the next track
 ///| (Chromium calls a tab silent within a few hundred milliseconds of its sound stopping).
 pub let SHELL_AUDIO_GRACE_MS : Double = 5000.0
@@ -3465,6 +3433,14 @@ fn tab_close_cross(face : view::View, item : () -> ShellTabItem, active : () -> 
 let SHELL_PIN_HOME_W : Double = 36.0
 let SHELL_PIN_HOME_RISE : Double = 7.0
 
+///| Renders a single sidebar tab row.
+///| The selected tab is a raised white wash with one soft lift; others are bare until hovered. The row's press
+///| reaches from the window edge (`dr.edge` left of the drawn wash, Fitts) to its trailing edge, and its lit area
+///| is its press area. The primary mouse button selects on its way down and the row answers the press with a
+///| wash while held; it drags (see `TabDrag`). The hover close button is overlaid on the trailing edge (`.over`),
+///| so the row and its press area never move; while hovered the title's box ends at the button's leading edge and
+///| fades out over its last SP_16 (`View::fades`), so no ink of the title is ever under the X. `indent` sets a
+///| folder's children in under its name.
 fn build_tab_row_by(
   parent : view::View,
   item_by : () -> ShellTabItem,

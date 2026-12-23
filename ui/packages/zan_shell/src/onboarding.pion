@@ -141,7 +141,6 @@ let ob_hero_top : Double = 216.0
 let ob_w : Double = 380.0
 let ob_h : Double = 640.0
 let ob_banner : Double = 128.0
-let ob_room : Double = 48.0
 
 ///| The cat's coat, as a shade of it is seen through the Dock (0xRRGGBB).
 let ob_coat : Int = 0x2A1A20
