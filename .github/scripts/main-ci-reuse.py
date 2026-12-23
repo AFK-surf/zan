@@ -20,10 +20,10 @@ GROUP_WRITERS = {
            "Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"},
     "patch_cold": {"Patch Manifest Cold Check"},
 }
-INPUTS = ("ui/deps.env", "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock",
-          "engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json")
+INPUTS = ("ui/deps.env", "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock")
 GROUP_PUSH_INPUTS = {
     "ui": ("ui/packages/shell_ui/pion.lock", "ui/packages/zan_shell/pion.lock"),
+    "patch_cold": ("engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json"),
 }
 
 # Push reuse checks shared pins. Scheduled refreshes also compare each group's own
