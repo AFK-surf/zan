@@ -874,6 +874,7 @@ class DesktopTest(unittest.TestCase):
                 self.assertIn(f"::group::prefetch {name} (exit 0, start=+", text)
                 self.assertIn(f"{name}=", text)
             self.assertIn("[timing] prefetch total=", text)
+            self.assertIn("records_ms=", text)
             self.assertIn("[timing] download zan-browser-darwin-arm64-attempt-2 total=1ms", text)
             self.assertIn("[timing] download zan-trace-darwin-arm64-attempt-2 total=1ms", text)
             self.assertEqual(record_calls, [("runs/42/artifacts", "artifacts")])
@@ -1024,6 +1025,85 @@ class DesktopTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(calls.read_text().strip(),
                              ".github/scripts/browser_desktops.py trace win32-x64 32 " + "a" * 64)
+
+        # Exercise desktop raw shallow checkout script across PR/MQ/push/dispatch, env-only auth, and SHA checks.
+        co_step = desktop.split("- name: Checkout repository\n", 1)[1].split("\n      - uses:", 1)[0]
+        co_script = co_step.split("run: |\n", 1)[1]
+        co_lines = [line[10:] if line.startswith("          ") else "" for line in co_script.splitlines()]
+        co_body = "\n".join(co_lines) + "\n"
+        want_sha = "a" * 40
+        wrong_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp, "ws")
+            ws.mkdir()
+            git_log = Path(tmp, "git.log")
+            fake_bin = Path(tmp, "bin")
+            fake_bin.mkdir()
+            (fake_bin / "git").write_text(
+                "#!/usr/bin/env bash\n"
+                "echo \"ARGS=$* CFG_COUNT=${GIT_CONFIG_COUNT:-} CFG_KEY=${GIT_CONFIG_KEY_0:-} "
+                "CFG_VAL_SET=${GIT_CONFIG_VALUE_0:+1} PROMPT=${GIT_TERMINAL_PROMPT:-}\" >> \"$FAKE_GIT_LOG\"\n"
+                "if [[ \"$*\" == *\"remote\" && \"$*\" != *\"add\"* && \"$*\" != *\"set-url\"* ]]; then exit 0; fi\n"
+                "if [[ \"$*\" == *\"fetch \"* ]]; then\n"
+                "  if [[ \"$*\" == *\"${FAKE_FAIL_SUBSTR:-__never__}\"* ]]; then exit 12; fi\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [[ \"$*\" == *\"rev-parse FETCH_HEAD\"* ]]; then echo \"${FAKE_FETCH_HEAD}\"; exit 0; fi\n"
+                "if [[ \"$*\" == *\"rev-parse HEAD\"* ]]; then echo \"${FAKE_HEAD}\"; exit 0; fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (fake_bin / "git").chmod(0o755)
+            base_co_env = {
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "GITHUB_WORKSPACE": str(ws),
+                "GITHUB_REPOSITORY": "AFK-surf/zan",
+                "GITHUB_SHA": want_sha,
+                "GH_TOKEN": "secret-tok",
+                "FAKE_GIT_LOG": str(git_log),
+                "FAKE_FETCH_HEAD": want_sha,
+                "FAKE_HEAD": want_sha,
+            }
+            for event, ref, expect_first in (
+                ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1", "+refs/heads/gh-readonly-queue/main/pr-1:refs/remotes/origin/ci-head"),
+                ("pull_request", "refs/pull/1/merge", "+refs/pull/1/merge:refs/remotes/origin/ci-head"),
+                ("push", "refs/heads/main", want_sha),
+                ("workflow_dispatch", "refs/heads/main", want_sha),
+            ):
+                git_log.write_text("")
+                res = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", co_body],
+                    env={**base_co_env, "ZAN_CO_EVENT": event, "GITHUB_REF": ref},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"{event}: {res.stderr}\n{res.stdout}")
+                self.assertIn("[timing] checkout ", res.stdout)
+                self.assertNotIn("secret-tok", git_log.read_text())
+                fetch_lines = [ln for ln in git_log.read_text().splitlines() if "fetch " in ln]
+                self.assertEqual(len(fetch_lines), 1, f"{event}: {fetch_lines}")
+                self.assertIn(f"origin {expect_first}", fetch_lines[0])
+                self.assertIn("CFG_COUNT=1 CFG_KEY=http.https://github.com/.extraheader CFG_VAL_SET=1 PROMPT=0", fetch_lines[0])
+                non_fetch = [ln for ln in git_log.read_text().splitlines() if "fetch " not in ln]
+                self.assertTrue(all("CFG_COUNT= " in ln for ln in non_fetch), non_fetch)
+
+            # Wrong HEAD fails closed.
+            res = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", co_body],
+                env={**base_co_env, "ZAN_CO_EVENT": "push", "GITHUB_REF": "refs/heads/main", "FAKE_HEAD": wrong_sha},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Checkout HEAD", res.stderr)
+
+            # Invalid GITHUB_SHA fails closed before invoking git.
+            git_log.write_text("")
+            res = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", co_body],
+                env={**base_co_env, "GITHUB_SHA": "not-a-sha", "ZAN_CO_EVENT": "push", "GITHUB_REF": "refs/heads/main"},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(git_log.read_text(), "")
 
     def test_verify_library_dir_checks_exact_set_and_marker(self):
         mac = gates.mac_candidate

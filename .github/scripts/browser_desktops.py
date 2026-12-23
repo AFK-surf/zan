@@ -234,16 +234,22 @@ def prefetch(platform, art_id, digest, trace_id="", trace_digest=""):
             f"{trace_id} sha256:{trace_digest}\n", encoding="utf-8",
         )
 
+    records_ms = 0.0
+
     def run_artifacts_task():
+        nonlocal records_ms
         start_ms = (time.monotonic() - t0) * 1000
+        t_records = time.monotonic()
         try:
             artifacts = records(f"runs/{run}/artifacts", "artifacts")
+            records_ms = (time.monotonic() - t_records) * 1000
             row = artifact(artifacts, run, attempt, platform, False, (art_id, "sha256:" + digest))
             trace_row = (
                 artifact(artifacts, run, attempt, platform, False, (trace_id, "sha256:" + trace_digest), trace=True)
                 if trace_id else None
             )
         except Exception as exc:
+            records_ms = (time.monotonic() - t_records) * 1000
             log_path = log_dir / "artifact.log"
             log_path.write_text(f"{exc}\n", encoding="utf-8")
             end_ms = (time.monotonic() - t0) * 1000
@@ -268,7 +274,7 @@ def prefetch(platform, art_id, digest, trace_id="", trace_digest=""):
     total_ms = (time.monotonic() - t0) * 1000
     status = 0
     save_pip_wheels = False
-    summary = [f"total={total_ms:.0f}ms"]
+    summary = [f"total={total_ms:.0f}ms", f"records_ms={records_ms:.0f}ms"]
     for name, rc, start_ms, end_ms, log_path, save_wheels in results:
         dur_ms = end_ms - start_ms
         summary.append(f"{name}={dur_ms:.0f}ms")

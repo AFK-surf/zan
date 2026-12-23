@@ -135,7 +135,7 @@ test("sync-engine.mjs upgrades cached base engine incrementally via .zdelta and 
     fs.writeFileSync(manifestPath, JSON.stringify(manifestObj, null, 2));
 
     // 1. Incremental delta hit: downloads ONLY .zdelta, never hits full host.tar.gz
-    await execFileAsync(process.execPath, [
+    const deltaRes = await execFileAsync(process.execPath, [
       syncScript,
       "--manifest",
       manifestPath,
@@ -144,6 +144,10 @@ test("sync-engine.mjs upgrades cached base engine incrementally via .zdelta and 
       "--platform",
       platform,
     ]);
+    assert.match(
+      deltaRes.stdout,
+      /\[timing\] sync-engine platform=darwin-arm64 mode=delta download_ms=\d+ unpack_ms=\d+ swap_ms=\d+ icacls_ms=\d+ total_ms=\d+/,
+    );
     assert.deepEqual(serverHits, ["/0.3.1-test/deltas/v0-to-v1.zdelta"]);
     const syncedBin = fs.readFileSync(
       path.join(engineDir, "0.3.1-test", platform, "Chromium.app", "Contents", "MacOS", "Chromium"),
@@ -157,7 +161,7 @@ test("sync-engine.mjs upgrades cached base engine incrementally via .zdelta and 
     serverHits.length = 0;
     manifestObj.artifacts[platform].deltas[0].sha256 = "0".repeat(64);
     fs.writeFileSync(manifestPath, JSON.stringify(manifestObj, null, 2));
-    await execFileAsync(process.execPath, [
+    const fullRes = await execFileAsync(process.execPath, [
       syncScript,
       "--manifest",
       manifestPath,
@@ -166,6 +170,10 @@ test("sync-engine.mjs upgrades cached base engine incrementally via .zdelta and 
       "--platform",
       platform,
     ]);
+    assert.match(
+      fullRes.stdout,
+      /\[timing\] sync-engine platform=darwin-arm64 mode=stream download_unpack_ms=\d+ swap_ms=\d+ icacls_ms=\d+ total_ms=\d+/,
+    );
     assert.deepEqual(serverHits, ["/0.3.1-test/deltas/v0-to-v1.zdelta", "/0.3.1-test/host.tar.gz"]);
   } finally {
     if (server) {
