@@ -6,24 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.5.20] - 2026-12-23
+## [0.5.22] - 2026-12-23
 
 ### Added & Improved
+- **Basic Widevine L3 DRM via Component Updater (#1126)**: Enables dynamic Widevine L3 CDM downloads on demand (`enable_widevine = true`, PDR-009; no bundled CDM).
+- **Collapsed 52 DIP icon-rail sidebar (#1134, #1139, #1143, #1129)**: Adds an optional collapsed 52 DIP icon rail (PDR-008) with a **Keep Tab Icons When Collapsed** toggle under Top Address Toolbar (off by default).
+- **Windows Zen-style dynamic curtain compact topbar (#1135, #1142, #1147, #1157)**: Replaces the compact header with a hover-revealed dynamic curtain topbar and native shadow on Windows.
 - **Drag Favorites anywhere (#1114)**: Sorts Favorites by dragging within the grid, moves them out to Pinned, folders, or Today, and drops them at either edge of the page for Split View or outside the window to open a new one; tabs dragged into the grid now land in the slot where they are released.
 - **Arc-style pinned tabs that keep their page and Profile (#1102)**: Pinned tabs show when they have navigated away and return with one click on **Back to Pinned URL**, add **Replace Pinned URL** and inline **Rename…**, reopen on their pinned page after unload or restart, and are saved with the Profile instead of the window.
 - **Open saved folder items in place & download ID guard (#1108)**: Opens a saved folder item as a pinned tab inside its own folder without duplicating the row, and prevents download commands from being mistaken for pinned rows with the same ID.
-- **Windows Compact Header floating controls capsule (#1110)**: Replaces the full-width sliding header bar with a lightweight floating capsule in the top corner holding a drag grip and window controls, leaving normal web pages unclipped and unshifted.
-- **Little Zan & Peek shared page host (#1099)**: Gives Little Zan and Peek one shared standalone host aligned with Chromium `TabFeatures`, enabling external app links, web-modal dialogs, zoom, downloads, password autofill, and find in page, and groups Little Zan with the main Zan icon on the Windows taskbar (`AFKSurf.Zan` AUMID).
-- **macOS system glass for pop-up menus (#1096)**: Restores behind-window system glass (`NSGlassEffectView`, with an `NSVisualEffectView` fallback before macOS 26) under sidebar row, Space, and folder menus that open in their own window.
-- **Space theme color wheel & canvas drag (#1098)**: Links the Space theme dots around a color wheel so they rotate and scale together, keeps them clear of the top and bottom buttons, and fixes first-frame jumps and snap-back while dragging.
-- **Background update checks while Zan stays open (#1107)**: Checks for updates periodically in the background during long-running sessions, with retry backoff on errors, so the sidebar restart button appears without a manual check.
-- **Steady sidebar favicons while reloading (#1101)**: Keeps cached favicons visible until the new icon arrives (stale-while-revalidate) instead of flashing a loading skeleton.
-- **Faster onboarding 3D rendering (#1112)**: Eliminates per-frame catch-up draw storms and optimizes the sunset cat and opening light shaders, cutting the macOS startup wave build from 78.6 ms to 12.0 ms.
-- **Windows Remote Host v2 rendering (#1111)**: Wires Invar wire v2 `SHADER|LAYER` capabilities and device reports into the Windows Remote Host, with fallback to v1 for older libraries (Remote Host stays off by default).
-- **Reproducible macOS builds & toolchain upgrades (#1103, #1113, #1105, #1106, #1109, #1096)**: Makes macOS UI builds, bundle archives, and `libzan_remote.dylib` reproducible, and upgrades Pion to `9ca6e447` and Invar to `d319ffc5`.
+- **Downloads right-click menu & Windows download crash fix (#1123, #1153)**: Adds right-click menus on recent downloads and Library rows, and upgrades Invar to `4654a6ed` to fix the Windows download-row right-click crash.
+- **Native glass Space switcher tooltip & folder delete dialog (#1133, #1138, #1132)**: Hosts the Space switcher tooltip in a native glass popup and moves folder removal confirmation to the window dialog (matching Delete Space).
+- **Tab close focus, faster close motion & closed-tab undo fix (#1124, #1136, #1137)**: Selects the adjacent upper tab on close, tunes tab close motion to 120 ms, and fixes `ShouldRecordClosedTabUndo` so closed tabs restore reliably.
+- **Little Zan & Peek shared page host & direct-download auto-close (#1099, #1127)**: Gives Little Zan and Peek one shared standalone host aligned with Chromium `TabFeatures` (enabling external app links, web-modal dialogs, zoom, downloads, password autofill, and find in page), groups Little Zan with the main Zan icon on the Windows taskbar (`AFKSurf.Zan` AUMID), and auto-closes empty Little Zan/Peek windows on initial direct download.
+- **Windows `Ctrl+Tab` MRU fix, Crashpad panic capture & Remote Host v2 (`SHADER|LAYER|MESH|GPU3D`) (#1125, #1151, #1111, #1130, #1144, #1149)**: Keeps `Ctrl+Tab` / `Ctrl+Shift+Tab` cycling smoothly after HUD focus, traps Pion panics via `__debugbreak` for Crashpad capture, guards Win32 HWND ops against remote handles, and extends opt-in Windows Remote Host v2 to `SHADER|LAYER|MESH|GPU3D` (off by default).
+- **macOS system glass pop-up menus, Space theme color wheel, background update checks, steady favicons & faster onboarding 3D (#1096, #1098, #1107, #1101, #1112)**: Restores behind-window system glass (`NSGlassEffectView`, with an `NSVisualEffectView` fallback before macOS 26) under sidebar row, Space, and folder menus; links Space theme dots around a color wheel; adds periodic background update checks with retry backoff; keeps cached favicons visible while reloading (stale-while-revalidate); and cuts macOS onboarding startup wave build from 78.6 ms to 12.0 ms.
+- **Reproducible macOS builds, R2 conflict preflight & toolchain upgrades (#1103, #1113, #1155, #1153)**: Makes macOS UI builds, bundle archives, and `libzan_remote.dylib` reproducible, adds pre-build R2 HEAD conflict preflight, and upgrades Pion to `9ca6e447` and Invar to `4654a6ed`.
 
 ### Engine
-- Rebuilt both `darwin-arm64` (`161.19 MiB`, `0.5.19 → 0.5.20` `.zdelta` `81.50 MiB`, `-49.4%`, built at `46c92454`) and `win32-x64` (`211.52 MiB`, `0.5.19 → 0.5.20` `.zdelta` `60.85 MiB`, `-71.2%`, built at `52f9c04e`) `0.5.20-m159.0.8154.113` hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `9ca6e447` and Invar `d319ffc5` (0 post-cut engine commits).
+- Rebuilt both `darwin-arm64` (`161.21 MiB`, `0.5.19 → 0.5.22` `.zdelta` `98.86 MiB`, `-38.7%`, built at `ebec1fcf`) and `win32-x64` (`211.55 MiB`, `0.5.19 → 0.5.22` `.zdelta` `89.89 MiB`, `-57.5%`, built at `ebec1fcf`) `0.5.22-m159.0.8154.113` hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `9ca6e447` and Invar `4654a6ed` (0 post-cut engine commits).
 
 ## [0.5.19] - 2026-12-22
 
