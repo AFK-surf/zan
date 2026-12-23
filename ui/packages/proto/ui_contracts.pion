@@ -3,7 +3,7 @@
 pub let TAB_SEARCH_MAX_OPEN : Int = 8
 pub let TAB_SEARCH_MAX_CLOSED : Int = 4
 
-pub let SETTINGS_SIDEBAR_W_MIN : Double = 180.0
+pub let SETTINGS_SIDEBAR_W_MIN : Double = 80.0
 pub let SETTINGS_SIDEBAR_W_MAX : Double = 480.0
 
 /// Snapshot JSON key carrying how many DIPs the docked sidebar surface extends

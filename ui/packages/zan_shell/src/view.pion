@@ -2161,6 +2161,7 @@ fn zan_foot_btn(
   // on it would, or closes it)
   toggles_by~ : Option[() -> Int] = None,
   popup_root~ : Option[view::View] = None,
+  width_by? : () -> Double,
 ) -> Unit {
   let press = fn(v : view::View, by_keys : Bool) -> Unit {
       if run is Some(act) {
@@ -2209,7 +2210,10 @@ fn zan_foot_btn(
       // (lit while held, but not as the way out of what it holds: an arrow back is plain till the pointer is on it)
       let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || store.context_menu_kind.get() == kind || (held() && held_icon is None) })
       let _ = b
-      .width(view::Live::Is(Some(side)))
+      .width(match width_by {
+        Some(f) => view::Live::By(fn() { Some(f()) })
+        None => view::Live::Is(Some(side))
+      })
       .height(view::Live::Is(Some(side)))
       .radius(view::Live::Is(radius))
       .rigid()
@@ -2662,9 +2666,14 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     // pointer resting on it lifts the recent downloads over it (downloads_view.pion), and while anything downloads it
     // carries the progress)
     bar_leading_slot=Some(fn(bar : view::View) -> Unit {
+      let foot_btn_w = fn() -> Double {
+        let cw = store.sidebar_content_w(root)
+        if cw > 0.0 && cw < 104.0 { 24.0 } else { 32.0 }
+      }
       zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=spaced.dark, weight=icons::IconWeight::Medium,
         run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
         held_icon=Some(shell_ui::ICON_BACK),
+        width_by=foot_btn_w,
         adorn=Some(fn(b) { zan_dl_foot_progress(b, store); dl_peek(b) }))
       // (beside it while the Library is open, as Arc's second foot button: what leads on from the section shown, its
       // glyph alone. It comes once the foot's Spaces have gone under the Library, never while they still fade: the
@@ -2687,11 +2696,16 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       let _ = right.margin(fn() {
         if store.sidebar_pinned.get() { (0.0, 0.0, 0.0, 0.0) } else { (2.0, 0.0, -2.0, 0.0) }
       })
+      let foot_btn_w = fn() -> Double {
+        let cw = store.sidebar_content_w(root)
+        if cw > 0.0 && cw < 104.0 { 24.0 } else { 32.0 }
+      }
       right.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
-        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, weight=icons::IconWeight::Semibold, opener=Some(menu_opener), turns=true)
+        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, weight=icons::IconWeight::Semibold, opener=Some(menu_opener), turns=true, width_by=foot_btn_w)
       })
       right.show(fn() { store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
         zan_foot_btn(slot, store, "New Tab", shell_ui::ICON_PLUS, "new_tab", dark_by=spaced.dark, weight=icons::IconWeight::Semibold,
+          width_by=foot_btn_w,
           run=Some(fn(_v, _keys) { handle_sidebar_intent(store, shell_ui::ShellIntent::NewTab) }))
       })
     }),

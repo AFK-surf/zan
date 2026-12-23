@@ -505,6 +505,8 @@ pub fn shell_frame_icon_btn(
   label_by? : () -> String,
   icon_by? : () -> String,
   spin? : ShellSpin,
+  width_by? : () -> Double,
+  height_by? : () -> Double,
 ) -> view::View {
   // (a button that changes what it does in place, Reload / Stop: the same hit target, its glyph swapped at once;
   // `spin`: its glyph turns once on a press, ShellSpin)
@@ -526,15 +528,27 @@ pub fn shell_frame_icon_btn(
       let hover_t = shell_fade(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
       let act_t = shell_fade(b, active, duration_ms=MO_KEY_MS)
       let _ = b
-      .width(view::Live::Is(Some(SP_32)))
-      .height(view::Live::Is(Some(SP_40)))
+      .width(match width_by {
+        Some(f) => view::Live::By(fn() { Some(f()) })
+        None => view::Live::Is(Some(SP_32))
+      })
+      .height(match height_by {
+        Some(f) => view::Live::By(fn() { Some(f()) })
+        None => view::Live::Is(Some(SP_40))
+      })
       .shrink(view::Live::Is(0.0))
       .center()
       // (Zen's toolbar button: a 28pt face, `--toolbarbutton-border-radius` 6px)
       let _ = b.box(fn(face : view::View) -> Unit {
         let _ = face
-        .width(view::Live::Is(Some(28.0)))
-        .height(view::Live::Is(Some(28.0)))
+        .width(match width_by {
+          Some(f) => view::Live::By(fn() { Some(dmath::min(28.0, f())) })
+          None => view::Live::Is(Some(28.0))
+        })
+        .height(match height_by {
+          Some(f) => view::Live::By(fn() { Some(dmath::min(28.0, f())) })
+          None => view::Live::Is(Some(28.0))
+        })
         .radius(view::Live::Is(SP_6))
         .points(view::Live::Is(false))
         .center()
