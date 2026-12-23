@@ -73,6 +73,44 @@ fn lib_rows(t : ui::Tester, prefix : String) -> Array[String] {
   labels
 }
 
+/// How many grounds at least `w` wide and 600pt tall are drawn whole (opaque, seen): the sidebar's own where its window
+/// is not translucent, and any slab laid over it.
+fn lib_slabs(t : ui::Tester, w : Double) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.alpha > 0.001 && (d.ground & 0xFFL) == 0xFFL && d.w >= w - 0.5 && d.h >= 600.0 { n += 1 }
+  }
+  n
+}
+
+/// How far the words `txt` are seen: the most of any drawn so (0: none seen).
+fn lib_words_alpha(t : ui::Tester, txt : String) -> Double {
+  let mut a = 0.0
+  for e in t.drawn_words_found() {
+    if e.3 == txt && e.0.alpha > a { a = e.0.alpha }
+  }
+  a
+}
+
+/// What is drawn seen inside `rect` now: the nodes, to be looked for again once something lies over them.
+fn lib_drawn_in(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Array[view::NodeId] {
+  let (x, y, w, h) = rect
+  let out : Array[view::NodeId] = []
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.w > 0.0 && d.h > 0.0 && d.x >= x - 0.5 && d.y >= y - 0.5 && d.x + d.w <= x + w + 0.5 && d.y + d.h <= y + h + 0.5 { out.push(d.id) }
+  }
+  out
+}
+
+/// How far the most seen of `ids` is drawn now (0: none of them seen).
+fn lib_seen_of(t : ui::Tester, ids : Array[view::NodeId]) -> Double {
+  let mut a = 0.0
+  for d in t.drawn() {
+    if d.alpha > a && ids.contains(d.id) { a = d.alpha }
+  }
+  a
+}
+
 test "Library: in the whole sidebar's place (its top row and its foot's other buttons gone), its four sections on the rail, each listing what the host says, whole light and dark at 320/280/240/180pt" {
   let appearance = lg::dark_override()
   with_zan_test_globals(fn() {
@@ -304,6 +342,90 @@ test "Library: the Icon Rail has no room for it; switching to the rail closes it
     t.run_for(400.0)
     debug_assert(!store.library_open.get() && t.query(view::Role::Group, label="Library") is None, "the Icon Rail: closed")
     t.dispose()
+  })
+}
+
+test "Library: it draws no ground of its own; what it covers gives way to it (unseen under it, back as it goes, at once where it goes at once), so a translucent window keeps its one tint under it as round the page, on macOS and on Windows" {
+  with_zan_test_globals(fn() {
+    for c in [(false, false), (true, false), (false, true), (true, true)] {
+      let (translucent, windows) = c
+      let tag = (if translucent { "translucent" } else { "opaque" }) + (if windows { ", Windows" } else { ", macOS" })
+      let calls : Array[String] = []
+      let store = SidebarStore::new(5640 + (if translucent { 1 } else { 0 }) + (if windows { 2 } else { 0 }), fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+      // (a docked sidebar the page is moved aside for: the Library out past its end, over what the page left)
+      let tr = if translucent { ",\"windowTranslucent\":true" } else { "" }
+      store.apply_snapshot(lib_snapshot(extra=tr + ",\"hostCaps\":{\"sidebarPushV1\":true},\"sidebarPushDocked\":240,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720"))
+      if windows { store.composed.set(Some(true)) }
+      let t = if windows {
+        ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=416.0, h=720.0, platform=3, theme=lg::ui_theme, fanout_limit=64)
+      } else {
+        lib_tester(store, 416.0)
+      }
+      t.draw()
+      t.run_for(300.0)
+      let slabs = lib_slabs(t, 416.0)
+      debug_assert(if translucent { slabs == 0 } else { slabs >= 1 }, "\{tag}: the sidebar's ground is the frame's, and none where the window is translucent (\{slabs})")
+      let top_ids = lib_drawn_in(t, t.get(view::Role::Toolbar, label="Browser Toolbar").rect)
+      debug_assert(top_ids.length() >= 1 && lib_seen_of(t, top_ids) > 0.99 && lib_words_alpha(t, "Alpha") > 0.99 && lib_words_alpha(t, "Beta") > 0.99, "\{tag}: the top row's buttons (\{top_ids.length()}) and the tabs seen before")
+
+      // On its way in what it covers fades out under it, and its own words come only once that has all but gone.
+      t.click(view::Role::Button, label="Library")
+      let mut fading = 0
+      for i in 0..<48 {
+        t.frame(ms=1000.0 / 120.0)
+        let tabs = lib_words_alpha(t, "Beta")
+        let list = lib_words_alpha(t, "Quarterly Report.pdf")
+        debug_assert(list <= 0.001 || tabs <= 0.1, "\{tag}: frame \{i} of its way in, its words (\{list}) never over the tabs' (\{tabs})")
+        if tabs > 0.05 && tabs < 0.95 { fading += 1 }
+      }
+      debug_assert(fading >= 3, "\{tag}: the tabs fade out under it, never cut (\{fading} frames on the way)")
+      t.run_for(400.0)
+      debug_assert(lib_slabs(t, 416.0) == slabs, "\{tag}: open, no ground of its own over the sidebar's (\{lib_slabs(t, 416.0)}, \{slabs} before)")
+      debug_assert(lib_seen_of(t, top_ids) <= 0.001 && lib_words_alpha(t, "Alpha") <= 0.001 && lib_words_alpha(t, "Beta") <= 0.001, "\{tag}: the top row (\{lib_seen_of(t, top_ids)}) and the tabs (\{lib_words_alpha(t, "Beta")}) unseen under it")
+      debug_assert(lib_words_alpha(t, "Quarterly Report.pdf") > 0.99, "\{tag}: its own list whole")
+      ifg_assert_strict_zero_hz(t, tag + ": open, at rest")
+      // (its words read on the ground left bare under them, the window's one tint where it is translucent)
+      fd_audit(t, "library on the sidebar's ground, " + tag)
+
+      // On its way out its words go first; gone, what it covered is all back.
+      t.click(view::Role::Button, label="Library")
+      t.frame(ms=1000.0 / 60.0)
+      debug_assert(lib_words_alpha(t, "Beta") <= 0.1, "\{tag}: its words go first, the tabs not yet back (\{lib_words_alpha(t, "Beta")})")
+      t.run_for(400.0)
+      // (the pointer off the button it pressed, and the button's own light gone)
+      t.move_to(300.0, 400.0)
+      t.run_for(400.0)
+      debug_assert(t.query(view::Role::Group, label="Library") is None && lib_slabs(t, 416.0) == slabs, "\{tag}: gone, the ground as it was")
+      debug_assert(lib_seen_of(t, top_ids) > 0.99 && lib_words_alpha(t, "Alpha") > 0.99 && lib_words_alpha(t, "Beta") > 0.99, "\{tag}: the top row (\{lib_seen_of(t, top_ids)}) and the tabs (\{lib_words_alpha(t, "Beta")}) back")
+      ifg_assert_strict_zero_hz(t, tag + ": closed, at rest")
+
+      // Gone at once (a Space gone to from it): what it covered is back with it, in the same frame.
+      lib_open(t)
+      debug_assert(lib_words_alpha(t, "Beta") <= 0.001, "\{tag}: open again")
+      store.library_open.set(false)
+      t.frame(ms=1000.0 / 60.0)
+      debug_assert(t.query(view::Role::Group, label="Library") is None && lib_seen_of(t, top_ids) > 0.99 && lib_words_alpha(t, "Beta") > 0.99, "\{tag}: gone at once, what it covered back at once (\{lib_seen_of(t, top_ids)}, \{lib_words_alpha(t, "Beta")})")
+
+      // Reduced motion: the same, as a fade.
+      t.set_reduce_motion(true)
+      lib_open(t)
+      debug_assert(lib_words_alpha(t, "Beta") <= 0.001 && lib_words_alpha(t, "Quarterly Report.pdf") > 0.99, "\{tag}: reduced motion, open")
+      t.click(view::Role::Button, label="Library")
+      t.run_for(400.0)
+      t.move_to(300.0, 400.0)
+      t.run_for(100.0)
+      debug_assert(t.query(view::Role::Group, label="Library") is None && lib_words_alpha(t, "Beta") > 0.99, "\{tag}: reduced motion, gone and the tabs back")
+      t.set_reduce_motion(false)
+
+      // The Icon Rail taking the sidebar while it is open, and the sidebar back after: all of it seen again.
+      lib_open(t)
+      store.sidebar_rail_active.set(true)
+      t.run_for(400.0)
+      store.sidebar_rail_active.set(false)
+      t.run_for(400.0)
+      debug_assert(!store.library_open.get() && lib_words_alpha(t, "Alpha") > 0.99 && lib_words_alpha(t, "Beta") > 0.99, "\{tag}: back from the Icon Rail, the tabs seen (\{lib_words_alpha(t, "Beta")})")
+      t.dispose()
+    }
   })
 }
 
