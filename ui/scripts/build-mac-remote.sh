@@ -63,7 +63,8 @@ build_remote_locked() {
   export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}" ZERO_AR_DATE=1
   local cflags=(-O2)
   if [[ ${2:-} == --trace ]]; then cflags+=(-DZAN_TEST_ACTION_TRACE); fi
-  ui/scripts/remote-cc -arch arm64 -gline-tables-only -fdebug-compilation-dir=. \
+  python3 -B ui/scripts/cpp_host_harness.py --cas-compile -o "$pkg/zan_remote.o" -- \
+    clang -DMBAhead=ZanRemoteAhead -DMBDrawn=ZanRemoteDrawn -arch arm64 -gline-tables-only -fdebug-compilation-dir=. \
     -fobjc-arc -fno-autolink -Iengine/overlay -Iengine/overlay/chrome/browser/ui/zan \
     -Iui/deps/invar/packages/host_remote/native "${cflags[@]}" -c ui/native/zan_remote.m -o "$pkg/zan_remote.o"
   # Keep checkout paths out of the generated TOML. With the package as

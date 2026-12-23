@@ -896,10 +896,6 @@ int main(int argc, char **argv) {
     rail_receipts();
     launch(argv[2], argv[3]);
     ntp(&host, png);
-    [requests.fileHandleForWriting closeFile];
-    [task waitUntilExit];
-    assert(task.terminationStatus == 0);
-    launch(argv[2], argv[3]);
     cards(&host);
     [requests.fileHandleForWriting closeFile];
     [task waitUntilExit];

@@ -957,6 +957,9 @@ def named(path):
         body = re.sub(r"(?<!\S)-Iengine/overlay(?:/chrome/browser/ui/zan)?(?=\s|$)", "", body)
     if path == "ui/packages/zan_shell/pion.toml":
         body = re.sub(r'"-I\.\./\.\./\.\./engine/overlay(?:/chrome/browser/ui/zan)?"', '""', body)
+    if path == "ui/scripts/cpp_host_harness.py":
+        # build-mac-remote.sh invokes only `--cas-compile`; OVERLAY_DIR is a default include path for host tests.
+        body = re.sub(r'^OVERLAY_DIR = REPO_ROOT / "engine/overlay"$', "", body, flags=re.M)
     found = spelled(body)
     literals = lambda s: [m[1:-1] for m in re.findall(LITERAL, s)]
     for run in JOINED.finditer(body):  # "..", "engine", "VERSION" and Path("engine") / "VERSION" alike

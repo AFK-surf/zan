@@ -53,25 +53,28 @@ def resolve_boost_workers(env: Mapping[str, str] | None, base_workers: int) -> i
     return max(base_workers, value)
 
 
-# The slowest harnesses, slowest first (measured on windows-2022: 30s down to 6s). Many are small Python
+# The slowest harnesses, slowest first (measured on windows-2022: 22s down to 6s). Many are small Python
 # files, so file size alone would start them late and one would run on alone after the others are done.
 RUN_FIRST = (
     UPDATER_TEST,  # runs prebuilt zan-updater (or builds it where PIONC is set and run_win_ci.py prebuilt none)
-    "inset_corner_masks_test.py",
-    "store_io_test.py",
     "native_ci_test.py",
+    "peek_rail_widget_test.py",
+    "drag_card_widget_test.py",
     "cpp_host_harness_test.py",
-    "vts_hover_probe_test.py",
-    "multiprofile_ux_test.py",
     "tab_batch_host_test.py",
     "compact_header_policy_test.py",
+    "store_io_test.py",
+    "vts_hover_probe_test.py",
+    "v036_engine_batch_test.py",
+    "win_texture_embed_test.cc",
+    "little_zan_host_test.py",
+    "inset_corner_masks_test.py",
+    "multiprofile_ux_test.py",
+    "win_layout_policy_test.cc",
     "delete_lifecycle_test.py",
     "peek_lifecycle_test.py",
     "member_rescue_test.py",
     "webview_drag_host_test.py",
-    "v036_engine_batch_test.py",
-    "peek_rail_widget_test.py",
-    "drag_card_widget_test.py",
     "tab_tearoff_host_test.py",
 )
 
