@@ -102,12 +102,14 @@ REMOTE_MISS_BACKOFF_S = 0.5
 
 
 class DesktopInput:
-    def __init__(self, pid, *, allow_remote=True):
+    def __init__(self, pid, *, allow_remote=True, clock=time.monotonic):
         self.pid = pid
         self.desktop = Desktop(backend="uia")
         self._user32 = windll.user32
         self._last_click = None
         self._allow_remote = allow_remote
+        self._clock = clock
+        self._remote_seen = set()
         self._remote_miss_until = {}
 
     def _root_entries(self):
@@ -128,13 +130,20 @@ class DesktopInput:
         if miss_until is None:
             miss_until = {}
             self._remote_miss_until = miss_until
+        remote_seen = getattr(self, "_remote_seen", None)
+        if remote_seen is None:
+            remote_seen = set()
+            self._remote_seen = remote_seen
         allow_remote = getattr(self, "_allow_remote", True)
+        clock = getattr(self, "_clock", time.monotonic)
         live_top = set(top_windows)
         for stale in list(miss_until):
             if stale not in live_top:
                 del miss_until[stale]
+        for stale in list(remote_seen):
+            if stale not in live_top:
+                remote_seen.discard(stale)
 
-        now = time.monotonic()
         for top_hwnd in top_windows:
             handles = []
 
@@ -156,6 +165,7 @@ class DesktopInput:
                     raise
             if handles:
                 miss_until.pop(top_hwnd, None)
+                remote_seen.discard(top_hwnd)
                 for handle in handles:
                     root = _wrap_hwnd(handle)
                     if root is not None:
@@ -171,7 +181,8 @@ class DesktopInput:
                 if _is_invalid_window_handle(error):
                     continue
                 raise
-            if now < miss_until.get(top_hwnd, 0.0):
+            deadline = miss_until.get(top_hwnd)
+            if top_hwnd not in remote_seen and deadline is not None and clock() < deadline:
                 continue
             wrapper = _wrap_hwnd(top_hwnd)
             if wrapper is None:
@@ -179,11 +190,14 @@ class DesktopInput:
             try:
                 surfaces = wrapper.descendants(class_name=REMOTE_SURFACE_CLASS)
             except (COMError, KeyError, ElementNotFoundError):
-                miss_until[top_hwnd] = now + REMOTE_MISS_BACKOFF_S
+                if top_hwnd not in remote_seen:
+                    miss_until[top_hwnd] = clock() + REMOTE_MISS_BACKOFF_S
                 continue
             if not surfaces:
-                miss_until[top_hwnd] = now + REMOTE_MISS_BACKOFF_S
+                if top_hwnd not in remote_seen:
+                    miss_until[top_hwnd] = clock() + REMOTE_MISS_BACKOFF_S
                 continue
+            remote_seen.add(top_hwnd)
             miss_until.pop(top_hwnd, None)
             for surface in surfaces:
                 entries.append((top_hwnd, surface))

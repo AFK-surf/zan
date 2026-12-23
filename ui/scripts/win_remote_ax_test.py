@@ -700,21 +700,56 @@ class WinRemoteAxTest(unittest.TestCase):
         self.assertEqual(calls, [])
 
         # 2. Local mode with default allow_remote=True: main windows with local child HWNDs do 0 UIA walks,
-        #    and an empty helper Chrome_WidgetWin_1 backs off instead of walking UIA on every poll.
+        #    and an empty helper Chrome_WidgetWin_1 backs off until the injected clock passes 0.5s.
+        now = [100.0]
         mod, _, _, calls = load_windows_module_with_stubs(
             top_windows=[100, 300],
             child_map={100: [101], 300: []},
             class_map={100: "Chrome_WidgetWin_1", 101: local_cls, 300: "Chrome_WidgetWin_1"},
             uia_surfaces={100: ["never-walked"], 300: []},
         )
-        d = mod.DesktopInput(4242)
+        d = mod.DesktopInput(4242, clock=lambda: now[0])
         self.assertEqual([r.handle for r in d.roots()], [101])
+        now[0] = 100.2
         self.assertEqual([r.handle for r in d.roots()], [101])
         self.assertEqual([h for h, _ in calls], [300])
-        # Once backoff expires, a newly mounted remote surface on hwnd 300 is discovered.
-        d._remote_miss_until[300] = 0.0
+        now[0] = 100.6
         self.assertEqual([r.handle for r in d.roots()], [101])
         self.assertEqual([h for h, _ in calls], [300, 300])
+
+        # 2b. Once an HWND has surfaced remote views, a transient empty result or COMError must NOT
+        #     trigger the 0.5s miss backoff (avoids false "disappeared" negatives on subsequent polls).
+        now = [200.0]
+        live_top = [100]
+        s1_live = types.SimpleNamespace(name="sidebar-live", handle=0)
+        surfaces_map = {100: [s1_live]}
+        mod, _, _, calls = load_windows_module_with_stubs(
+            top_windows=live_top,
+            child_map={100: []},
+            class_map={100: "Chrome_WidgetWin_1"},
+            uia_surfaces=surfaces_map,
+        )
+        d = mod.DesktopInput(4242, clock=lambda: now[0])
+        self.assertEqual(d.roots(), [s1_live])
+        # Transient empty return on already-seen remote HWND: next poll 10ms later still probes immediately.
+        surfaces_map[100] = []
+        now[0] = 200.01
+        self.assertEqual(d.roots(), [])
+        surfaces_map[100] = [s1_live]
+        now[0] = 200.02
+        self.assertEqual(d.roots(), [s1_live])
+        # Transient COMError on already-seen remote HWND: next poll 10ms later still probes immediately.
+        surfaces_map[100] = ("com_error", -2147220991)
+        now[0] = 200.03
+        self.assertEqual(d.roots(), [])
+        surfaces_map[100] = [s1_live]
+        now[0] = 200.04
+        self.assertEqual(d.roots(), [s1_live])
+        self.assertEqual([h for h, _ in calls], [100, 100, 100, 100, 100])
+        # Closing the window prunes _remote_seen.
+        live_top.clear()
+        self.assertEqual(d.roots(), [])
+        self.assertNotIn(100, d._remote_seen)
 
         # 3. Remote ADR-012 mode + local popup (context menu / space tip): per-window dispatch keeps
         #    both the main window's remote ZanRemoteInputViewWin surfaces and the local popup root visible.
