@@ -1073,7 +1073,11 @@ fn space_bar(
   swipe~ : Option[ShellSpaceSwipe] = None,
 ) -> Unit {
   let count = fn() -> Int { if shell_private_on() { 0 } else { model.spaces().length() } }
-  let room = fn() -> Double { dmath::max(SP_32, strip_w() - 2.0 * SHELL_FOCUS_RING_REACH) }
+  let room = fn() -> Double {
+    let sw = strip_w()
+    let avail = sw - 2.0 * SHELL_FOCUS_RING_REACH
+    if sw > 0.0 && sw < SP_32 { dmath::max(SP_8, avail) } else { dmath::max(SP_32, avail) }
+  }
   let pitch_sig = signals::computed(fn(_) -> Double { space_icons_pitch(count(), room()) })
   pitch_sig.set_broadcast(true)
   let compact_sig = signals::computed(fn(_) -> Bool { space_icons_compact(count(), room()) })

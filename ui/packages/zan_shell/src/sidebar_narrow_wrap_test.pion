@@ -1,0 +1,170 @@
+// Narrow sidebar layout (down to 96pt 1-column Essentials) and smooth top-row button wrapping
+// on macOS (traffic-light clearance) and Windows/Linux.
+
+import "lg"
+import "shell_ui"
+import "ui"
+import "view"
+
+fn narrow_snapshot(
+  leading~ : Int,
+  width~ : Int,
+  seam~ : Int = 9,
+  dark~ : Bool = true,
+  toolbar~ : Bool = false,
+) -> SidebarSnapshot {
+  let favs : Array[String] = []
+  for i in 1..=12 {
+    favs.push("{\"id\":\"fav-\{i}\",\"title\":\"Site \{i}\",\"url\":\"https://site\{i}.example.com/\",\"active\":\{i == 1}}")
+  }
+  let spaces = "[{\"id\":\"s0\",\"name\":\"TV\",\"profileId\":\"Default\"},{\"id\":\"s1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"s2\",\"name\":\"Dev\",\"profileId\":\"Default\"},{\"id\":\"s3\",\"name\":\"Play\",\"profileId\":\"Default\"}]"
+  let folders = "[{\"id\":\"f1\",\"name\":\"Pinned\",\"spaceId\":\"s0\",\"collapsed\":true},{\"id\":\"f2\",\"name\":\"Pull Requests\",\"spaceId\":\"s0\",\"collapsed\":true}]"
+  let tabs = "[{\"id\":1,\"title\":\"Active Tab Title\",\"url\":\"https://iqiyi.com/\",\"spaceId\":\"s0\"},{\"id\":2,\"title\":\"Second Tab\",\"url\":\"https://docs.example.com/\",\"spaceId\":\"s0\"}]"
+  parse_snapshot_json(
+    "{\"windowId\":\"w-narrow\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"activeUrl\":\"https://iqiyi.com/\",\"leadingInset\":\{leading},\"topInset\":0,\"sidebarPresentation\":\"pinned\",\"trailingSeamInset\":\{seam},\"sidebarWidth\":\{width},\"topToolbarVisible\":\{toolbar},\"canGoBack\":true,\"canGoForward\":true,\"spaces\":\{spaces},\"favorites\":[" + favs.join(",") + "],\"folders\":\{folders},\"tabs\":\{tabs}}",
+  )
+}
+
+test "top row wrap: macOS smoothly interpolates buttons to row 2 and back with zero jump and expands drag strip" {
+  with_zan_test_globals(fn() {
+    let drags : Array[(Double, Double, Double, Double)] = []
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5601, fn(m, p) { calls.push(m + ":" + p) }, fn(x, y, w, h) { drags.push((x, y, w, h)) })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=0, keys=0, theme=lg::ui_theme, fanout_limit=64)
+    store.apply_snapshot(narrow_snapshot(leading=74, width=240))
+    t.draw()
+
+    // Wide (240pt): all 4 buttons on row 1 aligned to macOS traffic light middle (23pt).
+    let (_, tb_y0, _, tb_h0) = t.get(view::Role::Toolbar, label="Browser Toolbar").rect
+    debug_assert((tb_h0 - 43.0).abs() <= 0.5, "wide macOS toolbar height \{tb_h0}, want 43")
+    let (tg_x0, tg_y0, _, tg_h0) = t.get(view::Role::Button, label="Toggle Sidebar").rect
+    let (_, bk_y0, _, bk_h0) = t.get(view::Role::Button, label="Back").rect
+    debug_assert((tg_y0 + tg_h0 / 2.0 - 23.0).abs() <= 0.5, "wide Toggle middle \{tg_y0 + tg_h0 / 2.0}")
+    debug_assert((bk_y0 + bk_h0 / 2.0 - 23.0).abs() <= 0.5, "wide Back middle \{bk_y0 + bk_h0 / 2.0}")
+    let (drag_x0, _, drag_w0, _) = drags[drags.length() - 1]
+
+    // Shrink past threshold to 126pt: verify smooth mid-flight interpolation (no 1-frame teleport).
+    t.resize(126.0, 720.0)
+    store.apply_snapshot(narrow_snapshot(leading=74, width=126))
+    t.draw()
+    t.run_for(60.0)
+    let (_, _, _, tb_h_mid) = t.get(view::Role::Toolbar, label="Browser Toolbar").rect
+    let (tg_x_mid, tg_y_mid, _, tg_h_mid) = t.get(view::Role::Button, label="Toggle Sidebar").rect
+    let (_, bk_y_mid, _, bk_h_mid) = t.get(view::Role::Button, label="Back").rect
+    debug_assert(tb_h_mid > 45.0 && tb_h_mid < 73.0, "mid-wrap toolbar height \{tb_h_mid} must animate smoothly between 43 and 75")
+    let tg_mid_cy = tg_y_mid + tg_h_mid / 2.0
+    let bk_mid_cy = bk_y_mid + bk_h_mid / 2.0
+    debug_assert(tg_mid_cy > 25.0 && tg_mid_cy < 57.0, "mid-wrap Toggle y-center \{tg_mid_cy} must glide smoothly")
+    debug_assert(bk_mid_cy > 25.0 && bk_mid_cy < 57.0, "mid-wrap Back y-center \{bk_mid_cy} must glide smoothly")
+    debug_assert(tg_x_mid < tg_x0 - 2.0 && tg_x_mid > 10.0, "mid-wrap Toggle x \{tg_x_mid} glides left from \{tg_x0}")
+
+    // Settle wrapped state.
+    t.run_for(220.0)
+    let (_, _, _, tb_h1) = t.get(view::Role::Toolbar, label="Browser Toolbar").rect
+    debug_assert((tb_h1 - 75.0).abs() <= 0.5, "settled wrapped toolbar height \{tb_h1}, want 75 (43 + 32)")
+    let mut prev_right = -1.0
+    for label in ["Toggle Sidebar", "Back", "Forward", "Reload"] {
+      let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+      debug_assert((by + bh / 2.0 - 59.0).abs() <= 0.6, "wrapped \{label} middle \{by + bh / 2.0}, want 59")
+      debug_assert(bx >= prev_right - 0.5, "wrapped \{label} x=\{bx} overlaps previous right=\{prev_right}")
+      debug_assert(bx + bw <= 126.0, "wrapped \{label} right=\{bx + bw} overflows 126pt")
+      prev_right = bx + bw
+    }
+    // Drag strip now spans row 1 beside the traffic lights.
+    let (drag_x1, drag_y1, drag_w1, drag_h1) = drags[drags.length() - 1]
+    debug_assert(drag_x1 < drag_x0 && drag_w1 > 30.0 && drag_y1 == 0.0 && drag_h1 == 43.0, "wrapped drag strip covers row 1 beside traffic lights (x=\{drag_x1} w=\{drag_w1}, wide x=\{drag_x0} w=\{drag_w0})")
+    // Clicking wrapped buttons still reaches the host.
+    t.click(view::Role::Button, label="Toggle Sidebar")
+    t.click(view::Role::Button, label="Back")
+    let joined = calls.join(",")
+    debug_assert(calls.contains("toggleSidebar:{}") && calls.contains("executeCommand:{\"command\":\"back\"}"), "wrapped buttons remain clickable (\{joined})")
+
+    // Widen back to 240pt: verify smooth reverse transition and return to row 1.
+    t.resize(240.0, 720.0)
+    store.apply_snapshot(narrow_snapshot(leading=74, width=240))
+    t.draw()
+    t.run_for(60.0)
+    let (_, _, _, tb_h_back_mid) = t.get(view::Role::Toolbar, label="Browser Toolbar").rect
+    debug_assert(tb_h_back_mid > 45.0 && tb_h_back_mid < 73.0, "mid-unwrap height \{tb_h_back_mid} animates smoothly back")
+    t.run_for(220.0)
+    let (_, tb_y2, _, tb_h2) = t.get(view::Role::Toolbar, label="Browser Toolbar").rect
+    debug_assert(tb_y2 == tb_y0 && (tb_h2 - 43.0).abs() <= 0.5, "unwrapped toolbar height restored to 43 (\{tb_h2})")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="macOS wrap")
+    t.dispose()
+  })
+}
+
+test "top row wrap: Windows keeps Toggle Sidebar on row 1 and wraps nav buttons to row 2 when narrow" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5602, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+    store.apply_snapshot(narrow_snapshot(leading=0, width=240))
+    t.draw()
+    let (_, _, _, h0) = t.get(view::Role::Toolbar, label="Browser Toolbar").rect
+    debug_assert((h0 - 40.0).abs() <= 0.5, "wide Windows toolbar height \{h0}, want 40")
+
+    // Shrink to 110pt: Toggle stays on row 1 (y-center 20), Back/Forward/Reload wrap to row 2 (y-center 56).
+    t.resize(110.0, 720.0)
+    store.apply_snapshot(narrow_snapshot(leading=0, width=110))
+    t.draw()
+    t.run_for(260.0)
+    let (_, _, _, h1) = t.get(view::Role::Toolbar, label="Browser Toolbar").rect
+    debug_assert((h1 - 72.0).abs() <= 0.5, "wrapped Windows toolbar height \{h1}, want 72")
+    let (_, ty, _, th) = t.get(view::Role::Button, label="Toggle Sidebar").rect
+    debug_assert((ty + th / 2.0 - 20.0).abs() <= 0.6, "Windows Toggle stays on row 1 (\{ty + th / 2.0})")
+    let mut prev_r = -1.0
+    for label in ["Back", "Forward", "Reload"] {
+      let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+      debug_assert((by + bh / 2.0 - 56.0).abs() <= 0.6, "Windows wrapped \{label} on row 2 (\{by + bh / 2.0})")
+      debug_assert(bx >= prev_r - 0.5 && bx + bw <= 110.0, "Windows wrapped \{label} fits cleanly (\{bx}..\{bx + bw})")
+      prev_r = bx + bw
+    }
+    t.dispose()
+  })
+}
+
+test "narrow 1-column sidebar: 80pt (traffic-lights-only), 96pt and 108pt switch Essentials to 1 column with clean geometry in light and dark" {
+  with_zan_test_globals(fn() {
+    debug_assert(shell_ui::shell_sidebar_min_width(inset=74.0) == 80.0, "macOS min width supports 80pt traffic-lights-only")
+    debug_assert(shell_ui::shell_sidebar_min_width(inset=0.0) == 80.0, "Win/Linux min width supports 80pt")
+    for dark in [false, true] {
+      for width in [80, 96, 108, 126] {
+        let store = SidebarStore::new(5603, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=(width + 3).to_double(), h=720.0, platform=0, keys=0, theme=lg::ui_theme, fanout_limit=64)
+        store.apply_snapshot(narrow_snapshot(leading=74, width=width, dark=dark))
+        t.draw()
+        t.run_for(260.0)
+
+        if width <= 96 {
+          // Ultra-narrow macOS folds top buttons into a 2x2 grid (row 2: Toggle | Reload, row 3: Back | Forward).
+          let (tgx, tgy, tgw, _) = t.get(view::Role::Button, label="Toggle Sidebar").rect
+          let (rlx, rly, rlw, _) = t.get(view::Role::Button, label="Reload").rect
+          let (bkx, bky, bkw, _) = t.get(view::Role::Button, label="Back").rect
+          let (fwx, fwy, fww, _) = t.get(view::Role::Button, label="Forward").rect
+          debug_assert((tgy - rly).abs() <= 0.5 && rlx >= tgx + tgw - 0.5 && rlx + rlw <= (width + 3).to_double(), "w=\{width}: Toggle|Reload on row 2 without overlap")
+          debug_assert((bky - fwy).abs() <= 0.5 && bky > tgy + 20.0 && fwx >= bkx + bkw - 0.5 && fwx + fww <= (width + 3).to_double(), "w=\{width}: Back|Forward on row 3 without overlap")
+        }
+
+        let (s1x, s1y, s1w, _) = t.get(view::Role::Button, label="Site 1").rect
+        let (s2x, s2y, _, _) = t.get(view::Role::Button, label="Site 2").rect
+        if width <= 108 {
+          // 1 column: Site 2 sits directly below Site 1 at the same x.
+          debug_assert((s2x - s1x).abs() <= 0.5 && s2y > s1y + 30.0, "w=\{width}: Essentials must be 1 column (s1=(\{s1x},\{s1y}) s2=(\{s2x},\{s2y}))")
+          debug_assert(s1w >= 58.0 && s1x + s1w <= (width + 3).to_double(), "w=\{width}: 1-col Essential tile fills row cleanly (x=\{s1x} w=\{s1w})")
+        } else {
+          // 126pt: 2 columns (Site 2 sits beside Site 1 on row 0).
+          debug_assert((s2y - s1y).abs() <= 0.5 && s2x > s1x + 40.0, "w=\{width}: Essentials is 2 columns (s1=(\{s1x},\{s1y}) s2=(\{s2x},\{s2y}))")
+        }
+
+        // Address bar, Library, and Create New all fit inside the narrow sidebar.
+        for label in ["Address Bar", "Library", "Create New"] {
+          let (rx, _, rw, rh) = t.get(view::Role::Button, label=label).rect
+          debug_assert(rw > 0.0 && rh > 0.0 && rx >= 0.0 && rx + rw <= (width + 3).to_double() + 0.5, "w=\{width} dark=\{dark}: \{label} rect (\{rx}, \{rw}) fits in \{width}")
+        }
+        debug_assert(t.contrast_faults().length() == 0, "w=\{width} dark=\{dark}: zero contrast faults")
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="narrow w=\{width} dark=\{dark}")
+        t.dispose()
+      }
+    }
+  })
+}

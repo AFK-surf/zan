@@ -51,7 +51,7 @@ test "sidebar grain covers and clips partial tiles while resizing" {
         t.draw()
         let images = t.drawn_images()
         let clips = t.drawn_image_clips()
-        for p in [(w - 1.0, 100.0), (100.0, h - 1.0), (w - 1.0, h - 1.0)] {
+        for p in [(w - 1.0, 100.0), (dmath::min(100.0, w / 2.0), h - 1.0), (w - 1.0, h - 1.0)] {
           let (x, y) = p
           let mut count = 0
           for i, image in images {

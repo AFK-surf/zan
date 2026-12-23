@@ -191,17 +191,54 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
   }
 }
 
-///| Minimum docked sidebar width (pt): `proto::SETTINGS_SIDEBAR_W_MIN` normally, and at least
-///| `inset + 4 * SP_32 + SP_8` (216pt) while macOS inset traffic lights sit in the sidebar's top row so the four
-///| 32pt navigation buttons never touch or overflow into the page column. Defaults `inset` to the live macOS
-///| traffic-light clearance so callers outside `shell_frame` stay aligned with the rendered sidebar.
+///| Minimum docked sidebar width (pt): `proto::SETTINGS_SIDEBAR_W_MIN` (80pt, traffic-lights-only / 1-column Essentials).
+///| Top-row action buttons smoothly wrap onto row 2 (and into a 2x2 grid on rows 2-3 below ~106pt on macOS),
+///| so the sidebar can resize all the way down to macOS traffic-light width without crowding any control.
 pub fn shell_sidebar_min_width(inset~ : Double = shell_live_traffic_light_inset()) -> Double {
-  if inset > 0.0 {
-    let need = inset + SP_32 * 4.0 + SP_8
-    if need > proto::SETTINGS_SIDEBAR_W_MIN { need } else { proto::SETTINGS_SIDEBAR_W_MIN }
-  } else {
-    proto::SETTINGS_SIDEBAR_W_MIN
+  let _ = inset
+  proto::SETTINGS_SIDEBAR_W_MIN
+}
+
+///| Whether the sidebar top row's action buttons wrap onto a second row at `inner_w` (the top bar's
+///| width inside the sidebar's side padding), using an 8pt hysteresis band to prevent boundary jitter.
+///| - macOS (`lead_pad > 0`, traffic lights on row 1): wraps when the buttons no longer fit beside the
+///|   traffic lights with 4pt breathing room (`lead_pad + ext_l + SP_32 * (1 or 4) + SP_4`).
+///| - Windows/Linux (`lead_pad == 0`): wraps Back/Forward/Reload to row 2 when all four 32pt buttons
+///|   cannot fit on row 1 (`4 * SP_32`), keeping Toggle Sidebar on row 1.
+pub fn shell_top_row_wraps(
+  inner_w : Double,
+  lead_pad : Double,
+  ext_l : Double,
+  nav_visible : Bool,
+  was_wrapped : Bool,
+) -> Bool {
+  if inner_w <= 0.0 {
+    return false
   }
+  let hyst = if was_wrapped { SP_8 } else { SP_0 }
+  if lead_pad > 0.0 {
+    let btns = if nav_visible { SP_32 * 4.0 } else { SP_32 }
+    inner_w < lead_pad + ext_l + btns + SP_4 + hyst
+  } else if nav_visible {
+    inner_w < SP_32 * 4.0 + hyst
+  } else {
+    false
+  }
+}
+
+///| Whether the wrapped macOS top-row buttons fold a second step into a 2x2 grid (rows 2 & 3)
+///| so all four buttons keep generous hit targets down to traffic-lights-only width (80pt).
+pub fn shell_top_row_wraps_grid(
+  inner_w : Double,
+  lead_pad : Double,
+  nav_visible : Bool,
+  was_grid : Bool,
+) -> Bool {
+  if inner_w <= 0.0 || lead_pad <= 0.0 || !nav_visible {
+    return false
+  }
+  let hyst = if was_grid { SP_8 } else { SP_0 }
+  inner_w < 96.0 + hyst
 }
 
 ///| The widest the docked sidebar is drawn in a window `window_w` wide: the stored bound
@@ -5883,8 +5920,15 @@ fn build_address_capsule(
         .height(view::Live::Is(Some(SHELL_ADDRESS_H)))
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .padding(view::Live::By(fn() { (if windows_flyout() { 7.0 } else { SP_10 }, SP_0, SP_4, SP_0) }))
-        .gap(view::Live::Is(SP_10))
+        .padding(view::Live::By(fn() {
+          let cw = cap.laid_size().0
+          let lead = if windows_flyout() { 7.0 } else if cw > 0.0 && cw < 92.0 { SP_6 } else { SP_10 }
+          (lead, SP_0, SP_4, SP_0)
+        }))
+        .gap(view::Live::By(fn() {
+          let cw = cap.laid_size().0
+          if cw > 0.0 && cw < 92.0 { SP_6 } else { SP_10 }
+        }))
         // Zen's identity icon: search magnifier when empty/no active tab, the site's own icon on HTTPS, a warning
         // shield on plain HTTP, and on internal/extension URLs the real icon when cached (else a globe).
         let sec_c = signals::computed(fn(_prev) -> OmniboxSecurity { model.omnibox_security() })
@@ -5980,7 +6024,10 @@ fn build_address_capsule(
         Some(h) => {
           let ready_fn = Some(fn() { fade_in.shown(acts) >= 0.5 })
           acts.show(
-            fn() { shell_url_copyable(model.active_url()) },
+            fn() {
+              let cw = cap.laid_size().0
+              shell_url_copyable(model.active_url()) && (cw <= 0.0 || cw >= 120.0)
+            },
             at_once=true,
             fn(page : view::View) -> Unit {
               let _ = page.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid()
@@ -6319,7 +6366,23 @@ fn build_sidebar_contents(
   // 2. Essentials (Zen's `.zen-essentials-container`): the columns Zen's grid takes (`shell_essentials_cols`), each
   //    tile 46pt tall with 8pt corners, 8pt apart (Zen's 4pt gap and each tile's 2pt margin: here 4pt round each).
   // (none in a private window: Arc's Incognito keeps no Favorites)
-  sb.show(fn() { model.favorites().length() > 0 && !shell_private_on() }, fn(fav_grid : view::View) -> Unit {
+  sb.show(fn() { model.favorites().length() > 0 && !shell_private_on() }, fn(fav_outer : view::View) -> Unit {
+    let fav_sc = view::Scroll::new()
+    let _ = fav_outer
+    .rigid()
+    .margin(view::Live::By(fn() {
+      let inset = if windows_flyout() { 3.0 } else { SP_0 }
+      (inset - SP_4, if windows_flyout() { 3.0 } else { SP_4 }, SP_0 - SP_4, SP_0)
+    }))
+    .max_height(view::Live::By(fn() {
+      let wh = sb.window_h()
+      if wh > 0.0 && dr.fav_cols(fav_outer, model.favorites().length()) == 1 {
+        Some(dmath::max(FAV_ROW_H * 2.0, (wh - 280.0) * 0.55))
+      } else {
+        None
+      }
+    }))
+    let _ = fav_outer.scrolls(fav_sc, fn(fav_grid : view::View) -> Unit {
     dr.favs.v = Some(fav_grid)
     let drop_t = shell_fade(fav_grid, fn() { dr.id.get() != "" && dr.fav_joins.get() }, duration_ms=MO_KEY_MS)
     let order_c = signals::computed(fn(_prev) -> Array[String] { fav_order(fav_ids(model.favorites()), dr.fav_aim.get()) })
@@ -6348,13 +6411,8 @@ fn build_sidebar_contents(
     let _ = fav_grid
     .row(view::Live::Is(true))
     .wraps(view::Live::Is(Some(SP_0)))
-    .rigid()
     // (its one Favorite held out of it: the room to bring it back to)
     .min_height(view::Live::By(fn() { if order_c.get().length() == 0 { Some(FAV_ROW_H) } else { None } }))
-    .margin(view::Live::By(fn() {
-      let inset = if windows_flyout() { 3.0 } else { SP_0 }
-      (inset - SP_4, if windows_flyout() { 3.0 } else { SP_4 }, SP_0 - SP_4, SP_0)
-    }))
     .radius(view::Live::Is(SP_8 + SP_4))
     .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), drop_t()) }))
     // (the tiles in the drag's order, the place open for a tab an empty one, "", and one held out of the grid last)
@@ -6607,6 +6665,7 @@ fn build_sidebar_contents(
       at_once=true,
     )
     })
+    }, slop=ui::touch_slop(), fill=false, fades=true)
   })
 
   // 2b. The Space's name over its pinned tabs (Zen's `.zen-current-workspace-indicator`, Arc's Space title): 44pt, 17pt
@@ -7944,7 +8003,10 @@ fn build_space_carousel_bar(
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .height(view::Live::Is(Some(SP_32)))
     .margin(view::Live::Is((SP_0 - SP_2, SP_0, SP_0, SP_0)))
-    .gap(view::Live::Is(SP_4))
+    .gap(view::Live::By(fn() {
+      let ww = sb.window_w()
+      if ww > 0.0 && ww < 104.0 { SP_2 } else { SP_4 }
+    }))
     .rigid()
     match leading_slot {
       Some(cb) => cb(bar)
@@ -8583,17 +8645,74 @@ pub fn build_embedded_sidebar(
       let sb_hovered = signals::computed(fn(_prev) -> Bool { sb.pointed() || sb.pointed_in() })
 
       // Top row: macOS traffic-light clearance + flat nav controls + draggable spacer.
+      // Below the single-row width threshold, action buttons smoothly glide onto a second row
+      // (same View nodes interpolated via `wrap_way`, zero unmount/remount or frame jumps).
       let _ = sb.box(fn(top : view::View) -> Unit {
+        let top_row2_h : Double = SP_32
+        let top_row3_h : Double = 30.0
+        let top_wrap_ms : Double = 180.0
+        let nav_visible = match show_nav {
+          Some(f) => f
+          None => fn() { true }
+        }
+        let extra_left = match top_leading_reserved {
+          Some(f) => f
+          None => fn() { 0.0 }
+        }
+        let extra_right = match top_trailing_reserved {
+          Some(f) => f
+          None => fn() { 0.0 }
+        }
+        let top_inner_w = fn() -> Double {
+          let ww = root.window_w() - eff_trailing_seam()
+          let eff_w = if ww > 0.0 { ww } else { 240.0 }
+          dmath::max(SP_0, eff_w - SP_8 - eff_trailing_inset())
+        }
+        let top_lead_pad = fn() -> Double {
+          let inset = eff_leading_inset()
+          if inset > SP_8 { inset - SP_8 } else { SP_0 }
+        }
+        let wrap_on : signals::Signal[Bool] = signals::signal(signals::untracked(fn() {
+          shell_top_row_wraps(top_inner_w(), top_lead_pad(), extra_left(), nav_visible(), false)
+        }))
+        let grid_on : signals::Signal[Bool] = signals::signal(signals::untracked(fn() {
+          shell_top_row_wraps_grid(top_inner_w(), top_lead_pad(), nav_visible(), false)
+        }))
+        let wrap_way = motion::NodeWay::new(if wrap_on.untracked() { 1.0 } else { 0.0 })
+        let grid_way = motion::NodeWay::new(if grid_on.untracked() { 1.0 } else { 0.0 })
+        top.reacts(fn() { (top_inner_w(), top_lead_pad(), extra_left(), nav_visible()) }, fn(st : (Double, Double, Double, Bool)) -> Unit {
+          let (iw, lp, el, nv) = st
+          let prev = wrap_on.untracked()
+          let next = shell_top_row_wraps(iw, lp, el, nv, prev)
+          if next != prev {
+            wrap_on.set(next)
+            let to = if next { 1.0 } else { 0.0 }
+            if !frame_built.v || ui::reduced_motion() {
+              wrap_way.put(to)
+            } else {
+              shell_go(wrap_way, top, to, top_wrap_ms, ease=shell_ease())
+            }
+          }
+          let prev_g = grid_on.untracked()
+          let next_g = shell_top_row_wraps_grid(iw, lp, nv, prev_g)
+          if next_g != prev_g {
+            grid_on.set(next_g)
+            let to_g = if next_g { 1.0 } else { 0.0 }
+            if !frame_built.v || ui::reduced_motion() {
+              grid_way.put(to_g)
+            } else {
+              shell_go(grid_way, top, to_g, top_wrap_ms, ease=shell_ease())
+            }
+          }
+        }, at_start=false)
+        let wrap_t = fn() -> Double { wrap_way.shown(top) }
+        let grid_t = fn() -> Double { grid_way.shown(top) }
+        let lerp = fn(a : Double, b : Double, t : Double) -> Double { a + (b - a) * t }
+
         let _ = top
-        .row(view::Live::Is(true))
-        .height(view::Live::By(fn() { Some(toolbar_height() + lights_pad()) }))
+        .height(view::Live::By(fn() { Some(toolbar_height() + lights_pad() + top_row2_h * wrap_t() + top_row3_h * grid_t()) }))
         .margin(view::Live::Is((SP_0, SP_0, SP_0, SP_4)))
         .shrink(view::Live::Is(0.0))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .padding(view::Live::By(fn() {
-          let inset = eff_leading_inset()
-          ((if inset > SP_8 { inset - SP_8 } else { SP_0 }), lights_pad(), SP_0, SP_0)
-        }))
         .moves_window(view::Live::Is(true))
         .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label="Browser Toolbar"))))
         // (given up to what the host lays over the sidebar: ShellCover)
@@ -8605,10 +8724,67 @@ pub fn build_embedded_sidebar(
           None => ()
         }
 
+        match on_drag_rect {
+          Some(report_drag) => {
+            top.reacts(fn() {
+              let wrapped = wrap_on.get()
+              let buttons = extra_right()
+              let nav_w = if nav_visible() && !wrapped { SP_32 * 3.0 } else { 0.0 }
+              let trailing = eff_trailing_inset() + nav_w + (if !wrapped && buttons > 0.0 { buttons } else { 0.0 })
+              let toggle_on_row1 = !wrapped || top_lead_pad() <= 0.0
+              ((root.window_w() - eff_trailing_seam(), eff_leading_inset(), eff_top_inset(), trailing), extra_left(), toolbar_height() + lights_pad(), covered(), toggle_on_row1)
+            }, fn(state : ((Double, Double, Double, Double), Double, Double, Bool, Bool)) -> Unit {
+              let (quad, ext_l, row_h, under_cover, toggle_on_row1) = state
+              let (ww, inset, top_y, ext_r) = quad
+              let eff_w = if ww > 0.0 { ww } else { 240.0 }
+              let lead = if inset > SP_8 { inset } else { SP_8 }
+              let rx = lead + (if toggle_on_row1 { (if ext_l > 0.0 { ext_l } else { 0.0 }) + SP_32 } else { 0.0 })
+              let rw = if !under_cover && eff_w > rx + ext_r { eff_w - rx - ext_r } else { 0.0 }
+              report_drag(rx, top_y, rw, row_h)
+            })
+          }
+          None => ()
+        }
+
         // (what the host puts before the sidebar toggle: Zen's `...` app menu button)
         match top_leading_slot {
-          Some(f) => f(top)
+          Some(f) => {
+            let _ = top.box(fn(lead_host : view::View) -> Unit {
+              let _ = lead_host
+              .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
+              .offset(view::Live::By(fn() { (top_lead_pad(), lights_pad()) }))
+              .height(view::Live::By(fn() { Some(toolbar_height()) }))
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              f(lead_host)
+            })
+          }
           None => ()
+        }
+
+        let toggle_geom = fn() -> (Double, Double, Double, Double) {
+          let t = wrap_t()
+          let g = grid_t()
+          let iw = top_inner_w()
+          let lp = top_lead_pad()
+          let el = extra_left()
+          let th = toolbar_height()
+          let y0 = lights_pad()
+          let x0 = lp + el
+          if lp > 0.0 {
+            let w1_row = if nav_visible() && iw < SP_32 * 4.0 { dmath::max(20.0, iw / 4.0) } else { SP_32 }
+            let w1_grid = dmath::max(24.0, iw / 2.0)
+            let w1 = lerp(w1_row, w1_grid, g)
+            let x1 = SP_0
+            let y1 = y0 + th
+            let h1 = lerp(top_row2_h, top_row3_h, g)
+            // Gentle arc: drop below the green traffic light before sliding left (and slide right before rising back).
+            let tx = t * t
+            let ty = 1.0 - (1.0 - t) * (1.0 - t)
+            (lerp(x0, x1, tx), lerp(y0, y1, ty), lerp(SP_32, w1, t), lerp(th, h1, t))
+          } else {
+            (x0, y0, SP_32, th)
+          }
         }
         let _ = shell_frame_icon_btn(
           top,
@@ -8616,54 +8792,55 @@ pub fn build_embedded_sidebar(
           "Toggle Sidebar",
           ICON_SIDEBAR,
           fn() { emit(ShellIntent::ToggleSidebar) },
-        ).shrink(1.0)
-        let nav_visible = match show_nav {
-          Some(f) => f
-          None => fn() { true }
-        }
-        let _ = top.box(fn(spacer : view::View) -> Unit {
-          let _ = spacer
-          .grow(view::Live::Is(1.0))
-          .basis(view::Live::Is(Some(0.0)))
-          .min_width(view::Live::Is(Some(0.0)))
-          .height(view::Live::By(fn() { Some(toolbar_height()) }))
-          match on_drag_rect {
-            Some(report_drag) => {
-              let extra_right = match top_trailing_reserved {
-                Some(f) => f
-                None => fn() { 0.0 }
-              }
-              let extra_left = match top_leading_reserved {
-                Some(f) => f
-                None => fn() { 0.0 }
-              }
-              spacer.reacts(fn() {
-                let buttons = extra_right()
-                let nav_w = if nav_visible() { SP_32 * 3.0 } else { 0.0 }
-                let trailing = eff_trailing_inset() + nav_w + (if buttons > 0.0 { buttons } else { 0.0 })
-                ((root.window_w() - eff_trailing_seam(), eff_leading_inset(), eff_top_inset(), trailing), extra_left(), toolbar_height() + lights_pad(), covered())
-              }, fn(state : ((Double, Double, Double, Double), Double, Double, Bool)) -> Unit {
-                let (quad, ext_l, row_h, under_cover) = state
-                let (ww, inset, top_y, ext_r) = quad
-                let eff_w = if ww > 0.0 { ww } else { 240.0 }
-                let lead = if inset > SP_8 { inset } else { SP_8 }
-                let rx = lead + (if ext_l > 0.0 { ext_l } else { 0.0 }) + SP_32
-                let rw = if !under_cover && eff_w > rx + ext_r { eff_w - rx - ext_r } else { 0.0 }
-                report_drag(rx, top_y, rw, row_h)
-              })
-            }
-            None => ()
-          }
-        })
+          width_by=fn() { toggle_geom().2 },
+          height_by=fn() { toggle_geom().3 },
+        )
+        .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
+        .offset(view::Live::By(fn() { let g = toggle_geom(); (g.0, g.1) }))
+
         let reload_spin = ShellSpin::new()
         let stops = fn() { model.loading() && !reload_spin.turning() }
         top.reacts(model.active_tab_id, fn(_ : String) -> Unit { reload_spin.cancel() }, at_start=false)
+        let nav_btn_geom = fn(idx : Int) -> (Double, Double, Double, Double) {
+          let t = wrap_t()
+          let g = grid_t()
+          let iw = top_inner_w()
+          let lp = top_lead_pad()
+          let el = extra_left()
+          let er = extra_right()
+          let th = toolbar_height()
+          let y0 = lights_pad()
+          let base_x0 = dmath::max(lp + el + SP_32, iw - er - SP_32 * 3.0)
+          let x0 = base_x0 + idx.to_double() * SP_32
+          let y1_row = y0 + th
+          let (x1, y1, w1, h1) = if lp > 0.0 {
+            let (xr, wr) = if iw >= SP_32 * 4.0 {
+              (iw - SP_32 * 3.0 + idx.to_double() * SP_32, SP_32)
+            } else {
+              let bw = dmath::max(20.0, iw / 4.0)
+              ((idx + 1).to_double() * bw, bw)
+            }
+            // 2x2 grid below ~106pt: row 2 = Toggle | Reload, row 3 = Back | Forward.
+            let half = dmath::max(24.0, iw / 2.0)
+            let (xg, yg) = if idx == 0 {
+              (SP_0, y1_row + top_row3_h)
+            } else if idx == 1 {
+              (half, y1_row + top_row3_h)
+            } else {
+              (half, y1_row)
+            }
+            (lerp(xr, xg, g), lerp(y1_row, yg, g), lerp(wr, half, g), lerp(top_row2_h, top_row3_h, g))
+          } else {
+            let bw = dmath::min(SP_32, dmath::max(20.0, iw / 3.0))
+            let gap = if iw > bw * 3.0 { (iw - bw * 3.0) / 2.0 } else { SP_0 }
+            (idx.to_double() * (bw + gap), y1_row, bw, top_row2_h)
+          }
+          (lerp(x0, x1, t), lerp(y0, y1, t), lerp(SP_32, w1, t), lerp(th, h1, t))
+        }
         top.show(nav_visible, at_once=true, fn(nav : view::View) -> Unit {
           let _ = nav
-          .row(view::Live::Is(true))
-          .shrink(view::Live::Is(1.0))
-          .min_width(view::Live::Is(Some(0.0)))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
+          .points(view::Live::Is(false))
           let _ = shell_frame_icon_btn(
             nav,
             model,
@@ -8671,7 +8848,11 @@ pub fn build_embedded_sidebar(
             ICON_BACK,
             fn() { emit(ShellIntent::GoBack) },
             disabled=fn() { !model.can_back() },
-          ).shrink(1.0)
+            width_by=fn() { nav_btn_geom(0).2 },
+            height_by=fn() { nav_btn_geom(0).3 },
+          )
+          .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
+          .offset(view::Live::By(fn() { let g = nav_btn_geom(0); (g.0, g.1) }))
           let _ = shell_frame_icon_btn(
             nav,
             model,
@@ -8679,7 +8860,11 @@ pub fn build_embedded_sidebar(
             ICON_FORWARD,
             fn() { emit(ShellIntent::GoForward) },
             disabled=fn() { !model.can_forward() },
-          ).shrink(1.0)
+            width_by=fn() { nav_btn_geom(1).2 },
+            height_by=fn() { nav_btn_geom(1).3 },
+          )
+          .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
+          .offset(view::Live::By(fn() { let g = nav_btn_geom(1); (g.0, g.1) }))
           let _ = shell_frame_icon_btn(
             nav,
             model,
@@ -8697,10 +8882,24 @@ pub fn build_embedded_sidebar(
             icon_by=fn() { if stops() { ICON_CLOSE } else { ICON_RELOAD } },
             disabled=fn() { model.active_tab_id() == "" },
             spin=reload_spin,
-          ).shrink(1.0)
+            width_by=fn() { nav_btn_geom(2).2 },
+            height_by=fn() { nav_btn_geom(2).3 },
+          )
+          .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
+          .offset(view::Live::By(fn() { let g = nav_btn_geom(2); (g.0, g.1) }))
         })
         match top_trailing_slot {
-          Some(build_trailing) => build_trailing(top)
+          Some(build_trailing) => {
+            let _ = top.box(fn(trail_host : view::View) -> Unit {
+              let _ = trail_host
+              .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_0), None))
+              .offset(view::Live::By(fn() { (SP_0, lights_pad()) }))
+              .height(view::Live::By(fn() { Some(toolbar_height()) }))
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              build_trailing(trail_host)
+            })
+          }
           None => ()
         }
       })
