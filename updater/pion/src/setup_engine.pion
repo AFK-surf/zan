@@ -32,14 +32,46 @@ fn setup_fail(engine : SetupEngine, code : Int, reason : String) -> Result[Unit,
   Err(reason)
 }
 
-fn setup_remove(w : World, path : String, dir : Bool = false) -> Result[Unit, String] {
-  if dir && !setup_root_exists(w, path)? { return Ok(()) }
-  if !dir && fs::lstat(w, path) is Ok(info) && (info.reparse_tag != 0 || !(info.kind is fs::FileKind::File)) {
+fn setup_remove_backoff_ms() -> Array[Int] {
+  [0, 50, 100, 150, 250, 450]
+}
+
+fn setup_remove_guard(w : World, path : String, dir : Bool) -> Result[Bool, String] {
+  if dir { return setup_root_exists(w, path) }
+  if fs::lstat(w, path) is Ok(info) && (info.reparse_tag != 0 || !(info.kind is fs::FileKind::File)) {
     return Err("unsafe file for removal: " + path)
   }
-  let result = if dir { fs::remove_all(w, path) } else { fs::remove_file(w, path) }
-  if result is Err(e) && !ioerr::is_not_found(e) { return Err(e.message) }
-  Ok(())
+  Ok(true)
+}
+
+fn setup_remove_with(
+  w : World,
+  path : String,
+  dir : Bool,
+  remove : () -> Result[Unit, ioerr::IoError],
+  sleep : (Int) -> Unit,
+) -> Result[Unit, String] {
+  let mut attempts = 0
+  let mut last_err = ""
+  for delay in setup_remove_backoff_ms() {
+    if delay > 0 { sleep(delay) }
+    if !setup_remove_guard(w, path, dir)? { return Ok(()) }
+    attempts += 1
+    match remove() {
+      Ok(_) => return Ok(())
+      Err(e) => {
+        if ioerr::is_not_found(e) { return Ok(()) }
+        last_err = e.message
+      }
+    }
+  }
+  Err("remove " + path + " failed after " + attempts.to_string() + " attempts: " + last_err)
+}
+
+fn setup_remove(w : World, path : String, dir : Bool = false) -> Result[Unit, String] {
+  setup_remove_with(w, path, dir, fn() -> Result[Unit, ioerr::IoError] {
+    if dir { fs::remove_all(w, path) } else { fs::remove_file(w, path) }
+  }, fn(ms : Int) { sleep_ms(w, ms) })
 }
 
 fn setup_atomic(path : String, text : String) -> Result[Unit, String] {

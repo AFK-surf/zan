@@ -1,5 +1,6 @@
 import "fs"
 import "fs_ops"
+import "ioerr"
 import "os"
 import "rand"
 import "tar"
@@ -404,4 +405,92 @@ test "Setup production waits and independent E2E overrides" (w : World) {
   debug_assert(normal.idle_wait_ms == 15000 && normal.mutex_wait_ms == 5000, "production waits")
   let fast = setup_windows_engine(w, host, pipe, "unused", opts, true, "unused", idle_wait_ms=450, mutex_wait_ms=600)
   debug_assert(fast.idle_wait_ms == 450 && fast.mutex_wait_ms == 600, "independent wait budgets")
+}
+
+test "setup_remove retries transient locks, accepts mid-retry disappearance, fails fast on unsafe files, and preserves rc=15" (w : World) {
+  let tmp = mk_tmp(w, "remove-retry")
+  let target = path_join(tmp, "ZanLauncher.exe")
+  write_fake(w, target, "launcher")
+
+  // 1. Transient lock: first 2 attempts fail, 3rd succeeds with exact backoff.
+  let sleeps1 : Array[Int] = []
+  let mut calls1 = 0
+  let r1 = setup_remove_with(w, target, false, fn() -> Result[Unit, ioerr::IoError] {
+    calls1 += 1
+    if calls1 < 3 { Err(ioerr::new(ioerr::ErrorKind::PermissionDenied, "Access is denied")) } else { Ok(()) }
+  }, fn(ms : Int) { sleeps1.push(ms) })
+  must_ok(r1)
+  debug_assert(calls1 == 3 && sleeps1 == [50, 100], "transient lock retries and succeeds on 3rd attempt")
+
+  // 2. File disappears during retry: 1st attempt fails, 2nd returns NotFound -> Ok(()).
+  let sleeps2 : Array[Int] = []
+  let mut calls2 = 0
+  let r2 = setup_remove_with(w, target, false, fn() -> Result[Unit, ioerr::IoError] {
+    calls2 += 1
+    if calls2 == 1 {
+      Err(ioerr::new(ioerr::ErrorKind::PermissionDenied, "Access is denied"))
+    } else {
+      Err(ioerr::new(ioerr::ErrorKind::NotFound, "not found"))
+    }
+  }, fn(ms : Int) { sleeps2.push(ms) })
+  must_ok(r2)
+  debug_assert(calls2 == 2 && sleeps2 == [50], "mid-retry disappearance succeeds immediately")
+
+  // 3. Persistent lock: all 6 attempts fail -> Err with path, attempt count, and cause.
+  let sleeps3 : Array[Int] = []
+  let mut calls3 = 0
+  let r3 = setup_remove_with(w, target, false, fn() -> Result[Unit, ioerr::IoError] {
+    calls3 += 1
+    Err(ioerr::new(ioerr::ErrorKind::PermissionDenied, "Access is denied"))
+  }, fn(ms : Int) { sleeps3.push(ms) })
+  debug_assert(calls3 == 6 && sleeps3 == [50, 100, 150, 250, 450], "persistent lock exhausts bounded backoff")
+  match r3 {
+    Ok(_) => panic("persistent lock must fail")
+    Err(msg) => debug_assert(
+      msg.contains(target) && msg.contains("6 attempts") && msg.contains("Access is denied"),
+      "diagnostic includes path, attempts, and cause",
+    )
+  }
+
+  // 4. Reparse point / unsafe file: fail-fast on first check without calling remove or sleep.
+  let dir_target = path_join(tmp, "not-a-file")
+  must_ok(io_result(fs::create_dir_all(w, dir_target)))
+  let link_target = path_join(tmp, "link-file")
+  must_ok(io_result(fs::symlink_file(w, target, link_target)))
+  for unsafe_path in [dir_target, link_target] {
+    let sleeps_u : Array[Int] = []
+    let mut calls_u = 0
+    let ru = setup_remove_with(w, unsafe_path, false, fn() -> Result[Unit, ioerr::IoError] {
+      calls_u += 1
+      Ok(())
+    }, fn(ms : Int) { sleeps_u.push(ms) })
+    debug_assert(calls_u == 0 && sleeps_u.is_empty(), "unsafe file never invokes remove or sleep")
+    match ru {
+      Ok(_) => panic("unsafe file must fail")
+      Err(msg) => debug_assert(msg == "unsafe file for removal: " + unsafe_path, "exact unsafe file error")
+    }
+  }
+  let dir_link = path_join(tmp, "link-dir")
+  must_ok(io_result(fs::symlink_dir(w, dir_target, dir_link)))
+  let sleeps_dl : Array[Int] = []
+  let mut calls_dl = 0
+  let rdl = setup_remove_with(w, dir_link, true, fn() -> Result[Unit, ioerr::IoError] {
+    calls_dl += 1
+    Ok(())
+  }, fn(ms : Int) { sleeps_dl.push(ms) })
+  debug_assert(calls_dl == 0 && sleeps_dl.is_empty() && rdl.is_err(), "unsafe dir symlink fails fast")
+
+  // 5. Machine uninstall preserves rc=15 and retry markers when root file removal fails.
+  let root = path_join(tmp, "Zan")
+  write_fake(w, path_join(root, "Application/chrome.exe"), "app")
+  must_ok(io_result(fs::create_dir_all(w, path_join(root, "ZanLauncher.exe"))))
+  write_fake(w, path_join(root, "Uninstall.exe"), "uninst")
+  write_fake(w, path_join(root, ".zan-installed"), "zan=1.0.0\r\nlayout=machine-application-v1\r\n")
+  let engine = setup_fixture(w, root, true, "", [])
+  let uninstall_res = setup_uninstall_machine(w, engine)
+  debug_assert(uninstall_res.is_err() && engine.code == 15, "machine uninstall keeps rc=15 on removal failure")
+  debug_assert(win_regular(w, path_join(root, ".zan-installed")), ".zan-installed remains for retry")
+  debug_assert(win_regular(w, path_join(root, "Uninstall.exe")), "Uninstall.exe remains for retry")
+
+  let _ = fs::remove_all(w, tmp)
 }
