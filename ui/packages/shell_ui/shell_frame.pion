@@ -77,6 +77,10 @@ pub struct ShellHostHooks {
   ///| A secondary press on the tab list's empty end, under its last row (never on a row or a button: each row's menu
   ///| is its own, or none): the host's menu for the Space there, from the list and where it was pressed.
   pub on_list_blank_menu : Option[(view::View, view::Menu) -> Unit]
+  ///| A Space's icon in the foot asked for its menu (a secondary press on it; the Menu key or Shift+F10 with the
+  ///| keys on it): the Space's id, its icon, where it was asked, and whether the keys asked. Without it the icons
+  ///| have no menu.
+  pub on_space_icon_menu : Option[(String, view::View, view::Menu, Bool) -> Unit]
   pub on_tab_count_click : Option[() -> Unit]
   pub hide_demo_export_pdf : Bool
   pub peek_can_back : Option[() -> Bool]
@@ -109,6 +113,8 @@ pub struct ShellHostHooks {
   pub space_page : Option[(String) -> ShellSpacePage]
   ///| While it holds, two fingers across the sidebar sweep no Space (a menu or a panel of the host's over it).
   pub space_swipe_held : Option[() -> Bool]
+  ///| A menu opened from the sidebar is up: while it holds, no Space's tip opens beside it.
+  pub menu_open : Option[() -> Bool]
 }
 
 ///| What a pinned tab's row does besides a tab's, each by its session id.
@@ -170,6 +176,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_space_icon_view: None,
     space_icon_picker_open: None,
     on_list_blank_menu: None,
+    on_space_icon_menu: None,
     on_tab_count_click: None,
     hide_demo_export_pdf: false,
     peek_can_back: None,
@@ -188,6 +195,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     sidebar_takeover: None,
     space_page: None,
     space_swipe_held: None,
+    menu_open: None,
   }
 }
 
@@ -6243,6 +6251,7 @@ fn build_sidebar_contents(
   let space_tips = space_tips_new()
   sidebar_tips.on_open.v = fn() { space_tips.group.dismiss() }
   space_tips.on_open.v = fn() { sidebar_tips.dismiss() }
+  space_tips.held = fn() { hooks is Some(h) && h.menu_open is Some(f) && f() }
   let tips_blocked = fn() -> Bool {
     !ui::this_window_visible() ||
     dr.id.get() != "" ||
@@ -6301,6 +6310,7 @@ fn build_sidebar_contents(
     space_tips.on_open.v = fn() { () }
     sidebar_tips.enabled = fn() { false }
     space_tips.enabled = fn() { false }
+    space_tips.held = fn() { false }
     sidebar_tips.entries.clear()
     space_tips.anchors.v = []
   })
@@ -7806,7 +7816,8 @@ fn build_sidebar_contents(
 
   // 5. Space bar: optional host leading pill(s), the Spaces' icons in the center (the active one in its color), and
   //    trailing search/action icon(s) on the right — one clean 40pt row.
-  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, trailing_seam=trailing_seam, swipe~, covered~, space_tips=Some(space_tips), space_tip_external=space_tip_external)
+  let on_icon_menu = match hooks { Some(h) => h.on_space_icon_menu; None => None }
+  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, trailing_seam=trailing_seam, swipe~, covered~, space_tips=Some(space_tips), space_tip_external=space_tip_external, on_icon_menu~)
 
   // 5b. Sidebar hover tooltips (Direction C, opaque Space-adaptive cards), outside scroll clip and below drag ghost.
   sidebar_tips.layer(outer, model, trailing_seam=trailing_seam)
@@ -7990,6 +8001,7 @@ fn build_space_carousel_bar(
   covered~ : () -> Bool = fn() { false },
   space_tips~ : Option[SpaceTips] = None,
   space_tip_external~ : Option[SpaceTipExternal] = None,
+  on_icon_menu~ : Option[(String, view::View, view::Menu, Bool) -> Unit] = None,
 ) -> Unit {
   let tips = match space_tips { Some(t) => t; None => space_tips_new() }
   // (under a cover only the leading button stays: the Spaces and the trailing buttons go with the sidebar)
@@ -8020,7 +8032,7 @@ fn build_space_carousel_bar(
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
-      space_bar(spaces, model, emit, tips~, strip_w=fn() { given.width() }, swipe~)
+      space_bar(spaces, model, emit, tips~, strip_w=fn() { given.width() }, swipe~, on_icon_menu~)
     })
     let _ = strip
     .grow(view::Live::Is(1.0))
