@@ -1047,7 +1047,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
       if (RemoteHostWin::Get().omnibox_delta()) loader->capabilities_ |= ZAN_INVAR_CAP_OMNIBOX_DELTA;
       if (RemoteHostWin::Get().split_header()) loader->capabilities_ |= ZAN_INVAR_CAP_SPLIT_HEADER;
       loader->capabilities_ |=
-          RemoteHostWin::Get().ui_capabilities() & ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL;
+          RemoteHostWin::Get().ui_capabilities() &
+          (ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL | ZAN_INVAR_CAP_FOLDER_DELETE_ASK);
       loader->loaded_ = true;
     }
   }

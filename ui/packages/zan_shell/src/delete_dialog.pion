@@ -122,7 +122,7 @@ fn zan_delete_on(store : SidebarStore) -> Bool {
 /// `deleteSpace` or `deleteFolder`, once. An ask goes with the overlay it was shown in: closed, or opened anew for
 /// something else, and with the window, as its overlay is taken down. What it asks about gone under it (or the last
 /// Space left), it closes that overlay, which has nothing else to show. A host that opens the overlay for the dialog
-/// itself names the Space (`initialQuery`: the redo of a deletion).
+/// itself names the Space or the folder (`initialQuery`: the redo of a deletion).
 fn build_zan_delete_dialog(root : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
   let shown_seq : signals::Ref[Option[Int]] = ui::ref_new(None)
   let host_seq : signals::Ref[Int] = ui::ref_new(-1)
@@ -140,12 +140,20 @@ fn build_zan_delete_dialog(root : view::View, store : SidebarStore, dark_by : ()
       let (open, seq, intent, what, there) = now
       if what is None {
         shown_seq.v = None
-        // The host's own ask (the redo of a Space deletion): its overlay opened for the dialog on the Space it names,
-        // once for that opening.
+        // The host's own ask (the redo of a deletion): its overlay opened for the dialog on the Space or the folder it
+        // names, once for that opening.
         let named = store.overlay_initial_query.v
-        if open && intent == ZAN_SPACE_DELETE_INTENT && named != "" && host_seq.v != seq {
+        let by_host : Option[ZanDeleteAsk] = if named == "" {
+          None
+        } else if intent == ZAN_SPACE_DELETE_INTENT {
+          Some(ZanDeleteAsk::Space(named))
+        } else if intent == ZAN_FOLDER_DELETE_INTENT {
+          Some(ZanDeleteAsk::Folder(named))
+        } else {
+          None
+        }
+        if open && host_seq.v != seq && by_host is Some(asked) {
           host_seq.v = seq
-          let asked = ZanDeleteAsk::Space(named)
           if signals::untracked(fn() { zan_delete_named(store, asked) is Some(_) }) {
             zan_delete_ask_put(store.snapshot.untracked().window_id, Some(asked))
           } else {

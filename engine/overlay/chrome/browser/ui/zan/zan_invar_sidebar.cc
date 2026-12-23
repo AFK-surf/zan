@@ -6457,80 +6457,27 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         Reply(reply_surface_id, req_id, false, base::Value("missing_id"));
         return;
       }
-      std::set<std::string> deleted_ids = {*id};
-      if (cached_favorites_profile_id_ == pid) {
-        bool grew = true;
-        while (grew) {
-          grew = false;
-          for (const base::Value& fitem : cached_folders_) {
-            if (const base::DictValue* fd = fitem.GetIfDict()) {
-              const std::string* fid = fd->FindString("id");
-              const std::string* fpar = fd->FindString("parentId");
-              if (fid && !fid->empty() && fpar &&
-                  deleted_ids.contains(*fpar) &&
-                  deleted_ids.insert(*fid).second) {
-                grew = true;
-              }
-            }
-          }
-        }
+      // Deleted as it is saved, its subfolders with it, on the store's FIFO
+      // io_runner_ (a window that has not read them yet deletes them all the
+      // same), and recorded for undo. `onlyIfEmpty` is its menu's Unpack,
+      // which asked nothing as it saw nothing saved in it: with something put
+      // in it since (another window's), nothing is deleted and it is asked
+      // about instead.
+      const std::optional<bool> seen_empty = params.FindBool("onlyIfEmpty");
+      bool only_if_empty = seen_empty.value_or(false);
+      // A UI library from before `onlyIfEmpty` (it is one without
+      // ZAN_INVAR_CAP_FOLDER_DELETE_ASK) does not say what it saw: what this
+      // window last read of the folder stands in. Holding something saved,
+      // its deletion was asked about there (its dialog, or an older menu's
+      // own confirm row) or is Settings' trash; else it goes only while
+      // nothing is saved in it.
+      if (!seen_empty && !ZanInvarLoader::ForSidebar()->HasCapability(
+                             ZAN_INVAR_CAP_FOLDER_DELETE_ASK)) {
+        bool holds = false;
+        FindFolder(pid, *id, &holds);
+        only_if_empty = !holds;
       }
-      base::ListValue removes;
-      for (const std::string& did : deleted_ids) {
-        removes.Append(did);
-      }
-      base::DictValue folder_op;
-      folder_op.Set("remove", std::move(removes));
-      base::DictValue ops;
-      ops.Set("folders", std::move(folder_op));
-      if (cached_favorites_profile_id_ == pid) {
-        base::DictValue meta_upserts;
-        for (const auto [url_key, meta_val] : cached_tab_meta_by_url_) {
-          const base::DictValue* md = meta_val.GetIfDict();
-          const std::string* fid = md ? md->FindString("folderId") : nullptr;
-          if (fid && deleted_ids.contains(*fid)) {
-            base::DictValue copy = md->Clone();
-            copy.Set("folderId", "");
-            meta_upserts.Set(url_key, std::move(copy));
-          }
-        }
-        if (!meta_upserts.empty()) {
-          base::DictValue meta_op;
-          meta_op.Set("upsert", std::move(meta_upserts));
-          ops.Set("tabMetaByUrl", std::move(meta_op));
-        }
-      }
-      base::DictValue patch;
-      patch.Set("__ops", std::move(ops));
-      store->WriteProfile(
-          pid, std::move(patch), reinterpret_cast<uintptr_t>(this),
-          base::BindOnce(
-              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-                 std::string target_pid, std::set<std::string> deleted_set,
-                 bool ok, uint64_t /*ver*/, std::string err,
-                 base::DictValue /*applied*/) {
-                if (!self) {
-                  return;
-                }
-                if (ok) {
-                  if (auto p_it =
-                          self->tab_placements_by_profile_.find(target_pid);
-                      p_it != self->tab_placements_by_profile_.end()) {
-                    for (auto& [tid, pl] : p_it->second) {
-                      if (deleted_set.contains(pl.folder_id)) {
-                        pl.folder_id.clear();
-                      }
-                    }
-                  }
-                  self->SaveSessionPlacements();
-                  self->PushSnapshot();
-                }
-                self->Reply(
-                    sid, rid, ok,
-                    ok ? base::Value(true) : base::Value(std::move(err)));
-              },
-              weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid,
-              std::move(deleted_ids)));
+      DeleteFolderForUser(pid, *id, only_if_empty, std::move(send_write_reply));
       return;
     }
 
@@ -7915,6 +7862,204 @@ void ZanInvarSidebar::CloseTabsForDeletedSpace(
   }
 }
 
+// A folder's deletion recorded, undone and redone (zan_tab_undo_policy.h).
+bool ZanInvarSidebar::FindFolder(const std::string& pid,
+                                 const std::string& folder_id,
+                                 bool* holds) const {
+  bool found = false;
+  bool holds_any = false;
+  if (cached_favorites_profile_id_ == pid && !folder_id.empty()) {
+    for (const base::Value& fitem : cached_folders_) {
+      const base::DictValue* fd = fitem.GetIfDict();
+      const std::string* fid = fd ? fd->FindString("id") : nullptr;
+      const std::string* parent = fd ? fd->FindString("parentId") : nullptr;
+      if (fid && *fid == folder_id) {
+        found = true;
+        const base::ListValue* items = fd->FindList("items");
+        holds_any = holds_any || (items && !items->empty());
+      } else if (parent && *parent == folder_id) {
+        holds_any = true;
+      }
+    }
+  }
+  if (holds) {
+    *holds = found && holds_any;
+  }
+  return found;
+}
+
+void ZanInvarSidebar::TakeFolderWrite(const std::string& pid,
+                                      const base::DictValue& applied) {
+  if (cached_favorites_profile_id_ != pid) {
+    return;
+  }
+  if (const base::ListValue* folders = applied.FindList("folders")) {
+    cached_folders_ = folders->Clone();
+  }
+  if (const base::DictValue* meta = applied.FindDict("tabMetaByUrl")) {
+    cached_tab_meta_by_url_ = meta->Clone();
+  }
+}
+
+void ZanInvarSidebar::DeleteFolderForUser(const std::string& pid,
+                                          const std::string& folder_id,
+                                          bool only_if_empty,
+                                          ZanSharedStore::WriteCallback done) {
+  ZanSharedStore::GetInstance()->DeleteFolder(
+      pid, folder_id, only_if_empty, reinterpret_cast<uintptr_t>(this),
+      base::BindOnce(
+          [](base::WeakPtr<ZanInvarSidebar> self, std::string target_pid,
+             std::string target_id, ZanSharedStore::WriteCallback done,
+             bool ok, uint64_t ver, std::string err, base::DictValue applied) {
+            if (self && ok) {
+              self->OnFolderDeletedByUser(target_pid, applied);
+            } else if (self && err == "folder_not_empty" &&
+                       self->GetActiveProfileId() == target_pid) {
+              // Seen empty by who deletes it unasked, it holds something saved
+              // as the store has it (another window's, not read here yet):
+              // asked about instead, while the window still shows its Profile.
+              self->AskToDeleteFolderAgain(target_id);
+            }
+            std::move(done).Run(ok, ver, std::move(err), std::move(applied));
+          },
+          weak_factory_.GetWeakPtr(), pid, folder_id, std::move(done)));
+}
+
+void ZanInvarSidebar::OnFolderDeletedByUser(const std::string& pid,
+                                            const base::DictValue& applied) {
+  const base::DictValue* snapshot = applied.FindDict("deletedSnapshot");
+  const std::string* folder_id =
+      snapshot ? snapshot->FindString("folderId") : nullptr;
+  const base::ListValue* gone =
+      snapshot ? snapshot->FindList("folders") : nullptr;
+  std::optional<std::string> json =
+      snapshot ? base::WriteJson(*snapshot) : std::nullopt;
+  if (!folder_id || !gone || !json) {
+    return;
+  }
+  std::set<std::string> removed;
+  for (const base::Value& entry : *gone) {
+    const base::DictValue* ed = entry.GetIfDict();
+    const base::DictValue* folder = ed ? ed->FindDict("folder") : nullptr;
+    if (const std::string* fid = folder ? folder->FindString("id") : nullptr) {
+      removed.insert(*fid);
+    }
+  }
+  TakeFolderWrite(pid, applied);
+  zan::TabUndoEntry entry;
+  entry.kind = zan::TabUndoOpKind::kDeleteFolder;
+  entry.delete_folder.folder_id = *folder_id;
+  entry.delete_folder.snapshot_json = std::move(*json);
+  // The tabs it held in this window stay open, in no folder now: which they
+  // are, for its undo to put them back.
+  if (auto p_it = tab_placements_by_profile_.find(pid);
+      p_it != tab_placements_by_profile_.end()) {
+    for (auto& [tid, pl] : p_it->second) {
+      if (removed.contains(pl.folder_id)) {
+        zan::DeletedFolderTabRecord tab;
+        tab.tab_id = tid;
+        tab.folder_id = std::exchange(pl.folder_id, std::string());
+        entry.delete_folder.tabs.push_back(std::move(tab));
+      }
+    }
+  }
+  // (the redo of this very deletion, when that is what it was, is used up)
+  tab_undo_stack_.PushFolderDeletion(pid, std::move(entry));
+  // (said while the window still shows that Profile: the undo it names is of
+  // the Profile's history shown)
+  if (GetActiveProfileId() == pid) {
+    ShowToastIfActive(zan::FormatFolderDeletedToast(BUILDFLAG(IS_MAC)));
+  }
+  SaveSessionPlacements();
+  PushSnapshot();
+}
+
+bool ZanInvarSidebar::AskToDeleteFolderAgain(const std::string& folder_id) {
+  if (!shell_view_ || !ZanInvarLoader::ForSidebar()->HasCapability(
+                          ZAN_INVAR_CAP_FOLDER_DELETE_ASK)) {
+    return false;
+  }
+  shell_view_->ShowCommandOverlay("confirmDeleteFolder", "all", folder_id);
+  return true;
+}
+
+bool ZanInvarSidebar::UndoDeleteFolder(const std::string& pid,
+                                       zan::DeleteFolderUndoRecord record) {
+  auto* store = ZanSharedStore::GetInstance();
+  std::optional<base::DictValue> snapshot = base::JSONReader::ReadDict(
+      record.snapshot_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  // (back already, another window's undo: nothing to do)
+  if (!store || !snapshot || FindFolder(pid, record.folder_id, nullptr)) {
+    return false;
+  }
+  store->RestoreFolder(
+      pid, std::move(*snapshot), reinterpret_cast<uintptr_t>(this),
+      base::BindOnce(
+          [](base::WeakPtr<ZanInvarSidebar> self, std::string undo_pid,
+             zan::DeleteFolderUndoRecord undo_record, bool ok,
+             uint64_t /*ver*/, std::string err, base::DictValue applied) {
+            if (!self) {
+              return;
+            }
+            if (ok) {
+              self->OnDeletedFolderRestored(undo_pid, std::move(undo_record),
+                                            applied);
+              return;
+            }
+            // Not written this time (the disk, or the Profile's file with no
+            // room left for it): nothing came back, and it is still there to
+            // undo. Refused for what it is (back already, its Profile's state
+            // gone), it has nothing more to undo.
+            if (err == "disk_write_failed" || err == "payload_too_large") {
+              zan::TabUndoEntry entry;
+              entry.kind = zan::TabUndoOpKind::kDeleteFolder;
+              entry.delete_folder = std::move(undo_record);
+              self->tab_undo_stack_.PushUndoPreservingRedo(undo_pid,
+                                                           std::move(entry));
+            }
+          },
+          weak_factory_.GetWeakPtr(), pid, std::move(record)));
+  return true;
+}
+
+void ZanInvarSidebar::OnDeletedFolderRestored(
+    const std::string& pid,
+    zan::DeleteFolderUndoRecord record,
+    const base::DictValue& applied) {
+  // (the folder known here before its tabs are placed in it: the store's change
+  // event only asks for a re-read, which lands later)
+  TakeFolderWrite(pid, applied);
+  std::map<std::string, std::string> folder_spaces;
+  if (const base::ListValue* folders = applied.FindList("folders")) {
+    for (const base::Value& fitem : *folders) {
+      const base::DictValue* fd = fitem.GetIfDict();
+      if (const std::string* fid = fd ? fd->FindString("id") : nullptr) {
+        const std::string* space = fd->FindString("spaceId");
+        folder_spaces[*fid] = space ? *space : std::string();
+      }
+    }
+  }
+  // Its tabs go back in: those still open here that no folder holds since.
+  if (auto p_it = tab_placements_by_profile_.find(pid);
+      p_it != tab_placements_by_profile_.end()) {
+    for (const zan::DeletedFolderTabRecord& tab : record.tabs) {
+      auto pl = p_it->second.find(tab.tab_id);
+      auto folder = folder_spaces.find(tab.folder_id);
+      if (pl != p_it->second.end() && folder != folder_spaces.end() &&
+          zan::ShouldReturnTabToFolder(pl->second.folder_id,
+                                       pl->second.space_id, folder->second)) {
+        pl->second.folder_id = tab.folder_id;
+      }
+    }
+  }
+  zan::TabRedoEntry redo;
+  redo.kind = zan::TabUndoOpKind::kDeleteFolder;
+  redo.folder_id = record.folder_id;
+  tab_undo_stack_.PushRedo(pid, std::move(redo));
+  SaveSessionPlacements();
+  PushSnapshot();
+}
+
 // Delete Space recorded, undone and redone (zan_tab_undo_policy.h).
 zan::DeleteSpaceUndoRecord ZanInvarSidebar::CollectDeleteSpaceUndoRecord(
     const std::string& space_id) const {
@@ -8517,6 +8662,40 @@ bool ZanInvarSidebar::HandleRedoTabOperationShortcut() {
       if (popped && RedoCloseTab(pid, std::move(popped->close_tab))) {
         return true;
       }
+      continue;
+    }
+    if (redo->kind == zan::TabUndoOpKind::kDeleteFolder) {
+      // (the Profile's folders not read here, after a switch to it or a read
+      // that failed: whether it is there cannot be told, so nothing is done
+      // and the redo stays)
+      if (cached_favorites_profile_id_ != pid || !folders_loaded_for_profile_) {
+        return true;
+      }
+      bool holds = false;
+      const bool there = FindFolder(pid, redo->folder_id, &holds);
+      const zan::RedoDeleteFolderDecision plan =
+          zan::PlanRedoDeleteFolder(there, holds);
+      if (plan == zan::RedoDeleteFolderDecision::kDeleteNow) {
+        // Recorded for undo as it goes, this redo used up by it. Only while it
+        // holds nothing saved as the store has it: with something put in it
+        // since that this window has not read (another window's), it is asked
+        // about instead (DeleteFolderForUser).
+        DeleteFolderForUser(pid, redo->folder_id, /*only_if_empty=*/true,
+                            base::DoNothing());
+        return true;
+      }
+      if (plan == zan::RedoDeleteFolderDecision::kAsk) {
+        // Asked again in the window's dialog. Called off, the redo stays. With
+        // nowhere to ask, it is not deleted unasked: its redo is dropped, and
+        // the press is taken all the same, the redo under it left for the
+        // next one.
+        if (!AskToDeleteFolderAgain(redo->folder_id)) {
+          tab_undo_stack_.DropRedo(pid);
+        }
+        return true;
+      }
+      // (gone since: there is nothing to delete again)
+      tab_undo_stack_.DropRedo(pid);
       continue;
     }
     // (gone since, or the last one left: there is nothing to delete again)
@@ -11736,6 +11915,12 @@ bool ZanInvarSidebar::HandleUndoTabOperationShortcut() {
     }
     if (entry->kind == zan::TabUndoOpKind::kCloseTab) {
       if (UndoCloseTab(pid, std::move(entry->close_tab))) {
+        return true;
+      }
+      continue;
+    }
+    if (entry->kind == zan::TabUndoOpKind::kDeleteFolder) {
+      if (UndoDeleteFolder(pid, std::move(entry->delete_folder))) {
         return true;
       }
       continue;

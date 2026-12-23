@@ -3093,6 +3093,10 @@ pub fn SidebarStore::handle_invoke_reply(
   if method == "batchTabs" && !ok && payload_json == "\"batch_stale\"" {
     return
   }
+  // (a folder's Unpack refused for what the folder holds by now: its host asks about it in the window's dialog)
+  if method == "deleteFolder" && !ok && payload_json == "\"folder_not_empty\"" {
+    return
+  }
   if method == "showProfileInWindow" {
     if origin_overlay_seq != self.last_overlay_seq.v {
       return

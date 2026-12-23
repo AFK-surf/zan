@@ -102,7 +102,7 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
     calls.clear()
     t.click(view::Role::Button, label="Unpack Reading")
     t.run_for(200.0)
-    debug_assert(calls.join(",") == "deleteFolder:{\"id\":\"f\"}", "unpacking live tabs removes the folder without closing its members")
+    debug_assert(calls.join(",") == "deleteFolder:{\"id\":\"f\",\"onlyIfEmpty\":true}", "unpacking live tabs removes the folder without closing its members, and only while nothing is saved in it")
     t.dispose()
   })
 }

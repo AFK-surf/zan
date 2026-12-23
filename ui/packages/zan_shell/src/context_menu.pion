@@ -696,7 +696,8 @@ fn build_tab_folder_menu_body(
     })
     // (a group of its own in the danger ink, as the Space menu's Delete Space. A folder that holds saved links or
     // subfolders is asked about again in the window's dialog, delete_dialog.pion: the menu closes and deletes nothing
-    // itself; an empty one goes at once)
+    // itself; an empty one goes at once, `onlyIfEmpty`: with something saved put in it since that this window has not
+    // read, another window's, the host deletes nothing and asks in that dialog itself)
     sidebar_ctx_divider(fm)
     sidebar_ctx_row(fm, fn() { removal_verb() + " Folder" }, fn() { shell_ui::ICON_CLOSE }, fn() {
       let fid = signals::untracked(target_id_by)
@@ -706,7 +707,7 @@ fn build_tab_folder_menu_body(
         return
       }
       if fid != "" {
-        (store.invoke)("deleteFolder", json_obj_str("id", fid))
+        (store.invoke)("deleteFolder", json_obj_str_bool(fid, "onlyIfEmpty", true))
       }
       close()
     }, a11y_by=Some(fn() { removal_verb() + " " + name() }), danger=true)

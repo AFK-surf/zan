@@ -1,7 +1,8 @@
 // A folder's deletion asked again (delete_dialog.pion) on the mock host: the window's overlay, opened for a folder this
 // window asked about, shows Delete Space's dialog on the folder in the middle of the window in place of the Command
 // Bar; Cancel, Escape and a press outside send nothing but the overlay's close, Delete (and Return) sends
-// `deleteFolder` once. The folder menu's Remove row asks for it, from the sidebar and from the host's popup alike.
+// `deleteFolder` once. The folder menu's Remove row asks for it, from the sidebar and from the host's popup alike. An
+// Unpack its host refused, for what the folder holds by now, is the host's to ask about: the UI says nothing of it.
 
 import "lg"
 import "shell_ui"
@@ -227,6 +228,53 @@ test "delete folder dialog: an ask goes with the overlay it was shown in and wit
   })
 }
 
+test "delete folder dialog: the host's own ask (a redo) opens it on the folder it names, once; a folder gone since closes the overlay" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5718, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(fdx_snapshot())
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: ZAN_FOLDER_DELETE_INTENT, ov_scope: "all", initial_query: "f", anchor: PopupRect::empty() })
+    t.run_for(400.0)
+    debug_assert(zan_delete_on(store) && t.query(view::Role::AlertDialog, label="Delete “Reading” Folder?") is Some(_) && calls.length() == 0, "asked by the host: the dialog, nothing sent: " + calls.join(","))
+    // Called off: closed, nothing deleted, and not asked again for the same opening.
+    t.key(ui::key_escape)
+    t.run_for(50.0)
+    debug_assert(calls.join(",") == "overlayClose:{}" && zan_delete_ask.get().length() == 0, "Escape: " + calls.join(","))
+    t.run_for(400.0)
+    debug_assert(!zan_delete_on(store), "not asked again while that overlay is still open")
+    store.apply_overlay_only(OverlayState::closed())
+    t.run_for(100.0)
+    // Asked again (the redo pressed again) and confirmed: deleted once.
+    calls.clear()
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: ZAN_FOLDER_DELETE_INTENT, ov_scope: "all", initial_query: "f", anchor: PopupRect::empty() })
+    t.run_for(400.0)
+    t.key(ui::key_enter)
+    t.run_for(50.0)
+    debug_assert(calls.join(",") == "deleteFolder:{\"id\":\"f\"},overlayClose:{}", "Return: " + calls.join(","))
+    store.apply_overlay_only(OverlayState::closed())
+    t.run_for(100.0)
+    // A folder that is gone: no dialog, the overlay closed. A Space so named is not asked about for it.
+    let mut seq = 2
+    for named in ["gone", "s0"] {
+      seq += 1
+      calls.clear()
+      store.apply_overlay_only(OverlayState::{ open: true, seq: seq, intent: ZAN_FOLDER_DELETE_INTENT, ov_scope: "all", initial_query: named, anchor: PopupRect::empty() })
+      t.run_for(400.0)
+      debug_assert(calls.join(",") == "overlayClose:{}" && !zan_delete_on(store), "a folder gone since (" + named + "): " + calls.join(","))
+      store.apply_overlay_only(OverlayState::closed())
+      t.run_for(100.0)
+    }
+    // The Command Bar opened with words of its own is no ask: a folder so named stays.
+    calls.clear()
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 5, intent: "command", ov_scope: "all", initial_query: "f", anchor: PopupRect::empty() })
+    t.run_for(400.0)
+    debug_assert(!zan_delete_on(store) && !calls.join(",").contains("deleteFolder") && !calls.join(",").contains("overlayClose"), "the Command Bar's own words: " + calls.join(","))
+    t.dispose()
+  })
+}
+
 test "delete folder dialog: Remove in the host's popup menu closes the popup and asks; the overlay that opens next shows the dialog, and Delete there deletes" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
@@ -258,5 +306,20 @@ test "delete folder dialog: Remove in the host's popup menu closes the popup and
     t.run_for(50.0)
     debug_assert(calls.join(",") == "deleteFolder:{\"id\":\"f\"},overlayClose:{}", "Delete: " + calls.join(","))
     t.dispose()
+  })
+}
+
+test "delete folder: an Unpack refused for what the folder holds by now says nothing, its host asking in the dialog; a folder gone is said in words" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5719, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(fdx_snapshot())
+    let reply = fn(rid : Int64, payload : String) -> String {
+      store.status_notice.set("")
+      store.track_invoke(rid, "deleteFolder")
+      store.handle_invoke_reply(rid, false, payload)
+      store.status_notice.untracked()
+    }
+    debug_assert(reply(1L, "\"folder_not_empty\"") == "", "holding something saved by now: no banner beside the host's dialog")
+    debug_assert(reply(2L, "\"folder_not_found\"") == "That folder no longer exists", "gone: said in words")
   })
 }

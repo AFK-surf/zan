@@ -17,10 +17,12 @@ namespace zan {
 
 // Pure, Chromium-free per-window (profile-isolated) operation undo stack and
 // planning policy. Extensible via TabUndoOpKind; records drag-to-split pairing
-// operations, Space deletions, and tab closures. Undone Space deletions and tab
-// closures can be redone (a Space deletion asks again before it deletes; a tab
-// closure closes the restored tab(s) again and pushes back to the undo stack
-// without clearing remaining redo entries).
+// operations, Space deletions, folder deletions, and tab closures. Undone Space
+// deletions, folder deletions and tab closures can be redone (a Space deletion
+// asks again before it deletes, and so does a folder's when the folder holds
+// saved links or subfolders; a tab closure closes the restored tab(s) again and
+// pushes back to the undo stack without clearing remaining redo entries, as a
+// folder's deletion redone does).
 
 inline constexpr size_t kDefaultMaxTabUndoEntriesPerProfile = 32;
 
@@ -28,6 +30,7 @@ enum class TabUndoOpKind {
   kPairSplit,
   kDeleteSpace,
   kCloseTab,
+  kDeleteFolder,
 };
 
 struct PairSplitUndoRecord {
@@ -97,11 +100,26 @@ struct CloseTabRedoRecord {
   std::vector<int> tab_ids;
 };
 
+// A tab the deleted folder, or a subfolder that went with it, held in the window
+// that deleted it: its undo puts the tab back in (the tab itself stayed open).
+struct DeletedFolderTabRecord {
+  int tab_id = -1;
+  std::string folder_id;
+};
+
+struct DeleteFolderUndoRecord {
+  std::string folder_id;
+  // ZanSharedStore::DeleteFolder's `deletedSnapshot`, as JSON (kept opaque here).
+  std::string snapshot_json;
+  std::vector<DeletedFolderTabRecord> tabs;
+};
+
 struct TabUndoEntry {
   TabUndoOpKind kind = TabUndoOpKind::kPairSplit;
   PairSplitUndoRecord pair_split;
   DeleteSpaceUndoRecord delete_space;
   CloseTabUndoRecord close_tab;
+  DeleteFolderUndoRecord delete_folder;
 };
 
 // What an undone operation leaves to be done again.
@@ -109,6 +127,7 @@ struct TabRedoEntry {
   TabUndoOpKind kind = TabUndoOpKind::kDeleteSpace;
   std::string space_id;
   CloseTabRedoRecord close_tab;
+  std::string folder_id = {};
 };
 
 inline bool IsValidClosedTabRecord(const ClosedTabRecord& rec) {
@@ -136,6 +155,9 @@ inline bool IsValidTabUndoEntry(const TabUndoEntry& entry) {
       }
       return true;
     }
+    case TabUndoOpKind::kDeleteFolder:
+      return !entry.delete_folder.folder_id.empty() &&
+             !entry.delete_folder.snapshot_json.empty();
   }
   return false;
 }
@@ -144,6 +166,8 @@ inline bool IsValidTabRedoEntry(const TabRedoEntry& entry) {
   switch (entry.kind) {
     case TabUndoOpKind::kDeleteSpace:
       return !entry.space_id.empty();
+    case TabUndoOpKind::kDeleteFolder:
+      return !entry.folder_id.empty();
     case TabUndoOpKind::kCloseTab:
       for (int id : entry.close_tab.tab_ids) {
         if (id > 0) {
@@ -186,6 +210,22 @@ class TabUndoStack {
     }
     redo_by_profile_.erase(profile_id);
     PushUndoPreservingRedo(profile_id, std::move(entry));
+  }
+
+  // A folder's deletion, recorded. The one next to be redone (asked again and
+  // confirmed, or an empty folder's redone at once) uses that redo up and
+  // leaves the others; any other is a new operation (Push).
+  void PushFolderDeletion(const std::string& profile_id, TabUndoEntry entry) {
+    const std::optional<TabRedoEntry> next = PeekRedo(profile_id);
+    if (next && next->kind == TabUndoOpKind::kDeleteFolder &&
+        entry.kind == TabUndoOpKind::kDeleteFolder &&
+        IsValidTabUndoEntry(entry) &&
+        next->folder_id == entry.delete_folder.folder_id) {
+      DropRedo(profile_id);
+      PushUndoPreservingRedo(profile_id, std::move(entry));
+      return;
+    }
+    Push(profile_id, std::move(entry));
   }
 
   // Re-records an operation performed by Redo without clearing remaining redo
@@ -250,7 +290,8 @@ class TabUndoStack {
   }
 
   // The next to redo, left on the stack: a redo that asks first is taken off
-  // only once it is done (Push) or can no longer be (DropRedo).
+  // only once it is done (Push, PushFolderDeletion) or can no longer be
+  // (DropRedo).
   std::optional<TabRedoEntry> PeekRedo(const std::string& profile_id) const {
     auto it = redo_by_profile_.find(profile_id);
     if (it == redo_by_profile_.end() || it->second.empty()) {
@@ -483,6 +524,42 @@ inline bool IsInvarUnhandledTabRedoKey(bool is_mac,
 inline std::string FormatSpaceDeletedToast(bool is_mac) {
   return is_mac ? "Space deleted! Use \xE2\x8C\x98Z to undo."
                 : "Space deleted! Use Ctrl+Z to undo.";
+}
+
+// The same once a folder is.
+inline std::string FormatFolderDeletedToast(bool is_mac) {
+  return is_mac ? "Folder deleted! Use \xE2\x8C\x98Z to undo."
+                : "Folder deleted! Use Ctrl+Z to undo.";
+}
+
+// Whether a tab the deleted folder held goes back into it as the folder is
+// restored: only one that no folder holds since, still in the folder's Space (a
+// folder of no Space takes it from any).
+inline bool ShouldReturnTabToFolder(const std::string& tab_folder_id,
+                                    const std::string& tab_space_id,
+                                    const std::string& folder_space_id) {
+  return tab_folder_id.empty() &&
+         (folder_space_id.empty() || tab_space_id == folder_space_id);
+}
+
+// What the redo of a folder's deletion does, as the folder's menu would: asks
+// again in the window's dialog while the folder holds saved links or
+// subfolders, deletes at once one that holds none, and has nothing to delete
+// once the folder is gone.
+enum class RedoDeleteFolderDecision {
+  kDrop,
+  kAsk,
+  kDeleteNow,
+};
+
+inline RedoDeleteFolderDecision PlanRedoDeleteFolder(
+    bool folder_exists,
+    bool holds_links_or_subfolders) {
+  if (!folder_exists) {
+    return RedoDeleteFolderDecision::kDrop;
+  }
+  return holds_links_or_subfolders ? RedoDeleteFolderDecision::kAsk
+                                   : RedoDeleteFolderDecision::kDeleteNow;
 }
 
 }  // namespace zan

@@ -742,25 +742,9 @@ ZanSharedStore::IoWriteResult ZanSharedStore::WriteProfileOnIo(
   }
   NormalizeProfileCollections(candidate, effective);
 
-  auto json = base::WriteJson(candidate);
-  if (!json) {
-    out.error = "json_serialize_failed";
+  if (!CommitProfileOnIo(root, profile_id, std::move(candidate), &out.error)) {
     return out;
   }
-  if (json->size() > kMaxStateFileBytes) {
-    out.error = "payload_too_large";
-    return out;
-  }
-
-  base::FilePath path =
-      root.AppendASCII("profiles").AppendASCII(profile_id + ".json");
-  if (!WriteJsonAtomicallyOnIo(path, std::move(*json))) {
-    out.error = "disk_write_failed";
-    return out;
-  }
-
-  io_profile_status_[profile_id] = FileStatus::kOk;
-  io_profiles_[profile_id] = std::move(candidate);
   out.ok = true;
   out.effective_patch = std::move(effective);
   return out;
@@ -1548,6 +1532,279 @@ ZanSharedStore::IoWriteResult ZanSharedStore::RestoreSpaceOnIo(
   return out;
 }
 
+bool ZanSharedStore::CommitProfileOnIo(const base::FilePath& root,
+                                       const std::string& profile_id,
+                                       base::DictValue candidate,
+                                       std::string* error) {
+  auto json = base::WriteJson(candidate);
+  if (!json) {
+    *error = "json_serialize_failed";
+    return false;
+  }
+  if (json->size() > kMaxStateFileBytes) {
+    *error = "payload_too_large";
+    return false;
+  }
+  if (!WriteJsonAtomicallyOnIo(
+          root.AppendASCII("profiles").AppendASCII(profile_id + ".json"),
+          std::move(*json))) {
+    *error = "disk_write_failed";
+    return false;
+  }
+  io_profile_status_[profile_id] = FileStatus::kOk;
+  io_profiles_[profile_id] = std::move(candidate);
+  return true;
+}
+
+ZanSharedStore::IoWriteResult ZanSharedStore::DeleteFolderOnIo(
+    base::FilePath root,
+    std::string profile_id,
+    std::string folder_id,
+    bool only_if_empty) {
+  IoWriteResult out;
+  if (folder_id.empty()) {
+    out.error = "missing_id";
+    return out;
+  }
+  EnsureProfileLoadedOnIo(root, profile_id);
+  auto st_it = io_profile_status_.find(profile_id);
+  if (st_it != io_profile_status_.end() && st_it->second == FileStatus::kError) {
+    out.error = "existing_profile_unreadable";
+    return out;
+  }
+  auto prof_it = io_profiles_.find(profile_id);
+  const base::ListValue* folders =
+      prof_it != io_profiles_.end() ? prof_it->second.FindList("folders")
+                                    : nullptr;
+  // The folder and, under it, every subfolder down.
+  std::set<std::string> removed_ids;
+  bool holds_saved = false;
+  if (folders) {
+    for (const base::Value& fitem : *folders) {
+      const base::DictValue* fd = fitem.GetIfDict();
+      const std::string* fid = fd ? fd->FindString("id") : nullptr;
+      if (fid && *fid == folder_id) {
+        removed_ids.insert(folder_id);
+        const base::ListValue* items = fd->FindList("items");
+        holds_saved = items && !items->empty();
+        break;
+      }
+    }
+  }
+  if (removed_ids.empty()) {
+    out.error = "folder_not_found";
+    return out;
+  }
+  bool added_child = true;
+  while (added_child) {
+    added_child = false;
+    for (const base::Value& fitem : *folders) {
+      if (const base::DictValue* fd = fitem.GetIfDict()) {
+        const std::string* fid = fd->FindString("id");
+        const std::string* parent = fd->FindString("parentId");
+        if (fid && !fid->empty() && parent && removed_ids.contains(*parent) &&
+            removed_ids.insert(*fid).second) {
+          added_child = true;
+        }
+      }
+    }
+  }
+  // (as it is saved now, not as the caller last saw it)
+  if (only_if_empty && (holds_saved || removed_ids.size() > 1)) {
+    out.error = "folder_not_empty";
+    return out;
+  }
+  // What this delete removes, for ZanSharedStore::RestoreFolder to put back.
+  base::ListValue keep_folders;
+  base::ListValue snap_folders;
+  int folder_at = -1;
+  for (const base::Value& fitem : *folders) {
+    ++folder_at;
+    const base::DictValue* fd = fitem.GetIfDict();
+    const std::string* fid = fd ? fd->FindString("id") : nullptr;
+    if (fid && removed_ids.contains(*fid)) {
+      // (its place in the whole list: put back in this order, each lands where
+      // it was while the list is otherwise as it was)
+      base::DictValue gone;
+      gone.Set("index", folder_at);
+      gone.Set("folder", fitem.Clone());
+      snap_folders.Append(std::move(gone));
+    } else {
+      keep_folders.Append(fitem.Clone());
+    }
+  }
+  base::DictValue candidate = prof_it->second.Clone();
+  base::DictValue effective;
+  // (a tab's record filed in one of them stays, in no folder: by address, and
+  // which folder it was in)
+  base::DictValue snap_tab_meta;
+  if (base::DictValue* meta = candidate.FindDict("tabMetaByUrl")) {
+    std::vector<std::pair<std::string, std::string>> filed;
+    for (const auto [url, value] : *meta) {
+      const base::DictValue* md = value.GetIfDict();
+      const std::string* fid = md ? md->FindString("folderId") : nullptr;
+      if (fid && removed_ids.contains(*fid)) {
+        filed.emplace_back(url, *fid);
+      }
+    }
+    for (const auto& [url, fid] : filed) {
+      if (base::DictValue* md = meta->FindDict(url)) {
+        md->Set("folderId", std::string());
+        snap_tab_meta.Set(url, fid);
+      }
+    }
+    if (!snap_tab_meta.empty()) {
+      effective.Set("tabMetaByUrl", meta->Clone());
+    }
+  }
+  candidate.Set("folders", keep_folders.Clone());
+  effective.Set("folders", std::move(keep_folders));
+  if (!CommitProfileOnIo(root, profile_id, std::move(candidate), &out.error)) {
+    return out;
+  }
+  out.ok = true;
+  out.effective_patch = std::move(effective);
+  out.deleted_snapshot.Set("folderId", folder_id);
+  out.deleted_snapshot.Set("folders", std::move(snap_folders));
+  out.deleted_snapshot.Set("tabMetaFolders", std::move(snap_tab_meta));
+  return out;
+}
+
+ZanSharedStore::IoWriteResult ZanSharedStore::RestoreFolderOnIo(
+    base::FilePath root,
+    std::string profile_id,
+    base::DictValue snapshot) {
+  IoWriteResult out;
+  const std::string* folder_id = snapshot.FindString("folderId");
+  const base::ListValue* gone = snapshot.FindList("folders");
+  const base::DictValue* top = nullptr;
+  if (folder_id && !folder_id->empty() && gone) {
+    for (const base::Value& entry : *gone) {
+      const base::DictValue* ed = entry.GetIfDict();
+      const base::DictValue* folder = ed ? ed->FindDict("folder") : nullptr;
+      const std::string* fid = folder ? folder->FindString("id") : nullptr;
+      if (fid && *fid == *folder_id) {
+        top = folder;
+        break;
+      }
+    }
+  }
+  if (!top) {
+    out.error = "invalid_snapshot";
+    return out;
+  }
+  // The folder comes back to the state it was taken from. A Profile whose
+  // state is gone since, or cannot be read, is left alone (and no state file is
+  // made for it).
+  EnsureProfileLoadedOnIo(root, profile_id);
+  auto prof_it = io_profiles_.find(profile_id);
+  if (prof_it == io_profiles_.end()) {
+    auto st_it = io_profile_status_.find(profile_id);
+    out.error =
+        st_it != io_profile_status_.end() && st_it->second == FileStatus::kError
+            ? "existing_profile_unreadable"
+            : "profile_not_found";
+    return out;
+  }
+  base::DictValue candidate = prof_it->second.Clone();
+  base::ListValue folders;
+  if (const base::ListValue* live = candidate.FindList("folders")) {
+    folders = live->Clone();
+  }
+  std::set<std::string> have;
+  for (const base::Value& fitem : folders) {
+    const base::DictValue* fd = fitem.GetIfDict();
+    if (const std::string* fid = fd ? fd->FindString("id") : nullptr) {
+      have.insert(*fid);
+    }
+  }
+  if (have.contains(*folder_id)) {
+    out.error = "folder_exists";
+    return out;
+  }
+  // (as it was saved, whatever became of its Space since: the sidebar shows a
+  // folder whose Space is not one of the Profile's in every Space of it, as
+  // it does one made in a Profile that has no Space of its own, so none is
+  // put back out of sight)
+  const std::string* parent_id = top->FindString("parentId");
+  const bool parent_gone =
+      parent_id && !parent_id->empty() && !have.contains(*parent_id);
+  // (in the order they were taken out, each at the place it had in the whole
+  // list, the ones before it already back)
+  std::set<std::string> restored_ids;
+  for (const base::Value& entry : *gone) {
+    const base::DictValue* ed = entry.GetIfDict();
+    const base::DictValue* folder = ed ? ed->FindDict("folder") : nullptr;
+    const std::string* fid = folder ? folder->FindString("id") : nullptr;
+    if (!fid || fid->empty() || !have.insert(*fid).second) {
+      continue;
+    }
+    restored_ids.insert(*fid);
+    base::DictValue back = folder->Clone();
+    if (parent_gone && folder == top) {
+      back.Remove("parentId");
+    }
+    const int was_at = ed->FindInt("index").value_or(0);
+    const size_t want = was_at > 0 ? static_cast<size_t>(was_at) : 0;
+    const size_t at = want < folders.size() ? want : folders.size();
+    folders.Insert(folders.begin() + static_cast<ptrdiff_t>(at),
+                   base::Value(std::move(back)));
+  }
+  base::DictValue effective;
+  const base::DictValue* filed = snapshot.FindDict("tabMetaFolders");
+  if (base::DictValue* meta = candidate.FindDict("tabMetaByUrl");
+      meta && filed) {
+    bool refiled = false;
+    for (const auto [url, was_in] : *filed) {
+      const std::string* fid = was_in.GetIfString();
+      base::DictValue* md = meta->FindDict(url);
+      if (!fid || !restored_ids.contains(*fid) || !md) {
+        continue;
+      }
+      const std::string* now_in = md->FindString("folderId");
+      if (!now_in || now_in->empty()) {
+        md->Set("folderId", *fid);
+        refiled = true;
+      }
+    }
+    if (refiled) {
+      effective.Set("tabMetaByUrl", meta->Clone());
+    }
+  }
+  candidate.Set("folders", folders.Clone());
+  effective.Set("folders", std::move(folders));
+  if (!CommitProfileOnIo(root, profile_id, std::move(candidate), &out.error)) {
+    return out;
+  }
+  out.ok = true;
+  out.effective_patch = std::move(effective);
+  return out;
+}
+
+void ZanSharedStore::OnFolderWriteDone(std::string profile_id,
+                                       uintptr_t origin_id,
+                                       WriteCallback callback,
+                                       IoWriteResult result) {
+  if (!result.ok) {
+    std::move(callback).Run(false, version_, std::move(result.error),
+                            base::DictValue());
+    return;
+  }
+  const uint64_t ver = ++version_;
+  base::DictValue applied = result.effective_patch.Clone();
+  // (to the window that asked alone: what its undo puts back)
+  if (!result.deleted_snapshot.empty()) {
+    applied.Set("deletedSnapshot", std::move(result.deleted_snapshot));
+  }
+  base::DictValue ev;
+  ev.Set("version", static_cast<double>(ver));
+  ev.Set("scope", "profile");
+  ev.Set("profileId", std::move(profile_id));
+  ev.Set("data", std::move(result.effective_patch));
+  change_callbacks_.Notify(origin_id, ev);
+  std::move(callback).Run(true, ver, std::string(), std::move(applied));
+}
+
 void ZanSharedStore::ReadState(const std::string& profile_id,
                                ReadCallback callback) {
   if (!IsSafeProfileId(profile_id)) {
@@ -1883,6 +2140,53 @@ void ZanSharedStore::RestoreSpace(base::DictValue snapshot,
             std::move(cb).Run(true, ver, std::string(), std::move(applied));
           },
           base::Unretained(this), origin_id, std::move(callback)));
+}
+
+void ZanSharedStore::DeleteFolder(const std::string& profile_id,
+                                  const std::string& folder_id,
+                                  bool only_if_empty,
+                                  uintptr_t origin_id,
+                                  WriteCallback callback) {
+  if (!IsSafeProfileId(profile_id)) {
+    std::move(callback).Run(false, version_, "invalid_profile_id",
+                            base::DictValue());
+    return;
+  }
+  base::FilePath root = ResolveRootDir();
+  if (root.empty()) {
+    std::move(callback).Run(false, version_, "store_root_unavailable",
+                            base::DictValue());
+    return;
+  }
+  io_runner_->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(&ZanSharedStore::DeleteFolderOnIo, base::Unretained(this),
+                     std::move(root), profile_id, folder_id, only_if_empty),
+      base::BindOnce(&ZanSharedStore::OnFolderWriteDone, base::Unretained(this),
+                     profile_id, origin_id, std::move(callback)));
+}
+
+void ZanSharedStore::RestoreFolder(const std::string& profile_id,
+                                   base::DictValue snapshot,
+                                   uintptr_t origin_id,
+                                   WriteCallback callback) {
+  if (!IsSafeProfileId(profile_id)) {
+    std::move(callback).Run(false, version_, "invalid_profile_id",
+                            base::DictValue());
+    return;
+  }
+  base::FilePath root = ResolveRootDir();
+  if (root.empty()) {
+    std::move(callback).Run(false, version_, "store_root_unavailable",
+                            base::DictValue());
+    return;
+  }
+  io_runner_->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(&ZanSharedStore::RestoreFolderOnIo, base::Unretained(this),
+                     std::move(root), profile_id, std::move(snapshot)),
+      base::BindOnce(&ZanSharedStore::OnFolderWriteDone, base::Unretained(this),
+                     profile_id, origin_id, std::move(callback)));
 }
 
 base::CallbackListSubscription ZanSharedStore::RegisterChangeCallback(
