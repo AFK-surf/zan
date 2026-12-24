@@ -69,41 +69,173 @@ export function resolveMacHelperEntitlements(
   return "";
 }
 
-export function assertSignedMacHelperEntitlements(entryName, entXml) {
-  if (typeof entryName !== "string" || !entryName.endsWith(".app")) {
-    throw new Error(`Expected macOS helper .app name, got ${JSON.stringify(entryName)}`);
+function decodeXmlEntities(text) {
+  return text.replace(/&(lt|gt|quot|apos|amp);/g, (_, e) => ({ lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" })[e]);
+}
+
+export function parseMacEntitlementsPlistXml(entXml) {
+  if (entXml != null && typeof entXml !== "string") {
+    throw new Error(`Expected macOS entitlements plist XML string, got ${typeof entXml}`);
   }
-  const xml = String(entXml ?? "");
-  if (entryName.includes("Renderer") || entryName.includes("GPU")) {
-    for (const reqKey of [
-      "com.apple.security.cs.allow-jit",
-      "com.apple.security.cs.disable-library-validation",
-    ]) {
-      if (!xml.includes(reqKey)) {
-        throw new Error(`Signed ${entryName} is missing required entitlement ${reqKey}`);
+  const src = String(entXml ?? "").trim();
+  if (!src) return {};
+  let pos = 0;
+  const near = () => JSON.stringify(src.slice(pos, pos + 40));
+  const skipWs = () => {
+    while (pos < src.length) {
+      const ws = /^\s+/.exec(src.slice(pos));
+      if (ws) { pos += ws[0].length; continue; }
+      if (src.startsWith("<!--", pos)) {
+        const end = src.indexOf("-->", pos + 4);
+        if (end < 0) throw new Error("Unterminated XML comment in entitlements plist");
+        pos = end + 3;
+        continue;
+      }
+      break;
+    }
+  };
+  const eat = (re) => { const m = re.exec(src.slice(pos)); if (m) pos += m[0].length; return m; };
+  const readTag = (tag) => {
+    const open = `<${tag}>`, close = `</${tag}>`;
+    if (!src.startsWith(open, pos)) return null;
+    const end = src.indexOf(close, pos + open.length);
+    if (end < 0) throw new Error(`Unterminated <${tag}> in entitlements plist`);
+    const body = src.slice(pos + open.length, end);
+    if (body.includes("<")) throw new Error(`Malformed <${tag}> in entitlements plist`);
+    pos = end + close.length;
+    return decodeXmlEntities(body);
+  };
+  const parseValue = () => {
+    skipWs();
+    if (eat(/^<true\s*\/>/)) return true;
+    if (eat(/^<false\s*\/>/)) return false;
+    if (eat(/^<string\s*\/>/)) return "";
+    const str = readTag("string");
+    if (str !== null) return str;
+    if (eat(/^<array\s*\/>/)) return [];
+    if (src.startsWith("<array>", pos)) {
+      pos += 7;
+      const arr = [];
+      for (;;) {
+        skipWs();
+        if (src.startsWith("</array>", pos)) { pos += 8; return arr; }
+        arr.push(parseValue());
       }
     }
-    return;
-  }
-  if (MAC_UTILITY_HELPER_APP_RE.test(entryName)) {
-    if (!xml.includes("com.apple.security.cs.disable-library-validation")) {
-      throw new Error(
-        `Signed ${entryName} is missing required entitlement com.apple.security.cs.disable-library-validation`,
-      );
+    if (/^<dict(?:\s*\/>|>)/.test(src.slice(pos))) return parseDict();
+    throw new Error(`Unsupported or malformed plist value near ${near()}`);
+  };
+  const parseDict = () => {
+    skipWs();
+    if (eat(/^<dict\s*\/>/)) return {};
+    if (!src.startsWith("<dict>", pos)) throw new Error(`Expected <dict> in entitlements plist near ${near()}`);
+    pos += 6;
+    const dict = {};
+    for (;;) {
+      skipWs();
+      if (src.startsWith("</dict>", pos)) { pos += 7; return dict; }
+      const key = readTag("key");
+      if (key === null) throw new Error(`Expected <key> or </dict> in entitlements plist near ${near()}`);
+      if (!key) throw new Error("Empty <key> in entitlements plist");
+      if (Object.hasOwn(dict, key)) throw new Error(`Duplicate plist <key> ${JSON.stringify(key)}`);
+      Object.defineProperty(dict, key, { value: parseValue(), enumerable: true, writable: true, configurable: true });
     }
-    for (const forbiddenKey of [
-      "com.apple.security.cs.allow-jit",
-      "com.apple.security.cs.allow-unsigned-executable-memory",
-    ]) {
-      if (xml.includes(forbiddenKey)) {
-        throw new Error(`Signed ${entryName} has forbidden entitlement ${forbiddenKey}`);
-      }
+  };
+
+  skipWs();
+  if (src.startsWith("<?", pos)) {
+    const end = src.indexOf("?>", pos + 2);
+    if (end < 0) throw new Error("Unterminated XML declaration in entitlements plist");
+    pos = end + 2;
+    skipWs();
+  }
+  if (src.startsWith("<!DOCTYPE", pos)) {
+    const end = src.indexOf(">", pos + 9);
+    if (end < 0) throw new Error("Unterminated <!DOCTYPE> in entitlements plist");
+    pos = end + 1;
+    skipWs();
+  }
+  const plistOpen = eat(/^<plist(?:\s[^<>]*?)?>/);
+  if (!plistOpen || plistOpen[0].endsWith("/>")) throw new Error(`Expected <plist> root element near ${near()}`);
+  const rootDict = parseDict();
+  skipWs();
+  if (!src.startsWith("</plist>", pos)) throw new Error(`Expected </plist> near ${near()}`);
+  pos += 8;
+  skipWs();
+  if (pos !== src.length) throw new Error(`Unexpected trailing content in entitlements plist near ${near()}`);
+  return rootDict;
+}
+
+function entitlementValuesEqual(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => entitlementValuesEqual(v, b[i]));
+  }
+  if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
+    const ak = Object.keys(a).sort(), bk = Object.keys(b).sort();
+    return ak.length === bk.length && ak.every((k, i) => k === bk[i] && entitlementValuesEqual(a[k], b[k]));
+  }
+  return false;
+}
+
+export function assertSignedMacHelperEntitlements(
+  entryName,
+  entXml,
+  { isStandaloneBinary = false, jitEntitlements = null, utilityEntitlements = null } = {},
+) {
+  if (typeof entryName !== "string" || !entryName.trim()) {
+    throw new Error(`Expected macOS helper name, got ${JSON.stringify(entryName)}`);
+  }
+  const actual = parseMacEntitlementsPlistXml(entXml);
+  let expected = {};
+  if (!isStandaloneBinary && entryName.endsWith(".app")) {
+    if (entryName.includes("Renderer") || entryName.includes("GPU")) {
+      expected = jitEntitlements ?? parseMacEntitlementsPlistXml(fs.readFileSync(MAC_HELPER_ENTITLEMENTS_PATH, "utf8"));
+    } else if (MAC_UTILITY_HELPER_APP_RE.test(entryName)) {
+      expected = utilityEntitlements ?? parseMacEntitlementsPlistXml(fs.readFileSync(MAC_HELPER_UTILITY_ENTITLEMENTS_PATH, "utf8"));
     }
-    return;
   }
-  if (xml.trim()) {
-    throw new Error(`Unexpected entitlements on ${entryName}`);
+  for (const reqKey of Object.keys(expected).sort()) {
+    if (!Object.hasOwn(actual, reqKey)) throw new Error(`Signed ${entryName} is missing required entitlement ${reqKey}`);
+    if (!entitlementValuesEqual(actual[reqKey], expected[reqKey])) {
+      throw new Error(`Signed ${entryName} entitlement ${reqKey} expected ${JSON.stringify(expected[reqKey])}, got ${JSON.stringify(actual[reqKey])}`);
+    }
   }
+  for (const actualKey of Object.keys(actual).sort()) {
+    if (!Object.hasOwn(expected, actualKey)) throw new Error(`Signed ${entryName} has unexpected entitlement ${actualKey}`);
+  }
+  return actual;
+}
+
+export function verifySignedMacHelpersDir(
+  helpersDir,
+  { appTeam, readTeam, readEntitlementsXml, isDeveloperId = true, jitEntitlements = null, utilityEntitlements = null } = {},
+) {
+  if (!isDeveloperId) {
+    return { checkedUtilityHelpers: 0, checkedRendererGpuHelpers: 0, checkedOtherAppHelpers: 0, checkedStandaloneBinaries: 0 };
+  }
+  if (!helpersDir || !fs.existsSync(helpersDir) || !fs.statSync(helpersDir).isDirectory()) {
+    throw new Error(`Missing signed macOS Helpers directory: ${JSON.stringify(helpersDir || "")}`);
+  }
+  let checkedUtilityHelpers = 0, checkedRendererGpuHelpers = 0, checkedOtherAppHelpers = 0, checkedStandaloneBinaries = 0;
+  for (const entry of fs.readdirSync(helpersDir)) {
+    const helperFull = path.join(helpersDir, entry);
+    const st = fs.lstatSync(helperFull);
+    if (st.isDirectory() && entry.endsWith(".app")) {
+      if (!appTeam || readTeam(helperFull) !== appTeam) throw new Error(`Signing team mismatch: ${helperFull}`);
+      assertSignedMacHelperEntitlements(entry, readEntitlementsXml(helperFull), { jitEntitlements, utilityEntitlements });
+      if (entry.includes("Renderer") || entry.includes("GPU")) checkedRendererGpuHelpers += 1;
+      else if (MAC_UTILITY_HELPER_APP_RE.test(entry)) checkedUtilityHelpers += 1;
+      else checkedOtherAppHelpers += 1;
+    } else if (st.isFile() && (st.mode & 0o111) !== 0) {
+      if (!appTeam || readTeam(helperFull) !== appTeam) throw new Error(`Signing team mismatch: ${helperFull}`);
+      assertSignedMacHelperEntitlements(entry, readEntitlementsXml(helperFull), { isStandaloneBinary: true });
+      checkedStandaloneBinaries += 1;
+    }
+  }
+  if (checkedUtilityHelpers < 1) throw new Error(`Expected at least one utility helper .app in ${helpersDir}`);
+  if (checkedRendererGpuHelpers < 1) throw new Error(`Expected at least one Renderer/GPU helper .app in ${helpersDir}`);
+  return { checkedUtilityHelpers, checkedRendererGpuHelpers, checkedOtherAppHelpers, checkedStandaloneBinaries };
 }
 
 export const MAC_BLUETOOTH_USAGE_DESCRIPTION =
@@ -839,27 +971,15 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
       const ent = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", file], { encoding: "utf8" });
       if (ent.trim()) throw new Error(`Unexpected entitlements: ${file}`);
     }
-    if (signedHelpersDir && fs.existsSync(signedHelpersDir)) {
-      let checkedUtilityHelpers = 0;
-      for (const entry of fs.readdirSync(signedHelpersDir)) {
-        const helperFull = path.join(signedHelpersDir, entry);
-        if (!entry.endsWith(".app") || !fs.lstatSync(helperFull).isDirectory()) continue;
-        if (!appTeam || team(helperFull) !== appTeam) {
-          throw new Error(`Signing team mismatch: ${helperFull}`);
-        }
-        const ent = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", helperFull], {
+    verifySignedMacHelpersDir(signedHelpersDir, {
+      appTeam,
+      readTeam: team,
+      readEntitlementsXml: (helperFull) =>
+        execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", helperFull], {
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
-        });
-        assertSignedMacHelperEntitlements(entry, ent);
-        if (resolveMacHelperEntitlements(entry) === MAC_HELPER_UTILITY_ENTITLEMENTS_PATH) {
-          checkedUtilityHelpers += 1;
-        }
-      }
-      if (checkedUtilityHelpers < 1) {
-        throw new Error(`Expected at least one utility helper .app in ${signedHelpersDir}`);
-      }
-    }
+        }),
+    });
   }
   console.log("Verified Zan.app signature (--deep --strict).");
 
