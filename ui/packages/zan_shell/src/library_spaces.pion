@@ -238,6 +238,18 @@ fn LibTabDrag::start(
   })
 }
 
+fn zan_lib_folder_has_saved_items(snap : SidebarSnapshot, fid : String) -> Bool {
+  if fid == "" {
+    return false
+  }
+  for fl in snap.folders {
+    if fl.id == fid {
+      return fl.items.length() > 0
+    }
+  }
+  false
+}
+
 fn LibTabDrag::update_aim(self : LibTabDrag, store : SidebarStore, wx : Double, wy : Double) -> Unit {
   self.wx.set(wx)
   self.wy.set(wy)
@@ -333,19 +345,15 @@ fn LibTabDrag::update_aim(self : LibTabDrag, store : SidebarStore, wx : Double, 
     }
   }
   let (row, _, ry, _, rh) = rows[chosen_idx]
+  let mut drop_folder = row.folder_id
+  let mut drop_section = row.section
+  let mut next_before = 0
+  let mut line_y = ry
   if before_flag {
-    signals::batch(fn() {
-      self.aim_space.set(hit_sid)
-      self.aim_kind.set(row.section)
-      self.aim_folder.set(row.folder_id)
-      self.aim_before.set(row.tid)
-      self.aim_line.set((line_x, ry, line_w, true))
-    })
+    next_before = row.tid
+    line_y = ry
   } else {
     // Dropped after the last row (or in the empty Today area below all rows).
-    let mut next_before = 0
-    let mut drop_section = row.section
-    let mut drop_folder = row.folder_id
     if chosen_idx + 1 < rows.length() {
       let nxt = rows[chosen_idx + 1].0
       if nxt.section == row.section && nxt.folder_id == row.folder_id {
@@ -355,14 +363,29 @@ fn LibTabDrag::update_aim(self : LibTabDrag, store : SidebarStore, wx : Double, 
       drop_section = "today"
       drop_folder = ""
     }
+    line_y = ry + rh
+  }
+  if drop_folder != "" && zan_lib_folder_has_saved_items(store.snapshot.untracked(), drop_folder) {
+    if hit_sid == self.from_space.v && drop_folder == self.from_folder.v {
+      self.clear_aim()
+      return
+    }
     signals::batch(fn() {
       self.aim_space.set(hit_sid)
-      self.aim_kind.set(drop_section)
+      self.aim_kind.set("folder")
       self.aim_folder.set(drop_folder)
-      self.aim_before.set(next_before)
-      self.aim_line.set((line_x, ry + rh, line_w, true))
+      self.aim_before.set(0)
+      self.aim_line.set((0.0, 0.0, 0.0, false))
     })
+    return
   }
+  signals::batch(fn() {
+    self.aim_space.set(hit_sid)
+    self.aim_kind.set(drop_section)
+    self.aim_folder.set(drop_folder)
+    self.aim_before.set(next_before)
+    self.aim_line.set((line_x, line_y, line_w, true))
+  })
 }
 
 fn LibTabDrag::commit(self : LibTabDrag, store : SidebarStore) -> Unit {
@@ -383,7 +406,7 @@ fn LibTabDrag::commit(self : LibTabDrag, store : SidebarStore) -> Unit {
     if target_space != from_space || target_folder != from_folder {
       (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, target_folder, target_space))
     }
-    if before_tid > 0 && before_tid != tid {
+    if before_tid > 0 && before_tid != tid && !zan_lib_folder_has_saved_items(snap, target_folder) {
       (store.invoke)("moveTab", json_obj_move_tab_before(tid, before_tid))
     }
     return
