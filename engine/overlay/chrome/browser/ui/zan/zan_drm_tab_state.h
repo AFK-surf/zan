@@ -125,9 +125,11 @@ class DrmTabStateMachine {
     eme_serial_ = ++navigation_serial_;
     const DrmRoute stay = Admit(Cause::kStay, url, config);
     // Under a container that has its page, nothing the parked page commits by
-    // itself moves the tab; neither does a commit inside what it holds.
+    // itself moves the tab. What the browser moved it to does, also inside
+    // what the container holds (Chromium's page went back or forward): the
+    // tab is at that page, with a container started for it, as below.
     if (state_ == DrmTabState::kSystemContainer &&
-        (stay || source == DrmNavigationSource::kPage)) {
+        source == DrmNavigationSource::kPage) {
       return DrmTabAction{};
     }
     if (stay && url == current_url_) {
