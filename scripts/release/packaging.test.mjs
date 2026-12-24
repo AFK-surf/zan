@@ -42,8 +42,11 @@ import { ensureMacAxHelper, selectSingleNativeWindow } from "../../engine/script
 import { WIN_INSTALL_LAYOUT, shouldGenerateDeltaForBase } from "./r2-state.mjs";
 import { packWinSfx } from "./package-win-sfx.mjs";
 import {
+  assertReleaseArchive,
+  assertReleaseVersionMetadata,
   buildZanVersionMetadata,
   validateCrashUploadUrl,
+  validateGoogleApiKey,
 } from "./version-metadata.mjs";
 import {
   assertDistinctShots,
@@ -2194,6 +2197,100 @@ test("version-metadata.mjs writes optional crashUploadUrl/crashEnvironment only 
   }
 });
 
+test("version-metadata.mjs writes googleApiKey only when configured, never prints it, and a release candidate must carry it", () => {
+  const base = { version: "0.5.25", engineVersion: "0.5.25-m159.0.8154.113", hostSource: "manifest", platform: "darwin-arm64" };
+  const key = `AIza${"x".repeat(35)}`;
+  assert.equal("googleApiKey" in buildZanVersionMetadata({ ...base, googleApiKey: "" }), false);
+  assert.equal(buildZanVersionMetadata({ ...base, googleApiKey: ` ${key}\n` }).googleApiKey, key);
+  const notAIza = `BIza${"x".repeat(35)}`;
+  for (const bad of [key.slice(0, -1), `${key}x`, key.replace("x", "!"), notAIza, key.toLowerCase()]) {
+    assert.throws(() => validateGoogleApiKey(bad), (err) => /expected AIza and 35 more/.test(err.message) && !err.message.includes(bad));
+  }
+
+  // The check of a written zan-version.json: the key as the engine accepts it, and the very one packaged. No
+  // message carries the value or any of the file's text.
+  const text = (googleApiKey) => JSON.stringify({ ...base, googleApiKey });
+  const other = `AIza${"y".repeat(35)}`;
+  const line = assertReleaseVersionMetadata(text(key), { googleApiKey: key });
+  assert.equal(line, "zan-version.json carries googleApiKey (39 characters)");
+  assert.equal(assertReleaseVersionMetadata(text(key)), line);
+  const refused = (jsonText, expected, reason) => assert.throws(
+    () => assertReleaseVersionMetadata(jsonText, expected),
+    (err) => reason.test(err.message) && !err.message.includes(key) && !err.message.includes(key.slice(0, 8)) && !err.message.includes("xxxx"),
+    `${reason}`,
+  );
+  refused(JSON.stringify(base), { googleApiKey: key }, /lacks googleApiKey \(secret ZAN_GOOGLE_API_KEY\)$/);
+  for (const bad of [` ${key}`, `${key}\n`, [key], { key }, 39, null, "", notAIza]) {
+    refused(text(bad), undefined, /has a googleApiKey the engine would ignore$/);
+  }
+  refused(text(other), { googleApiKey: key }, /has a googleApiKey other than the one packaged$/);
+  for (const broken of [text(key).replace(`"${key}"`, `${key}"`), text(key).slice(0, -1), "", "null"]) {
+    refused(broken, { googleApiKey: key }, /is not valid JSON$|lacks googleApiKey/);
+  }
+
+  // The same on built archives, which is what a release that reuses an earlier run's packages has to go by.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-release-config-"));
+  try {
+    const archive = (name, inner, json) => {
+      const root = fs.mkdtempSync(path.join(tmp, "tree-"));
+      fs.mkdirSync(path.dirname(path.join(root, inner)), { recursive: true });
+      if (json !== null) fs.writeFileSync(path.join(root, inner), json);
+      fs.writeFileSync(path.join(root, inner.split("/")[0], "other.txt"), "x");
+      const out = path.join(tmp, name);
+      fs.rmSync(out, { force: true });
+      if (name.endsWith(".zip")) execFileSync("zip", ["-qr", out, inner.split("/")[0]], { cwd: root });
+      else execFileSync("tar", ["-czf", out, "-C", root, inner.split("/")[0]]);
+      return out;
+    };
+    for (const [name, inner] of [
+      ["Zan-0.5.25-darwin-arm64.tar.gz", "Zan.app/Contents/Resources/zan-version.json"],
+      ["Zan-0.5.25-win32-x64.zip", "Zan/zan-version.json"],
+    ]) {
+      assert.equal(assertReleaseArchive(archive(name, inner, text(key))), line, name);
+      assert.throws(() => assertReleaseArchive(archive(name, inner, JSON.stringify(base))), /lacks googleApiKey/, name);
+      assert.throws(() => assertReleaseArchive(archive(name, inner, text(notAIza))), /the engine would ignore/, name);
+      assert.throws(() => assertReleaseArchive(archive(name, inner, null)), /Could not read zan-version\.json from /, name);
+      // The command line the publish job runs: exit 1 and an ::error:: line when any archive fails.
+      const cli = (json) => spawnSync(process.execPath, [path.join(scriptDir, "version-metadata.mjs"), "--check-archives", archive(name, inner, json)], { encoding: "utf8" });
+      const good = cli(text(key));
+      assert.equal(good.status, 0, good.stderr);
+      assert.equal(good.stdout, `${name}: ${line}\n`);
+      const bad = cli(JSON.stringify(base));
+      assert.equal(bad.status, 1, name);
+      assert.match(bad.stderr, /^::error::.*lacks googleApiKey/, name);
+    }
+    assert.throws(() => assertReleaseArchive(path.join(tmp, "Zan-0.5.25-darwin-arm64.dmg")), /Not a Zan tar\.gz or zip/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // Both packagers refuse a release candidate without the key before building anything, take it from the
+  // environment only, and check the file they wrote against the key they were given.
+  const packagers = process.platform === "darwin" ? ["package-win.mjs", "package-mac.mjs"] : ["package-win.mjs"];
+  for (const script of packagers) {
+    const run = (env) => spawnSync(process.execPath, [path.join(scriptDir, script), "--skip-build"], {
+      encoding: "utf8", env: { PATH: process.env.PATH, ZAN_REQUIRE_RELEASE_CONFIG: "1", ...env },
+    });
+    const noKey = run({});
+    assert.equal(noKey.status, 1, script);
+    assert.match(noKey.stderr, /a release candidate needs the Google API key \(secret ZAN_GOOGLE_API_KEY\)/, script);
+    for (const [bad, length] of [["not-a-key", 9], [notAIza, 39]]) {
+      const badKey = run({ ZAN_GOOGLE_API_KEY: bad });
+      assert.equal(badKey.status, 1, script);
+      assert.match(badKey.stderr, new RegExp(`expected AIza.*got ${length} characters`), script);
+      assert.equal(`${badKey.stdout}${badKey.stderr}`.includes(bad), false, script);
+    }
+  }
+  for (const script of ["package-win.mjs", "package-mac.mjs"]) {
+    const src = fs.readFileSync(path.join(scriptDir, script), "utf8");
+    assert.equal(src.includes('"--google-api-key"'), false, script);
+    const written = src.indexOf("fs.writeFileSync(versionMetaPath,");
+    const readBack = src.indexOf('if (requireReleaseConfig) console.log(assertReleaseVersionMetadata(fs.readFileSync(versionMetaPath, "utf8"), { googleApiKey }));');
+    assert.ok(written >= 0 && readBack > written, `${script} must check the zan-version.json it wrote against the key it packaged`);
+    assert.ok(src.includes("delete process.env.ZAN_GOOGLE_API_KEY;"), `${script} must not pass the key on to what it starts`);
+  }
+});
+
 test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), stages symbol artifacts, uploads only in publish-release, and disables crash upload in smoke/browser tests", () => {
   const yml = fs.readFileSync(path.join(rootDir, ".github/workflows/release.yml"), "utf8");
   const browserDesktopsYml = fs.readFileSync(path.join(rootDir, ".github/workflows/browser-desktops.yml"), "utf8");
@@ -2208,6 +2305,30 @@ test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), s
   assert.equal(yml.includes("--crash-upload-url"), false, "release.yml must pass ZAN_SENTRY_MINIDUMP_URL via env, not CLI argv");
   const gatedSecretLine = `ZAN_SENTRY_MINIDUMP_URL_SECRET: \${{ (${candidateGate}) && secrets.ZAN_SENTRY_MINIDUMP_URL || '' }}`;
   assert.ok(macJob.includes(gatedSecretLine), "macos-arm64 must gate ZAN_SENTRY_MINIDUMP_URL_SECRET on candidateGate");
+  const gatedKeyLine = `ZAN_GOOGLE_API_KEY_SECRET: \${{ (${candidateGate}) && secrets.ZAN_GOOGLE_API_KEY || '' }}`;
+  assert.equal(/^\s+ZAN_GOOGLE_API_KEY:/m.test(yml), false, "use ZAN_GOOGLE_API_KEY_SECRET so un-gated runs cannot inherit it");
+  for (const [job, text] of [["macos-arm64", macJob], ["windows-x64", winJob]]) {
+    assert.ok(text.includes(gatedKeyLine), `${job} must gate ZAN_GOOGLE_API_KEY_SECRET on candidateGate`);
+    assert.ok(/unset ZAN_GOOGLE_API_KEY ZAN_REQUIRE_RELEASE_CONFIG\n|Remove-Item Env:ZAN_GOOGLE_API_KEY /.test(text), `${job} must not inherit the key`);
+  }
+  // What sets them, as statements of the packaging step (a name in a comment or in the clean-up does not count).
+  const statements = (job) => job.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  for (const want of ["export ZAN_REQUIRE_RELEASE_CONFIG=1", 'export ZAN_GOOGLE_API_KEY="${ZAN_GOOGLE_API_KEY_SECRET}"']) {
+    assert.ok(statements(macJob).includes(want), `macos-arm64 must run: ${want}`);
+  }
+  for (const want of ['$env:ZAN_REQUIRE_RELEASE_CONFIG = "1"', "$env:ZAN_GOOGLE_API_KEY = $env:ZAN_GOOGLE_API_KEY_SECRET"]) {
+    assert.ok(statements(winJob).includes(want), `windows-x64 must run: ${want}`);
+  }
+  // A release reads the key from inside the archives it is about to publish, before anything goes to R2.
+  {
+    const check = pubJob.indexOf("node scripts/release/version-metadata.mjs --check-archives \\\n");
+    assert.ok(check >= 0 && check < pubJob.indexOf("      - name: Publish R2 release artifacts"), "publish-release must check the packaged key before publishing");
+    const stepText = pubJob.slice(pubJob.lastIndexOf("\n      - name: ", check), pubJob.indexOf("\n      - name: ", check));
+    assert.equal(/continue-on-error|\n        if:/.test(stepText), false, "the packaged key check must always run and must fail the job");
+    for (const file of ['"release-assets/Zan-${VER}-darwin-arm64.tar.gz"', '"release-assets/Zan-${VER}-win32-x64.zip"']) {
+      assert.ok(stepText.includes(file), `the packaged key check must read ${file}`);
+    }
+  }
   assert.ok(macJob.includes("unset ZAN_SENTRY_MINIDUMP_URL ZAN_CRASH_ENVIRONMENT"));
   assert.ok(macJob.includes('export ZAN_SENTRY_MINIDUMP_URL="${ZAN_SENTRY_MINIDUMP_URL_SECRET}"'));
   assert.ok(macJob.includes("name: zan-debug-symbols-darwin-arm64-a${{ github.run_attempt }}"));

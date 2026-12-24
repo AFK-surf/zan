@@ -420,6 +420,7 @@ jobs:
           MACOS_PROVISION_PROFILE_B64: ${{ secrets.MACOS_PROVISION_PROFILE_B64 }}
           ZAN_CRASH_CONFIG_ENABLED: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && '1' || '' }}
           ZAN_SENTRY_MINIDUMP_URL_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_SENTRY_MINIDUMP_URL || '' }}
+          ZAN_GOOGLE_API_KEY_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_API_KEY || '' }}
           ZAN_DSYM_OUT_DIR: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && format('{0}/zan-dsyms', runner.temp) || '' }}
           ZAN_MAC_STAGE: ${{ runner.temp }}/zan-mac-stage
           # package-mac.mjs builds zan-updater and the release tool with the pinned pionc and std.
@@ -441,6 +442,13 @@ jobs:
           if [[ "${ZAN_CRASH_CONFIG_ENABLED:-}" == "1" && -n "${ZAN_SENTRY_MINIDUMP_URL_SECRET:-}" ]]; then
             export ZAN_SENTRY_MINIDUMP_URL="${ZAN_SENTRY_MINIDUMP_URL_SECRET}"
             export ZAN_CRASH_ENVIRONMENT="release"
+          fi
+          # A release candidate must ship the Google API key: package-mac.mjs fails without it
+          # (ZAN_REQUIRE_RELEASE_CONFIG), before it builds and again on the zan-version.json it wrote.
+          unset ZAN_GOOGLE_API_KEY ZAN_REQUIRE_RELEASE_CONFIG
+          if [[ "${ZAN_CRASH_CONFIG_ENABLED:-}" == "1" ]]; then
+            export ZAN_REQUIRE_RELEASE_CONFIG=1
+            export ZAN_GOOGLE_API_KEY="${ZAN_GOOGLE_API_KEY_SECRET}"
           fi
           DSYM_ARGS=()
           if [[ -n "${ZAN_DSYM_OUT_DIR:-}" ]]; then
@@ -693,6 +701,7 @@ jobs:
           CERTUM_SIMPLYSIGN_ALIAS: ${{ secrets.CERTUM_SIMPLYSIGN_ALIAS }}
           ZAN_CRASH_CONFIG_ENABLED: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && '1' || '' }}
           ZAN_SENTRY_MINIDUMP_URL_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_SENTRY_MINIDUMP_URL || '' }}
+          ZAN_GOOGLE_API_KEY_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_API_KEY || '' }}
           ZAN_JSIGN_JAR: ${{ runner.temp }}\jsign\jsign.jar
           WIN_SIGNING: ${{ steps.winsign.outputs.enabled }}
         run: |
@@ -708,6 +717,14 @@ jobs:
           if ($env:ZAN_CRASH_CONFIG_ENABLED -eq "1" -and -not [string]::IsNullOrWhiteSpace($env:ZAN_SENTRY_MINIDUMP_URL_SECRET)) {
             $env:ZAN_SENTRY_MINIDUMP_URL = $env:ZAN_SENTRY_MINIDUMP_URL_SECRET
             $env:ZAN_CRASH_ENVIRONMENT = "release"
+          }
+          # A release candidate must ship the Google API key: package-win.mjs fails without it
+          # (ZAN_REQUIRE_RELEASE_CONFIG), before it builds and again on the zan-version.json it wrote.
+          Remove-Item Env:ZAN_GOOGLE_API_KEY -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_REQUIRE_RELEASE_CONFIG -ErrorAction SilentlyContinue
+          if ($env:ZAN_CRASH_CONFIG_ENABLED -eq "1") {
+            $env:ZAN_REQUIRE_RELEASE_CONFIG = "1"
+            $env:ZAN_GOOGLE_API_KEY = $env:ZAN_GOOGLE_API_KEY_SECRET
           }
           node scripts/release/package-win.mjs `
             --version $env:ZAN_VERSION `
@@ -1106,6 +1123,16 @@ jobs:
             sha256sum -c SHA256SUMS.txt
             ls -lh
           )
+
+      # These may be packages an earlier run built (reuse_run_id): what they carry is read from inside them.
+      - name: Verify the packaged Google API key
+        env:
+          VER: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/release/version-metadata.mjs --check-archives \
+            "release-assets/Zan-${VER}-darwin-arm64.tar.gz" \
+            "release-assets/Zan-${VER}-win32-x64.zip"
 
       - name: Size gate against the live release
         env:

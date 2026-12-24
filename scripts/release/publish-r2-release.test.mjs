@@ -352,6 +352,15 @@ test("a delta that could not be built is recorded as failed, apart from one left
   });
 });
 
+for (const [scenario, reported] of [["win-delta-size-missing", "undefined"], ["win-delta-size-zero", "0"], ["win-delta-size-text", '"1"']]) {
+  test(`a delta whose tool output has DeltaSize ${reported} is recorded as failed, not too-large`, (t) => {
+    const { result, summary } = publishWithSummary(t, scenario);
+    assert.ok(result.stderr.includes(`::warning::Delta generation failed for win32-x64 from 0.3.8: the delta tool reported DeltaSize ${reported}`), result.stderr);
+    assert.deepEqual(winDeltaBases(result), [["0.3.7", "0.3.6"], ["0.3.7", "0.3.6"]]);
+    assert.deepEqual(summary.deltaOutcomes["win32-x64"], { "0.3.8": "failed", "0.3.7": "published", "0.3.6": "published" });
+  });
+}
+
 test("a base on another Windows install layout is recorded as layout-change", (t) => {
   const { summary } = publishWithSummary(t, "legacy-win-layout");
   assert.deepEqual(summary.deltaOutcomes, { "darwin-arm64": allBases("published"), "win32-x64": allBases("layout-change") });

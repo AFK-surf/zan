@@ -579,6 +579,9 @@ try {
           deltaOut,
         ], { capture: true }),
       );
+      if (!Number.isSafeInteger(stats?.DeltaSize) || stats.DeltaSize <= 0) {
+        throw new Error(`the delta tool reported DeltaSize ${JSON.stringify(stats?.DeltaSize)}`);
+      }
       if (updaterTakesDelta(stats.DeltaSize, archiveSize)) {
         const relKey = `releases/${version}/deltas/${deltaFileName}`;
         const delta = {

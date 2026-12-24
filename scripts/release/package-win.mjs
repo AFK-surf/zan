@@ -29,7 +29,7 @@ import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } f
 import { packWinSfx } from "./package-win-sfx.mjs";
 import { createWinSigner, CREDENTIAL_ENV_KEYS } from "./sign-win.mjs";
 import { buildPionTool, buildWinPionExe } from "./win-pion-build.mjs";
-import { buildZanVersionMetadata, validateCrashUploadUrl } from "./version-metadata.mjs";
+import { assertReleaseVersionMetadata, buildZanVersionMetadata, validateCrashUploadUrl, validateGoogleApiKey } from "./version-metadata.mjs";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -68,13 +68,24 @@ const sfxUiPath = sfxUiArg
 const skipBuild = args.includes("--skip-build");
 const skipInstaller = args.includes("--skip-installer");
 let crashUploadUrl = "";
+// From the environment only, so the key is never on a command line.
+let googleApiKey = "";
 try {
   crashUploadUrl = validateCrashUploadUrl(readFlag("--crash-upload-url", process.env.ZAN_SENTRY_MINIDUMP_URL || ""));
+  googleApiKey = validateGoogleApiKey(process.env.ZAN_GOOGLE_API_KEY || "");
+  if (process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1" && !googleApiKey) {
+    throw new Error("a release candidate needs the Google API key (secret ZAN_GOOGLE_API_KEY)");
+  }
 } catch (err) {
   console.error(`ERROR: ${err.message}`);
   process.exit(1);
 }
 const crashEnvironment = readFlag("--crash-environment", process.env.ZAN_CRASH_ENVIRONMENT || "");
+// A release candidate (release.yml sets this for signed dry runs, releases and tags) must ship the key.
+const requireReleaseConfig = process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1";
+// Nothing this script starts (pionc, signing, notarization) needs either.
+delete process.env.ZAN_GOOGLE_API_KEY;
+delete process.env.ZAN_REQUIRE_RELEASE_CONFIG;
 
 let signer;
 try {
@@ -250,11 +261,11 @@ try {
     engineBuild: chromiumDirArg ? null : (manifest.artifacts?.["win32-x64"]?.build ?? null),
     crashUploadUrl,
     crashEnvironment,
+    googleApiKey,
   });
-  fs.writeFileSync(
-    path.join(payloadDir, "zan-version.json"),
-    `${JSON.stringify(versionMeta, null, 2)}\n`,
-  );
+  const versionMetaPath = path.join(payloadDir, "zan-version.json");
+  fs.writeFileSync(versionMetaPath, `${JSON.stringify(versionMeta, null, 2)}\n`);
+  if (requireReleaseConfig) console.log(assertReleaseVersionMetadata(fs.readFileSync(versionMetaPath, "utf8"), { googleApiKey }));
   // P1-6: Embed stable zan.ico so Windows shortcuts & ProgID icons survive app-* version rotation.
   const zanIcoSrc = path.join(scriptDir, "zan.ico");
   if (fs.existsSync(zanIcoSrc)) {
