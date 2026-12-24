@@ -666,9 +666,10 @@ PY
 
   #    First that the gate can fail, in a few rounds each: a setting that is not valid, a memory reading that fails
   #    (named by surface and stretch), and memory kept on one surface, which must fail that surface and no other.
-  #    The 10 instant arg-validation checks run side by side; the 4 dlopen/Cocoa-window checks run serially
-  #    (1 at a time) inside one background subshell so they overlap with appkit_smoke and remote_test.sh without
-  #    blocking remote_test.sh or contending on a 3-core runner and Apple Paravirtual GPU.
+  #    The 10 instant arg-validation checks run side by side; the 4 dlopen/Cocoa-window checks run in bounded pairs
+  #    (max 2 at a time) inside one background subshell so they overlap with appkit_smoke and remote_test.sh without
+  #    blocking remote_test.sh or flooding a 3-core runner with Metal processes. (One at a time they outlast
+  #    remote_test.sh and the GPU replay, and the job waits for them.)
   SELF_CHECKS=()
   leak_gate_write_want() { # <n> <exit code> <what its one FAIL line must hold> <settings...>
     printf '%s\n%s\n%s\n' "$2" "$3" "${*:4}" >"$SELF_DIR/$1.want"
@@ -705,16 +706,21 @@ PY
   leak_gate_write_want 9 80 "toast keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
     ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast"
   (
-    _cur_pid=""
+    _cur="" # the checks running now, "<n>:<pid> ..."
     _launching=0
     _stop_rc=""
     _sc_stop() {
       trap '' TERM INT
-      if [ -n "${_cur_pid:-}" ] && [ "$_cur_pid" -gt 0 ] 2>/dev/null; then
-        kill "$_cur_pid" 2>/dev/null || true
-        wait "$_cur_pid" 2>/dev/null || true
-        _cur_pid=""
-      fi
+      local e p
+      for e in $_cur; do
+        p="${e#*:}"
+        if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then kill "$p" 2>/dev/null || true; fi
+      done
+      for e in $_cur; do
+        p="${e#*:}"
+        if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then wait "$p" 2>/dev/null || true; fi
+      done
+      _cur=""
     }
     _sc_on_sig() {
       if [ "$_launching" = 1 ]; then
@@ -724,33 +730,40 @@ PY
       _sc_stop
       exit "$1"
     }
-    _sc_run() {
-      local n="$1" rc=0
+    _sc_start() { # <n> <settings...>
+      local n="$1"
       shift
-      [ -z "$_stop_rc" ] || exit "$_stop_rc"
       _launching=1
       env ZAN_LEAK_SURFACE= ZAN_LEAK_LONG= ZAN_LEAK_BOTH= "$@" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 &
-      _cur_pid=$!
+      _cur="${_cur:+$_cur }$n:$!"
       _launching=0
       if [ -n "$_stop_rc" ]; then
         _sc_stop
         exit "$_stop_rc"
       fi
-      wait "$_cur_pid" || rc=$?
-      _cur_pid=""
-      [ -z "$_stop_rc" ] || exit "$_stop_rc"
-      echo "$rc" >"$SELF_DIR/$n.rc"
+    }
+    _sc_join() {
+      local e rc
+      for e in $_cur; do
+        rc=0
+        wait "${e#*:}" || rc=$?
+        _cur="${_cur#"$e"}"
+        _cur="${_cur# }"
+        echo "$rc" >"$SELF_DIR/${e%%:*}.rc"
+      done
     }
     trap '_sc_stop' EXIT
     trap '_sc_on_sig 143' TERM
     trap '_sc_on_sig 130' INT
-    _sc_run 6 ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7
-    _sc_run 7 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+    _sc_start 6 ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7
+    _sc_start 7 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
       ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="sidebar"
-    _sc_run 8 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+    _sc_join
+    _sc_start 8 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
       ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="overlay"
-    _sc_run 9 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+    _sc_start 9 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
       ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast"
+    _sc_join
   ) &
   SELF_CHECKS+=("$!" "" "" "")
   leak_gate_fails 2 'ZAN_LEAK_BOTH=yes is not' ZAN_LEAK_BOTH=yes
