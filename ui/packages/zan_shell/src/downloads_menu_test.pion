@@ -443,7 +443,20 @@ test "downloads menu: the host's popup shows it past the sidebar's edge, the pre
           let (name, method, away) = c
           let ov_calls : Array[(String, String)] = []
           let ov = SidebarStore::new(5407, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
-          let o = ui::Tester::tree(fn(root) { build_overlay_view(root, ov) }, w=menu.bounds.w.to_double(), h=menu.bounds.h.to_double(), platform~, keys=platform, theme=lg::ui_theme)
+          let mw = menu.bounds.w.to_double()
+          let mh = menu.bounds.h.to_double()
+          let o = ui::Tester::tree(fn(root) {
+            if platform == 0 && dark {
+              let _ = root.box(fn(bg : view::View) -> Unit {
+                let _ = bg.width(Some(mw)).height(Some(mh)).ground(0x2C2C2EFFL)
+                let _ = bg.box(fn(inner : view::View) -> Unit {
+                  build_overlay_view(inner, ov)
+                })
+              })
+            } else {
+              build_overlay_view(root, ov)
+            }
+          }, w=mw, h=mh, platform~, keys=platform, theme=lg::ui_theme)
           let asked : Array[(Double, Double, Double, Double, Double)] = []
           ma_host(signals::ref_new(true), asked)
           ov.apply_snapshot(snap(",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":14,\"popup\":" + by_pointer + "}"))

@@ -21,11 +21,11 @@ fn zan_menu_acrylic_tint(dark : Bool) -> Int64 {
   if dark { 0x1F1F1FE6L } else { 0xF9F9F9EDL }
 }
 
-/// The tint over the system glass under a macOS menu card. Light mode uses zero tint (matching system NSMenu's
-/// NSGlassEffectView); dark mode uses the minimum #1C1C1E wash (alpha 0xA2, 63.5%) so light inks meet 4.5:1 / 3:1
-/// contrast over bright/white webpages and pass `contrast_faults == 0` without disabling contrast checks.
-fn zan_menu_mac_backdrop_tint(dark : Bool) -> Int64 {
-  if dark { 0x1C1C1EA2L } else { 0x00000000L }
+/// The tint over the system glass under a macOS menu card: zero tint in both light and dark modes so the
+/// host's `NSGlassEffectView` (appearance synced via `set_window_backdrop_appearance`) renders the exact
+/// system Liquid Glass material matching native NSMenu without double-darkening.
+fn zan_menu_mac_backdrop_tint(_dark : Bool) -> Int64 {
+  0x00000000L
 }
 
 fn zan_menu_backdrop_tint(dark : Bool) -> Int64 {
@@ -62,7 +62,15 @@ fn zan_menu_card_surface(
   .radius(view::Live::Is(CTX_CARD_R))
   .clips(view::Live::Is(true))
   .ground(view::Live::By(fn() { if backed.get() { zan_menu_backdrop_tint(dark()) } else { sidebar_menu_ground_for(dark()) } }))
-  .edge(view::Live::By(fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) }))
+  .edge(view::Live::By(fn() {
+    // On macOS 26+, NSGlassEffectView renders its own native Liquid Glass specular rim; skip the
+    // duplicate Invar hairline border while backed so the glass edge matches system NSMenu.
+    if backed.get() && proto::keys_are_macos(ui::platform()) {
+      (0.0, 0L)
+    } else {
+      (0.5, shell_ui::shell_popover_edge_color(dark()))
+    }
+  }))
   .shadow(view::Live::By(fn() {
     // On macOS 26+, NSGlassEffectView renders its own native Liquid Glass drop shadow; skip the
     // duplicate Invar shadow while backed so the card rim is never double-darkened.

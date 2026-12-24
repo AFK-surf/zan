@@ -1444,8 +1444,8 @@ fn sidebar_find_fitem(store : SidebarStore, raw_id : String) -> Option[(String, 
 /// two rows, a row and a divider, and a row and the card's edge comes from the same 2 / 4 steps.
 let CTX_ROW_H : Double = 24.0
 
-/// The space between a menu's rows (and between a row and a divider, on top of the divider's own).
-let CTX_ROW_GAP : Double = 2.0
+/// The space between a menu's rows (0pt: 24pt row pitch matching macOS NSMenu).
+let CTX_ROW_GAP : Double = 0.0
 
 /// A row's inset, left and right (a divider's too, so its ends stand over the glyphs and the last keycap).
 let CTX_ROW_PAD_X : Double = 8.0
@@ -1462,17 +1462,36 @@ fn ctx_sub_list_h(n : Int) -> Double {
   (n.to_double() * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP).min(5.0 * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP).max(CTX_ROW_H)
 }
 
-/// The space above and below a menu's dividers: with `CTX_ROW_GAP`, 4pt from the line to the row, as the card keeps.
-let CTX_DIVIDER_SPACE : Double = 2.0
+/// The space above and below a menu's dividers: with `CTX_ROW_GAP`, 5pt from the line to the row (11pt total divider
+/// pitch, matching macOS NSMenu separator height).
+let CTX_DIVIDER_SPACE : Double = 5.0
 
-/// The menu card's inset round its rows (compact macOS NSMenu padding; 12 - 4 = 8 concentric with row corners).
-let CTX_CARD_PAD : Double = 4.0
+/// The menu card's inset round its rows (5pt macOS NSMenu padding; 12 - 5 = 7 concentric with row corners).
+let CTX_CARD_PAD : Double = 5.0
 
 /// The menu card's outer corner radius (12pt: matches system NSMenu corners and the lg corner ladder [28, 20, 12]).
 let CTX_CARD_R : Double = 12.0
 
-/// The menu row's inner corner radius (exact concentricity: CTX_CARD_R - CTX_CARD_PAD = 8pt, linked via CornerOf::Follow).
-let CTX_ROW_R : Double = 8.0
+/// The menu row's inner corner radius (exact concentricity: CTX_CARD_R - CTX_CARD_PAD = 7pt, linked via CornerOf::Follow).
+let CTX_ROW_R : Double = 7.0
+
+/// System-aligned menu item font size: 13pt (`shell_ui::TX_BODY`, matching macOS `NSFont.menuFont` and desktop
+/// browser context menus while keeping every menu label untruncated down to the 180pt inline fallback sidebar).
+fn zan_menu_font_size() -> Double {
+  shell_ui::TX_BODY
+}
+
+/// System-aligned menu item font weight: 500 (Medium) on macOS so CoreText without AppKit's menu font-smoothing
+/// boost matches the rendered stroke weight of system NSMenu over macOS 26+ Liquid Glass; 400 (Regular) elsewhere.
+fn zan_menu_font_weight() -> Int {
+  if proto::keys_are_macos(ui::platform()) { 500 } else { 400 }
+}
+
+/// System-aligned menu item ink: macOS light menus use 85% black (`NSColor.labelColor`, RGB 39/39/39 over white)
+/// instead of `#1C1C1E` (89% black) so 13pt Regular reads at the same visual weight as AppKit NSMenu.
+fn zan_menu_ink(dark : Bool) -> Int64 {
+  if !dark && proto::keys_are_macos(ui::platform()) { 0x000000D9L } else { lg::surface_for(dark).ink }
+}
 
 /// The active Space's own color for the menus it opens (the lit row's wash and the shortcuts; the dividers stay neutral), None for Paper (no color of its own: the menus keep the neutral ink) or before a Space is known. The
 /// same color the frame takes (`zan_space_preset_at`: the n-th Space of the Profile, the first on Paper).
@@ -1591,17 +1610,20 @@ fn zan_menu_row_lead(
   label_by : () -> String,
   icon_ink : (view::View) -> Int64,
   words_ink : (view::View) -> Int64,
+  show_icon~ : Bool = true,
 ) -> Unit {
-  let _ = b.box(fn(ic : view::View) -> Unit {
-    let _ = ic.width(view::Live::Is(Some(15.0))).height(view::Live::Is(Some(15.0))).rigid().center().points(view::Live::Is(false))
-    let _ = shell_ui::shell_icon_by(ic, icon_by, size=13.0, color_by=fn() { icon_ink(ic) })
-  })
+  if show_icon {
+    let _ = b.box(fn(ic : view::View) -> Unit {
+      let _ = ic.width(view::Live::Is(Some(15.0))).height(view::Live::Is(Some(15.0))).rigid().center().points(view::Live::Is(false))
+      let _ = shell_ui::shell_icon_by(ic, icon_by, size=13.0, color_by=fn() { icon_ink(ic) })
+    })
+  }
   let _ = b.box(fn(lbl : view::View) -> Unit {
     let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
     let _ = <ui::Text
       in={lbl}
-      size={shell_ui::TX_FOOTNOTE}
-      weight={400}
+      size={zan_menu_font_size()}
+      weight={zan_menu_font_weight()}
       lines={1}
       color_by=>{words_ink(lbl)}
       text_by=>{label_by()}
@@ -1620,15 +1642,17 @@ fn sidebar_ctx_row_look(
   opens~ : Bool = false,
   off_by~ : () -> Bool = fn() { false },
   danger~ : Bool = false,
+  show_icon~ : Bool = true,
 ) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { lit() && !off_by() })
     // (a row that destroys something: its glyph and words in the danger ink, as macOS's and Arc's menus have it)
-    let own_ink = fn(v : view::View) -> Int64 { if danger { zan_menu_danger_ink(lg::is_dark_in(v)) } else { lg::surface_in(v).ink } }
+    let own_ink = fn(v : view::View) -> Int64 { if danger { zan_menu_danger_ink(lg::is_dark_in(v)) } else { zan_menu_ink(lg::is_dark_in(v)) } }
+    let row_pad_x = if show_icon { CTX_ROW_PAD_X } else { 11.0 }
     let _ = b
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .height(view::Live::Is(Some(CTX_ROW_H)))
-    .padding(view::Live::Is((CTX_ROW_PAD_X, 0.0, CTX_ROW_PAD_X, 0.0)))
+    .padding(view::Live::Is((row_pad_x, 0.0, row_pad_x, 0.0)))
     .gap(view::Live::Is(CTX_ROW_ICON_GAP))
     .rigid()
     .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(b), lg::is_dark_in(b), hover_t()) }))
@@ -1641,7 +1665,8 @@ fn sidebar_ctx_row_look(
         if off_by() { return zan_menu_off_ink(lg::is_dark_in(v)) }
         match icon_ink { Some(f) => f(v), None => own_ink(v) }
       },
-      fn(v) { if off_by() { zan_menu_off_ink(lg::is_dark_in(v)) } else { own_ink(v) } })
+      fn(v) { if off_by() { zan_menu_off_ink(lg::is_dark_in(v)) } else { own_ink(v) } },
+      show_icon~)
     match trailing_by {
       Some(tr_fn) => {
         b.show(fn() { tr_fn() != "" }, at_once=true, fn(tr : view::View) -> Unit {
@@ -1737,7 +1762,7 @@ fn sidebar_ctx_row(
     a11y_fn,
     fn(_e) -> Unit { on_press() },
     fn(b : view::View, btn : headless::Button) -> Unit {
-      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() }, label_by, icon_by, trailing_by, danger=danger)
+      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() }, label_by, icon_by, trailing_by, danger=danger, show_icon=false)
     },
   )
   if sidebar_menu_arrows.try_untracked(parent) is Some(arrows) { arrows.add(row) }
@@ -1745,7 +1770,7 @@ fn sidebar_ctx_row(
 
 /// The Zoom row's wells: 20pt in a 24pt row, 8 - 2 = 6pt round, concentric with the row's own corner.
 let ZAN_ZOOM_WELL_H : Double = 20.0
-let ZAN_ZOOM_WELL_R : Double = 6.0
+let ZAN_ZOOM_WELL_R : Double = 5.0
 
 /// The Zan Menu's Zoom row (Zen's and Chrome's own): the page's zoom with − and + either side of its percent (pressed: back
 /// to 100%), and at its end Full Screen in or out. − % + leave the menu open, the percent following the page as each
