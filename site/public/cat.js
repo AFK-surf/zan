@@ -10,7 +10,7 @@
   let art, rim;
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   const halfWidth = 1.18, topY = 1.6775;
-  const arc = new Float32Array(17);
+  const arc = new Float32Array(33);
 
   // The two globes and their shadows share one placement, in head radii.
   const eyeCenter = "vec3(.344, .178, .641)";
@@ -31,9 +31,11 @@
     uniform vec4 paws[2]; // wrist xy, reach and uncurl
     uniform vec2 rimTilt;
     uniform vec2 mood, lids; // curiosity, focus and the two eyelids
+    uniform float pixel; // one canvas pixel, in head radii
+    uniform int pieces; // paw meshes to draw
     out vec3 normal, local;
     out vec2 eyelid;
-    out float strand, innerEar, shade, backlight, clearance;
+    out float strand, innerEar, shade, backlight, lift;
     flat out int piece;
     const float pi = 3.14159265;
     ${lidCurve}
@@ -360,12 +362,6 @@
       return smoothstep(.15,.41,length(d));
     }
 
-    float ledge(float x) {
-      float u = clamp(x/${halfWidth}*.5+.5,0.,1.)*${arc.length-1}.;
-      int i = min(int(u),${arc.length-2});
-      return mix(edgeY[i],edgeY[i+1],u-float(i));
-    }
-
     void main() {
       vec3 p;
       eyelid = vec2(0.);
@@ -373,17 +369,20 @@
       innerEar = 0.;
       shade = 1.;
       backlight = 0.;
+      lift = 0.;
       piece = 0;
       if (part == 6) {
-        // A narrow strip on the paper carries both soft contact shadows.
+        // A narrow strip on the paper carries both soft contact shadows
+        // and reaches every soft edge, to premultiply it.
         int i = gl_VertexID/2;
         float x = (2.*float(i)/${arc.length-1}.-1.)*${halfWidth};
-        float y = edgeY[i]-.245*float(gl_VertexID%2);
+        float y = edgeY[i]+(gl_VertexID%2 == 0 ? 2.*pixel : -.27);
         local = vec3(x,y,0.);
-        gl_Position = vec4(x/${halfWidth},1.+(y-${topY})*scaleY,.9,1.);
+        gl_Position = vec4(x/${halfWidth},1.+(y-${topY})*scaleY,0.,1.);
         return;
       } else if (part == 3) {
-        piece = gl_InstanceID/48;
+        // The foreleg comes last. Its soft end can pass in front of the toes.
+        piece = (gl_InstanceID/48+1)%pieces;
         vec2 uv = vec2(float(gl_VertexID/2)/48.,
                        float(gl_InstanceID/2%24 + gl_VertexID%2)/24.);
         p = pawSurface(uv,piece,gl_InstanceID%2);
@@ -539,8 +538,7 @@
       p.y += entrance.x + (paw ? entrance.y : 0.);
       // Only the digits pass in front, and only once they have lifted
       // above the rim on entry. The remaining silhouette follows the SVG.
-      clearance = p.y-ledge(p.x);
-      if (paw) clearance += .26*overhang*smoothstep(-.067,-.027,entrance.x);
+      lift = paw ? .26*overhang*smoothstep(-.067,-.027,entrance.x) : 0.;
       gl_Position = vec4(p.x/${halfWidth}, 1.+(p.y-${topY})*scaleY, -p.z*.62, 1.);
     }`;
 
@@ -552,9 +550,11 @@
     uniform vec4 paws[2];
     uniform vec2 rimTilt;
     uniform vec2 entrance;
+    uniform float edgeY[${arc.length}];
+    uniform float pixel, height; // canvas pixel in head radii, canvas height
     in vec3 normal, local;
     in vec2 eyelid;
-    in float strand, innerEar, shade, backlight, clearance;
+    in float strand, innerEar, shade, backlight, lift;
     flat in int piece;
     out vec4 color;
     ${lidCurve}
@@ -651,14 +651,29 @@
       return (.59*exp(-dot(foot,foot))+.36*exp(-2.1*dot(d,d)))*(1.-smoothstep(.02,.34,paw.z));
     }
 
+    // Coverage of this pixel above the horizon. Measure it from the pixel
+    // itself, so every layer of skin and hair fades along the same line.
+    float aboveLedge() {
+      vec2 p = vec2(gl_FragCoord.x*pixel-${halfWidth},
+                    ${topY}-(height-gl_FragCoord.y)*pixel);
+      float u = clamp(p.x/${halfWidth}*.5+.5,0.,1.)*${arc.length-1}.;
+      int i = min(int(u),${arc.length-2});
+      float rise = edgeY[i+1]-edgeY[i];
+      float slope = rise*${arc.length-1}./${2*halfWidth};
+      float gap = p.y+lift-edgeY[i]-rise*(u-float(i));
+      return clamp(gap/(pixel*sqrt(1.+slope*slope))+.5,0.,1.);
+    }
+
     void main() {
       if (part == 6) {
         float shadow = max(contact(paws[0],rimTilt.x),contact(paws[1],rimTilt.y));
         float a = min(.94,shadow)*smoothstep(-.067,-.027,entrance.x);
+        a *= 1.-aboveLedge();
         color = vec4(vec3(.055,.026,.039)*a,a);
         return;
       }
-      if (clearance < 0.) discard;
+      float cover = aboveLedge();
+      if (cover <= 0.) discard;
       vec3 n = normalize(normal);
       if (part == 2) {
         // The lids move over the eye. Its pupil and catchlights keep
@@ -682,6 +697,7 @@
       } else {
         color = vec4(coat(n)*mix(.51,1.,shade),1.);
       }
+      color.a = cover;
     }`;
 
   function renderer(gl) {
@@ -700,7 +716,6 @@
     }
 
     gl.useProgram(program);
-    gl.enable(gl.DEPTH_TEST);
     const uniform = name => gl.getUniformLocation(program, name);
     const part = uniform("part"), pose = uniform("pose"), look = uniform("look");
     const lids = uniform("lids"), ears = uniform("ears");
@@ -709,6 +724,9 @@
     const sway = uniform("sway"), mood = uniform("mood");
     const pet = uniform("pet"), stroke = uniform("stroke"), headShift = uniform("headShift");
     const entrance = uniform("entrance"), edge = uniform("edgeY[0]"), scaleY = uniform("scaleY");
+    const pixel = uniform("pixel"), height = uniform("height");
+    const pieceCount = uniform("pieces");
+    gl.enable(gl.BLEND);
     return function draw(x, y, turn, lift, tilt, closed, leftEar, rightEar, rise) {
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -723,6 +741,8 @@
       gl.uniform2f(mood, curious, focused);
       gl.uniform1fv(edge, arc);
       gl.uniform1f(scaleY, canvas.width/(halfWidth*canvas.height));
+      gl.uniform1f(pixel, 2*halfWidth/canvas.width);
+      gl.uniform1f(height, canvas.height);
       // Show both open paws on the way up. Curl the toes before the
       // wrists settle, easing back into the live pointer pose.
       const raised = 1-ease(.62,1,rise);
@@ -744,10 +764,16 @@
                      .90*raised+value[2]*live, spread*raised+value[3]*live);
       }
       gl.uniform2f(rimTilt, paws[0].tilt, paws[1].tilt);
+      // The nearest colour wins, with the most coverage of any layer, so
+      // the soft end of the foreleg can't cut through the toes behind it.
+      gl.blendEquationSeparate(gl.FUNC_ADD, gl.MAX);
+      gl.blendFunc(gl.ONE, gl.ZERO);
+      gl.enable(gl.DEPTH_TEST);
       // Opaque shapes first, so hidden fur can fail the depth test early.
       gl.uniform1i(part, 3);
       // The forelegs and folded coats hide all nine toe and pad meshes.
       const pieces = spread || paws[0].value[3] > 0 || paws[1].value[3] > 0 ? 11 : 2;
+      gl.uniform1i(pieceCount, pieces);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 98, 2*pieces*24);
       if (leftLid < 1 || rightLid < 1) {
         gl.uniform1i(part, 2);
@@ -764,6 +790,10 @@
       gl.uniform1i(part, 4);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 5, 2*Math.floor(strands/7));
       gl.uniform1i(part, 6);
+      // Premultiply the coat and lay the shadows under its soft edge.
+      gl.disable(gl.DEPTH_TEST);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFuncSeparate(gl.ONE_MINUS_DST_ALPHA, gl.DST_ALPHA, gl.ONE_MINUS_DST_ALPHA, gl.ONE);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 2*arc.length);
     };
   }
@@ -966,35 +996,44 @@
   function resize() {
     if (!art) return;
     const box = art.getBoundingClientRect();
-    const width = Math.min(1152, Math.round(box.width*Math.min(devicePixelRatio,1.6)));
+    const width = Math.min(1600, Math.round(box.width*Math.min(devicePixelRatio,2)));
     // Sample the actual SVG curve only on layout changes. The two resting
     // heights differ markedly when the hero stacks on narrow screens.
     const transform = rim.getScreenCTM();
     const scale = box.width/(2*halfWidth);
     const length = rim.getTotalLength();
+    // Browsers paint both the curve and the canvas on whole device pixels.
+    const snap = y => Math.round((y+scrollY)*devicePixelRatio)/devicePixelRatio-scrollY;
+    const top = snap(box.top), svgTop = rim.ownerSVGElement.getBoundingClientRect().top;
     for (let i = 0; i < arc.length; i++) {
       const x = box.left+box.width*i/(arc.length-1);
       let lo = 0, hi = length, point;
-      for (let j = 0; j < 13; j++) {
+      for (let j = 0; j < 16; j++) {
         const mid = (lo+hi)/2;
         point = rim.getPointAtLength(mid).matrixTransform(transform);
         if (point.x < x) lo = mid;
         else hi = mid;
       }
-      arc[i] = topY-(point.y-box.top-.7)/scale;
+      // Fade out within the solid part of the 2px stroke.
+      arc[i] = point.y+snap(svgTop)-svgTop-top-.5;
+    }
+    // Leave space for the toes and their shadows on steep, narrow arcs.
+    const height = Math.ceil(width*(Math.max(...arc)/scale+.25)/(2*halfWidth));
+    const painted = snap(box.top+height*box.width/width)-top;
+    for (let i = 0; i < arc.length; i++) {
+      arc[i] = topY-arc[i]*height/painted*2*halfWidth/width;
     }
     for (const hand of paws) {
       const u = (.5+hand.home[0]/(2*halfWidth))*(arc.length-1);
       const i = Math.floor(u);
       const y = arc[i]+(arc[i+1]-arc[i])*(u-i);
       // Follow steep mobile curves, keeping the grip nearly level on desktop.
-      const angle = Math.atan((arc[i+2]-arc[i-1])*(arc.length-1)/(6*halfWidth));
+      const k = Math.round(u);
+      const angle = Math.atan((arc[k+3]-arc[k-3])*(arc.length-1)/(12*halfWidth));
       hand.tilt = angle-clamp(angle*.8,-.06,.06);
       if (hand.value[1] === hand.home[1]) hand.value[1] = y;
       hand.home[1] = y;
     }
-    // Leave space for the toes and their shadows on steep, narrow arcs.
-    const height = Math.ceil(width*(topY-Math.min(...arc)+.25)/(2*halfWidth));
     if (width !== canvas.width) canvas.width = width;
     if (height !== canvas.height) canvas.height = height;
     aimPending = !!pointer;
