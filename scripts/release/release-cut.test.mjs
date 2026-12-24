@@ -2304,6 +2304,87 @@ describe("release-cut cut-hosts", () => {
     }
   });
 
+  it("--keep-win-disk passes --keep-disk, allows only this run's boot disk in the audit, and skips the automatic cleanup", async () => {
+    const fx = createFixtureRepo({ driftMode: "win-only" });
+    try {
+      const cut = async ({ opts, now, disks }) => {
+        const seen = { winArgs: [], cleanup: 0 };
+        // Only Windows has drifted: the current macOS host stays live on R2.
+        const mac = JSON.parse(fs.readFileSync(path.join(fx.repo, "engine-manifest.json"), "utf8")).artifacts["darwin-arm64"];
+        const uploaded = new Map([[`https://engine.zan.bz/${mac.url}`, mac.size], ...(mac.deltas || []).map((d) => [`https://engine.zan.bz/${d.url}`, d.size])]);
+        const run = makeGitRunner(fx, (cmd, args) => {
+          if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+          if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+          if (cmd === "gh" && args[0] === "variable") return "";
+          const auth = gcloudAuthHandler("operator@example.com")(cmd, args);
+          if (auth !== null) return auth;
+          if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return args[1] === "disks" ? disks.join("\n") : "";
+          if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+            if (args.includes("--cleanup")) {
+              seen.cleanup++;
+              return "";
+            }
+            seen.winArgs.push(args);
+            const snip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN);
+            uploaded.set(`https://engine.zan.bz/${snip.url}`, snip.size);
+            fs.writeFileSync(path.join(args[args.indexOf("--out-dir") + 1], "win32-x64.manifest.json"), JSON.stringify(snip));
+            return "";
+          }
+          throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+        });
+        const outDir = path.join(fx.tmp, `out-keep-${now}`);
+        let result, error;
+        try {
+          result = await runCutHosts({ repo: fx.repo, version: "0.5.14", platform: "win32-x64", outDir, ...opts }, {
+            run, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(uploaded), env: validEnv, nowSec: () => now,
+          });
+        } catch (err) { error = err; }
+        return { result, error, seen, outDir };
+      };
+
+      // Kept: the run's own boot disk is expected, and the result says how to delete it.
+      const kept = await cut({ opts: { keepWinDisk: true }, now: 1700000901, disks: ["zan-win-rel-0-5-14-1700000901-boot"] });
+      assert.equal(kept.error, undefined);
+      assert.ok(kept.seen.winArgs[0].includes("--keep-disk"));
+      assert.equal(kept.seen.winArgs[0].includes("--reuse-disk"), false);
+      const win = kept.result.artifacts["win32-x64"];
+      assert.deepEqual(win.audit.keptDisks, ["zan-win-rel-0-5-14-1700000901-boot"]);
+      assert.equal(win.audit.clean, true);
+      assert.equal(win.keptDisk.name, "zan-win-rel-0-5-14-1700000901-boot");
+      assert.match(win.keptDisk.destroy, /gcp-win-release\.mjs --cleanup --run-id rel-0-5-14-1700000901 --out-dir /);
+
+      // Any other disk is still a leftover; the automatic cleanup (which would delete the kept disk) does not run.
+      const stray = await cut({ opts: { keepWinDisk: true }, now: 1700000902, disks: ["zan-win-rel-0-5-14-1700000902-boot", "zan-win-old-boot"] });
+      assert.match(stray.error.message, /cleanup=skipped\(--keep-win-disk\)[\s\S]*leftover resources: \{"instances":\[\],"disks":\["zan-win-old-boot"\],"routers":\[\]\}/);
+      assert.equal(stray.seen.cleanup, 0);
+      assert.equal(fs.existsSync(path.join(stray.outDir, "0.5.14-win32-x64.manifest.json")), false);
+
+      // Without the flag nothing changes: no --keep-disk, the same disk is a leftover, cleanup runs.
+      const plain = await cut({ opts: {}, now: 1700000903, disks: ["zan-win-rel-0-5-14-1700000903-boot"] });
+      assert.equal(plain.seen.winArgs[0].includes("--keep-disk"), false);
+      assert.match(plain.error.message, /leftover resources: \{"instances":\[\],"disks":\["zan-win-rel-0-5-14-1700000903-boot"\]/);
+      assert.equal(plain.seen.cleanup, 1);
+
+      // Rebuilding on a kept disk: it is passed as --reuse-disk and is the one disk the audit expects.
+      const reuse = await cut({ opts: { keepWinDisk: true, reuseWinDisk: "zan-win-rel-0-5-14-1700000901-boot" }, now: 1700000904, disks: ["zan-win-rel-0-5-14-1700000901-boot"] });
+      assert.equal(reuse.error, undefined);
+      const a = reuse.seen.winArgs[0];
+      assert.equal(a[a.indexOf("--reuse-disk") + 1], "zan-win-rel-0-5-14-1700000901-boot");
+      assert.match(reuse.result.artifacts["win32-x64"].keptDisk.destroy, / --reuse-disk zan-win-rel-0-5-14-1700000901-boot$/);
+
+      const alone = await cut({ opts: { reuseWinDisk: "zan-win-x-boot" }, now: 1700000905, disks: [] });
+      assert.match(alone.error.message, /Refusing --reuse-win-disk without --keep-win-disk/);
+      assert.equal(alone.seen.winArgs.length, 0);
+
+      const parsed = parseCliArgs(["cut-hosts", "--version", "0.5.14", "--keep-win-disk", "--reuse-win-disk", "zan-win-x-boot"]);
+      assert.equal(parsed.opts.keepWinDisk, true);
+      assert.equal(parsed.opts.reuseWinDisk, "zan-win-x-boot");
+      assert.throws(() => parseCliArgs(["prepare", "--version", "0.5.14", "--keep-win-disk"]), /not allowed/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it("enforces #1155 preflight follow-ups: staged order alignment (P2-a), cross-platform drift probe (P2-b), mutation guards (P3-c), and network error key + dry-run sha256Verified (P3-d)", async () => {
     const fx = createFixtureRepo({ driftMode: "both" });
     try {

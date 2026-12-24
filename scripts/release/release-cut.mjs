@@ -19,7 +19,7 @@ import {
   showAt,
 } from "../../engine/scripts/engine-build-id.mjs";
 import { inferPrevEngineVersion } from "../../engine/scripts/build-mac-host.mjs";
-import { inferPrevWinEngineVersion, loadReleaseConfig } from "../../engine/scripts/gcp-win-release.mjs";
+import { inferPrevWinEngineVersion, loadReleaseConfig, resourceNames } from "../../engine/scripts/gcp-win-release.mjs";
 import { resolveR2UploadAuth, uploadEngineFilesWithWrangler } from "../../engine/scripts/upload-engine-r2.mjs";
 import { detectGitHubRepoSlug, isEngineInputPath } from "./check-changelog-drift.mjs";
 import { requirePionc } from "./pionc-resolve.mjs";
@@ -61,7 +61,7 @@ const ALLOWED_FLAGS = {
   "cut-hosts": new Set([
     "--repo", "--version", "--platform", "--out-dir", "--prev-mac", "--prev-win", "--baseline-dir",
     "--min-free-gib", "--allow-open-engine-prs", "--allow-args-change", "--gn-profile", "--deadline-minutes",
-    "--skip-freeze", "--external-github-coordination", "--dry-run", "--json",
+    "--skip-freeze", "--external-github-coordination", "--keep-win-disk", "--reuse-win-disk", "--dry-run", "--json",
   ]),
   prepare: new Set([
     "--repo", "--version", "--manifest-dir", "--update-manifest", "--defer-host", "--allow-profile-downgrade",
@@ -610,7 +610,15 @@ function checkHumanGcloudAuth(run, env = process.env) {
   return { account, gcloudEnv };
 }
 
-async function auditZeroGcpResources(project, runAsync, env) {
+// The boot disks --keep-win-disk left on purpose: one per staged Windows run of this output directory.
+function keptWinDisks(keepWinDisk, gcpConfig, outDir, reuseWinDisk = "") {
+  const stagingRoot = path.join(outDir, ".staging");
+  if (!keepWinDisk) return [];
+  const staged = fs.existsSync(stagingRoot) ? fs.readdirSync(stagingRoot).filter((n) => n.startsWith("win-")) : [];
+  return [...staged.map((n) => resourceNames(gcpConfig, n.slice(4)).bootDisk), ...(reuseWinDisk ? [reuseWinDisk] : [])];
+}
+
+async function auditZeroGcpResources(project, runAsync, env, keptDisks = []) {
   const remaining = {};
   for (const kind of ["instances", "disks", "routers"]) {
     const out = String(
@@ -618,8 +626,11 @@ async function auditZeroGcpResources(project, runAsync, env) {
     ).trim();
     remaining[kind] = out ? out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
   }
+  const kept = remaining.disks.filter((d) => keptDisks.includes(d));
+  remaining.disks = remaining.disks.filter((d) => !keptDisks.includes(d));
   return {
     project,
+    keptDisks: kept,
     instances: remaining.instances.length,
     disks: remaining.disks.length,
     routers: remaining.routers.length,
@@ -869,7 +880,7 @@ export async function verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, ver
 }
 
 async function tryReuseVerifiedSnippet({
-  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, targetGnProfile = "default", fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache = null, deferUpload = false,
+  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, targetGnProfile = "default", fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache = null, deferUpload = false, keptDisks = [],
 }) {
   const promotedPath = path.join(outDir, `${version}-${platform}.manifest.json`);
   const candidates = findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform, targetGnProfile);
@@ -935,7 +946,7 @@ async function tryReuseVerifiedSnippet({
 
   if (platform === "win32-x64") {
     const gcpConfig = loadReleaseConfig(repo);
-    const audit = await auditZeroGcpResources(gcpConfig.project, runAsync || ((c, a, o) => Promise.resolve(run(c, a, o))), gcloudEnv);
+    const audit = await auditZeroGcpResources(gcpConfig.project, runAsync || ((c, a, o) => Promise.resolve(run(c, a, o))), gcloudEnv, keptDisks);
     if (!audit.clean) {
       const err = new Error(`Refusing to promote staged win32-x64 snippet: leftover GCP resources ${JSON.stringify(audit.remaining)}`);
       err.cleanupAudit = audit;
@@ -997,6 +1008,9 @@ export async function runCutHosts(opts, deps = {}) {
   const targetPlatform = normalizeCutPlatform(opts.platform);
   const requestedGnProfile = opts.gnProfile === undefined ? null : normalizeGnProfile(opts.gnProfile);
   const deadlineMinutes = normalizeDeadlineMinutes(opts.deadlineMinutes);
+  if (opts.reuseWinDisk && !opts.keepWinDisk) {
+    throw new Error("Refusing --reuse-win-disk without --keep-win-disk: a reused disk is only ever kept, and deleted by hand with --cleanup.");
+  }
   const externalGithubCoordination = Boolean(opts.externalGithubCoordination);
   if (externalGithubCoordination) {
     if (!opts.skipFreeze || !String(opts.allowOpenEnginePrs || "").trim()) {
@@ -1226,15 +1240,19 @@ export async function runCutHosts(opts, deps = {}) {
   const runWinPhase = async () => {
     const gcpConfig = loadReleaseConfig(repo);
     const winGnProfile = effectiveGnProfile("win32-x64");
+    // --keep-win-disk: a retry that reuses a staged snippet expects the boot disks of this output directory's earlier Windows runs;
+    // a fresh build expects its own boot disk only. Anything else left on GCP is still an error.
+    const stagedRunDisks = () => keptWinDisks(opts.keepWinDisk, gcpConfig, outDir, opts.reuseWinDisk);
     let reused;
     try {
       reused = await tryReuseVerifiedSnippet({
         repo, baseManifest: manifest, platform: "win32-x64", version, engineVersion, outDir,
         r2BaseUrl, targetGnProfile: winGnProfile, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
+        keptDisks: stagedRunDisks(),
       });
     } catch (err) {
       if (!err.cleanupAudit) {
-        try { err.cleanupAudit = await auditZeroGcpResources(gcpConfig.project, runAsync, gcloudEnv); } catch (aErr) { err.cleanupAudit = { error: aErr.message, clean: false }; }
+        try { err.cleanupAudit = await auditZeroGcpResources(gcpConfig.project, runAsync, gcloudEnv, stagedRunDisks()); } catch (aErr) { err.cleanupAudit = { error: aErr.message, clean: false }; }
       }
       throw err;
     }
@@ -1245,6 +1263,7 @@ export async function runCutHosts(opts, deps = {}) {
     const runId = `rel-${version.toLowerCase().replace(/[^a-z0-9-]+/g, "-")}-${nowSec()}`;
     const winStage = path.join(outDir, ".staging", `win-${runId}`);
     fs.mkdirSync(winStage, { recursive: true });
+    const ownDisk = opts.keepWinDisk ? [opts.reuseWinDisk || resourceNames(gcpConfig, runId).bootDisk] : [];
     const winEnv = { ...gcloudEnv, PIONC: pionToolchain.pionc, ...pionToolchain.envOverrides, ZAN_ENGINE_R2_BASE_URL: r2BaseUrl };
     try {
       await runAsync(
@@ -1254,6 +1273,8 @@ export async function runCutHosts(opts, deps = {}) {
           "--engine-version", engineVersion, "--ref", headSha, "--run-id", runId, "--out-dir", winStage, "--upload-r2",
           ...(winGnProfile !== "default" ? ["--gn-profile", winGnProfile] : []),
           ...(deadlineMinutes !== null ? ["--deadline-minutes", String(deadlineMinutes)] : []),
+          ...(opts.keepWinDisk ? ["--keep-disk"] : []),
+          ...(opts.reuseWinDisk ? ["--reuse-disk", opts.reuseWinDisk] : []),
           ...(prevWin ? ["--prev-zip", prevWin] : []),
         ],
         { cwd: repo, env: winEnv, captureOutput: false },
@@ -1261,22 +1282,29 @@ export async function runCutHosts(opts, deps = {}) {
       const winSnippet = readJsonFile(path.join(winStage, "win32-x64.manifest.json"));
       assertSnippetCommit("win32-x64", winSnippet);
       const headChecks = await verifyArtifactHead200(r2BaseUrl, winSnippet, fetchImpl);
-      const audit = await auditZeroGcpResources(gcpConfig.project, runAsync, gcloudEnv);
+      const audit = await auditZeroGcpResources(gcpConfig.project, runAsync, gcloudEnv, ownDisk);
       if (!audit.clean) throw new Error(`Post-build GCP audit found leftover resources: ${JSON.stringify(audit.remaining)}`);
       atomicWriteJson(winManifestPath, winSnippet);
-      outputs["win32-x64"] = { manifestPath: winManifestPath, snippet: winSnippet, headChecks, runId, audit, reused: false };
+      outputs["win32-x64"] = {
+        manifestPath: winManifestPath, snippet: winSnippet, headChecks, runId, audit, reused: false,
+        ...(audit.keptDisks.length > 0 ? { keptDisk: { name: audit.keptDisks[0], destroy: `node engine/scripts/gcp-win-release.mjs --cleanup --run-id ${runId} --out-dir ${winStage}${opts.reuseWinDisk ? ` --reuse-disk ${opts.reuseWinDisk}` : ""}` } } : {}),
+      };
       return outputs["win32-x64"];
     } catch (err) {
       let cleanupError = null, cleanupAudit;
-      try {
-        await runAsync(
-          process.execPath,
-          [path.join(repo, "engine", "scripts", "gcp-win-release.mjs"), "--cleanup", "--run-id", runId, "--out-dir", winStage],
-          { cwd: repo, env: winEnv, captureOutput: false },
-        );
-      } catch (cErr) { cleanupError = cErr.message; }
-      try { cleanupAudit = await auditZeroGcpResources(gcpConfig.project, runAsync, gcloudEnv); } catch (aErr) { cleanupAudit = { error: aErr.message, clean: false }; }
-      const wrapped = new Error(`Windows GCP phase failed (runId=${runId}); cleanup=${cleanupError ? `ERR(${cleanupError})` : "ok"}, audit=${JSON.stringify(cleanupAudit)}: ${err.message}`);
+      // --cleanup deletes the boot disk too, so with --keep-win-disk it is not run: gcp-win-release.mjs has already removed
+      // everything but the disk, and the audit below reports whatever else is left.
+      if (!opts.keepWinDisk) {
+        try {
+          await runAsync(
+            process.execPath,
+            [path.join(repo, "engine", "scripts", "gcp-win-release.mjs"), "--cleanup", "--run-id", runId, "--out-dir", winStage],
+            { cwd: repo, env: winEnv, captureOutput: false },
+          );
+        } catch (cErr) { cleanupError = cErr.message; }
+      }
+      try { cleanupAudit = await auditZeroGcpResources(gcpConfig.project, runAsync, gcloudEnv, ownDisk); } catch (aErr) { cleanupAudit = { error: aErr.message, clean: false }; }
+      const wrapped = new Error(`Windows GCP phase failed (runId=${runId}); cleanup=${opts.keepWinDisk ? "skipped(--keep-win-disk)" : cleanupError ? `ERR(${cleanupError})` : "ok"}, audit=${JSON.stringify(cleanupAudit)}: ${err.message}`);
       wrapped.cleanupError = cleanupError;
       wrapped.cleanupAudit = cleanupAudit;
       throw wrapped;
@@ -1747,7 +1775,7 @@ export function parseCliArgs(argv) {
   const opts = {
     repo: "", head: "HEAD", version: "", platform: undefined, outDir: "", prevMac: "", prevWin: "", baselineDir: "",
     minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", allowArgsChange: false, gnProfile: undefined,
-    deadlineMinutes: null, skipFreeze: false,
+    deadlineMinutes: null, skipFreeze: false, keepWinDisk: false, reuseWinDisk: "",
     externalGithubCoordination: false, dryRun: false,
     manifestDir: "", updateManifest: false, deferHost: "", allowProfileDowngrade: "", dispatchDryRun: false, runId: "", allowChannelMismatch: "",
     confirmPublish: false, revokeGcloud: false, json: false,
@@ -1756,13 +1784,13 @@ export function parseCliArgs(argv) {
     ["--repo", "repo"], ["--head", "head"], ["--version", "version"], ["--platform", "platform"], ["--out-dir", "outDir"],
     ["--prev-mac", "prevMac"], ["--prev-win", "prevWin"], ["--baseline-dir", "baselineDir"],
     ["--min-free-gib", "minFreeGib"], ["--allow-open-engine-prs", "allowOpenEnginePrs"],
-    ["--gn-profile", "gnProfile"], ["--deadline-minutes", "deadlineMinutes"],
+    ["--gn-profile", "gnProfile"], ["--deadline-minutes", "deadlineMinutes"], ["--reuse-win-disk", "reuseWinDisk"],
     ["--manifest-dir", "manifestDir"], ["--defer-host", "deferHost"], ["--allow-profile-downgrade", "allowProfileDowngrade"],
     ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"],
   ]);
   const boolFlags = new Map([
     ["--allow-args-change", "allowArgsChange"],
-    ["--skip-freeze", "skipFreeze"], ["--external-github-coordination", "externalGithubCoordination"],
+    ["--skip-freeze", "skipFreeze"], ["--external-github-coordination", "externalGithubCoordination"], ["--keep-win-disk", "keepWinDisk"],
     ["--dry-run", "dryRun"], ["--update-manifest", "updateManifest"],
     ["--dispatch-dry-run", "dispatchDryRun"], ["--confirm-publish", "confirmPublish"],
     ["--revoke-gcloud", "revokeGcloud"], ["--json", "json"],
@@ -1846,7 +1874,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         "  cut-hosts --version X.Y.Z [--platform all|darwin-arm64|win32-x64] [--out-dir DIR] [--prev-mac PATH] [--prev-win PATH]\n" +
         "            [--baseline-dir DIR] [--min-free-gib 40] [--allow-open-engine-prs REASON] [--allow-args-change]\n" +
         "            [--gn-profile default|release] [--deadline-minutes N] [--skip-freeze]\n" +
-        "            [--external-github-coordination] [--dry-run] [--json]\n" +
+        "            [--external-github-coordination] [--keep-win-disk [--reuse-win-disk DISK]] [--dry-run] [--json]\n" +
         "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--defer-host darwin-arm64|win32-x64]\n" +
         "            [--allow-profile-downgrade darwin-arm64|win32-x64] [--dispatch-dry-run] [--allow-channel-mismatch REASON]\n" +
         "            [--dry-run] [--json]\n" +
