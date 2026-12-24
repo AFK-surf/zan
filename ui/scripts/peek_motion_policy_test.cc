@@ -1,4 +1,4 @@
-// Mock host: card, header, backdrop and promotion effects.
+// Mock host: card, rail, backdrop and promotion effects.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -224,28 +224,35 @@ void TestMotion() {
       auto origin = pm::UniformOrigin(card, x, y, true);
       Check(Near(origin.x + origin.w / 2, x) && Near(origin.y + origin.h / 2, y),
             "exact edge anchor");
-      for (int interrupt : {0, 33, 100, 239, 240, 900}) {
+      for (int interrupt : {0, 33, 100, 279, 280, 900}) {
         pm::Motion motion(1280, 800);
         Check(!motion.At(0).at_rest && motion.At(0).card_opacity == 0, "awaiting");
         motion.StartArc(0, origin);
         Check(Near(motion.At(0).card.scale, 0.22), "start scale");
         Check(motion.At(100).card.scale > 0.22 + 0.78 * 0.7, "early displacement");
-        Check(!motion.At(239).at_rest && motion.At(240).settled &&
-                  motion.At(240).card.x == card.x && motion.At(240).card.y == card.y,
-              "land at 240 ms");
+        Check(motion.At(17).card_opacity > 0.4 && motion.At(17).card.scale < 0.4,
+              "seen near the link before it has grown");
+        Check(!motion.At(279).at_rest && motion.At(280).settled &&
+                  motion.At(280).card.x == card.x && motion.At(280).card.y == card.y &&
+                  motion.At(280).backdrop == 1,
+              "land at 280 ms");
         const auto a = motion.At(interrupt);
         motion.BeginClose(interrupt);
         const auto b = motion.At(interrupt);
         Check(Near(a.card.x, b.card.x) && Near(a.card.y, b.card.y) &&
                   Near(a.card.scale, b.card.scale) && Near(a.card_opacity, b.card_opacity) &&
-                  Near(a.scrim_opacity, b.scrim_opacity), "continuous interruption");
+                  Near(a.backdrop, b.backdrop), "continuous interruption");
         const auto end = motion.At(interrupt + 180);
         Check(!motion.At(interrupt + 179).finished && end.finished &&
                   Near(end.card.x, origin.x) && Near(end.card.y, origin.y) &&
-                  end.card_opacity == 0 && end.scrim_opacity == 0, "reverse to anchor");
+                  end.card_opacity == 0 && end.backdrop == 0, "reverse to anchor");
       }
     }
   }
+  const auto still = pm::PagesBehind(0), back = pm::PagesBehind(1);
+  Check(still.scale == 1 && still.opacity == 1 && Near(back.scale, 0.98) &&
+            Near(back.opacity, 0.45),
+        "the pages behind: untouched, then see-through and smaller");
   pm::Motion resize(1280, 800);
   const auto center = pm::UniformOrigin(card, 0, 0, false);
   Check(Near(center.x + center.w / 2, 640) && Near(center.y + center.h / 2, 400),

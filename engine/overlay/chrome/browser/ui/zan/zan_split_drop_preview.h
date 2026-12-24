@@ -122,7 +122,6 @@ class ZanSplitDropPreviewController : public ui::LayerAnimationObserver,
   std::unique_ptr<ui::Layer> outer_clip_layer_;
   std::unique_ptr<ui::Layer> render_surface_sentinel_;
   std::unique_ptr<ui::Layer> slide_clip_layer_;
-  raw_ptr<ui::Layer> original_parent_layer_ = nullptr;
 
   SplitDropPreviewTarget current_target_ = SplitDropPreviewTarget::kNone;
   SplitDropPreviewGeometry cached_geom_;

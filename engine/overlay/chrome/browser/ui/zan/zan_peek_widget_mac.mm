@@ -63,6 +63,9 @@ void InstallPeekMacCommands(views::Widget* widget) {
   if (!mac_window) {
     return;
   }
+  // Set at all, it makes AppKit give the window the clicks on its see-through
+  // parts too (beside the card), instead of the browser window under it.
+  mac_window.ignoresMouseEvents = NO;
   static ZanPeekCommands* commands = [[ZanPeekCommands alloc] init];
   [mac_window setCommandDispatcherDelegate:commands];
 }

@@ -118,6 +118,9 @@ class ZanInsetCornerMasks : public views::ViewObserver {
 // `strip`, is left out of its layout, and shows only while the card is drawn
 // and touches the strip.
 views::View* AddCardSideShadow(views::View* strip);
+// Fades that shadow (`shadow` is the view with kZanCardSideShadowViewId, or
+// null); a split preview still hides it whatever the opacity.
+void SetCardSideShadowOpacity(views::View* shadow, float opacity);
 
 }  // namespace zan
 

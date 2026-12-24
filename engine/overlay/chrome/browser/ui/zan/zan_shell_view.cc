@@ -927,6 +927,9 @@ void ZanShellView::BindEmptyNtpHost(views::View* multi_contents_view) {
   if (empty_ntp_) {
     empty_ntp_->BindMultiContentsView(multi_contents_view);
   }
+  if (peek_) {
+    peek_->SetPagesView(multi_contents_view);
+  }
 }
 
 void ZanShellView::Layout(PassKey) {
