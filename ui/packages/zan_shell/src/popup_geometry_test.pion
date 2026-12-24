@@ -100,3 +100,17 @@ test "App menu cascading layout keeps main card at 0px drift across right expand
   debug_assert(nr.flipped_left && nr.main_card_x == 202 && nr.sub_card_x == 8,
     "narrow area (main x=202): left clamped x=8 (14pt overlap) beats right x=202 (208pt overlap)")
 }
+
+test "Popup placement with prefer_above opens upward on tall screens and flips downward when space above is insufficient" {
+  let tall_area = PopupRect::{ x: 0, y: 0, w: 1440, h: 1000 }
+  // Window in upper half of a tall monitor: plenty of space below (540 + 32 + 120 < 1000),
+  // yet a foot button (`create`) still prefers opening upward above its top edge.
+  let mid_btn = PopupRect::{ x: 96, y: 540, w: 32, h: 32 }
+  guard popup_placement(tall_area, mid_btn, 196, 120, POPUP_MENU_SHADOW, prefer_above=true) is Some(up) else { panic("upward placement") }
+  debug_assert(up.w == 196 + 2 * POPUP_MENU_SHADOW && up.h == 120 + 2 * POPUP_MENU_SHADOW, "card + shadow size preserved")
+  debug_assert(up.y + up.h - POPUP_MENU_SHADOW == mid_btn.y, "card bottom aligns with button top: y=\{up.y} h=\{up.h}")
+  // Insufficient space above the button (y=60 < 120 + 24): flips downward below the button's bottom edge.
+  let top_btn = PopupRect::{ x: 96, y: 60, w: 32, h: 32 }
+  guard popup_placement(tall_area, top_btn, 196, 120, POPUP_MENU_SHADOW, prefer_above=true) is Some(down) else { panic("downward flip") }
+  debug_assert(down.y + POPUP_MENU_SHADOW == top_btn.y + top_btn.h, "card top aligns with button bottom: y=\{down.y}")
+}

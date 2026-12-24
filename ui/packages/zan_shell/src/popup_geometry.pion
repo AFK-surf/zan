@@ -17,16 +17,25 @@ fn popup_axis(pos : Int, anchor_end : Int, size : Int, lo : Int, hi : Int) -> In
   (pos - size).min(hi - size).max(lo)
 }
 
+fn popup_axis_prefer_before(pos : Int, anchor_end : Int, size : Int, lo : Int, hi : Int) -> Int {
+  if pos - size >= lo { return (pos - size).min(hi - size) }
+  anchor_end.min(hi - size).max(lo)
+}
+
 /// The shell chooses the edge. The host only clips the requested native
 /// rectangle. All arguments are in DIPs relative to the sidebar surface.
-fn popup_placement(area : PopupRect, anchor : PopupRect, card_w : Int, card_h : Int, shadow : Int) -> Option[PopupRect] {
+fn popup_placement(area : PopupRect, anchor : PopupRect, card_w : Int, card_h : Int, shadow : Int, prefer_above~ : Bool = false) -> Option[PopupRect] {
   if card_w <= 0 || card_h <= 0 || shadow < 0 ||
       area.w <= shadow * 2 || area.h <= shadow * 2 { return None }
   let w = (card_w + 2 * shadow).min(area.w)
   let h = (card_h + 2 * shadow).min(area.h)
   // Place the card edge at the anchor while retaining its painted shadow.
   let x = popup_axis(anchor.x + shadow, anchor.x + anchor.w - shadow, w, area.x, area.x + area.w)
-  let y = popup_axis(anchor.y + shadow, anchor.y + anchor.h - shadow, h, area.y, area.y + area.h)
+  let y = if prefer_above {
+    popup_axis_prefer_before(anchor.y + shadow, anchor.y + anchor.h - shadow, h, area.y, area.y + area.h)
+  } else {
+    popup_axis(anchor.y + shadow, anchor.y + anchor.h - shadow, h, area.y, area.y + area.h)
+  }
   Some(PopupRect::{ x, y, w, h })
 }
 
@@ -212,8 +221,8 @@ fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
     Ok(obj) if obj is json::JsonValue::JObj(_) => {
       let kind = jv_str(obj, "kind", "")
       let target = jv_str(obj, "target", "")
-      // (an Essential's, saved link's, Space's, App's and download's menus all present in the host's popup so they clear the sidebar)
-      if (kind != "folder" && kind != "tab" && kind != "tabs" && kind != "favorite" && kind != "fitem" && kind != "space" && kind != "app" && kind != "download") || target == "" { return None }
+      // (an Essential's, saved link's, Space's, App's, Create New's and download's menus all present in the host's popup so they clear the sidebar)
+      if (kind != "folder" && kind != "tab" && kind != "tabs" && kind != "favorite" && kind != "fitem" && kind != "space" && kind != "app" && kind != "download" && kind != "create") || target == "" { return None }
       if kind == "tabs" && parse_batch_target(target) is None { return None }
       Some(PopupMenuState::{ window_id, origin_surface, id, generation, keyboard:input_source == "keyboard", kind, target, anchor, area, bounds })
     }

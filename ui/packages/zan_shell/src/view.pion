@@ -1914,6 +1914,45 @@ fn sidebar_menu_item(
   )
 }
 
+fn build_create_menu_rows(
+  body : view::View,
+  store : SidebarStore,
+  kind_by : () -> String,
+  close : () -> Unit,
+  action_store~ : () -> SidebarStore = fn() { store },
+) -> Unit {
+  // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
+  body.show(fn() { kind_by() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
+    let _ = cm.gap(view::Live::Is(CTX_ROW_GAP))
+    cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
+      sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
+        let sb = action_store()
+        close(); sb.library_open.set(false); zan_close_inline_creators(sb)
+        zan_open_create_space(sb)
+      })
+    })
+    sidebar_ctx_row(cm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
+      let sb = action_store()
+      close()
+      zan_open_new_folder(sb)
+    })
+    sidebar_ctx_divider(cm)
+    sidebar_ctx_row(cm, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
+      let sb = action_store()
+      close()
+      (sb.invoke)("createTab", "{}")
+    })
+    // (a private window beside it, where the host opens one)
+    cm.show(fn() { store.can_open_incognito.get() }, at_once=true, fn(pw : view::View) -> Unit {
+      sidebar_ctx_row(pw, fn() { "New Private Window" }, fn() { shell_ui::ICON_EYE_OFF }, fn() {
+        let sb = action_store()
+        close()
+        zan_open_window(sb, true)
+      })
+    })
+  })
+}
+
 fn build_sidebar_context_menu(
   root : view::View,
   store : SidebarStore,
@@ -1934,31 +1973,7 @@ fn build_sidebar_context_menu(
     build_essential_menu_rows(body, store, kind_by, target_by, fn() { store.close_context_menu() })
 
     // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
-    body.show(fn() { kind_by() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
-      let _ = cm.gap(view::Live::Is(CTX_ROW_GAP))
-      cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
-        sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
-          store.close_context_menu(); store.library_open.set(false); zan_close_inline_creators(store)
-          zan_open_create_space(store)
-        })
-      })
-      sidebar_ctx_row(cm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
-        store.close_context_menu()
-        zan_open_new_folder(store)
-      })
-      sidebar_ctx_divider(cm)
-      sidebar_ctx_row(cm, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
-        store.close_context_menu()
-        (store.invoke)("createTab", "{}")
-      })
-      // (a private window beside it, where the host opens one)
-      cm.show(fn() { store.can_open_incognito.get() }, at_once=true, fn(pw : view::View) -> Unit {
-        sidebar_ctx_row(pw, fn() { "New Private Window" }, fn() { shell_ui::ICON_EYE_OFF }, fn() {
-          store.close_context_menu()
-          zan_open_window(store, true)
-        })
-      })
-    })
+    build_create_menu_rows(body, store, kind_by, fn() { store.close_context_menu() })
 
     // 5a. The Space's menu, from the list's empty end, the header's `...` or a Space's icon in the foot (space_menu.pion).
     build_space_menu_rows(body, root, store, kind_by, target_by, fn() { menu_opener.v is Some((_, true)) }, fn() {
@@ -2283,10 +2298,11 @@ fn zan_foot_btn(
         Some(r) => r.v = Some((v.id(), by_keys))
         None => ()
       }
-      let target = if kind == "app" { "app" } else { "" }
+      let target = if kind == "app" || kind == "create" { kind } else { "" }
       store.select_context_menu(kind, target)
-      if kind == "app" && popup_root is Some(pr) {
-        store.begin_popup("app", "app", v, pr, x, y + h + 4.0, by_keys)
+      if (kind == "app" || kind == "create") && popup_root is Some(pr) {
+        let ay = if below { y + h + 4.0 } else { y }
+        store.begin_popup(kind, target, v, pr, x, ay, by_keys)
       }
   }
   shell_ui::shell_menu_button(
@@ -2532,10 +2548,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.library_open.set(false)
       zan_close_inline_creators(store)
       store.context_menu_folders_open.set(false)
-      // (on the Icon Rail an Essential's and a saved link's menus go to the host's popup too: the rail is too narrow
-      // to hold them)
-      let row_menu = next_kind == "tab" || next_kind == "tabs" ||
-        (store.sidebar_rail_active.untracked() && (next_kind == "favorite" || next_kind == "fitem"))
+      // (all tab, batch, Essential and saved-link menus go to the host's popup so they clear any sidebar width)
+      let row_menu = next_kind == "tab" || next_kind == "tabs" || next_kind == "favorite" || next_kind == "fitem"
       if row_menu { menu_opener.v = Some((button.id(), by_keys)) }
       let (_, row_y, _, _) = button.placed_window_now()
       store.context_menu_anchor_x.set(m.wx)
@@ -2547,7 +2561,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       let kind = store.context_menu_kind.get()
       menu_opener.v is Some((opener, true)) && opener == id && (kind == "tab" || kind == "tabs")
     }),
-    on_favorite_context: Some(fn(fid : String, y : Double, by_keys : Bool) -> Unit {
+    on_favorite_context: Some(fn(fid : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
       if fid == "" {
         return
       }
@@ -2559,8 +2573,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.library_open.set(false)
       zan_close_inline_creators(store)
       store.context_menu_folders_open.set(false)
-      store.context_menu_anchor_y.set(y)
+      menu_opener.v = Some((button.id(), by_keys))
+      store.context_menu_anchor_x.set(m.wx)
+      store.context_menu_anchor_y.set(m.wy)
       store.select_context_menu("favorite", fid)
+      store.begin_popup("favorite", fid, button, root, m.wx, m.wy, by_keys,
+        back=Some(fn() { button.alive() && button.ask_focus(visible=true) }))
     }),
     on_folder_context: Some(fn(fid : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
       if zan_menu_toggles(store, "folder", fid, by_keys) {
@@ -2818,7 +2836,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         if cw > 0.0 && cw < 104.0 { 24.0 } else { 32.0 }
       }
       right.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
-        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, weight=icons::IconWeight::Semibold, opener=Some(menu_opener), turns=true, width_by=foot_btn_w)
+        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, weight=icons::IconWeight::Semibold, opener=Some(menu_opener), turns=true, popup_root=Some(root), width_by=foot_btn_w)
       })
       right.show(fn() { store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
         zan_foot_btn(slot, store, "New Tab", shell_ui::ICON_PLUS, "new_tab", dark_by=spaced.dark, weight=icons::IconWeight::Semibold,
@@ -2908,7 +2926,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       button.ask_focus(visible=visible) |> ignore
     }
     store.close_context_menu()
-    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "create") &&
+    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "create" || kind == "favorite" || kind == "fitem") &&
         menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
       button.ask_focus(visible=visible) |> ignore
     }
