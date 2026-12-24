@@ -32,8 +32,8 @@ subdir = "packages/flate"
 [[package]]
 name = "gpu"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "tag:gpu-v0.5.0"
-rev = "aad4f2dae12edb14f828edc074199b114450c67d"
+ref = "tag:gpu-v0.7.0"
+rev = "fea25482ee80857c7e6361387eae470e4b2adedf"
 subdir = "packages/gpu"
 
 [[package]]
