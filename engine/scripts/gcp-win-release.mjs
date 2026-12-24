@@ -6,6 +6,8 @@
 // temporary GCP resources with a post-cleanup audit.
 // Optional flags:
 //   --keep-disk-on-failure  Preserve boot disk if the build fails after disk creation (still deletes VM, self-created NAT/router, and GCS).
+//   --keep-disk             Preserve boot disk whether the build fails or succeeds (the VM and the rest are deleted as usual): a candidate host can be
+//                           rebuilt on the warm disk until its checks pass. Delete it afterwards with --cleanup --run-id <id> [--reuse-disk <disk>].
 //   --reuse-disk <disk>     Attach an existing READY zan-win-*-boot disk instead of creating one from the warm snapshot (preserved on any failure; deleted on success or --cleanup).
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -112,6 +114,9 @@ export function formatReuseDiskCommand(opts, diskName) {
   if (opts.keepDiskOnFailure) {
     parts.push("--keep-disk-on-failure");
   }
+  if (opts.keepDisk) {
+    parts.push("--keep-disk");
+  }
   parts.push("--reuse-disk", diskName);
   return parts.map(quote).join(" ");
 }
@@ -160,6 +165,7 @@ export function parseReleaseArgs(
     dryRun: false,
     cleanup: false,
     keepDiskOnFailure: false,
+    keepDisk: false,
     reuseDisk: null,
   };
   const valueFlags = new Map([
@@ -186,6 +192,7 @@ export function parseReleaseArgs(
     else if (a === "--dry-run") flags.dryRun = true;
     else if (a === "--cleanup") flags.cleanup = true;
     else if (a === "--keep-disk-on-failure") flags.keepDiskOnFailure = true;
+    else if (a === "--keep-disk") flags.keepDisk = true;
     else if (valueFlags.has(a)) {
       if (i + 1 >= argv.length) throw new Error(`${a} requires a value`);
       flags[valueFlags.get(a)] = argv[++i];
@@ -289,6 +296,7 @@ export function parseReleaseArgs(
     dryRun: flags.dryRun,
     cleanup: flags.cleanup,
     keepDiskOnFailure: flags.keepDiskOnFailure,
+    keepDisk: flags.keepDisk,
     reuseDisk,
   };
 }
@@ -469,6 +477,8 @@ echo "CHROMIUM_HEAD=$ACTUAL_HEAD"
 test "$ACTUAL_HEAD" = "$EXPECTED_CHROMIUM_COMMIT"
 
 phase "fetch_zan_archive"
+echo "BUILDER_GIT path=$(command -v git) version=$(git --version)"
+echo "BUILDER_GIT core.autocrlf=$(git config --show-origin core.autocrlf || echo unset)"
 mkdir -p /tmp/zan_in
 gcs_get "\${GCS_PREFIX}/\${RUN_ID}/zan.tar.gz" /tmp/zan_in/zan.tar.gz
 GOT_SHA=$(sha256sum /tmp/zan_in/zan.tar.gz | awk '{print $1}')
@@ -557,10 +567,14 @@ ${ensurePgoBlock}
 phase "gn_gen_and_incremental_compile"
 cd /b/c/src
 gn gen out/Release
-gn check out/Release //chrome/browser/ui/zan:* > /tmp/gn_check.log 2>&1 || {
-  echo "gn check warnings/notes:"
+if gn check out/Release //chrome/browser/ui/zan:* > /tmp/gn_check.log 2>&1; then
+  echo "GN_CHECK_ZAN=ok"
   head -n 40 /tmp/gn_check.log
-}
+else
+  echo "GN_CHECK_ZAN=failed"
+  head -n 40 /tmp/gn_check.log
+  exit 1
+fi
 
 T0=$(date +%s)
 NINJA_STATUS="[%f/%t %es] " autoninja -C out/Release -k 0 chrome/browser/ui/zan:zan 2>&1 | tee /tmp/ninja_win_zan_preflight.log
@@ -688,7 +702,7 @@ export function cleanupGcpResources(opts, { run = execFileSync, log = console.lo
   const delNat = fs.existsSync(natMark);
   const delRouter = fs.existsSync(routerMark);
 
-  const keepReason = opts.keepDiskOnFailure ? "--keep-disk-on-failure" : "--reuse-disk";
+  const keepReason = opts.keepDisk ? "--keep-disk" : opts.keepDiskOnFailure ? "--keep-disk-on-failure" : "--reuse-disk";
   if (preserveDisk) {
     log(`=== [CLEANUP] Destroying ${names.vm}${delNat ? ", NAT" : ""}${delRouter ? ", router" : ""}, and ${names.gcsUri} (keeping boot disk ${diskName} due to ${keepReason}) ===`);
   } else {
@@ -1334,7 +1348,7 @@ export async function runWinRelease(
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
     const keepDisk = Boolean(
-      keepDiskForSnapshotFailure || (primaryErr && diskReadyOnGcp && (opts.keepDiskOnFailure || opts.reuseDisk)),
+      keepDiskForSnapshotFailure || (diskReadyOnGcp && opts.keepDisk) || (primaryErr && diskReadyOnGcp && (opts.keepDiskOnFailure || opts.reuseDisk)),
     );
     const cleanupRes = cleanupGcpResources(opts, { run, log, sleep, keepDisk, env: cleanEnv });
     if (cleanupRes.errors.length > 0) {

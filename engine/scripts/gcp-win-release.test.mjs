@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -89,6 +89,19 @@ test("renderVmStartupScript includes all zanOwnedDirs, passes bash -n, and has n
   });
 
   validateBashSyntax(rendered);
+  // The build log records which git the builder used and its line-ending setting, and the gn check verdict whether it passed or not.
+  assert.ok(rendered.includes('echo "BUILDER_GIT path=$(command -v git) version=$(git --version)"'));
+  assert.ok(rendered.includes('echo "BUILDER_GIT core.autocrlf=$(git config --show-origin core.autocrlf || echo unset)"'));
+  // gn check runs right after gn gen and before any compile; a failure prints the verdict and the first 40 lines, then stops the build.
+  const gnCheck = 'if gn check out/Release //chrome/browser/ui/zan:* > /tmp/gn_check.log 2>&1; then\n  echo "GN_CHECK_ZAN=ok"\n  head -n 40 /tmp/gn_check.log\nelse\n  echo "GN_CHECK_ZAN=failed"\n  head -n 40 /tmp/gn_check.log\n  exit 1\nfi\n';
+  assert.ok(rendered.includes(`gn gen out/Release\n${gnCheck}`));
+  assert.ok(rendered.indexOf(gnCheck) < rendered.indexOf("autoninja -C out/Release"));
+  for (const [status, verdict, compiled] of [[0, "GN_CHECK_ZAN=ok", true], [1, "GN_CHECK_ZAN=failed", false]]) {
+    const r = spawnSync("bash", ["-c", `set -euo pipefail\ngn() { echo "gn says $1"; return ${status}; }\n${gnCheck}echo COMPILE\n`], { encoding: "utf8" });
+    assert.equal(r.status, status);
+    assert.ok(r.stdout.startsWith(`${verdict}\ngn says check\n`), r.stdout);
+    assert.equal(r.stdout.includes("COMPILE"), compiled);
+  }
   for (const dir of surface.zanOwnedDirs) {
     assert.ok(rendered.includes(dir), `rendered startup script missing zanOwnedDir: ${dir}`);
   }
@@ -602,6 +615,46 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     okRunCalls2.some((a) => a[1] === "disks" && a[2] === "delete" && a[3] === "zan-win-keepok-1-boot"),
     "successful runWinRelease must delete boot disk even when --keep-disk-on-failure is set",
   );
+
+  // 3) --keep-disk: a successful build keeps the boot disk (and only the disk), and says how to delete it.
+  const keepOut = path.join(tmp, "keep-ok");
+  const keepOpts = parseReleaseArgs(["--ref", "HEAD", "--run-id", "keepok-1", "--out-dir", keepOut, "--keep-disk"], { repoDir });
+  assert.equal(keepOpts.keepDisk, true);
+  assert.equal(okOpts.keepDisk, false);
+  const keepCalls = [];
+  const keepLogs = [];
+  const resKeep = await runWinRelease(keepOpts, {
+    run: (cmd, args, runOpts) => {
+      if (cmd === "gcloud") keepCalls.push(args);
+      if (cmd === "git" && args.includes("ls-tree")) return execFileSync(cmd, args, runOpts);
+      if (cmd === "git" && args.includes("show")) return execFileSync(cmd, args, runOpts);
+      if (cmd === "git" && args.includes("rev-parse")) {
+        if (args.includes("HEAD^{commit}")) return execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" });
+        return execFileSync(cmd, args, runOpts);
+      }
+      if (path.basename(String(cmd)) === "pionc") return "";
+      return okRun(cmd, args, runOpts);
+    },
+    log: (line) => keepLogs.push(String(line)),
+    sleep: () => {},
+    env: testPioncEnv,
+  });
+  assert.equal(resKeep.snippet.platform, "win32-x64");
+  assert.equal(keepCalls.some((a) => a[1] === "disks" && a[2] === "delete"), false, "--keep-disk must not delete the boot disk after a successful build");
+  assert.ok(keepCalls.some((a) => a[1] === "instances" && a[2] === "delete" && a[3] === "zan-win-keepok-1"), "--keep-disk must still delete the VM");
+  for (const text of [keepLogs.join("\n"), fs.readFileSync(path.join(keepOut, "gcp-audit.txt"), "utf8")]) {
+    assert.ok(text.includes("=== [KEPT DISK] Boot disk preserved (--keep-disk) ==="));
+    assert.ok(text.includes("cleanup: node engine/scripts/gcp-win-release.mjs --cleanup --run-id keepok-1"));
+    assert.match(text, /reuse: node engine\/scripts\/gcp-win-release\.mjs .*--keep-disk --reuse-disk zan-win-keepok-1-boot/);
+  }
+  // An explicit --cleanup deletes the kept disk even when --keep-disk is passed again.
+  const delCalls = [];
+  const delRes = cleanupGcpResources(
+    parseReleaseArgs(["--cleanup", "--run-id", "keepok-1", "--out-dir", keepOut, "--keep-disk"], { repoDir }),
+    { run: (cmd, args) => { delCalls.push(args); return ""; }, log: () => {}, sleep: () => {}, keepDisk: true },
+  );
+  assert.equal(delRes.keptDisk, null);
+  assert.ok(delCalls.some((a) => a[1] === "disks" && a[2] === "delete" && a[3] === "zan-win-keepok-1-boot"));
 });
 
 test("--reuse-disk skips disks create, attaches reused disk to Spot VM, and --cleanup --reuse-disk deletes it even with --keep-disk-on-failure", async (t) => {
