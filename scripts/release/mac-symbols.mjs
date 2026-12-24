@@ -6,7 +6,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { readMachOUuid } from "./native-host-check.mjs";
+import { readMachOSectionSize, readMachOUuid } from "./native-host-check.mjs";
 
 /**
  * Mach-O files in the app whose symbols are not expected in the packaging symbol directory, and why. Anything
@@ -33,19 +33,26 @@ function walkFiles(dir, rel = "") {
   return out;
 }
 
-/** UUID -> dSYM bundle name, for every DWARF file of every `*.dSYM` directly in `dsymDir`. */
+/**
+ * UUID -> dSYM bundle name, for every DWARF file of every `*.dSYM` directly in `dsymDir`. A DWARF file without a
+ * line table is no use to a crash report although its UUID matches (dsymutil writes one from a binary that was
+ * stripped first); those are returned apart, in `withoutLines`.
+ */
 export function readDsymUuids(dsymDir) {
   const byUuid = new Map();
-  if (!dsymDir || !fs.existsSync(dsymDir)) return byUuid;
+  const withoutLines = new Map();
+  if (!dsymDir || !fs.existsSync(dsymDir)) return { byUuid, withoutLines };
   for (const bundle of fs.readdirSync(dsymDir).filter((name) => name.endsWith(".dSYM")).sort()) {
     const dwarfDir = path.join(dsymDir, bundle, "Contents", "Resources", "DWARF");
     if (!fs.existsSync(dwarfDir)) continue;
     for (const file of fs.readdirSync(dwarfDir).sort()) {
       const uuid = readMachOUuid(path.join(dwarfDir, file));
-      if (uuid) byUuid.set(uuid, bundle);
+      if (!uuid) continue;
+      const lines = readMachOSectionSize(path.join(dwarfDir, file), "__DWARF", "__debug_line");
+      (lines > 0 ? byUuid : withoutLines).set(uuid, bundle);
     }
   }
-  return byUuid;
+  return { byUuid, withoutLines };
 }
 
 /**
@@ -53,7 +60,7 @@ export function readDsymUuids(dsymDir) {
  * binaries left out, for the log.
  */
 export function assertMacSymbolsMatchApp({ appPath, dsymDir }) {
-  const dsyms = readDsymUuids(dsymDir);
+  const { byUuid: dsyms, withoutLines } = readDsymUuids(dsymDir);
   const matched = [];
   const exempt = [];
   const problems = [];
@@ -65,6 +72,8 @@ export function assertMacSymbolsMatchApp({ appPath, dsymDir }) {
       exempt.push({ file: rel, reason: why[1] });
     } else if (!uuid) {
       problems.push(`${rel}: no arm64 LC_UUID to pair a dSYM with`);
+    } else if (!dsyms.has(uuid) && withoutLines.has(uuid)) {
+      problems.push(`${rel}: ${withoutLines.get(uuid)} has its UUID ${uuid} but an empty line table (__DWARF,__debug_line)`);
     } else if (!dsyms.has(uuid)) {
       problems.push(`${rel}: no dSYM with its UUID ${uuid}`);
     } else {

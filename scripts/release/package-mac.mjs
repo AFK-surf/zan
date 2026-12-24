@@ -994,7 +994,7 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   if (dsymDir && !legacyPin) {
     const { matched, exempt } = assertMacSymbolsMatchApp({ appPath, dsymDir });
     for (const m of matched) console.log(`Symbols: ${m.file} ${m.uuid} <- ${m.dsym}`);
-    console.log(`Symbols: ${exempt.length} binaries are not covered by packaging symbols (Chromium host, Pion programs)`);
+    for (const e of exempt) console.log(`Symbols: not from packaging: ${e.file} (${e.reason})`);
   }
   if (isDeveloperId && fs.existsSync(chromiumBin)) {
     const binEnt = execFileSync("sh", ["-c", 'codesign -d --entitlements - --xml "$1" 2>/dev/null', "--", chromiumBin], {

@@ -113,7 +113,8 @@ function findMachOArm64Slice(fd, fileSize) {
   return null;
 }
 
-const MACHO_MAGICS = new Set([0xcffaedfe, 0xfeedfacf, 0xcefaedfe, 0xfeedface, 0xcafebabe, 0xbebafeca]);
+// Thin 64- and 32-bit, universal, and universal with 64-bit offsets (fat64), each in both byte orders.
+const MACHO_MAGICS = new Set([0xcffaedfe, 0xfeedfacf, 0xcefaedfe, 0xfeedface, 0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca]);
 
 /**
  * The LC_UUID of the arm64 slice of a Mach-O file (thin or universal), as `dwarfdump --uuid` prints it. A dSYM's
@@ -142,6 +143,44 @@ export function readMachOUuid(binPath) {
       pos += cmdsize;
     }
     return "";
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * The size in bytes of one section of the arm64 slice of a Mach-O file, as its segment load command states it
+ * (`__DWARF`, `__debug_line` of a dSYM's DWARF file is its line table: empty, and addresses get no file or line).
+ * Returns 0 when the file has no such section, and null when it is not Mach-O with an arm64 slice.
+ */
+export function readMachOSectionSize(binPath, segmentName, sectionName) {
+  const fileSize = fs.statSync(binPath).size;
+  const fd = fs.openSync(binPath, "r");
+  try {
+    const slice = findMachOArm64Slice(fd, fileSize);
+    if (!slice || slice.ncmds === 0 || slice.sizeofcmds === 0 || slice.sizeofcmds > 1024 * 1024) return null;
+    const readU32 = (b, off) => (slice.isLE ? b.readUInt32LE(off) : b.readUInt32BE(off));
+    const readU64 = (b, off) => Number(slice.isLE ? b.readBigUInt64LE(off) : b.readBigUInt64BE(off));
+    const name = (b, off) => {
+      const raw = b.subarray(off, off + 16);
+      const nul = raw.indexOf(0);
+      return (nul >= 0 ? raw.subarray(0, nul) : raw).toString("latin1");
+    };
+    const cmdBuf = Buffer.alloc(slice.sizeofcmds);
+    const n = fs.readSync(fd, cmdBuf, 0, slice.sizeofcmds, slice.offset + 32);
+    for (let i = 0, pos = 0; i < slice.ncmds && pos + 8 <= n; i++) {
+      const cmd = readU32(cmdBuf, pos);
+      const cmdsize = readU32(cmdBuf, pos + 4);
+      if (cmdsize < 8 || pos + cmdsize > n) break;
+      if (cmd === 0x19 && cmdsize >= 72 && name(cmdBuf, pos + 8) === segmentName) {
+        const nsects = readU32(cmdBuf, pos + 64);
+        for (let s = 0, at = pos + 72; s < nsects && at + 80 <= pos + cmdsize; s++, at += 80) {
+          if (name(cmdBuf, at) === sectionName) return readU64(cmdBuf, at + 40);
+        }
+      }
+      pos += cmdsize;
+    }
+    return 0;
   } finally {
     fs.closeSync(fd);
   }
