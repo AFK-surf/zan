@@ -1,0 +1,19 @@
+diff --git a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
+index 690de85b801847fc4ed1d43a636380302e232600..09586406a6d4b9501ca4b49ddd1209dba4984ee9 100644
+--- a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
++++ b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
+@@ -372,6 +372,14 @@ void RootCompositorFrameSinkImpl::SetDisplayVisible(
+ void RootCompositorFrameSinkImpl::Resize(const gfx::Size& size) {
+   if (!display_->resize_based_on_root_surface())
+     display_->Resize(size);
++#if BUILDFLAG(IS_APPLE)
++  // Zan: a window shown at a size it has no frame of stays at alpha 0 until
++  // the browser is told of a frame of that size (kAlphaInsteadOfCATransaction).
++  // Resized back to the size last told before a frame of the size in between
++  // was swapped, the next frame's params equal the last sent: tell them all
++  // the same, or the window stays unseen until the forced update.
++  next_forced_ca_layer_params_update_time_ = base::TimeTicks();
++#endif
+ }
+ 
+ void RootCompositorFrameSinkImpl::SetDisplayColorMatrix(
