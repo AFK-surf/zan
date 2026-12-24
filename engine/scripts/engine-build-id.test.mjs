@@ -284,7 +284,14 @@ test("ci.yml reports drift from the always-running changes job, so no engine inp
   const ci = fs.readFileSync(path.join(rootDir, ".github/workflows/ci.yml"), "utf8");
   const changes = ci.match(/^  changes:\n((?:(?: {4}.*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:)/m)?.[1] ?? "";
   assert.match(changes, /node engine\/scripts\/engine-drift\.mjs --fetch --head "\$\{HEAD_SHA\}" "\$\{baseline\[@\]\}"/);
-  assert.doesNotMatch(changes, /^ +if:(?!\s*always\(\)\s*$)/m);
+  // Every step runs unconditionally, except the two cache saves of the merge queue's reach snapshots, taken word for word.
+  let held = changes;
+  for (const slot of ["macos", "win"]) {
+    const save = `        if: github.ref == 'refs/heads/main' && steps.mq-reach.outputs.${slot}_key != ''\n        uses: actions/cache/save@v4\n`;
+    assert.equal(held.split(save).length, 2, `changes saves the ${slot} snapshot once, on main only`);
+    held = held.replace(save, "");
+  }
+  assert.doesNotMatch(held, /^ +if:(?!\s*always\(\)\s*$)/m);
   assert.match(changes, /fetch-depth: 0/);
   assert.equal(ci.split("node engine/scripts/engine-drift.mjs").length - 1, 1, "drift runs once, in changes");
 });

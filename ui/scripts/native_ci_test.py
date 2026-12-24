@@ -340,8 +340,10 @@ class NativeCI(unittest.TestCase):
 
         def check(source, affected, *, inventory="", report=passed, rc=0, output=good, success=True,
                   preexist=None, main_inv=None, inv_report=passed, inv_rc=0, inv_out="ZAN_ENTRY\tok\n",
-                  inv_raw=None, inv_symlink=False, expect_calls=1, expect_rerun=False):
+                  inv_raw=None, inv_symlink=False, expect_calls=1, expect_rerun=False, mark="0"):
             baseline.unlink(missing_ok=True)
+            ran = self.root / (package + ".ran")
+            ran.write_text("stale\n", encoding="utf-8")
             if os.path.lexists(inv):
                 if os.path.isdir(inv) and not os.path.islink(inv):
                     inv.rmdir()
@@ -385,7 +387,8 @@ class NativeCI(unittest.TestCase):
                 payload = inv_raw if inv_raw is not None else json.dumps(inv_report).encode()
                 return subprocess.CompletedProcess(cmd, inv_rc, payload)
 
-            with mock.patch.dict(os.environ, ZAN_RUNTIME_INVENTORY_OUT=inventory), \
+            with mock.patch.dict(os.environ, {"ZAN_RUNTIME_INVENTORY_OUT": inventory,
+                                              pion_reach_cache.MARK_RAN_ENV: mark}), \
                     mock.patch.object(subprocess, "run", side_effect=compile_tests), \
                     mock.patch("sys.stdout"), mock.patch("sys.stderr"):
                 result = pion_reach_cache.run("pionc", package, self.root)
@@ -394,12 +397,19 @@ class NativeCI(unittest.TestCase):
             self.assertEqual(len(calls) == 2, expect_rerun)
             self.assertEqual(baseline.read_text(encoding="utf-8") if baseline.exists() else None,
                              good if success else source)
+            # The merge queue uploads the snapshot by this mark; no other run writes one or keeps a stale one.
+            if success:
+                self.assertEqual(ran.exists(), mark == "1" and report["total"] > 0)
 
         for invalid in (None, "{", "null", good.replace(package, "other"), good.replace("snap-v1", "snap-v2"),
                         json.dumps(dict(snapshot, verified=False)), json.dumps(dict(snapshot, packages=[]))):
             check(invalid, False)
         check(good, True, report=skipped)
         check(good, True, report=affected_fallback)
+        for mark in ("", "0", "1"):
+            check(None, False, mark=mark)
+            check(good, True, report=affected_selected, mark=mark)
+            check(good, True, report=skipped, mark=mark)
         check(None, False, rc=1, success=False)
         check(None, False, report=dict(passed, failed=1), success=False)
         check(None, False, report=dict(passed, ok=False), success=False)

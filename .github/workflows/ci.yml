@@ -79,6 +79,7 @@ jobs:
       win_pion_cas_hash: ${{ steps.cache_keys.outputs.win_pion_cas_hash }}
       cpp_cas_hash: ${{ steps.cache_keys.outputs.cpp_cas_hash }}
       seed_browser_pip_win: ${{ steps.browser_pip_seed.outputs.seed_browser_pip_win }}
+      prune_prefixes: ${{ steps.mq-reach.outputs.prefixes }}
     steps:
       - name: Record job start
         shell: bash
@@ -128,6 +129,30 @@ jobs:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}
         run: bash .github/scripts/classify-ci-changes.sh
+      # The merge queue tested this very commit but may not write caches: main saves the snapshots it uploaded, so the
+      # next run skips the tests that did not change. Each OS has its own directory. The path is the same literal text
+      # in every job (it is hashed into the cache version), so what Linux saves here macOS and Windows restore.
+      # Off a main push the script does nothing.
+      - name: Fetch the merge queue's test reach snapshots of this commit
+        id: mq-reach
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
+          REACH_REVS: ${{ steps.cache_keys.outputs.pion_rev }}-${{ steps.cache_keys.outputs.invar_rev }}-${{ steps.cache_keys.outputs.reach_hash }}
+        run: python3 -I -B .github/scripts/mq-reach-snapshots.py
+      - name: Save the merge queue's macOS test reach snapshot (main only)
+        if: github.ref == 'refs/heads/main' && steps.mq-reach.outputs.macos_key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/zan-reach-macos
+          key: ${{ steps.mq-reach.outputs.macos_key }}
+          enableCrossOsArchive: true
+      - name: Save the merge queue's Windows test reach snapshot (main only)
+        if: github.ref == 'refs/heads/main' && steps.mq-reach.outputs.win_key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/zan-reach-win
+          key: ${{ steps.mq-reach.outputs.win_key }}
+          enableCrossOsArchive: true
       - name: Check Windows browser pip site-packages cache
         id: browser_pip_seed
         env:
@@ -1494,12 +1519,14 @@ jobs:
           printf '%s' "$pid" > "$pid_file"
           echo "checkout started in the background (PID $pid)"
 
-      # These two caches unpack strictly under $RUNNER_TEMP using digests precomputed by changes.
+      # Both caches use digests precomputed by changes. The C++ CAS unpacks under $RUNNER_TEMP; the reach snapshots under
+      # the git-ignored .cache/, which the background checkout (git init, fetch, checkout --force) leaves alone.
       - name: Restore macOS test reach snapshots
         id: reach
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/zan-reach
+          path: .cache/zan-reach-macos
+          enableCrossOsArchive: true
           key: zan-macos-reach-v1-${{ env.MACOS_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-${{ github.sha }}
           restore-keys: |
             zan-macos-reach-v1-${{ env.MACOS_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-
@@ -1706,8 +1733,9 @@ jobs:
           PION_SRC: ${{ github.workspace }}/ui/deps/pion
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
           ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
-          ZAN_REACH_DIR: ${{ runner.temp }}/zan-reach
+          ZAN_REACH_DIR: ${{ github.workspace }}/.cache/zan-reach-macos
           ZAN_REACH_SEED_INVENTORY: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) && '1' || '0' }}
+          ZAN_REACH_MARK_RAN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
           ZAN_BUILD_TRACE: ${{ needs.changes.outputs.browser == 'true' && '1' || '0' }}
           ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
           ZAN_RUN_UPDATER_TESTS: ${{ needs.changes.outputs.updater_mac == 'true' && '1' || '0' }}
@@ -1774,12 +1802,26 @@ jobs:
           path: ${{ runner.temp }}/zan-cpp-cas
           key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
 
+      # A merge group writes no cache: it hands the snapshot of a run that ran tests to main's changes job.
+      - name: Upload macOS test reach snapshots for main (merge queue only)
+        if: github.event_name == 'merge_group' && hashFiles('.cache/zan-reach-macos/*.ran') != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: zan-reach-macos-${{ env.MACOS_TC_ID }}
+          path: .cache/zan-reach-macos/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
       - name: Save macOS test reach snapshots after both suites pass
         id: reach-save
         if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/zan-reach
+          path: .cache/zan-reach-macos
+          enableCrossOsArchive: true
           key: ${{ steps.reach.outputs.cache-primary-key }}
 
       - name: Save update window binary (macOS, main only)
@@ -2247,12 +2289,14 @@ jobs:
           "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'checkout.pid')
           "checkout started in the background (Windows PID $($p.Id))"
 
-      # All three caches unpack strictly under $RUNNER_TEMP using digests precomputed by changes.
+      # All three caches use digests precomputed by changes. The CASes unpack under $RUNNER_TEMP; the reach snapshots under
+      # the git-ignored .cache/, which the background checkout (git init, fetch, checkout --force) leaves alone.
       - name: Restore Windows test reach snapshots
         id: reach
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}\zan-reach
+          path: .cache/zan-reach-win
+          enableCrossOsArchive: true
           key: zan-win-reach-v1-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-${{ github.sha }}
           restore-keys: |
             zan-win-reach-v1-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-
@@ -2375,8 +2419,9 @@ jobs:
 
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
         env:
-          ZAN_REACH_DIR: ${{ runner.temp }}\zan-reach
+          ZAN_REACH_DIR: ${{ github.workspace }}\.cache\zan-reach-win
           ZAN_REACH_SEED_INVENTORY: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) && '1' || '0' }}
+          ZAN_REACH_MARK_RAN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
@@ -2468,12 +2513,26 @@ jobs:
           path: ${{ runner.temp }}\zan-cpp-cas
           key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
 
+      # A merge group writes no cache: it hands the snapshot of a run that ran tests to main's changes job.
+      - name: Upload Windows test reach snapshots for main (merge queue only)
+        if: github.event_name == 'merge_group' && hashFiles('.cache/zan-reach-win/*.ran') != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: zan-reach-win-${{ env.WIN_TC_ID }}
+          path: .cache/zan-reach-win/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
       - name: Save Windows test reach snapshots
         id: reach-save
         if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}\zan-reach
+          path: .cache/zan-reach-win
+          enableCrossOsArchive: true
           key: ${{ steps.reach.outputs.cache-primary-key }}
 
       # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
@@ -2689,8 +2748,8 @@ jobs:
     # Prune superseded main-branch caches written by macOS (10x), Windows (2x), and patch-cold-check on one 1x Linux job
     # so expensive desktop runners do not wait on GitHub Actions cache DELETE API calls.
     name: Prune Superseded Main Caches
-    needs: [updater-win, win-installer-smoke, native-ui, native-ui-win, patch-cold-check]
-    if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (needs.updater-win.outputs.prune_prefixes != '' || needs.win-installer-smoke.outputs.prune_prefixes != '' || needs.native-ui.outputs.prune_prefixes != '' || needs.native-ui-win.outputs.prune_prefixes != '' || needs.patch-cold-check.outputs.prune_prefixes != '')
+    needs: [changes, updater-win, win-installer-smoke, native-ui, native-ui-win, patch-cold-check]
+    if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (needs.changes.outputs.prune_prefixes != '' || needs.updater-win.outputs.prune_prefixes != '' || needs.win-installer-smoke.outputs.prune_prefixes != '' || needs.native-ui.outputs.prune_prefixes != '' || needs.native-ui-win.outputs.prune_prefixes != '' || needs.patch-cold-check.outputs.prune_prefixes != '')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -2712,6 +2771,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PRUNE_PREFIXES: >-
+            ${{ needs.changes.outputs.prune_prefixes }}
             ${{ needs.updater-win.outputs.prune_prefixes }}
             ${{ needs.win-installer-smoke.outputs.prune_prefixes }}
             ${{ needs.native-ui.outputs.prune_prefixes }}

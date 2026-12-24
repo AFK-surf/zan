@@ -315,6 +315,7 @@ PY
 PASS_COUNT=$((PASS_COUNT + 1))
 
 python3 -B "${HERE}/test_browser_desktops.py"
+python3 -B "${HERE}/test_mq_reach_snapshots.py"
 python3 -B "${HERE}/test_updater_win_schedule.py"
 
 echo "test-verify-reuse-run-sha: PASS (${PASS_COUNT} checks)"
