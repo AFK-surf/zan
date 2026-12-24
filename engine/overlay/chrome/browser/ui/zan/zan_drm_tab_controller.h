@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_DRM_TAB_CONTROLLER_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_DRM_TAB_CONTROLLER_H_
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -27,7 +28,8 @@ namespace zan {
 // How it acts. What the state machine decides only changes what the tab
 // should be: whether it has a container and which, whether Chromium's page
 // is parked, whether that page is owed a load, which prompt shows, what the
-// tab displays, whether the container is visible. One function,
+// tab displays, whether the container is visible, muted, where and at what
+// zoom. One function,
 // `Reconcile`, compares that with what the browser and the container were
 // last told and makes one call for the first difference it finds, then looks
 // again from the start, until there is none. A call may come back into the
@@ -99,16 +101,16 @@ namespace zan {
 //
 // What this controller does not do yet. Each of these is absent from the
 // interfaces below, not half done, and each is a change of its own:
-//   - Mute, bounds after attaching, zoom. A container starts unmuted, at
-//     the bounds of the moment it is attached. (Another parent view needs a
-//     change to the host contract first.)
+//   - Another parent view for a container that is attached (the tab is
+//     dragged to another window). It needs a change to the host contract
+//     first.
 //   - Saving a choice made on the prompt. "Always" and "never for this site"
 //     act as "this film only" and "not now".
 //   - The Profile's cookies. Nothing is brought into the container from the
 //     Profile and nothing the container stores reaches it.
-// Wiring this into the browser with the master switch still off needs mute,
-// bounds and zoom, and a browser that shows a tab before it asks its page
-// to take the keyboard. Turning the switch on also needs:
+// Wiring this into the browser with the master switch still off needs a
+// browser that shows a tab before it asks its page to take the keyboard.
+// Turning the switch on also needs:
 //   - the saved choices;
 //   - a host that does all seven of "What the master switch needs of a
 //     host" in zan_drm_container_host.h. The switch stays off on a platform
@@ -380,9 +382,48 @@ class DrmTabController final : public DrmContainerHostDelegate {
   }
   void OnRuntimeUnavailable() { Apply(machine_.OnRuntimeUnavailable()); }
 
+  // --- The tab, as the browser has it --------------------------------------
+  // Each is remembered whether or not the tab has a container, and is how
+  // the next one starts.
+  //
+  // Muted by the user (the tab's own mute). Not the silence of a parked
+  // page: that is `SetDrmChromiumPageParked`, and is Chromium's page's.
+  // This is all that mutes a container: one whose tab is not shown, or
+  // whose window is minimized, plays on as Chromium's page would there, and
+  // no engine stops it for being out of sight.
+  void OnTabMutedChanged(bool muted) {
+    muted_ = muted;
+    Reconcile();
+  }
+  // The page area moved or changed size: `GetDrmContainerBounds` answers
+  // differently now. A tab that is not shown need not say so: the page area
+  // is read again when it is next shown, before its container shows.
+  void OnTabBoundsChanged() {
+    bounds_stale_ = true;
+    Reconcile();
+  }
+  // The tab's zoom, 1.0 for none: what Chromium has for the host of the
+  // parked page (its zoom is by host, and the container's sites are that
+  // host's). The browser changes it for its zoom commands, also the ones a
+  // container reports as shortcuts. Nothing comes back: the container has
+  // no zoom of its own to disagree with. Anything but a finite factor above
+  // zero is not a zoom and is ignored.
+  void OnTabZoomChanged(double factor) {
+    if (!std::isfinite(factor) || factor <= 0.0) {
+      return;
+    }
+    zoom_ = factor;
+    Reconcile();
+  }
+
   // --- The tab's life -----------------------------------------------------
   // Shown: the selected tab of a window that is not minimized.
   void OnTabShownChanged(bool shown) {
+    // What happened to the page area while the tab was not shown was not
+    // necessarily said.
+    if (shown && !shown_) {
+      bounds_stale_ = true;
+    }
     shown_ = shown;
     // Whoever shows the tab again says where the keyboard goes then.
     focus_owed_ = focus_owed_ && shown;
@@ -646,6 +687,27 @@ class DrmTabController final : public DrmContainerHostDelegate {
       return AttachHost();
     }
     if (host_ && stage_ == HostStage::kAttached) {
+      // Before it shows: silent if the tab is, where the page area is now,
+      // at the tab's zoom.
+      if (host_muted_ != muted_) {
+        host_muted_ = muted_;
+        host_->SetMuted(host_muted_);
+        return true;
+      }
+      if (bounds_stale_) {
+        bounds_stale_ = false;
+        const DrmContainerBounds bounds = client_->GetDrmContainerBounds();
+        if (host_bounds_ != bounds) {
+          host_bounds_ = bounds;
+          host_->SetBounds(bounds);
+        }
+        return true;
+      }
+      if (host_zoom_ != zoom_) {
+        host_zoom_ = zoom_;
+        host_->SetZoomFactor(host_zoom_);
+        return true;
+      }
       // Shown once it has a page, in a tab that is shown.
       const bool visible = shown_ && ContainerHasPage();
       if (host_visible_ != visible) {
@@ -711,8 +773,10 @@ class DrmTabController final : public DrmContainerHostDelegate {
     params.generation = host_generation_;
     params.initial_url = want_.url.spec;
     params.user_agent = client_->GetDrmUserAgent(params.backend);
-    params.bounds = client_->GetDrmContainerBounds();
-    params.initially_muted = false;
+    bounds_stale_ = false;
+    host_bounds_ = params.bounds = client_->GetDrmContainerBounds();
+    host_muted_ = params.initially_muted = muted_;
+    host_zoom_ = 1.0;  // A host starts unzoomed; the contract has no other.
     host_visible_ = params.initially_visible = false;
     void* parent = client_->GetDrmNativeParentView();
     const std::shared_ptr<bool> alive = alive_;
@@ -748,6 +812,10 @@ class DrmTabController final : public DrmContainerHostDelegate {
   DrmTabDisplayState display_;
   bool shown_;
   bool closed_ = false;
+  bool muted_ = false;
+  double zoom_ = 1.0;
+  // The page area may not be where the container was last put.
+  bool bounds_stale_ = false;
   // The container the tab has is not at the address it was started at.
   bool container_moved_ = false;
   // The address Chromium's page last committed.
@@ -775,6 +843,9 @@ class DrmTabController final : public DrmContainerHostDelegate {
   uint64_t host_generation_ = 0;
   HostStage stage_ = HostStage::kCreated;
   bool host_visible_ = false;
+  bool host_muted_ = false;
+  double host_zoom_ = 1.0;
+  DrmContainerBounds host_bounds_;
   bool parked_ = false;
   uint64_t prompt_shown_ = 0;
   bool focus_told_ = false;

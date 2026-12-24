@@ -25,11 +25,13 @@ from cpp_host_harness import (
 PROBE_SRC = r"""
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -98,8 +100,6 @@ const DrmUrl kFilm = Url("www.youtube.com", "/watch", "v=FILM");
 struct HostLog {
   int attach_calls = 0;
   int detach_calls = 0;
-  // Calls this controller has no reason to make yet.
-  int other_calls = 0;
   bool deleted = false;
   bool gone() const { return detach_calls > 0 || deleted; }
 };
@@ -132,6 +132,8 @@ class FakeHost final : public DrmContainerHost {
       return false;  // Detached from inside the call.
     }
     visible = p.initially_visible;
+    muted = p.initially_muted;
+    bounds = p.bounds;
     return true;
   }
   void DetachAndDestroy() override {
@@ -147,9 +149,31 @@ class FakeHost final : public DrmContainerHost {
     says_focused = says_focused && v;
     out_("host.SetVisible");
   }
-  void SetBounds(const DrmContainerBounds&) override { ++log_->other_calls; }
-  void SetMuted(bool) override { ++log_->other_calls; }
-  void SetZoomFactor(double) override { ++log_->other_calls; }
+  void SetBounds(const DrmContainerBounds& b) override {
+    check(delegate_ != nullptr && !(b == bounds),
+          "A container is moved only while attached, and only somewhere "
+          "else");
+    bounds = b;
+    Set();
+  }
+  void SetMuted(bool m) override {
+    check(delegate_ != nullptr && m != muted,
+          "A container is muted or unmuted only while attached, and not "
+          "to what it already is");
+    muted = m;
+    Set();
+  }
+  void SetZoomFactor(double z) override {
+    check(delegate_ != nullptr && z != zoom,
+          "A container is zoomed only while attached, and not to the zoom "
+          "it already has");
+    zoom = z;
+    Set();
+  }
+  void Set() {
+    ++sets;
+    out_("host.Set");
+  }
   void Focus() override {
     check(visible && delegate_ != nullptr,
           "A container is given the keyboard only once it shows");
@@ -221,6 +245,10 @@ class FakeHost final : public DrmContainerHost {
   bool visible = false;
   bool survived = false;
   bool says_focused = false;
+  bool muted = false;
+  DrmContainerBounds bounds;
+  double zoom = 1.0;
+  int sets = 0;
   // What its next report says of its history.
   bool can_back = false;
   bool can_forward = false;
@@ -408,6 +436,9 @@ class FakeClient final : public DrmTabControllerClient {
   bool user_took_over = false;
   bool track_address = false;
   bool page_area_has_keyboard = true;
+  // The tab as the browser has it, and has told the controller.
+  bool tab_muted = false;
+  double tab_zoom = 1.0;
   bool container_focused = false;
   std::vector<DrmHostShortcut> shortcuts;
   DrmUrl tab_at;
@@ -550,9 +581,9 @@ void TestActivation() {
   client.bounds.width = 555;
   tab->OnTabShownChanged(true);
   check(client.calls == calls && client.bounds_reads == 1 &&
-            client.logs[0]->other_calls == 0 && host->survived,
-        "Cookies a container reports go nowhere yet; the container is never "
-        "muted, moved, or zoomed");
+            host->sets == 0 && host->survived,
+        "Cookies a container reports go nowhere yet, and where the page "
+        "area is is not asked until the browser says it changed");
 }
 
 // A tab that is created in the background says so when it is created.
@@ -1805,6 +1836,130 @@ void TestTheKeyboard() {
   }
 }
 
+// The browser changes the tab's mute, page area and zoom, one after the
+// other. Any of the three calls may end with the tab destroyed.
+void ChangeTheTab(FakeClient& client, std::unique_ptr<DrmTabController>& tab) {
+  client.tab_muted = !client.tab_muted;
+  tab->OnTabMutedChanged(client.tab_muted);
+  if (tab) {
+    client.bounds.width += 7;
+    tab->OnTabBoundsChanged();
+  }
+  if (tab) {
+    client.tab_zoom += 0.25;
+    tab->OnTabZoomChanged(client.tab_zoom);
+  }
+}
+
+void TestMuteBoundsAndZoom() {
+  FakeClient client;
+  auto tab = Tab(client);
+  ChangeTheTab(client, tab);
+  check(client.calls == 0,
+        "Without a container, what the tab is told is only remembered");
+  // Zoomed again while the container is starting.
+  Go(*tab, kNetflix);
+  FakeHost* host = client.host();
+  check(host->params.initially_muted && host->params.bounds == client.bounds &&
+            host->zoom == 1.25 && host->sets == 1 && client.bounds_reads == 1,
+        "A container starts muted if the tab is, where the page area is "
+        "now, and is given the tab's zoom as soon as it is attached");
+  client.tab_zoom = 1.5;
+  tab->OnTabZoomChanged(1.5);
+  check(host->zoom == 1.5 && !host->visible,
+        "Zoom set while the container is starting is not lost");
+  host->FireActivated();
+  const int reads = client.bounds_reads;
+  const int sets = host->sets;
+  tab->OnTabMutedChanged(true);
+  tab->OnTabZoomChanged(1.5);
+  tab->OnTabBoundsChanged();
+  check(host->sets == sets && client.bounds_reads == reads + 1,
+        "Told what it already is, the container is told nothing; the page "
+        "area is read again only when the browser says it changed");
+  ChangeTheTab(client, tab);
+  check(!host->muted && host->bounds == client.bounds && host->zoom == 1.75 &&
+            host->sets == sets + 3,
+        "Each change reaches the container the tab has");
+  client.tab_muted = true;
+  tab->OnTabMutedChanged(true);
+  check(host->muted, "...each by itself, at once");
+  client.tab_muted = false;
+  tab->OnTabMutedChanged(false);
+  client.tab_shown = false;
+  tab->OnTabShownChanged(false);
+  ChangeTheTab(client, tab);
+  check(host->muted && host->bounds == client.bounds && host->zoom == 2.0,
+        "...also in a tab that is not shown");
+
+  // The window is resized while the tab is in the background, and nobody
+  // says so for a tab that is not shown.
+  client.bounds.width += 300;
+  std::string shown_at_width;
+  client.on_every = [&](std::string_view name) {
+    if (name == "host.SetVisible" && host->visible) {
+      shown_at_width = std::to_string(host->bounds.width);
+    }
+  };
+  client.tab_shown = true;
+  tab->OnTabShownChanged(true);
+  client.on_every = nullptr;
+  check(host->visible && host->bounds == client.bounds &&
+            shown_at_width == std::to_string(client.bounds.width),
+        "A tab that is shown again has its container put where the page "
+        "area is now before the container shows");
+  const int reads_shown = client.bounds_reads;
+  tab->OnTabShownChanged(true);
+  check(client.bounds_reads == reads_shown,
+        "...and a tab that was shown already is not asked again");
+
+  // What is not a zoom.
+  const int sets_before = host->sets;
+  for (double bad : {std::nan(""), 0.0, -1.5,
+                     std::numeric_limits<double>::infinity()}) {
+    tab->OnTabZoomChanged(bad);
+  }
+  tab->OnTabMutedChanged(client.tab_muted);
+  check(host->sets == sets_before && host->zoom == client.tab_zoom,
+        "A zoom that is not a finite factor above zero is ignored: the "
+        "container is told nothing, then or later");
+
+  // The next container is the same tab's.
+  Go(*tab, kDisney);
+  FakeHost* next = client.host();
+  check(next != host && next->params.initially_muted &&
+            next->params.bounds == client.bounds && next->zoom == 2.0,
+        "The tab's next container starts as the tab is");
+
+  // Changed from inside the call that attaches the container.
+  FakeClient busy;
+  auto late = Tab(busy);
+  busy.hook_on = "host.Attach";
+  busy.hook = [&] { ChangeTheTab(busy, late); };
+  Go(*late, kNetflix);
+  check(busy.host()->muted && busy.host()->bounds == busy.bounds &&
+            busy.host()->zoom == 1.25 && !busy.host()->params.initially_muted,
+        "What changed while the container was being attached reaches it "
+        "afterwards");
+
+  // Before it shows.
+  FakeClient order;
+  auto shown = Tab(order);
+  Go(*shown, kNetflix);
+  order.hook_on = "OnDrmDisplayStateChanged";
+  order.hook = [&] { ChangeTheTab(order, shown); };
+  bool hidden_when_set = true;
+  order.on_every = [&](std::string_view name) {
+    hidden_when_set = hidden_when_set &&
+                      (name != "host.Set" || !order.host()->visible);
+  };
+  order.host()->FireActivated();
+  check(order.host()->visible && order.host()->muted && hidden_when_set,
+        "A container that is about to show is muted, placed and zoomed "
+        "first");
+  order.on_every = nullptr;
+}
+
 // What the browser was last told is what the state the tab is in calls for.
 void CheckSettled(FakeClient& client, DrmTabController& tab, bool closed) {
   const DrmTabState state = tab.state();
@@ -1816,7 +1971,6 @@ void CheckSettled(FakeClient& client, DrmTabController& tab, bool closed) {
         "one, and none once it is closed");
   for (const auto& log : client.logs) {
     check(log->attach_calls <= 1, "No host is attached twice");
-    check(log->other_calls == 0, "No host is muted, moved, or zoomed");
   }
   if (closed) {
     return;  // Nothing else of a closed tab is put right.
@@ -1846,6 +2000,10 @@ void CheckSettled(FakeClient& client, DrmTabController& tab, bool closed) {
                                 state == DrmTabState::kSystemContainer),
           "The container is attached once and shown only with its page, in "
           "a tab that is shown");
+    check(host->muted == client.tab_muted && host->bounds == client.bounds &&
+              host->zoom == client.tab_zoom,
+          "The container is muted as the tab is, where the page area is, "
+          "at the tab's zoom");
   }
 }
 
@@ -1969,23 +2127,24 @@ void TestInterruptedActionsSettle() {
     CheckSettled(client, *tab, false);
   }
   {
-    // A browser that answers every change of visibility by changing it
-    // back never lets the tab settle.
+    // A browser that answers every change of the container's mute by
+    // changing the tab's back never lets the tab settle.
     FakeClient client;
     auto tab = InContainer(client);
-    bool shown = false;
+    bool muted = true;
     client.on_every = [&](std::string_view name) {
-      if (name == "host.SetVisible") {
-        shown = !shown;
-        tab->OnTabShownChanged(shown);
+      if (name == "host.Set") {
+        muted = !muted;
+        tab->OnTabMutedChanged(muted);
       }
     };
     const int before = client.out_calls;
-    tab->OnTabShownChanged(false);
+    tab->OnTabMutedChanged(true);
     check(client.out_calls - before == kDrmReconcileMaxSteps,
           "A tab that is never left alone is given up on for now instead of "
           "being reconciled for ever");
     client.on_every = nullptr;
+    client.tab_muted = muted;
     client.tab_shown = false;
     tab->OnTabShownChanged(false);
     client.read_display = [&] { return tab->display_state(); };
@@ -2036,7 +2195,8 @@ void TestInterruptedActionsSettle() {
 
 enum class Reenter { kCloseTab, kDestroy, kOtherSite, kPlainSite, kSwitchOff,
                      kEngineGone, kBackToChromium, kAskForContainer,
-                     kPlaybackFails, kHide, kTimeout, kUserNavigates };
+                     kPlaybackFails, kHide, kTimeout, kUserNavigates,
+                     kTabChanges };
 
 // A tab's whole life through every call the controller makes out: a film
 // that fails, the prompt accepted, the container's page, another site's
@@ -2082,6 +2242,7 @@ void Life(FakeClient& client, std::unique_ptr<DrmTabController>& tab) {
       },
       [&] { tab->Reload(true); },
       [&] { tab->FocusPage(); },
+      [&] { ChangeTheTab(client, tab); },
       // Another site takes the tab, and with it a container of its own.
       [&] { Commit(client, *tab, kNetflix); },
       [&] { nav(kNetflixWatch); },
@@ -2100,6 +2261,7 @@ void Life(FakeClient& client, std::unique_ptr<DrmTabController>& tab) {
         }
       },
       [&] { tab->GoBack(); },
+      [&] { ChangeTheTab(client, tab); },
       [&] {
         // Unless what came back hid the tab for good.
         if ((blink = client.tab_shown)) {
@@ -2177,7 +2339,7 @@ void TestEveryCallOutMayComeBack() {
         "OnDrmDisplayStateChanged", "RunDrmHostShortcut",
         "ScheduleDrmActivationTimeout", "SetChromiumPageParked",
         "ShowDrmPrompt", "host.Attach", "host.Command",
-        "host.DetachAndDestroy", "host.Focus", "host.SetVisible"};
+        "host.DetachAndDestroy", "host.Focus", "host.Set", "host.SetVisible"};
     check(dry.out_names == expected,
           "setup: the life goes through every call the controller makes");
     untouched.reset();
@@ -2187,7 +2349,7 @@ void TestEveryCallOutMayComeBack() {
           Reenter::kPlainSite, Reenter::kSwitchOff, Reenter::kEngineGone,
           Reenter::kBackToChromium, Reenter::kAskForContainer,
           Reenter::kPlaybackFails, Reenter::kHide, Reenter::kTimeout,
-          Reenter::kUserNavigates}) {
+          Reenter::kUserNavigates, Reenter::kTabChanges}) {
       for (int at = 0; at < total; ++at) {
         FakeClient client;
         auto tab = Tab(client, is_otr);
@@ -2239,6 +2401,7 @@ void TestEveryCallOutMayComeBack() {
             case Reenter::kTimeout:
               tab->OnDrmActivationTimeout(client.timeout_generation);
               break;
+            case Reenter::kTabChanges: ChangeTheTab(client, tab); break;
           }
           hosts_then = client.logs.size();
           attaches_then = client.attaches();
@@ -2308,6 +2471,7 @@ int main() {
   TestShortcuts();
   TestTheKeyboard();
   TestWhereTheTabWasHeading();
+  TestMuteBoundsAndZoom();
   TestLeavingLoadsTheAddress();
   TestTheUsersNavigationWins();
   TestThePageTheTabLeftDoesNotSpeakForIt();

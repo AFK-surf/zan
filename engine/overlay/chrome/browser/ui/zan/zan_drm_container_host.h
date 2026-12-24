@@ -224,7 +224,10 @@ class DrmContainerHost {
   // host that was never attached or has crashed.
   virtual void DetachAndDestroy() = 0;
 
-  // Geometry and the tab's life. All are no-ops on a detached host.
+  // Geometry and the tab's life. All are no-ops on a detached host. From
+  // `Attach` returning true on, each takes effect whether or not the
+  // container has activated or is visible: what is set before the container
+  // shows is how it shows.
   virtual void SetBounds(const DrmContainerBounds& bounds) = 0;
   virtual void SetVisible(bool visible) = 0;
   virtual void SetMuted(bool muted) = 0;
@@ -240,6 +243,10 @@ class DrmContainerHost {
   virtual void GoForward() = 0;
   virtual void Reload(bool bypass_cache) = 0;
   virtual void Stop() = 0;
+  // `zoom_factor` is finite and above zero; a host starts at 1.0 and, like
+  // the three above, takes it from `Attach` returning true on. The zoom is
+  // the browser's: a host never changes it by itself (pinch, Ctrl+wheel and
+  // its engine's own zoom keys are off or come back as shortcuts).
   virtual void SetZoomFactor(double zoom_factor) = 0;
 
   virtual bool IsAlive() const = 0;
