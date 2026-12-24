@@ -46,6 +46,27 @@ class TestUrlManifestAndParams(unittest.TestCase):
         self.assertFalse(drill.validate_live_feed_preflight(parsed, "0.5.11", "0.5.13", allow_full_fallback=False)["ok"])
         self.assertTrue(drill.validate_live_feed_preflight(parsed, "0.5.11", "0.5.13", allow_full_fallback=True)["ok"])
 
+    def test_staged_or_paused_feed_is_skipped_not_failed(self) -> None:
+        good = {"version": "0.5.13", "rolloutPercent": 100, "platforms": {"win32-x64": {"deltas": [{"fromVersion": "0.5.12", "size": 1024}]}}}
+        pre = lambda **over: drill.validate_live_feed_preflight({**good, **over}, "0.5.12", "0.5.13")
+        self.assertEqual((pre()["ok"], pre()["skipReason"]), (True, ""))
+        for over, reason in (
+            ({"rolloutPercent": 10}, "live latest.json rolloutPercent=10, expected 100"),
+            ({"paused": True}, "live latest.json is paused"),
+            ({"paused": True, "rolloutPercent": 99}, "live latest.json is paused; live latest.json rolloutPercent=99, expected 100"),
+        ):
+            res = pre(**over)
+            self.assertEqual((res["ok"], res["skipReason"]), (False, reason))
+        # A feed that is wrong in any other way fails as before, staged or not.
+        for over in ({"rolloutPercent": 0}, {"rolloutPercent": 101}, {"rolloutPercent": True}, {"rolloutPercent": 10, "version": "0.5.14"}, {"paused": True, "platforms": {}}):
+            res = pre(**over)
+            self.assertEqual((res["ok"], res["skipReason"]), (False, ""), over)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            rep = drill.skip_staged_feed(out, "0.5.12", "0.5.13", pre(paused=True))
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8")), rep)
+        self.assertEqual((rep["skipped"], rep["overallPassed"], rep["skipReason"]), (True, False, "live latest.json is paused"))
+
     def test_adr011_live_feed_preflight_and_cli_defaults(self) -> None:
         manifest = {
             "version": "0.5.15",

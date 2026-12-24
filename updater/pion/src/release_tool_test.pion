@@ -72,6 +72,17 @@ test "build-manifest fills Go defaults, keeps explicit rollout and refuses rollb
   debug_assert(signed_release_manifest(w, out).rollout_percent == 100L, "omitted rollout defaults to 100")
   debug_assert(sign(omitted, ["--prev-envelope", live]) is Err("refusing to publish version 0.5.5 <= current live version 0.5.5"), "same version refused")
   must_ok(sign(omitted, ["--prev-envelope", live, "--allow-same-version"]))
+  // Changing who a live release is offered to is a same-version re-sign: the signed result carries it and updaters obey it.
+  let held = path_join(root, "held.json")
+  write_fake(w, held, marshal_manifest(Manifest::{ ..base, rollout_percent: 25L, paused: true }))
+  must_ok(sign(held, ["--prev-envelope", live, "--allow-same-version"]))
+  let resigned = signed_release_manifest(w, out)
+  debug_assert(resigned.version == "0.5.5" && resigned.paused && resigned.rollout_percent == 25L, "a same-version re-sign carries the pause and the share")
+  let older = BundleVersion::{ version: "0.5.4", engine_version: resigned.engine_version, platform: "win32-x64" }
+  debug_assert(select_release_plan(resigned, older, older.version, 0L) is Ok(ReleasePlan::NoUpdate(_)), "a paused release is offered to nobody")
+  let resumed = Manifest::{ ..resigned, paused: false }
+  debug_assert(select_release_plan(resumed, older, older.version, 25L) is Ok(ReleasePlan::NoUpdate(_)), "a bucket at its share is not offered it")
+  debug_assert(select_release_plan(resumed, older, older.version, 24L) is Ok(ReleasePlan::Binary(_, _)), "a bucket below its share is")
   write_fake(w, omitted, strs::replace_n(marshal_manifest(base), "\"0.5.5\"", "\"0.5.4\"", 1))
   debug_assert(sign(omitted, ["--prev-envelope", live, "--allow-same-version"]) is Err(_), "older version refused")
   debug_assert(sign(explicit, ["--prev-envelope", path_join(root, "missing.json")]) is Err(e) && e.starts_with("invalid --prev-envelope"), "a missing live envelope fails closed")

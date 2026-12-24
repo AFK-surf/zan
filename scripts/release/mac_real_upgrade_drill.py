@@ -86,7 +86,18 @@ def validate_live_feed_preflight(
         "live latest.json missing darwin-arm64 archive.url" if not archive_url else "",
         f"live latest.json has no darwin-arm64 delta from {base_version!r} to {target_version!r}" if not deltas and not allow_full_fallback else "",
     ) if e]
-    return {"ok": not errors, "liveVersion": live_ver, "rolloutPercent": rollout, "archiveUrl": archive_url, "matchingDelta": deltas[0] if deltas else None, "errors": errors}
+    return {"ok": not errors, "skipReason": staged_skip_reason(manifest, errors), "liveVersion": live_ver, "rolloutPercent": rollout, "archiveUrl": archive_url, "matchingDelta": deltas[0] if deltas else None, "errors": errors}
+
+
+def staged_skip_reason(manifest: dict[str, Any], errors: list[str]) -> str:
+    """Why the drill cannot say anything about this feed: it is paused, or offered to only a share of installs, so the
+    drill's install may rightly not be offered the update. Empty when the feed is fully rolled out, or wrong in any other way."""
+    rollout = manifest.get("rolloutPercent", 0)
+    staged = [e for e in (
+        "live latest.json is paused" if manifest.get("paused") is True else "",
+        f"live latest.json rolloutPercent={rollout!r}, expected 100" if isinstance(rollout, int) and not isinstance(rollout, bool) and 1 <= rollout < 100 else "",
+    ) if e]
+    return "; ".join(staged) if staged and all(e in staged for e in errors) else ""
 
 
 def evaluate_updater_status(
@@ -819,6 +830,8 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         preflight = validate_live_feed_preflight(
             parse_signed_manifest(resp.read().decode("utf-8")), base_ver, target_ver, allow_full_fallback=args.allow_full_fallback
         )
+    if preflight["skipReason"]:
+        return skip_staged_feed(out_path, base_ver, target_ver, preflight)
     _req(preflight["ok"], f"Live feed preflight failed: {preflight['errors']}")
     keychain_info = probe_keychain_status()
     preflight["keychainInfo"] = keychain_info
@@ -1082,10 +1095,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def skip_staged_feed(out_path: Path, base_ver: str, target_ver: str, preflight: dict[str, Any]) -> dict[str, Any]:
+    rep = {"skipped": True, "skipReason": preflight["skipReason"], "overallPassed": False, "baseVersion": base_ver, "targetVersion": target_ver, "preflight": preflight}
+    _write_report(out_path, rep)
+    print(f"::notice title=Upgrade drill skipped::{preflight['skipReason']}: nothing was installed or checked. Run the drill again once the release is at 100% and not paused.", flush=True)
+    return rep
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        return 0 if run_drill(args)["overallPassed"] else 1
+        rep = run_drill(args)
+        return 0 if rep.get("skipped") or rep["overallPassed"] else 1
     except Exception as exc:
         if not getattr(exc, "_report_written", False):
             try:

@@ -90,6 +90,8 @@ globalThis.fetch = async (url, init) => {
       : "old";
     const baseObj = { version: base, engineVersion, platforms: { "darwin-arm64": platform, "win32-x64": platform } };
     if (SCENARIO !== "legacy-win-layout") baseObj.winInstallLayout = "machine-application-v1";
+    // FIXTURE_LIVE: fields the live latest.json has on top of (or instead of) its version's immutable manifest.
+    if (key === "latest.json" && process.env.FIXTURE_LIVE) Object.assign(baseObj, JSON.parse(process.env.FIXTURE_LIVE));
     return Response.json(baseObj);
   }
   if (SCENARIO === "limits") {

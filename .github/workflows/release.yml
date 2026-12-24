@@ -34,6 +34,10 @@ on:
         description: 'Let named artifacts exceed the size gate: "<platform>/<role>[,...]: <reason>" (e.g. "win32-x64/installer: Chromium 161 adds X")'
         type: string
         default: ""
+      rollout_percent:
+        description: "Share of installs offered this release, 1-100 (default 100: everyone). Only read by a publishing run."
+        type: string
+        default: "100"
       allow_channel_mismatch:
         description: "Allow releasing a Chromium milestone ahead of Chromium Dash Stable or as a Dash outage emergency override under --strict-network (single-line reason; must be re-supplied when publishing with reuse_run_id)"
         type: string
@@ -1275,6 +1279,7 @@ jobs:
           ZAN_UPDATE_SIGNING_KEY: ${{ secrets.ZAN_UPDATE_SIGNING_KEY }}
           VER: ${{ needs.resolve-version.outputs.version }}
           ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
+          ROLLOUT_PERCENT: ${{ inputs.rollout_percent || '100' }}
         run: |
           set -euo pipefail
           MANIFEST_PATH="${RUNNER_TEMP}/release-engine-manifest.json"
@@ -1283,6 +1288,7 @@ jobs:
             --version "${VER}" \
             --assets-dir release-assets \
             --engine-manifest "${MANIFEST_PATH}" \
+            --rollout-percent "${ROLLOUT_PERCENT}" \
             --summary-file "${RUNNER_TEMP}/r2-publish-summary.json"
 
       - name: Trigger N-1 -> N dual-platform real upgrade drills
