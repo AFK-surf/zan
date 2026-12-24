@@ -488,6 +488,11 @@ pub fn shell_tab_list_transition(f : () -> Unit) -> Unit {
   run()
 }
 
+///| What a folder's rows set out from as it opens, and go back to as it closes: out of focus by this much (pt) and this
+///| much smaller, about the folder's foot (one look both ways, as every fold in Monoid).
+let FOLDER_FOLD_BLUR : Double = 6.0
+let FOLDER_FOLD_ZOOM : Double = 0.96
+
 ///| Closes tab `id` as the person's act by its X (the row closes its way as the host's answer comes).
 pub fn shell_close_tab_by_pointer(id : String) -> Unit {
   let mut pointed_close : Option[() -> Unit] = None
@@ -3574,6 +3579,11 @@ struct SidebarRows {
   keys : Array[String]
   pins : Map[String, Bool]
   previous : Map[String, Bool]
+  // (each folder, whether it is shut; the shut one the shown tab's row is under, "" with none; and whether either changed as
+  // these came about: the rows that brought or took are a folder's fold, not tabs opened or closed)
+  shut : Array[(String, Bool)]
+  kept : String
+  folding : Bool
 }
 
 fn tab_row_info(hooks : Option[ShellHostHooks], id : String) -> (String, Bool, Bool) {
@@ -7390,8 +7400,26 @@ fn build_sidebar_contents(
         }
       }
       let previous = match prev { Some(old) => old.pins, None => Map::new() }
-      SidebarRows::{ raw, keys, pins, previous }
-    }, same=fn(a, b) { a.raw == b.raw && a.keys == b.keys })
+      let was : Map[String, Bool] = Map::new()
+      if prev is Some(old) { for f in old.shut { was[f.0] = f.1 } }
+      let shut : Array[(String, Bool)] = []
+      let mut folding = false
+      for f in model.folders() {
+        shut.push((f.id, f.collapsed))
+        if was.get(f.id) is Some(before) && before != f.collapsed { folding = true }
+      }
+      let mut kept = ""
+      for i in 1..<raw.length() {
+        let s = sidebar_row_shape(raw[i])
+        if (s == 1 || s == 7) && shut.contains((raw[i - 1].slice(2, raw[i - 1].length()), true)) { kept = raw[i - 1]; break }
+      }
+      if prev is Some(old) && old.kept != kept { folding = true }
+      SidebarRows::{ raw, keys, pins, previous, shut, kept, folding }
+    }, same=fn(a, b) { a.raw == b.raw && a.keys == b.keys && a.shut == b.shut })
+    // (what a folder holds: its open tabs, its saved links, its subfolders, its pairs)
+    list_place.set_curtain(fn(k) {
+      rows.get().folding && { let s = sidebar_row_shape(k); s == 1 || s == 2 || s == 3 || s == 7 }
+    }, blur=FOLDER_FOLD_BLUR, zoom=FOLDER_FOLD_ZOOM)
     let sidebar_row_reuses = fn(k : String) -> Bool {
       k != "__div__" && k != "__newtab__" && k != "__newfolder__"
     }
@@ -7849,10 +7877,8 @@ fn build_sidebar_contents(
           fn() { folder_memo.get().name },
           fn() {
             let fid = signals::untracked(fn() { folder_memo.get().id })
-            if fid != "" {
-              let toggle = fn() { emit(ShellIntent::ToggleFolder(fid)) }
-              if ui::reduced_motion() { toggle() } else { view::transition(within=scroll_host, toggle) }
-            }
+            // (its rows make their way as the host's answer comes: SidebarStore::apply_snapshot)
+            if fid != "" { emit(ShellIntent::ToggleFolder(fid)) }
           },
           edge=edge,
           strong=fn() {
