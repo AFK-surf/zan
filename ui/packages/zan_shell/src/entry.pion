@@ -79,6 +79,7 @@ let drag_cards_by_wid : Map[Int, signals::Signal[shell_ui::DragCardState]] = Map
 let little_zan_bars_by_wid : Map[Int, signals::Signal[shell_ui::LittleZanState]] = Map::new()
 let top_toolbars_by_wid : Map[Int, signals::Signal[shell_ui::TopToolbarState]] = Map::new()
 let split_headers_by_wid : Map[Int, signals::Signal[shell_ui::SplitHeaderState]] = Map::new()
+let drm_containers_by_wid : Map[Int, DrmContainer] = Map::new()
 let space_tips_by_wid : Map[Int, signals::Signal[SpaceTipState]] = Map::new()
 let download_flights_by_wid : Map[Int, DownloadFlightSurface] = Map::new()
 let composed_hooks_by_wid : Map[Int, Int] = Map::new()
@@ -105,6 +106,12 @@ fn forget_surface(wid : Int) -> Unit {
   little_zan_bars_by_wid.remove(wid)
   top_toolbars_by_wid.remove(wid)
   split_headers_by_wid.remove(wid)
+  // (closed before it is forgotten: what of its open is still on its way back finds it closed)
+  match drm_containers_by_wid.get(wid) {
+    Some(c) => c.close()
+    None => ()
+  }
+  drm_containers_by_wid.remove(wid)
   space_tips_by_wid.remove(wid)
   download_flights_by_wid.remove(wid)
   rail_leases_by_wid.remove(wid)
@@ -373,6 +380,22 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       )
     }
   }
+  if kind == "drm_container" {
+    let container = match drm_containers_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = DrmContainer::new()
+        drm_containers_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      build_drm_container_surface(root, container, fn(method : String, params : String) -> Unit {
+        invoke_host(wid, method, params)
+      })
+    }
+  }
   if kind == "split_header" {
     let sh_sig = match split_headers_by_wid.get(wid) {
       Some(existing) => existing
@@ -523,6 +546,12 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
   if kind == "top_toolbar" {
     if !top_toolbars_by_wid.contains(wid) {
       top_toolbars_by_wid[wid] = signals::signal(shell_ui::TopToolbarState::empty())
+    }
+    return
+  }
+  if kind == "drm_container" {
+    if !drm_containers_by_wid.contains(wid) {
+      drm_containers_by_wid[wid] = DrmContainer::new()
     }
     return
   }
@@ -708,6 +737,13 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
         Some(ts) => ui::in_window(surface_id, fn() -> Unit { tb_sig.set(ts) })
         None => ()
       }
+      return
+    }
+    None => ()
+  }
+  match drm_containers_by_wid.get(surface_id) {
+    Some(container) => {
+      ui::in_window(surface_id, fn() -> Unit { drm_container_command(container, raw) })
       return
     }
     None => ()
