@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  applyToTree, budget, checkManifest, chromiumPin, coldApply, gitPatchTargets, patchBlobs, readManifest, renderDelta, runGit,
-  upstreamSource,
+  applyToTree, budget, GitTimeout, checkManifest, chromiumPin, coldApply, gitOwnsGroup, gitPatchTargets, patchBlobs, readManifest, renderDelta, runGit,
+  upstreamSource, windowsDescendants,
 } from "./patch-manifest.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -151,6 +151,53 @@ test("a git that hangs is killed: check and apply fail in time, naming the step"
     assert.match(r.stderr, new RegExp(`git apply ${flagName}.* did not finish in 1s and was killed`));
   }
   assert.equal(fs.readFileSync(path.join(src, "a/x.cc"), "utf8"), X, "nothing written");
+});
+
+test("what a hung git started dies with it, on Windows too", () => {
+  const mark = `sleep ${30_000 + process.pid}`;
+  const alive = () => (process.platform === "win32"
+    ? execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+      "Get-CimInstance Win32_Process | Where-Object { $_.Name -ne 'powershell.exe' } | ForEach-Object { $_.CommandLine }"], { encoding: "utf8" })
+    : execFileSync("ps", ["-axo", "command="], { encoding: "utf8" })).split(/\r?\n/).filter((l) => l.includes(mark));
+  const t0 = Date.now();
+  assert.throws(() => runGit(["-c", `alias.zanhang=!${mark}`, "zanhang"], { limitMs: 2000, ownGroup: process.platform !== "win32" }), GitTimeout);
+  assert.ok(Date.now() - t0 < 60_000, "in time");
+  assert.deepEqual(alive(), []);
+});
+
+test("at a terminal git stays in our process group, so that Ctrl-C reaches it", { skip: process.platform === "win32" }, () => {
+  assert.equal(gitOwnsGroup(true, "darwin"), false);
+  assert.equal(gitOwnsGroup(false, "linux"), true);
+  assert.equal(gitOwnsGroup(undefined, "darwin"), true);
+  assert.equal(gitOwnsGroup(false, "win32"), false);
+  const group = (pid) => execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).trim();
+  const gitGroup = (ownGroup) => runGit(["-c", "alias.zangroup=!ps -o pgid= -p $$", "zangroup"], { ownGroup, encoding: "utf8" }).trim();
+  assert.equal(gitGroup(false), group(process.pid));
+  assert.notEqual(gitGroup(true), group(process.pid));
+});
+
+test("on Windows only what the hung git itself started is killed, whatever ids were reused", () => {
+  const [started, killed] = [10_000, 13_000];
+  const rows = [
+    [50, 7, 10_010], [51, 50, 10_020], [52, 51, 10_500], // the real git under the launcher 7, its sh, its sleep
+    [60, 7, 9_000],                                       // a child of whoever had id 7 before the launcher
+    [7, 1, 13_400], [61, 7, 13_500],                      // id 7 taken again after the kill, and that process's child
+    [70, 51, 10_005],                                     // a child of whoever had id 51 before git's sh
+    [80, 2, 10_100],                                      // someone else altogether
+  ];
+  assert.deepEqual(windowsDescendants(rows, 7, started, killed).sort(), [50, 51, 52]);
+  assert.deepEqual(windowsDescendants([[80, 2, 10_100]], 7, started, killed), []);
+});
+
+test("a bad ZAN_GIT_TIMEOUT_MS is named, not reported as a bad patch", (t) => {
+  const dir = fixture(t);
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "patch-manifest.mjs");
+  for (const bad of ["-1", "1.5", "soon"]) {
+    const r = spawnSync(process.execPath, [script, "check", "--repo", dir], { encoding: "utf8", timeout: 30_000, env: { ...process.env, ZAN_GIT_TIMEOUT_MS: bad } });
+    assert.equal(r.status, 1, bad);
+    assert.match(r.stderr, /ZAN_GIT_TIMEOUT_MS must be a whole number of milliseconds above 0/);
+    assert.doesNotMatch(r.stderr + r.stdout, /unparseable/);
+  }
 });
 
 test("no script feeds git through a pipe: runGit gives it a file", () => {
