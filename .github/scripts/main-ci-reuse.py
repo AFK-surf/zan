@@ -42,7 +42,7 @@ GROUP_PUSH_INPUTS = {
 # Pin changes in INPUTS and GROUP_PUSH_INPUTS always bypass cooldowns and refresh immediately.
 GROUP_COOLDOWNS = {
     "ui_offline": timedelta(minutes=60),
-    "ui_win": timedelta(minutes=60),
+    "ui_win": timedelta(minutes=30),
     "ui_mac": timedelta(minutes=120),
 }
 

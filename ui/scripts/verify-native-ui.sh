@@ -499,7 +499,7 @@ def run_one(item):
     rc2, out2 = capture([out_bin])
     return name, rc2, out + out2
 
-workers = max(1, min(os.cpu_count() or 2, 3))
+workers = max(1, min(os.cpu_count() or 2, 2))
 indexed = list(enumerate(suites))
 with ThreadPoolExecutor(max_workers=workers) as pool:
     # Start the largest harnesses first so they do not tail-run alone on one core.
@@ -565,18 +565,19 @@ PY
     >"$SELF_DIR/remote-build.out" 2>&1 &
   REMOTE_BUILD_PID=$!
 
-  # Keep Pion builds strictly serial so PION_CACHE_DIR has a single writer.
-  T_REMOTE_BUILD_MS="$(t_ms)"
-  REMOTE_RC=0
-  PIONC="$PIONC" bash "$ROOT/ui/scripts/build-mac-remote.sh" || REMOTE_RC=$?
+  # Keep Pion builds strictly serial so PION_CACHE_DIR has a single writer. Emit zan_invar_shell.dylib first (matching
+  # Windows dll -> remote_dll) so shared Pion dependencies are warm in pion-cas before build-mac-remote.sh runs.
   T_CDYLIB_MS="$(t_ms)"
-  echo "[timing] build_mac_remote: $(( T_CDYLIB_MS - T_REMOTE_BUILD_MS ))ms (rc=$REMOTE_RC)"
   CDYLIB_RC=0
-  if [ "$REMOTE_RC" = 0 ]; then
-    (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell) || CDYLIB_RC=$?
+  (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell) || CDYLIB_RC=$?
+  T_REMOTE_BUILD_MS="$(t_ms)"
+  echo "[timing] emit_cdylib: $(( T_REMOTE_BUILD_MS - T_CDYLIB_MS ))ms (rc=$CDYLIB_RC)"
+  REMOTE_RC=0
+  if [ "$CDYLIB_RC" = 0 ]; then
+    PIONC="$PIONC" bash "$ROOT/ui/scripts/build-mac-remote.sh" || REMOTE_RC=$?
   fi
   T_CC_WAIT_MS="$(t_ms)"
-  echo "[timing] emit_cdylib: $(( T_CC_WAIT_MS - T_CDYLIB_MS ))ms (rc=$CDYLIB_RC)"
+  echo "[timing] build_mac_remote: $(( T_CC_WAIT_MS - T_REMOTE_BUILD_MS ))ms (rc=$REMOTE_RC)"
   SMOKE_CC_RC=0
   wait "$SMOKE_CC" || SMOKE_CC_RC=$?
   LEAK_CC_RC=0
@@ -665,9 +666,9 @@ PY
 
   #    First that the gate can fail, in a few rounds each: a setting that is not valid, a memory reading that fails
   #    (named by surface and stretch), and memory kept on one surface, which must fail that surface and no other.
-  #    The 10 instant arg-validation checks run side by side; the 4 dlopen/Cocoa-window checks run in bounded pairs
-  #    (max 2 at a time) inside one background subshell so they overlap with appkit_smoke and remote_test.sh without
-  #    blocking remote_test.sh or flooding a 3-core runner with Metal processes.
+  #    The 10 instant arg-validation checks run side by side; the 4 dlopen/Cocoa-window checks run serially
+  #    (1 at a time) inside one background subshell so they overlap with appkit_smoke and remote_test.sh without
+  #    blocking remote_test.sh or contending on a 3-core runner and Apple Paravirtual GPU.
   SELF_CHECKS=()
   leak_gate_write_want() { # <n> <exit code> <what its one FAIL line must hold> <settings...>
     printf '%s\n%s\n%s\n' "$2" "$3" "${*:4}" >"$SELF_DIR/$1.want"
@@ -704,32 +705,52 @@ PY
   leak_gate_write_want 9 80 "toast keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
     ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast"
   (
-    p6="" p7="" p8="" p9=""
+    _cur_pid=""
+    _launching=0
+    _stop_rc=""
     _sc_stop() {
-      for _p in "${p6:-}" "${p7:-}" "${p8:-}" "${p9:-}"; do
-        if [ -n "$_p" ] && [ "$_p" -gt 0 ] 2>/dev/null; then
-          kill "$_p" 2>/dev/null || true
-        fi
-      done
+      trap '' TERM INT
+      if [ -n "${_cur_pid:-}" ] && [ "$_cur_pid" -gt 0 ] 2>/dev/null; then
+        kill "$_cur_pid" 2>/dev/null || true
+        wait "$_cur_pid" 2>/dev/null || true
+        _cur_pid=""
+      fi
+    }
+    _sc_on_sig() {
+      if [ "$_launching" = 1 ]; then
+        _stop_rc="$1"
+        return 0
+      fi
+      _sc_stop
+      exit "$1"
+    }
+    _sc_run() {
+      local n="$1" rc=0
+      shift
+      [ -z "$_stop_rc" ] || exit "$_stop_rc"
+      _launching=1
+      env ZAN_LEAK_SURFACE= ZAN_LEAK_LONG= ZAN_LEAK_BOTH= "$@" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 &
+      _cur_pid=$!
+      _launching=0
+      if [ -n "$_stop_rc" ]; then
+        _sc_stop
+        exit "$_stop_rc"
+      fi
+      wait "$_cur_pid" || rc=$?
+      _cur_pid=""
+      [ -z "$_stop_rc" ] || exit "$_stop_rc"
+      echo "$rc" >"$SELF_DIR/$n.rc"
     }
     trap '_sc_stop' EXIT
-    trap '_sc_stop; exit 143' TERM
-    trap '_sc_stop; exit 130' INT
-    leak_gate_run_one 6 ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7 &
-    p6=$!
-    leak_gate_run_one 7 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
-      ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="sidebar" &
-    p7=$!
-    wait "$p6" "$p7" || true
-    p6="" p7=""
-    leak_gate_run_one 8 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
-      ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="overlay" &
-    p8=$!
-    leak_gate_run_one 9 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
-      ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast" &
-    p9=$!
-    wait "$p8" "$p9" || true
-    p8="" p9=""
+    trap '_sc_on_sig 143' TERM
+    trap '_sc_on_sig 130' INT
+    _sc_run 6 ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7
+    _sc_run 7 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+      ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="sidebar"
+    _sc_run 8 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+      ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="overlay"
+    _sc_run 9 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+      ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast"
   ) &
   SELF_CHECKS+=("$!" "" "" "")
   leak_gate_fails 2 'ZAN_LEAK_BOTH=yes is not' ZAN_LEAK_BOTH=yes

@@ -746,14 +746,15 @@ jobs:
 
       # native-ui-win saves this pinned Invar checkout (WebView2 SDK fetched into it) on main: restore only, never
       # save here, and use it only at the pinned revision with a clean tree; anything else checks Invar out as before.
-      - name: Restore pinned Invar and Pion std (native-ui-win cache)
+      - name: Restore pinned Invar, Pion std, and icon pack source (native-ui-win cache)
         id: native-deps
         uses: actions/cache/restore@v4
         with:
           path: |
             ui/deps/invar
             ui/deps/pion
-          key: zan-native-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
+            ui/deps/icon_pack_src
+          key: zan-native-deps-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
 
       - name: Use the cached Invar checkout
         id: cached-invar
@@ -816,27 +817,10 @@ jobs:
           WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
           echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
 
-      # Central Icons' two npm archives (deps-icons.sh checks their SHA-256 before every use): main saves them once
-      # per deps-icons.sh revision, so no other run goes to npm.
-      - name: Restore Central Icons archives
-        id: central-icons
-        uses: actions/cache/restore@v4
-        with:
-          path: ui/deps/icon_pack_src
-          key: zan-central-icons-v1-${{ runner.os }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
-
-      # The Setup draws its icons from installer/deps/icon_pack (Central Icons, as release.yml's fetch-deps.sh writes).
+      # The Setup draws its icons from installer/deps/icon_pack (cached inside zan-native-deps-v3 above).
       - name: Write the icon pack (Central Icons)
         shell: bash
         run: bash ui/scripts/deps-icons.sh
-
-      - name: Save Central Icons archives (main only)
-        id: central-icons-save
-        if: github.ref == 'refs/heads/main' && steps.central-icons.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ui/deps/icon_pack_src
-          key: ${{ steps.central-icons.outputs.cache-primary-key }}
 
       # Merge groups restore only; main runs save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
       - name: Restore Windows Pion CAS
@@ -1357,15 +1341,13 @@ jobs:
       # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
       - name: Record installer cache prefixes for Linux prune job
         id: prune-out
-        if: steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success'
+        if: steps.pion-cas-save.outcome == 'success'
         shell: bash
         env:
           PION_SAVED: ${{ steps.pion-cas-save.outcome }}
-          ICONS_SAVED: ${{ steps.central-icons-save.outcome }}
         run: |
           prefixes=()
           [ "$PION_SAVED" = success ] && prefixes+=("zan-win-pion-cas-v2-${WIN_TC_ID}-")
-          [ "$ICONS_SAVED" = success ] && prefixes+=("zan-central-icons-v1-${RUNNER_OS}-")
           echo "prefixes=${prefixes[*]}" >> "$GITHUB_OUTPUT"
 
       - name: Check 60s duration target
@@ -1644,24 +1626,16 @@ jobs:
             .pion/out/libpionrt_simd.a
           key: zan-pion-simd-macos-arm64-${{ steps.deps.outputs.pion_rev }}
 
-      # Merge groups restore only; main runs save.
-      - name: Restore pinned Invar and Pion std
+      # Merge groups restore only; main runs save (includes ui/deps/icon_pack_src to avoid a separate cache restore RTT).
+      - name: Restore pinned Invar, Pion std, and icon pack source
         id: native-deps
         uses: actions/cache/restore@v4
         with:
           path: |
             ui/deps/invar
             ui/deps/pion
-          key: zan-native-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
-
-      # Central Icons' two npm archives (deps-icons.sh checks their SHA-256 before every use): main saves them once
-      # per deps-icons.sh revision, so no other run goes to npm.
-      - name: Restore Central Icons archives
-        id: central-icons
-        uses: actions/cache/restore@v4
-        with:
-          path: ui/deps/icon_pack_src
-          key: zan-central-icons-v1-${{ runner.os }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
+            ui/deps/icon_pack_src
+          key: zan-native-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
 
       - name: Checkout pinned Invar
         run: |
@@ -1673,15 +1647,7 @@ jobs:
           fi
           bash ui/scripts/fetch-deps.sh
 
-      - name: Save Central Icons archives (main only)
-        id: central-icons-save
-        if: github.ref == 'refs/heads/main' && steps.central-icons.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ui/deps/icon_pack_src
-          key: ${{ steps.central-icons.outputs.cache-primary-key }}
-
-      - name: Save pinned Invar and Pion std (main only)
+      - name: Save pinned Invar, Pion std, and icon pack source (main only)
         id: native-deps-save
         if: github.ref == 'refs/heads/main' && steps.native-deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -1689,6 +1655,7 @@ jobs:
           path: |
             ui/deps/invar
             ui/deps/pion
+            ui/deps/icon_pack_src
           key: ${{ steps.native-deps.outputs.cache-primary-key }}
 
       # Merge groups restore only; main runs save (keeps PR runs from writing per-PR CAS snapshots).
@@ -1826,20 +1793,18 @@ jobs:
       # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
       - name: Record macOS UI cache prefixes for Linux prune job
         id: prune-out
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success' || steps.setup-ui-save.outcome == 'success'
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success' || steps.setup-ui-save.outcome == 'success'
         shell: bash
         env:
           DEPS_SAVED: ${{ steps.native-deps-save.outcome }}
           PION_SAVED: ${{ steps.pion-cas-save.outcome }}
-          ICONS_SAVED: ${{ steps.central-icons-save.outcome }}
           CPP_SAVED: ${{ steps.cpp-cas-save.outcome }}
           REACH_SAVED: ${{ steps.reach-save.outcome }}
           SETUP_UI_SAVED: ${{ steps.setup-ui-save.outcome }}
         run: |
           prefixes=()
           [ "$PION_SAVED" = success ] && prefixes+=("zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-")
-          [ "$DEPS_SAVED" = success ] && prefixes+=("zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-")
-          [ "$ICONS_SAVED" = success ] && prefixes+=("zan-central-icons-v1-${RUNNER_OS}-")
+          [ "$DEPS_SAVED" = success ] && prefixes+=("zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-")
           [ "$CPP_SAVED" = success ] && prefixes+=("zan-macos-cpp-cas-v1-${MACOS_TC_ID}-")
           [ "$REACH_SAVED" = success ] && prefixes+=("zan-macos-reach-v1-${MACOS_TC_ID}-")
           [ "$SETUP_UI_SAVED" = success ] && prefixes+=("zan-macos-setup-ui-v1-${MACOS_TC_ID}-")
@@ -2369,23 +2334,15 @@ jobs:
         with:
           pion_rev: ${{ steps.deps.outputs.pion_rev }}
 
-      - name: Restore pinned Invar and Pion std
+      - name: Restore pinned Invar, Pion std, and icon pack source
         id: native-deps
         uses: actions/cache/restore@v4
         with:
           path: |
             ui/deps/invar
             ui/deps/pion
-          key: zan-native-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
-
-      # Central Icons' two npm archives (deps-icons.sh checks their SHA-256 before every use): main saves them once
-      # per deps-icons.sh revision, so no other run goes to npm.
-      - name: Restore Central Icons archives
-        id: central-icons
-        uses: actions/cache/restore@v4
-        with:
-          path: ui/deps/icon_pack_src
-          key: zan-central-icons-v1-${{ runner.os }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
+            ui/deps/icon_pack_src
+          key: zan-native-deps-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
 
       - name: Checkout pinned Invar
         shell: bash
@@ -2398,14 +2355,6 @@ jobs:
           fi
           bash ui/scripts/fetch-deps.sh
 
-      - name: Save Central Icons archives (main only)
-        id: central-icons-save
-        if: github.ref == 'refs/heads/main' && steps.central-icons.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ui/deps/icon_pack_src
-          key: ${{ steps.central-icons.outputs.cache-primary-key }}
-
       - name: Fetch WebView2
         shell: bash
         run: |
@@ -2413,7 +2362,7 @@ jobs:
           . .github/scripts/ensure-win-unzip.sh
           (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
 
-      - name: Save pinned Invar and Pion std (main only)
+      - name: Save pinned Invar, Pion std, and icon pack source (main only)
         id: native-deps-save
         if: github.ref == 'refs/heads/main' && steps.native-deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -2421,6 +2370,7 @@ jobs:
           path: |
             ui/deps/invar
             ui/deps/pion
+            ui/deps/icon_pack_src
           key: ${{ steps.native-deps.outputs.cache-primary-key }}
 
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
@@ -2529,19 +2479,17 @@ jobs:
       # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
       - name: Record Windows UI cache prefixes for Linux prune job
         id: prune-out
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success'
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success'
         shell: bash
         env:
           DEPS_SAVED: ${{ steps.native-deps-save.outcome }}
           PION_SAVED: ${{ steps.pion-cas-save.outcome }}
-          ICONS_SAVED: ${{ steps.central-icons-save.outcome }}
           CPP_SAVED: ${{ steps.cpp-cas-save.outcome }}
           REACH_SAVED: ${{ steps.reach-save.outcome }}
         run: |
           prefixes=()
           [ "$PION_SAVED" = success ] && prefixes+=("zan-win-ui-pion-cas-v2-${WIN_TC_ID}-")
-          [ "$DEPS_SAVED" = success ] && prefixes+=("zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-")
-          [ "$ICONS_SAVED" = success ] && prefixes+=("zan-central-icons-v1-${RUNNER_OS}-")
+          [ "$DEPS_SAVED" = success ] && prefixes+=("zan-native-deps-v3-${RUNNER_OS}-${RUNNER_ARCH}-")
           [ "$CPP_SAVED" = success ] && prefixes+=("zan-win-cpp-cas-v1-${WIN_TC_ID}-")
           [ "$REACH_SAVED" = success ] && prefixes+=("zan-win-reach-v1-${WIN_TC_ID}-")
           echo "prefixes=${prefixes[*]}" >> "$GITHUB_OUTPUT"
