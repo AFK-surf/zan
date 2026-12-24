@@ -130,27 +130,45 @@ inline std::vector<ExtensionActionMeta> OrderExtensionActions(
   return out;
 }
 
+inline ExtensionAnchorRect ClampExtensionAnchorRectInBounds(int min_x,
+                                                            int min_y,
+                                                            int area_w,
+                                                            int area_h,
+                                                            int fallback_host_w,
+                                                            int x,
+                                                            int y,
+                                                            int w,
+                                                            int h) {
+  ExtensionAnchorRect out;
+  const int safe_fb_w = fallback_host_w > 0 ? fallback_host_w : 240;
+  if (w <= 0 || h <= 0) {
+    out.w = 28;
+    out.h = 28;
+    out.x = safe_fb_w > 36 ? safe_fb_w - 36 : 0;
+    out.y = 8;
+    return out;
+  }
+  const int safe_aw = area_w > 0 ? area_w : 240;
+  const int safe_ah = area_h > 0 ? area_h : 600;
+  const int max_w = safe_aw > 16 ? safe_aw : 16;
+  const int max_h = safe_ah > 16 ? safe_ah : 16;
+  out.w = w < 16 ? 16 : (w > max_w ? max_w : w);
+  out.h = h < 16 ? 16 : (h > max_h ? max_h : h);
+  const int max_x = min_x + (safe_aw > out.w ? safe_aw - out.w : 0);
+  const int max_y = min_y + (safe_ah > out.h ? safe_ah - out.h : 0);
+  out.x = x < min_x ? min_x : (x > max_x ? max_x : x);
+  out.y = y < min_y ? min_y : (y > max_y ? max_y : y);
+  return out;
+}
+
 inline ExtensionAnchorRect ClampExtensionAnchorRect(int host_w,
                                                     int host_h,
                                                     int x,
                                                     int y,
                                                     int w,
                                                     int h) {
-  ExtensionAnchorRect out;
-  const int safe_hw = host_w > 0 ? host_w : 240;
-  const int safe_hh = host_h > 0 ? host_h : 600;
-  if (w <= 0 || h <= 0) {
-    out.w = 28;
-    out.h = 28;
-    out.x = std::max(0, safe_hw - 36);
-    out.y = 8;
-    return out;
-  }
-  out.w = std::clamp(w, 16, safe_hw);
-  out.h = std::clamp(h, 16, safe_hh);
-  out.x = std::clamp(x, 0, std::max(0, safe_hw - out.w));
-  out.y = std::clamp(y, 0, std::max(0, safe_hh - out.h));
-  return out;
+  return ClampExtensionAnchorRectInBounds(0, 0, host_w, host_h, host_w, x, y, w,
+                                          h);
 }
 
 }  // namespace zan
