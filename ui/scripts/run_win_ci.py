@@ -277,7 +277,7 @@ def _run_lane_a(
             return rc
 
         # SPIKE (never merged): Invar's system web view in an embedded surface. Its findings are read from the log.
-        for mode in ("--drm-probe", "--drm-probe-kept"):
+        for mode in ("--drm-eme",):
             rc, out = _run_step([smoke_exec, dll_rel, mode], env=env_r2, cwd=cwd)
             chunks.append(out)
             chunks.append(f"smoke_drm_probe {mode} RC={rc}\n")

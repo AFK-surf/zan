@@ -2452,6 +2452,17 @@ jobs:
 
       # The sidebar card's corner stages (before/after/docked/fallback/recovered over red and blue), as the Win32
       # smoke's own window showed them on screen at the runner's 96 DPI. Only once that smoke has started writing them.
+      # SPIKE (never merged): the DLL and the smoke program, to run the DRM probe on a real machine.
+      - name: Upload DRM probe
+        if: always() && hashFiles('ui/out/win_embed_smoke.exe') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: zan-drm-eme-probe
+          path: |
+            ui/out/zan_invar_shell.dll
+            ui/out/win_embed_smoke.exe
+          retention-days: 7
+
       - name: Upload Win32 sidebar corner pixels
         if: always() && hashFiles('ui/out/corners/*.bmp') != ''
         uses: actions/upload-artifact@v4

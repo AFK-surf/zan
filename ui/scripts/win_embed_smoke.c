@@ -1449,6 +1449,8 @@ static int check_peek_rail_click_through(const wchar_t* host_class,
 
 static int g_drm_states, g_drm_title_ok, g_drm_not_here, g_drm_error, g_drm_cookie_set, g_drm_cookie_get, g_drm_closed;
 static char g_drm_last[2048];
+static int g_drm_eme_done;
+static const char* g_drm_eme_kind = "";
 
 static void drm_probe_heard(const char* method, uint32_t method_len, const char* params, uint32_t params_len) {
   char buf[2048];
@@ -1468,6 +1470,11 @@ static void drm_probe_heard(const char* method, uint32_t method_len, const char*
     if (strstr(buf, "\"phase\":\"get\"")) g_drm_cookie_get = 1;
   } else if (method_len == 12 && memcmp(method, "drmProbeNote", 12) == 0) {
     if (strstr(buf, "\"what\":\"closed\"")) g_drm_closed = 1;
+    if (strstr(buf, "\"what\":\"eme\"")) {
+      printf("DRM_EME %s %s\n", g_drm_eme_kind, buf);
+      fflush(stdout);
+      if (strstr(buf, "\\\"k\\\":\\\"done\\\"") || strstr(buf, "shaka_not_loaded")) g_drm_eme_done = 1;
+    }
     if (strstr(buf, "unsupported")) g_drm_cookie_get = g_drm_cookie_set = -1;
   }
 }
@@ -1632,6 +1639,53 @@ static int run_drm_probe(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_at
   return title_a;
 }
 
+static int pred_drm_eme_done(void* c) { (void)c; return g_drm_eme_done; }
+
+// SPIKE (never merged): `--drm-eme` plays public clear / PlayReady test streams in the system web view,
+// once with square corners and once cut to 16 DIP; what the page measures is printed as `DRM_EME` lines.
+static void run_drm_eme(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_attach, zan_invar_native_view_fn fn_view,
+                        zan_invar_detach_fn fn_detach, const wchar_t* cls) {
+  (void)cls;
+  // A magenta parent: with a transparent surface, what shows outside the round corners is the parent's own colour.
+  WNDCLASSEXW mc;
+  memset(&mc, 0, sizeof(mc));
+  mc.cbSize = sizeof(mc);
+  mc.lpfnWndProc = DefWindowProcW;
+  mc.hInstance = GetModuleHandleW(NULL);
+  mc.hbrBackground = CreateSolidBrush(RGB(255, 0, 255));
+  mc.lpszClassName = L"ZanDrmEmeMagentaHost";
+  RegisterClassExW(&mc);
+  HWND host = CreateWindowExW(0, mc.lpszClassName, L"ZanDrmEmeHost", WS_OVERLAPPEDWINDOW, 40, 40, 1040, 760, NULL,
+                              NULL, GetModuleHandleW(NULL), NULL);
+  ShowWindow(host, SW_SHOWNOACTIVATE);
+  // Round first, then square twice: tells the corners from whatever only the first protected playback of a process
+  // goes through.
+  const char* kinds[3] = {"drm_eme_round", "drm_eme", "drm_eme"};
+  const char* titles[3] = {"DRM probe 1/3: round corners 16 DIP, transparent surface", "DRM probe 2/3: square corners",
+                           "DRM probe 3/3: square corners again"};
+  for (int i = 0; i < 3; i++) {
+    g_drm_eme_done = 0;
+    g_drm_eme_kind = kinds[i];
+    DWORD t0 = GetTickCount();
+    SetWindowTextA(host, titles[i]);
+    printf("DRM_EME ==== %s ====\n", titles[i]);
+    int32_t sid = fn_attach(kinds[i], (uint32_t)strlen(kinds[i]), i == 0 ? 1 : 0, vt, (void*)(intptr_t)(40 + i));
+    HWND child = sid > 0 ? (HWND)fn_view(sid) : NULL;
+    printf("DRM_EME %s attach sid=%d child=%p\n", kinds[i], sid, (void*)child);
+    if (!child) return;
+    SetParent(child, host);
+    SetWindowPos(child, NULL, 10, 10, 1000, 700, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    int done = pump_until(pred_drm_eme_done, NULL, 180000);
+    printf("DRM_EME %s finished=%d ms=%lu last_state=%s\n", kinds[i], done, (unsigned long)(GetTickCount() - t0), g_drm_last);
+    fflush(stdout);
+    ShowWindow(child, SW_HIDE);
+    SetParent(child, HWND_MESSAGE);
+    fn_detach(sid);
+    pump_ms(3000);
+  }
+  DestroyWindow(host);
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: %s <path-to-zan_invar_shell.dll> [--expect-clear-fail|--sidebar-corners [shots dir]]\n", argv[0]);
@@ -1640,7 +1694,8 @@ int main(int argc, char** argv) {
   int expect_clear_fail = (argc >= 3 && strcmp(argv[2], "--expect-clear-fail") == 0);
   int sidebar_corners = (argc >= 3 && strcmp(argv[2], "--sidebar-corners") == 0);
   int drm_kept = (argc >= 3 && strcmp(argv[2], "--drm-probe-kept") == 0);
-  int drm_probe = drm_kept || (argc >= 3 && strcmp(argv[2], "--drm-probe") == 0);
+  int drm_eme = (argc >= 3 && strcmp(argv[2], "--drm-eme") == 0);
+  int drm_probe = drm_eme || drm_kept || (argc >= 3 && strcmp(argv[2], "--drm-probe") == 0);
   if (sidebar_corners) {
     SetProcessDPIAware();
     if (argc >= 4 && (CreateDirectoryA(argv[3], NULL) || GetLastError() == ERROR_ALREADY_EXISTS)) {
@@ -1723,6 +1778,12 @@ int main(int argc, char** argv) {
   wc.lpszClassName = L"ZanWinEmbedSmokeHost";
   RegisterClassExW(&wc);
 
+  if (drm_eme) {
+    run_drm_eme(&vt, fn_attach, fn_view, fn_detach, wc.lpszClassName);
+    CoUninitialize();
+    fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), 0);
+  }
   if (drm_probe) {
     int ok = run_drm_probe(&vt, fn_attach, fn_view, fn_push, fn_detach, wc.lpszClassName, drm_kept);
     printf("DRM_PROBE leaving main ok=%d\n", ok);

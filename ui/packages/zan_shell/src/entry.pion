@@ -375,6 +375,14 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       )
     }
   }
+  if kind == "drm_eme" || kind == "drm_eme_round" {
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      build_drm_eme_surface(root, kind == "drm_eme_round", fn(method : String, params : String) -> Unit {
+        invoke_host(wid, method, params)
+      })
+    }
+  }
   if kind == "drm_probe" || kind == "drm_probe_kept" {
     let probe = match drm_probes_by_wid.get(wid) {
       Some(existing) => existing
@@ -542,6 +550,9 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
     if !top_toolbars_by_wid.contains(wid) {
       top_toolbars_by_wid[wid] = signals::signal(shell_ui::TopToolbarState::empty())
     }
+    return
+  }
+  if kind == "drm_eme" || kind == "drm_eme_round" {
     return
   }
   if kind == "drm_probe" || kind == "drm_probe_kept" {
