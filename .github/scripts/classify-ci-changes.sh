@@ -13,7 +13,7 @@
 #   GH_TOKEN         read-only Actions token for main pushes and scheduled runs
 #
 # Outputs: updater, updater_win, updater_win_sfx, updater_win_sfx_pr, updater_mac, installer, ui_mac, ui_mac_pr, ui_offline, ui_win, ui_win_pr, browser, patch_cold (which jobs and steps run) and leak_long (see the
-# end of this script). updater is the Linux job (Pion updater tests, Node script checks, test-classify-ci-changes.sh); updater_win
+# end of this script). updater is the Linux job (Pion updater tests, Node script checks); updater_win
 # runs Windows updater tests. updater_win_sfx follows it except for scheduled or queue-verified cache refreshes, and
 # updater_win_sfx_pr narrows pull_request runs of updater-win-sfx to dep pins, updater manifests/locks, and SFX scripts.
 # updater_mac runs updater/pion's tests inside native-ui on macOS (for updater/pion/**, ui/deps.env, unknown paths,
@@ -196,7 +196,7 @@ while :; do
       browser=true
       ;;
     ui/scripts/verify-native-ui.sh|ui/scripts/check-pr-budget.sh|ui/scripts/build-mac-gpu.sh)
-      # a ui/* path, and what answers leak_long / PR red-line / macOS GPU export tests: updater runs test-classify-ci-changes.sh & packaging.test.mjs
+      # a ui/* path, and what answers leak_long / PR red-line / macOS GPU export tests: updater runs packaging.test.mjs
       updater=true
       ui=true
       browser=true
@@ -215,7 +215,7 @@ while :; do
       browser=true
       ;;
     .github/scripts/classify-ci-changes.sh|.github/scripts/test-classify-ci-changes.sh|.github/scripts/integration-required.py|.github/workflows/pr-redlines.yml)
-      # the Linux updater job runs test-classify-ci-changes.sh and packaging.test.mjs (which tests pr-redlines.yml)
+      # the Linux updater job runs packaging.test.mjs, which holds pr-redlines.yml to running test-classify-ci-changes.sh
       updater=true
       ;;
     *)

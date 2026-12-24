@@ -63,7 +63,10 @@ jobs:
           key: ${{ env.SYNTAX_PREFIX }}${{ hashFiles('engine/overlay/**', 'ui/scripts/check-pr-budget.sh', 'ui/scripts/cpp_host_harness.py') }}
           restore-keys: ${{ github.event_name != 'push' && env.SYNTAX_PREFIX || '' }}
 
-      - name: Enforce zero-React/WebUI red lines & patch manifest
+      # test-classify-ci-changes.sh runs here on every pull request, merge group and push to main, whatever changed: what
+      # the classifier leaves off is held to what the jobs it switches really read, and a change to the reader (a real
+      # browser script, the native bridge) starts no other job that would say. packaging.test.mjs holds this step to it.
+      - name: Enforce zero-React/WebUI red lines & patch manifest, hold the CI classifier to the repository
         env:
           ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-redline-syntax
           EVENT_NAME: ${{ github.event_name }}
@@ -104,11 +107,14 @@ jobs:
               exit 1
               ;;
           esac
+          CLASSIFY_TEST_LOG="$(mktemp)"
           PION_TEST_PID=""
           PION_TEST_LOG=""
+          trap 'rm -f "$CLASSIFY_TEST_LOG" ${PION_TEST_LOG:+"$PION_TEST_LOG"}' EXIT
+          bash .github/scripts/test-classify-ci-changes.sh > "$CLASSIFY_TEST_LOG" 2>&1 &
+          CLASSIFY_TEST_PID=$!
           if [ "${RUN_PREBUILT_PION_TEST:-0}" = "1" ]; then
             PION_TEST_LOG="$(mktemp)"
-            trap 'rm -f "$PION_TEST_LOG"' EXIT
             python3 -B ui/scripts/run_prebuilt_pion_tests.py > "$PION_TEST_LOG" 2>&1 &
             PION_TEST_PID=$!
           fi
@@ -119,7 +125,13 @@ jobs:
             wait "$PION_TEST_PID" || PION_TEST_RC=$?
             cat "$PION_TEST_LOG"
           fi
-          if [ "$BUDGET_RC" -ne 0 ] || [ "$PION_TEST_RC" -ne 0 ]; then
+          CLASSIFY_TEST_RC=0
+          wait "$CLASSIFY_TEST_PID" || CLASSIFY_TEST_RC=$?
+          cat "$CLASSIFY_TEST_LOG"
+          if [ "$CLASSIFY_TEST_RC" -ne 0 ]; then
+            echo "::error::test-classify-ci-changes.sh failed (exit ${CLASSIFY_TEST_RC})"
+          fi
+          if [ "$BUDGET_RC" -ne 0 ] || [ "$PION_TEST_RC" -ne 0 ] || [ "$CLASSIFY_TEST_RC" -ne 0 ]; then
             exit 1
           fi
 

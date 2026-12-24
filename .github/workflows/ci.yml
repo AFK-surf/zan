@@ -115,9 +115,10 @@ jobs:
           python3 -B ui/scripts/real_browser/runtime_inventory.py --base "$BASE"
           python3 -B ui/scripts/real_browser/runtime_inventory_test.py
 
-      # On every run, whatever changed: what the classifier leaves off is held to what the jobs it switches really
-      # read, and a change to the reader (a real browser script, the native bridge) starts no other job that would say.
+      # pr-redlines.yml runs this on every pull request, merge group and push to main, whatever changed, and does not
+      # run on the two events left.
       - name: Hold the classifier to the repository
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: bash .github/scripts/test-classify-ci-changes.sh
       - name: Classify changed paths
         id: filter
@@ -440,7 +441,6 @@ jobs:
           start_suite pion pion_tests
           start_suite node-scripts node_tests
           start_suite release-py nice -n 5 python3 -B -m unittest discover -s scripts/release -p 'test_*.py' -v
-          start_suite classify nice -n 5 bash .github/scripts/test-classify-ci-changes.sh
           start_suite prune nice -n 5 sh .github/scripts/test-ci-prune-caches.sh
           start_suite reuse nice -n 5 bash .github/scripts/test-verify-reuse-run-sha.sh
           start_suite unzip nice -n 5 sh .github/scripts/test-ensure-win-unzip.sh

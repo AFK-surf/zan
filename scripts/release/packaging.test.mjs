@@ -1913,6 +1913,64 @@ print(json.dumps(out))
   }
 });
 
+// test-classify-ci-changes.sh in turn holds ci.yml's updater job to running this file.
+test("pr-redlines.yml runs test-classify-ci-changes.sh on every pull request, merge group and push to main, and fails with it", async () => {
+  const yml = fs.readFileSync(path.join(rootDir, ".github/workflows/pr-redlines.yml"), "utf8");
+  const code = yml.replace(/^ *#.*\n/gm, "");
+  assert.match(code, /^on:\n  pull_request:\n  push:\n    branches: \[main\]\n  merge_group:\n    types: \[checks_requested\]\n\npermissions:/m, "the three events, with no filter");
+  assert.match(code, /^jobs:\n  pr-redlines:\n    name: [^\n]+\n    runs-on: ubuntu-latest\n    timeout-minutes: \d+\n    steps:\n/m, "one job, with no if: of its own");
+  assert.doesNotMatch(code, /continue-on-error|\|\| *(?:true|:)|^ *defaults:/m, "no failure is swallowed");
+  // The whole step is a name, an env and a run block: no if:, shell: or anything else.
+  const steps = [...code.matchAll(/^      - name: Enforce zero-React[^\n]*\n        env:\n(?:          [^\n]*\n)+        run: \|\n((?:          [^\n]*\n|\n)+)(?=      - )/gm)];
+  assert.equal(steps.length, 1, "the red-line step runs unconditionally");
+  assert.match(steps[0][0], /^          RUN_PREBUILT_PION_TEST: "1"\n/m, "the Pion installer tests run beside it");
+  if (process.platform === "win32") return;
+
+  // The block run as it is written, on each event, with stubs of what it calls.
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "zan-redlines-"));
+  try {
+    const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: repo, encoding: "utf8" }).trim();
+    for (const [rel, name] of [[".github/scripts/test-classify-ci-changes.sh", "CLASSIFY"], ["ui/scripts/check-pr-budget.sh", "BUDGET"]]) {
+      fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
+      // The slower one is the self-test: a block that does not wait for it cannot see its exit code.
+      fs.writeFileSync(path.join(repo, rel), `${name === "CLASSIFY" ? "sleep 0.3\n" : ""}echo "${name} first line"; echo "${name} last line" >&2\nexit "$${name}_EXIT"\n`);
+    }
+    fs.writeFileSync(path.join(repo, "ui/scripts/run_prebuilt_pion_tests.py"), 'import os, sys\nprint("PION first line", flush=True)\nprint("PION last line", file=sys.stderr)\nsys.exit(int(os.environ["PION_EXIT"]))\n');
+    git("init", "-q");
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    const base = git("rev-parse", "HEAD");
+    git("commit", "-q", "--allow-empty", "-m", "head");
+    const head = git("rev-parse", "HEAD");
+    const script = path.join(repo, "run.sh");
+    fs.writeFileSync(script, steps[0][1].replace(/^ {10}/gm, ""));
+    const events = {
+      pull_request: { PR_BASE_SHA: base },
+      merge_group: { MERGE_GROUP_BASE_SHA: base, MERGE_GROUP_HEAD_SHA: head },
+      push: { PUSH_BEFORE_SHA: base },
+    };
+    await Promise.all(Object.entries(events).flatMap(([event, shas]) => [[0, 0, 0], [3, 0, 0], [0, 5, 0], [0, 0, 4], [3, 5, 4]].map(async ([classify, pion, budget]) => {
+      const tmp = fs.mkdtempSync(path.join(repo, "case-"));
+      const child = spawn("bash", ["-e", script], {
+        cwd: repo,
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: tmp, EVENT_NAME: event, ...shas, RUN_PREBUILT_PION_TEST: "1", CLASSIFY_EXIT: `${classify}`, PION_EXIT: `${pion}`, BUDGET_EXIT: `${budget}` },
+      });
+      let out = "";
+      child.stdout.on("data", (d) => { out += d; });
+      child.stderr.on("data", (d) => { out += d; });
+      const [status] = await once(child, "close");
+      const label = `${event}, self-test exits ${classify}, Pion ${pion}, red lines ${budget}:\n${out}`;
+      assert.equal(status, classify || pion || budget ? 1 : 0, label);
+      assert.match(out, /CLASSIFY first line\nCLASSIFY last line\n/, `the whole log is shown: ${label}`);
+      assert.match(out, /PION first line\nPION last line\n/, `the whole Pion log is shown: ${label}`);
+      assert.match(out, /BUDGET first line/, label);
+      assert.deepEqual(fs.readdirSync(tmp), [], `the log files are removed: ${label}`);
+    })));
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("pr-redlines.yml wires ZAN_ENGINE_FREEZE and check-pr-budget.sh enforces ENGINE_INPUTS freeze without manifest bypass", () => {
   const prRedlinesYml = fs.readFileSync(path.join(rootDir, ".github/workflows/pr-redlines.yml"), "utf8");
   assert.ok(
