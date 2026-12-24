@@ -103,6 +103,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   bool ConsumeCancelledPendingPopup(std::string_view popup_id);
 
   bool IsShowing() const;
+  bool IsStaged() const { return stage_; }
   bool IsActive() const { return widget_ && widget_->IsActive(); }
   bool IsFloatingBoost() const;
   bool IsMruSwitcher() const;

@@ -77,6 +77,13 @@ namespace zan {
 
 namespace {
 
+#if BUILDFLAG(IS_WIN)
+// Fail-open bound on pre-hiding the browser window before ShowWelcome() stages
+// the onboarding overlay (covers missed activation, stalled Invar prewarm, or
+// secondary restored windows so the browser is never stranded invisible).
+constexpr base::TimeDelta kPreWelcomeUnseenLimit = base::Seconds(4);
+#endif
+
 bool IsPlatformOnboardingEnabled(const base::CommandLine* cmd) {
 #if BUILDFLAG(IS_WIN)
   return IsOnboardingEnabledForPlatform(
@@ -245,10 +252,13 @@ void ZanShellView::CompleteDeferredInvarInit() {
             FROM_HERE, base::BindOnce(&ZanShellView::ShowWelcome,
                                       weak_factory_.GetWeakPtr(),
                                       /*mark_seen=*/true));
+      } else {
+        ClearPreWelcomeUnseen();
       }
     }
   } else {
     pending_auto_welcome_ = false;
+    ClearPreWelcomeUnseen();
   }
 }
 #endif
@@ -1038,26 +1048,79 @@ void ZanShellView::OnEvent(const ui::Event& event) {
   }
 }
 
+views::Widget* ZanShellView::PreWelcomeTargetWidget() {
+  views::Widget* widget = GetWidget();
+  return widget ? widget->GetTopLevelWidget() : nullptr;
+}
+
+bool ZanShellView::ShouldAutoShowOnboardingNow() const {
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
+  const PrefService* local_state =
+      g_browser_process ? g_browser_process->local_state() : nullptr;
+  const bool seen =
+      local_state && local_state->FindPreference(kOnboardingSeenPref) &&
+      local_state->GetBoolean(kOnboardingSeenPref);
+  const bool is_otr = !browser_ || !browser_->GetProfile() ||
+                      browser_->GetProfile()->IsOffTheRecord();
+  return ShouldAutoShowOnboarding(
+      auto_welcome_shown_, is_otr,
+      cmd && cmd->HasSwitch(kNoOnboardingSwitch),
+      cmd && cmd->HasSwitch(switches::kForceFirstRun), seen,
+      IsPlatformOnboardingEnabled(cmd));
+#else
+  return false;
+#endif
+}
+
+void ZanShellView::ClearPreWelcomeUnseen() {
+  pre_welcome_unseen_timer_.Stop();
+  if (!pre_welcome_unseen_) {
+    return;
+  }
+  pre_welcome_unseen_ = false;
+  if (views::Widget* target = PreWelcomeTargetWidget()) {
+    SetWindowUnseenPlatform(target, false);
+  }
+}
+
 void ZanShellView::ShowWelcome(bool mark_seen) {
   if (!IsPlatformOnboardingEnabled(base::CommandLine::ForCurrentProcess())) {
+    ClearPreWelcomeUnseen();
     return;
   }
   if (!overlay_ || !browser_ || !browser_->GetProfile() ||
       browser_->GetProfile()->IsOffTheRecord()) {
+    ClearPreWelcomeUnseen();
     return;
   }
   if (mark_seen && (auto_welcome_shown_ || overlay_->IsShowing())) {
+    ClearPreWelcomeUnseen();
     return;
   }
-  if (overlay_->ShowWelcome() && mark_seen) {
-    auto_welcome_shown_ = true;
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
-    if (PrefService* local_state =
-            g_browser_process ? g_browser_process->local_state() : nullptr;
-        local_state && local_state->FindPreference(kOnboardingSeenPref)) {
-      local_state->SetBoolean(kOnboardingSeenPref, true);
+  if (overlay_->ShowWelcome()) {
+    // Hand off unseen ownership only when the overlay actually entered the
+    // fullscreen stage (which owns restoring browser visibility via EndStage()).
+    // If ShowWelcome() ran without staging (e.g. browser entered fullscreen
+    // before ShowWelcome()), restore browser visibility immediately.
+    if (overlay_->IsStaged()) {
+      pre_welcome_unseen_ = false;
+      pre_welcome_unseen_timer_.Stop();
+    } else {
+      ClearPreWelcomeUnseen();
     }
+    if (mark_seen) {
+      auto_welcome_shown_ = true;
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+      if (PrefService* local_state =
+              g_browser_process ? g_browser_process->local_state() : nullptr;
+          local_state && local_state->FindPreference(kOnboardingSeenPref)) {
+        local_state->SetBoolean(kOnboardingSeenPref, true);
+      }
 #endif
+    }
+  } else {
+    ClearPreWelcomeUnseen();
   }
 }
 
@@ -1066,20 +1129,7 @@ void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
   // (`zan.onboarding_seen` is false), or on `--force-first-run`.
   if (active && !welcome_considered_) {
     welcome_considered_ = true;
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
-    const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
-    const PrefService* local_state =
-        g_browser_process ? g_browser_process->local_state() : nullptr;
-    const bool seen =
-        local_state && local_state->FindPreference(kOnboardingSeenPref) &&
-        local_state->GetBoolean(kOnboardingSeenPref);
-    const bool is_otr = !browser_ || !browser_->GetProfile() ||
-                        browser_->GetProfile()->IsOffTheRecord();
-    if (ShouldAutoShowOnboarding(
-            auto_welcome_shown_, is_otr,
-            cmd && cmd->HasSwitch(kNoOnboardingSwitch),
-            cmd && cmd->HasSwitch(switches::kForceFirstRun), seen,
-            IsPlatformOnboardingEnabled(cmd))) {
+    if (ShouldAutoShowOnboardingNow()) {
 #if BUILDFLAG(IS_WIN)
       if (deferred_invar_init_pending_) {
         pending_auto_welcome_ = true;
@@ -1092,9 +1142,11 @@ void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
                                       /*mark_seen=*/true));
       } else {
         welcome_considered_ = false;
+        ClearPreWelcomeUnseen();
       }
+    } else {
+      ClearPreWelcomeUnseen();
     }
-#endif
   }
   RefreshTopToolbar(browser_);
   if (!active) {
@@ -1180,6 +1232,20 @@ void ZanShellView::AddedToWidget() {
   }
   AttachSidebarToWidget();
 #if BUILDFLAG(IS_WIN)
+  // Hide the empty browser window before its initial show when cold-start
+  // onboarding will play, so the browser only appears after onboarding ends.
+  // Bounded by kPreWelcomeUnseenLimit so missed activation, stalled prewarm,
+  // or secondary restored windows fail open and never stay invisible.
+  if (!welcome_considered_ && ShouldAutoShowOnboardingNow()) {
+    if (views::Widget* target = PreWelcomeTargetWidget();
+        target && !target->IsVisible() && !target->IsFullscreen()) {
+      SetWindowUnseenPlatform(target, true);
+      pre_welcome_unseen_ = true;
+      pre_welcome_unseen_timer_.Start(
+          FROM_HERE, kPreWelcomeUnseenLimit, this,
+          &ZanShellView::ClearPreWelcomeUnseen);
+    }
+  }
   SyncWinFlyoutTextureHost();
   if (!win_texture_probe_ && IsWinTextureProbeEnabled() && GetWidget()) {
     win_texture_probe_ = std::make_unique<ZanWinTextureProbeHost>(GetWidget());
@@ -1217,6 +1283,7 @@ void ZanShellView::AttachSidebarToWidget() {
 }
 
 void ZanShellView::RemovedFromWidget() {
+  ClearPreWelcomeUnseen();
 #if BUILDFLAG(IS_MAC)
   // Restoring a live titlebar can synchronously request another layout.
   auto weak = weak_factory_.GetWeakPtr();

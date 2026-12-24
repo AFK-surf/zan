@@ -220,13 +220,21 @@ def build_cpp_source() -> str:
     )
     platform_onboarding_helper = extract_slice(
         SHELL_VIEW_CC,
-        "bool IsPlatformOnboardingEnabled(const base::CommandLine* cmd) {\n",
+        "#if BUILDFLAG(IS_WIN)\n// Fail-open bound on pre-hiding",
         "}  // namespace\n",
     )
     welcome_and_activate = extract_slice(
         SHELL_VIEW_CC,
-        "void ZanShellView::ShowWelcome(bool mark_seen) {\n",
+        "views::Widget* ZanShellView::PreWelcomeTargetWidget() {\n",
         "void ZanShellView::ResetSidebarObservation()",
+    )
+    removed_from_widget = extract_slice(
+        SHELL_VIEW_CC,
+        "void ZanShellView::RemovedFromWidget() {\n",
+        "#if BUILDFLAG(IS_MAC)\n  // Restoring a live titlebar",
+    )
+    assert "ClearPreWelcomeUnseen();" in removed_from_widget, (
+        "ZanShellView::RemovedFromWidget() must call ClearPreWelcomeUnseen()"
     )
     return f"""
 #include <cassert>
@@ -304,6 +312,39 @@ std::function<void()> BindOnce(Fn fn, Obj obj, Arg arg) {{
     if (obj) (obj->*fn)(arg);
   }};
 }}
+struct TimeDelta {{
+  int seconds = 0;
+}};
+inline constexpr TimeDelta Seconds(int s) {{ return TimeDelta{{s}}; }}
+
+class OneShotTimer {{
+ public:
+  int start_calls = 0;
+  int stop_calls = 0;
+  template <class T>
+  void Start(int, TimeDelta, T* obj, void (T::*fn)()) {{
+    ++start_calls;
+    running_ = true;
+    cb_ = [obj, fn]() {{ (obj->*fn)(); }};
+  }}
+  void Stop() {{
+    ++stop_calls;
+    running_ = false;
+    cb_ = nullptr;
+  }}
+  bool IsRunning() const {{ return running_; }}
+  void FireNow() {{
+    if (!running_) return;
+    auto fn = std::move(cb_);
+    running_ = false;
+    cb_ = nullptr;
+    if (fn) fn();
+  }}
+ private:
+  bool running_ = false;
+  std::function<void()> cb_;
+}};
+
 struct SequencedTaskRunner {{
   std::vector<std::function<void()>> queue;
   static SequencedTaskRunner* GetCurrentDefault() {{
@@ -326,11 +367,33 @@ struct View {{
 }};
 struct Widget {{
   View root;
+  bool fullscreen = false;
+  bool visible = false;
+  Widget* top_level = nullptr;
   View* GetRootView() {{ return &root; }}
+  bool IsFullscreen() const {{ return fullscreen; }}
+  bool IsVisible() const {{ return visible; }}
+  Widget* GetTopLevelWidget() {{ return top_level ? top_level : this; }}
 }};
 }}  // namespace views
 
 namespace zan {{
+
+static bool g_browser_unseen = false;
+static int g_unseen_true_calls = 0;
+static int g_unseen_false_calls = 0;
+static views::Widget* g_last_unseen_true_widget = nullptr;
+static views::Widget* g_last_unseen_false_widget = nullptr;
+static void SetWindowUnseenPlatform(views::Widget* w, bool unseen) {{
+  g_browser_unseen = unseen;
+  if (unseen) {{
+    ++g_unseen_true_calls;
+    g_last_unseen_true_widget = w;
+  }} else {{
+    ++g_unseen_false_calls;
+    g_last_unseen_false_widget = w;
+  }}
+}}
 
 struct ZanInvarLoader {{
   bool ready = false;
@@ -361,16 +424,25 @@ struct MockSidebar {{
 
 struct MockOverlay {{
   MockSidebar* sidebar = nullptr;
+  views::Widget* browser_widget = nullptr;
   bool show_welcome_result = true;
   bool showing = false;
+  bool staged = false;
   int show_welcome_calls = 0;
   void SetInvarSidebar(MockSidebar* s) {{ sidebar = s; }}
   bool IsShowing() const {{ return showing; }}
+  bool IsStaged() const {{ return staged; }}
   bool ShowWelcome() {{
     ++show_welcome_calls;
     if (!sidebar) return false;
-    if (show_welcome_result) showing = true;
-    return show_welcome_result;
+    if (!show_welcome_result) {{
+      staged = false;
+      return false;
+    }}
+    showing = true;
+    // Mirror ZanOverlayWidget::ShowWelcome(): fullscreen browser does not stage.
+    staged = !(browser_widget && browser_widget->IsFullscreen());
+    return true;
   }}
 }};
 
@@ -416,6 +488,8 @@ struct ZanShellView : views::View {{
   bool deferred_invar_init_pending_ = false;
   bool pending_auto_welcome_ = false;
   bool welcome_considered_ = false;
+  bool pre_welcome_unseen_ = false;
+  base::OneShotTimer pre_welcome_unseen_timer_;
   inline static bool auto_welcome_shown_ = false;
   bool needs_fallback_toolbar_ = false;
   MockBrowser browser_obj_;
@@ -465,9 +539,12 @@ struct ZanShellView : views::View {{
   void SyncWinFlyoutTextureHost() {{}}
   void RefreshTopToolbar(MockBrowser*) {{ refresh_toolbar_count_++; }}
 
+  views::Widget* PreWelcomeTargetWidget();
   void AddedToWidget();
   void AttachSidebarToWidget();
   void CompleteDeferredInvarInit();
+  bool ShouldAutoShowOnboardingNow() const;
+  void ClearPreWelcomeUnseen();
   void ShowWelcome(bool mark_seen = false);
   void OnWidgetActivationChanged(views::Widget* widget, bool active);
 }};
@@ -727,34 +804,238 @@ int main() {{
     g_browser_process = nullptr;
   }}
 
-  // 12. Windows without `--zan-win-onboarding`: default gated off even with
-  //     `--force-first-run`; neither auto-activation nor direct ShowWelcome
-  //     triggers overlay_->ShowWelcome() or marks zan.onboarding_seen.
+  // 12. Windows without `--zan-win-onboarding`: enabled by default; browser is
+  //     pre-hidden on AddedToWidget() before initial show, hands off unseen
+  //     ownership on ShowWelcome() success, and restores visibility if
+  //     ShowWelcome() fails or if `--zan-no-onboarding` is set.
   {{
     BrowserProcess bp;
     g_browser_process = &bp;
-    base::CommandLine::ForCurrentProcess()->no_first_run = false;
+    base::CommandLine::ForCurrentProcess()->no_first_run = true;
     base::CommandLine::ForCurrentProcess()->no_onboarding = false;
-    base::CommandLine::ForCurrentProcess()->force_first_run = true;
+    base::CommandLine::ForCurrentProcess()->force_first_run = false;
     base::CommandLine::ForCurrentProcess()->win_onboarding = false;
     base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
     ZanShellView::auto_welcome_shown_ = false;
     ZanInvarLoader::Get()->ready = false;
+    g_browser_unseen = false;
+    g_unseen_true_calls = 0;
+    g_unseen_false_calls = 0;
 
     ZanShellView v;
     v.deferred_invar_init_pending_ = true;
     v.AddedToWidget();
+    // Browser window must be hidden before its initial show.
+    assert(v.pre_welcome_unseen_);
+    assert(g_browser_unseen);
+    assert(g_unseen_true_calls == 1);
     v.OnWidgetActivationChanged(&v.widget_, /*active=*/true);
-    assert(!v.pending_auto_welcome_);
+    assert(v.pending_auto_welcome_);
     v.CompleteDeferredInvarInit();
     base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
-    v.ShowWelcome(/*mark_seen=*/true);
-    v.ShowWelcome(/*mark_seen=*/false);
-    assert(v.overlay_->show_welcome_calls == 0);
-    assert(!ZanShellView::auto_welcome_shown_);
-    assert(!bp.prefs.onboarding_seen);
-    assert(bp.prefs.set_seen_calls == 0);
-    base::CommandLine::ForCurrentProcess()->force_first_run = false;
+    assert(v.overlay_->show_welcome_calls == 1);
+    assert(!v.pre_welcome_unseen_);
+    assert(ZanShellView::auto_welcome_shown_);
+    assert(bp.prefs.onboarding_seen);
+    assert(g_unseen_false_calls == 0);  // owned by ZanOverlayWidget::EndStage()
+
+    // Failure to open ShowWelcome restores browser visibility immediately.
+    ZanShellView::auto_welcome_shown_ = false;
+    bp.prefs.onboarding_seen = false;
+    g_browser_unseen = false;
+    g_unseen_true_calls = 0;
+    g_unseen_false_calls = 0;
+    ZanShellView v_fail;
+    v_fail.deferred_invar_init_pending_ = true;
+    v_fail.overlay_->show_welcome_result = false;
+    v_fail.AddedToWidget();
+    assert(v_fail.pre_welcome_unseen_ && g_browser_unseen);
+    v_fail.OnWidgetActivationChanged(&v_fail.widget_, /*active=*/true);
+    v_fail.CompleteDeferredInvarInit();
+    base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
+    assert(!v_fail.pre_welcome_unseen_);
+    assert(!g_browser_unseen);
+    assert(g_unseen_false_calls == 1);
+
+    // Explicit `--zan-no-onboarding` skips pre-hide and welcome.
+    base::CommandLine::ForCurrentProcess()->no_onboarding = true;
+    g_browser_unseen = false;
+    g_unseen_true_calls = 0;
+    ZanShellView v_sup;
+    v_sup.deferred_invar_init_pending_ = true;
+    v_sup.AddedToWidget();
+    assert(!v_sup.pre_welcome_unseen_ && !g_browser_unseen && !v_sup.pre_welcome_unseen_timer_.IsRunning());
+    v_sup.OnWidgetActivationChanged(&v_sup.widget_, /*active=*/true);
+    assert(!v_sup.pending_auto_welcome_);
+    base::CommandLine::ForCurrentProcess()->no_onboarding = false;
+    base::CommandLine::ForCurrentProcess()->no_first_run = false;
+    g_browser_process = nullptr;
+  }}
+
+  // 13. P1-1: Fullscreen entered between AddedToWidget() and ShowWelcome()
+  //     (e.g. --start-fullscreen / --kiosk): overlay_->ShowWelcome() returns
+  //     true without staging (IsStaged() == false), so browser visibility MUST
+  //     be restored immediately instead of waiting for a non-existent EndStage().
+  {{
+    BrowserProcess bp;
+    g_browser_process = &bp;
+    base::CommandLine::ForCurrentProcess()->no_onboarding = false;
+    base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
+    ZanShellView::auto_welcome_shown_ = false;
+    g_browser_unseen = false;
+    g_unseen_true_calls = 0;
+    g_unseen_false_calls = 0;
+
+    ZanShellView v;
+    v.overlay_->browser_widget = &v.widget_;
+    v.deferred_invar_init_pending_ = true;
+    v.AddedToWidget();
+    assert(v.pre_welcome_unseen_ && g_browser_unseen && v.pre_welcome_unseen_timer_.IsRunning());
+    v.widget_.fullscreen = true;  // enters fullscreen after initial Show()
+    v.OnWidgetActivationChanged(&v.widget_, /*active=*/true);
+    v.CompleteDeferredInvarInit();
+    base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
+    assert(v.overlay_->show_welcome_calls == 1);
+    assert(!v.overlay_->IsStaged());
+    assert(!v.pre_welcome_unseen_);
+    assert(!v.pre_welcome_unseen_timer_.IsRunning());
+    assert(!g_browser_unseen);
+    assert(g_unseen_false_calls == 1);
+    assert(ZanShellView::auto_welcome_shown_ && bp.prefs.onboarding_seen);
+    g_browser_process = nullptr;
+  }}
+
+  // 14. P1-2: Fail-open OneShotTimer watchdog restores visibility if activation
+  //     never arrives (background/minimized/secondary window) or prewarm stalls;
+  //     normal staged hand-off stops the watchdog.
+  {{
+    BrowserProcess bp;
+    g_browser_process = &bp;
+    base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
+    ZanShellView::auto_welcome_shown_ = false;
+    g_browser_unseen = false;
+    g_unseen_true_calls = 0;
+    g_unseen_false_calls = 0;
+
+    // 14a: Missed activation -> watchdog restores visibility.
+    ZanShellView v_bg;
+    v_bg.deferred_invar_init_pending_ = true;
+    v_bg.AddedToWidget();
+    assert(v_bg.pre_welcome_unseen_ && g_browser_unseen && v_bg.pre_welcome_unseen_timer_.IsRunning());
+    v_bg.pre_welcome_unseen_timer_.FireNow();
+    assert(!v_bg.pre_welcome_unseen_ && !g_browser_unseen && g_unseen_false_calls == 1);
+
+    // 14b: Normal staged hand-off stops the watchdog timer.
+    g_browser_unseen = false;
+    g_unseen_false_calls = 0;
+    ZanShellView v_ok;
+    v_ok.overlay_->browser_widget = &v_ok.widget_;
+    v_ok.deferred_invar_init_pending_ = true;
+    v_ok.AddedToWidget();
+    assert(v_ok.pre_welcome_unseen_timer_.IsRunning());
+    v_ok.OnWidgetActivationChanged(&v_ok.widget_, /*active=*/true);
+    v_ok.CompleteDeferredInvarInit();
+    base::SequencedTaskRunner::GetCurrentDefault()->RunAll();
+    assert(v_ok.overlay_->IsStaged());
+    assert(!v_ok.pre_welcome_unseen_);
+    assert(!v_ok.pre_welcome_unseen_timer_.IsRunning());
+    assert(g_unseen_false_calls == 0);
+    g_browser_process = nullptr;
+  }}
+
+  // 15. P2-1/P2-2/P2-3: Pin every pre-hide guard, GetTopLevelWidget() target
+  //     parity, and every ClearPreWelcomeUnseen() failure/early-exit site.
+  {{
+    BrowserProcess bp;
+    g_browser_process = &bp;
+    base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
+    ZanShellView::auto_welcome_shown_ = false;
+
+    // 15a: Target widget parity uses GetTopLevelWidget() on both hide & restore.
+    views::Widget top_w;
+    g_last_unseen_true_widget = nullptr;
+    g_last_unseen_false_widget = nullptr;
+    ZanShellView v_top;
+    v_top.widget_.top_level = &top_w;
+    v_top.AddedToWidget();
+    assert(v_top.pre_welcome_unseen_ && g_last_unseen_true_widget == &top_w);
+    v_top.ClearPreWelcomeUnseen();
+    assert(!v_top.pre_welcome_unseen_ && g_last_unseen_false_widget == &top_w);
+
+    // 15b: AddedToWidget() skips pre-hide when already visible, fullscreen, or welcome_considered_.
+    for (int guard = 0; guard < 3; ++guard) {{
+      g_browser_unseen = false;
+      ZanShellView vg;
+      if (guard == 0) vg.widget_.visible = true;
+      if (guard == 1) vg.widget_.fullscreen = true;
+      if (guard == 2) vg.welcome_considered_ = true;
+      vg.AddedToWidget();
+      assert(!vg.pre_welcome_unseen_ && !g_browser_unseen && !vg.pre_welcome_unseen_timer_.IsRunning());
+    }}
+
+    // 15c: CompleteDeferredInvarInit() restores when overlay_ is null, and clears+stops timer when detached.
+    {{
+      g_browser_unseen = false;
+      g_unseen_false_calls = 0;
+      ZanShellView v_no_ov;
+      v_no_ov.deferred_invar_init_pending_ = true;
+      v_no_ov.AddedToWidget();
+      v_no_ov.OnWidgetActivationChanged(&v_no_ov.widget_, /*active=*/true);
+      v_no_ov.overlay_.reset();
+      v_no_ov.CompleteDeferredInvarInit();
+      assert(!v_no_ov.pre_welcome_unseen_ && !g_browser_unseen && g_unseen_false_calls == 1);
+      assert(!v_no_ov.pre_welcome_unseen_timer_.IsRunning());
+    }}
+    {{
+      ZanShellView v_det;
+      v_det.deferred_invar_init_pending_ = true;
+      v_det.AddedToWidget();
+      v_det.attached_widget_ = false;
+      v_det.CompleteDeferredInvarInit();
+      assert(!v_det.pre_welcome_unseen_ && !v_det.pre_welcome_unseen_timer_.IsRunning());
+    }}
+
+    // 15d: ShowWelcome() restores on null overlay_ / OTR / already-showing overlay.
+    for (int mode = 0; mode < 3; ++mode) {{
+      g_browser_unseen = false;
+      g_unseen_false_calls = 0;
+      ZanShellView vs;
+      vs.AddedToWidget();
+      assert(vs.pre_welcome_unseen_ && g_browser_unseen);
+      if (mode == 0) vs.overlay_.reset();
+      if (mode == 1) vs.browser_obj_.profile.otr = true;
+      if (mode == 2) vs.overlay_->showing = true;
+      vs.ShowWelcome(/*mark_seen=*/true);
+      assert(!vs.pre_welcome_unseen_ && !g_browser_unseen && g_unseen_false_calls == 1);
+      assert(!vs.pre_welcome_unseen_timer_.IsRunning());
+    }}
+
+    // 15e: OnWidgetActivationChanged() restores when !overlay_ (sync path)
+    //      and when ShouldAutoShowOnboardingNow() turns false (e.g. window 2
+    //      activates after window 1 already showed onboarding).
+    {{
+      g_browser_unseen = false;
+      g_unseen_false_calls = 0;
+      ZanShellView v_no_ov;
+      v_no_ov.AddedToWidget();
+      assert(v_no_ov.pre_welcome_unseen_ && g_browser_unseen);
+      v_no_ov.overlay_.reset();
+      v_no_ov.OnWidgetActivationChanged(&v_no_ov.widget_, /*active=*/true);
+      assert(!v_no_ov.pre_welcome_unseen_ && !g_browser_unseen && g_unseen_false_calls == 1);
+    }}
+    {{
+      g_browser_unseen = false;
+      g_unseen_false_calls = 0;
+      ZanShellView v_w2;
+      v_w2.InitInvarSidebar();
+      v_w2.AddedToWidget();
+      assert(v_w2.pre_welcome_unseen_ && g_browser_unseen);
+      ZanShellView::auto_welcome_shown_ = true;  // window 1 already showed welcome
+      v_w2.OnWidgetActivationChanged(&v_w2.widget_, /*active=*/true);
+      assert(!v_w2.pre_welcome_unseen_ && !g_browser_unseen && g_unseen_false_calls == 1);
+      ZanShellView::auto_welcome_shown_ = false;
+    }}
+
     g_browser_process = nullptr;
   }}
 
