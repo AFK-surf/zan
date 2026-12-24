@@ -48,6 +48,29 @@ export function validateCrashUploadUrl(rawUrl) {
   return parsed.toString();
 }
 
+/**
+ * The stricter rule for what a release candidate ships. `validateCrashUploadUrl` also takes http://127.0.0.1 and
+ * http://localhost, which is how tests point a build at a local collector; a shipped browser must not send its
+ * crashes to the user's own machine. And an address at Sentry itself is only good with the project in its path
+ * and a `sentry_key`, without which Sentry drops every report. No message carries the URL.
+ */
+export function validateReleaseCrashUploadUrl(rawUrl) {
+  const url = validateCrashUploadUrl(rawUrl);
+  if (!url) return "";
+  const parsed = new URL(url);
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const loopback = host === "localhost" || host.endsWith(".localhost") || /^127\./.test(host) || host === "0.0.0.0" || /^[0:]*:(0*1)?$/.test(host) || /^::ffff:/.test(host);
+  if (parsed.protocol !== "https:" || loopback) {
+    throw new Error("Invalid crash upload URL for a release candidate: must be https and not this machine");
+  }
+  if (host === "sentry.io" || host.endsWith(".sentry.io")) {
+    if (!/^\/api\/\d+\/minidump\/?$/.test(parsed.pathname) || !parsed.searchParams.get("sentry_key")) {
+      throw new Error("Invalid crash upload URL for a release candidate: a Sentry address must be /api/<project>/minidump/ with a sentry_key");
+    }
+  }
+  return url;
+}
+
 // The engine's own rule: it treats a value that does not match as no key at all, silently.
 const GOOGLE_API_KEY_RE = /^AIza[0-9A-Za-z_-]{35}$/;
 
@@ -61,27 +84,37 @@ export function validateGoogleApiKey(rawKey) {
 }
 
 /**
- * What a release candidate's packaged `zan-version.json` must carry: the Google API key, exactly as the engine
- * accepts it (a string matching its rule, nothing around it) and, where the caller knows what it packaged
- * (`expected`), that very value. Takes the file's text. Returns a line safe to log; no message carries the value
- * or any of the text.
+ * What a release candidate's packaged `zan-version.json` must carry: where crashes are uploaded and the Google
+ * API key, each a string in the one form the packager writes (nothing around it) and, where
+ * the caller knows what it packaged (`expected`), that very value. Takes the file's text. Returns a line safe to
+ * log; no message carries a value or any of the text.
  */
-export function assertReleaseVersionMetadata(jsonText, { googleApiKey: expected } = {}) {
+export function assertReleaseVersionMetadata(jsonText, expected = {}) {
   let meta;
   try {
     meta = JSON.parse(jsonText);
   } catch {
     throw new Error("zan-version.json of a release candidate is not valid JSON");
   }
-  const key = meta?.googleApiKey;
-  if (key === undefined) throw new Error("zan-version.json of a release candidate lacks googleApiKey (secret ZAN_GOOGLE_API_KEY)");
-  if (typeof key !== "string" || !GOOGLE_API_KEY_RE.test(key)) {
-    throw new Error("zan-version.json of a release candidate has a googleApiKey the engine would ignore");
+  const fields = [
+    ["crashUploadUrl", "ZAN_SENTRY_MINIDUMP_URL", (v) => validateReleaseCrashUploadUrl(v) === v, "that is not a release's minidump upload URL"],
+    ["googleApiKey", "ZAN_GOOGLE_API_KEY", (v) => GOOGLE_API_KEY_RE.test(v), "the engine would ignore"],
+  ];
+  for (const [name, secret, accepted, fault] of fields) {
+    const value = meta?.[name];
+    if (value === undefined) throw new Error(`zan-version.json of a release candidate lacks ${name} (secret ${secret})`);
+    let ok = false;
+    try {
+      ok = typeof value === "string" && value !== "" && accepted(value);
+    } catch {
+      ok = false;
+    }
+    if (!ok) throw new Error(`zan-version.json of a release candidate has a ${name} ${fault}`);
+    if (expected[name] !== undefined && value !== expected[name]) {
+      throw new Error(`zan-version.json of a release candidate has a ${name} other than the one packaged`);
+    }
   }
-  if (expected !== undefined && key !== expected) {
-    throw new Error("zan-version.json of a release candidate has a googleApiKey other than the one packaged");
-  }
-  return `zan-version.json carries googleApiKey (${key.length} characters)`;
+  return `zan-version.json carries crashUploadUrl (${meta.crashUploadUrl.length} characters) and googleApiKey (${meta.googleApiKey.length} characters)`;
 }
 
 const VERSION_JSON_IN_ARCHIVE = [

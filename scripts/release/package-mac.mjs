@@ -40,7 +40,8 @@ import {
 import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
 import { notarizer, notaryBudgetSec, staple } from "./notary-mac.mjs";
 import { buildPionTool } from "./win-pion-build.mjs";
-import { assertReleaseVersionMetadata, buildZanVersionMetadata, validateCrashUploadUrl, validateGoogleApiKey } from "./version-metadata.mjs";
+import { assertReleaseVersionMetadata, buildZanVersionMetadata, validateCrashUploadUrl,
+  validateReleaseCrashUploadUrl, validateGoogleApiKey } from "./version-metadata.mjs";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -522,6 +523,10 @@ let googleApiKey = "";
 try {
   crashUploadUrl = validateCrashUploadUrl(readFlag("--crash-upload-url", process.env.ZAN_SENTRY_MINIDUMP_URL || ""));
   googleApiKey = validateGoogleApiKey(process.env.ZAN_GOOGLE_API_KEY || "");
+  if (process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1" && !crashUploadUrl) {
+    throw new Error("a release candidate needs the crash upload URL (secret ZAN_SENTRY_MINIDUMP_URL)");
+  }
+  if (process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1") validateReleaseCrashUploadUrl(crashUploadUrl);
   if (process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1" && !googleApiKey) {
     throw new Error("a release candidate needs the Google API key (secret ZAN_GOOGLE_API_KEY)");
   }
@@ -534,6 +539,9 @@ const crashEnvironment = readFlag("--crash-environment", process.env.ZAN_CRASH_E
 const requireReleaseConfig = process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1";
 // Nothing this script starts (pionc, signing, notarization) needs either.
 delete process.env.ZAN_GOOGLE_API_KEY;
+delete process.env.ZAN_GOOGLE_API_KEY_SECRET;
+delete process.env.ZAN_SENTRY_MINIDUMP_URL;
+delete process.env.ZAN_SENTRY_MINIDUMP_URL_SECRET;
 delete process.env.ZAN_REQUIRE_RELEASE_CONFIG;
 const expectedBundleId = EXPECTED_MACOS_BUNDLE_ID;
 
@@ -793,7 +801,7 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   });
   const versionMetaPath = path.join(appPath, "Contents", "Resources", "zan-version.json");
   fs.writeFileSync(versionMetaPath, `${JSON.stringify(versionMeta, null, 2)}\n`);
-  if (requireReleaseConfig) console.log(assertReleaseVersionMetadata(fs.readFileSync(versionMetaPath, "utf8"), { googleApiKey }));
+  if (requireReleaseConfig) console.log(assertReleaseVersionMetadata(fs.readFileSync(versionMetaPath, "utf8"), { crashUploadUrl, googleApiKey }));
 
   // 4. Compile native arm64 Mach-O ZanLauncher and the Pion zan-updater
   const launcherSrc = path.join(scriptDir, "zan-launcher-mac.c");
