@@ -2224,7 +2224,9 @@ void ZanInvarSidebar::CommitPendingArchive(int tab_id, bool transferred) {
     return;
   }
   base::DictValue archived;
-  archived.Set("id", base::Uuid::GenerateRandomV4().AsLowercaseString());
+  archived.Set("id", pending.archive_id.empty()
+                         ? base::Uuid::GenerateRandomV4().AsLowercaseString()
+                         : pending.archive_id);
   archived.Set("url", pending.url);
   archived.Set("title", pending.title.empty() ? pending.url : pending.title);
   if (!pending.space_id.empty()) {
@@ -2287,6 +2289,9 @@ void ZanInvarSidebar::OnClearTodayTabSettled(uint64_t batch_id, bool closed) {
   }
   const int closed_count = it->second.closed;
   const std::string batch_profile_id = std::move(it->second.profile_id);
+  zan::CloseTabUndoRecord record;
+  record.tabs = std::move(it->second.tabs);
+  std::vector<std::string> archive_ids = std::move(it->second.archive_ids);
   clear_today_batches_.erase(it);
   if (batch_profile_id == GetActiveProfileId() &&
       ShouldShowClearTodayToast(closed_count, IsActiveHostWindow())) {
@@ -2295,7 +2300,14 @@ void ZanInvarSidebar::OnClearTodayTabSettled(uint64_t batch_id, bool closed) {
 #else
     constexpr bool kIsMac = false;
 #endif
-    ShowToastIfActive(FormatClearTodayToast(kIsMac));
+    // (Undo is offered only when it brings back every tab that went)
+    base::OnceClosure undo;
+    if (record.tabs.size() == static_cast<size_t>(closed_count)) {
+      undo = base::BindOnce(&ZanInvarSidebar::UndoClearToday,
+                            weak_factory_.GetWeakPtr(), batch_profile_id,
+                            std::move(record), std::move(archive_ids));
+    }
+    ShowToastIfActive(FormatClearTodayToast(kIsMac), std::move(undo));
   }
 }
 
@@ -4227,8 +4239,15 @@ void ZanInvarSidebar::OnSidebarCollapseChanged(
   PushSnapshot();
 }
 
-void ZanInvarSidebar::ShowToastIfActive(const std::string& message) {
-  if (!message.empty() && shell_view_ && IsActiveHostWindow()) {
+void ZanInvarSidebar::ShowToastIfActive(const std::string& message,
+                                        base::OnceClosure undo) {
+  if (message.empty() || !shell_view_ || !IsActiveHostWindow()) {
+    return;
+  }
+  if (undo) {
+    shell_view_->ShowActionToast(message, kZanToastUndoAction, 0,
+                                 std::move(undo));
+  } else {
     shell_view_->ShowToast(message);
   }
 }
@@ -7079,6 +7098,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         pending.reply_surface_id = -1;
         pending.req_id = 0;
         pending.clear_today_batch_id = batch_id;
+        pending.archive_id =
+            base::Uuid::GenerateRandomV4().AsLowercaseString();
+        clear_today_batches_[batch_id].archive_ids.push_back(
+            pending.archive_id);
         pending.source_model = model;
         pending.observer =
             std::make_unique<PendingArchiveObserver>(wc, this, tid);
@@ -8513,7 +8536,11 @@ void ZanInvarSidebar::OnFolderDeletedByUser(const std::string& pid,
   // (said while the window still shows that Profile: the undo it names is of
   // the Profile's history shown)
   if (GetActiveProfileId() == pid) {
-    ShowToastIfActive(zan::FormatFolderDeletedToast(BUILDFLAG(IS_MAC)));
+    ShowToastIfActive(
+        zan::FormatFolderDeletedToast(BUILDFLAG(IS_MAC)),
+        base::BindOnce(&ZanInvarSidebar::UndoDeletionBySerial,
+                       weak_factory_.GetWeakPtr(), pid,
+                       tab_undo_stack_.TopSerial(pid)));
   }
   SaveSessionPlacements();
   PushSnapshot();
@@ -8574,6 +8601,10 @@ void ZanInvarSidebar::OnDeletedFolderRestored(
   // (the folder known here before its tabs are placed in it: the store's change
   // event only asks for a re-read, which lands later)
   TakeFolderWrite(pid, applied);
+  // (undone by its key, its toast has nothing left to undo)
+  if (shell_view_) {
+    shell_view_->DismissActionToast();
+  }
   std::map<std::string, std::string> folder_spaces;
   if (const base::ListValue* folders = applied.FindList("folders")) {
     for (const base::Value& fitem : *folders) {
@@ -8682,7 +8713,32 @@ void ZanInvarSidebar::OnSpaceDeletedByUser(const std::string& pid,
   // stay, whether its dialog or a menu deleted it; any other Space deleted is
   // a new operation)
   tab_undo_stack_.PushDeletion(pid, std::move(entry));
-  ShowToastIfActive(zan::FormatSpaceDeletedToast(BUILDFLAG(IS_MAC)));
+  // (its tabs come back only while the window shows its Profile: no Undo in
+  // another)
+  base::OnceClosure undo;
+  if (GetActiveProfileId() == pid) {
+    undo = base::BindOnce(&ZanInvarSidebar::UndoDeletionBySerial,
+                          weak_factory_.GetWeakPtr(), pid,
+                          tab_undo_stack_.TopSerial(pid));
+  }
+  ShowToastIfActive(zan::FormatSpaceDeletedToast(BUILDFLAG(IS_MAC)),
+                    std::move(undo));
+}
+
+void ZanInvarSidebar::UndoDeletionBySerial(const std::string& pid,
+                                           uint64_t serial) {
+  if (GetActiveProfileId() != pid) {
+    return;
+  }
+  std::optional<zan::TabUndoEntry> entry = tab_undo_stack_.Take(pid, serial);
+  if (!entry) {
+    return;  // Undone already, by its key.
+  }
+  if (entry->kind == zan::TabUndoOpKind::kDeleteSpace) {
+    UndoDeleteSpace(pid, std::move(entry->delete_space));
+  } else if (entry->kind == zan::TabUndoOpKind::kDeleteFolder) {
+    UndoDeleteFolder(pid, std::move(entry->delete_folder));
+  }
 }
 
 bool ZanInvarSidebar::UndoDeleteSpace(const std::string& pid,
@@ -8880,7 +8936,8 @@ void ZanInvarSidebar::RecordRemovedTabsForUndo(
     }
     const int tid =
         sessions::SessionTabHelper::IdForTab(removed.contents).id();
-    const bool was_pending_archive = pending_archives_.contains(tid);
+    const auto archive_it = pending_archives_.find(tid);
+    const bool was_pending_archive = archive_it != pending_archives_.end();
     auto snap_it = pending_close_undo_by_tid_.find(tid);
     if (snap_it == pending_close_undo_by_tid_.end()) {
       continue;
@@ -8888,6 +8945,19 @@ void ZanInvarSidebar::RecordRemovedTabsForUndo(
     zan::ClosedTabRecord rec = std::move(snap_it->second);
     pending_close_undo_by_tid_.erase(snap_it);
     const bool is_deleted = removed.remove_reason == TabRemovedReason::kDeleted;
+    if (removed.session_id.has_value() && removed.session_id->is_valid()) {
+      rec.restore_entry_id = removed.session_id->id();
+    }
+    // (cleared from Today: its batch's toast undoes it, not this stack)
+    if (was_pending_archive && is_deleted && !closing_all &&
+        zan::IsValidClosedTabRecord(rec)) {
+      if (auto batch =
+              clear_today_batches_.find(archive_it->second.clear_today_batch_id);
+          batch != clear_today_batches_.end()) {
+        batch->second.tabs.push_back(std::move(rec));
+        continue;
+      }
+    }
     if (!zan::ShouldRecordClosedTabUndo({
             .is_placeholder = IsEmptyPlaceholderTab(removed.contents),
             .is_deleted_reason = is_deleted,
@@ -8896,9 +8966,6 @@ void ZanInvarSidebar::RecordRemovedTabsForUndo(
             .is_pending_archive = was_pending_archive,
         })) {
       continue;
-    }
-    if (removed.session_id.has_value() && removed.session_id->is_valid()) {
-      rec.restore_entry_id = removed.session_id->id();
     }
     if (zan::IsValidClosedTabRecord(rec)) {
       closed_for_undo.push_back(std::move(rec));
@@ -9146,6 +9213,27 @@ bool ZanInvarSidebar::UndoCloseTab(const std::string& pid,
   tab_undo_stack_.PushRedo(pid, std::move(redo));
   PushSnapshot();
   return true;
+}
+
+void ZanInvarSidebar::UndoClearToday(
+    const std::string& pid,
+    zan::CloseTabUndoRecord record,
+    const std::vector<std::string>& archive_ids) {
+  if (GetActiveProfileId() != pid) {
+    return;
+  }
+  base::WeakPtr<ZanInvarSidebar> weak = weak_factory_.GetWeakPtr();
+  // (the archive keeps them unless they are open here again)
+  if (!UndoCloseTab(pid, std::move(record)) || !weak ||
+      GetActiveProfileId() != pid) {
+    return;
+  }
+  if (auto* store = ZanSharedStore::GetInstance()) {
+    for (const std::string& id : archive_ids) {
+      store->WriteProfile(pid, MakeCollectionRemovePatch("archivedTabs", id),
+                          reinterpret_cast<uintptr_t>(this), base::DoNothing());
+    }
+  }
 }
 
 bool ZanInvarSidebar::RedoCloseTab(const std::string& pid,

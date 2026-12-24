@@ -101,6 +101,7 @@ fn measure_action_toast_glyphs(
   dark : Bool,
   rtl : Bool,
   assert_apple : Bool,
+  action~ : String = "",
 ) -> Int {
   let state : signals::Signal[ToastState] = signals::signal(ToastState::empty())
   // Real host height with pad=28 is 44 + 2 * 28 = 100pt.
@@ -109,6 +110,8 @@ fn measure_action_toast_glyphs(
     w=width,
     h=100.0,
     theme=lg::ui_theme,
+    // (assert_undo_toast_ui holds them)
+    corners_held=action != "undo",
   )
   let json = if dark {
     "{\"toastOnly\":true,\"toast\":{\"message\":\"" + msg + "\",\"fill\":507153151,\"ink\":4294967295,\"badge\":36,\"border\":4294967086,\"rtl\":" + rtl.to_string() + ",\"pad\":28,\"darkMode\":true}}"
@@ -116,13 +119,13 @@ fn measure_action_toast_glyphs(
     "{\"toastOnly\":true,\"toast\":{\"message\":\"" + msg + "\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"rtl\":" + rtl.to_string() + ",\"pad\":28,\"darkMode\":false}}"
   }
   match parse_toast_only_json(json) {
-    Some(parsed) => state.set(parsed)
+    Some(parsed) => state.set(ToastState::{ ..parsed, action_kind: action })
     None => panic("parse_toast_only_json must decode pad=28 action toast payload")
   }
   t.run_for(600.0)
   t.draw()
   if assert_apple {
-    lg::assert_apple_ui(t)
+    if action == "undo" { assert_undo_toast_ui(t, "undo toast") } else { lg::assert_apple_ui(t) }
   }
   t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="action toast pad=28")
   let faults = t.contrast_faults()
@@ -302,6 +305,113 @@ fn check_interactive_background_tab_toast() -> Unit {
   }
 
   t.dispose()
+}
+
+test "A deletion's toast ends in an Undo button where a plain one has its check: it fires undo once a click, in LTR/RTL light/dark" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(check_undo_toast)
+  })
+}
+
+/// lg::assert_apple_ui but for the Undo button's own two corners: 8 by design, where the ladder says 12 (all but the
+/// capsule it is not to be). Any other corner fault fails.
+fn assert_undo_toast_ui(t : ui::Tester, label : String) -> Unit {
+  let faults = t.corner_faults()
+  debug_assert(faults.length() == 2, label + " corners: " + faults.join("; "))
+  for f in faults {
+    debug_assert(f.starts_with("「Undo」") && f.contains("(corner 8) in the ") && f.ends_with("wants corner 12"), label + " corner: " + f)
+  }
+  lg::assert_no_nested_glass(t, label=label)
+  t.assert_scrollable(label=label)
+  t.assert_audit_with(ui::AuditPolicy::{ ..lg::apple_audit_policy(), scroll: false, corner: false }, label=label)
+}
+
+fn check_undo_toast() -> Unit {
+  let words = "Folder deleted! Use ⌘Z to undo."
+  let pushed = fn(fill : String, dark : Bool, rtl : Bool, action : String) -> ToastState {
+    match parse_toast_only_json("{\"toastOnly\":true,\"toast\":{\"message\":\"" + words + "\"," + fill + ",\"rtl\":" + rtl.to_string() + ",\"pad\":28,\"darkMode\":" + dark.to_string() + action + "}}") {
+      Some(s) => s
+      None => panic("the undo toast's JSON must parse")
+    }
+  }
+  let amber = "\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40"
+  let navy = "\"fill\":507153151,\"ink\":4294967295,\"badge\":36,\"border\":4294967086"
+  for dark in [false, true] {
+    for rtl in [false, true] {
+      let fill = if dark { navy } else { amber }
+      let fired : Array[String] = []
+      let state = signals::signal(pushed(fill, dark, rtl, ",\"actionKind\":\"undo\",\"actionTabId\":0"))
+      let t = ui::Tester::tree(
+        fn(r : view::View) -> Unit { build_toast_view(r, state, on_action=fn(kind, _id) { fired.push(kind) }) },
+        w=374.0,
+        h=100.0,
+        theme=lg::ui_theme,
+        corners_held=false,
+      )
+      t.run_for(600.0)
+      t.draw()
+      assert_undo_toast_ui(t, "undo toast")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="undo toast")
+      let faults = t.contrast_faults()
+      debug_assert(faults.length() == 0, "undo toast contrast: " + faults.join("; "))
+      debug_assert(t.query(view::Role::Button, label="Switch to tab") is None, "it does not say it goes to a tab")
+      let (x, y) = match t.query(view::Role::Button, label="Undo") {
+        Some(n) => (n.rect.0 + n.rect.2 * 0.5, n.rect.1 + n.rect.3 * 0.5)
+        None => panic("the undo toast must have an Undo button")
+      }
+      // (54pt, 8pt in from the pill's trailing edge, as the check)
+      debug_assert(x == (if rtl { 63.0 } else { 311.0 }), "Undo is where the check was: \{x}")
+      debug_assert(t.find("Undo") is Some(_), "the button says Undo")
+      t.move_to(x, y)
+      t.draw()
+      let hovered_faults = t.contrast_faults()
+      debug_assert(hovered_faults.length() == 0, "hovered undo toast contrast: " + hovered_faults.join("; "))
+      t.tap(x, y)
+      t.draw()
+      debug_assert(fired.join(",") == "undo", "a click undoes: " + fired.join(","))
+      // The same words with nothing to undo keep the check.
+      state.set(pushed(fill, dark, rtl, ""))
+      t.draw()
+      debug_assert(t.query(view::Role::Button, label="Undo") is None, "a plain toast has no Undo button")
+      t.tap(x, y)
+      t.draw()
+      debug_assert(fired.length() == 1, "nor a hidden one")
+      t.dispose()
+    }
+  }
+  // At the host's widths (EstimateToastPillWidthDip(msg, "undo") + 2 * 28) nothing is cut off.
+  for pair in [
+    ("Folder deleted! Use ⌘Z to undo.", 374.0),
+    ("Folder deleted! Use Ctrl+Z to undo.", 398.0),
+    ("Space deleted! Use ⌘Z to undo.", 369.0),
+    ("Space deleted! Use Ctrl+Z to undo.", 393.0),
+    ("Tabs closed! Use ⌘⇧T to undo.", 366.0),
+    ("Tabs closed! Use Ctrl+Shift+T to undo.", 422.0),
+  ] {
+    let (msg, host_w) = pair
+    let full = measure_action_toast_glyphs(msg, 768.0, false, false, false, action="undo")
+    let real = measure_action_toast_glyphs(msg, host_w, false, false, true, action="undo")
+    debug_assert(real == full, "undo toast truncated at \{host_w}: \{real} of \{full} for " + msg)
+  }
+  // The word reads on its ground at 4.5:1 on every Space color, at rest, hovered and pressed.
+  for r in [0, 51, 102, 153, 204, 255] {
+    for g in [0, 51, 102, 153, 204, 255] {
+      for b in [0, 51, 102, 153, 204, 255] {
+        let fill = ((r * 256 + g) * 256 + b).to_int64() * 256L + 255L
+        let dark_ink = ui::contrast_ratio(0x141414FFL, fill)
+        let light_ink = ui::contrast_ratio(0xFFFFFFFFL, fill)
+        let ink = if dark_ink >= light_ink { 0x141414FFL } else { 0xFFFFFFFFL }
+        // (the host moves a fill that gives neither ink 4.5:1)
+        if ui::contrast_ratio(ink, fill) >= 4.5 {
+          let s = ToastState::{ ..ToastState::empty(), fill_rgba: fill, ink_rgba: ink }
+          for ground in [toast_undo_btn_fill(s, false, false), toast_undo_btn_fill(s, true, false), toast_undo_btn_fill(s, true, true)] {
+            debug_assert(ground != fill, "Undo has a ground of its own on \{r},\{g},\{b}")
+            debug_assert(ui::contrast_ratio(ink, ground) >= 4.5, "Undo reads on \{r},\{g},\{b}")
+          }
+        }
+      }
+    }
+  }
 }
 
 test "Toast grows in from smaller, dips and springs back at each repeat without a jump, stays put on a resize, and only fades with motion reduced" {

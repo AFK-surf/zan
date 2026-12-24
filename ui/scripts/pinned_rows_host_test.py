@@ -53,6 +53,7 @@ void Drain() {
 #define FROM_HERE 0
 #define BUILDFLAG(flag) true
 namespace base {
+using OnceClosure = std::function<void()>;
 """ + stubs.BASE_VALUES + stubs.BASE_TAB_LIFETIME + stubs.BASE_NO_DESTRUCTOR + r"""
 struct DoNothing {
   template <class... A>
@@ -365,7 +366,8 @@ struct ZanInvarLoader {
 };
 struct ShellView {
   std::vector<std::string> asked;  // The overlays the host opened by itself: intent, scope, what it names.
-  void DismissActionToast() {}
+  int dismissed = 0;
+  void DismissActionToast() { ++dismissed; }
   void HandleBrowserShortcut(const char*) {}
   void ShowCommandOverlay(const std::string& intent, const std::string& scope, const std::string& named) {
     asked.push_back(intent + " " + scope + " " + named);
@@ -425,7 +427,17 @@ struct ZanInvarSidebar {
   void SaveSessionPlacements() {
     for (int i = 0; i < browser->model->count(); ++i) SaveSessionTab(browser->model->GetWebContentsAt(i));
   }
-  void ShowToastIfActive(const std::string& message) { toasts.push_back(message); }
+  std::function<void()> undo;  // What the last toast's Undo button runs.
+  void ShowToastIfActive(const std::string& message, std::function<void()> action) {
+    toasts.push_back(message);
+    undo = std::move(action);
+  }
+  std::vector<std::string> spaces_undone;
+  bool UndoDeleteSpace(const std::string&, DeleteSpaceUndoRecord record) {
+    spaces_undone.push_back(record.space_id);
+    return true;
+  }
+  void UndoDeletionBySerial(const std::string& pid, uint64_t serial);
   bool RedoCloseTab(const std::string&, CloseTabRedoRecord record) {
     ++tab_redos;
     tab_redo_ids = std::move(record.tab_ids);
@@ -929,6 +941,53 @@ int main() {
           "confirmed: deleted again and recorded for undo, its redo used up and the other left");
     Check(w.bar.HandleRedoTabOperationShortcut() && w.bar.tab_redos == 1 && w.bar.shell_view_->asked.size() == 1,
           "the redo under it is the next");
+  }
+  {  // The Undo button of a deletion's toast undoes that deletion, whatever was done since, and once.
+    World w;
+    w.bar.shell_view_ = std::make_unique<zan::ShellView>();
+    for (const char* id : {"e", "g"}) {
+      const D folder = Params({{"id", id}, {"spaceId", "s1"}});
+      w.store.folders.Append(folder);
+      w.bar.cached_folders_.Append(folder);
+    }
+    w.Tab("https://a.test/", false, {"s1", "e"});
+    Drain();
+    w.bar.DeleteFolderForUser("Default", "e", false, base::DoNothing());
+    Drain();
+    const auto undo_e = w.bar.undo;
+    zan::TabUndoEntry closed;
+    closed.kind = zan::TabUndoOpKind::kCloseTab;
+    closed.close_tab.tabs.emplace_back().url = "https://b.test/";
+    w.bar.tab_undo_stack_.Push("Default", closed);
+    undo_e();
+    Drain();
+    Check(w.store.folders.size() == 2 && w.At(0).folder_id == "e" && w.bar.tab_undo_stack_.Size("Default") == 1 &&
+              w.bar.tab_undo_stack_.Pop("Default")->kind == zan::TabUndoOpKind::kCloseTab,
+          "the folder is back with its tab, and the tab closed since is still closed and there to undo");
+    Check(w.bar.shell_view_->dismissed == 1, "its toast goes as it is undone, by its key as well");
+    const int writes = w.store.folder_writes;
+    undo_e();
+    Drain();
+    Check(w.store.folder_writes == writes && w.store.folders.size() == 2, "undone already: nothing more");
+    zan::DeleteSpaceUndoRecord record;
+    record.space_id = "s2";
+    D applied;
+    applied.Set("deletedSnapshot", Params({{"id", "s2"}}));
+    w.bar.OnSpaceDeletedByUser("Default", record, applied);
+    w.bar.undo();
+    w.bar.undo();
+    Check(w.bar.spaces_undone == std::vector<std::string>{"s2"} && w.bar.tab_undo_stack_.Empty("Default"),
+          "a Space's undoes the Space's, once");
+    // (another Profile shown by then: its toast has no Undo, and one pressed too late takes nothing)
+    w.bar.OnSpaceDeletedByUser("Default", record, applied);
+    w.bar.profile_id_ = "Other";
+    w.bar.undo();
+    Check(w.bar.spaces_undone.size() == 1 && w.bar.tab_undo_stack_.Size("Default") == 1,
+          "Undo in another Profile's window leaves the Space's there to undo");
+    w.bar.undo = nullptr;
+    w.bar.OnSpaceDeletedByUser("Default", record, applied);
+    Check(!w.bar.undo, "nor is it offered there");
+    w.bar.profile_id_ = "Default";
   }
   {  // A Space's deletion redone, asked again and confirmed, uses up its own redo alone: what was undone before it is
      // still there to redo, a folder's deletion the next. Another Space deleted is a new operation.

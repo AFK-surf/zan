@@ -321,6 +321,12 @@ void TestActionToastWidthsNoTruncation() {
         "space rename toast includes 66 DIP base width for 8pt trailing pad");
   Check(zan::EstimateToastPillWidthDip(zan::kZanBackgroundTabToastMessage) == 262,
         "background-tab toast includes 66 DIP base width for 8pt trailing pad");
+  Check(zan::EstimateToastPillWidthDip(win_clear, zan::kZanToastUndoAction) ==
+                w_win_clear + 26 &&
+            w_win_clear + 26 <= zan::kZanToastMaxWidthDip &&
+            zan::EstimateToastPillWidthDip(win_clear, "switch_tab") ==
+                w_win_clear,
+        "a toast with an Undo button is wider by what the button is wider");
   Check(w_win_clear >= zan::kZanToastMinWidthDip &&
             w_win_clear <= zan::kZanToastMaxWidthDip,
         "Windows clear-today toast fits within pill bounds");

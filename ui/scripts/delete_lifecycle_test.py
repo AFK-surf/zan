@@ -588,6 +588,7 @@ struct SidebarHarness : public ProfileManagerObserver,
     int32_t reply_surface_id = 1;
     uint64_t req_id = 1;
     uint64_t mount_gen = 0;
+    string archive_id = {};
   };
   void RunPendingArchiveRemoval(PendingArchive pending, TabRemovedReason reason) {
     const bool transferred =

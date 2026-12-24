@@ -16,7 +16,9 @@ Extracts REAL production methods from `zan_invar_sidebar.cc` (`PendingArchiveObs
      toast on Profile B (while A -> B -> A switch-back DOES show it on Profile A).
   4. [R1 P2 #2] `OnTabStripModelDestroyed` removes pending archives and batches
      scoped to the destroyed `source_model` without leaking or touching other models.
-  5. Zoom observer rebind/destroy/suppression, drag-narrow collapse, and split-limit
+  5. What Clear Today's Undo button brings back: every tab that went, each out of
+     the archive again, and no button when one of them cannot be told.
+  6. Zoom observer rebind/destroy/suppression, drag-narrow collapse, and split-limit
      toast contracts.
 """
 
@@ -30,6 +32,7 @@ SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 
 HARNESS_CODE = (
     r"""
+#include "chrome/browser/ui/zan/zan_tab_undo_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 
 """ + stubs.STD_INCLUDES + r"""#include <cmath>
@@ -133,7 +136,10 @@ struct Value {
   int GetInt() const { return i; }
 };
 struct DictValue {
-  void Set(const char*, const string&) {}
+  string id, removed;
+  void Set(const char* key, const string& value) {
+    if (string(key) == "id") id = value;
+  }
   void Set(const char*, double) {}
 };
 using ListValue = std::vector<Value>;
@@ -143,7 +149,10 @@ struct Time {
 };
 struct Uuid {
   static Uuid GenerateRandomV4() { return {}; }
-  string AsLowercaseString() const { return "uuid-1"; }
+  string AsLowercaseString() const {
+    static int n = 0;
+    return "uuid-" + std::to_string(++n);
+  }
 };
 string UTF16ToUTF8(const string& s) { return s; }
 template <class T>
@@ -174,6 +183,15 @@ struct ScopedObservation {
   }
   ~ScopedObservation() { Reset(); }
 };
+using OnceClosure = std::function<void()>;
+struct DoNothing {
+  template <class... A>
+  void operator()(A&&...) const {}
+};
+template <class C, class... P, class... Args>
+OnceClosure BindOnce(void (C::*fn)(P...), C* self, Args... args) {
+  return [=] { (self->*fn)(args...); };
+}
 template <class Fn, class... Args>
 auto BindOnce(Fn&& fn, Args&&... args) {
   return [f = std::forward<Fn>(fn),
@@ -215,6 +233,11 @@ enum TabCloseTypes {
   CLOSE_USER_GESTURE = 1,
   CLOSE_CREATE_HISTORICAL_TAB = 2,
 };
+struct SessionID {
+  int n;
+  int id() const { return n; }
+  bool is_valid() const { return n > 0; }
+};
 enum class TabRemovedReason { kDeleted, kInsertedIntoOtherTabStrip };
 
 struct TabStripSelectionChange {};
@@ -223,6 +246,7 @@ struct TabStripModelChange {
   struct RemovedTab {
     W* contents = nullptr;
     TabRemovedReason remove_reason = TabRemovedReason::kDeleted;
+    std::optional<SessionID> session_id = std::nullopt;
   };
   struct Remove {
     std::vector<RemovedTab> contents;
@@ -339,7 +363,8 @@ struct TabStripModel {
     TabStripModelChange change;
     change.remove_data.contents.push_back(
         {target, transferred ? TabRemovedReason::kInsertedIntoOtherTabStrip
-                             : TabRemovedReason::kDeleted});
+                             : TabRemovedReason::kDeleted,
+         SessionID{tid + 1000}});
     TabStripSelectionChange sel;
     auto copy = observers;
     for (auto* obs : copy) {
@@ -386,15 +411,21 @@ namespace zan {
 struct FakeStore {
   int write_count = 0;
   std::vector<string> written_profiles;
+  std::vector<string> upserted, removed;  // Archive records by id.
   static FakeStore* GetInstance() {
     static FakeStore s;
     return &s;
   }
   template <class Cb>
   void WriteProfile(const string& pid,
-                    base::DictValue,
+                    base::DictValue patch,
                     uintptr_t,
                     Cb cb) {
+    if (!patch.removed.empty()) {
+      removed.push_back(patch.removed);
+      return;
+    }
+    upserted.push_back(patch.id);
     ++write_count;
     written_profiles.push_back(pid);
     cb(true, 1, "", base::DictValue{});
@@ -402,8 +433,13 @@ struct FakeStore {
 };
 using ZanSharedStore = FakeStore;
 
-base::DictValue MakeCollectionUpsertPatch(const char*, base::DictValue) {
-  return {};
+base::DictValue MakeCollectionUpsertPatch(const char*, base::DictValue item) {
+  return item;
+}
+base::DictValue MakeCollectionRemovePatch(const char*, const string& id) {
+  base::DictValue patch;
+  patch.removed = id;
+  return patch;
 }
 std::pair<W*, BrowserWindowInterface*> ReopenUrlInProfile(Profile*,
                                                           const string&,
@@ -432,7 +468,16 @@ struct Shell {
   std::vector<string> shown;
   Shell* GetWidget() { return this; }
   bool IsFullscreen() const { return fullscreen; }
-  void ShowToast(const string& m) { shown.push_back(m); }
+  std::function<void()> undo;  // The toast up now's, none for a plain one.
+  void ShowToast(const string& m) {
+    shown.push_back(m);
+    undo = nullptr;
+  }
+  void ShowActionToast(const string& m, const string& kind, int, std::function<void()> action) {
+    Check(kind == "undo", "the toast's action is an undo");
+    shown.push_back(m);
+    undo = std::move(action);
+  }
   bool HandleBrowserShortcut(const string&) { return true; }
   bool IsCollapsed() const { return false; }
 };
@@ -453,6 +498,7 @@ struct ZanInvarSidebar : public TabStripModelObserver {
     uint64_t mount_gen = 0;
     uint64_t req_id = 0;
     uint64_t clear_today_batch_id = 0;
+    string archive_id;
     raw_ptr<TabStripModel> source_model = nullptr;
     std::unique_ptr<PendingArchiveObserver> observer;
   };
@@ -461,6 +507,8 @@ struct ZanInvarSidebar : public TabStripModelObserver {
     int closed = 0;
     raw_ptr<TabStripModel> source_model = nullptr;
     string profile_id;
+    std::vector<zan::ClosedTabRecord> tabs = {};
+    std::vector<string> archive_ids = {};
   };
   struct Placement {
     string space_id;
@@ -468,7 +516,23 @@ struct ZanInvarSidebar : public TabStripModelObserver {
 
   std::map<string, std::map<int, Placement>> tab_placements_by_profile_;
   std::map<int, PendingArchive> pending_archives_;
-  std::map<int, int> pending_close_undo_by_tid_;
+  std::map<int, zan::ClosedTabRecord> pending_close_undo_by_tid_;
+  zan::TabUndoStack tab_undo_stack_;
+  int suppress_close_tab_undo_depth_ = 0;
+  struct CloseBatch {
+    std::vector<zan::ClosedTabRecord> tabs;
+  };
+  std::optional<CloseBatch> active_close_tab_undo_batch_;
+  std::vector<int> reopened;  // By their entry in the restore service.
+  bool can_reopen = true;
+  bool UndoCloseTab(const string&, zan::CloseTabUndoRecord record) {
+    if (!can_reopen) return false;
+    for (const auto& tab : record.tabs) reopened.push_back(tab.restore_entry_id);
+    return true;
+  }
+  void UndoClearToday(const string&, zan::CloseTabUndoRecord, const std::vector<string>&);
+  void RecordRemovedTabsForUndo(const std::vector<TabStripModelChange::RemovedTab>&,
+                                const string&, bool);
   std::map<TabStripModel*, std::unique_ptr<PendingModelObserver>>
       pending_model_observers_;
   std::map<uint64_t, ClearTodayBatch> clear_today_batches_;
@@ -537,11 +601,12 @@ struct ZanInvarSidebar : public TabStripModelObserver {
   void OnActiveTabZoomChanged(W*, double, double, bool);
   void MarkExplicitSidebarToggle(bool);
   void OnSidebarCollapseChanged(bool);
-  void ShowToastIfActive(const string&);
+  void ShowToastIfActive(const string&, base::OnceClosure undo = {});
   void OnTabStripModelChanged(TabStripModel* /*tab_strip_model*/,
                               const TabStripModelChange& change,
                               const TabStripSelectionChange&) override {
     if (change.type() != TabStripModelChange::kRemoved) return;
+    RecordRemovedTabsForUndo(change.GetRemove()->contents, active_profile_id_, false);
     for (const auto& removed : change.GetRemove()->contents) {
       if (!removed.contents) continue;
       const int tid = sessions::SessionTabHelper::IdForTab(removed.contents).id();
@@ -581,6 +646,7 @@ struct ZanInvarSidebar : public TabStripModelObserver {
   }
 
   void remove_on_observed(TabStripModel* model, int tid, bool transferred = false) {
+    pending_close_undo_by_tid_[tid].url = "https://example.org";  // (OnTabWillBeRemoved's)
     model->NotifyRemoved(tid, transferred);
   }
 };
@@ -619,6 +685,16 @@ struct ZanInvarSidebar : public TabStripModelObserver {
         SIDEBAR_SRC,
         "void ZanInvarSidebar::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {",
         "void ZanInvarSidebar::OnProfileManagerDestroying() {",
+    )
+    + take(
+        SIDEBAR_SRC,
+        "void ZanInvarSidebar::RecordRemovedTabsForUndo(",
+        "void ZanInvarSidebar::BeginCloseTabUndoBatch(",
+    )
+    + take(
+        SIDEBAR_SRC,
+        "void ZanInvarSidebar::UndoClearToday(",
+        "bool ZanInvarSidebar::RedoCloseTab(",
     )
     + r"""
 }  // namespace zan
@@ -784,6 +860,45 @@ int main() {
     Check(x.pending_archives_.empty() && x.clear_today_batches_.empty() &&
               x.pending_model_observers_.empty() && x.shell.shown.empty(),
           "P2#2c: real second.NotifyDestroyed leaves zero pending/batches/observers and no toast");
+  }
+
+  // 5b. Clear Today's Undo button.
+  {
+    store->write_count = 0;
+    store->removed.clear();
+    S x;
+    x.invoke("clearToday", {base::Value(3), base::Value(4), base::Value(5)});
+    x.remove_on_observed(&x.first, 3);
+    x.CancelPendingArchive(4);  // (its page asked to stay)
+    x.remove_on_observed(&x.first, 5);
+    Check(x.shell.shown.size() == 1 && x.shell.undo && x.tab_undo_stack_.Empty("ProfileA") &&
+              store->write_count == 2, "two of three closed: archived, said once, with an Undo button");
+    const std::vector<string> archived = store->upserted;
+    x.shell.undo();
+    Check(x.reopened == std::vector<int>({1003, 1005}), "Undo opens the two that went");
+    Check(archived.size() >= 2 &&
+              std::find(store->removed.begin(), store->removed.end(), archived[archived.size() - 1]) !=
+                  store->removed.end() &&
+              std::find(store->removed.begin(), store->removed.end(), archived[archived.size() - 2]) !=
+                  store->removed.end(), "and takes both out of the archive");
+    // Nothing opened: the archive keeps them. Nor in another Profile.
+    x.invoke("clearToday", {base::Value(4)});
+    x.remove_on_observed(&x.first, 4);
+    store->removed.clear();
+    x.reopened.clear();
+    x.can_reopen = false;
+    x.shell.undo();
+    x.can_reopen = true;
+    x.active_profile_id_ = "ProfileB";
+    x.shell.undo();
+    Check(store->removed.empty() && x.reopened.empty(), "not opened: still in the archive");
+  }
+  {
+    S x;
+    x.invoke("clearToday", {base::Value(3), base::Value(4)});
+    x.remove_on_observed(&x.first, 3);
+    x.first.NotifyRemoved(4, false);  // (nothing known of it as it went)
+    Check(x.shell.shown.size() == 1 && !x.shell.undo, "a tab that cannot come back: no Undo button");
   }
 
   // 6. Zoom observer rebind/destroy/suppression + collapse + split limit.
