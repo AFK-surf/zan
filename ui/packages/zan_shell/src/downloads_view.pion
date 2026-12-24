@@ -13,6 +13,7 @@ import "view"
 /// A download's second line: `41% · 64.8 MB / 157.2 MB`, `Paused · …`, `Completed · 157.2 MB`, `Interrupted`;
 /// `compact` (a narrow sidebar) says the unit once when both sizes have it: `41% · 64.8/157.2 MB`.
 pub fn zan_dl_status(it : DownloadItem, compact~ : Bool = false) -> String {
+  if it.note != "" { return it.note }
   let got = ov_format_update_bytes(it.received_bytes)
   let total = ov_format_update_bytes(it.total_bytes)
   let bytes = if got == "" {
@@ -130,9 +131,65 @@ fn zan_dl_icon_btn(parent : view::View, label_by : () -> String, icon_by : () ->
   })
 }
 
+/// How wide a held download's button saying `word` is: the word, and as much room at its sides as over and under it.
+fn zan_dl_word_w(word : String) -> Double {
+  ui::measure_text_width(word, 11.0, weight=600).ceil() + 16.0
+}
+
+/// The width a held download's buttons take from the row's end, 0 for one not held; where the Library is `narrow`, their
+/// glyphs alone (either way their grounds end where the search does).
+fn zan_dl_hold_w(it : DownloadItem, narrow : Bool) -> Double {
+  if !it.held() { 0.0 } else if narrow { 24.0 + 4.0 + 24.0 + 10.0 }
+  else { zan_dl_word_w(if it.hold == "keep" { "Keep" } else { "Review" }) + 4.0 + zan_dl_word_w("Discard") + 10.0 }
+}
+
+/// A held download's buttons, side by side: Keep (or Review, where one press may not settle it) and Discard.
+fn zan_dl_hold_btns(acts : view::View, hold : String, narrow : Bool, name_by : () -> String, keep : () -> Unit, review : () -> Unit, discard : () -> Unit) -> Unit {
+  if hold != "keep" && hold != "review" { return }
+  let (word, glyph, act) = if hold == "keep" { ("Keep", shell_ui::ICON_CHECK, keep) } else { ("Review", shell_ui::ICON_EXTERNAL, review) }
+  let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).padding(view::Live::Is((0.0, 0.0, 10.0, 0.0)))
+  // (Keep is filled in ink, as a settings row's one primary action is; Review, one press short of settling it, is not)
+  zan_dl_hold_btn(acts, word, glyph, narrow, name_by, act, solid=hold == "keep")
+  zan_dl_hold_btn(acts, "Discard", shell_ui::ICON_TRASH, narrow, name_by, discard)
+}
+
+/// A button of a held download's row: its word, 22pt tall, or where `narrow` its glyph on a 24pt disc;
+/// filled in ink where `solid`, else on a wash that stands clear of the lit row's own.
+fn zan_dl_hold_btn(parent : view::View, word : String, glyph : String, narrow : Bool, name_by : () -> String, act : () -> Unit, solid~ : Bool = false) -> Unit {
+  let _ = headless::button(parent, fn() { word + " " + name_by() }, fn(_v) { act() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let h = if narrow { 24.0 } else { 22.0 }
+    let ink = fn() {
+      let dark = lg::is_dark_in(b)
+      if solid { if dark { 0x1C1C1EFFL } else { 0xFFFFFFFFL } } else { shell_ui::shell_frame_ink(dark) }
+    }
+    let _ = b
+    .width(view::Live::Is(Some(if narrow { h } else { zan_dl_word_w(word) })))
+    .height(view::Live::Is(Some(h)))
+    .radius(view::Live::Is(h / 2.0))
+    .rigid()
+    .center()
+    .ground(view::Live::By(fn() {
+      if solid {
+        if lg::is_dark_in(b) { shell_ui::shell_mix(0xF5F5F7FFL, 0x000000FFL, 0.12 * hover_t()) } else { shell_ui::shell_mix(0x1C1C1EFFL, 0xFFFFFFFFL, 0.18 * hover_t()) }
+      } else {
+        lg::alpha(lg::surface_in(b).ink, 0.15 + 0.09 * hover_t())
+      }
+    }))
+    .focus_ring(view::Live::By(fn() { Some((2.0, if solid { 1.0 } else { 0.0 }, lg::surface_in(b).accent)) }))
+    .ring_inset(!solid)
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    if narrow {
+      let _ = shell_ui::shell_icon_by(b, fn() { glyph }, size=shell_ui::IC_COMPACT, color_by=ink)
+    } else {
+      let _ = <ui::Text in={b} size={11.0} weight={600} lines={1} color_by=>{ink()} text_by=>{word} />
+    }
+  })
+}
+
 /// The width the buttons over a row's top right take (with a 4pt gap before them), by its state.
 fn zan_dl_acts_w(it : DownloadItem) -> Double {
-  if it.state == "in_progress" { 4.0 + 24.0 + 2.0 + 24.0 + 4.0 } else if it.state == "complete" { 4.0 + 24.0 + 4.0 } else { 0.0 }
+  if it.running() { 4.0 + 24.0 + 2.0 + 24.0 + 4.0 } else if it.state == "complete" { 4.0 + 24.0 + 4.0 } else { 0.0 }
 }
 
 // ---- The Library button's hover preview of the downloads ----
@@ -173,8 +230,9 @@ pub fn zan_dl_ago(ms_ago : Double) -> String {
 }
 
 /// A preview row's second line: how far a running one has got, when a finished one came (`now`: the time of day in ms
-/// since 1970; with no time from the host, its size), or that it stopped.
+/// since 1970; with no time from the host, its size), why it is held or was blocked, or that it stopped.
 pub fn zan_dl_peek_line(it : DownloadItem, now : Double) -> String {
+  if it.note != "" { return it.note }
   if it.state == "in_progress" { return zan_dl_status(it, compact=true) }
   if it.state == "cancelled" { return "Cancelled" }
   if it.state != "complete" { return "Interrupted" }
@@ -258,8 +316,8 @@ fn zan_dl_tile(parent : view::View, item : () -> DownloadItem, size~ : Double = 
 }
 
 /// One row of the preview: its tile, its name over its second line (a running one's progress line under them), lit as
-/// the pointer is on it. A press opens a finished file (shows one that cannot be opened in its folder), or All Downloads
-/// for any other; a secondary press, its menu (`menu`), the row lit while that is open (from the keys, the preview
+/// the pointer is on it. A press opens a finished file (shows one that cannot be opened in its folder), the Library for
+/// one held, or All Downloads for any other; a secondary press, its menu (`menu`), the row lit while that is open (from the keys, the preview
 /// `hold`s for them to come back to). `nth()`: how far up from the button it is (the newest 0), which sets when it comes up.
 fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal[DownloadItem], nth : () -> Int, rows_a : () -> Double, menu : DownloadMenu, hold : () -> Unit, close : () -> Unit) -> Unit {
   let _ = parent.box(fn(slot : view::View) -> Unit {
@@ -280,6 +338,10 @@ fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal
       close()
       if it.state == "complete" {
         (store.invoke)(if it.can_open { "openDownloadItem" } else { "showDownloadInFolder" }, "{\"id\":\{it.id}}")
+      } else if it.held() {
+        // (its Keep and Discard are there)
+        zan_library_show(store, "downloads")
+        zan_library_open(store)
       } else {
         (store.invoke)("executeCommand", json_obj_str("command", "openDownloads"))
       }
@@ -309,7 +371,7 @@ fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal
           let _ = st.clips(view::Live::Is(true)).rigid()
           let _ = <ui::Text in={st} size={12.0} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(st))} text_by=>{line()} />.allow_ellipsis(view::Live::Is(true))
         })
-        col.show(fn() { item.get().state == "in_progress" }, at_once=true, fn(bar : view::View) -> Unit {
+        col.show(fn() { item.get().running() }, at_once=true, fn(bar : view::View) -> Unit {
           let _ = bar.margin(view::Live::Is((0.0, 2.0, 0.0, 0.0))).rigid()
           zan_dl_line(bar, fn() { item.get().percent }, fn() {
             let s = lg::surface_in(bar)

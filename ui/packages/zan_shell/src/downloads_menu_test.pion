@@ -7,12 +7,17 @@ import "signals"
 import "ui"
 import "view"
 
-let DM_NAMES : Array[String] = ["Open", "Reveal in Finder", "Show in File Explorer", "Pause Download", "Resume Download", "Cancel Download", "Show All Downloads"]
+let DM_NAMES : Array[String] = ["Open", "Reveal in Finder", "Show in File Explorer", "Pause Download", "Resume Download", "Cancel Download", "Keep Download", "Discard Download", "Show All Downloads"]
 
 fn dm_list(items : Array[String]) -> String { "{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[" + items.join(",") + "]}" }
 
 fn dm_item(state : String, can_open~ : Bool = false, paused~ : Bool = false) -> String {
   fd_item(3000000007L, "report.pdf", state, 68000000L, 164887776L, 41, can_open~, paused~)
+}
+
+fn dm_held(state : String, hold : String, note : String) -> String {
+  let it = dm_item(state)
+  it.replace("\"isPaused\"", "\"hold\":\"" + hold + "\",\"note\":\"" + note + "\",\"isPaused\"")
 }
 
 fn dm_store(id : Int, calls : Array[String], downloads : String, dark~ : Bool = false) -> SidebarStore {
@@ -93,6 +98,9 @@ test "downloads menu: each state offers what the host does with it, named as the
           ("paused", dm_item("in_progress", paused=true), "Resume Download | Cancel Download | " + show),
           ("interrupted", dm_item("interrupted"), "Resume Download | " + show),
           ("cancelled", dm_item("cancelled"), show),
+          ("held", dm_held("in_progress", "keep", "Unverified download blocked"), "Keep Download | Discard Download | " + show),
+          ("held for a closer look", dm_held("in_progress", "review", "Dangerous download blocked"), "Discard Download | " + show),
+          ("blocked", dm_held("interrupted", "blocked", "Blocked by your organization"), show),
         ] {
           let (state, item, want) = c
           let label = "platform \{platform} dark=\{dark} \{state}"
@@ -109,7 +117,7 @@ test "downloads menu: each state offers what the host does with it, named as the
             debug_assert(mx == x.min(260.0 - mw - 8.0) && my == y.min(720.0 - mh - 8.0), label + ": at the pointer")
             let mut rules = 0
             for d in t.drawn() { if d.h == 1.0 && d.y > my && d.y < my + mh && d.w > mw / 2.0 { rules += 1 } }
-            debug_assert(rules == (if state == "cancelled" { 0 } else { 1 }), label + ": one divider before Show All Downloads, never the first thing: \{rules}")
+            debug_assert(rules == (if state == "cancelled" || state == "blocked" { 0 } else { 1 }), label + ": one divider before Show All Downloads, never the first thing: \{rules}")
             if name == show { dm_audit(t, label) }
             calls.clear()
             t.click(view::Role::Button, label=name.to_string())
@@ -118,6 +126,8 @@ test "downloads menu: each state offers what the host does with it, named as the
               "Open" => "openDownloadItem:" + id
               "Pause Download" => "pauseDownload:" + id
               "Resume Download" => "resumeDownload:" + id
+              "Keep Download" => "keepDownload:" + id
+              "Discard Download" => "discardDownload:" + id
               "Cancel Download" => "cancelDownload:" + id
               "Show All Downloads" => "executeCommand:{\"command\":\"openDownloads\"}"
               _ => "showDownloadInFolder:" + id

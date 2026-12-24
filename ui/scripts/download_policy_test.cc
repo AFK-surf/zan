@@ -229,6 +229,41 @@ void TestThrottlingVsImmediateTransitions() {
         "completed item never repeats completion toast");
 }
 
+void TestHeldAndBlocked() {
+  using S = zan::ZanDownloadState;
+  zan::ZanDownloadTracker tracker;
+  const auto item = [](uint32_t id, S state, const char* hold, const char* note) {
+    auto v = MakeItem(id, "one.pkg", state, 100, 1000, 1000);
+    v.hold = hold;
+    v.note = note;
+    return v;
+  };
+  auto start = tracker.OnCreated(item(20, S::kInProgress, "", ""), false, 1000);
+  Check(start.started && start.toast_message == "Downloading one.pkg", "an ordinary start");
+  auto held = tracker.OnUpdated(item(20, S::kInProgress, "keep", "Unverified download blocked"), false, 1010);
+  Check(held.push_snapshot_now && held.started && held.toast_message == "one.pkg: Unverified download blocked",
+        "held: told why at once, the Library shown");
+  auto again = tracker.OnUpdated(item(20, S::kInProgress, "keep", "Unverified download blocked"), false, 1020);
+  Check(!again.started && again.toast_message.empty(), "once");
+  tracker.OnCreated(item(19, S::kComplete, "", ""), false, 1025);
+  const auto waiting = tracker.Snapshot();
+  Check(waiting.active_count == 0 && waiting.aggregate_percent == -1 && waiting.items[0].id == 20, "it waits: listed first, not counted as running");
+  auto kept = tracker.OnUpdated(item(20, S::kInProgress, "", ""), false, 1030);
+  Check(kept.push_snapshot_now && !kept.started && kept.toast_message.empty(), "kept: its row changes, no second start");
+  auto done = tracker.OnUpdated(item(20, S::kComplete, "", ""), false, 1040);
+  Check(done.toast_message == "Downloaded one.pkg", "and its end is said");
+
+  auto first = tracker.OnCreated(item(21, S::kInProgress, "review", "Dangerous download blocked"), false, 2000);
+  Check(first.started && first.toast_message == "one.pkg: Dangerous download blocked", "held from the start: that alone");
+  tracker.OnCreated(item(22, S::kInProgress, "", ""), false, 3000);
+  auto blocked = tracker.OnUpdated(item(22, S::kInterrupted, "blocked", "Blocked by your organization"), false, 3010);
+  Check(blocked.started && blocked.toast_message == "one.pkg: Blocked by your organization", "blocked by a policy: told why");
+  auto old = tracker.OnCreated(item(23, S::kInterrupted, "blocked", "Blocked by your organization"), false, 4000);
+  Check(!old.started && old.toast_message.empty(), "one from before says nothing");
+  Check(zan::FormatDownloadHoldToast("a.pkg", "") == "a.pkg" && zan::FormatDownloadHoldToast("", "Blocked") == "Blocked",
+        "with only one of the two, that one");
+}
+
 void TestToastsHistoryCancelAndSanitization() {
   zan::ZanDownloadTracker tracker;
 
@@ -537,6 +572,7 @@ void TestConcurrentInProgressOrderStability() {
 int main() {
   TestAggregateProgress();
   TestThrottlingVsImmediateTransitions();
+  TestHeldAndBlocked();
   TestToastsHistoryCancelAndSanitization();
   TestCapOrderingAndLifecycle();
   TestAsyncHistoryCoalescingAndBoundedMemory();

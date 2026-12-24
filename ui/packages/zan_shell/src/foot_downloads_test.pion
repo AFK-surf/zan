@@ -65,7 +65,7 @@ fn fd_audit(t : ui::Tester, label : String) -> Unit {
 }
 
 test "downloads: the state line says each download's state and bytes" {
-  let it = DownloadItem::{ id: 42L, filename: "a", state: "in_progress", received_bytes: 68000000L, total_bytes: 164887776L, percent: 41, can_open: false, is_paused: false, updated_ms: 0L }
+  let it = DownloadItem::{ id: 42L, filename: "a", state: "in_progress", received_bytes: 68000000L, total_bytes: 164887776L, percent: 41, can_open: false, is_paused: false, updated_ms: 0L, hold: "", note: "" }
   debug_assert(zan_dl_status(it) == "41% · 64.8 MB / 157.2 MB", zan_dl_status(it))
   debug_assert(zan_dl_status(DownloadItem::{ ..it, is_paused: true }) == "Paused · 64.8 MB / 157.2 MB", "paused")
   debug_assert(zan_dl_status(it, compact=true) == "41% · 64.8/157.2 MB", "compact")

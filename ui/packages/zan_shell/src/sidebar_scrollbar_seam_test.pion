@@ -275,8 +275,8 @@ test "Sidebar scrollbar seam: Library, Downloads peek, and Space editor beside a
     assert_overlay_matches_seamless("Downloads peek", fn(store, t) {
       store.downloads.set(DownloadsState::{
         items: [
-          DownloadItem::{ id: 1L, filename: "archive.zip", state: "complete", percent: 100, received_bytes: 1024L, total_bytes: 1024L, can_open: true, is_paused: false, updated_ms: 1000L },
-          DownloadItem::{ id: 2L, filename: "notes.pdf", state: "complete", percent: 100, received_bytes: 2048L, total_bytes: 2048L, can_open: true, is_paused: false, updated_ms: 2000L },
+          DownloadItem::{ id: 1L, filename: "archive.zip", state: "complete", percent: 100, received_bytes: 1024L, total_bytes: 1024L, can_open: true, is_paused: false, updated_ms: 1000L, hold: "", note: "" },
+          DownloadItem::{ id: 2L, filename: "notes.pdf", state: "complete", percent: 100, received_bytes: 2048L, total_bytes: 2048L, can_open: true, is_paused: false, updated_ms: 2000L, hold: "", note: "" },
         ],
         active_count: 0,
         aggregate_percent: 0,

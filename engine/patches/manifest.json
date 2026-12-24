@@ -94,7 +94,6 @@
     "chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm",
     "chrome/browser/ui/toasts/toast_controller.cc",
     "chrome/browser/download/bubble/download_bubble_ui_controller.cc",
-    "chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc",
     "chrome/install_static/chromium_install_modes.h",
     "chrome/browser/ui/views/frame/browser_window_property_manager_win.cc",
     "chrome/browser/win/BUILD.gn",
@@ -365,20 +364,19 @@
       ]
     },
     {
-      "id": "download-bubble-only-for-decisions",
-      "sideEffect": "In a window whose downloads Zan announces itself (in use, its sidebar up in place of the toolbar, a UI library that draws the flight, and on Windows --zan-win-download-flight), Chromium's download bubble neither plays its started animation nor opens by itself, except for a download held for the user's Keep or Discard or for one a policy or a scan blocked, until the bubble has shown its whole row.",
+      "id": "download-bubble-never-by-itself",
+      "sideEffect": "In a window whose sidebar lists the downloads in place of the toolbar (with a UI library that draws the flight, and on Windows --zan-win-download-flight), Chromium's download bubble neither plays its started animation nor opens by itself, in use or behind another app. A download held for the user's Keep or Discard, or blocked by a policy or a scan, says so on its row in the Library.",
       "guardSymbol": "AnnouncesDownloads",
       "writes": {
         "engine/patches/0015-download-bubble.patch": [
-          "chrome/browser/download/bubble/download_bubble_ui_controller.cc",
-          "chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc"
+          "chrome/browser/download/bubble/download_bubble_ui_controller.cc"
         ]
       },
       "positiveTestIds": [
-        "engine/scripts/patch-contracts.test.mjs#Chromium's download bubble opens under Zan only for a download that awaits a decision"
+        "engine/scripts/patch-contracts.test.mjs#Chromium's download bubble never opens by itself where Zan lists the downloads"
       ],
       "negativeTestIds": [
-        "engine/scripts/patch-contracts.test.mjs#a download bubble that opens by itself, or never for a warning, fails the contract"
+        "engine/scripts/patch-contracts.test.mjs#a download bubble that opens by itself fails the contract"
       ]
     },
     {

@@ -358,7 +358,8 @@ pub fn SidebarTips::anchor_count(self : SidebarTips) -> Int {
 }
 
 ///| Registers `node` as a tooltip trigger with per-trigger cold `delay_ms` and placement.
-///| Cleans up its anchor entry deterministically when `node` unmounts (`node.owns`).
+///| Cleans up its anchor entry deterministically when `node` unmounts (`node.owns`). `of`: what the tip is of, where
+///| `node` only stands for it as long as it has a tip to show (a row whose words are cut): pointed at and hung from there.
 pub fn SidebarTips::add(
   self : SidebarTips,
   node : view::View,
@@ -368,18 +369,20 @@ pub fn SidebarTips::add(
   along~ : view::Along = view::Along::Start,
   offset~ : Double = SP_4,
   disabled~ : () -> Bool = fn() { false },
+  of? : view::View,
 ) -> Unit {
+  let on = of.unwrap_or(node)
   let id = self.next_id.v
   self.next_id.v = id + 1
   let entries = self.entries
   let shown = self.shown
   let blocked = self.blocked
   let group = self.group
-  entries.set(id, SidebarTipEntry::{ node, spec, side, along, offset })
+  entries.set(id, SidebarTipEntry::{ node: on, spec, side, along, offset })
   let eff_disabled = fn() -> Bool { blocked.get() || disabled() || spec().title == "" }
   // Gate hover on `!blocked.get()` so unblocking on a real pointer move (even within the same
   // hovered target after menu/drag close) transitions `false -> true` and re-arms the delay timer.
-  let hovered_sig = fn() -> Bool { node.pointed() && !blocked.get() }
+  let hovered_sig = fn() -> Bool { on.pointed() && !blocked.get() }
   group.trigger(node, id, disabled=eff_disabled, open_delay_ms=delay_ms, hovered=hovered_sig)
   let _ = node.owns(fn() {
     entries.remove(id)
