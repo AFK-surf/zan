@@ -20,18 +20,17 @@ inline constexpr double kMaxStepMs = 34;
 // the window's own frame).
 inline constexpr double kPagesOpacity = 0.45;
 inline constexpr double kPagesScale = 0.98;
-inline constexpr int kRailButtonSize = 34;
+// The bar on top of the card, and its buttons (shell_ui's PEEK_HEADER_*).
+inline constexpr int kHeaderHeight = 41;
+inline constexpr int kRailButtonSize = 28;
 inline constexpr int kRailIconSize = 16;
-inline constexpr int kRailCardGap = 14;
-inline constexpr int kRailTopOffset = 8;
-inline constexpr int kRailGap = 10;
-inline constexpr int kRailMinGap = 6;
-// Popup surface shadow room on all 4 sides: 2.5 * sigma(4.0) + dy(1.5) + 0.5 =
-// 12.0 <= 12.0, and kRailCardGap (14) > kRailRoom (12) keeps the popup clear
-// of the card's right edge by 2 DIP.
-inline constexpr int kRailRoom = 12;
-inline constexpr int kRailMinRightRoom =
-    kRailCardGap + kRailButtonSize + kRailRoom;
+inline constexpr int kHeaderEdge = 10;
+inline constexpr int kHeaderNavStep = 32;
+inline constexpr int kHeaderActionStep = 34;
+// The address: its hover wash, and its words inside it.
+inline constexpr int kAddressX = 106;
+inline constexpr int kAddressPad = 8;
+inline constexpr int kAddressGap = 6;
 inline constexpr int kCardEdgeMargin = 12;
 // Open as Tab: the page, now the tab, pulses 1 -> 1.005 -> 1 (ease-in-out).
 inline constexpr double kExpandPulseMs = 250;
@@ -83,25 +82,16 @@ inline double SampleKeyframes(const std::vector<double>& v, double f) {
                         Number);
 }
 
-// Arc-style headerless card: strictly monotonic width across all panel widths;
-// centered on >= 600 DIP panels, while preserving kRailMinRightRoom (60 DIP,
-// including 12pt right shadow room) and at least 12 DIP on the left on narrow
-// panels so the floating right rail never overlaps or clips its shadow.
+// The card, centered: four fifths of the panel, and no narrower than 360 DIP
+// where the side margins leave it that.
 inline Rect FinalCard(double panel_w, double panel_h) {
   const double pw = std::max(0.0, panel_w);
   const double ph = std::max(0.0, panel_h);
   const double h = std::clamp(ph - 24.0, std::min(ph, 42.0), ph);
-  const double y = std::round((ph - h) / 2.0);
-  if (pw < kCardEdgeMargin + kRailMinRightRoom) {
-    return {std::round(pw / 2.0), y, 0.0, h};
-  }
-  const double w = std::clamp(
-      std::round(pw * 0.80), 0.0,
-      std::min(pw - kCardEdgeMargin - kRailMinRightRoom, 1200.0));
-  const double x = std::clamp(std::round((pw - w) / 2.0),
-                              static_cast<double>(kCardEdgeMargin),
-                              pw - kRailMinRightRoom - w);
-  return {x, y, w, h};
+  const double room = (std::max)(0.0, pw - 2 * kCardEdgeMargin);
+  const double w =
+      (std::min)({(std::max)(std::round(pw * 0.80), 360.0), room, 1200.0});
+  return {std::round((pw - w) / 2.0), std::round((ph - h) / 2.0), w, h};
 }
 
 // Keep even an edge click at the exact center of the first frame. The
@@ -190,83 +180,49 @@ inline IntRect Snap(const Rect& r) {
           static_cast<int>(std::lround(r.y + r.h)) - t};
 }
 
-// Floating right action rail in RootView coordinates (physical DIP).
-enum Button : size_t { kClose, kExpand, kSplit, kCount };
-struct RailLayout {
-  IntRect card;
-  IntRect rail_surface;
+// The bar's buttons, in its own coordinates (physical DIP): Back, Forward and
+// Reload, the address, then Open as Tab, Split View and Close.
+enum Button : size_t {
+  kClose, kExpand, kSplit, kBack, kForward, kReload, kAddress, kCount
+};
+struct HeaderLayout {
+  IntRect card;  // in the panel
   std::array<IntRect, kCount> buttons{};
-  int inset_left = 0;
-  int inset_top = 0;
-  int gap = 0;
-  int shown = 0;
   bool show_split = false;
-  bool full = false;
+  bool full = false;  // every button has its room: as shell_ui lays them out
 };
 
-inline RailLayout LayOutRail(double panel_w, double panel_h,
-                             bool split_enabled) {
-  RailLayout l;
+inline HeaderLayout LayOutHeader(double panel_w, double panel_h,
+                                 bool split_enabled) {
+  HeaderLayout l;
   l.card = Snap(FinalCard(panel_w, panel_h));
-  const int pw = static_cast<int>(std::floor(std::max(0.0, panel_w)));
-  const int ph = static_cast<int>(std::floor(std::max(0.0, panel_h)));
-  const int rail_x = l.card.x + l.card.w + kRailCardGap;
-  if (pw < 104 || l.card.w <= 0 || rail_x + kRailButtonSize + kRailRoom > pw) {
+  constexpr int kY = (kHeaderHeight - 1 - kRailButtonSize) / 2;
+  constexpr int kWordsX = kAddressX + kAddressPad;
+  int left = l.card.w - kHeaderEdge - kRailButtonSize;
+  if (left < kHeaderEdge || l.card.h < kHeaderHeight) {
     return l;
   }
-
-  const int max_buttons = split_enabled ? 3 : 2;
-  const int ideal_y = std::max(kRailRoom, l.card.y + kRailTopOffset);
-  int shown = 0;
-  int gap = kRailGap;
-  int rail_y = 0;
-  for (int n = max_buttons; n >= 1; --n) {
-    const int min_h =
-        n * kRailButtonSize + (n - 1) * kRailMinGap + 2 * kRailRoom;
-    if (ph < min_h) {
-      continue;
+  const auto put = [&](Button button, int x) {
+    l.buttons[button] = {x, kY, kRailButtonSize, kRailButtonSize};
+  };
+  put(kClose, left);
+  l.show_split = split_enabled && left >= kWordsX + 2 * kHeaderActionStep;
+  if (l.show_split) {
+    put(kSplit, left -= kHeaderActionStep);
+  }
+  if (left >= kHeaderEdge + kHeaderActionStep) {
+    put(kExpand, left -= kHeaderActionStep);
+  }
+  for (int i = 0; i < 3; ++i) {
+    const int x = kHeaderEdge + kHeaderNavStep * i;
+    if (x + kHeaderActionStep <= left) {
+      put(static_cast<Button>(kBack + i), x);
     }
-    shown = n;
-    if (n == 1) {
-      gap = kRailGap;
-      const int max_y = ph - kRailRoom - kRailButtonSize;
-      rail_y = ideal_y <= max_y
-                   ? ideal_y
-                   : std::max(kRailRoom, (ph - kRailButtonSize) / 2);
-    } else if (ideal_y + n * kRailButtonSize + (n - 1) * kRailGap + kRailRoom <=
-               ph) {
-      gap = kRailGap;
-      rail_y = ideal_y;
-    } else {
-      gap = std::clamp(
-          (ph - 2 * kRailRoom - n * kRailButtonSize) / (n - 1),
-          kRailMinGap, kRailGap);
-      const int stack_h = n * kRailButtonSize + (n - 1) * gap;
-      const int max_y = ph - kRailRoom - stack_h;
-      rail_y = std::clamp((ph - stack_h) / 2, kRailRoom, max_y);
-    }
-    break;
   }
-  if (shown == 0) {
-    return l;
+  if (const int w = left - kAddressGap - kAddressX; w >= 2 * kAddressPad) {
+    l.buttons[kAddress] = {kAddressX, kY, w, kRailButtonSize};
   }
-
-  l.shown = shown;
-  l.gap = gap;
-  l.show_split = split_enabled && shown == 3;
-  l.full = shown == max_buttons && (max_buttons <= 1 || gap == kRailGap);
-  for (int i = 0; i < shown; ++i) {
-    l.buttons[static_cast<size_t>(i)] = {
-        rail_x, rail_y + i * (kRailButtonSize + gap), kRailButtonSize,
-        kRailButtonSize};
-  }
-
-  const int stack_h = shown * kRailButtonSize + (shown - 1) * gap;
-  l.rail_surface = {rail_x - kRailRoom, rail_y - kRailRoom,
-                    kRailButtonSize + 2 * kRailRoom,
-                    stack_h + 2 * kRailRoom};
-  l.inset_left = kRailRoom;
-  l.inset_top = kRailRoom;
+  l.full = left >= kWordsX;
   return l;
 }
 

@@ -70,6 +70,8 @@ pub fn peek_rail_from_root(root : json::JsonValue) -> shell_ui::PeekRailState {
         back: jv_int(m, "back", 0),
         forward: jv_int(m, "forward", 0),
         reload: jv_int(m, "reload", 0),
+        address: jv_int(m, "address", 0),
+        bare: jv_bool(m, "bare", false),
         url: jv_str(m, "url", empty.url),
         host: jv_str(m, "host", empty.host),
         path: jv_str(m, "path", empty.path),

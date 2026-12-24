@@ -74,6 +74,10 @@ extern "C" {
 // The library builds `kind = "download_flight"` surfaces (the badge a started
 // download throws from its click into the Library button).
 #define ZAN_INVAR_CAP_DOWNLOAD_FLIGHT (1u << 21)
+// The peek_rail header draws its glyphs and words alone when told `bare`, over
+// a bar of the host's own, and an `address` state under them. A library
+// without it paints the whole bar opaque, over the host's address field.
+#define ZAN_INVAR_CAP_PEEK_BAR (1u << 22)
 
 typedef struct ZanInvarRect {
   float x;

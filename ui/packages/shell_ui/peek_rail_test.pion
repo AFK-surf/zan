@@ -526,6 +526,42 @@ test "Peek header mode: light and dark contrast_faults == 0, assert_shadow_clip,
   })
 }
 
+test "Peek header mode: a bare bar draws no ground nor divider; the address washes under the pointer, its words staying put" {
+  test_state::isolated(fn() {
+    let base = { ..peek_header_state(host="example.com", path=" / A page"), bare: true }
+    let state = signals::signal(base)
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=1014.0, h=41.0, theme=lg::ui_theme, corners_held=false)
+    t.draw()
+    t.frames(10, ms=16.0)
+    for r in t.drawn_rects() {
+      if approx(r.2, 1014.0) && r.4 != 0L { panic("the host draws the bar's ground and divider") }
+    }
+    let at_rest = t.rect_of("example.com")
+    if peek_header_buttons(t).length() != 0 || at_rest is None {
+      panic("no wash at rest, the address shown")
+    }
+    state.set({ ..base, address: PEEK_HOVER })
+    t.frames(30, ms=16.0)
+    // The host's button: x=106, 6pt short of Open as Tab (1014 - 10 - 28 - 68 = 908).
+    let wash = peek_header_buttons(t)
+    if wash.length() != 1 || !approx(wash[0].0, 106.0) || !approx(wash[0].1, 6.0) || !approx(wash[0].2, 796.0) ||
+      wash[0].4 != PEEK_HEADER_LIGHT_HOVER {
+      panic("the address's wash is the host's button over it")
+    }
+    match (at_rest, t.rect_of("example.com")) {
+      (Some(a), Some(b)) => if a != b || !approx(a.0, 114.0) { panic("words stay at x=114") }
+      _ => panic("address shown")
+    }
+    // Edited in the host's field: nothing here over it.
+    state.set({ ..base, host: "", path: "" })
+    t.frames(30, ms=16.0)
+    if peek_header_buttons(t).length() != 0 || t.find("example.com") is Some(_) {
+      panic("nothing over the address being edited")
+    }
+    t.dispose()
+  })
+}
+
 test "Peek header mode: two-tone URL fallback, narrow 480pt truncation with zero collision, leftward Confirm pill" {
   test_state::isolated(fn() {
     // Two-tone runs vs fallback when host is empty.

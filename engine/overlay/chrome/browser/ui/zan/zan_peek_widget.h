@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "base/callback_list.h"
@@ -53,8 +54,8 @@ class ZanStandaloneWebContentsHost;
 // The card is a frameless translucent `views::Widget` parented to the browser
 // window that covers the content area (click beside the card to dismiss), the
 // pages behind it see-through and a little smaller meanwhile (ZanPeekBackdrop):
-// a headerless 12 DIP rounded card containing a real views::WebView, with
-// floating circular action buttons outside its top-right edge.
+// a 12 DIP rounded card with a header (Back, Forward, Reload, the address, Open
+// as Tab, Split View, Close) over a real views::WebView.
 // The WebContents is
 // created in the browser window's Profile, so it shares cookies, storage,
 // logins and profile-wide extension content scripts with normal tabs. It is
@@ -271,8 +272,11 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   bool HasActiveStandaloneModalDialog() const;
   void OnStandaloneModalBlockedChanged(bool blocked);
   void CloseIfFocusMovedToBrowser(uint64_t generation);
-  // Esc: closes Peek immediately.
+  // Esc: leaves the address being edited, else closes Peek immediately.
   void OnEscape();
+  // Goes where the address typed leads (a search among them); false when
+  // nowhere Peek may.
+  bool NavigateTyped(const std::u16string& text);
   // Another document in the page's main frame: cancels in-flight button gestures.
   void OnPrimaryPageChanged();
   // A JavaScript dialog of the Peek page closed: give Peek its focus back, as

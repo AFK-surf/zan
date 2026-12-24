@@ -322,6 +322,10 @@ struct ZanPeekRootView {
   int root_focus_requests = 0;
   std::optional<gfx::Point> arc_anchor;
   void RequestFocus() { ++root_focus_requests; }
+  bool editing = false;  // its address
+  bool composing = false;
+  bool ComposingAddress() const { return editing && composing; }
+  bool StopEditing(bool) { return std::exchange(editing, false); }
   void StartArc(std::optional<gfx::Point> anchor) { ++arc_starts; arc_anchor = anchor; }
   void HideRail() { ++rail_hides; g_log.push_back("hide_rail " + name); }
   int pages_released = 0;
@@ -624,6 +628,12 @@ int main() {
     content::WebContents* esc_page = Open(esc_peek, esc_root, "EscEditable", /*moves=*/true);
     esc_peek.OnLanded(esc_peek.landing_generation_);
     esc_page->editable_focused = true;
+    esc_root.editing = esc_root.composing = true;
+    const ui::Accelerator esc(ui::VKEY_ESCAPE, ui::EF_NONE);
+    Check(!esc_peek.AcceleratorPressed(esc) && esc_root.editing, "Esc is the input method's while it composes");
+    esc_root.composing = false;
+    Check(esc_peek.AcceleratorPressed(esc), "Esc taken");
+    Check(esc_peek.IsOpen() && !esc_root.editing, "Esc leaves the address being edited first, Peek still open");
     esc_peek.OnEscape();
     Check(!esc_peek.IsOpen() && esc_peek.closing_ && esc_root.gestures_cancelled == 1,
           "Esc closes Peek immediately without listener even when an editable input has focus (no second confirmation)");
@@ -1832,7 +1842,7 @@ def main() -> int:
         "dismissal must not activate a tab or add it to recently closed"
     root = SRC[SRC.index("class ZanPeekRootView :"):]
     life = (
-        LIFE.replace("@CURRENT_LAYOUT@", take("  pm::RailLayout CurrentLayout() const {", "\n  }"))
+        LIFE.replace("@CURRENT_LAYOUT@", take("  pm::HeaderLayout CurrentLayout() const {", "\n  }"))
         .replace("@FINAL_CARD@", extract_braced(root, "pm::Rect Final() const"))
         .replace("@AWAITING_FRAME@", extract_braced(root, "pm::Frame AwaitingFrame() const"))
         + take("struct ZanPeekWidget::Opening {", "\n};\n")

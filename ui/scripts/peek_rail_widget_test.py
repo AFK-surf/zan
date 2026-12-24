@@ -435,19 +435,20 @@ int main() {
   {
     static_assert(ZAN_INVAR_CAP_PEEK_HEADER == (1u << 11));
     static_assert(ZAN_INVAR_CAP_PEEK_ARC_RAIL == (1u << 15));
+    static_assert(ZAN_INVAR_CAP_PEEK_BAR == (1u << 22));
     auto* loader = zan::ZanInvarLoader::Get();
     Peek p;
-    for (auto cap : {ZAN_INVAR_CAP_PEEK_HEADER,
+    for (auto cap : {ZAN_INVAR_CAP_PEEK_BAR,
                      ZAN_INVAR_CAP_PEEK_RAIL,
-                     ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_HEADER,
-                     ZAN_INVAR_CAP_PEEK_ARC_RAIL}) {
+                     ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_ARC_RAIL |
+                         ZAN_INVAR_CAP_PEEK_HEADER}) {
       loader->caps = cap;
       Check(!p.rail->Attach() && !views::g_last_popup,
-            "both PEEK_RAIL and PEEK_ARC_RAIL required (rejects mismatched v0.5.3 dylib)");
+            "both PEEK_RAIL and PEEK_BAR required (an older library paints over the address field)");
     }
-    loader->caps = ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_ARC_RAIL;
+    loader->caps = ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_BAR;
     Check(ZanPeekRailWidget::IsAvailable(),
-          "PEEK_RAIL + PEEK_ARC_RAIL enables Invar Arc rail without requiring PEEK_HEADER");
+          "PEEK_RAIL + PEEK_BAR: Invar draws the header");
   }
   {  // 1. its first frame: asked once its buttons are pushed, told once, checked on a posted task
     zan::g_log.clear();

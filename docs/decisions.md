@@ -17,7 +17,7 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | ADR-011 | Arch | Fixed `Application\chrome.exe` path for Windows machine installs | Accepted | 2026-12-21 | `updater/pion/src/setup_engine.pion`, `updater/pion/src/machine_layout.pion` |
 | ADR-012 | Arch | Windows split remote UI host + D3D11 GPU replay (`zan_remote.dll` + `zan_invar_gpu.dll`) | Proposed | 2026-12-21 | #1030, #1035, #1036, #1051, #1056, #1059, #1060, #1097, #1111, #1130 |
 | ADR-013 | Arch | macOS GPU replay reports back to the UI host, and grants 3D pipelines | Proposed | 2026-12-20 | `engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h`, `engine/patches/0012-mac-gpu.patch` |
-| PDR-001 | Product | Headerless Arc-style Peek card + floating right 3-disc rail | Accepted | 2026-12-16 | #620 |
+| PDR-001 | Product | Headerless Arc-style Peek card + floating right 3-disc rail | Superseded by PDR-011 | 2026-12-16 | #620 |
 | PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Superseded in part by PDR-008 | 2026-12-16 | #580, #576 |
 | PDR-003 | Product | Native Arc-style top address toolbar + Little Zan link window | Accepted | 2026-12-17 | #601, #645 |
 | PDR-004 | Product | Reference-first UX parity + permanent exclusions | Superseded in part by PDR-009 | 2026-12-18 | `AGENTS.md` |
@@ -27,6 +27,7 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | PDR-008 | Product | Collapsed icon-rail sidebar (52 DIP, Top Address Toolbar subordinate, Model Y + 2B) | Accepted | 2026-12-23 | `docs/decisions.md`, `zan_sidebar_mode_policy.h` |
 | PDR-009 | Product | Basic Widevine L3 via Chromium Component Updater (no bundled CDM, no VMP) | Accepted | 2026-12-23 | `engine/gn/common.gn`, `ui/scripts/check-pr-budget.sh` |
 | PDR-010 | Product | Mixed DRM Tab: strong-DRM playback in a system engine container inside the same tab | Proposed | 2026-12-24 | `docs/mixed-drm-tab.md`, `zan_drm_tab_policy.h`, `zan_drm_tab_state.h`, `zan_drm_container_host.h` |
+| PDR-011 | Product | Peek card with a navigation bar on top | Accepted | 2026-12-25 | `zan_peek_widget.cc`, `peek_rail.pion` |
 
 Rules:
 - Add an entry in the same PR that lands a new architecture, packaging/release, or product-shape decision; never renumber IDs.
@@ -141,7 +142,7 @@ Rules:
 
 ## PDR-001 — Headerless Arc-style Peek card + floating right 3-disc rail
 
-- **Status**: Accepted · **Date**: 2026-12-16 · **Ref**: `c4454a2a` (#620)
+- **Status**: Superseded by PDR-011 · **Date**: 2026-12-16 · **Ref**: `c4454a2a` (#620)
 - **Decision**: Peek is a headerless card with 12pt rounded corners; Close, Open as Tab and Split View are three floating discs on a rail outside the card's right edge. Shift+Click link-origin zoom motion and page `beforeunload` are kept; Esc, `×`, a click beside the card and Cmd+W close directly with no second-confirmation pill.
 - **Why**: Matches real Arc; the header cost 41pt of page and duplicated the rail's controls.
 - **Supersedes**: the 41pt built-in top header (`25abe992`, `de5e2b36`).
@@ -224,3 +225,11 @@ Rules:
   3. How far sign-in state travels: which cookies cross between a Profile and its container, and in which direction.
   The wording and look of the prompt and of the active-container indicator are released by the UI owner from rendered images. One constraint on the wording: declining a whole-site prompt keeps this tab from switching to that site by itself afterwards, so the choice must say "this tab, this site", not "this time" or "this video only".
 - **Consequences**: Until those are decided the master switch (`DrmRoutingConfig::enabled`) is off by default, and merged code changes nothing a user can see or do: no site is classified, no tab routes, prompts, or creates a container. With the switch on, a tab that never needs the container still pays nothing (no system engine created or warmed, no native view attached, no `MultiContentsView` clipping, split, focus or shortcut path changed), any container failure or crash returns the tab to Chromium, and Incognito uses a non-persistent store that never exchanges cookies with a normal Profile.
+
+## PDR-011 — Peek card with a navigation bar on top
+
+- **Status**: Accepted · **Date**: 2026-12-25 · **Ref**: `engine/overlay/chrome/browser/ui/zan/zan_peek_widget.cc`, `ui/packages/shell_ui/peek_rail.pion`
+- **Decision**: A 41pt bar tops the Peek card: Back, Forward, Reload / Stop, the address (host, then the page's title) on the left; Open as Tab, Split View and Close on the right. A click on the address edits the full URL in place: Enter goes there (or searches), Esc leaves the address before a second Esc closes Peek. The card is centered at every width; nothing floats beside it.
+- **Why**: Asked for by the owner of PDR-001: a peeked page is browsed, and needs to say where it is and go back.
+- **Supersedes**: PDR-001's headerless card and floating rail.
+- **Consequences**: The rest of PDR-001 stays: link-origin zoom, page `beforeunload`, no second-confirmation pill, see-through pages behind. Hosts before this still ask for `mode == "rail"`; keep drawing it until no supported host does.
