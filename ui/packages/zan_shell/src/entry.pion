@@ -375,12 +375,6 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       )
     }
   }
-  if kind == "drm_gpu" {
-    return fn(root : view::View) -> Unit {
-      zan_configure_desktop_tree(root)
-      build_drm_gpu_surface(root, fn(method : String, params : String) -> Unit { invoke_host(wid, method, params) })
-    }
-  }
   if kind == "drm_eme" || kind == "drm_eme_round" {
     return fn(root : view::View) -> Unit {
       zan_configure_desktop_tree(root)
@@ -558,7 +552,7 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
     }
     return
   }
-  if kind == "drm_eme" || kind == "drm_eme_round" || kind == "drm_gpu" {
+  if kind == "drm_eme" || kind == "drm_eme_round" {
     return
   }
   if kind == "drm_probe" || kind == "drm_probe_kept" {
