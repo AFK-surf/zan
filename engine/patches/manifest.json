@@ -331,6 +331,22 @@
       "negativeTestIds": [
         "engine/scripts/patch-contracts.test.mjs#removing Crashpad PII scrubbing, unattended guard, or opt-out sentinel fails the contract"
       ]
+    },
+    {
+      "id": "promotional-startup-infobars-suppressed",
+      "sideEffect": "Suppress Chromium promotional startup infobars (StartupLaunch, SessionRestore, DefaultBrowser, Pin, and Pdf) whenever Zan Shell is enabled, even without --no-first-run.",
+      "guardSymbol": "IsShellEnabled",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "chrome/browser/ui/startup/infobar_utils.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#Zan suppresses Chromium promotional startup infobars even without --no-first-run"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#removing startup infobar suppression guards fails the contract"
+      ]
     }
   ]
 }

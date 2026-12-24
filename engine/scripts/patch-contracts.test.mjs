@@ -989,3 +989,34 @@ test("a wandered pin of a restored session comes back at its page", () => {
   inOrder(restore, "zan::RestoreTabPlacement(web_contents.get(), extra_data);", "zan::RestoreAtPin(web_contents.get(), entries,");
   assert.ok(restore.includes("  if (from_session_restore) {  // ZAN_RESTORE_AT_PIN\n"));
 });
+
+const assertPromotionalStartupInfobarsSuppressed = (infobarUtils) => {
+  assert.ok(infobarUtils.includes("if (!zan::IsShellEnabled() && !google_apis::HasAPIKeyConfigured()) {  // ZAN_SUPPRESS_API_KEYS_INFOBAR"));
+  assert.ok(
+    infobarUtils.includes(
+      "  // ZAN_SUPPRESS_STARTUP_LAUNCH_INFOBAR\n  if (!zan::IsShellEnabled()) {\n    if (auto* startup_launch_manager =\n            StartupLaunchManager::From(g_browser_process)) {",
+    ),
+  );
+  assert.ok(
+    infobarUtils.includes(
+      "  // ZAN_SUPPRESS_PROMOTIONAL_STARTUP_INFOBARS\n  if (zan::IsShellEnabled() || is_web_app ||\n      startup_command_line.HasSwitch(switches::kNoDefaultBrowserCheck) ||\n      startup_command_line.HasSwitch(switches::kNoFirstRun)) {\n    return;",
+    ),
+  );
+};
+
+test("Zan suppresses Chromium promotional startup infobars even without --no-first-run", () => {
+  assertPromotionalStartupInfobarsSuppressed(postImage("chrome/browser/ui/startup/infobar_utils.cc"));
+});
+
+test("removing startup infobar suppression guards fails the contract", () => {
+  const infobarUtils = postImage("chrome/browser/ui/startup/infobar_utils.cc");
+  const mutations = [
+    infobarUtils.replace("if (!zan::IsShellEnabled()) {\n    if (auto* startup_launch_manager =", "if (true) {\n    if (auto* startup_launch_manager ="),
+    infobarUtils.replace("if (zan::IsShellEnabled() || is_web_app ||", "if (is_web_app ||"),
+    infobarUtils.replace("!zan::IsShellEnabled() && !google_apis::HasAPIKeyConfigured()", "!google_apis::HasAPIKeyConfigured()"),
+  ];
+  for (const mutated of mutations) {
+    assert.notEqual(mutated, infobarUtils);
+    assert.throws(() => assertPromotionalStartupInfobarsSuppressed(mutated), assert.AssertionError);
+  }
+});
