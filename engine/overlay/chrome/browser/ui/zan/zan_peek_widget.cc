@@ -33,6 +33,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model_delegate.h"
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_peek_backdrop.h"
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_rail_policy.h"
@@ -100,6 +101,7 @@
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/view.h"
+#include "ui/views/view_tracker.h"
 #include "ui/views/view_utils.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -120,6 +122,8 @@ constexpr base::TimeDelta kDeactivationSettleDelay = base::Milliseconds(120);
 // The longest an opening or a close may take before it ends by itself (no
 // frame ever drawing its motion, the compositor gone).
 constexpr base::TimeDelta kMotionDeadline = base::Milliseconds(1000);
+// The longest an opening waits for its window to be on screen.
+constexpr base::TimeDelta kShownDeadline = base::Milliseconds(250);
 constexpr char16_t kCloseTooltip[] = u"Close Peek (Esc)";
 constexpr char16_t kOpenAsTabTooltip[] = u"Open this page as a tab";
 constexpr char16_t kSplitTooltip[] = u"Open next to the current tab in Split View";
@@ -233,7 +237,7 @@ class PeekLayerTouch : public ui::LayerObserver {
   const float opacity_;
 };
 
-// Compositor-driven card and scrim. Callbacks may synchronously destroy us.
+// Compositor-driven card and backdrop. Callbacks may synchronously destroy us.
 class PeekMotion : public ui::CompositorAnimationObserver {
  public:
   struct Callbacks {
@@ -262,6 +266,7 @@ class PeekMotion : public ui::CompositorAnimationObserver {
     if (motion_.started()) {
       return;
     }
+    last_step_ = RealMs();
     motion_.StartArc(NowMs(), origin);
     Run(compositor);
   }
@@ -299,8 +304,13 @@ class PeekMotion : public ui::CompositorAnimationObserver {
 
   // ui::CompositorAnimationObserver:
   void OnAnimationStep(base::TimeTicks timestamp) override {
+    const double real = Ms(timestamp);
+    if (last_step_) {
+      lag_ += (std::max)(0.0, real - *last_step_ - pm::kMaxStepMs);
+    }
+    last_step_ = (std::max)(real, last_step_.value_or(real));
     pm::Frame frame;
-    if (Step(Ms(timestamp), &frame) && frame.settled) {
+    if (Step(real - lag_, &frame) && frame.settled) {
       Stop();
     }
   }
@@ -309,7 +319,14 @@ class PeekMotion : public ui::CompositorAnimationObserver {
   }
 
  private:
-  static double NowMs() { return Ms(base::TimeTicks::Now()); }
+  static double RealMs() { return Ms(base::TimeTicks::Now()); }
+  // The motion's clock: real time less what late frames took, and never past
+  // where the next frame may take it.
+  double NowMs() const {
+    const double real = RealMs();
+    return (last_step_ ? (std::min)(real, *last_step_ + pm::kMaxStepMs) : real) -
+           lag_;
+  }
   pm::Rect Final() const { return pm::FinalCard(panel_.w, panel_.h); }
 
   // Steps now, then on `compositor` every frame till it settles; with no
@@ -331,9 +348,11 @@ class PeekMotion : public ui::CompositorAnimationObserver {
       Stop();
       compositor_ = compositor;
       compositor_->AddAnimationObserver(this);
+      last_step_ = RealMs();
     }
   }
   void Stop() {
+    last_step_.reset();
     if (compositor_) {
       compositor_->RemoveAnimationObserver(this);
       compositor_ = nullptr;
@@ -372,6 +391,8 @@ class PeekMotion : public ui::CompositorAnimationObserver {
   pm::Rect panel_;
   Callbacks callbacks_;
   raw_ptr<ui::Compositor> compositor_ = nullptr;
+  std::optional<double> last_step_;  // while stepping, in real time
+  double lag_ = 0;
   bool landed_ = false;
   bool finished_ = false;
   base::WeakPtrFactory<PeekMotion> weak_factory_{this};
@@ -599,7 +620,7 @@ BEGIN_METADATA(ZanPeekRailButton)
 END_METADATA
 
 // Floating action hit targets and the popup share physical coordinates in both
-// writing directions. Only the card and scrim animate during a preview.
+// writing directions. Only the card and the pages behind animate.
 class ZanPeekRootView : public views::View, public PeekRailHost {
   METADATA_HEADER(ZanPeekRootView, views::View)
 
@@ -617,10 +638,14 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
     SetFocusBehavior(FocusBehavior::ALWAYS);
     GetViewAccessibility().SetRole(ax::mojom::Role::kDialog);
     SetTitle({});
-    scrim_ = AddChildView(std::make_unique<views::View>());
-    scrim_->SetPaintToLayer(ui::LAYER_SOLID_COLOR);
-    scrim_->layer()->SetOpacity(0);
-    scrim_->SetCanProcessEventsWithinSubtree(false);
+    // Unseen, but never fully clear: a window drawn in software on Windows
+    // lets clicks through where it is, and a click beside the card is Peek's.
+    hit_area_ = AddChildView(std::make_unique<views::View>());
+    hit_area_->SetPaintToLayer(ui::LAYER_SOLID_COLOR);
+    hit_area_->layer()->AsSolidColor()->SetColor(
+        SkColor4f{0, 0, 0, 1 / 255.0f});
+    hit_area_->layer()->SetFillsBoundsOpaquely(false);
+    hit_area_->SetCanProcessEventsWithinSubtree(false);
     card_ = AddChildView(std::make_unique<views::View>());
     card_->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
     card_->layer()->SetOpacity(0);  // nothing shows before the card moves
@@ -668,13 +693,21 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
   bool landed() const { return !motion_ || motion_->landed(); }
   bool can_animate_close() const { return motion_ && !motion_->closing(); }
 
+  // The pages behind as they were, at once.
+  void ReleasePages() { backdrop_.reset(); }
+
   void ReleaseLayers() {
     motion_.reset();
+    ReleasePages();
     ReleaseRail();
   }
 
+  // The view of the pages behind, which recede while Peek is up.
+  void SetPages(views::View* pages) { pages_.SetView(pages); }
+
   void BeginOpen(bool reduced) {
     motion_size_ = size();
+    backdrop_ = std::make_unique<ZanPeekBackdrop>(pages_.view());
     PeekMotion::Callbacks callbacks;
     callbacks.apply = base::BindRepeating(&ZanPeekRootView::ApplyFrame,
                                           base::Unretained(this));
@@ -693,11 +726,34 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
     }
   }
 
-  // The card expands immediately from a uniform scale centered at `anchor`.
+  // The card expands from a uniform scale centered at `anchor`, once its
+  // window is on screen: macOS keeps a new window invisible till its first
+  // frame is drawn, and most of the way would be over by then.
   void StartArc(std::optional<gfx::Point> anchor) {
+    if (!motion_ || motion_->landed()) {
+      return;
+    }
+    anchor_ = anchor;
+    ui::Compositor* const compositor = Compositor();
+    if (!compositor) {
+      OnShown();
+      return;
+    }
+    shown_deadline_.Start(FROM_HERE, kShownDeadline,
+                          base::BindOnce(&ZanPeekRootView::OnShown,
+                                         base::Unretained(this)));
+    compositor->RequestSuccessfulPresentationTimeForNextFrame(
+        base::BindOnce(&ZanPeekRootView::OnFirstFrame,
+                       weak_factory_.GetWeakPtr()));
+    compositor->ScheduleFullRedraw();
+  }
+  void OnFirstFrame(const viz::FrameTimingDetails&) { OnShown(); }
+  void OnShown() {
+    shown_deadline_.Stop();
     if (!motion_) {
       return;
     }
+    const std::optional<gfx::Point>& anchor = anchor_;
     const pm::Rect origin = pm::UniformOrigin(
         Final(), anchor ? anchor->x() : 0.0, anchor ? anchor->y() : 0.0,
         anchor.has_value());
@@ -827,7 +883,7 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
   // views::View:
   void Layout(PassKey) override {
     const gfx::Rect card = CardBounds();
-    scrim_->SetBoundsRect(GetLocalBounds());
+    hit_area_->SetBoundsRect(GetLocalBounds());
     card_->SetBoundsRect(card);
     content_->SetBoundsRect(gfx::Rect(card.size()));
     shadow_->SetBoundsRect(gfx::Rect(card.size()));
@@ -879,7 +935,9 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
 
   // One frame of the motion on the card and the floating rail buttons.
   void ApplyFrame(const pm::Frame& frame) {
-    scrim_->layer()->SetOpacity(static_cast<float>(frame.scrim_opacity));
+    if (backdrop_) {
+      backdrop_->Set(frame.backdrop, GetBoundsInScreen().CenterPoint());
+    }
     card_->SetTransform(CardTransform(frame, card_->origin()));
     card_->layer()->SetOpacity(static_cast<float>(frame.card_opacity));
     web_view_->layer()->SetOpacity(static_cast<float>(frame.content_opacity));
@@ -958,9 +1016,6 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
   void UpdateCardColor() {
     const SkColor color = dark_ ? SkColorSetRGB(0x1B, 0x1D, 0x1F) : SK_ColorWHITE;
     backing_->layer()->AsSolidColor()->SetColor(SkColor4f::FromColor(color));
-    scrim_->layer()->AsSolidColor()->SetColor(
-        dark_ ? SkColor4f{0, 0, 0, 0.45f}
-              : SkColor4f{225 / 255.f, 232 / 255.f, 240 / 255.f, 0.24f});
     outline_->SetBorder(views::CreateRoundedRectBorder(
         1, kCardRadius, dark_ ? SkColorSetA(SK_ColorWHITE, 31)
                              : SkColorSetRGB(0xD1, 0xD7, 0xDC)));
@@ -972,7 +1027,7 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
   }
 
   Callbacks callbacks_;
-  raw_ptr<views::View> scrim_ = nullptr;
+  raw_ptr<views::View> hit_area_ = nullptr;
   raw_ptr<views::View> outline_ = nullptr;
   bool split_enabled_ = false;
   raw_ptr<views::View> card_ = nullptr;
@@ -981,7 +1036,11 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
   raw_ptr<ShadowFrameView> shadow_ = nullptr;
   raw_ptr<views::WebView> web_view_ = nullptr;
   std::array<raw_ptr<ZanPeekRailButton>, pm::kCount> buttons_{};
+  views::ViewTracker pages_;
+  std::unique_ptr<ZanPeekBackdrop> backdrop_;
   std::unique_ptr<PeekMotion> motion_;
+  std::optional<gfx::Point> anchor_;
+  base::OneShotTimer shown_deadline_;
   gfx::Size motion_size_;
   uint64_t close_generation_ = 0;
   bool dark_ = false;
@@ -1387,6 +1446,9 @@ void ZanPeekWidget::EndMotionsBeforeOpen(bool shown) {
     ++afterglow_generation_;
     afterglow_deadline_.Stop();
     afterglow_.reset();
+    // So does a dropped tab's split preview, still sliding back.
+    UpdateMultiContentsDropTarget(browser_, std::nullopt,
+                                  /*suppress_animation=*/true);
   }
 }
 
@@ -1469,6 +1531,10 @@ void ZanPeekWidget::CancelOpening() {
   opening_.reset();
 }
 
+void ZanPeekWidget::SetPagesView(views::View* pages) {
+  pages_.SetView(pages);
+}
+
 bool ZanPeekWidget::EnsureWidget() {
   if (widget_) {
     return true;
@@ -1541,6 +1607,7 @@ bool ZanPeekWidget::EnsureWidget() {
       std::make_unique<ZanPeekRootView>(std::move(web_view), std::move(callbacks));
   root_view_ = root.get();
   web_view_ = root->web_view();
+  root_view_->SetPages(pages_.view());
   widget_->SetContentsView(std::move(root));
 #if BUILDFLAG(IS_MAC)
   InstallPeekMacCommands(widget_.get());
@@ -1720,6 +1787,10 @@ std::unique_ptr<content::WebContents> ZanPeekWidget::TakeContents(
   DetachStandaloneHost(for_promote);
   // Its input back before the page leaves (for a tab, before it is shown).
   CancelOpening();
+  if (for_promote && root_view_) {
+    // Before the tab strip moves panes about.
+    root_view_->ReleasePages();
+  }
   if (web_view_ && detach_view) {
     web_view_->SetWebContents(nullptr);
   }

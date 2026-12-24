@@ -141,10 +141,10 @@ Rules:
 ## PDR-001 — Headerless Arc-style Peek card + floating right 3-disc rail
 
 - **Status**: Accepted · **Date**: 2026-12-16 · **Ref**: `c4454a2a` (#620)
-- **Decision**: Peek is a headerless card with 12pt rounded corners; Close, Open as Tab and Split View are three floating discs on a rail outside the card's right edge. Shift+Click link-origin zoom motion and page `beforeunload` are kept; Esc, `×`, scrim click and Cmd+W close directly with no second-confirmation pill.
+- **Decision**: Peek is a headerless card with 12pt rounded corners; Close, Open as Tab and Split View are three floating discs on a rail outside the card's right edge. Shift+Click link-origin zoom motion and page `beforeunload` are kept; Esc, `×`, a click beside the card and Cmd+W close directly with no second-confirmation pill.
 - **Why**: Matches real Arc; the header cost 41pt of page and duplicated the rail's controls.
 - **Supersedes**: the 41pt built-in top header (`25abe992`, `de5e2b36`).
-- **Consequences**: Do not bring the Peek top header back.
+- **Consequences**: Do not bring the Peek top header back. While Peek is up the pages behind turn see-through and shrink slightly over the window's own frame, as in Arc; no veil is drawn over them.
 
 ## PDR-002 — Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar
 

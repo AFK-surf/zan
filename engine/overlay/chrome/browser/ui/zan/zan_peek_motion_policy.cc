@@ -19,16 +19,16 @@ Frame Motion::At(double now) const {
     from = from_.card;
     to = origin;
     p = EaseOut(t / kCloseDurationMs);
-    f.scrim_opacity = from_.scrim_opacity * (1 - p);
+    f.backdrop = from_.backdrop * (1 - p);
     f.card_opacity = from_.card_opacity * (1 - p);
     f.content_opacity = from_.content_opacity;
     f.finished = f.settled = t >= kCloseDurationMs;
   } else {
-    // Critically damped step response normalized to land exactly at 240 ms.
+    // Critically damped step response normalized to land exactly at the end.
     const double u = 8 * Clamp01(t / kDurationMs);
     p = (1 - (1 + u) * std::exp(-u)) / (1 - 9 * std::exp(-8.0));
-    f.scrim_opacity = p;
-    f.card_opacity = EaseOut(t / 85);
+    f.backdrop = p;
+    f.card_opacity = EaseOut(t / 50);  // seen where it starts, at the link
     f.content_opacity = EaseOut(t / 120);
     f.at_rest = f.settled = t >= kDurationMs;
   }

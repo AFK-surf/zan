@@ -36,7 +36,9 @@ zan_peek_motion_policy.h:
  12. No compositor, the compositor going, reduced motion: an opening lands
      at once, a close ends at once; a close cannot start before the arc or
      without a compositor; a full open and close step to the end, landing and
-     finishing once; the scrim alone dims the pages behind.
+     finishing once; the pages behind recede with it. A late frame slows the
+     motion down, never skips it.
+ 13. The card waits for its window to be on screen (or a deadline).
 Evidence tier: Mock host (source taken from production, Chromium mocked).
 """
 
@@ -322,6 +324,8 @@ struct ZanPeekRootView {
   void RequestFocus() { ++root_focus_requests; }
   void StartArc(std::optional<gfx::Point> anchor) { ++arc_starts; arc_anchor = anchor; }
   void HideRail() { ++rail_hides; g_log.push_back("hide_rail " + name); }
+  int pages_released = 0;
+  void ReleasePages() { ++pages_released; }
   void ReleaseLayers() { ++released; moves = false; g_log.push_back("release " + name); }
   struct Card {
     int left = 0;
@@ -369,8 +373,14 @@ static void RunDelayedTasks() {
   for (auto& cb : tasks) cb();
 }
 
+static int g_preview_resets = 0;
+static void UpdateMultiContentsDropTarget(const void*, std::nullopt_t, bool suppress_animation) {
+  g_preview_resets += suppress_animation;
+}
+
 class ZanPeekWidget : public ui::AcceleratorTarget {
  public:
+  const void* browser_ = nullptr;
   struct Opening;
   struct Closing;
   enum class ClosingEnd { kHide, kTornDown, kOwnerGone };
@@ -551,7 +561,9 @@ int main() {
     p.BeforeUnloadFired(page, true, &unload);
     Check(!unload && !p.IsOpen() && p.closing_ && p.closing_->contents.get() == page,
           "silent handler or Leave animates the same page without visiting the tab strip");
+    const int resets = g_preview_resets;
     Open(p, root, "next");
+    Check(g_preview_resets == resets + 1, "a split preview still sliding back ends before Peek opens");
     Check(p.RequestClose() && !p.IsOpen(), "no listener closes immediately");
   }
   {  // 1. an opening: at once without motion; with motion, when it lands or by its deadline
@@ -559,9 +571,9 @@ int main() {
     const auto frame = root.AwaitingFrame();
     const auto card = pm::FinalCard(root.width(), root.height());
     Check(frame.card.x == card.x && frame.card.y == card.y && frame.card.scale == 1 &&
-          frame.card_opacity == 0 && frame.content_opacity == 0 && frame.scrim_opacity == 0 &&
+          frame.card_opacity == 0 && frame.content_opacity == 0 && frame.backdrop == 0 &&
           !frame.at_rest && !frame.settled && !frame.finished,
-          "before opening: hidden at the final position, no scrim or input");
+          "before opening: hidden at the final position, pages untouched, no input");
     content::WebContents* page = Open(p, root, "A");
     Check(p.open_generation_ == 1 && p.landing_generation_ == 1 && !p.opening_ && page->ignoring() == 0 &&
           !p.landing_deadline_.started && page->focused && root.view.focus_requests == 1 && root.arc_starts == 0,
@@ -576,7 +588,7 @@ int main() {
     content::WebContents* page_q = Open(q, r, "Q", /*moves=*/true);
     Check(q.opening_ && page_q->ignoring() == 1 && q.landing_deadline_.started && r.arc_starts == 1 &&
           r.arc_anchor && r.arc_anchor->x() == 10 && r.arc_anchor->y() == 10 && !page_q->focused,
-          "moving: 0ms immediate StartArc with widget-local anchor, page locked till it lands");
+          "moving: StartArc with widget-local anchor, page locked till it lands");
     q.OnLandingDeadline(q.landing_generation_ - 1);
     Check(q.opening_ && r.settled == 0 && r.view.layouts == 0, "a stale deadline does nothing");
     q.OnLandingDeadline(q.landing_generation_);
@@ -766,7 +778,9 @@ int main() {
   {  // 8. a page handed to the tab strip mid-opening
     ZanPeekWidget p; ZanPeekRootView root;
     Open(p, root, "A", /*moves=*/true);
-    std::unique_ptr<content::WebContents> adopted = p.TakeContents();  // Open as Tab / Split View
+    // Open as Tab / Split View
+    std::unique_ptr<content::WebContents> adopted = p.TakeContents(true, true, /*for_promote=*/true);
+    Check(root.pages_released == 1, "the pages behind are back before the tab strip moves panes");
     Check(adopted->ignoring() == 0 && !p.opening_ && !p.landing_deadline_.started,
           "its input back as it is handed over, before the tab shows");
     Check(p.Close(), "closes");
@@ -1294,13 +1308,30 @@ int main() {
     m->StartArc(&c, pm::Rect{100, 100, 736, 644});
     for (double t = 0; t <= 2000; t += 16) c.Frame(t);
     Check(run.landed == 1 && c.obs.empty(), "landed once, settled, stepping no more");
-    Check(page.t.s == 1 && page.o == 1 && run.last.scrim_opacity == 1, "scrim only at rest");
+    Check(page.t.s == 1 && page.o == 1 && run.last.backdrop == 1, "at rest: the pages behind receded");
     Check(m->BeginClose(&c), "a close moves back");
     for (double t = 2000; t <= 4000; t += 16) c.Frame(t);
     Check(run.finished == 1 && c.obs.empty() && run.last.finished, "finished once, stepping no more");
     Check(!m->BeginClose(&c), "a finished close does not start again");
     m.reset();
     Check(page.t.s == 1 && page.o == 1, "put back as it goes");
+  }
+  {  // 12f. a frame 200 ms late moves the card on by one step, and it still lands
+    ui::Compositor c;
+    Run run;
+    auto m = Make(run);
+    g_now = 0;
+    m->BeginOpen(&c, false);
+    m->StartArc(&c, pm::Rect{100, 100, 220, 154});
+    c.Frame(16);
+    const double before = run.last.card.scale;
+    g_now = 216;
+    Check(m->Current().card.scale < 0.75, "asked during the stall: not ahead of the next frame");
+    c.Frame(216);
+    Check(run.last.card.scale > before && run.last.card.scale < 0.75 && run.landed == 0,
+          "a late frame does not skip the way");
+    for (double t = 232; t <= 2000; t += 16) c.Frame(t);
+    Check(run.landed == 1 && run.last.at_rest, "it lands all the same");
   }
   {  // 12c. the compositor going: an opening lands, a close ends; awaiting the arc: lands too
     for (int phase = 0; phase < 3; ++phase) {
@@ -1849,6 +1880,16 @@ def main() -> int:
         DELEGATE_HARNESS.replace("@DELEGATE_METHODS@", delegate_methods),
         "peek_delegate",
     )
+    # The arc waits for the window's first presented frame, or a deadline.
+    start = extract_braced(root, "void StartArc(std::optional<gfx::Point> anchor)")
+    assert "motion_->StartArc" not in start, "the card must not move before it can be seen"
+    for token in ("shown_deadline_.Start(", "RequestSuccessfulPresentationTimeForNextFrame(",
+                  "ScheduleFullRedraw()", "if (!compositor)"):
+        assert token in start, f"StartArc() missing {token}"
+    assert "motion_->StartArc(" in extract_braced(root, "void OnShown()")
+    # The pages are back as they were with the other layers.
+    assert "backdrop_.reset()" in extract_braced(root, "void ReleasePages()")
+    assert "ReleasePages()" in extract_braced(root, "void ReleaseLayers()")
     # Verify macOS command dispatcher and root view focus contracts.
     assert "SetFocusBehavior(FocusBehavior::ALWAYS)" in SRC, (
         "ZanPeekRootView must be focusable during opening animation"
@@ -1858,7 +1899,8 @@ def main() -> int:
     )
     mac_src = (ZAN_DIR / "zan_peek_widget_mac.mm").read_text(encoding="utf-8")
     for token in ("prePerformKeyEquivalent:", 'isEqual:@"w"', 'isEqual:@"o"',
-                  "VKEY_ESCAPE", "ProcessAccelerator"):
+                  "VKEY_ESCAPE", "ProcessAccelerator",
+                  "ignoresMouseEvents = NO"):
         assert token in mac_src, f"zan_peek_widget_mac.mm missing {token}"
     build_gn = (ZAN_DIR / "BUILD.gn").read_text(encoding="utf-8")
     assert '"zan_peek_widget_mac.mm"' in build_gn, "BUILD.gn missing zan_peek_widget_mac.mm"

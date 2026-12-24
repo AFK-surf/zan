@@ -19,6 +19,7 @@
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/controls/webview/unhandled_keyboard_event_handler.h"
+#include "ui/views/view_tracker.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
 
@@ -50,7 +51,8 @@ class ZanStandaloneWebContentsHost;
 // page without creating a tab.
 //
 // The card is a frameless translucent `views::Widget` parented to the browser
-// window that covers the content area with a dimmed veil (click to dismiss):
+// window that covers the content area (click beside the card to dismiss), the
+// pages behind it see-through and a little smaller meanwhile (ZanPeekBackdrop):
 // a headerless 12 DIP rounded card containing a real views::WebView, with
 // floating circular action buttons outside its top-right edge.
 // The WebContents is
@@ -82,6 +84,10 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   ZanPeekWidget(const ZanPeekWidget&) = delete;
   ZanPeekWidget& operator=(const ZanPeekWidget&) = delete;
   ~ZanPeekWidget() override;
+
+  // The view of the window's pages (its MultiContentsView), which recede behind
+  // an open Peek; null when it goes.
+  void SetPagesView(views::View* pages);
 
   // Only http:// and https:// URLs may be previewed.
   static bool IsAllowedUrl(const GURL& url);
@@ -218,8 +224,8 @@ class ZanPeekWidget : public content::WebContentsDelegate,
                std::optional<gfx::Point> anchor_in_screen,
                bool reassert_focus = false);
   // A Peek shown anew opens: the page takes no input till it lands (when its
-  // card reaches its place, or by a deadline of its own). Starts immediately
-  // (0 ms wait) with a uniform scale from `anchor_in_screen`.
+  // card reaches its place, or by a deadline of its own). The card grows from
+  // `anchor_in_screen` as soon as its window is on screen.
   void BeginOpening(std::optional<gfx::Point> anchor_in_screen);
   void OnLandingDeadline(uint64_t generation);
   // Lands the opening with `generation`; once, and only that opening: the
@@ -280,6 +286,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
 
   raw_ptr<views::View> anchor_view_;
   raw_ptr<BrowserWindowInterface> browser_;
+  views::ViewTracker pages_;
 
   std::unique_ptr<content::WebContents> contents_;
   std::unique_ptr<ZanStandaloneWebContentsHost> standalone_host_;

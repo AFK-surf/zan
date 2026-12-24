@@ -356,6 +356,11 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
   ZanCardSideShadowView& operator=(const ZanCardSideShadowView&) = delete;
   ~ZanCardSideShadowView() override { Watch(nullptr); }
 
+  void SetShadowOpacity(float opacity) {
+    opacity_ = opacity;
+    SyncPreviewSuppressed();
+  }
+
   // views::View:
   void AddedToWidget() override {
     if (parent() && !strip_observation_.IsObserving()) {
@@ -453,17 +458,24 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
   void SyncPreviewSuppressed() {
     if (layer()) {
       const bool suppressed = card_tile_ && card_tile_->preview_suppressed();
-      layer()->SetOpacity(suppressed ? 0.0f : 1.0f);
+      layer()->SetOpacity(suppressed ? 0.0f : opacity_);
     }
   }
 
   base::ScopedObservation<views::View, views::ViewObserver>
       strip_observation_{this};
   raw_ptr<ZanCornerMaskView> card_tile_ = nullptr;
+  float opacity_ = 1.0f;
 };
 
 BEGIN_METADATA(ZanCardSideShadowView)
 END_METADATA
+
+void SetCardSideShadowOpacity(views::View* shadow, float opacity) {
+  if (auto* view = views::AsViewClass<ZanCardSideShadowView>(shadow)) {
+    view->SetShadowOpacity(opacity);
+  }
+}
 
 views::View* AddCardSideShadow(views::View* strip) {
   // Below the strip's own children: the resize bar is drawn over the shadow.

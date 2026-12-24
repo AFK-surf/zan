@@ -10,9 +10,16 @@
 namespace zan::peek_motion {
 
 // Time in ms, coordinates in content-area DIP.
-inline constexpr double kDurationMs = 240;
+inline constexpr double kDurationMs = 280;
 inline constexpr double kCloseDurationMs = 180;
 inline constexpr double kCardStartScale = 0.22;
+// The most one frame moves the motion on: a late frame (the page loading)
+// slows it down instead of skipping what would have been seen.
+inline constexpr double kMaxStepMs = 34;
+// The pages behind an open Peek (Arc: see-through and a little smaller, over
+// the window's own frame).
+inline constexpr double kPagesOpacity = 0.45;
+inline constexpr double kPagesScale = 0.98;
 inline constexpr int kRailButtonSize = 34;
 inline constexpr int kRailIconSize = 16;
 inline constexpr int kRailCardGap = 14;
@@ -106,13 +113,22 @@ inline Rect UniformOrigin(Rect card, double x, double y, bool anchored) {
           (anchored ? y : card.y + card.h / 2) - h / 2, w, h};
 }
 
+// The pages behind, `progress` of the way back.
+struct Pages {
+  double scale = 1, opacity = 1;
+};
+inline Pages PagesBehind(double progress) {
+  const double p = Clamp01(progress);
+  return {std::lerp(1.0, kPagesScale, p), std::lerp(1.0, kPagesOpacity, p)};
+}
+
 struct Frame {
   struct Transform {
     double x = 0, y = 0, scale = 1;
   } card;
   double card_opacity = 0;
   double content_opacity = 0;
-  double scrim_opacity = 0;
+  double backdrop = 0;  // how far the pages behind have receded, 0 to 1
   bool at_rest = false;
   bool settled = false;
   bool finished = false;

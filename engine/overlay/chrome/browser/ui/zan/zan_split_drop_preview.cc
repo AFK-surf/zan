@@ -430,7 +430,6 @@ void ZanSplitDropPreviewController::OnViewIsDeleting(
     slide_clip_layer_.reset();
     render_surface_sentinel_.reset();
     outer_clip_layer_.reset();
-    original_parent_layer_ = nullptr;
     active_container_ = nullptr;
     layers_attached_ = false;
     owns_container_layer_ = false;
@@ -489,7 +488,6 @@ bool ZanSplitDropPreviewController::EnsureLayersAttached() {
   ui::Layer* parent_layer = container_layer ? container_layer->parent() : nullptr;
   if (!container_layer || !parent_layer) return fail();
 
-  original_parent_layer_ = parent_layer;
   base_layer_origin_ = container_layer->bounds().origin();
 
   outer_clip_layer_ = ui::Layer::Create(ui::LAYER_NOT_DRAWN);
@@ -547,13 +545,11 @@ void ZanSplitDropPreviewController::TearDownLayers() {
       ui::Layer* container_layer = active_container_->layer();
       container_layer->GetAnimator()->AbortAllAnimations();
       container_layer->SetTransform(gfx::Transform());
-      if (original_parent_layer_) {
-        original_parent_layer_->Add(container_layer);
-        if (outer_clip_layer_ &&
-            outer_clip_layer_->parent() == original_parent_layer_) {
-          original_parent_layer_->StackAbove(container_layer,
-                                             outer_clip_layer_.get());
-        }
+      // Back where the clip is now: ZanPeekBackdrop may have moved it to
+      // another parent since.
+      if (ui::Layer* parent = outer_clip_layer_->parent()) {
+        parent->Add(container_layer);
+        parent->StackAbove(container_layer, outer_clip_layer_.get());
       }
       container_layer->SetBounds(
           gfx::Rect(base_layer_origin_, active_container_->bounds().size()));
@@ -564,7 +560,6 @@ void ZanSplitDropPreviewController::TearDownLayers() {
     slide_clip_layer_.reset();
     render_surface_sentinel_.reset();
     outer_clip_layer_.reset();
-    original_parent_layer_ = nullptr;
     owns_container_layer_ = false;
     layers_attached_ = false;
     if (active_container_ && set_container_corners_cb_) {
