@@ -119,6 +119,25 @@ inline bool ShouldReleaseShowLockOnUnbindDone(bool preparing,
   return !preparing || !can_produce_frame;
 }
 
+// Win32 ShowWindow() immediately exposes a reused hidden HWND's previous DComp
+// swapchain to DWM even while ui::CompositorLock is held. Keep the HWND cloaked
+// across Prepare() -> ShowInactive() -> Resolve() until Viz confirms presentation
+// of the fresh frame, failing open whenever no fresh frame is coming.
+inline constexpr int kWinRemotePreShowCloakTimeoutMs = 120;
+
+inline bool ShouldKeepPreShowCloakOnDirtyResolve(bool cloaked_waiting_frame,
+                                                 bool dirty,
+                                                 bool can_produce_frame) {
+  return cloaked_waiting_frame && dirty && can_produce_frame;
+}
+
+inline bool ShouldReleasePreShowCloakAfterTick(bool cloaked_waiting_frame,
+                                               bool needs_bind,
+                                               bool draw_in_flight,
+                                               bool unbinding) {
+  return cloaked_waiting_frame && !needs_bind && !draw_in_flight && !unbinding;
+}
+
 }  // namespace zan
 
 #endif

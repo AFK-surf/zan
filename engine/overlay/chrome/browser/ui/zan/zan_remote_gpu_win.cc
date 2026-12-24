@@ -64,6 +64,8 @@
 #include "ui/gfx/geometry/size.h"
 #include "ui/gfx/presentation_feedback.h"
 #include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/widget/widget.h"
+#include "ui/views/win/hwnd_util.h"
 
 namespace zan {
 namespace {
@@ -352,6 +354,9 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
                                     s.layout.IsEmpty(), compositor != nullptr)) {
       if (!s.show_lock) s.show_lock = compositor->GetCompositorLock(nullptr, base::Milliseconds(16));
       s.preparing = true;
+      if (views::Widget* widget = host->GetWidget()) {
+        s.EngagePreShowCloak(views::HWNDForWidget(widget));
+      }
     }
     if (warm_unpark || (s.binding.serial != 0 && !s.NeedsBind())) {
       if (auto canceled = std::exchange(s.parked_cancel, std::nullopt)) api_->retire(*canceled, 1);
@@ -365,9 +370,15 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       return;
     }
     Tick();
-    if (auto it = surfaces_.find(id); it != surfaces_.end() &&
-        ShouldReleaseShowLockAfterPrepareTick(it->second.preparing, it->second.flow.busy(), it->second.unbinding)) {
-      it->second.ReleaseShowLock();
+    if (auto it = surfaces_.find(id); it != surfaces_.end()) {
+      auto& ps = it->second;
+      if (ShouldReleaseShowLockAfterPrepareTick(ps.preparing, ps.flow.busy(), ps.unbinding)) {
+        ps.ReleaseShowLock();
+      } else if (ShouldReleasePreShowCloakAfterTick(ps.IsCloakedWaitingForFrame(),
+                                                    ps.NeedsBind(), ps.flow.busy(),
+                                                    ps.unbinding)) {
+        ps.ReleasePreShowCloak();
+      }
     }
   }
   void Sync(int id, views::NativeViewHost* host, int radius) {
@@ -649,6 +660,10 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     for (auto& [id, s] : surfaces_) {
       if (!s.NeedsBind() && ShouldReleaseShowLockAfterPrepareTick(s.preparing, s.flow.busy(), s.unbinding))
         s.ReleaseShowLock();
+      else if (ShouldReleasePreShowCloakAfterTick(s.IsCloakedWaitingForFrame(),
+                                                  s.NeedsBind(), s.flow.busy(),
+                                                  s.unbinding))
+        s.ReleasePreShowCloak();
       any_busy |= s.flow.busy();
     }
     if (!any_busy) SchedulePendingWake();
@@ -964,7 +979,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       s.parked_cancel.reset();
       s.pool.Clear();
       s.draw_verify = {};
-      if (ShouldReleaseShowLockOnUnbindDone(s.preparing, s.CanProduceFrame())) s.ReleaseShowLock();
+      if (ShouldReleaseShowLockOnUnbindDone(s.preparing, s.CanProduceFrame()))
+        s.ReleaseShowLock(s.IsCloakedWaitingForFrame() && s.CanProduceFrame());
     } else if (action == Action::kRelease) {
       if (!s.pool.ReleaseBuffer(buffer_id, key, token)) return;
       if (!success) s.dirty = true;
@@ -986,6 +1002,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       }
       buffer->token = token;
       bool keep_show_lock = false;
+      bool keep_cloak = false;
+      bool arm_cloak_uncloak = false;
       if (!success) {
         const bool device_preserved = failed_report.has_value();
         s.pool.ReleaseBuffer(buffer_id, key, token);
@@ -1007,10 +1025,13 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
         return;
       } else if (s.dirty || !s.visible || !s.CanProduceFrame() || !token.verified_flush()) {
         if (!s.parked || !token.verified_flush()) s.dirty = true;
+        keep_cloak = ShouldKeepPreShowCloakOnDirtyResolve(
+            s.IsCloakedWaitingForFrame(), s.dirty, s.CanProduceFrame());
         Send(Action::kRelease, key, buffer, {}, /*retire_on_release=*/true);
       } else if (key.serial <= s.parked_serial) {
         Send(Action::kRelease, key, buffer, {}, /*retire_on_release=*/true);
         keep_show_lock = s.preparing;
+        keep_cloak = s.IsCloakedWaitingForFrame();
         reschedule_now = true;
       } else if (s.watch && s.watch->ticket() && frame->ticket != s.watch->ticket()) {
         Send(Action::kRelease, key, buffer, {}, /*retire_on_release=*/true);
@@ -1031,6 +1052,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
         s.Shade(frame->shade);
         if (watched && !s.NeedsBind()) s.watch->Begin(key, s.layer, buffer->image, buffer->token, frame->ticket);
         s.layer.SchedulePaint(gfx::Rect(s.frame_target.size()));
+        keep_cloak = true;
+        arm_cloak_uncloak = true;
         if (settling) {
           pacing_settling_ = true;
           api_->invalidate(key.surface);
@@ -1038,7 +1061,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
           ScheduleVsync(FindVisibleCompositor(&s));
         }
       }
-      if (!keep_show_lock) s.ReleaseShowLock();
+      if (!keep_show_lock) s.ReleaseShowLock(keep_cloak);
+      if (arm_cloak_uncloak) s.ArmPreShowCloakUncloak();
       SubmitNext(s);
     }
     if (policy_.is_fallen_back()) return;

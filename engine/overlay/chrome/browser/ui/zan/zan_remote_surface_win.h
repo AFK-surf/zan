@@ -1,16 +1,28 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_SURFACE_WIN_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_SURFACE_WIN_H_
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <dwmapi.h>
+
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
 
+#include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/read_only_shared_memory_region.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
@@ -20,6 +32,7 @@
 #include "chrome/browser/ui/zan/zan_remote_receipt.h"
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
 #include "chrome/browser/ui/zan/zan_remote_win_policy.h"
+#include "components/viz/common/frame_timing_details.h"
 #include "components/viz/common/quads/compositor_frame.h"
 #include "components/viz/common/surfaces/local_surface_id.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
@@ -148,8 +161,19 @@ class RailPresentationWin final : public ui::CompositorObserver {
   base::OneShotTimer timeout_;
 };
 
+inline void SetWindowCloakedWin(HWND hwnd, bool cloaked) {
+  if (!hwnd || !::IsWindow(hwnd)) return;
+  const BOOL value = cloaked ? TRUE : FALSE;
+  ::DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &value, sizeof(value));
+}
+
 // Per-surface layer, buffer pool, flow queue, and compositor visibility state.
 struct SurfaceWin final : public ui::CompositorObserver {
+  SurfaceWin() = default;
+  SurfaceWin(const SurfaceWin&) = delete;
+  SurfaceWin& operator=(const SurfaceWin&) = delete;
+  ~SurfaceWin() override { ReleasePreShowCloak(); }
+
   ui::LayerWithExternalTexture layer;
   gfx::Size layout, frame_layout;
   gfx::Rect target, frame_target;
@@ -158,6 +182,10 @@ struct SurfaceWin final : public ui::CompositorObserver {
   bool dirty = true, visible = false, parked = false, preparing = false,
        unbinding = false, resizing = false;
   std::unique_ptr<ui::CompositorLock> show_lock;
+  HWND cloak_hwnd = nullptr;
+  uint64_t cloak_generation = 0;
+  bool cloak_waiting_present = false;
+  base::OneShotTimer cloak_timeout;
   ZanRemoteLease binding = {};
   uint64_t parked_serial = 0;
   std::optional<ZanRemoteLease> parked_cancel;
@@ -200,9 +228,54 @@ struct SurfaceWin final : public ui::CompositorObserver {
         parked, layer.parent() != nullptr, layout.IsEmpty(), c != nullptr,
         c && c->IsVisible(), layer.IsVisible(), preparing);
   }
-  void ReleaseShowLock() {
+  bool IsCloakedWaitingForFrame() const {
+    return cloak_hwnd != nullptr && !cloak_waiting_present;
+  }
+  void EngagePreShowCloak(HWND hwnd) {
+    if (!hwnd || !::IsWindow(hwnd)) return;
+    if (cloak_hwnd && cloak_hwnd != hwnd)
+      SetWindowCloakedWin(cloak_hwnd, false);
+    cloak_hwnd = hwnd;
+    ++cloak_generation;
+    cloak_waiting_present = false;
+    SetWindowCloakedWin(hwnd, true);
+    const uint64_t gen = cloak_generation;
+    cloak_timeout.Start(
+        FROM_HERE, base::Milliseconds(kWinRemotePreShowCloakTimeoutMs),
+        base::BindOnce(&SurfaceWin::OnPreShowCloakTimeout,
+                       weak_factory_.GetWeakPtr(), gen));
+  }
+  void ArmPreShowCloakUncloak() {
+    if (!cloak_hwnd || cloak_waiting_present) return;
+    auto* compositor = layer.GetCompositor();
+    if (!compositor) {
+      ReleasePreShowCloak();
+      return;
+    }
+    cloak_waiting_present = true;
+    const uint64_t gen = cloak_generation;
+    compositor->RequestSuccessfulPresentationTimeForNextFrame(base::BindOnce(
+        &SurfaceWin::OnPreShowFramePresented, weak_factory_.GetWeakPtr(), gen));
+  }
+  void ReleasePreShowCloak() {
+    cloak_timeout.Stop();
+    ++cloak_generation;
+    cloak_waiting_present = false;
+    if (HWND hwnd = std::exchange(cloak_hwnd, nullptr)) {
+      SetWindowCloakedWin(hwnd, false);
+    }
+  }
+  void ReleaseShowLock(bool keep_cloak = false) {
     preparing = false;
     show_lock.reset();
+    if (!keep_cloak) ReleasePreShowCloak();
+  }
+  void OnPreShowFramePresented(uint64_t expected_gen,
+                               const viz::FrameTimingDetails&) {
+    if (cloak_generation == expected_gen) ReleasePreShowCloak();
+  }
+  void OnPreShowCloakTimeout(uint64_t expected_gen) {
+    if (cloak_generation == expected_gen) ReleasePreShowCloak();
   }
   void OnCompositorVisibilityChanged(ui::Compositor*,
                                      bool is_visible) override {
@@ -267,6 +340,8 @@ struct SurfaceWin final : public ui::CompositorObserver {
       band->SetOpacity(alpha / 255.0f);
     }
   }
+
+  base::WeakPtrFactory<SurfaceWin> weak_factory_{this};
 };
 
 }  // namespace zan

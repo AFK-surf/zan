@@ -565,9 +565,16 @@ struct SurfaceWin {
   gfx::Rect frame_target;
   bool dirty = false, visible = true, parked = false, preparing = false, unbinding = false;
   int show_lock_releases = 0;
+  int cloak_arm_calls = 0;
+  bool cloaked_waiting_frame = false;
   bool CanProduceFrame() const { return visible && !parked; }
   bool NeedsBind() const { return dirty; }
-  void ReleaseShowLock() { ++show_lock_releases; }
+  bool IsCloakedWaitingForFrame() const { return cloaked_waiting_frame; }
+  void ReleaseShowLock(bool keep_cloak = false) {
+    ++show_lock_releases;
+    if (!keep_cloak) cloaked_waiting_frame = false;
+  }
+  void ArmPreShowCloakUncloak() { ++cloak_arm_calls; }
   void ResetWatch() {}
   void Shade(uint8_t) {}
 };
@@ -585,6 +592,9 @@ struct FakeReplies {
 };
 
 bool ShouldReleaseShowLockOnUnbindDone(bool, bool) { return true; }
+bool ShouldKeepPreShowCloakOnDirtyResolve(bool cloaked, bool dirty, bool can_produce) {
+  return cloaked && dirty && can_produce;
+}
 
 static std::vector<std::string> g_events;
 static std::vector<std::vector<uint8_t>> g_reports;
@@ -2713,7 +2723,9 @@ struct SurfaceWin {
   void ObserveVisibility() {}
   bool CanProduceFrame() { return can_show; }
   bool NeedsBind() const { return dirty || resizing; }
-  void ReleaseShowLock() {}
+  bool IsCloakedWaitingForFrame() const { return false; }
+  void ReleaseShowLock(bool = false) {}
+  void ReleasePreShowCloak() {}
   void ResetWatch() {}
   void Clear() {}
 };
@@ -3198,6 +3210,582 @@ int main() {
         compile_and_run(
             harness,
             "win_remote_space_tip_prewarm_asan",
+            include_overlay=True,
+            sanitize=True,
+        )
+
+    def test_preshow_cloak_lifecycle(self):
+        # Verify production SurfaceWin pre-show DWMWA_CLOAK helpers and
+        # RemoteHostWin::Prepare / Park / Tick / Resolve / ResetGpu keep a
+        # reused hidden HWND cloaked until Viz confirms presentation of a fresh
+        # frame, while releasing fail-open on every abort/error/timeout path.
+        surface_h = (ZAN / "zan_remote_surface_win.h").read_text(encoding="utf-8")
+        cloak_helper = extract_slice(
+            surface_h,
+            "inline void SetWindowCloakedWin(",
+            "\n// Per-surface layer,",
+        )
+        cloak_methods = extract_slice(
+            surface_h,
+            "  bool IsCloakedWaitingForFrame() const {",
+            "\n  void OnCompositorVisibilityChanged(",
+        )
+        park_prepare_src = extract_slice(
+            REMOTE_WIN_CC,
+            "  void Park(int id) {",
+            "\n  void Sync(int id,",
+        )
+        tick_src = extract_slice(
+            REMOTE_WIN_CC,
+            "  void Tick() {",
+            "\n  void Connected(",
+        )
+        resolve_src = extract_slice(
+            REMOTE_WIN_CC,
+            "  void Resolve(Reply reply,",
+            "\n  void Release(uint64_t buffer_id,",
+        )
+        reset_src = extract_slice(
+            REMOTE_WIN_CC,
+            "  void ResetGpu() {",
+            "\n  static int Packet(",
+        )
+
+        self.assertIn("DWMWA_CLOAK", cloak_helper)
+        self.assertIn("RequestSuccessfulPresentationTimeForNextFrame", cloak_methods)
+        self.assertIn("EngagePreShowCloak", park_prepare_src)
+        self.assertIn("ArmPreShowCloakUncloak", resolve_src)
+
+        harness = (
+            r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_remote_flow.h"
+#include "chrome/browser/ui/zan/zan_remote_win_api.h"
+#include "chrome/browser/ui/zan/zan_remote_win_policy.h"
+
+using zan::kWinRemotePreShowCloakTimeoutMs;
+using zan::ShouldHoldShowLockOnPrepare;
+using zan::ShouldKeepPreShowCloakOnDirtyResolve;
+using zan::ShouldReleasePreShowCloakAfterTick;
+using zan::ShouldReleaseShowLockAfterPrepareTick;
+using zan::ShouldReleaseShowLockOnUnbindDone;
+using zan::WinRemoteAction;
+using zan::WinRemoteDecision;
+using zan::WinRemoteEncodeRetryState;
+using zan::WinRemoteFallbackReason;
+using zan::WinRemoteWinPolicy;
+
+struct HWND__ { int id = 0; };
+using HWND = HWND__*;
+using BOOL = int;
+using DWORD = uint32_t;
+#define TRUE 1
+#define FALSE 0
+constexpr DWORD DWMWA_CLOAK = 13u;
+
+static std::map<HWND, bool> g_valid_hwnds;
+static std::map<HWND, bool> g_cloaked;
+static std::vector<std::string> g_cloak_log;
+
+static BOOL IsWindow(HWND h) {
+  auto it = g_valid_hwnds.find(h);
+  return (it != g_valid_hwnds.end() && it->second) ? TRUE : FALSE;
+}
+static long DwmSetWindowAttribute(HWND h, DWORD attr, const void* pv, size_t cb) {
+  assert(attr == DWMWA_CLOAK && cb == sizeof(BOOL));
+  const bool on = (*static_cast<const BOOL*>(pv) != 0);
+  g_cloaked[h] = on;
+  g_cloak_log.push_back("hwnd" + std::to_string(h->id) + ":" + (on ? "cloak" : "uncloak"));
+  return 0;
+}
+
+#define FROM_HERE 0
+namespace base {
+inline int Milliseconds(int ms) { return ms; }
+template <class T>
+class WeakPtr {
+ public:
+  WeakPtr() = default;
+  WeakPtr(std::shared_ptr<bool> alive, T* ptr) : alive_(std::move(alive)), ptr_(ptr) {}
+  explicit operator bool() const { return alive_ && *alive_ && ptr_ != nullptr; }
+  T* get() const { return (*this) ? ptr_ : nullptr; }
+ private:
+  std::shared_ptr<bool> alive_;
+  T* ptr_ = nullptr;
+};
+template <class T>
+class WeakPtrFactory {
+ public:
+  explicit WeakPtrFactory(T* ptr) : alive_(std::make_shared<bool>(true)), ptr_(ptr) {}
+  ~WeakPtrFactory() { *alive_ = false; }
+  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>(alive_, ptr_); }
+ private:
+  std::shared_ptr<bool> alive_;
+  T* ptr_ = nullptr;
+};
+template <class Fn, class Obj, class... Args>
+std::function<void()> BindOnce(Fn fn, WeakPtr<Obj> weak, Args... args) {
+  return [fn, weak, args...]() mutable {
+    if (Obj* p = weak.get()) (p->*fn)(args...);
+  };
+}
+template <class Obj, class Arg1, class Arg2>
+auto BindOnce(void (Obj::*fn)(Arg1, const Arg2&), WeakPtr<Obj> weak, Arg1 a1) {
+  return [fn, weak, a1](const Arg2& a2) {
+    if (Obj* p = weak.get()) (p->*fn)(a1, a2);
+  };
+}
+template <class Fn, class Obj, class... Args>
+std::function<void()> BindOnce(Fn, Obj*, Args...) { return [] {}; }
+template <class T> T* Unretained(T* p) { return p; }
+struct OneShotTimer {
+  bool running = false;
+  int last_delay_ms = 0;
+  std::function<void()> cb;
+  bool IsRunning() const { return running; }
+  void Stop() { running = false; cb = nullptr; }
+  void Start(int, int delay_ms, std::function<void()> f) {
+    running = true;
+    last_delay_ms = delay_ms;
+    cb = std::move(f);
+  }
+  void Fire() {
+    if (!running) return;
+    running = false;
+    auto f = std::move(cb);
+    if (f) f();
+  }
+};
+}  // namespace base
+
+namespace viz {
+struct FrameTimingDetails {};
+struct TransferableResource {
+  enum class ResourceSource { kUI };
+  enum class SynchronizationType { kGpuCommandsCompleted };
+  SynchronizationType synchronization_type{};
+  static TransferableResource Make(int, ResourceSource, auto) { return {}; }
+};
+}  // namespace viz
+
+namespace gfx {
+struct Size { int w = 100, h = 100; bool IsEmpty() const { return w <= 0 || h <= 0; } };
+struct Rect {
+  int x = 0, y = 0, w = 100, h = 100;
+  Rect() = default;
+  explicit Rect(Size s) : w(s.w), h(s.h) {}
+  Size size() const { return {w, h}; }
+};
+}  // namespace gfx
+
+namespace gpu {
+struct SyncToken {
+  bool verified = true;
+  bool verified_flush() const { return verified; }
+};
+namespace mojom {
+enum class ZanFrameAction { kDraw, kRelease, kUnbind };
+}
+}  // namespace gpu
+
+namespace ui {
+struct CompositorLock {
+  int* active = nullptr;
+  explicit CompositorLock(int* a) : active(a) { if (active) ++(*active); }
+  ~CompositorLock() { if (active) --(*active); }
+};
+struct Compositor {
+  bool visible = false;
+  int active_locks = 0;
+  std::vector<std::function<void(const viz::FrameTimingDetails&)>> present_cbs;
+  bool IsVisible() const { return visible; }
+  std::unique_ptr<CompositorLock> GetCompositorLock(void*, int) {
+    return std::make_unique<CompositorLock>(&active_locks);
+  }
+  void RequestSuccessfulPresentationTimeForNextFrame(
+      std::function<void(const viz::FrameTimingDetails&)> cb) {
+    present_cbs.push_back(std::move(cb));
+  }
+  void FireNextPresent() {
+    assert(!present_cbs.empty());
+    auto cb = std::move(present_cbs.front());
+    present_cbs.erase(present_cbs.begin());
+    cb(viz::FrameTimingDetails{});
+  }
+};
+}  // namespace ui
+
+namespace views {
+struct Widget { HWND hwnd = nullptr; };
+inline HWND HWNDForWidget(Widget* w) { return w ? w->hwnd : nullptr; }
+struct NativeViewHost {
+  Widget* widget = nullptr;
+  Widget* GetWidget() { return widget; }
+};
+}  // namespace views
+
+using Action = gpu::mojom::ZanFrameAction;
+using Lease = ZanRemoteLease;
+
+struct Reply {
+  Lease key;
+  Action action;
+  uint64_t buffer_id;
+  bool retire_on_release;
+};
+
+struct FakeBuffer {
+  uint64_t id = 1;
+  Lease lease{};
+  int image = 1;
+  gpu::SyncToken token{true};
+};
+
+struct FakePool {
+  FakeBuffer buf;
+  FakeBuffer* FindInUse(uint64_t id, Lease) { return id == buf.id ? &buf : nullptr; }
+  bool ReleaseBuffer(uint64_t, Lease, gpu::SyncToken) { return true; }
+  void Clear() {}
+};
+
+struct FakeFlow {
+  bool b = false;
+  bool p = false;
+  uint64_t ticket = 0;
+  struct DoneFrame { uint8_t shade = 0; uint64_t ticket = 0; };
+  bool busy() const { return b; }
+  bool has_pending() const { return p; }
+  void DiscardPending(auto) { p = false; }
+  std::optional<DoneFrame> Finish(Lease) {
+    if (!b) return std::nullopt;
+    b = false;
+    return DoneFrame{0, ticket};
+  }
+};
+
+struct FakeParent {
+  void Remove(void*) {}
+};
+
+struct FakeLayer {
+  ui::Compositor* comp = nullptr;
+  FakeParent parent_obj;
+  FakeParent* parent_ptr = &parent_obj;
+  bool layer_visible = false;
+  float scale = 1.0f;
+  int resource_sets = 0;
+  ui::Compositor* GetCompositor() { return comp; }
+  FakeParent* parent() { return parent_ptr; }
+  bool IsVisible() const { return layer_visible; }
+  float device_scale_factor() const { return scale; }
+  void SetBounds(gfx::Rect) {}
+  void SetTransferableResource(viz::TransferableResource, auto, gfx::Size) { ++resource_sets; }
+  void SchedulePaint(gfx::Rect) {}
+};
+
+struct FakeWatch {
+  uint64_t ticket() const { return 0; }
+  bool DeferRelease(Lease) { return false; }
+  void Begin(Lease, auto&, int, gpu::SyncToken, uint64_t) {}
+};
+
+struct FakeVisibility { void Reset() {} };
+struct DrawVerify {};
+
+"""
+            + cloak_helper
+            + r"""
+struct SurfaceWin {
+  SurfaceWin() = default;
+  SurfaceWin(const SurfaceWin&) = delete;
+  SurfaceWin& operator=(const SurfaceWin&) = delete;
+  ~SurfaceWin() { ReleasePreShowCloak(); }
+
+  FakeLayer layer;
+  gfx::Size layout{100, 100};
+  gfx::Rect frame_target{gfx::Size{100, 100}};
+  float scale = 1.0f;
+  bool dirty = false, visible = false, parked = false, preparing = false,
+       unbinding = false, resizing = false;
+  std::unique_ptr<ui::CompositorLock> show_lock;
+  HWND cloak_hwnd = nullptr;
+  uint64_t cloak_generation = 0;
+  bool cloak_waiting_present = false;
+  base::OneShotTimer cloak_timeout;
+  Lease binding = {};
+  uint64_t parked_serial = 0;
+  std::optional<Lease> parked_cancel;
+  FakeFlow flow;
+  FakePool pool;
+  WinRemoteEncodeRetryState encode_retry;
+  std::unique_ptr<FakeWatch> watch;
+  DrawVerify draw_verify;
+  FakeVisibility visibility;
+
+  void ObserveVisibility() {}
+  bool Showing() {
+    auto* c = layer.GetCompositor();
+    return !parked && layer.parent() && !layout.IsEmpty() && c &&
+           c->IsVisible() && layer.IsVisible();
+  }
+  bool CanProduceFrame() {
+    auto* c = layer.GetCompositor();
+    return zan::CanRemoteSurfaceProduceFrame(
+        parked, layer.parent() != nullptr, layout.IsEmpty(), c != nullptr,
+        c && c->IsVisible(), layer.IsVisible(), preparing);
+  }
+  bool NeedsBind() const { return dirty || resizing; }
+  void Clear() {}
+  void ResetWatch() {}
+  void Shade(uint8_t) {}
+"""
+            + cloak_methods
+            + r"""
+  base::WeakPtrFactory<SurfaceWin> weak_factory_{this};
+};
+
+struct FakeChannel {
+  bool lost = false;
+  bool IsLost() const { return lost; }
+  void RemoveObserver(void*) {}
+};
+struct FakeProvider { void RemoveObserver(void*) {} };
+struct FakeReplies { void Clear() {} };
+struct FakeApi {
+  void (*retire)(Lease, int) = +[](Lease, int) {};
+  void (*invalidate)(int) = +[](int) {};
+  int (*tick)(double) = +[](double) { return 1; };
+};
+
+class RemoteHostWin {
+ public:
+  WinRemoteWinPolicy policy_;
+  FakeApi api_s;
+  FakeApi* api_ = &api_s;
+  std::shared_ptr<FakeChannel> channel_ = std::make_shared<FakeChannel>();
+  std::shared_ptr<FakeProvider> provider_ = std::make_shared<FakeProvider>();
+  std::shared_ptr<int> images_ = std::make_shared<int>(1);
+  FakeReplies replies_;
+  std::map<int, SurfaceWin> surfaces_;
+  std::map<int32_t, int> top_resize_passthrough_dip_;
+  std::vector<Lease> skipped_;
+  base::OneShotTimer timer_;
+  bool connecting_ = false, pacing_settling_ = false, in_tick_ = false,
+       wake_pending_ = false, wake_immediate_ = false, retry_pending_ = false,
+       deferred_trip_reset_ = false;
+  bool start_draw_on_tick = true;
+  bool start_unbind_on_rebind = false;
+  int64_t now_ms_ = 1000;
+
+  double NowMs() { return static_cast<double>(now_ms_); }
+  int64_t NowMsInt() { return now_ms_; }
+  void DetachVsync() {}
+  void Schedule(int = 8) {}
+  void SchedulePendingWake(SurfaceWin* = nullptr) {}
+  void ScheduleVsync(ui::Compositor*) {}
+  ui::Compositor* FindVisibleCompositor(SurfaceWin* s = nullptr) { return s ? s->layer.GetCompositor() : nullptr; }
+  void Lost() {}
+  void ApplyDecision(WinRemoteDecision) {}
+  void FinishTrip() {}
+  void DeliverReport(const std::optional<std::vector<uint8_t>>&) {}
+  void Release(uint64_t, Lease, int, bool, const gpu::SyncToken&, bool) {}
+  void Send(Action, Lease, FakeBuffer*, int, bool = false) {}
+  void SubmitNext(SurfaceWin& s) {
+    if (!s.parked && !s.NeedsBind() && start_draw_on_tick && !s.flow.busy() && draw_queued) {
+      draw_queued = false;
+      s.flow.b = true;
+      s.binding.epoch = policy_.epoch();
+      s.binding.generation = 1;
+      s.binding.surface = 1;
+      ++s.binding.serial;
+    }
+  }
+  bool draw_queued = false;
+  void Rebind(SurfaceWin& s, int, bool show) {
+    if (!show) { s.ReleaseShowLock(); return; }
+    if (start_unbind_on_rebind && s.binding.serial) {
+      s.unbinding = true;
+      return;
+    }
+    s.dirty = false;
+    s.resizing = false;
+  }
+  bool ConfigureSurface(SurfaceWin& s, views::NativeViewHost* host, int) {
+    const bool unpark = host && s.parked;
+    s.parked = false;
+    if (!host) s.ReleaseShowLock();
+    return unpark && s.binding.serial != 0 && !s.NeedsBind();
+  }
+  SurfaceWin* ForReply(Reply r) {
+    auto it = surfaces_.find(r.key.surface);
+    return (it != surfaces_.end() && r.key.epoch == policy_.epoch()) ? &it->second : nullptr;
+  }
+  struct FakeGpu { struct Luid { uint32_t low = 1; int32_t high = 0; } luid; };
+  static FakeGpu QueryWinGpuState(FakeChannel*) { return {}; }
+"""
+            + park_prepare_src
+            + r"""
+  void Tick() {
+    if (policy_.is_fallen_back()) return;
+    for (auto& [id, s] : surfaces_) {
+      bool show = s.CanProduceFrame();
+      s.visible = show;
+      if (s.NeedsBind()) Rebind(s, id, show);
+      if (!s.NeedsBind() && show && channel_) {
+        if (start_draw_on_tick && !s.flow.busy()) draw_queued = true;
+        SubmitNext(s);
+      }
+      if (!s.NeedsBind() && ShouldReleaseShowLockAfterPrepareTick(s.preparing, s.flow.busy(), s.unbinding))
+        s.ReleaseShowLock();
+      else if (ShouldReleasePreShowCloakAfterTick(s.IsCloakedWaitingForFrame(),
+                                                  s.NeedsBind(), s.flow.busy(), s.unbinding))
+        s.ReleasePreShowCloak();
+    }
+  }
+"""
+            + reset_src
+            + resolve_src
+            + r"""
+};
+
+int main() {
+  HWND__ h1{1}, h2{2};
+  g_valid_hwnds[&h1] = true;
+  g_valid_hwnds[&h2] = true;
+  views::Widget w1{&h1}, w2{&h2};
+  views::NativeViewHost host1{&w1}, host2{&w2};
+  ui::Compositor comp;
+
+  RemoteHostWin r;
+  auto& s = r.surfaces_[1];
+  s.layer.comp = &comp;
+  s.binding = {1, 1, 5, 1, 0};
+
+  // 1. Warm reopen: Park -> Prepare cloaks HWND -> ShowInactive -> Resolve installs
+  //    fresh frame, releases show_lock while KEEPING cloak -> Viz present uncloaks.
+  r.Park(1);
+  assert(s.parked && s.parked_serial == 5);
+  assert(!g_cloaked[&h1]);
+
+  r.Prepare(1, &host1, 0);
+  assert(g_cloaked[&h1] && s.IsCloakedWaitingForFrame());
+  assert(comp.active_locks == 1 && s.preparing && s.flow.busy());
+  // Simulate widget_->ShowInactive() making compositor/layer visible while still cloaked.
+  comp.visible = true;
+  s.layer.layer_visible = true;
+  assert(g_cloaked[&h1]);
+
+  // 1a. Stale pre-hide serial <= parked_serial is discarded without uncloaking.
+  Lease stale_key{1, 1, 5, 1, 0};
+  r.Resolve({stale_key, Action::kDraw, 1, false}, true, false, gpu::SyncToken{true});
+  assert(g_cloaked[&h1] && s.IsCloakedWaitingForFrame());
+  assert(comp.active_locks == 1 && comp.present_cbs.empty());
+
+  // 1b. Fresh post-reopen draw resolves: installs texture, releases show_lock so Viz
+  //     can composite, keeps HWND cloaked until Viz confirms presentation.
+  s.flow.b = true;
+  Lease fresh_key{1, 1, 6, 1, 0};
+  s.binding = fresh_key;
+  r.Resolve({fresh_key, Action::kDraw, 1, false}, true, false, gpu::SyncToken{true});
+  assert(s.layer.resource_sets == 1);
+  assert(comp.active_locks == 0 && !s.preparing);
+  assert(g_cloaked[&h1] && s.cloak_waiting_present);
+  assert(comp.present_cbs.size() == 1);
+
+  // 1c. Viz presents the fresh frame -> HWND uncloaks.
+  comp.FireNextPresent();
+  assert(!g_cloaked[&h1] && s.cloak_hwnd == nullptr && !s.cloak_waiting_present);
+
+  // 2. Generation guard: late presentation callback from Open #1 never uncloaks Open #2.
+  comp.visible = false;
+  s.layer.layer_visible = false;
+  r.Park(1);
+  r.Prepare(1, &host1, 0);
+  comp.visible = true;
+  s.layer.layer_visible = true;
+  Lease k7{1, 1, 7, 1, 0};
+  s.binding = k7;
+  r.Resolve({k7, Action::kDraw, 1, false}, true, false, gpu::SyncToken{true});
+  assert(comp.present_cbs.size() == 1 && g_cloaked[&h1]);
+  // Re-park and reopen before Open #1's presentation callback fires.
+  comp.visible = false;
+  s.layer.layer_visible = false;
+  r.Park(1);
+  assert(!g_cloaked[&h1]);
+  r.Prepare(1, &host1, 0);
+  assert(g_cloaked[&h1] && s.IsCloakedWaitingForFrame());
+  // Stale callback from Open #1 fires now -> must be ignored!
+  comp.FireNextPresent();
+  assert(g_cloaked[&h1] && s.IsCloakedWaitingForFrame());
+
+  // 3. Fail-open 120ms watchdog timeout uncloaks cleanly.
+  assert(s.cloak_timeout.IsRunning() && s.cloak_timeout.last_delay_ms == kWinRemotePreShowCloakTimeoutMs);
+  s.cloak_timeout.Fire();
+  assert(!g_cloaked[&h1] && s.cloak_hwnd == nullptr);
+
+  // 4. Fail-open when Prepare() starts no draw (e.g. channel disconnected).
+  s.flow.b = false;
+  r.Park(1);
+  r.start_draw_on_tick = false;
+  r.Prepare(1, &host1, 0);
+  assert(!g_cloaked[&h1] && s.cloak_hwnd == nullptr && comp.active_locks == 0);
+  r.start_draw_on_tick = true;
+
+  // 5. Dirty resolve + kUnbind keeps cloak until rebound fresh frame resolves & presents.
+  r.Prepare(1, &host1, 0);
+  comp.visible = true;
+  s.layer.layer_visible = true;
+  s.dirty = true;
+  r.Resolve({s.binding, Action::kDraw, 1, false}, true, false, gpu::SyncToken{true});
+  assert(g_cloaked[&h1] && s.IsCloakedWaitingForFrame());
+  s.unbinding = true;
+  r.Resolve({s.binding, Action::kUnbind, 0, false}, true, false, gpu::SyncToken{true});
+  assert(g_cloaked[&h1] && s.IsCloakedWaitingForFrame());
+  r.Tick();
+  assert(s.flow.busy() && g_cloaked[&h1]);
+  r.Resolve({s.binding, Action::kDraw, 1, false}, true, false, gpu::SyncToken{true});
+  assert(g_cloaked[&h1] && s.cloak_waiting_present);
+  comp.FireNextPresent();
+  assert(!g_cloaked[&h1]);
+
+  // 6. GPU error (!success) and ResetGpu() and HWND switch and ~SurfaceWin() all uncloak.
+  comp.visible = false;
+  s.layer.layer_visible = false;
+  r.Park(1);
+  r.Prepare(1, &host1, 0);
+  assert(g_cloaked[&h1]);
+  r.Resolve({s.binding, Action::kDraw, 1, false}, false, false, gpu::SyncToken{true});
+  assert(!g_cloaked[&h1]);
+
+  r.Prepare(1, &host1, 0);
+  assert(g_cloaked[&h1]);
+  s.EngagePreShowCloak(&h2);
+  assert(!g_cloaked[&h1] && g_cloaked[&h2]);
+  r.ResetGpu();
+  assert(!g_cloaked[&h2]);
+
+  r.channel_ = std::make_shared<FakeChannel>();
+  r.Prepare(1, &host2, 0);
+  assert(g_cloaked[&h2]);
+  r.surfaces_.erase(1);
+  assert(!g_cloaked[&h2]);
+  return 0;
+}
+"""
+        )
+        compile_and_run(
+            harness,
+            "win_remote_preshow_cloak_asan",
             include_overlay=True,
             sanitize=True,
         )
