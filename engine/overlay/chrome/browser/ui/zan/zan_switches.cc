@@ -27,6 +27,9 @@ bool IsInvarUiEnabled() {
 #if BUILDFLAG(IS_MAC)
   static constexpr char kRemoteHost[] = "ZAN_MAC_REMOTE_ONLY_V1";
   base::debug::Alias(kRemoteHost);
+#elif BUILDFLAG(IS_WIN)
+  static constexpr char kWinRemoteDefault[] = "ZAN_WIN_REMOTE_DEFAULT_V1";
+  base::debug::Alias(kWinRemoteDefault);
 #endif
   return IsShellEnabled();
 }
@@ -119,7 +122,7 @@ WinRemoteEnvConfig BuildWinRemoteEnvConfig(const base::FilePath& remote_dll,
   env.shell_enabled = IsShellEnabled();
   env.explicit_enable = IsWinRemoteGpuExplicitlyEnabled();
   env.explicit_disable = IsWinRemoteGpuExplicitlyDisabled();
-  env.default_enabled = false;
+  env.default_enabled = true;
   env.local_lib_override = HasExplicitInvarLibSwitch() &&
                            !env.explicit_enable &&
                            !HasExplicitRemoteLibSwitch();

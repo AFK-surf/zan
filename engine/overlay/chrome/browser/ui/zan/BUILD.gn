@@ -70,10 +70,14 @@ source_set("zan_switches") {
   public_deps = [
     "//base",
   ]
+  if (is_win) {
+    public_deps += [ ":zan_win_policies" ]
+  }
 }
 
 source_set("zan_win_policies") {
   public = [
+    "zan_remote_win_policy.h",
     "zan_win_identity_policy.h",
     "zan_win_jumplist_policy.h",
   ]
@@ -597,7 +601,6 @@ source_set("zan") {
       "zan_remote_receipt.h",
       "zan_remote_surface_win.h",
       "zan_remote_win_api.h",
-      "zan_remote_win_policy.h",
       "zan_texture_embed_policy.h",
       "zan_vsync_pump.cc",
       "zan_vsync_pump.h",
