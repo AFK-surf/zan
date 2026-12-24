@@ -58,7 +58,7 @@ def parse_dumpbin_imports(text: str) -> set[str]:
     return imports
 
 
-def render_remote_pion_toml(shell_toml: str) -> str:
+def render_remote_pion_toml(shell_toml: str, *, trace: bool = False) -> str:
     """Rewrite `ui/packages/zan_shell/pion.toml` for the Windows windowless remote DLL."""
     lines: list[str] = []
     section = ""
@@ -82,16 +82,17 @@ def render_remote_pion_toml(shell_toml: str) -> str:
                 lines.append(raw)
     if not replaced_host:
         raise RuntimeError("Could not find `host = ...` dependency in ui/packages/zan_shell/pion.toml")
+    trace_flag = '"-DZAN_TEST_ACTION_TRACE", ' if trace else ""
     lines.extend([
         "", "[link.windows]", 'c_sources = ["../../native/zan_remote_win.cpp"]',
-        'cc_flags = ["-std=c++17", "-O2", "-I../../../engine/overlay", '
+        f'cc_flags = [{trace_flag}"-std=c++17", "-O2", "-I../../../engine/overlay", '
         '"-I../../../engine/overlay/chrome/browser/ui/zan", '
         '"-I../../deps/invar/packages/host_remote/native", "-I../../native"]',
     ])
     return "\n".join(lines) + "\n"
 
 
-def stage_remote_package(root: Path, pkg_dir: Path) -> None:
+def stage_remote_package(root: Path, pkg_dir: Path, *, trace: bool = False) -> None:
     """Populate a temporary remote package at `ui/packages/.remote_win.*`."""
     src_dir = pkg_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
@@ -106,7 +107,8 @@ def stage_remote_package(root: Path, pkg_dir: Path) -> None:
             shutil.copy2(shader_file, src_dir / shader_file.name)
     shutil.copy2(root / "ui" / "native" / "remote_host.pion", src_dir / "remote_host.pion")
     (pkg_dir / "pion.toml").write_text(
-        render_remote_pion_toml((shell_dir / "pion.toml").read_text(encoding="utf-8")), encoding="utf-8"
+        render_remote_pion_toml((shell_dir / "pion.toml").read_text(encoding="utf-8"), trace=trace),
+        encoding="utf-8",
     )
     shutil.copy2(shell_dir / "pion.lock", pkg_dir / "pion.lock")
 
@@ -131,7 +133,7 @@ def verify_remote_dll(dll_path: Path, *, dumpbin: str, run=run_capture) -> None:
 
 
 def build_win_remote(root: Path, out_path: Path, *, env: dict[str, str] | None = None,
-                     run=run_capture) -> Path:
+                     run=run_capture, trace: bool = False) -> Path:
     env_map = dict(os.environ if env is None else env)
     pionc = env_map.get("PIONC") or "pionc"
     dumpbin = env_map.get("ZAN_WIN_DUMPBIN") or "dumpbin"
@@ -139,7 +141,7 @@ def build_win_remote(root: Path, out_path: Path, *, env: dict[str, str] | None =
     out_abs.parent.mkdir(parents=True, exist_ok=True)
     pkg_dir = Path(tempfile.mkdtemp(prefix=".remote_win.", dir=str(root / "ui" / "packages")))
     try:
-        stage_remote_package(root, pkg_dir)
+        stage_remote_package(root, pkg_dir, trace=trace)
         cmd = [pionc, "build", "--no-main", "--emit-cdylib",
                os.path.relpath(out_abs, root), os.path.relpath(pkg_dir, root)]
         proc = run(cmd, cwd=str(root), env=env_map)
@@ -157,8 +159,9 @@ def build_win_remote(root: Path, out_path: Path, *, env: dict[str, str] | None =
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default="ui/out/zan_remote.dll", help="Output DLL path")
+    parser.add_argument("--trace", action="store_true", help="Compile with -DZAN_TEST_ACTION_TRACE")
     args = parser.parse_args(argv)
-    build_win_remote(REPO_ROOT, Path(args.out))
+    build_win_remote(REPO_ROOT, Path(args.out), trace=args.trace)
     return 0
 
 

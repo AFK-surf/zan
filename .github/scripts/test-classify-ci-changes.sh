@@ -890,7 +890,7 @@ for label, sfx, ev, sfx_pr, only_job, want in (
     if got != want:
         sys.exit(f"updater-win-sfx if check failed ({label}): got={got}, want={want}, expr={sfx_expr!r}")
 for job, m_job, platform, lib in (("native-ui", m_mac, "darwin-arm64", "browser-mac/"),
-                                  ("native-ui-win", m_win, "win32-x64", "zan_invar_shell.dll")):
+                                  ("native-ui-win", m_win, "win32-x64", "browser-win/")):
     body = m_job.group("body")
     upload = ("      - name: Upload browser candidate\n        id: candidate\n"
               "        if: needs.changes.outputs.browser == 'true'\n        uses: actions/upload-artifact@v4\n"
@@ -901,6 +901,8 @@ for job, m_job, platform, lib in (("native-ui", m_mac, "darwin-arm64", "browser-
 
 if "python3 ui/scripts/real_browser/mac_candidate.py --stage" not in m_mac.group("body") or "path: ui/out/trace-mac/" not in m_mac.group("body"):
     sys.exit("macOS candidates must pair each UI library with the pinned GPU ABI")
+if "python -X utf8 ui/scripts/real_browser/win_candidate.py --stage" not in m_win.group("body") or "path: ui/out/trace-win/" not in m_win.group("body"):
+    sys.exit("Windows candidates must pair each UI library with the pinned GPU ABI")
 
 # Both updater jobs build updater/pion from a rolling CAS of their own: restored before pionc runs, keyed by the
 # toolchain id, the Pion pin and every updater/pion file, packed to what the run used, saved by main alone and pruned
@@ -1075,7 +1077,7 @@ def named(path):
     # includes below, including the remote entry point and the GPU shim.
     if path == "ui/scripts/build-mac-remote.sh":
         body = re.sub(r"(?<!\S)-Iengine/overlay(?:/chrome/browser/ui/zan)?(?=\s|$)", "", body)
-    if path == "ui/packages/zan_shell/pion.toml":
+    if path in ("ui/packages/zan_shell/pion.toml", "ui/scripts/build-win-remote.py"):
         body = re.sub(r'"-I\.\./\.\./\.\./engine/overlay(?:/chrome/browser/ui/zan)?"', '""', body)
     if path == "ui/scripts/cpp_host_harness.py":
         # build-mac-remote.sh invokes only `--cas-compile`; OVERLAY_DIR is a default include path for host tests.

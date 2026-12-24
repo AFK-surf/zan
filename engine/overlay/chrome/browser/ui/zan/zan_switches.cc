@@ -5,6 +5,9 @@
 #include "base/debug/alias.h"
 #include "base/path_service.h"
 #include "build/build_config.h"
+#if BUILDFLAG(IS_WIN)
+#include "base/files/file_util.h"
+#endif
 
 namespace zan {
 
@@ -101,6 +104,31 @@ bool HasExplicitInvarLibSwitch() {
 bool HasExplicitRemoteLibSwitch() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
   return cmd && cmd->HasSwitch(kZanRemoteLibSwitch);
+}
+
+bool IsWinGpuDisabledBySwitch() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return cmd && (cmd->HasSwitch("disable-gpu") ||
+                 cmd->HasSwitch("disable-gpu-compositing"));
+}
+
+WinRemoteEnvConfig BuildWinRemoteEnvConfig(const base::FilePath& remote_dll,
+                                           const base::FilePath& gpu_dll,
+                                           bool gpu_compositing_available) {
+  WinRemoteEnvConfig env;
+  env.shell_enabled = IsShellEnabled();
+  env.explicit_enable = IsWinRemoteGpuExplicitlyEnabled();
+  env.explicit_disable = IsWinRemoteGpuExplicitlyDisabled();
+  env.default_enabled = false;
+  env.local_lib_override = HasExplicitInvarLibSwitch() &&
+                           !env.explicit_enable &&
+                           !HasExplicitRemoteLibSwitch();
+  env.gpu_disabled_by_switch = IsWinGpuDisabledBySwitch();
+  env.gpu_compositing_available = gpu_compositing_available;
+  env.dlls_available = !remote_dll.empty() && !gpu_dll.empty() &&
+                       base::PathExists(remote_dll) &&
+                       base::PathExists(gpu_dll);
+  return env;
 }
 
 base::FilePath GetRemoteLibraryPath() {

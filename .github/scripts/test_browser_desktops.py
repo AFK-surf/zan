@@ -605,7 +605,7 @@ class DesktopTest(unittest.TestCase):
         self.assertIn('profiles.py --suite profiles "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
         self.assertIn('profiles.py --suite layout "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
         self.assertIn("Clean staged browser app", desktop)
-        self.assertIn("if: always() && inputs.version == '' && runner.os == 'macOS'", desktop)
+        self.assertIn("if: always() && inputs.version == ''\n", desktop)
         sidebar = desktop.split("- name: Run sidebar", 1)[1].split("- name: Run layout", 1)[0]
         self.assertIn("if: success() && inputs.version != '' && steps.suite.outcome == 'success'", sidebar)
         self.assertIn("timeout-minutes: 2", sidebar)

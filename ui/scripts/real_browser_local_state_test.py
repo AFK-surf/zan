@@ -325,9 +325,11 @@ class Stage1BehaviorContractsTest(unittest.TestCase):
         def fake_layout(b, lib):
             events.append(("layout", profiles.TRACE.enabled, b, lib))
 
-        def fake_swap(b, tlib):
-            events.append(("swap", profiles.TRACE.enabled, b, tlib))
-            return Path("/tmp/swapped")
+        def fake_swap(plat_name):
+            def _swap(b, tlib):
+                events.append((f"swap:{plat_name}", profiles.TRACE.enabled, b, tlib))
+                return Path("/tmp/swapped")
+            return _swap
 
         for plat, expect_e2e in (("darwin", True), ("win32", False)):
             events.clear()
@@ -336,7 +338,8 @@ class Stage1BehaviorContractsTest(unittest.TestCase):
                     mock.patch.object(multiselect, "run", fake_multiselect), \
                     mock.patch.object(profiles, "check_sidebar_actions", fake_sidebar), \
                     mock.patch.object(profiles, "layout_cases", fake_layout), \
-                    mock.patch.object(profiles.mac_candidate, "swap_libraries", fake_swap), \
+                    mock.patch.object(profiles.mac_candidate, "swap_libraries", fake_swap("darwin")), \
+                    mock.patch.object(profiles.win_candidate, "swap_libraries", fake_swap("win32")), \
                     mock.patch.object(profiles.TRACE, "configure",
                                       side_effect=lambda on: setattr(profiles.TRACE, "enabled", bool(on))):
                 profiles.TRACE.enabled = False
@@ -346,7 +349,7 @@ class Stage1BehaviorContractsTest(unittest.TestCase):
                 ("profiles", False, True, expect_e2e, Path("/tmp/app"), Path("/tmp/ui")),
                 ("sidebar", False, Path("/tmp/app"), Path("/tmp/ui")),
                 ("layout", False, Path("/tmp/app"), Path("/tmp/ui")),
-                ("swap", False, Path("/tmp/app"), Path("/tmp/trace")),
+                (f"swap:{plat}", False, Path("/tmp/app"), Path("/tmp/trace")),
                 ("profiles", True, False, False, Path("/tmp/app"), Path("/tmp/swapped")),
             ])
 

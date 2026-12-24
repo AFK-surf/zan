@@ -174,19 +174,7 @@ def _run_lane_a(
     if os.path.isfile(dll_abs):
         chunks.append(f"{dll_rel}: {os.path.getsize(dll_abs)} bytes\n")
 
-    # 4. Build trace DLL when browser cases are due
-    if browser_changed:
-        rc, out = _timed_step(
-            timings, "build_trace",
-            [python_exe, "-B", "ui/scripts/real_browser/build_trace.py", "--inventory", inventory],
-            env=clean_env,
-            cwd=cwd,
-        )
-        chunks.append(out)
-        if rc != 0:
-            return rc, "".join(chunks), time.monotonic() - started
-
-    # 4b. Build Windows windowless remote UI producer DLL (writes PION_CACHE_DIR; must finish before on_pion_done)
+    # 4. Build Windows windowless remote UI producer DLL (writes PION_CACHE_DIR; must finish before build_trace & on_pion_done)
     remote_dll_rel = os.path.join("ui", "out", "zan_remote.dll")
     rc, out = _timed_step(
         timings, "remote_dll",
@@ -197,6 +185,18 @@ def _run_lane_a(
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
+
+    # 4b. Build trace DLL when browser cases are due (after both zan_invar_shell.dll and zan_remote.dll exist)
+    if browser_changed:
+        rc, out = _timed_step(
+            timings, "build_trace",
+            [python_exe, "-B", "ui/scripts/real_browser/build_trace.py", "--inventory", inventory],
+            env=clean_env,
+            cwd=cwd,
+        )
+        chunks.append(out)
+        if rc != 0:
+            return rc, "".join(chunks), time.monotonic() - started
 
     # 4c. Resolve pion-native gpu/native once via `pionc fetch --locked --json` before releasing PION_CACHE_DIR.
     rc, out = _timed_step(

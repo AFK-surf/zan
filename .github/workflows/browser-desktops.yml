@@ -326,7 +326,7 @@ jobs:
           python ui/scripts/real_browser/profiles.py --suite ci --ui "${CANDIDATE:?}" "${trace_args[@]}"
 
       - name: Clean staged browser app
-        if: always() && inputs.version == '' && runner.os == 'macOS'
+        if: always() && inputs.version == ''
         shell: bash
         run: rm -rf -- "$RUNNER_TEMP/zan-engine-stage"
 
@@ -358,7 +358,7 @@ jobs:
         shell: bash
         run: python ui/scripts/real_browser/profiles.py --suite layout --win-remote-mode disable "$CANDIDATE_FLAG" "$CANDIDATE"
 
-      - name: Run layout (remote GPU opt-in)
+      - name: Run layout (remote GPU)
         if: success() && inputs.version != '' && runner.os == 'Windows' && inputs.win_remote_enable
         timeout-minutes: 2
         shell: bash

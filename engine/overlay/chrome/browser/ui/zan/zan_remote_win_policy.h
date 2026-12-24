@@ -48,6 +48,7 @@ struct WinRemoteEnvConfig {
   bool explicit_disable = false;
   bool default_enabled = false;
   bool local_lib_override = false;
+  bool gpu_disabled_by_switch = false;
   bool gpu_compositing_available = false;
   bool dlls_available = true;
 };
@@ -61,7 +62,7 @@ inline constexpr WinRemoteFallbackReason EvaluateWinRemoteGate(
     return WinRemoteFallbackReason::kDisabledBySwitch;
   if (!env.explicit_enable && !env.default_enabled)
     return WinRemoteFallbackReason::kDisabledBySwitch;
-  if (!env.gpu_compositing_available)
+  if (env.gpu_disabled_by_switch || !env.gpu_compositing_available)
     return WinRemoteFallbackReason::kGpuCompositingUnavailable;
   if (!env.dlls_available)
     return WinRemoteFallbackReason::kMissingDlls;

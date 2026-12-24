@@ -114,6 +114,19 @@ def _has_window_owner(hwnd):
         raise
 
 
+def _remote_surface_runtime_id(surface):
+    info = getattr(surface, "element_info", None)
+    if info is None:
+        return None
+    rid = getattr(info, "runtime_id", None)
+    if not rid:
+        return None
+    try:
+        return tuple(rid)
+    except TypeError:
+        return None
+
+
 class DesktopInput:
     def __init__(self, pid, *, allow_remote=True, require_remote=False, clock=time.monotonic):
         if require_remote and not allow_remote:
@@ -160,7 +173,15 @@ class DesktopInput:
             if stale not in live_top:
                 remote_seen.discard(stale)
 
-        for top_hwnd in top_windows:
+        # Visit owned popup HWNDs before unowned owner windows so an owned
+        # popup's ZanRemoteInputViewWin binds to its own top_hwnd rather than
+        # being duplicated when walking its owner's UIA subtree, while
+        # preserving EnumWindows top-window ordering in the returned list.
+        ordered_windows = sorted(top_windows, key=lambda h: not _has_window_owner(h))
+        seen_remote_rids = set()
+        entries_by_hwnd = {}
+
+        for top_hwnd in ordered_windows:
             handles = []
 
             def collect(hwnd, _):
@@ -187,10 +208,13 @@ class DesktopInput:
                     )
                 miss_until.pop(top_hwnd, None)
                 remote_seen.discard(top_hwnd)
+                hwnd_entries = []
                 for handle in handles:
                     root = _wrap_hwnd(handle)
                     if root is not None:
-                        entries.append((top_hwnd, root))
+                        hwnd_entries.append((top_hwnd, root))
+                if hwnd_entries:
+                    entries_by_hwnd[top_hwnd] = hwnd_entries
                 continue
 
             if not allow_remote:
@@ -218,10 +242,22 @@ class DesktopInput:
                 if top_hwnd not in remote_seen:
                     miss_until[top_hwnd] = clock() + REMOTE_MISS_BACKOFF_S
                 continue
+            added = []
+            for surface in surfaces:
+                rid = _remote_surface_runtime_id(surface)
+                if rid is not None:
+                    if rid in seen_remote_rids:
+                        continue
+                    seen_remote_rids.add(rid)
+                added.append(surface)
+            if not added:
+                continue
             remote_seen.add(top_hwnd)
             miss_until.pop(top_hwnd, None)
-            for surface in surfaces:
-                entries.append((top_hwnd, surface))
+            entries_by_hwnd[top_hwnd] = [(top_hwnd, surface) for surface in added]
+
+        for top_hwnd in top_windows:
+            entries.extend(entries_by_hwnd.get(top_hwnd, ()))
         return entries
 
     def has_remote_root(self) -> bool:

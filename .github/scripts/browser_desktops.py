@@ -20,6 +20,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ui/scripts/real_browser"))
 import mac_candidate
+import win_candidate
 
 
 def require(ok, message):
@@ -135,7 +136,7 @@ DOWNLOAD_RETRY_DELAYS = (2, 5)
 
 def expected_libraries(platform):
     return (mac_candidate.libraries() if platform == "darwin-arm64"
-            else {"win32-x64": ("zan_invar_shell.dll",)}[platform])
+            else {"win32-x64": win_candidate.libraries()}[platform])
 
 
 def verify_library_dir(dest, platform, *, trace=False):
