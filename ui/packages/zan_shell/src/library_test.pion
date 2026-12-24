@@ -542,6 +542,32 @@ test "Library: its search on the top row at the buttons' middle, beside the rail
   debug_assert(lg::dark_override() == appearance, "the test must preserve the caller's appearance override")
 }
 
+test "Library: the search's ends stand over the rows' tiles and what ends the rows, in every list, wide or narrow" {
+  with_zan_test_globals(fn() {
+    for w in [416.0, 240.0] {
+      let store = lib_store(5691, [])
+      let t = lib_tester(store, w)
+      t.draw()
+      for c in [("Downloads", "Quarterly Report.pdf, 23 hours ago", Some((view::Role::Button, "Show Quarterly Report.pdf in Folder", 4.0))), ("Boosts", "docs.example.com, Tint · 2 Zaps", Some((view::Role::Switch, "Boost docs.example.com", 0.0))), ("Archived Tabs", "Restore Old Spec", None)] {
+        if store.library_open.get() { t.click(view::Role::Button, label=c.0); t.run_for(300.0) } else { lib_open(t, section=c.0) }
+        // (the box is the field's: 10pt, its glass and 6pt before it, 6pt after it)
+        let mut box : Option[(Double, Double)] = None
+        let (_, fy, _, fh) = t.get(view::Role::TextField, label="Search Library").rect
+        for d in t.drawn() { if box is None && (d.ground & 0xFFL) != 0L && d.w > w / 3.0 && d.h < 40.0 && d.y <= fy && d.y + d.h >= fy + fh { box = Some((d.x, d.x + d.w)) } }
+        guard box is Some((x0, x1)) else { panic("\{w} \{c.0}: no search box") }
+        let (rx, _, _, _) = t.get(view::Role::Button, label=c.1).rect
+        debug_assert((x0 - (rx + 12.0)).abs() < 0.5, "\{w} \{c.0}: from the tiles' start: \{x0} vs \{rx + 12.0}")
+        // (a button's glyph stands 4pt inside it)
+        if c.2 is Some((role, label, inside)) {
+          let (ex, _, ew, _) = t.get(role, label~, within=t.get(view::Role::Group, label="Library")).rect
+          debug_assert((x1 - (ex + ew - inside)).abs() < 0.5, "\{w} \{c.0}: to the rows' end: \{x1} vs \{ex + ew}")
+        }
+      }
+      t.dispose()
+    }
+  })
+}
+
 test "Library: what leads on from a section is a button beside the way out at the foot, its glyph alone: Settings from the Spaces, Manage Boosts from the Boosts, none else" {
   with_zan_test_globals(fn() {
     for w in [320.0, 240.0] {
