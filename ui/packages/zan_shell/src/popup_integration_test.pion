@@ -317,3 +317,181 @@ test "Space context menu negotiates popupOpen across the sidebar edge and routes
     t_ov.dispose()
   })
 }
+
+test "Create New, expanded Essentials and folder saved-link menus negotiate 196pt native popups in a 120pt sidebar, route RPCs via originating sidebar, and fall back cleanly" {
+  with_zan_test_globals(fn() {
+    // Tall work area (1440x1000) with a 120x600 sidebar in the upper half: space exists below the `+` button,
+    // proving `create` prefers upward placement above its button rather than dropping below it.
+    let area = "{\"x\":0,\"y\":0,\"w\":1440,\"h\":1000}"
+    let caps = ",\"hostCaps\":{\"popupV1\":true,\"privateWindowV1\":true}"
+    let snap = fn(dark : Bool, extra : String) {
+      "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"darkMode\":" +
+      (if dark { "true" } else { "false" }) + ",\"canOpenIncognito\":true," +
+      "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"p\",\"name\":\"Personal\",\"profileId\":\"Default\"}]," +
+      "\"favorites\":[{\"id\":\"fav1\",\"title\":\"Docs\",\"url\":\"https://docs.example.org\",\"tabId\":-1}]," +
+      "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"w\",\"collapsed\":false,\"items\":[{\"id\":\"ci1\",\"title\":\"Saved Guide\",\"url\":\"https://saved.example.org\"}]}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}]" + extra + "}"
+    }
+    let pop_w = 196 + 2 * POPUP_MENU_SHADOW
+    let fitem_id = zan_folder_item_id("f", "ci1")
+
+    // Helper: open a real sidebar menu in a 120pt expanded sidebar, negotiate popupGeometry -> popupOpen,
+    // verify 196pt width past 120pt and upward placement for `create`, and return the real popupOpen packet.
+    let open_from_sidebar = fn(dark : Bool, kind : String, want_target : String, opener_label : String, gen : Int) -> (SidebarStore, Array[(String, String)], String, PopupMenuState) {
+      let sb_calls : Array[(String, String)] = []
+      let sb_store = SidebarStore::new(631, fn(m, p) { sb_calls.push((m, p)) }, fn(_, _, _, _) { () })
+      sb_store.apply_snapshot(parse_snapshot_json(snap(dark, caps)))
+      let t_sb = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=120.0, h=600.0, theme=lg::ui_theme)
+      t_sb.run_for(120.0)
+      sb_calls.clear()
+      let (bx, by, bw, bh) = t_sb.get(view::Role::Button, label=opener_label).rect
+      if kind == "create" {
+        t_sb.click(view::Role::Button, label=opener_label)
+      } else {
+        t_sb.right_click(bx + bw / 2.0, by + bh / 2.0)
+      }
+      t_sb.run_for(100.0)
+      let mut saw_geo = false
+      for c in sb_calls { if c.0 == "popupGeometry" { saw_geo = true } }
+      debug_assert(saw_geo, kind + " requests popupGeometry")
+      sb_store.track_invoke(1L, "popupGeometry")
+      sb_store.handle_invoke_reply(1L, true, area)
+      t_sb.run_for(100.0)
+      let mut open_raw = ""
+      for c in sb_calls { if c.0 == "popupOpen" { open_raw = c.1 } }
+      debug_assert(open_raw != "", kind + " emits popupOpen")
+      let packet = open_raw.slice(0, open_raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":631,\"generation\":\{gen},\"workAreaLocalDip\":" + area + "}"
+      guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid popupOpen packet for " + kind) }
+      debug_assert(menu.kind == kind && menu.target == want_target, kind + " preserves kind/target")
+      debug_assert(menu.bounds.w == pop_w && menu.bounds.x + menu.bounds.w > 120, kind + " renders at 196pt past 120pt sidebar: w=\{menu.bounds.w}")
+      if kind == "create" {
+        debug_assert(menu.bounds.y + menu.bounds.h - POPUP_MENU_SHADOW <= by.ceil().to_int(),
+          "create prefers upward placement above button even on 1000pt tall work area")
+      }
+      sb_store.track_invoke(2L, "popupOpen")
+      sb_store.handle_invoke_reply(2L, true, gen.to_string())
+      t_sb.run_for(100.0)
+      debug_assert(t_sb.query(view::Role::Region, label="Sidebar Context Menu") is None, kind + " hides local card once native popup accepted")
+      t_sb.dispose()
+      (sb_store, sb_calls, packet, menu)
+    }
+
+    // 1. End-to-end chained overlay tests: each action opens its own fresh menu from the real emitted popupOpen packet,
+    //    verifies overlay card geometry/contrast/shadow, routes business RPCs through originating `sb_store` (not `ov_store`),
+    //    emits `popupClose("action")` on `ov_store`, and replays `popupClosed` onto `sb_store`.
+    let mut gen = 30
+    for dark in [false, true] {
+      for action_case in [
+        ("create", "create", "Create New", "New Space", ""),
+        ("create", "create", "Create New", "New Folder", ""),
+        ("create", "create", "Create New", "New Tab", "createTab"),
+        ("create", "create", "Create New", "New Private Window", "executeCommand"),
+        ("favorite", "fav1", "Docs", "Split View", "splitFavorite"),
+        ("fitem", fitem_id, "Saved Guide", "Open Tab", "createTab"),
+      ] {
+        let (kind, want_target, opener_label, row_label, want_rpc) = action_case
+        let (sb_store, sb_calls, packet, menu) = open_from_sidebar(dark, kind, want_target, opener_label, gen)
+        let ov_calls : Array[(String, String)] = []
+        let ov_store = SidebarStore::new(632, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
+        let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":\{gen},\"popup\":" + packet + "}"
+        ov_store.apply_snapshot(parse_snapshot_json(snap(dark, caps + "," + overlay)))
+        let t_ov = ui::Tester::tree(fn(root) {
+          sidebar_space_actions_by_wid[631] = SidebarSpaceActions::{
+            store: sb_store,
+            manage_spaces: fn() { () },
+            change_icon: fn(_) { () },
+          }
+          root.owns(fn() { sidebar_space_actions_by_wid.remove(631) }) |> ignore
+          build_overlay_view(root, ov_store)
+        }, w=menu.bounds.w.to_double(), h=menu.bounds.h.to_double(), theme=lg::ui_theme)
+        t_ov.run_for(200.0)
+        t_ov.draw()
+        let (cx, cy, cw, ch) = t_ov.get(view::Role::Region, label="Sidebar Context Menu").rect
+        debug_assert(cx == POPUP_MENU_SHADOW_D && cy == POPUP_MENU_SHADOW_D && cw == 196.0 && ch > 0.0,
+          "\{kind} dark=\{dark}: popup card sits at (24,24) x 196pt (got \{cx},\{cy} \{cw}x\{ch})")
+        t_ov.assert_shadow_clip(sigma=2.5, include_viewport=true, label="\{kind}/\{row_label} dark=\{dark}")
+        lg::assert_no_nested_glass(t_ov, label="\{kind}/\{row_label} dark=\{dark}", allow_large_overlay=true)
+        debug_assert(t_ov.contrast_faults().length() == 0, "\{kind}/\{row_label} dark=\{dark}: contrast faults == 0")
+
+        sb_calls.clear()
+        ov_calls.clear()
+        t_ov.click(view::Role::Button, label=row_label)
+        debug_assert(ov_calls.length() == 1 && ov_calls[0].0 == "popupClose" && ov_calls[0].1.contains("\"reason\":\"action\""),
+          "\{kind}/\{row_label}: overlay only sends popupClose(action), got \{ov_calls.length()}")
+        if row_label == "New Space" {
+          debug_assert(zan_create_space_on(sb_store) && !zan_create_space_on(ov_store), "New Space opens on originating sidebar")
+        } else if row_label == "New Folder" {
+          debug_assert(sb_store.new_folder_open.untracked() && !ov_store.new_folder_open.untracked(), "New Folder opens on originating sidebar")
+        } else {
+          debug_assert(sb_calls.length() == 1 && sb_calls[0].0 == want_rpc,
+            "\{kind}/\{row_label}: business RPC \{want_rpc} sent via originating sidebar (got \{sb_calls.length()})")
+          if row_label == "New Private Window" {
+            debug_assert(sb_calls[0].1.contains("\"newIncognitoWindow\""), "New Private Window sends newIncognitoWindow")
+          }
+          // Simulate host rejecting the business RPC on the originating sidebar: notice surfaces on `sb_store`.
+          if row_label == "Split View" {
+            sb_store.track_invoke(99L, "splitFavorite")
+            sb_store.handle_invoke_reply(99L, false, "\"cannot_split\"")
+            debug_assert(sb_store.status_notice.untracked() != "", "host rejection reply surfaces status_notice on originating sidebar")
+          }
+        }
+        // Replay popupClosed receipt onto originating sidebar.
+        let closed = ",\"popupClosed\":{\"popupId\":\"" + menu.id + "\",\"openerToken\":\"" + menu.id +
+          "\",\"generation\":\{gen},\"reason\":\"action\",\"restoreFocus\":false}"
+        sb_store.apply_snapshot(parse_snapshot_json(snap(dark, caps + closed)))
+        debug_assert(!sb_store.popup.presented.untracked() && sb_store.context_menu_kind.untracked() == "",
+          "\{kind}/\{row_label}: popupClosed(action) clears originating sidebar popup state")
+        t_ov.dispose()
+        gen += 1
+      }
+    }
+
+    // 2. Escape close receipt restores visible focus to each opener in the 120pt sidebar,
+    //    and popupV1=false falls back to local sidebar rendering for all 3 menus.
+    let sb_calls : Array[(String, String)] = []
+    let sb_store = SidebarStore::new(633, fn(m, p) { if m.starts_with("popup") { sb_calls.push((m, p)) } }, fn(_, _, _, _) { () })
+    sb_store.apply_snapshot(parse_snapshot_json(snap(false, caps)))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=120.0, h=600.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+    let mut seq = 1L
+    for spec in [("create", "Create New"), ("favorite", "Docs"), ("fitem", "Saved Guide")] {
+      let (kind, label) = spec
+      sb_calls.clear()
+      let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+      if kind == "create" { t.click(view::Role::Button, label=label) } else { t.right_click(bx + bw / 2.0, by + bh / 2.0) }
+      t.run_for(100.0)
+      sb_store.track_invoke(seq, "popupGeometry")
+      sb_store.handle_invoke_reply(seq, true, area)
+      seq += 1L
+      t.run_for(100.0)
+      let open_raw = sb_calls[sb_calls.length() - 1].1
+      let packet = open_raw.slice(0, open_raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":633,\"generation\":\{gen},\"workAreaLocalDip\":" + area + "}"
+      guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid escape test packet for " + kind) }
+      sb_store.track_invoke(seq, "popupOpen")
+      sb_store.handle_invoke_reply(seq, true, gen.to_string())
+      seq += 1L
+      t.run_for(100.0)
+      let esc_close = ",\"popupClosed\":{\"popupId\":\"" + menu.id + "\",\"openerToken\":\"" + menu.id +
+        "\",\"generation\":\{gen},\"reason\":\"escape\",\"restoreFocus\":true}"
+      sb_store.apply_snapshot(parse_snapshot_json(snap(false, caps + esc_close)))
+      t.run_for(100.0)
+      guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
+      debug_assert(t.get(view::Role::Button, label=label).focused && tree.focused_now().1, kind + " Escape restores visible focus to " + label)
+      gen += 1
+    }
+    // Old host (popupV1=false): all 3 fall back to local sidebar menu with 0 popup RPCs.
+    sb_store.apply_snapshot(parse_snapshot_json(snap(false, "")))
+    for spec in [("create", "Create New"), ("favorite", "Docs"), ("fitem", "Saved Guide")] {
+      let (kind, label) = spec
+      sb_calls.clear()
+      let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+      if kind == "create" { t.click(view::Role::Button, label=label) } else { t.right_click(bx + bw / 2.0, by + bh / 2.0) }
+      t.run_for(100.0)
+      debug_assert(sb_calls.length() == 0 && t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_),
+        kind + " falls back to local menu when popupV1=false")
+      t.key(ui::key_escape)
+      t.run_for(100.0)
+    }
+    t.dispose()
+  })
+}

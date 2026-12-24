@@ -95,7 +95,7 @@ pub fn build_context_menu_surface(
       // The menus of the sidebar's foot (Create New, More Spaces) hang from their button: the card ends `CTX_FOOT_GAP`
       // above the button's top, which the anchor holds as its distance up from the window's foot, so the card follows
       // the foot through a resize and is as tall as what it holds.
-      let hung = fn(kind : String) -> Bool { kind == "create" || kind == "spaces" }
+      let hung = fn(kind : String) -> Bool { !anchors_all && (kind == "create" || kind == "spaces") }
       let hung_bottom = fn() -> Double { area_by().1 + anchor_by().1 - CTX_FOOT_GAP }
       let top_pad = fn() -> Double {
         let h = area_by().1
@@ -179,7 +179,7 @@ pub fn build_context_menu_surface(
           if measured is Some(report) {
             card.reacts(fn() { (kind_by(), target_id_by(), card.laid_size_told()) }, fn(state) {
               let (kind, _, size) = state
-              if (kind == "folder" || kind == "tab" || kind == "tabs" || kind == "favorite" || kind == "fitem" || kind == "space" || kind == "download") && size is Some((_, h)) && h > 0.0 {
+              if (kind == "folder" || kind == "tab" || kind == "tabs" || kind == "favorite" || kind == "fitem" || kind == "space" || kind == "download" || kind == "create") && size is Some((_, h)) && h > 0.0 {
                 report(h.ceil().to_int())
               }
             }, at_start=true)
@@ -810,9 +810,11 @@ fn build_folder_pick_list(
 }
 
 /// An Essential's menu (`favorite`) and a folder's saved link's (`fitem`), in the sidebar's own surface and in the
-/// host's popup beside the Icon Rail alike: `kind_by` / `target_id_by` what it is open for, `close` how it goes.
+/// host's popup alike: `kind_by` / `target_id_by` what it is open for, `close` how it goes, `action_store` the
+/// originating sidebar store that owns business RPCs and rejection notices.
 fn build_essential_menu_rows(
   body : view::View, store : SidebarStore, kind_by : () -> String, target_id_by : () -> String, close : () -> Unit,
+  action_store~ : () -> SidebarStore = fn() { store },
 ) -> Unit {
   // 2. Essential Tile Context Menu
   body.show(fn() { kind_by() == "favorite" }, at_once=true, fn(fm : view::View) -> Unit {
@@ -826,10 +828,11 @@ fn build_essential_menu_rows(
         fn() { "Unload Tab" },
         fn() { shell_ui::ICON_CLOCK },
         fn() {
+          let sb = action_store()
           let fid = signals::untracked(target_id_by)
           close()
           if fid != "" {
-            (store.invoke)("unloadFavorite", json_obj_str("id", fid))
+            (sb.invoke)("unloadFavorite", json_obj_str("id", fid))
           }
         },
       )
@@ -840,10 +843,11 @@ fn build_essential_menu_rows(
         fn() { "Reset Favorite" },
         fn() { shell_ui::ICON_UNDO },
         fn() {
+          let sb = action_store()
           let fid = signals::untracked(target_id_by)
           close()
           if fid != "" {
-            (store.invoke)("resetFavorite", json_obj_str("id", fid))
+            (sb.invoke)("resetFavorite", json_obj_str("id", fid))
           }
         },
       )
@@ -854,10 +858,11 @@ fn build_essential_menu_rows(
         fn() { if get_fav().muted { "Unmute" } else { "Mute" } },
         fn() { if get_fav().muted { shell_ui::ICON_VOLUME } else { shell_ui::ICON_VOLUME_MUTE } },
         fn() {
+          let sb = action_store()
           let fid = signals::untracked(target_id_by)
           close()
           if fid != "" {
-            (store.invoke)("toggleFavoriteMute", json_obj_str("id", fid))
+            (sb.invoke)("toggleFavoriteMute", json_obj_str("id", fid))
           }
         },
       )
@@ -867,10 +872,11 @@ fn build_essential_menu_rows(
       fn() { "Split View" },
       fn() { shell_ui::ICON_SPLIT },
       fn() {
+        let sb = action_store()
         let fid = signals::untracked(target_id_by)
         close()
         if fid != "" {
-          (store.invoke)("splitFavorite", json_obj_str("id", fid))
+          (sb.invoke)("splitFavorite", json_obj_str("id", fid))
         }
       },
     )
@@ -880,11 +886,12 @@ fn build_essential_menu_rows(
         fn() { "Copy URL" },
         fn() { shell_ui::ICON_COPY },
         fn() {
+          let sb = action_store()
           let f = store.favorite_signal(signals::untracked(target_id_by)).untracked()
-          if sidebar_url_is_copyable(f.url) {
-            (store.invoke)("copyText", json_obj_str2("text", f.url, "toast", "Copied current URL!"))
-          }
           close()
+          if sidebar_url_is_copyable(f.url) {
+            (sb.invoke)("copyText", json_obj_str2("text", f.url, "toast", "Copied current URL!"))
+          }
         },
       )
     })
@@ -894,10 +901,11 @@ fn build_essential_menu_rows(
       fn() { "Remove from Favorites" },
       fn() { shell_ui::ICON_STAR_FILLED },
       fn() {
+        let sb = action_store()
         let fid = signals::untracked(target_id_by)
         close()
         if fid != "" {
-          (store.invoke)("removeFavorite", json_obj_str("id", fid))
+          (sb.invoke)("removeFavorite", json_obj_str("id", fid))
         }
       },
     )
@@ -917,6 +925,7 @@ fn build_essential_menu_rows(
       fn() { "Open Tab" },
       fn() { shell_ui::ICON_EXTERNAL },
       fn() {
+        let sb = action_store()
         let raw_id = signals::untracked(target_id_by)
         let u = signals::untracked(get_url)
         close()
@@ -924,7 +933,7 @@ fn build_essential_menu_rows(
           Some((f, _)) => f
           None => ""
         }
-        zan_invoke_open_folder_item(store, fid, u, "")
+        zan_invoke_open_folder_item(sb, fid, u, "")
       },
     )
     im.show(fn() { sidebar_url_is_copyable(get_url()) }, at_once=true, fn(cp_w : view::View) -> Unit {
@@ -933,11 +942,12 @@ fn build_essential_menu_rows(
         fn() { "Copy URL" },
         fn() { shell_ui::ICON_COPY },
         fn() {
+          let sb = action_store()
           let u = signals::untracked(get_url)
-          if sidebar_url_is_copyable(u) {
-            (store.invoke)("copyText", json_obj_str2("text", u, "toast", "Copied current URL!"))
-          }
           close()
+          if sidebar_url_is_copyable(u) {
+            (sb.invoke)("copyText", json_obj_str2("text", u, "toast", "Copied current URL!"))
+          }
         },
       )
     })

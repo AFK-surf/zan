@@ -56,8 +56,8 @@ pub struct ShellHostHooks {
   pub on_nav_history : Option[(Int, Double) -> Unit]
   pub on_tab_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
   pub context_holds_button : Option[(view::NodeId) -> Bool]
-  ///| A Favorite's menu asked for: its id, its top in the window, and whether the keys asked (not a right click).
-  pub on_favorite_context : Option[(String, Double, Bool) -> Unit]
+  ///| A Favorite's menu asked for: its id, its tile view, the menu trigger event, and whether the keys asked (not a right click).
+  pub on_favorite_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
   pub on_tab_hover : Option[(String, Double, Bool) -> Unit]
   pub on_folder_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
   pub on_space_header_click : Option[() -> Unit]
@@ -6593,10 +6593,7 @@ fn build_sidebar_contents(
             .on_menu(fn(m : view::Menu) -> Unit {
               match hooks {
                 Some(h) => match h.on_favorite_context {
-                  Some(cb) => {
-                    let (_, ty, _, _) = tile.placed_window_now()
-                    cb(fav_sig.untracked().id, ty, m.by == view::MenuBy::Keys)
-                  }
+                  Some(cb) => cb(fav_sig.untracked().id, tile, m, m.by == view::MenuBy::Keys)
                   None => match h.on_tab_context {
                     Some(cb) => {
                       cb(fav_sig.untracked().id, tile, m, false)
