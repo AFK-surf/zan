@@ -1454,6 +1454,31 @@ index 523879a76b60930953de2c1594af84e3ebda5b65..721298a0ab06c989e9b98e2038a31e16
 
  #if BUILDFLAG(IS_WIN)
    auto process_token = base::win::AccessToken::FromCurrentProcess();
+diff --git a/chrome/common/profiler/thread_profiler_configuration.cc b/chrome/common/profiler/thread_profiler_configuration.cc
+index 22b0678834ab5e311a3cfaccc5611df8bd0bfa59..9fb8f879da2b491c0ab0ef259107428c198fdaeb 100644
+--- a/chrome/common/profiler/thread_profiler_configuration.cc
++++ b/chrome/common/profiler/thread_profiler_configuration.cc
+@@ -217,17 +217,19 @@ ThreadProfilerConfiguration::ChooseVariationGroup(
+ ThreadProfilerConfiguration::BrowserProcessConfiguration
+ ThreadProfilerConfiguration::GenerateBrowserProcessConfiguration(
+     const ThreadProfilerPlatformConfiguration& platform_configuration) {
+   const base::CommandLine* command_line =
+       base::CommandLine::ForCurrentProcess();
+   if (command_line->HasSwitch(switches::kDisableStackProfiler))
+     return {std::nullopt, std::nullopt};
+ 
+-#if BUILDFLAG(CHROME_FOR_TESTING)
++#if BUILDFLAG(CHROME_FOR_TESTING) || !BUILDFLAG(GOOGLE_CHROME_BRANDING)
++  // ZAN_NO_STACK_SAMPLING: a build that is not Chrome has nowhere to send
++  // profiles, and upstream samples all of them as if they were local builds.
+   // Chrome for Testing does not upload profiles, and the profiler can crash
+   // it on Windows (crbug.com/572877174).
+   if (!::IsBrowserTestModeEnabled()) {
+     return {std::nullopt, std::nullopt};
+   }
+ #endif
+ 
+   const std::optional<version_info::Channel> release_channel =
 diff --git a/chrome/browser/metrics/chrome_metrics_services_manager_client.cc b/chrome/browser/metrics/chrome_metrics_services_manager_client.cc
 index 306a3243369702d70a31926d90377eb2d328eff4..73cb595461a4b7acdb20ac51782662b58620fd49 100644
 --- a/chrome/browser/metrics/chrome_metrics_services_manager_client.cc

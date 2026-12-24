@@ -2,9 +2,11 @@
 // entry points (#376), read from the new side of their hunks (the node applier checked the same text on fixtures).
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { hasSwitch, judge as judgeStackProfiler } from "./stack-profiler-judge.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "engine/patches/manifest.json"), "utf8"));
@@ -1067,4 +1069,66 @@ test("a download bubble that opens by itself, or never for a warning, fails the 
     assert.notEqual(mutated, source);
     assert.throws(() => assertDownloadBubbleOnlyForDecisions(mutated), assert.AssertionError);
   }
+});
+
+function assertNoStackSamplingOutsideChrome(source) {
+  // (what a real build then hands its child processes: engine/scripts/stack-profiler-judge.mjs)
+  assert.match(squash(source), /if \(command_line->HasSwitch\(switches::kDisableStackProfiler\)\) return \{std::nullopt, std::nullopt\}; #if BUILDFLAG\(CHROME_FOR_TESTING\) \|\| !BUILDFLAG\(GOOGLE_CHROME_BRANDING\) [^#{}]*if \(!::IsBrowserTestModeEnabled\(\)\) \{ return \{std::nullopt, std::nullopt\}; \} #endif const std::optional<version_info::Channel> release_channel =/);
+}
+
+test("a build that is not Chrome never starts the stack sampling profiler", () => {
+  const source = postImage("chrome/common/profiler/thread_profiler_configuration.cc");
+  assertNoStackSamplingOutsideChrome(source);
+  for (const mutated of [
+    source.replace(" || !BUILDFLAG(GOOGLE_CHROME_BRANDING)", ""),
+    source.replace("|| !BUILDFLAG(GOOGLE_CHROME_BRANDING)", "|| BUILDFLAG(GOOGLE_CHROME_BRANDING)"),
+    source.replace("if (!::IsBrowserTestModeEnabled()) {\n    return {std::nullopt, std::nullopt};\n  }\n#endif", "#endif"),
+    source.replace("#endif\n\n  const std::optional<version_info::Channel> release_channel", "#else\n  const std::optional<version_info::Channel> release_channel"),
+  ]) {
+    assert.notEqual(mutated, source);
+    assert.throws(() => assertNoStackSamplingOutsideChrome(mutated), assert.AssertionError);
+  }
+});
+
+// The judge of the real build, on looks a real run cannot be made to give on demand.
+const profilerLook = (root, ...owned) => ({ root: root === null ? null : { pid: 1, ppid: 0, args: root }, owned: owned.map((args, i) => ({ pid: 10 + i, ppid: 1, args })) });
+const profilerDb = "/p/Crashpad";
+const profilerKinds = (gpu = "") => ["helper --type=gpu-process" + gpu, "helper --type=utility --utility-sub-type=network.mojom.NetworkService",
+  "helper --type=renderer", `chrome_crashpad_handler --database=${profilerDb}`];
+
+test("the stack profiler judge keeps what it saw once and needs its evidence at the last look", () => {
+  const browser = "Chromium --user-data-dir=/p";
+  const clean = judgeStackProfiler([profilerLook(browser, ...profilerKinds())], { database: profilerDb, platform: "darwin" });
+  assert.deepEqual([clean.exit, clean.failed, clean.unjudged], [0, [], []]);
+  // a GPU process that carried the switch and is gone, the browser dead, an orphaned handler left: still a failure
+  const died = judgeStackProfiler([profilerLook(browser, ...profilerKinds(" --start-stack-profiler")), profilerLook(null, profilerKinds()[3])],
+    { database: profilerDb, platform: "darwin" });
+  assert.equal(died.exit, 1);
+  assert.match(died.failed[0], /1 processes carried --start-stack-profiler: gpu-process/);
+  // nothing carried it, but the last look cannot say so of a whole browser: not judged, never a pass
+  for (const last of [profilerLook(null, profilerKinds()[3]), profilerLook(browser, ...profilerKinds().slice(1)), profilerLook("", ...profilerKinds()),
+    profilerLook(browser, ...profilerKinds().slice(0, 3), "chrome_crashpad_handler --database=/elsewhere/Crashpad")]) {
+    const r = judgeStackProfiler([profilerLook(browser, ...profilerKinds()), last], { database: profilerDb, platform: "darwin" });
+    assert.equal(r.exit, 2, JSON.stringify(r));
+    assert.deepEqual(r.passed, []);
+  }
+  // before the fix: seen once is enough, never seen is a failure
+  assert.equal(judgeStackProfiler([profilerLook(browser, ...profilerKinds("  --start-stack-profiler"))], { database: profilerDb, expectSampling: true, platform: "darwin" }).exit, 0);
+  assert.equal(judgeStackProfiler([profilerLook(browser, ...profilerKinds())], { database: profilerDb, expectSampling: true, platform: "darwin" }).exit, 1);
+});
+
+test("the stack profiler judge refuses a browser whose command line decides sampling, in every spelling", () => {
+  for (const [args, platform] of [["Chromium --disable-stack-profiler", "darwin"], ["Chromium -disable-stack-profiler --x", "darwin"],
+    ["chrome.exe /Disable-Stack-Profiler", "win32"], ["chrome.exe -DISABLE-STACK-PROFILER", "win32"], ["\"chrome.exe\" \"--disable-stack-profiler\"", "win32"],
+    ["Chromium --start-stack-profiler=browser-test", "darwin"]]) {
+    const r = judgeStackProfiler([profilerLook(args, ...profilerKinds())], { database: profilerDb, platform });
+    assert.equal(r.exit, 2, args);
+    assert.match(r.unjudged.join("\n"), /the browser's own command line carries/);
+  }
+  assert.equal(hasSwitch("Chromium /disable-stack-profiler", "disable-stack-profiler", "darwin"), false);
+  assert.equal(hasSwitch("Chromium --Disable-Stack-Profiler", "disable-stack-profiler", "darwin"), false);
+  assert.equal(hasSwitch("Chromium --disable-stack-profiler-not", "disable-stack-profiler", "darwin"), false);
+  assert.equal(hasSwitch("helper --type=gpu-process -start-stack-profiler", "start-stack-profiler", "darwin"), true);
+  assert.throws(() => execFileSync(process.execPath, [path.join(root, "engine/scripts/stack-profiler-judge.mjs"), "--app", "x", "--", "-disable-stack-profiler"], { stdio: "pipe" }),
+    (e) => e.status === 2 && /unknown argument --/.test(String(e.stderr)));
 });
