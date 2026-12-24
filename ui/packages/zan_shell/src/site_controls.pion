@@ -691,6 +691,7 @@ fn build_site_controls_popup_card(
   popup_state : Option[() -> Option[PopupMenuState]],
   height_limit : Option[() -> Double],
   held_by : () -> Bool,
+  unseen : () -> Bool,
 ) -> Unit {
   let card_store = if own_window { action_store() } else { store }
   let shadow_pad = if own_window { POPUP_MENU_SHADOW_D } else { 8.0 }
@@ -720,6 +721,7 @@ fn build_site_controls_popup_card(
       (x, y, (w - x - cw).max(0.0), 0.0)
     }))
     .points(view::Live::Is(false))
+    .presses(fn() { !held_by() || !unseen() })
 
     let _ = pos.box(fn(card : view::View) -> Unit {
       let dark_by = fn() -> Bool { lg::is_dark_in(card) }

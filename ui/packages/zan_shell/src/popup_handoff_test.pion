@@ -161,3 +161,162 @@ test "R2independent a host that never answers or refuses still leaves the sideba
     t.dispose()
   }
 }
+
+/// What of the sidebar's own menu is read out: `card` (its own name), and whether any "Dismiss" button is.
+fn r2_menu_said(t : ui::Tester, card : (view::Role, String)) -> (Bool, Bool) {
+  let scrim = t.query(view::Role::Button,label="Dismiss Context Menu") is Some(_) ||
+    t.query(view::Role::Button,label="Dismiss Site Controls") is Some(_)
+  (t.query(card.0,label=card.1) is Some(_), scrim)
+}
+
+test "R2independent the sidebar's own card is not read out, focused or pressed until it is seen" {
+  let caps = ",\"hostCaps\":{\"popupV1\":true,\"siteInfoV2\":true},\"activeUrl\":\"https://example.org/\",\"activeSecurityLevel\":\"secure\""
+  for kind in ["tab", "tabKeys", "siteControls"] {
+    let card = if kind != "siteControls" { (view::Role::Region,"Sidebar Context Menu") } else { (view::Role::Dialog,"Site Controls") }
+    for refused in [false,true] {
+      let calls : Array[String] = []
+      let st = SidebarStore::new(614,fn(m,_){calls.push(m)},fn(_,_,_,_){()})
+      st.apply_snapshot(parse_snapshot_json(r2_snapshot(caps,"kept")))
+      let tree : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+      let t = ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=240.0,h=600.0,theme=lg::ui_theme)
+      guard tree.v is Some(tree) else { panic("no tree") }
+      t.run_for(150.0)
+      let open = fn() {
+        if kind == "tab" {
+          let (x,y,w,h) = t.get(view::Role::Button,label="Opener").rect
+          t.right_click(x+w/2.0,y+h/2.0)
+        } else if kind == "tabKeys" {
+          for _ in 0..60 { if !t.get(view::Role::Button,label="Opener").focused { t.tab() } }
+          t.key(ui::key_code_f10,mods=ui::mod_shift_key)
+        } else {
+          let (x,y,w,h) = t.get(view::Role::Region,label="Address Bar Host").rect
+          t.move_to(x+w/2.0,y+h/2.0)
+          t.run_for(250.0)
+          t.click(view::Role::Button,label="Site Controls")
+        }
+      }
+      // While it waits: neither it nor its scrim is there for a screen reader, and the keys stay where they were.
+      open()
+      debug_assert(st.popup_holds_menu(),kind+": asked of the host's popup")
+      for _ in 0..12 {
+        t.frame(ms=1000.0/120.0)
+        debug_assert(r2_menu_said(t,card) == (false,false),kind+": read out before it is seen")
+        debug_assert(tree.focused_now().0 is None,kind+": the unseen card took the keys: "+t.focus_said())
+      }
+      // It is there, whole and with the keys, from the first frame it is held no more.
+      if refused {
+        st.track_invoke(1L,"popupGeometry")
+        st.handle_invoke_reply(1L,false,"\"unsupported\"")
+      }
+      let mut frames = 0
+      while st.popup_holds_menu() && frames < 60 { t.frame(ms=1000.0/120.0); frames += 1 }
+      debug_assert(!st.popup_holds_menu(),kind+": the wait has an end")
+      t.frame(ms=1000.0/120.0)
+      debug_assert(r2_menu_said(t,card) == (true,true),kind+": read out as soon as it shows")
+      t.key(ui::key_code_down)
+      t.run_for(300.0)
+      let (cx,cy,cw,ch) = t.get(card.0,label=card.1).rect
+      guard t.focused() is Some(row) else { panic(kind+": it has the keys as it shows") }
+      let (fx,fy,fw,fh) = row.rect
+      debug_assert(fx >= cx && fy >= cy && fx+fw <= cx+cw && fy+fh <= cy+ch,kind+": the arrows walk its rows: "+t.focus_said())
+      // A press where the unseen card lies is one outside it: it runs no row, and closes the menu.
+      st.close_context_menu()
+      t.run_for(300.0)
+      open()
+      debug_assert(st.popup_holds_menu(),kind+": asked again")
+      t.frame(ms=1000.0/120.0)
+      calls.clear()
+      t.key(ui::key_code_down)
+      debug_assert(tree.focused_now().0 is None,kind+": the arrows reach no row of the unseen card: "+t.focus_said())
+      t.press_at(cx+cw/2.0,cy+ch/2.0)
+      t.release(cx+cw/2.0,cy+ch/2.0)
+      debug_assert(st.context_menu_kind.untracked() == "",kind+": a press there closes the menu")
+      for m in calls { debug_assert(m == "setSidebarTransientOpen",kind+": a press there runs a row: "+m) }
+      // Escape closes it while it waits, as once it is seen.
+      t.run_for(300.0)
+      open()
+      debug_assert(st.popup_holds_menu(),kind+": asked a third time")
+      t.frame(ms=1000.0/120.0)
+      t.key(ui::key_escape)
+      debug_assert(st.context_menu_kind.untracked() == "",kind+": Escape closes the unseen menu")
+      t.dispose()
+    }
+  }
+}
+
+test "R2independent Escape or a press outside gives the keys back while the menu waits, as once it is seen" {
+  let caps = ",\"hostCaps\":{\"popupV1\":true}"
+  for by_keys in [false,true] {
+    for held in [true,false] {
+      for escape in [true,false] {
+        let at = (if by_keys { "by keys" } else { "by pointer" }) + (if held { ", waiting" } else { ", seen" }) + (if escape { ", Escape" } else { ", a press outside" })
+        let st = SidebarStore::new(617,fn(_,_){()},fn(_,_,_,_){()})
+        st.apply_snapshot(parse_snapshot_json(r2_snapshot(caps,"kept")))
+        let t = ui::Tester::tree(fn(root){build_sidebar_view(root,st)}, w=240.0,h=600.0,theme=lg::ui_theme)
+        t.run_for(150.0)
+        if by_keys {
+          for _ in 0..60 { if !t.get(view::Role::Button,label="Opener").focused { t.tab() } }
+          t.key(ui::key_code_f10,mods=ui::mod_shift_key)
+        } else {
+          let (x,y,w,h) = t.get(view::Role::Button,label="Opener").rect
+          t.right_click(x+w/2.0,y+h/2.0)
+        }
+        t.run_for(if held { 30.0 } else { POPUP_HOLD_MS + 200.0 })
+        debug_assert(st.popup_holds_menu() == held,at+": the wait")
+        if escape { t.key(ui::key_escape) } else { t.press_at(120.0,560.0); t.release(120.0,560.0) }
+        debug_assert(st.context_menu_kind.untracked() == "",at+": closed")
+        for _ in 0..50 {
+          t.frame(ms=1000.0/120.0)
+          debug_assert(!held || r2_menu_said(t,(view::Role::Region,"Sidebar Context Menu")) == (false,false),at+": read out though it never showed")
+          debug_assert(t.get(view::Role::Button,label="Opener").focused == escape,at+": the row has the keys again: "+t.focus_said())
+          debug_assert(escape || t.focused() is None,at+": the menu on its way out took the keys: "+t.focus_said())
+        }
+        t.dispose()
+      }
+    }
+  }
+}
+
+/// Two Spaces, the second's tab "Docs" to be found in the Library's own column of it.
+fn r2_columns_snapshot() -> String {
+  "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":12,\"sidebarWidth\":240,\"sidebarPushDocked\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720,\"hostCaps\":{\"sidebarPushV1\":true,\"popupV1\":true}," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]," +
+    "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+    "\"tabs\":[{\"id\":12,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\"},{\"id\":22,\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"pinned\":false,\"spaceId\":\"sp-b\"}]}"
+}
+
+test "R2independent a card on screen keeps its rows, its keys and its presses as its own menu is asked for again" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(618,fn(_,_){()},fn(_,_,_,_){()})
+    store.apply_snapshot(parse_snapshot_json(r2_columns_snapshot()))
+    let t = lib_tester(store,960.0)
+    t.draw()
+    lib_cols_open(t)
+    let work = t.get(view::Role::Group,label="Space Work Column")
+    let (x,y,w,h) = t.get(view::Role::Button,label="Docs",within=work).rect
+    let ask = fn() { t.right_click(x+w/2.0,y+h/2.0) }
+    let card = (view::Role::Region,"Sidebar Context Menu")
+    ask()
+    t.run_for(POPUP_HOLD_MS + 200.0)
+    debug_assert(r2_menu_said(t,card) == (true,true),"the sidebar's own card shows after the wait")
+    t.key(ui::key_code_down)
+    let row = t.focus_said()
+    debug_assert(t.focused() is Some(_),"its first row has the keys")
+    // Asked for again with no close between: it waits for the host anew, the card still on screen.
+    ask()
+    debug_assert(store.popup_holds_menu(),"it waits again")
+    for _ in 0..12 {
+      t.frame(ms=1000.0/120.0)
+      debug_assert(r2_menu_said(t,card) == (true,true),"still read out")
+      debug_assert(t.focus_said() == row,"the same row has the keys: "+t.focus_said()+", was "+row)
+    }
+    t.key(ui::key_code_down)
+    debug_assert(store.popup_holds_menu() && t.focused() is Some(_) && t.focus_said() != row,"the arrows walk on while it waits: "+t.focus_said())
+    // A press on the card is the card's: not one outside it, which would close the menu.
+    let (cx,cy,cw,_) = t.get(card.0,label=card.1).rect
+    t.press_at(cx+cw/2.0,cy+1.0)
+    t.release(cx+cw/2.0,cy+1.0)
+    debug_assert(store.popup_holds_menu() && store.context_menu_kind.untracked() == "tab","a press on it stays its own")
+    t.dispose()
+  })
+}
