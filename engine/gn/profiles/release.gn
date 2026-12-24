@@ -1,5 +1,10 @@
-# Release candidates: line tables and function names for symbolized crash stacks, archived apart from the package
-# (.pdb next to chrome.dll on Windows, .dSYM on macOS; engine-manifest.json symbolsUrl). Every object's flags change,
-# so a warm tree built with the default profile rebuilds from scratch: bake a separate release snapshot, best at the
-# next Chromium version bump, which is a cold build anyway.
+# Release candidates: enable Chromium's official build pipeline (`is_official_build = true`) for PGO
+# (`chrome_pgo_phase = 2`), ThinLTO (`use_thin_lto = true`), ThinLTO IPO (`thin_lto_enable_optimizations = true`),
+# zero-initialized stack variables (`init_stack_vars_zero = true`), and call-graph layout sorting
+# (`enable_call_graph_profile_sort = true`), alongside `symbol_level = 1` line tables and function names for
+# symbolized crash stacks (.pdb next to chrome.dll on Windows, .dSYM on macOS; engine-manifest.json symbolsUrl).
+# Every object's flags change, so macOS isolates this profile in `out/Release-release`, while Windows GCP builds
+# require a separate release warm snapshot (`releaseSnapshot` in `engine/gcp/win-release.json`; snapshot baking is
+# handled in a separate PR) and fetch the matching Chromium PGO profile before `gn gen`.
+is_official_build = true
 symbol_level = 1

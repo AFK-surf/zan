@@ -867,24 +867,65 @@ test("gcp-win-release supports --gn-profile release and --upload-symbols (offlin
   const defaults = parseReleaseArgs([], { repoDir });
   assert.equal(defaults.gnProfile, "default");
   assert.equal(defaults.uploadSymbols, false);
+  assert.equal(defaults.deadlineMinutes, defaults.config.maxRunMinutes || 40);
 
   const relOpts = parseReleaseArgs(["--gn-profile", "release", "--upload-symbols", "--dry-run", "--run-id", "sym-1"], {
     repoDir,
   });
   assert.equal(relOpts.gnProfile, "release");
   assert.equal(relOpts.uploadSymbols, true);
+  assert.equal(relOpts.deadlineMinutes, relOpts.config.maxRunMinutes || 40);
+
+  const relCustomDeadline = parseReleaseArgs(["--gn-profile", "release", "--deadline-minutes", "55"], { repoDir });
+  assert.equal(relCustomDeadline.deadlineMinutes, 55);
 
   assert.throws(
     () => parseReleaseArgs(["--gn-profile", "bogus"], { repoDir }),
     /Unsupported --gn-profile "bogus"/,
   );
 
+  // Missing releaseSnapshot must fail fast with 0 gcloud calls for --gn-profile release (both dry-run and live).
+  let gcloudCallsOnMissingSnap = 0;
+  const noGcloudRun = (cmd, args, runOpts) => {
+    if (cmd === "gcloud") {
+      gcloudCallsOnMissingSnap++;
+      throw new Error("gcloud must not be called when releaseSnapshot is missing");
+    }
+    if (cmd === "git" && args.includes("--porcelain")) return "";
+    if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+    return execFileSync(cmd, args, runOpts);
+  };
+  await assert.rejects(
+    () => runWinRelease(relOpts, { run: noGcloudRun, log: () => {}, env: {} }),
+    /releaseSnapshot|release 档需要先烘 release 暖快照/,
+  );
+  const liveMissingSnapOpts = parseReleaseArgs(["--gn-profile", "release", "--run-id", "no-rel-snap"], { repoDir });
+  await assert.rejects(
+    () => runWinRelease(liveMissingSnapOpts, { run: noGcloudRun, log: () => {}, env: {} }),
+    /releaseSnapshot|release 档需要先烘 release 暖快照/,
+  );
+  assert.equal(gcloudCallsOnMissingSnap, 0);
+
   const reuseCmd = formatReuseDiskCommand(relOpts, "zan-win-sym-1-boot");
   assert.ok(reuseCmd.includes("--gn-profile release"));
   assert.ok(reuseCmd.includes("--upload-symbols"));
+  assert.equal(reuseCmd.includes("--deadline-minutes"), false);
 
   const surface = readPatchSurface(repoDir);
   const secretTok = "sntrys_super_secret_win_token_999";
+  const renderedDefault = renderVmStartupScript({
+    gcsBucket: "zan-build-afk-internal",
+    gcsPrefix: "win-release",
+    chromiumVersion: "161.0.9999.1",
+    expectedChromiumCommit: "a".repeat(40),
+    zanOwnedDirs: surface.zanOwnedDirs,
+    upstreamDirAdditions: surface.upstreamDirAdditions,
+    gnProfile: "default",
+    uploadSymbols: false,
+  });
+  validateBashSyntax(renderedDefault);
+  assert.equal(renderedDefault.includes("ensure-pgo-profile.mjs"), false, "default profile must not fetch PGO profile");
+
   const rendered = renderVmStartupScript({
     gcsBucket: "zan-build-afk-internal",
     gcsPrefix: "win-release",
@@ -897,6 +938,10 @@ test("gcp-win-release supports --gn-profile release and --upload-symbols (offlin
   });
   validateBashSyntax(rendered);
   assert.ok(rendered.includes('--profile "release" --force'));
+  const genArgsIdx = rendered.indexOf('/b/zan/engine/scripts/gen-args.mjs win /tmp/zan-args.gn --profile "release" --force');
+  const pgoIdx = rendered.indexOf('"$NODE_BIN" /b/zan/engine/scripts/ensure-pgo-profile.mjs --src /b/c/src --platform win32-x64');
+  const gnGenIdx = rendered.indexOf("gn gen out/Release");
+  assert.ok(genArgsIdx > 0 && pgoIdx > genArgsIdx && gnGenIdx > pgoIdx, "release startup script must run ensure-pgo-profile between gen-args and gn gen");
   assert.ok(rendered.includes('phase "package_host_symbols"'));
   assert.ok(
     rendered.indexOf('OK="true"') < rendered.indexOf('phase "package_host_symbols"'),
@@ -909,9 +954,13 @@ test("gcp-win-release supports --gn-profile release and --upload-symbols (offlin
   assert.equal(rendered.includes("SENTRY_AUTH_TOKEN"), false, "VM script must never reference SENTRY_AUTH_TOKEN");
   assert.equal(rendered.includes(secretTok), false, "startup script must never embed SENTRY_AUTH_TOKEN");
 
-  // Dry-run succeeds with --gn-profile release and --upload-symbols without invoking gcloud or leaking secrets.
+  // Dry-run succeeds with --gn-profile release and --upload-symbols when releaseSnapshot is configured, without invoking gcloud or leaking secrets.
+  const relOptsWithSnap = {
+    ...relOpts,
+    config: { ...relOpts.config, releaseSnapshot: "zan-linux-win-m159-release-warm-test" },
+  };
   const dryLogs = [];
-  const dryRes = await runWinRelease(relOpts, {
+  const dryRes = await runWinRelease(relOptsWithSnap, {
     run: (cmd, args, runOpts) => {
       if (cmd === "gcloud") throw new Error("gcloud must not be invoked during --dry-run");
       if (cmd === "git" && args.includes("--porcelain")) return "";
@@ -923,6 +972,7 @@ test("gcp-win-release supports --gn-profile release and --upload-symbols (offlin
   });
   assert.equal(dryRes.dryRun, true);
   assert.equal(dryRes.plan.gnProfile, "release");
+  assert.equal(dryRes.plan.snapshot, "zan-linux-win-m159-release-warm-test");
   assert.equal(dryRes.plan.uploadSymbols, true);
   assert.equal(dryRes.startupScript.includes(secretTok), false);
   assert.equal(dryLogs.join("\n").includes(secretTok), false);
@@ -931,6 +981,7 @@ test("gcp-win-release supports --gn-profile release and --upload-symbols (offlin
   const liveOpts = parseReleaseArgs(["--gn-profile", "release", "--upload-symbols", "--run-id", "sym-2"], {
     repoDir,
   });
+  liveOpts.config = { ...liveOpts.config, releaseSnapshot: "zan-linux-win-m159-release-warm-test" };
   const failFastRun = (cmd, args, runOpts) => {
     if (cmd === "gcloud") throw new Error("gcloud must not be called on fail-fast");
     if (cmd === "git" && args.includes("--porcelain")) return "";
@@ -952,6 +1003,7 @@ test("runWinRelease still publishes valid host.zip & manifest when optional host
     ["--ref", "HEAD", "--run-id", "corruptsym-1", "--out-dir", outDir, "--gn-profile", "release", "--upload-symbols"],
     { repoDir },
   );
+  opts.config = { ...opts.config, releaseSnapshot: "zan-linux-win-m159-release-warm-test" };
 
   // Build a valid minimal Windows host.zip matching verify-host-artifacts / finalizeWinHostArtifacts.
   const hostStage = path.join(tmp, "host-stage", "zan-host-win32-x64");
@@ -1260,4 +1312,197 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     /300 MiB.*CLOUDFLARE_ACCOUNT_ID/,
   );
   assert.equal(wranglerCalledOnOversize, false);
+});
+
+test("release cold-from-default-snapshot, save-snapshot, no-spot, machine-types, and 300m deadline", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-release-cold-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // Validation: --cold-from-default-snapshot requires --gn-profile release; invalid snapshot/machine-types fail closed.
+  assert.throws(
+    () => parseReleaseArgs(["--cold-from-default-snapshot"], { repoDir }),
+    /--cold-from-default-snapshot is only valid with --gn-profile release/,
+  );
+  assert.throws(
+    () => parseReleaseArgs(["--save-snapshot", "bad-snap-name"], { repoDir }),
+    /Invalid --save-snapshot/,
+  );
+  assert.throws(
+    () => parseReleaseArgs(["--machine-types", "bad_type"], { repoDir }),
+    /Invalid --machine-types/,
+  );
+
+  // Build minimal valid Windows host zip for mock GCS downloads.
+  const hostStage = path.join(tmp, "host-stage", "zan-host-win32-x64");
+  fs.mkdirSync(hostStage, { recursive: true });
+  fs.writeFileSync(path.join(hostStage, "chrome.exe"), "MZ-exe");
+  fs.writeFileSync(path.join(hostStage, "chrome.dll"), "MZ-dll");
+  fs.writeFileSync(path.join(hostStage, "chrome_elf.dll"), "MZ-elf");
+  const sampleZip = path.join(tmp, "sample-host.zip");
+  execFileSync("python3", [
+    "-c",
+    `import os, sys, zipfile
+root, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+  for fn in sorted(os.listdir(root)):
+    zf.write(os.path.join(root, fn), f"zan-host-win32-x64/{fn}")`,
+    hostStage,
+    sampleZip,
+  ]);
+  const sampleSha = execFileSync("shasum", ["-a", "256", sampleZip], { encoding: "utf8" }).split(/\s+/)[0];
+  const sampleBytes = fs.statSync(sampleZip).size;
+  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const snapName = "zan-linux-win-m159-release-warm-t1";
+
+  // 1) Existing snapshot with same name fails before creating disk/VM.
+  const existsOpts = parseReleaseArgs(
+    [
+      "--ref", "HEAD", "--run-id", "cold-dup-1", "--out-dir", path.join(tmp, "dup"),
+      "--gn-profile", "release", "--cold-from-default-snapshot", "--save-snapshot", snapName,
+    ],
+    { repoDir },
+  );
+  let diskOrVmCalled = false;
+  await assert.rejects(
+    () =>
+      runWinRelease(existsOpts, {
+        run: (cmd, args, runOpts) => {
+          if (cmd === "git" && args.includes("--porcelain")) return "";
+          if (cmd === "git" && args.includes("rev-parse")) return `${headSha}\n`;
+          if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
+          if (cmd === "gcloud") {
+            if (args[1] === "snapshots" && args[2] === "describe") return `${snapName}\n`;
+            diskOrVmCalled = true;
+            return "";
+          }
+          return "";
+        },
+        log: () => {},
+        sleep: () => {},
+        env: {},
+      }),
+    /already exists/,
+  );
+  assert.equal(diskOrVmCalled, false, "must fail before creating disk or VM when snapshot already exists");
+
+  // 2) Happy path: cold from default snapshot, --no-spot, custom machine-types, 300m deadline, save snapshot -> READY -> delete disk.
+  const okOpts = parseReleaseArgs(
+    [
+      "--ref", "HEAD", "--run-id", "cold-ok-1", "--out-dir", path.join(tmp, "ok"),
+      "--gn-profile", "release", "--cold-from-default-snapshot", "--save-snapshot", snapName,
+      "--no-spot", "--machine-types", "c2d-highcpu-112,c2d-highcpu-56", "--deadline-minutes", "300",
+    ],
+    { repoDir },
+  );
+  assert.equal(okOpts.deadlineMinutes, 300);
+  const events = [];
+  let createDiskArgs = null;
+  let createInstArgs = null;
+  let snapCreateArgs = null;
+  let snapDescribeCount = 0;
+
+  const makeMockRun = ({ failSnapCreate = false } = {}) => (cmd, args, runOpts) => {
+    if (cmd === "git" && args.includes("--porcelain")) return "";
+    if (cmd === "git" && args.includes("ls-tree")) return execFileSync(cmd, args, runOpts);
+    if (cmd === "git" && args.includes("show")) return execFileSync(cmd, args, runOpts);
+    if (cmd === "git" && args.includes("rev-parse")) {
+      if (args.includes("HEAD^{commit}")) return `${headSha}\n`;
+      return execFileSync(cmd, args, runOpts);
+    }
+    if (cmd === "git" && args.includes("archive")) {
+      fs.writeFileSync(args[args.indexOf("-o") + 1], "fake-tar-gz");
+      return "";
+    }
+    if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
+    if (cmd === "unzip") return execFileSync(cmd, args, runOpts);
+    if (path.basename(String(cmd)) === "pionc") return "";
+    if (cmd.endsWith("zan-release-tool")) return `${"a".repeat(64)}\n`;
+    if (cmd === "gcloud") {
+      if (args[1] === "snapshots" && args[2] === "describe") {
+        snapDescribeCount++;
+        if (snapDescribeCount === 1) {
+          const err = new Error("not found");
+          err.stderr = "NOT_FOUND";
+          throw err;
+        }
+        events.push("snapshots:describe:READY");
+        return "READY\n";
+      }
+      if (args[1] === "disks" && args[2] === "create") {
+        createDiskArgs = args;
+        return "";
+      }
+      if (args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[1] === "instances" && args[2] === "create") {
+        createInstArgs = args;
+        return "";
+      }
+      if (args[0] === "storage" && args[1] === "ls") return "gs://bucket/RESULT.json\n";
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/RESULT.json")) {
+        fs.writeFileSync(
+          args[3],
+          JSON.stringify({ runId: okOpts.runId, ok: true, hostSha256: sampleSha, hostBytes: sampleBytes }),
+        );
+        return "";
+      }
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/host.zip")) {
+        events.push("storage:cp:host.zip");
+        fs.copyFileSync(sampleZip, args[3]);
+        return "";
+      }
+      if (args[1] === "snapshots" && args[2] === "create") {
+        snapCreateArgs = args;
+        events.push("snapshots:create");
+        if (failSnapCreate) throw new Error("QUOTA_EXCEEDED");
+        return "";
+      }
+      if (args[1] === "disks" && args[2] === "delete") {
+        events.push("disks:delete");
+        return "";
+      }
+      return "";
+    }
+    return "";
+  };
+
+  const okRes = await runWinRelease(okOpts, { run: makeMockRun(), log: () => {}, sleep: () => {}, env: {} });
+  assert.equal(okRes.savedSnapshot, snapName);
+  assert.ok(createDiskArgs.includes(`--source-snapshot=projects/afk-internal/global/snapshots/${okOpts.config.snapshot}`));
+  assert.ok(createInstArgs.includes("--machine-type=c2d-highcpu-112"));
+  assert.equal(createInstArgs.includes("--provisioning-model=SPOT"), false, "--no-spot must omit --provisioning-model=SPOT");
+  assert.ok(createInstArgs.includes("--max-run-duration=18300s"), "300m deadline -> (300+5)*60 = 18300s");
+  assert.ok(snapCreateArgs.includes("--labels=zan-ci=true,zan-purpose=win-release-warm"));
+  assert.deepEqual(events, ["storage:cp:host.zip", "snapshots:create", "snapshots:describe:READY", "disks:delete"]);
+
+  // 3) Snapshot creation failure is non-fatal: result still ok with savedSnapshot=null, boot disk preserved, disk name logged.
+  snapDescribeCount = 0;
+  events.length = 0;
+  const failLogs = [];
+  const snapFailOpts = parseReleaseArgs(
+    [
+      "--ref", "HEAD", "--run-id", "cold-snapfail-1", "--out-dir", path.join(tmp, "snapfail"),
+      "--gn-profile", "release", "--cold-from-default-snapshot", "--save-snapshot", snapName, "--no-spot",
+    ],
+    { repoDir },
+  );
+  const failRun = (cmd, args, runOpts) => {
+    if (cmd === "gcloud" && args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/RESULT.json")) {
+      fs.writeFileSync(
+        args[3],
+        JSON.stringify({ runId: "cold-snapfail-1", ok: true, hostSha256: sampleSha, hostBytes: sampleBytes }),
+      );
+      return "";
+    }
+    return makeMockRun({ failSnapCreate: true })(cmd, args, runOpts);
+  };
+  const snapFailRes = await runWinRelease(snapFailOpts, {
+    run: failRun,
+    log: (m) => failLogs.push(m),
+    sleep: () => {},
+    env: {},
+  });
+  assert.equal(snapFailRes.savedSnapshot, null);
+  assert.equal(snapFailRes.snippet.sha256, sampleSha);
+  assert.equal(events.includes("disks:delete"), false, "boot disk must be preserved when snapshot creation fails");
+  assert.ok(failLogs.join("\n").includes("zan-win-cold-snapfail-1-boot"), "logs must include preserved boot disk name");
 });
