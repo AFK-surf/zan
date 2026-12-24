@@ -146,10 +146,14 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Unparseable dumpbin /exports row"):
             build_win_gpu.parse_dumpbin_exports(fwd)
 
-    def _fake_fetch_payload(self, gpu_pkg_dir: Path, *, ok: bool = True, source: str = "git", extra_gpu: bool = False) -> str:
+    def _fake_fetch_payload(self, gpu_pkg_dir: Path, *, ok: bool = True, source: str = "git", extra_gpu: bool = False,
+                            rev: str | None = None) -> str:
+        gpu_entry: dict[str, str] = {"name": "gpu", "canon_id": "gpu", "dir": str(gpu_pkg_dir), "source": source}
+        if rev is not None:
+            gpu_entry["rev"] = rev
         pkgs = [
             {"name": "host_gpu3d", "canon_id": "host_gpu3d", "dir": str(self.root / "ui/deps/invar/packages/host_gpu3d"), "source": "path"},
-            {"name": "gpu", "canon_id": "gpu", "dir": str(gpu_pkg_dir), "source": source},
+            gpu_entry,
         ]
         if extra_gpu:
             pkgs.append({"name": "gpu", "canon_id": "gpu2", "dir": str(gpu_pkg_dir), "source": source})
@@ -158,6 +162,15 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
     def test_resolve_gpu_native_uses_pionc_fetch_json_and_override(self):
         gpu_dir = self._populate_gpu_tree()
         gpu_pkg_dir = gpu_dir.parent
+        shell_root = self.root / "ui" / "packages" / "zan_shell"
+        shell_root.mkdir(parents=True, exist_ok=True)
+        (shell_root / "pion.lock").write_text(
+            "version = 1\n\n[[package]]\nname = \"gpu\"\n"
+            "git = \"https://github.com/AFK-surf/pion-native.git\"\n"
+            f"rev = \"{SAMPLE_GPU_REV}\"\n"
+            "subdir = \"packages/gpu\"\n",
+            encoding="utf-8",
+        )
 
         # 1. Explicit --gpu-native-dir or ZAN_GPU_NATIVE_DIR skips pionc completely.
         got_arg = build_win_gpu.resolve_gpu_native_dir(
@@ -176,7 +189,7 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         )
         self.assertEqual(got_env, gpu_dir.resolve())
 
-        # 2. Default resolves via `pionc fetch --locked --json packages/host_gpu3d` (respects --offline / PION_OFFLINE).
+        # 2. Default resolves via `pionc fetch --locked --json` from ui/packages/zan_shell (respects --offline / PION_OFFLINE).
         caller_cwd = self.root / "caller"
         caller_cwd.mkdir(parents=True, exist_ok=True)
         seen_calls: list[tuple[list[str], str]] = []
@@ -192,8 +205,8 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
             run=fake_fetch,
         )
         self.assertEqual(got, gpu_dir)
-        self.assertEqual(seen_calls[-1][0], ["mock-pionc", "fetch", "--locked", "--json", "packages/host_gpu3d"])
-        self.assertEqual(Path(seen_calls[-1][1]), self.root / "ui" / "deps" / "invar")
+        self.assertEqual(seen_calls[-1][0], ["mock-pionc", "fetch", "--locked", "--json"])
+        self.assertEqual(Path(seen_calls[-1][1]), shell_root)
 
         got_off = build_win_gpu.resolve_gpu_native_dir(
             self.root,
@@ -204,7 +217,7 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         self.assertEqual(got_off, gpu_dir)
         self.assertEqual(
             seen_calls[-1][0],
-            ["mock-pionc", "fetch", "--locked", "--json", "--offline", "packages/host_gpu3d"],
+            ["mock-pionc", "fetch", "--locked", "--json", "--offline"],
         )
 
         # 2b. Real default run_capture keeps stderr separate so stderr warnings do not corrupt JSON.
@@ -228,6 +241,51 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
             base_cwd=caller_cwd,
         )
         self.assertEqual(got_noisy, gpu_dir)
+
+        # 2c. Rejects gpu rev drift against ui/deps/invar/pion.lock (via JSON rev, checkout path, or zan_shell/pion.lock).
+        drifted_rev = "1111111111111111111111111111111111111111"
+        with self.assertRaisesRegex(RuntimeError, "gpu revision drift"):
+            build_win_gpu.resolve_gpu_native_dir(
+                self.root, env={}, base_cwd=self.root,
+                run=lambda cmd, **_: subprocess.CompletedProcess(
+                    cmd, 0, stdout=self._fake_fetch_payload(gpu_pkg_dir, rev=drifted_rev)
+                ),
+            )
+        drifted_dir = self._populate_gpu_native_dir(
+            self.root / "pion_cache" / "git" / "checkouts" / drifted_rev / "packages" / "gpu" / "native"
+        )
+        with self.assertRaisesRegex(RuntimeError, "gpu revision drift"):
+            build_win_gpu.resolve_gpu_native_dir(
+                self.root, env={}, base_cwd=self.root,
+                run=lambda cmd, **_: subprocess.CompletedProcess(
+                    cmd, 0, stdout=self._fake_fetch_payload(drifted_dir.parent)
+                ),
+            )
+        drifted_sparse = self._populate_gpu_native_dir(
+            self.root / "pion_cache" / "git" / "sparse" / drifted_rev / "packages" / "gpu" / "native"
+        )
+        with self.assertRaisesRegex(RuntimeError, "gpu revision drift"):
+            build_win_gpu.resolve_gpu_native_dir(
+                self.root, env={}, base_cwd=self.root,
+                run=lambda cmd, **_: subprocess.CompletedProcess(
+                    cmd, 0, stdout=self._fake_fetch_payload(drifted_sparse.parent)
+                ),
+            )
+        (shell_root / "pion.lock").write_text(
+            "version = 1\n\n[[package]]\nname = \"gpu\"\n"
+            f"rev = \"{drifted_rev}\"\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(RuntimeError, "gpu revision drift"):
+            build_win_gpu.resolve_gpu_native_dir(
+                self.root, env={}, base_cwd=self.root,
+                run=fake_fetch,
+            )
+        (shell_root / "pion.lock").write_text(
+            "version = 1\n\n[[package]]\nname = \"gpu\"\n"
+            f"rev = \"{SAMPLE_GPU_REV}\"\n",
+            encoding="utf-8",
+        )
 
         # 3. Rejects non-git gpu package, duplicate git gpu packages, error payloads, or missing files.
         with self.assertRaisesRegex(RuntimeError, "unique git-sourced 'gpu' package"):

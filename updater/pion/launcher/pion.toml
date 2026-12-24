@@ -3,6 +3,9 @@ name = "zan_launcher"
 version = "0.1.0"
 license = "MIT"
 
+[native]
+allow_deps = ["crypto_accel", "fs_ops", "win_ops"]
+
 [dependencies]
 zan_updater_core = { path = ".." }
 

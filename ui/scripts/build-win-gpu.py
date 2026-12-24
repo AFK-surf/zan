@@ -75,6 +75,48 @@ def _validate_gpu_native_dir(candidate: Path, *, origin: str) -> Path:
     return candidate
 
 
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_LOCK_KV_RE = re.compile(r'^\s*(name|rev)\s*=\s*"([^"]+)"\s*$')
+
+
+def _read_locked_gpu_rev(lock_path: Path) -> str | None:
+    if not lock_path.is_file():
+        return None
+    revs: set[str] = set()
+    cur_name: str | None = None
+    cur_rev: str | None = None
+
+    def flush() -> None:
+        if cur_name == "gpu" and cur_rev:
+            revs.add(cur_rev)
+
+    for line in lock_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped == "[[package]]":
+            flush()
+            cur_name = None
+            cur_rev = None
+            continue
+        m = _LOCK_KV_RE.match(line)
+        if m:
+            if m.group(1) == "name":
+                cur_name = m.group(2)
+            else:
+                cur_rev = m.group(2)
+    flush()
+    if len(revs) > 1:
+        raise RuntimeError(f"Conflicting 'gpu' revisions in {lock_path}: {sorted(revs)}")
+    return next(iter(revs), None)
+
+
+def _extract_checkout_rev(pkg_dir: Path) -> str | None:
+    parts = pkg_dir.parts
+    for i, part in enumerate(parts[:-1]):
+        if part in ("checkouts", "sparse") and _HEX40_RE.match(parts[i + 1]):
+            return parts[i + 1]
+    return None
+
+
 def resolve_gpu_native_dir(root: Path, *, env: Mapping[str, str],
                            base_cwd: Path | None = None,
                            gpu_native_dir: Path | str | None = None,
@@ -88,7 +130,7 @@ def resolve_gpu_native_dir(root: Path, *, env: Mapping[str, str],
             p = (cwd_anchor / p).resolve()
         return _validate_gpu_native_dir(p, origin="ZAN_GPU_NATIVE_DIR/--gpu-native-dir")
 
-    invar_root = root / "ui" / "deps" / "invar"
+    shell_root = root / "ui" / "packages" / "zan_shell"
     child_env = dict(env)
     if not child_env.get("PION_SRC") and (root / "ui" / "deps" / "pion" / "std" / "os" / "pion.toml").is_file():
         child_env["PION_SRC"] = str(root / "ui" / "deps" / "pion")
@@ -100,8 +142,7 @@ def resolve_gpu_native_dir(root: Path, *, env: Mapping[str, str],
     cmd = [pionc, "fetch", "--locked", "--json"]
     if use_offline:
         cmd.append("--offline")
-    cmd.append("packages/host_gpu3d")
-    proc = run(cmd, cwd=str(invar_root), env=child_env, merge_stderr=False, prefix="zan_gpu_fetch_")
+    proc = run(cmd, cwd=str(shell_root), env=child_env, merge_stderr=False, prefix="zan_gpu_fetch_")
     if proc.returncode != 0:
         detail = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
         raise RuntimeError(f"{' '.join(cmd)} failed (rc={proc.returncode}):\n{detail}")
@@ -122,7 +163,28 @@ def resolve_gpu_native_dir(root: Path, *, env: Mapping[str, str],
         )
     pkg_dir = Path(str(matches[0]["dir"]))
     if not pkg_dir.is_absolute():
-        pkg_dir = (invar_root / pkg_dir).resolve()
+        pkg_dir = (shell_root / pkg_dir).resolve()
+
+    invar_gpu_rev = _read_locked_gpu_rev(root / "ui" / "deps" / "invar" / "pion.lock")
+    if invar_gpu_rev is not None:
+        shell_gpu_rev = _read_locked_gpu_rev(shell_root / "pion.lock")
+        if shell_gpu_rev is not None and shell_gpu_rev != invar_gpu_rev:
+            raise RuntimeError(
+                f"gpu revision drift: ui/packages/zan_shell/pion.lock pins {shell_gpu_rev}, "
+                f"but ui/deps/invar/pion.lock pins {invar_gpu_rev}"
+            )
+        json_rev = str(matches[0].get("rev") or "").strip()
+        if json_rev and json_rev != invar_gpu_rev:
+            raise RuntimeError(
+                f"gpu revision drift: pionc fetch resolved rev {json_rev}, "
+                f"but ui/deps/invar/pion.lock pins {invar_gpu_rev}"
+            )
+        checkout_rev = _extract_checkout_rev(pkg_dir)
+        if checkout_rev is not None and checkout_rev != invar_gpu_rev:
+            raise RuntimeError(
+                f"gpu revision drift: pionc fetch resolved checkout {checkout_rev}, "
+                f"but ui/deps/invar/pion.lock pins {invar_gpu_rev}"
+            )
     return _validate_gpu_native_dir(pkg_dir / "native", origin="pionc fetch --locked --json")
 
 

@@ -3,6 +3,9 @@ name = "zan_shell"
 version = "0.1.0"
 license = "MIT"
 
+[native]
+allow_deps = ["gpu"]
+
 [link]
 c_sources = ["src/zan_invar_bridge.c"]
 cc_flags = ["-O2", "-DZAN_SHELL_EXPORT_DIAG=1", "-I../../../engine/overlay/chrome/browser/ui/zan"]

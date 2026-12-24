@@ -371,6 +371,15 @@ try {
   Assert-Eq $LASTEXITCODE 0 "T15a: git archive $v0514Rev updater/pion"
   & tar -xf $v0514Tar -C $v0514Src | Out-Host
   Assert-Eq $LASTEXITCODE 0 "T15a: extract v0.5.14 updater/pion"
+  $v0514Manifest = Join-Path $v0514Src "updater\pion\updater_e2e\pion.toml"
+  $v0514ManifestText = Get-Content -Raw -Path $v0514Manifest
+  if ($v0514ManifestText -notmatch '(?m)^\[native\]\s*$') {
+    [System.IO.File]::AppendAllText(
+      $v0514Manifest,
+      "`n[native]`nallow_deps = [`"crypto_accel`", `"fs_ops`", `"win_ops`"]`n",
+      [System.Text.UTF8Encoding]::new($false)
+    )
+  }
   $v0514UpdaterBin = Join-Path $work "zan-updater-v0514-e2e.exe"
   & $env:PIONC build --locked (Join-Path $v0514Src "updater\pion\updater_e2e") -o $v0514UpdaterBin | Out-Host
   Assert-Eq $LASTEXITCODE 0 "T15a: build real v0.5.14 updater_e2e"
