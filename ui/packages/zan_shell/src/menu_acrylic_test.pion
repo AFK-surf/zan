@@ -731,7 +731,7 @@ test "Windows page menu: a refusal of the rested card's exact rect paints that v
       let (x,y,w,hh)=card.rect()
       let actual=(x,y,w,hh,CTX_CARD_R*card.drawn_scale())
       let ground=r2_card(t)
-      let last=zan_menu_backdrops.get(ui::current_window_id()).unwrap_or( ZanMenuBackdrop::{rect:ZAN_MENU_NO_BACKDROP,cards:0,clear_hook:-1,live:false} ).rect
+      let last=zan_menu_backdrops.get(ui::current_window_id()).unwrap_or( ZanMenuBackdrop::{rect:ZAN_MENU_NO_BACKDROP,owner:0,gen:0,pending_clear_gen:0,cards:0,clear_hook:-1,live:false} ).rect
       records.push("pass=\{pass} frame=\{i} actual=\{ma_s(actual)} held=\{ma_s(last)} ground=\{ground} calls=[\{r2_dump(asked)}]")
       if pass==1 && ma_solid_asks(asked)>0 && ma_last(asked)==ZAN_MENU_NO_BACKDROP && ground!=sidebar_menu_ground_for(false) { wrong+=1 }
     }

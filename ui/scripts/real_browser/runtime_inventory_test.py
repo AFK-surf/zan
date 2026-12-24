@@ -79,6 +79,14 @@ class ReceiptsTest(unittest.TestCase):
         self.assertEqual(direct_methods(rows, "sidebar"), ["openCommandOverlay"])
         self.assertEqual(direct_methods(rows + ["sidebar\tdirect\ttoggleSidebar"], "sidebar"),
                          ["openCommandOverlay", "toggleSidebar"])
+        self.assertEqual(
+            direct_methods(
+                ["overlay\tdirect\texecuteCommand", "overlay\tdirect\toverlayClose",
+                 "overlay\tdirect\toverlayGlassRegion"],
+                "overlay",
+            ),
+            ["executeCommand", "overlayClose"],
+        )
         state, label = "app-menu", "Open a New Tab"
         for extra, ok in (("", True), ("toggleSidebar", False)):
             with self.subTest(extra=extra), TemporaryDirectory() as profile:
@@ -100,6 +108,36 @@ class ReceiptsTest(unittest.TestCase):
                             stream.write("sidebar\tdirect\tsetSidebarTransientOpen\n")
                             if extra:
                                 stream.write(f"sidebar\tdirect\t{extra}\n")
+                    trace.finish()
+
+                if ok:
+                    press()
+                    self.assertEqual(len(trace.observed), 1)
+                else:
+                    with self.assertRaisesRegex(AssertionError, extra):
+                        press()
+
+        for extra, ok in (("", True), ("createTab", False)):
+            with self.subTest(overlay_extra=extra), TemporaryDirectory() as profile:
+                browser = SimpleNamespace(profile=Path(profile), proc=None)
+                path = browser.profile / "native-actions.tsv"
+                trace = ActionTrace()
+                trace.reviewed = table(
+                    ["case_hist\tsettings-chromium\tButton/Open History\t0\tactivate\texecuteCommand,overlayClose"]
+                )
+
+                def wait(description, observe, proc):
+                    if not observe():
+                        raise TimeoutError(description)
+
+                def press():
+                    with trace.input(browser, "case_hist", "settings-chromium", "Button", "Open History", wait):
+                        with path.open("a", encoding="utf8") as stream:
+                            stream.write("overlay\tdirect\texecuteCommand\n")
+                            stream.write("overlay\tdirect\toverlayClose\n")
+                            stream.write("overlay\tdirect\toverlayGlassRegion\n")
+                            if extra:
+                                stream.write(f"overlay\tdirect\t{extra}\n")
                     trace.finish()
 
                 if ok:

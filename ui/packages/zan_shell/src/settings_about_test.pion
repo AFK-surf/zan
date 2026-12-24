@@ -26,9 +26,10 @@ fn about_open(
   h : Double,
   ov_scope~ : String = "about",
   calls~ : Array[String] = [],
+  page_in_canvas~ : Bool = false,
 ) -> ui::Tester {
   let store = SidebarStore::new(id, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=w, h=h, theme=lg::ui_theme)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=page_in_canvas) }, w=w, h=h, theme=lg::ui_theme)
   t.draw()
   store.apply_snapshot(parse_snapshot_json(about_snapshot(dark, update_state, ov_scope=ov_scope)))
   t.run_for(300.0)
@@ -102,12 +103,14 @@ test "Settings About shows whole in its default dialog with its 24pt foot margin
     ts.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-settings-about-short")
     ts.dispose()
 
-    // 3. Common laptop heights (720, 768, 800pt): the dialog's glass stays within the default 45% of the window with
-    // no fault (its height yields to the window, About scrolling if it must), and an 800pt window still shows About whole.
+    // 3. Common laptop heights (720, 768, 800pt): in offscreen `page_in_canvas=true`, the dialog's painted lg glass
+    // stays within the default 45% of the window with no fault (its height yields to the window, About scrolling if
+    // it must), and an 800pt window still shows About whole.
     for h in [720.0, 768.0, 800.0] {
       for dark in [false, true] {
         let tag = "1280x\{h} " + (if dark { "dark" } else { "light" })
-        let tw = about_open(18791, dark, "up-to-date", 1280.0, h)
+        let tw = about_open(18791, dark, "up-to-date", 1280.0, h, page_in_canvas=true)
+        debug_assert(lg::count_liquid_glass(tw) == 1, "\{tag}: Painted Settings must emit 1 lg glass shell to audit")
         let faults = lg::audit_glass(tw, label="zan-settings-about-" + tag)
         debug_assert(faults.length() == 0, "\{tag}: Settings' glass must stay within 45% of the window with no fault: \{faults.join("; ")}")
         if h == 800.0 {

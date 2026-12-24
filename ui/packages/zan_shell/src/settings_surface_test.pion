@@ -1,0 +1,555 @@
+// Native system glass (macOS `overlayGlassRegion`) and Windows 11 Acrylic (`hostapi::set_window_backdrop_rect`)
+// for the Settings dialog (`build_settings_panel` + `zan_settings_surface`), plus opaque `Solid` fallback when
+// backdrop is refused or unavailable, and `Painted` offscreen canvas compatibility (`page_in_canvas=true`).
+// Mock host, `ui::Tester`.
+
+import "hostapi"
+import "json"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn sgs_snapshot(dark : Bool, open : Bool, seq : Int, intent~ : String = "settings", ov_scope~ : String = "all") -> String {
+  "{\"windowId\":\"w-ss\",\"darkMode\":\{dark},\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://docs.example/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":\{open},\"seq\":\{seq},\"intent\":\"\{intent}\",\"scope\":\"\{ov_scope}\",\"initialQuery\":\"\"}}"
+}
+
+fn sgs_mru_snapshot(dark : Bool, seq : Int, selected~ : Int = 0) -> String {
+  "{\"windowId\":\"w-ss\",\"darkMode\":\{dark},\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://docs.example/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"Mail\",\"url\":\"https://mail.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":\{seq},\"intent\":\"mruSwitcher\",\"mruSwitcher\":{\"selectedIndex\":\{selected},\"items\":[{\"tabId\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"host\":\"docs.example\"},{\"tabId\":2,\"title\":\"Mail\",\"url\":\"https://mail.example/\",\"host\":\"mail.example\"}]}}}"
+}
+
+fn sgs_open_tester(
+  id : Int,
+  calls : Array[String],
+  w~ : Double = 1280.0,
+  h~ : Double = 900.0,
+  dark~ : Bool = false,
+  platform~ : Int = 0,
+  canvas~ : Bool = false,
+) -> (SidebarStore, ui::Tester) {
+  let itself : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+  let req = signals::ref_new(0L)
+  let store = SidebarStore::new(id, fn(m : String, p : String) {
+    req.v += 1L
+    if itself.v is Some(s) { s.track_invoke(req.v, m) }
+    calls.push(m + ":" + p)
+  }, fn(_, _, _, _) { () })
+  itself.v = Some(store)
+  store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, false, 0)))
+  let t = ui::Tester::tree(fn(root) {
+    build_overlay_view(root, store, page_in_canvas=canvas)
+    root.owns(fn() { itself.v = None }) |> ignore
+  }, w=w, h=h, dark=dark, theme=lg::ui_theme, fanout_limit=64, platform=platform)
+  t.draw()
+  calls.clear()
+  (store, t)
+}
+
+fn sgs_glass_calls(calls : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for c in calls {
+    if c.starts_with("overlayGlassRegion:") {
+      out.push(c.slice(19, c.length()))
+    }
+  }
+  calls.clear()
+  out
+}
+
+fn sgs_parse_region(raw : String) -> (Int, Int, Int, Int, Int, Int, Int) {
+  match json::parse(raw) {
+    Ok(v) => (
+      jv_int(v, "seq", -1),
+      jv_int(v, "x", -1),
+      jv_int(v, "y", -1),
+      jv_int(v, "w", -1),
+      jv_int(v, "h", -1),
+      jv_int(v, "r", -1),
+      jv_int(v, "a", -1),
+    )
+    Err(_) => (-1, -1, -1, -1, -1, -1, -1)
+  }
+}
+
+/// The Settings dialog's nav veil ground as drawn (the largest rounded box at `SETTINGS_DIALOG_RADIUS` with a non-zero ground).
+fn sgs_veil_ground(t : ui::Tester) -> Int64 {
+  let mut best = 0.0
+  let mut ground = 0L
+  for d in t.drawn() {
+    if d.radius == shell_ui::SETTINGS_DIALOG_RADIUS && d.ground != 0L && d.w * d.h > best {
+      best = d.w * d.h
+      ground = d.ground
+    }
+  }
+  ground
+}
+
+/// The MRU switcher's wash ground as drawn.
+fn sgs_mru_wash_ground(t : ui::Tester) -> Int64 {
+  let mut best = 0.0
+  let mut ground = 0L
+  for d in t.drawn() {
+    if d.radius == shell_ui::MRU_SWITCHER_RADIUS && d.ground != 0L && d.w * d.h > best {
+      best = d.w * d.h
+      ground = d.ground
+    }
+  }
+  ground
+}
+
+test "settings surface: all 4 materials x light/dark contrast holds across primary, dimmed (rest+hover), icons (rest+hover), and filter placeholder (rest+focus)" {
+  // Guard against light backdrop veils regressing to near-opaque slabs.
+  let light_glass_alpha = shell_ui::settings_nav_veil(shell_ui::SettingsMaterial::SystemGlass, false) & 0xFFL
+  let light_acrylic_alpha = shell_ui::settings_nav_veil(shell_ui::SettingsMaterial::Acrylic, false) & 0xFFL
+  debug_assert(light_glass_alpha <= 0xB8L, "light SystemGlass alpha \{light_glass_alpha} must be <= 0xB8")
+  debug_assert(light_acrylic_alpha <= 0xCCL, "light Acrylic alpha \{light_acrylic_alpha} must be <= 0xCC")
+
+  for dark in [false, true] {
+    let sf = lg::surface_for(dark)
+    let solid = shell_ui::settings_nav_veil(shell_ui::SettingsMaterial::Solid, dark)
+    debug_assert((solid & 0xFFL) == 0xFFL, "Solid veil must be 100% opaque (0xFF): dark=\{dark} veil=\{solid}")
+    let hover_half = lg::alpha(shell_ui::shell_wash_hover(dark), 0.5)
+    let filter_rest = if dark { shell_ui::shell_wash(dark) } else { 0xFFFFFF80L }
+    let filter_focus = if dark { 0xFFFFFF24L } else { 0xFFFFFFD9L }
+
+    for mat in [
+      shell_ui::SettingsMaterial::Solid,
+      shell_ui::SettingsMaterial::SystemGlass,
+      shell_ui::SettingsMaterial::Acrylic,
+    ] {
+      let veil = shell_ui::settings_nav_veil(mat, dark)
+      let dimmed_ink = shell_ui::settings_nav_dimmed_ink(mat, dark)
+      let muted_ink = shell_ui::settings_nav_muted_ink(mat, dark)
+      if mat != shell_ui::SettingsMaterial::Solid {
+        debug_assert((veil & 0xFFL) < 0xFFL, "backdrop veil must remain translucent: dark=\{dark} veil=\{veil}")
+      }
+      for page in [0x000000FFL, 0xFFFFFFFFL] {
+        let bg = lg::over(page, veil)
+        let bg_hov = lg::over(bg, hover_half)
+        let bg_fr = lg::over(bg, filter_rest)
+        let bg_ff = lg::over(bg, filter_focus)
+        debug_assert(ui::contrast_ratio(sf.ink, bg) >= 4.5, "dark=\{dark} page=\{page}: primary ink rest < 4.5")
+        debug_assert(ui::contrast_ratio(sf.ink, bg_hov) >= 4.5, "dark=\{dark} page=\{page}: primary ink hover < 4.5")
+        debug_assert(ui::contrast_ratio(dimmed_ink, bg) >= 4.5, "dark=\{dark} page=\{page}: dimmed ink rest < 4.5")
+        debug_assert(ui::contrast_ratio(dimmed_ink, bg_hov) >= 4.5, "dark=\{dark} page=\{page}: dimmed ink hover < 4.5")
+        debug_assert(ui::contrast_ratio(muted_ink, bg) >= 4.5, "dark=\{dark} page=\{page}: unselected icon rest < 4.5")
+        debug_assert(ui::contrast_ratio(muted_ink, bg_hov) >= 4.5, "dark=\{dark} page=\{page}: unselected icon hover < 4.5")
+        debug_assert(ui::contrast_ratio(muted_ink, bg_fr) >= 4.5, "dark=\{dark} page=\{page}: filter placeholder rest < 4.5")
+        debug_assert(ui::contrast_ratio(muted_ink, bg_ff) >= 4.5, "dark=\{dark} page=\{page}: filter placeholder focus < 4.5")
+        let (clr_rest, clr_hov) = shell_ui::settings_filter_clear_fills(mat, dark)
+        for fbg in [bg_fr, bg_ff] {
+          debug_assert(ui::contrast_ratio(muted_ink, lg::over(fbg, clr_rest)) >= 4.5, "dark=\{dark} page=\{page}: filter clear rest < 4.5")
+          debug_assert(ui::contrast_ratio(muted_ink, lg::over(fbg, clr_hov)) >= 4.5, "dark=\{dark} page=\{page}: filter clear hover < 4.5")
+        }
+      }
+    }
+    // Painted preserves original offscreen values.
+    let painted = shell_ui::settings_nav_veil(shell_ui::SettingsMaterial::Painted, dark)
+    debug_assert(painted == (if dark { 0x1C1C1EB3L } else { 0xDFE2E9EBL }), "Painted veil must preserve exact offscreen value")
+    let glass_tint = if dark { 0x20202080L } else { 0xFDFCFD80L }
+    let painted_dim = shell_ui::settings_nav_dimmed_ink(shell_ui::SettingsMaterial::Painted, dark)
+    for page in [0x000000FFL, 0xFFFFFFFFL] {
+      let bg = lg::over(lg::over(page, glass_tint), painted)
+      debug_assert(ui::contrast_ratio(sf.ink, bg) >= 4.5, "Painted dark=\{dark} page=\{page}: ink contrast < 4.5")
+      if dark || page == 0xFFFFFFFFL {
+        debug_assert(ui::contrast_ratio(painted_dim, bg) >= 4.5, "Painted dark=\{dark} page=\{page}: dimmed ink < 4.5")
+      }
+    }
+    let canvas_bg = lg::over(lg::over(sf.canvas, glass_tint), painted)
+    debug_assert(ui::contrast_ratio(painted_dim, canvas_bg) >= 4.5, "Painted dark=\{dark} over canvas: dimmed ink >= 4.5")
+  }
+}
+
+test "settings surface on macOS: opening animation stays inside card bounds, odd-window 0pt alignment, warm keep-alive invalidates backed state, arc_import drops late reply" {
+  with_zan_test_globals(fn() {
+    let mut id = 21100
+    for dark in [false, true] {
+      id += 1
+      let solid = shell_ui::settings_nav_veil(shell_ui::SettingsMaterial::Solid, dark)
+      let glass = shell_ui::settings_nav_veil(shell_ui::SettingsMaterial::SystemGlass, dark)
+      let calls : Array[String] = []
+      let (store, t) = sgs_open_tester(id, calls, w=1280.0, h=900.0, dark=dark, platform=0)
+
+      // 1. Opening animation frame: glass stays strictly inside visible dialog bounds and has a < 100 (no full-size overflow).
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, true, 1)))
+      t.frame(ms=16.0)
+      let anim_calls = sgs_glass_calls(calls)
+      debug_assert(anim_calls.length() >= 1, "macOS dark=\{dark}: opening animation frame should emit glass region")
+      let (aseq, ax, ay, aw, ah, ar, aa) = sgs_parse_region(anim_calls[anim_calls.length() - 1])
+      let (dx, dy, dw, dh) = t.get(view::Role::Dialog, label="Settings").rect
+      debug_assert(aseq == 1 && aa > 0 && aa < 100, "macOS dark=\{dark}: mid-open alpha must fade in (got a=\{aa})")
+      debug_assert(
+        ax.to_double() >= dx - 0.01 && ay.to_double() >= dy - 0.01 && (ax + aw).to_double() <= dx + dw + 0.01 && (ay + ah).to_double() <= dy + dh + 0.01 && ar <= 20,
+        "macOS dark=\{dark}: mid-open glass (\{ax},\{ay},\{aw},\{ah},r=\{ar}) must not overflow visible card (\{dx},\{dy},\{dw},\{dh})",
+      )
+
+      // Settle at full size: a=100, exact rect, stays Solid until host replies "true".
+      t.run_for(300.0)
+      t.draw()
+      let settled_calls = sgs_glass_calls(calls)
+      let expected_rect = "{\"seq\":1,\"x\":272,\"y\":138,\"w\":736,\"h\":624,\"r\":20,\"dark\":\{dark},\"a\":100}"
+      debug_assert(settled_calls.length() >= 1 && settled_calls[settled_calls.length() - 1] == expected_rect, "macOS dark=\{dark}: settled payload " + settled_calls.join(", "))
+      debug_assert(sgs_veil_ground(t) == solid, "macOS dark=\{dark}: solid before reply")
+      debug_assert(lg::count_liquid_glass(t) == 0, "macOS dark=\{dark}: zero painted lg glass in clear overlay")
+
+      // 2. Host accepts -> switches to SystemGlass with 0 contrast faults.
+      mrx_glass_answer(store, true, "true")
+      t.draw()
+      debug_assert(sgs_veil_ground(t) == glass, "macOS dark=\{dark}: SystemGlass after true reply")
+      debug_assert(t.contrast_faults().length() == 0, "macOS dark=\{dark} SystemGlass contrast: " + t.contrast_faults().join("; "))
+
+      // 3. Closing Settings (warm keep-alive) immediately resets backed=false and releases (0,0,0,0).
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, false, 1)))
+      t.draw()
+      let closed = sgs_glass_calls(calls)
+      let release_1 = "{\"seq\":1,\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"r\":20,\"dark\":false,\"a\":100}"
+      debug_assert(closed.length() == 1 && closed[0] == release_1, "macOS dark=\{dark}: close must release immediately: " + closed.join(", "))
+      debug_assert(!store.settings_glass_backed.untracked(), "macOS dark=\{dark}: close must clear settings_glass_backed")
+
+      // 4. Reopening warm-mounted Settings with seq=2 MUST stay Solid before reply arrives, then SystemGlass after "true".
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, true, 2)))
+      t.run_for(300.0)
+      t.draw()
+      let reopened = sgs_glass_calls(calls)
+      debug_assert(
+        reopened.length() >= 1 && reopened[reopened.length() - 1] == "{\"seq\":2,\"x\":272,\"y\":138,\"w\":736,\"h\":624,\"r\":20,\"dark\":\{dark},\"a\":100}",
+        "macOS dark=\{dark}: reopen seq=2 payload: " + reopened.join(", "),
+      )
+      debug_assert(sgs_veil_ground(t) == solid, "macOS dark=\{dark}: reopen seq=2 must stay Solid before host reply")
+      mrx_glass_answer(store, true, "true")
+      t.draw()
+      debug_assert(sgs_veil_ground(t) == glass, "macOS dark=\{dark}: backed on seq=2 after reply")
+
+      // 5. Same seq=2 entering Import from Arc (`arc_import.step = 1`): immediately Solid + release, AND late "true"
+      //    reply from before `step = 1` is discarded!
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, true, 2)))
+      // Queue a fresh pending request on seq=2 by toggling dark briefly before entering arc_import.
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(!dark, true, 2)))
+      t.draw()
+      let _ = sgs_glass_calls(calls)
+      let pre_import_asks = mrx_glass_asks(store)
+      debug_assert(pre_import_asks.length() >= 1, "macOS dark=\{dark}: pending ask before arc_import")
+      let late_req_id = pre_import_asks[pre_import_asks.length() - 1]
+
+      store.arc_import.set(ArcImport::{ ..store.arc_import.untracked(), step: 1 })
+      t.draw()
+      let import_rel = sgs_glass_calls(calls)
+      let release_2 = "{\"seq\":2,\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"r\":20,\"dark\":false,\"a\":100}"
+      debug_assert(import_rel.length() == 1 && import_rel[0] == release_2, "macOS dark=\{dark}: arc_import step=1 must release: " + import_rel.join(", "))
+      debug_assert(!store.settings_glass_backed.untracked(), "macOS dark=\{dark}: arc_import step=1 must clear settings_glass_backed")
+
+      // Late "true" reply arrives while in arc_import (same seq=2!): must be ignored.
+      store.handle_invoke_reply(late_req_id, true, "true")
+      t.draw()
+      debug_assert(!store.settings_glass_backed.untracked(), "macOS dark=\{dark}: late true reply during arc_import must be ignored")
+
+      // Returning from Import from Arc (`step = 0`) stays Solid until new ask is answered, then refusal -> Solid.
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, true, 2)))
+      store.arc_import.set(ArcImport::{ ..store.arc_import.untracked(), step: 0 })
+      t.run_for(300.0)
+      t.draw()
+      let back = sgs_glass_calls(calls)
+      debug_assert(back.length() >= 1 && back[back.length() - 1].starts_with("{\"seq\":2,\"x\":272,"), "macOS dark=\{dark}: arc_import step=0 re-asks: " + back.join(", "))
+      debug_assert(sgs_veil_ground(t) == solid, "macOS dark=\{dark}: solid after returning from arc_import before reply")
+      mrx_glass_answer(store, true, "false")
+      t.draw()
+      debug_assert(sgs_veil_ground(t) == solid && store.status_notice.untracked() == "", "macOS dark=\{dark}: refusal falls back to Solid")
+      debug_assert(t.contrast_faults().length() == 0, "macOS dark=\{dark} Solid contrast: " + t.contrast_faults().join("; "))
+
+      // 6. Stale seq reply is ignored; only current seq reply updates settings_glass_backed.
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, true, 3)))
+      t.draw()
+      let asks3 = mrx_glass_asks(store)
+      let req3 = asks3[asks3.length() - 1]
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, true, 4)))
+      t.draw()
+      let _ = sgs_glass_calls(calls)
+      let asks4 = mrx_glass_asks(store)
+      let req4 = asks4[asks4.length() - 1]
+      store.handle_invoke_reply(req3, true, "true")
+      t.draw()
+      debug_assert(sgs_veil_ground(t) == solid, "macOS dark=\{dark}: stale seq=3 reply must be ignored")
+      store.handle_invoke_reply(req4, true, "true")
+      t.draw()
+      debug_assert(sgs_veil_ground(t) == glass, "macOS dark=\{dark}: current seq=4 reply activates SystemGlass")
+
+      // 7. Disposing while open releases seq=4.
+      t.dispose()
+      let disposed = sgs_glass_calls(calls)
+      debug_assert(
+        disposed.length() == 1 && disposed[0] == "{\"seq\":4,\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"r\":20,\"dark\":false,\"a\":100}",
+        "macOS dark=\{dark}: dispose releases seq=4: " + disposed.join(", "),
+      )
+    }
+
+    // 8. Odd-sized window (1281x901) & fractional-height window (1001x705): rendered Dialog 4 edges match
+    //    overlayGlassRegion (x, y, w, h) with 0.0pt delta.
+    for dims in [(1281.0, 901.0, 21150), (1001.0, 705.0, 21151)] {
+      let (ww, wh, tid) = dims
+      let odd_calls : Array[String] = []
+      let (odd_store, odd_t) = sgs_open_tester(tid, odd_calls, w=ww, h=wh, dark=false, platform=0)
+      odd_store.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, true, 1)))
+      odd_t.run_for(300.0)
+      odd_t.draw()
+      let odd_glass = sgs_glass_calls(odd_calls)
+      debug_assert(odd_glass.length() >= 1, "\{ww}x\{wh}: expected overlayGlassRegion")
+      let (_, gx, gy, gw, gh, gr, ga) = sgs_parse_region(odd_glass[odd_glass.length() - 1])
+      let (ox, oy, ow, oh) = odd_t.get(view::Role::Dialog, label="Settings").rect
+      debug_assert(
+        (ox - gx.to_double()).abs() < 0.001 && (oy - gy.to_double()).abs() < 0.001 && (ow - gw.to_double()).abs() < 0.001 && (oh - gh.to_double()).abs() < 0.001 && gr == 20 && ga == 100,
+        "\{ww}x\{wh} alignment mismatch: dialog=(\{ox},\{oy},\{ow},\{oh}) vs glass=(\{gx},\{gy},\{gw},\{gh},r=\{gr},a=\{ga})",
+      )
+      odd_t.dispose()
+    }
+
+    // 9. Cross-intent ID collision guard: late MRU seq=1 "true" reply must NEVER mark Settings seq=2 (epoch=1) backed.
+    let col_calls : Array[String] = []
+    let (col_store, col_t) = sgs_open_tester(21152, col_calls, w=1280.0, h=900.0, dark=false, platform=0)
+    col_store.apply_snapshot(parse_snapshot_json(sgs_mru_snapshot(false, 1, selected=0)))
+    col_t.draw()
+    let mru_asks = mrx_glass_asks(col_store)
+    debug_assert(mru_asks.length() >= 1, "cross-intent: expected pending MRU seq=1 ask")
+    let mru_req_id = mru_asks[0]
+    let _ = sgs_glass_calls(col_calls)
+    col_store.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, true, 2)))
+    col_t.run_for(300.0)
+    col_t.draw()
+    let all_asks = mrx_glass_asks(col_store)
+    debug_assert(all_asks.length() >= 2, "cross-intent: expected pending Settings seq=2 ask alongside MRU")
+    let settings_req_id = all_asks[all_asks.length() - 1]
+    // Settings itself refused, then late MRU seq=1 "true" arrives: Settings must stay Solid!
+    col_store.handle_invoke_reply(settings_req_id, true, "false")
+    col_store.handle_invoke_reply(mru_req_id, true, "true")
+    col_t.draw()
+    debug_assert(!col_store.settings_glass_backed.untracked(), "cross-intent: late MRU seq=1 true must not set settings_glass_backed")
+    debug_assert(
+      sgs_veil_ground(col_t) == shell_ui::settings_nav_veil(shell_ui::SettingsMaterial::Solid, false),
+      "cross-intent: Settings must remain Solid after late MRU true reply",
+    )
+    col_t.dispose()
+  })
+}
+
+test "settings surface on Windows: Acrylic accept, live transparency-disable fallback, dormant Settings never clobbers MRU Acrylic, and zero overlayGlassRegion" {
+  with_zan_test_globals(fn() {
+    let mut id = 21200
+    for dark in [false, true] {
+      id += 1
+      let solid = shell_ui::settings_nav_veil(shell_ui::SettingsMaterial::Solid, dark)
+      let acrylic = shell_ui::settings_nav_veil(shell_ui::SettingsMaterial::Acrylic, dark)
+      let calls : Array[String] = []
+      let (store, t) = sgs_open_tester(id, calls, w=1280.0, h=900.0, dark=dark, platform=3)
+      let accept = signals::ref_new(true)
+      let asked : Array[(Double, Double, Double, Double, Double)] = []
+      let appearances : Array[Int] = []
+      let h = hostapi::host()
+      h.set_window_backdrop_rect = Some(fn(x, y, w, hh, r) {
+        asked.push((x, y, w, hh, r))
+        !(w > 0.0 && hh > 0.0) || accept.v
+      })
+      h.set_window_backdrop_appearance = Some(fn(code) {
+        appearances.push(code)
+        true
+      })
+      hostapi::set_host(h)
+
+      // 1. Open -> sets backdrop rect, settles at full dialog rect with r=20, renders Acrylic.
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, true, 1)))
+      t.run_for(350.0)
+      t.draw()
+      let expected_code = if dark { 1 } else { 0 }
+      debug_assert(ma_solid_asks(asked) >= 1, "Win dark=\{dark}: asked for backdrop rect")
+      debug_assert(appearances.length() >= 1 && appearances[appearances.length() - 1] == expected_code, "Win dark=\{dark}: appearance code=\{expected_code}")
+      let settled = ma_last(asked)
+      debug_assert(
+        (settled.2 - 736.0).abs() <= 1.0 && (settled.3 - 624.0).abs() <= 1.0 && (settled.4 - 20.0).abs() <= 0.1,
+        "Win dark=\{dark}: settled backdrop rect " + ma_s(settled),
+      )
+      debug_assert(sgs_veil_ground(t) == acrylic, "Win dark=\{dark}: Acrylic veil when accepted")
+      debug_assert(lg::count_liquid_glass(t) == 0, "Win dark=\{dark}: zero painted lg glass in clear overlay")
+      debug_assert(t.contrast_faults().length() == 0, "Win dark=\{dark} Acrylic contrast: " + t.contrast_faults().join("; "))
+
+      // 2. Runtime transparency-disable fallback (WM_SETTINGCHANGE / WM_DISPLAYCHANGE / WM_DWMCOMPOSITIONCHANGED):
+      //    while Settings stays open at the exact same rect and seq, host starts returning false -> immediate Solid!
+      accept.v = false
+      t.draw()
+      debug_assert(sgs_veil_ground(t) == solid, "Win dark=\{dark}: runtime transparency disable must immediately fall back to Solid")
+      debug_assert(ma_last(asked) == (0.0, 0.0, 0.0, 0.0, 0.0), "Win dark=\{dark}: runtime disable must clear backdrop: " + ma_s(ma_last(asked)))
+      debug_assert(t.contrast_faults().length() == 0, "Win dark=\{dark} Solid contrast after runtime disable: " + t.contrast_faults().join("; "))
+
+      // 3. Reopening when host accepts again restores Acrylic; warm close clears backdrop.
+      accept.v = true
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, true, 2)))
+      t.run_for(350.0)
+      t.draw()
+      debug_assert(sgs_veil_ground(t) == acrylic, "Win dark=\{dark}: accepted again restores Acrylic")
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, false, 2)))
+      t.draw()
+      debug_assert(ma_last(asked) == (0.0, 0.0, 0.0, 0.0, 0.0), "Win dark=\{dark}: warm close clears backdrop: " + ma_s(ma_last(asked)))
+
+      // 4. Dormant warm-mounted Settings MUST NOT clobber MRU Switcher's Acrylic on subsequent frames or selection changes.
+      asked.clear()
+      store.apply_snapshot(parse_snapshot_json(sgs_mru_snapshot(dark, 3, selected=0)))
+      t.run_for(120.0)
+      t.draw()
+      let mru_acrylic = shell_ui::mru_switcher_wash(shell_ui::MruSwitcherMaterial::Acrylic, dark)
+      debug_assert(sgs_mru_wash_ground(t) == mru_acrylic, "Win dark=\{dark}: MRU must be Acrylic while Settings is dormant")
+      for sel in [1, 0, 1] {
+        store.apply_snapshot(parse_snapshot_json(sgs_mru_snapshot(dark, 3, selected=sel)))
+        debug_assert(store.mru_switcher.untracked().selected == sel, "Win dark=\{dark}: parsed MRU selected=\{sel}")
+        t.frame(ms=16.0)
+        t.draw()
+        debug_assert(sgs_mru_wash_ground(t) == mru_acrylic, "Win dark=\{dark}: MRU must stay Acrylic on selection=\{sel}")
+      }
+      for r in asked {
+        debug_assert(r != (0.0, 0.0, 0.0, 0.0, 0.0), "Win dark=\{dark}: dormant Settings must never clear MRU backdrop, saw " + ma_s(r))
+      }
+      debug_assert(!calls.join(",").contains("overlayGlassRegion"), "Win dark=\{dark}: must never send overlayGlassRegion")
+
+      t.dispose()
+      debug_assert(ma_last(asked) == (0.0, 0.0, 0.0, 0.0, 0.0), "Win dark=\{dark}: dispose clears backdrop: " + ma_s(ma_last(asked)))
+    }
+
+    // 5. Cross-window MRU unmount while Settings stays warm-dormant on the same overlay window:
+    //    open & close Settings -> open MRU -> switch host window away and close MRU -> reuse window for navigate ->
+    //    next frame in `wid` must clear MRU's stale Acrylic rect automatically.
+    let xt = ui::Tester::tree(fn(_r : view::View) { () }, w=1280.0, h=900.0, platform=3, keys=3, theme=lg::ui_theme, windows_beside=true)
+    let xstore = SidebarStore::new(21250, fn(_, _) { () }, fn(_, _, _, _) { () })
+    ui::set_window_tree(fn(_id : Int, _what : String) { fn(r : view::View) { build_overlay_view(r, xstore) } })
+    let wid = ui::window_open_here("overlay")
+    debug_assert(wid > 0, "cross-window: overlay window opened")
+    xt.set_window_beside_size(wid, 1280.0, 900.0)
+    let xasked : Array[(Double, Double, Double, Double, Double)] = []
+    let xh = hostapi::host()
+    xh.set_window_backdrop_rect = Some(fn(x, y, w, hh, r) {
+      debug_assert(hostapi::window_current() == wid, "cross-window: backdrop write must target overlay window")
+      xasked.push((x, y, w, hh, r))
+      true
+    })
+    hostapi::set_host(xh)
+    // Open then close Settings so it remains warm-mounted (`held.cards == 1`).
+    ui::in_window(wid, fn() { xstore.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, true, 1))) })
+    for _ in 0..<20 { xt.frame(ms=16.7) }
+    ui::in_window(wid, fn() { xstore.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, false, 1))) })
+    xt.frame(ms=16.7)
+    // Open MRU Switcher on the same overlay window.
+    xasked.clear()
+    ui::in_window(wid, fn() { xstore.apply_snapshot(parse_snapshot_json(sgs_mru_snapshot(false, 2, selected=0))) })
+    for _ in 0..<6 { xt.frame(ms=16.7) }
+    debug_assert(ma_solid_asks(xasked) > 0 && ma_last(xasked).2 > 0.0, "cross-window: MRU installed Acrylic")
+    // Close MRU while host's current window is NOT `wid`.
+    xasked.clear()
+    ui::in_window(wid, fn() {
+      debug_assert(hostapi::window_current() != wid && ui::current_window_id() == wid, "cross-window: host is elsewhere")
+      xstore.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, false, 2)))
+    })
+    debug_assert(xasked.length() == 0, "cross-window: must not write into another host window")
+    // Reuse `wid` for `navigate`: next frame must clear MRU's stale Acrylic rect!
+    ui::in_window(wid, fn() { xstore.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, true, 3, intent="navigate"))) })
+    xt.frame(ms=16.7)
+    debug_assert(xasked.length() == 1 && ma_last(xasked) == ZAN_MENU_NO_BACKDROP, "cross-window: next frame must clear stale MRU Acrylic: " + r2_dump(xasked))
+
+    // 6. Same warm Settings node off-host close -> immediate reopen without intervening frame:
+    //    the queued defer_clear from seq=10 must NOT clear seq=11's newly installed Acrylic on the next frame!
+    xasked.clear()
+    ui::in_window(wid, fn() { xstore.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, true, 10))) })
+    for _ in 0..<20 { xt.frame(ms=16.7) }
+    debug_assert(ma_solid_asks(xasked) > 0 && ma_last(xasked).2 > 0.0, "reopen-no-frame: Settings seq=10 installed Acrylic")
+    xasked.clear()
+    ui::in_window(wid, fn() {
+      debug_assert(hostapi::window_current() != wid && ui::current_window_id() == wid, "reopen-no-frame: host is elsewhere")
+      xstore.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, false, 10)))
+      xstore.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, true, 11)))
+    })
+    debug_assert(xasked.length() == 0, "reopen-no-frame: no off-host backdrop writes")
+    xt.frame(ms=16.7)
+    debug_assert(
+      xasked.length() >= 1 && ma_last(xasked).2 > 0.0 && ma_last(xasked).3 > 0.0,
+      "reopen-no-frame: first frame after reopen must keep non-zero Acrylic without stale clear: " + r2_dump(xasked),
+    )
+    for r in xasked {
+      debug_assert(r != ZAN_MENU_NO_BACKDROP, "reopen-no-frame: stale defer_clear must not zero new Acrylic: " + r2_dump(xasked))
+    }
+    // Cleanly close Settings before next subcase.
+    ui::in_window(wid, fn() { xstore.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, false, 11))) })
+    xt.frame(ms=16.7)
+
+    // 7. New MRU mounted & closed off-host without drawing a frame must NOT swallow previous MRU's deferred clear:
+    //    open MRU seq=20 -> off-host close seq=20 -> off-host open+close MRU seq=21 (no frame) -> open navigate seq=22 ->
+    //    next frame in `wid` must still emit (0,0,0,0,0) clearing seq=20's stale Acrylic!
+    xasked.clear()
+    ui::in_window(wid, fn() { xstore.apply_snapshot(parse_snapshot_json(sgs_mru_snapshot(false, 20, selected=0))) })
+    for _ in 0..<6 { xt.frame(ms=16.7) }
+    debug_assert(ma_solid_asks(xasked) > 0 && ma_last(xasked).2 > 0.0, "mru-unpainted: MRU seq=20 installed Acrylic")
+    xasked.clear()
+    ui::in_window(wid, fn() {
+      debug_assert(hostapi::window_current() != wid && ui::current_window_id() == wid, "mru-unpainted: host is elsewhere")
+      xstore.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, false, 20)))
+      xstore.apply_snapshot(parse_snapshot_json(sgs_mru_snapshot(false, 21, selected=0)))
+      xstore.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, false, 21)))
+      xstore.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, true, 22, intent="navigate")))
+    })
+    debug_assert(xasked.length() == 0, "mru-unpainted: no off-host backdrop writes")
+    xt.frame(ms=16.7)
+    debug_assert(
+      xasked.length() == 1 && ma_last(xasked) == ZAN_MENU_NO_BACKDROP,
+      "mru-unpainted: next frame must still clear seq=20 stale Acrylic: " + r2_dump(xasked),
+    )
+    xt.dispose()
+  })
+}
+
+test "settings surface: non-desktop platforms stay Solid and page_in_canvas=true stays Painted with 0 lg::audit_glass faults" {
+  with_zan_test_globals(fn() {
+    let mut id = 21300
+    for platform in [1, 2, 4, 5] {
+      for dark in [false, true] {
+        id += 1
+        let calls : Array[String] = []
+        let (store, t) = sgs_open_tester(id, calls, w=1280.0, h=900.0, dark=dark, platform=platform)
+        store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, true, 1)))
+        store.settings_glass_backed.set(true)
+        t.run_for(300.0)
+        t.draw()
+        debug_assert(
+          sgs_veil_ground(t) == shell_ui::settings_nav_veil(shell_ui::SettingsMaterial::Solid, dark),
+          "platform=\{platform} dark=\{dark}: must stay Solid",
+        )
+        debug_assert(!calls.join(",").contains("overlayGlassRegion"), "platform=\{platform}: must not send overlayGlassRegion")
+        t.dispose()
+      }
+    }
+
+    for dark in [false, true] {
+      id += 1
+      let calls : Array[String] = []
+      let (store, t) = sgs_open_tester(id, calls, w=1280.0, h=900.0, dark=dark, platform=0, canvas=true)
+      store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, true, 1)))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(
+        sgs_veil_ground(t) == shell_ui::settings_nav_veil(shell_ui::SettingsMaterial::Painted, dark),
+        "in_canvas dark=\{dark}: must use Painted veil",
+      )
+      debug_assert(lg::count_liquid_glass(t) == 1, "in_canvas dark=\{dark}: Painted must emit 1 lg glass shell")
+      let faults = lg::audit_glass(t, label="zan-settings-painted-" + (if dark { "dark" } else { "light" }))
+      debug_assert(faults.length() == 0, "in_canvas dark=\{dark}: lg::audit_glass faults: " + faults.join("; "))
+      debug_assert(!calls.join(",").contains("overlayGlassRegion"), "in_canvas dark=\{dark}: must not send overlayGlassRegion")
+      t.dispose()
+    }
+
+    // Painted in an odd window (1281x901) preserves exact original centered formula (0pt pixel regression).
+    let p_calls : Array[String] = []
+    let (p_store, p_t) = sgs_open_tester(21350, p_calls, w=1281.0, h=901.0, dark=false, platform=0, canvas=true)
+    p_store.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, true, 1)))
+    p_t.run_for(300.0)
+    p_t.draw()
+    let (px, py, pw, ph) = p_t.get(view::Role::Dialog, label="Settings").rect
+    debug_assert(
+      (px - (1281.0 - pw) / 2.0).abs() < 0.001 && (py - (901.0 - ph) / 2.0).abs() < 0.001,
+      "Painted 1281x901 must preserve exact centered position: got (\{px},\{py},\{pw},\{ph})",
+    )
+    p_t.dispose()
+  })
+}

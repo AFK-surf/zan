@@ -2260,8 +2260,12 @@ pub struct SidebarStore {
   ///| Whether the host lays the system's glass under the recent-tabs switcher (macOS), by its last answer: false till it
   ///| first says so, so one that cannot leaves the switcher solid. Kept from one opening to the next.
   pub mru_glass_backed : signals::Signal[Bool]
-  ///| The opening the `overlayGlassRegion` being sent lays glass for (0 one that lets go of it), for `track_invoke`.
-  pub mru_glass_asking : signals::Ref[Int]
+  ///| Whether the host laid native system glass behind the Settings dialog for its current opening.
+  pub settings_glass_backed : signals::Signal[Bool]
+  ///| Monotonic generation for Settings `overlayGlassRegion` requests so late replies across close/reopen or `arc_import` are ignored.
+  pub settings_glass_epoch : signals::Ref[Int]
+  ///| The opening seq (or Settings glass epoch) the `overlayGlassRegion` being sent lays glass for (0 one that lets go of it), for `track_invoke`.
+  pub overlay_glass_asking : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
   pub overlay_query_field : ui::Field
   pub tab_search_field : ui::Field
@@ -2658,7 +2662,9 @@ pub fn SidebarStore::new(
     downloads_left: signals::signal(0),
     last_overlay_seq: signals::ref_new(-1),
     mru_glass_backed: signals::signal(false),
-    mru_glass_asking: signals::ref_new(0),
+    settings_glass_backed: signals::signal(false),
+    settings_glass_epoch: signals::ref_new(0),
+    overlay_glass_asking: signals::ref_new(0),
     overlay_profile_id: signals::ref_new(""),
     overlay_query_field: ui::Field::new(),
     tab_search_field: ui::Field::new(),
@@ -2918,7 +2924,7 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "createSpace" && self.lib_space_create.busy.untracked() { 0 - self.lib_space_create.epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "overlayGlassRegion" { self.mru_glass_asking.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "createSpace" && self.lib_space_create.busy.untracked() { 0 - self.lib_space_create.epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "overlayGlassRegion" { self.overlay_glass_asking.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
@@ -3055,10 +3061,15 @@ pub fn SidebarStore::handle_invoke_reply(
     return
   }
   if method == "overlayGlassRegion" {
-    // (only what the switcher that is up now asked for says what it stands on; a host without it answers an error,
-    // which is no news to anyone)
-    if origin_space_epoch > 0 && origin_space_epoch == self.overlay_seq.untracked() && self.overlay_open.untracked() && self.overlay_intent.untracked() == "mruSwitcher" {
-      self.mru_glass_backed.set(ok && payload_json == "true")
+    // (only what the overlay that is up now asked for says what it stands on; a host without it answers an error,
+    // which is no news to anyone; MRU tags positive seq, Settings tags negative -settings_glass_epoch)
+    if origin_space_epoch != 0 && origin_overlay_seq == self.overlay_seq.untracked() && self.overlay_open.untracked() {
+      let intent = self.overlay_intent.untracked()
+      if intent == "mruSwitcher" && origin_space_epoch > 0 && origin_space_epoch == self.overlay_seq.untracked() {
+        self.mru_glass_backed.set(ok && payload_json == "true")
+      } else if intent == "settings" && origin_space_epoch < 0 && origin_space_epoch == 0 - self.settings_glass_epoch.v && self.arc_import.untracked().step == 0 {
+        self.settings_glass_backed.set(ok && payload_json == "true")
+      }
     }
     return
   }
