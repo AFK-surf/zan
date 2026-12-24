@@ -442,6 +442,7 @@ struct ZanShellView : views::View {{
   bool attached_widget_ = true;
 
   views::Widget* GetWidget() {{ return attached_widget_ ? &widget_ : nullptr; }}
+  void DismissSidebarInlinePopovers() {{}}
   void DismissSidebarTransientPopovers() {{}}
   void DismissSidebarTransientPopoversInternal(bool) {{}}
   std::unique_ptr<MockContentWindowDrag> CreateContentWindowDragController(

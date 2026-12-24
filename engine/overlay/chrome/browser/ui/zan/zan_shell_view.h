@@ -106,7 +106,11 @@ class ZanShellView : public views::View,
 #if BUILDFLAG(IS_WIN)
   bool IsEmptyNtpShowingLegacyHwnd() const;
   void OnSidebarSnapshotEncoded(const std::string& encoded_json);
+  void OnSidebarTransientSnapshotEncoded(const std::string& encoded_json);
   bool IsUsingTextureHost() const { return win_flyout_texture_active_; }
+  ZanInvarTextureViewWin* texture_host_view() const {
+    return invar_texture_view_.get();
+  }
 #endif
 
 #if BUILDFLAG(IS_MAC)
@@ -220,6 +224,7 @@ class ZanShellView : public views::View,
 #endif
   void CompleteReleaseFlyoutPassiveFocus(uint64_t generation);
   void CompleteDismissSidebarTransientPopovers(uint64_t generation);
+  void DismissSidebarInlinePopovers();
   void DismissSidebarTransientPopoversInternal(bool dismiss_active_host_popup);
   void OnCopyCurrentUrlVerified(std::u16string expected,
                                 base::OnceCallback<void(bool)> done,

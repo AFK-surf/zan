@@ -539,6 +539,7 @@ class ZanInvarSidebar {{
   BrowserWindowInterface* browser_ = nullptr;
   BrowserWindowInterface* active_browser_override_ = nullptr;
   views::View* host_view_ = nullptr;
+  views::View* ActiveSidebarHostView() const {{ return host_view_; }}
   ActiveWebViewDragState active_drag_state_;
   uint64_t split_drop_target_post_seq_ = 0;
   std::unique_ptr<ZanDragCardWidget> drag_card_;

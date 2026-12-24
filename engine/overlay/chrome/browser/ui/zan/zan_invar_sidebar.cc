@@ -89,6 +89,7 @@
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #include "ui/compositor/layer.h"
 #elif BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_invar_texture_view_win.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #endif
 #include "chrome/browser/ui/zan/zan_window_backdrop.h"
@@ -2588,6 +2589,11 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
     shell_view_->DismissActionToast();
   }
   CancelActiveTabDrag(/*immediate=*/true);
+#if BUILDFLAG(IS_WIN)
+  if (shell_view_ && shell_view_->texture_host_view()) {
+    shell_view_->texture_host_view()->ResetPopupPointer();
+  }
+#endif
   ResetPopupPointerPlatform(NativePopupOpenerView(false));
   ++profile_revision_;
   if (arc_import_) arc_import_->ProfileChanged(active_profile);
@@ -3307,22 +3313,69 @@ base::DictValue ZanInvarSidebar::AttachOverlayToSnapshot(
   return base_snapshot;
 }
 
+views::View* ZanInvarSidebar::ActiveSidebarHostView() const {
+#if BUILDFLAG(IS_WIN)
+  const bool using_texture = shell_view_ && shell_view_->IsUsingTextureHost();
+  auto* texture_view =
+      shell_view_ ? shell_view_->texture_host_view() : nullptr;
+  switch (ResolveSidebarPopupHostTarget(using_texture, texture_view != nullptr,
+                                        host_view_ != nullptr)) {
+    case SidebarPopupHostTarget::kTextureView:
+      return texture_view;
+    case SidebarPopupHostTarget::kLegacyNativeView:
+      return host_view_.get();
+    case SidebarPopupHostTarget::kNone:
+      return nullptr;
+  }
+  return nullptr;
+#else
+  return host_view_.get();
+#endif
+}
+
+PopupSurface ZanInvarSidebar::ActivePopupSurface() const {
+  const PopupSurface legacy{surface_id_, surface_instance_};
+#if BUILDFLAG(IS_WIN)
+  const bool using_texture = shell_view_ && shell_view_->IsUsingTextureHost();
+  const PopupSurface texture =
+      shell_view_ ? shell_view_->FlyoutTextureSurface() : PopupSurface{};
+  return ResolveActivePopupSurface(using_texture, texture, legacy);
+#else
+  return legacy;
+#endif
+}
+
+#if BUILDFLAG(IS_WIN)
+ZanInvarTextureViewWin* ZanInvarSidebar::ActiveTextureHostView(
+    bool require_drawn) const {
+  if (!shell_view_ || !shell_view_->IsUsingTextureHost()) {
+    return nullptr;
+  }
+  auto* view = shell_view_->texture_host_view();
+  return view && view->is_attached() && (!require_drawn || view->IsDrawn())
+             ? view
+             : nullptr;
+}
+#endif
+
 gfx::Rect ZanInvarSidebar::PopupWorkArea() const {
-  if (!host_view_ || !host_view_->GetWidget() || !host_view_->IsDrawn())
+  views::View* view = ActiveSidebarHostView();
+  if (!view || !view->GetWidget() || !view->IsDrawn())
     return {};
-  auto* browser = host_view_->GetWidget()->GetTopLevelWidget();
+  auto* browser = view->GetWidget()->GetTopLevelWidget();
   if (!browser)
     return {};
   gfx::Rect rect = browser->GetClientAreaBoundsInScreen();
-  auto origin = host_view_->GetBoundsInScreen().origin();
+  auto origin = view->GetBoundsInScreen().origin();
   rect.Offset(-origin.x(), -origin.y());
   return rect;
 }
 
 gfx::Rect ZanInvarSidebar::PopupScreenWorkArea() const {
-  if (!host_view_ || !host_view_->GetWidget() || !host_view_->IsDrawn())
+  views::View* view = ActiveSidebarHostView();
+  if (!view || !view->GetWidget() || !view->IsDrawn())
     return {};
-  auto* browser = host_view_->GetWidget()->GetTopLevelWidget();
+  auto* browser = view->GetWidget()->GetTopLevelWidget();
   if (!browser)
     return {};
   gfx::Rect rect;
@@ -3332,41 +3385,44 @@ gfx::Rect ZanInvarSidebar::PopupScreenWorkArea() const {
   }
   if (rect.IsEmpty())
     rect = browser->GetClientAreaBoundsInScreen();
-  auto origin = host_view_->GetBoundsInScreen().origin();
+  auto origin = view->GetBoundsInScreen().origin();
   rect.Offset(-origin.x(), -origin.y());
   return rect;
 }
 
 gfx::Point ZanInvarSidebar::SidebarOriginInScreen() const {
-  if (!host_view_ || !host_view_->GetWidget() || !host_view_->IsDrawn())
+  views::View* view = ActiveSidebarHostView();
+  if (!view || !view->GetWidget() || !view->IsDrawn())
     return {};
-  return host_view_->GetBoundsInScreen().origin();
+  return view->GetBoundsInScreen().origin();
 }
 
 std::optional<AddressAnchorRect> ZanInvarSidebar::AddressAnchorInOverlay()
     const {
+  views::View* view = ActiveSidebarHostView();
   const gfx::Rect work = PopupWorkArea();
-  if (work.IsEmpty())
+  if (!view || work.IsEmpty())
     return std::nullopt;
-  return zan::AddressAnchorInOverlay(address_anchor_, host_view_->IsDrawn(),
-                                     -work.x(), -work.y(), host_view_->width(),
-                                     host_view_->height());
+  return zan::AddressAnchorInOverlay(address_anchor_, view->IsDrawn(),
+                                     -work.x(), -work.y(), view->width(),
+                                     view->height());
 }
 
 std::optional<AddressAnchorRect> ZanInvarSidebar::SidebarAnchorInOverlay()
     const {
+  views::View* view = ActiveSidebarHostView();
   const gfx::Rect work = PopupWorkArea();
-  if (work.IsEmpty())
+  if (!view || work.IsEmpty())
     return std::nullopt;
-  return zan::SidebarAnchorInOverlay(host_view_->IsDrawn(), -work.x(),
-                                     -work.y(), host_view_->width(),
-                                     host_view_->height());
+  return zan::SidebarAnchorInOverlay(view->IsDrawn(), -work.x(),
+                                     -work.y(), view->width(),
+                                     view->height());
 }
 
 PopupOrigin ZanInvarSidebar::CurrentPopupOrigin() const {
   return {window_id_,
           GetActiveProfileId(),
-          {surface_id_, surface_instance_},
+          ActivePopupSurface(),
           profile_revision_};
 }
 
@@ -3379,12 +3435,26 @@ void* ZanInvarSidebar::NativePopupOpenerView(bool require_drawn) const {
 }
 
 bool ZanInvarSidebar::PointerStartedInSidebar(bool keyboard) const {
+#if BUILDFLAG(IS_WIN)
+  if (shell_view_ && shell_view_->IsUsingTextureHost()) {
+    auto* view = ActiveTextureHostView(/*require_drawn=*/true);
+    return view ? view->PointerStartedInSidebar(keyboard) : keyboard;
+  }
+#endif
   return PointerStartedInSidebarPlatform(NativePopupOpenerView(), keyboard);
 }
 
 void ZanInvarSidebar::FinishPopupPointer(const PopupOrigin& origin, bool restore_previous) {
   if (origin != CurrentPopupOrigin())
     return;
+#if BUILDFLAG(IS_WIN)
+  if (shell_view_ && shell_view_->IsUsingTextureHost()) {
+    if (auto* view = ActiveTextureHostView(/*require_drawn=*/false)) {
+      view->FinishPopupPointer();
+    }
+    return;
+  }
+#endif
   if (!FinishPopupPointerPlatform(NativePopupOpenerView(false), restore_previous) && restore_previous) {
     if (auto* active = GetActiveBrowser()) {
       if (auto* page = active->GetTabStripModel()->GetActiveWebContents())
@@ -3395,6 +3465,14 @@ void ZanInvarSidebar::FinishPopupPointer(const PopupOrigin& origin, bool restore
 
 void ZanInvarSidebar::PreparePopupEscapeFocus(const PopupOrigin& origin) {
   if (origin == CurrentPopupOrigin()) {
+#if BUILDFLAG(IS_WIN)
+    if (shell_view_ && shell_view_->IsUsingTextureHost()) {
+      if (auto* view = ActiveTextureHostView(/*require_drawn=*/true)) {
+        view->RequestFocus();
+      }
+      return;
+    }
+#endif
     if (void* native = NativePopupOpenerView())
       FocusInvarNativeViewPlatform(host_view_, native);
   }
@@ -3418,6 +3496,7 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
     return widget && CanFocusPopupWindowPlatform(widget->GetTopLevelWidget());
   };
 #if BUILDFLAG(IS_WIN)
+  const bool using_texture = shell_view_->IsUsingTextureHost();
   // Invar focuses its child HWND on right-down. Restore the active page after
   // returning the keyboard to that browser, including its active Profile member.
   if (focus == PopupFocusReturn::kPrevious) {
@@ -3436,6 +3515,16 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
   // Cocoa prepared the parent's responder before native Hide.
   const bool restore = focus == PopupFocusReturn::kSidebar && owns_window();
   if (restore) {
+#if BUILDFLAG(IS_WIN)
+    if (using_texture) {
+      if (auto* view = ActiveTextureHostView(/*require_drawn=*/true)) {
+        view->RequestFocus();
+      } else if (auto* active = GetActiveBrowser()) {
+        if (auto* tab = active->GetTabStripModel()->GetActiveWebContents())
+          tab->Focus();
+      }
+    } else
+#endif
     if (void* native = NativePopupOpenerView()) {
       FocusInvarNativeViewPlatform(host_view_, native);
     } else if (auto* active = GetActiveBrowser()) {
@@ -3449,13 +3538,34 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
   auto snap = BuildSnapshot();
   if (!is_current())
     return;
+#if BUILDFLAG(IS_WIN)
+  bool sidebar_has_focus = false;
+  if (using_texture) {
+    auto* view = ActiveTextureHostView(/*require_drawn=*/true);
+    sidebar_has_focus = view && view->HasFocus();
+  } else {
+    sidebar_has_focus = InvarNativeViewHasFocusPlatform(NativePopupOpenerView());
+  }
+  event.Set("restoreFocus", restore && owns_window() && sidebar_has_focus);
+#else
   event.Set("restoreFocus", restore && owns_window() &&
                                 InvarNativeViewHasFocusPlatform(NativePopupOpenerView()));
+#endif
   snap.Set("popupClosed", std::move(event));
   auto json = base::WriteJson(snap);
   if (json) {
     ++snapshot_counters_.encodes;
   }
+#if BUILDFLAG(IS_WIN)
+  if (using_texture) {
+    if (json) {
+      ++snapshot_counters_.direct_pushes;
+      legacy_snapshot_dirty_ = true;
+      shell_view_->OnSidebarTransientSnapshotEncoded(*json);
+    }
+    return;
+  }
+#endif
   if (json && surface_id_ > 0 && loader->is_loaded()) {
     ++snapshot_counters_.direct_pushes;
     loader->push_snapshot()(surface_id_, json->data(),
@@ -4635,14 +4745,15 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                bool prefer_top, std::string tip_key) {
               if (!self || self->space_tip_post_seq_ != expected_seq)
                 return;
-              if (!self->host_view_ || !self->host_view_->GetWidget() ||
-                  !self->host_view_->IsDrawn()) {
+              views::View* active_view = self->ActiveSidebarHostView();
+              if (!active_view || !active_view->GetWidget() ||
+                  !active_view->IsDrawn()) {
                 if (self->space_tip_)
                   self->space_tip_->Hide();
                 return;
               }
               views::Widget* browser_widget =
-                  self->host_view_->GetWidget()->GetTopLevelWidget();
+                  active_view->GetWidget()->GetTopLevelWidget();
               if (!browser_widget || browser_widget->IsClosed()) {
                 if (self->space_tip_)
                   self->space_tip_->Hide();
@@ -4685,8 +4796,19 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     const bool from_sidebar = reply_surface_id == origin.surface.slot;
     // Claim within the actual input callback, before posting the geometry
     // task. A direct A -> B handoff first issues the old popup's close.
-    if (from_sidebar && (method == "popupGeometry" || method == "popupClose"))
+    if (from_sidebar && (method == "popupGeometry" || method == "popupClose")) {
+#if BUILDFLAG(IS_WIN)
+      if (shell_view_ && shell_view_->IsUsingTextureHost()) {
+        if (auto* view = ActiveTextureHostView(/*require_drawn=*/true)) {
+          view->NotePopupPointerRequest();
+        }
+      } else {
+        NotePopupPointerRequestPlatform(NativePopupOpenerView());
+      }
+#else
       NotePopupPointerRequestPlatform(NativePopupOpenerView());
+#endif
+    }
     const PopupCaller caller{from_sidebar ? origin.surface : overlay->surface(),
                              from_sidebar};
     if (caller.surface.slot != reply_surface_id || caller.surface.slot <= 0) {
@@ -5511,8 +5633,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   }
 
   if (method == "setAddressAnchor") {
-    // Only the sidebar's own surface lays out the capsule.
-    if (reply_surface_id != surface_id_) {
+    // Only the sidebar's active surface lays out the capsule.
+    const int active_slot = ActivePopupSurface().slot;
+    if (active_slot <= 0 || reply_surface_id != active_slot) {
       Reply(reply_surface_id, req_id, false, base::Value(false));
       return;
     }
@@ -11198,8 +11321,9 @@ void ZanInvarSidebar::CollectOtherWindowsForDrag(
       title = base::UTF16ToUTF8(wc->GetTitle());
     }
   }
-  const gfx::Rect sidebar = dest->host_view_ && dest->host_view_->IsDrawn()
-                                ? dest->host_view_->GetBoundsInScreen()
+  views::View* dest_view = dest->ActiveSidebarHostView();
+  const gfx::Rect sidebar = dest_view && dest_view->IsDrawn()
+                                ? dest_view->GetBoundsInScreen()
                                 : gfx::Rect();
   const WebViewDragRect bounds = ToWebViewDragRect(host->GetWindow()->GetBounds());
   const WebViewDragRect sidebar_bounds = ToWebViewDragRect(sidebar);
@@ -11331,12 +11455,13 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
                                             static_cast<double>(cursor.y())};
 
   BrowserView* host_bv = browser_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;
-  views::Widget* host_w = host_view_ ? host_view_->GetWidget() : nullptr;
+  views::View* active_view = ActiveSidebarHostView();
+  views::Widget* host_w = active_view ? active_view->GetWidget() : nullptr;
   views::Widget* browser_widget =
       host_w ? host_w->GetTopLevelWidget() : (host_bv ? host_bv->GetWidget() : nullptr);
   const gfx::Rect client_rect =
       browser_widget ? browser_widget->GetClientAreaBoundsInScreen() : gfx::Rect();
-  const gfx::Rect sidebar_rect = host_view_ ? host_view_->GetBoundsInScreen() : gfx::Rect();
+  const gfx::Rect sidebar_rect = active_view ? active_view->GetBoundsInScreen() : gfx::Rect();
   gfx::Rect webview_rect =
       (host_bv && host_bv->contents_container())
           ? host_bv->contents_container()->GetBoundsInScreen()

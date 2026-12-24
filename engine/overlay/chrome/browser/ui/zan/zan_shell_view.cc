@@ -517,7 +517,7 @@ void ZanShellView::OnWinRemoteFallback() {
       invar_texture_view_->SetBoundsRect(GetContentsBounds());
       if (GetWidget()) {
         invar_texture_view_->SetBlurCallback(base::BindRepeating(
-            &ZanShellView::DismissSidebarTransientPopovers,
+            &ZanShellView::DismissSidebarInlinePopovers,
             weak_factory_.GetWeakPtr()));
       }
     }
@@ -561,8 +561,22 @@ void ZanShellView::OnSidebarSnapshotEncoded(const std::string& encoded_json) {
   }
 }
 
+void ZanShellView::OnSidebarTransientSnapshotEncoded(
+    const std::string& encoded_json) {
+  if (invar_texture_view_) {
+    invar_texture_view_->PushTransientSnapshot(encoded_json);
+  }
+}
+
 void ZanShellView::OnWinFlyoutTextureHalted() {
   win_flyout_texture_fallback_ = true;
+  auto weak = weak_factory_.GetWeakPtr();
+  if (overlay_) {
+    overlay_->DismissPopup();
+  }
+  if (!weak) {
+    return;
+  }
   if (invar_texture_view_) {
     invar_texture_view_->Detach();
   }
@@ -600,6 +614,9 @@ void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {
       ZanInvarLoader::ForSidebar() == ZanInvarLoader::RemoteIfLoaded()) {
     return;
   }
+  const PopupSurface prev_surface =
+      invar_sidebar_ ? invar_sidebar_->CurrentPopupOrigin().surface
+                     : PopupSurface{};
   const gfx::Rect content_bounds = GetContentsBounds();
   auto compute_plan = [&]() {
     return ResolveFlyoutTexturePresentation(
@@ -623,7 +640,27 @@ void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {
   }
   invar_texture_view_->SetCornerRadii(plan.card_top_radius_dip,
                                       plan.card_bottom_radius_dip);
-  win_flyout_texture_active_ = plan.show_texture_view && !plan.show_legacy_host;
+  const bool next_texture_active =
+      plan.show_texture_view && !plan.show_legacy_host;
+  const PopupSurface next_texture_surface =
+      (next_texture_active && invar_texture_view_->is_attached())
+          ? PopupSurface{invar_texture_view_->surface_id(),
+                         invar_texture_view_->surface_epoch()}
+          : PopupSurface{};
+  const PopupSurface next_surface =
+      invar_sidebar_
+          ? ResolveActivePopupSurface(next_texture_active, next_texture_surface,
+                                      invar_sidebar_->LegacyPopupSurface())
+          : PopupSurface{};
+  if (overlay_ && invar_sidebar_ &&
+      ShouldDismissPopupOnSurfaceChange(prev_surface, next_surface)) {
+    auto weak = weak_factory_.GetWeakPtr();
+    overlay_->DismissPopup();
+    if (!weak) {
+      return;
+    }
+  }
+  win_flyout_texture_active_ = next_texture_active;
   if (invar_texture_view_->GetVisible() != plan.show_texture_view) {
     invar_texture_view_->SetVisible(plan.show_texture_view);
   }
@@ -941,6 +978,12 @@ void ZanShellView::SetSidebarTransientOpen(bool open) {
   }
 }
 
+void ZanShellView::DismissSidebarInlinePopovers() {
+  if (invar_sidebar_) {
+    invar_sidebar_->DismissTransientPopovers();
+  }
+}
+
 void ZanShellView::DismissSidebarTransientPopoversInternal(
     bool dismiss_active_host_popup) {
   auto weak = weak_factory_.GetWeakPtr();
@@ -1106,7 +1149,7 @@ void ZanShellView::AddedToWidget() {
 #if BUILDFLAG(IS_WIN)
   if (invar_texture_view_) {
     invar_texture_view_->SetBlurCallback(base::BindRepeating(
-        &ZanShellView::DismissSidebarTransientPopovers,
+        &ZanShellView::DismissSidebarInlinePopovers,
         weak_factory_.GetWeakPtr()));
   }
 #endif
