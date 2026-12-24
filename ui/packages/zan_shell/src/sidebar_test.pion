@@ -6576,7 +6576,7 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
     t_badge.dispose()
     lg::set_dark(None)
 
-    // PR #176 R1 probe 1: standalone toast on dark window keeps dark shadow (0x00000066 = 102) when sibling sidebar switches to light.
+    // PR #176 R1 probe 1: standalone toast on dark window keeps dark shadow (0x00000080 = 128) when sibling sidebar switches to light.
     lg::set_dark(None)
     let t_toast_s = signals::signal(ToastState::{ ..ToastState::empty(), message: "From dark window" })
     let t_toast_sib = SidebarStore::new(800, fn(_, _) { () }, fn(_, _, _, _) { () })
@@ -6593,13 +6593,16 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
       for sh in t_toast.drawn_shadows() { if sh.2 > 160.0 { return sh.6 } }
       0L
     }
+    // (past its entrance: it fades in)
+    t_toast.run_for(600.0)
+    t_toast.draw()
     let sh_before = toast_sh()
     t_toast_sib.apply_snapshot(parse_snapshot_json("{\"darkMode\":false}"))
     t_toast.draw()
     t_toast.run_for(300.0)
     t_toast.draw()
     let sh_after = toast_sh()
-    debug_assert(sh_before == 102L && sh_after == 102L, "toast shadow RGBA expected 102 both times, got before=\{sh_before}, after=\{sh_after}")
+    debug_assert(sh_before == 128L && sh_after == 128L, "toast shadow RGBA expected 128 both times, got before=\{sh_before}, after=\{sh_after}")
     t_toast.dispose()
 
     // PR #176 R1 probe 2: omitted host darkMode on a light OS window must NOT clear preexisting global lg::set_dark(Some(true)).
@@ -6616,7 +6619,7 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
     lg::set_dark(None)
 
     // PR #176 R2/R3/R4 probe: standalone toast window follows anchor Chromium darkMode even with
-    // default amber ComputeToastColors(std::nullopt) fill on light OS (102) or dark navy fill on dark OS (46),
+    // default amber ComputeToastColors(std::nullopt) fill on light OS (128) or dark navy fill on dark OS (71),
     // respects manual zan_theme_override, and cleanly falls back to surface OS theme when legacy host omits darkMode.
     lg::set_dark(None)
     zan_theme_override.set("system")
@@ -6637,37 +6640,38 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
     t_r2.draw()
     t_r2.run_for(300.0)
     t_r2.draw()
+    // (the soft shadow, drawn before the tight contact one)
     let mut r2_color = -1L
     t_r2.in_window(r2_wid, fn() {
-      for sh in t_r2.drawn_shadows() { if sh.2 > 160.0 { r2_color = sh.6 } }
+      for sh in t_r2.drawn_shadows() { if sh.2 > 160.0 && r2_color < 0L { r2_color = sh.6 } }
     })
-    debug_assert(r2_color == 102L, "owner dark (amber default fill + anchor darkMode=true), OS light: expected toast RGBA 102, observed \{r2_color}")
+    debug_assert(r2_color == 128L, "owner dark (amber default fill + anchor darkMode=true), OS light: expected toast RGBA 128, observed \{r2_color}")
     let r2_exp_light = parse_toast_only_json("{\"toastOnly\":true,\"toast\":{\"message\":\"Copied current URL!\",\"fill\":507153151,\"ink\":4294967295,\"badge\":36,\"border\":4294967086,\"rtl\":false,\"pad\":8,\"darkMode\":false}}").unwrap_or(ToastState::empty())
     r2_toast.set(r2_exp_light)
     t_r2.draw()
     let mut r2_light_color = -1L
     t_r2.in_window(r2_wid, fn() {
-      for sh in t_r2.drawn_shadows() { if sh.2 > 160.0 { r2_light_color = sh.6 } }
+      for sh in t_r2.drawn_shadows() { if sh.2 > 160.0 && r2_light_color < 0L { r2_light_color = sh.6 } }
     })
-    debug_assert(r2_light_color == 46L, "owner light (anchor darkMode=false even with navy fill): expected toast RGBA 46, observed \{r2_light_color}")
+    debug_assert(r2_light_color == 71L, "owner light (anchor darkMode=false even with navy fill): expected toast RGBA 71, observed \{r2_light_color}")
     // Manual zan_theme_override takes precedence over host darkMode and releases back cleanly on "system".
     zan_theme_override.set("dark")
     t_r2.draw()
     let mut r2_ov_dark = -1L
     t_r2.in_window(r2_wid, fn() {
-      for sh in t_r2.drawn_shadows() { if sh.2 > 160.0 { r2_ov_dark = sh.6 } }
+      for sh in t_r2.drawn_shadows() { if sh.2 > 160.0 && r2_ov_dark < 0L { r2_ov_dark = sh.6 } }
     })
-    debug_assert(r2_ov_dark == 102L, "manual Theme:Dark override must yield toast RGBA 102, observed \{r2_ov_dark}")
+    debug_assert(r2_ov_dark == 128L, "manual Theme:Dark override must yield toast RGBA 128, observed \{r2_ov_dark}")
     zan_theme_override.set("system")
-    // Legacy host packet omitting darkMode falls back to surface theme (light OS -> 46L).
+    // Legacy host packet omitting darkMode falls back to surface theme (light OS -> 71L).
     let r2_legacy = parse_toast_only_json("{\"toastOnly\":true,\"toast\":{\"message\":\"Copied current URL!\",\"fill\":3900314879,\"ink\":336860415,\"badge\":4294967078,\"border\":40,\"rtl\":false,\"pad\":8}}").unwrap_or(ToastState::empty())
     r2_toast.set(r2_legacy)
     t_r2.draw()
     let mut r2_legacy_color = -1L
     t_r2.in_window(r2_wid, fn() {
-      for sh in t_r2.drawn_shadows() { if sh.2 > 160.0 { r2_legacy_color = sh.6 } }
+      for sh in t_r2.drawn_shadows() { if sh.2 > 160.0 && r2_legacy_color < 0L { r2_legacy_color = sh.6 } }
     })
-    debug_assert(r2_legacy_color == 46L, "legacy toast packet without darkMode falls back to surface light RGBA 46, observed \{r2_legacy_color}")
+    debug_assert(r2_legacy_color == 71L, "legacy toast packet without darkMode falls back to surface light RGBA 71, observed \{r2_legacy_color}")
     t_r2.dispose()
     lg::set_dark(None)
   }, favicon_scopes=["p:plate"])
