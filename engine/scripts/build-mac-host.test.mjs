@@ -15,6 +15,7 @@ import {
   outSubdirForProfile,
   parseBuildArgs,
   readPatchSurface,
+  readWritesRecord,
   resolveChromiumLock,
   resolveDeveloperDir,
   resolveGitCachePath,
@@ -333,6 +334,200 @@ test("readPatchSurface reads all zanOwnedDirs dynamically and collectPatchPaths 
     () => collectPatchPaths(repoDir, "/tmp/nonexistent-chromium", () => "chrome/browser/unrelated_local_edit.cc\n"),
     /unexpected local Chromium modifications/,
   );
+});
+
+// A warm tree and two Zan commits with real git: main declares a/y.cc alone; a branch also patches a/x.cc, overlays
+// a/z.cc, adds a/added.cc and owns zan/. The applier is stood in for (it writes what the branch's patches would), and
+// every build stops right after it, so each case reads the bytes on disk as the applier would find them.
+function warmTree(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "zan-left-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (cwd, ...args) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], { cwd, encoding: "utf8" }).trim();
+  const put = (dir, rel, text) => {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), text);
+  };
+  const src = path.join(root, "src");
+  const upstream = { "a/x.cc": "int a;\n", "a/y.cc": "int b;\n", "a/z.cc": "int c;\n", "lib/never.cc": "int d;\n" };
+  for (const [rel, text] of Object.entries(upstream)) put(src, rel, text);
+  git(src, "init", "-q");
+  git(src, "add", "-A");
+  git(src, "commit", "-q", "-m", "chromium");
+  const head = git(src, "rev-parse", "HEAD");
+
+  const zanAt = (name, upstreamPatches, overlay) => {
+    const dir = path.join(root, name);
+    put(dir, "engine/patches/manifest.json", `${JSON.stringify({ upstreamPatches, overlay }, null, 2)}\n`);
+    git(dir, "init", "-q");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", name);
+    return dir;
+  };
+  const main = zanAt("zan-main", ["a/y.cc"], { zanOwnedDirs: [], upstreamOverwrites: [], upstreamDirAdditions: [] });
+  const branch = zanAt("zan-branch", ["a/y.cc", "a/x.cc"], { zanOwnedDirs: ["zan/"], upstreamOverwrites: ["a/z.cc"], upstreamDirAdditions: ["a/added.cc"] });
+  const wrote = { "a/x.cc": "int a;  // ZAN\n", "a/y.cc": "int b;  // ZAN\n", "a/z.cc": "int c;  // ZAN overlay\n", "a/added.cc": "int e;\n", "zan/own.cc": "int f;\n" };
+
+  const read = (rel) => (fs.existsSync(path.join(src, rel)) ? fs.readFileSync(path.join(src, rel), "utf8") : null);
+  // Runs a build of `repo` up to the applier. `apply` stands in for it; `git` may stand in for chosen git calls.
+  const build = (repo, { apply = () => {}, fake = () => undefined, noLock = true, env = {} } = {}) => {
+    const seen = { applied: 0, logs: [], error: null };
+    const opts = {
+      repoDir: repo, chromiumSrc: src, depotTools: path.join(root, "depot_tools"), developerDir: "", engineVersion: "0.0.0-test",
+      chromiumVersion: "1.2.3.4", expectedChromiumCommit: head, expectCommit: "", gnProfile: "default", jobs: 1,
+      outDir: path.join(root, "out"), prevTarball: "", prevEngineVersion: "", manifestOut: "", gitCachePath: "", lockCmd: "",
+      allowArgsChange: false, noLock, skipCompile: false, uploadSymbols: false, dryRun: false,
+    };
+    try {
+      runMacHostBuild(opts, {
+        run: (cmd, args, o = {}) => {
+          if (cmd === process.execPath && args[0].endsWith("patch-manifest.mjs")) {
+            if (seen.applied++ === 0) apply();
+            return "";
+          }
+          if (cmd === process.execPath && args[0].endsWith("gen-args.mjs")) throw new Error("STOP_AFTER_APPLY");
+          const faked = cmd === "git" ? fake(args) : undefined;
+          if (faked !== undefined) return faked;
+          return execFileSync(cmd, args, { ...o, stdio: o.stdio === "inherit" ? "pipe" : o.stdio });
+        },
+        log: (m) => seen.logs.push(m),
+        env: { PATH: process.env.PATH, ...env },
+      });
+    } catch (err) {
+      seen.error = err;
+    }
+    return seen;
+  };
+  // The tree as a finished build of the branch leaves it, record and all, with main the next commit to build.
+  const leave = () => {
+    git(src, "reset", "-q", "--hard", head);
+    git(src, "clean", "-q", "-fd");
+    const done = build(branch, { apply: () => { for (const [rel, text] of Object.entries(wrote)) put(src, rel, text); } });
+    assert.match(done.error?.message ?? "", /STOP_AFTER_APPLY/);
+    for (const [rel, text] of Object.entries(wrote)) assert.equal(read(rel), text);
+  };
+  return { root, src, git, put, read, upstream, wrote, main, branch, build, leave };
+}
+
+test("a build puts back exactly what the build before it left on record, removes the files it added, and records its own writes", (t) => {
+  const w = warmTree(t);
+  w.leave();
+  const record = readWritesRecord(w.src);
+  assert.deepEqual(Object.keys(record.files).sort(), ["a/added.cc", "a/x.cc", "a/y.cc", "a/z.cc", "zan/own.cc"]);
+  assert.deepEqual(Object.entries(record.files).filter(([, f]) => !f.tracked).map(([rel]) => rel).sort(), ["a/added.cc", "zan/own.cc"]);
+  assert.equal(w.git(w.src, "status", "--porcelain", "--", ".git"), "", "the record is not a file of the tree");
+
+  // main does not declare a/x.cc, a/z.cc, a/added.cc or zan/: by the time its patches are applied, all are as upstream.
+  let found = null;
+  const seen = w.build(w.main, {
+    apply: () => {
+      found = Object.fromEntries(["a/x.cc", "a/y.cc", "a/z.cc", "a/added.cc", "zan/own.cc", "lib/never.cc"].map((rel) => [rel, w.read(rel)]));
+      w.put(w.src, "a/y.cc", w.wrote["a/y.cc"]);
+    },
+  });
+  assert.match(seen.error?.message ?? "", /STOP_AFTER_APPLY/);
+  assert.deepEqual(found, {
+    "a/x.cc": w.upstream["a/x.cc"], "a/y.cc": w.upstream["a/y.cc"], "a/z.cc": w.upstream["a/z.cc"],
+    "a/added.cc": null, "zan/own.cc": null, "lib/never.cc": w.upstream["lib/never.cc"],
+  });
+  assert.ok(seen.logs.some((l) => /Putting back[^\n]*: a\/x\.cc, a\/z\.cc$/.test(l)), seen.logs.join("\n"));
+  assert.ok(seen.logs.some((l) => /Removing files[^\n]*: a\/added\.cc, zan\/own\.cc$/.test(l)), seen.logs.join("\n"));
+  assert.deepEqual(Object.keys(readWritesRecord(w.src).files), ["a/y.cc"], "the record now holds what this build wrote, and nothing of the last");
+  assert.equal(w.git(w.src, "status", "--porcelain"), "M a/y.cc");
+  assert.equal(fs.existsSync(path.join(w.src, "zan")), false, "a directory that held only the last build's files goes with them");
+  assert.equal(fs.existsSync(path.join(w.src, "a")), true);
+});
+
+test("anything in the tree that is not exactly what a build left on record is refused, and nothing is written", (t) => {
+  const w = warmTree(t);
+  // Each case starts from the tree a branch build left, changes something, and builds main: the build must stop before
+  // the applier runs, with every byte, mode and index entry as the case left it.
+  const refused = (name, change, pattern, buildOpts = {}) => {
+    w.leave();
+    change();
+    const before = { status: w.git(w.src, "status", "--porcelain"), staged: w.git(w.src, "diff", "--cached"), tree: w.git(w.src, "ls-files", "-s", "-o", "--exclude-standard") };
+    const bytes = Object.fromEntries([...Object.keys(w.wrote), "lib/never.cc"].map((rel) => [rel, w.read(rel)]));
+    const modes = Object.fromEntries(Object.keys(bytes).filter((rel) => bytes[rel] !== null).map((rel) => [rel, fs.statSync(path.join(w.src, rel)).mode]));
+    const seen = w.build(w.main, buildOpts);
+    assert.match(seen.error?.message ?? "", pattern, name);
+    assert.equal(seen.applied, 0, `${name}: the applier must not run`);
+    assert.deepEqual(Object.fromEntries(Object.keys(bytes).map((rel) => [rel, w.read(rel)])), bytes, `${name}: bytes`);
+    assert.deepEqual(Object.fromEntries(Object.keys(modes).map((rel) => [rel, fs.statSync(path.join(w.src, rel)).mode])), modes, `${name}: modes`);
+    assert.deepEqual({ status: w.git(w.src, "status", "--porcelain"), staged: w.git(w.src, "diff", "--cached"), tree: w.git(w.src, "ls-files", "-s", "-o", "--exclude-standard") }, before, `${name}: index`);
+  };
+  const notOnRecord = (rel) => new RegExp(`unexpected local Chromium modifications outside engine/patches/manifest\\.json: ${rel.replace(/[.]/g, "\\.")} \\(`);
+
+  refused("a recorded build's bytes written by hand into a path no manifest ever declared",
+    () => w.put(w.src, "lib/never.cc", w.wrote["a/x.cc"]), notOnRecord("lib/never.cc"));
+  refused("an edit on top of what the build left", () => w.put(w.src, "a/x.cc", `${w.wrote["a/x.cc"]}int mine;\n`), notOnRecord("a/x.cc"));
+  refused("the build's bytes with their line endings rewritten",
+    () => w.put(w.src, "a/x.cc", w.wrote["a/x.cc"].replace(/\n/g, "\r\n")), notOnRecord("a/x.cc"));
+  if (process.platform !== "win32") {
+    refused("the build's bytes made executable", () => fs.chmodSync(path.join(w.src, "a/x.cc"), 0o755), notOnRecord("a/x.cc"));
+  }
+  refused("a recorded file deleted", () => fs.rmSync(path.join(w.src, "a/z.cc")), notOnRecord("a/z.cc"));
+  refused("a tree with no record (built by an older script)",
+    () => fs.rmSync(path.join(w.src, ".git", "zan-mac-host-writes.json")), notOnRecord("a/x.cc, a/z.cc"));
+  refused("a record that does not parse",
+    () => fs.writeFileSync(path.join(w.src, ".git", "zan-mac-host-writes.json"), "{"), notOnRecord("a/x.cc, a/z.cc"));
+  refused("a record that names a path outside the tree", () => {
+    const file = path.join(w.src, ".git", "zan-mac-host-writes.json");
+    const rec = JSON.parse(fs.readFileSync(file, "utf8"));
+    rec.files["../zan-main/engine/patches/manifest.json"] = { blob: "0".repeat(40), mode: "644", tracked: false };
+    fs.writeFileSync(file, JSON.stringify(rec));
+  }, notOnRecord("a/x.cc, a/z.cc"));
+  refused("a build outside the shared lock", () => {}, notOnRecord("a/x.cc, a/z.cc"), { noLock: false });
+
+  // A staged change would survive `git checkout -- a/x.cc` and be compiled: refused before the record is even read.
+  refused("a staged edit under the build's bytes", () => {
+    w.put(w.src, "a/x.cc", "int mine;\n");
+    w.git(w.src, "add", "a/x.cc");
+    w.put(w.src, "a/x.cc", w.wrote["a/x.cc"]);
+  }, /staged or unmerged changes \(a\/x\.cc\); nothing was written/);
+  refused("a staged edit of a file the manifest declares", () => w.git(w.src, "add", "a/y.cc"), /staged or unmerged changes \(a\/y\.cc\)/);
+  for (const name of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
+    refused(`${name} present`, () => fs.writeFileSync(path.join(w.src, ".git", name), `${"0".repeat(40)}\n`), /a merge or rebase is under way/);
+    fs.rmSync(path.join(w.src, ".git", name));
+  }
+  for (const name of ["rebase-merge", "rebase-apply"]) {
+    refused(`${name} present`, () => fs.mkdirSync(path.join(w.src, ".git", name)), /a merge or rebase is under way/);
+    fs.rmSync(path.join(w.src, ".git", name), { recursive: true });
+  }
+
+  // Inside the lock as the lock tool marks it, the record is acted on without --no-lock.
+  w.leave();
+  assert.match(w.build(w.main, { noLock: false, env: { ZAN_CHROMIUM_LOCK_HELD: "1" } }).error?.message ?? "", /STOP_AFTER_APPLY/);
+});
+
+test("a file the last build added and someone changed since is left where it is", (t) => {
+  const w = warmTree(t);
+  w.leave();
+  w.put(w.src, "a/added.cc", "int mine;\n");
+  const seen = w.build(w.main);
+  assert.match(seen.error?.message ?? "", /STOP_AFTER_APPLY/);
+  assert.equal(w.read("a/added.cc"), "int mine;\n");
+  assert.equal(w.read("zan/own.cc"), null);
+  assert.ok(seen.logs.some((l) => /Leaving files[^\n]*: a\/added\.cc$/.test(l)), seen.logs.join("\n"));
+});
+
+test("patches are not applied over a tree that did not go back to the pinned commit", (t) => {
+  const w = warmTree(t);
+  // The reset reports success and does nothing.
+  w.leave();
+  let seen = w.build(w.main, { fake: (args) => (args.includes("checkout") ? "" : undefined) });
+  assert.match(seen.error?.message ?? "", /Chromium files did not go back to [0-9a-f]{40}, not applying patches: a\/x\.cc, a\/y\.cc, a\/z\.cc/);
+  assert.equal(seen.applied, 0);
+  assert.equal(w.read("a/added.cc"), w.wrote["a/added.cc"], "nothing is removed before the tracked files are known to be back");
+  // The reset fails.
+  w.leave();
+  seen = w.build(w.main, { fake: (args) => { if (args.includes("checkout")) throw new Error("CHECKOUT_FAILED"); } });
+  assert.match(seen.error?.message ?? "", /CHECKOUT_FAILED/);
+  assert.equal(seen.applied, 0);
+  // The applier fails after writing: what it wrote is on record all the same, so the next build can put it back.
+  w.leave();
+  seen = w.build(w.main, { apply: () => { w.put(w.src, "a/y.cc", w.wrote["a/y.cc"]); throw new Error("APPLY_FAILED"); } });
+  assert.match(seen.error?.message ?? "", /APPLY_FAILED/);
+  assert.deepEqual(Object.keys(readWritesRecord(w.src).files), ["a/y.cc"]);
 });
 
 test("inferPrevEngineVersion returns empty string for non-standard tarball names without silent fallback", () => {

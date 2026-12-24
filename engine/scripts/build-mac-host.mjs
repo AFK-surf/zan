@@ -3,6 +3,7 @@
 // generator, artifact verifier, and engine-manifest.json `darwin-arm64` snippet emitter.
 // Zero hardcoded user paths or hostnames: works on sf-00 or any AFK macOS workstation.
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -385,7 +386,100 @@ export function assertExpectedZanCommit(repoDir, expectCommit, run = execFileSyn
   }
 }
 
-export function collectPatchPaths(repoDir, chromiumSrc, run = execFileSync, env = undefined) {
+// The warm tree is shared, and the build before this one may have been of a Zan commit that writes Chromium paths this
+// one does not declare (a branch that adds a patch, built before or beside the commit it is not in). A build cannot
+// tell such a file from someone's work by looking at it, so every build keeps a record, in the tree's own .git, of
+// each path it may have written and exactly what it left there: the raw bytes' blob id and the file mode. The next
+// build puts back a path it does not declare only when the record lists it and it still holds exactly that; any other
+// modification is someone's, and is refused. A tree with no record (one built only by older scripts) gets no benefit
+// of the doubt.
+const WRITES_RECORD = "zan-mac-host-writes.json";
+const GIT_IN_PROGRESS = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"];
+
+function writesRecordPath(chromiumSrc) {
+  const gitDir = path.join(chromiumSrc, ".git");
+  return fs.statSync(gitDir, { throwIfNoEntry: false })?.isDirectory() ? path.join(gitDir, WRITES_RECORD) : "";
+}
+
+// What is at a path, as the record holds it: null when nothing is, and a state no record matches for anything but a
+// regular file. The bytes are read raw, so a rewrite git would normalise away (line endings) is a different state.
+function fileState(full) {
+  const st = fs.lstatSync(full, { throwIfNoEntry: false });
+  if (!st) return null;
+  if (!st.isFile()) return { blob: "", mode: "not-a-file" };
+  const bytes = fs.readFileSync(full);
+  return {
+    blob: crypto.createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex"),
+    mode: (st.mode & 0o7777).toString(8),
+  };
+}
+
+function sameState(now, recorded) {
+  return Boolean(now && recorded && /^[0-9a-f]{40}$/.test(now.blob) && now.blob === recorded.blob && now.mode === recorded.mode);
+}
+
+export function readWritesRecord(chromiumSrc, log = console.log) {
+  const file = writesRecordPath(chromiumSrc);
+  if (!file || !fs.existsSync(file)) return null;
+  try {
+    const rec = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (rec?.schemaVersion !== 1 || typeof rec.files !== "object" || rec.files === null || Array.isArray(rec.files)) {
+      throw new Error("not a schemaVersion 1 record");
+    }
+    const outside = Object.keys(rec.files).find(
+      (rel) => path.isAbsolute(rel) || rel.includes("\\") || rel.split("/").some((seg, i) => seg === "" || seg === "." || seg === ".." || (i === 0 && seg === ".git")),
+    );
+    if (outside !== undefined) throw new Error(`it names ${JSON.stringify(outside)}, which is not a file of the tree`);
+    return rec;
+  } catch (err) {
+    log(`Ignoring ${file} (${err.message}): nothing is put back on its word`);
+    return null;
+  }
+}
+
+// Called once the tree is back at the pinned commit and only the applier has written to it since, whether the applier
+// finished or not: whatever the commit's surface holds now is this build's doing.
+export function writeWritesRecord(chromiumSrc, surface, meta = {}, log = console.log) {
+  const file = writesRecordPath(chromiumSrc);
+  if (!file) {
+    log(`No record of this build's writes is kept: ${path.join(chromiumSrc, ".git")} is not a directory`);
+    return null;
+  }
+  const files = {};
+  const note = (rel, tracked) => {
+    const state = fileState(path.join(chromiumSrc, rel));
+    if (state) files[rel] = { ...state, tracked };
+  };
+  for (const rel of [...surface.allowedModified].sort()) note(rel, true);
+  const added = new Set(surface.upstreamDirAdditions);
+  for (const dir of surface.zanOwnedDirs) walkRegularFiles(path.join(chromiumSrc, dir), dir, added);
+  for (const rel of [...added].sort()) if (!(rel in files)) note(rel, false);
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify({ schemaVersion: 1, ...meta, files }, null, 1)}\n`);
+  fs.renameSync(tmp, file);
+  return file;
+}
+
+// Before anything in the tree is written: a staged change would survive `git checkout -- <file>` and be built, and a
+// merge or rebase under way means the tree is in someone's hands.
+export function assertTreeTakesWrites(chromiumSrc, run = execFileSync, env = undefined) {
+  const staged = String(
+    run("git", ["-C", chromiumSrc, "diff", "--cached", "--name-only"], { encoding: "utf8", ...(env ? { env } : {}) }) ?? "",
+  )
+    .split(/\r?\n/)
+    .filter(Boolean);
+  if (staged.length > 0) {
+    throw new Error(
+      `Refusing to build: the Chromium index holds staged or unmerged changes (${staged.slice(0, 20).join(", ")}${staged.length > 20 ? ", …" : ""}); nothing was written`,
+    );
+  }
+  const underway = GIT_IN_PROGRESS.filter((name) => fs.existsSync(path.join(chromiumSrc, ".git", name)));
+  if (underway.length > 0) {
+    throw new Error(`Refusing to build: a merge or rebase is under way in ${chromiumSrc} (.git/${underway.join(", .git/")}); nothing was written`);
+  }
+}
+
+export function collectPatchPaths(repoDir, chromiumSrc, run = execFileSync, env = undefined, { record = null } = {}) {
   const surface = readPatchSurface(repoDir);
   const modified = run("git", ["-C", chromiumSrc, "diff", "--name-only"], {
     encoding: "utf8",
@@ -393,17 +487,29 @@ export function collectPatchPaths(repoDir, chromiumSrc, run = execFileSync, env 
   })
     .split(/\r?\n/)
     .filter(Boolean);
-  const unexpected = modified.filter((p) => !surface.allowedModified.has(p));
+  const recorded = record?.files ?? {};
+  const wrote = (rel, tracked) =>
+    Object.hasOwn(recorded, rel) && recorded[rel]?.tracked === tracked && sameState(fileState(path.join(chromiumSrc, rel)), recorded[rel]);
+  const undeclared = modified.filter((p) => !surface.allowedModified.has(p));
+  const left = undeclared.filter((p) => wrote(p, true));
+  const unexpected = undeclared.filter((p) => !left.includes(p));
   if (unexpected.length > 0) {
     throw new Error(
-      `Refusing to reset unexpected local Chromium modifications outside engine/patches/manifest.json: ${unexpected.join(", ")}`,
+      `Refusing to reset unexpected local Chromium modifications outside engine/patches/manifest.json: ${unexpected.join(", ")}` +
+        ` (no earlier build is on record as having left exactly these bytes and modes there; check they are nobody's work, then put them back by hand)`,
     );
   }
+  // Untracked files an earlier build added that this commit does not own: removed when untouched since, else left alone.
+  const owned = (rel) =>
+    surface.upstreamDirAdditions.includes(rel) || surface.zanOwnedDirs.some((dir) => rel === dir || rel.startsWith(`${dir}/`));
+  const added = Object.keys(recorded).filter((rel) => recorded[rel]?.tracked === false && !owned(rel));
+  const stray = added.filter((rel) => wrote(rel, false));
+  const kept = added.filter((rel) => !stray.includes(rel) && fileState(path.join(chromiumSrc, rel)));
   const paths = new Set([...modified, ...surface.allowedModified, ...surface.upstreamDirAdditions]);
   for (const dir of surface.zanOwnedDirs) {
     walkRegularFiles(path.join(chromiumSrc, dir), dir, paths);
   }
-  return { paths: [...paths].filter(Boolean), modified, surface };
+  return { paths: [...paths].filter(Boolean), modified, left, stray, kept, surface };
 }
 
 function defaultComputeTreeSha256(extractedDir, run) {
@@ -471,7 +577,7 @@ export function runMacHostBuild(
         ? [`reuse existing ${outSubdir}/Chromium.app (--skip-compile)`]
         : [
             `verify Chromium HEAD === ${opts.expectedChromiumCommit}`,
-            "snapshot mtimes, reset tree, apply patch-manifest.mjs twice, restore unchanged mtimes",
+            "refuse a staged or mid-merge tree, snapshot mtimes, reset tree (the last build's recorded leavings too), apply patch-manifest.mjs twice, record what was written, restore unchanged mtimes",
             `gen-args.mjs mac --profile ${opts.gnProfile}${opts.allowArgsChange ? " --force" : ""}`,
             ...(opts.gnProfile === "release" ? [`ensure-pgo-profile.mjs --platform ${PLATFORM}`] : []),
             `gn gen ${outSubdir}`,
@@ -533,22 +639,51 @@ export function runMacHostBuild(
   }
 
   if (!opts.skipCompile) {
-    const { paths, modified, surface } = collectPatchPaths(opts.repoDir, opts.chromiumSrc, run, cleanEnv);
+    assertTreeTakesWrites(opts.chromiumSrc, run, cleanEnv);
+    // The record is acted on only inside the shared build lock (held by this process's caller, or waived by it).
+    const record = opts.noLock || env.ZAN_CHROMIUM_LOCK_HELD === "1" ? readWritesRecord(opts.chromiumSrc, log) : null;
+    const { paths, modified, left, stray, kept, surface } = collectPatchPaths(opts.repoDir, opts.chromiumSrc, run, cleanEnv, { record });
+    if (left.length > 0) log(`Putting back what an earlier build left in the tree, untouched since: ${left.join(", ")}`);
+    if (stray.length > 0) log(`Removing files an earlier build added, untouched since: ${stray.join(", ")}`);
+    if (kept.length > 0) log(`Leaving files an earlier build added, changed since: ${kept.join(", ")}`);
     const snap = snapshotTreeFiles(opts.chromiumSrc, paths);
 
     if (modified.length > 0) {
       run("git", ["-C", opts.chromiumSrc, "checkout", "--", ...modified], { stdio: "inherit", env: cleanEnv });
+      const still = String(
+        run("git", ["-C", opts.chromiumSrc, "diff", "--name-only", "HEAD", "--", ...modified], { encoding: "utf8", env: cleanEnv }) ?? "",
+      )
+        .split(/\r?\n/)
+        .filter(Boolean);
+      if (still.length > 0) {
+        throw new Error(`Chromium files did not go back to ${head}, not applying patches: ${still.join(", ")}`);
+      }
+    }
+    for (const rel of stray) {
+      fs.rmSync(path.join(opts.chromiumSrc, rel));
+      // and the directories that held nothing else (rmdir refuses one that still holds something)
+      for (let dir = path.dirname(rel); dir !== "."; dir = path.dirname(dir)) {
+        try {
+          fs.rmdirSync(path.join(opts.chromiumSrc, dir));
+        } catch {
+          break;
+        }
+      }
     }
     for (const rel of [...surface.zanOwnedDirs, ...surface.upstreamDirAdditions, ".zan-patch-state.json"]) {
       fs.rmSync(path.join(opts.chromiumSrc, rel), { recursive: true, force: true });
     }
 
     const patchScript = path.join(opts.repoDir, "engine", "scripts", "patch-manifest.mjs");
-    for (let pass = 1; pass <= 2; pass++) {
-      run(process.execPath, [patchScript, "apply", "--src", opts.chromiumSrc, "--repo", opts.repoDir], {
-        stdio: "inherit",
-        env: cleanEnv,
-      });
+    try {
+      for (let pass = 1; pass <= 2; pass++) {
+        run(process.execPath, [patchScript, "apply", "--src", opts.chromiumSrc, "--repo", opts.repoDir], {
+          stdio: "inherit",
+          env: cleanEnv,
+        });
+      }
+    } finally {
+      writeWritesRecord(opts.chromiumSrc, surface, { chromiumCommit: head, zanCommit: opts.expectCommit || null }, log);
     }
     const { checked, restored } = restoreUnchangedMtimes(opts.chromiumSrc, snap);
     log(`Preserved mtime on ${restored}/${checked} unchanged files`);
