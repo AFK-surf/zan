@@ -20,6 +20,12 @@ inline constexpr int kZanToastMinWidthDip = 140;
 inline constexpr int kZanToastMaxWidthDip = 460;
 inline constexpr int kZanToastDurationMs = 2000;
 inline constexpr int kZanToastActionDurationMs = 3000;
+// The action of a toast that says how to undo what was done: its trailing check
+// is an Undo button.
+inline constexpr char kZanToastUndoAction[] = "undo";
+// Its width, where the check and the other actions' buttons are 28 DIP
+// (`TOAST_UNDO_W` in toast_view.pion).
+inline constexpr int kZanToastUndoButtonWidthDip = 54;
 inline constexpr std::string_view kZanBackgroundTabToastMessage =
     "New background tab opened!";
 
@@ -135,8 +141,10 @@ inline ToastColors ComputeToastColors(std::optional<uint32_t> space_frame_argb) 
 
 // Deterministic width estimator for the Pion/Invar toast pill (in DIPs),
 // avoiding Chromium Views text measurement on the host side.
-inline int EstimateToastPillWidthDip(std::string_view message) {
-  int text_w = 0;
+inline int EstimateToastPillWidthDip(std::string_view message,
+                                     std::string_view action_kind = {}) {
+  int text_w =
+      action_kind == kZanToastUndoAction ? kZanToastUndoButtonWidthDip - 28 : 0;
   for (size_t i = 0; i < message.size();) {
     const unsigned char c = static_cast<unsigned char>(message[i]);
     if (c < 0x80u) {
@@ -155,7 +163,7 @@ inline int EstimateToastPillWidthDip(std::string_view message) {
       i += 4;
     }
   }
-  // 12pt leading + text + 8pt gap + 28pt badge/button + 8pt trailing + 10pt breathing.
+  // 12pt leading + text + 8pt gap + 28pt badge/button (Undo: wider) + 8pt trailing + 10pt breathing.
   return std::clamp(66 + text_w, kZanToastMinWidthDip, kZanToastMaxWidthDip);
 }
 

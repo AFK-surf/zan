@@ -816,6 +816,23 @@ void TestDeleteFolderUndoAndRedo() {
                 "Folder deleted! Use Ctrl+Z to undo.",
         "the folder toast names the platform's undo key");
 
+  // One told by its serial is taken from under what was done since, once.
+  zan::TabUndoStack told;
+  told.Push("p", deleted("f1"));
+  const uint64_t first = told.TopSerial("p");
+  told.Push("p", deleted("f2"));
+  Check(first != 0 && told.TopSerial("p") != first && told.TopSerial("q") == 0,
+        "each operation has a serial of its own, none has 0");
+  Check(!told.Take("q", first) && told.Size("p") == 2,
+        "a serial is taken from its own Profile alone");
+  const auto taken = told.Take("p", first);
+  Check(taken && taken->delete_folder.folder_id == "f1" &&
+            told.Size("p") == 1 && !told.Take("p", first),
+        "the one named is taken, once, and the later one stays");
+  Check(told.Take("p", told.TopSerial("p")) && told.Empty("p") &&
+            told.TopSerial("p") == 0,
+        "and that one is the last");
+
   Check(zan::ShouldReturnTabToFolder("", "s1", "s1"),
         "a tab no folder holds goes back into its folder");
   Check(!zan::ShouldReturnTabToFolder("f2", "s1", "s1"),

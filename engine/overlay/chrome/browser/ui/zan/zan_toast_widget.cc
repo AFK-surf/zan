@@ -520,7 +520,7 @@ bool ZanToastWidget::Reposition() {
   const gfx::Rect anchor = anchor_widget_->GetClientAreaBoundsInScreen();
   const ToastBounds b = ComputeToastBoundsInScreen(
       anchor.x(), anchor.y(), anchor.width(), anchor.height(),
-      EstimateToastPillWidthDip(message_), top_inset_dip_,
+      EstimateToastPillWidthDip(message_, action_kind_), top_inset_dip_,
       base::i18n::IsRTL());
   if (b.widget_w <= 0 || b.widget_h <= 0) {
     return false;

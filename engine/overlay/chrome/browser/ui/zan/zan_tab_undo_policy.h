@@ -120,6 +120,8 @@ struct TabUndoEntry {
   DeleteSpaceUndoRecord delete_space;
   CloseTabUndoRecord close_tab;
   DeleteFolderUndoRecord delete_folder;
+  // Which push this is, given by the stack: what a toast's Undo button names.
+  uint64_t serial = 0;
 };
 
 // What an undone operation leaves to be done again.
@@ -239,6 +241,7 @@ class TabUndoStack {
         !IsValidTabUndoEntry(entry)) {
       return;
     }
+    entry.serial = ++last_serial_;
     auto& stack = stacks_by_profile_[profile_id];
     stack.push_back(std::move(entry));
     while (stack.size() > max_entries_per_profile_) {
@@ -257,6 +260,37 @@ class TabUndoStack {
       stacks_by_profile_.erase(it);
     }
     return top;
+  }
+
+  // The serial of the operation next to be undone, 0 with none.
+  uint64_t TopSerial(const std::string& profile_id) const {
+    auto it = stacks_by_profile_.find(profile_id);
+    return it == stacks_by_profile_.end() || it->second.empty()
+               ? 0
+               : it->second.back().serial;
+  }
+
+  // That very operation, whatever was done after it; nothing once it is undone.
+  std::optional<TabUndoEntry> Take(const std::string& profile_id,
+                                   uint64_t serial) {
+    auto it = stacks_by_profile_.find(profile_id);
+    if (it == stacks_by_profile_.end()) {
+      return std::nullopt;
+    }
+    auto& stack = it->second;
+    const auto at =
+        std::find_if(stack.begin(), stack.end(), [serial](const auto& entry) {
+          return entry.serial == serial;
+        });
+    if (at == stack.end()) {
+      return std::nullopt;
+    }
+    TabUndoEntry taken = std::move(*at);
+    stack.erase(at);
+    if (stack.empty()) {
+      stacks_by_profile_.erase(it);
+    }
+    return taken;
   }
 
   bool Empty(const std::string& profile_id) const {
@@ -332,6 +366,7 @@ class TabUndoStack {
   }
 
  private:
+  uint64_t last_serial_ = 0;
   size_t max_entries_per_profile_ = kDefaultMaxTabUndoEntriesPerProfile;
   std::map<std::string, std::deque<TabUndoEntry>> stacks_by_profile_;
   std::map<std::string, std::deque<TabRedoEntry>> redo_by_profile_;

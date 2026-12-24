@@ -244,6 +244,30 @@ fn toast_action_btn_border(s : ToastState) -> Int64 {
   }
 }
 
+///| The action of a toast that says how to undo what was done (`kZanToastUndoAction`); any other goes to a tab.
+let TOAST_UNDO : String = "undo"
+
+///| How wide the Undo button is: the host makes a toast that has one as much wider than a plain one's 28pt check
+///| (`kZanToastUndoButtonWidthDip`).
+let TOAST_UNDO_W : Double = 54.0
+
+///| Its corners: a little rounder than the 6pt that would run exactly 8pt inside the toast's 14pt ones (a design choice).
+let TOAST_UNDO_R : Double = 8.0
+
+///| The Undo button's pale ground: a light wash of the pill's ink, more of it hovered or pressed; on a fill where that
+///| would leave the word under 4.5:1, a wash away from the ink.
+fn toast_undo_btn_fill(s : ToastState, hovered : Bool, pressed : Bool) -> Int64 {
+  let ink = s.ink_rgba & 0xFFFFFF00L
+  if shell_ui::top_toolbar_eff_contrast(s.ink_rgba, lg::over(s.fill_rgba, ink | 0x3DL)) >= 4.5 {
+    return lg::over(s.fill_rgba, ink | (if pressed { 0x3DL } else if hovered { 0x2EL } else { 0x1FL }))
+  }
+  if toast_uses_dark_ink(s) {
+    lg::over(s.fill_rgba, if pressed { 0xFFFFFF80L } else if hovered { 0xFFFFFF66L } else { 0xFFFFFF4DL })
+  } else {
+    lg::over(s.fill_rgba, if pressed { 0x0000004DL } else if hovered { 0x0000003DL } else { 0x00000029L })
+  }
+}
+
 fn build_toast_action_button(
   parent : view::View,
   state : signals::Signal[ToastState],
@@ -251,7 +275,7 @@ fn build_toast_action_button(
 ) -> Unit {
   let _ = headless::button(
     parent,
-    fn() { "Switch to tab" },
+    fn() { if state.get().action_kind == TOAST_UNDO { "Undo" } else { "Switch to tab" } },
     fn(_v) {
       let s = state.get()
       if s.action_kind != "" {
@@ -260,28 +284,39 @@ fn build_toast_action_button(
     },
     fn(b : view::View, btn : headless::Button) -> Unit {
       let _ = b
-      .width(view::Live::Is(Some(28.0)))
+      .width(view::Live::By(fn() { Some(if state.get().action_kind == TOAST_UNDO { TOAST_UNDO_W } else { 28.0 }) }))
       .height(view::Live::Is(Some(28.0)))
-      .radius(view::Live::Is(14.0))
+      .radius(view::Live::By(fn() { if state.get().action_kind == TOAST_UNDO { TOAST_UNDO_R } else { 14.0 } }))
       .rigid()
       .center()
       .ground(view::Live::By(fn() {
-        toast_action_btn_fill(state.get(), btn.hovered(), btn.pressed())
+        let s = state.get()
+        if s.action_kind == TOAST_UNDO {
+          toast_undo_btn_fill(s, btn.hovered(), btn.pressed())
+        } else {
+          toast_action_btn_fill(s, btn.hovered(), btn.pressed())
+        }
       }))
       .edge(view::Live::By(fn() {
-        (1.0, toast_action_btn_border(state.get()))
+        let s = state.get()
+        if s.action_kind == TOAST_UNDO { (0.0, 0L) } else { (1.0, toast_action_btn_border(s)) }
       }))
       .focus_ring(view::Live::By(fn() {
         Some((2.0, 0.0, state.get().ink_rgba))
       }))
       .ring_inset(true)
       shell_ui::shell_press(b, fn() { btn.pressed() })
-      let _ = shell_ui::shell_icon(
-        b,
-        shell_ui::ICON_TAB,
-        size=shell_ui::IC_COMPACT,
-        color_by=fn() { state.get().ink_rgba },
-      )
+      b.show(fn() { state.get().action_kind == TOAST_UNDO }, at_once=true, fn(w : view::View) -> Unit {
+        let _ = <ui::Text in={w} size={13.0} weight={600} lines={1} color_by=>{state.get().ink_rgba} text="Undo" />
+      })
+      b.show(fn() { state.get().action_kind != TOAST_UNDO }, at_once=true, fn(w : view::View) -> Unit {
+        let _ = shell_ui::shell_icon_by(
+          w,
+          fn() { shell_ui::ICON_TAB },
+          size=shell_ui::IC_COMPACT,
+          color_by=fn() { state.get().ink_rgba },
+        )
+      })
     },
   )
 }
@@ -303,7 +338,7 @@ fn build_toast_trailing(
 
 /// Mounts the Zan non-activating toast pill in Pion + Invar.
 /// Plain notifications stay click-through with a check badge; action toasts
-/// (e.g. `action_kind = "switch_tab"`) expose a crisp interactive trailing button.
+/// (`action_kind` "switch_tab", or "undo" after a deletion) expose a crisp interactive trailing button.
 pub fn build_toast_view(
   root : view::View,
   state : signals::Signal[ToastState],

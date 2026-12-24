@@ -476,7 +476,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
                               double new_zoom_level,
                               bool can_show_bubble);
   void OnSidebarCollapseChanged(bool now_collapsed_or_collapsing);
-  void ShowToastIfActive(const std::string& message);
+  // With `undo`, the toast's trailing check is a button that runs it.
+  void ShowToastIfActive(const std::string& message,
+                         base::OnceClosure undo = base::OnceClosure());
   bool TopToolbarPreferredVisible(BrowserWindowInterface* browser) const;
   void ApplyTopToolbarPreference();
   void OnTopToolbarPreferenceChanged();
@@ -571,6 +573,13 @@ class ZanInvarSidebar : public TabStripModelObserver,
                                const base::DictValue& applied);
   // Restores tab(s) closed in one user operation and pushes a matching redo.
   bool UndoCloseTab(const std::string& pid, zan::CloseTabUndoRecord record);
+  // The Undo button of a deletion's toast: undoes that deletion, not whatever
+  // was done last.
+  void UndoDeletionBySerial(const std::string& pid, uint64_t serial);
+  // The Undo button of Clear Today's: its tabs open again, out of the archive.
+  void UndoClearToday(const std::string& pid,
+                      zan::CloseTabUndoRecord record,
+                      const std::vector<std::string>& archive_ids);
   // Closes tab(s) previously restored by UndoCloseTab and re-pushes to undo.
   bool RedoCloseTab(const std::string& pid, zan::CloseTabRedoRecord record);
   void BeginCloseTabUndoBatch(const std::string& pid, bool is_redo);
@@ -858,6 +867,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
     uint64_t mount_gen = 0;
     uint64_t req_id = 0;
     uint64_t clear_today_batch_id = 0;
+    // The record it is to become, when named beforehand (Clear Today's).
+    std::string archive_id;
     raw_ptr<TabStripModel> source_model = nullptr;
     std::unique_ptr<PendingArchiveObserver> observer;
   };
@@ -867,6 +878,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
     int closed = 0;
     raw_ptr<TabStripModel> source_model = nullptr;
     std::string profile_id;
+    // What the toast's Undo opens again, and the archive records it takes out.
+    std::vector<zan::ClosedTabRecord> tabs = {};
+    std::vector<std::string> archive_ids = {};
   };
 
   struct ActiveWebViewDragState {
