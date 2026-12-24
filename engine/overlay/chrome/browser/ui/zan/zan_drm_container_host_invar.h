@@ -42,13 +42,19 @@ enum DrmInvarUnsupportedBit : uint32_t {
   // `Attach` with `initially_visible = false` activates only once shown.
   kDrmInvarNoHiddenLoad = 1u << 3,
   // `DrmNavigationState::url` is the address last asked for after a
-  // `Navigate`, not yet the one that committed.
+  // `Navigate`, not yet the one that committed. Between the asking and the
+  // commit it must not be what decides anything by site (which site stays
+  // in the container, whose cookies go where).
   kDrmInvarNoCommittedUrl = 1u << 4,
   // `DrmNavigationState::is_audible` is always false.
   kDrmInvarNoAudible = 1u << 5,
   // `OnDrmHostShortcut` never comes: the view hands no key to its host.
   kDrmInvarNoShortcuts = 1u << 6,
-  // `OnDrmCookiesChanged` never comes: cookie values cannot be read.
+  // `OnDrmCookiesChanged` never comes: cookie values cannot be read. With
+  // it the host cannot say it reports cookies, so a container is given none
+  // of its Profile's and is never signed in: part of the contract's seventh
+  // required item, with `kDrmInvarNoUnspecifiedSameSite` and
+  // `kDrmInvarNoCookieReconcile`.
   kDrmInvarNoCookieReport = 1u << 7,
   // A renderer that exits after activation is not told apart from a page
   // that did not load: only the web view itself ending is a crash.
@@ -58,8 +64,30 @@ enum DrmInvarUnsupportedBit : uint32_t {
   // any cookie is written, and never writes it as another. Until the pinned
   // Invar writes `unspecified` (invar#2603).
   kDrmInvarNoUnspecifiedSameSite = 1u << 9,
+  // `DrmNavigationState::can_go_back` / `can_go_forward` are not known to be
+  // true to the page: the surface tells both and this host passes on what
+  // it is given, but nothing yet fills them in from the surface's words (that
+  // is the wiring to a window, not written), and no test has seen either
+  // become true on a real web view. Not Invar's to give: cleared with that
+  // wiring and its tests.
+  kDrmInvarNoBackForward = 1u << 10,
+  // At its start a kept store is not made to hold the Profile's cookies and
+  // no others: what is there and the Profile does not have is not deleted,
+  // and nothing reads the store back to see that it is gone. The other half
+  // of the contract's seventh required item: clearing
+  // `kDrmInvarNoCookieReport` does not clear this.
+  kDrmInvarNoCookieReconcile = 1u << 11,
 };
-inline constexpr uint32_t kDrmInvarUnsupported = (1u << 10) - 1;
+inline constexpr uint32_t kDrmInvarUnsupported = (1u << 12) - 1;
+// Those of them the container may not be turned on with: while any of these
+// is in `kDrmInvarUnsupported`, the master switch stays off. The rest are
+// lesser service the switch may be on with, each said in the contract as
+// what its user then sees.
+inline constexpr uint32_t kDrmInvarBlocksMasterSwitch =
+    kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoFocus |
+    kDrmInvarNoBackForward | kDrmInvarNoRendererCrash | kDrmInvarNoShortcuts |
+    kDrmInvarNoUnspecifiedSameSite | kDrmInvarNoCookieReport |
+    kDrmInvarNoCookieReconcile;
 
 // An open is named by its generation on the surface too, whose numbers are
 // 32-bit: one above this is refused by `Attach`, never truncated.
@@ -105,6 +133,10 @@ class DrmInvarSurface {
   // Synchronous: when it returns the surface is out of the window and its
   // web view is closed. Nothing is heard from it afterwards.
   virtual void Destroy() = 0;
+  // After `Destroy`, and only for a partition that is not kept: removes its
+  // store (cookies, storage) from the process. Never asked for a Profile's
+  // partition, whose store it would delete from the device.
+  virtual void DropPartition(std::string_view partition) = 0;
   virtual void Place(const DrmContainerBounds& bounds, bool visible) = 0;
   virtual void Open(const DrmInvarOpen& open) = 0;
   virtual void Close(uint64_t generation) = 0;
@@ -122,11 +154,8 @@ class DrmInvarSurface {
 
 class DrmInvarContainerHost final : public DrmContainerHost {
  public:
-  // `ephemeral_id`: unique among this process's hosts; names the partition of
-  // a container that shares its cookies with no Profile.
-  DrmInvarContainerHost(std::unique_ptr<DrmInvarSurface> surface,
-                        uint64_t ephemeral_id)
-      : surface_(std::move(surface)), ephemeral_id_(ephemeral_id) {}
+  explicit DrmInvarContainerHost(std::unique_ptr<DrmInvarSurface> surface)
+      : surface_(std::move(surface)) {}
 
   DrmInvarContainerHost(const DrmInvarContainerHost&) = delete;
   DrmInvarContainerHost& operator=(const DrmInvarContainerHost&) = delete;
@@ -157,6 +186,9 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     if (!surface_->Create(native_parent_view)) {
       return false;
     }
+    // Asked once: whether the store is kept has this one answer, here and
+    // when the container closes.
+    DrmContainerPartition partition = DrmContainerPartitionFor(params.storage);
     link_ = std::make_shared<Link>();
     link_->host = this;
     delegate_ = delegate;
@@ -171,10 +203,11 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     DrmInvarOpen open;
     open.generation = generation_;
     open.url = params.initial_url;
-    DrmContainerPartition partition =
-        DrmContainerPartitionFor(storage_, ephemeral_id_);
     open.persistent = partition.persistent;
-    open.partition = std::move(partition.name);
+    open.partition = partition.name;
+    if (!partition.persistent) {
+      dropped_partition_ = std::move(partition.name);
+    }
     open.corner_radius_dip = bounds_.corner_radius_dip;
     open.cookies = params.initial_cookies;
     surface_->Open(open);
@@ -205,6 +238,11 @@ class DrmInvarContainerHost final : public DrmContainerHost {
         surface->Close(generation_);
       }
       surface->Destroy();
+      // Last, the view closed: a store that is not kept goes with its
+      // container, so nothing of it stays in the process.
+      if (!dropped_partition_.empty()) {
+        surface->DropPartition(dropped_partition_);
+      }
     }
   }
 
@@ -407,7 +445,6 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   }
 
   std::unique_ptr<DrmInvarSurface> surface_;
-  const uint64_t ephemeral_id_;
   std::shared_ptr<Link> link_;
   DrmContainerHostDelegate* delegate_ = nullptr;
   DrmStoragePolicy storage_;
@@ -415,6 +452,9 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   DrmNavigationState state_;
   uint64_t generation_ = 0;
   uint32_t unsupported_used_ = 0;
+  // The partition to drop once the view is closed: this host's own, never a
+  // Profile's. Empty: none.
+  std::string dropped_partition_;
   bool attached_once_ = false;
   bool visible_ = false;
   bool muted_ = false;

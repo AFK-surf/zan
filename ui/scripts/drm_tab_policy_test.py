@@ -230,7 +230,6 @@ void TestStorageIsolation() {
   const DrmStoragePolicy normal = ComputeDrmStoragePolicy(false, "profile-a");
   check(normal.persistent && normal.allow_cookie_sync_from_profile &&
             normal.allow_cookie_writeback_to_profile &&
-            !normal.destroy_on_tab_close &&
             normal.profile_storage_id == "profile-a",
         "A normal Profile gets its own persistent store and cookie sync");
   for (const DrmStoragePolicy& closed :
@@ -239,7 +238,7 @@ void TestStorageIsolation() {
         ComputeDrmStoragePolicy(false, "")}) {
     check(!closed.persistent && !closed.allow_cookie_sync_from_profile &&
               !closed.allow_cookie_writeback_to_profile &&
-              closed.destroy_on_tab_close && closed.profile_storage_id.empty(),
+              closed.profile_storage_id.empty(),
           "Incognito, or a Profile without an id, fails closed");
   }
 }

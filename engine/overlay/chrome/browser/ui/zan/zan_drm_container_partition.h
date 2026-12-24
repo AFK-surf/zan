@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_DRM_CONTAINER_PARTITION_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_DRM_CONTAINER_PARTITION_H_
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -41,17 +42,18 @@ struct DrmContainerPartition {
   bool persistent = false;
 };
 
-// `ephemeral_id` names the store of a container that keeps nothing: unique
-// to that container among those alive in the process.
+// Asked once for a container, when it is opened. A store that is not kept
+// gets a name this function gives to no other call in the life of the
+// process, so a store one container still has open, or left behind, is never
+// the store another opens: the number is taken here, not passed in.
 inline DrmContainerPartition DrmContainerPartitionFor(
-    const DrmStoragePolicy& storage,
-    uint64_t ephemeral_id) {
-  // Kept only for a Profile that is known and not incognito, whatever else
-  // the policy says.
+    const DrmStoragePolicy& storage) {
+  // Kept only for a Profile that is known and not incognito.
   if (storage.persistent && !storage.profile_storage_id.empty()) {
     return {DrmContainerPartitionForProfile(storage.profile_storage_id), true};
   }
-  return {"zan-drm-private-" + std::to_string(ephemeral_id), false};
+  static std::atomic<uint64_t> last{0};
+  return {"zan-drm-private-" + std::to_string(++last), false};
 }
 
 }  // namespace zan
