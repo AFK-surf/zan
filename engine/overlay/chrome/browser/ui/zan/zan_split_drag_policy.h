@@ -182,11 +182,18 @@ inline SplitDragUnsplitPlan PlanSplitDragUnsplit(
   plan.valid = true;
   plan.remove_split = in.unsplit_requested && !in.tab.split_id.empty();
 
+  const bool into_folder =
+      in.desired_folder_id.has_value() && !in.desired_folder_id->empty();
+  const std::optional<bool> effective_desired_pinned =
+      in.desired_pinned.has_value()
+          ? in.desired_pinned
+          : (into_folder ? std::optional<bool>(true) : std::nullopt);
   const bool pinned_changed =
-      in.desired_pinned.has_value() && *in.desired_pinned != in.tab.pinned;
+      effective_desired_pinned.has_value() &&
+      *effective_desired_pinned != in.tab.pinned;
   if (pinned_changed) {
     plan.update_pinned = true;
-    plan.target_pinned = *in.desired_pinned;
+    plan.target_pinned = *effective_desired_pinned;
   } else {
     plan.target_pinned = in.tab.pinned;
   }

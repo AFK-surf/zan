@@ -2276,6 +2276,9 @@ pub struct SidebarStore {
   pub pending_invokes : Map[Int64, (String, String, Int, Int)]
   pub pending_select_fav_fid : signals::Ref[String]
   pub pending_select_favs : Map[Int64, String]
+  ///| Older-host fallback: tabs filed into a folder that should be pinned once the host confirms the move.
+  pub pending_folder_pin_call : signals::Ref[Option[(String, Array[Int])]]
+  pub pending_folder_pins : Map[Int64, (String, Array[Int])]
   ///| What a row of another Space's menu does once the window shows that Space (space_menu.pion): told while the call
   ///| that takes the window there is being made, and kept for that call alone (`track_invoke`) until its answer.
   space_go_calling : signals::Ref[Option[(String, SpaceMenuAct)]]
@@ -2665,6 +2668,8 @@ pub fn SidebarStore::new(
     pending_invokes: Map::new(),
     pending_select_fav_fid: signals::ref_new(""),
     pending_select_favs: Map::new(),
+    pending_folder_pin_call: signals::ref_new(None),
+    pending_folder_pins: Map::new(),
     space_go_calling: signals::ref_new(None),
     space_go_then: signals::ref_new(None),
     split_ahead_of: signals::ref_new(None),
@@ -2919,6 +2924,10 @@ pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : 
     self.pending_select_favs[req_id] = self.pending_select_fav_fid.v
     self.pending_select_fav_fid.v = ""
   }
+  if (method == "moveTabToFolder" || method == "batchTabs") && self.pending_folder_pin_call.v is Some(entry) {
+    self.pending_folder_pins[req_id] = entry
+    self.pending_folder_pin_call.v = None
+  }
   // (the window asked to show a Space: what was to follow an earlier ask follows nothing now, and what follows
   // this one is this call's own, taken here: another made while this one is on its way finds none)
   if method == "showProfileInWindow" {
@@ -3028,6 +3037,10 @@ pub fn SidebarStore::handle_invoke_reply(
   let select_fav_fid = match self.pending_select_favs.get(req_id) {
     Some(fid) => { self.pending_select_favs.remove(req_id); fid }
     None => ""
+  }
+  let folder_pin_after = match self.pending_folder_pins.get(req_id) {
+    Some(entry) => { self.pending_folder_pins.remove(req_id); Some(entry) }
+    None => None
   }
   if method.starts_with("popup") {
     self.popup_reply(method, origin_space_epoch, ok, payload_json)
@@ -3160,6 +3173,13 @@ pub fn SidebarStore::handle_invoke_reply(
   }
   if origin_profile != "" && origin_profile != self.active_profile_id.get() {
     return
+  }
+  if ok && folder_pin_after is Some((fid, tids)) && fid != "" {
+    for tid in tids {
+      if self.tab_by_id(tid) is Some(t) && t.folder_id == fid && !t.pinned {
+        (self.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", true))
+      }
+    }
   }
   if method == "selectFavorite" && !ok {
     let code = match json::parse(payload_json) {

@@ -356,7 +356,7 @@ fn build_tab_folder_menu_body(
             match parse_tab_id_str(signals::untracked(target_id_by)) {
               Some(tid) => {
                 let target_sp = signals::untracked(tab_space_id)
-                (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, target_sp))
+                zan_move_tab_to_folder(store, tid, fid, target_sp)
               }
               None => ()
             }
@@ -695,7 +695,7 @@ fn build_tab_folder_menu_body(
         if tid >= 0 && fid != "" {
           let fsp = store.folder_signal(fid).untracked().space_id
           let target_sp = if fsp != "" { fsp } else { zan_effective_space_id(store.snapshot.untracked()) }
-          (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, target_sp))
+          zan_move_tab_to_folder(store, tid, fid, target_sp)
         }
         close()
       }, a11y_by=Some(fn() { "Add Tab to " + name() }))

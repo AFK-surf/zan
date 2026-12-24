@@ -567,6 +567,12 @@ int main(int argc, char** argv) {
         if (in ? pl.folder_id == "f" : pl.folder_id.empty()) moved.push_back(id);
       }
       assert(moved == want && w.r("done") == int(want.size()));
+      if (in) {
+        for (int id : moved) {
+          const auto idx = w.sidebar->FindTabIndexById(&w.browser.model, id);
+          assert(idx && w.browser.model.IsTabPinned(*idx));
+        }
+      }
       std::printf("TAB_BATCH_FOLDER %s: %zu of %zu moved, as the single calls\n", in ? "into" : "out of",
                   want.size(), urls.size());
     }
