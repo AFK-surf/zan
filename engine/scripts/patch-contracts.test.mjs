@@ -1031,7 +1031,7 @@ function assertDownloadBubbleOnlyForDecisions(source) {
   assert.match(source, /OnNewItem\(may_show_animation &&\s+!zan::AnnouncesDownloads\(browser_\) &&/);
   // (what NeedsBubble says of each state: ui/scripts/download_announce_test.py)
   const gate =
-    /if \(may_show_details && is_done && zan::AnnouncesDownloads\(browser_\)\) \{\s*may_show_details =\s*NeedsBubble\(GetDownloadUIModels\(\/\*is_main_view=\*\/false\)\);\s*\}\s*display_controller_->OnUpdatedItem\(is_done, may_show_details\);/g;
+    /if \(may_show_details && is_done && zan::AnnouncesDownloads\(browser_\)\) \{\s*may_show_details = std::ranges::any_of\(\s*GetDownloadUIModels\(\/\*is_main_view=\*\/false\), &NeedsBubble\);\s*\}\s*display_controller_->OnUpdatedItem\(is_done, may_show_details\);/g;
   assert.equal(source.match(gate)?.length, 2, "downloads and offline items are both gated");
 }
 
@@ -1056,12 +1056,18 @@ test("a blocked download is settled only once the bubble has been on screen", ()
   }
 });
 
+test("what was blocked or held while the bubble was up is shown once it has closed", () => {
+  // (which downloads those are: ui/scripts/download_announce_test.py)
+  const source = squash(postImage("chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc"));
+  assert.match(source, /bubble_delegate_ = nullptr; .*SetIsShowingBubble\(false\); if \(primary_view_mode_ == DownloadBubbleMode::kPartial\) \{ [^{}]*GetUIThreadTaskRunner\(\{\}\)->PostTask\( FROM_HERE, base::BindOnce\(&DownloadBubbleUIController::ShowMissedDownloads, bubble_controller_->GetWeakPtr\(\)\)\);/);
+});
+
 test("a download bubble that opens by itself, or never for a warning, fails the contract", () => {
   const source = postImage("chrome/browser/download/bubble/download_bubble_ui_controller.cc");
   const mutations = [
     source.replace("if (may_show_details && is_done && zan::AnnouncesDownloads(browser_)) {", "if (false) {"),
     source.replace("!zan::AnnouncesDownloads(browser_) &&", "true &&"),
-    source.replace(/may_show_details =\s*NeedsBubble\([\s\S]*?\);/, "may_show_details = false;"),
+    source.replace(/may_show_details = std::ranges::any_of\([\s\S]*?\);/, "may_show_details = false;"),
   ];
   for (const mutated of mutations) {
     assert.notEqual(mutated, source);

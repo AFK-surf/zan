@@ -1,17 +1,24 @@
 diff --git a/chrome/browser/download/bubble/download_bubble_ui_controller.cc b/chrome/browser/download/bubble/download_bubble_ui_controller.cc
-index 1594c55744cc7276cbb969cc5d1e0594ef75a14d..83be973b4340d36f4145d378f9c04423f2cefded 100644
+index 1594c55744cc7276cbb969cc5d1e0594ef75a14d..d384c24c7e5fcf3ba1aaf9ff6fcaeeecec4eeba3 100644
 --- a/chrome/browser/download/bubble/download_bubble_ui_controller.cc
 +++ b/chrome/browser/download/bubble/download_bubble_ui_controller.cc
-@@ -4,6 +4,8 @@
+@@ -2,10 +2,13 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
  
  #include "chrome/browser/download/bubble/download_bubble_ui_controller.h"
  
 +#include <algorithm>
++#include <tuple>
 +
  #include "base/files/file_path.h"
  #include "base/functional/bind.h"
  #include "base/metrics/histogram_functions.h"
-@@ -54,6 +56,12 @@
+ #include "base/notreached.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -52,10 +55,16 @@
+ 
+ #if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
  #include "chrome/browser/safe_browsing/download_protection/download_protection_service.h"
  #endif
  
@@ -24,17 +31,26 @@ index 1594c55744cc7276cbb969cc5d1e0594ef75a14d..83be973b4340d36f4145d378f9c04423
  namespace {
  
  using DownloadCreationType = ::download::DownloadItem::DownloadCreationType;
-@@ -85,8 +93,32 @@ bool IsForDownload(BrowserWindowInterface* browser,
+ using DownloadUIModelPtr = DownloadUIModel::DownloadUIModelPtr;
+ 
+@@ -83,12 +92,41 @@ bool IsForDownload(BrowserWindowInterface* browser,
+   } else {
+     return !web_app::AppBrowserController::IsWebApp(browser);
    }
  }
  
-+// Whether one of `models` was blocked, or is held for Keep or Discard.
-+bool NeedsBubble(const std::vector<DownloadUIModelPtr>& models) {
-+  return std::ranges::any_of(models, [](const DownloadUIModelPtr& model) {
-+    return zan::WasDownloadBlocked(model.get()) ||
-+           (model->GetState() == download::DownloadItem::IN_PROGRESS &&
-+            !IsModelInProgress(model.get()));
-+  });
++// Whether `model` was blocked, or is held for Keep or Discard.
++bool NeedsBubble(const DownloadUIModelPtr& model) {
++  return zan::WasDownloadBlocked(model.get()) ||
++         (model->GetState() == download::DownloadItem::IN_PROGRESS &&
++          !IsModelInProgress(model.get()));
++}
++
++// `model`, and what it is blocked or held for.
++auto NeedOf(const DownloadUIModelPtr& model) {
++  return std::make_tuple(model->GetContentId(), model->GetState(),
++                         model->GetDangerType(),
++                         model->GetInsecureDownloadStatus());
 +}
 +
  }  // namespace
@@ -57,7 +73,11 @@ index 1594c55744cc7276cbb969cc5d1e0594ef75a14d..83be973b4340d36f4145d378f9c04423
  // static
  DownloadBubbleUIController* DownloadBubbleUIController::GetForDownload(
      download::DownloadItem* item) {
-@@ -157,6 +189,7 @@ void DownloadBubbleUIController::OnDownloadItemAdded(
+   DownloadBubbleUIController* controller = nullptr;
+   ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
+@@ -155,10 +193,11 @@ void DownloadBubbleUIController::OnDownloadItemAdded(
+   DownloadItemModel model(item);
+   if (model.ShouldNotifyUI()) {
      model.SetActionedOn(false);
    }
    display_controller_->OnNewItem(may_show_animation &&
@@ -65,33 +85,169 @@ index 1594c55744cc7276cbb969cc5d1e0594ef75a14d..83be973b4340d36f4145d378f9c04423
                                   model.ShouldShowDownloadStartedAnimation());
  }
  
-@@ -185,6 +218,10 @@ void DownloadBubbleUIController::OnOfflineItemUpdated(const OfflineItem& item) {
+ void DownloadBubbleUIController::OnOfflineItemRemoved(const ContentId& id) {
+   if (OfflineItemUtils::IsDownload(id)) {
+@@ -183,10 +222,14 @@ void DownloadBubbleUIController::OnOfflineItemUpdated(const OfflineItem& item) {
+                        ->GetLastActiveBrowser());
+   // Consider dangerous in-progress downloads to be completed.
    bool is_done = model.IsDone() ||
                   (model.GetState() == download::DownloadItem::IN_PROGRESS &&
                    !IsModelInProgress(&model));
 +  if (may_show_details && is_done && zan::AnnouncesDownloads(browser_)) {
-+    may_show_details =
-+        NeedsBubble(GetDownloadUIModels(/*is_main_view=*/false));
++    may_show_details = std::ranges::any_of(
++        GetDownloadUIModels(/*is_main_view=*/false), &NeedsBubble);
 +  }
    display_controller_->OnUpdatedItem(is_done, may_show_details);
  }
  
-@@ -206,6 +243,10 @@ void DownloadBubbleUIController::OnDownloadItemUpdated(
+ void DownloadBubbleUIController::OnOfflineItemsInitialized() {
+   display_controller_->OnOfflineItemsInitialized();
+@@ -204,10 +247,20 @@ void DownloadBubbleUIController::OnDownloadItemUpdated(
+                  (item->GetState() == download::DownloadItem::IN_PROGRESS &&
+                   !IsItemInProgress(item));
    if (model.IsDangerous()) {
      RecordDangerousDownloadShownToUser(item);
    }
++  if (!is_done) {
++    // Under way again, so being held once more is news, even for the same reason.
++    std::erase_if(last_partial_view_needs_, [&](const auto& need) {
++      return std::get<0>(need) == model.GetContentId();
++    });
++  }
 +  if (may_show_details && is_done && zan::AnnouncesDownloads(browser_)) {
-+    may_show_details =
-+        NeedsBubble(GetDownloadUIModels(/*is_main_view=*/false));
++    may_show_details = std::ranges::any_of(
++        GetDownloadUIModels(/*is_main_view=*/false), &NeedsBubble);
 +  }
    display_controller_->OnUpdatedItem(is_done, may_show_details);
  }
  
+ std::vector<DownloadUIModelPtr> DownloadBubbleUIController::GetDownloadUIModels(
+     bool is_main_view) {
+@@ -243,25 +296,51 @@ void DownloadBubbleUIController::SetLastPartialViewShownTimeForTesting(
+ }
+ 
+ std::vector<DownloadUIModelPtr> DownloadBubbleUIController::GetPartialView() {
+   base::Time now = base::Time::Now();
+   if (last_partial_view_shown_time_.has_value() &&
+-      now - *last_partial_view_shown_time_ < kShowPartialViewMinInterval) {
++      now - *last_partial_view_shown_time_ < kShowPartialViewMinInterval &&
++      !HasMissedDownloads()) {
+     return {};
+   }
+   if (!download::IsDownloadBubblePartialViewEnabled(profile_)) {
+     return {};
+   }
+   std::vector<DownloadUIModelPtr> list =
+       GetDownloadUIModels(/*is_main_view=*/false);
+   if (!list.empty()) {
+     last_primary_view_was_partial_ = true;
+     last_partial_view_shown_time_ = std::make_optional(now);
++    last_partial_view_needs_.clear();
++    for (const auto& model : list) {
++      if (NeedsBubble(model)) {
++        last_partial_view_needs_.insert(NeedOf(model));
++      }
++    }
+   }
+   return list;
+ }
+ 
++bool DownloadBubbleUIController::HasMissedDownloads() {
++  return zan::AnnouncesDownloads(browser_) &&
++         std::ranges::any_of(
++             GetDownloadUIModels(/*is_main_view=*/false),
++             [this](const DownloadUIModelPtr& model) {
++               return NeedsBubble(model) &&
++                      !last_partial_view_needs_.contains(NeedOf(model));
++             });
++}
++
++void DownloadBubbleUIController::ShowMissedDownloads() {
++  if (browser_ == ProfileBrowserCollection::GetForProfile(profile_.get())
++                      ->GetLastActiveBrowser() &&
++      HasMissedDownloads()) {
++    display_controller_->OnUpdatedItem(/*is_done=*/true,
++                                       /*may_show_details=*/true);
++  }
++}
++
+ void DownloadBubbleUIController::ProcessDownloadButtonPress(
+     base::WeakPtr<DownloadUIModel> model,
+     DownloadCommands::Command command,
+     bool is_main_view) {
+   if (!model) {
+diff --git a/chrome/browser/download/bubble/download_bubble_ui_controller.h b/chrome/browser/download/bubble/download_bubble_ui_controller.h
+index 50a99ab827af2788c40e0490479f658e8d86c612..1fa520ae2b656b4ba1a19d890787ea993ccb8a11 100644
+--- a/chrome/browser/download/bubble/download_bubble_ui_controller.h
++++ b/chrome/browser/download/bubble/download_bubble_ui_controller.h
+@@ -5,10 +5,11 @@
+ #ifndef CHROME_BROWSER_DOWNLOAD_BUBBLE_DOWNLOAD_BUBBLE_UI_CONTROLLER_H_
+ #define CHROME_BROWSER_DOWNLOAD_BUBBLE_DOWNLOAD_BUBBLE_UI_CONTROLLER_H_
+ 
+ #include <optional>
+ #include <set>
++#include <tuple>
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/scoped_observation.h"
+ #include "chrome/browser/download/bubble/download_bubble_update_service.h"
+ #include "chrome/browser/download/bubble/download_display_controller.h"
+@@ -91,10 +92,14 @@ class DownloadBubbleUIController {
+                                   bool is_main_view);
+ 
+   // Notify when a download toolbar button (in any window) is pressed.
+   void HandleButtonPressed();
+ 
++  // ZAN_DOWNLOAD_BUBBLE_V1: once the partial view has closed, opens it again for
++  // a download that was blocked or held while it was up.
++  void ShowMissedDownloads();
++
+   // Schedules the ephemeral warning download to be hidden from the bubble, and
+   // subsequently canceled. It will only be canceled if it continues to be an
+   // ephemeral warning that hasn't been acted on when the scheduled time
+   // arrives.
+   void ScheduleCancelForEphemeralWarning(const std::string& guid);
+@@ -137,10 +142,14 @@ class DownloadBubbleUIController {
+ 
+   // Common method for getting main and partial views.
+   std::vector<DownloadUIModel::DownloadUIModelPtr> GetDownloadUIModels(
+       bool is_main_view);
+ 
++  // Whether a blocked or held download has yet to be in a partial view. One such
++  // does not wait out the time between two partial views.
++  bool HasMissedDownloads();
++
+   // Kick off retrying an eligible interrupted download.
+   void RetryDownload(DownloadUIModel* model, DownloadCommands::Command command);
+ 
+   // Stamps the PSD for HaTS surveys with the extra info specific to the
+   // download bubble triggers.
+@@ -160,10 +169,18 @@ class DownloadBubbleUIController {
+   raw_ptr<DownloadDisplayController, AcrossTasksDanglingUntriaged>
+       display_controller_;
+ 
+   std::optional<base::Time> last_partial_view_shown_time_;
+ 
++  // The blocked and held downloads the last partial view had, each with what it
++  // was blocked or held for: a scan the user starts there may end in a warning.
++  std::set<std::tuple<offline_items_collection::ContentId,
++                      download::DownloadItem::DownloadState,
++                      download::DownloadDangerType,
++                      download::DownloadItem::InsecureDownloadStatus>>
++      last_partial_view_needs_;
++
+   // Tracks whether the last time we provided models was for a partial view
+   // (true) or a main view (false). This is an approximation for whether the
+   // last incarnation of the download bubble that the user saw or interacted
+   // with was a partial or main view. (It's only an approximation because there
+   // are controllers for other browsers that are not accounted for here.) In
 diff --git a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
-index 10b7682418b0d6084a65a5fa40b7f96ad3191557..642fe5135445e9475499f320db5654d3f5bec249 100644
+index 10b7682418b0d6084a65a5fa40b7f96ad3191557..e301a0d3af44137fe670a155bdccbfe9ea0e4f6e 100644
 --- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
 +++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
-@@ -34,6 +34,8 @@ DEFINE_USER_DATA(DownloadToolbarUIController);
+@@ -32,10 +32,12 @@ DEFINE_USER_DATA(DownloadToolbarUIController);
+ #include "chrome/browser/ui/chrome_pages.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
  #include "chrome/browser/ui/exclusive_access/exclusive_access_context.h"
  #include "chrome/browser/ui/views/chrome_layout_provider.h"
  #include "chrome/browser/ui/views/download/bubble/download_bubble_contents_view.h"
@@ -100,7 +256,11 @@ index 10b7682418b0d6084a65a5fa40b7f96ad3191557..642fe5135445e9475499f320db5654d3
  #include "chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h"
  #include "chrome/browser/ui/views/frame/browser_view.h"
  #include "chrome/browser/ui/views/toolbar/download_button.h"
-@@ -62,12 +64,21 @@ DEFINE_USER_DATA(DownloadToolbarUIController);
+ #include "chrome/browser/ui/views/toolbar/pinned_toolbar_actions.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+@@ -60,16 +62,25 @@ DEFINE_USER_DATA(DownloadToolbarUIController);
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
  #include "ui/views/controls/button/button.h"
  #include "ui/views/controls/image_view.h"
  #include "ui/views/event_monitor.h"
@@ -122,7 +282,11 @@ index 10b7682418b0d6084a65a5fa40b7f96ad3191557..642fe5135445e9475499f320db5654d3
  namespace {
  
  // Close the partial bubble after 5 seconds if the user doesn't interact with
-@@ -98,6 +109,33 @@ gfx::Insets GetSecurityViewMargin() {
+ // it.
+ constexpr base::TimeDelta kAutoClosePartialViewDelay = base::Seconds(5);
+@@ -96,10 +107,37 @@ gfx::Insets GetSecurityViewMargin() {
+   return gfx::Insets::VH(ChromeLayoutProvider::Get()->GetDistanceMetric(
+                              views::DISTANCE_RELATED_CONTROL_VERTICAL),
                           0);
  }
  
@@ -156,7 +320,11 @@ index 10b7682418b0d6084a65a5fa40b7f96ad3191557..642fe5135445e9475499f320db5654d3
  }  // namespace
  
  // static
-@@ -719,6 +757,12 @@ void DownloadToolbarUIController::OnBubbleAnchorAssembled(
+ DownloadToolbarUIController* DownloadToolbarUIController::From(
+     BrowserWindowInterface* browser) {
+@@ -717,10 +755,16 @@ void DownloadToolbarUIController::OnBubbleAnchorAssembled(
+   // manually or automatically.
+   if (primary_view_mode_ == DownloadBubbleMode::kPartial) {
      bubble_delegate_->SetCloseCallback(
          base::BindOnce(&DownloadToolbarUIController::OnPartialViewClosed,
                         weak_factory_.GetWeakPtr()));
@@ -169,3 +337,23 @@ index 10b7682418b0d6084a65a5fa40b7f96ad3191557..642fe5135445e9475499f320db5654d3
    }
  
    UpdateIconDormant();
+ 
+   if (pending_security_content_.has_value()) {
+@@ -733,10 +777,17 @@ void DownloadToolbarUIController::OnBubbleClosing() {
+   bubble_delegate_ = nullptr;
+   bubble_contents_ = nullptr;
+   bubble_closer_.reset();
+   UpdateIconDormant();
+   action_item_->SetIsShowingBubble(false);
++  if (primary_view_mode_ == DownloadBubbleMode::kPartial) {
++    // Not from within the closing of the bubble.
++    content::GetUIThreadTaskRunner({})->PostTask(
++        FROM_HERE,
++        base::BindOnce(&DownloadBubbleUIController::ShowMissedDownloads,
++                       bubble_controller_->GetWeakPtr()));
++  }
+ }
+ 
+ void DownloadToolbarUIController::OnPartialViewClosed() {
+   // We use PostTask to avoid calling the FocusAndActivateWindow
+   // function reentrantly from ui/wm/core/focus_controller.cc.
