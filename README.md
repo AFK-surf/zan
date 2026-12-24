@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://zan.bz"><img src="site/public/og.jpg" width="880" alt="Zan, an open-source browser on Chromium with a native GPU interface"></a>
+  <a href="https://zan.bz"><img src="site/public/og.jpg" width="880" alt="Zan, an open-source browser on Chromium with a GPU-rendered interface"></a>
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@ Your day lives in a sidebar instead of a tab strip, with the tools to arrange it
   </tr>
 </table>
 
-Zan leaves some things out on purpose. It never asks you to sign in, and there is no assistant panel or chatbot inside it; add the AI tools you choose as extensions. It does not bundle closed-source CDM binaries or enable commercial VMP or hardware DRM; Chromium's Component Updater can fetch basic Widevine L3 on demand for L3 sites such as Spotify Web (taking effect with the next engine host build), while strict DRM services such as Netflix and Disney+ are not supported. It also has no built-in ad blocker, mobile app or sync.
+Zan leaves some things out on purpose. It never asks you to sign in, and there is no assistant panel or chatbot inside it; add the AI tools you choose as extensions. It does not bundle closed-source CDM binaries or enable commercial VMP or hardware DRM; Chromium's Component Updater can fetch basic Widevine L3 on demand for L3 sites such as Spotify Web, while strict DRM services such as Netflix and Disney+ are not supported. It also has no built-in ad blocker, mobile app or sync.
 
 ## Two programs, one window
 
@@ -59,10 +59,10 @@ The two meet at a small, versioned C ABI ([`zan_invar_abi.h`](engine/overlay/chr
 
 | Path | What lives there |
 | :-- | :-- |
-| [`ui/`](ui) | The native interface (`zan_shell`, `shell_ui`, `proto`), built with Pion and Invar |
+| [`ui/`](ui) | The GPU-rendered interface (`zan_shell`, `shell_ui`, `proto`), built with Pion and Invar |
 | [`engine/`](engine) | Chromium version pin, a small C++ host overlay and the patch queue. Chromium source is never committed |
 | [`updater/`](updater) | Pion auto-updater, launchers, the `ZANSFX02` single-file Windows installer and the release tool |
-| [`installer/`](installer) | The Windows installer's native GPU interface |
+| [`installer/`](installer) | The Windows installer's GPU-rendered interface |
 | [`site/`](site) | The download site and its Cloudflare Pages release proxy |
 | [`docs/`](docs) | [Architecture](docs/architecture.md) and the [decision log](docs/decisions.md) |
 
