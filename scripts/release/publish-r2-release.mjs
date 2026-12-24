@@ -31,12 +31,14 @@ import { execFile, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   WIN_INSTALL_LAYOUT,
+  drillFullSize,
   ensureR2BucketIdempotent,
   fetchR2JsonObject,
   parseMaxCrossEngineBases,
   probeR2Object,
   selectDeltaBaseVersions,
   shouldGenerateDeltaForBase,
+  updaterTakesDelta,
 } from "./r2-state.mjs";
 import { buildAwsS3CpInvocation, buildAwsS3RmInvocation, resolveS3Credentials, shouldUploadViaS3 } from "./r2-s3.mjs";
 import { buildPionTool } from "./win-pion-build.mjs";
@@ -49,7 +51,6 @@ const PUBLIC_BASE_URL = (process.env.ZAN_PUBLIC_RELEASE_BASE_URL || "https://zan
 const CF_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID || "";
 const CF_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || "";
 const WRANGLER_PACKAGE = "wrangler@4.176.2";
-const DELTA_FALLBACK_RATIO = 0.8;
 
 // Capture the update signing private key once and strip it from process.env so
 // third-party tools (npx/wrangler/aws/curl) can never inherit it; only
@@ -507,12 +508,18 @@ try {
   const deltaUploads = [];
   const macTarInfo = sha256AndSize(macTar);
   const winZipInfo = sha256AndSize(winZip);
+  const winExeInfo = sha256AndSize(winExe);
 
   // Measured on v0.5.23: the entire release publish step (delta build + signing + R2 upload) now
   // completes in 96s (no longer ~7 min per cross-engine base). Default to retaining the latest 3
   // cross-engine bases so back-to-back releases (e.g. v0.5.24 serving both from-0.5.23 and
   // from-0.5.22) still deliver incremental updates; same-engine bases remain uncapped.
   const jobs = [];
+  // What became of each base's delta, per platform, for the post-publish upgrade drills (release.yml): "published";
+  // "published-not-for-drill" (per-user Windows installs take it, the machine install a drill runs does not);
+  // "too-large" and "layout-change" (left out on purpose); "failed" (could not be built). A drill accepts the full
+  // package only for the three in the middle: a failure, or a base with no outcome, keeps it demanding the delta.
+  const deltaOutcomes = { "darwin-arm64": {}, "win32-x64": {} };
   const { selected: deltaBaseVersions, skipped: skippedCrossEngineBases } = selectDeltaBaseVersions(
     baseVersions, engineManifest.engineVersion, maxCrossEngineBases,
   );
@@ -521,22 +528,28 @@ try {
   }
   for (const baseM of deltaBaseVersions) {
     const baseVer = baseM.version;
-    for (const [platKey, isMac, curDir, curArchiveInfo, targetList] of [
-      ["darwin-arm64", true, curMacDir, macTarInfo, macDeltas],
-      ["win32-x64", false, curWinDir, winZipInfo, winDeltas],
+    for (const [platKey, isMac, curDir, archiveSize, installerSize, targetList] of [
+      ["darwin-arm64", true, curMacDir, macTarInfo.size, 0, macDeltas],
+      ["win32-x64", false, curWinDir, winZipInfo.size, winExeInfo.size, winDeltas],
     ]) {
       if (!shouldGenerateDeltaForBase(baseM, platKey)) {
         console.log(`Skipping .zdelta (${platKey}) from ${baseVer}: base winInstallLayout=${baseM.winInstallLayout || "legacy"} != ${WIN_INSTALL_LAYOUT}`);
+        deltaOutcomes[platKey][baseVer] = "layout-change";
         continue;
       }
       const basePlat = baseM.platforms?.[platKey];
-      if (!basePlat?.archive?.url || !basePlat?.archive?.sha256) continue;
-      jobs.push({ platKey, isMac, curDir, curArchiveInfo, targetList, basePlat, baseVer });
+      if (!basePlat?.archive?.url || !basePlat?.archive?.sha256) {
+        console.warn(`::warning::Skipping .zdelta (${platKey}) from ${baseVer}: its manifest names no archive`);
+        deltaOutcomes[platKey][baseVer] = "failed";
+        continue;
+      }
+      const drillSize = drillFullSize(platKey, { archiveSize, installerSize });
+      jobs.push({ platKey, isMac, curDir, archiveSize, drillSize, targetList, basePlat, baseVer });
     }
   }
 
   const patches = await mapLimited(jobs, 2, async (job) => {
-    const { platKey, isMac, curDir, curArchiveInfo, targetList, basePlat, baseVer } = job;
+    const { platKey, isMac, curDir, archiveSize, drillSize, targetList, basePlat, baseVer } = job;
     console.log(`Building Layer B .zdelta (${platKey}): ${baseVer} -> ${version} ...`);
     try {
       const baseArchPath = path.join(workDir, `base-${platKey}-${baseVer}${isMac ? ".tar.gz" : ".zip"}`);
@@ -544,8 +557,8 @@ try {
       const baseExtract = await extractArchive(toolBin, baseArchPath, path.join(workDir, `base-dir-${platKey}-${baseVer}`));
       const baseTree = await runAsync(toolBin, ["tree-hash", "--platform", platKey, "--dir", baseExtract], { capture: true });
       if (basePlat.treeSha256 && baseTree !== basePlat.treeSha256) {
-        console.warn(`Skipping delta for ${platKey} ${baseVer}: extracted treeSha256 mismatch`);
-        return;
+        console.warn(`::warning::Skipping delta for ${platKey} ${baseVer}: extracted treeSha256 mismatch`);
+        return { outcome: "failed", platKey, baseVer };
       }
       const deltaFileName = `${platKey}-from-${baseVer}.zdelta`;
       const deltaOut = path.join(workDir, deltaFileName);
@@ -566,7 +579,7 @@ try {
           deltaOut,
         ], { capture: true }),
       );
-      if (stats.DeltaSize < curArchiveInfo.size * DELTA_FALLBACK_RATIO) {
+      if (updaterTakesDelta(stats.DeltaSize, archiveSize)) {
         const relKey = `releases/${version}/deltas/${deltaFileName}`;
         const delta = {
           fromVersion: baseVer,
@@ -576,25 +589,29 @@ try {
           size: stats.DeltaSize,
           format: "zdelta-v1",
         };
-        const pct = ((1 - stats.DeltaSize / curArchiveInfo.size) * 100).toFixed(1);
-        console.log(`  -> ${deltaFileName}: ${stats.DeltaSize} B (${pct}% smaller than full archive)`);
-        return { targetList, delta, upload: { relKey, localPath: deltaOut } };
-      } else {
-        console.log(`  -> skipping ${deltaFileName} (${stats.DeltaSize} B >= 80% of full archive)`);
+        const pct = ((1 - stats.DeltaSize / archiveSize) * 100).toFixed(1);
+        console.log(`  -> ${deltaFileName}: ${stats.DeltaSize} B (${pct}% smaller than the ${archiveSize} B archive)`);
+        const drillTakes = updaterTakesDelta(stats.DeltaSize, drillSize);
+        if (!drillTakes) console.log(`     (not under 4/5 of the ${drillSize} B Setup.exe: machine installs take the full Setup)`);
+        const outcome = drillTakes ? "published" : "published-not-for-drill";
+        return { outcome, platKey, baseVer, targetList, delta, upload: { relKey, localPath: deltaOut } };
       }
+      console.log(`  -> skipping ${deltaFileName} (${stats.DeltaSize} B is not under 4/5 of the ${archiveSize} B archive)`);
+      return { outcome: "too-large", platKey, baseVer };
     } catch (err) {
-      console.warn(`Delta generation skipped for ${platKey} from ${baseVer}: ${err.message}`);
+      console.warn(`::warning::Delta generation failed for ${platKey} from ${baseVer}: ${err.message}`);
+      return { outcome: "failed", platKey, baseVer };
     }
   });
   for (const patch of patches) {
-    if (!patch) continue;
+    deltaOutcomes[patch.platKey][patch.baseVer] = patch.outcome;
+    if (!patch.delta) continue;
     patch.targetList.push(patch.delta);
     deltaUploads.push(patch.upload);
   }
 
   // 7. Build & Ed25519-sign single-file manifest envelope (enforces monotonic version > live)
   const macDmgInfo = sha256AndSize(macDmg);
-  const winExeInfo = sha256AndSize(winExe);
   const unsignedManifest = {
     schemaVersion: 1,
     channel: "stable",
@@ -716,6 +733,7 @@ try {
       version,
       previousVersion,
       deltaBases,
+      deltaOutcomes,
     };
     const tmpSummary = `${summaryFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
     try {
