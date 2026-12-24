@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 // Keep the durable queue in patches/. Only expand publishes a Chromium branch.
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { MANIFEST_REL, checkManifest, patchBlobs, readManifest } from "./patch-manifest.mjs";
+import { MANIFEST_REL, checkManifest, patchBlobs, readManifest, runGit } from "./patch-manifest.mjs";
 
 const usage = `roll-chromium.mjs <command> --chromium-dir DIR [--repo ZAN]
   expand --base REF --branch NAME [--check-clean]
@@ -17,10 +16,10 @@ function git(dir, args, { input, index } = {}) {
   // The caller may be running from a hook. Never stage in its index or redirect its worktree.
   for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) delete env[key];
   if (index) env.GIT_INDEX_FILE = index;
-  return execFileSync("git", ["-C", dir, "-c", "core.hooksPath=" + os.devNull,
+  return runGit(["-C", dir, "-c", "core.hooksPath=" + os.devNull,
     "-c", "user.name=Zan patch stack", "-c", "user.email=patch-stack@zan.invalid",
     "-c", "commit.gpgSign=false", "--literal-pathspecs", ...args], {
-    input, env, encoding: "utf8", stdio: "pipe", maxBuffer: 256 * 1024 * 1024,
+    input, env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, limitMs: 600_000,
   });
 }
 

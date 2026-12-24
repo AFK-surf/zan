@@ -1,18 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  applyToTree, budget, checkManifest, chromiumPin, coldApply, gitPatchTargets, patchBlobs, readManifest, renderDelta,
+  applyToTree, budget, checkManifest, chromiumPin, coldApply, gitPatchTargets, patchBlobs, readManifest, renderDelta, runGit,
   upstreamSource,
 } from "./patch-manifest.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const COMMIT = "1".repeat(40);
-const blob = (text) => execFileSync("git", ["hash-object", "--stdin"], { input: text, encoding: "utf8" }).trim();
+const blob = (text) => runGit(["hash-object", "--stdin"], { input: text, encoding: "utf8" }).trim();
 
 const X = "int x;\nint y;\n";
 // a standard patch as `git diff --full-index` writes it
@@ -134,6 +134,34 @@ test("writing an upstream path the manifest does not declare fails the static ch
   assert.match(await errorsOf(fixture(t, { "engine/patches/manifest.json": manifest({ upstreamPatches: ["../a/x.cc"] }) })), /invalid path/);
   assert.match(await errorsOf(fixture(t, { "engine/patches/manifest.json": manifest({ apply: { kind: "node-entry", entry: "x.mjs" } }) })),
     /unknown apply\.kind "node-entry"/);
+});
+
+test("a git that hangs is killed: check and apply fail in time, naming the step", { skip: process.platform === "win32" }, (t) => {
+  const dir = fixture(t);
+  const bin = path.join(dir, "bin");
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "patch-manifest.mjs");
+  const src = path.join(dir, "upstream");
+  for (const [flagName, args] of [["--numstat", ["check"]], ["--summary", ["apply", "--src", src]], ["--whitespace=nowarn", ["apply", "--src", src]]]) {
+    write(bin, { git: `#!/bin/sh\n[ "$1 $2" = "apply ${flagName}" ] && exec sleep 60\nexec "${real}" "$@"\n` });
+    fs.chmodSync(path.join(bin, "git"), 0o755);
+    const r = spawnSync(process.execPath, [script, ...args, "--repo", dir],
+      { encoding: "utf8", timeout: 30_000, env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ZAN_GIT_TIMEOUT_MS: "1000" } });
+    assert.equal(r.status, 1, `${args[0]} at ${flagName}: ${r.error || r.stderr}`);
+    assert.match(r.stderr, new RegExp(`git apply ${flagName}.* did not finish in 1s and was killed`));
+  }
+  assert.equal(fs.readFileSync(path.join(src, "a/x.cc"), "utf8"), X, "nothing written");
+});
+
+test("no script feeds git through a pipe: runGit gives it a file", () => {
+  for (const base of ["engine/scripts", "scripts/release", "ui/scripts"]) {
+    // check-pr-budget's fixture repo carries engine/scripts only; that one must always be there.
+    if (base !== "engine/scripts" && !fs.existsSync(path.join(repoRoot, base))) continue;
+    for (const rel of fs.readdirSync(path.join(repoRoot, base)).filter((n) => n.endsWith(".mjs"))) {
+      const calls = fs.readFileSync(path.join(repoRoot, base, rel), "utf8").match(/(?:exec|spawn)(?:File)?(?:Sync)?\("git",[^;]*;/g) ?? [];
+      for (const call of calls) assert.doesNotMatch(call, /\binput\b/, `${base}/${rel}: use runGit`);
+    }
+  }
 });
 
 test("declared patches may only modify declared files, as git parses them, with full index lines", async (t) => {
