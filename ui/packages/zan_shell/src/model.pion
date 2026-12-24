@@ -280,6 +280,9 @@ pub struct SidebarSnapshot {
   pub sidebar_push_docked : Int
   ///| The host puts a Profile's Spaces in a new order (`reorderSpaces`, hostCaps.reorderSpacesV1).
   pub reorder_spaces_capable : Bool
+  ///| The host gives the sidebar the keys when it asks for them (`focusSidebar`, hostCaps.focusSidebarV1): for a field
+  ///| opened there by no press in it.
+  pub focus_sidebar_capable : Bool
   ///| The host opens a new window and a private one from the sidebar (`newWindow`, `newIncognitoWindow`): its
   ///| `canOpenWindow` / `canOpenIncognito`, each counted only beside hostCaps.privateWindowV1 (an older host: neither).
   pub can_open_window : Bool
@@ -387,7 +390,7 @@ pub struct SidebarSnapshot {
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, focus_sidebar_capable:false, popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
     app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
     host_ui_action_seq: 0, host_ui_action: "",
@@ -1310,6 +1313,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut sidebar_push_capable = false
   let mut sidebar_push_docked = 0
   let mut reorder_spaces_capable = false
+  let mut focus_sidebar_capable = false
   let mut private_window_v1 = false
   let mut can_open_window = false
   let mut can_open_incognito = false
@@ -1480,6 +1484,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       welcome_overlay_v1 = hc.welcome_overlay_v1
       sidebar_push_capable = hc.push
       reorder_spaces_capable = hc.reorder
+      focus_sidebar_capable = hc.focus_sidebar
       sidebar_transient_dismiss_capable = hc.dismiss
       popup_capable = hc.popup
       tab_batch_capable = hc.batch
@@ -1556,7 +1561,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     sidebar_transient_dismiss_capable, sidebar_dismiss_seq,
     popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, favorites_drag_capable, space_tip_popup_capable, update_space_capable, pin_edit_capable, folder_rename_capable,
     sidebar_push_capable, sidebar_push_docked: if sidebar_push_capable && sidebar_push_docked > 0 { sidebar_push_docked } else { 0 },
-    reorder_spaces_capable,
+    reorder_spaces_capable, focus_sidebar_capable,
     popup_surface, popup_closed,
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
     app_menu_v2, boost_floating_v1, welcome_overlay_v1, zoom_percent: if app_menu_v2 && zoom_percent > 0 { zoom_percent } else { 100 },
@@ -2328,6 +2333,9 @@ pub struct SidebarStore {
   ///| that takes the window there is being made, and kept for that call alone (`track_invoke`) until its answer.
   space_go_calling : signals::Ref[Option[(String, SpaceMenuAct)]]
   space_go_then : signals::Ref[Option[(Int64, String, SpaceMenuAct)]]
+  ///| The tree the sidebar is drawn in while it is mounted: what is done there from another window's (a menu in the
+  ///| host's popup, an answer that comes inside its press) is done with that tree's window in place.
+  sidebar_tree : signals::Ref[Option[view::Tree]]
   ///| The host's last snapshot while a tab dropped in the sidebar is drawn ahead of it (`draw_ahead`): put back if the
   ///| host refuses the change, dropped once the host tells a snapshot of its own.
   split_ahead_of : signals::Ref[Option[SidebarSnapshot]]
@@ -2725,6 +2733,7 @@ pub fn SidebarStore::new(
     pending_folder_pin_call: signals::ref_new(None),
     pending_folder_pins: Map::new(),
     space_go_calling: signals::ref_new(None),
+    sidebar_tree: signals::ref_new(None),
     space_go_then: signals::ref_new(None),
     split_ahead_of: signals::ref_new(None),
     split_ahead_on: signals::ref_new(false),

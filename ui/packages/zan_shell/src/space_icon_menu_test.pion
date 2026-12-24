@@ -1,8 +1,8 @@
 // A Space's icon in the sidebar's foot asked for its menu (space_menu.pion, shell_ui's `on_space_icon_menu`), on the
 // mock host: a secondary press on the icon, or the keys on it, opens that Space's menu and leaves the window on its
-// own. Another Space's has what is done from anywhere (its theme's editor, the window taken there first and the
-// editor opened by the host's answer to that very call; Manage Spaces…; Delete Space); the window's own Space's has
-// every row its header's has.
+// own. Another Space's has the rows its header's has: Manage Spaces… and Delete Space act where the window is, and what
+// is done where the Space is shown (its name, icon, theme, a new folder) follows the host's answer to the very call that
+// takes the window there.
 
 import "lg"
 import "shell_ui"
@@ -11,7 +11,8 @@ import "ui"
 import "view"
 
 /// Three Spaces, Work (the window's, unless `active` says another), Home and Play, the first two the Profile in use's
-/// and Play `play_of`'s; `gone` left out. The host changes Spaces (`caps`) and opens popups of its own (`popup`).
+/// and Play `play_of`'s; `gone` left out. The host changes Spaces and gives the sidebar the keys (`caps`), and opens
+/// popups of its own (`popup`).
 fn sim_snapshot(active~ : String = "s0", profile~ : String = "Default", play_of~ : String = "Default", gone~ : String = "", caps~ : Bool = true, popup~ : Bool = false, extra~ : String = "") -> SidebarSnapshot {
   parse_snapshot_json(sim_json(active~, profile~, play_of~, gone~, caps~, popup~, extra~))
 }
@@ -21,7 +22,7 @@ fn sim_json(active~ : String = "s0", profile~ : String = "Default", play_of~ : S
   for row in [("s0", "Work", "Default"), ("s1", "Home", "Default"), ("s2", "Play", play_of)] {
     if row.0 != gone { sp.push("{\"id\":\"\{row.0}\",\"name\":\"\{row.1}\",\"profileId\":\"\{row.2}\"}") }
   }
-  "{\"windowId\":\"w-sim\",\"darkMode\":false,\"hostCaps\":{\"updateSpaceV1\":\{caps},\"popupV1\":\{popup}}," +
+  "{\"windowId\":\"w-sim\",\"darkMode\":false,\"hostCaps\":{\"updateSpaceV1\":\{caps},\"focusSidebarV1\":\{caps},\"popupV1\":\{popup}}," +
   "\"activeProfileId\":\"\{profile}\",\"activeSpaceId\":\"\{active}\",\"activeTabId\":1,\"spaces\":[" + sp.join(",") + "]," +
   "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":\{profile == "Default"}},{\"id\":\"Other\",\"name\":\"Studio\",\"active\":\{profile == "Other"}}]," +
   "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"s0\",\"items\":[]}]," +
@@ -158,13 +159,10 @@ test "space icon menu: a secondary press on a Space's icon in the foot opens tha
       }
       let head = t.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
       debug_assert(!has("Space Options for Work") && !sim_head_lit(t, head), "the header at rest")
-      // Another Space's: what is done for a Space from anywhere, and none of what is done in the sidebar itself.
+      // Another Space's: every row the window's own Space's has.
       let _ = sim_open(t, store, "Home", "s1")
-      for row in ["Edit Theme Color…", "Manage Spaces…", "Delete Space"] {
+      for row in ["Rename…", "Edit Theme Color…", "Change Icon…", "New Folder", "Manage Spaces…", "Delete Space"] {
         debug_assert(has(row), "another Space's menu: row " + row)
-      }
-      for row in ["Rename…", "Change Icon…", "New Folder"] {
-        debug_assert(!has(row), "another Space's menu: no " + row)
       }
       // (nothing asked of the host: a secondary press picks no Space, and the window shows the one it did)
       debug_assert(calls.length() == 0 && store.active_space_id.get() == "s0", "the window stays on its Space: " + calls.join(","))
@@ -267,6 +265,60 @@ test "space icon menu: Edit Theme Color… of another Space's menu takes the win
     own("New Folder")
     debug_assert(store.new_folder_open.get() && store.new_folder_field.focused() && calls.length() == 0, "a folder's field in its list at once: " + calls.join(","))
     t.dispose()
+  })
+}
+
+test "space icon menu: Rename…, Change Icon… and New Folder of another Space's menu take the window to it, and open there as they do for the window's own Space" {
+  with_zan_test_globals(fn() {
+    // (the host's answer comes after its call returned, or inside it: a Profile already loaded)
+    for at_once in [false, true] {
+      let calls : Array[String] = []
+      let store = sim_store(calls)
+      let t = sim_tree(store)
+      let ask = fn(row : String) -> Unit {
+        store.apply_snapshot(sim_snapshot())
+        t.run_for(500.0)
+        calls.clear()
+        let _ = sim_open(t, store, "Home", "s1")
+        sim_go_at_once.v = if at_once { Some(sim_snapshot(active="s1")) } else { None }
+        t.click(view::Role::Button, label=row)
+        if !at_once {
+          t.run_for(250.0)
+          debug_assert(store.space_edit.id.v == "" && !store.new_folder_open.get(), row + ": nothing opens on the Space the window is still on")
+          store.apply_snapshot(sim_snapshot(active="s1"))
+          store.handle_invoke_reply(sim_go_rid.v, true, "true")
+        }
+        sim_go_at_once.v = None
+        t.run_for(500.0)
+        debug_assert(calls == [sim_go("Default", "s1"), "focusSidebar:{}"] && store.context_menu_kind.get() == "" && store.active_space_id.get() == "s1", row + ": the menu closed and the window on Home, the keys asked back from its tab once there, nothing else: " + calls.join(","))
+        calls.clear()
+      }
+      let tag = " (at once \{at_once})"
+      ask("Rename…")
+      debug_assert(t.query(view::Role::TextField, label="Rename Space") is Some(_) && store.space_edit.name.focused() && store.space_edit.name.text() == "Home" && store.space_edit.name.selection() == (0, 4), "Home's name in the header's field, selected, with the keys" + tag)
+      t.key(ui::key_escape)
+      t.run_for(250.0)
+      ask("New Folder")
+      debug_assert(store.new_folder_open.get() && store.new_folder_field.focused(), "a folder's field in Home's list, with the keys" + tag)
+      store.new_folder_field.set("Trips")
+      t.key(ui::key_enter)
+      t.run_for(100.0)
+      debug_assert(calls == ["createFolder:" + json_obj_create_folder("Trips", "s1", "")], "the folder is made in Home" + tag + ": " + calls.join(","))
+      zan_close_inline_creators(store)
+      ask("Change Icon…")
+      debug_assert(store.space_edit.id.v == "s1" && store.space_edit.mode.get() == SPACE_EDIT_ICON && t.query(view::Role::Dialog, label="Space Icon") is Some(_), "Home's icon's picker" + tag)
+      let at = store.space_edit.menu_at.get()
+      t.key(ui::key_escape)
+      t.run_for(250.0)
+      debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None && t.get(view::Role::Button, label="Space Home").focused, "Escape closes it and gives the keys back to the icon it was asked at" + tag)
+      // (under the header's icon, where the window's own Space's hangs: never where the header was as it slid in)
+      let _ = sim_open(t, store, "Home", "s1")
+      t.click(view::Role::Button, label="Change Icon…")
+      t.run_for(300.0)
+      let own = store.space_edit.menu_at.get()
+      debug_assert((at.0 - own.0).abs() < 0.5 && (at.1 - own.1).abs() < 0.5 && at.2 == own.2 && (at.3 - own.3).abs() < 0.5, "the picker hangs at \{at.0},\{at.1} (arrow \{at.3}), the window's own at \{own.0},\{own.1} (arrow \{own.3})" + tag)
+      t.dispose()
+    }
   })
 }
 
@@ -453,7 +505,7 @@ test "space icon menu: the keys on an icon open its menu on its first row, and E
     guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
     for menu_key in [false, true] {
       // (another Space's first row, and the window's own Space's)
-      for of in [("Play", "s2", "Edit Theme Color…"), ("Work", "s0", "Rename…")] {
+      for of in [("Play", "s2", "Rename…"), ("Work", "s0", "Rename…")] {
         let tag = of.0 + ", menu key \{menu_key}"
         t.act(view::Role::Button, view::Action::Focus, label="Space " + of.0)
         t.run_for(100.0)
@@ -534,14 +586,11 @@ test "space icon menu: another Profile's Space is themed and deleted in its own 
       debug_assert(calls == [sim_go("Other", "s2")], row + ": the window asked to show Play in its Profile, nothing else: " + calls.join(","))
       calls.clear()
     }
-    // (its rows are another Space's)
+    // (the host writes the Spaces of the Profile in use alone: Play's rows are there, done once its Profile is that)
+    debug_assert(!zan_space_can_edit(store, "s2"), "Play cannot be changed from another Profile")
     let _ = sim_open(t, store, "Play", "s2")
-    for row in ["Edit Theme Color…", "Manage Spaces…", "Delete Space"] {
+    for row in ["Rename…", "Edit Theme Color…", "Change Icon…", "New Folder", "Manage Spaces…", "Delete Space"] {
       debug_assert(t.query(view::Role::Button, label=row) is Some(_), "another Profile's Space: row " + row)
-    }
-    // (its icon is its own Profile's to change: the host writes the Spaces of the Profile in use alone)
-    for row in ["Rename…", "Change Icon…", "New Folder"] {
-      debug_assert(t.query(view::Role::Button, label=row) is None, "another Profile's Space: no " + row)
     }
     t.key(ui::key_escape)
     t.run_for(250.0)
@@ -555,9 +604,14 @@ test "space icon menu: another Profile's Space is themed and deleted in its own 
     ask("Edit Theme Color…")
     sim_lands(t, store, sim_snapshot(active="s2", profile="Other", play_of="Other"))
     debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay("spaceTheme", "all")], "its theme's editor once the window shows it: " + calls.join(","))
+    // Rename…: its name in the header's field, kept with its own Profile's call.
+    ask("Rename…")
+    debug_assert(store.space_edit.id.v == "", "nothing edited while the window is in another Profile")
+    sim_lands(t, store, sim_snapshot(active="s2", profile="Other", play_of="Other"))
+    debug_assert(store.space_edit.id.v == "s2" && store.space_edit.name.focused() && store.space_edit.name.text() == "Play", "Play's name edited once the window shows it")
     t.dispose()
     // A host that cannot change a Space's name or icon (no `updateSpaceV1`): no icon's menu has Rename… or Change
-    // Icon…, the rest stands.
+    // Icon…; nor give the sidebar the keys (no `focusSidebarV1`): New Folder in the shown Space's alone. The rest stands.
     let plain = SidebarStore::new(5702, fn(_, _) { () }, fn(_, _, _, _) { () })
     plain.apply_snapshot(sim_snapshot(play_of="Other", caps=false))
     let t2 = sim_tree(plain)
@@ -565,7 +619,7 @@ test "space icon menu: another Profile's Space is themed and deleted in its own 
       let name = of.0
       let _ = sim_open(t2, plain, name, of.1)
       debug_assert(t2.query(view::Role::Button, label="Rename…") is None && t2.query(view::Role::Button, label="Change Icon…") is None, name + ": no Rename… or Change Icon… where the host cannot change one")
-      debug_assert((t2.query(view::Role::Button, label="New Folder") is Some(_)) == (name == "Work"), name + ": New Folder for the window's own Space alone")
+      debug_assert(t2.query(view::Role::Button, label="New Folder") is Some(_) == (name == "Work"), name + ": New Folder where its field gets the keys")
       debug_assert(t2.query(view::Role::Button, label="Edit Theme Color…") is Some(_) && t2.query(view::Role::Button, label="Delete Space") is Some(_), name + ": the rest of its rows")
       t2.key(ui::key_escape)
       t2.run_for(250.0)
@@ -607,8 +661,6 @@ test "space icon menu: a row of dots opens each Space's menu from its own dot" {
     for k in [7, 11, 0] {
       let _ = sim_open(t, store, "Dot \{k}", "d\{k}")
       debug_assert(t.query(view::Role::Button, label="Delete Space") is Some(_), "Dot \{k}: its rows")
-      debug_assert((t.query(view::Role::Button, label="Rename…") is Some(_)) == (k == 0), "Dot \{k}: Rename… for the window's own Space alone")
-      debug_assert((t.query(view::Role::Button, label="Change Icon…") is Some(_)) == (k == 0), "Dot \{k}: Change Icon… for the window's own Space alone")
       t.key(ui::key_escape)
       t.run_for(250.0)
     }
@@ -774,17 +826,16 @@ test "space icon menu: it goes to the host's popup with its Space, hung on the p
         manage_spaces: fn() { () },
         change_icon: fn(sid : String) { icons.push(sid) },
       }
+      sb_store.sidebar_tree.v = Some(root.tree)
       root.owns(fn() { sidebar_space_actions_by_wid.remove(5704) }) |> ignore
       build_overlay_view(root, ov_store)
     }, w=menu.bounds.w.to_double(), h=menu.bounds.h.to_double(), theme=lg::ui_theme)
     t_ov.run_for(200.0)
     t_ov.draw()
     debug_assert(t_ov.contrast_faults().length() == 0, "the popup's contrast: " + t_ov.contrast_faults().join("; "))
-    // (Home is not the Space the window shows: the popup's rows are another Space's too)
-    for row in ["Rename…", "Change Icon…", "New Folder"] {
-      debug_assert(t_ov.query(view::Role::Button, label=row) is None, "the popup for another Space: no " + row)
+    for row in ["Rename…", "Change Icon…", "New Folder", "Manage Spaces…"] {
+      debug_assert(t_ov.query(view::Role::Button, label=row) is Some(_), "the popup for another Space: " + row)
     }
-    debug_assert(t_ov.query(view::Role::Button, label="Manage Spaces…") is Some(_), "the popup for another Space: Manage Spaces…")
     // Edit Theme Color…: the popup closes and asks nothing more; the sidebar it was opened in asks the host to take
     // its window to Home, and opens the editor as the host answers that call.
     ov_calls.clear()
@@ -802,7 +853,67 @@ test "space icon menu: it goes to the host's popup with its Space, hung on the p
     t_ov.click(view::Role::Button, label="Delete Space")
     debug_assert(sb_calls.length() == 0 && ov_calls.length() == 2 && ov_calls[0].0 == "popupClose" && ov_calls[1] == ("openCommandOverlay", json_obj_overlay(ZAN_SPACE_DELETE_INTENT, "all")), "Delete Space closes the popup and asks the window's dialog")
     debug_assert(zan_delete_asked(ov_store) == Some(ZanDeleteAsk::Space("s1")), "about Home")
-    debug_assert(icons.length() == 0, "no row of another Space's asks its sidebar for an icon picker: " + icons.join(","))
+    zan_delete_ask_drop(ov_store)
+    // Rename…, Change Icon… and New Folder: the popup closes with the keys the sidebar's, which asks for Home, and what
+    // was asked opens in that sidebar as the host answers.
+    for row in ["Rename…", "Change Icon…", "New Folder"] {
+      ov_calls.clear()
+      sb_calls.clear()
+      icons.clear()
+      t_ov.click(view::Role::Button, label=row)
+      debug_assert(ov_calls.length() == 1 && ov_calls[0].0 == "popupClose" && ov_calls[0].1.contains("\"focus\":\"sidebar\""), row + ": the popup closes, the keys the sidebar's")
+      debug_assert(sb_calls == [("showProfileInWindow", json_obj_space_switch("Default", "s1"))], row + ": the sidebar asks for Home")
+      sb_store.apply_snapshot(sim_snapshot(active="s1", popup=true))
+      sb_store.handle_invoke_reply(900L, true, "true")
+      t_ov.run_for(50.0)
+      let opened = if row == "Rename…" { sb_store.space_edit.id.v == "s1" && sb_store.space_edit.mode.get() == SPACE_EDIT_ROW }
+        else if row == "Change Icon…" { icons == ["s1"] }
+        else { sb_store.new_folder_open.get() }
+      debug_assert(opened, row + ": opens in the sidebar once the window shows Home")
+      zan_close_inline_creators(sb_store)
+      sb_store.apply_snapshot(sim_snapshot(popup=true))
+      t_ov.run_for(50.0)
+    }
     t_ov.dispose()
+  })
+}
+
+///| The host's popup has the menu in a window of its own, and answers inside the row's press there (a Profile already
+///| loaded): what the row opens is the sidebar's, whose window is not the one in place as the press ends.
+test "space icon menu: a row of another Space's menu picked in the host's popup opens its field in the sidebar, with the keys" {
+  with_zan_test_globals(fn() {
+    let mut gen = 20
+    for row in ["Rename…", "New Folder", "Change Icon…"] {
+      gen = gen + 1
+      let (sb_calls, ov_calls) : (Array[(String, String)], Array[(String, String)]) = ([], [])
+      let active = signals::ref_new("s0")
+      let me : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+      let sb = SidebarStore::new(5711, fn(m, p) {
+        sb_calls.push((m, p))
+        guard m == "showProfileInWindow" && me.v is Some(st) else { return }
+        st.track_invoke(700L, m)
+        active.v = "s1"
+        st.apply_snapshot(sim_snapshot(active="s1", popup=true))
+        st.handle_invoke_reply(700L, true, "true")
+      }, fn(_, _, _, _) { () })
+      me.v = Some(sb)
+      let ov = SidebarStore::new(5712, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
+      let snap = fn(extra : String) -> String { sim_json(active=active.v, popup=true, extra~).replace("\"w-sim\"", "\"A\"") }
+      sb.apply_snapshot(parse_snapshot_json(snap("")))
+      ov.apply_snapshot(parse_snapshot_json(snap("")))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sb) }, w=240.0, h=720.0, theme=lg::ui_theme, windows_beside=true)
+      ui::set_window_tree(fn(_id : Int, _what : String) { fn(root : view::View) -> Unit { build_overlay_view(root, ov) } })
+      t.run_for(300.0)
+      let wid = ui::window_open_here("popup")
+      t.set_window_state(wid, false, false)
+      t.set_window_state(0, true, true)
+      t.run_for(100.0)
+      let (x, y, w, h) = t.get(view::Role::Button, label="Space Home").rect
+      frp_pick(t, sb, ov, sb_calls, ov_calls, wid, gen, fn() { t.right_click(x + w / 2.0, y + h / 2.0) }, row, 2, snap~)
+      t.type_text("Trips")
+      let got = if row == "Rename…" { sb.space_edit.name.text() } else if row == "New Folder" { sb.new_folder_field.text() } else { sb.space_edit.emoji_query.text() }
+      debug_assert(got == "Trips", row + ": what is typed goes to its field: '" + got + "', focus=" + t.focus_said())
+      t.dispose()
+    }
   })
 }

@@ -67,6 +67,7 @@ struct ParsedHostCaps {
   dismiss : Bool
   push : Bool
   reorder : Bool
+  focus_sidebar : Bool
   app_menu_v2 : Bool
   boost_floating_v1 : Bool
   welcome_overlay_v1 : Bool
@@ -78,7 +79,7 @@ struct ParsedHostCaps {
 fn ParsedHostCaps::none() -> ParsedHostCaps {
   ParsedHostCaps::{
     popup: false, batch: false, batch2: false, webview_split_drag: false, update_space: false,
-    site_info_v2: false, private_window: false, dismiss: false, push: false, reorder: false,
+    site_info_v2: false, private_window: false, dismiss: false, push: false, reorder: false, focus_sidebar: false,
     app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, favorites_drag: false,
     space_tip_popup: false, collapsed_icon_rail: false,
   }
@@ -94,6 +95,7 @@ fn sj_host_caps(j : SnapJson) -> ParsedHostCaps {
   let mut welcome_overlay_v1 = false
   let mut push = false
   let mut reorder = false
+  let mut focus_sidebar = false
   let mut dismiss = false
   let mut private_window = false
   let mut popup = false
@@ -113,6 +115,7 @@ fn sj_host_caps(j : SnapJson) -> ParsedHostCaps {
     else if sj_key_eq(j, "privateWindowV1") { private_window = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarPushV1") { push = sj_read_bool(j, false) }
     else if sj_key_eq(j, "reorderSpacesV1") { reorder = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "focusSidebarV1") { focus_sidebar = sj_read_bool(j, false) }
     else if sj_key_eq(j, "appMenuV2") { app_menu_v2 = sj_read_bool(j, false) }
     else if sj_key_eq(j, "boostFloatingV1") { boost_floating_v1 = sj_read_bool(j, false) }
     else if sj_key_eq(j, "welcomeOverlayV1") { welcome_overlay_v1 = sj_read_bool(j, false) }
@@ -123,7 +126,7 @@ fn sj_host_caps(j : SnapJson) -> ParsedHostCaps {
   }
   ParsedHostCaps::{
     popup, batch, batch2, webview_split_drag, update_space, site_info_v2, private_window, dismiss,
-    push, reorder, app_menu_v2, boost_floating_v1, welcome_overlay_v1, favorites_drag,
+    push, reorder, focus_sidebar, app_menu_v2, boost_floating_v1, welcome_overlay_v1, favorites_drag,
     space_tip_popup, collapsed_icon_rail,
   }
 }
@@ -411,12 +414,6 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
               zan_library_show(sb, "spaces")
               zan_library_open(sb)
             }
-          }
-        },
-        fn(sid : String) {
-          match sidebar_space_actions_by_wid.get(origin_id()) {
-            Some(act) => (act.change_icon)(sid)
-            None => zan_space_edit_open(action_store(), "sidebar", sid, SPACE_EDIT_ICON)
           }
         },
         close_menu=Some(fn() { close("action") }),
