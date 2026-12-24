@@ -39,6 +39,11 @@ namespace zan {
 //     unless `DetachAndDestroy()` comes first. A host need not time itself
 //     out: the controller gives up on an activation that reports nothing and
 //     calls `DetachAndDestroy()`.
+//   - A host activates while it is hidden. The controller attaches every
+//     host with `initially_visible` false and shows it only after it has
+//     reported `OnDrmContainerActivated`: created, loaded and reported, all
+//     of it hidden. `SetVisible(true)` changes what the user sees and is
+//     never what a host waits for.
 //   - After `OnDrmContainerCrashed` the host is dead (`IsAlive()` is false);
 //     the controller calls `DetachAndDestroy()`.
 //

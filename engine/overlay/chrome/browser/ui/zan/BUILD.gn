@@ -295,6 +295,7 @@ source_set("zan") {
     "zan_download_observer.h",
     "zan_download_policy.h",
     "zan_drm_container_host.h",
+    "zan_drm_tab_controller.h",
     "zan_drm_tab_policy.h",
     "zan_drm_tab_state.h",
     "zan_drag_card_widget.cc",
