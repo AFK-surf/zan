@@ -1148,6 +1148,7 @@ int main() {
             "zan_toast_widget.cc",
             "zan_space_tip_widget.cc",
             "zan_drag_card_widget.cc",
+            "zan_download_flight_widget.cc",
         ):
             src = (ZAN / name).read_text(encoding="utf-8")
             self.assertIn(
