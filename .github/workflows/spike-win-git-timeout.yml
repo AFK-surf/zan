@@ -33,3 +33,20 @@ jobs:
         timeout-minutes: 6
         continue-on-error: true
         run: node .github/spike/git-kill-probe.mjs < NUL
+  baseline:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: da8b94e308b6b19036229925b7402221186dcc01
+      - name: base patch-manifest.test.mjs
+        shell: cmd
+        timeout-minutes: 5
+        continue-on-error: true
+        run: node --test engine/scripts/patch-manifest.test.mjs < NUL
+      - name: base roll-chromium.test.mjs
+        shell: cmd
+        timeout-minutes: 5
+        continue-on-error: true
+        run: node --test engine/scripts/roll-chromium.test.mjs < NUL
