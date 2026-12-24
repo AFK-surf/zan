@@ -1857,8 +1857,14 @@ static void caps_try_key(CapsCtx* c, const char* name, WORD vk, int mods) {
 // The page's two blocks (#ccddee over #eeddcc) read off the screen at four places of the container, a few times
 // from the moment it is shown.
 static void caps_sample(HWND child, int round, const char* what, DWORD t_shown, const POINT* pts) {
-  int waits[5] = { 0, 30, 120, 350, 1000 };
-  for (int i = 0; i < 5; i++) {
+  // Every 10 ms or so for the first 200 ms (the host window is magenta here, so a pixel that is neither the page's
+  // nor magenta is not the host's own), then twice more.
+  int waits[23];
+  waits[0] = 0;
+  for (int i = 1; i <= 20; i++) waits[i] = 10;
+  waits[21] = 300;
+  waits[22] = 1000;
+  for (int i = 0; i < 23; i++) {
     if (waits[i]) pump_ms_until(waits[i], GetTickCount() + waits[i] + 50);
     HDC dc = GetDC(NULL);
     printf("DRM_CAPS round=%d %s t+%lums pixels:", round, what, (unsigned long)(GetTickCount() - t_shown));
@@ -2230,6 +2236,7 @@ int main(int argc, char** argv) {
   wc.lpfnWndProc = host_wndproc;
   wc.hInstance = GetModuleHandleW(NULL);
   wc.lpszClassName = L"ZanWinEmbedSmokeHost";
+  if (drm_caps) wc.hbrBackground = CreateSolidBrush(RGB(255, 0, 255));
   RegisterClassExW(&wc);
 
   if (drm_probe) {
