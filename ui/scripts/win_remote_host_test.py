@@ -457,6 +457,148 @@ int main() {
         self.assertIn("zan_remote_win_policy.h", win_policies_gn)
         switches_gn = BUILD_GN.split('source_set("zan_switches")', 1)[1].split('source_set("zan_win_policies")', 1)[0]
         self.assertIn(":zan_win_policies", switches_gn)
+        self.assertNotIn("if (is_win)", switches_gn)
+        # Guard against cross-platform `gn check` breaks: GN ignores #if
+        # BUILDFLAG(...), so every chrome/browser/ui/zan/*.h include owned by
+        # another target in BUILD.gn must be reachable via deps/public_deps on
+        # BOTH macOS and Windows.
+        targets = {}
+        cur = None
+        cond = "all"
+        depth = 0
+        cond_depth = None
+        list_kind = None
+        for line in BUILD_GN.splitlines():
+            s = line.strip()
+            m_ss = re.match(r'^source_set\("([^"]+)"\)\s*\{', s)
+            if m_ss:
+                cur = m_ss.group(1)
+                targets[cur] = {
+                    "files": {"all": [], "mac": [], "win": [], "other": []},
+                    "public_deps": {"all": [], "mac": [], "win": [], "other": []},
+                    "deps": {"all": [], "mac": [], "win": [], "other": []},
+                }
+                depth = 1
+                cond = "all"
+                cond_depth = None
+                list_kind = None
+                continue
+            if cur is None:
+                continue
+            if re.match(r"^if\s*\(is_mac\)\s*\{", s):
+                cond = "mac"
+                cond_depth = depth
+            elif re.match(r"^\}\s*else if\s*\(is_win\)\s*\{", s):
+                cond = "win"
+            elif re.match(r"^if\s*\(is_win\)\s*\{", s):
+                cond = "win"
+                cond_depth = depth
+            elif re.match(r"^\}\s*else\s*\{", s):
+                cond = "other"
+            if re.match(r"^public_deps\s*\+?=", s):
+                list_kind = "public_deps"
+            elif re.match(r"^deps\s*\+?=", s):
+                list_kind = "deps"
+            elif re.match(r"^(?:public|sources)\s*\+?=", s):
+                list_kind = "files"
+            for q in re.findall(r'"([^"]+)"', s):
+                if list_kind == "files" and q.endswith((".h", ".cc", ".mm")):
+                    targets[cur]["files"][cond].append(q)
+                elif list_kind in ("public_deps", "deps") and q.startswith((":", "//")):
+                    targets[cur][list_kind][cond].append(q)
+            if "]" in s:
+                list_kind = None
+            depth += s.count("{") - s.count("}")
+            if cond_depth is not None and depth <= cond_depth:
+                cond = "all"
+                cond_depth = None
+            if depth == 0:
+                cur = None
+        for plat in ("mac", "win"):
+            owner = {}
+            for t, info in targets.items():
+                for f in info["files"]["all"] + info["files"][plat]:
+                    owner.setdefault(f, set()).add(t)
+            for t, info in targets.items():
+                t_files = set(info["files"]["all"] + info["files"][plat])
+                reachable = {
+                    d[1:]
+                    for d in (
+                        info["deps"]["all"]
+                        + info["deps"][plat]
+                        + info["public_deps"]["all"]
+                        + info["public_deps"][plat]
+                    )
+                    if d.startswith(":")
+                }
+                changed = True
+                while changed:
+                    changed = False
+                    for d in list(reachable):
+                        if d in targets:
+                            for nd in (
+                                targets[d]["public_deps"]["all"]
+                                + targets[d]["public_deps"][plat]
+                            ):
+                                if nd.startswith(":") and nd[1:] not in reachable:
+                                    reachable.add(nd[1:])
+                                    changed = True
+                for f in sorted(t_files):
+                    fp = ZAN / f
+                    if not fp.exists():
+                        continue
+                    for lineno, l in enumerate(fp.read_text(encoding="utf-8").splitlines(), 1):
+                        mi = re.match(r'^\s*#include\s+"chrome/browser/ui/zan/([^"]+)"', l)
+                        if not mi or "nogncheck" in l:
+                            continue
+                        hdr = mi.group(1)
+                        if hdr in t_files:
+                            continue
+                        owners = owner.get(hdr, set())
+                        if owners:
+                            self.assertTrue(
+                                bool(owners & reachable),
+                                f"[{plat}] {t}/{f}:{lineno} includes {hdr} owned by {owners} not in {reachable}",
+                            )
+        # Also guard against unconditional sources including a header whose
+        # external GN dep is declared only on macOS or only on Windows
+        # (e.g. //chrome/browser/ui/views/frame:browser_frame_view on Mac only
+        # breaking Windows `gn check`). Allowlist only Windows-only GN targets
+        # that do not exist in the macOS GN graph.
+        win_only_absent_on_mac = {
+            "//chrome/browser/win:jumplist",
+            "//chrome/install_static:install_static_util",
+            "//ui/aura",
+        }
+        # Exact target -> header directory overrides where another unconditional
+        # dep already owns sibling headers in the same directory (e.g.
+        # :browser_view_header owns browser_view.h while :browser_frame_view
+        # owns browser_frame_view.h).
+        for t, info in targets.items():
+            all_ext = {d for d in info["deps"]["all"] + info["public_deps"]["all"] if d.startswith("//")}
+            mac_ext = {d for d in info["deps"]["mac"] + info["public_deps"]["mac"] if d.startswith("//")}
+            win_ext = {d for d in info["deps"]["win"] + info["public_deps"]["win"] if d.startswith("//")}
+            plat_only = (mac_ext - win_ext - all_ext) | ((win_ext - mac_ext - all_ext) - win_only_absent_on_mac)
+            uncond_dirs = {d[2:].split(":", 1)[0] for d in all_ext}
+            for dep in sorted(plat_only):
+                ddir = dep[2:].split(":", 1)[0]
+                target_name = dep.split(":", 1)[1] if ":" in dep else ""
+                for f in sorted(info["files"]["all"]):
+                    fp = ZAN / f
+                    if not fp.exists():
+                        continue
+                    for lineno, l in enumerate(fp.read_text(encoding="utf-8").splitlines(), 1):
+                        mi = re.match(r'^\s*#include\s+"([^"]+)"', l)
+                        if not mi or "nogncheck" in l:
+                            continue
+                        hdr = mi.group(1)
+                        if not hdr.startswith(ddir + "/"):
+                            continue
+                        if ddir in uncond_dirs and target_name and not hdr.endswith(f"/{target_name}.h"):
+                            continue
+                        self.fail(
+                            f"{t}/{f}:{lineno} includes {hdr} whose dep {dep} is only declared on one platform"
+                        )
         self.assertIn("//gpu/ipc/client", win_gn)
         self.assertIn("//gpu/ipc/common", win_gn)
         self.assertIn("zan_remote.dll", PACKAGE_WIN)

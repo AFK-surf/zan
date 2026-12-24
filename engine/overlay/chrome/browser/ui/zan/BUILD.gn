@@ -68,11 +68,9 @@ source_set("zan_switches") {
     "zan_switches.cc",
   ]
   public_deps = [
+    ":zan_win_policies",
     "//base",
   ]
-  if (is_win) {
-    public_deps += [ ":zan_win_policies" ]
-  }
 }
 
 source_set("zan_win_policies") {
@@ -451,6 +449,7 @@ source_set("zan") {
     "//chrome/browser/ui/tabs:tab_strip",
     "//chrome/browser/ui/toolbar",
     "//chrome/browser/ui/views/extensions:extension_popup",
+    "//chrome/browser/ui/views/frame:browser_frame_view",
     "//chrome/browser/ui/views/frame:browser_view_header",
     "//chrome/browser/ui/views/frame:contents_web_view",
     "//chrome/browser/ui/views/frame:shadow",
@@ -520,6 +519,7 @@ source_set("zan") {
     "//third_party/boringssl",
     "//third_party/leveldatabase",
     "//third_party/metrics_proto",
+    "//ui/accessibility",
     "//ui/base",
     "//ui/base/clipboard",
     "//ui/base/cursor",
@@ -568,7 +568,6 @@ source_set("zan") {
     deps += [
       "//cc",
       "//chrome/browser/app_mode",
-      "//chrome/browser/ui/views/frame:browser_frame_view",
       "//components/remote_cocoa/app_shim",
       "//components/remote_cocoa/common:mojo",
       "//gpu/command_buffer/client",
@@ -617,7 +616,6 @@ source_set("zan") {
       "//gpu/config",
       "//gpu/ipc/client",
       "//gpu/ipc/common",
-      "//ui/accessibility",
       "//ui/aura",
       "//ui/base/ime",
     ]
