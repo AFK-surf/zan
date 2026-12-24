@@ -2779,7 +2779,11 @@ def run_hooks_and_manifest_probe(compiler: str, tmp_path: pathlib.Path) -> None:
     st_get = cpp_method(hooks_cc, "bool IsWinStaticControlsStripActiveForBrowser(")
     reg_fn = cpp_method(hooks_cc, "uint64_t RegisterCompactCurtainHandler(")
     unreg_fn = cpp_method(hooks_cc, "void UnregisterCompactCurtainHandler(")
+    state_struct = hooks_cc[hooks_cc.index("struct CompactCurtainState {"):]
+    state_struct = state_struct[: state_struct.index("};") + 2]
+    run_fn = cpp_method(hooks_cc, "static void RunCompactCurtain(")
     upd_fn = cpp_method(hooks_cc, "void UpdateCompactCurtainForBrowser(")
+    hold_fn = cpp_method(hooks_cc, "void HoldCompactCurtainForBrowser(")
     int_set = cpp_method(hooks_cc, "void SetCompactInterceptRectForBrowser(")
     int_get = cpp_method(hooks_cc, "bool IsPointInCompactInterceptRectForBrowser(")
 
@@ -2823,6 +2827,11 @@ static std::map<const BrowserWindowInterface*, CompactCurtainEntry>& CompactCurt
   static base::NoDestructor<std::map<const BrowserWindowInterface*, CompactCurtainEntry>> m;
   return *m;
 }}
+{state_struct}
+static std::map<const BrowserWindowInterface*, CompactCurtainState>& CompactCurtainStates() {{
+  static base::NoDestructor<std::map<const BrowserWindowInterface*, CompactCurtainState>> m;
+  return *m;
+}}
 static std::map<const BrowserWindowInterface*, CompactHeaderRect>& CompactInterceptRects() {{
   static base::NoDestructor<std::map<const BrowserWindowInterface*, CompactHeaderRect>> m;
   return *m;
@@ -2834,7 +2843,9 @@ static std::map<const BrowserWindowInterface*, CompactHeaderRect>& CompactInterc
 {st_get}
 {reg_fn}
 {unreg_fn}
+{run_fn}
 {upd_fn}
+{hold_fn}
 {int_set}
 {int_get}
 }}  // namespace zan
@@ -2867,6 +2878,26 @@ int main() {{
   }});
   UpdateCompactCurtainForBrowser(&b1, true, 34, 1.0);
   assert(got_active && got_edge == 34 && got_p == 1.0);
+  // Held for a pane drag: off at once, silent meanwhile, then as last asked for.
+  HoldCompactCurtainForBrowser(&b1, true);
+  assert(!got_active);
+  UpdateCompactCurtainForBrowser(&b1, true, 21, 0.5);
+  assert(!got_active);
+  HoldCompactCurtainForBrowser(&b1, false);
+  assert(got_active && got_edge == 21 && got_p == 0.5);
+  got_active = false;
+  HoldCompactCurtainForBrowser(&b1, false);  // not held: nothing to let go of
+  assert(!got_active);
+  HoldCompactCurtainForBrowser(&b2, false);
+  assert(!CompactCurtainStates().contains(&b2));
+  // Compact mode first turns on during the hold.
+  int b2_runs = 0;
+  RegisterCompactCurtainHandler(&b2, [&](bool, int, double) {{ ++b2_runs; }});
+  HoldCompactCurtainForBrowser(&b2, true);
+  UpdateCompactCurtainForBrowser(&b2, true, 34, 1.0);
+  assert(b2_runs == 0);
+  HoldCompactCurtainForBrowser(&b2, false);
+  assert(b2_runs == 1);
   UnregisterCompactCurtainHandler(&b1, tok);
   got_edge = 0;
   UpdateCompactCurtainForBrowser(&b1, true, 21, 0.5);

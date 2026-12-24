@@ -28,6 +28,16 @@ int main() {
   assert(!SplitHeaderRoute("unknown", 0, empty, 500).has_value());
   assert(!SplitHeaderRoute("closePane", 1, empty, 500).has_value());
 
+  const SplitHeaderAnchor grip{14, 15, -1, -1};
+  assert(SplitHeaderRoute("beginPaneDrag", 2, grip, 500) == kBeginPaneDrag);
+  assert(SplitHeaderRoute("endPaneDrag", 0, empty, 500) == kEndPaneDrag);
+  assert(SplitHeaderRoute("cancelPaneDrag", 0, empty, 500) == kCancelPaneDrag);
+  assert(!SplitHeaderRoute("beginPaneDrag", 0, empty, 500).has_value());
+  assert(!SplitHeaderRoute("beginPaneDrag", 4, grip, 500).has_value());
+  assert(!SplitHeaderRoute("beginPaneDrag", 2, SplitHeaderAnchor{-1, 15, -1, -1}, 500).has_value());
+  assert(!SplitHeaderRoute("beginPaneDrag", 2, SplitHeaderAnchor{500, 15, -1, -1}, 500).has_value());
+  assert(!SplitHeaderRoute("beginPaneDrag", 2, SplitHeaderAnchor{14, 32, -1, -1}, 500).has_value());
+
   const SplitHeaderAnchor ok{120, 4, 180, 24};
   assert(SplitHeaderRoute("focusAddressBar", 4, ok, 500) == kAddress);
   assert(SplitHeaderRoute("openSiteControls", 4, ok, 500) == kSite);

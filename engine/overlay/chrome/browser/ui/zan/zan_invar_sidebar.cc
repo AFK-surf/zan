@@ -101,6 +101,7 @@
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_onboarding_policy.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_pane_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_session_placement.h"
@@ -3344,6 +3345,44 @@ base::DictValue ZanInvarSidebar::AttachOverlayToSnapshot(
   return base_snapshot;
 }
 
+bool ZanInvarSidebar::TakesPaneAt(const gfx::Point& screen) const {
+  const views::View* view = ActiveSidebarHostView();
+  return view && view->GetWidget() && view->IsDrawn() &&
+         view->width() >= pane_drag::kMinSidebarWidthDip &&
+         view->GetBoundsInScreen().Contains(screen);
+}
+
+void ZanInvarSidebar::PushPaneDrag(int tab_id,
+                                   const char* phase,
+                                   const gfx::Point& screen) {
+  const gfx::Point origin = SidebarOriginInScreen();
+  auto json = base::WriteJson(base::DictValue()
+                                  .Set("paneDragOnly", true)
+                                  .Set("paneDrag",
+                                       base::DictValue()
+                                           .Set("id", tab_id)
+                                           .Set("phase", phase)
+                                           .Set("x", screen.x() - origin.x())
+                                           .Set("y", screen.y() - origin.y())));
+  if (!json) {
+    return;
+  }
+#if BUILDFLAG(IS_WIN)
+  if (shell_view_ && shell_view_->IsUsingTextureHost()) {
+    shell_view_->OnSidebarTransientSnapshotEncoded(*json);
+    return;
+  }
+#endif
+  if (surface_id_ <= 0 || !SurfaceLoader()->is_loaded()) {
+    return;
+  }
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+#endif
+  SurfaceLoader()->push_snapshot()(surface_id_, json->data(),
+                                   static_cast<uint32_t>(json->size()));
+}
+
 views::View* ZanInvarSidebar::ActiveSidebarHostView() const {
 #if BUILDFLAG(IS_WIN)
   const bool using_texture = shell_view_ && shell_view_->IsUsingTextureHost();
@@ -6158,6 +6197,24 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "tabDragUpdate") {
     HandleTabDragUpdate(model, params, reply_surface_id, req_id);
+    return;
+  }
+
+  if (method == "paneDragDropped") {
+    const auto leaves = params.FindBool("leaves");
+    if (!leaves) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_drop"));
+      return;
+    }
+    auto self = weak_factory_.GetWeakPtr();
+    AnswerPaneDrag(active_browser,
+                   *leaves ? pane_drag::Answer::kLeaves
+                   : params.FindBool("refused").value_or(false)
+                       ? pane_drag::Answer::kRefused
+                       : pane_drag::Answer::kStays);
+    if (self) {
+      Reply(reply_surface_id, req_id, true, base::Value(true));
+    }
     return;
   }
 
