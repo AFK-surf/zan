@@ -1,0 +1,248 @@
+// Mixed DRM Tab's Windows container (`kind = "drm_container"`): the system web view Invar already hosts
+// (`ui::NativeView::browser`, WebView2 on Windows) filling an embedded surface. The browser's `DrmContainerHost`
+// adapter drives it with one JSON command per push and hears what the view says through `invoke`.
+//
+// Every command and every word back carries the `gen` of the open it belongs to: a command of an older open does
+// nothing, and the adapter drops a word of an open it has since closed, so nothing of a closed container reaches
+// the tab controller. The words back are sent as the view tells them, which may be within the adapter's own push:
+// the adapter posts them to its event loop before they reach a delegate.
+//
+// What Invar's view cannot do yet is left undone here, never worked around (see `docs/mixed-drm-tab.md`): reading
+// cookies with their values, focus asked by the app and told to it, a page's fullscreen, playing on while hidden
+// and muting, and telling a process that ended from a page that did not load.
+
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Json)
+struct DrmActivatedWord { gen : Int; ok : Bool; reason : String }
+
+#derive(Json)
+struct DrmPageWord {
+  gen : Int
+  url : String
+  title : String
+  loading : Bool
+  can_back : Bool
+  can_forward : Bool
+  icon : String
+  error : String
+}
+
+#derive(Json)
+struct DrmUrlWord { gen : Int; url : String; gesture : Bool }
+
+/// One open of the container: where it starts, whose cookies it keeps (a partition per browser Profile, kept on the
+/// device unless the Profile is incognito), and how round its corners are.
+struct DrmOpen {
+  gen : Int
+  url : String
+  partition : String
+  persistent : Bool
+  corner : Double
+}
+
+struct DrmContainer {
+  /// What is shown: none, or the open whose view is mounted.
+  shown : signals::Signal[Int]
+  opens : Map[Int, DrmOpen]
+  /// The newest open asked for (its cookies may still be on their way in).
+  mut gen : Int
+  mut view : Option[ui::NativeView]
+  mut activated : Bool
+  mut invoke : (String, String) -> Unit
+}
+
+fn DrmContainer::new() -> DrmContainer {
+  DrmContainer::{
+    shown: signals::signal(0),
+    opens: Map::new(),
+    gen: 0,
+    view: None,
+    activated: false,
+    invoke: fn(_m : String, _p : String) -> Unit { () },
+  }
+}
+
+fn DrmContainer::activated_word(self : DrmContainer, gen : Int, ok : Bool, reason : String) -> Unit {
+  if gen != self.gen || self.activated {
+    return
+  }
+  self.activated = true
+  (self.invoke)("drmActivated", json::to_string(DrmActivatedWord::{ gen, ok, reason }))
+}
+
+fn drm_page_word(gen : Int, nv : ui::NativeView) -> DrmPageWord {
+  let (url, can_back, can_forward, loading, title) = nv.page_at()
+  DrmPageWord::{ gen, url, title, loading, can_back, can_forward, icon: nv.page_icon(), error: nv.page_error() }
+}
+
+/// The open's view made and mounted in `at`; its page told at each change, its activation told once: done as its
+/// host says its first page has loaded, failed where this host has no system web view or its first page did not load.
+fn DrmContainer::mount(self : DrmContainer, at : view::View, open : DrmOpen) -> Unit {
+  let gen = open.gen
+  let nv = ui::NativeView::browser(
+    open.url,
+    partition=open.partition,
+    persistent=open.persistent,
+    open_tab=fn(u : String, gesture : Bool) -> Unit {
+      if gen == self.gen {
+        (self.invoke)("drmOpenTab", json::to_string(DrmUrlWord::{ gen, url: u, gesture }))
+      }
+    },
+  )
+  self.view = Some(nv)
+  at.fill()
+  if !nv.here() {
+    self.activated_word(gen, false, "no_system_web_view")
+    return
+  }
+  let r = open.corner
+  ui::native(at, nv, corners=fn() { (r, r, r, r) }).fill()
+  let said : signals::Ref[String] = signals::ref_new("")
+  at.reacts(fn() { (json::to_string(drm_page_word(gen, nv)), nv.state()) }, fn(now : (String, Int)) -> Unit {
+    if gen != self.gen {
+      return
+    }
+    if now.0 != said.v {
+      said.v = now.0
+      (self.invoke)("drmPage", now.0)
+    }
+    // (its host's own word that its first page is loaded, or that it failed: never guessed from `loading`)
+    let error = nv.page_error()
+    if error != "" || now.1 < 0 {
+      self.activated_word(gen, false, if error != "" { error } else { "web_view_failed" })
+    } else if now.1 == 1 {
+      self.activated_word(gen, true, "")
+    }
+  })
+}
+
+/// Mounts the `kind = "drm_container"` surface: empty until an open is shown, then that open's view alone.
+fn build_drm_container_surface(root : view::View, c : DrmContainer, invoke : (String, String) -> Unit) -> Unit {
+  c.invoke = invoke
+  root.fill()
+  root.pick(fn() { c.shown.get() }, at_once=true, fn(at : view::View, gen : Int) -> Unit {
+    match c.opens.get(gen) {
+      Some(open) => c.mount(at, open)
+      None => ()
+    }
+  })
+}
+
+fn drm_cookie_of(v : json::JsonValue) -> hostapi::BrowserCookie {
+  let expires = match json::obj_get(v, "expires") {
+    Some(json::JsonValue::JInt(n)) => n.to_double()
+    Some(json::JsonValue::JFloat(d)) => d
+    _ => 0.0
+  }
+  hostapi::BrowserCookie::new(
+    jv_str(v, "name", ""),
+    jv_str(v, "value", ""),
+    jv_str(v, "domain", ""),
+    path=jv_str(v, "path", "/"),
+    secure=jv_bool(v, "secure", true),
+    http_only=jv_bool(v, "httpOnly", true),
+    expires_unix_sec=expires,
+    same_site=jv_str(v, "sameSite", "lax"),
+  )
+}
+
+/// What is shown let go of (its view closed with its node), nothing of it told any more.
+fn DrmContainer::close(self : DrmContainer) -> Unit {
+  self.view = None
+  self.opens.clear()
+  self.shown.set(0)
+}
+
+/// `{"op":"open","gen":N,"url":…,"partition":…,"persistent":…,"cornerRadius":…,"cookies":[…]}`: whatever was open
+/// closed, the cookies written into the partition's store, and only once they are there the view made (so its first
+/// request already carries them). A store that refuses them fails the activation: the page is never loaded without.
+fn DrmContainer::open(self : DrmContainer, root : json::JsonValue) -> Unit {
+  let gen = jv_int(root, "gen", 0)
+  if gen <= self.gen {
+    return
+  }
+  self.close()
+  self.gen = gen
+  self.activated = false
+  let open = DrmOpen::{
+    gen,
+    url: jv_str(root, "url", ""),
+    partition: jv_str(root, "partition", ""),
+    persistent: jv_bool(root, "persistent", false),
+    corner: match json::obj_get(root, "cornerRadius") {
+      Some(json::JsonValue::JInt(n)) => n.to_double()
+      Some(json::JsonValue::JFloat(d)) => d
+      _ => 0.0
+    },
+  }
+  if open.partition == "" {
+    // (the default partition is every other view's too: a container never shares its cookies with them)
+    self.activated_word(gen, false, "no_partition")
+    return
+  }
+  let cookies : Array[hostapi::BrowserCookie] = []
+  match json::obj_get(root, "cookies") {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        cookies.push(drm_cookie_of(item))
+      }
+    }
+    _ => ()
+  }
+  let show = fn() -> Unit {
+    self.opens[gen] = open
+    self.shown.set(gen)
+  }
+  if cookies.length() == 0 {
+    show()
+    return
+  }
+  let asked = ui::browser_set_cookies_async(open.partition, cookies, fn(done : hostapi::BrowserCookieSetResult) -> Unit {
+    if gen != self.gen {
+      return
+    }
+    if done.ok && done.failed == 0 {
+      show()
+    } else {
+      self.activated_word(gen, false, "cookies_not_written: " + done.error)
+    }
+  }, persistent=open.persistent)
+  if asked <= 0 {
+    self.activated_word(gen, false, "cookies_unsupported")
+  }
+}
+
+/// One command of the adapter's. Besides `open`: `close`, and for the open shown `load` (`url`), `back`, `forward`,
+/// `reload`, `stop`. A command whose `gen` is not the newest open's does nothing.
+fn drm_container_command(c : DrmContainer, raw : String) -> Unit {
+  guard json::parse(raw) is Ok(root) else { return }
+  let op = jv_str(root, "op", "")
+  if op == "open" {
+    c.open(root)
+    return
+  }
+  if jv_int(root, "gen", 0) != c.gen {
+    return
+  }
+  if op == "close" {
+    c.close()
+    return
+  }
+  guard c.view is Some(nv) else { return }
+  if op == "load" {
+    nv.load(jv_str(root, "url", ""))
+  } else if op == "back" {
+    nv.go_back()
+  } else if op == "forward" {
+    nv.go_forward()
+  } else if op == "reload" {
+    nv.reload()
+  } else if op == "stop" {
+    nv.stop_loading()
+  }
+}

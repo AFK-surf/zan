@@ -1,0 +1,131 @@
+// Unit tests for the Mixed DRM Tab container surface (`kind = "drm_container"`) on Invar's fake host: what each
+// command does to the system web view, and what is told back for which open.
+
+import "ui"
+import "view"
+
+struct DrmHeard {
+  words : Array[(String, String)]
+}
+
+fn drm_test_tree(c : DrmContainer) -> (ui::Tester, DrmHeard) {
+  let heard = DrmHeard::{ words: [] }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    build_drm_container_surface(root, c, fn(method : String, params : String) -> Unit {
+      heard.words.push((method, params))
+    })
+  })
+  t.frame()
+  (t, heard)
+}
+
+fn drm_heard_count(h : DrmHeard, method : String) -> Int {
+  let mut n = 0
+  for w in h.words {
+    if w.0 == method { n += 1 }
+  }
+  n
+}
+
+fn drm_heard_last(h : DrmHeard, method : String) -> String {
+  let mut last = ""
+  for w in h.words {
+    if w.0 == method { last = w.1 }
+  }
+  last
+}
+
+fn drm_view_id(c : DrmContainer) -> Int {
+  match c.view {
+    Some(nv) => nv.id()
+    None => 0
+  }
+}
+
+test "drm container: nothing is opened until asked, and an open without a partition is refused" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  debug_assert(c.view is None && t.views().length() == 0, "no web view before an open: \{t.views().join(" | ")}")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://example.com/\"}")
+  t.frame()
+  debug_assert(c.view is None, "the default partition is never a container's")
+  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":1,\"ok\":false,\"reason\":\"no_partition\"}", "refused: \{drm_heard_last(heard, "drmActivated")}")
+  t.dispose()
+}
+
+test "drm container: an open makes one view in its Profile's partition and is activated once, as its first page has loaded" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":3,\"url\":\"https://example.com/watch\",\"partition\":\"zan-drm-p1\",\"persistent\":true,\"cornerRadius\":8}")
+  t.frame()
+  let id = drm_view_id(c)
+  debug_assert(id != 0, "a view made")
+  debug_assert(t.browser_partition(id) == Some("zan-drm-p1") && t.browser_persistent(id), "its Profile's partition, kept on the device")
+  // (Invar's fake host says a browser's first page loaded as it opens it: the activation follows that word, not
+  // `loading`)
+  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":3,\"ok\":true,\"reason\":\"\"}", "activated: \{drm_heard_last(heard, "drmActivated")}")
+  t.browser_page(id, title="Watch", loading=true)
+  t.frame()
+  t.browser_page(id, title="Watch 2", loading=false)
+  t.frame()
+  debug_assert(drm_heard_count(heard, "drmActivated") == 1, "exactly one activation result")
+  debug_assert(drm_heard_last(heard, "drmPage").contains("\"title\":\"Watch 2\"") && drm_heard_last(heard, "drmPage").contains("\"gen\":3"), "its page told with its gen: \{drm_heard_last(heard, "drmPage")}")
+  t.dispose()
+}
+
+// NOT TESTED HERE: an activation that fails because the first page never loads or the web view cannot be made.
+// Invar's fake host says every browser's first page loaded as it opens, so that path is only reached on a real
+// host (`win_embed_smoke.exe --drm-container`).
+test "drm container: a page that fails after the activation is told with its error, with no second activation result" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://example.com/\",\"partition\":\"p\"}")
+  t.frame()
+  let id = drm_view_id(c)
+  debug_assert(!t.browser_persistent(id), "an incognito Profile's partition is not kept on the device")
+  t.browser_fails(id, "offline")
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmPage").contains("\"error\":\"offline\""), "its error told: \{drm_heard_last(heard, "drmPage")}")
+  debug_assert(drm_heard_count(heard, "drmActivated") == 1 && drm_heard_last(heard, "drmActivated").contains("\"ok\":true"), "one result, the first")
+  t.dispose()
+}
+
+test "drm container: a close lets the view go and nothing of it is told after; an older gen's command does nothing" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":5,\"url\":\"https://example.com/\",\"partition\":\"p\"}")
+  t.frame()
+  let id = drm_view_id(c)
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":4}")
+  t.frame()
+  debug_assert(c.view is Some(_), "a close of an older open does nothing")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":5,\"url\":\"https://other.example/\",\"partition\":\"q\"}")
+  t.frame()
+  debug_assert(drm_view_id(c) == id, "an open that is not newer does nothing")
+  drm_container_command(c, "{\"op\":\"reload\",\"gen\":5}")
+  t.frame()
+  debug_assert(t.browser_reloads(id) == 1, "reload reaches the view")
+  let told = heard.words.length()
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":5}")
+  t.frame()
+  debug_assert(c.view is None, "closed")
+  debug_assert(t.views().contains("close \{id}"), "its web view closed: \{t.views().join(" | ")}")
+  t.browser_page(id, title="late", loading=false)
+  t.frame()
+  debug_assert(heard.words.length() == told, "nothing told after a close")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":6,\"url\":\"https://example.com/\",\"partition\":\"p\"}")
+  t.frame()
+  debug_assert(drm_view_id(c) != 0 && drm_view_id(c) != id, "a newer open makes a view of its own")
+  t.dispose()
+}
+
+test "drm container: a new window is told as a tab to open, never opened in the container" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":2,\"url\":\"https://example.com/\",\"partition\":\"p\"}")
+  t.frame()
+  t.browser_follows(drm_view_id(c), "https://help.example.com/", new_window=true, user_gesture=true)
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmOpenTab") == "{\"gen\":2,\"url\":\"https://help.example.com/\",\"gesture\":true}", "told: \{drm_heard_last(heard, "drmOpenTab")}")
+  t.dispose()
+}
