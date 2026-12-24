@@ -140,9 +140,9 @@ test "Split drag: a half let go between rows, on Pinned or on a folder leaves it
     debug_assert(calls == ["unsplitTab:{\"id\":2,\"beforeId\":5,\"pinned\":true}"], "onto Pinned: " + calls.join(","))
     calls.clear()
     sd_drag(t, "Left", sd_at(t, "Inside", 0.5, 0.5))
-    debug_assert(calls == ["unsplitTab:{\"id\":1,\"folderId\":\"fld\",\"spaceId\":\"sp-work\"}"], "onto a folder: " + calls.join(","))
+    debug_assert(calls == ["unsplitTab:{\"id\":1,\"pinned\":true,\"folderId\":\"fld\",\"spaceId\":\"sp-work\"}"], "onto a folder: " + calls.join(","))
     calls.clear()
-    // A lone tab moves as before.
+    // A lone tab moves as before (setTabPinned fallback is reply-bound).
     sd_drag(t, "Delta", sd_at(t, "Inside", 0.5, 0.5))
     debug_assert(calls == ["moveTabToFolder:{\"id\":4,\"folderId\":\"fld\",\"spaceId\":\"sp-work\"}"], "lone tab into a folder: " + calls.join(","))
     debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
@@ -519,11 +519,11 @@ test "Split drag: only the call a change was drawn ahead of answers for it; a ye
     calls.clear()
     handle_sidebar_intent(st, shell_ui::ShellIntent::PairSplitTabs("2", "4", "right"))
     debug_assert(calls.length() == 0 && order() == "5p,6pf,2*,1*,4*,3*", calls.join(","))
-    // Into a folder a half stays where it stands in the strip, its pin kept: only its folder changes.
+    // Into a folder an unpinned half is pinned and lands at the end of the pinned partition.
     st.apply_snapshot(split_test_snapshot(false, 3, 260, tabs, folders_json=folders))
     handle_sidebar_intent(st, shell_ui::ShellIntent::MoveTab("2", proto::TAB_DROP_FOLDER + "fld", ""))
-    debug_assert(order() == "5p,6pf,1,2f,3,4", "into a folder in place: " + order())
-    debug_assert(calls.contains("unsplitTab:{\"id\":2,\"folderId\":\"fld\",\"spaceId\":\"sp-work\"}"), calls.join(","))
+    debug_assert(order() == "5p,6pf,2pf,1,3,4", "into a folder at pinned end: " + order())
+    debug_assert(calls.contains("unsplitTab:{\"id\":2,\"pinned\":true,\"folderId\":\"fld\",\"spaceId\":\"sp-work\"}"), calls.join(","))
   })
 }
 

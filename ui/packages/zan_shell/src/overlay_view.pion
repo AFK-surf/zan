@@ -2146,7 +2146,7 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
                   let tid = store.active_tab_id.untracked()
                   if tid >= 0 {
                     let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-                    (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, signals::untracked(fid_now), eff_sp))
+                    zan_move_tab_to_folder(store, tid, signals::untracked(fid_now), eff_sp)
                   }
                 },
                 "folder-plus",

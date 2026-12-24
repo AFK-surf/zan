@@ -1954,8 +1954,12 @@ void ZanInvarSidebar::SaveSessionPlacements() {
 void ZanInvarSidebar::OnSessionRestored(Profile* profile, int tab_count) {
   auto* browser = GetActiveBrowser();
   if (tab_count > 0 && browser && profile == browser->GetProfile()) {
+    base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
     ImportSessionPlacements();
     SyncPinnedUrlsForActiveModel();
+    if (!self) {
+      return;
+    }
     RefreshSharedStoreState();
     SyncAllOpenTabFavicons();
     PushSnapshot();
@@ -6757,7 +6761,35 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           return;
         }
       }
+      base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+      base::WeakPtr<BrowserWindowInterface> target_browser =
+          active_browser->GetWeakPtr();
+      snapshot_batch_.Begin();
       PlaceTabInFolder(pid, tid, wc, space_id, folder_id);
+      if (!folder_id.empty() && self && target_browser &&
+          target_browser->GetTabStripModel() == model) {
+        if (const auto pin_idx = FindTabIndexById(model, tid);
+            pin_idx && !model->IsTabPinned(*pin_idx)) {
+          model->SetTabPinned(*pin_idx, true);
+          if (!self) {
+            return;
+          }
+          if (target_browser && target_browser->GetTabStripModel() == model) {
+            if (const auto updated_idx = FindTabIndexById(model, tid)) {
+              SyncPinnedUrlForTab(model, *updated_idx);
+            }
+          }
+        }
+      }
+      if (!self) {
+        return;
+      }
+      if (snapshot_batch_.End()) {
+        PushSnapshot();
+        if (!self) {
+          return;
+        }
+      }
       Reply(reply_surface_id, req_id, true, base::Value(true));
       return;
     }
@@ -10302,9 +10334,58 @@ void ZanInvarSidebar::SyncPinnedUrlsForActiveModel() {
   if (!model) {
     return;
   }
+  const std::string pid = GetActiveProfileId();
+  // Tabs placed in a folder by earlier builds may have been saved unpinned.
+  // Pin them before syncing pinned URLs (collect IDs first as SetTabPinned
+  // reorders the strip).
+  std::vector<int> folder_unpinned_ids;
   for (int i = 0; i < model->count(); ++i) {
-    if (model->IsTabPinned(i)) {
-      SyncPinnedUrlForTab(model, i);
+    if (!model->IsTabPinned(i)) {
+      content::WebContents* wc = model->GetWebContentsAt(i);
+      if (wc && !IsEmptyPlaceholderTab(wc)) {
+        const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+        if (const auto* pl = FindTabPlacement(pid, tid);
+            pl && !pl->folder_id.empty()) {
+          folder_unpinned_ids.push_back(tid);
+        }
+      }
+    }
+  }
+  base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+  snapshot_batch_.Begin();
+  for (int tid : folder_unpinned_ids) {
+    if (!self) {
+      return;
+    }
+    BrowserWindowInterface* cur_browser = GetActiveBrowser();
+    TabStripModel* cur_model =
+        cur_browser ? cur_browser->GetTabStripModel() : nullptr;
+    if (!cur_model) {
+      break;
+    }
+    if (const auto idx = FindTabIndexById(cur_model, tid);
+        idx && !cur_model->IsTabPinned(*idx)) {
+      cur_model->SetTabPinned(*idx, true);
+    }
+  }
+  if (!self) {
+    return;
+  }
+  if (snapshot_batch_.End()) {
+    PushSnapshot();
+    if (!self) {
+      return;
+    }
+  }
+  BrowserWindowInterface* cur_browser = GetActiveBrowser();
+  TabStripModel* cur_model =
+      cur_browser ? cur_browser->GetTabStripModel() : nullptr;
+  if (!cur_model) {
+    return;
+  }
+  for (int i = 0; i < cur_model->count(); ++i) {
+    if (cur_model->IsTabPinned(i)) {
+      SyncPinnedUrlForTab(cur_model, i);
     }
   }
 }
@@ -12810,6 +12891,17 @@ void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
         case zan::TabBatchOp::kFolder:
           PlaceTabInFolder(pid, tab_id, model->GetWebContentsAt(*idx),
                            req.space_id, req.folder_id);
+          if (!req.folder_id.empty() && !model->IsTabPinned(*idx)) {
+            model->SetTabPinned(*idx, true);
+            if (!weak) {
+              return;
+            }
+            if (!strip.gone) {
+              if (const auto updated_idx = FindTabIndexById(model, tab_id)) {
+                SyncPinnedUrlForTab(model, *updated_idx);
+              }
+            }
+          }
           break;
         case zan::TabBatchOp::kSpace:
           // (out of its folder, which is this Space's; pinned stays pinned)

@@ -982,7 +982,11 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
             let fid = container.slice(proto::TAB_DROP_FOLDER.length(), container.length())
             if fid != "" && cur_folder_id != fid {
               store.draw_ahead(zan_tabs_moved(snap.tabs, tid, container, before_tid, unsplit=false))
+              if !was_pinned {
+                store.pending_folder_pin_call.v = Some((fid, [tid]))
+              }
               store.call_ahead("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, eff_sp))
+              store.pending_folder_pin_call.v = None
             }
           }
         }
@@ -1164,12 +1168,14 @@ fn zan_tabs_moved(tabs : Array[TabItem], tid : Int, container : String, before_t
     // (out of its pair only when it is split from it; a tab paired with a Favorite keeps that)
     split_id: if unsplit { "" } else { m.split_id },
     in_split: if unsplit { false } else { m.in_split },
-    pinned: if folder { m.pinned } else { container == proto::TAB_DROP_PINNED },
+    pinned: if folder { true } else { container == proto::TAB_DROP_PINNED },
     folder_id: if folder { container.slice(proto::TAB_DROP_FOLDER.length(), container.length()) } else { "" },
   }
   let before = match before_tid { Some(b) if b != tid => b; _ => -1 }
-  // (into a folder the host leaves the tab where it stands in the strip, its pin kept: only its folder changes)
-  let in_place = folder && before < 0
+  // (a pinned tab moved into a folder stays in place; an unpinned tab moved into a folder is pinned and lands at the
+  // end of the pinned partition, matching Chromium's SetTabPinned)
+  let in_place = folder && before < 0 && m.pinned
+  let to_pin_end = folder && before < 0 && !m.pinned
   let out : Array[TabItem] = []
   let mut placed = false
   for t in tabs {
@@ -1179,6 +1185,10 @@ fn zan_tabs_moved(tabs : Array[TabItem], tid : Int, container : String, before_t
         placed = true
       }
       continue
+    }
+    if to_pin_end && !placed && !t.pinned {
+      out.push(m2)
+      placed = true
     }
     if t.id == before {
       out.push(m2)
@@ -1200,13 +1210,31 @@ fn zan_tabs_moved(tabs : Array[TabItem], tid : Int, container : String, before_t
   out
 }
 
+///| Moves a tab into a folder (`fid != ""`) or out of its folder (`fid == ""`).
+///| When filing an unpinned tab into a folder, binds a reply-triggered `setTabPinned(true)`
+///| fallback so older hosts that do not pin inside `moveTabToFolder` still pin it once the
+///| host accepts the move (and never pin a rejected move or double-send on newer hosts).
+fn zan_move_tab_to_folder(store : SidebarStore, tid : Int, fid : String, space_id : String) -> Unit {
+  if fid != "" {
+    let already_pinned = match store.tab_by_id(tid) {
+      Some(t) => t.pinned
+      None => false
+    }
+    if !already_pinned {
+      store.pending_folder_pin_call.v = Some((fid, [tid]))
+    }
+  }
+  (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, space_id))
+  store.pending_folder_pin_call.v = None
+}
+
 ///| `unsplitTab`'s arguments for a Split View half dropped in `container` (before `before_tid`, else at its end): what
 ///| `MoveTab` does for a lone tab, said to the host as one call so the pair is split and the tab moved together.
 fn zan_unsplit_args(snap : SidebarSnapshot, tid : Int, container : String, before_tid : Option[Int], in_folder : Bool,
     eff_sp : String) -> String {
   if container.starts_with(proto::TAB_DROP_FOLDER) {
     let fid = container.slice(proto::TAB_DROP_FOLDER.length(), container.length())
-    return json_obj_unsplit_tab(tid, -1, -1, None, Some(fid), eff_sp)
+    return json_obj_unsplit_tab(tid, -1, -1, Some(true), Some(fid), eff_sp)
   }
   let pinned = container == proto::TAB_DROP_PINNED
   let folder = if in_folder { Some("") } else { None }

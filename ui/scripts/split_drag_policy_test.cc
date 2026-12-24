@@ -234,6 +234,19 @@ void TestUnsplitPolicy() {
           "unsplit + pin + folder + move");
   }
 
+  // Unpinned split tab dragged into a folder without explicit desired_pinned still pins.
+  {
+    SplitDragUnsplitInput in;
+    in.tab = MakeTab(10, 2, false, "sp1", "", "s1");
+    in.desired_folder_id = "f1";
+    in.desired_space_id = "s1";
+    const auto plan = PlanSplitDragUnsplit(in);
+    Check(plan.valid && plan.remove_split && plan.update_pinned &&
+              plan.target_pinned && plan.update_placement &&
+              plan.target_folder_id == "f1",
+          "unsplit into folder defaults to pinned");
+  }
+
   // beforeId == self still unsplits without moving.
   {
     SplitDragUnsplitInput in;

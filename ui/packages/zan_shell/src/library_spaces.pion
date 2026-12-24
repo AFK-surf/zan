@@ -404,7 +404,7 @@ fn LibTabDrag::commit(self : LibTabDrag, store : SidebarStore) -> Unit {
   let snap = store.snapshot.untracked()
   if target_folder != "" {
     if target_space != from_space || target_folder != from_folder {
-      (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, target_folder, target_space))
+      zan_move_tab_to_folder(store, tid, target_folder, target_space)
     }
     if before_tid > 0 && before_tid != tid && !zan_lib_folder_has_saved_items(snap, target_folder) {
       (store.invoke)("moveTab", json_obj_move_tab_before(tid, before_tid))

@@ -558,3 +558,76 @@ test "Sidebar tooltips P1-2: repeated mount and unmount leaves no dangling toolt
     t.dispose()
   })
 }
+
+test "Sidebar tooltips: active Today tab moved into folder is pinned and shows Close and Keep Pinned" {
+  with_zan_test_globals(fn() {
+    ui::set_reduced_motion(Some(true))
+    let calls : Array[String] = []
+    let rids : Map[String, Int64] = Map::new()
+    let next_rid : signals::Ref[Int64] = ui::ref_new(100L)
+    let st_ref : signals::Ref[Option[SidebarStore]] = ui::ref_new(None)
+    let st = SidebarStore::new(7199, fn(m, p) {
+      if m != "setFrameColor" {
+        calls.push(m + ":" + p)
+        let rid = next_rid.v
+        next_rid.v += 1L
+        rids[m] = rid
+        if st_ref.v is Some(s) { s.track_invoke(rid, m) }
+      }
+    }, fn(_, _, _, _) { () })
+    st_ref.v = Some(st)
+    let mk_snap = fn(folder_id : String, pinned : Bool) -> SidebarSnapshot {
+      parse_snapshot_json(
+        "{\"darkMode\":false,\"sidebarWidth\":240,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":10,\"capabilities\":{\"tabBatch\":1}," +
+        "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+        "\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Home\",\"profileId\":\"Default\"}]," +
+        "\"folders\":[{\"id\":\"fld-1\",\"name\":\"Test\",\"spaceId\":\"sp-1\",\"collapsed\":false,\"items\":[]}]," +
+        "\"tabs\":[{\"id\":10,\"title\":\"Home / X\",\"url\":\"https://x.com/home\",\"pinned\":\{pinned},\"folderId\":\"\{folder_id}\",\"spaceId\":\"sp-1\"}]}"
+      )
+    }
+    st.apply_snapshot(mk_snap("", false))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=400.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+    // 1. Optimistic move into folder shows 'Close and Keep Pinned' and sends only moveTabToFolder initially.
+    calls.clear()
+    handle_sidebar_intent(st, shell_ui::ShellIntent::MoveTab("10", proto::TAB_DROP_FOLDER + "fld-1", ""))
+    t.run_for(200.0)
+    debug_assert(calls == ["moveTabToFolder:{\"id\":10,\"folderId\":\"fld-1\",\"spaceId\":\"sp-1\"}"], "initial move sends only moveTabToFolder: " + calls.join(","))
+    let frow = t.get(view::Role::Button, label="Home / X")
+    t.move_to(frow.rect.0 + frow.rect.2 - 14.0, frow.rect.1 + frow.rect.3 / 2.0)
+    t.run_for(600.0)
+    debug_assert(
+      t.query(view::Role::Tooltip, label="Close and Keep Pinned") is Some(_),
+      "active tab moved into folder shows 'Close and Keep Pinned' instead of 'Archive this tab'",
+    )
+    // 2. Old host (0.5.23) replies ok=true with pinned=false -> UI dispatches setTabPinned(true).
+    calls.clear()
+    st.apply_snapshot(mk_snap("fld-1", false))
+    st.handle_invoke_reply(rids.get("moveTabToFolder").unwrap_or(-1L), true, "true")
+    debug_assert(calls == ["setTabPinned:{\"id\":10,\"pinned\":true}"], "old host reply triggers setTabPinned: " + calls.join(","))
+    // 3. New host replies ok=true with pinned=true -> 0 extra setTabPinned calls.
+    calls.clear()
+    st.apply_snapshot(mk_snap("", false))
+    zan_move_tab_to_folder(st, 10, "fld-1", "sp-1")
+    calls.clear()
+    st.apply_snapshot(mk_snap("fld-1", true))
+    st.handle_invoke_reply(rids.get("moveTabToFolder").unwrap_or(-1L), true, "true")
+    debug_assert(calls.length() == 0, "new host already pinned -> no extra setTabPinned: " + calls.join(","))
+    // 4. Host rejects moveTabToFolder (e.g. invalid_url) -> never dispatches setTabPinned.
+    st.apply_snapshot(mk_snap("", false))
+    zan_move_tab_to_folder(st, 10, "fld-1", "sp-1")
+    calls.clear()
+    st.handle_invoke_reply(rids.get("moveTabToFolder").unwrap_or(-1L), false, "\"invalid_url\"")
+    debug_assert(calls.length() == 0, "rejected moveTabToFolder never pins: " + calls.join(","))
+    // 5. Old host batchTabs(folder) replies ok=true with pinned=false -> UI dispatches setTabPinned.
+    st.apply_snapshot(mk_snap("", false))
+    st.pending_folder_pin_call.v = Some(("fld-1", [10]))
+    (st.invoke)("batchTabs", "{\"op\":\"folder\",\"ids\":[10],\"folderId\":\"fld-1\"}")
+    st.pending_folder_pin_call.v = None
+    calls.clear()
+    st.apply_snapshot(mk_snap("fld-1", false))
+    st.handle_invoke_reply(rids.get("batchTabs").unwrap_or(-1L), true, "{\"done\":1}")
+    debug_assert(calls == ["setTabPinned:{\"id\":10,\"pinned\":true}"], "old host batchTabs(folder) reply triggers setTabPinned: " + calls.join(","))
+    t.dispose()
+  })
+}
