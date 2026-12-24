@@ -9,6 +9,12 @@ import { fileURLToPath } from "node:url";
 import os from "node:os";
 import { Cdp, Unjudged } from "./e2e-ax-activation.mjs";
 import { hasSwitch, judge as judgeStackProfiler } from "./stack-profiler-judge.mjs";
+import {
+  extractGoogleApiRequests,
+  judgeGoogleApiKey,
+  packagedKeyOf,
+  redactKey,
+} from "./google-api-key-judge.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "engine/patches/manifest.json"), "utf8"));
@@ -1555,6 +1561,175 @@ test("the accessibility judge fails or gives no verdict where a request did not 
     assert.doesNotMatch(nofocus.stdout, /^ok +level 3a/m);
     assert.deepEqual(nofocus.report.notJudged.map((line) => line.split(":")[0]), ["level 2, the application's focused element", "level 3a"]);
     for (const run of [raises, nomode, nosignal, forced, nofocus]) assert.doesNotMatch(run.stdout, /^PASS/m);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function assertPackagedGoogleApiKeyContract(source) {
+  const flat = squash(source);
+  // Replacement point: CreateLeakyApiKeyCacheInstance constructs ApiKeyCache with defaults overridden by packaged_key.
+  assert.match(
+    flat,
+    /ApiKeyCache& CreateLeakyApiKeyCacheInstance\(\) \{ static base::NoDestructor<ApiKeyCache> instance\(\[\]\(\) \{ DefaultApiKeys defaults = GetDefaultApiKeysFromDefinedValues\(\); #if BUILDFLAG\(IS_MAC\) \|\| BUILDFLAG\(IS_WIN\) static const base::NoDestructor<std::string> packaged_key\( ReadPackagedZanGoogleApiKey\(\)\); if \(!packaged_key->empty\(\)\) \{ defaults\.google_api_key = packaged_key->c_str\(\); \} #endif return defaults; \}\(\)\);/,
+  );
+  // Browser-process-only guard: child processes carry --type and must never read zan-version.json.
+  assert.match(
+    flat,
+    /if \(!base::CommandLine::InitializedForCurrentProcess\(\) \|\| base::CommandLine::ForCurrentProcess\(\)->HasSwitch\("type"\)\) \{ return std::string\(\); \}/,
+  );
+  // Exact format validation: ^AIza[0-9A-Za-z_-]{35}$ (39 chars, no surrounding whitespace).
+  assert.match(
+    flat,
+    /bool IsValidZanGoogleApiKey\(std::string_view value\) \{ if \(value\.size\(\) != 39 \|\| !value\.starts_with\("AIza"\)\) \{ return false; \} for \(char ch : value\.substr\(4\)\) \{ const bool ok = \(ch >= '0' && ch <= '9'\) \|\| \(ch >= 'A' && ch <= 'Z'\) \|\| \(ch >= 'a' && ch <= 'z'\) \|\| ch == '_' \|\| ch == '-'; if \(!ok\) \{ return false; \} \} return true; \}/,
+  );
+  assert.match(
+    flat,
+    /const std::string\* key = dict->FindString\("googleApiKey"\); if \(!key \|\| !IsValidZanGoogleApiKey\(\*key\)\) \{ return std::string\(\); \}/,
+  );
+  // Windows: another process holding the file open must not hide it (_SH_DENYNO), and children must not inherit the
+  // handle ("N"). Elsewhere the mode is only pinned: macOS ignores "e", so nothing is claimed about inheritance there.
+  assert.match(
+    flat,
+    /#if BUILDFLAG\(IS_WIN\)[^#]* FILE\* fp = _wfsopen\(path\.value\(\)\.c_str\(\), L"rbN", _SH_DENYNO\); #else FILE\* fp = std::fopen\(path\.value\(\)\.c_str\(\), "rbe"\); #endif if \(!fp\) \{ return std::string\(\); \}/,
+  );
+  assert.match(source, /#if BUILDFLAG\(IS_WIN\)\n#include <share\.h>\n#endif\n/);
+  // Never cross-layer include chrome/ or content/, never set env vars, never log key values.
+  assert.doesNotMatch(source, /#include\s+"(?:chrome|content)\//);
+  // No \b on either side: _wputenv_s, SetEnvironmentVariableW, DLOG, PLOG_IF and SCOPED_CRASH_KEY_STRING64 count too.
+  assert.doesNotMatch(source, /SetVar|setenv|putenv|SetEnvironmentVariable/);
+  assert.doesNotMatch(source, /LOG(?:_[A-Z_]+)?\s*\(|printf|f?puts\s*\(|fwrite|std::c(?:out|err|log)|OutputDebugString/);
+  assert.doesNotMatch(source, /crash_?key|base::debug::Alias|DEBUG_ALIAS/i);
+}
+
+test("Chromium loads the packaged googleApiKey from zan-version.json once in the browser process", () => {
+  assertPackagedGoogleApiKeyContract(postImage("google_apis/google_api_keys.cc"));
+});
+
+test("removing googleApiKey format validation, fallback, or browser-process-only guard fails the contract", () => {
+  const source = postImage("google_apis/google_api_keys.cc");
+  const mutations = [
+    // Remove format validation
+    source.replace("if (!key || !IsValidZanGoogleApiKey(*key))", "if (!key)"),
+    source.replace('value.size() != 39 || !value.starts_with("AIza")', 'value.empty()'),
+    // Remove fallback to compile-time default
+    source.replace("if (!packaged_key->empty()) {\n      defaults.google_api_key = packaged_key->c_str();\n    }", "defaults.google_api_key = packaged_key->c_str();"),
+    // Move reading into child processes (remove or invert --type guard)
+    source.replace('base::CommandLine::ForCurrentProcess()->HasSwitch("type")', "false"),
+    source.replace('base::CommandLine::ForCurrentProcess()->HasSwitch("type")', '!base::CommandLine::ForCurrentProcess()->HasSwitch("type")'),
+    // Drop the character set, in whole or in part
+    source.replace(/  for \(char ch : value\.substr\(4\)\) \{[\s\S]*?\n  \}\n/, ""),
+    source.replace("if (!ok) {", "if (false) {"),
+    source.replace("ch == '_' || ch == '-'", "ch == '_' || ch == '-' || ch == ' '"),
+    // Open the file another way (on Windows: exclusively, or inheritably)
+    source.replace("_SH_DENYNO)", "_SH_DENYWR)"),
+    source.replace('L"rbN"', 'L"rb"'),
+    source.replace('"rbe"', '"rb"'),
+    // Hand the key to the environment, a log or a crash report
+    ...[
+      'setenv("GOOGLE_API_KEY", key->c_str(), 1);',
+      'putenv(entry);',
+      '_wputenv_s(L"GOOGLE_API_KEY", wide.c_str());',
+      '::SetEnvironmentVariable(L"GOOGLE_API_KEY", wide.c_str());',
+      '::SetEnvironmentVariableW(L"GOOGLE_API_KEY", wide.c_str());',
+      'environment->SetVar("GOOGLE_API_KEY", *key);',
+      "LOG(ERROR) << *key;",
+      "DLOG(INFO) << *key;",
+      "PLOG(ERROR) << *key;",
+      "VLOG(1) << *key;",
+      "DVLOG(1) << *key;",
+      "LOG_IF(ERROR, true) << *key;",
+      "DLOG_IF(ERROR, true) << *key;",
+      'fprintf(stderr, "%s", key->c_str());',
+      'std::printf("%s", key->c_str());',
+      "std::cerr << *key;",
+      'SCOPED_CRASH_KEY_STRING64("zan", "key", *key);',
+      "crash_key.Set(*key);",
+    ].map((leak) => source.replace("return *key;", `${leak} return *key;`)),
+  ];
+  for (const mutated of mutations) {
+    assert.notEqual(mutated, source);
+    assert.throws(() => assertPackagedGoogleApiKeyContract(mutated), assert.AssertionError);
+  }
+});
+
+test("the Google API key judge distinguishes pass, fail, baseline, and unjudged without leaking the key", () => {
+  const fakeKey = "AIza" + "x".repeat(35);
+  const otherKey = "AIza" + "y".repeat(35);
+  const makeNetLog = (urls) => JSON.stringify({
+    constants: { logEventTypes: { URL_REQUEST_START_JOB: 1 } },
+    events: urls.map((url) => ({ type: 1, params: { url } })),
+  });
+
+  // Packaged key pass
+  const reqs = extractGoogleApiRequests(makeNetLog([
+    `https://safebrowsing.googleapis.com/v4/threatListUpdates:fetch?key=${fakeKey}&$ct=application/x-protobuf`,
+  ]));
+  const pass = judgeGoogleApiKey({ requests: reqs, expectKey: fakeKey });
+  assert.equal(pass.exit, 0);
+  assert.doesNotMatch(JSON.stringify(pass), new RegExp(fakeKey));
+  assert.match(pass.passed[0], /AIza\*\*\* \(len=39\)/);
+
+  // Packaged key fail when compile-time default or wrong key is sent
+  for (const bad of ["dummytoken", otherKey]) {
+    const badReqs = extractGoogleApiRequests(makeNetLog([
+      `https://safebrowsing.googleapis.com/v4/threatListUpdates:fetch?key=${bad}`,
+    ]));
+    const fail = judgeGoogleApiKey({ requests: badReqs, expectKey: fakeKey });
+    assert.equal(fail.exit, 1);
+    assert.doesNotMatch(JSON.stringify(fail), new RegExp(fakeKey));
+    assert.doesNotMatch(JSON.stringify(fail), new RegExp(otherKey));
+  }
+
+  // Baseline pass (dummytoken) and baseline fail (AIza key present)
+  const baseDummy = judgeGoogleApiKey({
+    requests: extractGoogleApiRequests(makeNetLog(["https://safebrowsing.googleapis.com/v4/threatListUpdates:fetch?key=dummytoken"])),
+    expectBaseline: true,
+  });
+  assert.equal(baseDummy.exit, 0);
+  const baseFail = judgeGoogleApiKey({
+    requests: reqs,
+    expectBaseline: true,
+  });
+  assert.equal(baseFail.exit, 1);
+
+  // Unjudged (exit 2) for every missing-evidence or crash condition
+  for (const args of [
+    { requests: [], expectKey: fakeKey },
+    { requests: [], expectBaseline: true },
+    { requests: extractGoogleApiRequests(makeNetLog(["https://safebrowsing.googleapis.com/v4/threatListUpdates:fetch"])), expectKey: fakeKey },
+    { requests: extractGoogleApiRequests(makeNetLog(["https://safebrowsing.googleapis.com/v4/threatListUpdates:fetch"])), expectBaseline: true },
+    { requests: reqs, expectKey: fakeKey, browserExitedEarly: true },
+    { requests: reqs, expectKey: fakeKey, cdpDisconnected: true },
+    { requests: reqs, expectKey: fakeKey, timedOut: true },
+    { requests: reqs, expectKey: fakeKey, netlogError: "NetLog JSON is unreadable or truncated" },
+  ]) {
+    const r = judgeGoogleApiKey(args);
+    assert.equal(r.exit, 2, JSON.stringify(r));
+    assert.deepEqual(r.passed, []);
+  }
+  assert.throws(() => extractGoogleApiRequests('{"events": ['), /unreadable or truncated/);
+  assert.equal(redactKey(fakeKey), "AIza*** (len=39)");
+  assert.equal(redactKey(null), "<absent>");
+});
+
+test("the Google API key judge takes the expected key from the package only", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-judge-key-"));
+  try {
+    const file = path.join(dir, "zan-version.json");
+    const fakeKey = "AIza" + "x".repeat(35);
+    assert.equal(packagedKeyOf(file), "");
+    for (const [doc, want] of [
+      [{ version: "0" }, ""],
+      [{ googleApiKey: fakeKey }, fakeKey],
+      [{ googleApiKey: `${fakeKey} ` }, ""],
+      [{ googleApiKey: 7 }, ""],
+    ]) {
+      fs.writeFileSync(file, JSON.stringify(doc));
+      assert.equal(packagedKeyOf(file), want);
+    }
+    fs.writeFileSync(file, `{"googleApiKey":"${fakeKey}"`);
+    assert.throws(() => packagedKeyOf(file), (err) => /not readable JSON/.test(err.message) && !err.message.includes(fakeKey));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -1579,3 +1579,148 @@ index 47eedcc559eff1a9fba86230e19a0c564e543f2b..eac985b078d6ac4dc96ab5ec2a1920cd
    }
  
  #if BUILDFLAG(ENABLE_BACKGROUND_MODE)
+diff --git a/google_apis/google_api_keys.cc b/google_apis/google_api_keys.cc
+index 97d6ae3877480b522b85205a6a4edc426e137b97..398a5593e4bdc2fef5f822c0352ed9b4ab270c03 100644
+--- a/google_apis/google_api_keys.cc
++++ b/google_apis/google_api_keys.cc
+@@ -4,12 +4,20 @@
+ 
+ #include "google_apis/google_api_keys.h"
+ 
++#include <cstdio>
++#include <optional>
+ #include <string>
++#include <string_view>
+ 
+ #include "base/check_is_test.h"
++#include "base/command_line.h"
++#include "base/files/file_path.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
++#include "base/json/json_reader.h"
+ #include "base/no_destructor.h"
++#include "base/path_service.h"
++#include "base/values.h"
+ #include "base/version_info/channel.h"
+ #include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+@@ -17,6 +25,10 @@
+ #include "google_apis/buildflags.h"
+ #include "google_apis/default_api_keys.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include <share.h>
++#endif
++
+ #if defined(USE_OFFICIAL_GOOGLE_API_KEYS)
+ #include "google_apis/internal/google_chrome_api_keys.h"
+ #include "google_apis/internal/metrics_signing_key.h"
+@@ -32,9 +44,106 @@ namespace {
+ 
+ std::atomic<ApiKeyCache*> g_api_key_cache_instance = nullptr;
+ 
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++bool IsValidZanGoogleApiKey(std::string_view value) {
++  if (value.size() != 39 || !value.starts_with("AIza")) {
++    return false;
++  }
++  for (char ch : value.substr(4)) {
++    const bool ok = (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
++                    (ch >= 'a' && ch <= 'z') || ch == '_' || ch == '-';
++    if (!ok) {
++      return false;
++    }
++  }
++  return true;
++}
++
++base::FilePath ResolveZanVersionJsonPath(const base::FilePath& exe_path) {
++  if (exe_path.empty()) {
++    return base::FilePath();
++  }
++#if BUILDFLAG(IS_MAC)
++  constexpr std::string_view kMarker = ".app/Contents/";
++  const std::string& raw = exe_path.value();
++  const size_t pos = raw.find(kMarker);
++  if (pos == std::string::npos) {
++    return base::FilePath();
++  }
++  return base::FilePath(raw.substr(0, pos + kMarker.size()) +
++                        "Resources/zan-version.json");
++#elif BUILDFLAG(IS_WIN)
++  return exe_path.DirName().Append(FILE_PATH_LITERAL("zan-version.json"));
++#endif
++}
++
++std::string ReadSmallZanVersionFile(const base::FilePath& path) {
++  if (path.empty()) {
++    return std::string();
++  }
++#if BUILDFLAG(IS_WIN)
++  // _SH_DENYNO: another process holding the file open must not hide the key.
++  FILE* fp = _wfsopen(path.value().c_str(), L"rbN", _SH_DENYNO);
++#else
++  FILE* fp = std::fopen(path.value().c_str(), "rbe");
++#endif
++  if (!fp) {
++    return std::string();
++  }
++  constexpr size_t kMaxBytes = 65536;
++  std::string out;
++  for (int ch = std::fgetc(fp); ch != EOF && out.size() < kMaxBytes;
++       ch = std::fgetc(fp)) {
++    out.push_back(static_cast<char>(ch));
++  }
++  std::fclose(fp);
++  return out;
++}
++
++std::string ReadPackagedZanGoogleApiKey() {
++  // ZAN_PACKAGED_GOOGLE_API_KEY: Read only once in the browser process
++  // (no --type switch), never set environment variables, never log the key.
++  if (!base::CommandLine::InitializedForCurrentProcess() ||
++      base::CommandLine::ForCurrentProcess()->HasSwitch("type")) {
++    return std::string();
++  }
++  base::FilePath exe_path;
++  if (!base::PathService::Get(base::FILE_EXE, &exe_path)) {
++    return std::string();
++  }
++  std::string raw = ReadSmallZanVersionFile(ResolveZanVersionJsonPath(exe_path));
++  if (raw.empty()) {
++    return std::string();
++  }
++  std::string_view json(raw);
++  if (json.starts_with("\xEF\xBB\xBF")) {
++    json.remove_prefix(3);
++  }
++  std::optional<base::DictValue> dict =
++      base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  if (!dict) {
++    return std::string();
++  }
++  const std::string* key = dict->FindString("googleApiKey");
++  if (!key || !IsValidZanGoogleApiKey(*key)) {
++    return std::string();
++  }
++  return *key;
++}
++#endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++
+ ApiKeyCache& CreateLeakyApiKeyCacheInstance() {
+-  static base::NoDestructor<ApiKeyCache> instance(
+-      GetDefaultApiKeysFromDefinedValues());
++  static base::NoDestructor<ApiKeyCache> instance([]() {
++    DefaultApiKeys defaults = GetDefaultApiKeysFromDefinedValues();
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++    static const base::NoDestructor<std::string> packaged_key(
++        ReadPackagedZanGoogleApiKey());
++    if (!packaged_key->empty()) {
++      defaults.google_api_key = packaged_key->c_str();
++    }
++#endif
++    return defaults;
++  }());
+   // `g_api_key_cache_instance` is always assigned to the same value but it
+   // might happen simultaneously from multiple threads, so use atomics.
+   ApiKeyCache* expected = nullptr;

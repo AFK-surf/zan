@@ -45,6 +45,7 @@
     "chrome/common/chrome_content_client.cc",
     "chrome/common/crash_keys.cc",
     "chrome/common/profiler/thread_profiler_configuration.cc",
+    "google_apis/google_api_keys.cc",
     "chrome/installer/util/google_update_settings_posix.cc",
     "chrome/browser/ui/startup/startup_browser_creator_impl.cc",
     "chrome/browser/ui/views/frame/BUILD.gn",
@@ -393,6 +394,22 @@
       ],
       "negativeTestIds": [
         "engine/scripts/patch-contracts.test.mjs#a resize that leaves the CALayerParams dedupe armed fails the contract"
+      ]
+    },
+    {
+      "id": "packaged-google-api-key",
+      "sideEffect": "In the browser process only, read the packaged googleApiKey from zan-version.json once in CreateLeakyApiKeyCacheInstance(), validate ^AIza[0-9A-Za-z_-]{35}$, and override DefaultApiKeys::google_api_key without setting environment variables or logging the key; fall back to the compile-time default when missing or invalid.",
+      "guardSymbol": "ReadPackagedZanGoogleApiKey",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "google_apis/google_api_keys.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#Chromium loads the packaged googleApiKey from zan-version.json once in the browser process"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#removing googleApiKey format validation, fallback, or browser-process-only guard fails the contract"
       ]
     }
   ]
