@@ -629,8 +629,15 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
         if (!s.parked && (!show || !s.binding.serial)) s.dirty = true;
       }
       if (show && !provider_) {
-        provider_ = compositor->context_factory()->SharedMainThreadRasterContextProvider();
-        if (provider_) provider_->AddObserver(this);
+        if (auto* factory = compositor ? compositor->context_factory() : nullptr) {
+          provider_ = factory->SharedMainThreadRasterContextProvider();
+          if (!provider_) {
+            ApplyDecision(policy_.TripPermanentFailure(
+                WinRemoteFallbackReason::kGpuCompositingUnavailable));
+            return;
+          }
+          provider_->AddObserver(this);
+        }
       }
       if (s.scale != s.layer.device_scale_factor() || !mounted) s.dirty = true;
       const int retry_rem = show ? s.encode_retry.DelayRemainingMs(now_ms) : 0;

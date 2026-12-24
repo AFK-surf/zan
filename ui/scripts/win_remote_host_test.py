@@ -161,9 +161,9 @@ class WinRemoteHostContract(unittest.TestCase):
         self.assertIn("BuildWinRemoteEnvConfig(", REMOTE_WIN_CC)
         self.assertIn("BuildWinRemoteEnvConfig(", LOADER_CC)
         self.assertIn("IsWinGpuDisabledBySwitch()", REMOTE_WIN_CC)
-        self.assertIn("env.default_enabled = false;", SWITCHES_CC)
-        self.assertNotIn("env.default_enabled = true;", SWITCHES_CC)
-        self.assertNotIn("ZAN_WIN_REMOTE_DEFAULT_V1", SWITCHES_CC)
+        self.assertIn("env.default_enabled = true;", SWITCHES_CC)
+        self.assertNotIn("env.default_enabled = false;", SWITCHES_CC)
+        self.assertIn("ZAN_WIN_REMOTE_DEFAULT_V1", SWITCHES_CC)
         self.assertIn("env.explicit_disable = IsWinRemoteGpuExplicitlyDisabled();", SWITCHES_CC)
         self.assertIn("[zan-remote-win] disabled at startup: reason=", REMOTE_WIN_CC)
         self.assertNotIn("CHECK(api_->restart(", REMOTE_WIN_CC)
@@ -443,8 +443,12 @@ int main() {
         self.assertIn("BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)", TAB_META_CC)
         zan_target = BUILD_GN.split('source_set("zan")', 1)[1]
         win_gn = zan_target.split("} else if (is_win) {", 1)[1].split("} else {", 1)[0]
-        for f in ("zan_remote_gpu_win.cc", "zan_remote_gpu_win.h", "zan_remote_input_view_win.cc", "zan_remote_input_view_win.h", "zan_remote_win_api.h", "zan_remote_win_policy.h"):
+        for f in ("zan_remote_gpu_win.cc", "zan_remote_gpu_win.h", "zan_remote_input_view_win.cc", "zan_remote_input_view_win.h", "zan_remote_win_api.h"):
             self.assertIn(f, win_gn)
+        win_policies_gn = BUILD_GN.split('source_set("zan_win_policies")', 1)[1].split("}", 1)[0]
+        self.assertIn("zan_remote_win_policy.h", win_policies_gn)
+        switches_gn = BUILD_GN.split('source_set("zan_switches")', 1)[1].split('source_set("zan_win_policies")', 1)[0]
+        self.assertIn(":zan_win_policies", switches_gn)
         self.assertIn("//gpu/ipc/client", win_gn)
         self.assertIn("//gpu/ipc/common", win_gn)
         self.assertIn("zan_remote.dll", PACKAGE_WIN)
@@ -3207,22 +3211,13 @@ int main() {
   assert((tip_loader->capabilities() & ZAN_INVAR_CAP_SPACE_TIP) != 0u);
   assert(!ZanInvarLoader::Get()->attempted_);
 
-  // 2. Default browser launch (default_enabled=false) prewarms zan_invar_shell.dll.
+  // 2. Default browser launch (default_enabled=true) with DLLs present prewarms zan_remote.dll
+  //    and BuildWinRemoteEnvConfig approves remote start.
   ZanInvarLoader::Get()->ResetForTest();
   ZanInvarLoader::last_prewarm_path.clear();
   base::PlatformThread::create_calls = 0;
   ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
   assert(base::PlatformThread::create_calls == 1);
-  assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_invar_shell.dll");
-
-  // 3. Explicit --zan-win-remote-gpu with DLLs present prewarms zan_remote.dll
-  //    and BuildWinRemoteEnvConfig approves remote start.
-  cmd.switches.clear();
-  cmd.switches["zan-win-remote-gpu"] = "";
-  ZanInvarLoader::Get()->ResetForTest();
-  ZanInvarLoader::last_prewarm_path.clear();
-  ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
-  assert(base::PlatformThread::create_calls == 2);
   assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_remote.dll");
   {
     WinRemoteWinPolicy p;
@@ -3230,8 +3225,17 @@ int main() {
     assert(p.EvaluateStart(env, {1, 0}).action == WinRemoteAction::kUseRemote);
   }
 
-  // 3b. Explicit --zan-win-remote-gpu overrides --zan-invar-lib and prewarms zan_remote.dll.
+  // 3. Explicit --zan-invar-lib override (without --zan-win-remote-gpu) prewarms zan_invar_shell.dll.
+  cmd.switches.clear();
   cmd.switches["zan-invar-lib"] = "C:/Zan/zan_invar_shell.dll";
+  ZanInvarLoader::Get()->ResetForTest();
+  ZanInvarLoader::last_prewarm_path.clear();
+  ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
+  assert(base::PlatformThread::create_calls == 2);
+  assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_invar_shell.dll");
+
+  // 3b. Explicit --zan-win-remote-gpu overrides --zan-invar-lib and prewarms zan_remote.dll.
+  cmd.switches["zan-win-remote-gpu"] = "";
   ZanInvarLoader::Get()->ResetForTest();
   ZanInvarLoader::last_prewarm_path.clear();
   ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
@@ -3239,11 +3243,10 @@ int main() {
   assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_remote.dll");
 
   // 3c. N1 regression: --disable-gpu / --disable-gpu-compositing force BOTH prewarm
-  //     and Start() (via shared BuildWinRemoteEnvConfig) to legacy fallback even when
-  //     --zan-win-remote-gpu is set and HardwareAccelerationEnabled() reports true.
+  //     and Start() (via shared BuildWinRemoteEnvConfig) to legacy fallback even with
+  //     default_enabled=true and HardwareAccelerationEnabled() reporting true.
   for (const char* gpu_off : {"disable-gpu", "disable-gpu-compositing"}) {
     cmd.switches.clear();
-    cmd.switches["zan-win-remote-gpu"] = "";
     cmd.switches[gpu_off] = "";
     assert(IsWinGpuDisabledBySwitch());
     ZanInvarLoader::Get()->ResetForTest();
@@ -3260,9 +3263,8 @@ int main() {
            d.reason == WinRemoteFallbackReason::kGpuCompositingUnavailable);
   }
 
-  // 4. --disable-zan-win-remote-gpu overrides --zan-win-remote-gpu and prewarms legacy.
+  // 4. --disable-zan-win-remote-gpu falls back to prewarming zan_invar_shell.dll.
   cmd.switches.clear();
-  cmd.switches["zan-win-remote-gpu"] = "";
   cmd.switches["disable-zan-win-remote-gpu"] = "";
   ZanInvarLoader::Get()->ResetForTest();
   ZanInvarLoader::last_prewarm_path.clear();
@@ -3273,7 +3275,6 @@ int main() {
 
   // 5. Missing remote DLLs falls back to prewarming zan_invar_shell.dll.
   cmd.switches.clear();
-  cmd.switches["zan-win-remote-gpu"] = "";
   base::g_existing_paths.clear();
   ZanInvarLoader::Get()->ResetForTest();
   ZanInvarLoader::last_prewarm_path.clear();
@@ -3300,7 +3301,6 @@ int main() {
   //    at runtime (e.g. hardware acceleration disabled in prefs / blocklisted GPU) ->
   //    ForSurface() falls back cleanly to legacy ZanInvarLoader::Get().
   cmd.switches.clear();
-  cmd.switches["zan-win-remote-gpu"] = "";
   ZanInvarLoader::Get()->ResetForTest();
   ZanInvarLoader::Remote()->ResetForTest();
   ZanInvarLoader::last_prewarm_path.clear();
@@ -3990,7 +3990,15 @@ struct ProviderPtr {
 };
 struct ImagesPtr { void reset() {} };
 struct Replies { void Clear() {} };
-struct Factory { ProviderPtr SharedMainThreadRasterContextProvider() { return {}; } };
+struct Factory {
+  static bool return_null;
+  ProviderPtr SharedMainThreadRasterContextProvider() {
+    ProviderPtr p;
+    p.on = !return_null;
+    return p;
+  }
+};
+bool Factory::return_null = false;
 struct Compositor { Factory f; Factory* context_factory() { return &f; } };
 struct Lease { uint64_t serial = 0; };
 
@@ -4197,6 +4205,38 @@ int main() {
     assert(!h.deferred_rebuild_epoch_.has_value());
     assert(h.policy_.is_fallen_back());
     assert(h.finish_trip_calls == 1);
+  }
+
+  // 5. Transient GPU loss / rebuild (losses 1 & 2 within 60s): when
+  //    SharedMainThreadRasterContextProvider() returns a valid provider after
+  //    rebuild, Remote stays active and preserves the 3-loss/60s budget.
+  {
+    Factory::return_null = false;
+    RemoteHostWin h;
+    Arm(h);
+    h.ApplyDecision(h.policy_.OnDeviceLost(5000));
+    assert(!h.policy_.is_fallen_back() && h.policy_.epoch() == 2);
+    h.channel_.on = true;
+    h.Tick();
+    assert(!h.policy_.is_fallen_back());
+    assert(static_cast<bool>(h.provider_));
+    assert(h.finish_trip_calls == 0);
+  }
+
+  // 6. Permanent Class C runtime software compositing fallback (M159
+  //    VizProcessTransportFactory::SharedMainThreadRasterContextProvider()
+  //    returns nullptr only when is_gpu_compositing_disabled_ is latched):
+  //    Tick() immediately trips kGpuCompositingUnavailable -> FinishTrip().
+  {
+    Factory::return_null = true;
+    RemoteHostWin h;
+    Arm(h);
+    h.provider_.reset();
+    h.Tick();
+    assert(h.policy_.is_fallen_back());
+    assert(h.policy_.fallback_reason() == WinRemoteFallbackReason::kGpuCompositingUnavailable);
+    assert(h.finish_trip_calls == 1);
+    Factory::return_null = false;
   }
 
   return 0;
