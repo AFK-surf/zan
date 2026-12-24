@@ -263,4 +263,17 @@ int main() {
     s.OnCompositorVisibilityChanged(false);
     assert(s.dirty && s.wake_calls == 1);
   }
+
+  // 6) Windows Remote GPU pre-show cloak policy helpers.
+  assert(zan::kWinRemotePreShowCloakTimeoutMs > 0);
+  assert(zan::ShouldKeepPreShowCloakOnDirtyResolve(true, true, true));
+  assert(!zan::ShouldKeepPreShowCloakOnDirtyResolve(false, true, true));
+  assert(!zan::ShouldKeepPreShowCloakOnDirtyResolve(true, false, true));
+  assert(!zan::ShouldKeepPreShowCloakOnDirtyResolve(true, true, false));
+
+  assert(zan::ShouldReleasePreShowCloakAfterTick(true, false, false, false));
+  assert(!zan::ShouldReleasePreShowCloakAfterTick(false, false, false, false));
+  assert(!zan::ShouldReleasePreShowCloakAfterTick(true, true, false, false));
+  assert(!zan::ShouldReleasePreShowCloakAfterTick(true, false, true, false));
+  assert(!zan::ShouldReleasePreShowCloakAfterTick(true, false, false, true));
 }
