@@ -1951,11 +1951,13 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
       }
       printf("DRM_CAPS other_app notepad pid=%lu window=%p\n", (unsigned long)found[0], (void*)c.other);
       fflush(stdout);
-      const char* ways[] = { "host_focus", "other_app", "taskbar", "system_dialog", "minimize", "alt_tab" };
-      for (int i = 0; i < 6; i++) caps_leave(&c, ways[i]);
-      if (found[0]) { TerminateProcess(pi.hProcess, 0); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
-      // 3. Keys with the page holding them.
-      caps_refocus(&c);
+      const char* ways[] = { "host_focus", "other_app", "taskbar", "system_dialog", "minimize" };
+      for (int i = 0; i < 5; i++) caps_leave(&c, ways[i]);
+      // 3. Keys with the page holding them (before Alt+Tab, whose switcher can stay in front on a runner).
+      int key_front = caps_refocus(&c);
+      printf("DRM_CAPS keys begin host_front=%d page_focused=%d\n", GetForegroundWindow() == host, g_caps_focused);
+      fflush(stdout);
+      (void)key_front;
       caps_try_key(&c, "plain_x", 'X', 0);
       caps_try_key(&c, "ctrl_w", 'W', 1);
       caps_try_key(&c, "ctrl_l", 'L', 1);
@@ -1978,6 +1980,10 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
       caps_try_key(&c, "ctrl_shift_tab", VK_TAB, 1 | 4);
       caps_try_key(&c, "f11", VK_F11, 0);
       caps_try_key(&c, "f6", VK_F6, 0);
+      printf("DRM_CAPS keys end host_front=%d page_focused=%d\n", GetForegroundWindow() == host, g_caps_focused);
+      fflush(stdout);
+      caps_leave(&c, "alt_tab");
+      if (found[0]) { TerminateProcess(pi.hProcess, 0); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
       // 4. Sound: started by the page's own script (the test lets it start without a press), then muted, then stopped.
       caps_push(fn_push, sid, "{\"cmd\":\"script\",\"js\":\"zanAudio(1)\"}");
       int audio_on = pump_until(pred_caps_nonzero, &g_caps_audio_true, 6000);
