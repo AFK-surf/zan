@@ -1640,7 +1640,8 @@ static int run_drm_probe(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_at
 static int g_caps_focus_true, g_caps_focus_false, g_caps_audio_true, g_caps_audio_false, g_caps_keys, g_caps_key_taken;
 static int g_caps_said_keys, g_caps_open_tab, g_caps_full_true, g_caps_full_false, g_caps_cookies_url, g_caps_title_a;
 static int g_caps_title_b, g_caps_title_slow, g_caps_kind_renderer, g_caps_kind_browser, g_caps_can_back;
-static int g_caps_can_forward, g_caps_loading_on_a, g_caps_said_audio, g_caps_built;
+static int g_caps_can_forward, g_caps_loading_on_a, g_caps_said_audio, g_caps_built, g_caps_focused;
+static volatile LONG g_caps_box_false_before_close = -1;
 
 static void drm_caps_heard(const char* method, uint32_t method_len, const char* buf) {
   if (method_len == 15 && memcmp(method, "drmProbeSupport", 15) == 0) g_caps_built++;
@@ -1656,8 +1657,8 @@ static void drm_caps_heard(const char* method, uint32_t method_len, const char* 
     // (the address still the old page's while the next one is asked for and not yet there)
     if (strstr(buf, "/a.html\"") && strstr(buf, "\"loading\":true") && a) g_caps_loading_on_a++;
   } else if (method_len == 12 && memcmp(method, "drmProbeNote", 12) == 0) {
-    if (strstr(buf, "\"what\":\"focus\",\"detail\":\"true\"")) g_caps_focus_true++;
-    if (strstr(buf, "\"what\":\"focus\",\"detail\":\"false\"")) g_caps_focus_false++;
+    if (strstr(buf, "\"what\":\"focus\",\"detail\":\"true\"")) { g_caps_focus_true++; g_caps_focused = 1; }
+    if (strstr(buf, "\"what\":\"focus\",\"detail\":\"false\"")) { g_caps_focus_false++; g_caps_focused = 0; }
     if (strstr(buf, "\"what\":\"audio\",\"detail\":\"true\"")) g_caps_audio_true++;
     if (strstr(buf, "\"what\":\"audio\",\"detail\":\"false\"")) g_caps_audio_false++;
     if (strstr(buf, "\"what\":\"fullscreen\",\"detail\":\"true\"")) g_caps_full_true++;
@@ -1699,6 +1700,17 @@ static HWND g_caps_other;
 static int caps_front(HWND w) {
   if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
   if (GetForegroundWindow() == w) return 1;
+  wchar_t fc[64] = L"";
+  GetClassNameW(GetForegroundWindow(), fc, 64);
+  if (wcscmp(fc, L"MultitaskingViewFrame") == 0 || wcscmp(fc, L"XamlExplorerHostIslandWindow") == 0) {
+    INPUT esc[2];
+    ZeroMemory(esc, sizeof(esc));
+    esc[0].type = esc[1].type = INPUT_KEYBOARD;
+    esc[0].ki.wVk = esc[1].ki.wVk = VK_ESCAPE;
+    esc[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, esc, sizeof(INPUT));
+    pump_ms(400);
+  }
   if (g_caps_other && !IsIconic(g_caps_other)) {
     ShowWindow(g_caps_other, SW_MINIMIZE);
     pump_ms(300);
@@ -1746,6 +1758,7 @@ static BOOL CALLBACK caps_find_pid_window(HWND w, LPARAM lp) {
 static DWORD WINAPI caps_close_box(LPVOID unused) {
   (void)unused;
   Sleep(2500);
+  InterlockedExchange(&g_caps_box_false_before_close, (LONG)g_caps_focus_false);
   HWND box = FindWindowW(NULL, L"ZanDrmCapsBox");
   if (box) PostMessageW(box, WM_CLOSE, 0, 0);
   return 0;
@@ -1762,6 +1775,11 @@ static int caps_refocus(CapsCtx* c) {
   pump_until(pred_caps_more, more, 800);
   int by_itself = g_caps_focus_true != before;
   int by_ask = 0, by_press = 0;
+  if (!by_itself && g_caps_focused) {
+    printf("DRM_CAPS refocus front=%d already_held=1\n", front);
+    fflush(stdout);
+    return front;
+  }
   if (!by_itself) {
     caps_push(c->push, c->sid, "{\"cmd\":\"focus\"}");
     by_ask = pump_until(pred_caps_more, more, 2500);
@@ -1784,7 +1802,10 @@ static void caps_leave(CapsCtx* c, const char* how) {
   int before = g_caps_focus_false;
   int* more[2] = { &g_caps_focus_false, &before };
   DWORD t0 = GetTickCount();
-  int done = 1;
+  int done = 1, open_told = -1;
+  printf("DRM_CAPS leave t=%lu how=%s host_front_before=%d focused_before=%d\n", (unsigned long)t0, how,
+         GetForegroundWindow() == c->host, g_caps_focused);
+  fflush(stdout);
   if (strcmp(how, "other_app") == 0) {
     done = c->other && SetForegroundWindow(c->other);
   } else if (strcmp(how, "alt_tab") == 0) {
@@ -1810,13 +1831,14 @@ static void caps_leave(CapsCtx* c, const char* how) {
     HANDLE th = CreateThread(NULL, 0, caps_close_box, NULL, 0, NULL);
     MessageBoxW(c->host, L"spike", L"ZanDrmCapsBox", MB_OK);  // (pumps messages itself: what is told meanwhile is heard)
     if (th) { WaitForSingleObject(th, 4000); CloseHandle(th); }
+    open_told = (int)g_caps_box_false_before_close - before;
   }
   int told = done ? pump_until(pred_caps_more, more, 3000) : 0;
   HWND fg = GetForegroundWindow();
   wchar_t cls[64] = L"";
   if (fg) GetClassNameW(fg, cls, 64);
-  printf("DRM_CAPS leave how=%s had_focus=%d done=%d focus_false_told=%d ms=%lu front_now=%ls host_front=%d\n", how, had, done,
-         told, (unsigned long)(GetTickCount() - t0), cls, fg == c->host);
+  printf("DRM_CAPS leave how=%s had_focus=%d done=%d focus_false_told=%d told_while_dialog_open=%d ms=%lu front_now=%ls "
+         "host_front=%d\n", how, had, done, told, open_told, (unsigned long)(GetTickCount() - t0), cls, fg == c->host);
   fflush(stdout);
 }
 
@@ -1836,8 +1858,12 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
   HWND host = CreateWindowExW(0, cls, L"ZanDrmCapsHost", WS_OVERLAPPEDWINDOW, 40, 40, 1040, 760, NULL, NULL,
                               GetModuleHandleW(NULL), NULL);
   ShowWindow(host, SW_SHOW);
-  printf("DRM_CAPS host front=%d screen=%dx%d tray=%p\n", caps_front(host), GetSystemMetrics(SM_CXSCREEN),
-         GetSystemMetrics(SM_CYSCREEN), (void*)FindWindowW(L"Shell_TrayWnd", NULL));
+  wchar_t wv[64] = L"?";
+  DWORD wvn = sizeof(wv);
+  RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+               L"pv", RRF_RT_REG_SZ, NULL, wv, &wvn);
+  printf("DRM_CAPS host front=%d screen=%dx%d tray=%p webview2=%ls\n", caps_front(host), GetSystemMetrics(SM_CXSCREEN),
+         GetSystemMetrics(SM_CYSCREEN), (void*)FindWindowW(L"Shell_TrayWnd", NULL), wv);
   fflush(stdout);
   for (int round = 0; round < 2; round++) {
     g_caps_title_a = g_caps_title_b = g_drm_closed = 0;
@@ -1897,7 +1923,7 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
       }
       printf("DRM_CAPS other_app notepad pid=%lu window=%p\n", (unsigned long)found[0], (void*)c.other);
       fflush(stdout);
-      const char* ways[] = { "host_focus", "other_app", "alt_tab", "taskbar", "system_dialog", "minimize" };
+      const char* ways[] = { "host_focus", "other_app", "taskbar", "system_dialog", "minimize", "alt_tab" };
       for (int i = 0; i < 6; i++) caps_leave(&c, ways[i]);
       if (found[0]) { TerminateProcess(pi.hProcess, 0); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
       // 3. Keys with the page holding them.

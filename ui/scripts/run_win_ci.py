@@ -302,6 +302,7 @@ def _run_lane_a(
         "ui/scripts/win_embed_smoke.c",
         "-lgdi32",
         "-luser32",
+        "-ladvapi32",
         "-lole32",
         "-loleaut32",
         "-luuid",
