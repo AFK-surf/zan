@@ -1357,24 +1357,16 @@ pub fn zan_run_host_ui_action(store : SidebarStore, action : String) -> Unit {
 
 fn zan_open_new_folder(store : SidebarStore) -> Unit {
   store.library_open.set(false)
-  zan_close_inline_creators(store)
-  store.new_folder_parent_id.set("")
-  store.new_folder_field.set("")
-  store.new_folder_open.set(true)
-  store.new_folder_field.focus()
+  new_folder_open_row(store, "")
 }
 
 ///| Opens the inline folder placeholder targeting `parent_fid` as the new subfolder's parent.
 fn zan_open_new_subfolder(store : SidebarStore, parent_fid : String) -> Unit {
   store.library_open.set(false)
-  zan_close_inline_creators(store)
   if parent_fid != "" && store.folder_signal(parent_fid).untracked().collapsed {
     (store.invoke)("toggleFolderCollapsed", json_obj_str_bool(parent_fid, "collapsed", false))
   }
-  store.new_folder_parent_id.set(parent_fid)
-  store.new_folder_field.set("")
-  store.new_folder_open.set(true)
-  store.new_folder_field.focus()
+  new_folder_open_row(store, parent_fid)
 }
 
 fn zan_close_inline_creators(store : SidebarStore) -> Unit {

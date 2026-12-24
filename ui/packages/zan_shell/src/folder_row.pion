@@ -56,18 +56,80 @@ pub fn folder_rename_close(store : SidebarStore, keep~ : Bool) -> Bool {
   true
 }
 
-pub fn zan_new_folder_close(store : SidebarStore, commit~ : Bool) -> Bool {
+///| A named folder on its way from the host: its row keeps the place and shows the name until the folder's own row
+///| takes over, so naming one moves nothing.
+#derive(Eq)
+pub struct NewFolderLanding {
+  name : String
+  parent_id : String
+  ///| The folders there were as it was asked for: one of its name not among these is it.
+  known : Array[String]
+  ///| The host said yes: its next snapshot holds the folder, whatever name it kept.
+  answered : Bool
+}
+
+///| Lets go of the landing row, in the same change as `snap` that holds its folder (or that shows none is coming).
+fn new_folder_land(store : SidebarStore, snap : SidebarSnapshot) -> Unit {
+  guard store.new_folder_landing.untracked() is Some(l) else { return }
+  let mut landed = l.answered
+  for f in snap.folders {
+    if f.name == l.name && f.parent_id == l.parent_id && !l.known.contains(f.id) { landed = true }
+  }
+  if landed { store.new_folder_landing.set(None) }
+}
+
+///| The host's answer to the sidebar's createFolder: refused, the row that held the folder's place closes.
+fn new_folder_answered(store : SidebarStore, ok : Bool) -> Unit {
+  guard store.new_folder_landing.untracked() is Some(l) else { return }
+  if ok {
+    store.new_folder_landing.set(Some(NewFolderLanding::{ ..l, answered: true }))
+  } else {
+    shell_ui::shell_tab_list_transition(fn() { store.new_folder_landing.set(None) })
+  }
+}
+
+///| Opens the New Folder row under `parent_id` ("": after the last folder): its room opens as a tab's does.
+fn new_folder_open_row(store : SidebarStore, parent_id : String) -> Unit {
+  shell_ui::shell_tab_list_transition(fn() {
+    zan_close_inline_creators(store)
+    store.new_folder_landing.set(None)
+    store.new_folder_parent_id.set(parent_id)
+    store.new_folder_field.set("")
+    store.new_folder_opened.set(store.new_folder_opened.untracked() + 1)
+    store.new_folder_open.set(true)
+  })
+  store.new_folder_field.focus()
+}
+
+///| Closes the New Folder row, keeping its place for the folder where one was named (`commit`), else closing its room as
+///| a tab's does; `at_once` where the whole list changes under it (another Space).
+pub fn zan_new_folder_close(store : SidebarStore, commit~ : Bool, at_once~ : Bool = false) -> Bool {
   if !store.new_folder_open.untracked() {
     return false
   }
   let trimmed = store.new_folder_field.text().trim()
   let parent_id = store.new_folder_parent_id.untracked()
-  store.new_folder_open.set(false)
-  store.new_folder_parent_id.set("")
+  let named = commit && trimmed != ""
+  // (cleared before the row is on its way out, whose field takes no words any more)
   store.new_folder_field.set("")
+  let close = fn() {
+    signals::batch(fn() -> Unit {
+      if named {
+        store.new_folder_landing.set(Some(NewFolderLanding::{
+          name: trimmed,
+          parent_id,
+          known: store.folder_ids.untracked().copy(),
+          answered: false,
+        }))
+      }
+      store.new_folder_open.set(false)
+      store.new_folder_parent_id.set("")
+    })
+  }
+  if named || at_once { close() } else { shell_ui::shell_tab_list_transition(close) }
   store.new_folder_field.let_go()
   store.status_notice.set("")
-  if commit && trimmed != "" {
+  if named {
     let eff_sp = zan_effective_space_id(store.snapshot.untracked())
     (store.invoke)("createFolder", json_obj_create_folder(trimmed, eff_sp, parent_id))
   }
@@ -132,8 +194,15 @@ fn zan_folder_row(store : SidebarStore) -> shell_ui::ShellFolderRow {
         fn() { folder_rename_close(store, keep=false) |> ignore },
       )
     },
-    creating: fn() { store.new_folder_open.get() },
-    create_parent: fn() { store.new_folder_parent_id.get() },
+    creating: fn() { store.new_folder_open.get() || store.new_folder_landing.get() is Some(_) },
+    create_parent: fn() {
+      match store.new_folder_landing.get() {
+        Some(l) => l.parent_id
+        None => store.new_folder_parent_id.get()
+      }
+    },
+    landing: fn() { match store.new_folder_landing.get() { Some(l) => l.name; None => "" } },
+    opened: fn() { store.new_folder_opened.get() },
     create: fn(at) {
       build_folder_inline_field(
         at,
@@ -142,6 +211,8 @@ fn zan_folder_row(store : SidebarStore) -> shell_ui::ShellFolderRow {
         fn() { zan_new_folder_close(store, commit=true) |> ignore },
         fn() { zan_new_folder_close(store, commit=false) |> ignore },
       )
+      // (opened again while its row was closing: the keys go to this field, not the one it takes the place of)
+      if store.new_folder_open.untracked() { store.new_folder_field.focus() }
     },
   }
 }

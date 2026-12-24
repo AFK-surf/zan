@@ -1,0 +1,231 @@
+import "lg"
+import "ui"
+import "view"
+
+// The sidebar's New Folder row opens and closes its room as a tab's does (sidebar_tab_motion_test.pion: the list's
+// TAB_OPEN_MS / TAB_CLOSE_MS way), leaves a list it is already in sight of where it is, and once named keeps its place
+// until the host's folder takes it, so nothing under it moves twice.
+
+fn nf_snap(folders : Array[String], tabs~ : Int = 3, space~ : String = "sp-work") -> SidebarSnapshot {
+  let fs : Array[String] = []
+  for f in folders { fs.push("{\"id\":\"f-\{f}\",\"name\":\"\{f}\",\"spaceId\":\"sp-work\",\"collapsed\":false}") }
+  let ts : Array[String] = []
+  for i in 1..<tabs + 1 {
+    let active = if i == 1 { ",\"active\":true" } else { "" }
+    ts.push("{\"id\":\{i},\"rowKey\":\{i},\"title\":\"Tab \{i} row\",\"url\":\"https://example.com/\{i}\",\"spaceId\":\"sp-work\"\{active}}")
+  }
+  parse_snapshot_json("{\"theme\":\"light\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\{space}\",\"activeTabId\":1," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}]," +
+    "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-play\",\"name\":\"Play\",\"profileId\":\"Default\"}]," +
+    "\"folders\":[" + fs.join(",") + "],\"tabs\":[" + ts.join(",") + "]}")
+}
+
+fn nf_open(surface : Int, snap : SidebarSnapshot, calls : Array[String], h~ : Double = 620.0) -> (SidebarStore, ui::Tester) {
+  let store = SidebarStore::new(surface, fn(m, _) { if m == "createFolder" { calls.push(m) } }, fn(_, _, _, _) { () })
+  store.apply_snapshot(snap)
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=h, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+  t.check_looks(false)
+  t.run_for(300.0)
+  (store, t)
+}
+
+fn nf_y(t : ui::Tester, words : String) -> Double {
+  match t.drawn_of(words) {
+    Some(p) => p.1
+    None => -1.0
+  }
+}
+
+/// `words` goes from `from` to `to` over the next frames at 60 Hz: on the way by the first, never back or past, no
+/// frame taking half the way, and there within `ms`.
+fn nf_glides(t : ui::Tester, words : String, from : Double, to : Double, ms : Double, label : String) -> Unit {
+  let way = (to - from).abs()
+  let mut last = 0.0
+  let mut between = 0
+  for i in 0..<(ms * 60.0 / 1000.0).ceil().to_int() + 1 {
+    t.frame(ms=1000.0 / 60.0)
+    let gone = if to > from { nf_y(t, words) - from } else { from - nf_y(t, words) }
+    debug_assert(gone >= last - 0.01 && gone <= way + 0.01 && gone - last < way / 2.0, "\{label}: frame \{i} at \{gone} of \{way}, after \{last}")
+    if gone > 0.5 && gone < way - 0.5 { between = between + 1 }
+    last = gone
+  }
+  debug_assert(between >= 4 && (last - way).abs() < 0.5, "\{label}: \{between} frames on the way, at \{last} of \{way}")
+}
+
+/// `words` stays at `y` in each of the next `n` frames.
+fn nf_stays(t : ui::Tester, words : String, y : Double, n : Int, label : String) -> Unit {
+  for i in 0..<n {
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert((nf_y(t, words) - y).abs() < 0.01, "\{label}: frame \{i} '\{words}' at \{nf_y(t, words)}, not \{y}")
+  }
+}
+
+test "new folder motion: its row opens the tabs' way and, called off by Escape or left empty, closes it" {
+  with_zan_test_globals(fn() {
+    for key in [ui::key_escape, ui::key_enter] {
+      let calls : Array[String] = []
+      let (store, t) = nf_open(740, nf_snap(["Alpha"]), calls)
+      let from = nf_y(t, "Tab 1 row")
+      let to = from + shell_ui::SHELL_ROW_SLOT_H
+      zan_open_new_folder(store)
+      debug_assert(store.new_folder_field.focused(), "the field has the keys as its row opens")
+      nf_glides(t, "Tab 1 row", from, to, 180.0, "opens")
+      t.key(key)
+      debug_assert(!store.new_folder_open.untracked(), "called off")
+      nf_glides(t, "Tab 1 row", to, from, 140.0, "closes")
+      debug_assert(calls.length() == 0 && t.query(view::Role::TextField, label="New Folder Name") is None, "no folder asked for, no field left")
+      t.dispose()
+    }
+  })
+}
+
+test "new folder motion: once named, the row keeps its place and its name until the host's folder takes them" {
+  with_zan_test_globals(fn() {
+    for reply_first in [true, false] {
+      let calls : Array[String] = []
+      let (store, t) = nf_open(741, nf_snap(["Alpha"]), calls)
+      zan_open_new_folder(store)
+      t.run_for(300.0)
+      t.type_text("Docs")
+      t.key(ui::key_enter)
+      store.track_invoke(1L, "createFolder")
+      let y = nf_y(t, "Tab 1 row")
+      nf_stays(t, "Tab 1 row", y, 3, "named")
+      let name = nf_y(t, "Docs")
+      debug_assert(calls.length() == 1 && name > 0.0, "asked for once, its name in the row: \{calls.length()} \{name}")
+      if reply_first {
+        store.handle_invoke_reply(1L, true, "{}")
+        nf_stays(t, "Tab 1 row", y, 2, "answered")
+      }
+      store.apply_snapshot(nf_snap(["Alpha", "Docs"]))
+      nf_stays(t, "Tab 1 row", y, 4, "landed")
+      debug_assert((nf_y(t, "Docs") - name).abs() < 0.01, "the folder's own row has the name where it was: \{nf_y(t, "Docs")} \{name}")
+      debug_assert(store.new_folder_landing.untracked() is None, "nothing left waiting")
+      t.dispose()
+    }
+  })
+}
+
+test "new folder motion: refused by the host, the row it kept closes its way; a Space switched, it is gone at once" {
+  with_zan_test_globals(fn() {
+    let (store, t) = nf_open(742, nf_snap(["Alpha"]), [])
+    let from = nf_y(t, "Tab 1 row")
+    zan_open_new_folder(store)
+    t.run_for(300.0)
+    t.type_text("Docs")
+    t.key(ui::key_enter)
+    store.track_invoke(1L, "createFolder")
+    t.run_for(100.0)
+    let to = nf_y(t, "Tab 1 row")
+    store.handle_invoke_reply(1L, false, "{}")
+    nf_glides(t, "Tab 1 row", to, from, 140.0, "refused")
+    zan_open_new_folder(store)
+    t.run_for(300.0)
+    t.type_text("Docs")
+    t.key(ui::key_enter)
+    store.apply_snapshot(nf_snap(["Alpha"], space="sp-play"))
+    debug_assert(store.new_folder_landing.untracked() is None && !store.new_folder_open.untracked(), "left with its Space")
+    store.apply_snapshot(nf_snap(["Alpha"]))
+    t.run_for(300.0)
+    debug_assert((nf_y(t, "Tab 1 row") - from).abs() < 0.01, "back in its Space, no row left there")
+    t.dispose()
+  })
+}
+
+test "new folder motion: a list longer than the sidebar stays where it is when the row is in sight" {
+  with_zan_test_globals(fn() {
+    let (store, t) = nf_open(743, nf_snap(["A1", "A2", "A3", "A4"], tabs=40), [], h=500.0)
+    let (above, from) = (nf_y(t, "A1"), nf_y(t, "Tab 1 row"))
+    zan_open_new_folder(store)
+    nf_glides(t, "Tab 1 row", from, from + shell_ui::SHELL_ROW_SLOT_H, 180.0, "long list opens")
+    debug_assert(nf_y(t, "A1") == above, "the rows over it stay: \{nf_y(t, "A1")} \{above}")
+    t.key(ui::key_escape)
+    nf_glides(t, "Tab 1 row", from + shell_ui::SHELL_ROW_SLOT_H, from, 140.0, "long list closes")
+    debug_assert(nf_y(t, "A1") == above, "and stay as it closes")
+    t.dispose()
+  })
+}
+
+test "new folder motion: a New Subfolder row opens and closes its room in its folder the same way" {
+  with_zan_test_globals(fn() {
+    let (store, t) = nf_open(744, nf_snap(["Alpha", "Beta"]), [])
+    let (above, from) = (nf_y(t, "Alpha"), nf_y(t, "Beta"))
+    zan_open_new_subfolder(store, "f-Alpha")
+    nf_glides(t, "Beta", from, from + shell_ui::SHELL_ROW_SLOT_H, 180.0, "subfolder opens")
+    let field = t.get(view::Role::TextField, label="New Folder Name").rect.0
+    t.key(ui::key_escape)
+    t.frame(ms=1000.0 / 60.0)
+    t.run_for(200.0)
+    debug_assert(field > 0.0 && nf_y(t, "Beta") == from && nf_y(t, "Alpha") == above, "all back where they were")
+    t.dispose()
+  })
+}
+
+test "new folder motion: asked for again while its row is still closing, it opens from there and takes the keys" {
+  with_zan_test_globals(fn() {
+    for frames in [0, 1, 4] {
+      let (store, t) = nf_open(745, nf_snap(["Alpha"]), [])
+      let from = nf_y(t, "Tab 1 row")
+      // (the pointer in the sidebar from the start: the separator's Clear is out before the menu's presses)
+      t.move_to(130.0, 500.0)
+      t.run_for(300.0)
+      zan_open_new_folder(store)
+      t.run_for(300.0)
+      t.type_text("Old")
+      t.key(ui::key_escape)
+      for _ in 0..<frames { t.frame(ms=1000.0 / 60.0) }
+      let mut last = nf_y(t, "Tab 1 row")
+      // (from the foot's menu: its presses are none outside the row they open)
+      t.click(view::Role::Button, label="Create New")
+      t.click(view::Role::Button, label="New Folder")
+      debug_assert(store.new_folder_open.untracked(), "after \{frames} frames: open")
+      for i in 0..<24 {
+        t.frame(ms=1000.0 / 60.0)
+        let y = nf_y(t, "Tab 1 row")
+        debug_assert((y - last).abs() < 20.0, "after \{frames} frames: frame \{i} from \{last} to \{y}")
+        last = y
+      }
+      debug_assert((last - from - shell_ui::SHELL_ROW_SLOT_H).abs() < 0.5, "after \{frames} frames: open again: \{last}")
+      t.type_text("New")
+      debug_assert(store.new_folder_field.focused() && store.new_folder_field.text() == "New", "after \{frames} frames: its field takes the keys: '" + store.new_folder_field.text() + "'")
+      t.dispose()
+    }
+  })
+}
+
+test "new folder motion: the first folder's row, the list's first, opens and closes the same way, from the menu bar too" {
+  with_zan_test_globals(fn() {
+    for tabs in [1, 5, 40] {
+      for asked in [false, true] {
+        let label = "\{tabs} tabs, asked by the menu bar: \{asked}"
+        let base = nf_snap([], tabs~)
+        let (store, t) = nf_open(746, base, [])
+        // (an idle window: its clock goes on, no frame drawn)
+        t.advance(2000.0)
+        let from = nf_y(t, "Tab 1 row")
+        let to = from + shell_ui::SHELL_ROW_SLOT_H
+        let open = fn(seq : Int) {
+          if asked {
+            store.apply_snapshot(SidebarSnapshot::{ ..base, host_ui_action_seq: seq, host_ui_action: "newFolder" })
+          } else {
+            zan_open_new_folder(store)
+          }
+        }
+        open(1)
+        nf_glides(t, "Tab 1 row", from, to, 180.0, "\{label}: opens")
+        t.key(ui::key_escape)
+        nf_glides(t, "Tab 1 row", to, from, 140.0, "\{label}: closes")
+        t.run_for(300.0)
+        open(2)
+        t.run_for(300.0)
+        t.type_text("Docs")
+        t.key(ui::key_enter)
+        nf_stays(t, "Tab 1 row", to, 12, "\{label}: named")
+        // (its asks counted as they were: none new)
+        store.apply_snapshot(SidebarSnapshot::{ ..nf_snap(["Docs"], tabs~), host_ui_action_seq: if asked { 2 } else { 0 }, host_ui_action: "newFolder" })
+        nf_stays(t, "Tab 1 row", to, 12, "\{label}: the host's folder")
+        t.dispose()
+      }
+    }
+  })
+}

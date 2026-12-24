@@ -139,6 +139,10 @@ pub struct ShellFolderRow {
   pub creating : () -> Bool
   ///| Parent folder id of the inline New Folder placeholder ("" for top-level).
   pub create_parent : () -> String
+  ///| The name of the folder on its way, its row holding the place ("" while its name is being typed).
+  pub landing : () -> String
+  ///| How often the placeholder row was opened: each time its field is made anew, the row still closing or not.
+  pub opened : () -> Int
   ///| Mounts the inline name field in the New Folder placeholder row's title slot.
   pub create : (view::View) -> Unit
 }
@@ -7092,14 +7096,6 @@ fn build_sidebar_contents(
         None => ""
       }
     }
-    sb.reacts(fn() { (creating_folder_now(), create_folder_parent_now()) }, fn(st : (Bool, String)) -> Unit {
-      if st.0 {
-        if pinned_folded.untracked() {
-          pinned_folded.set(false)
-        }
-        list_place.bring("__newfolder__", offset=0.0 - SP_8)
-      }
-    }, at_start=false)
     let sidebar_list_keys = fn() -> Array[String] {
       sidebar_list_keys_of(
         model,
@@ -7204,6 +7200,34 @@ fn build_sidebar_contents(
     let stable_key = fn(k : String) {
       translate_key(k, fn(id) { signals::untracked(fn() { tab_row_info(hooks, id).0 }) })
     }
+    // Whether the New Folder row lies whole in what the list shows: the list then stays where it is. Its place is that
+    // of the row under it while the list has not taken it in yet.
+    let new_folder_in_sight = fn() -> Bool {
+      signals::untracked(fn() {
+        guard list_place.sight_live() is Some(s) else { return false }
+        let keys = sidebar_list_keys()
+        let at = keys.index_of("__newfolder__").unwrap_or(-1)
+        let down = match list_place.span_between(s.first, "__newfolder__") {
+          Some(d) => Some(d)
+          None if at >= 0 && at + 1 < keys.length() => list_place.span_between(s.first, stable_key(keys[at + 1]))
+          None => None
+        }
+        match down {
+          Some(d) => d - s.into >= 0.0 && d - s.into + SHELL_ROW_SLOT_H <= s.shows
+          None => false
+        }
+      })
+    }
+    sb.reacts(fn() { (creating_folder_now(), create_folder_parent_now()) }, fn(st : (Bool, String)) -> Unit {
+      if st.0 {
+        if pinned_folded.untracked() {
+          pinned_folded.set(false)
+        }
+        if !new_folder_in_sight() {
+          list_place.bring("__newfolder__", offset=0.0 - SP_8, glide=true)
+        }
+      }
+    }, at_start=false)
     let session_id = match hooks {
       Some(h) => h.row_session.unwrap_or(fn(key) { key })
       None => fn(key : String) { key }
@@ -7737,15 +7761,19 @@ fn build_sidebar_contents(
         }
       } else if shape == 8 {
         // Inline New Folder placeholder row rendered at the exact insertion slot (mirrors a renaming folder row).
-        let _ = row_host.padding(view::Live::By(fn() {
+        // (its depth kept as it closes: its parent is let go of with it)
+        let depth_c = signals::computed(fn(prev) -> Int {
+          if prev is Some(d) && !creating_folder_now() { return d }
           let pid = create_folder_parent_now()
-          let d = if pid == "" {
+          if pid == "" {
             0
           } else {
             let raw = shell_folder_depth(model.folder_by_id, pid) + 1
             if raw > SHELL_FOLDER_MAX_DEPTH { SHELL_FOLDER_MAX_DEPTH } else { raw }
           }
-          (d.to_double() * SHELL_FOLDER_INDENT, SP_0, SP_2 + scroll_extra(), SP_0)
+        })
+        let _ = row_host.padding(view::Live::By(fn() {
+          (depth_c.get().to_double() * SHELL_FOLDER_INDENT, SP_0, SP_2 + scroll_extra(), SP_0)
         }))
         let _ = row_host.box(fn(fh : view::View) -> Unit {
           let _ = fh
@@ -7766,7 +7794,20 @@ fn build_sidebar_contents(
               .min_width(view::Live::Is(Some(0.0)))
               .row(view::Live::Is(true))
               .lines_up(view::Live::Is(Some(view::Along::Middle)))
-              (fr.create)(slot)
+              slot.pick(fn() { if (fr.landing)() != "" { -1 } else { (fr.opened)() } }, at_once=true, contents=true, fn(at : view::View, opened : Int) -> Unit {
+                if opened < 0 {
+                  // (named: as the folder's own row draws it, which takes this one's place)
+                  let _ = <ui::Text
+                    in={at}
+                    size={TX_ROW}
+                    weight={600}
+                    color_by=>{shell_frame_ink(model.dark())}
+                    text_by=>{(fr.landing)()}
+                  />.allow_ellipsis(view::Live::Is(true))
+                } else {
+                  (fr.create)(at)
+                }
+              })
             })
           }
         })
@@ -7864,13 +7905,14 @@ fn build_sidebar_contents(
           make_sidebar_row,
         // (a tab opening or closing, told as a transition (SidebarStore::apply_snapshot): its row's way the list's,
         // as Zen's, drawn whole over the room it opens or closes)
-        uncut=fn(k) { let s = sidebar_row_shape(k); s == 0 || s == 6 },
-        comes_way=fn(k) { let s = sidebar_row_shape(k); if s == 0 || s == 6 { Some((TAB_OPEN_MS, tab_open_ease)) } else { None } },
+        // (so too the New Folder row, opened and called off)
+        uncut=fn(k) { let s = sidebar_row_shape(k); s == 0 || s == 6 || s == 8 },
+        comes_way=fn(k) { let s = sidebar_row_shape(k); if s == 0 || s == 6 || s == 8 { Some((TAB_OPEN_MS, tab_open_ease)) } else { None } },
         goes_way=fn(k) {
           let s = sidebar_row_shape(k)
           if rows.get().previous.contains(k) {
             Some((125.0, motion::cubic_bezier(0.25, 0.0, 0.25, 1.0)))
-          } else if s == 0 || s == 6 {
+          } else if s == 0 || s == 6 || s == 8 {
             Some((TAB_CLOSE_MS, tab_close_ease))
           } else { None }
         },
@@ -7883,6 +7925,9 @@ fn build_sidebar_contents(
         slop=ui::touch_slop(),
         bar=sb_bar,
         place=list_place,
+        // (a list at its top stays there as the New Folder row comes: with no folder yet it is the list's first, which
+        // else is there at once, over what the list holds in its place)
+        follows_top=fn() { rows.get().keys.contains("__newfolder__") },
         keep_alive=fn() {
           let keys : Array[String] = []
           for k in keep_sidebar_rows() { keys.push(stable_key(k)) }
