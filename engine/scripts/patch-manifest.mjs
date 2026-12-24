@@ -32,19 +32,69 @@ function gitEnv(cwd = os.tmpdir()) {
 
 // Runs git so that it ends: killed after `limitMs`, for a git that hangs would keep the one Chromium build lock with it,
 // and given its `input` as a file. (Through node's pipe, git was seen waiting for an end of input that never came.)
-export class GitTimeout extends Error {}
-export function runGit(args, { input, limitMs = 120_000, stdio = ["ignore", "pipe", "pipe"], ...opts } = {}) {
-  const timeout = Number(process.env.ZAN_GIT_TIMEOUT_MS) || limitMs;
+export class GitRunError extends Error {}
+export class GitTimeout extends GitRunError {}
+
+// What git started dies with it. The time limit only kills the process node started, and on Windows that is Git for
+// Windows' launcher: the real git.exe and its sh.exe lived on. Returns why it could not, or "".
+function killTree(pid, ownGroup, startedMs, killedMs) {
+  if (process.platform !== "win32") {
+    if (ownGroup) try { process.kill(-pid, "SIGKILL"); } catch { /* the group is already gone */ }
+    return "";
+  }
+  try {
+    const rows = execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds())" }'],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 }).split(/\r?\n/).map((l) => l.trim().split(" ").map(Number));
+    const doomed = windowsDescendants(rows, pid, startedMs, killedMs);
+    if (doomed.length) execFileSync("taskkill", ["/F", ...doomed.flatMap((id) => ["/PID", String(id)])], { stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 });
+    return "";
+  } catch (err) {
+    return String(err.stderr || err.message).trim().split("\n")[0];
+  }
+}
+
+// From [id, parent id, created ms] rows: what the process `pid`, alive from `startedMs` to `killedMs`, left behind.
+// A dead parent's id stays on its children and Windows reuses ids, so a child counts only if it was created while its
+// parent was there: the root's between the two times, anyone else's no earlier than the parent itself.
+export function windowsDescendants(rows, pid, startedMs, killedMs) {
+  const born = new Map(rows.map(([id, , at]) => [id, at]));
+  const doomed = new Set();
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const [id, parent, at] of rows) {
+      if (id === pid || doomed.has(id)) continue;
+      const mine = parent === pid ? at >= startedMs && at <= killedMs : doomed.has(parent) && at >= born.get(parent);
+      if (mine) { doomed.add(id); grew = true; }
+    }
+  }
+  return [...doomed];
+}
+
+// Off Windows git gets its own process group, so that the whole group can be killed. Not at a terminal: there Ctrl-C
+// must still reach git, and it only reaches the terminal's own group.
+export function gitOwnsGroup(stdinIsTTY = process.stdin.isTTY, platform = process.platform) {
+  return platform !== "win32" && !stdinIsTTY;
+}
+
+export function runGit(args, { input, limitMs = 120_000, ownGroup = gitOwnsGroup(), stdio = ["ignore", "pipe", "pipe"], ...opts } = {}) {
+  const set = process.env.ZAN_GIT_TIMEOUT_MS;
+  const timeout = set ? Number(set) : limitMs;
+  if (!Number.isInteger(timeout) || timeout <= 0) throw new GitRunError(`ZAN_GIT_TIMEOUT_MS must be a whole number of milliseconds above 0, not "${set}"`);
   const dir = input === undefined ? null : fs.mkdtempSync(path.join(os.tmpdir(), "zan-git-in-"));
   let fd;
+  const startedMs = Date.now();
   try {
     if (dir) {
       fs.writeFileSync(path.join(dir, "in"), input);
       fd = fs.openSync(path.join(dir, "in"), "r");
     }
-    return execFileSync("git", args, { timeout, killSignal: "SIGKILL", stdio: dir ? [fd, "pipe", "pipe"] : stdio, ...opts });
+    return execFileSync("git", args, { timeout, killSignal: "SIGKILL", detached: ownGroup, stdio: dir ? [fd, "pipe", "pipe"] : stdio, ...opts });
   } catch (err) {
-    if (err.code === "ETIMEDOUT") throw new GitTimeout(`git ${args.join(" ")} did not finish in ${timeout / 1000}s and was killed`);
+    if (err.code === "ETIMEDOUT") {
+      const left = err.pid ? killTree(err.pid, ownGroup, startedMs, Date.now()) : "";
+      throw new GitTimeout(`git ${args.join(" ")} did not finish in ${timeout / 1000}s and was killed${left ? `; what it started could not be killed (${left})` : ""}`);
+    }
     throw err;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
@@ -66,7 +116,7 @@ export function gitPatchTargets(text) {
     numstat = run(["--numstat", "-z", "-"]);
     summary = run(["--summary", "-"]);
   } catch (err) {
-    if (err instanceof GitTimeout) throw err;
+    if (err instanceof GitRunError) throw err;
     return { targets: [], forbidden: [...forbidden, `unparseable by git apply (${String(err.stderr || err.message).trim().split("\n")[0]})`] };
   }
   const targets = [];
@@ -625,7 +675,7 @@ export async function applyToTree(repoDir, tree, log = console.log) {
       try {
         runGit(["apply", "--whitespace=nowarn", ...(done ? ["--reverse"] : []), file], { cwd: work, env: gitEnv(work) });
       } catch (err) {
-        if (err instanceof GitTimeout) throw err;
+        if (err instanceof GitRunError) throw err;
         wrong.push(`${rel} does not ${done ? "reverse" : "apply"} on its targets: ${String(err.stderr || err.message).trim().split("\n")[0]}`);
         continue;
       }
