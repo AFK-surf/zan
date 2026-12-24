@@ -26,9 +26,9 @@ function check(change = () => {}) {
       assert.notEqual(after, before, `the test's edit of ${rel} changed nothing`);
       fs.writeFileSync(p, after);
     };
-    // (render: writes the copy's home page's downloads fragment; given the feed's address, as a deploy does)
+    // (render: writes the copy's home page's downloads fragment; given a release's file, as a deploy does)
     const render = (...latest) => spawnSync(process.execPath, [renderScript, path.join(dir, "site/public"), ...latest], { encoding: "utf8" });
-    change(edit, render);
+    change(edit, render, dir);
     const r = spawnSync(process.execPath, [checkScript, path.join(dir, "site/public")], { encoding: "utf8" });
     return { code: r.status, out: r.stdout + r.stderr };
   } finally {
@@ -106,24 +106,28 @@ test("changelog/index.html: an article that is not an entry is not counted as a 
   assert.equal(r.code, 0, r.out);
 });
 
-test("render-downloads.mjs leaves the repository's home page as it is; given the feed, it writes the live release into a copy", () => {
+test("render-downloads.mjs leaves the repository's home page as it is; given the release the gate read, it writes that into a copy", () => {
   const same = check((edit, render) => {
     const r = render();
     assert.equal(r.status, 0, r.stdout + r.stderr);
   });
   assert.equal(same.code, 0, same.out);
 
-  const manifest = {
-    version: "1.2.3",
-    platforms: {
-      "darwin-arm64": { installer: { url: "releases/1.2.3/Zan-1.2.3-darwin-arm64.dmg" } },
-      "win32-x64": { installer: { url: "releases/1.2.3/Zan-Setup-1.2.3-win32-x64.exe", label: 'x64 & <ARM>, "Setup"' } },
-    },
+  // (the release as the gate hands it on: should-deploy.mjs --release-out)
+  const release = (v) => ({
+    version: v,
+    macos: { url: `/r/releases/${v}/Zan-${v}-darwin-arm64.dmg` },
+    windows: { url: `/r/releases/${v}/Zan-Setup-${v}-win32-x64.exe`, label: 'x64 & <ARM>, "Setup"' },
+    checksums: `/r/releases/${v}/SHA256SUMS.txt`,
+  });
+  const handed = (dir, cfg) => {
+    const file = path.join(dir, "release.json");
+    fs.writeFileSync(file, JSON.stringify(cfg));
+    return ["--release", file];
   };
-  const feed = "data:application/json," + encodeURIComponent(JSON.stringify({ signed: Buffer.from(JSON.stringify(manifest)).toString("base64") }));
   // (a page that carries a real release is a deploy's, not the repository's: the check tells them apart)
-  const live = check((edit, render) => {
-    const r = render("--latest", feed);
+  const live = check((edit, render, dir) => {
+    const r = render(...handed(dir, release("1.2.3")));
     assert.equal(r.status, 0, r.stdout + r.stderr);
     edit("site/public/index.html", (s) => {
       assert.match(s, /<a class="dl" data-platform="macos" href="\/r\/releases\/1\.2\.3\/Zan-1\.2\.3-darwin-arm64\.dmg">\n.*\n\s*<span class="dl-sub" data-label>Apple Silicon, DMG<\/span>/);
@@ -132,21 +136,27 @@ test("render-downloads.mjs leaves the repository's home page as it is; given the
       return s + "\n";
     });
     // (the fallback is written beside it: what app.js takes, whole)
-    const fallback = JSON.parse(fs.readFileSync(path.join(path.dirname(r.stdout.match(/render-downloads: (\S+)/)[1]), "downloads.json"), "utf8"));
+    const fallback = JSON.parse(fs.readFileSync(path.join(dir, "site/public/downloads.json"), "utf8"));
     assert.deepEqual(downloads(fallback), fallback);
     assert.equal(fallback.version, "1.2.3");
   });
   assert.equal(live.code, 1, live.out);
   assert.match(live.out, NOT_MADE);
-});
 
-test("render-downloads.mjs writes nothing when the feed cannot be read", () => {
-  const r = check((edit, render) => {
-    const made = render("--latest", "http://127.0.0.1:1/r/latest.json");
-    assert.equal(made.status, 1);
-    assert.match(made.stderr, /render-downloads: cannot read the live release at /);
-  });
-  assert.equal(r.code, 0, r.out);
+  // What is no release the page takes writes nothing: the placeholder, links of another release, no file.
+  for (const [what, cfg, said] of [
+    ["the placeholder", release("0.0.0"), /render-downloads: .*0\.0\.0 is the placeholder/],
+    ["links of another release", { ...release("1.2.3"), checksums: "/r/releases/1.2.2/SHA256SUMS.txt" }, /render-downloads: .*is no release the page takes/],
+    ["no file", null, /render-downloads: /],
+  ]) {
+    const r = check((edit, render, dir) => {
+      const made = render(...(cfg ? handed(dir, cfg) : ["--release", path.join(dir, "nowhere.json")]));
+      assert.equal(made.status, 1, what);
+      assert.match(made.stderr, said, what);
+      assert.equal(fs.existsSync(path.join(dir, "site/public/downloads.json")), false, what);
+    });
+    assert.equal(r.code, 0, `${what}: ${r.out}`);
+  }
 });
 
 test("render-downloads.mjs refuses a page without the marker lines", () => {

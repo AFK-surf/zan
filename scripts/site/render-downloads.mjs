@@ -5,8 +5,9 @@
 // fragment and as downloads.json, the fallback app.js reads when /r/latest.json cannot be had: so what the page shows
 // before any script runs and what the script falls back to are one thing, and neither is kept by hand.
 //
-//   node scripts/site/render-downloads.mjs [sitePublicDir]                  writes the placeholder fragment into index.html
-//   node scripts/site/render-downloads.mjs [sitePublicDir] --latest <url>   the deploy: the live release, and downloads.json
+//   node scripts/site/render-downloads.mjs [sitePublicDir]                    writes the placeholder fragment into index.html
+//   node scripts/site/render-downloads.mjs [sitePublicDir] --release <file>   the deploy: the release the gate read
+//                                                                             (should-deploy.mjs --release-out), and downloads.json
 //
 // check.mjs makes the placeholder fragment again and compares it byte for byte with what the repository's page holds,
 // and lets no address of a release's file stand anywhere else on the page.
@@ -14,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { fromLatestEnvelope } from "../../site/public/release.js";
+import { downloads } from "../../site/public/release.js";
 
 export const BEGIN = "    <!-- downloads: made by scripts/site/render-downloads.mjs, not edited by hand -->\n";
 export const END = "    <!-- /downloads -->\n";
@@ -26,18 +27,13 @@ export const PLACEHOLDER = {
   checksums: "/r/releases/0.0.0/SHA256SUMS.txt",
 };
 
-// The release the feed at `url` names, as the page takes it (site/public/release.js: one version, its two installers
-// and its checksums, or nothing). Throws when the feed cannot be read or names no such release.
-export async function liveRelease(url) {
-  try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const release = fromLatestEnvelope(await response.json());
-    if (!release) throw new Error("it names no release with both installers");
-    return release;
-  } catch (err) {
-    throw new Error(`cannot read the live release at ${url}: ${err.cause?.message || err.message}`);
-  }
+// A release as the page takes it (site/public/release.js: one version, its two installers and its checksums), or an
+// error: the placeholder's version is reserved, so that a deploy can never put the placeholder online as a release.
+export function takenRelease(cfg) {
+  const release = downloads(cfg ?? undefined);
+  if (!release) throw new Error("it is no release the page takes (one version, its two installers, its checksums)");
+  if (release.version === PLACEHOLDER.version) throw new Error(`${PLACEHOLDER.version} is the placeholder, not a release`);
+  return release;
 }
 
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -73,8 +69,8 @@ export function cut(html) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
-  const at = args.indexOf("--latest");
-  const [url] = at < 0 ? [] : args.splice(at, 2).slice(1);
+  const at = args.indexOf("--release");
+  const [file] = at < 0 ? [] : args.splice(at, 2).slice(1);
   const siteDir = path.resolve(args[0] || "site/public");
   const page = path.join(siteDir, "index.html");
   const parts = cut(fs.readFileSync(page, "utf8"));
@@ -85,10 +81,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   let cfg = PLACEHOLDER;
   if (at >= 0) {
     try {
-      if (!url) throw new Error("--latest requires a URL");
-      cfg = await liveRelease(url);
+      if (!file) throw new Error("--release requires a file");
+      cfg = takenRelease(JSON.parse(fs.readFileSync(file, "utf8")));
     } catch (err) {
-      console.error(`render-downloads: ${err.message}`);
+      console.error(`render-downloads: ${file}: ${err.message}`);
       process.exit(1);
     }
     // (a feed that says no words for a button leaves the page's own)
