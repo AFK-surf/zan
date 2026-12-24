@@ -30,6 +30,28 @@ function gitEnv(cwd = os.tmpdir()) {
   return { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(path.resolve(cwd)) };
 }
 
+// Runs git so that it ends: killed after `limitMs`, for a git that hangs would keep the one Chromium build lock with it,
+// and given its `input` as a file. (Through node's pipe, git was seen waiting for an end of input that never came.)
+export class GitTimeout extends Error {}
+export function runGit(args, { input, limitMs = 120_000, stdio = ["ignore", "pipe", "pipe"], ...opts } = {}) {
+  const timeout = Number(process.env.ZAN_GIT_TIMEOUT_MS) || limitMs;
+  const dir = input === undefined ? null : fs.mkdtempSync(path.join(os.tmpdir(), "zan-git-in-"));
+  let fd;
+  try {
+    if (dir) {
+      fs.writeFileSync(path.join(dir, "in"), input);
+      fd = fs.openSync(path.join(dir, "in"), "r");
+    }
+    return execFileSync("git", args, { timeout, killSignal: "SIGKILL", stdio: dir ? [fd, "pipe", "pipe"] : stdio, ...opts });
+  } catch (err) {
+    if (err.code === "ETIMEDOUT") throw new GitTimeout(`git ${args.join(" ")} did not finish in ${timeout / 1000}s and was killed`);
+    throw err;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // The files a unified diff touches, as git itself parses them, and what a declared patch may not do.
 export function gitPatchTargets(text) {
   const forbidden = [];
@@ -37,13 +59,14 @@ export function gitPatchTargets(text) {
   const preamble = first < 0 ? text : text.slice(0, first);
   if (preamble.split("\n").length > MAX_PREAMBLE_LINES) forbidden.push(`a ${preamble.split("\n").length}-line preamble`);
   const headers = (text.match(/^diff --git /gm) ?? []).length;
-  const run = (args) => execFileSync("git", ["apply", ...args], { input: text, cwd: os.tmpdir(), env: gitEnv(), encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+  const run = (args) => runGit(["apply", ...args], { input: text, cwd: os.tmpdir(), env: gitEnv(), encoding: "utf8" });
   let numstat;
   let summary;
   try {
     numstat = run(["--numstat", "-z", "-"]);
     summary = run(["--summary", "-"]);
   } catch (err) {
+    if (err instanceof GitTimeout) throw err;
     return { targets: [], forbidden: [...forbidden, `unparseable by git apply (${String(err.stderr || err.message).trim().split("\n")[0]})`] };
   }
   const targets = [];
@@ -240,7 +263,7 @@ export async function checkManifest(repoDir) {
 }
 
 function git(repoDir, args, opts = {}) {
-  return execFileSync("git", ["-C", repoDir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28, ...opts });
+  return runGit(["-C", repoDir, ...args], { encoding: "utf8", maxBuffer: 1 << 28, ...opts });
 }
 
 export function manifestAt(repoDir, ref) {
@@ -600,8 +623,9 @@ export async function applyToTree(repoDir, tree, log = console.log) {
         fs.copyFileSync(path.join(tree, b.target), path.join(work, b.target));
       }
       try {
-        execFileSync("git", ["apply", "--whitespace=nowarn", ...(done ? ["--reverse"] : []), file], { cwd: work, stdio: "pipe", env: gitEnv(work) });
+        runGit(["apply", "--whitespace=nowarn", ...(done ? ["--reverse"] : []), file], { cwd: work, env: gitEnv(work) });
       } catch (err) {
+        if (err instanceof GitTimeout) throw err;
         wrong.push(`${rel} does not ${done ? "reverse" : "apply"} on its targets: ${String(err.stderr || err.message).trim().split("\n")[0]}`);
         continue;
       }
@@ -728,7 +752,8 @@ export async function renderDelta(repoDir, baseRef, headRef, upstreamDir) {
       if (!ref) return repoDir;
       const dir = path.join(tmp, name);
       fs.mkdirSync(dir);
-      execFileSync("sh", ["-c", 'git -C "$1" archive "$2" | tar -x -C "$3"', "sh", repoDir, ref, dir]);
+      git(repoDir, ["archive", "-o", `${dir}.tar`, ref]);
+      execFileSync("tar", ["-xf", `${name}.tar`, "-C", name], { cwd: tmp, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000, killSignal: "SIGKILL" });
       return dir;
     };
     const sides = [];
