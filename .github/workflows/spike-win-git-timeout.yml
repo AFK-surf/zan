@@ -1,0 +1,35 @@
+# SPIKE (never merged): PR #1298's two test files and its git time limit on a Windows runner.
+name: spike win git timeout probe
+on:
+  push:
+    branches: ['spike/win-git-timeout-probe']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versions
+        shell: pwsh
+        run: |
+          node --version
+          git --version
+          where.exe git
+          git log -1 --format='%H %s'
+      - name: patch-manifest.test.mjs
+        shell: cmd
+        timeout-minutes: 5
+        continue-on-error: true
+        run: node --test engine/scripts/patch-manifest.test.mjs < NUL
+      - name: roll-chromium.test.mjs
+        shell: cmd
+        timeout-minutes: 5
+        continue-on-error: true
+        run: node --test engine/scripts/roll-chromium.test.mjs < NUL
+      - name: What the time limit leaves running
+        shell: cmd
+        timeout-minutes: 6
+        continue-on-error: true
+        run: node .github/spike/git-kill-probe.mjs < NUL
