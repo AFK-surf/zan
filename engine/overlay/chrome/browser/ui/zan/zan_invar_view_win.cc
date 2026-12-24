@@ -1582,6 +1582,7 @@ void SetWindowGlassRegionPlatform(views::Widget* /*widget*/,
                                   int /*height*/,
                                   int /*radius*/,
                                   bool /*dark*/,
-                                  double /*alpha*/) {}
+                                  double /*alpha*/,
+                                  int /*layers*/) {}
 
 }  // namespace zan

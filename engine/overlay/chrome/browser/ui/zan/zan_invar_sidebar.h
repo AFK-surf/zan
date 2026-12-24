@@ -152,6 +152,8 @@ bool SetWindowPointerGatePlatform(views::Widget* widget,
 // its corners rounded by `radius`: glass for a scene drawn translucent there.
 // An empty rect takes it away. `dark`: the dark glass or the light one;
 // `alpha` (0..1): how much of it is there yet (a window drawing itself in).
+// `layers`: 2 lays a second sheet of the system's glass over the first, for text
+// one leaves readable (never more; before macOS 26 always one).
 void SetWindowGlassRegionPlatform(views::Widget* widget,
                                   int x,
                                   int y,
@@ -159,7 +161,8 @@ void SetWindowGlassRegionPlatform(views::Widget* widget,
                                   int height,
                                   int radius,
                                   bool dark,
-                                  double alpha);
+                                  double alpha,
+                                  int layers = 1);
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        void* native_view,
                                        int flyout_top_radius_dip = 0,

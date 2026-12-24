@@ -188,7 +188,7 @@ test "settings surface on macOS: opening animation stays inside card bounds, odd
       t.run_for(300.0)
       t.draw()
       let settled_calls = sgs_glass_calls(calls)
-      let expected_rect = "{\"seq\":1,\"x\":272,\"y\":138,\"w\":736,\"h\":624,\"r\":20,\"dark\":\{dark},\"a\":100}"
+      let expected_rect = "{\"seq\":1,\"x\":272,\"y\":138,\"w\":736,\"h\":624,\"r\":20,\"dark\":\{dark},\"a\":100,\"layers\":2}"
       debug_assert(settled_calls.length() >= 1 && settled_calls[settled_calls.length() - 1] == expected_rect, "macOS dark=\{dark}: settled payload " + settled_calls.join(", "))
       debug_assert(sgs_veil_ground(t) == solid, "macOS dark=\{dark}: solid before reply")
       debug_assert(lg::count_liquid_glass(t) == 0, "macOS dark=\{dark}: zero painted lg glass in clear overlay")
@@ -213,7 +213,7 @@ test "settings surface on macOS: opening animation stays inside card bounds, odd
       t.draw()
       let reopened = sgs_glass_calls(calls)
       debug_assert(
-        reopened.length() >= 1 && reopened[reopened.length() - 1] == "{\"seq\":2,\"x\":272,\"y\":138,\"w\":736,\"h\":624,\"r\":20,\"dark\":\{dark},\"a\":100}",
+        reopened.length() >= 1 && reopened[reopened.length() - 1] == "{\"seq\":2,\"x\":272,\"y\":138,\"w\":736,\"h\":624,\"r\":20,\"dark\":\{dark},\"a\":100,\"layers\":2}",
         "macOS dark=\{dark}: reopen seq=2 payload: " + reopened.join(", "),
       )
       debug_assert(sgs_veil_ground(t) == solid, "macOS dark=\{dark}: reopen seq=2 must stay Solid before host reply")

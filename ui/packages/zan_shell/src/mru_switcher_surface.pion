@@ -10,6 +10,10 @@ import "signals"
 import "ui"
 import "view"
 
+/// Settings' glass, twice over: one sheet leaves bold headlines readable near the dialog's edges, a second one over it
+/// melts them and keeps the page's colors. (A host that does not know `layers` lays one.)
+let ZAN_SETTINGS_GLASS_LAYERS : Int = 2
+
 /// `seq`: the overlay's opening it is for, as the host said it; the host turns down one for any other opening.
 fn zan_glass_region_json(
   seq : Int,
@@ -17,9 +21,10 @@ fn zan_glass_region_json(
   dark : Bool,
   radius~ : Double = shell_ui::MRU_SWITCHER_RADIUS,
   alpha~ : Int = 100,
+  layers~ : Int = 1,
 ) -> String {
   let n = fn(v : Double) -> String { v.round().to_int().to_string() }
-  "{\"seq\":\{seq},\"x\":" + n(at.0) + ",\"y\":" + n(at.1) + ",\"w\":" + n(at.2) + ",\"h\":" + n(at.3) + ",\"r\":" + n(radius) + ",\"dark\":\{dark},\"a\":\{alpha}}"
+  "{\"seq\":\{seq},\"x\":" + n(at.0) + ",\"y\":" + n(at.1) + ",\"w\":" + n(at.2) + ",\"h\":" + n(at.3) + ",\"r\":" + n(radius) + ",\"dark\":\{dark},\"a\":\{alpha}" + (if layers > 1 { ",\"layers\":\{layers}" } else { "" }) + "}"
 }
 
 /// The tray's material, and what to do with the tray as it is made. `in_canvas`: the page is drawn in the same canvas
@@ -127,7 +132,7 @@ fn zan_settings_surface(
           }
           let (x, y, w, h, r, a) = at()
           if a <= 0 || !(w > 0.0 && h > 0.0) { return }
-          let region = zan_glass_region_json(seq, (x, y, w, h), is_dark, radius=r, alpha=a)
+          let region = zan_glass_region_json(seq, (x, y, w, h), is_dark, radius=r, alpha=a, layers=ZAN_SETTINGS_GLASS_LAYERS)
           if region != last_sent.v {
             last_sent.v = region
             laid_for.v = seq
