@@ -5,6 +5,7 @@ import {
   CF_R2_OBJECT_NOT_FOUND_CODE,
   DEFAULT_MAX_CROSS_ENGINE_BASES,
   buildR2ObjectRequest,
+  drillFullSize,
   ensureR2BucketIdempotent,
   fetchR2JsonObject,
   fetchWithNetworkRetry,
@@ -12,6 +13,7 @@ import {
   parseMaxCrossEngineBases,
   probeR2Object,
   selectDeltaBaseVersions,
+  updaterTakesDelta,
 } from "./r2-state.mjs";
 
 const CF_OPTS = {
@@ -260,4 +262,30 @@ test("selectDeltaBaseVersions caps cross-engine bases at limit while leaving sam
   const cap0 = selectDeltaBaseVersions(mixed, "eng-new", 0);
   assert.deepEqual(cap0.selected.map((b) => b.version), ["0.5.23", "0.5.21"]);
   assert.deepEqual(cap0.skipped.map((b) => b.version), ["0.5.24", "0.5.22"]);
+});
+
+test("a delta is published by the archive's 4/5 rule and counts for the drill by the drill install's", () => {
+  // Zan 0.5.24 sizes: zip 237,484,603 B, Setup.exe 175,975,592 B, tar.gz 187,999,249 B.
+  const zip = 237484603;
+  const setup = drillFullSize("win32-x64", { archiveSize: zip, installerSize: 175975592 });
+  assert.equal(setup, 175975592);
+  assert.equal(drillFullSize("win32-x64", { archiveSize: zip, installerSize: 0 }), zip);
+  assert.equal(drillFullSize("darwin-arm64", { archiveSize: 187999249, installerSize: 191000674 }), 187999249);
+  // Between 4/5 of Setup.exe (140,780,473 B) and 4/5 of the zip (189,987,682 B): per-user installs take it,
+  // machine installs do not.
+  assert.equal(updaterTakesDelta(150000000, zip), true);
+  assert.equal(updaterTakesDelta(150000000, setup), false);
+  assert.equal(updaterTakesDelta(140780472, setup), true);
+  assert.equal(updaterTakesDelta(140780473, setup), false);
+  assert.equal(updaterTakesDelta(189987681, zip), true);
+  assert.equal(updaterTakesDelta(189987682, zip), false);
+  // 0.5.24's own Windows delta, 208,496,641 B: no updater takes it.
+  assert.equal(updaterTakesDelta(208496641, zip), false);
+  // eligible_delta (update_workflow.pion): cutoff = full / 5 * 4 + full % 5 * 4 / 5 in integers, delta < cutoff.
+  for (const full of [0, 1, 4, 5, 6, 7, 9, 10, 175975592]) {
+    const cutoff = Math.floor(full / 5) * 4 + Math.floor(((full % 5) * 4) / 5);
+    for (const delta of [0, cutoff - 1, cutoff, cutoff + 1]) {
+      assert.equal(updaterTakesDelta(delta, full), delta > 0 && delta < cutoff, `delta ${delta} of ${full}`);
+    }
+  }
 });

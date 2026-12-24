@@ -177,7 +177,7 @@ done
 
 # 11. Verify release.yml retains all security invariants and uses fail-closed helpers
 python3 - "${RELEASE_YML}" <<'PY'
-import json, os, re, subprocess, sys, textwrap
+import json, os, re, subprocess, sys, tempfile, textwrap
 text = open(sys.argv[1], encoding="utf-8").read()
 required_snippets = [
     "Import AFK Developer ID signing keychain",
@@ -203,7 +203,8 @@ required_snippets = [
     '- name: Trigger N-1 -> N dual-platform real upgrade drills',
     'mac-real-upgrade-drill.yml',
     'win-adr010-upgrade-drill.yml',
-    '-f allow_full_fallback=false',
+    '-f allow_full_fallback="${MAC_ALLOW_FULL}"',
+    '-f allow_full_fallback="${WIN_ALLOW_FULL}"',
 ]
 for snippet in required_snippets:
     if snippet not in text:
@@ -224,10 +225,59 @@ for drill_req in (
     "timeout-minutes: 2",
     "timeout 45 gh workflow run mac-real-upgrade-drill.yml",
     "timeout 45 gh workflow run win-adr010-upgrade-drill.yml",
-    "allow_full_fallback=false",
+    'MAC_ALLOW_FULL=false',
+    'WIN_ALLOW_FULL=false',
 ):
     if drill_req not in drill_step_block:
         sys.exit(f"release.yml upgrade drill step missing {drill_req!r}")
+if "allow_full_fallback=false" in drill_step_block or "allow_full_fallback=true" in drill_step_block:
+    sys.exit("release.yml upgrade drill step must derive allow_full_fallback from the publish summary")
+# Run the whole step against publish summaries with gh stubbed: what each drill is dispatched with, and the step's exit.
+drill_script = textwrap.dedent(drill_step_block.split("        run: |\n", 1)[1])
+ok = {"darwin-arm64": {"0.5.23": "published", "0.5.22": "too-large"}, "win32-x64": {"0.5.23": "published"}}
+def outcomes(mac="published", win="published"):
+    return {"deltaOutcomes": {"darwin-arm64": {**ok["darwin-arm64"], "0.5.23": mac}, "win32-x64": {"0.5.23": win}}}
+for summary, want_mac, want_win, want_rc in (
+    (outcomes(), "false", "false", 0),
+    # Left out on purpose for the install the drill runs: that platform's drill alone accepts the full package.
+    (outcomes(win="too-large"), "false", "true", 0),
+    (outcomes(win="published-not-for-drill"), "false", "true", 0),
+    (outcomes(win="layout-change"), "false", "true", 0),
+    (outcomes(mac="too-large"), "true", "false", 0),
+    (outcomes(mac="too-large", win="too-large"), "true", "true", 0),
+    # Could not be built, or an outcome this step does not know: the delta is still demanded and the step fails.
+    (outcomes(win="failed"), "false", "false", 1),
+    (outcomes(mac="failed", win="too-large"), "false", "true", 1),
+    (outcomes(win="skipped"), "false", "false", 1),
+    # A summary that does not say.
+    ({"deltaBases": ["0.5.23"]}, "false", "false", 1),
+    ({"deltaOutcomes": None}, "false", "false", 1),
+    ({"deltaOutcomes": {"darwin-arm64": {"0.5.23": "too-large"}}}, "true", "false", 1),
+    ({"deltaOutcomes": {"darwin-arm64": {"0.5.22": "too-large"}, "win32-x64": {"0.5.23": None}}}, "false", "false", 1),
+):
+    with tempfile.TemporaryDirectory() as stub:
+        calls = os.path.join(stub, "calls")
+        for name, body in (("gh", f'printf \'%s\\n\' "$*" >> "{calls}"'), ("timeout", 'shift; exec "$@"')):
+            with open(os.path.join(stub, name), "w") as f:
+                f.write(f"#!/bin/sh\n{body}\n")
+            os.chmod(os.path.join(stub, name), 0o755)
+        summary_path = os.path.join(stub, "summary.json")
+        with open(summary_path, "w") as f:
+            json.dump({"previousVersion": "0.5.23", **summary}, f)
+        chk = subprocess.run(
+            ["bash", "-c", drill_script],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PATH": stub + os.pathsep + os.environ["PATH"], "VER": "0.5.24", "SUMMARY_FILE": summary_path},
+        )
+        got = open(calls).read().splitlines() if os.path.exists(calls) else []
+    common = "--ref main -f base_version=0.5.23 -f target_version=0.5.24 -f feed_base_url=https://zan.bz/r -f allow_full_fallback="
+    want = [
+        f"workflow run mac-real-upgrade-drill.yml {common}{want_mac}",
+        f"workflow run win-adr010-upgrade-drill.yml {common}{want_win}",
+    ]
+    if got != want or chk.returncode != want_rc:
+        sys.exit(f"release.yml drill dispatch for {summary!r}: got {got!r} rc={chk.returncode} {chk.stderr.strip()}, want {want!r} rc={want_rc}")
 semver_m = re.search(r"(?m)^\s*SEMVER_RE='([^']+)'$", drill_step_block)
 if not semver_m:
     sys.exit("release.yml upgrade drill step missing SEMVER_RE")

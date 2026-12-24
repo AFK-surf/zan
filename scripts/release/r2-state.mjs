@@ -191,6 +191,24 @@ export function shouldGenerateDeltaForBase(baseM, platKey) {
 }
 
 /**
+ * Whether an updater takes a .zdelta over a full download of fullSize: under 4/5 of it, by the same integer rule
+ * as eligible_delta in updater/pion/src/update_workflow.pion. A delta is published when some updater takes it,
+ * and every updater but the Windows machine one weighs it against the archive (select_release_plan there).
+ */
+export function updaterTakesDelta(deltaSize, fullSize) {
+  const cutoff = Math.floor(fullSize / 5) * 4 + Math.floor(((fullSize % 5) * 4) / 5);
+  return deltaSize > 0 && deltaSize < cutoff;
+}
+
+/**
+ * The full download the install the upgrade drill runs weighs a .zdelta against: on Windows a machine install,
+ * which uses Setup.exe (machine_delta_for in updater/pion/src/machine_client.pion); on macOS the archive.
+ */
+export function drillFullSize(platKey, { archiveSize, installerSize }) {
+  return platKey === "win32-x64" && installerSize > 0 ? installerSize : archiveSize;
+}
+
+/**
  * Concurrent-safe R2 bucket creation: checks info -> creates -> on conflict re-checks info.
  */
 export function ensureR2BucketIdempotent(bucket, { dryRun = false, bucketExists, createBucket }) {

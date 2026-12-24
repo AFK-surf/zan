@@ -1217,14 +1217,38 @@ jobs:
             echo "INFO: skipping N-1 -> N upgrade drill dispatch (previousVersion='${PREV_VER}', version='${VER}')."
             exit 0
           fi
+          # A drill accepts the full package only where the publish summary says the PREV_VER delta was left out on
+          # purpose for the install the drill runs (deltaOutcomes in publish-r2-release.mjs). Where it could not be
+          # built, or the summary does not say, the drill still demands the delta.
+          drill_delta() {
+            jq -r --arg plat "$1" --arg prev "${PREV_VER}" \
+              '.deltaOutcomes[$plat][$prev]? | if type == "string" then . else "unknown" end' "${SUMMARY_FILE}" \
+              2>/dev/null || echo unknown
+          }
           FAILED=0
+          MAC_ALLOW_FULL=false
+          WIN_ALLOW_FULL=false
+          for plat in darwin-arm64 win32-x64; do
+            outcome="$(drill_delta "${plat}")"
+            case "${outcome}" in
+              published) ;;
+              published-not-for-drill | too-large | layout-change)
+                echo "::warning::no ${plat} zdelta ${PREV_VER} -> ${VER} for the drill's install (${outcome}); its drill accepts the full package"
+                if [[ "${plat}" == darwin-arm64 ]]; then MAC_ALLOW_FULL=true; else WIN_ALLOW_FULL=true; fi
+                ;;
+              *)
+                echo "::error::${plat} zdelta ${PREV_VER} -> ${VER}: ${outcome}; its drill still demands the delta"
+                FAILED=1
+                ;;
+            esac
+          done
           echo "Dispatching macOS real upgrade drill: ${PREV_VER} -> ${VER} ..."
           if ! timeout 45 gh workflow run mac-real-upgrade-drill.yml \
             --ref main \
             -f base_version="${PREV_VER}" \
             -f target_version="${VER}" \
             -f feed_base_url="https://zan.bz/r" \
-            -f allow_full_fallback=false; then
+            -f allow_full_fallback="${MAC_ALLOW_FULL}"; then
             echo "::warning::failed to dispatch mac-real-upgrade-drill.yml (${PREV_VER} -> ${VER})"
             FAILED=1
           fi
@@ -1234,7 +1258,7 @@ jobs:
             -f base_version="${PREV_VER}" \
             -f target_version="${VER}" \
             -f feed_base_url="https://zan.bz/r" \
-            -f allow_full_fallback=false; then
+            -f allow_full_fallback="${WIN_ALLOW_FULL}"; then
             echo "::warning::failed to dispatch win-adr010-upgrade-drill.yml (${PREV_VER} -> ${VER})"
             FAILED=1
           fi

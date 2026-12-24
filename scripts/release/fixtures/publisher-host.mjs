@@ -39,6 +39,10 @@ for (const name of files) fs.writeFileSync(path.join(assets, name), "fixture");
 if (["preflight", "wrong-channel", "ok"].includes(SCENARIO) || readbackFault) {
   fs.truncateSync(path.join(assets, zip), zipSize);
 }
+// A Windows delta under 4/5 of the zip (per-user installs take it) yet over 4/5 of the 7-byte Setup.exe (machine
+// installs do not).
+const winDeltaOverSetup = SCENARIO === "win-delta-over-setup";
+if (winDeltaOverSetup) fs.truncateSync(path.join(assets, zip), 1000);
 
 if (readbackFault || ["wrong-channel", "ok", "preflight", "large-delta"].includes(SCENARIO)) {
   // Inject the old route only for the wrong-channel case.
@@ -209,7 +213,13 @@ cp.execFileSync = (cmd, args, options) => {
       if (SCENARIO === "large-delta" && arg("--platform") === "darwin-arm64" && arg("--from-version") === "0.3.8") {
         fs.truncateSync(arg("--out"), payloadSize);
       }
-      return JSON.stringify({ DeltaSize: 1, DeltaSHA256: digest(fs.readFileSync(arg("--out"))) });
+      if (SCENARIO === "win-delta-fail" && arg("--platform") === "win32-x64" && arg("--from-version") === "0.3.8") {
+        throw new Error("fixture: delta tool crashed");
+      }
+      const isWin = arg("--platform") === "win32-x64";
+      // win-delta-too-large: the zip is 7 bytes, 4/5 of it 5.
+      const DeltaSize = isWin && winDeltaOverSetup ? 6 : isWin && SCENARIO === "win-delta-too-large" ? 5 : 1;
+      return JSON.stringify({ DeltaSize, DeltaSHA256: digest(fs.readFileSync(arg("--out"))) });
     }
     default: throw new Error(`unexpected release tool operation: ${args[0]}`);
   }

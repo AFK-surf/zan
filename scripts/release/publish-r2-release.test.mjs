@@ -315,6 +315,48 @@ test("ADR-011: legacy base without winInstallLayout skips win32-x64 delta while 
   }
 });
 
+const allBases = (outcome) => ({ "0.3.8": outcome, "0.3.7": outcome, "0.3.6": outcome });
+
+function publishWithSummary(t, scenario) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-summary-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const result = publish(t, scenario, ["--summary-file", path.join(dir, "summary.json")]);
+  publishedLatestLast(result);
+  return { result, summary: JSON.parse(fs.readFileSync(path.join(dir, "summary.json"), "utf8")) };
+}
+
+function winDeltaBases(result) {
+  return ["manifest.json", "latest.json"].map((filename) =>
+    JSON.parse(fs.readFileSync(path.join(result.tmp, filename), "utf8")).platforms["win32-x64"].deltas.map((d) => d.fromVersion));
+}
+
+test("a win32-x64 delta only per-user installs take (under 4/5 of the zip, not of Setup.exe) is published, and not for the drill", (t) => {
+  const { result, summary } = publishWithSummary(t, "win-delta-over-setup");
+  assertPublishedDeltas(result, ["0.3.8", "0.3.7", "0.3.6"]);
+  assert.deepEqual(summary.deltaOutcomes, { "darwin-arm64": allBases("published"), "win32-x64": allBases("published-not-for-drill") });
+});
+
+test("a delta over 4/5 of the archive is left out as too-large", (t) => {
+  const { result, summary } = publishWithSummary(t, "win-delta-too-large");
+  assert.deepEqual(winDeltaBases(result), [[], []]);
+  assert.deepEqual(summary.deltaOutcomes, { "darwin-arm64": allBases("published"), "win32-x64": allBases("too-large") });
+});
+
+test("a delta that could not be built is recorded as failed, apart from one left out on purpose", (t) => {
+  const { result, summary } = publishWithSummary(t, "win-delta-fail");
+  assert.match(result.stderr, /::warning::Delta generation failed for win32-x64 from 0\.3\.8: .*fixture: delta tool crashed/);
+  assert.deepEqual(winDeltaBases(result), [["0.3.7", "0.3.6"], ["0.3.7", "0.3.6"]]);
+  assert.deepEqual(summary.deltaOutcomes, {
+    "darwin-arm64": allBases("published"),
+    "win32-x64": { "0.3.8": "failed", "0.3.7": "published", "0.3.6": "published" },
+  });
+});
+
+test("a base on another Windows install layout is recorded as layout-change", (t) => {
+  const { summary } = publishWithSummary(t, "legacy-win-layout");
+  assert.deepEqual(summary.deltaOutcomes, { "darwin-arm64": allBases("published"), "win32-x64": allBases("layout-change") });
+});
+
 test("wrangler is pinned to an exact version and never receives ZAN_UPDATE_SIGNING_KEY", (t) => {
   const pubSrc = fs.readFileSync(entry, "utf8");
   assert.doesNotMatch(pubSrc, /wrangler@4(?![0-9.])/, "publish-r2-release.mjs must not use unpinned wrangler@4");
@@ -341,6 +383,7 @@ test("--summary-file atomically records published version, verified previousVers
     version,
     previousVersion: "0.3.8",
     deltaBases: ["0.3.8", "0.3.7", "0.3.6"],
+    deltaOutcomes: { "darwin-arm64": allBases("published"), "win32-x64": allBases("published") },
   });
 
   const noPrevPath = path.join(outDir, "no-prev.json");
@@ -350,6 +393,7 @@ test("--summary-file atomically records published version, verified previousVers
     version,
     previousVersion: "",
     deltaBases: [],
+    deltaOutcomes: { "darwin-arm64": {}, "win32-x64": {} },
   });
 
   const samePrevPath = path.join(outDir, "same-prev.json");
@@ -359,6 +403,7 @@ test("--summary-file atomically records published version, verified previousVers
     version,
     previousVersion: "",
     deltaBases: [],
+    deltaOutcomes: { "darwin-arm64": {}, "win32-x64": {} },
   });
 
   const drySummaryPath = path.join(outDir, "dry.json");
