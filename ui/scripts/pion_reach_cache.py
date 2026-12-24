@@ -18,6 +18,7 @@ from cpp_host_harness import run_capture_bytes
 
 INVENTORY_ENV = "ZAN_RUNTIME_INVENTORY_OUT"
 SEED_INVENTORY_ENV = "ZAN_REACH_SEED_INVENTORY"
+MARK_RAN_ENV = "ZAN_REACH_MARK_RAN"
 INVENTORY_TEST = "runtime native host entry inventory"
 INVENTORY_SIDECAR_FORMAT = "reach-inventory-v1"
 
@@ -318,6 +319,12 @@ def run(pionc: str, package: str, directory: Path) -> int:
 
         print(f"{package}: passed {total}/{count}, skipped {count-total}, fallback={reason}{inv_tag}")
         fresh.replace(baseline)
+        # The merge queue uploads its snapshot only when a test ran. No other run leaves this mark: main caches the directory.
+        ran = directory / (package + ".ran")
+        if total and os.environ.get(MARK_RAN_ENV, "") == "1":
+            ran.write_text(f"{total}\n", encoding="utf-8")
+        else:
+            ran.unlink(missing_ok=True)
     return 0
 
 

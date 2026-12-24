@@ -768,8 +768,20 @@ for slot, native in (("win", m_win), ("macos", m_mac)):
             or "uses: actions/cache/save@v4" not in save
             or "key: ${{ steps.reach.outputs.cache-primary-key }}" not in save
             or "steps.reach-save.outcome == 'success'" not in body
-            or '"zan-' + slot + '-reach-v1-${' + tc + '}-"' not in body):
+            or '"zan-' + slot + '-reach-v1-${' + tc + '}-"' not in body
+            # Linux saves the merge queue's snapshot too: one literal path, archived for every OS.
+            or any(f"          path: .cache/zan-reach-{slot}\n          enableCrossOsArchive: true\n" not in s for s in (restore, save))
+            or not re.search(r"(?m)^          ZAN_REACH_DIR: \$\{\{ github\.workspace \}\}[/\\]\.cache[/\\]zan-reach-" + slot + "$", body)):
         sys.exit(f"{slot}: reach snapshots must stay within one toolchain and lock set, overlap checkout safely, and save on main runs")
+    # The merge queue hands main the snapshot of a run that ran tests, and writes no cache.
+    upload, = [step for step in steps if "name: zan-reach-" in step]
+    if (f"        if: github.event_name == 'merge_group' && hashFiles('.cache/zan-reach-{slot}/*.ran') != ''\n" not in upload
+            or "uses: actions/upload-artifact@v4\n" not in upload
+            or f"          name: zan-reach-{slot}-${{{{ env.{tc} }}}}\n          path: .cache/zan-reach-{slot}/\n" not in upload
+            or "          include-hidden-files: true\n" not in upload or "          retention-days: 1\n" not in upload
+            or "          ZAN_REACH_MARK_RAN: ${{ github.event_name == 'merge_group' && '1' || '0' }}\n" not in body
+            or not body.index("ZAN_REACH_DIR:") < body.index(upload)):
+        sys.exit(f"{slot}: only a merge group that ran tests may upload its reach snapshot, for one day")
 
 if "      leak_long: ${{ steps.filter.outputs.leak_long }}\n" not in text:
     sys.exit("ci.yml changes job must output leak_long from the classifier step")
@@ -806,7 +818,25 @@ held_step = "        run: bash .github/scripts/test-classify-ci-changes.sh\n"
 classify_step = "        run: bash .github/scripts/classify-ci-changes.sh\n"
 if not m_changes or not 0 <= m_changes.group("body").find(held_step) < m_changes.group("body").find(classify_step):
     sys.exit("ci.yml changes job must run test-classify-ci-changes.sh as a step of its own before it classifies")
-if re.search(r"(?m)^ +if:(?!\s*always\(\)\s*$)", m_changes.group("body")) or "continue-on-error" in m_changes.group("body"):
+# Except the two cache saves of the merge queue's reach snapshots, after the classifier: a missing one is no failure.
+changes_steps = m_changes.group("body").split("\n      - ")
+mq_saves = [s for s in changes_steps if "uses: actions/cache" in s]
+for slot, save in zip(("macos", "win"), mq_saves):
+    # The whole step but its name and comment lines, so nothing after a comment escapes.
+    if "\n".join(line for line in save.split("\n")[1:] if line.strip() and not line.lstrip().startswith("#")) != (
+            f"        if: github.ref == 'refs/heads/main' && steps.mq-reach.outputs.{slot}_key != ''\n"
+            "        uses: actions/cache/save@v4\n"
+            "        with:\n"
+            f"          path: .cache/zan-reach-{slot}\n"
+            f"          key: ${{{{ steps.mq-reach.outputs.{slot}_key }}}}\n"
+            "          enableCrossOsArchive: true"):
+        sys.exit(f"ci.yml changes must save the merge queue's {slot} reach snapshot on main only, restorable on its OS")
+if len(mq_saves) != 2 or not (m_changes.group("body").find(classify_step)
+                              < m_changes.group("body").find("run: python3 -I -B .github/scripts/mq-reach-snapshots.py\n")
+                              < m_changes.group("body").find(mq_saves[0])):
+    sys.exit("ci.yml changes must fetch and then save the merge queue's reach snapshots after it classifies")
+held = "\n      - ".join(s for s in changes_steps if s not in mq_saves)
+if re.search(r"(?m)^ +if:(?!\s*always\(\)\s*$)", held) or "continue-on-error" in held:
     sys.exit("ci.yml changes job and its steps must run unconditionally and stop on a failure")
 if "    if: needs.changes.outputs.updater == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater')\n" not in m_upd.group("body"):
     sys.exit("ci.yml updater must keep if: needs.changes.outputs.updater == 'true' (with workflow_dispatch only_job gate)")
@@ -1575,7 +1605,9 @@ if "      actions: read\n" not in changes or "GH_TOKEN:" not in changes:
     sys.exit("changes needs Actions read access to verify a main push")
 import runpy
 reuse = runpy.run_path(f"{root}/.github/scripts/main-ci-reuse.py")
-writers = {re.search(r"(?m)^    name: (.+)$", body)[1] for j, body in jobs.items() if j != "seed-browser-pip-win" and "actions/cache/save@" in body}
+writers = {re.search(r"(?m)^    name: (.+)$", body)[1] for j, body in jobs.items()
+           # changes saves what the merge queue's UI jobs wrote (held above); it refreshes no group itself.
+           if j not in ("changes", "seed-browser-pip-win") and "actions/cache/save@" in body}
 if reuse["GROUP_PATHS"].keys() != reuse["GROUP_WRITERS"].keys():
     sys.exit("each cache group needs both writers and scheduled refresh inputs")
 if writers != set().union(*reuse["GROUP_WRITERS"].values()) or not text.startswith("name: " + reuse["WORKFLOW"] + "\n"):
