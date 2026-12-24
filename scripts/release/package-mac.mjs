@@ -40,6 +40,7 @@ import {
 import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
 import { notarizer, notaryBudgetSec, staple } from "./notary-mac.mjs";
 import { buildPionTool } from "./win-pion-build.mjs";
+import { assertMacSymbolsMatchApp } from "./mac-symbols.mjs";
 import { assertReleaseVersionMetadata, buildZanVersionMetadata, validateCrashUploadUrl,
   validateReleaseCrashUploadUrl, validateGoogleApiKey } from "./version-metadata.mjs";
 
@@ -987,6 +988,14 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
     codesignTarget(appPath, { entitlements: launcherEntitlementsPath });
   }
   run("codesign", ["--verify", "--deep", "--strict", appPath]);
+  // Signing rewrites the binaries but not their LC_UUID. Checked on what ships: each of Zan's own binaries has
+  // its dSYM from this very build in the symbol directory release.yml uploads (the 0.5.3 pin ships a library
+  // built back then, without one).
+  if (dsymDir && !legacyPin) {
+    const { matched, exempt } = assertMacSymbolsMatchApp({ appPath, dsymDir });
+    for (const m of matched) console.log(`Symbols: ${m.file} ${m.uuid} <- ${m.dsym}`);
+    console.log(`Symbols: ${exempt.length} binaries are not covered by packaging symbols (Chromium host, Pion programs)`);
+  }
   if (isDeveloperId && fs.existsSync(chromiumBin)) {
     const binEnt = execFileSync("sh", ["-c", 'codesign -d --entitlements - --xml "$1" 2>/dev/null', "--", chromiumBin], {
       encoding: "utf8",

@@ -50,10 +50,14 @@ export function uploadSymbols({ cli, platform, dir, run = spawnSync, log = conso
   }
 
   const up = cliJson(cli, ["debug-files", "upload", ...typeArgs, "--wait", "--json", dir], run);
-  const states = new Map((Array.isArray(up.json?.files) ? up.json.files : []).map((f) => [f?.debugId, f?.state]));
-  const notOk = [...new Set(wanted)].filter((id) => states.get(id) !== "ok");
+  // Every state reported for a debug id counts: one file of it assembled and another rejected is not "ok".
+  const states = new Map();
+  for (const f of Array.isArray(up.json?.files) ? up.json.files : []) {
+    states.set(f?.debugId, [...(states.get(f?.debugId) || []), String(f?.state)]);
+  }
+  const notOk = [...new Set(wanted)].filter((id) => !states.has(id) || states.get(id).some((s) => s !== "ok"));
   if (up.status !== 0 || up.json?.uploaded !== true || notOk.length > 0) {
-    const detail = notOk.map((id) => `${id}: ${states.get(id) ?? "not reported"}`).join(", ");
+    const detail = notOk.map((id) => `${id}: ${states.has(id) ? [...new Set(states.get(id))].join("/") : "not reported"}`).join(", ");
     throw new Error(
       `Sentry did not take the ${platform} debug symbols (${up.failure || `exit ${up.status}`}${detail ? `; ${detail}` : ""})`,
     );
