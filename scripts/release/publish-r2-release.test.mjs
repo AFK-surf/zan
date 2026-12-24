@@ -13,7 +13,7 @@ const largeDelta = `releases/${version}/deltas/darwin-arm64-from-0.3.8.zdelta`;
 const entry = fileURLToPath(new URL("./publish-r2-release.mjs", import.meta.url));
 const preload = new URL("./fixtures/publisher-host.mjs", import.meta.url).href;
 
-function publish(t, scenario, extraArgs = []) {
+function publish(t, scenario, extraArgs = [], extraEnv = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-publisher-test-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const journal = path.join(tmp, "events");
@@ -43,6 +43,7 @@ function publish(t, scenario, extraArgs = []) {
       ZAN_UPDATE_SIGNING_KEY: "fixture-signing-key",
       SENTRY_AUTH_TOKEN: "fixture-sentry-token",
       GH_TOKEN: "fixture-gh-token",
+      ...extraEnv,
     },
     encoding: "utf8", timeout: 15000,
   });
@@ -126,22 +127,72 @@ test("mismatched S3 readback bytes stop publication", (t) => {
   failedBeforeLatest(publish(t, "bad-readback"), /does not match the local file after S3 upload/);
 });
 
-test("an oversized zip uses S3 and only the newest cross-engine base gets deltas", (t) => {
+test("an oversized zip uses S3 and up to 3 cross-engine bases get deltas by default", (t) => {
   const result = publish(t, "ok");
   assert.equal(result.events.filter((event) => event === mapped).length, 2);
   publishedLatestLast(result);
   const upload = result.events.indexOf(`s3 ${zip}`);
   assert.ok(upload >= 0 && result.events.slice(upload + 1).includes(`get ${zip}`));
   assert.deepEqual(result.events.filter((event) => event.startsWith("delta ")).sort(), [
-    "delta darwin-arm64 0.3.8", "delta win32-x64 0.3.8",
+    "delta darwin-arm64 0.3.6",
+    "delta darwin-arm64 0.3.7",
+    "delta darwin-arm64 0.3.8",
+    "delta win32-x64 0.3.6",
+    "delta win32-x64 0.3.7",
+    "delta win32-x64 0.3.8",
   ]);
-  assertPublishedDeltas(result, ["0.3.8"]);
+  assertPublishedDeltas(result, ["0.3.8", "0.3.7", "0.3.6"]);
 });
 
-test("a same-engine ancestor still gets a delta alongside the newest cross-engine base", (t) => {
-  const result = publish(t, "mixed-bases");
-  publishedLatestLast(result);
-  assertPublishedDeltas(result, ["0.3.8", "0.3.7"]);
+test("default maxCrossEngineBases=3 skips the 4th cross-engine base and respects CLI/env overrides", (t) => {
+  const def = publish(t, "four-cross-engine", ["--max-delta-bases", "4"]);
+  publishedLatestLast(def);
+  assertPublishedDeltas(def, ["0.3.8", "0.3.7", "0.3.6"]);
+  assert.match(def.stdout, /Skipping \.zdelta from 0\.3\.5: older base across an engine change/);
+
+  const cap1 = publish(t, "four-cross-engine", ["--max-delta-bases", "4", "--max-cross-engine-bases", "1"]);
+  publishedLatestLast(cap1);
+  assertPublishedDeltas(cap1, ["0.3.8"]);
+
+  const cap0 = publish(t, "four-cross-engine", ["--max-delta-bases", "4", "--max-cross-engine-bases", "0"]);
+  publishedLatestLast(cap0);
+  assertPublishedDeltas(cap0, []);
+
+  const envCap2 = publish(t, "four-cross-engine", ["--max-delta-bases", "4"], { ZAN_MAX_CROSS_ENGINE_BASES: "2" });
+  publishedLatestLast(envCap2);
+  assertPublishedDeltas(envCap2, ["0.3.8", "0.3.7"]);
+
+  const cliBeatsEnv = publish(
+    t,
+    "four-cross-engine",
+    ["--max-delta-bases", "4", "--max-cross-engine-bases=1"],
+    { ZAN_MAX_CROSS_ENGINE_BASES: "2" },
+  );
+  publishedLatestLast(cliBeatsEnv);
+  assertPublishedDeltas(cliBeatsEnv, ["0.3.8"]);
+
+  for (const badArgs of [
+    ["--max-cross-engine-bases", "-1"],
+    ["--max-cross-engine-bases", "1.5"],
+    ["--max-cross-engine-bases", "abc"],
+    ["--max-cross-engine-bases="],
+    ["--max-cross-engine-bases"],
+  ]) {
+    const invalid = publish(t, "ok", badArgs);
+    failedBeforeLatest(invalid, /Invalid maxCrossEngineBases/);
+  }
+  const invalidEnv = publish(t, "ok", [], { ZAN_MAX_CROSS_ENGINE_BASES: "-2" });
+  failedBeforeLatest(invalidEnv, /Invalid maxCrossEngineBases/);
+});
+
+test("same-engine ancestors are not counted against maxCrossEngineBases", (t) => {
+  const cap1 = publish(t, "mixed-bases", ["--max-cross-engine-bases", "1"]);
+  publishedLatestLast(cap1);
+  assertPublishedDeltas(cap1, ["0.3.8", "0.3.7"]);
+
+  const cap0 = publish(t, "mixed-bases", ["--max-cross-engine-bases", "0"]);
+  publishedLatestLast(cap0);
+  assertPublishedDeltas(cap0, ["0.3.7"]);
 });
 
 test("a large delta alone resolves S3 credentials and verifies the upload", (t) => {
@@ -207,8 +258,8 @@ test("reuse verified manifest bytes and skip identical assets", (t) => {
 });
 
 test("out-of-order workers preserve manifest bytes and resolve Wrangler once", (t) => {
-  const reference = publish(t, "mixed-bases");
-  const result = publish(t, "reordered");
+  const reference = publish(t, "mixed-bases", ["--max-cross-engine-bases", "1"]);
+  const result = publish(t, "reordered", ["--max-cross-engine-bases", "1"]);
   publishedLatestLast(reference);
   publishedLatestLast(result);
   assertPublishedDeltas(result, ["0.3.8", "0.3.7"]);
@@ -251,11 +302,15 @@ test("dry runs avoid writes and development overwrite bypasses immutable probes"
 test("ADR-011: legacy base without winInstallLayout skips win32-x64 delta while keeping darwin-arm64 delta and stamping winInstallLayout", (t) => {
   const result = publish(t, "legacy-win-layout");
   publishedLatestLast(result);
-  assert.deepEqual(result.events.filter((event) => event.startsWith("delta ")), ["delta darwin-arm64 0.3.8"]);
+  assert.deepEqual(result.events.filter((event) => event.startsWith("delta ")), [
+    "delta darwin-arm64 0.3.8",
+    "delta darwin-arm64 0.3.7",
+    "delta darwin-arm64 0.3.6",
+  ]);
   for (const filename of ["manifest.json", "latest.json"]) {
     const manifest = JSON.parse(fs.readFileSync(path.join(result.tmp, filename), "utf8"));
     assert.equal(manifest.winInstallLayout, "machine-application-v1", `${filename} winInstallLayout`);
-    assert.equal(manifest.platforms["darwin-arm64"].deltas.length, 1, `${filename} darwin-arm64 delta`);
+    assert.equal(manifest.platforms["darwin-arm64"].deltas.length, 3, `${filename} darwin-arm64 deltas`);
     assert.deepEqual(manifest.platforms["win32-x64"].deltas, [], `${filename} win32-x64 deltas skipped`);
   }
 });
@@ -285,7 +340,7 @@ test("--summary-file atomically records published version, verified previousVers
   assert.deepEqual(JSON.parse(fs.readFileSync(withPrevPath, "utf8")), {
     version,
     previousVersion: "0.3.8",
-    deltaBases: ["0.3.8"],
+    deltaBases: ["0.3.8", "0.3.7", "0.3.6"],
   });
 
   const noPrevPath = path.join(outDir, "no-prev.json");

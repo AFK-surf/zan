@@ -3,12 +3,15 @@ import crypto from "node:crypto";
 import test from "node:test";
 import {
   CF_R2_OBJECT_NOT_FOUND_CODE,
+  DEFAULT_MAX_CROSS_ENGINE_BASES,
   buildR2ObjectRequest,
   ensureR2BucketIdempotent,
   fetchR2JsonObject,
   fetchWithNetworkRetry,
   isExplicitObjectNotFound,
+  parseMaxCrossEngineBases,
   probeR2Object,
+  selectDeltaBaseVersions,
 } from "./r2-state.mjs";
 
 const CF_OPTS = {
@@ -219,4 +222,42 @@ test("fetchWithNetworkRetry waits the given delays between attempts", async () =
   );
   assert.equal(res.status, 200);
   assert.deepEqual(slept, [10, 30]);
+});
+
+test("parseMaxCrossEngineBases defaults to 3, accepts non-negative integers, and rejects invalid values", () => {
+  assert.equal(DEFAULT_MAX_CROSS_ENGINE_BASES, 3);
+  assert.equal(parseMaxCrossEngineBases(undefined), 3);
+  assert.equal(parseMaxCrossEngineBases(null), 3);
+  assert.equal(parseMaxCrossEngineBases("0"), 0);
+  assert.equal(parseMaxCrossEngineBases(0), 0);
+  assert.equal(parseMaxCrossEngineBases(" 2 "), 2);
+  for (const bad of ["", "  ", "-1", "1.5", "abc", "NaN", "Infinity", "1e2"]) {
+    assert.throws(() => parseMaxCrossEngineBases(bad), /Invalid maxCrossEngineBases/);
+  }
+});
+
+test("selectDeltaBaseVersions caps cross-engine bases at limit while leaving same-engine bases uncapped", () => {
+  const bases = [
+    { version: "0.5.23", engineVersion: "eng-old-3" },
+    { version: "0.5.22", engineVersion: "eng-old-2" },
+    { version: "0.5.21", engineVersion: "eng-old-1" },
+    { version: "0.5.20", engineVersion: "eng-old-0" },
+  ];
+  const def = selectDeltaBaseVersions(bases, "eng-new");
+  assert.deepEqual(def.selected.map((b) => b.version), ["0.5.23", "0.5.22", "0.5.21"]);
+  assert.deepEqual(def.skipped.map((b) => b.version), ["0.5.20"]);
+
+  const mixed = [
+    { version: "0.5.24", engineVersion: "eng-old-2" },
+    { version: "0.5.23", engineVersion: "eng-new" },
+    { version: "0.5.22", engineVersion: "eng-old-1" },
+    { version: "0.5.21", engineVersion: "eng-new" },
+  ];
+  const cap1 = selectDeltaBaseVersions(mixed, "eng-new", 1);
+  assert.deepEqual(cap1.selected.map((b) => b.version), ["0.5.24", "0.5.23", "0.5.21"]);
+  assert.deepEqual(cap1.skipped.map((b) => b.version), ["0.5.22"]);
+
+  const cap0 = selectDeltaBaseVersions(mixed, "eng-new", 0);
+  assert.deepEqual(cap0.selected.map((b) => b.version), ["0.5.23", "0.5.21"]);
+  assert.deepEqual(cap0.skipped.map((b) => b.version), ["0.5.24", "0.5.22"]);
 });

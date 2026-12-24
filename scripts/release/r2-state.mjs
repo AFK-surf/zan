@@ -155,6 +155,29 @@ export async function probeR2Object(relKey, opts = {}, fetchImpl = fetch) {
 }
 
 export const WIN_INSTALL_LAYOUT = "machine-application-v1";
+export const DEFAULT_MAX_CROSS_ENGINE_BASES = 3;
+
+export function parseMaxCrossEngineBases(rawValue) {
+  if (rawValue === undefined || rawValue === null) return DEFAULT_MAX_CROSS_ENGINE_BASES;
+  const text = String(rawValue).trim();
+  const parsed = /^\d+$/.test(text) ? Number(text) : NaN;
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Error(`Invalid maxCrossEngineBases "${rawValue}": expected a non-negative integer`);
+  }
+  return parsed;
+}
+
+export function selectDeltaBaseVersions(baseVersions, targetEngineVersion, maxCrossEngineBases = DEFAULT_MAX_CROSS_ENGINE_BASES) {
+  const limit = parseMaxCrossEngineBases(maxCrossEngineBases);
+  const selected = [];
+  const skipped = [];
+  let crossEngineBases = 0;
+  for (const baseM of baseVersions) {
+    if (baseM.engineVersion !== targetEngineVersion && ++crossEngineBases > limit) skipped.push(baseM);
+    else selected.push(baseM);
+  }
+  return { selected, skipped };
+}
 
 /**
  * ADR-011: Block cross-layout win32-x64 .zdelta generation from pre-ADR-011 bases

@@ -19,6 +19,7 @@
  *     [--key-id zan-rel-2026-01] \
  *     [--priv-key-file /path/to/key] \
  *     [--max-delta-bases 3] \
+ *     [--max-cross-engine-bases 3] \
  *     [--summary-file /path/to/summary.json] \
  *     [--dry-run]
  */
@@ -32,7 +33,9 @@ import {
   WIN_INSTALL_LAYOUT,
   ensureR2BucketIdempotent,
   fetchR2JsonObject,
+  parseMaxCrossEngineBases,
   probeR2Object,
+  selectDeltaBaseVersions,
   shouldGenerateDeltaForBase,
 } from "./r2-state.mjs";
 import { buildAwsS3CpInvocation, buildAwsS3RmInvocation, resolveS3Credentials, shouldUploadViaS3 } from "./r2-s3.mjs";
@@ -84,6 +87,13 @@ function readFlag(name, fallback = "") {
   return pref ? pref.slice(name.length + 1) : fallback;
 }
 
+function readOptionalFlag(name) {
+  const idx = args.indexOf(name);
+  if (idx >= 0) return idx + 1 < args.length ? args[idx + 1] : "";
+  const pref = args.find((a) => a.startsWith(`${name}=`));
+  return pref ? pref.slice(name.length + 1) : undefined;
+}
+
 const version = readFlag("--version", "").replace(/^v/, "");
 const assetsDir = path.resolve(rootDir, readFlag("--assets-dir", "release-assets"));
 const engineManifestFlag = readFlag("--engine-manifest", "");
@@ -97,6 +107,16 @@ const explicitMinBinaryVersion = readFlag("--min-binary-version", "").replace(/^
 const keyId = readFlag("--key-id", process.env.ZAN_UPDATE_KEY_ID || "zan-rel-2026-01");
 const privKeyFile = readFlag("--priv-key-file", "");
 const maxDeltaBases = Number(readFlag("--max-delta-bases", "3")) || 3;
+const maxCrossEngineBasesFlag = readOptionalFlag("--max-cross-engine-bases");
+let maxCrossEngineBases;
+try {
+  maxCrossEngineBases = parseMaxCrossEngineBases(
+    maxCrossEngineBasesFlag !== undefined ? maxCrossEngineBasesFlag : (process.env.ZAN_MAX_CROSS_ENGINE_BASES || undefined),
+  );
+} catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
 const summaryFileFlag = readFlag("--summary-file", "");
 const summaryFile = summaryFileFlag ? path.resolve(rootDir, summaryFileFlag) : "";
 const dryRun = args.includes("--dry-run");
@@ -488,17 +508,19 @@ try {
   const macTarInfo = sha256AndSize(macTar);
   const winZipInfo = sha256AndSize(winZip);
 
-  // A delta across a Chromium engine change costs ~7 min per platform and base (0.3.x -> 0.4.0: three
-  // bases took 22 of the job's 25 minutes). Only the newest such base gets one; older installs take
-  // the full archive. Same-engine deltas build in seconds and keep all their bases.
+  // Measured on v0.5.23: the entire release publish step (delta build + signing + R2 upload) now
+  // completes in 96s (no longer ~7 min per cross-engine base). Default to retaining the latest 3
+  // cross-engine bases so back-to-back releases (e.g. v0.5.24 serving both from-0.5.23 and
+  // from-0.5.22) still deliver incremental updates; same-engine bases remain uncapped.
   const jobs = [];
-  let crossEngineBases = 0;
-  for (const baseM of baseVersions) {
+  const { selected: deltaBaseVersions, skipped: skippedCrossEngineBases } = selectDeltaBaseVersions(
+    baseVersions, engineManifest.engineVersion, maxCrossEngineBases,
+  );
+  for (const baseM of skippedCrossEngineBases) {
+    console.log(`Skipping .zdelta from ${baseM.version}: older base across an engine change (${baseM.engineVersion} -> ${engineManifest.engineVersion}, max ${maxCrossEngineBases})`);
+  }
+  for (const baseM of deltaBaseVersions) {
     const baseVer = baseM.version;
-    if (baseM.engineVersion !== engineManifest.engineVersion && ++crossEngineBases > 1) {
-      console.log(`Skipping .zdelta from ${baseVer}: older base across an engine change (${baseM.engineVersion} -> ${engineManifest.engineVersion})`);
-      continue;
-    }
     for (const [platKey, isMac, curDir, curArchiveInfo, targetList] of [
       ["darwin-arm64", true, curMacDir, macTarInfo, macDeltas],
       ["win32-x64", false, curWinDir, winZipInfo, winDeltas],

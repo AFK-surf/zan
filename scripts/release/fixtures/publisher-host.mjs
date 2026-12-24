@@ -61,7 +61,9 @@ if (SCENARIO === "exhaust-get" || SCENARIO === "exhaust-probe") {
 const platform = {
   archive: { url: "releases/base", sha256: digest("fixture") },
   treeSha256: "tree",
-  deltas: [{ fromVersion: "0.3.7" }, { fromVersion: "0.3.6" }],
+  deltas: SCENARIO === "four-cross-engine"
+    ? [{ fromVersion: "0.3.7" }, { fromVersion: "0.3.6" }, { fromVersion: "0.3.5" }]
+    : [{ fromVersion: "0.3.7" }, { fromVersion: "0.3.6" }],
 };
 globalThis.fetch = async (url, init) => {
   assert.equal(init.method, "GET");
@@ -71,7 +73,7 @@ globalThis.fetch = async (url, init) => {
   record(`get ${key}`);
   const base = key === "latest.json"
     ? (SCENARIO === "no-prev" ? null : SCENARIO === "same-prev" ? version : "0.3.8")
-    : /^releases\/(0\.3\.[678])\/manifest\.json$/.exec(key)?.[1];
+    : /^releases\/(0\.3\.[5678])\/manifest\.json$/.exec(key)?.[1];
   if (SCENARIO === "renew-get-fail-slow-build" && key === "latest.json") {
     return new Response("fixture: latest GET failed", { status: 503 });
   }
@@ -204,7 +206,9 @@ cp.execFileSync = (cmd, args, options) => {
       record(`delta ${arg("--platform")} ${arg("--from-version")}`);
       fs.writeFileSync(arg("--out"), "x");
       // One delta stands for an object above Wrangler's limit that no preflight covered.
-      if (SCENARIO === "large-delta" && arg("--platform") === "darwin-arm64") fs.truncateSync(arg("--out"), payloadSize);
+      if (SCENARIO === "large-delta" && arg("--platform") === "darwin-arm64" && arg("--from-version") === "0.3.8") {
+        fs.truncateSync(arg("--out"), payloadSize);
+      }
       return JSON.stringify({ DeltaSize: 1, DeltaSHA256: digest(fs.readFileSync(arg("--out"))) });
     }
     default: throw new Error(`unexpected release tool operation: ${args[0]}`);
