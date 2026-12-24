@@ -487,3 +487,194 @@ test "the Space header's ... button supports keyboard focus, Escape focus restor
     }
   })
 }
+
+test "space title menu: a secondary press on the Space's title opens that Space's menu where it was pressed, never Settings; only the title's own ... lights the title for it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(31013, fn(m : String, p : String) {
+      if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) }
+    }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(sh_snapshot("", 1, 2)))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme)
+    t.run_for(300.0)
+    guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
+    let head = sh_head(t)
+    let (hx, hy, _, hh) = head
+    debug_assert(!sim_head_lit(t, head), "the title at rest")
+    // 1. The title itself: its Space's menu, the card at the pointer; nothing asked of the host (no Settings).
+    let (px, py) = (hx + 60.0, hy + hh / 2.0)
+    t.right_click(px, py)
+    t.run_for(250.0)
+    debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == "sp-w", "the title opens its Space's menu (got '\{store.context_menu_kind.get()}' for '\{store.context_menu_target_id.get()}')")
+    for row in ["Edit Theme Color…", "New Folder", "Manage Spaces…", "Delete Space"] {
+      debug_assert(t.query(view::Role::Button, label=row) is Some(_), "the title's menu: row " + row)
+    }
+    let (cx, cy, cw, ch) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+    debug_assert(cx == px.min(240.0 - cw - 8.0) && cy == py.min(600.0 - ch - 8.0), "at the pointer: \{cx},\{cy} for \{px},\{py}")
+    debug_assert(calls.length() == 0, "nothing asked of the host, Settings least of all: " + calls.join(","))
+    // (the pointer gone from the title: a menu opened at the pointer, not from the title's ..., leaves the title at rest)
+    t.move_to(120.0, 480.0)
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "space" && !sim_head_lit(t, head), "the title not lit for a menu opened at the pointer")
+    // Escape closes it and gives the keys back to the title, with no ring: the pointer opened it.
+    t.key(ui::key_escape)
+    t.run_for(250.0)
+    debug_assert(store.context_menu_kind.get() == "" && t.get(view::Role::Button, label="Hide Pinned Tabs of Work").focused && !tree.focused_now().1, "Escape returns to the title without a ring")
+    // 2. The list's empty end: the same menu, the title far from it left at rest.
+    let (lx, ly, _, lh) = t.get(view::Role::Group, label="Tabs").rect
+    t.right_click(lx + 40.0, ly + lh - 40.0)
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == "sp-w", "the empty end opens the Space's menu")
+    debug_assert(!sim_head_lit(t, head) && t.query(view::Role::Button, label="Space Options for Work") is None, "the title not lit, its ... not shown, for a menu opened on the empty end")
+    store.close_context_menu(at_once=true)
+    t.run_for(250.0)
+    // 3. The title's own ...: lit while its menu is up, the pointer gone; at rest again as it closes.
+    t.move_to(px, py)
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Space Options for Work")
+    t.run_for(300.0)
+    t.move_to(120.0, 480.0)
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "space" && sim_head_lit(t, head), "the title lit while the menu of its own ... is up, the pointer away")
+    // (the same menu asked for on the empty end while it is up: it moves there, and the title is let go)
+    t.right_click(lx + 40.0, ly + lh - 40.0)
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "space" && !sim_head_lit(t, head), "the title let go as its menu is opened anew on the empty end")
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "" && !sim_head_lit(t, head), "the menu closed: the title at rest")
+    // 4. The menu of ... opened and closed, then the menu asked for another way: nothing of ... is kept, the title
+    //    is at rest once the pointer is gone from it.
+    let (ix, iy, iw, ih) = t.get(view::Role::Button, label="Space Work").rect
+    for way in [("the title", px, py), ("the empty end", lx + 40.0, ly + lh - 40.0), ("the Space's icon", ix + iw / 2.0, iy + ih / 2.0)] {
+      t.move_to(px, py)
+      t.run_for(300.0)
+      t.click(view::Role::Button, label="Space Options for Work")
+      t.run_for(300.0)
+      debug_assert(store.context_menu_kind.get() == "space", "the menu of ... open before " + way.0)
+      t.key(ui::key_escape)
+      t.run_for(300.0)
+      t.right_click(way.1, way.2)
+      t.run_for(300.0)
+      t.move_to(120.0, 480.0)
+      t.run_for(300.0)
+      debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == "sp-w", "the menu asked for on " + way.0 + " after the menu of ...")
+      debug_assert(!sim_head_lit(t, head), "no stale ...: the title at rest for a menu opened on " + way.0 + " after the menu of ... closed")
+      store.close_context_menu(at_once=true)
+      t.run_for(300.0)
+    }
+    t.dispose()
+  })
+}
+
+test "space title menu: a secondary press on the Space's title under a host that shows popups: the menu in the host's popup at the pointer, Escape there back on the title" {
+  with_zan_test_globals(fn() {
+    let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+    let calls : Array[(String, String)] = []
+    let ps = SidebarStore::new(31014, fn(m, p) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push((m, p)) } }, fn(_, _, _, _) { () })
+    ps.apply_snapshot(sim_snapshot(popup=true))
+    let tp = sim_tree(ps)
+    guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
+    let head = sh_head(tp)
+    let (hx, hy, _, hh) = head
+    // (the keys elsewhere before: what Escape gives back is the title, not where they were)
+    tp.act(view::Role::Button, view::Action::Focus, label="Library")
+    tp.run_for(100.0)
+    calls.clear()
+    let (px, py) = (hx + 60.0, hy + hh / 2.0)
+    tp.right_click(px, py)
+    tp.run_for(250.0)
+    debug_assert(ps.context_menu_kind.get() == "space" && ps.context_menu_target_id.get() == "s0", "the title opens its Space's menu (got '\{ps.context_menu_kind.get()}')")
+    // The host is asked for the popup's room, and for nothing else (no Settings).
+    let asked : Array[String] = []
+    for c in calls { asked.push(c.0) }
+    debug_assert(asked == ["popupGeometry"], "the title's menu asks for the host's popup: " + asked.join(","))
+    let req = sim_popup_shown(tp, ps, 21)
+    // (what the host is asked to open: the Space's menu, hung at the pointer and not from the title's rect)
+    debug_assert(calls.length() == 2 && calls[1].0 == "popupOpen", "and opens it: " + calls.length().to_string())
+    let raw = calls[1].1
+    let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w-sim\",\"generation\":21,\"workAreaLocalDip\":" + area + "}"
+    guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid space popup packet") }
+    debug_assert(menu.kind == "space" && menu.target == "s0" && !menu.keyboard, "the Space's menu, asked by the pointer: \{menu.kind} for \{menu.target}")
+    debug_assert(menu.anchor.x == px.to_int() && menu.anchor.y == py.to_int() && menu.anchor.w == 0 && menu.anchor.h == 0, "hung where the title was pressed: (\{menu.anchor.x}, \{menu.anchor.y}) \{menu.anchor.w}x\{menu.anchor.h} for \{px},\{py}")
+    // (the popup is the host's, nothing of it over the sidebar: the pointer off the title, the title at rest)
+    tp.move_to(120.0, 480.0)
+    tp.run_for(300.0)
+    debug_assert(ps.popup.presented.get() && !sim_head_lit(tp, head), "the title not lit under the host's popup")
+    // The host says Escape closed it: the keys back on the title, with no ring (the pointer opened it).
+    ps.apply_snapshot(sim_popup_closed(req, 21, "escape", true))
+    tp.run_for(250.0)
+    debug_assert(ps.context_menu_kind.get() == "", "the host's popup closed by Escape closes the menu")
+    debug_assert(tp.get(view::Role::Button, label="Hide Pinned Tabs of Work").focused && !tree.focused_now().1, "the keys back on the title, unseen (seen: \{tree.focused_now().1})")
+    tp.dispose()
+  })
+}
+
+test "space title menu: the keys on the Space's title open its menu on its first row, hung from the title; the keys again close it, and Escape gives them back to the title, seen" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let t = sim_tree(store)
+    guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
+    let (hx, hy, hw, hh) = sh_head(t)
+    for menu_key in [false, true] {
+      let tag = "menu key \{menu_key}"
+      t.act(view::Role::Button, view::Action::Focus, label="Hide Pinned Tabs of Work")
+      t.run_for(100.0)
+      if menu_key { t.key(ui::key_code_context_menu) } else { t.key(ui::key_code_f10, mods=ui::mod_shift_key) }
+      t.run_for(250.0)
+      debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == "s0", "the keys open the title's menu (" + tag + ", got '\{store.context_menu_kind.get()}')")
+      debug_assert(t.focused() is Some(f) && f.label == "Rename…" && tree.focused_now().1, "its first row has the keys, seen (" + tag + ")")
+      // (hung from the title's middle, where the keys asked: no pointer to hang it at)
+      debug_assert(store.context_menu_anchor_x.get() == hx + hw / 2.0 && store.context_menu_anchor_y.get() == hy + hh / 2.0, "hung from the title's middle (" + tag + "): \{store.context_menu_anchor_x.get()},\{store.context_menu_anchor_y.get()}")
+      debug_assert(calls.length() == 0, "nothing asked of the host (" + tag + "): " + calls.join(","))
+      t.key(ui::key_escape)
+      t.run_for(250.0)
+      debug_assert(store.context_menu_kind.get() == "" && t.get(view::Role::Button, label="Hide Pinned Tabs of Work").focused && tree.focused_now().1, "Escape returns to the title, the keys seen on it (" + tag + ")")
+    }
+    t.dispose()
+    // The menu in the host's popup: asked by the keys, hung from the title's own rect; the keys asking again close
+    // it; as the host says Escape closed it, the keys are back on the title, seen.
+    let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+    let pcalls : Array[(String, String)] = []
+    let ps = SidebarStore::new(31015, fn(m, p) { if m != "setFrameColor" && m != "setAddressAnchor" { pcalls.push((m, p)) } }, fn(_, _, _, _) { () })
+    ps.apply_snapshot(sim_snapshot(popup=true))
+    let tp = sim_tree(ps)
+    guard ui::view_tree() is Some(ptree) else { panic("missing sidebar tree") }
+    let last = fn() -> String { if pcalls.length() > 0 { pcalls[pcalls.length() - 1].0 } else { "" } }
+    let (px, py, pw, ph) = sh_head(tp)
+    for of in [(false, 21), (true, 22)] {
+      let (menu_key, gen) = of
+      let tag = "menu key \{menu_key}"
+      tp.act(view::Role::Button, view::Action::Focus, label="Hide Pinned Tabs of Work")
+      tp.run_for(100.0)
+      pcalls.clear()
+      if menu_key { tp.key(ui::key_code_context_menu) } else { tp.key(ui::key_code_f10, mods=ui::mod_shift_key) }
+      tp.run_for(250.0)
+      debug_assert(ps.context_menu_kind.get() == "space" && ps.context_menu_target_id.get() == "s0" && last() == "popupGeometry", "the keys ask for the host's popup (" + tag + "): " + last())
+      let req = sim_popup_shown(tp, ps, gen)
+      debug_assert(last() == "popupOpen", "and open it (" + tag + "): " + last())
+      let raw = pcalls[pcalls.length() - 1].1
+      let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w-sim\",\"generation\":\{gen},\"workAreaLocalDip\":" + area + "}"
+      guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid space popup packet") }
+      debug_assert(menu.kind == "space" && menu.target == "s0" && menu.keyboard, "the Space's menu, asked by the keys (" + tag + "): \{menu.kind} for \{menu.target}, keyboard \{menu.keyboard}")
+      debug_assert(menu.anchor == PopupRect::{ x: px.to_int(), y: py.to_int(), w: pw.ceil().to_int(), h: ph.ceil().to_int() }, "hung from the title's rect (" + tag + "): (\{menu.anchor.x}, \{menu.anchor.y}) \{menu.anchor.w}x\{menu.anchor.h}")
+      if !menu_key {
+        // (the popup shown: the keys on the title asking again close it, as on a Space's icon)
+        tp.act(view::Role::Button, view::Action::Focus, label="Hide Pinned Tabs of Work")
+        tp.key(ui::key_code_f10, mods=ui::mod_shift_key)
+        tp.run_for(250.0)
+        debug_assert(ps.context_menu_kind.get() == "" && last() == "popupClose", "the keys asking for the menu that is open close it, the host's popup with it: " + last())
+        ps.track_invoke(900L, "popupClose")
+        ps.handle_invoke_reply(900L, true, "true")
+        ps.apply_snapshot(sim_popup_closed(req, gen, "outside", false))
+        tp.run_for(250.0)
+      } else {
+        ps.apply_snapshot(sim_popup_closed(req, gen, "escape", true))
+        tp.run_for(250.0)
+        debug_assert(ps.context_menu_kind.get() == "" && tp.get(view::Role::Button, label="Hide Pinned Tabs of Work").focused && ptree.focused_now().1, "the host's popup closed by Escape: the keys back on the title, seen (seen: \{ptree.focused_now().1})")
+      }
+    }
+    tp.dispose()
+  })
+}

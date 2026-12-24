@@ -60,7 +60,9 @@ pub struct ShellHostHooks {
   pub on_favorite_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
   pub on_tab_hover : Option[(String, Double, Bool) -> Unit]
   pub on_folder_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
-  pub on_space_header_click : Option[() -> Unit]
+  ///| The Space header row asked for its menu, by a secondary press or the keys on it (`Menu::by`): opens the host's
+  ///| Space menu where it was asked.
+  pub on_space_header_menu : Option[(view::View, view::Menu) -> Unit]
   ///| The Space header's trailing `...` button (shown on hover, keyboard focus, or while `space_menu_open` holds):
   ///| opens the host's Space menu from the button given it (`true` when the keys asked).
   pub on_space_menu : Option[(view::View, Bool) -> Unit]
@@ -184,7 +186,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_favorite_context: None,
     on_tab_hover: None,
     on_folder_context: None,
-    on_space_header_click: None,
+    on_space_header_menu: None,
     on_space_menu: None,
     space_menu_open: None,
     space_header_rename: None,
@@ -6929,9 +6931,9 @@ fn build_sidebar_contents(
             />.allow_ellipsis(view::Live::Is(true))
           })
           match hooks {
-            Some(hk) => match hk.on_space_header_click {
+            Some(hk) => match hk.on_space_header_menu {
               Some(cb) => {
-                let _ = h.on_menu(fn(_m : view::Menu) -> Unit { cb() })
+                let _ = h.on_menu(fn(m : view::Menu) -> Unit { cb(h, m) })
               }
               None => ()
             }
