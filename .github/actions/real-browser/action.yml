@@ -41,7 +41,7 @@ runs:
 
           flag=--ui
           if [[ "$RUNNER_OS" == Windows ]]; then
-            candidate=ui/out/zan_invar_shell.dll
+            candidate="ui/out/$(python ui/scripts/real_browser/win_candidate.py)"
           else
             candidate="ui/out/$(python ui/scripts/real_browser/mac_candidate.py)"
           fi

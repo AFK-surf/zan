@@ -18,6 +18,7 @@
 #include "base/time/time.h"
 #include "ui/accessibility/ax_action_data.h"
 #include "ui/accessibility/ax_enums.mojom.h"
+#include "ui/accessibility/ax_role_properties.h"
 #include "ui/base/clipboard/clipboard.h"
 #include "ui/base/cursor/cursor.h"
 #include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
@@ -210,6 +211,31 @@ class RemoteAxVirtualView final : public views::AXVirtualView {
 
   bool IsOffscreen() const override {
     return offscreen_ || !parent_view_is_drawn();
+  }
+
+  // views::AXVirtualView inherits AXPlatformNodeDelegate without an AXNode, so
+  // base IsReadOnlySupported() always returns false and suppresses UIA
+  // ValuePattern on TextFields. Match ViewAXPlatformNodeDelegate so edit fields
+  // expose IValueProvider to Narrator and UIA automation.
+  bool IsReadOnlySupported() const override {
+    return ui::IsReadOnlySupported(GetData().role);
+  }
+
+  bool IsReadOnlyOrDisabled() const override {
+    switch (GetData().GetRestriction()) {
+      case ax::mojom::Restriction::kReadOnly:
+      case ax::mojom::Restriction::kDisabled:
+        return true;
+      case ax::mojom::Restriction::kNone:
+        if (HasState(ax::mojom::State::kEditable) ||
+            HasState(ax::mojom::State::kRichlyEditable)) {
+          return false;
+        }
+        if (ui::ShouldHaveReadonlyStateByDefault(GetData().role)) {
+          return true;
+        }
+        return !IsReadOnlySupported();
+    }
   }
 
   gfx::NativeViewAccessible HitTestSync(int screen_x, int screen_y) const override {

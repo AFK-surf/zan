@@ -112,7 +112,9 @@ int main() {
   cb.abi_version = ZAN_REMOTE_WIN_INPUT_ABI_V1;
   assert(cb.struct_size >= 64);
 
-  // 4. WinRemoteWinPolicy default_enabled=false requires explicit_enable and valid LUID.
+  // 4. WinRemoteWinPolicy default_enabled=false requires explicit_enable, while
+  //    ADR-012 Phase C Step 1 (default_enabled=true) enables remote by default
+  //    and falls back cleanly on explicit_disable, missing DLLs, or no GPU.
   zan::WinRemoteWinPolicy policy;
   zan::WinRemoteEnvConfig env{};
   env.gpu_compositing_available = true;
@@ -121,11 +123,32 @@ int main() {
   assert(d0.action == zan::WinRemoteAction::kFallbackToLegacy);
 
   zan::WinRemoteWinPolicy policy2;
-  env.explicit_enable = true;
+  env.default_enabled = true;
   auto d1 = policy2.EvaluateStart(env, {0x1234, 0});
   assert(d1.action == zan::WinRemoteAction::kUseRemote && d1.epoch == 1);
   auto d2 = policy2.OnAdapterLuid({0x5678, 0});
   assert(d2.action == zan::WinRemoteAction::kRebuildRemote && d2.epoch == 2);
+
+  zan::WinRemoteWinPolicy policy3;
+  auto env_disabled = env;
+  env_disabled.explicit_disable = true;
+  auto d3 = policy3.EvaluateStart(env_disabled, {0x1234, 0});
+  assert(d3.action == zan::WinRemoteAction::kFallbackToLegacy &&
+         d3.reason == zan::WinRemoteFallbackReason::kDisabledBySwitch);
+
+  zan::WinRemoteWinPolicy policy4;
+  auto env_no_dlls = env;
+  env_no_dlls.dlls_available = false;
+  auto d4 = policy4.EvaluateStart(env_no_dlls, {0x1234, 0});
+  assert(d4.action == zan::WinRemoteAction::kFallbackToLegacy &&
+         d4.reason == zan::WinRemoteFallbackReason::kMissingDlls);
+
+  zan::WinRemoteWinPolicy policy5;
+  auto env_no_gpu = env;
+  env_no_gpu.gpu_compositing_available = false;
+  auto d5 = policy5.EvaluateStart(env_no_gpu, {0x1234, 0});
+  assert(d5.action == zan::WinRemoteAction::kFallbackToLegacy &&
+         d5.reason == zan::WinRemoteFallbackReason::kGpuCompositingUnavailable);
   return 0;
 }
 """
@@ -135,6 +158,17 @@ class WinRemoteHostContract(unittest.TestCase):
     def test_remote_host_win_invariants(self):
         self.assertIn("WinRemoteWinPolicy", REMOTE_WIN_CC)
         self.assertIn("EvaluateStart(", REMOTE_WIN_CC)
+        self.assertIn("BuildWinRemoteEnvConfig(", REMOTE_WIN_CC)
+        self.assertIn("BuildWinRemoteEnvConfig(", LOADER_CC)
+        self.assertIn("IsWinGpuDisabledBySwitch()", REMOTE_WIN_CC)
+        self.assertIn("env.default_enabled = false;", SWITCHES_CC)
+        self.assertNotIn("env.default_enabled = true;", SWITCHES_CC)
+        self.assertNotIn("ZAN_WIN_REMOTE_DEFAULT_V1", SWITCHES_CC)
+        self.assertIn("env.explicit_disable = IsWinRemoteGpuExplicitlyDisabled();", SWITCHES_CC)
+        self.assertIn("[zan-remote-win] disabled at startup: reason=", REMOTE_WIN_CC)
+        self.assertNotIn("CHECK(api_->restart(", REMOTE_WIN_CC)
+        self.assertTrue((ZAN / "zan_invar_view_win.cc").is_file())
+        self.assertIn("AttachInvarNativeViewPlatform(", VIEW_WIN_CC)
         self.assertIn("OnAdapterLuid(", REMOTE_WIN_CC)
         self.assertIn("OnDeviceLost(", REMOTE_WIN_CC)
         self.assertIn("OnPresentSuccess(", REMOTE_WIN_CC)
@@ -157,7 +191,7 @@ class WinRemoteHostContract(unittest.TestCase):
         self.assertIn("kDisableZanWinRemoteGpuSwitch", SWITCHES_CC)
         self.assertIn("GetRemoteLibraryPath", SWITCHES_CC)
         self.assertIn("GetGpuReplayLibraryPath", SWITCHES_CC)
-        self.assertIn("IsWinRemoteGpuExplicitlyEnabled()", LOADER_CC)
+        self.assertIn("IsWinRemoteGpuExplicitlyEnabled()", SWITCHES_CC)
         self.assertIn("BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)", LOADER_H)
         self.assertIn("win_set_input_callbacks", REMOTE_WIN_DLL_CPP)
         self.assertIn("iv_remote_input_capture_lost", REMOTE_WIN_DLL_CPP)
@@ -1112,13 +1146,10 @@ int main() {
             sanitize=False,
         )
 
-    def test_pre_a_contracts(self):
+    def test_remote_fallback_and_switch_contracts(self):
         switches_h = (ZAN / "zan_switches.h").read_text(encoding="utf-8")
         sidebar_cc = (ZAN / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
-        # 1. Default remote remains disabled in Pre-PR A (both host & prewarm).
-        self.assertIn("env.default_enabled = false;", REMOTE_WIN_CC)
-        self.assertIn("remote_env.default_enabled = false;", LOADER_CC)
-        # 2. New Windows switches and policy helpers are wired (--zan-gpu-lib removed).
+        # 1. Windows switches and policy helpers are wired (--zan-gpu-lib removed).
         for sym in (
             "kZanRemoteLibSwitch",
             "HasExplicitInvarLibSwitch",
@@ -1136,7 +1167,7 @@ int main() {
         self.assertIn("ShouldLogWinRemoteStartupDisabled(env)", REMOTE_WIN_CC)
         self.assertIn("RegisterWinRemoteFallbackCallback(", REMOTE_WIN_H)
         self.assertIn("RegisterWinRemoteFallbackCallback(", REMOTE_WIN_CC)
-        # 3. All persistent and transient Windows UI hosts subscribe to fallback.
+        # 2. All persistent and transient Windows UI hosts subscribe to fallback.
         for name in (
             "zan_shell_view.cc",
             "zan_invar_top_toolbar.cc",
@@ -1210,6 +1241,7 @@ struct PathService {
 };
 bool PathService::ok = true;
 std::string PathService::exe_dir = "C:/Zan";
+bool PathExists(const FilePath& p) { return !p.empty(); }
 }  // namespace base
 
 namespace zan {
@@ -1217,14 +1249,22 @@ inline constexpr char kZanInvarLibSwitch[] = "zan-invar-lib";
 inline constexpr char kZanRemoteLibSwitch[] = "zan-remote-lib";
 inline constexpr char kZanWinRemoteGpuSwitch[] = "zan-win-remote-gpu";
 inline constexpr char kDisableZanWinRemoteGpuSwitch[] = "disable-zan-win-remote-gpu";
-"""
-            + win_block
-            + r"""
-bool IsWinRemoteGpuExplicitlyEnabled() {
+inline bool IsShellEnabled() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return !cmd || !cmd->HasSwitch("disable-zan-shell");
+}
+inline bool IsWinRemoteGpuExplicitlyEnabled() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
   return cmd && cmd->HasSwitch(kZanWinRemoteGpuSwitch) &&
          !cmd->HasSwitch(kDisableZanWinRemoteGpuSwitch);
 }
+inline bool IsWinRemoteGpuExplicitlyDisabled() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return cmd && cmd->HasSwitch(kDisableZanWinRemoteGpuSwitch);
+}
+"""
+            + win_block
+            + r"""
 }  // namespace zan
 
 int main() {
@@ -1712,6 +1752,7 @@ struct FakeRemoteHost {
   bool receipts_ = true;
   bool in_tick_ = false, pacing_settling_ = false, wake_pending_ = false;
   bool wake_immediate_ = false, connecting_ = false;
+  std::optional<uint64_t> deferred_rebuild_epoch_;
   struct Timer { void Stop() {} } timer_;
   struct Replies { void Clear() {} } replies_;
   struct Provider { void RemoveObserver(void*) {} };
@@ -2763,12 +2804,14 @@ class RemoteHostWin {
   bool retry_pending_ = false, connecting_ = false, wake_pending_ = false,
        wake_immediate_ = false, in_tick_ = false, pacing_settling_ = false,
        deferred_trip_reset_ = false;
+  std::optional<uint64_t> deferred_rebuild_epoch_;
   std::map<int, int> rebinds_;
   int tick_calls = 0;
 
   void DetachVsync() {}
   void Lost() { assert(false); }
   void ApplyDecision(WinRemoteDecision) { assert(false); }
+  void FinishRebuild(uint64_t) { assert(false); }
   void FinishTrip() {}
   void Connected(uint64_t, int) {}
   void Rebind(SurfaceWin& s, int id, bool show) {
@@ -2975,8 +3018,14 @@ int main() {
             "void ZanInvarLoader::StartWinPrewarmIfEligible() {",
             "\nvoid ZanInvarLoader::RunWinPrewarmWorker(",
         )
+        build_env_fn = extract_slice(
+            SWITCHES_CC,
+            "bool IsWinGpuDisabledBySwitch() {",
+            "\nbase::FilePath GetRemoteLibraryPath()",
+        )
         self.assertIn("ZAN_REMOTE_SPACE_TIP", k_surfaces)
         self.assertIn("ZAN_INVAR_CAP_SPACE_TIP", for_surface_fn)
+        self.assertIn("BuildWinRemoteEnvConfig(", start_prewarm_fn)
         self.assertLess(
             start_prewarm_fn.index("ShouldStartWinInvarPrewarm(flags)"),
             start_prewarm_fn.index("ShouldSkipLegacyWinPrewarm(remote_env)"),
@@ -3133,6 +3182,8 @@ static base::FilePath GetRemoteLibraryPath() { return base::FilePath("C:/Zan/zan
 static base::FilePath GetGpuReplayLibraryPath() { return base::FilePath("C:/Zan/zan_invar_gpu.dll"); }
 static base::FilePath GetInvarLibraryPath() { return base::FilePath("C:/Zan/zan_invar_shell.dll"); }
 """
+            + build_env_fn
+            + "\n"
             + k_surfaces
             + "\n"
             + for_surface_fn
@@ -3156,7 +3207,7 @@ int main() {
   assert((tip_loader->capabilities() & ZAN_INVAR_CAP_SPACE_TIP) != 0u);
   assert(!ZanInvarLoader::Get()->attempted_);
 
-  // 2. Default browser launch (default_enabled=false) prewarms legacy zan_invar_shell.dll.
+  // 2. Default browser launch (default_enabled=false) prewarms zan_invar_shell.dll.
   ZanInvarLoader::Get()->ResetForTest();
   ZanInvarLoader::last_prewarm_path.clear();
   base::PlatformThread::create_calls = 0;
@@ -3164,7 +3215,8 @@ int main() {
   assert(base::PlatformThread::create_calls == 1);
   assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_invar_shell.dll");
 
-  // 3. Explicit --zan-win-remote-gpu with DLLs present prewarms zan_remote.dll.
+  // 3. Explicit --zan-win-remote-gpu with DLLs present prewarms zan_remote.dll
+  //    and BuildWinRemoteEnvConfig approves remote start.
   cmd.switches.clear();
   cmd.switches["zan-win-remote-gpu"] = "";
   ZanInvarLoader::Get()->ResetForTest();
@@ -3172,13 +3224,51 @@ int main() {
   ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
   assert(base::PlatformThread::create_calls == 2);
   assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_remote.dll");
+  {
+    WinRemoteWinPolicy p;
+    auto env = BuildWinRemoteEnvConfig(GetRemoteLibraryPath(), GetGpuReplayLibraryPath(), true);
+    assert(p.EvaluateStart(env, {1, 0}).action == WinRemoteAction::kUseRemote);
+  }
 
-  // 4. --zan-win-remote-gpu + --disable-zan-win-remote-gpu falls back to zan_invar_shell.dll.
-  cmd.switches["disable-zan-win-remote-gpu"] = "";
+  // 3b. Explicit --zan-win-remote-gpu overrides --zan-invar-lib and prewarms zan_remote.dll.
+  cmd.switches["zan-invar-lib"] = "C:/Zan/zan_invar_shell.dll";
   ZanInvarLoader::Get()->ResetForTest();
   ZanInvarLoader::last_prewarm_path.clear();
   ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
   assert(base::PlatformThread::create_calls == 3);
+  assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_remote.dll");
+
+  // 3c. N1 regression: --disable-gpu / --disable-gpu-compositing force BOTH prewarm
+  //     and Start() (via shared BuildWinRemoteEnvConfig) to legacy fallback even when
+  //     --zan-win-remote-gpu is set and HardwareAccelerationEnabled() reports true.
+  for (const char* gpu_off : {"disable-gpu", "disable-gpu-compositing"}) {
+    cmd.switches.clear();
+    cmd.switches["zan-win-remote-gpu"] = "";
+    cmd.switches[gpu_off] = "";
+    assert(IsWinGpuDisabledBySwitch());
+    ZanInvarLoader::Get()->ResetForTest();
+    ZanInvarLoader::last_prewarm_path.clear();
+    const int before = base::PlatformThread::create_calls;
+    ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
+    assert(base::PlatformThread::create_calls == before + 1);
+    assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_invar_shell.dll");
+    WinRemoteWinPolicy p;
+    auto env = BuildWinRemoteEnvConfig(GetRemoteLibraryPath(), GetGpuReplayLibraryPath(), true);
+    assert(env.gpu_disabled_by_switch);
+    auto d = p.EvaluateStart(env, {1, 0});
+    assert(d.action == WinRemoteAction::kFallbackToLegacy &&
+           d.reason == WinRemoteFallbackReason::kGpuCompositingUnavailable);
+  }
+
+  // 4. --disable-zan-win-remote-gpu overrides --zan-win-remote-gpu and prewarms legacy.
+  cmd.switches.clear();
+  cmd.switches["zan-win-remote-gpu"] = "";
+  cmd.switches["disable-zan-win-remote-gpu"] = "";
+  ZanInvarLoader::Get()->ResetForTest();
+  ZanInvarLoader::last_prewarm_path.clear();
+  const int before_disable = base::PlatformThread::create_calls;
+  ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
+  assert(base::PlatformThread::create_calls == before_disable + 1);
   assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_invar_shell.dll");
 
   // 5. Missing remote DLLs falls back to prewarming zan_invar_shell.dll.
@@ -3187,8 +3277,9 @@ int main() {
   base::g_existing_paths.clear();
   ZanInvarLoader::Get()->ResetForTest();
   ZanInvarLoader::last_prewarm_path.clear();
+  const int before_missing = base::PlatformThread::create_calls;
   ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
-  assert(base::PlatformThread::create_calls == 4);
+  assert(base::PlatformThread::create_calls == before_missing + 1);
   assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_invar_shell.dll");
 
   // 6. Child/headless/disabled-shell launches never touch PathExists or spawn prewarm.
@@ -3204,6 +3295,22 @@ int main() {
     assert(base::PlatformThread::create_calls == before_create);
     assert(base::g_path_exists_calls == before_exists);
   }
+
+  // 7. Prewarm chose zan_remote.dll (no --disable-gpu), then Start() returns nullptr
+  //    at runtime (e.g. hardware acceleration disabled in prefs / blocklisted GPU) ->
+  //    ForSurface() falls back cleanly to legacy ZanInvarLoader::Get().
+  cmd.switches.clear();
+  cmd.switches["zan-win-remote-gpu"] = "";
+  ZanInvarLoader::Get()->ResetForTest();
+  ZanInvarLoader::Remote()->ResetForTest();
+  ZanInvarLoader::last_prewarm_path.clear();
+  ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
+  assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_remote.dll");
+  RemoteHostWin::Get().started = false;
+  auto* fallback_loader = ZanInvarLoader::ForSurface("sidebar");
+  assert(fallback_loader == ZanInvarLoader::Get());
+  assert(ZanInvarLoader::Remote()->attempted_ && !ZanInvarLoader::Remote()->is_loaded());
+  RemoteHostWin::Get().started = true;
   return 0;
 }
 """
@@ -3584,6 +3691,7 @@ class RemoteHostWin {
   bool connecting_ = false, pacing_settling_ = false, in_tick_ = false,
        wake_pending_ = false, wake_immediate_ = false, retry_pending_ = false,
        deferred_trip_reset_ = false;
+  std::optional<uint64_t> deferred_rebuild_epoch_;
   bool start_draw_on_tick = true;
   bool start_unbind_on_rebind = false;
   int64_t now_ms_ = 1000;
@@ -3597,6 +3705,7 @@ class RemoteHostWin {
   ui::Compositor* FindVisibleCompositor(SurfaceWin* s = nullptr) { return s ? s->layer.GetCompositor() : nullptr; }
   void Lost() {}
   void ApplyDecision(WinRemoteDecision) {}
+  void FinishRebuild(uint64_t) {}
   void FinishTrip() {}
   void DeliverReport(const std::optional<std::vector<uint8_t>>&) {}
   void Release(uint64_t, Lease, int, bool, const gpu::SyncToken&, bool) {}
@@ -3787,6 +3896,316 @@ int main() {
         compile_and_run(
             harness,
             "win_remote_preshow_cloak_asan",
+            include_overlay=True,
+            sanitize=True,
+        )
+
+    def test_production_rebuild_deferred_in_tick_and_restart_failure_fallback(self):
+        # P1-2: Extract verbatim ApplyDecision, FinishRebuild, TripFallback,
+        # Tick, and ResetGpu from zan_remote_gpu_win.cc and prove:
+        #   1. restart() failure outside tick() falls back to legacy instead of CHECK-crashing.
+        #   2. kRebuildRemote triggered inside api_->tick() defers ResetGpu+restart until after tick() returns.
+        #   3. Deferred restart() failure after tick() falls back cleanly to legacy and runs FinishTrip().
+        #   4. If kFallbackToLegacy also occurs during the same tick(), FinishTrip() wins and restart() is skipped.
+        apply_src = extract_slice(
+            REMOTE_WIN_CC,
+            "  void ApplyDecision(WinRemoteDecision decision) {",
+            "  void FinishTrip() {",
+        )
+        tick_src = extract_slice(
+            REMOTE_WIN_CC,
+            "  void Tick() {",
+            "  void Connected(",
+        )
+        reset_src = extract_slice(
+            REMOTE_WIN_CC,
+            "  void ResetGpu() {",
+            "  static int Packet(",
+        )
+        harness = (
+            r"""
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_remote_win_policy.h"
+
+#define FROM_HERE 0
+#define LOG(level) std::cerr
+
+namespace base {
+static int Milliseconds(int ms) { return ms; }
+template <class... A>
+int BindOnce(A&&...) { return 0; }
+template <class T>
+T* Unretained(T* p) { return p; }
+}  // namespace base
+
+namespace content {
+struct GpuChannelFactory { void EstablishGpuChannel(int) {} };
+static GpuChannelFactory* GetGpuChannelEstablishFactory() {
+  static GpuChannelFactory f;
+  return &f;
+}
+}  // namespace content
+
+namespace zan {
+namespace {
+
+constexpr int kRetryBackoffMs = 200;
+static int64_t g_now = 1000;
+static int64_t NowMsInt() { return g_now; }
+static double NowMs() { return static_cast<double>(g_now); }
+
+struct GpuState { WinAdapterLuid luid{1, 0}; };
+struct Channel {
+  bool IsLost() const { return false; }
+  template <class T> void RemoveObserver(T*) {}
+};
+struct ChannelPtr {
+  Channel c;
+  bool on = true;
+  explicit operator bool() const { return on; }
+  Channel* operator->() { return &c; }
+  Channel* get() { return &c; }
+  void reset() { on = false; }
+};
+static GpuState QueryWinGpuState(Channel*) { return {}; }
+
+struct Provider {
+  template <class T> void AddObserver(T*) {}
+  template <class T> void RemoveObserver(T*) {}
+};
+struct ProviderPtr {
+  Provider p;
+  bool on = true;
+  explicit operator bool() const { return on; }
+  Provider* operator->() { return &p; }
+  void reset() { on = false; }
+};
+struct ImagesPtr { void reset() {} };
+struct Replies { void Clear() {} };
+struct Factory { ProviderPtr SharedMainThreadRasterContextProvider() { return {}; } };
+struct Compositor { Factory f; Factory* context_factory() { return &f; } };
+struct Lease { uint64_t serial = 0; };
+
+struct Layer;
+struct LayerParent { void Remove(Layer*) {} };
+struct Layer {
+  Compositor comp;
+  LayerParent parent_obj;
+  Compositor* GetCompositor() { return &comp; }
+  LayerParent* parent() { return &parent_obj; }
+  double device_scale_factor() const { return 1.0; }
+};
+struct Layout { bool IsEmpty() const { return false; } };
+struct Flow { bool busy() const { return false; } };
+struct Pool { void Clear() {} };
+struct Visibility { void Reset() {} };
+struct DrawVerify {};
+
+struct SurfaceWin {
+  Layer layer;
+  Layout layout;
+  Flow flow;
+  Pool pool;
+  Visibility visibility;
+  DrawVerify draw_verify;
+  std::unique_ptr<int> watch;
+  Lease binding{1};
+  uint64_t parked_serial = 0;
+  std::optional<Lease> parked_cancel;
+  WinRemoteEncodeRetryState encode_retry;
+  bool visible = true, parked = false, dirty = false, resizing = false,
+       preparing = false, unbinding = false;
+  double scale = 1.0;
+  void ObserveVisibility() {}
+  bool CanProduceFrame() { return true; }
+  bool NeedsBind() const { return dirty || resizing; }
+  bool IsCloakedWaitingForFrame() const { return false; }
+  void ReleaseShowLock(bool = false) {}
+  void ReleasePreShowCloak() {}
+  void ResetWatch() {}
+  void Clear() {}
+};
+
+struct Timer {
+  bool running = false;
+  int last_delay = -1;
+  int starts = 0;
+  void Stop() { running = false; }
+  template <class... A>
+  void Start(int, int delay, A&&...) { running = true; last_delay = delay; ++starts; }
+};
+
+class RemoteHostWin;
+struct Api {
+  RemoteHostWin* host = nullptr;
+  bool inside_tick = false;
+  bool restart_should_succeed = true;
+  bool restart_called_inside_tick = false;
+  int restart_calls = 0;
+  uint64_t last_restart_epoch = 0;
+  void (*on_tick)(RemoteHostWin&) = nullptr;
+  int tick(double) {
+    inside_tick = true;
+    if (on_tick) on_tick(*host);
+    inside_tick = false;
+    return 1;
+  }
+  int restart(uint64_t epoch) {
+    ++restart_calls;
+    last_restart_epoch = epoch;
+    if (inside_tick) restart_called_inside_tick = true;
+    return restart_should_succeed ? 1 : 0;
+  }
+  void retire(Lease, int) {}
+};
+
+static bool ShouldReleaseShowLockAfterPrepareTick(bool, bool, bool, bool) { return false; }
+static bool ShouldReleasePreShowCloakAfterTick(bool, bool, bool, bool) { return false; }
+
+class RemoteHostWin {
+ public:
+  WinRemoteWinPolicy policy_;
+  ChannelPtr channel_;
+  ProviderPtr provider_;
+  ImagesPtr images_;
+  Replies replies_;
+  Api api_s;
+  Api* api_ = &api_s;
+  Timer timer_;
+  std::map<int, SurfaceWin> surfaces_;
+  std::map<int32_t, int> top_resize_passthrough_dip_;
+  std::vector<Lease> skipped_;
+  bool retry_pending_ = false, connecting_ = false, wake_pending_ = false,
+       wake_immediate_ = false, in_tick_ = false, pacing_settling_ = false,
+       deferred_trip_reset_ = false, trip_notified_ = false;
+  std::optional<uint64_t> deferred_rebuild_epoch_;
+  int finish_trip_calls = 0;
+
+  RemoteHostWin() { api_s.host = this; }
+  void DetachVsync() {}
+  void Lost() { assert(false); }
+  void Connected(uint64_t, int) {}
+  void Rebind(SurfaceWin&, int, bool) {}
+  void SubmitNext(SurfaceWin&) {}
+  void Schedule(int = 8) {}
+  void SchedulePendingWake(SurfaceWin* = nullptr) {}
+  void FinishTrip() {
+    if (trip_notified_) return;
+    trip_notified_ = true;
+    ++finish_trip_calls;
+    ResetGpu();
+  }
+"""
+            + apply_src
+            + tick_src
+            + reset_src
+            + r"""
+};
+
+static void Arm(RemoteHostWin& h) {
+  WinRemoteEnvConfig env{};
+  env.default_enabled = true;
+  env.gpu_compositing_available = true;
+  env.dlls_available = true;
+  assert(h.policy_.EvaluateStart(env, {1, 0}).action == WinRemoteAction::kUseRemote);
+  h.surfaces_[1] = SurfaceWin{};
+}
+
+}  // namespace
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+
+  // 1. Outside tick(): api_->restart() failure must trip permanent fallback (no crash).
+  {
+    RemoteHostWin h;
+    Arm(h);
+    h.api_s.restart_should_succeed = false;
+    h.ApplyDecision(h.policy_.OnDeviceLost(1000));
+    assert(h.api_s.restart_calls == 1);
+    assert(h.api_s.last_restart_epoch == 2);
+    assert(h.policy_.is_fallen_back());
+    assert(h.policy_.fallback_reason() == WinRemoteFallbackReason::kPermanentHostFailure);
+    assert(h.finish_trip_calls == 1);
+    assert(!h.timer_.running);
+  }
+
+  // 2. Inside tick(): CreateBuffer/OnDeviceLost kRebuildRemote defers restart() until
+  //    api_->tick() returns (never calling iv_remote_restart while ticking==true).
+  {
+    RemoteHostWin h;
+    Arm(h);
+    h.api_s.restart_should_succeed = true;
+    h.api_s.on_tick = [](RemoteHostWin& host) {
+      assert(host.in_tick_);
+      host.ApplyDecision(host.policy_.OnDeviceLost(2000));
+      assert(host.api_s.restart_calls == 0);
+      assert(host.deferred_rebuild_epoch_.has_value() && *host.deferred_rebuild_epoch_ == 2);
+      assert(host.retry_pending_);
+    };
+    h.Tick();
+    assert(!h.in_tick_);
+    assert(!h.api_s.restart_called_inside_tick);
+    assert(h.api_s.restart_calls == 1);
+    assert(h.api_s.last_restart_epoch == 2);
+    assert(!h.deferred_rebuild_epoch_.has_value());
+    assert(!h.policy_.is_fallen_back());
+    assert(h.timer_.running && h.timer_.last_delay == kRetryBackoffMs);
+  }
+
+  // 3. Inside tick(): deferred restart() returns 0 -> falls back cleanly to legacy.
+  {
+    RemoteHostWin h;
+    Arm(h);
+    h.api_s.restart_should_succeed = false;
+    h.api_s.on_tick = [](RemoteHostWin& host) {
+      host.ApplyDecision(host.policy_.OnDeviceLost(3000));
+      assert(host.api_s.restart_calls == 0);
+    };
+    h.Tick();
+    assert(!h.api_s.restart_called_inside_tick);
+    assert(h.api_s.restart_calls == 1);
+    assert(h.policy_.is_fallen_back());
+    assert(h.policy_.fallback_reason() == WinRemoteFallbackReason::kPermanentHostFailure);
+    assert(h.finish_trip_calls == 1);
+    assert(!h.timer_.running);
+  }
+
+  // 4. Inside tick(): kRebuildRemote followed by kFallbackToLegacy in same tick ->
+  //    FinishTrip() wins and restart() is never invoked.
+  {
+    RemoteHostWin h;
+    Arm(h);
+    h.api_s.on_tick = [](RemoteHostWin& host) {
+      host.ApplyDecision(host.policy_.OnDeviceLost(4000));
+      host.ApplyDecision(host.policy_.OnDeviceLost(4010));
+      host.ApplyDecision(host.policy_.OnDeviceLost(4020));
+      assert(host.policy_.is_fallen_back());
+      assert(host.finish_trip_calls == 0);
+    };
+    h.Tick();
+    assert(h.api_s.restart_calls == 0);
+    assert(!h.deferred_rebuild_epoch_.has_value());
+    assert(h.policy_.is_fallen_back());
+    assert(h.finish_trip_calls == 1);
+  }
+
+  return 0;
+}
+"""
+        )
+        compile_and_run(
+            harness,
+            "win_remote_rebuild_defer_asan",
             include_overlay=True,
             sanitize=True,
         )

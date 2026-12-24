@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 import mac_candidate
+import win_candidate
 from runtime_inventory import TABLE, check_tree, table
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent)
@@ -47,10 +48,12 @@ with tempfile.TemporaryDirectory(prefix=".inventory-out-") as inv_dir:
     check_tree(inv_text.splitlines(), reviewed)
 # Keep relative manifest dependencies intact. The production package and output
 # library are never edited; only this disposable manifest enables the trace.
-out = root / "ui/out/trace" / ("zan_invar_shell.dll" if os.name == "nt" else mac_candidate.libraries()[0])
+out = root / "ui/out/trace" / (win_candidate.libraries()[0] if os.name == "nt" else mac_candidate.libraries()[0])
 out.parent.mkdir(parents=True, exist_ok=True)
 if out.name == mac_candidate.REMOTE:
     subprocess.run(["bash", "ui/scripts/build-mac-remote.sh", str(out), "--trace"], check=True)
+elif out.name == win_candidate.REMOTE:
+    subprocess.run([sys.executable, "-B", "ui/scripts/build-win-remote.py", "--out", str(out), "--trace"], check=True)
 else:
     with tempfile.TemporaryDirectory(prefix=".inventory-", dir=package.parent) as temporary:
         test_package = Path(temporary)

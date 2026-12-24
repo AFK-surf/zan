@@ -2449,6 +2449,10 @@ jobs:
           REM native-ui-offline runs the full suite on every UI change, including pull requests.
           python -X utf8 ui/scripts/run_win_ci.py --windows-only
           if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
+          if "%ZAN_BROWSER_CHANGED%"=="true" (
+            python -X utf8 ui/scripts/real_browser/win_candidate.py --stage
+            if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
+          )
 
       # The sidebar card's corner stages (before/after/docked/fallback/recovered over red and blue), as the Win32
       # smoke's own window showed them on screen at the runner's 96 DPI. Only once that smoke has started writing them.
@@ -2466,7 +2470,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: zan-browser-win32-x64-attempt-${{ github.run_attempt }}
-          path: ui/out/zan_invar_shell.dll
+          path: ui/out/browser-win/
           if-no-files-found: error
           retention-days: 1
 
@@ -2476,7 +2480,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: zan-trace-win32-x64-attempt-${{ github.run_attempt }}
-          path: ui/out/trace/zan_invar_shell.dll
+          path: ui/out/trace-win/
           if-no-files-found: error
           retention-days: 1
 

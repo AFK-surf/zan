@@ -122,18 +122,22 @@ WinAdapterLuid QueryPrimaryDisplayAdapterLuid() {
 
 WinGpuState QueryWinGpuState(gpu::GpuChannelHost* channel = nullptr) {
   WinGpuState out;
+  if (IsWinGpuDisabledBySwitch()) return out;
   auto* gpu = content::GpuDataManager::GetInstance();
   if (!gpu || !gpu->HardwareAccelerationEnabled()) return out;
-  const gpu::GPUInfo info = channel ? channel->gpu_info() : gpu->GetGPUInfo();
+  if (channel) {
+    const gpu::GPUInfo& info = channel->gpu_info();
+    if (info.UsesSwiftShader()) return out;
+    out.compositing_available = true;
+    out.luid.low = static_cast<uint32_t>(info.active_gpu().luid.LowPart);
+    out.luid.high = static_cast<int32_t>(info.active_gpu().luid.HighPart);
+    if (out.luid.IsValid()) return out;
+  }
+  const gpu::GPUInfo info = gpu->GetGPUInfo();
   if (info.UsesSwiftShader()) return out;
   out.compositing_available = true;
   out.luid.low = static_cast<uint32_t>(info.active_gpu().luid.LowPart);
   out.luid.high = static_cast<int32_t>(info.active_gpu().luid.HighPart);
-  if (!out.luid.IsValid() && channel) {
-    const gpu::GPUInfo dm_info = gpu->GetGPUInfo();
-    out.luid.low = static_cast<uint32_t>(dm_info.active_gpu().luid.LowPart);
-    out.luid.high = static_cast<int32_t>(dm_info.active_gpu().luid.HighPart);
-  }
   if (!out.luid.IsValid()) out.luid = QueryPrimaryDisplayAdapterLuid();
   return out;
 }
@@ -158,17 +162,9 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     const base::FilePath remote_dll = GetRemoteLibraryPath();
     const base::FilePath gpu_dll = GetGpuReplayLibraryPath();
     const WinGpuState gpu_state = QueryWinGpuState();
-    WinRemoteEnvConfig env;
-    env.shell_enabled = IsShellEnabled();
-    env.explicit_enable = IsWinRemoteGpuExplicitlyEnabled();
-    env.explicit_disable = IsWinRemoteGpuExplicitlyDisabled();
-    env.default_enabled = false;
-    env.local_lib_override = HasExplicitInvarLibSwitch() &&
-                             !env.explicit_enable &&
-                             !HasExplicitRemoteLibSwitch();
-    env.gpu_compositing_available = gpu_state.compositing_available;
-    env.dlls_available = !remote_dll.empty() && !gpu_dll.empty() &&
-                         base::PathExists(remote_dll) && base::PathExists(gpu_dll);
+    const WinRemoteEnvConfig env =
+        BuildWinRemoteEnvConfig(remote_dll, gpu_dll,
+                                gpu_state.compositing_available);
     const WinRemoteDecision decision = policy_.EvaluateStart(env, gpu_state.luid);
     if (decision.action != WinRemoteAction::kUseRemote) {
       if (ShouldLogWinRemoteStartupDisabled(env)) {
@@ -540,12 +536,26 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       return;
     }
     if (decision.action == WinRemoteAction::kRebuildRemote) {
-      ResetGpu();
-      if (api_) CHECK(api_->restart(decision.epoch));
-      DetachVsync();
-      retry_pending_ = true;
-      timer_.Start(FROM_HERE, base::Milliseconds(kRetryBackoffMs), this, &RemoteHostWin::Tick);
+      if (in_tick_) {
+        deferred_rebuild_epoch_ = decision.epoch;
+        retry_pending_ = true;
+        return;
+      }
+      FinishRebuild(decision.epoch);
     }
+  }
+  void FinishRebuild(uint64_t epoch) {
+    ResetGpu();
+    if (api_ && !api_->restart(epoch)) {
+      LOG(ERROR) << "[zan-remote-win] restart failed at epoch=" << epoch
+                 << "; falling back to legacy host";
+      policy_.TripPermanentFailure(WinRemoteFallbackReason::kPermanentHostFailure);
+      TripFallback(WinRemoteFallbackReason::kPermanentHostFailure);
+      return;
+    }
+    DetachVsync();
+    retry_pending_ = true;
+    timer_.Start(FROM_HERE, base::Milliseconds(kRetryBackoffMs), this, &RemoteHostWin::Tick);
   }
   void TripFallback(WinRemoteFallbackReason reason) {
     LOG(ERROR) << "[zan-remote-win] circuit breaker tripped: reason=" << WinRemoteFallbackReasonName(reason);
@@ -660,7 +670,12 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     api_->tick(NowMs());
     in_tick_ = false;
     if (policy_.is_fallen_back()) {
+      deferred_rebuild_epoch_.reset();
       if (std::exchange(deferred_trip_reset_, false)) FinishTrip();
+      return;
+    }
+    if (auto rebuild_epoch = std::exchange(deferred_rebuild_epoch_, std::nullopt)) {
+      FinishRebuild(*rebuild_epoch);
       return;
     }
     for (auto key : std::exchange(skipped_, {})) api_->retire(key, 0);
@@ -702,6 +717,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     timer_.Stop();
     DetachVsync();
     skipped_.clear();
+    deferred_rebuild_epoch_.reset();
     in_tick_ = pacing_settling_ = wake_pending_ = wake_immediate_ = connecting_ = false;
     if (provider_) {
       provider_->RemoveObserver(this);
@@ -737,7 +753,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   }
   static int Packet(void* context, Lease key, const uint8_t* bytes, size_t size, uint32_t flags) {
     auto& self = *static_cast<RemoteHostWin*>(context);
-    if (self.policy_.is_fallen_back()) return 0;
+    if (self.policy_.is_fallen_back() || self.deferred_rebuild_epoch_.has_value()) return 0;
     auto it = self.surfaces_.find(key.surface);
     if (it != self.surfaces_.end() && it->second.parked) {
       if (key.epoch != self.policy_.epoch() || key.slot >= 3) return 0;
@@ -1122,6 +1138,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
        split_header_ = false, reports_ = false, pacing_settling_ = false, in_tick_ = false,
        wake_pending_ = false, wake_immediate_ = false, retry_pending_ = false,
        deferred_trip_reset_ = false, trip_notified_ = false;
+  std::optional<uint64_t> deferred_rebuild_epoch_;
   uint32_t ui_capabilities_ = 0;
   base::RepeatingClosureList fallback_callbacks_;
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;

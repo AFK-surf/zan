@@ -238,6 +238,8 @@ enum class Role {
 enum class Action { kDoDefault, kFocus, kSetValue, kExpand, kCollapse, kIncrement, kDecrement };
 enum class CheckedState { kNone, kFalse, kTrue, kMixed };
 enum class DefaultActionVerb { kNone, kPress };
+enum class Restriction { kNone, kReadOnly, kDisabled };
+enum class State { kNone, kEditable, kRichlyEditable };
 }  // namespace ax::mojom
 
 namespace ui {
@@ -245,6 +247,19 @@ struct AXActionData {
   ax::mojom::Action action = ax::mojom::Action::kDoDefault;
   std::string value;
 };
+struct AXNodeData {
+  ax::mojom::Role role = ax::mojom::Role::kGenericContainer;
+  ax::mojom::Restriction restriction = ax::mojom::Restriction::kNone;
+  ax::mojom::Restriction GetRestriction() const { return restriction; }
+};
+inline bool IsReadOnlySupported(ax::mojom::Role role) {
+  return role == ax::mojom::Role::kTextField || role == ax::mojom::Role::kComboBoxSelect ||
+         role == ax::mojom::Role::kSlider || role == ax::mojom::Role::kCheckBox ||
+         role == ax::mojom::Role::kSwitch || role == ax::mojom::Role::kRadioButton;
+}
+inline bool ShouldHaveReadonlyStateByDefault(ax::mojom::Role role) {
+  return role == ax::mojom::Role::kProgressIndicator || role == ax::mojom::Role::kMeter;
+}
 }  // namespace ui
 
 namespace views {
@@ -326,11 +341,23 @@ class AXVirtualView : public ViewAccessibility {
   void ResetIsFocusable() { focusable_.reset(); }
   bool parent_view_is_drawn() const { return parent_drawn_; }
   virtual bool IsOffscreen() const { return false; }
+  virtual bool IsReadOnlySupported() const { return false; }
+  virtual bool IsReadOnlyOrDisabled() const { return false; }
+  const ui::AXNodeData& GetData() const {
+    cached_data_.role = role_;
+    cached_data_.restriction =
+        enabled_ ? ax::mojom::Restriction::kNone : ax::mojom::Restriction::kDisabled;
+    return cached_data_;
+  }
+  bool HasState(ax::mojom::State s) const {
+    return s == ax::mojom::State::kEditable && editable_;
+  }
   virtual gfx::NativeViewAccessible HitTestSync(int, int) const {
     return reinterpret_cast<void*>(0x1234);
   }
   virtual bool HandleAccessibleAction(const ui::AXActionData&) { return false; }
 
+  mutable ui::AXNodeData cached_data_;
   std::optional<bool> focusable_;
   bool forced_unfocusable_ = false;
   bool parent_drawn_ = true;
@@ -441,9 +468,12 @@ int main() {
   auto* tab = sidebar->children()[3].get();
   assert(btn->role_ == ax::mojom::Role::kButton && btn->verb_ == ax::mojom::DefaultActionVerb::kPress);
   assert(!btn->selected_set_);
+  assert(!btn->IsReadOnlySupported() && btn->IsReadOnlyOrDisabled());
   assert(edit->role_ == ax::mojom::Role::kTextField && edit->editable_ && edit->value_ == "https://zan.bz");
+  assert(edit->IsReadOnlySupported() && !edit->IsReadOnlyOrDisabled());
   assert(!edit->selected_set_);
   assert(prog->role_ == ax::mojom::Role::kProgressIndicator && !prog->selected_set_);
+  assert(!prog->IsReadOnlySupported() && prog->IsReadOnlyOrDisabled());
   assert(tab->role_ == ax::mojom::Role::kTab && tab->selected_set_ && tab->selected_);
   assert(ax.active_descendant_ == edit && ax.set_active_calls_ == 1 && ax.clear_active_calls_ == 0);
 
@@ -675,21 +705,18 @@ class WinRemoteAxTest(unittest.TestCase):
         self.assertIn("ax_trees_.clear();", finish_trip_body)
         self.assertIn("iv_remote_input_ax_action", REMOTE_WIN_CPP)
         self.assertIn('REMOTE_SURFACE_CLASS = "ZanRemoteInputViewWin"', WINDOWS_PY.read_text(encoding="utf-8"))
-        self.assertIn('allow_remote=_WIN_REMOTE_MODE != "disable"', PROFILES_PY)
+        self.assertIn("allow_remote=win_expected_remote", PROFILES_PY)
         zan_target = BUILD_GN.split('source_set("zan")', 1)[1]
         win_gn = zan_target.split("} else if (is_win) {", 1)[1].split("} else {", 1)[0]
         self.assertIn("zan_remote_ax_tree.h", win_gn)
         self.assertIn("//ui/accessibility", win_gn)
         self.assertIn("--win-remote-mode", PROFILES_PY)
         self.assertIn("--disable-zan-win-remote-gpu", PROFILES_PY)
-        self.assertIn('require_remote=_WIN_REMOTE_MODE == "enable"', PROFILES_PY)
+        self.assertIn("require_remote=win_expected_remote", PROFILES_PY)
         self.assertIn("browser.desktop.has_remote_root()", PROFILES_PY)
         profiles_main = PROFILES_PY.split("def main():", 1)[1]
-        self.assertIn(
-            '    if sys.platform == "win32" and _WIN_REMOTE_MODE == "enable":\n'
-            "        verify_win_remote_dlls(exe)",
-            profiles_main,
-        )
+        self.assertIn("verify_win_remote_dlls(browser)", profiles_main)
+        self.assertIn("win_candidate.candidate", profiles_main)
         self.assertIn("zan_remote.dll", BROWSER_DESKTOPS_YML)
         self.assertIn("zan_invar_gpu.dll", BROWSER_DESKTOPS_YML)
         self.assertIn("--win-remote-mode disable", BROWSER_DESKTOPS_YML)
@@ -700,7 +727,7 @@ class WinRemoteAxTest(unittest.TestCase):
         )[0]
         self.assertIn("        type: boolean", bd_win_remote_input)
         self.assertIn("        default: false", bd_win_remote_input)
-        self.assertIn("Run layout (remote GPU opt-in)", BROWSER_DESKTOPS_YML)
+        self.assertIn("Run layout (remote GPU)", BROWSER_DESKTOPS_YML)
         self.assertIn(
             "if: success() && inputs.version != '' && runner.os == 'Windows' && inputs.win_remote_enable",
             BROWSER_DESKTOPS_YML,
@@ -837,6 +864,29 @@ class WinRemoteAxTest(unittest.TestCase):
         self.assertEqual(d.roots(), [s1_remote])
         self.assertEqual(d.foreground_roots(100), [s1_remote])
 
+        # 5. Owned remote popup UIA surfaces are also returned inside their owner window's
+        #    descendants() walk on Windows: deduplicate by runtime_id and bind to the popup HWND.
+        s_main = types.SimpleNamespace(
+            name="sidebar", element_info=types.SimpleNamespace(runtime_id=(42, 100, 4, 1))
+        )
+        s_popup_in_popup = types.SimpleNamespace(
+            name="settings-own", element_info=types.SimpleNamespace(runtime_id=(42, 200, 4, 1))
+        )
+        s_popup_in_owner = types.SimpleNamespace(
+            name="settings-dup", element_info=types.SimpleNamespace(runtime_id=(42, 200, 4, 1))
+        )
+        mod, _, _, _ = load_windows_module_with_stubs(
+            top_windows=[100, 200],
+            child_map={100: [], 200: []},
+            class_map={100: "Chrome_WidgetWin_1", 200: "Chrome_WidgetWin_1"},
+            uia_surfaces={100: [s_main, s_popup_in_owner], 200: [s_popup_in_popup]},
+            owner_map={200: 100},
+        )
+        d = mod.DesktopInput(4242, require_remote=True)
+        self.assertEqual(d.roots(), [s_main, s_popup_in_popup])
+        self.assertEqual(d.foreground_roots(100), [s_main])
+        self.assertEqual(d.foreground_roots(200), [s_popup_in_popup])
+
     def test_windows_py_require_remote_anti_fallback_and_has_remote_root(self):
         local_cls = "mb" + "ui"
 
@@ -954,6 +1004,68 @@ class WinRemoteAxTest(unittest.TestCase):
                         profiles_mod.verify_win_remote_dlls(exe)
                 finally:
                     target.write_bytes(saved_bytes)
+
+            # Verify expected_win_remote_host() host-mode assertion matrix and win_candidate helpers.
+            self.assertTrue(profiles_mod.expected_win_remote_host("enable", False))
+            self.assertFalse(profiles_mod.expected_win_remote_host("disable", True))
+            self.assertTrue(profiles_mod.expected_win_remote_host("default", True, local_lib_override=False))
+            self.assertFalse(profiles_mod.expected_win_remote_host("default", True, local_lib_override=True))
+            self.assertFalse(profiles_mod.expected_win_remote_host("default", False, local_lib_override=False))
+
+            win_cand = profiles_mod.win_candidate
+            self.assertFalse(win_cand.host_defaults_remote(exe))
+            (app_dir / "chrome.dll").write_bytes(b"prefix ZAN_WIN_REMOTE_DEFAULT_V1 suffix")
+            self.assertTrue(win_cand.host_defaults_remote(exe))
+
+            m25 = app_dir / "manifest-25.json"
+            m25.write_text('{"engineVersion":"0.5.25-m159.0.8154.113"}', encoding="utf-8")
+            self.assertEqual(win_cand.libraries(m25), ("zan_invar_shell.dll",))
+            m26 = app_dir / "manifest-26.json"
+            m26.write_text('{"engineVersion":"0.5.26-m159.0.8154.113"}', encoding="utf-8")
+            self.assertEqual(win_cand.libraries(m26), ("zan_remote.dll", "zan_invar_gpu.dll"))
+
+            # N3 guard: staging remote DLLs onto a host WITHOUT ZAN_WIN_REMOTE_DEFAULT_V1
+            # must fail loud in default mode, while explicit_remote=True (or a host WITH the
+            # marker) succeeds.
+            from unittest import mock
+            cand_dir = app_dir / "cand"
+            cand_dir.mkdir()
+            (cand_dir / "zan_remote.dll").write_bytes(b"new-remote-bytes")
+            (cand_dir / "zan_invar_gpu.dll").write_bytes(b"new-gpu-bytes")
+            host_dir = app_dir / "host_no_marker"
+            host_dir.mkdir()
+            host_exe = host_dir / "chrome.exe"
+            host_exe.write_bytes(b"host-exe")
+            (host_dir / "chrome.dll").write_bytes(b"host-dll-no-marker")
+            (host_dir / "zan_invar_shell.dll").write_bytes(b"old-shell")
+            (host_dir / "zan_remote.dll").write_bytes(b"old-remote")
+            (host_dir / "zan_invar_gpu.dll").write_bytes(b"old-gpu")
+            with mock.patch.object(win_cand.sys, "platform", "win32"), \
+                    mock.patch.object(win_cand, "libraries", return_value=(win_cand.REMOTE, win_cand.GPU)):
+                with self.assertRaisesRegex(RuntimeError, "ZAN_WIN_REMOTE_DEFAULT_V1"):
+                    with win_cand.candidate(host_exe, cand_dir / "zan_remote.dll", explicit_remote=False):
+                        pass
+                with win_cand.candidate(host_exe, cand_dir / "zan_remote.dll", explicit_remote=True) as (b_exp, ov_exp):
+                    self.assertIsNone(ov_exp)
+                    self.assertEqual(b_exp.with_name("zan_remote.dll").read_bytes(), b"new-remote-bytes")
+                (host_dir / "chrome.dll").write_bytes(b"host-dll ZAN_WIN_REMOTE_DEFAULT_V1 end")
+                with win_cand.candidate(host_exe, cand_dir / "zan_remote.dll", explicit_remote=False) as (b_ok, ov_ok):
+                    self.assertIsNone(ov_ok)
+                    self.assertEqual(b_ok.with_name("zan_remote.dll").read_bytes(), b"new-remote-bytes")
+
+            # P2: install_libraries retries transient PermissionError on os.replace.
+            real_replace = win_cand.os.replace
+            attempts = {"n": 0}
+            def flaky_replace(src, dst):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise PermissionError("transient DLL lock")
+                return real_replace(src, dst)
+            with mock.patch.object(win_cand.os, "replace", side_effect=flaky_replace), \
+                    mock.patch.object(win_cand.time, "sleep", return_value=None):
+                win_cand.install_libraries(host_dir, cand_dir / "zan_remote.dll")
+            self.assertGreaterEqual(attempts["n"], 3)
+            self.assertEqual((host_dir / "zan_remote.dll").read_bytes(), b"new-remote-bytes")
 
 
 if __name__ == "__main__":

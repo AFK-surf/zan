@@ -5,6 +5,9 @@
 
 #include "base/files/file_path.h"
 #include "build/build_config.h"
+#if BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_remote_win_policy.h"
+#endif
 
 namespace zan {
 
@@ -46,6 +49,10 @@ base::FilePath GetInvarLibraryPath();
 #if BUILDFLAG(IS_WIN)
 bool HasExplicitInvarLibSwitch();
 bool HasExplicitRemoteLibSwitch();
+bool IsWinGpuDisabledBySwitch();
+WinRemoteEnvConfig BuildWinRemoteEnvConfig(const base::FilePath& remote_dll,
+                                           const base::FilePath& gpu_dll,
+                                           bool gpu_compositing_available);
 base::FilePath GetRemoteLibraryPath();
 base::FilePath GetGpuReplayLibraryPath();
 #endif

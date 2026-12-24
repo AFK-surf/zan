@@ -492,6 +492,10 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         self.assertEqual(rewritten["package"], orig["package"])
         self.assertNotIn("dev-dependencies", rewritten)
         self.assertEqual(rewritten["link"]["windows"]["c_sources"], ["../../native/zan_remote_win.cpp"])
+        self.assertNotIn("-DZAN_TEST_ACTION_TRACE", rewritten["link"]["windows"]["cc_flags"])
+
+        rewritten_trace = tomllib.loads(build_win_remote.render_remote_pion_toml(raw, trace=True))
+        self.assertIn("-DZAN_TEST_ACTION_TRACE", rewritten_trace["link"]["windows"]["cc_flags"])
 
     def test_remote_verify_rejects_extra_exports_and_gpu_imports(self):
         dll = self.root / "zan_remote.dll"

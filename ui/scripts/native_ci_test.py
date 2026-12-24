@@ -799,8 +799,8 @@ class NativeCI(unittest.TestCase):
         self.assertEqual(envs[1].get("ZAN_RUNTIME_INVENTORY_OUT"), env["INVENTORY"])
         self.assertEqual(cmds[2][:4], ["mock-pionc", "build", "--no-main", "--emit-cdylib"])
         self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", envs[2])
-        self.assertEqual(cmds[3], ["mock-py", "-B", "ui/scripts/real_browser/build_trace.py", "--inventory", env["INVENTORY"]])
-        self.assertEqual(cmds[4], ["mock-py", "-B", "ui/scripts/build-win-remote.py", "--out", os.path.join("ui", "out", "zan_remote.dll")])
+        self.assertEqual(cmds[3], ["mock-py", "-B", "ui/scripts/build-win-remote.py", "--out", os.path.join("ui", "out", "zan_remote.dll")])
+        self.assertEqual(cmds[4], ["mock-py", "-B", "ui/scripts/real_browser/build_trace.py", "--inventory", env["INVENTORY"]])
         self.assertEqual(cmds[5], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--resolve-gpu-native-dir"])
         self.assertEqual(cmds[6][0], "mock-clang")
         self.assertIn("-Wl,/STACK:16777216", cmds[6])
@@ -864,8 +864,8 @@ class NativeCI(unittest.TestCase):
         self.assertNotIn("ignored line", out)
         self.assertIn("WIN_CI_LANES:", out)
         # Timing output is deterministic regardless of thread scheduling.
-        self.assertRegex(out, r"LANE_A_STEPS: shell_ui [0-9.]+s, zan_shell [0-9.]+s, dll [0-9.]+s, build_trace [0-9.]+s, "
-                              r"remote_dll [0-9.]+s, gpu_native_fetch [0-9.]+s, win_embed_smoke\.c [0-9.]+s, dumpbin [0-9.]+s, smoke_r1 [0-9.]+s, "
+        self.assertRegex(out, r"LANE_A_STEPS: shell_ui [0-9.]+s, zan_shell [0-9.]+s, dll [0-9.]+s, remote_dll [0-9.]+s, "
+                              r"build_trace [0-9.]+s, gpu_native_fetch [0-9.]+s, win_embed_smoke\.c [0-9.]+s, dumpbin [0-9.]+s, smoke_r1 [0-9.]+s, "
                               r"smoke_r2 [0-9.]+s, smoke_r3 [0-9.]+s, gpu_dlls [0-9.]+s, "
                               r"iv_wire\.c [0-9.]+s, remote_ops\.c [0-9.]+s, remote_win_gpu_test\.cpp [0-9.]+s, remote_win_gpu_test\.link [0-9.]+s, "
                               r"smoke [0-9.]+s, gpu_build [0-9.]+s, parallel_wall [0-9.]+s, remote_win_gpu_test [0-9.]+s\n")

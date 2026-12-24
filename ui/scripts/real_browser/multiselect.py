@@ -306,8 +306,9 @@ def main():
     from profiles import mac_executable
     exe = mac_executable(args.exe) if args.exe.suffix == ".app" else args.exe
     lib = args.ui.resolve(strict=True) if args.ui else None
-    import mac_candidate
-    with mac_candidate.candidate(exe.resolve(strict=True), lib) as (exe, lib):
+    import mac_candidate, win_candidate
+    candidate_ctx = win_candidate.candidate if sys.platform == "win32" else mac_candidate.candidate
+    with candidate_ctx(exe.resolve(strict=True), lib) as (exe, lib):
         run(exe, lib)
 
 
