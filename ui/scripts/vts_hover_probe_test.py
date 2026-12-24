@@ -6221,7 +6221,7 @@ class ZanOverlayWidget {
     active_ = false;
     return true;
   }
-  bool ClosePopup(const std::string& reason) {
+  bool ClosePopup(const std::string& reason, bool = false) {
     if (!popup_owner_.generation) return false;
     ++close_calls;
     last_close_reason = reason;

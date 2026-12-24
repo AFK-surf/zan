@@ -12,6 +12,7 @@ let CTX_FOOT_GAP : Double = 6.0
 /// requests focus restoration; the caller owns the originating node or surface. `own_window`: the surface is the
 /// menu's own transparent window (the host's popup), nothing of the sidebar under the card. `held_by`: the card is
 /// laid out but not yet revealed (the host's popup may take the menu over before a frame of this one is seen).
+/// `field_close`: how the menu goes for a row that opens a field in the sidebar, where that is not as for any row.
 pub fn build_context_menu_surface(
   root : view::View,
   store : SidebarStore,
@@ -32,6 +33,7 @@ pub fn build_context_menu_surface(
   popup_state~ : Option[() -> Option[PopupMenuState]] = None,
   update_popup_bounds~ : Option[(PopupRect) -> Unit] = None,
   held_by~ : () -> Bool = fn() { false },
+  field_close~ : Option[() -> Unit] = None,
 ) -> Unit {
   let is_open = fn() -> Bool { kind_by() != "" }
   // (what the card shows and where it hangs are the menu's last one's while it leaves: it folds away whole, in place)
@@ -201,7 +203,7 @@ pub fn build_context_menu_surface(
             let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
               let _ = body.gap(view::Live::Is(CTX_ROW_GAP))
 
-              build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by, action_store~)
+              build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by, action_store~, field_close~)
               match extra_rows { Some(add_rows) => add_rows(body, list_max_h, kind_by, target_id_by), None => () }
             })
           })
@@ -243,7 +245,16 @@ fn build_tab_folder_menu_body(
   body : view::View, root : view::View, store : SidebarStore,
   kind_by : () -> String, target_id_by : () -> String, close : () -> Unit, keys_by : () -> Bool,
   action_store~ : () -> SidebarStore = fn() { store },
+  field_close~ : Option[() -> Unit] = None,
 ) -> Unit {
+  // (a row's field is its row's in the sidebar the menu was asked from, which has rows for the Space in use alone: the
+  // Library's columns ask this menu for another Space's folder or pin too, which has no field there to take the keys)
+  let close_to_row = fn(has_row : Bool) -> Unit {
+    match field_close {
+      Some(f) if has_row => f()
+      _ => close()
+    }
+  }
   // 1. Live Tab Context Menu (Zen-style 4 semantic groups)
   body.show(fn() { kind_by() == "tab" }, at_once=true, fn(tm : view::View) -> Unit {
     let arrows = sidebar_button_menu(tm)
@@ -539,14 +550,17 @@ fn build_tab_folder_menu_body(
         },
       )
     })
-    let pin_row = fn(shown : (TabItem) -> Bool, label : String, icon : String, run : (TabItem) -> Unit) -> Unit {
+    let pin_row_closing = fn(shut : () -> Unit, shown : (TabItem) -> Bool, label : String, icon : String, run : (TabItem) -> Unit) -> Unit {
       tm.show(fn() { get_tab() is Some(t) && t.pinned && shown(t) }, at_once=true, fn(w : view::View) -> Unit {
         sidebar_ctx_row(w, fn() { label }, fn() { icon }, fn() {
           let tab = signals::untracked(get_tab)
-          close()
+          shut()
           if tab is Some(t) { run(t) }
         })
       })
+    }
+    let pin_row = fn(shown : (TabItem) -> Bool, label : String, icon : String, run : (TabItem) -> Unit) -> Unit {
+      pin_row_closing(close, shown, label, icon, run)
     }
     let edits = fn(t : TabItem) -> Bool { store.snapshot.get().pin_edit_capable && t.essential_id == "" }
     pin_row(fn(t) { tab_pin_home(t) != "" }, "Reset Pinned Tab", shell_ui::ICON_UNDO, fn(t) { (store.invoke)("resetPinnedTab", json_obj_int("id", t.id)) })
@@ -556,7 +570,9 @@ fn build_tab_folder_menu_body(
       "Replace Pinned URL", shell_ui::ICON_LINK, fn(t) { (store.invoke)("replacePinnedUrl", json_obj_int("id", t.id)) },
     )
     // (a pin with no page yet has no record to name; its field is the row's: a split's half and the Icon Rail have none)
-    pin_row(
+    pin_row_closing(
+      // (a pin's field leaves the Library open, which stands over the sidebar's rows)
+      fn() { close_to_row(signals::untracked(get_tab) is Some(t) && action_store().visible_tab_ids.has(t.id) && !action_store().library_open.untracked()) },
       fn(t) { edits(t) && t.pinned_url != "" && !t.in_split && !action_store().sidebar_rail_active.get() },
       "Rename…", "pen", fn(t) { pin_rename_open(action_store(), t) },
     )
@@ -669,7 +685,7 @@ fn build_tab_folder_menu_body(
     fm.show(fn() { store.snapshot.get().folder_rename_capable && !action_store().sidebar_rail_active.get() }, at_once=true, fn(rn : view::View) -> Unit {
       sidebar_ctx_row(rn, fn() { "Rename…" }, fn() { "pen" }, fn() {
         let fid = signals::untracked(target_id_by)
-        close()
+        close_to_row(has_str_id(action_store().folder_ids.untracked(), fid))
         if fid != "" {
           folder_rename_open(action_store(), fid)
         }
@@ -677,7 +693,7 @@ fn build_tab_folder_menu_body(
     })
     sidebar_ctx_row(fm, fn() { "New Subfolder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
       let fid = signals::untracked(target_id_by)
-      close()
+      close_to_row(has_str_id(action_store().folder_ids.untracked(), fid))
       if fid != "" {
         zan_open_new_subfolder(action_store(), fid)
       }

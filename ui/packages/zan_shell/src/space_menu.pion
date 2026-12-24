@@ -117,12 +117,17 @@ fn build_space_menu_rows(
   manage_spaces : () -> Unit, change_icon : (String) -> Unit,
   close_menu~ : Option[() -> Unit] = None,
   action_store~ : () -> SidebarStore = fn() { store },
+  field_close~ : Option[() -> Unit] = None,
 ) -> Unit {
   body.show(fn() { kind_by() == "space" }, at_once=true, fn(sm : view::View) -> Unit {
     let arrows = sidebar_button_menu(sm)
     let close = match close_menu {
       Some(f) => f
       None => fn() { store.close_context_menu() }
+    }
+    let close_to_field = match field_close {
+      Some(f) => f
+      None => close
     }
     // (a row's press: the menu closed, then its act where the window is, or the window gone to the Space first; what
     // the window shows is as the sidebar the menu was opened in has it, the one that takes it there, known before
@@ -145,7 +150,7 @@ fn build_space_menu_rows(
     sm.show(fn() { own() && zan_space_can_edit(store, target_by()) }, at_once=true, fn(rw : view::View) -> Unit {
       sidebar_ctx_row(rw, fn() { "Rename…" }, fn() { "pen" }, fn() {
         let sid = target_by()
-        close()
+        close_to_field()
         zan_space_edit_open(action_store(), "sidebar", sid, SPACE_EDIT_ROW)
       })
     })
@@ -153,13 +158,13 @@ fn build_space_menu_rows(
     sm.show(fn() { own() && zan_space_can_edit(store, target_by()) }, at_once=true, fn(ci : view::View) -> Unit {
       sidebar_ctx_row(ci, fn() { "Change Icon…" }, fn() { shell_ui::ICON_STAR }, fn() {
         let sid = target_by()
-        close()
+        close_to_field()
         change_icon(sid)
       })
     })
     sm.show(own, at_once=true, fn(nf : view::View) -> Unit {
       sidebar_ctx_row(nf, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
-        close()
+        close_to_field()
         zan_open_new_folder(action_store())
       })
     })

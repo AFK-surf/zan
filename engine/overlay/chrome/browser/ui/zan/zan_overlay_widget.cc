@@ -623,7 +623,8 @@ base::Value ZanOverlayWidget::HandlePopup(
       if (!reason ||
           (*reason != "escape" && *reason != "outside" && *reason != "action"))
         return {};
-      return base::Value(ClosePopup(*reason));
+      const auto* keys = params.FindString("focus");
+      return base::Value(ClosePopup(*reason, keys && *keys == "sidebar"));
     }
     if (method != "popupUpdate")
       return {};
@@ -800,7 +801,8 @@ void ZanOverlayWidget::DismissPopup() {
     ClosePopup("dismiss");
 }
 
-bool ZanOverlayWidget::ClosePopup(const std::string& reason) {
+bool ZanOverlayWidget::ClosePopup(const std::string& reason,
+                                  bool field_in_sidebar) {
   if (!popup_owner_.generation)
     return false;
   base::DictValue event;
@@ -811,8 +813,8 @@ bool ZanOverlayWidget::ClosePopup(const std::string& reason) {
           last_overlay_request_.FindStringByDottedPath("popup.openerToken"))
     event.Set("openerToken", *token);
   const bool owned_input = CanFocusPopupWindowPlatform(widget_.get());
-  const bool restore = popup_owner_.ShouldRestoreFocus(reason, owned_input);
-  const auto focus = restore ? popup_owner_.focus : PopupFocusReturn::kNone;
+  const auto focus =
+      popup_owner_.FocusAfterClose(reason, field_in_sidebar, owned_input);
   const auto origin = popup_owner_.origin;
   popup_owner_.ClearPresented();
   RefreshPopupMouseAccess();

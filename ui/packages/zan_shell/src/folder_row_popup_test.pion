@@ -1,0 +1,238 @@
+///| The folder's field in its row, asked for from the host's popup (popupV1): the menu is another window's, and the
+///| row's field is the sidebar's, which takes the keys as that window gives them back.
+import "lg"
+import "ui"
+import "view"
+
+fn frp_snap(extra : String) -> String {
+  "{\"windowId\":\"A\",\"folderRenameCapable\":true,\"hostCaps\":{\"popupV1\":true},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":3," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+    "\"folders\":[{\"id\":\"f-alpha\",\"name\":\"Alpha\",\"spaceId\":\"sp-work\",\"collapsed\":false},{\"id\":\"f-beta\",\"name\":\"Beta\",\"spaceId\":\"sp-work\",\"collapsed\":false}]," +
+    "\"tabs\":[{\"id\":3,\"rowKey\":3,\"title\":\"TodayTab\",\"url\":\"https://td.example\",\"spaceId\":\"sp-work\",\"active\":true}]" + extra + "}"
+}
+
+///| One row of the host's popup picked as a person does: the sidebar asks for the menu from `open`, the host shows it
+///| in its own window (which takes the keys from the sidebar's), `item` is clicked there, and the host then hides the
+///| popup and tells the sidebar it closed (`frames_before_close`: the frames drawn between the click and the host's
+///| close, which it posts). The keys are the popup's window's: the host sends them to the sidebar's only where the
+///| row's close asked them for it (`"focus":"sidebar"`), which a row that opens a field there has to.
+fn frp_pick(
+  t : ui::Tester,
+  sb : SidebarStore,
+  ov : SidebarStore,
+  sb_calls : Array[(String, String)],
+  ov_calls : Array[(String, String)],
+  wid : Int,
+  gen : Int,
+  open : () -> Unit,
+  item : String,
+  frames_before_close : Int,
+  snap~ : (String) -> String = frp_snap,
+  field~ : Bool = true,
+) -> Unit {
+  let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+  sb_calls.clear()
+  open()
+  t.run_for(100.0)
+  debug_assert(sb_calls.length() > 0 && sb_calls[sb_calls.length() - 1].0 == "popupGeometry", item + ": the sidebar asks for the popup")
+  sb.track_invoke(1L, "popupGeometry")
+  sb.handle_invoke_reply(1L, true, area)
+  t.run_for(100.0)
+  let (method, raw) = sb_calls[sb_calls.length() - 1]
+  debug_assert(method == "popupOpen", item + ": the sidebar opens the popup: " + method)
+  let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":\{sb.surface_id},\"generation\":\{gen},\"workAreaLocalDip\":" + area + "}"
+  guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid popup packet") }
+  sb.track_invoke(2L, "popupOpen")
+  sb.handle_invoke_reply(2L, true, gen.to_string())
+  t.set_window_beside_size(wid, menu.bounds.w.to_double(), menu.bounds.h.to_double())
+  ov.apply_snapshot(parse_snapshot_json(snap(",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":\{gen},\"popup\":" + packet + "}")))
+  t.set_window_state(wid, true, true)
+  t.run_for(200.0)
+  debug_assert(sb.popup.presented.untracked(), item + ": the host's popup has the menu")
+  ov_calls.clear()
+  t.in_window(wid, fn() { t.click(view::Role::Button, label=item) })
+  debug_assert(ov_calls.length() > 0 && ov_calls[ov_calls.length() - 1].0 == "popupClose" && ov_calls[ov_calls.length() - 1].1.contains("\"reason\":\"action\""), item + ": the row closes the popup")
+  debug_assert(ov_calls[ov_calls.length() - 1].1.contains("\"focus\":\"sidebar\"") == field, item + (if field { ": the row asks the keys for the sidebar, where its field is: " } else { ": the row leaves the keys to the host, the sidebar having no field for it: " }) + ov_calls[ov_calls.length() - 1].1)
+  for _ in 0..<frames_before_close { t.frame(ms=16.0) }
+  // (what a host that sends typed text by whether a field takes it goes by: said by the sidebar's own frame, its
+  // window not in front)
+  debug_assert(!field || frames_before_close == 0 || (t.ime().0 && !t.ime_owed(0)), item + ": the sidebar has told its host a field takes the keys there, while the popup's window still holds them")
+  ov.apply_snapshot(parse_snapshot_json(snap("")))
+  t.set_window_state(wid, false, false)
+  t.set_window_state(0, true, true)
+  sb.apply_snapshot(parse_snapshot_json(snap(",\"popupClosed\":{\"popupId\":\"" + menu.id + "\",\"openerToken\":\"" + menu.id + "\",\"generation\":\{gen},\"reason\":\"action\",\"restoreFocus\":false}")))
+  t.run_for(200.0)
+  debug_assert(!sb.popup.presented.untracked() && sb.context_menu_kind.untracked() == "", item + ": the popup is closed")
+  debug_assert(t.ime().0 == field && !t.ime_owed(0), item + ": the sidebar's host knows whether a field takes the keys there as it gives them back")
+}
+
+test "A folder's field asked for from the host's popup takes the keys as the popup closes: New Folder, Rename and New Subfolder" {
+  with_zan_test_globals(fn() {
+    for frames in [0, 2] {
+      let sb_calls : Array[(String, String)] = []
+      let ov_calls : Array[(String, String)] = []
+      let sb = SidebarStore::new(7201, fn(m, p) { sb_calls.push((m, p)) }, fn(_, _, _, _) { () })
+      let ov = SidebarStore::new(7202, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
+      sb.apply_snapshot(parse_snapshot_json(frp_snap("")))
+      ov.apply_snapshot(parse_snapshot_json(frp_snap("")))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sb) }, w=240.0, h=720.0, theme=lg::ui_theme, windows_beside=true)
+      ui::set_window_tree(fn(_id : Int, _what : String) {
+        fn(root : view::View) -> Unit { build_overlay_view(root, ov) }
+      })
+      t.run_for(200.0)
+      let wid = ui::window_open_here("popup")
+      debug_assert(wid > 0, "the popup's window opens")
+      t.set_window_state(wid, false, false)
+      t.set_window_state(0, true, true)
+      t.run_for(100.0)
+
+      // 1. `+` → New Folder.
+      frp_pick(t, sb, ov, sb_calls, ov_calls, wid, 11, fn() { t.click(view::Role::Button, label="Create New") }, "New Folder", frames)
+      debug_assert(sb.new_folder_open.untracked(), "New Folder opens its row (frames=\{frames})")
+      t.type_text("Docs")
+      debug_assert(sb.new_folder_field.text() == "Docs", "New Folder's field takes the keys (frames=\{frames}): '" + sb.new_folder_field.text() + "', focus=" + t.focus_said())
+      t.key(ui::key_escape)
+      t.run_for(100.0)
+      debug_assert(!sb.new_folder_open.untracked(), "Escape leaves New Folder")
+
+      // 2. A folder's menu → Rename….
+      let alpha = t.get(view::Role::Button, label="Alpha").rect
+      frp_pick(t, sb, ov, sb_calls, ov_calls, wid, 12, fn() { t.right_click(alpha.0 + 40.0, alpha.1 + alpha.3 / 2.0) }, "Rename Alpha", frames)
+      debug_assert(sb.folder_rename.at.has("f-alpha"), "Rename… opens the row's field (frames=\{frames})")
+      t.type_text("Zed")
+      debug_assert(sb.folder_rename.name.text() == "Zed", "Rename's field takes the keys, its name selected (frames=\{frames}): '" + sb.folder_rename.name.text() + "', focus=" + t.focus_said())
+      t.key(ui::key_escape)
+      t.run_for(100.0)
+      debug_assert(!sb.folder_rename.at.has("f-alpha"), "Escape leaves Rename")
+
+      // 3. A folder's menu → New Subfolder.
+      frp_pick(t, sb, ov, sb_calls, ov_calls, wid, 13, fn() { t.right_click(alpha.0 + 40.0, alpha.1 + alpha.3 / 2.0) }, "New Subfolder in Alpha", frames)
+      debug_assert(sb.new_folder_open.untracked() && sb.new_folder_parent_id.untracked() == "f-alpha", "New Subfolder opens its row (frames=\{frames})")
+      t.type_text("Specs")
+      debug_assert(sb.new_folder_field.text() == "Specs", "New Subfolder's field takes the keys (frames=\{frames}): '" + sb.new_folder_field.text() + "', focus=" + t.focus_said())
+      t.key(ui::key_escape)
+      t.run_for(100.0)
+      t.dispose()
+    }
+  })
+}
+
+///| Three Spaces, the first in use: a folder and a pin in it, and a folder and a pin in the second.
+fn frp_lib_snap(extra : String) -> String {
+  "{\"windowId\":\"A\",\"pinEditCapable\":true,\"folderRenameCapable\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":12,\"sidebarWidth\":240,\"sidebarPushDocked\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720," +
+    "\"hostCaps\":{\"popupV1\":true,\"sidebarPushV1\":true,\"updateSpaceV1\":true,\"reorderSpacesV1\":true}," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]," +
+    "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-c\",\"name\":\"Reading\",\"profileId\":\"Default\"}]," +
+    "\"folders\":[{\"id\":\"f-proj\",\"name\":\"Projects\",\"spaceId\":\"sp-a\",\"collapsed\":false},{\"id\":\"f-design\",\"name\":\"Design\",\"spaceId\":\"sp-b\",\"collapsed\":false}]," +
+    "\"tabs\":[" +
+      "{\"id\":11,\"title\":\"Dashboard\",\"pinnedUrl\":\"https://dash.example.com/\",\"url\":\"https://dash.example.com/\",\"pinned\":true,\"spaceId\":\"sp-a\"}," +
+      "{\"id\":12,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com/\",\"spaceId\":\"sp-a\"}," +
+      "{\"id\":21,\"title\":\"Inbox\",\"pinnedUrl\":\"https://inbox.example.com/\",\"url\":\"https://inbox.example.com/\",\"pinned\":true,\"spaceId\":\"sp-b\"}," +
+      "{\"id\":22,\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"spaceId\":\"sp-b\"}" +
+    "]" + extra + "}"
+}
+
+///| The Library's columns open the same menus on every Space's rows, and the sidebar has rows (so fields) for the Space
+///| in use alone: a row picked for another Space's folder or pin has no field to send the keys to, and its close must
+///| leave them where the host puts them, or the sidebar would hold keys nothing in it takes. A folder's field closes
+///| the Library to show its row; a pin's leaves it open over the rows, so it has none either.
+test "From a Library column, a row of the host's popup asks the keys for the sidebar only where the sidebar shows the row its field is in" {
+  with_zan_test_globals(fn() {
+    // (the column, the row asked from, the menu's row, whether the sidebar has a field for it)
+    let picks : Array[(String, String, String, Bool)] = [
+      ("Space Work Column", "Design", "Rename Design", false),
+      ("Space Work Column", "Design", "New Subfolder in Design", false),
+      ("Space Work Column", "Inbox", "Rename…", false),
+      ("Space Home Column", "Projects", "Rename Projects", true),
+      ("Space Home Column", "Projects", "New Subfolder in Projects", true),
+      ("Space Home Column", "Dashboard", "Rename…", false),
+    ]
+    let mut gen = 30
+    for pick in picks {
+      let (column, from, item, field) = pick
+      gen += 1
+      let sb_calls : Array[(String, String)] = []
+      let ov_calls : Array[(String, String)] = []
+      let sb = SidebarStore::new(7204, fn(m, p) { sb_calls.push((m, p)) }, fn(_, _, _, _) { () })
+      let ov = SidebarStore::new(7205, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
+      sb.apply_snapshot(parse_snapshot_json(frp_lib_snap("")))
+      ov.apply_snapshot(parse_snapshot_json(frp_lib_snap("")))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sb) }, w=960.0, h=720.0, theme=lg::ui_theme, windows_beside=true)
+      ui::set_window_tree(fn(_id : Int, _what : String) {
+        fn(root : view::View) -> Unit { build_overlay_view(root, ov) }
+      })
+      t.run_for(200.0)
+      let wid = ui::window_open_here("popup")
+      t.set_window_state(wid, false, false)
+      t.set_window_state(0, true, true)
+      t.run_for(100.0)
+      lib_cols_open(t)
+      let (x, y, w, h) = t.get(view::Role::Button, label=from, within=t.get(view::Role::Group, label=column)).rect
+      frp_pick(t, sb, ov, sb_calls, ov_calls, wid, gen, fn() { t.right_click(x + w / 2.0, y + h / 2.0) }, item, 0, snap=frp_lib_snap, field~)
+      if field {
+        t.type_text("Zed")
+        let typed = sb.folder_rename.name.text() == "Zed" || sb.new_folder_field.text() == "Zed" || sb.pin_rename.name.text() == "Zed"
+        debug_assert(typed, column + " / " + item + ": the field the row opened takes the keys, focus=" + t.focus_said())
+      } else {
+        debug_assert(t.focus_said() == "none", column + " / " + item + ": no field of the sidebar's took the focus: " + t.focus_said())
+      }
+      t.dispose()
+    }
+  })
+}
+
+///| The rows of the host's popup that open a field in the sidebar say so as they close it: the popup's window holds the
+///| keys, and only the host can send them to the sidebar's (a row with no field leaves them where the host puts them).
+test "A row of the host's popup that opens a field in the sidebar asks the keys for the sidebar as it closes; no other row does" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(7203, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let snap = fn(extra : String) {
+      "{\"windowId\":\"A\",\"folderRenameCapable\":true,\"pinEditCapable\":true,\"hostCaps\":{\"popupV1\":true,\"updateSpaceV1\":true},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":3," +
+        "\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+        "\"folders\":[{\"id\":\"f-alpha\",\"name\":\"Alpha\",\"spaceId\":\"sp-work\",\"collapsed\":false}]," +
+        "\"tabs\":[{\"id\":3,\"rowKey\":3,\"title\":\"TodayTab\",\"url\":\"https://td.example\",\"spaceId\":\"sp-work\",\"active\":true}," +
+        "{\"id\":4,\"rowKey\":4,\"title\":\"Pin\",\"url\":\"https://pin.example/\",\"pinnedUrl\":\"https://pin.example/\",\"pinned\":true,\"spaceId\":\"sp-work\"}]" + extra + "}"
+    }
+    let anchor = PopupRect::{ x: 218, y: 130, w: 0, h: 0 }
+    let pop_w = 196 + 2 * POPUP_MENU_SHADOW
+    let bounds = PopupRect::{ x: 218 - POPUP_MENU_SHADOW, y: 130 - POPUP_MENU_SHADOW, w: pop_w, h: 600 }
+    store.apply_snapshot(parse_snapshot_json(snap("")))
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=pop_w.to_double(), h=600.0, theme=lg::ui_theme)
+    let mut gen = 20
+    // (kind, target, the row, whether it opens a field in the sidebar)
+    let rows : Array[(String, String, String, Bool)] = [
+      ("create", "create", "New Folder", true),
+      ("folder", "f-alpha", "Rename Alpha", true),
+      ("folder", "f-alpha", "New Subfolder in Alpha", true),
+      ("create", "create", "New Space", true),
+      ("space", "sp-work", "Rename…", true),
+      ("space", "sp-work", "New Folder", true),
+      ("space", "sp-work", "Change Icon…", true),
+      ("tab", "4", "Rename…", true),
+      ("create", "create", "New Tab", false),
+      ("tab", "3", "Mute Tab", false),
+      ("space", "sp-work", "Manage Spaces…", false),
+    ]
+    for row in rows {
+      let (kind, target, item, field) = row
+      gen += 1
+      let raw = popup_open_json("item", "opener", kind, target, false, anchor, bounds)
+      let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":\{gen},\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+      store.apply_snapshot(parse_snapshot_json(snap(",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":\{gen},\"popup\":" + packet + "}")))
+      t.run_for(200.0)
+      calls.clear()
+      t.click(view::Role::Button, label=item)
+      let closes : Array[String] = []
+      for call in calls { if call.0 == "popupClose" { closes.push(call.1) } }
+      let said = kind + " / " + item
+      debug_assert(closes.length() == 1 && closes[0].contains("\"reason\":\"action\"") && closes[0].contains("\"generation\":\{gen}"), said + ": the row closes the popup once, as an action (\{closes.length()})")
+      debug_assert(closes[0].contains("\"focus\":\"sidebar\"") == field, said + ": " + (if field { "asks the keys for the sidebar" } else { "leaves the keys to the host" }) + ": " + closes[0])
+      store.apply_snapshot(parse_snapshot_json(snap("")))
+      zan_close_inline_creators(store)
+      store.library_open.set(false)
+      t.run_for(200.0)
+    }
+    t.dispose()
+  })
+}

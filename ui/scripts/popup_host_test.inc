@@ -243,7 +243,7 @@ struct ZanOverlayWidget {
   void FocusInvarSurface(bool) {}
   void KickVsyncPump() {}
   base::Value HandlePopup(const std::string&, const base::DictValue&, PopupSurface, const PopupOrigin&, const gfx::Rect&, const gfx::Point&);
-  bool ClosePopup(const std::string&);
+  bool ClosePopup(const std::string&, bool = false);
   void DismissPopup();
   uint64_t surface_instance_ = 1;
   PopupSurface surface() const { return {invar_surface_id_, surface_instance_}; }
@@ -252,7 +252,8 @@ struct ZanOverlayWidget {
   std::vector<std::unique_ptr<tabs::ScopedAcceptMouseEventsWhileWindowInactive>> popup_mouse_access_;
   bool CanPresentPopup() const { return browser.focused || widget_->focused; }
   int transfers=0;
-  void ReleasePopupKeyboard(bool) { ++transfers; }
+  bool keys_to_sidebar=false;
+  void ReleasePopupKeyboard(bool to_sidebar) { ++transfers; keys_to_sidebar=to_sidebar; }
   std::string window_id_="one";
   int invar_surface_id_=2;
   uint64_t overlay_open_seq_=0, root_revision_=0;
@@ -520,6 +521,26 @@ void Run() {
       const auto transfers=w.transfers;
       assert(invoke(w,"popupClose",2).value && !w.sidebar.restored() && w.transfers==transfers+1);
     }
+    // A row that opened a field in the sidebar closes its menu with the keys
+    // going there, wherever they were before the menu. Only its own close
+    // may ask: a press outside the menu leaves them where they fall.
+    for (auto reason : {"action","outside"}) for (bool started_in_sidebar : {false, true}) {
+      const bool row = std::string_view(reason)=="action";
+      bool sidebar_keys=false, page_focusin=false;
+      ZanInvarLoader::focused=started_in_sidebar;
+      w.sidebar.host.on_focus=[&] { sidebar_keys=true; ZanInvarLoader::focused=true; };
+      auto original_hide=w.widget_->on_hide;
+      w.widget_->on_hide=[&] { page_focusin=!sidebar_keys; original_hide(); };
+      w.widget_->focused=true;
+      p.Set("generation",invoke(w,"popupOpen",1).value);
+      p.Set("reason",reason); p.Set("focus","sidebar");
+      assert(invoke(w,"popupClose",2).value && !w.visible);
+      assert(sidebar_keys==row && w.sidebar.restored()==row && w.keys_to_sidebar==row);
+      assert(page_focusin==!row);
+      w.widget_->on_hide=original_hide; w.sidebar.host.on_focus={};
+      p.strings.erase("focus");
+    }
+    ZanInvarLoader::focused=true;
     p.Set("generation",invoke(w,"popupOpen",1).value);
     p.Set("boundsLocalDip",RectDict({12,13,0,0}));
     assert(!invoke(w,"popupUpdate",2).value && !w.visible && !w.sidebar.restored());
