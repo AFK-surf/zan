@@ -183,7 +183,7 @@ fn msp_zoom_columns(sys : Int) -> Unit {
       debug_assert(msp_cells(t, reg) == cells && msp_wells(t, zoom_y) == wells, "the wells and buttons stay where they were at \{percent}%")
     }
     // Room between the name and the controls, as between any row's words and its keycaps.
-    let (name_w, _) = ui::host_words_measure("Zoom", view::WordsLook::{ ..view::words_plain, size: shell_ui::TX_FOOTNOTE }, -1.0, 1.0)
+    let (name_w, _) = ui::host_words_measure("Zoom", view::WordsLook::{ ..view::words_plain, size: zan_menu_font_size(), weight: zan_menu_font_weight() }, -1.0, 1.0)
     debug_assert(zoom.2 + name_w + CTX_ROW_ICON_GAP + CTX_ROW_TRAILING_GAP <= ox, "Zoom's name clears its controls")
 
     // Under the pointer a face 2pt inside the cell lights, held it deepens, let go it is as it was; the well never changes.
@@ -320,4 +320,40 @@ test "menu spacing: the page's menu measures its whole card and keeps a cut-shor
     debug_assert(t.contrast_faults().length() == 0, "page menu contrast: " + t.contrast_faults().join("; "))
     t.dispose()
   })
+}
+
+test "menu spacing: sidebar and page context menu typography aligns with system menus (macOS 13pt/500, Windows 13pt/400, iconless sidebar context menu)" {
+  for sys in [0, 3] {
+    with_zan_test_globals(fn() {
+      let want_weight = if sys == 0 { 500 } else { 400 }
+      // 1. Page context menu
+      let items = [page_menu_cmd(1, "Back"), page_menu_cmd(2, "Inspect")]
+      let state = signals::signal(PageMenuState::of(items, path=[0], epoch=1))
+      let want_h = page_menu_natural_card_height(items) + 2.0 * PAGE_MENU_SHADOW_PAD
+      let tp = ui::Tester::tree(fn(r : view::View) -> Unit { build_page_menu_level(r, state, fn(_, _) { () }) },
+        w=PAGE_MENU_MIN_W + 2.0 * PAGE_MENU_SHADOW_PAD, h=want_h, platform=sys, keys=sys, theme=lg::ui_theme)
+      tp.run_for(300.0)
+      let (_, by, _, bh) = tp.get(view::Role::Button, label="Back").rect
+      let (_, _, _, psize, pweight) = msp_lead(tp, "Back", by, bh)
+      debug_assert(psize == 13.0 && pweight == want_weight, "sys=\{sys} page menu: got \{psize}/\{pweight}, want 13.0/\{want_weight}")
+      debug_assert(tp.contrast_faults().length() == 0, "sys=\{sys} page menu contrast: " + tp.contrast_faults().join("; "))
+      tp.dispose()
+
+      // 2. Sidebar Space context menu (iconless)
+      let store = SidebarStore::new(5903 + sys, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let ts = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=sys, keys=sys, theme=lg::ui_theme)
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"A\",\"darkMode\":false,\"hostCaps\":{\"updateSpaceV1\":true},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-2\",\"name\":\"Play\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+      ))
+      ts.draw()
+      debug_assert(zan_open_space_menu(store, 40.0, 200.0), "space menu opens")
+      ts.run_for(300.0)
+      let (_, ry, _, rh) = ts.get(view::Role::Button, label="Rename…").rect
+      let (six, _, _, ssize, sweight) = msp_lead(ts, "Rename…", ry, rh)
+      debug_assert(six < 0.0, "sys=\{sys} space menu has no leading icon (got x=\{six})")
+      debug_assert(ssize == 13.0 && sweight == want_weight, "sys=\{sys} space menu: got \{ssize}/\{sweight}, want 13.0/\{want_weight}")
+      debug_assert(ts.contrast_faults().length() == 0, "sys=\{sys} space menu contrast: " + ts.contrast_faults().join("; "))
+      ts.dispose()
+    })
+  }
 }

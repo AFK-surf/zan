@@ -270,7 +270,18 @@ test "macOS own-window menu: backdrop rect, appearance sync, solid fallback on r
     for dark in [false, true] {
       let state = signals::signal(PageMenuState::empty())
       let t = ui::Tester::tree(fn(r : view::View) -> Unit {
-        build_page_menu_level(r, state, fn(_, _) { () })
+        // Simulate macOS Dark Aqua NSGlassEffectView behind the transparent own-window card
+        // (synced via set_window_backdrop_appearance) so contrast_faults checks real rendered contrast.
+        if dark {
+          let _ = r.box(fn(bg : view::View) -> Unit {
+            let _ = bg.width(Some(300.0)).height(Some(320.0)).ground(0x2C2C2EFFL)
+            let _ = bg.box(fn(inner : view::View) -> Unit {
+              build_page_menu_level(inner, state, fn(_, _) { () })
+            })
+          })
+        } else {
+          build_page_menu_level(r, state, fn(_, _) { () })
+        }
       }, w=300.0, h=320.0, platform=0, keys=0, theme=lg::ui_theme)
       let accept = signals::ref_new(true)
       let asked : Array[(Double, Double, Double, Double, Double)] = []

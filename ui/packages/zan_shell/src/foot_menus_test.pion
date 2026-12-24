@@ -251,9 +251,11 @@ test "menus: Move to Folder's list shows 1, 2 and 5 folders whole, and scrolls p
       for i in 0..<shown {
         let (rx, ry, rw, rh) = t.get(view::Role::Button, label="Move to Folder F\{i}").rect
         debug_assert(rh == CTX_ROW_H, "\{n} folders: row \{i} is \{CTX_ROW_H}pt (got \{rh})")
+        // (row is clear at rest and iconless; hover it so its row fill enters drawn_instances with the list's clip)
+        t.move_to(rx + rw / 2.0, ry + rh / 2.0)
+        t.run_for(150.0)
         let mut whole = false
         for a in t.drawn_instances() {
-          // (row is clear at rest over the glass card; verify its painted glyph/text lies whole inside the list's clip)
           if a[0] >= rx - 0.5 && a[1] >= ry - 0.5 && a[0] + a[2] <= rx + rw + 0.5 && a[1] + a[3] <= ry + rh + 0.5 &&
             a[2] > 0.0 && a[3] > 0.0 && a[16] <= rx && a[17] <= ry && a[18] >= rx + rw && a[19] >= ry + rh { whole = true }
         }

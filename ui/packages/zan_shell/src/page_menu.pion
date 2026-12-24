@@ -652,8 +652,7 @@ fn page_menu_row(
       lg::alpha(lg::surface_for(d).ink, if d { 0.36 } else { 0.38 })
     }
     let ink = fn() -> Int64 {
-      let s = lg::surface_for(dark())
-      if it.enabled { s.ink } else { disabled_ink() }
+      if it.enabled { zan_menu_ink(dark()) } else { disabled_ink() }
     }
     let ink2 = fn() -> Int64 {
       let d = dark()
@@ -665,7 +664,7 @@ fn page_menu_row(
     }
     let _ = b.box(fn(lbl : view::View) -> Unit {
       let _ = lbl.grow(1.0).shrink(1.0).min_width(Some(0.0)).clips(true).points(false)
-      let _ = <ui::Text in={lbl} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{ink()} text={it.label} />.allow_ellipsis(true)
+      let _ = <ui::Text in={lbl} size={zan_menu_font_size()} weight={zan_menu_font_weight()} lines={1} color_by=>{ink()} text={it.label} />.allow_ellipsis(true)
     })
     if it.accel != "" {
       let _ = b.box(fn(tr : view::View) -> Unit {

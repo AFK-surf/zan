@@ -78,10 +78,10 @@ test "space_tip surface: macOS NSGlassEffectView light/dark tint, tight capsule 
     t.frame(ms=16.0)
     debug_assert(rects.length() == calls_before, "steady frames emit 0 extra backdrop calls")
 
-    // 3. Switch to dark mode -> #1C1C1E 63.5% wash + Dark appearance.
+    // 3. Switch to dark mode -> pure transparent NSGlassEffectView + Dark appearance.
     sig.set(st_parse(st_tip_json(dark=true, key="sp-2-dark")))
     t.run_for(50.0)
-    debug_assert(st_card_ground(t) == 0x1C1C1EA2L, "macOS dark glass wash is 0x1C1C1EA2L, got \{st_card_ground(t)}")
+    debug_assert(st_card_ground(t) == 0x00000000L, "macOS dark glass tint is 0x00000000L, got \{st_card_ground(t)}")
     debug_assert(apps[apps.length() - 1] == 1, "macOS Dark appearance applied")
     t.assert_shadow_clip(label="space_tip macOS dark")
 
