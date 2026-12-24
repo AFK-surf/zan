@@ -506,8 +506,8 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
     let line = fn() { let b = bo(); if b.enabled { boost_summary(b) } else { "Off · " + boost_summary(b) } }
     zan_lib_row(host, store, key_by, lit, fn() { key_by() + ", " + line() }, act,
       fn(b) { let _ = shell_ui::shell_favicon_tile(b, key_by, size=ZAN_LIB_TILE, awaits_cached=true, scope_by=fn() { store.favicon_scope.get() }) },
-      key_by, line, acts_w=fn() { 38.0 },
-      acts=fn(a) { let _ = shell_ui::sk_switch(a, fn() { bo().enabled }, fn(on) { boost_turn(store, signals::untracked(key_by), on) }, fn() { "Boost " + key_by() }) },
+      key_by, line, acts_w=fn() { 42.0 },
+      acts=fn(a) { let _ = a.padding(view::Live::Is((0.0, 0.0, 4.0, 0.0))); let _ = shell_ui::sk_switch(a, fn() { bo().enabled }, fn(on) { boost_turn(store, signals::untracked(key_by), on) }, fn() { "Boost " + key_by() }) },
     )
   } else {
     let ar = fn() { store.archived_signal(key_by()).get() }
@@ -767,7 +767,8 @@ pub fn build_zan_library(
           // (at the buttons' middle; as far from the top as from the sidebar's end where that is more, a floating
           // sidebar's own corner beside it)
           let (pad, row) = top_row()
-          (dmath::max(0.0, lights), pad + dmath::max(trailing(), (row - ZAN_LIB_HEAD_H) / 2.0), 0.0, 0.0)
+          // (its ends over those of the rows' words and tiles, as a row insets them)
+          (dmath::max(12.0, lights), pad + dmath::max(trailing(), (row - ZAN_LIB_HEAD_H) / 2.0), 10.0, 0.0)
         }))
         shell_ui::shell_search_bar(hd, ff, fn() { "Search " + zan_lib_section(shown.get()).1 + "…" }, "Search Library", on_field=fn(f : view::View) {
           field_v.v = Some(f)
