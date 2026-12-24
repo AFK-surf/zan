@@ -240,3 +240,38 @@ test "build_settings_panel: shell_instant_close settles dormant immediately on E
     t.dispose()
   })
 }
+
+test "build_settings_panel: the close button is as far from the pane's side as from its top" {
+  test_state::isolated(fn() {
+    let open = signals::signal(true)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_settings_panel(
+          root,
+          SettingsPanelProps::{
+            open: fn() { open.get() },
+            dark: fn() { true },
+            active_tab: signals::signal(SETTINGS_TAB_GENERAL),
+            filter_field: None,
+            on_close: fn() -> Unit { open.set(false) },
+          },
+        )
+      },
+      w=1280.0,
+      h=720.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(300.0)
+    t.draw()
+
+    // The pane lies SP_8 inside the dialog on every side.
+    let (dx, dy, dw, _) = t.get(view::Role::Dialog, label="Settings").rect
+    let (cx, cy, cw, _) = t.get(view::Role::Button, label="Close Settings").rect
+    let top = cy - dy - SP_8
+    let side = dx + dw - SP_8 - (cx + cw)
+    debug_assert((top - side).abs() < 0.5, "close button must sit evenly in the pane's corner, got top=\{top} side=\{side}")
+    debug_assert((top - SP_16).abs() < 0.5, "close button must sit SP_16 inside the pane, got \{top}")
+
+    t.dispose()
+  })
+}

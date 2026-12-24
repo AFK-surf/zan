@@ -1324,7 +1324,8 @@ pub fn build_settings_panel(
                 .rigid()
                 .lies_along(view::Live::Is(view::Lies::Middle))
                 .margin(view::Live::Is((SP_0, SP_8, SP_0, SP_0)))
-                .padding(view::Live::Is((SP_20, SP_0, SP_8, SP_0)))
+                // (the close button as far from the pane's side as from its top: the 8pt margin and the band's 8pt)
+                .padding(view::Live::Is((SP_20, SP_0, SP_16, SP_0)))
                 let _ = shell_panel_header(hdr, fn() { sp_category(cats, props.active_tab.get()).name }, "Close Settings", close_now, trailing=fn(tr : view::View) -> Unit {
                   match shortcuts {
                     Some(h) => sp_shortcuts_reset(tr, fn() { props.active_tab.get() == SETTINGS_TAB_SHORTCUTS }, h)
