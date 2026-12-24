@@ -55,7 +55,7 @@ constexpr uint32_t kRemoteSurfaces =
     ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN |
     ZAN_REMOTE_NTP | ZAN_REMOTE_PEEK_RAIL | ZAN_REMOTE_TOAST |
     ZAN_REMOTE_DRAG_CARD | ZAN_REMOTE_TOP_TOOLBAR | ZAN_REMOTE_SPLIT_HEADER |
-    ZAN_REMOTE_SPACE_TIP;
+    ZAN_REMOTE_SPACE_TIP | ZAN_REMOTE_DOWNLOAD_FLIGHT;
 
 using Action = gpu::mojom::ZanFrameAction;
 using Lease = ZanRemoteLease;
@@ -1415,7 +1415,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
         loader->capabilities_ |= ZAN_INVAR_CAP_SPACE_TIP;
       loader->capabilities_ |= RemoteHost::Get().ui_capabilities() &
                                (ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL |
-                                ZAN_INVAR_CAP_FOLDER_DELETE_ASK);
+                                ZAN_INVAR_CAP_FOLDER_DELETE_ASK |
+                                ZAN_INVAR_CAP_DOWNLOAD_FLIGHT);
       loader->loaded_ = true;
     }
   }
