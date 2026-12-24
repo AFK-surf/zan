@@ -1410,7 +1410,11 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
                   overlay_hwnd && ::IsWindow(overlay_hwnd) && cur_focus &&
                   (cur_focus == overlay_hwnd ||
                    ::IsChild(overlay_hwnd, cur_focus));
-              if (!cur_focus || focus_stuck_on_overlay) {
+              const bool focus_stuck_on_member_root =
+                  target_root_hwnd && target_hwnd != target_root_hwnd &&
+                  cur_focus == target_root_hwnd;
+              if (!cur_focus || focus_stuck_on_overlay ||
+                  focus_stuck_on_member_root) {
                 ::SetFocus(target_hwnd);
               }
             }

@@ -1474,12 +1474,15 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
 bool ZanShellView::ShouldKeepFlyoutOpenForFocus(
     const views::View* focused_view) const {
 #if BUILDFLAG(IS_WIN)
-  const bool is_win_invar =
+  const bool is_texture =
       invar_texture_view_ && focused_view == invar_texture_view_;
+  const bool is_remote = !is_texture && IsWinRemoteInputView(focused_view);
+  const bool is_win_invar = is_texture || is_remote;
   const bool has_active_text =
-      is_win_invar &&
-      (invar_texture_view_->GetTextInputType() != ui::TEXT_INPUT_TYPE_NONE ||
-       invar_texture_view_->HasCompositionText());
+      (is_texture &&
+       (invar_texture_view_->GetTextInputType() != ui::TEXT_INPUT_TYPE_NONE ||
+        invar_texture_view_->HasCompositionText())) ||
+      (is_remote && WinRemoteInputViewHasActiveTextInput(focused_view));
   const bool transient_open =
       HasOpenSidebarTransientPopover() || (overlay_ && overlay_->IsShowing());
   return ShouldKeepFlyoutOpenForFocusedView(/*region_contains_focus=*/true,
@@ -1531,8 +1534,16 @@ void ZanShellView::CompleteDismissSidebarTransientPopovers(
 
 void ZanShellView::ReleaseFlyoutPassiveFocus() {
 #if BUILDFLAG(IS_WIN)
-  if (!invar_texture_view_ || !invar_texture_view_->HasFocus() ||
-      ShouldKeepFlyoutOpenForFocus(invar_texture_view_)) {
+  views::FocusManager* focus = GetFocusManager();
+  const views::View* focused = focus ? focus->GetFocusedView() : nullptr;
+  const bool focused_invar =
+      (invar_texture_view_ && invar_texture_view_->HasFocus()) ||
+      (focused && IsWinRemoteInputView(focused) && Contains(focused));
+  const views::View* target =
+      (invar_texture_view_ && invar_texture_view_->HasFocus())
+          ? static_cast<const views::View*>(invar_texture_view_)
+          : focused;
+  if (!focused_invar || ShouldKeepFlyoutOpenForFocus(target)) {
     return;
   }
   const uint64_t generation = ++flyout_focus_release_gen_;
@@ -1551,12 +1562,19 @@ void ZanShellView::CompleteReleaseFlyoutPassiveFocus(uint64_t generation) {
   const bool pinned_windowed =
       state_controller_ && !state_controller_->IsCollapsed() &&
       !(GetWidget() && GetWidget()->IsFullscreen());
+  views::FocusManager* focus = GetFocusManager();
+  const views::View* focused = focus ? focus->GetFocusedView() : nullptr;
+  const bool focused_invar =
+      (invar_texture_view_ && invar_texture_view_->HasFocus()) ||
+      (focused && IsWinRemoteInputView(focused) && Contains(focused));
+  const views::View* target =
+      (invar_texture_view_ && invar_texture_view_->HasFocus())
+          ? static_cast<const views::View*>(invar_texture_view_)
+          : focused;
   if (pinned_windowed || !GetWidget() || GetWidget()->IsClosed() ||
-      !invar_texture_view_ || !invar_texture_view_->HasFocus() ||
-      ShouldKeepFlyoutOpenForFocus(invar_texture_view_)) {
+      !focused_invar || ShouldKeepFlyoutOpenForFocus(target)) {
     return;
   }
-  views::FocusManager* focus = GetFocusManager();
   if (!focus) {
     return;
   }
@@ -1570,6 +1588,25 @@ void ZanShellView::CompleteReleaseFlyoutPassiveFocus(uint64_t generation) {
   }
   focus = GetFocusManager();
   if (!focus || focus->GetFocusedView() != nullptr || !browser_) {
+    return;
+  }
+  views::Widget* active_widget = GetWidget();
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+      if (views::Widget* member_widget = group->GetActiveMemberWidget()) {
+        active_widget = member_widget;
+      }
+    }
+  }
+  if (!active_widget || !ReclaimBrowserHostFocusPlatform(active_widget)) {
+    return;
+  }
+  if (!weak || !GetWidget() || GetWidget()->IsClosed() ||
+      !GetWidget()->IsActive() || !browser_) {
+    return;
+  }
+  focus = GetFocusManager();
+  if (!focus || focus->GetFocusedView() != nullptr) {
     return;
   }
   BrowserWindowInterface* active_browser = browser_;

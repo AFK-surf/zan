@@ -733,18 +733,19 @@ index a24088e544656cbe911895ef714c7ee08b93fb2e..ff0dd8f98e2a3539e9bb5b866272e507
 +
    // On Windows, the caption buttons are always on the right. If the horizontal
 diff --git a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
-index 234e7a390abf8ea6129503181a9f682767e87c6e..284cff0072a229be24f5d33132478b7ffeaa9fea 100644
+index 234e7a390abf8ea6129503181a9f682767e87c6e..e6c9aa58ec47aabc45c1e64f411cdbf13c800c74 100644
 --- a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,8 @@
  // found in the LICENSE file.
  
  #include "chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.h"
++#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 +#include "chrome/browser/ui/zan/zan_window_backdrop.h"
  
  #include <windows.h>
  
-@@ -293,11 +294,21 @@ void BrowserDesktopWindowTreeHostWin::Init(
+@@ -293,11 +295,21 @@ void BrowserDesktopWindowTreeHostWin::Init(
    virtual_desktop_helper_ =
        base::MakeRefCounted<VirtualDesktopHelper>(params.workspace);
    virtual_desktop_helper_->Init(GetHWND());
@@ -766,7 +767,7 @@ index 234e7a390abf8ea6129503181a9f682767e87c6e..284cff0072a229be24f5d33132478b7f
    // This will make BrowserWindowState remember the initial workspace.
    // It has to be called after DesktopNativeWidgetAura is observing the host
    // and the session service is tracking the window.
-@@ -383,6 +394,16 @@ bool BrowserDesktopWindowTreeHostWin::GetDwmFrameInsetsInPixels(
+@@ -383,6 +395,16 @@ bool BrowserDesktopWindowTreeHostWin::GetDwmFrameInsetsInPixels(
      return false;
    }
  
@@ -783,7 +784,7 @@ index 234e7a390abf8ea6129503181a9f682767e87c6e..284cff0072a229be24f5d33132478b7f
    // Don't extend the glass in at all if it won't be visible.
    *insets = gfx::Insets();
    return true;
-@@ -409,6 +430,9 @@ void BrowserDesktopWindowTreeHostWin::HandleCreate() {
+@@ -409,6 +431,9 @@ void BrowserDesktopWindowTreeHostWin::HandleCreate() {
  }
  
  void BrowserDesktopWindowTreeHostWin::HandleDestroying() {
@@ -793,7 +794,32 @@ index 234e7a390abf8ea6129503181a9f682767e87c6e..284cff0072a229be24f5d33132478b7f
    browser_window_property_manager_.reset();
    DesktopWindowTreeHostWin::HandleDestroying();
  }
-@@ -491,6 +515,14 @@ void BrowserDesktopWindowTreeHostWin::PostHandleMSG(UINT message,
+@@ -417,6 +442,24 @@ bool BrowserDesktopWindowTreeHostWin::PreHandleMSG(UINT message,
+                                                    WPARAM w_param,
+                                                    LPARAM l_param,
+                                                    LRESULT* result) {
++  if (zan::IsWinMouseOrPointerDownMessage(message)) {
++    HWND host = GetHWND();
++    HWND root = host ? ::GetAncestor(host, GA_ROOT) : nullptr;
++    HWND focused = ::GetFocus();
++    if (zan::ShouldReclaimWinHostFocusOnInput(
++            host != nullptr,
++            host && ::IsWindowEnabled(host) != FALSE &&
++                (!root || ::IsWindowEnabled(root) != FALSE),
++            root && ::GetActiveWindow() == root, focused == host,
++            !focused || ::GetAncestor(focused, GA_ROOT) == root)) {
++      auto weak = weak_factory_.GetWeakPtr();
++      ::SetFocus(host);
++      if (!weak) {
++        *result = 0;
++        return true;
++      }
++    }
++  }
+   switch (message) {
+     case WM_ENDSESSION:
+       chrome::SessionEnding();
+@@ -491,6 +534,14 @@ void BrowserDesktopWindowTreeHostWin::PostHandleMSG(UINT message,
        }
        break;
      }
@@ -808,7 +834,7 @@ index 234e7a390abf8ea6129503181a9f682767e87c6e..284cff0072a229be24f5d33132478b7f
    }
  }
  
-@@ -544,7 +576,7 @@ bool BrowserDesktopWindowTreeHostWin::ShouldUseNativeFrame() const {
+@@ -544,7 +595,7 @@ bool BrowserDesktopWindowTreeHostWin::ShouldUseNativeFrame() const {
  bool BrowserDesktopWindowTreeHostWin::ShouldWindowContentsBeTransparent()
      const {
    CHECK(browser_view_);

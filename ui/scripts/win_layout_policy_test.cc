@@ -1493,6 +1493,41 @@ void TestFlyoutFocusKeepOpenPolicy() {
   assert(owner.generation == 0 && owner.id.empty() && owner.cancelled_pending_id == "menu-3");
 }
 
+void TestWinHostFocusReclaimPolicy() {
+  using zan::IsWinMouseOrPointerDownMessage;
+  using zan::ShouldReclaimWinHostFocusOnInput;
+  // Client mouse button down / dblclk and pointer down trigger reclaim; move/up do not.
+  assert(IsWinMouseOrPointerDownMessage(0x0201u));  // WM_LBUTTONDOWN
+  assert(IsWinMouseOrPointerDownMessage(0x0203u));  // WM_LBUTTONDBLCLK
+  assert(IsWinMouseOrPointerDownMessage(0x0204u));  // WM_RBUTTONDOWN
+  assert(IsWinMouseOrPointerDownMessage(0x0206u));  // WM_RBUTTONDBLCLK
+  assert(IsWinMouseOrPointerDownMessage(0x0207u));  // WM_MBUTTONDOWN
+  assert(IsWinMouseOrPointerDownMessage(0x0209u));  // WM_MBUTTONDBLCLK
+  assert(IsWinMouseOrPointerDownMessage(0x020Bu));  // WM_XBUTTONDOWN
+  assert(IsWinMouseOrPointerDownMessage(0x020Du));  // WM_XBUTTONDBLCLK
+  assert(IsWinMouseOrPointerDownMessage(0x0246u));  // WM_POINTERDOWN
+  assert(!IsWinMouseOrPointerDownMessage(0x0200u));  // WM_MOUSEMOVE
+  assert(!IsWinMouseOrPointerDownMessage(0x0202u));  // WM_LBUTTONUP
+  assert(!IsWinMouseOrPointerDownMessage(0x0247u));  // WM_POINTERUP
+
+  // Reclaim only when host is valid+enabled, root matches active window,
+  // focus is not already on host, and focus is null or inside the same root.
+  assert(ShouldReclaimWinHostFocusOnInput(true, true, true, false, true));
+  assert(!ShouldReclaimWinHostFocusOnInput(false, true, true, false, true));
+  assert(!ShouldReclaimWinHostFocusOnInput(true, false, true, false, true));
+  assert(!ShouldReclaimWinHostFocusOnInput(true, true, false, false, true));
+  assert(!ShouldReclaimWinHostFocusOnInput(true, true, true, true, true));
+  assert(!ShouldReclaimWinHostFocusOnInput(true, true, true, false, false));
+
+  using zan::ShouldFallbackToActiveWebContentsAfterReclaim;
+  // Lost focus (nullptr) or passive Windows Invar view -> fall back to active WebContents.
+  assert(ShouldFallbackToActiveWebContentsAfterReclaim(false, false));
+  assert(ShouldFallbackToActiveWebContentsAfterReclaim(true, true));
+  // Legitimate restored/focused non-passive control (DevTools, Find Bar, Omnibox,
+  // active inline rename) -> NEVER clobber with WebContents::Focus().
+  assert(!ShouldFallbackToActiveWebContentsAfterReclaim(true, false));
+}
+
 }  // namespace
 
 int main() {
@@ -1514,6 +1549,7 @@ int main() {
   TestFlyoutPresentNowPolicy();
   TestWinZeroVblankPopupAndFlyoutPolicy();
   TestFlyoutFocusKeepOpenPolicy();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, page-inset trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url & background-tab toast policy, flyout present_now policy, win 0-vblank popup/flyout policy)\n");
+  TestWinHostFocusReclaimPolicy();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, page-inset trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url & background-tab toast policy, flyout present_now policy, win 0-vblank popup/flyout policy, win host focus reclaim policy)\n");
   return 0;
 }

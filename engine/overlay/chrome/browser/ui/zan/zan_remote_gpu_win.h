@@ -10,6 +10,7 @@ struct HWND__;
 
 namespace views {
 class NativeViewHost;
+class View;
 }
 
 namespace zan {
@@ -131,6 +132,8 @@ void WinRemoteNotePopupPointerRequest(int32_t sid);
 void WinRemoteFinishPopupPointer(int32_t sid);
 void WinRemoteResetPopupPointer(int32_t sid);
 bool IsWinRemoteSurfaceVisible(views::NativeViewHost* host, int32_t sid);
+bool IsWinRemoteInputView(const views::View* view);
+bool WinRemoteInputViewHasActiveTextInput(const views::View* view);
 
 // Subscribes to runtime circuit-breaker fallback notifications when the remote
 // host transitions to the legacy local DLL (`FinishTrip`). Safe to unregister

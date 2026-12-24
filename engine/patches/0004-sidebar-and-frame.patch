@@ -4614,7 +4614,7 @@ index 6abb5907caa39b6bf53e74d1189420f88c2d2d12..1b3e7124b8ece66e91a4b6ef49f60724
  
    std::unique_ptr<TabHoverCardController::ScopedHideHoverCardLock>
 diff --git a/content/browser/renderer_host/legacy_render_widget_host_win.cc b/content/browser/renderer_host/legacy_render_widget_host_win.cc
-index a14cdf341eac4bfb9b56b86413d5d18d46985ce9..cdd18276c8d62d92b334b9faca650c590ac06ee6 100644
+index a14cdf341eac4bfb9b56b86413d5d18d46985ce9..95fe89b7e40d5964e9d40b200d0c06bc555361e8 100644
 --- a/content/browser/renderer_host/legacy_render_widget_host_win.cc
 +++ b/content/browser/renderer_host/legacy_render_widget_host_win.cc
 @@ -217,9 +217,19 @@ void LegacyRenderWidgetHostHWND::SetBounds(const gfx::Rect& bounds) {
@@ -4639,6 +4639,90 @@ index a14cdf341eac4bfb9b56b86413d5d18d46985ce9..cdd18276c8d62d92b334b9faca650c59
    if (!ref) {
      return;
    }
+@@ -459,6 +469,34 @@ LRESULT LegacyRenderWidgetHostHWND::OnKeyboardRange(UINT message,
+   return ret;
+ }
+ 
++namespace {
++
++void ReclaimParentWin32FocusIfNeeded(HWND host) {
++  if (!host || !::IsWindowEnabled(host)) {
++    return;
++  }
++  HWND root = ::GetAncestor(host, GA_ROOT);
++  if (!root || ::GetActiveWindow() != root || !::IsWindowEnabled(root)) {
++    return;
++  }
++  HWND focused = ::GetFocus();
++  if (focused == host) {
++    return;
++  }
++  if (!focused || ::GetAncestor(focused, GA_ROOT) == root) {
++    ::SetFocus(host);
++  }
++}
++
++bool IsClientMouseButtonDownMessage(UINT message) {
++  return message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK ||
++         message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK ||
++         message == WM_MBUTTONDOWN || message == WM_MBUTTONDBLCLK ||
++         message == WM_XBUTTONDOWN || message == WM_XBUTTONDBLCLK;
++}
++
++}  // namespace
++
+ LRESULT LegacyRenderWidgetHostHWND::OnMouseRange(UINT message,
+                                                  WPARAM w_param,
+                                                  LPARAM l_param) {
+@@ -473,6 +511,14 @@ LRESULT LegacyRenderWidgetHostHWND::OnMouseRange(UINT message,
+       TrackMouseEvent(&tme);
+     }
+   }
++  base::WeakPtr<LegacyRenderWidgetHostHWND> ref(
++      msg_handler_weak_factory_.GetWeakPtr());
++  if (IsClientMouseButtonDownMessage(message)) {
++    ReclaimParentWin32FocusIfNeeded(GetParent());
++    if (!ref) {
++      return 0;
++    }
++  }
+   // The offsets for WM_NCXXX and WM_MOUSEWHEEL and WM_MOUSEHWHEEL messages are
+   // in screen coordinates. We should not be converting them to parent
+   // coordinates.
+@@ -491,8 +537,6 @@ LRESULT LegacyRenderWidgetHostHWND::OnMouseRange(UINT message,
+   }
+ 
+   bool msg_handled = false;
+-  base::WeakPtr<LegacyRenderWidgetHostHWND> ref(
+-      msg_handler_weak_factory_.GetWeakPtr());
+   LRESULT ret =
+       event_target->HandleMouseMessage(message, w_param, l_param, &msg_handled);
+   // HandleMouseMessage() may result in |this| being deleted.
+@@ -608,6 +652,15 @@ LRESULT LegacyRenderWidgetHostHWND::OnPointer(UINT message,
+           ? parent_before_hide_
+           : GetParent();
+ 
++  base::WeakPtr<LegacyRenderWidgetHostHWND> ref(
++      msg_handler_weak_factory_.GetWeakPtr());
++  if (message == WM_POINTERDOWN) {
++    ReclaimParentWin32FocusIfNeeded(parent);
++    if (!ref || parent_before_hide_ || GetParent() != parent) {
++      return 0;
++    }
++  }
++
+   auto* event_target = GetWindowEventTarget(parent);
+   if (!event_target) {
+     return 0;
+@@ -624,8 +677,6 @@ LRESULT LegacyRenderWidgetHostHWND::OnPointer(UINT message,
+   }
+ 
+   bool msg_handled = false;
+-  base::WeakPtr<LegacyRenderWidgetHostHWND> ref(
+-      msg_handler_weak_factory_.GetWeakPtr());
+   LRESULT ret = event_target->HandlePointerMessage(message, w_param, l_param,
+                                                    &msg_handled);
+   // HandlePointerMessage() may result in |this| being deleted.
 diff --git a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
 index 261d99025282d4150b4a158a76e4f343ffa8df45..e04edb456b40f3a87719893995d2673ba0a735de 100644
 --- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
