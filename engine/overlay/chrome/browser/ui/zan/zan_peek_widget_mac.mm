@@ -46,6 +46,10 @@
              ui::Accelerator(code, mods)))) {
       return ui::PerformKeyEquivalentResult::kHandled;
     }
+    if (code == ui::VKEY_ESCAPE) {
+      // The input method's: a key down here, never the browser window's Stop.
+      return ui::PerformKeyEquivalentResult::kPassToMainMenu;
+    }
   }
   return [super prePerformKeyEquivalent:event window:window];
 }

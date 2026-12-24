@@ -1,6 +1,6 @@
-///| Peek's floating right action rail (Arc style): Close, Open as Tab and Split View as 34pt dark translucent circles
-///| stacked vertically outside the top-right edge of the headerless Peek card (`mode == "rail"`, with 32pt legacy
-///| defaults for `mode == ""` and the 41pt header bar preserved for `mode == "header"` hosts). High-contrast white
+///| Peek's controls. `mode == "header"`: the 41pt navigation bar on top of the card (PDR-011). For older hosts, the
+///| floating right action rail: Close, Open as Tab and Split View as 34pt dark translucent circles stacked vertically
+///| outside the card's top-right edge (`mode == "rail"`, with 32pt defaults for `mode == ""`). High-contrast white
 ///| glyphs on dark translucent discs (`#1A1A1ED6` light frame / `#28282CE0` dark frame) with a 1pt light hairline rim
 ///| and soft drop shadow (`sigma=4.0, dy=1.5`). Esc in a focused field turns Close into a red pill (`#DC3545`) whose
 ///| white "Confirm" label slides out. Display only: the host's native buttons laid over these take the pointer, the
@@ -49,11 +49,14 @@ pub let PEEK_HEADER_HEIGHT : Double = 41.0
 pub let PEEK_HEADER_RADIUS : Double = 12.0
 pub let PEEK_HEADER_BUTTON : Double = 28.0
 pub let PEEK_HEADER_BTN_RADIUS : Double = 7.0
-pub let PEEK_HEADER_ICON : Double = 15.0
+pub let PEEK_HEADER_ICON : Double = 16.0
 pub let PEEK_HEADER_EDGE_PAD : Double = 10.0
 pub let PEEK_HEADER_NAV_GAP : Double = 4.0
 pub let PEEK_HEADER_ACTION_GAP : Double = 6.0
 pub let PEEK_HEADER_URL_GAP : Double = 12.0
+///| The address's hover wash: 4pt after Reload, 8pt round its words, 6pt short of the first action.
+pub let PEEK_HEADER_URL_PAD : Double = 8.0
+pub let PEEK_HEADER_URL_END : Double = 6.0
 pub let PEEK_HEADER_LIGHT_BG : Int64 = 0xFFFFFFFFL
 pub let PEEK_HEADER_DARK_BG : Int64 = 0x1B1D1FFFL
 pub let PEEK_HEADER_LIGHT_DIVIDER : Int64 = 0xF2F2F2FFL
@@ -83,6 +86,10 @@ pub struct PeekRailState {
   pub back : Int
   pub forward : Int
   pub reload : Int
+  /// PEEK_* flags of the address (the host's button over it).
+  pub address : Int
+  /// The host draws the bar's ground and divider under the surface: here only the glyphs and words.
+  pub bare : Bool
   /// URL parts and load state shown in header mode (`url` is displayed when `host` is empty).
   pub url : String
   pub host : String
@@ -121,6 +128,8 @@ pub fn PeekRailState::empty() -> PeekRailState {
     back: 0,
     forward: 0,
     reload: 0,
+    address: 0,
+    bare: false,
     url: "",
     host: "",
     path: "",
@@ -481,7 +490,7 @@ fn build_peek_header_button(
     if is_close {
       let _ = b
       .width(view::Live::By(fn() { Some(peek_header_close_width(state.get())) }))
-      .padding(view::Live::Is((6.5, 0.0, 6.5, 0.0)))
+      .padding(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
       .gap(view::Live::By(fn() {
         let g = state.get().pill_gap
         if g > 0.0 { g } else { 0.0 }
@@ -572,7 +581,7 @@ fn build_peek_header(parent : view::View, state : signals::Signal[PeekRailState]
     .fills_across(view::Live::By(fn() { !(state.get().width > 0.0) }))
     .height(view::Live::By(fn() { Some(peek_header_height(state.get())) }))
     .corners(view::Live::Is(Some((PEEK_HEADER_RADIUS, PEEK_HEADER_RADIUS, 0.0, 0.0))))
-    .ground(view::Live::By(fn() { peek_header_bg(state.get()) }))
+    .ground(view::Live::By(fn() { let s = state.get(); if s.bare { 0L } else { peek_header_bg(s) } }))
     .clips(view::Live::Is(true))
     .points(view::Live::Is(false))
 
@@ -615,10 +624,21 @@ fn build_peek_header(parent : view::View, state : signals::Signal[PeekRailState]
         .shrink(view::Live::Is(1.0))
         .basis(view::Live::Is(Some(0.0)))
         .min_width(view::Live::Is(Some(0.0)))
-        .margin(view::Live::Is((PEEK_HEADER_URL_GAP, 0.0, 0.0, 0.0)))
+        .height(view::Live::Is(Some(PEEK_HEADER_BUTTON)))
+        .margin(view::Live::Is((PEEK_HEADER_URL_GAP - PEEK_HEADER_URL_PAD, 0.0, 0.0, 0.0)))
+        .padding(view::Live::Is((PEEK_HEADER_URL_PAD, 0.0, 0.0, 0.0)))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .clips(view::Live::Is(true))
         .points(view::Live::Is(false))
+        let wash = shell_fade_asym(url_slot, fn() { (state.get().address & (PEEK_HOVER | PEEK_PRESS)) != 0 })
+        let _ = url_slot.box(fn(w : view::View) -> Unit {
+          let _ = w
+          .over(true, edges=(Some(0.0), Some(0.0), Some(PEEK_HEADER_URL_END), Some(0.0)))
+          .radius(PEEK_HEADER_BTN_RADIUS)
+          .points(false)
+          .ground(fn() { lg::alpha(if state.get().dark { PEEK_HEADER_DARK_HOVER } else { PEEK_HEADER_LIGHT_HOVER }, wash()) })
+          .edge(view::Live::By(fn() { let s = state.get(); peek_header_edge(s, s.address) }))
+        })
         let _ = url_slot.box(fn(url_text : view::View) -> Unit {
           let _ = url_text
           .grow(view::Live::Is(1.0))
@@ -673,7 +693,7 @@ fn build_peek_header(parent : view::View, state : signals::Signal[PeekRailState]
       .fills_across(view::Live::Is(true))
       .height(view::Live::Is(Some(1.0)))
       .shrink(view::Live::Is(0.0))
-      .ground(view::Live::By(fn() { peek_header_divider(state.get()) }))
+      .ground(view::Live::By(fn() { let s = state.get(); if s.bare { 0L } else { peek_header_divider(s) } }))
       .points(view::Live::Is(false))
     })
   })

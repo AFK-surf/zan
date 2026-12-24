@@ -26,7 +26,7 @@ test "Peek rail wire JSON decodes the host's button states, pill side, theme and
 
 test "Peek header wire JSON decodes mode, navigation flags, URL parts, split toggle, barHeight, width, and lease" {
   with_zan_test_signal_checks(fn() {
-    let raw = "{\"peekRailOnly\":true,\"peekRail\":{\"lease\":42,\"mode\":\"header\",\"dark\":true,\"accent\":4288217855,\"url\":\"https://en.wikipedia.org/wiki/Website\",\"host\":\"en.wikipedia.org\",\"path\":\"/wiki/Website\",\"loading\":true,\"back\":8,\"forward\":1,\"reload\":2,\"expand\":4,\"split\":0,\"close\":3,\"showSplit\":false,\"confirming\":true,\"label\":\"Confirm\",\"pillGap\":6.5,\"pillLabel\":48.0,\"pillWords\":46.5,\"barHeight\":41,\"width\":1014}}"
+    let raw = "{\"peekRailOnly\":true,\"peekRail\":{\"lease\":42,\"mode\":\"header\",\"dark\":true,\"accent\":4288217855,\"url\":\"https://en.wikipedia.org/wiki/Website\",\"host\":\"en.wikipedia.org\",\"path\":\"/wiki/Website\",\"loading\":true,\"back\":8,\"forward\":1,\"reload\":2,\"expand\":4,\"split\":0,\"close\":3,\"showSplit\":false,\"confirming\":true,\"label\":\"Confirm\",\"pillGap\":6.5,\"pillLabel\":48.0,\"pillWords\":46.5,\"barHeight\":41,\"width\":1014,\"address\":1,\"bare\":true}}"
     match peek_rail_root(raw) {
       Some(root) => {
         if peek_rail_lease(root) != 42 {
@@ -38,7 +38,8 @@ test "Peek header wire JSON decodes mode, navigation flags, URL parts, split tog
           !s.loading || s.back != shell_ui::PEEK_OFF || s.forward != shell_ui::PEEK_HOVER || s.reload != shell_ui::PEEK_PRESS ||
           s.expand != shell_ui::PEEK_FOCUS || s.split != 0 || s.close != (shell_ui::PEEK_HOVER | shell_ui::PEEK_PRESS) ||
           s.show_split || !s.confirming || s.label != "Confirm" || s.pill_gap != 6.5 || s.pill_label != 48.0 ||
-          s.pill_words != 46.5 || s.bar_height != 41.0 || s.width != 1014.0 {
+          s.pill_words != 46.5 || s.bar_height != 41.0 || s.width != 1014.0 ||
+          s.address != 1 || !s.bare {
           panic("peek header JSON fields mismatch")
         }
       }

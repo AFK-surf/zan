@@ -27,12 +27,8 @@ PRELUDE = STD_INCLUDES + r'''#include <string_view>
 using SkColor = uint32_t;
 constexpr SkColor SK_ColorWHITE = 0xFFFFFFFF;
 constexpr SkColor SkColorSetA(SkColor c, unsigned a) { return (c & 0xFFFFFF) | (a << 24); }
-template <class T> struct raw_ref {
-  T* p;
-  raw_ref(T& t) : p(&t) {}
-  T& operator*() const { return *p; }
-  T* operator->() const { return p; }
-};
+template <class T> using raw_ptr = T*;
+constexpr int kButtonRadius = 7;
 namespace ax::mojom { enum class Action { kDoDefault, kFocus }; }
 namespace ui {
 enum class EventType { kMousePressed, kMouseReleased, kKeyPressed, kGestureTapDown, kGestureTap,
@@ -62,12 +58,15 @@ inline const KeyEvent* Event::AsKeyEvent() const { return static_cast<const KeyE
 struct MouseEvent : Event { using Event::Event; };
 struct GestureEvent : Event { using Event::Event; };
 struct AXActionData { ax::mojom::Action action; };
-struct ImageModel { static ImageModel FromVectorIcon(...) { return {}; } };
+struct ImageModel {
+  const void* icon = nullptr;
+  template <class I> static ImageModel FromVectorIcon(const I& i, SkColor, int) { return {&i}; }
+};
 }  // namespace ui
 namespace gfx {
 struct VectorIcon {};
-struct Size { int w = 34, h = 34; bool IsEmpty() const { return w <= 0 || h <= 0; } };
-struct Insets { explicit Insets(int) {} };
+struct Size { int w = 28, h = 28; bool IsEmpty() const { return w <= 0 || h <= 0; } };
+struct Insets { Insets() = default; explicit Insets(int) {} };
 enum HorizontalAlignment { ALIGN_LEFT };
 enum ElideBehavior { NO_ELIDE };
 struct Font { enum FontStyle { NORMAL }; enum class Weight { MEDIUM }; };
@@ -86,11 +85,8 @@ struct InkDrop {
   static InkDropHost* Get(class View* v);
 };
 struct Background {};
-struct Border { bool has_rim = false; };
-inline std::unique_ptr<Border> CreateEmptyBorder(gfx::Insets) { return std::make_unique<Border>(Border{false}); }
-inline std::unique_ptr<Border> CreateRoundedRectBorder(int, float, SkColor) { return std::make_unique<Border>(Border{true}); }
-inline std::unique_ptr<Border> CreatePaddedBorder(std::unique_ptr<Border> b, gfx::Insets) { return b; }
-inline std::unique_ptr<Background> CreateRoundedRectBackground(SkColor, float) { return std::make_unique<Background>(); }
+struct Border {};
+inline std::unique_ptr<Border> CreateEmptyBorder(gfx::Insets) { return std::make_unique<Border>(); }
 struct Label {
   void SetFontList(const gfx::FontList&) {}
   void SetElideBehavior(gfx::ElideBehavior) {}
@@ -185,7 +181,8 @@ class LabelButton : public View {
   void SetHorizontalAlignment(gfx::HorizontalAlignment) {}
   Label* label() { return &label_; }
   void SetTooltipText(std::u16string) {}
-  void SetImageModel(ButtonState, ui::ImageModel) {}
+  void SetImageModel(ButtonState, ui::ImageModel m) { image_ = m.icon; }
+  const void* image_ = nullptr;
   void SetBackground(std::unique_ptr<Background>) {}
   void SetText(std::u16string_view) {}
   void SetEnabledTextColors(SkColor) {}
@@ -196,11 +193,11 @@ class LabelButton : public View {
   Label label_;
   std::unique_ptr<Border> border_;
 };
-inline void InstallPillHighlightPathGenerator(View*) {}
+inline void InstallRoundRectHighlightPathGenerator(View*, gfx::Insets, int) {}
 }  // namespace views
 namespace zan {
 namespace pm {
-constexpr int kRailButtonSize = 34, kRailIconSize = 16;
+constexpr int kRailButtonSize = 28, kRailIconSize = 16;
 }
 '''
 
@@ -225,7 +222,7 @@ struct Rig {
   gfx::VectorIcon icon;
   std::unique_ptr<ZanPeekRailButton> b;
   explicit Rig(bool invar) {
-    b = std::make_unique<ZanPeekRailButton>([this] { ++acted; }, icon, u"Close", root.GetRailWeakPtr());
+    b = std::make_unique<ZanPeekRailButton>([this] { ++acted; }, &icon, u"Close", root.GetRailWeakPtr());
     b->parent_ = &root;
     if (invar) {
       root.mode.OnAttached();
@@ -325,32 +322,41 @@ int main() {
     auto root = std::make_unique<Root>();
     gfx::VectorIcon icon;
     int acted = 0;
-    ZanPeekRailButton b([&] { ++acted; }, icon, u"Close", root->GetRailWeakPtr());
+    ZanPeekRailButton b([&] { ++acted; }, &icon, u"Close", root->GetRailWeakPtr());
     root.reset();
     b.OnBlur();
     b.OnMousePressed(ui::MouseEvent(ui::EventType::kMousePressed));
     b.OnMouseReleased(true);
     Check(acted == 0, "no root: nothing acts");
   }
-  {  // Disabled split button stays inert and reports kRailOff.
+  {  // Disabled button stays inert and reports kRailOff.
     Rig r(false);
-    r.b->SetLook(0xD61A1A1E, 0x1AFFFFFF, 0xF5FFFFFF);
+    r.b->SetLook(0xFF33363C);
     r.b->SetEnabled(false);
     Check((r.b->flags() & kRailOff) != 0, "split disabled");
     r.Click();
     Check(!r.acted, "disabled button");
   }
-  {  // SetTransparent disables InkDrop and clears stock rim; SetLook restores both
+  {  // Invar's: no icon nor ink drop of its own; stock: both back, a changed icon (Reload, Stop) shown
     Rig r(false);
-    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::ON, "initial ink drop ON");
-    r.b->SetLook(0xD61A1A1E, 0x1AFFFFFF, 0xF5FFFFFF);
-    Check(r.b->border_ && r.b->border_->has_rim, "stock look installs 1pt hairline rim");
+    r.b->SetLook(0xFF33363C);
+    Check(r.b->image_ == &r.icon, "stock icon");
+    gfx::VectorIcon stop;
+    r.b->SetIcon(&stop);
+    r.b->SetLook(0xFF33363C);
+    Check(r.b->image_ == &stop, "a changed icon shows in the same ink");
     r.b->SetTransparent();
-    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::OFF &&
-          r.b->border_ && !r.b->border_->has_rim, "transparent disables ink drop and clears stock rim");
-    r.b->SetLook(0xE028282C, 0x24FFFFFF, 0xFFF5F5F7);
+    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::OFF && !r.b->image_,
+          "transparent: nothing of its own");
+    r.b->SetIcon(&r.icon);
+    r.b->SetTransparent();
+    Check(!r.b->image_, "a changed icon stays Invar's");
+    r.b->SetLook(0xFFB8BCC4);
     Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::ON &&
-          r.b->border_ && r.b->border_->has_rim, "stock look restores ink drop and rim");
+          r.b->image_ == &r.icon, "stock again");
+    ZanPeekRailButton address([] {}, nullptr, u"Address Bar", r.root.GetRailWeakPtr());
+    address.SetLook(0xFF33363C);
+    Check(!address.image_, "the address has no icon");
   }
   std::printf("peek_rail_button_test: PASS\n");
   return 0;

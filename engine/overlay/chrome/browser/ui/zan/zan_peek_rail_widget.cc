@@ -85,9 +85,8 @@ bool ZanPeekRailWidget::IsAvailable() {
   ZanInvarLoader* loader = RailLoader();
   return loader->EnsureLoaded() && loader->is_loaded() &&
          loader->HasCapability(ZAN_INVAR_CAP_PEEK_RAIL) &&
-         (IsRemoteRail(loader) ||
-          (loader->HasCapability(ZAN_INVAR_CAP_PEEK_ARC_RAIL) &&
-           loader->HasPresentedReceipts())) &&
+         loader->HasCapability(ZAN_INVAR_CAP_PEEK_BAR) &&
+         (IsRemoteRail(loader) || loader->HasPresentedReceipts()) &&
          loader->attach_ex() != nullptr;
 }
 
