@@ -20,6 +20,11 @@ import {
 } from "./gcp-win-release.mjs";
 
 const repoDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+const testPioncTmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-win-pionc-"));
+const testPioncBin = path.join(testPioncTmp, process.platform === "win32" ? "pionc.exe" : "pionc2");
+fs.writeFileSync(testPioncBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+process.on("exit", () => fs.rmSync(testPioncTmp, { recursive: true, force: true }));
+const testPioncEnv = { PIONC: testPioncBin };
 
 test("loadReleaseConfig reads company afk-internal config without personal account fields", () => {
   const cfg = loadReleaseConfig(repoDir);
@@ -414,7 +419,7 @@ test("runWinRelease exits poll loop immediately when Spot VM returns NOT_FOUND a
   };
 
   await assert.rejects(
-    () => runWinRelease(opts, { run: mockRun, log: () => {}, sleep: () => {}, env: {} }),
+    () => runWinRelease(opts, { run: mockRun, log: () => {}, sleep: () => {}, env: testPioncEnv }),
     /vmState=DELETED \(preempted\/deleted\)/,
   );
   assert.equal(describeCalls, 1, "poll loop must exit on first NOT_FOUND without looping until deadline");
@@ -485,7 +490,7 @@ test("--keep-disk-on-failure preserves boot disk on failure (while deleting VM, 
   };
 
   await assert.rejects(
-    () => runWinRelease(failOpts, { run: failRun, log: (m) => failLogs.push(m), sleep: () => {}, env: {} }),
+    () => runWinRelease(failOpts, { run: failRun, log: (m) => failLogs.push(m), sleep: () => {}, env: testPioncEnv }),
     /GCP Windows host build failed/,
   );
 
@@ -590,7 +595,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     },
     log: () => {},
     sleep: () => {},
-    env: {},
+    env: testPioncEnv,
   });
   assert.equal(resSuccess.snippet.platform, "win32-x64");
   assert.ok(
@@ -636,7 +641,7 @@ test("--reuse-disk skips disks create, attaches reused disk to Spot VM, and --cl
   };
 
   await assert.rejects(
-    () => runWinRelease(opts, { run: mockRun, log: () => {}, sleep: () => {}, env: {} }),
+    () => runWinRelease(opts, { run: mockRun, log: () => {}, sleep: () => {}, env: testPioncEnv }),
     /vmState=DELETED/,
   );
 
@@ -720,7 +725,7 @@ test("--reuse-disk without --keep-disk-on-failure preserves disk on describe/sto
         },
         log: () => {},
         sleep: () => {},
-        env: {},
+        env: testPioncEnv,
       }),
     /disk temporarily unavailable/,
   );
@@ -759,7 +764,7 @@ test("--reuse-disk without --keep-disk-on-failure preserves disk on describe/sto
         },
         log: () => {},
         sleep: () => {},
-        env: {},
+        env: testPioncEnv,
       }),
     /Failed to create Spot VM/,
   );
@@ -787,7 +792,7 @@ test("--reuse-disk without --keep-disk-on-failure preserves disk on describe/sto
         },
         log: () => {},
         sleep: () => {},
-        env: {},
+        env: testPioncEnv,
       }),
     /git archive failed/,
   );
@@ -884,7 +889,7 @@ test("gcp-win-release supports --gn-profile release and --upload-symbols (offlin
     /Unsupported --gn-profile "bogus"/,
   );
 
-  // Missing releaseSnapshot must fail fast with 0 gcloud calls for --gn-profile release (both dry-run and live).
+  // Explicit empty releaseSnapshot fixture must fail fast with 0 gcloud calls for --gn-profile release (both dry-run and live).
   let gcloudCallsOnMissingSnap = 0;
   const noGcloudRun = (cmd, args, runOpts) => {
     if (cmd === "gcloud") {
@@ -895,16 +900,24 @@ test("gcp-win-release supports --gn-profile release and --upload-symbols (offlin
     if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
     return execFileSync(cmd, args, runOpts);
   };
+  const emptySnapDryOpts = { ...relOpts, config: { ...relOpts.config, releaseSnapshot: "" } };
   await assert.rejects(
-    () => runWinRelease(relOpts, { run: noGcloudRun, log: () => {}, env: {} }),
+    () => runWinRelease(emptySnapDryOpts, { run: noGcloudRun, log: () => {}, env: testPioncEnv }),
     /releaseSnapshot|release 档需要先烘 release 暖快照/,
   );
   const liveMissingSnapOpts = parseReleaseArgs(["--gn-profile", "release", "--run-id", "no-rel-snap"], { repoDir });
+  liveMissingSnapOpts.config = { ...liveMissingSnapOpts.config, releaseSnapshot: "" };
   await assert.rejects(
-    () => runWinRelease(liveMissingSnapOpts, { run: noGcloudRun, log: () => {}, env: {} }),
+    () => runWinRelease(liveMissingSnapOpts, { run: noGcloudRun, log: () => {}, env: testPioncEnv }),
     /releaseSnapshot|release 档需要先烘 release 暖快照/,
   );
   assert.equal(gcloudCallsOnMissingSnap, 0);
+
+  // Configured releaseSnapshot in repo win-release.json succeeds in dry-run without needing override.
+  assert.ok(relOpts.config.releaseSnapshot && relOpts.config.releaseSnapshot.length > 0, "win-release.json should register releaseSnapshot");
+  const repoSnapDry = await runWinRelease(relOpts, { run: noGcloudRun, log: () => {}, env: {} });
+  assert.equal(repoSnapDry.dryRun, true);
+  assert.equal(repoSnapDry.plan.snapshot, relOpts.config.releaseSnapshot);
 
   const reuseCmd = formatReuseDiskCommand(relOpts, "zan-win-sym-1-boot");
   assert.ok(reuseCmd.includes("--gn-profile release"));
@@ -1096,6 +1109,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     sleep: () => {},
     env: {
       PATH: process.env.PATH,
+      PIONC: testPioncBin,
       SENTRY_AUTH_TOKEN: secretTok,
       SENTRY_ORG: "afk-surf",
       SENTRY_PROJECT: "zan",
@@ -1318,19 +1332,48 @@ test("release cold-from-default-snapshot, save-snapshot, no-spot, machine-types,
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-release-cold-test-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-  // Validation: --cold-from-default-snapshot requires --gn-profile release; invalid snapshot/machine-types fail closed.
+  // Validation: --cold-from-default-snapshot and --save-snapshot require --gn-profile release; invalid snapshot/machine-types fail closed.
   assert.throws(
     () => parseReleaseArgs(["--cold-from-default-snapshot"], { repoDir }),
     /--cold-from-default-snapshot is only valid with --gn-profile release/,
   );
   assert.throws(
-    () => parseReleaseArgs(["--save-snapshot", "bad-snap-name"], { repoDir }),
+    () => parseReleaseArgs(["--save-snapshot", "zan-linux-win-m159-release-warm-t1"], { repoDir }),
+    /--save-snapshot is only valid with --gn-profile release/,
+  );
+  assert.throws(
+    () => parseReleaseArgs(["--gn-profile", "release", "--save-snapshot", "bad-snap-name"], { repoDir }),
     /Invalid --save-snapshot/,
   );
   assert.throws(
     () => parseReleaseArgs(["--machine-types", "bad_type"], { repoDir }),
     /Invalid --machine-types/,
   );
+
+  // Missing pionc fails fast before any gcloud call.
+  const noPioncOpts = parseReleaseArgs(["--ref", "HEAD", "--run-id", "no-pionc-1", "--out-dir", path.join(tmp, "nopionc")], { repoDir });
+  let gcloudCallsOnMissingPionc = 0;
+  await assert.rejects(
+    () =>
+      runWinRelease(noPioncOpts, {
+        run: (cmd, args, runOpts) => {
+          if (cmd === "gcloud") {
+            gcloudCallsOnMissingPionc++;
+            throw new Error("gcloud must not be called when pionc is missing");
+          }
+          if (cmd === "git" && args.includes("--porcelain")) return "";
+          if (cmd === "git" && args.includes("rev-parse")) return `${"1".repeat(40)}\n`;
+          return execFileSync(cmd, args, runOpts);
+        },
+        log: () => {},
+        sleep: () => {},
+        env: { PATH: "/nonexistent/empty" },
+        homeDir: path.join(tmp, "empty-home"),
+        isExecutable: () => false,
+      }),
+    /Missing usable pionc toolchain/,
+  );
+  assert.equal(gcloudCallsOnMissingPionc, 0);
 
   // Build minimal valid Windows host zip for mock GCS downloads.
   const hostStage = path.join(tmp, "host-stage", "zan-host-win32-x64");
@@ -1362,6 +1405,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     ],
     { repoDir },
   );
+  existsOpts.config = { ...existsOpts.config, releaseSnapshot: "" };
   let diskOrVmCalled = false;
   await assert.rejects(
     () =>
@@ -1379,7 +1423,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
         },
         log: () => {},
         sleep: () => {},
-        env: {},
+        env: testPioncEnv,
       }),
     /already exists/,
   );
@@ -1394,6 +1438,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     ],
     { repoDir },
   );
+  okOpts.config = { ...okOpts.config, releaseSnapshot: "" };
   assert.equal(okOpts.deadlineMinutes, 300);
   const events = [];
   let createDiskArgs = null;
@@ -1465,7 +1510,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     return "";
   };
 
-  const okRes = await runWinRelease(okOpts, { run: makeMockRun(), log: () => {}, sleep: () => {}, env: {} });
+  const okRes = await runWinRelease(okOpts, { run: makeMockRun(), log: () => {}, sleep: () => {}, env: testPioncEnv });
   assert.equal(okRes.savedSnapshot, snapName);
   assert.ok(createDiskArgs.includes(`--source-snapshot=projects/afk-internal/global/snapshots/${okOpts.config.snapshot}`));
   assert.ok(createInstArgs.includes("--machine-type=c2d-highcpu-112"));
@@ -1485,6 +1530,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     ],
     { repoDir },
   );
+  snapFailOpts.config = { ...snapFailOpts.config, releaseSnapshot: "" };
   const failRun = (cmd, args, runOpts) => {
     if (cmd === "gcloud" && args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/RESULT.json")) {
       fs.writeFileSync(
@@ -1499,7 +1545,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     run: failRun,
     log: (m) => failLogs.push(m),
     sleep: () => {},
-    env: {},
+    env: testPioncEnv,
   });
   assert.equal(snapFailRes.savedSnapshot, null);
   assert.equal(snapFailRes.snippet.sha256, sampleSha);

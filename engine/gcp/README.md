@@ -89,4 +89,6 @@ node engine/scripts/gcp-win-release.mjs --engine-version 0.5.24-pgo-bake-m159.0.
 After baking, fill the snapshot name into `engine/gcp/win-release.json#releaseSnapshot` so `release-cut.mjs cut-hosts
 --gn-profile release` runs incrementally; if snapshot creation fails, follow the logged commands to retry snapshot
 creation and delete the preserved disk afterward. Under the dual-version retention policy, the active release warm
-snapshot counts as the current active slot once the release line is live.
+snapshot counts as the current active slot once the release line is live. The Chromium 159 release warm snapshot
+(`zan-linux-win-m159-release-warm-20261224-8154-113`) was baked and registered on 2026-12-24, so subsequent release cuts
+use `release-cut.mjs cut-hosts --gn-profile release` incrementally.
