@@ -1895,7 +1895,35 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
              (unsigned long)(GetTickCount() - t_hide), IsWindowVisible(child));
       fflush(stdout);
     }
+    int had_page_at_show = g_caps_title_a;
+    DWORD t_shown = GetTickCount();
     ShowWindow(child, SW_SHOWNA);
+    if (had_page_at_show) {
+      // The first frames after being shown with its page already there: the page's two blocks (#ccddee, #eeddcc)
+      // at their places, across its width, and the size the page itself measures.
+      int waits[4] = { 30, 120, 350, 1000 };
+      for (int i = 0; i < 4; i++) {
+        pump_ms_until(waits[i], GetTickCount() + waits[i] + 50);
+        POINT pts[4] = { { 100, 300 }, { 900, 300 }, { 100, 520 }, { 900, 520 } };
+        HDC dc = GetDC(NULL);
+        printf("DRM_CAPS round=%d first_show t+%lums pixels(want ccddee ccddee eeddcc eeddcc):", round,
+               (unsigned long)(GetTickCount() - t_shown));
+        for (int k = 0; k < 4; k++) {
+          POINT q = pts[k];
+          ClientToScreen(child, &q);
+          COLORREF px = GetPixel(dc, q.x, q.y);
+          printf(" %02x%02x%02x", GetRValue(px), GetGValue(px), GetBValue(px));
+        }
+        printf("\n");
+        ReleaseDC(NULL, dc);
+      }
+      RECT cr;
+      GetClientRect(child, &cr);
+      printf("DRM_CAPS round=%d first_show child_client=%ldx%ld (the page says its own size next)\n", round, cr.right, cr.bottom);
+      fflush(stdout);
+      caps_push(fn_push, sid, "{\"cmd\":\"script\",\"js\":\"zanSize()\"}");
+      pump_ms(600);
+    }
     if (!g_caps_title_a) {
       int shown_ok = pump_until(pred_caps_nonzero, &g_caps_title_a, 30000);
       printf("DRM_CAPS round=%d first_page_after_show=%d ms=%lu\n", round, shown_ok, (unsigned long)(GetTickCount() - t_attach));
@@ -1938,6 +1966,18 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
       caps_try_key(&c, "ctrl_alt_e", 'E', 1 | 2);
       caps_try_key(&c, "alt_left", VK_LEFT, 2);
       caps_try_key(&c, "escape", VK_ESCAPE, 0);
+      caps_try_key(&c, "tab", VK_TAB, 0);
+      caps_try_key(&c, "shift_tab", VK_TAB, 4);
+      caps_try_key(&c, "enter", VK_RETURN, 0);
+      caps_try_key(&c, "backspace", VK_BACK, 0);
+      caps_try_key(&c, "home", VK_HOME, 0);
+      caps_try_key(&c, "page_down", VK_NEXT, 0);
+      caps_try_key(&c, "arrow_down", VK_DOWN, 0);
+      caps_try_key(&c, "shift_f5", VK_F5, 4);
+      caps_try_key(&c, "ctrl_page_down", VK_NEXT, 1);
+      caps_try_key(&c, "ctrl_shift_tab", VK_TAB, 1 | 4);
+      caps_try_key(&c, "f11", VK_F11, 0);
+      caps_try_key(&c, "f6", VK_F6, 0);
       // 4. Sound: started by the page's own script (the test lets it start without a press), then muted, then stopped.
       caps_push(fn_push, sid, "{\"cmd\":\"script\",\"js\":\"zanAudio(1)\"}");
       int audio_on = pump_until(pred_caps_nonzero, &g_caps_audio_true, 6000);
