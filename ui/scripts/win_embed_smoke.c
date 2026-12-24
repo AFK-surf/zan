@@ -1642,6 +1642,7 @@ static int g_caps_said_keys, g_caps_open_tab, g_caps_full_true, g_caps_full_fals
 static int g_caps_title_b, g_caps_title_slow, g_caps_kind_renderer, g_caps_kind_browser, g_caps_can_back;
 static int g_caps_can_forward, g_caps_loading_on_a, g_caps_said_audio, g_caps_built, g_caps_focused;
 static volatile LONG g_caps_box_false_before_close = -1;
+static int g_caps_typed, g_caps_typed_euro;
 
 static void drm_caps_heard(const char* method, uint32_t method_len, const char* buf) {
   if (method_len == 15 && memcmp(method, "drmProbeSupport", 15) == 0) g_caps_built++;
@@ -1667,6 +1668,7 @@ static void drm_caps_heard(const char* method, uint32_t method_len, const char* 
     if (strstr(buf, "\"what\":\"said\",\"detail\":\"key ")) g_caps_said_keys++;
     if (strstr(buf, "\"what\":\"said\",\"detail\":\"audio ")) g_caps_said_audio++;
     if (strstr(buf, "\"what\":\"open_tab\"")) g_caps_open_tab++;
+    if (strstr(buf, "\"what\":\"said\",\"detail\":\"typed ")) { g_caps_typed++; if (strstr(buf, "typed U+20ac")) g_caps_typed_euro++; }
     if (strstr(buf, "\"what\":\"cookies_url\"")) g_caps_cookies_url++;
   }
 }
@@ -1852,6 +1854,67 @@ static void caps_try_key(CapsCtx* c, const char* name, WORD vk, int mods) {
   (void)c;
 }
 
+// The page's two blocks (#ccddee over #eeddcc) read off the screen at four places of the container, a few times
+// from the moment it is shown.
+static void caps_sample(HWND child, int round, const char* what, DWORD t_shown, const POINT* pts) {
+  int waits[5] = { 0, 30, 120, 350, 1000 };
+  for (int i = 0; i < 5; i++) {
+    if (waits[i]) pump_ms_until(waits[i], GetTickCount() + waits[i] + 50);
+    HDC dc = GetDC(NULL);
+    printf("DRM_CAPS round=%d %s t+%lums pixels:", round, what, (unsigned long)(GetTickCount() - t_shown));
+    for (int k = 0; k < 4; k++) {
+      POINT q = pts[k];
+      ClientToScreen(child, &q);
+      COLORREF px = GetPixel(dc, q.x, q.y);
+      printf(" %02x%02x%02x", GetRValue(px), GetGValue(px), GetBValue(px));
+    }
+    printf("\n");
+    ReleaseDC(NULL, dc);
+  }
+  RECT cr;
+  GetClientRect(child, &cr);
+  printf("DRM_CAPS round=%d %s child_client=%ldx%ld (the page says its own size next)\n", round, what, cr.right, cr.bottom);
+  fflush(stdout);
+}
+
+// A German layout for the window holding the keys, then right Alt+E (AltGr+E types the euro sign there) and left
+// Ctrl+left Alt+E (a shortcut), by scan code as a keyboard sends them.
+static void caps_altgr(void) {
+  HKL de = LoadKeyboardLayoutW(L"00000407", KLF_ACTIVATE), us = LoadKeyboardLayoutW(L"00000409", 0);
+  GUITHREADINFO gi;
+  ZeroMemory(&gi, sizeof(gi));
+  gi.cbSize = sizeof(gi);
+  GetGUIThreadInfo(0, &gi);
+  HWND keys = gi.hwndFocus ? gi.hwndFocus : GetForegroundWindow();
+  wchar_t cls[80] = L"";
+  GetClassNameW(keys, cls, 80);
+  PostMessageW(keys, WM_INPUTLANGCHANGEREQUEST, 0, (LPARAM)de);
+  pump_ms(700);
+  HKL now = GetKeyboardLayout(GetWindowThreadProcessId(keys, NULL));
+  printf("DRM_CAPS altgr layout_loaded=%p keys_window=%ls its_layout=%04x (0407 is German)\n", (void*)de, cls,
+         (unsigned)((uintptr_t)now & 0xffff));
+  for (int left = 0; left < 2; left++) {
+    INPUT in[6];
+    ZeroMemory(in, sizeof(in));
+    int n = 0;
+    if (left) { in[n].type = INPUT_KEYBOARD; in[n].ki.wScan = 0x1d; in[n].ki.dwFlags = KEYEVENTF_SCANCODE; n++; }
+    in[n].type = INPUT_KEYBOARD; in[n].ki.wScan = 0x38; in[n].ki.dwFlags = KEYEVENTF_SCANCODE | (left ? 0 : KEYEVENTF_EXTENDEDKEY); n++;
+    in[n].type = INPUT_KEYBOARD; in[n].ki.wScan = 0x12; in[n].ki.dwFlags = KEYEVENTF_SCANCODE; n++;
+    int down = n;
+    for (int i = down - 1; i >= 0; i--) { in[n] = in[i]; in[n].ki.dwFlags |= KEYEVENTF_KEYUP; n++; }
+    int k0 = g_caps_keys, s0 = g_caps_said_keys, t0 = g_caps_typed, e0 = g_caps_typed_euro;
+    SendInput(n, in, sizeof(INPUT));
+    pump_ms(900);
+    printf("DRM_CAPS altgr %s offered_to_app=%d seen_by_page_keys=%d typed=%d typed_euro=%d\n",
+           left ? "left_ctrl_left_alt_e" : "right_alt_e", g_caps_keys - k0, g_caps_said_keys - s0, g_caps_typed - t0,
+           g_caps_typed_euro - e0);
+    fflush(stdout);
+  }
+  PostMessageW(keys, WM_INPUTLANGCHANGEREQUEST, 0, (LPARAM)us);
+  ActivateKeyboardLayout(us, 0);
+  pump_ms(400);
+}
+
 static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_attach, zan_invar_native_view_fn fn_view,
                         zan_invar_push_snapshot_fn fn_push, zan_invar_detach_fn fn_detach, const wchar_t* cls) {
   DrmProc procs[64];
@@ -1899,28 +1962,8 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
     DWORD t_shown = GetTickCount();
     ShowWindow(child, SW_SHOWNA);
     if (had_page_at_show) {
-      // The first frames after being shown with its page already there: the page's two blocks (#ccddee, #eeddcc)
-      // at their places, across its width, and the size the page itself measures.
-      int waits[4] = { 30, 120, 350, 1000 };
-      for (int i = 0; i < 4; i++) {
-        pump_ms_until(waits[i], GetTickCount() + waits[i] + 50);
-        POINT pts[4] = { { 100, 300 }, { 900, 300 }, { 100, 520 }, { 900, 520 } };
-        HDC dc = GetDC(NULL);
-        printf("DRM_CAPS round=%d first_show t+%lums pixels(want ccddee ccddee eeddcc eeddcc):", round,
-               (unsigned long)(GetTickCount() - t_shown));
-        for (int k = 0; k < 4; k++) {
-          POINT q = pts[k];
-          ClientToScreen(child, &q);
-          COLORREF px = GetPixel(dc, q.x, q.y);
-          printf(" %02x%02x%02x", GetRValue(px), GetGValue(px), GetBValue(px));
-        }
-        printf("\n");
-        ReleaseDC(NULL, dc);
-      }
-      RECT cr;
-      GetClientRect(child, &cr);
-      printf("DRM_CAPS round=%d first_show child_client=%ldx%ld (the page says its own size next)\n", round, cr.right, cr.bottom);
-      fflush(stdout);
+      POINT pts[4] = { { 100, 300 }, { 900, 300 }, { 100, 520 }, { 900, 520 } };
+      caps_sample(child, round, "first_show(want ccddee ccddee eeddcc eeddcc)", t_shown, pts);
       caps_push(fn_push, sid, "{\"cmd\":\"script\",\"js\":\"zanSize()\"}");
       pump_ms(600);
     }
@@ -1980,6 +2023,7 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
       caps_try_key(&c, "ctrl_shift_tab", VK_TAB, 1 | 4);
       caps_try_key(&c, "f11", VK_F11, 0);
       caps_try_key(&c, "f6", VK_F6, 0);
+      caps_altgr();
       printf("DRM_CAPS keys end host_front=%d page_focused=%d\n", GetForegroundWindow() == host, g_caps_focused);
       fflush(stdout);
       caps_leave(&c, "alt_tab");
@@ -2060,6 +2104,18 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
       printf("DRM_CAPS crash ended_renderers=%d told_renderer_exited=%d last=%s\n", ended, kind, g_drm_last);
       fflush(stdout);
     } else {
+      // 9a. Resized while hidden, then shown: the first look is the new size, never the old one or a blank.
+      ShowWindow(child, SW_HIDE);
+      pump_ms(600);
+      SetWindowPos(child, NULL, 0, 0, 800, 500, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+      pump_ms(600);
+      DWORD t_again = GetTickCount();
+      ShowWindow(child, SW_SHOWNA);
+      POINT small_pts[4] = { { 100, 300 }, { 700, 300 }, { 100, 470 }, { 700, 470 } };
+      caps_sample(child, round, "shown_after_hidden_resize_800x500(want ccddee ccddee eeddcc eeddcc)", t_again, small_pts);
+      caps_push(fn_push, sid, "{\"cmd\":\"script\",\"js\":\"zanSize()\"}");
+      pump_ms(600);
+      n = drm_procs(procs, 64);
       // 9. The whole browser process ended.
       int ended = 0;
       for (int i = 0; i < n; i++) if (procs[i].kind == 1) ended += drm_end(procs[i].pid);

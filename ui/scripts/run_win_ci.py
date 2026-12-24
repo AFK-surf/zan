@@ -82,6 +82,7 @@ document.getElementById('s').addEventListener('click',function(){zanAudio(1)});
 addEventListener('keydown',function(e){say('key '+e.key+' ctrl='+e.ctrlKey+' alt='+e.altKey+' shift='+e.shiftKey);
   if(e.key==='f'&&!e.ctrlKey&&!e.altKey){document.documentElement.requestFullscreen().then(function(){say('fullscreen ok')},function(x){say('fullscreen refused '+x)})}});
 function zanSize(){say('size '+innerWidth+'x'+innerHeight+' dpr='+devicePixelRatio+' visible='+document.visibilityState)}
+document.getElementById('i').addEventListener('input',function(e){var d=e.data||'';say('typed U+'+(d?d.codePointAt(0).toString(16):'none'))});
 document.cookie='zan_page=1; path=/';
 document.getElementById('i').focus();
 </script>"""
