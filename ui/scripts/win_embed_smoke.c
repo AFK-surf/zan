@@ -91,6 +91,7 @@ static int parse_json_number_field(const char* json, uint32_t len, const char* k
   return 0;
 }
 
+static void drm_probe_heard(const char* method, uint32_t method_len, const char* params, uint32_t params_len);
 static void on_invoke_json(void* host_ctx,
                            uint64_t req_id,
                            const char* method,
@@ -100,6 +101,10 @@ static void on_invoke_json(void* host_ctx,
   (void)host_ctx;
   (void)req_id;
   if (!method) {
+    return;
+  }
+  if (method_len > 8 && memcmp(method, "drmProbe", 8) == 0) {
+    drm_probe_heard(method, method_len, params_json, params_len);
     return;
   }
   if (method_len == 16 && memcmp(method, "pageMenuMeasured", 16) == 0) {
@@ -1435,6 +1440,198 @@ static int check_peek_rail_click_through(const wchar_t* host_class,
   return ok;
 }
 
+// ---------------------------------------------------------------------------
+// SPIKE (never merged): `--drm-probe` attaches the `drm_probe` surface (Invar's own
+// system web view) and prints what it tells its host, then ends the page's
+// processes by their exact ids to see what the surface says.
+#include <tlhelp32.h>
+#include <wchar.h>
+
+static int g_drm_states, g_drm_title_ok, g_drm_not_here, g_drm_error, g_drm_cookie_set, g_drm_cookie_get, g_drm_closed;
+static char g_drm_last[2048];
+
+static void drm_probe_heard(const char* method, uint32_t method_len, const char* params, uint32_t params_len) {
+  char buf[2048];
+  uint32_t n = params_len < sizeof(buf) - 1 ? params_len : (uint32_t)(sizeof(buf) - 1);
+  if (params && n) memcpy(buf, params, n);
+  buf[n] = '\0';
+  printf("DRM_PROBE t=%lu %.*s %s\n", (unsigned long)GetTickCount(), (int)method_len, method, buf);
+  fflush(stdout);
+  if (method_len == 13 && memcmp(method, "drmProbeState", 13) == 0) {
+    g_drm_states++;
+    memcpy(g_drm_last, buf, n + 1);
+    if (strstr(buf, "\"title\":\"Example Domain\"")) g_drm_title_ok = 1;
+    if (strstr(buf, "\"here\":false")) g_drm_not_here = 1;
+    g_drm_error = strstr(buf, "\"error\":\"\"") ? 0 : 1;
+  } else if (method_len == 15 && memcmp(method, "drmProbeCookies", 15) == 0) {
+    if (strstr(buf, "\"phase\":\"set\"")) g_drm_cookie_set = 1;
+    if (strstr(buf, "\"phase\":\"get\"")) g_drm_cookie_get = 1;
+  } else if (method_len == 12 && memcmp(method, "drmProbeNote", 12) == 0) {
+    if (strstr(buf, "\"what\":\"closed\"")) g_drm_closed = 1;
+    if (strstr(buf, "unsupported")) g_drm_cookie_get = g_drm_cookie_set = -1;
+  }
+}
+
+typedef struct DrmProc { DWORD pid, ppid; int kind; } DrmProc;  // kind: 1 browser, 2 renderer, 3 other
+typedef LONG (WINAPI *drm_ntqip_fn)(HANDLE, int, PVOID, ULONG, PULONG);
+
+static int drm_cmdline_has(DWORD pid, const wchar_t* needle) {
+  static drm_ntqip_fn ntqip;
+  if (!ntqip) ntqip = (drm_ntqip_fn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+  if (!ntqip) return 0;
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!h) return 0;
+  static BYTE buf[65536];
+  ULONG got = 0;
+  int has = 0;
+  if (ntqip(h, 60 /* ProcessCommandLineInformation */, buf, sizeof(buf) - 2, &got) >= 0) {
+    struct { USHORT len, cap; PWSTR p; }* us = (void*)buf;
+    if (us->p && us->len < 60000) {
+      us->p[us->len / 2] = 0;
+      has = wcsstr(us->p, needle) != NULL;
+    }
+  }
+  CloseHandle(h);
+  return has;
+}
+
+// The WebView2 processes started under this one (its browser process is this process's child).
+static int drm_procs(DrmProc* out, int cap) {
+  static PROCESSENTRY32W all[4096];
+  int total = 0;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return 0;
+  PROCESSENTRY32W pe;
+  pe.dwSize = sizeof(pe);
+  if (Process32FirstW(snap, &pe)) {
+    do { if (total < 4096) all[total++] = pe; } while (Process32NextW(snap, &pe));
+  }
+  CloseHandle(snap);
+  int n = 0;
+  DWORD me = GetCurrentProcessId();
+  for (int pass = 0; pass < 4; pass++) {
+    for (int i = 0; i < total; i++) {
+      if (_wcsicmp(all[i].szExeFile, L"msedgewebview2.exe") != 0) continue;
+      int known = 0, under = all[i].th32ParentProcessID == me;
+      for (int k = 0; k < n; k++) {
+        if (out[k].pid == all[i].th32ProcessID) known = 1;
+        if (out[k].pid == all[i].th32ParentProcessID) under = 1;
+      }
+      if (known || !under || n >= cap) continue;
+      out[n].pid = all[i].th32ProcessID;
+      out[n].ppid = all[i].th32ParentProcessID;
+      out[n].kind = all[i].th32ParentProcessID == me ? 1
+                    : drm_cmdline_has(all[i].th32ProcessID, L"--type=renderer") ? 2 : 3;
+      n++;
+    }
+  }
+  return n;
+}
+
+static int drm_alive(DWORD pid) {
+  HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  if (!h) return 0;
+  int alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+  CloseHandle(h);
+  return alive;
+}
+
+static int drm_end(DWORD pid) {
+  HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+  if (!h) return 0;
+  int ok = TerminateProcess(h, 99) != 0;
+  CloseHandle(h);
+  return ok;
+}
+
+static int pred_drm_title_or_gone(void* c) { (void)c; return g_drm_title_ok || g_drm_not_here; }
+static int pred_drm_error(void* c) { (void)c; return g_drm_error; }
+static int pred_drm_cookies(void* c) { (void)c; return g_drm_cookie_get != 0; }
+static int pred_drm_closed(void* c) { (void)c; return g_drm_closed; }
+static int pred_drm_changed(void* c) { return g_drm_states != *(int*)c; }
+
+static void drm_print_procs(const char* when, DrmProc* p, int n) {
+  printf("DRM_PROBE procs %s n=%d:", when, n);
+  for (int i = 0; i < n; i++) printf(" %lu/%s", (unsigned long)p[i].pid, p[i].kind == 1 ? "browser" : p[i].kind == 2 ? "renderer" : "other");
+  printf("\n");
+  fflush(stdout);
+}
+
+static int run_drm_probe(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_attach, zan_invar_native_view_fn fn_view,
+                         zan_invar_push_snapshot_fn fn_push, zan_invar_detach_fn fn_detach, const wchar_t* cls, int kept) {
+  DrmProc before[64], procs[64];
+  int n0 = drm_procs(before, 64);
+  drm_print_procs("before-attach", before, n0);
+  HWND host = CreateWindowExW(0, cls, L"ZanDrmProbeHost", WS_OVERLAPPEDWINDOW, 40, 40, 1040, 760, NULL, NULL,
+                              GetModuleHandleW(NULL), NULL);
+  ShowWindow(host, SW_SHOWNOACTIVATE);
+  int leftover_total = 0, title_a = 0, error_after_renderer = 0, cookies = 0, changed_after_browser = 0, title_b = 0;
+  DWORD t_attach = 0, t_title = 0;
+  for (int round = 0; round < 2; round++) {
+    g_drm_states = g_drm_title_ok = g_drm_not_here = g_drm_error = g_drm_closed = 0;
+    g_drm_cookie_set = g_drm_cookie_get = 0;
+    t_attach = GetTickCount();
+    int32_t sid = kept ? fn_attach("drm_probe_kept", 14, 0, vt, (void*)(intptr_t)(20 + round)) : fn_attach("drm_probe", 9, 0, vt, (void*)(intptr_t)(20 + round));
+    HWND child = sid > 0 ? (HWND)fn_view(sid) : NULL;
+    printf("DRM_PROBE round=%d attach sid=%d child=%p\n", round, sid, (void*)child);
+    if (!child) return 0;
+    SetParent(child, host);
+    SetWindowPos(child, NULL, 0, 0, 1000, 700, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    pump_until(pred_drm_title_or_gone, NULL, 60000);
+    t_title = GetTickCount();
+    printf("DRM_PROBE round=%d title_ok=%d not_here=%d states=%d ms_to_title=%lu last=%s\n", round, g_drm_title_ok,
+           g_drm_not_here, g_drm_states, (unsigned long)(t_title - t_attach), g_drm_last);
+    int n = drm_procs(procs, 64);
+    drm_print_procs("after-load", procs, n);
+    if (round == 0) {
+      title_a = g_drm_title_ok;
+      const char* ask = "{\"cmd\":\"cookies\"}";
+      fn_push(sid, ask, (uint32_t)strlen(ask));
+      pump_until(pred_drm_cookies, NULL, 20000);
+      cookies = g_drm_cookie_get;
+      // Hidden and shown again, as a tab switched away from and back.
+      ShowWindow(child, SW_HIDE);
+      pump_ms(1500);
+      ShowWindow(child, SW_SHOWNA);
+      pump_ms(800);
+      int ended = 0;
+      for (int i = 0; i < n; i++) if (procs[i].kind == 2) ended += drm_end(procs[i].pid);
+      printf("DRM_PROBE ended renderers=%d\n", ended);
+      pump_until(pred_drm_error, NULL, 20000);
+      error_after_renderer = g_drm_error;
+      printf("DRM_PROBE after-renderer-end error=%d last=%s\n", g_drm_error, g_drm_last);
+    } else {
+      title_b = g_drm_title_ok;
+      int seen = g_drm_states, ended = 0;
+      printf("DRM_PROBE ended browsers=%d\n", ended);
+      changed_after_browser = pump_until(pred_drm_changed, &seen, 20000);
+      printf("DRM_PROBE after-browser-end changed=%d last=%s\n", changed_after_browser, g_drm_last);
+    }
+    const char* bye = "{\"cmd\":\"close\"}";
+    fn_push(sid, bye, (uint32_t)strlen(bye));
+    pump_until(pred_drm_closed, NULL, 5000);
+    int after_close_states = g_drm_states;
+    ShowWindow(child, SW_HIDE);
+    SetParent(child, HWND_MESSAGE);
+    fn_detach(sid);
+    pump_ms(4000);
+    int left = 0;
+    for (int i = 0; i < n; i++) left += drm_alive(procs[i].pid);
+    int n2 = drm_procs(procs, 64);
+    drm_print_procs("after-detach", procs, n2);
+    printf("DRM_PROBE round=%d closed=%d states_after_close=%d left_of_loaded=%d left_now=%d\n", round, g_drm_closed,
+           g_drm_states - after_close_states, left, n2);
+    leftover_total += n2;
+  }
+  DestroyWindow(host);
+  printf("{\"drmProbe\":true,\"titleFirst\":%s,\"cookiesRoundTrip\":%d,\"errorAfterRendererEnd\":%s,"
+         "\"titleSecondAttach\":%s,\"changedAfterBrowserEnd\":%s,\"webviewProcessesLeft\":%d}\n",
+         title_a ? "true" : "false", cookies, error_after_renderer ? "true" : "false", title_b ? "true" : "false",
+         changed_after_browser ? "true" : "false", leftover_total);
+  fflush(stdout);
+  return title_a;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: %s <path-to-zan_invar_shell.dll> [--expect-clear-fail|--sidebar-corners [shots dir]]\n", argv[0]);
@@ -1442,12 +1639,14 @@ int main(int argc, char** argv) {
   }
   int expect_clear_fail = (argc >= 3 && strcmp(argv[2], "--expect-clear-fail") == 0);
   int sidebar_corners = (argc >= 3 && strcmp(argv[2], "--sidebar-corners") == 0);
+  int drm_kept = (argc >= 3 && strcmp(argv[2], "--drm-probe-kept") == 0);
+  int drm_probe = drm_kept || (argc >= 3 && strcmp(argv[2], "--drm-probe") == 0);
   if (sidebar_corners) {
     SetProcessDPIAware();
     if (argc >= 4 && (CreateDirectoryA(argv[3], NULL) || GetLastError() == ERROR_ALREADY_EXISTS)) {
       g_shots_dir = argv[3];
     }
-  } else if (!expect_clear_fail) {
+  } else if (!expect_clear_fail && !drm_probe) {
     BOOL anim_was_on = TRUE;
     if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim_was_on, 0) && !anim_was_on) {
       if (SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, (PVOID)(uintptr_t)TRUE, 0)) {
@@ -1524,6 +1723,15 @@ int main(int argc, char** argv) {
   wc.lpszClassName = L"ZanWinEmbedSmokeHost";
   RegisterClassExW(&wc);
 
+  if (drm_probe) {
+    int ok = run_drm_probe(&vt, fn_attach, fn_view, fn_push, fn_detach, wc.lpszClassName, drm_kept);
+    printf("DRM_PROBE leaving main ok=%d\n", ok);
+    fflush(stdout);
+    CoUninitialize();
+    printf("DRM_PROBE after CoUninitialize\n");
+    fflush(stdout);
+    return 0;
+  }
   if (sidebar_corners) {
     int ok = run_sidebar_corners(dll, &vt, fn_attach, fn_view, fn_push, fn_detach, fn_tick,
                                  wc.lpszClassName);

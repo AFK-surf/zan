@@ -276,6 +276,18 @@ def _run_lane_a(
         if rc != 0:
             return rc
 
+        # SPIKE (never merged): Invar's system web view in an embedded surface. Its findings are read from the log.
+        for mode in ("--drm-probe", "--drm-probe-kept"):
+            rc, out = _run_step([smoke_exec, dll_rel, mode], env=env_r2, cwd=cwd)
+            chunks.append(out)
+            chunks.append(f"smoke_drm_probe {mode} RC={rc}\n")
+            if rc != 0 and os.path.isfile(cdb_path):
+                _, cdb_out = _run_step(
+                    [cdb_path, "-g", "-c", ".lastevent; .exr -1; r; kp 60; lm; q", smoke_exec, dll_rel, mode],
+                    env=env_r2, cwd=cwd,
+                )
+                chunks.append(f"DRM_PROBE_CDB {mode} BEGIN\n{cdb_out}\nDRM_PROBE_CDB {mode} END\n")
+
         env_r3 = _clean_env(clean_env, set_vars={"INVAR_ALLOW_OPAQUE_CLEAR": "1"}, unset_vars=("INVAR_NO_DCOMP",))
         rc, out = _timed_step(timings, "smoke_r3", [smoke_exec, dll_rel], env=env_r3, cwd=cwd)
         chunks.append(out)

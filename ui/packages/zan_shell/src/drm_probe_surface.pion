@@ -1,0 +1,128 @@
+// SPIKE (never merged): `kind = "drm_probe"` puts Invar's own system web view (`ui::NativeView::browser`) in an
+// embedded surface and tells its host what the view says, to find out on a real Windows runner whether the Mixed
+// DRM Tab container can be this view instead of a WebView2 host written in C++.
+
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+let drm_probe_partition : String = "zan-drm-probe"
+
+#derive(Json)
+struct DrmProbeState {
+  here : Bool
+  url : String
+  title : String
+  loading : Bool
+  can_back : Bool
+  error : String
+  icon : String
+}
+
+#derive(Json)
+struct DrmProbeCookies {
+  phase : String
+  ok : Bool
+  error : String
+  written : Int
+  count : Int
+  names : String
+}
+
+#derive(Json)
+struct DrmProbeNote { what : String; detail : String }
+
+struct DrmProbe {
+  kept : Bool
+  view : signals::Ref[Option[ui::NativeView]]
+  invoke : signals::Ref[(String, String) -> Unit]
+}
+
+fn DrmProbe::new(kept : Bool) -> DrmProbe {
+  DrmProbe::{ kept, view: signals::ref_new(None), invoke: signals::ref_new(fn(_m : String, _p : String) -> Unit { () }) }
+}
+
+fn drm_probe_state_line(nv : ui::NativeView) -> String {
+  let (url, can_back, _can_forward, loading, title) = nv.page_at()
+  json::to_string(DrmProbeState::{
+    here: nv.here(),
+    url,
+    title,
+    loading,
+    can_back,
+    error: nv.page_error(),
+    icon: nv.page_icon(),
+  })
+}
+
+/// Mounts the probe: one browser view filling the surface, each change of what it says told as `drmProbeState`.
+fn build_drm_probe_surface(root : view::View, probe : DrmProbe, invoke : (String, String) -> Unit) -> Unit {
+  probe.invoke.v = invoke
+  let note = fn(what : String, detail : String) -> Unit {
+    invoke("drmProbeNote", json::to_string(DrmProbeNote::{ what, detail }))
+  }
+  let nv = ui::NativeView::browser(
+    "https://example.com/",
+    partition=drm_probe_partition,
+    persistent=probe.kept,
+    leave=fn(u : String) -> Unit { note("leave", u) },
+    open_tab=fn(u : String, gesture : Bool) -> Unit { note("open_tab", u + (if gesture { " gesture" } else { "" })) },
+    download=fn(u : String, name : String) -> Unit { note("download", u + " " + name) },
+  )
+  probe.view.v = Some(nv)
+  root.fill()
+  ui::native(root, nv, corners=fn() { (12.0, 12.0, 12.0, 12.0) }, kept=true).fill()
+  root.reacts(fn() { drm_probe_state_line(nv) }, fn(line : String) -> Unit { invoke("drmProbeState", line) })
+}
+
+fn drm_probe_tell_cookies(probe : DrmProbe, phase : String, res : hostapi::BrowserCookieListResult) -> Unit {
+  let names : Array[String] = []
+  for c in res.cookies {
+    names.push(c.domain + "|" + c.name)
+  }
+  (probe.invoke.v)("drmProbeCookies", json::to_string(DrmProbeCookies::{
+    phase,
+    ok: res.ok,
+    error: res.error,
+    written: 0,
+    count: res.cookies.length(),
+    names: names.join(","),
+  }))
+}
+
+/// What the host asks of the probe: `{"cmd":"cookies"}` writes one cookie into the view's partition and reads the
+/// partition's list back; `{"cmd":"load","url":…}` goes elsewhere; `{"cmd":"close"}` closes the view.
+fn drm_probe_command(probe : DrmProbe, raw : String) -> Unit {
+  guard probe.view.v is Some(nv) else { return }
+  guard json::parse(raw) is Ok(root) else { return }
+  let cmd = jv_str(root, "cmd", "")
+  if cmd == "close" {
+    nv.close()
+    (probe.invoke.v)("drmProbeNote", json::to_string(DrmProbeNote::{ what: "closed", detail: "" }))
+  } else if cmd == "load" {
+    nv.load(jv_str(root, "url", "https://example.com/"))
+  } else if cmd == "cookies" {
+    let cookie = hostapi::BrowserCookie::new("zan_probe", "v1", "example.com")
+    let req = ui::browser_set_cookies_async(drm_probe_partition, [cookie], fn(done : hostapi::BrowserCookieSetResult) -> Unit {
+      (probe.invoke.v)("drmProbeCookies", json::to_string(DrmProbeCookies::{
+        phase: "set",
+        ok: done.ok,
+        error: done.error,
+        written: done.written,
+        count: done.items.length(),
+        names: "",
+      }))
+      let got = ui::browser_get_cookies(drm_probe_partition, fn(res : hostapi::BrowserCookieListResult) -> Unit {
+        drm_probe_tell_cookies(probe, "get", res)
+      }, persistent=probe.kept)
+      if got <= 0 {
+        (probe.invoke.v)("drmProbeNote", json::to_string(DrmProbeNote::{ what: "cookies_get_unsupported", detail: "" }))
+      }
+    }, persistent=probe.kept)
+    if req <= 0 {
+      (probe.invoke.v)("drmProbeNote", json::to_string(DrmProbeNote::{ what: "cookies_set_unsupported", detail: "" }))
+    }
+  }
+}

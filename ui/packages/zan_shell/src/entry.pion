@@ -79,6 +79,7 @@ let drag_cards_by_wid : Map[Int, signals::Signal[shell_ui::DragCardState]] = Map
 let little_zan_bars_by_wid : Map[Int, signals::Signal[shell_ui::LittleZanState]] = Map::new()
 let top_toolbars_by_wid : Map[Int, signals::Signal[shell_ui::TopToolbarState]] = Map::new()
 let split_headers_by_wid : Map[Int, signals::Signal[shell_ui::SplitHeaderState]] = Map::new()
+let drm_probes_by_wid : Map[Int, DrmProbe] = Map::new()
 let space_tips_by_wid : Map[Int, signals::Signal[SpaceTipState]] = Map::new()
 let download_flights_by_wid : Map[Int, DownloadFlightSurface] = Map::new()
 let composed_hooks_by_wid : Map[Int, Int] = Map::new()
@@ -105,6 +106,7 @@ fn forget_surface(wid : Int) -> Unit {
   little_zan_bars_by_wid.remove(wid)
   top_toolbars_by_wid.remove(wid)
   split_headers_by_wid.remove(wid)
+  drm_probes_by_wid.remove(wid)
   space_tips_by_wid.remove(wid)
   download_flights_by_wid.remove(wid)
   rail_leases_by_wid.remove(wid)
@@ -373,6 +375,22 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       )
     }
   }
+  if kind == "drm_probe" || kind == "drm_probe_kept" {
+    let probe = match drm_probes_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = DrmProbe::new(kind == "drm_probe_kept")
+        drm_probes_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      build_drm_probe_surface(root, probe, fn(method : String, params : String) -> Unit {
+        invoke_host(wid, method, params)
+      })
+    }
+  }
   if kind == "split_header" {
     let sh_sig = match split_headers_by_wid.get(wid) {
       Some(existing) => existing
@@ -523,6 +541,12 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
   if kind == "top_toolbar" {
     if !top_toolbars_by_wid.contains(wid) {
       top_toolbars_by_wid[wid] = signals::signal(shell_ui::TopToolbarState::empty())
+    }
+    return
+  }
+  if kind == "drm_probe" || kind == "drm_probe_kept" {
+    if !drm_probes_by_wid.contains(wid) {
+      drm_probes_by_wid[wid] = DrmProbe::new(kind == "drm_probe_kept")
     }
     return
   }
@@ -708,6 +732,13 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
         Some(ts) => ui::in_window(surface_id, fn() -> Unit { tb_sig.set(ts) })
         None => ()
       }
+      return
+    }
+    None => ()
+  }
+  match drm_probes_by_wid.get(surface_id) {
+    Some(probe) => {
+      ui::in_window(surface_id, fn() -> Unit { drm_probe_command(probe, raw) })
       return
     }
     None => ()
