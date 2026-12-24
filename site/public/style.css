@@ -70,6 +70,16 @@
   --zw-t0a: #d7c6d8; --zw-t0b: #f1cda1; --zw-t0c: #f0c6b0;
   --zw-t1a: #f9ddc1; --zw-t1b: #d5eaff;
   --zw-t2a: #cccbdd; --zw-t2b: #d1c8d9;
+  --cc: 1;
+}
+
+/* Corners are continuous, as the system's and Zan's are: the curve eases in from 1.528 radii out and passes where the
+   circle of that radius would, so a corner still reads as the size it is written at and nested ones stay concentric.
+   Write a corner as calc(size * var(--cc)); circles and capsules say corner-shape: round. A browser without
+   corner-shape keeps the plain arcs. */
+@supports (corner-shape: superellipse(1.7)) {
+  :root { --cc: 1.528; }
+  *, *::before, *::after { corner-shape: superellipse(1.7); }
 }
 
 @media (prefers-color-scheme: dark) {
@@ -136,7 +146,7 @@ body {
 
 a { color: inherit; }
 img { max-width: 100%; height: auto; }
-:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: 8px; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: calc(8px * var(--cc)); }
 
 .skip {
   position: absolute;
@@ -144,7 +154,7 @@ img { max-width: 100%; height: auto; }
   top: -64px;
   z-index: 20;
   padding: 8px 14px;
-  border-radius: 10px;
+  border-radius: calc(10px * var(--cc));
   background: var(--ink);
   color: var(--paper);
   text-decoration: none;

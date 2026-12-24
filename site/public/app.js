@@ -157,7 +157,6 @@
   var pages = zw.querySelector(".zw-page");
   var mainPage = pages.querySelector(".page:not(.beside)");
   var besidePage = pages.querySelector(".beside");
-  var mainShot = mainPage.querySelector(".shot");
   var layout, progress = .1;
   var buttons = captions.map(function (text, i) {
     var button = document.createElement("button");
@@ -342,11 +341,9 @@
     if (fold !== last.fold) {
       side.style.transform = "translateX(" + Math.round(-layout.rail * fold) + "px)";
       mainPage.style.setProperty("--fold", fold);
-      mainShot.style.setProperty("--fold", fold);
     }
     if (split !== last.split) {
       mainPage.style.setProperty("--split", split);
-      mainShot.style.setProperty("--split", split);
       besidePage.style.setProperty("--split", split);
     }
     var text = "com".slice(0, Math.round(3 * range(t, 3.55, 3.94)));
