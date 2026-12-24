@@ -14,7 +14,7 @@
 // One file, no dependency on the repository: Node 22+ on macOS or Windows.
 //
 //   node engine/scripts/google-api-key-judge.mjs --app <Zan.app | Chromium.app | chrome.exe> \
-//     (--expect-packaged | --expect-baseline) [--wait-ms 15000] [--timeout-ms 45000] [--json FILE]
+//     (--expect-packaged | --expect-baseline) [--wait-ms 360000] [--timeout-ms 420000] [--json FILE]
 //
 // Exit 0: PASS. 1: FAIL (wrong key observed). 2: NOT JUDGED.
 import { execFileSync, spawn } from "node:child_process";
@@ -45,8 +45,10 @@ function parseArgs(argv) {
     app: "",
     expectPackaged: false,
     expectBaseline: false,
-    waitMs: 15000,
-    timeoutMs: 45000,
+    // The first keyed request is Safe Browsing's first list update, at a random moment of the first minutes after
+    // startup (206, 239 and 297 s seen on Chromium 159.0.8154.113, macOS). A shorter wait ends NOT JUDGED.
+    waitMs: 360000,
+    timeoutMs: 420000,
     url: "https://example.com/",
     json: "",
   };
