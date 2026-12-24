@@ -979,11 +979,11 @@ def case_delete_folder_menu(browser, folder_id, kept_id):
     try:
         menu("New Subfolder in")
         browser.fill("New Folder Name", MENU_SUBFOLDER)
-        browser.click("Create Subfolder")
+        browser.submit("New Folder Name")
 
         def subfolder():
             child = (saved() or {}).get(MENU_SUBFOLDER, {})
-            return child.get("parentId") == folder_id and not find("Create Subfolder") and child.get("id")
+            return child.get("parentId") == folder_id and not find("New Folder Name") and child.get("id")
         subfolder_id = until("subfolder saved in " + MENU_FOLDER + " and its creator closed", subfolder, browser.proc)
         menu("Remove")
         browser.control(confirm)

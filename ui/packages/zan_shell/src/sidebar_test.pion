@@ -1246,13 +1246,15 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
       "MoveTab to folder container dispatches moveTabToFolder",
     )
 
-    // Sidebar New Folder button opens inline creator and submits createFolder!
+    // Sidebar New Folder button opens inline placeholder row and Enter submits createFolder!
     tsb.click(view::Role::Button, label="Create New")
     tsb.click(view::Role::Button, label="New Folder")
     tsb.draw()
+    tsb.draw()
     sb_store.new_folder_field.set("Sprint")
-    tsb.click(view::Role::Button, label="Create Folder")
-    debug_assert(sb_calls.contains("createFolder:{\"name\":\"Sprint\",\"spaceId\":\"sp-a\"}"), "Sidebar inline folder creator dispatches createFolder")
+    tsb.key(ui::key_enter)
+    tsb.draw()
+    debug_assert(sb_calls.contains("createFolder:{\"name\":\"Sprint\",\"spaceId\":\"sp-a\"}"), "Sidebar inline folder placeholder dispatches createFolder")
 
     // Top Address Toolbar visible hides duplicate sidebar address bar!
     sb_store.apply_snapshot(parse_snapshot_json(
@@ -1792,31 +1794,23 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
     tsb.draw()
     tsb.click(view::Role::Button, label="Create New")
     tsb.click(view::Role::Button, label="New Folder")
-    tsb.draw()
+    tsb.run_for(200.0)
     let field_node = tsb.get(view::Role::TextField, label="New Folder Name")
     let (fx, _, fw, fh) = field_node.rect
     debug_assert(
-      fx >= 0.0 && fx + fw <= 240.0 && fw >= 160.0 && fh >= 14.0,
+      fx >= 0.0 && fx + fw <= 240.0 && fw >= 140.0 && fh >= 14.0,
       "240pt New Folder input must not be crushed (got x=\{fx}, w=\{fw}, h=\{fh})",
     )
-    for lbl in ["Cancel", "Create Folder"] {
-      let btn = tsb.get(view::Role::Button, label=lbl)
-      let (bx, _, bw, bh) = btn.rect
-      debug_assert(
-        bx >= 0.0 && bx + bw <= 240.0 && bw > 0.0 && bh >= 24.0,
-        "240pt New Folder action '\{lbl}' must stay strictly inside [0, 240) (got x=\{bx}, w=\{bw}, h=\{bh})",
-      )
-    }
-    // Empty submit gives clear feedback and emits 0 RPCs
+    // Empty Enter on the inline placeholder dismisses cleanly with 0 RPCs
     sb_calls.clear()
-    tsb.click(view::Role::Button, label="Create Folder")
+    tsb.key(ui::key_enter)
     tsb.draw()
     debug_assert(sb_calls.length() == 0, "empty New Folder submit must not emit createFolder RPC")
-    debug_assert(
-      sb_store.status_notice.get() == "Enter a folder name",
-      "empty New Folder submit must surface status_notice, got '\{sb_store.status_notice.get()}'",
-    )
-    // Pressing Escape while New Folder field is focused dismisses the creator and clears draft/notice
+    debug_assert(!sb_store.new_folder_open.get(), "empty Enter must dismiss inline New Folder placeholder")
+    // Re-open and press Escape while New Folder field is focused: dismisses placeholder and clears draft
+    tsb.click(view::Role::Button, label="Create New")
+    tsb.click(view::Role::Button, label="New Folder")
+    tsb.run_for(200.0)
     sb_store.new_folder_field.set("Draft")
     sb_store.new_folder_field.focus()
     tsb.key(ui::key_escape)
@@ -1898,14 +1892,13 @@ test "PR #82 R1 Astra probes: CJK IME Escape preserves draft, scrolled Settings 
     time.key(ui::key_escape)
     debug_assert(!ime_store.new_folder_open.get() && ime_store.new_folder_field.text() == "", "post-IME Escape dismisses creator and clears draft")
 
-    // 2. Closing New Folder (opened from the foot's Create New, Zen's `+`) via its Cancel clears validation notice and draft.
+    // 2. Empty Enter on the inline New Folder placeholder dismisses cleanly with 0 RPCs and no notice banner.
     time.click(view::Role::Button, label="Create New")
     time.click(view::Role::Button, label="New Folder")
-    time.click(view::Role::Button, label="Create Folder")
-    debug_assert(time.find("Enter a folder name") is Some(_), "empty submit shows folder notice")
-    time.click(view::Role::Button, label="Cancel")
-    debug_assert(!ime_store.new_folder_open.get(), "Cancel closes creator")
-    debug_assert(time.find("Enter a folder name") is None, "Cancel clears validation notice")
+    debug_assert(ime_store.new_folder_open.get() && time.query(view::Role::TextField, label="New Folder Name") is Some(_), "inline New Folder placeholder mounts")
+    time.key(ui::key_enter)
+    debug_assert(!ime_store.new_folder_open.get(), "empty Enter dismisses inline New Folder placeholder")
+    debug_assert(time.find("Enter a folder name") is None, "inline placeholder dismissal leaves no notice")
     time.dispose()
 
     // 3. Settings scrolled down to Spaces / Folders: empty-submit banner stays pinned inside visible pane below header.

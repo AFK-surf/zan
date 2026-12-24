@@ -552,6 +552,31 @@ int main() {
            "deleted folder is never resurrected");
   }
 
+  // 4b. renameFolder patches only `name`, preserving spaceId/parentId/collapsed
+  //     and never resurrecting a deleted folder.
+  {
+    D state, eff;
+    auto apply = [&](D patch) {
+      return ApplyCollectionOps(state, *patch.FindDict("__ops"), eff);
+    };
+    state.Set("folders", L{D{{"id", "f"}, {"name", "Old"}, {"spaceId", "sp1"},
+                             {"parentId", "p0"}, {"collapsed", true}}});
+    D rename_patch = MakeCollectionFieldPatch("folders", "f", "name", std::string("New Name"));
+    Expect(apply(rename_patch).empty(), "rename patch on existing folder succeeds");
+    const auto& fl = *state.FindList("folders")->at(0).dict;
+    Expect(*fl.FindString("name") == "New Name" &&
+               *fl.FindString("spaceId") == "sp1" &&
+               *fl.FindString("parentId") == "p0" &&
+               fl.FindBool("collapsed").value_or(false),
+           "rename patch updates only name and preserves spaceId/parentId/collapsed");
+    Expect(apply(MakeCollectionRemovePatch("folders", "f")).empty(),
+           "folder delete before stale rename succeeds");
+    Expect(apply(rename_patch) == "folder_not_found",
+           "stale rename after delete fails with folder_not_found");
+    Expect(state.FindList("folders")->empty(),
+           "deleted folder is never resurrected by rename");
+  }
+
   // Space edits must still match the owner on the FIFO runner, even if the
   // window saw the old owner before a concurrent Profile deletion.
   {

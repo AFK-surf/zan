@@ -684,6 +684,15 @@ fn build_tab_folder_menu_body(
       let tid = store.active_tab_id.get()
       tid > 0 && store.live_tab_ids.has(tid) && sidebar_url_is_copyable(store.tab_signal(tid).get().url)
     }
+    fm.show(fn() { store.snapshot.get().folder_rename_capable && !action_store().sidebar_rail_active.get() }, at_once=true, fn(rn : view::View) -> Unit {
+      sidebar_ctx_row(rn, fn() { "Rename…" }, fn() { "pen" }, fn() {
+        let fid = signals::untracked(target_id_by)
+        close()
+        if fid != "" {
+          folder_rename_open(action_store(), fid)
+        }
+      }, a11y_by=Some(fn() { "Rename " + name() }))
+    })
     sidebar_ctx_row(fm, fn() { "New Subfolder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
       let fid = signals::untracked(target_id_by)
       close()

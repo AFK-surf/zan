@@ -1,0 +1,147 @@
+///| Inline folder rename and inline New Folder placeholder row in the sidebar.
+///| Mirrors `pinned_row.pion` so creating and renaming a folder share the same
+///| in-row input appearance, focus, blur, outside-click, and CJK IME Escape rules.
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+pub struct FolderRename {
+  ///| The folder being renamed (each folder row reads its own id alone).
+  at : signals::Keyed[String]
+  id : signals::Ref[String]
+  was : signals::Ref[String]
+  name : ui::Field
+}
+
+pub fn FolderRename::new() -> FolderRename {
+  FolderRename::{ at: signals::keyed(), id: signals::ref_new(""), was: signals::ref_new(""), name: ui::Field::new() }
+}
+
+pub fn folder_rename_open(store : SidebarStore, fid : String) -> Unit {
+  if fid == "" || store.sidebar_rail_active.untracked() {
+    return
+  }
+  let cur = store.folder_signal(fid).untracked()
+  if cur.id == "" {
+    return
+  }
+  store.library_open.set(false)
+  zan_close_inline_creators(store)
+  let r = store.folder_rename
+  r.id.v = fid
+  r.was.v = cur.name
+  r.name.set(cur.name)
+  r.at.set([fid])
+  r.name.focus()
+  r.name.set_selection(0, utf16_code_unit_len(cur.name))
+}
+
+pub fn folder_rename_close(store : SidebarStore, keep~ : Bool) -> Bool {
+  let r = store.folder_rename
+  let fid = r.id.v
+  if fid == "" {
+    return false
+  }
+  let trimmed = r.name.text().trim()
+  let was = r.was.v
+  r.id.v = ""
+  r.was.v = ""
+  r.at.set([])
+  r.name.let_go()
+  if keep && trimmed != "" && trimmed != was {
+    (store.invoke)("renameFolder", json_obj_str2("id", fid, "name", trimmed))
+  }
+  true
+}
+
+pub fn zan_new_folder_close(store : SidebarStore, commit~ : Bool) -> Bool {
+  if !store.new_folder_open.untracked() {
+    return false
+  }
+  let trimmed = store.new_folder_field.text().trim()
+  let parent_id = store.new_folder_parent_id.untracked()
+  store.new_folder_open.set(false)
+  store.new_folder_parent_id.set("")
+  store.new_folder_field.set("")
+  store.new_folder_field.let_go()
+  store.status_notice.set("")
+  if commit && trimmed != "" {
+    let eff_sp = zan_effective_space_id(store.snapshot.untracked())
+    (store.invoke)("createFolder", json_obj_create_folder(trimmed, eff_sp, parent_id))
+  }
+  true
+}
+
+fn build_folder_inline_field(
+  at : view::View,
+  field : ui::Field,
+  label : String,
+  on_commit : () -> Unit,
+  on_cancel : () -> Unit,
+) -> Unit {
+  let _ = at.box(fn(fw : view::View) -> Unit {
+    let _ = fw.grow(1.0).basis(0.0).min_width(0.0).height(20.0).clips(true)
+    let f = ui::field(
+      fw,
+      field,
+      placeholder="Folder name…",
+      font_size=shell_ui::TX_ROW,
+      weight=600,
+      max_lines=1,
+      enter_sends=true,
+      label=label,
+      colors_by=fn() {
+        let d = lg::is_dark_in(fw)
+        (shell_ui::shell_frame_ink(d), shell_ui::shell_frame_ink_secondary(d), lg::surface_in(fw).accent)
+      },
+      submitted=fn(_v : String) -> Unit { on_commit() },
+    )
+    f.on_focused_key_first(fn(k : view::Key) -> Bool {
+      if k.mods == 0 && k.code == ui::key_escape {
+        // Respect active CJK IME composition: let Invar's field swallow Escape during preedit.
+        if field.composing() {
+          return false
+        }
+        on_cancel()
+        return true
+      }
+      false
+    }) |> ignore
+    fw.reacts(fn() { field.focused() }, fn(on : Bool) { if !on { on_commit() } }, at_start=false)
+    fw.reacts(fn() { fw.window_downs() }, fn(_downs : Int) {
+      let (x, y) = fw.window_down_point()
+      let (l, t, w, h) = fw.placed_window_now()
+      if x < l || x > l + w || y < t || y > t + h {
+        on_commit()
+      }
+    }, at_start=false)
+  })
+}
+
+fn zan_folder_row(store : SidebarStore) -> shell_ui::ShellFolderRow {
+  shell_ui::ShellFolderRow::{
+    renaming: fn(fid) { store.folder_rename.at.has(fid) },
+    rename: fn(at) {
+      build_folder_inline_field(
+        at,
+        store.folder_rename.name,
+        "Rename Folder",
+        fn() { folder_rename_close(store, keep=true) |> ignore },
+        fn() { folder_rename_close(store, keep=false) |> ignore },
+      )
+    },
+    creating: fn() { store.new_folder_open.get() },
+    create_parent: fn() { store.new_folder_parent_id.get() },
+    create: fn(at) {
+      build_folder_inline_field(
+        at,
+        store.new_folder_field,
+        "New Folder Name",
+        fn() { zan_new_folder_close(store, commit=true) |> ignore },
+        fn() { zan_new_folder_close(store, commit=false) |> ignore },
+      )
+    },
+  }
+}
