@@ -14,6 +14,7 @@ import {
   assertNativeInvarLib,
   fileContainsMarker,
   readMachOLoadDylibs,
+  readMachOSectionSize,
   readMachOUuid,
   resolveHostEngineVersion,
 } from "./native-host-check.mjs";
@@ -2478,7 +2479,7 @@ if (mode === "upload-fails") process.exit(1);
 if (mode === "not-sent") out({ uploaded: false, files: found, filesUploaded: 0 }, 0);
 if (mode === "unreported") out({ org: "o", project: "p", uploaded: true, files: found.slice(1).map((f) => ({ ...f, state: "ok", detail: null })), filesUploaded: found.length - 1 }, 0);
 if (mode === "conflict") out({ org: "o", project: "p", uploaded: true, files: [{ ...found[0], state: "error", detail: "x" }, ...found.map((f) => ({ ...f, state: "ok", detail: null }))], filesUploaded: found.length }, 0);
-if (mode === "conflict-ok-last") out({ org: "o", project: "p", uploaded: true, files: [...found.map((f) => ({ ...f, state: "ok", detail: null })), { ...found[0], state: "error", detail: "x" }].reverse(), filesUploaded: found.length }, 0);
+if (mode === "conflict-ok-last") out({ org: "o", project: "p", uploaded: true, files: [...found.map((f) => ({ ...f, state: "ok", detail: null })), { ...found[0], state: "error", detail: "x" }], filesUploaded: found.length }, 0);
 const state = mode === "server-error" || mode === "server-error-exit-0" ? "error" : mode === "pending" ? "created" : "ok";
 out({ org: "o", project: "p", uploaded: mode !== "ok-but-not-sent", files: found.map((f) => ({ ...f, state, detail: null })), filesUploaded: state !== "ok" ? 0 : found.length }, mode === "server-error" || mode === "ok-but-exit-1" ? 1 : 0);
 `);
@@ -2594,17 +2595,33 @@ out({ org: "o", project: "p", uploaded: mode !== "ok-but-not-sent", files: found
 test("the macOS packager holds each of Zan's own binaries to a dSYM of the same UUID and fails on any other", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-symbols-"));
   try {
-    // A thin arm64 Mach-O of one load command, LC_UUID: all the check reads.
-    const macho = (uuid, { cpu = 0x0100000c, withUuid = true } = {}) => {
-      const b = Buffer.alloc(32 + 24);
-      b.writeUInt32LE(0xfeedfacf, 0);
-      b.writeUInt32LE(cpu, 4);
-      b.writeUInt32LE(2, 12);
-      b.writeUInt32LE(1, 16);
-      b.writeUInt32LE(24, 20);
-      b.writeUInt32LE(withUuid ? 0x1b : 0x32, 32);
-      b.writeUInt32LE(24, 36);
+    // A thin arm64 Mach-O of LC_UUID and, for a dSYM's DWARF file, a __DWARF segment whose __debug_line section
+    // states `lines` bytes: all the check reads.
+    const macho = (uuid, { cpu = 0x0100000c, withUuid = true, lines = null, bigEndian = false } = {}) => {
+      const seg = lines === null ? 0 : 72 + 2 * 80;
+      const b = Buffer.alloc(32 + 24 + seg);
+      const u32 = (v, off) => (bigEndian ? b.writeUInt32BE(v, off) : b.writeUInt32LE(v, off));
+      const u64 = (v, off) => (bigEndian ? b.writeBigUInt64BE(BigInt(v), off) : b.writeBigUInt64LE(BigInt(v), off));
+      u32(0xfeedfacf, 0);
+      u32(cpu, 4);
+      u32(lines === null ? 2 : 10, 12);
+      u32(lines === null ? 1 : 2, 16);
+      u32(24 + seg, 20);
+      u32(withUuid ? 0x1b : 0x32, 32);
+      u32(24, 36);
       Buffer.from(uuid.replaceAll("-", ""), "hex").copy(b, 40);
+      if (lines !== null) {
+        u32(0x19, 56);
+        u32(seg, 60);
+        b.write("__DWARF", 64, "latin1");
+        u32(2, 56 + 64);
+        b.write("__debug_info", 56 + 72, "latin1");
+        b.write("__DWARF", 56 + 72 + 16, "latin1");
+        u64(4096, 56 + 72 + 40);
+        b.write("__debug_line", 56 + 72 + 80, "latin1");
+        b.write("__DWARF", 56 + 72 + 80 + 16, "latin1");
+        u64(lines, 56 + 72 + 80 + 40);
+      }
       return b;
     };
     const fat = (uuid) => {
@@ -2639,6 +2656,25 @@ test("the macOS packager holds each of Zan's own binaries to a dSYM of the same 
     assert.equal(readMachOUuid(path.join(one, "no-uuid")), "");
     assert.equal(readMachOUuid(path.join(one, "text")), null);
     assert.equal(readMachOUuid(path.join(one, "tiny")), null);
+    // fat64 is Mach-O too. Its slices are not read, so a binary of Zan's own in that form fails for want of a UUID
+    // instead of passing as "not a binary".
+    for (const magic of [0xcafebabf, 0xbfbafeca]) {
+      const b = Buffer.alloc(64);
+      b.writeUInt32BE(magic, 0);
+      put(one, "fat64", b);
+      assert.equal(readMachOUuid(path.join(one, "fat64")), "", magic.toString(16));
+    }
+    put(one, "lines", macho(U.launcher, { lines: 2324 }));
+    put(one, "lines-be", macho(U.launcher, { lines: 2324, bigEndian: true }));
+    put(one, "no-lines", macho(U.launcher, { lines: 0 }));
+    assert.equal(readMachOUuid(path.join(one, "lines")), U.launcher);
+    assert.equal(readMachOSectionSize(path.join(one, "lines"), "__DWARF", "__debug_line"), 2324);
+    assert.equal(readMachOSectionSize(path.join(one, "lines-be"), "__DWARF", "__debug_line"), 2324);
+    assert.equal(readMachOSectionSize(path.join(one, "lines"), "__DWARF", "__debug_info"), 4096);
+    assert.equal(readMachOSectionSize(path.join(one, "lines"), "__TEXT", "__debug_line"), 0, "the segment counts, not only the section");
+    assert.equal(readMachOSectionSize(path.join(one, "no-lines"), "__DWARF", "__debug_line"), 0);
+    assert.equal(readMachOSectionSize(path.join(one, "thin"), "__DWARF", "__debug_line"), 0);
+    assert.equal(readMachOSectionSize(path.join(one, "text"), "__DWARF", "__debug_line"), null);
 
     // The app as 0.5.24 shipped it: three binaries of Zan's own, the Chromium host, two Pion programs.
     const fw = "Contents/Frameworks/Chromium Framework.framework/Versions/159.0.8154.113";
@@ -2661,14 +2697,15 @@ test("the macOS packager holds each of Zan's own binaries to a dSYM of the same 
     const symbols = (name, entries) => {
       const dir = path.join(tmp, name);
       fs.mkdirSync(dir, { recursive: true });
-      for (const [bundle, uuid] of entries) {
-        put(dir, `${bundle}.dSYM/Contents/Resources/DWARF/${bundle}`, macho(uuid));
+      for (const [bundle, uuid, lines = 2324] of entries) {
+        put(dir, `${bundle}.dSYM/Contents/Resources/DWARF/${bundle}`, macho(uuid, { lines }));
         put(dir, `${bundle}.dSYM/Contents/Info.plist`, "<plist/>");
       }
       return dir;
     };
     const good = symbols("sym-good", [["ZanLauncher", U.launcher], ["libzan_invar_gpu.dylib", U.gpu], ["libzan_remote.dylib", U.remote]]);
-    assert.deepEqual([...readDsymUuids(good)].sort(), [[U.remote, "libzan_remote.dylib.dSYM"], [U.launcher, "ZanLauncher.dSYM"], [U.gpu, "libzan_invar_gpu.dylib.dSYM"]].sort());
+    assert.deepEqual([...readDsymUuids(good).withoutLines], []);
+    assert.deepEqual([...readDsymUuids(good).byUuid].sort(), [[U.remote, "libzan_remote.dylib.dSYM"], [U.launcher, "ZanLauncher.dSYM"], [U.gpu, "libzan_invar_gpu.dylib.dSYM"]].sort());
 
     const app = build("app");
     const ok = assertMacSymbolsMatchApp({ appPath: app, dsymDir: good });
@@ -2692,6 +2729,10 @@ test("the macOS packager holds each of Zan's own binaries to a dSYM of the same 
       `Contents/Frameworks/libzan_invar_gpu.dylib: no dSYM with its UUID ${U.gpu}`, `libzan_invar_gpu.dylib.dSYM ${U.other}`,
     ]);
     refused(app, symbols("sym-one-missing", [["ZanLauncher", U.launcher], ["libzan_remote.dylib", U.remote]]), [`libzan_invar_gpu.dylib: no dSYM with its UUID ${U.gpu}`]);
+    // Same UUID, no line table: what dsymutil makes from a binary that was stripped before it ran.
+    const hollow = symbols("sym-no-lines", [["ZanLauncher", U.launcher, 0], ["libzan_invar_gpu.dylib", U.gpu], ["libzan_remote.dylib", U.remote]]);
+    assert.deepEqual([...readDsymUuids(hollow).withoutLines], [[U.launcher, "ZanLauncher.dSYM"]]);
+    refused(app, hollow, [`Contents/MacOS/ZanLauncher: ZanLauncher.dSYM has its UUID ${U.launcher} but an empty line table (__DWARF,__debug_line)`]);
     refused(app, symbols("sym-empty", []), ["ZanLauncher: no dSYM", "libzan_remote.dylib: no dSYM", "dSYMs present: none"]);
     refused(app, path.join(tmp, "sym-absent"), ["dSYMs present: none"]);
     fs.mkdirSync(path.join(tmp, "sym-plist-only", "ZanLauncher.dSYM", "Contents"), { recursive: true });
@@ -2700,6 +2741,16 @@ test("the macOS packager holds each of Zan's own binaries to a dSYM of the same 
     refused(build("app-rebuilt", { launcher: U.other }), good, [`Contents/MacOS/ZanLauncher: no dSYM with its UUID ${U.other}`]);
     // A binary nobody listed is held to the rule, wherever it sits; the host's symbols do not excuse it.
     refused(build("app-new-binary", { extra: [["Contents/MacOS/zan-new-tool", macho(U.other)]] }), good, [`Contents/MacOS/zan-new-tool: no dSYM with its UUID ${U.other}`]);
+    // The list names exact places: a longer name, the same path deeper in the app, or other letter case is not on it.
+    for (const stray of ["Contents/MacOS/zan-updater-helper", "Contents/Resources/Contents/MacOS/Chromium",
+      "Contents/MacOS/Chromium Helper", "Contents/Frameworks/Chromium Framework.framework.bak/x"]) {
+      refused(build(`app-stray-${stray.replace(/[^a-z]/gi, "")}`, { extra: [[stray, macho(U.other)]] }), good, [`${stray}: no dSYM with its UUID ${U.other}`]);
+    }
+    // Other letter case likewise (asked of the list itself: the disk these tests run on may fold case).
+    const listed = (rel) => MAC_SYMBOLS_NOT_FROM_PACKAGING.some(([re]) => re.test(rel));
+    for (const rel of ["Contents/MacOS/zan-updater", "Contents/MacOS/zan-setup-ui", "Contents/MacOS/Chromium", `${fw}/Chromium Framework`]) assert.equal(listed(rel), true, rel);
+    for (const rel of ["Contents/MacOS/Zan-Updater", "contents/macos/zan-setup-ui", "Contents/MacOS/chromium", "Contents/Frameworks/chromium framework.framework/x",
+      "Contents/MacOS/ZanLauncher", "Contents/Frameworks/libzan_remote.dylib"]) assert.equal(listed(rel), false, rel);
     refused(build("app-no-uuid", { extra: [["Contents/Resources/helper", macho(U.other, { withUuid: false })]] }), good, ["Contents/Resources/helper: no arm64 LC_UUID"]);
     // Nothing of Zan's own to check is a broken app, not a pass.
     const hostOnly = path.join(tmp, "host-only", "Zan.app");
@@ -2711,6 +2762,7 @@ test("the macOS packager holds each of Zan's own binaries to a dSYM of the same 
     const call = src.indexOf("  if (dsymDir && !legacyPin) {\n    const { matched, exempt } = assertMacSymbolsMatchApp({ appPath, dsymDir });");
     const signed = src.indexOf('  run("codesign", ["--verify", "--deep", "--strict", appPath]);');
     assert.ok(signed >= 0 && call > signed, "the symbol check must run on the signed app");
+    assert.ok(src.includes("    for (const e of exempt) console.log(`Symbols: not from packaging: ${e.file} (${e.reason})`);"), "the log names every binary left out, not a count");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
