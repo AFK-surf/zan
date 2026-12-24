@@ -205,10 +205,18 @@ fn ob_opening_frame_with_tables(ms : Double, t : ObTune, tabs : ObWaveTables) ->
   ui::WarpFrame::new(f.grid, blur=f.blur, dim=f.dim / (1.0 + s), opacity=1.0 - s * s)
 }
 
+///| Whether desktop backdrop warp is enabled for the staged opening on this host.
+/// Forward guard: at invar@04aea662 `mb_backdrop_warp_supported()` already returns 0 off macOS,
+/// so `ui::platform() != 3` keeps Windows on the dimmed-scrim + Acrylic fallback until upstream
+/// Invar re-lands Windows warp and Zan wires the owner HWND (tracked in AFK-surf/zan#1297).
+fn ob_warp_enabled() -> Bool {
+  ui::platform() != 3 && ui::backdrop_warp_supported()
+}
+
 ///| The opening over the display `wid` is on, above every window but the overlay's, in one run (a second run started
 /// over the first shows a frame of neither); None where the host cannot warp the desktop.
 pub fn onboarding_wave_play(wid : Int, t : ObTune) -> Option[ui::BackdropWarp] {
-  if !ui::backdrop_warp_supported() { return None }
+  if !ob_warp_enabled() { return None }
   let total = t.of(OB_SHRINK_AT) + t.of(OB_SHRINK_MS)
   let n = dmath::min(180.0, dmath::max(8.0, total / 1000.0 * 24.0)).to_int()
   let tabs = ob_wave_tables(t.of(OB_CURVE))
@@ -469,7 +477,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
     // of the display it has been dragged.
     // The window's ground is glass where the host can frost what is behind the overlay (the staged opening, which
     // is where the desktop shows through it): white while it draws in, thinning to the glass once it has settled.
-    let glassy = ui::backdrop_warp_supported()
+    let glassy = ob_warp_enabled()
     let win_acrylic = ui::platform() == 3 && !glassy
     let win_backed = signals::signal(false)
     let win_refused = signals::ref_new(false)
@@ -588,17 +596,18 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
     })
     // `clock`: ms into the opening.
     let clock = signals::signal(-1.0)
+    let wave_active = signals::signal(false)
     let phase = fn() { let c = clock.get(); if c < 0.0 { (0.0, 0.0, 0.0) } else { let (ht, st) = ob_phase(c, t); (ht, st, if st > 0.0 { 1.0 } else { 0.0 }) } }
     let live = fn() { if clock.get() < 0.0 { 0.0 } else { 1.0 - u_in() } }
-    // (not staged: the browser window is behind, dimmed; staged without desktop backdrop warp,
-    // such as Windows: dim the desktop along the same curve as the opening wave so the light
-    // and rising cat stand out, then clear completely as the Welcome card draws in)
+    // (not staged: the browser window is behind, dimmed; staged without an actively playing
+    // desktop backdrop warp: dim the desktop along the same curve as the opening wave so the
+    // light and rising cat stand out, then clear completely as the Welcome card draws in)
     let _ = page.box(fn(scrim : view::View) -> Unit {
       let _ = scrim.over(true).points(false).ground(view::Live::By(fn() {
         if !staged() {
           return lg::alpha(0x00000052L, words_in.get())
         }
-        if ui::backdrop_warp_supported() {
+        if wave_active.get() {
           return 0x00000000L
         }
         let c = clock.get()
@@ -1014,6 +1023,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
     let open_stage = fn() {
       let t0 = page.cause_at()
       wave.v = onboarding_wave_play(ui::reactive_window_id(), t)
+      wave_active.set(wave.v is Some(_))
       cat.rise_ms = t.of(OB_CAT_RISE_MS)
       ob_run(page, t0, t.of(OB_SHRINK_AT) + t.of(OB_SHRINK_MS), fn(u) { clock.set(u * (t.of(OB_SHRINK_AT) + t.of(OB_SHRINK_MS))) }, fn() { clock.set(-1.0) })
       match wave.v {
@@ -1040,14 +1050,14 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
       let covers = a.w > 0 && page.window_w() >= a.w.to_double() - 1.0
       if a.w > 0 && !covers { return }
       if a.w <= 0 && !last { return }
-      let can_open = covers && !still && (ui::backdrop_warp_supported() || ui::gpu3d_supported())
+      let can_open = covers && !still && (ob_warp_enabled() || ui::gpu3d_supported())
       if covers && !still && !can_open && ui::gpu_surface_epoch() == 0 {
         if !waiting_gpu.v {
           waiting_gpu.v = true
           let _ = page.at_moment(page.cause_at() + 400.0, fn() {
             if !page.alive() || decided.v { return }
             decided.v = true
-            if ui::backdrop_warp_supported() || ui::gpu3d_supported() { open_stage() } else { settle() }
+            if ob_warp_enabled() || ui::gpu3d_supported() { open_stage() } else { settle() }
           })
         }
         return

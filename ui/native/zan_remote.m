@@ -170,7 +170,6 @@ void zan_remote_card(int wid, double x, double y, double w, double h, int alpha,
 }
 
 void *zan_remote_parent(void) { return (__bridge void *)parent; }
-int zan_remote_platform(void) { return 0; }
 
 static void zan_apply_backdrop_appearance(NSView *v, int mode) {
   if (!v) return;

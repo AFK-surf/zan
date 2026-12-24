@@ -1,5 +1,6 @@
 // Onboarding welcome scene and Settings -> About replay entry.
 
+import "hostapi"
 import "lg"
 import "ui"
 import "view"
@@ -253,4 +254,113 @@ test "Onboarding wave precomputed tables match onboarding_opening_frame" {
     let d = (ref_neg.grid.src[i].to_double() - opt_neg.grid.src[i].to_double()).abs()
     debug_assert(d < 0.000001, "negative lift wave grid mismatch at " + i.to_string())
   }
+}
+
+fn max_full_window_dark_scrim_alpha(t : ui::Tester, w : Double, h : Double) -> Int64 {
+  let mut max_a = 0L
+  for d in t.drawn() {
+    if d.w >= w - 1.0 && d.h >= h - 1.0 && (d.ground & 0xFFFFFF00L) == 0L {
+      let a = d.ground & 0xFFL
+      if a > max_a { max_a = a }
+    }
+  }
+  max_a
+}
+
+test "Onboarding warp gate short-circuits Windows before probe and scrim dims iff warp play fails" {
+  with_zan_test_globals(fn() {
+    let h = hostapi::host()
+    let prev_plat = h.platform
+    let mut supported_calls = 0
+    let mut open_calls = 0
+    let mut play_ok = false
+    let install_warp = fn() {
+      hostapi::set_backdrop_warp_hooks(
+        fn() { supported_calls = supported_calls + 1; true },
+        fn(_at_win, _cols, _rows, _below, _scale) { open_calls = open_calls + 1; 1 },
+        fn(_id, _x, _y, _w, _h) { () },
+        fn(_id, _c, _r, _g, _b, _d, _o) { true },
+        fn(_id, _c, _r, _n, _g, _s, _dur) { play_ok },
+        fn(_id) { () },
+        fn(_id) { () },
+      )
+    }
+    let staged_snap = onboarding_snapshot(
+      false,
+      "welcome",
+      extra="",
+    ).replace("\"initialQuery\":\"\"", "\"initialQuery\":\"\",\"anchor\":{\"x\":0,\"y\":48,\"w\":1280,\"h\":900}")
+
+    // 1. Windows (platform=3): must short-circuit before backdrop_warp_supported() (no WGC probe),
+    //    return None without calling open, and staged Welcome must still wait for remote GPU epoch 0.
+    install_warp()
+    hostapi::host().platform = fn() { 3 }
+    debug_assert(!ob_warp_enabled(), "Windows must disable desktop backdrop warp until owner HWND is wired")
+    debug_assert(onboarding_wave_play(1, ob_tune_new()) is None, "Windows onboarding_wave_play must return None")
+    debug_assert(supported_calls == 0, "Windows must check platform before probing backdrop_warp_supported()")
+    debug_assert(open_calls == 0, "Windows must not open a backdrop warp")
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19907, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    install_warp()
+    hostapi::host().platform = fn() { 3 }
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(staged_snap))
+    t.run_for(100.0)
+    t.draw()
+    let has_stage = fn() {
+      for c in calls {
+        if c.starts_with("onboardingStage:") { return true }
+      }
+      false
+    }
+    debug_assert(!has_stage(), "Windows staged Welcome must wait for remote GPU report even when warp supported: " + calls.join(", "))
+    debug_assert(supported_calls == 0, "Windows staged Welcome must not probe backdrop_warp_supported()")
+    t.dispose()
+
+    // 2. macOS (platform=0), play() fails: onboarding_wave_play returns None AND rendered scrim has non-zero dark alpha.
+    install_warp()
+    hostapi::host().platform = fn() { 0 }
+    debug_assert(ob_warp_enabled(), "macOS must enable warp when supported")
+    play_ok = false
+    debug_assert(onboarding_wave_play(1, ob_tune_new()) is None, "failed play() must return None")
+    let store_fail = SidebarStore::new(19908, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_fail = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store_fail) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    install_warp()
+    hostapi::host().platform = fn() { 0 }
+    t_fail.draw()
+    let open_before_fail = open_calls
+    store_fail.apply_snapshot(parse_snapshot_json(staged_snap))
+    t_fail.run_for(700.0)
+    t_fail.draw()
+    debug_assert(open_calls > open_before_fail, "staged opening with failed play() must attempt backdrop warp open")
+    let scrim_fail = max_full_window_dark_scrim_alpha(t_fail, 1280.0, 900.0)
+    debug_assert(scrim_fail > 0L, "staged opening with failed warp play() must draw dimmed dark scrim, got alpha=\{scrim_fail}")
+    t_fail.dispose()
+
+    // 3. macOS (platform=0), play() succeeds: onboarding_wave_play returns Some AND rendered scrim stays transparent (alpha=0).
+    install_warp()
+    hostapi::host().platform = fn() { 0 }
+    play_ok = true
+    match onboarding_wave_play(1, ob_tune_new()) {
+      Some(w) => w.release()
+      None => debug_assert(false, "successful play() must return Some(BackdropWarp)")
+    }
+    let store_ok = SidebarStore::new(19909, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_ok = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store_ok) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    install_warp()
+    hostapi::host().platform = fn() { 0 }
+    t_ok.draw()
+    let open_before_ok = open_calls
+    store_ok.apply_snapshot(parse_snapshot_json(staged_snap))
+    t_ok.run_for(700.0)
+    t_ok.draw()
+    debug_assert(open_calls > open_before_ok, "staged opening with successful play() must attempt backdrop warp open")
+    let scrim_ok = max_full_window_dark_scrim_alpha(t_ok, 1280.0, 900.0)
+    debug_assert(scrim_ok == 0L, "staged opening with active warp play() must keep scrim transparent, got alpha=\{scrim_ok}")
+    t_ok.dispose()
+
+    hostapi::reset_backdrop_warp_hooks()
+    h.platform = prev_plat
+  })
 }
