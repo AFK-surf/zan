@@ -750,9 +750,26 @@ views::View* ZanShellView::PrepareExtensionPopupAnchor(int x,
   if (!extension_popup_anchor_ || !extension_popup_anchor_->GetWidget()) {
     return nullptr;
   }
-  const ExtensionAnchorRect rect =
-      ClampExtensionAnchorRect(width(), height(), x, y, w, h);
-  extension_popup_anchor_->SetBounds(rect.x, rect.y, rect.w, rect.h);
+  int min_x = 0;
+  int min_y = 0;
+  int area_w = width();
+  int area_h = height();
+  if (views::Widget* top =
+          extension_popup_anchor_->GetWidget()->GetTopLevelWidget()) {
+    const gfx::Rect client = top->GetClientAreaBoundsInScreen();
+    if (!client.IsEmpty()) {
+      const gfx::Point origin = GetBoundsInScreen().origin();
+      min_x = client.x() - origin.x();
+      min_y = client.y() - origin.y();
+      area_w = client.width();
+      area_h = client.height();
+    }
+  }
+  const ExtensionAnchorRect rect = ClampExtensionAnchorRectInBounds(
+      min_x, min_y, area_w, area_h, width(), x, y, w, h);
+  const int layout_x =
+      (w > 0 && h > 0) ? GetMirroredXWithWidthInView(rect.x, rect.w) : rect.x;
+  extension_popup_anchor_->SetBounds(layout_x, rect.y, rect.w, rect.h);
   return extension_popup_anchor_.get();
 }
 

@@ -739,6 +739,7 @@ void TestOmniboxPolicyClassificationAndStaleGuard() {
 void TestExtensionsPolicyOrderingBudgetAndAnchor() {
   using zan::CanToggleExtensionPin;
   using zan::ClampExtensionAnchorRect;
+  using zan::ClampExtensionAnchorRectInBounds;
   using zan::ExtensionActionMeta;
   using zan::FormatExtensionIconKey;
   using zan::FormatWindowExtensionIconKey;
@@ -771,6 +772,43 @@ void TestExtensionsPolicyOrderingBudgetAndAnchor() {
   assert(fb.x == 204 && fb.y == 8 && fb.w == 28 && fb.h == 28);
   auto clamped = ClampExtensionAnchorRect(240, 700, 999, -20, 28, 28);
   assert(clamped.x == 212 && clamped.y == 0 && clamped.w == 28 && clamped.h == 28);
+
+  // Work-area bounds clamping (popupV1 anchors outside narrow/right sidebars):
+  // 1) Narrow left sidebar (host_w=120, window 1400x900, min_x=-8): x=210 stays 210 (not 92).
+  auto narrow_left = ClampExtensionAnchorRectInBounds(-8, 0, 1400, 900, 120, 210, 52, 28, 28);
+  assert(narrow_left.x == 210 && narrow_left.y == 52 &&
+         narrow_left.w == 28 && narrow_left.h == 28);
+  // 2) Right sidebar (host_w=180, window 1400x900, min_x=-1220): negative x=-140 stays -140 (not 0).
+  auto right_bar = ClampExtensionAnchorRectInBounds(-1220, 0, 1400, 900, 180, -140, 64, 28, 28);
+  assert(right_bar.x == -140 && right_bar.y == 64 &&
+         right_bar.w == 28 && right_bar.h == 28);
+  // 3) Clamps to browser window left/right/top/bottom edges when out of bounds.
+  auto out_left_top = ClampExtensionAnchorRectInBounds(-1220, -12, 1400, 900, 180, -1500, -80, 28, 28);
+  assert(out_left_top.x == -1220 && out_left_top.y == -12 &&
+         out_left_top.w == 28 && out_left_top.h == 28);
+  auto out_right_bot = ClampExtensionAnchorRectInBounds(-1220, -12, 1400, 900, 180, 500, 2000, 28, 28);
+  assert(out_right_bot.x == 152 && out_right_bot.y == 860 &&
+         out_right_bot.w == 28 && out_right_bot.h == 28);
+  // 4) Ultra-narrow area_w/area_h < 16 does not trigger std::clamp UB.
+  auto tiny_area = ClampExtensionAnchorRectInBounds(-4, -2, 8, 10, 8, 50, 50, 28, 28);
+  assert(tiny_area.x == -4 && tiny_area.y == -2 &&
+         tiny_area.w == 16 && tiny_area.h == 16);
+  // 4b) Oversized w > area_w / h > area_h clamps to area_w x area_h at (min_x, min_y).
+  auto huge_anchor = ClampExtensionAnchorRectInBounds(-8, -12, 1400, 900, 120, 300, 200, 2000, 1500);
+  assert(huge_anchor.x == -8 && huge_anchor.y == -12 &&
+         huge_anchor.w == 1400 && huge_anchor.h == 900);
+  // 4c) Small positive w/h in [1, 15] DIP clamps up to 16x16.
+  auto small_anchor = ClampExtensionAnchorRectInBounds(-8, 0, 1400, 900, 120, 210, 52, 1, 15);
+  assert(small_anchor.x == 210 && small_anchor.y == 52 &&
+         small_anchor.w == 16 && small_anchor.h == 16);
+  auto small_anchor2 = ClampExtensionAnchorRectInBounds(-8, 0, 1400, 900, 120, 210, 52, 12, 4);
+  assert(small_anchor2.x == 210 && small_anchor2.y == 52 &&
+         small_anchor2.w == 16 && small_anchor2.h == 16);
+  // 5) Fallback when w <= 0 || h <= 0 stays at sidebar top-trailing using fallback_host_w.
+  auto fb_narrow = ClampExtensionAnchorRectInBounds(-8, 0, 1400, 900, 120, 0, 0, 0, 28);
+  assert(fb_narrow.x == 84 && fb_narrow.y == 8 && fb_narrow.w == 28 && fb_narrow.h == 28);
+  auto fb_tiny = ClampExtensionAnchorRectInBounds(-8, 0, 1400, 900, 24, 10, 10, 28, 0);
+  assert(fb_tiny.x == 0 && fb_tiny.y == 8 && fb_tiny.w == 28 && fb_tiny.h == 28);
 
   // Extension popups use the Zan floating rim: 12pt corners, elevation-16
   // shadow and an explicit 1px theme stroke (MD elevation drops it otherwise).
