@@ -44,10 +44,11 @@ let APP_MENU_SUB_W : Int = 208
 let APP_MENU_SHADOW : Int = 8
 let APP_MENU_OVERLAP : Int = 4
 /// Shadow margin around a single-card native popup menu (Space/Tab/Folder/Essential/Download).
-/// 24pt clears macOS 26 NSGlassEffectView's built-in SDF drop shadow (~22pt bottom extent in dark mode)
+/// 52pt clears macOS 26/27 NSGlassEffectView's size-scaled SDF drop shadow even for tall menus
+/// (11-row 196x313pt Tab menu reaches ~48pt bottom / ~40pt right / ~32pt top over #FFFFFF)
 /// without window-edge clipping and gives Windows/fallback `shell_popover_shadow` full unclipped room.
-let POPUP_MENU_SHADOW : Int = 24
-let POPUP_MENU_SHADOW_D : Double = 24.0
+let POPUP_MENU_SHADOW : Int = 52
+let POPUP_MENU_SHADOW_D : Double = 52.0
 
 #derive(Eq)
 pub struct AppMenuPopupLayout {

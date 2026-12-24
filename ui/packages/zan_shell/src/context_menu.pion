@@ -73,7 +73,10 @@ pub fn build_context_menu_surface(
       let _ = layer.box(fn(scrim : view::View) -> Unit {
         let _ = scrim
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-        .ground(view::Live::Is(0x00000001L))
+        // In a transparent native popup window (`own_window=true`), keep the outside-click scrim
+        // fully transparent (`0L`): a 1/255 alpha tint (`0x00000001L`) darkens white web pages by
+        // Δ=-1 across the entire popup bounds, creating a visible rectangular box around the shadow.
+        .ground(view::Live::Is(if own_window { 0L } else { 0x00000001L }))
         .says(view::Live::Is(Some(view::said(view::Role::Button, label=dismiss_label))))
         .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
         .on_press(fn() -> Unit { match outside { Some(f) => f(); None => dismiss(false) } })
