@@ -521,6 +521,33 @@ inline constexpr int ComputeDockedSidebarTrailingSeamDip(
   return seam > 0 ? seam : 0;
 }
 
+// How far into the claimed seam the docked rows reach: SIDEBAR_SEAM_REACH in
+// ui/packages/zan_shell/src/model.pion. What is left of the seam stays blank.
+inline constexpr int kDockedRowSeamReachDip = 7;
+
+// How much of `resting_seam_dip` the sidebar covers while it slides between
+// docked and collapsed: all of it, so its rows are as wide as at rest. Only a
+// pinned floating card, whose rows are narrower, grows into it with
+// `dock_progress`. That card's leading edge also travels back from `from_x_dip`,
+// where the pin found it, to the window's; the growth makes up for that, so the
+// rows' trailing edge only ever moves out.
+inline int ComputeSlidingSidebarSeamDip(int resting_seam_dip,
+                                        double dock_progress,
+                                        int from_x_dip,
+                                        int shell_x_dip) {
+  if (resting_seam_dip <= 0) {
+    return 0;
+  }
+  if (dock_progress >= 1.0) {
+    return resting_seam_dip;
+  }
+  const double progress = (std::max)(0.0, dock_progress);
+  const int reach = (std::min)(resting_seam_dip, kDockedRowSeamReachDip);
+  const int from = std::clamp(from_x_dip, 0, reach);
+  return from - std::clamp(shell_x_dip, 0, from) +
+         static_cast<int>((reach - from) * progress + 0.5);
+}
+
 // Occupied docked width reported to overlay surfaces (Command Bar / Omnibox /
 // Tab Search) and the Top Address Toolbar. Collapsed 0-DIP hidden states occupy
 // 0 DIP, whereas an active 52-DIP collapsed icon rail occupies its real width

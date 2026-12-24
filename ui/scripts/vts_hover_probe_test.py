@@ -3148,6 +3148,9 @@ class VerticalTabStripRegionView : public views::View {
   int keep_current_state_lock_count_ = 0;
   int resize_area_width_ = 5;
   int zan_claimed_gap_dip_ = 0;
+  int zan_resting_gap_dip_ = 0;  // (as in split view, unless a scene claims it)
+  double zan_dock_progress_ = 1.0;
+  std::optional<int> zan_slide_from_x_;
   int zan_sidebar_push_dip_ = 0;
   StateController state;
   StateController* state_controller_ = &state;
@@ -3232,6 +3235,7 @@ struct ParentLayout {
     if (zan::IsShellEnabled() || vertical_tab_strip_animation.current_motion != TabStripAnimations::kExpand) {
       last_vertical_tab_strip_width_ = vertical_tab_strip_width;
     }
+    v.vertical_tab_strip_region_view->zan_dock_progress_ = zan_dock_progress;
     return vertical_tab_strip_width;
   }
 };
@@ -3256,6 +3260,10 @@ struct Scene {
   // One BrowserView layout pass: parent width, then the region's own layout.
   int LayoutFrame() {
     r.region_w = parent.Width();
+    // The gap goes to the region at rest only, as ZanClaimedGapForLayout().
+    r.zan_claimed_gap_dip_ =
+        r.IsAnimatingSize() || r.state.collapsed ? 0 : r.zan_resting_gap_dip_;
+    r.region_w += r.zan_claimed_gap_dip_;
     r.Layout();
     return r.region_w;
   }
@@ -3463,7 +3471,7 @@ int main() {
         const auto expect_slide = [&] {
           assert(r.region_w - r.DockedWidth() >= 0 &&
                  r.region_w - r.DockedWidth() <= 1);
-          const int handle = r.resize_area_width_;
+          const int handle = 5;  // (as docked, whichever way it slides)
           assert(r.shell.visible == (r.region_w > handle));
           if (r.shell.visible) {
             const int parent_width = std::max(docked_w, r.region_w) - handle;
@@ -3542,6 +3550,117 @@ int main() {
     scene.ToggleSidebar(false);
     scene.Play(60.0);
     assert(helper.color_updates > previous_updates && helper.handle_color == helper.space_color);
+  }
+
+  // 2a) With the gap beside the page card claimed at rest, a collapse and an
+  //     expand only move the rows: their width and their distance from the
+  //     card are the docked ones on every frame, both ends included. A pinned
+  //     flyout, whose rows are narrower, reaches the docked width in steps.
+  for (const PlatformMotion platform : {kFlyover, kContinuous}) {
+    for (const double hz : {60.0, 120.0, 240.0}) {
+      for (const int docked_w : {400, 320, 240, 126}) {
+        for (const int cap : {260, 400}) {
+          Scene scene(docked_w, platform);
+          auto& r = scene.r;
+          r.window_cap = cap;
+          r.zan_resting_gap_dip_ = zan::kPageFrameInsetDip;
+          const int shown_w = std::min(cap, docked_w);
+          // model.pion: the content keeps clear what it does not reach into.
+          const auto row_right = [&] {
+            return r.shell.rect.x() + r.shell.rect.width() -
+                   std::max(0, r.shell.trailing_seam_inset - 7) - (r.shell.flyout_active ? 8 : 2);
+          };
+          const auto row_w = [&] { return row_right() - r.shell.rect.x() - 8; };
+          const auto card_left = [&] {
+            return r.region_w + zan::kPageFrameInsetDip - r.zan_claimed_gap_dip_;
+          };
+          auto& ctrl = BrowserAnimationController::Get();
+          ctrl.Reset(TabStripAnimations::kVerticalTabStrip, TabStripAnimations::kExpand);
+          scene.LayoutFrame();
+          const int docked_row_w = row_w();
+          assert(docked_row_w == shown_w - 8 && card_left() - row_right() == 8);
+          int shown = 0;
+          const auto expect_moved_whole = [&] {
+            assert(r.shell.visible == (r.region_w > 0));  // (never gone with a row still in sight)
+            if (!r.shell.visible) {
+              return;
+            }
+            ++shown;
+            assert(row_w() == docked_row_w);
+            assert(card_left() - row_right() == 8);
+          };
+          for (int round = 0; round < 2; ++round) {
+            scene.ToggleSidebar(/*collapse=*/true);
+            scene.Play(hz, -1.0, expect_moved_whole);
+            assert(r.region_w == 0 && !r.shell.visible);
+            scene.ToggleSidebar(/*collapse=*/false);
+            scene.Play(hz, -1.0, expect_moved_whole);
+            assert(r.region_w == shown_w + 8 && r.shell.trailing_seam_inset == 9);
+          }
+          assert(shown > 20);
+          // Turned back half-way.
+          scene.ToggleSidebar(/*collapse=*/true);
+          scene.Play(hz, 100.0, expect_moved_whole);
+          scene.ToggleSidebar(/*collapse=*/false);
+          scene.Play(hz, -1.0, expect_moved_whole);
+
+          // Pinned at rest (-1) and at any moment of the reveal, played out
+          // and turned back into a collapse on the way.
+          for (int pin_at_ms = -1; pin_at_ms <= 260; pin_at_ms += pin_at_ms < 0 ? 11 : 10) {
+            for (const double back_at_ms : {-1.0, 20.0, 60.0, 110.0}) {
+              scene.ToggleSidebar(/*collapse=*/true);
+              scene.Play(hz);
+              kLeadingEdgeReveal(&r);
+              scene.Play(hz, pin_at_ms);
+              if (!r.shell.visible) {
+                ctrl.Reset(TabStripAnimations::kVerticalTabStrip, TabStripAnimations::kExpand);
+                r.is_expanded_on_hover_ = false;
+                scene.LayoutFrame();
+                continue;
+              }
+              const int overshoot =
+                  std::max(0, r.region_w - (shown_w + zan::kFlyoutWindowInsetDip + 6));
+              int right = row_right(), width = row_w(), frame = 0;
+              // The rows take up the way the card's leading edge gives back
+              // (4 at most), and beyond that grow 3 over the whole pin.
+              int margin = std::clamp(r.shell.rect.x(), 0, 4);
+              const auto expect_no_step = [&](int most) {
+                const int now = std::clamp(r.shell.rect.x(), 0, 4);
+                const int grown = row_w() - width - std::max(0, margin - now);
+                assert(row_right() <= 0 || (grown >= -1 && grown <= most));  // (or not in sight yet)
+                margin = now;
+                width = row_w();
+              };
+              scene.ToggleSidebar(/*collapse=*/false);
+              scene.Play(hz, back_at_ms, [&] {
+                if (!r.shell.visible) return;
+                if (frame++ == 0) {  // no time has passed: where the card was
+                  assert(right <= 0 || std::abs(row_right() - right) <= 1 + overshoot);
+                  assert(row_w() == width);
+                  margin = std::clamp(r.shell.rect.x(), 0, 4);
+                } else {
+                  assert(row_right() >= right && row_w() >= width);
+                }
+                expect_no_step(hz < 100 ? 3 : 2);
+                right = row_right();
+              });
+              if (back_at_ms < 0) {
+                assert(row_w() == docked_row_w && card_left() - row_right() == 8);
+                continue;
+              }
+              scene.ToggleSidebar(/*collapse=*/true);
+              scene.Play(hz, -1.0, [&] {
+                if (!r.shell.visible) return;
+                expect_no_step(hz < 100 ? 3 : 2);
+              });
+              assert(!r.shell.visible);
+              scene.ToggleSidebar(/*collapse=*/false);
+              scene.Play(hz);
+            }
+          }
+        }
+      }
+    }
   }
 
   // 2b) Pin while the flyout is still revealing, and (shortcut) while it is
