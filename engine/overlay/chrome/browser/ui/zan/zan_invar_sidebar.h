@@ -81,6 +81,9 @@ class ZanSpaceTipWidget;
 class ZanExtensionsBridge;
 class ZanFaviconFetcher;
 class ZanInvarLoader;
+#if BUILDFLAG(IS_WIN)
+class ZanInvarTextureViewWin;
+#endif
 class ZanOmniboxSession;
 class ZanShellView;
 
@@ -314,6 +317,15 @@ class ZanInvarSidebar : public TabStripModelObserver,
       std::vector<SpaceTabEntry>* out_entries) const;
   const std::string& window_id() const { return window_id_; }
   bool IsAttached() const { return attached_to_host_view_ && surface_id_ > 0; }
+  views::View* ActiveSidebarHostView() const;
+  PopupSurface LegacyPopupSurface() const {
+    return {surface_id_, surface_instance_};
+  }
+  PopupSurface ActivePopupSurface() const;
+#if BUILDFLAG(IS_WIN)
+  ZanInvarTextureViewWin* ActiveTextureHostView(
+      bool require_drawn = true) const;
+#endif
   gfx::Rect PopupWorkArea() const;
   gfx::Rect PopupScreenWorkArea() const;
   gfx::Point SidebarOriginInScreen() const;

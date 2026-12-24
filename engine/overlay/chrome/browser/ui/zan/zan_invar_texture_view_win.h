@@ -11,6 +11,7 @@
 #include "base/memory/weak_ptr.h"
 #include "base/timer/timer.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 #include "components/viz/common/gpu/context_lost_observer.h"
 #include "components/viz/common/gpu/raster_context_provider.h"
@@ -46,6 +47,7 @@ class ZanInvarTextureViewWin : public views::View,
 
   bool AttachIfSupported();
   void PushSnapshot(const std::string& payload);
+  void PushTransientSnapshot(const std::string& payload);
   void SetInsets(int top_inset, int leading_inset);
   void SetCornerRadii(int top_radius_dip, int bottom_radius_dip);
   void SetInteractive(bool interactive);
@@ -76,6 +78,12 @@ class ZanInvarTextureViewWin : public views::View,
   ui::Cursor GetCursor(const ui::MouseEvent& event) override;
 
   void SetBlurCallback(base::RepeatingClosure callback);
+  bool PointerStartedInSidebar(bool keyboard) {
+    return pointer_focus_.Open(keyboard || HasFocus(), keyboard);
+  }
+  void NotePopupPointerRequest() { pointer_focus_.Request(); }
+  void FinishPopupPointer() { pointer_focus_.open.reset(); }
+  void ResetPopupPointer() { pointer_focus_ = {}; }
   void OnFocus() override;
   void OnBlur() override;
   void OnKeyEvent(ui::KeyEvent* event) override;
@@ -205,6 +213,7 @@ class ZanInvarTextureViewWin : public views::View,
 
   std::string surface_kind_;
   std::string last_snapshot_;
+  std::string pending_transient_snapshot_;
   TextureVisibilityGate visibility_gate_;
   int top_inset_ = 0;
   int leading_inset_ = 0;
@@ -223,6 +232,7 @@ class ZanInvarTextureViewWin : public views::View,
   bool halted_notified_ = false;
   int64_t last_input_vsync_kick_ms_ = 0;
   TexturePointerState pointer_state_;
+  PopupPointerFocus<bool> pointer_focus_;
   InvokeJsonCallback on_invoke_json_;
   DragRectsCallback on_drag_rects_;
   UnhandledKeyCallback on_unhandled_key_;

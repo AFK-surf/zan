@@ -167,6 +167,43 @@ struct PopupOwner {
   }
 };
 
+// Selects the active sidebar popup surface. When the Windows texture host is
+// active, only the texture surface (never the hidden legacy HWND surface) may
+// own popups; if the texture surface is detached/invalid, returns an invalid
+// surface rather than falling back to the hidden legacy slot.
+inline constexpr PopupSurface ResolveActivePopupSurface(
+    bool using_texture_host,
+    PopupSurface texture_surface,
+    PopupSurface legacy_surface) {
+  if (using_texture_host) {
+    return texture_surface.slot > 0 ? texture_surface : PopupSurface{};
+  }
+  return legacy_surface;
+}
+
+enum class SidebarPopupHostTarget { kNone, kTextureView, kLegacyNativeView };
+
+// Selects which host view owns sidebar popup geometry and focus restoration.
+inline constexpr SidebarPopupHostTarget ResolveSidebarPopupHostTarget(
+    bool using_texture_host,
+    bool has_texture_view,
+    bool has_legacy_view) {
+  if (using_texture_host) {
+    return has_texture_view ? SidebarPopupHostTarget::kTextureView
+                            : SidebarPopupHostTarget::kNone;
+  }
+  return has_legacy_view ? SidebarPopupHostTarget::kLegacyNativeView
+                         : SidebarPopupHostTarget::kNone;
+}
+
+// Whether a host-mode or surface-epoch transition invalidates any active or
+// pending popup owned by `previous_surface`.
+inline constexpr bool ShouldDismissPopupOnSurfaceChange(
+    PopupSurface previous_surface,
+    PopupSurface current_surface) {
+  return current_surface != previous_surface || current_surface.slot <= 0;
+}
+
 inline constexpr size_t kPopupPayloadBytes = 8192;
 
 }  // namespace zan

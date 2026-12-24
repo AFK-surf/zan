@@ -1670,6 +1670,7 @@ struct ZanShellView {
   }
   int GetContentsBounds() const { return 1; }
   void* GetWidget() const { return reinterpret_cast<void*>(0xCAFE); }
+  void DismissSidebarInlinePopovers() {}
   void DismissSidebarTransientPopovers() {}
   void SyncInsets() { ++sync_insets_calls; }
   void SyncWinFlyoutTextureHost() { ++sync_flyout_calls; }

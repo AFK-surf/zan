@@ -195,6 +195,22 @@ void ZanInvarTextureViewWin::PushSnapshot(const std::string& payload) {
   ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 }
 
+void ZanInvarTextureViewWin::PushTransientSnapshot(const std::string& payload) {
+  if (surface_id_ <= 0) {
+    return;
+  }
+  auto* l = ZanInvarLoader::Get();
+  if (!visibility_gate_.effective_visible || !l->is_loaded() ||
+      !l->push_snapshot()) {
+    pending_transient_snapshot_ = payload;
+    return;
+  }
+  pending_transient_snapshot_.clear();
+  l->push_snapshot()(surface_id_, payload.data(),
+                     static_cast<uint32_t>(payload.size()));
+  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+}
+
 void ZanInvarTextureViewWin::SetInsets(int top_inset, int leading_inset) {
   if (top_inset_ == top_inset && leading_inset_ == leading_inset) return;
   top_inset_ = top_inset;
@@ -263,6 +279,7 @@ void ZanInvarTextureViewWin::NotifyFrameStateChanged() {
 
 void ZanInvarTextureViewWin::DetachInvarSurfaceOnly() {
   EndInput();
+  pending_transient_snapshot_.clear();
   last_backing_px_ = {0, 0};
   last_backing_scale_ = 0.0;
   if (surface_id_ > 0) {
@@ -275,6 +292,7 @@ void ZanInvarTextureViewWin::DetachInvarSurfaceOnly() {
 void ZanInvarTextureViewWin::Detach() {
   EndInput();
   CancelPointerCaptureAndLeave();
+  ResetPopupPointer();
   StopRecoveryTimer();
   StopFirstFrameTimer();
   ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
@@ -334,6 +352,12 @@ void ZanInvarTextureViewWin::VisibilityChanged(views::View* starting_from,
     return;
   }
   l->set_texture_visible()(surface_id_, 1);
+  if (!pending_transient_snapshot_.empty() && l->push_snapshot()) {
+    std::string transient = std::move(pending_transient_snapshot_);
+    pending_transient_snapshot_.clear();
+    l->push_snapshot()(surface_id_, transient.data(),
+                       static_cast<uint32_t>(transient.size()));
+  }
   if (should_flush && l->push_snapshot()) {
     l->push_snapshot()(surface_id_, last_snapshot_.data(),
                        static_cast<uint32_t>(last_snapshot_.size()));
@@ -777,6 +801,7 @@ void ZanInvarTextureViewWin::InjectPointerEvent(const InvarPointerEvent& ev) {
     SyncImeState();
 }
 void ZanInvarTextureViewWin::CancelPointerCaptureAndLeave() {
+  pointer_focus_.pressed.reset();
   pointer_state_.CancelAllAndLeave([this](const InvarPointerEvent& ev) {
     auto* l = ZanInvarLoader::Get();
     if (surface_id_ > 0 && l->is_loaded() && l->inject_pointer()) {
@@ -790,6 +815,7 @@ bool ZanInvarTextureViewWin::OnMousePressed(const ui::MouseEvent& event) {
   InvarPointerEvent ev;
   if (!pointer_state_.OnDown(btn, event.x(), event.y(), &ev)) return false;
   auto weak = weak_factory_.GetWeakPtr();
+  pointer_focus_.Begin(HasFocus());
   ++input_generation_;
   if (IsFocusable())
     RequestFocus();
@@ -815,6 +841,7 @@ void ZanInvarTextureViewWin::OnMouseReleased(const ui::MouseEvent& event) {
   if (pointer_state_.OnUp(btn, event.x(), event.y(), &ev)) {
     InjectPointerEvent(ev);
   }
+  pointer_focus_.pressed.reset();
 }
 void ZanInvarTextureViewWin::OnMouseMoved(const ui::MouseEvent& event) {
   if (!IsAcceptingPointerInput()) return;

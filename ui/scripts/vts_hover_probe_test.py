@@ -2544,7 +2544,15 @@ int main() {
     fixture = fixture.replace("using Widget = zan::Widget;", "using Widget = win_receipt::Widget;")
     fixture = fixture.replace("#define IS_MAC 1", "#define IS_MAC 0\n#define IS_WIN 1")
     fixture = fixture.replace("void Focus() {}", "std::function<void()> on_focus; void Focus() { on_focus(); }")
-    fixture = fixture.replace("struct Sidebar {", "struct Sidebar { void* browser_ = nullptr;")
+    fixture = fixture.replace(
+        "struct Widget {",
+        "struct Widget { bool IsUsingTextureHost() const { return false; } void OnSidebarSnapshotEncoded(const std::string&) {} void OnSidebarTransientSnapshotEncoded(const std::string&) {}",
+    )
+    fixture = fixture.replace(
+        "struct Sidebar {",
+        "struct TextureViewStub { bool PointerStartedInSidebar(bool k) { return k; } void FinishPopupPointer() {} void RequestFocus() {} bool HasFocus() const { return false; } };\n"
+        "struct Sidebar { void* browser_ = nullptr; bool legacy_snapshot_dirty_ = false; TextureViewStub* ActiveTextureHostView(bool = true) const { return nullptr; }",
+    )
     receipt_file = td / "win_receipt.cc"
     receipt_file.write_text(fixture + receipt.replace("ZanInvarSidebar::", "Sidebar::") + r"""
 }
@@ -5731,6 +5739,7 @@ class ZanInvarTextureViewWin : public views::View {
   bool interactive_ = true;
   int32_t surface_id_ = 1;
   std::string last_snapshot_;
+  std::string pending_transient_snapshot_;
   TextureVisibilityGate visibility_gate_;
   TextureRecoveryState recovery_;
   int cancel_pointer_calls = 0;
