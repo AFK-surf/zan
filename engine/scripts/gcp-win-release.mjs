@@ -572,7 +572,7 @@ if gn check out/Release //chrome/browser/ui/zan:* > /tmp/gn_check.log 2>&1; then
   head -n 40 /tmp/gn_check.log
 else
   echo "GN_CHECK_ZAN=failed"
-  head -n 40 /tmp/gn_check.log
+  cat /tmp/gn_check.log
   exit 1
 fi
 
