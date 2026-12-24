@@ -83,9 +83,11 @@ struct DrmTabAction {
   // when Chromium is already there, on its way there, or the tab is closing.
   bool load_in_chromium = false;
   bool persist_auto_switch_eme = false;
-  // The caller puts it on the denylist it holds in memory before returning
-  // to the event loop (persisting may follow later).
-  std::string add_to_denylist_host;
+  // The list entry the tab was asked about ("youtube.com", which is each of
+  // its hosts), not the host it was on. The caller puts it on the denylist
+  // it holds in memory before returning to the event loop (persisting may
+  // follow later).
+  std::string add_to_denylist_domain;
 };
 
 // Who navigated Chromium's page. While a container shows, that page is parked
@@ -223,7 +225,8 @@ class DrmTabStateMachine {
             choice == DrmPromptChoice::kAutoSwitchProtectedFilms;
         return action;
       case DrmPromptChoice::kNeverForDomain:
-        action.add_to_denylist_host = current_url_.host;
+        action.add_to_denylist_domain =
+            MatchDrmRule(current_url_, config).domain;
         [[fallthrough]];
       case DrmPromptChoice::kDismissForSession:
         taken_off_.insert(asked);

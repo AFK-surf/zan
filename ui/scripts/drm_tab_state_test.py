@@ -495,7 +495,7 @@ void TestOnDemandPrompts() {
   DrmTabAction d = dismiss.OnPromptDecision(DrmPromptChoice::kDismissForSession,
                                             p.prompt_id, cfg);
   check(d.kind == DrmTabActionKind::kHidePrompt &&
-            d.add_to_denylist_host.empty() &&
+            d.add_to_denylist_domain.empty() &&
             IsNone(dismiss.OnEmePlaybackFailure(dismiss.navigation_serial(), cfg)),
         "Dismissing silences that film for the tab");
   Go(dismiss, kFilmB, cfg);
@@ -508,15 +508,19 @@ void TestOnDemandPrompts() {
   p = never.OnEmePlaybackFailure(never.navigation_serial(), cfg);
   d = never.OnPromptDecision(DrmPromptChoice::kNeverForDomain, p.prompt_id, cfg);
   check(d.kind == DrmTabActionKind::kHidePrompt &&
-            d.add_to_denylist_host == "www.youtube.com",
-        "Never for this site names the host to denylist");
+            d.add_to_denylist_domain == "youtube.com",
+        "Never for this site names the list entry to denylist, not the host "
+        "the film was on");
   check(IsNone(never.OnEmePlaybackFailure(never.navigation_serial(), cfg)),
         "...and the film stops prompting at once");
   DrmRoutingConfig denied = cfg;
-  denied.user_denylist = {d.add_to_denylist_host};
+  denied.user_denylist = {d.add_to_denylist_domain};
   Go(never, kFilmB, denied);
   check(IsNone(never.OnEmePlaybackFailure(never.navigation_serial(), denied)),
         "...as does the rest of the host once it is on the denylist");
+  Go(never, Url("music.youtube.com", "/watch", "v=B"), denied);
+  check(IsNone(never.OnEmePlaybackFailure(never.navigation_serial(), denied)),
+        "...and the site's other hosts");
 
   DrmTabStateMachine always(DrmPlatform::kMacOS, true);
   Go(always, kFilmA, cfg);
@@ -1045,7 +1049,7 @@ void TestPromptDoesNotFollowTheTabToAnotherHost() {
               "The same film on another host takes the prompt down");
         const DrmTabAction late =
             tab.OnPromptDecision(choice, prompt.prompt_id, cfg);
-        check(IsNone(late) && late.add_to_denylist_host.empty() &&
+        check(IsNone(late) && late.add_to_denylist_domain.empty() &&
                   tab.state() == DrmTabState::kChromium && tab.generation() == 0,
               "...and its late answer denylists and activates nothing");
         check(tab.OnEmePlaybackFailure(tab.navigation_serial(), cfg).target_url ==
@@ -1079,7 +1083,7 @@ void TestPromptDoesNotFollowTheTabToAnotherHost() {
   check(IsNone(Go(seek, kFilmASeek, cfg)) &&
             seek.OnPromptDecision(DrmPromptChoice::kNeverForDomain,
                                   asked.prompt_id, cfg)
-                    .add_to_denylist_host == "www.youtube.com",
+                    .add_to_denylist_domain == "youtube.com",
         "Seeking in the film on the same host keeps the prompt answerable");
 }
 
