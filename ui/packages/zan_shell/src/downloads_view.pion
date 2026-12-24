@@ -96,6 +96,22 @@ pub fn zan_dl_foot_progress(b : view::View, store : SidebarStore) -> Unit {
   })
 }
 
+/// Tells the host where the Library button is as a download starts (`downloadStarted`), for the badge it throws there
+/// from the click (download_flight_surface.pion).
+fn zan_dl_foot_catches(b : view::View, store : SidebarStore) -> Unit {
+  b.reacts(fn() { store.host_ui_action.get() }, fn(ask : (Int, String)) -> Unit {
+    if ask.1 != "downloadStarted" { return }
+    let (x, y, w, h) = b.placed_window_now()
+    if w <= 0.0 || h <= 0.0 { return }
+    let sb = StringBuilder()
+    jw_field(sb, "x", x)
+    jw_field(sb, "y", y)
+    jw_field(sb, "w", w)
+    jw_field(sb, "h", h)
+    (store.invoke)("downloadFlight", jw_end(sb))
+  }, at_start=false)
+}
+
 /// A 24pt round button of a download row: its 14pt glyph in the dimmed ink, the hover wash.
 fn zan_dl_icon_btn(parent : view::View, label_by : () -> String, icon_by : () -> String, act : () -> Unit, size~ : Double = 24.0) -> Unit {
   let _ = headless::button(parent, label_by, fn(_v) { act() }, fn(b : view::View, btn : headless::Button) -> Unit {

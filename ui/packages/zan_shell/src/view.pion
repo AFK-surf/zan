@@ -1323,10 +1323,22 @@ fn zan_submit_new_folder(store : SidebarStore, raw : String) -> Unit {
 }
 
 ///| The inline New Folder field at the top of the tabs, its keys given to it; the Library and the other creators shut.
-/// What the macOS menu bar asked the sidebar for (`hostUiAction`, zan_mac_menu_policy.h HostUiActionFor).
+/// What the macOS menu bar asked the sidebar for (`hostUiAction`, zan_mac_menu_policy.h HostUiActionFor), or that a
+/// download has started.
 pub fn zan_run_host_ui_action(store : SidebarStore, action : String) -> Unit {
   if action == "theme:system" || action == "theme:light" || action == "theme:dark" {
     zan_apply_theme_override(store, if action == "theme:dark" { "dark" } else if action == "theme:light" { "light" } else { "system" })
+    return
+  }
+  // (a private window's too, which keeps no section of its Profile's; an open Library is never turned under the pointer)
+  if action == "downloadStarted" {
+    if !store.library_open.untracked() { store.library_section.set("downloads") }
+    return
+  }
+  // (a press on the Library button that came out for a download while the sidebar was away; a private window's too)
+  if action == "library:downloads" {
+    zan_library_show(store, "downloads")
+    zan_library_open(store)
     return
   }
   // (the rest belong to a window with Spaces: never a private one)
@@ -2780,7 +2792,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
         held_icon=Some(shell_ui::ICON_BACK),
         width_by=foot_btn_w,
-        adorn=Some(fn(b) { zan_dl_foot_progress(b, store); dl_peek(b) }))
+        adorn=Some(fn(b) { zan_dl_foot_progress(b, store); zan_dl_foot_catches(b, store); dl_peek(b) }))
       // (beside it while the Library is open, as Arc's second foot button: what leads on from the section shown, its
       // glyph alone. It comes once the foot's Spaces have gone under the Library, never while they still fade: the
       // room it takes in the foot is theirs, and they would be seen laid out again by what is left as they go. As

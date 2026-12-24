@@ -18,6 +18,7 @@ enum {
   ZAN_REMOTE_TOP_TOOLBAR = 1u << 8,
   ZAN_REMOTE_SPLIT_HEADER = 1u << 9,
   ZAN_REMOTE_SPACE_TIP = 1u << 10,
+  ZAN_REMOTE_DOWNLOAD_FLIGHT = 1u << 11,
   // Not a surface: the host's GPU service drives `zan_gpu_v2` and returns each
   // frame's device report through `report`. The UI may then run custom
   // shaders, layer renders, meshes and 3D passes on the device. Both
@@ -41,6 +42,7 @@ static const struct {
     {"top_toolbar", ZAN_REMOTE_TOP_TOOLBAR},
     {"split_header", ZAN_REMOTE_SPLIT_HEADER},
     {"space_tip", ZAN_REMOTE_SPACE_TIP},
+    {"download_flight", ZAN_REMOTE_DOWNLOAD_FLIGHT},
 };
 
 typedef struct {

@@ -71,6 +71,9 @@ extern "C" {
 // `onlyIfEmpty` on a `deleteFolder` it did not ask about (its menu's Unpack);
 // for one without it the host goes by what its window last read of the folder.
 #define ZAN_INVAR_CAP_FOLDER_DELETE_ASK (1u << 20)
+// The library builds `kind = "download_flight"` surfaces (the badge a started
+// download throws from its click into the Library button).
+#define ZAN_INVAR_CAP_DOWNLOAD_FLIGHT (1u << 21)
 
 typedef struct ZanInvarRect {
   float x;

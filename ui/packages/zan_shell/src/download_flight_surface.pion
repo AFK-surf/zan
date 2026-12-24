@@ -1,0 +1,183 @@
+// A started download's badge, thrown from its click into the sidebar's Library button (`kind = "download_flight"`).
+// The host (zan_download_flight_widget.cc) opens a click-through popup over the path for one flight and closes it after.
+// Zen's (`ZenDownloadAnimation.mjs`): the click to the button, an arc, a round badge with a down arrow that ends
+// smaller. The path here is a thrown thing's under gravity: a parabola walked evenly (zan_download_flight_policy.h).
+// With the sidebar away the same kind of surface, in a popup of its own, is the Library button it lands in: a tile that
+// slides out of the window's edge and back (its press and its hover are the popup's, told here).
+
+import "icons"
+import "json"
+import "lg"
+import "motion"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+pub let DOWNLOAD_FLIGHT_BADGE : Double = 44.0
+///| The badge's size as it lands, about the Library button's own glyph.
+pub let DOWNLOAD_FLIGHT_END_SCALE : Double = 0.36
+// The part of the way over which it lands, going out into the button.
+let DOWNLOAD_FLIGHT_FADE_FROM : Double = 0.96
+
+#derive(Eq)
+pub struct DownloadFlightState {
+  pub from : (Double, Double)
+  pub via : (Double, Double)
+  pub to : (Double, Double)
+  pub ms : Double
+  pub fill_rgba : Int64
+  pub ink_rgba : Int64
+}
+
+// The tile and where it stands in its popup (zan_download_flight_policy.h DownloadDockTile).
+let DOWNLOAD_DOCK_TILE : Double = 40.0
+let DOWNLOAD_DOCK_GAP : Double = 16.0
+let DOWNLOAD_DOCK_ROOM : Double = 12.0
+///| How long the tile takes out, and back (kDownloadDockSlideMs, after which the host closes it).
+pub let DOWNLOAD_DOCK_SLIDE_MS : Double = 240.0
+
+#derive(Eq)
+pub struct DownloadDockState {
+  pub out : Bool
+  pub hover : Bool
+  pub at_right : Bool
+  pub fill_rgba : Int64
+  pub ink_rgba : Int64
+}
+
+///| What one surface shows: a flight, or the tile.
+pub struct DownloadFlightSurface {
+  pub flight : signals::Signal[Option[DownloadFlightState]]
+  pub dock : signals::Signal[Option[DownloadDockState]]
+}
+
+pub fn DownloadFlightSurface::new() -> DownloadFlightSurface {
+  DownloadFlightSurface::{ flight: signals::signal(Option::None), dock: signals::signal(Option::None) }
+}
+
+fn payload_part(raw : String, key : String) -> Option[json::JsonValue] {
+  match json::parse(raw) {
+    Ok(root) => match json::obj_get(root, key) { Some(v) if v is json::JsonValue::JObj(_) => Some(v), _ => None }
+    _ => None
+  }
+}
+
+/// The host's `{"downloadDock":{...}}`; None for any other payload.
+pub fn parse_download_dock_json(raw : String) -> Option[DownloadDockState] {
+  guard payload_part(raw, "downloadDock") is Some(d) else { return None }
+  Some(DownloadDockState::{
+    out: jv_bool(d, "out", false),
+    hover: jv_bool(d, "hover", false),
+    at_right: jv_bool(d, "atRight", false),
+    fill_rgba: jv_int64(d, "fill", 0x141414FFL),
+    ink_rgba: jv_int64(d, "ink", 0xFFFFFFFFL),
+  })
+}
+
+/// The host's `{"downloadFlight":{...}}`; None for any other payload.
+pub fn parse_download_flight_json(raw : String) -> Option[DownloadFlightState] {
+  guard payload_part(raw, "downloadFlight") is Some(f) else { return None }
+  Some(DownloadFlightState::{
+    from: (jv_double(f, "fromX"), jv_double(f, "fromY")),
+    via: (tt_jv_double(f, "viaX", 0.0), tt_jv_double(f, "viaY", 0.0)),
+    to: (jv_double(f, "toX"), jv_double(f, "toY")),
+    ms: jv_double(f, "ms"),
+    fill_rgba: jv_int64(f, "fill", 0xE87A14FFL),
+    ink_rgba: jv_int64(f, "ink", 0x141414FFL),
+  })
+}
+
+/// Where the badge's middle is at `t` (0 the click, 1 the button) of its way.
+pub fn download_flight_at(s : DownloadFlightState, t : Double) -> (Double, Double) {
+  let u = 1.0 - t
+  let on = fn(a : Double, b : Double, c : Double) -> Double { u * u * a + 2.0 * u * t * b + t * t * c }
+  (on(s.from.0, s.via.0, s.to.0), on(s.from.1, s.via.1, s.to.1))
+}
+
+/// Its size at `t`: about whole while it climbs, then down to the button's.
+pub fn download_flight_scale(t : Double) -> Double {
+  1.0 - (1.0 - DOWNLOAD_FLIGHT_END_SCALE) * t * t
+}
+
+fn download_flight_alpha(t : Double) -> Double {
+  if t <= DOWNLOAD_FLIGHT_FADE_FROM { 1.0 } else { (1.0 - t) / (1.0 - DOWNLOAD_FLIGHT_FADE_FROM) }
+}
+
+pub fn build_download_flight_surface(root : view::View, surface : DownloadFlightSurface) -> Unit {
+  build_download_flight(root, surface.flight)
+  build_download_dock(root, surface.dock)
+}
+
+pub fn build_download_flight(root : view::View, state : signals::Signal[Option[DownloadFlightState]]) -> Unit {
+  let _ = root.fill().ground(view::Live::Is(0L)).points(view::Live::Is(false))
+  root.show(fn() { state.get() is Some(_) }, at_once=true, fn(host : view::View) -> Unit {
+    let _ = host.fill().points(view::Live::Is(false))
+    guard state.untracked() is Some(s) else { return }
+    let half = DOWNLOAD_FLIGHT_BADGE / 2.0
+    let _ = host.box(fn(badge : view::View) -> Unit {
+      let way = motion::NodeWay::new(0.0)
+      let pop = motion::NodeWay::new(0.0)
+      shell_ui::shell_go(pop, badge, 1.0, shell_ui::MO_POP_MS)
+      shell_ui::shell_go(way, badge, 1.0, s.ms, ease=fn(t : Double) -> Double { t })
+      let _ = badge
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .width(view::Live::Is(Some(DOWNLOAD_FLIGHT_BADGE)))
+      .height(view::Live::Is(Some(DOWNLOAD_FLIGHT_BADGE)))
+      .radius(view::Live::Is(half))
+      .center()
+      .points(view::Live::Is(false))
+      .ground(view::Live::Is(s.fill_rgba))
+      // (a rim of the arrow's color and stroke, so it reads on a page of its own color too)
+      .edge(view::Live::Is((2.4, s.ink_rgba)))
+      .shadow(view::Live::Is((7.0, 3.0, 0x00000047L)))
+      .carries_until(fn() -> Double { way.ends_at() })
+      .offset(view::Live::By(fn() {
+        let (x, y) = download_flight_at(s, way.shown(badge))
+        (x - half, y - half)
+      }))
+      .scale(view::Live::By(fn() {
+        download_flight_scale(way.shown(badge)) * (0.5 + 0.5 * pop.shown(badge))
+      }), about=view::Pivot::At(0.5, 0.5))
+      .alpha(view::Live::By(fn() { pop.shown(badge) * download_flight_alpha(way.shown(badge)) }))
+      let _ = shell_ui::shell_icon(badge, shell_ui::ICON_ARROW_DOWN, size=32.0, weight=icons::IconWeight::Medium, color_by=fn() { s.ink_rgba })
+    })
+  })
+}
+
+pub fn build_download_dock(root : view::View, state : signals::Signal[Option[DownloadDockState]]) -> Unit {
+  root.show(fn() { state.get() is Some(_) }, at_once=true, fn(host : view::View) -> Unit {
+    let _ = host.fill().points(view::Live::Is(false))
+    guard state.untracked() is Some(first) else { return }
+    let look = fn() -> DownloadDockState { state.get().unwrap_or(first) }
+    let left = if first.at_right { DOWNLOAD_DOCK_ROOM } else { DOWNLOAD_DOCK_GAP }
+    let away = if first.at_right { DOWNLOAD_DOCK_TILE + DOWNLOAD_DOCK_GAP } else { 0.0 - DOWNLOAD_DOCK_TILE - DOWNLOAD_DOCK_GAP }
+    let _ = host.box(fn(tile : view::View) -> Unit {
+      let slide = motion::NodeWay::new(0.0)
+      tile.reacts(fn() { look().out }, fn(out : Bool) -> Unit {
+        shell_ui::shell_go(slide, tile, if out { 1.0 } else { 0.0 }, DOWNLOAD_DOCK_SLIDE_MS)
+      })
+      let _ = tile
+      .over(view::Live::Is(true), edges=(Some(left), Some(DOWNLOAD_DOCK_ROOM), None, None))
+      .width(view::Live::Is(Some(DOWNLOAD_DOCK_TILE)))
+      .height(view::Live::Is(Some(DOWNLOAD_DOCK_TILE)))
+      .radius(view::Live::Is(12.0))
+      .center()
+      .points(view::Live::Is(false))
+      .says(view::Live::Is(Some(view::said(view::Role::Button, label="Library"))))
+      .ground(view::Live::By(fn() {
+        let s = look()
+        if s.hover { lg::over(s.fill_rgba, (s.ink_rgba & 0xFFFFFF00L) | 0x24L) } else { s.fill_rgba }
+      }))
+      .edge(view::Live::By(fn() {
+        let s = look()
+        (1.0, lg::over(s.fill_rgba, (s.ink_rgba & 0xFFFFFF00L) | 0x2EL))
+      }))
+      .shadow(view::Live::Is((8.0, 2.0, 0x00000047L)))
+      .carries_until(fn() -> Double { slide.ends_at() })
+      .offset(view::Live::By(fn() { (away * (1.0 - slide.shown(tile)), 0.0) }))
+      let _ = shell_ui::shell_icon(tile, shell_ui::ICON_ARCHIVE, size=shell_ui::IC_MD, weight=icons::IconWeight::Medium,
+        color_by=fn() { look().ink_rgba })
+    })
+  })
+}
