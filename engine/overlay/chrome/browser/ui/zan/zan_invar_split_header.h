@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_INVAR_SPLIT_HEADER_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_INVAR_SPLIT_HEADER_H_
 
+#include "chrome/browser/ui/zan/zan_pane_drag_policy.h"
 #include "base/memory/weak_ptr.h"
 
 class BrowserWindowInterface;
@@ -20,5 +21,7 @@ void SetSplitHeaderRoundedCorners(views::View* container, const gfx::RoundedCorn
 void UpdateSplitHeadersForBrowser(BrowserWindowInterface* browser,
                                   base::WeakPtr<ZanInvarSidebar> sidebar,
                                   bool dark_mode, bool is_private);
+// The sidebar's answer to a pane carried over it.
+void AnswerPaneDrag(BrowserWindowInterface* browser, pane_drag::Answer answer);
 }  // namespace zan
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_INVAR_SPLIT_HEADER_H_

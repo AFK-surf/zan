@@ -350,6 +350,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
   gfx::Rect PopupWorkArea() const;
   gfx::Rect PopupScreenWorkArea() const;
   gfx::Point SidebarOriginInScreen() const;
+  // A Split View pane dragged by its header (ZanPaneDrag): whether the sidebar
+  // has rows for it at this screen point, and where it is over them. The
+  // answer to "drop" comes back as `paneDragDropped`.
+  bool TakesPaneAt(const gfx::Point& screen) const;
+  void PushPaneDrag(int tab_id, const char* phase, const gfx::Point& screen);
   base::DictValue AttachOverlayToSnapshot(
       base::DictValue base_snapshot,
       const base::DictValue& overlay_request,

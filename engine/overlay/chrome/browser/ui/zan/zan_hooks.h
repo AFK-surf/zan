@@ -174,6 +174,8 @@ using CompactCurtainCallback = base::RepeatingCallback<void(bool, int, double)>;
 uint64_t RegisterCompactCurtainHandler(const BrowserWindowInterface* browser, CompactCurtainCallback callback);
 void UnregisterCompactCurtainHandler(const BrowserWindowInterface* browser, uint64_t token);
 void UpdateCompactCurtainForBrowser(const BrowserWindowInterface* browser, bool compact_active, int edge_y_in_frame, double progress);
+// Held, the curtain is off the window's panes (a pane is dragged by its own layer); let go, it is as last asked for.
+void HoldCompactCurtainForBrowser(const BrowserWindowInterface* browser, bool hold);
 void SetCompactInterceptRectForBrowser(const BrowserWindowInterface* browser, const CompactHeaderRect& rect_in_frame);
 bool IsPointInCompactInterceptRectForBrowser(const BrowserWindowInterface* browser, int x_in_frame, int y_in_frame);
 

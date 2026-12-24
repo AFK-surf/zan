@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,15 +22,21 @@
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_pane_drag.h"
 #include "chrome/browser/ui/zan/zan_split_header_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
+#include "components/sessions/content/session_tab_helper.h"
+#include "components/tabs/public/split_tab_data.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/base/clipboard/clipboard_buffer.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
+#include "ui/compositor/layer.h"
+#include "ui/compositor/layer_solid_color.h"
+#include "ui/compositor/layer_type.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
@@ -38,7 +45,6 @@
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
-#include "ui/compositor/layer.h"
 #elif BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -67,6 +73,10 @@ class ZanInvarSplitHeader final : public views::View {
       : browser_(browser->GetWeakPtr()) {
     SetID(kSplitHeaderId);
     SetVisible(false);
+    stand_in_ = AddChildView(std::make_unique<views::View>());
+    stand_in_->SetCanProcessEventsWithinSubtree(false);
+    stand_in_->SetPaintToLayer(ui::LAYER_SOLID_COLOR);
+    stand_in_->SetVisible(false);
     host_ = AddChildView(std::make_unique<views::NativeViewHost>());
     anchor_ = AddChildView(std::make_unique<views::View>());
     anchor_->SetCanProcessEventsWithinSubtree(false);
@@ -82,6 +92,7 @@ class ZanInvarSplitHeader final : public views::View {
 
   bool UpdateState(content::WebContents* wc, bool is_in_split, bool is_active) {
     const bool was_visible = GetVisible() && mounted();
+    if (wc != web_contents_.get()) EndPaneDrag();
     web_contents_ = wc ? wc->GetWeakPtr() : nullptr;
     is_active_ = is_active;
     if (!browser_ || !is_in_split || !IsShellEnabled() || !GetWidget()) {
@@ -108,6 +119,7 @@ class ZanInvarSplitHeader final : public views::View {
 
   void SetTopCorners(const gfx::RoundedCornersF& top_radii) {
     top_radii_ = top_radii;
+    stand_in_->layer()->SetRoundedCornerRadius(top_radii);
     if (!mounted()) return;
     host_->SetNativeViewCornerRadii(top_radii_);
 #if BUILDFLAG(IS_MAC)
@@ -119,6 +131,8 @@ class ZanInvarSplitHeader final : public views::View {
   void Sync() {
     if (!mounted() || !GetWidget()) return;
     auto weak = weak_.GetWeakPtr();
+    stand_in_->SetBoundsRect(GetLocalBounds());
+    if (carried_ && !composited()) return;
     host_->SetBoundsRect(GetLocalBounds());
     if (!weak) return;
     SyncInvarNativeViewBoundsPlatform(host_, loader_->native_view()(surface_),
@@ -138,7 +152,147 @@ class ZanInvarSplitHeader final : public views::View {
   }
   void Layout(PassKey) override { LayoutSuperclass<views::View>(this); Sync(); }
 
+  // The held pane's tab leaves the Split View next: the pane that stays is the
+  // one to show then.
+  bool AnswerPaneDrag(pane_drag::Answer answer) {
+    if (!drag_) return false;
+    auto weak = weak_.GetWeakPtr();
+    ZanInvarSplitHeader* sibling =
+        answer == pane_drag::Answer::kLeaves ? Sibling() : nullptr;
+    auto* model = browser_ ? browser_->GetTabStripModel() : nullptr;
+    if (sibling && model) {
+      const int idx = model->GetIndexOfWebContents(sibling->web_contents_.get());
+      if (idx != TabStripModel::kNoTab && idx != model->active_index())
+        model->ActivateTabAt(idx);
+    }
+    if (weak && drag_) drag_->OnSidebarAnswer(answer);
+    return true;
+  }
+
  private:
+  // Whether the header is drawn by the browser's own compositor, and so moves
+  // with its pane's layer; else it is a native child above every layer.
+  bool composited() const {
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+    return loader_ && loader_ == ZanInvarLoader::RemoteIfLoaded();
+#else
+    return false;
+#endif
+  }
+
+  ZanInvarSplitHeader* Sibling() const {
+    for (ZanInvarSplitHeader* h : LiveHeaders()) {
+      if (h != this && h->browser() == browser() && h->mounted() &&
+          h->GetVisible() && h->parent() && parent() &&
+          h->parent()->parent() == parent()->parent())
+        return h;
+    }
+    return nullptr;
+  }
+
+  bool BeginPaneDrag(const gfx::Point& at) {
+    ZanInvarSplitHeader* sibling = Sibling();
+    content::WebContents* wc = web_contents_.get();
+    if (drag_ || !sibling || sibling->drag_ || !sidebar_ || !wc) return false;
+    // (the sidebar's own id for a tab, not the handle this header is told; kept,
+    // so the sidebar is told of the end even when the page went first)
+    drag_tab_id_ = sessions::SessionTabHelper::IdForTab(wc).id();
+    gfx::Point grab = at;
+    views::View::ConvertPointToTarget(this, parent(), &grab);
+    ZanPaneDrag::Callbacks callbacks;
+    callbacks.over_sidebar = base::BindRepeating(
+        [](base::WeakPtr<ZanInvarSidebar> sidebar, const gfx::Point& at) {
+          return sidebar && sidebar->TakesPaneAt(at);
+        },
+        sidebar_);
+    callbacks.tell_sidebar = base::BindRepeating(
+        &ZanInvarSplitHeader::TellSidebar, base::Unretained(this));
+    callbacks.finished = base::BindOnce(&ZanInvarSplitHeader::OnPaneDragFinished,
+                                        weak_.GetWeakPtr());
+    // (the compact header's curtain has layers of its own on the panes)
+    HoldCompactCurtainForBrowser(browser(), true);
+    // (before the panes are scaled: a native header is moved in window terms)
+    SetCarried(true);
+    sibling->SetCarried(true);
+    drag_ = std::make_unique<ZanPaneDrag>(
+        parent(), sibling->parent(), grab,
+        top_radii_.upper_left() > 0.0f ? top_radii_.upper_left() : 8.0f,
+        std::move(callbacks));
+    if (!drag_->Start()) {
+      EndPaneDrag();
+      return false;
+    }
+    return true;
+  }
+
+  void TellSidebar(ZanPaneDrag::Phase phase, const gfx::Point& at) {
+    if (!sidebar_) return;
+    sidebar_->PushPaneDrag(drag_tab_id_,
+                           phase == ZanPaneDrag::Phase::kMove   ? "move"
+                           : phase == ZanPaneDrag::Phase::kDrop ? "drop"
+                                                                : "leave",
+                           at);
+  }
+
+  void OnPaneDragFinished(bool trade) {
+    EndPaneDrag();
+    auto* model = browser_ ? browser_->GetTabStripModel() : nullptr;
+    content::WebContents* wc = web_contents_.get();
+    if (!trade || !model || !wc || !parent() || !parent()->parent()) return;
+    const int idx = model->GetIndexOfWebContents(wc);
+    const auto split = idx == TabStripModel::kNoTab ? std::nullopt
+                                                    : model->GetSplitForTab(idx);
+    if (!split) return;
+    auto weak = weak_.GetWeakPtr();
+    // Each pane keeps its size, so neither page is laid out again.
+    model->UpdateSplitRatio(
+        *split, 1.0 - model->GetSplitData(*split)->visual_data()->split_ratio());
+    if (!weak || !model->ContainsSplit(*split)) return;
+    model->ReverseTabsInSplit(*split);
+    if (!weak || !parent() || !parent()->parent()) return;
+    parent()->parent()->InvalidateLayout();
+    if (GetWidget()) GetWidget()->LayoutRootViewIfNecessary();
+  }
+
+  // Off at once, wherever it is; nothing when there is none.
+  // Either pane's header may ask: the one held, or its sibling.
+  void EndPaneDrag() {
+    if (!drag_) {
+      if (!carried_) return;
+      for (ZanInvarSplitHeader* h : LiveHeaders()) {
+        if (h->drag_ && h->browser() == browser()) {
+          h->EndPaneDrag();
+          return;
+        }
+      }
+      return;
+    }
+    const bool sidebar_holds = drag_->sidebar_holds();
+    drag_.reset();
+    for (ZanInvarSplitHeader* h : LiveHeaders()) {
+      if (h->browser() == browser()) h->SetCarried(false);
+    }
+    HoldCompactCurtainForBrowser(browser(), false);
+    if (sidebar_holds) TellSidebar(ZanPaneDrag::Phase::kLeave, gfx::Point());
+  }
+
+  void SetCarried(bool carried) {
+    if (carried_ == carried) return;
+    carried_ = carried;
+    if (!mounted() || !GetWidget() || composited()) return;
+    if (!carried) {
+      Sync();
+      return;
+    }
+    // A native header would stay behind, above both panes: it waits out of the
+    // window (never hidden, it has the mouse), its ground alone seen in its place.
+    gfx::Rect away = GetLocalBounds();
+    away.Offset(0, -2 * GetWidget()->GetWindowBoundsInScreen().height());
+    host_->SetBoundsRect(away);
+    SyncInvarNativeViewBoundsPlatform(host_, loader_->native_view()(surface_),
+                                      0, 0, false, false, false, 0, kSplitHeaderHeight);
+  }
+
   uint64_t Key() const { return reinterpret_cast<uint64_t>(this); }
 
   bool Mount() {
@@ -192,11 +346,14 @@ class ZanInvarSplitHeader final : public views::View {
     }
 #endif
     SetTopCorners(top_radii_);
+    stand_in_->SetVisible(!composited());
     return true;
   }
 
   void Release() {
+    EndPaneDrag();
     if (!mounted()) return;
+    carried_ = false;
     const int id = std::exchange(surface_, -1);
     weak_.InvalidateWeakPtrs();
     last_.clear();
@@ -259,6 +416,7 @@ class ZanInvarSplitHeader final : public views::View {
     snap.Set("active", is_active_);
     snap.Set("darkMode", dark_mode_);
     snap.Set("isPrivate", is_private_);
+    snap.Set("paneDragV1", true);
     snap.Set("cornerRadius", static_cast<double>(
         top_radii_.upper_left() > 0.0f ? top_radii_.upper_left() : 8.0f));
     if (wc && browser_->GetTabStripModel()) {
@@ -268,6 +426,8 @@ class ZanInvarSplitHeader final : public views::View {
           snap.Set("tabId", static_cast<int>(tab->GetHandle().raw_value()));
       }
     }
+    stand_in_->layer()->AsSolidColor()->SetColor(SkColor4f::FromColor(
+        SplitHeaderGround(is_active_, dark_mode_, is_private_)));
     auto json = base::WriteJson(snap);
     if (!json || *json == last_) return;
     last_ = *json;
@@ -296,6 +456,17 @@ class ZanInvarSplitHeader final : public views::View {
 
   bool RunIntent(const std::string& method, const std::string& json) {
     auto args = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+    // (a drag ends however it finds the window: hidden, it would hang on)
+    if (drag_ && args && args->empty()) {
+      if (method == "endPaneDrag") {
+        drag_->Release();
+        return true;
+      }
+      if (method == "cancelPaneDrag") {
+        drag_->Cancel();
+        return true;
+      }
+    }
     auto* model = browser_ ? browser_->GetTabStripModel() : nullptr;
     content::WebContents* wc = web_contents_.get();
     if (!model || !wc || !IsDrawn() || !args) return false;
@@ -345,6 +516,11 @@ class ZanInvarSplitHeader final : public views::View {
         model->CloseWebContentsAt(idx, TabCloseTypes::CLOSE_USER_GESTURE |
                                            TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
         return true;
+      case SplitHeaderIntent::kBeginPaneDrag:
+        return BeginPaneDrag(gfx::Point(r.x, r.y));
+      case SplitHeaderIntent::kEndPaneDrag:
+      case SplitHeaderIntent::kCancelPaneDrag:
+        return true;  // (over already: above)
       case SplitHeaderIntent::kSplit:
         if (!sidebar_) return false;
         if (model->active_index() != idx) model->ActivateTabAt(idx);
@@ -366,6 +542,8 @@ class ZanInvarSplitHeader final : public views::View {
   base::WeakPtr<BrowserWindowInterface> browser_;
   base::WeakPtr<ZanInvarSidebar> sidebar_;
   base::WeakPtr<content::WebContents> web_contents_;
+  // Under a native header: its ground, for while it is away (SetCarried).
+  raw_ptr<views::View> stand_in_;
   raw_ptr<views::NativeViewHost> host_;
   raw_ptr<views::View> anchor_;
   raw_ptr<ZanInvarLoader> loader_ = nullptr;
@@ -376,6 +554,10 @@ class ZanInvarSplitHeader final : public views::View {
   int surface_ = -1;
   bool is_active_ = true, dark_mode_ = false, is_private_ = false;
   gfx::RoundedCornersF top_radii_;
+  // The pane drag this header's grip began, and whether its pane is part of one.
+  std::unique_ptr<ZanPaneDrag> drag_;
+  bool carried_ = false;
+  int drag_tab_id_ = -1;
   std::string last_;
   base::WeakPtrFactory<ZanInvarSplitHeader> weak_{this};
 };
@@ -415,6 +597,12 @@ void UpdateSplitHeadersForBrowser(BrowserWindowInterface* browser, base::WeakPtr
   if (!browser) return;
   for (ZanInvarSplitHeader* h : LiveHeaders()) {
     if (h->browser() == browser) h->ApplyThemeAndRefresh(sidebar, dark_mode, is_private);
+  }
+}
+void AnswerPaneDrag(BrowserWindowInterface* browser, pane_drag::Answer answer) {
+  for (ZanInvarSplitHeader* h : LiveHeaders()) {
+    // (activating a tab may change the headers: stop at the one that answers)
+    if (h->browser() == browser && h->AnswerPaneDrag(answer)) return;
   }
 }
 

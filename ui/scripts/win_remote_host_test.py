@@ -2360,8 +2360,10 @@ struct SplitHeaderHarness {
   int surface_ = 1;
   void* host_ = reinterpret_cast<void*>(1);
   std::string last_;
+  bool carried_ = false;
   base::WeakPtrFactory<SplitHeaderHarness> weak_{this};
   bool mounted() const { return surface_ > 0; }
+  void EndPaneDrag() {}
   uint64_t Key() const { return 1; }
   views::Widget* GetWidget() { return &w; }
 """

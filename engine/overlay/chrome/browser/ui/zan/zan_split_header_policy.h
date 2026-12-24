@@ -16,8 +16,16 @@ constexpr bool UseNativeSplitHeader(uint32_t caps, bool shell_enabled, bool in_s
   return shell_enabled && in_split && (caps & ZAN_INVAR_CAP_SPLIT_HEADER) != 0;
 }
 
+// The header's ground (ARGB), as shell_ui/split_header.pion draws it.
+constexpr uint32_t SplitHeaderGround(bool active, bool dark, bool is_private) {
+  if (is_private) return active ? 0xFF26222E : 0xFF1F1C26;
+  if (dark) return active ? 0xFF242529 : 0xFF1D1E22;
+  return active ? 0xFFF7F7F5 : 0xFFF3F4F6;
+}
+
 enum class SplitHeaderIntent {
   kActivate, kBack, kForward, kReload, kStop, kCopy, kAddress, kSite, kSplit, kClose,
+  kBeginPaneDrag, kEndPaneDrag, kCancelPaneDrag,
 };
 
 struct SplitHeaderAnchor { int x = 0, y = 0, w = 0, h = 0; };
@@ -34,7 +42,13 @@ constexpr std::optional<SplitHeaderIntent> SplitHeaderRoute(
     if (method == "copyUrl") return kCopy;
     if (method == "toggleSplitView") return kSplit;
     if (method == "closePane") return kClose;
+    if (method == "endPaneDrag") return kEndPaneDrag;
+    if (method == "cancelPaneDrag") return kCancelPaneDrag;
     return std::nullopt;
+  }
+  if (fields == 2 && method == "beginPaneDrag" && rect.x >= 0 && rect.y >= 0 &&
+      rect.x < width && rect.y < kSplitHeaderHeight) {
+    return kBeginPaneDrag;
   }
   if (fields == 4 && rect.x >= 0 && rect.y >= 0 && rect.w > 0 && rect.h > 0 &&
       rect.x <= width && rect.w <= width - rect.x && rect.h <= kSplitHeaderHeight - rect.y) {

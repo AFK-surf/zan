@@ -131,6 +131,16 @@ std::set<const BrowserWindowInterface*>& WinStaticControlsStripActive() {
   return *active;
 }
 using CompactCurtainEntry = std::pair<uint64_t, CompactCurtainCallback>;
+struct CompactCurtainState {
+  bool active = false;
+  int edge_y = 0;
+  double progress = 0;
+  bool held = false;
+};
+std::map<const BrowserWindowInterface*, CompactCurtainState>& CompactCurtainStates() {
+  static base::NoDestructor<std::map<const BrowserWindowInterface*, CompactCurtainState>> m;
+  return *m;
+}
 std::map<const BrowserWindowInterface*, CompactCurtainEntry>& CompactCurtainHandlers() {
   static base::NoDestructor<std::map<const BrowserWindowInterface*, CompactCurtainEntry>> m;
   return *m;
@@ -367,6 +377,7 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   WinChildHwndTopObstructions().erase(browser);
   WinStaticControlsStripActive().erase(browser);
   CompactCurtainHandlers().erase(browser);
+  CompactCurtainStates().erase(browser);
   CompactInterceptRects().erase(browser);
 }
 
@@ -1071,12 +1082,29 @@ void UnregisterCompactCurtainHandler(const BrowserWindowInterface* b, uint64_t t
   auto& m = CompactCurtainHandlers();
   if (auto it = m.find(b); it != m.end() && it->second.first == token) m.erase(it);
 }
-void UpdateCompactCurtainForBrowser(const BrowserWindowInterface* b,
-                                    bool active, int edge_y, double progress) {
-  if (!b) return;
+static void RunCompactCurtain(const BrowserWindowInterface* b,
+                              bool active, int edge_y, double progress) {
   auto& m = CompactCurtainHandlers();
   if (auto it = m.find(b); it != m.end() && it->second.second)
     it->second.second.Run(active, edge_y, progress);
+}
+void UpdateCompactCurtainForBrowser(const BrowserWindowInterface* b,
+                                    bool active, int edge_y, double progress) {
+  if (!b) return;
+  CompactCurtainState& state = CompactCurtainStates()[b];
+  state = {active, edge_y, progress, state.held};
+  if (!state.held) RunCompactCurtain(b, active, edge_y, progress);
+}
+void HoldCompactCurtainForBrowser(const BrowserWindowInterface* b, bool hold) {
+  if (!b) return;
+  auto& states = CompactCurtainStates();
+  const auto it = states.find(b);
+  if ((it != states.end() && it->second.held) == hold) return;
+  states[b].held = hold;
+  const CompactCurtainState state = states[b];
+  if (!state.active) return;
+  if (hold) RunCompactCurtain(b, false, 0, 0);
+  else RunCompactCurtain(b, true, state.edge_y, state.progress);
 }
 void SetCompactInterceptRectForBrowser(const BrowserWindowInterface* b,
                                        const CompactHeaderRect& rect) {
