@@ -114,3 +114,17 @@ test "Popup placement with prefer_above opens upward on tall screens and flips d
   guard popup_placement(tall_area, top_btn, 196, 120, POPUP_MENU_SHADOW, prefer_above=true) is Some(down) else { panic("downward flip") }
   debug_assert(down.y + POPUP_MENU_SHADOW == top_btn.y + top_btn.h, "card top aligns with button bottom: y=\{down.y}")
 }
+
+test "Popup codec accepts siteControls with non-empty target and 220pt placement" {
+  let area = PopupRect::{ x: 0, y: 0, w: 920, h: 720 }
+  let btn = PopupRect::{ x: 48, y: 44, w: 28, h: 28 }
+  guard popup_placement(area, btn, site_panel_w.to_int(), 260, POPUP_MENU_SHADOW) is Some(bounds) else { panic("siteControls placement") }
+  debug_assert(bounds.w == 220 + 2 * POPUP_MENU_SHADOW && bounds.h == 260 + 2 * POPUP_MENU_SHADOW, "220pt card + shadow")
+  let raw = popup_open_json("sc-1", "sc-1", "siteControls", "siteControls", false, btn, bounds)
+  let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w\",\"generation\":5,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+  guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("siteControls packet must decode") }
+  debug_assert(menu.kind == "siteControls" && menu.target == "siteControls" && menu.bounds == bounds, "siteControls round trip")
+  let bad_raw = popup_open_json("sc-2", "sc-2", "siteControls", "", false, btn, bounds)
+  let bad_packet = bad_raw.slice(0, bad_raw.length() - 1) + ",\"windowId\":\"w\",\"generation\":5,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+  debug_assert(sj_popup_menu(SnapJson::new(bad_packet)) is None, "empty target rejected for siteControls")
+}

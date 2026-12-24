@@ -332,8 +332,11 @@ fn site_danger_fill(dark : Bool, hover : Double) -> Int64 {
 }
 
 /// Whether the panel is wide enough for two actions side by side, each with its words whole (a sidebar of 222pt
-/// and up: a 206pt panel).
-fn site_wide(store : SidebarStore, v : view::View) -> Bool { store.sidebar_content_w(v) >= 222.0 }
+/// and up: a 206pt panel, or Site Controls pre-measured/presented at 220pt in native popupV1).
+fn site_wide(store : SidebarStore, v : view::View) -> Bool {
+  (store.context_menu_kind.get() == "siteControls" && (store.popup.presented.get() || store.popup_holds_menu())) ||
+  store.sidebar_content_w(v) >= 222.0
+}
 
 /// One of a confirmation's two actions: 28pt high, its words centered, sharing the width with the other where the
 /// panel is wide, full width where it is not; the destructive one red (`danger`).

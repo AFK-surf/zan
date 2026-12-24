@@ -29,6 +29,7 @@ pub struct PopupClient {
   pending : signals::Signal[Bool]
   overdue : signals::Signal[Bool]
   closing : signals::Ref[Option[PopupAttempt]]
+  closing_open : signals::Signal[Bool]
   deleted_opener : signals::Ref[Option[PopupAttempt]]
   focused : signals::Ref[Option[(PopupAttempt, view::NodeId)]]
   presented : signals::Signal[Bool]
@@ -39,7 +40,7 @@ pub struct PopupClient {
 
 fn PopupClient::new() -> PopupClient {
   PopupClient::{epoch:signals::ref_new(0), opening:signals::ref_new(None), pending:signals::signal(false), overdue:signals::signal(false),
-    closing:signals::ref_new(None), deleted_opener:signals::ref_new(None), focused:signals::ref_new(None),
+    closing:signals::ref_new(None), closing_open:signals::signal(false), deleted_opener:signals::ref_new(None), focused:signals::ref_new(None),
     presented:signals::signal(false), surface:signals::signal(None), sent_bounds:signals::ref_new(None),
     app_menu_escape:signals::ref_new(None)}
 }
@@ -48,6 +49,11 @@ fn PopupClient::new() -> PopupClient {
 fn PopupClient::set_opening(self : PopupClient, req : Option[PopupAttempt]) -> Unit {
   self.opening.v = req
   self.pending.set(req is Some(_))
+}
+
+fn PopupClient::set_closing(self : PopupClient, req : Option[PopupAttempt]) -> Unit {
+  self.closing.v = req
+  self.closing_open.set(req is Some(_))
 }
 
 struct ParsedHostCaps {
@@ -158,11 +164,11 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
   let snap = self.snapshot.untracked()
   if !snap.popup_capable || popup_payload(kind, target).length() > POPUP_PAYLOAD_BYTES { return }
   let (bx, by, bw, bh) = button.placed_window_now()
-  let anchor = if kind == "create" || (keyboard && kind != "app") {
+  let anchor = if kind == "create" || kind == "siteControls" || (keyboard && kind != "app") {
     PopupRect::{x:bx.to_int(), y:by.to_int(), w:bw.ceil().to_int(), h:bh.ceil().to_int()}
   } else { PopupRect::{x:x.to_int(), y:y.to_int(), w:0, h:0} }
-  // (a batch menu gives the focus back to the row it was opened from; the app and create menus return to their button)
-  let refocus = if kind == "app" || kind == "create" {
+  // (a batch menu gives the focus back to the row it was opened from; the app, create and siteControls menus return to their button)
+  let refocus = if kind == "app" || kind == "create" || kind == "siteControls" {
     fn() { button.alive() && button.ask_focus(visible=true) }
   } else if back is Some(f) {
     f
@@ -173,7 +179,10 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
   let epoch = self.popup.epoch.v
   self.popup.overdue.set(false)
   ui::after(root, POPUP_HOLD_MS, fn() {
-    if self.popup.opening.v is Some(req) && req.epoch == epoch { self.popup.overdue.set(true) }
+    if self.popup.opening.v is Some(req) && req.epoch == epoch && !self.popup.presented.untracked() {
+      self.popup.overdue.set(true)
+      if req.kind == "siteControls" { self.cancel_popup_request() }
+    }
   }) |> ignore
   self.popup.set_opening(Some(PopupAttempt::{
     id:popup_id(self.popup.epoch.v), epoch:self.popup.epoch.v, root, asked_geometry:false, window:snap.window_id, profile:snap.active_profile_id,
@@ -208,7 +217,7 @@ fn SidebarStore::measure_popup_opener(self : SidebarStore, height : Int) -> Unit
 }
 
 fn SidebarStore::submit_popup_if_ready(self : SidebarStore, req : PopupAttempt) -> Unit {
-  let card_w = if req.kind == "app" { APP_MENU_CARD_W } else { 196 }
+  let card_w = if req.kind == "app" { APP_MENU_CARD_W } else if req.kind == "siteControls" { site_panel_w.to_int() } else { 196 }
   let shadow = if req.kind == "app" { APP_MENU_SHADOW } else { POPUP_MENU_SHADOW }
   guard !req.submitted && self.context_menu_kind.untracked() == req.kind &&
       self.context_menu_target_id.untracked() == req.target && req.area is Some(area) &&
@@ -223,7 +232,7 @@ fn SidebarStore::cancel_popup_request(self : SidebarStore) -> Unit {
   self.popup.set_opening(None)
   self.popup.presented.set(false)
   if !req.submitted { return }
-  self.popup.closing.v = Some(req)
+  self.popup.set_closing(Some(req))
   if req.generation > 0 {
     (self.invoke)("popupClose", popup_message(req.window, req.id, req.generation, "outside", None))
   }
@@ -233,7 +242,7 @@ fn SidebarStore::popup_reply(self : SidebarStore, method : String, epoch : Int,
     ok : Bool, raw : String) -> Unit {
   if method == "popupClose" {
     if self.popup.closing.v is Some(old) && old.epoch == epoch {
-      self.popup.closing.v = None
+      self.popup.set_closing(None)
       self.request_popup_geometry()
     }
     return
@@ -254,7 +263,7 @@ fn SidebarStore::popup_reply(self : SidebarStore, method : String, epoch : Int,
         old.generation = gen
         (self.invoke)("popupClose", popup_message(old.window, old.id, gen, "outside", None))
       } else {
-        self.popup.closing.v = None
+        self.popup.set_closing(None)
         self.request_popup_geometry()
       }
     }
@@ -285,7 +294,7 @@ fn SidebarStore::receive_popup_close(self : SidebarStore, receipt : PopupCloseRe
       receipt.opener == req.id && req.submitted && (req.generation == 0 || req.generation == receipt.generation)
   }
   if self.popup.closing.v is Some(old) && matches(old) {
-    self.popup.closing.v = None
+    self.popup.set_closing(None)
     self.request_popup_geometry()
   }
   if self.popup.deleted_opener.v is Some(old) && matches(old) {
@@ -315,8 +324,8 @@ fn SidebarStore::restore_popup_focus(self : SidebarStore, req : PopupAttempt, sn
       alive = true
     } else if req.kind == "folder" {
       for folder in snap.folders { if folder.id == req.target { alive = true; break } }
-    } else if req.kind == "favorite" || req.kind == "fitem" || req.kind == "space" || req.kind == "app" || req.kind == "download" || req.kind == "create" {
-      // (the Icon Rail's or sidebar's tile, Space trigger, Zan Menu, Create New or download it was opened from: `refocus` finds it, or the sidebar itself takes the focus)
+    } else if req.kind == "favorite" || req.kind == "fitem" || req.kind == "space" || req.kind == "app" || req.kind == "download" || req.kind == "create" || req.kind == "siteControls" {
+      // (the Icon Rail's or sidebar's tile, Space trigger, Zan Menu, Create New, Site Controls or download it was opened from: `refocus` finds it, or the sidebar itself takes the focus)
       alive = true
     }
     self.popup.focused.v = match req.refocus(alive) {
@@ -439,8 +448,9 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
       } else if m.bounds == bounds { store.popup.sent_bounds.v = None }
     }),
     measured=Some(fn(h) {
-      guard store.popup.surface.untracked() is Some(m) && m.kind != "app" &&
-        popup_placement(m.area, m.anchor, 196, h, POPUP_MENU_SHADOW, prefer_above=m.kind == "create") is Some(bounds) else { return }
+      guard store.popup.surface.untracked() is Some(m) && m.kind != "app" else { return }
+      let card_w = if m.kind == "siteControls" { site_panel_w.to_int() } else { 196 }
+      guard popup_placement(m.area, m.anchor, card_w, h, POPUP_MENU_SHADOW, prefer_above=m.kind == "create") is Some(bounds) else { return }
       if m.bounds != bounds && store.popup.sent_bounds.v != Some(bounds) {
         store.popup.sent_bounds.v = Some(bounds)
         (store.invoke)("popupUpdate", m.message("", Some(bounds)))
@@ -452,7 +462,7 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
 fn SidebarStore::popup_key(self : SidebarStore, k : view::Key) -> Bool {
   guard self.popup.surface.untracked() is Some(menu) else { return false }
   if k.mods == 0 && k.code == ui::key_escape {
-    if menu.kind == "app" {
+    if menu.kind == "app" || menu.kind == "siteControls" {
       match self.popup.app_menu_escape.v {
         Some(h) => if h() { return true }
         None => ()
