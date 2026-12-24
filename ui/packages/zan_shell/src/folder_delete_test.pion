@@ -1,10 +1,10 @@
 // A folder's deletion asked again (delete_dialog.pion) on the mock host: the window's overlay, opened for a folder this
 // window asked about, shows Delete Space's dialog on the folder in the middle of the window in place of the Command
 // Bar; Cancel, Escape and a press outside send nothing but the overlay's close, Delete (and Return) sends
-// `deleteFolder` once. The folder menu's Remove row asks for it, from the sidebar and from the host's popup alike. An
-// ask is shown only in the overlay opened next for it: one opened for something else drops it, and a host's own ask
-// names its folder whatever this window was left asking. An Unpack its host refused, for what the folder holds by now,
-// is the host's to ask about: the UI says nothing of it.
+// `deleteFolder` once. The folder menu's Delete Folder row asks for it, whatever the folder holds, from the sidebar and
+// from the host's popup alike. An ask is shown only in the overlay opened next for it: one opened for something else
+// drops it, and a host's own ask names its folder whatever this window was left asking. Settings' Folders asks in the
+// folder's own row instead, as its Spaces does: the trash deletes nothing, the row's Delete does.
 
 import "lg"
 import "shell_ui"
@@ -12,16 +12,18 @@ import "ui"
 import "view"
 
 /// Window `window` with one Space (a folder goes whether or not another Space is left) and, unless `folder` is false,
-/// the folder `f` named `name` holding a saved link; `spaces`: how many Spaces; `shown`: the host's snapshot while its
-/// overlay is open for the dialog (seq 1), as it tells every one of them; `extra`: more of the snapshot; `later`: a
-/// second folder, `g` named Later, holding a saved link too.
-fn fdx_snapshot(folder~ : Bool = true, name~ : String = "Reading", spaces~ : Int = 1, shown~ : Bool = false, extra~ : String = "", window~ : String = "w-del", later~ : Bool = false) -> SidebarSnapshot {
+/// the folder `f` named `name` holding a saved link (`saved` false: nothing saved, an open tab alone); `spaces`: how
+/// many Spaces; `shown`: the host's snapshot while its overlay is open for the dialog (seq 1), as it tells every one of
+/// them; `extra`: more of the snapshot; `later`: a second folder, `g` named Later, holding a saved link too.
+fn fdx_snapshot(folder~ : Bool = true, name~ : String = "Reading", spaces~ : Int = 1, shown~ : Bool = false, extra~ : String = "", window~ : String = "w-del", later~ : Bool = false, saved~ : Bool = true) -> SidebarSnapshot {
   let sp : Array[String] = []
   for i in 0..<spaces { sp.push("{\"id\":\"s\{i}\",\"name\":\"\{if i == 0 { "Work" } else { "Home \{i}" }}\",\"profileId\":\"Default\"}") }
-  let fl = if folder { "{\"id\":\"f\",\"name\":\"" + name + "\",\"spaceId\":\"s0\",\"items\":[{\"id\":\"saved\",\"title\":\"Saved article\",\"url\":\"https://reading.example/\"}]}" } else { "" }
+  let held = if saved { "{\"id\":\"saved\",\"title\":\"Saved article\",\"url\":\"https://reading.example/\"}" } else { "" }
+  let fl = if folder { "{\"id\":\"f\",\"name\":\"" + name + "\",\"spaceId\":\"s0\",\"items\":[" + held + "]}" } else { "" }
+  let open_in = if folder && !saved { ",{\"id\":2,\"title\":\"Open article\",\"url\":\"https://open.example/\",\"spaceId\":\"s0\",\"folderId\":\"f\"}" } else { "" }
   let fl = if later { fl + (if folder { "," } else { "" }) + "{\"id\":\"g\",\"name\":\"Later\",\"spaceId\":\"s0\",\"items\":[{\"id\":\"kept\",\"title\":\"Kept article\",\"url\":\"https://later.example/\"}]}" } else { fl }
   parse_snapshot_json("{\"windowId\":\"" + window + "\",\"sidebarWidth\":240,\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"spaces\":[" + sp.join(",") + "]," +
-    "\"folders\":[" + fl + "],\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"s0\"}]," +
+    "\"folders\":[" + fl + "],\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"s0\"}" + open_in + "]," +
     "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]" +
     (if shown { ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\"}" } else { "" }) + extra + "}")
 }
@@ -325,7 +327,7 @@ test "delete folder dialog: an ask not yet shown goes with the overlay opened ne
     let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=212.0, h=500.0, theme=lg::ui_theme)
     store.apply_snapshot(fdx_snapshot(extra=",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":8,\"popup\":" + packet + "}"))
     t.run_for(200.0)
-    t.click(view::Role::Button, label="Remove Reading")
+    t.click(view::Role::Button, label="Delete Folder Reading")
     t.run_for(200.0)
     debug_assert(zan_delete_asked(store) == Some(ZanDeleteAsk::Folder("f")) && !zan_delete_on(store), "the ask waits while its popup is up")
     calls.clear()
@@ -450,51 +452,178 @@ test "delete folder dialog: the host's own ask names its folder, whatever ask th
   })
 }
 
-test "delete folder dialog: Remove in the host's popup menu closes the popup and asks; the overlay that opens next shows the dialog, and Delete there deletes" {
+test "delete folder dialog: Delete Folder in the host's popup menu closes the popup and asks, whatever the folder holds; the overlay that opens next shows the dialog, and Delete there deletes" {
   with_zan_test_globals(fn() {
-    let calls : Array[String] = []
-    let store = SidebarStore::new(5714, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
-    let raw = popup_open_json("item", "opener", "folder", "f", false, PopupRect::{ x: 218, y: 130, w: 0, h: 0 }, PopupRect::{ x: 210, y: 122, w: 212, h: 500 })
-    let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w-del\",\"generation\":8,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
-    store.apply_snapshot(fdx_snapshot())
-    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=212.0, h=500.0, theme=lg::ui_theme)
-    store.apply_snapshot(fdx_snapshot(extra=",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":8,\"popup\":" + packet + "}"))
-    t.run_for(200.0)
-    // The folder holds a saved link: its row is Remove, and the menu is the three rows it opened with.
-    let _ = t.get(view::Role::Region, label="Sidebar Context Menu")
-    calls.clear()
-    t.click(view::Role::Button, label="Remove Reading")
-    debug_assert(calls.length() == 2 && calls[0].starts_with("popupClose:") && calls[0].contains("\"reason\":\"action\"") &&
-      calls[1] == "openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all"), "the popup closed, then the dialog asked for; nothing deleted: " + calls.join(","))
-    debug_assert(zan_delete_asked(store) == Some(ZanDeleteAsk::Folder("f")), "the ask waiting on the folder")
-    // The host closes the popup and opens the overlay over the window, as `command` (it does not know the intent).
-    t.resize(920.0, 720.0)
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 9, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
-    t.run_for(400.0)
-    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None && t.query(view::Role::AlertDialog, label="Delete “Reading” Folder?") is Some(_) && !ov_is_omnibox(store), "the dialog in the popup's place, no unified palette")
-    // (the popup's own late close, an older seq, leaves the dialog be)
-    store.apply_overlay_only(OverlayState::{ open: false, seq: 8, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
-    t.run_for(100.0)
-    debug_assert(zan_delete_on(store) && t.query(view::Role::AlertDialog, label="Delete “Reading” Folder?") is Some(_), "the popup's late close leaves it")
-    calls.clear()
-    t.click(view::Role::Button, label="Confirm Delete Folder Reading")
-    t.run_for(50.0)
-    debug_assert(calls.join(",") == "deleteFolder:{\"id\":\"f\"},overlayClose:{}", "Delete: " + calls.join(","))
-    t.dispose()
+    // (a folder that holds a saved link, then one that holds an open tab alone: asked about alike, deleted alike)
+    for saved in [true, false] {
+      let said = if saved { "a saved link in it" } else { "an open tab alone in it" }
+      let calls : Array[String] = []
+      let store = SidebarStore::new(5714, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let raw = popup_open_json("item", "opener", "folder", "f", false, PopupRect::{ x: 218, y: 130, w: 0, h: 0 }, PopupRect::{ x: 210, y: 122, w: 212, h: 500 })
+      let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w-del\",\"generation\":8,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+      store.apply_snapshot(fdx_snapshot(saved~))
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=212.0, h=500.0, theme=lg::ui_theme)
+      store.apply_snapshot(fdx_snapshot(saved~, extra=",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":8,\"popup\":" + packet + "}"))
+      t.run_for(200.0)
+      // The folder's menu in the popup: one row deletes it, Delete Folder, by that name whatever it holds.
+      let _ = t.get(view::Role::Region, label="Sidebar Context Menu")
+      debug_assert(t.query(view::Role::Button, label="Unpack Reading") is None && t.query(view::Role::Button, label="Remove Reading") is None && zan_delete_asked(store) is None, said + ": one row, nothing asked yet")
+      calls.clear()
+      t.click(view::Role::Button, label="Delete Folder Reading")
+      debug_assert(calls.length() == 2 && calls[0].starts_with("popupClose:") && calls[0].contains("\"reason\":\"action\"") &&
+        calls[1] == "openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all"), said + ": the popup closed, then the dialog asked for; nothing deleted: " + calls.join(","))
+      debug_assert(zan_delete_asked(store) == Some(ZanDeleteAsk::Folder("f")), said + ": the ask waiting on the folder")
+      // The host closes the popup and opens the overlay over the window, as `command` (it does not know the intent).
+      t.resize(920.0, 720.0)
+      store.apply_overlay_only(OverlayState::{ open: true, seq: 9, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+      t.run_for(400.0)
+      debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None && t.query(view::Role::AlertDialog, label="Delete “Reading” Folder?") is Some(_) && !ov_is_omnibox(store), said + ": the dialog in the popup's place, no unified palette")
+      // (the popup's own late close, an older seq, leaves the dialog be)
+      store.apply_overlay_only(OverlayState::{ open: false, seq: 8, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+      t.run_for(100.0)
+      debug_assert(zan_delete_on(store) && t.query(view::Role::AlertDialog, label="Delete “Reading” Folder?") is Some(_), said + ": the popup's late close leaves it")
+      calls.clear()
+      t.click(view::Role::Button, label="Confirm Delete Folder Reading")
+      t.run_for(50.0)
+      debug_assert(calls.join(",") == "deleteFolder:{\"id\":\"f\"},overlayClose:{}" && zan_delete_asked(store) is None, said + ": Delete, the folder's id alone: " + calls.join(","))
+      t.dispose()
+    }
   })
 }
 
-test "delete folder: an Unpack refused for what the folder holds by now says nothing, its host asking in the dialog; a folder gone is said in words" {
+test "delete folder in Settings: the row's trash asks in the row and deletes nothing; Cancel, Escape, another row's trash, a filter or a page that hides it, Settings closed and the folder's own going let the ask go; its Delete deletes once" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      // (`overlayGlassRegion` is what Settings' own surface sends as it opens, moves and closes, not an action of the
+      // row: left out of what the row is held to have sent)
+      let store = SidebarStore::new(5731, fn(m : String, p : String) { if m != "overlayGlassRegion" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+      // (Settings open on General, the window's folders Reading and Later in its Folders)
+      let open = ",\"darkMode\":\{dark},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}"
+      store.apply_snapshot(fdx_snapshot(later=true, extra=open))
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=1100.0, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+      t.run_for(400.0)
+      settings_list_filter(t, "Folders")
+      let trash = "Delete Folder Reading"
+      let add = "Add Active Tab to Folder Reading"
+      let confirm = "Confirm Delete Folder Reading"
+      let cancel = "Cancel Delete Folder"
+      let has = fn(label : String) -> Bool { t.query(view::Role::Button, label=label) is Some(_) }
+      let press = fn(label : String) -> Unit {
+        t.click(view::Role::Button, label=label)
+        t.run_for(100.0)
+      }
+      let asks = fn() -> Bool { store.confirm_delete_folder_id.get() == "f" && has(confirm) && has(cancel) && !has(trash) && !has(add) }
+      let plain = fn() -> Bool { store.confirm_delete_folder_id.get() == "" && !has(confirm) && !has(cancel) && has(trash) && has(add) }
+      debug_assert(plain() && has("Delete Folder Later"), "the rows as Settings opens: each its two actions")
+      // The trash asks in its row: nothing sent, Delete and Cancel in its actions' place, level and ending where the
+      // trash ended; the row no taller, the row under it where it was and as it was.
+      let was = t.get(view::Role::Button, label=trash).rect
+      let under = t.get(view::Role::Button, label="Delete Folder Later").rect
+      calls.clear()
+      press(trash)
+      debug_assert(asks() && calls.length() == 0, "the trash asks, nothing sent (dark \{dark}): " + calls.join(","))
+      let d = t.get(view::Role::Button, label=confirm).rect
+      let c = t.get(view::Role::Button, label=cancel).rect
+      // (the trash's box is what takes its presses, wider than its 28pt face by as much on each side)
+      let face_end = was.0 + was.2 - (was.2 - shell_ui::SK_CTRL_H) / 2.0
+      debug_assert(d.1 == c.1 && d.3 == c.3 && (c.0 - (d.0 + d.2) - 6.0).abs() < 0.01 && (c.0 + c.2 - face_end).abs() < 0.01, "Delete then Cancel, level, 6pt apart, ending where the trash's face did: delete \{d.0},\{d.1} \{d.2}x\{d.3}, cancel \{c.0},\{c.1} \{c.2}x\{c.3}, trash \{was.0},\{was.1} \{was.2}x\{was.3}")
+      debug_assert((d.1 + d.3 / 2.0 - (was.1 + was.3 / 2.0)).abs() < 0.51, "in the middle of the row its trash was in: \{d.1} \{d.3} of \{was.1} \{was.3}")
+      let still = t.get(view::Role::Button, label="Delete Folder Later").rect
+      debug_assert(still.0 == under.0 && still.1 == under.1 && still.2 == under.2 && still.3 == under.3 && !has("Confirm Delete Folder Later"), "the row under it where it was, as it was: \{still.0},\{still.1} of \{under.0},\{under.1}")
+      settings_list_audit(t, "a folder asked about in Settings (dark \{dark})")
+      // Cancel and Escape call it off with nothing sent, Settings left open.
+      press(cancel)
+      debug_assert(plain() && calls.length() == 0, "Cancel: " + calls.join(","))
+      // (a notice left on the page, an empty name's, goes as the row asks)
+      store.status_notice.set("Enter a folder name")
+      t.run_for(100.0)
+      press(trash)
+      debug_assert(asks() && store.status_notice.get() == "", "the page's notice goes as the row asks: '" + store.status_notice.get() + "'")
+      t.key(ui::key_escape)
+      t.run_for(100.0)
+      debug_assert(plain() && calls.length() == 0 && store.overlay_open.get(), "Escape calls the ask off, Settings stays: " + calls.join(","))
+      // One ask at a time: another row's trash takes it.
+      press(trash)
+      press("Delete Folder Later")
+      debug_assert(store.confirm_delete_folder_id.get() == "g" && has("Confirm Delete Folder Later") && has(trash) && !has(confirm) && calls.length() == 0, "the ask moved to Later's row")
+      press(cancel)
+      debug_assert(plain() && has("Delete Folder Later"), "and called off there")
+      // A filter that hides Folders takes the ask with it; back in view, the row is its plain self.
+      press(trash)
+      settings_list_filter(t, "theme")
+      debug_assert(store.confirm_delete_folder_id.get() == "" && !has(confirm), "filtered out of view: the ask gone")
+      settings_list_filter(t, "Folders")
+      debug_assert(plain(), "back in view: not asking")
+      // So does another page.
+      press(trash)
+      settings_list_filter(t, "")
+      debug_assert(store.confirm_delete_folder_id.get() == "f", "still asked with the filter cleared, Folders in view")
+      settings_page(t, "About")
+      debug_assert(store.confirm_delete_folder_id.get() == "", "another page: the ask gone")
+      settings_page(t, "General")
+      settings_list_filter(t, "Folders")
+      debug_assert(plain(), "back on General: not asking")
+      // The folder gone under its ask (deleted in another window): the ask goes with its row.
+      press(trash)
+      store.apply_snapshot(fdx_snapshot(folder=false, later=true, extra=open))
+      t.run_for(200.0)
+      debug_assert(store.confirm_delete_folder_id.get() == "" && !has(confirm) && !has(cancel) && has("Delete Folder Later"), "its folder gone: the ask gone, Later's row plain")
+      store.apply_snapshot(fdx_snapshot(later=true, extra=open))
+      t.run_for(200.0)
+      debug_assert(plain(), "a folder by that id again is not asked about")
+      // Settings closed under it: nothing asked when it opens again.
+      press(trash)
+      store.apply_overlay_only(OverlayState::closed())
+      t.run_for(250.0)
+      debug_assert(store.confirm_delete_folder_id.get() == "", "Settings closed: the ask gone")
+      store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "settings", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+      t.run_for(400.0)
+      settings_list_filter(t, "Folders")
+      debug_assert(plain() && calls.length() == 0, "opened again: not asking, and nothing was ever sent: " + calls.join(","))
+      // Only the row's Delete deletes, once, the folder by its id.
+      press(trash)
+      press(confirm)
+      debug_assert(calls.join(",") == "deleteFolder:{\"id\":\"f\"}" && store.confirm_delete_folder_id.get() == "", "Delete: " + calls.join(","))
+      t.dispose()
+    }
+  })
+}
+
+test "delete folder in Settings: the store lets a row's ask go by itself, with no Settings drawn to do it: Settings opened anew or closed, told by the overlay alone or by a whole snapshot, the window another Profile's, the folder gone" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5732, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let overlay = fn(seq : Int) -> OverlayState { OverlayState::{ open: true, seq: seq, intent: "settings", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() } }
+    let settings = fn(seq : Int, folder : Bool) -> SidebarSnapshot { fdx_snapshot(folder~, later=true, extra=",\"overlay\":{\"open\":true,\"seq\":\{seq},\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}") }
+    let gone_with = fn(said : String, change : () -> Unit) -> Unit {
+      store.confirm_delete_folder_id.set("f")
+      change()
+      debug_assert(store.confirm_delete_folder_id.get() == "", said + ": the ask gone")
+    }
+    store.apply_snapshot(settings(1, true))
+    // (told again as it stands, the same opening and the folder there: the ask stays)
+    store.confirm_delete_folder_id.set("f")
+    store.apply_snapshot(settings(1, true))
+    store.apply_overlay_only(overlay(1))
+    debug_assert(store.confirm_delete_folder_id.get() == "f", "kept through what changes nothing of it")
+    gone_with("Settings opened anew", fn() { store.apply_overlay_only(overlay(2)) })
+    gone_with("Settings opened anew, by a snapshot", fn() { store.apply_snapshot(settings(3, true)) })
+    gone_with("its folder gone", fn() { store.apply_snapshot(settings(3, false)) })
+    store.apply_snapshot(settings(3, true))
+    gone_with("Settings closed", fn() { store.apply_overlay_only(OverlayState::closed()) })
+    store.apply_snapshot(settings(4, true))
+    gone_with("Settings closed, by a snapshot", fn() { store.apply_snapshot(fdx_snapshot(later=true)) })
+    store.apply_snapshot(settings(5, true))
+    gone_with("the window another Profile's now", fn() { store.apply_snapshot(SidebarSnapshot::{ ..settings(5, true), active_profile_id: "Other" }) })
+  })
+}
+
+test "delete folder: a folder gone before its deletion landed is said in words" {
   with_zan_test_globals(fn() {
     let store = SidebarStore::new(5719, fn(_, _) { () }, fn(_, _, _, _) { () })
     store.apply_snapshot(fdx_snapshot())
-    let reply = fn(rid : Int64, payload : String) -> String {
-      store.status_notice.set("")
-      store.track_invoke(rid, "deleteFolder")
-      store.handle_invoke_reply(rid, false, payload)
-      store.status_notice.untracked()
-    }
-    debug_assert(reply(1L, "\"folder_not_empty\"") == "", "holding something saved by now: no banner beside the host's dialog")
-    debug_assert(reply(2L, "\"folder_not_found\"") == "That folder no longer exists", "gone: said in words")
+    store.track_invoke(1L, "deleteFolder")
+    store.handle_invoke_reply(1L, false, "\"folder_not_found\"")
+    debug_assert(store.status_notice.untracked() == "That folder no longer exists", "gone: said in words")
   })
 }

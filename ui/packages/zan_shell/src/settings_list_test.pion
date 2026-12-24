@@ -87,7 +87,13 @@ test "Settings lists: 200 folders and 60 extensions stay bounded and activate th
       let _ = t.get(view::Role::TextField, label="New Folder Name")
       calls.clear()
       t.click(view::Role::Button, label=add_folder)
+      // (its trash asks in the row, the far row's own: nothing deleted until that row's Delete)
       t.click(view::Role::Button, label=delete_folder)
+      t.run_for(100.0)
+      debug_assert(calls.length() == 1 && store.confirm_delete_folder_id.get() == "folder-195", "the far row's trash asks about its own folder: " + calls.join(" | "))
+      settings_list_audit(t, "a folder asked about at the end")
+      t.click(view::Role::Button, label="Confirm Delete Folder Project 195")
+      t.run_for(100.0)
       debug_assert(calls == [
         "moveTabToFolder:{\"id\":10,\"folderId\":\"folder-195\",\"spaceId\":\"studio\"}",
         "deleteFolder:{\"id\":\"folder-195\"}",

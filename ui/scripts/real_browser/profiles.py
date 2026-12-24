@@ -300,20 +300,51 @@ def case_folders(browser):
 
 
 def case_delete_folder(browser, retained):
+    # Settings' Folders. A folder's trash deletes nothing: its row asks again in place, as a Space's row does. The
+    # row's Cancel keeps the folder, and only the row's Delete removes it, the other folder left as it was. Every
+    # reading of the folders on disk is a whole one: FolderToKeep is in it by its ID, so a file that could not be
+    # read (Windows holds it while Chromium writes) never stands for a folder kept or removed.
     if saved_folder_ids(browser) != retained:
         raise RuntimeError("Folder IDs did not survive a browser restart")
     browser.fill("Filter Settings", "Folders")
-    delete = browser.control("Delete Folder FolderToExercise")
-    if sys.platform == "win32":
-        delete.iface_invoke.Invoke()
-    else:
-        browser.desktop.click(delete)
-    def removed():
+    trash, confirm, cancel = ("Delete Folder FolderToExercise", "Confirm Delete Folder FolderToExercise",
+                              "Cancel Delete Folder")
+    find = browser.desktop.find
+
+    def press(label):
+        item = browser.control(label)
+        if sys.platform == "win32":
+            item.iface_invoke.Invoke()
+        else:
+            browser.desktop.click(item)
+
+    def saved():
         current = folders(browser)
-        return (current.get("FolderToKeep", {}).get("id") == retained["FolderToKeep"]
-                and "FolderToExercise" not in current
-                and len(browser.desktop.find("Delete Folder FolderToKeep")) == 1
-                and not browser.desktop.find("Delete Folder FolderToExercise"))
+        return current if current.get("FolderToKeep", {}).get("id") == retained["FolderToKeep"] else None
+
+    def exercised(current):
+        return current.get("FolderToExercise", {}).get("id") == retained["FolderToExercise"]
+
+    def kept():
+        current = saved()
+        return (current is not None and exercised(current)
+                and len(find(trash)) == 1 and not find(confirm) and not find(cancel))
+
+    def removed():
+        current = saved()
+        return (current is not None and "FolderToExercise" not in current
+                and len(find("Delete Folder FolderToKeep")) == 1
+                and not find(trash) and not find(confirm) and not find(cancel))
+
+    press(trash)
+    browser.control(confirm)
+    if not exercised(until("folders on disk under the row's ask", saved, browser.proc)):
+        raise AssertionError("Settings' Delete Folder deleted without asking in its row")
+    press(cancel)
+    until("folder kept by its row's Cancel", kept, browser.proc)
+    browser.check("keep folder in Settings")
+    press(trash)
+    press(confirm)
     until("only selected folder removed from disk and Settings", removed, browser.proc)
     browser.check("folder deleted")
 
@@ -922,11 +953,12 @@ def case_menu_folder(browser):
 
 
 def case_delete_folder_menu(browser, folder_id, kept_id):
-    # A folder's own menu, in the sidebar. New Subfolder there gives it something to lose, and from then on its
-    # Remove asks again in the window's dialog, drawn by the overlay the host opens for it (as the Command Bar's on a
-    # host that does not know the ask): Cancel keeps the folder, and only the dialog's Delete removes it, its
-    # subfolder with it. Every reading of the folders on disk is a whole one: FolderToKeep is in it by `kept_id`, so a
-    # file that could not be read, or one emptied of all its folders, never stands for a folder kept or removed.
+    # A folder's own menu, in the sidebar. Its Delete Folder asks again in the window's dialog, drawn by the overlay
+    # the host opens for it (as the Command Bar's on a host that does not know the ask), whatever the folder holds:
+    # asked once while it holds nothing, and again once New Subfolder there has given it something to lose. Cancel
+    # keeps the folder, and only the dialog's Delete removes it, its subfolder with it. Every reading of the folders
+    # on disk is a whole one: FolderToKeep is in it by `kept_id`, so a file that could not be read, or one emptied of
+    # all its folders, never stands for a folder kept or removed.
     confirm, cancel = "Confirm Delete Folder " + MENU_FOLDER, "Cancel Delete Folder"
     find = browser.desktop.find
     last = {}
@@ -959,10 +991,21 @@ def case_delete_folder_menu(browser, folder_id, kept_id):
         choose(browser, until, action + " " + MENU_FOLDER)
 
     def pair(rows, subfolder_id):
-        # Whether the folder and its subfolder are both there as they were made.
+        # Whether the folder is there as it was made, and its subfolder with it (None: before it has one).
+        if rows.get(MENU_FOLDER, {}).get("id") != folder_id:
+            return False
+        if subfolder_id is None:
+            return MENU_SUBFOLDER not in rows
         child = rows.get(MENU_SUBFOLDER, {})
-        return (rows.get(MENU_FOLDER, {}).get("id") == folder_id and child.get("id") == subfolder_id
-                and child.get("parentId") == folder_id)
+        return child.get("id") == subfolder_id and child.get("parentId") == folder_id
+
+    def ask_and_cancel(subfolder_id, holding):
+        menu("Delete Folder")
+        browser.control(confirm)
+        if not pair(until("folders on disk under the dialog", saved, browser.proc), subfolder_id):
+            raise AssertionError("The menu's Delete Folder deleted without its dialog, the folder holding " + holding)
+        browser.desktop.click(browser.control(cancel))
+        until("folder holding " + holding + " kept by its dialog's Cancel", answered(True, subfolder_id), browser.proc)
 
     def answered(kept, subfolder_id):
         def settled():
@@ -977,6 +1020,8 @@ def case_delete_folder_menu(browser, folder_id, kept_id):
         return settled
 
     try:
+        ask_and_cancel(None, "nothing")
+        browser.check("keep an empty folder from its menu")
         menu("New Subfolder in")
         browser.fill("New Folder Name", MENU_SUBFOLDER)
         browser.submit("New Folder Name")
@@ -985,14 +1030,9 @@ def case_delete_folder_menu(browser, folder_id, kept_id):
             child = (saved() or {}).get(MENU_SUBFOLDER, {})
             return child.get("parentId") == folder_id and not find("New Folder Name") and child.get("id")
         subfolder_id = until("subfolder saved in " + MENU_FOLDER + " and its creator closed", subfolder, browser.proc)
-        menu("Remove")
-        browser.control(confirm)
-        if not pair(until("folders on disk under the dialog", saved, browser.proc), subfolder_id):
-            raise AssertionError("The menu's Remove deleted without its dialog")
-        browser.desktop.click(browser.control(cancel))
-        until("folder kept by its dialog's Cancel", answered(True, subfolder_id), browser.proc)
+        ask_and_cancel(subfolder_id, "a subfolder")
         browser.check("keep folder from its menu")
-        menu("Remove")
+        menu("Delete Folder")
         browser.desktop.click(browser.control(confirm))
         until("folder and subfolder removed by its dialog", answered(False, subfolder_id), browser.proc)
     finally:

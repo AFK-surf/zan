@@ -2216,6 +2216,8 @@ pub struct SidebarStore {
   pub arc_card : signals::Signal[Int]
   pub confirm_delete_profile_id : signals::Signal[String]
   pub confirm_delete_space_id : signals::Signal[String]
+  ///| The folder whose row in Settings asks whether it is to be deleted ("": none), as a Space's row does.
+  pub confirm_delete_folder_id : signals::Signal[String]
   pub rename_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
   pub sidebar_rail_active : signals::Signal[Bool]
@@ -2624,6 +2626,7 @@ pub fn SidebarStore::new(
     arc_card: signals::signal(-1),
     confirm_delete_profile_id: signals::signal(""),
     confirm_delete_space_id: signals::signal(""),
+    confirm_delete_folder_id: signals::signal(""),
     rename_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
     sidebar_rail_active: signals::signal(false),
@@ -3142,10 +3145,6 @@ pub fn SidebarStore::handle_invoke_reply(
   if method == "batchTabs" && !ok && payload_json == "\"batch_stale\"" {
     return
   }
-  // (a folder's Unpack refused for what the folder holds by now: its host asks about it in the window's dialog)
-  if method == "deleteFolder" && !ok && payload_json == "\"folder_not_empty\"" {
-    return
-  }
   if method == "showProfileInWindow" {
     if origin_overlay_seq != self.last_overlay_seq.v {
       // (an overlay came up since it was asked: what was to follow it there is let go with it)
@@ -3541,6 +3540,7 @@ pub fn SidebarStore::apply_overlay_only(
       self.status_notice.set("")
       self.confirm_delete_profile_id.set("")
       self.confirm_delete_space_id.set("")
+      self.confirm_delete_folder_id.set("")
       self.rename_profile_id.set("")
       zan_space_edit_drop(self, "settings")
       reset_field_clean(self.rename_profile_field, "")
@@ -3570,6 +3570,7 @@ pub fn SidebarStore::apply_overlay_only(
       }
       self.confirm_delete_profile_id.set("")
       self.confirm_delete_space_id.set("")
+      self.confirm_delete_folder_id.set("")
       self.rename_profile_id.set("")
       zan_space_edit_drop(self, "settings")
       set_field_if_changed(self.rename_profile_field, "")
@@ -4196,6 +4197,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
+    self.confirm_delete_folder_id.set("")
     self.rename_profile_id.set("")
     reset_field_clean(self.rename_profile_field, "")
   } else if had_snapshot &&
@@ -4215,6 +4217,11 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let confirm_target = self.confirm_delete_profile_id.untracked()
   if confirm_target != "" && (snap.is_off_the_record || cur_profiles.length() <= 1 || !has_str_id(cur_profiles, confirm_target)) {
     self.confirm_delete_profile_id.set("")
+  }
+  // (a folder asked about goes with its row: deleted elsewhere, or the window gone to another Space's folders)
+  let confirm_folder = self.confirm_delete_folder_id.untracked()
+  if confirm_folder != "" && !has_str_id(cur_folders, confirm_folder) {
+    self.confirm_delete_folder_id.set("")
   }
   let confirm_space = self.confirm_delete_space_id.untracked()
   if confirm_space != "" && (cur_spaces.length() <= 1 || !has_str_id(cur_spaces, confirm_space)) {
@@ -4496,6 +4503,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
+    self.confirm_delete_folder_id.set("")
     self.rename_profile_id.set("")
     zan_space_edit_drop(self, "settings")
     reset_field_clean(self.rename_profile_field, "")
@@ -4520,6 +4528,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
+    self.confirm_delete_folder_id.set("")
     self.rename_profile_id.set("")
     zan_space_edit_drop(self, "settings")
     arc_import_invalidate(self)
@@ -4539,6 +4548,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     }
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
+    self.confirm_delete_folder_id.set("")
     self.rename_profile_id.set("")
     zan_space_edit_drop(self, "settings")
     set_field_if_changed(self.rename_profile_field, "")

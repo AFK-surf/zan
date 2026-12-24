@@ -738,48 +738,24 @@ test "Library Spaces columns: right-click context menus on tabs, folders, and sa
     t.key(ui::key_escape)
     t.run_for(150.0)
     debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "first Escape closes context menu without closing Library")
-    // The same menu removes the folder it opened on, in a Space the window is not showing too. Design, holding only an
-    // open tab, goes at once, by its own id; Projects, holding a saved link and a subfolder, is asked about again in
-    // the window's dialog (delete_dialog.pion), and the menu deletes nothing itself. The Library stays open through both.
-    t.right_click(fx + fw * 0.5, fy + fh * 0.5)
-    t.run_for(200.0)
-    calls.clear()
-    t.click(view::Role::Button, label="Unpack Design")
-    t.run_for(150.0)
-    debug_assert(calls == ["deleteFolder:{\"id\":\"f-design\",\"onlyIfEmpty\":true}"] && store.library_open.get() && store.context_menu_kind.get() == "", "Unpack in Work's column deletes Design: " + calls.join(","))
+    // The same menu deletes the folder it opened on, in a Space the window is not showing too, and asks about it again
+    // in the window's dialog (delete_dialog.pion) whatever it holds: Design, holding only an open tab, as Projects,
+    // holding a saved link and a subfolder. The menu deletes nothing itself, and the Library stays open through both.
+    let asks_about = fn(name : String, fid : String, x : Double, y : Double) -> Unit {
+      t.right_click(x, y)
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Unpack " + name) is None && t.query(view::Role::Button, label="Remove " + name) is None, "one row deletes " + name + ", by one name")
+      calls.clear()
+      t.click(view::Role::Button, label="Delete Folder " + name)
+      t.run_for(150.0)
+      debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all")] && zan_delete_asked(store) == Some(ZanDeleteAsk::Folder(fid)), "Delete Folder asks the window's dialog about " + name + ", nothing deleted: " + calls.join(","))
+      debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "the menu closed, the Library still open")
+      // (no overlay opens for it here: called off)
+      zan_delete_ask_drop(store)
+    }
+    asks_about("Design", "f-design", fx + fw * 0.5, fy + fh * 0.5)
     let (px, py, pw, ph) = t.get(view::Role::Button, label="Projects", within=home).rect
-    t.right_click(px + pw * 0.5, py + ph * 0.5)
-    t.run_for(200.0)
-    calls.clear()
-    t.click(view::Role::Button, label="Remove Projects")
-    t.run_for(150.0)
-    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all")] && zan_delete_asked(store) == Some(ZanDeleteAsk::Folder("f-proj")), "Remove asks the window's dialog about Projects: " + calls.join(","))
-    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "the menu closed, the Library still open")
-    // (no overlay opens for it here: called off)
-    zan_delete_ask_drop(store)
-    // A folder of a Space the window is not showing that holds a subfolder and nothing else saved: asked about too,
-    // not unpacked (its subfolder is found among that Space's folders, not the current Space's). Work's Design gets
-    // a subfolder, Mocks, for it.
-    let rich = lib_spaces_rich_snapshot()
-    let with_sub : Array[FolderItem] = []
-    for fl in rich.folders { with_sub.push(fl) }
-    with_sub.push(FolderItem::{ id: "f-mocks", name: "Mocks", space_id: "sp-b", parent_id: "f-design", collapsed: false, items: [] })
-    store.apply_snapshot(SidebarSnapshot::{ ..rich, folders: with_sub })
-    t.run_for(200.0)
-    let work = t.get(view::Role::Group, label="Space Work Column")
-    let (gx, gy, gw, gh) = t.get(view::Role::Button, label="Design", within=work).rect
-    t.right_click(gx + gw * 0.5, gy + gh * 0.5)
-    t.run_for(200.0)
-    debug_assert(t.query(view::Role::Button, label="Remove Design") is Some(_) && t.query(view::Role::Button, label="Unpack Design") is None, "a folder holding only a subfolder, in another Space's column: Remove, not Unpack")
-    calls.clear()
-    t.click(view::Role::Button, label="Remove Design")
-    t.run_for(150.0)
-    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all")] && zan_delete_asked(store) == Some(ZanDeleteAsk::Folder("f-design")), "Remove asks the window's dialog about Design, nothing deleted: " + calls.join(","))
-    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "the menu closed, the Library still open")
-    zan_delete_ask_drop(store)
-    store.apply_snapshot(rich)
-    t.run_for(200.0)
-    let home = t.get(view::Role::Group, label="Space Home Column")
+    asks_about("Projects", "f-proj", px + pw * 0.5, py + ph * 0.5)
     // 3. Right-click a saved folder link in Home: opens fitem context menu.
     let (sx, sy, sw, sh) = t.get(view::Role::Button, label="Saved Ref", within=home).rect
     t.right_click(sx + sw * 0.5, sy + sh * 0.5)

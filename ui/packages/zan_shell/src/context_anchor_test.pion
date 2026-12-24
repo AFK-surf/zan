@@ -33,13 +33,13 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
       debug_assert(t.get(view::Role::Button, label=target).focused && tree.focused_now().1, "keyboard Escape restores visible focus to " + target)
 
     }
-    // A folder that holds saved links: one press closes the menu and asks the window's dialog (delete_dialog.pion);
-    // the menu deletes nothing itself and never turns into a confirmation.
+    // Delete Folder, on a folder that holds saved links: one press closes the menu and asks the window's dialog
+    // (delete_dialog.pion); the menu deletes nothing itself and never turns into a confirmation.
     let (x,y,_,h) = t.get(view::Role::Button, label="Reading").rect
     t.right_click(x + 42.0, y + h / 2.0)
     t.run_for(200.0)
     calls.clear()
-    t.click(view::Role::Button, label="Remove Reading")
+    t.click(view::Role::Button, label="Delete Folder Reading")
     t.run_for(200.0)
     debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all")], "the dialog asked for, nothing deleted: " + calls.join(","))
     debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None && zan_delete_asked(st) == Some(ZanDeleteAsk::Folder("f")), "the menu closed, the ask waiting on the folder")
@@ -52,7 +52,7 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
       let available = t.query(view::Role::Button, label="Add Tab to Reading") is Some(_)
       debug_assert(available == (url == "https://example.org"), "Add Active Tab tracks the active URL: " + url)
     }
-    // The row that removes the folder is a group of its own under a divider and in the danger ink, as the Space
+    // The row that deletes the folder is a group of its own under a divider and in the danger ink, as the Space
     // menu's Delete Space, in both appearances.
     let gap_above = fn(row : String, above : String) -> Double {
       let (_, ry, _, _) = t.get(view::Role::Button, label=row).rect
@@ -90,38 +90,43 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
     }
     let own_group = 2.0 * CTX_ROW_GAP + 2.0 * CTX_DIVIDER_SPACE + 1.0
     let rows_gap = gap_above("Add Tab to Reading", "New Subfolder in Reading")
-    let remove_gap = gap_above("Remove Reading", "Add Tab to Reading")
+    let delete_gap = gap_above("Delete Folder Reading", "Add Tab to Reading")
     debug_assert((rows_gap - CTX_ROW_GAP).abs() < 0.01, "the rows above it a row gap apart: \{rows_gap}")
-    debug_assert((remove_gap - own_group).abs() < 0.01, "Remove Folder under a divider of its own: \{remove_gap} of \{own_group}")
+    debug_assert((delete_gap - own_group).abs() < 0.01, "Delete Folder under a divider of its own: \{delete_gap} of \{own_group}")
     for dark in [false, true] {
       lg::set_dark(Some(dark))
       t.draw()
-      let (reds, others) = words_in("Remove Folder", dark)
-      debug_assert(reds >= 1 && others == 0, "Remove Folder in the danger ink (dark \{dark}): \{reds}, \{others}")
+      let (reds, others) = words_in("Delete Folder", dark)
+      debug_assert(reds >= 1 && others == 0, "Delete Folder in the danger ink (dark \{dark}): \{reds}, \{others}")
       let (reds, others) = words_in("New Subfolder", dark)
       debug_assert(reds == 0 && others >= 1, "New Subfolder keeps the menu's ink (dark \{dark}): \{reds}, \{others}")
-      debug_assert(rules_above("Remove Reading", "Add Tab to Reading", dark) == 1 && rules_above("Add Tab to Reading", "New Subfolder in Reading", dark) == 0, "one divider, above Remove Folder alone (dark \{dark})")
+      debug_assert(rules_above("Delete Folder Reading", "Add Tab to Reading", dark) == 1 && rules_above("Add Tab to Reading", "New Subfolder in Reading", dark) == 0, "one divider, above Delete Folder alone (dark \{dark})")
       debug_assert(t.contrast_faults().length() == 0, "folder menu contrast (dark \{dark}): " + t.contrast_faults().join("; "))
     }
     lg::set_dark(Some(false))
-    // An empty folder's Unpack: the same group of its own, in the same danger ink.
+    // A folder with nothing saved in it, its open tab alone: the same row by the same name, and asked about the same
+    // way. Nothing goes unasked, whatever the folder holds, and no deletion is left to the host to refuse.
     st.apply_snapshot(snapshot("https://example.org", ""))
     t.run_for(200.0)
-    let unpack_gap = gap_above("Unpack Reading", "Add Tab to Reading")
-    debug_assert((unpack_gap - own_group).abs() < 0.01, "Unpack Folder under the same divider: \{unpack_gap} of \{own_group}")
+    debug_assert(t.query(view::Role::Button, label="Unpack Reading") is None && t.query(view::Role::Button, label="Remove Reading") is None, "one name for the row, whatever the folder holds")
+    let bare_gap = gap_above("Delete Folder Reading", "Add Tab to Reading")
+    debug_assert((bare_gap - own_group).abs() < 0.01, "Delete Folder under the same divider with nothing saved: \{bare_gap} of \{own_group}")
     for dark in [false, true] {
       lg::set_dark(Some(dark))
       t.draw()
-      let (reds, others) = words_in("Unpack Folder", dark)
-      debug_assert(reds >= 1 && others == 0, "Unpack Folder in the danger ink (dark \{dark}): \{reds}, \{others}")
-      debug_assert(rules_above("Unpack Reading", "Add Tab to Reading", dark) == 1, "one divider above Unpack Folder (dark \{dark})")
-      debug_assert(t.contrast_faults().length() == 0, "empty folder menu contrast (dark \{dark}): " + t.contrast_faults().join("; "))
+      let (reds, others) = words_in("Delete Folder", dark)
+      debug_assert(reds >= 1 && others == 0, "Delete Folder in the danger ink with nothing saved (dark \{dark}): \{reds}, \{others}")
+      debug_assert(rules_above("Delete Folder Reading", "Add Tab to Reading", dark) == 1, "one divider above Delete Folder with nothing saved (dark \{dark})")
+      debug_assert(t.contrast_faults().length() == 0, "menu contrast with nothing saved (dark \{dark}): " + t.contrast_faults().join("; "))
     }
     lg::set_dark(Some(false))
+    zan_delete_ask_drop(st)
+    debug_assert(zan_delete_asked(st) is None, "nothing asked before the press")
     calls.clear()
-    t.click(view::Role::Button, label="Unpack Reading")
+    t.click(view::Role::Button, label="Delete Folder Reading")
     t.run_for(200.0)
-    debug_assert(calls.join(",") == "deleteFolder:{\"id\":\"f\",\"onlyIfEmpty\":true}", "unpacking live tabs removes the folder without closing its members, and only while nothing is saved in it")
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all")], "a folder of open tabs alone is asked about too, nothing deleted: " + calls.join(","))
+    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None && zan_delete_asked(st) == Some(ZanDeleteAsk::Folder("f")), "the menu closed, the ask waiting on the folder")
     t.dispose()
   })
 }

@@ -35,8 +35,9 @@ After restart it verifies the saved IDs, deletes one Space in Settings, opens th
 other's menu from its icon in the sidebar's foot while the window shows another Space (its
 Delete Space asked in the window's confirmation dialog and cancelled, the window staying where
 it was), then deletes it from its sidebar menu through the same dialog, deletes one folder
-in Settings and another, given a subfolder, from its sidebar menu through the same dialog
-(cancelled once, then confirmed), opens the pinned popup and unpins it, then reopens and
+in Settings (its row asking in place: cancelled once, then confirmed) and another from its
+sidebar menu through the same dialog (cancelled while it holds nothing and again once it is
+given a subfolder, then confirmed), opens the pinned popup and unpins it, then reopens and
 removes the Favorite.
 A final disk read verifies removal after shutdown.
 

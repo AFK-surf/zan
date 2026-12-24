@@ -661,24 +661,6 @@ fn build_tab_folder_menu_body(
   body.show(fn() { kind_by() == "folder" }, at_once=true, fn(fm : view::View) -> Unit {
     let arrows = sidebar_button_menu(fm)
     let name = fn() { store.folder_signal(target_id_by()).get().name }
-    let folder_needs_confirm = fn(fid : String) -> Bool {
-      if fid == "" {
-        return false
-      }
-      let fl = store.folder_signal(fid).get()
-      if fl.items.length() > 0 {
-        return true
-      }
-      for other_id in store.space_folder_ids(fl.space_id) {
-        if other_id != fid && store.folder_signal(other_id).get().parent_id == fid {
-          return true
-        }
-      }
-      false
-    }
-    let removal_verb = fn() -> String {
-      if folder_needs_confirm(target_id_by()) { "Remove" } else { "Unpack" }
-    }
     let _ = fm.gap(view::Live::Is(CTX_ROW_GAP))
     let can_add_active = fn() -> Bool {
       let tid = store.active_tab_id.get()
@@ -712,23 +694,14 @@ fn build_tab_folder_menu_body(
         close()
       }, a11y_by=Some(fn() { "Add Tab to " + name() }))
     })
-    // (a group of its own in the danger ink, as the Space menu's Delete Space. A folder that holds saved links or
-    // subfolders is asked about again in the window's dialog, delete_dialog.pion: the menu closes and deletes nothing
-    // itself; an empty one goes at once, `onlyIfEmpty`: with something saved put in it since that this window has not
-    // read, another window's, the host deletes nothing and asks in that dialog itself)
+    // (a group of its own in the danger ink, as the Space menu's Delete Space, and asked about again as that is, in
+    // the window's dialog, delete_dialog.pion, whatever the folder holds: the menu closes and deletes nothing itself)
     sidebar_ctx_divider(fm)
-    sidebar_ctx_row(fm, fn() { removal_verb() + " Folder" }, fn() { shell_ui::ICON_CLOSE }, fn() {
+    sidebar_ctx_row(fm, fn() { "Delete Folder" }, fn() { "trash" }, fn() {
       let fid = signals::untracked(target_id_by)
-      if fid != "" && signals::untracked(fn() { folder_needs_confirm(fid) }) {
-        close()
-        zan_ask_delete_folder(store, fid)
-        return
-      }
-      if fid != "" {
-        (store.invoke)("deleteFolder", json_obj_str_bool(fid, "onlyIfEmpty", true))
-      }
       close()
-    }, a11y_by=Some(fn() { removal_verb() + " " + name() }), danger=true)
+      zan_ask_delete_folder(store, fid)
+    }, a11y_by=Some(fn() { "Delete Folder " + name() }), danger=true)
     sidebar_enter_menu(fm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
   })
 
