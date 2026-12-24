@@ -328,6 +328,25 @@ test "settings surface on macOS: opening animation stays inside card bounds, odd
       "cross-intent: Settings must remain Solid after late MRU true reply",
     )
     col_t.dispose()
+
+    // 10. The import window asked for over open Settings comes as a new opening (seq 2, same intent): the host turns
+    //     down a release for seq 1, so the last thing asked must let go of the glass for seq 2.
+    let imp_calls : Array[String] = []
+    let (imp_store, imp_t) = sgs_open_tester(21153, imp_calls, w=1280.0, h=900.0, dark=false, platform=0)
+    imp_store.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, true, 1)))
+    imp_t.run_for(300.0)
+    imp_t.draw()
+    let _ = sgs_glass_calls(imp_calls)
+    imp_store.apply_snapshot(parse_snapshot_json(sgs_snapshot(false, true, 2, ov_scope="import")))
+    imp_t.run_for(300.0)
+    imp_t.draw()
+    let over = sgs_glass_calls(imp_calls)
+    debug_assert(imp_store.arc_import.untracked().step != 0, "import over Settings: the import window is up")
+    debug_assert(
+      over.length() >= 1 && over[over.length() - 1] == "{\"seq\":2,\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"r\":20,\"dark\":false,\"a\":100}",
+      "import over Settings: the glass goes with Settings: " + over.join(", "),
+    )
+    imp_t.dispose()
   })
 }
 
