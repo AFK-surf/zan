@@ -380,30 +380,30 @@ bool SetWindowPointerGatePlatform(views::Widget* widget,
   return true;
 }
 
-void SetWindowGlassRegionPlatform(views::Widget* widget,
-                                  int x,
-                                  int y,
-                                  int width,
-                                  int height,
-                                  int radius,
-                                  bool dark,
-                                  double alpha) {
-  static NSString* const kGlassId = @"zan-glass-region";
-  NSWindow* window =
-      widget ? widget->GetNativeWindow().GetNativeNSWindow() : nil;
-  NSView* content = window.contentView;
-  if (!content)
-    return;
+namespace {
+
+// Lays, moves or (`width` 0) lets go of the one sheet of glass named `sheet_id`
+// in `content`, under everything the window draws and over `below`, if any.
+NSView* SyncGlassSheet(NSView* content,
+                       NSString* sheet_id,
+                       NSView* below,
+                       int x,
+                       int y,
+                       int width,
+                       int height,
+                       int radius,
+                       bool dark,
+                       double alpha) {
   NSView* glass = nil;
   for (NSView* v in content.subviews) {
-    if ([v.identifier isEqualToString:kGlassId]) {
+    if ([v.identifier isEqualToString:sheet_id]) {
       glass = v;
       break;
     }
   }
   if (width <= 0 || height <= 0) {
     [glass removeFromSuperview];
-    return;
+    return nil;
   }
   // The system's glass where it has it (macOS 26; reached by name, the
   // build's SDK may be older), its frosted material before that. Either way
@@ -422,9 +422,11 @@ void SetWindowGlassRegionPlatform(views::Widget* widget,
       frost.state = NSVisualEffectStateActive;
       glass = frost;
     }
-    glass.identifier = kGlassId;
+    glass.identifier = sheet_id;
     glass.autoresizingMask = NSViewNotSizable;
-    [content addSubview:glass positioned:NSWindowBelow relativeTo:nil];
+    [content addSubview:glass
+             positioned:below ? NSWindowAbove : NSWindowBelow
+             relativeTo:below];
   }
   // (as the scene over it is drawn, whatever the system is)
   NSAppearanceName look = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
@@ -457,6 +459,33 @@ void SetWindowGlassRegionPlatform(views::Widget* widget,
   glass.frame = NSMakeRect(x, content.bounds.size.height - y - height, width,
                            height);
   [CATransaction commit];
+  return glass;
+}
+
+}  // namespace
+
+void SetWindowGlassRegionPlatform(views::Widget* widget,
+                                  int x,
+                                  int y,
+                                  int width,
+                                  int height,
+                                  int radius,
+                                  bool dark,
+                                  double alpha,
+                                  int layers) {
+  NSWindow* window =
+      widget ? widget->GetNativeWindow().GetNativeNSWindow() : nil;
+  NSView* content = window.contentView;
+  if (!content)
+    return;
+  NSView* first = SyncGlassSheet(content, @"zan-glass-region", nil, x, y, width,
+                                 height, radius, dark, alpha);
+  // A second sheet melts what the first leaves readable. (Only of the system's
+  // glass: the frosted material before macOS 26 blurs enough alone.)
+  const bool twice =
+      first && layers > 1 && NSClassFromString(@"NSGlassEffectView");
+  SyncGlassSheet(content, @"zan-glass-region-2", first, x, y,
+                 twice ? width : 0, twice ? height : 0, radius, dark, alpha);
 }
 
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* /*host*/,

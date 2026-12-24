@@ -498,7 +498,8 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
       SetWindowGlassRegionPlatform(widget_.get(), p->FindInt("x").value_or(0),
           p->FindInt("y").value_or(0), show ? w : 0, show ? h : 0,
           p->FindInt("r").value_or(0), p->FindBool("dark").value_or(false),
-          p->FindInt("a").value_or(100) / 100.0);
+          p->FindInt("a").value_or(100) / 100.0,
+          p->FindInt("layers").value_or(1));
     }
     if (req_id != 0 && invar_surface_id_ > 0 && SurfaceLoader()->is_loaded())
       SurfaceLoader()->invoke_reply()(invar_surface_id_, req_id, true,

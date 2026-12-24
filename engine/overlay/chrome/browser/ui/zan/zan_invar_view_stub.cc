@@ -48,7 +48,8 @@ void SetWindowGlassRegionPlatform(views::Widget* /*widget*/,
                                   int /*height*/,
                                   int /*radius*/,
                                   bool /*dark*/,
-                                  double /*alpha*/) {}
+                                  double /*alpha*/,
+                                  int /*layers*/) {}
 
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* /*host*/,
                                        void* /*native_view*/,

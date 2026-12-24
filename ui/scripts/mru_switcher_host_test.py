@@ -111,7 +111,7 @@ struct JSONReader {
       if (p == std::string::npos) return;
       d.Set(key, std::atoi(json.c_str() + p + pat.size()));
     };
-    for (const char* k : {"seq", "x", "y", "w", "h", "r", "a"}) parse_int(k);
+    for (const char* k : {"seq", "x", "y", "w", "h", "r", "a", "layers"}) parse_int(k);
     if (json.find("\"dark\":true") != std::string::npos) d.Set("dark", true);
     else if (json.find("\"dark\":false") != std::string::npos) d.Set("dark", false);
     return d;
@@ -138,6 +138,7 @@ struct GlassCall {
   int x = 0, y = 0, w = 0, h = 0, r = 0;
   bool dark = false;
   double alpha = 0.0;
+  int layers = 0;
 };
 
 struct GlassOverlayHarness {
@@ -165,8 +166,8 @@ struct GlassOverlayHarness {
   Loader* SurfaceLoader() { return &loader_; }
 
   void SetWindowGlassRegionPlatform(views::Widget* w, int x, int y, int width, int height,
-                                    int r, bool dark, double a) {
-    glass_calls.push_back({w, x, y, width, height, r, dark, a});
+                                    int r, bool dark, double a, int layers = 1) {
+    glass_calls.push_back({w, x, y, width, height, r, dark, a, layers});
   }
 
   void HandleGlassInvoke(uint64_t req_id, const std::string& method,
@@ -371,7 +372,8 @@ int main() {
     g.glass_calls.clear();
     g.HandleGlassInvoke(103, "overlayGlassRegion",
                         R"({"seq":2,"x":0,"y":0,"w":600,"h":300,"r":16,"dark":false,"a":100})");
-    assert(g.last_reply == "true" && g.glass_calls.size() == 1 && g.glass_calls.back().w == 600);
+    assert(g.last_reply == "true" && g.glass_calls.size() == 1 && g.glass_calls.back().w == 600 &&
+           g.glass_calls.back().layers == 1);
 
     // Late seq=1 clear (w=0) or set (w=999) both rejected; only seq=2 updates.
     g.HandleGlassInvoke(104, "overlayGlassRegion",
@@ -381,8 +383,9 @@ int main() {
                         R"({"seq":1,"x":0,"y":0,"w":999,"h":100,"r":0,"dark":false,"a":100})");
     assert(g.last_reply == "false" && g.glass_calls.size() == 1);
     g.HandleGlassInvoke(106, "overlayGlassRegion",
-                        R"({"seq":2,"x":5,"y":5,"w":640,"h":320,"r":16,"dark":false,"a":90})");
-    assert(g.last_reply == "true" && g.glass_calls.size() == 2 && g.glass_calls.back().w == 640);
+                        R"({"seq":2,"x":5,"y":5,"w":640,"h":320,"r":16,"dark":false,"a":90,"layers":2})");
+    assert(g.last_reply == "true" && g.glass_calls.size() == 2 && g.glass_calls.back().w == 640 &&
+           g.glass_calls.back().layers == 2);
   }
 
   // 3. R6 Behavior Test B: Normal mruSwitcher -> Welcome stage clears glass & rejects overlayGlassRegion.
