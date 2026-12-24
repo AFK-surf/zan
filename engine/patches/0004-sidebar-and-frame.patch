@@ -4918,6 +4918,25 @@ index 8b3b8210cdcedadb123b74766170825e48ad8707..9ff68e7aef1b74481de57e8be22115aa
        gfx::Size(size_bounds.width().value_or(total_width), total_height);
    return layouts;
  }
+diff --git a/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.cc b/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.cc
+index b62b65e8e7b9ff93a4a43c12b9eee2e1a56c6d38..07171a95c43bcd5eb6ff2ae7d2923df1c05a9e3e 100644
+--- a/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.cc
++++ b/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.cc
+@@ -304,9 +304,13 @@ void TabHoverCardController::UpdateHoverCard(
+     update_type = HoverCardUpdateType::kAnimating;
+   }
+ 
+   // Never display a hover card for an invalid tab.
+-  if (anchor_target && !anchor_target->IsValidHoverCardTarget()) {
++  // ZAN_HOVER_CARD_DRAWN_ANCHOR: nor for one that is not drawn. The Zan sidebar
++  // replaces the native tabs, which stay in the view tree hidden and can still
++  // take focus (closing a tab does it); their card would open over the toolbar.
++  if (anchor_target && (!anchor_target->IsValidHoverCardTarget() ||
++                        !anchor_target->GetView()->IsDrawn())) {
+     anchor_target = nullptr;
+   }
+ 
+   // Update this ASAP so that if we try to fade-in and we have the wrong target
 diff --git a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
 index 8615eb60acaf1a7a9a23a08b505577c8eefb700b..2b4451037711d1caebf9d738eca67d1be33c26f5 100644
 --- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
