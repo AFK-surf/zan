@@ -1040,6 +1040,7 @@ int main(int argc, char** argv) {
   bool saw_sidebar_nav = false;
   bool saw_address_bar = false;
   bool saw_create_new = false;
+  bool saw_zan_menu = false;
   int32_t invocable_widget = 0;
   std::vector<int32_t> ax_stack = ax_cap.tree.ShownChildren(0);
   while (!ax_stack.empty()) {
@@ -1052,6 +1053,7 @@ int main(int argc, char** argv) {
       }
       if (n->label == "Address Bar") saw_address_bar = true;
       if (n->label == "Create New" && n->role == "Button") saw_create_new = true;
+      if (n->label == "Zan Menu" && n->role == "Button") saw_zan_menu = true;
       if (invocable_widget == 0 && n->widget != 0 && n->HasAction('a')) invocable_widget = n->widget;
       for (int32_t child : ax_cap.tree.ShownChildren(nid)) ax_stack.push_back(child);
     }
@@ -1059,6 +1061,7 @@ int main(int argc, char** argv) {
   CHECK(saw_sidebar_nav);
   CHECK(saw_address_bar);
   CHECK(saw_create_new);
+  CHECK(saw_zan_menu);
   CHECK(invocable_widget != 0);
   CHECK(remote->set_input_callbacks(nullptr) == 1);
   CHECK(pkt1_inspected.backdrop == 0u);

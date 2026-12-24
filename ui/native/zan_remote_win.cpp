@@ -263,6 +263,7 @@ static int zan_remote_defer_invoke(int32_t sid, const ZanHostSlot* closed, uint6
 }
 
 void* zan_remote_parent(void) { return nullptr; }
+int zan_remote_platform(void) { return 3; }
 
 void zan_remote_card(int wid, double x, double y, double w, double h, int alpha,
                      double left, double top, double right, double bottom) {
