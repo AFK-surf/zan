@@ -95,17 +95,20 @@ jobs:
           gate_deploy="$(awk -F= '$1 == "deploy" { print substr($0, index($0, "=") + 1) }' "${gate_out}")"
           gate_reason="$(awk -F= '$1 == "reason" { print substr($0, index($0, "=") + 1) }' "${gate_out}")"
 
+          if [[ "${CLOUDFLARE_SET}" != "true" && "${gate_deploy}" == "true" ]]; then
+            gate_deploy=false
+            gate_reason="CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping the Cloudflare Pages deploy."
+          fi
+
           if [[ "${gate_deploy}" != "true" ]]; then
+            # (a release that asked for this deploy is published: a run that leaves the site as it was has failed)
+            if [[ -n "${EXPECTED_VERSION}" ]]; then
+              echo "::error::release ${EXPECTED_VERSION} asked for this deploy: ${gate_reason}"
+              exit 1
+            fi
             echo "deploy=false" >> "$GITHUB_OUTPUT"
             echo "::notice::${gate_reason}"
             echo "${gate_reason}" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
-          if [[ "${CLOUDFLARE_SET}" != "true" ]]; then
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping the Cloudflare Pages deploy."
-            echo "Cloudflare secrets not configured: deploy skipped, static checks passed." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 

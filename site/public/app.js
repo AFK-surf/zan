@@ -49,7 +49,10 @@
   if (document.querySelector(".downloads") && !document.querySelector("[data-live-release]")) {
     import("./release.js").then(async function (release) {
       var live = await readConfig("/r/latest.json", release.fromLatestEnvelope);
-      applyConfig(live || await readConfig("/downloads.json", release.downloads));
+      var fallback = await readConfig("/downloads.json", release.downloads);
+      // (what the page's own HTML shows is the floor: a version it cannot read counts as none)
+      var shown = ((document.querySelector(".version") || {}).textContent || "").replace(/^Version /, "");
+      applyConfig(release.newerThan(release.VERSION_RE.test(shown) ? shown : release.RESERVED_VERSION, live, fallback));
     }).catch(function () {});
   }
 

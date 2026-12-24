@@ -145,7 +145,7 @@ test("render-downloads.mjs leaves the repository's home page as it is; given the
 
   // What is no release the page takes writes nothing: the placeholder, links of another release, no file.
   for (const [what, cfg, said] of [
-    ["the placeholder", release("0.0.0"), /render-downloads: .*0\.0\.0 is the placeholder/],
+    ["the placeholder", release("0.0.0"), /render-downloads: .*is no release the page takes \(one version other than 0\.0\.0/],
     ["links of another release", { ...release("1.2.3"), checksums: "/r/releases/1.2.2/SHA256SUMS.txt" }, /render-downloads: .*is no release the page takes/],
     ["no file", null, /render-downloads: /],
   ]) {

@@ -22,10 +22,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { fromLatestEnvelope } from "../../site/public/release.js";
+import { VERSION_RE, compareVersions as order, fromLatestEnvelope } from "../../site/public/release.js";
 import { takenRelease } from "./render-downloads.mjs";
 
-const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 const H2_HEADING_RE = /^##[ \t]+([^\r\n]*)/gm;
 const UNRELEASED_HEADING_RE = /^\[?unreleased\]?(?:[ \t]|$)/i;
 const BRACKETED_RELEASE_RE = /^\[v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]/;
@@ -35,8 +34,8 @@ export function parseVersion(raw, label = "version") {
   if (typeof raw !== "string") {
     throw new Error(`${label} must be a string, got ${typeof raw}`);
   }
-  const trimmed = raw.trim();
-  const m = SEMVER_RE.exec(trimmed);
+  // (a leading v is the tag's spelling of the same version; what follows it is the page's own rule, release.js)
+  const m = VERSION_RE.exec(raw.trim().replace(/^v/, ""));
   if (!m) {
     throw new Error(`invalid ${label}: ${JSON.stringify(raw)}`);
   }
@@ -44,44 +43,19 @@ export function parseVersion(raw, label = "version") {
   const minor = Number(m[2]);
   const patch = Number(m[3]);
   const prerelease = m[4] ? m[4].split(".") : [];
-  if (prerelease.some((id) => id.length === 0)) {
-    throw new Error(`invalid ${label} prerelease identifier: ${JSON.stringify(raw)}`);
+  // (past that a number is its rounding: two different versions would read as one)
+  if (![major, minor, patch, ...prerelease.filter((id) => /^\d+$/.test(id)).map(Number)].every(Number.isSafeInteger)) {
+    throw new Error(`invalid ${label}: ${JSON.stringify(raw)} holds a number that is not a safe integer`);
   }
   const normalized = `${major}.${minor}.${patch}${m[4] ? `-${m[4]}` : ""}`;
   return { major, minor, patch, prerelease, normalized };
 }
 
+// Semver order (the page's own: site/public/release.js) of two versions, each a string or what parseVersion gives.
 export function compareVersions(aRaw, bRaw) {
   const a = typeof aRaw === "string" ? parseVersion(aRaw, "left version") : aRaw;
   const b = typeof bRaw === "string" ? parseVersion(bRaw, "right version") : bRaw;
-  if (a.major !== b.major) return a.major > b.major ? 1 : -1;
-  if (a.minor !== b.minor) return a.minor > b.minor ? 1 : -1;
-  if (a.patch !== b.patch) return a.patch > b.patch ? 1 : -1;
-
-  const aPre = a.prerelease;
-  const bPre = b.prerelease;
-  if (aPre.length === 0 && bPre.length === 0) return 0;
-  if (aPre.length === 0) return 1;
-  if (bPre.length === 0) return -1;
-
-  const len = Math.min(aPre.length, bPre.length);
-  for (let i = 0; i < len; i++) {
-    const ai = aPre[i];
-    const bi = bPre[i];
-    if (ai === bi) continue;
-    const aNum = /^\d+$/.test(ai);
-    const bNum = /^\d+$/.test(bi);
-    if (aNum && bNum) {
-      const diff = Number(ai) - Number(bi);
-      if (diff !== 0) return diff > 0 ? 1 : -1;
-    } else if (aNum !== bNum) {
-      return aNum ? -1 : 1;
-    } else {
-      return ai > bi ? 1 : -1;
-    }
-  }
-  if (aPre.length !== bPre.length) return aPre.length > bPre.length ? 1 : -1;
-  return 0;
+  return Math.sign(order(a.normalized, b.normalized));
 }
 
 export function parseChangelogHeading(headingText) {

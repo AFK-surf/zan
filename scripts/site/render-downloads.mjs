@@ -15,24 +15,23 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { downloads } from "../../site/public/release.js";
+import { RESERVED_VERSION, downloads } from "../../site/public/release.js";
 
 export const BEGIN = "    <!-- downloads: made by scripts/site/render-downloads.mjs, not edited by hand -->\n";
 export const END = "    <!-- /downloads -->\n";
 
 export const PLACEHOLDER = {
-  version: "0.0.0",
-  macos: { url: "/r/releases/0.0.0/Zan-0.0.0-darwin-arm64.dmg", label: "Apple Silicon, DMG" },
-  windows: { url: "/r/releases/0.0.0/Zan-Setup-0.0.0-win32-x64.exe", label: "x64, Installer" },
-  checksums: "/r/releases/0.0.0/SHA256SUMS.txt",
+  version: RESERVED_VERSION,
+  macos: { url: `/r/releases/${RESERVED_VERSION}/Zan-${RESERVED_VERSION}-darwin-arm64.dmg`, label: "Apple Silicon, DMG" },
+  windows: { url: `/r/releases/${RESERVED_VERSION}/Zan-Setup-${RESERVED_VERSION}-win32-x64.exe`, label: "x64, Installer" },
+  checksums: `/r/releases/${RESERVED_VERSION}/SHA256SUMS.txt`,
 };
 
-// A release as the page takes it (site/public/release.js: one version, its two installers and its checksums), or an
-// error: the placeholder's version is reserved, so that a deploy can never put the placeholder online as a release.
+// A release as the page takes it (site/public/release.js: one version that is not the placeholder's, its two
+// installers and its checksums), or an error: a deploy can never put the placeholder online as a release.
 export function takenRelease(cfg) {
   const release = downloads(cfg ?? undefined);
-  if (!release) throw new Error("it is no release the page takes (one version, its two installers, its checksums)");
-  if (release.version === PLACEHOLDER.version) throw new Error(`${PLACEHOLDER.version} is the placeholder, not a release`);
+  if (!release) throw new Error(`it is no release the page takes (one version other than ${RESERVED_VERSION}, its two installers, its checksums)`);
   return release;
 }
 
