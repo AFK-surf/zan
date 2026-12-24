@@ -784,6 +784,8 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
           ui::in_window(surface_id, fn() -> Unit {
             store.apply_omnibox_only(seq, query, matches)
           })
+        SnapshotPacket::PaneDragDelta(told) =>
+          ui::in_window(surface_id, fn() -> Unit { store.tell_pane_drag(told) })
         SnapshotPacket::FullSnapshot(snap) =>
           ui::in_window(surface_id, fn() -> Unit {
             store.apply_snapshot(snap)

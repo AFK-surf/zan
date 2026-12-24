@@ -1,0 +1,207 @@
+// A Split View pane the host drags in over the sidebar (`paneDragOnly` pushes): held there as its tab's row, let go
+// between rows or on a folder it leaves its pair (`unsplitTab`), over its own row or out again it does nothing.
+
+fn pd_tell(st : SidebarStore, id : Int, phase : String, x : Double, y : Double) -> Unit {
+  let raw = "{\"paneDragOnly\":true,\"paneDrag\":{\"id\":\{id},\"phase\":\"\{phase}\",\"x\":\{x.to_int()},\"y\":\{y.to_int()}}}"
+  match parse_snapshot_packet(raw) {
+    SnapshotPacket::PaneDragDelta(told) => st.tell_pane_drag(told)
+    _ => debug_assert(false, "a pane drag push: " + raw)
+  }
+}
+
+fn pd_setup(calls : Array[String]) -> (SidebarStore, ui::Tester) {
+  let folders = "[{\"id\":\"fld\",\"name\":\"Research\",\"spaceId\":\"sp-work\",\"collapsed\":false}]"
+  let st = sd_store(calls, [
+    sd_tab(5, "Pinned One", pinned=true),
+    sd_tab(6, "Inside", pinned=true, folder="fld"),
+    sd_tab(1, "Left", split="p"),
+    sd_tab(2, "Right", split="p"),
+    sd_tab(3, "Gamma"),
+    sd_tab(4, "Delta"),
+  ], folders~)
+  (st, sd_tree(st))
+}
+
+///| Whether `label`'s half of its pair's row is drawn as about to go: its words half there, a dashed frame round them.
+fn pd_leaving(t : ui::Tester, label : String) -> Bool {
+  let (x, y, w, h) = t.get(view::Role::Button, label~).rect
+  let inside = fn(d : view::Drawn) -> Bool { d.x >= x - 1.0 && d.y >= y - 1.0 && d.x + d.w <= x + w + 1.0 && d.y + d.h <= y + h + 1.0 }
+  let mut faint = false
+  let mut dashed = false
+  for d in t.drawn() {
+    if !inside(d) { continue }
+    if d.words == label && (d.alpha - 0.5).abs() < 0.01 { faint = true }
+    for sh in d.shapes { if sh.stroke != 0L && sh.outlines.length() > 12 && d.w > w - 3.0 { dashed = true } }
+  }
+  debug_assert(faint == dashed, "\{label}: faint and dashed go together")
+  faint
+}
+
+test "Pane drag: let go between rows it leaves its pair for there, told before the move" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (st, t) = pd_setup(calls)
+    let (dx, dy) = sd_at(t, "Delta", 0.5, 0.1)
+    // (in over its own row, which opens no slot)
+    pd_tell(st, 2, "move", dx, dy - 60.0)
+    t.run_for(50.0)
+    pd_tell(st, 2, "move", dx, dy)
+    t.run_for(250.0)
+    debug_assert(pd_leaving(t, "Right") && !pd_leaving(t, "Left"), "its own half is shown as about to go, its partner's not")
+    debug_assert(calls.length() == 0, "nothing told while it is held: " + calls.join(","))
+    debug_assert(shell_ui::shell_tab_drag_active(), "held in the sidebar")
+    // (its pair's own row stays as it was, both halves pressable)
+    let left = t.get(view::Role::Button, label="Left").rect
+    debug_assert(left.2 > 20.0, "the pair's row stays")
+    pd_tell(st, 2, "drop", dx, dy)
+    t.run_for(450.0)
+    debug_assert(
+      calls == ["paneDragDropped:{\"leaves\":true}", "unsplitTab:{\"id\":2,\"beforeId\":4,\"pinned\":false}"],
+      "leaves for before Delta: " + calls.join(","),
+    )
+    debug_assert(!shell_ui::shell_tab_drag_active(), "no longer held")
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Pane drag: onto a folder and onto Pinned" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (st, t) = pd_setup(calls)
+    let (fx, fy) = sd_at(t, "Research", 0.5, 0.5)
+    pd_tell(st, 1, "move", fx, fy)
+    t.run_for(300.0)
+    debug_assert(pd_leaving(t, "Left"), "a folder takes it out of its pair")
+    pd_tell(st, 1, "drop", fx, fy)
+    t.run_for(450.0)
+    debug_assert(calls.length() == 2 && calls[0] == "paneDragDropped:{\"leaves\":true}", "taken: " + calls.join(","))
+    debug_assert(calls[1].contains("unsplitTab:{\"id\":1") && calls[1].contains("\"folderId\":\"fld\""), "into the folder: " + calls[1])
+    calls.clear()
+    let (px, py) = sd_at(t, "Pinned One", 0.5, 0.1)
+    pd_tell(st, 1, "move", px, py)
+    t.run_for(100.0)
+    pd_tell(st, 1, "drop", px, py)
+    t.run_for(450.0)
+    debug_assert(calls.length() == 2 && calls[1] == "unsplitTab:{\"id\":1,\"beforeId\":5,\"pinned\":true}", "pinned: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Pane drag: over its own row, out again, or never let in, it stays in its pair" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (st, t) = pd_setup(calls)
+    // (its partner's half: the pane trades sides out over the page, never here)
+    let (rx, ry) = sd_at(t, "Right", 0.5, 0.5)
+    pd_tell(st, 1, "move", rx, ry)
+    t.run_for(300.0)
+    debug_assert(!pd_leaving(t, "Left"), "let go here it stays: nothing about to go")
+    pd_tell(st, 1, "drop", rx, ry)
+    t.run_for(300.0)
+    debug_assert(calls == ["paneDragDropped:{\"leaves\":false}"], "its own row does nothing: " + calls.join(","))
+    calls.clear()
+    // (rows below the slot stand one row lower while it is held: Delta's place now is Gamma's, its lower edge the gap before Delta)
+    let (dx, dy) = sd_at(t, "Delta", 0.5, 0.9)
+    pd_tell(st, 1, "move", dx, dy)
+    t.run_for(300.0)
+    debug_assert(pd_leaving(t, "Left"), "about to go")
+    pd_tell(st, 1, "leave", dx, dy)
+    t.run_for(300.0)
+    debug_assert(!pd_leaving(t, "Left"), "whole again as the pane goes back out")
+    debug_assert(calls.length() == 0 && !shell_ui::shell_tab_drag_active(), "out over the page again: " + calls.join(","))
+    // (a tab in no Split View is never one the host carries in: a drop of it is answered, nothing moves)
+    pd_tell(st, 3, "move", dx, dy)
+    t.run_for(50.0)
+    debug_assert(!shell_ui::shell_tab_drag_active(), "a lone tab is not held")
+    pd_tell(st, 3, "drop", dx, dy)
+    t.run_for(100.0)
+    debug_assert(calls == ["paneDragDropped:{\"leaves\":false}"], "answered: " + calls.join(","))
+    calls.clear()
+    // (called off by Escape: the host is told, and its drop after that moves nothing)
+    pd_tell(st, 1, "move", dx, dy)
+    t.run_for(50.0)
+    debug_assert(shell_ui::shell_tab_drag_cancel(), "Escape finds it")
+    debug_assert(calls == ["paneDragDropped:{\"leaves\":false}"], "told: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Pane drag: rows covered by the Library or Create a Space take no pane; an empty tab is not for a folder" {
+  with_zan_test_globals(fn() {
+    let refused = "paneDragDropped:{\"leaves\":false,\"refused\":true}"
+    for cover in ["library", "create"] {
+      for phase in ["move", "drop"] {
+        let calls : Array[String] = []
+        let (st, t) = pd_setup(calls)
+        let (dx, dy) = sd_at(t, "Delta", 0.5, 0.1)
+        pd_tell(st, 2, "move", dx, dy)
+        t.run_for(50.0)
+        if cover == "library" { st.library_open.set(true) } else { zan_open_create_space(st) }
+        t.run_for(400.0)
+        calls.clear()
+        // (just where it was told last: covered meanwhile, the pointer still)
+        pd_tell(st, 2, phase, dx, dy)
+        t.run_for(50.0)
+        debug_assert(calls == [refused], "\{cover}, \{phase}: the host keeps it: " + calls.join(","))
+        debug_assert(!shell_ui::shell_tab_drag_active(), "\{cover}, \{phase}: not held under it")
+        // (never held at all: the same)
+        calls.clear()
+        pd_tell(st, 2, "move", dx, dy)
+        t.run_for(50.0)
+        debug_assert(calls == [refused] && !shell_ui::shell_tab_drag_active(), "\{cover}: never let in: " + calls.join(","))
+        t.dispose()
+      }
+    }
+
+    let none : Array[String] = []
+    let folders = "[{\"id\":\"fld\",\"name\":\"Research\",\"spaceId\":\"sp-work\",\"collapsed\":false}]"
+    let blank = sd_tab(1, "Blank", split="p").replace("\"url\":\"https://", "\"url\":\"about:blank#")
+    let st2 = sd_store(none, [blank, sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma")], folders~)
+    let t2 = sd_tree(st2)
+    let (fx, fy) = sd_at(t2, "Research", 0.5, 0.5)
+    pd_tell(st2, 1, "move", fx, fy)
+    t2.run_for(300.0)
+    debug_assert(!pd_leaving(t2, "Blank"), "a folder takes no empty tab: it stays whole")
+    pd_tell(st2, 1, "drop", fx, fy)
+    t2.run_for(300.0)
+    debug_assert(none == ["paneDragDropped:{\"leaves\":false}"], "a folder takes no empty tab: " + none.join(","))
+    t2.dispose()
+  })
+}
+
+test "Pane drag: made a Favorite it stays in its pair; its Split View ended meanwhile, it is let go of" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let tabs = [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma")]
+    let st = fd_store(calls, fd_snap(fd_favs(3), tabs))
+    let t = sd_tree(st)
+    let (mx, my) = sd_at(t, "Notes", 0.1, 0.5)
+    pd_tell(st, 1, "move", mx, my)
+    t.run_for(300.0)
+    debug_assert(!pd_leaving(t, "Left"), "a Favorite of it leaves the pair whole")
+    calls.clear()
+    pd_tell(st, 1, "drop", mx, my)
+    t.run_for(450.0)
+    debug_assert(calls.length() == 2 && calls[0] == "paneDragDropped:{\"leaves\":false}", "goes back: " + calls.join(" | "))
+    debug_assert(calls[1].contains("\"tabId\":1,\"beforeFavoriteId\":\"f1\""), "a Favorite before Notes: " + calls.join(" | "))
+    let (dx, dy) = sd_at(t, "Gamma", 0.5, 0.9)
+    pd_tell(st, 1, "move", dx, dy)
+    t.run_for(100.0)
+    debug_assert(shell_ui::shell_tab_drag_active(), "held")
+    st.apply_snapshot(fd_snap(fd_favs(3), [sd_tab(1, "Left"), sd_tab(3, "Gamma")]))
+    t.run_for(300.0)
+    debug_assert(!shell_ui::shell_tab_drag_active(), "its partner closed: no pane any more")
+    t.dispose()
+  })
+}
+
+test "Pane drag: malformed pushes are dropped" {
+  for raw in [
+    "{\"paneDragOnly\":true}",
+    "{\"paneDragOnly\":true,\"paneDrag\":{\"id\":1,\"phase\":\"nope\",\"x\":1,\"y\":1}}",
+    "{\"paneDragOnly\":true,\"paneDrag\":{\"phase\":\"move\",\"x\":1,\"y\":1}}",
+  ] {
+    debug_assert(parse_snapshot_packet(raw) is SnapshotPacket::Invalid, "dropped: " + raw)
+  }
+}

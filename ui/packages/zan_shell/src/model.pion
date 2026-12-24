@@ -1261,8 +1261,32 @@ pub enum SnapshotPacket {
   MruSwitcherDelta(OverlayState, shell_ui::MruSwitcherState)
   PopupDelta(PopupMenuState)
   OmniboxDelta(Int, String, Array[OmniMatchItem])
+  /// A Split View pane dragged over the sidebar (`{"paneDragOnly":true,"paneDrag":{...}}`).
+  PaneDragDelta(shell_ui::ShellPaneDrag)
   FullSnapshot(SidebarSnapshot)
   Invalid
+}
+
+fn SidebarStore::tell_pane_drag(self : SidebarStore, told : shell_ui::ShellPaneDrag) -> Unit {
+  let seq = match self.pane_drag.untracked() { Some(last) => last.seq + 1; None => 1 }
+  self.pane_drag.set(Some(shell_ui::ShellPaneDrag::{ id: told.id, phase: told.phase, x: told.x, y: told.y, seq }))
+}
+
+fn sj_parse_pane_drag(j : SnapJson) -> Option[shell_ui::ShellPaneDrag] {
+  let mut id = -1
+  let mut phase = ""
+  let mut x = 0
+  let mut y = 0
+  if !sj_begin_object(j) { return None }
+  while sj_next_key(j) {
+    if sj_key_eq(j, "id") { id = sj_read_int(j, -1) }
+    else if sj_key_eq(j, "phase") { phase = sj_read_str(j, "") }
+    else if sj_key_eq(j, "x") { x = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "y") { y = sj_read_int(j, 0) }
+    else { sj_skip(j) }
+  }
+  if id < 0 || !(phase == "move" || phase == "leave" || phase == "drop") { return None }
+  Some(shell_ui::ShellPaneDrag::{ id: id.to_string(), phase, x: x.to_double(), y: y.to_double(), seq: 0 })
 }
 
 /// Single-pass streaming decoder for both `{"overlayOnly":true,"overlay":{...}}`
@@ -1301,6 +1325,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut popup_surface = None
   let mut is_ov_only = false
   let mut is_omni_only = false
+  let mut is_pane_only = false
+  let mut pane_drag : Option[shell_ui::ShellPaneDrag] = None
   let mut has_omnibox = false
   let mut window_id = ""
   let mut active_profile_id = ""
@@ -1373,6 +1399,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   while sj_next_key(j) {
     if sj_key_eq(j, "overlayOnly") { is_ov_only = sj_read_bool(j, false) }
     else if sj_key_eq(j, "omniboxOnly") { is_omni_only = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "paneDragOnly") { is_pane_only = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "paneDrag") { pane_drag = sj_parse_pane_drag(j) }
     else if sj_key_eq(j, "tabs") { tabs = sj_parse_tabs(j) }
     else if sj_key_eq(j, "windowId") { window_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "activeProfileId") { active_profile_id = sj_read_str(j, "") }
@@ -1494,6 +1522,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else { sj_skip(j) }
   }
   if j.failed || json::finish(j.r, Ok(())) is Err(_) { return SnapshotPacket::Invalid }
+  if is_pane_only {
+    return match pane_drag { Some(told) => SnapshotPacket::PaneDragDelta(told); None => SnapshotPacket::Invalid }
+  }
   if is_omni_only {
     if !has_omnibox { return SnapshotPacket::Invalid }
     return SnapshotPacket::OmniboxDelta(omnibox_seq, omnibox_query, omnibox_matches)
@@ -2309,6 +2340,8 @@ pub struct SidebarStore {
   ///| True once the host has confirmed its floating drag card presented a frame (`cardShown: true`).
   pub external_card_shown : signals::Signal[Bool]
   pub external_drag_epoch : signals::Ref[Int]
+  ///| The Split View pane the host drags over this sidebar, as last told (None: never one).
+  pub pane_drag : signals::Signal[Option[shell_ui::ShellPaneDrag]]
   pub tab_count : signals::Signal[Int]
   pub pinned_ids : signals::Signal[Array[Int]]
   pub unpinned_ids : signals::Signal[Array[Int]]
@@ -2699,6 +2732,7 @@ pub fn SidebarStore::new(
     external_drag_zone: signals::ref_new(""),
     external_card_shown: signals::signal(false),
     external_drag_epoch: signals::ref_new(0),
+    pane_drag: signals::signal(None),
     tab_count: signals::signal(0),
     pinned_ids: signals::signal([]),
     unpinned_ids: signals::signal([]),

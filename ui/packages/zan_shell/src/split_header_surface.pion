@@ -8,6 +8,9 @@ import "signals"
 import "view"
 
 #derive(Json)
+struct SplitHeaderPointParams { x : Int; y : Int }
+
+#derive(Json)
 struct SplitHeaderRectParams { x : Int; y : Int; w : Int; h : Int }
 
 fn sh_jv_id_str(m : json::JsonValue, key : String) -> String {
@@ -58,6 +61,7 @@ pub fn parse_split_header_json(raw : String) -> Option[shell_ui::SplitHeaderStat
         dark,
         is_private: jv_bool(m, "isPrivate", jv_bool(m, "isOffTheRecord", false)),
         corner_radius: sh_jv_double_opt(m, "cornerRadius").unwrap_or(empty.corner_radius),
+        pane_drag: jv_bool(m, "paneDragV1", false),
       })
     }
     _ => None
@@ -86,6 +90,10 @@ pub fn build_split_header_surface(
       shell_ui::SplitHeaderIntent::OpenSiteControls(x, y, w, h) => invoke("openSiteControls", sh_rect_json(x, y, w, h))
       shell_ui::SplitHeaderIntent::ToggleSplitView => invoke("toggleSplitView", "{}")
       shell_ui::SplitHeaderIntent::ClosePane => invoke("closePane", "{}")
+      shell_ui::SplitHeaderIntent::BeginPaneDrag(x, y) =>
+        invoke("beginPaneDrag", json::to_string(SplitHeaderPointParams::{ x: x.to_int(), y: y.to_int() }))
+      shell_ui::SplitHeaderIntent::EndPaneDrag => invoke("endPaneDrag", "{}")
+      shell_ui::SplitHeaderIntent::CancelPaneDrag => invoke("cancelPaneDrag", "{}")
     }
   })
 }

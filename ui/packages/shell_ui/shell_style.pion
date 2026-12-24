@@ -255,6 +255,16 @@ pub fn shell_split_slot_hover_wash(dark : Bool) -> Int64 {
   if dark { 0xFFFFFF0CL } else { 0x0E161E0CL }
 }
 
+///| How much of a Split View half is left to see while its pane is held over the sidebar, about to leave the pair.
+pub let SHELL_SPLIT_LEAVING_ALPHA : Double = 0.5
+
+///| A rounded frame `w` by `h` in 1pt dashes, for `tint` to color. (Spaced as a 1.8pt line's: as a 1pt line's own,
+///| their round ends nearly touch.)
+pub fn shell_dashed_frame(w : Double, h : Double, r : Double) -> Array[paint::Shape] {
+  if w <= 0.0 || h <= 0.0 { return [] }
+  [paint::shape_of(paint::dashed_outlines(w, h, r, 1.8), stroke=0x01010100L, width=1.0)]
+}
+
 ///| Centered vertical divider ink between two halves of an inactive split-tab group row.
 pub fn shell_frame_divider(dark : Bool) -> Int64 {
   if dark { 0xFFFFFF29L } else { 0x00000024L }
