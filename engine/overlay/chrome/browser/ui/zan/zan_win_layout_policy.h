@@ -960,6 +960,46 @@ class ForwardedChildKeyTracker {
   size_t count_ = 0;
 };
 
+// Returns true for Win32 client mouse-button press / double-click and pointer
+// down messages that should reclaim Win32 keyboard focus for the receiving
+// host HWND when a sibling or ancestor HWND in the same active root window
+// still holds ::GetFocus().
+inline constexpr bool IsWinMouseOrPointerDownMessage(unsigned int message) {
+  // WM_LBUTTONDOWN (0x0201), WM_LBUTTONDBLCLK (0x0203),
+  // WM_RBUTTONDOWN (0x0204), WM_RBUTTONDBLCLK (0x0206),
+  // WM_MBUTTONDOWN (0x0207), WM_MBUTTONDBLCLK (0x0209),
+  // WM_XBUTTONDOWN (0x020B), WM_XBUTTONDBLCLK (0x020D),
+  // WM_POINTERDOWN (0x0246).
+  return message == 0x0201u || message == 0x0203u || message == 0x0204u ||
+         message == 0x0206u || message == 0x0207u || message == 0x0209u ||
+         message == 0x020Bu || message == 0x020Du || message == 0x0246u;
+}
+
+// Decides whether an active browser/member host HWND should call ::SetFocus(host)
+// to reclaim Win32 keyboard focus after an embedded WS_CHILD (e.g. Invar top
+// toolbar, split header, legacy sidebar) or Route D host HWND held ::GetFocus()
+// while Aura/Views focus remained inside the target window.
+inline constexpr bool ShouldReclaimWinHostFocusOnInput(
+    bool host_valid,
+    bool host_enabled,
+    bool root_matches_active,
+    bool focused_equals_host,
+    bool focused_null_or_same_root) {
+  return host_valid && host_enabled && root_matches_active &&
+         !focused_equals_host && focused_null_or_same_root;
+}
+
+// After reclaiming Win32 host HWND focus, only fall back to WebContents::Focus
+// when Views focus was lost (nullptr) or remains on a passive Windows Invar
+// view (no active inline text input / popover). Any other legitimate focused
+// Views control (e.g. docked DevTools, Find Bar, Omnibox, already-focused
+// WebView) must be preserved so Chromium's RestoreFocus() is never clobbered.
+inline constexpr bool ShouldFallbackToActiveWebContentsAfterReclaim(
+    bool has_focused_view,
+    bool focused_is_passive_win_invar) {
+  return !has_focused_view || focused_is_passive_win_invar;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_WIN_LAYOUT_POLICY_H_

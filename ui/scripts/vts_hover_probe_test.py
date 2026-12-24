@@ -4875,9 +4875,34 @@ struct ZanOverlayWidget {
   }
 };
 
+struct ZanRemoteInputViewWin : views::View {
+  ui::TextInputType text_input_type = ui::TEXT_INPUT_TYPE_NONE;
+  bool composition = false;
+  ui::TextInputType GetTextInputType() const { return text_input_type; }
+  bool HasCompositionText() const { return composition; }
+};
+
+static const ZanRemoteInputViewWin* g_remote_input_view = nullptr;
+bool IsWinRemoteInputView(const views::View* v) {
+  return v != nullptr && v == g_remote_input_view;
+}
+bool WinRemoteInputViewHasActiveTextInput(const views::View* v) {
+  return IsWinRemoteInputView(v) &&
+         (g_remote_input_view->GetTextInputType() != ui::TEXT_INPUT_TYPE_NONE ||
+          g_remote_input_view->HasCompositionText());
+}
+static std::vector<views::Widget*> g_reclaimed_widgets;
+static bool g_reclaim_succeeds = true;
+bool ReclaimBrowserHostFocusPlatform(views::Widget* w) {
+  g_reclaimed_widgets.push_back(w);
+  return g_reclaim_succeeds && w != nullptr;
+}
+
 struct ZanWindowGroup {
   BrowserWindowInterface* active = nullptr;
+  views::Widget* active_widget = nullptr;
   BrowserWindowInterface* active_member() const { return active; }
+  views::Widget* GetActiveMemberWidget() const { return active_widget; }
 };
 
 struct ZanWindowGroupManager {
@@ -4908,6 +4933,9 @@ class ZanShellView {
 
   views::Widget* GetWidget() const { return widget_; }
   views::FocusManager* GetFocusManager() const { return focus_; }
+  bool Contains(const views::View* v) const {
+    return v && (v == invar_texture_view_ || v == g_remote_input_view);
+  }
 
   views::Widget* widget_ = nullptr;
   views::FocusManager* focus_ = nullptr;
@@ -5148,6 +5176,71 @@ int main() {
     shell.ReleaseFlyoutPassiveFocus();
     queue->RunAll();
     assert(focus.clear_calls == 1 && wc.focus_calls == 1 && !tex.focused);
+  }
+
+  // 4b) Remote Host symmetry (ZanRemoteInputViewWin) + Route D member reclaim:
+  //     a) Passive remote input view releases flyout focus & reclaims Route D member widget.
+  //     b) Active IME / composition in remote input view keeps flyout open (no clear/focus).
+  //     c) Failed ReclaimBrowserHostFocusPlatform aborts without focusing WebContents.
+  {
+    views::Widget host_widget, member_widget;
+    views::FocusManager focus;
+    StateController state;
+    BrowserWindowInterface host_browser, member_browser;
+    content::WebContents host_wc, member_wc;
+    host_browser.model.active = &host_wc;
+    member_browser.model.active = &member_wc;
+    ZanWindowGroup group;
+    group.active = &member_browser;
+    group.active_widget = &member_widget;
+    ZanWindowGroupManager mgr;
+    mgr.group = &group;
+    ZanWindowGroupManager::instance = &mgr;
+
+    ZanRemoteInputViewWin remote;
+    g_remote_input_view = &remote;
+    focus.focused = &remote;
+    focus.on_clear = [&] { remote.focused = false; };
+    remote.focused = true;
+
+    ZanShellView shell;
+    shell.widget_ = &host_widget;
+    shell.focus_ = &focus;
+    shell.state_controller_ = &state;
+    shell.browser_ = &host_browser;
+
+    // Active IME composition in Remote Host sidebar keeps flyout open.
+    remote.composition = true;
+    assert(shell.ShouldKeepFlyoutOpenForFocus(&remote));
+    g_reclaimed_widgets.clear();
+    shell.ReleaseFlyoutPassiveFocus();
+    queue->RunAll();
+    assert(focus.clear_calls == 0 && member_wc.focus_calls == 0 &&
+           g_reclaimed_widgets.empty());
+
+    // Passive Remote Host sidebar releases focus & reclaims Route D member widget.
+    remote.composition = false;
+    assert(!shell.ShouldKeepFlyoutOpenForFocus(&remote));
+    shell.ReleaseFlyoutPassiveFocus();
+    queue->RunAll();
+    assert(focus.clear_calls == 1 && member_wc.focus_calls == 1 &&
+           host_wc.focus_calls == 0);
+    assert(g_reclaimed_widgets.size() == 1 &&
+           g_reclaimed_widgets[0] == &member_widget);
+
+    // Failed Win32 reclaim aborts cleanly without focusing member_wc.
+    focus.focused = &remote;
+    remote.focused = true;
+    g_reclaim_succeeds = false;
+    g_reclaimed_widgets.clear();
+    shell.ReleaseFlyoutPassiveFocus();
+    queue->RunAll();
+    assert(focus.clear_calls == 2 && member_wc.focus_calls == 1 &&
+           g_reclaimed_widgets.size() == 1);
+
+    g_reclaim_succeeds = true;
+    g_remote_input_view = nullptr;
+    ZanWindowGroupManager::instance = nullptr;
   }
 
   // 5) Scheduled transient dismiss on forced collapse:

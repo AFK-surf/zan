@@ -159,6 +159,7 @@
 #include "ui/gfx/codec/jpeg_codec.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/focus/focus_manager.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
 
@@ -3676,11 +3677,66 @@ void ZanInvarSidebar::CloseTopToolbarPopups(views::View* anchor) {
     shell_view_->overlay()->HideHostIntent("siteControls");
 }
 
+#if BUILDFLAG(IS_WIN)
+// INFRA-WORKAROUND(invar): https://github.com/AFK-surf/invar/issues/2574 —
+// Invar's MB_EMBED_NON_ACTIVATING also returns MA_NOACTIVATE (breaking first-
+// click window activation on attached toolbars/split headers). Until Invar
+// exposes a non-focusing activating embed flag, reclaim host Win32 focus after
+// non-modal chrome actions and only fall back to the active WebContents when
+// Views focus is lost or still held passively by an Invar view.
+void ZanInvarSidebar::RestoreWinFocusAfterChromeAction() {
+  auto weak = weak_factory_.GetWeakPtr();
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  BrowserView* bv =
+      active_browser ? BrowserView::GetBrowserViewForBrowser(active_browser)
+                     : nullptr;
+  if (!bv || !ReclaimBrowserHostFocusPlatform(bv->GetWidget())) {
+    return;
+  }
+  if (!weak || !shell_view_) {
+    return;
+  }
+  active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  bv = active_browser ? BrowserView::GetBrowserViewForBrowser(active_browser)
+                      : nullptr;
+  if (!model || !bv) {
+    return;
+  }
+  views::FocusManager* fm =
+      bv->GetWidget() ? bv->GetWidget()->GetFocusManager() : nullptr;
+  if (!fm) {
+    fm = shell_view_->GetFocusManager();
+  }
+  const views::View* focused = fm ? fm->GetFocusedView() : nullptr;
+  bool focused_is_passive_win_invar = false;
+  if (focused) {
+    if (shell_view_->Contains(focused)) {
+      focused_is_passive_win_invar =
+          !shell_view_->ShouldKeepFlyoutOpenForFocus(focused);
+    } else if (IsWinRemoteInputView(focused)) {
+      focused_is_passive_win_invar =
+          !WinRemoteInputViewHasActiveTextInput(focused);
+    }
+  }
+  if (!ShouldFallbackToActiveWebContentsAfterReclaim(
+          focused != nullptr, focused_is_passive_win_invar)) {
+    return;
+  }
+  if (auto* wc = model->GetActiveWebContents();
+      wc && !IsEmptyPlaceholderTab(wc)) {
+    wc->Focus();
+  }
+}
+#endif
+
 bool ZanInvarSidebar::RunTopToolbarIntent(ToolbarIntent intent,
                                           const std::string& id,
                                           views::View* anchor,
                                           const gfx::Rect& overlay_rect) {
   using enum ToolbarIntent;
+  auto weak = weak_factory_.GetWeakPtr();
   auto* browser = GetActiveBrowser();
   if (!shell_view_ || !browser || browser != browser_)
     return false;
@@ -3688,8 +3744,15 @@ bool ZanInvarSidebar::RunTopToolbarIntent(ToolbarIntent intent,
   if (!model)
     return false;
   switch (intent) {
-    case kSidebar:
-      return shell_view_->HandleBrowserShortcut("toggle_sidebar");
+    case kSidebar: {
+      const bool ok = shell_view_->HandleBrowserShortcut("toggle_sidebar");
+#if BUILDFLAG(IS_WIN)
+      if (ok && weak) {
+        RestoreWinFocusAfterChromeAction();
+      }
+#endif
+      return ok;
+    }
     case kBack:
     case kForward:
     case kReload:
@@ -3700,13 +3763,30 @@ bool ZanInvarSidebar::RunTopToolbarIntent(ToolbarIntent intent,
                           : intent == kReload  ? "reload"
                                                : "stop");
       HandleInvokeJson(0, 0, "executeCommand", base::WriteJson(args).value());
+#if BUILDFLAG(IS_WIN)
+      if (weak) {
+        RestoreWinFocusAfterChromeAction();
+      }
+#endif
       return true;
     }
     case kCopy:
       shell_view_->CopyCurrentUrl(base::NullCallback());
+#if BUILDFLAG(IS_WIN)
+      if (weak) {
+        RestoreWinFocusAfterChromeAction();
+      }
+#endif
       return true;
-    case kSplit:
-      return ToggleSplitAtIndex(model, model->active_index());
+    case kSplit: {
+      const bool ok = ToggleSplitAtIndex(model, model->active_index());
+#if BUILDFLAG(IS_WIN)
+      if (ok && weak) {
+        RestoreWinFocusAfterChromeAction();
+      }
+#endif
+      return ok;
+    }
     case kExtension:
       return extensions_bridge_ &&
              extensions_bridge_->TriggerAction(browser, id, anchor);
@@ -5159,12 +5239,40 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   }
 
   if (method == "activateTab") {
+    auto weak = weak_factory_.GetWeakPtr();
     auto id = params.FindInt("id");
     auto idx = id ? FindTabIndexById(model, *id) : std::nullopt;
     if (!idx) {
       Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
       return;
     }
+#if BUILDFLAG(IS_WIN)
+    const bool passive_sidebar_focused = [&]() {
+      if (!shell_view_) {
+        return false;
+      }
+      views::FocusManager* fm = shell_view_->GetFocusManager();
+      const views::View* focused = fm ? fm->GetFocusedView() : nullptr;
+      return focused && shell_view_->Contains(focused) &&
+             !shell_view_->ShouldKeepFlyoutOpenForFocus(focused);
+    }();
+    if (*idx != model->active_index() && passive_sidebar_focused) {
+      // Restore the outgoing tab's WebView focus before ActivateTabAt calls
+      // StoreFocus(), so clicking a tab in the docked texture or remote
+      // sidebar never stores the sidebar view as the outgoing tab's focus.
+      RestoreWinFocusAfterChromeAction();
+      if (!weak) {
+        return;
+      }
+      active_browser = GetActiveBrowser();
+      model = active_browser ? active_browser->GetTabStripModel() : nullptr;
+      idx = model ? FindTabIndexById(model, *id) : std::nullopt;
+      if (!model || !idx) {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      }
+    }
+#endif
     if (*idx == model->active_index()) {
       if (SyncSpaceToActivatedTab(active_browser, model,
                                   model->GetWebContentsAt(*idx))) {
@@ -5173,11 +5281,18 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     } else {
       model->ActivateTabAt(*idx);
     }
+    if (!weak) {
+      return;
+    }
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
     if ((shell_view_ && shell_view_->flyout_layout_active()) ||
         (state_controller_ && state_controller_->IsCollapsed())) {
       RaiseFlyoutAboveSiblingsPlatform(host_view_);
+    }
+    RestoreWinFocusAfterChromeAction();
+    if (!weak) {
+      return;
     }
 #endif
     Reply(reply_surface_id, req_id, true, base::Value(true));

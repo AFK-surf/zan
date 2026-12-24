@@ -295,6 +295,13 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     auto it = input_views_.find(sid);
     return it != input_views_.end() ? it->second.get() : nullptr;
   }
+  ZanRemoteInputViewWin* FindInputViewByPtr(const views::View* view) const {
+    if (!view) return nullptr;
+    for (const auto& [sid, v] : input_views_) {
+      if (v.get() == view) return v.get();
+    }
+    return nullptr;
+  }
   bool ViewMounted(views::NativeViewHost* host, int32_t sid) const {
     auto hit = input_hosts_.find(sid);
     auto vit = input_views_.find(sid);
@@ -1230,6 +1237,14 @@ void WinRemoteResetPopupPointer(int32_t sid) {
 bool IsWinRemoteSurfaceVisible(views::NativeViewHost* host, int32_t sid) {
   auto* v = RemoteHostWin::Get().FindInputView(sid);
   return v && host && v->parent() == host && host->IsDrawn() && !host->size().IsEmpty();
+}
+bool IsWinRemoteInputView(const views::View* view) {
+  return RemoteHostWin::Get().FindInputViewByPtr(view) != nullptr;
+}
+bool WinRemoteInputViewHasActiveTextInput(const views::View* view) {
+  auto* v = RemoteHostWin::Get().FindInputViewByPtr(view);
+  return v && (v->GetTextInputType() != ui::TEXT_INPUT_TYPE_NONE ||
+               v->HasCompositionText());
 }
 
 base::CallbackListSubscription RegisterWinRemoteFallbackCallback(

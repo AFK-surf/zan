@@ -101,6 +101,10 @@ std::unique_ptr<PopupMouseDispatch> ObservePopupMouseDispatch();
 #if BUILDFLAG(IS_WIN)
 void SetInvarChildBlurCallback(void* native_view, base::RepeatingClosure blur);
 void SetInvarChildTopResizePassthroughDip(void* native_view, int dip);
+// Reclaims Win32 keyboard focus for an active browser or Route D WS_CHILD
+// member widget when ::GetFocus() is held by another HWND in the same active
+// root window (or is null). Returns true if the widget's HWND owns focus.
+bool ReclaimBrowserHostFocusPlatform(views::Widget* widget);
 #endif
 bool InvarNativeViewHasFocusPlatform(void* native_view);
 void NotePopupPointerRequestPlatform(void* native_view);
@@ -282,6 +286,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
                            const std::string& id,
                            views::View* anchor,
                            const gfx::Rect& overlay_rect);
+#if BUILDFLAG(IS_WIN)
+  void RestoreWinFocusAfterChromeAction();
+#endif
   void PushSnapshot();
   void PushSnapshotToEmptyNtp();
   void ScheduleCoalescedSnapshot();

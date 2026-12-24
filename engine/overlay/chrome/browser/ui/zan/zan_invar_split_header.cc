@@ -305,26 +305,40 @@ class ZanInvarSplitHeader final : public views::View {
                               args->FindInt("w").value_or(-1), args->FindInt("h").value_or(-1)};
     const auto intent = SplitHeaderRoute(method, args->size(), r, width());
     if (!intent) return false;
+    auto weak = weak_.GetWeakPtr();
+    auto restore_active_focus = [&] {
+#if BUILDFLAG(IS_WIN)
+      if (weak && sidebar_) {
+        sidebar_->RestoreWinFocusAfterChromeAction();
+      }
+#endif
+    };
     switch (*intent) {
       case SplitHeaderIntent::kActivate:
         if (model->active_index() != idx) model->ActivateTabAt(idx);
+        restore_active_focus();
         return true;
       case SplitHeaderIntent::kBack:
         if (wc->GetController().CanGoBack()) wc->GetController().GoBack();
+        restore_active_focus();
         return true;
       case SplitHeaderIntent::kForward:
         if (wc->GetController().CanGoForward()) wc->GetController().GoForward();
+        restore_active_focus();
         return true;
       case SplitHeaderIntent::kReload:
         wc->GetController().Reload(content::ReloadType::NORMAL, true);
+        restore_active_focus();
         return true;
       case SplitHeaderIntent::kStop:
         wc->Stop();
+        restore_active_focus();
         return true;
       case SplitHeaderIntent::kCopy: {
         const GURL url = wc->GetVisibleURL();
         if (url.is_empty() || IsEmptyPlaceholderTab(wc)) return false;
         ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste).WriteText(base::UTF8ToUTF16(url.spec()));
+        restore_active_focus();
         return true;
       }
       case SplitHeaderIntent::kClose:

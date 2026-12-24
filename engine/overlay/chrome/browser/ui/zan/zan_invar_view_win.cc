@@ -1329,7 +1329,33 @@ void ResetPopupPointerPlatform(void* native_view) {
 
 bool CanFocusPopupWindowPlatform(views::Widget* widget) {
   HWND window = widget ? views::HWNDForWidget(widget) : nullptr;
-  return window && IsWindowEnabled(window) && GetForegroundWindow() == window;
+  HWND root = window ? GetAncestor(window, GA_ROOT) : nullptr;
+  return root && IsWindowEnabled(window) && IsWindowEnabled(root) &&
+         GetForegroundWindow() == root;
+}
+
+bool ReclaimBrowserHostFocusPlatform(views::Widget* widget) {
+  HWND host = widget ? views::HWNDForWidget(widget) : nullptr;
+  if (!host || !IsWindow(host)) {
+    return false;
+  }
+  HWND root = GetAncestor(host, GA_ROOT);
+  const bool root_active = root != nullptr && GetActiveWindow() == root;
+  const bool enabled =
+      IsWindowEnabled(host) != FALSE && (!root || IsWindowEnabled(root) != FALSE);
+  HWND focused = GetFocus();
+  if (focused == host) {
+    return root_active && enabled;
+  }
+  if (!ShouldReclaimWinHostFocusOnInput(
+          /*host_valid=*/true, enabled, root_active,
+          /*focused_equals_host=*/false,
+          /*focused_null_or_same_root=*/!focused ||
+              GetAncestor(focused, GA_ROOT) == root)) {
+    return false;
+  }
+  SetFocus(host);
+  return GetFocus() == host;
 }
 
 namespace {
