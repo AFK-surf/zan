@@ -6796,7 +6796,7 @@ test "Sidebar Pinned & Folder virtualization: 80 folders + 80 folder tabs + 80 p
     let mounted_top = count_mounted_rows()
     debug_assert(mounted_top > 5 && mounted_top <= 45, "320-row sidebar must mount <= 45 rows at h=800pt, got \{mounted_top}")
     debug_assert(t.query(view::Role::Button, label="Alpha Folder") is Some(_), "top folder mounted")
-    debug_assert(t.query(view::Role::Button, label="FTab 1") is Some(_), "first folder child mounted")
+    debug_assert(t.query(view::Role::Button, label="Saved BM 0") is Some(_), "first folder child mounted")
     debug_assert(t.query(view::Role::Button, label="TTab 280") is None, "far offscreen Today tab NOT mounted")
 
     // 2. Verify O(1) folder rename & tab mutation fanout <= 64.
@@ -6822,7 +6822,7 @@ test "Sidebar Pinned & Folder virtualization: 80 folders + 80 folder tabs + 80 p
     let mounted_mid = count_mounted_rows()
     debug_assert(mounted_mid > 5 && mounted_mid <= 45, "after bring(PTab 150), mounted rows stay <= 45, got \{mounted_mid}")
     debug_assert(t.query(view::Role::Button, label="PTab 150") is Some(_), "bring scrolled PTab 150 into view")
-    debug_assert(t.query(view::Role::Button, label="FTab 1") is None, "top folder rows recycled offscreen")
+    debug_assert(t.query(view::Role::Button, label="Saved BM 0") is None && t.query(view::Role::Button, label="FTab 1") is None, "top folder rows recycled offscreen")
     debug_assert(t.fanout_faults().length() == 0, "offscreen bring fanout <= 64")
 
     // 4b. Activate a previously-visited & now-parked folder child tab (FTab 58) AND verify offscreen folder rename stays <= 64 fanout

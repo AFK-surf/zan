@@ -140,6 +140,205 @@ pub fn zan_effective_space_id(snap : SidebarSnapshot) -> String {
   }
 }
 
+///| Merges a folder's live tabs and saved bookmark items (`fl.items`) in place so activating an
+///| unloaded saved item replaces its slot instead of jumping to the front of the folder.
+pub fn zan_merge_folder_tabs(
+  fid : String,
+  space_id : String,
+  live_tabs : Array[TabItem],
+  saved_items : Array[FolderChildItem],
+  active_tid : Int,
+  show_loading : Bool,
+  force_pinned~ : Bool = true,
+) -> Array[shell_ui::ShellTabItem] {
+  let make_live = fn(t : TabItem) -> shell_ui::ShellTabItem {
+    shell_ui::ShellTabItem::{
+      id: t.id.to_string(),
+      title: tab_display_title(t),
+      url: t.url,
+      folder_id: fid,
+      space_id,
+      pinned: if force_pinned { true } else { t.pinned },
+      favorite: false,
+      active: active_tid >= 0 && t.id == active_tid,
+      playing_audio: t.audible,
+      muted: t.muted,
+      loading: if show_loading { t.loading } else { false },
+      split_id: t.split_id,
+      unloaded: false,
+      discarded: t.discarded,
+    }
+  }
+  if saved_items.length() == 0 {
+    let out : Array[shell_ui::ShellTabItem] = []
+    for t in live_tabs {
+      out.push(make_live(t))
+    }
+    return out
+  }
+  // 1. Group consecutive live tabs sharing a non-empty `split_id` into atomic units
+  //    so split pairs stay adjacent and never break `push_grouped_tab_keys` / `sidebar_split_partner`.
+  let units : Array[Array[TabItem]] = []
+  let live_n = live_tabs.length()
+  let mut li = 0
+  while li < live_n {
+    let a = live_tabs[li]
+    if a.split_id != "" && li + 1 < live_n && live_tabs[li + 1].split_id == a.split_id {
+      units.push([a, live_tabs[li + 1]])
+      li += 2
+    } else {
+      units.push([a])
+      li += 1
+    }
+  }
+  // 2. Precompute normalized saved URLs and per-slot binding tables.
+  let saved_n = saved_items.length()
+  let saved_norms : Array[String] = []
+  let slot_claimed : Array[Bool] = []
+  let slot_units : Array[Array[Int]] = []
+  for ci in saved_items {
+    saved_norms.push(zan_norm_url_for_dedup(ci.url))
+    slot_claimed.push(false)
+    slot_units.push([])
+  }
+  let unit_bound : Array[Bool] = []
+  for _ in units {
+    unit_bound.push(false)
+  }
+  let find_slot = fn(norm : String) -> Int {
+    if norm == "" {
+      return -1
+    }
+    let mut first_match = -1
+    for j in 0..<saved_n {
+      if saved_norms[j] == norm {
+        if !slot_claimed[j] {
+          return j
+        }
+        if first_match < 0 {
+          first_match = j
+        }
+      }
+    }
+    first_match
+  }
+  let claim_partner_slot = fn(norm : String) -> Unit {
+    if norm == "" {
+      return
+    }
+    for j in 0..<saved_n {
+      if saved_norms[j] == norm && !slot_claimed[j] {
+        slot_claimed[j] = true
+        return
+      }
+    }
+  }
+  // Pass 1: Bind units by `pinned_url` first so a tab that navigated away to another saved item's
+  // URL stays in its own `pinned_url` slot and never steals or hides the navigated target's slot.
+  // For a split pair, pick the smallest matched slot index across all members so `swapSplitPanes`
+  // keeps the pair anchored at the same slot.
+  for ui_idx, unit in units {
+    let mut bound_slot = -1
+    let mut matched_member = -1
+    for mi, t in unit {
+      if t.pinned_url != "" {
+        let s = find_slot(zan_norm_url_for_dedup(t.pinned_url))
+        if s >= 0 && (bound_slot < 0 || s < bound_slot) {
+          bound_slot = s
+          matched_member = mi
+        }
+      }
+    }
+    if bound_slot >= 0 {
+      slot_claimed[bound_slot] = true
+      slot_units[bound_slot].push(ui_idx)
+      unit_bound[ui_idx] = true
+      for mi, t in unit {
+        if mi != matched_member {
+          if t.pinned_url != "" {
+            claim_partner_slot(zan_norm_url_for_dedup(t.pinned_url))
+          } else if t.url != "" {
+            claim_partner_slot(zan_norm_url_for_dedup(t.url))
+          }
+        }
+      }
+    }
+  }
+  // Pass 2: Bind remaining units by live `url` (also picking the smallest slot index for split pairs).
+  for ui_idx, unit in units {
+    if unit_bound[ui_idx] {
+      continue
+    }
+    let mut bound_slot = -1
+    let mut matched_member = -1
+    for mi, t in unit {
+      if t.url != "" {
+        let s = find_slot(zan_norm_url_for_dedup(t.url))
+        if s >= 0 && (bound_slot < 0 || s < bound_slot) {
+          bound_slot = s
+          matched_member = mi
+        }
+      }
+    }
+    if bound_slot >= 0 {
+      slot_claimed[bound_slot] = true
+      slot_units[bound_slot].push(ui_idx)
+      unit_bound[ui_idx] = true
+      for mi, t in unit {
+        if mi != matched_member && t.url != "" {
+          claim_partner_slot(zan_norm_url_for_dedup(t.url))
+        }
+      }
+    }
+  }
+  // 3. Collect covered URLs from claimed slots so duplicate saved entries for an already-open URL
+  //    do not emit extra unloaded `fitem:` rows.
+  let covered_urls : Map[String, Bool] = Map::new()
+  for j in 0..<saved_n {
+    if slot_claimed[j] && saved_norms[j] != "" {
+      covered_urls[saved_norms[j]] = true
+    }
+  }
+  // 4. Emit slots in saved order, then append any unbound live units at the end.
+  let out : Array[shell_ui::ShellTabItem] = []
+  for j in 0..<saved_n {
+    let bound = slot_units[j]
+    if bound.length() > 0 {
+      for ui_idx in bound {
+        for t in units[ui_idx] {
+          out.push(make_live(t))
+        }
+      }
+    } else if !slot_claimed[j] && !covered_urls.contains(saved_norms[j]) {
+      let ci = saved_items[j]
+      out.push(shell_ui::ShellTabItem::{
+        id: zan_folder_item_id(fid, ci.id),
+        title: if ci.title != "" { ci.title } else { ci.url },
+        url: ci.url,
+        folder_id: fid,
+        space_id,
+        pinned: true,
+        favorite: false,
+        active: false,
+        playing_audio: false,
+        muted: false,
+        loading: false,
+        split_id: "",
+        unloaded: true,
+        discarded: false,
+      })
+    }
+  }
+  for ui_idx, unit in units {
+    if !unit_bound[ui_idx] {
+      for t in unit {
+        out.push(make_live(t))
+      }
+    }
+  }
+  out
+}
+
 ///| What Space `sid`'s page holds in the snapshot as the sidebar would draw it were it shown (scoped as
 ///| SidebarStore::apply_snapshot scopes the Space shown): its folders with the tabs and saved links in each, its Pinned
 ///| and its Today tabs. Drawn beside the page as two fingers sweep it toward that Space (shell_ui's space_swipe.pion).
@@ -159,55 +358,30 @@ pub fn zan_space_page(store : SidebarStore, sid : String) -> shell_ui::ShellSpac
       unloaded: false, discarded: t.discarded,
     }
   }
-  let folders : Array[(shell_ui::ShellFolderItem, Array[shell_ui::ShellTabItem])] = []
-  let held : Map[String, Array[shell_ui::ShellTabItem]] = Map::new()
+  let held_live : Map[String, Array[TabItem]] = Map::new()
   for fl in snap.folders {
     if mine(fl.space_id) {
-      let tabs : Array[shell_ui::ShellTabItem] = []
-      held[fl.id] = tabs
-      folders.push((shell_ui::ShellFolderItem::{ id: fl.id, name: fl.name, collapsed: fl.collapsed, parent_id: fl.parent_id }, tabs))
+      held_live[fl.id] = []
     }
   }
   let pinned : Array[shell_ui::ShellTabItem] = []
   let today : Array[shell_ui::ShellTabItem] = []
-  let held_open_urls : Map[String, Map[String, Bool]] = Map::new()
   for t in snap.tabs {
     if t.essential_id != "" || !mine(t.space_id) { continue }
-    match held.get(t.folder_id) {
-      Some(tabs) if t.folder_id != "" => {
-        tabs.push(item(t, t.folder_id))
-        let urls = match held_open_urls.get(t.folder_id) {
-          Some(m) => m
-          None => {
-            let m : Map[String, Bool] = Map::new()
-            held_open_urls[t.folder_id] = m
-            m
-          }
-        }
-        urls[zan_norm_url_for_dedup(t.url)] = true
-        if t.pinned_url != "" {
-          urls[zan_norm_url_for_dedup(t.pinned_url)] = true
-        }
-      }
+    match held_live.get(t.folder_id) {
+      Some(live) if t.folder_id != "" => live.push(t)
       _ => if t.pinned { pinned.push(item(t, "")) } else { today.push(item(t, "")) }
     }
   }
-  // (a folder's saved links not open after its open tabs, as the sidebar lists them)
+  let folders : Array[(shell_ui::ShellFolderItem, Array[shell_ui::ShellTabItem])] = []
   for fl in snap.folders {
-    if held.get(fl.id) is Some(tabs) {
-      let open = match held_open_urls.get(fl.id) {
-        Some(m) => m
-        None => Map::new()
+    if mine(fl.space_id) {
+      let live = match held_live.get(fl.id) {
+        Some(xs) => xs
+        None => []
       }
-      for ci in fl.items {
-        if !open.contains(zan_norm_url_for_dedup(ci.url)) {
-          tabs.push(shell_ui::ShellTabItem::{
-            id: zan_folder_item_id(fl.id, ci.id), title: if ci.title != "" { ci.title } else { ci.url }, url: ci.url,
-            folder_id: fl.id, space_id: sid, pinned: true, favorite: false, active: false, playing_audio: false,
-            muted: false, loading: false, split_id: "", unloaded: true, discarded: false,
-          })
-        }
-      }
+      let tabs = zan_merge_folder_tabs(fl.id, sid, live, fl.items, -1, false, force_pinned=false)
+      folders.push((shell_ui::ShellFolderItem::{ id: fl.id, name: fl.name, collapsed: fl.collapsed, parent_id: fl.parent_id }, tabs))
     }
   }
   shell_ui::ShellSpacePage::{ folders, pinned, today }
@@ -406,52 +580,11 @@ pub fn zan_store_to_shell_model(
       Some(sig) => sig.get()
       None => return []
     }
-    let out : Array[shell_ui::ShellTabItem] = []
-    let open_urls : Map[String, Bool] = Map::new()
+    let live_tabs : Array[TabItem] = []
     for tid in store.folder_tabs_signal(fid).get() {
-      let t = store.tab_signal(tid).get()
-      open_urls[zan_norm_url_for_dedup(t.url)] = true
-      if t.pinned_url != "" {
-        open_urls[zan_norm_url_for_dedup(t.pinned_url)] = true
-      }
-      out.push(shell_ui::ShellTabItem::{
-        id: t.id.to_string(),
-        title: tab_display_title(t),
-        url: t.url,
-        folder_id: fid,
-        space_id: eff_space,
-        pinned: true,
-        favorite: false,
-        active: false,
-        playing_audio: t.audible,
-        muted: t.muted,
-        loading: t.loading,
-        split_id: t.split_id,
-        unloaded: false,
-        discarded: t.discarded,
-      })
+      live_tabs.push(store.tab_signal(tid).get())
     }
-    for ci in fl.items {
-      if !open_urls.contains(zan_norm_url_for_dedup(ci.url)) {
-        out.push(shell_ui::ShellTabItem::{
-          id: zan_folder_item_id(fid, ci.id),
-          title: if ci.title != "" { ci.title } else { ci.url },
-          url: ci.url,
-          folder_id: fid,
-          space_id: eff_space,
-          pinned: true,
-          favorite: false,
-          active: false,
-          playing_audio: false,
-          muted: false,
-          loading: false,
-          split_id: "",
-          unloaded: true,
-          discarded: false,
-        })
-      }
-    }
-    out
+    zan_merge_folder_tabs(fid, eff_space, live_tabs, fl.items, -1, true)
   }
   let today_tab_ids_fn = fn() -> Array[String] {
     let tids = store.unpinned_ids.get()
@@ -550,49 +683,12 @@ pub fn zan_store_to_shell_model(
     // 2. Folder live tabs + saved folder bookmark children (unloaded pinned entries).
     for fid in store.folder_ids.get() {
       let fl = store.folder_signal(fid).get()
-      let open_urls : Map[String, Bool] = Map::new()
+      let live_tabs : Array[TabItem] = []
       for tid in store.folder_tabs_signal(fid).get() {
-        let t = store.tab_signal(tid).get()
-        open_urls[zan_norm_url_for_dedup(t.url)] = true
-        if t.pinned_url != "" {
-          open_urls[zan_norm_url_for_dedup(t.pinned_url)] = true
-        }
-        out.push(shell_ui::ShellTabItem::{
-          id: t.id.to_string(),
-          title: tab_display_title(t),
-          url: t.url,
-          folder_id: fid,
-          space_id: eff_space,
-          pinned: true,
-          favorite: false,
-          active: t.id == active_tid,
-          playing_audio: t.audible,
-          muted: t.muted,
-          loading: t.loading,
-          split_id: t.split_id,
-          unloaded: false,
-          discarded: t.discarded,
-        })
+        live_tabs.push(store.tab_signal(tid).get())
       }
-      for ci in fl.items {
-        if !open_urls.contains(zan_norm_url_for_dedup(ci.url)) {
-          out.push(shell_ui::ShellTabItem::{
-            id: zan_folder_item_id(fid, ci.id),
-            title: if ci.title != "" { ci.title } else { ci.url },
-            url: ci.url,
-            folder_id: fid,
-            space_id: eff_space,
-            pinned: true,
-            favorite: false,
-            active: false,
-            playing_audio: false,
-            muted: false,
-            loading: false,
-            split_id: "",
-            unloaded: true,
-            discarded: false,
-          })
-        }
+      for it in zan_merge_folder_tabs(fid, eff_space, live_tabs, fl.items, active_tid, true) {
+        out.push(it)
       }
     }
     // 3. Today (unpinned) live tabs.

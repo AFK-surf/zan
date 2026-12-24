@@ -1,0 +1,639 @@
+// Regression tests for in-place ordering of live tabs and saved bookmark items (`fl.items`)
+// inside folders across `model.folder_tabs`, `model.tabs`, `zan_space_page`, and rendered
+// `build_sidebar_view` / `ui::Tester` row geometry.
+
+import "lg"
+import "proto"
+import "shell_ui"
+import "ui"
+import "view"
+
+fn fto_snapshot(
+  active_tab_id : Int,
+  folders_json : String,
+  tabs_json : String,
+) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"windowId\":\"w-fto\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":\{active_tab_id},\"activeUrl\":\"https://item1.example/\",\"sidebarWidth\":240,\"hostCaps\":{\"updateSpaceV1\":true},\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[\{folders_json}],\"tabs\":[\{tabs_json}]}",
+  )
+}
+
+fn fto_model(store : SidebarStore) -> shell_ui::ShellModel {
+  zan_store_to_shell_model(
+    store,
+    fn() { false },
+    fn() { shell_ui::ExclusiveState::empty() },
+    store.url_field,
+    fn() { proto::OmniSuggestState::empty() },
+  )
+}
+
+fn fto_ids(items : Array[shell_ui::ShellTabItem]) -> Array[String] {
+  let out : Array[String] = []
+  for it in items {
+    out.push(it.id)
+  }
+  out
+}
+
+fn fto_titles(items : Array[shell_ui::ShellTabItem]) -> Array[String] {
+  let out : Array[String] = []
+  for it in items {
+    out.push(it.title)
+  }
+  out
+}
+
+fn fto_page_folder_tabs(store : SidebarStore, sid : String, fid : String) -> Array[shell_ui::ShellTabItem] {
+  let page = zan_space_page(store, sid)
+  for pair in page.folders {
+    if pair.0.id == fid {
+      return pair.1
+    }
+  }
+  []
+}
+
+fn fto_model_tabs_for_folder(model : shell_ui::ShellModel, fid : String) -> Array[shell_ui::ShellTabItem] {
+  let out : Array[shell_ui::ShellTabItem] = []
+  for it in (model.tabs)() {
+    if it.folder_id == fid {
+      out.push(it)
+    }
+  }
+  out
+}
+
+fn fto_assert_all_three_exits(
+  store : SidebarStore,
+  fid : String,
+  want_ids : Array[String],
+  want_titles : Array[String],
+  ctx : String,
+) -> Unit {
+  let model = fto_model(store)
+  let ft = (model.folder_tabs)(fid)
+  let mt = fto_model_tabs_for_folder(model, fid)
+  let pt = fto_page_folder_tabs(store, "sp-work", fid)
+  debug_assert(
+    fto_ids(ft) == want_ids,
+    ctx + " model.folder_tabs ids: got=" + fto_ids(ft).join(",") + " want=" + want_ids.join(","),
+  )
+  debug_assert(
+    fto_ids(mt) == want_ids,
+    ctx + " model.tabs ids: got=" + fto_ids(mt).join(",") + " want=" + want_ids.join(","),
+  )
+  debug_assert(
+    fto_ids(pt) == want_ids,
+    ctx + " zan_space_page ids: got=" + fto_ids(pt).join(",") + " want=" + want_ids.join(","),
+  )
+  debug_assert(
+    fto_titles(ft) == want_titles,
+    ctx + " model.folder_tabs titles: got=" + fto_titles(ft).join(",") + " want=" + want_titles.join(","),
+  )
+  debug_assert(
+    fto_titles(mt) == want_titles,
+    ctx + " model.tabs titles: got=" + fto_titles(mt).join(",") + " want=" + want_titles.join(","),
+  )
+  debug_assert(
+    fto_titles(pt) == want_titles,
+    ctx + " zan_space_page titles: got=" + fto_titles(pt).join(",") + " want=" + want_titles.join(","),
+  )
+}
+
+fn fto_assert_y_order(t : ui::Tester, labels : Array[String], ctx : String) -> Unit {
+  let mut prev_y = -1.0
+  for lbl in labels {
+    let (_, y, _, _) = t.get(view::Role::Button, label=lbl).rect
+    debug_assert(
+      y > prev_y,
+      ctx + " rendered Y order broken at " + lbl + " (y=" + y.to_string() + ", prev=" + prev_y.to_string() + ")",
+    )
+    prev_y = y
+  }
+}
+
+test "Folder tab order: activating middle, last, and first saved items keeps [1,2,3,4,5] in place and closing restores fitem" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(2401, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+    let fid = "fl-pinned"
+    let folder_json =
+      "{\"id\":\"fl-pinned\",\"name\":\"Pinned\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[" +
+      "{\"id\":\"c1\",\"title\":\"Alpha\",\"url\":\"https://alpha.example/\"}," +
+      "{\"id\":\"c2\",\"title\":\"Beta\",\"url\":\"https://beta.example/\"}," +
+      "{\"id\":\"c3\",\"title\":\"Gamma\",\"url\":\"https://gamma.example/\"}," +
+      "{\"id\":\"c4\",\"title\":\"Delta\",\"url\":\"https://delta.example/\"}," +
+      "{\"id\":\"c5\",\"title\":\"Epsilon\",\"url\":\"https://epsilon.example/\"}" +
+      "]}"
+    let f1 = zan_folder_item_id(fid, "c1")
+    let f2 = zan_folder_item_id(fid, "c2")
+    let f3 = zan_folder_item_id(fid, "c3")
+    let f4 = zan_folder_item_id(fid, "c4")
+    let f5 = zan_folder_item_id(fid, "c5")
+    let titles = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"]
+
+    // 0. All 5 unloaded.
+    store.apply_snapshot(fto_snapshot(-1, folder_json, ""))
+    t.run_for(200.0)
+    fto_assert_all_three_exits(store, fid, [f1, f2, f3, f4, f5], titles, "all-unloaded")
+    fto_assert_y_order(t, titles, "all-unloaded")
+
+    // 1. Click 3rd item (Gamma) -> host opens live tab 301 in folder with pinnedUrl=gamma.
+    t.click(view::Role::Button, label="Gamma")
+    t.draw()
+    store.apply_snapshot(
+      fto_snapshot(
+        301,
+        folder_json,
+        "{\"id\":301,\"title\":\"Gamma\",\"url\":\"https://gamma.example/\",\"pinnedUrl\":\"https://gamma.example/\",\"folderId\":\"fl-pinned\",\"pinned\":true,\"spaceId\":\"sp-work\"}",
+      ),
+    )
+    t.run_for(200.0)
+    fto_assert_all_three_exits(store, fid, [f1, f2, "301", f4, f5], titles, "activate-3rd")
+    fto_assert_y_order(t, titles, "activate-3rd")
+
+    // 2. Click 5th item (Epsilon) -> host opens live tab 302 (now live tabs are [301, 302]).
+    t.click(view::Role::Button, label="Epsilon")
+    t.draw()
+    store.apply_snapshot(
+      fto_snapshot(
+        302,
+        folder_json,
+        "{\"id\":301,\"title\":\"Gamma\",\"url\":\"https://gamma.example/\",\"pinnedUrl\":\"https://gamma.example/\",\"folderId\":\"fl-pinned\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+        "{\"id\":302,\"title\":\"Epsilon\",\"url\":\"https://epsilon.example/\",\"pinnedUrl\":\"https://epsilon.example/\",\"folderId\":\"fl-pinned\",\"pinned\":true,\"spaceId\":\"sp-work\"}",
+      ),
+    )
+    t.run_for(200.0)
+    fto_assert_all_three_exits(store, fid, [f1, f2, "301", f4, "302"], titles, "activate-5th")
+    fto_assert_y_order(t, titles, "activate-5th")
+
+    // 3. Click 1st item (Alpha) -> host opens live tab 303 (live tabs are [301, 302, 303]).
+    t.click(view::Role::Button, label="Alpha")
+    t.draw()
+    store.apply_snapshot(
+      fto_snapshot(
+        303,
+        folder_json,
+        "{\"id\":301,\"title\":\"Gamma\",\"url\":\"https://gamma.example/\",\"pinnedUrl\":\"https://gamma.example/\",\"folderId\":\"fl-pinned\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+        "{\"id\":302,\"title\":\"Epsilon\",\"url\":\"https://epsilon.example/\",\"pinnedUrl\":\"https://epsilon.example/\",\"folderId\":\"fl-pinned\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+        "{\"id\":303,\"title\":\"Alpha\",\"url\":\"https://alpha.example/\",\"pinnedUrl\":\"https://alpha.example/\",\"folderId\":\"fl-pinned\",\"pinned\":true,\"spaceId\":\"sp-work\"}",
+      ),
+    )
+    t.run_for(200.0)
+    fto_assert_all_three_exits(store, fid, ["303", f2, "301", f4, "302"], titles, "activate-1st")
+    fto_assert_y_order(t, titles, "activate-1st")
+
+    // 4. Close/unload 3rd item (tab 301) -> fitem c3 returns in place at index 2.
+    store.apply_snapshot(
+      fto_snapshot(
+        303,
+        folder_json,
+        "{\"id\":302,\"title\":\"Epsilon\",\"url\":\"https://epsilon.example/\",\"pinnedUrl\":\"https://epsilon.example/\",\"folderId\":\"fl-pinned\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+        "{\"id\":303,\"title\":\"Alpha\",\"url\":\"https://alpha.example/\",\"pinnedUrl\":\"https://alpha.example/\",\"folderId\":\"fl-pinned\",\"pinned\":true,\"spaceId\":\"sp-work\"}",
+      ),
+    )
+    t.run_for(200.0)
+    fto_assert_all_three_exits(store, fid, ["303", f2, f3, f4, "302"], titles, "close-3rd")
+    fto_assert_y_order(t, titles, "close-3rd")
+    debug_assert(t.fanout_faults().length() == 0, "folder tab order fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Folder tab order: navigated live tab stays in pinnedUrl slot and never steals or hides target saved item" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(2402, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+    let fid = "fl-nav"
+    let folder_json =
+      "{\"id\":\"fl-nav\",\"name\":\"Pinned\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[" +
+      "{\"id\":\"a\",\"title\":\"Site A\",\"url\":\"https://a.example/\"}," +
+      "{\"id\":\"b\",\"title\":\"Site B\",\"url\":\"https://b.example/\"}," +
+      "{\"id\":\"c\",\"title\":\"Site C\",\"url\":\"https://c.example/\"}" +
+      "]}"
+    let fb = zan_folder_item_id(fid, "b")
+    let fc = zan_folder_item_id(fid, "c")
+
+    // Tab 401 opened from Site A (pinnedUrl = a.example) then navigated to Site C's URL (c.example).
+    // It must remain at slot 0, and Site C's unloaded fitem must remain visible at slot 2.
+    store.apply_snapshot(
+      fto_snapshot(
+        401,
+        folder_json,
+        "{\"id\":401,\"title\":\"A navigated to C\",\"url\":\"https://c.example/\",\"pinnedUrl\":\"https://a.example/\",\"folderId\":\"fl-nav\",\"pinned\":true,\"spaceId\":\"sp-work\"}",
+      ),
+    )
+    t.run_for(200.0)
+    fto_assert_all_three_exits(
+      store,
+      fid,
+      ["401", fb, fc],
+      ["A navigated to C", "Site B", "Site C"],
+      "navigated-to-sibling-saved-url",
+    )
+    fto_assert_y_order(t, ["A navigated to C", "Site B", "Site C"], "navigated-to-sibling-saved-url")
+
+    // Tab 401 navigates to an external URL not in saved_items: still pinned at slot 0.
+    store.apply_snapshot(
+      fto_snapshot(
+        401,
+        folder_json,
+        "{\"id\":401,\"title\":\"A navigated outside\",\"url\":\"https://outside.example/page\",\"pinnedUrl\":\"https://a.example/\",\"folderId\":\"fl-nav\",\"pinned\":true,\"spaceId\":\"sp-work\"}",
+      ),
+    )
+    t.run_for(200.0)
+    fto_assert_all_three_exits(
+      store,
+      fid,
+      ["401", fb, fc],
+      ["A navigated outside", "Site B", "Site C"],
+      "navigated-outside",
+    )
+    fto_assert_y_order(t, ["A navigated outside", "Site B", "Site C"], "navigated-outside")
+    t.dispose()
+  })
+}
+
+test "Folder tab order: duplicate live tabs are both preserved and duplicate saved URLs leave no dead fitem" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(2403, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let fid = "fl-dup"
+    // Case A: 2 live tabs for the same saved URL -> both live tabs stay at that slot, neither dropped.
+    let folder_a =
+      "{\"id\":\"fl-dup\",\"name\":\"Pinned\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[" +
+      "{\"id\":\"x\",\"title\":\"First\",\"url\":\"https://first.example/\"}," +
+      "{\"id\":\"y\",\"title\":\"Second\",\"url\":\"https://second.example/\"}," +
+      "{\"id\":\"z\",\"title\":\"Third\",\"url\":\"https://third.example/\"}" +
+      "]}"
+    store.apply_snapshot(
+      fto_snapshot(
+        501,
+        folder_a,
+        "{\"id\":501,\"title\":\"Second Live 1\",\"url\":\"https://second.example/\",\"pinnedUrl\":\"https://second.example/\",\"folderId\":\"fl-dup\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+        "{\"id\":502,\"title\":\"Second Live 2\",\"url\":\"https://second.example/\",\"pinnedUrl\":\"https://second.example/\",\"folderId\":\"fl-dup\",\"pinned\":true,\"spaceId\":\"sp-work\"}",
+      ),
+    )
+    fto_assert_all_three_exits(
+      store,
+      fid,
+      [zan_folder_item_id(fid, "x"), "501", "502", zan_folder_item_id(fid, "z")],
+      ["First", "Second Live 1", "Second Live 2", "Third"],
+      "two-live-tabs-same-saved-url",
+    )
+
+    // Case B: duplicate saved URLs in saved_items with 1 live tab -> no extra dead fitem emitted.
+    let folder_b =
+      "{\"id\":\"fl-dup\",\"name\":\"Pinned\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[" +
+      "{\"id\":\"d1\",\"title\":\"Dup One\",\"url\":\"https://dup.example\"}," +
+      "{\"id\":\"d2\",\"title\":\"Dup Two\",\"url\":\"HTTPS://DUP.EXAMPLE/\"}," +
+      "{\"id\":\"o1\",\"title\":\"Other\",\"url\":\"https://other.example/\"}" +
+      "]}"
+    store.apply_snapshot(
+      fto_snapshot(
+        503,
+        folder_b,
+        "{\"id\":503,\"title\":\"Dup Live\",\"url\":\"https://dup.example/\",\"pinnedUrl\":\"https://dup.example/\",\"folderId\":\"fl-dup\",\"pinned\":true,\"spaceId\":\"sp-work\"}",
+      ),
+    )
+    fto_assert_all_three_exits(
+      store,
+      fid,
+      ["503", zan_folder_item_id(fid, "o1")],
+      ["Dup Live", "Other"],
+      "duplicate-saved-urls-dedup",
+    )
+  })
+}
+
+test "Folder tab order: split view pair stays contiguous inside saved folder and renders side-by-side" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(2404, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+    let fid = "fl-split"
+    let folder_json =
+      "{\"id\":\"fl-split\",\"name\":\"Pinned\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[" +
+      "{\"id\":\"s1\",\"title\":\"Top Item\",\"url\":\"https://top.example/\"}," +
+      "{\"id\":\"s2\",\"title\":\"Split Left\",\"url\":\"https://left.example/\"}," +
+      "{\"id\":\"s3\",\"title\":\"Middle Item\",\"url\":\"https://mid.example/\"}," +
+      "{\"id\":\"s4\",\"title\":\"Split Right\",\"url\":\"https://right.example/\"}," +
+      "{\"id\":\"s5\",\"title\":\"Bottom Item\",\"url\":\"https://bot.example/\"}" +
+      "]}"
+    store.apply_snapshot(
+      fto_snapshot(
+        601,
+        folder_json,
+        "{\"id\":601,\"title\":\"Split Left\",\"url\":\"https://left.example/\",\"pinnedUrl\":\"https://left.example/\",\"folderId\":\"fl-split\",\"pinned\":true,\"inSplit\":true,\"splitId\":\"sp-f\",\"spaceId\":\"sp-work\"}," +
+        "{\"id\":602,\"title\":\"Split Right\",\"url\":\"https://right.example/\",\"pinnedUrl\":\"https://right.example/\",\"folderId\":\"fl-split\",\"pinned\":true,\"inSplit\":true,\"splitId\":\"sp-f\",\"spaceId\":\"sp-work\"}",
+      ),
+    )
+    t.run_for(200.0)
+    // Split pair [601, 602] binds at slot 1 (Split Left), suppresses slot 3 (Split Right) fitem,
+    // and stays contiguous so `push_grouped_tab_keys` emits one `fsp:601|602` row.
+    fto_assert_all_three_exits(
+      store,
+      fid,
+      [zan_folder_item_id(fid, "s1"), "601", "602", zan_folder_item_id(fid, "s3"), zan_folder_item_id(fid, "s5")],
+      ["Top Item", "Split Left", "Split Right", "Middle Item", "Bottom Item"],
+      "split-pair-in-saved-folder",
+    )
+    let (_, top_y, _, _) = t.get(view::Role::Button, label="Top Item").rect
+    let (lx, ly, lw, _) = t.get(view::Role::Button, label="Split Left").rect
+    let (rx, ry, _, _) = t.get(view::Role::Button, label="Split Right").rect
+    let (_, mid_y, _, _) = t.get(view::Role::Button, label="Middle Item").rect
+    let (_, bot_y, _, _) = t.get(view::Role::Button, label="Bottom Item").rect
+    debug_assert((ly - ry).abs() < 1.0 && lx + lw <= rx + 0.5, "folder split pair renders side-by-side")
+    debug_assert(top_y < ly && ly < mid_y && mid_y < bot_y, "folder rows stay in Top -> Split -> Middle -> Bottom Y order")
+    t.dispose()
+  })
+}
+
+test "Folder tab order: empty fl.items preserves TabStripModel order and extra unmatched live tabs append after saved items" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(2405, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+
+    // 1. Plain folder with empty `items` keeps exact live TabStripModel order.
+    let plain_folder = "{\"id\":\"fl-plain\",\"name\":\"Plain\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[]}"
+    store.apply_snapshot(
+      fto_snapshot(
+        702,
+        plain_folder,
+        "{\"id\":701,\"title\":\"Live One\",\"url\":\"https://one.example/\",\"folderId\":\"fl-plain\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+        "{\"id\":702,\"title\":\"Live Two\",\"url\":\"https://two.example/\",\"folderId\":\"fl-plain\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+        "{\"id\":703,\"title\":\"Live Three\",\"url\":\"https://three.example/\",\"folderId\":\"fl-plain\",\"pinned\":true,\"spaceId\":\"sp-work\"}",
+      ),
+    )
+    t.run_for(200.0)
+    fto_assert_all_three_exits(store, "fl-plain", ["701", "702", "703"], ["Live One", "Live Two", "Live Three"], "plain-empty-items")
+    fto_assert_y_order(t, ["Live One", "Live Two", "Live Three"], "plain-empty-items")
+
+    // 2. Folder with saved items + an extra unmatched live tab (e.g. dragged in):
+    //    saved items keep indices 0..N-1 untouched, unmatched live tab appends at the end.
+    let mixed_folder =
+      "{\"id\":\"fl-mixed\",\"name\":\"Pinned\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[" +
+      "{\"id\":\"m1\",\"title\":\"Saved One\",\"url\":\"https://m1.example/\"}," +
+      "{\"id\":\"m2\",\"title\":\"Saved Two\",\"url\":\"https://m2.example/\"}" +
+      "]}"
+    store.apply_snapshot(
+      fto_snapshot(
+        710,
+        mixed_folder,
+        "{\"id\":710,\"title\":\"Extra Dragged\",\"url\":\"https://extra.example/\",\"folderId\":\"fl-mixed\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+        "{\"id\":711,\"title\":\"Saved Two\",\"url\":\"https://m2.example/\",\"pinnedUrl\":\"https://m2.example/\",\"folderId\":\"fl-mixed\",\"pinned\":true,\"spaceId\":\"sp-work\"}",
+      ),
+    )
+    t.run_for(200.0)
+    fto_assert_all_three_exits(
+      store,
+      "fl-mixed",
+      [zan_folder_item_id("fl-mixed", "m1"), "711", "710"],
+      ["Saved One", "Saved Two", "Extra Dragged"],
+      "extra-live-tab-appended-after-saved",
+    )
+    fto_assert_y_order(t, ["Saved One", "Saved Two", "Extra Dragged"], "extra-live-tab-appended-after-saved")
+    t.dispose()
+  })
+}
+
+test "Folder tab order: split view pair stays anchored at earliest slot across swapSplitPanes" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(2406, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+    let fid = "fl-swap"
+    let folder_json =
+      "{\"id\":\"fl-swap\",\"name\":\"Pinned\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[" +
+      "{\"id\":\"a\",\"title\":\"Site A\",\"url\":\"https://a.example/\"}," +
+      "{\"id\":\"b\",\"title\":\"Site B\",\"url\":\"https://b.example/\"}," +
+      "{\"id\":\"c\",\"title\":\"Site C\",\"url\":\"https://c.example/\"}" +
+      "]}"
+    let fb = zan_folder_item_id(fid, "b")
+
+    // Both Pass 1 (with pinnedUrl) and Pass 2 (empty pinnedUrl, matched by url):
+    for use_pinned_url in [true, false] {
+      let pu_a = if use_pinned_url { ",\"pinnedUrl\":\"https://a.example/\"" } else { "" }
+      let pu_c = if use_pinned_url { ",\"pinnedUrl\":\"https://c.example/\"" } else { "" }
+      let tag = if use_pinned_url { "pass1" } else { "pass2" }
+
+      // Before swap: [L(A) | R(C)] -> anchored at slot 0: [L, R, fitem:b].
+      store.apply_snapshot(
+        fto_snapshot(
+          801,
+          folder_json,
+          "{\"id\":801,\"title\":\"Pane A\",\"url\":\"https://a.example/\"\{pu_a},\"folderId\":\"fl-swap\",\"pinned\":true,\"inSplit\":true,\"splitId\":\"sp-swap\",\"spaceId\":\"sp-work\"}," +
+          "{\"id\":802,\"title\":\"Pane C\",\"url\":\"https://c.example/\"\{pu_c},\"folderId\":\"fl-swap\",\"pinned\":true,\"inSplit\":true,\"splitId\":\"sp-swap\",\"spaceId\":\"sp-work\"}",
+        ),
+      )
+      t.run_for(200.0)
+      fto_assert_all_three_exits(store, fid, ["801", "802", fb], ["Pane A", "Pane C", "Site B"], tag + "-before-swap")
+      let (_, ay1, _, _) = t.get(view::Role::Button, label="Pane A").rect
+      let (_, cy1, _, _) = t.get(view::Role::Button, label="Pane C").rect
+      let (_, by1, _, _) = t.get(view::Role::Button, label="Site B").rect
+      debug_assert((ay1 - cy1).abs() < 1.0 && ay1 < by1, tag + "-before-swap: split pair sits above Site B")
+
+      // After swapSplitPanes: [R(C) | L(A)] -> MUST stay anchored at slot 0: [R, L, fitem:b], never jump behind Site B.
+      store.apply_snapshot(
+        fto_snapshot(
+          802,
+          folder_json,
+          "{\"id\":802,\"title\":\"Pane C\",\"url\":\"https://c.example/\"\{pu_c},\"folderId\":\"fl-swap\",\"pinned\":true,\"inSplit\":true,\"splitId\":\"sp-swap\",\"spaceId\":\"sp-work\"}," +
+          "{\"id\":801,\"title\":\"Pane A\",\"url\":\"https://a.example/\"\{pu_a},\"folderId\":\"fl-swap\",\"pinned\":true,\"inSplit\":true,\"splitId\":\"sp-swap\",\"spaceId\":\"sp-work\"}",
+        ),
+      )
+      t.run_for(200.0)
+      fto_assert_all_three_exits(store, fid, ["802", "801", fb], ["Pane C", "Pane A", "Site B"], tag + "-after-swap")
+      let (_, cy2, _, _) = t.get(view::Role::Button, label="Pane C").rect
+      let (_, ay2, _, _) = t.get(view::Role::Button, label="Pane A").rect
+      let (_, by2, _, _) = t.get(view::Role::Button, label="Site B").rect
+      debug_assert((cy2 - ay2).abs() < 1.0 && cy2 < by2, tag + "-after-swap: swapped split pair stays anchored above Site B")
+    }
+    t.dispose()
+  })
+}
+
+test "Folder tab order: Library Space drag inside saved folder suppresses aim line and is no-op on commit" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(2407, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let folders_json =
+      "{\"id\":\"fl-saved\",\"name\":\"Saved Pinned\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[" +
+      "{\"id\":\"c1\",\"title\":\"Alpha\",\"url\":\"https://alpha.example/\"}," +
+      "{\"id\":\"c2\",\"title\":\"Beta\",\"url\":\"https://beta.example/\"}," +
+      "{\"id\":\"c3\",\"title\":\"Gamma\",\"url\":\"https://gamma.example/\"}" +
+      "]}"
+    let tabs_json =
+      "{\"id\":901,\"title\":\"Alpha\",\"url\":\"https://alpha.example/\",\"pinnedUrl\":\"https://alpha.example/\",\"folderId\":\"fl-saved\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+      "{\"id\":902,\"title\":\"Gamma\",\"url\":\"https://gamma.example/\",\"pinnedUrl\":\"https://gamma.example/\",\"folderId\":\"fl-saved\",\"pinned\":true,\"spaceId\":\"sp-work\"}"
+    store.apply_snapshot(fto_snapshot(901, folders_json, tabs_json))
+    debug_assert(zan_space_can_edit(store, "sp-work"), "sp-work must be editable for Library drag test")
+
+    // 1. Direct LibTabDrag aim_line & commit state check (both before_flag=true and before_flag=false).
+    let drag = LibTabDrag::new()
+    let col_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let r1_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let r2_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let unit_t = ui::Tester::tree(fn(root) {
+      let col = root.box(fn(c : view::View) {
+        let _ = c.width(view::Live::Is(Some(240.0))).height(view::Live::Is(Some(300.0)))
+        let r1 = c.box(fn(v : view::View) {
+          let _ = v.width(view::Live::Is(Some(220.0))).height(view::Live::Is(Some(32.0)))
+        })
+        let r2 = c.box(fn(v : view::View) {
+          let _ = v.width(view::Live::Is(Some(220.0))).height(view::Live::Is(Some(32.0)))
+        })
+        r1_ref.v = Some(r1)
+        r2_ref.v = Some(r2)
+      })
+      col_ref.v = Some(col)
+    }, w=300.0, h=400.0, theme=lg::ui_theme)
+    unit_t.draw()
+    guard col_ref.v is Some(col_v) && r1_ref.v is Some(r1_v) && r2_ref.v is Some(r2_v) else { panic("missing views") }
+    drag.cols.v["sp-work"] = col_v
+    drag.tabs.v["sp-work:901"] = LibTabDropRow::{ tid: 901, sid: "sp-work", section: "folder", folder_id: "fl-saved", v: r1_v }
+    drag.tabs.v["sp-work:902"] = LibTabDropRow::{ tid: 902, sid: "sp-work", section: "folder", folder_id: "fl-saved", v: r2_v }
+    let (r1x, r1y, r1w, r1h) = r1_v.placed_window_now()
+    let (r2x, r2y, r2w, r2h) = r2_v.placed_window_now()
+
+    // Drag 902 onto top half of 901 (before_flag=true) and bottom half of 902 (before_flag=false).
+    drag.start(902, "Gamma", "https://gamma.example/", "sp-work", "fl-saved", true, r2x + r2w * 0.5, r2y + r2h * 0.5)
+    drag.update_aim(store, r1x + r1w * 0.5, r1y + 4.0)
+    debug_assert(!drag.aim_line.untracked().3, "intra-saved-folder drag (before) must suppress aim_line")
+    debug_assert(drag.aim_space.untracked() == "" && drag.aim_folder.untracked() == "" && drag.aim_before.untracked() == 0, "intra-saved-folder drag clears aim")
+    drag.update_aim(store, r2x + r2w * 0.5, r2y + r2h - 2.0)
+    debug_assert(!drag.aim_line.untracked().3 && drag.aim_space.untracked() == "", "intra-saved-folder drag (after) also clears aim")
+    calls.clear()
+    drag.commit(store)
+    debug_assert(calls.length() == 0, "intra-saved-folder commit emits no moveTab or moveTabToFolder: " + calls.join(","))
+
+    // Commit defensive guard: even if aim_before were set directly on a saved folder, commit never emits moveTab.
+    drag.start(902, "Gamma", "https://gamma.example/", "sp-work", "fl-saved", true, 0.0, 0.0)
+    drag.aim_space.set("sp-work")
+    drag.aim_kind.set("folder")
+    drag.aim_folder.set("fl-saved")
+    drag.aim_before.set(901)
+    calls.clear()
+    drag.commit(store)
+    debug_assert(calls.length() == 0, "commit guard blocks moveTab inside saved folder: " + calls.join(","))
+    unit_t.dispose()
+
+    // 2. End-to-end Library Spaces column drag inside saved folder emits zero RPCs.
+    let t = lib_tester(store, 960.0)
+    t.draw()
+    lib_cols_open(t)
+    let col = t.get(view::Role::Group, label="Space Work Column")
+    let (ax, ay, aw, _) = t.get(view::Role::Button, label="Alpha", within=col).rect
+    let (gx, gy, gw, gh) = t.get(view::Role::Button, label="Gamma", within=col).rect
+    calls.clear()
+    t.drag(gx + gw * 0.5, gy + gh * 0.5, ax + aw * 0.5, ay + 4.0, steps=10)
+    t.run_for(200.0)
+    debug_assert(calls.length() == 0, "end-to-end Library drag inside saved folder is a no-op: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Folder tab order: Library Space drag from Today onto saved folder row drops into folder without moveTab, while plain folder still reorders" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(2408, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let folders_json =
+      "{\"id\":\"fl-saved\",\"name\":\"Saved Pinned\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[" +
+      "{\"id\":\"c1\",\"title\":\"Alpha\",\"url\":\"https://alpha.example/\"}," +
+      "{\"id\":\"c2\",\"title\":\"Beta\",\"url\":\"https://beta.example/\"}" +
+      "]}," +
+      "{\"id\":\"fl-plain\",\"name\":\"Plain Folder\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[]}"
+    let tabs_json =
+      "{\"id\":911,\"title\":\"Alpha\",\"url\":\"https://alpha.example/\",\"pinnedUrl\":\"https://alpha.example/\",\"folderId\":\"fl-saved\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+      "{\"id\":912,\"title\":\"Plain One\",\"url\":\"https://p1.example/\",\"folderId\":\"fl-plain\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+      "{\"id\":913,\"title\":\"Plain Two\",\"url\":\"https://p2.example/\",\"folderId\":\"fl-plain\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+      "{\"id\":914,\"title\":\"Loose Today\",\"url\":\"https://loose.example/\",\"folderId\":\"\",\"pinned\":false,\"spaceId\":\"sp-work\"}"
+    store.apply_snapshot(fto_snapshot(914, folders_json, tabs_json))
+    debug_assert(zan_space_can_edit(store, "sp-work"), "sp-work must be editable for Library drag test")
+
+    // 1. Direct LibTabDrag check: Today -> saved folder row degrades to folder container drop (aim_line.3 == false, aim_before == 0).
+    let drag = LibTabDrag::new()
+    let col_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let saved_row_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let p1_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let p2_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let unit_t = ui::Tester::tree(fn(root) {
+      let col = root.box(fn(c : view::View) {
+        let _ = c.width(view::Live::Is(Some(240.0))).height(view::Live::Is(Some(300.0)))
+        let sr = c.box(fn(v : view::View) {
+          let _ = v.width(view::Live::Is(Some(220.0))).height(view::Live::Is(Some(32.0)))
+        })
+        let p1 = c.box(fn(v : view::View) {
+          let _ = v.width(view::Live::Is(Some(220.0))).height(view::Live::Is(Some(32.0)))
+        })
+        let p2 = c.box(fn(v : view::View) {
+          let _ = v.width(view::Live::Is(Some(220.0))).height(view::Live::Is(Some(32.0)))
+        })
+        saved_row_ref.v = Some(sr)
+        p1_ref.v = Some(p1)
+        p2_ref.v = Some(p2)
+      })
+      col_ref.v = Some(col)
+    }, w=300.0, h=400.0, theme=lg::ui_theme)
+    unit_t.draw()
+    guard col_ref.v is Some(col_v) && saved_row_ref.v is Some(sr_v) && p1_ref.v is Some(p1_v) && p2_ref.v is Some(p2_v) else { panic("missing views") }
+    drag.cols.v["sp-work"] = col_v
+    drag.tabs.v["sp-work:911"] = LibTabDropRow::{ tid: 911, sid: "sp-work", section: "folder", folder_id: "fl-saved", v: sr_v }
+    drag.tabs.v["sp-work:912"] = LibTabDropRow::{ tid: 912, sid: "sp-work", section: "folder", folder_id: "fl-plain", v: p1_v }
+    drag.tabs.v["sp-work:913"] = LibTabDropRow::{ tid: 913, sid: "sp-work", section: "folder", folder_id: "fl-plain", v: p2_v }
+    let (srx, sry, srw, _) = sr_v.placed_window_now()
+    let (p1x, p1y, p1w, _) = p1_v.placed_window_now()
+    let (p2x, p2y, p2w, p2h) = p2_v.placed_window_now()
+
+    drag.start(914, "Loose Today", "https://loose.example/", "sp-work", "", false, 100.0, 260.0)
+    drag.update_aim(store, srx + srw * 0.5, sry + 4.0)
+    debug_assert(drag.aim_kind.untracked() == "folder", "Today -> saved folder row degrades to aim_kind=folder")
+    debug_assert(drag.aim_folder.untracked() == "fl-saved", "Today -> saved folder row targets fl-saved")
+    debug_assert(drag.aim_before.untracked() == 0, "Today -> saved folder row sets aim_before=0")
+    debug_assert(!drag.aim_line.untracked().3, "Today -> saved folder row suppresses insertion line")
+    calls.clear()
+    drag.commit(store)
+    debug_assert(
+      calls == ["moveTabToFolder:{\"id\":914,\"folderId\":\"fl-saved\",\"spaceId\":\"sp-work\"}"],
+      "Today -> saved folder row emits only moveTabToFolder: " + calls.join(","),
+    )
+
+    // Plain folder (empty items) still draws insertion line and emits moveTab.
+    drag.start(913, "Plain Two", "https://p2.example/", "sp-work", "fl-plain", true, p2x + p2w * 0.5, p2y + p2h * 0.5)
+    drag.update_aim(store, p1x + p1w * 0.5, p1y + 4.0)
+    debug_assert(drag.aim_line.untracked().3, "plain folder drag still draws insertion line")
+    debug_assert(drag.aim_folder.untracked() == "fl-plain" && drag.aim_before.untracked() == 912, "plain folder drag aims before 912")
+    calls.clear()
+    drag.commit(store)
+    debug_assert(
+      calls == ["moveTab:{\"id\":913,\"beforeId\":912}"],
+      "plain folder drag still emits moveTab: " + calls.join(","),
+    )
+    unit_t.dispose()
+
+    // 2. End-to-end Library Spaces column drags: Today -> saved folder row & plain folder reorder.
+    let t = lib_tester(store, 960.0)
+    t.draw()
+    lib_cols_open(t)
+    let col = t.get(view::Role::Group, label="Space Work Column")
+    let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Loose Today", within=col).rect
+    let (ax, ay, aw, _) = t.get(view::Role::Button, label="Alpha", within=col).rect
+    calls.clear()
+    t.drag(lx + lw * 0.5, ly + lh * 0.5, ax + aw * 0.5, ay + 4.0, steps=12)
+    t.run_for(200.0)
+    debug_assert(
+      calls == ["moveTabToFolder:{\"id\":914,\"folderId\":\"fl-saved\",\"spaceId\":\"sp-work\"}"],
+      "end-to-end Today -> saved folder row emits only moveTabToFolder: " + calls.join(","),
+    )
+
+    let (e1x, e1y, e1w, _) = t.get(view::Role::Button, label="Plain One", within=col).rect
+    let (e2x, e2y, e2w, e2h) = t.get(view::Role::Button, label="Plain Two", within=col).rect
+    calls.clear()
+    t.drag(e2x + e2w * 0.5, e2y + e2h * 0.5, e1x + e1w * 0.5, e1y + 4.0, steps=12)
+    t.run_for(200.0)
+    debug_assert(
+      calls == ["moveTab:{\"id\":913,\"beforeId\":912}"],
+      "end-to-end plain folder drag still reorders: " + calls.join(","),
+    )
+    t.dispose()
+  })
+}
