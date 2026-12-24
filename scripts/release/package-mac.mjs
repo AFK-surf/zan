@@ -52,6 +52,21 @@ export const MAC_APP_ICON_NAME = "Zan";
 export const MAC_HELPER_ENTITLEMENTS_PATH = path.join(scriptDir, "entitlements-mac.plist");
 export const MAC_HELPER_UTILITY_ENTITLEMENTS_PATH = path.join(scriptDir, "entitlements-mac-helper-utility.plist");
 
+// Exact 11-entry macOS Helpers/ inventory verified against notarized Chromium M159 build 51450239900.
+export const EXPECTED_MAC_HELPER_ENTRIES = Object.freeze([
+  "Chromium Helper.app",
+  "Chromium Helper (Aperitif).app",
+  "Chromium Helper (GPU).app",
+  "Chromium Helper (Renderer).app",
+  "Chromium Helper (Aperitif GPU).app",
+  "Chromium Helper (Aperitif Renderer).app",
+  "Chromium Helper (Alerts).app",
+  "Chromium Helper (Aperitif Alerts).app",
+  "app_mode_loader",
+  "chrome_crashpad_handler",
+  "web_app_shortcut_copier",
+]);
+
 const MAC_UTILITY_HELPER_APP_RE = /^.+ Helper(?: \(Aperitif\))?\.app$/;
 
 // Utility helpers host third-party dynamically loaded CDM modules signed by a different Apple Team ID
@@ -209,7 +224,15 @@ export function assertSignedMacHelperEntitlements(
 
 export function verifySignedMacHelpersDir(
   helpersDir,
-  { appTeam, readTeam, readEntitlementsXml, isDeveloperId = true, jitEntitlements = null, utilityEntitlements = null } = {},
+  {
+    appTeam,
+    readTeam,
+    readEntitlementsXml,
+    isDeveloperId = true,
+    jitEntitlements = null,
+    utilityEntitlements = null,
+    expectedEntries = EXPECTED_MAC_HELPER_ENTRIES,
+  } = {},
 ) {
   if (!isDeveloperId) {
     return { checkedUtilityHelpers: 0, checkedRendererGpuHelpers: 0, checkedOtherAppHelpers: 0, checkedStandaloneBinaries: 0 };
@@ -217,20 +240,49 @@ export function verifySignedMacHelpersDir(
   if (!helpersDir || !fs.existsSync(helpersDir) || !fs.statSync(helpersDir).isDirectory()) {
     throw new Error(`Missing signed macOS Helpers directory: ${JSON.stringify(helpersDir || "")}`);
   }
+  const expectedSet = expectedEntries === null ? null : new Set(expectedEntries);
+  const entries = fs.readdirSync(helpersDir).sort();
+  const actualSet = new Set(entries);
   let checkedUtilityHelpers = 0, checkedRendererGpuHelpers = 0, checkedOtherAppHelpers = 0, checkedStandaloneBinaries = 0;
-  for (const entry of fs.readdirSync(helpersDir)) {
+  for (const entry of entries) {
     const helperFull = path.join(helpersDir, entry);
     const st = fs.lstatSync(helperFull);
-    if (st.isDirectory() && entry.endsWith(".app")) {
+    if (st.isSymbolicLink()) {
+      throw new Error(`Unexpected symlink in signed macOS Helpers directory: ${helperFull}`);
+    }
+    if (st.isDirectory()) {
+      if (!entry.endsWith(".app")) {
+        throw new Error(`Unexpected non-.app directory in signed macOS Helpers directory: ${helperFull}`);
+      }
+      if (expectedSet && !expectedSet.has(entry)) {
+        throw new Error(`Unexpected helper .app in signed macOS Helpers directory: ${entry}`);
+      }
       if (!appTeam || readTeam(helperFull) !== appTeam) throw new Error(`Signing team mismatch: ${helperFull}`);
       assertSignedMacHelperEntitlements(entry, readEntitlementsXml(helperFull), { jitEntitlements, utilityEntitlements });
       if (entry.includes("Renderer") || entry.includes("GPU")) checkedRendererGpuHelpers += 1;
       else if (MAC_UTILITY_HELPER_APP_RE.test(entry)) checkedUtilityHelpers += 1;
       else checkedOtherAppHelpers += 1;
-    } else if (st.isFile() && (st.mode & 0o111) !== 0) {
+    } else if (st.isFile()) {
+      if (entry.endsWith(".app")) {
+        throw new Error(`Expected .app helper to be a directory in signed macOS Helpers directory: ${helperFull}`);
+      }
+      if ((st.mode & 0o111) === 0) {
+        throw new Error(`Unexpected non-executable file in signed macOS Helpers directory: ${helperFull}`);
+      }
+      if (expectedSet && !expectedSet.has(entry)) {
+        throw new Error(`Unexpected standalone binary in signed macOS Helpers directory: ${entry}`);
+      }
       if (!appTeam || readTeam(helperFull) !== appTeam) throw new Error(`Signing team mismatch: ${helperFull}`);
       assertSignedMacHelperEntitlements(entry, readEntitlementsXml(helperFull), { isStandaloneBinary: true });
       checkedStandaloneBinaries += 1;
+    } else {
+      throw new Error(`Unexpected filesystem entry in signed macOS Helpers directory: ${helperFull}`);
+    }
+  }
+  if (expectedSet) {
+    const missing = [...expectedSet].filter((e) => !actualSet.has(e)).sort();
+    if (missing.length > 0) {
+      throw new Error(`Missing expected macOS helper(s) in ${helpersDir}: ${missing.join(", ")}`);
     }
   }
   if (checkedUtilityHelpers < 1) throw new Error(`Expected at least one utility helper .app in ${helpersDir}`);

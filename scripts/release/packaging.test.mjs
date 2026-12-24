@@ -18,6 +18,7 @@ import {
 } from "./native-host-check.mjs";
 import {
   EXPECTED_MAC_GPU_EXPORTS,
+  EXPECTED_MAC_HELPER_ENTRIES,
   MAC_APP_ICON_ASSETS_PATH,
   MAC_APP_ICON_BUNDLE_PATH,
   MAC_APP_ICON_NAME,
@@ -2909,12 +2910,27 @@ test("assertSignedMacHelperEntitlements enforces exact entitlement dictionaries 
   assert.throws(() => assertSignedMacHelperEntitlements("", ""), /Expected macOS helper name/);
 });
 
-test("verifySignedMacHelpersDir validates full 11-entry M159 Helpers/ set and fails closed on missing dir, missing roles, or standalone binary violations", () => {
+test("verifySignedMacHelpersDir validates exact 11-entry M159 Helpers/ set and fails closed on missing, rogue, symlink, non-exec, or role violations", () => {
   const wrapPlist = (body) =>
     `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0">${body}</plist>`;
   const jitXml = fs.readFileSync(MAC_HELPER_ENTITLEMENTS_PATH, "utf8");
   const utilityXml = fs.readFileSync(MAC_HELPER_UTILITY_ENTITLEMENTS_PATH, "utf8");
   const emptyDictXml = wrapPlist("<dict/>");
+
+  assert.equal(EXPECTED_MAC_HELPER_ENTRIES.length, 11);
+  assert.deepEqual([...EXPECTED_MAC_HELPER_ENTRIES].sort(), [
+    "Chromium Helper (Alerts).app",
+    "Chromium Helper (Aperitif Alerts).app",
+    "Chromium Helper (Aperitif GPU).app",
+    "Chromium Helper (Aperitif Renderer).app",
+    "Chromium Helper (Aperitif).app",
+    "Chromium Helper (GPU).app",
+    "Chromium Helper (Renderer).app",
+    "Chromium Helper.app",
+    "app_mode_loader",
+    "chrome_crashpad_handler",
+    "web_app_shortcut_copier",
+  ].sort());
 
   // 1. Fail-closed on empty or nonexistent helpersDir.
   assert.throws(
@@ -2954,8 +2970,6 @@ test("verifySignedMacHelpersDir validates full 11-entry M159 Helpers/ set and fa
       fs.writeFileSync(binPath, "#!/bin/sh\n");
       fs.chmodSync(binPath, 0o755);
     }
-    // Non-executable regular file should be ignored cleanly.
-    fs.writeFileSync(path.join(helpersDir, "README.txt"), "non-exec");
 
     const xmlByName = new Map([
       ["Chromium Helper.app", utilityXml],
@@ -2971,11 +2985,16 @@ test("verifySignedMacHelpersDir validates full 11-entry M159 Helpers/ set and fa
       ["web_app_shortcut_copier", "   \n"],
     ]);
 
-    const summary = verifySignedMacHelpersDir(helpersDir, {
-      appTeam: "D9AAN3VJK8",
-      readTeam: () => "D9AAN3VJK8",
-      readEntitlementsXml: (p) => xmlByName.get(path.basename(p)) ?? "",
-    });
+    const verify = (dir, extra = {}) =>
+      verifySignedMacHelpersDir(dir, {
+        appTeam: "D9AAN3VJK8",
+        readTeam: () => "D9AAN3VJK8",
+        readEntitlementsXml: (p) => xmlByName.get(path.basename(p)) ?? "",
+        ...extra,
+      });
+
+    // Exact 11 entries pass.
+    const summary = verify(helpersDir);
     assert.deepEqual(summary, {
       checkedUtilityHelpers: 2,
       checkedRendererGpuHelpers: 4,
@@ -2986,9 +3005,7 @@ test("verifySignedMacHelpersDir validates full 11-entry M159 Helpers/ set and fa
     // Standalone binary with unexpected entitlement must fail.
     assert.throws(
       () =>
-        verifySignedMacHelpersDir(helpersDir, {
-          appTeam: "D9AAN3VJK8",
-          readTeam: () => "D9AAN3VJK8",
+        verify(helpersDir, {
           readEntitlementsXml: (p) =>
             path.basename(p) === "chrome_crashpad_handler" ? utilityXml : (xmlByName.get(path.basename(p)) ?? ""),
         }),
@@ -2998,15 +3015,65 @@ test("verifySignedMacHelpersDir validates full 11-entry M159 Helpers/ set and fa
     // Standalone binary with wrong Team ID must fail.
     assert.throws(
       () =>
-        verifySignedMacHelpersDir(helpersDir, {
-          appTeam: "D9AAN3VJK8",
+        verify(helpersDir, {
           readTeam: (p) => (path.basename(p) === "app_mode_loader" ? "WRONGTEAM1" : "D9AAN3VJK8"),
-          readEntitlementsXml: (p) => xmlByName.get(path.basename(p)) ?? "",
         }),
       /Signing team mismatch:.*app_mode_loader/,
     );
 
-    // Missing utility helper .app must fail.
+    // Missing 1 of the 11 expected entries must fail.
+    const missingDir = path.join(tmp, "MissingOne");
+    fs.cpSync(helpersDir, missingDir, { recursive: true });
+    fs.rmSync(path.join(missingDir, "web_app_shortcut_copier"));
+    assert.throws(() => verify(missingDir), /Missing expected macOS helper\(s\).*web_app_shortcut_copier/);
+
+    // Extra rogue .app must fail.
+    const rogueAppDir = path.join(tmp, "RogueApp");
+    fs.cpSync(helpersDir, rogueAppDir, { recursive: true });
+    fs.mkdirSync(path.join(rogueAppDir, "Chromium Helper (Rogue).app"), { recursive: true });
+    assert.throws(() => verify(rogueAppDir), /Unexpected helper \.app.*Chromium Helper \(Rogue\)\.app/);
+
+    // Extra rogue standalone binary must fail.
+    const rogueBinDir = path.join(tmp, "RogueBin");
+    fs.cpSync(helpersDir, rogueBinDir, { recursive: true });
+    const rogueBin = path.join(rogueBinDir, "rogue_helper");
+    fs.writeFileSync(rogueBin, "#!/bin/sh\n");
+    fs.chmodSync(rogueBin, 0o755);
+    assert.throws(() => verify(rogueBinDir), /Unexpected standalone binary.*rogue_helper/);
+
+    // Symlink in Helpers/ must fail (even when replacing an expected entry name).
+    const symlinkDir = path.join(tmp, "SymlinkHelper");
+    fs.cpSync(helpersDir, symlinkDir, { recursive: true });
+    fs.rmSync(path.join(symlinkDir, "app_mode_loader"));
+    fs.symlinkSync("/bin/sh", path.join(symlinkDir, "app_mode_loader"));
+    assert.throws(() => verify(symlinkDir), /Unexpected symlink.*app_mode_loader/);
+
+    // Non-executable regular file must fail (both extra file and chmod 0o644 on expected binary).
+    const nonExecExtraDir = path.join(tmp, "NonExecExtra");
+    fs.cpSync(helpersDir, nonExecExtraDir, { recursive: true });
+    fs.writeFileSync(path.join(nonExecExtraDir, "README.txt"), "non-exec");
+    assert.throws(() => verify(nonExecExtraDir), /Unexpected non-executable file.*README\.txt/);
+
+    const nonExecExpectedDir = path.join(tmp, "NonExecExpected");
+    fs.cpSync(helpersDir, nonExecExpectedDir, { recursive: true });
+    fs.chmodSync(path.join(nonExecExpectedDir, "app_mode_loader"), 0o644);
+    assert.throws(() => verify(nonExecExpectedDir), /Unexpected non-executable file.*app_mode_loader/);
+
+    // Non-.app directory must fail.
+    const nonAppSubdir = path.join(tmp, "NonAppSubdir");
+    fs.cpSync(helpersDir, nonAppSubdir, { recursive: true });
+    fs.mkdirSync(path.join(nonAppSubdir, "extra_dir"), { recursive: true });
+    assert.throws(() => verify(nonAppSubdir), /Unexpected non-\.app directory.*extra_dir/);
+
+    // Regular executable file masquerading as a .app bundle must fail.
+    const fileAsAppDir = path.join(tmp, "FileAsApp");
+    fs.cpSync(helpersDir, fileAsAppDir, { recursive: true });
+    fs.rmSync(path.join(fileAsAppDir, "Chromium Helper.app"), { recursive: true, force: true });
+    fs.writeFileSync(path.join(fileAsAppDir, "Chromium Helper.app"), "#!/bin/sh\n");
+    fs.chmodSync(path.join(fileAsAppDir, "Chromium Helper.app"), 0o755);
+    assert.throws(() => verify(fileAsAppDir), /Expected \.app helper to be a directory.*Chromium Helper\.app/);
+
+    // Missing utility helper .app must fail (custom fixture with expectedEntries: null).
     const noUtilityDir = path.join(tmp, "NoUtilityHelpers");
     fs.mkdirSync(path.join(noUtilityDir, "Chromium Helper (Renderer).app"), { recursive: true });
     assert.throws(
@@ -3015,11 +3082,12 @@ test("verifySignedMacHelpersDir validates full 11-entry M159 Helpers/ set and fa
           appTeam: "D9AAN3VJK8",
           readTeam: () => "D9AAN3VJK8",
           readEntitlementsXml: () => jitXml,
+          expectedEntries: null,
         }),
       /Expected at least one utility helper \.app/,
     );
 
-    // Missing Renderer/GPU helper .app must fail.
+    // Missing Renderer/GPU helper .app must fail (custom fixture with expectedEntries: null).
     const noJitDir = path.join(tmp, "NoJitHelpers");
     fs.mkdirSync(path.join(noJitDir, "Chromium Helper.app"), { recursive: true });
     assert.throws(
@@ -3028,6 +3096,7 @@ test("verifySignedMacHelpersDir validates full 11-entry M159 Helpers/ set and fa
           appTeam: "D9AAN3VJK8",
           readTeam: () => "D9AAN3VJK8",
           readEntitlementsXml: () => utilityXml,
+          expectedEntries: null,
         }),
       /Expected at least one Renderer\/GPU helper \.app/,
     );

@@ -1,21 +1,31 @@
 #!/usr/bin/env node
 // Merge-queue mechanical gate: every PR in a merge_group batch that touches
-// ENGINE_INPUTS (SSOT from engine-build-id.mjs) or ui/deps.env must carry an
-// explicit line-anchored `APPROVE <40-hex-head-sha>` verdict (or GitHub native
-// APPROVED review on head.sha) with no later `REQUEST_CHANGES <head-sha>` or
-// native CHANGES_REQUESTED review on head.sha. Pure UI/docs/scripts batches
-// exit 0 with zero network calls.
+// ENGINE_INPUTS (SSOT from engine-build-id.mjs) or EXTRA_SENSITIVE_PATHS
+// (deps pins, workflows, release scripts, real_browser harness, or this gate)
+// must carry an explicit line-anchored `APPROVE <40-hex-head-sha>` comment
+// with auditable `Review seat` + ISO-8601 UTC `Verdict UTC` metadata (or a
+// GitHub native APPROVED review on head.sha), with no later
+// `REQUEST_CHANGES <head-sha>` or native CHANGES_REQUESTED review on head.sha.
+// Pure UI/docs batches exit 0 with zero network calls.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ENGINE_INPUTS } from "./engine-build-id.mjs";
 
-export const EXTRA_SENSITIVE_PATHS = ["ui/deps.env"];
+export const EXTRA_SENSITIVE_PATHS = [
+  "ui/deps.env",
+  "installer/deps.env",
+  ".github/workflows",
+  "scripts/release",
+  "ui/scripts/real_browser",
+  "engine/scripts/verify-engine-pr-approval.mjs",
+];
 export const SENSITIVE_PATHS = [...new Set([...ENGINE_INPUTS, ...EXTRA_SENSITIVE_PATHS])];
 
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 const VERDICT_LINE_RE = /^(APPROVE|REQUEST_CHANGES)\s+([0-9a-f]{40})$/i;
+const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?Z$/;
 const MAX_PAGES = 50;
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_MAX_RETRIES = 2;
@@ -87,22 +97,107 @@ export function hasExactApproval(body, headSha) {
   return parseVerdictLines(body).some((v) => v.kind === "approve" && v.sha === target);
 }
 
+export function isValidIsoUtcTimestamp(value) {
+  const match = String(value || "").trim().match(ISO_UTC_RE);
+  if (!match) return false;
+  const year = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  const day = Number.parseInt(match[3], 10);
+  const hour = Number.parseInt(match[4], 10);
+  const minute = Number.parseInt(match[5], 10);
+  const second = match[6] ? Number.parseInt(match[6], 10) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return false;
+  }
+  const d = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day &&
+    d.getUTCHours() === hour &&
+    d.getUTCMinutes() === minute &&
+    d.getUTCSeconds() === second
+  );
+}
+
+function stripInlineMarkdown(value) {
+  let s = String(value || "").trim();
+  for (;;) {
+    if (s.length >= 2 && s.startsWith("`") && s.endsWith("`")) {
+      s = s.slice(1, -1).trim();
+    } else if (
+      s.length >= 4 &&
+      ((s.startsWith("**") && s.endsWith("**")) || (s.startsWith("__") && s.endsWith("__")))
+    ) {
+      s = s.slice(2, -2).trim();
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
+export function parseVerdictMetadata(body) {
+  let reviewSeat = null;
+  let verdictUtc = null;
+  let rawVerdictUtc = null;
+  for (const rawLine of String(body || "").split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    line = line.replace(/^[-*]\s+/, "");
+    const match = line.match(
+      /^(?:(\*\*|__)(Review\s+seat|Verdict\s+UTC)(?:\s*:\s*\1|\1\s*:)|(Review\s+seat|Verdict\s+UTC)\s*:)\s*(.*)$/i,
+    );
+    if (!match) continue;
+    const key = (match[2] || match[3]).toLowerCase().replace(/\s+/g, " ");
+    const val = stripInlineMarkdown(match[4]);
+    if (key === "review seat") {
+      if (val) reviewSeat = val;
+    } else if (key === "verdict utc") {
+      rawVerdictUtc = val;
+      if (isValidIsoUtcTimestamp(val)) {
+        verdictUtc = val;
+      }
+    }
+  }
+  const missing = [];
+  if (!reviewSeat) missing.push("Review seat");
+  if (!verdictUtc) {
+    missing.push(rawVerdictUtc ? `valid Verdict UTC (got ${JSON.stringify(rawVerdictUtc)})` : "Verdict UTC");
+  }
+  return {
+    valid: missing.length === 0,
+    reviewSeat,
+    verdictUtc,
+    missing,
+  };
+}
+
 function parseTimestamp(value) {
   if (!value) return null;
   const ms = Date.parse(String(value));
   return Number.isFinite(ms) ? ms : null;
 }
 
-function evaluatePrVerdicts({ headSha, comments, reviews }) {
+function evaluatePrVerdicts({ headSha, comments, reviews, requireVerdictMetadata = true }) {
   const headShaLower = headSha.toLowerCase();
   const events = [];
+  const invalidMetadataApprovals = [];
   let order = 0;
 
   for (const comment of comments) {
     const ts = parseTimestamp(comment?.created_at);
     const id = comment?.id ?? null;
     const user = comment?.user?.login ?? null;
-    for (const v of parseVerdictLines(comment?.body || "")) {
+    const body = comment?.body || "";
+    const meta = requireVerdictMetadata ? parseVerdictMetadata(body) : null;
+    for (const v of parseVerdictLines(body)) {
+      if (v.kind === "approve" && requireVerdictMetadata && !meta.valid) {
+        if (v.sha === headShaLower) {
+          invalidMetadataApprovals.push({ source: "issue_comment", id, user, missing: meta.missing });
+        }
+        continue;
+      }
       events.push({
         kind: v.kind,
         sha: v.sha,
@@ -111,6 +206,7 @@ function evaluatePrVerdicts({ headSha, comments, reviews }) {
         user,
         ts,
         rawTs: comment?.created_at ?? null,
+        metadata: v.kind === "approve" && meta ? { reviewSeat: meta.reviewSeat, verdictUtc: meta.verdictUtc } : null,
         order: order++,
       });
     }
@@ -135,6 +231,7 @@ function evaluatePrVerdicts({ headSha, comments, reviews }) {
         user,
         ts,
         rawTs,
+        metadata: null,
         order: order++,
       });
     } else if (commitId && state === "CHANGES_REQUESTED") {
@@ -146,11 +243,20 @@ function evaluatePrVerdicts({ headSha, comments, reviews }) {
         user,
         ts,
         rawTs,
+        metadata: null,
         order: order++,
       });
     }
 
-    for (const v of parseVerdictLines(review?.body || "")) {
+    const body = review?.body || "";
+    const meta = requireVerdictMetadata ? parseVerdictMetadata(body) : null;
+    for (const v of parseVerdictLines(body)) {
+      if (v.kind === "approve" && requireVerdictMetadata && !meta.valid) {
+        if (v.sha === headShaLower) {
+          invalidMetadataApprovals.push({ source: "pull_request_review", id, user, missing: meta.missing });
+        }
+        continue;
+      }
       events.push({
         kind: v.kind,
         sha: v.sha,
@@ -159,6 +265,7 @@ function evaluatePrVerdicts({ headSha, comments, reviews }) {
         user,
         ts,
         rawTs,
+        metadata: v.kind === "approve" && meta ? { reviewSeat: meta.reviewSeat, verdictUtc: meta.verdictUtc } : null,
         order: order++,
       });
     }
@@ -193,9 +300,11 @@ function evaluatePrVerdicts({ headSha, comments, reviews }) {
         source: lastEvent.source,
         id: lastEvent.id,
         user: lastEvent.user,
+        ...(lastEvent.metadata ? { metadata: lastEvent.metadata } : {}),
       },
       vetoedBy: null,
       staleApproveShas: [...staleShas].sort(),
+      invalidMetadataApprovals,
     };
   }
 
@@ -211,6 +320,7 @@ function evaluatePrVerdicts({ headSha, comments, reviews }) {
         }
       : null,
     staleApproveShas: [...staleShas].sort(),
+    invalidMetadataApprovals,
   };
 }
 
@@ -354,6 +464,7 @@ export async function verifyEnginePrApproval({
   token = "",
   apiBase = "https://api.github.com",
   sensitivePaths = SENSITIVE_PATHS,
+  requireVerdictMetadata = true,
   gitImpl = defaultGit,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -496,7 +607,7 @@ export async function verifyEnginePrApproval({
       fetchAllPages(fetchImpl, reviewsUrl, token, netOpts),
     ]);
 
-    const verdict = evaluatePrVerdicts({ headSha, comments, reviews });
+    const verdict = evaluatePrVerdicts({ headSha, comments, reviews, requireVerdictMetadata });
     if (verdict.approved) {
       checkedPrs.push({
         prNumber,
@@ -513,15 +624,21 @@ export async function verifyEnginePrApproval({
         approved: false,
         staleApproveShas: verdict.staleApproveShas,
         vetoedBy: verdict.vetoedBy,
+        invalidMetadataApprovals: verdict.invalidMetadataApprovals,
       });
       let reason;
       if (verdict.vetoedBy) {
         const who = verdict.vetoedBy.user ? ` by ${verdict.vetoedBy.user}` : "";
         reason = `PR #${prNumber} approval on ${headSha} was vetoed by later ${verdict.vetoedBy.source}${who}`;
+      } else if (verdict.invalidMetadataApprovals.length > 0) {
+        const detail = verdict.invalidMetadataApprovals
+          .map((item) => `${item.source}#${item.id ?? "?"} missing ${item.missing.join(", ")}`)
+          .join("; ");
+        reason = `PR #${prNumber} APPROVE ${headSha} comment is missing required auditable metadata (${detail})`;
       } else if (verdict.staleApproveShas.length > 0) {
         reason = `PR #${prNumber} has only stale APPROVE SHA(s) [${verdict.staleApproveShas.join(", ")}], expected current head.sha ${headSha}`;
       } else {
-        reason = `PR #${prNumber} is missing required line-anchored 'APPROVE ${headSha}' comment or GitHub Approved review on ${headSha}`;
+        reason = `PR #${prNumber} is missing required line-anchored 'APPROVE ${headSha}' comment (with Review seat and Verdict UTC) or GitHub Approved review on ${headSha}`;
       }
       failures.push({
         prNumber,
@@ -529,6 +646,7 @@ export async function verifyEnginePrApproval({
         sensitiveFiles: prSensitiveList,
         staleApproveShas: verdict.staleApproveShas,
         vetoedBy: verdict.vetoedBy,
+        invalidMetadataApprovals: verdict.invalidMetadataApprovals,
         reason,
       });
     }
@@ -559,8 +677,8 @@ export async function verifyEnginePrApproval({
 
 function formatFailureDiagnostics(result) {
   const lines = [
-    "ERROR: merge_group engine/deps PR approval gate failed (fail-closed).",
-    "Every PR touching ENGINE_INPUTS or ui/deps.env must have a line-anchored `APPROVE <40-char-head-sha>` comment or GitHub Approved review on its current head.sha (with no later REQUEST_CHANGES / CHANGES_REQUESTED on that SHA).",
+    "ERROR: merge_group sensitive PR approval gate failed (fail-closed).",
+    "Every PR touching sensitive paths (ENGINE_INPUTS or EXTRA_SENSITIVE_PATHS) must have a line-anchored `APPROVE <40-char-head-sha>` comment with `Review seat` and ISO-8601 UTC `Verdict UTC` metadata, or a GitHub Approved review on its current head.sha (with no later REQUEST_CHANGES / CHANGES_REQUESTED on that SHA).",
   ];
   for (const f of result.failures) {
     lines.push("");

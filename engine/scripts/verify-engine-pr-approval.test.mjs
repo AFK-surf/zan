@@ -2,9 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { ENGINE_INPUTS } from "./engine-build-id.mjs";
 import {
+  EXTRA_SENSITIVE_PATHS,
   SENSITIVE_PATHS,
   isSensitivePath,
+  isValidIsoUtcTimestamp,
   parseVerdictLines,
+  parseVerdictMetadata,
   verifyEnginePrApproval,
 } from "./verify-engine-pr-approval.mjs";
 
@@ -17,6 +20,10 @@ const COMMIT_1 = "3333333333333333333333333333333333333333";
 const COMMIT_2 = "4444444444444444444444444444444444444444";
 
 const NOOP_SLEEP = async () => {};
+
+function withMeta(verdictBody, { seat = "Neon (High)", utc = "2026-12-24T02:05:11Z" } = {}) {
+  return `- **Review seat**: ${seat}\n- **Verdict UTC**: ${utc}\n\n${verdictBody}`;
+}
 
 function makeResponse(body, { status = 200, headers = {} } = {}) {
   const headerMap = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
@@ -67,13 +74,30 @@ function createRouterFetch(routes) {
   return { fetchImpl, calls };
 }
 
-test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus ui/deps.env", () => {
+test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus expanded EXTRA_SENSITIVE_PATHS without touching ENGINE_INPUTS", () => {
   for (const input of ENGINE_INPUTS) {
     assert.ok(SENSITIVE_PATHS.includes(input), `missing ENGINE_INPUTS entry ${input}`);
   }
-  assert.ok(SENSITIVE_PATHS.includes("ui/deps.env"));
+  const expectedExtra = [
+    "ui/deps.env",
+    "installer/deps.env",
+    ".github/workflows",
+    "scripts/release",
+    "ui/scripts/real_browser",
+    "engine/scripts/verify-engine-pr-approval.mjs",
+  ];
+  assert.deepEqual(EXTRA_SENSITIVE_PATHS, expectedExtra);
+  for (const p of expectedExtra) {
+    assert.ok(SENSITIVE_PATHS.includes(p), `missing EXTRA_SENSITIVE_PATHS entry ${p}`);
+    assert.equal(ENGINE_INPUTS.includes(p), false, `ENGINE_INPUTS must NOT include ${p}`);
+  }
   assert.equal(isSensitivePath("engine/overlay/chrome/browser/ui/zan/foo.cc"), true);
   assert.equal(isSensitivePath("ui/deps.env"), true);
+  assert.equal(isSensitivePath("installer/deps.env"), true);
+  assert.equal(isSensitivePath(".github/workflows/pr-redlines.yml"), true);
+  assert.equal(isSensitivePath("scripts/release/package-mac.mjs"), true);
+  assert.equal(isSensitivePath("ui/scripts/real_browser/run.py"), true);
+  assert.equal(isSensitivePath("engine/scripts/verify-engine-pr-approval.mjs"), true);
   assert.equal(isSensitivePath("ui/packages/zan_shell/src/sidebar.pion"), false);
 });
 
@@ -104,9 +128,9 @@ test("1. non-sensitive changes pass with zero network calls", async () => {
 test("2. engine/overlay and ui/deps.env PRs pass with line-anchored APPROVE <40-hex> comment (upper/lowercase/backticks)", async () => {
   const api = "https://api.github.com/repos/AFK-surf/zan";
   for (const [label, filePath, approveLine] of [
-    ["engine/overlay uppercase", "engine/overlay/chrome/browser/ui/zan/test.cc", `APPROVE ${PR_HEAD_A.toUpperCase()}`],
-    ["ui/deps.env lowercase", "ui/deps.env", `Looks great!\n  approve ${PR_HEAD_A.toLowerCase()}  `],
-    ["whole-line backticks", "ui/deps.env", `Review complete.\n\`APPROVE ${PR_HEAD_A}\``],
+    ["engine/overlay uppercase", "engine/overlay/chrome/browser/ui/zan/test.cc", withMeta(`APPROVE ${PR_HEAD_A.toUpperCase()}`)],
+    ["ui/deps.env lowercase", "ui/deps.env", withMeta(`Looks great!\n  approve ${PR_HEAD_A.toLowerCase()}  `)],
+    ["whole-line backticks", "ui/deps.env", withMeta(`Review complete.\n\`APPROVE ${PR_HEAD_A}\``)],
   ]) {
     const { fetchImpl } = createRouterFetch({
       [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 501, state: "open" }],
@@ -151,7 +175,7 @@ test("3. PR review body APPROVE <40-hex> and GitHub native APPROVED review both 
           user: { login: "fable-reviewer" },
           state: "COMMENTED",
           submitted_at: "2026-12-23T10:05:00Z",
-          body: `Checked diff.\nAPPROVE ${PR_HEAD_A}`,
+          body: withMeta(`Checked diff.\nAPPROVE ${PR_HEAD_A}`),
         },
       ],
       "pull_request_review",
@@ -262,7 +286,7 @@ test("5. stale APPROVE <old_sha> (comment or native APPROVED) after force-push i
   for (const [label, comments, reviews] of [
     [
       "stale comment APPROVE",
-      [{ id: 3, user: { login: "reviewer" }, created_at: "2026-12-23T10:00:00Z", body: `APPROVE ${OLD_SHA}` }],
+      [{ id: 3, user: { login: "reviewer" }, created_at: "2026-12-23T10:00:00Z", body: withMeta(`APPROVE ${OLD_SHA}`) }],
       [],
     ],
     [
@@ -312,7 +336,7 @@ test("5b. later REQUEST_CHANGES / native CHANGES_REQUESTED vetoes earlier approv
       [`${api}/pulls/510`]: { number: 510, head: { sha: PR_HEAD_A }, changed_files: 1 },
       [`${api}/pulls/510/files?per_page=100`]: [{ filename: "ui/deps.env" }],
       [`${api}/issues/510/comments?per_page=100`]: [
-        { id: 1, user: { login: "r1" }, created_at: "2026-12-23T10:00:00Z", body: `APPROVE ${PR_HEAD_A}` },
+        { id: 1, user: { login: "r1" }, created_at: "2026-12-23T10:00:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`) },
         { id: 2, user: { login: "r2" }, created_at: "2026-12-23T10:05:00Z", body: `REQUEST_CHANGES ${PR_HEAD_A}` },
       ],
       [`${api}/pulls/510/reviews?per_page=100`]: [],
@@ -373,7 +397,7 @@ test("5b. later REQUEST_CHANGES / native CHANGES_REQUESTED vetoes earlier approv
       [`${api}/pulls/512/files?per_page=100`]: [{ filename: "ui/deps.env" }],
       [`${api}/issues/512/comments?per_page=100`]: [
         { id: 1, user: { login: "r1" }, created_at: "2026-12-23T10:00:00Z", body: `\`REQUEST_CHANGES ${PR_HEAD_A}\`` },
-        { id: 2, user: { login: "r1" }, created_at: "2026-12-23T10:10:00Z", body: `APPROVE ${PR_HEAD_A}` },
+        { id: 2, user: { login: "r1" }, created_at: "2026-12-23T10:10:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`) },
       ],
       [`${api}/pulls/512/reviews?per_page=100`]: [],
     });
@@ -441,7 +465,7 @@ test("6b. real MQ topology: commits/{sha}/pulls=[] and no (#N) in subject maps s
     [`${api}/pulls/1175`]: { number: 1175, head: { sha: PR_HEAD_A }, changed_files: 1 },
     [`${api}/pulls/1175/files?per_page=100`]: [{ filename: "engine/overlay/chrome/browser/ui/zan/window.cc" }],
     [`${api}/issues/1175/comments?per_page=100`]: [
-      { id: 99, user: { login: "fable" }, created_at: "2026-12-23T12:00:00Z", body: `APPROVE ${PR_HEAD_A}` },
+      { id: 99, user: { login: "fable" }, created_at: "2026-12-23T12:00:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`) },
     ],
     [`${api}/pulls/1175/reviews?per_page=100`]: [],
   });
@@ -512,7 +536,7 @@ test("7b. transient 502 retries and succeeds; exhausted 502/500 fails closed", a
       [`${api}/pulls/701`]: { number: 701, head: { sha: PR_HEAD_A }, changed_files: 1 },
       [`${api}/pulls/701/files?per_page=100`]: [{ filename: "engine/VERSION" }],
       [`${api}/issues/701/comments?per_page=100`]: [
-        { id: 1, user: { login: "reviewer" }, created_at: "2026-12-23T12:00:00Z", body: `APPROVE ${PR_HEAD_A}` },
+        { id: 1, user: { login: "reviewer" }, created_at: "2026-12-23T12:00:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`) },
       ],
       [`${api}/pulls/701/reviews?per_page=100`]: [],
     });
@@ -585,7 +609,7 @@ test("8. paginated comments and subject/ref fallback work end-to-end", async () 
       makeResponse([{ id: 1, user: { login: "bot" }, created_at: "2026-12-23T10:00:00Z", body: "CI green" }], {
         headers: { Link: `<${page2Url}>; rel="next"` },
       }),
-    [page2Url]: [{ id: 2, user: { login: "astra" }, created_at: "2026-12-23T10:01:00Z", body: `APPROVE ${PR_HEAD_A}` }],
+    [page2Url]: [{ id: 2, user: { login: "astra" }, created_at: "2026-12-23T10:01:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`) }],
     [`${api}/pulls/801/reviews?per_page=100`]: [],
   });
 
@@ -703,7 +727,7 @@ test("11. out-of-order comments and reviews decide verdict strictly by created_a
       [`${api}/pulls/1101/files?per_page=100`]: [{ filename: "ui/deps.env" }],
       [`${api}/issues/1101/comments?per_page=100`]: [
         { id: 2, user: { login: "r2" }, created_at: "2026-12-23T10:05:00Z", body: `REQUEST_CHANGES ${PR_HEAD_A}` },
-        { id: 1, user: { login: "r1" }, created_at: "2026-12-23T10:00:00Z", body: `APPROVE ${PR_HEAD_A}` },
+        { id: 1, user: { login: "r1" }, created_at: "2026-12-23T10:00:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`) },
       ],
       [`${api}/pulls/1101/reviews?per_page=100`]: [],
     });
@@ -732,7 +756,7 @@ test("11. out-of-order comments and reviews decide verdict strictly by created_a
       [`${api}/pulls/1102`]: { number: 1102, head: { sha: PR_HEAD_A }, changed_files: 1 },
       [`${api}/pulls/1102/files?per_page=100`]: [{ filename: "ui/deps.env" }],
       [`${api}/issues/1102/comments?per_page=100`]: [
-        { id: 10, user: { login: "r1" }, created_at: "2026-12-23T10:00:00Z", body: `APPROVE ${PR_HEAD_A}` },
+        { id: 10, user: { login: "r1" }, created_at: "2026-12-23T10:00:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`) },
       ],
       [`${api}/pulls/1102/reviews?per_page=100`]: [
         { id: 20, user: { login: "m1" }, state: "CHANGES_REQUESTED", commit_id: PR_HEAD_A, submitted_at: "2026-12-23T10:02:00Z", body: "Hold" },
@@ -763,7 +787,7 @@ test("11. out-of-order comments and reviews decide verdict strictly by created_a
       [`${api}/pulls/1103`]: { number: 1103, head: { sha: PR_HEAD_A }, changed_files: 1 },
       [`${api}/pulls/1103/files?per_page=100`]: [{ filename: "ui/deps.env" }],
       [`${api}/issues/1103/comments?per_page=100`]: [
-        { id: 30, user: { login: "r2" }, created_at: "2026-12-23T10:10:00Z", body: `APPROVE ${PR_HEAD_A}` },
+        { id: 30, user: { login: "r2" }, created_at: "2026-12-23T10:10:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`) },
       ],
       [`${api}/pulls/1103/reviews?per_page=100`]: [
         { id: 29, user: { login: "m1" }, state: "CHANGES_REQUESTED", commit_id: PR_HEAD_A, submitted_at: "2026-12-23T10:00:00Z", body: "Earlier block" },
@@ -796,7 +820,7 @@ test("12. identical-timestamp APPROVE and REQUEST_CHANGES/CHANGES_REQUESTED tie 
     [
       "comment APPROVE before comment REQUEST_CHANGES",
       [
-        { id: 1, user: { login: "r1" }, created_at: sameTs, body: `APPROVE ${PR_HEAD_A}` },
+        { id: 1, user: { login: "r1" }, created_at: sameTs, body: withMeta(`APPROVE ${PR_HEAD_A}`) },
         { id: 2, user: { login: "r2" }, created_at: sameTs, body: `REQUEST_CHANGES ${PR_HEAD_A}` },
       ],
       [],
@@ -806,14 +830,14 @@ test("12. identical-timestamp APPROVE and REQUEST_CHANGES/CHANGES_REQUESTED tie 
       "comment REQUEST_CHANGES before comment APPROVE",
       [
         { id: 1, user: { login: "r2" }, created_at: sameTs, body: `REQUEST_CHANGES ${PR_HEAD_A}` },
-        { id: 2, user: { login: "r1" }, created_at: sameTs, body: `APPROVE ${PR_HEAD_A}` },
+        { id: 2, user: { login: "r1" }, created_at: sameTs, body: withMeta(`APPROVE ${PR_HEAD_A}`) },
       ],
       [],
       "issue_comment",
     ],
     [
       "comment APPROVE vs native CHANGES_REQUESTED at identical timestamp",
-      [{ id: 1, user: { login: "r1" }, created_at: sameTs, body: `APPROVE ${PR_HEAD_A}` }],
+      [{ id: 1, user: { login: "r1" }, created_at: sameTs, body: withMeta(`APPROVE ${PR_HEAD_A}`) }],
       [{ id: 2, user: { login: "m1" }, state: "CHANGES_REQUESTED", commit_id: PR_HEAD_A, submitted_at: sameTs, body: "" }],
       "github_review_changes_requested",
     ],
@@ -848,5 +872,165 @@ test("12. identical-timestamp APPROVE and REQUEST_CHANGES/CHANGES_REQUESTED tie 
 
     assert.equal(result.ok, false, label);
     assert.equal(result.failures[0].vetoedBy?.source, expectedSource, label);
+  }
+});
+
+test("13. comment APPROVE requires auditable Review seat and ISO-8601 UTC Verdict UTC metadata; native APPROVED is exempt", async () => {
+  const api = "https://api.github.com/repos/AFK-surf/zan";
+
+  assert.equal(isValidIsoUtcTimestamp("2026-12-24T02:05:11Z"), true);
+  assert.equal(isValidIsoUtcTimestamp("2026-12-24T02:05Z"), true);
+  assert.equal(isValidIsoUtcTimestamp("2026-12-24T02:05:11+08:00"), false);
+  assert.equal(isValidIsoUtcTimestamp("2026-02-30T12:00:00Z"), false);
+  assert.equal(isValidIsoUtcTimestamp("2026-13-01T00:00:00Z"), false);
+  assert.equal(isValidIsoUtcTimestamp("not-a-timestamp"), false);
+
+  assert.deepEqual(parseVerdictMetadata("- **Review seat**: Opus 4.7\n- **Verdict UTC**: `2026-12-24T02:05Z`"), {
+    valid: true,
+    reviewSeat: "Opus 4.7",
+    verdictUtc: "2026-12-24T02:05Z",
+    missing: [],
+  });
+  for (const [label, body] of [
+    ["plain label + **bold** value", "Review seat: **QA**\nVerdict UTC: **2026-12-24T02:05Z**"],
+    ["plain label + __bold__ value", "Review seat: __QA__\nVerdict UTC: __2026-12-24T02:05Z__"],
+    ["bold label + **bold** value", "**Review seat:** **QA**\n**Verdict UTC:** **2026-12-24T02:05Z**"],
+  ]) {
+    assert.deepEqual(
+      parseVerdictMetadata(body),
+      { valid: true, reviewSeat: "QA", verdictUtc: "2026-12-24T02:05Z", missing: [] },
+      label,
+    );
+  }
+
+  // Negative cases: missing Review seat, empty Review seat, missing Verdict UTC, invalid Verdict UTC.
+  const invalidCases = [
+    ["bare APPROVE with no metadata", `APPROVE ${PR_HEAD_A}`, /Review seat/],
+    ["missing Review seat", `- **Verdict UTC**: 2026-12-24T02:05:11Z\nAPPROVE ${PR_HEAD_A}`, /Review seat/],
+    ["empty Review seat", `- **Review seat**:   \n- **Verdict UTC**: 2026-12-24T02:05:11Z\nAPPROVE ${PR_HEAD_A}`, /Review seat/],
+    ["missing Verdict UTC", `- **Review seat**: Neon\nAPPROVE ${PR_HEAD_A}`, /Verdict UTC/],
+    ["non-UTC Verdict UTC", `- **Review seat**: Neon\n- **Verdict UTC**: 2026-12-24T10:05:11+08:00\nAPPROVE ${PR_HEAD_A}`, /Verdict UTC/],
+    ["invalid calendar Verdict UTC", `- **Review seat**: Neon\n- **Verdict UTC**: 2026-02-30T12:00:00Z\nAPPROVE ${PR_HEAD_A}`, /Verdict UTC/],
+  ];
+
+  for (const [label, body, expectedErr] of invalidCases) {
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 1301, state: "open" }],
+      [`${api}/pulls/1301`]: { number: 1301, head: { sha: PR_HEAD_A }, changed_files: 1 },
+      [`${api}/pulls/1301/files?per_page=100`]: [{ filename: "scripts/release/package-mac.mjs" }],
+      [`${api}/issues/1301/comments?per_page=100`]: [
+        { id: 1, user: { login: "bot-reviewer" }, created_at: "2026-12-24T02:06:00Z", body },
+      ],
+      [`${api}/pulls/1301/reviews?per_page=100`]: [],
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1301-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      gitImpl: createFakeGit({ diffFiles: ["scripts/release/package-mac.mjs"], commits: [COMMIT_1] }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, false, label);
+    assert.match(result.failures[0].reason, expectedErr, label);
+    assert.equal(result.failures[0].invalidMetadataApprovals?.length, 1, label);
+  }
+
+  // Positive cases: Markdown bold, list, plain key-value, HH:MMZ and HH:MM:SSZ, plus review body.
+  const validFormats = [
+    ["markdown bold list + HH:MM:SSZ", `- **Review seat**: Neon (High)\n- **Verdict UTC**: 2026-12-24T02:05:11Z\n\nAPPROVE ${PR_HEAD_A}`],
+    ["plain list + HH:MMZ", `- Review seat: Codex 5.4\n- Verdict UTC: 2026-12-24T02:05Z\nAPPROVE ${PR_HEAD_A}`],
+    ["plain lines + backticks", `Review seat: \`Opus\`\nVerdict UTC: \`2026-12-24T02:05:11Z\`\nAPPROVE ${PR_HEAD_A}`],
+    ["colon inside bold", `* **Review seat:** Carbon\n* **Verdict UTC:** 2026-12-24T02:05Z\nAPPROVE ${PR_HEAD_A}`],
+    ["plain label + bold value", `Review seat: **QA**\nVerdict UTC: **2026-12-24T02:05Z**\nAPPROVE ${PR_HEAD_A}`],
+  ];
+
+  for (const [label, body] of validFormats) {
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 1302, state: "open" }],
+      [`${api}/pulls/1302`]: { number: 1302, head: { sha: PR_HEAD_A }, changed_files: 1 },
+      [`${api}/pulls/1302/files?per_page=100`]: [{ filename: ".github/workflows/release.yml" }],
+      [`${api}/issues/1302/comments?per_page=100`]: [
+        { id: 2, user: { login: "bot-reviewer" }, created_at: "2026-12-24T02:06:00Z", body },
+      ],
+      [`${api}/pulls/1302/reviews?per_page=100`]: [],
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1302-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      gitImpl: createFakeGit({ diffFiles: [".github/workflows/release.yml"], commits: [COMMIT_1] }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, true, label);
+    assert.ok(result.checkedPrs[0].match.metadata?.reviewSeat, label);
+    assert.ok(result.checkedPrs[0].match.metadata?.verdictUtc, label);
+  }
+
+  // Native GitHub APPROVED review passes without metadata.
+  {
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 1303, state: "open" }],
+      [`${api}/pulls/1303`]: { number: 1303, head: { sha: PR_HEAD_A }, changed_files: 1 },
+      [`${api}/pulls/1303/files?per_page=100`]: [{ filename: "engine/scripts/verify-engine-pr-approval.mjs" }],
+      [`${api}/issues/1303/comments?per_page=100`]: [],
+      [`${api}/pulls/1303/reviews?per_page=100`]: [
+        { id: 3, user: { login: "human-owner" }, state: "APPROVED", commit_id: PR_HEAD_A, submitted_at: "2026-12-24T02:06:00Z", body: "" },
+      ],
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1303-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      gitImpl: createFakeGit({ diffFiles: ["engine/scripts/verify-engine-pr-approval.mjs"], commits: [COMMIT_1] }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.checkedPrs[0].match.source, "github_review_approved");
+  }
+
+  // requireVerdictMetadata: false opt-out allows bare APPROVE <headSha> for tests.
+  {
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 1304, state: "open" }],
+      [`${api}/pulls/1304`]: { number: 1304, head: { sha: PR_HEAD_A }, changed_files: 1 },
+      [`${api}/pulls/1304/files?per_page=100`]: [{ filename: "installer/deps.env" }],
+      [`${api}/issues/1304/comments?per_page=100`]: [
+        { id: 4, user: { login: "reviewer" }, created_at: "2026-12-24T02:06:00Z", body: `APPROVE ${PR_HEAD_A}` },
+      ],
+      [`${api}/pulls/1304/reviews?per_page=100`]: [],
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1304-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      requireVerdictMetadata: false,
+      gitImpl: createFakeGit({ diffFiles: ["installer/deps.env"], commits: [COMMIT_1] }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, true);
   }
 });
