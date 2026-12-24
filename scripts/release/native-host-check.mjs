@@ -113,6 +113,40 @@ function findMachOArm64Slice(fd, fileSize) {
   return null;
 }
 
+const MACHO_MAGICS = new Set([0xcffaedfe, 0xfeedfacf, 0xcefaedfe, 0xfeedface, 0xcafebabe, 0xbebafeca]);
+
+/**
+ * The LC_UUID of the arm64 slice of a Mach-O file (thin or universal), as `dwarfdump --uuid` prints it. A dSYM's
+ * DWARF file carries the UUID of the binary it was made from, which is how a debugger or Sentry pairs the two.
+ * Returns null for a file that is not Mach-O and "" for a Mach-O without an arm64 slice or without LC_UUID.
+ */
+export function readMachOUuid(binPath) {
+  const fileSize = fs.statSync(binPath).size;
+  const fd = fs.openSync(binPath, "r");
+  try {
+    const magic = Buffer.alloc(4);
+    if (fs.readSync(fd, magic, 0, 4, 0) < 4 || !MACHO_MAGICS.has(magic.readUInt32BE(0))) return null;
+    const slice = findMachOArm64Slice(fd, fileSize);
+    if (!slice || slice.ncmds === 0 || slice.sizeofcmds === 0 || slice.sizeofcmds > 1024 * 1024) return "";
+    const readU32 = (b, off) => (slice.isLE ? b.readUInt32LE(off) : b.readUInt32BE(off));
+    const cmdBuf = Buffer.alloc(slice.sizeofcmds);
+    const n = fs.readSync(fd, cmdBuf, 0, slice.sizeofcmds, slice.offset + 32);
+    for (let i = 0, pos = 0; i < slice.ncmds && pos + 8 <= n; i++) {
+      const cmd = readU32(cmdBuf, pos);
+      const cmdsize = readU32(cmdBuf, pos + 4);
+      if (cmdsize < 8 || pos + cmdsize > n) break;
+      if (cmd === 0x1b && cmdsize >= 24) {
+        const hex = cmdBuf.subarray(pos + 8, pos + 24).toString("hex").toUpperCase();
+        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+      }
+      pos += cmdsize;
+    }
+    return "";
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function readPeHeader(fd) {
   const dos = Buffer.alloc(64);
   if (fs.readSync(fd, dos, 0, 64, 0) < 64) return null;

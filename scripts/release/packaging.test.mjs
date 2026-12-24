@@ -14,6 +14,7 @@ import {
   assertNativeInvarLib,
   fileContainsMarker,
   readMachOLoadDylibs,
+  readMachOUuid,
   resolveHostEngineVersion,
 } from "./native-host-check.mjs";
 import {
@@ -41,6 +42,7 @@ import { CdpClient } from "../../engine/scripts/e2e-cdp-client.mjs";
 import { ensureMacAxHelper, selectSingleNativeWindow } from "../../engine/scripts/e2e-ax-helper.mjs";
 import { WIN_INSTALL_LAYOUT, shouldGenerateDeltaForBase } from "./r2-state.mjs";
 import { packWinSfx } from "./package-win-sfx.mjs";
+import { MAC_SYMBOLS_NOT_FROM_PACKAGING, assertMacSymbolsMatchApp, readDsymUuids } from "./mac-symbols.mjs";
 import {
   assertReleaseArchive,
   assertReleaseVersionMetadata,
@@ -2233,6 +2235,7 @@ test("version-metadata.mjs writes googleApiKey only when configured, never print
   const sentry = "https://o1.ingest.us.sentry.io/api/2/minidump/?sentry_key=0123456789abcdef";
   assert.equal(validateReleaseCrashUploadUrl(sentry), sentry);
   assert.equal(validateReleaseCrashUploadUrl(url), url);
+  assert.equal(validateReleaseCrashUploadUrl(sentry.replace("sentry.io/", "sentry.io./")), sentry.replace("sentry.io/", "sentry.io./"));
   assert.equal(validateReleaseCrashUploadUrl(""), "");
   for (const local of ["http://127.0.0.1:8080/minidump/", "http://localhost/minidump/"]) {
     assert.equal(validateCrashUploadUrl(local), local, "the local test entry stays");
@@ -2242,6 +2245,9 @@ test("version-metadata.mjs writes googleApiKey only when configured, never print
     "https://[::1]/minidump/", "https://app.localhost/minidump/", "https://0.0.0.0/minidump/",
     sentry.replace("?sentry_key=0123456789abcdef", ""), sentry.replace("0123456789abcdef", ""), sentry.replace("/api/2/", "/"),
     "https://sentry.io/minidump/?sentry_key=0123456789abcdef",
+    "https://localhost./minidump/", "https://app.localhost./minidump/",
+    sentry.replace("sentry.io/", "sentry.io./").replace("?sentry_key=0123456789abcdef", ""), sentry.replace("sentry.io/", "sentry.io./").replace("/api/2/", "/"),
+    sentry.replace("0123456789abcdef", "%20"), sentry.replace("0123456789abcdef", "+%09"),
   ]) {
     assert.throws(() => validateReleaseCrashUploadUrl(bad), (err) => /for a release candidate/.test(err.message) && !err.message.includes("0123456789abcdef"), bad);
     refused(text(key, bad), undefined, /has a crashUploadUrl that is not a release's minidump upload URL$/);
@@ -2471,8 +2477,10 @@ if (args.includes("--no-upload")) out({ uploaded: false, files: found, filesUplo
 if (mode === "upload-fails") process.exit(1);
 if (mode === "not-sent") out({ uploaded: false, files: found, filesUploaded: 0 }, 0);
 if (mode === "unreported") out({ org: "o", project: "p", uploaded: true, files: found.slice(1).map((f) => ({ ...f, state: "ok", detail: null })), filesUploaded: found.length - 1 }, 0);
+if (mode === "conflict") out({ org: "o", project: "p", uploaded: true, files: [{ ...found[0], state: "error", detail: "x" }, ...found.map((f) => ({ ...f, state: "ok", detail: null }))], filesUploaded: found.length }, 0);
+if (mode === "conflict-ok-last") out({ org: "o", project: "p", uploaded: true, files: [...found.map((f) => ({ ...f, state: "ok", detail: null })), { ...found[0], state: "error", detail: "x" }].reverse(), filesUploaded: found.length }, 0);
 const state = mode === "server-error" || mode === "server-error-exit-0" ? "error" : mode === "pending" ? "created" : "ok";
-out({ org: "o", project: "p", uploaded: mode !== "ok-but-not-sent", files: found.map((f) => ({ ...f, state, detail: null })), filesUploaded: mode === "already-there" || state !== "ok" ? 0 : found.length }, mode === "server-error" || mode === "ok-but-exit-1" ? 1 : 0);
+out({ org: "o", project: "p", uploaded: mode !== "ok-but-not-sent", files: found.map((f) => ({ ...f, state, detail: null })), filesUploaded: state !== "ok" ? 0 : found.length }, mode === "server-error" || mode === "ok-but-exit-1" ? 1 : 0);
 `);
     const fixtures = path.join(tmp, "fixtures");
     const mac = "zan-debug-symbols-darwin-arm64-a2";
@@ -2572,9 +2580,137 @@ out({ org: "o", project: "p", uploaded: mode !== "ok-but-not-sent", files: found
     fails("server rejects a file and the CLI exits 0", { sentry: "server-error-exit-0" }, { reason: /Sentry did not take the darwin-arm64 debug symbols \(exit 0; 11111111-1111-3111-8111-111111111111: error/, uploads: 1 });
     fails("server has not finished a file", { sentry: "pending" }, { reason: /11111111-1111-3111-8111-111111111111: created/, uploads: 1 });
     fails("a scanned file is not in the result", { sentry: "unreported" }, { reason: /\(exit 0; 11111111-1111-3111-8111-111111111111: not reported\)/, uploads: 1 });
+    for (const sentry of ["conflict", "conflict-ok-last"]) {
+      fails(`one debug id reported both ok and error (${sentry})`, { sentry }, { reason: /\(exit 0; 11111111-1111-3111-8111-111111111111: (error\/ok|ok\/error)\)/, uploads: 1 });
+    }
     fails("nothing was sent", { sentry: "not-sent" }, { reason: /Sentry did not take the darwin-arm64 debug symbols/, uploads: 1 });
     fails("all reported ok but the CLI exits 1", { sentry: "ok-but-exit-1" }, { reason: /Sentry did not take the darwin-arm64 debug symbols \(exit 1\)/, uploads: 1 });
     fails("all reported ok in a run that sent nothing", { sentry: "ok-but-not-sent" }, { reason: /Sentry did not take the darwin-arm64 debug symbols \(exit 0\)/, uploads: 1 });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("the macOS packager holds each of Zan's own binaries to a dSYM of the same UUID and fails on any other", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-symbols-"));
+  try {
+    // A thin arm64 Mach-O of one load command, LC_UUID: all the check reads.
+    const macho = (uuid, { cpu = 0x0100000c, withUuid = true } = {}) => {
+      const b = Buffer.alloc(32 + 24);
+      b.writeUInt32LE(0xfeedfacf, 0);
+      b.writeUInt32LE(cpu, 4);
+      b.writeUInt32LE(2, 12);
+      b.writeUInt32LE(1, 16);
+      b.writeUInt32LE(24, 20);
+      b.writeUInt32LE(withUuid ? 0x1b : 0x32, 32);
+      b.writeUInt32LE(24, 36);
+      Buffer.from(uuid.replaceAll("-", ""), "hex").copy(b, 40);
+      return b;
+    };
+    const fat = (uuid) => {
+      const thin = macho(uuid);
+      const head = Buffer.alloc(4096);
+      head.writeUInt32BE(0xcafebabe, 0);
+      head.writeUInt32BE(2, 4);
+      head.writeUInt32BE(0x01000007, 8);
+      head.writeUInt32BE(8192, 16);
+      head.writeUInt32BE(thin.length, 20);
+      head.writeUInt32BE(0x0100000c, 28);
+      head.writeUInt32BE(4096, 36);
+      head.writeUInt32BE(thin.length, 40);
+      return Buffer.concat([head, thin, Buffer.alloc(4096 - thin.length), macho("99999999-9999-3999-8999-999999999999", { cpu: 0x01000007 })]);
+    };
+    const U = { launcher: "E65F890B-94A5-3CC0-AB98-797E2AE6570D", gpu: "F841FC0F-CE9C-38CE-8AF5-983F7D340727", remote: "A79BB9AB-32C2-355B-AA3D-1E83E9CB61B6",
+      other: "22FB30D5-D7CF-33A2-9A63-9D3FDE5CAEB5", host: "4C4C446A-5555-3144-A168-C32C146FB818" };
+    const put = (root, rel, data) => {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), data);
+    };
+    const one = path.join(tmp, "one");
+    put(one, "thin", macho(U.launcher));
+    put(one, "fat", fat(U.gpu));
+    put(one, "x86", macho(U.other, { cpu: 0x01000007 }));
+    put(one, "no-uuid", macho(U.other, { withUuid: false }));
+    put(one, "text", "#!/bin/sh\n");
+    put(one, "tiny", "ab");
+    assert.equal(readMachOUuid(path.join(one, "thin")), U.launcher);
+    assert.equal(readMachOUuid(path.join(one, "fat")), U.gpu, "the arm64 slice of a universal file");
+    assert.equal(readMachOUuid(path.join(one, "x86")), "");
+    assert.equal(readMachOUuid(path.join(one, "no-uuid")), "");
+    assert.equal(readMachOUuid(path.join(one, "text")), null);
+    assert.equal(readMachOUuid(path.join(one, "tiny")), null);
+
+    // The app as 0.5.24 shipped it: three binaries of Zan's own, the Chromium host, two Pion programs.
+    const fw = "Contents/Frameworks/Chromium Framework.framework/Versions/159.0.8154.113";
+    const build = (name, { launcher = U.launcher, extra = [] } = {}) => {
+      const app = path.join(tmp, name, "Zan.app");
+      put(app, "Contents/MacOS/ZanLauncher", macho(launcher));
+      put(app, "Contents/Frameworks/libzan_invar_gpu.dylib", macho(U.gpu));
+      put(app, "Contents/Frameworks/libzan_remote.dylib", macho(U.remote));
+      put(app, "Contents/MacOS/Chromium", macho("4C4C4453-5555-3144-A153-3E49BB4D6495"));
+      put(app, "Contents/MacOS/zan-updater", macho("9A864425-A0F5-3643-B3FA-C411D57E9FC3"));
+      put(app, "Contents/MacOS/zan-setup-ui", macho("C88E54B7-E896-32E0-9F88-1BE371247489"));
+      put(app, `${fw}/Chromium Framework`, macho(U.host));
+      put(app, `${fw}/Helpers/chrome_crashpad_handler`, macho("4C4C44C1-5555-3144-A1F6-7A47471E1991"));
+      put(app, "Contents/Resources/zan-version.json", "{}");
+      put(app, "Contents/Info.plist", "<plist/>");
+      fs.symlinkSync("Versions/159.0.8154.113/Chromium Framework", path.join(app, "Contents/Frameworks/Chromium Framework.framework/Chromium Framework"));
+      for (const [rel, data] of extra) put(app, rel, data);
+      return app;
+    };
+    const symbols = (name, entries) => {
+      const dir = path.join(tmp, name);
+      fs.mkdirSync(dir, { recursive: true });
+      for (const [bundle, uuid] of entries) {
+        put(dir, `${bundle}.dSYM/Contents/Resources/DWARF/${bundle}`, macho(uuid));
+        put(dir, `${bundle}.dSYM/Contents/Info.plist`, "<plist/>");
+      }
+      return dir;
+    };
+    const good = symbols("sym-good", [["ZanLauncher", U.launcher], ["libzan_invar_gpu.dylib", U.gpu], ["libzan_remote.dylib", U.remote]]);
+    assert.deepEqual([...readDsymUuids(good)].sort(), [[U.remote, "libzan_remote.dylib.dSYM"], [U.launcher, "ZanLauncher.dSYM"], [U.gpu, "libzan_invar_gpu.dylib.dSYM"]].sort());
+
+    const app = build("app");
+    const ok = assertMacSymbolsMatchApp({ appPath: app, dsymDir: good });
+    assert.deepEqual(ok.matched, [
+      { file: "Contents/Frameworks/libzan_invar_gpu.dylib", uuid: U.gpu, dsym: "libzan_invar_gpu.dylib.dSYM" },
+      { file: "Contents/Frameworks/libzan_remote.dylib", uuid: U.remote, dsym: "libzan_remote.dylib.dSYM" },
+      { file: "Contents/MacOS/ZanLauncher", uuid: U.launcher, dsym: "ZanLauncher.dSYM" },
+    ]);
+    assert.deepEqual(ok.exempt.map((e) => e.file), [
+      `${fw}/Chromium Framework`, `${fw}/Helpers/chrome_crashpad_handler`, "Contents/MacOS/Chromium", "Contents/MacOS/zan-setup-ui", "Contents/MacOS/zan-updater",
+    ]);
+    assert.ok(MAC_SYMBOLS_NOT_FROM_PACKAGING.every(([re, reason]) => re instanceof RegExp && reason.length > 20), "every exemption says why");
+
+    const refused = (appPath, dsymDir, lines) => assert.throws(
+      () => assertMacSymbolsMatchApp({ appPath, dsymDir }),
+      (err) => lines.every((l) => err.message.includes(l)) && /do not match the packaged app/.test(err.message),
+      lines.join(" | "),
+    );
+    // A dSYM of the same name from another build: the UUID decides, not the name.
+    refused(app, symbols("sym-other-build", [["ZanLauncher", U.launcher], ["libzan_invar_gpu.dylib", U.other], ["libzan_remote.dylib", U.remote]]), [
+      `Contents/Frameworks/libzan_invar_gpu.dylib: no dSYM with its UUID ${U.gpu}`, `libzan_invar_gpu.dylib.dSYM ${U.other}`,
+    ]);
+    refused(app, symbols("sym-one-missing", [["ZanLauncher", U.launcher], ["libzan_remote.dylib", U.remote]]), [`libzan_invar_gpu.dylib: no dSYM with its UUID ${U.gpu}`]);
+    refused(app, symbols("sym-empty", []), ["ZanLauncher: no dSYM", "libzan_remote.dylib: no dSYM", "dSYMs present: none"]);
+    refused(app, path.join(tmp, "sym-absent"), ["dSYMs present: none"]);
+    fs.mkdirSync(path.join(tmp, "sym-plist-only", "ZanLauncher.dSYM", "Contents"), { recursive: true });
+    refused(app, path.join(tmp, "sym-plist-only"), [`ZanLauncher: no dSYM with its UUID ${U.launcher}`]);
+    // The binary was rebuilt after its dSYM was made.
+    refused(build("app-rebuilt", { launcher: U.other }), good, [`Contents/MacOS/ZanLauncher: no dSYM with its UUID ${U.other}`]);
+    // A binary nobody listed is held to the rule, wherever it sits; the host's symbols do not excuse it.
+    refused(build("app-new-binary", { extra: [["Contents/MacOS/zan-new-tool", macho(U.other)]] }), good, [`Contents/MacOS/zan-new-tool: no dSYM with its UUID ${U.other}`]);
+    refused(build("app-no-uuid", { extra: [["Contents/Resources/helper", macho(U.other, { withUuid: false })]] }), good, ["Contents/Resources/helper: no arm64 LC_UUID"]);
+    // Nothing of Zan's own to check is a broken app, not a pass.
+    const hostOnly = path.join(tmp, "host-only", "Zan.app");
+    put(hostOnly, "Contents/MacOS/Chromium", macho(U.host));
+    assert.throws(() => assertMacSymbolsMatchApp({ appPath: hostOnly, dsymDir: good }), /No binary of Zan's own found/);
+
+    // package-mac.mjs runs it on the signed app whenever it was given a symbol directory.
+    const src = fs.readFileSync(path.join(scriptDir, "package-mac.mjs"), "utf8");
+    const call = src.indexOf("  if (dsymDir && !legacyPin) {\n    const { matched, exempt } = assertMacSymbolsMatchApp({ appPath, dsymDir });");
+    const signed = src.indexOf('  run("codesign", ["--verify", "--deep", "--strict", appPath]);');
+    assert.ok(signed >= 0 && call > signed, "the symbol check must run on the signed app");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

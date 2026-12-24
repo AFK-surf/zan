@@ -58,13 +58,14 @@ export function validateReleaseCrashUploadUrl(rawUrl) {
   const url = validateCrashUploadUrl(rawUrl);
   if (!url) return "";
   const parsed = new URL(url);
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  // "sentry.io." and "localhost." name the same hosts as without the dot.
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   const loopback = host === "localhost" || host.endsWith(".localhost") || /^127\./.test(host) || host === "0.0.0.0" || /^[0:]*:(0*1)?$/.test(host) || /^::ffff:/.test(host);
   if (parsed.protocol !== "https:" || loopback) {
     throw new Error("Invalid crash upload URL for a release candidate: must be https and not this machine");
   }
   if (host === "sentry.io" || host.endsWith(".sentry.io")) {
-    if (!/^\/api\/\d+\/minidump\/?$/.test(parsed.pathname) || !parsed.searchParams.get("sentry_key")) {
+    if (!/^\/api\/\d+\/minidump\/?$/.test(parsed.pathname) || !(parsed.searchParams.get("sentry_key") || "").trim()) {
       throw new Error("Invalid crash upload URL for a release candidate: a Sentry address must be /api/<project>/minidump/ with a sentry_key");
     }
   }
