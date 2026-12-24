@@ -221,8 +221,8 @@ fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
     Ok(obj) if obj is json::JsonValue::JObj(_) => {
       let kind = jv_str(obj, "kind", "")
       let target = jv_str(obj, "target", "")
-      // (an Essential's, saved link's, Space's, App's, Create New's and download's menus all present in the host's popup so they clear the sidebar)
-      if (kind != "folder" && kind != "tab" && kind != "tabs" && kind != "favorite" && kind != "fitem" && kind != "space" && kind != "app" && kind != "download" && kind != "create") || target == "" { return None }
+      // (an Essential's, saved link's, Space's, App's, Create New's, Site Controls' and download's menus all present in the host's popup so they clear the sidebar)
+      if (kind != "folder" && kind != "tab" && kind != "tabs" && kind != "favorite" && kind != "fitem" && kind != "space" && kind != "app" && kind != "download" && kind != "create" && kind != "siteControls") || target == "" { return None }
       if kind == "tabs" && parse_batch_target(target) is None { return None }
       Some(PopupMenuState::{ window_id, origin_surface, id, generation, keyboard:input_source == "keyboard", kind, target, anchor, area, bounds })
     }

@@ -2769,7 +2769,9 @@ pub fn SidebarStore::close_context_menu(self : SidebarStore, at_once~ : Bool = f
 
 // Only menus whose scrim lives in this sidebar. Native popups own their close.
 fn SidebarStore::dismiss_transient_popovers(self : SidebarStore) -> Unit {
-  if self.context_menu_kind.untracked() != "" && !self.popup.presented.untracked() && self.popup.opening.v is None {
+  if self.context_menu_kind.untracked() != "" && !self.popup.presented.untracked() &&
+      self.popup.opening.v is None && !self.popup.closing_open.untracked() {
+    if self.context_menu_kind.untracked() == "siteControls" { site_confirm_drop(self) }
     self.close_context_menu()
   }
   if self.extensions_menu_open.untracked() {
@@ -3760,7 +3762,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.popup.set_opening(None)
     self.popup.presented.set(false)
   }
-  if self.popup.closing.v is Some(old) && !same_origin(old) { self.popup.closing.v = None }
+  if self.popup.closing.v is Some(old) && !same_origin(old) { self.popup.set_closing(None) }
   if self.popup.deleted_opener.v is Some(old) && !same_origin(old) { self.popup.deleted_opener.v = None }
   if self.popup.focused.v is Some((req, node)) {
     let prev = self.snapshot.untracked()
@@ -4207,7 +4209,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       // (the sidebar's own menus are for no one row: the foot's Create New, the More Spaces picker and the app menu stay
       // open through every snapshot of the same Profile and Space: focus, a title, a favicon, a download's progress; a
       // Profile, Space or tab switch closed them above)
-      ctx_kind == "create" || ctx_kind == "spaces" || ctx_kind == "app" ||
+      ctx_kind == "create" || ctx_kind == "spaces" || ctx_kind == "app" || ctx_kind == "siteControls" ||
       // (the Space's menu is for the Space the window shows, or for another of its Spaces, whose icon in the foot
       // asked: while that one is kept)
       ctx_kind == "space" && (ctx_id == zan_effective_space_id(snap) || has_str_id(cur_spaces, ctx_id))
@@ -4309,6 +4311,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if snap.active_profile_id != prev_profile_id || snap.active_tab_id != prev_active_tab_id ||
       snap.active_space_id != self.active_space_id.untracked() {
     self.extensions_menu_open.set(false)
+    if self.context_menu_kind.untracked() == "siteControls" { self.close_context_menu(at_once=true) }
     // (an older host never says a Zap ended with the page it was on)
     if !snap.boosts_known { self.boost_zap_active.set(false) }
   }

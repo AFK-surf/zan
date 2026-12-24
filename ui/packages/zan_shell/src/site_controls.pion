@@ -30,8 +30,24 @@ fn site_tile_ground(dark : Bool, hover : Double) -> Int64 {
   lg::over(shell_ui::shell_wash(dark), lg::alpha(shell_ui::shell_wash_hover(dark), hover))
 }
 
-fn site_controls_toggle(store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], button : view::View, keys : Bool) -> Unit {
+fn site_controls_toggle(root : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], button : view::View, keys : Bool) -> Unit {
   opener.v = Some((button.id(), keys))
+  if store.snapshot.untracked().popup_capable {
+    if store.context_menu_kind.untracked() == "siteControls" {
+      store.close_context_menu()
+      return
+    }
+    store.extensions_menu_open.set(false)
+    store.library_open.set(false)
+    zan_close_inline_creators(store)
+    boost_close(store)
+    let (bx, by, _, bh) = button.placed_window_now()
+    store.context_menu_anchor_x.set(bx)
+    store.context_menu_anchor_y.set(by + bh)
+    store.select_context_menu("siteControls", "siteControls")
+    store.begin_popup("siteControls", "siteControls", button, root, bx, by + bh, keys)
+    return
+  }
   let next = !store.extensions_menu_open.untracked()
   if next {
     store.library_open.set(false)
@@ -74,7 +90,15 @@ fn site_action_tile(
 #derive(Json)
 struct ToolbarPanelExtension { id : String; topToolbar : Bool }
 
-fn site_extension_tile(slot : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, width : () -> Double, dark_by~ : () -> Bool) -> Unit {
+fn site_extension_tile(
+  slot : view::View,
+  store : SidebarStore,
+  ext_by : () -> ExtensionItem,
+  width : () -> Double,
+  close : () -> Unit,
+  anchor_offset~ : () -> (Int, Int) = fn() { (0, 0) },
+  dark_by~ : () -> Bool,
+) -> Unit {
   let _ = slot.rigid()
   let button = headless::button(
     slot,
@@ -83,13 +107,14 @@ fn site_extension_tile(slot : view::View, store : SidebarStore, ext_by : () -> E
       let e = signals::untracked(ext_by)
       if !e.enabled { return }
       let (x, y, w, h) = v.rect()
+      let (ox, oy) = signals::untracked(anchor_offset)
       let params = if store.overlay_intent.untracked() == "siteControls" {
         // Finish restoring overlay focus before the extension bubble opens.
         ov_close(store)
         json::to_string(ToolbarPanelExtension::{ id: e.id, topToolbar: true })
       } else {
-        store.extensions_menu_open.set(false)
-        json_obj_extension_trigger(e.id, x.to_int(), y.to_int(), w.to_int(), h.to_int())
+        close()
+        json_obj_extension_trigger(e.id, x.to_int() + ox, y.to_int() + oy, w.to_int(), h.to_int())
       }
       (store.invoke)("triggerExtensionAction", params)
     },
@@ -115,15 +140,25 @@ fn site_extension_tile(slot : view::View, store : SidebarStore, ext_by : () -> E
 
 /// Every installed extension and the way to more of them, four to a row as the header's tiles; a long list scrolls
 /// by whole rows inside the panel.
-fn site_extension_grid(section : view::View, root : view::View, store : SidebarStore, dark_by~ : () -> Bool) -> Unit {
+fn site_extension_grid(
+  section : view::View,
+  root : view::View,
+  store : SidebarStore,
+  close : () -> Unit,
+  panel_w~ : () -> Double,
+  height_limit~ : () -> Double,
+  room_w~ : () -> Double,
+  anchor_offset~ : () -> (Int, Int) = fn() { (0, 0) },
+  dark_by~ : () -> Bool,
+) -> Unit {
   let step = site_tile_h + site_gap
   let rows = fn() -> Int { (store.extensions.get().length() + site_columns) / site_columns }
   let cell_w = fn() -> Double {
-    (site_panel_width(root, store) - site_pad * 2.0 - site_gap * (site_columns - 1).to_double()) / site_columns.to_double()
+    (panel_w() - site_pad * 2.0 - site_gap * (site_columns - 1).to_double()) / site_columns.to_double()
   }
   let _ = section.box(fn(grid : view::View) -> Unit {
     let seen = fn() -> Int {
-      let fit = ((root.window_h() - store.top_inset.get().to_double() - 340.0 - site_info_room(store, store.sidebar_content_w(root))) / step).to_int()
+      let fit = ((height_limit() - store.top_inset.get().to_double() - 340.0 - site_info_room(store, room_w())) / step).to_int()
       rows().min(fit.min(3).max(1))
     }
     // (2pt of the section's own room above and below the rows: a lone row keeps 36pt to be pressed in)
@@ -141,12 +176,12 @@ fn site_extension_grid(section : view::View, root : view::View, store : SidebarS
         for i in start..<(start + site_columns).min(items.length()) { batch.push(items[i]) }
         batch
       }, fn(ext) { ext.id }, fn(slot, ext) {
-        site_extension_tile(slot, store, fn() { ext.get() }, cell_w, dark_by=dark_by)
+        site_extension_tile(slot, store, fn() { ext.get() }, cell_w, close, anchor_offset~, dark_by=dark_by)
       }, at_once=true)
       line.show(fn() { index == rows() - 1 }, at_once=true, fn(slot : view::View) -> Unit {
         let _ = slot.width(fn() { Some(cell_w()) }).rigid()
         site_action_tile(slot, fn() { "Manage Extensions" }, fn() { shell_ui::ICON_PLUS }, fn() {
-          store.extensions_menu_open.set(false)
+          close()
           (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
         }, dark_by=dark_by)
       })
@@ -414,7 +449,19 @@ fn site_foot_words(url : String, level : String, info : SiteInfo) -> String {
 }
 
 /// The panel's content, apart from where it hangs: `close` puts the panel away.
-fn build_site_controls_card(card : view::View, root : view::View, store : SidebarStore, close : () -> Unit, dark_by~ : () -> Bool) -> Unit {
+fn build_site_controls_card(
+  card : view::View,
+  root : view::View,
+  store : SidebarStore,
+  close : () -> Unit,
+  panel_w~ : Option[() -> Double] = None,
+  height_limit~ : Option[() -> Double] = None,
+  anchor_offset~ : () -> (Int, Int) = fn() { (0, 0) },
+  dark_by~ : () -> Bool,
+) -> Unit {
+  let card_w = match panel_w { Some(f) => f; None => fn() { site_panel_width(root, store) } }
+  let avail_h = match height_limit { Some(f) => f; None => fn() { root.window_h() } }
+  let room_w = match panel_w { Some(f) => fn() { f() + 16.0 }; None => fn() { store.sidebar_content_w(root) } }
   let url = fn() -> String { store.active_url.get() }
   let open_url = fn(target : String) -> Unit {
     close()
@@ -451,10 +498,10 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
   // (all between the actions and the foot scrolls where the panel would outgrow its window: the actions and the foot
   // always in view)
   let _ = card.box(fn(mid : view::View) -> Unit {
-    let _ = mid.max_height(fn() { Some((root.window_h() - store.top_inset.get().to_double() - site_panel_chrome_h).max(site_tile_h * 3.0)) }).clips(true).rigid()
+    let _ = mid.max_height(fn() { Some((avail_h() - store.top_inset.get().to_double() - site_panel_chrome_h).max(site_tile_h * 3.0)) }).clips(true).rigid()
     let _ = shell_ui::shell_scroll_box(mid, dark_by=dark_by, fn(body : view::View) -> Unit {
       site_section(body, "Extensions", fn(section : view::View) -> Unit {
-        site_extension_grid(section, root, store, dark_by=dark_by)
+        site_extension_grid(section, root, store, close, panel_w=card_w, height_limit=avail_h, room_w~, anchor_offset~, dark_by=dark_by)
       }, dark_by=dark_by)
 
       body.show(fn() { store.active_site_permissions.get().length() > 0 }, at_once=true, fn(slot : view::View) -> Unit {
@@ -561,7 +608,8 @@ fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : s
   root.reacts(fn() {
     let i = store.site.info.get()
     let url = store.active_url.get()
-    (store.extensions_menu_open.get(), i.v2, url, url + " " + i.security.state + " " + store.active_security_level.get())
+    let open = store.extensions_menu_open.get() || store.context_menu_kind.get() == "siteControls"
+    (open, i.v2, url, url + " " + i.security.state + " " + store.active_security_level.get())
   }, fn(now : (Bool, Bool, String, String)) -> Unit {
     site_data_follow(store, now.0, now.1, now.2, now.3)
   }, at_start=true)
@@ -621,6 +669,121 @@ fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : s
       card.reacts(fn() { ui::this_window_focused() && ui::app_focused() }, fn(active) {
         if !active { close() }
       }, at_start=false)
+    })
+  })
+}
+
+/// Site Controls rendered inside `build_context_menu_surface`: on `own_window` (native `popupV1` window),
+/// always full 220pt width with `action_store()` owning business RPCs and `POPUP_MENU_SHADOW` room; on the
+/// sidebar surface (`!own_window`), measures at 220pt while held for `popupOpen` and falls back cleanly on failure.
+fn build_site_controls_popup_card(
+  layer : view::View,
+  root : view::View,
+  store : SidebarStore,
+  anchor_by : () -> (Double, Double),
+  area_by : () -> (Double, Double),
+  dismiss : (Bool) -> Unit,
+  keys_by : () -> Bool,
+  measured : Option[(Int) -> Unit],
+  pivot_by : Option[() -> (Double, Double)],
+  own_window : Bool,
+  action_store : () -> SidebarStore,
+  popup_state : Option[() -> Option[PopupMenuState]],
+  height_limit : Option[() -> Double],
+  held_by : () -> Bool,
+) -> Unit {
+  let card_store = if own_window { action_store() } else { store }
+  let shadow_pad = if own_window { POPUP_MENU_SHADOW_D } else { 8.0 }
+  let card_w = fn() -> Double {
+    if own_window || held_by() { site_panel_w } else { site_panel_width(root, store) }
+  }
+  let anchor_offset = fn() -> (Int, Int) {
+    match popup_state {
+      Some(cur_fn) => match signals::untracked(cur_fn) {
+        Some(m) => (m.bounds.x, m.bounds.y)
+        None => (0, 0)
+      }
+      None => (0, 0)
+    }
+  }
+  let close = fn() -> Unit { dismiss(false) }
+  let _ = layer.box(fn(pos : view::View) -> Unit {
+    let _ = pos
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+    .margin(view::Live::By(fn() {
+      let (w, h) = area_by()
+      let cw = card_w()
+      if own_window { return (shadow_pad, shadow_pad, (w - shadow_pad - cw).max(shadow_pad), 0.0) }
+      let menu_h = match pos.laid_size_told() { Some(size) => size.1, None => 0.0 }
+      let x = anchor_by().0.min(w - cw - shadow_pad).max(shadow_pad)
+      let y = anchor_by().1.min(h - menu_h - shadow_pad).max(shadow_pad)
+      (x, y, (w - x - cw).max(0.0), 0.0)
+    }))
+    .points(view::Live::Is(false))
+
+    let _ = pos.box(fn(card : view::View) -> Unit {
+      let dark_by = fn() -> Bool { lg::is_dark_in(card) }
+      let _ = card
+      .width(fn() { Some(card_w()) })
+      .radius(site_panel_r).rigid()
+      .says(Some(view::said(.Dialog, label="Site Controls")))
+      .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+      .on_press(fn() { () })
+      .ground(fn() { sidebar_menu_ground_for(dark_by()) })
+      .edge(fn() { (0.5, shell_ui::shell_popover_edge_color(dark_by())) })
+      .shadow(fn() { shell_ui::shell_popover_shadow(dark_by(), room=shadow_pad) })
+      .shadow_outside(true)
+
+      let card_h = fn() -> Double { match card.laid_size_told() { Some(size) => size.1, None => 0.0 } }
+      if measured is Some(report) {
+        card.reacts(fn() {
+          let bounds = match popup_state {
+            Some(cur_fn) => match cur_fn() { Some(m) => Some(m.bounds); None => None }
+            None => None
+          }
+          (card.laid_size_told(), bounds)
+        }, fn(state) {
+          if state.0 is Some((_, h)) && h > 0.0 {
+            report(h.ceil().to_int())
+          }
+        }, at_start=true)
+      }
+      let _ = card.box(fn(words : view::View) -> Unit {
+        shell_ui::shell_menu_reveal(card, body=words, fn() {
+          match pivot_by { Some(f) => f(); None => (1.0, 0.0) }
+        }, ready_by=fn() { card_h() > 0.0 && !held_by() })
+        build_site_controls_card(words, root, card_store, close,
+          panel_w=Some(card_w), height_limit~, anchor_offset~, dark_by=dark_by)
+      })
+      let first = fn() -> Bool {
+        if card.tree.first_focusable_in(card.id()) is Some(fid) && card.tree.view_of(fid) is Some(button) {
+          return button.ask_focus(visible=true)
+        }
+        false
+      }
+      let _ = card.on_focused_key(fn(k) {
+        card.focused() && k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_tab) && first()
+      })
+      card.focusable(true, keys=0).tab_stop(fn() { card.focused() }) |> ignore
+      if own_window {
+        store.popup.app_menu_escape.v = Some(fn() { site_info_escape(card_store, card.tree) })
+        card.owns(fn() { store.popup.app_menu_escape.v = None }) |> ignore
+        card.reacts(fn() { card.focus_within() }, fn(within) {
+          if !within {
+            if signals::untracked(keys_by) { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }
+          }
+        }, at_start=true)
+      } else {
+        let entered = ui::ref_new(false)
+        card.reacts(fn() { (!held_by(), card.focus_within(), root.focus_within()) }, fn(state) {
+          if !state.0 { return }
+          if state.1 { entered.v = true }
+          else if !entered.v {
+            if signals::untracked(keys_by) { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }
+          } else if state.2 { close() }
+          else if store.context_menu_kind.untracked() == "siteControls" { card.ask_focus(visible=false) |> ignore }
+        }, at_start=true)
+      }
     })
   })
 }

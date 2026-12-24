@@ -270,14 +270,14 @@ fn boost_floating_mark(wid : String, open : Bool) -> Unit {
 /// On hosts with `hostCaps.boostFloatingV1`, opens the right-side non-modal floating overlay (`intent: "boost"`);
 /// on older hosts, falls back to the sidebar-embedded panel (handing off via `zan_boost_ask` when invoked from
 /// an overlay surface such as toolbar Site Controls).
-fn boost_open(store : SidebarStore, tab : String) -> Unit {
+fn boost_open(store : SidebarStore, tab : String, close_menu~ : Bool = true) -> Unit {
   let in_site_overlay = store.overlay_open.untracked() && store.overlay_intent.untracked() == "siteControls"
   if !(store.boost_floating_v1.untracked() && in_site_overlay) {
     store.extensions_menu_open.set(false)
   }
   store.library_open.set(false)
   zan_close_inline_creators(store)
-  store.close_context_menu()
+  if close_menu { store.close_context_menu() }
   if store.boost_floating_v1.untracked() {
     store.boost_open.set(false)
     let ov_scope = if tab == "code" { "code" } else if tab == "all" { "boosts" } else { "all" }
@@ -1642,10 +1642,11 @@ fn site_boost_row(section : view::View, store : SidebarStore, close : () -> Unit
   let found = fn() { boost_find(store, host()) }
   site_row(section, store, fn(row : view::View) -> Unit {
     let _ = site_row_button(row, store, fn() { if found() is Some(_) { "Edit Boost" } else { "Boost This Site" } }, fn(_) {
+      let popup_open = store.context_menu_kind.untracked() == "siteControls" && store.popup.presented.untracked()
       if !(store.boost_floating_v1.untracked() && store.overlay_open.untracked() && store.overlay_intent.untracked() == "siteControls") {
         close()
       }
-      boost_open(store, "main")
+      boost_open(store, "main", close_menu=!popup_open)
     }, fn(b, lit_t, pressed) {
       let disc_ground = fn() -> Int64 {
         let d = dark_by()

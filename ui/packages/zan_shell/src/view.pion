@@ -2444,7 +2444,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   zan_follow_private(root, store)
   // Track the capability only while a menu is open, including a late first snapshot.
   root.reacts(fn() {
-    ((store.context_menu_kind.get() != "" && !store.popup.presented.get() && !store.popup.pending.get()) ||
+    ((store.context_menu_kind.get() != "" && !store.popup.presented.get() && !store.popup.pending.get() && !store.popup.closing_open.get()) ||
       store.extensions_menu_open.get()) && store.snapshot.get().sidebar_transient_dismiss_capable
   }, fn(open : Bool) {
     if store.snapshot.untracked().sidebar_transient_dismiss_capable {
@@ -2504,12 +2504,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         (store.invoke)("copyCurrentUrl", "{}")
       }
     }),
-    on_site_info: Some(fn(button : view::View, keys : Bool) -> Unit { site_controls_toggle(store, controls_opener, button, keys) }),
+    on_site_info: Some(fn(button : view::View, keys : Bool) -> Unit { site_controls_toggle(root, store, controls_opener, button, keys) }),
     on_address_bar_view: Some(fn(cap : view::View) -> Unit {
       address_cap.v = Some((cap.id(), false))
       report_address_anchor(store, cap)
     }),
-    site_info_open: Some(fn() { store.extensions_menu_open.get() }),
+    site_info_open: Some(fn() { store.extensions_menu_open.get() || store.context_menu_kind.get() == "siteControls" }),
     sidebar_folder_create_slot: Some(fn(sb : view::View) -> Unit {
       build_sidebar_folder_slots(sb, store)
     }),
@@ -2905,7 +2905,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
   build_boost_panel(root, store, [address_cap, controls_opener], dark_by=model.dark)
   // (the address and its Site Controls button move between the sidebar and the native toolbar: the panel goes with its anchor)
-  root.reacts(fn() { store.top_toolbar_visible.get() }, fn(_) { store.extensions_menu_open.set(false) }, at_start=false)
+  root.reacts(fn() { store.top_toolbar_visible.get() }, fn(_) {
+    store.extensions_menu_open.set(false)
+    if store.context_menu_kind.untracked() == "siteControls" { store.close_context_menu(at_once=true) }
+  }, at_start=false)
   // (the Arc sidebar's panels, menus, selection and a drag in hand belong to the sidebar that goes: none crosses
   // between it and the Icon Rail)
   root.reacts(fn() { store.sidebar_rail_active.get() }, fn(_) {
@@ -2928,6 +2931,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     store.close_context_menu()
     if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "create" || kind == "favorite" || kind == "fitem") &&
         menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
+      button.ask_focus(visible=visible) |> ignore
+    }
+    if escape && kind == "siteControls" &&
+        controls_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
       button.ask_focus(visible=visible) |> ignore
     }
     // (a download's row may have moved on to another under its menu: only its own takes the keys back)
@@ -3031,6 +3038,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     if k.mods == 0 && k.code == ui::key_escape {
       let kind = store.context_menu_kind.untracked()
       if kind != "" {
+        if kind == "siteControls" && site_info_escape(store, root.tree) { return true }
         context_menu_escape(store, kind, store.context_menu_target_id.untracked(), dismiss_context_menu)
         return true
       }
