@@ -204,7 +204,7 @@ index 8318ebe4beafe71d27db917e70eb2029a162fa61..95548a35613ad24bbe56c7938909dd46
        "//build:branding_buildflags",
        "//build:buildflag_header_h",
 diff --git a/chrome/browser/ui/startup/infobar_utils.cc b/chrome/browser/ui/startup/infobar_utils.cc
-index 94d977bdfcc44454f27542ac3cd8d7f72055d7da..8745dda9c883112f5615fa845f56153a2eba015c 100644
+index 94d977bdfcc44454f27542ac3cd8d7f72055d7da..16fb88be45be55772634eba38e01e16077248be1 100644
 --- a/chrome/browser/ui/startup/infobar_utils.cc
 +++ b/chrome/browser/ui/startup/infobar_utils.cc
 @@ -26,6 +26,8 @@
@@ -245,17 +245,36 @@ index 94d977bdfcc44454f27542ac3cd8d7f72055d7da..8745dda9c883112f5615fa845f56153a
      if (infobars::IsInfoBarMigrated(
              infobars::InfoBarDelegate::GOOGLE_API_KEYS_INFOBAR_DELEGATE)) {
        if (auto* manager =
-@@ -311,7 +323,9 @@ void AddInfoBarsIfNecessary(BrowserWindowInterface* browser,
-   }
+@@ -288,11 +300,14 @@ void AddInfoBarsIfNecessary(BrowserWindowInterface* browser,
+   MaybeShowOSCryptAsyncAvailabilityInfoBar(browser);
  
- #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
--  if (base::FeatureList::IsEnabled(features::kSessionRestoreInfobar)) {
-+  // ZAN_SUPPRESS_RECOVERY_PROMPTS_V3
-+  if (!(zan_suppress_crash_bubble && is_post_crash_launch) &&
-+      base::FeatureList::IsEnabled(features::kSessionRestoreInfobar)) {
-     auto* session_restore_infobar_controller =
-         session_restore_infobar::SessionRestoreInfobarController::From(browser);
-     session_restore_infobar_controller->MaybeShowInfoBar(*profile,
+ #if BUILDFLAG(IS_WIN)
+-  if (auto* startup_launch_manager =
+-          StartupLaunchManager::From(g_browser_process)) {
+-    startup_launch_manager->SetInfoBarManager(
+-        std::make_unique<StartupLaunchInfoBarManagerImpl>());
+-    startup_launch_manager->MaybeShowInfoBars();
++  // ZAN_SUPPRESS_STARTUP_LAUNCH_INFOBAR
++  if (!zan::IsShellEnabled()) {
++    if (auto* startup_launch_manager =
++            StartupLaunchManager::From(g_browser_process)) {
++      startup_launch_manager->SetInfoBarManager(
++          std::make_unique<StartupLaunchInfoBarManagerImpl>());
++      startup_launch_manager->MaybeShowInfoBars();
++    }
+   }
+ #endif
+ 
+@@ -304,7 +319,8 @@ void AddInfoBarsIfNecessary(BrowserWindowInterface* browser,
+ #endif
+ 
+ #if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_ANDROID)
+-  if (is_web_app ||
++  // ZAN_SUPPRESS_PROMOTIONAL_STARTUP_INFOBARS
++  if (zan::IsShellEnabled() || is_web_app ||
+       startup_command_line.HasSwitch(switches::kNoDefaultBrowserCheck) ||
+       startup_command_line.HasSwitch(switches::kNoFirstRun)) {
+     return;
 diff --git a/chrome/browser/ui/startup/startup_browser_creator.cc b/chrome/browser/ui/startup/startup_browser_creator.cc
 index 3d036df0cafa4939bdaa8031154ffe78e7137376..64cc3a675a3049fee0cfaf1da5134e7e77baebe9 100644
 --- a/chrome/browser/ui/startup/startup_browser_creator.cc
