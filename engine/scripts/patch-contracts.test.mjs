@@ -2,10 +2,12 @@
 // entry points (#376), read from the new side of their hunks (the node applier checked the same text on fixtures).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import os from "node:os";
+import { Cdp, Unjudged } from "./e2e-ax-activation.mjs";
 import { hasSwitch, judge as judgeStackProfiler } from "./stack-profiler-judge.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -1153,5 +1155,407 @@ test("a resize that leaves the CALayerParams dedupe armed fails the contract", (
   ]) {
     assert.notEqual(mutated, source);
     assert.throws(() => assertResizeDisarmsCALayerParamsDedupe(mutated), assert.AssertionError);
+  }
+});
+
+// The lines a declared patch adds to (`+`) and takes from (`-`) one upstream file.
+function patchSides(rel) {
+  const sides = { added: [], removed: [] };
+  for (const p of manifest.apply.patches) {
+    for (const block of fs.readFileSync(path.join(root, p), "utf8").split(/^(?=diff --git )/m)) {
+      if (!block.startsWith(`diff --git a/${rel} b/${rel}\n`)) continue;
+      for (const hunk of block.split(/^@@ [^\n]*@@[^\n]*\n/m).slice(1)) {
+        for (const line of hunk.split("\n")) {
+          if (line[0] === "+") sides.added.push(line.slice(1));
+          if (line[0] === "-") sides.removed.push(line.slice(1));
+        }
+      }
+    }
+  }
+  return { added: sides.added.join("\n"), removed: sides.removed.join("\n") };
+}
+
+// An assistive client that is not VoiceOver never gets the screen reader mode: setting AXEnhancedUserInterface on
+// the application does what reading its role does. Each reason for a mode holds its own, so that VoiceOver quitting
+// takes back VoiceOver's alone.
+function assertEnhancedUiIsNotAScreenReader({ app, sides, shim, shimSides, host, hostSides, container, delegate }) {
+  const has = (source, code) => assert.ok(squash(source).includes(squash(code)), code);
+  for (const [source, what] of [[app, "the browser"], [shim, "an app shim"]]) {
+    assert.match(source, /if \(\[attribute isEqualToString:@"AXEnhancedUserInterface"\] &&\s+\[value boolValue\]\) \{\s+\[self enableAccessibilityForAssistiveTechnology\];\s+\}\s+return \[super accessibilitySetValue:value forAttribute:attribute\];/, what);
+    assert.match(source, /\[self enableAccessibilityForAssistiveTechnology\];\s+return \[super accessibilityRole\];/, what);
+  }
+  // the client's handle: native APIs under SonomaAccessibilityActivationRefinements; the system's: everything but
+  // the screen reader mode, when macOS says Switch Control or Voice Control is on. Neither looks at VoiceOver's.
+  has(app, `- (void)enableAccessibilityForAssistiveTechnology {
+  content::BrowserAccessibilityState* state =
+      content::BrowserAccessibilityState::GetInstance();
+  if (!_scoped_accessibility_mode_general) {
+    ui::AXMode mode = _sonomaAccessibilityRefinementsAreActive
+                          ? ui::AXMode(ui::AXMode::kNativeAPIs)
+                          : ui::kAXModeBasic;
+    _scoped_accessibility_mode_general =
+        state->CreateScopedModeForProcess(mode | ui::AXMode::kFromPlatform);
+  }
+  if (!_scoped_accessibility_mode_system &&
+      [self systemAssistiveTechnologyIsOn]) {
+    _scoped_accessibility_mode_system = state->CreateScopedModeForProcess(
+        ui::kAXModeComplete | ui::AXMode::kFromPlatform);
+  }
+}`);
+  // macOS is asked once a second at most: the application's role is read often
+  has(app, `- (BOOL)systemAssistiveTechnologyIsOn {
+  const base::TimeTicks now = base::TimeTicks::Now();
+  if (!_systemAssistiveTechnologyAskedAt.is_null() &&
+      now - _systemAssistiveTechnologyAskedAt < base::Seconds(1)) {
+    return NO;
+  }
+  _systemAssistiveTechnologyAskedAt = now;
+  if (NSWorkspace.sharedWorkspace.switchControlEnabled) {
+    return YES;
+  }
+  CFStringRef domain = CFSTR("com.apple.Accessibility");
+  CFPreferencesAppSynchronize(domain);
+  Boolean valid = false;
+  return CFPreferencesGetAppBooleanValue(CFSTR("CommandAndControlEnabled"),
+                                         domain, &valid) &&
+         valid;
+}`);
+  // the debounce that ended in the complete mode is gone, with its counter; -enableScreenReaderCompleteMode: is left
+  // to -voiceOverStateChanged:, which the patch does not touch
+  for (const gone of ["- (void)enableScreenReaderCompleteModeAfterDelay:(BOOL)enable {", "- (void)enableScreenReaderCompleteMode {",
+    "[self enableScreenReaderCompleteModeAfterDelay:[value boolValue]];", "int _AXEnhancedUserInterfaceRequests;",
+    "[self enableScreenReaderCompleteMode:YES];", "[self enableScreenReaderCompleteMode:NO];"]) {
+    assert.ok(sides.removed.includes(gone), gone);
+  }
+  assert.doesNotMatch(sides.added, /enableScreenReaderCompleteMode|kScreenReader|performSelector|_scoped_accessibility_mode_voiceover/);
+  assert.equal(sides.added.split("kAXModeComplete").length, 2);
+  assert.doesNotMatch(sides.removed, /voiceOverStateChanged|_scoped_accessibility_mode_voiceover\b(?! *\))/);
+  // an installed web app's shell: its application element asks the browser for what the browser's own gets
+  // (kPartial), its web contents container for the basic tree (kComplete, whose old meaning nothing sends any more),
+  // a walk only once a client has touched the application element
+  assert.doesNotMatch(shimSides.added, /performSelector|AfterDelay/);
+  has(shim, `- (void)enableAccessibilityForAssistiveTechnology {
+  _assistiveTechnologySeen = YES;
+  AppShimDelegate* delegate =
+      base::apple::ObjCCastStrict<AppShimDelegate>(NSApp.delegate);
+  [delegate enableAccessibilitySupport:
+                chrome::mojom::AppShimScreenReaderSupportMode::kPartial];
+}`);
+  has(shim, `- (void)webContentsAccessibilityRequested:(NSNumber*)walking {
+  if (_webContentsAccessibilityRequested ||
+      (walking.boolValue && !_assistiveTechnologySeen)) {
+    return;
+  }
+  _webContentsAccessibilityRequested = YES;
+  AppShimDelegate* delegate =
+      base::apple::ObjCCastStrict<AppShimDelegate>(NSApp.delegate);
+  [delegate enableAccessibilitySupport:
+                chrome::mojom::AppShimScreenReaderSupportMode::kComplete];
+}`);
+  // (its sender is upstream's own line, kept under the new name: neither added nor removed)
+  assert.doesNotMatch(`${shimSides.added}\n${shimSides.removed}`, /ScreenReaderSupportMode::kComplete/);
+  assert.match(squash(host), /case chrome::mojom::AppShimScreenReaderSupportMode::kComplete: \{ if \(!process_accessibility_mode_\) \{ process_accessibility_mode_ = content::BrowserAccessibilityState::GetInstance\(\) ->CreateScopedModeForProcess\(ui::kAXModeBasic \| ui::AXMode::kFromPlatform\); \} break; \} case chrome::mojom::AppShimScreenReaderSupportMode::kPartial: \{ chrome_browser_application_mac:: EnableAccessibilityForAssistiveTechnology\(\); break; \} \}/);
+  assert.ok(hostSides.removed.includes("ui::kAXModeComplete | ui::AXMode::kFromPlatform);"));
+  assert.doesNotMatch(hostSides.added, /kAXModeComplete|kScreenReader/);
+  // the container: reading its role turns the basic tree on, and so does a walk that asks for what is below it
+  // while it has no tree, once the native APIs are on. A shell process has no BrowserAccessibilityState to CHECK
+  // on: the container asks its application object there.
+  has(container, `if (root)
+    return @[ root ];`);
+  has(container, `if (_sonomaAccessibilityRefinementsAreActive) {
+    [self webContentsReachedByAssistiveTechnology:YES];
+  }
+  return nil;
+}`);
+  has(container, `- (void)webContentsReachedByAssistiveTechnology:(BOOL)walking {`);
+  has(container, `if (remote_cocoa::ApplicationBridge::IsOutOfProcessAppShim()) {
+    static BOOL requested = NO;
+    SEL request = NSSelectorFromString(@"webContentsAccessibilityRequested:");
+    if (!requested && [NSApp respondsToSelector:request]) {
+      requested = !walking;
+      [NSApp performSelector:request withObject:@(walking) afterDelay:0];
+    }
+    return;
+  }
+  if (_basic_accessibility_mode) {
+    return;
+  }
+  content::BrowserAccessibilityState* state =
+      content::BrowserAccessibilityState::GetInstance();
+  if (walking &&
+      !state->GetAccessibilityMode().has_mode(ui::AXMode::kNativeAPIs)) {
+    return;
+  }
+  _basic_accessibility_mode = state->CreateScopedModeForProcess(
+      ui::kAXModeBasic | ui::AXMode::kFromPlatform);
+}`);
+  has(container, `[self webContentsReachedByAssistiveTechnology:NO];
+  }
+
+  return NSAccessibilityScrollAreaRole;`);
+  // (asking the container for the focused element stays what upstream has: no request for web contents)
+  assert.doesNotMatch(patchSides("content/app_shim_remote_cocoa/render_widget_host_view_cocoa.mm").added, /accessibilityFocusedUIElement|accessibilityHitTest/);
+  // web contents on demand (RenderWidgetHostViewCocoa's role), on by default on macOS and still the user's to turn off
+  assert.match(delegate, /#if BUILDFLAG\(IS_MAC\)\n(?:\s+\/\/[^\n]*\n)+\s+maybe_enable\("SonomaAccessibilityActivationRefinements",\s+"SonomaAccessibilityActivationRefinements"\);\n#endif\n/);
+}
+
+test("setting AXEnhancedUserInterface on Zan turns on the native APIs, never the screen reader mode", () => {
+  const rels = { app: "chrome/browser/chrome_browser_application_mac.mm", shim: "chrome/app_shim/app_shim_application.mm",
+    host: "chrome/browser/apps/app_shim/app_shim_host_mac.cc", container: "content/app_shim_remote_cocoa/render_widget_host_view_cocoa.mm" };
+  const good = { app: postImage(rels.app), sides: patchSides(rels.app), shim: postImage(rels.shim), shimSides: patchSides(rels.shim),
+    host: postImage(rels.host), hostSides: patchSides(rels.host), container: postImage(rels.container), delegate: postImage("chrome/app/chrome_main_delegate.cc") };
+  assertEnhancedUiIsNotAScreenReader(good);
+  const withAdded = (s, line) => ({ ...s, added: `${s.added}\n${line}` });
+  const withoutRemoved = (s, line) => ({ ...s, removed: s.removed.replace(line, "") });
+  const text = (key, from, to) => {
+    const changed = good[key].replace(from, to);
+    assert.notEqual(changed, good[key], `${key}: ${from}`);
+    return { [key]: changed };
+  };
+  for (const mutation of [
+    text("app", "[value boolValue]) {\n    [self enableAccessibilityForAssistiveTechnology];", "[value boolValue]) {\n    [self enableScreenReaderCompleteMode:YES];"),
+    text("app", "? ui::AXMode(ui::AXMode::kNativeAPIs)", "? ui::kAXModeComplete"),
+    text("app", "ui::AXMode mode = _sonomaAccessibilityRefinementsAreActive", "ui::AXMode mode = !_sonomaAccessibilityRefinementsAreActive"),
+    // VoiceOver being on must not swallow the request, nor its handle be the one a request lands in
+    text("app", "  if (!_scoped_accessibility_mode_general) {", "  if (_scoped_accessibility_mode_voiceover) {\n    return;\n  }\n  if (!_scoped_accessibility_mode_general) {"),
+    text("app", "  if (!_scoped_accessibility_mode_general) {", "  {"),
+    text("app", "_scoped_accessibility_mode_system = state->CreateScopedModeForProcess(", "_scoped_accessibility_mode_general = state->CreateScopedModeForProcess("),
+    text("app", "if (!_scoped_accessibility_mode_system &&\n      [self systemAssistiveTechnologyIsOn]) {", "if ([self systemAssistiveTechnologyIsOn]) {"),
+    // Switch Control and Voice Control: everything but the screen reader mode, no less and no more
+    text("app", "ui::kAXModeComplete | ui::AXMode::kFromPlatform);\n  }\n}", "ui::kAXModeBasic | ui::AXMode::kFromPlatform);\n  }\n}"),
+    text("app", "ui::kAXModeComplete | ui::AXMode::kFromPlatform);\n  }\n}", "ui::kAXModeComplete | ui::AXMode::kFromPlatform |\n        ui::AXMode::kScreenReader);\n  }\n}"),
+    { sides: withAdded(good.sides, "        ui::kAXModeComplete | ui::AXMode::kFromPlatform);") },
+    text("app", "now - _systemAssistiveTechnologyAskedAt < base::Seconds(1)) {\n    return NO;", "now - _systemAssistiveTechnologyAskedAt < base::Seconds(1)) {\n    return YES;"),
+    text("app", "  _systemAssistiveTechnologyAskedAt = now;\n", ""),
+    text("app", "if (NSWorkspace.sharedWorkspace.switchControlEnabled) {\n    return YES;\n  }\n", ""),
+    text("app", "domain, &valid) &&\n         valid;", "domain, &valid) ||\n         !valid;"),
+    text("app", /\[self enableAccessibilityForAssistiveTechnology\];(\s+return \[super accessibilityRole\];)/, "$1"),
+    { sides: withAdded(good.sides, "    [self performSelector:@selector(enableScreenReaderCompleteMode)") },
+    { sides: withoutRemoved(good.sides, "[self enableScreenReaderCompleteModeAfterDelay:[value boolValue]];") },
+    text("shim", "ScreenReaderSupportMode::kPartial", "ScreenReaderSupportMode::kComplete"),
+    text("shim", "(walking.boolValue && !_assistiveTechnologySeen)", "false"),
+    text("shim", "  _assistiveTechnologySeen = YES;\n", ""),
+    { shimSides: withAdded(good.shimSides, "                chrome::mojom::AppShimScreenReaderSupportMode::kComplete];") },
+    text("host", "->CreateScopedModeForProcess(ui::kAXModeBasic |", "->CreateScopedModeForProcess(ui::kAXModeComplete |"),
+    text("host", "chrome_browser_application_mac::\n          EnableAccessibilityForAssistiveTechnology();", "process_accessibility_mode_ = nullptr;"),
+    { hostSides: withAdded(good.hostSides, "              ui::kAXModeComplete | ui::AXMode::kFromPlatform);") },
+    text("container", "if (remote_cocoa::ApplicationBridge::IsOutOfProcessAppShim()) {", "if (false) {"),
+    // a walk counts only once a client has touched the application element, and only while there is no tree
+    text("container", "  if (walking &&\n      !state->GetAccessibilityMode().has_mode(ui::AXMode::kNativeAPIs)) {\n    return;\n  }\n", ""),
+    text("container", "[self webContentsReachedByAssistiveTechnology:YES];", "[self webContentsReachedByAssistiveTechnology:NO];"),
+    text("container", "  if (_sonomaAccessibilityRefinementsAreActive) {\n    [self webContentsReachedByAssistiveTechnology:YES];\n  }\n  return nil;", "  return nil;"),
+    text("container", "      requested = !walking;", "      requested = YES;"),
+    text("container", "state->CreateScopedModeForProcess(\n      ui::kAXModeBasic | ui::AXMode::kFromPlatform);", "state->CreateScopedModeForProcess(\n      ui::kAXModeComplete | ui::AXMode::kFromPlatform);"),
+    text("container", "    [self webContentsReachedByAssistiveTechnology:NO];\n  }\n\n  return NSAccessibilityScrollAreaRole;", "  }\n\n  return NSAccessibilityScrollAreaRole;"),
+    text("delegate", 'maybe_enable("SonomaAccessibilityActivationRefinements",', 'maybe_enable("Other",'),
+    text("delegate", "#if BUILDFLAG(IS_MAC)", "#if BUILDFLAG(IS_WIN)"),
+  ]) {
+    assert.throws(() => assertEnhancedUiIsNotAScreenReader({ ...good, ...mutation }), assert.AssertionError, JSON.stringify(mutation).slice(0, 300));
+  }
+});
+
+// A browser that stops answering the accessibility judge (it exited, its CDP connection closed, it hangs) is no
+// verdict. A request left pending instead keeps nothing alive in Node, which then exits 0 with no report.
+test("the accessibility judge's requests to a browser that is gone fail instead of staying pending", async () => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "zan-ax-judge-test-"));
+  try {
+    fs.writeFileSync(path.join(profile, "DevToolsActivePort"), "1\n/devtools/browser/x");
+    const open = async (options) => {
+      const socket = { sent: [], send(text) { this.sent.push(JSON.parse(text)); }, close() {} };
+      const opening = Cdp.open(profile, Date.now() + 5000, { connect: () => socket, ...options });
+      await new Promise((r) => setImmediate(r));
+      socket.onopen();
+      return { socket, cdp: await opening };
+    };
+    const answer = (socket, result) => socket.onmessage({ data: JSON.stringify({ id: socket.sent.at(-1).id, result }) });
+
+    // answered once, then the browser exits: the request in flight and every later one are errors
+    for (const end of ["onclose", "onerror"]) {
+      const { socket, cdp } = await open();
+      const version = cdp.send("Browser.getVersion");
+      answer(socket, { product: "Mock/1" });
+      assert.deepEqual(await version, { product: "Mock/1" });
+      const targets = cdp.send("Target.getTargets");
+      socket[end]();
+      await assert.rejects(targets, (e) => e instanceof Unjudged && /CDP connection (closed|failed) with Target\.getTargets unanswered/.test(e.message));
+      await assert.rejects(cdp.send("Browser.close"), (e) => e instanceof Unjudged && /before Browser\.close/.test(e.message));
+    }
+    // a browser that hangs
+    {
+      const { cdp } = await open({ timeout: 30 });
+      await assert.rejects(cdp.send("Target.getTargets"), (e) => e instanceof Unjudged && /did not answer Target\.getTargets/.test(e.message));
+    }
+    // a socket that throws on send
+    {
+      const { socket, cdp } = await open();
+      socket.send = () => { throw new Error("socket is closing"); };
+      await assert.rejects(cdp.send("Target.getTargets"), (e) => e instanceof Unjudged && /could not send Target\.getTargets/.test(e.message));
+    }
+    // a connection that closes before it opened, and a browser that exits before it has an endpoint
+    {
+      const socket = { send() {}, close() {} };
+      const opening = Cdp.open(profile, Date.now() + 5000, { connect: () => socket });
+      await new Promise((r) => setImmediate(r));
+      socket.onclose();
+      await assert.rejects(opening, (e) => e instanceof Unjudged && /before the connection opened/.test(e.message));
+      fs.rmSync(path.join(profile, "DevToolsActivePort"));
+      await assert.rejects(Cdp.open(profile, Date.now() + 5000, { alive: () => false }), (e) => e instanceof Unjudged && /exited before it wrote DevToolsActivePort/.test(e.message));
+    }
+  } finally {
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+// The whole judge against a host that answers its first request and exits 19 (macOS: the judge compiles an
+// Objective-C helper before it launches anything). No verdict: exit 2, said so, and the report says NOT JUDGED.
+test("the accessibility judge gives no verdict on a host that exits after its first answer", { skip: process.platform !== "darwin" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-ax-judge-mock-"));
+  try {
+    const host = path.join(dir, "mock-host");
+    fs.writeFileSync(host, `#!/usr/bin/env node
+const crypto = require("node:crypto"), fs = require("node:fs"), http = require("node:http"), path = require("node:path");
+const profile = process.argv.find((a) => a.startsWith("--user-data-dir=")).slice("--user-data-dir=".length);
+const server = http.createServer();
+server.on("upgrade", (req, socket) => {
+  const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  socket.write("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " + accept + "\\r\\n\\r\\n");
+  let frames = 0;
+  socket.on("data", (frame) => {
+    if (++frames > 1) process.exit(19);
+    const length = frame[1] & 127, mask = frame.subarray(2, 6), text = Buffer.from(frame.subarray(6, 6 + length).map((b, i) => b ^ mask[i % 4])).toString();
+    const reply = Buffer.from(JSON.stringify({ id: JSON.parse(text).id, result: { product: "Mock/1" } }));
+    socket.write(Buffer.concat([Buffer.from([0x81, reply.length]), reply]));
+  });
+});
+server.listen(0, "127.0.0.1", () => fs.writeFileSync(path.join(profile, "DevToolsActivePort"), server.address().port + "\\n/devtools/browser/mock"));
+`, { mode: 0o755 });
+    const report = path.join(dir, "report.json");
+    fs.writeFileSync(report, JSON.stringify({ verdict: "PASS" }));
+    let exit = 0, stderr = "";
+    try {
+      execFileSync(process.execPath, [path.join(root, "engine/scripts/e2e-ax-activation.mjs"), "--app", host, "--observe", "1", "--json", report], { stdio: "pipe", timeout: 120000 });
+    } catch (e) {
+      exit = e.status;
+      stderr = String(e.stderr);
+    }
+    assert.equal(exit, 2, stderr);
+    assert.match(stderr, /NOT JUDGED: the browser's CDP connection (closed|failed) with Target\.getTargets unanswered; the browser had exited \(exit 19, signal null\)/);
+    const written = JSON.parse(fs.readFileSync(report, "utf8"));
+    assert.equal(written.verdict, "NOT JUDGED");
+    assert.match(written.error, /Target\.getTargets unanswered/);
+    assert.equal(written.browser, "Mock/1");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A stand-in for a browser with the judge's library in it: it answers the CDP requests and the library's commands
+// the judge makes up to level 2, as $ZAN_AX_MOCK says. What must make the judge fail or give no verdict: a browser
+// the set does nothing to, requests that raise, a state that leaves a mode out, a system signal nobody turned on.
+const MOCK_BROWSER = String.raw`#!/usr/bin/env node
+const crypto = require("node:crypto"), fs = require("node:fs"), http = require("node:http"), path = require("node:path");
+const scenario = process.env.ZAN_AX_MOCK, dir = process.env.ZAN_AX_JUDGE_DIR;
+const profile = process.argv.find((a) => a.startsWith("--user-data-dir=")).slice("--user-data-dir=".length);
+const url = process.argv[process.argv.length - 1];
+const on = { native: scenario === "nosignal", web: scenario === "nosignal", text: false, extendedProperties: false, screenReader: false, html: false };
+let enhanced = false;
+const state = () => {
+  const d = { ...on, detectedATName: "None", isScreenReaderActive: false, pages: [{ url, a11yMode: (on.native ? 1 : 0) | (on.web ? 2 : 0) }] };
+  if (scenario === "nomode") delete d.web;
+  return JSON.stringify(d);
+};
+const evaluate = (e) => e.includes("targets-data.json") ? state() : e.includes("hasFocus") ? '{"visibility":"hidden","hasFocus":false,"active":"INPUT"}'
+  : e.includes("screenX") ? '{"x":10,"y":10}' : e.includes("readyState") ? true : e.includes("visibilityState") ? "hidden" : null;
+const cdp = (m) => m.method === "Browser.getVersion" ? { product: "Mock/1" }
+  : m.method === "Target.getTargets" ? { targetInfos: [{ type: "page", targetId: "page", url }] }
+  : m.method === "Target.attachToTarget" ? { sessionId: m.params.targetId }
+  : m.method === "Target.createTarget" ? { targetId: "state" }
+  : m.method === "Runtime.evaluate" ? { result: { value: evaluate(m.params.expression) } } : {};
+const command = (a) => {
+  if (a[0] === "front") return { frontmost: true, locked: false };
+  if (a[0] === "read") return { settable: true, was: enhanced };
+  if (a[0] === "write") { enhanced = true; if (scenario !== "deaf") on.native = true; return {}; }
+  if (a[0] === "isp") return scenario === "raises" ? { exception: "mock" } : { applicationRole: "AXApplication", applicationFocus: { reachedContainer: 0 } };
+  if (a[0] === "focus") return { asked: "the application", returned: false, reachedContainer: 0 };
+  if (a[0] === "signals") return { switchControl: false, voiceControl: false };
+  return {};
+};
+setInterval(() => {
+  const file = path.join(dir, "cmd");
+  if (!fs.existsSync(file)) return;
+  const a = fs.readFileSync(file, "utf8").split(" ");
+  fs.rmSync(file);
+  fs.writeFileSync(path.join(dir, "res.tmp"), JSON.stringify(command(a)));
+  fs.renameSync(path.join(dir, "res.tmp"), path.join(dir, "res"));
+}, 20);
+const server = http.createServer();
+server.on("upgrade", (req, socket) => {
+  const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+  let pending = Buffer.alloc(0);
+  socket.on("data", (chunk) => {
+    pending = Buffer.concat([pending, chunk]);
+    for (;;) {
+      if (pending.length < 2) return;
+      let length = pending[1] & 127, at = 2;
+      if (length === 126) { if (pending.length < 4) return; length = pending.readUInt16BE(2); at = 4; }
+      if (pending.length < at + 4 + length) return;
+      const mask = pending.subarray(at, at + 4), opcode = pending[0] & 15;
+      const text = Buffer.from(pending.subarray(at + 4, at + 4 + length).map((b, i) => b ^ mask[i % 4])).toString();
+      pending = pending.subarray(at + 4 + length);
+      if (opcode !== 1) continue;
+      const m = JSON.parse(text);
+      if (m.method === "Browser.close") process.exit(0);
+      const reply = Buffer.from(JSON.stringify({ id: m.id, result: cdp(m) }));
+      const head = reply.length < 126 ? Buffer.from([0x81, reply.length]) : Buffer.from([0x81, 126, reply.length >> 8, reply.length & 255]);
+      socket.write(Buffer.concat([head, reply]));
+    }
+  });
+});
+server.listen(0, "127.0.0.1", () => fs.writeFileSync(path.join(profile, "DevToolsActivePort"), server.address().port + "\n/devtools/browser/mock"));
+`;
+
+test("the accessibility judge fails or gives no verdict where a request did not do what a level is about", { skip: process.platform !== "darwin" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-ax-judge-mock-"));
+  try {
+    const host = path.join(dir, "mock-browser");
+    fs.writeFileSync(host, MOCK_BROWSER, { mode: 0o755 });
+    const judge = (scenario, ...args) => new Promise((resolve) => {
+      const report = path.join(dir, `${scenario}.json`);
+      execFile(process.execPath, [path.join(root, "engine/scripts/e2e-ax-activation.mjs"), "--app", host, "--in-process", "--json", report, ...args],
+        { env: { ...process.env, ZAN_AX_MOCK: scenario }, timeout: 120000 }, (error, stdout, stderr) => {
+          resolve({ exit: error ? error.code : 0, stdout, stderr, report: fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, "utf8")) : null });
+        });
+    });
+    const [deaf, raises, nomode, nosignal, forced, nofocus] = await Promise.all([judge("deaf"), judge("raises"), judge("nomode"), judge("nosignal", "--system-signal"),
+      judge("forced", "--system-signal", "--", "--force-renderer-accessibility=basic"), judge("nofocus")]);
+    // the set that turns nothing on fails level 1 (it used to pass: web contents were off), and the ladder stops there
+    assert.equal(deaf.exit, 1, deaf.stdout + deaf.stderr);
+    assert.match(deaf.stdout, /FAIL level 1\. AXEnhancedUserInterface and AXManualAccessibility set, 3 s later: native=0 [^\n]*<- native=0 \(expected 1\)/);
+    assert.match(deaf.stdout, /levels 2 to 5 not run: level 1 failed/);
+    assert.equal(deaf.report.verdict, "FAIL");
+    // requests that raise are not rounds of the sequence (ten of them used to read "ok 10/10")
+    assert.equal(raises.exit, 2, raises.stdout + raises.stderr);
+    assert.match(raises.stdout, /ok   level 1\. AXEnhancedUserInterface and AXManualAccessibility set, 3 s later: native=1 web=0/);
+    assert.match(raises.stderr, /NOT JUDGED: "isp" raised in the browser: mock/);
+    assert.equal(raises.report.verdict, "NOT JUDGED");
+    // a mode the browser does not report is not a mode that is off
+    assert.equal(nomode.exit, 2, nomode.stdout + nomode.stderr);
+    assert.match(nomode.stderr, /NOT JUDGED: chrome:\/\/accessibility does not say whether "web" is on/);
+    // level 4 by hand: web contents already on prove nothing when macOS says neither technology is on, or when the
+    // command line turned them on
+    assert.equal(nosignal.exit, 2, nosignal.stdout + nosignal.stderr);
+    assert.match(nosignal.stderr, /NOT JUDGED: level 4: macOS says neither Switch Control nor Voice Control is on on this machine/);
+    assert.equal(forced.exit, 2, forced.stdout + forced.stderr);
+    assert.match(forced.stderr, /NOT JUDGED: --force-renderer-accessibility turns the modes on from the command line/);
+    // a request for the focused element that never arrives at the page leaves web contents off too: levels 2 and 3a
+    // used to read "ok" on it (locked screen, no key window); now neither counts it, and the run cannot end in PASS
+    assert.notEqual(nofocus.exit, 0, nofocus.stdout + nofocus.stderr);
+    assert.match(nofocus.stdout, /^skip level 3a: the request for the focused element reached the page's container 0 of 3 times/m);
+    assert.doesNotMatch(nofocus.stdout, /^ok +level 3a/m);
+    assert.deepEqual(nofocus.report.notJudged.map((line) => line.split(":")[0]), ["level 2, the application's focused element", "level 3a"]);
+    for (const run of [raises, nomode, nosignal, forced, nofocus]) assert.doesNotMatch(run.stdout, /^PASS/m);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
