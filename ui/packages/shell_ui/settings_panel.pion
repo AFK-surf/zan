@@ -145,7 +145,7 @@ struct SpCategory {
 fn sp_categories(profiles : Bool, spaces : Bool, boosts : Bool) -> Array[SpCategory] {
   let cats = [SpCategory::{ idx: SETTINGS_TAB_GENERAL, group: 0, icon: "settings", name: "General" }]
   if profiles {
-    cats.push(SpCategory::{ idx: SETTINGS_TAB_PROFILES, group: 0, icon: "user", name: "Profiles" })
+    cats.push(SpCategory::{ idx: SETTINGS_TAB_PROFILES, group: 0, icon: ICON_PROFILE, name: "Profiles" })
   }
   if spaces {
     cats.push(SpCategory::{ idx: SETTINGS_TAB_SPACES, group: 0, icon: "layers", name: "Spaces" })

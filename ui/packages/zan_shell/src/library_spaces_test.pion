@@ -223,19 +223,11 @@ test "Library Spaces columns: a Space is put in a new place among the Profile in
   })
 }
 
-test "Library Spaces columns: trailing glass + appends inline placeholder without closing Library, hides + until saved/cancelled, and is hidden in private windows" {
+test "Library Spaces columns: the trailing glass + closes the Library to Create a Space in the sidebar, and is hidden in private windows" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
       let calls : Array[String] = []
-      let rid = signals::ref_new(0L)
-      let store_ref : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
-      let store = SidebarStore::new(if dark { 5809 } else { 5808 }, fn(m : String, p : String) {
-        if m != "setFrameColor" { calls.push(m + ":" + p) }
-        rid.v += 1L
-        if store_ref.v is Some(s) { s.track_invoke(rid.v, m) }
-      }, fn(_, _, _, _) { () })
-      store_ref.v = Some(store)
-      store.apply_snapshot(lib_cols_snapshot(1280, 240, ""))
+      let store = lib_cols_store(if dark { 5809 } else { 5808 }, calls)
       let t = ui::Tester::tree(fn(root : view::View) -> Unit {
         lg::provide_dark(root, Some(dark))
         build_sidebar_view(root, store)
@@ -245,51 +237,29 @@ test "Library Spaces columns: trailing glass + appends inline placeholder withou
       let tag = if dark { "dark" } else { "light" }
       fd_audit(t, "library spaces add " + tag)
       lg::assert_no_nested_glass(t, label="library spaces add glass " + tag)
-      // Clicking + keeps Library open, appends placeholder column at end, and hides + button.
       calls.clear()
       t.click(view::Role::Button, label="New Space")
-      t.run_for(300.0)
-      debug_assert(store.library_open.get() && !zan_create_space_on(store), "clicking + keeps Library open and does not open sidebar Create a Space")
-      debug_assert(t.query(view::Role::Button, label="New Space") is None, "+ button hidden while placeholder is open")
-      let ph = t.get(view::Role::Group, label="New Space Column")
-      let (_, _, pw, ph_h) = ph.rect
-      debug_assert(pw == ZAN_LIB_COL_W && ph_h > 400.0, "placeholder column 240pt wide and full height (\{pw}x\{ph_h})")
-      // (its theme drawn by lot as it opened: one with a color of its own)
-      let first = store.lib_space_create.theme.get()
-      debug_assert(!first.is_unset() && !shell_ui::space_theme_is_paper(first), "the column opens in a theme drawn for it, never Paper")
-      fd_audit(t, "library spaces placeholder " + tag)
-      // Escape cancels placeholder and restores + button.
+      // (one into the other: what the Library covered, the tabs at the sidebar's start, is never seen on the way)
+      let mut tabs = 0.0
+      let mut library = 0
+      for _i in 0..<30 {
+        t.run_for(16.0)
+        for d in t.drawn() {
+          if d.words == "Beta" && d.x < 88.0 && d.alpha > tabs { tabs = d.alpha }
+          if d.words == "Archived Tabs" && d.alpha > 0.0 && d.alpha < 1.0 { library += 1 }
+        }
+      }
+      debug_assert(tabs < 0.01, "\{tag}: no flash of the tabs between the two (\{tabs})")
+      debug_assert(library > 2, "\{tag}: the Library fades out, never cut off (\{library})")
+      debug_assert(!store.library_open.get() && zan_create_space_on(store), "\{tag}: the Library goes, Create a Space is up")
+      debug_assert(t.query(view::Role::Group, label="Library") is None && t.query(view::Role::Region, label="Create a Space") is Some(_), "\{tag}: only the form is left in the sidebar")
+      debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":0}"], "\{tag}: the page comes back: " + calls.join(","))
+      // (the keys are its name field's at once, never back on the button that opened the Library)
+      t.type_text("Garden")
+      debug_assert(store.sidebar_new_space_field.text() == "Garden", "\{tag}: typing names the Space (" + store.sidebar_new_space_field.text() + ")")
       t.key(ui::key_escape)
-      t.run_for(200.0)
-      debug_assert(store.library_open.get(), "Escape from placeholder keeps Library open")
-      debug_assert(t.query(view::Role::Group, label="New Space Column") is None, "Escape closes placeholder")
-      debug_assert(t.query(view::Role::Button, label="New Space") is Some(_), "+ button restored after cancel")
-      // Reopen placeholder, type name, submit -> sends createSpace; error keeps placeholder, ok closes it & restores +.
-      t.click(view::Role::Button, label="New Space")
-      t.run_for(200.0)
-      let theme = store.lib_space_create.theme.get()
-      debug_assert(!theme.is_unset() && !shell_ui::space_theme_is_paper(theme) && !theme.same(first), "each opening draws another theme than the last")
-      t.act(view::Role::TextField, view::Action::SetText("Studio"), label="New Space Name")
-      t.run_for(100.0)
-      fd_audit(t, "library spaces placeholder named " + tag)
-      calls.clear()
-      t.click(view::Role::Button, label="Save New Space")
-      t.run_for(100.0)
-      debug_assert(calls.contains("createSpace:" + json_obj_create_space("Studio", "Default", "", Some(theme))), "Save sends createSpace with the theme its column is drawn in: " + calls.join(","))
-      debug_assert(store.library_open.get() && t.query(view::Role::Button, label="New Space") is None, "+ stays hidden while createSpace is in flight")
-      // Error reply keeps placeholder open with error message.
-      store.handle_invoke_reply(rid.v, false, "\"name_too_long\"")
-      t.run_for(100.0)
-      debug_assert(t.query(view::Role::Group, label="New Space Column") is Some(_) && store.lib_space_create.error.get() != "", "error keeps placeholder open")
-      // Retry and succeed: closes placeholder, keeps Library open, restores + button.
-      calls.clear()
-      t.click(view::Role::Button, label="Save New Space")
-      t.run_for(100.0)
-      store.handle_invoke_reply(rid.v, true, "\"sp-new\"")
-      t.run_for(200.0)
-      debug_assert(store.library_open.get(), "Library stays open after saving new Space")
-      debug_assert(t.query(view::Role::Group, label="New Space Column") is None, "placeholder closes on ok reply")
-      debug_assert(t.query(view::Role::Button, label="New Space") is Some(_), "+ button reappears after save")
+      t.run_for(400.0)
+      debug_assert(!store.library_open.get() && !zan_create_space_on(store), "\{tag}: Escape goes back to the tabs, not to the Library")
       t.dispose()
     }
     // Private window: no + button, and width push excludes it.
@@ -332,7 +302,7 @@ fn lib_liquid_over(glass : Array[(Double, Double, Double, Double, Int, Int)], re
   n
 }
 
-test "Library Spaces columns: the + is Liquid Glass and a column's menu and a new Space's icon picker are glass cards, over the sidebar's own ground and over the host's (a translucent window) alike, kept as the ground changes hands; on macOS and on Windows, light and dark" {
+test "Library Spaces columns: the + is Liquid Glass and a column's menu is a glass card, over the sidebar's own ground and over the host's (a translucent window) alike, kept as the ground changes hands; on macOS and on Windows, light and dark" {
   with_zan_test_globals(fn() {
     let mut id = 5830
     for c in [(false, false), (true, false), (false, true), (true, true)] {
@@ -387,19 +357,6 @@ test "Library Spaces columns: the + is Liquid Glass and a column's menu and a ne
         t.key(ui::key_escape)
         t.run_for(300.0)
         debug_assert(t.query(view::Role::Menu, label="Space") is None, "\{tag}: Escape closes the menu")
-
-        // A new Space's icon picker, hung from its column's icon: the popover's glass, its arrow with it.
-        t.click(view::Role::Button, label="New Space")
-        t.run_for(300.0)
-        let before = t.drawn_glass().length()
-        t.click(view::Role::Button, label="New Space Icon")
-        t.run_for(300.0)
-        let picker = t.get(view::Role::Dialog, label="Space Icon").rect
-        let picked = t.drawn_glass()
-        debug_assert(picked.length() == before + 1 && lib_liquid_over(picked, picker) >= 1, "\{tag}: the picker's card is liquid glass (\{before} then \{picked.length()}, \{lib_liquid_over(picked, picker)})")
-        debug_assert(lib_card_drawn(t, picker) is Some(d) && (d.glass is Some(g) && g.liquid && !g.ground_only && g.arrow_side() != 0), "\{tag}: the picker's card is glass in the popover's shape, its arrow kept")
-        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="library space picker " + tag)
-        lg::assert_no_nested_glass(t, label="library space picker " + tag)
         t.dispose()
       }
     }
@@ -412,129 +369,6 @@ fn lib_drawn_at(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Opti
     if (d.x - rect.0).abs() < 0.01 && (d.y - rect.1).abs() < 0.01 && (d.w - rect.2).abs() < 0.01 && (d.h - rect.3).abs() < 0.01 { return Some(d) }
   }
   None
-}
-
-test "Library Spaces columns: a new Space's column opens in a theme drawn by lot (never Paper, never the one before, a color no Space here shows while one is left), its icon on no tile, Save in the theme's color under a label that reads on it" {
-  with_zan_test_globals(fn() {
-    let unset = proto::space_theme_unset()
-    let swatches : Array[proto::SpaceTheme] = []
-    for pr in proto::space_theme_presets() {
-      if !pr.theme.is_unset() && !shell_ui::space_theme_is_paper(pr.theme) { swatches.push(pr.theme) }
-    }
-    debug_assert(swatches.length() >= 12, "the theme editor's swatches but Paper (\{swatches.length()})")
-    // Save's label reads on every swatch's color, at rest and under the pointer (the color taken further from it).
-    for th in swatches {
-      let fill = th.points[0].rgba | 0xFFL
-      let ink = shell_ui::sk_ink_on(fill)
-      let lit = shell_ui::shell_mix(fill, if ink == 0xFFFFFFFFL { 0x000000FFL } else { 0xFFFFFFFFL }, 0.16)
-      debug_assert(ui::contrast_ratio(ink, fill) >= 4.5 && ui::contrast_ratio(ink, lit) >= ui::contrast_ratio(ink, fill),
-        "Save on " + proto::space_theme_hex(fill) + ": its label reads (\{ui::contrast_ratio(ink, fill)}), the more under the pointer (\{ui::contrast_ratio(ink, lit)})")
-    }
-
-    // The draw: a swatch no Space here shows, each of those coming up; never Paper, never the one drawn last.
-    let calls : Array[String] = []
-    let store = lib_cols_store(5831, calls)
-    let shown : Array[Int64] = []
-    for sid in store.space_ids.get() {
-      let th = zan_space_theme_of(store, sid)
-      if th.points.length() > 0 { shown.push(th.points[0].rgba | 0xFFL) }
-    }
-    let seen : Array[Int64] = []
-    for lot in 0..<64 {
-      let th = zan_lib_space_theme_drawn(store, lot, unset)
-      debug_assert(!th.is_unset() && !shell_ui::space_theme_is_paper(th), "lot \{lot}: a swatch, never Paper")
-      let c = th.points[0].rgba | 0xFFL
-      debug_assert(!shown.contains(c), "lot \{lot}: no color a Space here shows while another is left (" + proto::space_theme_hex(c) + ")")
-      if !seen.contains(c) { seen.push(c) }
-      debug_assert(!zan_lib_space_theme_drawn(store, lot, th).same(th), "lot \{lot}: never the one drawn last")
-    }
-    let mut left = 0
-    for th in swatches { if !shown.contains(th.points[0].rgba | 0xFFL) { left += 1 } }
-    debug_assert(left >= 10 && seen.length() == left, "every swatch no Space here shows comes up (\{seen.length()} of \{left})")
-    // (the lot's own numbers go on from one drawing to the next)
-    let n1 = store.lib_space_create.draws()
-    let n2 = store.lib_space_create.draws()
-    debug_assert(n1 >= 1 && n2 >= 1 && n1 != n2, "the lot's numbers: \{n1}, \{n2}")
-    // (every swatch shown by a Space already: any of them then, still never the last)
-    let taken : Array[String] = []
-    for i, th in swatches {
-      taken.push("{\"id\":\"sp-\{i}\",\"name\":\"Space \{i}\",\"profileId\":\"Default\",\"theme\":{\"points\":[{\"x\":0.5,\"y\":0.5,\"color\":\"" + proto::space_theme_hex(th.points[0].rgba) + "\"}],\"mode\":\"auto\",\"grain\":0,\"intensity\":0.8}}")
-    }
-    let full = SidebarStore::new(5832, fn(_, _) { () }, fn(_, _, _, _) { () })
-    full.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-0\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}],\"spaces\":[" + taken.join(",") + "],\"tabs\":[]}"))
-    let all_shown : Array[Int64] = []
-    for sid in full.space_ids.get() { all_shown.push(zan_space_theme_of(full, sid).points[0].rgba | 0xFFL) }
-    let any = zan_lib_space_theme_drawn(full, 5, unset)
-    debug_assert(!any.is_unset() && !shell_ui::space_theme_is_paper(any) && all_shown.contains(any.points[0].rgba | 0xFFL) && !zan_lib_space_theme_drawn(full, 5, any).same(any),
-      "every color taken (\{all_shown.length()} Spaces): any swatch, still never the one drawn last")
-
-    // Drawn: the column on the theme's ground, its icon on no tile, Save in the theme's color.
-    for dark in [false, true] {
-      let tag = if dark { "dark" } else { "light" }
-      let sent : Array[String] = []
-      let st = lib_cols_store(if dark { 5834 } else { 5833 }, sent)
-      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
-        lg::provide_dark(root, Some(dark))
-        build_sidebar_view(root, st)
-      }, w=1200.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
-      t.draw()
-      lib_cols_open(t)
-      t.click(view::Role::Button, label="New Space")
-      t.run_for(300.0)
-      // (a pale swatch, a deep one, a blend of three)
-      for key in ["sunlight", "dusk", "aurora"] {
-        let mut th = unset
-        for pr in proto::space_theme_presets() { if pr.key == key { th = pr.theme } }
-        debug_assert(!th.is_unset(), "the swatch '\{key}'")
-        let fill = th.points[0].rgba | 0xFFL
-        st.lib_space_create.theme.set(th)
-        t.act(view::Role::TextField, view::Action::SetText(""), label="New Space Name")
-        let col = t.get(view::Role::Group, label="New Space Column")
-        let (cx, cy, cw, ch) = col.rect
-        t.move_to(cx + cw / 2.0, cy + ch / 2.0)
-        t.run_for(300.0)
-        // Its ground: the theme's own first stop under its blend.
-        match lib_drawn_at(t, col.rect) {
-          Some(d) => debug_assert(d.ground == (shell_ui::shell_space_stops_of(th, false)[0] | 0xFFL) || d.ground == (shell_ui::shell_space_stops_of(th, true)[0] | 0xFFL), "\{tag} \{key}: the column on the theme's ground")
-          None => debug_assert(false, "\{tag} \{key}: the column drawn")
-        }
-        // Its icon: the mark alone, no tile under it.
-        let (ix, iy, iw, ih) = t.get(view::Role::Button, label="New Space Icon").rect
-        let mut marks = 0
-        for d in t.drawn() {
-          if d.x >= ix - 0.5 && d.y >= iy - 0.5 && d.x + d.w <= ix + iw + 0.5 && d.y + d.h <= iy + ih + 0.5 {
-            if d.w >= 20.0 && d.h >= 20.0 {
-              debug_assert((d.ground & 0xFFL) < 0x40L, "\{tag} \{key}: no tile under the icon (a ground \{d.w}x\{d.h} of \{proto::space_theme_hex(d.ground)}, \{d.ground & 0xFFL} opaque)")
-            } else if d.w > 0.0 {
-              marks += 1
-            }
-          }
-        }
-        debug_assert(marks >= 1, "\{tag} \{key}: the icon's mark drawn")
-        // Save: pale in the theme's color till a name is typed, then the color whole, its label the one that reads.
-        match lib_drawn_at(t, t.get(view::Role::Button, label="Save New Space").rect) {
-          Some(d) => debug_assert(d.ground == lg::alpha(fill, 0.3), "\{tag} \{key}: Save pale in the theme's color with no name typed")
-          None => debug_assert(false, "\{tag} \{key}: Save drawn")
-        }
-        t.act(view::Role::TextField, view::Action::SetText("Studio"), label="New Space Name")
-        t.run_for(300.0)
-        match lib_drawn_at(t, t.get(view::Role::Button, label="Save New Space").rect) {
-          Some(d) => debug_assert(d.ground == fill, "\{tag} \{key}: Save in the theme's color (" + proto::space_theme_hex(d.ground) + " for " + proto::space_theme_hex(fill) + ")")
-          None => debug_assert(false, "\{tag} \{key}: Save drawn")
-        }
-        let mut label_ink = 0L
-        for d in t.drawn() { if d.words == "Save" { label_ink = d.ink } }
-        debug_assert(label_ink == shell_ui::sk_ink_on(fill) && ui::contrast_ratio(label_ink, fill) >= 4.5, "\{tag} \{key}: Save's label reads on it (\{ui::contrast_ratio(label_ink, fill)})")
-        fd_audit(t, "library new space " + key + " " + tag)
-      }
-      // Saved: the theme it was drawn in goes with its name.
-      sent.clear()
-      t.click(view::Role::Button, label="Save New Space")
-      t.run_for(100.0)
-      debug_assert(sent.contains("createSpace:" + json_obj_create_space("Studio", "Default", "", Some(st.lib_space_create.theme.get()))), "\{tag}: the theme sent with the name: " + sent.join(","))
-      t.dispose()
-    }
-  })
 }
 
 fn lib_spaces_rich_snapshot(projects_collapsed~ : Bool = false) -> SidebarSnapshot {

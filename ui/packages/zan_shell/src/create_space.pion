@@ -7,13 +7,22 @@
 import "headless"
 import "lg"
 import "motion"
+import "paint"
 import "proto"
 import "shell_ui"
 import "signals"
 import "ui"
 import "view"
 
-let CS_FIELD_H : Double = 32.0
+// The form's sizes, read off Arc's own Create a Space: rows as tall as a tab's, 8pt apart, each led by an 18pt mark in
+// one column with the words of every row starting on one line.
+let CS_FIELD_H : Double = shell_ui::SHELL_ROW_H
+let CS_LEAD : Double = 8.0
+let CS_MARK : Double = 18.0
+let CS_GLYPH : Double = 14.0
+let CS_PLUS : Double = 13.0
+let CS_MARK_GAP : Double = 6.0
+let CS_CHIP_H : Double = 22.0
 let CS_CELL : Double = 32.0
 let CS_GRID_GAP : Double = 4.0
 let CS_PANEL_W : Double = 16.0 + CS_CELL * 6.0 + CS_GRID_GAP * 5.0 // six cells, 4pt gaps, and 8pt each side (228pt)
@@ -62,6 +71,8 @@ pub struct CreateSpaceState {
   rise : signals::Ref[Double]
   ///| Which landing its moments belong to: one called off (zan_create_space_abort) leaves its moments nothing to do.
   gen : signals::Ref[Int]
+  ///| Whether it was opened over the Library, which goes as it comes in.
+  over_library : signals::Ref[Bool]
   pub landing : signals::Signal[Option[CreateSpaceLanding]]
 }
 
@@ -76,6 +87,7 @@ pub fn CreateSpaceState::new() -> CreateSpaceState {
     sent: signals::ref_new(CreateSpaceLanding::{ id: "", profile_id: "", icon: "", glow: 0L }),
     rise: signals::ref_new(0.0),
     gen: signals::ref_new(0),
+    over_library: signals::ref_new(false),
     landing: signals::signal(None),
   }
 }
@@ -98,6 +110,31 @@ pub fn zan_create_space_theme(store : SidebarStore) -> proto::SpaceTheme {
     Some(d) if !d.theme.is_unset() => d.theme
     _ => zan_space_preset_at(store.space_ids.get().length()).1
   }
+}
+
+///| The color the form is drawn in, never the system's accent: the theme picked so far, else the Space's shown now.
+fn cs_theme_color(store : SidebarStore) -> Int64 {
+  let sid = zan_effective_space_id(store.snapshot.get())
+  let t = match shell_ui::space_theme_draft_on(sid) {
+    Some(d) if d.points.length() > 0 => d
+    _ => zan_space_theme_of(store, sid)
+  }
+  if t.points.length() > 0 { t.points[0].rgba | 0xFFL } else { zan_space_accent_at(0) | 0xFFL }
+}
+
+///| Create Space's own ground: `color`, its hue and saturation kept, no lighter than its white label reads on
+///| (4.6:1), so it stands off a frame that is a pale tint of the same color.
+fn cs_confirm_fill(color : Int64) -> Int64 {
+  let (h, s, l) = proto::space_theme_to_hsl(color)
+  let ok = fn(at : Double) { ui::contrast_ratio(0xFFFFFFFFL, proto::space_theme_hsl(h, s, at)) >= 4.6 }
+  if ok(l) { return color | 0xFFL }
+  let mut lo = 0.0
+  let mut hi = l
+  for _i in 0..<12 {
+    let mid = (lo + hi) * 0.5
+    if ok(mid) { lo = mid } else { hi = mid }
+  }
+  proto::space_theme_hsl(h, s, lo)
 }
 
 ///| Leaves this window's draft (its frames paint its Space's own theme again) and the theme editor open on it.
@@ -134,7 +171,8 @@ pub fn zan_open_create_space(store : SidebarStore) -> Unit {
   store.new_space_in_flight.v = false
   store.sidebar_new_space_field.set("")
   store.status_notice.set("")
-  store.library_open.set(false)
+  cs.over_library.v = store.library_open.untracked()
+  if cs.over_library.v { view::transition(fn() { store.library_open.set(false) }) }
   store.new_space_open.set(true)
   store.sidebar_new_space_field.focus()
 }
@@ -224,13 +262,22 @@ fn cs_art(parent : view::View, accent : () -> Int64) -> view::View {
   })
 }
 
-///| A row of the form: 32pt, the ladder's least corner (12pt), the frame's wash (`strong`: the name's whiter field).
+///| A row of the form: a tab row's height and corner, the frame's wash (`strong`: the name's whiter field).
 fn cs_row_look(r : view::View, strong~ : Bool = false) -> Unit {
-  let _ = r.row(true).rigid().lines_up(Some(view::Along::Middle)).height(CS_FIELD_H).padding((4.0, 0.0, 8.0, 0.0))
-  .gap(8.0).radius(12.0)
+  let _ = r.row(true).rigid().lines_up(Some(view::Along::Middle)).height(CS_FIELD_H).padding((CS_LEAD, 0.0, 8.0, 0.0))
+  .gap(8.0).radius(shell_ui::SHELL_ROW_R)
   .ground(fn() {
     let d = lg::is_dark_in(r)
     if strong { shell_ui::shell_wash_strong(d) } else { shell_ui::shell_wash(d) }
+  })
+}
+
+///| The mark a row of the form is led by, in the column every row's mark stands in.
+fn cs_row_mark(r : view::View, icon : String) -> Unit {
+  let _ = r.gap(CS_MARK_GAP)
+  let _ = r.box(fn(m : view::View) -> Unit {
+    let _ = m.width(CS_MARK).height(CS_MARK).rigid().center().points(false)
+    let _ = shell_ui::shell_icon(m, icon, size=CS_GLYPH, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(m)) })
   })
 }
 
@@ -362,23 +409,53 @@ fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool, 
   })
 }
 
-///| The face of a Space's icon `icon_by` gives, `size` big: its glyph or emoji, or for none ("") a ring, struck through
-///| (No Icon) or with a `+` in it (`plus`: the button that adds one).
+///| The dashed frame, `size` across, a Space's icon is picked into: a 1pt line of sixteen square-ended dashes 2pt long,
+///| three along each side and one across each corner. (View::edge_dashed's are round-ended and nearly touch at 1pt.)
+fn cs_dashed_frame(size : Double) -> Array[paint::Shape] {
+  let c = size / 2.0
+  let side = c - 0.5
+  let bend = c - 1.5
+  let outlines : Array[(Array[Double], Bool)] = []
+  // (a dash about (x, y), along the direction (dx, dy))
+  let dash = fn(x : Double, y : Double, dx : Double, dy : Double) -> Unit {
+    let (nx, ny) = (0.0 - dy / 2.0, dx / 2.0)
+    outlines.push(([c + x - dx + nx, c + y - dy + ny, c + x + dx + nx, c + y + dy + ny, c + x + dx - nx, c + y + dy - ny, c + x - dx - nx, c + y - dy - ny], true))
+  }
+  for k in [-1.0, 0.0, 1.0] {
+    let at = k * size * 0.22
+    dash(at, 0.0 - side, 1.0, 0.0)
+    dash(at, side, 1.0, 0.0)
+    dash(0.0 - side, at, 0.0, 1.0)
+    dash(side, at, 0.0, 1.0)
+  }
+  let d = 0.7071067811865476
+  dash(bend, 0.0 - bend, d, d)
+  dash(0.0 - bend, bend, d, d)
+  dash(bend, bend, d, 0.0 - d)
+  dash(0.0 - bend, 0.0 - bend, d, 0.0 - d)
+  [paint::shape_of(outlines, fill=0x01010100L)]
+}
+
+///| The face of a Space's icon `icon_by` gives, `size` big: its glyph or emoji, or for none ("") a ring struck through
+///| (No Icon), or the `+` in a dashed square of the button that adds one (`plus`).
 fn cs_icon_face(parent : view::View, icon_by : () -> String, size~ : Double, plus~ : Bool = false) -> Unit {
   parent.pick(fn() { icon_by() == "" }, fn(face : view::View, none : Bool) -> Unit {
-    if none {
+    if none && plus {
+      let _ = face.width(size).height(size).center().rigid()
+      let _ = face.box(fn(frame : view::View) -> Unit {
+        let _ = frame.over(true, edges=(Some(0.0), Some(0.0), None, None)).width(size).height(size).points(false).shapes(cs_dashed_frame(size))
+        .tint(fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(frame)) })
+      })
+      let _ = shell_ui::shell_icon(face, shell_ui::ICON_PLUS, size=CS_PLUS, color_by=fn() {
+        shell_ui::shell_frame_ink_secondary(lg::is_dark_in(face))
+      }, weight=icons::IconWeight::Medium)
+    } else if none {
       let _ = face.width(size).height(size).radius(size / 2.0).center().rigid()
       .edge(fn() { (1.0, shell_ui::shell_frame_ink_tertiary(lg::is_dark_in(face))) })
-      if plus {
-        let _ = shell_ui::shell_icon(face, shell_ui::ICON_PLUS, size=size * 0.625, color_by=fn() {
-          shell_ui::shell_frame_ink_secondary(lg::is_dark_in(face))
-        })
-      } else {
-        let _ = face.box(fn(bar : view::View) -> Unit {
-          let _ = bar.width(1.0).height(size - 2.0).rigid().turn(0.7853981633974483).points(false)
-          .ground(fn() { shell_ui::shell_frame_ink_tertiary(lg::is_dark_in(bar)) })
-        })
-      }
+      let _ = face.box(fn(bar : view::View) -> Unit {
+        let _ = bar.width(1.0).height(size - 2.0).rigid().turn(0.7853981633974483).points(false)
+        .ground(fn() { shell_ui::shell_frame_ink_tertiary(lg::is_dark_in(bar)) })
+      })
     } else {
       shell_ui::shell_space_icon_mark(face, icon_by, size=size, color_by=fn() { lg::surface_in(face).ink })
     }
@@ -538,7 +615,7 @@ fn cs_profile_menu(layer : view::View, store : SidebarStore) -> Unit {
     let arrows = sidebar_button_menu(card)
     for pid in store.profile_ids.untracked() {
       sidebar_ctx_row(card, fn() { cs_profile_name(store, pid) }, fn() {
-        if cs.profile.get() == pid { shell_ui::ICON_CHECK } else { shell_ui::ICON_USER }
+        if cs.profile.get() == pid { shell_ui::ICON_CHECK } else { shell_ui::ICON_PROFILE }
       }, fn() { cs.profile.set(pid); close() })
     }
     signals::untracked(fn() { arrows.focus_first(visible=false) }) |> ignore
@@ -583,12 +660,7 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
   let cs = store.create_space
   let field = store.sidebar_new_space_field
   let sid = fn() { zan_effective_space_id(store.snapshot.get()) }
-  let accent = fn() -> Int64 {
-    match shell_ui::space_theme_draft_on(sid()) {
-      Some(t) if t.points.length() > 0 => t.points[0].rgba
-      _ => lg::surface_in(layer).accent
-    }
-  }
+  let accent = fn() -> Int64 { cs_theme_color(store) }
   // The landing's clock, 0 -> 1 over CS_LAND_MS: the window moves to the Space halfway, the view goes at the end.
   let way = motion::NodeWay::new(0.0)
   let p = fn() { way.shown(layer) }
@@ -623,12 +695,15 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
     let _ = form.fill().gap(8.0).alpha(fn() { 1.0 - (p() / 0.15).min(1.0) })
     .presses(fn() { cs.landing.get() is None })
     let _ = form.box(fn(head : view::View) -> Unit {
-      let _ = head.rigid().lines_up(Some(view::Along::Middle)).gap(8.0).padding((8.0, 12.0, 8.0, 8.0))
+      let _ = head.rigid().lines_up(Some(view::Along::Middle)).padding((8.0, 24.0, 8.0, 20.0))
       let art = cs_art(head, accent)
-      let _ = <ui::Text in={head} size={15.0} weight={600} center color_by=>{lg::surface_in(head).ink} text="Create a Space" />
+      let _ = head.box(fn(title : view::View) -> Unit {
+        let _ = title.rigid().margin((0.0, 16.0, 0.0, 10.0))
+        let _ = <ui::Text in={title} size={17.0} weight={600} center color_by=>{lg::surface_in(title).ink} text="Create a Space" />
+      })
       let _ = head.box(fn(desc : view::View) -> Unit {
-        let _ = desc.max_width(Some(180.0)).rigid()
-        let _ = <ui::Text in={desc} size={12.0} wrap center color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(desc))}
+        let _ = desc.max_width(Some(184.0)).rigid()
+        let _ = <ui::Text in={desc} size={14.0} line={17.0} wrap center color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(desc))}
           text="Separate your tabs for life, work, projects, and more." />
       })
       // (where the landing card sets out from: the drawing, above the view's middle)
@@ -642,40 +717,40 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
     })
     let _ = form.box(fn(row : view::View) -> Unit {
       cs_row_look(row, strong=true)
+      // (its 24pt button's 18pt ring in the marks' column)
+      let _ = row.padding((CS_LEAD - 3.0, 0.0, 8.0, 0.0)).gap(CS_MARK_GAP - 3.0)
       let _ = cs_button(row, fn() { "Space Icon" }, fn(v) {
         cs_hang(layer, v, cs.menu_at, fn() { cs.profiles_open.set(false); cs.picker.set(if cs.picker.get() == 0 { 1 } else { 0 }) }, up_h=CS_PICKER_H, arrow=true)
       }, fn(b, hover_t) {
-        // (a circle 4pt in from the row's 12pt corner: it follows it)
         let _ = b.width(24.0).height(24.0).radius(12.0).center().rigid()
         .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) })
-        cs_icon_face(b, fn() { cs.icon.get() }, size=shell_ui::IC_MD, plus=true)
+        cs_icon_face(b, fn() { cs.icon.get() }, size=CS_MARK, plus=true)
       })
       let _ = row.box(fn(fw : view::View) -> Unit {
         let _ = fw.grow(1.0).basis(Some(0.0)).min_width(Some(0.0))
-        let _ = ui::field(fw, field, placeholder="Space name…", font_size=13.0, max_lines=1, enter_sends=true, label="Space Name",
+        let _ = ui::field(fw, field, placeholder="Space name…", font_size=13.0, weight=600, max_lines=1, enter_sends=true, label="Space Name",
           colors_by=fn() { let s = lg::surface_in(fw); (s.ink, shell_ui::shell_frame_ink_secondary(lg::is_dark_in(fw)), s.accent) },
           submitted=fn(v : String) -> Unit { zan_submit_new_space(store, v) })
       })
     })
     let _ = form.box(fn(row : view::View) -> Unit {
       cs_row_look(row)
-      let _ = row.padding((8.0, 0.0, 4.0, 0.0))
-      let ink2 = fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(row)) }
-      let _ = shell_ui::shell_icon(row, shell_ui::ICON_USER, size=shell_ui::IC_COMPACT, color_by=ink2)
-      let _ = <ui::Text in={row} size={13.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(row))} text="Profile" />
-      let _ = row.box(fn(sp : view::View) -> Unit { let _ = sp.grow(1.0).basis(Some(0.0)) })
+      cs_row_mark(row, shell_ui::ICON_PROFILE)
+      let _ = <ui::Text in={row} size={13.0} weight={600} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(row))} text="Profile" />
+      // (the one picked, beside the word)
       let _ = cs_button(row, fn() { "Profile: " + cs_profile_name(store, cs.profile.get()) }, fn(v) {
         cs_hang(layer, v, cs.menu_at, fn() { cs.picker.set(0); cs.profiles_open.set(!cs.profiles_open.get()) })
-      }, fn(b, hover_t) {
-        let _ = b.row(true).lines_up(Some(view::Along::Middle)).height(24.0).padding((10.0, 0.0, 8.0, 0.0)).gap(4.0).radius(12.0)
-        .shrink(1.0).min_width(Some(0.0))
+      }, ring=CS_CHIP_H / 2.0, fn(b, hover_t) {
+        let _ = b.row(true).lines_up(Some(view::Along::Middle)).height(CS_CHIP_H).margin((2.0, 0.0, 0.0, 0.0))
+        .padding((8.0, 0.0, 8.0, 0.0)).gap(4.0).radius(CS_CHIP_H / 2.0).shrink(1.0).min_width(Some(0.0))
         .ground(fn() { let d = lg::is_dark_in(b); lg::over(shell_ui::shell_wash(d), lg::alpha(shell_ui::shell_wash_hover(d), hover_t())) })
+        let ink = fn() { shell_ui::shell_frame_ink(lg::is_dark_in(b)) }
         let _ = b.box(fn(tw : view::View) -> Unit {
           let _ = tw.shrink(1.0).min_width(Some(0.0)).clips(true).max_width(Some(110.0))
-          let _ = <ui::Text in={tw} size={12.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(tw))}
+          let _ = <ui::Text in={tw} size={11.0} weight={600} lines={1} color_by=>{ink()}
             text_by=>{cs_profile_name(store, cs.profile.get())} />.allow_ellipsis(true)
         })
-        let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_DOWN, size=shell_ui::IC_SM, color_by=ink2)
+        let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_DOWN, size=shell_ui::IC_SM, color_by=ink)
       })
     })
     // Choose a Theme: the theme editor on the draft, beside the sidebar; the swatch shows the theme picked.
@@ -685,12 +760,11 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
       (store.invoke)("openCommandOverlay", json_obj_overlay("spaceThemeDraft", "all"))
     }, fn(b, hover_t) {
       cs_row_look(b)
-      let _ = b.padding((8.0, 0.0, 8.0, 0.0))
       let _ = b.ground(fn() { let d = lg::is_dark_in(b); lg::over(shell_ui::shell_wash(d), lg::alpha(shell_ui::shell_wash_hover(d), hover_t())) })
-      let _ = shell_ui::shell_icon(b, "pen", size=shell_ui::IC_COMPACT, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) })
+      cs_row_mark(b, shell_ui::ICON_THEME)
       let _ = b.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(1.0).basis(Some(0.0)).min_width(Some(0.0)).clips(true)
-        let _ = <ui::Text in={tw} size={13.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(tw))} text="Choose a Theme" />
+        let _ = <ui::Text in={tw} size={13.0} weight={600} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(tw))} text="Choose a Theme" />
       })
       b.show(fn() { shell_ui::space_theme_draft_on(sid()) is Some(_) }, at_once=true, fn(sw : view::View) -> Unit {
         let _ = sw.width(12.0).height(12.0).radius(6.0).rigid().ground(accent)
@@ -703,18 +777,17 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
       let _ = <ui::Text in={note} size={12.0} wrap center color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(note))}
         text_by=>{store.status_notice.get()} />
     })
-    // Create Space (the accent once a name is typed, pale till then) and Cancel.
+    // Create Space (in the theme's color once a name is typed, pale till then) and Cancel.
     let empty = fn() { field.text().trim() == "" }
     let _ = headless::button(form, fn() { "Create Space" }, fn(_v) { zan_submit_new_space(store, field.text()) }, disabled=empty,
       fn(b : view::View, btn : headless::Button) -> Unit {
         let hover_t = shell_ui::shell_fade(b, fn() { (btn.hovered() || btn.pressed()) && !empty() })
-        let _ = b.height(CS_FIELD_H).rigid().radius(8.0).center()
+        let _ = b.height(CS_FIELD_H).rigid().radius(shell_ui::SHELL_ROW_R).center()
         .ground(fn() {
-          // (Dark's brighter accent deepened, so the white label keeps 4.5:1)
-          let a = shell_ui::shell_mix(lg::surface_in(b).accent, 0x000000FFL, if lg::is_dark_in(b) { 0.22 } else { 0.0 })
-          if empty() { lg::alpha(a, 0.3) } else { shell_ui::shell_mix(a, 0x000000FFL, 0.1 * hover_t()) }
+          let a = cs_confirm_fill(accent())
+          if empty() { lg::alpha(a, 0.45) } else { shell_ui::shell_mix(a, 0x000000FFL, 0.1 * hover_t()) }
         })
-        shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 8.0)
+        shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, shell_ui::SHELL_ROW_R)
         shell_ui::shell_press(b, fn() { btn.pressed() && !empty() })
         let _ = <ui::Text in={b} size={13.0} weight={600} lines={1} color_by=>{
           if empty() { lg::alpha(0xFFFFFFFFL, if lg::is_dark_in(b) { 0.45 } else { 0.85 }) } else { 0xFFFFFFFFL }

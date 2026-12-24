@@ -339,3 +339,35 @@ test "Create a Space and the Library never lie over the sidebar together" {
     t.dispose()
   })
 }
+
+test "Create a Space: Create Space is filled with the theme's color, the Space's shown now and then the one picked, never the system's accent, under a white label that reads on it" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tag = if dark { "dark" } else { "light" }
+      let store = csx_store([])
+      store.apply_snapshot(SidebarSnapshot::{ ..parse_snapshot_json(csx_snapshot()), dark_mode: dark, has_dark_mode: true })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=280.0, h=720.0, theme=lg::ui_theme)
+      t.draw()
+      zan_open_create_space(store)
+      t.run_for(300.0)
+      let ground = fn() -> Int64 {
+        match lib_drawn_at(t, t.get(view::Role::Button, label="Create Space").rect) { Some(d) => d.ground; None => 0L }
+      }
+      let system = lg::surface_for(dark).accent
+      let own = cs_confirm_fill(zan_space_theme_of(store, "sp-work").points[0].rgba)
+      debug_assert(ground() == lg::alpha(own, 0.45), "\{tag}: pale in the shown Space's color with no name typed")
+      t.type_text("Garden")
+      t.run_for(300.0)
+      debug_assert(ground() == own && own != system, "\{tag}: the shown Space's color whole once named")
+      for pr in proto::space_theme_presets() {
+        shell_ui::space_theme_draft_pick("w-cs", "sp-work", pr.theme)
+        t.run_for(500.0)
+        let fill = cs_confirm_fill(pr.theme.points[0].rgba)
+        debug_assert(ground() == fill && fill != system, "\{tag} \{pr.key}: the color picked (" + proto::space_theme_hex(ground()) + ")")
+        debug_assert(ui::contrast_ratio(0xFFFFFFFFL, fill) >= 4.5, "\{tag} \{pr.key}: its label reads on it")
+        debug_assert(t.contrast_faults().length() == 0, "\{tag} \{pr.key}: " + t.contrast_faults().join("; "))
+      }
+      t.dispose()
+    }
+  })
+}

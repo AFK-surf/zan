@@ -451,7 +451,7 @@ pub fn shell_omnibox_action_icon(url : String) -> String {
     "today_clear" => ICON_ARCHIVE
     "favorite_tab" => ICON_STAR
     "boost_edit" | "boost_toggle" | "manage_boosts" => ICON_DRAWER
-    "space_theme" => "palette"
+    "space_theme" => ICON_THEME
     "save_page" => ICON_ARROW_DOWN
     "import_arc" => ICON_DOWNLOAD
     _ => ICON_COMMAND

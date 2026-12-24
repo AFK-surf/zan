@@ -149,7 +149,7 @@ fn build_space_menu_rows(
         zan_space_edit_open(action_store(), "sidebar", sid, SPACE_EDIT_ROW)
       })
     })
-    sidebar_ctx_row(sm, fn() { "Edit Theme Color…" }, fn() { "palette" }, act(SpaceMenuAct::Theme))
+    sidebar_ctx_row(sm, fn() { "Edit Theme Color…" }, fn() { shell_ui::ICON_THEME }, act(SpaceMenuAct::Theme))
     sm.show(fn() { own() && zan_space_can_edit(store, target_by()) }, at_once=true, fn(ci : view::View) -> Unit {
       sidebar_ctx_row(ci, fn() { "Change Icon…" }, fn() { shell_ui::ICON_STAR }, fn() {
         let sid = target_by()
