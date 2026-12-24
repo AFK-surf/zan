@@ -3350,3 +3350,181 @@ describe("release-cut --gn-profile and --deadline-minutes", () => {
     }
   });
 });
+
+describe("release-cut prepare --defer-host", () => {
+  it("allows staggered single-platform host release when --defer-host is passed and passes check-changelog-drift --manifest", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const prevWinArtifact = JSON.parse(fs.readFileSync(path.join(fx.repo, "engine-manifest.json"), "utf8")).artifacts["win32-x64"];
+      const manifestDir = path.join(fx.tmp, "staggered-manifests");
+      fs.mkdirSync(manifestDir, { recursive: true });
+      const macSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+      fs.writeFileSync(path.join(manifestDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(macSnip, null, 2));
+
+      // 1) Without --defer-host, Win drift is still rejected.
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", manifestDir, updateManifest: true, dryRun: true }, { run: () => "" }),
+        /win32-x64\.engineDrift/,
+      );
+
+      // 2) With --defer-host win32-x64, prepare succeeds, bumps engineVersion, and preserves Win artifact/build untouched.
+      const res = await runPrepare(
+        { repo: fx.repo, version: "0.5.14", manifestDir, updateManifest: true, deferHost: "win32-x64" },
+        { run: () => "" },
+      );
+      assert.equal(res.mode, "Full-Host");
+      assert.equal(res.manifestUpdated, true);
+      assert.deepEqual(res.updatedPlatforms, ["darwin-arm64"]);
+      assert.equal(res.deferredHosts.length, 1);
+      assert.equal(res.deferredHosts[0].platform, "win32-x64");
+      assert.equal(res.deferredHosts[0].zanCommit, prevWinArtifact.build.zanCommit);
+      assert.equal(res.deferredHosts[0].gnProfile, "default");
+      assert.ok(res.deferredHosts[0].driftFiles.includes("engine/overlay/chrome/browser/ui/zan/stub.cc"));
+
+      const updatedManifest = JSON.parse(fs.readFileSync(path.join(fx.repo, "engine-manifest.json"), "utf8"));
+      assert.equal(updatedManifest.engineVersion, `0.5.14-m${CHROMIUM_VERSION}`);
+      assert.deepEqual(updatedManifest.artifacts["win32-x64"], prevWinArtifact);
+      assert.equal(updatedManifest.artifacts["darwin-arm64"].sha256, SHA_MAC_2);
+
+      // 3) Mixed manifest (top-level engineVersion 0.5.14-m..., win32-x64 url still 0.5.13-m...) passes real check-changelog-drift.mjs --manifest when CHANGELOG lists Win post-cut commit.
+      writeFile(
+        fx.repo,
+        "CHANGELOG.md",
+        "# Changelog\n\n## [0.5.14] - 2026-12-21\n\n### UI\n- Polish sidebar spacing (#960)\n\n### Engine\n- Rebuilt macOS host (#961)\n\n#### Post-cut engine commits (`win32-x64` only)\n- fix(engine): update overlay (#961)\n",
+      );
+      const clScript = path.join(path.dirname(new URL(import.meta.url).pathname), "check-changelog-drift.mjs");
+      const out = execFileSync(
+        process.execPath,
+        [clScript, "--repo", fx.repo, "--version", "0.5.14", "--manifest", path.join(fx.repo, "engine-manifest.json")],
+        { encoding: "utf8" },
+      );
+      assert.match(out, /Changelog drift gate PASS:.*unbuilt_engine_commits=1, violations=0/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("enforces fail-closed guards for --defer-host (contradictory snippet, empty updates, missing --update-manifest, invalid record)", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      // Invalid platform & missing --update-manifest
+      assert.throws(() => parseCliArgs(["prepare", "--version", "0.5.14", "--defer-host", "linux-x64"]), /Invalid --defer-host/);
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", deferHost: "win32-x64" }, { run: () => "" }),
+        /--defer-host requires --update-manifest/,
+      );
+
+      // Empty manifestDir (no other platform updated) -> rejected.
+      const emptyDir = path.join(fx.tmp, "empty-manifests");
+      fs.mkdirSync(emptyDir, { recursive: true });
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", manifestDir: emptyDir, updateManifest: true, deferHost: "win32-x64", dryRun: true }, { run: () => "" }),
+        /at least one other platform must have a new host snippet/,
+      );
+
+      // Deferred platform has a snippet -> contradictory -> rejected.
+      const bothDir = path.join(fx.tmp, "both-manifests");
+      fs.mkdirSync(bothDir, { recursive: true });
+      fs.writeFileSync(path.join(bothDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+      fs.writeFileSync(path.join(bothDir, "0.5.14-win32-x64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN)));
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", manifestDir: bothDir, updateManifest: true, deferHost: "win32-x64", dryRun: true }, { run: () => "" }),
+        /cannot both update and defer win32-x64/,
+      );
+
+      // Deferred platform has corrupted/invalid build record -> rejected (checkRecord still enforced).
+      const macOnlyDir = path.join(fx.tmp, "mac-only");
+      fs.mkdirSync(macOnlyDir, { recursive: true });
+      fs.writeFileSync(path.join(macOnlyDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC)));
+
+      // 1) Updated platform snippet has identical sha256 as HEAD -> rejected.
+      const sameShaDir = path.join(fx.tmp, "same-sha");
+      fs.mkdirSync(sameShaDir, { recursive: true });
+      fs.writeFileSync(path.join(sameShaDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_1, TREE_MAC)));
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", manifestDir: sameShaDir, updateManifest: true, deferHost: "win32-x64", dryRun: true }, { run: () => "" }),
+        /updated platform darwin-arm64 has the same sha256 as HEAD/,
+      );
+
+      // 2) Updated platform snippet url does not start with target version prefix -> rejected.
+      const badUrlDir = path.join(fx.tmp, "bad-url");
+      fs.mkdirSync(badUrlDir, { recursive: true });
+      const badUrlSnip = { ...makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC), url: `0.5.13-m${CHROMIUM_VERSION}/old.tar.gz` };
+      fs.writeFileSync(path.join(badUrlDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(badUrlSnip));
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", manifestDir: badUrlDir, updateManifest: true, deferHost: "win32-x64", dryRun: true }, { run: () => "" }),
+        /url.*must start with "0\.5\.14-m/,
+      );
+
+      // 3) Working tree engine-manifest.json already modified deferred platform vs HEAD -> rejected.
+      const mPath = path.join(fx.repo, "engine-manifest.json");
+      const origManifestText = fs.readFileSync(mPath, "utf8");
+      const mDiff = JSON.parse(origManifestText);
+      mDiff.artifacts["win32-x64"].sha256 = SHA_WIN_2;
+      fs.writeFileSync(mPath, JSON.stringify(mDiff, null, 2));
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", manifestDir: macOnlyDir, updateManifest: true, deferHost: "win32-x64", dryRun: true }, { run: () => "" }),
+        /working tree engine-manifest\.json already differs from HEAD for win32-x64/,
+      );
+
+      // 4) Deferred platform has corrupted/invalid build record at HEAD -> rejected (checkRecord still enforced).
+      const mBad = JSON.parse(origManifestText);
+      mBad.artifacts["win32-x64"].build.artifactSha256 = "f".repeat(64);
+      fs.writeFileSync(mPath, JSON.stringify(mBad, null, 2));
+      git(fx.repo, ["add", "engine-manifest.json"]);
+      git(fx.repo, ["commit", "-q", "-m", "corrupt win record"]);
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", manifestDir: macOnlyDir, updateManifest: true, deferHost: "win32-x64", dryRun: true }, { run: () => "" }),
+        /win32-x64\.artifactSha256/,
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("supports --allow-profile-downgrade for intentional release -> default downgrade and rejects mismatched platform or missing --update-manifest", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      writeFile(fx.repo, "engine/gn/profiles/release.gn", "is_official_build = true\nsymbol_level = 1\n");
+      git(fx.repo, ["add", "engine/gn/profiles/release.gn"]);
+      git(fx.repo, ["commit", "-q", "-m", "feat(engine): add release profile"]);
+      const pinSha = git(fx.repo, ["rev-parse", "HEAD"]);
+
+      const mPath = path.join(fx.repo, "engine-manifest.json");
+      const m = JSON.parse(fs.readFileSync(mPath, "utf8"));
+      m.artifacts["darwin-arm64"].build = recordFor(fx.repo, pinSha, "darwin-arm64", SHA_MAC_1, "receipt", "release");
+      m.artifacts["win32-x64"].build = recordFor(fx.repo, pinSha, "win32-x64", SHA_WIN_1, "receipt", "default");
+      fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+      git(fx.repo, ["add", "engine-manifest.json"]);
+      git(fx.repo, ["commit", "-q", "-m", "chore(release): pin mac=release"]);
+      fx.headSha = git(fx.repo, ["rev-parse", "HEAD"]);
+
+      assert.throws(() => parseCliArgs(["prepare", "--version", "0.5.14", "--allow-profile-downgrade", "linux-x64"]), /Invalid --allow-profile-downgrade/);
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", allowProfileDowngrade: "darwin-arm64" }, { run: () => "" }),
+        /--allow-profile-downgrade requires --update-manifest/,
+      );
+
+      const prepDir = path.join(fx.tmp, "prep-downgrade");
+      fs.mkdirSync(prepDir, { recursive: true });
+      const macDefaultSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+      fs.writeFileSync(path.join(prepDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(macDefaultSnip, null, 2));
+
+      // Wrong platform passed to --allow-profile-downgrade -> still rejected with hint pointing to --allow-profile-downgrade darwin-arm64.
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", manifestDir: prepDir, updateManifest: true, allowProfileDowngrade: "win32-x64", dryRun: true }, { run: () => "" }),
+        /Refusing to downgrade darwin-arm64 gnProfile \(release -> default\).*--allow-profile-downgrade darwin-arm64/,
+      );
+
+      // Matching platform passed -> succeeds and records profileDowngrades: ["darwin-arm64"].
+      const okRes = await runPrepare(
+        { repo: fx.repo, version: "0.5.14", manifestDir: prepDir, updateManifest: true, allowProfileDowngrade: "darwin-arm64", dryRun: true },
+        { run: () => "" },
+      );
+      assert.deepEqual(okRes.profileDowngrades, ["darwin-arm64"]);
+      assert.deepEqual(okRes.updatedPlatforms, ["darwin-arm64"]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
