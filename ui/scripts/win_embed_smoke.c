@@ -1660,22 +1660,25 @@ static void run_drm_eme(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
   ShowWindow(host, SW_SHOWNOACTIVATE);
   // Round first, then square twice: tells the corners from whatever only the first protected playback of a process
   // goes through.
-  const char* kinds[3] = {"drm_eme_round", "drm_eme", "drm_eme"};
-  const char* titles[3] = {"DRM probe 1/3: round corners 16 DIP, transparent surface", "DRM probe 2/3: square corners",
-                           "DRM probe 3/3: square corners again"};
-  for (int i = 0; i < 3; i++) {
+  const char* kinds[4] = {"drm_gpu", "drm_eme_round", "drm_eme", "drm_eme"};
+  const char* titles[4] = {"DRM probe 0/3: the engine's GPU report", "DRM probe 1/3: round corners 16 DIP, transparent surface",
+                           "DRM probe 2/3: square corners", "DRM probe 3/3: square corners again"};
+  for (int i = 0; i < 4; i++) {
     g_drm_eme_done = 0;
     g_drm_eme_kind = kinds[i];
     DWORD t0 = GetTickCount();
     SetWindowTextA(host, titles[i]);
     printf("DRM_EME ==== %s ====\n", titles[i]);
-    int32_t sid = fn_attach(kinds[i], (uint32_t)strlen(kinds[i]), i == 0 ? 1 : 0, vt, (void*)(intptr_t)(40 + i));
+    int32_t sid = fn_attach(kinds[i], (uint32_t)strlen(kinds[i]), i == 1 ? 1 : 0, vt, (void*)(intptr_t)(40 + i));
     HWND child = sid > 0 ? (HWND)fn_view(sid) : NULL;
     printf("DRM_EME %s attach sid=%d child=%p\n", kinds[i], sid, (void*)child);
-    if (!child) return;
+    if (!child) {
+      if (i == 0) continue;
+      return;
+    }
     SetParent(child, host);
     SetWindowPos(child, NULL, 10, 10, 1000, 700, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    int done = pump_until(pred_drm_eme_done, NULL, 180000);
+    int done = pump_until(pred_drm_eme_done, NULL, i == 0 ? 30000 : 180000);
     printf("DRM_EME %s finished=%d ms=%lu last_state=%s\n", kinds[i], done, (unsigned long)(GetTickCount() - t0), g_drm_last);
     fflush(stdout);
     ShowWindow(child, SW_HIDE);

@@ -146,3 +146,21 @@ fn build_drm_eme_surface(root : view::View, round : Bool, invoke : (String, Stri
   ui::native(root, nv, corners=fn() { (r, r, r, r) }, kept=true).fill()
   root.reacts(fn() { drm_probe_state_line(nv) }, fn(line : String) -> Unit { invoke("drmProbeState", line) })
 }
+
+// SPIKE (never merged): the engine's own GPU report page, read for the lines that say whether hardware-protected
+// playback is on and why not.
+let drm_gpu_script : String = "(function(){\nif(window.top!==window)return;\nvar host=window.invarHost;var post=host&&host.post?host.post.bind(host):function(){};\nfunction say(o){try{post(JSON.stringify(o))}catch(e){}}\nfunction text(n,out){if(!n)return;if(n.shadowRoot)text(n.shadowRoot,out);var c=n.childNodes||[];for(var i=0;i<c.length;i++){var k=c[i];if(k.nodeType===3){var t=k.nodeValue.replace(/\\s+/g,' ').trim();if(t)out.push(t)}else if(k.nodeType===1&&k.tagName!=='SCRIPT'&&k.tagName!=='STYLE'){text(k,out)}}}\nfunction dump(last){var out=[];text(document.documentElement,out);var all=out.join(' | ');\nvar re=/(playready|hardware drm|hardware secure|media foundation|direct composition|overlay|hdcp|protected video|gl_renderer|gpu0|compositing:|video decode:|command line|software)/i;\nvar hits=[];for(var i=0;i<out.length;i++){if(re.test(out[i])){hits.push((out[i]+' = '+(out[i+1]||'')).slice(0,300))}}\nif(hits.length<3&&!last)return false;\nsay({k:'gpu_page',url:location.href,chars:all.length,hits:hits.length});\nfor(var j=0;j<hits.length&&j<60;j++)say({k:'gpu',i:j,s:hits[j]});\nsay({k:'done'});return true}\nvar n=0;var t=setInterval(function(){n++;if(dump(n>=8))clearInterval(t)},2000);\n})();"
+
+fn build_drm_gpu_surface(root : view::View, invoke : (String, String) -> Unit) -> Unit {
+  let nv = ui::NativeView::browser(
+    "edge://gpu",
+    partition="zan-drm-eme",
+    preload=drm_gpu_script,
+    said=fn(text : String, _origin : String, _main : Bool) -> Unit {
+      invoke("drmProbeNote", json::to_string(DrmProbeNote::{ what: "eme", detail: text }))
+    },
+  )
+  root.fill()
+  ui::native(root, nv, corners=fn() { (0.0, 0.0, 0.0, 0.0) }, kept=true).fill()
+  root.reacts(fn() { drm_probe_state_line(nv) }, fn(line : String) -> Unit { invoke("drmProbeState", line) })
+}
