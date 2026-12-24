@@ -71,7 +71,8 @@ namespace {
 constexpr uint32_t kWinRemoteSurfaces =
     ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN |
     ZAN_REMOTE_NTP | ZAN_REMOTE_PEEK_RAIL | ZAN_REMOTE_TOAST |
-    ZAN_REMOTE_DRAG_CARD | ZAN_REMOTE_TOP_TOOLBAR | ZAN_REMOTE_SPLIT_HEADER;
+    ZAN_REMOTE_DRAG_CARD | ZAN_REMOTE_TOP_TOOLBAR | ZAN_REMOTE_SPLIT_HEADER |
+    ZAN_REMOTE_SPACE_TIP;
 
 using Action = gpu::mojom::ZanFrameAction;
 using Lease = ZanRemoteLease;
@@ -1121,7 +1122,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
     loader->attempted_ = true;
     if (const ZanRemoteWinApi* api = RemoteHostWin::Get().Start()) {
       loader->capabilities_ = ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_LITTLE_ZAN_BAR |
-                              ZAN_INVAR_CAP_TOP_TOOLBAR | ZAN_INVAR_CAP_EMPTY_NTP;
+                              ZAN_INVAR_CAP_TOP_TOOLBAR | ZAN_INVAR_CAP_EMPTY_NTP |
+                              ZAN_INVAR_CAP_SPACE_TIP;
       loader->attach_ = api->attach;
       loader->attach_ex_ = api->attach_ex;
       loader->native_view_ = &MakeWinRemoteNativeHandleThunk;
