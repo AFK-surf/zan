@@ -1640,9 +1640,10 @@ static int run_drm_probe(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_at
 static int g_caps_focus_true, g_caps_focus_false, g_caps_audio_true, g_caps_audio_false, g_caps_keys, g_caps_key_taken;
 static int g_caps_said_keys, g_caps_open_tab, g_caps_full_true, g_caps_full_false, g_caps_cookies_url, g_caps_title_a;
 static int g_caps_title_b, g_caps_title_slow, g_caps_kind_renderer, g_caps_kind_browser, g_caps_can_back;
-static int g_caps_can_forward, g_caps_loading_on_a, g_caps_said_audio;
+static int g_caps_can_forward, g_caps_loading_on_a, g_caps_said_audio, g_caps_built;
 
 static void drm_caps_heard(const char* method, uint32_t method_len, const char* buf) {
+  if (method_len == 15 && memcmp(method, "drmProbeSupport", 15) == 0) g_caps_built++;
   if (method_len == 13 && memcmp(method, "drmProbeState", 13) == 0) {
     int a = strstr(buf, "\"title\":\"Zan A\"") != NULL, b = strstr(buf, "\"title\":\"Zan B\"") != NULL;
     if (a) g_caps_title_a++;
@@ -1676,24 +1677,6 @@ static void caps_push(zan_invar_push_snapshot_fn fn_push, int32_t sid, const cha
   fn_push(sid, json, (uint32_t)strlen(json));
 }
 
-// The window in front, by the ways Windows lets a process that is not in front ask for it.
-static int caps_front(HWND w) {
-  if (GetForegroundWindow() == w) return 1;
-  INPUT alt[2];
-  ZeroMemory(alt, sizeof(alt));
-  alt[0].type = alt[1].type = INPUT_KEYBOARD;
-  alt[0].ki.wVk = alt[1].ki.wVk = VK_MENU;
-  alt[1].ki.dwFlags = KEYEVENTF_KEYUP;
-  SendInput(2, alt, sizeof(INPUT));
-  DWORD fg = GetWindowThreadProcessId(GetForegroundWindow(), NULL), me = GetCurrentThreadId();
-  if (fg && fg != me) AttachThreadInput(me, fg, TRUE);
-  BringWindowToTop(w);
-  SetForegroundWindow(w);
-  if (fg && fg != me) AttachThreadInput(me, fg, FALSE);
-  pump_ms(200);
-  return GetForegroundWindow() == w;
-}
-
 static void caps_click_screen(int sx, int sy) {
   INPUT in[3];
   ZeroMemory(in, sizeof(in));
@@ -1709,6 +1692,28 @@ static void caps_click_screen(int sx, int sy) {
   SendInput(1, in, sizeof(INPUT));
   pump_ms(60);
   SendInput(2, in + 1, sizeof(INPUT));
+}
+
+// The window in front again, the way a person would: the other app's window put away, else a press on its title bar.
+static HWND g_caps_other;
+static int caps_front(HWND w) {
+  if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+  if (GetForegroundWindow() == w) return 1;
+  if (g_caps_other && !IsIconic(g_caps_other)) {
+    ShowWindow(g_caps_other, SW_MINIMIZE);
+    pump_ms(300);
+  }
+  if (GetForegroundWindow() != w) {
+    SetForegroundWindow(w);
+    pump_ms(150);
+  }
+  if (GetForegroundWindow() != w) {
+    RECT r;
+    GetWindowRect(w, &r);
+    caps_click_screen(r.left + 300, r.top + 14);
+    pump_ms(300);
+  }
+  return GetForegroundWindow() == w;
 }
 
 static void caps_click_in(HWND child, int x, int y) {
@@ -1771,7 +1776,11 @@ static int caps_refocus(CapsCtx* c) {
 }
 
 static void caps_leave(CapsCtx* c, const char* how) {
+  printf("DRM_CAPS leave begin how=%s\n", how);
+  fflush(stdout);
   int had = caps_refocus(c);
+  printf("DRM_CAPS leave acting how=%s\n", how);
+  fflush(stdout);
   int before = g_caps_focus_false;
   int* more[2] = { &g_caps_focus_false, &before };
   DWORD t0 = GetTickCount();
@@ -1841,15 +1850,29 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
     SetParent(child, host);
     // 1. Hidden from the start: does the first page come without ever being shown?
     SetWindowPos(child, NULL, 0, 0, 1000, 700, SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
-    int hidden_ok = pump_until(pred_caps_nonzero, &g_caps_title_a, 30000);
-    printf("DRM_CAPS round=%d hidden_first_page=%d ms=%lu child_visible=%d last=%s\n", round, hidden_ok,
-           (unsigned long)(GetTickCount() - t_attach), IsWindowVisible(child), g_drm_last);
+    g_caps_built = 0;
+    int hidden_ok = pump_until(pred_caps_nonzero, &g_caps_title_a, 12000);
+    printf("DRM_CAPS round=%d hidden_from_start first_page=%d surface_built=%d ms=%lu child_visible=%d\n", round, hidden_ok,
+           g_caps_built, (unsigned long)(GetTickCount() - t_attach), IsWindowVisible(child));
     fflush(stdout);
-    ShowWindow(child, SW_SHOWNA);
     if (!hidden_ok) {
+      // Shown just long enough for the surface to be built, then hidden before the page can be there.
+      DWORD t_show = GetTickCount();
+      ShowWindow(child, SW_SHOWNA);
+      int built = pump_until(pred_caps_nonzero, &g_caps_built, 15000);
+      DWORD t_hide = GetTickCount();
+      int early = g_caps_title_a;
+      ShowWindow(child, SW_HIDE);
+      int page = pump_until(pred_caps_nonzero, &g_caps_title_a, 25000);
+      printf("DRM_CAPS round=%d hidden_after_build built=%d shown_for_ms=%lu page_before_hide=%d first_page_while_hidden=%d "
+             "ms_hidden=%lu child_visible=%d\n", round, built, (unsigned long)(t_hide - t_show), early, page,
+             (unsigned long)(GetTickCount() - t_hide), IsWindowVisible(child));
+      fflush(stdout);
+    }
+    ShowWindow(child, SW_SHOWNA);
+    if (!g_caps_title_a) {
       int shown_ok = pump_until(pred_caps_nonzero, &g_caps_title_a, 30000);
-      printf("DRM_CAPS round=%d first_page_after_show=%d ms=%lu last=%s\n", round, shown_ok,
-             (unsigned long)(GetTickCount() - t_attach), g_drm_last);
+      printf("DRM_CAPS round=%d first_page_after_show=%d ms=%lu\n", round, shown_ok, (unsigned long)(GetTickCount() - t_attach));
       fflush(stdout);
     }
     pump_ms(500);
@@ -1870,7 +1893,7 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
         WaitForInputIdle(pi.hProcess, 5000);
         found[0] = pi.dwProcessId;
         for (int i = 0; i < 20 && !found[1]; i++) { pump_ms(150); EnumWindows(caps_find_pid_window, (LPARAM)found); }
-        c.other = (HWND)(uintptr_t)found[1];
+        c.other = g_caps_other = (HWND)(uintptr_t)found[1];
       }
       printf("DRM_CAPS other_app notepad pid=%lu window=%p\n", (unsigned long)found[0], (void*)c.other);
       fflush(stdout);
