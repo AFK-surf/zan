@@ -31,6 +31,22 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.23">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.23</span>
+        <time class="cl-date" datetime="2026-12-24">December 24, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">macOS Widevine L3 signing &amp; helper verification fix, pinned folder tab ordering, narrow 80 DIP sidebar &amp; Space interactions, invar-icons &amp; overlay polish, Windows remote GPU host hardening &amp; uninstall retry, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>macOS Widevine L3 signing &amp; helper verification fix (#1196, #1197, #1202)</strong>: Grants <code>disable-library-validation</code> to macOS utility helpers for dynamic Widevine L3 CDM loading and enforces fail-closed exact 11-item <code>Helpers/</code> entitlements and Team ID verification.</li>
+        <li><strong>Pinned folder tab ordering, narrow 80 DIP sidebar &amp; Space interactions (#1198, #1177, #1178, #1188, #1171, #1145, #1181)</strong>: Keeps activated saved folder tabs in place without Library drag snap-back and anchors Split View slots; lowers the minimum uncollapsed sidebar width to 80 DIP with smooth 1-column top-row wrapping; adds Space icon right-click menus and sliding transitions when switching Spaces; and adds undo/redo for folder deletion with a toast while keeping remaining undone actions redoable after redoing a Space deletion.</li>
+        <li><strong>UI &amp; overlay polish (#1170, #1200, #1199, #1167, #1148, #1201, #1204)</strong>: Switches the default icon pack to <code>invar-icons</code>, expands popup menu shadow margins to 24pt while removing double shadows on macOS Liquid Glass, prevents closed Settings from ghost-flashing on the next <code>Cmd+T</code>, shows deletion confirmation dialogs only in the overlay opened for them, matches Library text weights and window ground to the sidebar while restyling the new Space column, and upgrades Pion to <code>322fddc5</code> and Invar to <code>9e92aa16</code> (including the Liquid Glass transparent-surface fix).</li>
+        <li><strong>Windows remote GPU host hardening (opt-in, off by default) &amp; updater reliability (#1163, #1195, #1180, #1187, #1189, #1179, #1192, #1193, #1194, #1166)</strong>: Builds, bundles, and signs the three Windows remote GPU DLLs while keeping remote GPU UI opt-in (<code>--zan-win-remote-gpu</code>, off by default), exposes the remote UIA accessibility tree with per-window root discovery, reattaches local surfaces cleanly on remote fallback, preserves IME state across focus/attach with encode-failure backoff and initial onboarding surface epoch synchronization, and retries transient file locks during Windows uninstall.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.21 MiB</code>, <code>0.5.22 → 0.5.23</code> <code>.zdelta</code> <code>79.13 MiB</code>, <code>-50.9%</code>, built at <code>bc71a63e</code>) and <code>win32-x64</code> (<code>211.58 MiB</code>, <code>0.5.22 → 0.5.23</code> <code>.zdelta</code> <code>41.80 MiB</code>, <code>-80.2%</code>, built at <code>bc71a63e</code>) <code>0.5.23-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>322fddc5</code> and Invar <code>9e92aa16</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.22">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.22</span>

@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.23] - 2026-12-24
+
+### Added & Improved
+- **macOS Widevine L3 signing & helper verification fix (#1196, #1197, #1202)**: Grants `disable-library-validation` to macOS utility helpers for dynamic Widevine L3 CDM loading and enforces fail-closed exact 11-item `Helpers/` entitlements and Team ID verification.
+- **Pinned folder tab ordering, narrow 80 DIP sidebar & Space interactions (#1198, #1177, #1178, #1188, #1171, #1145, #1181)**: Keeps activated saved folder tabs in place without Library drag snap-back and anchors Split View slots; lowers the minimum uncollapsed sidebar width to 80 DIP with smooth 1-column top-row wrapping; adds Space icon right-click menus and sliding transitions when switching Spaces; and adds undo/redo for folder deletion with a toast while keeping remaining undone actions redoable after redoing a Space deletion.
+- **UI & overlay polish (#1170, #1200, #1199, #1167, #1148, #1201, #1204)**: Switches the default icon pack to `invar-icons`, expands popup menu shadow margins to 24pt while removing double shadows on macOS Liquid Glass, prevents closed Settings from ghost-flashing on the next `Cmd+T`, shows deletion confirmation dialogs only in the overlay opened for them, matches Library text weights and window ground to the sidebar while restyling the new Space column, and upgrades Pion to `322fddc5` and Invar to `9e92aa16` (including the Liquid Glass transparent-surface fix).
+- **Windows remote GPU host hardening (opt-in, off by default) & updater reliability (#1163, #1195, #1180, #1187, #1189, #1179, #1192, #1193, #1194, #1166)**: Builds, bundles, and signs the three Windows remote GPU DLLs while keeping remote GPU UI opt-in (`--zan-win-remote-gpu`, off by default), exposes the remote UIA accessibility tree with per-window root discovery, reattaches local surfaces cleanly on remote fallback, preserves IME state across focus/attach with encode-failure backoff and initial onboarding surface epoch synchronization, and retries transient file locks during Windows uninstall.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`161.21 MiB`, `0.5.22 → 0.5.23` `.zdelta` `79.13 MiB`, `-50.9%`, built at `bc71a63e`) and `win32-x64` (`211.58 MiB`, `0.5.22 → 0.5.23` `.zdelta` `41.80 MiB`, `-80.2%`, built at `bc71a63e`) `0.5.23-m159.0.8154.113` hosts on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `322fddc5` and Invar `9e92aa16` (0 post-cut engine commits).
+
 ## [0.5.22] - 2026-12-23
 
 ### Added & Improved
