@@ -707,9 +707,10 @@ class WinRemoteAxTest(unittest.TestCase):
         self.assertIn('REMOTE_SURFACE_CLASS = "ZanRemoteInputViewWin"', WINDOWS_PY.read_text(encoding="utf-8"))
         self.assertIn("allow_remote=win_expected_remote", PROFILES_PY)
         zan_target = BUILD_GN.split('source_set("zan")', 1)[1]
+        zan_common_gn = zan_target.split("if (is_mac)", 1)[0]
         win_gn = zan_target.split("} else if (is_win) {", 1)[1].split("} else {", 1)[0]
         self.assertIn("zan_remote_ax_tree.h", win_gn)
-        self.assertIn("//ui/accessibility", win_gn)
+        self.assertIn("//ui/accessibility", zan_common_gn)
         self.assertIn("--win-remote-mode", PROFILES_PY)
         self.assertIn("--disable-zan-win-remote-gpu", PROFILES_PY)
         self.assertIn("require_remote=win_expected_remote", PROFILES_PY)
