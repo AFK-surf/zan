@@ -1,0 +1,166 @@
+import "lg"
+import "ui"
+import "view"
+
+// A folder opened or closed by the host's answer: its rows come out from under it, or go back there, as one sheet, and
+// the rows below follow its edge (SidebarStore::apply_snapshot, the curtain of shell_ui's tab list).
+
+fn ff_snap(collapsed : Bool, active~ : Int = 9, kids~ : Int = 3, inner~ : Bool = false, saved~ : Int = 0) -> SidebarSnapshot {
+  let sub = if inner { ",{\"id\":\"f-in\",\"name\":\"Inner\",\"spaceId\":\"sp-work\",\"parentId\":\"f-a\",\"collapsed\":true}" } else { "" }
+  let items : Array[String] = []
+  for i in 1..<saved + 1 {
+    items.push("{\"id\":\"s\{i}\",\"title\":\"Saved \{i} row\",\"url\":\"https://example.com/s\{i}\"}")
+  }
+  let ts : Array[String] = []
+  for i in 1..<kids + 1 {
+    ts.push("{\"id\":\{i + 100},\"rowKey\":\{i + 100},\"title\":\"Kid \{i} row\",\"url\":\"https://example.com/k\{i}\",\"spaceId\":\"sp-work\",\"folderId\":\"f-a\",\"pinned\":true}")
+  }
+  for i in [9, 10] {
+    ts.push("{\"id\":\{i},\"rowKey\":\{i},\"title\":\"Tab \{i} row\",\"url\":\"https://example.com/\{i}\",\"spaceId\":\"sp-work\"}")
+  }
+  parse_snapshot_json("{\"theme\":\"light\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":\{active}," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}]," +
+    "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+    "\"folders\":[{\"id\":\"f-a\",\"name\":\"Alpha\",\"spaceId\":\"sp-work\",\"collapsed\":\{collapsed},\"items\":[" + items.join(",") + "]}\{sub},{\"id\":\"f-b\",\"name\":\"Beta\",\"spaceId\":\"sp-work\",\"collapsed\":true}]," +
+    "\"tabs\":[" + ts.join(",") + "]}")
+}
+
+fn ff_open(surface : Int, snap : SidebarSnapshot, calls : Array[String]) -> (SidebarStore, ui::Tester) {
+  let store = SidebarStore::new(surface, fn(m, _) { calls.push(m) }, fn(_, _, _, _) { () })
+  store.apply_snapshot(snap)
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=620.0, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+  t.check_looks(false)
+  t.run_for(300.0)
+  (store, t)
+}
+
+fn ff_y(t : ui::Tester, words : String) -> Double {
+  match t.drawn_of(words) { Some(p) => p.1; None => -1.0 }
+}
+
+/// `words` goes from where it is to `to`: under way within two frames, never back or past, no frame taking half the
+/// way, there within 450 ms.
+fn ff_glides(t : ui::Tester, words : String, to : Double, label : String) -> Unit {
+  let from = ff_y(t, words)
+  let way = (to - from).abs()
+  let mut last = 0.0
+  let mut between = 0
+  for i in 0..<28 {
+    t.frame(ms=1000.0 / 60.0)
+    let gone = if to > from { ff_y(t, words) - from } else { from - ff_y(t, words) }
+    debug_assert(gone >= last - 0.51 && gone <= way + 0.51 && gone - last < way / 2.0, "\{label}: frame \{i} at \{gone} of \{way}, after \{last}")
+    if i == 1 { debug_assert(gone > 0.0, "\{label}: under way by the second frame") }
+    if gone > 0.5 && gone < way - 0.5 { between = between + 1 }
+    last = gone
+  }
+  debug_assert(between >= 6 && (last - way).abs() < 0.5, "\{label}: \{between} frames on the way, at \{last} of \{way}")
+}
+
+test "folder fold: its rows open and close as one sheet, the rows below with it, the folder itself still" {
+  with_zan_test_globals(fn() {
+    let (store, t) = ff_open(760, ff_snap(true), [])
+    let (shut, head) = (ff_y(t, "Beta"), ff_y(t, "Alpha"))
+    let open = shut + 3.0 * shell_ui::SHELL_ROW_SLOT_H
+    for _ in 0..<2 {
+      store.apply_snapshot(ff_snap(false))
+      ff_glides(t, "Beta", open, "opens")
+      debug_assert(ff_y(t, "Kid 1 row") > head && ff_y(t, "Kid 3 row") > ff_y(t, "Kid 2 row"), "its rows are there")
+      store.apply_snapshot(ff_snap(true))
+      t.frame(ms=1000.0 / 60.0)
+      debug_assert(t.drawn_of("Kid 1 row") is Some(_) && t.query(view::Role::Button, label="Kid 1 row") is None, "seen going, no press taken")
+      ff_glides(t, "Beta", shut, "closes")
+      debug_assert(t.drawn_of("Kid 1 row") is None && ff_y(t, "Alpha") == head, "gone, the folder where it was")
+    }
+    t.dispose()
+  })
+}
+
+test "folder fold: saved links and open tabs go as one sheet, as far apart all the way as at rest" {
+  with_zan_test_globals(fn() {
+    let (store, t) = ff_open(764, ff_snap(true, kids=2, saved=3), [])
+    for shut in [false, true] {
+      store.apply_snapshot(ff_snap(shut, kids=2, saved=3))
+      let mut seen = 0
+      for i in 0..<12 {
+        t.frame(ms=1000.0 / 60.0)
+        let (a, b) = (ff_y(t, "Saved 1 row"), ff_y(t, "Saved 2 row"))
+        if a >= 0.0 && b >= 0.0 {
+          seen = seen + 1
+          debug_assert(b - a > shell_ui::SHELL_ROW_SLOT_H * 0.94, "shut \{shut}: frame \{i}, rows \{b - a} apart")
+        }
+      }
+      debug_assert(seen >= 3, "shut \{shut}: \{seen} frames seen")
+      t.run_for(500.0)
+    }
+    t.dispose()
+  })
+}
+
+test "folder fold: turned back midway it goes back from where it is" {
+  with_zan_test_globals(fn() {
+    let (store, t) = ff_open(761, ff_snap(true), [])
+    let shut = ff_y(t, "Beta")
+    store.apply_snapshot(ff_snap(false))
+    for _ in 0..<5 { t.frame(ms=1000.0 / 60.0) }
+    let mut last = ff_y(t, "Beta")
+    debug_assert(last > shut + 4.0, "partly open: \{last}")
+    store.apply_snapshot(ff_snap(true))
+    for i in 0..<36 {
+      t.frame(ms=1000.0 / 60.0)
+      let y = ff_y(t, "Beta")
+      debug_assert((y - last).abs() < shell_ui::SHELL_ROW_SLOT_H, "frame \{i}: \{last} to \{y}")
+      last = y
+    }
+    debug_assert((last - shut).abs() < 0.5, "shut again: \{last} \{shut}")
+    t.dispose()
+  })
+}
+
+test "folder fold: the shown tab stays under a closed folder, a subfolder goes with its folder" {
+  with_zan_test_globals(fn() {
+    let (store, t) = ff_open(762, ff_snap(false, active=102, inner=true), [])
+    let open = ff_y(t, "Beta")
+    store.apply_snapshot(ff_snap(true, active=102, inner=true))
+    ff_glides(t, "Beta", open - 3.0 * shell_ui::SHELL_ROW_SLOT_H, "closes")
+    debug_assert(t.drawn_of("Kid 2 row") is Some(_) && t.drawn_of("Kid 1 row") is None && t.drawn_of("Inner") is None, "only the shown tab is left")
+    store.apply_snapshot(ff_snap(false, active=102, inner=true))
+    ff_glides(t, "Beta", open, "opens")
+    debug_assert(t.drawn_of("Inner") is Some(_), "the subfolder is back")
+    t.dispose()
+  })
+}
+
+test "folder fold: another tab shown, the one kept under a shut folder goes back into it, and comes out again" {
+  with_zan_test_globals(fn() {
+    let (store, t) = ff_open(765, ff_snap(true, active=102), [])
+    let kept = ff_y(t, "Beta")
+    for _ in 0..<2 {
+      store.apply_snapshot(ff_snap(true, active=9))
+      ff_glides(t, "Beta", kept - shell_ui::SHELL_ROW_SLOT_H, "goes")
+      debug_assert(t.drawn_of("Kid 2 row") is None, "gone")
+      store.apply_snapshot(ff_snap(true, active=102))
+      ff_glides(t, "Beta", kept, "comes")
+      debug_assert(t.drawn_of("Kid 2 row") is Some(_), "there")
+    }
+    store.apply_snapshot(ff_snap(true, active=103))
+    for i in 0..<28 {
+      t.frame(ms=1000.0 / 60.0)
+      debug_assert((ff_y(t, "Beta") - kept).abs() < 1.01, "one for another, frame \{i}: \{ff_y(t, "Beta")} of \{kept}")
+    }
+    debug_assert(t.drawn_of("Kid 3 row") is Some(_) && t.drawn_of("Kid 2 row") is None, "the other is there")
+    t.dispose()
+  })
+}
+
+test "folder fold: a press asks the host once" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (_, t) = ff_open(763, ff_snap(true), calls)
+    calls.clear()
+    t.click(view::Role::Button, label="Alpha")
+    let mut n = 0
+    for c in calls { if c == "toggleFolderCollapsed" { n = n + 1 } }
+    debug_assert(n == 1, "asked once: " + calls.join(","))
+    t.dispose()
+  })
+}

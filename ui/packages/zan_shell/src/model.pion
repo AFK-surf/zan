@@ -3935,7 +3935,8 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, told : SidebarSnapshot)
   if !self.split_ahead_on.v && had && same_space &&
     (snapshot_tabs_layout_changed(prev.tabs, snap.tabs) || prev.favorites != snap.favorites) && shell_ui::shell_tab_rows_has_pending_shifts(window_id=wid) {
     shell_ui::shell_tab_rows_settle(apply, window_id=wid)
-  } else if snapshot_tabs_come_or_go(had, prev, snap) {
+  } else if snapshot_tabs_come_or_go(had, prev, snap) || (had && same_space &&
+    (snapshot_folders_fold(prev.folders, snap.folders) || snapshot_kept_tab_changes(prev, snap))) {
     shell_ui::shell_tab_list_transition(apply)
   } else {
     apply()
@@ -4013,6 +4014,45 @@ fn snapshot_tabs_come_or_go(had : Bool, prev : SidebarSnapshot, next : SidebarSn
   }
   let changed = came + (prev.tabs.length() - kept)
   changed > 0 && changed <= SNAPSHOT_TABS_WAY_MAX
+}
+
+///| Whether a folder there was opens or closes in `next`.
+fn snapshot_folders_fold(prev : Array[FolderItem], next : Array[FolderItem]) -> Bool {
+  if prev == next { return false }
+  let was : Map[String, Bool] = Map::new()
+  for f in prev { was[f.id] = f.collapsed }
+  for f in next {
+    if was.get(f.id) is Some(c) && c != f.collapsed { return true }
+  }
+  false
+}
+
+///| The shut folder the shown tab's row is drawn under (the outermost shut one over it), "" where none is.
+fn snapshot_kept_under(snap : SidebarSnapshot) -> String {
+  let mut at = ""
+  for t in snap.tabs {
+    if t.id == snap.active_tab_id { at = t.folder_id; break }
+  }
+  let mut under = ""
+  for _ in 0..<16 {
+    if at == "" { break }
+    let mut over = ""
+    for f in snap.folders {
+      if f.id == at {
+        if f.collapsed { under = at }
+        over = f.parent_id
+        break
+      }
+    }
+    at = over
+  }
+  under
+}
+
+///| Whether another tab shown in `next` brings or takes the row under a shut folder (one put for another under the same
+///| folder is there at once: nothing moves).
+fn snapshot_kept_tab_changes(prev : SidebarSnapshot, next : SidebarSnapshot) -> Bool {
+  prev.active_tab_id != next.active_tab_id && snapshot_kept_under(prev) != snapshot_kept_under(next)
 }
 
 fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
