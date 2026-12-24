@@ -21,6 +21,7 @@ import { inferPrevEngineVersion } from "../../engine/scripts/build-mac-host.mjs"
 import { inferPrevWinEngineVersion, loadReleaseConfig } from "../../engine/scripts/gcp-win-release.mjs";
 import { resolveR2UploadAuth, uploadEngineFilesWithWrangler } from "../../engine/scripts/upload-engine-r2.mjs";
 import { detectGitHubRepoSlug, isEngineInputPath } from "./check-changelog-drift.mjs";
+import { requirePionc } from "./pionc-resolve.mjs";
 
 export const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 export const DEFAULT_MIN_FREE_GIB = 40;
@@ -1039,6 +1040,14 @@ export async function runCutHosts(opts, deps = {}) {
     );
   }
 
+  const pionToolchain = requirePionc({
+    repoDir: repo,
+    env,
+    homeDir,
+    ...(deps.isExecutable ? { isExecutable: deps.isExecutable } : {}),
+  });
+  const toolEnv = { ...env, PIONC: pionToolchain.pionc, ...pionToolchain.envOverrides };
+
   const baselines = discoverBaselines(baselineDir, { excludeEngineVersion: engineVersion });
   const prevMac = opts.prevMac ? path.resolve(expandHome(opts.prevMac, homeDir)) : baselines["darwin-arm64"][0]?.path || "";
   const prevWin = opts.prevWin ? path.resolve(expandHome(opts.prevWin, homeDir)) : baselines["win32-x64"][0]?.path || "";
@@ -1070,6 +1079,7 @@ export async function runCutHosts(opts, deps = {}) {
       command: "cut-hosts", version, engineVersion, platform: targetPlatform, channel: "Full-Host", dryRun: true,
       freeGib: Number(freeGib.toFixed(1)), gcloudAccount, freezeValue: opts.skipFreeze ? null : freezeValue,
       externalGithubCoordination, r2UploadMethod: r2Auth.method,
+      pionc: pionToolchain.pionc, pioncSource: pionToolchain.source,
       baselines, selectedPrev: { "darwin-arm64": prevMac || null, "win32-x64": prevWin || null },
       plannedRemoteKeys: preflight.plannedRemoteKeys,
       existingRemoteKeys: preflight.existingRemoteKeys,
@@ -1155,7 +1165,7 @@ export async function runCutHosts(opts, deps = {}) {
         ...(opts.allowArgsChange ? ["--allow-args-change"] : []),
         ...(prevMac ? ["--prev-tarball", prevMac] : []),
       ],
-      { cwd: repo, env, captureOutput: false },
+      { cwd: repo, env: toolEnv, captureOutput: false },
     );
     const macSnippet = readJsonFile(stagedMacManifest);
     assertSnippetCommit("darwin-arm64", macSnippet);
@@ -1193,7 +1203,7 @@ export async function runCutHosts(opts, deps = {}) {
     const runId = `rel-${version.toLowerCase().replace(/[^a-z0-9-]+/g, "-")}-${nowSec()}`;
     const winStage = path.join(outDir, ".staging", `win-${runId}`);
     fs.mkdirSync(winStage, { recursive: true });
-    const winEnv = { ...gcloudEnv, ZAN_ENGINE_R2_BASE_URL: r2BaseUrl };
+    const winEnv = { ...gcloudEnv, PIONC: pionToolchain.pionc, ...pionToolchain.envOverrides, ZAN_ENGINE_R2_BASE_URL: r2BaseUrl };
     try {
       await runAsync(
         process.execPath,

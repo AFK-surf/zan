@@ -5,7 +5,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import { recordFor } from "../../engine/scripts/engine-build-id.mjs";
 import {
   classifyOpenPrs,
@@ -22,6 +22,7 @@ import {
 
 const CHROMIUM_COMMIT = "d5259508ce2741a8a95a777bc5322901f84ffbf2";
 const CHROMIUM_VERSION = "159.0.8154.113";
+const TEST_PION_REV = "322fddc5850d04ce386855af109b3a73e475ea32";
 const SHA_MAC_1 = "1".repeat(64);
 const SHA_WIN_1 = "2".repeat(64);
 const SHA_MAC_2 = "3".repeat(64);
@@ -82,6 +83,7 @@ function createFixtureRepo({ driftMode = "none" } = {}) {
   git(repo, ["remote", "add", "origin", "https://github.com/AFK-surf/zan.git"]);
 
   writeFile(repo, "engine/VERSION", `${CHROMIUM_VERSION}\n`);
+  writeFile(repo, "ui/deps.env", `PION_REV=${TEST_PION_REV}\n`);
   writeFile(repo, "engine/gn/common.gn", "is_debug = false\n");
   writeFile(repo, "engine/gn/mac.gn", 'target_cpu = "arm64"\n');
   writeFile(repo, "engine/gn/win.gn", 'target_cpu = "x64"\n');
@@ -286,7 +288,11 @@ describe("release-cut plan", () => {
 });
 
 describe("release-cut cut-hosts", () => {
-  const validEnv = { CLOUDFLARE_ACCOUNT_ID: "acct-test", ZAN_ENGINE_CF_API_TOKEN: "tok-test" };
+  const testPioncTmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-release-cut-pionc-"));
+  const testPioncBin = path.join(testPioncTmp, process.platform === "win32" ? "pionc.exe" : "pionc2");
+  fs.writeFileSync(testPioncBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  after(() => fs.rmSync(testPioncTmp, { recursive: true, force: true }));
+  const validEnv = { CLOUDFLARE_ACCOUNT_ID: "acct-test", ZAN_ENGINE_CF_API_TOKEN: "tok-test", PIONC: testPioncBin };
   const plentyDisk = () => 80 * 1024 ** 3;
   const head200 = async () => ({
     status: 200,
@@ -321,7 +327,7 @@ describe("release-cut cut-hosts", () => {
     return (cmd, args, opts) => {
       if (cmd === "git") {
         if (args.includes("ls-remote")) return `${fx.headSha}\trefs/heads/main\n`;
-        return execFileSync(cmd, args, { encoding: "utf8", ...opts });
+        return execFileSync(cmd, args, { encoding: "utf8", ...opts, env: { ...process.env, ...opts?.env, PATH: process.env.PATH } });
       }
       return handler(cmd, args, opts);
     };
@@ -1427,7 +1433,7 @@ describe("release-cut cut-hosts", () => {
     try {
       const outDir = path.join(fx.tmp, "out");
       const basePath = process.env.PATH || "/usr/bin:/bin";
-      const wranglerEnv = { PATH: `/fake/bin:${basePath}` };
+      const wranglerEnv = { PATH: `/fake/bin:${basePath}`, PIONC: testPioncBin };
       const fakeExists = (p) => p === "/fake/bin/wrangler";
 
       // 1) Neither CF token nor wrangler -> fail closed before building.
@@ -1627,7 +1633,7 @@ describe("release-cut cut-hosts", () => {
       }
 
       // Both --skip-freeze and --allow-open-engine-prs present -> zero gh calls, completes full cut-hosts.
-      const wranglerEnv = { PATH: `/fake/bin:${process.env.PATH || "/usr/bin:/bin"}` };
+      const wranglerEnv = { PATH: `/fake/bin:${process.env.PATH || "/usr/bin:/bin"}`, PIONC: testPioncBin };
       const fakeExists = (p) => p === "/fake/bin/wrangler";
       const r2StateExt = new Map();
       let ghCalls = 0;
@@ -1719,7 +1725,7 @@ describe("release-cut cut-hosts", () => {
     const fx = createFixtureRepo({ driftMode: "both" });
     try {
       const basePath = process.env.PATH || "/usr/bin:/bin";
-      const wranglerEnv = { PATH: `/fake/bin:${basePath}`, HOME: "/tmp/test-home", SENTRY_AUTH_TOKEN: "dummy-sentry-token" };
+      const wranglerEnv = { PATH: `/fake/bin:${basePath}`, HOME: "/tmp/test-home", SENTRY_AUTH_TOKEN: "dummy-sentry-token", PIONC: testPioncBin };
       const fakeExists = (p) => p === "/fake/bin/wrangler";
 
       for (const [label, badHeader] of [
@@ -2566,6 +2572,162 @@ describe("release-cut cut-hosts", () => {
       assert.equal(resCoexist.artifacts["darwin-arm64"].reused, true);
       assert.equal(resCoexist.artifacts["darwin-arm64"].recoveredFromStaging, true);
       assert.equal(JSON.parse(fs.readFileSync(path.join(outDirCoexist, "0.5.14-darwin-arm64.manifest.json"), "utf8")).size, 4);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("fails PIONC preflight before triggering any Mac/Win build in both --dry-run and real cut-hosts", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    const emptyHome = path.join(fx.tmp, "empty-home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    let macBuildCalls = 0;
+    let winBuildCalls = 0;
+    let freezeOrLockCalls = 0;
+    try {
+      const gcloud = gcloudAuthHandler();
+      const run = makeGitRunner(fx, (cmd, args) => {
+        const gc = gcloud(cmd, args);
+        if (gc !== null) return gc;
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) {
+          freezeOrLockCalls++;
+          return "";
+        }
+        throw new Error(`Unexpected sync command: ${cmd} ${args.join(" ")}`);
+      });
+      const runAsync = async (cmd, args) => {
+        if (cmd === process.execPath && args[0]?.endsWith("build-mac-host.mjs")) {
+          macBuildCalls++;
+          throw new Error("build-mac-host.mjs must not be invoked when PIONC is missing");
+        }
+        if (cmd === process.execPath && args[0]?.endsWith("gcp-win-release.mjs")) {
+          winBuildCalls++;
+          throw new Error("gcp-win-release.mjs must not be invoked when PIONC is missing");
+        }
+        throw new Error(`Unexpected async command: ${cmd} ${args.join(" ")}`);
+      };
+      const noPionEnv = { CLOUDFLARE_ACCOUNT_ID: "acct-test", ZAN_ENGINE_CF_API_TOKEN: "tok-test", PATH: "" };
+
+      for (const dryRun of [true, false]) {
+        await assert.rejects(
+          () =>
+            runCutHosts(
+              { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out"), dryRun },
+              { run, runAsync, getFreeBytes: plentyDisk, fetchImpl: head404, env: noPionEnv, homeDir: emptyHome },
+            ),
+          (err) => {
+            assert.match(err.message, /Missing usable pionc toolchain/);
+            assert.match(err.message, /322fddc5850d04ce386855af109b3a73e475ea32/);
+            assert.match(err.message, /fetch-prebuilt-pion\.sh/);
+            return true;
+          },
+        );
+      }
+      assert.equal(macBuildCalls, 0, "Mac build stub must be called 0 times when PIONC is missing");
+      assert.equal(winBuildCalls, 0, "Win build stub must be called 0 times when PIONC is missing");
+      assert.equal(freezeOrLockCalls, 0, "Must not acquire lock or set freeze when PIONC preflight fails");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("discovers shelf prebuilt/local pionc cache by pinned PION_REV and passes it to Mac/Win builders", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    const fakeHome = path.join(fx.tmp, "home-with-shelf");
+    const shortSha = TEST_PION_REV.slice(0, 10);
+    const prebuiltOut = path.join(fakeHome, ".cache", "shelf", `pion-${shortSha}-prebuilt`, "out");
+    const localOut = path.join(fakeHome, ".cache", "shelf", `pion-${shortSha}`, "out");
+    fs.mkdirSync(prebuiltOut, { recursive: true });
+    fs.mkdirSync(localOut, { recursive: true });
+
+    const prebuiltBin = path.join(prebuiltOut, process.platform === "win32" ? "pionc_win_s3.exe" : "pionc2");
+    const prebuiltQbe = path.join(prebuiltOut, process.platform === "win32" ? "qbe.exe" : "qbe");
+    const prebuiltRt = path.join(prebuiltOut, "libpionrt.a");
+    const localBin = path.join(localOut, process.platform === "win32" ? "pionc_win_s3.exe" : "pionc2");
+    fs.writeFileSync(prebuiltBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.writeFileSync(prebuiltQbe, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.writeFileSync(prebuiltRt, "rtlib");
+    fs.writeFileSync(localBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    // Shelf prebuilt has no std/; repo ui/deps/pion/std/os/pion.toml provides fallback PION_SRC.
+    const repoPionDir = path.join(fx.repo, "ui", "deps", "pion");
+    fs.mkdirSync(path.join(repoPionDir, "std", "os"), { recursive: true });
+    fs.writeFileSync(path.join(repoPionDir, "std", "os", "pion.toml"), 'name = "os"\n');
+    fs.appendFileSync(path.join(fx.repo, ".git", "info", "exclude"), "\nui/deps/\n");
+
+    const noPathEnv = { CLOUDFLARE_ACCOUNT_ID: "acct-test", ZAN_ENGINE_CF_API_TOKEN: "tok-test", PATH: "" };
+    try {
+      const gcloud = gcloudAuthHandler();
+      const observedEnvs = {};
+      const uploaded = new Map();
+      const run = makeGitRunner(fx, (cmd, args) => {
+        const gc = gcloud(cmd, args);
+        if (gc !== null) return gc;
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        throw new Error(`Unexpected sync command: ${cmd} ${args.join(" ")}`);
+      });
+      const runAsync = async (cmd, args, opts) => {
+        if (cmd === process.execPath && args[0]?.endsWith("build-mac-host.mjs")) {
+          observedEnvs.mac = opts?.env;
+          const mOut = args[args.indexOf("--manifest-out") + 1];
+          const snip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+          fs.writeFileSync(mOut, JSON.stringify(snip));
+          fs.writeFileSync(path.join(path.dirname(mOut), path.basename(snip.url)), "mac");
+          return "";
+        }
+        if (cmd === process.execPath && args[0]?.endsWith("upload-engine-r2.mjs")) {
+          for (let i = 0; i < args.length; i++) {
+            if (args[i] === "--file") {
+              const r2Key = args[i + 1].split(":").slice(1).join(":");
+              uploaded.set(`https://engine.zan.bz/${r2Key}`, 123456);
+            }
+          }
+          return "";
+        }
+        if (cmd === process.execPath && args[0]?.endsWith("gcp-win-release.mjs")) {
+          observedEnvs.win = opts?.env;
+          const outDirArg = args[args.indexOf("--out-dir") + 1];
+          const snip = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN);
+          fs.writeFileSync(path.join(outDirArg, "win32-x64.manifest.json"), JSON.stringify(snip));
+          uploaded.set(`https://engine.zan.bz/${snip.url}`, snip.size);
+          return "";
+        }
+        if (cmd === "gcloud" && args[0] === "compute") return "";
+        throw new Error(`Unexpected async command: ${cmd} ${args.join(" ")}`);
+      };
+
+      const dry = await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out"), dryRun: true },
+        { run, runAsync, getFreeBytes: plentyDisk, fetchImpl: head404, env: noPathEnv, homeDir: fakeHome },
+      );
+      assert.equal(dry.pionc, prebuiltBin);
+      assert.equal(dry.pioncSource, "shelf:prebuilt");
+
+      await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out") },
+        { run, runAsync, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(uploaded), env: noPathEnv, homeDir: fakeHome },
+      );
+      assert.equal(observedEnvs.mac?.PIONC, prebuiltBin);
+      assert.equal(observedEnvs.mac?.PION_QBE, prebuiltQbe);
+      assert.equal(observedEnvs.mac?.PION_SRC, repoPionDir);
+      assert.equal(observedEnvs.win?.PIONC, prebuiltBin);
+      assert.equal(observedEnvs.win?.PION_QBE, prebuiltQbe);
+      assert.equal(observedEnvs.win?.PION_SRC, repoPionDir);
+      if (process.platform !== "win32") {
+        assert.equal(observedEnvs.mac?.PION_RT_LIB, prebuiltRt);
+        assert.equal(observedEnvs.win?.PION_RT_LIB, prebuiltRt);
+      }
+
+      // Removing prebuilt cache falls back to ~/.cache/shelf/pion-<short-sha>/out/pionc2
+      fs.rmSync(prebuiltBin, { force: true });
+      const dryLocal = await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-local"), dryRun: true },
+        { run, runAsync, getFreeBytes: plentyDisk, fetchImpl: head404, env: noPathEnv, homeDir: fakeHome },
+      );
+      assert.equal(dryLocal.pionc, localBin);
+      assert.equal(dryLocal.pioncSource, "shelf:local");
     } finally {
       fx.cleanup();
     }

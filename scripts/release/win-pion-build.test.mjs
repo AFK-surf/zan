@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildPionTool, buildWinPionExe, versionRci } from "./win-pion-build.mjs";
+import { readPinnedPionRev, requirePionc, resolvePionc } from "./pionc-resolve.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const resDir = path.resolve(scriptDir, "..", "..", "updater", "pion", "res");
@@ -116,6 +117,126 @@ test("the CLI's --tool builds with buildPionTool, in place and without a version
     const debug = spawnSync(process.execPath, [script, "--tool", ".", out, "--debug"], { encoding: "utf8", env: { ...process.env, PIONC: pionc } });
     assert.equal(debug.status, 0, debug.stderr);
     assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), ["build", "--locked", pionDir, "-o", out]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("resolvePionc / requirePionc follow precedence (PIONC > shelf prebuilt > shelf local > PATH) and fail clearly", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-resolve-pionc-test-"));
+  const rev = "322fddc5850d04ce386855af109b3a73e475ea32";
+  const shortSha = rev.slice(0, 10);
+  try {
+    const fakeRepo = path.join(tmp, "repo");
+    fs.mkdirSync(path.join(fakeRepo, "ui"), { recursive: true });
+    fs.writeFileSync(path.join(fakeRepo, "ui", "deps.env"), `PION_REV=${rev}\n`);
+    assert.equal(readPinnedPionRev(fakeRepo), rev);
+
+    const homeDir = path.join(tmp, "home");
+    const prebuiltDir = path.join(homeDir, ".cache", "shelf", `pion-${shortSha}-prebuilt`, "out");
+    const localDir = path.join(homeDir, ".cache", "shelf", `pion-${shortSha}`, "out");
+    const pathBinDir = path.join(tmp, "path-bin");
+    fs.mkdirSync(prebuiltDir, { recursive: true });
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.mkdirSync(pathBinDir, { recursive: true });
+
+    const prebuiltBin = path.join(prebuiltDir, "pionc2");
+    const prebuiltQbe = path.join(prebuiltDir, "qbe");
+    const prebuiltRt = path.join(prebuiltDir, "libpionrt.a");
+    const localBin = path.join(localDir, "pionc2");
+    const pathBin = path.join(pathBinDir, "pionc");
+    const envBin = path.join(tmp, "custom-pionc");
+    for (const f of [prebuiltBin, prebuiltQbe, localBin, pathBin, envBin]) {
+      fs.writeFileSync(f, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    }
+    fs.writeFileSync(prebuiltRt, "rt");
+
+    // 1. Explicit PIONC wins over shelf and PATH
+    const rEnv = resolvePionc({ repoDir: fakeRepo, homeDir, env: { PIONC: envBin, PATH: pathBinDir }, platform: "linux" });
+    assert.equal(rEnv.pionc, envBin);
+    assert.equal(rEnv.source, "env:PIONC");
+
+    // 2. Explicit PIONC pointing to missing binary fails without silently falling back to shelf/PATH
+    assert.throws(
+      () => requirePionc({ repoDir: fakeRepo, homeDir, env: { PIONC: path.join(tmp, "missing-pionc"), PATH: pathBinDir }, platform: "linux" }),
+      /does not point to an executable file/,
+    );
+
+    // 3. Shelf prebuilt wins over shelf local and PATH, collects companion env overrides,
+    // and falls back to repo ui/deps/pion for PION_SRC when shelf std is absent
+    const repoPionDir = path.join(fakeRepo, "ui", "deps", "pion");
+    fs.mkdirSync(path.join(repoPionDir, "std", "os"), { recursive: true });
+    fs.writeFileSync(path.join(repoPionDir, "std", "os", "pion.toml"), 'name = "os"\n');
+
+    const rPrebuilt = resolvePionc({ repoDir: fakeRepo, homeDir, env: { PATH: pathBinDir }, platform: "linux" });
+    assert.equal(rPrebuilt.pionc, prebuiltBin);
+    assert.equal(rPrebuilt.source, "shelf:prebuilt");
+    assert.equal(rPrebuilt.envOverrides.PION_QBE, prebuiltQbe);
+    assert.equal(rPrebuilt.envOverrides.PION_RT_LIB, prebuiltRt);
+    assert.equal(rPrebuilt.envOverrides.PION_SRC, repoPionDir);
+
+    // Caller's explicit PION_STD_DIR or PION_SRC is preserved (no PION_SRC override injected)
+    const rKeepStdDir = resolvePionc({ repoDir: fakeRepo, homeDir, env: { PATH: pathBinDir, PION_STD_DIR: "/custom/std" }, platform: "linux" });
+    assert.equal("PION_SRC" in rKeepStdDir.envOverrides, false);
+    const rKeepSrc = resolvePionc({ repoDir: fakeRepo, homeDir, env: { PATH: pathBinDir, PION_SRC: "/custom/src" }, platform: "linux" });
+    assert.equal("PION_SRC" in rKeepSrc.envOverrides, false);
+
+    // When shelf std exists, shelfRoot wins over repoStd
+    const shelfRoot = path.dirname(prebuiltDir);
+    fs.mkdirSync(path.join(shelfRoot, "std", "os"), { recursive: true });
+    fs.writeFileSync(path.join(shelfRoot, "std", "os", "pion.toml"), 'name = "os"\n');
+    const rShelfStd = resolvePionc({ repoDir: fakeRepo, homeDir, env: { PATH: pathBinDir }, platform: "linux" });
+    assert.equal(rShelfStd.envOverrides.PION_SRC, shelfRoot);
+    fs.rmSync(path.join(shelfRoot, "std"), { recursive: true, force: true });
+
+    // 4. Removing prebuilt falls back to shelf local
+    fs.rmSync(prebuiltBin);
+    const rLocal = resolvePionc({ repoDir: fakeRepo, homeDir, env: { PATH: pathBinDir }, platform: "linux" });
+    assert.equal(rLocal.pionc, localBin);
+    assert.equal(rLocal.source, "shelf:local");
+
+    // 5. Removing shelf local falls back to PATH (and resolves relative PATH entries to absolute paths)
+    fs.rmSync(localBin);
+    const rPath = resolvePionc({ repoDir: fakeRepo, homeDir, env: { PATH: pathBinDir }, platform: "linux" });
+    assert.equal(rPath.pionc, pathBin);
+    assert.equal(rPath.source, "PATH");
+
+    const relPathBinDir = path.relative(process.cwd(), pathBinDir) || ".";
+    const rRelPath = resolvePionc({ repoDir: fakeRepo, homeDir, env: { PATH: relPathBinDir }, platform: "linux" });
+    assert.equal(path.isAbsolute(rRelPath.pionc), true);
+    assert.equal(rRelPath.pionc, pathBin);
+    assert.equal(rRelPath.source, "PATH");
+
+    const rRelExplicit = resolvePionc({ repoDir: fakeRepo, homeDir, env: { PIONC: "pionc", PATH: relPathBinDir }, platform: "linux" });
+    assert.equal(path.isAbsolute(rRelExplicit.pionc), true);
+    assert.equal(rRelExplicit.pionc, pathBin);
+    assert.equal(rRelExplicit.source, "env:PIONC");
+
+    // 6. Missing everywhere fails with out-of-repo recovery command
+    assert.throws(
+      () => requirePionc({ repoDir: fakeRepo, homeDir, env: { PATH: "" }, platform: "darwin" }),
+      (err) => {
+        assert.match(err.message, /Recover outside the repo checkout/);
+        assert.match(err.message, /mktemp -d/);
+        assert.match(err.message, /fetch-prebuilt-pion\.sh" darwin-arm64/);
+        assert.match(err.message, /mv "\$tmp\/\.pion"/);
+        return true;
+      },
+    );
+
+    // 7. buildPionTool honors env.PIONC and forwards companion env overrides when pionc is omitted
+    fs.writeFileSync(prebuiltBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const rTool = resolvePionc({ repoDir: fakeRepo, homeDir, env: { PATH: "" }, platform: "linux" });
+    const calls = [];
+    buildPionTool({
+      out: path.join(tmp, "tool-out"),
+      env: { PATH: "", PIONC: rTool.pionc, ...rTool.envOverrides },
+      run: (cmd, args, opts) => calls.push({ cmd, args, opts }),
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].cmd, prebuiltBin);
+    assert.equal(calls[0].opts.env?.PIONC, prebuiltBin);
+    assert.equal(calls[0].opts.env?.PION_QBE, prebuiltQbe);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

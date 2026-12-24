@@ -20,6 +20,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { buildPionTool } from "../../scripts/release/win-pion-build.mjs";
+import { requirePionc } from "../../scripts/release/pionc-resolve.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
@@ -59,8 +60,10 @@ for (const [label, dir] of [
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-engine-delta-"));
 try {
+  const { pionc, envOverrides } = requirePionc({ repoDir: rootDir });
+  const toolEnv = { ...process.env, PIONC: pionc, ...envOverrides };
   const toolBin = path.join(tmpDir, process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool");
-  buildPionTool({ out: toolBin });
+  buildPionTool({ out: toolBin, pionc, env: toolEnv });
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   const raw = execFileSync(
     toolBin,
