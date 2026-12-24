@@ -1,0 +1,310 @@
+// Unit tests for the Mixed DRM Tab container surface (`kind = "drm_container"`) on Invar's fake host: what each
+// command does to the system web view, and what is told back for which open.
+
+import "hostapi"
+import "ui"
+import "view"
+
+struct DrmHeard {
+  words : Array[(String, String)]
+}
+
+fn drm_test_tree(c : DrmContainer) -> (ui::Tester, DrmHeard) {
+  let heard = DrmHeard::{ words: [] }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    build_drm_container_surface(root, c, fn(method : String, params : String) -> Unit {
+      heard.words.push((method, params))
+    })
+  })
+  t.frame()
+  (t, heard)
+}
+
+fn drm_heard_count(h : DrmHeard, method : String) -> Int {
+  let mut n = 0
+  for w in h.words {
+    if w.0 == method { n += 1 }
+  }
+  n
+}
+
+fn drm_heard_last(h : DrmHeard, method : String) -> String {
+  let mut last = ""
+  for w in h.words {
+    if w.0 == method { last = w.1 }
+  }
+  last
+}
+
+fn drm_view_id(c : DrmContainer) -> Int {
+  match c.view {
+    Some(nv) => nv.id()
+    None => 0
+  }
+}
+
+test "drm container: nothing is opened until asked, and an open without a partition is refused" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  debug_assert(c.view is None && t.views().length() == 0, "no web view before an open: \{t.views().join(" | ")}")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://example.com/\"}")
+  t.frame()
+  debug_assert(c.view is None, "the default partition is never a container's")
+  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":1,\"ok\":false,\"reason\":\"no_partition\"}", "refused: \{drm_heard_last(heard, "drmActivated")}")
+  t.dispose()
+}
+
+test "drm container: an open makes one view in its Profile's partition and is activated once, as its first page has loaded" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":3,\"url\":\"https://example.com/watch\",\"partition\":\"zan-drm-p1\",\"persistent\":true,\"cornerRadius\":8}")
+  t.frame()
+  let id = drm_view_id(c)
+  debug_assert(id != 0, "a view made")
+  debug_assert(t.browser_partition(id) == Some("zan-drm-p1") && t.browser_persistent(id), "its Profile's partition, kept on the device")
+  // (Invar's fake host says a browser's first page loaded as it opens it: the activation follows that word, not
+  // `loading`)
+  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":3,\"ok\":true,\"reason\":\"\"}", "activated: \{drm_heard_last(heard, "drmActivated")}")
+  t.browser_page(id, title="Watch", loading=true)
+  t.frame()
+  t.browser_page(id, title="Watch 2", loading=false)
+  t.frame()
+  debug_assert(drm_heard_count(heard, "drmActivated") == 1, "exactly one activation result")
+  debug_assert(drm_heard_last(heard, "drmPage").contains("\"title\":\"Watch 2\"") && drm_heard_last(heard, "drmPage").contains("\"gen\":3"), "its page told with its gen: \{drm_heard_last(heard, "drmPage")}")
+  t.dispose()
+}
+
+test "drm container: a first page that does not load fails the activation with a fixed code, and nothing of that open is told after" {
+  let c = DrmContainer::new()
+  let heard = DrmHeard::{ words: [] }
+  // (`finish=false`: the fake host leaves the view's first page unloaded until the test says)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    build_drm_container_surface(root, c, fn(method : String, params : String) -> Unit {
+      heard.words.push((method, params))
+    })
+  }, finish=false)
+  t.frame()
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://example.com/\",\"partition\":\"p\"}")
+  t.frame()
+  let id = drm_view_id(c)
+  debug_assert(id != 0 && drm_heard_count(heard, "drmActivated") == 0, "no result while its first page is on its way")
+  t.browser_fails(id, "offline at https://example.com/?token=1")
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":1,\"ok\":false,\"reason\":\"page_failed\"}", "a code, never the page's text: \{drm_heard_last(heard, "drmActivated")}")
+  let told = heard.words.length()
+  debug_assert(t.view_said("{\"info\":{\"view\":\{id},\"state\":-1,\"at\":[0,0,0,0,0,0,0,0,0,0]}}"), "its host says the web view failed")
+  t.frame()
+  t.browser_page(id, title="late", loading=false)
+  t.frame()
+  drm_container_command(c, "{\"op\":\"reload\",\"gen\":1}")
+  t.frame()
+  debug_assert(heard.words.length() == told && drm_heard_count(heard, "drmFailed") == 0, "an open that failed is never told as crashed, nor of its page: \{drm_heard_last(heard, "drmFailed")}")
+  debug_assert(t.browser_reloads(id) == 0, "and takes no command")
+  t.dispose()
+}
+
+test "drm container: a page that fails after the activation is told with its error, with no second activation result" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://example.com/\",\"partition\":\"p\"}")
+  t.frame()
+  let id = drm_view_id(c)
+  debug_assert(!t.browser_persistent(id), "an incognito Profile's partition is not kept on the device")
+  t.browser_fails(id, "offline at https://example.com/?token=1")
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmPage").contains("\"error\":\"page_failed\"") && !drm_heard_last(heard, "drmPage").contains("token"), "its error told as a code, never the host's text: \{drm_heard_last(heard, "drmPage")}")
+  debug_assert(drm_heard_count(heard, "drmActivated") == 1 && drm_heard_last(heard, "drmActivated").contains("\"ok\":true"), "one result, the first")
+  t.dispose()
+}
+
+test "drm container: a close lets the view go and nothing of it is told after; an older gen's command does nothing" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":5,\"url\":\"https://example.com/\",\"partition\":\"p\"}")
+  t.frame()
+  let id = drm_view_id(c)
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":4}")
+  t.frame()
+  debug_assert(c.view is Some(_), "a close of an older open does nothing")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":5,\"url\":\"https://other.example/\",\"partition\":\"q\"}")
+  t.frame()
+  debug_assert(drm_view_id(c) == id, "an open that is not newer does nothing")
+  drm_container_command(c, "{\"op\":\"reload\",\"gen\":5}")
+  t.frame()
+  debug_assert(t.browser_reloads(id) == 1, "reload reaches the view")
+  let told = heard.words.length()
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":5}")
+  t.frame()
+  debug_assert(c.view is None, "closed")
+  debug_assert(t.views().contains("close \{id}"), "its web view closed: \{t.views().join(" | ")}")
+  t.browser_page(id, title="late", loading=false)
+  t.frame()
+  debug_assert(heard.words.length() == told, "nothing told after a close")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":6,\"url\":\"https://example.com/\",\"partition\":\"p\"}")
+  t.frame()
+  debug_assert(drm_view_id(c) != 0 && drm_view_id(c) != id, "a newer open makes a view of its own")
+  t.dispose()
+}
+
+test "drm container: a new window is told as a tab to open, never opened in the container" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":2,\"url\":\"https://example.com/\",\"partition\":\"p\"}")
+  t.frame()
+  t.browser_follows(drm_view_id(c), "https://help.example.com/", new_window=true, user_gesture=true)
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmOpenTab") == "{\"gen\":2,\"url\":\"https://help.example.com/\",\"gesture\":true}", "told: \{drm_heard_last(heard, "drmOpenTab")}")
+  t.dispose()
+}
+
+test "drm container: an open with cookies makes its view only once they are written, and their values are told nowhere" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://example.com/\",\"partition\":\"zan-drm-p1\",\"persistent\":true,\"cookies\":[{\"name\":\"id\",\"value\":\"drm-secret-1\",\"domain\":\"example.com\",\"sameSite\":\"none\"}]}")
+  debug_assert(c.view is None && t.views().length() == 0, "no view before its cookies are in: \{t.views().join(" | ")}")
+  t.frame()
+  t.frame()
+  debug_assert(drm_view_id(c) != 0, "the view made once they are written")
+  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":1,\"ok\":true,\"reason\":\"\"}", "activated: \{drm_heard_last(heard, "drmActivated")}")
+  let got : Array[Int] = [-1]
+  let asked = ui::browser_get_cookies("zan-drm-p1", fn(r : hostapi::BrowserCookieListResult) -> Unit { got[0] = r.cookies.length() }, persistent=true)
+  t.frame()
+  debug_assert(asked > 0 && got[0] == 1, "in its own partition's store: \{got[0]}")
+  for w in heard.words {
+    debug_assert(!w.1.contains("drm-secret-1"), "no value in a word back: \{w.0}")
+  }
+  for entry in t.window_lifecycle() {
+    debug_assert(!entry.contains("drm-secret-1"), "no value in the host's log")
+  }
+  t.dispose()
+}
+
+test "drm container: an open superseded while its cookies are written never shows; zoom and corner reach the open shown" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://a.example/\",\"partition\":\"p\",\"cookies\":[{\"name\":\"id\",\"value\":\"v\",\"domain\":\"a.example\",\"sameSite\":\"lax\"}]}")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":2,\"url\":\"https://b.example/\",\"partition\":\"q\",\"cornerRadius\":8}")
+  t.frame()
+  t.frame()
+  debug_assert(t.browser_partition(drm_view_id(c)) == Some("q"), "the newer open's view alone")
+  debug_assert(drm_heard_count(heard, "drmActivated") == 1 && drm_heard_last(heard, "drmActivated").contains("\"gen\":2"), "one result, the newer open's")
+  drm_container_command(c, "{\"op\":\"corner\",\"gen\":2,\"value\":0}")
+  drm_container_command(c, "{\"op\":\"corner\",\"gen\":1,\"value\":20}")
+  drm_container_command(c, "{\"op\":\"zoom\",\"gen\":2,\"value\":1.25}")
+  t.frame()
+  debug_assert(c.corner.get() == 0.0, "the corner of the open shown, an older open's ignored")
+  debug_assert(drm_heard_count(heard, "drmFailed") == 0, "nothing failed")
+  t.dispose()
+}
+
+test "drm container: an open closed while its cookies are written never shows, and nothing of it is told" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":4,\"url\":\"https://a.example/\",\"partition\":\"p\",\"cookies\":[{\"name\":\"id\",\"value\":\"v\",\"domain\":\"a.example\",\"sameSite\":\"lax\"}]}")
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":4}")
+  t.frame()
+  t.frame()
+  debug_assert(c.view is None && t.views().length() == 0, "no view of a closed open: \{t.views().join(" | ")}")
+  debug_assert(heard.words.length() == 0, "nothing told of it: \{heard.words.length()}")
+  // (the same with a store that refuses them: its failure comes after the close and is not an activation result)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":5,\"url\":\"https://a.example/\",\"partition\":\"p\",\"cookies\":[{\"name\":\"\",\"value\":\"v\",\"domain\":\"a.example\",\"sameSite\":\"lax\"}]}")
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":5}")
+  t.frame()
+  t.frame()
+  debug_assert(c.view is None && heard.words.length() == 0, "nor of one whose cookies were refused: \{drm_heard_last(heard, "drmActivated")}")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":5,\"url\":\"https://a.example/\",\"partition\":\"p\"}")
+  t.frame()
+  debug_assert(c.view is None, "a closed open's number is not opened again")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":6,\"url\":\"https://a.example/\",\"partition\":\"p\"}")
+  t.frame()
+  debug_assert(drm_view_id(c) != 0 && drm_heard_last(heard, "drmActivated").contains("\"gen\":6"), "a newer open works as ever")
+  t.dispose()
+}
+
+test "drm container: a web view gone after its activation is told once as failed; zoom reaches the view" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://example.com/\",\"partition\":\"p\"}")
+  t.frame()
+  let id = drm_view_id(c)
+  debug_assert(drm_heard_count(heard, "drmActivated") == 1, "activated")
+  drm_container_command(c, "{\"op\":\"zoom\",\"gen\":1,\"value\":1.25}")
+  t.frame()
+  debug_assert(t.views().contains("control \{id} 8 1.25"), "the page's zoom told to its view: \{t.views().join(" | ")}")
+  debug_assert(t.view_said("{\"info\":{\"view\":\{id},\"state\":-1,\"at\":[0,0,0,0,0,0,0,0,0,0]}}"), "its host says the web view failed")
+  t.frame()
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmFailed") == "{\"gen\":1,\"reason\":\"web_view_failed\"}", "told: \{drm_heard_last(heard, "drmFailed")}")
+  t.browser_page(id, title="after", loading=false)
+  t.frame()
+  debug_assert(drm_heard_count(heard, "drmFailed") == 1 && drm_heard_count(heard, "drmActivated") == 1, "once, and no second activation result")
+  t.dispose()
+}
+
+test "drm container: a zoom asked for while the cookies are written is the view's as it is made" {
+  let c = DrmContainer::new()
+  let (t, _heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://a.example/\",\"partition\":\"p\",\"cookies\":[{\"name\":\"id\",\"value\":\"v\",\"domain\":\"a.example\",\"sameSite\":\"lax\"}]}")
+  drm_container_command(c, "{\"op\":\"zoom\",\"gen\":1,\"value\":1.25}")
+  drm_container_command(c, "{\"op\":\"zoom\",\"gen\":1,\"value\":0}")
+  t.frame()
+  t.frame()
+  let id = drm_view_id(c)
+  debug_assert(id != 0 && t.views().contains("control \{id} 8 1.25"), "its zoom: \{t.views().join(" | ")}")
+  t.dispose()
+}
+
+test "drm container: a cookie is written host-only or for its domain as said; a gen out of range opens nothing" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":2147483647,\"url\":\"https://a.example/\",\"partition\":\"p\"}")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":9007199254740000,\"url\":\"https://a.example/\",\"partition\":\"p\"}")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":0,\"url\":\"https://a.example/\",\"partition\":\"p\"}")
+  t.frame()
+  debug_assert(c.view is None && heard.words.length() == 0, "no open out of 1..2147483646")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://a.example/\",\"partition\":\"zan-drm-c\",\"cookies\":[{\"name\":\"h\",\"value\":\"v\",\"domain\":\"a.example\",\"hostOnly\":true,\"sameSite\":\"lax\"},{\"name\":\"d\",\"value\":\"v\",\"domain\":\"a.example\",\"hostOnly\":false,\"sameSite\":\"strict\"}]}")
+  t.frame()
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmActivated").contains("\"ok\":true"), "written and activated: \{drm_heard_last(heard, "drmActivated")}")
+  let got : Array[String] = []
+  let asked = ui::browser_get_cookies("zan-drm-c", fn(r : hostapi::BrowserCookieListResult) -> Unit {
+    for k in r.cookies {
+      got.push("\{k.name} \{k.domain} \{k.host_only} \{k.same_site}")
+    }
+  })
+  t.frame()
+  debug_assert(asked > 0 && got.contains("h a.example true lax") && got.contains("d .a.example false strict"), "as said: \{got.join(" | ")}")
+  t.dispose()
+}
+
+test "drm container: a cookie whose SameSite is unspecified fails the open before any cookie is written, and no page is opened" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree(c)
+  // (the first cookie could be written, the second cannot be written as it is, the third names none: as unspecified)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://a.example/\",\"partition\":\"zan-drm-u\",\"cookies\":[{\"name\":\"ok\",\"value\":\"v\",\"domain\":\"a.example\",\"sameSite\":\"strict\"},{\"name\":\"u\",\"value\":\"v\",\"domain\":\"a.example\",\"sameSite\":\"unspecified\"}]}")
+  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":1,\"ok\":false,\"reason\":\"cookies_unsupported\"}", "failed with its code: \{drm_heard_last(heard, "drmActivated")}")
+  t.frame()
+  t.frame()
+  debug_assert(c.view is None && t.views().length() == 0, "no page opened: \{t.views().join(" | ")}")
+  let got : Array[Int] = [-1]
+  let asked = ui::browser_get_cookies("zan-drm-u", fn(r : hostapi::BrowserCookieListResult) -> Unit { got[0] = r.cookies.length() })
+  t.frame()
+  debug_assert(asked > 0 && got[0] == 0, "none of the batch written: \{got[0]}")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":2,\"url\":\"https://a.example/\",\"partition\":\"zan-drm-u\",\"cookies\":[{\"name\":\"n\",\"value\":\"v\",\"domain\":\"a.example\"}]}")
+  t.frame()
+  t.frame()
+  debug_assert(c.view is None && drm_heard_last(heard, "drmActivated") == "{\"gen\":2,\"ok\":false,\"reason\":\"cookies_unsupported\"}", "a cookie that names no SameSite is unspecified: \{drm_heard_last(heard, "drmActivated")}")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":3,\"url\":\"https://a.example/\",\"partition\":\"zan-drm-u\",\"cookies\":[{\"name\":\"l\",\"value\":\"v\",\"domain\":\"a.example\",\"sameSite\":\"lax\"}]}")
+  t.frame()
+  t.frame()
+  debug_assert(drm_view_id(c) != 0 && drm_heard_last(heard, "drmActivated") == "{\"gen\":3,\"ok\":true,\"reason\":\"\"}", "an explicit lax is written and the page opened: \{drm_heard_last(heard, "drmActivated")}")
+  let seen : Array[String] = []
+  let again = ui::browser_get_cookies("zan-drm-u", fn(r : hostapi::BrowserCookieListResult) -> Unit {
+    for k in r.cookies {
+      seen.push("\{k.name} \{k.same_site}")
+    }
+  })
+  t.frame()
+  debug_assert(again > 0 && seen.length() == 1 && seen[0] == "l lax", "as it was said: \{seen.join(" | ")}")
+  t.dispose()
+}
