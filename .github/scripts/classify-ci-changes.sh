@@ -12,12 +12,14 @@
 #   GITHUB_OUTPUT    if set, outputs are appended here; otherwise printed to stdout
 #   GH_TOKEN         read-only Actions token for main pushes and scheduled runs
 #
-# Outputs: updater, updater_win, updater_win_sfx, updater_mac, installer, ui_mac, ui_offline, ui_win, ui_win_pr, browser, patch_cold (which jobs and steps run) and leak_long (see the
+# Outputs: updater, updater_win, updater_win_sfx, updater_win_sfx_pr, updater_mac, installer, ui_mac, ui_mac_pr, ui_offline, ui_win, ui_win_pr, browser, patch_cold (which jobs and steps run) and leak_long (see the
 # end of this script). updater is the Linux job (Pion updater tests, Node script checks, test-classify-ci-changes.sh); updater_win
-# runs Windows updater tests. updater_win_sfx follows it except for scheduled or queue-verified cache refreshes.
+# runs Windows updater tests. updater_win_sfx follows it except for scheduled or queue-verified cache refreshes, and
+# updater_win_sfx_pr narrows pull_request runs of updater-win-sfx to dep pins, updater manifests/locks, and SFX scripts.
 # updater_mac runs updater/pion's tests inside native-ui on macOS (for updater/pion/**, ui/deps.env, unknown paths,
 # push, workflow_dispatch, or empty diffs).
-# ui_win_pr narrows pull_request runs of native-ui-win to Windows-specific UI/reach-cache/overlay/CI paths.
+# ui_mac_pr narrows pull_request runs of native-ui to dep pins, UI manifests/locks, and macOS harness/build paths.
+# ui_win_pr narrows pull_request runs of native-ui-win to dep pins, UI manifests/locks, and Windows-specific UI/reach-cache/overlay/CI paths.
 # browser is the real browser cases on two desktops after each native UI job. patch_cold runs patch-manifest.mjs cold-check
 # on the pinned Chromium commit for what the patch applier reads.
 set -euo pipefail
@@ -34,10 +36,10 @@ CHANGED_RAW="$(mktemp)"
 trap 'rm -f "${CHANGED_RAW}"' EXIT
 
 emit_outputs() {
-  local updater="$1" updater_win="$2" installer="$3" ui_mac="$4" ui_offline="$5" ui_win="$6" ui_win_pr="$7" browser="$8" leak_long="$9" patch_cold="${10}" updater_win_sfx="${11}" updater_mac="${12}"
+  local updater="$1" updater_win="$2" installer="$3" ui_mac="$4" ui_offline="$5" ui_win="$6" ui_win_pr="$7" browser="$8" leak_long="$9" patch_cold="${10}" updater_win_sfx="${11}" updater_mac="${12}" ui_mac_pr="${13}" updater_win_sfx_pr="${14}"
   local lines
-  lines="$(printf 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nleak_long=%s\npatch_cold=%s' \
-    "${updater}" "${updater_win}" "${updater_win_sfx}" "${updater_mac}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}")"
+  lines="$(printf 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\nupdater_win_sfx_pr=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_mac_pr=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nleak_long=%s\npatch_cold=%s' \
+    "${updater}" "${updater_win}" "${updater_win_sfx}" "${updater_win_sfx_pr}" "${updater_mac}" "${installer}" "${ui_mac}" "${ui_mac_pr}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}")"
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     printf '%s\n' "${lines}" >> "${GITHUB_OUTPUT}"
   else
@@ -47,7 +49,7 @@ emit_outputs() {
 
 fallback_all_true() {
   echo "Fallback to full CI matrix: $1" >&2
-  emit_outputs true true true true true true true true true true true true
+  emit_outputs true true true true true true true true true true true true true true
   exit 0
 }
 
@@ -65,11 +67,11 @@ emit_main_plan() {
     helper="$(cd "$(dirname "$0")" && pwd)/main-ci-reuse.py"
     skip="$(cd "${REPO_DIR}" && python3 -I -B "${helper}" "${args[@]}" "${groups[@]}")" || skip=run
     echo "Main CI reuse for ${HEAD_SHA}: ${skip}" >&2
-    for key in updater updater_win updater_win_sfx updater_mac installer ui_mac ui_offline ui_win ui_win_pr browser leak_long patch_cold; do
+    for key in updater updater_win updater_win_sfx updater_win_sfx_pr updater_mac installer ui_mac ui_mac_pr ui_offline ui_win ui_win_pr browser leak_long patch_cold; do
       if [[ " ${skip} " == *" ${key} "* ]]; then printf -v "${key}" false; fi
     done
   fi
-  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}" "${updater_mac}"
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}" "${updater_mac}" "${ui_mac_pr}" "${updater_win_sfx_pr}"
 }
 
 case "${EVENT_NAME}" in
@@ -77,11 +79,11 @@ case "${EVENT_NAME}" in
   push) BASE_SHA="${PUSH_BEFORE_SHA}" ;;
   merge_group) BASE_SHA="${MERGE_GROUP_BASE_SHA}" ;;
   schedule)
-    updater=false updater_win=true updater_win_sfx=false updater_mac=false installer=true ui_mac=true ui_offline=true ui_win=true ui_win_pr=false browser=false leak_long=false patch_cold=true
+    updater=false updater_win=true updater_win_sfx=false updater_win_sfx_pr=false updater_mac=false installer=true ui_mac=true ui_mac_pr=false ui_offline=true ui_win=true ui_win_pr=false browser=false leak_long=false patch_cold=true
     emit_main_plan --schedule
     exit 0
     ;;
-  workflow_dispatch) emit_outputs true true true true true true true true true true true true; exit 0 ;;
+  workflow_dispatch) emit_outputs true true true true true true true true true true true true true true; exit 0 ;;
   *) fallback_all_true "event '${EVENT_NAME}' has no diff base" ;;
 esac
 
@@ -108,9 +110,11 @@ chmod 400 "${CHANGED_RAW}"
 
 updater=false
 updater_win=false
+updater_win_sfx_pr=false
 updater_mac=false
 installer=false
 ui=false
+ui_mac_pr=false
 ui_win_pr=false
 browser=false
 patch_cold=false
@@ -218,15 +222,19 @@ while :; do
       # Fail-closed: any unknown path, ci.yml, release.yml, .github/actions/*, other .github/scripts/*, etc.
       updater=true
       updater_win=true
+      updater_win_sfx_pr=true
       updater_mac=true
       installer=true
       ui=true
+      ui_mac_pr=true
       ui_win_pr=true
       browser=true
       patch_cold=true
       ;;
   esac
   case "${p}" in
+    ui/deps.env|installer/deps.env|\
+    ui/packages/*/pion.toml|ui/packages/*/pion.lock|\
     ui/scripts/run_win_*|ui/scripts/*pion_reach*|ui/scripts/win_*|ui/scripts/*_win_*|ui/scripts/*_win.*|\
     ui/scripts/build-win-*|\
     ui/scripts/compact_header_policy_test.*|ui/scripts/context_menu_hooks_test.*|ui/scripts/little_zan_backdrop_test.*|\
@@ -235,9 +243,27 @@ while :; do
     ui/packages/*_win.*|ui/packages/*/win_*|ui/packages/*_win_*|\
     engine/patches/*windows*|\
     engine/overlay/*_win.*|engine/overlay/*/win_*|engine/overlay/*_win_*)
-      # Windows-specific UI/reach-cache/overlay/patch paths: run native-ui-win on pull requests too
-      # so Windows-only regressions do not wait until the merge queue.
+      # Dep pins, UI manifests/locks, and Windows-specific UI/reach-cache/overlay/patch paths:
+      # run native-ui-win on pull requests too so Windows-only regressions do not wait until the merge queue.
       ui_win_pr=true
+      ;;
+  esac
+  case "${p}" in
+    ui/deps.env|installer/deps.env|\
+    ui/packages/*/pion.toml|ui/packages/*/pion.lock|\
+    ui/scripts/popup_pointer_test.*|ui/scripts/build-mac-*)
+      # Dependency pin bumps, UI manifests/locks, and macOS harness/build paths: run native-ui on pull requests too
+      # so macOS-only regressions do not wait until the merge queue.
+      ui_mac_pr=true
+      ;;
+  esac
+  case "${p}" in
+    ui/deps.env|\
+    updater/pion/pion.toml|updater/pion/*/pion.toml|updater/pion/pion.lock|updater/pion/*/pion.lock|\
+    scripts/release/test-win-machine-installer.ps1|scripts/release/package-win-sfx.mjs)
+      # ui/deps.env pin bumps, updater Pion manifests/locks, and Windows SFX scripts: run updater-win-sfx on pull
+      # requests too so SFX regressions do not wait until the merge queue.
+      updater_win_sfx_pr=true
       ;;
   esac
 done < "${CHANGED_RAW}"
@@ -266,5 +292,5 @@ if [[ "${EVENT_NAME}" == push ]]; then
   updater_mac=true
   emit_main_plan
 else
-  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}" "${updater_mac}"
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}" "${updater_mac}" "${ui_mac_pr}" "${updater_win_sfx_pr}"
 fi

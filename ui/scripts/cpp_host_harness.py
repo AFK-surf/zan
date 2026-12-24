@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
+import errno
 from functools import lru_cache
 import hashlib
 import json
@@ -1153,6 +1154,26 @@ def with_probes(primary: str, **probes: str) -> str:
     return "\n".join([*probes.values(), primary.replace(entry, entry + calls)])
 
 
+_ETXTBSY_MAX_ATTEMPTS = 5
+_ETXTBSY_BACKOFF_BASE_S = 0.02
+
+
+def _run_built_exe(exe_path: Path, args: Sequence[str], *, capture: bool) -> str:
+    cmd = [str(exe_path), *args]
+    for attempt in range(_ETXTBSY_MAX_ATTEMPTS):
+        try:
+            if capture:
+                proc = run_capture(cmd, check=True, merge_stderr=False, prefix="zan_cpp_out_")
+                return proc.stdout
+            subprocess.run(cmd, check=True)
+            return ""
+        except OSError as exc:
+            if exc.errno != errno.ETXTBSY or attempt + 1 >= _ETXTBSY_MAX_ATTEMPTS:
+                raise
+            time.sleep(_ETXTBSY_BACKOFF_BASE_S * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 def compile_and_run(
     code: str,
     name: str,
@@ -1200,11 +1221,7 @@ def compile_and_run(
         rc, _, _ = cas_build(cmd, exe_path, work=work)
         if rc != 0:
             raise subprocess.CalledProcessError(rc, cmd)
-        if capture_output:
-            proc = run_capture([str(exe_path), *args], check=True, merge_stderr=False, prefix="zan_cpp_out_")
-            return proc.stdout
-        subprocess.run([str(exe_path), *args], check=True)
-        return ""
+        return _run_built_exe(exe_path, args, capture=capture_output)
 
     if tmp_dir is not None:
         return _run_in(Path(tmp_dir))
