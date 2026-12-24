@@ -1890,10 +1890,16 @@ def check_win_cmdline(go_bin: Path, pion_bin: Path) -> int:
             p_rc, p_out, p_err = run_bin(pion_bin, ["win-cmdline", chrome, user_data, raw])
             assert (g_rc, g_err, p_rc, p_err) == (0, b"", 0, b""), (label, g_rc, g_err, p_rc, p_err)
             # Go also handed Chrome the retired WebUI Layer A shell right after its own path,
-            # unless the command line already named one. Everything else matches byte for byte.
+            # unless the command line already named one; Pion's rollback switch injects
+            # --zan-no-onboarding unless --force-first-run or --zan-no-onboarding is present.
             injected = (quote_windows_arg(chrome) + " " + quote_windows_arg("--zan-shell-dir=" + shell)).encode()
             if shell and g_out.startswith(injected):
                 g_out = quote_windows_arg(chrome).encode() + g_out[len(injected):]
+            if "--force-first-run" not in raw:
+                assert b" --zan-no-onboarding" in p_out, (label, p_out)
+                p_out = p_out.replace(b" --zan-no-onboarding", b"", 1)
+            else:
+                assert b" --zan-no-onboarding" not in p_out, (label, p_out)
             assert g_out == p_out, (label, g_out, p_out)
             checks += 1
     return checks
@@ -2113,8 +2119,16 @@ def check_windows_launcher(pion_launcher: Path, tmp: Path, *, defer_early_exit: 
         base = root / f"{name}-pion"
         layout(base, pion_launcher, **shape)
         go_code, go_lines = ORACLE.value(f"launch:{name}")
-        # Go's launcher also handed Chrome the retired WebUI Layer A shell; nothing else differs.
-        go_lines = [line.replace(' "--zan-shell-dir=<base>\\User Data\\shell-runtime"', "", 1) for line in go_lines]
+        # Go's launcher also handed Chrome the retired WebUI Layer A shell; Pion's rollback switch
+        # additionally injects --zan-no-onboarding right after --no-first-run.
+        go_lines = [
+            line.replace(' "--zan-shell-dir=<base>\\User Data\\shell-runtime"', "", 1).replace(
+                " --no-first-run", " --no-first-run --zan-no-onboarding", 1
+            )
+            if line.startswith("chrome.exe|")
+            else line
+            for line in go_lines
+        ]
         outcomes = [[go_code, go_lines], launch("pion", base, tail, env, lines)]
         (go_code, go_lines), (pion_code, pion_lines) = outcomes
         assert go_code == pion_code == code, (name, outcomes)
