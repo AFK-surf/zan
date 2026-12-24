@@ -1132,3 +1132,26 @@ test("the stack profiler judge refuses a browser whose command line decides samp
   assert.throws(() => execFileSync(process.execPath, [path.join(root, "engine/scripts/stack-profiler-judge.mjs"), "--app", "x", "--", "-disable-stack-profiler"], { stdio: "pipe" }),
     (e) => e.status === 2 && /unknown argument --/.test(String(e.stderr)));
 });
+
+function assertResizeDisarmsCALayerParamsDedupe(source) {
+  // (what the dedupe then does with the next frame: ui/scripts/mac_window_reveal_test.py)
+  assert.match(squash(source.replace(/^\s*\/\/[^\n]*\n/gm, "")),
+    /void RootCompositorFrameSinkImpl::Resize\(const gfx::Size& size\) \{ if \(!display_->resize_based_on_root_surface\(\)\) display_->Resize\(size\); #if BUILDFLAG\(IS_APPLE\) next_forced_ca_layer_params_update_time_ = base::TimeTicks\(\); #endif \}/);
+}
+
+test("a display resize lets the next frame's CALayerParams through to the browser", () => {
+  assertResizeDisarmsCALayerParamsDedupe(postImage("components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc"));
+});
+
+test("a resize that leaves the CALayerParams dedupe armed fails the contract", () => {
+  const source = postImage("components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc");
+  for (const mutated of [
+    source.replace("  next_forced_ca_layer_params_update_time_ = base::TimeTicks();\n", ""),
+    source.replace("= base::TimeTicks();", "= base::TimeTicks::Now() + base::Seconds(10);"),
+    source.replace("#if BUILDFLAG(IS_APPLE)\n  // Zan:", "#if !BUILDFLAG(IS_APPLE)\n  // Zan:"),
+    source.replace("  if (!display_->resize_based_on_root_surface())\n    display_->Resize(size);\n#if", "  if (!display_->resize_based_on_root_surface()) {\n    display_->Resize(size);\n    return;\n  }\n#if"),
+  ]) {
+    assert.notEqual(mutated, source);
+    assert.throws(() => assertResizeDisarmsCALayerParamsDedupe(mutated), assert.AssertionError);
+  }
+});

@@ -17,7 +17,8 @@
       "engine/patches/0012-mac-gpu.patch",
       "engine/patches/0013-mac-frame-receipt.patch",
       "engine/patches/0014-mac-continuous-corners.patch",
-      "engine/patches/0015-download-bubble.patch"
+      "engine/patches/0015-download-bubble.patch",
+      "engine/patches/0017-mac-window-reveal.patch"
     ]
   },
   "upstreamPatches": [
@@ -160,7 +161,8 @@
     "ui/gfx/mojom/mask_filter_info.mojom",
     "ui/gfx/mojom/mask_filter_info_mojom_traits.cc",
     "ui/gfx/mojom/mask_filter_info_mojom_traits.h",
-    "ui/gl/ca_renderer_layer_params.h"
+    "ui/gl/ca_renderer_layer_params.h",
+    "components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",
@@ -368,6 +370,23 @@
       ],
       "negativeTestIds": [
         "engine/scripts/patch-contracts.test.mjs#a download bubble that opens by itself, or never for a warning, fails the contract"
+      ]
+    },
+    {
+      "id": "mac-window-reveal-after-resize",
+      "sideEffect": "On macOS, the first frame swapped after a display resize reports its CALayerParams to the browser even when they equal the last ones sent. A hidden window resized, shown at alpha 0 until a frame of its size is reported (kAlphaInsteadOfCATransaction), and resized back to the last reported size before a frame of the size in between was swapped (a popup whose content grows as it opens) is revealed by that frame instead of staying unseen until the 10s forced report.",
+      "guardSymbol": "next_forced_ca_layer_params_update_time_",
+      "writes": {
+        "engine/patches/0017-mac-window-reveal.patch": [
+          "components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#a display resize lets the next frame's CALayerParams through to the browser",
+        "ui/scripts/mac_window_reveal_test.py"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#a resize that leaves the CALayerParams dedupe armed fails the contract"
       ]
     }
   ]
