@@ -625,7 +625,7 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
       match parse_toast_only_json(raw) {
         Some(ts) =>
           ui::in_window(surface_id, fn() -> Unit {
-            toast_sig.set(ts)
+            toast_sig.set(ts.said_after(toast_sig.untracked()))
           })
         None => ()
       }

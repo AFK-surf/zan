@@ -30,6 +30,7 @@ fn check_toast_surface() -> Unit {
     }
     None => panic("parse_toast_only_json must decode LTR payload")
   }
+  t.run_for(600.0)
   t.draw()
   lg::assert_apple_ui(t)
   t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="toast LTR light pad=8")
@@ -71,18 +72,13 @@ fn check_toast_surface() -> Unit {
   if rx < 111.0 || rx - lx < 20.0 {
     panic("RTL toast label did not shift right of the leading button: ltr_cx=\{lx} rtl_cx=\{rx}")
   }
-  // Zen's centered 22px soft glow (`0 0 22px 2px`, sigma 11, dy 0): pad=28 achieves full sigma=11.0 unclipped.
-  let (s28, dy28, col_l) = toast_shadow(28.0, dark=false)
-  let (s28_d, dy28_d, col_d) = toast_shadow(28.0, dark=true)
-  if s28 != 11.0 || dy28 != 0.0 || 2.5 * s28 + dy28 > 28.0 {
-    panic("toast_shadow(28) must achieve full Zen 22px glow (sigma=11, dy=0) unclipped: sigma=\{s28} dy=\{dy28}")
-  }
-  if s28_d != 11.0 || dy28_d != 0.0 || col_l == col_d || col_d != 0x00000066L {
-    panic("toast_shadow(28, dark=true) must use Zen dark glow opacity 0x66: sigma=\{s28_d} dy=\{dy28_d}")
-  }
-  let (s24, dy24, _) = toast_shadow(24.0)
-  if s24 < 9.0 || dy24 != 0.0 || 2.5 * s24 + dy24 > 24.0 {
-    panic("toast_shadow(24) must stay unclipped within 24pt pad: sigma=\{s24} dy=\{dy24}")
+  // The soft shadow stays inside every shadow room, and a dark page gets a deeper one.
+  for pad in [8.0, 24.0, 28.0] {
+    let (sigma, dy, light) = toast_shadow(pad)
+    let (_, _, dark) = toast_shadow(pad, dark=true)
+    if sigma <= 0.0 || dy <= 0.0 || 2.5 * sigma + dy > pad || dark <= light {
+      panic("toast_shadow(\{pad}) must fit its room and deepen in dark: sigma=\{sigma} dy=\{dy} light=\{light} dark=\{dark}")
+    }
   }
 
   // 3. Non-toast payloads return None so sidebar/overlay snapshots stay untouched.
@@ -123,6 +119,7 @@ fn measure_action_toast_glyphs(
     Some(parsed) => state.set(parsed)
     None => panic("parse_toast_only_json must decode pad=28 action toast payload")
   }
+  t.run_for(600.0)
   t.draw()
   if assert_apple {
     lg::assert_apple_ui(t)
@@ -305,4 +302,89 @@ fn check_interactive_background_tab_toast() -> Unit {
   }
 
   t.dispose()
+}
+
+test "Toast grows in from smaller, dips and springs back at each repeat without a jump, stays put on a resize, and only fades with motion reduced" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(check_toast_motion)
+  })
+}
+
+fn toast_pill_width(t : ui::Tester) -> Double {
+  let mut w = 0.0
+  for sh in t.drawn_shadows() {
+    if sh.2 > w { w = sh.2 }
+  }
+  w
+}
+
+fn check_toast_motion() -> Unit {
+  let toast = ToastState::{ ..ToastState::empty(), message: "Folder deleted! Use ⌘Z to undo.", pad: 28.0, dark_mode: Some(false) }
+  let state : signals::Signal[ToastState] = signals::signal(ToastState::empty())
+  let push = fn(s : ToastState) -> Unit { state.set(s.said_after(state.untracked())) }
+  let t = ui::Tester::tree(
+    fn(r : view::View) -> Unit { build_toast_view(r, state) },
+    w=348.0,
+    h=100.0,
+    theme=lg::ui_theme,
+  )
+  // Smallest and largest width drawn over `ms`, frame by frame.
+  let span = fn(ms : Double) -> (Double, Double) {
+    let mut lo = 1.0e9
+    let mut hi = 0.0
+    for _i in 0..<(ms / 16.0).to_int() {
+      t.run_for(16.0)
+      let w = toast_pill_width(t)
+      if w > 0.0 && w < lo { lo = w }
+      if w > hi { hi = w }
+    }
+    (lo, hi)
+  }
+  let full = 292.0
+  push(toast)
+  let (in_lo, in_hi) = span(640.0)
+  debug_assert(in_lo < full * 0.8 && in_hi <= full * 1.04, "entrance grows from smaller with a small overshoot: \{in_lo}..\{in_hi}")
+  debug_assert(toast_pill_width(t) == full, "entrance rests at the laid out width")
+
+  // The very same toast again: a slight dip, back to full. A run of them never collapses it.
+  push(toast)
+  let (dip_lo, dip_hi) = span(800.0)
+  debug_assert(dip_lo < full * 0.97 && dip_lo > full * 0.92 && dip_hi <= full * 1.02, "a repeat dips slightly: \{dip_lo}..\{dip_hi}")
+  debug_assert(toast_pill_width(t) == full, "a repeat rests at the laid out width")
+  let mut run_lo = full
+  for _i in 0..<12 {
+    push(toast)
+    let (lo, _) = span(48.0)
+    if lo < run_lo { run_lo = lo }
+  }
+  debug_assert(run_lo > full * 0.92, "a run of repeats stays near full size: \{run_lo}")
+  let _ = span(800.0)
+  debug_assert(toast_pill_width(t) == full, "a run of repeats rests at the laid out width")
+
+  // Other words over it are a repeat too; the host's push for a resize (the shadow room alone) is not.
+  push(ToastState::{ ..toast, message: "Space deleted! Use ⌘Z to undo." })
+  let up = state.untracked()
+  debug_assert(up.repeats == 14, "each ask counts once: \{up.repeats}")
+  debug_assert(ToastState::{ ..up, pad: 20.0, repeats: 0 }.said_after(up).repeats == up.repeats, "a resize is no repeat")
+  debug_assert(toast.said_after(ToastState::empty()).repeats == 0, "a first toast is no repeat")
+  t.dispose()
+
+  ui::set_reduced_motion(Some(true))
+  let still : signals::Signal[ToastState] = signals::signal(toast)
+  let r = ui::Tester::tree(
+    fn(v : view::View) -> Unit { build_toast_view(v, still) },
+    w=348.0,
+    h=100.0,
+    theme=lg::ui_theme,
+  )
+  r.run_for(16.0)
+  debug_assert(toast_pill_width(r) == full, "reduced motion: no growing: \{toast_pill_width(r)}")
+  r.run_for(300.0)
+  still.set(toast.said_after(still.untracked()))
+  for _i in 0..<10 {
+    r.run_for(16.0)
+    debug_assert(toast_pill_width(r) == full, "reduced motion: no dip")
+  }
+  r.dispose()
+  ui::set_reduced_motion(None)
 }

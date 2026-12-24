@@ -4,6 +4,8 @@
 import "headless"
 import "json"
 import "lg"
+import "motion"
+import "paint"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -21,6 +23,8 @@ pub struct ToastState {
   pub dark_mode : Option[Bool]
   pub action_kind : String
   pub action_tab_id : Int
+  /// How many times the toast up now was asked for again (`ToastState::said_after`): each one plays its beat.
+  pub repeats : Int
 }
 
 pub fn ToastState::empty() -> ToastState {
@@ -35,7 +39,19 @@ pub fn ToastState::empty() -> ToastState {
     dark_mode: None,
     action_kind: "",
     action_tab_id: 0,
+    repeats: 0,
   }
+}
+
+/// This state as the host pushes it over `up`, the one showing. The host pushes once per ask (`ZanToastWidget::Show`,
+/// the same words included) and once more only when a resize changes the shadow room (`Reposition`): a push that
+/// differs in `pad` alone is that resize, every other one over a toast still up is a repeat.
+pub fn ToastState::said_after(self : ToastState, up : ToastState) -> ToastState {
+  if self.message == "" || up.message == "" {
+    return self
+  }
+  let resized = self.pad != up.pad && ToastState::{ ..self, pad: up.pad, repeats: up.repeats } == up
+  ToastState::{ ..self, repeats: if resized { up.repeats } else { up.repeats + 1 } }
 }
 
 /// Fast-path decoder for `{"toastOnly":true,"toast":{...}}` payloads pushed by
@@ -71,6 +87,7 @@ pub fn parse_toast_only_json(raw : String) -> Option[ToastState] {
             dark_mode,
             action_kind: jv_str(tm, "actionKind", ""),
             action_tab_id: jv_int(tm, "actionTabId", 0),
+            repeats: 0,
           })
         }
         _ => Some(ToastState::empty())
@@ -137,13 +154,57 @@ fn toast_effective_dark(st : ToastState, surface_dark : Bool) -> Bool {
   }
 }
 
-/// Zen's `--zen-toast-shadow`: `light-dark(rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.4)) 0 0 22px 2px`
-/// (centered soft glow, dy=0, Gaussian sigma=11 for 22px blur) held within the host window's shadow room `pad`
-/// so 2.5*sigma never clips at any edge (`pad=28` reaches the full sigma=11.0).
+/// The toast's soft shadow (sigma, dy, ink): deeper than Zen's `--zen-toast-shadow` and set a little low, so a pale
+/// Space's pill lifts off a white page. Held within the host window's shadow room `pad` (2.5 * sigma + dy <= pad), so
+/// no edge clips it.
 pub fn toast_shadow(pad : Double, dark~ : Bool = false) -> (Double, Double, Int64) {
-  let sigma = (pad - 0.5) / 2.5
-  let s = if sigma > 11.0 { 11.0 } else if sigma > 0.0 { sigma } else { 0.0 }
-  (s, 0.0, if dark { 0x00000066L } else { 0x0000002EL })
+  let dy = if pad >= 28.0 { 4.0 } else { pad / 7.0 }
+  let sigma = (pad - dy - 0.5) / 2.5
+  let s = if sigma > 9.0 { 9.0 } else if sigma > 0.0 { sigma } else { 0.0 }
+  (s, dy, if dark { 0x00000080L } else { 0x00000047L })
+}
+
+/// The tight shadow right under the pill's rim, which draws its outline where the soft one has none.
+fn toast_contact_shadow(dark : Bool) -> paint::DropShadow {
+  paint::drop_shadow(color=if dark { 0x00000066L } else { 0x00000024L }, dy=1.0, blur=1.5)
+}
+
+// The toast's motion, Zen's (`ZenToasts.mjs`: scale 0 -> 1 on a spring of bounce 0.2; asked for again while up, it
+// shrinks for 0.1s and springs back), quicker, never from nothing, and only slightly smaller at a repeat.
+
+///| Where the entrance's scale starts.
+let TOAST_FROM_SCALE : Double = 0.6
+///| How small a repeat presses the pill, and for how long (ms) before it springs back.
+let TOAST_DIP_SCALE : Double = 0.94
+let TOAST_DIP_MS : Double = 90.0
+
+fn toast_spring() -> motion::Spec {
+  motion::spring(ratio=0.7, stiffness=420.0, threshold=0.001)
+}
+
+/// Grows and fades `pill` in as it is built, and dips it at each repeat. One scale way carries both, retargeted from
+/// where and as fast as it goes, so a repeat during the entrance never jumps and a run of them holds the pill pressed
+/// till the last. With motion reduced it only fades in.
+fn toast_moves(pill : view::View, state : signals::Signal[ToastState]) -> Unit {
+  let fade = motion::NodeWay::new(0.0)
+  let grow = motion::NodeWay::new(TOAST_FROM_SCALE)
+  let release : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  shell_ui::shell_go(fade, pill, 1.0, shell_ui::MO_POP_MS)
+  grow.go(pill, 1.0, toast_spring())
+  pill.reacts(fn() { state.get().repeats }, fn(_n : Int) -> Unit {
+    if ui::reduced_motion() {
+      return
+    }
+    (release.v)()
+    grow.go(pill, TOAST_DIP_SCALE, motion::spring(ratio=1.0, stiffness=1500.0, threshold=0.001), marks_turn=true)
+    release.v = pill.at_moment(pill.cause_at() + TOAST_DIP_MS, fn() {
+      grow.go(pill, 1.0, toast_spring(), marks_turn=true)
+    })
+  }, at_start=false)
+  let _ = pill
+  .carries_until(fn() -> Double { grow.ends_at() })
+  .alpha(view::Live::By(fn() { fade.shown(pill) }))
+  .scale(view::Live::By(fn() { grow.shown(pill) }), about=view::Pivot::At(0.5, 0.5))
 }
 
 fn toast_uses_dark_ink(s : ToastState) -> Bool {
@@ -262,10 +323,10 @@ pub fn build_toast_view(
     }))
     .points(view::Live::Is(false))
 
-    // Zen's toast (`#zen-toast-container .zen-toast`): a 44pt borderless pill with 14pt corners on the host's
-    // Space-colored fill, laid under what it holds; 14pt semibold words 12pt in, 28pt trailing badge/action capsule
-    // 8pt in from top/bottom/trailing edges; Zen's centered 22px soft glow (sigma 11, dy 0) held within the host
-    // window's shadow room (`pad=28` gives 2.5*sigma = 27.5 <= 28, zero edge clipping).
+    // Zen's toast (`#zen-toast-container .zen-toast`): a 44pt pill with 14pt corners on the host's Space-colored
+    // fill, laid under what it holds; 14pt semibold words 12pt in, 28pt trailing badge/action capsule 8pt in from
+    // top/bottom/trailing edges. Unlike Zen's it has a 1pt rim in the host's border ink and a deeper shadow: a pale
+    // Space's fill is nearly a white page's own color.
     let _ = wrap.box(fn(pill : view::View) -> Unit {
       let _ = pill
       .fill()
@@ -279,17 +340,24 @@ pub fn build_toast_view(
       .says(view::Live::By(fn() {
         Some(view::said(view::Role::Region, label=state.get().message))
       }))
+      toast_moves(pill, state)
       let _ = pill.box(fn(bg : view::View) -> Unit {
         let _ = bg
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
         .radius(view::Live::Is(14.0))
         .points(view::Live::Is(false))
         .ground(view::Live::By(fn() { state.get().fill_rgba }))
+        .edge(view::Live::By(fn() {
+          // (over the fill: an edge is drawn in place of the ground under it, so its own ink alone would show the page)
+          let s = state.get()
+          (1.0, lg::over(s.fill_rgba, s.border_rgba))
+        }))
         .shadow(view::Live::By(fn() {
           let st = state.get()
           toast_shadow(st.pad, dark=toast_effective_dark(st, lg::is_dark_in(bg)))
         }))
         .shadow_outside(view::Live::Is(true))
+        .shadows(view::Live::By(fn() { [toast_contact_shadow(toast_effective_dark(state.get(), lg::is_dark_in(bg)))] }))
       })
 
       // Explicit LTR ([label, button]) vs RTL ([button, label]) child order so
