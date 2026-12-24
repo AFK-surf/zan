@@ -55,7 +55,6 @@ class DesktopInput:
         self.pid = pid
         self.app = AX.AXUIElementCreateApplication(pid)
         AX.AXUIElementSetMessagingTimeout(self.app, 1.0)
-        AX.AXUIElementSetAttributeValue(self.app, "AXEnhancedUserInterface", True)
 
     def focus(self):
         frontmost, focused = attrs(self.app, ("AXFrontmost", "AXFocusedWindow"))

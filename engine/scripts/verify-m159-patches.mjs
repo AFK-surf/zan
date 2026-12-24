@@ -86,6 +86,16 @@ try {
   });
   if (traces[0] !== traces[1]) throw new Error("Docked resize diverged from pinned Chromium");
   console.log("Docked resize matched pinned Chromium on every event (260 to 224, release at 340).");
+  // In the whole patched file, the screen reader mode has one caller, VoiceOver's (NSWorkspace), and nothing names
+  // its selector to call it later: setting AXEnhancedUserInterface cannot reach it.
+  const crApp = fs.readFileSync(path.join(work, "chrome/browser/chrome_browser_application_mac.mm"), "utf8");
+  const complete = [...crApp.matchAll(/\[self enableScreenReaderCompleteMode[^\]]*\]/g)].map((m) => m[0]);
+  if (complete.join() !== "[self enableScreenReaderCompleteMode:voiceOverEnabled]" || /(@selector\s*\(\s*|")enableScreenReaderCompleteMode/.test(crApp) ||
+      crApp.split("ui::AXMode::kScreenReader").length !== 2)
+    throw new Error(`The screen reader mode is reachable outside VoiceOver: ${complete.join(", ") || "no caller"}`);
+  const shimHost = fs.readFileSync(path.join(work, "chrome/browser/apps/app_shim/app_shim_host_mac.cc"), "utf8");
+  if (/kAXModeComplete|kScreenReader/.test(shimHost)) throw new Error("An installed web app's shell can still ask for the screen reader mode");
+  console.log("The screen reader mode is VoiceOver's alone on macOS (AXEnhancedUserInterface turns on the native APIs).");
   // a second apply finds every patch applied and writes nothing
   const pass2 = [];
   await applyToTree(repoDir, work, (line) => pass2.push(line));

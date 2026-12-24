@@ -94,7 +94,6 @@ int main(int argc, const char **argv) {
     NSString *wantWinTitle = argc >= 5 ? [NSString stringWithUTF8String:argv[4]] : @"";
 
     AXUIElementRef app = AXUIElementCreateApplication(pid);
-    AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
 
     NSMutableArray *out = [NSMutableArray array];
     int count = 0;

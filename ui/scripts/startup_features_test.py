@@ -64,7 +64,8 @@ int main() {
   cl.disabled = false;
   startup(true);
   assert(cl.args[1]=="PreloadTopChromeWebUI,Prewarm,TransientKeepAlivePolicy," + blocked);
-  assert(cl.args[0]=="BrowserInitiatedAutomaticPictureInPicture,OverlayScrollbar:mode/device");
+  assert(cl.args[0]=="BrowserInitiatedAutomaticPictureInPicture,"
+                     "SonomaAccessibilityActivationRefinements,OverlayScrollbar:mode/device");
   auto original = cl.args;
   startup(true);
   assert(original==cl.args);
@@ -84,7 +85,8 @@ int main() {
   cl.args[1]="Other,OverlayScrollbar";
   startup(true);
   assert(cl.args[1]=="Other,OverlayScrollbar,PreloadTopChromeWebUI," + blocked);
-  assert(cl.args[0].ends_with(",BrowserInitiatedAutomaticPictureInPicture"));
+  assert(cl.args[0].ends_with(",BrowserInitiatedAutomaticPictureInPicture,"
+                              "SonomaAccessibilityActivationRefinements"));
   cl.args[0]="PreloadTopChromeWebUI";
   cl.args[1]="Prewarm,TransientKeepAlivePolicy";
   startup(true);
@@ -104,7 +106,8 @@ int main() {
   cl.args[1] = "*PreloadTopChromeWebUI,*TransientKeepAlivePolicy,*AimEnabled,"
                "*NtpComposebox<Study,*OmniboxEverywhere<Study,*Unrelated";
   startup(true);
-  assert(cl.args[0] == "*Prewarm,*BrowserInitiatedAutomaticPictureInPicture,OverlayScrollbar:mode/device");
+  assert(cl.args[0] == "*Prewarm,*BrowserInitiatedAutomaticPictureInPicture,"
+                       "SonomaAccessibilityActivationRefinements,OverlayScrollbar:mode/device");
   assert(cl.args[1] == "*PreloadTopChromeWebUI,*TransientKeepAlivePolicy,AimEnabled,"
                        "NtpComposebox<Study,OmniboxEverywhere<Study,*Unrelated,"
                        "WebUIOmniboxAimPopup,WebUIOmniboxPopup,AimServerEligibilityEnabled,"
@@ -112,6 +115,11 @@ int main() {
   original = cl.args;
   startup(true);
   assert(original == cl.args);
+  // The command line can still keep the web tree from being built on demand.
+  cl.args = {{1, "SonomaAccessibilityActivationRefinements"}};
+  startup(true);
+  assert(cl.args[0] == "BrowserInitiatedAutomaticPictureInPicture,OverlayScrollbar:mode/device");
+  assert(cl.args[1].starts_with("SonomaAccessibilityActivationRefinements,PreloadTopChromeWebUI,"));
 }
 '''
 with tempfile.TemporaryDirectory() as d:

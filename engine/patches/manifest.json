@@ -18,6 +18,7 @@
       "engine/patches/0013-mac-frame-receipt.patch",
       "engine/patches/0014-mac-continuous-corners.patch",
       "engine/patches/0015-download-bubble.patch",
+      "engine/patches/0016-mac-accessibility-activation.patch",
       "engine/patches/0017-mac-window-reveal.patch"
     ]
   },
@@ -162,6 +163,11 @@
     "ui/gfx/mojom/mask_filter_info_mojom_traits.cc",
     "ui/gfx/mojom/mask_filter_info_mojom_traits.h",
     "ui/gl/ca_renderer_layer_params.h",
+    "chrome/browser/chrome_browser_application_mac.mm",
+    "chrome/app_shim/app_shim_application.mm",
+    "chrome/browser/chrome_browser_application_mac.h",
+    "chrome/browser/apps/app_shim/app_shim_host_mac.cc",
+    "content/app_shim_remote_cocoa/render_widget_host_view_cocoa.mm",
     "components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc"
   ],
   "upstreamReadOnly": [

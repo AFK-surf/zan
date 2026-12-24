@@ -13,11 +13,11 @@ index f935dbad049bd60e39ebe19f1beb485339f4fc43..6d3e24d26396082df27e4f8a4a851654
  #else
    // Crash outside official builds (outside user-facing builds) to detect
 diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
-index 2a95c14be1b94fc7f4b2f8fd949c8aa215c4c6c9..aa97293f16a9a322750287dd0ca3260bc39734b5 100644
+index 2a95c14be1b94fc7f4b2f8fd949c8aa215c4c6c9..78aae7ea898bcb286481523caaa5847e6c2cab7a 100644
 --- a/chrome/app/chrome_main_delegate.cc
 +++ b/chrome/app/chrome_main_delegate.cc
 @@ -11,7 +11,9 @@
-
+ 
  #include "base/base_paths.h"
  #include "base/check.h"
 +#include "base/base_switches.h"
@@ -29,7 +29,7 @@ index 2a95c14be1b94fc7f4b2f8fd949c8aa215c4c6c9..aa97293f16a9a322750287dd0ca3260b
 @@ -281,6 +283,14 @@ ChromeMainDelegate::GetNonWildcardDomainNonPortSchemes() {
    return kNonWildcardDomainNonPortSchemes;
  }
-
+ 
 +#if !defined(BUILDING_CHROME_RENDERER) && BUILDFLAG(IS_WIN)
 +// ZAN_WIN_INVAR_PREWARM: defined in chrome/browser/ui/zan/zan_invar_loader.cc.
 +namespace zan {
@@ -39,20 +39,20 @@ index 2a95c14be1b94fc7f4b2f8fd949c8aa215c4c6c9..aa97293f16a9a322750287dd0ca3260b
 +#endif
 +
  namespace {
-
+ 
  #if BUILDFLAG(IS_WIN)
 @@ -940,6 +950,9 @@ std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
-
+ 
    // Make sure the 'uxtheme.dll' is pinned.
    base::win::AllowDarkModeForApp(true);
 +  // ZAN_WIN_INVAR_PREWARM: Start background Invar D3D11 warm-up after
 +  // ProcessSingleton succeeds so secondary instances never start GPU init.
 +  zan::MaybeStartWinInvarPrewarm();
  #endif
-
+ 
    // Schedule the cleanup of persistent histogram files. These tasks must only
-@@ -1246,6 +1259,91 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
-
+@@ -1246,6 +1259,98 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+ 
  #if !defined(BUILDING_CHROME_RENDERER)
    const bool is_browser = !command_line.HasSwitch(switches::kProcessType);
 +  // ZAN_AUTO_PIP_FEATURE_V3: Enable browser-initiated automatic Picture-in-Picture
@@ -91,6 +91,13 @@ index 2a95c14be1b94fc7f4b2f8fd949c8aa215c4c6c9..aa97293f16a9a322750287dd0ca3260b
 +    };
 +    maybe_enable("BrowserInitiatedAutomaticPictureInPicture",
 +                 "BrowserInitiatedAutomaticPictureInPicture");
++#if BUILDFLAG(IS_MAC)
++    // ZAN_AX_WEB_TREE_ON_DEMAND: an assistive client that is not VoiceOver
++    // gets the native APIs for touching the application element, and web
++    // contents once it reaches a web contents container.
++    maybe_enable("SonomaAccessibilityActivationRefinements",
++                 "SonomaAccessibilityActivationRefinements");
++#endif
 +#if BUILDFLAG(IS_WIN)
 +    maybe_enable("OverlayScrollbar", "OverlayScrollbar:mode/device");
 +#endif
@@ -143,7 +150,7 @@ index 2a95c14be1b94fc7f4b2f8fd949c8aa215c4c6c9..aa97293f16a9a322750287dd0ca3260b
  #if BUILDFLAG(IS_WIN)
    if (is_browser) {
      CHECK(!command_line.HasSwitch(switches::kChildModuleVersion));
-@@ -1863,6 +1961,9 @@ void ChromeMainDelegate::ProcessExiting(const std::string& process_type) {
+@@ -1863,6 +1968,9 @@ void ChromeMainDelegate::ProcessExiting(const std::string& process_type) {
    // their shutdown type must differ from |kNotValid|. If the shutdown type was
    // already set (a.k.a closing window, end-session), this statement is a no-op.
    if (process_type.empty()) {
