@@ -2138,7 +2138,19 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
     ShowWindow(child, SW_HIDE);
     SetParent(child, HWND_MESSAGE);
     fn_detach(sid);
-    pump_ms(show_only ? 150 : 4000);
+    if (show_only) {
+      // As the product closes a private container: nothing written to or read from its cookies through the
+      // framework, the partition not dropped. How many of the web view's processes are there, and for how long?
+      int waits[4] = { 150, 850, 1000, 2000 };
+      for (int i = 0; i < 4; i++) {
+        pump_ms(waits[i]);
+        printf("DRM_CAPS round=%d closed_without_cookies_or_drop ms_after_detach=%d webview_processes=%d\n", round,
+               i == 0 ? 150 : i == 1 ? 1000 : i == 2 ? 2000 : 4000, drm_procs(procs, 64));
+      }
+      fflush(stdout);
+    } else {
+      pump_ms(4000);
+    }
     int n2 = drm_procs(procs, 64);
     drm_print_procs("caps-after-detach", procs, n2);
     printf("DRM_CAPS round=%d closed=%d webview_processes_left=%d\n", round, g_drm_closed, n2);
