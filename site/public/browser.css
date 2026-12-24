@@ -127,6 +127,7 @@
   padding: 0 calc(8 * var(--u)) 0 calc(10 * var(--u));
   border-radius: calc(12 * var(--u) * var(--cc));
   white-space: nowrap;
+  font-weight: 500;
   line-height: calc(16 * var(--u));
 }
 .row .t { overflow: hidden; text-overflow: ellipsis; }

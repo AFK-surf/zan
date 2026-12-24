@@ -564,7 +564,7 @@
       </div>
 
       <!-- Paint a Space (space_theme.pion): the editor beside the sidebar, the frame taking its colors. Where a point
-           sits becomes its color in CSS; the starting points are written here and in evening.js, never read back. -->
+           sits on the wheel is its color; the theme it starts with is in poster.css, and evening.js takes over. -->
       <div class="try try-theme" id="try-theme" data-scene="theme">
         <div class="try-head">
           <h2 class="say" tabindex="-1">Space Theme</h2>
@@ -590,22 +590,36 @@
             </div>
             </div>
             <div class="st" role="group" aria-label="Space Theme">
-              <div class="st-modes" role="radiogroup" aria-label="Appearance">
-                <label><input type="radio" name="st-mode" value="auto" checked aria-label="Automatic Appearance"><svg class="ic" aria-hidden="true"><use href="#t-auto"/></svg></label>
-                <label><input type="radio" name="st-mode" value="light" aria-label="Light Appearance"><svg class="ic" aria-hidden="true"><use href="#b-sun"/></svg></label>
-                <label><input type="radio" name="st-mode" value="dark" aria-label="Dark Appearance"><svg class="ic" aria-hidden="true"><use href="#b-moon"/></svg></label>
-              </div>
-              <div class="canvas" data-points="0.62 0.42 0.06 0.62 0.88 0.30">
+              <div class="canvas">
+                <div class="st-modes" role="radiogroup" aria-label="Appearance">
+                  <label><input type="radio" name="st-mode" value="auto" checked aria-label="Automatic Appearance"><svg class="ic" aria-hidden="true"><use href="#t-auto"/></svg></label>
+                  <label><input type="radio" name="st-mode" value="light" aria-label="Light Appearance"><svg class="ic" aria-hidden="true"><use href="#t-sun"/></svg></label>
+                  <label><input type="radio" name="st-mode" value="dark" aria-label="Dark Appearance"><svg class="ic" aria-hidden="true"><use href="#t-moon"/></svg></label>
+                </div>
+                <div class="st-count" hidden>
+                  <button class="st-btn st-less" type="button" aria-label="Remove Color"><svg class="ic" aria-hidden="true"><use href="#t-minus"/></svg></button>
+                  <button class="st-btn st-more" type="button" aria-label="Add Color"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
+                </div>
                 <span class="handle"></span><span class="handle"></span><span class="handle"></span>
               </div>
-              <div class="st-row">
-                <button class="st-btn st-less" type="button" aria-label="Remove Color" hidden><svg class="ic" aria-hidden="true"><use href="#t-minus"/></svg></button>
-                <button class="st-btn st-more" type="button" aria-label="Add Color" hidden><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
-                <span class="st-swatches" role="group" aria-label="Themes" hidden></span>
+              <div class="st-row" hidden>
+                <button class="st-btn st-prev" type="button" aria-label="Previous Themes"><svg class="ic" aria-hidden="true"><use href="#i-back"/></svg></button>
+                <span class="st-swatches" role="group" aria-label="Themes"></span>
+                <button class="st-btn st-next" type="button" aria-label="More Themes"><svg class="ic" aria-hidden="true"><use href="#i-forward"/></svg></button>
               </div>
-              <div class="st-row st-dials" hidden>
-                <label class="st-grain"><span>Grain</span><input type="range" min="0" max="100" value="20" aria-label="Grain"></label>
-                <label class="st-dial"><span>Intensity</span><input type="range" min="0" max="100" value="70" aria-label="Intensity"><i aria-hidden="true"></i></label>
+              <div class="st-dials" hidden>
+                <div class="st-wave">
+                  <input type="range" min="0" max="100" value="70" aria-label="Intensity">
+                  <svg viewBox="0 0 224 64" preserveAspectRatio="none" aria-hidden="true"><path/></svg>
+                  <svg viewBox="0 0 224 64" preserveAspectRatio="none" aria-hidden="true"><path/></svg>
+                  <i aria-hidden="true"></i>
+                </div>
+                <div class="st-dial">
+                  <input type="range" min="0" max="100" value="20" aria-label="Grain">
+                  <svg viewBox="0 0 72 72" aria-hidden="true"></svg>
+                  <b aria-hidden="true"></b>
+                  <i aria-hidden="true"></i>
+                </div>
               </div>
             </div>
           </div>
@@ -819,7 +833,9 @@
         <symbol id="b-none" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.25"/><path d="m4.3 11.7 7.4-7.4"/></symbol>
         <symbol id="b-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.75"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M3.6 12.4l1.05-1.05M11.35 4.65l1.05-1.05"/></symbol>
         <symbol id="b-contrast" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="M8 2.25a5.75 5.75 0 0 1 0 11.5Z" fill="currentColor"/></symbol>
-        <symbol id="t-auto" viewBox="0 0 16 16"><rect x="2.25" y="3" width="11.5" height="10" rx="2"/><path d="M8 3v10M8 3h3.75a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H8Z" fill="currentColor"/></symbol>
+        <symbol id="t-auto" viewBox="0 0 16 16"><g fill="currentColor" stroke-width=".9"><path d="M6.6 3.9c.5 3.3 1.9 4.7 5.2 5.2-3.3.5-4.7 1.9-5.2 5.2-.5-3.3-1.9-4.7-5.2-5.2 3.3-.5 4.7-1.9 5.2-5.2Z"/><path d="M12.4 1.6c.25 1.5.85 2.1 2.3 2.35-1.45.25-2.05.85-2.3 2.35-.25-1.5-.85-2.1-2.3-2.35 1.45-.25 2.05-.85 2.3-2.35Z"/></g></symbol>
+        <symbol id="t-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.75" fill="currentColor"/><path d="M8 1.5v1.25M8 13.25v1.25M1.5 8h1.25M13.25 8h1.25M3.4 3.4l.9.9M11.7 11.7l.9.9M3.4 12.6l.9-.9M11.7 4.3l.9-.9"/></symbol>
+        <symbol id="t-moon" viewBox="0 0 16 16"><path fill="currentColor" d="M13.25 9.6A5.6 5.6 0 0 1 6.4 2.75a5.6 5.6 0 1 0 6.85 6.85Z"/></symbol>
         <symbol id="t-minus" viewBox="0 0 16 16"><path d="M3.25 8h9.5"/></symbol>
       </svg>
     </section>

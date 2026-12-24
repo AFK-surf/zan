@@ -165,101 +165,173 @@
     });
   }
 
-  // ── A Space's colors: CSS turns a point's place into its color ─────
-  // The starting points are said once, in the canvas's data-points (and here if that cannot be read);
-  // the computed style is never read back, so a frame before the CSS lands cannot leave them NaN.
+  // ── A Space's colors (space_theme.pion) ────────────────────────────
+  // A point's place on the wheel is its color: round it is the hue, out from the middle the depth. The points move
+  // linked, keeping their angles to one another. What is drawn is written as custom properties on the scene; nothing
+  // is read back from the computed style.
   var theme = section.querySelector(".try-theme");
   var win = theme.querySelector(".zn-theme");
   var canvas = theme.querySelector(".canvas");
   var handles = Array.prototype.slice.call(canvas.querySelectorAll(".handle"));
-  var START = [[0.62, 0.42], [0.06, 0.62], [0.88, 0.3]];
+  var TURN = 2 * Math.PI;
+  // each point as [hue, how far out], as the app lists them
   var PRESETS = [
-    [[0.62, 0.42], [0.06, 0.62], [0.88, 0.3]],
-    [[0.07, 0.36]],
-    [[0.42, 0.3], [0.52, 0.62]],
-    [[0.78, 0.22], [0.86, 0.55], [0.95, 0.3]],
-    [[0.17, 0.14], [0.24, 0.46]],
-    [[0.55, 0.74]],
-    [[0.68, 0.52], [0.6, 0.18]],
-    [[0.97, 0.48], [0.03, 0.22], [0.12, 0.5]],
-    [[0.3, 0.22], [0.82, 0.42]]
-  ];
-  var points = (function () {
-    var v = String(canvas.getAttribute("data-points") || "").trim().split(/\s+/).map(parseFloat);
-    return START.map(function (p, i) { return [clamp01(num(v[2 * i], p[0])), clamp01(num(v[2 * i + 1], p[1]))]; });
-  })();
-  var count = 3;
-  var picked = 0;
-  var dirty = [];
+    ["Paper", [[0.1, 0.09]]],
+    ["Blossom", [[0.93, 0.44]]],
+    ["Plum", [[0.83, 0.68]]],
+    ["Coral", [[0.99, 0.56]]],
+    ["Tangerine", [[0.06, 0.54]]],
+    ["Sunlight", [[0.13, 0.44]]],
+    ["Mint", [[0.42, 0.5]]],
+    ["Sky", [[0.55, 0.48]]],
+    ["Dusk", [[0.66, 0.86]]],
+    ["Sunset", [[0.06, 0.52], [0.94, 0.46], [0.78, 0.68]]],
+    ["Aurora", [[0.4, 0.58], [0.5, 0.5], [0.75, 0.64]]],
+    ["Lagoon", [[0.5, 0.44], [0.6, 0.62]]],
+    ["Peach", [[0.05, 0.32], [0.95, 0.32]]],
+    ["Midnight", [[0.62, 0.92], [0.72, 0.86]]]
+  ].map(function (p) { return { name: p[0], points: p[1].map(function (q) { return fromPolar(q[0] * TURN, q[1]); }) }; });
+  var PER_PAGE = 9;
+  // it starts with a sky blue and the two colors + brings to it, as poster.css has them
+  var points = [[0.55, 0.6], [0.55 + 150 / 360, 0.6], [0.55 + 210 / 360, 0.6]].map(function (q) { return fromPolar(q[0] * TURN, q[1]); });
+  var harmony = []; // each point's angle from the first
+  var intensity = 0.7;
   var paint = 0;
-  var drag = null; // { box, id } while a pointer holds a handle
+  var drag = null; // { box, id, i, dx, dy, link } while a pointer holds a handle
   var pressed = false;
+  var shelf = 0; // which nine themes show
+  var count = theme.querySelector(".st-count");
   var less = theme.querySelector(".st-less");
   var more = theme.querySelector(".st-more");
+  var row = theme.querySelector(".st-row");
+  var prev = theme.querySelector(".st-prev");
+  var next = theme.querySelector(".st-next");
   var swatches = theme.querySelector(".st-swatches");
   var dials = theme.querySelector(".st-dials");
 
+  function wrap(a) { return a - TURN * Math.round(a / TURN); }
+  function polar(p) { var x = (p[0] - 0.5) * 2, y = (p[1] - 0.5) * 2; return [Math.atan2(y, x), Math.sqrt(x * x + y * y)]; }
+  function fromPolar(a, r) { return [0.5 + 0.5 * r * Math.cos(a), 0.5 + 0.5 * r * Math.sin(a)]; }
   function pct(v) { return Math.round(v * 100) + "%"; }
-  function colorOf(p) { return "oklch(" + (0.93 - p[1] * 0.42).toFixed(3) + " 0.16 " + Math.round(p[0] * 360) + ")"; }
+
+  // Colors are [red, green, blue], each 0 to 1.
+  function rgb(h, s, l) {
+    function f(n) { var k = (n + h * 12) % 12; return l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1)); }
+    return [f(0), f(8), f(4)];
+  }
+  function mix(a, b, t) { return a.map(function (v, i) { return v + (b[i] - v) * t; }); }
+  function css(c) { return "rgb(" + c.map(function (v) { return Math.round(v * 255); }).join(" ") + ")"; }
+  function lum(c) {
+    var k = c.map(function (v) { return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });
+    return 0.2126 * k[0] + 0.7152 * k[1] + 0.0722 * k[2];
+  }
+  function ratio(a, b) { var x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); }
+  function hsl(p) {
+    var q = polar(p), h = q[0] / TURN, r = Math.min(1, q[1]);
+    return [h < 0 ? h + 1 : h, r < 0.22 ? 0.74 * r / 0.22 : 0.74, 0.92 - 0.48 * r];
+  }
+  function colorOf(p) { var c = hsl(p); return rgb(c[0], c[1], c[2]); }
+  // The frame takes some of a color, held back until the words on it (and on a selected row's wash) read at 4.5:1.
+  var LIGHT = { paper: 235 / 255, full: 0.64, ink: [85 / 255, 86 / 255, 91 / 255], wash: [14 / 255, 22 / 255, 30 / 255], by: 0.08, step: 0.02 };
+  var DARK = { paper: 27 / 255, full: 0.78, ink: [199 / 255, 199 / 255, 204 / 255], wash: [198 / 255, 207 / 255, 216 / 255], by: 0.22, step: -0.02 };
+  function frameOf(p, m) {
+    var c = hsl(p), paper = [m.paper, m.paper, m.paper], t = intensity * m.full, l = c[2], s = c[1], out;
+    if (m === DARK) { l = Math.min(l, 0.36); s *= 0.8; }
+    function reads() { return ratio(m.ink, out) >= 4.5 && ratio(m.ink, mix(out, m.wash, m.by)) >= 4.5; }
+    out = mix(paper, rgb(c[0], s, l), t);
+    while (!reads() && l > 0.14 && l < 0.94) { l += m.step; out = mix(paper, rgb(c[0], s, l), t); }
+    while (!reads() && t > 0) { t -= 0.01; out = mix(paper, rgb(c[0], s, l), Math.max(0, t)); }
+    return css(out);
+  }
+
   function flush() {
     paint = 0;
-    dirty.forEach(function (i) {
-      theme.style.setProperty("--x" + (i + 1), points[i][0].toFixed(3));
-      theme.style.setProperty("--y" + (i + 1), points[i][1].toFixed(3));
-      handles[i].setAttribute("aria-valuenow", Math.round(points[i][0] * 100));
-      handles[i].setAttribute("aria-valuetext", "Hue " + pct(points[i][0]) + ", depth " + pct(points[i][1]));
+    points.forEach(function (p, i) {
+      var n = i + 1, q = polar(p), c = hsl(p);
+      theme.style.setProperty("--x" + n, p[0].toFixed(4));
+      theme.style.setProperty("--y" + n, p[1].toFixed(4));
+      theme.style.setProperty("--c" + n, css(colorOf(p)));
+      theme.style.setProperty("--l" + n, frameOf(p, LIGHT));
+      theme.style.setProperty("--d" + n, frameOf(p, DARK));
+      handles[i].setAttribute("aria-valuenow", Math.round(c[0] * 100));
+      handles[i].setAttribute("aria-valuetext", "Hue " + pct(c[0]) + ", depth " + pct(Math.min(1, q[1])));
     });
-    dirty = [];
   }
-  function set(i, x, y) {
-    points[i] = [clamp01(num(x, points[i][0])), clamp01(num(y, points[i][1]))];
-    if (dirty.indexOf(i) < 0) dirty.push(i);
-    if (!paint) paint = requestAnimationFrame(flush);
-    marks();
-  }
-  function pick(i) {
-    picked = i;
-    handles.forEach(function (h, j) { h.classList.toggle("is-picked", j === i); });
-  }
-  function shown(n) {
-    count = n;
-    win.dataset.n = n;
-    handles.forEach(function (h, j) { h.hidden = j >= n; });
-    less.disabled = n <= 1;
-    more.disabled = n >= 3;
-    if (picked >= n) pick(n - 1);
-    marks();
-  }
+  function repaint() { if (!paint) paint = requestAnimationFrame(flush); }
+
   // The words over the scene's ground (the Space's colors) stay legible: cream where the ground behind them is deep,
   // ink where it is light. The ground at the left is the first color, with the second rising from the lower left
-  // when there are three (oklch lightness, as the colors are made).
+  // when there are three.
   var runEl = section.querySelector(".ev-run");
   function ink() {
-    var l1 = 0.93 - points[0][1] * 0.42;
-    var l = count === 3 ? 0.65 * l1 + 0.35 * (0.93 - points[1][1] * 0.42) : l1;
-    var word = l < 0.7 ? "light" : "dark";
+    var c = colorOf(points[0]);
+    if (points.length === 3) c = mix(c, colorOf(points[1]), 0.35);
+    var word = lum(c) < 0.24 ? "light" : "dark";
     if (theme.dataset.ink !== word) theme.dataset.ink = word;
     if (runEl && runEl.dataset.ink !== word) runEl.dataset.ink = word;
   }
-  // the swatch that is the theme as it stands is marked
-  function marks() {
-    ink();
+  // A button that has just gone out of use hands the focus to its other half.
+  function able(b, on, other) {
+    var had = !on && document.activeElement === b;
+    b.disabled = !on;
+    if (had) other.focus({ preventScroll: true });
+  }
+  // the points as they now stand; `kept` when only their places changed, and their angles are still the same
+  function put(list, kept) {
+    points = list;
+    if (!kept) harmony = points.map(function (p) { return wrap(polar(p)[0] - polar(points[0])[0]); });
+    win.dataset.n = points.length;
+    handles.forEach(function (h, j) { h.hidden = j >= points.length; });
+    less.disabled = more.disabled = false;
+    able(less, points.length > 1, more);
+    able(more, points.length < 3, less);
     swatches.querySelectorAll(".st-sw").forEach(function (b, k) {
-      var p = PRESETS[k];
-      var same = p.length === count && p.every(function (q, j) { return Math.abs(q[0] - points[j][0]) < 0.005 && Math.abs(q[1] - points[j][1]) < 0.005; });
-      b.setAttribute("aria-pressed", same);
+      var p = PRESETS[k].points;
+      b.setAttribute("aria-pressed", p.length === points.length && p.every(function (q, j) { return Math.abs(q[0] - points[j][0]) < 0.0005 && Math.abs(q[1] - points[j][1]) < 0.0005; }));
     });
+    ink();
+    repaint();
   }
-  // The handle's middle keeps 24pt of 340 in from the canvas's edge.
-  // (on a phone the canvas is wider than tall: each side keeps its own 24 of 340)
-  function at(box, e) {
-    var ex = box.width * 24 / 340, ey = box.height * 24 / 340;
-    return [(e.clientX - box.left - ex) / Math.max(1, box.width - 2 * ex), (e.clientY - box.top - ey) / Math.max(1, box.height - 2 * ey)];
+
+  // Moving one point moves the others with it: each keeps its angle to it, and goes out or in as it does.
+  function link(i) {
+    var ps = points.map(polar), rel = harmony.map(function (a) { return wrap(a - harmony[i]); });
+    var ref = ps[i][0];
+    if (ps[i][1] < 1e-4) {
+      ref = 0;
+      ps.reduce(function (best, p, j) { if (p[1] < best) return best; ref = wrap(p[0] - rel[j]); return p[1]; }, 1e-4);
+    }
+    return { i: i, rel: rel, from: ps.map(function (p) { return p[1]; }), at: ps.map(function (p, j) { return p[1] < 1e-4 ? wrap(ref + rel[j]) : p[0]; }), last: points[i], ref: ref };
   }
-  function end(e) {
-    if (!drag || e.pointerId !== drag.id) return;
-    drag = null;
-    canvas.classList.remove("is-dragging");
+  function move(k, x, y) {
+    var q = polar([num(x, k.last[0]), num(y, k.last[1])]), r = Math.min(1, q[1]);
+    if (r >= 1e-4) k.ref = q[0];
+    var to = fromPolar(k.ref, r);
+    var ds = 2 * Math.sqrt(Math.pow(to[0] - k.last[0], 2) + Math.pow(to[1] - k.last[1], 2));
+    if (ds < 1e-6) return;
+    // near the middle a small move is a big turn: the others follow round no faster than this
+    var reach = (2 + 8 * clamp01(r / 0.1)) * ds;
+    k.last = to;
+    put(points.map(function (p, j) {
+      if (j === k.i) { k.at[j] = k.ref; return to; }
+      var by = k.from[k.i] < 1e-4 ? 1 : Math.min(2, k.from[j] / k.from[k.i]);
+      var rj = clamp01(k.from[j] + by * (r - k.from[k.i]));
+      var turn = wrap(k.ref + k.rel[j] - k.at[j]), most = reach / Math.max(rj, 1e-4);
+      k.at[j] = wrap(k.at[j] + (rj < 1e-4 ? turn : Math.max(-most, Math.min(most, turn))));
+      return fromPolar(k.at[j], rj);
+    }), true);
+  }
+  function add() {
+    var p = polar(points[0]), r = p[1] < 0.12 ? 0.45 : p[1];
+    put([points[0]].concat((points.length === 1 ? [180] : [150, 210]).map(function (d) { return fromPolar(p[0] + d * TURN / 360, r); })));
+  }
+  function remove(i) {
+    var left = points.filter(function (_, j) { return j !== i; });
+    if (left.length === 2) {
+      var p = polar(left[0]), r = polar(left[1])[1];
+      left[1] = fromPolar(p[0] + Math.PI, p[1] >= 0.12 ? p[1] : r >= 0.12 ? r : 0.45);
+    }
+    put(left);
   }
 
   canvas.classList.add("is-js");
@@ -269,78 +341,144 @@
     h.setAttribute("aria-label", "Color " + (i + 1));
     h.setAttribute("aria-valuemin", 0);
     h.setAttribute("aria-valuemax", 100);
-    h.addEventListener("focus", function () { pick(i); });
     h.addEventListener("keydown", function (e) {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
       var d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
-      if (!d || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (d) move(link(i), points[i][0] + d[0] * 0.02, points[i][1] + d[1] * 0.02);
+      else if ((e.key === "Backspace" || e.key === "Delete") && i > 0) { remove(i); handles[i - 1].focus({ preventScroll: true }); }
+      else return;
       e.preventDefault();
-      set(i, points[i][0] + d[0] * 0.02, points[i][1] + d[1] * 0.02);
     });
-    dirty.push(i);
   });
-  PRESETS.forEach(function (p, k) {
+  PRESETS.forEach(function (p) {
     var b = document.createElement("button");
     b.type = "button";
     b.className = "st-sw";
-    b.setAttribute("aria-label", "Theme " + (k + 1));
-    var dot = document.createElement("i");
-    dot.style.setProperty("--sw", p.length > 1 ? "linear-gradient(135deg, " + colorOf(p[0]) + " 45%, " + colorOf(p[p.length - 1]) + ")" : colorOf(p[0]));
+    b.title = p.name;
+    b.setAttribute("aria-label", "Theme " + p.name);
+    var dot = document.createElement("i"), c = p.points.map(function (q) { return css(colorOf(q)); }), last = c[c.length - 1];
+    dot.style.setProperty("--sw", (c.length > 2 ? "linear-gradient(transparent, " + c[1] + "), " : "") + (c.length > 1 ? "linear-gradient(90deg, transparent, " + last + "), " : "") + c[0]);
     b.appendChild(dot);
-    b.addEventListener("click", function () {
-      p.forEach(function (q, j) { set(j, q[0], q[1]); });
-      shown(p.length);
-    });
+    b.addEventListener("click", function () { put(p.points.slice()); });
     swatches.appendChild(b);
   });
-  less.addEventListener("click", function () { if (count > 1) shown(count - 1); });
-  more.addEventListener("click", function () {
-    if (count >= 3) return;
-    // a new point comes in where the last one left it
-    shown(count + 1);
-    pick(count - 1);
-  });
-  dials.querySelectorAll("input").forEach(function (r) {
-    var name = r.closest(".st-dial") ? "--int" : "--grain";
-    function say() { theme.style.setProperty(name, (clamp01(num(+r.value / 100, 0))).toFixed(2)); }
-    r.addEventListener("input", say);
-    say();
-  });
-  flush();
-  pick(0);
-  shown(3);
-  less.hidden = more.hidden = swatches.hidden = dials.hidden = false;
+  function turnTo(n) {
+    shelf = n;
+    swatches.querySelectorAll(".st-sw").forEach(function (b, k) { b.hidden = Math.floor(k / PER_PAGE) !== shelf; });
+    prev.disabled = next.disabled = false;
+    able(prev, shelf > 0, next);
+    able(next, (shelf + 1) * PER_PAGE < PRESETS.length, prev);
+  }
+  prev.addEventListener("click", function () { turnTo(shelf - 1); });
+  next.addEventListener("click", function () { turnTo(shelf + 1); });
+  less.addEventListener("click", function () { if (points.length > 1) remove(points.length - 1); });
+  more.addEventListener("click", function () { if (points.length < 3) add(); });
 
-  // A press on a handle takes it; a mouse press on the open canvas brings the
-  // picked handle there. A finger on the open canvas still scrolls the page.
+  // Intensity: the wave stands taller as it goes up.
+  var wave = dials.querySelector(".st-wave"), strength = wave.querySelector("input");
+  function sayIntensity() {
+    intensity = clamp01(num(+strength.value / 100, 0));
+    var d = "";
+    for (var i = 0; i <= 140; i++) d += (i ? "L" : "M") + (8 + 208 * i / 140).toFixed(2) + " " + (32 - (2.2 + 3.2 * intensity) * Math.sin(i / 140 * 6.5 * TURN)).toFixed(2);
+    wave.querySelectorAll("path").forEach(function (p) { p.setAttribute("d", d); });
+    theme.style.setProperty("--int", intensity.toFixed(2));
+    repaint();
+  }
+  strength.addEventListener("input", sayIntensity);
+
+  // Grain: turned round the dial. The range under it has the keys and what is read out.
+  var dial = dials.querySelector(".st-dial"), grain = dial.querySelector("input"), SWEEP = 342 / 360 * TURN;
+  for (var g = 0; g < 20; g++) {
+    var tick = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    tick.setAttribute("cx", (36 + 31 * Math.sin(g * TURN / 20)).toFixed(2));
+    tick.setAttribute("cy", (36 - 31 * Math.cos(g * TURN / 20)).toFixed(2));
+    tick.setAttribute("r", 2.25);
+    dial.querySelector("svg").appendChild(tick);
+  }
+  function sayGrain() {
+    var v = clamp01(num(+grain.value / 100, 0));
+    theme.style.setProperty("--grain", v.toFixed(2));
+    dial.querySelectorAll("circle").forEach(function (t, i) { t.classList.toggle("is-lit", v > 0 && i / 19 <= v + 1e-4); });
+  }
+  function setGrain(v) { grain.value = Math.round(clamp01(v) * 100); sayGrain(); }
+  grain.addEventListener("input", sayGrain);
+  var turning = null; // { id, a, v, box } while a pointer turns it
+  function angle(e) {
+    var x = e.clientX - turning.box.left - turning.box.width / 2, y = e.clientY - turning.box.top - turning.box.height / 2;
+    return x * x + y * y > 4 ? Math.atan2(x, -y) : null;
+  }
+  dial.addEventListener("pointerdown", function (e) {
+    if (e.button || turning) return;
+    e.preventDefault();
+    grain.focus({ preventScroll: true, focusVisible: false });
+    dial.setPointerCapture(e.pointerId);
+    turning = { id: e.pointerId, a: null, v: +grain.value / 100, box: dial.getBoundingClientRect() };
+    turned(e);
+  });
+  function turned(e) {
+    if (!turning || e.pointerId !== turning.id) return;
+    var a = angle(e);
+    if (a === null) return;
+    // across twelve o'clock it stays at the end it came to
+    if (turning.a !== null) turning.v += wrap(a - turning.a) / SWEEP;
+    else { var cw = a < 0 ? a + TURN : a; turning.v = cw > SWEEP ? (turning.v >= 0.5 ? 1 : 0) : cw / SWEEP; }
+    turning.a = a;
+    setGrain(turning.v);
+  }
+  function let_go(e) { if (turning && e.pointerId === turning.id) turning = null; }
+  dial.addEventListener("pointermove", turned);
+  ["pointerup", "pointercancel", "lostpointercapture"].forEach(function (t) { dial.addEventListener(t, let_go); });
+
+  sayIntensity();
+  sayGrain();
+  turnTo(0);
+  put(points);
+  cancelAnimationFrame(paint);
+  flush();
+  count.hidden = row.hidden = dials.hidden = false;
+
+  // A press on a handle takes it where it is held; one on the open canvas (a mouse's) takes the handle beside it, or
+  // brings the first one there. A finger on the open canvas still scrolls the page, and a tap brings the first one.
+  function place(box, e, dx, dy) {
+    var w = 2 * parseFloat(getComputedStyle(canvas).getPropertyValue("--wheel"));
+    return [0.5 + (e.clientX + dx - box.left - box.width / 2) / w, 0.5 + (e.clientY + dy - box.top - box.height / 2) / w];
+  }
   canvas.addEventListener("pointerdown", function (e) {
     pressed = false;
-    if (e.button || drag) return;
-    var i = handles.indexOf(e.target);
+    if (e.button || drag || e.target.closest(".st-modes, .st-count")) return;
+    var i = handles.indexOf(e.target), near = 26;
     if (i < 0 && e.pointerType !== "mouse") return;
     e.preventDefault();
-    if (i < 0) i = picked;
-    handles[i].focus({ preventScroll: true });
-    pick(i);
-    drag = { box: canvas.getBoundingClientRect(), id: e.pointerId };
+    var mids = handles.map(function (h) { var b = h.getBoundingClientRect(); return [b.left + b.width / 2 - e.clientX, b.top + b.height / 2 - e.clientY]; });
+    if (i < 0) points.forEach(function (_, j) { var d = Math.hypot(mids[j][0], mids[j][1]); if (d <= near) { near = d; i = j; } });
+    var open = i < 0;
+    if (open) i = 0;
+    handles[i].focus({ preventScroll: true, focusVisible: false });
+    drag = { box: canvas.getBoundingClientRect(), id: e.pointerId, dx: open ? 0 : mids[i][0], dy: open ? 0 : mids[i][1], link: link(i) };
     pressed = true;
     canvas.setPointerCapture(e.pointerId);
     canvas.classList.add("is-dragging");
-    if (e.target === canvas) { var p = at(drag.box, e); set(i, p[0], p[1]); }
+    if (open) held(e);
   });
-  canvas.addEventListener("pointermove", function (e) {
+  function held(e) {
     if (!drag || e.pointerId !== drag.id) return;
-    var p = at(drag.box, e);
-    set(picked, p[0], p[1]);
-  });
+    var p = place(drag.box, e, drag.dx, drag.dy);
+    move(drag.link, p[0], p[1]);
+  }
+  function end(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    drag = null;
+    canvas.classList.remove("is-dragging");
+  }
+  canvas.addEventListener("pointermove", held);
   canvas.addEventListener("pointerup", end);
   canvas.addEventListener("pointercancel", end);
   canvas.addEventListener("lostpointercapture", end);
-  // A tap on the open canvas moves the picked handle there.
   canvas.addEventListener("click", function (e) {
     if (pressed) { pressed = false; return; }
     if (e.target !== canvas || !e.detail) return;
-    var p = at(canvas.getBoundingClientRect(), e);
-    set(picked, p[0], p[1]);
+    var p = place(canvas.getBoundingClientRect(), e, 0, 0);
+    move(link(0), p[0], p[1]);
   });
 
   // ── Boost: the site's color, Zap, and Reset (boosts.pion) ──────────
