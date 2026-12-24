@@ -2407,6 +2407,7 @@ fn zan_site_data_url(url : String) -> String {
 pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // Escape returns to the live trigger, with the focus visibility of its opening input.
   let menu_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let space_menu_from_header : signals::Signal[Bool] = signals::signal(false)
   // Only a composed Windows surface clips its children to host-supplied radii.
   let card_radii = fn() -> (Double, Double) {
     if store.composed.get().unwrap_or(false) { store.flyout_radii.get() } else { (0.0, 0.0) }
@@ -2583,36 +2584,52 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
     }),
     on_list_blank_menu: Some(fn(list : view::View, m : view::Menu) -> Unit {
+      space_menu_from_header.set(false)
       if zan_open_space_menu(store, m.wx, m.wy) {
         menu_opener.v = Some((list.id(), false))
         store.begin_popup("space", store.context_menu_target_id.untracked(), list, root, m.wx, m.wy, false)
       }
     }),
-    on_space_header_click: Some(fn() {
-      (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+    // The Space header asked for its menu, by a secondary press or by the keys on it (the Menu key, Shift+F10): hung
+    // where it was asked (the keys asking again for the one that is open close it: zan_menu_toggles). Escape gives
+    // the keys back to the header, seen on it only where the keys opened the menu.
+    on_space_header_menu: Some(fn(head : view::View, m : view::Menu) -> Unit {
+      let by_keys = m.by == view::MenuBy::Keys
+      space_menu_from_header.set(false)
+      if zan_menu_toggles(store, "space", zan_effective_space_id(store.snapshot.untracked()), by_keys) {
+        store.close_context_menu()
+        return
+      }
+      if zan_open_space_menu(store, m.wx, m.wy) {
+        menu_opener.v = Some((head.id(), by_keys))
+        store.begin_popup("space", store.context_menu_target_id.untracked(), head, root, m.wx, m.wy, by_keys,
+          back=Some(fn() { head.alive() && head.ask_focus(visible=by_keys) }))
+      }
     }),
     on_space_menu: Some(fn(button : view::View, by_keys : Bool) -> Unit {
       // (its own menu open, pressed again: closed. Another Space's, opened from that one's icon in the foot, gives
       // way to it)
       if store.context_menu_kind.untracked() == "space" &&
           store.context_menu_target_id.untracked() == zan_effective_space_id(store.snapshot.untracked()) {
+        space_menu_from_header.set(false)
         store.close_context_menu()
         return
       }
       let (x, y, w, h) = button.placed_window_now()
       if zan_open_space_menu(store, x + w / 2.0, y + h + 4.0) {
+        space_menu_from_header.set(true)
         menu_opener.v = Some((button.id(), by_keys))
         store.begin_popup("space", store.context_menu_target_id.untracked(), button, root, x + w / 2.0, y + h + 4.0, by_keys)
       }
     }),
-    // (the header is lit for the menu of the Space it names: one opened for another Space, from its icon in the foot,
-    // leaves it as it is)
+    // Only keep the header / `...` button lit when the Space menu was opened from that `...` button itself.
     space_menu_open: Some(fn() {
-      store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == (model.active_space_id)()
+      space_menu_from_header.get() && store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == (model.active_space_id)()
     }),
     // A Space's icon in the foot asked for its menu: that Space's, hung where it was asked (the keys asking again
     // for the one that is open close it: zan_menu_toggles). Escape gives the keys back to the icon.
     on_space_icon_menu: Some(fn(sid : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+      space_menu_from_header.set(false)
       if zan_menu_toggles(store, "space", sid, by_keys) {
         store.close_context_menu()
         return

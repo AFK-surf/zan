@@ -156,7 +156,8 @@ test "space icon menu: a secondary press on a Space's icon in the foot opens tha
         }
         lg::set_dark(Some(false))
       }
-      debug_assert(!has("Space Options for Work"), "the header at rest")
+      let head = t.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
+      debug_assert(!has("Space Options for Work") && !sim_head_lit(t, head), "the header at rest")
       // Another Space's: what is done for a Space from anywhere, and none of what is done in the sidebar itself.
       let _ = sim_open(t, store, "Home", "s1")
       for row in ["Edit Theme Color…", "Manage Spaces…", "Delete Space"] {
@@ -175,9 +176,9 @@ test "space icon menu: a secondary press on a Space's icon in the foot opens tha
       t.run_for(250.0)
       guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
       debug_assert(store.context_menu_kind.get() == "" && t.get(view::Role::Button, label="Space Home").focused && !tree.focused_now().1, "Escape returns to the icon without a ring")
-      // The window's own Space's icon: the same menu as its header's, the header lit as for it.
+      // The window's own Space's icon: the same menu as its header's, the header far from it left at rest.
       let _ = sim_open(t, store, "Work", "s0")
-      debug_assert(has("Space Options for Work"), "the header lit for its own Space's menu")
+      debug_assert(!has("Space Options for Work") && !sim_head_lit(t, head), "the header at rest, not lit, for its own Space's menu opened from the icon")
       for row in ["Rename…", "Edit Theme Color…", "Change Icon…", "New Folder", "Manage Spaces…", "Delete Space"] {
         debug_assert(has(row), "its own Space's menu: row " + row)
       }
