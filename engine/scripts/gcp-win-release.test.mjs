@@ -92,14 +92,16 @@ test("renderVmStartupScript includes all zanOwnedDirs, passes bash -n, and has n
   // The build log records which git the builder used and its line-ending setting, and the gn check verdict whether it passed or not.
   assert.ok(rendered.includes('echo "BUILDER_GIT path=$(command -v git) version=$(git --version)"'));
   assert.ok(rendered.includes('echo "BUILDER_GIT core.autocrlf=$(git config --show-origin core.autocrlf || echo unset)"'));
-  // gn check runs right after gn gen and before any compile; a failure prints the verdict and the first 40 lines, then stops the build.
-  const gnCheck = 'if gn check out/Release //chrome/browser/ui/zan:* > /tmp/gn_check.log 2>&1; then\n  echo "GN_CHECK_ZAN=ok"\n  head -n 40 /tmp/gn_check.log\nelse\n  echo "GN_CHECK_ZAN=failed"\n  head -n 40 /tmp/gn_check.log\n  exit 1\nfi\n';
+  // gn check runs right after gn gen and before any compile; a failure prints the verdict and all of its output, then stops the build.
+  const gnCheck = 'if gn check out/Release //chrome/browser/ui/zan:* > /tmp/gn_check.log 2>&1; then\n  echo "GN_CHECK_ZAN=ok"\n  head -n 40 /tmp/gn_check.log\nelse\n  echo "GN_CHECK_ZAN=failed"\n  cat /tmp/gn_check.log\n  exit 1\nfi\n';
   assert.ok(rendered.includes(`gn gen out/Release\n${gnCheck}`));
   assert.ok(rendered.indexOf(gnCheck) < rendered.indexOf("autoninja -C out/Release"));
   for (const [status, verdict, compiled] of [[0, "GN_CHECK_ZAN=ok", true], [1, "GN_CHECK_ZAN=failed", false]]) {
-    const r = spawnSync("bash", ["-c", `set -euo pipefail\ngn() { echo "gn says $1"; return ${status}; }\n${gnCheck}echo COMPILE\n`], { encoding: "utf8" });
+    const r = spawnSync("bash", ["-c", `set -euo pipefail\ngn() { echo "gn says $1"; seq 1 60; return ${status}; }\n${gnCheck}echo COMPILE\n`], { encoding: "utf8" });
     assert.equal(r.status, status);
     assert.ok(r.stdout.startsWith(`${verdict}\ngn says check\n`), r.stdout);
+    // A pass keeps the log short; a failure is printed whole, since the builder is deleted and this log is all that is left.
+    assert.equal(r.stdout.split("\n").includes("60"), status !== 0, r.stdout);
     assert.equal(r.stdout.includes("COMPILE"), compiled);
   }
   for (const dir of surface.zanOwnedDirs) {
