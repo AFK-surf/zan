@@ -206,7 +206,7 @@ test("a live release ahead of CHANGELOG.md deploys with a warning; one that matc
 test("the reserved placeholder release 0.0.0 is no live release", () => {
   const r = runGateCli({ changelog: "# Changelog\n\n## [0.5.16] - 2026-12-21\n", latest: feed("0.0.0"), forceDeploy: true });
   assert.notEqual(r.code, 0);
-  assert.match(r.stderr, /DEPLOY_GATE_ERROR: cannot read the live release at data:.*0\.0\.0 is the placeholder/);
+  assert.match(r.stderr, /DEPLOY_GATE_ERROR: cannot read the live release at data:.*is no release the page takes \(one version other than 0\.0\.0/);
 });
 
 test("the release the gate read is handed on in a file, only when it says deploy", () => {
@@ -278,4 +278,61 @@ test("a deploy asked for by a release waits for the feed to name that release, a
     assert.match(r.out, /DEPLOY_GATE_ERROR: the live release at \S+ is 0\.5\.15 after 4 looks; release 0\.5\.16 was expected/);
     assert.equal(asked(), 1 + 4);
   });
+});
+
+test("a number written with a leading zero is no version: one version has one spelling, here and on the page", () => {
+  for (const v of ["0.5.023", "0.05.2", "01.0.0", "1.0.0-rc.02", "1.0.0-01"]) {
+    assert.throws(() => compareVersions(v, "0.5.24"), /invalid left version/, v);
+  }
+  assert.equal(compareVersions("1.0.0-rc.0", "1.0.0-0a"), 1);
+});
+
+test("a version number past the safe integer range is refused, not compared as its rounding", () => {
+  assert.throws(() => compareVersions("1.0.0-rc.9007199254740993", "1.0.0-rc.9007199254740992"), /not a safe integer/);
+  assert.throws(() => compareVersions("0.9007199254740993.0", "0.5.16"), /not a safe integer/);
+  assert.equal(compareVersions("1.0.0-rc.9007199254740991", "1.0.0-rc.9007199254740990"), 1);
+});
+
+// pages.yml's gate step, run as it is written, on a manual or release-asked deploy.
+function runGateStep({ live, expected = "", cloudflare = "true" }) {
+  const yml = fs.readFileSync(path.join(root, ".github/workflows/pages.yml"), "utf8");
+  const block = /^      - name: Decide whether to deploy\n(?:        [^\n]*\n)+?        run: \|\n((?:          [^\n]*\n|\n)+)/m.exec(yml)[1].replace(/^ {10}/gm, "");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gate-step-"));
+  try {
+    for (const f of ["script.sh", "output", "summary"]) fs.writeFileSync(path.join(dir, f), f === "script.sh" ? block : "");
+    const proc = spawnSync("bash", [path.join(dir, "script.sh")], {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        ...process.env, SHOULD_DEPLOY_RETRY_MS: "1", GITHUB_EVENT_NAME: "workflow_dispatch", RUNNER_TEMP: dir,
+        GITHUB_OUTPUT: path.join(dir, "output"), GITHUB_STEP_SUMMARY: path.join(dir, "summary"),
+        LATEST_URL: feed(live), EXPECTED_VERSION: expected, FORCE_DEPLOY: "false", CLOUDFLARE_SET: cloudflare,
+      },
+    });
+    return { code: proc.status, out: proc.stdout + proc.stderr, output: fs.readFileSync(path.join(dir, "output"), "utf8") };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("pages.yml: a deploy a release asked for fails where an ordinary run skips quietly", { skip: process.platform === "win32" }, () => {
+  // (this repository's CHANGELOG.md is ahead of 0.0.1 and behind 999.0.0)
+  const prep = runGateStep({ live: "0.0.1" });
+  assert.equal(prep.code, 0, prep.out);
+  assert.match(prep.out, /::notice::SKIP_DEPLOY/);
+  assert.equal(prep.output, "deploy=false\n");
+  const asked = runGateStep({ live: "0.0.1", expected: "0.0.1" });
+  assert.equal(asked.code, 1, asked.out);
+  assert.match(asked.out, /::error::release 0\.0\.1 asked for this deploy: SKIP_DEPLOY/);
+
+  const noKeys = runGateStep({ live: "999.0.0", cloudflare: "false" });
+  assert.equal(noKeys.code, 0, noKeys.out);
+  assert.equal(noKeys.output, "deploy=false\n");
+  const askedNoKeys = runGateStep({ live: "999.0.0", expected: "999.0.0", cloudflare: "false" });
+  assert.equal(askedNoKeys.code, 1, askedNoKeys.out);
+  assert.match(askedNoKeys.out, /::error::release 999\.0\.0 asked for this deploy: CLOUDFLARE_API_TOKEN/);
+
+  const go = runGateStep({ live: "999.0.0", expected: "999.0.0" });
+  assert.equal(go.code, 0, go.out);
+  assert.equal(go.output, "deploy=true\n");
 });

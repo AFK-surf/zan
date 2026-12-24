@@ -1,4 +1,4 @@
-import { fromLatestEnvelope } from "../public/release.js";
+import { VERSION_RE, compareVersions, fromLatestEnvelope } from "../public/release.js";
 
 // Cache just the validated envelope, never a previous deployment's HTML or headers.
 async function latest(context) {
@@ -41,6 +41,9 @@ function inject(html, release) {
   const end = html.indexOf("<!-- /downloads -->", start);
   if (start < 0 || end < 0) return null;
   let fragment = html.slice(start, end);
+  // A feed behind the release this deployment was written with is stale: the page keeps its own links.
+  const own = /<span class="version">Version ([^<]*)<\/span>/.exec(fragment)?.[1];
+  if (VERSION_RE.test(own) && compareVersions(release.version, own) < 0) return null;
   const fields = [
     [/data-platform="macos" href="[^"]*"/, `data-platform="macos" href="${release.macos.url}"`],
     [/data-platform="windows" href="[^"]*"/, `data-platform="windows" href="${release.windows.url}"`],
