@@ -217,6 +217,9 @@ cp.execFileSync = (cmd, args, options) => {
         throw new Error("fixture: delta tool crashed");
       }
       const isWin = arg("--platform") === "win32-x64";
+      if (SCENARIO.startsWith("win-delta-size-") && isWin && arg("--from-version") === "0.3.8") {
+        return { "win-delta-size-missing": "{}", "win-delta-size-zero": '{"DeltaSize":0}', "win-delta-size-text": '{"DeltaSize":"1"}' }[SCENARIO];
+      }
       // win-delta-too-large: the zip is 7 bytes, 4/5 of it 5.
       const DeltaSize = isWin && winDeltaOverSetup ? 6 : isWin && SCENARIO === "win-delta-too-large" ? 5 : 1;
       return JSON.stringify({ DeltaSize, DeltaSHA256: digest(fs.readFileSync(arg("--out"))) });
