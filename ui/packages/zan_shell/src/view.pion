@@ -1905,20 +1905,25 @@ fn build_create_menu_rows(
   kind_by : () -> String,
   close : () -> Unit,
   action_store~ : () -> SidebarStore = fn() { store },
+  field_close~ : Option[() -> Unit] = None,
 ) -> Unit {
+  let close_to_field = match field_close {
+    Some(f) => f
+    None => close
+  }
   // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
   body.show(fn() { kind_by() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
     let _ = cm.gap(view::Live::Is(CTX_ROW_GAP))
     cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
       sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
         let sb = action_store()
-        close(); sb.library_open.set(false); zan_close_inline_creators(sb)
+        close_to_field(); sb.library_open.set(false); zan_close_inline_creators(sb)
         zan_open_create_space(sb)
       })
     })
     sidebar_ctx_row(cm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
       let sb = action_store()
-      close()
+      close_to_field()
       zan_open_new_folder(sb)
     })
     sidebar_ctx_divider(cm)

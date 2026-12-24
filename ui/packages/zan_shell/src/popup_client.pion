@@ -356,6 +356,10 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
   let close = fn(reason : String) {
     if store.popup.surface.untracked() is Some(menu) { (store.invoke)("popupClose", menu.message(reason, None)) }
   }
+  // (a row that opens a field in the sidebar: the keys are this window's, the host's to send there as it closes)
+  let field_close = Some(fn() {
+    if store.popup.surface.untracked() is Some(menu) { (store.invoke)("popupClose", menu.field_close()) }
+  })
   // Re-install the combined keymap whenever a native `app` popup opens on this reused overlay root:
   // `shell_frame.pion` overwrites `tree.keymap` when the Omnibox mounts, so we re-apply both `PopupAppMenu`
   // and `OmniboxField` context bindings on each `app` popup open so neither ever wipes the other.
@@ -396,7 +400,7 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
     extra_rows=Some(fn(body : view::View, _max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
       let keys = fn() { match current() { Some(m) => m.keyboard; None => false } }
       build_essential_menu_rows(body, store, kind_by, target_by, fn() { close("action") }, action_store~)
-      build_create_menu_rows(body, store, kind_by, fn() { close("action") }, action_store~)
+      build_create_menu_rows(body, store, kind_by, fn() { close("action") }, action_store~, field_close~)
       build_space_menu_rows(body, root, store, kind_by, target_by,
         keys,
         fn() {
@@ -417,6 +421,7 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
         },
         close_menu=Some(fn() { close("action") }),
         action_store~,
+        field_close~,
       )
       build_download_menu_rows(body, root, store, kind_by, target_by,
         keys, fn() { close("action") }, action_store~)
@@ -424,6 +429,7 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
     anchors_all=true,
     own_window=true,
     action_store~,
+    field_close~,
     // (the window hangs its card `shadow` pt in from its edges at the point the host placed it beside the anchor: the card
     // unfolds from that anchor's point of it, below the pointer or flipped above it alike)
     pivot_by=Some(fn() {

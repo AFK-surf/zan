@@ -184,7 +184,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void OnStageTimeout();
   bool HideInternal(bool restore_member_focus, bool externally_hidden = false);
   void HideIfFocusMovedToBrowser(uint64_t revision);
-  bool ClosePopup(const std::string& reason);
+  bool ClosePopup(const std::string& reason, bool field_in_sidebar = false);
   PopupOwner popup_owner_;
   void InvalidatePopupSurface();
   void ReleasePopupKeyboard(bool to_sidebar);

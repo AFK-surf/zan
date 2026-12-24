@@ -136,8 +136,17 @@ struct PopupOwner {
     focus = PopupFocusReturn::kNone;
   }
 
-  bool ShouldRestoreFocus(std::string_view reason, bool owns_focus) const {
-    return generation > 0 && reason == "escape" && owns_focus;
+  // Escape hands the keys back to where they were before the menu. A row that
+  // opened a field in the sidebar sends them there with its own close.
+  PopupFocusReturn FocusAfterClose(std::string_view reason,
+                                   bool field_in_sidebar,
+                                   bool owns_focus) const {
+    if (generation <= 0 || !owns_focus)
+      return PopupFocusReturn::kNone;
+    if (reason == "escape")
+      return focus;
+    return reason == "action" && field_in_sidebar ? PopupFocusReturn::kSidebar
+                                                  : PopupFocusReturn::kNone;
   }
 
   bool Matches(const PopupOrigin& candidate,

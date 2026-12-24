@@ -254,6 +254,22 @@ struct PopupCloseParams {
   reason : String
 }
 
+/// `popupClose`'s of a row that opened a field in the sidebar: the popup's window holds the keys, and the host sends
+/// them to the sidebar as it closes (a host that does not know `focus` closes as for any action).
+#derive(Json)
+#json(rename_all = "camelCase")
+struct PopupFieldCloseParams {
+  window_id : String
+  popup_id : String
+  generation : Int
+  reason : String
+  focus : String
+}
+
+fn PopupMenuState::field_close(self : PopupMenuState) -> String {
+  json::to_string(PopupFieldCloseParams::{ window_id: self.window_id, popup_id: self.id, generation: self.generation, reason: "action", focus: "sidebar" })
+}
+
 fn popup_message(window : String, id : String, gen : Int, reason : String, bounds : Option[PopupRect]) -> String {
   match bounds {
     Some(rect) => json::to_string(PopupUpdateParams::{ window_id: window, popup_id: id, generation: gen, bounds_local_dip: rect })
