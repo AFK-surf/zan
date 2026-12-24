@@ -281,7 +281,6 @@ struct DrmStoragePolicy {
   bool persistent = false;
   bool allow_cookie_sync_from_profile = false;
   bool allow_cookie_writeback_to_profile = false;
-  bool destroy_on_tab_close = true;
   std::string profile_storage_id;
 };
 
@@ -297,7 +296,6 @@ inline DrmStoragePolicy ComputeDrmStoragePolicy(bool is_otr,
       .persistent = true,
       .allow_cookie_sync_from_profile = true,
       .allow_cookie_writeback_to_profile = true,
-      .destroy_on_tab_close = false,
       .profile_storage_id = std::string(profile_id),
   };
 }

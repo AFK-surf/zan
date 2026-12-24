@@ -112,6 +112,9 @@ class FakeSurface final : public DrmInvarSurface {
     log_->opens.push_back(open);
   }
   void Close(uint64_t) override { log_->calls.push_back("close"); }
+  void DropPartition(std::string_view partition) override {
+    log_->calls.push_back("drop " + std::string(partition));
+  }
   void Command(uint64_t, DrmInvarCommand command, std::string_view url, double number) override {
     log_->calls.push_back("command " + std::to_string(static_cast<int>(command)) + " " +
                           std::string(url) + " " + std::to_string(static_cast<int>(number * 100)));
@@ -169,7 +172,6 @@ DrmStoragePolicy ProfileStorage(std::string_view id) {
   s.persistent = true;
   s.allow_cookie_sync_from_profile = true;
   s.allow_cookie_writeback_to_profile = true;
-  s.destroy_on_tab_close = false;
   s.profile_storage_id = std::string(id);
   return s;
 }
@@ -188,14 +190,14 @@ void TestAttachRefusals() {
   Delegate d;
   {
     Log log;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 1);
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
     check(!host.Attach(nullptr, Params(1, ProfileStorage("p")), &d), "no parent view: refused");
     check(log.calls.empty(), "a refused attach creates nothing");
     check(!host.IsAlive(), "not alive");
   }
   {
     Log log;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 1);
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
     DrmContainerCreateParams p = Params(1, ProfileStorage("p"));
     p.backend = DrmContainerBackend::kWebKitFairPlay;
     check(!host.Attach(&g_parent, p, &d), "another platform's backend: refused");
@@ -204,7 +206,7 @@ void TestAttachRefusals() {
   {
     Log log;
     log.create_ok = false;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 1);
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
     check(!host.Attach(&g_parent, Params(1, ProfileStorage("p")), &d), "no system web view: refused");
     check(log.Count("open") == 0 && log.Count("place") == 0, "nothing opened or placed");
     log.Run();
@@ -212,7 +214,7 @@ void TestAttachRefusals() {
   }
   {
     Log log;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 1);
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
     check(!host.Attach(&g_parent, Params(kDrmInvarMaxGeneration + 1, ProfileStorage("p")), &d) &&
               !host.Attach(&g_parent, Params(uint64_t{1} << 40, ProfileStorage("p")), &d),
           "a generation the surface cannot name: refused, never truncated");
@@ -224,7 +226,7 @@ void TestAttachRefusals() {
 void TestActivationOnceAndNeverInsideACall() {
   Log log;
   Delegate d;
-  DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 1);
+  DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
   check(host.Attach(&g_parent, Params(7, ProfileStorage("p")), &d), "attached");
   check(host.IsAlive(), "alive");
   check(log.calls.size() == 4 && log.calls[1] == "place 800x600 hidden", "placed hidden before it opens");
@@ -277,12 +279,22 @@ void TestActivationOnceAndNeverInsideACall() {
             (kDrmInvarNoMute | kDrmInvarNoFocus | kDrmInvarNoBypassCacheReload) &&
             (kDrmInvarUnsupported & kDrmInvarNoRendererCrash) != 0,
         "and kept for whoever decides whether the container may be turned on");
+  check((kDrmInvarUnsupported & kDrmInvarNoBackForward) != 0 && kDrmInvarUnsupported == 4095u,
+        "nor is whether the page can go back or forward said to be told, until its wiring and tests are in");
+  check(kDrmInvarBlocksMasterSwitch ==
+            (kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoFocus | kDrmInvarNoBackForward |
+             kDrmInvarNoRendererCrash | kDrmInvarNoShortcuts | kDrmInvarNoUnspecifiedSameSite |
+             kDrmInvarNoCookieReport | kDrmInvarNoCookieReconcile) &&
+            (kDrmInvarUnsupported & kDrmInvarBlocksMasterSwitch) == kDrmInvarBlocksMasterSwitch,
+        "and hidden loading, muting, focus, back/forward, a page's crash, shortcuts and cookies (the initial ones "
+        "written as they are, an unspecified SameSite among them, the others deleted and read back, and their "
+        "changes reported) are what the master switch waits for: seven required items in nine bits, all still undone");
 }
 
 void TestNothingAfterDetachAndDetachInsideACallback() {
   Log log;
   Delegate d;
-  DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 1);
+  DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
   check(host.Attach(&g_parent, Params(4, ProfileStorage("p")), &d), "attached");
   d.detach_on_activated = &host;
   host.OnSurfaceActivated(4, true, "");
@@ -308,7 +320,7 @@ void TestFailureBeforeAndAfterActivation() {
   {
     Log log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 1);
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
     check(host.Attach(&g_parent, Params(2, ProfileStorage("p")), &d), "attached");
     host.OnSurfaceFailed(2, DrmInvarFailure::kBrowserExited);
     host.OnSurfaceActivated(2, true, "");
@@ -321,7 +333,7 @@ void TestFailureBeforeAndAfterActivation() {
     // An activation the surface itself failed, and its web view ending after: never a crash.
     Log log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 1);
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
     check(host.Attach(&g_parent, Params(2, ProfileStorage("p")), &d), "attached");
     host.OnSurfaceActivated(2, false, "no_system_web_view");
     log.Run();
@@ -341,7 +353,7 @@ void TestFailureBeforeAndAfterActivation() {
   {
     Log log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 1);
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
     check(host.Attach(&g_parent, Params(2, ProfileStorage("p")), &d), "attached");
     host.OnSurfaceActivated(2, true, "");
     host.OnSurfaceFailed(2, DrmInvarFailure::kBrowserExited);
@@ -369,7 +381,7 @@ void TestCookiesStayWhereTheyBelong() {
   {
     Log log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 9);
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
     DrmContainerCreateParams p = Params(1, ProfileStorage("Profile 1"));
     p.initial_cookies.push_back(Cookie("id"));
     check(host.Attach(&g_parent, p, &d), "attached");
@@ -388,10 +400,10 @@ void TestCookiesStayWhereTheyBelong() {
   {
     Log log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 9);
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
     const DrmStoragePolicy otr = ComputeDrmStoragePolicy(true, "Profile 1");
     check(host.Attach(&g_parent, Params(1, otr), &d), "attached");
-    check(!log.opens[0].persistent && log.opens[0].partition == "zan-drm-private-9",
+    check(!log.opens[0].persistent && log.opens[0].partition.rfind("zan-drm-private-", 0) == 0,
           "incognito: this host's own partition, never kept, not the Profile's");
     check(log.opens[0].cookies.empty(), "incognito: no cookie goes in");
     log.Run();
@@ -404,8 +416,8 @@ void TestCookiesStayWhereTheyBelong() {
     Log a_log;
     Log b_log;
     Delegate d;
-    DrmInvarContainerHost a(std::make_unique<FakeSurface>(&a_log), 10);
-    DrmInvarContainerHost b(std::make_unique<FakeSurface>(&b_log), 11);
+    DrmInvarContainerHost a(std::make_unique<FakeSurface>(&a_log));
+    DrmInvarContainerHost b(std::make_unique<FakeSurface>(&b_log));
     const DrmStoragePolicy otr = ComputeDrmStoragePolicy(true, "");
     check(a.Attach(&g_parent, Params(1, otr), &d) && b.Attach(&g_parent, Params(1, otr), &d), "attached");
     check(a_log.opens[0].partition != b_log.opens[0].partition, "two private containers share no partition");
@@ -414,26 +426,113 @@ void TestCookiesStayWhereTheyBelong() {
   {
     Log log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 9);
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
     DrmContainerCreateParams p = Params(1, ComputeDrmStoragePolicy(true, "Profile 1"));
     p.initial_cookies.push_back(Cookie("id"));
     check(!host.Attach(&g_parent, p, &d), "cookies for a store that may not take them: refused");
     check(log.calls.empty(), "nothing created");
   }
-  // A Profile whose id is unknown is never kept, even if the policy says so.
+  // A Profile whose id is unknown is never kept, even if the policy says so: it is treated as incognito.
   {
     Log log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), 12);
-    DrmStoragePolicy s = ProfileStorage("");
-    check(host.Attach(&g_parent, Params(1, s), &d), "attached");
-    check(!log.opens[0].persistent && log.opens[0].partition == "zan-drm-private-12", "no Profile id: not kept");
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
+    check(host.Attach(&g_parent, Params(1, ProfileStorage("")), &d), "attached");
+    check(log.opens.size() == 1 && !log.opens[0].persistent && log.opens[0].partition.rfind("zan-drm-private-", 0) == 0,
+          "no Profile id: a store of its own that is not kept");
+    host.DetachAndDestroy();
+    check(log.calls.back() == "drop " + log.opens[0].partition, "and dropped when it closes");
   }
+}
+
+// Closing in order: the view, then a store that is not kept, and never a Profile's.
+void TestWhatIsLeftBehindWhenItCloses() {
+  {
+    Log log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
+    check(host.Attach(&g_parent, Params(1, DrmStoragePolicy{}), &d), "a private container attaches");
+    check(log.opens.size() == 1 && !log.opens[0].persistent, "on a store that is not kept");
+    const std::string name = log.opens[0].partition;
+    host.DetachAndDestroy();
+    const size_t n = log.calls.size();
+    check(n >= 3 && log.calls[n - 3] == "close" && log.calls[n - 2] == "destroy" && log.calls[n - 1] == "drop " + name,
+          "closing it closes the view, then drops that store, in that order");
+    host.DetachAndDestroy();
+    check(log.Count("drop ") == 1 && log.Count("destroy") == 1, "once");
+  }
+  {
+    Log log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
+    check(host.Attach(&g_parent, Params(1, ProfileStorage("p")), &d) && log.opens[0].persistent, "a Profile's container");
+    host.OnSurfaceFailed(1, DrmInvarFailure::kBrowserExited);
+    log.Run();
+    host.DetachAndDestroy();
+    check(log.Count("drop ") == 0 && log.calls.back() == "destroy",
+          "a Profile's store is never dropped, whatever ended its container: its sign-ins are there when it is opened again");
+  }
+  {
+    Log log;
+    log.create_ok = false;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
+    check(!host.Attach(&g_parent, Params(1, DrmStoragePolicy{}), &d), "nothing created");
+    host.DetachAndDestroy();
+    check(log.Count("drop ") == 0 && log.Count("close") == 0, "nothing opened, nothing closed by name or dropped");
+  }
+  // Two private containers open at once, however their hosts were made: closing one drops its own store only.
+  {
+    Log a_log;
+    Log b_log;
+    Delegate d;
+    DrmInvarContainerHost a(std::make_unique<FakeSurface>(&a_log));
+    DrmInvarContainerHost b(std::make_unique<FakeSurface>(&b_log));
+    check(a.Attach(&g_parent, Params(1, DrmStoragePolicy{}), &d) && b.Attach(&g_parent, Params(1, DrmStoragePolicy{}), &d),
+          "attached");
+    a.DetachAndDestroy();
+    check(a_log.calls.back() == "drop " + a_log.opens[0].partition && a_log.opens[0].partition != b_log.opens[0].partition &&
+              b_log.Count("drop ") == 0,
+          "the one still open keeps its store");
+  }
+  // The names of stores that are not kept: the function takes the number itself, never one twice.
+  std::vector<std::string> names;
+  for (int i = 0; i < 64; ++i) {
+    const DrmContainerPartition p = DrmContainerPartitionFor(i % 2 ? DrmStoragePolicy{} : ComputeDrmStoragePolicy(true, "p"));
+    check(!p.persistent, "not kept");
+    for (const std::string& seen : names) {
+      check(seen != p.name, "a name is never given twice");
+    }
+    names.push_back(p.name);
+  }
+  // `persistent` alone says a store may be kept: a policy written by hand that is not persistent and yet names a
+  // Profile (none is computed so) never gets that Profile's store.
+  {
+    DrmStoragePolicy odd;
+    odd.profile_storage_id = "p";
+    const DrmContainerPartition p = DrmContainerPartitionFor(odd);
+    check(!p.persistent && p.name != DrmContainerPartitionForProfile("p") && p.name.rfind("zan-drm-private-", 0) == 0,
+          "not persistent, though it names a Profile: a private store, not the Profile's");
+    Log log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
+    check(host.Attach(&g_parent, Params(1, odd), &d) && !log.opens[0].persistent &&
+              log.opens[0].partition != DrmContainerPartitionForProfile("p"),
+          "and its container opens on one");
+    host.DetachAndDestroy();
+    check(log.calls.back() == "drop " + log.opens[0].partition, "dropped when it closes");
+  }
+  // A Profile's name is its own each time, and no private name is ever one.
+  check(DrmContainerPartitionFor(ComputeDrmStoragePolicy(false, "p")).name ==
+            DrmContainerPartitionFor(ComputeDrmStoragePolicy(false, "p")).name &&
+            DrmContainerPartitionFor(ComputeDrmStoragePolicy(false, "p")).persistent,
+        "a Profile's store: the same name every time, kept");
 }
 
 }  // namespace
 
 int main() {
+  TestWhatIsLeftBehindWhenItCloses();
   TestAttachRefusals();
   TestActivationOnceAndNeverInsideACall();
   TestNothingAfterDetachAndDetachInsideACallback();
