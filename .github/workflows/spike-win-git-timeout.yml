@@ -50,3 +50,24 @@ jobs:
         timeout-minutes: 5
         continue-on-error: true
         run: node --test engine/scripts/roll-chromium.test.mjs < NUL
+  no-autocrlf:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Line endings left alone
+        shell: pwsh
+        run: |
+          "before: system=$(git config --system core.autocrlf) global=$(git config --global core.autocrlf)"
+          git config --global core.autocrlf false
+          "after: effective=$(git config core.autocrlf)"
+      - uses: actions/checkout@v4
+      - name: head patch-manifest.test.mjs (core.autocrlf=false)
+        shell: cmd
+        timeout-minutes: 5
+        continue-on-error: true
+        run: node --test engine/scripts/patch-manifest.test.mjs < NUL
+      - name: head roll-chromium.test.mjs (core.autocrlf=false)
+        shell: cmd
+        timeout-minutes: 5
+        continue-on-error: true
+        run: node --test engine/scripts/roll-chromium.test.mjs < NUL
