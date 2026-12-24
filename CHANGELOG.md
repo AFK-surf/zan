@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.25] - 2026-12-25
+
+### Added & Improved
+- **Downloads fly into the Library on macOS (#1231)**: Clicking a download link now sends a small badge from the click into the Library button, and the Library opens on Downloads next; Chromium's own download panel still appears for a file that needs a keep-or-discard decision or was blocked. On Windows this is off by default for now (`--zan-win-download-flight`) and Chromium's panel stays.
+- **Peek opens from its link (#1239)**: The Peek card now grows out of the link you clicked and moves to the centre, and the pages behind turn see-through and shrink slightly instead of being covered by a veil, on macOS and Windows.
+- **Space menu from the Space title (#1232)**: Right-clicking a Space title in the sidebar, or pressing the Menu key or Shift+F10 on it, now opens that Space's menu instead of Settings, and the menu no longer keeps the title lit while it is open.
+- **Sidebar: type right away after New Folder or Rename (#1263)**: After choosing **New Folder**, **Rename…**, or **New Subfolder** from a sidebar menu, the inline field now takes typing at once; in 0.5.24 on Windows it had to be clicked again first.
+- **macOS: Site Controls no longer opens invisible (#1266)**: Site Controls opened again within about 10 seconds of its last opening could come up invisible while still taking clicks; it now shows every time.
+- **macOS: input-source and launcher tools no longer slow the browser (#1265)**: A helper app that only sets `AXEnhancedUserInterface` on the frontmost app (input-source switchers, input methods, launchers) no longer makes Zan turn on its complete accessibility mode and slow down.
+- **Less background work (#1261)**: Zan no longer runs Chromium's stack sampling profiler, which sampled its own threads for a metrics upload Zan does not have; crash reporting is not affected.
+- **Settings close button (#1275)**: The Settings close button now sits the same 16pt from the pane's top and side edges.
+- **Packaged Google API key, crash upload address & debug symbols (#1264, #1273, #1267, #1270, #1274)**: Release packages now carry a Google API key that the engine reads at startup and the address crash reports are sent to, and macOS debug symbols are uploaded with each release.
+- **Release & website tooling (#1262, #1255, #1256, #1258, #1268, #1250)**: The website now deploys from the live release feed with no manual step after a release and refuses a stale feed; the upgrade drill accepts the full package only where a delta was left out on purpose; and a Mac host build restores what the previous build left on record in the shared tree instead of refusing.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`159.82 MiB`, `0.5.24 → 0.5.25` `.zdelta` `103.20 MiB`, `-35.4%`, built at `5519163c`) and `win32-x64` (`209.93 MiB`, `0.5.24 → 0.5.25` `.zdelta` `68.38 MiB`, `-67.4%`, built at `5519163c`) `0.5.25-m159.0.8154.113` hosts with the `release` GN profile (official PGO + ThinLTO) on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `322fddc5` and Invar `a3241d66` (0 post-cut engine commits).
+
 ## [0.5.24] - 2026-12-24
 
 ### Added & Improved
