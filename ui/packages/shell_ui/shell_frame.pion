@@ -144,6 +144,8 @@ pub struct ShellFolderRow {
 pub struct ShellSidebarTakeover {
   pub on : () -> Bool
   pub body : (view::View) -> Unit
+  ///| Whether the tabs were out of sight already as it came on (under a cover that goes with it): they stay so.
+  pub over_cover : () -> Bool
 }
 
 pub struct ShellSpaceHeaderRename {
@@ -8034,18 +8036,24 @@ fn sidebar_takeover_host(outer : view::View, hooks : Option[ShellHostHooks]) -> 
   let host = outer.box(fn(h : view::View) -> Unit {
     let _ = h.fill().min_height(view::Live::Is(Some(SP_0)))
   })
+  let split = MO_DIALOG_OUT_MS / (MO_DIALOG_OUT_MS + MO_DIALOG_MS)
   let way = motion::NodeWay::new(if signals::untracked(t.on) { 1.0 } else { 0.0 })
   // (the tabs laid out nowhere from the moment they have faded out, back as the takeover goes)
   let gone = signals::signal(signals::untracked(t.on))
   host.reacts(t.on, fn(on : Bool) -> Unit {
-    shell_go(way, host, if on { 1.0 } else { 0.0 }, MO_DIALOG_OUT_MS + MO_DIALOG_MS, ease=fn(x) { x })
+    if on && (t.over_cover)() {
+      // (nothing seen of the tabs: straight to the takeover's own way in, as the cover goes)
+      way.put(split)
+      shell_go(way, host, 1.0, MO_DIALOG_MS, ease=fn(x) { x })
+    } else {
+      shell_go(way, host, if on { 1.0 } else { 0.0 }, MO_DIALOG_OUT_MS + MO_DIALOG_MS, ease=fn(x) { x })
+    }
     if on {
       let _ = host.at_moment(way.end(), fn() { if signals::untracked(t.on) { gone.set(true) } })
     } else {
       gone.set(false)
     }
   }, at_start=false)
-  let split = MO_DIALOG_OUT_MS / (MO_DIALOG_OUT_MS + MO_DIALOG_MS)
   let tabs_t = fn() { dmath::min(1.0, way.shown(host) / split) }
   let ease = shell_ease_out()
   let over_t = fn() { ease(dmath::max(0.0, (way.shown(host) - split) / (1.0 - split))) }

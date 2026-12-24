@@ -59,9 +59,8 @@ pub fn zan_lib_push_want(store : SidebarStore, root : view::View, sec~ : String 
   let base = store.sidebar_content_w(root)
   if base <= 0.0 { return 0 }
   // (the Spaces: a column each, whole, where the window has room for them)
-  let creating = store.lib_space_create.open.get() && !store.is_off_the_record.get()
   let cols = if sec == "spaces" {
-    zan_lib_cols_w(store.space_ids.get().length() + (if creating { 1 } else { 0 }), add=!store.is_off_the_record.get() && !creating)
+    zan_lib_cols_w(store.space_ids.get().length(), add=!store.is_off_the_record.get())
   } else { 0.0 }
   let need = (if cols > ZAN_LIB_MIN_W { cols } else { ZAN_LIB_MIN_W }) - base
   let window = store.window_width.get().to_double()
@@ -486,7 +485,7 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
             zan_dl_icon_btn(e, fn() { "Edit Space " + sp().name }, fn() { "pen" }, fn() { zan_space_edit_open(store, "library", key_by(), SPACE_EDIT_ROW) }, size=22.0)
           })
           a.show(themed, at_once=true, fn(e : view::View) -> Unit {
-            zan_dl_icon_btn(e, fn() { "Edit Theme of Space " + sp().name }, fn() { "palette" }, fn() { zan_open_space_theme(store) }, size=22.0)
+            zan_dl_icon_btn(e, fn() { "Edit Theme of Space " + sp().name }, fn() { shell_ui::ICON_THEME }, fn() { zan_open_space_theme(store) }, size=22.0)
           })
         },
         lead=fn(l) {
@@ -635,7 +634,6 @@ pub fn build_zan_library(
         was_leaving.v = true
         // (a Space's picker goes at once, never left over what comes back)
         zan_space_edit_drop(store, "library")
-        zan_lib_space_create_close(store)
         shell_ui::shell_go(list_a, lv, 0.0, 110.0)
         shell_ui::shell_go(rail_a, lv, 0.0, 110.0)
         gone.go(slot, 0.0, shell_ui::shell_spec(120.0).delayed(70.0), reduced_fade_ms=shell_ui::MO_REDUCED_MS)
@@ -667,8 +665,8 @@ pub fn build_zan_library(
     let lit : signals::Keyed[String] = signals::keyed()
     let lit_key : signals::Ref[String] = signals::ref_new("")
     let set_lit = fn(k : String) { lit_key.v = k; lit.set(if k == "" { [] } else { [k] }) }
-    lv.reacts(fn() { (shown.get(), ff.text()) }, fn(_) { set_lit(""); zan_space_edit_drop(store, "library"); zan_lib_space_create_close(store) }, at_start=false)
-    lv.owns(fn() { zan_space_edit_drop(store, "library"); zan_lib_space_create_close(store) }) |> ignore
+    lv.reacts(fn() { (shown.get(), ff.text()) }, fn(_) { set_lit(""); zan_space_edit_drop(store, "library") }, at_start=false)
+    lv.owns(fn() { zan_space_edit_drop(store, "library") }) |> ignore
     // (a row gone from the list, restored, finished or deleted, is no longer the one the arrows are on)
     lv.reacts(fn() { keys.get() }, fn(ks) { if lit_key.v != "" && !ks.contains(lit_key.v) { set_lit("") } }, at_start=false)
     // (the list shown now, to bring the row the arrows reach into view)
@@ -704,7 +702,7 @@ pub fn build_zan_library(
       }
       if k.code == ui::key_escape {
         if store.context_menu_kind.untracked() != "" { store.close_context_menu(); return true }
-        if zan_space_edit_escape(store, "library") || zan_lib_space_create_escape(store) { return true }
+        if zan_space_edit_escape(store, "library") { return true }
         if ff.text() != "" { ff.set("") } else { zan_library_close(store, root, opener) }
         return true
       }
@@ -809,14 +807,9 @@ pub fn build_zan_library(
           })
         })
       })
-      // (what the host said no to a Space's change or creation with, under the list)
+      // (what the host said no to a Space's change with, under the list)
       let se = store.space_edit
-      let lsc = store.lib_space_create
-      let err_msg = fn() {
-        if se.error.get() != "" && se.place.get() == "library" { se.error.get() }
-        else if lsc.error.get() != "" && lsc.open.get() { lsc.error.get() }
-        else { "" }
-      }
+      let err_msg = fn() { if se.place.get() == "library" { se.error.get() } else { "" } }
       col.show(fn() { err_msg() != "" }, at_once=true, fn(note : view::View) -> Unit {
         // (on the Space's own ground: the frame's ink, its mark beside it)
         let _ = note.rigid().row(view::Live::Is(true)).gap(view::Live::Is(6.0)).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
@@ -833,11 +826,6 @@ pub fn build_zan_library(
     let se = store.space_edit
     cs_icon_picker(lv, se.menu_at, se.picker, se.emoji_query, fn() { se.icon.get() }, fn(icon : String) { zan_space_edit_pick(store, icon) },
       fn() { zan_space_edit_picker_close(store) }, on=fn() { se.place.get() == "library" })
-    let lsc = store.lib_space_create
-    cs_icon_picker(lv, lsc.menu_at, lsc.picker, lsc.emoji_query, fn() { lsc.icon.get() },
-      fn(icon : String) { lsc.icon.set(icon); lsc.picker.set(0); signals::after_flush(fn() { lsc.name.focus() }) },
-      fn() { lsc.picker.set(0); signals::after_flush(fn() { lsc.name.focus() }) },
-      on=fn() { lsc.open.get() })
     build_zan_lib_space_menu(lv, store, space_menu, edit_theme, space_drag, fn() { keys.get() })
     lv.owns(fn() { space_menu.close(); store.close_context_menu() }) |> ignore
     arrive()

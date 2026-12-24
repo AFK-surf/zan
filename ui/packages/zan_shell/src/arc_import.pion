@@ -207,7 +207,7 @@ pub fn arc_import_matches(store : SidebarStore, query : String) -> Bool {
 let arc_kinds : Array[(String, String, String)] = [
   ("spaces", "Spaces & Tabs", shell_ui::ICON_LAYERS), ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
   ("history", "History", shell_ui::ICON_CLOCK), ("openTabs", "Open Tabs", shell_ui::ICON_TAB), ("passwords", "Passwords", shell_ui::ICON_LOCK),
-  ("addresses", "Addresses", shell_ui::ICON_USER),
+  ("addresses", "Addresses", shell_ui::ICON_ADDRESS),
   ("formHistory", "Form History", shell_ui::ICON_FILE_TEXT),
   ("cookies", "Site Data", shell_ui::ICON_GLOBE), ("sitePermissions", "Site Permissions", shell_ui::ICON_SHIELD),
   ("favorites", "Favorites", shell_ui::ICON_STAR),
@@ -274,7 +274,7 @@ fn arc_kinds_for_source(a : ArcImport) -> Array[(String, String, String)] {
       ("passwords", "Passwords", shell_ui::ICON_LOCK),
     ]
     if a.held.addresses > 0 || a.addresses_error != "" {
-      out.push(("addresses", "Addresses", shell_ui::ICON_USER))
+      out.push(("addresses", "Addresses", shell_ui::ICON_ADDRESS))
     }
     if a.held.form_history > 0 || a.form_history_error != "" {
       out.push(("formHistory", "Form History", shell_ui::ICON_FILE_TEXT))

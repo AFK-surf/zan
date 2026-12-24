@@ -393,7 +393,7 @@ pub fn space_tip_card(
       .ground(view::Live::By(fn() { shell_wash(dark()) }))
       // (the glyph's line between its own and the medium name's beside it, the glyph half a point down: centred on
       // the name's capitals, not on its line)
-      let _ = shell_icon(pill, ICON_USER, size=IC_SM, color_by=fn() { lg::surface_for(dark()).ink_secondary }, weight=icons::IconWeight::Medium)
+      let _ = shell_icon(pill, ICON_PROFILE, size=IC_SM, color_by=fn() { lg::surface_for(dark()).ink_secondary }, weight=icons::IconWeight::Medium)
       .offset(view::Live::Is((0.0, 0.5)))
       let _ = pill.box(fn(pw : view::View) -> Unit {
         let _ = pw.max_width(view::Live::Is(Some(space_tip_profile_w))).clips(view::Live::Is(true)).points(view::Live::Is(false))

@@ -40,6 +40,7 @@ download            IconShareArrowDown            outlined
 external-link       IconSquareArrowTopRight       outlined
 eye                 IconEyeOpen                   outlined
 eye-off             IconEyeSlash                  outlined
+face                IconFaceIdFace                outlined
 file                IconFileBend                  outlined
 file-code           IconCodeBrackets              outlined
 file-text           IconPageText                  outlined
@@ -56,10 +57,12 @@ link                IconChainLink4                outlined
 list                IconListBullets               outlined
 lock                IconLock                      outlined
 menu                IconBarsThree                 outlined
+map-pin             IconMapPin                    outlined
 mic                 IconMicrophone                outlined
 minus               IconMinusLarge                outlined
 moon                IconMoon                      outlined
 more-horizontal     IconDotGrid1x3HorizontalTight outlined
+paintbrush-round    IconPaintBrush                outlined
 palette             IconColorPalette              outlined
 panel-left          IconSidebarSimpleLeftSquare   outlined
 panel-right         IconSidebarSimpleRightSquare  outlined
@@ -82,7 +85,6 @@ tab                 IconBrowserTabs               outlined
 terminal            IconConsole                   outlined
 trash               IconTrashCan                  outlined
 undo                IconArrowUndoUp               outlined
-user                IconUser                      outlined
 video               IconVideo                     outlined
 volume              IconVolumeFull                outlined
 volume-mute         IconVolumeOff                 outlined
@@ -102,12 +104,12 @@ command-filled      IconCmd                       filled
 download-filled     IconShareArrowDown            filled
 info-filled         IconCircleInfo                filled
 lock-filled         IconLock                      filled
+face-filled         IconFaceIdFace                filled
 palette-filled      IconColorPalette              filled
 pin-filled          IconPin                       filled
 settings-filled     IconSettingsGear1             filled
 shield-filled       IconShield                    filled
 star-filled         IconStar                      filled
-user-filled         IconUser                      filled
 volume-filled       IconVolumeFull                filled
 volume-mute-filled  IconVolumeOff                 filled
 

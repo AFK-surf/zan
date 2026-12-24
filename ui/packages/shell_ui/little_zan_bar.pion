@@ -943,7 +943,7 @@ pub fn build_little_zan_bar(
         .clips(true).rigid().points(false)
         // (a quiet tag, not a control: half the frame's wash, and its name in the weight and ink of its glyph)
         .ground(view::Live::By(fn() { lg::alpha(shell_wash(dark()), 0.5) }))
-      let _ = shell_icon(pill, ICON_USER, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(dark()) })
+      let _ = shell_icon(pill, ICON_PROFILE, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(dark()) })
       let _ = pill.box(fn(tw : view::View) -> Unit {
         let _ = tw.shrink(1.0).min_width(0.0).clips(true).points(false)
         let _ = <ui::Text in={tw} size={TX_FOOTNOTE} weight={400} lines={1}

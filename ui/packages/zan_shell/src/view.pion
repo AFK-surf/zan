@@ -2063,7 +2063,7 @@ fn build_sidebar_context_menu(
     })
     body.show(fn() { kind_by() == "spaces" && !store.is_off_the_record.get() }, at_once=true, fn(tm : view::View) -> Unit {
       sidebar_ctx_divider(tm)
-      sidebar_ctx_row(tm, fn() { "Edit Theme…" }, fn() { "palette" }, fn() {
+      sidebar_ctx_row(tm, fn() { "Edit Theme…" }, fn() { shell_ui::ICON_THEME }, fn() {
         store.close_context_menu()
         zan_open_space_theme(store)
       })
@@ -2486,6 +2486,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     site_info_open: Some(fn() { store.extensions_menu_open.get() || store.context_menu_kind.get() == "siteControls" }),
     sidebar_takeover: Some(shell_ui::ShellSidebarTakeover::{
       on: fn() { zan_create_space_on(store) },
+      over_cover: fn() { store.create_space.over_library.v },
       body: fn(layer : view::View) -> Unit { build_create_space(layer, store) },
     }),
     on_tab_context: Some(fn(raw_id : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {

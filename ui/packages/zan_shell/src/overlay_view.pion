@@ -2005,7 +2005,7 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
                     sw,
                     fn() { "Edit Theme of Space " + sp_now().name },
                     fn() { zan_open_space_theme(store) },
-                    "palette",
+                    shell_ui::ICON_THEME,
                     "Edit Theme",
                   )
                 })

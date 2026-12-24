@@ -16,7 +16,8 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 VER=1.2.31
 OUTLINED_SHA256=689659109abf03f0de5fd9dbc4bf8ad20403780229737a02f9305455e8257618
 FILLED_SHA256=e3f4b3ea0abb099b86474af691f6f0ba242d461b1c3c7303bcfc106407b0b84d
-INVAR_ICONS_REV=ab2c5eb45924e330d59e2814db7eeef931dcf039
+# (the set of 2026-12-23 with the later `face` and `paintbrush-round` added: icons/2026-12-23-face-paintbrush there)
+INVAR_ICONS_REV=6430a9ca7c8d34e1d285982718300a0c4eb325d9
 INVAR_ICONS_REPO_URL="${INVAR_ICONS_REPO_URL:-https://github.com/AFK-surf/invar-component.git}"
 MODE="${ZAN_ICONS:-invar-icons}"
 

@@ -52,7 +52,10 @@ pub let ICON_TERMINAL : String = "terminal"
 pub let ICON_ARROW_DOWN : String = "arrow-down"
 pub let ICON_LINK : String = "link"
 pub let ICON_ARCHIVE : String = "archive"
-pub let ICON_USER : String = "user"
+///| A Profile, and a Space's theme.
+pub let ICON_PROFILE : String = "face"
+pub let ICON_THEME : String = "paintbrush-round"
+pub let ICON_ADDRESS : String = "map-pin"
 pub let ICON_TAB : String = "tab"
 ///| A private window (New Private Window, and the badge a private window's sidebar carries).
 pub let ICON_EYE_OFF : String = "eye-off"
@@ -95,13 +98,13 @@ pub fn shell_icon_names() -> Array[String] {
     "bookmark-filled", "bug", "camera", "camera-filled", "check", "check-circle", "check-circle-filled",
     "chevron-down", "chevron-left", "chevron-right", "chevron-up", "chevrons-up-down", "clipboard-filled", "clock",
     "clock-filled", "close", "code", "code-filled", "command", "command-filled", "copy", "download", "download-filled", "external-link",
-    "eye", "eye-off", "file", "file-code", "file-filled", "file-text", "folder", "folder-filled", "folder-plus", "globe",
+    "eye", "eye-off", "face", "face-filled", "file", "file-code", "file-filled", "file-text", "folder", "folder-filled", "folder-plus", "globe",
     "globe-filled", "image", "inbox-filled", "info", "info-filled", "keyboard-filled", "layers", "layers-filled",
-    "layout-grid", "link", "list", "lock", "lock-filled", "menu", "mic", "moon", "moon-filled", "more-horizontal",
-    "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen", "picture-in-picture", "pin", "pin-filled", "play", "plus",
+    "layout-grid", "link", "list", "lock", "lock-filled", "menu", "map-pin", "mic", "moon", "moon-filled", "more-horizontal",
+    "paintbrush-round", "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen", "picture-in-picture", "pin", "pin-filled", "play", "plus",
     "refresh", "search", "search-filled", "settings", "settings-filled", "shield", "shield-filled", "sidebar",
     "sidebar-filled", "sliders", "split", "sparkles-filled", "square", "star", "star-filled", "sun", "tab", "terminal",
-    "trash", "undo", "user", "user-filled", "video", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
+    "trash", "undo", "video", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
     "zap-filled", "heart-filled", "bell-filled", "home-filled", "sun-filled", "mail-filled", "chat-filled",
     "calendar-filled", "server-filled", "key-filled", "tag-filled", "users-filled", "video-filled", "image-filled",
     "mic-filled", "terminal-filled", "send-filled",
@@ -173,6 +176,9 @@ fn shell_icon_stand_in(name : String) -> Option[String] {
   else if name == ICON_ACTIVITY { Some("zap") }
   else if name == ICON_DOOR { Some("arrow-right") }
   else if name == ICON_SPLIT { Some("panel-right") }
+  else if name == ICON_ADDRESS { Some("globe") }
+  else if name == ICON_PROFILE { Some("user") }
+  else if name == ICON_THEME { Some("palette") }
   else { None }
 }
 
