@@ -349,6 +349,18 @@ class FakeClient final : public DrmTabControllerClient {
     container_focused = focused;
     Out("OnDrmContainerFocusChanged");
   }
+  void PersistDrmAutoSwitchOnEme() override {
+    ++calls;
+    ++saved_auto;
+    Out("PersistDrmAutoSwitchOnEme");
+  }
+  void PersistDrmDenylistDomain(std::string_view domain) override {
+    ++calls;
+    saved_domains.push_back(std::string(domain));
+    Out("PersistDrmDenylistDomain");
+    check(saved_domains.back() == domain,
+          "What a call was given is still what it was given when it returns");
+  }
   void RunDrmHostShortcut(DrmHostShortcut shortcut) override {
     ++calls;
     shortcuts.push_back(shortcut);
@@ -427,6 +439,7 @@ class FakeClient final : public DrmTabControllerClient {
   // What the tab was last told about itself.
   bool tab_shown = true;
   bool tab_closed = false;
+  bool switched_off = false;
   // Chromium's page: its last commit, the navigation under way if any and
   // whether the user started it, and where the tab's latest move says the
   // tab is (kept only by the tests that say so).
@@ -440,6 +453,8 @@ class FakeClient final : public DrmTabControllerClient {
   bool tab_muted = false;
   double tab_zoom = 1.0;
   bool container_focused = false;
+  int saved_auto = 0;
+  std::vector<std::string> saved_domains;
   std::vector<DrmHostShortcut> shortcuts;
   DrmUrl tab_at;
   std::vector<DrmUrl> loaded;
@@ -907,21 +922,24 @@ void TestTabCloseAndLifetime() {
 
 // What the browser is asked to do after `choice` is made on a film's prompt
 // and the tab then goes on to a second film that fails.
-std::vector<std::string> AfterChoice(DrmPromptChoice choice, DrmTabState* state) {
-  FakeClient client;
-  auto tab = Tab(client);
+// What the next film on the site does after `choice` was made on the
+// prompt for this one: "asks", "switches" or "plays in Chromium".
+std::string NextFilmAfter(FakeClient& client, DrmPromptChoice choice,
+                          bool is_otr = false) {
+  auto tab = Tab(client, is_otr);
   Go(*tab, kFilm);
   tab->OnEmePlaybackFailure(tab->navigation_serial());
   tab->OnPromptDecision(choice, client.prompt.prompt_id);
-  *state = tab->state();
   if (tab->has_host()) {
     client.host()->FireActivated();
     tab->OnUserSwitchToChromium();
   }
+  const size_t hosts = client.hosts.size();
   Go(*tab, Url("www.youtube.com", "/watch", "v=OTHER"));
   tab->OnEmePlaybackFailure(tab->navigation_serial());
-  client.trace.push_back(client.prompt_shown ? "asks again" : "silent");
-  return client.trace;
+  return client.prompt_shown ? "asks"
+         : client.hosts.size() > hosts ? "switches"
+         : "plays in Chromium";
 }
 
 void TestPrompts() {
@@ -946,19 +964,210 @@ void TestPrompts() {
             tab->state() == DrmTabState::kActivating,
         "Accepting hides the prompt and activates");
 
-  DrmTabState film, always, not_now, never;
-  const auto this_film = AfterChoice(DrmPromptChoice::kThisFilmOnly, &film);
-  check(AfterChoice(DrmPromptChoice::kAutoSwitchProtectedFilms, &always) ==
-                this_film &&
-            always == film && film == DrmTabState::kActivating &&
-            this_film.back() == "asks again",
-        "Nothing is saved yet: \"always\" is \"this film only\", and the "
-        "next film asks again");
-  const auto dismissed =
-      AfterChoice(DrmPromptChoice::kDismissForSession, &not_now);
-  check(AfterChoice(DrmPromptChoice::kNeverForDomain, &never) == dismissed &&
-            never == not_now && not_now == DrmTabState::kChromium,
-        "...and \"never for this site\" is \"not now\"");
+  for (const bool is_otr : {false, true}) {
+    FakeClient film, always, not_now, never;
+    check(NextFilmAfter(film, DrmPromptChoice::kThisFilmOnly, is_otr) ==
+                  "asks" &&
+              NextFilmAfter(not_now, DrmPromptChoice::kDismissForSession,
+                            is_otr) == "asks" &&
+              film.saved_auto + not_now.saved_auto == 0 &&
+              film.saved_domains.empty() && not_now.saved_domains.empty(),
+          "\"This film only\" and \"not now\" are for that film: nothing "
+          "is saved and the next film asks");
+    check(NextFilmAfter(always, DrmPromptChoice::kAutoSwitchProtectedFilms,
+                        is_otr) == "switches" &&
+              NextFilmAfter(never, DrmPromptChoice::kNeverForDomain, is_otr) ==
+                  "plays in Chromium",
+          "\"Always\" and \"never for this site\" hold in the tab at once, "
+          "before any settings come back");
+    check(always.saved_auto == (is_otr ? 0 : 1) && always.saved_domains.empty() &&
+              never.saved_auto == 0 &&
+              never.saved_domains ==
+                  (is_otr ? std::vector<std::string>{}
+                          : std::vector<std::string>{"youtube.com"}),
+          "...and are saved once, in the Profile's settings; an incognito "
+          "tab's choice is not saved");
+  }
+
+  for (const DrmPromptChoice choice :
+       {DrmPromptChoice::kAutoSwitchProtectedFilms,
+        DrmPromptChoice::kNeverForDomain}) {
+    for (const bool destroyed : {false, true}) {
+      // The user answers from inside the call that shows the prompt, and
+      // the tab is closed, or the controller destroyed, in the same breath.
+      FakeClient client;
+      auto tab = Tab(client);
+      client.hook_on = "ShowDrmPrompt";
+      client.hook = [&] {
+        tab->OnPromptDecision(choice, client.prompt.prompt_id);
+        if (destroyed) {
+          tab.reset();
+        } else {
+          client.tab_closed = true;
+          tab->OnTabClosed();
+        }
+      };
+      Go(*tab, kFilm);
+      tab->OnEmePlaybackFailure(tab->navigation_serial());
+      check((choice == DrmPromptChoice::kNeverForDomain
+                 ? client.saved_domains ==
+                       std::vector<std::string>{"youtube.com"} &&
+                       client.saved_auto == 0
+                 : client.saved_auto == 1 && client.saved_domains.empty()) &&
+                client.hosts.empty() && client.parks == 0,
+            "A choice made just before the tab closed or its controller "
+            "was destroyed is saved, once, and nothing else is done for a "
+            "tab that is gone");
+    }
+  }
+  {
+    // "This site" is the list entry, each of its hosts.
+    FakeClient client;
+    auto tab = Tab(client);
+    Go(*tab, kFilm);
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    tab->OnPromptDecision(DrmPromptChoice::kNeverForDomain,
+                          client.prompt.prompt_id);
+    Go(*tab, Url("music.youtube.com", "/watch", "v=OTHER"));
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    check(!client.prompt_shown && client.hosts.empty(),
+          "\"Never for this site\" on one host of the site holds on its "
+          "other hosts too");
+  }
+  for (const DrmPromptChoice choice :
+       {DrmPromptChoice::kAutoSwitchProtectedFilms,
+        DrmPromptChoice::kNeverForDomain}) {
+    // Settings change under an incognito tab that chose: another tab saved
+    // a choice, the user edited a list.
+    FakeClient client;
+    auto tab = Tab(client, /*is_otr=*/true);
+    Go(*tab, kFilm);
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    tab->OnPromptDecision(choice, client.prompt.prompt_id);
+    const size_t hosts = client.hosts.size();
+    tab->OnConfigChanged(Enabled());
+    tab->OnConfigChanged(Enabled());
+    Go(*tab, Url("www.youtube.com", "/watch", "v=OTHER"));
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    check(!client.prompt_shown &&
+              client.hosts.size() ==
+                  hosts + (choice == DrmPromptChoice::kNeverForDomain ? 0 : 1),
+          "What an incognito tab chose holds until the tab closes, whatever "
+          "settings come back meanwhile");
+  }
+  for (const bool is_otr : {false, true}) {
+    // The user asks for the container on a site the tab was told never to
+    // ask about.
+    FakeClient client;
+    DrmRoutingConfig settings = Enabled();
+    if (!is_otr) {
+      settings.user_denylist.push_back("youtube.com");
+    }
+    auto tab = Tab(client, is_otr, settings);
+    Go(*tab, kFilm);
+    if (is_otr) {
+      tab->OnEmePlaybackFailure(tab->navigation_serial());
+      tab->OnPromptDecision(DrmPromptChoice::kNeverForDomain,
+                            client.prompt.prompt_id);
+    }
+    tab->OnUserRequestContainer();
+    const bool given = tab->has_host();
+    tab->OnConfigChanged(settings);
+    check(given == is_otr && tab->has_host() == is_otr &&
+              client.saved_domains.empty(),
+          "Asking for the container takes back an incognito tab's \"never "
+          "for this site\", and settings that come back do not put it "
+          "back; what the Profile's settings refuse is still refused");
+  }
+  {
+    // An incognito tab chose "never" on two sites and asks for the
+    // container on one of them.
+    FakeClient client;
+    auto tab = Tab(client, /*is_otr=*/true);
+    const DrmUrl song = Url("open.spotify.com", "/track/1");
+    for (const DrmUrl& url : {kFilm, song}) {
+      Go(*tab, url);
+      tab->OnEmePlaybackFailure(tab->navigation_serial());
+      tab->OnPromptDecision(DrmPromptChoice::kNeverForDomain,
+                            client.prompt.prompt_id);
+    }
+    tab->OnUserRequestContainer();
+    const bool given = tab->has_host();
+    Go(*tab, Url("www.youtube.com", "/watch", "v=OTHER"));
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    check(given && !client.prompt_shown && client.hosts.size() == 1,
+          "...and takes back only the site the tab is on: the other one "
+          "the tab refused is still not asked about");
+  }
+  {
+    // An incognito tab chose "never", and the Profile's settings then
+    // refuse the same site.
+    FakeClient client;
+    auto tab = Tab(client, /*is_otr=*/true);
+    Go(*tab, kFilm);
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    tab->OnPromptDecision(DrmPromptChoice::kNeverForDomain,
+                          client.prompt.prompt_id);
+    DrmRoutingConfig settings = Enabled();
+    settings.user_denylist.push_back("youtube.com");
+    tab->OnConfigChanged(settings);
+    tab->OnUserRequestContainer();
+    check(!tab->has_host(),
+          "...also in an incognito tab that had chosen the same itself");
+  }
+  {
+    // Saving "always switch" comes back with the master switch off.
+    FakeClient client;
+    auto tab = Tab(client);
+    Go(*tab, kFilm);
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    client.hook_on = "PersistDrmAutoSwitchOnEme";
+    client.hook = [&] { tab->OnConfigChanged(DrmRoutingConfig{}); };
+    tab->OnPromptDecision(DrmPromptChoice::kAutoSwitchProtectedFilms,
+                          client.prompt.prompt_id);
+    check(client.saved_auto == 1 && tab->state() == DrmTabState::kChromium &&
+              client.hosts.empty() && client.parks == 0 &&
+              !client.prompt_shown && !tab->display_state().activating,
+          "Switched off while the choice was being saved: the prompt is "
+          "hidden and nothing is created, parked, or marked as switching");
+  }
+  {
+    // What the browser's settings say replaces what the tab held.
+    FakeClient client;
+    auto tab = Tab(client);
+    Go(*tab, kFilm);
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    tab->OnPromptDecision(DrmPromptChoice::kAutoSwitchProtectedFilms,
+                          client.prompt.prompt_id);
+    client.host()->FireActivated();
+    tab->OnUserSwitchToChromium();
+    tab->OnConfigChanged(Enabled());
+    Go(*tab, Url("www.youtube.com", "/watch", "v=OTHER"));
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    check(client.prompt_shown && client.saved_auto == 1,
+          "Settings that come back without the choice (the user took it "
+          "back) are the tab's settings from then on");
+
+    FakeClient denied;
+    auto never = Tab(denied);
+    Go(*never, kFilm);
+    never->OnEmePlaybackFailure(never->navigation_serial());
+    never->OnPromptDecision(DrmPromptChoice::kNeverForDomain,
+                            denied.prompt.prompt_id);
+    never->OnConfigChanged(Enabled());
+    Go(*never, Url("www.youtube.com", "/watch", "v=OTHER"));
+    never->OnEmePlaybackFailure(never->navigation_serial());
+    check(denied.prompt_shown,
+          "...also a site taken back off the denylist: its other films ask "
+          "again in the tab that chose");
+    never->OnPromptDecision(DrmPromptChoice::kDismissForSession,
+                            denied.prompt.prompt_id);
+    Go(*never, kFilm);
+    never->OnEmePlaybackFailure(never->navigation_serial());
+    check(!denied.prompt_shown,
+          "...but not the film the tab was asked about: it was taken off "
+          "that one");
+  }
 }
 
 // Leaving a container for an address Chromium's page is not at.
@@ -2306,6 +2515,12 @@ void Life(FakeClient& client, std::unique_ptr<DrmTabController>& tab) {
       [&] { client.UserNavigates(Url("example.net")); },
       [&] { if (FakeHost* h = live()) h->FireCrashed(); },
       [&] { client.heading = DrmUrl{}; client.user_navigating = false; },
+      // The user takes "always" back in the settings; the next film asks.
+      [&] {
+        if (!client.switched_off) {
+          tab->OnConfigChanged(Enabled());
+        }
+      },
       [&] { Commit(client, *tab, other_film); },
       [&] { tab->OnEmePlaybackFailure(tab->navigation_serial()); },
       [&] {
@@ -2333,13 +2548,18 @@ void TestEveryCallOutMayComeBack() {
     dry.read_display = [&] { return untouched->display_state(); };
     Life(dry, untouched);
     const int total = dry.out_calls;
-    const std::set<std::string> expected = {
+    std::set<std::string> expected = {
         "CreateDrmContainerHost", "DeleteDrmContainerHostSoon",
         "HideDrmPrompt", "LoadUrlInChromium", "OnDrmContainerFocusChanged",
-        "OnDrmDisplayStateChanged", "RunDrmHostShortcut",
+        "OnDrmDisplayStateChanged", "PersistDrmAutoSwitchOnEme",
+        "PersistDrmDenylistDomain", "RunDrmHostShortcut",
         "ScheduleDrmActivationTimeout", "SetChromiumPageParked",
         "ShowDrmPrompt", "host.Attach", "host.Command",
         "host.DetachAndDestroy", "host.Focus", "host.Set", "host.SetVisible"};
+    if (is_otr) {  // Its choices are not saved.
+      expected.erase("PersistDrmAutoSwitchOnEme");
+      expected.erase("PersistDrmDenylistDomain");
+    }
     check(dry.out_names == expected,
           "setup: the life goes through every call the controller makes");
     untouched.reset();
@@ -2382,6 +2602,7 @@ void TestEveryCallOutMayComeBack() {
               client.UserNavigates(Url("example.org"));
               break;
             case Reenter::kSwitchOff:
+              client.switched_off = true;
               tab->OnConfigChanged(DrmRoutingConfig{});
               break;
             case Reenter::kEngineGone: tab->OnRuntimeUnavailable(); break;

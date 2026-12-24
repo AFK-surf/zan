@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_DRM_TAB_CONTROLLER_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_DRM_TAB_CONTROLLER_H_
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -38,7 +39,8 @@ namespace zan {
 // that changes is what the tab should be now, and the loop that is already
 // running goes on from there. Nothing that was interrupted has anything of
 // its own left to finish. A closed tab is
-// final: its container is destroyed and nothing else is done.
+// final: its container is destroyed and nothing else is done, except that a
+// choice the user had just made on the prompt is still saved.
 //
 // The loop ends because each look settles one difference and nothing the
 // controller does creates another: a host only moves forward through its
@@ -104,14 +106,11 @@ namespace zan {
 //   - Another parent view for a container that is attached (the tab is
 //     dragged to another window). It needs a change to the host contract
 //     first.
-//   - Saving a choice made on the prompt. "Always" and "never for this site"
-//     act as "this film only" and "not now".
 //   - The Profile's cookies. Nothing is brought into the container from the
 //     Profile and nothing the container stores reaches it.
 // Wiring this into the browser with the master switch still off needs a
 // browser that shows a tab before it asks its page to take the keyboard.
 // Turning the switch on also needs:
-//   - the saved choices;
 //   - a host that does all seven of "What the master switch needs of a
 //     host" in zan_drm_container_host.h. The switch stays off on a platform
 //     whose host leaves out any of them (each platform's host keeps the
@@ -120,6 +119,10 @@ namespace zan {
 //     what the user then sees;
 //   - fullscreen decided (it is "not decided" there): a film is what the
 //     container is for;
+//   - a way to ask for the container in an incognito window
+//     (`OnUserRequestContainer` has no caller there yet): until then
+//     "never for this site" chosen in an incognito tab cannot be taken
+//     back for as long as the tab lives;
 //   - the Profile's cookies: a container that starts signed out is sent
 //     to its site's sign-in page;
 //   - a limit on how often a tab is given a container by itself. A site
@@ -229,6 +232,18 @@ class DrmTabControllerClient {
   // typed into the browser.
   virtual void RunDrmHostShortcut(DrmHostShortcut shortcut) = 0;
 
+  // --- What the user chose on the prompt ----------------------------------
+  // "Always switch protected films" and "never for this site" (`domain` is
+  // the list entry that site is, canonical as the denylist holds them):
+  // save it in the Profile's settings. The tab that was asked already acts
+  // on it; the others learn of it as of any settings change. Never called
+  // for an incognito tab, whose choice lasts as long as the tab and is kept
+  // nowhere else.
+  // Either may be called from the controller's destructor, and must then
+  // not call the controller.
+  virtual void PersistDrmAutoSwitchOnEme() = 0;
+  virtual void PersistDrmDenylistDomain(std::string_view domain) = 0;
+
   // --- Browser UI (Pion + Invar, through the snapshot) --------------------
   virtual void ShowDrmPrompt(const DrmPromptRequest& request) = 0;
   virtual void HideDrmPrompt() = 0;
@@ -259,10 +274,13 @@ class DrmTabController final : public DrmContainerHostDelegate {
   DrmTabController(const DrmTabController&) = delete;
   DrmTabController& operator=(const DrmTabController&) = delete;
 
-  // Destroys the container the tab has, as closing the tab does, and tells
-  // the browser nothing else.
+  // Destroys the container the tab has, as closing the tab does, saves a
+  // choice the user made that is not saved yet, and tells the browser
+  // nothing else.
   ~DrmTabController() override {
     *alive_ = false;  // A `Reconcile` under way stops at its next look.
+    while (SaveAChoice()) {
+    }
     if (host_) {
       Destroy(client_, std::move(host_));
     }
@@ -364,20 +382,44 @@ class DrmTabController final : public DrmContainerHostDelegate {
   }
 
   // --- The user -----------------------------------------------------------
-  // Nothing is saved yet: "always" acts as "this film only" and "never for
-  // this site" as "not now", because `Take` drops what the state machine
-  // asks to have saved.
+  // "Always" and "never for this site" hold in this tab from this call on,
+  // and are saved even if the tab closes or the controller is destroyed
+  // before the browser has been asked to. Taking one back in the settings
+  // makes other tabs ask again. This tab was also taken off what it was
+  // asked about (that film, or that whole site), and is not asked about it
+  // again whatever the settings say, until the user asks for the container.
   void OnPromptDecision(DrmPromptChoice choice, uint64_t prompt_id) {
     Apply(machine_.OnPromptDecision(choice, prompt_id, config_));
   }
   void OnUserSwitchToChromium() { Apply(machine_.OnUserSwitchToChromium()); }
+  // Asking for the container takes back the "never for this site" an
+  // incognito tab chose, which is in no settings the user could edit: for
+  // the site the tab is on only, and whether or not a container then
+  // starts (on a page of the site that is no film none does, and the
+  // site's films are asked about again). What the Profile's settings
+  // refuse is taken back there.
   void OnUserRequestContainer() {
+    std::erase_if(otr_denylist_, [this](const std::string& domain) {
+      if (!DrmHostMatchesDomain(machine_.current_url().host, domain)) {
+        return false;
+      }
+      auto& denied = config_.user_denylist;
+      if (const auto it = std::find(denied.begin(), denied.end(), domain);
+          it != denied.end()) {
+        denied.erase(it);
+      }
+      return true;
+    });
     Apply(machine_.OnUserRequestContainer(config_));
   }
 
   // The master switch and every other settings change.
   void OnConfigChanged(DrmRoutingConfig config) {
     config_ = std::move(config);
+    // What an incognito tab chose is in no settings that come back.
+    config_.auto_switch_on_demand_eme |= otr_auto_switch_;
+    config_.user_denylist.insert(config_.user_denylist.end(),
+                                 otr_denylist_.begin(), otr_denylist_.end());
     Apply(machine_.OnPolicyConfigChanged(config_));
   }
   void OnRuntimeUnavailable() { Apply(machine_.OnRuntimeUnavailable()); }
@@ -546,6 +588,15 @@ class DrmTabController final : public DrmContainerHostDelegate {
   // What the state machine decided becomes what the tab should be. Nothing
   // is called from here.
   void Take(const DrmTabAction& action) {
+    if (action.persist_auto_switch_eme) {
+      config_.auto_switch_on_demand_eme = true;
+      (is_otr_ ? otr_auto_switch_ : save_auto_switch_) = true;
+    }
+    if (!action.add_to_denylist_domain.empty()) {
+      config_.user_denylist.push_back(action.add_to_denylist_domain);
+      (is_otr_ ? otr_denylist_ : save_denylist_)
+          .push_back(action.add_to_denylist_domain);
+    }
     switch (action.kind) {
       case DrmTabActionKind::kNone:
         return;
@@ -626,6 +677,10 @@ class DrmTabController final : public DrmContainerHostDelegate {
   // controller is touched after it (the two calls that answer check `alive_`
   // first).
   bool Step() {
+    // Also for a closed tab: it is the user's, not the tab's.
+    if (SaveAChoice()) {
+      return true;
+    }
     if (host_ && !HostIsCurrent()) {
       Destroy(client_, std::move(host_));
       return true;
@@ -728,6 +783,23 @@ class DrmTabController final : public DrmContainerHostDelegate {
         Do(once);
         return true;
       }
+    }
+    return false;
+  }
+
+  // Asks the browser to save one choice that is not saved yet, if there is
+  // one.
+  bool SaveAChoice() {
+    if (save_auto_switch_) {
+      save_auto_switch_ = false;
+      client_->PersistDrmAutoSwitchOnEme();
+      return true;
+    }
+    if (!save_denylist_.empty()) {
+      const std::string domain = std::move(save_denylist_.back());
+      save_denylist_.pop_back();
+      client_->PersistDrmDenylistDomain(domain);
+      return true;
     }
     return false;
   }
@@ -835,6 +907,13 @@ class DrmTabController final : public DrmContainerHostDelegate {
   DrmUrl heading_;
   bool focus_owed_ = false;
   bool container_focused_ = false;
+  // What the user chose on a prompt and the browser was not yet asked to
+  // save.
+  bool save_auto_switch_ = false;
+  std::vector<std::string> save_denylist_;
+  // An incognito tab's, kept here for as long as the tab.
+  bool otr_auto_switch_ = false;
+  std::vector<std::string> otr_denylist_;
   // Browser shortcuts a container reported, for the browser to run.
   std::vector<DrmHostShortcut> shortcuts_;
 
