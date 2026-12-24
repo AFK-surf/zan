@@ -7,7 +7,7 @@ import pathlib
 import re
 import unittest
 
-from cpp_host_harness import compile_and_run
+from cpp_host_harness import compile_and_run, extract_slice
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ZAN = ROOT / "engine/overlay/chrome/browser/ui/zan"
@@ -2936,6 +2936,267 @@ int main() {
         compile_and_run(
             harness,
             "win_remote_tick_backoff_gate_reset_gpu_asan",
+            include_overlay=True,
+            sanitize=True,
+        )
+
+    def test_space_tip_and_remote_prewarm_cold_start(self):
+        # Verify production kWinRemoteSurfaces includes ZAN_REMOTE_SPACE_TIP,
+        # ZanInvarLoader::ForSurface grants ZAN_INVAR_CAP_SPACE_TIP (preventing
+        # cold-start synchronous zan_invar_shell.dll load), and
+        # StartWinPrewarmIfEligible() prewarms zan_remote.dll in remote mode
+        # while gating child/headless launches before PathExists.
+        k_surfaces = extract_slice(
+            REMOTE_WIN_CC,
+            "constexpr uint32_t kWinRemoteSurfaces =",
+            "\nusing Action =",
+        )
+        for_surface_fn = extract_slice(
+            REMOTE_WIN_CC,
+            "ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {",
+            "\nvoid PrepareRemoteLayer(",
+        )
+        start_prewarm_fn = extract_slice(
+            LOADER_CC,
+            "void ZanInvarLoader::StartWinPrewarmIfEligible() {",
+            "\nvoid ZanInvarLoader::RunWinPrewarmWorker(",
+        )
+        self.assertIn("ZAN_REMOTE_SPACE_TIP", k_surfaces)
+        self.assertIn("ZAN_INVAR_CAP_SPACE_TIP", for_surface_fn)
+        self.assertLess(
+            start_prewarm_fn.index("ShouldStartWinInvarPrewarm(flags)"),
+            start_prewarm_fn.index("ShouldSkipLegacyWinPrewarm(remote_env)"),
+        )
+
+        harness = (
+            r"""
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <ranges>
+#include <set>
+#include <string>
+#include <string_view>
+
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_remote_api.h"
+#include "chrome/browser/ui/zan/zan_remote_win_api.h"
+#include "chrome/browser/ui/zan/zan_remote_win_policy.h"
+#include "chrome/browser/ui/zan/zan_win_prewarm_policy.h"
+
+using HANDLE = void*;
+using BOOL = int;
+static HANDLE g_fake_event = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0x1234));
+static HANDLE CreateEventW(void*, BOOL, BOOL, void*) { return g_fake_event; }
+static void SetEvent(HANDLE) {}
+#define TRUE 1
+#define FALSE 0
+
+namespace base {
+struct FilePath {
+  std::string v;
+  FilePath() = default;
+  explicit FilePath(std::string s) : v(std::move(s)) {}
+  bool empty() const { return v.empty(); }
+  const std::string& value() const { return v; }
+};
+struct CommandLine {
+  std::map<std::string, std::string> switches;
+  static CommandLine* current;
+  static const CommandLine* ForCurrentProcess() { return current; }
+  bool HasSwitch(const char* name) const { return switches.count(name) != 0; }
+};
+CommandLine* CommandLine::current = nullptr;
+struct Lock {};
+struct AutoLock { explicit AutoLock(Lock&) {} };
+struct PlatformThreadHandle { int id = 0; };
+struct PlatformThread {
+  struct Delegate { virtual ~Delegate() = default; virtual void ThreadMain() = 0; };
+  static int create_calls;
+  static bool Create(size_t, Delegate*, PlatformThreadHandle* out) {
+    ++create_calls;
+    out->id = create_calls;
+    return true;
+  }
+};
+int PlatformThread::create_calls = 0;
+static int g_path_exists_calls = 0;
+static std::set<std::string> g_existing_paths;
+bool PathExists(const FilePath& p) {
+  ++g_path_exists_calls;
+  return g_existing_paths.count(p.value()) != 0;
+}
+}  // namespace base
+
+namespace zan {
+static void* MakeWinRemoteNativeHandleThunk(int32_t) { return nullptr; }
+static void DetachWinRemoteSurfaceThunk(int32_t) {}
+
+struct RemoteHostWin {
+  bool started = true;
+  bool fallen_back = false;
+  ZanRemoteWinApi api = {};
+  static RemoteHostWin& Get() { static RemoteHostWin inst; return inst; }
+  const ZanRemoteWinApi* Start() { return started ? &api : nullptr; }
+  bool is_fallen_back() const { return fallen_back; }
+  bool receipts() const { return true; }
+  bool lazy_boost_css() const { return true; }
+  bool omnibox_delta() const { return true; }
+  bool split_header() const { return true; }
+  uint32_t ui_capabilities() const { return ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL; }
+};
+
+class ZanInvarLoader {
+ public:
+  class WinPrewarmThreadDelegate : public base::PlatformThread::Delegate {
+   public:
+    WinPrewarmThreadDelegate(ZanInvarLoader* loader, base::FilePath path)
+        : loader_(loader), path_(std::move(path)) {
+      last_prewarm_path = path_.value();
+    }
+    void ThreadMain() override {}
+    ZanInvarLoader* loader_;
+    base::FilePath path_;
+  };
+  static std::string last_prewarm_path;
+  static ZanInvarLoader* Get() { static ZanInvarLoader inst; return &inst; }
+  static ZanInvarLoader* Remote() { static ZanInvarLoader inst; return &inst; }
+  static ZanInvarLoader* ForSurface(std::string_view kind);
+  void StartWinPrewarmIfEligible();
+  bool is_loaded() const { return loaded_; }
+  uint32_t capabilities() const { return capabilities_; }
+  void ResetForTest() {
+    attempted_ = loaded_ = false;
+    capabilities_ = 0;
+    prewarm_started_.store(false);
+    prewarm_finished_.store(false);
+    prewarm_cancel_requested_ = false;
+    prewarm_done_event_ = nullptr;
+    prewarm_thread_delegate_.reset();
+  }
+
+  bool attempted_ = false;
+  bool loaded_ = false;
+  uint32_t capabilities_ = 0;
+  zan_invar_attach_fn attach_ = nullptr;
+  zan_invar_attach_ex_fn attach_ex_ = nullptr;
+  zan_invar_native_view_fn native_view_ = nullptr;
+  zan_invar_push_snapshot_fn push_snapshot_ = nullptr;
+  zan_invar_invoke_reply_fn invoke_reply_ = nullptr;
+  zan_invar_set_insets_fn set_insets_ = nullptr;
+  zan_invar_put_site_icon_fn put_site_icon_ = nullptr;
+  zan_invar_detach_fn detach_ = nullptr;
+  base::Lock prewarm_lock_;
+  std::atomic<bool> prewarm_started_{false};
+  std::atomic<bool> prewarm_finished_{false};
+  bool prewarm_cancel_requested_ = false;
+  base::PlatformThreadHandle prewarm_thread_handle_;
+  std::unique_ptr<WinPrewarmThreadDelegate> prewarm_thread_delegate_;
+  void* prewarm_done_event_ = nullptr;
+};
+std::string ZanInvarLoader::last_prewarm_path;
+
+static bool IsShellEnabled() {
+  return !base::CommandLine::ForCurrentProcess()->HasSwitch("disable-zan-shell");
+}
+static bool IsWinRemoteGpuExplicitlyEnabled() {
+  const auto* c = base::CommandLine::ForCurrentProcess();
+  return c->HasSwitch("zan-win-remote-gpu") && !c->HasSwitch("disable-zan-win-remote-gpu");
+}
+static bool IsWinRemoteGpuExplicitlyDisabled() {
+  return base::CommandLine::ForCurrentProcess()->HasSwitch("disable-zan-win-remote-gpu");
+}
+static bool HasExplicitInvarLibSwitch() {
+  return base::CommandLine::ForCurrentProcess()->HasSwitch("zan-invar-lib");
+}
+static bool HasExplicitRemoteLibSwitch() {
+  return base::CommandLine::ForCurrentProcess()->HasSwitch("zan-remote-lib");
+}
+static base::FilePath GetRemoteLibraryPath() { return base::FilePath("C:/Zan/zan_remote.dll"); }
+static base::FilePath GetGpuReplayLibraryPath() { return base::FilePath("C:/Zan/zan_invar_gpu.dll"); }
+static base::FilePath GetInvarLibraryPath() { return base::FilePath("C:/Zan/zan_invar_shell.dll"); }
+"""
+            + k_surfaces
+            + "\n"
+            + for_surface_fn
+            + "\n"
+            + start_prewarm_fn
+            + r"""
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+  base::CommandLine cmd;
+  base::CommandLine::current = &cmd;
+  base::g_existing_paths = {"C:/Zan/zan_remote.dll", "C:/Zan/zan_invar_gpu.dll"};
+
+  // 1. ForSurface("space_tip") routes to Remote() with ZAN_INVAR_CAP_SPACE_TIP,
+  //    never touching legacy Get() when remote is active.
+  ZanInvarLoader::Get()->ResetForTest();
+  ZanInvarLoader::Remote()->ResetForTest();
+  auto* tip_loader = ZanInvarLoader::ForSurface("space_tip");
+  assert(tip_loader == ZanInvarLoader::Remote());
+  assert((tip_loader->capabilities() & ZAN_INVAR_CAP_SPACE_TIP) != 0u);
+  assert(!ZanInvarLoader::Get()->attempted_);
+
+  // 2. Default browser launch (default_enabled=false) prewarms legacy zan_invar_shell.dll.
+  ZanInvarLoader::Get()->ResetForTest();
+  ZanInvarLoader::last_prewarm_path.clear();
+  base::PlatformThread::create_calls = 0;
+  ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
+  assert(base::PlatformThread::create_calls == 1);
+  assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_invar_shell.dll");
+
+  // 3. Explicit --zan-win-remote-gpu with DLLs present prewarms zan_remote.dll.
+  cmd.switches.clear();
+  cmd.switches["zan-win-remote-gpu"] = "";
+  ZanInvarLoader::Get()->ResetForTest();
+  ZanInvarLoader::last_prewarm_path.clear();
+  ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
+  assert(base::PlatformThread::create_calls == 2);
+  assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_remote.dll");
+
+  // 4. --zan-win-remote-gpu + --disable-zan-win-remote-gpu falls back to zan_invar_shell.dll.
+  cmd.switches["disable-zan-win-remote-gpu"] = "";
+  ZanInvarLoader::Get()->ResetForTest();
+  ZanInvarLoader::last_prewarm_path.clear();
+  ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
+  assert(base::PlatformThread::create_calls == 3);
+  assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_invar_shell.dll");
+
+  // 5. Missing remote DLLs falls back to prewarming zan_invar_shell.dll.
+  cmd.switches.clear();
+  cmd.switches["zan-win-remote-gpu"] = "";
+  base::g_existing_paths.clear();
+  ZanInvarLoader::Get()->ResetForTest();
+  ZanInvarLoader::last_prewarm_path.clear();
+  ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
+  assert(base::PlatformThread::create_calls == 4);
+  assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_invar_shell.dll");
+
+  // 6. Child/headless/disabled-shell launches never touch PathExists or spawn prewarm.
+  base::g_existing_paths = {"C:/Zan/zan_remote.dll", "C:/Zan/zan_invar_gpu.dll"};
+  for (const char* blocker : {"type", "headless", "disable-zan-shell"}) {
+    cmd.switches.clear();
+    cmd.switches["zan-win-remote-gpu"] = "";
+    cmd.switches[blocker] = "1";
+    ZanInvarLoader::Get()->ResetForTest();
+    const int before_create = base::PlatformThread::create_calls;
+    const int before_exists = base::g_path_exists_calls;
+    ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
+    assert(base::PlatformThread::create_calls == before_create);
+    assert(base::g_path_exists_calls == before_exists);
+  }
+  return 0;
+}
+"""
+        )
+        compile_and_run(
+            harness,
+            "win_remote_space_tip_prewarm_asan",
             include_overlay=True,
             sanitize=True,
         )

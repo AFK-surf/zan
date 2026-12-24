@@ -95,22 +95,6 @@ void ShutdownWinInvarPrewarm() {
 }
 
 void ZanInvarLoader::StartWinPrewarmIfEligible() {
-  const base::FilePath remote_dll = GetRemoteLibraryPath();
-  const base::FilePath gpu_dll = GetGpuReplayLibraryPath();
-  WinRemoteEnvConfig remote_env;
-  remote_env.shell_enabled = IsShellEnabled();
-  remote_env.explicit_enable = IsWinRemoteGpuExplicitlyEnabled();
-  remote_env.explicit_disable = IsWinRemoteGpuExplicitlyDisabled();
-  remote_env.default_enabled = false;
-  remote_env.local_lib_override = HasExplicitInvarLibSwitch() &&
-                                  !remote_env.explicit_enable &&
-                                  !HasExplicitRemoteLibSwitch();
-  remote_env.dlls_available = !remote_dll.empty() && !gpu_dll.empty() &&
-                              base::PathExists(remote_dll) &&
-                              base::PathExists(gpu_dll);
-  if (ShouldSkipLegacyWinPrewarm(remote_env)) {
-    return;
-  }
   const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
   if (!cmd) {
     return;
@@ -132,10 +116,26 @@ void ZanInvarLoader::StartWinPrewarmIfEligible() {
   if (!ShouldStartWinInvarPrewarm(flags)) {
     return;
   }
+  const base::FilePath remote_dll = GetRemoteLibraryPath();
+  const base::FilePath gpu_dll = GetGpuReplayLibraryPath();
+  WinRemoteEnvConfig remote_env;
+  remote_env.shell_enabled = IsShellEnabled();
+  remote_env.explicit_enable = IsWinRemoteGpuExplicitlyEnabled();
+  remote_env.explicit_disable = IsWinRemoteGpuExplicitlyDisabled();
+  remote_env.default_enabled = false;
+  remote_env.local_lib_override = HasExplicitInvarLibSwitch() &&
+                                  !remote_env.explicit_enable &&
+                                  !HasExplicitRemoteLibSwitch();
+  remote_env.dlls_available = !remote_dll.empty() && !gpu_dll.empty() &&
+                              base::PathExists(remote_dll) &&
+                              base::PathExists(gpu_dll);
   // Resolve the DLL path on the main thread before spawning the worker so the
   // worker never reads CommandLine::switches_ concurrently with Chromium's
-  // CreateFeatureList() mutations.
-  const base::FilePath lib_path = GetInvarLibraryPath();
+  // CreateFeatureList() mutations. When Windows remote GPU is eligible, prewarm
+  // `zan_remote.dll` instead of legacy `zan_invar_shell.dll`.
+  const base::FilePath lib_path = ShouldSkipLegacyWinPrewarm(remote_env)
+                                      ? remote_dll
+                                      : GetInvarLibraryPath();
   if (lib_path.empty()) {
     return;
   }
