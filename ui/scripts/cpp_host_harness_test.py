@@ -614,6 +614,82 @@ def test_pch_strict_subset_and_cas_isolation() -> None:
             assert t.build(f"-I{inc_dir}", non_self_contained, out="bin/order", extra_env=pch_env) == ("fail", -1)
 
 
+def test_run_built_exe_etxtbsy_retry() -> None:
+    """_run_built_exe retries bounded ETXTBSY on Linux parallel probes, never retries non-ETXTBSY, and raises once exhausted."""
+    import errno
+
+    exe = Path("/tmp/fake_probe_exe")
+    for capture in (False, True):
+        # First 2 attempts raise ETXTBSY, 3rd succeeds -> passes with linear backoff.
+        calls = 0
+        sleeps: list[float] = []
+
+        def flaky(*_a, **_kw):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise OSError(errno.ETXTBSY, "Text file busy")
+            return subprocess.CompletedProcess([str(exe)], 0, stdout="ok\n", stderr="")
+
+        target = "run_capture" if capture else "subprocess.run"
+        with mock.patch.object(harness.time, "sleep", side_effect=sleeps.append):
+            if capture:
+                with mock.patch.object(harness, "run_capture", side_effect=flaky):
+                    out = harness._run_built_exe(exe, ("--flag",), capture=True)
+                assert out == "ok\n"
+            else:
+                with mock.patch.object(harness.subprocess, "run", side_effect=flaky):
+                    out = harness._run_built_exe(exe, ("--flag",), capture=False)
+                assert out == ""
+        assert calls == 3, f"{target}: expected 3 attempts, got {calls}"
+        assert sleeps == [0.02, 0.04], f"{target}: unexpected backoff {sleeps}"
+
+        # Non-ETXTBSY (ENOENT) fails immediately without sleeping or retrying.
+        calls = 0
+        sleeps.clear()
+
+        def enoent(*_a, **_kw):
+            nonlocal calls
+            calls += 1
+            raise OSError(errno.ENOENT, "No such file or directory")
+
+        with mock.patch.object(harness.time, "sleep", side_effect=sleeps.append):
+            try:
+                if capture:
+                    with mock.patch.object(harness, "run_capture", side_effect=enoent):
+                        harness._run_built_exe(exe, (), capture=True)
+                else:
+                    with mock.patch.object(harness.subprocess, "run", side_effect=enoent):
+                        harness._run_built_exe(exe, (), capture=False)
+                raise AssertionError(f"{target}: expected OSError(ENOENT)")
+            except OSError as exc:
+                assert exc.errno == errno.ENOENT
+        assert calls == 1 and not sleeps, f"{target}: ENOENT must not retry (calls={calls}, sleeps={sleeps})"
+
+        # Persistent ETXTBSY exhausts _ETXTBSY_MAX_ATTEMPTS and re-raises ETXTBSY.
+        calls = 0
+        sleeps.clear()
+
+        def always_busy(*_a, **_kw):
+            nonlocal calls
+            calls += 1
+            raise OSError(errno.ETXTBSY, "Text file busy")
+
+        with mock.patch.object(harness.time, "sleep", side_effect=sleeps.append):
+            try:
+                if capture:
+                    with mock.patch.object(harness, "run_capture", side_effect=always_busy):
+                        harness._run_built_exe(exe, (), capture=True)
+                else:
+                    with mock.patch.object(harness.subprocess, "run", side_effect=always_busy):
+                        harness._run_built_exe(exe, (), capture=False)
+                raise AssertionError(f"{target}: expected OSError(ETXTBSY)")
+            except OSError as exc:
+                assert exc.errno == errno.ETXTBSY
+        assert calls == harness._ETXTBSY_MAX_ATTEMPTS
+        assert len(sleeps) == harness._ETXTBSY_MAX_ATTEMPTS - 1
+
+
 _PARALLEL_COMPILE_SUITES = (
     test_compile_and_run,
     test_cas_build_core_and_shadow,
@@ -647,9 +723,10 @@ def main() -> int:
         test_linker_flags()
         test_parse_depfile()
         test_cas_build_disabled_runs_command_as_is()
+        test_run_built_exe_etxtbsy_retry()
         for fut in futures:
             fut.result()
-    print("CPP_HOST_HARNESS_TEST_OK (17 suites passed)")
+    print("CPP_HOST_HARNESS_TEST_OK (18 suites passed)")
     return 0
 
 

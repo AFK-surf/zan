@@ -59,9 +59,11 @@ jobs:
       updater: ${{ steps.filter.outputs.updater }}
       updater_win: ${{ steps.filter.outputs.updater_win }}
       updater_win_sfx: ${{ steps.filter.outputs.updater_win_sfx }}
+      updater_win_sfx_pr: ${{ steps.filter.outputs.updater_win_sfx_pr }}
       updater_mac: ${{ steps.filter.outputs.updater_mac }}
       installer: ${{ steps.filter.outputs.installer }}
       ui_mac: ${{ steps.filter.outputs.ui_mac }}
+      ui_mac_pr: ${{ steps.filter.outputs.ui_mac_pr }}
       ui_offline: ${{ steps.filter.outputs.ui_offline }}
       ui_win: ${{ steps.filter.outputs.ui_win }}
       ui_win_pr: ${{ steps.filter.outputs.ui_win_pr }}
@@ -648,7 +650,7 @@ jobs:
     # Full PF64 machine-scope ZANSFX02 acceptance suite (T1-T17 including the v0.5.14 service handoff), including signtool-signed SFX.
     name: Windows PF64 Machine Installer Acceptance (ZANSFX02)
     needs: changes
-    if: needs.changes.outputs.updater_win_sfx == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater-win-sfx')
+    if: needs.changes.outputs.updater_win_sfx == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.updater_win_sfx_pr == 'true') && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater-win-sfx')
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -1387,7 +1389,7 @@ jobs:
       prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
     needs: changes
-    if: needs.changes.outputs.ui_mac == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui' || needs.changes.outputs.only_job == 'browser-mac')
+    if: needs.changes.outputs.ui_mac == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.ui_mac_pr == 'true') && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui' || needs.changes.outputs.only_job == 'browser-mac')
     runs-on: macos-15
     # 8m20s has been seen with the long leak gate and the real browser cases both due: 15 leaves a slow runner room.
     timeout-minutes: 15

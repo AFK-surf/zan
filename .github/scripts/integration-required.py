@@ -13,7 +13,7 @@ import json
 import os
 import sys
 
-OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "updater_mac", "installer", "ui_mac", "ui_offline", "ui_win", "ui_win_pr", "browser", "leak_long", "patch_cold")
+OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "installer", "ui_mac", "ui_mac_pr", "ui_offline", "ui_win", "ui_win_pr", "browser", "leak_long", "patch_cold")
 
 # One definition for both --spec and the gate. Ready and draft PRs use the same updater checks.
 def job(name, output, *excluded, pr_output=None, only_aliases=()):
@@ -44,9 +44,9 @@ def job(name, output, *excluded, pr_output=None, only_aliases=()):
 JOBS = {
     "updater": job("updater", "updater"),
     "updater-win": job("updater-win", "updater_win"),
-    "updater-win-sfx": job("updater-win-sfx", "updater_win_sfx", "pull_request", "schedule"),
+    "updater-win-sfx": job("updater-win-sfx", "updater_win_sfx", "schedule", pr_output="updater_win_sfx_pr"),
     "win-installer-smoke": job("win-installer-smoke", "installer", "pull_request"),
-    "native-ui": job("native-ui", "ui_mac", "pull_request", only_aliases=("browser-mac",)),
+    "native-ui": job("native-ui", "ui_mac", pr_output="ui_mac_pr", only_aliases=("browser-mac",)),
     "native-ui-offline": job("native-ui-offline", "ui_offline"),
     "native-ui-win": job("native-ui-win", "ui_win", pr_output="ui_win_pr", only_aliases=("browser-win",)),
     "browser-mac": job("browser-mac", "browser", "pull_request", "schedule"),
@@ -89,10 +89,14 @@ def judge(needs, event):
         bad(f"{event} must not set only_job={only_job!r}")
     if event == "workflow_dispatch" and only_job and only_job not in JOBS:
         bad(f"workflow_dispatch unknown only_job={only_job!r}")
-    if event == "schedule" and any(outputs[k] for k in ("updater", "updater_win_sfx", "updater_mac", "browser", "leak_long", "ui_win_pr")):
+    if event == "schedule" and any(outputs[k] for k in ("updater", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "browser", "leak_long", "ui_mac_pr", "ui_win_pr")):
         bad("schedule may only select cache jobs")
+    if outputs.get("ui_mac_pr") and not outputs.get("ui_mac"):
+        bad("changes: ui_mac_pr=true requires ui_mac=true")
     if outputs.get("ui_win_pr") and not outputs.get("ui_win"):
         bad("changes: ui_win_pr=true requires ui_win=true")
+    if outputs.get("updater_win_sfx_pr") and not outputs.get("updater_win_sfx"):
+        bad("changes: updater_win_sfx_pr=true requires updater_win_sfx=true")
     if event == "workflow_dispatch" and not all(outputs.values()):
         bad("workflow_dispatch must select the full matrix")
     if not ok:

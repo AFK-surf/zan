@@ -128,6 +128,8 @@ assert_case() {
   local want_leak_long="${10:-false}"
   local want_ui_win_pr="${11:-false}"
   local want_updater_mac="${12:-auto}"
+  local want_ui_mac_pr="${13:-false}"
+  local want_updater_win_sfx_pr="${14:-false}"
   if [[ "${want_updater_mac}" == "auto" ]]; then
     if [[ "${event}" == "push" || "${event}" == "workflow_dispatch" ]]; then
       want_updater_mac=true
@@ -161,8 +163,8 @@ $(<"$out_file")"
   fi
   local want_sfx=$want_updater_win
   if [[ "$event" == schedule ]]; then want_sfx=false; fi
-  printf -v want 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nleak_long=%s\n' \
-    "${want_updater}" "${want_updater_win}" "$want_sfx" "${want_updater_mac}" "${want_installer}" "${want_ui}" "${want_ui}" "${want_ui}" "${want_ui_win_pr}" "${want_browser}" "${want_leak_long}"
+  printf -v want 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\nupdater_win_sfx_pr=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_mac_pr=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nleak_long=%s\n' \
+    "${want_updater}" "${want_updater_win}" "$want_sfx" "${want_updater_win_sfx_pr}" "${want_updater_mac}" "${want_installer}" "${want_ui}" "${want_ui_mac_pr}" "${want_ui}" "${want_ui}" "${want_ui_win_pr}" "${want_browser}" "${want_leak_long}"
   if [[ "${got}" != "${want}" ]]; then
     fail "${name}: got:
 ${got}
@@ -227,13 +229,13 @@ assert_case "push-main-zan-ico" push "" "${BASE_SHA}" "${HEAD}" true true false 
 
 # 3. Both dep pins -> installer + ui + browser. ui/deps.env also pins both updater parity toolchains.
 HEAD="$(commit_paths ui/deps.env)"
-assert_case "pr-ui-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true true false true
-assert_case "push-main-ui-deps-env" push "" "${BASE_SHA}" "${HEAD}" true true true true true false true
-assert_case "merge-group-ui-deps-env" merge_group "${BASE_SHA}" "" "${HEAD}" true true true true true false true
+assert_case "pr-ui-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true true true true true true
+assert_case "push-main-ui-deps-env" push "" "${BASE_SHA}" "${HEAD}" true true true true true true true true true
+assert_case "merge-group-ui-deps-env" merge_group "${BASE_SHA}" "" "${HEAD}" true true true true true true true true true
 
 HEAD="$(commit_paths installer/deps.env)"
-assert_case "pr-installer-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true
-assert_case "push-main-installer-deps-env" push "" "${BASE_SHA}" "${HEAD}" false true true true
+assert_case "pr-installer-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true false true auto true false
+assert_case "push-main-installer-deps-env" push "" "${BASE_SHA}" "${HEAD}" false true true true false true auto true false
 
 # 3b. the icon pack scripts -> installer + ui + browser, and the Linux updater (packaging.test.mjs runs them)
 HEAD="$(commit_paths ui/scripts/icon_map.txt ui/scripts/icon_pack_empty/pack.pion.in)"
@@ -372,7 +374,7 @@ done
 HEAD="$(commit_paths ui/scripts/store_io_test.py ui/scripts/real_browser/profiles.py)"
 assert_case "pr-offline-test-and-real-browser" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true
 HEAD="$(commit_paths ui/scripts/store_io_test.py ui/deps.env)"
-assert_case "pr-offline-test-and-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true true false true
+assert_case "pr-offline-test-and-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true true true true true true
 #     an offline test moved under real_browser/ is a change to real_browser/ (and one moved out of it too)
 own_tree offline-move
 mkdir -p "${REPO}/ui/scripts/real_browser"
@@ -395,13 +397,13 @@ assert_case "pr-classifier-self" pull_request "${BASE_SHA}" "" "${HEAD}" linux f
 # 7. Fail-closed negative controls: unknown root file, new action, ci.yml, release.yml -> all jobs true
 #    (leak_long is no job: the diff is known here, and only ci.yml of these is one of the long leak gate's paths)
 HEAD="$(commit_paths unknown-root-config.toml)"
-assert_case "fail-closed-unknown-root-file" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true false true true
+assert_case "fail-closed-unknown-root-file" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true false true true true true
 
 HEAD="$(commit_paths .github/actions/new-browser-action/action.yml)"
-assert_case "fail-closed-new-action" push "" "${BASE_SHA}" "${HEAD}" true true true true false true true
+assert_case "fail-closed-new-action" push "" "${BASE_SHA}" "${HEAD}" true true true true false true true true true
 
 HEAD="$(commit_paths .github/workflows/release.yml)"
-assert_case "fail-closed-release-yml" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true false true true
+assert_case "fail-closed-release-yml" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true false true true true true
 
 # 8. Moving/renaming a native file to docs/ must still classify the deleted source path (--no-renames)
 own_tree native-to-docs
@@ -419,8 +421,8 @@ REPO="${FIXTURE}"
 
 # 9. Large batch (>80 KB path list): single ci.yml vs ci.yml + 1,600 docs must match identically (zero SIGPIPE)
 HEAD_SINGLE="$(commit_paths .github/workflows/ci.yml)"
-assert_case "pr-ci-yml-single" pull_request "${BASE_SHA}" "" "${HEAD_SINGLE}" true true true true true true true
-assert_case "push-ci-yml-single" push "" "${BASE_SHA}" "${HEAD_SINGLE}" true true true true true true true
+assert_case "pr-ci-yml-single" pull_request "${BASE_SHA}" "" "${HEAD_SINGLE}" true true true true true true true true true
+assert_case "push-ci-yml-single" push "" "${BASE_SHA}" "${HEAD_SINGLE}" true true true true true true true true true
 
 own_tree bulk
 python3 - "${REPO}" <<'PY'
@@ -442,17 +444,17 @@ if [[ "${BULK_BYTES}" -lt 80000 ]]; then
   fail "bulk diff fixture too small (${BULK_BYTES} bytes, expected >= 80000)"
 fi
 echo "${BULK_BYTES}" > "${WORK}/bulk_bytes"
-assert_case "pr-ci-yml-plus-1600-docs" pull_request "${BASE_SHA}" "" "${HEAD_BULK}" true true true true true true true
-assert_case "push-ci-yml-plus-1600-docs" push "" "${BASE_SHA}" "${HEAD_BULK}" true true true true true true true
+assert_case "pr-ci-yml-plus-1600-docs" pull_request "${BASE_SHA}" "" "${HEAD_BULK}" true true true true true true true true true
+assert_case "push-ci-yml-plus-1600-docs" push "" "${BASE_SHA}" "${HEAD_BULK}" true true true true true true true true true
 REPO="${FIXTURE}"
 
 # 10. push: main WITHOUT reachable before SHA falls back to all true (leak_long too: what changed cannot be told)
 HEAD="$(commit_paths docs/only.md)"
-assert_case "push-main-empty-before" push "" "" "${HEAD}" true true true true true true
-assert_case "push-main-zero-before" push "" "0000000000000000000000000000000000000000" "${HEAD}" true true true true true true
-assert_case "push-main-unreachable-before" push "" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "${HEAD}" true true true true true true
+assert_case "push-main-empty-before" push "" "" "${HEAD}" true true true true true true auto true true
+assert_case "push-main-zero-before" push "" "0000000000000000000000000000000000000000" "${HEAD}" true true true true true true auto true true
+assert_case "push-main-unreachable-before" push "" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "${HEAD}" true true true true true true auto true true
 assert_case "schedule-cache-jobs" schedule "" "" "${HEAD}" windows true true false false false
-assert_case "manual-full" workflow_dispatch "" "" "${HEAD}" true true true true true true
+assert_case "manual-full" workflow_dispatch "" "" "${HEAD}" true true true true true true auto true true
 
 # 11. leak_long: true for each of verify-native-ui.sh's LEAK_LONG_PATHS (ui/deps.env, frame_log, the script itself,
 #     zan_invar_abi.h and ci.yml are in the cases above), false for their neighbours
@@ -461,20 +463,24 @@ for LISTED in ui/packages/zan_shell/pion.toml ui/packages/zan_shell/pion.lock ui
   ui/packages/zan_shell/src/zan_invar_bridge.c ui/packages/frame_log/pion.toml ui/scripts/appkit_leak_gate.m \
   ui/scripts/appkit_leak_judge.h; do
   HEAD="$(commit_paths "${LISTED}")"
-  assert_case "pr-leak-long-${LISTED}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true true
-  assert_case "push-main-leak-long-${LISTED}" push "" "${BASE_SHA}" "${HEAD}" false false true true true
+  want_dep_pr=false
+  case "${LISTED}" in ui/packages/*/pion.toml|ui/packages/*/pion.lock) want_dep_pr=true ;; esac
+  assert_case "pr-leak-long-${LISTED}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true true "${want_dep_pr}" auto "${want_dep_pr}"
+  assert_case "push-main-leak-long-${LISTED}" push "" "${BASE_SHA}" "${HEAD}" false false true true true "${want_dep_pr}" auto "${want_dep_pr}"
 done
 for NEIGHBOUR in ui/packages/proto/pion.toml ui/packages/zan_shell/src/entry_test.pion ui/packages/zan_shell/src/view.pion \
   ui/packages/frame_log.md.pion ui/scripts/appkit_smoke.m ui/deps.env.bak; do
   HEAD="$(commit_paths "${NEIGHBOUR}")"
-  assert_case "pr-leak-short-${NEIGHBOUR}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false
+  want_dep_pr=false
+  case "${NEIGHBOUR}" in ui/packages/*/pion.toml|ui/packages/*/pion.lock) want_dep_pr=true ;; esac
+  assert_case "pr-leak-short-${NEIGHBOUR}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false "${want_dep_pr}" auto "${want_dep_pr}"
 done
 HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_invar_abi.hh)"
 assert_case "pr-leak-short-engine-neighbour" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true false false
 
 # one listed path among others, and names git would quote without -z (not ASCII, a newline) under frame_log/
 HEAD="$(commit_paths docs/notes.md updater/pion/pion.toml ui/packages/zan_shell/src/entry.pion)"
-assert_case "pr-leak-long-among-others" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true true false true
+assert_case "pr-leak-long-among-others" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true true false true false true
 HEAD="$(commit_paths "ui/packages/frame_log/帧记录.hpp")"
 assert_case "pr-leak-long-non-ascii-path" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true true
 HEAD="$(commit_paths $'ui/packages/frame_log/line1\nline2.hpp')"
@@ -577,8 +583,8 @@ for NON_WIN in ui/packages/zan_shell/src/sidebar.pion ui/scripts/appkit_smoke.m 
   assert_case "pr-ui-win-off-${NON_WIN}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false false
 done
 HEAD="$(commit_paths ui/scripts/build-mac-gpu.sh)"
-assert_case "pr-ui-build-mac-gpu" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true false false
-assert_case "push-main-ui-build-mac-gpu" push "" "${BASE_SHA}" "${HEAD}" linux false true true false false
+assert_case "pr-ui-build-mac-gpu" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true false false false true false
+assert_case "push-main-ui-build-mac-gpu" push "" "${BASE_SHA}" "${HEAD}" linux false true true false false auto true false
 HEAD="$(commit_paths ui/scripts/window_close_policy_test.cc)"
 assert_case "pr-ui-win-off-window-close-policy" pull_request "${BASE_SHA}" "" "${HEAD}" false false true false false false
 HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_invar_view_mac.mm)"
@@ -589,7 +595,9 @@ assert_case "pr-ui-win-off-mac-overlay" pull_request "${BASE_SHA}" "" "${HEAD}" 
 for UPD_MAC_ON in updater/pion/pion.toml updater/pion/pion.lock updater/pion/updater/pion.lock \
   updater/pion/src/manifest.pion updater/pion/src/machine_client.pion; do
   HEAD="$(commit_paths "${UPD_MAC_ON}")"
-  assert_case "pr-updater-mac-on-${UPD_MAC_ON}" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false false false true
+  want_sfx_pr=false
+  case "${UPD_MAC_ON}" in updater/pion/*pion.toml|updater/pion/*pion.lock) want_sfx_pr=true ;; esac
+  assert_case "pr-updater-mac-on-${UPD_MAC_ON}" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false false false true false "${want_sfx_pr}"
 done
 HEAD="$(commit_paths updater/pion/src/manifest.pion ui/packages/zan_shell/src/sidebar.pion)"
 assert_case "pr-updater-mac-mixed-ui" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true false false true
@@ -599,10 +607,28 @@ assert_case "pr-updater-mac-off-deps-icons" pull_request "${BASE_SHA}" "" "${HEA
 HEAD="$(commit_paths scripts/release/adr010_real_upgrade_drill.py)"
 assert_case "pr-updater-mac-off-release-script" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false false false false
 HEAD="$(commit_paths installer/deps.env)"
-assert_case "pr-updater-mac-off-installer-deps" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true false false false
+assert_case "pr-updater-mac-off-installer-deps" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true false true false true false
 EMPTY_TREE="$(git -C "${REPO}" rev-parse "${BASE_SHA}^{tree}")"
 EMPTY_HEAD="$(git -C "${REPO}" commit-tree "${EMPTY_TREE}" -p "${BASE_SHA}" -m "empty commit")"
 assert_case "pr-updater-mac-empty-diff" pull_request "${BASE_SHA}" "" "${EMPTY_HEAD}" false false false false false false true
+
+# 11d. ui_mac_pr & updater_win_sfx_pr: narrow PR front-shifting for dep pins, manifests/locks, and macOS/SFX harnesses
+HEAD="$(commit_paths ui/scripts/popup_pointer_test.inc)"
+assert_case "pr-ui-mac-popup-pointer-inc" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false false false true false
+HEAD="$(commit_paths ui/scripts/popup_pointer_test.py)"
+assert_case "pr-ui-mac-popup-pointer-py" pull_request "${BASE_SHA}" "" "${HEAD}" false false true false false false false true false
+HEAD="$(commit_paths ui/scripts/build-mac-remote.sh)"
+assert_case "pr-ui-mac-build-mac-remote" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false false false true false
+HEAD="$(commit_paths scripts/release/test-win-machine-installer.ps1)"
+assert_case "pr-sfx-test-win-machine-installer" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false false false false false true
+HEAD="$(commit_paths scripts/release/package-win-sfx.mjs)"
+assert_case "pr-sfx-package-win-sfx" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false false false false false true
+HEAD="$(commit_paths updater/pion/sub/deep/pion.toml)"
+assert_case "pr-sfx-updater-deep-pion-toml" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false false false true false true
+HEAD="$(commit_paths updater/pion/foo_pion.toml)"
+assert_case "pr-sfx-updater-foo-pion-toml-off" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false false false true false false
+HEAD="$(commit_paths ui/packages/shell_ui/view.pion)"
+assert_case "pr-ordinary-ui-keeps-mac-and-sfx-pr-false" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false false false false false
 }
 
 part_held() { # sections 12-14: ci.yml's gates and the classifier held to what is read
@@ -644,11 +670,15 @@ if not m_if:
     sys.exit("ci.yml native-ui missing if: expression")
 expr = m_if.group(1).strip()
 
-def eval_gh_if(expr_str, ui, event_name, draft, ui_win_pr=False, only_job=""):
+def eval_gh_if(expr_str, ui, event_name, draft, ui_win_pr=False, ui_mac_pr=False, updater_win_sfx=False, updater_win_sfx_pr=False, only_job=""):
     py = expr_str
     py = re.sub(r"needs\.changes\.outputs\.ui(?:_(?:mac|offline|win))? == 'true'", str(ui), py)
     py = py.replace("needs.changes.outputs.ui_win_pr == 'true'", str(ui_win_pr))
+    py = py.replace("needs.changes.outputs.ui_mac_pr == 'true'", str(ui_mac_pr))
+    py = py.replace("needs.changes.outputs.updater_win_sfx == 'true'", str(updater_win_sfx))
+    py = py.replace("needs.changes.outputs.updater_win_sfx_pr == 'true'", str(updater_win_sfx_pr))
     py = py.replace("github.event_name != 'pull_request'", str(event_name != "pull_request"))
+    py = py.replace("github.event_name != 'schedule'", str(event_name != "schedule"))
     py = py.replace("github.event_name != 'workflow_dispatch'", str(event_name != "workflow_dispatch"))
     py = py.replace("needs.changes.outputs.only_job == ''", str(only_job == ""))
     py = re.sub(r"needs\.changes\.outputs\.only_job == '([^']+)'", lambda m: str(only_job == m.group(1)), py)
@@ -658,16 +688,18 @@ def eval_gh_if(expr_str, ui, event_name, draft, ui_win_pr=False, only_job=""):
     return bool(eval(py, {"__builtins__": {}}, {}))
 
 cases = [
-    ("draft PR with ui=true skips macOS", True, "pull_request", True, False),
-    ("ready PR with ui=true skips macOS", True, "pull_request", False, False),
-    ("ready PR with ui=false skips macOS", False, "pull_request", False, False),
-    ("push main with ui=true runs macOS", True, "push", None, True),
-    ("push main with ui=false skips macOS", False, "push", None, False),
-    ("merge group with ui=true runs macOS", True, "merge_group", None, True),
-    ("merge group with ui=false skips macOS", False, "merge_group", None, False),
+    ("draft PR with ui=true skips macOS", True, "pull_request", True, False, False),
+    ("ready PR with ui=true skips macOS", True, "pull_request", False, False, False),
+    ("ready PR with ui=true and ui_mac_pr=true runs macOS", True, "pull_request", False, True, True),
+    ("ready PR with ui=false and ui_mac_pr=true skips macOS", False, "pull_request", False, True, False),
+    ("ready PR with ui=false skips macOS", False, "pull_request", False, False, False),
+    ("push main with ui=true runs macOS", True, "push", None, False, True),
+    ("push main with ui=false skips macOS", False, "push", None, False, False),
+    ("merge group with ui=true runs macOS", True, "merge_group", None, False, True),
+    ("merge group with ui=false skips macOS", False, "merge_group", None, False, False),
 ]
-for label, ui, ev, draft, want in cases:
-    got = eval_gh_if(expr, ui, ev, draft)
+for label, ui, ev, draft, mac_pr, want in cases:
+    got = eval_gh_if(expr, ui, ev, draft, ui_mac_pr=mac_pr)
     if got != want:
         sys.exit(f"native-ui if check failed ({label}): got={got}, want={want}, expr={expr!r}")
 
@@ -687,7 +719,7 @@ m_off_if = re.search(r"(?m)^    if:\s*(.+)$", m_off.group("body"))
 off_expr = m_off_if and m_off_if.group(1).strip()
 if off_expr != "needs.changes.outputs.ui_offline == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-offline')":
     sys.exit(f"ci.yml native-ui-offline must run whenever ui_offline changed, pull requests included: {off_expr!r}")
-for label, ui, ev, draft, want in cases:
+for label, ui, ev, draft, _mac_pr, want in cases:
     if want and not eval_gh_if(off_expr, ui, ev, draft):
         sys.exit(f"ci.yml native-ui-offline must run whenever native-ui does ({label})")
 
@@ -795,8 +827,25 @@ if re.search(r"setup-go|\bgo (?:build|test|vet|run)\b", text):
 m_upd_win_sfx = re.search(r"(?m)^  updater-win-sfx:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if "      updater_win_sfx: ${{ steps.filter.outputs.updater_win_sfx }}\n" not in text:
     sys.exit("ci.yml changes job must output updater_win_sfx")
-if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win_sfx == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater-win-sfx')\n" not in m_upd_win_sfx.group("body"):
-    sys.exit("ci.yml updater-win-sfx must require updater_win_sfx and exclude pull requests and schedules")
+if "      updater_win_sfx_pr: ${{ steps.filter.outputs.updater_win_sfx_pr }}\n" not in text:
+    sys.exit("ci.yml changes job must output updater_win_sfx_pr")
+if "      ui_mac_pr: ${{ steps.filter.outputs.ui_mac_pr }}\n" not in text:
+    sys.exit("ci.yml changes job must output ui_mac_pr")
+if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win_sfx == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.updater_win_sfx_pr == 'true') && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater-win-sfx')\n" not in m_upd_win_sfx.group("body"):
+    sys.exit("ci.yml updater-win-sfx must require updater_win_sfx, allow PR when updater_win_sfx_pr is true, and exclude schedules")
+m_sfx_if = re.search(r"(?m)^    if:\s*(.+)$", m_upd_win_sfx.group("body"))
+sfx_expr = m_sfx_if and m_sfx_if.group(1).strip()
+for label, sfx, ev, sfx_pr, only_job, want in (
+    ("PR non-SFX updater skips updater-win-sfx", True, "pull_request", False, "", False),
+    ("PR SFX/deps runs updater-win-sfx", True, "pull_request", True, "", True),
+    ("PR sfx=false skips updater-win-sfx", False, "pull_request", True, "", False),
+    ("merge_group sfx=true runs updater-win-sfx", True, "merge_group", False, "", True),
+    ("schedule skips updater-win-sfx", True, "schedule", True, "", False),
+    ("dispatch only updater-win-sfx runs", True, "workflow_dispatch", True, "updater-win-sfx", True),
+):
+    got = eval_gh_if(sfx_expr, False, ev, False, updater_win_sfx=sfx, updater_win_sfx_pr=sfx_pr, only_job=only_job)
+    if got != want:
+        sys.exit(f"updater-win-sfx if check failed ({label}): got={got}, want={want}, expr={sfx_expr!r}")
 for job, m_job, platform, lib in (("native-ui", m_mac, "darwin-arm64", "browser-mac/"),
                                   ("native-ui-win", m_win, "win32-x64", "zan_invar_shell.dll")):
     body = m_job.group("body")
@@ -1409,8 +1458,8 @@ assert_case "merge-group-ui" merge_group "${BASE_SHA}" "" "${HEAD}" false false 
 HEAD="$(commit_paths updater/pion/src/update_command.pion)"
 SECOND_PR="$(PARENT="${HEAD}" commit_paths ui/packages/zan_shell/src/sidebar.pion)"
 assert_case "merge-group-two-prs-add-up" merge_group "${BASE_SHA}" "" "${SECOND_PR}" true true true true false false true
-assert_case "merge-group-empty-base" merge_group "" "" "${HEAD}" true true true true true true true
-assert_case "merge-group-unreachable-base" merge_group "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "" "${HEAD}" true true true true true true true
+assert_case "merge-group-empty-base" merge_group "" "" "${HEAD}" true true true true true true true true true
+assert_case "merge-group-unreachable-base" merge_group "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "" "${HEAD}" true true true true true true true true true
 # a merge_group run takes neither the pull request's base nor the push's before SHA
 HEAD="$(commit_paths docs/queued.md)"
 OUT_FILE="${WORK}/out.${PART}.txt"
@@ -1807,7 +1856,7 @@ python3 -I -B - "${JUDGE}" <<'PY'
 import contextlib, io, json, os, runpy, subprocess, sys
 judge = sys.argv[1]
 JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-offline", "native-ui-win", "browser-mac", "browser-win", "patch-cold-check")
-FALSE = dict(updater="false", updater_win="false", updater_win_sfx="false", updater_mac="false", installer="false", ui_mac="false", ui_offline="false", ui_win="false", ui_win_pr="false", browser="false", leak_long="false",
+FALSE = dict(updater="false", updater_win="false", updater_win_sfx="false", updater_win_sfx_pr="false", updater_mac="false", installer="false", ui_mac="false", ui_mac_pr="false", ui_offline="false", ui_win="false", ui_win_pr="false", browser="false", leak_long="false",
              patch_cold="false")
 DUE = {"updater": "updater", "updater-win": "updater_win", "updater-win-sfx": "updater_win_sfx", "win-installer-smoke": "installer", "native-ui": "ui_mac",
        "native-ui-offline": "ui_offline", "native-ui-win": "ui_win", "browser-mac": "browser", "browser-win": "browser", "patch-cold-check": "patch_cold"}
@@ -1872,17 +1921,19 @@ cases = [
     ("needs with a job the table does not know", {**needs(ALL), "new-job": {"result": "success", "outputs": {}}}, {}, 1),
 ]
 PR_JOBS = {"updater", "updater-win", "native-ui-offline", "patch-cold-check"}
-PR_JOBS_WIN = PR_JOBS | {"native-ui-win"}
+PR_JOBS_ALL_NARROW = PR_JOBS | {"native-ui-win", "native-ui", "updater-win-sfx"}
 WARM = {"native-ui", "native-ui-offline", "native-ui-win", "updater-win", "win-installer-smoke", "patch-cold-check"}
 for label, event, draft, outputs, only_job, due in (
-    ("ready PR (all + win narrow)", "pull_request", "false", ALL, "", PR_JOBS_WIN),
-    ("draft PR (all + win narrow)", "pull_request", "true", ALL, "", PR_JOBS_WIN),
-    ("ready PR (non-win)", "pull_request", "false", {**ALL, "ui_win_pr": "false"}, "", PR_JOBS),
+    ("ready PR (all + win/mac/sfx narrow)", "pull_request", "false", ALL, "", PR_JOBS_ALL_NARROW),
+    ("draft PR (all + win/mac/sfx narrow)", "pull_request", "true", ALL, "", PR_JOBS_ALL_NARROW),
+    ("ready PR (non-narrow)", "pull_request", "false", {**ALL, "ui_win_pr": "false", "ui_mac_pr": "false", "updater_win_sfx_pr": "false"}, "", PR_JOBS),
     ("UI-only non-Win PR", "pull_request", "false", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"native-ui-offline"}),
     ("UI-only Win PR", "pull_request", "false", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "ui_win_pr": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui-win"}),
+    ("UI-only Mac PR", "pull_request", "false", {"ui_mac": "true", "ui_mac_pr": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui"}),
+    ("Updater SFX PR", "pull_request", "false", {"updater": "true", "updater_win": "true", "updater_win_sfx": "true", "updater_win_sfx_pr": "true", "installer": "true"}, "", {"updater", "updater-win", "updater-win-sfx"}),
     ("queued group", "merge_group", "", ALL, "", set(JOBS)),
     ("push without proof", "push", "", ALL, "", set(JOBS)),
-    ("verified push with cold caches", "push", "", {**ALL, "browser": "false", "leak_long": "false", "updater_win_sfx": "false", "ui_win_pr": "false"}, "", set(JOBS) - {"browser-mac", "browser-win", "updater-win-sfx"}),
+    ("verified push with cold caches", "push", "", {**ALL, "browser": "false", "leak_long": "false", "updater_win_sfx": "false", "updater_win_sfx_pr": "false", "ui_mac_pr": "false", "ui_win_pr": "false"}, "", set(JOBS) - {"browser-mac", "browser-win", "updater-win-sfx"}),
     ("verified warm push", "push", "", FALSE, "", set()),
     ("scheduled warm", "schedule", "", {DUE[j]: "true" for j in WARM}, "", WARM),
     ("scheduled UI only", "schedule", "", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true"}, "", {"native-ui", "native-ui-offline", "native-ui-win"}),
@@ -1910,8 +1961,14 @@ cases.extend([
     ("schedule with leak gate", needs({"leak_long": "true"}), {"event": "schedule"}, 1),
     ("schedule with updater_mac", needs({"updater_mac": "true"}), {"event": "schedule"}, 1),
     ("schedule with ui_win_pr", needs({"ui_win_pr": "true"}), {"event": "schedule"}, 1),
+    ("schedule with ui_mac_pr", needs({"ui_mac_pr": "true"}), {"event": "schedule"}, 1),
+    ("schedule with updater_win_sfx_pr", needs({"updater_win_sfx_pr": "true"}), {"event": "schedule"}, 1),
     ("PR ui_win_pr without ui_win", needs({"ui_win_pr": "true"}), {"event": "pull_request"}, 1),
     ("merge_group ui_win_pr without ui_win", needs({"ui_win_pr": "true"}), {"event": "merge_group"}, 1),
+    ("PR ui_mac_pr without ui_mac", needs({"ui_mac_pr": "true"}), {"event": "pull_request"}, 1),
+    ("merge_group ui_mac_pr without ui_mac", needs({"ui_mac_pr": "true"}), {"event": "merge_group"}, 1),
+    ("PR updater_win_sfx_pr without updater_win_sfx", needs({"updater_win_sfx_pr": "true"}), {"event": "pull_request"}, 1),
+    ("merge_group updater_win_sfx_pr without updater_win_sfx", needs({"updater_win_sfx_pr": "true"}), {"event": "merge_group"}, 1),
     ("empty dispatch", needs(), {"event": "workflow_dispatch"}, 1),
     ("dispatch unknown only_job", needs(ALL, only_job="nonexistent"), {"event": "workflow_dispatch"}, 1),
     ("pull_request with only_job", needs(ALL, only_job="native-ui-win"), {"event": "pull_request"}, 1),
@@ -2002,7 +2059,7 @@ linux = "Pion Updater Tests"
 writers = [mac, offline, win, linux, "Pion Updater Tests (Windows)", "Windows Single-File Pion+Invar SFX E2E Smoke",
            "Patch Manifest Cold Check"]
 verified = {"updater", "updater_win", "installer", "ui_mac", "ui_offline", "ui_win", "patch_cold"}
-full = verified | {"browser", "leak_long", "updater_win_sfx", "updater_mac", "ui_win_pr"}
+full = verified | {"browser", "leak_long", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "ui_mac_pr", "ui_win_pr"}
 scheduled = verified - {"updater"}
 
 def jobs(names):
@@ -2091,7 +2148,7 @@ elif mode == "window":
         if path.startswith("runs/1/"):
             return jobs([linux])
         raise TimeoutError("deadline")
-    if reuse(head, False, verified, timeout_api, datetime.now(timezone.utc)) != {"browser", "leak_long", "updater_win_sfx", "updater_mac", "ui_win_pr", "updater"}:
+    if reuse(head, False, verified, timeout_api, datetime.now(timezone.utc)) != {"browser", "leak_long", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "ui_mac_pr", "ui_win_pr", "updater"}:
         sys.exit("timeout discarded a queue proof or an earlier cache hit")
 elif mode == "scheduled":
     same = [run("schedule", 23, head_sha=head)]
