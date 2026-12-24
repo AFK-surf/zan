@@ -88,7 +88,11 @@ document.getElementById('i').focus();
 </script>"""
 
 
-def _drm_caps_round(smoke_exec: str, dll_rel: str, env: Mapping[str, str], cwd: str | None) -> str:
+_DRM_CAPS_SHOW_ONLY_RUNS = 0
+
+
+def _drm_caps_round(smoke_exec: str, dll_rel: str, env: Mapping[str, str], cwd: str | None,
+                    show_only: bool = False) -> str:
     """SPIKE: serves the probe's pages on 127.0.0.1:18459 and runs `--drm-caps` under a hard limit."""
     import http.server
     import threading
@@ -122,6 +126,8 @@ def _drm_caps_round(smoke_exec: str, dll_rel: str, env: Mapping[str, str], cwd: 
     caps_env = dict(env)
     # (sound may start without a press, so that the runner's own input is not what the sound check hangs on)
     caps_env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--autoplay-policy=no-user-gesture-required"
+    if show_only:
+        caps_env["ZAN_CAPS_SHOW_ONLY"] = "1"
     note = ""
     try:
         with open(out_path, "wb") as sink:
@@ -358,6 +364,11 @@ def _run_lane_a(
 
         # SPIKE (never merged): Invar's system web view in an embedded surface. Its findings are read from the log.
         # SPIKE (never merged): the container as the Mixed DRM Tab would open it, on pages of this test's own.
+        for run in range(_DRM_CAPS_SHOW_ONLY_RUNS):
+            chunks.append(f"DRM_CAPS show_only process={run}\n")
+            chunks.append(_drm_caps_round(smoke_exec, dll_rel, env_r2, cwd, show_only=True))
+        if _DRM_CAPS_SHOW_ONLY_RUNS:
+            return 1
         chunks.append(_drm_caps_round(smoke_exec, dll_rel, env_r2, cwd))
         for mode in ("--drm-probe", "--drm-probe-kept"):
             rc, out = _run_step([smoke_exec, dll_rel, mode], env=env_r2, cwd=cwd)

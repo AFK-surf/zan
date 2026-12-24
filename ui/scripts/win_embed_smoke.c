@@ -1934,7 +1934,9 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
   printf("DRM_CAPS host front=%d screen=%dx%d tray=%p webview2=%ls\n", caps_front(host), GetSystemMetrics(SM_CXSCREEN),
          GetSystemMetrics(SM_CYSCREEN), (void*)FindWindowW(L"Shell_TrayWnd", NULL), wv);
   fflush(stdout);
-  for (int round = 0; round < 2; round++) {
+  // ZAN_CAPS_SHOW_ONLY: only "loaded while never shown, then shown, what is on the screen", three times over.
+  int show_only = getenv("ZAN_CAPS_SHOW_ONLY") != NULL;
+  for (int round = 0; round < (show_only ? 3 : 2); round++) {
     g_caps_title_a = g_caps_title_b = g_drm_closed = 0;
     DWORD t_attach = GetTickCount();
     int32_t sid = fn_attach("drm_caps", 8, 0, vt, (void*)(intptr_t)(40 + round));
@@ -1973,6 +1975,7 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
       caps_push(fn_push, sid, "{\"cmd\":\"script\",\"js\":\"zanSize()\"}");
       pump_ms(600);
     }
+    if (show_only) goto caps_close;
     if (!g_caps_title_a) {
       int shown_ok = pump_until(pred_caps_nonzero, &g_caps_title_a, 30000);
       printf("DRM_CAPS round=%d first_page_after_show=%d ms=%lu\n", round, shown_ok, (unsigned long)(GetTickCount() - t_attach));
@@ -2129,12 +2132,13 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
       printf("DRM_CAPS crash ended_browsers=%d told_browser_exited=%d last=%s\n", ended, kind, g_drm_last);
       fflush(stdout);
     }
+  caps_close:
     caps_push(fn_push, sid, "{\"cmd\":\"close\"}");
     pump_until(pred_drm_closed, NULL, 5000);
     ShowWindow(child, SW_HIDE);
     SetParent(child, HWND_MESSAGE);
     fn_detach(sid);
-    pump_ms(4000);
+    pump_ms(show_only ? 150 : 4000);
     int n2 = drm_procs(procs, 64);
     drm_print_procs("caps-after-detach", procs, n2);
     printf("DRM_CAPS round=%d closed=%d webview_processes_left=%d\n", round, g_drm_closed, n2);
