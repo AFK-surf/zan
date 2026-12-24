@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildPionTool } from "../../scripts/release/win-pion-build.mjs";
+import { requirePionc } from "../../scripts/release/pionc-resolve.mjs";
 import { assertCleanZanEngineTree, readPatchSurface, shouldKeepDelta } from "./build-mac-host.mjs";
 import { GN_PROFILES, recordFor } from "./engine-build-id.mjs";
 import {
@@ -224,6 +225,9 @@ export function parseReleaseArgs(
 
   let saveSnapshot = "";
   if (flags.saveSnapshot !== null) {
+    if (flags.gnProfile !== "release") {
+      throw new Error("--save-snapshot is only valid with --gn-profile release");
+    }
     if (!RELEASE_WARM_SNAPSHOT_RE.test(flags.saveSnapshot)) {
       throw new Error(
         `Invalid --save-snapshot: ${flags.saveSnapshot} (must match /^zan-linux-win-m\\d+-release-warm-[a-z0-9-]{1,40}$/)`,
@@ -742,12 +746,12 @@ export function cleanupGcpResources(opts, { run = execFileSync, log = console.lo
   return { names, diskName, keptDisk: preserveDisk ? diskName : null, auditPath, auditText, errors };
 }
 
-function defaultComputeWinTreeSha256(extractedDir, run) {
+function defaultComputeWinTreeSha256(extractedDir, run, env = process.env) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-tree-hash-"));
   try {
     const toolBin = path.join(tmp, "zan-release-tool");
-    buildPionTool({ out: toolBin, run, stdio: "pipe" });
-    return run(toolBin, ["tree-hash", "--platform", PLATFORM, "--dir", extractedDir], { encoding: "utf8" }).trim();
+    buildPionTool({ out: toolBin, run, env, stdio: "pipe" });
+    return run(toolBin, ["tree-hash", "--platform", PLATFORM, "--dir", extractedDir], { encoding: "utf8", env }).trim();
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -761,7 +765,7 @@ export async function finalizeWinHostArtifacts(
     run = execFileSync,
     log = console.log,
     fetchImpl = fetch,
-    computeTreeSha256 = (dir) => defaultComputeWinTreeSha256(dir, run),
+    computeTreeSha256 = null,
     buildDelta = null,
     buildRecordFn = (sha256) => recordFor(opts.repoDir, resolvedSha, PLATFORM, sha256, "receipt", opts.gnProfile || "default"),
     uploadFn = uploadEngineFiles,
@@ -770,6 +774,7 @@ export async function finalizeWinHostArtifacts(
     statSync = fs.statSync,
   } = {},
 ) {
+  const resolveTreeSha256 = computeTreeSha256 || ((dir) => defaultComputeWinTreeSha256(dir, run, env));
   const { sha256, size } = hashFile(zipPath);
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-host-verify-"));
   let treeSha256 = "";
@@ -835,7 +840,7 @@ export async function finalizeWinHostArtifacts(
     }
 
     if (!treeSha256) {
-      treeSha256 = computeTreeSha256(newDir);
+      treeSha256 = resolveTreeSha256(newDir);
     }
     if (!/^[0-9a-f]{64}$/.test(treeSha256)) {
       throw new Error(`Invalid treeSha256: ${treeSha256}`);
@@ -911,8 +916,10 @@ export async function runWinRelease(
     sleep = sleepMs,
     fetchImpl = fetch,
     env = process.env,
+    homeDir = os.homedir(),
     existsSync = fs.existsSync,
     statSync = fs.statSync,
+    isExecutable = undefined,
   } = {},
 ) {
   const startMs = Date.now();
@@ -1019,6 +1026,14 @@ export async function runWinRelease(
       throw new Error(`--upload-symbols requires ${missing.join(", ")} in the environment`);
     }
   }
+
+  const pionToolchain = requirePionc({
+    repoDir: opts.repoDir,
+    env: cleanEnv,
+    homeDir,
+    ...(isExecutable ? { isExecutable } : {}),
+  });
+  const toolEnv = { ...cleanEnv, PIONC: pionToolchain.pionc, ...pionToolchain.envOverrides };
 
   if (opts.saveSnapshot) {
     let snapshotExists = false;
@@ -1308,7 +1323,7 @@ export async function runWinRelease(
       run,
       log,
       fetchImpl,
-      env: cleanEnv,
+      env: toolEnv,
       existsSync,
       statSync,
     });

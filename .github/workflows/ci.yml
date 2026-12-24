@@ -385,6 +385,7 @@ jobs:
             start_suite packaging nice -n 5 node --test scripts/release/packaging.test.mjs
             start_suite remaining-node nice -n 5 node --test --test-concurrency=2 \
               scripts/release/win-pion-build.test.mjs \
+              engine/scripts/ensure-pgo-profile.test.mjs \
               engine/scripts/gcp-win-release.test.mjs \
               engine/scripts/e2e-cdp-client.test.mjs \
               engine/scripts/patch-manifest.test.mjs \
