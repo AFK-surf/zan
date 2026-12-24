@@ -2190,8 +2190,10 @@ elif mode.startswith("cooldown-"):
         return verified - skipped
     kind = mode.split(":", 2)[1]
     if kind == "shared":
-        if mins == 59:
+        if mins == 29:
             want = set()
+        elif mins in (30, 59):
+            want = {"ui_win"}
         elif mins in (60, 119):
             want = {"ui_offline", "ui_win"}
         elif mins == 120:
@@ -2199,7 +2201,7 @@ elif mode.startswith("cooldown-"):
         else:
             sys.exit(f"unexpected cooldown-shared minute {mins}")
     elif kind == "win":
-        want = {"ui_offline", "ui_win"} if mins >= 60 else set()
+        want = {"ui_offline", "ui_win"} if mins >= 60 else ({"ui_win"} if mins >= 30 else set())
     elif kind == "mac":
         want = {"ui_offline", "ui_mac"} if mins >= 120 else ({"ui_offline"} if mins >= 60 else set())
     elif kind == "linux":
@@ -2329,7 +2331,7 @@ main_case "$(commit_paths engine/scripts/verify-m159-headers.mjs)" schedule-patc
 main_case "$(commit_paths engine/patches/0001-startup-and-crash.patch)" schedule-patch_cold
 main_case "$(commit_paths ui/deps.env)" schedule-ui_mac-ui_offline-ui_win-installer-updater_win
 SIDEBAR_HEAD="$(commit_paths .github/workflows/ci.yml ui/packages/zan_shell/src/sidebar.pion)"
-for MINS in 59 60 119 120; do
+for MINS in 29 30 59 60 119 120; do
   main_case "${SIDEBAR_HEAD}" "cooldown-${MINS}:shared"
 done
 for WIN_ONLY in ui/native/zan_remote_win.cpp ui/scripts/run_win_ci.py ui/scripts/build-win-gpu.py \
