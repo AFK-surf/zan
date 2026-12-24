@@ -2,18 +2,21 @@
 // Release deploy gate for Cloudflare Pages (.github/workflows/pages.yml).
 //
 // Prevents release-prep PRs (which add the upcoming release to CHANGELOG.md and
-// site/public/changelog/index.html while site/public/downloads.json still points
-// at the previous release) from publishing the unreleased changelog early.
+// site/public/changelog/index.html before that release is published) from
+// publishing the unreleased changelog early: the site deploys only when the live
+// feed (/r/latest.json) already names CHANGELOG.md's latest release, or a later one.
 //
 // Usage:
-//   node scripts/site/should-deploy.mjs [--changelog CHANGELOG.md] [--downloads site/public/downloads.json] [--force-deploy] [--github-output <file>]
+//   node scripts/site/should-deploy.mjs --latest <url of /r/latest.json> [--changelog CHANGELOG.md] [--force-deploy] [--github-output <file>]
 //
 // Exit codes:
 //   0  Valid state; prints DEPLOY_ALLOWED / FORCE_DEPLOY / SKIP_DEPLOY.
-//   1  Fail-closed error (missing/invalid files, unparseable version, or downloads.json > CHANGELOG.md).
+//   1  Fail-closed error (missing/invalid CHANGELOG.md, or a live feed that cannot be read).
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { liveRelease } from "./render-downloads.mjs";
 
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 const H2_HEADING_RE = /^##[ \t]+([^\r\n]*)/gm;
@@ -114,43 +117,17 @@ export function extractTopChangelogVersion(changelogText) {
   throw new Error("CHANGELOG.md has no released version heading");
 }
 
-export function extractDownloadsVersion(downloadsText) {
-  if (typeof downloadsText !== "string") {
-    throw new Error("downloads.json content must be a string");
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(downloadsText);
-  } catch (err) {
-    throw new Error(`downloads.json is not valid JSON: ${err.message}`);
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("downloads.json must be a JSON object");
-  }
-  if (typeof parsed.version !== "string" || parsed.version.trim() === "") {
-    throw new Error(`downloads.json: missing or empty version (${JSON.stringify(parsed.version)})`);
-  }
-  return parseVersion(parsed.version, "downloads.json version");
-}
-
-export function evaluateDeployGate({ changelogText, downloadsText, forceDeploy = false }) {
+export function evaluateDeployGate({ changelogText, liveVersion, forceDeploy = false }) {
   const changelog = extractTopChangelogVersion(changelogText);
-  const downloads = extractDownloadsVersion(downloadsText);
-  const cmp = compareVersions(changelog, downloads);
+  const live = parseVersion(liveVersion, "live release version");
+  const versions = { liveVersion: live.normalized, changelogVersion: changelog.normalized };
 
-  if (cmp < 0) {
-    throw new Error(
-      `version inversion: site/public/downloads.json (${downloads.normalized}) is ahead of CHANGELOG.md (${changelog.normalized})`,
-    );
-  }
-
-  if (cmp === 0) {
+  if (compareVersions(changelog, live) <= 0) {
     return {
       deploy: true,
       code: "DEPLOY_ALLOWED",
-      downloadsVersion: downloads.normalized,
-      changelogVersion: changelog.normalized,
-      message: `DEPLOY_ALLOWED: downloads.json (${downloads.normalized}) matches CHANGELOG.md (${changelog.normalized}).`,
+      ...versions,
+      message: `DEPLOY_ALLOWED: CHANGELOG.md (${changelog.normalized}) is published (live release ${live.normalized}).`,
     };
   }
 
@@ -158,25 +135,23 @@ export function evaluateDeployGate({ changelogText, downloadsText, forceDeploy =
     return {
       deploy: true,
       code: "FORCE_DEPLOY",
-      downloadsVersion: downloads.normalized,
-      changelogVersion: changelog.normalized,
-      message: `FORCE_DEPLOY: workflow_dispatch force_deploy=true overriding version mismatch (downloads.json=${downloads.normalized}, CHANGELOG.md=${changelog.normalized}).`,
+      ...versions,
+      message: `FORCE_DEPLOY: workflow_dispatch force_deploy=true overriding version mismatch (live release=${live.normalized}, CHANGELOG.md=${changelog.normalized}).`,
     };
   }
 
   return {
     deploy: false,
     code: "SKIP_DEPLOY",
-    downloadsVersion: downloads.normalized,
-    changelogVersion: changelog.normalized,
-    message: `SKIP_DEPLOY: CHANGELOG.md (${changelog.normalized}) is ahead of downloads.json (${downloads.normalized}); release preparation commit detected, skipping Cloudflare Pages deploy.`,
+    ...versions,
+    message: `SKIP_DEPLOY: CHANGELOG.md (${changelog.normalized}) is ahead of the live release (${live.normalized}); release preparation commit detected, skipping Cloudflare Pages deploy.`,
   };
 }
 
 function parseArgs(argv) {
   const opts = {
     changelog: "CHANGELOG.md",
-    downloads: "site/public/downloads.json",
+    latest: "",
     forceDeploy: false,
     githubOutput: "",
   };
@@ -185,9 +160,9 @@ function parseArgs(argv) {
     if (arg === "--changelog") {
       if (i + 1 >= argv.length) throw new Error("--changelog requires a path");
       opts.changelog = argv[++i];
-    } else if (arg === "--downloads") {
-      if (i + 1 >= argv.length) throw new Error("--downloads requires a path");
-      opts.downloads = argv[++i];
+    } else if (arg === "--latest") {
+      if (i + 1 >= argv.length) throw new Error("--latest requires a URL");
+      opts.latest = argv[++i];
     } else if (arg === "--force-deploy") {
       opts.forceDeploy = true;
     } else if (arg === "--github-output") {
@@ -197,6 +172,7 @@ function parseArgs(argv) {
       throw new Error(`unknown argument: ${arg}`);
     }
   }
+  if (!opts.latest) throw new Error("--latest <url of /r/latest.json> is required");
   return opts;
 }
 
@@ -208,13 +184,12 @@ function readRequiredFile(filePath, label) {
   return fs.readFileSync(resolved, "utf8");
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const changelogText = readRequiredFile(opts.changelog, "CHANGELOG.md");
-  const downloadsText = readRequiredFile(opts.downloads, "downloads.json");
   const result = evaluateDeployGate({
     changelogText,
-    downloadsText,
+    liveVersion: (await liveRelease(opts.latest)).version,
     forceDeploy: opts.forceDeploy,
   });
 
@@ -222,7 +197,7 @@ function main() {
     const lines = [
       `deploy=${result.deploy ? "true" : "false"}`,
       `code=${result.code}`,
-      `downloads_version=${result.downloadsVersion}`,
+      `live_version=${result.liveVersion}`,
       `changelog_version=${result.changelogVersion}`,
       `reason=${result.message}`,
     ].join("\n") + "\n";
@@ -233,10 +208,8 @@ function main() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    main();
-  } catch (err) {
+  main().catch((err) => {
     console.error(`DEPLOY_GATE_ERROR: ${err.message}`);
     process.exit(1);
-  }
+  });
 }

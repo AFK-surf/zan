@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { BEGIN, END, cut, fragment } from "./render-downloads.mjs";
+import { BEGIN, END, PLACEHOLDER, cut, fragment } from "./render-downloads.mjs";
 import { extractChangelogReleases } from "./should-deploy.mjs";
 
 // (the pages are read as a browser's document tree: html-dom.mjs, on a pinned HTML5 parser)
@@ -24,16 +24,11 @@ const SAFE_R2_PATH_RE = /^\/r\/releases\/[A-Za-z0-9._/-]+$/;
 // What an address of a release's file holds, however it is written: its folder, an installer's ending, the checksums.
 const RELEASE_ADDRESS_RE = /releases\/|\.dmg|\.exe|sha256sums/i;
 
-for (const f of ["index.html", "changelog/index.html", "about/index.html", "about.css", "style.css", "app.js", "downloads.json", "_headers", "favicon.svg", "404.html"]) {
+for (const f of ["index.html", "changelog/index.html", "about/index.html", "about.css", "style.css", "app.js", "_headers", "favicon.svg", "404.html"]) {
   if (!fs.existsSync(path.join(siteDir, f))) errors.push(`missing ${f}`);
 }
 for (const f of ["wrangler.toml", "functions/r/[[path]].js"]) {
   if (!fs.existsSync(path.join(siteRoot, f))) errors.push(`missing ${f} under ${siteRoot}`);
-}
-
-function isValidDownloadUrl(url) {
-  if (typeof url !== "string" || url.includes("..")) return false;
-  return SAFE_R2_PATH_RE.test(url) || url.startsWith("https://");
 }
 
 function checkHtmlPage(relPath) {
@@ -81,26 +76,6 @@ if (errors.length === 0) {
     checkHtmlPage(page);
   }
 
-  let cfg;
-  try {
-    cfg = JSON.parse(read("downloads.json"));
-  } catch (e) {
-    errors.push(`downloads.json is not valid JSON: ${e.message}`);
-  }
-  if (cfg !== undefined && (cfg === null || typeof cfg !== "object" || Array.isArray(cfg))) {
-    errors.push(`downloads.json must be a JSON object, it is ${JSON.stringify(cfg)}`);
-    cfg = undefined;
-  }
-  if (cfg) {
-    if (typeof cfg.version !== "string") errors.push("downloads.json: version must be a string (empty to hide)");
-    for (const key of ["macos", "windows"]) {
-      const url = cfg[key] && cfg[key].url;
-      if (!isValidDownloadUrl(url)) {
-        errors.push(`downloads.json: ${key}.url must be a same-origin /r/releases/... path or https:// URL`);
-      }
-    }
-  }
-
   // The changelog page is written by hand: it must list the releases of CHANGELOG.md, in the same order.
   const released = extractChangelogReleases(fs.readFileSync(path.join(siteRoot, "..", "CHANGELOG.md"), "utf8"));
   const onPage = elements(read("changelog/index.html"), "article")
@@ -111,64 +86,35 @@ if (errors.length === 0) {
     errors.push(`changelog/index.html lists [${onPage.join(", ")}], CHANGELOG.md has [${released.join(", ")}]`);
   }
 
-  // What the page falls back to when /r/latest.json cannot be read (downloads.json) is written by hand. It must name
-  // CHANGELOG.md's latest release or the one before it. The one before is allowed because a release's changelog change
-  // can merge before that release's files are online: it then leaves the fallback on the release before, whose files
-  // are there. It cannot leave it further back: with the new release on top, an untouched fallback is two behind and
-  // fails.
-  const allowed = released.slice(0, 2);
-  if (cfg && allowed.length) {
-    const v = cfg.version;
-    if (!allowed.includes(v)) {
-      errors.push(`downloads.json: version is ${JSON.stringify(v)}; it must be CHANGELOG.md's latest release or the one before it (${allowed.join(" or ")})`);
-    } else {
-      const want = {
-        macos: `/r/releases/${v}/Zan-${v}-darwin-arm64.dmg`,
-        windows: `/r/releases/${v}/Zan-Setup-${v}-win32-x64.exe`,
-        checksums: `/r/releases/${v}/SHA256SUMS.txt`,
-      };
-      // Each of the three is that very string (app.js takes nothing else).
-      const json = { macos: cfg.macos && cfg.macos.url, windows: cfg.windows && cfg.windows.url, checksums: cfg.checksums };
-      for (const key of Object.keys(want)) {
-        if (json[key] !== want[key]) errors.push(`downloads.json: ${key} link is ${JSON.stringify(json[key])}, downloads.json's version ${v} needs ${want[key]}`);
-      }
-    }
-    for (const key of ["macos", "windows"]) {
-      const label = cfg[key] && cfg[key].label;
-      if (typeof label !== "string" || !label) errors.push(`downloads.json: ${key}.label is ${JSON.stringify(label)}; it must be the words under the button`);
-    }
-  }
-
   // The links index.html carries before any script runs are not written by hand: they are one fragment, between two
-  // marker lines, made from downloads.json (render-downloads.mjs). Made again here, it must be what the page holds,
-  // byte for byte; and nothing else on the page may address a release's file, in any element, attribute or text, so
-  // that there is one place a download link can be and one thing it can say.
+  // marker lines, made by render-downloads.mjs. In the repository it names no release (a deploy writes the live one
+  // over it, and the fallback downloads.json beside it). Made again here, it must be what the page holds, byte for
+  // byte; and nothing else on the page may address a release's file, in any element, attribute or text, so that
+  // there is one place a download link can be and one thing it can say.
+  const cfg = PLACEHOLDER;
   const home = read("index.html");
   const parts = cut(home);
   if (!parts) {
     errors.push(`index.html: the downloads fragment's two marker lines are not there, once each (${BEGIN.trim()} ... ${END.trim()})`);
   } else {
-    const strings = cfg && [cfg.version, cfg.macos && cfg.macos.url, cfg.macos && cfg.macos.label, cfg.windows && cfg.windows.url, cfg.windows && cfg.windows.label, cfg.checksums];
-    if (strings && strings.every((x) => typeof x === "string") && parts.inside !== fragment(cfg)) {
+    if (parts.inside !== fragment(cfg)) {
       const made = fragment(cfg).split("\n");
       const held = parts.inside.split("\n");
       const at = made.findIndex((line, k) => line !== held[k]);
-      errors.push(`index.html: the downloads fragment is not what downloads.json makes (line ${at + 1} of it is ${JSON.stringify(held[at])}, made ${JSON.stringify(made[at])}); run: node scripts/site/render-downloads.mjs`);
+      errors.push(`index.html: the downloads fragment is not what render-downloads.mjs makes (line ${at + 1} of it is ${JSON.stringify(held[at])}, made ${JSON.stringify(made[at])}); run: node scripts/site/render-downloads.mjs`);
     }
     // The fragment's bytes being right does not put its links in the page: the two marker lines and all between them
     // can sit inside a <template>, a comment or a <textarea>, where a browser makes no link of them. So the page's own
     // document tree (what a <template> holds left out, as a browser leaves it) must hold each of the three exactly once,
-    // with the address downloads.json gives it.
-    if (strings && strings.every((x) => typeof x === "string")) {
-      const anchors = elements(home, "a");
-      for (const [key, found, href] of [
-        ["macos", anchors.filter((a) => a.get("data-platform") === "macos"), cfg.macos.url],
-        ["windows", anchors.filter((a) => a.get("data-platform") === "windows"), cfg.windows.url],
-        ["checksums", anchors.filter((a) => a.has("data-checksums")), cfg.checksums],
-      ]) {
-        if (found.length !== 1) errors.push(`index.html: the page's document tree holds ${found.length} ${key} links, not 1 (the downloads fragment must be in the page itself, not in a <template> or a comment)`);
-        else if (found[0].get("href") !== href) errors.push(`index.html: the page's ${key} link is ${JSON.stringify(found[0].get("href"))}, downloads.json gives ${href}`);
-      }
+    // with the address the fragment gives it.
+    const anchors = elements(home, "a");
+    for (const [key, found, href] of [
+      ["macos", anchors.filter((a) => a.get("data-platform") === "macos"), cfg.macos.url],
+      ["windows", anchors.filter((a) => a.get("data-platform") === "windows"), cfg.windows.url],
+      ["checksums", anchors.filter((a) => a.has("data-checksums")), cfg.checksums],
+    ]) {
+      if (found.length !== 1) errors.push(`index.html: the page's document tree holds ${found.length} ${key} links, not 1 (the downloads fragment must be in the page itself, not in a <template> or a comment)`);
+      else if (found[0].get("href") !== href) errors.push(`index.html: the page's ${key} link is ${JSON.stringify(found[0].get("href"))}, the fragment gives ${href}`);
     }
     const outside = parts.before + parts.after;
     const said = RELEASE_ADDRESS_RE.exec(outside);

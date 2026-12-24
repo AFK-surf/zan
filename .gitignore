@@ -32,3 +32,4 @@ __pycache__/
 !/updater/pion/setup/machine_e2e/pion.lock
 !/updater/pion/updater/pion.lock
 !/updater/pion/updater_e2e/pion.lock
+site/public/downloads.json

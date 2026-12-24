@@ -30,7 +30,7 @@ Repository-level release policy for `AFK-surf/zan`, enforced by `scripts/release
 1. **Signed dry-run**: `prepare --dispatch-dry-run` refuses to auto-cancel active `release.yml` runs (prevents aborting an in-flight publish) and dispatches `publish_release=false` + `require_win_signing=true`.
 2. **Read-only verify**: `publish --run-id <ID>` verifies exact workflow path, `main`, `run_attempt` artifacts with `sha256` digests, macOS notarization steps, Windows Authenticode verification, skipped `Tag & Publish R2 Incremental Feed`, and that tag `v<ver>` does not already exist. macOS signed dry-run acceptance must also verify the full `Helpers/` least-privilege entitlements snapshot (covering all `.app` helpers and standalone helper executables).
 3. **Explicit publish**: Re-run with `--confirm-publish` after owner approval (`dispatched: true, published: false` until workflow succeeds). Optional `--revoke-gcloud` revokes only the active human account.
-4. **Website**: After publish succeeds, update `site/public/downloads.json` and run `node scripts/site/render-downloads.mjs`.
+4. **Website**: No manual step. The publish run dispatches `pages.yml`, which deploys once `/r/latest.json` names `CHANGELOG.md`'s latest release and writes the page's download links from it.
 
 ```bash
 node scripts/release/release-cut.mjs plan
