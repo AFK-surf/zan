@@ -7,16 +7,23 @@
 // feed (/r/latest.json) already names CHANGELOG.md's latest release, or a later one.
 //
 // Usage:
-//   node scripts/site/should-deploy.mjs --latest <url of /r/latest.json> [--changelog CHANGELOG.md] [--force-deploy] [--github-output <file>]
+//   node scripts/site/should-deploy.mjs --latest <url of /r/latest.json> [--changelog CHANGELOG.md] [--force-deploy]
+//     [--expected-version X.Y.Z] [--release-out <file>] [--github-output <file>]
+//
+// --expected-version: the release whose publishing asked for this deploy (release.yml). A feed still behind it is a
+// stale answer, not a release preparation: the gate looks again, and fails if the feed never names it.
+// --release-out: when the answer is to deploy, the release read from the feed is written there for
+// render-downloads.mjs --release, so that the page carries the very release the gate judged.
 //
 // Exit codes:
 //   0  Valid state; prints DEPLOY_ALLOWED / FORCE_DEPLOY / SKIP_DEPLOY.
-//   1  Fail-closed error (missing/invalid CHANGELOG.md, or a live feed that cannot be read).
+//   1  Fail-closed error (missing/invalid CHANGELOG.md, a live feed that cannot be read, or one behind --expected-version).
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { liveRelease } from "./render-downloads.mjs";
+import { fromLatestEnvelope } from "../../site/public/release.js";
+import { takenRelease } from "./render-downloads.mjs";
 
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 const H2_HEADING_RE = /^##[ \t]+([^\r\n]*)/gm;
@@ -122,11 +129,14 @@ export function evaluateDeployGate({ changelogText, liveVersion, forceDeploy = f
   const live = parseVersion(liveVersion, "live release version");
   const versions = { liveVersion: live.normalized, changelogVersion: changelog.normalized };
 
-  if (compareVersions(changelog, live) <= 0) {
+  const cmp = compareVersions(changelog, live);
+  if (cmp <= 0) {
     return {
       deploy: true,
       code: "DEPLOY_ALLOWED",
       ...versions,
+      // (nothing unpublished can leak, but a release is online that CHANGELOG.md, and so the changelog page, does not have)
+      warning: cmp < 0 ? `the live release (${live.normalized}) is ahead of CHANGELOG.md (${changelog.normalized}): the changelog page will not list it` : "",
       message: `DEPLOY_ALLOWED: CHANGELOG.md (${changelog.normalized}) is published (live release ${live.normalized}).`,
     };
   }
@@ -147,11 +157,33 @@ export function evaluateDeployGate({ changelogText, liveVersion, forceDeploy = f
     message: `SKIP_DEPLOY: CHANGELOG.md (${changelog.normalized}) is ahead of the live release (${live.normalized}); release preparation commit detected, skipping Cloudflare Pages deploy.`,
   };
 }
+const LOOKS = 4;
+
+// The release the feed at `url` names, as the page takes it. The feed is looked at up to LOOKS times, a pause apart,
+// while it cannot be read or is behind `expected`; then that is an error.
+export async function liveRelease(url, { expected = "", pauseMs = 10000 } = {}) {
+  let failure;
+  for (let look = 1; look <= LOOKS; look++) {
+    if (look > 1) await new Promise((resolve) => setTimeout(resolve, pauseMs));
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const release = takenRelease(fromLatestEnvelope(await response.json()));
+      if (!expected || compareVersions(release.version, expected) >= 0) return release;
+      failure = `the live release at ${url} is ${release.version} after ${look} looks; release ${parseVersion(expected, "--expected-version").normalized} was expected`;
+    } catch (err) {
+      failure = `cannot read the live release at ${url}: ${err.cause?.message || err.message}`;
+    }
+  }
+  throw new Error(failure);
+}
 
 function parseArgs(argv) {
   const opts = {
     changelog: "CHANGELOG.md",
     latest: "",
+    expectedVersion: "",
+    releaseOut: "",
     forceDeploy: false,
     githubOutput: "",
   };
@@ -163,6 +195,12 @@ function parseArgs(argv) {
     } else if (arg === "--latest") {
       if (i + 1 >= argv.length) throw new Error("--latest requires a URL");
       opts.latest = argv[++i];
+    } else if (arg === "--expected-version") {
+      if (i + 1 >= argv.length) throw new Error("--expected-version requires a version");
+      opts.expectedVersion = parseVersion(argv[++i], "--expected-version").normalized;
+    } else if (arg === "--release-out") {
+      if (i + 1 >= argv.length) throw new Error("--release-out requires a path");
+      opts.releaseOut = argv[++i];
     } else if (arg === "--force-deploy") {
       opts.forceDeploy = true;
     } else if (arg === "--github-output") {
@@ -187,11 +225,12 @@ function readRequiredFile(filePath, label) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const changelogText = readRequiredFile(opts.changelog, "CHANGELOG.md");
-  const result = evaluateDeployGate({
-    changelogText,
-    liveVersion: (await liveRelease(opts.latest)).version,
-    forceDeploy: opts.forceDeploy,
+  const release = await liveRelease(opts.latest, {
+    expected: opts.expectedVersion,
+    pauseMs: Number(process.env.SHOULD_DEPLOY_RETRY_MS || 10000),
   });
+  const result = evaluateDeployGate({ changelogText, liveVersion: release.version, forceDeploy: opts.forceDeploy });
+  if (result.deploy && opts.releaseOut) fs.writeFileSync(opts.releaseOut, JSON.stringify(release) + "\n");
 
   if (opts.githubOutput) {
     const lines = [
@@ -204,6 +243,7 @@ async function main() {
     fs.appendFileSync(opts.githubOutput, lines, "utf8");
   }
 
+  if (result.warning) console.log(`::warning::${result.warning}`);
   console.log(result.message);
 }
 

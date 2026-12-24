@@ -119,7 +119,7 @@ jobs:
             PION_TEST_PID=$!
           fi
           BUDGET_RC=0
-          bash ui/scripts/check-pr-budget.sh --require-base "${MODE_ARGS[@]}" "${BASE_REF}" || BUDGET_RC=$?
+          bash ui/scripts/check-pr-budget.sh --require-base ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} "${BASE_REF}" || BUDGET_RC=$?
           PION_TEST_RC=0
           if [ -n "$PION_TEST_PID" ]; then
             wait "$PION_TEST_PID" || PION_TEST_RC=$?
