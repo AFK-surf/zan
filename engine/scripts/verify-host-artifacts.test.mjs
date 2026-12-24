@@ -110,21 +110,53 @@ test("directory, ZIP, tar.gz and saved inventory use the same tree through the C
   assert.equal(fs.existsSync(rejected), false);
 });
 
-test("promotion checks the changed pin against the previous same-profile host", async () => {
+test("promotion checks the changed pin against the previous host (same-profile and cross-profile)", async () => {
   const { verifyPins } = await import("./verify-host-pins.mjs");
   const old = { artifacts: Object.fromEntries([win, mac].map(id => [id.platform, { sha256: "prev", build: { gnProfile: "default" } }])) };
   const next = structuredClone(old);
   let calls = 0;
   const read = async (manifest, id) => {
     calls++;
-    assert.deepEqual(id, win);
-    return manifest === old ? baseline : inv(win, [...core, binary("chrome_renderer.dll")]);
+    assert.equal(id.platform, win.platform);
+    return manifest === old ? inv(id, core) : inv(id, [...core, binary("chrome_renderer.dll")]);
   };
   assert.deepEqual(await verifyPins(old, next, read), []);
   assert.equal(calls, 0);
   next.artifacts[win.platform].sha256 = "new";
   assert.equal((await verifyPins(old, next, read))[0].passed, false);
   assert.equal(calls, 2);
-  next.artifacts[win.platform].build.gnProfile = "release";
-  await assert.rejects(verifyPins(old, next, read), /same-profile/);
+
+  // Missing pin.build.gnProfile still throws.
+  delete next.artifacts[win.platform].build.gnProfile;
+  await assert.rejects(verifyPins(old, next, read), /Missing host gnProfile/);
+});
+
+test("compare allowProfileChange permits default <-> release while keeping platform, role, core binaries, and budgets strict", () => {
+  const winRelease = { ...win, profile: "release" };
+  const relInv = inv(winRelease, core);
+
+  // Without allowProfileChange -> throws Baseline profile mismatch.
+  assert.throws(() => compare(relInv, baseline), /Baseline profile mismatch/);
+  assert.throws(() => compare(baseline, relInv), /Baseline profile mismatch/);
+
+  // With allowProfileChange: default -> release and release -> default both pass with profileChange + markdown header.
+  const up = compare(relInv, baseline, { allowProfileChange: true });
+  assert.equal(up.passed, true);
+  assert.deepEqual(up.profileChange, { from: "default", to: "release" });
+  assert.match(markdown(up), /^## win32-x64 \/ default -> release \/ host — PASS/m);
+
+  const down = compare(baseline, relInv, { allowProfileChange: true });
+  assert.equal(down.passed, true);
+  assert.deepEqual(down.profileChange, { from: "release", to: "default" });
+  assert.match(markdown(down), /^## win32-x64 \/ release -> default \/ host — PASS/m);
+
+  // platform and role mismatches still throw even with allowProfileChange.
+  assert.throws(() => compare(inv(mac, core), baseline, { allowProfileChange: true }), /Baseline platform mismatch/);
+  assert.throws(() => compare({ ...relInv, role: "full" }, baseline, { allowProfileChange: true }), /Baseline role mismatch/);
+
+  // Cross-profile missing core binary still fails.
+  const missingCore = inv(winRelease, core.slice(1));
+  const bad = compare(missingCore, baseline, { allowProfileChange: true });
+  assert.equal(bad.passed, false);
+  assert.match(bad.errors.join("\n"), /Missing or invalid core binary/);
 });

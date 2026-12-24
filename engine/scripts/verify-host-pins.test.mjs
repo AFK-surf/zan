@@ -191,3 +191,35 @@ test("changed host sha256 compares inventories and also probes all new deltas", 
     { url: "https://engine.zan.bz/0.5.9/deltas/win32-x64-from-0.5.8.zdelta", size: 54321 },
   ]);
 });
+
+test("changed host sha256 across gnProfile (default -> release and release -> default) compares with old/new profiles and reports profileChange", async () => {
+  const core = ["chrome.exe", "chrome.dll", "chrome_elf.dll"].map((p) => ({ path: p, bytes: 8192, executable: true }));
+
+  for (const [fromProfile, toProfile] of [
+    ["default", "release"],
+    ["release", "default"],
+  ]) {
+    const prev = makeManifest("https://engine.zan.bz");
+    const next = makeManifest("https://engine.zan.bz");
+    prev.artifacts["win32-x64"].build.gnProfile = fromProfile;
+    next.artifacts["win32-x64"].build.gnProfile = toProfile;
+    next.artifacts["win32-x64"].sha256 = "d".repeat(64);
+    const seenIds = [];
+    const reports = await verifyPins(
+      prev,
+      next,
+      async (_m, id) => {
+        seenIds.push(id);
+        return { schema: 1, ...id, compressedBytes: 100, files: core };
+      },
+      async () => {},
+    );
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].passed, true);
+    assert.deepEqual(reports[0].profileChange, { from: fromProfile, to: toProfile });
+    assert.deepEqual(
+      seenIds.map((x) => x.profile),
+      [fromProfile, toProfile],
+    );
+  }
+});

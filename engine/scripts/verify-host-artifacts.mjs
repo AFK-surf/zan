@@ -101,10 +101,11 @@ function metric(before, after) {
 const overBudget = m => m.delta > MAX_GROWTH_BYTES && m.delta > m.before * MAX_GROWTH_RATIO;
 const sum = inv => inv.files.reduce((n, f) => n + f.bytes, 0);
 
-export function compare(candidate, baseline, { top = 20, gnArgs } = {}) {
+export function compare(candidate, baseline, { top = 20, gnArgs, allowProfileChange = false } = {}) {
   const current = index(candidate);
   const previous = index(baseline);
   for (const key of ["platform", "profile", "role"]) {
+    if (key === "profile" && allowProfileChange) continue;
     if (candidate[key] !== baseline[key]) throw new Error(`Baseline ${key} mismatch`);
   }
   if (!Number.isSafeInteger(top) || top < 1) throw new Error("--top must be a positive integer");
@@ -145,14 +146,27 @@ export function compare(candidate, baseline, { top = 20, gnArgs } = {}) {
     if (assignments.length !== 1 || assignments[0].split("=")[1]?.trim() !== value) errors.push(`Expected ${name} = ${value} in effective GN args`);
   }
   growth.sort((a, b) => b.delta - a.delta || byName(a, b));
-  return { platform: candidate.platform, profile: candidate.profile, role: candidate.role, passed: !errors.length,
-    errors, totals, added, removed, growth: growth.slice(0, top) };
+  const profileChange =
+    candidate.profile !== baseline.profile ? { from: baseline.profile, to: candidate.profile } : undefined;
+  return {
+    platform: candidate.platform,
+    profile: candidate.profile,
+    ...(profileChange ? { profileChange } : {}),
+    role: candidate.role,
+    passed: !errors.length,
+    errors,
+    totals,
+    added,
+    removed,
+    growth: growth.slice(0, top),
+  };
 }
 
 export function markdown(r) {
   const cell = s => s.replaceAll("|", "\\|").replace(/[\r\n]/g, " ");
   const mib = n => n === null ? "n/a" : (n / MiB).toFixed(2);
-  const lines = [`## ${r.platform} / ${r.profile} / ${r.role} — ${r.passed ? "PASS" : "FAIL"}`,
+  const profileLabel = r.profileChange ? `${r.profileChange.from} -> ${r.profileChange.to}` : r.profile;
+  const lines = [`## ${r.platform} / ${profileLabel} / ${r.role} — ${r.passed ? "PASS" : "FAIL"}`,
     "", "| Item | Baseline MiB | Candidate MiB | Change MiB | Change % |", "|---|---:|---:|---:|---:|"];
   for (const [label, m] of [...Object.entries(r.totals), ...r.growth.map(f => [f.path, f])]) {
     lines.push(`| ${cell(label)} | ${mib(m.before)} | ${mib(m.after)} | ${mib(m.delta)} | ${m.percent?.toFixed(2) ?? "n/a"} |`);
