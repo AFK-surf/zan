@@ -1858,6 +1858,10 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
       theme=lg::ui_theme,
     )
     tov.draw()
+    for c in ov_calls {
+      debug_assert(c.starts_with("overlayGlassRegion:"), "unexpected pre-submit Settings RPC: " + c)
+    }
+    ov_calls.clear()
     settings_page(tov, "Profiles")
     settings_field_enter(tov, "New Profile Name")
     debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a profile name", "empty Add Profile sets notice")
@@ -1923,6 +1927,10 @@ test "PR #82 R1 Astra probes: CJK IME Escape preserves draft, scrolled Settings 
       tsc.wheel(600.0, 500.0, 75.0)
       tsc.run_for(160.0)
     }
+    for m in sc_calls {
+      debug_assert(m == "overlayGlassRegion", "unexpected pre-submit scrolled Settings RPC: " + m)
+    }
+    sc_calls.clear()
     settings_field_enter(tsc, "New Folder Name")
     tsc.run_for(150.0)
     debug_assert(sc_calls.length() == 0 && sc_store.new_folder_field.focused(), "empty Create Folder focuses field with 0 RPCs")

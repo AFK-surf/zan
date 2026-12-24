@@ -80,10 +80,14 @@ def check_receipts(reviewed, observed, platform=None):
         raise ValueError(f"Missing browser observations: {expected-observed}; unexpected: {observed-expected}")
 
 
-# Plumbing a surface sends on its own, not an action of the input: as a sidebar menu opens or closes, the sidebar tells
-# a host that keeps one (`sidebarTransientDismissV1`) whether a transient popup is out (view.pion), so a press that
-# closes the menu is followed by `setSidebarTransientOpen`. The fixtures' snapshots keep no such host.
-TRANSIENT_PLUMBING = {"setSidebarTransientOpen"}
+# Plumbing a surface sends on its own, not an action of the input:
+# - `setSidebarTransientOpen`: as a sidebar menu opens or closes, the sidebar tells a host that keeps one
+#   (`sidebarTransientDismissV1`) whether a transient popup is out (view.pion), so a press that closes the menu is
+#   followed by `setSidebarTransientOpen`.
+# - `overlayGlassRegion`: on macOS hosts with `overlayGlassV1`, opening/closing an overlay (Settings or MRU Switcher)
+#   updates or releases its behind-window glass region (mru_switcher_surface.pion); Windows and static fixtures do not
+#   send it.
+TRANSIENT_PLUMBING = {"setSidebarTransientOpen", "overlayGlassRegion"}
 
 
 def direct_methods(rows, surface):

@@ -23,6 +23,71 @@ pub let SETTINGS_TAB_SPACES : Int = 2
 pub let SETTINGS_TAB_BOOSTS : Int = 3
 pub let SETTINGS_TAB_SHORTCUTS : Int = 6
 pub let SETTINGS_TAB_ABOUT : Int = 7
+///| The Settings dialog's outer corner radius (pt), shared with the host's native glass/acrylic region.
+pub let SETTINGS_DIALOG_RADIUS : Double = SP_20
+
+///| What the Settings dialog's outer shell is made of. In the overlay's clear window, glass painted in the canvas has
+///| no page behind it to blur: the blur is the system's (macOS glass or Windows 11 acrylic), laid by the host under the
+///| dialog's rounded rect, with the nav veil tinted over it. Where the system refuses transparency (software rendering,
+///| reduced transparency, RDP, or opt-in remote host), the shell falls back to opaque `Solid`.
+#derive(Eq)
+pub enum SettingsMaterial {
+  ///| Nothing behind it to blur (system refused or unsupported): 100% opaque ground so underlying page text never bleeds through.
+  Solid
+  ///| Over macOS native glass (`overlayGlassRegion` -> `NSGlassEffectView` / `NSVisualEffectView`).
+  SystemGlass
+  ///| Over Windows 11 native DirectComposition Acrylic (`hostapi::set_window_backdrop_rect`).
+  Acrylic
+  ///| The page drawn in the same canvas under it (offscreen picture / `page_in_canvas`): `lg` Liquid Glass.
+  Painted
+}
+
+///| The veil under the Settings category sidebar for `material` and `dark`.
+///| - `Painted` keeps the original `lg` glass veil for pixel-identical offscreen canvas renders.
+///| - `Solid` is 100% opaque (`0xFF`) so underlying sharp webpage text never bleeds through when backdrop is unavailable.
+///| - `SystemGlass` and `Acrylic` let behind-window blur show through while guaranteeing >= 4.5:1 contrast for both
+///|   `lg::surface_for(dark).ink` and `ink_secondary` over pure `#000000` and `#FFFFFF`.
+pub fn settings_nav_veil(material : SettingsMaterial, dark : Bool) -> Int64 {
+  match material {
+    SettingsMaterial::Solid => if dark { 0x1E1E20FFL } else { 0xE5E8EEFFL }
+    SettingsMaterial::SystemGlass => if dark { 0x1C1C1EC8L } else { 0xECEEF3A8L }
+    SettingsMaterial::Acrylic => if dark { 0x1C1C1ECCL } else { 0xEAECEFC4L }
+    SettingsMaterial::Painted => if dark { 0x1C1C1EB3L } else { 0xDFE2E9EBL }
+  }
+}
+
+///| Secondary ink for dimmed (non-matching) nav items over `settings_nav_veil`: over translucent
+///| `SystemGlass` / `Acrylic` backdrops, uses high-legibility neutral ink (matching `mru_switcher_ink`)
+///| so contrast holds >= 4.5:1 over both pure `#000000` and `#FFFFFF` (rest and hover) without raising veil opacity.
+pub fn settings_nav_dimmed_ink(material : SettingsMaterial, dark : Bool) -> Int64 {
+  match material {
+    SettingsMaterial::SystemGlass | SettingsMaterial::Acrylic =>
+      if dark { 0xEBEBEFFFL } else { 0x2C2C30FFL }
+    SettingsMaterial::Solid | SettingsMaterial::Painted =>
+      lg::surface_for(dark).ink_secondary
+  }
+}
+
+///| Muted ink for unselected nav icons and filter search icon/placeholder over `settings_nav_veil`.
+///| Preserves `sk_ink_soft` on `Solid`/`Painted` while guaranteeing >= 4.5:1 on translucent `SystemGlass`/`Acrylic`.
+pub fn settings_nav_muted_ink(material : SettingsMaterial, dark : Bool) -> Int64 {
+  match material {
+    SettingsMaterial::SystemGlass | SettingsMaterial::Acrylic =>
+      if dark { 0xEBEBEFFFL } else { 0x2C2C30FFL }
+    SettingsMaterial::Solid | SettingsMaterial::Painted =>
+      sk_ink_soft(dark)
+  }
+}
+
+///| Rest and hover pill fills for the Settings filter Clear (`×`) button: on dark translucent backdrops, uses a
+///| darkened translucent pill so the Clear glyph stays >= 4.5:1 even over a focused filter bar above a `#FFFFFF` page.
+pub fn settings_filter_clear_fills(material : SettingsMaterial, dark : Bool) -> (Int64, Int64) {
+  if dark && material != SettingsMaterial::Painted {
+    (0x00000026L, 0x00000040L)
+  } else {
+    (sk_fill(dark), if dark { 0xFFFFFF33L } else { 0x00000026L })
+  }
+}
 
 ///| The tips of the Settings a view is in: provided on that panel's dialog, so each window's panel has its own and
 ///| drops them with the panel.
@@ -194,7 +259,7 @@ fn sp_pane_ground_for(dark : Bool) -> Int64 {
 ///| The veil under the pages' names: in light a cool grey well under the pane, so the pane reads as its own sheet by
 ///| colour alone and the selected page's white face stands out on it.
 fn sp_nav_veil_for(dark : Bool) -> Int64 {
-  if dark { 0x1C1C1EB3L } else { 0xDFE2E9EBL }
+  settings_nav_veil(SettingsMaterial::Painted, dark)
 }
 
 ///| The filter field at rest and focused on the veil (ground, hairline): in light a field lighter than the veil (half
@@ -482,6 +547,7 @@ fn sp_nav_item(
   q : () -> String,
   has_match : (Int, String) -> Bool,
   pick : (Int) -> Unit,
+  material : () -> SettingsMaterial,
 ) -> Unit {
   let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
   let dimmed = fn() -> Bool {
@@ -512,12 +578,12 @@ fn sp_nav_item(
       .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(lg::is_dark_in(b)), 0.5 * hov_t()) }))
       let _ = sp_filled_tile(b, cat.icon, cat.group, size=SP_24, filled_by=is_act, ink=fn() {
         let d = lg::is_dark_in(b)
-        shell_mix(sk_ink_soft(d), lg::surface_for(d).ink, sel_t())
+        shell_mix(settings_nav_muted_ink(material(), d), lg::surface_for(d).ink, sel_t())
       })
       let _ = b.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
-        // (a page with no match reads in the secondary ink, which keeps 4.5:1, not faded below it)
-        <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{if dimmed() { lg::surface_in(tw).ink_secondary } else { lg::surface_in(tw).ink }} text={cat.name} />
+        // (a page with no match reads in a quieter ink that keeps 4.5:1 over the active veil material)
+        <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{if dimmed() { settings_nav_dimmed_ink(material(), lg::is_dark_in(tw)) } else { lg::surface_in(tw).ink }} text={cat.name} />
       })
     },
   )
@@ -562,6 +628,7 @@ fn sp_strip_item(
   q : () -> String,
   has_match : (Int, String) -> Bool,
   pick : (Int) -> Unit,
+  material : () -> SettingsMaterial,
 ) -> Unit {
   let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
   let dimmed = fn() -> Bool {
@@ -588,7 +655,7 @@ fn sp_strip_item(
           Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
         }))
         .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(lg::is_dark_in(b)), 0.5 * hov_t()) }))
-        let _ = <ui::Text in={b} size={TX_BODY} lines={1} color_by=>{if dimmed() { lg::surface_in(b).ink_secondary } else { lg::surface_in(b).ink }} text={cat.name} />.allow_ellipsis(
+        let _ = <ui::Text in={b} size={TX_BODY} lines={1} color_by=>{if dimmed() { settings_nav_dimmed_ink(material(), lg::is_dark_in(b)) } else { lg::surface_in(b).ink }} text={cat.name} />.allow_ellipsis(
           view::Live::Is(true),
         )
       },
@@ -596,16 +663,31 @@ fn sp_strip_item(
   })
 }
 
-fn sp_filter_bar(parent : view::View, ff : ui::Field) -> Unit {
-  shell_search_bar(parent, ff, fn() { "Find a setting" }, "Filter Settings", grounds_by=sp_filter_grounds_for)
+fn sp_filter_bar(parent : view::View, ff : ui::Field, material : () -> SettingsMaterial) -> Unit {
+  shell_search_bar(
+    parent,
+    ff,
+    fn() { "Find a setting" },
+    "Filter Settings",
+    grounds_by=sp_filter_grounds_for,
+    muted_ink_by=fn(dark) { settings_nav_muted_ink(material(), dark) },
+    clear_fills_by=fn(dark) { settings_filter_clear_fills(material(), dark) },
+  )
 }
 
 ///| The search field: a recessed capsule that, focused, rises to the raised face with a hairline and its caret; the
 ///| full focus ring only when the keyboard brought it there (Tab), as every other control here. `on_field`
 ///| takes the field's own node as it is made (the keys that move along the list it searches). `grounds_by` gives
 ///| its ground at rest, its ground focused and its hairline at rest (by dark), where the frame's wash is too heavy.
-pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : () -> String, label : String, on_field? : (view::View) -> Unit, grounds_by? : (Bool) -> (Int64, Int64, Int64)) -> Unit {
+pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : () -> String, label : String, on_field? : (view::View) -> Unit, grounds_by? : (Bool) -> (Int64, Int64, Int64), muted_ink_by? : (Bool) -> Int64, clear_fills_by? : (Bool) -> (Int64, Int64)) -> Unit {
   let h = SK_CTRL_H + SP_2
+  let muted_ink = fn(v : view::View) -> Int64 {
+    let d = lg::is_dark_in(v)
+    match muted_ink_by {
+      Some(f) => f(d)
+      None => sk_ink_soft(d)
+    }
+  }
   let _ = parent.box(fn(host : view::View) -> Unit {
     let typed_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
     let focused = fn() -> Bool { ff.focused() }
@@ -635,7 +717,7 @@ pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : ()
       }
       (0.5, shell_mix_rgba(rest, if d { 0xFFFFFF3DL } else { 0x00000033L }, lit_t()))
     }))
-    let _ = shell_icon(host, ICON_SEARCH, size=IC_COMPACT, color_by=fn() { sk_ink_soft(lg::is_dark_in(host)) })
+    let _ = shell_icon(host, ICON_SEARCH, size=IC_COMPACT, color_by=fn() { muted_ink(host) })
     let _ = host.box(fn(fwrap : view::View) -> Unit {
       let _ = fwrap.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).clips(view::Live::Is(true))
       let typed = ui::field(
@@ -648,7 +730,7 @@ pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : ()
         label=label,
         colors_by=fn() {
           let s = lg::surface_in(fwrap)
-          (s.ink, sk_ink_soft(lg::is_dark_in(fwrap)), s.accent)
+          (s.ink, muted_ink(fwrap), s.accent)
         },
       )
       typed_ref.v = Some(typed)
@@ -684,9 +766,13 @@ pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : ()
           }))
           .ground(view::Live::By(fn() {
             let d = lg::is_dark_in(b)
-            shell_mix_rgba(sk_fill(d), if d { 0xFFFFFF33L } else { 0x00000026L }, hov_t())
+            let (rest, lit) = match clear_fills_by {
+              Some(f) => f(d)
+              None => (sk_fill(d), if d { 0xFFFFFF33L } else { 0x00000026L })
+            }
+            shell_mix_rgba(rest, lit, hov_t())
           }))
-          let _ = shell_icon(b, ICON_CLOSE, size=IC_XS, color_by=fn() { sk_ink_soft(lg::is_dark_in(b)) })
+          let _ = shell_icon(b, ICON_CLOSE, size=IC_XS, color_by=fn() { muted_ink(b) })
         },
       )
     })
@@ -797,6 +883,8 @@ pub fn build_settings_panel(
   focus_filter~ : () -> Bool = fn() { true },
   open_seq~ : () -> Int = fn() { 0 },
   shortcuts~ : Option[SettingsShortcuts] = None,
+  material~ : () -> SettingsMaterial = fn() { SettingsMaterial::Painted },
+  on_shell~ : Option[(view::View, () -> (Double, Double, Double, Double, Double, Int)) -> Unit] = None,
 ) -> Unit {
   let live_win_w = fn() -> Double {
     let _ = root.laid_size_told()
@@ -835,14 +923,16 @@ pub fn build_settings_panel(
   let dlg_w = fn() -> Double {
     let full = SP_160 * 4.0 + SP_96
     let room = live_win_w() - SP_32
-    if room < full { if room > SP_160 * 2.0 { room } else { SP_160 * 2.0 } } else { full }
+    let raw = if room < full { if room > SP_160 * 2.0 { room } else { SP_160 * 2.0 } } else { full }
+    if material() != SettingsMaterial::Painted { raw.floor() } else { raw }
   }
   let dlg_h = fn() -> Double {
     let room = live_win_h() - (if is_narrow() { SP_32 } else { SP_48 })
     let full = if is_narrow() { room } else { (SP_160 * 3.0 + SP_96 + SP_48).min((live_win_w() * live_win_h() * 0.45 / dlg_w()).floor().max(live_win_h() * 0.75)) }
-    if room < full { if room > SP_160 * 2.0 { room } else { SP_160 * 2.0 } } else { full }
+    let raw = if room < full { if room > SP_160 * 2.0 { room } else { SP_160 * 2.0 } } else { full }
+    if material() != SettingsMaterial::Painted { raw.floor() } else { raw }
   }
-  let shell_r = SP_20
+  let shell_r = SETTINGS_DIALOG_RADIUS
   let pane_r = lg::concentric(shell_r, SP_8)
   let built : signals::Ref[Bool] = ui::ref_new(false)
   // Keep `pre_filter_tab` at the same lifetime as `props.filter` (which lives
@@ -1033,7 +1123,18 @@ pub fn build_settings_panel(
     })
     let body = dlg_wrap.box(fn(b : view::View) -> Unit {
       sp_tips.provide_is(b, Some(tips))
-      let _ = b.over(view::Live::Is(true)).center()
+      // (a point more on the left or at the top where the middle would fall between two for native backdrop shells;
+      // Painted keeps the original exact-centered formula with 0pt pixel regression)
+      let _ = b
+      .over(view::Live::Is(true))
+      .center()
+      .padding(view::Live::By(fn() {
+        if material() != SettingsMaterial::Painted {
+          ((live_win_w() - dlg_w()).max(0.0) % 2.0, (live_win_h() - dlg_h()).max(0.0) % 2.0, SP_0, SP_0)
+        } else {
+          (SP_0, SP_0, SP_0, SP_0)
+        }
+      }))
     })
     let _ = headless::dialog(
       body,
@@ -1101,34 +1202,62 @@ pub fn build_settings_panel(
             }
           }
         }, at_start=false)
-        let _ = lg::liquid_dialog_shell_node(
-          dlg_box,
-          fn(shell : view::View) -> Unit {
-            // (in the middle of its window, as `body` centres it)
-            let rests = fn() { ((live_win_w() - dlg_w()) / 2.0, (live_win_h() - dlg_h()) / 2.0) }
-            if observer is Some(o) {
-              (o.card)(shell, rests, true, shell_shadow_outset(SP_12, SP_4, lift_down=SK_OPEN_LIFT))
+        let build_shell_body = fn(shell : view::View) -> Unit {
+          // (in the middle of its window; integer-snapped identically to `body`'s odd-pixel padding for native shells)
+          let rests = fn() {
+            let rx = (live_win_w() - dlg_w()) / 2.0
+            let ry = (live_win_h() - dlg_h()) / 2.0
+            if material() != SettingsMaterial::Painted { (rx.ceil(), ry.ceil()) } else { (rx, ry) }
+          }
+          let shell_region = fn() -> (Double, Double, Double, Double, Double, Int) {
+            let (rx, ry) = rests()
+            let w = dlg_w()
+            let h = dlg_h()
+            let fd = reveal_shown_on(dlg_box)
+            let a = (fd * 100.0).round().to_int().max(0).min(100)
+            let sc = reveal_scale_on(dlg_box)
+            let dy = lift()
+            if sc >= 0.9999 && dy.abs() <= 0.01 {
+              (rx, ry, w, h, shell_r, a)
+            } else {
+              let vw = w * sc
+              let vh = h * sc
+              let vx = rx + (w - vw) / 2.0
+              let vy = ry + (h - vh) / 2.0 + dy
+              let ix = vx.ceil()
+              let iy = vy.ceil()
+              let iw = ((vx + vw).floor() - ix).max(0.0)
+              let ih = ((vy + vh).floor() - iy).max(0.0)
+              let ir = (shell_r * sc).floor().max(0.0)
+              (ix, iy, iw, ih, ir, a)
             }
-            let _ = shell_float_rim(
-              shell,
-              rests,
-              enters=fn() { (SP_0, lift(), reveal_scale_on(dlg_box)) },
-            )
-            let _ = shell
-            .width(view::Live::By(fn() { Some(dlg_w()) }))
-            .height(view::Live::By(fn() { Some(dlg_h()) }))
-            .padding(view::Live::Is((SP_8, SP_8, SP_8, SP_8)))
-            .gap(view::Live::Is(SP_8))
-            .row(view::Live::By(fn() { !is_narrow() }))
-            tips.arm_by(shell)
-            // The veil: denser glass, so the sidebar's words keep a steady ground over a bright or busy page.
-            let _ = shell.box(fn(veil : view::View) -> Unit {
-              let _ = veil
-              .over(view::Live::Is(true))
-              .radius(view::Live::Is(shell_r))
-              .points(view::Live::Is(false))
-              .ground(view::Live::By(fn() { sp_nav_veil_for(lg::is_dark_in(veil)) }))
-            })
+          }
+          if observer is Some(o) {
+            (o.card)(shell, rests, true, shell_shadow_outset(SP_12, SP_4, lift_down=SK_OPEN_LIFT))
+          }
+          let _ = shell_float_rim(
+            shell,
+            rests,
+            enters=fn() { (SP_0, lift(), reveal_scale_on(dlg_box)) },
+          )
+          let _ = shell
+          .width(view::Live::By(fn() { Some(dlg_w()) }))
+          .height(view::Live::By(fn() { Some(dlg_h()) }))
+          .padding(view::Live::Is((SP_8, SP_8, SP_8, SP_8)))
+          .gap(view::Live::Is(SP_8))
+          .row(view::Live::By(fn() { !is_narrow() }))
+          tips.arm_by(shell)
+          // The veil: denser glass, so the sidebar's words keep a steady ground over a bright or busy page.
+          let _ = shell.box(fn(veil : view::View) -> Unit {
+            let _ = veil
+            .over(view::Live::Is(true))
+            .radius(view::Live::Is(shell_r))
+            .points(view::Live::Is(false))
+            .ground(view::Live::By(fn() { settings_nav_veil(material(), lg::is_dark_in(veil)) }))
+          })
+          if on_shell is Some(cb) {
+            cb(shell, shell_region)
+          }
 
             // The filter and the pages' names: a column beside the pane, or under 640pt a band above it with the names
             // along a strip. One node either way, so the filter's field is made once and stays as the window crosses
@@ -1141,7 +1270,7 @@ pub fn build_settings_panel(
               .padding(view::Live::Is((SP_4, SP_16, SP_4, SP_0)))
               .gap(view::Live::By(fn() { if is_narrow() { SP_12 } else { SP_16 } }))
               match props.filter_field {
-                Some(ff) => sp_filter_bar(nav, ff)
+                Some(ff) => sp_filter_bar(nav, ff, material)
                 None => ()
               }
               nav.show(fn() { !is_narrow() }, at_once=true, fn(grp : view::View) -> Unit {
@@ -1150,14 +1279,14 @@ pub fn build_settings_panel(
                 // the page that has the match): the sidebar's selected-tab wash and lift.
                 sp_sliding_face(grp, fn() { sp_cat_pos(cats, props.active_tab.get()).to_double() }, instant=slide_instant)
                 for c in cats {
-                  sp_nav_item(grp, c, props, filter_query, has_match, pick)
+                  sp_nav_item(grp, c, props, filter_query, has_match, pick, material)
                 }
               })
               nav.show(is_narrow, at_once=true, fn(line : view::View) -> Unit {
                 let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_2))
                 sp_sliding_face(line, fn() { sp_cat_pos(cats, props.active_tab.get()).to_double() }, across=true, cells=cats.length(), instant=slide_instant)
                 for c in cats {
-                  sp_strip_item(line, c, props, filter_query, has_match, pick)
+                  sp_strip_item(line, c, props, filter_query, has_match, pick, material)
                 }
               })
             })
@@ -1289,9 +1418,33 @@ pub fn build_settings_panel(
                 })
               })
             })
-          },
-          radius=shell_r,
-        )
+        }
+        if signals::untracked(material) == SettingsMaterial::Painted {
+          let _ = lg::liquid_dialog_shell_node(
+            dlg_box,
+            build_shell_body,
+            radius=shell_r,
+          )
+        } else {
+          let _ = dlg_box.box(fn(shell : view::View) -> Unit {
+            // Note: `lg::surface_context_lent` is package-private in invar@9e92aa16; Settings interior controls
+            // are flat `settings_kit` controls rather than floating `lg` glass widgets.
+            lg::lend_enclosed(shell, fn() { shell_r }, 0.0)
+            let _ = shell
+            .radius(view::Live::Is(shell_r))
+            .clips(view::Live::Is(true))
+            .edge(view::Live::By(fn() {
+              if material() == SettingsMaterial::Solid || ui::glass_solid() {
+                lg::liquid_overlay_solid_edge_for(lg::is_dark_in(shell))
+              } else {
+                (0.0, 0L)
+              }
+            }))
+            .shadow(view::Live::By(fn() { lg::glass_overlay_shadow_for(lg::is_dark_in(shell)) }))
+            .shadow_outside(view::Live::Is(true))
+            build_shell_body(shell)
+          })
+        }
         // The layer its tips show in, after the shell so they are drawn over it, and inside the dialog, which
         // reads out only what it holds.
         let _ = dlg_box.box(fn(layer : view::View) -> Unit {

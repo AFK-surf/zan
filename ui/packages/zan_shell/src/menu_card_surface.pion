@@ -83,12 +83,17 @@ fn zan_menu_card_surface(
 /// may come back as another surface, which no clear of a menu's may reach.
 struct ZanMenuBackdrop {
   mut rect : (Double, Double, Double, Double, Double)
+  mut owner : Int
+  mut gen : Int
+  mut pending_clear_gen : Int
   mut cards : Int
   mut clear_hook : Int
   mut live : Bool
 }
 
 let zan_menu_backdrops : Map[Int, ZanMenuBackdrop] = Map::new()
+
+let zan_menu_backdrop_next_owner : signals::Ref[Int] = signals::ref_new(0)
 
 let zan_menu_backdrops_watched : signals::Ref[Bool] = signals::ref_new(false)
 
@@ -97,12 +102,15 @@ fn zan_menu_backdrop_at(wid : Int) -> ZanMenuBackdrop {
     zan_menu_backdrops_watched.v = true
     ui::when_window_closed(forget_menu_backdrop)
     // (a Tester started anew: no window of the run before is left, nor its frame hooks)
-    ui::on_reset(fn() { zan_menu_backdrops.clear() })
+    ui::on_reset(fn() {
+      zan_menu_backdrops.clear()
+      zan_menu_backdrop_next_owner.v = 0
+    })
   }
   match zan_menu_backdrops.get(wid) {
     Some(b) => b
     None => {
-      let b = ZanMenuBackdrop::{ rect: ZAN_MENU_NO_BACKDROP, cards: 0, clear_hook: -1, live: true }
+      let b = ZanMenuBackdrop::{ rect: ZAN_MENU_NO_BACKDROP, owner: 0, gen: 0, pending_clear_gen: 0, cards: 0, clear_hook: -1, live: true }
       zan_menu_backdrops[wid] = b
       b
     }
@@ -119,7 +127,20 @@ fn forget_menu_backdrop(wid : Int) -> Unit {
 }
 
 /// Clears what window `wid` holds, as the host's window in place (in its frame, or told while it is in place).
-fn zan_menu_backdrop_clear(wid : Int, b : ZanMenuBackdrop) -> Unit {
+/// When `caller != 0`, only clears if `caller` currently owns the backdrop (so a dormant warm-mounted surface cannot
+/// clobber another active surface sharing the same overlay window). When `expect_gen != 0`, only clears if the
+/// backdrop's monotonic `gen` and `pending_clear_gen` still match (so a queued deferred clear cannot clobber a
+/// subsequent reopen or takeover).
+fn zan_menu_backdrop_clear(wid : Int, b : ZanMenuBackdrop, caller~ : Int = 0, expect_gen~ : Int = 0) -> Unit {
+  if caller != 0 && b.owner != caller { return }
+  if expect_gen != 0 && (b.gen != expect_gen || b.pending_clear_gen != expect_gen) { return }
+  b.gen += 1
+  b.pending_clear_gen = 0
+  b.owner = 0
+  if b.clear_hook >= 0 {
+    ui::remove_before_frame(b.clear_hook)
+    b.clear_hook = -1
+  }
   if b.rect != ZAN_MENU_NO_BACKDROP {
     b.rect = ZAN_MENU_NO_BACKDROP
     hostapi::set_window_backdrop_rect(0.0, 0.0, 0.0, 0.0, 0.0) |> ignore
@@ -138,14 +159,12 @@ fn zan_menu_backdrop_clear(wid : Int, b : ZanMenuBackdrop) -> Unit {
 /// Asked at least once each time it shows, then only as the rect changes; a host that refuses is not asked again until
 /// the card has been hidden, or opened anew where it stands (`reopen_key`).
 /// `radius`: the card's corners. `unfolds` false: it stands whole at once, so it is whole from the first asking.
-fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], dark : () -> Bool, shown : () -> Bool, reopen_key : () -> String, radius~ : Double = CTX_CARD_R, unfolds~ : Bool = true) -> Unit {
+fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], dark : () -> Bool, shown : () -> Bool, reopen_key : () -> String, radius~ : Double = CTX_CARD_R, unfolds~ : Bool = true, reprobe~ : Bool = false) -> Unit {
   let wid = ui::current_window_id()
   let held = zan_menu_backdrop_at(wid)
+  zan_menu_backdrop_next_owner.v += 1
+  let owner_id = zan_menu_backdrop_next_owner.v
   held.cards += 1
-  if held.clear_hook >= 0 {
-    ui::remove_before_frame(held.clear_hook)
-    held.clear_hook = -1
-  }
   let no_laid = (0.0, 0.0, 0.0, 0.0)
   // (where the card was laid out as last asked for: no_laid since it last showed or opened anew)
   let told_laid : signals::Ref[(Double, Double, Double, Double)] = signals::ref_new(no_laid)
@@ -168,15 +187,32 @@ fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], d
   }
   let tell = fn(r : (Double, Double, Double, Double, Double)) -> Unit {
     let (x, y, w, h, r_in) = r
-    if refused.v || (probed.v && r == held.rect) || !(w > 0.0 && h > 0.0) { return }
+    let same_held = probed.v && held.owner == owner_id && r == held.rect
+    if refused.v || !(w > 0.0 && h > 0.0) { return }
+    if same_held && !(reprobe && backed.untracked()) { return }
     probed.v = true
     let had = held.rect != ZAN_MENU_NO_BACKDROP
-    held.rect = r
-    sync_appearance()
+    if !same_held { sync_appearance() }
     let ok = hostapi::set_window_backdrop_rect(x, y, w, h, r_in)
-    if !ok {
+    if ok {
+      held.gen += 1
+      held.pending_clear_gen = 0
+      if held.clear_hook >= 0 {
+        ui::remove_before_frame(held.clear_hook)
+        held.clear_hook = -1
+      }
+      held.rect = r
+      held.owner = owner_id
+    } else {
       refused.v = true
+      held.gen += 1
+      held.pending_clear_gen = 0
+      if held.clear_hook >= 0 {
+        ui::remove_before_frame(held.clear_hook)
+        held.clear_hook = -1
+      }
       held.rect = ZAN_MENU_NO_BACKDROP
+      held.owner = 0
       // (a host that refuses a new rect keeps the one before, another card's too: none of it may show past this one)
       if had { hostapi::set_window_backdrop_rect(0.0, 0.0, 0.0, 0.0, 0.0) |> ignore }
     }
@@ -190,16 +226,27 @@ fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], d
   let ahead = fn() -> Unit {
     if !showing() {
       hide()
-      zan_menu_backdrop_clear(wid, held)
+      zan_menu_backdrop_clear(wid, held, caller=owner_id)
       return
     }
     let laid = card.laid_window_now()
     let (x, y, w, h) = laid
     if !(w > 0.0 && h > 0.0) { return }
     if laid != told_laid.v {
-      let opening = unfolds && (told_laid.v == no_laid || card.drawn_scale() < 0.9999)
+      let first_open = told_laid.v == no_laid
       told_laid.v = laid
-      tell(if opening { (x + 0.05 * w, y + 0.05 * h, 0.9 * w, 0.9 * h, 0.9 * radius) } else { (x, y, w, h, radius) })
+      if first_open && unfolds {
+        tell((x + 0.05 * w, y + 0.05 * h, 0.9 * w, 0.9 * h, 0.9 * radius))
+      } else if unfolds && card.drawn_scale() < 0.9999 {
+        let dr = drawn()
+        if dr.2 > 0.0 && dr.3 > 0.0 {
+          tell(dr)
+        } else {
+          tell((x + 0.05 * w, y + 0.05 * h, 0.9 * w, 0.9 * h, 0.9 * radius))
+        }
+      } else {
+        tell((x, y, w, h, radius))
+      }
       return
     }
     tell(drawn())
@@ -215,10 +262,43 @@ fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], d
     ahead()
     ui::after_frame(settled)
   })
+  let defer_clear = fn() -> Unit {
+    if !held.live || held.owner != owner_id || held.rect == ZAN_MENU_NO_BACKDROP { return }
+    let target_gen = held.gen
+    held.pending_clear_gen = target_gen
+    if held.clear_hook >= 0 {
+      ui::remove_before_frame(held.clear_hook)
+      held.clear_hook = -1
+    }
+    let my_hook = signals::ref_new(-1)
+    my_hook.v = ui::on_before_frame(fn() {
+      if ui::current_window_id() != wid { return }
+      let h = my_hook.v
+      if h >= 0 {
+        ui::remove_before_frame(h)
+        if held.clear_hook == h { held.clear_hook = -1 }
+      }
+      zan_menu_backdrop_clear(wid, held, caller=owner_id, expect_gen=target_gen)
+    })
+    held.clear_hook = my_hook.v
+  }
   card.reacts(fn() { card.alive() && !card.leaving() && shown() }, fn(on : Bool) {
-    if on { return }
+    if on {
+      if held.owner == owner_id && held.pending_clear_gen != 0 {
+        held.pending_clear_gen = 0
+        if held.clear_hook >= 0 {
+          ui::remove_before_frame(held.clear_hook)
+          held.clear_hook = -1
+        }
+      }
+      return
+    }
     hide()
-    if hostapi::window_current() == wid { zan_menu_backdrop_clear(wid, held) }
+    if hostapi::window_current() == wid {
+      zan_menu_backdrop_clear(wid, held, caller=owner_id)
+    } else {
+      defer_clear()
+    }
   }, at_start=false)
   card.reacts(reopen_key, fn(_ : String) {
     hide()
@@ -241,17 +321,11 @@ fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], d
     held.cards -= 1
     if !held.live { return }
     if held.rect == ZAN_MENU_NO_BACKDROP || hostapi::window_current() == wid {
-      zan_menu_backdrop_clear(wid, held)
+      zan_menu_backdrop_clear(wid, held, caller=owner_id)
       return
     }
-    // (its window not the host's in place, no other card of it: its next frame clears what is left, unless a card of
-    // it takes over first or it is gone for good)
-    if held.cards > 0 || held.clear_hook >= 0 { return }
-    held.clear_hook = ui::on_before_frame(fn() {
-      if ui::current_window_id() != wid { return }
-      ui::remove_before_frame(held.clear_hook)
-      held.clear_hook = -1
-      zan_menu_backdrop_clear(wid, held)
-    })
+    // (its window not the host's in place: schedule a one-shot clear for this owner on the window's next frame, even
+    // if another warm-mounted card remains dormant on the same window; if a new owner takes over first, caller check skips)
+    defer_clear()
   }) |> ignore
 }

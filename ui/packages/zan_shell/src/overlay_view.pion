@@ -3477,10 +3477,12 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       })
     },
   )
+  let settings_open = fn() { ov_is_settings(store) && store.arc_import.get().step == 0 }
+  let (settings_material, settings_on_shell) = zan_settings_surface(store, settings_open, model.dark, page_in_canvas)
   shell_ui::build_settings_panel(
     root,
     shell_ui::SettingsPanelProps::{
-      open: fn() { ov_is_settings(store) && store.arc_import.get().step == 0 },
+      open: settings_open,
       dark: model.dark,
       active_tab: settings_tab,
       filter_field: Some(settings_filter),
@@ -3574,6 +3576,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       }
       false
     }),
+    material=settings_material,
+    on_shell=Some(settings_on_shell),
   )
 
   // Re-focus and select-all whenever a non-Settings palette opens or receives a fresh

@@ -11,9 +11,15 @@ import "ui"
 import "view"
 
 /// `seq`: the overlay's opening it is for, as the host said it; the host turns down one for any other opening.
-fn zan_glass_region_json(seq : Int, at : (Double, Double, Double, Double), dark : Bool) -> String {
+fn zan_glass_region_json(
+  seq : Int,
+  at : (Double, Double, Double, Double),
+  dark : Bool,
+  radius~ : Double = shell_ui::MRU_SWITCHER_RADIUS,
+  alpha~ : Int = 100,
+) -> String {
   let n = fn(v : Double) -> String { v.round().to_int().to_string() }
-  "{\"seq\":\{seq},\"x\":" + n(at.0) + ",\"y\":" + n(at.1) + ",\"w\":" + n(at.2) + ",\"h\":" + n(at.3) + ",\"r\":" + n(shell_ui::MRU_SWITCHER_RADIUS) + ",\"dark\":\{dark},\"a\":100}"
+  "{\"seq\":\{seq},\"x\":" + n(at.0) + ",\"y\":" + n(at.1) + ",\"w\":" + n(at.2) + ",\"h\":" + n(at.3) + ",\"r\":" + n(radius) + ",\"dark\":\{dark},\"a\":\{alpha}}"
 }
 
 /// The tray's material, and what to do with the tray as it is made. `in_canvas`: the page is drawn in the same canvas
@@ -31,9 +37,9 @@ fn zan_mru_switcher_surface(
       // (the opening this tray last had glass laid for: what it lets go of, never what has since come up in its place)
       let laid_for = signals::ref_new(0)
       let ask = fn(seq : Int, region : String) -> Unit {
-        store.mru_glass_asking.v = seq
+        store.overlay_glass_asking.v = seq
         (store.invoke)("overlayGlassRegion", region)
-        store.mru_glass_asking.v = 0
+        store.overlay_glass_asking.v = 0
       }
       tray.reacts(fn() { (store.overlay_seq.get(), at(), dark()) }, fn(now : (Int, (Double, Double, Double, Double), Bool)) {
         laid_for.v = now.0
@@ -49,5 +55,126 @@ fn zan_mru_switcher_surface(
     })
   } else {
     (fn() { shell_ui::MruSwitcherMaterial::Solid }, fn(_, _) { () })
+  }
+}
+
+/// The Settings dialog's material, and what to do with its shell node as it is made.
+/// `build_settings_panel` keeps its shell warm-mounted across close/reopen, so macOS tracks `open()` explicitly,
+/// invalidates `settings_glass_backed` on every hide/reopen, syncs live reveal geometry + opacity on each frame, and
+/// releases the glass region immediately when `open()` turns false (including switching to Import from Arc).
+fn zan_settings_surface(
+  store : SidebarStore,
+  open : () -> Bool,
+  dark : () -> Bool,
+  in_canvas : Bool,
+) -> (() -> shell_ui::SettingsMaterial, (view::View, () -> (Double, Double, Double, Double, Double, Int)) -> Unit) {
+  if in_canvas {
+    return (fn() { shell_ui::SettingsMaterial::Painted }, fn(_, _) { () })
+  }
+  if proto::keys_are_macos(ui::platform()) {
+    (
+      fn() {
+        if store.settings_glass_backed.get() {
+          shell_ui::SettingsMaterial::SystemGlass
+        } else {
+          shell_ui::SettingsMaterial::Solid
+        }
+      },
+      fn(shell, at) {
+        let wid = ui::current_window_id()
+        let laid_for = signals::ref_new(0)
+        let last_open_seq = signals::ref_new(0)
+        let was_open = signals::ref_new(false)
+        let last_sent = signals::ref_new("")
+        let ask = fn(epoch : Int, region : String) -> Unit {
+          store.overlay_glass_asking.v = epoch
+          (store.invoke)("overlayGlassRegion", region)
+          store.overlay_glass_asking.v = 0
+        }
+        let release = fn() -> Unit {
+          was_open.v = false
+          last_open_seq.v = 0
+          last_sent.v = ""
+          store.settings_glass_epoch.v += 1
+          if store.settings_glass_backed.untracked() {
+            store.settings_glass_backed.set(false)
+          }
+          if laid_for.v > 0 {
+            let old_seq = laid_for.v
+            laid_for.v = 0
+            ask(0, zan_glass_region_json(old_seq, (0.0, 0.0, 0.0, 0.0), false, radius=shell_ui::SETTINGS_DIALOG_RADIUS))
+          }
+        }
+        let sync = fn() -> Unit {
+          let is_open = signals::untracked(open)
+          let seq = store.overlay_seq.untracked()
+          let is_dark = signals::untracked(dark)
+          if !is_open {
+            if was_open.v || store.settings_glass_backed.untracked() || laid_for.v > 0 {
+              release()
+            }
+            return
+          }
+          if seq <= 0 { return }
+          if !was_open.v || seq != last_open_seq.v {
+            was_open.v = true
+            last_open_seq.v = seq
+            last_sent.v = ""
+            store.settings_glass_epoch.v += 1
+            if store.settings_glass_backed.untracked() {
+              store.settings_glass_backed.set(false)
+            }
+          }
+          let (x, y, w, h, r, a) = at()
+          if a <= 0 || !(w > 0.0 && h > 0.0) { return }
+          let region = zan_glass_region_json(seq, (x, y, w, h), is_dark, radius=r, alpha=a)
+          if region != last_sent.v {
+            last_sent.v = region
+            laid_for.v = seq
+            ask(0 - store.settings_glass_epoch.v, region)
+          }
+        }
+        let hook = ui::on_before_frame(fn() {
+          if ui::current_window_id() == wid { sync() }
+        })
+        shell.reacts(
+          fn() { (open(), store.overlay_seq.get(), dark(), at()) },
+          fn(_) { sync() },
+          at_start=true,
+        )
+        shell.owns(fn() {
+          ui::remove_before_frame(hook)
+          if was_open.v || store.settings_glass_backed.untracked() || laid_for.v > 0 {
+            release()
+          }
+        }) |> ignore
+      },
+    )
+  } else if ui::platform() == 3 {
+    let backed = signals::signal(false)
+    (
+      fn() {
+        if backed.get() {
+          shell_ui::SettingsMaterial::Acrylic
+        } else {
+          shell_ui::SettingsMaterial::Solid
+        }
+      },
+      fn(shell, _) {
+        backed.set(false)
+        zan_menu_follow_backdrop(
+          shell,
+          backed,
+          dark,
+          open,
+          fn() { store.overlay_seq.get().to_string() },
+          radius=shell_ui::SETTINGS_DIALOG_RADIUS,
+          unfolds=true,
+          reprobe=true,
+        )
+      },
+    )
+  } else {
+    (fn() { shell_ui::SettingsMaterial::Solid }, fn(_, _) { () })
   }
 }
