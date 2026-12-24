@@ -550,6 +550,11 @@ pub enum ShellIntent {
   ///| A sidebar tab drag crossed or approached outside the sidebar bounds (host-driven native split drop target / tear-off):
   ///| (tab id, phase: "start" | "move" | "drop" | "cancel", row handover geometry). Only emitted when `external_tab_drag` is enabled.
   TabDragExternal(String, String, TabDragExtGeometry)
+  ///| How the Split View pane the host carries over the sidebar (`ShellPaneDrag`) was let go there: whether it leaves
+  ///| its Split View for where it was let go (the `MoveTab` that does it follows), or goes back to its place.
+  PaneDragDropped(Bool)
+  ///| The sidebar's rows are covered (the Library, Create a Space): the pane stays the host's to carry.
+  PaneDragRefused
   ///| The docked sidebar's width dragged at its edge (0 = back to the default); `commit` on release.
   SetSidebarWidth(Double, Bool)
   NewTab
@@ -595,6 +600,18 @@ pub fn classify_omnibox_security(url : String, editing : Bool) -> OmniboxSecurit
   } else {
     OmniboxSecurity::InternalPage
   }
+}
+
+///| A Split View pane the host drags, as it is over the sidebar: its tab, where the pointer is (the sidebar's window
+///| terms), and what became of it: "move" (over it), "leave" (out over the page again, or called off), "drop" (let go).
+#derive(Eq)
+pub struct ShellPaneDrag {
+  pub id : String
+  pub phase : String
+  pub x : Double
+  pub y : Double
+  ///| Which telling this is: two the same are still two (a new drag may come in just where the last one ended).
+  pub seq : Int
 }
 
 ///| Sidebar row geometry passed along `TabDragExternal` so `ZanDragCardWidget` opens at the exact

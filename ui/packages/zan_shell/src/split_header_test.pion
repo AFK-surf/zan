@@ -133,7 +133,10 @@ test "split_header contrast == 0 and zero overlap across themes and widths" {
       ("dark-inactive", sh_must_parse(sh_sample_json(false, true, "https://github.com", "github.com"))),
       ("private-active", sh_must_parse("{\"url\":\"https://example.com\",\"host\":\"example.com\",\"active\":true,\"darkMode\":true,\"isPrivate\":true}")),
     ]
-    let widths : Array[Double] = [260.0, 480.0, 720.0]
+    let widths : Array[Double] = [180.0, 240.0, 260.0, 480.0, 720.0]
+    let gripped : Array[(String, shell_ui::SplitHeaderState)] = []
+    for pair in cases { gripped.push((pair.0 + "-grip", shell_ui::SplitHeaderState::{ ..pair.1, pane_drag: true })) }
+    cases.extend(gripped)
     for pair in cases {
       let (tag, st) = pair
       for w in widths {
@@ -152,6 +155,17 @@ test "split_header contrast == 0 and zero overlap across themes and widths" {
         let cf = t.contrast_faults()
         debug_assert(cf.length() == 0, "\{tag} @ \{w}: contrast_faults=\{cf.length()}")
         sh_assert_no_overlap(t, w, shell_ui::SPLIT_HEADER_H, "\{tag}@\{w}")
+        if st.pane_drag {
+          let grip = t.get(view::Role::Group, label="Move Split Pane").rect
+          for b in t.all(view::Role::Button) {
+            debug_assert(!sh_rects_overlap(grip, b.rect), "\{tag}@\{w}: the grip is clear of \{b.label}")
+          }
+          // (it takes no room from the address: what does not fit beside it goes instead)
+          let bare = shell_ui::split_header_layout(st.active, w - shell_ui::SPLIT_HEADER_GRIP_W - 2.0)
+          let with_grip = shell_ui::split_header_layout(st.active, w, grip=true)
+          debug_assert(with_grip.show_grip && with_grip.show_reload == bare.show_reload && with_grip.show_site_controls == bare.show_site_controls &&
+            with_grip.show_split_toggle == bare.show_split_toggle && with_grip.show_copy_icon == bare.show_copy_icon, "\{tag}@\{w}: laid out in what is left")
+        }
       }
     }
   })
@@ -171,5 +185,61 @@ test "split_header entry.pion attach, snapshot route, and detach lifecycle" {
     }
     forget_surface(wid)
     debug_assert(!split_headers_by_wid.contains(wid), "split_header forgotten on detach")
+  })
+}
+
+test "split_header grip: drawn only for a host that drags panes, tells where it is held and how it is let go" {
+  with_zan_test_globals(fn() {
+    let plain = sh_sample_json(true, false, "https://oooo.so/", "oooo.so")
+    let able = plain.slice(0, plain.length() - 1) + ",\"paneDragV1\":true}"
+    let sig = signals::signal(sh_must_parse(plain))
+    let calls : Array[String] = []
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_split_header_surface(root, sig, fn(m : String, p : String) -> Unit { calls.push(m + ":" + p) })
+      },
+      w=640.0,
+      h=shell_ui::SPLIT_HEADER_H,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+    let grips = fn() -> Int {
+      let mut n = 0
+      for g in t.all(view::Role::Group) { if g.label == "Move Split Pane" { n += 1 } }
+      n
+    }
+    debug_assert(grips() == 0, "an older host drags no pane: no grip")
+    sig.set(sh_must_parse(able))
+    t.draw()
+    debug_assert(grips() == 1, "a grip once the host can")
+    sh_assert_no_overlap(t, 640.0, shell_ui::SPLIT_HEADER_H, "grip-640")
+    let (x, y, w, h) = t.get(view::Role::Group, label="Move Split Pane").rect
+    let (gx, gy) = (x + w / 2.0, y + h / 2.0)
+    let back = t.get(view::Role::Button, label="Back").rect
+    debug_assert(x + w <= back.0 + 0.5, "the grip comes before Back")
+    // (a press that goes nowhere lifts nothing)
+    t.move_to(gx, gy)
+    t.press_at(gx, gy)
+    t.release(gx, gy)
+    t.draw()
+    debug_assert(calls.length() == 0, "a click lifts nothing: " + calls.join(","))
+    t.press_at(gx, gy)
+    t.hold_move(gx + 30.0, gy + 60.0)
+    t.hold_move(gx + 90.0, gy + 160.0)
+    let begin = "beginPaneDrag:{\"x\":\{gx.to_int()},\"y\":\{gy.to_int()}}"
+    debug_assert(calls == [begin], "lifted once, where it was pressed: " + calls.join(","))
+    t.release(gx + 90.0, gy + 160.0)
+    t.draw()
+    debug_assert(calls == [begin, "endPaneDrag:{}"], "and let go: " + calls.join(","))
+    calls.clear()
+    // (Escape calls it off, and the let go after it says nothing)
+    t.press_at(gx, gy)
+    t.hold_move(gx + 30.0, gy + 60.0)
+    let _ = t.key(ui::key_escape)
+    t.release(gx + 30.0, gy + 60.0)
+    t.draw()
+    debug_assert(calls == [begin, "cancelPaneDrag:{}"], "Escape calls it off: " + calls.join(","))
+    t.dispose()
   })
 }

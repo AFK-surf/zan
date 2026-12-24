@@ -562,6 +562,8 @@ struct TabDrag {
   ///| the row a drop pairs into a Split View with (`TAB_DROP_SPLIT_*`), the half a drop trades sides with
   drop_split_keyed : signals::Keyed[String]
   drop_swap_keyed : signals::Keyed[String]
+  ///| the half that goes from its Split View's row if the pane held (`pane`) is let go where it is now
+  leaving_keyed : signals::Keyed[String]
   ///| where the pointer went down and where it is now (window terms)
   start : signals::Ref[(Double, Double)]
   at_x : signals::Signal[Double]
@@ -655,6 +657,9 @@ struct TabDrag {
   ghost_discarded : signals::Ref[Bool]
   ///| the copy follows the pointer across as well as down (a Split View half, which can trade sides); a row only down
   ghost_free : signals::Ref[Bool]
+  ///| what is held is a Split View pane the host carries in from the page (`tab_drag_pane`): its copy is a whole row
+  ///| kept to the column, and its pair's own row stays as it is
+  pane : signals::Ref[Bool]
   ///| the tab let go between rows whose copy is landing on its place now ("" none: `TabDrag::landed`)
   landing : signals::Signal[String]
   ///| true once a landing tab's slot may take unseen presses again (after the commit frame so rows sliding off it are not occluded)
@@ -1200,6 +1205,7 @@ fn TabDrag::new(
     drop_folder_keyed: signals::keyed(),
     drop_split_keyed: signals::keyed(),
     drop_swap_keyed: signals::keyed(),
+    leaving_keyed: signals::keyed(),
     start: view::ref_new((0.0, 0.0)),
     at_x: signals::signal(0.0),
     at_y: signals::signal(0.0),
@@ -1252,6 +1258,7 @@ fn TabDrag::new(
     ghost_active: view::ref_new(false),
     ghost_discarded: view::ref_new(false),
     ghost_free: view::ref_new(false),
+    pane: view::ref_new(false),
     landing: signals::signal(""),
     landing_armed: signals::signal(false),
     cancel_returning: signals::signal(false),
@@ -1877,6 +1884,7 @@ fn TabDrag::clear(self : TabDrag, landing~ : String = "", keep_held~ : Bool = fa
       self.held_keyed.set([])
     }
   }
+  self.pane.v = false
   self.landing.set(landing)
   self.landing_armed.set(landing != "" && arm_landing)
   self.cancel_returning.set(landing != "" && arm_landing)
@@ -1884,6 +1892,7 @@ fn TabDrag::clear(self : TabDrag, landing~ : String = "", keep_held~ : Bool = fa
   self.drop_folder_keyed.set([])
   self.drop_split_keyed.set([])
   self.drop_swap_keyed.set([])
+  self.leaving_keyed.set([])
   self.target.set("")
   self.before.set("")
   signals::end_batch_in_turn()
@@ -1924,6 +1933,7 @@ fn TabDrag::sync_drop_keyed(self : TabDrag, model : ShellModel, hid : String, c 
   let folder = on && c.starts_with(proto::TAB_DROP_FOLDER)
   self.drop_split_keyed.set(if pair { [b] } else { [] })
   self.drop_swap_keyed.set(if swap { [b] } else { [] })
+  self.leaving_keyed.set(if on && self.pane.v && tab_drag_pane_leaves(self, c) { [hid] } else { [] })
   let fid = if folder { c.slice(proto::TAB_DROP_FOLDER.length(), c.length()) } else { "" }
   self.drop_folder_keyed.set(if fid != "" { [fid] } else { [] })
   let favs = if on && c == proto::TAB_DROP_FAVORITES { Some(self.fav_drop(model, hid)) } else { None }
@@ -2400,11 +2410,12 @@ fn tab_drag_hit(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
       None => v.alive() && v.was_placed()
     }
   }
-  // A Split View half held: over its partner the pair trades sides; anywhere else on its own row, nothing.
+  // A Split View half held: over its partner the pair trades sides; anywhere else on its own row, nothing. (A pane
+  // carried in from the page trades sides out there: its whole own row is nothing.)
   let partner = sidebar_split_partner(model, held)
   if partner != "" {
     match dr.split_halves.get(partner) {
-      Some(pv) if is_attached(pv) => {
+      Some(pv) if !dr.pane.v && is_attached(pv) => {
         let (px, py0, pw, ph) = match dr.split_half_base_rects.get(partner) {
           Some(f) => f()
           None => pv.laid_window_now()
@@ -2821,7 +2832,7 @@ fn tab_drag_move(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   if dr.split_dwell_due.v {
     tab_drag_arm_split_later(dr, model, emit)
   }
-  if (dr.external_enabled)() && hid != "" {
+  if (dr.external_enabled)() && hid != "" && !dr.pane.v {
     if tab_drag_needs_external_card(dr, wx, wy) {
       dr.ext_out.set(true)
       let now = tab_drag_now_ms(dr)
@@ -2893,7 +2904,7 @@ fn tab_drag_same_place(model : ShellModel, id : String, c : String, b : String) 
 ///| so crossing a drop boundary on `Up` never commits a stale `Moved` target.
 fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit, wx : Double, wy : Double) -> Unit {
   let id = dr.id.untracked()
-  if (dr.external_enabled)() && id != "" && tab_drag_outside_sidebar(dr, wx, wy) {
+  if (dr.external_enabled)() && id != "" && !dr.pane.v && tab_drag_outside_sidebar(dr, wx, wy) {
     tab_drag_ext_stop_probe(dr)
     let will_commit = (dr.external_commits)()
     // (the sidebar's copy shows again: it flies home, or goes with the drag)
@@ -3255,6 +3266,111 @@ fn tab_drag_gesture(
       false
     }
   })
+}
+
+///| Where a pane's row runs across the sidebar (x, width): its pair's own row, both halves of it, else the column.
+fn tab_drag_pane_row(dr : TabDrag, sb : view::View, id : String, partner : String) -> (Double, Double) {
+  match (dr.split_half_base_rects.get(id), dr.split_half_base_rects.get(partner)) {
+    (Some(a), Some(b)) => {
+      let (ax, _, aw, _) = a()
+      let (bx, _, bw, _) = b()
+      if aw > SP_0 && bw > SP_0 {
+        let left = if ax < bx { ax } else { bx }
+        let right = if ax + aw > bx + bw { ax + aw } else { bx + bw }
+        return (left, right - left)
+      }
+    }
+    _ => ()
+  }
+  (dr.edge, sb.window_w() - (dr.trailing_seam)() - dr.edge - SP_8)
+}
+
+///| Whether the pane held, let go in container `c`, leaves its Split View. (A Favorite is made of it, its Split View
+///| kept; a folder takes no empty tab.)
+fn tab_drag_pane_leaves(dr : TabDrag, c : String) -> Bool {
+  let url = dr.ghost_url.v
+  let empty_tab = url == "" || url.starts_with("about:blank") || url.starts_with("chrome://newtab")
+  c == proto::TAB_DROP_PINNED || c == proto::TAB_DROP_TODAY || (c.starts_with(proto::TAB_DROP_FOLDER) && !empty_tab)
+}
+
+///| A Split View pane the host drags, told as it is over the sidebar (`ShellPaneDrag`): held here as its tab's row is,
+///| so the rows make way for it, folders light up and letting it go lands it as any row (`tab_drag_drop`).
+fn tab_drag_pane(
+  dr : TabDrag,
+  sb : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  covered : () -> Bool,
+  told : ShellPaneDrag,
+) -> Unit {
+  let ours = dr.pane.v && dr.id.untracked() == told.id
+  if told.phase != "leave" && signals::untracked(covered) {
+    // (no rows to be seen: the host carries the pane on)
+    if ours { dr.clear() }
+    emit(ShellIntent::PaneDragRefused)
+    return
+  }
+  if told.phase != "move" && !ours {
+    // (called off here meanwhile, by Escape or its tab gone: the host takes it back)
+    if told.phase == "drop" { emit(ShellIntent::PaneDragDropped(false)) }
+    return
+  }
+  if told.phase == "move" {
+    if !ours {
+      if dr.id.untracked() != "" || sidebar_split_partner(model, told.id) == "" {
+        return
+      }
+      dr.landed()
+      let (x, w) = tab_drag_pane_row(dr, sb, told.id, sidebar_split_partner(model, told.id))
+      if w <= SP_0 {
+        return
+      }
+      let (title, url) = signals::untracked(fn() { tab_title_url(model, told.id) })
+      tab_hover_call_off()
+      signals::start_batch()
+      dr.pane.v = true
+      dr.cancelled.v = false
+      dr.start.v = (told.x, told.y)
+      dr.held_h.v = SHELL_ROW_SLOT_H
+      dr.ghost_at.v = (x, told.y - SHELL_ROW_H / 2.0, w, SHELL_ROW_H)
+      dr.ghost_from_tile.v = false
+      dr.ghost_free.v = false
+      dr.ghost_title.v = title
+      dr.ghost_url.v = url
+      dr.ghost_active.v = signals::untracked(fn() { (model.active_tab_id)() == told.id })
+      dr.ghost_discarded.v = false
+      dr.fav_tile_shape(model)
+      dr.ghost_seq.v += 1
+      dr.at_x.set(told.x)
+      dr.at_y.set(told.y)
+      dr.ghost_on.set(true)
+      dr.id.set(told.id)
+      signals::end_batch_in_turn()
+      tab_drag_live.v = Some(fn() {
+        dr.clear()
+        emit(ShellIntent::PaneDragDropped(false))
+      })
+    }
+    tab_drag_move(dr, model, emit, told.x, told.y)
+    return
+  }
+  if told.phase == "drop" {
+    let (c, b) = tab_drag_aim(dr, model, told.x, told.y)
+    let leaves = tab_drag_pane_leaves(dr, c)
+    emit(ShellIntent::PaneDragDropped(leaves))
+    if leaves {
+      // (its place is empty from here till its copy lands on it)
+      dr.held_keyed.set([told.id])
+      tab_drag_drop(dr, model, emit, told.x, told.y)
+      return
+    }
+    if c == proto::TAB_DROP_FAVORITES && dr.fav_drop(model, told.id) is FavDrop::Takes {
+      dr.clear()
+      emit(ShellIntent::MoveTab(told.id, c, b))
+      return
+    }
+  }
+  dr.clear()
 }
 
 ///| Computes the window-space target slot `(x, y, w, h)` that the dragged ghost smoothly shortens
@@ -4720,7 +4836,10 @@ fn build_split_tab_half(
   let tab_title = fn() -> String { item_by().title }
   let in_selection = shell_row_in_selection(hooks, fn() { id_c.get() })
   let held = fn() -> Bool { let t = id_c.get(); t != "" && dr.held_keyed.has(t) }
+  // Its pane carried over the sidebar, to leave from here once let go: the half stays as a faint dashed place.
+  let leaving = fn() -> Bool { let t = id_c.get(); t != "" && dr.leaving_keyed.has(t) }
   let _ = card.box(fn(half : view::View) -> Unit {
+    let leave_t = shell_fade(half, leaving, instant_off=fn() { dr.landing.get() != "" })
     // Held, the half leaves its gap in the card (the lifted copy follows the pointer).
     let home = motion::NodeWay::new(0.0)
     let home_from = view::ref_new((0.0, 0.0))
@@ -4822,7 +4941,8 @@ fn build_split_tab_half(
       } else {
         0x00000000L
       }
-      merge_ground(if in_selection() { lg::over(shell_selection_tint(model), own) } else { own })
+      let ground = merge_ground(if in_selection() { lg::over(shell_selection_tint(model), own) } else { own })
+      lg::alpha(ground, 1.0 - leave_t())
     }))
     .edge(view::Live::By(fn() {
       if in_selection() {
@@ -4831,7 +4951,7 @@ fn build_split_tab_half(
         (0.0, 0x00000000L)
       }
     }))
-    .alpha(view::Live::By(fn() { if held() { 0.0 } else { 1.0 } }))
+    .alpha(view::Live::By(fn() { if held() { 0.0 } else { 1.0 - (1.0 - SHELL_SPLIT_LEAVING_ALPHA) * leave_t() } }))
     .takes_unseen(view::Live::By(held))
     .offset(view::Live::By(fn() {
       if held() {
@@ -4843,6 +4963,19 @@ fn build_split_tab_half(
         (hx * k + ex, hy * k + ey)
       }
     }))
+    half.show(leaving, fn(frame : view::View) -> Unit {
+      let _ = frame
+      .over(true, edges=(Some(0.5), Some(0.5), Some(0.5), Some(0.5)))
+      .points(false)
+      .alpha(leave_t)
+      .shapes(fn() {
+        match half.laid_size_told() {
+          Some((w, h)) => shell_dashed_frame(w - 1.0, h - 1.0, SHELL_SPLIT_SLOT_R - 0.5)
+          None => []
+        }
+      })
+      .tint(fn() { shell_frame_ink(model.dark()) })
+    }, leave=MO_HOVER_MS)
     let half_mods : signals::Ref[() -> Int] = ui::ref_new(fn() { ui::mods_held() })
     let half_btn = headless::button(
       half,
@@ -5423,9 +5556,12 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
       let to = if tile { 1.0 } else { 0.0 }
       if signals::untracked(ui::reduced_motion) { tile_t.put(to) } else { tile_t.go(g, to, tab_split_motion_spec(MO_SPLIT_MERGE_MS)) }
     })
+    let pane = dr.pane.v
     let held_box = fn() -> (Double, Double, Double, Double) {
-      let (dx, dy) = dr.moved()
+      let (mx, dy) = dr.moved()
       let t = tile_t.shown(g)
+      // (a pane's row keeps to the column; only as a tile among the Favorites does it go across)
+      let dx = if pane { mx * t } else { mx }
       if t <= 0.0 {
         (gx + dx, gy + dy, gw, gh)
       } else {
@@ -5647,7 +5783,9 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
         let on = shell_drag_ghost_ground(model)
         if lt <= 0.0 { on } else {
           let rest = if fav_of_key(land_id.v) != "" { sidebar_control_wash(d, shell_space_uses_sidebar_paper(model)) } else { shell_wash_hover(d) }
-          shell_mix_rgba(on, shell_over_sidebar_ground(model, rest), lt)
+          // (a pane's row lands in a place left empty for it, and need not be whole: it goes into the sidebar as it is
+          // drawn, which the ground it is taken for only comes near where the window is see-through)
+          shell_mix_rgba(on, if pane { rest } else { shell_over_sidebar_ground(model, rest) }, lt)
         }
       }
       if snap_was_pair.v && st > 0.0001 {
@@ -6206,6 +6344,7 @@ fn build_sidebar_contents(
   external_tab_drag~ : () -> Bool = fn() { false },
   external_tab_drag_commits~ : () -> Bool = fn() { false },
   external_card_shown~ : () -> Bool = fn() { false },
+  pane_drag~ : () -> Option[ShellPaneDrag] = fn() { None },
   favorites_drag~ : () -> Bool = fn() { false },
   space_tip_external~ : Option[SpaceTipExternal] = None,
   covered~ : () -> Bool = fn() { false },
@@ -6228,6 +6367,9 @@ fn build_sidebar_contents(
   sidebar_rows.provide_is(sb, dr)
   dr.sb_box.v = Some(sb)
   dr.window_id.v = window_id
+  sb.reacts(pane_drag, fn(told : Option[ShellPaneDrag]) -> Unit {
+    if told is Some(p) { tab_drag_pane(dr, sb, model, emit, fn() { covered() || sidebar_taken_over(hooks) }, p) }
+  }, at_start=false)
   let live : Array[TabDrag] = []
   for d in tab_drags.v {
     if d.sb_box.v is Some(v) && v.alive() {
@@ -7297,7 +7439,8 @@ fn build_sidebar_contents(
       match (model.tab_by_id)(hid) {
         Some(t) => {
           let sid = signals::untracked(model.active_space_id)
-          t.space_id == "" || sid == "" || t.space_id == sid
+          // (a pane whose Split View ended meanwhile is no pane any more)
+          (t.space_id == "" || sid == "" || t.space_id == sid) && !(held != "" && dr.pane.v && t.split_id == "")
         }
         None => false
       }
@@ -8592,6 +8735,7 @@ pub fn build_embedded_sidebar(
   external_tab_drag~ : () -> Bool = fn() { false },
   external_tab_drag_commits~ : () -> Bool = fn() { false },
   external_card_shown~ : () -> Bool = fn() { false },
+  pane_drag~ : () -> Option[ShellPaneDrag] = fn() { None },
   favorites_drag~ : () -> Bool = fn() { false },
   space_tip_external~ : Option[SpaceTipExternal] = None,
   rail~ : Option[ShellRail] = None,
@@ -9048,6 +9192,7 @@ pub fn build_embedded_sidebar(
           external_tab_drag=external_tab_drag,
           external_tab_drag_commits=external_tab_drag_commits,
           external_card_shown=external_card_shown,
+          pane_drag=pane_drag,
           favorites_drag=favorites_drag,
           space_tip_external=space_tip_external,
           swipe=Some(swipe),

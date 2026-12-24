@@ -1013,6 +1013,10 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
         }
         None => ()
       }
+    shell_ui::ShellIntent::PaneDragDropped(leaves) =>
+      (store.invoke)("paneDragDropped", "{\"leaves\":" + leaves.to_string() + "}")
+    shell_ui::ShellIntent::PaneDragRefused =>
+      (store.invoke)("paneDragDropped", "{\"leaves\":false,\"refused\":true}")
     shell_ui::ShellIntent::TabDragExternal(id_str, phase, geom) =>
       if store.snapshot.untracked().webview_split_drag_capable {
         if phase == "cancel" {
@@ -2871,6 +2875,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       z == "webview_left" || z == "webview_right" || z == "webview_center" || z == "other_window" || z == "detach_new_window"
     },
     external_card_shown=fn() { store.external_card_shown.get() },
+    pane_drag=fn() { store.pane_drag.get() },
     favorites_drag=fn() { store.snapshot.get().favorites_drag_capable },
     space_tip_external=Some(shell_ui::SpaceTipExternal::{
       enabled: fn() { store.snapshot.get().space_tip_popup_capable },

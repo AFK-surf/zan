@@ -13,6 +13,10 @@ pub let SPLIT_HEADER_DEFAULT_R : Double = 8.0
 pub let SPLIT_HEADER_BTN_W : Double = 26.0
 pub let SPLIT_HEADER_BTN_FACE : Double = 24.0
 pub let SPLIT_HEADER_BTN_R : Double = 6.0
+///| The pane drag grip: its width, and how far a press moves before the pane is lifted.
+pub let SPLIT_HEADER_GRIP_W : Double = 18.0
+let SPLIT_HEADER_GRIP_SLOP : Double = 4.0
+let SPLIT_HEADER_GRIP_DOT : Double = 2.5
 pub let SPLIT_HEADER_COPY_FEEDBACK_MS : Double = 1400.0
 let SPLIT_HEADER_DIVIDER_H : Double = 1.0
 
@@ -47,13 +51,15 @@ pub struct SplitHeaderState {
   pub dark : Bool
   pub is_private : Bool
   pub corner_radius : Double
+  ///| The host drags the pane by the header's grip (`paneDragV1`; an older host does not, and no grip is drawn).
+  pub pane_drag : Bool
 }
 
 pub fn SplitHeaderState::empty() -> SplitHeaderState {
   SplitHeaderState::{
     tab_id: "", url: "", host: "", title: "",
     can_go_back: false, can_go_forward: false, loading: false, is_secure: true,
-    active: true, dark: false, is_private: false, corner_radius: SPLIT_HEADER_DEFAULT_R,
+    active: true, dark: false, is_private: false, corner_radius: SPLIT_HEADER_DEFAULT_R, pane_drag: false,
   }
 }
 
@@ -62,6 +68,9 @@ pub enum SplitHeaderIntent {
   FocusAddressBar(Double, Double, Double, Double)
   OpenSiteControls(Double, Double, Double, Double)
   ToggleSplitView; ClosePane
+  ///| The pane is lifted by its grip, held where the pointer went down (header terms). The host follows the pointer
+  ///| itself from there; it is only told how the drag ends.
+  BeginPaneDrag(Double, Double); EndPaneDrag; CancelPaneDrag
 }
 
 #derive(Eq)
@@ -70,15 +79,20 @@ pub struct SplitHeaderLayout {
   pub show_site_controls : Bool
   pub show_split_toggle : Bool
   pub show_copy_icon : Bool
+  pub show_grip : Bool
 }
 
-pub fn split_header_layout(active : Bool, width : Double) -> SplitHeaderLayout {
-  let w = if width > 0.0 { width } else { 600.0 }
+pub fn split_header_layout(active : Bool, width : Double, grip~ : Bool = false) -> SplitHeaderLayout {
+  let full = if width > 0.0 { width } else { 600.0 }
+  let show_grip = grip && full >= 160.0
+  // (the rest is laid out in what the grip leaves it, so the address keeps its room)
+  let w = if show_grip { full - SPLIT_HEADER_GRIP_W - 2.0 } else { full }
   SplitHeaderLayout::{
     show_reload: active && w >= 200.0,
     show_site_controls: active && w >= 240.0,
     show_split_toggle: active && w >= 210.0,
     show_copy_icon: w >= 180.0,
+    show_grip,
   }
 }
 
@@ -160,6 +174,66 @@ fn split_header_icon_btn(
   })
 }
 
+///| The six-dot grip a pane is dragged by. Mouse only: the sidebar's rows and menus do the same from the keyboard.
+fn split_header_grip(
+  parent : view::View,
+  state_s : signals::Signal[SplitHeaderState],
+  emit : (SplitHeaderIntent) -> Unit,
+) -> Unit {
+  let held = signals::signal(false)
+  let down_at = signals::ref_new((0.0, 0.0))
+  let _ = parent.box(fn(grip : view::View) {
+    let hover_t = shell_fade_asym(grip, fn() { grip.pointed() || held.get() })
+    let finish = fn(intent : SplitHeaderIntent) -> Unit {
+      if held.untracked() {
+        held.set(false)
+        emit(intent)
+      }
+    }
+    let _ = grip.width(SPLIT_HEADER_GRIP_W).height(SPLIT_HEADER_H - SPLIT_HEADER_DIVIDER_H).rigid().center()
+      .says(Some(view::said(view::Role::Group, label="Move Split Pane")))
+      .cursor(view::Live::By(fn() { Some(if held.get() { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
+      .gesture(
+        SPLIT_HEADER_GRIP_SLOP,
+        press=fn(d : view::Drag) { down_at.v = (d.wx, d.wy) },
+        drag=fn(d : view::Drag) {
+          match d.kind {
+            Down => {
+              held.set(true)
+              emit(SplitHeaderIntent::BeginPaneDrag(down_at.v.0, down_at.v.1))
+            }
+            Moved => ()
+            Up => finish(SplitHeaderIntent::EndPaneDrag)
+            Off => finish(SplitHeaderIntent::CancelPaneDrag)
+          }
+        },
+      )
+      .on_key(fn(k : view::Key) -> Bool {
+        if k.code == ui::key_escape && held.untracked() {
+          finish(SplitHeaderIntent::CancelPaneDrag)
+          true
+        } else {
+          false
+        }
+      })
+    let _ = grip.box(fn(face : view::View) {
+      let _ = face.width(SPLIT_HEADER_GRIP_W - 4.0).height(SPLIT_HEADER_BTN_FACE).radius(SPLIT_HEADER_BTN_R).points(false).center().gap(2.5)
+        .ground(fn() { let s = state_s.get(); split_header_btn_wash(split_header_effective_dark(s), s.is_private, hover_t()) })
+      for _ in 0..<3 {
+        let _ = face.box(fn(line : view::View) {
+          let _ = line.row(true).rigid().gap(2.5)
+          for _ in 0..<2 {
+            let _ = line.box(fn(dot : view::View) {
+              let _ = dot.width(SPLIT_HEADER_GRIP_DOT).height(SPLIT_HEADER_GRIP_DOT).radius(SPLIT_HEADER_GRIP_DOT / 2.0).rigid()
+                .ground(fn() { split_header_icon_ink(state_s.get()) })
+            })
+          }
+        })
+      }
+    })
+  })
+}
+
 ///| Builds the Arc-style 32pt per-pane Split View Header surface.
 pub fn build_split_header(
   root : view::View,
@@ -167,7 +241,7 @@ pub fn build_split_header(
   emit : (SplitHeaderIntent) -> Unit,
 ) -> Unit {
   let dark_by = fn() { split_header_effective_dark(state.get()) }
-  let layout_c = signals::computed(fn(_prev) { split_header_layout(state.get().active, root.window_w()) })
+  let layout_c = signals::computed(fn(_prev) { split_header_layout(state.get().active, root.window_w(), grip=state.get().pane_drag) })
   let reload_spin = ShellSpin::new()
   let stops_loading = fn() { state.get().loading && !reload_spin.turning() }
   let copied = signals::signal(false)
@@ -200,6 +274,10 @@ pub fn build_split_header(
 
     let _ = bar.box(fn(left : view::View) {
       let _ = left.row(true).rigid().gap(2.0).lines_up(Some(view::Along::Middle))
+      left.show(fn() { layout_c.get().show_grip }, at_once=true, fn(slot : view::View) {
+        let _ = slot.rigid()
+        split_header_grip(slot, state, emit)
+      })
       let _ = split_header_icon_btn(left, state, fn() { "Back" }, fn() { ICON_BACK }, fn(_) { emit(SplitHeaderIntent::GoBack) }, disabled=fn() { !state.get().can_go_back })
       let _ = split_header_icon_btn(left, state, fn() { "Forward" }, fn() { ICON_FORWARD }, fn(_) { emit(SplitHeaderIntent::GoForward) }, disabled=fn() { !state.get().can_go_forward })
       left.show(fn() { layout_c.get().show_reload }, at_once=true, fn(slot : view::View) {
