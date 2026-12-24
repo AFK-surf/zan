@@ -106,6 +106,7 @@ struct ZanShellView : views::WidgetObserver {
   views::Widget* GetWidget() { return attached; }
   const views::Widget* GetWidget() const { return attached; }
   void ResetSidebarObservation() { widget_observation_.widget = nullptr; }
+  void ClearPreWelcomeUnseen() {}
   void OnWidgetDestroying(views::Widget*);
   void RemovedFromWidget();
   void SyncMacWindowButtons(bool normal, bool fullscreen);

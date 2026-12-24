@@ -1254,6 +1254,9 @@ void ZanOverlayWidget::StageCard(const gfx::Size& size,
     return;
   }
   widget_->SetZOrderLevel(ui::ZOrderLevel::kNormal);
+#if BUILDFLAG(IS_WIN)
+  widget_->Activate();
+#endif
   stage_timer_.Stop();
 }
 

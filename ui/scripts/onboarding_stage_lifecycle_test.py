@@ -296,6 +296,7 @@ class ZanOverlayWidget {{
   std::string window_id_ = "1";
   std::string floating_boost_profile_id_;
   PopupOwner popup_owner_;
+  bool IsStaged() const {{ return stage_; }}
   bool stage_ = false;
   bool visual_cleared_ = false;
   gfx::Rect stage_screen_bounds_;
@@ -750,6 +751,36 @@ int main() {{
     assert(ov.sync_bounds_calls_ == prev_sync);
   }}
 
+  // 13. StageCard activates the overlay widget on Windows so the Welcome card
+  //     accepts keyboard/pointer focus directly, and IsStaged() accurately
+  //     reflects whether ShowWelcome() entered the fullscreen stage (false
+  //     when the browser window is fullscreen).
+  {{
+    views::Widget bw;
+    g_browser_unseen = false;
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &bw;
+    assert(!ov.IsStaged());
+    assert(ov.ShowWelcome());
+    assert(ov.IsStaged());
+    ov.widget_->active = false;
+    ov.StageCard(gfx::Size(440, 560), gfx::Vector2d(0, 0));
+#if BUILDFLAG(IS_WIN)
+    assert(ov.widget_->active);
+#else
+    assert(!ov.widget_->active);
+#endif
+    ov.EndStage();
+    assert(!ov.IsStaged());
+    assert(!g_browser_unseen);
+
+    // Fullscreen browser: ShowWelcome() succeeds without staging.
+    bw.fullscreen = true;
+    assert(ov.ShowWelcome());
+    assert(!ov.IsStaged());
+    assert(!g_browser_unseen);
+  }}
+
   std::cout << "ONBOARDING_STAGE_LIFECYCLE_TEST_OK\\n";
   return 0;
 }}
@@ -811,10 +842,12 @@ def verify_shell_view_welcome_gating() -> None:
 
     activation = extract_slice(
         shell_cc,
-        "void ZanShellView::OnWidgetActivationChanged(",
+        "views::Widget* ZanShellView::PreWelcomeTargetWidget() {\n",
         "void ZanShellView::ResetSidebarObservation()",
     )
     assert "IsPlatformOnboardingEnabled(cmd)" in activation
+    assert "ShouldAutoShowOnboardingNow()" in activation
+    assert "overlay_->IsStaged()" in show_welcome
 
 
 def build_win_pointer_gate_cpp_source() -> str:

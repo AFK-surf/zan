@@ -11,6 +11,8 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
+#include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_sidebar_push_policy.h"
 #include "third_party/skia/include/core/SkRegion.h"
@@ -274,7 +276,12 @@ class ZanShellView : public views::View,
   bool last_fullscreen_ = false;
   // Whether this window has had its one chance to open the first-run welcome.
   bool welcome_considered_ = false;
+  bool pre_welcome_unseen_ = false;
+  base::OneShotTimer pre_welcome_unseen_timer_;
   inline static bool auto_welcome_shown_ = false;
+  views::Widget* PreWelcomeTargetWidget();
+  bool ShouldAutoShowOnboardingNow() const;
+  void ClearPreWelcomeUnseen();
   void ShowWelcome(bool mark_seen = false);
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
   std::unique_ptr<HeartbeatWindow> heartbeat_;

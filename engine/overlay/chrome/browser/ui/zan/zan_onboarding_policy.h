@@ -7,13 +7,15 @@ inline constexpr char kOnboardingSeenPref[] = "zan.onboarding_seen";
 inline constexpr char kNoOnboardingSwitch[] = "zan-no-onboarding";
 inline constexpr char kWinOnboardingSwitch[] = "zan-win-onboarding";
 
-// Onboarding is enabled by default on non-Windows platforms and gated behind
-// `--zan-win-onboarding` on Windows until Windows 3D onboarding is verified on
-// real hardware.
+// Onboarding is enabled by default on all desktop platforms (macOS and
+// Windows). `--zan-win-onboarding` is retained as a backwards-compatible no-op
+// switch; automation scripts suppress onboarding via `--zan-no-onboarding`.
 inline constexpr bool IsOnboardingEnabledForPlatform(
     bool is_win,
     bool win_onboarding_switch_set) {
-  return !is_win || win_onboarding_switch_set;
+  (void)is_win;
+  (void)win_onboarding_switch_set;
+  return true;
 }
 
 // Cold start plays onboarding once per process when the platform enables

@@ -10,14 +10,14 @@ int main() {
   assert(std::string_view(zan::kNoOnboardingSwitch) == "zan-no-onboarding");
   assert(std::string_view(zan::kWinOnboardingSwitch) == "zan-win-onboarding");
 
-  // Platform gating: non-Windows is always enabled; Windows requires
-  // `--zan-win-onboarding`.
+  // Platform gating: enabled by default on both non-Windows and Windows
+  // (`--zan-win-onboarding` remains accepted as a backwards-compatible no-op).
   assert(IsOnboardingEnabledForPlatform(/*is_win=*/false,
                                         /*win_onboarding_switch_set=*/false));
   assert(IsOnboardingEnabledForPlatform(/*is_win=*/false,
                                         /*win_onboarding_switch_set=*/true));
-  assert(!IsOnboardingEnabledForPlatform(/*is_win=*/true,
-                                         /*win_onboarding_switch_set=*/false));
+  assert(IsOnboardingEnabledForPlatform(/*is_win=*/true,
+                                        /*win_onboarding_switch_set=*/false));
   assert(IsOnboardingEnabledForPlatform(/*is_win=*/true,
                                         /*win_onboarding_switch_set=*/true));
 
