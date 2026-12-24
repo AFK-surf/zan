@@ -472,18 +472,17 @@ PY
     ARC_IMPORT_PID=$!
   fi
 
-  # A cold GPU checkout runs pionc check. Finish that cache write before the remote build starts.
+  # A cold GPU checkout runs pionc fetch from zan_shell. Finish that cache write before parallel builds start.
   T_GPU_RESOLVE_MS="$(t_ms)"
   (
-    source "$ROOT/ui/deps/invar/packages/host/remote/gpu_native.sh"
-    PIONC="$PIONC" iv_resolve_gpu_native_dir "$ROOT/ui/deps/invar" >/dev/null
+    PIONC="$PIONC" python3 -B "$ROOT/ui/scripts/build-win-gpu.py" --resolve-gpu-native-dir >/dev/null
   )
   echo "[timing] gpu_native_resolve: $(( $(t_ms) - T_GPU_RESOLVE_MS ))ms"
 
   # Build and verify libzan_invar_gpu.dylib alongside the independent remote/shell cdylibs and AppKit harnesses.
   (
     set -euo pipefail
-    bash "$ROOT/ui/scripts/build-mac-gpu.sh"
+    PIONC="$PIONC" bash "$ROOT/ui/scripts/build-mac-gpu.sh"
     exports="$(nm -gjU "$GPU")"
     [[ "$exports" == $'_zan_gpu_v1\n_zan_gpu_v2' ]] || { echo "Unexpected GPU exports: $exports" >&2; exit 1; }
     ZAN_MAC_GPU_DEFER_PROBE="$SELF_DIR/mac_gpu_probe" bash "$ROOT/ui/scripts/mac_gpu_test.sh" "$GPU"

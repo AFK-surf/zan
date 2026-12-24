@@ -2097,7 +2097,7 @@ class NativeCI(unittest.TestCase):
 
     def test_macos_gpu_checkout_precedes_parallel_builds(self):
         script = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
-        resolve = 'PIONC="$PIONC" iv_resolve_gpu_native_dir "$ROOT/ui/deps/invar" >/dev/null'
+        resolve = 'PIONC="$PIONC" python3 -B "$ROOT/ui/scripts/build-win-gpu.py" --resolve-gpu-native-dir >/dev/null'
 
         def serial_checkout(text):
             checkout = text.find(f'{resolve}\n  )\n')

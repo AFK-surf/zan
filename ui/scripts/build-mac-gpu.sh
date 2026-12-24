@@ -4,9 +4,8 @@ cd "$(dirname "$0")/../.."
 host=ui/deps/invar/packages/host
 out="${1:-ui/out/libzan_invar_gpu.dylib}"
 mkdir -p "$(dirname "$out")"
-# The 3D passes run on pion-native's gpu, at the revision Invar's pion.lock pins.
-source "$host/remote/gpu_native.sh"
-gpu=$(iv_resolve_gpu_native_dir "$PWD/ui/deps/invar")
+# The 3D passes run on pion-native's gpu, resolved from the authorized zan_shell root and checked against Invar's pion.lock.
+gpu=$(PIONC="${PIONC:-}" python3 -B ui/scripts/build-win-gpu.py --resolve-gpu-native-dir)
 objdir=$(mktemp -d)
 trap 'wait 2>/dev/null || true; rm -rf "$objdir"' EXIT
 cas_cc="ui/scripts/cpp_host_harness.py"

@@ -3,6 +3,9 @@ name = "zan_machine_setup_e2e"
 version = "0.1.0"
 license = "MIT"
 
+[native]
+allow_deps = ["crypto_accel", "fs_ops", "win_ops"]
+
 [dependencies]
 win_ops = { git = "https://github.com/AFK-surf/pion-native.git", tag = "win_ops-v0.4.0", subdir = "packages/win_ops" }
 zan_updater_core = { path = "../.." }
