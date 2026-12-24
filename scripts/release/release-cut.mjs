@@ -23,6 +23,7 @@ import { inferPrevWinEngineVersion, loadReleaseConfig } from "../../engine/scrip
 import { resolveR2UploadAuth, uploadEngineFilesWithWrangler } from "../../engine/scripts/upload-engine-r2.mjs";
 import { detectGitHubRepoSlug, isEngineInputPath } from "./check-changelog-drift.mjs";
 import { requirePionc } from "./pionc-resolve.mjs";
+import { parseRolloutPercent } from "./r2-state.mjs";
 
 export const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 export const DEFAULT_MIN_FREE_GIB = 40;
@@ -68,7 +69,7 @@ const ALLOWED_FLAGS = {
     "--dispatch-dry-run", "--allow-channel-mismatch", "--dry-run", "--json",
   ]),
   publish: new Set([
-    "--repo", "--run-id", "--allow-channel-mismatch", "--confirm-publish", "--revoke-gcloud", "--json",
+    "--repo", "--run-id", "--allow-channel-mismatch", "--rollout-percent", "--confirm-publish", "--revoke-gcloud", "--json",
   ]),
 };
 const OPEN_PRS_GRAPHQL = `query($owner: String!, $name: String!, $cursor: String) {
@@ -275,12 +276,13 @@ function validateChannelMismatchReason(raw) {
   return clean;
 }
 
-function buildReleaseDispatchArgs({ publishRelease, reuseRunId = "", allowChannelMismatch = "" }) {
+function buildReleaseDispatchArgs({ publishRelease, reuseRunId = "", allowChannelMismatch = "", rolloutPercent = 100 }) {
   const reason = validateChannelMismatchReason(allowChannelMismatch);
   const args = ["workflow", "run", RELEASE_WORKFLOW, "--ref", "main", "-f", `publish_release=${publishRelease ? "true" : "false"}`];
   if (publishRelease) args.push("-f", `reuse_run_id=${reuseRunId}`);
   else args.push("-f", "require_win_signing=true");
   if (reason) args.push("-f", `allow_channel_mismatch=${reason}`);
+  if (publishRelease && rolloutPercent !== 100) args.push("-f", `rollout_percent=${rolloutPercent}`);
   return args;
 }
 
@@ -1610,6 +1612,7 @@ export async function runPublish(opts, deps = {}) {
   const runId = String(opts.runId || "").trim();
   if (!/^\d+$/.test(runId)) throw new Error(`Invalid --run-id ${JSON.stringify(opts.runId)} (expected numeric run ID)`);
   const allowChannelMismatch = validateChannelMismatchReason(opts.allowChannelMismatch);
+  const rolloutPercent = parseRolloutPercent(opts.rolloutPercent);
 
   const repoSlug = opts.githubRepo || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
   const runData = JSON.parse(run("gh", ["api", `repos/${repoSlug}/actions/runs/${runId}`], { cwd: repo, env }));
@@ -1703,7 +1706,7 @@ export async function runPublish(opts, deps = {}) {
     return {
       command: "publish", runId, attempt, repoSlug, targetVersion, headSha: runData.head_sha || null,
       verified: true, verificationScope: "metadata_only",
-      confirmed: false, dispatched: false, published: false, gcloudRevoked: false, artifacts,
+      confirmed: false, dispatched: false, published: false, gcloudRevoked: false, rolloutPercent, artifacts,
       message: "Dry-run metadata verified (four-file sidecar verification runs inside release.yml). Re-run with --confirm-publish after owner approval.",
     };
   }
@@ -1714,7 +1717,7 @@ export async function runPublish(opts, deps = {}) {
     gcloudTarget = checkHumanGcloudAuth(run, env);
   }
 
-  run("gh", buildReleaseDispatchArgs({ publishRelease: true, reuseRunId: runId, allowChannelMismatch }), { cwd: repo, env });
+  run("gh", buildReleaseDispatchArgs({ publishRelease: true, reuseRunId: runId, allowChannelMismatch, rolloutPercent }), { cwd: repo, env });
 
   let gcloudRevoked = false;
   let revokedAccount = null;
@@ -1733,7 +1736,7 @@ export async function runPublish(opts, deps = {}) {
     command: "publish", runId, attempt, repoSlug, targetVersion, headSha: runData.head_sha || null,
     verified: true, verificationScope: "metadata_only",
     confirmed: true, dispatched: true, published: false,
-    allowChannelMismatch: allowChannelMismatch || null,
+    allowChannelMismatch: allowChannelMismatch || null, rolloutPercent,
     gcloudRevoked, revokedAccount, revokeError, artifacts,
   };
 }
@@ -1758,7 +1761,7 @@ export function parseCliArgs(argv) {
     ["--min-free-gib", "minFreeGib"], ["--allow-open-engine-prs", "allowOpenEnginePrs"],
     ["--gn-profile", "gnProfile"], ["--deadline-minutes", "deadlineMinutes"],
     ["--manifest-dir", "manifestDir"], ["--defer-host", "deferHost"], ["--allow-profile-downgrade", "allowProfileDowngrade"],
-    ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"],
+    ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"], ["--rollout-percent", "rolloutPercent"],
   ]);
   const boolFlags = new Map([
     ["--allow-args-change", "allowArgsChange"],
@@ -1850,7 +1853,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--defer-host darwin-arm64|win32-x64]\n" +
         "            [--allow-profile-downgrade darwin-arm64|win32-x64] [--dispatch-dry-run] [--allow-channel-mismatch REASON]\n" +
         "            [--dry-run] [--json]\n" +
-        "  publish   --run-id ID [--allow-channel-mismatch REASON] [--confirm-publish] [--revoke-gcloud] [--json]",
+        "  publish   --run-id ID [--allow-channel-mismatch REASON] [--rollout-percent 1-100] [--confirm-publish] [--revoke-gcloud] [--json]",
     );
     return 0;
   }

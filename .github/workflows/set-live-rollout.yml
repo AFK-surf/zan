@@ -1,0 +1,78 @@
+name: Set Live Release Rollout
+
+# Changes who the live release is offered to, after it was published: the share of installs (rolloutPercent) and
+# whether it is paused. Nothing else in latest.json can change here, and releases/<version>/manifest.json is never written.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The live release to change (e.g. 0.5.26). Refused when another version is live."
+        type: string
+        required: true
+      rollout_percent:
+        description: "Share of installs offered this release, 1-100. Empty: leave as it is."
+        type: string
+        default: ""
+      paused:
+        description: "Pause or resume offering this release. unchanged: leave as it is."
+        type: choice
+        options: ["unchanged", "true", "false"]
+        default: "unchanged"
+
+permissions:
+  contents: read
+
+jobs:
+  set-rollout:
+    name: Re-sign latest.json with the new rollout
+    concurrency:
+      group: zan-r2-release-feed
+      cancel-in-progress: false
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Linux pionc
+        uses: ./.github/actions/setup-linux-pion
+
+      - name: Set rollout of the live release
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ZAN_UPDATE_SIGNING_KEY: ${{ secrets.ZAN_UPDATE_SIGNING_KEY }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_ROLLOUT_PERCENT: ${{ inputs.rollout_percent }}
+          INPUT_PAUSED: ${{ inputs.paused }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CLOUDFLARE_API_TOKEN}" || -z "${CLOUDFLARE_ACCOUNT_ID}" || -z "${ZAN_UPDATE_SIGNING_KEY}" ]]; then
+            echo "::error::CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID and ZAN_UPDATE_SIGNING_KEY must be set in the 'release' environment."
+            exit 1
+          fi
+          cmd=(node scripts/release/publish-r2-release.mjs --set-live-rollout --version "${INPUT_VERSION}")
+          if [[ -n "${INPUT_ROLLOUT_PERCENT}" ]]; then cmd+=(--rollout-percent "${INPUT_ROLLOUT_PERCENT}"); fi
+          if [[ "${INPUT_PAUSED}" != "unchanged" ]]; then cmd+=(--paused "${INPUT_PAUSED}"); fi
+          "${cmd[@]}"
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "set-rollout took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::set-rollout took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi

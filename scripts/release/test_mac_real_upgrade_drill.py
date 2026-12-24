@@ -79,6 +79,44 @@ class TestPreflightAndValidation(unittest.TestCase):
             drill.parse_signed_manifest(json.dumps({"signed": base64.b64encode(b"[]").decode("ascii")}))
 
 
+class TestStagedOrPausedFeedIsSkipped(unittest.TestCase):
+    GOOD = {
+        "version": "0.5.13", "rolloutPercent": 100,
+        "platforms": {"darwin-arm64": {"archive": {"url": "releases/0.5.13/Zan-0.5.13-darwin-arm64.tar.gz"}, "deltas": [{"fromVersion": "0.5.12"}]}},
+    }
+
+    def test_skip_reason_only_for_a_valid_feed_that_is_staged_or_paused(self) -> None:
+        pre = lambda **over: drill.validate_live_feed_preflight({**self.GOOD, **over}, "0.5.12", "0.5.13")
+        self.assertEqual((pre()["ok"], pre()["skipReason"]), (True, ""))
+        for over, reason in (
+            ({"rolloutPercent": 10}, "live latest.json rolloutPercent=10, expected 100"),
+            ({"paused": True}, "live latest.json is paused"),
+            ({"paused": True, "rolloutPercent": 1}, "live latest.json is paused; live latest.json rolloutPercent=1, expected 100"),
+        ):
+            res = pre(**over)
+            self.assertEqual((res["ok"], res["skipReason"]), (False, reason))
+        # A feed that is wrong in any other way fails as before, staged or not.
+        for over in ({"rolloutPercent": 0}, {"rolloutPercent": 101}, {"rolloutPercent": True}, {"rolloutPercent": "50"},
+                     {"rolloutPercent": 10, "version": "0.5.14"}, {"paused": True, "platforms": {}}, {"paused": "yes"}):
+            res = pre(**over)
+            self.assertEqual((res["ok"], res["skipReason"]), (False, ""), over)
+
+    def test_main_writes_a_skipped_report_and_exits_zero_without_touching_the_host(self) -> None:
+        envelope = json.dumps({"signed": base64.b64encode(json.dumps({**self.GOOD, "rolloutPercent": 25}).encode()).decode()}).encode()
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = envelope
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            with mock.patch.object(drill.urllib.request, "urlopen", return_value=resp), \
+                 mock.patch.object(drill.sys, "platform", "darwin"), \
+                 mock.patch.object(drill, "probe_keychain_status", side_effect=AssertionError("the drill must not start")), \
+                 mock.patch.object(drill.tempfile, "mkdtemp", side_effect=AssertionError("the drill must not start")):
+                rc = drill.main(["--base-version", "0.5.12", "--target-version", "0.5.13", "--report-out", str(out)])
+            rep = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertEqual((rep["skipped"], rep["overallPassed"], rep["skipReason"]), (True, False, "live latest.json rolloutPercent=25, expected 100"))
+
+
 class TestStatusPendingRelaunchAndExit(unittest.TestCase):
     def test_updater_status_delta_and_fallback(self) -> None:
         delta = {

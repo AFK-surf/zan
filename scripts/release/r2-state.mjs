@@ -167,6 +167,18 @@ export function parseMaxCrossEngineBases(rawValue) {
   return parsed;
 }
 
+// The share of installs a release is offered to: updaters put each install in a bucket 0-99 and take the update when
+// bucket < rolloutPercent. 0 would offer it to nobody (that is what `paused` is for), so a release starts at 1 or more.
+export function parseRolloutPercent(rawValue) {
+  if (rawValue === undefined || rawValue === null) return 100;
+  const text = String(rawValue).trim();
+  const parsed = /^\d+$/.test(text) ? Number(text) : NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 100) {
+    throw new Error(`Invalid rolloutPercent "${rawValue}": expected an integer from 1 to 100`);
+  }
+  return parsed;
+}
+
 export function selectDeltaBaseVersions(baseVersions, targetEngineVersion, maxCrossEngineBases = DEFAULT_MAX_CROSS_ENGINE_BASES) {
   const limit = parseMaxCrossEngineBases(maxCrossEngineBases);
   const selected = [];

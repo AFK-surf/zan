@@ -33,6 +33,7 @@ function publish(t, scenario, extraArgs = [], extraEnv = {}) {
   if (scenario === "dry") args.push("--dry-run");
   if (scenario === "overwrite") args.push("--allow-overwrite-dev");
   if (scenario.startsWith("renew")) args.push("--renew-latest-only");
+  if (scenario === "set-live") args.splice(args.indexOf("--version"), 2);
   args.push(...extraArgs);
   const result = spawnSync(process.execPath, args, {
     env: {
@@ -183,6 +184,89 @@ test("default maxCrossEngineBases=3 skips the 4th cross-engine base and respects
   }
   const invalidEnv = publish(t, "ok", [], { ZAN_MAX_CROSS_ENGINE_BASES: "-2" });
   failedBeforeLatest(invalidEnv, /Invalid maxCrossEngineBases/);
+});
+
+test("--rollout-percent sets rolloutPercent in both signed manifests, defaults to 100, and rejects values outside 1-100", (t) => {
+  const manifests = (result) => ["manifest.json", "latest.json"].map((f) => JSON.parse(fs.readFileSync(path.join(result.tmp, f), "utf8")).rolloutPercent);
+  const byDefault = publish(t, "ok");
+  publishedLatestLast(byDefault);
+  assert.deepEqual(manifests(byDefault), [100, 100]);
+  for (const [flags, expected] of [[["--rollout-percent", "10"], 10], [["--rollout-percent=1"], 1], [["--rollout-percent", "100"], 100]]) {
+    const staged = publish(t, "ok", flags);
+    publishedLatestLast(staged);
+    assert.deepEqual(manifests(staged), [expected, expected]);
+  }
+  for (const badArgs of [
+    ["--rollout-percent", "0"],
+    ["--rollout-percent", "101"],
+    ["--rollout-percent", "-1"],
+    ["--rollout-percent", "1.5"],
+    ["--rollout-percent", "abc"],
+    ["--rollout-percent="],
+    ["--rollout-percent"],
+  ]) {
+    failedBeforeLatest(publish(t, "ok", badArgs), /Invalid rolloutPercent/);
+  }
+});
+
+// The fixture's live release is 0.3.8; its immutable manifest carries neither rolloutPercent nor paused.
+const live = (fields) => ({ FIXTURE_LIVE: JSON.stringify(fields) });
+const setLive = (t, flags, env = {}) => publish(t, "set-live", ["--set-live-rollout", ...flags], env);
+function resigned(result) {
+  publishedLatestLast(result);
+  assert.deepEqual(result.events.filter((event) => /^(wrangler|s3) /.test(event)), ["wrangler latest.json"], "latest.json is the only object written");
+  const out = JSON.parse(fs.readFileSync(path.join(result.tmp, "latest.json"), "utf8"));
+  assert.equal("publishedAt" in out || "expiresAt" in out, false, "the timestamps are left for the signer to set afresh");
+  return out;
+}
+
+test("--set-live-rollout changes only rolloutPercent and paused on the live release, and writes only latest.json", (t) => {
+  const untouched = { version: "0.3.8", engineVersion: "old", winInstallLayout: "machine-application-v1" };
+  const staged = resigned(setLive(t, ["--version", "0.3.8", "--rollout-percent", "25"]));
+  assert.equal(staged.rolloutPercent, 25);
+  assert.equal("paused" in staged, false);
+  const paused = resigned(setLive(t, ["--version", "0.3.8", "--paused", "true"], live({ rolloutPercent: 25 })));
+  assert.deepEqual([paused.rolloutPercent, paused.paused], [25, true], "pausing keeps the share");
+  const resumed = resigned(setLive(t, ["--version", "0.3.8", "--paused=false", "--rollout-percent=100"], live({ rolloutPercent: 25, paused: true })));
+  assert.equal(resumed.rolloutPercent, 100);
+  assert.equal("paused" in resumed, false);
+  for (const out of [staged, paused, resumed]) {
+    const { rolloutPercent, paused: _paused, platforms, ...rest } = out;
+    assert.deepEqual(rest, untouched);
+    assert.deepEqual(Object.keys(platforms), ["darwin-arm64", "win32-x64"]);
+  }
+});
+
+test("--set-live-rollout refuses bad input, another version, and a live manifest that is not its signed release, before any write", (t) => {
+  const noWrite = (result, reason) => {
+    failedBeforeLatest(result, reason);
+    assert.deepEqual(result.events.filter((event) => /^(wrangler|s3) /.test(event)), []);
+  };
+  for (const bad of ["0", "101", "-1", "1.5", "abc"]) {
+    noWrite(setLive(t, ["--version", "0.3.8", "--rollout-percent", bad]), /Invalid rolloutPercent/);
+  }
+  for (const bad of [["--paused", "yes"], ["--paused"], ["--paused="]]) {
+    noWrite(setLive(t, ["--version", "0.3.8", ...bad]), /Invalid --paused/);
+  }
+  noWrite(setLive(t, ["--version", "0.3.8"]), /needs --rollout-percent, --paused, or both/);
+  noWrite(setLive(t, ["--version", "latest", "--rollout-percent", "50"]), /Invalid --version/);
+  noWrite(setLive(t, ["--version", "0.3.7", "--rollout-percent", "50"]), /the live release is 0\.3\.8, not 0\.3\.7/);
+  noWrite(setLive(t, ["--version", "0.3.8", "--rollout-percent", "50", "--dry-run"]), /does not take --dry-run/);
+  noWrite(setLive(t, ["--version", "0.3.8", "--rollout-percent", "50"], live({ minBinaryVersion: "0.1.0" })), /diverges from signed immutable/);
+  noWrite(setLive(t, ["--version", "0.3.8", "--paused", "true"], live({ revokedKeyIds: ["k1"] })), /revokedKeyIds/);
+  // --paused belongs to --set-live-rollout only; renewal takes neither flag.
+  noWrite(publish(t, "ok", ["--paused", "true"]), /Invalid --paused/);
+  noWrite(publish(t, "renew", ["--rollout-percent", "50"]), /--renew-latest-only re-signs the live manifest as it is/);
+  noWrite(publish(t, "renew", ["--set-live-rollout", "--paused", "true"]), /--renew-latest-only re-signs the live manifest as it is/);
+});
+
+test("renewal keeps a changed rollout and pause, and still refuses any other difference from the signed release", (t) => {
+  const renewed = resigned(publish(t, "renew", [], live({ rolloutPercent: 10, paused: true })));
+  assert.deepEqual([renewed.rolloutPercent, renewed.paused], [10, true]);
+  for (const other of [{ minBinaryVersion: "0.1.0" }, { engineVersion: "new" }, { shellUpdatesPaused: true }, { platforms: {} }]) {
+    const refused = publish(t, "renew", [], live({ rolloutPercent: 10, ...other }));
+    failedBeforeLatest(refused, /diverges from signed immutable/);
+  }
 });
 
 test("same-engine ancestors are not counted against maxCrossEngineBases", (t) => {

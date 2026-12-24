@@ -21,7 +21,14 @@
  *     [--max-delta-bases 3] \
  *     [--max-cross-engine-bases 3] \
  *     [--summary-file /path/to/summary.json] \
+ *     [--rollout-percent 1-100] \
  *     [--dry-run]
+ *
+ *   Re-sign the live latest.json with a fresh expiry, changing nothing else:
+ *     node scripts/release/publish-r2-release.mjs --renew-latest-only
+ *
+ *   Change who the live release is offered to (the only two fields this can change), then re-sign latest.json:
+ *     node scripts/release/publish-r2-release.mjs --set-live-rollout --version 0.3.1 [--rollout-percent 1-100] [--paused true|false]
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -35,6 +42,7 @@ import {
   ensureR2BucketIdempotent,
   fetchR2JsonObject,
   parseMaxCrossEngineBases,
+  parseRolloutPercent,
   probeR2Object,
   selectDeltaBaseVersions,
   shouldGenerateDeltaForBase,
@@ -118,6 +126,14 @@ try {
   console.error(err.message);
   process.exit(1);
 }
+const rolloutPercentFlag = readOptionalFlag("--rollout-percent");
+let rolloutPercent;
+try {
+  rolloutPercent = parseRolloutPercent(rolloutPercentFlag);
+} catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
 const summaryFileFlag = readFlag("--summary-file", "");
 const summaryFile = summaryFileFlag ? path.resolve(rootDir, summaryFileFlag) : "";
 const dryRun = args.includes("--dry-run");
@@ -125,6 +141,24 @@ const allowSameVersion = args.includes("--allow-same-version");
 const allowOverwriteDev = args.includes("--allow-overwrite-dev");
 const renewLatestOnly = args.includes("--renew-latest-only");
 
+const setLiveRollout = args.includes("--set-live-rollout");
+const pausedFlag = readOptionalFlag("--paused");
+if (renewLatestOnly && (setLiveRollout || rolloutPercentFlag !== undefined || pausedFlag !== undefined)) {
+  console.error("--renew-latest-only re-signs the live manifest as it is; use --set-live-rollout to change --rollout-percent or --paused.");
+  process.exit(1);
+}
+if (pausedFlag !== undefined && (!setLiveRollout || !["true", "false"].includes(pausedFlag))) {
+  console.error(`Invalid --paused "${pausedFlag}": expected true or false, together with --set-live-rollout`);
+  process.exit(1);
+}
+if (setLiveRollout && rolloutPercentFlag === undefined && pausedFlag === undefined) {
+  console.error("--set-live-rollout needs --rollout-percent, --paused, or both");
+  process.exit(1);
+}
+if (setLiveRollout && (dryRun || allowSameVersion || allowOverwriteDev)) {
+  console.error("--set-live-rollout does not take --dry-run, --allow-same-version or --allow-overwrite-dev");
+  process.exit(1);
+}
 if (!renewLatestOnly && !/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(version)) {
   console.error(`Invalid --version "${version}"`);
   process.exit(1);
@@ -204,6 +238,17 @@ function stripTimestamps(manifestObj) {
   const clone = structuredClone(manifestObj);
   delete clone.publishedAt;
   delete clone.expiresAt;
+  return JSON.stringify(clone);
+}
+
+// What the live latest.json must share, field for field, with the signed immutable manifest of its version: everything
+// but the two timestamps (renewal moves them) and the two rollout controls (--set-live-rollout moves them).
+function stripLiveOnlyFields(manifestObj) {
+  const clone = structuredClone(manifestObj);
+  delete clone.publishedAt;
+  delete clone.expiresAt;
+  delete clone.rolloutPercent;
+  delete clone.paused;
   return JSON.stringify(clone);
 }
 
@@ -376,7 +421,7 @@ try {
 
   // P1-2 + Review P1: Renewal mode — cryptographically verifies live latest.json AND cross-checks
   // against immutable releases/<ver>/manifest.json BEFORE re-signing a fresh TTL (prevents R2 signing oracle).
-  if (renewLatestOnly) {
+  if (renewLatestOnly || setLiveRollout) {
     ensureR2Bucket();
     const [liveRes] = await Promise.all([fetchR2JsonObject("latest.json", r2StateOpts), toolBuildPromise]);
     if (!liveRes.found) {
@@ -401,12 +446,23 @@ try {
     const immEnvPath = path.join(workDir, "immutable-manifest.json");
     fs.writeFileSync(immEnvPath, immRes.rawText);
     const immManifest = verifyEnvelopeWithTool(toolBin, immEnvPath, { allowExpired: true });
-    if (stripTimestamps(liveManifest) !== stripTimestamps(immManifest)) {
+    if (stripLiveOnlyFields(liveManifest) !== stripLiveOnlyFields(immManifest)) {
       throw new Error(
         `Refusing renewal: latest.json payload diverges from signed immutable releases/${liveManifest.version}/manifest.json`,
       );
     }
 
+    if (setLiveRollout) {
+      // The operator names the release they mean, so a release published in between is never the one changed.
+      if (liveManifest.version !== version) {
+        throw new Error(`Refusing --set-live-rollout: the live release is ${liveManifest.version}, not ${version}`);
+      }
+      const before = `rolloutPercent=${liveManifest.rolloutPercent ?? 100} paused=${liveManifest.paused === true}`;
+      if (rolloutPercentFlag !== undefined) liveManifest.rolloutPercent = rolloutPercent;
+      if (pausedFlag === "true") liveManifest.paused = true;
+      if (pausedFlag === "false") delete liveManifest.paused;
+      console.log(`Zan ${version}: ${before} -> rolloutPercent=${liveManifest.rolloutPercent ?? 100} paused=${liveManifest.paused === true}`);
+    }
     delete liveManifest.publishedAt;
     delete liveManifest.expiresAt;
     const unsignedPath = path.join(workDir, "renew-unsigned.json");
@@ -427,7 +483,7 @@ try {
     if (privKeyFile) signArgs.push("--priv-key-file", privKeyFile);
     run(toolBin, signArgs, { env: buildSigningEnv() });
     await r2Put("latest.json", signedPath, "application/json; charset=utf-8", "no-cache");
-    console.log(`Renewed latest.json TTL for Zan ${liveManifest.version} successfully.`);
+    console.log(`${setLiveRollout ? "Re-signed latest.json with the new rollout" : "Renewed latest.json TTL"} for Zan ${liveManifest.version} successfully.`);
     break publish;
   }
 
@@ -622,7 +678,7 @@ try {
     engineVersion: engineManifest.engineVersion,
     minBinaryVersion,
     winInstallLayout: WIN_INSTALL_LAYOUT,
-    rolloutPercent: 100,
+    rolloutPercent,
     platforms: {
       "darwin-arm64": {
         installer: {

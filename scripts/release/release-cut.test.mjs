@@ -3036,6 +3036,31 @@ describe("release-cut publish", () => {
     assert.equal(resRevokeErr.gcloudRevoked, false);
     assert.equal(resRevokeErr.revokeError, "revoke network error");
   });
+
+  it("--rollout-percent reaches the publishing dispatch only when it is not the default 100, and rejects values outside 1-100", async () => {
+    const dispatchOf = async (extra) => {
+      const ghCalls = [];
+      const res = await runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, ...extra }, { run: makePublishRunner({ ghCalls }) });
+      return { res, dispatch: ghCalls.find((a) => a[0] === "workflow" && a[1] === "run") };
+    };
+    const staged = await dispatchOf({ rolloutPercent: "10" });
+    assert.equal(staged.res.rolloutPercent, 10);
+    assert.ok(staged.dispatch.join(" ").includes("-f rollout_percent=10"));
+    for (const extra of [{}, { rolloutPercent: "100" }]) {
+      const full = await dispatchOf(extra);
+      assert.equal(full.res.rolloutPercent, 100);
+      assert.equal(full.dispatch.some((a) => a.startsWith("rollout_percent=")), false);
+    }
+    assert.equal(parseCliArgs(["publish", "--run-id", "999001", "--rollout-percent", "25"]).opts.rolloutPercent, "25");
+    for (const bad of ["0", "101", "-5", "1.5", "abc", ""]) {
+      let calls = 0;
+      await assert.rejects(
+        () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, rolloutPercent: bad }, { run: () => { calls++; return ""; } }),
+        /Invalid rolloutPercent/,
+      );
+      assert.equal(calls, 0, "nothing is read or dispatched for a bad value");
+    }
+  });
 });
 
 describe("release-cut --gn-profile and --deadline-minutes", () => {
