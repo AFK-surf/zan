@@ -180,7 +180,7 @@ HEAD="$(commit_paths docs/architecture.md site/index.html scripts/site/build.mjs
 assert_case "pr-docs-and-site-only" pull_request "${BASE_SHA}" "" "${HEAD}" false false false false
 assert_case "push-main-docs-and-site-only" push "" "${BASE_SHA}" "${HEAD}" false false false false
 
-# 1b. pr-redlines.yml -> Linux updater (packaging.test.mjs and test-classify-ci-changes.sh test it)
+# 1b. pr-redlines.yml -> Linux updater (packaging.test.mjs tests it)
 HEAD="$(commit_paths .github/workflows/pr-redlines.yml)"
 assert_case "pr-redlines-yml" pull_request "${BASE_SHA}" "" "${HEAD}" linux false false false
 assert_case "push-main-pr-redlines-yml" push "" "${BASE_SHA}" "${HEAD}" linux false false false
@@ -390,7 +390,7 @@ assert_case "pr-offline-test-moved-into-real-browser" pull_request "${PRE_RENAME
 assert_case "pr-offline-test-moved-out-of-real-browser" pull_request "${POST_RENAME_SHA}" "" "${PRE_RENAME_SHA}" false false true true
 REPO="${FIXTURE}"
 
-# 6. Classifier script & its test -> the Linux updater only (it runs test-classify-ci-changes.sh)
+# 6. Classifier script & its test -> the Linux updater only (packaging.test.mjs holds pr-redlines.yml to run this file)
 HEAD="$(commit_paths .github/scripts/classify-ci-changes.sh .github/scripts/test-classify-ci-changes.sh)"
 assert_case "pr-classifier-self" pull_request "${BASE_SHA}" "" "${HEAD}" linux false false false
 
@@ -809,15 +809,21 @@ if not has_release_py_suite("  " + RELEASE_PY + "\n  wait_suites\n"):
 if not has_release_py_suite(m_upd.group("body")):
     sys.exit("ci.yml updater job must start the release-py suite (every scripts/release/test_*.py) before its last wait_suites")
 
-# updater_win and browser reach what they switch on, and the changes job runs this file on every run, before it
-# classifies (sections 13 and 14 count on that: a change to what reads a file starts no other job that runs them)
+# updater_win and browser reach what they switch on. pr-redlines.yml runs this file on every pull request, merge group
+# and push to main (sections 13 and 14 count on that: a change to what reads a file starts no other job that runs
+# them), and the changes job on the other two events. packaging.test.mjs holds pr-redlines.yml to that, and the rule on
+# the updater job below keeps packaging.test.mjs running.
 if "      updater_win: ${{ steps.filter.outputs.updater_win }}\n" not in text:
     sys.exit("ci.yml changes job must output updater_win from the classifier step")
 m_changes = re.search(r"(?m)^  changes:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
-held_step = "        run: bash .github/scripts/test-classify-ci-changes.sh\n"
+# The whole step, word for word: the two events pr-redlines.yml does not run on, and no other condition.
+held_step = ("      - name: Hold the classifier to the repository\n"
+             "        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'\n"
+             "        run: bash .github/scripts/test-classify-ci-changes.sh\n"
+             "      - ")
 classify_step = "        run: bash .github/scripts/classify-ci-changes.sh\n"
 if not m_changes or not 0 <= m_changes.group("body").find(held_step) < m_changes.group("body").find(classify_step):
-    sys.exit("ci.yml changes job must run test-classify-ci-changes.sh as a step of its own before it classifies")
+    sys.exit("ci.yml changes job must run test-classify-ci-changes.sh on schedule and workflow_dispatch, before it classifies")
 # Except the two cache saves of the merge queue's reach snapshots, after the classifier: a missing one is no failure.
 changes_steps = m_changes.group("body").split("\n      - ")
 mq_saves = [s for s in changes_steps if "uses: actions/cache" in s]
@@ -835,13 +841,20 @@ if len(mq_saves) != 2 or not (m_changes.group("body").find(classify_step)
                               < m_changes.group("body").find("run: python3 -I -B .github/scripts/mq-reach-snapshots.py\n")
                               < m_changes.group("body").find(mq_saves[0])):
     sys.exit("ci.yml changes must fetch and then save the merge queue's reach snapshots after it classifies")
-held = "\n      - ".join(s for s in changes_steps if s not in mq_saves)
+held = "\n      - ".join(s for s in changes_steps if s not in mq_saves and f"      - {s}\n      - " != held_step)
 if re.search(r"(?m)^ +if:(?!\s*always\(\)\s*$)", held) or "continue-on-error" in held:
     sys.exit("ci.yml changes job and its steps must run unconditionally and stop on a failure")
 if "    if: needs.changes.outputs.updater == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater')\n" not in m_upd.group("body"):
     sys.exit("ci.yml updater must keep if: needs.changes.outputs.updater == 'true' (with workflow_dispatch only_job gate)")
-if "bash .github/scripts/test-classify-ci-changes.sh" not in m_upd.group("body"):
-    sys.exit("ci.yml updater job must run .github/scripts/test-classify-ci-changes.sh")
+# Neither file can be dropped alone: this one says so when packaging.test.mjs goes, and packaging.test.mjs when this goes.
+# The step that runs it is a name, an env and a run block: no if:, continue-on-error or anything else, nor on the job.
+if re.search(r"(?m)^    continue-on-error:", m_upd.group("body")) or not re.search(
+                 r"(?m)^      - name: [^\n]*\n        env:\n(?:          .*\n)+        run: \|\n(?:          .*\n|\n)*"
+                 r"          node_tests\(\) \{\n(?:            .*\n|\n)*"
+                 r"            start_suite packaging nice -n 5 node --test scripts/release/packaging\.test\.mjs\n"
+                 r"(?:            .*\n|\n)*            wait_suites\n          \}\n(?:          .*\n|\n)*"
+                 r"          start_suite node-scripts node_tests\n(?:          .*\n|\n)*          wait_suites\n\n*(?=      - )", m_upd.group("body")):
+    sys.exit("ci.yml updater job must run packaging.test.mjs in a step that always runs and fails with it: it holds pr-redlines.yml to running this file")
 m_upd_win = re.search(r"(?m)^  updater-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater-win')\n" not in m_upd_win.group("body"):
     sys.exit("ci.yml updater-win must require updater_win including on pull requests (with workflow_dispatch only_job gate)")
@@ -955,8 +968,8 @@ PASS_COUNT=$((PASS_COUNT + 1))
 
 # 13. The classifier's narrow arms held to the repository as it is. Each file the native library and its harnesses
 #     include from engine/, each file the real browser cases read, and each file the Windows updater job reads from
-#     outside its own trees must, changed alone, still switch on what uses it. The changes job runs this file on every
-#     pull request and push, so an arm gone stale fails the change that would have made it so.
+#     outside its own trees must, changed alone, still switch on what uses it. pr-redlines.yml runs this file on every
+#     pull request, merge group and push to main, so an arm gone stale fails the change that would have made it so.
 cat > "${WORK}/held_scan.py" <<'PY'
 """Print `<output>\t<path>` for every file that what <output> switches on reads: held_scan.py <root> [--repository]."""
 import ast, posixpath, re, shlex, subprocess, sys
@@ -1789,7 +1802,7 @@ done
 
 # pr-redlines.yml's base selection, run as it is written against a stub check-pr-budget.sh: the merge group's own
 # base (with --merge-group), never HEAD~1, and a stop when the base is missing, HEAD is not the group's head, or the
-# event is one it does not know
+# event is one it does not know. The block runs this very file: the repositories it runs in here carry a stub of it.
 python3 - "${ROOT}/.github/workflows/pr-redlines.yml" > "${WORK}/redlines-run.sh" <<'PY'
 import os, re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
@@ -1800,7 +1813,8 @@ print("".join(line[10:] if line.strip() else "\n" for line in m.group("body").sp
 PY
 RL="${WORK}/redlines"
 rm -rf "${RL}"
-mkdir -p "${RL}/ui/scripts"
+mkdir -p "${RL}/ui/scripts" "${RL}/.github/scripts"
+printf '#!/usr/bin/env bash\n' > "${RL}/.github/scripts/test-classify-ci-changes.sh"
 git -C "${RL}" init -q
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*"\n' > "${RL}/ui/scripts/check-pr-budget.sh"
 git -C "${RL}" add -A
@@ -1839,6 +1853,8 @@ rb_case() { # <name> <want exit> <what its log must hold, or ""> <what it says w
   shift 4
   git clone -q --shared --no-checkout "${ROOT}" "${rb}"
   git -C "${rb}" checkout -q --detach "$(git -C "${ROOT}" rev-parse HEAD)"
+  cp "${RL}/.github/scripts/test-classify-ci-changes.sh" "${rb}/.github/scripts/test-classify-ci-changes.sh"
+  git -C "${rb}" -c user.name="Test" -c user.email=test@example.com commit -q -a -m "stub this file"
   base="$(git -C "${rb}" rev-parse HEAD)"
   for spec in "$@"; do
     IFS=: read -r file lines message <<< "${spec}"

@@ -284,8 +284,11 @@ test("ci.yml reports drift from the always-running changes job, so no engine inp
   const ci = fs.readFileSync(path.join(rootDir, ".github/workflows/ci.yml"), "utf8");
   const changes = ci.match(/^  changes:\n((?:(?: {4}.*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:)/m)?.[1] ?? "";
   assert.match(changes, /node engine\/scripts\/engine-drift\.mjs --fetch --head "\$\{HEAD_SHA\}" "\$\{baseline\[@\]\}"/);
-  // Every step runs unconditionally, except the two cache saves of the merge queue's reach snapshots, taken word for word.
-  let held = changes;
+  // Every step runs unconditionally, except the two cache saves of the merge queue's reach snapshots and the classifier's
+  // self-test (pr-redlines.yml runs it on the other events), taken word for word.
+  const selfTest = "        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'\n        run: bash .github/scripts/test-classify-ci-changes.sh\n";
+  assert.equal(changes.split(selfTest).length, 2, "changes runs the classifier's self-test once, on schedule and workflow_dispatch");
+  let held = changes.replace(selfTest, "");
   for (const slot of ["macos", "win"]) {
     const save = `        if: github.ref == 'refs/heads/main' && steps.mq-reach.outputs.${slot}_key != ''\n        uses: actions/cache/save@v4\n`;
     assert.equal(held.split(save).length, 2, `changes saves the ${slot} snapshot once, on main only`);
