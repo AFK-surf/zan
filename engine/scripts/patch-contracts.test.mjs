@@ -1020,3 +1020,9 @@ test("removing startup infobar suppression guards fails the contract", () => {
     assert.throws(() => assertPromotionalStartupInfobarsSuppressed(mutated), assert.AssertionError);
   }
 });
+
+test("a native tab the sidebar has hidden never opens its hover card", () => {
+  const controller = postImage("chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.cc");
+  assert.ok(squash(controller).includes("if (anchor_target && (!anchor_target->IsValidHoverCardTarget() || " +
+    "!anchor_target->GetView()->IsDrawn())) { anchor_target = nullptr; }"));
+});
