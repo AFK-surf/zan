@@ -427,7 +427,9 @@ void TestAsyncHistoryCoalescingAndBoundedMemory() {
             snap.items[0].id == 4000u && snap.items[11].id == 3989u,
         "coalesced snapshot preserves exact top-12 newest historical items");
   Check(elapsed_ms < 250,
-        "4000 historical OnCreated + single coalesced snapshot stays fast");
+        ("4000 historical OnCreated + single coalesced snapshot stays fast (elapsed_ms=" +
+         std::to_string(elapsed_ms) + ")")
+            .c_str());
 
   // Deleting the newest 64 items from a 129-item history immediately reveals
   // items 65..54 without requiring a Profile reattach.
