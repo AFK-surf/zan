@@ -1724,3 +1724,31 @@ index 97d6ae3877480b522b85205a6a4edc426e137b97..398a5593e4bdc2fef5f822c0352ed9b4
    // `g_api_key_cache_instance` is always assigned to the same value but it
    // might happen simultaneously from multiple threads, so use atomics.
    ApiKeyCache* expected = nullptr;
+diff --git a/content/browser/gpu/gpu_data_manager_impl.h b/content/browser/gpu/gpu_data_manager_impl.h
+index 47c11a5d3f3b823b5efc7aba66415e935534c892..83eb88249d7e6ee6b628235a9c34ef93b0ca0f8e 100644
+--- a/content/browser/gpu/gpu_data_manager_impl.h
++++ b/content/browser/gpu/gpu_data_manager_impl.h
+@@ -156,7 +156,7 @@ class CONTENT_EXPORT GpuDataManagerImpl : public GpuDataManager,
+ 
+   gfx::GpuExtraInfo GetGpuExtraInfo() const;
+ 
+-  bool IsGpuCompositingDisabled() const;
++  bool IsGpuCompositingDisabled() const override;
+ 
+   // This only handles the state of GPU compositing. Instead call
+   // ImageTransportFactory::DisableGpuCompositing() to perform a fallback to
+diff --git a/content/public/browser/gpu_data_manager.h b/content/public/browser/gpu_data_manager.h
+index 1ebd6bd4ac698eddc5f8f857091cfc3eb1865f48..909d222a7ece81f0a647f076388d601b4fdeeb6f 100644
+--- a/content/public/browser/gpu_data_manager.h
++++ b/content/public/browser/gpu_data_manager.h
+@@ -72,6 +72,10 @@ class GpuDataManager {
+   // Whether a GPU is in use (as opposed to a software renderer).
+   virtual bool HardwareAccelerationEnabled() = 0;
+ 
++  // Whether GPU compositing is disabled (via switch, blocklist, failure, or
++  // disabled hardware acceleration).
++  virtual bool IsGpuCompositingDisabled() const { return false; }
++
+   // Whether a GPU is being used for UI rasterization.
+   virtual bool IsGpuRasterizationForUIEnabled() = 0;
+ 

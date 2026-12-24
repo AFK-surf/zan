@@ -160,7 +160,15 @@ class WinRemoteHostContract(unittest.TestCase):
         self.assertIn("EvaluateStart(", REMOTE_WIN_CC)
         self.assertIn("BuildWinRemoteEnvConfig(", REMOTE_WIN_CC)
         self.assertIn("BuildWinRemoteEnvConfig(", LOADER_CC)
-        self.assertIn("IsWinGpuDisabledBySwitch()", REMOTE_WIN_CC)
+        self.assertIn("IsWinGpuCompositingDisabled()", LOADER_CC)
+        self.assertIn("IsWinGpuCompositingDisabled()", REMOTE_WIN_CC)
+        self.assertIn("content::GpuDataManagerObserver", REMOTE_WIN_CC)
+        self.assertIn("OnGpuInfoUpdate()", REMOTE_WIN_CC)
+        self.assertIn("gpu_data_observation_.Observe(", REMOTE_WIN_CC)
+        self.assertIn("gpu_data_observation_.Reset()", REMOTE_WIN_CC)
+        self.assertNotIn("IsWinGpuDisabledBySwitch", REMOTE_WIN_CC)
+        self.assertNotIn("IsWinGpuDisabledBySwitch", SWITCHES_CC)
+        self.assertNotIn("gpu_disabled_by_switch", SWITCHES_CC)
         self.assertIn("env.default_enabled = true;", SWITCHES_CC)
         self.assertNotIn("env.default_enabled = false;", SWITCHES_CC)
         self.assertIn("ZAN_WIN_REMOTE_DEFAULT_V1", SWITCHES_CC)
@@ -1789,6 +1797,7 @@ struct FakeRemoteHost {
   std::map<int, int> ime_states_;
   std::vector<int> detached_input_views;
   base::RepeatingClosureList fallback_callbacks_;
+  struct GpuDataObs { void Reset() {} } gpu_data_observation_;
   void DetachVsync() {}
 """
             + reset_gpu_src
@@ -2664,7 +2673,8 @@ static int64_t g_now = 1000;
 static int64_t NowMsInt() { return g_now; }
 static double NowMs() { return static_cast<double>(g_now); }
 
-struct GpuState {
+struct WinGpuState {
+  bool compositing_available = true;
   WinAdapterLuid luid{1, 0};
 };
 struct Channel {
@@ -2680,7 +2690,7 @@ struct ChannelPtr {
   Channel* get() { return &c; }
   void reset() { on = false; }
 };
-static GpuState QueryWinGpuState(Channel*) { return {}; }
+static WinGpuState QueryWinGpuState(Channel*) { return {}; }
 
 struct Provider {
   template <class T>
@@ -3017,6 +3027,11 @@ int main() {
             "ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {",
             "\nvoid PrepareRemoteLayer(",
         )
+        is_gpu_disabled_fn = extract_slice(
+            LOADER_CC,
+            "bool IsWinGpuCompositingDisabled() {",
+            "\nvoid MaybeStartWinInvarPrewarm()",
+        )
         start_prewarm_fn = extract_slice(
             LOADER_CC,
             "void ZanInvarLoader::StartWinPrewarmIfEligible() {",
@@ -3024,12 +3039,13 @@ int main() {
         )
         build_env_fn = extract_slice(
             SWITCHES_CC,
-            "bool IsWinGpuDisabledBySwitch() {",
+            "WinRemoteEnvConfig BuildWinRemoteEnvConfig(",
             "\nbase::FilePath GetRemoteLibraryPath()",
         )
         self.assertIn("ZAN_REMOTE_SPACE_TIP", k_surfaces)
         self.assertIn("ZAN_INVAR_CAP_SPACE_TIP", for_surface_fn)
         self.assertIn("BuildWinRemoteEnvConfig(", start_prewarm_fn)
+        self.assertIn("IsWinGpuCompositingDisabled()", start_prewarm_fn)
         self.assertLess(
             start_prewarm_fn.index("ShouldStartWinInvarPrewarm(flags)"),
             start_prewarm_fn.index("ShouldSkipLegacyWinPrewarm(remote_env)"),
@@ -3097,6 +3113,21 @@ bool PathExists(const FilePath& p) {
   return g_existing_paths.count(p.value()) != 0;
 }
 }  // namespace base
+
+namespace content {
+struct GpuDataManager {
+  static bool initialized;
+  static bool compositing_disabled;
+  static bool Initialized() { return initialized; }
+  static GpuDataManager* GetInstance() {
+    static GpuDataManager inst;
+    return &inst;
+  }
+  bool IsGpuCompositingDisabled() const { return compositing_disabled; }
+};
+bool GpuDataManager::initialized = false;
+bool GpuDataManager::compositing_disabled = false;
+}  // namespace content
 
 namespace zan {
 static void* MakeWinRemoteNativeHandleThunk(int32_t) { return nullptr; }
@@ -3186,6 +3217,8 @@ static base::FilePath GetRemoteLibraryPath() { return base::FilePath("C:/Zan/zan
 static base::FilePath GetGpuReplayLibraryPath() { return base::FilePath("C:/Zan/zan_invar_gpu.dll"); }
 static base::FilePath GetInvarLibraryPath() { return base::FilePath("C:/Zan/zan_invar_shell.dll"); }
 """
+            + is_gpu_disabled_fn
+            + "\n"
             + build_env_fn
             + "\n"
             + k_surfaces
@@ -3242,13 +3275,16 @@ int main() {
   assert(base::PlatformThread::create_calls == 3);
   assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_remote.dll");
 
-  // 3c. N1 regression: --disable-gpu / --disable-gpu-compositing force BOTH prewarm
-  //     and Start() (via shared BuildWinRemoteEnvConfig) to legacy fallback even with
-  //     default_enabled=true and HardwareAccelerationEnabled() reporting true.
+  // 3c. Single-predicate check: before GpuDataManager initializes (prewarm),
+  //     --disable-gpu / --disable-gpu-compositing force legacy prewarm; once
+  //     GpuDataManager initializes, IsGpuCompositingDisabled() is the single
+  //     source of truth even with zero CLI switches.
+  content::GpuDataManager::initialized = false;
+  content::GpuDataManager::compositing_disabled = false;
   for (const char* gpu_off : {"disable-gpu", "disable-gpu-compositing"}) {
     cmd.switches.clear();
     cmd.switches[gpu_off] = "";
-    assert(IsWinGpuDisabledBySwitch());
+    assert(IsWinGpuCompositingDisabled());
     ZanInvarLoader::Get()->ResetForTest();
     ZanInvarLoader::last_prewarm_path.clear();
     const int before = base::PlatformThread::create_calls;
@@ -3256,12 +3292,32 @@ int main() {
     assert(base::PlatformThread::create_calls == before + 1);
     assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_invar_shell.dll");
     WinRemoteWinPolicy p;
-    auto env = BuildWinRemoteEnvConfig(GetRemoteLibraryPath(), GetGpuReplayLibraryPath(), true);
-    assert(env.gpu_disabled_by_switch);
+    auto env = BuildWinRemoteEnvConfig(GetRemoteLibraryPath(), GetGpuReplayLibraryPath(),
+                                       !IsWinGpuCompositingDisabled());
     auto d = p.EvaluateStart(env, {1, 0});
     assert(d.action == WinRemoteAction::kFallbackToLegacy &&
            d.reason == WinRemoteFallbackReason::kGpuCompositingUnavailable);
   }
+  cmd.switches.clear();
+  content::GpuDataManager::initialized = true;
+  content::GpuDataManager::compositing_disabled = true;
+  assert(IsWinGpuCompositingDisabled());
+  {
+    ZanInvarLoader::Get()->ResetForTest();
+    ZanInvarLoader::last_prewarm_path.clear();
+    const int before = base::PlatformThread::create_calls;
+    ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
+    assert(base::PlatformThread::create_calls == before + 1);
+    assert(ZanInvarLoader::last_prewarm_path == "C:/Zan/zan_invar_shell.dll");
+    WinRemoteWinPolicy p;
+    auto env = BuildWinRemoteEnvConfig(GetRemoteLibraryPath(), GetGpuReplayLibraryPath(),
+                                       !IsWinGpuCompositingDisabled());
+    auto d = p.EvaluateStart(env, {1, 0});
+    assert(d.action == WinRemoteAction::kFallbackToLegacy &&
+           d.reason == WinRemoteFallbackReason::kGpuCompositingUnavailable);
+  }
+  content::GpuDataManager::initialized = false;
+  content::GpuDataManager::compositing_disabled = false;
 
   // 4. --disable-zan-win-remote-gpu falls back to prewarming zan_invar_shell.dll.
   cmd.switches.clear();
@@ -3901,12 +3957,35 @@ int main() {
         )
 
     def test_production_rebuild_deferred_in_tick_and_restart_failure_fallback(self):
-        # P1-2: Extract verbatim ApplyDecision, FinishRebuild, TripFallback,
-        # Tick, and ResetGpu from zan_remote_gpu_win.cc and prove:
+        # P1-2 + F1: Extract verbatim IsWinGpuCompositingDisabled, QueryWinGpuState,
+        # ApplyDecision, FinishRebuild, TripFallback, Tick, OnGpuInfoUpdate, and
+        # ResetGpu from production sources and prove:
         #   1. restart() failure outside tick() falls back to legacy instead of CHECK-crashing.
         #   2. kRebuildRemote triggered inside api_->tick() defers ResetGpu+restart until after tick() returns.
         #   3. Deferred restart() failure after tick() falls back cleanly to legacy and runs FinishTrip().
         #   4. If kFallbackToLegacy also occurs during the same tick(), FinishTrip() wins and restart() is skipped.
+        #   5. Transient GPU loss with GPU compositing still enabled rebuilds in Remote and preserves 60s/3-loss budget.
+        #   6. F1 (red-first): async SetGpuCompositingDisabled() AFTER a valid provider_ is already held
+        #      trips permanent fallback via OnGpuInfoUpdate() even with zero Tick() calls (idle window), exactly once.
+        #   7. F1 (Tick path): if SetGpuCompositingDisabled() happens before gpu_feature_info_.IsInitialized()
+        #      (no OnGpuInfoUpdate), next Tick() sees !QueryWinGpuState().compositing_available -> kGpuCompositingUnavailable.
+        is_gpu_disabled_src = extract_slice(
+            LOADER_CC,
+            "bool IsWinGpuCompositingDisabled() {",
+            "\nvoid MaybeStartWinInvarPrewarm()",
+        )
+        query_gpu_src = extract_slice(
+            REMOTE_WIN_CC,
+            "struct WinGpuState {",
+            "\nvoid* MakeWinRemoteNativeHandleThunk(",
+        )
+        # Drop Win32 DisplayConfig body; stub QueryPrimaryDisplayAdapterLuid in harness.
+        query_gpu_src = (
+            query_gpu_src.split("WinAdapterLuid QueryPrimaryDisplayAdapterLuid()", 1)[0]
+            + "WinAdapterLuid QueryPrimaryDisplayAdapterLuid() { return {1, 0}; }\n\n"
+            + "WinGpuState QueryWinGpuState("
+            + query_gpu_src.split("WinGpuState QueryWinGpuState(", 1)[1]
+        )
         apply_src = extract_slice(
             REMOTE_WIN_CC,
             "  void ApplyDecision(WinRemoteDecision decision) {",
@@ -3917,6 +3996,11 @@ int main() {
             "  void Tick() {",
             "  void Connected(",
         )
+        on_gpu_update_src = extract_slice(
+            REMOTE_WIN_CC,
+            "  void OnGpuInfoUpdate() override {",
+            "  void OnContextLost() override {",
+        ).replace(" override {", " {")
         reset_src = extract_slice(
             REMOTE_WIN_CC,
             "  void ResetGpu() {",
@@ -3926,6 +4010,7 @@ int main() {
             r"""
 #include <cassert>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -3940,11 +4025,35 @@ int main() {
 
 namespace base {
 static int Milliseconds(int ms) { return ms; }
+template <class Fn>
+std::function<void()> BindOnce(Fn fn) { return std::function<void()>(std::move(fn)); }
 template <class... A>
 int BindOnce(A&&...) { return 0; }
 template <class T>
 T* Unretained(T* p) { return p; }
+struct CommandLine {
+  static const CommandLine* ForCurrentProcess() { return nullptr; }
+  bool HasSwitch(const char*) const { return false; }
+};
 }  // namespace base
+
+namespace gpu {
+struct Luid { uint32_t LowPart = 1; int32_t HighPart = 0; };
+struct GPUDevice { Luid luid; };
+struct GPUInfo {
+  bool swiftshader = false;
+  GPUDevice dev;
+  bool UsesSwiftShader() const { return swiftshader; }
+  const GPUDevice& active_gpu() const { return dev; }
+};
+struct GpuChannelHost {
+  bool lost = false;
+  GPUInfo info;
+  bool IsLost() const { return lost; }
+  const GPUInfo& gpu_info() const { return info; }
+  template <class T> void RemoveObserver(T*) {}
+};
+}  // namespace gpu
 
 namespace content {
 struct GpuChannelFactory { void EstablishGpuChannel(int) {} };
@@ -3952,6 +4061,20 @@ static GpuChannelFactory* GetGpuChannelEstablishFactory() {
   static GpuChannelFactory f;
   return &f;
 }
+struct GpuDataManager {
+  static bool initialized;
+  static bool compositing_disabled;
+  gpu::GPUInfo info;
+  static bool Initialized() { return initialized; }
+  static GpuDataManager* GetInstance() {
+    static GpuDataManager inst;
+    return &inst;
+  }
+  bool IsGpuCompositingDisabled() const { return compositing_disabled; }
+  gpu::GPUInfo GetGPUInfo() const { return info; }
+};
+bool GpuDataManager::initialized = true;
+bool GpuDataManager::compositing_disabled = false;
 }  // namespace content
 
 namespace zan {
@@ -3962,20 +4085,20 @@ static int64_t g_now = 1000;
 static int64_t NowMsInt() { return g_now; }
 static double NowMs() { return static_cast<double>(g_now); }
 
-struct GpuState { WinAdapterLuid luid{1, 0}; };
-struct Channel {
-  bool IsLost() const { return false; }
-  template <class T> void RemoveObserver(T*) {}
-};
+"""
+            + is_gpu_disabled_src
+            + "\n"
+            + query_gpu_src
+            + r"""
+
 struct ChannelPtr {
-  Channel c;
+  gpu::GpuChannelHost c;
   bool on = true;
   explicit operator bool() const { return on; }
-  Channel* operator->() { return &c; }
-  Channel* get() { return &c; }
+  gpu::GpuChannelHost* operator->() { return &c; }
+  gpu::GpuChannelHost* get() { return on ? &c : nullptr; }
   void reset() { on = false; }
 };
-static GpuState QueryWinGpuState(Channel*) { return {}; }
 
 struct Provider {
   template <class T> void AddObserver(T*) {}
@@ -3991,14 +4114,8 @@ struct ProviderPtr {
 struct ImagesPtr { void reset() {} };
 struct Replies { void Clear() {} };
 struct Factory {
-  static bool return_null;
-  ProviderPtr SharedMainThreadRasterContextProvider() {
-    ProviderPtr p;
-    p.on = !return_null;
-    return p;
-  }
+  ProviderPtr SharedMainThreadRasterContextProvider() { return {}; }
 };
-bool Factory::return_null = false;
 struct Compositor { Factory f; Factory* context_factory() { return &f; } };
 struct Lease { uint64_t serial = 0; };
 
@@ -4051,6 +4168,18 @@ struct Timer {
   void Start(int, int delay, A&&...) { running = true; last_delay = delay; ++starts; }
 };
 
+struct UiTaskRunner {
+  std::vector<std::function<void()>> tasks;
+  void PostTask(int, std::function<void()> fn) { tasks.push_back(std::move(fn)); }
+  void Drain() {
+    while (!tasks.empty()) {
+      auto fn = std::move(tasks.front());
+      tasks.erase(tasks.begin());
+      fn();
+    }
+  }
+};
+
 class RemoteHostWin;
 struct Api {
   RemoteHostWin* host = nullptr;
@@ -4080,6 +4209,11 @@ static bool ShouldReleasePreShowCloakAfterTick(bool, bool, bool, bool) { return 
 
 class RemoteHostWin {
  public:
+  static RemoteHostWin* current_host;
+  static RemoteHostWin& Get() { return *current_host; }
+
+  UiTaskRunner ui_s;
+  UiTaskRunner* ui_ = &ui_s;
   WinRemoteWinPolicy policy_;
   ChannelPtr channel_;
   ProviderPtr provider_;
@@ -4096,8 +4230,12 @@ class RemoteHostWin {
        deferred_trip_reset_ = false, trip_notified_ = false;
   std::optional<uint64_t> deferred_rebuild_epoch_;
   int finish_trip_calls = 0;
+  int gpu_obs_resets = 0;
 
-  RemoteHostWin() { api_s.host = this; }
+  RemoteHostWin() {
+    api_s.host = this;
+    current_host = this;
+  }
   void DetachVsync() {}
   void Lost() { assert(false); }
   void Connected(uint64_t, int) {}
@@ -4108,17 +4246,22 @@ class RemoteHostWin {
   void FinishTrip() {
     if (trip_notified_) return;
     trip_notified_ = true;
+    ++gpu_obs_resets;
     ++finish_trip_calls;
     ResetGpu();
   }
 """
             + apply_src
             + tick_src
+            + on_gpu_update_src
             + reset_src
             + r"""
 };
+RemoteHostWin* RemoteHostWin::current_host = nullptr;
 
 static void Arm(RemoteHostWin& h) {
+  content::GpuDataManager::initialized = true;
+  content::GpuDataManager::compositing_disabled = false;
   WinRemoteEnvConfig env{};
   env.default_enabled = true;
   env.gpu_compositing_available = true;
@@ -4207,13 +4350,15 @@ int main() {
     assert(h.finish_trip_calls == 1);
   }
 
-  // 5. Transient GPU loss / rebuild (losses 1 & 2 within 60s): when
-  //    SharedMainThreadRasterContextProvider() returns a valid provider after
-  //    rebuild, Remote stays active and preserves the 3-loss/60s budget.
+  // 5. Transient GPU loss / rebuild (losses 1 & 2 within 60s): when GPU
+  //    compositing stays enabled, OnGpuInfoUpdate() is a no-op and Remote
+  //    rebuilds cleanly while preserving the 3-loss/60s budget.
   {
-    Factory::return_null = false;
     RemoteHostWin h;
     Arm(h);
+    h.OnGpuInfoUpdate();
+    h.ui_s.Drain();
+    assert(!h.policy_.is_fallen_back() && h.finish_trip_calls == 0);
     h.ApplyDecision(h.policy_.OnDeviceLost(5000));
     assert(!h.policy_.is_fallen_back() && h.policy_.epoch() == 2);
     h.channel_.on = true;
@@ -4223,20 +4368,43 @@ int main() {
     assert(h.finish_trip_calls == 0);
   }
 
-  // 6. Permanent Class C runtime software compositing fallback (M159
-  //    VizProcessTransportFactory::SharedMainThreadRasterContextProvider()
-  //    returns nullptr only when is_gpu_compositing_disabled_ is latched):
-  //    Tick() immediately trips kGpuCompositingUnavailable -> FinishTrip().
+  // 6. F1 red-first: valid provider_ is ALREADY held (idle window, zero Tick()
+  //    scheduled), then Chromium asynchronously flips IsGpuCompositingDisabled()
+  //    to true (e.g. output surface failure / second-window fatal channel error)
+  //    and notifies GpuDataManagerObserver::OnGpuInfoUpdate() -> immediately
+  //    trips kGpuCompositingUnavailable -> FinishTrip() exactly once.
   {
-    Factory::return_null = true;
     RemoteHostWin h;
     Arm(h);
-    h.provider_.reset();
+    assert(static_cast<bool>(h.provider_));
+    content::GpuDataManager::compositing_disabled = true;
+    h.OnGpuInfoUpdate();
+    assert(h.ui_s.tasks.size() == 1);
+    h.ui_s.Drain();
+    assert(h.policy_.is_fallen_back());
+    assert(h.policy_.fallback_reason() == WinRemoteFallbackReason::kGpuCompositingUnavailable);
+    assert(h.finish_trip_calls == 1 && h.gpu_obs_resets == 1);
+    // Second OnGpuInfoUpdate() after fallback is a no-op.
+    h.OnGpuInfoUpdate();
+    h.ui_s.Drain();
+    assert(h.finish_trip_calls == 1);
+    content::GpuDataManager::compositing_disabled = false;
+  }
+
+  // 7. F1 Tick() safety net: valid provider_ is ALREADY held, and
+  //    SetGpuCompositingDisabled() ran before gpu_feature_info_.IsInitialized()
+  //    (so NotifyGpuInfoUpdate() was not sent) -> next Tick() catches
+  //    !QueryWinGpuState().compositing_available -> kGpuCompositingUnavailable.
+  {
+    RemoteHostWin h;
+    Arm(h);
+    assert(static_cast<bool>(h.provider_));
+    content::GpuDataManager::compositing_disabled = true;
     h.Tick();
     assert(h.policy_.is_fallen_back());
     assert(h.policy_.fallback_reason() == WinRemoteFallbackReason::kGpuCompositingUnavailable);
     assert(h.finish_trip_calls == 1);
-    Factory::return_null = false;
+    content::GpuDataManager::compositing_disabled = false;
   }
 
   return 0;

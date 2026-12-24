@@ -49,7 +49,6 @@ base::FilePath GetInvarLibraryPath();
 #if BUILDFLAG(IS_WIN)
 bool HasExplicitInvarLibSwitch();
 bool HasExplicitRemoteLibSwitch();
-bool IsWinGpuDisabledBySwitch();
 WinRemoteEnvConfig BuildWinRemoteEnvConfig(const base::FilePath& remote_dll,
                                            const base::FilePath& gpu_dll,
                                            bool gpu_compositing_available);

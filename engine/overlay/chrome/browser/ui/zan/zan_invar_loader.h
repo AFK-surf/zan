@@ -245,6 +245,7 @@ class ScopedInvarRootCloak {
 };
 
 #if BUILDFLAG(IS_WIN)
+bool IsWinGpuCompositingDisabled();
 void MaybeStartWinInvarPrewarm();
 void ShutdownWinInvarPrewarm();
 #endif

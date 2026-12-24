@@ -1734,3 +1734,67 @@ test("the Google API key judge takes the expected key from the package only", ()
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function assertGpuCompositingDisabledContract(publicHeader, implHeader, loaderCc, remoteWinCc) {
+  assert.match(
+    publicHeader,
+    /virtual bool IsGpuCompositingDisabled\(\) const \{\s*return false;\s*\}/,
+  );
+  assert.match(
+    implHeader,
+    /bool IsGpuCompositingDisabled\(\) const override;/,
+  );
+  assert.match(
+    squash(loaderCc),
+    /bool IsWinGpuCompositingDisabled\(\) \{ if \(content::GpuDataManager::Initialized\(\)\) \{ auto\* gpu = content::GpuDataManager::GetInstance\(\); return !gpu \|\| gpu->IsGpuCompositingDisabled\(\); \}/,
+  );
+  assert.match(
+    squash(remoteWinCc),
+    /WinGpuState QueryWinGpuState\(gpu::GpuChannelHost\* channel = nullptr\) \{ WinGpuState out; if \(IsWinGpuCompositingDisabled\(\)\) return out;/,
+  );
+  assert.match(
+    squash(remoteWinCc),
+    /public content::GpuDataManagerObserver/,
+  );
+  assert.match(
+    squash(remoteWinCc),
+    /gpu_data_observation_\.Observe\(gpu\)/,
+  );
+  assert.match(
+    squash(remoteWinCc),
+    /void OnGpuInfoUpdate\(\) override \{[^}]*IsWinGpuCompositingDisabled\(\)[^}]*TripPermanentFailure\(\s*WinRemoteFallbackReason::kGpuCompositingUnavailable\)/,
+  );
+  assert.match(
+    squash(remoteWinCc),
+    /const WinGpuState gpu_state = QueryWinGpuState\(channel_\.get\(\)\); if \(!gpu_state\.compositing_available\) \{ ApplyDecision\(policy_\.TripPermanentFailure\(\s*WinRemoteFallbackReason::kGpuCompositingUnavailable\)\); return; \}/,
+  );
+}
+
+test("content::GpuDataManager exposes IsGpuCompositingDisabled for Windows remote UI fallback", () => {
+  assertGpuCompositingDisabledContract(
+    postImage("content/public/browser/gpu_data_manager.h"),
+    postImage("content/browser/gpu/gpu_data_manager_impl.h"),
+    overlay("zan_invar_loader.cc"),
+    overlay("zan_remote_gpu_win.cc"),
+  );
+});
+
+test("removing GpuDataManager::IsGpuCompositingDisabled or OnGpuInfoUpdate fallback fails the contract", () => {
+  const pubH = postImage("content/public/browser/gpu_data_manager.h");
+  const implH = postImage("content/browser/gpu/gpu_data_manager_impl.h");
+  const loaderCc = overlay("zan_invar_loader.cc");
+  const remoteWinCc = overlay("zan_remote_gpu_win.cc");
+  const cases = [
+    [pubH.replace("virtual bool IsGpuCompositingDisabled() const { return false; }", ""), implH, loaderCc, remoteWinCc],
+    [pubH, implH.replace("bool IsGpuCompositingDisabled() const override;", "bool IsGpuCompositingDisabled() const;"), loaderCc, remoteWinCc],
+    [pubH, implH, loaderCc.replace("gpu->IsGpuCompositingDisabled()", "!gpu->HardwareAccelerationEnabled()"), remoteWinCc],
+    [pubH, implH, loaderCc, remoteWinCc.replace("if (IsWinGpuCompositingDisabled()) return out;", "")],
+    [pubH, implH, loaderCc, remoteWinCc.replace("gpu_data_observation_.Observe(gpu);", "")],
+    [pubH, implH, loaderCc, remoteWinCc.replace("void OnGpuInfoUpdate() override {", "void OnGpuInfoUpdateDisabled() {")],
+    [pubH, implH, loaderCc, remoteWinCc.replace("if (!gpu_state.compositing_available)", "if (false)")],
+  ];
+  for (const [p, i, l, r] of cases) {
+    assert.ok(p !== pubH || i !== implH || l !== loaderCc || r !== remoteWinCc);
+    assert.throws(() => assertGpuCompositingDisabledContract(p, i, l, r), assert.AssertionError);
+  }
+});

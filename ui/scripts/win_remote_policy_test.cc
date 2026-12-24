@@ -921,9 +921,9 @@ int TestWinRemotePolicy() {
 
 int TestWinRemotePrewarmAndLocalLibOverrideMatrix() {
   using namespace zan;
-  // Exhaustive 2^8 = 256-state truth table for EvaluateWinRemoteGate,
+  // Exhaustive 2^7 = 128-state truth table for EvaluateWinRemoteGate,
   // ShouldSkipLegacyWinPrewarm, and ShouldLogWinRemoteStartupDisabled.
-  for (int mask = 0; mask < 256; ++mask) {
+  for (int mask = 0; mask < 128; ++mask) {
     WinRemoteEnvConfig env;
     env.shell_enabled = (mask & 1) != 0;
     env.explicit_enable = (mask & 2) != 0;
@@ -932,11 +932,10 @@ int TestWinRemotePrewarmAndLocalLibOverrideMatrix() {
     env.local_lib_override = (mask & 16) != 0;
     env.gpu_compositing_available = (mask & 32) != 0;
     env.dlls_available = (mask & 64) != 0;
-    env.gpu_disabled_by_switch = (mask & 128) != 0;
 
     // 1. EvaluateWinRemoteGate precedence:
     //    shell/disable > local_lib_override (unless explicit_enable) >
-    //    enable/default > gpu_disabled_by_switch/gpu_compositing > dlls.
+    //    enable/default > gpu_compositing_available > dlls.
     WinRemoteFallbackReason expected_gate = WinRemoteFallbackReason::kNone;
     if (!env.shell_enabled || env.explicit_disable) {
       expected_gate = WinRemoteFallbackReason::kDisabledBySwitch;
@@ -944,21 +943,15 @@ int TestWinRemotePrewarmAndLocalLibOverrideMatrix() {
       expected_gate = WinRemoteFallbackReason::kDisabledBySwitch;
     } else if (!env.explicit_enable && !env.default_enabled) {
       expected_gate = WinRemoteFallbackReason::kDisabledBySwitch;
-    } else if (env.gpu_disabled_by_switch || !env.gpu_compositing_available) {
+    } else if (!env.gpu_compositing_available) {
       expected_gate = WinRemoteFallbackReason::kGpuCompositingUnavailable;
     } else if (!env.dlls_available) {
       expected_gate = WinRemoteFallbackReason::kMissingDlls;
     }
     CHECK(EvaluateWinRemoteGate(env) == expected_gate);
 
-    // 2. ShouldSkipLegacyWinPrewarm must match EvaluateWinRemoteGate with
-    //    gpu_compositing_available forced true, while still honoring
-    //    gpu_disabled_by_switch (--disable-gpu / --disable-gpu-compositing).
-    const bool expected_skip =
-        env.shell_enabled && !env.explicit_disable &&
-        (!env.local_lib_override || env.explicit_enable) &&
-        (env.explicit_enable || env.default_enabled) &&
-        !env.gpu_disabled_by_switch && env.dlls_available;
+    // 2. ShouldSkipLegacyWinPrewarm delegates directly to EvaluateWinRemoteGate.
+    const bool expected_skip = (expected_gate == WinRemoteFallbackReason::kNone);
     CHECK(ShouldSkipLegacyWinPrewarm(env) == expected_skip);
 
     // 3. ShouldLogWinRemoteStartupDisabled must NEVER log when !shell_enabled
@@ -1001,6 +994,7 @@ int TestWinRemotePrewarmAndLocalLibOverrideMatrix() {
   {
     WinRemoteEnvConfig env;
     env.default_enabled = true;
+    env.gpu_compositing_available = true;
     env.dlls_available = false;
     CHECK(!ShouldSkipLegacyWinPrewarm(env));
   }
@@ -1016,27 +1010,16 @@ int TestWinRemotePrewarmAndLocalLibOverrideMatrix() {
     CHECK(!ShouldSkipLegacyWinPrewarm(env));
     CHECK(!ShouldLogWinRemoteStartupDisabled(env));
   }
-  // (e) --disable-gpu / --disable-gpu-compositing -> prewarms legacy DLL directly.
+  // (e) GPU compositing unavailable (switch, blocklist, or prefs) -> both
+  //     prewarm and EvaluateStart select legacy host with kGpuCompositingUnavailable.
   {
     WinRemoteEnvConfig env;
     env.default_enabled = true;
-    env.gpu_disabled_by_switch = true;
     env.gpu_compositing_available = false;
     env.dlls_available = true;
     CHECK(EvaluateWinRemoteGate(env) ==
           WinRemoteFallbackReason::kGpuCompositingUnavailable);
     CHECK(!ShouldSkipLegacyWinPrewarm(env));
-  }
-  // (f) Prewarm selected remote (no CLI switch), then runtime GPU check sees
-  //     gpu_compositing_available=false (e.g. prefs hardware accel off / blocklist)
-  //     -> EvaluateStart falls back cleanly to legacy host.
-  {
-    WinRemoteEnvConfig env;
-    env.default_enabled = true;
-    env.gpu_disabled_by_switch = false;
-    env.gpu_compositing_available = false;
-    env.dlls_available = true;
-    CHECK(ShouldSkipLegacyWinPrewarm(env));
     WinRemoteWinPolicy policy;
     const WinRemoteDecision d = policy.EvaluateStart(env, WinAdapterLuid{1u, 0});
     CHECK(d.action == WinRemoteAction::kFallbackToLegacy);

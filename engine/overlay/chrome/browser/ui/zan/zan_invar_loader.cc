@@ -86,6 +86,19 @@ ZanInvarLoader* ZanInvarLoader::Get() {
 }
 
 #if BUILDFLAG(IS_WIN)
+bool IsWinGpuCompositingDisabled() {
+  if (content::GpuDataManager::Initialized()) {
+    auto* gpu = content::GpuDataManager::GetInstance();
+    return !gpu || gpu->IsGpuCompositingDisabled();
+  }
+  // Prewarm runs in ChromeMainDelegate::PostEarlyInitialization() before
+  // GpuDataManagerImpl::GetInstance() is initialized; mirror the early
+  // switch gate in GpuDataManagerImplPrivate's constructor.
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return cmd && (cmd->HasSwitch("disable-gpu") ||
+                 cmd->HasSwitch("disable-gpu-compositing"));
+}
+
 void MaybeStartWinInvarPrewarm() {
   ZanInvarLoader::Get()->StartWinPrewarmIfEligible();
 }
@@ -120,7 +133,7 @@ void ZanInvarLoader::StartWinPrewarmIfEligible() {
   const base::FilePath gpu_dll = GetGpuReplayLibraryPath();
   const WinRemoteEnvConfig remote_env =
       BuildWinRemoteEnvConfig(remote_dll, gpu_dll,
-                              /*gpu_compositing_available=*/true);
+                              !IsWinGpuCompositingDisabled());
   // Resolve the DLL path on the main thread before spawning the worker so the
   // worker never reads CommandLine::switches_ concurrently with Chromium's
   // CreateFeatureList() mutations. When Windows remote GPU is eligible, prewarm
