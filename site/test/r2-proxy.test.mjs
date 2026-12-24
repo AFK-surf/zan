@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { onRequest as home } from "../functions/index.js";
 import { downloads } from "../public/release.js";
 import { onRequest } from "../functions/r/[[path]].js";
+import { PLACEHOLDER as fallback } from "../../scripts/site/render-downloads.mjs";
 
 function makeBucket(files) {
   return {
@@ -189,7 +190,6 @@ test("the initial HTML contains exactly the live download fragment, before any s
   assert.equal(res.headers.get("Content-Security-Policy"), csp);
   assert.equal(res.headers.get("ETag"), null);
   assert.equal(res.headers.get("Content-Length"), null);
-  const fallback = JSON.parse(read("downloads.json"));
   assert.deepEqual(downloads(fallback), fallback);
   const expected = index
     .replace(fallback.macos.url, "/r/" + mac)

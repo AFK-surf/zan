@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       force_deploy:
-        description: 'Emergency override: deploy even when CHANGELOG.md is ahead of site/public/downloads.json'
+        description: 'Emergency override: deploy even when CHANGELOG.md is ahead of the live release (/r/latest.json)'
         required: false
         type: boolean
         default: false
@@ -36,6 +36,7 @@ jobs:
     timeout-minutes: 3
     env:
       CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT || 'zan-surf' }}
+      LATEST_URL: https://zan.bz/r/latest.json
     steps:
       - name: Record job start
         shell: bash
@@ -67,7 +68,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gate_args=(--changelog CHANGELOG.md --downloads site/public/downloads.json)
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Pull request: static checks only." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          gate_args=(--changelog CHANGELOG.md --latest "${LATEST_URL}")
           if [[ "${FORCE_DEPLOY}" == "true" ]]; then
             gate_args+=(--force-deploy)
           fi
@@ -78,12 +85,6 @@ jobs:
 
           gate_deploy="$(awk -F= '$1 == "deploy" { print substr($0, index($0, "=") + 1) }' "${gate_out}")"
           gate_reason="$(awk -F= '$1 == "reason" { print substr($0, index($0, "=") + 1) }' "${gate_out}")"
-
-          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-            echo "Pull request: static checks only (${gate_reason})." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
 
           if [[ "${gate_deploy}" != "true" ]]; then
             echo "deploy=false" >> "$GITHUB_OUTPUT"
@@ -101,6 +102,12 @@ jobs:
 
           echo "deploy=true" >> "$GITHUB_OUTPUT"
           echo "${gate_reason}" >> "$GITHUB_STEP_SUMMARY"
+
+      # What the page links to before any script runs, and the fallback it reads when /r/latest.json cannot be had
+      # (downloads.json), are the live release, written into this checkout: the repository keeps neither.
+      - name: Write the live release's download links
+        if: steps.gate.outputs.deploy == 'true'
+        run: node scripts/site/render-downloads.mjs site/public --latest "${LATEST_URL}"
 
       - name: Ensure R2 releases bucket exists
         if: steps.gate.outputs.deploy == 'true'

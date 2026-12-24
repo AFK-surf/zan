@@ -1297,6 +1297,16 @@ jobs:
           "${SENTRY_CLI_BIN}" releases new "zan@${VER}"
           "${SENTRY_CLI_BIN}" releases finalize "zan@${VER}"
 
+      # The site deploys once the feed names CHANGELOG.md's latest release (pages.yml's gate reads /r/latest.json), so
+      # the release's own preparation commit did not deploy it. Not continue-on-error: a site left on the release
+      # before must show as this run's failure.
+      - name: Trigger website deploy
+        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout 45 gh workflow run pages.yml --ref main
+
       - name: Check 60s duration target
         if: always()
         shell: bash

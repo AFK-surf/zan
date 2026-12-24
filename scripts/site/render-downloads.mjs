@@ -1,23 +1,49 @@
 #!/usr/bin/env node
 // The home page's links to a release's files are not written by hand. They are one fragment of site/public/index.html,
-// between two marker lines, made here from site/public/downloads.json: the fallback app.js reads when /r/latest.json
-// cannot be had, so that what the page shows before any script runs and what the script falls back to are one thing.
+// between two marker lines, made here. In the repository the fragment names no real release (PLACEHOLDER): nothing in
+// it has to follow a release. A deploy writes the live release (/r/latest.json) into its own checkout instead, as the
+// fragment and as downloads.json, the fallback app.js reads when /r/latest.json cannot be had: so what the page shows
+// before any script runs and what the script falls back to are one thing, and neither is kept by hand.
 //
-//   node scripts/site/render-downloads.mjs [sitePublicDir]    writes the fragment into index.html
+//   node scripts/site/render-downloads.mjs [sitePublicDir]                  writes the placeholder fragment into index.html
+//   node scripts/site/render-downloads.mjs [sitePublicDir] --latest <url>   the deploy: the live release, and downloads.json
 //
-// check.mjs makes the fragment again and compares it byte for byte with what the page holds, and lets no address of a
-// release's file stand anywhere else on the page. To change the links, change downloads.json and run this.
+// check.mjs makes the placeholder fragment again and compares it byte for byte with what the repository's page holds,
+// and lets no address of a release's file stand anywhere else on the page.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const BEGIN = "    <!-- downloads: made from downloads.json by scripts/site/render-downloads.mjs, not edited by hand -->\n";
+import { fromLatestEnvelope } from "../../site/public/release.js";
+
+export const BEGIN = "    <!-- downloads: made by scripts/site/render-downloads.mjs, not edited by hand -->\n";
 export const END = "    <!-- /downloads -->\n";
+
+export const PLACEHOLDER = {
+  version: "0.0.0",
+  macos: { url: "/r/releases/0.0.0/Zan-0.0.0-darwin-arm64.dmg", label: "Apple Silicon, DMG" },
+  windows: { url: "/r/releases/0.0.0/Zan-Setup-0.0.0-win32-x64.exe", label: "x64, Installer" },
+  checksums: "/r/releases/0.0.0/SHA256SUMS.txt",
+};
+
+// The release the feed at `url` names, as the page takes it (site/public/release.js: one version, its two installers
+// and its checksums, or nothing). Throws when the feed cannot be read or names no such release.
+export async function liveRelease(url) {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const release = fromLatestEnvelope(await response.json());
+    if (!release) throw new Error("it names no release with both installers");
+    return release;
+  } catch (err) {
+    throw new Error(`cannot read the live release at ${url}: ${err.cause?.message || err.message}`);
+  }
+}
 
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
-// The fragment for a downloads.json (its version, two urls, two labels and checksums, each a string: check.mjs sees to
-// that). The version is written in too, so that the page says which release its links are before any script runs.
+// The fragment for a release (its version, two urls, two labels and checksums, each a string). The version is written
+// in too, so that the page says which release its links are before any script runs.
 export function fragment(cfg) {
   return `    <div class="downloads" role="group" aria-label="Download Zan">
       <a class="dl" data-platform="macos" href="${esc(cfg.macos.url)}">
@@ -46,14 +72,29 @@ export function cut(html) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const siteDir = path.resolve(process.argv[2] || "site/public");
+  const args = process.argv.slice(2);
+  const at = args.indexOf("--latest");
+  const [url] = at < 0 ? [] : args.splice(at, 2).slice(1);
+  const siteDir = path.resolve(args[0] || "site/public");
   const page = path.join(siteDir, "index.html");
   const parts = cut(fs.readFileSync(page, "utf8"));
   if (!parts) {
     console.error(`render-downloads: ${page} does not hold the two marker lines of the downloads fragment, once each`);
     process.exit(1);
   }
-  const cfg = JSON.parse(fs.readFileSync(path.join(siteDir, "downloads.json"), "utf8"));
+  let cfg = PLACEHOLDER;
+  if (at >= 0) {
+    try {
+      if (!url) throw new Error("--latest requires a URL");
+      cfg = await liveRelease(url);
+    } catch (err) {
+      console.error(`render-downloads: ${err.message}`);
+      process.exit(1);
+    }
+    // (a feed that says no words for a button leaves the page's own)
+    for (const key of ["macos", "windows"]) cfg[key].label ||= PLACEHOLDER[key].label;
+    fs.writeFileSync(path.join(siteDir, "downloads.json"), JSON.stringify(cfg, null, 2) + "\n");
+  }
   fs.writeFileSync(page, parts.before + BEGIN + fragment(cfg) + END + parts.after);
-  console.log(`render-downloads: ${page} carries the links of downloads.json (version ${JSON.stringify(cfg.version)})`);
+  console.log(`render-downloads: ${page} carries the links of ${at < 0 ? "no release (the placeholder)" : `the live release ${cfg.version}`}`);
 }

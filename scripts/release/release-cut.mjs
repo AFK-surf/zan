@@ -1699,11 +1699,6 @@ export async function runPublish(opts, deps = {}) {
     );
   }
 
-  const postPublishCommands = [
-    `# 1. After workflow succeeds, update site/public/downloads.json for Zan ${targetVersion}`,
-    "node scripts/site/render-downloads.mjs",
-  ];
-
   if (!opts.confirmPublish) {
     return {
       command: "publish", runId, attempt, repoSlug, targetVersion, headSha: runData.head_sha || null,
@@ -1739,7 +1734,7 @@ export async function runPublish(opts, deps = {}) {
     verified: true, verificationScope: "metadata_only",
     confirmed: true, dispatched: true, published: false,
     allowChannelMismatch: allowChannelMismatch || null,
-    gcloudRevoked, revokedAccount, revokeError, artifacts, postPublishCommands,
+    gcloudRevoked, revokedAccount, revokeError, artifacts,
   };
 }
 
@@ -1828,7 +1823,6 @@ function formatHuman(result) {
     ];
     if (result.revokeError) lines.push(`  WARNING: gcloud auth revoke failed after dispatch: ${result.revokeError}`);
     if (result.message) lines.push(`  ${result.message}`);
-    if (result.postPublishCommands) lines.push("  Post-publish:", ...result.postPublishCommands.map((c) => `    ${c}`));
     return lines.join("\n");
   }
   const body = JSON.stringify(result, null, 2);
