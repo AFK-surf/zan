@@ -1,15 +1,19 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_PEEK_ENTRY_POINTS_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_PEEK_ENTRY_POINTS_H_
 
+#include <cstdint>
 #include <optional>
 
+#include "base/time/time.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "ui/gfx/geometry/point_f.h"
 
 class GURL;
 struct NavigateParams;
 class TabStripModel;
 
 namespace content {
+class BrowserContext;
 class NavigationThrottleRegistry;
 struct Referrer;
 class WebContents;
@@ -55,6 +59,16 @@ bool MaybeOpenLinkInPeek(const NavigateParams& params);
 // cross-site link clicks from active Pinned/Favorite tabs into Peek.
 void MaybeAddPinnedAutoPeekNavigationThrottle(
     content::NavigationThrottleRegistry& registry);
+
+// The last mouse press on a page, if it was one of `profile`, in screen DIP: where the
+// flight of a download it starts leaves from.
+struct LastPagePress {
+  uintptr_t profile;  // (its address, never followed)
+  gfx::PointF screen;
+  base::TimeTicks time;
+};
+std::optional<LastPagePress> GetLastPagePress(
+    const content::BrowserContext* profile);
 
 void AttachPeekLinkArming(content::WebContents* contents);
 void InvalidatePeekLinkArming(content::WebContents* contents);

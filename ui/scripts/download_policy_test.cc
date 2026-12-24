@@ -171,6 +171,7 @@ void TestThrottlingVsImmediateTransitions() {
             e1.throttle_delay_ms == 200,
         "progress at +50ms is throttled with 200ms remaining");
   Check(e1.toast_message.empty(), "progress update does not re-toast");
+  Check(e0.started && !e1.started, "started with its first toast only");
   Check(tracker.has_deferred_progress(), "deferred flag set");
 
   // Another byte progress at +120ms stays throttled.
@@ -240,6 +241,7 @@ void TestToastsHistoryCancelAndSanitization() {
       MakeItem(1, "old.pdf", zan::ZanDownloadState::kComplete, 100, 100, 200,
                true),
       /*is_transient=*/false, /*now_ms=*/200);
+  Check(!upd_old.started, "a download from before is not a start");
   Check(upd_old.toast_message.empty(),
         "historical completed item never emits toast on update");
 
@@ -294,6 +296,7 @@ void TestToastsHistoryCancelAndSanitization() {
       MakeItem(6, "", zan::ZanDownloadState::kInProgress, 0, 100, 700),
       /*is_transient=*/false, /*now_ms=*/700);
   Check(late0.toast_message.empty(), "empty filename suppresses start toast");
+  Check(!late0.started, "not said to have started before its name is known");
   auto late1 = tracker.OnUpdated(
       MakeItem(6, "resolved.pkg", zan::ZanDownloadState::kInProgress, 10, 100,
                720),
@@ -305,6 +308,7 @@ void TestToastsHistoryCancelAndSanitization() {
                1000),
       /*is_transient=*/false, /*now_ms=*/1000);
   Check(late2.toast_message.empty(), "start toast never repeats");
+  Check(late1.started && !late2.started, "a start is said once");
 
   // Sanitization: control chars, newlines, and long ASCII / UTF-8 truncation.
   const std::string dirty = "  evil\r\nname\t\x1b[31m.pdf  ";

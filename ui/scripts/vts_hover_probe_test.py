@@ -1072,6 +1072,7 @@ struct MockSidebar {
   void ReplayDirtyLegacySnapshot() {
 ''' + dirty_replay + r'''
   }
+  void HideDownloadDock() {}
   void PushSnapshot() {
     ++attempts;
     if (!snapshot_gate_.ShouldPush(*card_active ? "floating" : "pinned"))

@@ -21,6 +21,7 @@
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
+#include "base/i18n/rtl.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
@@ -64,10 +65,13 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/unload_controller.h"
+#include "chrome/browser/ui/status_bubble.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_boost_manager.h"
 #include "chrome/browser/ui/zan/zan_crash_config.h"
+#include "chrome/browser/ui/zan/zan_download_flight_policy.h"
+#include "chrome/browser/ui/zan/zan_download_flight_widget.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
 #include "chrome/browser/ui/zan/zan_drag_card_widget.h"
 #include "chrome/browser/ui/zan/zan_space_tip_widget.h"
@@ -97,6 +101,7 @@
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_onboarding_policy.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_peek_entry_points.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_session_placement.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
@@ -156,7 +161,10 @@
 #include "ui/color/color_provider.h"
 #include "ui/display/display.h"
 #include "ui/display/screen.h"
+#include "ui/gfx/animation/animation.h"
 #include "ui/gfx/codec/jpeg_codec.h"
+#include "ui/gfx/geometry/rect_conversions.h"
+#include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/focus/focus_manager.h"
@@ -4197,6 +4205,7 @@ void ZanInvarSidebar::MarkExplicitSidebarToggle(bool target_collapsed) {
 
 void ZanInvarSidebar::OnSidebarCollapseChanged(
     bool now_collapsed_or_collapsing) {
+  HideDownloadDock();
   if (now_collapsed_or_collapsing && shell_view_ && shell_view_->overlay()) {
     auto weak = weak_factory_.GetWeakPtr();
     shell_view_->overlay()->DismissPopup();
@@ -4767,6 +4776,26 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     if (shell_view_)
       shell_view_->SetSidebarTransientOpen(open);
     Reply(reply_surface_id, req_id, true, base::Value());
+    return;
+  }
+
+  if (method == "downloadFlight") {
+    const auto x = params.FindDouble("x"), y = params.FindDouble("y");
+    const auto w = params.FindDouble("w"), h = params.FindDouble("h");
+    // (a surface that is not the one on show has its button elsewhere)
+    const bool ok = x && y && w && h && *w > 0.0 && *h > 0.0 &&
+                    reply_surface_id == ActivePopupSurface().slot;
+    if (ok) {
+      // Never a surface attached from inside Invar's own call.
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE,
+          base::BindOnce(&ZanInvarSidebar::FlyDownload,
+                         weak_factory_.GetWeakPtr(),
+                         gfx::ToEnclosingRect(gfx::RectF(
+                             static_cast<float>(*x), static_cast<float>(*y),
+                             static_cast<float>(*w), static_cast<float>(*h)))));
+    }
+    Reply(reply_surface_id, req_id, ok, base::Value(ok));
     return;
   }
 
@@ -7994,6 +8023,8 @@ void ZanInvarSidebar::SyncDownloadObserver() {
         base::BindRepeating(&ZanInvarSidebar::OnDownloadsChanged,
                             weak_factory_.GetWeakPtr()),
         base::BindRepeating(&ZanInvarSidebar::OnDownloadToast,
+                            weak_factory_.GetWeakPtr()),
+        base::BindRepeating(&ZanInvarSidebar::OnDownloadStarted,
                             weak_factory_.GetWeakPtr()));
   }
   BrowserWindowInterface* active_browser = GetActiveBrowser();
@@ -8055,6 +8086,108 @@ bool ZanInvarSidebar::IsActiveHostWindow() const {
 
 void ZanInvarSidebar::OnDownloadToast(const std::string& message) {
   if (!message.empty() && IsActiveHostWindow()) shell_view_->ShowToast(message);
+}
+
+bool ZanInvarSidebar::CanAnnounceDownloads() const {
+  // (every window of the Profile hears of a start: the one in use shows it, and
+  // with another app in front Chromium's bubble does)
+  return surface_id_ > 0 && IsActiveHostWindow() && GetActiveBrowser() &&
+         IsViewsToolbarHiddenForBrowser(GetActiveBrowser()) &&
+         ZanDownloadFlightWidget::IsAvailable();
+}
+
+bool AnnouncesDownloads(BrowserWindowInterface* browser) {
+  const ZanInvarSidebar* sidebar = FindSidebarForBrowser(browser);
+  return sidebar && sidebar->CanAnnounceDownloads() &&
+         sidebar->GetActiveBrowser()->GetProfile() == browser->GetProfile();
+}
+
+void ZanInvarSidebar::OnDownloadStarted() {
+  if (!CanAnnounceDownloads()) return;
+  // The Library opens on Downloads next, wherever it was left.
+  if (PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile())) {
+    prefs->SetString(kLibrarySectionPref, "downloads");
+  }
+  // (told with the push that follows this call. A private window, which has no
+  // pref, turns to Downloads on it; a sidebar on show answers `downloadFlight`
+  // with where its Library button is)
+  ++host_ui_action_seq_;
+  host_ui_action_ = "downloadStarted";
+  // (out over the page, or down to its icons, it has the button too)
+  views::View* view = ActiveSidebarHostView();
+  if (!view || !view->IsDrawn() ||
+      (state_controller_ && state_controller_->IsCollapsed() &&
+       !shell_view_->flyout_layout_active() &&
+       shell_view_->CollapsedRailWidthDip() == 0)) {
+    FlyDownload(std::nullopt);
+  }
+}
+
+void ZanInvarSidebar::HideDownloadDock() {
+  if (download_dock_) download_dock_->End();
+}
+
+void ZanInvarSidebar::FlyDownload(std::optional<gfx::Rect> library) {
+  if (!IsActiveHostWindow()) return;
+  views::Widget* widget = shell_view_->GetWidget()->GetTopLevelWidget();
+  if (!widget || widget->IsMinimized()) return;
+  const ToastColors colors =
+      ComputeToastColors(GetFrameColorForBrowser(browser_));
+  const uint32_t fill = ArgbToRgba(colors.fill_argb);
+  const uint32_t ink = ArgbToRgba(colors.ink_argb);
+  const auto rect = [](const gfx::Rect& r) {
+    return FlightRect{static_cast<double>(r.x()), static_cast<double>(r.y()),
+                      static_cast<double>(r.width()),
+                      static_cast<double>(r.height())};
+  };
+  const FlightRect window = rect(widget->GetWindowBoundsInScreen());
+  FlightRect target;
+  if (library) {
+    library->Offset(SidebarOriginInScreen().OffsetFromOrigin());
+    target = rect(*library);
+  } else {
+    const FlightRect client = rect(widget->GetClientAreaBoundsInScreen());
+    const bool at_right = base::i18n::IsRTL();
+    const FlightRect popup = DownloadDockPopup(client, at_right);
+    target = DownloadDockTile(client, at_right);
+    // (the link's address, still up from the click, has the same corner)
+    if (auto* bv = BrowserView::GetBrowserViewForBrowser(browser_)) {
+      for (StatusBubble* bubble : bv->GetStatusBubbles()) bubble->Hide();
+    }
+    if (!download_dock_ || download_dock_->parent() != widget) {
+      download_dock_ = std::make_unique<ZanDownloadFlightWidget>(
+          widget, base::BindRepeating(&ZanInvarSidebar::PushHostUiAction,
+                                      weak_factory_.GetWeakPtr(),
+                                      std::string_view("library:downloads")));
+    }
+    download_dock_->Dock(
+        gfx::Rect(static_cast<int>(popup.x), static_cast<int>(popup.y),
+                  static_cast<int>(popup.w), static_cast<int>(popup.h)),
+        at_right, fill, ink);
+  }
+  if (gfx::Animation::PrefersReducedMotion()) return;
+  BrowserWindowInterface* active = GetActiveBrowser();
+  TabStripModel* model = active ? active->GetTabStripModel() : nullptr;
+  content::WebContents* page = model ? model->GetActiveWebContents() : nullptr;
+  std::optional<FlightPoint> press;
+  int64_t press_age_ms = 0;
+  if (const auto last =
+          GetLastPagePress(active ? active->GetProfile() : nullptr)) {
+    press = FlightPoint{last->screen.x(), last->screen.y()};
+    press_age_ms = (base::TimeTicks::Now() - last->time).InMilliseconds();
+  }
+  const auto plan = PlanDownloadFlight(
+      DownloadFlightOrigin(press, press_age_ms, window,
+                           page ? rect(page->GetContainerBounds())
+                                : FlightRect{}),
+      target, window);
+  if (!plan) return;
+  if (!download_flight_ || download_flight_->parent() != widget) {
+    download_flight_ = std::make_unique<ZanDownloadFlightWidget>(widget);
+  }
+  // The toast's pair turned round: it lands on the sidebar, which has the
+  // Space's own color, so the badge is the ink that reads on it.
+  download_flight_->Fly(*plan, ink, fill);
 }
 
 void ZanInvarSidebar::ActivateTabById(int tab_id) {

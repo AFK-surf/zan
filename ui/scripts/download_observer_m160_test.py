@@ -494,8 +494,11 @@ int main() {
     int snap_calls = 0;
     int toast_calls = 0;
     base::OneShotTimer::g_starts = 0;
+    int starts = 0;
+    int snaps_at_start = -1;
     zan::ZanDownloadObserver obs(
-        [&]() { ++snap_calls; }, [&](const std::string&) { ++toast_calls; });
+        [&]() { ++snap_calls; }, [&](const std::string&) { ++toast_calls; },
+        [&]() { ++starts; snaps_at_start = snap_calls; });
     obs.SetProfile(&prof);
 
     std::vector<std::unique_ptr<FakeDownloadItem>> hist;
@@ -532,6 +535,15 @@ int main() {
     obs.OnDownloadCreated(&mgr, &live);
     Check(snap_calls == 2 && toast_calls == 1,
           "live IN_PROGRESS download still pushes & toasts immediately");
+    Check(starts == 1 && snaps_at_start == 1,
+          "only the live download starts, told before the push that carries it");
+    base::TimeTicks::g_now_mono_ms += 500;
+    live.rx = 500;
+    obs.OnDownloadUpdated(&live);
+    live.state = download::DownloadItem::COMPLETE;
+    live.rx = 1000;
+    obs.OnDownloadUpdated(&live);
+    Check(starts == 1, "its progress and its end are not another start");
   }
 
   // 5. P2-R2: Clearing recent 64 of 129 completed downloads immediately

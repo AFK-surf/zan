@@ -25,7 +25,8 @@ class ZanDownloadObserver : public content::DownloadManager::Observer,
                             public ProfileObserver {
  public:
   ZanDownloadObserver(base::RepeatingClosure on_snapshot_changed,
-                      base::RepeatingCallback<void(const std::string&)> on_toast);
+                      base::RepeatingCallback<void(const std::string&)> on_toast,
+                      base::RepeatingClosure on_started = {});
   ZanDownloadObserver(const ZanDownloadObserver&) = delete;
   ZanDownloadObserver& operator=(const ZanDownloadObserver&) = delete;
   ~ZanDownloadObserver() override;
@@ -49,6 +50,7 @@ class ZanDownloadObserver : public content::DownloadManager::Observer,
 
   base::RepeatingClosure on_snapshot_changed_;
   base::RepeatingCallback<void(const std::string&)> on_toast_;
+  base::RepeatingClosure on_started_;
   raw_ptr<Profile> profile_ = nullptr;
   raw_ptr<content::DownloadManager> manager_ = nullptr;
   ZanDownloadTracker tracker_;

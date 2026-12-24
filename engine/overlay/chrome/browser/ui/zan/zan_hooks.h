@@ -63,6 +63,10 @@ void SetDropTargetVisibleQueryForBrowser(
 bool IsMultiContentsDropTargetVisibleForBrowser(
     const BrowserWindowInterface* browser);
 
+// Whether Zan tells of the downloads of `browser` itself, so that Chromium's own
+// bubble need not (0015-download-bubble.patch).
+bool AnnouncesDownloads(BrowserWindowInterface* browser);
+
 uint64_t RegisterShortcutHandler(const BrowserWindowInterface* browser,
                                  ShortcutHandler handler);
 void UnregisterShortcutHandler(const BrowserWindowInterface* browser,
