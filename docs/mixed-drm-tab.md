@@ -1,0 +1,99 @@
+# Mixed DRM Tab (System DRM Container Routing)
+
+Status: **Foundation — rules, state machine and container contract (0 `.patch`, no container yet)**  
+Decision: PDR-010 in `docs/decisions.md` (`AFK-surf/zan`, 0 GCP)
+
+## 1. Overview & Motivation
+
+Zan keeps Chromium's dynamic Widevine L3 Component Updater baseline (PR #1126 / PDR-009) for everyday encrypted playback (such as Spotify Web) and Linux playback without shipping closed-source CDM binaries or commercial VMP signing.
+
+High-protection streaming services (Netflix, Disney+, Prime Video, Apple TV+, Max, Hulu, YouTube Movies, etc.) require platform-verified DRM on macOS and Windows. **Mixed DRM Tab** shows only those pages in an embedded container backed by the operating system's own engine, inside the same Zan tab, and keeps everything else in Chromium:
+
+| Platform | System DRM Container | DRM Stack | Behavior |
+|---|---|---|---|
+| **macOS** | `WKWebView` | Apple FairPlay / OS media stack | Dedicated streaming sites switch by themselves (configurable); other sites switch one film at a time, on an EME failure |
+| **Windows** | `WebView2` | Edge PlayReady / Widevine | Same |
+| **Linux** | None | Chromium native Widevine L3 | Always stays in Chromium |
+
+macOS and Windows are equal first-class platforms: both implement the same `DrmContainerHost` contract under the same controller, state machine, cookie isolation model, and Pion + Invar prompts.
+
+## 2. Everyday-Path Zero-Intrusion & Fail-Open Invariants (P0 Stability Red Line)
+
+1. **A tab that never needs the container pays nothing.** In `kChromium` and `kPromptPending`, `ShouldInterceptHotPathForDrmTab(state)` is `false`: no `WKWebView` / `WebView2` is created or warmed, no native view is attached to the window, no helper process starts, and nothing in `MultiContentsView`, rounded-corner clipping, split view, focus traversal, or shortcut handling asks about DRM.
+2. **Master switch, off by default.** `DrmRoutingConfig::enabled` is `false` until the open items of PDR-010 are decided: no site is classified, so nothing routes, prompts, or activates, and merged code changes nothing a user can see. Turned off while in use, it returns every tab to Chromium at once (`OnPolicyConfigChanged`), without a restart.
+3. **Fail open, never wait.** A container that cannot be created, fails to load, crashes, or loses its runtime is destroyed and the tab is back in Chromium with a `DrmFallbackReason`. The state machine reaches `kChromium` in the same call that decides to leave: no state waits for the container to answer, so nothing a container does or fails to do can hold a tab.
+4. **No loop back.** A tab taken off a site or a film (the user switched back or declined the prompt, the container crashed, or activation failed) stays in Chromium for that site or film until the user asks for the container again. It is keyed by what the container was for, so `netflix.com` covers `www.netflix.com` and every other host of the list entry, and a film every address of it. Nothing else brings it back: not Chromium reloading the page, not a playback failure there, not a container for another site navigating to it.
+5. **One container, one tab, one site.** A container belongs to one tab and one `generation`, and is for one list entry or one film; closing the tab, or navigating to anything else (another dedicated site included), destroys it. The other site gets a container of its own only by its own settings, after Chromium committed it.
+
+## 3. Routing Policy
+
+`zan_drm_tab_policy.h` holds the rules. It parses and repairs nothing: a URL arrives as the browser canonicalized it (`DrmUrl`, the parts of a valid `GURL`), list entries are canonical domains, and anything else matches no rule and stays in Chromium. Matching is on label boundaries (`notnetflix.com` and `netflix.com.evil.example` are not `netflix.com`) and HTTPS only.
+
+1. **Dedicated streaming sites (`kDedicatedStreaming`)** switch as a whole site.  
+   Default set: `netflix.com`, `disneyplus.com`, `primevideo.com`, `tv.apple.com`, `max.com`, `hbomax.com`, `hulu.com`, `paramountplus.com`, `peacocktv.com`.
+   - Settings: the master switch (`enabled`), `auto_switch_dedicated_domains`, a user allowlist, and a user denylist that wins over every list.
+2. **On-demand sites (`kOnDemandEmeOnly`)** stay in Chromium, with extensions, and switch one film at a time.
+   - `youtube.com` (all subdomains) and `youtu.be`: never a whole-site switch, not even through the user allowlist.
+   - `spotify.com` and `tidal.com`: Chromium's own L3 already plays them (PDR-009), so they are not in the dedicated set; a user may allowlist them.
+   - Only an actual EME playback failure on a film opens a lightweight **Pion + Invar** prompt: **This video only**, **Auto-switch protected videos**, **Dismiss**, **Never for this site**.
+   - A page of such a site that is not a film (the home page, a search) routes nowhere, like a page of any ordinary site.
+   - The container then holds that film only (`ComputeProtectedMediaScope`): seeking keeps it, the home page or another video returns the tab to Chromium.
+
+## 4. Single-Tab State Machine
+
+`zan_drm_tab_state.h`. Every method returns the one action the controller carries out; none waits.
+
+```text
+            dedicated site committed / user asks
+  kChromium ───────────────────────────────────────► kActivating ──(activated)──► kSystemContainer
+     │  ▲                                              │   ▲                            │
+     │  │ answered / navigated away                    │   └─ new address: new          │
+     ▼  │                                              │      generation, start over    │
+  kPromptPending ──(user approves)──► kActivating      │                                │
+                                                       ▼                                ▼
+  kChromium ◄──── leave: failed, crashed, navigated away, user, kill switch, tab closed ┘
+```
+
+**What a container is for** is one of three answers, never an empty string (`DrmRoute`, from `RouteDrmUrl`): nothing, a whole site (keyed by the list entry that matched), or one film (keyed by the film). The tab stays in a container only while the address routes to exactly what the container is for.
+
+**One gate.** Every way into the container (a dedicated site committing, a playback failure, an accepted prompt, a new address while activating, the user's request) and every way of staying in it (a navigation inside the container, a settings change) asks one function, `Admit`, and activation takes nothing but its answer. It answers only if, in this order: the settings as they are now route the target URL (master switch, denylist, a system engine to use); the tab has not been taken off that site or film (invariant 4; the user's explicit request alone skips and lifts this); and, for a playback failure, the failure comes from the document Chromium is showing.
+
+**The parked page.** While a container shows, Chromium's page sits parked underneath. What it commits by itself (`DrmNavigationSource::kPage`) never moves the tab; the browser navigating the tab (`kBrowser`) does. A container's page going to another site is reported after it committed, so that one request went out without the other site's Profile cookies; preventing it needs a before-navigation hook the contract does not have yet.
+
+Three numbers keep late answers from acting on a newer situation:
+
+- **`generation`** — one per container instance. A new activation and every way of leaving take a new one; an activation result, crash, or navigation carrying an older one is ignored. A navigation that arrives while a container is still activating cancels that activation and starts a new one at the new address.
+- **`prompt_id`** — one per prompt shown, never reused in the tab, so the answer to a prompt that was replaced cannot approve its successor.
+- **`navigation_serial`** — one per navigation Chromium's page commits. An EME failure names the document it came from; one from a document the tab has left is dropped. When the tab leaves a container for an address Chromium has yet to load, no document is eligible until Chromium commits one, so the page Chromium had parked cannot speak for the new address; a closed tab accepts nothing.
+
+## 5. Multi-Profile & Incognito (OTR) Isolation (P0 Security Invariant)
+
+| Profile Kind | Container Data Store | Cookies | Lifetime |
+|---|---|---|---|
+| **Normal Profile** | One store per Profile (`WKWebsiteDataStore` for the Profile's id on macOS; a per-Profile user data folder on Windows) | The current site's only, both ways: from the Profile into the container before its first request, and from the container back as the container reports them (when a navigation completes and then periodically; a platform that cannot read cookie values reports none, and sign-in made inside the container stays there) | Persists with the Profile |
+| **Incognito / OTR** | Non-persistent (`WKWebsiteDataStore.nonPersistent()`; WebView2 InPrivate) | **None**, in either direction | Destroyed with the tab |
+
+- A normal Profile whose id is unknown fails closed to the Incognito row.
+- `ShouldSyncCookieForTarget` refuses anything across Incognito, across Profiles, or between two Profiles that both lack an id.
+- A cookie crosses as the browser's own store validated it (`CanonicalCookie`, `NSHTTPCookie`), with every attribute kept (`HttpOnly`, `Secure`, `SameSite`, host-only, expiry). The filter passes only what the target page itself would be sent, re-checks the `__Secure-` / `__Host-` prefixes without regard to case, refuses `SameSite=None` without `Secure`, and refuses a domain that is not canonical instead of repairing it.
+
+## 6. Container Contract, Lifecycle, Shortcuts & UI
+
+`zan_drm_container_host.h` is the contract both platforms implement; its header comment is normative. In short:
+
+- **Ownership**: the controller owns the host and is its delegate. The host never calls its delegate from inside a call the controller makes, and never after `DetachAndDestroy()` returns. A delegate call may close the tab; an implementation re-checks that it is still attached after every delegate call.
+- **Activation**: `Attach` returning false means nothing was created and no call follows; returning true means exactly one activation result follows unless the controller detaches first. Timing out an activation that reports nothing is the controller's job.
+- **Geometry**: `DrmContainerBounds` is in DIP from the top-left of the parent's content area, y downward. Only an implementation that positions in physical pixels multiplies by `device_scale_factor`; macOS positions in points and does not. `corner_radius_dip` is for an implementation its parent does not clip. The parent is the `NSView` hosting the tab's page on macOS (the container is its topmost subview) and the top-level browser window `HWND` on Windows.
+- **Lifecycle**: tab selection, window minimize, mute, and close reach the container synchronously (`SetVisible`, `SetMuted`, `DetachAndDestroy`): no view and no sound outlives its tab.
+- **Keyboard focus**: the controller calls `Focus()` when the tab is selected again or the user clicks back into the page (ignored while hidden), and the container reports gaining and losing focus so the browser can settle its own, such as closing a sidebar flyout.
+- **Shortcuts**: browser accelerators (`Cmd/Ctrl+W`, `T`, `L`, `R`, `Shift+R`, tab switching, zoom) are classified by `ClassifyDrmHostShortcut` and handed to the browser instead of the page.
+- **Navigation parity**: URL, title, favicon, back/forward and loading state come back through `DrmContainerHostDelegate` for the sidebar and the Top Address Toolbar.
+- **100% Pion + Invar UI (zero React / WebUI / Views custom drawing)**: prompts and the active-container indicator go through the existing capability-gated `zan_invar_abi.h` snapshot/command protocol.
+
+## 7. Rollout
+
+1. **Rules** (0 `.patch`): this document, PDR-010, `zan_drm_tab_policy.h`, `ui/scripts/drm_tab_policy_test.py`.
+2. **State machine and container contract** (0 `.patch`): `zan_drm_tab_state.h`, `zan_drm_container_host.h`, `ui/scripts/drm_tab_state_test.py`.
+3. **Tab controller** (platform-neutral): owns the state machine and the host, orders cookie sync, observes navigation, tab lifecycle and EME failures, and drives the Pion + Invar prompt and indicator.
+4. **macOS container**: `WKWebView` implementation of `DrmContainerHost`, verified on a real M159 window.
+5. **Windows container**: `WebView2` implementation of `DrmContainerHost`, verified on a real window.
