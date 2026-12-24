@@ -105,9 +105,11 @@ fn zan_settings_surface(
             store.settings_glass_backed.set(false)
           }
           if laid_for.v > 0 {
-            let old_seq = laid_for.v
+            // (the import window asked for over Settings is a new opening of the same overlay: the host keeps the glass
+            // through it, and lets go of it only for that opening)
+            let seq = if store.overlay_open.untracked() && store.overlay_intent.untracked() == "settings" { store.overlay_seq.untracked() } else { laid_for.v }
             laid_for.v = 0
-            ask(0, zan_glass_region_json(old_seq, (0.0, 0.0, 0.0, 0.0), false, radius=shell_ui::SETTINGS_DIALOG_RADIUS))
+            ask(0, zan_glass_region_json(seq, (0.0, 0.0, 0.0, 0.0), false, radius=shell_ui::SETTINGS_DIALOG_RADIUS))
           }
         }
         let sync = fn() -> Unit {
