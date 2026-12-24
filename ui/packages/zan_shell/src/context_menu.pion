@@ -11,7 +11,8 @@ let CTX_FOOT_GAP : Double = 6.0
 /// the available area's origin. An empty kind hides the surface. Only Escape
 /// requests focus restoration; the caller owns the originating node or surface. `own_window`: the surface is the
 /// menu's own transparent window (the host's popup), nothing of the sidebar under the card. `held_by`: the card is
-/// laid out but not yet revealed (the host's popup may take the menu over before a frame of this one is seen).
+/// laid out but not yet revealed (the host's popup may take the menu over before a frame of this one is seen): till
+/// then it is not read out, and takes no press and no keyboard focus.
 /// `field_close`: how the menu goes for a row that opens a field in the sidebar, where that is not as for any row.
 pub fn build_context_menu_surface(
   root : view::View,
@@ -71,6 +72,15 @@ pub fn build_context_menu_surface(
         true
       })
     }, fn(layer : view::View) -> Unit {
+      // Of this opening: once its card was let show it stays there to be read, pressed and typed into, also while the
+      // same menu, asked for again, waits for the host anew; one closed as it waits never shows. (The app menu does not
+      // wait: it is drawn from its first frame.)
+      let let_show = fn() -> Bool { is_open() && (kind_by() == "app" || !held_by()) }
+      let was_let = signals::signal(signals::untracked(let_show))
+      layer.reacts(let_show, fn(on) { if on { was_let.set(true) } }, at_start=true)
+      let unseen = fn() -> Bool { !was_let.get() && !let_show() }
+      sidebar_menu_unseen.provide_is(layer, unseen)
+      let _ = layer.hides(unseen)
       let dismiss_label = if signals::untracked(kind_by) == "siteControls" { "Dismiss Site Controls" } else { "Dismiss Context Menu" }
       let _ = layer.box(fn(scrim : view::View) -> Unit {
         let _ = scrim
@@ -134,7 +144,7 @@ pub fn build_context_menu_surface(
         return
       }
       if signals::untracked(kind_by) == "siteControls" {
-        build_site_controls_popup_card(layer, root, store, anchor_by, area_by, dismiss, keys_by, measured, pivot_by, own_window, action_store, popup_state, height_limit, held_by)
+        build_site_controls_popup_card(layer, root, store, anchor_by, area_by, dismiss, keys_by, measured, pivot_by, own_window, action_store, popup_state, height_limit, held_by, unseen)
         return
       }
       let _ = layer.box(fn(pos : view::View) -> Unit {
@@ -150,6 +160,8 @@ pub fn build_context_menu_surface(
           (x, y, (w - x - menu_w).max(shadow_pad), 0.0)
         }))
         .points(view::Live::Is(false))
+        // (a press where the unseen card lies is one outside it: the scrim's)
+        .presses(fn() { !unseen() })
         // (a foot menu's card lies at the end of a box that ends where the card must: no frame of it waits for the
         // card's own height to be known)
         .height(view::Live::By(fn() { if hung(kind_by()) { Some((hung_bottom() - 8.0).max(0.0)) } else { None } }))

@@ -1665,6 +1665,9 @@ fn sidebar_ctx_row_look(
     }
 }
 
+// Whether the menu a panel lies in has yet to show its card (build_context_menu_surface): until it does, no keys go there.
+let sidebar_menu_unseen : ui::Context[() -> Bool] = ui::Context::new(fn() { fn() { false } })
+
 // The tab context menu keeps its existing button roles and registers rows as submenus open.
 let sidebar_menu_arrows : ui::Context[headless::RovingFocus] = ui::Context::new(fn() { headless::RovingFocus::new() })
 
@@ -1692,12 +1695,24 @@ fn sidebar_enter_menu(
 ) -> Unit {
   panel.focusable(true, keys=0).tab_stop(fn() { panel.focused() }) |> ignore
   let was_inside = ui::ref_new(false)
-  panel.reacts(fn() { (panel.focus_within(), root.focus_within()) }, fn(state) {
-    let (inside, somewhere) = state
+  let let_go = ui::ref_new(false)
+  let unseen = sidebar_menu_unseen.untracked(panel)
+  panel.reacts(fn() { (unseen(), panel.focus_within(), root.focus_within()) }, fn(state) {
+    let (waits, inside, somewhere) = state
+    if waits {
+      // (the keys leave the opener as the menu opens, but do not come to a card not seen yet)
+      if somewhere && !inside && !let_go.v { root.tree.focus_to(None) |> ignore }
+      let_go.v = true
+      return
+    }
     if inside {
       was_inside.v = true
     } else if !was_inside.v {
-      if by_keys { first() |> ignore } else { panel.ask_focus(visible=false) |> ignore }
+      // (once all that changed with it has: a menu closed as it waited is on its way out by then, its opener's the keys)
+      signals::after_flush(fn() {
+        if was_inside.v || !panel.alive() || !panel.tree.takes_keys(panel.id()) { return }
+        if by_keys { first() |> ignore } else { panel.ask_focus(visible=false) |> ignore }
+      })
     } else if somewhere && store.context_menu_kind.untracked() == "app" {
       store.close_context_menu()
     }

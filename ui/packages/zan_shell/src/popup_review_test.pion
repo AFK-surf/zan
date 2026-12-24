@@ -39,10 +39,12 @@ test "Review267 new local menu survives asynchronous outside receipt" {
   t.right_click(fx+fw/2.0,fy+fh/2.0)
   t.run_for(60.0)
   debug_assert(st.context_menu_kind.untracked() == "favorite", "favorite received outside right-click; current=" + st.context_menu_kind.untracked())
-  debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_), "new favorite immediately visible")
+  debug_assert(st.popup_holds_menu() && t.query(view::Role::Region, label="Sidebar Context Menu") is None, "new favorite waits for the host's popup unseen")
   st.apply_snapshot(parse_snapshot_json(review_snapshot(false,review_receipt("deactivate"))))
   t.run_for(100.0)
   debug_assert(st.context_menu_kind.untracked() == "favorite", "earlier tab receipt cleared newer favorite: kind=" + st.context_menu_kind.untracked())
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_), "new favorite shows itself where the host does not answer")
   t.dispose()
 }
 
