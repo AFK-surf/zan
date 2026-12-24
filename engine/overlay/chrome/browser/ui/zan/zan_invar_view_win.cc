@@ -1447,6 +1447,11 @@ std::map<uintptr_t, LONG_PTR>& UnseenSavedExStyles() {
 
 }  // namespace
 
+// Windows remote surfaces are cloaked across Prepare() -> first presentation
+// directly inside RemoteHostWin (DWMWA_CLOAK), so the overlay widget cloak is a
+// no-op on Windows.
+void SetOverlayFrameCloakedPlatform(views::Widget* /*widget*/, bool /*cloaked*/) {}
+
 void SetWindowUnseenPlatform(views::Widget* widget, bool unseen) {
   auto& saved = UnseenSavedExStyles();
   for (auto it = saved.begin(); it != saved.end();) {

@@ -3646,7 +3646,7 @@ class RemoteHostWin {
         if (start_draw_on_tick && !s.flow.busy()) draw_queued = true;
         SubmitNext(s);
       }
-      if (!s.NeedsBind() && ShouldReleaseShowLockAfterPrepareTick(s.preparing, s.flow.busy(), s.unbinding))
+      if (ShouldReleaseShowLockAfterPrepareTick(s.preparing, s.flow.busy(), s.unbinding, s.NeedsBind()))
         s.ReleaseShowLock();
       else if (ShouldReleasePreShowCloakAfterTick(s.IsCloakedWaitingForFrame(),
                                                   s.NeedsBind(), s.flow.busy(), s.unbinding))

@@ -227,6 +227,11 @@ void SetWindowUnseenPlatform(views::Widget* widget, bool unseen) {
   window.ignoresMouseEvents = unseen;
 }
 
+void SetOverlayFrameCloakedPlatform(views::Widget* widget, bool cloaked) {
+  if (widget)
+    widget->SetOpacity(cloaked ? 0.f : 1.f);
+}
+
 void SetUnderDockShadePlatform(int x,
                                int y,
                                int width,

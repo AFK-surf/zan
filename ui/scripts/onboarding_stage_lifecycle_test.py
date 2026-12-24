@@ -283,6 +283,7 @@ struct MockSidebar {{
 class ZanOverlayWidget {{
  public:
   ZanInvarLoader* SurfaceLoader() const {{ return OverlayLoader(); }}
+  void OnRemoteFrameHidden() {{}}
   struct PopupOwner {{
     uint64_t generation = 0;
   }};

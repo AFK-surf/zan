@@ -2028,6 +2028,10 @@ class ZanOverlayWidget {
   static int MruSwitcherBoundsFor(views::Widget* w) { return w->GetClientAreaBoundsInScreen(); }
   views::Widget* GetBrowserWidget() const { return browser_widget_; }
   void ApplyWindowCorners() {}
+  bool BeginRemoteFrameCloak(ZanInvarLoader*) { return false; }
+  void ScheduleRemoteFrameUncloak() {}
+  void EndRemoteFrameCloak() {}
+  void OnRemoteFrameHidden() {}
   void PushInvarOverlayDeltaOnly(const base::DictValue&, bool) {}
   void KickVsyncPump();
   void SyncBounds();
@@ -3016,6 +3020,9 @@ struct ZanOverlayWidget {
   views::Widget* browser_widget_ = nullptr;
   std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
   Timer release_hidden_timer_;
+  Timer remote_cloak_fallback_timer_;
+  bool remote_frame_cloaked_ = false;
+  bool remote_frame_stale_ = false;
   Observation widget_observations_;
   bool invar_attached_ = true;
   int invar_surface_id_ = 1;
