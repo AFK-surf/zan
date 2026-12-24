@@ -197,11 +197,32 @@ void TestNavigationInsideAndOutOfContainer() {
   check(IsNone(tab.OnContainerNavigationCommitted(gen - 1, kElsewhere, cfg)) &&
             tab.current_url() == kNetflixWatch,
         "A commit from an older container is ignored");
-  check(IsNone(Go(tab, kNetflix, cfg)) &&
+  check(IsNone(tab.OnChromiumNavigationCommitted(
+            kNetflix, DrmNavigationSource::kPage, cfg)) &&
             tab.current_url() == kNetflixWatch &&
             tab.state() == DrmTabState::kSystemContainer &&
             tab.generation() == gen,
-        "The parked Chromium page committing inside the site moves nothing");
+        "The parked Chromium page committing inside the site by itself "
+        "moves nothing");
+  {
+    // The browser takes Chromium's page back to another page of the site.
+    DrmTabStateMachine back = InNetflixContainer(cfg);
+    back.OnContainerNavigationCommitted(back.generation(), kNetflixWatch, cfg);
+    const uint64_t old = back.generation();
+    const DrmTabAction again = Go(back, kNetflix, cfg);
+    check(again.kind == DrmTabActionKind::kActivateContainer &&
+              again.target_url == kNetflix && again.generation != old &&
+              again.scope == WholeSite("netflix.com") &&
+              back.state() == DrmTabState::kActivating &&
+              back.current_url() == kNetflix,
+          "The browser moving Chromium's page inside the site moves the tab "
+          "there, and the page gets a container of its own");
+    back.OnContainerActivated(again.generation);
+    back.OnContainerNavigationCommitted(again.generation, kNetflixWatch, cfg);
+    check(IsNone(Go(back, kNetflixWatch, cfg)) &&
+              back.generation() == again.generation,
+          "...but not when that is the page the tab is on already");
+  }
   check(tab.StaysInContainer(Url("netflix.com"), cfg) &&
             tab.StaysInContainer(Url("help.netflix.com", "/a"), cfg) &&
             !tab.StaysInContainer(kDisney, cfg) &&
