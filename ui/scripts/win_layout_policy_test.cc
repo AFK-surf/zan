@@ -160,6 +160,29 @@ void TestSidebarThreeStateAndOccupiedWidth() {
     run_single_layout();
   }
 
+  // 2c) While it slides, the shell covers the seam it covers at rest; a pinned
+  //     floating card grows into it, its rows' trailing edge only moving out.
+  assert(zan::ComputeSlidingSidebarSeamDip(9, 1.0, 4, 0) == 9);
+  assert(zan::ComputeSlidingSidebarSeamDip(9, 1.0, 4, -120) == 9);
+  assert(zan::ComputeSlidingSidebarSeamDip(0, 1.0, 4, 0) == 0);  // split view, side panel, fullscreen
+  assert(zan::ComputeSlidingSidebarSeamDip(0, 0.5, 4, 2) == 0);
+  assert(zan::ComputeSlidingSidebarSeamDip(9, 0.0, 4, 4) == 0);
+  for (int step = 1, previous = 4; step <= 100; ++step) {
+    const double progress = step / 100.0;
+    const int x = static_cast<int>(4 * (1.0 - progress) + 0.5);
+    const int right = x + std::min(7, zan::ComputeSlidingSidebarSeamDip(9, progress, 4, x));
+    assert(right >= previous && right <= previous + 1);
+    previous = right;
+  }
+  //     Pinned with its leading edge still out, it owes nothing for the way in.
+  for (const int x : {-120, -1, 0}) {
+    assert(zan::ComputeSlidingSidebarSeamDip(9, 0.0, -1, x) == 0);
+    assert(zan::ComputeSlidingSidebarSeamDip(9, 0.5, -1, x) == 4);
+  }
+  //     Turned back on the way, nothing steps as the leading edge goes out.
+  assert(zan::ComputeSlidingSidebarSeamDip(9, 0.25, 4, 0) ==
+         zan::ComputeSlidingSidebarSeamDip(9, 0.25, 4, -1));
+
   // 3) Mid-collapse tail (< 80 DIP, e.g. 40 DIP): stays visible at full docked
   //    width and slides off the leading edge (no squishing, no < 80 DIP pop).
   const auto mid_collapse = zan::ComputeSidebarShellLayout(40, 800, 0, 2, 240, 6, false, false, true, false, 12, 6);
