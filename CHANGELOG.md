@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.24] - 2026-12-24
+
+### Added & Improved
+- **Windows: typing in web pages after a click (#1242)**: Fixes web page text fields on Windows that could not be typed into after being clicked; a click on the page now takes keyboard focus back from the toolbar, Split View header, or sidebar, and switching tabs from the sidebar hands focus back to the page.
+- **Windows: 3D first-run onboarding on by default (#1241)**: First run on Windows now opens with the 3D onboarding by default (previously behind `--zan-win-onboarding`), keeps the browser window hidden until the opening is ready (with a fail-open watchdog), and puts keyboard focus on the Welcome card when it settles.
+- **Windows: sidebar menus & Space tooltip (#1211)**: Opens sidebar pop-up menus and the Space switcher tooltip from the sidebar surface that is actually on screen on Windows, and closes them cleanly when that surface changes.
+- **Native pop-ups for sidebar menus & Site Controls (#1210, #1215, #1218, #1219, #1207)**: Moves the sidebar's New (+), Favorite, and folder-item menus and the Site Controls panel into native pop-up windows, widens the pop-up shadow margin to 52pt so macOS Liquid Glass shadows are no longer cut off, removes the faint tint a pop-up left over the page, aligns context menu type and spacing with the system menu, and brings glass back to the Library's + button and menus.
+- **Settings on native glass (#1217)**: Draws Settings on native macOS Liquid Glass and Windows 11 Acrylic, with an opaque Solid fallback.
+- **Create a Space & toast polish (#1226, #1222)**: Sizes Create a Space after Arc's, fills its button with the theme color, redraws the Profile and theme icons, and opens it from the Library's +; the toast now fades and springs in, dips when the same message repeats, and has a clear edge on pale pages.
+- **Folders: inline New Folder & Rename, pinned on move, one Delete Folder (#1221, #1220, #1233)**: New Folder appears in place where it will land and is named inline, and folders gain an inline **Rename…**; tabs moved into a folder are pinned, so closing one unloads it instead of deleting it; and the folder menu's last row is always **Delete Folder** and always asks first, as does the folder row in Settings.
+- **Startup infobars, extension pop-ups & hover card flash (#1224, #1225, #1227)**: Suppresses Chromium's promotional startup infobars, keeps extension pop-ups anchored inside the browser window, and stops a native tab hover card from flashing over the address bar when closing a tab with macOS Keyboard navigation turned on.
+- **Windows remote GPU host (opt-in, off by default) (#1212, #1214, #1228)**: Exposes the Zan Menu, routes the Space tooltip to the remote host, prewarms `zan_remote.dll`, and keeps a reused window hidden until a fresh frame is presented.
+- **Release builds with official PGO + ThinLTO & release tooling (#1237, #1243, #1240, #1229, #1213, #1244, #1223)**: Release hosts are now built with Chromium's official PGO profile and ThinLTO; release tooling gains staggered single-platform host releases (`prepare --defer-host`), cross-profile host pin verification, a configurable cross-engine `.zdelta` base limit (default 3), and `pionc` preflight before host cuts; and Invar is upgraded to `a3241d66`.
+- **Download fly-in animation groundwork (not visible yet) (#1245, #1246)**: Adds the badge drawing and pop-up plumbing for an upcoming download fly-in animation; nothing triggers it in this release.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`159.82 MiB`, `0.5.23 → 0.5.24` `.zdelta` `115.20 MiB`, `-27.9%`, built at `52f3e8ac`) and `win32-x64` (`209.91 MiB`, `0.5.23 → 0.5.24` `.zdelta` `177.71 MiB`, `-15.3%`, built at `52f3e8ac`) `0.5.24-m159.0.8154.113` hosts with the `release` GN profile (official PGO + ThinLTO) on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `322fddc5` and Invar `a3241d66` (0 post-cut engine commits).
+
 ## [0.5.23] - 2026-12-24
 
 ### Added & Improved
