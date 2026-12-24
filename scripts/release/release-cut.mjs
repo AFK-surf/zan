@@ -64,8 +64,8 @@ const ALLOWED_FLAGS = {
     "--skip-freeze", "--external-github-coordination", "--dry-run", "--json",
   ]),
   prepare: new Set([
-    "--repo", "--version", "--manifest-dir", "--update-manifest", "--dispatch-dry-run",
-    "--allow-channel-mismatch", "--dry-run", "--json",
+    "--repo", "--version", "--manifest-dir", "--update-manifest", "--defer-host", "--allow-profile-downgrade",
+    "--dispatch-dry-run", "--allow-channel-mismatch", "--dry-run", "--json",
   ]),
   publish: new Set([
     "--repo", "--run-id", "--allow-channel-mismatch", "--confirm-publish", "--revoke-gcloud", "--json",
@@ -226,6 +226,15 @@ function normalizeDeadlineMinutes(raw) {
   const str = String(raw).trim();
   if (!/^[1-9]\d*$/.test(str)) throw new Error(`Invalid --deadline-minutes: ${JSON.stringify(raw)} (must be a positive integer)`);
   return Number(str);
+}
+
+function normalizePreparePlatformFlag(raw, flagName) {
+  if (raw === undefined || raw === null || raw === "") return "";
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (!PLATFORMS.includes(clean)) {
+    throw new Error(`Invalid ${flagName} ${JSON.stringify(raw)} (expected ${PLATFORMS.join(" or ")})`);
+  }
+  return clean;
 }
 
 function defaultGetFreeBytes(targetDir) {
@@ -1395,6 +1404,16 @@ export async function runPrepare(opts, deps = {}) {
   const homeDir = deps.homeDir || os.homedir();
 
   const version = normalizeVersion(opts.version);
+  const deferHost = opts.deferHost ? normalizePreparePlatformFlag(opts.deferHost, "--defer-host") : "";
+  const allowProfileDowngrade = opts.allowProfileDowngrade
+    ? normalizePreparePlatformFlag(opts.allowProfileDowngrade, "--allow-profile-downgrade")
+    : "";
+  if (deferHost && !opts.updateManifest) {
+    throw new Error("--defer-host requires --update-manifest");
+  }
+  if (allowProfileDowngrade && !opts.updateManifest) {
+    throw new Error("--allow-profile-downgrade requires --update-manifest");
+  }
   const allowChannelMismatch = validateChannelMismatchReason(opts.allowChannelMismatch);
   const repo = path.resolve(opts.repo || defaultRepoDir());
   const manifestPath = path.join(repo, "engine-manifest.json");
@@ -1405,10 +1424,20 @@ export async function runPrepare(opts, deps = {}) {
 
   let mode = "UI-only";
   const updatedPlatforms = [];
+  const deferredHosts = [];
+  const profileDowngrades = [];
   let candidateManifest = null;
   let tmpManifestPath = "";
 
   if (opts.updateManifest) {
+    if (deferHost) {
+      const deferredSnipPath = path.join(manifestDir, `${version}-${deferHost}.manifest.json`);
+      if (fs.existsSync(deferredSnipPath)) {
+        throw new Error(
+          `Refusing --defer-host ${deferHost}: manifest snippet ${deferredSnipPath} already exists (cannot both update and defer ${deferHost})`,
+        );
+      }
+    }
     candidateManifest = structuredClone(workManifest);
     candidateManifest.appVersion = version;
     for (const platform of PLATFORMS) {
@@ -1421,11 +1450,44 @@ export async function runPrepare(opts, deps = {}) {
         const curProfile = workManifest?.artifacts?.[platform]?.build?.gnProfile || "default";
         const snipProfile = snippet?.build?.gnProfile || "default";
         if (curProfile === "release" && snipProfile === "default") {
-          throw new Error(`Refusing to downgrade ${platform} gnProfile (${curProfile} -> ${snipProfile}) from ${candidatePath}: 要降档请显式 cut-hosts --gn-profile default 重切后删除旧片段`);
+          if (allowProfileDowngrade === platform) {
+            profileDowngrades.push(platform);
+          } else {
+            throw new Error(
+              `Refusing to downgrade ${platform} gnProfile (${curProfile} -> ${snipProfile}) from ${candidatePath}: pass --allow-profile-downgrade ${platform} if this downgrade is intentional`,
+            );
+          }
         }
         candidateManifest.artifacts = candidateManifest.artifacts || {};
         candidateManifest.artifacts[platform] = snippet;
         updatedPlatforms.push(platform);
+      }
+    }
+    if (deferHost && (updatedPlatforms.length === 0 || updatedPlatforms.includes(deferHost))) {
+      throw new Error(
+        `Refusing --defer-host ${deferHost}: at least one other platform must have a new host snippet in ${manifestDir}`,
+      );
+    }
+    if (deferHost) {
+      if (JSON.stringify(candidateManifest.artifacts?.[deferHost]) !== JSON.stringify(gitBaseManifest.artifacts?.[deferHost])) {
+        throw new Error(
+          `Refusing --defer-host ${deferHost}: working tree engine-manifest.json already differs from HEAD for ${deferHost}`,
+        );
+      }
+      const targetPrefix = `${version}-m${chromiumVersion}/`;
+      for (const platform of updatedPlatforms) {
+        const nextArt = candidateManifest.artifacts?.[platform];
+        const baseArt = gitBaseManifest.artifacts?.[platform];
+        if (!nextArt?.sha256 || nextArt.sha256 === baseArt?.sha256) {
+          throw new Error(
+            `Refusing --defer-host ${deferHost}: updated platform ${platform} has the same sha256 as HEAD`,
+          );
+        }
+        if (typeof nextArt.url !== "string" || !nextArt.url.startsWith(targetPrefix)) {
+          throw new Error(
+            `Refusing --defer-host ${deferHost}: updated platform ${platform} url (${JSON.stringify(nextArt.url)}) must start with "${targetPrefix}"`,
+          );
+        }
       }
     }
     if (updatedPlatforms.length > 0) {
@@ -1441,7 +1503,11 @@ export async function runPrepare(opts, deps = {}) {
       if (recProblems.length === 0) {
         const build = candidateManifest.artifacts[platform].build;
         const drift = engineDrift(repo, build.zanCommit, "HEAD", platform, build.gnProfile || "default");
-        if (drift.length > 0) allProblems.push(`${platform}.engineDrift: ${drift.length} unbuilt file(s): ${drift.join(", ")}`);
+        if (platform === deferHost) {
+          deferredHosts.push({ platform, zanCommit: build.zanCommit, gnProfile: build.gnProfile || "default", driftFiles: drift });
+        } else if (drift.length > 0) {
+          allProblems.push(`${platform}.engineDrift: ${drift.length} unbuilt file(s): ${drift.join(", ")}`);
+        }
       }
     }
     if (allProblems.length > 0) {
@@ -1527,6 +1593,8 @@ export async function runPrepare(opts, deps = {}) {
   return {
     command: "prepare", version, mode, dryRun: Boolean(opts.dryRun),
     manifestUpdated: Boolean(candidateManifest && !opts.dryRun), updatedPlatforms,
+    ...(deferredHosts.length > 0 ? { deferredHosts } : {}),
+    ...(profileDowngrades.length > 0 ? { profileDowngrades } : {}),
     changelogVerified: true, siteChangelogVerified: true,
     freezeCleared, freezePreserved, lockReleaseError, dryRunDispatched, allowChannelMismatch: allowChannelMismatch || null,
   };
@@ -1686,7 +1754,7 @@ export function parseCliArgs(argv) {
     minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", allowArgsChange: false, gnProfile: undefined,
     deadlineMinutes: null, skipFreeze: false,
     externalGithubCoordination: false, dryRun: false,
-    manifestDir: "", updateManifest: false, dispatchDryRun: false, runId: "", allowChannelMismatch: "",
+    manifestDir: "", updateManifest: false, deferHost: "", allowProfileDowngrade: "", dispatchDryRun: false, runId: "", allowChannelMismatch: "",
     confirmPublish: false, revokeGcloud: false, json: false,
   };
   const valueFlags = new Map([
@@ -1694,7 +1762,8 @@ export function parseCliArgs(argv) {
     ["--prev-mac", "prevMac"], ["--prev-win", "prevWin"], ["--baseline-dir", "baselineDir"],
     ["--min-free-gib", "minFreeGib"], ["--allow-open-engine-prs", "allowOpenEnginePrs"],
     ["--gn-profile", "gnProfile"], ["--deadline-minutes", "deadlineMinutes"],
-    ["--manifest-dir", "manifestDir"], ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"],
+    ["--manifest-dir", "manifestDir"], ["--defer-host", "deferHost"], ["--allow-profile-downgrade", "allowProfileDowngrade"],
+    ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"],
   ]);
   const boolFlags = new Map([
     ["--allow-args-change", "allowArgsChange"],
@@ -1720,6 +1789,8 @@ export function parseCliArgs(argv) {
       if (key === "platform") opts[key] = normalizeCutPlatform(val);
       else if (key === "gnProfile") opts[key] = normalizeGnProfile(val);
       else if (key === "deadlineMinutes") opts[key] = normalizeDeadlineMinutes(val);
+      else if (key === "deferHost") opts[key] = normalizePreparePlatformFlag(val, "--defer-host");
+      else if (key === "allowProfileDowngrade") opts[key] = normalizePreparePlatformFlag(val, "--allow-profile-downgrade");
       else opts[key] = key === "minFreeGib" ? Number(val) : val;
     } else if (eq > 0 && valueFlags.has(flagName)) {
       const key = valueFlags.get(flagName);
@@ -1727,6 +1798,8 @@ export function parseCliArgs(argv) {
       if (key === "platform") opts[key] = normalizeCutPlatform(val);
       else if (key === "gnProfile") opts[key] = normalizeGnProfile(val);
       else if (key === "deadlineMinutes") opts[key] = normalizeDeadlineMinutes(val);
+      else if (key === "deferHost") opts[key] = normalizePreparePlatformFlag(val, "--defer-host");
+      else if (key === "allowProfileDowngrade") opts[key] = normalizePreparePlatformFlag(val, "--allow-profile-downgrade");
       else opts[key] = key === "minFreeGib" ? Number(val) : val;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
@@ -1759,7 +1832,14 @@ function formatHuman(result) {
     return lines.join("\n");
   }
   const body = JSON.stringify(result, null, 2);
-  return result.lockReleaseError ? `${body}\nWARNING: failed to release ZAN_RELEASE_CUT_LOCK: ${result.lockReleaseError}` : body;
+  const notes = [];
+  if (result.command === "prepare" && Array.isArray(result.deferredHosts) && result.deferredHosts.length > 0) {
+    notes.push(
+      `NOTE: CHANGELOG 必须用 \`node scripts/release/check-changelog-drift.mjs --emit-post-cut\` 列出该平台（${result.deferredHosts.map((d) => d.platform).join(", ")}）未编入的引擎提交`,
+    );
+  }
+  if (result.lockReleaseError) notes.push(`WARNING: failed to release ZAN_RELEASE_CUT_LOCK: ${result.lockReleaseError}`);
+  return notes.length > 0 ? `${body}\n${notes.join("\n")}` : body;
 }
 
 export async function main(argv = process.argv.slice(2), deps = {}) {
@@ -1773,8 +1853,9 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         "            [--baseline-dir DIR] [--min-free-gib 40] [--allow-open-engine-prs REASON] [--allow-args-change]\n" +
         "            [--gn-profile default|release] [--deadline-minutes N] [--skip-freeze]\n" +
         "            [--external-github-coordination] [--dry-run] [--json]\n" +
-        "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--dispatch-dry-run]\n" +
-        "            [--allow-channel-mismatch REASON] [--dry-run] [--json]\n" +
+        "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--defer-host darwin-arm64|win32-x64]\n" +
+        "            [--allow-profile-downgrade darwin-arm64|win32-x64] [--dispatch-dry-run] [--allow-channel-mismatch REASON]\n" +
+        "            [--dry-run] [--json]\n" +
         "  publish   --run-id ID [--allow-channel-mismatch REASON] [--confirm-publish] [--revoke-gcloud] [--json]",
     );
     return 0;
