@@ -1,7 +1,7 @@
 # SPIKE (never merged): asks a Chromium-family browser on a remote-debugging port what its GPU process reports
-# (DirectComposition, overlays, feature status) and, where it lets a page be opened, the PlayReady lines of its GPU page.
+# (DirectComposition, overlays, feature status).
 # Every line it finds is printed as `GPU_REPORT <label> ...`.
-param([int]$Port = 9333, [string]$Label = "webview2", [string]$GpuUrl = "edge://gpu", [int]$WaitSec = 90)
+param([int]$Port = 9333, [string]$Label = "webview2", [int]$WaitSec = 45)
 $ErrorActionPreference = "Stop"
 function Say([string]$s) { Write-Output ("GPU_REPORT {0} {1}" -f $Label, $s) }
 function Cdp([string]$wsUrl, [string]$method, [string]$paramsJson) {
@@ -48,19 +48,4 @@ try {
     Say ("workarounds=" + (($info.gpu.driverBugWorkarounds) -join ","))
   }
 } catch { Say ("system_info_error " + $_.Exception.Message) }
-try {
-  $target = Invoke-RestMethod -Method Put -Uri ("http://127.0.0.1:$Port/json/new?" + $GpuUrl) -TimeoutSec 10
-  Start-Sleep -Seconds 7
-  $js = "(function(){function T(n,o){if(!n)return;if(n.shadowRoot)T(n.shadowRoot,o);var c=n.childNodes||[];for(var i=0;i<c.length;i++){var k=c[i];if(k.nodeType===3){var t=k.nodeValue.replace(/\s+/g,' ').trim();if(t)o.push(t)}else if(k.nodeType===1&&k.tagName!=='SCRIPT'&&k.tagName!=='STYLE'){T(k,o)}}}var o=[];T(document.documentElement,o);var re=/(playready|hardware drm|hardware secure|media foundation|direct composition|overlay|hdcp|protected video)/i;var h=[];for(var i=0;i<o.length;i++){if(re.test(o[i]))h.push((o[i]+' = '+(o[i+1]||'')).slice(0,300))}return JSON.stringify({url:location.href,chars:o.join(' ').length,hits:h.slice(0,80)})})()"
-  $params = @{ expression = $js; returnByValue = $true } | ConvertTo-Json -Compress
-  $raw = Cdp $target.webSocketDebuggerUrl "Runtime.evaluate" $params
-  $val = ($raw | ConvertFrom-Json).result.result.value
-  if (-not $val) { Say ("gpu_page_failed " + $raw.Substring(0, [Math]::Min(300, $raw.Length))) }
-  else {
-    $page = $val | ConvertFrom-Json
-    Say ("gpu_page url=" + $page.url + " chars=" + $page.chars + " hits=" + $page.hits.Count)
-    foreach ($h in $page.hits) { Say ("page " + $h) }
-  }
-  try { Invoke-RestMethod -Uri ("http://127.0.0.1:$Port/json/close/" + $target.id) -TimeoutSec 5 | Out-Null } catch {}
-} catch { Say ("gpu_page_error " + $_.Exception.Message) }
 Say "done"

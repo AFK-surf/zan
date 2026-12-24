@@ -280,27 +280,38 @@ def _run_lane_a(
         for mode in ("--drm-eme",):
             env_drm = dict(env_r2)
             env_drm["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--remote-debugging-port=9333"
-            report = subprocess.Popen(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                 os.path.join(os.path.dirname(os.path.abspath(__file__)), "drm_gpu_report.ps1")],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-            )
-            rc, out = _run_step([smoke_exec, dll_rel, mode], env=env_drm, cwd=cwd)
-            chunks.append(out)
-            try:
-                rep_out, _ = report.communicate(timeout=120)
-            except subprocess.TimeoutExpired:
-                report.kill()
-                rep_out, _ = report.communicate()
-                rep_out += "\nGPU_REPORT webview2 script_timeout\n"
-            chunks.append("GPU_REPORT_BEGIN\n" + rep_out + "\nGPU_REPORT_END\n")
-            chunks.append(f"smoke_drm_probe {mode} RC={rc}\n")
-            if rc != 0 and os.path.isfile(cdb_path):
-                _, cdb_out = _run_step(
-                    [cdb_path, "-g", "-c", ".lastevent; .exr -1; r; kp 60; lm; q", smoke_exec, dll_rel, mode],
-                    env=env_r2, cwd=cwd,
+            here = os.path.dirname(os.path.abspath(__file__))
+            rep_path = os.path.join(tempfile.gettempdir(), "zan_drm_gpu_report.txt")
+            out_path = os.path.join(tempfile.gettempdir(), "zan_drm_eme_out.txt")
+            with open(rep_path, "w") as rep_file, open(out_path, "w") as out_file:
+                report = subprocess.Popen(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                     os.path.join(here, "drm_gpu_report.ps1")],
+                    stdin=subprocess.DEVNULL, stdout=rep_file, stderr=subprocess.STDOUT,
                 )
-                chunks.append(f"DRM_PROBE_CDB {mode} BEGIN\n{cdb_out}\nDRM_PROBE_CDB {mode} END\n")
+                probe = subprocess.Popen([smoke_exec, dll_rel, mode], env=env_drm, cwd=cwd, stdin=subprocess.DEVNULL,
+                                         stdout=out_file, stderr=subprocess.STDOUT)
+                try:
+                    rc = probe.wait(timeout=300)
+                except subprocess.TimeoutExpired:
+                    probe.kill()
+                    probe.wait()
+                    rc = -300
+                try:
+                    report.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    report.kill()
+                    report.wait()
+                    rep_file.write("\nGPU_REPORT webview2 not_read: the script did not end within its time\n")
+            with open(out_path, errors="replace") as f:
+                out = f.read()
+            with open(rep_path, errors="replace") as f:
+                rep_out = f.read()
+            if "GPU_REPORT" not in rep_out:
+                rep_out += "\nGPU_REPORT webview2 not_read: the script printed nothing\n"
+            print(out, flush=True)
+            print("GPU_REPORT_BEGIN\n" + rep_out + "\nGPU_REPORT_END", flush=True)
+            print(f"smoke_drm_probe {mode} RC={rc}", flush=True)
 
         env_r3 = _clean_env(clean_env, set_vars={"INVAR_ALLOW_OPAQUE_CLEAR": "1"}, unset_vars=("INVAR_NO_DCOMP",))
         rc, out = _timed_step(timings, "smoke_r3", [smoke_exec, dll_rel], env=env_r3, cwd=cwd)
