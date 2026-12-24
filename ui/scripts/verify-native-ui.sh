@@ -323,33 +323,62 @@ if [ "$STEPS" = offline ]; then
   exit 0
 fi
 
-# Only this branch writes to the Pion cache once the production library is ready.
-test_ui_package() {
-  if [ -n "${ZAN_REACH_DIR:-}" ]; then
-    python3 -B ui/scripts/pion_reach_cache.py "$PIONC" "$1"
+# Internal state only; never honor an external env var for early zan_shell overlap.
+zan_shell_early_pid=""
+zan_early_nice=0
+_zse_child=""
+
+run_maybe_nice() {
+  if [ "${zan_early_nice:-0}" = 1 ]; then
+    local _rc=0
+    nice -n 10 "$@" &
+    _zse_child=$!
+    wait "$_zse_child" || _rc=$?
+    _zse_child=""
+    return "$_rc"
   else
-    "$PIONC" test "ui/packages/$1"
+    "$@"
   fi
 }
 
+# Only this branch writes to the Pion cache once the production library is ready.
+test_ui_package() {
+  local pkg="$1" inv_out="${2:-}"
+  local -a cmd
+  if [ -n "${ZAN_REACH_DIR:-}" ]; then
+    cmd=(python3 -B ui/scripts/pion_reach_cache.py "$PIONC" "$pkg")
+  else
+    cmd=("$PIONC" test "ui/packages/$pkg")
+  fi
+  if [ -n "$inv_out" ]; then
+    cmd=(env "ZAN_RUNTIME_INVENTORY_OUT=$inv_out" "${cmd[@]}")
+  fi
+  run_maybe_nice "${cmd[@]}"
+}
+
 t_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( SECONDS * 1000 )); }
+
+run_zan_shell_and_trace() {
+  local label="${1:-}" suffix="" _t _inv=""
+  [ -z "$label" ] || suffix=" ($label)"
+  [ "${ZAN_BUILD_TRACE:-0}" != 1 ] || _inv="$SELF_DIR/inventory.tsv"
+  _t="$(t_ms)"
+  test_ui_package zan_shell "$_inv"
+  echo "[timing] pion_test_zan_shell: $(( $(t_ms) - _t ))ms${suffix}"
+  if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
+    _t="$(t_ms)"
+    run_maybe_nice python3 -B ui/scripts/real_browser/build_trace.py --inventory "$SELF_DIR/inventory.tsv"
+    echo "[timing] pion_test_build_trace: $(( $(t_ms) - _t ))ms${suffix}"
+  fi
+}
 
 run_pion_tests() {
   local _t
   _t="$(t_ms)"
   (cd "$ROOT" && test_ui_package shell_ui)
   echo "[timing] pion_test_shell_ui: $(( $(t_ms) - _t ))ms"
-  _t="$(t_ms)"
-  if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
-    (cd "$ROOT" && ZAN_RUNTIME_INVENTORY_OUT="$SELF_DIR/inventory.tsv" test_ui_package zan_shell)
-  else
-    (cd "$ROOT" && test_ui_package zan_shell)
-  fi
-  echo "[timing] pion_test_zan_shell: $(( $(t_ms) - _t ))ms"
-  if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
-    _t="$(t_ms)"
-    (cd "$ROOT" && python3 -B ui/scripts/real_browser/build_trace.py --inventory "$SELF_DIR/inventory.tsv")
-    echo "[timing] pion_test_build_trace: $(( $(t_ms) - _t ))ms"
+  if [ -z "$zan_shell_early_pid" ]; then
+    (cd "$ROOT" && run_zan_shell_and_trace "")
   fi
   if [ "${ZAN_RUN_UPDATER_TESTS:-0}" = 1 ]; then
     _t="$(t_ms)"
@@ -368,7 +397,30 @@ else
   LEAK_BIN="$(mktemp -t zan_appkit_leak_gate.XXXXXX)"
   SELF_DIR="$(mktemp -d -t zan_leak_self_check.XXXXXX)"
   # Drain all background jobs before removing scratch dirs, even on early failure.
-  trap 'wait 2>/dev/null || true; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
+  # Pion git/checkouts/*.ro dirs are 0555/0444; restore u+w on our clone before rm -rf so non-root runners clean cleanly.
+  stop_zan_shell_early() {
+    local pid="${zan_shell_early_pid:-}"
+    case "$pid" in
+      ''|*[!0-9]*|0) ;;
+      *)
+        kill -TERM "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        zan_shell_early_pid=""
+        ;;
+    esac
+  }
+  cleanup_cas_clone() {
+    local clone="$SELF_DIR/pion-cas-zan-shell"
+    if [ -d "$clone" ] && [ ! -L "$clone" ]; then
+      chmod -R u+w "$clone" || echo "WARN: chmod -R u+w failed for $clone" >&2
+    fi
+    if [ -e "$clone" ] || [ -L "$clone" ]; then
+      rm -rf "$clone" || echo "WARN: rm -rf failed for $clone" >&2
+    fi
+  }
+  trap 'stop_zan_shell_early; exit 143' TERM
+  trap 'stop_zan_shell_early; exit 130' INT
+  trap 'stop_zan_shell_early; wait 2>/dev/null || true; cleanup_cas_clone; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
 
   # On macOS CI (--macos-only skips step 1b), auto-discover and run all arc_import_*_test.cc harnesses
   # (including real Chrome v10+v11 CommonCrypto+sqlite3, Safari CoreFoundation, and header-compat suites)
@@ -489,8 +541,8 @@ PY
   ) >"$SELF_DIR/mac-gpu.out" 2>&1 &
   GPU_PID=$!
 
-  # The two harnesses build beside the cdylibs (they only link libzan_invar_shell.dylib at run time).
-  # Cache object compiles only; keep links uncached.
+  # The two AppKit harnesses and all 7 remote_test.sh harnesses only dlopen dylibs at run time,
+  # so compile/link them alongside the cdylib builds (caching object compiles only).
   (
     set -euo pipefail
     cd "$ROOT"
@@ -509,6 +561,9 @@ PY
     clang -fobjc-arc -O2 "$SELF_DIR/appkit_leak_gate.o" -framework Cocoa -framework QuartzCore -o "$LEAK_BIN"
   ) &
   LEAK_CC=$!
+  bash "$ROOT/ui/scripts/remote_test.sh" --build-only "$SELF_DIR/remote-harnesses" \
+    >"$SELF_DIR/remote-build.out" 2>&1 &
+  REMOTE_BUILD_PID=$!
 
   # Keep Pion builds strictly serial so PION_CACHE_DIR has a single writer.
   T_REMOTE_BUILD_MS="$(t_ms)"
@@ -526,9 +581,14 @@ PY
   wait "$SMOKE_CC" || SMOKE_CC_RC=$?
   LEAK_CC_RC=0
   wait "$LEAK_CC" || LEAK_CC_RC=$?
-  echo "[timing] harness_cc_tail: $(( $(t_ms) - T_CC_WAIT_MS ))ms"
-  if [ "$REMOTE_RC" != 0 ] || [ "$CDYLIB_RC" != 0 ] || [ "$SMOKE_CC_RC" != 0 ] || [ "$LEAK_CC_RC" != 0 ]; then
-    echo "ERROR: build failed (remote exit $REMOTE_RC, cdylib exit $CDYLIB_RC, appkit_smoke.m exit $SMOKE_CC_RC, appkit_leak_gate.m exit $LEAK_CC_RC)" >&2
+  REMOTE_BUILD_RC=0
+  wait "$REMOTE_BUILD_PID" || REMOTE_BUILD_RC=$?
+  echo "[timing] harness_cc_tail: $(( $(t_ms) - T_CC_WAIT_MS ))ms (remote_build_rc=$REMOTE_BUILD_RC)"
+  if [ "$REMOTE_BUILD_RC" != 0 ]; then
+    cat "$SELF_DIR/remote-build.out" 2>/dev/null || true
+  fi
+  if [ "$REMOTE_RC" != 0 ] || [ "$CDYLIB_RC" != 0 ] || [ "$SMOKE_CC_RC" != 0 ] || [ "$LEAK_CC_RC" != 0 ] || [ "$REMOTE_BUILD_RC" != 0 ]; then
+    echo "ERROR: build failed (remote exit $REMOTE_RC, cdylib exit $CDYLIB_RC, appkit_smoke.m exit $SMOKE_CC_RC, appkit_leak_gate.m exit $LEAK_CC_RC, remote_test --build-only exit $REMOTE_BUILD_RC)" >&2
     exit 1
   fi
 
@@ -551,6 +611,49 @@ PY
   if [ "$LEAK_LONG" != "0" ] && [ "$LEAK_LONG" != "1" ]; then
     echo "ERROR: ZAN_LEAK_LONG=$LEAK_LONG is not 0 or 1" >&2
     exit 1
+  fi
+
+  # On non-main GitHub Actions PR/MQ/dispatch Darwin runs (where pion-cas is never saved), APFS CoW-clone
+  # PION_CACHE_DIR right after emit_cdylib finishes (zero 3-core contention with build-mac-remote, GPU,
+  # clang harnesses, or emit_cdylib) and run single-core zan_shell (plus build_trace.py when due) at
+  # nice -n 10 beside run_pion_tests, remote_test.sh, and remote_gpu_replay while keeping the real
+  # PION_CACHE_DIR single-writer.
+  case "${GITHUB_EVENT_NAME:-}" in
+    pull_request|merge_group|workflow_dispatch) _zan_early_event=1 ;;
+    *) _zan_early_event=0 ;;
+  esac
+  if [ "${CI:-}" = "true" ] && [ "${GITHUB_ACTIONS:-}" = "true" ] \
+    && [ "${GITHUB_REF:-}" != "refs/heads/main" ] && [ "$_zan_early_event" = 1 ] \
+    && [ -n "${PION_CACHE_DIR:-}" ] && [ -d "$PION_CACHE_DIR" ]; then
+    T_CLONE_MS="$(t_ms)"
+    if cp -cR "$PION_CACHE_DIR" "$SELF_DIR/pion-cas-zan-shell"; then
+      echo "[timing] zan_shell_cas_clone: $(( $(t_ms) - T_CLONE_MS ))ms"
+      (
+        set -euo pipefail
+        cd "$ROOT"
+        export PION_CACHE_DIR="$SELF_DIR/pion-cas-zan-shell"
+        zan_early_nice=1
+        _zse_child=""
+        _zse_stop() {
+          case "${_zse_child:-}" in
+            ''|*[!0-9]*|0) ;;
+            *)
+              kill -TERM "$_zse_child" 2>/dev/null || true
+              wait "$_zse_child" 2>/dev/null || true
+              _zse_child=""
+              ;;
+          esac
+        }
+        trap '_zse_stop; exit 143' TERM
+        trap '_zse_stop; exit 130' INT
+        trap '_zse_stop' EXIT
+        run_zan_shell_and_trace early
+      ) >"$SELF_DIR/zan-shell.out" 2>&1 &
+      zan_shell_early_pid=$!
+    else
+      cleanup_cas_clone
+      echo "[timing] zan_shell_cas_clone: failed after $(( $(t_ms) - T_CLONE_MS ))ms (falling back to serial)"
+    fi
   fi
 
   # Overlap Pion tests, appkit_smoke (mostly waiting in pump()), and the 14 leak-gate self-checks,
@@ -637,7 +740,7 @@ PY
   # remote_test.sh only needs libzan_invar_gpu.dylib for its final replay step; defer that replay until GPU_PID finishes.
   T_RT_MS="$(t_ms)"
   REMOTE_TEST_RC=0
-  ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu" ZAN_REMOTE_DEFER_PRESENT="$SELF_DIR/little_zan_present_test" bash "$ROOT/ui/scripts/remote_test.sh" || REMOTE_TEST_RC=$?
+  ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu" ZAN_REMOTE_HARNESS_DIR="$SELF_DIR/remote-harnesses" ZAN_REMOTE_DEFER_PRESENT="$SELF_DIR/little_zan_present_test" bash "$ROOT/ui/scripts/remote_test.sh" || REMOTE_TEST_RC=$?
   [ -z "${T_RT_MS:-}" ] || echo "[timing] remote_test: $(( $(t_ms) - T_RT_MS ))ms (rc=$REMOTE_TEST_RC)"
 
   # Ensure libzan_invar_gpu.dylib build + export check + mac_gpu_test.sh succeeded before running the deferred remote GPU
@@ -708,6 +811,18 @@ PY
   wait "$PION_TEST_PID" || PION_TEST_RC=$?
   echo "[timing] pion_tests_tail: $(( $(t_ms) - T_PION_MS ))ms (rc=$PION_TEST_RC)"
   cat "$SELF_DIR/pion-tests.out" 2>/dev/null || true
+  if [ -n "$zan_shell_early_pid" ]; then
+    T_ZSH_MS="$(t_ms)"
+    ZAN_SHELL_RC=0
+    wait "$zan_shell_early_pid" || ZAN_SHELL_RC=$?
+    zan_shell_early_pid=""
+    echo "[timing] zan_shell_early_tail: $(( $(t_ms) - T_ZSH_MS ))ms (rc=$ZAN_SHELL_RC)"
+    cat "$SELF_DIR/zan-shell.out" 2>/dev/null || true
+    if [ "$PION_TEST_RC" = 0 ] && [ "$ZAN_SHELL_RC" != 0 ]; then
+      echo "ERROR: early zan_shell Pion tests failed (exit $ZAN_SHELL_RC)" >&2
+      exit "$ZAN_SHELL_RC"
+    fi
+  fi
   if [ "$PION_TEST_RC" != 0 ]; then
     echo "ERROR: Pion tests failed (exit $PION_TEST_RC)" >&2
     exit "$PION_TEST_RC"
