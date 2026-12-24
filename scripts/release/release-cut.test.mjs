@@ -3037,3 +3037,316 @@ describe("release-cut publish", () => {
     assert.equal(resRevokeErr.revokeError, "revoke network error");
   });
 });
+
+describe("release-cut --gn-profile and --deadline-minutes", () => {
+  const testPioncTmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-release-cut-profile-pionc-"));
+  const testPioncBin = path.join(testPioncTmp, process.platform === "win32" ? "pionc.exe" : "pionc2");
+  fs.writeFileSync(testPioncBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  after(() => fs.rmSync(testPioncTmp, { recursive: true, force: true }));
+  const validEnv = { CLOUDFLARE_ACCOUNT_ID: "acct-test", ZAN_ENGINE_CF_API_TOKEN: "tok-test", PIONC: testPioncBin };
+  const plentyDisk = () => 80 * 1024 ** 3;
+
+  it("plan --gn-profile release detects profile drift and rejects unsupported profile", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      const run = (cmd, args) => {
+        if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") return graphqlPrsResponse([]);
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      };
+
+      const res = await runPlan({ repo: fx.repo, gnProfile: "release" }, { run });
+      assert.equal(res.channel, "Full-Host");
+      assert.deepEqual(res.driftedPlatforms, ["darwin-arm64", "win32-x64"]);
+      for (const p of ["darwin-arm64", "win32-x64"]) {
+        assert.equal(res.platforms[p].status, "drift");
+        assert.equal(res.platforms[p].drift[0], "gnProfile default -> release");
+      }
+
+      assert.throws(() => parseCliArgs(["plan", "--gn-profile", "bogus"]), /Unsupported --gn-profile/);
+      assert.throws(() => parseCliArgs(["cut-hosts", "--version", "0.5.14", "--gn-profile="]), /Unsupported --gn-profile/);
+      assert.throws(() => parseCliArgs(["cut-hosts", "--version", "0.5.14", "--deadline-minutes", "0"]), /Invalid --deadline-minutes/);
+      assert.throws(() => parseCliArgs(["cut-hosts", "--version", "0.5.14", "--deadline-minutes", "-3"]), /Invalid --deadline-minutes/);
+      const parsed = parseCliArgs(["cut-hosts", "--version", "0.5.14", "--gn-profile", "release", "--deadline-minutes", "58"]);
+      assert.equal(parsed.opts.gnProfile, "release");
+      assert.equal(parsed.opts.deadlineMinutes, 58);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("cut-hosts forwards --gn-profile release and --deadline-minutes, and never reuses a default snippet under release", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      writeFile(fx.repo, "engine/gn/profiles/release.gn", "is_official_build = true\nsymbol_level = 1\n");
+      const winCfgPath = path.join(fx.repo, "engine", "gcp", "win-release.json");
+      const winCfg = JSON.parse(fs.readFileSync(winCfgPath, "utf8"));
+      winCfg.releaseSnapshot = "zan-linux-win-m159-release-warm-test";
+      fs.writeFileSync(winCfgPath, JSON.stringify(winCfg, null, 2));
+      git(fx.repo, ["add", "engine/gn/profiles/release.gn", "engine/gcp/win-release.json"]);
+      git(fx.repo, ["commit", "-q", "-m", "feat(engine): add release profile"]);
+      fx.headSha = git(fx.repo, ["rev-parse", "HEAD"]);
+      git(fx.repo, ["update-ref", "refs/remotes/origin/main", fx.headSha]);
+
+      const outDir = path.join(fx.tmp, "out-release-profile");
+      fs.mkdirSync(outDir, { recursive: true });
+
+      // Seed a promoted `default` Mac snippet for 0.5.14; requesting `--gn-profile release` must NOT reuse it.
+      const staleDefaultMac = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+      fs.writeFileSync(path.join(outDir, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(staleDefaultMac, null, 2));
+
+      const macArgsSeen = [];
+      const winArgsSeen = [];
+      const uploaded = new Map();
+
+      const run = (cmd, args, opts) => {
+        if (cmd === "git") {
+          if (args.includes("ls-remote")) return `${fx.headSha}\trefs/heads/main\n`;
+          return execFileSync(cmd, args, { encoding: "utf8", ...opts, env: { ...process.env, ...opts?.env, PATH: process.env.PATH } });
+        }
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        if (cmd === "gcloud" && args[0] === "config" && args[1] === "list") {
+          return JSON.stringify({ core: { account: "operator@example.com" }, auth: {} });
+        }
+        if (cmd === "gcloud" && args[0] === "auth" && args[1] === "list") {
+          return JSON.stringify([{ account: "operator@example.com", status: "ACTIVE" }]);
+        }
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          macArgsSeen.push(args);
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          const snip = {
+            ...makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC),
+            build: recordFor(fx.repo, fx.headSha, "darwin-arm64", SHA_MAC_2, "receipt", "release"),
+          };
+          fs.writeFileSync(manifestOut, JSON.stringify(snip));
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+          for (let i = 0; i < args.length; i++) {
+            if (args[i] === "--file" && args[i + 1]) {
+              const r2Key = args[i + 1].slice(args[i + 1].lastIndexOf(":") + 1);
+              uploaded.set(`https://engine.zan.bz/${r2Key}`, 123456);
+            }
+          }
+          return "[]";
+        }
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          winArgsSeen.push(args);
+          const stageDir = args[args.indexOf("--out-dir") + 1];
+          const snip = {
+            ...makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN),
+            build: recordFor(fx.repo, fx.headSha, "win32-x64", SHA_WIN_2, "receipt", "release"),
+          };
+          uploaded.set(`https://engine.zan.bz/${snip.url}`, snip.size);
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(snip));
+          return "";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      };
+
+      const fetchImpl = async (url) => {
+        if (!uploaded.has(url)) return { status: 404, body: { cancel: async () => {} } };
+        return {
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(uploaded.get(url)) : null) },
+          body: { cancel: async () => {} },
+        };
+      };
+
+      const res = await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir, gnProfile: "release", deadlineMinutes: 58 },
+        { run, getFreeBytes: plentyDisk, fetchImpl, env: validEnv, nowSec: () => 1700000900 },
+      );
+
+      assert.equal(macArgsSeen.length, 1, "must rebuild darwin-arm64 instead of reusing default snippet");
+      assert.equal(winArgsSeen.length, 1);
+      assert.ok(macArgsSeen[0].includes("--gn-profile") && macArgsSeen[0][macArgsSeen[0].indexOf("--gn-profile") + 1] === "release");
+      assert.ok(winArgsSeen[0].includes("--gn-profile") && winArgsSeen[0][winArgsSeen[0].indexOf("--gn-profile") + 1] === "release");
+      assert.ok(winArgsSeen[0].includes("--deadline-minutes") && winArgsSeen[0][winArgsSeen[0].indexOf("--deadline-minutes") + 1] === "58");
+      assert.equal(res.artifacts["darwin-arm64"].reused, false);
+      assert.equal(res.artifacts["darwin-arm64"].snippet.build.gnProfile, "release");
+      assert.equal(res.artifacts["win32-x64"].snippet.build.gnProfile, "release");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("preserves per-platform recorded gnProfile when --gn-profile is omitted, allows explicit downgrade, rejects unset releaseSnapshot before gcloud, and guards prepare against silent downgrade", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      // Create a mixed manifest: darwin-arm64=release, win32-x64=default, then add an engine drift commit.
+      writeFile(fx.repo, "engine/gn/profiles/release.gn", "is_official_build = true\nsymbol_level = 1\n");
+      git(fx.repo, ["add", "engine/gn/profiles/release.gn"]);
+      git(fx.repo, ["commit", "-q", "-m", "feat(engine): add release profile"]);
+      const pinSha = git(fx.repo, ["rev-parse", "HEAD"]);
+
+      const mPath = path.join(fx.repo, "engine-manifest.json");
+      const m = JSON.parse(fs.readFileSync(mPath, "utf8"));
+      m.artifacts["darwin-arm64"].build = recordFor(fx.repo, pinSha, "darwin-arm64", SHA_MAC_1, "receipt", "release");
+      m.artifacts["win32-x64"].build = recordFor(fx.repo, pinSha, "win32-x64", SHA_WIN_1, "receipt", "default");
+      fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+      git(fx.repo, ["add", "engine-manifest.json"]);
+      git(fx.repo, ["commit", "-q", "-m", "chore(release): pin mixed mac=release win=default"]);
+
+      writeFile(fx.repo, "engine/overlay/chrome/browser/ui/zan/stub.cc", "// v3 engine drift\n");
+      git(fx.repo, ["add", "engine/overlay/chrome/browser/ui/zan/stub.cc"]);
+      git(fx.repo, ["commit", "-q", "-m", "fix(engine): overlay drift"]);
+      fx.headSha = git(fx.repo, ["rev-parse", "HEAD"]);
+      git(fx.repo, ["update-ref", "refs/remotes/origin/main", fx.headSha]);
+
+      // 1) plan without --gn-profile reports each platform's recorded profile with no gnProfile drift entry.
+      const planRes = await runPlan(
+        { repo: fx.repo },
+        { run: (cmd, args) => (cmd === "gh" && args[1] === "graphql" ? graphqlPrsResponse([]) : "") },
+      );
+      assert.equal(planRes.platforms["darwin-arm64"].gnProfile, "release");
+      assert.equal(planRes.platforms["win32-x64"].gnProfile, "default");
+      assert.equal(planRes.platforms["darwin-arm64"].drift.some((d) => d.startsWith("gnProfile ")), false);
+      assert.equal(planRes.platforms["win32-x64"].drift.some((d) => d.startsWith("gnProfile ")), false);
+
+      // 2) plan with explicit --gn-profile default surfaces gnProfile release -> default drift on darwin-arm64.
+      const downgradePlan = await runPlan(
+        { repo: fx.repo, gnProfile: "default" },
+        { run: (cmd, args) => (cmd === "gh" && args[1] === "graphql" ? graphqlPrsResponse([]) : "") },
+      );
+      assert.equal(downgradePlan.platforms["darwin-arm64"].drift[0], "gnProfile release -> default");
+      assert.equal(downgradePlan.platforms["darwin-arm64"].gnProfile, "default");
+      assert.equal(downgradePlan.platforms["win32-x64"].drift.some((d) => d.startsWith("gnProfile ")), false);
+
+      // 3) cut-hosts rejects --win-save-snapshot / --win-cold-from-default-snapshot and fails before gcloud when win releaseSnapshot is unset.
+      assert.equal(parseCliArgs(["cut-hosts", "--version", "0.5.14"]).opts.gnProfile, undefined);
+      assert.throws(() => parseCliArgs(["cut-hosts", "--version", "0.5.14", "--win-save-snapshot", "x"]), /not allowed/);
+      assert.throws(() => parseCliArgs(["cut-hosts", "--version", "0.5.14", "--win-cold-from-default-snapshot"]), /not allowed/);
+
+      let gcloudCallsOnMissingSnap = 0;
+      await assert.rejects(
+        () =>
+          runCutHosts(
+            { repo: fx.repo, version: "0.5.14", platform: "win32-x64", gnProfile: "release", outDir: path.join(fx.tmp, "out-no-snap") },
+            {
+              run: (cmd, args, opts) => {
+                if (cmd === "git") {
+                  if (args.includes("ls-remote")) return `${fx.headSha}\trefs/heads/main\n`;
+                  return execFileSync(cmd, args, { encoding: "utf8", ...opts, env: { ...process.env, ...opts?.env, PATH: process.env.PATH } });
+                }
+                if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+                if (cmd === "gcloud") {
+                  gcloudCallsOnMissingSnap++;
+                  throw new Error("gcloud must not be called when releaseSnapshot is unset");
+                }
+                return "";
+              },
+              getFreeBytes: plentyDisk,
+              env: validEnv,
+            },
+          ),
+        /releaseSnapshot.*unset/,
+      );
+      assert.equal(gcloudCallsOnMissingSnap, 0);
+
+      // 4) cut-hosts without --gn-profile on mixed manifest keeps mac=release and win=default.
+      const macArgs = [];
+      const winArgs = [];
+      const uploaded = new Map();
+      const makeRunner = (macProfileExpected, winProfileExpected) => (cmd, args, opts) => {
+        if (cmd === "git") {
+          if (args.includes("ls-remote")) return `${fx.headSha}\trefs/heads/main\n`;
+          return execFileSync(cmd, args, { encoding: "utf8", ...opts, env: { ...process.env, ...opts?.env, PATH: process.env.PATH } });
+        }
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) return "";
+        if (cmd === "gh" && args[0] === "variable") return "";
+        if (cmd === "gcloud" && args[0] === "config" && args[1] === "list") return JSON.stringify({ core: { account: "operator@example.com" }, auth: {} });
+        if (cmd === "gcloud" && args[0] === "auth" && args[1] === "list") return JSON.stringify([{ account: "operator@example.com", status: "ACTIVE" }]);
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          macArgs.push(args);
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          const snip = {
+            ...makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC),
+            build: recordFor(fx.repo, fx.headSha, "darwin-arm64", SHA_MAC_2, "receipt", macProfileExpected),
+          };
+          fs.writeFileSync(manifestOut, JSON.stringify(snip));
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("upload-engine-r2.mjs")) {
+          for (let i = 0; i < args.length; i++) {
+            if (args[i] === "--file" && args[i + 1]) {
+              const r2Key = args[i + 1].slice(args[i + 1].lastIndexOf(":") + 1);
+              uploaded.set(`https://engine.zan.bz/${r2Key}`, 123456);
+            }
+          }
+          return "[]";
+        }
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          winArgs.push(args);
+          const stageDir = args[args.indexOf("--out-dir") + 1];
+          const snip = {
+            ...makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN),
+            build: recordFor(fx.repo, fx.headSha, "win32-x64", SHA_WIN_2, "receipt", winProfileExpected),
+          };
+          uploaded.set(`https://engine.zan.bz/${snip.url}`, snip.size);
+          fs.writeFileSync(path.join(stageDir, "win32-x64.manifest.json"), JSON.stringify(snip));
+          return "";
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      };
+      const fetchImpl = async (url) => {
+        if (!uploaded.has(url)) return { status: 404, body: { cancel: async () => {} } };
+        return { status: 200, headers: { get: (k) => (k.toLowerCase() === "content-length" ? String(uploaded.get(url)) : null) }, body: { cancel: async () => {} } };
+      };
+
+      await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-mixed") },
+        { run: makeRunner("release", "default"), getFreeBytes: plentyDisk, fetchImpl, env: validEnv, nowSec: () => 1700000950 },
+      );
+      assert.equal(macArgs.length, 1);
+      assert.equal(winArgs.length, 1);
+      assert.ok(macArgs[0].includes("--gn-profile") && macArgs[0][macArgs[0].indexOf("--gn-profile") + 1] === "release");
+      assert.equal(winArgs[0].includes("--gn-profile"), false, "win recorded as default must not pass --gn-profile");
+
+      // 5) Explicit downgrade --gn-profile default --platform darwin-arm64 runs Mac without --gn-profile.
+      macArgs.length = 0;
+      uploaded.clear();
+      await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", gnProfile: "default", outDir: path.join(fx.tmp, "out-downgrade") },
+        { run: makeRunner("default", "default"), getFreeBytes: plentyDisk, fetchImpl, env: validEnv, nowSec: () => 1700000951 },
+      );
+      assert.equal(macArgs.length, 1);
+      assert.equal(macArgs[0].includes("--gn-profile"), false);
+
+      // 6) prepare --update-manifest rejects release -> default downgrade snippet, and accepts default -> release upgrade snippet.
+      const prepDirDown = path.join(fx.tmp, "prep-down");
+      fs.mkdirSync(prepDirDown, { recursive: true });
+      const macDefaultSnip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+      fs.writeFileSync(path.join(prepDirDown, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(macDefaultSnip, null, 2));
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", manifestDir: prepDirDown, updateManifest: true, dryRun: true }, { run: () => "" }),
+        /Refusing to downgrade darwin-arm64 gnProfile \(release -> default\)/,
+      );
+
+      const prepDirUp = path.join(fx.tmp, "prep-up");
+      fs.mkdirSync(prepDirUp, { recursive: true });
+      const macReleaseSnip = {
+        ...makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC),
+        build: recordFor(fx.repo, fx.headSha, "darwin-arm64", SHA_MAC_2, "receipt", "release"),
+      };
+      const winReleaseSnip = {
+        ...makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN),
+        build: recordFor(fx.repo, fx.headSha, "win32-x64", SHA_WIN_2, "receipt", "release"),
+      };
+      fs.writeFileSync(path.join(prepDirUp, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(macReleaseSnip, null, 2));
+      fs.writeFileSync(path.join(prepDirUp, "0.5.14-win32-x64.manifest.json"), JSON.stringify(winReleaseSnip, null, 2));
+      const prepUpRes = await runPrepare(
+        { repo: fx.repo, version: "0.5.14", manifestDir: prepDirUp, updateManifest: true, dryRun: true },
+        { run: () => "" },
+      );
+      assert.equal(prepUpRes.mode, "Full-Host");
+      assert.deepEqual(prepUpRes.updatedPlatforms, ["darwin-arm64", "win32-x64"]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+});

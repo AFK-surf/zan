@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+import { mergeArgs, profileFiles } from "./gen-args.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -26,6 +27,27 @@ test("macOS framework is stripped: mac.gn turns stripping on for the non-officia
   const gnDir = path.join(scriptDir, "..", "gn");
   assert.match(fs.readFileSync(path.join(gnDir, "mac.gn"), "utf8"), /^enable_stripping = true$/m);
   assert.match(fs.readFileSync(path.join(gnDir, "common.gn"), "utf8"), /^is_official_build = false$/m);
+});
+
+test("release GN profile enables official PGO/ThinLTO and symbol_level = 1 without changing common.gn", () => {
+  const gnDir = path.join(scriptDir, "..", "gn");
+  const common = fs.readFileSync(path.join(gnDir, "common.gn"), "utf8");
+  assert.match(common, /^is_official_build = false$/m);
+
+  for (const [platform, platformFlag] of [
+    ["mac", /^enable_stripping = true$/m],
+    ["win", /^enable_separate_renderer_binary = false$/m],
+  ]) {
+    const plat = fs.readFileSync(path.join(gnDir, `${platform}.gn`), "utf8");
+    const profiles = profileFiles("release", platform)
+      .filter((f) => fs.existsSync(path.join(gnDir, f)))
+      .map((f) => fs.readFileSync(path.join(gnDir, f), "utf8"));
+    const merged = mergeArgs(common, plat, profiles);
+    assert.match(merged, /^is_official_build = true$/m, `${platform} release must enable is_official_build = true`);
+    assert.doesNotMatch(merged, /^is_official_build = false$/m, `${platform} release must override is_official_build`);
+    assert.match(merged, /^symbol_level = 1$/m, `${platform} release must set symbol_level = 1`);
+    assert.match(merged, platformFlag, `${platform} release must preserve platform flag`);
+  }
 });
 
 test("Windows branding overlay: win.gn selects a placeholder-free Zan BRANDING and chromium.ico is the Zan icon", () => {

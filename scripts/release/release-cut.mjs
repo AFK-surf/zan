@@ -10,6 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ENGINE_INPUTS,
+  GN_PROFILES,
   PLATFORMS,
   checkRebinding,
   checkRecord,
@@ -56,11 +57,11 @@ const FORBIDDEN_GCLOUD_ENV_VARS = [
 ];
 const VALID_CUT_PLATFORMS = new Set(["all", ...PLATFORMS]);
 const ALLOWED_FLAGS = {
-  plan: new Set(["--repo", "--head", "--json"]),
+  plan: new Set(["--repo", "--head", "--gn-profile", "--json"]),
   "cut-hosts": new Set([
     "--repo", "--version", "--platform", "--out-dir", "--prev-mac", "--prev-win", "--baseline-dir",
-    "--min-free-gib", "--allow-open-engine-prs", "--allow-args-change", "--skip-freeze", "--external-github-coordination",
-    "--dry-run", "--json",
+    "--min-free-gib", "--allow-open-engine-prs", "--allow-args-change", "--gn-profile", "--deadline-minutes",
+    "--skip-freeze", "--external-github-coordination", "--dry-run", "--json",
   ]),
   prepare: new Set([
     "--repo", "--version", "--manifest-dir", "--update-manifest", "--dispatch-dry-run",
@@ -213,6 +214,20 @@ function normalizeCutPlatform(raw) {
   return clean;
 }
 
+function normalizeGnProfile(raw) {
+  if (raw === undefined) return "default";
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (!GN_PROFILES.includes(clean)) throw new Error(`Unsupported --gn-profile ${JSON.stringify(raw)} (expected ${GN_PROFILES.join(" or ")})`);
+  return clean;
+}
+
+function normalizeDeadlineMinutes(raw) {
+  if (raw === undefined || raw === null) return null;
+  const str = String(raw).trim();
+  if (!/^[1-9]\d*$/.test(str)) throw new Error(`Invalid --deadline-minutes: ${JSON.stringify(raw)} (must be a positive integer)`);
+  return Number(str);
+}
+
 function defaultGetFreeBytes(targetDir) {
   let probe = path.resolve(targetDir);
   while (!fs.existsSync(probe)) {
@@ -298,28 +313,32 @@ export function classifyOpenPrs(prs, engineInputs = ENGINE_INPUTS) {
   return buckets;
 }
 
-export function computePlatformDrifts(repo, manifest, head = "HEAD") {
+export function computePlatformDrifts(repo, manifest, head = "HEAD", targetGnProfile = null) {
   const headPin = JSON.parse(showAt(repo, head, "engine-manifest.json")).chromiumCommit;
   const results = {};
   for (const platform of PLATFORMS) {
     const build = manifest?.artifacts?.[platform]?.build;
     if (!build || typeof build.zanCommit !== "string" || !build.zanCommit) {
       results[platform] = {
-        platform, status: "unrecorded", zanCommit: null, gnProfile: "default", drift: [], hasDrift: true,
+        platform, status: "unrecorded", zanCommit: null, gnProfile: targetGnProfile || "default", drift: [], hasDrift: true,
         problems: [{ field: "build", detail: "missing build record" }],
       };
       continue;
     }
     ensureCommit(repo, build.zanCommit, { fetch: false });
     const problems = checkRecord(repo, manifest, platform);
-    const gnProfile = build.gnProfile || "default";
-    const drift = engineDrift(repo, build.zanCommit, head, platform, gnProfile);
+    const currentProfile = build.gnProfile || "default";
+    const effectiveProfile = targetGnProfile || currentProfile;
+    const drift = engineDrift(repo, build.zanCommit, head, platform, effectiveProfile);
     if (headPin && build.chromiumCommit && headPin !== build.chromiumCommit) {
       drift.unshift(`Chromium pin ${build.chromiumCommit} -> ${headPin}`);
     }
+    if (targetGnProfile && currentProfile !== targetGnProfile) {
+      drift.unshift(`gnProfile ${currentProfile} -> ${targetGnProfile}`);
+    }
     results[platform] = {
       platform, status: problems.length ? "invalid" : drift.length ? "drift" : "current",
-      zanCommit: build.zanCommit, gnProfile, drift, hasDrift: drift.length > 0, problems,
+      zanCommit: build.zanCommit, gnProfile: effectiveProfile, drift, hasDrift: drift.length > 0, problems,
     };
   }
   return results;
@@ -650,13 +669,14 @@ function computeNextVersionSuggestion(requestedVersion, manifestAppVersion) {
   return compareSemverDesc(fromRequested, fromManifest) <= 0 ? fromRequested : fromManifest;
 }
 
-function findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform) {
+function findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform, targetGnProfile = "default") {
   const eligible = [];
   for (const { filePath, staged } of listCandidateSnippets(outDir, version, platform)) {
     let snippet;
     try { snippet = readJsonFile(filePath); } catch { continue; }
     if (snippet?.platform !== platform) continue;
     if (typeof snippet?.url !== "string" || !snippet.url.startsWith(`${engineVersion}/`)) continue;
+    if ((snippet?.build?.gnProfile || "default") !== targetGnProfile) continue;
     const candidate = structuredClone(baseManifest);
     candidate.artifacts = { ...(candidate.artifacts || {}), [platform]: snippet };
     if (checkRecord(repo, candidate, platform).length > 0) continue;
@@ -766,7 +786,7 @@ async function probePlatformCandidateKeys(r2BaseUrl, platform, keysToProbe, cand
 }
 
 async function checkPreBuildR2Conflicts({
-  repo, manifest, version, engineVersion, outDir, r2BaseUrl, platformsToCut, prevPaths, dryRun, fetchImpl, verifiedSha256Cache,
+  repo, manifest, version, engineVersion, outDir, r2BaseUrl, platformsToCut, prevPaths, targetGnProfileFor = () => "default", dryRun, fetchImpl, verifiedSha256Cache,
 }) {
   const plannedRemoteKeys = [];
   const existingRemoteKeys = [];
@@ -783,7 +803,7 @@ async function checkPreBuildR2Conflicts({
       if (!plannedRemoteKeys.includes(key)) plannedRemoteKeys.push(key);
     }
 
-    const candidates = findEligibleCandidateSnippets(repo, manifest, outDir, version, engineVersion, platform);
+    const candidates = findEligibleCandidateSnippets(repo, manifest, outDir, version, engineVersion, platform, targetGnProfileFor(platform));
     const keysToProbe = [...plannedKeys];
     for (const cand of candidates) {
       for (const obj of cand.objects) {
@@ -840,10 +860,10 @@ export async function verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, ver
 }
 
 async function tryReuseVerifiedSnippet({
-  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache = null, deferUpload = false,
+  repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, targetGnProfile = "default", fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache = null, deferUpload = false,
 }) {
   const promotedPath = path.join(outDir, `${version}-${platform}.manifest.json`);
-  const candidates = findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform);
+  const candidates = findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform, targetGnProfile);
   if (candidates.length === 0) return null;
 
   const keysToProbe = [];
@@ -922,11 +942,13 @@ export async function runPlan(opts, deps = {}) {
   const env = deps.env || process.env;
   const repo = path.resolve(opts.repo || defaultRepoDir());
   const head = opts.head || "HEAD";
+  const targetGnProfile = opts.gnProfile !== undefined ? normalizeGnProfile(opts.gnProfile) : null;
   const manifest = readJsonFile(path.join(repo, "engine-manifest.json"));
-  const drifts = computePlatformDrifts(repo, manifest, head);
+  const drifts = computePlatformDrifts(repo, manifest, head, targetGnProfile);
   const { channel, blockedPlatforms, driftedPlatforms } = resolveChannel(drifts);
   const prs = classifyOpenPrs(listOpenPrs(repo, run, env, opts.githubRepo), ENGINE_INPUTS);
   const nextVersion = bumpPatchVersion(manifest.appVersion || "0.0.0");
+  const profileFlag = targetGnProfile && targetGnProfile !== "default" ? ` --gn-profile ${targetGnProfile}` : "";
 
   const recommendedNextCommands =
     channel === "Blocked"
@@ -934,10 +956,10 @@ export async function runPlan(opts, deps = {}) {
       : channel === "UI-only"
         ? [`node scripts/release/release-cut.mjs prepare --version ${nextVersion} --update-manifest`]
         : [
-            `node scripts/release/release-cut.mjs cut-hosts --version ${nextVersion}`,
+            `node scripts/release/release-cut.mjs cut-hosts --version ${nextVersion}${profileFlag}`,
             ...(driftedPlatforms.includes("darwin-arm64") && driftedPlatforms.includes("win32-x64")
               ? [
-                  `# Or overlap while awaiting human gcloud auth login: cut-hosts --version ${nextVersion} --platform darwin-arm64, then --platform win32-x64`,
+                  `# Or overlap while awaiting human gcloud auth login: cut-hosts --version ${nextVersion}${profileFlag} --platform darwin-arm64, then --platform win32-x64`,
                 ]
               : []),
             `node scripts/release/release-cut.mjs prepare --version ${nextVersion} --update-manifest`,
@@ -945,6 +967,7 @@ export async function runPlan(opts, deps = {}) {
 
   return {
     command: "plan", repo, head,
+    ...(targetGnProfile ? { gnProfile: targetGnProfile } : {}),
     currentAppVersion: manifest.appVersion, currentEngineVersion: manifest.engineVersion,
     channel, blockedPlatforms, driftedPlatforms, platforms: drifts, prs, recommendedNextCommands,
   };
@@ -963,6 +986,8 @@ export async function runCutHosts(opts, deps = {}) {
 
   const version = normalizeVersion(opts.version);
   const targetPlatform = normalizeCutPlatform(opts.platform);
+  const requestedGnProfile = opts.gnProfile === undefined ? null : normalizeGnProfile(opts.gnProfile);
+  const deadlineMinutes = normalizeDeadlineMinutes(opts.deadlineMinutes);
   const externalGithubCoordination = Boolean(opts.externalGithubCoordination);
   if (externalGithubCoordination) {
     if (!opts.skipFreeze || !String(opts.allowOpenEnginePrs || "").trim()) {
@@ -992,7 +1017,8 @@ export async function runCutHosts(opts, deps = {}) {
   const chromiumVersion = fs.readFileSync(path.join(repo, "engine", "VERSION"), "utf8").trim();
   const engineVersion = `${version}-m${chromiumVersion}`;
   const r2BaseUrl = (env.ZAN_ENGINE_R2_BASE_URL || manifest.r2BaseUrl || DEFAULT_R2_BASE_URL).trim().replace(/\/+$/, "");
-  const drifts = computePlatformDrifts(repo, manifest, "HEAD");
+  const drifts = computePlatformDrifts(repo, manifest, "HEAD", requestedGnProfile);
+  const effectiveGnProfile = (platform) => requestedGnProfile ?? (manifest.artifacts?.[platform]?.build?.gnProfile || "default");
   const { channel, blockedPlatforms } = resolveChannel(drifts);
   if (channel === "Blocked") {
     throw new Error(`Refusing cut-hosts: engine-manifest.json has invalid/unrecorded build record(s) for ${blockedPlatforms.join(", ")}`);
@@ -1028,6 +1054,9 @@ export async function runCutHosts(opts, deps = {}) {
   let gcloudAccount = null;
   let gcloudEnv = env;
   if (needWin) {
+    if (effectiveGnProfile("win32-x64") === "release" && !String(loadReleaseConfig(repo).releaseSnapshot || "").trim()) {
+      throw new Error(`Refusing cut-hosts for win32-x64 with --gn-profile release: engine/gcp/win-release.json "releaseSnapshot" is unset (release 档需要先用 gcp-win-release.mjs 烘 release 暖快照).`);
+    }
     const auth = checkHumanGcloudAuth(run, env);
     gcloudAccount = auth.account;
     gcloudEnv = auth.gcloudEnv;
@@ -1069,6 +1098,7 @@ export async function runCutHosts(opts, deps = {}) {
     r2BaseUrl,
     platformsToCut: platformsToProbe,
     prevPaths: { "darwin-arm64": prevMac, "win32-x64": prevWin },
+    targetGnProfileFor: effectiveGnProfile,
     dryRun: Boolean(opts.dryRun),
     fetchImpl,
     verifiedSha256Cache,
@@ -1144,9 +1174,10 @@ export async function runCutHosts(opts, deps = {}) {
   };
 
   const runMacPhase = async ({ deferUpload = false } = {}) => {
+    const macGnProfile = effectiveGnProfile("darwin-arm64");
     const reused = await tryReuseVerifiedSnippet({
       repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir,
-      r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache, deferUpload,
+      r2BaseUrl, targetGnProfile: macGnProfile, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache, deferUpload,
     });
     if (reused) {
       if (reused.deferred) return reused;
@@ -1162,6 +1193,7 @@ export async function runCutHosts(opts, deps = {}) {
         path.join(repo, "engine", "scripts", "build-mac-host.mjs"),
         "--engine-version", engineVersion, "--out-dir", macStage, "--manifest-out", stagedMacManifest,
         "--expect-commit", headSha,
+        ...(macGnProfile !== "default" ? ["--gn-profile", macGnProfile] : []),
         ...(opts.allowArgsChange ? ["--allow-args-change"] : []),
         ...(prevMac ? ["--prev-tarball", prevMac] : []),
       ],
@@ -1184,11 +1216,12 @@ export async function runCutHosts(opts, deps = {}) {
 
   const runWinPhase = async () => {
     const gcpConfig = loadReleaseConfig(repo);
+    const winGnProfile = effectiveGnProfile("win32-x64");
     let reused;
     try {
       reused = await tryReuseVerifiedSnippet({
         repo, baseManifest: manifest, platform: "win32-x64", version, engineVersion, outDir,
-        r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
+        r2BaseUrl, targetGnProfile: winGnProfile, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
       });
     } catch (err) {
       if (!err.cleanupAudit) {
@@ -1210,6 +1243,8 @@ export async function runCutHosts(opts, deps = {}) {
         [
           path.join(repo, "engine", "scripts", "gcp-win-release.mjs"),
           "--engine-version", engineVersion, "--ref", headSha, "--run-id", runId, "--out-dir", winStage, "--upload-r2",
+          ...(winGnProfile !== "default" ? ["--gn-profile", winGnProfile] : []),
+          ...(deadlineMinutes !== null ? ["--deadline-minutes", String(deadlineMinutes)] : []),
           ...(prevWin ? ["--prev-zip", prevWin] : []),
         ],
         { cwd: repo, env: winEnv, captureOutput: false },
@@ -1327,7 +1362,7 @@ export async function runCutHosts(opts, deps = {}) {
       } else {
         const reusedMac = await tryReuseVerifiedSnippet({
           repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir,
-          r2BaseUrl, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
+          r2BaseUrl, targetGnProfile: effectiveGnProfile("darwin-arm64"), fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
         });
         if (!reusedMac) {
           throw new Error(
@@ -1382,6 +1417,11 @@ export async function runPrepare(opts, deps = {}) {
         const snippet = readJsonFile(candidatePath);
         if (snippet.platform && snippet.platform !== platform) {
           throw new Error(`Manifest snippet ${candidatePath} has platform=${snippet.platform}, expected ${platform}`);
+        }
+        const curProfile = workManifest?.artifacts?.[platform]?.build?.gnProfile || "default";
+        const snipProfile = snippet?.build?.gnProfile || "default";
+        if (curProfile === "release" && snipProfile === "default") {
+          throw new Error(`Refusing to downgrade ${platform} gnProfile (${curProfile} -> ${snipProfile}) from ${candidatePath}: 要降档请显式 cut-hosts --gn-profile default 重切后删除旧片段`);
         }
         candidateManifest.artifacts = candidateManifest.artifacts || {};
         candidateManifest.artifacts[platform] = snippet;
@@ -1643,7 +1683,8 @@ export function parseCliArgs(argv) {
 
   const opts = {
     repo: "", head: "HEAD", version: "", platform: undefined, outDir: "", prevMac: "", prevWin: "", baselineDir: "",
-    minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", allowArgsChange: false, skipFreeze: false,
+    minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", allowArgsChange: false, gnProfile: undefined,
+    deadlineMinutes: null, skipFreeze: false,
     externalGithubCoordination: false, dryRun: false,
     manifestDir: "", updateManifest: false, dispatchDryRun: false, runId: "", allowChannelMismatch: "",
     confirmPublish: false, revokeGcloud: false, json: false,
@@ -1652,10 +1693,12 @@ export function parseCliArgs(argv) {
     ["--repo", "repo"], ["--head", "head"], ["--version", "version"], ["--platform", "platform"], ["--out-dir", "outDir"],
     ["--prev-mac", "prevMac"], ["--prev-win", "prevWin"], ["--baseline-dir", "baselineDir"],
     ["--min-free-gib", "minFreeGib"], ["--allow-open-engine-prs", "allowOpenEnginePrs"],
+    ["--gn-profile", "gnProfile"], ["--deadline-minutes", "deadlineMinutes"],
     ["--manifest-dir", "manifestDir"], ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"],
   ]);
   const boolFlags = new Map([
-    ["--allow-args-change", "allowArgsChange"], ["--skip-freeze", "skipFreeze"], ["--external-github-coordination", "externalGithubCoordination"],
+    ["--allow-args-change", "allowArgsChange"],
+    ["--skip-freeze", "skipFreeze"], ["--external-github-coordination", "externalGithubCoordination"],
     ["--dry-run", "dryRun"], ["--update-manifest", "updateManifest"],
     ["--dispatch-dry-run", "dispatchDryRun"], ["--confirm-publish", "confirmPublish"],
     ["--revoke-gcloud", "revokeGcloud"], ["--json", "json"],
@@ -1675,17 +1718,23 @@ export function parseCliArgs(argv) {
       const key = valueFlags.get(arg);
       const val = rest[++i];
       if (key === "platform") opts[key] = normalizeCutPlatform(val);
+      else if (key === "gnProfile") opts[key] = normalizeGnProfile(val);
+      else if (key === "deadlineMinutes") opts[key] = normalizeDeadlineMinutes(val);
       else opts[key] = key === "minFreeGib" ? Number(val) : val;
     } else if (eq > 0 && valueFlags.has(flagName)) {
       const key = valueFlags.get(flagName);
       const val = arg.slice(eq + 1);
       if (key === "platform") opts[key] = normalizeCutPlatform(val);
+      else if (key === "gnProfile") opts[key] = normalizeGnProfile(val);
+      else if (key === "deadlineMinutes") opts[key] = normalizeDeadlineMinutes(val);
       else opts[key] = key === "minFreeGib" ? Number(val) : val;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  if (subcommand === "cut-hosts" && opts.platform === undefined) opts.platform = "all";
+  if (subcommand === "cut-hosts" && opts.platform === undefined) {
+    opts.platform = "all";
+  }
   return { subcommand, opts };
 }
 
@@ -1719,9 +1768,10 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   if (subcommand === "help") {
     log(
       "Usage: node scripts/release/release-cut.mjs <plan|cut-hosts|prepare|publish> [options]\n" +
-        "  plan      [--repo PATH] [--head REV] [--json]\n" +
+        "  plan      [--repo PATH] [--head REV] [--gn-profile default|release] [--json]\n" +
         "  cut-hosts --version X.Y.Z [--platform all|darwin-arm64|win32-x64] [--out-dir DIR] [--prev-mac PATH] [--prev-win PATH]\n" +
-        "            [--baseline-dir DIR] [--min-free-gib 40] [--allow-open-engine-prs REASON] [--allow-args-change] [--skip-freeze]\n" +
+        "            [--baseline-dir DIR] [--min-free-gib 40] [--allow-open-engine-prs REASON] [--allow-args-change]\n" +
+        "            [--gn-profile default|release] [--deadline-minutes N] [--skip-freeze]\n" +
         "            [--external-github-coordination] [--dry-run] [--json]\n" +
         "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--dispatch-dry-run]\n" +
         "            [--allow-channel-mismatch REASON] [--dry-run] [--json]\n" +

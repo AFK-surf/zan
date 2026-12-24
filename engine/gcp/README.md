@@ -73,3 +73,20 @@ Company GCP (`afk-internal`) maintains **two warm Chromium snapshot slots** at a
 
 When a candidate Chromium version promotes to the active release, update `engine/gcp/win-release.json` to point at its
 snapshot and retire only snapshots older than the previous active slot once the new release is verified.
+
+## First `--gn-profile release` cold build & snapshot save
+
+When `win-release.json#releaseSnapshot` is empty, bake the first release warm snapshot directly with
+`gcp-win-release.mjs` (without `--upload-r2`; `release-cut.mjs` always enforces zero-residue incremental cuts):
+
+```sh
+node engine/scripts/gcp-win-release.mjs --engine-version 0.5.24-pgo-bake-m159.0.8154.113 \
+  --ref HEAD --run-id pgo-bake-20261224 --out-dir dist/engine-host-bake --gn-profile release \
+  --cold-from-default-snapshot --save-snapshot zan-linux-win-m159-release-warm-20261224-8154-113 \
+  --no-spot --machine-types c2d-highcpu-112,c2d-highcpu-56 --deadline-minutes 300 --keep-disk-on-failure
+```
+
+After baking, fill the snapshot name into `engine/gcp/win-release.json#releaseSnapshot` so `release-cut.mjs cut-hosts
+--gn-profile release` runs incrementally; if snapshot creation fails, follow the logged commands to retry snapshot
+creation and delete the preserved disk afterward. Under the dual-version retention policy, the active release warm
+snapshot counts as the current active slot once the release line is live.

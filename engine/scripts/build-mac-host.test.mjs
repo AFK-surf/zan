@@ -12,6 +12,7 @@ import {
   buildManifestSnippet,
   collectPatchPaths,
   inferPrevEngineVersion,
+  outSubdirForProfile,
   parseBuildArgs,
   readPatchSurface,
   resolveChromiumLock,
@@ -650,7 +651,7 @@ test("build-mac-host --upload-symbols parses, forwards through lock re-entry, va
   const dryRes = runMacHostBuild(symOpts, { run: () => { throw new Error("dry-run must not run"); }, log: () => {}, env: {} });
   assert.equal(dryRes.dryRun, true);
   assert.equal(dryRes.plan.uploadSymbols, true);
-  assert.ok(dryRes.plan.steps.some((s) => s.includes("sentry-cli debug-files upload out/Release/*.dSYM")));
+  assert.ok(dryRes.plan.steps.some((s) => s.includes("sentry-cli debug-files upload out/Release-release/*.dSYM")));
 
   assert.throws(
     () => validateSentrySymbolEnv({ SENTRY_ORG: "afk", SENTRY_PROJECT: "zan" }),
@@ -956,4 +957,80 @@ test("build-mac-host --expect-commit validates 40-hex, forwards through lock re-
   assert.doesNotThrow(() =>
     assertExpectedZanCommit(repoDir, wantSha, () => `${wantSha}\n`, undefined, "direct"),
   );
+});
+
+test("outSubdirForProfile isolates non-default profiles and release invokes ensurePgoProfileFn while default does not", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-profile-out-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  assert.equal(outSubdirForProfile(), "out/Release");
+  assert.equal(outSubdirForProfile("default"), "out/Release");
+  assert.equal(outSubdirForProfile("release"), "out/Release-release");
+
+  const relOpts = parseBuildArgs(["--gn-profile", "release", "--jobs", "8", "--dry-run"], {
+    repoDir,
+    env: {},
+    homeDir: tmp,
+    cpuCount: 12,
+    existsSync: () => false,
+  });
+  assert.deepEqual(buildCompileCommand(relOpts), {
+    bin: "nice",
+    args: ["-n", "10", "autoninja", "-j", "8", "-C", "out/Release-release", "chrome"],
+  });
+  const relDry = runMacHostBuild(relOpts, { run: () => { throw new Error("dry-run must not run"); }, log: () => {}, env: {} });
+  assert.equal(relDry.plan.outSubdir, "out/Release-release");
+  const pgoIdx = relDry.plan.steps.indexOf("ensure-pgo-profile.mjs --platform darwin-arm64");
+  const gnGenIdx = relDry.plan.steps.indexOf("gn gen out/Release-release");
+  assert.ok(pgoIdx > 0 && gnGenIdx > pgoIdx, "release plan must run ensure-pgo-profile before gn gen out/Release-release");
+
+  // Live compile sequence: release calls ensurePgoProfileFn before gn gen out/Release-release; default does not.
+  for (const gnProfile of ["default", "release"]) {
+    const chromiumSrc = path.join(tmp, `chromium-${gnProfile}`, "src");
+    fs.mkdirSync(chromiumSrc, { recursive: true });
+    const events = [];
+    const opts = parseBuildArgs(
+      ["--no-lock", "--chromium-src", chromiumSrc, "--out-dir", path.join(tmp, `out-${gnProfile}`), "--gn-profile", gnProfile],
+      { repoDir, env: {}, homeDir: tmp, cpuCount: 4, existsSync: () => false },
+    );
+    assert.throws(
+      () =>
+        runMacHostBuild(opts, {
+          run: (cmd, args) => {
+            if (cmd === "git" && args.includes("--porcelain")) return "";
+            if (cmd === "git" && args.includes("rev-parse")) return `${opts.expectedChromiumCommit}\n`;
+            if (cmd === "git" && args.includes("diff")) return "";
+            if (cmd === "git" && args.includes("checkout")) return "";
+            if (cmd === process.execPath && args[0].endsWith("patch-manifest.mjs")) return "";
+            if (cmd === process.execPath && args[0].endsWith("gen-args.mjs")) {
+              events.push(`gen-args:${path.relative(chromiumSrc, args[2])}`);
+              return "";
+            }
+            if (cmd === "gn" && args[0] === "gen") {
+              events.push(`gn-gen:${args[1]}`);
+              throw new Error("STOP_AFTER_GN_GEN");
+            }
+            return "";
+          },
+          ensurePgoProfileFn: (pgoArgs) => {
+            events.push(`ensure-pgo:${pgoArgs.platform}`);
+          },
+          log: () => {},
+          env: {},
+        }),
+      /STOP_AFTER_GN_GEN/,
+    );
+    if (gnProfile === "release") {
+      assert.deepEqual(events, [
+        "gen-args:out/Release-release/args.gn",
+        "ensure-pgo:darwin-arm64",
+        "gn-gen:out/Release-release",
+      ]);
+    } else {
+      assert.deepEqual(events, [
+        "gen-args:out/Release/args.gn",
+        "gn-gen:out/Release",
+      ]);
+    }
+  }
 });

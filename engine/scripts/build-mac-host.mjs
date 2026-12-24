@@ -122,10 +122,14 @@ export function resolveGitCachePath({ env = process.env, homeDir = os.homedir(),
   return existsSync(candidate) ? candidate : "";
 }
 
+export function outSubdirForProfile(gnProfile = "default") {
+  return gnProfile === "default" ? "out/Release" : `out/Release-${gnProfile}`;
+}
+
 export function buildCompileCommand(opts) {
   return {
     bin: "nice",
-    args: ["-n", "10", "autoninja", "-j", String(opts.jobs), "-C", "out/Release", "chrome"],
+    args: ["-n", "10", "autoninja", "-j", String(opts.jobs), "-C", outSubdirForProfile(opts.gnProfile), "chrome"],
   };
 }
 
@@ -423,8 +427,11 @@ export function runMacHostBuild(
     computeTreeSha256 = (dir) => defaultComputeTreeSha256(dir, run),
     buildDelta = null,
     buildRecordFn = (sha256) => recordFor(opts.repoDir, "HEAD", PLATFORM, sha256, "receipt", opts.gnProfile),
+    ensurePgoProfileFn = null,
   } = {},
 ) {
+  const outSubdir = outSubdirForProfile(opts.gnProfile);
+  const outAbsDir = path.join(opts.chromiumSrc, outSubdir);
   const tarballName = `zan-engine-${opts.engineVersion}-${PLATFORM}.tar.gz`;
   const tarballPath = path.join(opts.outDir, tarballName);
   const compileCmd = buildCompileCommand(opts);
@@ -447,6 +454,7 @@ export function runMacHostBuild(
     expectedChromiumCommit: opts.expectedChromiumCommit,
     expectCommit: opts.expectCommit || null,
     gnProfile: opts.gnProfile,
+    outSubdir,
     jobs: opts.jobs,
     manifestOut: opts.manifestOut || null,
     gitCachePath: gitCachePath || null,
@@ -460,19 +468,20 @@ export function runMacHostBuild(
     tarballPath,
     steps: [
       ...(opts.skipCompile
-        ? ["reuse existing out/Release/Chromium.app (--skip-compile)"]
+        ? [`reuse existing ${outSubdir}/Chromium.app (--skip-compile)`]
         : [
             `verify Chromium HEAD === ${opts.expectedChromiumCommit}`,
             "snapshot mtimes, reset tree, apply patch-manifest.mjs twice, restore unchanged mtimes",
             `gen-args.mjs mac --profile ${opts.gnProfile}${opts.allowArgsChange ? " --force" : ""}`,
-            "gn gen out/Release",
-            "gn check out/Release //chrome/browser/ui/zan:*",
+            ...(opts.gnProfile === "release" ? [`ensure-pgo-profile.mjs --platform ${PLATFORM}`] : []),
+            `gn gen ${outSubdir}`,
+            `gn check ${outSubdir} //chrome/browser/ui/zan:*`,
             `${compileCmd.bin} ${compileCmd.args.join(" ")}`,
           ]),
       `package-mac.sh -> ${tarballName}`,
       "compute sha256, size, treeSha256 & verify-host-artifacts",
       ...(opts.prevTarball ? [`build-engine-delta.mjs from ${opts.prevEngineVersion} (drop if delta >= full)`] : []),
-      ...(opts.uploadSymbols ? ["sentry-cli debug-files upload out/Release/*.dSYM"] : []),
+      ...(opts.uploadSymbols ? [`sentry-cli debug-files upload ${outSubdir}/*.dSYM`] : []),
       opts.skipCompile
         ? "emit engine-manifest.json darwin-arm64 snippet (omitting build receipt under --skip-compile)"
         : "emit engine-manifest.json darwin-arm64 snippet with build receipt",
@@ -544,7 +553,7 @@ export function runMacHostBuild(
     const { checked, restored } = restoreUnchangedMtimes(opts.chromiumSrc, snap);
     log(`Preserved mtime on ${restored}/${checked} unchanged files`);
 
-    const argsGnPath = path.join(opts.chromiumSrc, "out", "Release", "args.gn");
+    const argsGnPath = path.join(outAbsDir, "args.gn");
     run(
       process.execPath,
       [
@@ -557,8 +566,25 @@ export function runMacHostBuild(
       ],
       { stdio: "inherit", env: buildEnv },
     );
-    run("gn", ["gen", "out/Release"], { cwd: opts.chromiumSrc, stdio: "inherit", env: buildEnv });
-    run("gn", ["check", "out/Release", "//chrome/browser/ui/zan:*"], {
+    if (opts.gnProfile === "release") {
+      if (ensurePgoProfileFn) {
+        ensurePgoProfileFn({ chromiumSrc: opts.chromiumSrc, platform: PLATFORM });
+      } else {
+        run(
+          process.execPath,
+          [
+            path.join(opts.repoDir, "engine", "scripts", "ensure-pgo-profile.mjs"),
+            "--src",
+            opts.chromiumSrc,
+            "--platform",
+            PLATFORM,
+          ],
+          { stdio: "inherit", env: buildEnv },
+        );
+      }
+    }
+    run("gn", ["gen", outSubdir], { cwd: opts.chromiumSrc, stdio: "inherit", env: buildEnv });
+    run("gn", ["check", outSubdir, "//chrome/browser/ui/zan:*"], {
       cwd: opts.chromiumSrc,
       stdio: "inherit",
       env: buildEnv,
@@ -571,7 +597,7 @@ export function runMacHostBuild(
     assertExpectedZanCommit(opts.repoDir, opts.expectCommit, run, cleanEnv, "before packaging");
   }
 
-  const appSrc = path.join(opts.chromiumSrc, "out", "Release", "Chromium.app");
+  const appSrc = path.join(outAbsDir, "Chromium.app");
   if (!fs.existsSync(appSrc)) {
     throw new Error(`Built app not found: ${appSrc}`);
   }
@@ -600,7 +626,7 @@ export function runMacHostBuild(
     const id = { platform: PLATFORM, profile: opts.gnProfile, role: "host" };
     const candInv = inventory(tarballPath, id);
     const baseInv = opts.prevTarball ? inventory(opts.prevTarball, id) : candInv;
-    const argsGnPath = path.join(opts.chromiumSrc, "out", "Release", "args.gn");
+    const argsGnPath = path.join(outAbsDir, "args.gn");
     const gnArgs = fs.existsSync(argsGnPath) ? fs.readFileSync(argsGnPath, "utf8") : undefined;
     const report = compare(candInv, baseInv, { gnArgs });
     process.stderr.write(markdown(report));
@@ -660,7 +686,7 @@ export function runMacHostBuild(
 
   let symbolsUploaded = false;
   if (sentry) {
-    const releaseDir = path.join(opts.chromiumSrc, "out", "Release");
+    const releaseDir = outAbsDir;
     const dsyms = fs.existsSync(releaseDir)
       ? fs
           .readdirSync(releaseDir)

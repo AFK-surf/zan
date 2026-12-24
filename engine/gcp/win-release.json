@@ -11,6 +11,7 @@
   "gcsPrefix": "win-release",
   "workerServiceAccount": "zan-bake-gcs@afk-internal.iam.gserviceaccount.com",
   "snapshot": "zan-linux-win-m159-warm-20261219-8154-113",
+  "releaseSnapshot": "",
   "machineTypes": ["c2d-highcpu-56", "c2d-highcpu-32"],
   "diskType": "pd-ssd",
   "diskSizeGb": 320,

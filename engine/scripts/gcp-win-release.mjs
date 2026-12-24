@@ -28,6 +28,8 @@ const DEFAULT_R2_BASE_URL = "https://engine.zan.bz";
 const DEFAULT_R2_BUCKET = "zan-engine";
 const TRANSIENT_RE = /SSLError|ProxyError|ConnectionError|RemoteDisconnected|UNEXPECTED_EOF|TIMEOUT|503|502|429/i;
 const ZAN_WIN_BOOT_DISK_RE = /^zan-win-[a-z0-9-]+-boot$/;
+const RELEASE_WARM_SNAPSHOT_RE = /^zan-linux-win-m\d+-release-warm-[a-z0-9-]{1,40}$/;
+const MACHINE_TYPE_RE = /^[a-z0-9]+(-[a-z0-9]+)+$/;
 
 export function sanitizeRunId(raw) {
   const cleaned = String(raw || "")
@@ -88,6 +90,18 @@ export function formatReuseDiskCommand(opts, diskName) {
   if (opts.gnProfile && opts.gnProfile !== "default") {
     parts.push("--gn-profile", opts.gnProfile);
   }
+  if (opts.coldFromDefaultSnapshot) {
+    parts.push("--cold-from-default-snapshot");
+  }
+  if (opts.saveSnapshot) {
+    parts.push("--save-snapshot", opts.saveSnapshot);
+  }
+  if (opts.noSpot) {
+    parts.push("--no-spot");
+  }
+  if (opts.machineTypes?.length) {
+    parts.push("--machine-types", opts.machineTypes.join(","));
+  }
   if (opts.uploadR2) {
     parts.push("--upload-r2");
   }
@@ -136,6 +150,10 @@ export function parseReleaseArgs(
     prevEngineVersion: "",
     gnProfile: "default",
     deadlineMinutes: null,
+    coldFromDefaultSnapshot: false,
+    saveSnapshot: null,
+    noSpot: false,
+    machineTypes: null,
     uploadR2: false,
     uploadSymbols: false,
     dryRun: false,
@@ -153,6 +171,8 @@ export function parseReleaseArgs(
     ["--prev-engine-version", "prevEngineVersion"],
     ["--gn-profile", "gnProfile"],
     ["--deadline-minutes", "deadlineMinutes"],
+    ["--save-snapshot", "saveSnapshot"],
+    ["--machine-types", "machineTypes"],
     ["--reuse-disk", "reuseDisk"],
   ]);
 
@@ -160,6 +180,8 @@ export function parseReleaseArgs(
     const a = argv[i];
     if (a === "--upload-r2") flags.uploadR2 = true;
     else if (a === "--upload-symbols") flags.uploadSymbols = true;
+    else if (a === "--cold-from-default-snapshot") flags.coldFromDefaultSnapshot = true;
+    else if (a === "--no-spot") flags.noSpot = true;
     else if (a === "--dry-run") flags.dryRun = true;
     else if (a === "--cleanup") flags.cleanup = true;
     else if (a === "--keep-disk-on-failure") flags.keepDiskOnFailure = true;
@@ -196,6 +218,33 @@ export function parseReleaseArgs(
   if (!GN_PROFILES.includes(flags.gnProfile)) {
     throw new Error(`Unsupported --gn-profile "${flags.gnProfile}" (expected ${GN_PROFILES.join(" or ")})`);
   }
+  if (flags.coldFromDefaultSnapshot && flags.gnProfile !== "release") {
+    throw new Error("--cold-from-default-snapshot is only valid with --gn-profile release");
+  }
+
+  let saveSnapshot = "";
+  if (flags.saveSnapshot !== null) {
+    if (!RELEASE_WARM_SNAPSHOT_RE.test(flags.saveSnapshot)) {
+      throw new Error(
+        `Invalid --save-snapshot: ${flags.saveSnapshot} (must match /^zan-linux-win-m\\d+-release-warm-[a-z0-9-]{1,40}$/)`,
+      );
+    }
+    saveSnapshot = flags.saveSnapshot;
+  }
+
+  let machineTypes = null;
+  if (flags.machineTypes !== null) {
+    const list = String(flags.machineTypes)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (list.length === 0 || list.some((m) => !MACHINE_TYPE_RE.test(m))) {
+      throw new Error(
+        `Invalid --machine-types: ${flags.machineTypes} (expected comma-separated GCE machine types like c2d-highcpu-112,c2d-highcpu-56)`,
+      );
+    }
+    machineTypes = list;
+  }
 
   const rawDeadline = flags.deadlineMinutes !== null ? String(flags.deadlineMinutes) : String(config.maxRunMinutes || 40);
   if (!/^[1-9]\d*$/.test(rawDeadline)) {
@@ -227,6 +276,10 @@ export function parseReleaseArgs(
     prevEngineVersion,
     gnProfile: flags.gnProfile,
     deadlineMinutes,
+    coldFromDefaultSnapshot: flags.coldFromDefaultSnapshot,
+    saveSnapshot,
+    noSpot: flags.noSpot,
+    machineTypes,
     uploadR2: flags.uploadR2,
     uploadSymbols: flags.uploadSymbols,
     dryRun: flags.dryRun,
@@ -247,6 +300,13 @@ export function renderVmStartupScript({
   uploadSymbols = false,
 }) {
   const surfaceJson = JSON.stringify({ zanOwnedDirs, upstreamDirAdditions });
+  const ensurePgoBlock =
+    gnProfile === "release"
+      ? `
+phase "ensure_pgo_profile"
+"$NODE_BIN" /b/zan/engine/scripts/ensure-pgo-profile.mjs --src /b/c/src --platform win32-x64
+`
+      : "";
   const packageSymbolsBlock = uploadSymbols
     ? `
 phase "package_host_symbols"
@@ -489,7 +549,7 @@ if [ "$OLD_ARGS_SHA" != "$NEW_ARGS_SHA" ]; then
   cp /tmp/zan-args.gn /b/c/src/out/Release/args.gn
 fi
 ARGS_SHA="$NEW_ARGS_SHA"
-
+${ensurePgoBlock}
 phase "gn_gen_and_incremental_compile"
 cd /b/c/src
 gn gen out/Release
@@ -869,6 +929,18 @@ export async function runWinRelease(
     );
   }
 
+  const releaseSnap = String(opts.config.releaseSnapshot || "").trim();
+  const snapshotName =
+    opts.gnProfile === "release"
+      ? releaseSnap || (opts.coldFromDefaultSnapshot ? opts.config.snapshot : "")
+      : opts.config.snapshot;
+  if (opts.gnProfile === "release" && !opts.reuseDisk && !snapshotName) {
+    throw new Error(
+      `--gn-profile release requires a dedicated release warm snapshot (set "releaseSnapshot" in win-release.json or pass --cold-from-default-snapshot): release 档需要先烘 release 暖快照`,
+    );
+  }
+  const machineTypes = opts.machineTypes?.length ? opts.machineTypes : opts.config.machineTypes;
+
   const resolvedSha = resolveBuildCommit(opts, run);
   const surface = readPatchSurface(opts.repoDir);
   const names = resourceNames(opts.config, opts.runId);
@@ -894,8 +966,11 @@ export async function runWinRelease(
     platform: PLATFORM,
     project: opts.config.project,
     zone: opts.config.zone,
-    snapshot: opts.config.snapshot,
-    machineTypes: opts.config.machineTypes,
+    snapshot: snapshotName || null,
+    machineTypes,
+    coldFromDefaultSnapshot: Boolean(opts.coldFromDefaultSnapshot),
+    saveSnapshot: opts.saveSnapshot || null,
+    noSpot: Boolean(opts.noSpot),
     engineVersion: opts.engineVersion,
     chromiumVersion: opts.chromiumVersion,
     expectedChromiumCommit: opts.expectedChromiumCommit,
@@ -945,6 +1020,26 @@ export async function runWinRelease(
     }
   }
 
+  if (opts.saveSnapshot) {
+    let snapshotExists = false;
+    try {
+      run(
+        "gcloud",
+        ["compute", "snapshots", "describe", opts.saveSnapshot, `--project=${opts.config.project}`, "--format=value(name)"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv },
+      );
+      snapshotExists = true;
+    } catch (err) {
+      const msg = `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}`;
+      if (!/was not found|NOT_FOUND/i.test(msg)) {
+        throw new Error(`Failed to check existing snapshot ${opts.saveSnapshot}: ${err.message}`);
+      }
+    }
+    if (snapshotExists) {
+      throw new Error(`Snapshot "${opts.saveSnapshot}" already exists in project ${opts.config.project}; choose a new name`);
+    }
+  }
+
   fs.mkdirSync(opts.outDir, { recursive: true });
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-win-release-"));
   const tarPath = path.join(stage, `zan-${names.safeId}.tar.gz`);
@@ -954,6 +1049,7 @@ export async function runWinRelease(
   const { config } = opts;
   let primaryErr = null;
   let diskReadyOnGcp = Boolean(opts.reuseDisk);
+  let keepDiskForSnapshotFailure = false;
   try {
     run("git", ["-C", opts.repoDir, "archive", "--format=tar.gz", "-o", tarPath, resolvedSha, "--", "engine", "engine-manifest.json"], { env: cleanEnv });
     const { sha256: zanTarSha, size: zanTarSize } = hashFile(tarPath);
@@ -985,7 +1081,7 @@ export async function runWinRelease(
       log(`Reusing existing boot disk ${diskName} (skipping snapshot create)`);
     } else {
       retryGcloud(
-        ["compute", "disks", "create", diskName, `--project=${config.project}`, `--zone=${config.zone}`, `--source-snapshot=projects/${config.project}/global/snapshots/${config.snapshot}`, `--type=${config.diskType}`, `--size=${config.diskSizeGb}GB`, "--labels=zan-ci=true,zan-purpose=win-host-release", "--quiet"],
+        ["compute", "disks", "create", diskName, `--project=${config.project}`, `--zone=${config.zone}`, `--source-snapshot=projects/${config.project}/global/snapshots/${snapshotName}`, `--type=${config.diskType}`, `--size=${config.diskSizeGb}GB`, "--labels=zan-ci=true,zan-purpose=win-host-release", "--quiet"],
         { run, sleep, env: cleanEnv },
       );
       diskReadyOnGcp = true;
@@ -1001,9 +1097,10 @@ export async function runWinRelease(
       sleep(5000);
     }
 
-    // Boot Spot VM across configured machine types.
+    // Boot VM across configured machine types (Spot by default; Standard with --no-spot).
+    // GCE supports --max-run-duration + --instance-termination-action=DELETE on both Standard and Spot VMs.
     let created = false;
-    for (const mtype of config.machineTypes) {
+    for (const mtype of machineTypes) {
       for (let attempt = 1; attempt <= 5; attempt++) {
         try {
           run(
@@ -1016,7 +1113,7 @@ export async function runWinRelease(
               `--project=${config.project}`,
               `--zone=${config.zone}`,
               `--machine-type=${mtype}`,
-              "--provisioning-model=SPOT",
+              ...(opts.noSpot ? [] : ["--provisioning-model=SPOT"]),
               "--instance-termination-action=DELETE",
               `--max-run-duration=${(opts.deadlineMinutes + 5) * 60}s`,
               `--network-interface=subnet=${config.subnet},no-address`,
@@ -1030,7 +1127,7 @@ export async function runWinRelease(
             ],
             { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv },
           );
-          log(`VM created: ${names.vm} (${mtype}, SPOT)`);
+          log(`VM created: ${names.vm} (${mtype}, ${opts.noSpot ? "STANDARD" : "SPOT"})`);
           created = true;
           break;
         } catch (err) {
@@ -1109,6 +1206,52 @@ export async function runWinRelease(
       throw new Error(`Downloaded host.zip mismatch: got sha=${sha256} bytes=${size}, expected sha=${result.hostSha256} bytes=${result.hostBytes}`);
     }
 
+    let savedSnapshot = null;
+    if (opts.saveSnapshot) {
+      try {
+        retryGcloud(
+          ["compute", "instances", "delete", names.vm, `--zone=${config.zone}`, `--project=${config.project}`, "--quiet"],
+          { run, sleep, allowNotFound: true, env: cleanEnv },
+        );
+        retryGcloud(
+          [
+            "compute",
+            "snapshots",
+            "create",
+            opts.saveSnapshot,
+            `--source-disk=${diskName}`,
+            `--source-disk-zone=${config.zone}`,
+            `--project=${config.project}`,
+            "--labels=zan-ci=true,zan-purpose=win-release-warm",
+            "--quiet",
+          ],
+          { run, sleep, env: cleanEnv },
+        );
+        for (let i = 0; i < 180; i++) {
+          const st = run(
+            "gcloud",
+            ["compute", "snapshots", "describe", opts.saveSnapshot, `--project=${config.project}`, "--format=value(status)"],
+            { encoding: "utf8", env: cleanEnv },
+          ).trim();
+          if (st === "READY") break;
+          if (st === "FAILED") throw new Error(`Snapshot ${opts.saveSnapshot} entered FAILED state`);
+          if (i === 179) throw new Error(`Snapshot ${opts.saveSnapshot} did not reach READY (status=${st})`);
+          sleep(5000);
+        }
+        savedSnapshot = opts.saveSnapshot;
+        log(`Saved release warm snapshot: ${savedSnapshot}`);
+      } catch (err) {
+        keepDiskForSnapshotFailure = true;
+        const snapCmd = `gcloud compute snapshots create ${opts.saveSnapshot} --source-disk=${diskName} --source-disk-zone=${config.zone} --project=${config.project} --labels=zan-ci=true,zan-purpose=win-release-warm --quiet`;
+        const delCmd = `gcloud compute disks delete ${diskName} --zone=${config.zone} --project=${config.project} --quiet`;
+        log(
+          `WARNING: failed to save snapshot ${opts.saveSnapshot} (non-fatal; host.zip verified, preserving boot disk ${diskName}): ${err.message}\n` +
+            `  retry snapshot: ${snapCmd}\n` +
+            `  delete disk after: ${delCmd}`,
+        );
+      }
+    }
+
     let symbolsUploaded = false;
     if (opts.uploadSymbols) {
       const redact = (text) => (sentryAuthToken ? String(text || "").split(sentryAuthToken).join("***") : String(text || ""));
@@ -1169,13 +1312,15 @@ export async function runWinRelease(
       existsSync,
       statSync,
     });
-    return { ...finalized, symbolsUploaded };
+    return { ...finalized, symbolsUploaded, savedSnapshot };
   } catch (err) {
     primaryErr = err;
     throw err;
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
-    const keepDisk = Boolean(primaryErr && diskReadyOnGcp && (opts.keepDiskOnFailure || opts.reuseDisk));
+    const keepDisk = Boolean(
+      keepDiskForSnapshotFailure || (primaryErr && diskReadyOnGcp && (opts.keepDiskOnFailure || opts.reuseDisk)),
+    );
     const cleanupRes = cleanupGcpResources(opts, { run, log, sleep, keepDisk, env: cleanEnv });
     if (cleanupRes.errors.length > 0) {
       const msg = `GCP cleanup failed: ${cleanupRes.errors.join("; ")}`;

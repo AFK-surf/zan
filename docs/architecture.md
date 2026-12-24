@@ -88,7 +88,7 @@ flowchart LR
 
 - **Atomic idempotent apply**: `patch-manifest.mjs apply --src <chromium/src> --repo <zan>` verifies every patch target against the pinned pre-image or post-image hash in a scratch directory before writing anything, then syncs `engine/overlay/`. Running it twice is a no-op.
 - **Manifest enforcement**: `patch-manifest.mjs check` and `cold-check` reject undeclared writes to upstream files.
-- **GN profiles**: `gen-args.mjs` merges `common.gn` + `<mac|win>.gn` (plus optional `--profile release` for `symbol_level = 1` / `.dSYM` / `.pdb`). Refuses to overwrite an existing `args.gn` with a different hash unless `--force` is passed so warm trees are not accidentally invalidated.
+- **GN profiles**: `gen-args.mjs` merges `common.gn` + `<mac|win>.gn` (plus optional `--profile release` for official PGO + ThinLTO + `symbol_level = 1` / `.dSYM` / `.pdb`). Refuses to overwrite an existing `args.gn` with a different hash unless `--force` is passed so warm trees are not accidentally invalidated.
 - **Windows-specific GN settings (`engine/gn/win.gn`)**:
   - `branding_file_path = "//chrome/app/theme/zan/BRANDING"` stamps `Zan` version metadata without patching upstream branding files.
   - `enable_separate_renderer_binary = false` keeps a single renderer inside `chrome.dll` instead of duplicating `chrome_renderer.dll` (~244 MB unpacked).
