@@ -278,8 +278,22 @@ def _run_lane_a(
 
         # SPIKE (never merged): Invar's system web view in an embedded surface. Its findings are read from the log.
         for mode in ("--drm-eme",):
-            rc, out = _run_step([smoke_exec, dll_rel, mode], env=env_r2, cwd=cwd)
+            env_drm = dict(env_r2)
+            env_drm["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--remote-debugging-port=9333"
+            report = subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                 os.path.join(os.path.dirname(os.path.abspath(__file__)), "drm_gpu_report.ps1")],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+            )
+            rc, out = _run_step([smoke_exec, dll_rel, mode], env=env_drm, cwd=cwd)
             chunks.append(out)
+            try:
+                rep_out, _ = report.communicate(timeout=120)
+            except subprocess.TimeoutExpired:
+                report.kill()
+                rep_out, _ = report.communicate()
+                rep_out += "\nGPU_REPORT webview2 script_timeout\n"
+            chunks.append("GPU_REPORT_BEGIN\n" + rep_out + "\nGPU_REPORT_END\n")
             chunks.append(f"smoke_drm_probe {mode} RC={rc}\n")
             if rc != 0 and os.path.isfile(cdb_path):
                 _, cdb_out = _run_step(
