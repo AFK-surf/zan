@@ -29,8 +29,10 @@
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "ui/base/metadata/metadata_header_macros.h"
+#include "ui/compositor/compositor.h"
 #include "ui/display/screen.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
+#include "ui/gfx/presentation_feedback.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/view.h"
 
@@ -1001,10 +1003,24 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     if (!can_continue())
       return false;
 #endif
+#if BUILDFLAG(IS_MAC)
+    const bool cloak_stale_remote = BeginRemoteFrameCloak(loader);
+    const uint64_t cloak_gen = remote_cloak_generation_;
+#endif
     widget_->ShowInactive();
     if (!can_continue()) {
+#if BUILDFLAG(IS_MAC)
+      if (cloak_stale_remote && weak_self &&
+          weak_self->remote_cloak_generation_ == cloak_gen) {
+        weak_self->EndRemoteFrameCloak();
+      }
+#endif
       return false;
     }
+#if BUILDFLAG(IS_MAC)
+    if (cloak_stale_remote)
+      ScheduleRemoteFrameUncloak();
+#endif
     if (invar_attached_ && invar_host_ && invar_surface_id_ > 0 &&
         loader->is_loaded()) {
       if (void* nv = loader->native_view()(invar_surface_id_)) {
@@ -1353,6 +1369,9 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
   if (!weak_self || revision != root_revision_) {
     return true;
   }
+#if BUILDFLAG(IS_MAC)
+  OnRemoteFrameHidden();
+#endif
   paint_as_active_lock_.reset();
   floating_boost_profile_id_.clear();
   last_overlay_request_.clear();
@@ -1469,6 +1488,69 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
 // static
 bool ZanOverlayWidget::ReclaimOneHiddenOverlay() {
   return ReclaimHiddenFor(ZanInvarLoader::Get());
+}
+
+bool ZanOverlayWidget::BeginRemoteFrameCloak(ZanInvarLoader* loader) {
+#if BUILDFLAG(IS_MAC)
+  if (!remote_frame_stale_ || !widget_ ||
+      loader != ZanInvarLoader::RemoteIfLoaded()) {
+    return false;
+  }
+  remote_frame_stale_ = false;
+  remote_cloak_fallback_timer_.Stop();
+  ++remote_cloak_generation_;
+  remote_frame_cloaked_ = true;
+  SetOverlayFrameCloakedPlatform(widget_.get(), true);
+  return true;
+#else
+  (void)loader;
+  return false;
+#endif
+}
+
+void ZanOverlayWidget::ScheduleRemoteFrameUncloak() {
+  if (!remote_frame_cloaked_)
+    return;
+  ui::Compositor* compositor = widget_ ? widget_->GetCompositor() : nullptr;
+  if (!compositor) {
+    EndRemoteFrameCloak();
+    return;
+  }
+  const uint64_t expected_gen = remote_cloak_generation_;
+  compositor->ScheduleDraw();
+  compositor->RequestPresentationTimeForNextFrame(base::BindOnce(
+      [](base::WeakPtr<ZanOverlayWidget> self, uint64_t gen,
+         const gfx::PresentationFeedback&) {
+        if (self && self->remote_cloak_generation_ == gen) {
+          self->EndRemoteFrameCloak();
+        }
+      },
+      weak_factory_.GetWeakPtr(), expected_gen));
+  remote_cloak_fallback_timer_.Start(
+      FROM_HERE, base::Milliseconds(64),
+      base::BindOnce(&ZanOverlayWidget::EndRemoteFrameCloak,
+                     weak_factory_.GetWeakPtr()));
+}
+
+void ZanOverlayWidget::EndRemoteFrameCloak() {
+  remote_cloak_fallback_timer_.Stop();
+  ++remote_cloak_generation_;
+  if (!remote_frame_cloaked_)
+    return;
+  remote_frame_cloaked_ = false;
+  if (widget_ && !widget_->IsClosed()) {
+    SetOverlayFrameCloakedPlatform(widget_.get(), false);
+  }
+}
+
+void ZanOverlayWidget::OnRemoteFrameHidden() {
+  EndRemoteFrameCloak();
+#if BUILDFLAG(IS_MAC)
+  if (SurfaceLoader() == ZanInvarLoader::RemoteIfLoaded() &&
+      invar_surface_id_ > 0) {
+    remote_frame_stale_ = true;
+  }
+#endif
 }
 
 bool ZanOverlayWidget::ReclaimHiddenFor(ZanInvarLoader* loader) {
@@ -1697,6 +1779,9 @@ void ZanOverlayWidget::EnsureWidget() {
   owner_ = loader;
   invar_attached_ = true;
   visual_cleared_ = true;
+  remote_frame_stale_ = false;
+  remote_frame_cloaked_ = false;
+  remote_cloak_fallback_timer_.Stop();
   InstallParentFocusSubclass();
 #if BUILDFLAG(IS_WIN)
   ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
@@ -1740,6 +1825,8 @@ void ZanOverlayWidget::OnWinRemoteFallback() {
 #endif
 
 void ZanOverlayWidget::DestroyWidget() {
+  EndRemoteFrameCloak();
+  remote_frame_stale_ = false;
   floating_boost_profile_id_.clear();
   last_overlay_request_.clear();
   EndStage(/*tearing_down=*/true);
@@ -2205,6 +2292,9 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
       invar_surface_id_ = -1;
     }
     owner_ = nullptr;
+    remote_cloak_fallback_timer_.Stop();
+    remote_frame_cloaked_ = false;
+    remote_frame_stale_ = false;
 #if BUILDFLAG(IS_WIN)
     visual_cleared_ = false;
 #endif

@@ -25,6 +25,7 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
 }
 
 void SetWindowUnseenPlatform(views::Widget* /*widget*/, bool /*unseen*/) {}
+void SetOverlayFrameCloakedPlatform(views::Widget* /*widget*/, bool /*cloaked*/) {}
 void SetUnderDockShadePlatform(int /*x*/,
                                int /*y*/,
                                int /*width*/,

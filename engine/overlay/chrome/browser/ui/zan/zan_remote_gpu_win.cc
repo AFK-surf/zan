@@ -379,7 +379,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     Tick();
     if (auto it = surfaces_.find(id); it != surfaces_.end()) {
       auto& ps = it->second;
-      if (ShouldReleaseShowLockAfterPrepareTick(ps.preparing, ps.flow.busy(), ps.unbinding)) {
+      if (ShouldReleaseShowLockAfterPrepareTick(ps.preparing, ps.flow.busy(),
+                                                ps.unbinding, ps.NeedsBind())) {
         ps.ReleaseShowLock();
       } else if (ShouldReleasePreShowCloakAfterTick(ps.IsCloakedWaitingForFrame(),
                                                     ps.NeedsBind(), ps.flow.busy(),
@@ -665,7 +666,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     for (auto key : std::exchange(skipped_, {})) api_->retire(key, 0);
     bool any_busy = false;
     for (auto& [id, s] : surfaces_) {
-      if (!s.NeedsBind() && ShouldReleaseShowLockAfterPrepareTick(s.preparing, s.flow.busy(), s.unbinding))
+      if (ShouldReleaseShowLockAfterPrepareTick(s.preparing, s.flow.busy(), s.unbinding, s.NeedsBind()))
         s.ReleaseShowLock();
       else if (ShouldReleasePreShowCloakAfterTick(s.IsCloakedWaitingForFrame(),
                                                   s.NeedsBind(), s.flow.busy(),

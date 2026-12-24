@@ -330,6 +330,7 @@ struct ZanOverlayWidget {
     ++parks;
   }
   void SetWindowGlassRegionPlatform(Widget*, int, int, int, int, int, bool, double) {}
+  void OnRemoteFrameHidden() {}
   bool HideInternal(bool, bool externally_hidden = false) {
 #include "native_hide.inc"
     paint_as_active_lock_.reset();

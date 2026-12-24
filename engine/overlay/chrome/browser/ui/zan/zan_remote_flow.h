@@ -105,8 +105,9 @@ inline bool ShouldHoldShowLockOnPrepare(bool already_showing,
 
 inline bool ShouldReleaseShowLockAfterPrepareTick(bool preparing,
                                                   bool draw_in_flight,
-                                                  bool unbinding) {
-  return preparing && !draw_in_flight && !unbinding;
+                                                  bool unbinding,
+                                                  bool needs_bind) {
+  return preparing && !draw_in_flight && !unbinding && !needs_bind;
 }
 
 inline bool ShouldSkipVisibilityDirtyWhilePreparing(bool is_visible,

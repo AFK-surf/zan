@@ -106,7 +106,8 @@ int main() {
       preparing = false;
       show_lock_held = false;
     }
-    void Prepare(bool has_host, bool start_draw, bool start_unbind) {
+    void Prepare(bool has_host, bool start_draw, bool start_unbind,
+                 bool target_rebind = false) {
       parked = false;
       if (!has_host) {
         ReleaseShowLock();
@@ -119,6 +120,8 @@ int main() {
       }
       if (start_unbind) {
         unbinding = true;
+      } else if (target_rebind) {
+        dirty = true;
       } else if (start_draw) {
         assert(CanProduceFrame());
         ZanRemoteLease k{1, 2, 1, 3, 0};
@@ -126,7 +129,7 @@ int main() {
         flow.Start();
       }
       if (zan::ShouldReleaseShowLockAfterPrepareTick(preparing, flow.busy(),
-                                                     unbinding)) {
+                                                     unbinding, dirty)) {
         ReleaseShowLock();
       }
     }
@@ -208,6 +211,24 @@ int main() {
     s.unbinding = true;
     s.has_parent = false;
     s.ResolveUnbind();
+    assert(!s.preparing && !s.show_lock_held);
+  }
+
+  // 3b) Target region changed inside Prepare()'s synchronous Tick() (e.g.
+  //     Settings -> hide -> Cmd+T at same host size): Packet() sets dirty=true
+  //     (NeedsBind()==true) and schedules async rebind without starting a draw.
+  //     Prepare() must keep show_lock held instead of releasing it early.
+  {
+    FakePreShowSurface s;
+    s.Prepare(/*has_host=*/true, /*start_draw=*/false, /*start_unbind=*/false,
+              /*target_rebind=*/true);
+    assert(s.dirty && s.preparing && s.show_lock_held && !s.flow.busy() &&
+           !s.unbinding);
+    // Once rebind clears dirty and Tick() produces no draw, fail-open releases.
+    s.dirty = false;
+    assert(zan::ShouldReleaseShowLockAfterPrepareTick(
+        s.preparing, s.flow.busy(), s.unbinding, s.dirty));
+    s.ReleaseShowLock();
     assert(!s.preparing && !s.show_lock_held);
   }
 

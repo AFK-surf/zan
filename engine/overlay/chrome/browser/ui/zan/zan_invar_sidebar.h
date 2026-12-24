@@ -119,6 +119,11 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
 // A window neither seen nor in the pointer's way (first run's opening plays
 // over the display before the browser window shows), or as it was.
 void SetWindowUnseenPlatform(views::Widget* widget, bool unseen);
+// Temporarily hides/reveals an overlay widget's window composition while
+// waiting for the first post-show remote GPU frame to replace a stale pre-hide
+// compositor frame (macOS alphaValue; Windows cloaks directly in RemoteHostWin
+// via DWMWA_CLOAK).
+void SetOverlayFrameCloakedPlatform(views::Widget* widget, bool cloaked);
 // macOS: a soft shade of the given colour (0xRRGGBB) just under the Dock, over
 // every other window, in that rect of the screen (DIP, from its top left): it
 // shows through the Dock's own glass. `alpha` 0 or an empty rect: none.

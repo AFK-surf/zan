@@ -548,7 +548,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (auto it = surfaces_.find(id); it != surfaces_.end()) {
       auto& surface = it->second;
       if (ShouldReleaseShowLockAfterPrepareTick(
-              surface.preparing, surface.flow.busy(), surface.unbinding))
+              surface.preparing, surface.flow.busy(), surface.unbinding,
+              surface.NeedsBind()))
         surface.ReleaseShowLock();
     }
   }
@@ -814,8 +815,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       api_->retire(key, 0);
     bool any_busy = false;
     for (auto& [id, s] : surfaces_) {
-      if (!s.NeedsBind() && ShouldReleaseShowLockAfterPrepareTick(
-                                s.preparing, s.flow.busy(), s.unbinding))
+      if (ShouldReleaseShowLockAfterPrepareTick(
+              s.preparing, s.flow.busy(), s.unbinding, s.NeedsBind()))
         s.ReleaseShowLock();
       if (!SurfaceReadyToTick(s, s.CanProduceFrame()))
         SyncPause(id, true);

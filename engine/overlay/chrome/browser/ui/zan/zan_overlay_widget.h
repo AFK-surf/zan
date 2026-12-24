@@ -178,6 +178,10 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void OnWidgetShowStateChanged(views::Widget* widget) override;
 #endif
   void KickVsyncPump();
+  bool BeginRemoteFrameCloak(ZanInvarLoader* loader);
+  void ScheduleRemoteFrameUncloak();
+  void EndRemoteFrameCloak();
+  void OnRemoteFrameHidden();
   void InstallParentFocusSubclass();
   void FocusInvarSurface(bool request_view_focus);
   void OnInvarHostFocused();
@@ -221,6 +225,10 @@ class ZanOverlayWidget : public views::WidgetObserver {
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;
   bool visual_cleared_ = false;
+  bool remote_frame_stale_ = false;
+  bool remote_frame_cloaked_ = false;
+  uint64_t remote_cloak_generation_ = 0;
+  base::OneShotTimer remote_cloak_fallback_timer_;
   bool focusing_invar_surface_ = false;
   uint64_t overlay_open_seq_ = 0;
   base::DictValue last_overlay_request_;

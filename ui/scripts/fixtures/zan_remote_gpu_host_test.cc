@@ -1153,6 +1153,65 @@ void TestPrepareShowLockSurvivesResizeUnbindAndTargetChange() {
   h.timer_.Fire();
   assert(!s.NeedsBind() && !s.flow.busy());
   assert(!s.preparing && !s.show_lock && s.layer.compositor.active_locks == 0);
+
+  // Target-region change during Prepare()'s synchronous Tick() at UNCHANGED
+  // host size (e.g., Settings 832x720 -> Park -> Cmd+T 960x272 on 1280x820):
+  // Packet() marks dirty=true and schedules 0ms rebind without starting a draw.
+  // Prepare() MUST keep show_lock held through the async kUnbind -> resize ->
+  // kDraw cycle instead of releasing it immediately after Tick().
+  {
+    RemoteHost th;
+    views::NativeViewHost ov;
+    ov.size_ = {1280, 820};
+    th.Sync(2, &ov, 0);
+    auto& ts = th.surfaces_[2];
+    th.timer_.Fire();
+    th.api.regions[2] = {224, 64, 832, 720, 102};
+    assert(RemoteHost::Packet(&th, {1, 1, 1, 2, 0}, &payload, 3) == 1);
+    assert(ts.dirty);
+    th.timer_.Fire();
+    assert(!ts.NeedsBind() && th.api.resized_regions == 1);
+    assert(RemoteHost::Packet(&th, {1, 2, 1, 2, 0}, &payload, 3) == 1);
+    th.Resolve(LastSent(th, 2, Action::kDraw), true, false, {401});
+    int r = 0;
+    assert(ts.layer.PrepareTransferableResource(r) && r == 401);
+
+    // Hide Settings (same host size 1280x820).
+    th.Park(2);
+    ov.layer_.SetVisible(false);
+    ts.layer.compositor.visible = false;
+
+    // Reopen as Cmd+T (960x272, shade=0): Prepare()'s Tick() hits target mismatch.
+    th.api.regions[2] = {160, 64, 960, 272, 0};
+    th.api.on_tick = [&] {
+      assert(RemoteHost::Packet(&th, {1, 2, 2, 2, 1}, &payload, 3) == 1);
+    };
+    th.Sync(2, &ov, 0);
+    th.Prepare(2, &ov, 0);
+    assert(ts.NeedsBind() && ts.dirty && !ts.flow.busy() && !ts.unbinding);
+    assert(ts.preparing && ts.show_lock && ts.layer.compositor.active_locks == 1);
+    assert(th.timer_.IsRunning() && th.delay == 0);
+
+    // ShowInactive makes compositor visible; must not dirty or drop show_lock.
+    ov.layer_.SetVisible(true);
+    ts.layer.compositor.Show(true);
+    assert(ts.preparing && ts.show_lock && ts.layer.compositor.active_locks == 1);
+
+    // 0ms timer -> kUnbind -> Resolve(kUnbind) -> 0ms timer -> resize_region -> kDraw.
+    th.api.on_tick = {};
+    th.timer_.Fire();
+    assert(ts.unbinding && ts.preparing && ts.show_lock);
+    th.Resolve(LastSent(th, 2, Action::kUnbind), true, false, {});
+    assert(!ts.unbinding && ts.preparing && ts.show_lock && th.timer_.IsRunning());
+    th.api.on_tick = [&] {
+      assert(RemoteHost::Packet(&th, {1, 3, 1, 2, 0}, &payload, 3) == 1);
+    };
+    th.timer_.Fire();
+    assert(!ts.NeedsBind() && ts.flow.busy() && ts.preparing && ts.show_lock);
+    th.Resolve(LastSent(th, 2, Action::kDraw), true, false, {402});
+    assert(ts.layer.PrepareTransferableResource(r) && r == 402);
+    assert(!ts.preparing && !ts.show_lock && ts.layer.compositor.active_locks == 0);
+  }
 }
 
 void TestStalePreHideWithSidebarQueuedFreshFrame() {
