@@ -1,0 +1,288 @@
+///| Regression tests for inline New Folder placeholder placement and inline Rename Folder.
+import "lg"
+import "ui"
+import "view"
+
+fn fr_snap(
+  dark~ : Bool = false,
+  space_id~ : String = "sp-work",
+  alpha_collapsed~ : Bool = false,
+  include_alpha~ : Bool = true,
+  folder_rename_capable~ : Bool = true,
+) -> String {
+  let theme = if dark { "dark" } else { "light" }
+  let folders = if include_alpha {
+    let ac = if alpha_collapsed { "true" } else { "false" }
+    "[{\"id\":\"f-alpha\",\"name\":\"Alpha\",\"spaceId\":\"sp-work\",\"collapsed\":\{ac}},{\"id\":\"f-child\",\"name\":\"Child\",\"spaceId\":\"sp-work\",\"parentId\":\"f-alpha\",\"collapsed\":false},{\"id\":\"f-beta\",\"name\":\"Beta\",\"spaceId\":\"sp-work\",\"collapsed\":false}]"
+  } else {
+    "[{\"id\":\"f-beta\",\"name\":\"Beta\",\"spaceId\":\"sp-work\",\"collapsed\":false}]"
+  }
+  let cap = if folder_rename_capable { "\"folderRenameCapable\":true," } else { "" }
+  "{\{cap}\"theme\":\"\{theme}\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\{space_id}\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-play\",\"name\":\"Play\",\"profileId\":\"Default\"}],\"folders\":\{folders},\"tabs\":[{\"id\":1,\"rowKey\":1,\"title\":\"FolderTab\",\"url\":\"https://ft.example\",\"spaceId\":\"sp-work\",\"pinned\":true,\"folderId\":\"f-alpha\"},{\"id\":2,\"rowKey\":2,\"title\":\"PinTab\",\"url\":\"https://pt.example\",\"spaceId\":\"sp-work\",\"pinned\":true},{\"id\":3,\"rowKey\":3,\"title\":\"TodayTab\",\"url\":\"https://td.example\",\"spaceId\":\"sp-work\",\"active\":true}]}"
+}
+
+test "New Folder placeholder inserts at exact final slot (root-end and subfolder-end), commits and dismisses cleanly" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(710, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(fr_snap()))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+
+    // 1. Top-level New Folder: placeholder lands below last root folder (Beta) and above PinTab.
+    t.click(view::Role::Button, label="Create New")
+    t.click(view::Role::Button, label="New Folder")
+    t.run_for(200.0)
+    debug_assert(store.new_folder_open.get() && store.new_folder_field.focused(), "top-level placeholder opens and focuses")
+    let nf_rect = t.get(view::Role::TextField, label="New Folder Name").rect
+    debug_assert(nf_rect.2 >= 140.0 && nf_rect.3 >= 14.0, "nf_rect must have real size: x=\{nf_rect.0}, y=\{nf_rect.1}, w=\{nf_rect.2}, h=\{nf_rect.3}")
+    let beta_rect = t.get(view::Role::Button, label="Beta").rect
+    let pin_rect = t.get(view::Role::Button, label="PinTab").rect
+    debug_assert(nf_rect.1 > beta_rect.1 && nf_rect.1 < pin_rect.1, "top-level placeholder sits between last root folder and pinned tabs: nf=\{nf_rect.1}, beta=\{beta_rect.1}, pin=\{pin_rect.1}")
+    debug_assert(t.contrast_faults().length() == 0, "light contrast clean while creating top-level folder")
+
+    // Enter commits trimmed name via createFolder.
+    t.type_text("  Docs  ")
+    t.key(ui::key_enter)
+    t.run_for(120.0)
+    debug_assert(!store.new_folder_open.get(), "Enter closes top-level placeholder")
+    debug_assert(calls.contains("createFolder:{\"name\":\"Docs\",\"spaceId\":\"sp-work\"}"), "Enter emits createFolder: " + calls.join(","))
+
+    // 2. Outside-click commits non-empty draft, and dismisses empty draft with 0 RPCs.
+    calls.clear()
+    zan_open_new_folder(store)
+    t.draw()
+    t.type_text("Draft")
+    let today_rect = t.get(view::Role::Button, label="TodayTab").rect
+    t.tap(today_rect.0 + 40.0, today_rect.1 + 16.0)
+    t.run_for(120.0)
+    debug_assert(!store.new_folder_open.get() && calls.contains("createFolder:{\"name\":\"Draft\",\"spaceId\":\"sp-work\"}"), "outside click commits non-empty new folder: " + calls.join(","))
+
+    calls.clear()
+    zan_open_new_folder(store)
+    t.draw()
+    t.tap(today_rect.0 + 40.0, today_rect.1 + 16.0)
+    t.run_for(120.0)
+    debug_assert(!store.new_folder_open.get() && calls.length() == 0, "outside click on empty placeholder dismisses silently: " + calls.join(","))
+
+    // 3. New Subfolder under collapsed Alpha: expands Alpha and inserts placeholder below Child and above FolderTab.
+    calls.clear()
+    store.apply_snapshot(parse_snapshot_json(fr_snap(alpha_collapsed=true)))
+    t.draw()
+    zan_open_new_subfolder(store, "f-alpha")
+    t.run_for(200.0)
+    debug_assert(calls.contains("toggleFolderCollapsed:{\"id\":\"f-alpha\",\"collapsed\":false}"), "opening subfolder on collapsed parent expands it: " + calls.join(","))
+    store.apply_snapshot(parse_snapshot_json(fr_snap(alpha_collapsed=false)))
+    t.run_for(200.0)
+    let sub_rect = t.get(view::Role::TextField, label="New Folder Name").rect
+    let alpha_rect = t.get(view::Role::Button, label="Alpha").rect
+    let child_rect = t.get(view::Role::Button, label="Child").rect
+    let ftab_rect = t.get(view::Role::Button, label="FolderTab").rect
+    debug_assert(sub_rect.1 > child_rect.1 && sub_rect.1 < ftab_rect.1, "subfolder placeholder lands after Child and before FolderTab: sub=\{sub_rect.1}, child=\{child_rect.1}, ftab=\{ftab_rect.1}")
+    debug_assert(sub_rect.0 > alpha_rect.0 + 10.0, "subfolder placeholder is indented under Alpha: sub_x=\{sub_rect.0}, alpha_x=\{alpha_rect.0}")
+
+    calls.clear()
+    t.type_text("Specs")
+    t.key(ui::key_enter)
+    t.run_for(120.0)
+    debug_assert(!store.new_folder_open.get(), "Enter closes subfolder placeholder")
+    debug_assert(calls.contains("createFolder:{\"name\":\"Specs\",\"spaceId\":\"sp-work\",\"parentId\":\"f-alpha\"}"), "Enter emits subfolder createFolder: " + calls.join(","))
+
+    // 4. Deleting parent folder while subfolder placeholder is open dismisses cleanly.
+    zan_open_new_subfolder(store, "f-alpha")
+    t.draw()
+    debug_assert(store.new_folder_open.get(), "subfolder placeholder open")
+    store.apply_snapshot(parse_snapshot_json(fr_snap(include_alpha=false)))
+    t.draw()
+    debug_assert(!store.new_folder_open.get(), "deleting parent folder closes stale subfolder placeholder")
+
+    t.dispose()
+  })
+}
+
+test "Rename Folder: context menu entry, inline edit commit/cancel/IME/outside-click, dark contrast, and stale cleanup" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(711, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(fr_snap(dark=true)))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+
+    // 1. Folder context menu exposes Rename… and clicking it opens inline rename pre-filled with Alpha.
+    let alpha_r = t.get(view::Role::Button, label="Alpha").rect
+    t.right_click(alpha_r.0 + 40.0, alpha_r.1 + 16.0)
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Rename Alpha") is Some(_) && t.find("Rename…") is Some(_), "folder menu shows Rename…")
+    t.act(view::Role::Button, view::Action::Activate, label="Rename Alpha")
+    t.run_for(200.0)
+    debug_assert(store.folder_rename.at.has("f-alpha") && store.folder_rename.name.focused(), "Rename… opens inline editor on f-alpha")
+    debug_assert(store.folder_rename.name.text() == "Alpha", "inline editor pre-fills folder name")
+    debug_assert(t.contrast_faults().length() == 0, "dark contrast clean while renaming folder")
+
+    // Clicking the renaming folder row does not toggle collapse.
+    calls.clear()
+    t.act(view::Role::Button, view::Action::Activate, label="Alpha")
+    t.run_for(100.0)
+    debug_assert(!calls.contains("toggleFolderCollapsed:{\"id\":\"f-alpha\",\"collapsed\":true}"), "clicking renaming folder row must not toggle collapse")
+
+    // 2. Enter commits renameFolder with trimmed new name.
+    calls.clear()
+    t.type_text("Design")
+    t.key(ui::key_enter)
+    t.run_for(150.0)
+    debug_assert(!store.folder_rename.at.has("f-alpha"), "Enter closes folder rename")
+    debug_assert(calls.contains("renameFolder:{\"id\":\"f-alpha\",\"name\":\"Design\"}"), "Enter emits renameFolder: " + calls.join(","))
+
+    // 3. Unchanged or empty name skips renameFolder RPC.
+    calls.clear()
+    folder_rename_open(store, "f-alpha")
+    t.draw()
+    t.key(ui::key_enter)
+    t.run_for(100.0)
+    debug_assert(calls.length() == 0, "unchanged name emits no RPC: " + calls.join(","))
+
+    folder_rename_open(store, "f-alpha")
+    t.draw()
+    t.key(ui::key_code_backspace)
+    t.key(ui::key_enter)
+    t.run_for(100.0)
+    debug_assert(calls.length() == 0, "empty name emits no RPC: " + calls.join(","))
+
+    // 4. Outside-click commits new name.
+    calls.clear()
+    folder_rename_open(store, "f-alpha")
+    t.draw()
+    t.type_text("Renamed")
+    let today_rect = t.get(view::Role::Button, label="TodayTab").rect
+    t.tap(today_rect.0 + 40.0, today_rect.1 + 16.0)
+    t.run_for(150.0)
+    debug_assert(!store.folder_rename.at.has("f-alpha") && calls.contains("renameFolder:{\"id\":\"f-alpha\",\"name\":\"Renamed\"}"), "outside click commits renameFolder: " + calls.join(","))
+
+    // 5. CJK IME Escape cancels preedit first, second Escape cancels rename with 0 RPCs.
+    calls.clear()
+    folder_rename_open(store, "f-alpha")
+    t.draw()
+    t.type_text("kept")
+    t.compose("あ")
+    t.key(ui::key_escape)
+    debug_assert(store.folder_rename.at.has("f-alpha") && store.folder_rename.name.text() == "kept", "first Escape during IME keeps folder rename open")
+    t.compose("")
+    t.key(ui::key_escape)
+    t.run_for(100.0)
+    debug_assert(!store.folder_rename.at.has("f-alpha") && calls.length() == 0, "second Escape cancels rename with 0 RPCs")
+
+    // 6. Switching Space or deleting folder closes stale rename cleanly.
+    folder_rename_open(store, "f-alpha")
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(fr_snap(dark=true, space_id="sp-play")))
+    t.draw()
+    debug_assert(!store.folder_rename.at.has("f-alpha"), "switching Space closes stale folder rename")
+
+    store.apply_snapshot(parse_snapshot_json(fr_snap(dark=true, space_id="sp-work")))
+    t.draw()
+    folder_rename_open(store, "f-alpha")
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(fr_snap(dark=true, include_alpha=false)))
+    t.draw()
+    debug_assert(!store.folder_rename.at.has("f-alpha"), "deleting folder closes stale folder rename")
+
+    t.dispose()
+  })
+}
+
+
+test "Rename Folder mixed-version gate hides menu item when host lacks folderRenameCapable" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(720, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(fr_snap(folder_rename_capable=false)))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=500.0, theme=lg::ui_theme)
+    t.draw()
+    let alpha_r = t.get(view::Role::Button, label="Alpha").rect
+    t.right_click(alpha_r.0 + 40.0, alpha_r.1 + 16.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Rename Alpha") is None, "old host without folderRenameCapable hides Rename Folder")
+    debug_assert(t.query(view::Role::Button, label="New Subfolder in Alpha") is Some(_), "other folder menu actions remain visible")
+
+    // Upgrading snapshot capability exposes Rename…
+    store.apply_snapshot(parse_snapshot_json(fr_snap(folder_rename_capable=true)))
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Rename Alpha") is Some(_), "new host with folderRenameCapable shows Rename Folder")
+    t.dispose()
+  })
+}
+
+test "New Folder placeholder mounts, scrolls into view, and focuses from bottom of long scrolled list" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(721, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let mut tabs = ""
+    for i = 0; i < 60; i = i + 1 {
+      if i > 0 { tabs = tabs + "," }
+      let tid = 100 + i
+      let act = if i == 59 { "true" } else { "false" }
+      tabs = tabs + "{\"id\":" + tid.to_string() + ",\"rowKey\":" + tid.to_string() + ",\"title\":\"Tab " + i.to_string() + "\",\"url\":\"https://example.com/" + i.to_string() + "\",\"active\":" + act + ",\"pinned\":false,\"spaceId\":\"sp-work\"}"
+    }
+    let snap = "{\"folderRenameCapable\":true,\"theme\":\"light\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":159," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}]," +
+      "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+      "\"folders\":[{\"id\":\"f-alpha\",\"name\":\"Alpha\",\"spaceId\":\"sp-work\",\"collapsed\":false}]," +
+      "\"tabs\":[" + tabs + "]}"
+    store.apply_snapshot(parse_snapshot_json(snap))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=500.0, theme=lg::ui_theme)
+    t.run_for(200.0)
+    // Scroll down near the bottom of the 60-tab list so the folder section is offscreen.
+    t.wheel(120.0, 260.0, -2400.0)
+    t.run_for(200.0)
+
+    t.click(view::Role::Button, label="Create New")
+    t.click(view::Role::Button, label="New Folder")
+    t.run_for(200.0)
+
+    let nf = t.get(view::Role::TextField, label="New Folder Name")
+    debug_assert(nf.focused, "New Folder field must be mounted and focused even from bottom of long scrolled list")
+    debug_assert(nf.rect.2 >= 120.0 && nf.rect.3 >= 14.0, "New Folder field must have real geometry")
+    debug_assert(nf.rect.1 >= 0.0 && nf.rect.1 + nf.rect.3 <= 500.0, "New Folder field must be scrolled into visible viewport: y=\{nf.rect.1}")
+    store.new_folder_field.set("FromBottom")
+    t.key(ui::key_enter)
+    t.draw()
+    debug_assert(calls.contains("createFolder:{\"name\":\"FromBottom\",\"spaceId\":\"sp-work\"}"), "Enter submits createFolder from long list")
+    t.dispose()
+  })
+}
+
+test "Late createFolder reply from prior sidebar submit does not clobber newly opened sidebar draft" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(722, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(fr_snap()))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=500.0, theme=lg::ui_theme)
+    t.draw()
+
+    // Submit draft A from sidebar inline placeholder (closes synchronously, invoke in-flight).
+    t.click(view::Role::Button, label="Create New")
+    t.click(view::Role::Button, label="New Folder")
+    t.draw()
+    store.new_folder_field.set("DraftA")
+    t.key(ui::key_enter)
+    store.track_invoke(1L, "createFolder")
+    t.draw()
+    debug_assert(calls.contains("createFolder:{\"name\":\"DraftA\",\"spaceId\":\"sp-work\"}"), "DraftA submitted")
+    debug_assert(!store.new_folder_open.get(), "inline placeholder closed synchronously after DraftA submit")
+
+    // User immediately opens New Folder again and types DraftB before DraftA reply arrives.
+    t.click(view::Role::Button, label="Create New")
+    t.click(view::Role::Button, label="New Folder")
+    t.draw()
+    store.new_folder_field.set("DraftB")
+    t.draw()
+
+    // DraftA's createFolder reply arrives late.
+    store.handle_invoke_reply(1L, true, "{}")
+    t.draw()
+
+    debug_assert(store.new_folder_open.get(), "late DraftA reply must not close DraftB inline placeholder")
+    debug_assert(store.new_folder_field.text() == "DraftB", "late DraftA reply must not wipe DraftB text")
+    t.dispose()
+  })
+}

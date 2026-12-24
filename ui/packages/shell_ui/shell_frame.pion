@@ -100,6 +100,7 @@ pub struct ShellHostHooks {
   ///| Current session id to (stable row id, pinned, away from the recorded URL).
   pub tab_row_info : Option[(String) -> (String, Bool, Bool)]
   pub pinned_row : Option[ShellPinnedRow]
+  pub folder_row : Option[ShellFolderRow]
   ///| Tab id whose active card should snap to 1.0 immediately (e.g. successor after closing the active tab).
   pub active_tab_snap_id : Option[() -> String]
   ///| The window's multi-selection of tab rows (Cmd/Ctrl and Shift clicks). Without it a click with them shows the
@@ -126,6 +127,18 @@ pub struct ShellPinnedRow {
   ///| While it holds, `rename` (a field) stands in the title's place.
   pub renaming : (String) -> Bool
   pub rename : (view::View) -> Unit
+}
+
+pub struct ShellFolderRow {
+  pub renaming : (String) -> Bool
+  ///| Mounts the inline name field in the folder's title slot.
+  pub rename : (view::View) -> Unit
+  ///| True while the sidebar shows the inline New Folder placeholder row.
+  pub creating : () -> Bool
+  ///| Parent folder id of the inline New Folder placeholder ("" for top-level).
+  pub create_parent : () -> String
+  ///| Mounts the inline name field in the New Folder placeholder row's title slot.
+  pub create : (view::View) -> Unit
 }
 
 pub struct ShellSidebarTakeover {
@@ -190,6 +203,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     row_session: None,
     tab_row_info: None,
     pinned_row: None,
+    folder_row: None,
     active_tab_snap_id: None,
     tab_selection: None,
     sidebar_takeover: None,
@@ -1771,7 +1785,7 @@ fn TabDrag::shift_plan(self : TabDrag, model : ShellModel, hid : String, c : Str
       }
     } else {
       for i in 0..<keys.length() {
-        if keys[i] == "__div__" || keys[i] == "__newtab__" {
+        if keys[i] == "__div__" || keys[i] == "__newtab__" || keys[i] == "__newfolder__" {
           dst_idx = i
           break
         }
@@ -4501,7 +4515,7 @@ fn push_active_collapsed_child(
 }
 
 ///| that says what the list draws: the list is built from it and the selection is kept to it.
-fn sidebar_list_keys_of(model : ShellModel, folded : Bool, dragging : Bool, active_child : (String, String)) -> Array[String] {
+fn sidebar_list_keys_of(model : ShellModel, folded : Bool, dragging : Bool, active_child : (String, String), creating~ : Bool = false, create_parent~ : String = "") -> Array[String] {
   let out : Array[String] = []
   // (a private window keeps no folders, and draws nothing over its Private mark: a tab the host still has pinned
   // there goes among the others, under New Tab)
@@ -4545,6 +4559,9 @@ fn sidebar_list_keys_of(model : ShellModel, folded : Bool, dragging : Bool, acti
         match stack.pop() {
           Some((f, depth, phase)) => {
             if phase == 1 {
+              if creating && create_parent == f.id {
+                out.push("__newfolder__")
+              }
               push_grouped_tab_keys(out, sidebar_folder_tabs(model, f.id), "ft:", "fsp:")
             } else if seen.get(f.id) is None && depth <= 16 {
               seen.set(f.id, true)
@@ -4569,6 +4586,9 @@ fn sidebar_list_keys_of(model : ShellModel, folded : Bool, dragging : Bool, acti
                 }
                 if collapsed_active_root == f.id && active_tab != "" {
                   push_active_collapsed_child(out, model, active_folder, active_tab)
+                }
+                if creating && create_parent == f.id {
+                  out.push("__newfolder__")
                 }
               } else {
                 stack.push((f, depth, 1))
@@ -4596,11 +4616,14 @@ fn sidebar_list_keys_of(model : ShellModel, folded : Bool, dragging : Bool, acti
         drain()
       }
     }
+    if creating && create_parent == "" {
+      out.push("__newfolder__")
+    }
     push_grouped_tab_keys(out, sidebar_pinned_tabs(model), "t:", "sp:")
   }
   let today_ids = (model.today_tab_ids)()
   // (a private window's always: it carries the Private mark)
-  if model.folders().length() > 0 || sidebar_pinned_tabs(model).length() > 0 || dragging || today_ids.length() > 0 || private {
+  if model.folders().length() > 0 || creating || sidebar_pinned_tabs(model).length() > 0 || dragging || today_ids.length() > 0 || private {
     out.push("__div__")
   }
   out.push("__newtab__")
@@ -5797,14 +5820,15 @@ fn sidebar_plain_row(
   icon_in~ : () -> Double = fn() { SP_10 },
   gap~ : Double = SP_10,
   sinks~ : Bool = false,
+  renaming~ : () -> Bool = fn() { false },
 ) -> Unit {
   let _ = headless::button(
     parent,
     label,
-    fn(_e) -> Unit { on_press() },
+    fn(_e) -> Unit { if !signals::untracked(renaming) { on_press() } },
     fn(fh : view::View, btn : headless::Button) -> Unit {
       made(fh)
-      let hover_t = shell_fade_asym(fh, fn() { btn.hovered() || btn.pressed() })
+      let hover_t = shell_fade_asym(fh, fn() { !renaming() && (btn.hovered() || btn.pressed()) })
       let strong_t = shell_fade(fh, strong, duration_ms=MO_KEY_MS)
       let _ = fh
       .row(view::Live::Is(true))
@@ -5860,7 +5884,7 @@ fn sidebar_plain_row(
             }
           }
           text_by=>{label()}
-        />.allow_ellipsis(view::Live::Is(true))
+        />.allow_ellipsis(view::Live::Is(true)).alpha(view::Live::By(fn() { if renaming() { 0.0 } else { 1.0 } }))
       })
     },
   )
@@ -7056,8 +7080,31 @@ fn build_sidebar_contents(
         None => ("", "")
       }
     })
+    let folder_row = match hooks { Some(h) => h.folder_row; None => None }
+    let creating_folder_now = fn() -> Bool { folder_row is Some(fr) && (fr.creating)() }
+    let create_folder_parent_now = fn() -> String {
+      match folder_row {
+        Some(fr) => (fr.create_parent)()
+        None => ""
+      }
+    }
+    sb.reacts(fn() { (creating_folder_now(), create_folder_parent_now()) }, fn(st : (Bool, String)) -> Unit {
+      if st.0 {
+        if pinned_folded.untracked() {
+          pinned_folded.set(false)
+        }
+        list_place.bring("__newfolder__", offset=0.0 - SP_8)
+      }
+    }, at_start=false)
     let sidebar_list_keys = fn() -> Array[String] {
-      sidebar_list_keys_of(model, pinned_folded.get(), dr.id.get() != "", active_child.get())
+      sidebar_list_keys_of(
+        model,
+        pinned_folded.get(),
+        dr.id.get() != "",
+        active_child.get(),
+        creating=creating_folder_now(),
+        create_parent=create_folder_parent_now(),
+      )
     }
     // Capture `folded_ref` directly (never `dr`) so `list_keys_now`, `tab_exists`, and `eval_pending` form zero RC cycles.
     let folded_ref = dr.folded
@@ -7129,6 +7176,8 @@ fn build_sidebar_contents(
         6
       } else if k.starts_with("fsp:") {
         7
+      } else if k == "__newfolder__" {
+        8
       } else {
         5
       }
@@ -7170,7 +7219,7 @@ fn build_sidebar_contents(
       SidebarRows::{ raw, keys, pins, previous }
     }, same=fn(a, b) { a.raw == b.raw && a.keys == b.keys })
     let sidebar_row_reuses = fn(k : String) -> Bool {
-      k != "__div__" && k != "__newtab__"
+      k != "__div__" && k != "__newtab__" && k != "__newfolder__"
     }
     let key_contains_tab = fn(key : String, aid : String) -> Bool {
       if key == "t:" + aid || key == "ft:" + aid {
@@ -7667,7 +7716,56 @@ fn build_sidebar_contents(
           icon=28.0,
           icon_in=fn() { SP_2 },
           gap=SP_4,
+          renaming=fn() { folder_row is Some(fr) && (fr.renaming)(folder_id_c.get()) },
         )
+        if folder_row is Some(fr) {
+          row_host.show(fn() { (fr.renaming)(folder_id_c.get()) }, at_once=true, fn(at : view::View) -> Unit {
+            let _ = at
+            .over(view::Live::Is(true), edges=(Some(edge + SP_2 + 28.0 + SP_4), Some(SP_2), Some(SP_8 + SP_2), Some(SP_2)))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .padding(view::Live::By(fn() {
+              let d = shell_folder_depth(model.folder_by_id, folder_id_c.get())
+              (d.to_double() * SHELL_FOLDER_INDENT, SP_0, scroll_extra(), SP_0)
+            }))
+            (fr.rename)(at)
+          })
+        }
+      } else if shape == 8 {
+        // Inline New Folder placeholder row rendered at the exact insertion slot (mirrors a renaming folder row).
+        let _ = row_host.padding(view::Live::By(fn() {
+          let pid = create_folder_parent_now()
+          let d = if pid == "" {
+            0
+          } else {
+            let raw = shell_folder_depth(model.folder_by_id, pid) + 1
+            if raw > SHELL_FOLDER_MAX_DEPTH { SHELL_FOLDER_MAX_DEPTH } else { raw }
+          }
+          (d.to_double() * SHELL_FOLDER_INDENT, SP_0, SP_2 + scroll_extra(), SP_0)
+        }))
+        let _ = row_host.box(fn(fh : view::View) -> Unit {
+          let _ = fh
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .min_height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
+          .padding(view::Live::Is((edge + SP_2, SP_0, SP_8, SP_0)))
+          .gap(view::Live::Is(SP_4))
+          let _ = fh.box(fn(lead : view::View) -> Unit {
+            let _ = lead.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).shrink(view::Live::Is(0.0)).center()
+            let _ = shell_folder_icon(lead, fn() { shell_sidebar_accent(model) }, model.dark, fn(_n) { 1.0 })
+          })
+          if folder_row is Some(fr) {
+            let _ = fh.box(fn(slot : view::View) -> Unit {
+              let _ = slot
+              .grow(view::Live::Is(1.0))
+              .basis(view::Live::Is(Some(0.0)))
+              .min_width(view::Live::Is(Some(0.0)))
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              (fr.create)(slot)
+            })
+          }
+        })
       } else if shape == 4 {
         let _ = row_host.padding(view::Live::By(fn() { (SP_0, SP_0, SP_2 + scroll_extra(), SP_0) }))
         // The Pinned / Unpinned separator (Zen's `.pinned-tabs-container-separator`): 22pt, a 1pt hairline 15pt in
@@ -7784,6 +7882,7 @@ fn build_sidebar_contents(
         keep_alive=fn() {
           let keys : Array[String] = []
           for k in keep_sidebar_rows() { keys.push(stable_key(k)) }
+          if creating_folder_now() { keys.push("__newfolder__") }
           keys
         },
         end_room=fn() { SP_6 },

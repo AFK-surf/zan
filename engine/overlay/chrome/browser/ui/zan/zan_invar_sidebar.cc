@@ -6377,7 +6377,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   if (method == "addFavorite" || method == "removeFavorite" ||
       method == "reorderFavorites" || method == "releaseFavorite" ||
       method == "createFolder" || method == "toggleFolderCollapsed" ||
-      method == "moveFolder" || method == "deleteFolder" ||
+      method == "renameFolder" || method == "moveFolder" ||
+      method == "deleteFolder" ||
       method == "moveTabToFolder" || method == "archiveTab" ||
       method == "clearToday" || method == "restoreArchivedTab") {
     Profile* prof = active_browser->GetProfile();
@@ -6621,6 +6622,30 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           pid,
           MakeCollectionFieldPatch("folders", *id, "collapsed",
                                    base::Value(*collapsed)),
+          reinterpret_cast<uintptr_t>(this), std::move(send_write_reply));
+      return;
+    }
+
+    if (method == "renameFolder") {
+      const std::string* id = params.FindString("id");
+      const std::string* raw_name = params.FindString("name");
+      if (!id || id->empty() || cached_favorites_profile_id_ != pid) {
+        Reply(reply_surface_id, req_id, false, base::Value("folder_not_found"));
+        return;
+      }
+      std::string name = raw_name ? *raw_name : std::string();
+      base::TrimWhitespaceASCII(name, base::TRIM_ALL, &name);
+      if (name.empty()) {
+        Reply(reply_surface_id, req_id, false, base::Value("missing_name"));
+        return;
+      }
+      // Patch ONLY the `name` field on the single-threaded io_runner_ so a
+      // stale window can never resurrect a deleted Folder or overwrite a
+      // concurrent DeleteSpace spaceId / parentId / collapsed update.
+      store->WriteProfile(
+          pid,
+          MakeCollectionFieldPatch("folders", *id, "name",
+                                   base::Value(std::move(name))),
           reinterpret_cast<uintptr_t>(this), std::move(send_write_reply));
       return;
     }
@@ -10046,6 +10071,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         cached_favorites_profile_id_ == active_profile_id) {
       AppendHeldBackPins(ph_model, tabs);
       snap.Set("pinEditCapable", true);
+      snap.Set("folderRenameCapable", true);
     }
     // (ActiveZoomObserver schedules a snapshot as the level changes)
     int zoom_percent = 100;

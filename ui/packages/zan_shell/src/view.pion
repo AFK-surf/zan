@@ -1318,6 +1318,7 @@ fn zan_submit_new_folder(store : SidebarStore, raw : String) -> Unit {
   store.status_notice.set("")
   let eff_sp = zan_effective_space_id(store.snapshot.untracked())
   let parent_id = store.new_folder_parent_id.untracked()
+  store.settings_create_folder_pending.v = store.settings_create_folder_pending.v + 1
   (store.invoke)("createFolder", json_obj_create_folder(trimmed, eff_sp, parent_id))
 }
 
@@ -1346,112 +1347,31 @@ fn zan_open_new_folder(store : SidebarStore) -> Unit {
   store.library_open.set(false)
   zan_close_inline_creators(store)
   store.new_folder_parent_id.set("")
+  store.new_folder_field.set("")
   store.new_folder_open.set(true)
   store.new_folder_field.focus()
 }
 
-///| Opens the inline folder creator targeting `parent_fid` as the new subfolder's parent.
+///| Opens the inline folder placeholder targeting `parent_fid` as the new subfolder's parent.
 fn zan_open_new_subfolder(store : SidebarStore, parent_fid : String) -> Unit {
   store.library_open.set(false)
   zan_close_inline_creators(store)
+  if parent_fid != "" && store.folder_signal(parent_fid).untracked().collapsed {
+    (store.invoke)("toggleFolderCollapsed", json_obj_str_bool(parent_fid, "collapsed", false))
+  }
   store.new_folder_parent_id.set(parent_fid)
+  store.new_folder_field.set("")
   store.new_folder_open.set(true)
   store.new_folder_field.focus()
 }
 
 fn zan_close_inline_creators(store : SidebarStore) -> Unit {
   zan_space_edit_drop(store, "sidebar")
-  if store.new_folder_open.untracked() {
-    store.new_folder_open.set(false)
-    store.new_folder_parent_id.set("")
-    store.new_folder_field.set("")
-    store.status_notice.set("")
-  }
+  pin_rename_close(store, keep=false) |> ignore
+  folder_rename_close(store, keep=false) |> ignore
+  zan_new_folder_close(store, commit=false) |> ignore
   if store.new_space_open.untracked() { zan_close_new_space(store) }
   zan_create_space_abort(store)
-}
-
-fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
-  // Flat non-glass 2-row inline folder creator toggled by the bottom bar's New Folder icon.
-  // Stacked rows keep the input full-width even in a 240pt sidebar, and Escape dismisses it.
-  sb.show(fn() { store.new_folder_open.get() }, at_once=true, fn(box : view::View) -> Unit {
-    let _ = box
-    .margin(view::Live::Is((0.0, 6.0, 0.0, 2.0)))
-    .gap(view::Live::Is(6.0))
-    .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
-    .radius(view::Live::Is(12.0))
-    .rigid()
-    .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark_in(box)) }))
-    .on_key(fn(k : view::Key) -> Bool {
-      if k.mods == 0 && k.code == ui::key_escape {
-        // Respect active CJK IME composition: let the first Escape cancel preedit
-        // inside ui::field without closing the form or dropping the committed draft.
-        if store.new_folder_field.composing() {
-          // Cancel active IME preedit via Field::set(committed) so `marked` AND
-          // the reactive `said_composing` signal both clear while preserving text
-          // and the user's exact insertion point.
-          let caret = store.new_folder_field.caret()
-          store.new_folder_field.set(store.new_folder_field.text())
-          store.new_folder_field.set_selection(caret, caret)
-          return true
-        }
-        store.new_folder_open.set(false)
-        store.new_folder_parent_id.set("")
-        store.new_folder_field.set("")
-        store.status_notice.set("")
-        true
-      } else {
-        false
-      }
-    })
-    let _ = box.box(fn(fw : view::View) -> Unit {
-      let _ = fw
-      .height(view::Live::Is(Some(28.0)))
-      .lies_along(view::Live::Is(view::Lies::Middle))
-      .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
-      .radius(view::Live::Is(12.0))
-      .clips(view::Live::Is(true))
-      .ground(view::Live::By(fn() { lg::surface_in(fw).card_secondary }))
-      .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(fw).separator) }))
-      let _ = ui::field(
-        fw,
-        store.new_folder_field,
-        placeholder="Folder name…",
-        font_size=12.0,
-        max_lines=1,
-        enter_sends=true,
-        label="New Folder Name",
-        colors_by=fn() {
-          let s = lg::surface_in(fw)
-          (s.ink, shell_ui::shell_frame_ink_secondary(lg::is_dark_in(fw)), s.accent)
-        },
-        submitted=fn(v : String) -> Unit { zan_submit_new_folder(store, v) },
-      )
-    })
-    let _ = box.box(fn(acts : view::View) -> Unit {
-      let _ = acts
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .lies_along(view::Live::Is(view::Lies::End))
-      .gap(view::Live::Is(6.0))
-      .rigid()
-      sidebar_flat_footer_btn(
-        acts,
-        fn() { "Cancel" },
-        fn() {
-          store.new_folder_open.set(false)
-          store.new_folder_parent_id.set("")
-          store.new_folder_field.set("")
-          store.status_notice.set("")
-        },
-      )
-      sidebar_flat_footer_btn(
-        acts,
-        fn() { if store.new_folder_parent_id.get() != "" { "Create Subfolder" } else { "Create Folder" } },
-        fn() { zan_submit_new_folder(store, store.new_folder_field.text()) },
-      )
-    })
-  })
 }
 
 fn sidebar_url_is_copyable(url : String) -> Bool {
@@ -2522,6 +2442,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       (id, false, false)
     }),
     pinned_row: Some(zan_pinned_row(store)),
+    folder_row: Some(zan_folder_row(store)),
     active_tab_snap_id: Some(fn() {
       let id = store.snap_active_tab_id.v
       if id >= 0 { id.to_string() } else { "" }
@@ -2538,9 +2459,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       report_address_anchor(store, cap)
     }),
     site_info_open: Some(fn() { store.extensions_menu_open.get() || store.context_menu_kind.get() == "siteControls" }),
-    sidebar_folder_create_slot: Some(fn(sb : view::View) -> Unit {
-      build_sidebar_folder_slots(sb, store)
-    }),
     sidebar_takeover: Some(shell_ui::ShellSidebarTakeover::{
       on: fn() { zan_create_space_on(store) },
       body: fn(layer : view::View) -> Unit { build_create_space(layer, store) },
@@ -3094,6 +3012,15 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       if zan_space_edit_escape(store, "sidebar") {
         return true
       }
+      if store.folder_rename.id.v != "" {
+        if store.folder_rename.name.composing() {
+          let caret = store.folder_rename.name.caret()
+          store.folder_rename.name.set(store.folder_rename.name.text())
+          store.folder_rename.name.set_selection(caret, caret)
+          return true
+        }
+        return folder_rename_close(store, keep=false)
+      }
       if store.new_folder_open.untracked() {
         if store.new_folder_field.composing() {
           let caret = store.new_folder_field.caret()
@@ -3101,10 +3028,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
           store.new_folder_field.set_selection(caret, caret)
           return true
         }
-        store.new_folder_open.set(false)
-        store.new_folder_field.set("")
-        store.status_notice.set("")
-        return true
+        return zan_new_folder_close(store, commit=false)
       }
       // (last: whatever is open over the sidebar closes before the selection ends)
       if store.tab_selection.clear() {

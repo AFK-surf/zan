@@ -271,6 +271,8 @@ pub struct SidebarSnapshot {
   pub update_space_capable : Bool
   ///| The host keeps this window's pins with the Profile, and changes one's page or name (top-level `pinEditCapable`).
   pub pin_edit_capable : Bool
+  ///| The host supports `renameFolder` RPC (top-level `folderRenameCapable`).
+  pub folder_rename_capable : Bool
   ///| The host moves the page aside, at its own size, for a sidebar panel wider than the sidebar (`setSidebarPush`,
   ///| hostCaps.sidebarPushV1), and while it does says how wide the sidebar's surface is without that
   ///| (`sidebarPushDocked`, 0 otherwise).
@@ -385,7 +387,7 @@ pub struct SidebarSnapshot {
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
     app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
     host_ui_action_seq: 0, host_ui_action: "",
@@ -1280,6 +1282,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut space_tip_popup_capable = false
   let mut update_space_capable = false
   let mut pin_edit_capable = false
+  let mut folder_rename_capable = false
   let mut sidebar_push_capable = false
   let mut sidebar_push_docked = 0
   let mut reorder_spaces_capable = false
@@ -1437,6 +1440,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     }
     else if sj_key_eq(j, "sidebarDismissSeq") { sidebar_dismiss_seq = sj_read_int(j, 0) }
     else if sj_key_eq(j, "pinEditCapable") { pin_edit_capable = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "folderRenameCapable") { folder_rename_capable = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarPushDocked") { sidebar_push_docked = sj_read_int(j, 0) }
     else if sj_key_eq(j, "hostCaps") {
       let hc = sj_host_caps(j)
@@ -1519,7 +1523,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
     sidebar_transient_dismiss_capable, sidebar_dismiss_seq,
-    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, favorites_drag_capable, space_tip_popup_capable, update_space_capable, pin_edit_capable,
+    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, favorites_drag_capable, space_tip_popup_capable, update_space_capable, pin_edit_capable, folder_rename_capable,
     sidebar_push_capable, sidebar_push_docked: if sidebar_push_capable && sidebar_push_docked > 0 { sidebar_push_docked } else { 0 },
     reorder_spaces_capable,
     popup_surface, popup_closed,
@@ -2270,9 +2274,11 @@ pub struct SidebarStore {
   ///| A Space's name and icon edited in the Library or Settings (space_edit.pion).
   pub space_edit : SpaceEditState
   pub pin_rename : PinRename
+  pub folder_rename : FolderRename
   ///| A new Space placeholder column being created inline in the Library (library_spaces.pion).
   pub lib_space_create : LibSpaceCreateState
   pub new_folder_field : ui::Field
+  settings_create_folder_pending : signals::Ref[Int]
   pub pending_invokes : Map[Int64, (String, String, Int, Int)]
   pub pending_select_fav_fid : signals::Ref[String]
   pub pending_select_favs : Map[Int64, String]
@@ -2663,8 +2669,10 @@ pub fn SidebarStore::new(
     create_space: CreateSpaceState::new(),
     space_edit: SpaceEditState::new(),
     pin_rename: PinRename::new(),
+    folder_rename: FolderRename::new(),
     lib_space_create: LibSpaceCreateState::new(),
     new_folder_field: ui::Field::new(),
+    settings_create_folder_pending: signals::ref_new(0),
     pending_invokes: Map::new(),
     pending_select_fav_fid: signals::ref_new(""),
     pending_select_favs: Map::new(),
@@ -3241,6 +3249,12 @@ pub fn SidebarStore::handle_invoke_reply(
   if origin_overlay_seq != self.last_overlay_seq.v {
     return
   }
+  let create_folder_from_settings = if method == "createFolder" && self.settings_create_folder_pending.v > 0 {
+    self.settings_create_folder_pending.v = self.settings_create_folder_pending.v - 1
+    true
+  } else {
+    false
+  }
   if ok {
     self.status_notice.set("")
     if method == "createProfile" {
@@ -3251,9 +3265,12 @@ pub fn SidebarStore::handle_invoke_reply(
     } else if method == "createSpace" {
       self.new_space_field.set("")
     } else if method == "createFolder" {
-      self.new_folder_field.set("")
-      self.new_folder_open.set(false)
-      self.new_folder_parent_id.set("")
+      // Sidebar inline creator clears and closes synchronously on submit; only clear on reply
+      // when Settings submitted the request and no new sidebar draft is currently open.
+      if create_folder_from_settings && !self.new_folder_open.untracked() {
+        self.new_folder_field.set("")
+        self.new_folder_parent_id.set("")
+      }
     } else if (method == "archiveTab" || method == "addFavorite") && self.popup.surface.untracked() is None && self.overlay_open.get() {
       (self.invoke)("overlayClose", "{}")
     }
@@ -4178,6 +4195,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.close_context_menu(at_once=true)
     if prev_space != snap.active_space_id || prev_eff_space != eff_space_id || prev_profile != snap.active_profile_id {
       zan_space_edit_drop(self, "sidebar")
+      folder_rename_close(self, keep=false) |> ignore
+      zan_new_folder_close(self, commit=false) |> ignore
     }
   }
   self.has_applied_snapshot.v = true
@@ -4189,6 +4208,16 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let confirm_space = self.confirm_delete_space_id.untracked()
   if confirm_space != "" && (cur_spaces.length() <= 1 || !has_str_id(cur_spaces, confirm_space)) {
     self.confirm_delete_space_id.set("")
+  }
+  let renaming_fid = self.folder_rename.id.v
+  if renaming_fid != "" && !has_str_id(self.folder_ids.untracked(), renaming_fid) {
+    folder_rename_close(self, keep=false) |> ignore
+  }
+  if self.new_folder_open.untracked() {
+    let nf_pid = self.new_folder_parent_id.untracked()
+    if nf_pid != "" && !has_str_id(self.folder_ids.untracked(), nf_pid) {
+      zan_new_folder_close(self, commit=false) |> ignore
+    }
   }
   // (a Space's editor goes with the Space, with the host's leave to change it: the Profile in use's alone, never in a
   // private window)
