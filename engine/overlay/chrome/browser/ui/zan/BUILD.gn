@@ -287,6 +287,8 @@ source_set("zan") {
     "zan_crash_config.h",
     "zan_diag_abi.h",
     "zan_download_flight_policy.h",
+    "zan_download_flight_widget.cc",
+    "zan_download_flight_widget.h",
     "zan_download_observer.cc",
     "zan_download_observer.h",
     "zan_download_policy.h",
