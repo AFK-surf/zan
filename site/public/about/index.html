@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>About — Zan Browser</title>
-  <meta name="description" content="Zan is an open-source desktop browser on real Chromium, with an interface drawn natively on the GPU. No account, no built-in AI.">
+  <meta name="description" content="Zan is an open-source desktop browser on real Chromium, with an interface drawn straight on the GPU. No account, no built-in AI.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#fdf8ef" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0c0a1f" media="(prefers-color-scheme: dark)">
   <meta property="og:title" content="About Zan">
-  <meta property="og:description" content="An open-source browser on real Chromium, with a native GPU interface.">
+  <meta property="og:description" content="An open-source browser on real Chromium, with a GPU-rendered interface.">
   <meta property="og:image" content="https://zan.bz/og.jpg">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
@@ -33,7 +33,7 @@
   <main class="ab">
     <header class="ab-head">
       <h1 class="cl-title ab-title">A browser for every day</h1>
-      <p class="ab-lead">Zan is a desktop browser on real Chromium, with its whole interface drawn natively on the GPU. It is made to be the one you open first thing and leave open all day: fast, complete and quiet.</p>
+      <p class="ab-lead">Zan is a desktop browser on real Chromium, with its whole interface drawn straight on the GPU. It is made to be the one you open first thing and leave open all day: fast, complete and quiet.</p>
     </header>
 
     <section class="ab-perf" aria-labelledby="perf">
@@ -41,7 +41,7 @@
         <h2 id="perf" class="ab-big">High performance, down to the&nbsp;sidebar</h2>
         <p>The parts of Zan you touch all day (the sidebar, Spaces, split view, the command palette, Peek and Boosts) are not a web page running inside the browser. There is no React and no WebUI in them.</p>
         <p>They are written in Pion and drawn by Invar straight on the GPU, with Metal on macOS and Direct3D on Windows. Switching Spaces, dragging tabs and opening the palette stay smooth at high frame rates, and the interface leaves the memory and the processor to your pages.</p>
-        <p class="ab-sign">Native on both systems: notarized and signed for macOS, Authenticode-signed for Windows.</p>
+        <p class="ab-sign">Signed on both systems: notarized and signed for macOS, Authenticode-signed for Windows.</p>
       </div>
       <figure class="ab-stack">
         <div class="ab-layer ab-ui">
@@ -98,7 +98,7 @@
       <div class="ab-body">
         <p>Zan is MIT-licensed and developed in the open at <a class="ab-repo" href="https://github.com/AFK-surf/zan">github.com/AFK-surf/zan</a>. Because the interface is its own program, it improves in small, fast releases without waiting on a Chromium rebuild.</p>
         <p>Updates arrive as <code>.zdelta</code> patches of about 10–16&nbsp;MB, not a fresh download of several hundred, and Zan checks each one against an Ed25519 signature before applying it.</p>
-        <p class="ab-limits">Zan runs on macOS with Apple Silicon and on Windows x64. It does not bundle closed-source CDM binaries or enable commercial VMP or hardware DRM; Chromium’s Component Updater can fetch basic Widevine L3 on demand for L3 sites such as Spotify Web (taking effect with the next engine host build), while strict DRM services such as Netflix and Disney+ are not supported. There is no built-in ad blocker (use the extension you trust) and no mobile app or sync.</p>
+        <p class="ab-limits">Zan runs on macOS with Apple Silicon and on Windows x64. It does not bundle closed-source CDM binaries or enable commercial VMP or hardware DRM; Chromium’s Component Updater can fetch basic Widevine L3 on demand for L3 sites such as Spotify Web, while strict DRM services such as Netflix and Disney+ are not supported. There is no built-in ad blocker (use the extension you trust) and no mobile app or sync.</p>
       </div>
     </section>
 
