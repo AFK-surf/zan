@@ -3,10 +3,9 @@
 // Edit Theme Color…, New Folder, Manage Spaces… | Delete Space (red, while another Space is left to go to; asked
 // again in a dialog over the window before it goes, delete_dialog.pion).
 // A Space's icon in the foot opens it too (`on_space_icon_menu`), for that Space: the one the window shows or another.
-// Another Space's holds Edit Theme Color… (the window goes to the Space first and its editor opens there, SpaceMenuAct,
-// as the Library goes to a column's Space before its theme is edited), Manage Spaces… and Delete Space. Rename…,
-// Change Icon… and New Folder are done in the sidebar itself, for the Space the window shows (its name and its
-// icon's picker at the header, a folder in its list): they are that Space's alone.
+// Another Space's holds the same rows. What is done in the sidebar itself is done for the Space the window shows (its
+// name and its icon's picker at the header, a folder in its list, its theme), so the window goes to the Space first and
+// the row's act follows there (SpaceMenuAct), as the Library goes to a column's Space before its theme is edited.
 
 import "lg"
 import "shell_ui"
@@ -33,10 +32,12 @@ pub fn zan_open_space_menu(store : SidebarStore, x : Double, y : Double, sid~ : 
   true
 }
 
-///| What a row of another Space's menu does once the window shows that Space (`zan_space_menu_go`): what needs none
-///| of the sidebar's keys there, its editor and its dialog the window's own.
+///| What a row of another Space's menu does once the window shows that Space (`zan_space_menu_go`).
 #derive(Eq)
 enum SpaceMenuAct {
+  Rename
+  Icon
+  Folder
   Theme
   Delete
 }
@@ -57,9 +58,15 @@ fn zan_space_menu_here(sb : SidebarStore, sid : String, what : SpaceMenuAct) -> 
 }
 
 ///| `what` done for Space `sid`, which the window shows (or is asked about deleting from where it is), from `store`:
-///| the surface the menu is drawn in (the sidebar, or the host's popup).
-fn zan_space_menu_do(store : SidebarStore, sid : String, what : SpaceMenuAct) -> Unit {
+///| the surface the menu is drawn in (the sidebar, or the host's popup); what is done in the sidebar, in `sb`'s.
+fn zan_space_menu_do(store : SidebarStore, sb : SidebarStore, sid : String, what : SpaceMenuAct) -> Unit {
   match what {
+    SpaceMenuAct::Rename => zan_space_edit_open(sb, "sidebar", sid, SPACE_EDIT_ROW)
+    SpaceMenuAct::Icon => match sidebar_space_actions_by_wid.get(sb.surface_id) {
+      Some(act) => (act.change_icon)(sid)
+      None => zan_space_edit_open(sb, "sidebar", sid, SPACE_EDIT_ICON)
+    }
+    SpaceMenuAct::Folder => zan_open_new_folder(sb)
     SpaceMenuAct::Theme => zan_open_space_theme(store)
     SpaceMenuAct::Delete => zan_ask_delete_space(store, sid)
   }
@@ -82,7 +89,21 @@ fn zan_space_menu_go(sb : SidebarStore, sid : String, what : SpaceMenuAct) -> Un
 fn zan_space_go_answered(sb : SidebarStore, req_id : Int64, landed : Bool) -> Unit {
   guard sb.space_go_then.v is Some((rid, sid, what)) && rid == req_id else { return }
   sb.space_go_then.v = None
-  if landed && sid == zan_effective_space_id(sb.snapshot.untracked()) { zan_space_menu_do(sb, sid, what) }
+  if !landed || sid != zan_effective_space_id(sb.snapshot.untracked()) { return }
+  // (a field or a picker of the sidebar's opens once what the switch itself closes there is closed)
+  match what {
+    SpaceMenuAct::Theme | SpaceMenuAct::Delete => zan_space_menu_do(sb, sb, sid, what)
+    _ => signals::after_flush(fn() {
+      guard sb.sidebar_tree.v is Some(tree) && sid == zan_effective_space_id(sb.snapshot.untracked()) else { return }
+      // (in the sidebar's own window: an answer that came inside a press in the host's popup ends with that popup's
+      // in place, where a field of the sidebar's is given no keys)
+      ui::in_tree_window(tree, fn() {
+        // (the tab the Space shows took the keys as the window went there: asked back, for the field)
+        (sb.invoke)("focusSidebar", "{}")
+        zan_space_menu_do(sb, sb, sid, what)
+      })
+    })
+  }
 }
 
 ///| Per-sidebar local actions invoked when a sidebar context menu runs in the floating popup window.
@@ -114,7 +135,7 @@ fn zan_popup_origin_store(store : SidebarStore, origin_surface : Int) -> Sidebar
 fn build_space_menu_rows(
   body : view::View, root : view::View, store : SidebarStore,
   kind_by : () -> String, target_by : () -> String, keys_by : () -> Bool,
-  manage_spaces : () -> Unit, change_icon : (String) -> Unit,
+  manage_spaces : () -> Unit,
   close_menu~ : Option[() -> Unit] = None,
   action_store~ : () -> SidebarStore = fn() { store },
   field_close~ : Option[() -> Unit] = None,
@@ -135,38 +156,34 @@ fn build_space_menu_rows(
     let act = fn(what : SpaceMenuAct) -> () -> Unit {
       fn() {
         let (sid, sb) = (target_by(), action_store())
-        close()
+        match what {
+          SpaceMenuAct::Rename | SpaceMenuAct::Icon | SpaceMenuAct::Folder => close_to_field()
+          _ => close()
+        }
         if zan_space_menu_here(sb, sid, what) {
-          zan_space_menu_do(store, sid, what)
+          zan_space_menu_do(store, sb, sid, what)
         } else {
           zan_space_menu_go(sb, sid, what)
         }
       }
     }
-    // (what is done in the sidebar itself is the Space's the window shows alone: its name edited in the header, its
-    // icon picked under the header's, a folder named in its list; another Space has no such place in the sidebar)
-    let own = fn() -> Bool { target_by() == zan_effective_space_id(store.snapshot.get()) }
+    // (what opens a field: for another Space only on a host that gives the sidebar the keys once the window is there.
+    // A Space of another Profile is not one the host changes yet: it is once the window has gone to it)
+    let shown = fn() -> Bool { target_by() == zan_effective_space_id(store.snapshot.get()) }
+    let can_type = fn() -> Bool { shown() || store.snapshot.get().focus_sidebar_capable }
+    let can_edit = fn() -> Bool {
+      if shown() { zan_space_can_edit(store, target_by()) } else { can_type() && store.snapshot.get().update_space_capable }
+    }
     let _ = sm.gap(CTX_ROW_GAP)
-    sm.show(fn() { own() && zan_space_can_edit(store, target_by()) }, at_once=true, fn(rw : view::View) -> Unit {
-      sidebar_ctx_row(rw, fn() { "Rename…" }, fn() { "pen" }, fn() {
-        let sid = target_by()
-        close_to_field()
-        zan_space_edit_open(action_store(), "sidebar", sid, SPACE_EDIT_ROW)
-      })
+    sm.show(can_edit, at_once=true, fn(rw : view::View) -> Unit {
+      sidebar_ctx_row(rw, fn() { "Rename…" }, fn() { "pen" }, act(SpaceMenuAct::Rename))
     })
     sidebar_ctx_row(sm, fn() { "Edit Theme Color…" }, fn() { shell_ui::ICON_THEME }, act(SpaceMenuAct::Theme))
-    sm.show(fn() { own() && zan_space_can_edit(store, target_by()) }, at_once=true, fn(ci : view::View) -> Unit {
-      sidebar_ctx_row(ci, fn() { "Change Icon…" }, fn() { shell_ui::ICON_STAR }, fn() {
-        let sid = target_by()
-        close_to_field()
-        change_icon(sid)
-      })
+    sm.show(can_edit, at_once=true, fn(ci : view::View) -> Unit {
+      sidebar_ctx_row(ci, fn() { "Change Icon…" }, fn() { shell_ui::ICON_STAR }, act(SpaceMenuAct::Icon))
     })
-    sm.show(own, at_once=true, fn(nf : view::View) -> Unit {
-      sidebar_ctx_row(nf, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
-        close_to_field()
-        zan_open_new_folder(action_store())
-      })
+    sm.show(can_type, at_once=true, fn(nf : view::View) -> Unit {
+      sidebar_ctx_row(nf, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::Folder))
     })
     sidebar_ctx_row(sm, fn() { "Manage Spaces…" }, fn() { shell_ui::ICON_LAYERS }, fn() {
       close()

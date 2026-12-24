@@ -870,16 +870,16 @@ def layout_cases(exe, lib):
 
 def case_space_icon_menu(browser, name, space_id, shown):
     # A Space's icon in the sidebar's foot, the window on another Space (`shown`): a secondary press on it opens
-    # that Space's menu (no Rename… or Change Icon…, the rows of the window's own Space alone) and picks no Space.
-    # Its Delete Space asks about that Space in the window's dialog from where the window is, and the dialog's
-    # Cancel keeps the Space. Each step counts after the one before it alone: the menu after this step's own
-    # secondary press, the dialog after one press on that menu's row (Delete Space there, no Rename… or
-    # Change Icon…), the window on `shown` each time.
+    # that Space's menu, all its rows there, and picks no Space. Its Delete Space asks about that Space in the
+    # window's dialog from where the window is, and the dialog's Cancel keeps the Space. Each step counts after the
+    # one before it alone: the menu after this step's own secondary press, the dialog (which names its Space) after
+    # one press on that menu's row, the window on `shown` each time.
     here = "Hide Pinned Tabs of " + shown
     browser.desktop.click(browser.control("Space " + shown, sidebar=True))
     browser.control(here)
     confirm, cancel = "Confirm Delete Space " + name, "Cancel Delete Space"
-    menu = {"Delete Space": 1, "Change Icon…": 0, "Rename…": 0, here: 1}
+    # (Rename… and Change Icon… are there on a host that gives the sidebar the keys, `focusSidebarV1`)
+    menu = {"Delete Space": 1, here: 1}
     find = browser.desktop.find
     last = {"menus": 0, "pressed": False}
     asked_at = 0.0

@@ -5159,6 +5159,39 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "focusSidebar") {
+    // A field opened in the sidebar by no press there: the window went to
+    // another Space for it, and the tab shown there took the keys. Given only
+    // while this window (or its Profile's member over it) has them.
+    views::Widget* window =
+        shell_view_ && shell_view_->GetWidget()
+            ? shell_view_->GetWidget()->GetTopLevelWidget()
+            : nullptr;
+    if (window && !CanFocusPopupWindowPlatform(window)) {
+      auto* manager = ZanWindowGroupManager::GetInstance();
+      auto* group = manager ? manager->GetGroupForHost(browser_) : nullptr;
+      auto* member = group ? group->GetActiveMemberWidget() : nullptr;
+      auto weak = weak_factory_.GetWeakPtr();
+      if (member && CanFocusPopupWindowPlatform(member)) {
+        window->Activate();
+        if (!weak) {
+          return;
+        }
+      } else {
+        window = nullptr;
+      }
+    }
+    if (window) {
+      auto weak = weak_factory_.GetWeakPtr();
+      PreparePopupEscapeFocus(CurrentPopupOrigin());
+      if (!weak) {
+        return;
+      }
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(window != nullptr));
+    return;
+  }
+
   if (method == "setSidebarPush") {
     // A sidebar panel wider than the sidebar: the page moves aside by `extra`
     // (0: back) and keeps its size. Only what a docked sidebar can give is
@@ -9978,6 +10011,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("webviewSplitDragV1", true);
   caps.Set("updateSpaceV1", true);
   caps.Set("reorderSpacesV1", true);
+  caps.Set("focusSidebarV1", true);
   // (reorderFavorites, releaseFavorite, addFavorite's `beforeFavoriteId`,
   // tabDragUpdate's `favoriteId`)
   caps.Set("favoritesDragV1", true);

@@ -1960,7 +1960,6 @@ fn build_sidebar_context_menu(
   menu_opener : signals::Ref[Option[(view::NodeId, Bool)]],
   dismiss : (Bool) -> Unit,
   library_opener : signals::Ref[Option[(view::NodeId, Bool)]],
-  open_space_icon_picker : (String) -> Unit,
 ) -> Unit {
   build_context_menu_surface(root, store,
     fn() { if store.popup.presented.get() { "" } else { store.context_menu_kind.get() } }, fn() { store.context_menu_target_id.get() },
@@ -1982,7 +1981,7 @@ fn build_sidebar_context_menu(
       library_opener.v = None
       zan_library_show(store, "spaces")
       zan_library_open(store)
-    }, open_space_icon_picker)
+    })
 
     // 5c. A download's menu, from its row in the foot's preview or the Library (downloads_menu.pion).
     build_download_menu_rows(body, root, store, kind_by, target_by, fn() { menu_opener.v is Some((_, true)) }, fn() { store.close_context_menu() })
@@ -3021,8 +3020,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     manage_spaces: open_manage_spaces,
     change_icon: open_space_icon_picker,
   }
-  root.owns(fn() { sidebar_space_actions_by_wid.remove(store.surface_id) }) |> ignore
-  build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener, open_space_icon_picker)
+  store.sidebar_tree.v = Some(root.tree)
+  root.owns(fn() {
+    sidebar_space_actions_by_wid.remove(store.surface_id)
+    store.sidebar_tree.v = None
+  }) |> ignore
+  build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener)
   // Draw above the rows without changing their clipping or hit targets. On
   // macOS the host rounds its own layer and sends no radii to the sidebar.
   let rim_radii = fn() -> (Double, Double) {
