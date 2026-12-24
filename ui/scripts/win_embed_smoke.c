@@ -1450,6 +1450,7 @@ static int check_peek_rail_click_through(const wchar_t* host_class,
 static int g_drm_states, g_drm_title_ok, g_drm_not_here, g_drm_error, g_drm_cookie_set, g_drm_cookie_get, g_drm_closed;
 static char g_drm_last[2048];
 
+static void drm_caps_heard(const char* method, uint32_t method_len, const char* buf);
 static void drm_probe_heard(const char* method, uint32_t method_len, const char* params, uint32_t params_len) {
   char buf[2048];
   uint32_t n = params_len < sizeof(buf) - 1 ? params_len : (uint32_t)(sizeof(buf) - 1);
@@ -1457,6 +1458,7 @@ static void drm_probe_heard(const char* method, uint32_t method_len, const char*
   buf[n] = '\0';
   printf("DRM_PROBE t=%lu %.*s %s\n", (unsigned long)GetTickCount(), (int)method_len, method, buf);
   fflush(stdout);
+  drm_caps_heard(method, method_len, buf);
   if (method_len == 13 && memcmp(method, "drmProbeState", 13) == 0) {
     g_drm_states++;
     memcpy(g_drm_last, buf, n + 1);
@@ -1632,6 +1634,361 @@ static int run_drm_probe(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_at
   return title_a;
 }
 
+// SPIKE (never merged): `--drm-caps` opens the `drm_caps` surface (the container as the Mixed DRM Tab would open it on
+// the Invar being pinned) on the test's own pages at 127.0.0.1:18459 and says what the view tells its host through
+// each thing a person or the browser would do. Every wait has its own limit; every line is flushed as it is known.
+static int g_caps_focus_true, g_caps_focus_false, g_caps_audio_true, g_caps_audio_false, g_caps_keys, g_caps_key_taken;
+static int g_caps_said_keys, g_caps_open_tab, g_caps_full_true, g_caps_full_false, g_caps_cookies_url, g_caps_title_a;
+static int g_caps_title_b, g_caps_title_slow, g_caps_kind_renderer, g_caps_kind_browser, g_caps_can_back;
+static int g_caps_can_forward, g_caps_loading_on_a, g_caps_said_audio;
+
+static void drm_caps_heard(const char* method, uint32_t method_len, const char* buf) {
+  if (method_len == 13 && memcmp(method, "drmProbeState", 13) == 0) {
+    int a = strstr(buf, "\"title\":\"Zan A\"") != NULL, b = strstr(buf, "\"title\":\"Zan B\"") != NULL;
+    if (a) g_caps_title_a++;
+    if (b) g_caps_title_b++;
+    if (strstr(buf, "\"title\":\"Zan Slow\"")) g_caps_title_slow++;
+    if (strstr(buf, "\"kind\":\"renderer_exited\"")) g_caps_kind_renderer++;
+    if (strstr(buf, "\"kind\":\"browser_exited\"")) g_caps_kind_browser++;
+    g_caps_can_back = strstr(buf, "\"can_back\":true") != NULL;
+    g_caps_can_forward = strstr(buf, "\"can_forward\":true") != NULL;
+    // (the address still the old page's while the next one is asked for and not yet there)
+    if (strstr(buf, "/a.html\"") && strstr(buf, "\"loading\":true") && a) g_caps_loading_on_a++;
+  } else if (method_len == 12 && memcmp(method, "drmProbeNote", 12) == 0) {
+    if (strstr(buf, "\"what\":\"focus\",\"detail\":\"true\"")) g_caps_focus_true++;
+    if (strstr(buf, "\"what\":\"focus\",\"detail\":\"false\"")) g_caps_focus_false++;
+    if (strstr(buf, "\"what\":\"audio\",\"detail\":\"true\"")) g_caps_audio_true++;
+    if (strstr(buf, "\"what\":\"audio\",\"detail\":\"false\"")) g_caps_audio_false++;
+    if (strstr(buf, "\"what\":\"fullscreen\",\"detail\":\"true\"")) g_caps_full_true++;
+    if (strstr(buf, "\"what\":\"fullscreen\",\"detail\":\"false\"")) g_caps_full_false++;
+    if (strstr(buf, "\"what\":\"key\"")) { g_caps_keys++; if (strstr(buf, "taken=true")) g_caps_key_taken++; }
+    if (strstr(buf, "\"what\":\"said\",\"detail\":\"key ")) g_caps_said_keys++;
+    if (strstr(buf, "\"what\":\"said\",\"detail\":\"audio ")) g_caps_said_audio++;
+    if (strstr(buf, "\"what\":\"open_tab\"")) g_caps_open_tab++;
+    if (strstr(buf, "\"what\":\"cookies_url\"")) g_caps_cookies_url++;
+  }
+}
+
+static int pred_caps_nonzero(void* c) { return *(int*)c != 0; }
+static int pred_caps_more(void* c) { int** p = (int**)c; return *p[0] != *p[1]; }
+
+static void caps_push(zan_invar_push_snapshot_fn fn_push, int32_t sid, const char* json) {
+  fn_push(sid, json, (uint32_t)strlen(json));
+}
+
+// The window in front, by the ways Windows lets a process that is not in front ask for it.
+static int caps_front(HWND w) {
+  if (GetForegroundWindow() == w) return 1;
+  INPUT alt[2];
+  ZeroMemory(alt, sizeof(alt));
+  alt[0].type = alt[1].type = INPUT_KEYBOARD;
+  alt[0].ki.wVk = alt[1].ki.wVk = VK_MENU;
+  alt[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  SendInput(2, alt, sizeof(INPUT));
+  DWORD fg = GetWindowThreadProcessId(GetForegroundWindow(), NULL), me = GetCurrentThreadId();
+  if (fg && fg != me) AttachThreadInput(me, fg, TRUE);
+  BringWindowToTop(w);
+  SetForegroundWindow(w);
+  if (fg && fg != me) AttachThreadInput(me, fg, FALSE);
+  pump_ms(200);
+  return GetForegroundWindow() == w;
+}
+
+static void caps_click_screen(int sx, int sy) {
+  INPUT in[3];
+  ZeroMemory(in, sizeof(in));
+  int vw = GetSystemMetrics(SM_CXSCREEN), vh = GetSystemMetrics(SM_CYSCREEN);
+  for (int i = 0; i < 3; i++) {
+    in[i].type = INPUT_MOUSE;
+    in[i].mi.dx = (LONG)((sx * 65535LL) / (vw > 1 ? vw - 1 : 1));
+    in[i].mi.dy = (LONG)((sy * 65535LL) / (vh > 1 ? vh - 1 : 1));
+  }
+  in[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+  in[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE;
+  in[2].mi.dwFlags = MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE;
+  SendInput(1, in, sizeof(INPUT));
+  pump_ms(60);
+  SendInput(2, in + 1, sizeof(INPUT));
+}
+
+static void caps_click_in(HWND child, int x, int y) {
+  POINT p = { x, y };
+  ClientToScreen(child, &p);
+  caps_click_screen(p.x, p.y);
+}
+
+// One key with the modifiers held (1 Ctrl, 2 Alt, 4 Shift), as a person's own.
+static void caps_key(WORD vk, int mods) {
+  INPUT in[8];
+  ZeroMemory(in, sizeof(in));
+  int n = 0;
+  WORD held[3] = { VK_CONTROL, VK_MENU, VK_SHIFT };
+  for (int i = 0; i < 3; i++) if (mods & (1 << i)) { in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = held[i]; n++; }
+  in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = vk; n++;
+  in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = vk; in[n].ki.dwFlags = KEYEVENTF_KEYUP; n++;
+  for (int i = 2; i >= 0; i--) if (mods & (1 << i)) { in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = held[i]; in[n].ki.dwFlags = KEYEVENTF_KEYUP; n++; }
+  SendInput(n, in, sizeof(INPUT));
+}
+
+static BOOL CALLBACK caps_find_pid_window(HWND w, LPARAM lp) {
+  DWORD* want = (DWORD*)lp;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(w, &pid);
+  if (pid == want[0] && IsWindowVisible(w) && !GetWindow(w, GW_OWNER)) { want[1] = (DWORD)(uintptr_t)w; return FALSE; }
+  return TRUE;
+}
+
+static DWORD WINAPI caps_close_box(LPVOID unused) {
+  (void)unused;
+  Sleep(2500);
+  HWND box = FindWindowW(NULL, L"ZanDrmCapsBox");
+  if (box) PostMessageW(box, WM_CLOSE, 0, 0);
+  return 0;
+}
+
+typedef struct CapsCtx { zan_invar_push_snapshot_fn push; int32_t sid; HWND host, child, other; } CapsCtx;
+
+// The page given the keys again (asked of the view; a press on it where asking is not enough).
+static int caps_refocus(CapsCtx* c) {
+  int front = caps_front(c->host);
+  if (IsIconic(c->host)) ShowWindow(c->host, SW_RESTORE);
+  int before = g_caps_focus_true;
+  int* more[2] = { &g_caps_focus_true, &before };
+  pump_until(pred_caps_more, more, 800);
+  int by_itself = g_caps_focus_true != before;
+  int by_ask = 0, by_press = 0;
+  if (!by_itself) {
+    caps_push(c->push, c->sid, "{\"cmd\":\"focus\"}");
+    by_ask = pump_until(pred_caps_more, more, 2500);
+    if (!by_ask) {
+      caps_click_in(c->child, 500, 60);
+      by_press = pump_until(pred_caps_more, more, 2500);
+    }
+  }
+  printf("DRM_CAPS refocus front=%d by_itself=%d by_ask=%d by_press=%d\n", front, by_itself, by_ask, by_press);
+  fflush(stdout);
+  return by_itself || by_ask || by_press;
+}
+
+static void caps_leave(CapsCtx* c, const char* how) {
+  int had = caps_refocus(c);
+  int before = g_caps_focus_false;
+  int* more[2] = { &g_caps_focus_false, &before };
+  DWORD t0 = GetTickCount();
+  int done = 1;
+  if (strcmp(how, "other_app") == 0) {
+    done = c->other && SetForegroundWindow(c->other);
+  } else if (strcmp(how, "alt_tab") == 0) {
+    INPUT in[4];
+    ZeroMemory(in, sizeof(in));
+    for (int i = 0; i < 4; i++) in[i].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = VK_MENU; in[1].ki.wVk = VK_TAB;
+    in[2].ki.wVk = VK_TAB; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    in[3].ki.wVk = VK_MENU; in[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof(INPUT));
+    pump_ms(150);
+    SendInput(2, in + 2, sizeof(INPUT));
+  } else if (strcmp(how, "taskbar") == 0) {
+    HWND bar = FindWindowW(L"Shell_TrayWnd", NULL);
+    RECT r;
+    done = bar && GetWindowRect(bar, &r);
+    if (done) caps_click_screen(r.left + (r.right - r.left) * 3 / 4, (r.top + r.bottom) / 2);
+  } else if (strcmp(how, "minimize") == 0) {
+    ShowWindow(c->host, SW_MINIMIZE);
+  } else if (strcmp(how, "host_focus") == 0) {
+    SetFocus(c->host);
+  } else if (strcmp(how, "system_dialog") == 0) {
+    HANDLE th = CreateThread(NULL, 0, caps_close_box, NULL, 0, NULL);
+    MessageBoxW(c->host, L"spike", L"ZanDrmCapsBox", MB_OK);  // (pumps messages itself: what is told meanwhile is heard)
+    if (th) { WaitForSingleObject(th, 4000); CloseHandle(th); }
+  }
+  int told = done ? pump_until(pred_caps_more, more, 3000) : 0;
+  HWND fg = GetForegroundWindow();
+  wchar_t cls[64] = L"";
+  if (fg) GetClassNameW(fg, cls, 64);
+  printf("DRM_CAPS leave how=%s had_focus=%d done=%d focus_false_told=%d ms=%lu front_now=%ls host_front=%d\n", how, had, done,
+         told, (unsigned long)(GetTickCount() - t0), cls, fg == c->host);
+  fflush(stdout);
+}
+
+static void caps_try_key(CapsCtx* c, const char* name, WORD vk, int mods) {
+  int k0 = g_caps_keys, t0 = g_caps_key_taken, s0 = g_caps_said_keys;
+  caps_key(vk, mods);
+  pump_ms(700);
+  printf("DRM_CAPS key name=%s offered_to_app=%d taken_by_app=%d seen_by_page=%d\n", name, g_caps_keys - k0,
+         g_caps_key_taken - t0, g_caps_said_keys - s0);
+  fflush(stdout);
+  (void)c;
+}
+
+static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_attach, zan_invar_native_view_fn fn_view,
+                        zan_invar_push_snapshot_fn fn_push, zan_invar_detach_fn fn_detach, const wchar_t* cls) {
+  DrmProc procs[64];
+  HWND host = CreateWindowExW(0, cls, L"ZanDrmCapsHost", WS_OVERLAPPEDWINDOW, 40, 40, 1040, 760, NULL, NULL,
+                              GetModuleHandleW(NULL), NULL);
+  ShowWindow(host, SW_SHOW);
+  printf("DRM_CAPS host front=%d screen=%dx%d tray=%p\n", caps_front(host), GetSystemMetrics(SM_CXSCREEN),
+         GetSystemMetrics(SM_CYSCREEN), (void*)FindWindowW(L"Shell_TrayWnd", NULL));
+  fflush(stdout);
+  for (int round = 0; round < 2; round++) {
+    g_caps_title_a = g_caps_title_b = g_drm_closed = 0;
+    DWORD t_attach = GetTickCount();
+    int32_t sid = fn_attach("drm_caps", 8, 0, vt, (void*)(intptr_t)(40 + round));
+    HWND child = sid > 0 ? (HWND)fn_view(sid) : NULL;
+    printf("DRM_CAPS round=%d attach sid=%d child=%p\n", round, sid, (void*)child);
+    fflush(stdout);
+    if (!child) return 0;
+    SetParent(child, host);
+    // 1. Hidden from the start: does the first page come without ever being shown?
+    SetWindowPos(child, NULL, 0, 0, 1000, 700, SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+    int hidden_ok = pump_until(pred_caps_nonzero, &g_caps_title_a, 30000);
+    printf("DRM_CAPS round=%d hidden_first_page=%d ms=%lu child_visible=%d last=%s\n", round, hidden_ok,
+           (unsigned long)(GetTickCount() - t_attach), IsWindowVisible(child), g_drm_last);
+    fflush(stdout);
+    ShowWindow(child, SW_SHOWNA);
+    if (!hidden_ok) {
+      int shown_ok = pump_until(pred_caps_nonzero, &g_caps_title_a, 30000);
+      printf("DRM_CAPS round=%d first_page_after_show=%d ms=%lu last=%s\n", round, shown_ok,
+             (unsigned long)(GetTickCount() - t_attach), g_drm_last);
+      fflush(stdout);
+    }
+    pump_ms(500);
+    int n = drm_procs(procs, 64);
+    drm_print_procs("caps-after-load", procs, n);
+    CapsCtx c = { fn_push, sid, host, child, NULL };
+    if (round == 0) {
+      // 2. Focus: asked of the view, then lost by each way of leaving.
+      STARTUPINFOW si;
+      PROCESS_INFORMATION pi;
+      ZeroMemory(&si, sizeof(si));
+      si.cb = sizeof(si);
+      si.dwFlags = STARTF_USESHOWWINDOW;
+      si.wShowWindow = SW_SHOWNOACTIVATE;
+      wchar_t cmd[] = L"notepad.exe";
+      DWORD found[2] = { 0, 0 };
+      if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        WaitForInputIdle(pi.hProcess, 5000);
+        found[0] = pi.dwProcessId;
+        for (int i = 0; i < 20 && !found[1]; i++) { pump_ms(150); EnumWindows(caps_find_pid_window, (LPARAM)found); }
+        c.other = (HWND)(uintptr_t)found[1];
+      }
+      printf("DRM_CAPS other_app notepad pid=%lu window=%p\n", (unsigned long)found[0], (void*)c.other);
+      fflush(stdout);
+      const char* ways[] = { "host_focus", "other_app", "alt_tab", "taskbar", "system_dialog", "minimize" };
+      for (int i = 0; i < 6; i++) caps_leave(&c, ways[i]);
+      if (found[0]) { TerminateProcess(pi.hProcess, 0); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+      // 3. Keys with the page holding them.
+      caps_refocus(&c);
+      caps_try_key(&c, "plain_x", 'X', 0);
+      caps_try_key(&c, "ctrl_w", 'W', 1);
+      caps_try_key(&c, "ctrl_l", 'L', 1);
+      caps_try_key(&c, "ctrl_shift_t", 'T', 1 | 4);
+      caps_try_key(&c, "ctrl_tab", VK_TAB, 1);
+      caps_try_key(&c, "f5", VK_F5, 0);
+      caps_try_key(&c, "f12", VK_F12, 0);
+      caps_try_key(&c, "ctrl_alt_e", 'E', 1 | 2);
+      caps_try_key(&c, "alt_left", VK_LEFT, 2);
+      caps_try_key(&c, "escape", VK_ESCAPE, 0);
+      // 4. Sound: started by the page's own script (the test lets it start without a press), then muted, then stopped.
+      caps_push(fn_push, sid, "{\"cmd\":\"script\",\"js\":\"zanAudio(1)\"}");
+      int audio_on = pump_until(pred_caps_nonzero, &g_caps_audio_true, 6000);
+      printf("DRM_CAPS audio started_by_script told_playing=%d page_said=%d\n", audio_on, g_caps_said_audio);
+      if (!audio_on) {
+        caps_refocus(&c);
+        caps_click_in(child, 500, 520);
+        audio_on = pump_until(pred_caps_nonzero, &g_caps_audio_true, 6000);
+        printf("DRM_CAPS audio started_by_press told_playing=%d page_said=%d\n", audio_on, g_caps_said_audio);
+      }
+      fflush(stdout);
+      int f0 = g_caps_audio_false;
+      caps_push(fn_push, sid, "{\"cmd\":\"mute\"}");
+      pump_ms(1500);
+      printf("DRM_CAPS audio muted told_not_playing=%d\n", g_caps_audio_false - f0);
+      ShowWindow(child, SW_HIDE);
+      pump_ms(2500);
+      printf("DRM_CAPS audio hidden_2500ms told_not_playing=%d\n", g_caps_audio_false - f0);
+      ShowWindow(child, SW_SHOWNA);
+      caps_push(fn_push, sid, "{\"cmd\":\"unmute\"}");
+      pump_ms(500);
+      caps_push(fn_push, sid, "{\"cmd\":\"script\",\"js\":\"zanAudio(0)\"}");
+      int* more[2] = { &g_caps_audio_false, &f0 };
+      int audio_off = pump_until(pred_caps_more, more, 6000);
+      printf("DRM_CAPS audio stopped told_not_playing=%d\n", audio_off);
+      fflush(stdout);
+      // 5. A new window asked for by a press, and the page's own fullscreen.
+      caps_refocus(&c);
+      caps_click_in(child, 500, 300);
+      int tab = pump_until(pred_caps_nonzero, &g_caps_open_tab, 4000);
+      printf("DRM_CAPS open_tab by_press=%d\n", tab);
+      caps_refocus(&c);
+      caps_key('F', 0);
+      int full = pump_until(pred_caps_nonzero, &g_caps_full_true, 4000);
+      RECT wr;
+      GetWindowRect(child, &wr);
+      printf("DRM_CAPS fullscreen told_entered=%d child=%ldx%ld\n", full, wr.right - wr.left, wr.bottom - wr.top);
+      caps_key(VK_ESCAPE, 0);
+      int unfull = pump_until(pred_caps_nonzero, &g_caps_full_false, 4000);
+      printf("DRM_CAPS fullscreen told_left=%d\n", unfull);
+      fflush(stdout);
+      // 6. History and the committed address: a page that takes 3 s to answer, then b, back and forward.
+      g_caps_loading_on_a = 0;
+      caps_push(fn_push, sid, "{\"cmd\":\"load\",\"url\":\"http://127.0.0.1:18459/slow.html\"}");
+      int slow = pump_until(pred_caps_nonzero, &g_caps_title_slow, 15000);
+      printf("DRM_CAPS committed_url slow_page_came=%d states_still_on_a_while_loading=%d last=%s\n", slow,
+             g_caps_loading_on_a, g_drm_last);
+      caps_push(fn_push, sid, "{\"cmd\":\"load\",\"url\":\"http://127.0.0.1:18459/b.html\"}");
+      int b = pump_until(pred_caps_nonzero, &g_caps_title_b, 15000);
+      pump_ms(400);
+      printf("DRM_CAPS history at_b=%d can_back=%d can_forward=%d\n", b, g_caps_can_back, g_caps_can_forward);
+      g_caps_title_slow = 0;
+      caps_push(fn_push, sid, "{\"cmd\":\"back\"}");
+      int back = pump_until(pred_caps_nonzero, &g_caps_title_slow, 15000);
+      pump_ms(400);
+      printf("DRM_CAPS history went_back=%d can_back=%d can_forward=%d last=%s\n", back, g_caps_can_back,
+             g_caps_can_forward, g_drm_last);
+      g_caps_title_b = 0;
+      caps_push(fn_push, sid, "{\"cmd\":\"forward\"}");
+      int fwd = pump_until(pred_caps_nonzero, &g_caps_title_b, 15000);
+      pump_ms(400);
+      printf("DRM_CAPS history went_forward=%d can_back=%d can_forward=%d\n", fwd, g_caps_can_back, g_caps_can_forward);
+      fflush(stdout);
+      // 7. Cookies: one of no SameSite written, then those of the page's address read.
+      caps_push(fn_push, sid, "{\"cmd\":\"cookies\"}");
+      int ck = pump_until(pred_caps_nonzero, &g_caps_cookies_url, 15000);
+      printf("DRM_CAPS cookies_for_url answered=%d\n", ck);
+      fflush(stdout);
+      // 8. The page's own process ended.
+      n = drm_procs(procs, 64);
+      int ended = 0;
+      for (int i = 0; i < n; i++) if (procs[i].kind == 2) ended += drm_end(procs[i].pid);
+      int kind = pump_until(pred_caps_nonzero, &g_caps_kind_renderer, 15000);
+      printf("DRM_CAPS crash ended_renderers=%d told_renderer_exited=%d last=%s\n", ended, kind, g_drm_last);
+      fflush(stdout);
+    } else {
+      // 9. The whole browser process ended.
+      int ended = 0;
+      for (int i = 0; i < n; i++) if (procs[i].kind == 1) ended += drm_end(procs[i].pid);
+      int kind = pump_until(pred_caps_nonzero, &g_caps_kind_browser, 15000);
+      printf("DRM_CAPS crash ended_browsers=%d told_browser_exited=%d last=%s\n", ended, kind, g_drm_last);
+      fflush(stdout);
+    }
+    caps_push(fn_push, sid, "{\"cmd\":\"close\"}");
+    pump_until(pred_drm_closed, NULL, 5000);
+    ShowWindow(child, SW_HIDE);
+    SetParent(child, HWND_MESSAGE);
+    fn_detach(sid);
+    pump_ms(4000);
+    int n2 = drm_procs(procs, 64);
+    drm_print_procs("caps-after-detach", procs, n2);
+    printf("DRM_CAPS round=%d closed=%d webview_processes_left=%d\n", round, g_drm_closed, n2);
+    fflush(stdout);
+  }
+  DestroyWindow(host);
+  printf("DRM_CAPS done\n");
+  fflush(stdout);
+  return 1;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: %s <path-to-zan_invar_shell.dll> [--expect-clear-fail|--sidebar-corners [shots dir]]\n", argv[0]);
@@ -1640,7 +1997,8 @@ int main(int argc, char** argv) {
   int expect_clear_fail = (argc >= 3 && strcmp(argv[2], "--expect-clear-fail") == 0);
   int sidebar_corners = (argc >= 3 && strcmp(argv[2], "--sidebar-corners") == 0);
   int drm_kept = (argc >= 3 && strcmp(argv[2], "--drm-probe-kept") == 0);
-  int drm_probe = drm_kept || (argc >= 3 && strcmp(argv[2], "--drm-probe") == 0);
+  int drm_caps = (argc >= 3 && strcmp(argv[2], "--drm-caps") == 0);
+  int drm_probe = drm_caps || drm_kept || (argc >= 3 && strcmp(argv[2], "--drm-probe") == 0);
   if (sidebar_corners) {
     SetProcessDPIAware();
     if (argc >= 4 && (CreateDirectoryA(argv[3], NULL) || GetLastError() == ERROR_ALREADY_EXISTS)) {
@@ -1724,7 +2082,8 @@ int main(int argc, char** argv) {
   RegisterClassExW(&wc);
 
   if (drm_probe) {
-    int ok = run_drm_probe(&vt, fn_attach, fn_view, fn_push, fn_detach, wc.lpszClassName, drm_kept);
+    int ok = drm_caps ? run_drm_caps(&vt, fn_attach, fn_view, fn_push, fn_detach, wc.lpszClassName)
+                      : run_drm_probe(&vt, fn_attach, fn_view, fn_push, fn_detach, wc.lpszClassName, drm_kept);
     printf("DRM_PROBE leaving main ok=%d\n", ok);
     fflush(stdout);
     CoUninitialize();

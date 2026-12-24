@@ -375,20 +375,19 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       )
     }
   }
-  if kind == "drm_probe" || kind == "drm_probe_kept" {
+  if kind == "drm_probe" || kind == "drm_probe_kept" || kind == "drm_caps" {
     let probe = match drm_probes_by_wid.get(wid) {
       Some(existing) => existing
       None => {
-        let created = DrmProbe::new(kind == "drm_probe_kept")
+        let created = DrmProbe::new(kind == "drm_probe_kept", caps=kind == "drm_caps")
         drm_probes_by_wid[wid] = created
         created
       }
     }
     return fn(root : view::View) -> Unit {
       zan_configure_desktop_tree(root)
-      build_drm_probe_surface(root, probe, fn(method : String, params : String) -> Unit {
-        invoke_host(wid, method, params)
-      })
+      let tell = fn(method : String, params : String) -> Unit { invoke_host(wid, method, params) }
+      if probe.caps { build_drm_caps_surface(root, probe, tell) } else { build_drm_probe_surface(root, probe, tell) }
     }
   }
   if kind == "split_header" {
@@ -544,9 +543,9 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
     }
     return
   }
-  if kind == "drm_probe" || kind == "drm_probe_kept" {
+  if kind == "drm_probe" || kind == "drm_probe_kept" || kind == "drm_caps" {
     if !drm_probes_by_wid.contains(wid) {
-      drm_probes_by_wid[wid] = DrmProbe::new(kind == "drm_probe_kept")
+      drm_probes_by_wid[wid] = DrmProbe::new(kind == "drm_probe_kept", caps=kind == "drm_caps")
     }
     return
   }
@@ -738,7 +737,7 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
   }
   match drm_probes_by_wid.get(surface_id) {
     Some(probe) => {
-      ui::in_window(surface_id, fn() -> Unit { drm_probe_command(probe, raw) })
+      ui::in_window(surface_id, fn() -> Unit { if probe.caps { drm_caps_command(probe, raw) } else { drm_probe_command(probe, raw) } })
       return
     }
     None => ()

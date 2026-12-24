@@ -64,6 +64,83 @@ def _run_step(cmd: Sequence[str], *, env: Mapping[str, str], cwd: str | None = N
     return proc.returncode, proc.stdout or ""
 
 
+_DRM_CAPS_PAGE = """<!doctype html><meta charset=utf-8><title>Zan %s</title>
+<style>body{margin:0;font:16px sans-serif}div,a,input{position:absolute;left:0;width:100%%;box-sizing:border-box}</style>
+<input id=i style="top:0;height:120px" autofocus>
+<a id=n href="/b.html" target="_blank" style="top:200px;height:200px;background:#cde">new tab</a>
+<div id=s style="top:440px;height:160px;background:#edc">sound</div>
+<script>
+var say=function(t){try{invarHost.post(t)}catch(e){}};
+var ctx=null,osc=null;
+function zanAudio(on){try{
+  if(on){ctx=ctx||new AudioContext();osc=ctx.createOscillator();var g=ctx.createGain();g.gain.value=0.05;
+    osc.connect(g);g.connect(ctx.destination);osc.start();ctx.resume().then(function(){say('audio on '+ctx.state)},function(e){say('audio refused '+e)});
+    say('audio asked '+ctx.state)}
+  else{if(osc){osc.stop();osc=null}if(ctx){ctx.close();ctx=null}say('audio off')}
+}catch(e){say('audio error '+e)}}
+document.getElementById('s').addEventListener('click',function(){zanAudio(1)});
+addEventListener('keydown',function(e){say('key '+e.key+' ctrl='+e.ctrlKey+' alt='+e.altKey+' shift='+e.shiftKey);
+  if(e.key==='f'&&!e.ctrlKey&&!e.altKey){document.documentElement.requestFullscreen().then(function(){say('fullscreen ok')},function(x){say('fullscreen refused '+x)})}});
+document.cookie='zan_page=1; path=/';
+document.getElementById('i').focus();
+</script>"""
+
+
+def _drm_caps_round(smoke_exec: str, dll_rel: str, env: Mapping[str, str], cwd: str | None) -> str:
+    """SPIKE: serves the probe's pages on 127.0.0.1:18459 and runs `--drm-caps` under a hard limit."""
+    import http.server
+    import threading
+
+    class Pages(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            name = self.path.split("?")[0].strip("/").removesuffix(".html")
+            title = {"a": "A", "b": "B", "slow": "Slow"}.get(name)
+            if title is None:
+                self.send_error(404)
+                return
+            if name == "slow":
+                time.sleep(3)
+            body = (_DRM_CAPS_PAGE % title).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    out_path = os.path.join(tempfile.gettempdir(), "zan_drm_caps_out.txt")
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 18459), Pages)
+    except OSError as err:
+        return f"DRM_CAPS server could not start: {err}\n"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    caps_env = dict(env)
+    # (sound may start without a press, so that the runner's own input is not what the sound check hangs on)
+    caps_env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--autoplay-policy=no-user-gesture-required"
+    note = ""
+    try:
+        with open(out_path, "wb") as sink:
+            proc = subprocess.Popen([smoke_exec, dll_rel, "--drm-caps"], stdout=sink, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, env=caps_env, cwd=cwd)
+            try:
+                rc = proc.wait(timeout=240)
+                note = f"smoke_drm_caps RC={rc}\n"
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=20)
+                note = "smoke_drm_caps TIMEOUT after 240s (ended by its exact process)\n"
+    finally:
+        server.shutdown()
+        server.server_close()
+    with open(out_path, "rb") as got:
+        text = got.read().decode("utf-8", "replace")
+    print(text + note, flush=True)
+    return text + note
+
+
 def _filter_dumpbin_headers(text: str) -> str:
     return "".join(
         line for line in text.splitlines(keepends=True)
@@ -277,6 +354,8 @@ def _run_lane_a(
             return rc
 
         # SPIKE (never merged): Invar's system web view in an embedded surface. Its findings are read from the log.
+        # SPIKE (never merged): the container as the Mixed DRM Tab would open it, on pages of this test's own.
+        chunks.append(_drm_caps_round(smoke_exec, dll_rel, env_r2, cwd))
         for mode in ("--drm-probe", "--drm-probe-kept"):
             rc, out = _run_step([smoke_exec, dll_rel, mode], env=env_r2, cwd=cwd)
             chunks.append(out)

@@ -36,12 +36,13 @@ struct DrmProbeNote { what : String; detail : String }
 
 struct DrmProbe {
   kept : Bool
+  caps : Bool
   view : signals::Ref[Option[ui::NativeView]]
   invoke : signals::Ref[(String, String) -> Unit]
 }
 
-fn DrmProbe::new(kept : Bool) -> DrmProbe {
-  DrmProbe::{ kept, view: signals::ref_new(None), invoke: signals::ref_new(fn(_m : String, _p : String) -> Unit { () }) }
+fn DrmProbe::new(kept : Bool, caps~ : Bool = false) -> DrmProbe {
+  DrmProbe::{ kept, caps, view: signals::ref_new(None), invoke: signals::ref_new(fn(_m : String, _p : String) -> Unit { () }) }
 }
 
 fn drm_probe_state_line(nv : ui::NativeView) -> String {
@@ -124,5 +125,122 @@ fn drm_probe_command(probe : DrmProbe, raw : String) -> Unit {
     if req <= 0 {
       (probe.invoke.v)("drmProbeNote", json::to_string(DrmProbeNote::{ what: "cookies_set_unsupported", detail: "" }))
     }
+  }
+}
+
+// SPIKE (never merged): `kind = "drm_caps"`, the same view opened the way the Mixed DRM Tab container would open it on
+// Invar bd02546b (hidden load, focus, sound, keys, committed address, cookies by address), its pages the test's own on
+// 127.0.0.1.
+
+let drm_caps_partition : String = "zan-drm-caps"
+let drm_caps_origin : String = "http://127.0.0.1:18459"
+
+#derive(Json)
+struct DrmCapsState {
+  here : Bool
+  url : String
+  title : String
+  loading : Bool
+  can_back : Bool
+  can_forward : Bool
+  error : String
+  kind : String
+}
+
+#derive(Json)
+struct DrmCapsSupport { focus : Bool; fullscreen : Bool; background : Bool; mute : Bool; audio : Bool; cookies_for_url : Bool }
+
+fn drm_caps_state_line(nv : ui::NativeView) -> String {
+  let (url, can_back, can_forward, loading, title) = nv.page_at()
+  json::to_string(DrmCapsState::{
+    here: nv.here(),
+    url,
+    title,
+    loading,
+    can_back,
+    can_forward,
+    error: nv.page_error(),
+    kind: hostapi::browser_error_kind_wire(nv.page_error_kind()),
+  })
+}
+
+fn build_drm_caps_surface(root : view::View, probe : DrmProbe, invoke : (String, String) -> Unit) -> Unit {
+  probe.invoke.v = invoke
+  let note = fn(what : String, detail : String) -> Unit {
+    invoke("drmProbeNote", json::to_string(DrmProbeNote::{ what, detail }))
+  }
+  let yes = fn(b : Bool) -> String { if b { "true" } else { "false" } }
+  invoke("drmProbeSupport", json::to_string(DrmCapsSupport::{
+    focus: ui::browser_focus_supported(),
+    fullscreen: ui::browser_fullscreen_event_supported(),
+    background: ui::browser_background_playback_supported(),
+    mute: ui::browser_mute_supported(),
+    audio: ui::browser_audio_playing_supported(),
+    cookies_for_url: ui::browser_cookies_for_url_supported(),
+  }))
+  // Ctrl+W is the app's (taken); every other key offered is told and left to the page.
+  ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
+    let take = code == 1000 + 119 && mods == ui::mod_ctrl
+    note("key", "code=" + code.to_string() + " mods=" + mods.to_string() + " taken=" + yes(take))
+    take
+  })
+  let nv = ui::NativeView::browser(
+    drm_caps_origin + "/a.html",
+    partition=drm_caps_partition,
+    open_tab=fn(u : String, gesture : Bool) -> Unit { note("open_tab", u + " gesture=" + yes(gesture)) },
+    on_focus=fn(on : Bool) -> Unit { note("focus", yes(on)) },
+    on_fullscreen=fn(on : Bool) -> Unit { note("fullscreen", yes(on)) },
+    on_audio_playing=fn(on : Bool) -> Unit { note("audio", yes(on)) },
+    background_playback=true,
+    said=fn(text : String, _origin : String, main : Bool) -> Unit { note("said", text + " main=" + yes(main)) },
+  )
+  probe.view.v = Some(nv)
+  root.fill()
+  ui::native(root, nv, kept=true).fill()
+  root.reacts(fn() { drm_caps_state_line(nv) }, fn(line : String) -> Unit { invoke("drmProbeState", line) })
+}
+
+/// `focus`, `mute`/`unmute`, `back`, `forward`, `reload`, `load` (`url`), `script` (`js`), `cookies` (one cookie of no
+/// SameSite written, then those of the page's address read) and `close`.
+fn drm_caps_command(probe : DrmProbe, raw : String) -> Unit {
+  guard probe.view.v is Some(nv) else { return }
+  guard json::parse(raw) is Ok(root) else { return }
+  let cmd = jv_str(root, "cmd", "")
+  let note = fn(what : String, detail : String) -> Unit {
+    (probe.invoke.v)("drmProbeNote", json::to_string(DrmProbeNote::{ what, detail }))
+  }
+  if cmd == "close" {
+    nv.close()
+    note("closed", "")
+  } else if cmd == "focus" {
+    nv.focus()
+  } else if cmd == "mute" {
+    nv.set_muted(true)
+  } else if cmd == "unmute" {
+    nv.set_muted(false)
+  } else if cmd == "back" {
+    nv.go_back()
+  } else if cmd == "forward" {
+    nv.go_forward()
+  } else if cmd == "reload" {
+    nv.reload()
+  } else if cmd == "load" {
+    nv.load(jv_str(root, "url", drm_caps_origin + "/a.html"))
+  } else if cmd == "script" {
+    nv.script(jv_str(root, "js", ""))
+  } else if cmd == "cookies" {
+    let cookie = hostapi::BrowserCookie::new("zan_unspec", "v1", "127.0.0.1", same_site="unspecified")
+    let req = ui::browser_set_cookies_async(drm_caps_partition, [cookie], fn(done : hostapi::BrowserCookieSetResult) -> Unit {
+      note("cookies_set", "ok=" + (if done.ok { "true" } else { "false" }) + " written=" + done.written.to_string() + " failed=" + done.failed.to_string() + " error=" + done.error)
+      let got = ui::browser_cookies_for_url(drm_caps_partition, drm_caps_origin + "/a.html", fn(res : hostapi::BrowserCookieForUrlResult) -> Unit {
+        let names : Array[String] = []
+        for c in res.cookies {
+          names.push(c.name + ":" + c.same_site + ":" + (if c.value == "" { "novalue" } else { "value" }))
+        }
+        note("cookies_url", "ok=" + (if res.ok { "true" } else { "false" }) + " error=" + res.error + " n=" + res.cookies.length().to_string() + " " + names.join(","))
+      })
+      if got <= 0 { note("cookies_url", "unsupported") }
+    })
+    if req <= 0 { note("cookies_set", "unsupported") }
   }
 }
