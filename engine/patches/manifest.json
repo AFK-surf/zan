@@ -34,6 +34,8 @@
     "chrome/browser/downgrade/downgrade_manager_delegate_impl.cc",
     "content/browser/compositor/viz_process_transport_factory.cc",
     "content/browser/compositor/viz_process_transport_factory.h",
+    "content/browser/gpu/gpu_data_manager_impl.h",
+    "content/public/browser/gpu_data_manager.h",
     "chrome/app/chrome_crash_reporter_client.cc",
     "chrome/app/chrome_crash_reporter_client.h",
     "chrome/app/chrome_crash_reporter_client_mac.mm",
@@ -410,6 +412,28 @@
       ],
       "negativeTestIds": [
         "engine/scripts/patch-contracts.test.mjs#removing googleApiKey format validation, fallback, or browser-process-only guard fails the contract"
+      ]
+    },
+    {
+      "id": "gpu-compositing-disabled-public-api",
+      "sideEffect": "Expose GpuDataManagerImpl::IsGpuCompositingDisabled() on public content::GpuDataManager so Windows remote UI prewarm, startup, Tick(), and GpuDataManagerObserver::OnGpuInfoUpdate() share one single source of truth for GPU compositing availability, falling back to legacy host even if software compositing activates asynchronously after a raster context provider is already held.",
+      "guardSymbol": "IsGpuCompositingDisabled",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "content/browser/gpu/gpu_data_manager_impl.h",
+          "content/public/browser/gpu_data_manager.h"
+        ],
+        "engine/overlay": [
+          "chrome/browser/ui/zan/zan_invar_loader.cc",
+          "chrome/browser/ui/zan/zan_remote_gpu_win.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#content::GpuDataManager exposes IsGpuCompositingDisabled for Windows remote UI fallback",
+        "ui/scripts/win_remote_host_test.py"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#removing GpuDataManager::IsGpuCompositingDisabled or OnGpuInfoUpdate fallback fails the contract"
       ]
     }
   ]

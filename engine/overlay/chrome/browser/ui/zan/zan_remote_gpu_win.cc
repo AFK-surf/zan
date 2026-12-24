@@ -44,6 +44,7 @@
 #include "components/viz/common/resources/transferable_resource.h"
 #include "components/viz/common/surfaces/local_surface_id.h"
 #include "content/public/browser/gpu_data_manager.h"
+#include "content/public/browser/gpu_data_manager_observer.h"
 #include "content/public/browser/gpu_utils.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
 #include "gpu/command_buffer/client/shared_image_interface.h"
@@ -122,9 +123,9 @@ WinAdapterLuid QueryPrimaryDisplayAdapterLuid() {
 
 WinGpuState QueryWinGpuState(gpu::GpuChannelHost* channel = nullptr) {
   WinGpuState out;
-  if (IsWinGpuDisabledBySwitch()) return out;
+  if (IsWinGpuCompositingDisabled()) return out;
   auto* gpu = content::GpuDataManager::GetInstance();
-  if (!gpu || !gpu->HardwareAccelerationEnabled()) return out;
+  if (!gpu) return out;
   if (channel) {
     const gpu::GPUInfo& info = channel->gpu_info();
     if (info.UsesSwiftShader()) return out;
@@ -149,14 +150,18 @@ void* MakeWinRemoteNativeHandleThunk(int32_t sid) {
 class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
                             public gpu::GpuChannelLostObserver,
                             public viz::ContextLostObserver,
-                            public ui::CompositorAnimationObserver {
+                            public ui::CompositorAnimationObserver,
+                            public content::GpuDataManagerObserver {
  public:
   static RemoteHostWin& Get() {
     static base::NoDestructor<RemoteHostWin> instance;
     return *instance;
   }
   RemoteHostWin() { set_check_active_duration(false); }
-  ~RemoteHostWin() override { DetachVsync(); }
+  ~RemoteHostWin() override {
+    gpu_data_observation_.Reset();
+    DetachVsync();
+  }
 
   const ZanRemoteWinApi* Start() {
     const base::FilePath remote_dll = GetRemoteLibraryPath();
@@ -199,6 +204,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
         &RemoteHostWin::OnSetClipboard, nullptr, &RemoteHostWin::OnSetAxTree,
         &RemoteHostWin::OnRequestDrag};
     if (api->set_input_callbacks) api->set_input_callbacks(&kInputCallbacks);
+    if (auto* gpu = content::GpuDataManager::GetInstance())
+      gpu_data_observation_.Observe(gpu);
     ZanInvarLoader::Get()->BindDiagnostics(api->diagnostics);
     receipts_ = lazy_boost_css_ = omnibox_delta_ = split_header_ = true;
     reports_ = level >= ZAN_REMOTE_WITH_REPORTS && has_report_slot;
@@ -570,6 +577,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   void FinishTrip() {
     if (trip_notified_) return;
     trip_notified_ = true;
+    gpu_data_observation_.Reset();
     if (receipts_) cc::SetZanFrameObserver(nullptr);
     ax_trees_.clear();
     ime_states_.clear();
@@ -610,7 +618,13 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       Lost();
       return;
     }
-    if (const auto luid_check = policy_.OnAdapterLuid(QueryWinGpuState(channel_.get()).luid);
+    const WinGpuState gpu_state = QueryWinGpuState(channel_.get());
+    if (!gpu_state.compositing_available) {
+      ApplyDecision(policy_.TripPermanentFailure(
+          WinRemoteFallbackReason::kGpuCompositingUnavailable));
+      return;
+    }
+    if (const auto luid_check = policy_.OnAdapterLuid(gpu_state.luid);
         luid_check.action != WinRemoteAction::kUseRemote) {
       ApplyDecision(luid_check);
       return;
@@ -629,15 +643,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
         if (!s.parked && (!show || !s.binding.serial)) s.dirty = true;
       }
       if (show && !provider_) {
-        if (auto* factory = compositor ? compositor->context_factory() : nullptr) {
-          provider_ = factory->SharedMainThreadRasterContextProvider();
-          if (!provider_) {
-            ApplyDecision(policy_.TripPermanentFailure(
-                WinRemoteFallbackReason::kGpuCompositingUnavailable));
-            return;
-          }
-          provider_->AddObserver(this);
-        }
+        provider_ = compositor->context_factory()->SharedMainThreadRasterContextProvider();
+        if (provider_) provider_->AddObserver(this);
       }
       if (s.scale != s.layer.device_scale_factor() || !mounted) s.dirty = true;
       const int retry_rem = show ? s.encode_retry.DelayRemainingMs(now_ms) : 0;
@@ -714,6 +721,15 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     ui_->PostTask(FROM_HERE, base::BindOnce([] {
       auto& host = Get();
       if (host.channel_ && host.channel_->IsLost()) host.Lost();
+    }));
+  }
+  void OnGpuInfoUpdate() override {
+    ui_->PostTask(FROM_HERE, base::BindOnce([] {
+      auto& host = Get();
+      if (!host.policy_.is_fallen_back() && IsWinGpuCompositingDisabled()) {
+        host.ApplyDecision(host.policy_.TripPermanentFailure(
+            WinRemoteFallbackReason::kGpuCompositingUnavailable));
+      }
     }));
   }
   void OnContextLost() override { Lost(); }
@@ -1148,6 +1164,9 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   std::optional<uint64_t> deferred_rebuild_epoch_;
   uint32_t ui_capabilities_ = 0;
   base::RepeatingClosureList fallback_callbacks_;
+  base::ScopedObservation<content::GpuDataManager,
+                          content::GpuDataManagerObserver>
+      gpu_data_observation_{this};
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
   base::OneShotTimer timer_;
 };
