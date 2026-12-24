@@ -276,6 +276,11 @@ def _run_lane_a(
         if rc != 0:
             return rc
 
+        # SPIKE (never merged): read from the log.
+        rc, out = _run_step([smoke_exec, dll_rel, "--drm-container"], env=env_r2, cwd=cwd)
+        chunks.append(out)
+        chunks.append(f"smoke_drm_container RC={rc}\n")
+
         env_r3 = _clean_env(clean_env, set_vars={"INVAR_ALLOW_OPAQUE_CLEAR": "1"}, unset_vars=("INVAR_NO_DCOMP",))
         rc, out = _timed_step(timings, "smoke_r3", [smoke_exec, dll_rel], env=env_r3, cwd=cwd)
         chunks.append(out)

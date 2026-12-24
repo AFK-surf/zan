@@ -91,6 +91,7 @@ static int parse_json_number_field(const char* json, uint32_t len, const char* k
   return 0;
 }
 
+static void drm_container_heard(const char* method, uint32_t method_len, const char* params, uint32_t params_len);
 static void on_invoke_json(void* host_ctx,
                            uint64_t req_id,
                            const char* method,
@@ -100,6 +101,10 @@ static void on_invoke_json(void* host_ctx,
   (void)host_ctx;
   (void)req_id;
   if (!method) {
+    return;
+  }
+  if (method_len > 3 && memcmp(method, "drm", 3) == 0) {
+    drm_container_heard(method, method_len, params_json, params_len);
     return;
   }
   if (method_len == 16 && memcmp(method, "pageMenuMeasured", 16) == 0) {
@@ -1435,6 +1440,140 @@ static int check_peek_rail_click_through(const wchar_t* host_class,
   return ok;
 }
 
+
+// SPIKE (never merged): `--drm-container` opens the `drm_container` surface hidden, as the tab controller does
+// (`initially_visible = false`), and says whether its activation is told before it is ever shown.
+static int g_drmc_activated, g_drmc_ok, g_drmc_pages;
+static void drm_container_heard(const char* method, uint32_t method_len, const char* params, uint32_t params_len) {
+  char buf[2048];
+  uint32_t n = params_len < sizeof(buf) - 1 ? params_len : (uint32_t)(sizeof(buf) - 1);
+  if (params && n) memcpy(buf, params, n);
+  buf[n] = '\0';
+  printf("DRM_CONTAINER t=%lu %.*s %s\n", (unsigned long)GetTickCount(), (int)method_len, method, buf);
+  fflush(stdout);
+  if (method_len == 12 && memcmp(method, "drmActivated", 12) == 0) {
+    g_drmc_activated++;
+    g_drmc_ok = strstr(buf, "\"ok\":true") != NULL;
+  } else if (method_len == 7 && memcmp(method, "drmPage", 7) == 0) {
+    g_drmc_pages++;
+  }
+}
+static int pred_drmc_activated(void* c) { (void)c; return g_drmc_activated > 0; }
+
+#include <tlhelp32.h>
+#include <wchar.h>
+// How many WebView2 processes were started under this one (its browser process is this process's child).
+static int drmc_webview_procs(void) {
+  static PROCESSENTRY32W all[4096];
+  static DWORD mine[128];
+  int total = 0, n = 0;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return -1;
+  PROCESSENTRY32W pe;
+  pe.dwSize = sizeof(pe);
+  if (Process32FirstW(snap, &pe)) {
+    do { if (total < 4096) all[total++] = pe; } while (Process32NextW(snap, &pe));
+  }
+  CloseHandle(snap);
+  DWORD me = GetCurrentProcessId();
+  for (int pass = 0; pass < 4; pass++) {
+    for (int i = 0; i < total; i++) {
+      if (_wcsicmp(all[i].szExeFile, L"msedgewebview2.exe") != 0) continue;
+      int known = 0, under = all[i].th32ParentProcessID == me;
+      for (int k = 0; k < n; k++) {
+        if (mine[k] == all[i].th32ProcessID) known = 1;
+        if (mine[k] == all[i].th32ParentProcessID) under = 1;
+      }
+      if (!known && under && n < 128) mine[n++] = all[i].th32ProcessID;
+    }
+  }
+  return n;
+}
+
+static void run_drm_container(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_attach, zan_invar_native_view_fn fn_view,
+                              zan_invar_push_snapshot_fn fn_push, zan_invar_detach_fn fn_detach, const wchar_t* cls) {
+  HWND host = CreateWindowExW(0, cls, L"ZanDrmContainerHost", WS_OVERLAPPEDWINDOW, 40, 40, 1040, 760, NULL, NULL,
+                              GetModuleHandleW(NULL), NULL);
+  ShowWindow(host, SW_SHOWNOACTIVATE);
+  // mode 0: child hidden until activated; 1: child shown from the start; 2: hidden, with a cookie to seed first.
+  // mode 3: shown, on a transparent surface over a magenta parent, to see what its round corners leave uncovered.
+  typedef unsigned (WINAPI *num_devs_fn)(void);
+  HMODULE winmm = LoadLibraryW(L"winmm.dll");
+  num_devs_fn num_devs = winmm ? (num_devs_fn)GetProcAddress(winmm, "waveOutGetNumDevs") : NULL;
+  printf("DRM_CONTAINER audio_output_devices=%d\n", num_devs ? (int)num_devs() : -1);
+  HMODULE remote = LoadLibraryW(L"ui\\out\\zan_remote.dll");
+  printf("DRM_CONTAINER zan_remote.dll loaded beside zan_invar_shell.dll=%d err=%lu\n", remote != NULL,
+         remote ? 0ul : (unsigned long)GetLastError());
+  HBRUSH magenta = CreateSolidBrush(RGB(255, 0, 255));
+  SetClassLongPtrW(host, GCLP_HBRBACKGROUND, (LONG_PTR)magenta);
+  RedrawWindow(host, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+  for (int mode = 0; mode < 4; mode++) {
+    g_drmc_activated = g_drmc_ok = g_drmc_pages = 0;
+    int32_t sid = fn_attach("drm_container", 13, mode == 3 ? 1 : 0, vt, (void*)(intptr_t)(30 + mode));
+    HWND child = sid > 0 ? (HWND)fn_view(sid) : NULL;
+    printf("DRM_CONTAINER mode=%d attach sid=%d child=%p\n", mode, sid, (void*)child);
+    if (!child) return;
+    SetParent(child, host);
+    SetWindowPos(child, NULL, 0, 0, 1000, 700,
+                 SWP_NOZORDER | SWP_NOACTIVATE | (mode == 1 || mode == 3 ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    char open[512];
+    snprintf(open, sizeof(open),
+             "{\"op\":\"open\",\"gen\":%d,\"url\":\"https://example.com/\",\"partition\":\"zan-drm-smoke-%d\","
+             "\"persistent\":false,\"cornerRadius\":16%s}",
+             mode + 1, mode,
+             mode == 2 ? ",\"cookies\":[{\"name\":\"zan_seed\",\"value\":\"1\",\"domain\":\"example.com\"}]" : "");
+    DWORD t0 = GetTickCount();
+    fn_push(sid, open, (uint32_t)strlen(open));
+    int told_hidden = pump_until(pred_drmc_activated, NULL, 30000);
+    DWORD t1 = GetTickCount();
+    int told_shown = told_hidden;
+    if (!told_hidden) {
+      ShowWindow(child, SW_SHOWNA);
+      told_shown = pump_until(pred_drmc_activated, NULL, 30000);
+    }
+    printf("DRM_CONTAINER mode=%d told_before_shown=%d ms=%lu told_after_shown=%d ok=%d pages=%d visible=%d\n", mode,
+           told_hidden, (unsigned long)(t1 - t0), told_shown, g_drmc_ok, g_drmc_pages, IsWindowVisible(child) != 0);
+    if (mode == 1 || mode == 3) {
+      pump_ms(1200);
+      static COLORREF px[24 * 24];
+      POINT o = {0, 0};
+      ClientToScreen(child, &o);
+      HDC screen = GetDC(NULL);
+      int got = capture_rect_colorrefs(screen, o.x, o.y, 24, px);
+      ReleaseDC(NULL, screen);
+      int parent_px = 0;
+      for (int i = 0; got && i < 24 * 24; i++) parent_px += px[i] == RGB(255, 0, 255);
+      printf("DRM_CONTAINER mode=%d corner 24x24 read=%d parent_color_pixels=%d px(0,0)=%06lx px(2,2)=%06lx px(5,5)=%06lx px(23,23)=%06lx (COLORREF 0xBBGGRR)\n",
+             mode, got, parent_px, (unsigned long)px[0], (unsigned long)px[2 * 24 + 2], (unsigned long)px[5 * 24 + 5],
+             (unsigned long)px[23 * 24 + 23]);
+    }
+    int procs_open = drmc_webview_procs();
+    char bye[64];
+    snprintf(bye, sizeof(bye), "{\"op\":\"close\",\"gen\":%d}", mode + 1);
+    fn_push(sid, bye, (uint32_t)strlen(bye));
+    DWORD c0 = GetTickCount();
+    int pages = g_drmc_pages;
+    int after_close = drmc_webview_procs();
+    ShowWindow(child, SW_HIDE);
+    SetParent(child, HWND_MESSAGE);
+    fn_detach(sid);
+    int after_detach = drmc_webview_procs();
+    DWORD gone_ms = 0;
+    int left = after_detach;
+    while (left > 0 && GetTickCount() - c0 < 5000) {
+      pump_ms(20);
+      left = drmc_webview_procs();
+    }
+    gone_ms = GetTickCount() - c0;
+    printf("DRM_CONTAINER mode=%d webview_procs open=%d right_after_close_push=%d right_after_detach=%d left=%d ms_until_none=%lu\n",
+           mode, procs_open, after_close, after_detach, left, (unsigned long)gone_ms);
+    pump_ms(500);
+    printf("DRM_CONTAINER mode=%d words_after_close=%d\n", mode, g_drmc_pages - pages);
+    fflush(stdout);
+  }
+  DestroyWindow(host);
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: %s <path-to-zan_invar_shell.dll> [--expect-clear-fail|--sidebar-corners [shots dir]]\n", argv[0]);
@@ -1442,12 +1581,13 @@ int main(int argc, char** argv) {
   }
   int expect_clear_fail = (argc >= 3 && strcmp(argv[2], "--expect-clear-fail") == 0);
   int sidebar_corners = (argc >= 3 && strcmp(argv[2], "--sidebar-corners") == 0);
+  int drm_container = (argc >= 3 && strcmp(argv[2], "--drm-container") == 0);
   if (sidebar_corners) {
     SetProcessDPIAware();
     if (argc >= 4 && (CreateDirectoryA(argv[3], NULL) || GetLastError() == ERROR_ALREADY_EXISTS)) {
       g_shots_dir = argv[3];
     }
-  } else if (!expect_clear_fail) {
+  } else if (!expect_clear_fail && !drm_container) {
     BOOL anim_was_on = TRUE;
     if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim_was_on, 0) && !anim_was_on) {
       if (SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, (PVOID)(uintptr_t)TRUE, 0)) {
@@ -1524,6 +1664,11 @@ int main(int argc, char** argv) {
   wc.lpszClassName = L"ZanWinEmbedSmokeHost";
   RegisterClassExW(&wc);
 
+  if (drm_container) {
+    run_drm_container(&vt, fn_attach, fn_view, fn_push, fn_detach, wc.lpszClassName);
+    CoUninitialize();
+    return 0;
+  }
   if (sidebar_corners) {
     int ok = run_sidebar_corners(dll, &vt, fn_attach, fn_view, fn_push, fn_detach, fn_tick,
                                  wc.lpszClassName);
