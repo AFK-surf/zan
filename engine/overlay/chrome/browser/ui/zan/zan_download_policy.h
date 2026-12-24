@@ -49,6 +49,8 @@ struct ZanDownloadEventEffect {
   bool push_snapshot_now = false, schedule_throttled_snapshot = false;
   int64_t throttle_delay_ms = 0;
   std::string toast_message;
+  // Its name known, a new download is under way (said once per download).
+  bool started = false;
 };
 
 inline int ComputeDownloadItemPercent(ZanDownloadState state, int64_t rx, int64_t total) {
@@ -154,7 +156,7 @@ class ZanDownloadTracker {
     TrackedItem& entry = items_[view.id];
     entry.view = view;
     if (view.state == ZanDownloadState::kInProgress) {
-      MaybeEmitToast(entry.start_toast_sent, FormatDownloadStartToast(view.filename), effect);
+      effect.started = MaybeEmitToast(entry.start_toast_sent, FormatDownloadStartToast(view.filename), effect);
       MarkImmediatePush(now_ms, effect);
     } else {
       entry.start_toast_sent = entry.complete_toast_sent = true;
@@ -193,8 +195,10 @@ class ZanDownloadTracker {
         entry.start_toast_sent = true;
         entry.complete_toast_sent = false;
       }
-      MaybeEmitToast(entry.start_toast_sent, FormatDownloadStartToast(view.filename), effect);
+      effect.started = MaybeEmitToast(entry.start_toast_sent, FormatDownloadStartToast(view.filename), effect);
     } else if (prev.state == ZanDownloadState::kInProgress && view.state == ZanDownloadState::kComplete) {
+      // (a small file is done by the time its name is known)
+      effect.started = !std::exchange(entry.start_toast_sent, true);
       MaybeEmitToast(entry.complete_toast_sent, FormatDownloadCompleteToast(view.filename), effect);
     } else if (view.state == ZanDownloadState::kCancelled || view.state == ZanDownloadState::kInterrupted) {
       entry.complete_toast_sent = true;
@@ -240,8 +244,11 @@ class ZanDownloadTracker {
     ZanDownloadItemView view;
     bool start_toast_sent = false, complete_toast_sent = false;
   };
-  static void MaybeEmitToast(bool& sent_flag, std::string msg, ZanDownloadEventEffect& effect) {
-    if (!sent_flag && !msg.empty()) { sent_flag = true; effect.toast_message = std::move(msg); }
+  static bool MaybeEmitToast(bool& sent_flag, std::string msg, ZanDownloadEventEffect& effect) {
+    if (sent_flag || msg.empty()) return false;
+    sent_flag = true;
+    effect.toast_message = std::move(msg);
+    return true;
   }
   void MarkImmediatePush(int64_t now_ms, ZanDownloadEventEffect& effect) {
     effect.push_snapshot_now = true;

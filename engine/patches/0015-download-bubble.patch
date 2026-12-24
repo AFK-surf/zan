@@ -1,0 +1,171 @@
+diff --git a/chrome/browser/download/bubble/download_bubble_ui_controller.cc b/chrome/browser/download/bubble/download_bubble_ui_controller.cc
+index 1594c55744cc7276cbb969cc5d1e0594ef75a14d..83be973b4340d36f4145d378f9c04423f2cefded 100644
+--- a/chrome/browser/download/bubble/download_bubble_ui_controller.cc
++++ b/chrome/browser/download/bubble/download_bubble_ui_controller.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/download/bubble/download_bubble_ui_controller.h"
+ 
++#include <algorithm>
++
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
+ #include "base/metrics/histogram_functions.h"
+@@ -54,6 +56,12 @@
+ #include "chrome/browser/safe_browsing/download_protection/download_protection_service.h"
+ #endif
+ 
++// ZAN_DOWNLOAD_BUBBLE_V1: defined in chrome/browser/ui/zan/zan_invar_sidebar.cc.
++namespace zan {
++bool AnnouncesDownloads(BrowserWindowInterface* browser);
++bool WasDownloadBlocked(const DownloadUIModel* model);
++}  // namespace zan
++
+ namespace {
+ 
+ using DownloadCreationType = ::download::DownloadItem::DownloadCreationType;
+@@ -85,8 +93,32 @@ bool IsForDownload(BrowserWindowInterface* browser,
+   }
+ }
+ 
++// Whether one of `models` was blocked, or is held for Keep or Discard.
++bool NeedsBubble(const std::vector<DownloadUIModelPtr>& models) {
++  return std::ranges::any_of(models, [](const DownloadUIModelPtr& model) {
++    return zan::WasDownloadBlocked(model.get()) ||
++           (model->GetState() == download::DownloadItem::IN_PROGRESS &&
++            !IsModelInProgress(model.get()));
++  });
++}
++
+ }  // namespace
+ 
++// Stopped by a policy or a scan, for a reason only this bubble gives.
++bool zan::WasDownloadBlocked(const DownloadUIModel* model) {
++  using offline_items_collection::FailState;
++  if (model->GetState() != download::DownloadItem::INTERRUPTED ||
++      model->GetInsecureDownloadStatus() ==
++          download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK) {
++    return false;
++  }
++  const FailState why = model->GetLastFailState();
++  return why == FailState::FILE_BLOCKED ||
++         why == FailState::LOCAL_DOWNLOAD_BLOCKED ||
++         why == FailState::FILE_VIRUS_INFECTED ||
++         why == FailState::FILE_SECURITY_CHECK_FAILED;
++}
++
+ // static
+ DownloadBubbleUIController* DownloadBubbleUIController::GetForDownload(
+     download::DownloadItem* item) {
+@@ -157,6 +189,7 @@ void DownloadBubbleUIController::OnDownloadItemAdded(
+     model.SetActionedOn(false);
+   }
+   display_controller_->OnNewItem(may_show_animation &&
++                                 !zan::AnnouncesDownloads(browser_) &&
+                                  model.ShouldShowDownloadStartedAnimation());
+ }
+ 
+@@ -185,6 +218,10 @@ void DownloadBubbleUIController::OnOfflineItemUpdated(const OfflineItem& item) {
+   bool is_done = model.IsDone() ||
+                  (model.GetState() == download::DownloadItem::IN_PROGRESS &&
+                   !IsModelInProgress(&model));
++  if (may_show_details && is_done && zan::AnnouncesDownloads(browser_)) {
++    may_show_details =
++        NeedsBubble(GetDownloadUIModels(/*is_main_view=*/false));
++  }
+   display_controller_->OnUpdatedItem(is_done, may_show_details);
+ }
+ 
+@@ -206,6 +243,10 @@ void DownloadBubbleUIController::OnDownloadItemUpdated(
+   if (model.IsDangerous()) {
+     RecordDangerousDownloadShownToUser(item);
+   }
++  if (may_show_details && is_done && zan::AnnouncesDownloads(browser_)) {
++    may_show_details =
++        NeedsBubble(GetDownloadUIModels(/*is_main_view=*/false));
++  }
+   display_controller_->OnUpdatedItem(is_done, may_show_details);
+ }
+ 
+diff --git a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+index 10b7682418b0d6084a65a5fa40b7f96ad3191557..642fe5135445e9475499f320db5654d3f5bec249 100644
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+@@ -34,6 +34,8 @@ DEFINE_USER_DATA(DownloadToolbarUIController);
+ #include "chrome/browser/ui/exclusive_access/exclusive_access_context.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_contents_view.h"
++#include "chrome/browser/ui/views/download/bubble/download_bubble_primary_view.h"
++#include "chrome/browser/ui/views/download/bubble/download_bubble_row_view.h"
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/toolbar/download_button.h"
+@@ -62,12 +64,21 @@ DEFINE_USER_DATA(DownloadToolbarUIController);
+ #include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/image_view.h"
+ #include "ui/views/event_monitor.h"
++#include "ui/views/view_tracker.h"
++#include "ui/views/view_utils.h"
+ #include "ui/views/widget/widget.h"
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/fullscreen_util_mac.h"
+ #endif
+ 
++// ZAN_DOWNLOAD_BUBBLE_V1: defined in zan_invar_sidebar.cc and
++// download_bubble_ui_controller.cc.
++namespace zan {
++bool AnnouncesDownloads(BrowserWindowInterface* browser);
++bool WasDownloadBlocked(const DownloadUIModel* model);
++}  // namespace zan
++
+ namespace {
+ 
+ // Close the partial bubble after 5 seconds if the user doesn't interact with
+@@ -98,6 +109,33 @@ gfx::Insets GetSecurityViewMargin() {
+                          0);
+ }
+ 
++// Once the bubble has been on screen, a block whose whole row it showed is
++// explained, and later downloads do not bring it up again. (Zan has no button to
++// open the full list from, which is what settles one otherwise.)
++void SettleShownBlocks(std::unique_ptr<views::ViewTracker> tracker,
++                       const viz::FrameTimingDetails& /*details*/) {
++  const views::Widget* widget =
++      tracker->view() ? tracker->view()->GetWidget() : nullptr;
++  if (!widget || widget->IsClosed()) {
++    return;
++  }
++  auto* contents = static_cast<DownloadBubbleContentsView*>(tracker->view());
++  for (views::View* page : contents->children()) {
++    auto* primary = views::AsViewClass<DownloadBubblePrimaryView>(page);
++    if (!primary) {
++      continue;
++    }
++    for (const auto& info : contents->info().row_list_view_info().rows()) {
++      views::View* row = primary->GetRow(info.model()->GetContentId());
++      if (row && zan::WasDownloadBlocked(info.model()) &&
++          !row->GetVisibleBounds().IsEmpty() &&
++          row->GetVisibleBounds() == row->GetLocalBounds()) {
++        info.model()->SetActionedOn(true);
++      }
++    }
++  }
++}
++
+ }  // namespace
+ 
+ // static
+@@ -719,6 +757,12 @@ void DownloadToolbarUIController::OnBubbleAnchorAssembled(
+     bubble_delegate_->SetCloseCallback(
+         base::BindOnce(&DownloadToolbarUIController::OnPartialViewClosed,
+                        weak_factory_.GetWeakPtr()));
++    if (zan::AnnouncesDownloads(browser_view_->browser())) {
++      bubble_widget->GetCompositor()
++          ->RequestSuccessfulPresentationTimeForNextFrame(base::BindOnce(
++              &SettleShownBlocks,
++              std::make_unique<views::ViewTracker>(bubble_contents_)));
++    }
+   }
+ 
+   UpdateIconDormant();

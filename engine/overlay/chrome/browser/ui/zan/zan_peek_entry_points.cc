@@ -189,6 +189,11 @@ int64_t ToUs(base::TimeTicks time) {
   return (time - base::TimeTicks()).InMicroseconds();
 }
 
+std::optional<LastPagePress>& LastPress() {
+  static std::optional<LastPagePress> press;
+  return press;
+}
+
 class PeekLinkArm : public content::WebContentsObserver,
                     public content::WebContentsUserData<PeekLinkArm> {
  public:
@@ -214,6 +219,12 @@ class PeekLinkArm : public content::WebContentsObserver,
   // the Peek root subtracts its content-area origin at the start of motion.
   void DidGetUserInteraction(const blink::WebInputEvent& event) override {
     const auto input = ToPeekInputEvent(event);
+    if (input.kind == PeekInputKind::kMouseDown) {
+      LastPress() = LastPagePress{
+          reinterpret_cast<uintptr_t>(web_contents()->GetBrowserContext()),
+          static_cast<const blink::WebMouseEvent&>(event).PositionInScreen(),
+          base::TimeTicks::Now()};
+    }
     if (input.kind == PeekInputKind::kOther ||
         (input.kind == PeekInputKind::kRawKeyDown && input.is_modifier_key)) {
       return;
@@ -484,6 +495,13 @@ void MaybeAddPinnedAutoPeekNavigationThrottle(
   }
   registry.AddThrottle(
       std::make_unique<PinnedAutoPeekNavigationThrottle>(registry));
+}
+
+std::optional<LastPagePress> GetLastPagePress(
+    const content::BrowserContext* of) {
+  const auto& last = LastPress();
+  if (last && last->profile == reinterpret_cast<uintptr_t>(of)) return last;
+  return std::nullopt;
 }
 
 void AttachPeekLinkArming(content::WebContents* contents) {

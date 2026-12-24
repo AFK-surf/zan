@@ -869,8 +869,10 @@ void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
     SyncWinFlyoutTextureHost(shadow);
 #endif
     // Publish the card state in this layout pass before sizing its native child.
-    if (invar_sidebar_)
+    if (invar_sidebar_) {
+      invar_sidebar_->HideDownloadDock();
       invar_sidebar_->PushSnapshot();
+    }
   }
 }
 

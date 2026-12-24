@@ -509,6 +509,7 @@ struct ZanInvarSidebar : public TabStripModelObserver {
   }
   void ScheduleCoalescedSnapshot() {}
   void PushSnapshot() {}
+  void HideDownloadDock() {}
   void RebindActiveSecurityObserver() {}
   void RebindActiveContentSettingsObserver() {}
 

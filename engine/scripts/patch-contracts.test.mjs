@@ -1026,3 +1026,45 @@ test("a native tab the sidebar has hidden never opens its hover card", () => {
   assert.ok(squash(controller).includes("if (anchor_target && (!anchor_target->IsValidHoverCardTarget() || " +
     "!anchor_target->GetView()->IsDrawn())) { anchor_target = nullptr; }"));
 });
+
+function assertDownloadBubbleOnlyForDecisions(source) {
+  assert.match(source, /OnNewItem\(may_show_animation &&\s+!zan::AnnouncesDownloads\(browser_\) &&/);
+  // (what NeedsBubble says of each state: ui/scripts/download_announce_test.py)
+  const gate =
+    /if \(may_show_details && is_done && zan::AnnouncesDownloads\(browser_\)\) \{\s*may_show_details =\s*NeedsBubble\(GetDownloadUIModels\(\/\*is_main_view=\*\/false\)\);\s*\}\s*display_controller_->OnUpdatedItem\(is_done, may_show_details\);/g;
+  assert.equal(source.match(gate)?.length, 2, "downloads and offline items are both gated");
+}
+
+test("Chromium's download bubble opens under Zan only for a download that awaits a decision", () => {
+  assertDownloadBubbleOnlyForDecisions(postImage("chrome/browser/download/bubble/download_bubble_ui_controller.cc"));
+});
+
+function assertBlockSettledOnceShown(source) {
+  // (which rows count as shown: ui/scripts/download_announce_test.py)
+  assert.match(squash(source), /OnPartialViewClosed, weak_factory_\.GetWeakPtr\(\)\)\); if \(zan::AnnouncesDownloads\(browser_view_->browser\(\)\)\) \{ bubble_widget->GetCompositor\(\) ->RequestSuccessfulPresentationTimeForNextFrame\(base::BindOnce\( &SettleShownBlocks,/);
+}
+
+test("a blocked download is settled only once the bubble has been on screen", () => {
+  const source = postImage("chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc");
+  assertBlockSettledOnceShown(source);
+  for (const mutated of [
+    source.replace("if (zan::AnnouncesDownloads(browser_view_->browser())) {", "{"),
+    source.replace("->RequestSuccessfulPresentationTimeForNextFrame(base::BindOnce(\n              &SettleShownBlocks", "SettleShownBlocks("),
+  ]) {
+    assert.notEqual(mutated, source);
+    assert.throws(() => assertBlockSettledOnceShown(mutated), assert.AssertionError);
+  }
+});
+
+test("a download bubble that opens by itself, or never for a warning, fails the contract", () => {
+  const source = postImage("chrome/browser/download/bubble/download_bubble_ui_controller.cc");
+  const mutations = [
+    source.replace("if (may_show_details && is_done && zan::AnnouncesDownloads(browser_)) {", "if (false) {"),
+    source.replace("!zan::AnnouncesDownloads(browser_) &&", "true &&"),
+    source.replace(/may_show_details =\s*NeedsBubble\([\s\S]*?\);/, "may_show_details = false;"),
+  ];
+  for (const mutated of mutations) {
+    assert.notEqual(mutated, source);
+    assert.throws(() => assertDownloadBubbleOnlyForDecisions(mutated), assert.AssertionError);
+  }
+});

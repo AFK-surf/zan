@@ -76,6 +76,7 @@ enum class ToolbarIntent;
 class ZanArcImport;
 class ZanBoostManager;
 class ZanDownloadObserver;
+class ZanDownloadFlightWidget;
 class ZanDragCardWidget;
 class ZanSpaceTipWidget;
 class ZanExtensionsBridge;
@@ -234,6 +235,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnHostBoundsChanged();
   void CancelActiveTabDrag(bool immediate, bool async_hide = false);
   void SetInsets(int top_inset, int leading_inset);
+  void HideDownloadDock();
+  bool CanAnnounceDownloads() const;
   void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
   void MarkExplicitSidebarToggle(bool target_collapsed);
   // Handles Ctrl/Cmd+W on an active pinned tab (Zen unload-switch policy).
@@ -496,6 +499,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void SyncDownloadObserver();
   void OnDownloadsChanged();
   void OnDownloadToast(const std::string& message);
+  void OnDownloadStarted();
+  // Throws a started download's badge into the Library button at `library`
+  // (sidebar DIP); with none on show, to the window's foot where it would be.
+  void FlyDownload(std::optional<gfx::Rect> library);
   void SyncBoostManager();
   void OnBoostsChanged();
   void RecordTabForSpaceIfValid(const std::string& profile_id,
@@ -908,6 +915,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   uint64_t drag_card_post_seq_ = 0;
   std::unique_ptr<ZanSpaceTipWidget> space_tip_;
   uint64_t space_tip_post_seq_ = 0;
+  std::unique_ptr<ZanDownloadFlightWidget> download_flight_;
+  // The Library button the badge lands in while the sidebar is away.
+  std::unique_ptr<ZanDownloadFlightWidget> download_dock_;
   zan::TabDragMoveCoalescer drag_move_coalescer_;
   base::OneShotTimer drag_move_flush_timer_;
   base::DictValue last_drag_move_reply_;
