@@ -1189,7 +1189,10 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
     t.act(view::Role::Button, view::Action::Activate, label="Add Active Tab to Folder Research")
     debug_assert(calls.contains("moveTabToFolder:{\"id\":102,\"folderId\":\"fld-1\",\"spaceId\":\"sp-a\"}"), "Settings dispatches moveTabToFolder")
     t.act(view::Role::Button, view::Action::Activate, label="Delete Folder Research")
-    debug_assert(calls.contains("deleteFolder:{\"id\":\"fld-1\"}"), "Settings dispatches deleteFolder")
+    t.draw()
+    debug_assert(!calls.contains("deleteFolder:{\"id\":\"fld-1\"}"), "Settings' Delete Folder asks in its row first (0 RPCs)")
+    t.act(view::Role::Button, view::Action::Activate, label="Confirm Delete Folder Research")
+    debug_assert(calls.contains("deleteFolder:{\"id\":\"fld-1\"}"), "Settings dispatches deleteFolder once it is confirmed")
     t.act(view::Role::Button, view::Action::Activate, label="Remove Favorite Docs")
     debug_assert(calls.contains("removeFavorite:{\"id\":\"fav-1\"}"), "Settings dispatches removeFavorite")
 
@@ -1825,7 +1828,7 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
     tsb.run_for(200.0)
     for lbl in [
       "Add Tab to Engineering Documentation & Specs",
-      "Unpack Engineering Documentation & Specs",
+      "Delete Folder Engineering Documentation & Specs",
     ] {
       let btn = tsb.get(view::Role::Button, label=lbl)
       let (bx, _, bw, bh) = btn.rect
@@ -2362,7 +2365,7 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
     sb_store.context_menu_kind.set("folder")
     tsb.draw()
     debug_assert(tsb.query(view::Role::Button, label="Add Tab to Docs") is Some(_), "Folder context menu radiates Add Active Tab")
-    debug_assert(tsb.query(view::Role::Button, label="Unpack Docs") is Some(_), "Folder context menu offers removal")
+    debug_assert(tsb.query(view::Role::Button, label="Delete Folder Docs") is Some(_), "Folder context menu offers deletion")
     tsb.key(ui::key_escape)
     tsb.draw()
     debug_assert(sb_store.context_menu_kind.get() != "folder", "Escape dismisses Folder Context Menu")
