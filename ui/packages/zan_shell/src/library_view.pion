@@ -24,6 +24,8 @@ let ZAN_LIB_ROW_H : Double = 44.0
 let ZAN_LIB_DL_ROW_H : Double = 52.0
 let ZAN_LIB_GAP : Double = 2.0
 let ZAN_LIB_TILE : Double = 32.0
+/// How far before the buttons that come over a row its words fade out.
+let ZAN_LIB_VEIL_W : Double = 28.0
 /// The search's height (shell_ui's shell_search_bar): the least the Library's head row is tall.
 let ZAN_LIB_HEAD_H : Double = shell_ui::SK_CTRL_H + shell_ui::SP_2
 /// The least the sidebar is wide under the Library (Arc's: its named rail beside a list whose rows read whole). A
@@ -118,7 +120,7 @@ fn zan_lib_row_h(sec : String) -> Double {
 /// The download a row's key names (an empty one once it is gone).
 fn zan_lib_download(store : SidebarStore, key : String) -> DownloadItem {
   for it in store.downloads.get().items { if it.id.to_string() == key { return it } }
-  DownloadItem::{ id: 0L, filename: "", state: "", received_bytes: 0L, total_bytes: -1L, percent: -1, can_open: false, is_paused: false, updated_ms: 0L }
+  DownloadItem::none()
 }
 
 /// A press on (or Enter at) a row: opens a finished download (shows one that cannot be opened in its folder; All
@@ -230,7 +232,9 @@ fn zan_lib_rail_item(rail : view::View, root : view::View, store : SidebarStore,
 }
 
 /// A row of a list, `h` tall: its tile, its name over its second line (`extra` under them: a running download's progress
-/// line), what can be done with it over its end (`acts`, `acts_w` wide; `by_name`: beside the name alone), lit while the
+/// line), what can be done with it over its end (`acts`, `acts_w` wide; `by_name`: beside the name alone; `aside`,
+/// `aside_w` wide: beside both, or, with no room for them at rest (`aside_rests`), over the words' end, these fading
+/// out before it, while the row is lit or holds the focus), a second line too long for its one line told whole in a tip (`tips`). It is lit while the
 /// pointer is on it, it is pressed, the arrows are on it (`lit`) or its menu is open (`held`; `menu`: what a secondary
 /// press on it, or the Menu key at it or its buttons, opens).
 fn zan_lib_row(
@@ -247,6 +251,10 @@ fn zan_lib_row(
   acts_w~ : () -> Double = fn() { 0.0 },
   by_name~ : Bool = false,
   acts? : (view::View) -> Unit,
+  aside_w~ : () -> Double = fn() { 0.0 },
+  aside_rests~ : () -> Bool = fn() { true },
+  aside? : (view::View) -> Unit,
+  tips? : shell_ui::SidebarTips,
   extra? : (view::View) -> Unit,
   lead? : (view::View) -> Unit,
   held~ : () -> Bool = fn() { false },
@@ -256,13 +264,21 @@ fn zan_lib_row(
   let room = fn() { let w = acts_w(); if w > 0.0 { w + 12.0 } else { 10.0 } }
   let _ = parent.box(fn(slot : view::View) -> Unit {
     let _ = slot.height(view::Live::Is(Some(h))).rigid()
+    let aside_c = signals::computed(fn(_) -> Bool { aside_w() > 0.0 && (aside_rests() || slot.pointed_in() || slot.focus_within() || lit.has(key_by()) || held()) })
+    let aside_on = fn() { aside_c.get() }
+    // (with no room beside the words they come over them: nothing laid out again, the words fading out before them)
+    let over = fn() { aside_w() > 0.0 && !aside_rests() }
+    let over_t = shell_ui::shell_fade(slot, fn() { over() && aside_on() })
+    let covers = fn() { let w = aside_w(); if w > 0.0 { w - 8.0 } else { 0.0 } }
     let button = headless::button(slot, label, fn(_v) { press() }, fn(b : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || lit.has(key_by()) || held() })
       let _ = b
       .fill()
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .padding(view::Live::By(fn() { (12.0, 6.0, if by_name { 10.0 } else { room() }, 6.0) }))
+      .padding(view::Live::By(fn() {
+        (12.0, 6.0, if aside_w() > 0.0 && !over() { aside_w() + 2.0 } else if by_name { 10.0 } else { room() }, 6.0)
+      }))
       .gap(view::Live::By(fn() { if zan_lib_w(store, b) < 220.0 { 8.0 } else { 10.0 } }))
       // (the tile as far in from its side as the row's corner is round: it stands beside the corner, not in it)
       .radius(view::Live::Is(12.0))
@@ -271,18 +287,38 @@ fn zan_lib_row(
       .ring_inset(true)
       shell_ui::shell_press(b, fn() { btn.pressed() })
       tile(b)
-      let _ = b.box(fn(col : view::View) -> Unit {
-        let _ = col.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
-        .gap(view::Live::Is(1.0)).points(view::Live::Is(false))
-        let _ = col.box(fn(nm : view::View) -> Unit {
-          let _ = nm.clips(view::Live::Is(true)).rigid().padding(view::Live::By(fn() { (0.0, 0.0, if by_name { room() - 10.0 } else { 0.0 }, 0.0) }))
-          let _ = <ui::Text in={nm} size={13.0} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(nm))} text_by=>{name()} />.allow_ellipsis(view::Live::Is(true))
+      // (the second line's room with no `aside` over its end: what it cannot show as the pointer is on the row is told)
+      let line_w = signals::signal(1000.0)
+      if tips is Some(ts) {
+        b.show(fn() { ui::measure_text_width(line(), 11.0) > line_w.get() - covers() - (if over() { ZAN_LIB_VEIL_W } else { 0.0 }) + 0.5 }, at_once=true, fn(v : view::View) -> Unit {
+          let _ = v.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(0.0).height(0.0)
+          ts.add(v, fn() { shell_ui::SidebarTipSpec::{ title: line(), subtitle: "", caps: [] } }, disabled=fn() { btn.pressed() }, of=b)
         })
-        col.show(fn() { line() != "" }, at_once=true, fn(st : view::View) -> Unit {
-          let _ = st.clips(view::Live::Is(true)).rigid()
-          let _ = <ui::Text in={st} size={11.0} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(st))} text_by=>{line()} />.allow_ellipsis(view::Live::Is(true))
+      }
+      let _ = b.box(fn(win : view::View) -> Unit {
+        let _ = win.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+        let _ = win.box(fn(col : view::View) -> Unit {
+          let _ = col.gap(view::Live::Is(1.0)).points(view::Live::Is(false))
+          if aside is Some(_) {
+            // (its window drawn back from its end, the words in it drawn where they were)
+            let off = fn() { covers() * over_t() }
+            let _ = win.clips(view::Live::Is(true)).fades(view::Live::By(fn() { (0.0, 0.0, ZAN_LIB_VEIL_W * over_t(), 0.0) }))
+            .drawn_off(view::Live::By(fn() { (-off(), 0.0) }), exact=true)
+            let _ = col.drawn_off(view::Live::By(fn() { (off(), 0.0) }), exact=true)
+          }
+          let _ = col.box(fn(nm : view::View) -> Unit {
+            let _ = nm.clips(view::Live::Is(true)).rigid().padding(view::Live::By(fn() { (0.0, 0.0, if by_name { room() - 10.0 } else { 0.0 }, 0.0) }))
+            let _ = <ui::Text in={nm} size={13.0} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(nm))} text_by=>{name()} />.allow_ellipsis(view::Live::Is(true))
+          })
+          col.show(fn() { line() != "" }, at_once=true, fn(st : view::View) -> Unit {
+            let _ = st.clips(view::Live::Is(true)).rigid().on_layout(fn(_x, _y, w, _h) {
+              let all = signals::untracked(fn() { if over() { w } else { w + covers() } })
+              if (line_w.untracked() - all).abs() > 0.5 { line_w.set(all) }
+            })
+            let _ = <ui::Text in={st} size={11.0} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(st))} text_by=>{line()} />.allow_ellipsis(view::Live::Is(true))
+          })
+          match extra { Some(f) => f(col), None => () }
         })
-        match extra { Some(f) => f(col), None => () }
       })
     })
     // (over its tile, a button of its own: a Space's icon)
@@ -300,6 +336,19 @@ fn zan_lib_row(
         let _ = slot.box(fn(a : view::View) -> Unit {
           let _ = a.over(view::Live::Is(true), edges=(None, Some(if by_name { 6.0 } else { 0.0 }), Some(6.0), if by_name { None } else { Some(0.0) })).row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0))
+          f(a)
+        })
+      }
+      None => ()
+    }
+    // (beside the words, at the row's middle)
+    match aside {
+      Some(f) => {
+        let _ = slot.box(fn(a : view::View) -> Unit {
+          let _ = a.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          // (out of sight they take no press: a finger's on the row's end is the row's)
+          let t = shell_ui::shell_fade(a, aside_on)
+          let _ = a.alpha(view::Live::By(t)).points(view::Live::By(aside_on))
           f(a)
         })
       }
@@ -417,7 +466,7 @@ fn zan_lib_space_editor(host : view::View, layer : view::View, store : SidebarSt
 }
 
 /// The row of section `sec` for the key `key_by` names (a reused row: the key changes under it).
-fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, sec : String, key_by : () -> String, lit : signals::Keyed[String], dl_menu : DownloadMenu) -> Unit {
+fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, sec : String, key_by : () -> String, lit : signals::Keyed[String], dl_menu : DownloadMenu, tips : shell_ui::SidebarTips, size : () -> Int) -> Unit {
   let act = fn() { zan_lib_act(store, sec, signals::untracked(key_by)) }
   if sec == "downloads" {
     // (one reader of the downloads per row: what the row draws reads its own download)
@@ -426,10 +475,12 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
     let it = fn() { item.get() }
     let line = fn() { zan_dl_peek_line(it(), ui::wall_ms()) }
     let send = fn(method : String) { let id = it().id; if id > 0L { (store.invoke)(method, "{\"id\":\{id}}") } }
+    // (a held one's buttons: beside its reason at the width the Library opens to; in less, over it as the row is lit)
+    let narrow = fn() { size() == 0 }
     zan_lib_row(host, store, key_by, lit, fn() { it().filename + ", " + line() }, act, fn(b) { zan_dl_tile(b, it, size=ZAN_LIB_TILE) }, fn() { it().filename }, line,
-      h=ZAN_LIB_DL_ROW_H, acts_w=fn() { (zan_dl_acts_w(it()) - 8.0).max(0.0) }, by_name=true,
+      h=ZAN_LIB_DL_ROW_H, acts_w=fn() { (zan_dl_acts_w(it()) - 8.0).max(0.0) }, by_name=true, aside_w=fn() { if it().held() { zan_dl_hold_w(it(), narrow()) } else { 0.0 } }, aside_rests=fn() { size() == 2 }, tips=tips,
       acts=fn(a) {
-        a.pick(fn() { it().state }, at_once=true, fn(acts : view::View, state : String) -> Unit {
+        a.pick(fn() { if it().hold == "" { it().state } else { "" } }, at_once=true, fn(acts : view::View, state : String) -> Unit {
           let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0))
           if state == "in_progress" {
             zan_dl_icon_btn(acts, fn() { (if it().is_paused { "Resume " } else { "Pause " }) + it().filename },
@@ -441,8 +492,13 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
           }
         })
       },
+      aside=fn(a) {
+        a.pick(fn() { if it().held() { (it().hold, narrow()) } else { ("", false) } }, at_once=true, fn(acts : view::View, s : (String, Bool)) -> Unit {
+          zan_dl_hold_btns(acts, s.0, s.1, fn() { it().filename }, fn() { send("keepDownload") }, act, fn() { send("discardDownload") })
+        })
+      },
       extra=fn(col) {
-        col.show(fn() { it().state == "in_progress" }, at_once=true, fn(bar : view::View) -> Unit {
+        col.show(fn() { it().running() }, at_once=true, fn(bar : view::View) -> Unit {
           let _ = bar.margin(view::Live::Is((0.0, 2.0, 0.0, 0.0))).rigid()
           zan_dl_line(bar, fn() { it().percent }, fn() { let s = lg::surface_in(bar); if it().is_paused { lg::alpha(s.ink, 0.4) } else { s.accent } })
         })
@@ -669,6 +725,13 @@ pub fn build_zan_library(
     lv.owns(fn() { zan_space_edit_drop(store, "library") }) |> ignore
     // (a row gone from the list, restored, finished or deleted, is no longer the one the arrows are on)
     lv.reacts(fn() { keys.get() }, fn(ks) { if lit_key.v != "" && !ks.contains(lit_key.v) { set_lit("") } }, at_start=false)
+    // (how much room a row has, one reader of the width for all of them: words at its end take 300pt, words beside its
+    // second line the width the Library opens to)
+    let size = signals::computed(fn(_) -> Int { let w = zan_lib_w(store, root); if w < 300.0 { 0 } else if w < ZAN_LIB_MIN_W { 1 } else { 2 } })
+    // (what a row's second line has no room for)
+    let tips = shell_ui::sidebar_tips_new()
+    lv.reacts(fn() { store.context_menu_kind.get() != "" }, fn(on : Bool) -> Unit { tips.set_blocked(on) })
+    lv.reacts(fn() { ui::app_focused() }, fn(on : Bool) -> Unit { if !on { tips.dismiss() } }, at_start=false)
     // (the list shown now, to bring the row the arrows reach into view)
     let list_now : signals::Ref[Option[(view::Scroll, view::View)]] = signals::ref_new(None)
     let step = fn(by : Int) -> Bool {
@@ -802,7 +865,7 @@ pub fn build_zan_library(
               list_now.v = Some((sc, vp))
               vp.owns(fn() { if list_now.v is Some((_, v)) && v.id() == vp.id() { list_now.v = None } }) |> ignore
               let _ = vp.scrolls_reused(sc, fn() { keys.get() }, fn(row_host : view::View, key_by : () -> String) -> Unit {
-                zan_lib_row_for(row_host, lv, store, sec, key_by, lit, dl_menu)
+                zan_lib_row_for(row_host, lv, store, sec, key_by, lit, dl_menu, tips, fn() { size.get() })
               }, est=zan_lib_row_h(sec), gap=ZAN_LIB_GAP, slop=ui::touch_slop(), bar=ui::tree_scroll_bar()).fill()
             })
           })
@@ -829,6 +892,7 @@ pub fn build_zan_library(
       fn() { zan_space_edit_picker_close(store) }, on=fn() { se.place.get() == "library" })
     build_zan_lib_space_menu(lv, store, space_menu, edit_theme, space_drag, fn() { keys.get() })
     lv.owns(fn() { space_menu.close(); store.close_context_menu() }) |> ignore
+    tips.layer(lv, model)
     arrive()
   })
 }

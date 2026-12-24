@@ -277,3 +277,24 @@ test "downloads peek: height adapts to 1 vs 5 items, reaches flush to the foot, 
   })
   debug_assert(lg::dark_override() == appearance, "preserve appearance override")
 }
+
+test "downloads peek: a held download says why, with no progress, and a press on it opens the Library, where it is settled" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5316, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(fd_snapshot(downloads="{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[" + lib_held(71, "one.pkg", "keep", "Unverified download blocked") + "]}"))
+    store.library_section.set("spaces")
+    let t = fd_tester(store, 280.0)
+    t.draw()
+    dp_rest_on(t, "Library")
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::ProgressBar, label="Downloading") is None, "no progress")
+    fd_audit(t, "peek held")
+    calls.clear()
+    t.click(view::Role::Button, label="one.pkg, Unverified download blocked")
+    t.run_for(400.0)
+    debug_assert(store.library_open.get() && store.library_section.get() == "downloads", "the Library's Downloads: " + calls.join(","))
+    debug_assert(!calls.join(",").contains("openDownloads") && t.query(view::Role::Button, label="Keep one.pkg") is Some(_), "its Keep is there: " + calls.join(","))
+    t.dispose()
+  })
+}

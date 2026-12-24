@@ -38,6 +38,10 @@ struct ZanDownloadItemView {
   int percent = -1;
   bool can_open = false, is_paused = false;
   int64_t updated_ms = 0;
+  // What keeps it from going on: "keep" (the user's Keep or Discard settles it),
+  // "review" (Discard, or a closer look on the Downloads page), "blocked" (a
+  // policy or a scan ended it), and why, as Chromium says it.
+  std::string hold, note;
 };
 
 struct ZanDownloadsSnapshot {
@@ -49,7 +53,8 @@ struct ZanDownloadEventEffect {
   bool push_snapshot_now = false, schedule_throttled_snapshot = false;
   int64_t throttle_delay_ms = 0;
   std::string toast_message;
-  // Its name known, a new download is under way (said once per download).
+  // Its name known, a new download is under way (said once per download), or one
+  // is held or blocked.
   bool started = false;
 };
 
@@ -104,11 +109,18 @@ inline std::string FormatDownloadCompleteToast(std::string_view raw) {
   return clean.empty() ? std::string() : ("Downloaded " + clean);
 }
 
+inline std::string FormatDownloadHoldToast(std::string_view raw, std::string_view note) {
+  std::string clean = SanitizeDownloadFilename(raw);
+  if (clean.empty() || note.empty()) return clean + std::string(note);
+  return clean + ": " + std::string(note);
+}
+
 inline ZanDownloadsSnapshot BuildDownloadsSnapshot(std::vector<ZanDownloadItemView> items) {
   ZanDownloadsSnapshot snap;
   double known_rx = 0.0, known_total = 0.0;
   for (const ZanDownloadItemView& item : items) {
-    if (item.state != ZanDownloadState::kInProgress) continue;
+    // (one held is not under way: it waits, listed first with those that are)
+    if (item.state != ZanDownloadState::kInProgress || !item.hold.empty()) continue;
     ++snap.active_count;
     if (item.total_bytes > 0) {
       known_rx += static_cast<double>(std::clamp<int64_t>(item.received_bytes, 0, item.total_bytes));
@@ -156,7 +168,11 @@ class ZanDownloadTracker {
     TrackedItem& entry = items_[view.id];
     entry.view = view;
     if (view.state == ZanDownloadState::kInProgress) {
-      effect.started = MaybeEmitToast(entry.start_toast_sent, FormatDownloadStartToast(view.filename), effect);
+      if (view.hold.empty()) {
+        effect.started = MaybeEmitToast(entry.start_toast_sent, FormatDownloadStartToast(view.filename), effect);
+      } else {
+        TellHold(entry, effect);
+      }
       MarkImmediatePush(now_ms, effect);
     } else {
       entry.start_toast_sent = entry.complete_toast_sent = true;
@@ -186,11 +202,16 @@ class ZanDownloadTracker {
       entry.view.updated_ms = prev.updated_ms;
     }
     const bool immediate = (prev.state != view.state || prev.is_paused != view.is_paused ||
-                            prev.can_open != view.can_open || prev.filename != view.filename);
+                            prev.can_open != view.can_open || prev.filename != view.filename ||
+                            prev.hold != view.hold || prev.note != view.note);
     const bool progress = (prev.received_bytes != view.received_bytes ||
                            prev.total_bytes != view.total_bytes || prev.percent != view.percent);
 
-    if (view.state == ZanDownloadState::kInProgress) {
+    if (!view.hold.empty() &&
+        (view.state == ZanDownloadState::kInProgress || prev.state == ZanDownloadState::kInProgress)) {
+      // (once for each reason, and again if it is held again)
+      if (prev.hold != view.hold || prev.note != view.note) TellHold(entry, effect);
+    } else if (view.state == ZanDownloadState::kInProgress) {
       if (prev.state != ZanDownloadState::kInProgress) {
         entry.start_toast_sent = true;
         entry.complete_toast_sent = false;
@@ -249,6 +270,13 @@ class ZanDownloadTracker {
     sent_flag = true;
     effect.toast_message = std::move(msg);
     return true;
+  }
+  // Said in place of the start or the end, and the Library shown as where it is
+  // settled.
+  static void TellHold(TrackedItem& entry, ZanDownloadEventEffect& effect) {
+    entry.start_toast_sent = true;
+    effect.started = true;
+    effect.toast_message = FormatDownloadHoldToast(entry.view.filename, entry.view.note);
   }
   void MarkImmediatePush(int64_t now_ms, ZanDownloadEventEffect& effect) {
     effect.push_snapshot_now = true;

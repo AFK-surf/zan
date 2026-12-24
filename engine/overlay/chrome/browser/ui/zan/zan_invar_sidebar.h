@@ -244,7 +244,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void CancelActiveTabDrag(bool immediate, bool async_hide = false);
   void SetInsets(int top_inset, int leading_inset);
   void HideDownloadDock();
-  bool CanAnnounceDownloads() const;
+  // Whether this window's Library has the downloads and can say so.
+  bool ListsDownloads() const;
   void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
   void MarkExplicitSidebarToggle(bool target_collapsed);
   // Handles Ctrl/Cmd+W on an active pinned tab (Zen unload-switch policy).

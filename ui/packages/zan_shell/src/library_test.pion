@@ -766,3 +766,92 @@ test "Library: the section last shown is kept in the Profile and the Library ope
     debug_assert(store3.library_section.get() == "boosts" && sent3.length() == 0, "private: kept only in the window: " + calls3.join(","))
   })
 }
+
+/// One download the host holds back or blocked, as it says so.
+fn lib_held(id : Int, name : String, hold : String, note : String) -> String {
+  let it = dp_item(id, name, if hold == "blocked" { "interrupted" } else { "in_progress" }, 68000000L, 41, 0.0, can_open=false)
+  it.replace("\"isPaused\"", "\"hold\":\"" + hold + "\",\"note\":\"" + note + "\",\"isPaused\"")
+}
+
+test "Library: a held download's reason is one line; one with no room for it is told whole in a tip, and its buttons come over its end as the pointer is on its row, nothing laid out again" {
+  with_zan_test_globals(fn() {
+    let held = "{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[" + lib_held(71, "one.pkg", "review", "Dangerous download blocked") + "]}"
+    let row = "one.pkg, Dangerous download blocked"
+    for w in [416.0, 320.0, 240.0] {
+      let calls : Array[String] = []
+      let store = lib_store(5695, calls, downloads=false)
+      store.apply_snapshot(fd_snapshot(downloads=held))
+      let t = lib_tester(store, w)
+      t.draw()
+      lib_open(t)
+      let (rx, ry, rw, rh) = t.get(view::Role::Button, label=row).rect
+      debug_assert(rh == ZAN_LIB_DL_ROW_H, "\{w}: as tall as any other: \{rh}")
+      calls.clear()
+      let words = t.rect_of("Dangerous download blocked")
+      t.move_to(rx + 60.0, ry + rh / 2.0)
+      t.run_for(300.0)
+      debug_assert(t.rect_of("Dangerous download blocked") == words, "\{w}: the words stay as they were laid out")
+      t.run_for(600.0)
+      let tip = t.query(view::Role::Tooltip, label="Dangerous download blocked") is Some(_)
+      let room = match words { Some(r) => r.2, None => 0.0 }
+      let cut = w < 416.0 || ui::measure_text_width("Dangerous download blocked", 11.0) > room + 0.5
+      debug_assert(tip == cut, "\{w}: told whole only where it is cut: \{tip} \{room}")
+      let (bx, by, bw, bh) = t.get(view::Role::Button, label="Discard one.pkg").rect
+      debug_assert(bx > rx && bx + bw <= rx + rw, "\{w}: Discard in its row")
+      t.move_to(bx + bw / 2.0, by + bh / 2.0)
+      t.run_for(400.0)
+      debug_assert(t.query(view::Role::Tooltip, label="Dangerous download blocked") is None, "\{w}: no tip over the buttons")
+      t.click(view::Role::Button, label="Discard one.pkg")
+      debug_assert(calls == ["discardDownload:{\"id\":71}"], "\{w}: " + calls.join(","))
+      t.dispose()
+    }
+  })
+}
+
+test "Library: a held download says why and is kept, looked into or discarded on its row, no taller than another; one a policy blocked says so alone; whole light and dark at 416/320/280/240/180pt" {
+  with_zan_test_globals(fn() {
+    let held = "{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[" + [
+      lib_held(71, "one.pkg", "keep", "Unverified download blocked"),
+      lib_held(72, "A Very Long Installer Name For macOS 27.2.0.pkg", "review", "Dangerous download blocked"),
+      lib_held(73, "policy.zip", "blocked", "Blocked by your organization"),
+    ].join(",") + "]}"
+    for w in [416.0, 320.0, 280.0, 240.0, 180.0] {
+      let calls : Array[String] = []
+      let store = lib_store(5690, calls, downloads=false)
+      store.apply_snapshot(fd_snapshot(downloads=held))
+      let t = lib_tester(store, w)
+      t.draw()
+      lib_open(t)
+      debug_assert(t.query(view::Role::Button, label="one.pkg, Unverified download blocked") is Some(_), "\{w}: why: " + fd_words(t))
+      debug_assert(t.query(view::Role::Button, label="policy.zip, Blocked by your organization") is Some(_), "\{w}: why it was blocked")
+      debug_assert(t.query(view::Role::ProgressBar, label="Downloading") is None, "\{w}: nothing is under way")
+      for no in ["Pause one.pkg", "Cancel one.pkg", "Review one.pkg", "Keep policy.zip", "Discard policy.zip", "Keep A Very Long Installer Name For macOS 27.2.0.pkg"] {
+        debug_assert(t.query(view::Role::Button, label=no) is None, "\{w}: no " + no)
+      }
+      for c in [("Keep", "one.pkg"), ("Discard", "one.pkg"), ("Review", "A Very Long Installer Name For macOS 27.2.0.pkg"), ("Discard", "A Very Long Installer Name For macOS 27.2.0.pkg")] {
+        let why = if c.1 == "one.pkg" { "Unverified" } else { "Dangerous" }
+        let (rx, ry, _, rh) = t.get(view::Role::Button, label=c.1 + ", " + why + " download blocked").rect
+        t.move_to(rx + 20.0, ry + rh / 2.0)
+        t.run_for(300.0)
+        let (x, _, bw, bh) = t.get(view::Role::Button, label=c.0 + " " + c.1).rect
+        debug_assert(x >= 0.0 && x + bw <= w && bh >= 22.0, "\{w}: \{c.0} \{c.1} whole in the sidebar: \{x} \{bw}")
+      }
+      // (the row as tall as any other, its buttons at its middle, beside its words)
+      let (_, ky, _, kh) = t.get(view::Role::Button, label="Keep one.pkg").rect
+      let (_, ry, _, rh) = t.get(view::Role::Button, label="one.pkg, Unverified download blocked").rect
+      debug_assert(rh == ZAN_LIB_DL_ROW_H && ((ky + kh / 2.0) - (ry + rh / 2.0)).abs() <= 0.5, "\{w}: Keep at its row's middle: \{ry} \{rh} \{ky}")
+      debug_assert(t.words_over_faults().length() == 0, "\{w}: " + t.words_over_faults().join("; "))
+      fd_audit(t, "library held \{w}")
+      for c in [("Keep one.pkg", "keepDownload:{\"id\":71}"), ("Discard one.pkg", "discardDownload:{\"id\":71}"),
+        ("Review A Very Long Installer Name For macOS 27.2.0.pkg", "executeCommand:{\"command\":\"openDownloads\"}"), ("Discard A Very Long Installer Name For macOS 27.2.0.pkg", "discardDownload:{\"id\":72}")] {
+        calls.clear()
+        let (bx, by, bw, bh) = t.get(view::Role::Button, label=c.0).rect
+        t.move_to(bx + bw / 2.0, by + bh / 2.0)
+        t.run_for(300.0)
+        t.click(view::Role::Button, label=c.0)
+        debug_assert(calls == [c.1], "\{w}: \{c.0}: " + calls.join(","))
+      }
+      t.dispose()
+    }
+  })
+}

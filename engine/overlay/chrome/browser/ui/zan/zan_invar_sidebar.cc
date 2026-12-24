@@ -1720,7 +1720,8 @@ void ZanInvarSidebar::OpenHeldBackPins(BrowserWindowInterface* browser,
   if (held_back_rows_.empty() || method.starts_with("popup") ||
       method == "openDownloadItem" || method == "showDownloadInFolder" ||
       method == "cancelDownload" || method == "pauseDownload" ||
-      method == "resumeDownload" ||
+      method == "resumeDownload" || method == "keepDownload" ||
+      method == "discardDownload" ||
       (method == "tabDragUpdate" && (!phase || *phase != "drop"))) {
     return;
   }
@@ -6250,7 +6251,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "openDownloadItem" || method == "showDownloadInFolder" ||
       method == "cancelDownload" || method == "pauseDownload" ||
-      method == "resumeDownload") {
+      method == "resumeDownload" || method == "keepDownload" ||
+      method == "discardDownload") {
     const std::optional<uint32_t> download_id = ParseDownloadIdParam(params);
     if (!download_id.has_value()) {
       Reply(reply_surface_id, req_id, false, base::Value("invalid_download_id"));
@@ -8552,23 +8554,29 @@ void ZanInvarSidebar::OnDownloadToast(const std::string& message) {
   if (!message.empty() && IsActiveHostWindow()) shell_view_->ShowToast(message);
 }
 
-bool ZanInvarSidebar::CanAnnounceDownloads() const {
-  // (every window of the Profile hears of a start: the one in use shows it, and
-  // with another app in front Chromium's bubble does)
-  return surface_id_ > 0 && IsActiveHostWindow() && GetActiveBrowser() &&
-         IsViewsToolbarHiddenForBrowser(GetActiveBrowser()) &&
-         ZanDownloadFlightWidget::IsAvailable();
+bool ZanInvarSidebar::ListsDownloads() const {
+  return surface_id_ > 0 && ZanDownloadFlightWidget::IsAvailable();
 }
 
 bool AnnouncesDownloads(BrowserWindowInterface* browser) {
-  const ZanInvarSidebar* sidebar = FindSidebarForBrowser(browser);
-  return sidebar && sidebar->CanAnnounceDownloads() &&
-         sidebar->GetActiveBrowser()->GetProfile() == browser->GetProfile();
+  if (!browser || !IsViewsToolbarHiddenForBrowser(browser)) return false;
+  // (in use or behind another app, and for a Profile whose Space is not the one
+  // on show: what it holds back waits in the Library)
+  const BrowserWindowInterface* host = GetHostForMemberBrowser(browser);
+  const auto& live = LiveSidebarsByHost();
+  const auto it = std::ranges::find_if(live, [&](const auto& entry) {
+    return entry.first == browser || entry.first == host;
+  });
+  return it != live.end() && it->second->ListsDownloads();
 }
 
 void ZanInvarSidebar::OnDownloadStarted() {
-  if (!CanAnnounceDownloads()) return;
-  // The Library opens on Downloads next, wherever it was left.
+  if (!ListsDownloads() || !GetActiveBrowser() ||
+      !IsViewsToolbarHiddenForBrowser(GetActiveBrowser())) {
+    return;
+  }
+  // Every window of the Profile hears of a start, and its Library opens on
+  // Downloads next, wherever it was left; the one in use shows it (FlyDownload).
   if (PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile())) {
     prefs->SetString(kLibrarySectionPref, "downloads");
   }

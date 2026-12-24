@@ -3,7 +3,8 @@
 // popup as a tab's is (the sidebar's own card on a host without one). It offers only what the host does with a download
 // in that state, then every download:
 //   finished: Open (while its file can be), Reveal in Finder / Show in File Explorer
-//   running: Pause or Resume, Cancel; interrupted: Resume; cancelled: neither
+//   running: Pause or Resume, Cancel; interrupted: Resume; blocked or cancelled: neither
+//   held for the person: Keep (where one press may settle it), Discard
 //   Show All Downloads
 
 import "proto"
@@ -81,14 +82,18 @@ fn build_download_menu_rows(
         }
       })
     }
-    let running = it.state == "in_progress"
+    let running = it.running()
+    let held = it.held()
+    let stopped = it.state == "interrupted" && it.hold == ""
     let complete = it.state == "complete"
     if complete && it.can_open { row("Open", shell_ui::ICON_EXTERNAL, "openDownloadItem", true) }
     if complete { row(zan_dl_reveal_label(), shell_ui::ICON_FOLDER, "showDownloadInFolder", true) }
     if running && !it.is_paused { row("Pause Download", shell_ui::ICON_PAUSE, "pauseDownload", false) }
-    if running && it.is_paused || it.state == "interrupted" { row("Resume Download", shell_ui::ICON_PLAY, "resumeDownload", false) }
+    if it.hold == "keep" { row("Keep Download", shell_ui::ICON_CHECK, "keepDownload", false) }
+    if held { row("Discard Download", shell_ui::ICON_TRASH, "discardDownload", false) }
+    if running && it.is_paused || stopped { row("Resume Download", shell_ui::ICON_PLAY, "resumeDownload", false) }
     if running { row("Cancel Download", shell_ui::ICON_CLOSE, "cancelDownload", false) }
-    if complete || running || it.state == "interrupted" { sidebar_ctx_divider(dm) }
+    if complete || running || held || stopped { sidebar_ctx_divider(dm) }
     row("Show All Downloads", shell_ui::ICON_DOWNLOAD, "openDownloads", true)
     sidebar_enter_menu(dm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
   })

@@ -1,12 +1,19 @@
 #include "chrome/browser/ui/zan/zan_download_observer.h"
 
 #include <limits>
+#include <memory>
 #include <utility>
 
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
+#include "chrome/browser/download/download_commands.h"
+#include "chrome/browser/download/download_item_model.h"
 #include "chrome/browser/profiles/profile.h"
+#include "components/download/public/common/download_danger_type.h"
+#include "components/offline_items_collection/core/fail_state.h"
+#include "net/base/filename_util.h"
 #include "url/gurl.h"
 
 namespace zan {
@@ -38,12 +45,45 @@ ZanDownloadState MapDownloadState(download::DownloadItem::DownloadState state) {
   return ZanDownloadState::kInterrupted;
 }
 
+// What holds `item` back, as ZanDownloadItemView::hold has it. Keep is offered
+// where chrome://downloads gives it on one press; what that page puts behind a
+// dialog (known malware), a password or a review is left to it.
+std::string HoldOf(download::DownloadItem* item) {
+  if (item->GetInsecureDownloadStatus() == download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK) return "";
+  if (item->GetState() == download::DownloadItem::IN_PROGRESS) {
+    if (item->IsInsecure()) return "keep";
+    switch (item->GetDangerType()) {
+      case download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE:
+      case download::DOWNLOAD_DANGER_TYPE_UNCOMMON_CONTENT:
+      case download::DOWNLOAD_DANGER_TYPE_DEEP_SCANNED_FAILED:
+        return "keep";
+      case download::DOWNLOAD_DANGER_TYPE_PROMPT_FOR_SCANNING:
+      case download::DOWNLOAD_DANGER_TYPE_PROMPT_FOR_LOCAL_PASSWORD_SCANNING:
+        return "review";
+      default:
+        return item->IsDangerous() ? "review" : "";
+    }
+  }
+  if (item->GetState() != download::DownloadItem::INTERRUPTED) return "";
+  using offline_items_collection::FailState;
+  const FailState why = DownloadItemModel(item).GetLastFailState();
+  return why == FailState::FILE_BLOCKED || why == FailState::LOCAL_DOWNLOAD_BLOCKED ||
+                 why == FailState::FILE_VIRUS_INFECTED || why == FailState::FILE_SECURITY_CHECK_FAILED
+             ? "blocked"
+             : "";
+}
+
 ZanDownloadItemView BuildItemView(download::DownloadItem* item, int64_t updated_ms) {
   ZanDownloadItemView view;
   if (!item) return view;
   base::FilePath name_path = item->GetFileNameToReportUser();
   if (name_path.empty()) name_path = item->GetTargetFilePath().BaseName();
   if (name_path.empty()) name_path = item->GetFullPath().BaseName();
+  if (name_path.empty() && item->GetState() == download::DownloadItem::INTERRUPTED) {
+    // (a policy ends it before Chromium settles its path: the name it would have had)
+    name_path = net::GenerateFileName(item->GetURL(), item->GetContentDisposition(), std::string(),
+                                      item->GetSuggestedFilename(), item->GetMimeType(), std::string());
+  }
   view.id = item->GetId();
   view.filename = SanitizeDownloadFilename(name_path.AsUTF8Unsafe(), kZanDownloadSnapshotMaxFilenameChars);
   view.url = item->GetURL().spec();
@@ -54,6 +94,11 @@ ZanDownloadItemView BuildItemView(download::DownloadItem* item, int64_t updated_
   view.can_open = (view.state == ZanDownloadState::kComplete &&
                    !item->GetFileExternallyRemoved() && item->CanOpenDownload());
   view.is_paused = item->IsPaused();
+  view.hold = HoldOf(item);
+  if (!view.hold.empty()) {
+    view.note = base::UTF16ToUTF8(
+        DownloadItemModel(item, std::make_unique<DownloadUIModel::BubbleStatusTextBuilder>()).GetStatusText());
+  }
   view.updated_ms = updated_ms;
   return view;
 }
@@ -116,6 +161,10 @@ base::DictValue ZanDownloadObserver::BuildSnapshotDict() const {
     entry.Set("percent", item.percent);
     entry.Set("canOpen", item.can_open);
     entry.Set("isPaused", item.is_paused);
+    if (!item.hold.empty()) {
+      entry.Set("hold", item.hold);
+      entry.Set("note", item.note);
+    }
     entry.Set("updatedMs", static_cast<double>(item.updated_ms));
     items_list.Append(std::move(entry));
   }
@@ -141,6 +190,15 @@ bool ZanDownloadObserver::PerformAction(std::string_view method, uint32_t id) {
   if (method == "cancelDownload") {
     if (st != download::DownloadItem::IN_PROGRESS) return false;
     item->Cancel(/*user_cancel=*/true);
+    return true;
+  }
+  if (method == "keepDownload" || method == "discardDownload") {
+    const bool keep = method == "keepDownload";
+    const std::string hold = HoldOf(item);
+    if (hold != "keep" && (keep || hold != "review")) return false;
+    // (the item may be gone after either)
+    DownloadItemModel model(item);
+    DownloadCommands(model.GetWeakPtr()).ExecuteCommand(keep ? DownloadCommands::KEEP : DownloadCommands::DISCARD);
     return true;
   }
   if (method == "pauseDownload") {

@@ -209,6 +209,62 @@ struct ListValue {
 inline Value::Value(ListValue l) : list(std::make_shared<ListValue>(std::move(l))) {}
 }  // namespace base
 """,
+    "base/strings/utf_string_conversions.h": r"""
+#pragma once
+#include <string>
+namespace base { inline std::string UTF16ToUTF8(const std::u16string& s) { return std::string(s.begin(), s.end()); } }
+""",
+    "components/download/public/common/download_danger_type.h": r"""
+#pragma once
+namespace download {
+enum DownloadDangerType {
+  DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+  DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE,
+  DOWNLOAD_DANGER_TYPE_DANGEROUS_CONTENT,
+  DOWNLOAD_DANGER_TYPE_UNCOMMON_CONTENT,
+  DOWNLOAD_DANGER_TYPE_DEEP_SCANNED_FAILED,
+  DOWNLOAD_DANGER_TYPE_PROMPT_FOR_SCANNING,
+  DOWNLOAD_DANGER_TYPE_PROMPT_FOR_LOCAL_PASSWORD_SCANNING,
+};
+}
+""",
+    "components/offline_items_collection/core/fail_state.h": r"""
+#pragma once
+namespace offline_items_collection {
+enum class FailState { NO_FAILURE, FILE_BLOCKED, LOCAL_DOWNLOAD_BLOCKED, FILE_VIRUS_INFECTED, FILE_SECURITY_CHECK_FAILED, NETWORK_FAILED };
+}
+""",
+    "chrome/browser/download/download_item_model.h": r"""
+#pragma once
+#include <memory>
+#include <string>
+#include "components/download/public/common/download_item.h"
+#include "components/offline_items_collection/core/fail_state.h"
+struct DownloadUIModel {
+  struct StatusTextBuilderBase { virtual ~StatusTextBuilderBase() = default; };
+  struct BubbleStatusTextBuilder : StatusTextBuilderBase {};
+  download::DownloadItem* item = nullptr;
+};
+struct DownloadItemModel : DownloadUIModel {
+  static inline offline_items_collection::FailState why = offline_items_collection::FailState::NO_FAILURE;
+  bool bubble = false;
+  explicit DownloadItemModel(download::DownloadItem* i) { item = i; }
+  DownloadItemModel(download::DownloadItem* i, std::unique_ptr<StatusTextBuilderBase> b) : bubble(b != nullptr) { item = i; }
+  offline_items_collection::FailState GetLastFailState() const { return why; }
+  std::u16string GetStatusText() const { return bubble ? u"Unverified download blocked" : u""; }
+  DownloadUIModel* GetWeakPtr() { return this; }
+};
+""",
+    "chrome/browser/download/download_commands.h": r"""
+#pragma once
+#include "chrome/browser/download/download_item_model.h"
+struct DownloadCommands {
+  enum Command { KEEP, DISCARD };
+  static inline int kept = 0, discarded = 0;
+  explicit DownloadCommands(DownloadUIModel*) {}
+  void ExecuteCommand(Command c) { ++(c == KEEP ? kept : discarded); }
+};
+""",
     "url/gurl.h": r"""
 #pragma once
 #include <string>
@@ -220,16 +276,30 @@ class GURL {
   std::string s_;
 };
 """,
+    "net/base/filename_util.h": r"""
+#pragma once
+#include <string>
+#include "base/files/file_path.h"
+#include "url/gurl.h"
+namespace net {
+inline base::FilePath GenerateFileName(const GURL& url, const std::string&, const std::string&,
+                                       const std::string& suggested, const std::string&, const std::string&) {
+  return suggested.empty() ? base::FilePath(url.spec()).BaseName() : base::FilePath(suggested);
+}
+}  // namespace net
+""",
     "components/download/public/common/download_item.h": r"""
 #pragma once
 #include <cstdint>
 #include <set>
 #include "base/files/file_path.h"
 #include "base/time/time.h"
+#include "components/download/public/common/download_danger_type.h"
 #include "url/gurl.h"
 namespace download {
 class DownloadItem {
  public:
+  enum class InsecureDownloadStatus { SAFE, WARN, BLOCK, SILENT_BLOCK };
   enum DownloadState {
     IN_PROGRESS = 0,
     COMPLETE,
@@ -254,6 +324,9 @@ class DownloadItem {
   virtual const base::FilePath& GetTargetFilePath() const = 0;
   virtual const base::FilePath& GetFullPath() const = 0;
   virtual const GURL& GetURL() const = 0;
+  virtual std::string GetContentDisposition() const = 0;
+  virtual std::string GetSuggestedFilename() const = 0;
+  virtual std::string GetMimeType() const = 0;
   virtual DownloadState GetState() const = 0;
   virtual int64_t GetReceivedBytes() const = 0;
   virtual int64_t GetTotalBytes() const = 0;
@@ -261,6 +334,10 @@ class DownloadItem {
   virtual bool CanOpenDownload() = 0;
   virtual bool CanShowInFolder() = 0;
   virtual bool IsPaused() const = 0;
+  virtual bool IsDangerous() const = 0;
+  virtual bool IsInsecure() const = 0;
+  virtual DownloadDangerType GetDangerType() const = 0;
+  virtual InsecureDownloadStatus GetInsecureDownloadStatus() const = 0;
   virtual bool CanResume() const = 0;
   virtual bool IsTransient() const = 0;
   virtual base::Time GetStartTime() const = 0;
@@ -328,6 +405,7 @@ class Profile {
 }
 
 HARNESS = stubs.STD_INCLUDES + r"""
+#include "chrome/browser/download/download_commands.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
 
@@ -342,7 +420,7 @@ namespace {
 class FakeDownloadItem : public download::DownloadItem {
  public:
   uint32_t id = 1;
-  std::string filename = "file.bin";
+  std::string filename = "file.bin", suggested;
   base::FilePath target_path{"/tmp/file.bin"};
   base::FilePath full_path{"/tmp/file.bin"};
   GURL url{"https://example.com/file.bin"};
@@ -352,6 +430,8 @@ class FakeDownloadItem : public download::DownloadItem {
   bool paused = false, can_resume = false, transient = false;
   int64_t start_ms = 1000, end_ms = 2000;
   int show_in_shell_calls = 0;
+  download::DownloadDangerType danger = download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS;
+  InsecureDownloadStatus insecure = InsecureDownloadStatus::SAFE;
   std::set<Observer*> observers;
   ~FakeDownloadItem() override {
     auto copy = observers;
@@ -365,6 +445,9 @@ class FakeDownloadItem : public download::DownloadItem {
   const base::FilePath& GetTargetFilePath() const override { return target_path; }
   const base::FilePath& GetFullPath() const override { return full_path; }
   const GURL& GetURL() const override { return url; }
+  std::string GetContentDisposition() const override { return ""; }
+  std::string GetSuggestedFilename() const override { return suggested; }
+  std::string GetMimeType() const override { return ""; }
   DownloadState GetState() const override { return state; }
   int64_t GetReceivedBytes() const override { return rx; }
   int64_t GetTotalBytes() const override { return total; }
@@ -372,6 +455,10 @@ class FakeDownloadItem : public download::DownloadItem {
   bool CanOpenDownload() override { return can_open; }
   bool CanShowInFolder() override { return can_show; }
   bool IsPaused() const override { return paused; }
+  bool IsDangerous() const override { return danger != download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS; }
+  bool IsInsecure() const override { return insecure != InsecureDownloadStatus::SAFE; }
+  download::DownloadDangerType GetDangerType() const override { return danger; }
+  InsecureDownloadStatus GetInsecureDownloadStatus() const override { return insecure; }
   bool CanResume() const override { return can_resume; }
   bool IsTransient() const override { return transient; }
   base::Time GetStartTime() const override { return base::Time(start_ms); }
@@ -669,6 +756,63 @@ int main() {
 
     run_concurrent_case(/*with_start_ms=*/true);
     run_concurrent_case(/*with_start_ms=*/false);
+  }
+
+  // 7. What holds a download back, and what may settle it.
+  {
+    using Item = download::DownloadItem;
+    using offline_items_collection::FailState;
+    FakeDownloadManager mgr;
+    Profile prof(&mgr);
+    FakeDownloadItem item;
+    item.id = 7;
+    mgr.items[7] = &item;
+    std::string toast;
+    zan::ZanDownloadObserver obs([]() {}, [&](const std::string& m) { toast = m; });
+    obs.SetProfile(&prof);
+    const auto check = [&](Item::DownloadState state, download::DownloadDangerType danger, Item::InsecureDownloadStatus insecure,
+                           FailState why, const std::string& hold, const char* what) {
+      item.state = state;
+      item.danger = danger;
+      item.insecure = insecure;
+      DownloadItemModel::why = why;
+      obs.OnDownloadUpdated(&item);
+      auto snap = obs.BuildSnapshotDict();
+      auto& m = snap.FindList("items").items[0].m;
+      Check((m.contains("hold") ? m.at("hold").s : "") == hold && m.contains("note") == !hold.empty(), what);
+      if (!hold.empty()) Check(m.at("note").s == "Unverified download blocked", "why, as the bubble says it");
+      const int kept = DownloadCommands::kept, gone = DownloadCommands::discarded;
+      const bool keep = obs.PerformAction("keepDownload", 7), discard = obs.PerformAction("discardDownload", 7);
+      Check(keep == (hold == "keep") && DownloadCommands::kept == kept + keep, "kept where one press may, and only there");
+      Check(discard == (hold == "keep" || hold == "review") && DownloadCommands::discarded == gone + discard, "discarded while held");
+    };
+    const auto safe = Item::InsecureDownloadStatus::SAFE;
+    const auto none = download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS;
+    check(Item::IN_PROGRESS, none, safe, FailState::NO_FAILURE, "", "an ordinary one");
+    check(Item::IN_PROGRESS, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE, safe, FailState::NO_FAILURE, "keep", "a kind of file to ask about");
+    Check(toast == "file.bin: Unverified download blocked", "said as it is held");
+    check(Item::IN_PROGRESS, download::DOWNLOAD_DANGER_TYPE_UNCOMMON_CONTENT, safe, FailState::NO_FAILURE, "keep", "an uncommon one");
+    check(Item::IN_PROGRESS, none, Item::InsecureDownloadStatus::BLOCK, FailState::NO_FAILURE, "keep", "over an insecure connection");
+    check(Item::IN_PROGRESS, none, Item::InsecureDownloadStatus::SILENT_BLOCK, FailState::NO_FAILURE, "", "a silent block stays silent");
+    check(Item::IN_PROGRESS, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_CONTENT, safe, FailState::NO_FAILURE, "review", "known malware is not kept on one press");
+    check(Item::IN_PROGRESS, download::DOWNLOAD_DANGER_TYPE_PROMPT_FOR_SCANNING, safe, FailState::NO_FAILURE, "review", "one to be scanned");
+    check(Item::INTERRUPTED, none, safe, FailState::FILE_BLOCKED, "blocked", "a policy's block");
+    check(Item::INTERRUPTED, none, safe, FailState::FILE_VIRUS_INFECTED, "blocked", "a scan's block");
+    check(Item::INTERRUPTED, none, safe, FailState::NETWORK_FAILED, "", "a lost connection is not one");
+    check(Item::COMPLETE, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE, safe, FailState::NO_FAILURE, "", "kept, it is an ordinary one");
+
+    // A policy ends it before it has a path: still named, and only once it has ended.
+    const auto name = [&] { return obs.BuildSnapshotDict().FindList("items").items[0].m.at("filename").s; };
+    item.filename.clear();
+    item.target_path = item.full_path = base::FilePath();
+    check(Item::IN_PROGRESS, none, safe, FailState::NO_FAILURE, "", "its name not known yet");
+    Check(name().empty(), "no name guessed while Chromium settles it");
+    check(Item::INTERRUPTED, none, safe, FailState::FILE_BLOCKED, "blocked", "blocked before it had a path");
+    Check(name() == "file.bin", "named by its address");
+    Check(toast == "file.bin: Unverified download blocked", "and said by that name");
+    item.suggested = "report.zip";
+    obs.OnDownloadUpdated(&item);
+    Check(name() == "report.zip", "or as the page named it");
   }
 
   std::printf("DOWNLOAD_OBSERVER_M160_PASS checks=%d\n", g_checks);
