@@ -896,11 +896,12 @@ test "Windows menu backdrops: a Tester started anew holds nothing of a window th
   })
 }
 
-test "macOS host popup: 24pt shadow margin clears NSGlassEffectView shadow and skips duplicate Invar shadow when backed" {
+test "macOS host popup: 52pt shadow margin clears tall NSGlassEffectView shadow and skips duplicate Invar shadow when backed" {
   with_zan_test_globals(fn() {
+    debug_assert(POPUP_MENU_SHADOW >= 48, "popup shadow margin clears tall macOS NSGlassEffectView SDF shadow")
     let anchor = PopupRect::{ x: 218, y: 130, w: 0, h: 0 }
     let pop_w = 196 + 2 * POPUP_MENU_SHADOW
-    let bounds = PopupRect::{ x: 218 - POPUP_MENU_SHADOW, y: 130 - POPUP_MENU_SHADOW, w: pop_w, h: 320 }
+    let bounds = PopupRect::{ x: 218 - POPUP_MENU_SHADOW, y: 130 - POPUP_MENU_SHADOW, w: pop_w, h: 420 }
     for dark in [false, true] {
       for backed_ok in [true, false] {
         let store = SidebarStore::new(7610, fn(_, _) { () }, fn(_, _, _, _) { () })
@@ -908,7 +909,7 @@ test "macOS host popup: 24pt shadow margin clears NSGlassEffectView shadow and s
         let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":11,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
         let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":11,\"popup\":" + packet + "}"
         store.apply_snapshot(parse_snapshot_json(popup_fixture("A", dark, "")))
-        let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=pop_w.to_double(), h=320.0, platform=0, keys=0, theme=lg::ui_theme)
+        let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=pop_w.to_double(), h=420.0, platform=0, keys=0, theme=lg::ui_theme)
         let asked : Array[(Double, Double, Double, Double, Double)] = []
         ma_host(signals::ref_new(backed_ok), asked)
         store.apply_snapshot(parse_snapshot_json(popup_fixture("A", dark, "," + overlay)))
