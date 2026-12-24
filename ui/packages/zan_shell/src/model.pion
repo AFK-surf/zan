@@ -2170,6 +2170,10 @@ pub struct SidebarStore {
   pub archived_total_count : signals::Signal[Int]
   pub new_folder_open : signals::Signal[Bool]
   pub new_folder_parent_id : signals::Signal[String]
+  ///| How often the sidebar's New Folder row was opened (folder_row.pion).
+  pub new_folder_opened : signals::Signal[Int]
+  ///| The folder just named in the sidebar, until the host's snapshot holds it (folder_row.pion).
+  pub new_folder_landing : signals::Signal[Option[NewFolderLanding]]
   pub new_space_open : signals::Signal[Bool]
   pub new_space_epoch : signals::Ref[Int]
   pub new_space_in_flight : signals::Ref[Bool]
@@ -2588,6 +2592,8 @@ pub fn SidebarStore::new(
     archived_total_count: signals::signal(0),
     new_folder_open: signals::signal(false),
     new_folder_parent_id: signals::signal(""),
+    new_folder_opened: signals::signal(0),
+    new_folder_landing: signals::signal(None),
     new_space_open: signals::signal(false),
     new_space_epoch: signals::ref_new(1),
     new_space_in_flight: signals::ref_new(false),
@@ -3248,6 +3254,10 @@ pub fn SidebarStore::handle_invoke_reply(
   if method == "updateSpace" {
     zan_space_edit_reply(self, origin_space_epoch, ok, payload_json)
     return
+  }
+  // (the sidebar's own New Folder, not Settings': its row waits for this whatever overlay came or went since)
+  if method == "createFolder" && self.settings_create_folder_pending.v == 0 {
+    new_folder_answered(self, ok)
   }
   if origin_overlay_seq != self.last_overlay_seq.v {
     return
@@ -4181,6 +4191,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.library_open.set(false)
     zan_space_edit_close(self)
     self.new_folder_open.set(false)
+    self.new_folder_landing.set(None)
     reset_field_clean(self.new_folder_field, "")
     // (Create a Space left, its draft and pickers with it; a Space landing goes on: its own move to another Profile)
     if self.create_space.landing.untracked() is None { zan_close_new_space(self) }
@@ -4201,7 +4212,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     if prev_space != snap.active_space_id || prev_eff_space != eff_space_id || prev_profile != snap.active_profile_id {
       zan_space_edit_drop(self, "sidebar")
       folder_rename_close(self, keep=false) |> ignore
-      zan_new_folder_close(self, commit=false) |> ignore
+      zan_new_folder_close(self, commit=false, at_once=true) |> ignore
+      self.new_folder_landing.set(None)
     }
   }
   self.has_applied_snapshot.v = true
@@ -4223,10 +4235,11 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if renaming_fid != "" && !has_str_id(self.folder_ids.untracked(), renaming_fid) {
     folder_rename_close(self, keep=false) |> ignore
   }
+  new_folder_land(self, snap)
   if self.new_folder_open.untracked() {
     let nf_pid = self.new_folder_parent_id.untracked()
     if nf_pid != "" && !has_str_id(self.folder_ids.untracked(), nf_pid) {
-      zan_new_folder_close(self, commit=false) |> ignore
+      zan_new_folder_close(self, commit=false, at_once=true) |> ignore
     }
   }
   // (a Space's editor goes with the Space, with the host's leave to change it: the Profile in use's alone, never in a

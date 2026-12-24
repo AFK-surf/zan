@@ -63,7 +63,7 @@ test "New Folder placeholder inserts at exact final slot (root-end and subfolder
     t.draw()
     t.tap(today_rect.0 + 40.0, today_rect.1 + 16.0)
     t.run_for(120.0)
-    debug_assert(!store.new_folder_open.get() && calls.length() == 0, "outside click on empty placeholder dismisses silently: " + calls.join(","))
+    debug_assert(!store.new_folder_open.get() && !calls.join(",").contains("createFolder"), "outside click on empty placeholder dismisses with no folder asked for: " + calls.join(","))
 
     // 3. New Subfolder under collapsed Alpha: expands Alpha and inserts placeholder below Child and above FolderTab.
     calls.clear()
