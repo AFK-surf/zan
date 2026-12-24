@@ -1214,7 +1214,7 @@ pub fn build_settings_panel(
             let w = dlg_w()
             let h = dlg_h()
             let fd = reveal_shown_on(dlg_box)
-            let a = (fd * 100.0).round().to_int().max(0).min(100)
+            let a = (fd / SK_GLASS_WHOLE_AT * 100.0).round().to_int().max(0).min(100)
             let sc = reveal_scale_on(dlg_box)
             let dy = lift()
             if sc >= 0.9999 && dy.abs() <= 0.01 {

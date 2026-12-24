@@ -17,6 +17,9 @@ import "view"
 ///| Settings opening: opacity over SK_FADE_MS, scale SK_OPEN_SCALE -> 1 and a SK_OPEN_LIFT rise over SK_OPEN_MS.
 pub let SK_OPEN_MS : Double = 200.0
 pub let SK_FADE_MS : Double = 120.0
+///| How far into the fade the system glass under the dialog is whole. Glass still fading lets the sharp page through
+///| it, so it is whole well before what is drawn over it (Windows' acrylic is whole from the first frame).
+pub let SK_GLASS_WHOLE_AT : Double = 0.2
 pub let SK_CLOSE_MS : Double = 120.0
 pub let SK_OPEN_SCALE : Double = 0.97
 pub let SK_OPEN_LIFT : Double = 8.0

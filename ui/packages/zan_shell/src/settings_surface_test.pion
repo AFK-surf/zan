@@ -171,14 +171,14 @@ test "settings surface on macOS: opening animation stays inside card bounds, odd
       let calls : Array[String] = []
       let (store, t) = sgs_open_tester(id, calls, w=1280.0, h=900.0, dark=dark, platform=0)
 
-      // 1. Opening animation frame: glass stays strictly inside visible dialog bounds and has a < 100 (no full-size overflow).
+      // 1. Opening animation frame: glass is already whole (fading glass shows the sharp page through it) and stays strictly inside the still-growing dialog.
       store.apply_snapshot(parse_snapshot_json(sgs_snapshot(dark, true, 1)))
       t.frame(ms=16.0)
       let anim_calls = sgs_glass_calls(calls)
       debug_assert(anim_calls.length() >= 1, "macOS dark=\{dark}: opening animation frame should emit glass region")
       let (aseq, ax, ay, aw, ah, ar, aa) = sgs_parse_region(anim_calls[anim_calls.length() - 1])
       let (dx, dy, dw, dh) = t.get(view::Role::Dialog, label="Settings").rect
-      debug_assert(aseq == 1 && aa > 0 && aa < 100, "macOS dark=\{dark}: mid-open alpha must fade in (got a=\{aa})")
+      debug_assert(aseq == 1 && aa == 100 && aw < 736, "macOS dark=\{dark}: glass whole from the first frame, the dialog still opening (got a=\{aa}, w=\{aw})")
       debug_assert(
         ax.to_double() >= dx - 0.01 && ay.to_double() >= dy - 0.01 && (ax + aw).to_double() <= dx + dw + 0.01 && (ay + ah).to_double() <= dy + dh + 0.01 && ar <= 20,
         "macOS dark=\{dark}: mid-open glass (\{ax},\{ay},\{aw},\{ah},r=\{ar}) must not overflow visible card (\{dx},\{dy},\{dw},\{dh})",
