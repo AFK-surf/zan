@@ -124,10 +124,16 @@ export async function verifyPins(previous, next, read = readPin, probe = probePi
       }
       continue;
     }
-    if (!pin.build?.gnProfile || pin.build.gnProfile !== old.build?.gnProfile) throw new Error("No same-profile host baseline: " + platform);
-    const id = { platform, role: "host", profile: pin.build.gnProfile };
-    const base = await read(previous, id);
-    reports.push(compare(await read(next, id), base));
+    if (!pin.build?.gnProfile) throw new Error("Missing host gnProfile: " + platform);
+    if (!old.build?.gnProfile) throw new Error("Missing baseline host gnProfile: " + platform);
+    const baseId = { platform, role: "host", profile: old.build.gnProfile };
+    const nextId = { platform, role: "host", profile: pin.build.gnProfile };
+    const base = await read(previous, baseId);
+    reports.push(
+      compare(await read(next, nextId), base, {
+        allowProfileChange: old.build.gnProfile !== pin.build.gnProfile,
+      }),
+    );
     for (const delta of pin.deltas ?? []) {
       const nextDeltaUrl = resolvePinUrl(next.r2BaseUrl, delta?.url);
       if (!nextDeltaUrl) throw new Error(`Missing delta URL for ${platform}`);
