@@ -65,7 +65,7 @@ extern "C" fn c_zan_bridge_discard_ime(surface_id : Int) -> Unit = "zan_bridge_d
 extern "C" fn c_zan_bridge_composed(surface_id : Int, composed : Int) -> Unit = "zan_bridge_composed"
 
 pub fn zan_discard_surface_ime(surface_id : Int) -> Unit {
-  c_zan_bridge_discard_ime(surface_id)
+  unsafe { c_zan_bridge_discard_ime(surface_id) }
 }
 
 let embed_started : signals::Ref[Bool] = signals::ref_new(false)
@@ -138,7 +138,7 @@ let surface_closed_tell : signals::Ref[(Int, String, String) -> Unit] = signals:
 ) -> Unit {
   let m_bytes = method.to_bytes()
   let p_bytes = params.to_bytes()
-  c_zan_bridge_surface_closed(wid, bytes_data_ptr(m_bytes), m_bytes.length(), bytes_data_ptr(p_bytes), p_bytes.length())
+  unsafe { c_zan_bridge_surface_closed(wid, bytes_data_ptr(m_bytes), m_bytes.length(), bytes_data_ptr(p_bytes), p_bytes.length()) }
 })
 
 fn route_rail(
@@ -213,14 +213,14 @@ fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit 
   }
   let m_bytes = method.to_bytes()
   let p_bytes = params_json.to_bytes()
-  c_zan_bridge_invoke_json(
+  unsafe { c_zan_bridge_invoke_json(
     surface_id,
     req,
     bytes_data_ptr(m_bytes),
     m_bytes.length(),
     bytes_data_ptr(p_bytes),
     p_bytes.length(),
-  )
+  ) }
 }
 
 pub fn zan_apply_desktop_press_rules() -> Unit {
@@ -370,7 +370,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
         on_drag_rects=Some(fn(rects : Array[(Double, Double, Double, Double)]) -> Unit {
           let r0 = if rects.length() > 0 { rects[0] } else { (0.0, 0.0, 0.0, 0.0) }
           let r1 = if rects.length() > 1 { rects[1] } else { (0.0, 0.0, 0.0, 0.0) }
-          c_zan_bridge_set_drag_rects2(wid, r0.0, r0.1, r0.2, r0.3, r1.0, r1.1, r1.2, r1.3)
+          unsafe { c_zan_bridge_set_drag_rects2(wid, r0.0, r0.1, r0.2, r0.3, r1.0, r1.1, r1.2, r1.3) }
         }),
       )
     }
@@ -438,7 +438,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
           invoke_host(wid, method, params)
         },
         fn(x : Double, y : Double, w : Double, h : Double) -> Unit {
-          c_zan_bridge_set_drag_rect(wid, x, y, w, h)
+          unsafe { c_zan_bridge_set_drag_rect(wid, x, y, w, h) }
         },
       )
       stores_by_wid[wid] = created
@@ -457,7 +457,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       build_ntp_view(root, store, on_drag_around=Some(fn(vw, vh, x, y, w, h, ix, iy, iw, ih) {
-        c_zan_bridge_set_drag_around_rects(wid, vw, vh, x, y, w, h, ix, iy, iw, ih)
+        unsafe { c_zan_bridge_set_drag_around_rects(wid, vw, vh, x, y, w, h, ix, iy, iw, ih) }
       }))
     }
   } else {
@@ -568,7 +568,7 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
         invoke_host(wid, method, params)
       },
       fn(x : Double, y : Double, w : Double, h : Double) -> Unit {
-        c_zan_bridge_set_drag_rect(wid, x, y, w, h)
+        unsafe { c_zan_bridge_set_drag_rect(wid, x, y, w, h) }
       },
     )
   }
@@ -588,7 +588,7 @@ fn watch_composed(wid : Int) -> Unit {
       return
     }
     said.v = now
-    c_zan_bridge_composed(wid, now)
+    unsafe { c_zan_bridge_composed(wid, now) }
     store.composed.set(Some(now == 1))
   })
 }
@@ -597,7 +597,7 @@ fn watch_composed(wid : Int) -> Unit {
 ///| kind).
 pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int, lease : Int) -> Int {
   ensure_embed_started()
-  let kind = cstr_to_str(kind_cstr)
+  let kind = unsafe { cstr_to_str(kind_cstr) }
   let wid = ui::embed_attach(shell_parent(), kind, clear_bg=clear_bg != 0, opaque_fallback=clear_bg == 2)
   if wid <= 0 {
     return -1
@@ -622,7 +622,7 @@ pub extern "C" fn zan_pion_attach_texture(
   clear_bg : Int,
 ) -> Int {
   ensure_embed_started()
-  let kind = cstr_to_str(kind_cstr)
+  let kind = unsafe { cstr_to_str(kind_cstr) }
   if !texture_kind_allowed(kind) {
     return -1
   }
@@ -639,7 +639,7 @@ pub extern "C" fn zan_pion_container(surface_id : Int) -> Ptr {
 }
 
 pub extern "C" fn zan_pion_push_snapshot(surface_id : Int, json_cstr : Ptr) -> Unit {
-  route_snapshot(surface_id, cstr_to_str(json_cstr))
+  route_snapshot(surface_id, unsafe { cstr_to_str(json_cstr) })
 }
 
 fn route_snapshot(surface_id : Int, raw : String) -> Unit {
@@ -797,7 +797,7 @@ pub extern "C" fn zan_pion_invoke_reply(
 ) -> Unit {
   match stores_by_wid.get(surface_id) {
     Some(store) => {
-      let raw = cstr_to_str(json_cstr)
+      let raw = unsafe { cstr_to_str(json_cstr) }
       ui::in_window(surface_id, fn() -> Unit {
         store.handle_invoke_reply(req_id, ok != 0, raw)
       })
@@ -864,9 +864,9 @@ pub extern "C" fn zan_pion_put_site_icon(
   if !embed_started.v {
     return
   }
-  let key = cstr_to_str(key_cstr)
-  let hash = cstr_to_str(hash_cstr)
-  let png = if png_len > 0 { bytes_from_ptr(png_ptr, png_len) } else { "".to_bytes() }
+  let key = unsafe { cstr_to_str(key_cstr) }
+  let hash = unsafe { cstr_to_str(hash_cstr) }
+  let png = if png_len > 0 { unsafe { bytes_from_ptr(png_ptr, png_len) } } else { "".to_bytes() }
   let sep = "\u{1f}"
   let mut sep_idx = -1
   let mut i = 0

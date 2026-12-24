@@ -3,7 +3,10 @@ import "hostapi"
 import "ui"
 import "view"
 
-extern "C" fn shell_parent() -> Ptr = "zan_remote_parent"
+extern "C" fn remote_parent() -> Ptr = "zan_remote_parent"
+
+// The host's own parent view of this process (an `NSView*` / `HWND`, or null), asked on the UI thread that owns it.
+fn shell_parent() -> ui::NativeHandle { unsafe { ui::NativeHandle::from_ptr(remote_parent()) } }
 extern "C" fn shell_platform() -> Int = "zan_remote_platform"
 extern "C" fn report_card(wid : Int, x : Double, y : Double, w : Double, h : Double, alpha : Int, left : Double, top : Double, right : Double, bottom : Double) -> Unit = "zan_remote_card"
 extern "C" fn set_backdrop_rect(wid : Int, x : Double, y : Double, w : Double, h : Double, radius : Double) -> Int = "zan_remote_set_backdrop_rect"
@@ -13,7 +16,7 @@ let card_reports : Map[Int, () -> Unit] = Map::new()
 
 fn watch_overlay_card(wid : Int, root : view::View, store : SidebarStore) -> Unit {
   let report = bind_overlay_card_observer(root, store, fn(x, y, w, h, alpha, left, top, right, bottom) {
-    report_card(wid, x, y, w, h, alpha, left, top, right, bottom)
+    unsafe { report_card(wid, x, y, w, h, alpha, left, top, right, bottom) }
   })
   root.owns(fn() { card_reports.remove(wid) })
   card_reports[wid] = report
@@ -28,16 +31,16 @@ fn install_shell_host() -> Unit {
   host_remote::install()
   let h = hostapi::host()
   // INFRA-WORKAROUND(invar): invar/packages/host_remote/src/remote.pion install() does not set h.platform (defaults to 0/macOS); remove once upstream invar wires h.platform and Zan bumps INVAR_REV
-  h.platform = fn() { shell_platform() }
+  h.platform = fn() { unsafe { shell_platform() } }
   let present = h.present
   h.present = fn(buf, n, r, g, b) {
     if card_reports.get(ui::current_window_id()) is Some(report) { report() }
     present(buf, n, r, g, b)
   }
   h.set_window_backdrop_rect = Some(fn(x, y, w, hh, radius) {
-    set_backdrop_rect(backdrop_surface_id(), x, y, w, hh, radius) != 0
+    unsafe { set_backdrop_rect(backdrop_surface_id(), x, y, w, hh, radius) } != 0
   })
   h.set_window_backdrop_appearance = Some(fn(mode) {
-    set_backdrop_appearance(backdrop_surface_id(), mode) != 0
+    unsafe { set_backdrop_appearance(backdrop_surface_id(), mode) } != 0
   })
 }
