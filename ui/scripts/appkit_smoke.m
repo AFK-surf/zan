@@ -915,10 +915,11 @@ int main(int argc, const char **argv) {
     [libBtnR4 accessibilityPerformPress];
     pump_until(^BOOL {
       (void)[vR4 accessibilityChildren];
-      return ax_find_button(vR4, @"Archived Tabs") == nil;
+      sp1BtnR4 = ax_find_button(vR4, @"Space Work 1");
+      return ax_find_button(vR4, @"Archived Tabs") == nil && sp1BtnR4 != nil;
     }, 5.0);
     g_last_profile_switch[0] = '\0';
-    BOOL sp1Ok = [sp1BtnR4 accessibilityPerformPress];
+    BOOL sp1Ok = sp1BtnR4 != nil && [sp1BtnR4 accessibilityPerformPress];
     pump_until(^BOOL { return g_last_profile_switch[0] != '\0'; }, 5.0);
     if (!sp1Ok || strstr(g_last_profile_switch, "\"spaceId\":\"Work 1\"") == NULL) {
       fprintf(stderr, "FAIL: Gate 13 — 6-Space Space Work 1 AXPress failed (ok=%d switch=%s)\n",

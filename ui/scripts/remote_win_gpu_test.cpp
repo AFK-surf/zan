@@ -60,6 +60,7 @@ static int g_ivo_outside_reset_calls = 0;
 double ivo_test_now_ms() { return g_ivo_now_ms; }
 uint64_t ivo_test_epoch() { return g_ivo_epoch; }
 int ivo_test_surface_state(int wid) { return wid == 1 ? IVO_SURFACE_ACTIVE : IVO_SURFACE_NONE; }
+int ivo_test_next_surface(int after) { return after < 1 ? 1 : 0; }
 void ivo_test_arm_timer(int, double, uint64_t) {}
 void ivo_test_schedule_any(int) {}
 void ivo_test_schedule_surface(int) {}
@@ -73,6 +74,7 @@ extern "C" const ivo_host_fns ivo_host = {
     ivo_test_now_ms,
     ivo_test_epoch,
     ivo_test_surface_state,
+    ivo_test_next_surface,
     ivo_test_arm_timer,
     ivo_test_schedule_any,
     ivo_test_schedule_surface,

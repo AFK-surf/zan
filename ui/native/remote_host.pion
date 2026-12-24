@@ -4,7 +4,6 @@ import "ui"
 import "view"
 
 extern "C" fn shell_parent() -> Ptr = "zan_remote_parent"
-extern "C" fn shell_platform() -> Int = "zan_remote_platform"
 extern "C" fn report_card(wid : Int, x : Double, y : Double, w : Double, h : Double, alpha : Int, left : Double, top : Double, right : Double, bottom : Double) -> Unit = "zan_remote_card"
 extern "C" fn set_backdrop_rect(wid : Int, side : Int, x : Double, y : Double, w : Double, h : Double, radius : Double) -> Int = "zan_remote_set_backdrop_rect"
 extern "C" fn set_backdrop_appearance(wid : Int, mode : Int) -> Int = "zan_remote_set_backdrop_appearance"
@@ -28,8 +27,6 @@ fn backdrop_surface_id() -> Int {
 fn install_shell_host() -> Unit {
   host_remote::install()
   let h = hostapi::host()
-  // INFRA-WORKAROUND(invar): invar/packages/host_remote/src/remote.pion install() does not set h.platform (defaults to 0/macOS); remove once upstream invar wires h.platform and Zan bumps INVAR_REV
-  h.platform = fn() { shell_platform() }
   let present = h.present
   h.present = fn(buf, n, r, g, b) {
     if card_reports.get(ui::current_window_id()) is Some(report) { report() }
