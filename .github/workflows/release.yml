@@ -439,11 +439,11 @@ jobs:
             PROFILE_ARGS=(--provision-profile "${PROFILE_PATH}")
           fi
           unset ZAN_SENTRY_MINIDUMP_URL ZAN_CRASH_ENVIRONMENT
-          if [[ "${ZAN_CRASH_CONFIG_ENABLED:-}" == "1" && -n "${ZAN_SENTRY_MINIDUMP_URL_SECRET:-}" ]]; then
+          if [[ "${ZAN_CRASH_CONFIG_ENABLED:-}" == "1" ]]; then
             export ZAN_SENTRY_MINIDUMP_URL="${ZAN_SENTRY_MINIDUMP_URL_SECRET}"
             export ZAN_CRASH_ENVIRONMENT="release"
           fi
-          # A release candidate must ship the Google API key: package-mac.mjs fails without it
+          # A release candidate must ship the crash upload URL and the Google API key: package-mac.mjs fails without either
           # (ZAN_REQUIRE_RELEASE_CONFIG), before it builds and again on the zan-version.json it wrote.
           unset ZAN_GOOGLE_API_KEY ZAN_REQUIRE_RELEASE_CONFIG
           if [[ "${ZAN_CRASH_CONFIG_ENABLED:-}" == "1" ]]; then
@@ -522,7 +522,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
-          if-no-files-found: ignore
+          if-no-files-found: error
           name: zan-debug-symbols-darwin-arm64-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/zan-dsyms
           retention-days: 14
@@ -714,11 +714,11 @@ jobs:
           $signing = if ($env:WIN_SIGNING -eq "1") { "--require-signing" } else { "--skip-signing" }
           Remove-Item Env:ZAN_SENTRY_MINIDUMP_URL -ErrorAction SilentlyContinue
           Remove-Item Env:ZAN_CRASH_ENVIRONMENT -ErrorAction SilentlyContinue
-          if ($env:ZAN_CRASH_CONFIG_ENABLED -eq "1" -and -not [string]::IsNullOrWhiteSpace($env:ZAN_SENTRY_MINIDUMP_URL_SECRET)) {
+          if ($env:ZAN_CRASH_CONFIG_ENABLED -eq "1") {
             $env:ZAN_SENTRY_MINIDUMP_URL = $env:ZAN_SENTRY_MINIDUMP_URL_SECRET
             $env:ZAN_CRASH_ENVIRONMENT = "release"
           }
-          # A release candidate must ship the Google API key: package-win.mjs fails without it
+          # A release candidate must ship the crash upload URL and the Google API key: package-win.mjs fails without either
           # (ZAN_REQUIRE_RELEASE_CONFIG), before it builds and again on the zan-version.json it wrote.
           Remove-Item Env:ZAN_GOOGLE_API_KEY -ErrorAction SilentlyContinue
           Remove-Item Env:ZAN_REQUIRE_RELEASE_CONFIG -ErrorAction SilentlyContinue
@@ -1125,7 +1125,7 @@ jobs:
           )
 
       # These may be packages an earlier run built (reuse_run_id): what they carry is read from inside them.
-      - name: Verify the packaged Google API key
+      - name: Verify the packaged crash upload URL and Google API key
         env:
           VER: ${{ needs.resolve-version.outputs.version }}
         run: |
@@ -1143,6 +1143,67 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/release/size-gate.mjs --version "${VER}" --assets-dir release-assets --allow "${ALLOW_SIZE_GROWTH}"
+
+      # Before this run writes anything a release consists of (the tag, the GitHub Release, R2): a published version
+      # whose symbols never reached Sentry has crashes nobody can read, and the run's artifacts are the only copy of
+      # them. A failure here leaves nothing behind, so the same run can be dispatched again. (A run started by a
+      # pushed tag has its tag already; that is the pusher's doing, not this step's.)
+      - name: Upload debug symbols to Sentry
+        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ needs.resolve-version.outputs.reuse_run_id || github.run_id }}
+          SOURCE_ATTEMPT: ${{ steps.reuse.outputs.attempt || github.run_attempt }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for name in SENTRY_AUTH_TOKEN SENTRY_ORG SENTRY_PROJECT; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::${name} is not configured: a release's crashes could not be read without its symbols"
+              exit 1
+            fi
+          done
+          SYM_DIR="${RUNNER_TEMP}/zan-sentry-symbols"
+          rm -rf "${SYM_DIR}"
+          mkdir -p "${SYM_DIR}"
+          ARTIFACT_NAMES="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}/artifacts" --jq '.artifacts[] | select(.expired | not) | .name')"
+          for PLAT in darwin-arm64 win32-x64; do
+            ART="zan-debug-symbols-${PLAT}-a${SOURCE_ATTEMPT}"
+            if ! printf '%s\n' "${ARTIFACT_NAMES}" | grep -Fxq "${ART}"; then
+              # The Windows build makes no .pdb for Zan's own binaries yet, so its artifact does not exist.
+              if [[ "${PLAT}" == win32-x64 ]]; then
+                echo "::warning::no symbol artifact ${ART} in run ${SOURCE_RUN}: Zan's own Windows binaries have no symbols"
+                continue
+              fi
+              echo "::error::symbol artifact ${ART} is missing from run ${SOURCE_RUN} (attempt ${SOURCE_ATTEMPT})"
+              exit 1
+            fi
+            mkdir -p "${SYM_DIR}/${PLAT}"
+            gh run download "${SOURCE_RUN}" --name "${ART}" --dir "${SYM_DIR}/${PLAT}"
+          done
+          SENTRY_CLI_VERSION="4.9.0"
+          SENTRY_CLI_BIN=""
+          if command -v sentry-cli >/dev/null 2>&1 && sentry-cli --version 2>/dev/null | grep -Fq "${SENTRY_CLI_VERSION}"; then
+            SENTRY_CLI_BIN="$(command -v sentry-cli)"
+          else
+            SENTRY_CLI_PREFIX="${RUNNER_TEMP}/sentry-cli-${SENTRY_CLI_VERSION}"
+            rm -rf "${SENTRY_CLI_PREFIX}"
+            mkdir -p "${SENTRY_CLI_PREFIX}"
+            npm install --prefix "${SENTRY_CLI_PREFIX}" --no-save "@sentry/cli@${SENTRY_CLI_VERSION}" >/dev/null
+            SENTRY_CLI_BIN="${SENTRY_CLI_PREFIX}/node_modules/.bin/sentry-cli"
+          fi
+          # Each platform's symbols must end up assembled on the server (upload-symbols.mjs), not merely be sent.
+          for PLAT in darwin-arm64 win32-x64; do
+            if [[ -d "${SYM_DIR}/${PLAT}" ]]; then
+              node scripts/release/upload-symbols.mjs --cli "${SENTRY_CLI_BIN}" --platform "${PLAT}" --dir "${SYM_DIR}/${PLAT}"
+            fi
+          done
+          "${SENTRY_CLI_BIN}" releases new "zan@${VER}"
+          "${SENTRY_CLI_BIN}" releases finalize "zan@${VER}"
 
       - name: Ensure Git tag v<version>
         env:
@@ -1290,63 +1351,6 @@ jobs:
             FAILED=1
           fi
           exit "${FAILED}"
-
-      - name: Upload debug symbols to Sentry
-        if: ${{ (inputs.publish_release == true || startsWith(github.ref, 'refs/tags/')) && vars.SENTRY_ORG != '' && vars.SENTRY_PROJECT != '' }}
-        continue-on-error: true
-        timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_RUN: ${{ needs.resolve-version.outputs.reuse_run_id || github.run_id }}
-          SOURCE_ATTEMPT: ${{ steps.reuse.outputs.attempt || github.run_attempt }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
-          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
-          VER: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${SENTRY_AUTH_TOKEN:-}" ]]; then
-            echo "SENTRY_AUTH_TOKEN not configured; skipping Sentry symbol upload."
-            exit 0
-          fi
-          SYM_DIR="${RUNNER_TEMP}/zan-sentry-symbols"
-          rm -rf "${SYM_DIR}"
-          mkdir -p "${SYM_DIR}"
-          if ! ARTIFACT_NAMES="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}/artifacts" --jq '.artifacts[] | select(.expired | not) | .name')"; then
-            echo "::warning::failed to list artifacts for run ${SOURCE_RUN} (attempt ${SOURCE_ATTEMPT}); skipping Sentry symbol upload."
-            exit 0
-          fi
-          for PLAT in darwin-arm64 win32-x64; do
-            ART="zan-debug-symbols-${PLAT}-a${SOURCE_ATTEMPT}"
-            if ! printf '%s\n' "${ARTIFACT_NAMES}" | grep -Fxq "${ART}"; then
-              echo "INFO: optional symbol artifact ${ART} not present in run ${SOURCE_RUN} (attempt ${SOURCE_ATTEMPT}); skipping."
-              continue
-            fi
-            DEST="${SYM_DIR}/${ART}"
-            mkdir -p "${DEST}"
-            if ! gh run download "${SOURCE_RUN}" --name "${ART}" --dir "${DEST}"; then
-              rm -rf "${DEST}"
-              echo "::warning::failed to download symbol artifact ${ART} from run ${SOURCE_RUN} (attempt ${SOURCE_ATTEMPT})"
-            fi
-          done
-          if ! find "${SYM_DIR}" -mindepth 1 -print -quit | grep -q .; then
-            echo "INFO: no debug symbol artifacts downloaded for run ${SOURCE_RUN} (attempt ${SOURCE_ATTEMPT}); skipping Sentry upload."
-            exit 0
-          fi
-          SENTRY_CLI_VERSION="4.9.0"
-          SENTRY_CLI_BIN=""
-          if command -v sentry-cli >/dev/null 2>&1 && sentry-cli --version 2>/dev/null | grep -Fq "${SENTRY_CLI_VERSION}"; then
-            SENTRY_CLI_BIN="$(command -v sentry-cli)"
-          else
-            SENTRY_CLI_PREFIX="${RUNNER_TEMP}/sentry-cli-${SENTRY_CLI_VERSION}"
-            rm -rf "${SENTRY_CLI_PREFIX}"
-            mkdir -p "${SENTRY_CLI_PREFIX}"
-            npm install --prefix "${SENTRY_CLI_PREFIX}" --no-save "@sentry/cli@${SENTRY_CLI_VERSION}" >/dev/null
-            SENTRY_CLI_BIN="${SENTRY_CLI_PREFIX}/node_modules/.bin/sentry-cli"
-          fi
-          "${SENTRY_CLI_BIN}" debug-files upload "${SYM_DIR}"
-          "${SENTRY_CLI_BIN}" releases new "zan@${VER}"
-          "${SENTRY_CLI_BIN}" releases finalize "zan@${VER}"
 
       # The site deploys once the feed names CHANGELOG.md's latest release (pages.yml's gate reads /r/latest.json), so
       # the release's own preparation commit did not deploy it. Not continue-on-error: a deploy that could not be

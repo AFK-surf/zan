@@ -47,6 +47,7 @@ import {
   buildZanVersionMetadata,
   validateCrashUploadUrl,
   validateGoogleApiKey,
+  validateReleaseCrashUploadUrl,
 } from "./version-metadata.mjs";
 import {
   assertDistinctShots,
@@ -2197,7 +2198,7 @@ test("version-metadata.mjs writes optional crashUploadUrl/crashEnvironment only 
   }
 });
 
-test("version-metadata.mjs writes googleApiKey only when configured, never prints it, and a release candidate must carry it", () => {
+test("version-metadata.mjs writes googleApiKey only when configured, never prints it, and a release candidate must carry it and the crash upload URL", () => {
   const base = { version: "0.5.25", engineVersion: "0.5.25-m159.0.8154.113", hostSource: "manifest", platform: "darwin-arm64" };
   const key = `AIza${"x".repeat(35)}`;
   assert.equal("googleApiKey" in buildZanVersionMetadata({ ...base, googleApiKey: "" }), false);
@@ -2209,23 +2210,48 @@ test("version-metadata.mjs writes googleApiKey only when configured, never print
 
   // The check of a written zan-version.json: the key as the engine accepts it, and the very one packaged. No
   // message carries the value or any of the file's text.
-  const text = (googleApiKey) => JSON.stringify({ ...base, googleApiKey });
+  const url = "https://o1.ingest.example.com/api/2/minidump/?sentry_key=0123456789abcdef";
+  const text = (googleApiKey, crashUploadUrl = url) => JSON.stringify({ ...base, crashUploadUrl, googleApiKey });
   const other = `AIza${"y".repeat(35)}`;
-  const line = assertReleaseVersionMetadata(text(key), { googleApiKey: key });
-  assert.equal(line, "zan-version.json carries googleApiKey (39 characters)");
+  const line = assertReleaseVersionMetadata(text(key), { crashUploadUrl: url, googleApiKey: key });
+  assert.equal(line, `zan-version.json carries crashUploadUrl (${url.length} characters) and googleApiKey (39 characters)`);
   assert.equal(assertReleaseVersionMetadata(text(key)), line);
   const refused = (jsonText, expected, reason) => assert.throws(
     () => assertReleaseVersionMetadata(jsonText, expected),
-    (err) => reason.test(err.message) && !err.message.includes(key) && !err.message.includes(key.slice(0, 8)) && !err.message.includes("xxxx"),
+    (err) => reason.test(err.message) && !err.message.includes(key) && !err.message.includes(key.slice(0, 8)) && !err.message.includes("xxxx")
+      && !err.message.includes("example.com") && !err.message.includes("0123456789abcdef"),
     `${reason}`,
   );
-  refused(JSON.stringify(base), { googleApiKey: key }, /lacks googleApiKey \(secret ZAN_GOOGLE_API_KEY\)$/);
+  refused(JSON.stringify({ ...base, crashUploadUrl: url }), { googleApiKey: key }, /lacks googleApiKey \(secret ZAN_GOOGLE_API_KEY\)$/);
+  refused(JSON.stringify({ ...base, googleApiKey: key }), { crashUploadUrl: url }, /lacks crashUploadUrl \(secret ZAN_SENTRY_MINIDUMP_URL\)$/);
+  for (const bad of [` ${url}`, `${url}\n`, [url], 1, null, "", url.replace("https:", "http:"), url.replace("/minidump/", "/store/"), "not a url"]) {
+    refused(text(key, bad), undefined, /has a crashUploadUrl that is not a release's minidump upload URL$/);
+  }
+  refused(text(key, url.replace("o1.", "o2.")), { crashUploadUrl: url }, /has a crashUploadUrl other than the one packaged$/);
+  // What tests point a build at (a collector on this machine) is not what a release may ship, and an address at
+  // Sentry itself needs its project path and key.
+  const sentry = "https://o1.ingest.us.sentry.io/api/2/minidump/?sentry_key=0123456789abcdef";
+  assert.equal(validateReleaseCrashUploadUrl(sentry), sentry);
+  assert.equal(validateReleaseCrashUploadUrl(url), url);
+  assert.equal(validateReleaseCrashUploadUrl(""), "");
+  for (const local of ["http://127.0.0.1:8080/minidump/", "http://localhost/minidump/"]) {
+    assert.equal(validateCrashUploadUrl(local), local, "the local test entry stays");
+  }
+  for (const bad of [
+    "http://127.0.0.1:8080/minidump/", "http://localhost/minidump/", "https://localhost/minidump/", "https://127.0.0.1/minidump/",
+    "https://[::1]/minidump/", "https://app.localhost/minidump/", "https://0.0.0.0/minidump/",
+    sentry.replace("?sentry_key=0123456789abcdef", ""), sentry.replace("0123456789abcdef", ""), sentry.replace("/api/2/", "/"),
+    "https://sentry.io/minidump/?sentry_key=0123456789abcdef",
+  ]) {
+    assert.throws(() => validateReleaseCrashUploadUrl(bad), (err) => /for a release candidate/.test(err.message) && !err.message.includes("0123456789abcdef"), bad);
+    refused(text(key, bad), undefined, /has a crashUploadUrl that is not a release's minidump upload URL$/);
+  }
   for (const bad of [` ${key}`, `${key}\n`, [key], { key }, 39, null, "", notAIza]) {
     refused(text(bad), undefined, /has a googleApiKey the engine would ignore$/);
   }
   refused(text(other), { googleApiKey: key }, /has a googleApiKey other than the one packaged$/);
   for (const broken of [text(key).replace(`"${key}"`, `${key}"`), text(key).slice(0, -1), "", "null"]) {
-    refused(broken, { googleApiKey: key }, /is not valid JSON$|lacks googleApiKey/);
+    refused(broken, { googleApiKey: key }, /is not valid JSON$|lacks crashUploadUrl/);
   }
 
   // The same on built archives, which is what a release that reuses an earlier run's packages has to go by.
@@ -2247,7 +2273,8 @@ test("version-metadata.mjs writes googleApiKey only when configured, never print
       ["Zan-0.5.25-win32-x64.zip", "Zan/zan-version.json"],
     ]) {
       assert.equal(assertReleaseArchive(archive(name, inner, text(key))), line, name);
-      assert.throws(() => assertReleaseArchive(archive(name, inner, JSON.stringify(base))), /lacks googleApiKey/, name);
+      assert.throws(() => assertReleaseArchive(archive(name, inner, JSON.stringify(base))), /lacks crashUploadUrl/, name);
+      assert.throws(() => assertReleaseArchive(archive(name, inner, JSON.stringify({ ...base, crashUploadUrl: url }))), /lacks googleApiKey/, name);
       assert.throws(() => assertReleaseArchive(archive(name, inner, text(notAIza))), /the engine would ignore/, name);
       assert.throws(() => assertReleaseArchive(archive(name, inner, null)), /Could not read zan-version\.json from /, name);
       // The command line the publish job runs: exit 1 and an ::error:: line when any archive fails.
@@ -2257,7 +2284,7 @@ test("version-metadata.mjs writes googleApiKey only when configured, never print
       assert.equal(good.stdout, `${name}: ${line}\n`);
       const bad = cli(JSON.stringify(base));
       assert.equal(bad.status, 1, name);
-      assert.match(bad.stderr, /^::error::.*lacks googleApiKey/, name);
+      assert.match(bad.stderr, /^::error::.*lacks crashUploadUrl/, name);
     }
     assert.throws(() => assertReleaseArchive(path.join(tmp, "Zan-0.5.25-darwin-arm64.dmg")), /Not a Zan tar\.gz or zip/);
   } finally {
@@ -2269,8 +2296,14 @@ test("version-metadata.mjs writes googleApiKey only when configured, never print
   const packagers = process.platform === "darwin" ? ["package-win.mjs", "package-mac.mjs"] : ["package-win.mjs"];
   for (const script of packagers) {
     const run = (env) => spawnSync(process.execPath, [path.join(scriptDir, script), "--skip-build"], {
-      encoding: "utf8", env: { PATH: process.env.PATH, ZAN_REQUIRE_RELEASE_CONFIG: "1", ...env },
+      encoding: "utf8", env: { PATH: process.env.PATH, ZAN_REQUIRE_RELEASE_CONFIG: "1", ZAN_SENTRY_MINIDUMP_URL: url, ...env },
     });
+    const noUrl = run({ ZAN_SENTRY_MINIDUMP_URL: "", ZAN_GOOGLE_API_KEY: key });
+    assert.equal(noUrl.status, 1, script);
+    assert.match(noUrl.stderr, /a release candidate needs the crash upload URL \(secret ZAN_SENTRY_MINIDUMP_URL\)/, script);
+    const localUrl = run({ ZAN_SENTRY_MINIDUMP_URL: "http://127.0.0.1:8080/minidump/", ZAN_GOOGLE_API_KEY: key });
+    assert.equal(localUrl.status, 1, script);
+    assert.match(localUrl.stderr, /Invalid crash upload URL for a release candidate: must be https and not this machine/, script);
     const noKey = run({});
     assert.equal(noKey.status, 1, script);
     assert.match(noKey.stderr, /a release candidate needs the Google API key \(secret ZAN_GOOGLE_API_KEY\)/, script);
@@ -2285,13 +2318,17 @@ test("version-metadata.mjs writes googleApiKey only when configured, never print
     const src = fs.readFileSync(path.join(scriptDir, script), "utf8");
     assert.equal(src.includes('"--google-api-key"'), false, script);
     const written = src.indexOf("fs.writeFileSync(versionMetaPath,");
-    const readBack = src.indexOf('if (requireReleaseConfig) console.log(assertReleaseVersionMetadata(fs.readFileSync(versionMetaPath, "utf8"), { googleApiKey }));');
-    assert.ok(written >= 0 && readBack > written, `${script} must check the zan-version.json it wrote against the key it packaged`);
-    assert.ok(src.includes("delete process.env.ZAN_GOOGLE_API_KEY;"), `${script} must not pass the key on to what it starts`);
+    const readBack = src.indexOf('if (requireReleaseConfig) console.log(assertReleaseVersionMetadata(fs.readFileSync(versionMetaPath, "utf8"), { crashUploadUrl, googleApiKey }));');
+    assert.ok(written >= 0 && readBack > written, `${script} must check the zan-version.json it wrote against what it packaged`);
+    // Neither under its own name nor under the one release.yml hands it over by.
+    for (const name of ["ZAN_GOOGLE_API_KEY", "ZAN_GOOGLE_API_KEY_SECRET", "ZAN_SENTRY_MINIDUMP_URL", "ZAN_SENTRY_MINIDUMP_URL_SECRET"]) {
+      const dropped = src.indexOf(`\ndelete process.env.${name};\n`);
+      assert.ok(dropped >= 0 && dropped < src.indexOf("fs.writeFileSync(versionMetaPath,"), `${script} must not pass ${name} on to what it starts`);
+    }
   }
 });
 
-test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), stages symbol artifacts, uploads only in publish-release, and disables crash upload in smoke/browser tests", () => {
+test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), stages symbol artifacts, uploads in publish-release before the tag, the GitHub Release and R2, and disables crash upload in smoke/browser tests", () => {
   const yml = fs.readFileSync(path.join(rootDir, ".github/workflows/release.yml"), "utf8");
   const browserDesktopsYml = fs.readFileSync(path.join(rootDir, ".github/workflows/browser-desktops.yml"), "utf8");
   const macJob = yml.slice(yml.indexOf("\n  macos-arm64:\n"), yml.indexOf("\n  windows-x64:\n"));
@@ -2330,8 +2367,9 @@ test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), s
     }
   }
   assert.ok(macJob.includes("unset ZAN_SENTRY_MINIDUMP_URL ZAN_CRASH_ENVIRONMENT"));
-  assert.ok(macJob.includes('export ZAN_SENTRY_MINIDUMP_URL="${ZAN_SENTRY_MINIDUMP_URL_SECRET}"'));
-  assert.ok(macJob.includes("name: zan-debug-symbols-darwin-arm64-a${{ github.run_attempt }}"));
+  assert.ok(statements(macJob).includes('export ZAN_SENTRY_MINIDUMP_URL="${ZAN_SENTRY_MINIDUMP_URL_SECRET}"'));
+  assert.equal(/ZAN_CRASH_CONFIG_ENABLED[^\n]*ZAN_SENTRY_MINIDUMP_URL_SECRET/.test(yml), false, "an unset crash upload URL must reach the packager, which fails on it");
+  assert.ok(macJob.includes("          if-no-files-found: error\n          name: zan-debug-symbols-darwin-arm64-a${{ github.run_attempt }}"), "a macOS build without symbols must fail");
   assert.equal(macJob.includes("sentry-cli"), false, "macos-arm64 must not upload symbols to Sentry directly");
 
   assert.ok(winJob.includes(gatedSecretLine), "windows-x64 must gate ZAN_SENTRY_MINIDUMP_URL_SECRET on candidateGate");
@@ -2345,14 +2383,25 @@ test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), s
   assert.ok(start >= 0, "publish-release missing unified Upload debug symbols to Sentry step");
   const next = pubJob.indexOf("\n      - ", start + 1);
   const pubSymStep = pubJob.slice(start, next < 0 ? undefined : next);
-  assert.ok(pubSymStep.includes("inputs.publish_release == true || startsWith(github.ref, 'refs/tags/')"));
-  assert.ok(pubSymStep.includes("continue-on-error: true"));
+  // It runs before this run writes any of a release (the tag, the GitHub Release, R2), always, and fails the job.
+  // What its script does is run for real in the next test; here, where it stands.
+  const at = (name) => {
+    const i = pubJob.indexOf(`      - name: ${name}`);
+    assert.ok(i >= 0, `publish-release has no step ${name}`);
+    return i;
+  };
+  for (const later of ["Ensure Git tag v<version>", "Create or update GitHub Release (opt-in)", "Publish R2 release artifacts"]) {
+    assert.ok(start < at(later), `symbols must reach Sentry before: ${later}`);
+    const laterStep = pubJob.slice(at(later), pubJob.indexOf("\n      - ", at(later) + 1));
+    assert.equal(/always\(\)|failure\(\)|cancelled\(\)|continue-on-error/.test(laterStep), false, `${later} must not run after a failed step`);
+  }
+  assert.ok(pubSymStep.includes("        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}\n"));
+  assert.equal(/continue-on-error|vars\.SENTRY_ORG != ''/.test(pubSymStep), false, "the symbol upload must fail the release, not skip");
   assert.match(pubSymStep, /timeout-minutes: [1-9]\d*\n/);
   assert.ok(pubSymStep.includes("SOURCE_RUN: ${{ needs.resolve-version.outputs.reuse_run_id || github.run_id }}"));
   assert.ok(pubSymStep.includes("SOURCE_ATTEMPT: ${{ steps.reuse.outputs.attempt || github.run_attempt }}"));
   assert.ok(pubSymStep.includes('ART="zan-debug-symbols-${PLAT}-a${SOURCE_ATTEMPT}"'));
   assert.ok(pubSymStep.includes("gh api --paginate"));
-  assert.ok(pubSymStep.includes("::warning::failed to download symbol artifact"));
   assert.ok(pubSymStep.includes('SENTRY_CLI_VERSION="4.9.0"') && pubSymStep.includes('"@sentry/cli@${SENTRY_CLI_VERSION}"'), "must pin exact @sentry/cli version");
   assert.ok(pubSymStep.includes('"${SENTRY_CLI_BIN}" releases new "zan@${VER}"'));
 
@@ -2370,6 +2419,165 @@ test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), s
   const remoteScript = fs.readFileSync(path.join(rootDir, "ui/scripts/build-mac-remote.sh"), "utf8");
   assert.ok(remoteScript.includes('pkg="ui/packages/.remote"'), "build-mac-remote.sh must use deterministic ui/packages/.remote directory");
   assert.equal(remoteScript.includes("PION_NO_PROVENANCE"), false, "build-mac-remote.sh must preserve __PIONPROV provenance");
+});
+
+test("release.yml's symbol step, run for real against stand-ins: only symbols Sentry reports assembled let a release go on, and a failure starts nothing", () => {
+  if (process.platform === "win32") return;
+  const yml = fs.readFileSync(path.join(rootDir, ".github/workflows/release.yml"), "utf8");
+  const stepAt = yml.indexOf("      - name: Upload debug symbols to Sentry\n");
+  const runAt = yml.indexOf("        run: |\n", stepAt) + "        run: |\n".length;
+  const script = yml.slice(runAt, yml.indexOf("\n      - name: ", runAt)).split("\n").map((l) => l.replace(/^ {10}/, "")).join("\n");
+  assert.ok(stepAt >= 0 && script.startsWith("set -euo pipefail\n"));
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-symbol-step-"));
+  try {
+    const bin = path.join(tmp, "bin");
+    fs.mkdirSync(bin);
+    const tool = (name, body) => fs.writeFileSync(path.join(bin, name), body, { mode: 0o755 });
+    // gh: lists the artifact names it is told to, and "downloads" by copying a fixture of that name.
+    tool("gh", `#!/usr/bin/env bash
+echo "gh $*" >> "$STUB_LOG"
+if [[ "$1" == api && "$2" == --paginate ]]; then
+  [[ "$STUB_GH" == list-fails ]] && exit 1
+  printf '%s\\n' $STUB_ARTIFACTS
+  exit 0
+fi
+if [[ "$1 $2" == "run download" ]]; then
+  [[ "$STUB_GH" == download-fails ]] && exit 1
+  cp -R "$STUB_FIXTURES/$5/." "$7/"
+  exit 0
+fi
+exit 1
+`);
+    tool("npm", `#!/usr/bin/env bash\necho "npm $*" >> "$STUB_LOG"\nexit 1\n`);
+    // sentry-cli 4.9.0 as measured: the scan names what it recognises (a dSYM's DWARF file; here its content is
+    // the debug id), the upload reports each file's state on the server, and exits 1 only when one is "error".
+    tool("sentry-cli", `#!/usr/bin/env node
+const fs = require("fs"), path = require("path");
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("sentry-cli 4.9.0"); process.exit(0); }
+fs.appendFileSync(process.env.STUB_LOG, "sentry-cli " + args.join(" ") + "\\n");
+const mode = process.env.STUB_SENTRY || "ok";
+if (args[0] === "releases") process.exit(mode === "release-fails" ? 1 : 0);
+const found = [];
+const walk = (dir) => { for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+  const p = path.join(dir, e.name);
+  if (e.isDirectory()) walk(p);
+  else if (/\\.dSYM\\/Contents\\/Resources\\/DWARF\\/[^/]+$/.test(p) || /\\.pdb$/.test(p)) found.push({ name: e.name, debugId: fs.readFileSync(p, "utf8").trim() });
+} };
+walk(args[args.length - 1]);
+const out = (o, code) => { console.log(JSON.stringify(o)); process.exit(code); };
+if (args.includes("--no-upload")) out({ uploaded: false, files: found, filesUploaded: 0 }, mode === "scan-fails" ? 1 : 0);
+if (mode === "upload-fails") process.exit(1);
+if (mode === "not-sent") out({ uploaded: false, files: found, filesUploaded: 0 }, 0);
+if (mode === "unreported") out({ org: "o", project: "p", uploaded: true, files: found.slice(1).map((f) => ({ ...f, state: "ok", detail: null })), filesUploaded: found.length - 1 }, 0);
+const state = mode === "server-error" || mode === "server-error-exit-0" ? "error" : mode === "pending" ? "created" : "ok";
+out({ org: "o", project: "p", uploaded: mode !== "ok-but-not-sent", files: found.map((f) => ({ ...f, state, detail: null })), filesUploaded: mode === "already-there" || state !== "ok" ? 0 : found.length }, mode === "server-error" || mode === "ok-but-exit-1" ? 1 : 0);
+`);
+    const fixtures = path.join(tmp, "fixtures");
+    const mac = "zan-debug-symbols-darwin-arm64-a2";
+    const win = "zan-debug-symbols-win32-x64-a2";
+    const put = (rel, text) => {
+      fs.mkdirSync(path.dirname(path.join(fixtures, rel)), { recursive: true });
+      fs.writeFileSync(path.join(fixtures, rel), text);
+    };
+    put(`good/${mac}/ZanLauncher.dSYM/Contents/Resources/DWARF/ZanLauncher`, "11111111-1111-3111-8111-111111111111");
+    put(`good/${mac}/ZanLauncher.dSYM/Contents/Info.plist`, "<plist/>");
+    put(`good/${mac}/libzan_invar_gpu.dylib.dSYM/Contents/Resources/DWARF/libzan_invar_gpu.dylib`, "22222222-2222-3222-8222-222222222222");
+    put(`good/${win}/ZanLauncher.pdb`, "33333333-3333-3333-8333-333333333333");
+    put(`plist-only/${mac}/ZanLauncher.dSYM/Contents/Info.plist`, "<plist/>");
+    put(`win-empty/${mac}/ZanLauncher.dSYM/Contents/Resources/DWARF/ZanLauncher`, "11111111-1111-3111-8111-111111111111");
+    put(`win-empty/${win}/readme.txt`, "nothing to symbolicate with");
+
+    let n = 0;
+    const go = ({ artifacts = [mac], fixture = "good", sentry = "ok", gh = "ok", env = {} } = {}) => {
+      const runnerTemp = path.join(tmp, `runner-${++n}`);
+      fs.mkdirSync(runnerTemp);
+      const log = path.join(runnerTemp, "calls.log");
+      fs.writeFileSync(log, "");
+      const stepFile = path.join(runnerTemp, "step.sh");
+      fs.writeFileSync(stepFile, script);
+      const res = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", stepFile], {
+        cwd: rootDir,
+        encoding: "utf8",
+        env: {
+          PATH: `${bin}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}/usr/bin${path.delimiter}/bin`,
+          RUNNER_TEMP: runnerTemp, GITHUB_REPOSITORY: "example/zan", GH_TOKEN: "t", SOURCE_RUN: "77", SOURCE_ATTEMPT: "2", VER: "0.5.25",
+          SENTRY_AUTH_TOKEN: "t", SENTRY_ORG: "o", SENTRY_PROJECT: "p",
+          STUB_LOG: log, STUB_FIXTURES: path.join(fixtures, fixture), STUB_ARTIFACTS: artifacts.join(" "), STUB_SENTRY: sentry, STUB_GH: gh,
+          ...env,
+        },
+      });
+      return { status: res.status, out: `${res.stdout}${res.stderr}`, calls: fs.readFileSync(log, "utf8").split("\n").filter(Boolean), runnerTemp };
+    };
+    const symDir = (r, plat) => path.join(r.runnerTemp, "zan-sentry-symbols", plat);
+    const scanOf = (r, plat, types) => `sentry-cli debug-files upload --no-upload ${types} --json ${symDir(r, plat)}`;
+    const uploadOf = (r, plat, types) => `sentry-cli debug-files upload ${types} --wait --json ${symDir(r, plat)}`;
+    const release = ["sentry-cli releases new zan@0.5.25", "sentry-cli releases finalize zan@0.5.25"];
+    const listing = "gh api --paginate repos/example/zan/actions/runs/77/artifacts --jq .artifacts[] | select(.expired | not) | .name";
+    const download = (r, art, plat) => `gh run download 77 --name ${art} --dir ${symDir(r, plat)}`;
+
+    // Passing: every call, in order. Symbols Sentry already holds pass too (nothing new uploaded).
+    for (const sentry of ["ok", "already-there"]) {
+      const r = go({ sentry });
+      assert.equal(r.status, 0, r.out);
+      assert.deepEqual(r.calls, [
+        listing, download(r, mac, "darwin-arm64"),
+        scanOf(r, "darwin-arm64", "--type dsym"), uploadOf(r, "darwin-arm64", "--type dsym"), ...release,
+      ], sentry);
+      assert.match(r.out, /::warning::no symbol artifact zan-debug-symbols-win32-x64-a2 in run 77/);
+      assert.match(r.out, /darwin-arm64: Sentry holds 2 debug file\(s\): 11111111-1111-3111-8111-111111111111, 22222222-2222-3222-8222-222222222222/);
+    }
+    {
+      const r = go({ artifacts: [mac, win, "zan-debug-symbols-darwin-arm64-a1"] });
+      assert.equal(r.status, 0, r.out);
+      assert.deepEqual(r.calls, [
+        listing, download(r, mac, "darwin-arm64"), download(r, win, "win32-x64"),
+        scanOf(r, "darwin-arm64", "--type dsym"), uploadOf(r, "darwin-arm64", "--type dsym"),
+        scanOf(r, "win32-x64", "--type pdb --type pe"), uploadOf(r, "win32-x64", "--type pdb --type pe"), ...release,
+      ]);
+    }
+    {
+      // A Windows artifact with nothing recognisable in it is the one thing let through, with a warning.
+      const r = go({ artifacts: [mac, win], fixture: "win-empty" });
+      assert.equal(r.status, 0, r.out);
+      assert.match(r.out, /::warning::no win32-x64 debug symbols recognised in /);
+      assert.deepEqual(r.calls.slice(3), [
+        scanOf(r, "darwin-arm64", "--type dsym"), uploadOf(r, "darwin-arm64", "--type dsym"), scanOf(r, "win32-x64", "--type pdb --type pe"), ...release,
+      ]);
+    }
+
+    // Failing: exit 1, the Sentry release is never created, and nothing but the listing and downloads was asked of
+    // GitHub (the steps after this one tag, release and publish; a failed step is where the job ends).
+    const fails = (name, opts, { reason, uploads }) => {
+      const r = go(opts);
+      assert.notEqual(r.status, 0, `${name} must fail the step\n${r.out}`);
+      assert.match(r.out, reason, name);
+      assert.equal(r.calls.some((c) => c.startsWith("sentry-cli releases")), false, `${name}: no Sentry release`);
+      assert.equal(r.calls.some((c) => c.startsWith("gh ") && c !== listing && !c.startsWith("gh run download 77 ")), false, `${name}: nothing else on GitHub`);
+      assert.equal(r.calls.some((c) => c.startsWith("npm ")), false, name);
+      assert.equal(r.calls.filter((c) => c.includes(" --wait ")).length, uploads, `${name}: uploads attempted`);
+    };
+    for (const missing of ["SENTRY_AUTH_TOKEN", "SENTRY_ORG", "SENTRY_PROJECT"]) {
+      fails(`no ${missing}`, { env: { [missing]: "" } }, { reason: new RegExp(`::error::${missing} is not configured`), uploads: 0 });
+    }
+    fails("artifact listing fails", { gh: "list-fails" }, { reason: /[^]*/, uploads: 0 });
+    fails("no macOS artifact", { artifacts: [win] }, { reason: /::error::symbol artifact zan-debug-symbols-darwin-arm64-a2 is missing from run 77 \(attempt 2\)/, uploads: 0 });
+    fails("another attempt's macOS artifact", { artifacts: ["zan-debug-symbols-darwin-arm64-a1"] }, { reason: /is missing from run 77/, uploads: 0 });
+    fails("download fails", { gh: "download-fails" }, { reason: /[^]*/, uploads: 0 });
+    fails("macOS artifact holds only an Info.plist", { fixture: "plist-only" }, { reason: /::error::No darwin-arm64 debug symbols recognised in /, uploads: 0 });
+    fails("scan fails", { sentry: "scan-fails" }, { reason: /::error::Could not scan darwin-arm64 symbols/, uploads: 0 });
+    fails("upload exits 1", { sentry: "upload-fails" }, { reason: /::error::Sentry did not take the darwin-arm64 debug symbols \(exit 1; 11111111-[^)]*not reported/, uploads: 1 });
+    fails("server rejects a file", { sentry: "server-error" }, { reason: /::error::Sentry did not take the darwin-arm64 debug symbols \(exit 1; 11111111-1111-3111-8111-111111111111: error, 22222222/, uploads: 1 });
+    fails("server rejects a file and the CLI exits 0", { sentry: "server-error-exit-0" }, { reason: /Sentry did not take the darwin-arm64 debug symbols \(exit 0; 11111111-1111-3111-8111-111111111111: error/, uploads: 1 });
+    fails("server has not finished a file", { sentry: "pending" }, { reason: /11111111-1111-3111-8111-111111111111: created/, uploads: 1 });
+    fails("a scanned file is not in the result", { sentry: "unreported" }, { reason: /\(exit 0; 11111111-1111-3111-8111-111111111111: not reported\)/, uploads: 1 });
+    fails("nothing was sent", { sentry: "not-sent" }, { reason: /Sentry did not take the darwin-arm64 debug symbols/, uploads: 1 });
+    fails("all reported ok but the CLI exits 1", { sentry: "ok-but-exit-1" }, { reason: /Sentry did not take the darwin-arm64 debug symbols \(exit 1\)/, uploads: 1 });
+    fails("all reported ok in a run that sent nothing", { sentry: "ok-but-not-sent" }, { reason: /Sentry did not take the darwin-arm64 debug symbols \(exit 0\)/, uploads: 1 });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("macOS two-step compile produces matching-UUID non-empty DWARF line-table dSYMs with zero stray .dSYM next to binaries", () => {
