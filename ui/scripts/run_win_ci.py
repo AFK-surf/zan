@@ -88,7 +88,7 @@ document.getElementById('i').focus();
 </script>"""
 
 
-_DRM_CAPS_SHOW_ONLY_RUNS = 0
+_DRM_CAPS_SHOW_ONLY_RUNS = 3
 
 
 def _drm_caps_round(smoke_exec: str, dll_rel: str, env: Mapping[str, str], cwd: str | None,
