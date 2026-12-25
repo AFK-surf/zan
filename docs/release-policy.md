@@ -5,12 +5,12 @@ Repository-level release policy for `AFK-surf/zan`, enforced by `scripts/release
 ## 1. Decoupled Parallel Release Model
 
 - **UI-only**: Both `darwin-arm64` and `win32-x64` have `0` `ENGINE_INPUTS` drift relative to `engine-manifest.json`. Skip `cut-hosts`. Prepare the version and changelogs, then follow the same signed dry-run and publish gates.
-- **Full-Host**: At least one platform has `ENGINE_INPUTS` drift. Cut hosts via `release-cut.mjs cut-hosts`, then prepare the release PR via `release-cut.mjs prepare --update-manifest`.
+- **Full-Host**: At least one platform has `ENGINE_INPUTS` drift. Cut hosts via `release-cut.mjs cut-hosts`, then prepare the release PR via `release-cut.mjs prepare --update-manifest`. After the cut hosts are uploaded to R2 and before merging the release-prep PR, manually trigger full `ci.yml` (`browser-mac` + `browser-win`) and require `0` failures and `0` crashes on both platforms.
 - **Blocked**: Invalid or unrecorded build provenance in `engine-manifest.json` blocks both channels until fixed.
 
 ## 2. `ZAN_ENGINE_FREEZE` & Open PR Triage
 
-- Set `ZAN_ENGINE_FREEZE="Cutting Zan <ver> hosts"` during host cuts. `ui/scripts/check-pr-budget.sh` blocks non-`push` PRs touching `ENGINE_INPUTS` while allowing UI, docs, and release-prep PRs to flow in parallel.
+- Set `ZAN_ENGINE_FREEZE="Cutting Zan <ver> hosts"` during host cuts. `ui/scripts/check-pr-budget.sh` blocks non-`push` PRs touching `ENGINE_INPUTS` while allowing UI, docs, and release-prep PRs to flow in parallel. To allow specific emergency or cut-window `ENGINE_INPUTS` PRs without lifting the repo-wide freeze, append `; allow=<PR>` (comma-separated for multiple PRs, e.g., `Cutting Zan 0.5.30 hosts; allow=1406` or `Cutting Zan 0.5.30 hosts; allow=1406,1407`); both `cut-hosts` resume and `prepare --dispatch-dry-run` recognize the version-scoped freeze with its `; allow=...` suffix.
 - In-flight `cut-hosts` and `prepare --dispatch-dry-run` serialize via an independent atomic repo variable `ZAN_RELEASE_CUT_LOCK` (create-if-absent `POST`, 409 fail-closed, deleted on exit), keeping `ZAN_ENGINE_FREEZE` persistent across retries without concurrent overlap.
 - `release-cut.mjs plan` paginates all open PRs (fail-closed on truncation) into `blocks_freeze`, `release_critical`, and `parallel_safe`.
 - `prepare --dispatch-dry-run` verifies remote `main`'s `engine-manifest.json` matches `--version` and that no `release.yml` run is active before clearing the matching `Cutting Zan <ver> hosts` freeze. A different freeze is preserved. Once cleared, it automatically reruns failed `PR Red-Line & Patch Budget Gate` workflow runs on open PRs' latest head commits (skip with `--no-rerun-blocked`, preview with `--dry-run`).

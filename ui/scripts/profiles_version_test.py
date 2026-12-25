@@ -4,7 +4,7 @@ import sys
 import types
 import unittest
 
-_REAL_BROWSER_DIR = str(Path(__file__).resolve().parent)
+_REAL_BROWSER_DIR = str(Path(__file__).resolve().parent / "real_browser")
 if _REAL_BROWSER_DIR not in sys.path:
     sys.path.insert(0, _REAL_BROWSER_DIR)
 
