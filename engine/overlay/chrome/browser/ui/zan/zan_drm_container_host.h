@@ -162,7 +162,10 @@ inline constexpr int kDrmCookieReportMinIntervalSec = 10;
 //   - `Reload(true)` not bypassing the cache: a hard reload is a plain one.
 //   - `OnDrmCookiesChanged` never called: what the user signs in to inside
 //     the container stays in the container; Chromium's page for that site
-//     is not signed in by it.
+//     is not signed in by it. Lesser service only for a host that is given
+//     no `initial_cookies`: one that is has the Profile's copy written over
+//     that sign-in at every start, and holds the switch (see "Turning the
+//     switch on" in zan_drm_tab_controller.h).
 //
 // Not decided, and in neither list until it is: a page's request for
 // fullscreen; a page opening a new window (a link meant for a new tab);

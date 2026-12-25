@@ -228,6 +228,10 @@ class FakeHost final : public DrmContainerHost {
     if (delegate_) delegate_->OnDrmCookiesChanged("https://x/", {});
     survived = detach_calls >= 0;
   }
+  void FireCookies(DrmCookieList cookies) {
+    if (delegate_) delegate_->OnDrmCookiesChanged("", std::move(cookies));
+    survived = detach_calls >= 0;
+  }
   void FireShortcut(DrmHostShortcut shortcut) {
     if (delegate_) delegate_->OnDrmHostShortcut(shortcut);
     survived = detach_calls >= 0;
@@ -349,6 +353,36 @@ class FakeClient final : public DrmTabControllerClient {
     container_focused = focused;
     Out("OnDrmContainerFocusChanged");
   }
+  void ReadProfileCookies(const DrmUrl& url,
+                          std::function<void(DrmCookieList)> cb) override {
+    ++calls;
+    cookie_reads.push_back(url);
+    cookie_callbacks.push_back(std::move(cb));
+    if (answer_at_once) {
+      // Inside the call, and twice.
+      DeliverCookies(cookie_callbacks.size() - 1, profile_cookies);
+      DeliverCookies(cookie_callbacks.size() - 1, {});
+    }
+    Out("ReadProfileCookies");
+  }
+  void WriteProfileCookies(const DrmUrl& url,
+                           const DrmCookieList& cookies) override {
+    ++calls;
+    written_for = url;
+    written.push_back(cookies);
+    Out("WriteProfileCookies");
+    check(written.back() == cookies,
+          "What a call was given is still what it was given when it returns");
+  }
+  int64_t NowUnixSec() override {
+    ++calls;
+    return 1000;
+  }
+  void DeliverCookies(size_t index, DrmCookieList cookies) {
+    // A copy: the answer may start another read.
+    const auto callback = cookie_callbacks.at(index);
+    callback(std::move(cookies));
+  }
   void PersistDrmAutoSwitchOnEme() override {
     ++calls;
     ++saved_auto;
@@ -454,6 +488,14 @@ class FakeClient final : public DrmTabControllerClient {
   double tab_zoom = 1.0;
   bool container_focused = false;
   int saved_auto = 0;
+  // The Profile answers a cookie read inside the call; a test that wants to
+  // answer later, or not at all, turns this off and calls `DeliverCookies`.
+  bool answer_at_once = true;
+  DrmCookieList profile_cookies;
+  DrmUrl written_for;
+  std::vector<DrmUrl> cookie_reads;
+  std::vector<std::function<void(DrmCookieList)>> cookie_callbacks;
+  std::vector<DrmCookieList> written;
   std::vector<std::string> saved_domains;
   std::vector<DrmHostShortcut> shortcuts;
   DrmUrl tab_at;
@@ -483,6 +525,17 @@ class FakeClient final : public DrmTabControllerClient {
  private:
   int parent_token_ = 0;
 };
+
+DrmCookieRecord Cookie(std::string_view name, std::string_view domain,
+                       int64_t expires = 0) {
+  DrmCookieRecord c;
+  c.name = std::string(name);
+  c.value = "v";
+  c.domain = std::string(domain);
+  c.secure = true;
+  c.expires_unix_sec = expires;
+  return c;
+}
 
 std::unique_ptr<DrmTabController> Tab(FakeClient& client,
                                       bool is_otr = false,
@@ -597,8 +650,8 @@ void TestActivation() {
   tab->OnTabShownChanged(true);
   check(client.calls == calls && client.bounds_reads == 1 &&
             host->sets == 0 && host->survived,
-        "Cookies a container reports go nowhere yet, and where the page "
-        "area is is not asked until the browser says it changed");
+        "A container that reports no cookie writes none, and where the "
+        "page area is is not asked until the browser says it changed");
 }
 
 // A tab that is created in the background says so when it is created.
@@ -2045,6 +2098,168 @@ void TestTheKeyboard() {
   }
 }
 
+// The Profile's cookies for the site go into the container before its first
+// request; what the container reports for the site goes back.
+void TestProfileCookies() {
+  FakeClient client;
+  client.answer_at_once = false;
+  auto tab = Tab(client);
+  Go(*tab, kNetflix);
+  FakeHost* host = client.host();
+  check(client.cookie_reads == std::vector<DrmUrl>{kNetflix} &&
+            host->attach_calls == 0 && client.parked &&
+            tab->display_state().activating &&
+            client.timeout_generation != 0,
+        "The site's cookies are read before the container is attached, "
+        "with the activation's deadline already running");
+  client.DeliverCookies(0, {Cookie("id", "netflix.com"),
+                            Cookie("id", "netflix.com"),
+                            Cookie("other", "example.com"),
+                            Cookie("old", "netflix.com", 999)});
+  check(host->attach_calls == 1 &&
+            host->params.initial_cookies ==
+                DrmCookieList{Cookie("id", "netflix.com")},
+        "The container starts with only the site's live cookies, each once");
+  client.DeliverCookies(0, {Cookie("late", "netflix.com")});
+  check(host->attach_calls == 1,
+        "A second answer to the same read attaches nothing");
+
+  host->FireCookies({Cookie("id", "netflix.com")});
+  check(client.written.empty(),
+        "Nothing is written back before the container has its page");
+  host->FireActivated();
+  const DrmCookieRecord a = Cookie("a", "netflix.com", 5000);
+  const DrmCookieRecord b = Cookie("b", "netflix.com", 5000);
+  host->FireCookies({a, b, Cookie("ad", "tracker.example")});
+  check(client.written.size() == 1 && client.written_for == kNetflix &&
+            client.written[0] == (DrmCookieList{a, b}),
+        "Only the site's cookies go back to the Profile");
+  host->FireCookies({b, a});
+  host->FireCookies({b, a, b});
+  check(client.written.size() == 1,
+        "The same cookies in another order, or listed twice, are not "
+        "written again");
+  host->FireCookies({a});
+  check(client.written.size() == 2, "A different set is written");
+  host->FireCookies({Cookie("ad", "tracker.example")});
+  check(client.written.size() == 2, "Nothing of another site is written");
+
+  // Reported from inside a call the controller made, and the tab leaves
+  // the container in the same breath.
+  client.hook_on = "OnDrmDisplayStateChanged";
+  client.hook = [&] {
+    host->FireCookies({b});
+    check(client.written.size() == 2,
+          "Cookies are not written from inside another call to the browser");
+    tab->OnUserSwitchToChromium();
+  };
+  host->FireNavigated(kNetflix, "Home");
+  check(client.written.size() == 3 && client.written[2] == DrmCookieList{b} &&
+            !host->attached(),
+        "...and what the container had reported is still written when the "
+        "tab left it meanwhile");
+
+  for (const bool destroyed : {false, true}) {
+    // Reported, and the tab closed or its controller destroyed, in the same
+    // breath.
+    FakeClient last;
+    auto leaving = InContainer(last);
+    FakeHost* reporting = last.host();
+    last.hook_on = "OnDrmDisplayStateChanged";
+    last.hook = [&] {
+      reporting->FireCookies({a});
+      if (destroyed) {
+        leaving.reset();
+      } else {
+        last.tab_closed = true;
+        leaving->OnTabClosed();
+      }
+    };
+    reporting->FireNavigated(kNetflix, "Home");
+    check(last.written == std::vector<DrmCookieList>{{a}} &&
+              last.hosts_left() == 0,
+          "What a container reported just before its tab closed or its "
+          "controller was destroyed is written, once");
+  }
+
+  // Another site: its own read, and the first one's answer is not its.
+  Go(*tab, kDisney);
+  FakeHost* disney = client.host();
+  check(client.cookie_reads.size() == 2 && client.cookie_reads[1] == kDisney &&
+            disney->attach_calls == 0,
+        "Another site's container reads that site's cookies");
+  client.DeliverCookies(0, {Cookie("id", "netflix.com")});
+  check(disney->attach_calls == 0,
+        "An answer to an older read attaches nothing");
+  client.DeliverCookies(1, {Cookie("d", "disneyplus.com"),
+                            Cookie("id", "netflix.com")});
+  check(disney->attach_calls == 1 &&
+            disney->params.initial_cookies ==
+                DrmCookieList{Cookie("d", "disneyplus.com")},
+        "...and starts with none of the first site's");
+  disney->FireActivated();
+  disney->FireCookies({a});
+  check(client.written.size() == 3,
+        "...nor writes the first site's back under the second");
+
+  // Out of the container and back in: what was written before the tab left
+  // is written again, since the Profile may have changed meanwhile.
+  FakeClient back;
+  auto returning = InContainer(back);
+  back.host()->FireCookies({a});
+  returning->OnUserSwitchToChromium();
+  returning->OnUserRequestContainer();
+  back.host()->FireActivated();
+  back.host()->FireCookies({a});
+  check(back.written.size() == 2,
+        "A new container writes the site's cookies even if the last one "
+        "wrote the same");
+
+  // The Profile never answers.
+  FakeClient silent;
+  silent.answer_at_once = false;
+  auto waiting = Tab(silent);
+  Go(*waiting, kNetflix);
+  waiting->OnDrmActivationTimeout(silent.timeout_generation);
+  check(waiting->state() == DrmTabState::kChromium && silent.attaches() == 0 &&
+            silent.hosts_left() == 0 && !silent.parked,
+        "Cookies that never come are an activation that never happened");
+  silent.DeliverCookies(0, {Cookie("id", "netflix.com")});
+  check(silent.attaches() == 0 && silent.hosts.size() == 1,
+        "...and coming after all, they start nothing");
+
+  FakeClient left;
+  left.answer_at_once = false;
+  auto leaver = Tab(left);
+  Go(*leaver, kNetflix);
+  leaver->OnUserSwitchToChromium();
+  const int calls_before = left.calls;
+  left.DeliverCookies(0, {Cookie("id", "netflix.com")});
+  check(left.calls == calls_before && left.hosts_left() == 0,
+        "An answer for a container the tab no longer has is dropped: not "
+        "even the time is asked");
+
+  FakeClient gone;
+  gone.answer_at_once = false;
+  auto closing = Tab(gone);
+  Go(*closing, kNetflix);
+  closing.reset();
+  gone.DeliverCookies(0, {Cookie("id", "netflix.com")});
+  check(gone.attaches() == 0 && gone.hosts_left() == 0,
+        "Cookies that arrive after the tab is gone touch nothing");
+
+  FakeClient otr;
+  auto incognito = Tab(otr, /*is_otr=*/true);
+  Go(*incognito, kNetflix);
+  otr.host()->FireActivated();
+  const int asked = otr.calls;
+  otr.host()->FireCookies({Cookie("id", "netflix.com")});
+  check(otr.cookie_reads.empty() && otr.written.empty() &&
+            otr.calls == asked &&
+            otr.host()->params.initial_cookies.empty(),
+        "Incognito reads nothing from a Profile and writes nothing to one");
+}
+
 // The browser changes the tab's mute, page area and zoom, one after the
 // other. Any of the three calls may end with the tab destroyed.
 void ChangeTheTab(FakeClient& client, std::unique_ptr<DrmTabController>& tab) {
@@ -2178,6 +2393,8 @@ void CheckSettled(FakeClient& client, DrmTabController& tab, bool closed) {
             client.hosts_left() == (held && !closed ? 1 : 0),
         "The tab has a container exactly while it is switching to one or in "
         "one, and none once it is closed");
+  check(client.cookie_reads.size() <= client.logs.size(),
+        "The Profile's cookies are read at most once per container");
   for (const auto& log : client.logs) {
     check(log->attach_calls <= 1, "No host is attached twice");
   }
@@ -2445,6 +2662,11 @@ void Life(FakeClient& client, std::unique_ptr<DrmTabController>& tab) {
       },
       activated,
       [&] { if (FakeHost* h = live()) h->FireTheRest(); },
+      [&] {
+        if (FakeHost* h = live()) {
+          h->FireCookies({Cookie("s", "youtube.com", 5000)});
+        }
+      },
       [&] { if (FakeHost* h = live()) h->FireFocus(true); },
       [&] {
         if (FakeHost* h = live()) h->FireShortcut(DrmHostShortcut::kReload);
@@ -2533,6 +2755,12 @@ void Life(FakeClient& client, std::unique_ptr<DrmTabController>& tab) {
       return;
     }
     step();
+    // The Profile answers every read so far, late ones and repeats included.
+    for (int twice = 0; twice < 2; ++twice) {
+      for (size_t i = 0; tab && i < client.cookie_callbacks.size(); ++i) {
+        client.DeliverCookies(i, {Cookie("id", "youtube.com", 5000)});
+      }
+    }
     if (tab) {
       CheckSettled(client, *tab, client.tab_closed);
     }
@@ -2542,8 +2770,12 @@ void Life(FakeClient& client, std::unique_ptr<DrmTabController>& tab) {
 // Whatever came back into the controller from a call it made, and whenever,
 // the tab settles: see `CheckSettled`.
 void TestEveryCallOutMayComeBack() {
-  for (const bool is_otr : {false, true}) {
+  // A Profile that answers a cookie read at once, one that answers later,
+  // and incognito, which is not asked.
+  for (const int mode : {0, 1, 2}) {
+    const bool is_otr = mode == 2;
     FakeClient dry;
+    dry.answer_at_once = mode == 0;
     auto untouched = Tab(dry, is_otr);
     dry.read_display = [&] { return untouched->display_state(); };
     Life(dry, untouched);
@@ -2552,13 +2784,15 @@ void TestEveryCallOutMayComeBack() {
         "CreateDrmContainerHost", "DeleteDrmContainerHostSoon",
         "HideDrmPrompt", "LoadUrlInChromium", "OnDrmContainerFocusChanged",
         "OnDrmDisplayStateChanged", "PersistDrmAutoSwitchOnEme",
-        "PersistDrmDenylistDomain", "RunDrmHostShortcut",
+        "PersistDrmDenylistDomain", "ReadProfileCookies", "RunDrmHostShortcut",
         "ScheduleDrmActivationTimeout", "SetChromiumPageParked",
-        "ShowDrmPrompt", "host.Attach", "host.Command",
+        "ShowDrmPrompt", "WriteProfileCookies", "host.Attach", "host.Command",
         "host.DetachAndDestroy", "host.Focus", "host.Set", "host.SetVisible"};
-    if (is_otr) {  // Its choices are not saved.
+    if (is_otr) {  // Its choices are not saved, and no cookie crosses.
       expected.erase("PersistDrmAutoSwitchOnEme");
       expected.erase("PersistDrmDenylistDomain");
+      expected.erase("ReadProfileCookies");
+      expected.erase("WriteProfileCookies");
     }
     check(dry.out_names == expected,
           "setup: the life goes through every call the controller makes");
@@ -2572,6 +2806,7 @@ void TestEveryCallOutMayComeBack() {
           Reenter::kUserNavigates, Reenter::kTabChanges}) {
       for (int at = 0; at < total; ++at) {
         FakeClient client;
+        client.answer_at_once = dry.answer_at_once;
         auto tab = Tab(client, is_otr);
         client.read_display = [&] {
           return tab ? tab->display_state() : DrmTabDisplayState{};
@@ -2693,10 +2928,11 @@ int main() {
   TestTheKeyboard();
   TestWhereTheTabWasHeading();
   TestMuteBoundsAndZoom();
+  TestASignInRoundTripWithNoEnd();
+  TestProfileCookies();
   TestLeavingLoadsTheAddress();
   TestTheUsersNavigationWins();
   TestThePageTheTabLeftDoesNotSpeakForIt();
-  TestASignInRoundTripWithNoEnd();
   TestTheUserOvertakesTheTabsLoad();
   TestALoadThatNeverCommittedIsStillOwed();
   TestSwitchingMark();
