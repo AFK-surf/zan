@@ -419,6 +419,11 @@ bool ZanInvarLoader::EnsureLoaded() {
                         &request_presented_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_cancel_presented",
                         &cancel_presented_);
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_set_prepared_callback",
+                        &set_prepared_callback_);
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_prepare_show", &prepare_show_);
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_cancel_prepare",
+                        &cancel_prepare_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_put_site_icon",
                         &put_site_icon_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_pointer",

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "chrome/browser/ui/zan/zan_drm_container_host_invar.h"
+#include "chrome/browser/ui/zan/zan_drm_invar_surface_policy.h"
 
 namespace zan {
 
@@ -80,6 +81,14 @@ class ZanDrmInvarSurface final : public DrmInvarSurface {
                      uint32_t method_len,
                      const char* params_json,
                      uint32_t params_len);
+  static void OnInvarPrepared(int32_t surface_id,
+                              uint64_t ticket,
+                              int32_t how);
+  void OnPrepared(uint64_t ticket, int32_t how);
+  void OnPrepareFailOpenTimeout(uint64_t ticket);
+  void ApplyPrepareAction(const DrmPrepareShowAction& act);
+  void RegisterPreparedReceiver();
+  void UnregisterPreparedReceiver();
 
   // Non-owning handles cleared on Destroy(); header stays offline-compilable.
   ZAN_DRM_RAW_PTR_EXCLUSION DrmInvarContainerHost* host_ = nullptr;
@@ -89,6 +98,15 @@ class ZanDrmInvarSurface final : public DrmInvarSurface {
   int32_t surface_id_ = 0;
   bool attached_ = false;
   bool destroying_ = false;
+  struct PrepareTimerLink {
+    ZAN_DRM_RAW_PTR_EXCLUSION ZanDrmInvarSurface* surface = nullptr;
+  };
+  void FlushPendingFocus();
+
+  DrmPrepareShowMachine prepare_show_;
+  std::shared_ptr<PrepareTimerLink> prepare_link_;
+  bool prepared_registered_ = false;
+  uint64_t pending_focus_generation_ = 0;
 };
 
 // Creates a `DrmInvarContainerHost` bound to a live `ZanDrmInvarSurface`.

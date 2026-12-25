@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_drm_invar_surface.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -12,6 +13,7 @@
 #include "base/location.h"
 #include "base/logging.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/time/time.h"
 #include "chrome/browser/ui/zan/zan_drm_invar_surface_policy.h"
 #include "chrome/browser/ui/zan/zan_drm_invar_wire.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
@@ -20,6 +22,11 @@
 
 namespace zan {
 namespace {
+
+std::vector<ZanDrmInvarSurface*>& LivePreparedSurfaces() {
+  static auto* surfaces = new std::vector<ZanDrmInvarSurface*>();
+  return *surfaces;
+}
 
 const DrmInvarWireOptions& ProductionWireOptions() {
   static const DrmInvarWireOptions* const kOptions = [] {
@@ -42,7 +49,7 @@ ZanInvarLoader* ResolveDrmLoader() {
 }
 
 // Defensive guard against Invar surface-ID recycling if the surface closed
-// itself before `Destroy()` / `PushJson()` ran.
+// itself before `Destroy()` / `PushJson()` / `prepare_show()` ran.
 bool SurfaceStillOwned(ZanInvarLoader* loader, int32_t id, void* view) {
   return loader && id > 0 && view &&
          (!loader->native_view() || loader->native_view()(id) == view);
@@ -109,6 +116,10 @@ bool ZanDrmInvarSurface::Create(void* native_parent_view) {
   surface_id_ = id;
   attached_ = true;
   destroying_ = false;
+  prepare_link_ = std::make_shared<PrepareTimerLink>();
+  prepare_link_->surface = this;
+  pending_focus_generation_ = 0;
+  RegisterPreparedReceiver();
   return true;
 }
 
@@ -118,6 +129,13 @@ void ZanDrmInvarSurface::Destroy() {
   if (!attached_) {
     return;
   }
+  const DrmPrepareShowAction detach_act = prepare_show_.OnDetach();
+  pending_focus_generation_ = 0;
+  if (prepare_link_) {
+    prepare_link_->surface = nullptr;
+    prepare_link_.reset();
+  }
+  UnregisterPreparedReceiver();
   attached_ = false;
   ZanInvarLoader* loader = loader_;
   void* parent = native_parent_view_;
@@ -127,9 +145,16 @@ void ZanDrmInvarSurface::Destroy() {
   native_parent_view_ = nullptr;
   native_view_ = nullptr;
   surface_id_ = 0;
-  DetachDrmInvarViewPlatform(parent, view);
-  if (loader && loader->detach() && SurfaceStillOwned(loader, id, view)) {
-    loader->detach()(id);
+  const bool owned = SurfaceStillOwned(loader, id, view);
+  if (owned && detach_act.cancel_old_ticket && detach_act.old_ticket != 0 &&
+      loader && loader->cancel_prepare()) {
+    loader->cancel_prepare()(id, detach_act.old_ticket);
+  }
+  if (owned) {
+    DetachDrmInvarViewPlatform(parent, view);
+    if (loader && loader->detach()) {
+      loader->detach()(id);
+    }
   }
 }
 
@@ -137,14 +162,134 @@ void ZanDrmInvarSurface::DropPartition(std::string_view partition) {
   PushJson(SerializeDrmInvarDropPartition(partition));
 }
 
+void ZanDrmInvarSurface::RegisterPreparedReceiver() {
+  if (prepared_registered_ || !loader_ || !loader_->HasPrepareShowSupport()) {
+    return;
+  }
+  loader_->set_prepared_callback()(&ZanDrmInvarSurface::OnInvarPrepared);
+  LivePreparedSurfaces().push_back(this);
+  prepared_registered_ = true;
+}
+
+void ZanDrmInvarSurface::UnregisterPreparedReceiver() {
+  if (!prepared_registered_) {
+    return;
+  }
+  auto& live = LivePreparedSurfaces();
+  live.erase(std::remove(live.begin(), live.end(), this), live.end());
+  prepared_registered_ = false;
+}
+
+// static
+void ZanDrmInvarSurface::OnInvarPrepared(int32_t surface_id,
+                                         uint64_t ticket,
+                                         int32_t how) {
+  auto& live = LivePreparedSurfaces();
+  for (ZanDrmInvarSurface* surface : live) {
+    if (surface && surface->attached_ && surface->surface_id_ == surface_id) {
+      surface->OnPrepared(ticket, how);
+      return;
+    }
+  }
+}
+
+void ZanDrmInvarSurface::OnPrepared(uint64_t ticket, int32_t how) {
+  if (!attached_ || destroying_) {
+    return;
+  }
+  ApplyPrepareAction(prepare_show_.OnPrepared(ticket, how));
+}
+
+void ZanDrmInvarSurface::OnPrepareFailOpenTimeout(uint64_t ticket) {
+  if (!attached_ || destroying_) {
+    return;
+  }
+  ApplyPrepareAction(prepare_show_.OnFailOpenTimeout(ticket));
+}
+
+void ZanDrmInvarSurface::FlushPendingFocus() {
+  if (pending_focus_generation_ == 0 || !attached_ || destroying_) {
+    return;
+  }
+  const uint64_t gen = pending_focus_generation_;
+  pending_focus_generation_ = 0;
+  PushJson(SerializeDrmInvarCommand(gen, DrmInvarCommand::kFocus, "", 0.0));
+}
+
+void ZanDrmInvarSurface::ApplyPrepareAction(const DrmPrepareShowAction& act) {
+  const bool owned = SurfaceStillOwned(loader_, surface_id_, native_view_);
+  if (owned && act.cancel_old_ticket && act.old_ticket != 0 && loader_ &&
+      loader_->cancel_prepare()) {
+    loader_->cancel_prepare()(surface_id_, act.old_ticket);
+  }
+  if (owned && act.resize_hidden) {
+    PlaceDrmInvarViewPlatform(native_parent_view_, native_view_,
+                              prepare_show_.bounds(), /*visible=*/false);
+  }
+  if (act.request_prepare) {
+    uint64_t ticket = 0;
+    prepare_show_.BeginPrepareCall();
+    if (owned && loader_ && loader_->prepare_show()) {
+      ticket = loader_->prepare_show()(surface_id_);
+    }
+    const DrmPrepareShowAction post = prepare_show_.EndPrepareCall(ticket);
+    if (post.cancel_old_ticket && post.old_ticket != 0 &&
+        SurfaceStillOwned(loader_, surface_id_, native_view_) && loader_ &&
+        loader_->cancel_prepare()) {
+      loader_->cancel_prepare()(surface_id_, post.old_ticket);
+    }
+    if (post.arm_timer && ticket != 0) {
+      if (prepare_link_ && base::SequencedTaskRunner::HasCurrentDefault()) {
+        // Bind only the shared link (never `base::Unretained(this)`) so
+        // destroying the surface before the 150ms timer fires is BRP-clean.
+        std::shared_ptr<PrepareTimerLink> link = prepare_link_;
+        base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+            FROM_HERE,
+            base::BindOnce(
+                [](std::shared_ptr<PrepareTimerLink> l,
+                   uint64_t expected_ticket) {
+                  if (l && l->surface) {
+                    l->surface->OnPrepareFailOpenTimeout(expected_ticket);
+                  }
+                },
+                std::move(link), ticket),
+            base::Milliseconds(kDrmPrepareShowFailOpenMs));
+      } else {
+        // No task runner to enforce the fail-open deadline: reveal now.
+        ApplyPrepareAction(prepare_show_.OnFailOpenTimeout(ticket));
+      }
+    }
+    if (post.show_now && SurfaceStillOwned(loader_, surface_id_, native_view_)) {
+      PlaceDrmInvarViewPlatform(native_parent_view_, native_view_,
+                                prepare_show_.bounds(), /*visible=*/true);
+      FlushPendingFocus();
+    }
+    return;
+  }
+  if (act.hide_now) {
+    pending_focus_generation_ = 0;
+    if (owned) {
+      PlaceDrmInvarViewPlatform(native_parent_view_, native_view_,
+                                prepare_show_.bounds(), /*visible=*/false);
+    }
+  } else if (act.show_now && owned) {
+    PlaceDrmInvarViewPlatform(native_parent_view_, native_view_,
+                              prepare_show_.bounds(), /*visible=*/true);
+    FlushPendingFocus();
+  }
+}
+
 void ZanDrmInvarSurface::Place(const DrmContainerBounds& bounds, bool visible) {
   if (!attached_) {
     return;
   }
-  PlaceDrmInvarViewPlatform(native_parent_view_, native_view_, bounds, visible);
+  const bool can_prepare =
+      prepared_registered_ && loader_ && loader_->HasPrepareShowSupport();
+  ApplyPrepareAction(prepare_show_.OnPlace(bounds, visible, can_prepare));
 }
 
 void ZanDrmInvarSurface::Open(const DrmInvarOpen& open) {
+  pending_focus_generation_ = 0;
   if (!PushJson(SerializeDrmInvarOpen(open)) && host_ && !destroying_) {
     host_->OnSurfaceActivated(open.generation, /*ok=*/false,
                               "wire_encode_failed");
@@ -152,6 +297,7 @@ void ZanDrmInvarSurface::Open(const DrmInvarOpen& open) {
 }
 
 void ZanDrmInvarSurface::Close(uint64_t generation) {
+  pending_focus_generation_ = 0;
   PushJson(SerializeDrmInvarClose(generation));
 }
 
@@ -159,6 +305,13 @@ void ZanDrmInvarSurface::Command(uint64_t generation,
                                  DrmInvarCommand command,
                                  std::string_view url,
                                  double number) {
+  if (command == DrmInvarCommand::kFocus &&
+      prepare_show_.phase() == DrmPrepareShowPhase::kPreparing) {
+    // Invar discards focus requests while the child HWND is still hidden
+    // awaiting `prepare_show`; queue and flush on reveal.
+    pending_focus_generation_ = generation;
+    return;
+  }
   PushJson(SerializeDrmInvarCommand(generation, command, url, number));
 }
 

@@ -147,6 +147,238 @@ inline constexpr bool DrmInvarSurfaceCapsReady(uint32_t capabilities,
          has_detach && has_push_snapshot && has_native_view;
 }
 
+// Local fail-open deadline for Windows `mb_embed_prepare_show` (invar#2708).
+// Bounds worst-case reveal latency from initial hide->show transition so a tab
+// can never stall hidden even under continuous resize.
+inline constexpr int kDrmPrepareShowFailOpenMs = 150;
+
+inline constexpr bool DrmInvarPrepareShowCapsReady(uint32_t capabilities,
+                                                   bool has_set_cb,
+                                                   bool has_prepare,
+                                                   bool has_cancel) {
+  return (capabilities & ZAN_INVAR_CAP_PREPARE_SHOW) != 0 && has_set_cb &&
+         has_prepare && has_cancel;
+}
+
+enum class DrmPrepareShowPhase {
+  kHidden = 0,
+  kPreparing,
+  kShown,
+};
+
+struct DrmPrepareShowAction {
+  bool cancel_old_ticket = false;
+  uint64_t old_ticket = 0;
+  bool resize_hidden = false;
+  bool request_prepare = false;
+  bool show_now = false;
+  bool hide_now = false;
+  bool arm_timer = false;
+};
+
+inline constexpr bool DrmBoundsEqual(const DrmContainerBounds& a,
+                                     const DrmContainerBounds& b) {
+  return a.x == b.x && a.y == b.y && a.width == b.width &&
+         a.height == b.height && a.device_scale_factor == b.device_scale_factor;
+}
+
+// Pure C++20 state machine governing Windows `mb_embed_prepare_show`
+// (invar#2708):
+// - Always sizes the hidden surface before asking Invar to prepare.
+// - While preparing, resize/move updates the hidden bounds in place without
+//   cancelling the active ticket or resetting the 150ms reveal deadline.
+// - On local 150ms fail-open timeout, reveals immediately WITHOUT cancelling
+//   the ticket (per Invar's "showing without waiting is always right" contract,
+//   avoiding a hide-then-show white flash); tracks the unreaped ticket so a
+//   subsequent hide/detach cancels it cleanly.
+// - Handles synchronous re-entrancy inside `prepare_show()` (including sync
+//   hide/detach cancelling the freshly returned ticket).
+class DrmPrepareShowMachine {
+ public:
+  DrmPrepareShowPhase phase() const { return phase_; }
+  uint64_t active_ticket() const { return active_ticket_; }
+  uint64_t late_ticket() const { return late_ticket_; }
+  const DrmContainerBounds& bounds() const { return bounds_; }
+
+  DrmPrepareShowAction OnPlace(const DrmContainerBounds& bounds,
+                               bool visible,
+                               bool can_prepare) {
+    DrmPrepareShowAction act;
+    if (!visible) {
+      CancelAnyTicket(act);
+      phase_ = DrmPrepareShowPhase::kHidden;
+      ClearSyncPrepared();
+      bounds_ = bounds;
+      act.hide_now = true;
+      return act;
+    }
+
+    // Empty bounds stay hidden so when real non-empty bounds arrive we still
+    // run `prepare_show` instead of jumping straight into `kShown`.
+    if (bounds.width <= 0 || bounds.height <= 0) {
+      CancelAnyTicket(act);
+      phase_ = DrmPrepareShowPhase::kHidden;
+      ClearSyncPrepared();
+      bounds_ = bounds;
+      act.hide_now = true;
+      return act;
+    }
+
+    if (!can_prepare) {
+      CancelAnyTicket(act);
+      phase_ = DrmPrepareShowPhase::kShown;
+      ClearSyncPrepared();
+      bounds_ = bounds;
+      act.show_now = true;
+      return act;
+    }
+
+    if (phase_ == DrmPrepareShowPhase::kShown) {
+      bounds_ = bounds;
+      act.show_now = true;
+      return act;
+    }
+
+    if (phase_ == DrmPrepareShowPhase::kPreparing) {
+      if (DrmBoundsEqual(bounds_, bounds)) {
+        return act;  // Idempotent while already preparing at the same bounds.
+      }
+      // Resize hidden surface in place without cancelling the ticket or
+      // resetting the 150ms reveal deadline: Invar paints at the new size and
+      // continuous drag-resize can never starve reveal.
+      bounds_ = bounds;
+      act.resize_hidden = true;
+      return act;
+    }
+
+    // Transition kHidden -> kPreparing: cancel any stale late ticket first.
+    CancelAnyTicket(act);
+    phase_ = DrmPrepareShowPhase::kPreparing;
+    ClearSyncPrepared();
+    bounds_ = bounds;
+    act.resize_hidden = true;
+    act.request_prepare = true;
+    return act;
+  }
+
+  void BeginPrepareCall() {
+    in_prepare_call_ = true;
+    ClearSyncPrepared();
+  }
+
+  DrmPrepareShowAction EndPrepareCall(uint64_t ticket) {
+    in_prepare_call_ = false;
+    DrmPrepareShowAction act;
+    if (phase_ != DrmPrepareShowPhase::kPreparing) {
+      ClearSyncPrepared();
+      if (ticket != 0) {
+        act.cancel_old_ticket = true;
+        act.old_ticket = ticket;
+      }
+      return act;
+    }
+    if (ticket == 0) {
+      ClearSyncPrepared();
+      phase_ = DrmPrepareShowPhase::kShown;
+      active_ticket_ = 0;
+      act.show_now = true;
+      return act;
+    }
+    active_ticket_ = ticket;
+    if (has_sync_prepared_ && sync_prepared_ticket_ == ticket) {
+      const int32_t how = sync_prepared_how_;
+      ClearSyncPrepared();
+      return OnPrepared(ticket, how);
+    }
+    ClearSyncPrepared();
+    act.arm_timer = true;
+    return act;
+  }
+
+  DrmPrepareShowAction OnPrepared(uint64_t ticket, int32_t how) {
+    DrmPrepareShowAction act;
+    if (ticket == 0) {
+      return act;
+    }
+    if (late_ticket_ != 0 && ticket == late_ticket_) {
+      late_ticket_ = 0;
+      return act;
+    }
+    if (phase_ != DrmPrepareShowPhase::kPreparing) {
+      return act;
+    }
+    if (in_prepare_call_ && active_ticket_ == 0) {
+      has_sync_prepared_ = true;
+      sync_prepared_ticket_ = ticket;
+      sync_prepared_how_ = how;
+      return act;
+    }
+    if (ticket != active_ticket_) {
+      return act;
+    }
+    active_ticket_ = 0;
+    if (how == ZAN_INVAR_PREPARED_DETACHED) {
+      phase_ = DrmPrepareShowPhase::kHidden;
+      return act;
+    }
+    // READY, TIMED_OUT, LAPSED, CANCELLED (while we still want to be visible)
+    // fail open so the container can never strand hidden.
+    phase_ = DrmPrepareShowPhase::kShown;
+    act.show_now = true;
+    return act;
+  }
+
+  DrmPrepareShowAction OnFailOpenTimeout(uint64_t ticket) {
+    DrmPrepareShowAction act;
+    if (phase_ != DrmPrepareShowPhase::kPreparing || ticket == 0 ||
+        ticket != active_ticket_) {
+      return act;
+    }
+    // Reveal without cancelling so an in-flight prepared page is not pushed
+    // back to hidden right before reveal; keep `late_ticket_` for hide/detach.
+    late_ticket_ = active_ticket_;
+    active_ticket_ = 0;
+    phase_ = DrmPrepareShowPhase::kShown;
+    act.show_now = true;
+    return act;
+  }
+
+  DrmPrepareShowAction OnDetach() {
+    DrmPrepareShowAction act;
+    CancelAnyTicket(act);
+    phase_ = DrmPrepareShowPhase::kHidden;
+    in_prepare_call_ = false;
+    ClearSyncPrepared();
+    return act;
+  }
+
+ private:
+  void CancelAnyTicket(DrmPrepareShowAction& act) {
+    const uint64_t t = active_ticket_ != 0 ? active_ticket_ : late_ticket_;
+    if (t != 0) {
+      act.cancel_old_ticket = true;
+      act.old_ticket = t;
+    }
+    active_ticket_ = 0;
+    late_ticket_ = 0;
+  }
+
+  void ClearSyncPrepared() {
+    has_sync_prepared_ = false;
+    sync_prepared_ticket_ = 0;
+    sync_prepared_how_ = 0;
+  }
+
+  DrmPrepareShowPhase phase_ = DrmPrepareShowPhase::kHidden;
+  uint64_t active_ticket_ = 0;
+  uint64_t late_ticket_ = 0;
+  DrmContainerBounds bounds_{};
+  bool in_prepare_call_ = false;
+  bool has_sync_prepared_ = false;
+  uint64_t sync_prepared_ticket_ = 0;
+  int32_t sync_prepared_how_ = 0;
+};
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_DRM_INVAR_SURFACE_POLICY_H_
