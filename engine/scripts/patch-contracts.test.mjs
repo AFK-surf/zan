@@ -301,6 +301,13 @@ test("Cmd/Ctrl+K and Ctrl+E are not hijacked as search accelerators", () => {
   assert.match(view, /if \(include_toolbar\) \{\s+panes->push_back/);
 });
 
+test("a focused page is offered tab undo and redo keys before the browser runs them", () => {
+  const view = postImage("chrome/browser/ui/views/frame/browser_view.cc");
+  const guard = view.split("ZAN_TAB_UNDO_PAGE_FIRST")[1];
+  assert.match(guard, /^[\s\S]*?IsTabUndoOrRedoAccelerator\([\s\S]*?!focus_manager->HasPriorityHandler\(accelerator\)\) \{\s+return content::KeyboardEventProcessingResult::NOT_HANDLED;/);
+  inOrder(view, "ZAN_TAB_UNDO_PAGE_FIRST", "browser_widget_->PreHandleKeyboardEvent(event)");
+});
+
 test("Little Zan routes only external launches, before opening or restoring tabs", () => {
   const mac = postImage("chrome/browser/app_controller_mac.mm");
   inOrder(mac, "MaybeForceOffTheRecordMode", "if (zan::RouteLittleZanExternalLinks(");

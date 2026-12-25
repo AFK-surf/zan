@@ -547,6 +547,22 @@ inline bool ShouldHandleTabUndoAccelerator(bool is_repeat,
          !web_contents_focused_editable;
 }
 
+// Whether a key is tab undo's or redo's, as BrowserView registers them: Cmd+Z and
+// Shift+Cmd+Z on macOS; Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y elsewhere. `key_code` is
+// Chromium's (VKEY_Z = 0x5A, VKEY_Y = 0x59 on every platform). A focused page is
+// offered these first.
+inline bool IsTabUndoOrRedoAccelerator(bool is_mac,
+                                       int key_code,
+                                       bool shift,
+                                       bool ctrl,
+                                       bool alt,
+                                       bool cmd) {
+  if (alt || (is_mac ? (!cmd || ctrl) : (!ctrl || cmd))) {
+    return false;
+  }
+  return key_code == 0x5A || (!is_mac && key_code == 0x59 && !shift);
+}
+
 // Matches Invar's unhandled-key handler for Cmd+Z (macOS: kVK_ANSI_Z=6,
 // mods=8) and Ctrl+Z (Windows: Win32 VK 'Z'=0x5A, mods=2). Invar only invokes
 // the handler when no Invar text input owns the shortcut.
