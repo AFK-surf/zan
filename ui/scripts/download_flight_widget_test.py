@@ -138,7 +138,7 @@ MOCKS["chrome/browser/ui/zan/zan_invar_sidebar.h"] = MOCKS["chrome/browser/ui/za
 
 MOCKS["chrome/browser/ui/zan/zan_switches.h"] = (
     "#pragma once\nnamespace zan {\ninline bool g_flight_on = true;\n"
-    "inline bool IsDownloadFlightEnabled() { return g_flight_on; }\n}  // namespace zan\n"
+    "inline bool IsInvarUiEnabled() { return g_flight_on; }\n}  // namespace zan\n"
 )
 
 FAKES = CARD_MAIN[: CARD_MAIN.index("static base::DictValue Card(")].replace(

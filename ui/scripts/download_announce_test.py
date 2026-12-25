@@ -8,7 +8,6 @@ import sys
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice
 
 SIDEBAR = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
-SWITCHES = (ZAN_DIR / "zan_switches.cc").read_text(encoding="utf-8")
 
 
 def take(start: str) -> str:
@@ -129,30 +128,9 @@ static void TestSidebar() {
 }
 '''
 
-SWITCH = r'''
-#include <set>
-#include <string>
-namespace sw {
-inline constexpr char kZanWinDownloadFlightSwitch[] = "zan-win-download-flight";
-static std::set<std::string> g_line;
-namespace base { struct CommandLine {
-  static CommandLine* ForCurrentProcess() { static CommandLine c; return &c; }
-  bool HasSwitch(const char* s) const { return g_line.contains(s); }
-}; }
-static bool IsInvarUiEnabled() { return !g_line.contains("disable-zan-shell"); }
-#define BUILDFLAG(x) BUILDFLAG_##x
-''' + extract_slice(SWITCHES, "bool IsDownloadFlightEnabled() {", "\n}\n", include_end=True) + r'''
-}  // namespace sw
-static void TestSwitch() {
-  Check(sw::IsDownloadFlightEnabled() == !BUILDFLAG(IS_WIN), "on for macOS, off for Windows");
-  sw::g_line = {"zan-win-download-flight"};
-  Check(sw::IsDownloadFlightEnabled(), "Windows with its switch");
-  sw::g_line.insert("disable-zan-shell");
-  Check(!sw::IsDownloadFlightEnabled(), "never without the shell");
-}
+MAIN = r'''
 int main() {
   TestSidebar();
-  TestSwitch();
   std::printf("DOWNLOAD_ANNOUNCE_TEST_OK\n");
 }
 '''
@@ -160,7 +138,7 @@ int main() {
 
 def main() -> int:
     for win in (0, 1):
-        compile_and_run(f"#define BUILDFLAG_IS_WIN {win}\n" + SIDE + SWITCH, "download_announce_test")
+        compile_and_run(f"#define BUILDFLAG_IS_WIN {win}\n" + SIDE + MAIN, "download_announce_test")
     return 0
 
 

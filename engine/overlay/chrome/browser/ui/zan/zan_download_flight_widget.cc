@@ -83,7 +83,7 @@ class DockHost : public views::NativeViewHost {
 
 // static
 bool ZanDownloadFlightWidget::IsAvailable() {
-  if (!IsDownloadFlightEnabled()) return false;
+  if (!IsInvarUiEnabled()) return false;
   auto* loader = FlightLoader();
   return loader->EnsureLoaded() && loader->attach_ex() &&
          LibraryTakesDownloads(loader->capabilities());
