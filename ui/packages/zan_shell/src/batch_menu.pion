@@ -456,8 +456,7 @@ fn json_batch_tabs(op : String, bt : BatchTarget, folder : Option[String], to_sp
   jw_end(sb)
 }
 
-///| The other Spaces as rows of a menu (a short list that scrolls past five, as the folders'): pressing one hands its
-///| id to `pick`. `spaces_by` gives (id, name), followed.
+///| The other Spaces as rows of a menu: pressing one hands its id to `pick`. `spaces_by` gives (id, name), followed.
 fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, String)], pick : (String) -> Unit) -> Unit {
   let ids_by = fn() -> Array[String] {
     let out : Array[String] = []
@@ -470,6 +469,43 @@ fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, Stri
     }
     ""
   }
+  build_pick_list(sub, ids_by, name_of, shell_ui::ICON_LAYERS, fn(_) { false }, fn(sid) { "Move to Space " + name_of(sid) }, pick)
+}
+
+///| A row of a list one is picked from: `id_by` by its name and spoken label, checked while it is `on`.
+fn pick_row(
+  host : view::View, id_by : () -> String, name_of : (String) -> String, icon : String,
+  on : (String) -> Bool, said_of : (String) -> String, pick : (String) -> Unit,
+) -> Unit {
+  sidebar_ctx_row(
+    host,
+    fn() { name_of(id_by()) },
+    fn() { icon },
+    fn() {
+      let id = signals::untracked(id_by)
+      if id != "" { pick(id) }
+    },
+    trailing_by=Some(fn() { if on(id_by()) { "✓" } else { "" } }),
+    a11y_by=Some(fn() { said_of(id_by()) }),
+  )
+}
+
+///| Such rows for all of `ids_by`, in a card of their own beside the menu, which scrolls them (menu_cascade.pion).
+fn build_pick_rows(
+  card : view::View, ids_by : () -> Array[String], name_of : (String) -> String, icon : String,
+  on : (String) -> Bool, said_of : (String) -> String, pick : (String) -> Unit,
+) -> Unit {
+  card.each(ids_by, fn(id) { id }, fn(row_host : view::View, id : signals::Signal[String]) -> Unit {
+    pick_row(row_host, fn() { id.get() }, name_of, icon, on, said_of, pick)
+  }, at_once=true)
+}
+
+///| `ids_by` (followed) as rows under the row of a menu that opens them, each by its name and spoken label, the one
+///| that is `on` checked (a short list that scrolls past five, as the folders'): pressing one hands its id to `pick`.
+fn build_pick_list(
+  sub : view::View, ids_by : () -> Array[String], name_of : (String) -> String, icon : String,
+  on : (String) -> Bool, said_of : (String) -> String, pick : (String) -> Unit,
+) -> Unit {
   let sub_scroll = view::Scroll::new()
   let list_h = fn() -> Double {
     ctx_sub_list_h(ids_by().length())
@@ -484,17 +520,8 @@ fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, Stri
       .scrolls_reused(
         sub_scroll,
         ids_by,
-        fn(row_host : view::View, sid_by : () -> String) -> Unit {
-          sidebar_ctx_row(
-            row_host,
-            fn() { name_of(sid_by()) },
-            fn() { shell_ui::ICON_LAYERS },
-            fn() {
-              let sid = signals::untracked(sid_by)
-              if sid != "" { pick(sid) }
-            },
-            a11y_by=Some(fn() { "Move to Space " + name_of(sid_by()) }),
-          )
+        fn(row_host : view::View, id_by : () -> String) -> Unit {
+          pick_row(row_host, id_by, name_of, icon, on, said_of, pick)
         },
         est=CTX_ROW_H,
         gap=CTX_ROW_GAP,

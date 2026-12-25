@@ -225,6 +225,33 @@ fn MenuCascade::main_card(self : MenuCascade, card : view::View) -> Unit {
   }, at_start=true)
 }
 
+/// The cards the rows of a sidebar's menu open (menus of `sidebar_ctx_row`): `rows` makes the card of a key for what
+/// the menu is of; `count` is how many it has.
+struct MenuSubs {
+  rows : (view::View, String, () -> String) -> Unit
+  count : (String, String) -> Int
+}
+
+/// The cascade of the menu a row is in, for the rows made in it (none: a menu whose rows open no card, or such a card).
+let sidebar_menu_cascade : ui::Context[Option[MenuCascade]] = ui::Context::new(fn() { None })
+
+/// `MenuCascade::sub_card` for the cards of `subs`: their arrows, ← back to the row that opened one.
+fn MenuCascade::sub_menu(
+  self : MenuCascade, am : view::View, store : SidebarStore, places : MenuCascadePlaces, max_h : () -> Double, shadow_room : Double,
+  subs : MenuSubs, target_by : () -> String, own_window : Bool,
+) -> Unit {
+  self.sub_card(am, store, places, max_h, shadow_room, fn(key) { key + " Menu" }, fn(body : view::View, key : String) -> Unit {
+    body.on_focused_key(fn(k) { k.mods == 0 && k.code == ui::key_code_left && (self.shut)(true) }) |> ignore
+    // (a node has one key handler: the arrows' is on a node of their own)
+    let _ = body.box(fn(rows : view::View) -> Unit {
+      let _ = rows.gap(CTX_ROW_GAP)
+      let arrows = sidebar_button_menu(rows)
+      self.sub_enter.v = Some(fn() { signals::untracked(fn() { arrows.focus_first(visible=true) }) |> ignore })
+      (subs.rows)(rows, key, target_by)
+    })
+  }, own_window~)
+}
+
 /// Whether `a` holds the whole of `b`.
 fn popup_holds(a : PopupRect, b : PopupRect) -> Bool {
   a.x <= b.x && a.y <= b.y && a.x + a.w >= b.x + b.w && a.y + a.h >= b.y + b.h

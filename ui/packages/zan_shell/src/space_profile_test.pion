@@ -1,0 +1,158 @@
+// Set Profile in the Space's menu (space_menu.pion): its card of Profiles, the dialog that asks before the Space goes to
+// the one picked (delete_dialog.pion), and what the host is then told. On the mock host.
+
+import "lg"
+import "ui"
+import "view"
+
+/// The overlay of `store`'s window on the dialog it was asked for (`intent`), 1280pt wide.
+fn spx_dialog(store : SidebarStore, seq~ : Int = 1, intent~ : String = ZAN_SPACE_PROFILE_INTENT) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=800.0, theme=lg::ui_theme, fanout_limit=64)
+  t.draw()
+  store.apply_overlay_only(OverlayState::{ open: true, seq: seq, intent: intent, ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+  t.run_for(400.0)
+  t
+}
+
+let SPX_TITLE : String = "Use the “Studio” Profile for “Work”?"
+
+let SPX_ASK : String = "openCommandOverlay:" + json_obj_overlay(ZAN_SPACE_PROFILE_INTENT, "all")
+
+test "space menu: Set Profile lists the Profiles beside it, the Space's own checked; another one is asked about, nothing sent yet" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let t = sim_tree(store)
+    let _ = sim_open(t, store, "Work", "s0")
+    debug_assert(t.query(view::Role::Button, label="Set Profile Studio") is None, "the list closed at first")
+    t.click(view::Role::Button, label="Set Profile")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Profile Personal, in use") is Some(_) && t.query(view::Role::Button, label="Set Profile Studio") is Some(_), "both Profiles, its own told")
+    debug_assert(t.find("✓") is Some(_), "and checked")
+    debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
+    // Escape closes the list, then the menu.
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "space" && t.query(view::Role::Button, label="Set Profile Studio") is None, "Escape: the list alone closed")
+    t.click(view::Role::Button, label="Set Profile")
+    t.run_for(300.0)
+    // Its own Profile: the menu closes, nothing asked.
+    t.click(view::Role::Button, label="Profile Personal, in use")
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "" && calls.length() == 0 && zan_delete_asked(store) is None, "its own: nothing to do: " + calls.join(","))
+    // Another: the dialog asked for. The list is closed in the menu opened next.
+    let _ = sim_open(t, store, "Work", "s0")
+    debug_assert(t.query(view::Role::Button, label="Set Profile Studio") is None, "the list closed in a menu opened anew")
+    t.click(view::Role::Button, label="Set Profile")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Set Profile Studio")
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "" && calls == [SPX_ASK] && zan_delete_asked(store) == Some(ZanDeleteAsk::SpaceProfile("s0", "Other")), "asked, nothing set: " + calls.join(","))
+    zan_delete_ask_drop(store)
+    t.dispose()
+  })
+}
+
+test "space menu: another Space's Set Profile asks once the window shows that Space, and not where it did not get there" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let t = sim_tree(store)
+    for lands in [true, false] {
+      store.apply_snapshot(sim_snapshot())
+      t.run_for(300.0)
+      calls.clear()
+      let _ = sim_open(t, store, "Home", "s1")
+      t.click(view::Role::Button, label="Set Profile")
+      t.run_for(300.0)
+      t.click(view::Role::Button, label="Set Profile Studio")
+      t.run_for(300.0)
+      debug_assert(calls == [sim_go("Default", "s1")] && zan_delete_asked(store) is None, "the window goes to Home first: " + calls.join(","))
+      if lands {
+        sim_lands(t, store, sim_snapshot(active="s1"))
+        debug_assert(calls == [sim_go("Default", "s1"), SPX_ASK] && zan_delete_asked(store) == Some(ZanDeleteAsk::SpaceProfile("s1", "Other")), "asked about Home there: " + calls.join(","))
+        zan_delete_ask_drop(store)
+      } else {
+        store.handle_invoke_reply(sim_go_rid.v, false, "\"space_not_found\"")
+        t.run_for(300.0)
+        debug_assert(zan_delete_asked(store) is None && calls.length() == 1, "refused: nothing asked: " + calls.join(","))
+      }
+    }
+    t.dispose()
+  })
+}
+
+test "space menu: no Set Profile for the last Space of a Profile, with one Profile alone, or on a host that cannot" {
+  with_zan_test_globals(fn() {
+    let has = fn(snap : SidebarSnapshot, name : String, sid : String) -> Bool {
+      let store = sim_store([])
+      store.apply_snapshot(snap)
+      let t = sim_tree(store)
+      let _ = sim_open(t, store, name, sid)
+      let there = t.query(view::Role::Button, label="Set Profile") is Some(_)
+      t.dispose()
+      there
+    }
+    debug_assert(has(sim_snapshot(play_of="Other"), "Work", "s0"), "Work, one of two of its Profile")
+    debug_assert(!has(sim_snapshot(play_of="Other"), "Play", "s2"), "Play, the last of its Profile")
+    debug_assert(!has(sim_snapshot(caps=false), "Work", "s0"), "a host that cannot")
+    debug_assert(!has(sim_snapshot(one=true), "Work", "s0"), "one Profile alone")
+  })
+}
+
+test "set profile dialog: its words, its act in the accent, readable in both appearances; Set Profile and Return tell the host once, Cancel and Escape nothing" {
+  with_zan_test_globals(fn() {
+    for action in ["Set", "Return", "Cancel", "Escape"] {
+      let calls : Array[String] = []
+      let store = sim_store(calls)
+      zan_ask_space_profile(store, "s0", "Other")
+      let t = spx_dialog(store)
+      calls.clear()
+      debug_assert(t.query(view::Role::AlertDialog, label=SPX_TITLE) is Some(_) && !ov_is_omnibox(store), "the dialog, no Command Bar")
+      debug_assert(t.find("Set Profile") is Some(_) && t.find("Delete") is None, "its act's own words")
+      debug_assert((match t.focused() { Some(n) => n.label, None => "" }) == "Confirm Set Profile Studio", "the act has the keys")
+      for dark in [false, true] {
+        lg::set_dark(Some(dark))
+        t.draw()
+        debug_assert(t.contrast_faults().length() == 0, "dark \{dark}: " + t.contrast_faults().join("; "))
+      }
+      lg::set_dark(Some(false))
+      if action == "Set" { t.click(view::Role::Button, label="Confirm Set Profile Studio") }
+      else if action == "Return" { t.key(ui::key_enter) }
+      else if action == "Cancel" { t.click(view::Role::Button, label="Cancel Set Profile") }
+      else { t.key(ui::key_escape) }
+      t.run_for(50.0)
+      let sent = if action == "Set" || action == "Return" { "setSpaceProfile:{\"id\":\"s0\",\"profileId\":\"Other\"},overlayClose:{}" } else { "overlayClose:{}" }
+      debug_assert(calls.join(",") == sent && zan_delete_ask.get().length() == 0, action + ": " + calls.join(","))
+      t.dispose()
+    }
+  })
+}
+
+test "set profile dialog: closed as there is nothing left to set, or with nothing asked" {
+  with_zan_test_globals(fn() {
+    // (the Space given to that Profile by another window; the Space gone)
+    let up = ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"confirmSpaceProfile\",\"scope\":\"all\"}"
+    let gone : Array[(String, SidebarSnapshot)] = [
+      ("already that Profile's", sim_snapshot(active="s1", work_of="Other", extra=up)),
+      ("the Space gone", sim_snapshot(active="s1", gone="s0", extra=up)),
+    ]
+    for g in gone {
+      let calls : Array[String] = []
+      let store = sim_store(calls)
+      zan_ask_space_profile(store, "s0", "Other")
+      let t = spx_dialog(store)
+      calls.clear()
+      store.apply_snapshot(g.1)
+      t.run_for(400.0)
+      debug_assert(calls.join(",") == "overlayClose:{}" && zan_delete_ask.get().length() == 0, g.0 + ": closed, nothing sent: " + calls.join(","))
+      debug_assert(t.query(view::Role::AlertDialog, label=SPX_TITLE) is None, g.0 + ": the dialog gone")
+      t.dispose()
+    }
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let t = spx_dialog(store)
+    debug_assert(calls.join(",") == "overlayClose:{}", "nothing asked: closed: " + calls.join(","))
+    t.dispose()
+  })
+}

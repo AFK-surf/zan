@@ -20,6 +20,8 @@ PINS += extract_braced(CC, "bool ZanInvarSidebar::UnloadTabToPin(")
 PINS += extract_slice(CC, "zan::DeleteSpaceUndoRecord ZanInvarSidebar::CollectDeleteSpaceUndoRecord(",
                       "bool ZanInvarSidebar::UndoDeleteSpace(")
 PINS += extract_slice(CC, "void ZanInvarSidebar::OnDeletedSpaceRestored(", "void ZanInvarSidebar::OnTabWillBeRemoved(")
+PINS += extract_braced(CC, "void ZanInvarSidebar::OnSpaceLeftProfile(")
+PINS += extract_braced(CC, "void ZanInvarSidebar::OnSpaceProfileSet(")
 # (a folder's deletion recorded, undone and redone)
 PINS += extract_slice(CC, "bool ZanInvarSidebar::FindFolder(", "// Delete Space recorded, undone and redone")
 PINS += extract_braced(CC, "bool ZanInvarSidebar::HandleRedoTabOperationShortcut()")
@@ -232,6 +234,7 @@ struct BrowserWindowInterface {
   TabStripModel* model = nullptr;
   std::shared_ptr<BrowserWindowInterface*> slot = std::make_shared<BrowserWindowInterface*>(this);
   Profile* GetProfile() { return &profile; }
+  bool IsDeleteScheduled() const { return false; }
   TabStripModel* GetTabStripModel() const { return model; }
   base::WeakPtr<BrowserWindowInterface> GetWeakPtr() { return {slot}; }
 };
@@ -376,6 +379,15 @@ struct ShellView {
 struct NavResolution { GURL url; };
 NavResolution ResolveNavUrl(Profile*, const std::string& raw) { return {GURL(raw)}; }
 void SaveWindowSpace(BrowserWindowInterface*, const std::string&) {}
+struct ZanWindowGroup {
+  std::function<void()> show;
+  bool ShowProfile(Profile*, const GURL&) { show(); return true; }
+};
+struct ZanWindowGroupManager {
+  static ZanWindowGroupManager* GetInstance() { static ZanWindowGroupManager manager; return &manager; }
+  ZanWindowGroup* GetOrCreateGroup(BrowserWindowInterface*) { return &group; }
+  ZanWindowGroup group;
+};
 }  // namespace zan
 namespace chrome {
 void AddTabAt(BrowserWindowInterface*, const GURL&, int, bool);
@@ -385,6 +397,7 @@ namespace zan {
 struct ZanInvarSidebar {
 """ + extract_braced(HEADER, "  struct TabPlacement") + r""";
   BrowserWindowInterface* browser;
+  BrowserWindowInterface* browser_ = nullptr;
   int next_tab = 100;
   std::string rehome;  // The Space a tab of none is put in.
   int pushes = 0, saves = 0, tab_redos = 0;
@@ -485,6 +498,15 @@ struct ZanInvarSidebar {
   DeleteSpaceUndoRecord CollectDeleteSpaceUndoRecord(const std::string&) const;
   void OnSpaceDeletedByUser(const std::string&, DeleteSpaceUndoRecord, const base::DictValue&);
   void OnDeletedSpaceRestored(const std::string&, DeleteSpaceUndoRecord, const base::DictValue&);
+  bool OpenTabsOfSpace(const std::string&, const DeleteSpaceUndoRecord&);
+  struct { void OnSpaceDeleted(const std::string&, const std::string&) {} } space_active_tabs_;
+  void OnSpaceLeftProfile(const base::DictValue&, bool);
+  void OnSpaceProfileSet(const std::string&, Profile*, const base::DictValue&);
+  void RebindActiveTabStripObserver() {}
+  void ActivateTabForActiveSpace(BrowserWindowInterface*) {}
+  void CloseTabsForDeletedSpace(const std::string&, const std::string&, const std::string&, const std::string&) {
+    Check(false, "tabs closed with none opened for them");
+  }
   bool FindFolder(const std::string&, const std::string&, bool*) const;
   void TakeFolderWrite(const std::string&, const base::DictValue&);
   void DeleteFolderForUser(const std::string&, const std::string&, bool, ZanSharedStore::WriteCallback);
@@ -865,6 +887,49 @@ int main() {
     w.model.CloseWebContentsAt(0, CLOSE_NONE);
     Drain();
     Check(zan::ForgottenPins().contains({"Default", "a"}) && w.store.pins.size() == 1, "a pin closed is gone");
+  }
+  {  // A Space given to another Profile by another window: this one's tabs of it stay open in the Space the Profile
+     // falls back to, let go of the pins that went with it, and make none anew. The window that asked keeps its own.
+    World w;
+    w.bar.active_space_id_ = "s2";
+    w.Tab("https://x.test/", false, {"s1", ""});
+    w.Tab("https://a.test/", true, {"s2", "f", "https://a.test/", "", "a"});
+    w.Tab("https://b.test/", false, {"s2", "f"});
+    w.Hold({Pin("a", "s2", "f"), Pin("c", "s1")});
+    Drain();
+    D told = Params({{"spaceId", "s2"}, {"fallbackSpaceId", "s1"}, {"fromProfileId", "Default"}, {"toProfileId", "P"}});
+    told.Set("spaces", base::ListValue{});
+    told.Set("movedPins", base::ListValue{Pin("a", "s2", "f")});
+    w.bar.OnSpaceLeftProfile(told, true);
+    Check(w.At(0).space_id == "s2" && w.bar.active_space_id_ == "s2", "the window that asked moves its own");
+    w.bar.OnSpaceLeftProfile(told, false);
+    w.store.pins.EraseIf([](const base::Value& pin) { return *pin.GetDict().FindString("id") == "a"; });
+    w.bar.RefreshSharedStoreState();
+    Drain();
+    Check(w.model.count() == 3 && w.bar.active_space_id_ == "s1", "its tabs are all open, the window on the fallback");
+    for (int i = 0; i < 3; ++i) Check(w.At(i).space_id == "s1" && w.At(i).folder_id.empty() && !w.model.IsTabPinned(i), "in it, in no folder, unpinned");
+    Check(w.store.pins.size() == 1 && w.store.pins.front().GetDict().FindString("id")->compare("c") == 0, "no pin made anew");
+    told.Set("fromProfileId", "P");
+    told.Set("toProfileId", "Default");
+    w.bar.OnSpaceLeftProfile(told, false);
+    Check(!zan::ForgottenPins().contains({"Default", "a"}), "given back, its pins are the Profile's again");
+  }
+  for (const char* shown : {"Default", "Q"}) {  // The window that asked, its Profile not loaded any more, or gone to
+    // another Profile while the move was written: the Space's tabs are all open, in the one the Profile falls back to.
+    World w;
+    w.bar.active_space_id_ = "s2";
+    w.Tab("https://a.test/", false, {"s2", ""});
+    w.Tab("https://b.test/", false, {"s2", "f"});
+    Drain();
+    D told = Params({{"spaceId", "s2"}, {"fallbackSpaceId", "s1"}, {"fromProfileId", "Default"}, {"toProfileId", "P"}});
+    told.Set("spaces", base::ListValue{});
+    w.bar.OnSpaceLeftProfile(told, true);
+    w.bar.profile_id_ = shown;
+    zan::ZanWindowGroupManager::GetInstance()->group.show = [&] { w.bar.profile_id_ = "P"; };
+    w.bar.OnSpaceProfileSet("s2", *shown == 'Q' ? &w.browser.profile : nullptr, told);
+    w.bar.profile_id_ = "Default";
+    Drain();
+    Check(w.model.count() == 2 && w.At(0).space_id == "s1" && w.At(1).space_id == "s1" && w.At(1).folder_id.empty(), shown);
   }
   {  // A folder deleted, brought back and deleted again (zan_tab_undo_policy.h): the tabs it and its subfolder held
      // here stay open and go back in, a pinned one's record with them; its redo asks again while it holds saved links.

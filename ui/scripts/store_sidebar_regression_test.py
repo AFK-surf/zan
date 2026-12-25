@@ -272,11 +272,10 @@ struct ZanInvarSidebar {
 };
 """
     + take(SIDEBAR_SRC, "void ZanInvarSidebar::OnActiveProfileChanged(", "bool ZanInvarSidebar::Init()")
+    # (what it keeps of it for RestoreSpace: store_io_test.py checks the round trip)
+    + take(STORE_SRC, "bool TakeSpaceOutOfProfile(", "// What a TakeSpaceOutOfProfile took")
     + "\nbool RunDeleteSpaceProfileCleanup(D& prof_candidate, const string& space_id) {\n"
-    # (what DeleteSpaceOnIo keeps of it for RestoreSpace: store_io_test.py checks the round trip)
-    + "  base::DictValue snapshot;\n  base::ListValue snap_folders;\n  base::DictValue snap_tab_meta;\n"
-    + take(STORE_SRC, "      bool prof_changed = false;", "      if (prof_changed)")
-    + "  return prof_changed;\n}\n"
+    + "  base::DictValue snapshot;\n  return TakeSpaceOutOfProfile(space_id, prof_candidate, &snapshot);\n}\n"
     + r"""
 struct TabPlacement {
   string space_id = {};
@@ -295,6 +294,7 @@ struct DeleteRestoreSidebar {
   string last_closed_fallback_id_;
   string last_closed_owner_pid_;
   void PushSnapshot() {}
+  void OnSpaceLeftProfile(const D&, bool) {}
   string GetActiveProfileId() { return "Default"; }
   void CloseTabsForDeletedSpace(const string& deleted_space_id,
                                 const string& fallback_space_id,
@@ -322,6 +322,7 @@ struct DeleteRestoreSidebar {
   }
 
   void ApplyDeleteBroadcast(const D& payload) {
+    const uintptr_t origin_id = 0;
     auto* self = this;
 """
     + take(

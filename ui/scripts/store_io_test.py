@@ -807,6 +807,7 @@ struct ZanSharedStore {
                                  base::DictValue patch);
   IoWriteResult DeleteSpaceOnIo(base::FilePath root, string space_id);
   IoWriteResult RestoreSpaceOnIo(base::FilePath root, base::DictValue snapshot);
+  IoWriteResult SetSpaceProfileOnIo(base::FilePath root, string space_id, string profile_id);
   IoWriteResult DeleteFolderOnIo(base::FilePath root,
                                  string profile_id,
                                  string folder_id,
@@ -921,6 +922,7 @@ static MigrationGateStub& GlobalProfileMigrationGate() {
 
 struct DualHostStandIn {
   struct Placement { std::string space_id; };
+  void OnSpaceLeftProfile(const base::DictValue&, bool) {}
   struct ShellView { void DismissActionToast() {} };
   ShellView* shell_view_ = nullptr;
   int events = 0;
@@ -960,7 +962,7 @@ struct DualHostStandIn {
   void RefreshSharedStoreState() { ++events; }
   void Reject(int, const std::string&) { ++rejects; }
   void Resolve(int, base::Value) { ++resolves; }
-  void EmitSharedStateChange(uintptr_t /*origin_id*/, const base::DictValue& payload) {
+  void EmitSharedStateChange(uintptr_t origin_id, const base::DictValue& payload) {
     DualHostStandIn* self = this;
 """
     + SIDEBAR_CHANGE_CB_BODY
@@ -1264,6 +1266,80 @@ int main() {
            "the Space is back at its place");
     Expect(!std::filesystem::exists(dir / "profiles" / "Default.json"),
            "no Profile file is made for a Profile that had nothing taken");
+  }
+
+  // SetSpaceProfileOnIo gives a Space to another Profile with all that is in it, and leaves both Profiles' other
+  // Spaces and Favorites as they were; back again, all of it is where it was.
+  {
+    auto dir = base_tmp / "set_space_profile";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    auto put = [&](const std::filesystem::path& p, const D& d) {
+      base::ImportantFileWriter::WriteFileAtomically(base::FilePath(p), *base::WriteJson(d));
+    };
+    put(dir / "global.json",
+        D{{"spaces", L{D{{"id", "sp-home"}, {"name", "Home"}}, D{{"id", "sp-lab"}, {"name", "Lab"}, {"icon", "star"}},
+                       D{{"id", "sp-work"}, {"profileId", "Profile 1"}}}},
+          {"atcRules", L{D{{"id", "r-lab"}, {"targetSpaceId", "sp-lab"}, {"targetProfileId", "Default"}},
+                         D{{"id", "r-home"}, {"targetSpaceId", "sp-home"}, {"targetProfileId", "Default"}}}}});
+    const D from{
+        {"favorites", L{D{{"id", "fav-home"}}}},
+        {"folders", L{D{{"id", "f-lab"}, {"spaceId", "sp-lab"}}, D{{"id", "f-home"}, {"spaceId", "sp-home"}},
+                      D{{"id", "f-lab-sub"}, {"parentId", "f-lab"}}}},
+        {"tabMetaByUrl", D{{"https://both.test/", D{{"spaceId", "sp-lab"}}}, {"https://sub.test/", D{{"folderId", "f-lab-sub"}}}}},
+        {"archivedTabs", L{D{{"id", "arch-lab"}, {"spaceId", "sp-lab"}}}},
+        {"pinnedTabs", L{D{{"id", "pin-lab"}, {"spaceId", "sp-lab"}}, D{{"id", "pin-home"}, {"spaceId", "sp-home"}}}}};
+    const D to{{"favorites", L{D{{"id", "fav-work"}}}},
+               {"folders", L{D{{"id", "f-work"}, {"spaceId", "sp-work"}}}},
+               {"tabMetaByUrl", D{{"https://both.test/", D{{"spaceId", "sp-work"}}}}}};
+    put(dir / "profiles" / "Default.json", from);
+    put(dir / "profiles" / "Profile 1.json", to);
+    auto text = [&](const char* name) { return ReadFileText(dir / "profiles" / name); };
+    auto has = [](const string& t, const char* part) { return t.find(part) != string::npos; };
+    Store store;
+    auto moved = store.SetSpaceProfileOnIo(root, "sp-lab", "Profile 1");
+    Expect(moved.ok && *moved.updated_global_patch.FindString("fromProfileId") == "Default" &&
+               *moved.updated_global_patch.FindString("fallbackSpaceId") == "sp-home" &&
+               moved.updated_global_patch.FindList("movedPins")->size() == 1,
+           "the move tells where from, what the old Profile falls back to and the pins that went");
+    const string old_disk = text("Default.json"), new_disk = text("Profile 1.json");
+    for (const char* part : {"f-lab", "f-lab-sub", "arch-lab", "pin-lab", "https://sub.test/"}) {
+      Expect(!has(old_disk, part) && has(new_disk, part), "all that is in the Space goes with it, on disk");
+    }
+    Expect(has(old_disk, "fav-home") && has(old_disk, "f-home") && has(old_disk, "pin-home") &&
+               has(new_disk, "fav-work") && has(new_disk, "f-work") && !has(new_disk, "fav-home"),
+           "Favorites and the other Spaces stay where they are");
+    Expect(*store.io_profiles_["Profile 1"].FindDict("tabMetaByUrl")->FindDict("https://both.test/")->FindString("spaceId") == "sp-work",
+           "an address the Profile has filed already stays as it is");
+    const base::ListValue* spaces = store.io_global_.FindList("spaces");
+    Expect(spaces->size() == 3 && *(*spaces)[1].GetIfDict()->FindString("id") == "sp-lab" &&
+               *(*spaces)[1].GetIfDict()->FindString("profileId") == "Profile 1" &&
+               *(*spaces)[1].GetIfDict()->FindString("icon") == "star",
+           "the Space keeps its place and its looks");
+    const base::ListValue* rules = store.io_global_.FindList("atcRules");
+    Expect(*(*rules)[0].GetIfDict()->FindString("targetProfileId") == "Profile 1" &&
+               *(*rules)[1].GetIfDict()->FindString("targetProfileId") == "Default",
+           "its Air Traffic Control rules follow it");
+    Expect(store.SetSpaceProfileOnIo(root, "sp-lab", "Profile 1").error == "same_profile" &&
+               store.SetSpaceProfileOnIo(root, "sp-none", "Profile 1").error == "space_not_found" &&
+               store.SetSpaceProfileOnIo(root, "sp-home", "Profile 1").error == "cannot_move_last_space",
+           "it is refused for the Profile it is in, for no Space and for a Profile's last one");
+    Expect(store.SetSpaceProfileOnIo(root, "sp-lab", "Default").ok && has(text("Default.json"), "f-lab-sub") &&
+               !has(text("Profile 1.json"), "f-lab"),
+           "it goes back the same way");
+    // (a write that fails changes nothing: the old Profile's file cannot be replaced)
+    const string whole_global = ReadFileText(dir / "global.json"), whole_to = text("Profile 1.json");
+    std::filesystem::remove(dir / "profiles" / "Default.json");
+    std::filesystem::create_directories(dir / "profiles" / "Default.json" / "in-the-way");
+    auto failed = store.SetSpaceProfileOnIo(root, "sp-lab", "Profile 1");
+    Expect(!failed.ok && ReadFileText(dir / "global.json") == whole_global && text("Profile 1.json") == whole_to &&
+               *(*store.io_global_.FindList("spaces"))[1].GetIfDict()->FindString("profileId") == "Default",
+           "a write that fails is rolled back");
+    std::filesystem::remove_all(dir / "profiles" / "Default.json");
+    // (a Profile that never saved anything gets a file for what it is given)
+    Expect(store.SetSpaceProfileOnIo(root, "sp-lab", "Profile 2").ok && has(text("Profile 2.json"), "pin-lab") &&
+               !has(text("Default.json"), "pin-lab"),
+           "a Profile with no file yet takes the Space");
   }
 
   // DeleteFolderOnIo removes a folder with its nested subfolders as they are

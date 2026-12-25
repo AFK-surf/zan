@@ -546,6 +546,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // Puts the Space back (ZanSharedStore::RestoreSpace), then its tabs.
   bool UndoDeleteSpace(const std::string& pid,
                        zan::DeleteSpaceUndoRecord record);
+  bool OpenTabsOfSpace(const std::string& pid,
+                       const zan::DeleteSpaceUndoRecord& record);
+  void OnSpaceLeftProfile(const base::DictValue& data, bool asked_here);
+  void OnSpaceProfileSet(const std::string& space_id,
+                         Profile* target,
+                         const base::DictValue& applied);
   void OnDeletedSpaceRestored(const std::string& pid,
                               zan::DeleteSpaceUndoRecord record,
                               const base::DictValue& applied);
@@ -952,6 +958,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
 
   base::CallbackListSubscription session_restored_subscription_;
   std::string active_space_id_;
+  // Whether this window is giving a Space to another Profile
+  // (`setSpaceProfile`): one at a time.
+  bool space_moving_ = false;
   std::string cached_favorites_profile_id_;
   bool folders_loaded_for_profile_ = false;
   base::ListValue cached_spaces_;

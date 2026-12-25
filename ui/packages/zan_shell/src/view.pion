@@ -1759,6 +1759,23 @@ fn sidebar_ctx_row(
     },
   )
   if sidebar_menu_arrows.try_untracked(parent) is Some(arrows) { arrows.add(row) }
+  if sidebar_menu_cascade.untracked(parent) is Some(cas) { row.on_pointer_moved(fn() { (cas.over_other)(row) }) |> ignore }
+}
+
+/// A row named `label` that opens the card of that name beside its menu (menu_cascade.pion; the card's rows:
+/// `MenuSubs`), a chevron at its end: it stays lit while the card is open.
+fn sidebar_ctx_opener(parent : view::View, label : String) -> Unit {
+  guard sidebar_menu_cascade.untracked(parent) is Some(cas) else { return }
+  let row = headless::button(
+    parent,
+    fn() { label },
+    fn(_e) -> Unit { (cas.show)(label, parent.tree.press_by_now() == Some(view::MenuBy::Keys)) },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() || cas.open.get() == label }, fn() { label }, fn() { "" }, None, opens=true, show_icon=false)
+    },
+  )
+  cas.opens_by(row, label)
+  if sidebar_menu_arrows.try_untracked(parent) is Some(arrows) { arrows.add(row) }
 }
 
 /// The Zoom row's wells: 20pt in a 24pt row, 8 - 2 = 6pt round, concentric with the row's own corner.
@@ -1990,7 +2007,7 @@ fn build_sidebar_context_menu(
       let w = store.sidebar_content_w(root)
       let h = root.window_h()
       (if w > 0.0 { w } else { 240.0 }, if h > 0.0 { h } else { 800.0 })
-    }, dismiss, keys_by=fn() { store.context_menu_kind.untracked() == "app" && menu_opener.v is Some((_, true)) }, measured=Some(fn(h) { store.measure_popup_opener(h) }), held_by=fn() { store.popup_holds_menu() }, extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
+    }, dismiss, keys_by=fn() { store.context_menu_kind.untracked() == "app" && menu_opener.v is Some((_, true)) }, measured=Some(fn(h) { store.measure_popup_opener(h) }), held_by=fn() { store.popup_holds_menu() }, subs=Some(zan_space_menu_subs(store, fn() { store.close_context_menu() }, None, fn() { store })), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
     // 2-3. An Essential's menu and a folder's saved link's (shared with the host's popup: context_menu.pion)
     build_essential_menu_rows(body, store, kind_by, target_by, fn() { store.close_context_menu() })
 
