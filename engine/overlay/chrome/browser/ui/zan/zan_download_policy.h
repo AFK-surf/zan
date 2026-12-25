@@ -58,6 +58,30 @@ struct ZanDownloadEventEffect {
   bool started = false;
 };
 
+// What Chromium knows of a download it may hold back.
+struct ZanDownloadHoldFacts {
+  ZanDownloadState state = ZanDownloadState::kInProgress;
+  bool insecure = false, silent_block = false;
+  // It waits for the user to accept its danger (only then may Keep be asked of
+  // Chromium, or `insecure`), and is of a kind chrome://downloads keeps on one press.
+  bool dangerous = false, one_press = false;
+  // It waits to be scanned, or for a password to be.
+  bool scan_prompt = false;
+  // A policy or a scan ended it.
+  bool blocked = false;
+};
+
+// ZanDownloadItemView::hold for it. What chrome://downloads puts behind a dialog
+// (known malware), a password or a review is left to that page.
+inline std::string_view DownloadHold(const ZanDownloadHoldFacts& facts) {
+  if (facts.silent_block) return "";
+  if (facts.state == ZanDownloadState::kInProgress) {
+    if (facts.insecure || (facts.dangerous && facts.one_press)) return "keep";
+    return facts.dangerous || facts.scan_prompt ? "review" : "";
+  }
+  return facts.state == ZanDownloadState::kInterrupted && facts.blocked ? "blocked" : "";
+}
+
 inline int ComputeDownloadItemPercent(ZanDownloadState state, int64_t rx, int64_t total) {
   if (state == ZanDownloadState::kComplete) return 100;
   if (total <= 0) return -1;
@@ -275,6 +299,8 @@ class ZanDownloadTracker {
   // settled.
   static void TellHold(TrackedItem& entry, ZanDownloadEventEffect& effect) {
     entry.start_toast_sent = true;
+    // (resumed into it, its end is still to be told)
+    if (entry.view.state == ZanDownloadState::kInProgress) entry.complete_toast_sent = false;
     effect.started = true;
     effect.toast_message = FormatDownloadHoldToast(entry.view.filename, entry.view.note);
   }

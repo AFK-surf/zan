@@ -455,7 +455,9 @@ class FakeDownloadItem : public download::DownloadItem {
   bool CanOpenDownload() override { return can_open; }
   bool CanShowInFolder() override { return can_show; }
   bool IsPaused() const override { return paused; }
-  bool IsDangerous() const override { return danger != download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS; }
+  bool IsDangerous() const override {  // (as DownloadItemImpl: a scan that failed is not one)
+    return danger != download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS && danger != download::DOWNLOAD_DANGER_TYPE_DEEP_SCANNED_FAILED;
+  }
   bool IsInsecure() const override { return insecure != InsecureDownloadStatus::SAFE; }
   download::DownloadDangerType GetDangerType() const override { return danger; }
   InsecureDownloadStatus GetInsecureDownloadStatus() const override { return insecure; }
@@ -796,6 +798,7 @@ int main() {
     check(Item::IN_PROGRESS, none, Item::InsecureDownloadStatus::SILENT_BLOCK, FailState::NO_FAILURE, "", "a silent block stays silent");
     check(Item::IN_PROGRESS, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_CONTENT, safe, FailState::NO_FAILURE, "review", "known malware is not kept on one press");
     check(Item::IN_PROGRESS, download::DOWNLOAD_DANGER_TYPE_PROMPT_FOR_SCANNING, safe, FailState::NO_FAILURE, "review", "one to be scanned");
+    check(Item::IN_PROGRESS, download::DOWNLOAD_DANGER_TYPE_DEEP_SCANNED_FAILED, safe, FailState::NO_FAILURE, "", "one Chromium does not wait for: Keep would be a CHECK");
     check(Item::INTERRUPTED, none, safe, FailState::FILE_BLOCKED, "blocked", "a policy's block");
     check(Item::INTERRUPTED, none, safe, FailState::FILE_VIRUS_INFECTED, "blocked", "a scan's block");
     check(Item::INTERRUPTED, none, safe, FailState::NETWORK_FAILED, "", "a lost connection is not one");
