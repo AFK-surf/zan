@@ -6,7 +6,7 @@ import "view"
 extern "C" fn shell_parent() -> Ptr = "zan_remote_parent"
 extern "C" fn shell_platform() -> Int = "zan_remote_platform"
 extern "C" fn report_card(wid : Int, x : Double, y : Double, w : Double, h : Double, alpha : Int, left : Double, top : Double, right : Double, bottom : Double) -> Unit = "zan_remote_card"
-extern "C" fn set_backdrop_rect(wid : Int, x : Double, y : Double, w : Double, h : Double, radius : Double) -> Int = "zan_remote_set_backdrop_rect"
+extern "C" fn set_backdrop_rect(wid : Int, side : Int, x : Double, y : Double, w : Double, h : Double, radius : Double) -> Int = "zan_remote_set_backdrop_rect"
 extern "C" fn set_backdrop_appearance(wid : Int, mode : Int) -> Int = "zan_remote_set_backdrop_appearance"
 extern "C" fn set_backdrop_opacity(wid : Int, opacity : Double) -> Int = "zan_remote_set_backdrop_opacity"
 
@@ -36,7 +36,10 @@ fn install_shell_host() -> Unit {
     present(buf, n, r, g, b)
   }
   h.set_window_backdrop_rect = Some(fn(x, y, w, hh, radius) {
-    set_backdrop_rect(backdrop_surface_id(), x, y, w, hh, radius) != 0
+    set_backdrop_rect(backdrop_surface_id(), 0, x, y, w, hh, radius) != 0
+  })
+  zan_side_backdrop.v = Some(fn(x, y, w, hh, radius) {
+    set_backdrop_rect(backdrop_surface_id(), 1, x, y, w, hh, radius) != 0
   })
   h.set_window_backdrop_appearance = Some(fn(mode) {
     set_backdrop_appearance(backdrop_surface_id(), mode) != 0

@@ -768,8 +768,7 @@ fn build_site_controls_popup_card(
       })
       card.focusable(true, keys=0).tab_stop(fn() { card.focused() }) |> ignore
       if own_window {
-        store.popup.app_menu_escape.v = Some(fn() { site_info_escape(card_store, card.tree) })
-        card.owns(fn() { store.popup.app_menu_escape.v = None }) |> ignore
+        store.popup.escape_by(card, fn() { site_info_escape(card_store, card.tree) })
         card.reacts(fn() { card.focus_within() }, fn(within) {
           if !within {
             if signals::untracked(keys_by) { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }

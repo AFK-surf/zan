@@ -70,21 +70,21 @@ test "App menu cascading layout keeps main card at 0px drift across right expand
   let area = PopupRect::{ x: 0, y: 0, w: 920, h: 720 }
   // 1. Left side of display: expands right, bounds.x unchanged, main card screen coords unchanged.
   let left_anchor = PopupRect::{ x: 8, y: 40, w: 0, h: 0 }
-  guard app_menu_popup_layout(area, left_anchor, 320, false, 0, 0) is Some(closed) else { panic("closed layout") }
-  guard app_menu_popup_layout(area, left_anchor, 320, true, 240, 220) is Some(expanded) else { panic("expanded layout") }
+  guard menu_cascade_layout(area, left_anchor, APP_MENU_CARD_W, 320, false, APP_MENU_SUB_W, 0, 0, APP_MENU_SHADOW) is Some(closed) else { panic("closed layout") }
+  guard menu_cascade_layout(area, left_anchor, APP_MENU_CARD_W, 320, true, APP_MENU_SUB_W, 240, 220, APP_MENU_SHADOW) is Some(expanded) else { panic("expanded layout") }
   debug_assert(!expanded.flipped_left, "fits on the right")
   debug_assert(expanded.main_card_x == closed.main_card_x && expanded.main_card_y == closed.main_card_y, "0px drift on right expand")
   debug_assert(expanded.bounds.x == closed.bounds.x, "right expand keeps bounds.x unchanged")
-  debug_assert(expanded.sub_card_x == closed.main_card_x + APP_MENU_CARD_W - APP_MENU_OVERLAP, "4pt overlap on right")
+  debug_assert(expanded.sub_card_x == closed.main_card_x + APP_MENU_CARD_W - PAGE_MENU_SUB_OVERLAP.to_int(), "4pt overlap on right")
   debug_assert(expanded.bounds.w > closed.bounds.w, "popup widens to hold submenu")
 
   // 2. Near right edge: flips left, bounds.x shifts left while main_card_x stays identical (0px screen drift).
   let right_anchor = PopupRect::{ x: 680, y: 40, w: 0, h: 0 }
-  guard app_menu_popup_layout(area, right_anchor, 320, false, 0, 0) is Some(r_closed) else { panic("right closed") }
-  guard app_menu_popup_layout(area, right_anchor, 320, true, 240, 220) is Some(r_flipped) else { panic("right flipped") }
+  guard menu_cascade_layout(area, right_anchor, APP_MENU_CARD_W, 320, false, APP_MENU_SUB_W, 0, 0, APP_MENU_SHADOW) is Some(r_closed) else { panic("right closed") }
+  guard menu_cascade_layout(area, right_anchor, APP_MENU_CARD_W, 320, true, APP_MENU_SUB_W, 240, 220, APP_MENU_SHADOW) is Some(r_flipped) else { panic("right flipped") }
   debug_assert(r_flipped.flipped_left, "flips left near right edge")
   debug_assert(r_flipped.main_card_x == r_closed.main_card_x && r_flipped.main_card_y == r_closed.main_card_y, "0px drift on left flip")
-  debug_assert(r_flipped.sub_card_x == r_closed.main_card_x - APP_MENU_SUB_W + APP_MENU_OVERLAP, "4pt overlap on left")
+  debug_assert(r_flipped.sub_card_x == r_closed.main_card_x - APP_MENU_SUB_W + PAGE_MENU_SUB_OVERLAP.to_int(), "4pt overlap on left")
   debug_assert(r_flipped.bounds.x < r_closed.bounds.x, "bounds.x shifts left for flipped submenu")
   let main_in_win_x = r_flipped.main_card_x - r_flipped.bounds.x
   debug_assert(r_flipped.bounds.x + main_in_win_x == r_closed.main_card_x, "screen x of main card is invariant")
@@ -92,11 +92,11 @@ test "App menu cascading layout keeps main card at 0px drift across right expand
   // 3. Narrow work_area where neither side fits without overlap: pick the side with smaller horizontal overlap.
   let narrow = PopupRect::{ x: 0, y: 0, w: 2 * APP_MENU_CARD_W + 2, h: 720 }
   let narrow_left_anchor = PopupRect::{ x: 8, y: 40, w: 0, h: 0 }
-  guard app_menu_popup_layout(narrow, narrow_left_anchor, 320, true, 240, 220) is Some(nl) else { panic("narrow left") }
+  guard menu_cascade_layout(narrow, narrow_left_anchor, APP_MENU_CARD_W, 320, true, APP_MENU_SUB_W, 240, 220, APP_MENU_SHADOW) is Some(nl) else { panic("narrow left") }
   debug_assert(!nl.flipped_left && nl.main_card_x == 8 && nl.sub_card_x == 202,
     "narrow area (main x=8): right clamped x=202 (14pt overlap) beats left x=8 (208pt overlap)")
   let narrow_right_anchor = PopupRect::{ x: 202, y: 40, w: 0, h: 0 }
-  guard app_menu_popup_layout(narrow, narrow_right_anchor, 320, true, 240, 220) is Some(nr) else { panic("narrow right") }
+  guard menu_cascade_layout(narrow, narrow_right_anchor, APP_MENU_CARD_W, 320, true, APP_MENU_SUB_W, 240, 220, APP_MENU_SHADOW) is Some(nr) else { panic("narrow right") }
   debug_assert(nr.flipped_left && nr.main_card_x == 202 && nr.sub_card_x == 8,
     "narrow area (main x=202): left clamped x=8 (14pt overlap) beats right x=202 (208pt overlap)")
 }

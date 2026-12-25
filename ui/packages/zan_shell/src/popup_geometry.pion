@@ -42,7 +42,6 @@ fn popup_placement(area : PopupRect, anchor : PopupRect, card_w : Int, card_h : 
 let APP_MENU_CARD_W : Int = 208
 let APP_MENU_SUB_W : Int = 208
 let APP_MENU_SHADOW : Int = 8
-let APP_MENU_OVERLAP : Int = 4
 /// Shadow margin around a single-card native popup menu (Space/Tab/Folder/Essential/Download).
 /// 52pt clears macOS 26/27 NSGlassEffectView's size-scaled SDF drop shadow even for tall menus
 /// (11-row 196x313pt Tab menu reaches ~48pt bottom / ~40pt right / ~32pt top over #FFFFFF)
@@ -51,7 +50,7 @@ let POPUP_MENU_SHADOW : Int = 52
 let POPUP_MENU_SHADOW_D : Double = 52.0
 
 #derive(Eq)
-pub struct AppMenuPopupLayout {
+pub struct MenuCascadeLayout {
   bounds : PopupRect
   main_card_x : Int
   main_card_y : Int
@@ -60,26 +59,29 @@ pub struct AppMenuPopupLayout {
   flipped_left : Bool
 }
 
-/// Computes the union popup window bounds and both cards' absolute (sidebar-local DIP) coordinates for the cascading
-/// app menu. Expanding or collapsing the `More Tools` submenu never moves `main_card_x` / `main_card_y` (0px drift):
-/// when the right side fits inside `area`, `bounds` widens to the right; near the right edge, the submenu flips to the
-/// left of the main card and `bounds.x` shifts left while the main card's in-window x offset increases identically.
-fn app_menu_popup_layout(
+/// The union popup window bounds and both cards' absolute (sidebar-local DIP) coordinates for a menu `card_w` wide and
+/// the card of `sub_w` a row of it opens (menu_cascade.pion). Opening or closing the second never moves `main_card_x` /
+/// `main_card_y` (0px drift): when the right side fits inside `area`, `bounds` widens to the right; near the right edge,
+/// the second card flips to the left of the first and `bounds.x` shifts left while the first card's in-window x offset
+/// increases identically.
+fn menu_cascade_layout(
   area : PopupRect,
   anchor : PopupRect,
+  card_w : Int,
   main_h : Int,
   sub_open : Bool,
+  sub_card_w : Int,
   sub_h : Int,
   sub_row_y : Int,
-) -> Option[AppMenuPopupLayout] {
-  guard popup_placement(area, anchor, APP_MENU_CARD_W, main_h, APP_MENU_SHADOW) is Some(base) else { return None }
-  let shadow = APP_MENU_SHADOW
+  shadow : Int,
+) -> Option[MenuCascadeLayout] {
+  guard popup_placement(area, anchor, card_w, main_h, shadow) is Some(base) else { return None }
   let main_w = base.w - 2 * shadow
   let main_card_h = base.h - 2 * shadow
   let main_card_x = base.x + shadow
   let main_card_y = base.y + shadow
   if !sub_open || sub_h <= 0 {
-    return Some(AppMenuPopupLayout::{
+    return Some(MenuCascadeLayout::{
       bounds: base,
       main_card_x,
       main_card_y,
@@ -90,12 +92,12 @@ fn app_menu_popup_layout(
   }
   let max_card_w = (area.w - 2 * shadow).max(1)
   let max_card_h = (area.h - 2 * shadow).max(1)
-  let sub_w = APP_MENU_SUB_W.min(max_card_w)
+  let sub_w = sub_card_w.min(max_card_w)
   let eff_sub_h = sub_h.min(max_card_h)
   let min_x = area.x + shadow
   let max_x = (area.x + area.w - shadow - sub_w).max(min_x)
-  let right_x = main_card_x + main_w - APP_MENU_OVERLAP
-  let left_x = main_card_x - sub_w + APP_MENU_OVERLAP
+  let right_x = main_card_x + main_w - PAGE_MENU_SUB_OVERLAP.to_int()
+  let left_x = main_card_x - sub_w + PAGE_MENU_SUB_OVERLAP.to_int()
   let fits_right = right_x + sub_w + shadow <= area.x + area.w
   let fits_left = left_x >= min_x
   let (flipped_left, sub_card_x) = if fits_right {
@@ -115,7 +117,7 @@ fn app_menu_popup_layout(
   let win_t = (main_card_y.min(sub_card_y) - shadow).max(area.y)
   let win_r = ((main_card_x + main_w).max(sub_card_x + sub_w) + shadow).min(area.x + area.w)
   let win_b = ((main_card_y + main_card_h).max(sub_card_y + eff_sub_h) + shadow).min(area.y + area.h)
-  Some(AppMenuPopupLayout::{
+  Some(MenuCascadeLayout::{
     bounds: PopupRect::{ x: win_l, y: win_t, w: (win_r - win_l).max(1), h: (win_b - win_t).max(1) },
     main_card_x,
     main_card_y,
