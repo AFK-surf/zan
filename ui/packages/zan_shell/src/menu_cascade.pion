@@ -15,9 +15,12 @@ import "view"
 let MENU_CASCADE_OPEN_MS : Double = 150.0
 
 /// How long the host's window keeps the room of a card that closed (two frames at 60 Hz, to be sure of one).
+/// Zan's own host sizes that window (`update_popup_bounds`) and does not tell when a frame drawn for the old size has left
+/// the screen: a guess, until it does.
 let MENU_CASCADE_SHRINK_MS : Double = 34.0
 
 /// How long an open card waits unseen for the host's window to have room for it.
+/// (`fits` shows it as soon as there is; this is for a window the host never makes that large.)
 let MENU_CASCADE_ROOM_MS : Double = 120.0
 
 /// The cascade of one open menu, made with it. (`Ref`s hold node ids, never a View.)

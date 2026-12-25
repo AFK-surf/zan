@@ -270,7 +270,8 @@ static void zan_lay_backdrop(ZanRemoteBox *box, int n, NSRect place, CGFloat r) 
 // A window's own material is laid at once: its card unfolds over it. One beside it opens and closes whole, and what is
 // drawn reaches the screen later than a view does, by as much as the GPU is behind: laid at once, its words would stand
 // without their card. It waits for the frame drawn with the change to be handed to the compositor (retire). A frame
-// that does not come (nothing left to draw) holds it for kSideBackdropWaitNs.
+// that does not come (nothing left to draw), or is canceled with none after it, holds it for kSideBackdropWaitNs.
+// (This host's own pairing of a view with a frame: Invar's remote host tells it of each frame, by serial, and has no view.)
 static const int64_t kSideBackdropWaitNs = 250 * NSEC_PER_MSEC;
 
 static void zan_side_apply(ZanSideBackdrop *side) {
@@ -279,13 +280,24 @@ static void zan_side_apply(ZanSideBackdrop *side) {
   if (change) change();
 }
 
-static void zan_side_change(ZanSideBackdrop *side, void (^change)(void)) {
-  side.change = change;
+static void zan_side_wait(ZanSideBackdrop *side) {
   side.serial = 0;
   void (^told)(void) = side.change;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kSideBackdropWaitNs), dispatch_get_main_queue(), ^{
     if (side.change == told && !side.serial) zan_side_apply(side);
   });
+}
+
+static void zan_side_change(ZanSideBackdrop *side, void (^change)(void)) {
+  side.change = change;
+  zan_side_wait(side);
+}
+
+// The frame a change waits for is not drawn: the next one is, or the wait runs out.
+static void zan_side_canceled(ZanRemoteLease k) {
+  ZanRemoteBox *box = k.surface < ZAN_MAX_SURFACES ? boxes[k.surface] : nil;
+  for (ZanSideBackdrop *side in box.sides.allValues)
+    if (side.change && side.serial && side.serial == k.serial) zan_side_wait(side);
 }
 
 static void zan_side_drawn(ZanRemoteLease k) {
@@ -301,10 +313,13 @@ int zan_remote_set_backdrop_rect(int wid, int n, double x, double y, double w, d
   ZanSideBackdrop *side = n ? box.sides[@(n)] : nil;
   if (!(w > 0.0 && h > 0.0)) {
     if (!n) [box removeMainBackdropView];
-    else if (side) zan_side_change(side, ^{
-      [side.view removeFromSuperview];
-      side.view = nil;
-    });
+    else if (side) {
+      __weak ZanSideBackdrop *gone = side;  // (which holds the change)
+      zan_side_change(side, ^{
+        [gone.view removeFromSuperview];
+        gone.view = nil;
+      });
+    }
     return 1;
   }
   NSWindow *win = box.window;
@@ -320,7 +335,8 @@ int zan_remote_set_backdrop_rect(int wid, int n, double x, double y, double w, d
     box.sides[@(n)] = side = [ZanSideBackdrop new];
   }
   // (nothing for a box taken down meanwhile, or one its sides were taken from)
-  zan_side_change(side, ^{ if (boxes[wid].sides[@(n)] == side) zan_lay_backdrop(boxes[wid], n, place, r); });
+  __weak ZanSideBackdrop *mine = side;
+  zan_side_change(side, ^{ if (mine && boxes[wid].sides[@(n)] == mine) zan_lay_backdrop(boxes[wid], n, place, r); });
   return 1;
 }
 
@@ -513,7 +529,8 @@ static void retire(ZanRemoteLease k, int canceled) {
     zan_diag_remote(k.surface, 0, ++sequence, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000);
 #endif
   iv_remote_retire(&l, canceled ? IV_CANCELED : IV_RELEASED);
-  if (!canceled) zan_side_drawn(k);
+  if (canceled) zan_side_canceled(k);
+  else zan_side_drawn(k);
 }
 
 static uint64_t presented(ZanRemoteLease k) {

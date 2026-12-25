@@ -7,8 +7,7 @@ import "view"
 
 fn mvm_open(n : Int, calls : Array[String]) -> (SidebarStore, ui::Tester) {
   let store = SidebarStore::new(5810, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
-  // (going round from the last of 60 folders to the first puts another in each of the 29 rows in sight, in one frame)
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=640.0, h=700.0, theme=lg::ui_theme, fanout_limit=if n > 20 { 128 } else { 64 })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=640.0, h=700.0, theme=lg::ui_theme, fanout_limit=64)
   store.apply_snapshot(fm_snapshot(folders=n))
   t.draw()
   let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
