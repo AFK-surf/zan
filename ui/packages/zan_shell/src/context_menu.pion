@@ -161,7 +161,9 @@ pub fn build_context_menu_surface(
         Some(of) if menu_has_cards(signals::untracked(kind_by)) => {
           let cas = menu_cascade(layer, popup_state)
           let est = fn(key : String) -> Double { menu_rows_h((of.count)(key, target)) }
-          Some((cas, of, cas.places(layer, popup_state, update_popup_bounds, 196, 196, shadow_pad.to_int(), est, area_by, menu_w_by, fn() { hung_at(cas.main_h.get()) }, roomy=true, deep=menu_cards_deep(signals::untracked(kind_by)))))
+          let kind = signals::untracked(kind_by)
+          let levels = signals::computed(fn(_prev) -> Int { menu_cards_levels(store, kind, fn() { target }) })
+          Some((cas, of, cas.places(layer, popup_state, update_popup_bounds, 196, 196, shadow_pad.to_int(), est, area_by, menu_w_by, fn() { hung_at(cas.main_h.get()) }, roomy=true, levels=fn() { levels.get() })))
         }
         _ => None
       }
@@ -243,7 +245,9 @@ pub fn build_context_menu_surface(
             .clips(view::Live::Is(true))
             .rigid()
             reveal(sc_wrap)
-            let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
+            let scroll = view::Scroll::new()
+            if cascade is Some((cas, _, _)) { cas.follows_scroll(sc_wrap, scroll) }
+            let _ = shell_ui::shell_scroll_box(sc_wrap, scroll=scroll, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
               let _ = body.gap(view::Live::Is(CTX_ROW_GAP))
 
               build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by, action_store~, field_close~)
@@ -260,8 +264,6 @@ pub fn build_context_menu_surface(
 /// The menus with rows that open a card beside them: a Space's, a tab's, a selection's.
 fn menu_has_cards(kind : String) -> Bool { kind == "space" || kind == "tab" || kind == "tabs" }
 
-/// Whether the rows of those cards open cards too.
-fn menu_cards_deep(kind : String) -> Bool { kind != "space" }
 
 fn context_menu_escape(store : SidebarStore, kind : String, dismiss : (Bool) -> Unit) -> Unit {
   // (a card the menu's row opened beside it closes first)

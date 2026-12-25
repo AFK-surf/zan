@@ -244,7 +244,7 @@ fn SidebarStore::submit_popup_if_ready(self : SidebarStore, req : PopupAttempt) 
   guard !req.submitted && self.context_menu_kind.untracked() == req.kind &&
       self.context_menu_target_id.untracked() == req.target && req.area is Some(area) &&
       popup_placement(area, req.anchor, card_w, req.card_height, shadow, prefer_above=req.kind == "create") is Some(base) else { return }
-  let bounds = if menu_has_cards(req.kind) { menu_cards_window(area, base, card_w, shadow, menu_cards_deep(req.kind)) } else { base }
+  let bounds = if menu_has_cards(req.kind) { menu_cards_window(area, base, card_w, shadow, signals::untracked(fn() { menu_cards_levels(self, req.kind, fn() { req.target }) })) } else { base }
   req.submitted = true
   (self.invoke)("popupOpen", popup_open_json(req.id, req.id, req.kind, req.target,
     req.keyboard, req.anchor, bounds))

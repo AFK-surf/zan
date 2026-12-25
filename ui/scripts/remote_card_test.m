@@ -24,6 +24,13 @@ static ZanRemoteBox *make_box(int sid, double w, double h, double scale) {
   return b;
 }
 
+// Runs the main loop until every side wait asked for before this has run out.
+static void side_waits_run_out(void) {
+  __block BOOL out = NO;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kSideBackdropWaitNs + 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ out = YES; });
+  while (!out) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+}
+
 int main(void) {
   @autoreleasepool {
     ZanRemoteBox *box = make_box(1, 1440, 840, 2.0);
@@ -118,8 +125,8 @@ int main(void) {
     zan_remote_card(1, 420, 140, 600, 120, 0, 96, 80, 96, 100);
     assert(box.region.height == r_small.height && box.highWaterRegion.height == r_small.height);
 
-    // 10. A side card's material goes with the frame drawn with it; its frame canceled, with the next one, or without
-    //     any once the wait runs out.
+    // 10. A side card's material goes with the frame drawn with it; its frame canceled, with a later one, on its way
+    //     already or not, or without any once a wait from then on runs out.
     __block int laid = 0;
     ZanSideBackdrop *side = [ZanSideBackdrop new];
     box.sides = [NSMutableDictionary dictionaryWithObject:side forKey:@1];
@@ -127,14 +134,17 @@ int main(void) {
     zan_side_change(side, ^{ laid++; });
     side.serial = 7;
     zan_side_canceled(frame);
-    assert(!laid && side.change && !side.serial);
-    side.serial = frame.serial = 8;
+    assert(!laid && side.change);
+    frame.serial = 8;
     zan_side_drawn(frame);
     assert(laid == 1 && !side.change);
     zan_side_change(side, ^{ laid++; });
     side.serial = frame.serial = 9;
+    side_waits_run_out();
+    assert(laid == 1 && side.change);  // (a frame on its way is waited for, however late)
     zan_side_canceled(frame);
-    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
+    assert(laid == 1);
+    side_waits_run_out();
     assert(laid == 2 && !side.change);
 
     // 11. One dropped with its change still waiting is let go of.
@@ -144,10 +154,11 @@ int main(void) {
       box.sides = [NSMutableDictionary dictionaryWithObject:closing forKey:@1];
       zan_remote_set_backdrop_rect(1, 1, 0, 0, 0, 0, 0);
       assert(closing.change);
+      closing.serial = 10;  // (a frame that never comes back: nothing lays the change)
       dropped = closing;
       box.sides = nil;
     }
-    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
+    @autoreleasepool { side_waits_run_out(); }
     assert(!dropped);
 
     boxes[1] = nil;
