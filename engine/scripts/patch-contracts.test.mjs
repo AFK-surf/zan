@@ -1901,6 +1901,11 @@ function assertMixedDrmTabHooksContract(prefs, view, cmds) {
     goFwdGuard,
     "if (zan::DrmTabGoForward(tab->GetContents()))",
   );
+  inOrder(
+    goFwdBrowser,
+    "if (zan::DrmTabGoForward(tab->GetContents()))",
+    "tab->GetContents()->GetController().GoForward();",
+  );
   const goFwdWc = after(cmds, "void GoForward(content::WebContents*");
   inOrder(
     goFwdWc,
@@ -1997,6 +2002,16 @@ test("removing or weakening Mixed DRM Tab command hooks fails the contract", () 
     )],
     // GoForward(BrowserWindowInterface*) & GoForward(WebContents*) & Stop
     [prefs, view, cmds.replace("if (zan::DrmTabGoForward(tab->GetContents()))", "if (false)")],
+    [prefs, view, cmds.replace(
+      "    if (zan::DrmTabGoForward(tab->GetContents())) {\n" +
+      "      return;\n" +
+      "    }\n" +
+      "    tab->GetContents()->GetController().GoForward();",
+      "    tab->GetContents()->GetController().GoForward();\n" +
+      "    if (zan::DrmTabGoForward(tab->GetContents())) {\n" +
+      "      return;\n" +
+      "    }",
+    )],
     [prefs, view, cmds.replace("if (zan::DrmTabGoForward(web_contents))", "if (false)")],
     [prefs, view, cmds.replace("zan::DrmTabStop(wc)", "false")],
   ];

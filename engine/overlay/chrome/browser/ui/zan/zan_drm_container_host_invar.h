@@ -95,19 +95,20 @@ enum DrmInvarUnsupportedBit : uint32_t {
   kDrmInvarNoCookieReconcile = 1u << 11,
 };
 inline constexpr uint32_t kDrmInvarUnsupported = (1u << 12) - 1;
-// What the macOS WKWebView host does not yet do at the pinned Invar revision
-// (`ui/deps.env` `f239e912`). That revision already provides WKWebView hidden
-// load, mute, focus, and renderer_exited primitives, so those four bits are
-// cleared here; however, they are not yet wired and verified end-to-end
-// through `drm_container_surface.pion` and the macOS production container
-// host, and shortcuts, back/forward, and cookie wiring remain unfinished, so
-// `kDrmInvarMacUnsupported` still keeps the master switch off until every
-// blocking bit is wired and verified on a real macOS host.
+// What the macOS WKWebView host does not yet do on `DrmInvarContainerHost` at
+// the `invar` revision pinned in `ui/deps.env`. Strictly follows
+// `docs/mixed-drm-tab.md` section 6 ("clear a bit only after end-to-end
+// verification"): hidden load, mute, focus, and renderer crash are kept set
+// here because they have not been wired and verified end-to-end through
+// `DrmInvarContainerHost`, and the macOS production path has moved to
+// `DrmWebViewContainerHost` / `iv_webview.h`. `kDrmInvarMacUnsupported`
+// therefore keeps the master switch off.
 inline constexpr uint32_t kDrmInvarMacUnsupported =
-    kDrmInvarNoBypassCacheReload | kDrmInvarNoCommittedUrl |
-    kDrmInvarNoAudible | kDrmInvarNoShortcuts | kDrmInvarNoCookieReport |
-    kDrmInvarNoUnspecifiedSameSite | kDrmInvarNoBackForward |
-    kDrmInvarNoCookieReconcile;
+    kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoFocus |
+    kDrmInvarNoRendererCrash | kDrmInvarNoBypassCacheReload |
+    kDrmInvarNoCommittedUrl | kDrmInvarNoAudible | kDrmInvarNoShortcuts |
+    kDrmInvarNoCookieReport | kDrmInvarNoUnspecifiedSameSite |
+    kDrmInvarNoBackForward | kDrmInvarNoCookieReconcile;
 // Those of them the container may not be turned on with: while any of these
 // is in a platform's unsupported mask, the master switch stays off. The rest
 // are lesser service the switch may be on with, each said in the contract as
@@ -162,9 +163,11 @@ inline constexpr DrmHostShortcut ClassifyWindowsDrmKey(std::string_view key,
 
 // Classifies a key event forwarded by a macOS WKWebView into a browser
 // shortcut. Accepted `key` vocabulary: AppKit `charactersIgnoringModifiers`
-// single characters (including `0x19` `NSBackTabCharacter` and `'\t'`) and
-// DOM `"Tab"`. Cmd+key delegates to `ClassifyDrmHostShortcut`; without Cmd,
-// only Ctrl+Tab / Ctrl+Shift+Tab (including `0x19`) switch tabs.
+// single characters (non-Latin layouts must pass the Latin character for the
+// physical key, e.g. `'w'`/`'t'`/`'l'`/`'r'` for `Cmd+W/T/L/R` under a
+// Cyrillic layout; including `0x19` `NSBackTabCharacter` and `'\t'`) and DOM
+// `"Tab"`. Cmd+key delegates to `ClassifyDrmHostShortcut`; without Cmd, only
+// Ctrl+Tab / Ctrl+Shift+Tab (including `0x19`) switch tabs.
 inline constexpr DrmHostShortcut ClassifyMacDrmKey(std::string_view key,
                                                    bool cmd,
                                                    bool ctrl,

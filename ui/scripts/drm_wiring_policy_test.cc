@@ -1142,6 +1142,41 @@ void TestAdversarialContainerNavigationPriorityVsRootFallback() {
         "adv6: root Stop still handled by container");
 }
 
+void TestDisplaySnapshotCanGoBackForwardTruthTable() {
+  // Full 2x2 truth table on directly constructed DrmDisplaySnapshot:
+  // (in_container in {false, true}) x (can_go_back/forward in {false, true}).
+  for (const bool in_container : {false, true}) {
+    for (const bool can_nav : {false, true}) {
+      DrmDisplaySnapshot snap;
+      snap.in_container = in_container;
+      snap.can_go_back = can_nav;
+      snap.can_go_forward = can_nav;
+
+      const std::optional<bool> back = DrmTabSnapshotCanGoBack(snap);
+      const std::optional<bool> fwd = DrmTabSnapshotCanGoForward(snap);
+
+      if (!in_container) {
+        check(!back.has_value(),
+              "truth table: in_container=false always returns nullopt for back");
+        check(!fwd.has_value(),
+              "truth table: in_container=false always returns nullopt for forward");
+      } else {
+        if (can_nav) {
+          check(back == std::optional<bool>(true),
+                "truth table: in_container=true, can_go_back=true -> true");
+          check(fwd == std::optional<bool>(true),
+                "truth table: in_container=true, can_go_forward=true -> true");
+        } else {
+          check(!back.has_value(),
+                "truth table: in_container=true, can_go_back=false -> nullopt");
+          check(fwd == std::optional<bool>(false),
+                "truth table: in_container=true, can_go_forward=false -> false");
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1157,6 +1192,7 @@ int main() {
   TestAdversarialLeavingLoadRejectsNonHttpSchemes();
   TestAdversarialPendingUnstartedBeforeUnloadCancelAndRetry();
   TestAdversarialContainerNavigationPriorityVsRootFallback();
+  TestDisplaySnapshotCanGoBackForwardTruthTable();
   TestPlanDrmLeavingLoad();
   TestParkingMuteState();
   TestCookieConversion();
