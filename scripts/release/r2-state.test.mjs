@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   CF_R2_OBJECT_NOT_FOUND_CODE,
   DEFAULT_MAX_CROSS_ENGINE_BASES,
+  WIN_INSTALL_LAYOUT,
   buildR2ObjectRequest,
   drillFullSize,
   ensureR2BucketIdempotent,
@@ -13,6 +14,7 @@ import {
   parseMaxCrossEngineBases,
   probeR2Object,
   selectDeltaBaseVersions,
+  shouldGenerateDeltaForBase,
   updaterTakesDelta,
 } from "./r2-state.mjs";
 
@@ -288,4 +290,17 @@ test("a delta is published by the archive's 4/5 rule and counts for the drill by
       assert.equal(updaterTakesDelta(delta, full), delta > 0 && delta < cutoff, `delta ${delta} of ${full}`);
     }
   }
+});
+
+test("ADR-011: shouldGenerateDeltaForBase skips win32-x64 for legacy and v2 bases while keeping darwin-arm64 and v1 bases", () => {
+  const legacyBase = { version: "0.5.14", platforms: { "darwin-arm64": {}, "win32-x64": {} } };
+  const v2Base = { version: "0.5.14", winInstallLayout: "machine-versioned-v2" };
+  const fixedBase = { version: "0.5.15", winInstallLayout: WIN_INSTALL_LAYOUT };
+
+  assert.equal(shouldGenerateDeltaForBase(legacyBase, "win32-x64"), false);
+  assert.equal(shouldGenerateDeltaForBase(legacyBase, "darwin-arm64"), true);
+  assert.equal(shouldGenerateDeltaForBase(v2Base, "win32-x64"), false);
+  assert.equal(shouldGenerateDeltaForBase(v2Base, "darwin-arm64"), true);
+  assert.equal(shouldGenerateDeltaForBase(fixedBase, "win32-x64"), true);
+  assert.equal(shouldGenerateDeltaForBase(fixedBase, "darwin-arm64"), true);
 });

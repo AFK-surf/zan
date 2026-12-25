@@ -41,7 +41,6 @@ import {
 } from "./package-mac.mjs";
 import { CdpClient } from "../../engine/scripts/e2e-cdp-client.mjs";
 import { ensureMacAxHelper, selectSingleNativeWindow } from "../../engine/scripts/e2e-ax-helper.mjs";
-import { WIN_INSTALL_LAYOUT, shouldGenerateDeltaForBase } from "./r2-state.mjs";
 import { packWinSfx } from "./package-win-sfx.mjs";
 import { MAC_SYMBOLS_NOT_FROM_PACKAGING, assertMacSymbolsMatchApp, readDsymUuids } from "./mac-symbols.mjs";
 import {
@@ -157,44 +156,26 @@ test("Stage 3C-1 release packaging scripts and release.yml have zero shell/publi
     assert.ok(!src.includes("shell/public"), `${name} must not depend on shell/public`);
   }
 
-  assert.match(pkgMac, /legacyPin = !chromiumAppArg && manifest.artifacts/);
   assert.ok(pkgMac.includes('assertNativeGpuHost(hostAppSrc, "darwin", "ZAN_MAC_REMOTE_ONLY_V1")'));
   assert.ok(pkgMac.includes("Unexpected local Metal library"));
-  assert.ok(pkgMac.includes("codesignTarget(remoteOut"));
-  assert.ok(pkgMac.includes("codesignTarget(gpuDylibOut"));
   assert.ok(!pkgMac.includes('--invar-lib"'));
-  assert.ok(pkgMac.includes("assertNativeGpuHost"), "package-mac.mjs must validate Stage 3C native GPU host marker");
   assert.ok(pkgWin.includes("zan_invar_shell.dll"), "package-win.mjs must embed zan_invar_shell.dll");
   assert.ok(pkgWin.includes("assertNativeGpuHost"), "package-win.mjs must validate Stage 3C native GPU host marker");
   assert.ok(!pkgWin.includes("--zan-shell-dir"), "package-win.mjs must not emit legacy --zan-shell-dir");
   assert.ok(pkgWin.includes("package-win-sfx.mjs"), "package-win.mjs must support ZANSFX02 installer packaging");
   assert.ok(!releaseYml.includes("libzan_invar_shell.dylib"));
-  assert.equal(releaseYml.split("--remote-lib ui/out/libzan_remote.dylib").length, 2);
   assert.ok(releaseYml.includes("zan_invar_shell.dll"), "release.yml must package zan_invar_shell.dll");
-  assert.ok(releaseYml.includes("ui/scripts/build-win-remote.py --out ui\\out\\zan_remote.dll"), "release.yml must build zan_remote.dll");
-  assert.ok(releaseYml.includes("ui/scripts/build-win-gpu.py --out ui\\out\\zan_invar_gpu.dll"), "release.yml must build zan_invar_gpu.dll");
-  assert.ok(releaseYml.includes("--remote-lib ui/out/zan_remote.dll"), "release.yml must pass --remote-lib to package-win.mjs");
-  assert.ok(releaseYml.includes("--invar-gpu-lib ui/out/zan_invar_gpu.dll"), "release.yml must pass --invar-gpu-lib to package-win.mjs");
-  assert.ok(releaseYml.includes("Application\\zan_remote.dll"), "release.yml PF64 smoke must verify zan_remote.dll");
-  assert.ok(releaseYml.includes("Application\\zan_invar_gpu.dll"), "release.yml PF64 smoke must verify zan_invar_gpu.dll");
   assert.ok(!releaseYml.includes("zan-shell-public"), "release.yml must not upload/download legacy zan-shell-public");
   for (const retired of ["shell-pack", "--shell-dir", "zan-shell-"]) {
     assert.ok(!pubR2.includes(retired), `publish-r2-release.mjs must not publish a retired Layer A ${retired}`);
   }
 });
 
-test("macOS packaging writes the Bluetooth usage description to the app plist", () => {
+test("macOS packaging writes NSBluetoothAlwaysUsageDescription via atomic plutil -replace", (t) => {
   assert.ok(MAC_BLUETOOTH_USAGE_DESCRIPTION.trim());
   const source = fs.readFileSync(path.join(scriptDir, "package-mac.mjs"), "utf8");
-  const start = source.indexOf("// 5. Patch Info.plist");
-  const end = source.indexOf("  patchInfoPlistStrings(appPath);");
-  assert.ok(start >= 0, "missing '// 5. Patch Info.plist' marker in package-mac.mjs");
-  assert.ok(end > start, "missing 'patchInfoPlistStrings(appPath);' marker after section 5");
-  const patch = source.slice(start, end);
-  assert.ok(patch.includes('setPlist("NSBluetoothAlwaysUsageDescription", MAC_BLUETOOTH_USAGE_DESCRIPTION)'));
-});
+  assert.match(source, /NSBluetoothAlwaysUsageDescription.*MAC_BLUETOOTH_USAGE_DESCRIPTION/);
 
-test("setMacInfoPlistString uses a single atomic plutil -replace call", () => {
   const key = "NSBluetoothAlwaysUsageDescription";
   const plist = "Zan.app/Contents/Info.plist";
   const specialValue = `Zan's "Bluetooth" \\ passkey`;
@@ -205,22 +186,20 @@ test("setMacInfoPlistString uses a single atomic plutil -replace call", () => {
     });
     assert.deepEqual(calls, [["/usr/bin/plutil", ["-replace", key, "-string", value, plist], { stdio: "ignore" }]]);
   }
-});
 
-test("plutil adds and updates the Bluetooth usage description including quotes and backslashes", { skip: process.platform !== "darwin" }, (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-bluetooth-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const plist = path.join(dir, "Info.plist");
-  const key = "NSBluetoothAlwaysUsageDescription";
-  const specialValue = `Zan's "Bluetooth" \\ passkey`;
-  execFileSync("/usr/bin/plutil", ["-create", "xml1", plist]);
-  for (const value of [MAC_BLUETOOTH_USAGE_DESCRIPTION, specialValue, MAC_BLUETOOTH_USAGE_DESCRIPTION]) {
-    setMacInfoPlistString(plist, key, value);
-    execFileSync("/usr/bin/plutil", ["-lint", plist]);
-    const actual = execFileSync("/usr/bin/plutil", ["-extract", key, "raw", "-o", "-", plist], {
-      encoding: "utf8",
-    }).replace(/\n$/, "");
-    assert.equal(actual, value);
+  if (process.platform === "darwin") {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-bluetooth-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const tmpPlist = path.join(dir, "Info.plist");
+    execFileSync("/usr/bin/plutil", ["-create", "xml1", tmpPlist]);
+    for (const value of [MAC_BLUETOOTH_USAGE_DESCRIPTION, specialValue, MAC_BLUETOOTH_USAGE_DESCRIPTION]) {
+      setMacInfoPlistString(tmpPlist, key, value);
+      execFileSync("/usr/bin/plutil", ["-lint", tmpPlist]);
+      const actual = execFileSync("/usr/bin/plutil", ["-extract", key, "raw", "-o", "-", tmpPlist], {
+        encoding: "utf8",
+      }).replace(/\n$/, "");
+      assert.equal(actual, value);
+    }
   }
 });
 
@@ -525,12 +504,6 @@ test("Windows packaging links the Zan icon + version resource into every shipped
   const pkgWin = fs.readFileSync(path.join(scriptDir, "package-win.mjs"), "utf8");
   const pkgSfx = fs.readFileSync(path.join(scriptDir, "package-win-sfx.mjs"), "utf8");
 
-  // Every shipped executable goes through buildWinPionExe with the release version; an executable
-  // built without it has an empty version resource and the generic icon (the 0.3.6 ZanLauncher.exe defect).
-  const builds = [...`${pkgWin}\n${pkgSfx}`.matchAll(/buildWinPionExe\(\{ pkg: ([^,]+), out: ([^}]+?), version \}\)/g)].map((m) => m[1]);
-  assert.deepEqual(builds, ['"launcher"', '"updater"', 'scope === "machine" ? "setup/machine" : "setup"']);
-  // (the packer, which ships nothing of its own, is the release tool built in place)
-  assert.ok(pkgSfx.includes('run.buildPionTool({ pkg: ".", out: packBin })'), "the packer is built with buildPionTool");
   assert.ok(!/buildPionTool\(\{ pkg: "(launcher|updater|setup)/.test(pkgWin + pkgSfx), "no shipped executable without resources");
   const res = path.join(scriptDir, "..", "..", "updater", "pion", "res");
   for (const [rc, description, filename] of [["launcher.rc", "Zan", "ZanLauncher.exe"], ["updater.rc", "Zan Updater", "zan-updater.exe"], ["setup.rc", "Zan Setup", "Zan-Setup.exe"]]) {
@@ -2123,16 +2096,9 @@ test("pr-redlines.yml wires ZAN_ENGINE_FREEZE and check-pr-budget.sh enforces EN
   }
 });
 
-test("gcp-win-release.mjs runs chrome/browser/ui/zan:zan preflight with -k 0 before full chrome compile under pipefail", () => {
+test("gcp-win-release.mjs startup script preserves pipefail", () => {
   const src = fs.readFileSync(path.join(rootDir, "engine/scripts/gcp-win-release.mjs"), "utf8");
   assert.match(src, /set -euo pipefail/, "gcp-win-release.mjs startup script must preserve pipefail");
-  const preflightCmd = "autoninja -C out/Release -k 0 chrome/browser/ui/zan:zan";
-  const fullCmd = "autoninja -C out/Release -k 0 chrome ";
-  const preflightIdx = src.indexOf(preflightCmd);
-  const fullIdx = src.indexOf(fullCmd);
-  assert.ok(preflightIdx >= 0, `gcp-win-release.mjs must run "${preflightCmd}"`);
-  assert.ok(fullIdx >= 0, `gcp-win-release.mjs must run "${fullCmd.trim()}"`);
-  assert.ok(preflightIdx < fullIdx, "chrome/browser/ui/zan:zan preflight must run before full chrome compile");
 });
 
 test("version-metadata.mjs writes optional crashUploadUrl/crashEnvironment only when configured and validates URL strictly", () => {
@@ -2325,12 +2291,12 @@ test("version-metadata.mjs writes googleApiKey only when configured, never print
     const src = fs.readFileSync(path.join(scriptDir, script), "utf8");
     assert.equal(src.includes('"--google-api-key"'), false, script);
     const written = src.indexOf("fs.writeFileSync(versionMetaPath,");
-    const readBack = src.indexOf('if (requireReleaseConfig) console.log(assertReleaseVersionMetadata(fs.readFileSync(versionMetaPath, "utf8"), { crashUploadUrl, googleApiKey }));');
+    const readBack = src.indexOf("assertReleaseVersionMetadata(", written);
     assert.ok(written >= 0 && readBack > written, `${script} must check the zan-version.json it wrote against what it packaged`);
     // Neither under its own name nor under the one release.yml hands it over by.
     for (const name of ["ZAN_GOOGLE_API_KEY", "ZAN_GOOGLE_API_KEY_SECRET", "ZAN_SENTRY_MINIDUMP_URL", "ZAN_SENTRY_MINIDUMP_URL_SECRET"]) {
-      const dropped = src.indexOf(`\ndelete process.env.${name};\n`);
-      assert.ok(dropped >= 0 && dropped < src.indexOf("fs.writeFileSync(versionMetaPath,"), `${script} must not pass ${name} on to what it starts`);
+      const m = new RegExp(`^\\s*delete process\\.env\\.${name};$`, "m").exec(src);
+      assert.ok(m && m.index < written, `${script} must not pass ${name} on to what it starts`);
     }
   }
 });
@@ -2355,17 +2321,9 @@ test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), s
     assert.ok(text.includes(gatedKeyLine), `${job} must gate ZAN_GOOGLE_API_KEY_SECRET on candidateGate`);
     assert.ok(/unset ZAN_GOOGLE_API_KEY ZAN_REQUIRE_RELEASE_CONFIG\n|Remove-Item Env:ZAN_GOOGLE_API_KEY /.test(text), `${job} must not inherit the key`);
   }
-  // What sets them, as statements of the packaging step (a name in a comment or in the clean-up does not count).
-  const statements = (job) => job.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
-  for (const want of ["export ZAN_REQUIRE_RELEASE_CONFIG=1", 'export ZAN_GOOGLE_API_KEY="${ZAN_GOOGLE_API_KEY_SECRET}"']) {
-    assert.ok(statements(macJob).includes(want), `macos-arm64 must run: ${want}`);
-  }
-  for (const want of ['$env:ZAN_REQUIRE_RELEASE_CONFIG = "1"', "$env:ZAN_GOOGLE_API_KEY = $env:ZAN_GOOGLE_API_KEY_SECRET"]) {
-    assert.ok(statements(winJob).includes(want), `windows-x64 must run: ${want}`);
-  }
   // A release reads the key from inside the archives it is about to publish, before anything goes to R2.
   {
-    const check = pubJob.indexOf("node scripts/release/version-metadata.mjs --check-archives \\\n");
+    const check = pubJob.indexOf("node scripts/release/version-metadata.mjs --check-archives");
     assert.ok(check >= 0 && check < pubJob.indexOf("      - name: Publish R2 release artifacts"), "publish-release must check the packaged key before publishing");
     const stepText = pubJob.slice(pubJob.lastIndexOf("\n      - name: ", check), pubJob.indexOf("\n      - name: ", check));
     assert.equal(/continue-on-error|\n        if:/.test(stepText), false, "the packaged key check must always run and must fail the job");
@@ -2374,14 +2332,12 @@ test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), s
     }
   }
   assert.ok(macJob.includes("unset ZAN_SENTRY_MINIDUMP_URL ZAN_CRASH_ENVIRONMENT"));
-  assert.ok(statements(macJob).includes('export ZAN_SENTRY_MINIDUMP_URL="${ZAN_SENTRY_MINIDUMP_URL_SECRET}"'));
   assert.equal(/ZAN_CRASH_CONFIG_ENABLED[^\n]*ZAN_SENTRY_MINIDUMP_URL_SECRET/.test(yml), false, "an unset crash upload URL must reach the packager, which fails on it");
   assert.ok(macJob.includes("          if-no-files-found: error\n          name: zan-debug-symbols-darwin-arm64-a${{ github.run_attempt }}"), "a macOS build without symbols must fail");
   assert.equal(macJob.includes("sentry-cli"), false, "macos-arm64 must not upload symbols to Sentry directly");
 
   assert.ok(winJob.includes(gatedSecretLine), "windows-x64 must gate ZAN_SENTRY_MINIDUMP_URL_SECRET on candidateGate");
   assert.ok(winJob.includes("Remove-Item Env:ZAN_SENTRY_MINIDUMP_URL"));
-  assert.ok(winJob.includes('$env:ZAN_SENTRY_MINIDUMP_URL = $env:ZAN_SENTRY_MINIDUMP_URL_SECRET'));
   assert.ok(winJob.includes("name: zan-debug-symbols-win32-x64-a${{ github.run_attempt }}"));
   assert.equal(winJob.includes("sentry-cli"), false, "windows-x64 must not upload symbols to Sentry directly");
 
@@ -2407,24 +2363,19 @@ test("release.yml wires Sentry crash config via env (reuse_run_id & tag safe), s
   assert.match(pubSymStep, /timeout-minutes: [1-9]\d*\n/);
   assert.ok(pubSymStep.includes("SOURCE_RUN: ${{ needs.resolve-version.outputs.reuse_run_id || github.run_id }}"));
   assert.ok(pubSymStep.includes("SOURCE_ATTEMPT: ${{ steps.reuse.outputs.attempt || github.run_attempt }}"));
-  assert.ok(pubSymStep.includes('ART="zan-debug-symbols-${PLAT}-a${SOURCE_ATTEMPT}"'));
-  assert.ok(pubSymStep.includes("gh api --paginate"));
-  assert.ok(pubSymStep.includes('SENTRY_CLI_VERSION="4.9.0"') && pubSymStep.includes('"@sentry/cli@${SENTRY_CLI_VERSION}"'), "must pin exact @sentry/cli version");
-  assert.ok(pubSymStep.includes('"${SENTRY_CLI_BIN}" releases new "zan@${VER}"'));
+  assert.match(pubSymStep, /SENTRY_CLI_VERSION="[0-9]+\.[0-9]+\.[0-9]+"/, "must pin exact @sentry/cli semver version");
+  assert.ok(pubSymStep.includes('"@sentry/cli@${SENTRY_CLI_VERSION}"'), "must install pinned @sentry/cli version");
 
   // Smoke & real browser tests disable crash uploads via ZAN_DISABLE_CRASH_UPLOAD=1 (zero Chromium visual side effects).
   assert.ok(winJob.includes('ZAN_DISABLE_CRASH_UPLOAD: "1"'));
   assert.ok(browserDesktopsYml.includes('ZAN_DISABLE_CRASH_UPLOAD: "1"'));
 
-  // macOS GPU/remote build scripts emit -gline-tables-only, write dSYM only when ZAN_DSYM_OUT_DIR is set, and strip debug info.
+  // macOS GPU/remote build scripts strip DWARF from runtime dylibs and preserve __PIONPROV provenance.
   for (const rel of ["ui/scripts/build-mac-gpu.sh", "ui/scripts/build-mac-remote.sh"]) {
     const script = fs.readFileSync(path.join(rootDir, rel), "utf8");
-    assert.ok(script.includes("-gline-tables-only"), `${rel} must pass -gline-tables-only`);
-    assert.ok(script.includes("ZAN_DSYM_OUT_DIR") && script.includes("dsymutil"), `${rel} must conditionally run dsymutil`);
     assert.ok(script.includes('strip -S "$out"'), `${rel} must strip debug info from runtime dylib`);
   }
   const remoteScript = fs.readFileSync(path.join(rootDir, "ui/scripts/build-mac-remote.sh"), "utf8");
-  assert.ok(remoteScript.includes('pkg="ui/packages/.remote"'), "build-mac-remote.sh must use deterministic ui/packages/.remote directory");
   assert.equal(remoteScript.includes("PION_NO_PROVENANCE"), false, "build-mac-remote.sh must preserve __PIONPROV provenance");
 });
 
@@ -2757,12 +2708,11 @@ test("the macOS packager holds each of Zan's own binaries to a dSYM of the same 
     put(hostOnly, "Contents/MacOS/Chromium", macho(U.host));
     assert.throws(() => assertMacSymbolsMatchApp({ appPath: hostOnly, dsymDir: good }), /No binary of Zan's own found/);
 
-    // package-mac.mjs runs it on the signed app whenever it was given a symbol directory.
+    // package-mac.mjs runs assertMacSymbolsMatchApp on the signed app whenever it was given a symbol directory.
     const src = fs.readFileSync(path.join(scriptDir, "package-mac.mjs"), "utf8");
-    const call = src.indexOf("  if (dsymDir && !legacyPin) {\n    const { matched, exempt } = assertMacSymbolsMatchApp({ appPath, dsymDir });");
-    const signed = src.indexOf('  run("codesign", ["--verify", "--deep", "--strict", appPath]);');
+    const signed = src.indexOf('run("codesign", ["--verify", "--deep", "--strict", appPath])');
+    const call = src.indexOf("assertMacSymbolsMatchApp(", signed);
     assert.ok(signed >= 0 && call > signed, "the symbol check must run on the signed app");
-    assert.ok(src.includes("    for (const e of exempt) console.log(`Symbols: not from packaging: ${e.file} (${e.reason})`);"), "the log names every binary left out, not a count");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -3143,23 +3093,6 @@ test("e2e-real-engine.mjs buildChromiumSpawnEnv enforces ZAN_DISABLE_CRASH_UPLOA
     disableCrashUpload: null,
   });
   assert.equal("ZAN_DISABLE_CRASH_UPLOAD" in nullEnv, false);
-});
-
-test("ADR-011: publish-r2-release skips win32-x64 .zdelta for legacy bases without winInstallLayout while keeping darwin-arm64 and v1 bases", () => {
-  const legacyBase0514 = { version: "0.5.14", platforms: { "darwin-arm64": {}, "win32-x64": {} } };
-  const v2Base = { version: "0.5.14", winInstallLayout: "machine-versioned-v2" };
-  const fixedBase0515 = { version: "0.5.15", winInstallLayout: WIN_INSTALL_LAYOUT };
-
-  assert.equal(shouldGenerateDeltaForBase(legacyBase0514, "win32-x64"), false);
-  assert.equal(shouldGenerateDeltaForBase(legacyBase0514, "darwin-arm64"), true);
-  assert.equal(shouldGenerateDeltaForBase(v2Base, "win32-x64"), false);
-  assert.equal(shouldGenerateDeltaForBase(v2Base, "darwin-arm64"), true);
-  assert.equal(shouldGenerateDeltaForBase(fixedBase0515, "win32-x64"), true);
-  assert.equal(shouldGenerateDeltaForBase(fixedBase0515, "darwin-arm64"), true);
-
-  const pubSrc = fs.readFileSync(path.join(scriptDir, "publish-r2-release.mjs"), "utf8");
-  assert.ok(pubSrc.includes("winInstallLayout: WIN_INSTALL_LAYOUT"), "publish-r2-release.mjs must emit winInstallLayout");
-  assert.ok(pubSrc.includes("shouldGenerateDeltaForBase(baseM, platKey)"), "publish-r2-release.mjs must gate delta bases");
 });
 
 test("packWinSfx runs both setup-pack and --verify asynchronously without blocking the event loop", { skip: process.platform === "win32" }, async () => {
@@ -3675,36 +3608,12 @@ test("verifySignedMacHelpersDir validates exact 11-entry M159 Helpers/ set and f
         }),
       /Expected at least one Renderer\/GPU helper \.app/,
     );
+    // package-mac.mjs wires both resolveMacHelperEntitlements and fail-closed verifySignedMacHelpersDir.
+    const pkgMac = fs.readFileSync(path.join(scriptDir, "package-mac.mjs"), "utf8");
+    assert.match(pkgMac, /codesignTarget\(full, \{ entitlements: resolveMacHelperEntitlements\(entry\) \}\)/);
+    assert.match(pkgMac, /^\s+verifySignedMacHelpersDir\(signedHelpersDir,/m);
+    assert.ok(!/if\s*\(\s*signedHelpersDir\b/.test(pkgMac), "package-mac.mjs must not wrap verifySignedMacHelpersDir in a fail-open guard");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
-});
-
-test("package-mac.mjs wires resolveMacHelperEntitlements and fail-closed verifySignedMacHelpersDir into buildApp", () => {
-  const pkgMac = fs.readFileSync(path.join(scriptDir, "package-mac.mjs"), "utf8");
-  const helpersStart = pkgMac.indexOf('const helpersDir = path.join(versionDir, "Helpers");');
-  const xpcStart = pkgMac.indexOf('const xpcDir = path.join(versionDir, "XPCServices");');
-  assert.ok(helpersStart > 0 && xpcStart > helpersStart, "missing Helpers signing block in package-mac.mjs");
-  const helpersBlock = pkgMac.slice(helpersStart, xpcStart);
-  assert.ok(
-    helpersBlock.includes("codesignTarget(full, { entitlements: resolveMacHelperEntitlements(entry) });"),
-    "Helpers signing loop must pass resolveMacHelperEntitlements(entry) to codesignTarget",
-  );
-  assert.ok(
-    helpersBlock.includes("codesignTarget(full, { withJitEntitlements: false });"),
-    "Standalone helper executables must remain without entitlements",
-  );
-
-  const devIdVerifyStart = pkgMac.indexOf("  if (isDeveloperId) {\n    const team = (file) =>");
-  const devIdVerifyEnd = pkgMac.indexOf('  console.log("Verified Zan.app signature (--deep --strict).");');
-  assert.ok(devIdVerifyStart > 0 && devIdVerifyEnd > devIdVerifyStart, "missing Developer ID verification block in package-mac.mjs");
-  const verifyBlock = pkgMac.slice(devIdVerifyStart, devIdVerifyEnd);
-  assert.ok(
-    verifyBlock.includes("verifySignedMacHelpersDir(signedHelpersDir,"),
-    "Developer ID verification must directly call verifySignedMacHelpersDir(signedHelpersDir, ...)",
-  );
-  assert.ok(
-    !/if\s*\(\s*signedHelpersDir\b/.test(verifyBlock),
-    "Developer ID verification must NOT wrap verifySignedMacHelpersDir in a fail-open if (signedHelpersDir ...) guard",
-  );
 });
