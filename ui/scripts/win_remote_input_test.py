@@ -139,6 +139,15 @@ struct RepeatingClosure {
   void Run() { if (calls) ++(*calls); }
 };
 template <class T> class RepeatingCallback {};
+template <class T> struct WeakPtr {
+  T* ptr = nullptr;
+  explicit operator bool() const { return ptr != nullptr; }
+};
+template <class T> struct WeakPtrFactory {
+  T* ptr;
+  explicit WeakPtrFactory(T* p) : ptr(p) {}
+  WeakPtr<T> GetWeakPtr() { return {ptr}; }
+};
 }  // namespace base
 
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
@@ -156,6 +165,10 @@ class ZanRemoteInputViewWin {
   int32_t sid_ = 7;
   const ZanRemoteWinApi* api_ = nullptr;
   base::RepeatingClosure wake_;
+  bool focus_acquired_for_drag_ = false;
+  int release_temp_focus_calls = 0;
+  base::WeakPtrFactory<ZanRemoteInputViewWin> weak_factory_{this};
+  void ReleaseTemporaryFocus() { ++release_temp_focus_calls; }
   void OnMouseCaptureLost();
 };
 """
@@ -204,6 +217,8 @@ int main() {
             return src[start:end]
 
         extracted = "\n".join([
+            extract_fn(INPUT_VIEW_CC, "bool ZanRemoteInputViewWin::AcquireTemporaryFocus("),
+            extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::ReleaseTemporaryFocus()"),
             extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::SetImeState("),
             extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::ApplyRemoteImeState("),
             extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::OnFocus()"),
@@ -274,15 +289,63 @@ struct InputMethod {
 }  // namespace ui
 
 namespace views {
-struct Widget {};
+struct View;
+struct FocusManager {
+  View* focused = nullptr;
+  int clear_calls = 0;
+  int set_calls = 0;
+  View* GetFocusedView() const { return focused; }
+  void SetFocusedView(View* v);
+  void ClearFocus();
+};
+struct Widget {
+  bool active = true;
+  FocusManager* fm = nullptr;
+  bool IsActive() const { return active; }
+  FocusManager* GetFocusManager() const { return fm; }
+};
 struct View {
   int screen_x = 100, screen_y = 200;
-  void OnFocus() {}
-  void OnBlur() {}
+  bool focusable = true;
+  Widget* owner_widget = nullptr;
+  virtual ~View() = default;
+  virtual void OnFocus() {}
+  virtual void OnBlur() {}
+  bool IsFocusable() const { return focusable; }
+  virtual Widget* GetWidget() const { return owner_widget; }
+  FocusManager* GetFocusManager() const {
+    return GetWidget() ? GetWidget()->GetFocusManager() : nullptr;
+  }
+  bool HasFocus() const {
+    auto* fm = GetFocusManager();
+    return fm && fm->GetFocusedView() == this;
+  }
+  void RequestFocus() {
+    if (auto* fm = GetFocusManager()) fm->SetFocusedView(this);
+  }
   static void ConvertPointToScreen(const View* v, gfx::Point* p) {
     p->x_ = v->screen_x;
     p->y_ = v->screen_y;
   }
+};
+inline void FocusManager::SetFocusedView(View* v) {
+  ++set_calls;
+  if (focused == v) return;
+  View* prev = focused;
+  focused = v;
+  if (prev) prev->OnBlur();
+  if (focused) focused->OnFocus();
+}
+inline void FocusManager::ClearFocus() {
+  ++clear_calls;
+  View* prev = focused;
+  focused = nullptr;
+  if (prev) prev->OnBlur();
+}
+struct ViewTracker {
+  View* tracked = nullptr;
+  void SetView(View* v) { tracked = v; }
+  View* view() const { return tracked; }
 };
 }  // namespace views
 
@@ -313,21 +376,29 @@ class ZanRemoteInputViewWin : public views::View {
   };
   int32_t sid_ = 2;
   const ZanRemoteWinApi* api_ = nullptr;
+  bool forward_shortcuts_ = false;
   base::RepeatingClosure wake_;
   base::RepeatingClosure blur_;
+  base::RepeatingClosure fallback_focus_;
   TextureImeState ime_;
   CachedImeState remote_ime_;
   uint64_t input_generation_ = 0;
+  bool focus_acquired_for_ime_ = false;
+  bool focus_acquired_for_drag_ = false;
+  bool pending_ime_focus_on_activate_ = false;
+  views::ViewTracker pre_temp_focus_view_;
   views::Widget* widget_ = nullptr;
   ui::InputMethod* input_method_ = nullptr;
   base::WeakPtrFactory<ZanRemoteInputViewWin> weak_factory_{this};
 
-  views::Widget* GetWidget() const { return widget_; }
+  views::Widget* GetWidget() const override { return widget_; }
   ui::InputMethod* GetInputMethod() const { return input_method_; }
+  bool AcquireTemporaryFocus(bool for_ime);
+  void ReleaseTemporaryFocus();
   void SetImeState(bool active, double x, double y, double w, double h);
   void ApplyRemoteImeState(bool notify_input_method);
-  void OnFocus();
-  void OnBlur();
+  void OnFocus() override;
+  void OnBlur() override;
   void InsertText(const std::u16string& text, ui::InsertTextCursorBehavior);
   void InsertChar(const ui::KeyEvent& event);
   void ClearCompositionText() {}
@@ -413,6 +484,367 @@ int main() {
 """
         )
         compile_and_run(harness, "win_remote_input_ime_replay", include_overlay=True)
+
+    def test_production_chrome_mouse_focus_and_ime_handoff(self):
+        def extract_fn(src: str, sig: str) -> str:
+            start = src.index(sig)
+            end = src.index("\n}\n", start) + 3
+            return src[start:end]
+
+        extracted = "\n".join([
+            extract_fn(INPUT_VIEW_CC, "bool ZanRemoteInputViewWin::AcquireTemporaryFocus("),
+            extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::ReleaseTemporaryFocus()"),
+            extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::FocusForTemporaryIme()"),
+            extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::SetImeState("),
+            extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::ApplyRemoteImeState("),
+            extract_fn(INPUT_VIEW_CC, "bool ZanRemoteInputViewWin::OnMousePressed("),
+            extract_fn(INPUT_VIEW_CC, "bool ZanRemoteInputViewWin::OnMouseDragged("),
+            extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::OnMouseReleased("),
+            extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::OnMouseCaptureLost()"),
+            extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::OnFocus()"),
+            extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::OnBlur()"),
+            extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::OnWidgetActivationChanged("),
+            extract_fn(INPUT_VIEW_CC, "void ZanRemoteInputViewWin::EndInput()"),
+        ])
+        harness = (
+            r"""
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace base {
+struct RepeatingClosure {
+  int* calls = nullptr;
+  explicit operator bool() const { return calls != nullptr; }
+  void Run() { if (calls) ++(*calls); }
+};
+template <class T>
+struct WeakPtr {
+  T* ptr = nullptr;
+  explicit operator bool() const { return ptr != nullptr; }
+};
+template <class T>
+struct WeakPtrFactory {
+  T* ptr;
+  explicit WeakPtrFactory(T* p) : ptr(p) {}
+  WeakPtr<T> GetWeakPtr() { return {ptr}; }
+};
+}  // namespace base
+
+namespace gfx {
+struct Point {
+  int x_ = 0, y_ = 0;
+  int x() const { return x_; }
+  int y() const { return y_; }
+};
+}  // namespace gfx
+
+namespace ui {
+struct MouseEvent {
+  int x_ = 12, y_ = 24;
+  int x() const { return x_; }
+  int y() const { return y_; }
+};
+struct InputMethod {
+  void* client = nullptr;
+  int type_changed_calls = 0;
+  int caret_changed_calls = 0;
+  void SetFocusedTextInputClient(void* c) { client = c; }
+  void DetachTextInputClient(void* c) { if (client == c) client = nullptr; }
+  void* GetTextInputClient() const { return client; }
+  void OnTextInputTypeChanged(void*) { ++type_changed_calls; }
+  void OnCaretBoundsChanged(void*) { ++caret_changed_calls; }
+};
+}  // namespace ui
+
+namespace views {
+struct View;
+struct FocusManager {
+  View* focused = nullptr;
+  int clear_calls = 0;
+  View* GetFocusedView() const { return focused; }
+  void SetFocusedView(View* v);
+  void ClearFocus();
+};
+struct Widget {
+  bool active = true;
+  FocusManager* fm = nullptr;
+  bool IsActive() const { return active; }
+  FocusManager* GetFocusManager() const { return fm; }
+};
+struct View {
+  int screen_x = 10, screen_y = 20;
+  bool focusable = true;
+  Widget* owner_widget = nullptr;
+  virtual ~View() = default;
+  virtual void OnFocus() {}
+  virtual void OnBlur() {}
+  bool IsFocusable() const { return focusable; }
+  virtual Widget* GetWidget() const { return owner_widget; }
+  FocusManager* GetFocusManager() const {
+    return GetWidget() ? GetWidget()->GetFocusManager() : nullptr;
+  }
+  bool HasFocus() const {
+    auto* fm = GetFocusManager();
+    return fm && fm->GetFocusedView() == this;
+  }
+  void RequestFocus() {
+    if (auto* fm = GetFocusManager()) fm->SetFocusedView(this);
+  }
+  static void ConvertPointToScreen(const View* v, gfx::Point* p) {
+    p->x_ = v->screen_x;
+    p->y_ = v->screen_y;
+  }
+};
+inline void FocusManager::SetFocusedView(View* v) {
+  if (focused == v) return;
+  View* prev = focused;
+  focused = v;
+  if (prev) prev->OnBlur();
+  if (focused) focused->OnFocus();
+}
+inline void FocusManager::ClearFocus() {
+  ++clear_calls;
+  View* prev = focused;
+  focused = nullptr;
+  if (prev) prev->OnBlur();
+}
+struct ViewTracker {
+  View* tracked = nullptr;
+  void SetView(View* v) { tracked = v; }
+  View* view() const { return tracked; }
+};
+}  // namespace views
+
+#include "chrome/browser/ui/zan/zan_popup.h"
+#include "chrome/browser/ui/zan/zan_remote_win_api.h"
+#include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
+
+namespace zan {
+
+static int g_pointer_calls = 0;
+static int g_capture_lost_calls = 0;
+static int g_focus_on_calls = 0;
+static int g_focus_off_calls = 0;
+static void FakePointer(int, int, double, double, int, int, double) { ++g_pointer_calls; }
+static void FakeCaptureLost(int) { ++g_capture_lost_calls; }
+static void FakeFocus(int, int focused) {
+  if (focused) ++g_focus_on_calls;
+  else ++g_focus_off_calls;
+}
+static int MapMouseButton(const ui::MouseEvent&) { return 0; }
+static int EventMods(const ui::MouseEvent&) { return 0; }
+static double NowMs() { return 1.0; }
+
+class ZanRemoteInputViewWin : public views::View {
+ public:
+  struct CachedImeState {
+    bool active = false;
+    double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+  };
+  int32_t sid_ = 1;
+  const ZanRemoteWinApi* api_ = nullptr;
+  bool forward_shortcuts_ = true;
+  base::RepeatingClosure wake_;
+  base::RepeatingClosure blur_;
+  base::RepeatingClosure fallback_focus_;
+  TextureImeState ime_;
+  CachedImeState remote_ime_;
+  uint64_t input_generation_ = 0;
+  bool focus_acquired_for_ime_ = false;
+  bool focus_acquired_for_drag_ = false;
+  bool pending_ime_focus_on_activate_ = false;
+  views::ViewTracker pre_temp_focus_view_;
+  PopupPointerFocus<bool> pointer_focus_;
+  views::Widget* widget_ = nullptr;
+  ui::InputMethod* input_method_ = nullptr;
+  base::WeakPtrFactory<ZanRemoteInputViewWin> weak_factory_{this};
+
+  views::Widget* GetWidget() const override { return widget_; }
+  ui::InputMethod* GetInputMethod() const { return input_method_; }
+  bool AcquireTemporaryFocus(bool for_ime);
+  void ReleaseTemporaryFocus();
+  void FocusForTemporaryIme();
+  void SetImeState(bool active, double x, double y, double w, double h);
+  void ApplyRemoteImeState(bool notify_input_method);
+  bool OnMousePressed(const ui::MouseEvent& event);
+  bool OnMouseDragged(const ui::MouseEvent& event);
+  void OnMouseReleased(const ui::MouseEvent& event);
+  void OnMouseCaptureLost();
+  void OnFocus() override;
+  void OnBlur() override;
+  void OnWidgetActivationChanged(views::Widget* widget, bool active);
+  void EndInput();
+};
+
+"""
+            + extracted
+            + r"""
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+  ZanRemoteWinApi api = {};
+  api.struct_size = sizeof(api);
+  api.input_pointer = FakePointer;
+  api.input_focus = FakeFocus;
+  api.input_capture_lost = FakeCaptureLost;
+
+  views::FocusManager fm;
+  views::Widget browser_widget{true, &fm};
+  views::FocusManager other_fm;
+  views::Widget other_widget{true, &other_fm};
+  ui::InputMethod im;
+  views::View web_view;
+  web_view.owner_widget = &browser_widget;
+  fm.SetFocusedView(&web_view);
+
+  int wakes = 0;
+  int fallback_calls = 0;
+  ZanRemoteInputViewWin sidebar;
+  sidebar.api_ = &api;
+  sidebar.forward_shortcuts_ = true;
+  sidebar.wake_.calls = &wakes;
+  sidebar.fallback_focus_.calls = &fallback_calls;
+  sidebar.widget_ = &browser_widget;
+  sidebar.input_method_ = &im;
+
+  // 1. Clicking non-input sidebar area (press + release, no drag) MUST NOT steal focus!
+  assert(sidebar.OnMousePressed(ui::MouseEvent{}));
+  sidebar.OnMouseReleased(ui::MouseEvent{});
+  assert(g_pointer_calls == 2);
+  assert(fm.GetFocusedView() == &web_view);
+  assert(!sidebar.HasFocus());
+  assert(g_focus_on_calls == 0);
+
+  // 2. Clicking an overlay surface (forward_shortcuts=false) STILL focuses the overlay!
+  views::FocusManager ov_fm;
+  views::Widget ov_widget{true, &ov_fm};
+  ZanRemoteInputViewWin overlay;
+  overlay.sid_ = 2;
+  overlay.api_ = &api;
+  overlay.forward_shortcuts_ = false;
+  overlay.wake_.calls = &wakes;
+  overlay.widget_ = &ov_widget;
+  overlay.input_method_ = &im;
+  assert(overlay.OnMousePressed(ui::MouseEvent{}));
+  assert(ov_fm.GetFocusedView() == &overlay && overlay.HasFocus());
+  assert(g_focus_on_calls == 1);
+
+  // 3. Inline editable field activates in sidebar -> acquires focus & IME,
+  //    then exiting editable field restores focus back to web_view!
+  sidebar.SetImeState(true, 16.0, 48.0, 2.0, 18.0);
+  assert(fm.GetFocusedView() == &sidebar && sidebar.HasFocus());
+  assert(sidebar.ime_.focused && sidebar.ime_.active);
+  assert(sidebar.focus_acquired_for_ime_);
+  sidebar.SetImeState(false, 0.0, 0.0, 0.0, 0.0);
+  assert(fm.GetFocusedView() == &web_view && !sidebar.HasFocus());
+  assert(!sidebar.focus_acquired_for_ime_);
+
+  // 4. P1-2 (M5): Edit active -> user clicks webpage (OnBlur, remote_ime_.active still true) ->
+  //    (a) background SetImeState(true) tick MUST NOT yank focus away from webpage;
+  //    (b) clicking back into sidebar (OnMousePressed while remote_ime_.active) DOES re-acquire focus;
+  //    (c) exiting edit (SetImeState(false)) restores webpage!
+  views::View find_bar;
+  find_bar.owner_widget = &browser_widget;
+  fm.SetFocusedView(&web_view);
+  sidebar.SetImeState(true, 16.0, 48.0, 2.0, 18.0);
+  assert(fm.GetFocusedView() == &sidebar && sidebar.focus_acquired_for_ime_);
+  fm.SetFocusedView(&find_bar);
+  assert(!sidebar.focus_acquired_for_ime_ && sidebar.remote_ime_.active);
+  // (a) Background redraw SetImeState(true) must NOT steal focus from find_bar (kills M5!):
+  sidebar.SetImeState(true, 18.0, 48.0, 2.0, 18.0);
+  assert(fm.GetFocusedView() == &find_bar && !sidebar.HasFocus());
+  // (b) Explicit click back into active input DOES re-acquire focus (P1-2):
+  assert(sidebar.OnMousePressed(ui::MouseEvent{}));
+  assert(fm.GetFocusedView() == &sidebar && sidebar.focus_acquired_for_ime_);
+  // (c) Exiting edit restores find_bar:
+  sidebar.SetImeState(false, 0.0, 0.0, 0.0, 0.0);
+  assert(fm.GetFocusedView() == &find_bar && !sidebar.HasFocus());
+
+  // 5. P1-2 (M4): SetImeState(true) arriving while browser widget is INACTIVE must NOT
+  //    acquire focus immediately; once browser widget activates, OnWidgetActivationChanged
+  //    acquires focus automatically!
+  fm.SetFocusedView(&web_view);
+  browser_widget.active = false;
+  sidebar.SetImeState(true, 16.0, 48.0, 2.0, 18.0);
+  assert(fm.GetFocusedView() == &web_view && !sidebar.HasFocus());
+  assert(sidebar.pending_ime_focus_on_activate_);
+  browser_widget.active = true;
+  sidebar.OnWidgetActivationChanged(&browser_widget, true);
+  assert(fm.GetFocusedView() == &sidebar && sidebar.focus_acquired_for_ime_);
+  assert(!sidebar.pending_ime_focus_on_activate_);
+  sidebar.SetImeState(false, 0.0, 0.0, 0.0, 0.0);
+  assert(fm.GetFocusedView() == &web_view);
+
+  // 6. P1-3: Tab drag -> OnMouseDragged borrows temporary focus so Esc cancels drag,
+  //    then OnMouseReleased (and OnMouseCaptureLost) returns focus to web_view!
+  fm.SetFocusedView(&web_view);
+  assert(sidebar.OnMousePressed(ui::MouseEvent{}));
+  assert(fm.GetFocusedView() == &web_view);  // press alone never steals focus
+  assert(sidebar.OnMouseDragged(ui::MouseEvent{}));
+  assert(fm.GetFocusedView() == &sidebar && sidebar.focus_acquired_for_drag_);
+  sidebar.OnMouseReleased(ui::MouseEvent{});
+  assert(fm.GetFocusedView() == &web_view && !sidebar.focus_acquired_for_drag_);
+  // Same via OnMouseCaptureLost:
+  assert(sidebar.OnMousePressed(ui::MouseEvent{}));
+  assert(sidebar.OnMouseDragged(ui::MouseEvent{}));
+  assert(fm.GetFocusedView() == &sidebar && sidebar.focus_acquired_for_drag_);
+  sidebar.OnMouseCaptureLost();
+  assert(fm.GetFocusedView() == &web_view && !sidebar.focus_acquired_for_drag_);
+
+  // 7. P2: Right-click menu -> Rename -> FocusForTemporaryIme() -> Enter returns focus to web_view!
+  fm.SetFocusedView(&web_view);
+  sidebar.FocusForTemporaryIme();
+  assert(fm.GetFocusedView() == &sidebar && sidebar.focus_acquired_for_ime_);
+  sidebar.SetImeState(true, 16.0, 48.0, 2.0, 18.0);
+  assert(sidebar.focus_acquired_for_ime_);
+  sidebar.SetImeState(false, 0.0, 0.0, 0.0, 0.0);
+  assert(fm.GetFocusedView() == &web_view && !sidebar.focus_acquired_for_ime_);
+
+  // 8. Keyboard navigation (Tab/F6) or UIA kFocus directly focuses sidebar ->
+  //    focus_acquired_for_ime_ stays false, so exiting an inline field keeps keyboard focus in sidebar.
+  fm.SetFocusedView(&sidebar);
+  assert(!sidebar.focus_acquired_for_ime_);
+  sidebar.SetImeState(true, 16.0, 48.0, 2.0, 18.0);
+  assert(!sidebar.focus_acquired_for_ime_);
+  sidebar.SetImeState(false, 0.0, 0.0, 0.0, 0.0);
+  assert(fm.GetFocusedView() == &sidebar);
+
+  // 9. P2 + M6: Destroyed / null OR cross-widget pre_temp_focus_view_ invokes fallback_focus_
+  //    instead of cross-widget SetFocusedView (CHECK) or leaving window unfocused!
+  fm.SetFocusedView(&web_view);
+  sidebar.SetImeState(true, 16.0, 48.0, 2.0, 18.0);
+  assert(fm.GetFocusedView() == &sidebar);
+  // (a) Reparented to a different widget (kills M6!):
+  views::View foreign_view;
+  foreign_view.owner_widget = &other_widget;
+  sidebar.pre_temp_focus_view_.SetView(&foreign_view);
+  int fb_before = fallback_calls;
+  sidebar.SetImeState(false, 0.0, 0.0, 0.0, 0.0);
+  assert(fm.GetFocusedView() != &foreign_view && fallback_calls == fb_before + 1);
+  // (b) Null tracker invokes fallback_focus_ when set, and ClearFocus() when unset:
+  fm.SetFocusedView(&web_view);
+  sidebar.SetImeState(true, 16.0, 48.0, 2.0, 18.0);
+  sidebar.pre_temp_focus_view_.SetView(nullptr);
+  fb_before = fallback_calls;
+  sidebar.SetImeState(false, 0.0, 0.0, 0.0, 0.0);
+  assert(fallback_calls == fb_before + 1);
+  sidebar.fallback_focus_.calls = nullptr;
+  fm.SetFocusedView(&web_view);
+  sidebar.SetImeState(true, 16.0, 48.0, 2.0, 18.0);
+  sidebar.pre_temp_focus_view_.SetView(nullptr);
+  int clears_before = fm.clear_calls;
+  sidebar.SetImeState(false, 0.0, 0.0, 0.0, 0.0);
+  assert(fm.GetFocusedView() == nullptr && fm.clear_calls == clears_before + 1);
+  return 0;
+}
+"""
+        )
+        compile_and_run(harness, "win_remote_input_mouse_ime_handoff", include_overlay=True)
 
     def test_production_overlay_focus_skips_host_request_focus_for_remote(self):
         start = OVERLAY_WIDGET_CC.index("void ZanOverlayWidget::FocusInvarSurface(")

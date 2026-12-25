@@ -1249,6 +1249,10 @@ void DetachWinRemoteSurfaceView(views::NativeViewHost*, int32_t sid) {
 void FocusWinRemoteSurface(views::NativeViewHost*, int32_t sid) {
   if (auto* v = RemoteHostWin::Get().FindInputView(sid)) v->RequestFocus();
 }
+void FocusWinRemoteSurfaceForTemporaryIme(int32_t sid) {
+  if (auto* v = RemoteHostWin::Get().FindInputView(sid))
+    v->FocusForTemporaryIme();
+}
 bool WinRemoteSurfaceHasFocus(int32_t sid) {
   auto* v = RemoteHostWin::Get().FindInputView(sid);
   return v && v->HasFocus();
@@ -1258,6 +1262,11 @@ bool WinRemoteSurfaceMounted(views::NativeViewHost* host, int32_t sid) {
 }
 void SetWinRemoteBlurCallback(int32_t sid, base::RepeatingClosure blur) {
   if (auto* v = RemoteHostWin::Get().FindInputView(sid)) v->SetBlurCallback(std::move(blur));
+}
+void SetWinRemoteFallbackFocusCallback(int32_t sid,
+                                       base::RepeatingClosure fallback) {
+  if (auto* v = RemoteHostWin::Get().FindInputView(sid))
+    v->SetFallbackFocusCallback(std::move(fallback));
 }
 void SetWinRemoteTopResizePassthroughDip(int32_t sid, int dip) {
   RemoteHostWin::Get().SetTopResizePassthroughDip(sid, dip);

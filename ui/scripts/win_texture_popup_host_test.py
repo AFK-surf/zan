@@ -180,6 +180,10 @@ struct DictValue {{
   void Set(std::string k, int v) {{ ints[std::move(k)] = v; }}
   void Set(std::string k, double v) {{ doubles[std::move(k)] = v; }}
   void Set(std::string k, DictValue v) {{ dicts[std::move(k)] = std::move(v); }}
+  const std::string* FindString(const std::string& k) const {{
+    auto it = strings.find(k);
+    return it == strings.end() ? nullptr : &it->second;
+  }}
   const DictValue* FindDict(const std::string& k) const {{
     auto it = dicts.find(k);
     return it == dicts.end() ? nullptr : &it->second;
@@ -326,10 +330,26 @@ struct ZanShellView {{
 }};
 
 static int g_legacy_focus_calls = 0;
+static int g_remote_temp_ime_focus_calls = 0;
+static int32_t g_last_remote_temp_ime_sid = 0;
 static int g_legacy_finish_pointer_calls = 0;
 static int g_legacy_snapshot_pushes = 0;
 static bool g_legacy_has_focus = false;
 static int g_legacy_native_token = 1;
+static int g_remote_native_token = 2;
+static void* g_active_native_view = &g_legacy_native_token;
+
+bool IsWinRemoteNativeHandle(const void* native) {{
+  return native == &g_remote_native_token;
+}}
+int32_t WinRemoteSurfaceIdFromHandle(const void* native) {{
+  return native == &g_remote_native_token ? 7 : 0;
+}}
+void FocusWinRemoteSurfaceForTemporaryIme(int32_t sid) {{
+  ++g_remote_temp_ime_focus_calls;
+  g_last_remote_temp_ime_sid = sid;
+  g_legacy_has_focus = true;
+}}
 
 bool CanFocusPopupWindowPlatform(views::Widget* w) {{
   return w && w->can_focus;
@@ -353,7 +373,7 @@ struct ZanInvarLoader {{
   bool loaded = true;
   bool is_loaded() const {{ return loaded; }}
   auto native_view() const {{
-    return [](int32_t) -> void* {{ return &g_legacy_native_token; }};
+    return [](int32_t) -> void* {{ return g_active_native_view; }};
   }}
   auto push_snapshot() const {{
     return [](int32_t, const char*, uint32_t) {{ ++g_legacy_snapshot_pushes; }};
@@ -610,6 +630,25 @@ int main() {{
   CHECK(zan::g_legacy_focus_calls == 1);
   CHECK(zan::g_legacy_snapshot_pushes == 1);
   CHECK(shell.texture_transient_pushes == 3);
+
+  // 8. Remote handle PopupClosed: reason="action" (e.g. context menu -> Rename)
+  //    routes through FocusWinRemoteSurfaceForTemporaryIme so finishing rename
+  //    returns focus to the page, while reason="escape" uses normal sidebar focus.
+  zan::g_active_native_view = &zan::g_remote_native_token;
+  base::DictValue ev_remote_action;
+  ev_remote_action.Set("reason", std::string("action"));
+  sb.PopupClosed(legacy_origin, /*revision=*/1, std::move(ev_remote_action),
+                 zan::PopupFocusReturn::kSidebar);
+  CHECK(zan::g_remote_temp_ime_focus_calls == 1);
+  CHECK(zan::g_last_remote_temp_ime_sid == 7);
+  CHECK(zan::g_legacy_focus_calls == 1);
+
+  base::DictValue ev_remote_escape;
+  ev_remote_escape.Set("reason", std::string("escape"));
+  sb.PopupClosed(legacy_origin, /*revision=*/1, std::move(ev_remote_escape),
+                 zan::PopupFocusReturn::kSidebar);
+  CHECK(zan::g_remote_temp_ime_focus_calls == 1);
+  CHECK(zan::g_legacy_focus_calls == 2);
   return 0;
 }}
 """

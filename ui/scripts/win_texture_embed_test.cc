@@ -2157,7 +2157,7 @@ void TestTextureInput() {
     return RouteTextureKey(vk, mods, editable, false, false,
                            vk >= 'A' && vk <= 'Z' ? vk : 0);
   };
-  for (char vk : std::string("TLWRFS"))
+  for (char vk : std::string("TLWRFSN"))
     assert(route(vk, 2).route == R::kBrowser);
   assert(route('K', 2).route != R::kBrowser);
   for (char vk : std::string("SCATIBN"))
@@ -2210,7 +2210,7 @@ void TestTextureInput() {
     assert(!skip('P', 3));
     assert(skip('Z', 3) && route('Z', 3, editable).code == 1000 + 'z');
     assert(!skip(0x21, 2) && !skip(0x22, 2) && !skip(0x73, 2));
-    assert(!skip(0x73, 4) && !skip('T', 2) && !skip(0x25, 4));
+    assert(!skip(0x73, 4) && !skip('T', 2) && !skip('N', 2) && !skip(0x25, 4));
     assert(skip(0x27, 4));
     assert(route('T', 2).SkipDefault(editable, true, false));
     assert(route('T', 2).SkipDefault(editable, false, true));

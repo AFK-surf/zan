@@ -493,6 +493,7 @@ struct ZanInvarSidebar {
   bool UndoDeleteFolder(const std::string&, DeleteFolderUndoRecord);
   void OnDeletedFolderRestored(const std::string&, DeleteFolderUndoRecord, const base::DictValue&);
   bool HandleRedoTabOperationShortcut();
+  bool last_overlay_nav_committed_ = false;
 
   content::WebContents* Insert(int index, bool pinned, const std::string& url, SessionPlacement at) {
     auto wc = std::make_unique<content::WebContents>();

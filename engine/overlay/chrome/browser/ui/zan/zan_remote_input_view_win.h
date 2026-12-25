@@ -11,6 +11,7 @@
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_remote_ax_tree.h"
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
@@ -20,6 +21,9 @@
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/view.h"
 #include "ui/views/view_targeter_delegate.h"
+#include "ui/views/view_tracker.h"
+#include "ui/views/widget/widget.h"
+#include "ui/views/widget/widget_observer.h"
 
 namespace ui {
 struct AXActionData;
@@ -36,6 +40,7 @@ namespace zan {
 // Chromium owns all OS input without creating any Win32 child HWND.
 class ZanRemoteInputViewWin final : public views::View,
                                     public views::ViewTargeterDelegate,
+                                    public views::WidgetObserver,
                                     public ui::TextInputClient {
   METADATA_HEADER(ZanRemoteInputViewWin, views::View)
 
@@ -61,6 +66,10 @@ class ZanRemoteInputViewWin final : public views::View,
                         std::optional<std::string_view> text = std::nullopt);
   void RequestNativeDrag();
   void SetBlurCallback(base::RepeatingClosure blur) { blur_ = std::move(blur); }
+  void SetFallbackFocusCallback(base::RepeatingClosure fallback) {
+    fallback_focus_ = std::move(fallback);
+  }
+  void FocusForTemporaryIme();
   void SetPopupShortcutTarget(base::RepeatingCallback<void*()> target) {
     popup_target_ = std::move(target);
   }
@@ -83,6 +92,9 @@ class ZanRemoteInputViewWin final : public views::View,
   ui::Cursor GetCursor(const ui::MouseEvent& event) override;
   void OnFocus() override;
   void OnBlur() override;
+  void AddedToWidget() override;
+  void RemovedFromWidget() override;
+  void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
   bool HandleAccessibleAction(const ui::AXActionData& action_data) override;
   bool SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) override;
   void OnKeyEvent(ui::KeyEvent* event) override;
@@ -163,6 +175,8 @@ class ZanRemoteInputViewWin final : public views::View,
     double h = 0.0;
   };
   void ApplyRemoteImeState(bool notify_input_method);
+  bool AcquireTemporaryFocus(bool for_ime);
+  void ReleaseTemporaryFocus();
   void EndInput();
   TextureKey KeyForEvent(const ui::KeyEvent& event) const;
   void SendText(int kind, const std::u16string& text, int start = 0, int length = 0);
@@ -178,9 +192,16 @@ class ZanRemoteInputViewWin final : public views::View,
   uint64_t input_generation_ = 0;
   int cursor_kind_ = 0;
   int top_resize_passthrough_dip_ = 0;
+  bool focus_acquired_for_ime_ = false;
+  bool focus_acquired_for_drag_ = false;
+  bool pending_ime_focus_on_activate_ = false;
+  views::ViewTracker pre_temp_focus_view_;
   PopupPointerFocus<bool> pointer_focus_;
   base::RepeatingClosure blur_;
+  base::RepeatingClosure fallback_focus_;
   base::RepeatingCallback<void*()> popup_target_;
+  base::ScopedObservation<views::Widget, views::WidgetObserver>
+      widget_observation_{this};
   std::unordered_map<int32_t, raw_ptr<views::AXVirtualView>> ax_nodes_;
   int32_t focused_ax_id_ = 0;
   base::WeakPtrFactory<ZanRemoteInputViewWin> weak_factory_{this};

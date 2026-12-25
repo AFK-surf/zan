@@ -221,6 +221,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   raw_ptr<ZanInvarLoader> owner_ = nullptr;
 #if BUILDFLAG(IS_WIN)
   base::CallbackListSubscription remote_fallback_sub_;
+  bool focus_active_web_contents_on_hide_ = false;
 #endif
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;
