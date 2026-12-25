@@ -313,6 +313,8 @@ source_set("zan") {
     "zan_drm_tab_helper.h",
     "zan_drm_tab_policy.h",
     "zan_drm_tab_state.h",
+    "zan_drm_webview_api.h",
+    "zan_drm_webview_host.h",
     "zan_drm_wiring_policy.h",
     "zan_drag_card_widget.cc",
     "zan_drag_card_widget.h",
