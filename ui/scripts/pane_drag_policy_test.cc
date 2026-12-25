@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cmath>
 #include <initializer_list>
+#include <vector>
 
 using namespace zan::pane_drag;
 
@@ -99,6 +100,272 @@ void TestSwing() {
   assert(std::isfinite(late.angle) && late.angle <= kMaxTiltDeg);
 }
 
+// A drag as ZanPaneDrag runs it: 60 frames a second, the sidebar the 200 left
+// of two panes of 400, what it is told kept, and how often the drag ended.
+struct Drag {
+  Course course;
+  double now = 1000;
+  Point at{210, 10};
+  std::vector<Phase> told;
+  int finished = 0;
+
+  explicit Drag(bool still = false) : still(still) {
+    course.Start({200, 0, 400, 700}, {600, 0, 400, 700}, {10, 10}, at.x, now);
+    Frames(20);
+    assert(course.held_shown() && Near(course.pose().scale, kCardScale));
+  }
+  void Frame() {
+    now += 16;
+    if (course.in_hand()) {
+      if (const auto phase = course.Track(now, at, at.x < 200)) {
+        told.push_back(*phase);
+      }
+      course.Carry(now, at, still);
+    } else if (course.Coast(now, still)) {
+      assert(course.at_rest());
+      AssertAtRest();
+      finished += course.End();
+    }
+  }
+  void Frames(int n) {
+    while (n-- > 0) {
+      Frame();
+    }
+  }
+  void To(Point p, int frames) {
+    at = p;
+    Frames(frames);
+  }
+  void IntoSidebar() {
+    To({50, 200}, 4);
+    assert(told == std::vector<Phase>{Phase::kMove});
+    assert(!course.held_shown() && course.sidebar_holds());
+  }
+  void Release() {
+    if (const auto phase = course.Release(now, still)) {
+      told.push_back(*phase);
+    }
+  }
+  void Cancel() {
+    if (const auto phase = course.CallOff()) {
+      told.push_back(*phase);
+    }
+    course.GoBack(now, still);
+  }
+  void Interrupt(Interruption why) {
+    if (Course::EndsAtOnce(why)) {
+      finished += course.End();
+    } else {
+      Cancel();
+    }
+  }
+  // The last frame is drawn as the panes will be laid out, in full view.
+  void AssertAtRest() const {
+    const double held_by = course.traded() ? 400 : 0;
+    assert(Near(course.pose().at.x, 210 + held_by));
+    assert(Near(course.pose().at.y, 10));
+    assert(course.pose().scale == 1 && course.pose().angle == 0);
+    assert(course.held_shown() && Near(course.shadow(), 0));
+    assert(Near(course.sibling_offset().x, -held_by));
+  }
+  // Every end comes to this, however often it is ended again.
+  void AssertOver(bool traded) {
+    assert(finished == 1 && course.over() && course.traded() == traded);
+    for (Interruption why :
+         {Interruption::kWindowInactive, Interruption::kWindowHidden,
+          Interruption::kWindowClosing, Interruption::kPaneGone}) {
+      Interrupt(why);
+    }
+    Release();
+    course.OnAnswer(Answer::kStays, now, still);
+    Frames(40);
+    assert(finished == 1 && course.over());
+  }
+
+  bool still;
+};
+
+void TestLetGoOverThePanes() {
+  for (bool still : {false, true}) {
+    Drag there(still);
+    there.To({900, 100}, 30);
+    assert(Near(there.course.sibling_offset().x, -400));
+    there.Release();
+    there.Frames(40);
+    there.AssertOver(true);
+
+    Drag back(still);
+    back.To({900, 100}, 30);
+    back.To({210, 10}, 30);
+    back.Release();
+    back.Frames(40);
+    assert(back.told.empty());
+    back.AssertOver(false);
+
+    Drag cancelled(still);
+    cancelled.To({900, 100}, 30);
+    cancelled.Cancel();
+    cancelled.Frames(40);
+    cancelled.AssertOver(false);
+  }
+}
+
+// Reduced motion turned off again right after a trade: the sibling, already
+// there, does not go back to slide.
+void TestSiblingStaysWhereItGot() {
+  Drag d(true);
+  d.To({900, 100}, 1);
+  assert(Near(d.course.sibling_offset().x, -400));
+  d.still = false;
+  d.Frames(1);
+  assert(Near(d.course.sibling_offset().x, -400));
+}
+
+void TestInAndOutOfTheSidebar() {
+  Drag d;
+  // The card is seen until the row it becomes can be there.
+  d.To({50, 200}, 1);
+  assert(d.course.held_shown());
+  d.Frames(3);
+  assert(!d.course.held_shown());
+  // Held still it is told nothing more; moved, it is.
+  d.Frames(10);
+  assert(d.told.size() == 1);
+  d.To({50, 220}, 1);
+  assert(d.told.size() == 2 && d.told.back() == Phase::kMove);
+  d.To({300, 200}, 1);
+  assert(d.told.back() == Phase::kLeave);
+  assert(d.course.held_shown() && !d.course.sidebar_holds());
+  d.Release();
+  d.Frames(40);
+  assert(d.told.size() == 3);
+  d.AssertOver(false);
+}
+
+void TestLetGoInTheSidebar() {
+  // It leaves: the Split View ends the drag, and the sidebar is told no more.
+  Drag leaves;
+  leaves.IntoSidebar();
+  leaves.Release();
+  assert(leaves.told.back() == Phase::kDrop);
+  leaves.course.OnAnswer(Answer::kLeaves, leaves.now, false);
+  assert(!leaves.course.sidebar_holds() && !leaves.course.held_shown());
+  leaves.Interrupt(Interruption::kPaneGone);
+  leaves.AssertOver(false);
+  assert(leaves.told.size() == 2);
+
+  for (Answer answer : {Answer::kStays, Answer::kRefused}) {
+    Drag d;
+    d.IntoSidebar();
+    d.Release();
+    d.course.OnAnswer(answer, d.now, false);
+    assert(d.course.held_shown());
+    d.Frames(40);
+    d.AssertOver(false);
+  }
+
+  Drag unanswered;
+  unanswered.IntoSidebar();
+  unanswered.Release();
+  unanswered.Frames(20);
+  assert(unanswered.finished == 0);
+  unanswered.Frames(60);
+  unanswered.AssertOver(false);
+}
+
+// Called off by the sidebar itself, it is not told what it said.
+void TestSidebarCallsItOff() {
+  Drag d;
+  d.IntoSidebar();
+  d.course.OnAnswer(Answer::kStays, d.now, false);
+  d.Frames(40);
+  assert(d.told.size() == 1);
+  d.AssertOver(false);
+}
+
+// The rows covered: carried on in full view, and not offered again until it has
+// been out of the sidebar.
+void TestCoveredSidebar() {
+  Drag d;
+  d.To({50, 200}, 1);
+  d.course.OnAnswer(Answer::kRefused, d.now, false);
+  d.To({60, 210}, 10);
+  assert(d.told.size() == 1 && d.course.held_shown());
+  d.To({900, 100}, 30);
+  d.To({50, 200}, 4);
+  assert(d.told.size() == 2 && !d.course.held_shown());
+  d.course.OnAnswer(Answer::kRefused, d.now, false);
+  assert(d.course.held_shown());
+  d.To({900, 100}, 30);
+  d.Release();
+  d.Frames(40);
+  d.AssertOver(true);
+}
+
+// No release ever comes. A window that is only left shows the pane going back;
+// anything else ends it there and then. Over the sidebar, the sidebar is told:
+// here, or, where the drag is dropped, by the header, which sees it still holds.
+void TestCutShort() {
+  for (bool in_sidebar : {false, true}) {
+    for (Interruption why :
+         {Interruption::kWindowInactive, Interruption::kWindowHidden,
+          Interruption::kWindowClosing, Interruption::kPanesLaidOut,
+          Interruption::kPaneGone, Interruption::kLayerGone,
+          Interruption::kCompositorGone}) {
+      Drag d;
+      if (in_sidebar) {
+        d.IntoSidebar();
+      }
+      d.Interrupt(why);
+      if (why == Interruption::kWindowInactive) {
+        assert(d.finished == 0 && d.course.held_shown());
+        assert(!d.course.sidebar_holds());
+        assert(d.told.empty() || d.told.back() == Phase::kLeave);
+        d.Frames(40);
+      } else {
+        assert(d.finished == 1 && d.course.sidebar_holds() == in_sidebar);
+      }
+      const bool holds = d.course.sidebar_holds();
+      assert(!holds || d.told.back() == Phase::kMove);
+      assert(d.finished == 1 && d.course.over() && !d.course.traded());
+    }
+  }
+  // Cut short on its way back.
+  Drag settling;
+  settling.Release();
+  settling.Frames(3);
+  settling.Interrupt(Interruption::kPanesLaidOut);
+  settling.AssertOver(false);
+}
+
+// The sidebar answers, or the Split View ends, before being told returns.
+void TestAnsweredWhileTold() {
+  Drag moved;
+  moved.at = {50, 200};
+  assert(moved.course.Track(moved.now += 16, moved.at, true) == Phase::kMove);
+  moved.course.OnAnswer(Answer::kStays, moved.now, false);
+  moved.course.Carry(moved.now, moved.at, false);
+  moved.Frames(40);
+  moved.AssertOver(false);
+
+  Drag left;
+  left.IntoSidebar();
+  left.at = {300, 200};
+  assert(left.course.Track(left.now += 16, left.at, false) == Phase::kLeave);
+  left.course.OnAnswer(Answer::kStays, left.now, false);
+  left.course.Carry(left.now, left.at, false);
+  assert(!left.course.in_hand());
+  left.Frames(40);
+  left.AssertOver(false);
+
+  Drag ended;
+  ended.IntoSidebar();
+  assert(ended.course.CallOff() == Phase::kLeave);
+  ended.Interrupt(Interruption::kPaneGone);
+  ended.course.GoBack(ended.now, false);
+  ended.AssertOver(false);
+}
+
 }  // namespace
 
 int main() {
@@ -108,5 +375,13 @@ int main() {
   TestCardHangsFromThePointer();
   TestSettlingEndsAtRest();
   TestSwing();
+  TestLetGoOverThePanes();
+  TestSiblingStaysWhereItGot();
+  TestInAndOutOfTheSidebar();
+  TestLetGoInTheSidebar();
+  TestSidebarCallsItOff();
+  TestCoveredSidebar();
+  TestCutShort();
+  TestAnsweredWhileTold();
   return 0;
 }

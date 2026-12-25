@@ -41,8 +41,20 @@ pane_drag::Rect ToRect(const gfx::Rect& r) {
           static_cast<double>(r.width()), static_cast<double>(r.height())};
 }
 
-double Ms(base::TimeDelta d) {
-  return d.InMillisecondsF();
+double Ms(base::TimeTicks t) {
+  return (t - base::TimeTicks()).InMillisecondsF();
+}
+
+double Now() {
+  return Ms(base::TimeTicks::Now());
+}
+
+pane_drag::Point ToPoint(const gfx::Point& p) {
+  return {static_cast<double>(p.x()), static_cast<double>(p.y())};
+}
+
+bool Still() {
+  return gfx::Animation::PrefersReducedMotion();
 }
 
 }  // namespace
@@ -121,8 +133,9 @@ bool ZanPaneDrag::Start() {
     return false;
   }
   held_rect_ = ToRect(held_.view->GetMirroredBounds());
-  sibling_rect_ = ToRect(sibling_.view->GetMirroredBounds());
-  if (held_rect_.empty() || sibling_rect_.empty()) {
+  const pane_drag::Rect sibling_rect =
+      ToRect(sibling_.view->GetMirroredBounds());
+  if (held_rect_.empty() || sibling_rect.empty()) {
     return false;
   }
   if (!TakeLayer(held_) || !TakeLayer(sibling_)) {
@@ -152,154 +165,62 @@ bool ZanPaneDrag::Start() {
       this, held_.view->GetWidget()->GetNativeWindow(),
       {ui::EventType::kKeyPressed});
 
-  trade_ = pane_drag::ComputeTrade(held_rect_, sibling_rect_);
-  state_ = State::kCarried;
-  lifted_at_ = state_at_ = slide_at_ = base::TimeTicks::Now();
-  pose_ = pane_drag::RestingPose(held_rect_, {double(grab_.x()), double(grab_.y())},
-                                 trade_, false);
-  pointer_x_ = ToParent(ScreenPoint()).x;
+  course_.Start(held_rect_, sibling_rect, ToPoint(grab_),
+                ToParent(ScreenPoint()).x, Now());
   compositor_->AddAnimationObserver(this);
   return true;
 }
 
 void ZanPaneDrag::Release() {
-  switch (state_) {
-    case State::kCarried:
-      Settle(traded_);
-      return;
-    case State::kInSidebar:
-      state_ = State::kAwaitingSidebar;
-      state_at_ = base::TimeTicks::Now();
-      // (may answer, or end the Split View and this with it, before it returns)
-      Tell(Phase::kDrop, ScreenPoint());
-      return;
-    case State::kIdle:
-    case State::kAwaitingSidebar:
-    case State::kSettling:
-      return;
+  const auto phase = course_.Release(Now(), Still());
+  Draw();
+  if (phase) {
+    // (may answer, or end the Split View and this with it, before it returns)
+    callbacks_.tell_sidebar.Run(*phase, ScreenPoint());
   }
 }
 
 void ZanPaneDrag::Cancel() {
-  if (state_ == State::kInSidebar) {
+  if (const auto phase = course_.CallOff()) {
     auto weak = weak_.GetWeakPtr();
-    Tell(Phase::kLeave, ScreenPoint());
+    callbacks_.tell_sidebar.Run(*phase, ScreenPoint());
     if (!weak) {
       return;
     }
   }
-  if (state_ == State::kInSidebar || state_ == State::kCarried) {
-    Settle(false);
-  }
+  course_.GoBack(Now(), Still());
+  Draw();
 }
 
 void ZanPaneDrag::OnSidebarAnswer(pane_drag::Answer answer) {
-  sidebar_holds_ = false;
-  // (it leaves: the Split View ends next, and the header drops this drag)
-  if (answer == pane_drag::Answer::kLeaves ||
-      (state_ != State::kInSidebar && state_ != State::kAwaitingSidebar)) {
-    return;
-  }
-  if (answer == pane_drag::Answer::kStays) {
-    Settle(false);
-  } else if (state_ == State::kAwaitingSidebar) {
-    Settle(traded_);
-  } else {
-    sidebar_refused_ = true;
-    state_ = State::kCarried;
-    ShowHeld(true);
-  }
+  course_.OnAnswer(answer, Now(), Still());
+  Draw();
 }
 
 void ZanPaneDrag::OnAnimationStep(base::TimeTicks timestamp) {
-  const double dt = last_step_ ? Ms(timestamp - *last_step_) : 0;
-  last_step_ = timestamp;
+  const double now = Ms(timestamp);
   auto weak = weak_.GetWeakPtr();
-
-  if (state_ == State::kAwaitingSidebar) {
-    if (Ms(timestamp - state_at_) >= pane_drag::kSidebarAnswerMs) {
-      Settle(false);
-    }
-    return;
-  }
-
-  if (state_ == State::kSettling) {
-    const double elapsed = Ms(timestamp - state_at_);
-    SetPose(pane_drag::SettlingPose(
-        settle_from_,
-        pane_drag::RestingPose(held_rect_,
-                               {double(grab_.x()), double(grab_.y())}, trade_,
-                               traded_),
-        elapsed));
-    shadow_->layer()->SetOpacity(
-        1.0f - pane_drag::EaseOut(elapsed, pane_drag::kSettleMs));
-    SlideSibling(timestamp);
-    if (elapsed >= pane_drag::kSettleMs && slide_ == (traded_ ? 1 : 0)) {
-      // (not from inside the compositor's step: it moves tabs. This last frame
-      // is drawn exactly as what follows it.)
-      state_ = State::kIdle;
-      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-          FROM_HERE, base::BindOnce(&ZanPaneDrag::Settled, weak));
-    }
-    return;
-  }
-
-  if (state_ != State::kCarried && state_ != State::kInSidebar) {
-    return;
-  }
-
-  const gfx::Point screen = ScreenPoint();
-  const bool over_sidebar = callbacks_.over_sidebar.Run(screen);
-  sidebar_refused_ = sidebar_refused_ && over_sidebar;
-  if (over_sidebar && !sidebar_refused_) {
-    if (state_ == State::kCarried) {
-      state_at_ = timestamp;
-    }
-    if (Ms(timestamp - state_at_) >= pane_drag::kHandOverMs) {
-      ShowHeld(false);
-    }
-    if (state_ == State::kCarried || screen != told_) {
-      state_ = State::kInSidebar;
-      told_ = screen;
-      Tell(Phase::kMove, screen);
-      if (!weak) {
+  if (course_.in_hand()) {
+    const gfx::Point screen = ScreenPoint();
+    if (const auto phase = course_.Track(now, ToPoint(screen),
+                                         callbacks_.over_sidebar.Run(screen))) {
+      callbacks_.tell_sidebar.Run(*phase, screen);
+      if (!weak || course_.over()) {
         return;
       }
     }
-  } else if (state_ == State::kInSidebar) {
-    Tell(Phase::kLeave, screen);
-    if (!weak) {
-      return;
-    }
-    if (state_ != State::kInSidebar) {
-      return;
-    }
-    state_ = State::kCarried;
-    swing_ = {};
-    ShowHeld(true);
+    course_.Carry(now, ToParent(screen), Still());
+  } else if (course_.Coast(now, Still())) {
+    // (not from inside the compositor's step: it moves tabs. This last frame is
+    // drawn exactly as what follows it.)
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&ZanPaneDrag::Settled, weak));
   }
-
-  const pane_drag::Point pointer = ToParent(screen);
-  const pane_drag::Point grab{double(grab_.x()), double(grab_.y())};
-  const bool still = gfx::Animation::PrefersReducedMotion();
-  if (!still && dt > 0) {
-    swing_.Step((pointer.x - pointer_x_) / dt * 1000, dt);
-  }
-  pointer_x_ = pointer.x;
-  const double lifted = still ? pane_drag::kLiftMs : Ms(timestamp - lifted_at_);
-  SetPose(pane_drag::CarriedPose(pointer, lifted, swing_.angle));
-  shadow_->layer()->SetOpacity(pane_drag::EaseOut(lifted, pane_drag::kLiftMs));
-  if (state_ == State::kCarried) {
-    SetTraded(pane_drag::WantsTrade(
-                  held_rect_, sibling_rect_, trade_,
-                  pane_drag::CardCenter(held_rect_, grab, pointer), traded_),
-              timestamp);
-  }
-  SlideSibling(timestamp);
+  Draw();
 }
 
 void ZanPaneDrag::OnCompositingShuttingDown(ui::Compositor* compositor) {
-  Abort();
+  Interrupt(pane_drag::Interruption::kCompositorGone);
 }
 
 void ZanPaneDrag::OnEvent(const ui::Event& event) {
@@ -312,18 +233,18 @@ void ZanPaneDrag::OnEvent(const ui::Event& event) {
 void ZanPaneDrag::OnViewBoundsChanged(views::View* view) {
   // The window was resized, or the panes laid out anew: nothing measured
   // stands any more.
-  Abort();
+  Interrupt(pane_drag::Interruption::kPanesLaidOut);
 }
 
 void ZanPaneDrag::OnViewIsDeleting(views::View* view) {
   views_.RemoveObservation(view);
   (view == held_.view ? held_ : sibling_).view = nullptr;
-  Abort();
+  Interrupt(pane_drag::Interruption::kPaneGone);
 }
 
 void ZanPaneDrag::LayerDestroyed(ui::Layer* layer) {
   layers_.RemoveObservation(layer);
-  Abort();
+  Interrupt(pane_drag::Interruption::kLayerGone);
 }
 
 // Let go in another window, or under a system dialog, the grip never hears of
@@ -331,21 +252,20 @@ void ZanPaneDrag::LayerDestroyed(ui::Layer* layer) {
 void ZanPaneDrag::OnWidgetActivationChanged(views::Widget* widget,
                                             bool active) {
   if (!active) {
-    Cancel();
+    Interrupt(pane_drag::Interruption::kWindowInactive);
   }
 }
 
 void ZanPaneDrag::OnWidgetVisibilityChanged(views::Widget* widget,
                                             bool visible) {
-  // (no frame comes any more to bring the pane back by)
   if (!visible) {
-    Abort();
+    Interrupt(pane_drag::Interruption::kWindowHidden);
   }
 }
 
 void ZanPaneDrag::OnWidgetDestroying(views::Widget* widget) {
   window_.Reset();
-  Abort();
+  Interrupt(pane_drag::Interruption::kWindowClosing);
 }
 
 bool ZanPaneDrag::TakeLayer(Pane& pane) {
@@ -374,75 +294,45 @@ void ZanPaneDrag::GiveLayerBack(Pane& pane) {
   }
 }
 
-void ZanPaneDrag::Tell(Phase phase, const gfx::Point& screen) {
-  // (let go, it is the sidebar's to answer: it holds nothing after)
-  sidebar_holds_ = phase == Phase::kMove;
-  callbacks_.tell_sidebar.Run(phase, screen);
-}
-
-void ZanPaneDrag::SetPose(const pane_drag::Pose& pose) {
-  pose_ = pose;
+void ZanPaneDrag::Draw() {
+  if (course_.over()) {
+    return;
+  }
+  const pane_drag::Pose& pose = course_.pose();
   gfx::Transform t;
   t.Translate(pose.at.x - held_rect_.x, pose.at.y - held_rect_.y);
   t.Rotate(pose.angle);
   t.Scale(pose.scale, pose.scale);
   t.Translate(-grab_.x(), -grab_.y());
   held_.view->layer()->SetTransform(t);
-}
-
-void ZanPaneDrag::SetTraded(bool traded, base::TimeTicks now) {
-  if (traded_ == traded) {
-    return;
+  shadow_->layer()->SetOpacity(static_cast<float>(course_.shadow()));
+  if (drawn_shown_ != course_.held_shown()) {
+    drawn_shown_ = course_.held_shown();
+    held_.view->layer()->SetOpacity(drawn_shown_ ? held_.opacity : 0.0f);
   }
-  traded_ = traded;
-  slide_from_ = slide_;
-  slide_at_ = now;
-}
-
-void ZanPaneDrag::SlideSibling(base::TimeTicks now) {
-  const double to = traded_ ? 1 : 0;
-  if (slide_ == to) {
-    return;
+  if (const pane_drag::Point to = course_.sibling_offset();
+      to != drawn_sibling_) {
+    drawn_sibling_ = to;
+    gfx::Transform slid;
+    slid.Translate(to.x, to.y);
+    sibling_.view->layer()->SetTransform(slid);
   }
-  const double elapsed = gfx::Animation::PrefersReducedMotion()
-                             ? pane_drag::kSlideMs
-                             : Ms(now - slide_at_);
-  slide_ = elapsed >= pane_drag::kSlideMs
-               ? to
-               : pane_drag::Mix(slide_from_, to,
-                                pane_drag::EaseOut(elapsed,
-                                                   pane_drag::kSlideMs));
-  gfx::Transform t;
-  t.Translate(trade_.sibling.x * slide_, trade_.sibling.y * slide_);
-  sibling_.view->layer()->SetTransform(t);
-}
-
-void ZanPaneDrag::ShowHeld(bool shown) {
-  held_.view->layer()->SetOpacity(shown ? held_.opacity : 0.0f);
-}
-
-void ZanPaneDrag::Settle(bool traded) {
-  const base::TimeTicks now = base::TimeTicks::Now();
-  state_ = State::kSettling;
-  state_at_ = now;
-  if (gfx::Animation::PrefersReducedMotion()) {
-    state_at_ -= base::Milliseconds(pane_drag::kSettleMs);
-  }
-  settle_from_ = pose_;
-  SetTraded(traded, now);
-  ShowHeld(true);
 }
 
 void ZanPaneDrag::Settled() {
-  if (state_ != State::kIdle || !callbacks_.finished) {
+  if (!course_.at_rest() || !course_.End()) {
     return;
   }
   TearDown();
-  std::move(callbacks_.finished).Run(traded_);
+  std::move(callbacks_.finished).Run(course_.traded());
 }
 
-void ZanPaneDrag::Abort() {
-  if (!callbacks_.finished) {
+void ZanPaneDrag::Interrupt(pane_drag::Interruption why) {
+  if (!pane_drag::Course::EndsAtOnce(why)) {
+    Cancel();
+    return;
+  }
+  if (!course_.End()) {
     return;
   }
   TearDown();
@@ -452,7 +342,7 @@ void ZanPaneDrag::Abort() {
 }
 
 void ZanPaneDrag::TearDown() {
-  state_ = State::kIdle;
+  course_.End();
   views_.RemoveAllObservations();
   layers_.RemoveAllObservations();
   window_.Reset();
