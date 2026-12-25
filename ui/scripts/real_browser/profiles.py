@@ -36,6 +36,18 @@ from sidebar_navigation import exercise as check_navigation, only_page
 from tabs import check_tabs, choose, find_control
 
 TRACE = ActionTrace()
+_EXECUTED_CASES = None
+
+
+def timed_case(name, fn):
+    t0 = time.monotonic()
+    try:
+        result = fn()
+    finally:
+        print(f"[timing] case={name} ms={(time.monotonic() - t0) * 1000:.0f}", flush=True)
+    if _EXECUTED_CASES is not None:
+        _EXECUTED_CASES.append(name)
+    return result
 
 _last_launch_closed_at = None
 _WIN_REMOTE_MODE = "default"
@@ -962,7 +974,7 @@ def layout_cases(exe, lib):
             with scratch("zan-layout-" + name + "-") as profile:
                 def start(profile_id="Default", title="Profile smoke"):
                     return launch(exe, profile, lib, profile_id=profile_id, title=title)
-                run_case(start, profile, until)
+                timed_case(f"layout.{name}", lambda: run_case(start, profile, until))
         except Exception as error:
             print(f"Layout case {name} failed: {error}", flush=True)
             raise
@@ -1198,28 +1210,37 @@ def check_sidebar_actions(exe, lib):
         extensions.prepare_sidebar(profile)
         with launch(exe, profile, lib, extension) as browser:
             if sys.platform == "win32":
-                app_menu.check_pages(browser, until)
-            pinned = extensions.pin(browser, until)
-            favorite = favorites.save(browser, until, favorite_url)
+                timed_case("sidebar.app_menu", lambda: app_menu.check_pages(browser, until))
+            pinned = timed_case("sidebar.extensions_pin", lambda: extensions.pin(browser, until))
+            favorite = timed_case("sidebar.favorites_save", lambda: favorites.save(browser, until, favorite_url))
             browser.settings()
-            retained = case_folders(browser)
-            spaces = case_create_spaces(browser)
-            case_switch_spaces(browser)
+            retained = timed_case("sidebar.case_folders", lambda: case_folders(browser))
+            spaces = timed_case("sidebar.case_create_spaces", lambda: case_create_spaces(browser))
+            timed_case("sidebar.case_switch_spaces", lambda: case_switch_spaces(browser))
         print(f"Sidebar first launch and shutdown in {time.monotonic() - start:.1f}s", flush=True)
         with launch(exe, profile, lib, extension) as browser:
             # Deleting a space closes Settings to inspect the sole sidebar.
-            case_delete_space(browser, spaces)
-            case_space_icon_menu(browser, "EveningSpace", spaces["EveningSpace"], "MorningSpace")
-            case_delete_space_menu(browser, "EveningSpace", spaces["EveningSpace"])
+            timed_case("sidebar.case_delete_space", lambda: case_delete_space(browser, spaces))
+            timed_case(
+                "sidebar.case_space_icon_menu",
+                lambda: case_space_icon_menu(browser, "EveningSpace", spaces["EveningSpace"], "MorningSpace"),
+            )
+            timed_case(
+                "sidebar.case_delete_space_menu",
+                lambda: case_delete_space_menu(browser, "EveningSpace", spaces["EveningSpace"]),
+            )
             browser.settings()
-            case_delete_folder(browser, retained)
-            menu_folder = case_menu_folder(browser)
+            timed_case("sidebar.case_delete_folder", lambda: case_delete_folder(browser, retained))
+            menu_folder = timed_case("sidebar.case_menu_folder", lambda: case_menu_folder(browser))
             browser.click("Close Settings", control_type="Button")
             until("folder Settings closed", lambda: not browser.desktop.find("Filter Settings")
                   and not browser.desktop.find("Close Settings"), browser.proc)
-            case_delete_folder_menu(browser, menu_folder, retained["FolderToKeep"])
-            extensions.verify_and_unpin(browser, pinned, until)
-            favorites.reopen_and_remove(browser, favorite, until)
+            timed_case(
+                "sidebar.case_delete_folder_menu",
+                lambda: case_delete_folder_menu(browser, menu_folder, retained["FolderToKeep"]),
+            )
+            timed_case("sidebar.extensions_verify_and_unpin", lambda: extensions.verify_and_unpin(browser, pinned, until))
+            timed_case("sidebar.favorites_reopen_and_remove", lambda: favorites.reopen_and_remove(browser, favorite, until))
         remaining = favorites.records(profile)
         if remaining is None or any(f["id"] == favorite["id"] for f in remaining):
             raise AssertionError("Favorite removal did not survive shutdown")
@@ -1341,7 +1362,7 @@ def restore_control_page(browser, target_id, title="Profile smoke"):
           browser.proc)
 
 
-def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False):
+def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False, smoke=False):
     start = time.monotonic()
     if not TRACE.enabled and include_e2e:
         e2e_checks.verify_host_binary(exe, lib)
@@ -1354,7 +1375,7 @@ def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False):
             if (include_e2e and not TRACE.enabled) else {}
         )
         # Overlap unclean-recovery's idle exit_type=Crashed disk flush timer with launch #1.
-        with (nullcontext(None) if TRACE.enabled else recovery_session(exe, lib, until)) as finish_recovery:
+        with (nullcontext(None) if (TRACE.enabled or smoke) else recovery_session(exe, lib, until)) as finish_recovery:
             with (nullcontext(None) if TRACE.enabled else search_provider()) as provider:
                 with launch(exe, profile, lib, search_base=None if TRACE.enabled else provider[0],
                             title=title, **launch_extra) as browser:
@@ -1363,37 +1384,54 @@ def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False):
                     # instead of stalling profile_id() / case_delete() later.
                     browser.settings()
                     original = until("original profile name", lambda: initial_profile_name(browser), browser.proc)
-                    created = case_create(browser, persisted=False)
+                    case_prefix = "trace" if TRACE.enabled else "profiles"
+                    created = timed_case(f"{case_prefix}.case_create", lambda: case_create(browser, persisted=False))
                     if TRACE.enabled:
-                        case_rename(browser, created)
+                        timed_case("trace.case_rename", lambda: case_rename(browser, created))
                         close_settings(browser, "Settings closed before trace cases")
-                        case_drag_before(browser)
-                        check_navigation(browser, until, before_input=TRACE.finish)
-                        app_menu.check_pages(browser, until, settings=True)
-                        case_compact_spaces(browser)
+                        timed_case("trace.case_drag_before", lambda: case_drag_before(browser))
+                        timed_case("trace.check_navigation", lambda: check_navigation(browser, until, before_input=TRACE.finish))
+                        timed_case("trace.app_menu", lambda: app_menu.check_pages(browser, until, settings=True))
+                        timed_case("trace.case_compact_spaces", lambda: case_compact_spaces(browser))
                         browser.settings()
-                        case_switch(browser, original, {RENAMED: created, original: "Default"})
-                        case_delete(browser, wait_disk=False)
+                        timed_case(
+                            "trace.case_switch",
+                            lambda: case_switch(browser, original, {RENAMED: created, original: "Default"}),
+                        )
+                        timed_case("trace.case_delete", lambda: case_delete(browser, wait_disk=False))
                     else:
                         close_settings(browser, "Settings closed before search and tab checks")
                         original_id = only_page(browser)["targetId"]
                         if include_e2e:
-                            e2e_checks.verify_in_launch(
-                                browser, until, original_id,
-                                restore=lambda: restore_control_page(browser, original_id, title=title),
+                            timed_case(
+                                "profiles.e2e_verify_in_launch",
+                                lambda: e2e_checks.verify_in_launch(
+                                    browser, until, original_id,
+                                    restore=lambda: restore_control_page(browser, original_id, title=title),
+                                ),
                             )
-                        check_search(browser, until, provider)
-                        check_windows(browser, until)
-                        check_navigation(browser, until, before_input=TRACE.finish, original_id=original_id)
+                        timed_case("profiles.check_search", lambda: check_search(browser, until, provider))
+                        timed_case("profiles.check_windows", lambda: check_windows(browser, until))
+                        timed_case(
+                            "profiles.check_navigation",
+                            lambda: check_navigation(browser, until, before_input=TRACE.finish, original_id=original_id),
+                        )
                         restore_control_page(browser, original_id, title=title)
-                        check_tabs(browser, until)
+                        timed_case("profiles.check_tabs", lambda: check_tabs(browser, until))
                         browser.settings()
                         created = browser.profile_id(NAME)
-                        original = switch_rename_editor(browser, original)
-                        case_rename(browser, created)
-                        case_switch(browser, original, {RENAMED: created, original: "Default"})
+                        if not smoke:
+                            original = timed_case(
+                                "profiles.switch_rename_editor",
+                                lambda: switch_rename_editor(browser, original),
+                            )
+                        timed_case("profiles.case_rename", lambda: case_rename(browser, created))
+                        timed_case(
+                            "profiles.case_switch",
+                            lambda: case_switch(browser, original, {RENAMED: created, original: "Default"}),
+                        )
             if finish_recovery is not None:
-                finish_recovery()
+                timed_case("profiles.recovery_finish", finish_recovery)
         if TRACE.enabled:
             final = names_on_disk(profile)
             if set(final.keys()) != {"Default"}:
@@ -1404,61 +1442,71 @@ def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False):
         if names.get("Default") != original or only_id(names, RENAMED) != created:
             raise RuntimeError(f"Editor handoff or rename wrote a different Profile: {names}")
         print("Both renamed Profiles persisted under their own IDs:", names, flush=True)
+        if smoke:
+            print(f"Real profile smoke gate passed in {time.monotonic() - start:.1f}s")
+            return
         with launch(exe, profile, lib) as browser:
             browser.settings()
-            case_delete(browser, created, wait_disk=False)
+            timed_case("profiles.case_delete", lambda: case_delete(browser, created, wait_disk=False))
         final = names_on_disk(profile)
         if created in final or "Default" not in final:
             raise RuntimeError("Deleted profile persisted after shutdown")
         with launch(exe, profile, lib) as browser:
-            browser.settings()
-            if browser.profile_id(original) != "Default" or created in catalog(profile):
-                raise RuntimeError("Unexpected Profile catalog after restarting following deletion")
-            browser.control("Rename Profile " + original, control_type="Button")
-            if find_control(browser.desktop, "Rename Profile " + RENAMED, "Button"):
-                raise RuntimeError("Deleted Profile returned in Settings after restart")
-            version_target = check_active_profile_path(browser, "Default")
-            browser.check("post-delete restart and surviving Profile")
+            def _post_delete_restart():
+                browser.settings()
+                if browser.profile_id(original) != "Default" or created in catalog(profile):
+                    raise RuntimeError("Unexpected Profile catalog after restarting following deletion")
+                browser.control("Rename Profile " + original, control_type="Button")
+                if find_control(browser.desktop, "Rename Profile " + RENAMED, "Button"):
+                    raise RuntimeError("Deleted Profile returned in Settings after restart")
+                target = check_active_profile_path(browser, "Default")
+                browser.check("post-delete restart and surviving Profile")
+                return target
+
+            version_target = timed_case("profiles.post_delete_restart", _post_delete_restart)
             if include_multiselect:
-                import multiselect
-                ms_start = time.monotonic()
-                close_settings(browser, "Settings closed before multiselect")
-                # Earlier launches on this profile (e.g. case_switch's chrome://version/
-                # check and prior Profile smoke launches) can restore extra tabs alongside
-                # version_target. Keep one probe tab and close every other page target.
-                page_targets = [
-                    t for t in browser.cdp("Target.getTargets")["targetInfos"]
-                    if t["type"] == "page"
-                ]
-                if not any(t["targetId"] == version_target for t in page_targets):
-                    raise RuntimeError(f"Expected version target {version_target} in {page_targets!r}")
-                probe = layout.probe_url("Profile smoke")
-                candidates = [t for t in page_targets if t["targetId"] != version_target]
-                if not candidates:
-                    raise RuntimeError(f"No surviving tab besides {version_target} in {page_targets!r}")
-                host_id = next(
-                    (t["targetId"] for t in candidates if t.get("url") == probe),
-                    candidates[0]["targetId"],
-                )
-                extras = [t["targetId"] for t in page_targets if t["targetId"] != host_id]
-                print(
-                    "[multiselect] resetting tabs keep="
-                    f"{host_id} close={extras} "
-                    f"before={[(t['targetId'], t.get('title'), t.get('url')) for t in page_targets]}",
-                    flush=True,
-                )
-                for tid in extras:
-                    closed = browser.cdp("Target.closeTarget", targetId=tid)
-                    if not closed.get("success"):
-                        raise RuntimeError(f"Target.closeTarget({tid}) returned {closed!r}")
-                until("single surviving tab before multiselect",
-                      lambda: [t["targetId"] for t in browser.cdp("Target.getTargets")["targetInfos"]
-                               if t["type"] == "page"] == [host_id],
-                      browser.proc)
-                restore_control_page(browser, host_id, title=multiselect.TITLES[0])
-                driver = (multiselect.Mac if sys.platform == "darwin" else multiselect.Windows)(browser.desktop)
-                multiselect.check(browser, driver, until, layout.probe_url)
-                print(f"[timing] multiselect ms={(time.monotonic() - ms_start) * 1000:.0f}", flush=True)
+                def _run_multiselect():
+                    import multiselect
+                    ms_start = time.monotonic()
+                    close_settings(browser, "Settings closed before multiselect")
+                    # Earlier launches on this profile (e.g. case_switch's chrome://version/
+                    # check and prior Profile smoke launches) can restore extra tabs alongside
+                    # version_target. Keep one probe tab and close every other page target.
+                    page_targets = [
+                        t for t in browser.cdp("Target.getTargets")["targetInfos"]
+                        if t["type"] == "page"
+                    ]
+                    if not any(t["targetId"] == version_target for t in page_targets):
+                        raise RuntimeError(f"Expected version target {version_target} in {page_targets!r}")
+                    probe = layout.probe_url("Profile smoke")
+                    candidates = [t for t in page_targets if t["targetId"] != version_target]
+                    if not candidates:
+                        raise RuntimeError(f"No surviving tab besides {version_target} in {page_targets!r}")
+                    host_id = next(
+                        (t["targetId"] for t in candidates if t.get("url") == probe),
+                        candidates[0]["targetId"],
+                    )
+                    extras = [t["targetId"] for t in page_targets if t["targetId"] != host_id]
+                    print(
+                        "[multiselect] resetting tabs keep="
+                        f"{host_id} close={extras} "
+                        f"before={[(t['targetId'], t.get('title'), t.get('url')) for t in page_targets]}",
+                        flush=True,
+                    )
+                    for tid in extras:
+                        closed = browser.cdp("Target.closeTarget", targetId=tid)
+                        if not closed.get("success"):
+                            raise RuntimeError(f"Target.closeTarget({tid}) returned {closed!r}")
+                    until("single surviving tab before multiselect",
+                          lambda: [t["targetId"] for t in browser.cdp("Target.getTargets")["targetInfos"]
+                                   if t["type"] == "page"] == [host_id],
+                          browser.proc)
+                    restore_control_page(browser, host_id, title=multiselect.TITLES[0])
+                    driver = (multiselect.Mac if sys.platform == "darwin" else multiselect.Windows)(browser.desktop)
+                    multiselect.check(browser, driver, until, layout.probe_url)
+                    print(f"[timing] multiselect ms={(time.monotonic() - ms_start) * 1000:.0f}", flush=True)
+
+                timed_case("profiles.multiselect", _run_multiselect)
     if not include_e2e:
         # Standalone profiles runs keep invoking e2e-real-engine.mjs directly.
         e2e_start = time.monotonic()
@@ -1493,11 +1541,19 @@ def verify_trace_library(trace_lib):
             raise RuntimeError("Expected uninstrumented GPU library beside --trace-ui library")
 
 
-def run_ci_suites(browser, override, trace_lib=None):
+def run_ci_suites(browser, override, trace_lib=None, *, tier="full"):
+    if tier not in ("smoke", "full"):
+        raise RuntimeError(f"Unsupported CI tier: {tier!r}")
     t_total = time.monotonic()
     failures = []
+    phases = []
+    executed_cases = []
+    global _EXECUTED_CASES
+    prev_cases = _EXECUTED_CASES
+    _EXECUTED_CASES = executed_cases
 
     def run_phase(label, fn):
+        phases.append(label)
         try:
             run_ci_phase(label, fn)
         except Exception as exc:
@@ -1506,12 +1562,18 @@ def run_ci_suites(browser, override, trace_lib=None):
             failures.append((label, exc))
 
     try:
-        run_phase(
-            "Run profiles",
-            lambda: check_profiles(browser, override, include_multiselect=True, include_e2e=True),
-        )
-        run_phase("Run sidebar", lambda: check_sidebar_actions(browser, override))
-        run_phase("Run layout", lambda: layout_cases(browser, override))
+        if tier == "smoke":
+            run_phase(
+                "Run profiles",
+                lambda: check_profiles(browser, override, include_multiselect=False, include_e2e=True, smoke=True),
+            )
+        else:
+            run_phase(
+                "Run profiles",
+                lambda: check_profiles(browser, override, include_multiselect=True, include_e2e=True),
+            )
+            run_phase("Run sidebar", lambda: check_sidebar_actions(browser, override))
+            run_phase("Run layout", lambda: layout_cases(browser, override))
         if trace_lib is not None:
             try:
                 t_swap = time.monotonic()
@@ -1529,10 +1591,18 @@ def run_ci_suites(browser, override, trace_lib=None):
                 finally:
                     TRACE.configure(False)
     finally:
+        _EXECUTED_CASES = prev_cases
+        print(
+            f"[tier={tier}] phases={','.join(phases)} executed_cases={len(executed_cases)} "
+            f"cases={','.join(executed_cases)}",
+            flush=True,
+        )
         print(f"[timing] suites_total ms={(time.monotonic() - t_total) * 1000:.0f}", flush=True)
     if failures:
         summary = "; ".join(f"{label}: {exc}" for label, exc in failures)
         raise RuntimeError(f"CI suites failed ({len(failures)} phase(s)): {summary}")
+    if not executed_cases:
+        raise RuntimeError(f"CI tier={tier} executed 0 cases (phases={phases!r})")
 
 
 _WIN_REMOTE_DLLS = ("zan_invar_shell.dll", "zan_remote.dll", "zan_invar_gpu.dll")
@@ -1576,6 +1646,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=not TRACE.enabled)
     parser.add_argument("--suite", choices=("profiles", "sidebar", "layout", "ci"),
                         help="Run a single suite (or ci for all CI suites on one staged browser).")
+    parser.add_argument("--tier", choices=("smoke", "full"), default="full",
+                        help="CI suite tier (smoke or full; only valid with --suite ci).")
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--ui", type=Path)
     parser.add_argument("--trace-ui", type=Path,
@@ -1608,8 +1680,11 @@ def main():
             raise RuntimeError("--suite ci requires --ui without ZAN_REQUIRE_ACTION_TRACE")
         if trace_lib is not None:
             verify_trace_library(trace_lib)
-    elif trace_lib is not None:
-        raise RuntimeError("--trace-ui requires --suite ci")
+    else:
+        if trace_lib is not None:
+            raise RuntimeError("--trace-ui requires --suite ci")
+        if args.tier != "full":
+            raise RuntimeError("--tier smoke requires --suite ci")
     packaged_lib = (mac_candidate.packaged(exe) if sys.platform == "darwin" and not lib
                     else win_candidate.packaged(exe, args.manifest) if sys.platform == "win32" and not lib
                     else exe.with_name("zan_invar_shell.dll"))
@@ -1637,7 +1712,7 @@ def main():
         ):
             verify_win_remote_dlls(browser)
         if args.suite == "ci":
-            run_ci_suites(browser, override, trace_lib)
+            run_ci_suites(browser, override, trace_lib, tier=args.tier)
         elif args.suite == "layout":
             start = time.monotonic()
             layout_cases(browser, override)

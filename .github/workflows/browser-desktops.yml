@@ -32,6 +32,9 @@ on:
       suites:
         type: string
         default: 'all'
+      tier:
+        type: string
+        default: 'full'
 
 permissions:
   contents: read
@@ -316,14 +319,20 @@ jobs:
         shell: bash
         env:
           ZAN_ENGINE_STAGE_ROOT: ${{ runner.temp }}/zan-engine-stage
+          BROWSER_TIER: ${{ inputs.tier }}
+          TRACE_ID: ${{ inputs.trace_id }}
         run: |
           set -euo pipefail
           test "$CANDIDATE_FLAG" = --ui
-          trace_args=()
-          if [[ -n "${{ inputs.trace_id }}" ]]; then
-            trace_args=(--trace-ui "ui/out/trace/${CANDIDATE##*/}")
+          if [[ "${BROWSER_TIER}" != "smoke" && "${BROWSER_TIER}" != "full" ]]; then
+            echo "::error::Invalid tier='${BROWSER_TIER}' (expected 'smoke' or 'full')" >&2
+            exit 1
           fi
-          python ui/scripts/real_browser/profiles.py --suite ci --ui "${CANDIDATE:?}" "${trace_args[@]}"
+          if [[ -z "${TRACE_ID}" ]]; then
+            echo "::error::Missing required trace_id for CI browser suites" >&2
+            exit 1
+          fi
+          python ui/scripts/real_browser/profiles.py --suite ci --tier "${BROWSER_TIER}" --ui "${CANDIDATE:?}" --trace-ui "ui/out/trace/${CANDIDATE##*/}"
 
       - name: Clean staged browser app
         if: always() && inputs.version == ''

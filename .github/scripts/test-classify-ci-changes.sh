@@ -454,6 +454,17 @@ assert_case "push-main-empty-before" push "" "" "${HEAD}" true true true true tr
 assert_case "push-main-zero-before" push "" "0000000000000000000000000000000000000000" "${HEAD}" true true true true true true auto true true
 assert_case "push-main-unreachable-before" push "" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "${HEAD}" true true true true true true auto true true
 assert_case "schedule-cache-jobs" schedule "" "" "${HEAD}" windows true true false false false
+SCHEDULE_CRON="17 */4 * * *" assert_case "schedule-cache-cron" schedule "" "" "${HEAD}" windows true true false false false
+out_patrol="${WORK}/out.${PART}.patrol.txt"
+SCHEDULE_CRON="47 */4 * * *" run_classifier schedule "" "" "${HEAD}" "${out_patrol}"
+want_patrol=$'updater=false\nupdater_win=false\nupdater_win_sfx=false\nupdater_win_sfx_pr=false\nupdater_mac=false\ninstaller=false\nui_mac=true\nui_mac_pr=false\nui_offline=false\nui_win=true\nui_win_pr=false\nbrowser=true\nleak_long=true\npatch_cold=false'
+if [[ "$(cat "${out_patrol}")" != "${want_patrol}" ]]; then
+  fail "schedule-full-patrol: got:
+$(cat "${out_patrol}")
+want:
+${want_patrol}"
+fi
+PASS_COUNT=$((PASS_COUNT + 1))
 assert_case "manual-full" workflow_dispatch "" "" "${HEAD}" true true true true true true auto true true
 
 # 11. leak_long: true for each of verify-native-ui.sh's LEAK_LONG_PATHS (ui/deps.env, frame_log, the script itself,
@@ -1614,8 +1625,8 @@ for need in ("changes", "patch-cold-check", "integration-required"):
     if need not in jobs:
         sys.exit(f"ci.yml missing job {need}")
 changes = jobs["changes"]
-if "  workflow_dispatch:\n" not in text or "  schedule:\n    - cron: '17 */4 * * *'\n" not in text:
-    sys.exit("ci.yml must support manual runs and four-hour main cache warming")
+if "  workflow_dispatch:\n" not in text or "  schedule:\n    - cron: '17 */4 * * *'\n    - cron: '47 */4 * * *'\n" not in text:
+    sys.exit("ci.yml must support manual runs, four-hour main cache warming, and four-hour full browser/leak patrol")
 if "      actions: read\n" not in changes or "GH_TOKEN:" not in changes:
     sys.exit("changes needs Actions read access to verify a main push")
 import runpy
@@ -1650,6 +1661,7 @@ for line in ("      updater_mac: ${{ steps.filter.outputs.updater_mac }}\n",
              "      ui_win_pr: ${{ steps.filter.outputs.ui_win_pr }}\n",
              "      only_job: ${{ steps.only_job.outputs.only_job }}\n",
              "      patch_cold: ${{ steps.filter.outputs.patch_cold }}\n",
+             "          SCHEDULE_CRON: ${{ github.event.schedule }}\n",
              "          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}\n",
              "          HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}\n"):
     if line not in changes:
@@ -1679,7 +1691,8 @@ if "    name: Integration Required\n" not in ir or "    if: always()\n" not in i
 if "continue-on-error" in ir or "python3 -I -B .github/scripts/integration-required.py" not in ir:
     sys.exit("ci.yml integration-required must run integration-required.py and stop on its failure")
 for line in ("          NEEDS_JSON: ${{ toJSON(needs) }}\n", "          EVENT_NAME: ${{ github.event_name }}\n",
-             "          PR_DRAFT: ${{ github.event.pull_request.draft }}\n"):
+             "          PR_DRAFT: ${{ github.event.pull_request.draft }}\n",
+             "          SCHEDULE_CRON: ${{ github.event.schedule }}\n"):
     if line not in ir:
         sys.exit(f"ci.yml integration-required must pass {line.strip()!r}")
 m_needs = re.search(r"(?m)^    needs: \[([^\]]*)\]$", ir)
@@ -1926,8 +1939,13 @@ def needs(outputs=None, changes="success", only_job="", **results):
 main = runpy.run_path(judge)["main"]
 os.environ.pop("GITHUB_STEP_SUMMARY", None)
 
-def run(n, event="merge_group", draft="", raw=None, cli=False):
-    os.environ.update(NEEDS_JSON=raw if raw is not None else json.dumps(n), EVENT_NAME=event, PR_DRAFT=draft)
+def run(n, event="merge_group", draft="", schedule_cron="", raw=None, cli=False):
+    os.environ.update(
+        NEEDS_JSON=raw if raw is not None else json.dumps(n),
+        EVENT_NAME=event,
+        PR_DRAFT=draft,
+        SCHEDULE_CRON=schedule_cron,
+    )
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = main([judge])
@@ -1973,32 +1991,34 @@ cases = [
 PR_JOBS = {"updater", "updater-win", "native-ui-offline", "patch-cold-check"}
 PR_JOBS_ALL_NARROW = PR_JOBS | {"native-ui-win", "native-ui", "updater-win-sfx"}
 WARM = {"native-ui", "native-ui-offline", "native-ui-win", "updater-win", "win-installer-smoke", "patch-cold-check"}
-for label, event, draft, outputs, only_job, due in (
-    ("ready PR (all + win/mac/sfx narrow)", "pull_request", "false", ALL, "", PR_JOBS_ALL_NARROW),
-    ("draft PR (all + win/mac/sfx narrow)", "pull_request", "true", ALL, "", PR_JOBS_ALL_NARROW),
-    ("ready PR (non-narrow)", "pull_request", "false", {**ALL, "ui_win_pr": "false", "ui_mac_pr": "false", "updater_win_sfx_pr": "false"}, "", PR_JOBS),
-    ("UI-only non-Win PR", "pull_request", "false", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"native-ui-offline"}),
-    ("UI-only Win PR", "pull_request", "false", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "ui_win_pr": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui-win"}),
-    ("UI-only Mac PR", "pull_request", "false", {"ui_mac": "true", "ui_mac_pr": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui"}),
-    ("Updater SFX PR", "pull_request", "false", {"updater": "true", "updater_win": "true", "updater_win_sfx": "true", "updater_win_sfx_pr": "true", "installer": "true"}, "", {"updater", "updater-win", "updater-win-sfx"}),
-    ("queued group", "merge_group", "", ALL, "", set(JOBS)),
-    ("push without proof", "push", "", ALL, "", set(JOBS)),
-    ("verified push with cold caches", "push", "", {**ALL, "browser": "false", "leak_long": "false", "updater_win_sfx": "false", "updater_win_sfx_pr": "false", "ui_mac_pr": "false", "ui_win_pr": "false"}, "", set(JOBS) - {"browser-mac", "browser-win", "updater-win-sfx"}),
-    ("verified warm push", "push", "", FALSE, "", set()),
-    ("scheduled warm", "schedule", "", {DUE[j]: "true" for j in WARM}, "", WARM),
-    ("scheduled UI only", "schedule", "", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true"}, "", {"native-ui", "native-ui-offline", "native-ui-win"}),
-    ("scheduled Win+Offline UI only", "schedule", "", {"ui_offline": "true", "ui_win": "true"}, "", {"native-ui-offline", "native-ui-win"}),
-    ("idle schedule", "schedule", "", FALSE, "", set()),
-    ("manual full", "workflow_dispatch", "", ALL, "", set(JOBS)),
-    ("manual only updater-win-sfx", "workflow_dispatch", "", ALL, "updater-win-sfx", {"updater-win-sfx"}),
-    ("manual only native-ui-win", "workflow_dispatch", "", ALL, "native-ui-win", {"native-ui-win"}),
-    ("manual only native-ui", "workflow_dispatch", "", ALL, "native-ui", {"native-ui"}),
-    ("manual only native-ui-offline", "workflow_dispatch", "", ALL, "native-ui-offline", {"native-ui-offline"}),
-    ("manual only updater-win", "workflow_dispatch", "", ALL, "updater-win", {"updater-win"}),
-    ("manual only browser-win", "workflow_dispatch", "", ALL, "browser-win", {"native-ui-win", "browser-win"}),
-    ("manual only browser-mac", "workflow_dispatch", "", ALL, "browser-mac", {"native-ui", "browser-mac"}),
+for label, event, draft, schedule_cron, outputs, only_job, due in (
+    ("ready PR (all + win/mac/sfx narrow)", "pull_request", "false", "", ALL, "", PR_JOBS_ALL_NARROW),
+    ("draft PR (all + win/mac/sfx narrow)", "pull_request", "true", "", ALL, "", PR_JOBS_ALL_NARROW),
+    ("ready PR (non-narrow)", "pull_request", "false", "", {**ALL, "ui_win_pr": "false", "ui_mac_pr": "false", "updater_win_sfx_pr": "false"}, "", PR_JOBS),
+    ("UI-only non-Win PR", "pull_request", "false", "", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"native-ui-offline"}),
+    ("UI-only Win PR", "pull_request", "false", "", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "ui_win_pr": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui-win"}),
+    ("UI-only Mac PR", "pull_request", "false", "", {"ui_mac": "true", "ui_mac_pr": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui"}),
+    ("Updater SFX PR", "pull_request", "false", "", {"updater": "true", "updater_win": "true", "updater_win_sfx": "true", "updater_win_sfx_pr": "true", "installer": "true"}, "", {"updater", "updater-win", "updater-win-sfx"}),
+    ("queued group", "merge_group", "", "", ALL, "", set(JOBS)),
+    ("push without proof", "push", "", "", ALL, "", set(JOBS)),
+    ("verified push with cold caches", "push", "", "", {**ALL, "browser": "false", "leak_long": "false", "updater_win_sfx": "false", "updater_win_sfx_pr": "false", "ui_mac_pr": "false", "ui_win_pr": "false"}, "", set(JOBS) - {"browser-mac", "browser-win", "updater-win-sfx"}),
+    ("verified warm push", "push", "", "", FALSE, "", set()),
+    ("scheduled warm", "schedule", "", "", {DUE[j]: "true" for j in WARM}, "", WARM),
+    ("scheduled warm explicit cron", "schedule", "", "17 */4 * * *", {DUE[j]: "true" for j in WARM}, "", WARM),
+    ("scheduled full patrol", "schedule", "", "47 */4 * * *", {"ui_mac": "true", "ui_win": "true", "browser": "true", "leak_long": "true"}, "", {"native-ui", "native-ui-win", "browser-mac", "browser-win"}),
+    ("scheduled UI only", "schedule", "", "", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true"}, "", {"native-ui", "native-ui-offline", "native-ui-win"}),
+    ("scheduled Win+Offline UI only", "schedule", "", "", {"ui_offline": "true", "ui_win": "true"}, "", {"native-ui-offline", "native-ui-win"}),
+    ("idle schedule", "schedule", "", "", FALSE, "", set()),
+    ("manual full", "workflow_dispatch", "", "", ALL, "", set(JOBS)),
+    ("manual only updater-win-sfx", "workflow_dispatch", "", "", ALL, "updater-win-sfx", {"updater-win-sfx"}),
+    ("manual only native-ui-win", "workflow_dispatch", "", "", ALL, "native-ui-win", {"native-ui-win"}),
+    ("manual only native-ui", "workflow_dispatch", "", "", ALL, "native-ui", {"native-ui"}),
+    ("manual only native-ui-offline", "workflow_dispatch", "", "", ALL, "native-ui-offline", {"native-ui-offline"}),
+    ("manual only updater-win", "workflow_dispatch", "", "", ALL, "updater-win", {"updater-win"}),
+    ("manual only browser-win", "workflow_dispatch", "", "", ALL, "browser-win", {"native-ui-win", "browser-win"}),
+    ("manual only browser-mac", "workflow_dispatch", "", "", ALL, "browser-mac", {"native-ui", "browser-mac"}),
 ):
-    kw = dict(event=event, draft=draft)
+    kw = dict(event=event, draft=draft, schedule_cron=schedule_cron)
     results = {j.replace("-", "_"): "success" if j in due else "skipped" for j in JOBS}
     cases.append((label, needs(outputs, only_job=only_job, **results), kw, 0))
     for job in JOBS:
@@ -2008,6 +2028,9 @@ cases.extend([
     ("schedule with SFX", needs({"updater_win_sfx": "true"}, updater_win_sfx="skipped"), {"event": "schedule"}, 1),
     ("schedule with updater", needs({"updater": "true"}), {"event": "schedule"}, 1),
     ("schedule with browser", needs({"browser": "true"}, browser_mac="skipped", browser_win="skipped"), {"event": "schedule"}, 1),
+    ("schedule cache cron with browser", needs({"browser": "true"}), {"event": "schedule", "schedule_cron": "17 */4 * * *"}, 1),
+    ("schedule patrol cron missing leak_long", needs({"ui_mac": "true", "ui_win": "true", "browser": "true"}), {"event": "schedule", "schedule_cron": "47 */4 * * *"}, 1),
+    ("schedule patrol cron extra updater", needs({"ui_mac": "true", "ui_win": "true", "browser": "true", "leak_long": "true", "updater": "true"}), {"event": "schedule", "schedule_cron": "47 */4 * * *"}, 1),
     ("schedule with leak gate", needs({"leak_long": "true"}), {"event": "schedule"}, 1),
     ("schedule with updater_mac", needs({"updater_mac": "true"}), {"event": "schedule"}, 1),
     ("schedule with ui_win_pr", needs({"ui_win_pr": "true"}), {"event": "schedule"}, 1),
