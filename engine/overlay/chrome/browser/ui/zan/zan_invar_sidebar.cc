@@ -4220,7 +4220,8 @@ void ZanInvarSidebar::PrefetchStoredFavicons(
         .collapsed = !id || id->empty() ||
                      folder->FindBool("collapsed").value_or(false),
         .newly_expanded = id && previously_collapsed.contains(*id),
-        .urls = {}});
+        .urls = {},
+        .is_live = folder->FindDict("live") != nullptr});
     entry.urls.reserve(items->size());
     for (const auto& child : *items) {
       entry.urls.push_back(read_url(child));

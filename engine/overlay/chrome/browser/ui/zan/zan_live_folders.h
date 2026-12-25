@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
@@ -19,8 +20,15 @@
 #include "chrome/browser/ui/zan/zan_live_folder_policy.h"
 #include "url/gurl.h"
 
+namespace net {
+struct RedirectInfo;
+}  // namespace net
+
 namespace network {
 class SimpleURLLoader;
+namespace mojom {
+class URLResponseHead;
+}  // namespace mojom
 }  // namespace network
 
 namespace zan {
@@ -39,9 +47,12 @@ struct LiveFeed {
 };
 
 // Reads a parsed RSS 2.0, RSS 1.0 or Atom document (data_decoder's tree) from
-// `feed_url`; nothing if it is none of these.
+// `feed_url`; nothing if it is none of these. Entries pointing to restricted or
+// intranet hosts are dropped unless same-origin with `origin_url` (defaults to
+// `feed_url` when empty).
 std::optional<LiveFeed> ReadLiveFeed(const base::Value& document,
-                                     const GURL& feed_url);
+                                     const GURL& feed_url,
+                                     const GURL& origin_url = GURL());
 
 // Where a live folder's entries come from. GitHub's is told apart by `github`
 // and not by its address, which one may type for a feed's: that is asked for
@@ -114,6 +125,11 @@ class ZanLiveFolders : public base::SupportsUserData::Data,
   void OnFetched(const std::string& folder_id,
                  const LiveSource& source,
                  std::optional<LiveFeed> feed);
+  void OnRedirect(uint64_t fetch_id,
+                  const GURL& url_before_redirect,
+                  const net::RedirectInfo& redirect_info,
+                  const network::mojom::URLResponseHead& response_head,
+                  std::vector<std::string>* removed_headers);
   void OnBody(uint64_t fetch_id, std::optional<std::string> body);
   void OnParsed(uint64_t fetch_id, std::optional<base::Value> document);
 

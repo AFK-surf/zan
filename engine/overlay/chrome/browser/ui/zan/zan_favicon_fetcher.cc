@@ -66,8 +66,23 @@ ZanFaviconFetcher::~ZanFaviconFetcher() { Reset(); }
 int64_t ZanFaviconFetcher::NowMs() { return (base::TimeTicks::Now() - base::TimeTicks()).InMilliseconds(); }
 bool ZanFaviconFetcher::IsAllowedRemoteTarget(const GURL& target, const GURL& origin) {
   if (!target.is_valid() || !target.SchemeIsHTTPOrHTTPS() || target.host().empty()) return false;
-  if (!IsRestrictedFaviconHost(target.host()) && !net::IsLocalhost(target) && !net::IsHostnameNonUnique(target.host())) return true;
-  return url::Origin::Create(target).IsSameOriginWith(url::Origin::Create(origin));
+  const bool extra_restricted =
+      net::IsLocalhost(target) ||
+      net::IsHostnameNonUnique(target.HostNoBracketsPiece());
+  if (!extra_restricted && !IsRestrictedFaviconHost(target.host())) return true;
+  if (!origin.is_valid() || !origin.SchemeIsHTTPOrHTTPS()) return false;
+  if (!zan::IsAllowedRemoteTarget(
+          target.scheme(), target.host(), target.EffectiveIntPort(),
+          origin.scheme(), origin.host(), origin.EffectiveIntPort(),
+          extra_restricted)) {
+    return false;
+  }
+  const url::Origin target_origin = url::Origin::Create(target);
+  const url::Origin source_origin = url::Origin::Create(origin);
+  if (target_origin.IsSameOriginWith(source_origin)) return true;
+  return source_origin.scheme() == "http" && source_origin.port() == 80 &&
+         target_origin.scheme() == "https" && target_origin.port() == 443 &&
+         target_origin.host() == source_origin.host();
 }
 void ZanFaviconFetcher::Reset() {
   weak_factory_.InvalidateWeakPtrs(); task_tracker_.TryCancelAll();
