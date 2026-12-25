@@ -87,6 +87,9 @@ test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus expanded EXTRA_SENSITIVE_P
     ".github/workflows",
     "scripts/release",
     "ui/scripts/real_browser",
+    "updater",
+    "installer",
+    "ui/native",
     "engine/scripts/verify-engine-pr-approval.mjs",
   ];
   assert.deepEqual(EXTRA_SENSITIVE_PATHS, expectedExtra);
@@ -100,8 +103,17 @@ test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus expanded EXTRA_SENSITIVE_P
   assert.equal(isSensitivePath(".github/workflows/pr-redlines.yml"), true);
   assert.equal(isSensitivePath("scripts/release/package-mac.mjs"), true);
   assert.equal(isSensitivePath("ui/scripts/real_browser/run.py"), true);
+  assert.equal(isSensitivePath("updater/pion/src/machine_service.pion"), true);
+  assert.equal(isSensitivePath("installer/pion/src/main.pion"), true);
+  assert.equal(isSensitivePath("ui/native/zan_remote.m"), true);
+  assert.equal(isSensitivePath("ui/native/zan_remote_win.cpp"), true);
   assert.equal(isSensitivePath("engine/scripts/verify-engine-pr-approval.mjs"), true);
+  assert.equal(isSensitivePath("updater_notes.md"), false);
+  assert.equal(isSensitivePath("installer-docs/foo.md"), false);
+  assert.equal(isSensitivePath("ui/native_extra/foo.c"), false);
   assert.equal(isSensitivePath("ui/packages/zan_shell/src/sidebar.pion"), false);
+  assert.equal(isSensitivePath("ui/packages/zan_shell/src/foo.pion"), false);
+  assert.equal(isSensitivePath("docs/foo.md"), false);
 });
 
 test("1. non-sensitive changes pass with zero network calls", async () => {
@@ -1147,5 +1159,141 @@ test("14. Review seat allowlist only accepts astra/neon/fable and rejects deepse
         `failure reason should state allowlist for ${JSON.stringify(seat)}`,
       );
     }
+  }
+});
+
+test("15. updater/, installer/, and ui/native/ require allowlisted approval while pure UI/docs skip with zero network", async () => {
+  const api = "https://api.github.com/repos/AFK-surf/zan";
+  const highRiskFiles = [
+    "updater/pion/src/machine_service.pion",
+    "installer/pion/src/main.pion",
+    "ui/native/zan_remote.m",
+    "ui/native/zan_remote_win.cpp",
+  ];
+
+  for (const [idx, filePath] of highRiskFiles.entries()) {
+    const prNum = 1500 + idx;
+
+    // 0-review must be blocked (fail-closed).
+    {
+      const { fetchImpl } = createRouterFetch({
+        [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: prNum, state: "open" }],
+        [`${api}/pulls/${prNum}`]: { number: prNum, head: { sha: PR_HEAD_A }, changed_files: 1 },
+        [`${api}/pulls/${prNum}/files?per_page=100`]: [{ filename: filePath }],
+        [`${api}/issues/${prNum}/comments?per_page=100`]: [],
+        [`${api}/pulls/${prNum}/reviews?per_page=100`]: [],
+      });
+
+      const result = await verifyEnginePrApproval({
+        repo: "/fake/repo",
+        base: BASE_SHA,
+        head: HEAD_SHA,
+        ref: `refs/heads/gh-readonly-queue/main/pr-${prNum}-deadbeef`,
+        githubRepo: "AFK-surf/zan",
+        token: "test-token",
+        gitImpl: createFakeGit({ diffFiles: [filePath], commits: [COMMIT_1] }),
+        fetchImpl,
+        sleepImpl: NOOP_SLEEP,
+      });
+
+      assert.equal(result.ok, false, `0-review must fail for ${filePath}`);
+      assert.equal(result.skipped, false, `must not skip ${filePath}`);
+      assert.deepEqual(result.sensitiveFiles, [filePath]);
+      assert.match(result.failures[0].reason, /missing required line-anchored 'APPROVE/);
+    }
+
+    // Disallowed review seat (deepseek) must be rejected.
+    {
+      const { fetchImpl } = createRouterFetch({
+        [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: prNum, state: "open" }],
+        [`${api}/pulls/${prNum}`]: { number: prNum, head: { sha: PR_HEAD_A }, changed_files: 1 },
+        [`${api}/pulls/${prNum}/files?per_page=100`]: [{ filename: filePath }],
+        [`${api}/issues/${prNum}/comments?per_page=100`]: [
+          {
+            id: 10 + idx,
+            user: { login: "bot-reviewer" },
+            created_at: "2026-12-25T13:00:00Z",
+            body: withMeta(`APPROVE ${PR_HEAD_A}`, { seat: "dsh/deepseek-v4-pro" }),
+          },
+        ],
+        [`${api}/pulls/${prNum}/reviews?per_page=100`]: [],
+      });
+
+      const result = await verifyEnginePrApproval({
+        repo: "/fake/repo",
+        base: BASE_SHA,
+        head: HEAD_SHA,
+        ref: `refs/heads/gh-readonly-queue/main/pr-${prNum}-deadbeef`,
+        githubRepo: "AFK-surf/zan",
+        token: "test-token",
+        gitImpl: createFakeGit({ diffFiles: [filePath], commits: [COMMIT_1] }),
+        fetchImpl,
+        sleepImpl: NOOP_SLEEP,
+      });
+
+      assert.equal(result.ok, false, `deepseek review must fail for ${filePath}`);
+      assert.equal(result.skipped, false, `must not skip ${filePath}`);
+      assert.match(result.failures[0].reason, /Review seat/);
+      assert.match(result.failures[0].reason, /only astra \/ neon \/ fable are allowed/);
+    }
+
+    // Allowlisted review seat (fable) must pass.
+    {
+      const { fetchImpl } = createRouterFetch({
+        [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: prNum, state: "open" }],
+        [`${api}/pulls/${prNum}`]: { number: prNum, head: { sha: PR_HEAD_A }, changed_files: 1 },
+        [`${api}/pulls/${prNum}/files?per_page=100`]: [{ filename: filePath }],
+        [`${api}/issues/${prNum}/comments?per_page=100`]: [
+          {
+            id: 20 + idx,
+            user: { login: "bot-reviewer" },
+            created_at: "2026-12-25T13:05:00Z",
+            body: withMeta(`APPROVE ${PR_HEAD_A}`, { seat: "claude-fable-5-2" }),
+          },
+        ],
+        [`${api}/pulls/${prNum}/reviews?per_page=100`]: [],
+      });
+
+      const result = await verifyEnginePrApproval({
+        repo: "/fake/repo",
+        base: BASE_SHA,
+        head: HEAD_SHA,
+        ref: `refs/heads/gh-readonly-queue/main/pr-${prNum}-deadbeef`,
+        githubRepo: "AFK-surf/zan",
+        token: "test-token",
+        gitImpl: createFakeGit({ diffFiles: [filePath], commits: [COMMIT_1] }),
+        fetchImpl,
+        sleepImpl: NOOP_SLEEP,
+      });
+
+      assert.equal(result.ok, true, `allowlisted fable review must pass for ${filePath}`);
+      assert.equal(result.skipped, false);
+      assert.equal(result.checkedPrs[0].match.metadata?.reviewSeat, "claude-fable-5-2");
+    }
+  }
+
+  // Counterexample: pure UI/docs changes must still skip with zero network calls.
+  {
+    let fetchCount = 0;
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1599-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "",
+      gitImpl: createFakeGit({
+        diffFiles: ["ui/packages/zan_shell/src/foo.pion", "docs/foo.md"],
+      }),
+      fetchImpl: async () => {
+        fetchCount += 1;
+        throw new Error("should not call fetch for non-sensitive UI/docs");
+      },
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.skipped, true);
+    assert.equal(fetchCount, 0);
   }
 });

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Merge-queue mechanical gate: every PR in a merge_group batch that touches
 // ENGINE_INPUTS (SSOT from engine-build-id.mjs) or EXTRA_SENSITIVE_PATHS
-// (deps pins, workflows, release scripts, real_browser harness, or this gate)
+// (deps pins, workflows, release scripts, real_browser harness, updater,
+// installer, ui/native host code, or this gate)
 // must carry an explicit line-anchored `APPROVE <40-hex-head-sha>` comment
 // with auditable allowlisted `Review seat` (astra / neon / fable) + ISO-8601 UTC
 // `Verdict UTC` metadata (or a GitHub native APPROVED review on head.sha), with no later
@@ -19,6 +20,9 @@ export const EXTRA_SENSITIVE_PATHS = [
   ".github/workflows",
   "scripts/release",
   "ui/scripts/real_browser",
+  "updater",
+  "installer",
+  "ui/native",
   "engine/scripts/verify-engine-pr-approval.mjs",
 ];
 export const SENSITIVE_PATHS = [...new Set([...ENGINE_INPUTS, ...EXTRA_SENSITIVE_PATHS])];
@@ -780,7 +784,7 @@ if (isMainModule()) {
   try {
     const result = await verifyEnginePrApproval(opts);
     if (result.skipped) {
-      process.stdout.write("ENGINE_PR_APPROVAL_SKIPPED: no ENGINE_INPUTS or ui/deps.env changes\n");
+      process.stdout.write("ENGINE_PR_APPROVAL_SKIPPED: no sensitive path changes\n");
       process.exit(0);
     }
     if (!result.ok) {
