@@ -987,6 +987,334 @@ void TestTakenOffCoversEveryAddressOfTheSiteOrFilm() {
   }
 }
 
+DrmTabAction PageGo(DrmTabStateMachine& tab,
+                    const DrmUrl& url,
+                    const DrmRoutingConfig& config) {
+  return tab.OnChromiumNavigationCommitted(url, DrmNavigationSource::kPage,
+                                           config);
+}
+
+// The load the tab asked for on leaving a container commits at `url`.
+DrmTabAction LoadGo(DrmTabStateMachine& tab,
+                    const DrmUrl& url,
+                    const DrmRoutingConfig& config) {
+  return tab.OnChromiumNavigationCommitted(
+      url, DrmNavigationSource::kLeavingLoad, config);
+}
+
+// How Chromium comes back to where the container was, with nobody asking,
+// after it loaded the address the container left for.
+enum class SentBack {
+  kAtOnce,        // The load is redirected: what it commits is back there.
+  kByThePage,     // The address loads, and its page goes back by a script.
+  kOldPageFirst,  // As kAtOnce, after Chromium's old page committed its own.
+  kNotYet,        // Chromium has only loaded the address.
+};
+const SentBack kEveryWayBack[] = {SentBack::kAtOnce, SentBack::kByThePage,
+                                  SentBack::kOldPageFirst};
+
+// The container's own page takes the tab out of what the container is for,
+// to `to`, and Chromium is sent back to `home`. Returns what the leaving
+// was; `back`, what coming back did.
+DrmTabAction LeaveByItself(DrmTabStateMachine& tab,
+                           const DrmUrl& home,
+                           const DrmRoutingConfig& cfg,
+                           SentBack how = SentBack::kAtOnce,
+                           DrmTabAction* back = nullptr,
+                           const DrmUrl& to = kElsewhere) {
+  const DrmTabAction left =
+      tab.OnContainerNavigationCommitted(tab.generation(), to, cfg);
+  DrmTabAction came;
+  switch (how) {
+    case SentBack::kOldPageFirst:
+      PageGo(tab, Url("old.example"), cfg);
+      [[fallthrough]];
+    case SentBack::kAtOnce:
+      came = LoadGo(tab, home, cfg);
+      break;
+    case SentBack::kByThePage:
+      LoadGo(tab, to, cfg);
+      came = PageGo(tab, home, cfg);
+      break;
+    case SentBack::kNotYet:
+      came = LoadGo(tab, to, cfg);
+      break;
+  }
+  if (back) {
+    *back = came;
+  }
+  return left;
+}
+
+// As above for a whole site, whose container is started by coming back.
+// `with_page`: the new container gets as far as having a page.
+DrmTabAction LeaveSiteByItself(DrmTabStateMachine& tab,
+                               const DrmUrl& home,
+                               const DrmRoutingConfig& cfg,
+                               SentBack how = SentBack::kAtOnce,
+                               bool with_page = true) {
+  DrmTabAction back;
+  const DrmTabAction left = LeaveByItself(tab, home, cfg, how, &back);
+  if (with_page && back.kind == DrmTabActionKind::kActivateContainer) {
+    tab.OnContainerActivated(back.generation);
+  }
+  return left;
+}
+
+// A film's container is started by the playback failure in Chromium, and
+// then has a page. Returns what the failure did.
+DrmTabAction FilmFails(DrmTabStateMachine& tab, const DrmRoutingConfig& cfg) {
+  const DrmTabAction in = tab.OnEmePlaybackFailure(tab.navigation_serial(), cfg);
+  if (in.kind == DrmTabActionKind::kActivateContainer) {
+    tab.OnContainerActivated(in.generation);
+  }
+  return in;
+}
+
+void TestAContainerThatKeepsLeaving() {
+  const DrmRoutingConfig cfg = Enabled();
+  for (const SentBack how : kEveryWayBack) {
+    for (const bool with_page : {true, false}) {
+      DrmTabStateMachine tab = InNetflixContainer(cfg);
+      for (int round = 1; round < kDrmContainerLeftByItselfLimit; ++round) {
+        // A container moving inside its site is not leaving it.
+        tab.OnContainerNavigationCommitted(tab.generation(), kNetflixWatch,
+                                           cfg);
+        const DrmTabAction left =
+            LeaveSiteByItself(tab, kNetflix, cfg, how, with_page);
+        check(left.kind == DrmTabActionKind::kLeaveContainer &&
+                  left.fallback_reason == DrmFallbackReason::kNavigatedAway &&
+                  left.load_in_chromium &&
+                  tab.state() != DrmTabState::kChromium,
+              "A container that left its site by itself is given the tab "
+              "again when Chromium is sent back to the site");
+      }
+      const DrmTabAction last =
+          LeaveSiteByItself(tab, kNetflix, cfg, how, with_page);
+      check(last.kind == DrmTabActionKind::kLeaveContainer &&
+                last.fallback_reason ==
+                    DrmFallbackReason::kContainerKeptLeaving &&
+                last.load_in_chromium && last.target_url == kElsewhere &&
+                tab.state() == DrmTabState::kChromium &&
+                tab.last_fallback_reason() ==
+                    DrmFallbackReason::kContainerKeptLeaving,
+            "The time that reaches the limit still loads the address in "
+            "Chromium, and the site is not given the tab again: however "
+            "Chromium was sent back, and also when the site sent each "
+            "container away before it had a page");
+      check(IsNone(PageGo(tab, kNetflixWatch, cfg)) &&
+                IsNone(PageGo(tab, Url("help.netflix.com"), cfg)) &&
+                IsNone(Go(tab, kNetflix, cfg)) &&
+                tab.state() == DrmTabState::kChromium,
+            "...at any address of it, whoever navigates there");
+    }
+  }
+
+  {
+    // The user asks for the container on the site the tab was taken off,
+    // with no navigation by the browser in between.
+    DrmTabStateMachine tab = InNetflixContainer(cfg);
+    for (int round = 0; round < kDrmContainerLeftByItselfLimit; ++round) {
+      LeaveSiteByItself(tab, kNetflix, cfg, SentBack::kByThePage);
+    }
+    check(tab.state() == DrmTabState::kChromium, "setup: taken off");
+    const DrmTabAction asked = tab.OnUserRequestContainer(cfg);
+    check(asked.kind == DrmTabActionKind::kActivateContainer &&
+              asked.scope == WholeSite("netflix.com") &&
+              tab.OnContainerActivated(asked.generation),
+          "The user asking for the container brings the site back");
+    for (int round = 1; round < kDrmContainerLeftByItselfLimit; ++round) {
+      check(LeaveSiteByItself(tab, kNetflix, cfg, SentBack::kByThePage)
+                        .fallback_reason == DrmFallbackReason::kNavigatedAway &&
+                tab.state() == DrmTabState::kSystemContainer,
+            "...and starts its count again");
+    }
+    check(LeaveSiteByItself(tab, kNetflix, cfg, SentBack::kByThePage)
+                  .fallback_reason == DrmFallbackReason::kContainerKeptLeaving,
+          "...up to the same limit");
+  }
+
+  // The user comes back by navigating: a link out of the site that the
+  // container followed, read in Chromium, and then the site again.
+  DrmTabStateMachine user = InNetflixContainer(cfg);
+  for (int round = 0; round < 2 * kDrmContainerLeftByItselfLimit; ++round) {
+    const DrmTabAction left =
+        LeaveSiteByItself(user, kNetflix, cfg, SentBack::kNotYet);
+    const DrmTabAction back = Go(user, kNetflix, cfg);
+    check(left.fallback_reason == DrmFallbackReason::kNavigatedAway &&
+              back.kind == DrmTabActionKind::kActivateContainer &&
+              user.OnContainerActivated(back.generation),
+          "A tab the browser navigated back to the site is given the "
+          "container every time: only coming back with nobody asking is "
+          "counted");
+  }
+  for (int round = 0; round < 2 * kDrmContainerLeftByItselfLimit; ++round) {
+    check(user.OnContainerNavigationCommitted(user.generation(), kNetflixWatch,
+                                              cfg)
+                  .kind == DrmTabActionKind::kNone &&
+              Go(user, kElsewhere, cfg).kind ==
+                  DrmTabActionKind::kLeaveContainer,
+          "setup: the browser takes the tab out of the container");
+    const DrmTabAction back = Go(user, kNetflix, cfg);
+    check(back.kind == DrmTabActionKind::kActivateContainer &&
+              user.OnContainerActivated(back.generation),
+          "The browser navigating the tab away, and a container moving "
+          "inside its site, are never counted");
+  }
+  {
+    // The browser's navigation starts the count again in the middle of a
+    // run, and only the browser's.
+    DrmTabStateMachine tab = InNetflixContainer(cfg);
+    for (int round = 1; round < kDrmContainerLeftByItselfLimit; ++round) {
+      LeaveSiteByItself(tab, kNetflix, cfg, SentBack::kByThePage);
+    }
+    Go(tab, kNetflixWatch, cfg);
+    for (int round = 1; round < kDrmContainerLeftByItselfLimit; ++round) {
+      check(LeaveSiteByItself(tab, kNetflix, cfg, SentBack::kByThePage)
+                        .fallback_reason == DrmFallbackReason::kNavigatedAway &&
+                tab.state() == DrmTabState::kSystemContainer,
+            "The browser navigating the tab, inside the container's site "
+            "too, starts the count again");
+    }
+    check(LeaveSiteByItself(tab, kNetflix, cfg, SentBack::kByThePage)
+                  .fallback_reason == DrmFallbackReason::kContainerKeptLeaving,
+          "...from the start");
+  }
+
+  {
+    // The load asked for on leaving never commits: the user navigated first,
+    // or Chromium was already navigating and it was never sent.
+    DrmTabStateMachine tab = InNetflixContainer(cfg);
+    for (int round = 2; round < kDrmContainerLeftByItselfLimit; ++round) {
+      LeaveSiteByItself(tab, kNetflix, cfg, SentBack::kByThePage);
+    }
+    tab.OnContainerNavigationCommitted(tab.generation(), kElsewhere, cfg);
+    const DrmTabAction back = Go(tab, kNetflix, cfg);
+    check(back.kind == DrmTabActionKind::kActivateContainer &&
+              tab.OnContainerActivated(back.generation),
+          "setup: the user is back on the site");
+    for (int round = 1; round < kDrmContainerLeftByItselfLimit; ++round) {
+      check(LeaveSiteByItself(tab, kNetflix, cfg, SentBack::kByThePage)
+                        .fallback_reason == DrmFallbackReason::kNavigatedAway &&
+                tab.state() == DrmTabState::kSystemContainer,
+            "The browser's navigation starts the count again also when the "
+            "load the tab asked for on leaving never committed");
+    }
+  }
+  {
+    // A container that had no page yet goes when Chromium's page leaves the
+    // site by itself: no load is asked, so the browser's next navigation is
+    // the user's.
+    DrmTabStateMachine tab = InNetflixContainer(cfg);
+    for (int round = 1; round < kDrmContainerLeftByItselfLimit; ++round) {
+      LeaveSiteByItself(tab, kNetflix, cfg, SentBack::kByThePage,
+                        /*with_page=*/false);
+    }
+    check(PageGo(tab, kElsewhere, cfg).kind ==
+                  DrmTabActionKind::kLeaveContainer &&
+              Go(tab, kNetflix, cfg).kind ==
+                  DrmTabActionKind::kActivateContainer &&
+              LeaveSiteByItself(tab, kNetflix, cfg).fallback_reason ==
+                  DrmFallbackReason::kNavigatedAway,
+          "Only a load asked for on leaving is not the user's navigation");
+  }
+  {
+    // Accepting the prompt for a film starts that film's count, not the
+    // site's the tab came from.
+    DrmTabStateMachine tab = InNetflixContainer(cfg);
+    for (int round = 2; round < kDrmContainerLeftByItselfLimit; ++round) {
+      LeaveSiteByItself(tab, kNetflix, cfg, SentBack::kByThePage);
+    }
+    LeaveByItself(tab, kFilmA, cfg, SentBack::kNotYet, nullptr, kFilmA);
+    const DrmTabAction prompt =
+        tab.OnEmePlaybackFailure(tab.navigation_serial(), cfg);
+    const DrmTabAction in = tab.OnPromptDecision(
+        DrmPromptChoice::kThisFilmOnly, prompt.prompt_id, cfg);
+    check(in.kind == DrmTabActionKind::kActivateContainer &&
+              tab.OnContainerActivated(in.generation),
+          "setup: the film's container");
+    DrmTabAction netflix;
+    LeaveByItself(tab, kNetflix, cfg, SentBack::kNotYet, &netflix, kNetflix);
+    check(netflix.kind == DrmTabActionKind::kActivateContainer &&
+              tab.OnContainerActivated(netflix.generation) &&
+              LeaveSiteByItself(tab, kNetflix, cfg).fallback_reason ==
+                  DrmFallbackReason::kContainerKeptLeaving,
+          "Accepting the prompt starts the count of what was asked about, "
+          "and no other");
+  }
+
+  // Films. With "always switch", each film by itself: two films whose
+  // containers send the tab to each other, and nobody asks.
+  DrmRoutingConfig films = Enabled();
+  films.auto_switch_on_demand_eme = true;
+  {
+    DrmTabStateMachine tab(DrmPlatform::kMacOS, true);
+    Go(tab, kFilmA, films);
+    check(FilmFails(tab, films).scope == Film("FILM_A"), "setup: film A");
+    bool counted_apart = true;
+    for (int round = 1; round < kDrmContainerLeftByItselfLimit; ++round) {
+      // A's container goes to B, B's goes back to A.
+      const DrmTabAction a =
+          LeaveByItself(tab, kFilmB, films, SentBack::kNotYet, nullptr, kFilmB);
+      const DrmTabAction in_b = FilmFails(tab, films);
+      const DrmTabAction b =
+          LeaveByItself(tab, kFilmA, films, SentBack::kNotYet, nullptr, kFilmA);
+      const DrmTabAction in_a = FilmFails(tab, films);
+      counted_apart = counted_apart &&
+                      a.fallback_reason == DrmFallbackReason::kNavigatedAway &&
+                      b.fallback_reason == DrmFallbackReason::kNavigatedAway &&
+                      in_b.scope == Film("FILM_B") &&
+                      in_a.scope == Film("FILM_A");
+    }
+    check(counted_apart, "One film's count is not another's");
+    // A reaches its limit; the page it was sent to goes back to it.
+    DrmTabAction back;
+    const DrmTabAction a_last =
+        LeaveByItself(tab, kFilmA, films, SentBack::kByThePage, &back);
+    check(a_last.fallback_reason == DrmFallbackReason::kContainerKeptLeaving &&
+              IsNone(back) && IsNone(FilmFails(tab, films)),
+          "A film that keeps leaving its container stops being switched by "
+          "itself");
+    const DrmTabAction asked = tab.OnUserRequestContainer(films);
+    check(asked.kind == DrmTabActionKind::kActivateContainer &&
+              tab.OnContainerActivated(asked.generation),
+          "setup: the user asks for film A's container");
+    const DrmTabAction a_again =
+        LeaveByItself(tab, kFilmB, films, SentBack::kNotYet, nullptr, kFilmB);
+    const DrmTabAction in_b = FilmFails(tab, films);
+    const DrmTabAction b_last =
+        LeaveByItself(tab, kFilmB, films, SentBack::kNotYet);
+    check(a_again.fallback_reason == DrmFallbackReason::kNavigatedAway &&
+              in_b.scope == Film("FILM_B") &&
+              b_last.fallback_reason ==
+                  DrmFallbackReason::kContainerKeptLeaving,
+          "The user asking for one film's container starts that film's "
+          "count again and no other's");
+  }
+  {
+    // The prompt: the user says yes each time the film comes back.
+    const DrmRoutingConfig asks = Enabled();
+    DrmTabStateMachine tab(DrmPlatform::kMacOS, true);
+    Go(tab, kFilmA, asks);
+    int asked = 0;
+    for (int round = 0; round < 2 * kDrmContainerLeftByItselfLimit; ++round) {
+      const DrmTabAction prompt =
+          tab.OnEmePlaybackFailure(tab.navigation_serial(), asks);
+      if (prompt.kind != DrmTabActionKind::kShowPrompt) {
+        break;
+      }
+      ++asked;
+      const DrmTabAction in = tab.OnPromptDecision(
+          DrmPromptChoice::kThisFilmOnly, prompt.prompt_id, asks);
+      tab.OnContainerActivated(in.generation);
+      LeaveByItself(tab, kFilmA, asks, SentBack::kByThePage);
+    }
+    check(asked == 2 * kDrmContainerLeftByItselfLimit,
+          "Accepting the prompt is the user asking: a film the user says "
+          "yes to each time is asked about each time");
+  }
+}
+
 // What the parked page under a visible container commits by itself is not the
 // tab moving; the browser navigating the tab is.
 void TestParkedPageCannotTakeTheContainer() {
@@ -1142,6 +1470,7 @@ int main() {
   TestPageWithoutAFilmIsNoRoute();
   TestEveryDedicatedSiteHasItsOwnContainer();
   TestTakenOffCoversEveryAddressOfTheSiteOrFilm();
+  TestAContainerThatKeepsLeaving();
   TestParkedPageCannotTakeTheContainer();
   TestPromptDoesNotFollowTheTabToAnotherHost();
   TestHostContractCompiles();

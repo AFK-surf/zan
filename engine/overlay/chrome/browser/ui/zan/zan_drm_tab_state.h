@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_DRM_TAB_STATE_H_
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -39,6 +40,23 @@ inline constexpr bool ShouldInterceptHotPathForDrmTab(DrmTabState state) {
          state == DrmTabState::kSystemContainer;
 }
 
+// The brake. A site can send its container away and be brought back with no
+// end: a container that is not signed in is sent to a sign-in page on
+// another host, Chromium, which is signed in, is sent straight back, and the
+// site routes again. So the container a tab has for one site or film may
+// leave it by its own page's navigation, and the tab come back to it with
+// nobody asking, this many times in a row. The time that reaches it takes
+// the tab off that site or film like any other way of being taken off
+// (invariant 4): Chromium keeps it until the user asks for the container.
+//
+// Somebody asking starts the count again. The browser navigating Chromium's
+// page (`DrmNavigationSource::kBrowser`) starts every site's and film's.
+// Accepting the prompt, or asking for the container, starts that film's or
+// site's. What nobody asked for starts none: the load the tab asked for on
+// leaving a container (`kLeavingLoad`), and what a page commits by itself
+// (`kPage`).
+inline constexpr int kDrmContainerLeftByItselfLimit = 3;
+
 enum class DrmPromptChoice {
   kThisFilmOnly,
   kAutoSwitchProtectedFilms,
@@ -50,6 +68,9 @@ enum class DrmFallbackReason {
   kNone,
   kUserRequested,
   kNavigatedAway,
+  // Navigated away by the container's own page once too often; see
+  // `kDrmContainerLeftByItselfLimit`.
+  kContainerKeptLeaving,
   kContainerCrashed,
   kActivationFailed,
   kPolicyDisabled,
@@ -91,7 +112,17 @@ struct DrmTabAction {
 // Who navigated Chromium's page. While a container shows, that page is parked
 // underneath and takes no input, so what it commits by itself (a script, a
 // refresh) is not the tab moving; the browser navigating the tab is.
-enum class DrmNavigationSource { kBrowser, kPage };
+// `kLeavingLoad` is the browser's navigation too, and moves the tab like
+// one, but nobody asked for it: it is the load of `target_url` that an
+// action with `load_in_chromium` asked for, wherever redirects take it. Only
+// that navigation is it; one that overtook it, or came in its place when it
+// was never sent, is `kBrowser`. The browser's wiring is not asked which
+// of the two a navigation is, only whether it is `kPage`: the tab's
+// controller knows whether it sent that load and whether the user has
+// acted since, and tells the machine. Asking for a container drops a load
+// that was sent, so `kLeavingLoad` does not arrive while a container
+// shows; what the machine does with one that did is not specified.
+enum class DrmNavigationSource { kBrowser, kPage, kLeavingLoad };
 
 class DrmTabStateMachine {
  public:
@@ -123,6 +154,10 @@ class DrmTabStateMachine {
                                              DrmNavigationSource source,
                                              const DrmRoutingConfig& config) {
     eme_serial_ = ++navigation_serial_;
+    // See `kDrmContainerLeftByItselfLimit`.
+    if (source == DrmNavigationSource::kBrowser) {
+      left_by_itself_.clear();
+    }
     const DrmRoute stay = Admit(Cause::kStay, url, config);
     // Under a container that has its page, nothing the parked page commits by
     // itself moves the tab. What the browser moved it to does, also inside
@@ -172,8 +207,14 @@ class DrmTabStateMachine {
     }
     const bool stays = StaysInContainer(url, config);
     current_url_ = url;
-    return stays ? DrmTabAction{}
-                 : Leave(DrmFallbackReason::kNavigatedAway, true);
+    if (stays) {
+      return DrmTabAction{};
+    }
+    if (++left_by_itself_[active_scope_] < kDrmContainerLeftByItselfLimit) {
+      return Leave(DrmFallbackReason::kNavigatedAway, true);
+    }
+    taken_off_.insert(active_scope_);
+    return Leave(DrmFallbackReason::kContainerKeptLeaving, true);
   }
 
   // Protected playback failed in the document Chromium committed as
@@ -218,6 +259,7 @@ class DrmTabStateMachine {
         if (!scope) {
           return action;
         }
+        left_by_itself_.erase(scope);
         action = BeginActivation(scope, config);
         action.persist_auto_switch_eme =
             choice == DrmPromptChoice::kAutoSwitchProtectedFilms;
@@ -275,6 +317,7 @@ class DrmTabStateMachine {
       return DrmTabAction{};
     }
     taken_off_.erase(scope);
+    left_by_itself_.erase(scope);
     return BeginActivation(scope, config);
   }
 
@@ -327,7 +370,8 @@ class DrmTabStateMachine {
   //   1. the settings as they are now route `url` (the master switch, the
   //      denylist, a system engine to use, a film on an on-demand site);
   //   2. the tab has not been taken off that site or film (the user switched
-  //      back or declined, a crash, a failed activation). Keyed by the route:
+  //      back or declined, a crash, a failed activation, a container that
+  //      kept leaving). Keyed by the route:
   //      every host of the list entry, every address of the film. Only the
   //      user's explicit request puts it back;
   //   3. a playback failure comes from the document Chromium is showing.
@@ -446,6 +490,9 @@ class DrmTabStateMachine {
   DrmRoute active_scope_;
   DrmRoute prompt_scope_;
   std::set<DrmRoute> taken_off_;
+  // How many times in a row the tab's container for a site or film left it
+  // by its own page's navigation; see `kDrmContainerLeftByItselfLimit`.
+  std::map<DrmRoute, int> left_by_itself_;
   DrmFallbackReason last_fallback_reason_ = DrmFallbackReason::kNone;
 };
 
