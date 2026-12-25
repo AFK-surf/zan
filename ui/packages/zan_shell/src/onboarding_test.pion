@@ -154,33 +154,260 @@ test "Welcome onboarding overlay renders Welcome to Zan, transitions to import o
   })
 }
 
-test "Staged Welcome onboarding waits briefly for remote GPU epoch 0 before falling back to settle" {
+// A GPU whose compiler answers when the test says so (0: compiling, 1: compiled, -1: cannot be).
+struct ObTestGpu {
+  mut says : Int
+  // (what it says of the light's two pipelines, where that is not what it says of the cat's)
+  mut light_says : Option[Int]
+  mut refuses : Bool
+  made : Array[Int]
+  mut cat_passes : Int
+  mut light_passes : Int
+}
+
+// (`at_once`: one that compiles as it is asked, as a host in the browser's own process does, and says nothing of it)
+fn ob_test_gpu(says : Int, refuses~ : Bool = false, at_once~ : Bool = false, draws_3d~ : Bool = true) -> ObTestGpu {
+  let g = ObTestGpu::{ says, light_says: None, refuses, made: [], cat_passes: 0, light_passes: 0 }
+  let ext = hostapi::host_ext()
+  ext.layer_supported = fn() { true }
+  ext.layer_destroy = fn(_id) { () }
+  hostapi::set_gpu3d_hooks(
+    fn() { if draws_3d { hostapi::gpu3d_cap_supported } else { 0 } },
+    fn(_, _, _) { true },
+    fn(_, _, _) { true },
+    fn(_) { () },
+    fn(_, _, _, _, _, _) { true },
+    fn(_) { () },
+    fn(id, _) { if g.refuses { false } else { g.made.push(id); true } },
+    fn(_) { () },
+    // (the cat is drawn with a depth buffer, the light without)
+    fn(_, _, _, flags, _) {
+      if (flags & hostapi::gpu3d_target_depth) != 0 { g.cat_passes = g.cat_passes + 1 } else { g.light_passes = g.light_passes + 1 }
+      true
+    },
+    fn() { () },
+    pipeline_status=if at_once { None } else { Some(fn(id : Int) -> Int {
+      // (the page makes the cat's eight, then the light's two)
+      for i, made in g.made { if made == id && i % 10 >= 8 { return g.light_says.unwrap_or(g.says) } }
+      g.says
+    }) },
+  )
+  g
+}
+
+///| Runs `check` over a staged Welcome whose GPU `gpu_of` makes (None: one that never tells of 3D), with how many times the
+/// desktop's warp has been started and whether Welcome's window has been asked for.
+fn ob_staged(gpu_of : () -> Option[ObTestGpu], platform~ : Int = 0, reduced~ : Bool = false, check : (ui::Tester, Option[ObTestGpu], () -> Int, () -> Bool) -> Unit) -> Unit {
   with_zan_test_globals(fn() {
+    let prev_plat = hostapi::host().platform
     let calls : Array[String] = []
     let store = SidebarStore::new(19906, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    let mut plays = 0
+    hostapi::set_backdrop_warp_hooks(
+      fn() { true },
+      fn(_, _, _, _, _) { 1 },
+      fn(_, _, _, _, _) { () },
+      fn(_, _, _, _, _, _, _) { true },
+      fn(_, _, _, _, _, _, _) { plays = plays + 1; true },
+      fn(_) { () },
+      fn(_) { () },
+    )
+    hostapi::host().platform = fn() { platform }
+    if reduced { t.set_reduce_motion(true) }
+    let gpu = gpu_of()
     t.draw()
-    let staged_snap = onboarding_snapshot(
-      false,
-      "welcome",
-      extra="",
-    ).replace("\"initialQuery\":\"\"", "\"initialQuery\":\"\",\"anchor\":{\"x\":0,\"y\":48,\"w\":1280,\"h\":900}")
-    store.apply_snapshot(parse_snapshot_json(staged_snap))
+    store.apply_snapshot(parse_snapshot_json(onboarding_snapshot(false, "welcome").replace("\"initialQuery\":\"\"", "\"initialQuery\":\"\",\"anchor\":{\"x\":0,\"y\":48,\"w\":1280,\"h\":900}")))
+    check(t, gpu, fn() { plays }, fn() {
+      for c in calls { if c.starts_with("onboardingStage:") { return true } }
+      false
+    })
+    t.dispose()
+    hostapi::reset_gpu3d_hooks()
+    hostapi::reset_backdrop_warp_hooks()
+    hostapi::host().platform = prev_plat
+  })
+}
+
+test "The opening waits for the cat's shaders: the desktop is not warped before the GPU can draw it" {
+  ob_staged(fn() { Some(ob_test_gpu(0)) }, fn(t, gpu, plays, staged) {
+    guard gpu is Some(g) else { return }
+    t.run_for(1500.0)
+    t.draw()
+    debug_assert(g.made.length() == 10, "the cat's eight pipelines and the light's two are made, got \{g.made.length()}")
+    debug_assert(plays() == 0, "the warp must not start while the cat still compiles")
+    debug_assert(!staged(), "Welcome must not show yet either")
+    debug_assert(g.cat_passes + g.light_passes == 0, "nothing is sent to be drawn with pipelines still compiling")
+    g.says = 1
     t.run_for(100.0)
     t.draw()
-    let has_stage = fn() {
-      for c in calls {
-        if c.starts_with("onboardingStage:") { return true }
-      }
-      false
-    }
-    debug_assert(!has_stage(), "staged cold start must wait for async remote GPU report before settling: " + calls.join(", "))
+    debug_assert(plays() == 1, "the warp starts once the cat can be drawn, got \{plays()}")
+    // (the cat comes up 1.1 s in; the window draws in at 3.48 s)
+    t.run_for(1400.0)
+    t.draw()
+    debug_assert(g.cat_passes > 0, "the cat is drawn while the opening runs")
+    debug_assert(g.light_passes > 0, "and so is the light")
+    debug_assert(!staged(), "the opening is still running")
+    t.run_for(4000.0)
+    t.draw()
+    debug_assert(staged(), "the opening ends in Welcome's window")
+    debug_assert(plays() == 1, "the opening plays once")
+  })
+}
+
+test "Welcome shows without the opening when the cat is not ready in time, and the cat still comes up later" {
+  ob_staged(fn() { Some(ob_test_gpu(0)) }, fn(t, gpu, plays, staged) {
+    guard gpu is Some(g) else { return }
+    t.run_for(2800.0)
+    t.draw()
+    debug_assert(!staged(), "the GPU is still waited for")
     t.run_for(400.0)
     t.draw()
-    debug_assert(has_stage(), "staged cold start must fall back to settle after 400ms GPU report timeout: " + calls.join(", "))
-    debug_assert(t.find("Welcome to Zan") is Some(_), "Welcome title must render after timeout settle")
-    debug_assert(t.query(view::Role::Button, label="Get Started") is Some(_), "Get Started must render after timeout settle")
-    t.dispose()
+    debug_assert(staged() && plays() == 0, "past the wait, Welcome shows and the desktop is left alone")
+    debug_assert(t.query(view::Role::Button, label="Get Started") is Some(_), "Get Started must be there")
+    debug_assert(g.cat_passes == 0, "no cat yet")
+    g.says = 1
+    t.run_for(500.0)
+    t.draw()
+    debug_assert(g.cat_passes > 0, "the cat comes up in Welcome once it can be drawn")
+    debug_assert(plays() == 0, "the opening must not start once Welcome is up")
+  })
+}
+
+test "A cat the GPU cannot compile or will not make is not waited for" {
+  for refuses in [false, true] {
+    ob_staged(fn() { Some(ob_test_gpu(-1, refuses=refuses)) }, fn(t, _gpu, plays, staged) {
+      t.run_for(200.0)
+      t.draw()
+      debug_assert(staged() && plays() == 0, "Welcome shows at once (refused: \{refuses})")
+    })
+  }
+}
+
+test "The light alone holds the opening only as long as it may still come" {
+  // Still compiling at the end of the wait: the opening runs without it.
+  ob_staged(fn() { let g = ob_test_gpu(1); g.light_says = Some(0); Some(g) }, fn(t, _gpu, plays, staged) {
+    t.run_for(2800.0)
+    t.draw()
+    debug_assert(plays() == 0 && !staged(), "the light is waited for")
+    t.run_for(400.0)
+    t.draw()
+    debug_assert(plays() == 1 && !staged(), "past the wait, the opening runs without the light")
+  })
+  // One that cannot be compiled is not waited for.
+  ob_staged(fn() { let g = ob_test_gpu(1); g.light_says = Some(-1); Some(g) }, fn(t, _gpu, plays, _staged) {
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(plays() == 1, "the opening runs at once without a light that will never be")
+  })
+}
+
+test "The longest opening leaves the host's limit for Welcome room for the overlay to cover the display" {
+  let t = ob_tune_new()
+  let longest = ob_gpu_wait_ms + t.of(OB_SHRINK_AT) + t.of(OB_SHRINK_MS)
+  // (kStageLimit in zan_overlay_widget.cc: 12 s)
+  debug_assert(longest <= 12000.0 - 4000.0, "the wait and the opening take \{longest} ms")
+}
+
+test "A GPU that has not told of 3D is waited for, one lost while waiting is asked anew, and one that tells of none is not waited for" {
+  // (`gpu_surface_epoch` only grows, for the whole process: the first part needs a GPU never heard of)
+  debug_assert(ui::gpu_surface_epoch() == 0, "no test before this one may send a GPU reset")
+  ob_staged(fn() { None }, fn(t, _gpu, plays, staged) {
+    t.run_for(1000.0)
+    t.draw()
+    debug_assert(!staged(), "the GPU's first word is waited for")
+    // Its first word: it draws 3D. The pipelines are made then, and compile.
+    let g = ob_test_gpu(0)
+    ui::view_outside_event(22, 0, 0)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(g.made.length() == 10, "made on its first word, got \{g.made.length()}")
+    debug_assert(!staged() && plays() == 0, "still waited for")
+    // Lost and back: made anew, and those are the ones followed.
+    ui::view_outside_event(22, 0, 0)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(g.made.length() == 20, "made anew after the loss, got \{g.made.length()}")
+    debug_assert(!staged() && plays() == 0, "a lost GPU is waited for too")
+    g.says = 1
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(plays() == 1, "the opening starts with the new ones, got \{plays()}")
+  })
+  // It has spoken, and draws no 3D.
+  ob_staged(fn() { None }, fn(t, _gpu, plays, staged) {
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(staged() && plays() == 0, "Welcome shows at once")
+  })
+}
+
+test "A cat at rest is drawn again after the GPU was lost, once it can be" {
+  ob_staged(fn() { Some(ob_test_gpu(1)) }, fn(t, gpu, _plays, staged) {
+    guard gpu is Some(g) else { return }
+    t.run_for(6000.0)
+    t.draw()
+    debug_assert(staged(), "Welcome is up")
+    g.says = 0
+    ui::view_outside_event(22, 0, 0)
+    t.run_for(50.0)
+    let before = g.cat_passes
+    t.run_for(6000.0)
+    t.draw()
+    debug_assert(g.cat_passes == before, "not while it compiles again, got \{g.cat_passes - before}")
+    g.says = 1
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(g.cat_passes > before, "drawn again once compiled")
+  })
+}
+
+test "A GPU lost while waited for that comes back without 3D is no longer waited for" {
+  ob_staged(fn() { Some(ob_test_gpu(0)) }, fn(t, _gpu, plays, staged) {
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(!staged(), "waited for while it compiles")
+    let _ = ob_test_gpu(0, draws_3d=false)
+    ui::view_outside_event(22, 0, 0)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(staged() && plays() == 0, "Welcome shows at once")
+  })
+}
+
+test "A still cat is drawn again after a loss where the GPU compiles at once" {
+  ob_staged(fn() { Some(ob_test_gpu(1, at_once=true)) }, platform=3, reduced=true, fn(t, gpu, _plays, staged) {
+    guard gpu is Some(g) else { return }
+    t.run_for(1500.0)
+    t.draw()
+    debug_assert(staged() && g.cat_passes > 0, "Welcome is up with its still cat")
+    let before = g.cat_passes
+    t.run_for(6000.0)
+    t.draw()
+    debug_assert(g.cat_passes == before, "a still cat is drawn once")
+    ui::view_outside_event(22, 0, 0)
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(g.cat_passes > before, "drawn again on the new device")
+  })
+}
+
+test "Windows: the opening waits for a remote GPU's compiler, and not for one that compiles at once" {
+  ob_staged(fn() { Some(ob_test_gpu(0)) }, platform=3, fn(t, gpu, plays, staged) {
+    guard gpu is Some(g) else { return }
+    t.run_for(700.0)
+    t.draw()
+    debug_assert(max_full_window_dark_scrim_alpha(t, 1280.0, 900.0) == 0L && !staged(), "the desktop is not dimmed while the cat compiles")
+    g.says = 1
+    t.run_for(700.0)
+    t.draw()
+    debug_assert(max_full_window_dark_scrim_alpha(t, 1280.0, 900.0) > 0L && !staged(), "the opening runs once it can be drawn")
+    debug_assert(plays() == 0, "with no warp of the desktop on Windows")
+  })
+  ob_staged(fn() { Some(ob_test_gpu(1, at_once=true)) }, platform=3, fn(t, _gpu, _plays, staged) {
+    t.run_for(700.0)
+    t.draw()
+    debug_assert(max_full_window_dark_scrim_alpha(t, 1280.0, 900.0) > 0L && !staged(), "the opening runs without a wait")
   })
 }
 
@@ -292,7 +519,7 @@ test "Onboarding warp gate short-circuits Windows before probe and scrim dims if
     ).replace("\"initialQuery\":\"\"", "\"initialQuery\":\"\",\"anchor\":{\"x\":0,\"y\":48,\"w\":1280,\"h\":900}")
 
     // 1. Windows (platform=3): must short-circuit before backdrop_warp_supported() (no WGC probe),
-    //    return None without calling open, and staged Welcome must still wait for remote GPU epoch 0.
+    //    return None without calling open, and staged Welcome must still wait for the cat's shaders.
     install_warp()
     hostapi::host().platform = fn() { 3 }
     debug_assert(!ob_warp_enabled(), "Windows must disable desktop backdrop warp until owner HWND is wired")
@@ -304,6 +531,7 @@ test "Onboarding warp gate short-circuits Windows before probe and scrim dims if
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
     install_warp()
     hostapi::host().platform = fn() { 3 }
+    let _ = ob_test_gpu(0)
     t.draw()
     store.apply_snapshot(parse_snapshot_json(staged_snap))
     t.run_for(100.0)
@@ -314,7 +542,7 @@ test "Onboarding warp gate short-circuits Windows before probe and scrim dims if
       }
       false
     }
-    debug_assert(!has_stage(), "Windows staged Welcome must wait for remote GPU report even when warp supported: " + calls.join(", "))
+    debug_assert(!has_stage(), "Windows staged Welcome must wait for the cat's shaders too: " + calls.join(", "))
     debug_assert(supported_calls == 0, "Windows staged Welcome must not probe backdrop_warp_supported()")
     t.dispose()
 
@@ -328,6 +556,7 @@ test "Onboarding warp gate short-circuits Windows before probe and scrim dims if
     let t_fail = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store_fail) }, w=1280.0, h=900.0, theme=lg::ui_theme)
     install_warp()
     hostapi::host().platform = fn() { 0 }
+    let _ = ob_test_gpu(1)
     t_fail.draw()
     let open_before_fail = open_calls
     store_fail.apply_snapshot(parse_snapshot_json(staged_snap))
@@ -350,6 +579,7 @@ test "Onboarding warp gate short-circuits Windows before probe and scrim dims if
     let t_ok = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store_ok) }, w=1280.0, h=900.0, theme=lg::ui_theme)
     install_warp()
     hostapi::host().platform = fn() { 0 }
+    let _ = ob_test_gpu(1)
     t_ok.draw()
     let open_before_ok = open_calls
     store_ok.apply_snapshot(parse_snapshot_json(staged_snap))
@@ -360,6 +590,7 @@ test "Onboarding warp gate short-circuits Windows before probe and scrim dims if
     debug_assert(scrim_ok == 0L, "staged opening with active warp play() must keep scrim transparent, got alpha=\{scrim_ok}")
     t_ok.dispose()
 
+    hostapi::reset_gpu3d_hooks()
     hostapi::reset_backdrop_warp_hooks()
     h.platform = prev_plat
   })
