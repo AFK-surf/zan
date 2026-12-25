@@ -115,11 +115,7 @@ void SetChildMonitoringActive(bool active) { if (active) ++timer_starts; }
 #define FILE_PATH_LITERAL(x) x
 namespace base {
 struct CommandLine {
-  bool probes_off = false, heartbeat_off = false;
   static CommandLine* ForCurrentProcess() { static CommandLine instance; return &instance; }
-  bool HasSwitch(std::string_view name) const {
-    return name == "zan-disable-process-probes" ? probes_off : heartbeat_off;
-  }
   std::vector<std::string> GetArgs() const { return {"https://example.org"}; }
 };
 bool StartsWith(std::string_view text, std::string_view prefix) { return text.starts_with(prefix); }
@@ -171,15 +167,13 @@ int main() {
     [](const ZanDiagEvent*){}, [](uint32_t s){ scene=s; }, [](){ return scene; },
     [](const ZanDiagEvent*, int64_t, int64_t){}, [](const ZanDiagEvent*){}
   };
-  auto* command = base::CommandLine::ForCurrentProcess();
-  Feature disabled, enabled, no_heartbeat;
-  command->probes_off = true;
-  disabled.BindDiagnostics(api); disabled.sync(true); disabled.sync(false);
-  assert(caps==1 && !disabled.child_event() && timer_starts==0 && events.empty());
-  command->probes_off = false;
-  command->heartbeat_off = true;
-  no_heartbeat.BindDiagnostics(api); assert(caps==6);
-  command->heartbeat_off = false;
+  // A UI library without one of the two reports only the other.
+  Feature no_child, enabled, no_heartbeat;
+  ZanDiagApi part = api; part.child = nullptr;
+  no_child.BindDiagnostics(part); no_child.sync(true); no_child.sync(false);
+  assert(caps==1 && !no_child.child_event() && timer_starts==0 && events.empty());
+  part = api; part.heartbeat = nullptr;
+  no_heartbeat.BindDiagnostics(part); assert(caps==6);
   enabled.BindDiagnostics(api); enabled.sync(true);
   assert(caps==7 && enabled.child_event()==api.child && timer_starts==1);
   assert(enabled.heartbeat_==api.heartbeat && enabled.diagnostic_action_()==5);

@@ -289,7 +289,6 @@ struct CommandLine {{
   bool no_first_run = false;
   bool no_onboarding = false;
   bool force_first_run = false;
-  bool win_onboarding = false;
   static CommandLine* ForCurrentProcess() {{
     static CommandLine cmd;
     return &cmd;
@@ -298,7 +297,6 @@ struct CommandLine {{
     if (std::string(sw) == switches::kNoFirstRun) return no_first_run;
     if (std::string(sw) == zan::kNoOnboardingSwitch) return no_onboarding;
     if (std::string(sw) == switches::kForceFirstRun) return force_first_run;
-    if (std::string(sw) == zan::kWinOnboardingSwitch) return win_onboarding;
     return false;
   }}
 }};
@@ -475,14 +473,9 @@ struct MockWeakFactory {{
   ZanShellView* GetWeakPtr() {{ return owner; }}
 }};
 
-struct ZanWinTextureProbeHost {{
-  explicit ZanWinTextureProbeHost(views::Widget*) {{}}
-}};
-
 static void UnregisterShortcutHandler(MockBrowser*, int) {{}}
 static void UnregisterToastHandler(MockBrowser*, int) {{}}
 static void SetTopToolbarVisible(MockBrowser*, bool) {{}}
-static bool IsWinTextureProbeEnabled() {{ return false; }}
 
 struct ZanShellView : views::View {{
   bool deferred_invar_init_pending_ = false;
@@ -511,7 +504,6 @@ struct ZanShellView : views::View {{
   struct MruSwitcherStub {{ void SetInvarSidebar(MockSidebar*) {{}} }} *mru_switcher_ = nullptr;
   std::unique_ptr<MockSidebar> invar_sidebar_;
   std::unique_ptr<HeartbeatWindow> heartbeat_;
-  std::unique_ptr<ZanWinTextureProbeHost> win_texture_probe_;
   views::Widget widget_;
   bool attached_widget_ = true;
 
@@ -638,7 +630,7 @@ int main() {{
   }}
 
   // 6. Windows deferred prewarm + official launcher `--no-first-run` with
-  //    `--zan-win-onboarding` (without `--zan-no-onboarding`): activation
+  //    no `--zan-no-onboarding`: activation
   //    before CompleteDeferredInvarInit() must NOT prematurely lock
   //    auto_welcome_shown_; CompleteDeferredInvarInit() posts ShowWelcome
   //    asynchronously (never synchronously) once overlay_ + invar_sidebar_ are
@@ -649,7 +641,6 @@ int main() {{
     base::CommandLine::ForCurrentProcess()->no_first_run = true;
     base::CommandLine::ForCurrentProcess()->no_onboarding = false;
     base::CommandLine::ForCurrentProcess()->force_first_run = false;
-    base::CommandLine::ForCurrentProcess()->win_onboarding = true;
     base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
     ZanShellView::auto_welcome_shown_ = false;
     ZanInvarLoader::Get()->ready = false;
@@ -804,7 +795,7 @@ int main() {{
     g_browser_process = nullptr;
   }}
 
-  // 12. Windows without `--zan-win-onboarding`: enabled by default; browser is
+  // 12. Windows: the browser is
   //     pre-hidden on AddedToWidget() before initial show, hands off unseen
   //     ownership on ShowWelcome() success, and restores visibility if
   //     ShowWelcome() fails or if `--zan-no-onboarding` is set.
@@ -814,7 +805,6 @@ int main() {{
     base::CommandLine::ForCurrentProcess()->no_first_run = true;
     base::CommandLine::ForCurrentProcess()->no_onboarding = false;
     base::CommandLine::ForCurrentProcess()->force_first_run = false;
-    base::CommandLine::ForCurrentProcess()->win_onboarding = false;
     base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
     ZanShellView::auto_welcome_shown_ = false;
     ZanInvarLoader::Get()->ready = false;

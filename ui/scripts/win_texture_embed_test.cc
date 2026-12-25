@@ -1942,7 +1942,7 @@ void TestPrE4_InteractiveActionLoopAndPreHandoffEventGate() {
     }
   };
 
-  // Non-interactive probe ("tex_probe") never accepts pointer input.
+  // A non-interactive view never accepts pointer input.
   InteractiveGate probe;
   probe.interactive = false;
   probe.sid = 2;
@@ -1984,7 +1984,7 @@ void TestPrE4_InteractiveActionLoopAndPreHandoffEventGate() {
   assert(replied_sid == 7 && resized_width == 288);
 
   // Legacy texture-capable DLL missing PR-e input exports:
-  // - Non-interactive `tex_probe` remains eligible (`true`).
+  // - A non-interactive view remains eligible (`true`).
   // - Interactive sidebar MUST reject attach, keep legacy HWND visible, and
   //   dispatch 0 swallowed clicks on the texture view.
   assert(zan::IsTextureHostEligibleForAttach(

@@ -100,7 +100,6 @@
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_live_folders.h"
-#include "chrome/browser/ui/zan/zan_onboarding_policy.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_pane_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
@@ -10857,15 +10856,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("boostFloatingV1", true);
   caps.Set("spaceTipPopupV1", ZanSpaceTipWidget::IsAvailable());
   caps.Set("collapsedIconRailV1", true);
-#if BUILDFLAG(IS_WIN)
-  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
-  const bool welcome_overlay_enabled = IsOnboardingEnabledForPlatform(
-      /*is_win=*/true, cmd && cmd->HasSwitch(kWinOnboardingSwitch));
-#else
-  const bool welcome_overlay_enabled =
-      IsOnboardingEnabledForPlatform(/*is_win=*/false, false);
-#endif
-  caps.Set("welcomeOverlayV1", welcome_overlay_enabled);
+  caps.Set("welcomeOverlayV1", true);
   snap.Set("hostCaps", std::move(caps));
   if (transient_dismiss_.dismiss_seq() > 0)
     snap.Set("sidebarDismissSeq", transient_dismiss_.dismiss_seq());

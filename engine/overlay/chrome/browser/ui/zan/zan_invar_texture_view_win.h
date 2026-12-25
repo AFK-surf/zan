@@ -246,20 +246,5 @@ class ZanInvarTextureViewWin : public views::View,
   base::WeakPtrFactory<ZanInvarTextureViewWin> weak_factory_{this};
 };
 
-class ZanWinTextureProbeHost {
- public:
-  explicit ZanWinTextureProbeHost(views::Widget* parent_widget);
-  ZanWinTextureProbeHost(const ZanWinTextureProbeHost&) = delete;
-  ZanWinTextureProbeHost& operator=(const ZanWinTextureProbeHost&) = delete;
-  ~ZanWinTextureProbeHost();
-
- private:
-  void AdvanceCyclePattern();
-  std::unique_ptr<views::Widget> widget_;
-  raw_ptr<ZanInvarTextureViewWin> view_ = nullptr;
-  base::RepeatingTimer cycle_timer_;
-  size_t cycle_index_ = 0;
-};
-
 }  // namespace zan
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_INVAR_TEXTURE_VIEW_WIN_H_

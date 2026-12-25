@@ -84,16 +84,6 @@ namespace {
 constexpr base::TimeDelta kPreWelcomeUnseenLimit = base::Seconds(4);
 #endif
 
-bool IsPlatformOnboardingEnabled(const base::CommandLine* cmd) {
-#if BUILDFLAG(IS_WIN)
-  return IsOnboardingEnabledForPlatform(
-      /*is_win=*/true, cmd && cmd->HasSwitch(kWinOnboardingSwitch));
-#else
-  (void)cmd;
-  return IsOnboardingEnabledForPlatform(/*is_win=*/false, false);
-#endif
-}
-
 }  // namespace
 
 bool IsHostShowingMember(BrowserWindowInterface* host) {
@@ -295,9 +285,6 @@ ZanShellView::~ZanShellView() {
   }
   ClearTopToolbarStateForBrowser(browser_);
   toast_.reset();
-#if BUILDFLAG(IS_WIN)
-  win_texture_probe_.reset();
-#endif
   overlay_.reset();
   peek_.reset();
 }
@@ -446,9 +433,6 @@ bool ZanShellView::ShowCommandOverlay(const std::string& intent,
   }
 #endif
   if (intent == "welcome") {
-    if (!IsPlatformOnboardingEnabled(base::CommandLine::ForCurrentProcess())) {
-      return false;
-    }
     return overlay_ && overlay_->ShowWelcome();
   }
   if (intent == "settings" || intent == "command")
@@ -501,7 +485,7 @@ void ZanShellView::NotifyOverlaySnapshotUpdated(
 
 #if BUILDFLAG(IS_WIN)
 void ZanShellView::EnsureWinTextureView() {
-  if (invar_texture_view_ || !IsWinTextureEmbedEnabled()) {
+  if (invar_texture_view_ || !IsInvarUiEnabled()) {
     return;
   }
   invar_texture_view_ =
@@ -527,7 +511,7 @@ void ZanShellView::EnsureWinTextureView() {
 
 void ZanShellView::OnWinRemoteFallback() {
   win_remote_fallback_sub_ = {};
-  if (IsWinTextureEmbedEnabled()) {
+  if (IsInvarUiEnabled()) {
     EnsureWinTextureView();
     if (invar_texture_view_) {
       invar_texture_view_->SetBoundsRect(GetContentsBounds());
@@ -636,7 +620,7 @@ void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {
   const gfx::Rect content_bounds = GetContentsBounds();
   auto compute_plan = [&]() {
     return ResolveFlyoutTexturePresentation(
-        IsWinTextureEmbedEnabled(), flyout_layout_active_,
+        IsInvarUiEnabled(), flyout_layout_active_,
         !content_bounds.IsEmpty(), invar_texture_view_->is_attached(),
         win_flyout_texture_fallback_, flyout_top_corner_radius_dip_,
         flyout_bottom_corner_radius_dip_, kZanFlyoutMinCornerRadiusDip,
@@ -1089,8 +1073,7 @@ bool ZanShellView::ShouldAutoShowOnboardingNow() const {
   return ShouldAutoShowOnboarding(
       auto_welcome_shown_, is_otr,
       cmd && cmd->HasSwitch(kNoOnboardingSwitch),
-      cmd && cmd->HasSwitch(switches::kForceFirstRun), seen,
-      IsPlatformOnboardingEnabled(cmd));
+      cmd && cmd->HasSwitch(switches::kForceFirstRun), seen);
 #else
   return false;
 #endif
@@ -1108,10 +1091,6 @@ void ZanShellView::ClearPreWelcomeUnseen() {
 }
 
 void ZanShellView::ShowWelcome(bool mark_seen) {
-  if (!IsPlatformOnboardingEnabled(base::CommandLine::ForCurrentProcess())) {
-    ClearPreWelcomeUnseen();
-    return;
-  }
   if (!overlay_ || !browser_ || !browser_->GetProfile() ||
       browser_->GetProfile()->IsOffTheRecord()) {
     ClearPreWelcomeUnseen();
@@ -1270,9 +1249,6 @@ void ZanShellView::AddedToWidget() {
     }
   }
   SyncWinFlyoutTextureHost();
-  if (!win_texture_probe_ && IsWinTextureProbeEnabled() && GetWidget()) {
-    win_texture_probe_ = std::make_unique<ZanWinTextureProbeHost>(GetWidget());
-  }
 #endif
 }
 
@@ -1325,7 +1301,6 @@ void ZanShellView::RemovedFromWidget() {
   heartbeat_.reset();
   content_window_drag_.reset();
 #if BUILDFLAG(IS_WIN)
-  win_texture_probe_.reset();
   win_flyout_texture_active_ = false;
   if (invar_texture_view_) {
     invar_texture_view_->Detach();

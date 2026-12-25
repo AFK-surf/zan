@@ -103,7 +103,7 @@ test "rail lease: closed before any push: the right host told" {
 }
 
 test "rail lease: a texture attach never makes a rail" {
-  debug_assert(!texture_kind_allowed("peek_rail") && texture_kind_allowed("sidebar") && texture_kind_allowed("tex_probe"),
+  debug_assert(!texture_kind_allowed("peek_rail") && texture_kind_allowed("sidebar"),
     "peek_rail refused on the texture path, others as before")
 }
 

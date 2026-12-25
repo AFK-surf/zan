@@ -68,7 +68,7 @@ bool ShouldReduceTransparencyWin() {
 
 bool IsSoftwareRendererWin(ui::Compositor* compositor) {
   if (const auto* cmd = base::CommandLine::ForCurrentProcess()) {
-    if (cmd->HasSwitch("disable-gpu") || cmd->HasSwitch(kDisableZanBackdropSwitch)) return true;
+    if (cmd->HasSwitch("disable-gpu")) return true;
     const std::string angle = cmd->GetSwitchValueASCII("use-angle");
     if (angle == "d3d11-warp" || angle == "swiftshader" || angle == "swiftshader-webgl") return true;
   }

@@ -4293,7 +4293,6 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* host, void* view) {
   assert(host->GetWidget()->IsActive() && IsWindowVisible(view));
   g_events.push_back("focus");
 }
-bool IsWinTextureEmbedEnabled() { return true; }
 bool InvarNativeViewHasFocusPlatform(void*) { return false; }
 struct CallbackListSubscriptionStub {};
 template <class Fn>

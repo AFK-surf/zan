@@ -361,7 +361,7 @@ bool ZanInvarLoader::EnsureLoaded() {
   }
 
 #if BUILDFLAG(IS_WIN)
-  if (IsWinTextureEmbedEnabled()) {
+  if (IsInvarUiEnabled()) {
     ResolveOptionalSymbol(lib_handle_, "zan_invar_set_preferred_adapter_luid",
                           &set_preferred_adapter_luid_);
     if (set_preferred_adapter_luid_) {
@@ -423,7 +423,7 @@ bool ZanInvarLoader::EnsureLoaded() {
                         &put_site_icon_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_pointer",
                         &inject_pointer_);
-  if (IsWinTextureEmbedEnabled()) {
+  if (IsInvarUiEnabled()) {
     ResolveOptionalSymbol(lib_handle_, "zan_invar_attach_texture",
                           &attach_texture_);
     ResolveOptionalSymbol(lib_handle_, "zan_invar_resize_texture",
@@ -476,12 +476,10 @@ void ZanInvarLoader::BindDiagnostics(const ZanDiagApi& api) {
     mark_ = api.mark;
     diagnostic_action_ = api.action;
     heartbeat_ = api.heartbeat;
-    if (!command->HasSwitch("zan-disable-process-probes"))
-      child_event_ = api.child;
+    child_event_ = api.child;
   }
   const uint32_t diagnostics =
-      (heartbeat_ && !command->HasSwitch("zan-disable-ui-heartbeat") ? 1u : 0u) |
-      (child_event_ ? 6u : 0u);
+      (heartbeat_ ? 1u : 0u) | (child_event_ ? 6u : 0u);
   const auto db = crash_reporter::GetCrashpadDatabasePath();
   api.setup(db ? db->AsUTF8Unsafe().c_str() : nullptr, diagnostics);
   if (!first)

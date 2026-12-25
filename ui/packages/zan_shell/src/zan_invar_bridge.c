@@ -558,13 +558,13 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach_texture(
     double scale, int32_t clear_bg, uint32_t expected_luid_low,
     int32_t expected_luid_high, const ZanInvarTextureVtable* vtable,
     void* host_ctx) {
-  if (!vtable || vtable->struct_size < sizeof(ZanInvarTextureVtable) ||
+  if (!surface_kind || !vtable ||
+      vtable->struct_size < sizeof(ZanInvarTextureVtable) ||
       !vtable->on_texture_ready ||
       !zan_bridge_verify_adapter_luid(expected_luid_low, expected_luid_high)) {
     return -1;
   }
-  char* kind_cstr = copy_n_cstr(surface_kind ? surface_kind : "tex_probe",
-                                surface_kind ? kind_len : 9u);
+  char* kind_cstr = copy_n_cstr(surface_kind, kind_len);
   if (!kind_cstr) return -1;
   int32_t sid = zan_pion_attach_texture(kind_cstr, pw, ph, scale, clear_bg);
   free(kind_cstr);
@@ -572,7 +572,7 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach_texture(
   memset(&g_hosts[sid], 0, sizeof(g_hosts[sid]));
 #ifdef ZAN_TEST_ACTION_TRACE
   snprintf(g_hosts[sid].kind, sizeof(g_hosts[sid].kind), "%.*s",
-           surface_kind ? (int)kind_len : 9, surface_kind ? surface_kind : "tex_probe");
+           (int)kind_len, surface_kind);
 #endif
   g_hosts[sid].active = 1;
   g_hosts[sid].vtable = vtable->base;

@@ -1498,7 +1498,7 @@ int main() {
         # - Separate remote (sid >= 1000) and local (sid < 1000) loaders asserting
         #   ZERO cross-DLL surface ID mixups
         # - Multi-window persistent hosts + window destroyed inside callback (no UAF)
-        # - Lazy invar_texture_view_ creation when IsWinTextureEmbedEnabled()
+        # - Lazy invar_texture_view_ creation when IsInvarUiEnabled()
         # - Transient popups detaching on their original remote loader
         sidebar_cc = (ZAN / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
         reattach_start = sidebar_cc.index("bool ZanInvarSidebar::ReattachLocalAfterRemoteFallback() {")
@@ -1767,7 +1767,7 @@ void SyncRemoteLayer(ZanInvarLoader* loader, int32_t sid, void* layer, int) {
   }
 }
 void DetachInvarNativeViewPlatform(void*, void*) { ++g_detach_native_view_calls; }
-bool IsWinTextureEmbedEnabled() { return g_texture_embed_enabled; }
+bool IsInvarUiEnabled() { return g_texture_embed_enabled; }
 
 struct ZanWinVsyncPump {
   int unregister_calls = 0;
@@ -1869,7 +1869,7 @@ struct ZanShellView {
   std::function<void()> on_extra_fallback_side_effect;
 
   void EnsureWinTextureView() {
-    if (!invar_texture_view_ && IsWinTextureEmbedEnabled()) {
+    if (!invar_texture_view_ && IsInvarUiEnabled()) {
       invar_texture_view_ = std::make_unique<TextureViewStub>();
     }
   }

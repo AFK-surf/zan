@@ -27,7 +27,6 @@ bool no_redirection = true, reduce = false, fail = false;
 int GetWindowLongPtr(HWND, int) { return no_redirection; }
 bool ShouldReduceTransparencyWin() { return reduce; }
 bool IsShellEnabled() { return true; }
-const char kDisableZanBackdropSwitch[] = "disable-zan-backdrop";
 namespace base {
 namespace win {
 enum class Version { WIN10, WIN11_22H2 };
@@ -139,10 +138,8 @@ int main() {
     sync(true);
   }
   auto* cmd = base::CommandLine::ForCurrentProcess();
-  for (auto flag : {"disable-gpu", "disable-zan-backdrop"}) {
-    cmd->flag = flag;
-    sync(false);
-  }
+  cmd->flag = "disable-gpu";
+  sync(false);
   cmd->flag.clear();
   for (auto angle : {"d3d11-warp", "swiftshader", "swiftshader-webgl"}) {
     cmd->angle = angle;

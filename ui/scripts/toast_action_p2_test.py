@@ -23,10 +23,10 @@ SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 
 
 def verify_source_invariants() -> None:
-    # P2 #1: zan_invar_inject_pointer must be resolved BEFORE `if (IsWinTextureEmbedEnabled())`.
+    # P2 #1: zan_invar_inject_pointer must be resolved BEFORE `if (IsInvarUiEnabled())`.
     idx_inject = LOADER_CC.index('"zan_invar_inject_pointer"')
-    idx_tex_if = LOADER_CC.index("if (IsWinTextureEmbedEnabled()) {", LOADER_CC.index("zan_invar_put_site_icon"))
-    assert idx_inject < idx_tex_if, "zan_invar_inject_pointer must be resolved unconditionally outside IsWinTextureEmbedEnabled()"
+    idx_tex_if = LOADER_CC.index("if (IsInvarUiEnabled()) {", LOADER_CC.index("zan_invar_put_site_icon"))
+    assert idx_inject < idx_tex_if, "zan_invar_inject_pointer must be resolved unconditionally outside IsInvarUiEnabled()"
 
     # Windows remote handle guard header must be included in zan_toast_widget.cc.
     assert '#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"' in TOAST_CC
