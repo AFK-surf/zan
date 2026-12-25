@@ -25,7 +25,9 @@ def _parse_version(engine_version):
 def libraries(manifest_path=Path("engine-manifest.json")):
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     if _parse_version(manifest["engineVersion"]) >= REMOTE_DEFAULT_MIN_VERSION:
-        return (REMOTE, GPU)
+        # The candidate first. A default-remote host falls back to LOCAL in its own directory, so a CI candidate
+        # carries all three libraries of an installed Zan.
+        return (REMOTE, GPU, LOCAL)
     return (LOCAL,)
 
 
@@ -93,7 +95,7 @@ def install_libraries(app_dir, lib):
     app_dir = Path(app_dir)
     lib = Path(lib)
     app_root = app_dir.resolve()
-    for src in (lib, lib.with_name(GPU)):
+    for src in (lib, lib.with_name(GPU), lib.with_name(LOCAL)):
         if not src.is_file():
             raise RuntimeError(f"Missing Windows candidate library: {src}")
         dst = app_dir / src.name
@@ -165,7 +167,8 @@ if __name__ == "__main__":
             if dest.exists():
                 shutil.rmtree(dest)
             dest.mkdir(parents=True, exist_ok=False)
-            for name in libraries():
-                src = root / "trace" if trace and name != GPU else root
+            names = libraries()
+            for name in names:
+                src = root / "trace" if trace and name == names[0] else root
                 shutil.copy2(src / name, dest / name)
     print(libraries()[0])
