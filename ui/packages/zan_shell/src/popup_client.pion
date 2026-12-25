@@ -169,8 +169,6 @@ fn SidebarStore::select_context_menu(self : SidebarStore, kind : String, target 
   self.popup.deleted_opener.v = None
   self.popup.focused.v = None
   self.cancel_popup_request()
-  self.context_menu_spaces_open.set(false)
-  self.context_menu_folders_open.set(false)
   self.context_menu_target_id.set(target)
   self.context_menu_kind.set(kind)
 }
@@ -245,7 +243,8 @@ fn SidebarStore::submit_popup_if_ready(self : SidebarStore, req : PopupAttempt) 
   let shadow = if req.kind == "app" { APP_MENU_SHADOW } else { POPUP_MENU_SHADOW }
   guard !req.submitted && self.context_menu_kind.untracked() == req.kind &&
       self.context_menu_target_id.untracked() == req.target && req.area is Some(area) &&
-      popup_placement(area, req.anchor, card_w, req.card_height, shadow, prefer_above=req.kind == "create") is Some(bounds) else { return }
+      popup_placement(area, req.anchor, card_w, req.card_height, shadow, prefer_above=req.kind == "create") is Some(base) else { return }
+  let bounds = if menu_has_cards(req.kind) { menu_cards_window(area, base, card_w, shadow, menu_cards_deep(req.kind)) } else { base }
   req.submitted = true
   (self.invoke)("popupOpen", popup_open_json(req.id, req.id, req.kind, req.target,
     req.keyboard, req.anchor, bounds))
@@ -363,8 +362,6 @@ fn SidebarStore::set_popup_surface(self : SidebarStore, menu : Option[PopupMenuS
   let prev = self.popup.surface.untracked()
   if prev == menu { return }
   if !(prev is Some(old) && menu is Some(next) && old.generation == next.generation) {
-    self.context_menu_folders_open.set(false)
-    self.context_menu_spaces_open.set(false)
     self.popup.sent_bounds.v = None
     self.popup.app_menu_escape.v = None
   }
@@ -448,7 +445,7 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
     own_window=true,
     action_store~,
     field_close~,
-    subs=Some(zan_space_menu_subs(store, fn() { close("action") }, field_close, action_store)),
+    subs=Some(zan_sidebar_menu_subs(store, fn() { close("action") }, field_close, action_store)),
     // (the window hangs its card `shadow` pt in from its edges at the point the host placed it beside the anchor: the card
     // unfolds from that anchor's point of it, below the pointer or flipped above it alike)
     pivot_by=Some(fn() {
@@ -473,7 +470,7 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
       } else if m.bounds == bounds { store.popup.sent_bounds.v = None }
     }),
     measured=Some(fn(h) {
-      guard store.popup.surface.untracked() is Some(m) && m.kind != "app" && m.kind != "space" else { return }
+      guard store.popup.surface.untracked() is Some(m) && m.kind != "app" && !menu_has_cards(m.kind) else { return }
       let card_w = if m.kind == "siteControls" { site_panel_w.to_int() } else { 196 }
       guard popup_placement(m.area, m.anchor, card_w, h, POPUP_MENU_SHADOW, prefer_above=m.kind == "create") is Some(bounds) else { return }
       if m.bounds != bounds && store.popup.sent_bounds.v != Some(bounds) {
@@ -493,7 +490,7 @@ fn SidebarStore::popup_key(self : SidebarStore, k : view::Key) -> Bool {
         None => ()
       }
     }
-    context_menu_escape(self, menu.kind, menu.target, fn(_) {
+    context_menu_escape(self, menu.kind, fn(_) {
       (self.invoke)("popupClose", menu.message("escape", None))
     })
     return true

@@ -14,7 +14,7 @@ let CTX_FOOT_GAP : Double = 6.0
 /// laid out but not yet revealed (the host's popup may take the menu over before a frame of this one is seen): till
 /// then it is not read out, and takes no press and no keyboard focus.
 /// `field_close`: how the menu goes for a row that opens a field in the sidebar, where that is not as for any row.
-/// `subs`: the cards the Space's menu's rows open beside it.
+/// `subs`: the cards the rows of a menu open beside it (`menu_has_cards`).
 pub fn build_context_menu_surface(
   root : view::View,
   store : SidebarStore,
@@ -70,7 +70,7 @@ pub fn build_context_menu_surface(
       }))
       .on_key(fn(k) {
         if k.mods != 0 || k.code != ui::key_escape || (kind_by() != "folder" && kind_by() != "tab" && kind_by() != "tabs" && kind_by() != "space" && kind_by() != "download") { return false }
-        context_menu_escape(store, kind_by(), target_id_by(), dismiss)
+        context_menu_escape(store, kind_by(), dismiss)
         true
       })
     }, fn(layer : view::View) -> Unit {
@@ -153,22 +153,24 @@ pub fn build_context_menu_surface(
         let (w, h) = area_by()
         (anchor_by().0.min(w - menu_w_by() - shadow_pad).max(shadow_pad), anchor_by().1.min(h - menu_h - shadow_pad).max(shadow_pad))
       }
-      // The Space's menu's rows open cards beside it (menu_cascade.pion): where the menu stands is the cascade's then,
+      // (the layer is made anew for another target: its cards need not follow what the host tells of its popup for it)
+      let target = signals::untracked(target_id_by)
+      // Such a menu's rows open cards beside it (menu_cascade.pion): where the menu stands is the cascade's then,
       // since the host's window that holds both grows round it.
       let cascade = match subs {
-        Some(of) if signals::untracked(kind_by) == "space" => {
+        Some(of) if menu_has_cards(signals::untracked(kind_by)) => {
           let cas = menu_cascade(layer, popup_state)
-          let est = fn(key : String) -> Double { (of.count)(key, target_id_by()).to_double() * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP + 2.0 * CTX_CARD_PAD }
-          Some((cas, of, cas.places(layer, popup_state, update_popup_bounds, 196, 196, shadow_pad.to_int(), est, area_by, menu_w_by, fn() { hung_at(cas.main_h.get()) })))
+          let est = fn(key : String) -> Double { menu_rows_h((of.count)(key, target)) }
+          Some((cas, of, cas.places(layer, popup_state, update_popup_bounds, 196, 196, shadow_pad.to_int(), est, area_by, menu_w_by, fn() { hung_at(cas.main_h.get()) }, roomy=true, deep=menu_cards_deep(signals::untracked(kind_by)))))
         }
         _ => None
       }
       if cascade is Some((cas, _, _)) {
-        store.popup.escape_by(layer, fn() { (cas.shut)(true) })
-        // (the host's popup asked for anew for the same Space: a menu with nothing open)
+        store.popup.escape_by(layer, fn() { cas.back() })
+        // (the host's popup asked for anew for the same menu: one with nothing open)
         layer.reacts(fn() { match popup_state { Some(cur) => match cur() { Some(m) => m.generation, None => 0 }, None => 0 } }, fn(_) {
           (cas.shut)(false) |> ignore
-          store.popup.escape_by(layer, fn() { (cas.shut)(true) })
+          store.popup.escape_by(layer, fn() { cas.back() })
         }, at_start=false)
       }
       let _ = layer.box(fn(pos : view::View) -> Unit {
@@ -208,6 +210,12 @@ pub fn build_context_menu_surface(
           // pointer or a row (where the card hangs on it), else the host's popup's own anchor (`pivot_by`).
           let card_h = fn() -> Double { match card.laid_size_told() { Some(size) => size.1, None => 0.0 } }
           let reveal = fn(words : view::View) { shell_ui::shell_menu_reveal(card, body=words, fn() -> (Double, Double) {
+            if cascade is Some((cas, _, places)) && popup_state is Some(cur) && cur() is Some(m) {
+              let (x, y) = (places.main_at)()
+              let (a, b) = (m.anchor, m.bounds)
+              return shell_ui::shell_menu_pivot(a.x.to_double() + a.w.to_double() / 2.0 - b.x.to_double(), a.y.to_double() + a.h.to_double() / 2.0 - b.y.to_double(),
+                x, y, (places.main_w)(), cas.main_h.get())
+            }
             if pivot_by is Some(f) { return f() }
             let (w, h) = area_by()
             let kind = kind_by()
@@ -244,38 +252,20 @@ pub fn build_context_menu_surface(
           })
         })
       })
-      if cascade is Some((cas, of, places)) { cas.sub_menu(layer, store, places, list_max_h, shadow_pad, of, target_id_by, own_window) }
+      if cascade is Some((cas, of, places)) { cas.sub_menu(layer, store, places, list_max_h, shadow_pad, of, fn() { target }, own_window) }
     })
   })
 }
 
-fn context_menu_escape(store : SidebarStore, kind : String, target_id : String, dismiss : (Bool) -> Unit) -> Unit {
+/// The menus with rows that open a card beside them: a Space's, a tab's, a selection's.
+fn menu_has_cards(kind : String) -> Bool { kind == "space" || kind == "tab" || kind == "tabs" }
+
+/// Whether the rows of those cards open cards too.
+fn menu_cards_deep(kind : String) -> Bool { kind != "space" }
+
+fn context_menu_escape(store : SidebarStore, kind : String, dismiss : (Bool) -> Unit) -> Unit {
   // (a card the menu's row opened beside it closes first)
-  if kind == "space" && store.popup.app_menu_escape.v is Some((_, h)) && h() { return }
-  // (an open Move to Space list closes first, as Move to Folder's does)
-  if kind == "tabs" && store.context_menu_spaces_open.untracked() {
-    store.context_menu_spaces_open.set(false)
-    return
-  }
-  if store.context_menu_folders_open.untracked() {
-    let folder_row_visible = (kind == "tabs" && batch_can_file(store, batch_verify(store, store.snapshot.untracked(), target_id).unwrap_or([]))) ||
-      kind == "tab" &&
-      !store.is_off_the_record.untracked() &&
-      (match parse_tab_id_str(target_id) {
-        Some(tid) =>
-          match store.tab_by_id(tid) {
-            Some(t) =>
-              sidebar_url_is_copyable(t.url) &&
-              (t.folder_id != "" || store.space_folder_ids(if t.space_id != "" { t.space_id } else { store.active_space_id.untracked() }).length() > 0)
-            None => false
-          }
-        None => false
-      })
-    store.context_menu_folders_open.set(false)
-    if folder_row_visible {
-      return
-    }
-  }
+  if menu_has_cards(kind) && store.popup.app_menu_escape.v is Some((_, h)) && h() { return }
   dismiss(true)
 }
 
@@ -297,18 +287,7 @@ fn build_tab_folder_menu_body(
   body.show(fn() { kind_by() == "tab" }, at_once=true, fn(tm : view::View) -> Unit {
     let arrows = sidebar_button_menu(tm)
     let _ = tm.gap(view::Live::Is(CTX_ROW_GAP))
-    let get_tab = fn() -> Option[TabItem] {
-      match parse_tab_id_str(target_id_by()) {
-        Some(tid) =>
-          if store.live_tab_ids.has(tid) {
-            let t = store.tab_signal(tid).get()
-            if t.id == tid { Some(t) } else { None }
-          } else {
-            None
-          }
-        None => None
-      }
-    }
+    let get_tab = fn() -> Option[TabItem] { menu_tab(store, target_id_by()) }
     let tab_fav_id = fn() -> String {
       match get_tab() {
         Some(t) if t.url != "" => {
@@ -323,31 +302,6 @@ fn build_tab_folder_menu_body(
       }
     }
 
-    // Keyed active-folder membership for the target tab so muting/updating
-    // other fields of the tab notifies 0 folder submenu rows (O(1) fanout).
-    let target_folder_keyed : signals::Keyed[String] = signals::keyed()
-    let last_target_fid : signals::Ref[String] = signals::ref_new("")
-    tm.reacts(
-      fn() -> String {
-        match get_tab() {
-          Some(t) => t.folder_id
-          None => ""
-        }
-      },
-      fn(fid : String) -> Unit {
-        if fid == last_target_fid.v {
-          return
-        }
-        last_target_fid.v = fid
-        if fid != "" {
-          target_folder_keyed.set([fid])
-        } else {
-          target_folder_keyed.set([])
-        }
-      },
-      at_start=true,
-    )
-
     // Group 1: New Tab, Move to Folder, Split View
     sidebar_ctx_row(
       tm,
@@ -358,26 +312,6 @@ fn build_tab_folder_menu_body(
         (store.invoke)("createTab", "{}")
       },
     )
-    let tab_space_id = fn() -> String {
-      let snap = store.snapshot.untracked()
-      let eff = zan_effective_space_id(snap)
-      match parse_tab_id_str(signals::untracked(target_id_by)) {
-        Some(tid) =>
-          match store.tab_by_id(tid) {
-            Some(t) if t.space_id != "" => {
-              for sp in snap.spaces {
-                if sp.id == t.space_id { return t.space_id }
-              }
-              eff
-            }
-            _ => eff
-          }
-        None => eff
-      }
-    }
-    let tab_space_folders = fn() -> Array[String] {
-      store.space_folder_ids(tab_space_id())
-    }
     tm.show(
       fn() {
         if store.is_off_the_record.get() {
@@ -386,62 +320,12 @@ fn build_tab_folder_menu_body(
         match get_tab() {
           Some(t) =>
             sidebar_url_is_copyable(t.url) &&
-            (t.folder_id != "" || tab_space_folders().length() > 0)
+            (t.folder_id != "" || store.space_folder_ids(menu_tab_space(store, target_id_by)).length() > 0)
           None => false
         }
       },
       at_once=true,
-      fn(fw : view::View) -> Unit {
-        let _ = fw.gap(view::Live::Is(CTX_ROW_GAP))
-        sidebar_ctx_row(
-          fw,
-          fn() { "Move to Folder" },
-          fn() { shell_ui::ICON_FOLDER },
-          fn() { store.context_menu_folders_open.set(!store.context_menu_folders_open.untracked()) },
-          trailing_by=Some(fn() { if store.context_menu_folders_open.get() { "▾" } else { "▸" } }),
-        )
-        fw.show(fn() { store.context_menu_folders_open.get() }, at_once=true, fn(sub : view::View) -> Unit {
-          let _ = sub
-          .gap(view::Live::Is(CTX_ROW_GAP))
-          .padding(view::Live::Is((12.0, 2.0, 0.0, 2.0)))
-          build_folder_pick_list(sub, store, fn(fid) { target_folder_keyed.has(fid) }, fn(fid) {
-            match parse_tab_id_str(signals::untracked(target_id_by)) {
-              Some(tid) => {
-                let target_sp = signals::untracked(tab_space_id)
-                zan_move_tab_to_folder(store, tid, fid, target_sp)
-              }
-              None => ()
-            }
-            close()
-          }, folder_ids_by=tab_space_folders)
-          sub.show(
-            fn() {
-              match get_tab() {
-                Some(t) => t.folder_id != ""
-                None => false
-              }
-            },
-            at_once=true,
-            fn(rmw : view::View) -> Unit {
-              sidebar_ctx_row(
-                rmw,
-                fn() { "Remove from Folder" },
-                fn() { shell_ui::ICON_CLOSE },
-                fn() {
-                  match parse_tab_id_str(signals::untracked(target_id_by)) {
-                    Some(tid) => {
-                      let target_sp = signals::untracked(tab_space_id)
-                      (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", target_sp))
-                    }
-                    None => ()
-                  }
-                  close()
-                },
-              )
-            },
-          )
-        })
-      },
+      fn(fw : view::View) -> Unit { sidebar_ctx_opener(fw, MOVE_SUB_FOLDER) },
     )
     sidebar_ctx_row(
       tm,
@@ -770,98 +654,6 @@ fn build_tab_folder_menu_body(
     sidebar_enter_menu(fm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
   })
 
-}
-
-///| The folders of the sidebar as rows of a menu (a short list that scrolls past five): pressing one hands its id to
-///| `pick`; `checked` marks the ones the menu's tabs are in already.
-fn build_folder_pick_list(
-  sub : view::View,
-  store : SidebarStore,
-  checked : (String) -> Bool,
-  pick : (String) -> Unit,
-  folder_ids_by~ : () -> Array[String] = fn() { store.folder_ids.get() },
-) -> Unit {
-  let ordered_folders = signals::computed(fn(_prev) -> Array[(String, Int)] {
-    let items : Array[shell_ui::ShellFolderItem] = []
-    for fid in folder_ids_by() {
-      let fl = store.folder_signal(fid).get()
-      items.push(shell_ui::ShellFolderItem::{
-        id: fl.id,
-        name: fl.name,
-        collapsed: fl.collapsed,
-        parent_id: fl.parent_id,
-      })
-    }
-    let out : Array[(String, Int)] = []
-    for pair in shell_ui::shell_folder_tree_order(items) {
-      out.push((pair.0.id, pair.1))
-    }
-    out
-  })
-  let ordered_ids = fn() -> Array[String] {
-    let out : Array[String] = []
-    for pair in ordered_folders.get() {
-      out.push(pair.0)
-    }
-    out
-  }
-  let depth_of = fn(fid : String) -> Int {
-    for pair in ordered_folders.get() {
-      if pair.0 == fid {
-        return pair.1
-      }
-    }
-    0
-  }
-  sub.show(fn() { folder_ids_by().length() > 0 }, at_once=true, fn(flist_wrap : view::View) -> Unit {
-    let sub_scroll = view::Scroll::new()
-    let list_h = fn() -> Double {
-      ctx_sub_list_h(folder_ids_by().length())
-    }
-    let _ = flist_wrap
-    .height(view::Live::By(fn() { Some(list_h()) }))
-    .clips(view::Live::Is(true))
-    .rigid()
-    let _ = flist_wrap.box(fn(vp : view::View) -> Unit {
-      let _ = vp
-      .scrolls_reused(
-        sub_scroll,
-        ordered_ids,
-        fn(row_host : view::View, fid_by : () -> String) -> Unit {
-          let _ = row_host.padding(view::Live::By(fn() {
-            let fid = fid_by()
-            let d = if fid == "" { 0 } else { depth_of(fid) }
-            let clamped = if d > 4 { 4 } else { d }
-            (clamped.to_double() * 12.0, 0.0, 0.0, 0.0)
-          }))
-          sidebar_ctx_row(
-            row_host,
-            fn() {
-              let fid = fid_by()
-              if fid == "" { "" } else { store.folder_signal(fid).get().name }
-            },
-            fn() { shell_ui::ICON_FOLDER },
-            fn() {
-              let fid = signals::untracked(fid_by)
-              if fid != "" { pick(fid) }
-            },
-            trailing_by=Some(fn() {
-              let fid = fid_by()
-              if fid != "" && checked(fid) { "✓" } else { "" }
-            }),
-            a11y_by=Some(fn() {
-              let fid = fid_by()
-              if fid == "" { "Move to Folder" } else { "Move to Folder " + store.folder_signal(fid).get().name }
-            }),
-          )
-        },
-        est=CTX_ROW_H,
-        gap=CTX_ROW_GAP,
-        slop=ui::touch_slop(),
-      )
-      .fill()
-    })
-  })
 }
 
 /// An Essential's menu (`favorite`) and a folder's saved link's (`fitem`), in the sidebar's own surface and in the

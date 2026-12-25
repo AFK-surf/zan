@@ -1,0 +1,217 @@
+// Move to Folder and Move to Space beside a tab's menu and a selection's (move_menu.pion).
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn mvm_open(n : Int, calls : Array[String]) -> (SidebarStore, ui::Tester) {
+  let store = SidebarStore::new(5810, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  // (going round from the last of 60 folders to the first puts another in each of the 29 rows in sight, in one frame)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=640.0, h=700.0, theme=lg::ui_theme, fanout_limit=if n > 20 { 128 } else { 64 })
+  store.apply_snapshot(fm_snapshot(folders=n))
+  t.draw()
+  let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
+  t.right_click(x + 30.0, y + h / 2.0)
+  t.run_for(250.0)
+  (store, t)
+}
+
+test "move menu: resting on Move to Folder opens its card beside the menu, no row of which moves; another row closes it" {
+  with_zan_test_globals(fn() {
+    let (store, t) = mvm_open(3, [])
+    let menu = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+    let last = t.get(view::Role::Button, label="Reopen Closed Tab").rect
+    let row = t.get(view::Role::Button, label="Move to Folder").rect
+    t.move_to(row.0 + 40.0, row.1 + row.3 / 2.0)
+    t.run_for(400.0)
+    let card = t.get(view::Role::Region, label="Move to Folder Menu").rect
+    debug_assert(t.get(view::Role::Region, label="Sidebar Context Menu").rect == menu && t.get(view::Role::Button, label="Reopen Closed Tab").rect == last, "the menu as it was")
+    debug_assert((card.0 - (menu.0 + menu.2 - PAGE_MENU_SUB_OVERLAP)).abs() < 1.0, "beside it: \{card.0}")
+    debug_assert((t.get(view::Role::Button, label="Move to Folder F0").rect.1 - row.1).abs() < 1.0, "level with its row")
+    debug_assert(t.contrast_faults().length() == 0, t.contrast_faults().join("; "))
+    let other = t.get(view::Role::Button, label="New Tab", within=t.get(view::Role::Region, label="Sidebar Context Menu")).rect
+    t.move_to(other.0 + 20.0, other.1 + other.3 / 2.0)
+    t.run_for(500.0)
+    debug_assert(t.query(view::Role::Region, label="Move to Folder Menu") is None && store.context_menu_kind.get() == "tab", "the card gone, the menu there")
+    t.dispose()
+  })
+}
+
+test "move menu: → goes into a card longer than the window, ↓ along every folder in turn, each in sight; Return files the tab there" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (_, t) = mvm_open(60, calls)
+    let on = fn() -> String { match t.focused() { Some(n) => n.label, None => "" } }
+    t.act(view::Role::Button, view::Action::Focus, label="Move to Folder")
+    t.key(ui::key_code_right)
+    t.run_for(150.0)
+    let card = t.get(view::Role::Region, label="Move to Folder Menu").rect
+    debug_assert(card.1 >= 8.0 && card.1 + card.3 <= 692.0, "in the window: \{card.1} \{card.3}")
+    for i in 0..<60 {
+      debug_assert(on() == "Move to Folder F\{i}", "\{i}: " + on())
+      let r = t.get(view::Role::Button, label="Move to Folder F\{i}").rect
+      debug_assert(r.1 >= card.1 - 0.5 && r.1 + r.3 <= card.1 + card.3 + 0.5, "\{i} in sight: \{r.1}")
+      if i < 59 {
+        t.key(ui::key_code_down)
+        t.run_for(200.0)
+      }
+    }
+    t.key(ui::key_code_down)
+    t.run_for(200.0)
+    debug_assert(on() == "Move to Folder F0", "round to the first: " + on())
+    t.key(ui::key_code_up)
+    t.run_for(200.0)
+    calls.clear()
+    t.key(ui::key_enter)
+    t.run_for(150.0)
+    debug_assert(calls.length() == 1 && calls[0].starts_with("moveTabToFolder:") && calls[0].contains("\"f59\""), calls.join(","))
+    t.dispose()
+  })
+}
+
+/// Folders D0 > D1 > ... > D`n`-1, each with a second one Z in it beside the next, as JSON to go before others.
+fn mvm_deep(n : Int) -> String {
+  let out : Array[String] = []
+  for i in 0..<n {
+    let up = if i == 0 { "" } else { ",\"parentId\":\"d\{i - 1}\"" }
+    out.push("{\"id\":\"d\{i}\",\"name\":\"D\{i}\",\"spaceId\":\"s0\"\{up},\"items\":[]}")
+    if i > 0 { out.push("{\"id\":\"z\{i}\",\"name\":\"Z\{i}\",\"spaceId\":\"s0\"\{up},\"items\":[]}") }
+  }
+  out.join(",") + ","
+}
+
+test "move menu: a folder's own folders are in a card beside its row, not under it; each such card beside the one before, with its own material, none moving; a press on a folder that has some files the tab in it" {
+  with_zan_test_globals(fn() {
+    let main_asks : Array[(Double, Double, Double, Double, Double)] = []
+    let side_asks : Map[Int, (Double, Double, Double, Double, Double)] = Map::new()
+    ma_host(signals::ref_new(true), main_asks)
+    zan_side_backdrop.v = Some(fn(n, x, y, w, h, r) {
+      side_asks[n] = (x, y, w, h, r)
+      true
+    })
+    let p = spc_popup(60, false, kind="tab", of="1", folders=mvm_deep(4))
+    guard p.card(SPC_MENU) is Some(menu) else { panic("the menu") }
+    p.over("Move to Folder")
+    (p.settle)(400.0)
+    guard p.card("Move to Folder Menu") is Some(first) else { panic("the first card") }
+    debug_assert(p.t.query(view::Role::Button, label="Move to Folder D1") is None && p.t.query(view::Role::Button, label="Move to Folder Reading") is Some(_), "the outermost folders alone")
+    debug_assert((first.3 - menu_rows_h(2)).abs() < 1.0, "as tall as they are: \{first.3}")
+    let cards = [menu, first]
+    for i in 0..<2 {
+      p.over("Move to Folder D\{i}")
+      (p.settle)(400.0)
+      guard p.card("Move to Folder D\{i} Menu") is Some(c) else { panic("the card of D\{i}") }
+      let on = cards[cards.length() - 1]
+      debug_assert((c.0 - (on.0 + on.2 - PAGE_MENU_SUB_OVERLAP)).abs() < 1.0, "\{i}: beside the one before: \{c.0}")
+      let (row, own) = (p.t.get(view::Role::Button, label="Move to Folder D\{i}").rect, p.t.get(view::Role::Button, label="Move to Folder D\{i + 1}").rect)
+      debug_assert((row.1 - own.1).abs() < 1.0, "\{i}: level with its row: \{row.1} \{own.1}")
+      cards.push(c)
+      let b = p.bounds.v
+      debug_assert(c.0 + c.2 <= (b.x + b.w).to_double() && c.1 + c.3 <= (b.y + b.h).to_double(), "\{i}: the window holds it")
+      debug_assert(p.card(SPC_MENU) == Some(menu) && p.card("Move to Folder Menu") == Some(first), "\{i}: those before where they were")
+      let (x, y, w, h) = p.t.get(view::Role::Region, label="Move to Folder D\{i} Menu").rect
+      debug_assert(side_asks.get(i + 2) == Some((x, y, w, h, CTX_CARD_R)), "\{i}: material under it alone")
+    }
+    debug_assert(p.t.contrast_faults().length() == 0, p.t.contrast_faults().join("; "))
+    p.t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="move cascade")
+    // Another row of a card between closes those past it, and no others.
+    p.over("Move to Folder Z1", across=0.3)
+    (p.settle)(600.0)
+    debug_assert(p.card("Move to Folder D1 Menu") is None && p.card("Move to Folder D0 Menu") == Some(cards[2]), "back to the card pointed at")
+    debug_assert(side_asks.get(3) == Some((0.0, 0.0, 0.0, 0.0, 0.0)), "its material gone")
+    p.calls.clear()
+    p.t.click(view::Role::Button, label="Move to Folder D1")
+    p.t.run_for(150.0)
+    let mut filed = false
+    for c in p.calls { if c.0 == "moveTabToFolder" && c.1.contains("\"d1\"") { filed = true } }
+    debug_assert(filed, "filed in a folder that has folders")
+    p.t.dispose()
+    zan_side_backdrop.v = None
+  })
+}
+
+test "move menu: → goes in card by card, ← and Escape come back one card at a time, the keys on the row that opened it" {
+  with_zan_test_globals(fn() {
+    let p = spc_popup(60, false, kind="tab", of="1", folders=mvm_deep(3))
+    let on = fn() -> String { match p.t.focused() { Some(n) => n.label, None => "" } }
+    for back in [ui::key_code_left, ui::key_escape] {
+      p.t.act(view::Role::Button, view::Action::Focus, label="Move to Folder")
+      for i in 0..<3 {
+        p.t.key(ui::key_code_right)
+        (p.settle)(150.0)
+        debug_assert(on() == "Move to Folder D\{i}", "in: " + on())
+      }
+      p.t.key(ui::key_code_right)
+      p.t.run_for(100.0)
+      debug_assert(on() == "Move to Folder D2", "none in it: " + on())
+      for at in ["Move to Folder D1", "Move to Folder D0", "Move to Folder"] {
+        p.t.key(back)
+        (p.settle)(100.0)
+        debug_assert(on() == at, "out: " + on() + " for " + at)
+      }
+      debug_assert(p.card("Move to Folder Menu") is None && p.card(SPC_MENU) is Some(_), "the menu alone")
+    }
+    for c in p.calls { debug_assert(c.0 != "popupClose", "open all along") }
+    p.t.dispose()
+  })
+}
+
+test "move menu: cards with no room left on the right go on to the left, whole in the work area; one over another is solid" {
+  with_zan_test_globals(fn() {
+    let asked : Array[Int] = []
+    ma_host(signals::ref_new(true), [])
+    zan_side_backdrop.v = Some(fn(n, _, _, w, _, _) {
+      if w > 0.0 && !asked.contains(n) { asked.push(n) }
+      true
+    })
+    for at in [60, 660] {
+      asked.clear()
+      let p = spc_popup(at, false, kind="tab", of="1", folders=mvm_deep(7))
+      p.t.act(view::Role::Button, view::Action::Focus, label="Move to Folder")
+      for i in 0..<7 {
+        p.t.key(ui::key_code_right)
+        (p.settle)(150.0)
+        let label = if i == 0 { "Move to Folder Menu" } else { "Move to Folder D\{i - 1} Menu" }
+        guard p.card(label) is Some(c) else { panic(label) }
+        debug_assert(c.0 >= 0.0 && c.1 >= 0.0 && c.0 + c.2 <= 920.0 && c.1 + c.3 <= 720.0, "\{at} \{i}: in the work area: \{c.0}")
+      }
+      debug_assert(asked.contains(1) && asked.contains(2) && !asked.contains(6), "\{at}: material but where it would lie over a card: " + "\{asked.length()}")
+      debug_assert(p.t.contrast_faults().length() == 0, p.t.contrast_faults().join("; "))
+      p.t.dispose()
+    }
+    zan_side_backdrop.v = None
+  })
+}
+
+test "move menu: the corner of the host's window stays where it is as cards open and close, a card of many folders and one to the left among them; such a card is as tall as there is room and scrolls" {
+  with_zan_test_globals(fn() {
+    let many : Array[String] = []
+    for i in 0..<40 { many.push("{\"id\":\"m\{i}\",\"name\":\"M\{i}\",\"spaceId\":\"s0\",\"parentId\":\"d0\",\"items\":[]}") }
+    for at in [60, 700] {
+      let p = spc_popup(at, false, kind="tab", of="1", folders=mvm_deep(1) + many.join(",") + ",")
+      (p.settle)(200.0)
+      let (x, y) = (p.bounds.v.x, p.bounds.v.y)
+      p.over("Move to Folder")
+      (p.settle)(400.0)
+      p.over("Move to Folder D0")
+      (p.settle)(400.0)
+      guard p.card("Move to Folder D0 Menu") is Some(c) && p.card(SPC_MENU) is Some(menu) else { panic("the card of D0") }
+      debug_assert(p.bounds.v.x == x && p.bounds.v.y == y, "\{at}: the corner as before: \{p.bounds.v.x} \{x} \{p.bounds.v.y} \{y}")
+      debug_assert(c.1 >= menu.1 - 1.0 && c.1 + c.3 <= 720.0 && c.3 < menu_rows_h(40), "\{at}: from the menu's top down: \{c.1} \{c.3}")
+      p.over("New Tab")
+      (p.settle)(800.0)
+      debug_assert(p.card("Move to Folder Menu") is None && p.bounds.v.x == x && p.bounds.v.y == y, "\{at}: and after")
+      p.t.dispose()
+    }
+  })
+  // The window such a menu opens in: its own, and what a card needs above it and to its left.
+  let area = PopupRect::{ x: 0, y: 0, w: 1000, h: 800 }
+  let high = PopupRect::{ x: 100, y: 60, w: 300, h: 300 }
+  debug_assert(menu_cards_window(area, high, 196, 52, false) == high, "room below and to the right")
+  let low = menu_cards_window(area, PopupRect::{ x: 100, y: 600, w: 300, h: 200 }, 196, 52, false)
+  debug_assert(low == PopupRect::{ x: 100, y: 800 - 2 * 52 - MENU_CARDS_TALL, w: 300, h: 2 * 52 + MENU_CARDS_TALL }, "low: \{low.y} \{low.h}")
+  let right = menu_cards_window(area, PopupRect::{ x: 700, y: 60, w: 300, h: 300 }, 196, 52, false)
+  debug_assert(right.x == 700 - 196 + PAGE_MENU_SUB_OVERLAP.to_int() && right.x + right.w == 1000 && right.y == 60, "right: \{right.x}")
+  debug_assert(menu_cards_window(area, PopupRect::{ x: 700, y: 60, w: 300, h: 300 }, 196, 52, true).x == 0, "right, any depth")
+}

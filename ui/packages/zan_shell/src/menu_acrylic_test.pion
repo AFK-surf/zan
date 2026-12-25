@@ -215,11 +215,11 @@ test "Windows host popup: the sidebar's row menu is acrylic in its own window an
       debug_assert(ma_card_ground(t) == zan_menu_acrylic_tint(dark) && !ma_has_veil(t, dark), "dark=\{dark}: acrylic tint, no glass veil")
       debug_assert(t.contrast_faults().length() == 0, "dark=\{dark}: contrast \{t.contrast_faults().join("; ")}")
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="windows popup acrylic")
-      // Move to Folder opens its list in the card: the rect follows the taller card.
+      // Move to Folder opens a card of its own beside it: the menu's rect stays the menu's.
       t.click(view::Role::Button, label="Move to Folder")
       t.run_for(200.0)
       let (fx, fy, fw, fh) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
-      debug_assert(fh > h && ma_close(ma_last(asked), (fx, fy, fw, fh, CTX_CARD_R)), "dark=\{dark}: follows the nested list \{ma_s(ma_last(asked))}")
+      debug_assert(fh == h && ma_close(ma_last(asked), (fx, fy, fw, fh, CTX_CARD_R)), "dark=\{dark}: the menu's own still \{ma_s(ma_last(asked))}")
       // The host closes it: cleared on the first frame of its way out (the tint fades over the page alone).
       store.apply_snapshot(parse_snapshot_json(popup_fixture("A", dark, ",\"overlay\":{\"open\":false,\"seq\":9}")))
       t.frame(ms=1000.0 / 60.0)

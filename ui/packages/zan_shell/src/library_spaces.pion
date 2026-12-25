@@ -476,7 +476,6 @@ fn zan_lib_open_ctx(
   space_menu.close()
   zan_close_inline_creators(store)
   store.extensions_menu_open.set(false)
-  store.context_menu_folders_open.set(false)
   store.context_menu_anchor_x.set(wx)
   store.context_menu_anchor_y.set(wy)
   store.select_context_menu(kind, target)

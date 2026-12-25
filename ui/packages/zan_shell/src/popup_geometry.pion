@@ -59,6 +59,61 @@ pub struct MenuCascadeLayout {
   flipped_left : Bool
 }
 
+/// Where the card of `w` x `h` that a row of another (`main_w` wide at `main_x`, `main_y`, the row `row_y` down it) opens
+/// stands in `area`: to that one's right, or to its left where there is no room (`left`: the left first, the way the
+/// cards before it went); level with the row, moved up as far as it must be to stand whole. And whether to the left.
+fn menu_card_beside(area : PopupRect, main_x : Int, main_y : Int, main_w : Int, w : Int, h : Int, row_y : Int, shadow : Int, left : Bool) -> (Int, Int, Bool) {
+  let over = PAGE_MENU_SUB_OVERLAP.to_int()
+  let min_x = area.x + shadow
+  let max_x = (area.x + area.w - shadow - w).max(min_x)
+  let (right_x, left_x) = (main_x + main_w - over, main_x - w + over)
+  let (fits_right, fits_left) = (right_x <= area.x + area.w - shadow - w, left_x >= min_x)
+  let (x, flipped) = if fits_right && !(left && fits_left) {
+    (right_x, false)
+  } else if fits_left {
+    (left_x.min(max_x), true)
+  } else {
+    let (r, l) = (right_x.min(max_x).max(min_x), left_x.min(max_x).max(min_x))
+    let hides = fn(at : Int) -> Int { ((main_x + main_w).min(at + w) - main_x.max(at)).max(0) }
+    if hides(l) < hides(r) { (l, true) } else { (r, false) }
+  }
+  (x, (main_y + row_y - CTX_CARD_PAD.to_int()).min(area.y + area.h - shadow - h).max(area.y + shadow), flipped)
+}
+
+/// How tall the cards beside a menu may always stand, however low the menu is (fifteen rows).
+let MENU_CARDS_TALL : Int = 366
+
+/// The highest a card beside the menu's (its top at `main_y`) may reach: the menu's own top, or as much above it as
+/// gives such a card `MENU_CARDS_TALL`.
+fn menu_cards_top(area : PopupRect, main_y : Int, shadow : Int) -> Int {
+  main_y.min(area.y + area.h - shadow - MENU_CARDS_TALL).max(area.y + shadow)
+}
+
+/// The window of a menu whose rows open cards `sub_w` wide, from the first: where the menu's own is `base`, with the
+/// room above and to the left that a card beside it can take. What is drawn in a window follows its move by a frame, so
+/// the menu would jump for one if its corner moved once it is seen: it only grows to the right and down then. `deep`: its
+/// cards open more, each further to the left where the first goes there.
+fn menu_cards_window(area : PopupRect, base : PopupRect, sub_w : Int, shadow : Int, deep : Bool) -> PopupRect {
+  let (x, y) = (base.x + shadow, base.y + shadow)
+  let (at, _, left) = menu_card_beside(area, x, y, base.w - 2 * shadow, sub_w.min((area.w - 2 * shadow).max(1)), 1, 0, shadow, false)
+  popup_both(base, Some(PopupRect::{
+    x: if !left { base.x } else if deep { area.x } else { (at - shadow).max(area.x) }, y: (menu_cards_top(area, y, shadow) - shadow).max(area.y), w: 1, h: 1,
+  }))
+}
+
+/// `a` with `by` more on every side, as far as `area` goes.
+fn popup_grown(a : PopupRect, by : Int, area : PopupRect) -> PopupRect {
+  let (x, y) = ((a.x - by).max(area.x), (a.y - by).max(area.y))
+  PopupRect::{ x, y, w: ((a.x + a.w + by).min(area.x + area.w) - x).max(1), h: ((a.y + a.h + by).min(area.y + area.h) - y).max(1) }
+}
+
+/// The least rect that holds both.
+fn popup_both(a : PopupRect, b : Option[PopupRect]) -> PopupRect {
+  guard b is Some(b) else { return a }
+  let (x, y) = (a.x.min(b.x), a.y.min(b.y))
+  PopupRect::{ x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+}
+
 /// The union popup window bounds and both cards' absolute (sidebar-local DIP) coordinates for a menu `card_w` wide and
 /// the card of `sub_w` a row of it opens (menu_cascade.pion). Opening or closing the second never moves `main_card_x` /
 /// `main_card_y` (0px drift): when the right side fits inside `area`, `bounds` widens to the right; near the right edge,
@@ -90,29 +145,9 @@ fn menu_cascade_layout(
       flipped_left: false,
     })
   }
-  let max_card_w = (area.w - 2 * shadow).max(1)
-  let max_card_h = (area.h - 2 * shadow).max(1)
-  let sub_w = sub_card_w.min(max_card_w)
-  let eff_sub_h = sub_h.min(max_card_h)
-  let min_x = area.x + shadow
-  let max_x = (area.x + area.w - shadow - sub_w).max(min_x)
-  let right_x = main_card_x + main_w - PAGE_MENU_SUB_OVERLAP.to_int()
-  let left_x = main_card_x - sub_w + PAGE_MENU_SUB_OVERLAP.to_int()
-  let fits_right = right_x + sub_w + shadow <= area.x + area.w
-  let fits_left = left_x >= min_x
-  let (flipped_left, sub_card_x) = if fits_right {
-    (false, right_x)
-  } else if fits_left {
-    (true, left_x.min(max_x))
-  } else {
-    let clamped_r = right_x.min(max_x).max(min_x)
-    let clamped_l = left_x.min(max_x).max(min_x)
-    let overlap_r = ((main_card_x + main_w).min(clamped_r + sub_w) - main_card_x.max(clamped_r)).max(0)
-    let overlap_l = ((main_card_x + main_w).min(clamped_l + sub_w) - main_card_x.max(clamped_l)).max(0)
-    if overlap_l < overlap_r { (true, clamped_l) } else { (false, clamped_r) }
-  }
-  let raw_sub_y = main_card_y + sub_row_y - CTX_CARD_PAD.to_int()
-  let sub_card_y = raw_sub_y.min(area.y + area.h - shadow - eff_sub_h).max(area.y + shadow)
+  let sub_w = sub_card_w.min((area.w - 2 * shadow).max(1))
+  let eff_sub_h = sub_h.min((area.h - 2 * shadow).max(1))
+  let (sub_card_x, sub_card_y, flipped_left) = menu_card_beside(area, main_card_x, main_card_y, main_w, sub_w, eff_sub_h, sub_row_y, shadow, false)
   let win_l = (main_card_x.min(sub_card_x) - shadow).max(area.x)
   let win_t = (main_card_y.min(sub_card_y) - shadow).max(area.y)
   let win_r = ((main_card_x + main_w).max(sub_card_x + sub_w) + shadow).min(area.x + area.w)

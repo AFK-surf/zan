@@ -38,8 +38,8 @@ fn install_shell_host() -> Unit {
   h.set_window_backdrop_rect = Some(fn(x, y, w, hh, radius) {
     set_backdrop_rect(backdrop_surface_id(), 0, x, y, w, hh, radius) != 0
   })
-  zan_side_backdrop.v = Some(fn(x, y, w, hh, radius) {
-    set_backdrop_rect(backdrop_surface_id(), 1, x, y, w, hh, radius) != 0
+  zan_side_backdrop.v = Some(fn(side, x, y, w, hh, radius) {
+    set_backdrop_rect(backdrop_surface_id(), side, x, y, w, hh, radius) != 0
   })
   h.set_window_backdrop_appearance = Some(fn(mode) {
     set_backdrop_appearance(backdrop_surface_id(), mode) != 0

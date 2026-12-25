@@ -173,7 +173,7 @@ fn build_app_menu_cards(
                 let more_row = sidebar_menu_item(menu, panel, fn() { "More Tools" }, fn() { shell_ui::ICON_MORE }, fn() {
                   (cas.show)(APP_MENU_MORE, panel.tree.press_by_now() == Some(view::MenuBy::Keys))
                 }, opens=true, active_by=fn() { cas.open.get() == APP_MENU_MORE })
-                cas.opens_by(more_row, APP_MENU_MORE)
+                cas.opens_by(more_row, fn() { APP_MENU_MORE })
 
                 watch_other(sidebar_menu_item(menu, panel, fn() { "Settings" }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"), keys_by=main_keys(proto::shortcut_mod_label(mac, ",")))) |> ignore
                 panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(x : view::View) -> Unit {

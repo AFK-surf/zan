@@ -14,14 +14,15 @@ struct SpcPopup {
   settle : (Double) -> Unit
 }
 
-fn spc_popup(at_x : Int, dark : Bool, extra~ : String = "") -> SpcPopup {
+fn spc_popup(at_x : Int, dark : Bool, extra~ : String = "", kind~ : String = "space", of~ : String = "s0", folders~ : String = "") -> SpcPopup {
   let calls : Array[(String, String)] = []
   let store = SidebarStore::new(5790, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
   let bounds = signals::ref_new(PopupRect::{ x: (at_x - 52).min(920 - 300), y: 8, w: 300, h: 420 })
   let snap = fn() -> SidebarSnapshot {
-    let raw = popup_open_json("sp-1", "sp-1", "space", "s0", false, PopupRect::{ x: at_x, y: 60, w: 0, h: 0 }, bounds.v)
+    let raw = popup_open_json("sp-1", "sp-1", kind, of, false, PopupRect::{ x: at_x, y: 60, w: 0, h: 0 }, bounds.v)
     let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w-sim\",\"generation\":9,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
-    parse_snapshot_json(sim_json(popup=true, extra=extra + ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":9,\"popup\":" + packet + "}").replace("\"darkMode\":false", "\"darkMode\":\{dark}"))
+    parse_snapshot_json(sim_json(popup=true, extra=extra + ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":9,\"popup\":" + packet + "}").replace("\"darkMode\":false", "\"darkMode\":\{dark}")
+      .replace("\"folders\":[{\"id\":\"f\"", "\"folders\":[" + folders + "{\"id\":\"f\""))
   }
   store.apply_snapshot(snap())
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=300.0, h=420.0, theme=lg::ui_theme)
@@ -159,7 +160,7 @@ test "space menu cascade: the card has the system's material under it as the men
       let main_asks : Array[(Double, Double, Double, Double, Double)] = []
       let side_asks : Array[(Double, Double, Double, Double, Double)] = []
       ma_host(signals::ref_new(true), main_asks)
-      zan_side_backdrop.v = Some(fn(x, y, w, h, r) {
+      zan_side_backdrop.v = Some(fn(_, x, y, w, h, r) {
         side_asks.push((x, y, w, h, r))
         lays || w == 0.0
       })

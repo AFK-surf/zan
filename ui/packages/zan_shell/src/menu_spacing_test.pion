@@ -117,7 +117,6 @@ test "menu spacing: the page's menu keeps the sidebar's menus' rhythm, on the 2 
   debug_assert(CTX_DIVIDER_SPACE + CTX_ROW_GAP == CTX_CARD_PAD, "a row keeps from a divider what it keeps from the card's edge")
   debug_assert(CTX_ROW_R == CTX_CARD_R - CTX_CARD_PAD, "row corners concentric with the card")
   debug_assert(ZAN_ZOOM_WELL_R == CTX_ROW_R - (CTX_ROW_H - ZAN_ZOOM_WELL_H) / 2.0, "the Zoom row's wells concentric with a row")
-  debug_assert(ctx_sub_list_h(1) == CTX_ROW_H && ctx_sub_list_h(7) == 5.0 * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP, "a short list shows one to five rows")
 }
 
 test "menu spacing: the Zoom row's glyph, name and controls stand in the columns of the rows round it" {
