@@ -732,6 +732,7 @@ printf '%s\\n' "$*" >> "$CXX_CALLS"
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_retired_name.py"), path.join(tmpRepo, "ui/scripts/check_retired_name.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_contrast_workarounds.py"), path.join(tmpRepo, "ui/scripts/check_contrast_workarounds.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_macos_platform.py"), path.join(tmpRepo, "ui/scripts/check_macos_platform.py"));
+    fs.copyFileSync(path.join(rootDir, "ui/scripts/check_zan_build_gn.py"), path.join(tmpRepo, "ui/scripts/check_zan_build_gn.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/fetch-deps.sh"), path.join(tmpRepo, "ui/scripts/fetch-deps.sh"));
     // fetch-deps.sh ends with deps-icons.sh: the offline empty pack here (ZAN_ICONS=invar), Central needs npm.
     for (const rel of ["ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt", "ui/scripts/icon_pack_empty", "ui/scripts/icon_pack_invar_icons"]) {
@@ -768,10 +769,19 @@ printf '%s\\n' "$*" >> "$CXX_CALLS"
       return result;
     };
 
-    // A newly added policy header is compiled without editing check-pr-budget.sh.
+    // A newly added policy header is compiled without editing check-pr-budget.sh (and must be declared in BUILD.gn).
     const fakePolicy = path.join(tmpRepo, "engine/overlay/chrome/browser/ui/zan/zan_fake_policy.h");
+    const tmpBuildGn = path.join(tmpRepo, "engine/overlay/chrome/browser/ui/zan/BUILD.gn");
+    const origBuildGn = fs.readFileSync(tmpBuildGn, "utf8");
     fs.writeFileSync(fakePolicy, "#pragma once\n");
+    const undeclaredRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
+      encoding: "utf8", env: { ...process.env, CXX: cxx, CXX_CALLS: calls },
+    });
+    assert.notEqual(undeclaredRes.status, 0);
+    assert.match(`${undeclaredRes.stdout}\n${undeclaredRes.stderr}`, /zan_fake_policy\.h.*not declared/);
+    fs.writeFileSync(tmpBuildGn, origBuildGn.replace('"zan_switches.h",', '"zan_switches.h",\n    "zan_fake_policy.h",'));
     checkSyntheticBudget();
+    fs.writeFileSync(tmpBuildGn, origBuildGn);
     fs.rmSync(fakePolicy);
 
     // (1) Add 3 lines to probe-sample.mjs -> non_test_added=0, verifier_added=3
@@ -1971,6 +1981,7 @@ test("pr-redlines.yml wires ZAN_ENGINE_FREEZE and check-pr-budget.sh enforces EN
       "ui/scripts/check_retired_name.py",
       "ui/scripts/check_contrast_workarounds.py",
       "ui/scripts/check_macos_platform.py",
+      "ui/scripts/check_zan_build_gn.py",
       "engine/scripts/patch-manifest.mjs",
       "engine/scripts/patch-manifest.test.mjs",
       "engine/scripts/verify-child-probe-binding.mjs",

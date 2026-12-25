@@ -512,6 +512,7 @@ def test_widevine_rule_4a() -> None:
             "ui/scripts/check_retired_name.py",
             "ui/scripts/check_contrast_workarounds.py",
             "ui/scripts/check_macos_platform.py",
+            "ui/scripts/check_zan_build_gn.py",
             "engine/scripts/patch-manifest.mjs",
             "engine/scripts/patch-manifest.test.mjs",
             "engine/scripts/verify-child-probe-binding.mjs",
