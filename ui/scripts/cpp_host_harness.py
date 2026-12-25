@@ -1174,6 +1174,19 @@ def _run_built_exe(exe_path: Path, args: Sequence[str], *, capture: bool) -> str
     raise AssertionError("unreachable")
 
 
+def _has_define(defines: Sequence[str], extra_flags: Sequence[str], macro: str) -> bool:
+    if any(d == macro or d.startswith(f"{macro}=") for d in defines):
+        return True
+    for i, flag in enumerate(extra_flags):
+        if flag == f"-D{macro}" or flag.startswith(f"-D{macro}="):
+            return True
+        if flag == "-D" and i + 1 < len(extra_flags):
+            nxt = extra_flags[i + 1]
+            if nxt == macro or nxt.startswith(f"{macro}="):
+                return True
+    return False
+
+
 def compile_and_run(
     code: str,
     name: str,
@@ -1186,6 +1199,7 @@ def compile_and_run(
     extra_sources: Sequence[Path | str] = (),
     extra_flags: Sequence[str] = (),
     defines: Sequence[str] = (),
+    nominmax: bool = True,
     args: Sequence[str] = (),
     sanitize: bool = True,
     unsafe_buffer_usage: bool = False,
@@ -1200,6 +1214,8 @@ def compile_and_run(
         if unsafe_buffer_usage and is_clang(compiler):
             cmd.append("-Wunsafe-buffer-usage")
         cmd.extend(extra_flags)
+        if sys.platform == "win32" and nominmax and not _has_define(defines, extra_flags, "NOMINMAX"):
+            cmd.append("-DNOMINMAX")
         cmd.extend(f"-D{d}" for d in defines)
         if sanitize:
             cmd.extend(sanitizer_flags())
