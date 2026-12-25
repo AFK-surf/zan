@@ -295,6 +295,8 @@ struct DeleteRestoreSidebar {
   string last_closed_owner_pid_;
   void PushSnapshot() {}
   void OnSpaceLeftProfile(const D&, bool) {}
+  void OnSpaceIntoFolder(const D&) {}
+  void OnSpaceOutOfFolder(const D&, bool) {}
   string GetActiveProfileId() { return "Default"; }
   void CloseTabsForDeletedSpace(const string& deleted_space_id,
                                 const string& fallback_space_id,

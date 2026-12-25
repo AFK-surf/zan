@@ -110,6 +110,8 @@ struct Value {
   const string* GetIfString() const {
     return kind == Kind::kString ? &str_val : nullptr;
   }
+  DictValue& GetDict() { return *GetIfDict(); }
+  const DictValue& GetDict() const { return *GetIfDict(); }
   DictValue* GetIfDict() {
     return kind == Kind::kDict ? dict_val.get() : nullptr;
   }
@@ -808,6 +810,7 @@ struct ZanSharedStore {
   IoWriteResult DeleteSpaceOnIo(base::FilePath root, string space_id);
   IoWriteResult RestoreSpaceOnIo(base::FilePath root, base::DictValue snapshot);
   IoWriteResult SetSpaceProfileOnIo(base::FilePath root, string space_id, string profile_id);
+  IoWriteResult MoveSpaceIntoFolderOnIo(base::FilePath root, string space_id, string to_space_id, string folder_id);
   IoWriteResult DeleteFolderOnIo(base::FilePath root,
                                  string profile_id,
                                  string folder_id,
@@ -923,6 +926,8 @@ static MigrationGateStub& GlobalProfileMigrationGate() {
 struct DualHostStandIn {
   struct Placement { std::string space_id; };
   void OnSpaceLeftProfile(const base::DictValue&, bool) {}
+  void OnSpaceIntoFolder(const base::DictValue&) {}
+  void OnSpaceOutOfFolder(const base::DictValue&, bool) {}
   struct ShellView { void DismissActionToast() {} };
   ShellView* shell_view_ = nullptr;
   int events = 0;
@@ -1340,6 +1345,103 @@ int main() {
     Expect(store.SetSpaceProfileOnIo(root, "sp-lab", "Profile 2").ok && has(text("Profile 2.json"), "pin-lab") &&
                !has(text("Default.json"), "pin-lab"),
            "a Profile with no file yet takes the Space");
+  }
+
+  // MoveSpaceIntoFolderOnIo turns a Space into a folder of another; RestoreSpaceOnIo puts all of it back as it was, and
+  // leaves what was put in the folder since in the Space that held it.
+  {
+    auto dir = base_tmp / "space_into_folder";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    auto put = [&](const std::filesystem::path& p, const D& d) {
+      base::ImportantFileWriter::WriteFileAtomically(base::FilePath(p), *base::WriteJson(d));
+    };
+    put(dir / "global.json",
+        D{{"spaces", L{D{{"id", "sp-lab"}, {"name", "Lab"}, {"icon", "star"}}, D{{"id", "sp-home"}, {"name", "Home"}},
+                       D{{"id", "sp-work"}, {"profileId", "Profile 1"}}}},
+          {"atcRules", L{D{{"id", "r-lab"}, {"targetSpaceId", "sp-lab"}}, D{{"id", "r-home"}, {"targetSpaceId", "sp-home"}}}}});
+    put(dir / "profiles" / "Default.json",
+        D{{"favorites", L{D{{"id", "fav"}}}},
+          {"folders", L{D{{"id", "f-lab"}, {"spaceId", "sp-lab"}, {"parentId", "f-gone"}}, D{{"id", "f-home"}, {"spaceId", "sp-home"}},
+                        D{{"id", "f-sub"}, {"spaceId", "sp-lab"}, {"parentId", "f-lab"}}}},
+          {"tabMetaByUrl", D{{"https://loose.test/", D{{"spaceId", "sp-lab"}}},
+                             {"https://sub.test/", D{{"spaceId", "sp-lab"}, {"folderId", "f-sub"}}}}},
+          {"archivedTabs", L{D{{"id", "arch"}, {"spaceId", "sp-lab"}}}},
+          {"pinnedTabs", L{D{{"id", "pin-top"}, {"spaceId", "sp-lab"}, {"folderId", ""}},
+                           D{{"id", "pin-sub"}, {"spaceId", "sp-lab"}, {"folderId", "f-sub"}},
+                           D{{"id", "pin-home"}, {"spaceId", "sp-home"}}}}});
+    const string first_profile = ReadFileText(dir / "profiles" / "Default.json"), first_global = ReadFileText(dir / "global.json");
+    Store store;
+    Expect(store.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-none", "made").error == "space_not_found" &&
+               store.MoveSpaceIntoFolderOnIo(root, "sp-none", "sp-home", "made").error == "space_not_found" &&
+               store.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-lab", "made").error == "space_not_found" &&
+               store.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-work", "made").error == "space_of_another_profile" &&
+               ReadFileText(dir / "global.json") == first_global,
+           "only a Space of the same Profile, another one, takes it");
+    auto moved = store.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-home", "made");
+    Expect(moved.ok && store.io_global_.FindList("spaces")->size() == 2, "the Space is gone");
+    const D& prof = store.io_profiles_["Default"];
+    auto of = [](const D& in, const char* field, const char* id) {
+      for (const auto& item : *in.FindList(field)) {
+        if (*item.GetIfDict()->FindString("id") == id) return item.GetIfDict()->Clone();
+      }
+      return D{};
+    };
+    auto at = [](const D& d, const char* key) { const string* v = d.FindString(key); return v ? *v : string("-"); };
+    const D made = of(prof, "folders", "made");
+    Expect(at(made, "name") == "Lab" && at(made, "spaceId") == "sp-home" && at(made, "parentId") == "-" &&
+               *(*prof.FindList("folders")).back().GetIfDict()->FindString("id") == "made",
+           "the folder has its name, last in the Space picked");
+    Expect(at(of(prof, "folders", "f-lab"), "parentId") == "made" && at(of(prof, "folders", "f-sub"), "parentId") == "f-lab" &&
+               at(of(prof, "folders", "f-sub"), "spaceId") == "sp-home",
+           "its folders are the folder's, nested as they were");
+    Expect(at(of(prof, "pinnedTabs", "pin-top"), "folderId") == "made" && at(of(prof, "pinnedTabs", "pin-sub"), "folderId") == "f-sub" &&
+               at(of(prof, "pinnedTabs", "pin-sub"), "spaceId") == "sp-home" && at(of(prof, "archivedTabs", "arch"), "spaceId") == "sp-home" &&
+               at(*prof.FindDict("tabMetaByUrl")->FindDict("https://loose.test/"), "folderId") == "made" &&
+               at(*prof.FindDict("tabMetaByUrl")->FindDict("https://sub.test/"), "folderId") == "f-sub",
+           "its pins and tab records are in it, those of a subfolder still there, its archive in the Space");
+    Expect(at(*(*store.io_global_.FindList("atcRules"))[0].GetIfDict(), "targetSpaceId") == "sp-home",
+           "its Air Traffic Control rules lead to the Space that holds it");
+    // (put in it since: a pin, a folder and a link's record)
+    store.WriteProfileOnIo(root, "Default",
+        D{{"__ops", D{{"pinnedTabs", D{{"upsert", L{D{{"id", "pin-new"}, {"spaceId", "sp-home"}, {"folderId", "made"}},
+                                                               D{{"id", "pin-sub-new"}, {"spaceId", "sp-home"}, {"folderId", "f-sub-new"}}}}}},
+                      {"folders", D{{"upsert", L{D{{"id", "f-new"}, {"spaceId", "sp-home"}, {"parentId", "made"}},
+                                                 D{{"id", "f-sub-new"}, {"spaceId", "sp-home"}, {"parentId", "f-sub"}}}}}}}}});
+    auto back = store.RestoreSpaceOnIo(root, moved.deleted_snapshot.Clone());
+    const D& after = store.io_profiles_["Default"];
+    Expect(back.ok && ReadFileText(dir / "global.json") == first_global, "undone, the Spaces and rules are as they were");
+    Expect(at(of(after, "folders", "made"), "id") == "-" && at(of(after, "folders", "f-lab"), "spaceId") == "sp-lab" &&
+               at(of(after, "folders", "f-lab"), "parentId") == "f-gone" && at(of(after, "pinnedTabs", "pin-top"), "spaceId") == "sp-lab" &&
+               at(of(after, "pinnedTabs", "pin-top"), "folderId").empty() && at(of(after, "pinnedTabs", "pin-sub"), "folderId") == "f-sub" &&
+               at(of(after, "archivedTabs", "arch"), "spaceId") == "sp-lab" && after.FindList("pinnedTabs")->size() == 5 &&
+               at(*after.FindDict("tabMetaByUrl")->FindDict("https://loose.test/"), "folderId") == "-",
+           "all that was in the Space is as it was, the folder gone");
+    Expect(at(of(after, "pinnedTabs", "pin-new"), "spaceId") == "sp-home" && at(of(after, "pinnedTabs", "pin-new"), "folderId") == "-" &&
+               at(of(after, "folders", "f-new"), "parentId") == "-" && after.FindList("folders")->size() == 5,
+           "what was put in the folder since stays in the Space that held it");
+    Expect(at(of(after, "pinnedTabs", "pin-sub-new"), "spaceId") == "sp-lab" && at(of(after, "folders", "f-sub-new"), "spaceId") == "sp-lab" &&
+               at(of(after, "folders", "f-sub-new"), "parentId") == "f-sub",
+           "and what was put in a folder of its own goes back with that");
+    Expect(at(back.updated_global_patch, "spaceId") == "sp-lab" && at(back.updated_global_patch, "folderId") == "made" &&
+               at(back.updated_global_patch, "ownerProfileId") == "Default",
+           "every window is told which folder it was");
+    Expect(back.restored_profile_patch.FindList("folders")->size() == 5, "and the reply says all that was written");
+    // (nothing else since: the file is the first one's, item for item)
+    put(dir / "profiles" / "Default.json", *base::JSONReader::ReadDict(first_profile, 0));
+    Store again;
+    auto once = again.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-home", "made");
+    Expect(once.ok && again.RestoreSpaceOnIo(root, once.deleted_snapshot.Clone()).ok &&
+               again.io_profiles_["Default"].FindList("folders")->size() == 3 &&
+               again.io_profiles_["Default"].FindList("pinnedTabs")->size() == 3,
+           "done and undone, nothing is left over");
+    // (a write that fails changes nothing: global.json cannot be replaced)
+    const string whole = ReadFileText(dir / "profiles" / "Default.json");
+    std::filesystem::remove(dir / "global.json");
+    std::filesystem::create_directories(dir / "global.json" / "in-the-way");
+    auto failed = again.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-home", "made");
+    Expect(!failed.ok && ReadFileText(dir / "profiles" / "Default.json") == whole && again.io_global_.FindList("spaces")->size() == 3,
+           "a write that fails is rolled back");
   }
 
   // DeleteFolderOnIo removes a folder with its nested subfolders as they are

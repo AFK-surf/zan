@@ -22,6 +22,8 @@ PINS += extract_slice(CC, "zan::DeleteSpaceUndoRecord ZanInvarSidebar::CollectDe
 PINS += extract_slice(CC, "void ZanInvarSidebar::OnDeletedSpaceRestored(", "void ZanInvarSidebar::OnTabWillBeRemoved(")
 PINS += extract_braced(CC, "void ZanInvarSidebar::OnSpaceLeftProfile(")
 PINS += extract_braced(CC, "void ZanInvarSidebar::OnSpaceProfileSet(")
+PINS += extract_slice(CC, "void ZanInvarSidebar::TakeProfileWrite(", "bool ZanInvarSidebar::UndoSpaceIntoFolder(")
+PINS += extract_braced(CC, "void ZanInvarSidebar::OnSpaceOutOfFolder(")
 # (a folder's deletion recorded, undone and redone)
 PINS += extract_slice(CC, "bool ZanInvarSidebar::FindFolder(", "// Delete Space recorded, undone and redone")
 PINS += extract_braced(CC, "bool ZanInvarSidebar::HandleRedoTabOperationShortcut()")
@@ -213,10 +215,12 @@ class TabStripModel {
     tabs.insert(tabs.begin() + to, std::move(e));
   }
   void SetTabPinned(int i, bool pinned) {
+    const content::WebContents* front = GetActiveWebContents();  // (still the page in front)
     Entry e = std::move(tabs[static_cast<size_t>(i)]);
     tabs.erase(tabs.begin() + i);
     e.pinned = pinned;
     tabs.insert(tabs.begin() + IndexOfFirstNonPinnedTab(), std::move(e));
+    active = GetIndexOfWebContents(front);
   }
   void CloseWebContentsAt(int i, int) {
     Entry gone = std::move(tabs[static_cast<size_t>(i)]);
@@ -450,6 +454,10 @@ struct ZanInvarSidebar {
     spaces_undone.push_back(record.space_id);
     return true;
   }
+  bool UndoSpaceIntoFolder(const std::string&, SpaceIntoFolderUndoRecord record) {
+    spaces_undone.push_back(record.space_id);
+    return true;
+  }
   void UndoDeletionBySerial(const std::string& pid, uint64_t serial);
   bool RedoCloseTab(const std::string&, CloseTabRedoRecord record) {
     ++tab_redos;
@@ -503,10 +511,28 @@ struct ZanInvarSidebar {
   void OnSpaceLeftProfile(const base::DictValue&, bool);
   void OnSpaceProfileSet(const std::string&, Profile*, const base::DictValue&);
   void RebindActiveTabStripObserver() {}
-  void ActivateTabForActiveSpace(BrowserWindowInterface*) {}
   void CloseTabsForDeletedSpace(const std::string&, const std::string&, const std::string&, const std::string&) {
     Check(false, "tabs closed with none opened for them");
   }
+  struct { void Begin() {} bool End() { return true; } } snapshot_batch_;
+  void ActivateTabForActiveSpace(BrowserWindowInterface*) { ++fronted; }
+  void SyncPinnedUrlForTab(TabStripModel* model, int index) {
+    content::WebContents* wc = model->GetWebContentsAt(index);
+    FindTabPlacement(profile_id_, wc->id)->pinned_url = model->IsTabPinned(index) ? wc->url.s : std::string();
+  }
+  void TakeProfileWrite(const std::string&, const base::DictValue&);
+  void OnSpaceIntoFolder(const base::DictValue&);
+  void OnSpaceOutOfFolder(const base::DictValue&, bool);
+  void KeepTabOfActiveSpaceInFront(BrowserWindowInterface*);
+  struct SpaceInFolder {
+    std::string to_space_id;
+    bool shown = false;
+    std::vector<int> filed;
+  };
+  std::map<std::string, SpaceInFolder> spaces_in_folders_;
+  std::string saved_space;
+  void SaveWindowSpace(BrowserWindowInterface*, const std::string& id) { saved_space = id; }
+  int fronted = 0;
   bool FindFolder(const std::string&, const std::string&, bool*) const;
   void TakeFolderWrite(const std::string&, const base::DictValue&);
   void DeleteFolderForUser(const std::string&, const std::string&, bool, ZanSharedStore::WriteCallback);
@@ -930,6 +956,87 @@ int main() {
     w.bar.profile_id_ = "Default";
     Drain();
     Check(w.model.count() == 2 && w.At(0).space_id == "s1" && w.At(1).space_id == "s1" && w.At(1).folder_id.empty(), shown);
+  }
+  // The window that asked; another that showed the Space; one whose user has gone to another Space since; one that
+  // shows another Profile all along.
+  for (const char* const which : {"asked", "other", "left", "hidden"}) {
+    const std::string kind = which;
+    // A Space turned into a folder of another: its tabs stay open and are in it, pinned, those of a subfolder still
+     // there, their records with them; undone, each is where it was.
+    World w;
+    w.bar.active_space_id_ = "s2";
+    w.Tab("https://x.test/", false, {"s1", ""});
+    w.Tab("https://a.test/", true, {"s2", "", "https://a.test/", "", "a"});
+    w.Tab("https://b.test/", true, {"s2", "f", "https://b.test/", "", "b"});
+    w.Tab("https://l.test/", false, {"s2", ""});
+    const auto folder = [](const char* id, const char* space, const char* parent) {
+      return Params({{"id", id}, {"spaceId", space}, {"parentId", parent}});
+    };
+    w.bar.cached_folders_ = base::ListValue{folder("f", "s2", "")};
+    w.Hold({Pin("a", "s2"), Pin("b", "s2", "f"), Pin("c", "s1")});
+    w.bar.RefreshSharedStoreState();
+    Drain();
+    const auto at = [&](const char* url) -> zan::ZanInvarSidebar::TabPlacement& {
+      for (int i = 0; i < w.model.count(); ++i) if (w.model.GetWebContentsAt(i)->url.s == url) return w.At(i);
+      Check(false, url);
+      std::abort();
+    };
+    const auto pinned = [&](const char* url) {
+      for (int i = 0; i < w.model.count(); ++i) if (w.model.GetWebContentsAt(i)->url.s == url) return w.model.IsTabPinned(i);
+      return false;
+    };
+    const bool hidden = kind == "hidden";
+    D wrote;
+    wrote.Set("folders", base::ListValue{folder("f", "s1", "made"), folder("made", "s1", "")});
+    wrote.Set("pinnedTabs", base::ListValue{Pin("a", "s1", "made"), Pin("b", "s1", "f"), Pin("c", "s1")});
+    D told = Params({{"spaceId", "s2"}, {"toSpaceId", "s1"}, {"folderId", "made"}, {"ownerProfileId", "Default"}});
+    told.Set("spaces", base::ListValue{});
+    told.Set("profile", wrote);
+    w.store.pins = *wrote.FindList("pinnedTabs");
+    if (hidden) w.bar.profile_id_ = "P";
+    if (kind == "left") {  // (the page in front is of a third Space)
+      at("https://x.test/").space_id = "s3";
+      w.model.ActivateTabAt(2);
+    }
+    w.bar.OnSpaceIntoFolder(told);
+    w.bar.profile_id_ = "Default";
+    Check(w.bar.saved_space == (hidden ? "" : "s1") && w.bar.fronted == (kind == "left"),
+          "the Space it shows is saved, and a page of it is brought in front if none is");
+    w.bar.RefreshSharedStoreState();
+    Drain();
+    Check(w.model.count() == 4 && w.bar.active_space_id_ == (hidden ? "s2" : "s1"), "every tab open, the window on the Space that holds the folder");
+    Check(at("https://a.test/").folder_id == "made" && at("https://b.test/").folder_id == "f" && at("https://l.test/").folder_id == "made" &&
+              at("https://x.test/").folder_id.empty(), "its tabs are in the folder, a subfolder's still in that");
+    for (const char* url : {"https://a.test/", "https://b.test/", "https://l.test/"})
+      Check(at(url).space_id == "s1" && (hidden || pinned(url)), "in the Space, pinned");
+    Check(at("https://a.test/").pin_id == "a" && w.store.Said("a", "folderId") == "made" && w.store.Said("b", "folderId") == "f",
+          "no record put back where it was");
+    // Undone.
+    if (kind == "left") w.bar.active_space_id_ = "s3";
+    D back = Params({{"spaceId", "s2"}, {"folderId", "made"}, {"ownerProfileId", "Default"}});
+    back.Set("spaces", base::ListValue{});
+    D restored;
+    restored.Set("folders", base::ListValue{folder("f", "s2", "")});
+    base::ListValue pins{Pin("a", "s2"), Pin("b", "s2", "f"), Pin("c", "s1")};
+    for (const base::Value& pin : w.store.pins) {
+      const std::string& id = *pin.GetDict().FindString("id");
+      if (id != "a" && id != "b" && id != "c") pins.Append(Pin(id.c_str(), "s1"));
+    }
+    restored.Set("pinnedTabs", pins);
+    back.Set("profile", restored);
+    w.store.pins = pins;
+    if (hidden) w.bar.profile_id_ = "P";
+    w.bar.OnSpaceOutOfFolder(back, kind == "asked");
+    w.bar.profile_id_ = "Default";
+    Check(w.bar.spaces_in_folders_.empty(), "nothing kept of it");
+    w.bar.RefreshSharedStoreState();
+    Drain();
+    Check(w.bar.active_space_id_ == (kind == "left" ? "s3" : "s2") && w.bar.saved_space == (hidden ? "" : kind == "left" ? "s1" : "s2"), which);
+    Check(at("https://a.test/").space_id == "s2" && at("https://a.test/").folder_id.empty() &&
+              at("https://b.test/").folder_id == "f" && at("https://l.test/").space_id == "s2" && at("https://l.test/").folder_id.empty(),
+          "undone, each tab is where it was and the window on the Space");
+    Check(pinned("https://a.test/") && pinned("https://b.test/") && !pinned("https://l.test/") && w.store.pins.size() == 3,
+          "the one the folder pinned is not pinned any more, nor is a record of it left");
   }
   {  // A folder deleted, brought back and deleted again (zan_tab_undo_policy.h): the tabs it and its subfolder held
      // here stay open and go back in, a pinned one's record with them; its redo asks again while it holds saved links.

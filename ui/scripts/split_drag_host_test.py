@@ -470,6 +470,7 @@ class ZanInvarSidebar {
   std::vector<std::string> folder_undos;
   bool folder_undo_runs = true;
   bool UndoDeleteSpace(const std::string&, zan::DeleteSpaceUndoRecord) { ++space_undos; return true; }
+  bool UndoSpaceIntoFolder(const std::string&, zan::SpaceIntoFolderUndoRecord) { ++space_undos; return true; }
   bool UndoCloseTab(const std::string&, zan::CloseTabUndoRecord) { ++close_tab_undos; return true; }
   bool UndoDeleteFolder(const std::string& pid, zan::DeleteFolderUndoRecord record) {
     folder_undos.push_back(pid + ":" + record.folder_id);
