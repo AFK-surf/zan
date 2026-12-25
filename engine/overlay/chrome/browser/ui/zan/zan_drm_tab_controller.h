@@ -1,6 +1,8 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_DRM_TAB_CONTROLLER_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_DRM_TAB_CONTROLLER_H_
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -26,16 +28,19 @@ namespace zan {
 //
 // How it acts. What the state machine decides only changes what the tab
 // should be: whether it has a container and which, whether Chromium's page
-// is parked, which prompt shows, what the tab displays, whether the
-// container is visible. One function, `Reconcile`, compares that with what
-// the browser and the container were last told and makes one call for the
-// first difference it finds, then looks again from the start, until there is
-// none. A call may come back into the controller before it returns (the user
-// closes the tab from a notification, new settings are reported, the client
-// deletes the controller): whatever that changes is what the tab should be
-// now, and the loop that is already running goes on from there. Nothing that
-// was interrupted has anything of its own left to finish. A closed tab is
-// final: its container is destroyed and nothing else is done.
+// is parked, whether that page is owed a load, which prompt shows, what the
+// tab displays, whether the container is visible, muted, where and at what
+// zoom. One function,
+// `Reconcile`, compares that with what the browser and the container were
+// last told and makes one call for the first difference it finds, then looks
+// again from the start, until there is none. A call may come back into the
+// controller before it returns (the user closes the tab from a notification,
+// new settings are reported, the client deletes the controller): whatever
+// that changes is what the tab should be now, and the loop that is already
+// running goes on from there. Nothing that was interrupted has anything of
+// its own left to finish. A closed tab is
+// final: its container is destroyed and nothing else is done, except that a
+// choice the user had just made on the prompt is still saved.
 //
 // The loop ends because each look settles one difference and nothing the
 // controller does creates another: a host only moves forward through its
@@ -45,24 +50,86 @@ namespace zan {
 // loop gives up after `kDrmReconcileMaxSteps` and the next event takes it up
 // again: a tab left behind for a moment, never a browser that hangs.
 //
+// Where Chromium's page is. While a container shows, the tab moves in the
+// container and Chromium's page stays parked where it was. When the tab
+// leaves a container that has moved on from the address it was started at,
+// that page is owed one load of where the tab now is. The debt is made at
+// that moment and at no other. It is dropped when the tab gets a container
+// again. It is settled by the next page the browser navigates Chromium's
+// page to, or by a navigation that is already under way when the load would
+// be sent: the user's newer intent wins. Until it is settled, what the old
+// page commits by itself (a script, a refresh) is neither the tab moving nor
+// the debt paid: it is a page the tab has left. A debt that was sent and
+// never committed (the tab went back into a container first) is still owed
+// when that container fails. A tab that never had a container never has a
+// debt, and nothing is asked of the browser.
+//
+// The keyboard and the browser's commands. While a container has its page:
+//   - the browser's navigation of the tab to an address the container holds,
+//     reload and stop, and back and forward as far as the container says it
+//     has somewhere to go, are the container's: the entry that reports one
+//     says so by returning true, and the browser then does nothing with
+//     Chromium's parked page. Back from the container's first page is
+//     Chromium's: its page goes back, and the tab is where that page then
+//     is, out of the container, or, if that is a page the container's site
+//     or film holds too, in a new container started there (the one it had
+//     has no such page to go back to). Chromium's page committing again
+//     the address it is parked at is not the tab moving: the browser
+//     loading the parked page again (a discarded tab coming back), and
+//     equally a back that lands on another history entry of that address,
+//     or of the address the tab is at. What the container says is its last
+//     report, so a press in the moment before a new one arrives may do
+//     nothing or leave early;
+//   - an address the container was sent to is where the tab is heading until
+//     the container reports another page than it was on, the load it was
+//     sent on ends where it was, or it is asked for something else: if the
+//     tab leaves the container before that, Chromium's page is owed that
+//     address, not the one the container was still on;
+//   - a browser shortcut a container that shows reports is run by the
+//     browser, also when the tab has left that container by the time it is
+//     run. One from a container the controller has hidden is not: the tab
+//     the key was typed in is no longer the one in front;
+//   - the container is given the keyboard when the browser asks the page to
+//     take it (`FocusPage`), and when it first shows if the keyboard is in
+//     the page area at that moment. Never when the user is typing somewhere
+//     else, never before the container has been told to show, and never in
+//     a tab that is not shown: whoever shows the tab asks again;
+//   - the browser is told whether the container has the keyboard, and told
+//     that it has not when the container goes or its tab is hidden. (Not
+//     when the tab closes: nothing more is said about a closed tab.)
+// Apart from the shortcuts, each of these is for the container the tab has
+// at that moment: one that was asked for and not yet made when the tab left
+// that container is dropped with it.
+//
 // What this controller does not do yet. Each of these is absent from the
 // interfaces below, not half done, and each is a change of its own:
-//   - Addresses. Leaving a container loads nothing in Chromium: the tab is
-//     back on the page Chromium had parked, and a navigation the browser
-//     starts while the container shows goes to that parked page.
-//   - The keyboard. `DrmContainerHost::Focus` is never called, and the
-//     shortcuts and focus changes a container reports are dropped.
-//   - Mute, bounds after attaching, zoom, another parent view. A container
-//     starts unmuted, at the bounds of the moment it is attached.
-//   - Saving a choice made on the prompt. "Always" and "never for this site"
-//     act as "this film only" and "not now".
+//   - Another parent view for a container that is attached (the tab is
+//     dragged to another window). It needs a change to the host contract
+//     first.
 //   - The Profile's cookies. Nothing is brought into the container from the
 //     Profile and nothing the container stores reaches it.
-// Wiring this into the browser with the master switch still off needs the
-// first and the third of these. Turning the switch on needs all five, and on
-// both platforms a container that loads its first page while hidden (see
-// "Activation" in zan_drm_container_host.h): one that does not is given up
-// on after `kDrmActivationTimeoutSec`, every time.
+// Wiring this into the browser with the master switch still off needs a
+// browser that shows a tab before it asks its page to take the keyboard.
+// Turning the switch on also needs:
+//   - a host that does all seven of "What the master switch needs of a
+//     host" in zan_drm_container_host.h. The switch stays off on a platform
+//     whose host leaves out any of them (each platform's host keeps the
+//     list of what it does not do yet, and which of those hold the
+//     switch); what else a host leaves out is lesser service, said there as
+//     what the user then sees;
+//   - fullscreen decided (it is "not decided" there): a film is what the
+//     container is for;
+//   - a way to ask for the container in an incognito window
+//     (`OnUserRequestContainer` has no caller there yet): until then
+//     "never for this site" chosen in an incognito tab cannot be taken
+//     back for as long as the tab lives;
+//   - the Profile's cookies: a container that starts signed out is sent
+//     to its site's sign-in page;
+//   - a limit on how often a tab is given a container by itself. A site
+//     that sends a signed-out container to a sign-in page on another host,
+//     and is sent back by it, otherwise takes the tab in and out of
+//     containers with no end. The cookies make that rarer and do not stop
+//     it: an incognito tab is given none.
 
 // What the sidebar and the address bar show for the tab while the container
 // has its page, in place of what Chromium's own (parked) page says.
@@ -98,8 +165,9 @@ inline constexpr int kDrmReconcileMaxSteps = 256;
 // this object or beside it and destroys the controller first: the controller
 // keeps a plain pointer and calls it until its own destructor has returned.
 // Every method is called on the browser UI thread. The getters (`GetDrm*`,
-// `CanonicalizeDrmUrl`) answer without calling into the controller; every
-// other method may, and may delete it.
+// `CanonicalizeDrmUrl`, `IsChromiumPageNavigating`, `DrmPageAreaHasKeyboard`)
+// answer without calling into the controller; every other method may, and
+// may delete it.
 class DrmTabControllerClient {
  public:
   virtual ~DrmTabControllerClient() = default;
@@ -131,8 +199,51 @@ class DrmTabControllerClient {
 
   // --- Chromium's own page under the container ----------------------------
   // Parked: muted, loading and media stopped, taking no input; it stays in
-  // place and keeps its entry in the tab. Unparked: as any page.
+  // place and keeps its entry in the tab. A navigation of the page that has
+  // not committed is cancelled, and unparking does not start it again.
+  // Unparked: as any page.
   virtual void SetChromiumPageParked(bool parked) = 0;
+  // Whether that page has a navigation under way that has not committed,
+  // whoever started it: the user typed an address, followed a link, went
+  // back, or an earlier `LoadUrlInChromium` is still loading. Answered from
+  // the navigation requests in flight, not from the pending entry, which a
+  // `pushState` of the old page discards while the load goes on.
+  virtual bool IsChromiumPageNavigating() = 0;
+  // Navigate that page to `url` as what it is: an address the container's
+  // page chose (a link, a script, a redirect), so a navigation started by
+  // the site the tab is leaving, with no user gesture. Never as one the
+  // browser makes for the user (typed, a bookmark): that request would
+  // carry `url`'s `SameSite=Strict` cookies, and any open redirect on a
+  // listed site would send them where it likes. Its commit is still not
+  // `kPage`: that is about what the controller counts, this about how the
+  // request goes out. So the browser marks this navigation when it starts
+  // it, and does not work out `kPage` from "started by a page, no gesture"
+  // for it: reported `kPage`, it is dropped as the old page's own and the
+  // tab is taken to be where its page is not.
+  virtual void LoadUrlInChromium(const DrmUrl& url) = 0;
+  // --- The keyboard ------------------------------------------------------
+  // Whether the keyboard is in the tab's page area (the part of the window
+  // a container covers), not in the address bar, the sidebar, another
+  // window.
+  virtual bool DrmPageAreaHasKeyboard() = 0;
+  // The tab's container has the keyboard, or no longer has it.
+  virtual void OnDrmContainerFocusChanged(bool focused) = 0;
+  // A browser shortcut typed into the container: run it as if it had been
+  // typed into the browser.
+  virtual void RunDrmHostShortcut(DrmHostShortcut shortcut) = 0;
+
+  // --- What the user chose on the prompt ----------------------------------
+  // "Always switch protected films" and "never for this site" (`domain` is
+  // the list entry that site is, canonical as the denylist holds them):
+  // save it in the Profile's settings. The tab that was asked already acts
+  // on it; the others learn of it as of any settings change. Never called
+  // for an incognito tab, whose choice lasts as long as the tab and is kept
+  // nowhere else.
+  // Either may be called from the controller's destructor, and must then
+  // not call the controller.
+  virtual void PersistDrmAutoSwitchOnEme() = 0;
+  virtual void PersistDrmDenylistDomain(std::string_view domain) = 0;
+
   // --- Browser UI (Pion + Invar, through the snapshot) --------------------
   virtual void ShowDrmPrompt(const DrmPromptRequest& request) = 0;
   virtual void HideDrmPrompt() = 0;
@@ -163,10 +274,13 @@ class DrmTabController final : public DrmContainerHostDelegate {
   DrmTabController(const DrmTabController&) = delete;
   DrmTabController& operator=(const DrmTabController&) = delete;
 
-  // Destroys the container the tab has, as closing the tab does, and tells
-  // the browser nothing else.
+  // Destroys the container the tab has, as closing the tab does, saves a
+  // choice the user made that is not saved yet, and tells the browser
+  // nothing else.
   ~DrmTabController() override {
     *alive_ = false;  // A `Reconcile` under way stops at its next look.
+    while (SaveAChoice()) {
+    }
     if (host_) {
       Destroy(client_, std::move(host_));
     }
@@ -184,10 +298,83 @@ class DrmTabController final : public DrmContainerHostDelegate {
   // The tab's own page committed a main-frame navigation. `source` is
   // `kPage` when the page did it by itself (renderer-initiated, no user
   // gesture) and `kBrowser` for everything the browser or the user started.
+  // Which of those is the load the tab asked for on leaving a container
+  // (`kLeavingLoad`) is not taken from the caller: a caller that never says
+  // so would have a site that keeps leaving its container start one without
+  // end. It is the first one after `LoadUrlInChromium` was called; a caller
+  // that tells them apart is told nothing different.
   void OnChromiumNavigationCommitted(const DrmUrl& url,
                                      DrmNavigationSource source) {
+    if (source != DrmNavigationSource::kPage) {
+      source = leaving_load_sent_ ? DrmNavigationSource::kLeavingLoad
+                                  : DrmNavigationSource::kBrowser;
+      leaving_load_sent_ = false;
+    }
+    // The page that is parked under a container committing again the
+    // address it is parked at (a discarded tab coming back, an error page
+    // loading itself again) takes the tab nowhere. Any other address the
+    // browser takes it to does; see "The keyboard and the browser's
+    // commands".
+    const bool again = ContainerHasPage() && url == chromium_at_;
+    chromium_at_ = url;
+    // See "Where Chromium's page is".
+    if (again || (chromium_behind_ && source == DrmNavigationSource::kPage &&
+                  client_->IsChromiumPageNavigating())) {
+      return;
+    }
+    chromium_behind_ = load_owed_ = container_moved_ = false;
     Apply(machine_.OnChromiumNavigationCommitted(url, source, config_));
   }
+  // The browser is about to navigate the tab to `url` (the address bar, a
+  // bookmark, a link opened in this tab). True: the container takes it, and
+  // the browser does not navigate Chromium's page. This and the four page
+  // commands are called for every navigation and command the user chose,
+  // in a container or not, and for no other: not for the load the tab
+  // asked for (`LoadUrlInChromium`), not for what a page starts by itself,
+  // not for a redirect. After one, what Chromium's page commits is no
+  // longer taken for the tab's load. The two ways to get it wrong are not
+  // alike: one of the user's that is not called brings the brake on a site
+  // that keeps leaving its container early; one that is not the user's and
+  // is called (a hook that every navigation passes) takes the brake away.
+  bool OnChromiumNavigationRequested(const DrmUrl& url) {
+    // The address the tab's load was sent to, asked for while that load is
+    // out, is that load coming round (after the old page's `beforeunload`).
+    if (!(leaving_load_sent_ && url == owed_url_)) {
+      UserActed();
+    }
+    return machine_.StaysInContainer(url, config_) &&
+           Ask(Once{OnceKind::kNavigate, url.spec}, url);
+  }
+  // The browser's page commands. True: the container takes it. False: it is
+  // Chromium's page that goes back, reloads, stops.
+  bool GoBack() {
+    UserActed();
+    return display_.navigation.can_go_back && Ask(Once{OnceKind::kBack});
+  }
+  bool GoForward() {
+    UserActed();
+    return display_.navigation.can_go_forward && Ask(Once{OnceKind::kForward});
+  }
+  bool Reload(bool bypass_cache) {
+    UserActed();
+    return Ask(Once{bypass_cache ? OnceKind::kHardReload : OnceKind::kReload});
+  }
+  bool Stop() {
+    UserActed();
+    return Ask(Once{OnceKind::kStop});
+  }
+  // The browser gives the keyboard to the tab's page. True: it is the
+  // container's and not Chromium's page's to take. The container is given
+  // it once it shows; in a tab that is not shown it is given nothing.
+  bool FocusPage() {
+    if (!ContainerHasPage()) {
+      return false;
+    }
+    focus_owed_ = shown_;
+    Reconcile();
+    return true;
+  }
+
   // Protected playback failed in the document that was current at
   // `navigation_serial`.
   void OnEmePlaybackFailure(uint64_t navigation_serial) {
@@ -195,28 +382,93 @@ class DrmTabController final : public DrmContainerHostDelegate {
   }
 
   // --- The user -----------------------------------------------------------
-  // Nothing is saved yet: "always" acts as "this film only" and "never for
-  // this site" as "not now", because `Take` drops what the state machine
-  // asks to have saved.
+  // "Always" and "never for this site" hold in this tab from this call on,
+  // and are saved even if the tab closes or the controller is destroyed
+  // before the browser has been asked to. Taking one back in the settings
+  // makes other tabs ask again. This tab was also taken off what it was
+  // asked about (that film, or that whole site), and is not asked about it
+  // again whatever the settings say, until the user asks for the container.
   void OnPromptDecision(DrmPromptChoice choice, uint64_t prompt_id) {
     Apply(machine_.OnPromptDecision(choice, prompt_id, config_));
   }
   void OnUserSwitchToChromium() { Apply(machine_.OnUserSwitchToChromium()); }
+  // Asking for the container takes back the "never for this site" an
+  // incognito tab chose, which is in no settings the user could edit: for
+  // the site the tab is on only, and whether or not a container then
+  // starts (on a page of the site that is no film none does, and the
+  // site's films are asked about again). What the Profile's settings
+  // refuse is taken back there.
   void OnUserRequestContainer() {
+    std::erase_if(otr_denylist_, [this](const std::string& domain) {
+      if (!DrmHostMatchesDomain(machine_.current_url().host, domain)) {
+        return false;
+      }
+      auto& denied = config_.user_denylist;
+      if (const auto it = std::find(denied.begin(), denied.end(), domain);
+          it != denied.end()) {
+        denied.erase(it);
+      }
+      return true;
+    });
     Apply(machine_.OnUserRequestContainer(config_));
   }
 
   // The master switch and every other settings change.
   void OnConfigChanged(DrmRoutingConfig config) {
     config_ = std::move(config);
+    // What an incognito tab chose is in no settings that come back.
+    config_.auto_switch_on_demand_eme |= otr_auto_switch_;
+    config_.user_denylist.insert(config_.user_denylist.end(),
+                                 otr_denylist_.begin(), otr_denylist_.end());
     Apply(machine_.OnPolicyConfigChanged(config_));
   }
   void OnRuntimeUnavailable() { Apply(machine_.OnRuntimeUnavailable()); }
 
+  // --- The tab, as the browser has it --------------------------------------
+  // Each is remembered whether or not the tab has a container, and is how
+  // the next one starts.
+  //
+  // Muted by the user (the tab's own mute). Not the silence of a parked
+  // page: that is `SetDrmChromiumPageParked`, and is Chromium's page's.
+  // This is all that mutes a container: one whose tab is not shown, or
+  // whose window is minimized, plays on as Chromium's page would there, and
+  // no engine stops it for being out of sight.
+  void OnTabMutedChanged(bool muted) {
+    muted_ = muted;
+    Reconcile();
+  }
+  // The page area moved or changed size: `GetDrmContainerBounds` answers
+  // differently now. A tab that is not shown need not say so: the page area
+  // is read again when it is next shown, before its container shows.
+  void OnTabBoundsChanged() {
+    bounds_stale_ = true;
+    Reconcile();
+  }
+  // The tab's zoom, 1.0 for none: what Chromium has for the host of the
+  // parked page (its zoom is by host, and the container's sites are that
+  // host's). The browser changes it for its zoom commands, also the ones a
+  // container reports as shortcuts. Nothing comes back: the container has
+  // no zoom of its own to disagree with. Anything but a finite factor above
+  // zero is not a zoom and is ignored.
+  void OnTabZoomChanged(double factor) {
+    if (!std::isfinite(factor) || factor <= 0.0) {
+      return;
+    }
+    zoom_ = factor;
+    Reconcile();
+  }
+
   // --- The tab's life -----------------------------------------------------
   // Shown: the selected tab of a window that is not minimized.
   void OnTabShownChanged(bool shown) {
+    // What happened to the page area while the tab was not shown was not
+    // necessarily said.
+    if (shown && !shown_) {
+      bounds_stale_ = true;
+    }
     shown_ = shown;
+    // Whoever shows the tab again says where the keyboard goes then.
+    focus_owed_ = focus_owed_ && shown;
     Reconcile();
   }
   // Final, whatever the state machine still had to say about it.
@@ -239,6 +491,7 @@ class DrmTabController final : public DrmContainerHostDelegate {
     }
     display_.in_container = true;
     display_.activating = false;
+    focus_owed_ = shown_ && client_->DrmPageAreaHasKeyboard();
     Reconcile();
   }
   void OnDrmContainerActivationFailed(uint64_t generation,
@@ -252,20 +505,40 @@ class DrmTabController final : public DrmContainerHostDelegate {
     if (!HostIsCurrent()) {
       return;
     }
+    const bool load_ended = display_.navigation.is_loading && !state.is_loading;
     display_.navigation = state;
     // An address that is no page of any site (empty, about:blank) is
     // displayed and says nothing about where the tab is. Any other one off
     // the site takes the tab back to Chromium.
     const DrmUrl url = client_->CanonicalizeDrmUrl(state.url);
-    Apply(url.host.empty() ? DrmTabAction{}
-                           : machine_.OnContainerNavigationCommitted(
-                                 want_.generation, url, config_));
+    if (url.host.empty()) {
+      Apply(DrmTabAction{});
+      return;
+    }
+    // It went somewhere, or the load it was sent on is over and it did not.
+    if (load_ended || url != machine_.current_url()) {
+      heading_ = DrmUrl{};
+    }
+    container_moved_ = url != want_.url;
+    Apply(machine_.OnContainerNavigationCommitted(want_.generation, url,
+                                                  config_));
+  }
+  void OnDrmHostShortcut(DrmHostShortcut shortcut) override {
+    if (ContainerHasPage() && host_visible_) {
+      shortcuts_.push_back(shortcut);
+      Reconcile();
+    }
+  }
+  void OnDrmContainerFocusChanged(bool focused) override {
+    if (HostIsCurrent()) {
+      // One that is hidden does not have it, whatever it says.
+      container_focused_ = focused && host_visible_;
+      Reconcile();
+    }
   }
   // Not passed on yet; see "What this controller does not do yet".
-  void OnDrmHostShortcut(DrmHostShortcut) override {}
   void OnDrmCookiesChanged(std::string_view,
                            std::vector<DrmCookieRecord>) override {}
-  void OnDrmContainerFocusChanged(bool) override {}
 
  private:
   // The container the tab should have.
@@ -274,6 +547,14 @@ class DrmTabController final : public DrmContainerHostDelegate {
     uint64_t generation = 0;
     DrmContainerBackend backend = DrmContainerBackend::kChromiumNative;
     DrmUrl url;
+  };
+  // Something asked of the container the tab has, to be done once.
+  enum class OnceKind {
+    kNavigate, kBack, kForward, kReload, kHardReload, kStop
+  };
+  struct Once {
+    OnceKind kind = OnceKind::kStop;
+    std::string url = {};
   };
   // How far the host the tab has was taken.
   enum class HostStage { kCreated, kDeadlineSet, kAttached };
@@ -287,6 +568,18 @@ class DrmTabController final : public DrmContainerHostDelegate {
     return HostIsCurrent() && machine_.state() == DrmTabState::kSystemContainer;
   }
 
+  // True: it is the container's to do, and it will be done. `heading`: the
+  // address it sends the container to, if it does.
+  bool Ask(Once once, DrmUrl heading = {}) {
+    if (!ContainerHasPage()) {
+      return false;
+    }
+    heading_ = std::move(heading);
+    asked_.push_back(std::move(once));
+    Reconcile();
+    return true;
+  }
+
   void Apply(const DrmTabAction& action) {
     Take(action);
     Reconcile();
@@ -295,6 +588,15 @@ class DrmTabController final : public DrmContainerHostDelegate {
   // What the state machine decided becomes what the tab should be. Nothing
   // is called from here.
   void Take(const DrmTabAction& action) {
+    if (action.persist_auto_switch_eme) {
+      config_.auto_switch_on_demand_eme = true;
+      (is_otr_ ? otr_auto_switch_ : save_auto_switch_) = true;
+    }
+    if (!action.add_to_denylist_domain.empty()) {
+      config_.user_denylist.push_back(action.add_to_denylist_domain);
+      (is_otr_ ? otr_denylist_ : save_denylist_)
+          .push_back(action.add_to_denylist_domain);
+    }
     switch (action.kind) {
       case DrmTabActionKind::kNone:
         return;
@@ -306,7 +608,10 @@ class DrmTabController final : public DrmContainerHostDelegate {
         prompt_ = DrmPromptRequest{};
         return;
       case DrmTabActionKind::kActivateContainer:
+        ForgetContainer();
         prompt_ = DrmPromptRequest{};
+        // Not under a container, and parking stops one that was sent.
+        load_owed_ = leaving_load_sent_ = false;
         want_ = Wanted{true, action.generation, action.backend,
                        action.target_url};
         // Nothing an earlier container reported carries over; until this
@@ -318,12 +623,36 @@ class DrmTabController final : public DrmContainerHostDelegate {
         display_.navigation.url = action.target_url.spec;
         return;
       case DrmTabActionKind::kLeaveContainer:
-        // Chromium's page is where it was parked; `action.target_url` is
-        // not loaded yet.
+        // Chromium's page is where it was parked. If the tab is somewhere
+        // else, now or since an earlier leaving, that page is owed the
+        // tab's address: where it was heading, if it was (the state machine
+        // then asks for a load, as it does whenever the tab leaves a
+        // container that had its page other than by Chromium's own commit).
+        chromium_behind_ = chromium_behind_ || action.load_in_chromium ||
+                           container_moved_;
+        load_owed_ = chromium_behind_;
+        owed_url_ = heading_.spec.empty() ? action.target_url : heading_;
+        ForgetContainer();
         want_ = Wanted{};
         display_ = DrmTabDisplayState{};
         display_.last_fallback_reason = action.fallback_reason;
         return;
+    }
+  }
+
+  // What was for the container the tab had goes with it.
+  void ForgetContainer() {
+    asked_.clear();
+    heading_ = DrmUrl{};
+    focus_owed_ = false;
+    container_focused_ = false;
+  }
+
+  // Reached from inside a call the controller is making, it is the browser
+  // doing what it was asked (loading the address), not the user.
+  void UserActed() {
+    if (!reconciling_) {
+      leaving_load_sent_ = false;
     }
   }
 
@@ -348,6 +677,10 @@ class DrmTabController final : public DrmContainerHostDelegate {
   // controller is touched after it (the two calls that answer check `alive_`
   // first).
   bool Step() {
+    // Also for a closed tab: it is the user's, not the tab's.
+    if (SaveAChoice()) {
+      return true;
+    }
     if (host_ && !HostIsCurrent()) {
       Destroy(client_, std::move(host_));
       return true;
@@ -375,6 +708,15 @@ class DrmTabController final : public DrmContainerHostDelegate {
       client_->SetChromiumPageParked(parked_);
       return true;
     }
+    if (load_owed_) {
+      load_owed_ = false;
+      if (!client_->IsChromiumPageNavigating()) {
+        const DrmUrl url = owed_url_;
+        leaving_load_sent_ = true;
+        client_->LoadUrlInChromium(url);
+      }
+      return true;
+    }
     if (host_ && stage_ == HostStage::kCreated) {
       stage_ = HostStage::kDeadlineSet;
       client_->ScheduleDrmActivationTimeout(host_generation_);
@@ -385,19 +727,92 @@ class DrmTabController final : public DrmContainerHostDelegate {
       client_->OnDrmDisplayStateChanged();
       return true;
     }
+    if (focus_told_ != container_focused_) {
+      focus_told_ = container_focused_;
+      client_->OnDrmContainerFocusChanged(focus_told_);
+      return true;
+    }
+    if (!shortcuts_.empty()) {
+      const DrmHostShortcut shortcut = shortcuts_.front();
+      shortcuts_.erase(shortcuts_.begin());
+      client_->RunDrmHostShortcut(shortcut);
+      return true;
+    }
     if (host_ && stage_ == HostStage::kDeadlineSet) {
       return AttachHost();
     }
     if (host_ && stage_ == HostStage::kAttached) {
+      // Before it shows: silent if the tab is, where the page area is now,
+      // at the tab's zoom.
+      if (host_muted_ != muted_) {
+        host_muted_ = muted_;
+        host_->SetMuted(host_muted_);
+        return true;
+      }
+      if (bounds_stale_) {
+        bounds_stale_ = false;
+        const DrmContainerBounds bounds = client_->GetDrmContainerBounds();
+        if (host_bounds_ != bounds) {
+          host_bounds_ = bounds;
+          host_->SetBounds(bounds);
+        }
+        return true;
+      }
+      if (host_zoom_ != zoom_) {
+        host_zoom_ = zoom_;
+        host_->SetZoomFactor(host_zoom_);
+        return true;
+      }
       // Shown once it has a page, in a tab that is shown.
       const bool visible = shown_ && ContainerHasPage();
       if (host_visible_ != visible) {
         host_visible_ = visible;
+        container_focused_ = container_focused_ && visible;
         host_->SetVisible(visible);
+        return true;
+      }
+      // Owed only to a container that shows: see where it is set.
+      if (focus_owed_) {
+        focus_owed_ = false;
+        host_->Focus();
+        return true;
+      }
+      if (!asked_.empty()) {
+        const Once once = std::move(asked_.front());
+        asked_.erase(asked_.begin());
+        Do(once);
         return true;
       }
     }
     return false;
+  }
+
+  // Asks the browser to save one choice that is not saved yet, if there is
+  // one.
+  bool SaveAChoice() {
+    if (save_auto_switch_) {
+      save_auto_switch_ = false;
+      client_->PersistDrmAutoSwitchOnEme();
+      return true;
+    }
+    if (!save_denylist_.empty()) {
+      const std::string domain = std::move(save_denylist_.back());
+      save_denylist_.pop_back();
+      client_->PersistDrmDenylistDomain(domain);
+      return true;
+    }
+    return false;
+  }
+
+  void Do(const Once& once) {
+    switch (once.kind) {
+      case OnceKind::kNavigate: host_->Navigate(once.url); return;
+      case OnceKind::kBack: host_->GoBack(); return;
+      case OnceKind::kForward: host_->GoForward(); return;
+      case OnceKind::kReload: host_->Reload(false); return;
+      case OnceKind::kHardReload: host_->Reload(true); return;
+      case OnceKind::kStop: host_->Stop(); return;
+    }
   }
 
   bool CreateHost() {
@@ -430,8 +845,10 @@ class DrmTabController final : public DrmContainerHostDelegate {
     params.generation = host_generation_;
     params.initial_url = want_.url.spec;
     params.user_agent = client_->GetDrmUserAgent(params.backend);
-    params.bounds = client_->GetDrmContainerBounds();
-    params.initially_muted = false;
+    bounds_stale_ = false;
+    host_bounds_ = params.bounds = client_->GetDrmContainerBounds();
+    host_muted_ = params.initially_muted = muted_;
+    host_zoom_ = 1.0;  // A host starts unzoomed; the contract has no other.
     host_visible_ = params.initially_visible = false;
     void* parent = client_->GetDrmNativeParentView();
     const std::shared_ptr<bool> alive = alive_;
@@ -467,14 +884,50 @@ class DrmTabController final : public DrmContainerHostDelegate {
   DrmTabDisplayState display_;
   bool shown_;
   bool closed_ = false;
+  bool muted_ = false;
+  double zoom_ = 1.0;
+  // The page area may not be where the container was last put.
+  bool bounds_stale_ = false;
+  // The container the tab has is not at the address it was started at.
+  bool container_moved_ = false;
+  // The address Chromium's page last committed.
+  DrmUrl chromium_at_;
+  // Chromium's page has not committed since the tab left a container for
+  // somewhere else, and `owed_url_` is still to be loaded in it.
+  bool chromium_behind_ = false;
+  bool load_owed_ = false;
+  DrmUrl owed_url_;
+  // `LoadUrlInChromium` was called and nothing the browser or the user
+  // started has committed since.
+  bool leaving_load_sent_ = false;
+  // For the container the tab has: what it was asked to do and has not yet
+  // done, the address it was last sent to and has not reported a page since
+  // (empty: none), whether it is owed the keyboard, whether it has it.
+  std::vector<Once> asked_;
+  DrmUrl heading_;
+  bool focus_owed_ = false;
+  bool container_focused_ = false;
+  // What the user chose on a prompt and the browser was not yet asked to
+  // save.
+  bool save_auto_switch_ = false;
+  std::vector<std::string> save_denylist_;
+  // An incognito tab's, kept here for as long as the tab.
+  bool otr_auto_switch_ = false;
+  std::vector<std::string> otr_denylist_;
+  // Browser shortcuts a container reported, for the browser to run.
+  std::vector<DrmHostShortcut> shortcuts_;
 
   // --- What the browser and the container were last told -------------------
   std::unique_ptr<DrmContainerHost> host_;
   uint64_t host_generation_ = 0;
   HostStage stage_ = HostStage::kCreated;
   bool host_visible_ = false;
+  bool host_muted_ = false;
+  double host_zoom_ = 1.0;
+  DrmContainerBounds host_bounds_;
   bool parked_ = false;
   uint64_t prompt_shown_ = 0;
+  bool focus_told_ = false;
   DrmTabDisplayState display_told_;
 
   bool reconciling_ = false;
