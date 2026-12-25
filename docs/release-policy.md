@@ -13,7 +13,7 @@ Repository-level release policy for `AFK-surf/zan`, enforced by `scripts/release
 - Set `ZAN_ENGINE_FREEZE="Cutting Zan <ver> hosts"` during host cuts. `ui/scripts/check-pr-budget.sh` blocks non-`push` PRs touching `ENGINE_INPUTS` while allowing UI, docs, and release-prep PRs to flow in parallel.
 - In-flight `cut-hosts` and `prepare --dispatch-dry-run` serialize via an independent atomic repo variable `ZAN_RELEASE_CUT_LOCK` (create-if-absent `POST`, 409 fail-closed, deleted on exit), keeping `ZAN_ENGINE_FREEZE` persistent across retries without concurrent overlap.
 - `release-cut.mjs plan` paginates all open PRs (fail-closed on truncation) into `blocks_freeze`, `release_critical`, and `parallel_safe`.
-- `prepare --dispatch-dry-run` verifies remote `main`'s `engine-manifest.json` matches `--version` and that no `release.yml` run is active before clearing the matching `Cutting Zan <ver> hosts` freeze. A different freeze is preserved.
+- `prepare --dispatch-dry-run` verifies remote `main`'s `engine-manifest.json` matches `--version` and that no `release.yml` run is active before clearing the matching `Cutting Zan <ver> hosts` freeze. A different freeze is preserved. Once cleared, it automatically reruns failed `PR Red-Line & Patch Budget Gate` workflow runs on open PRs' latest head commits (skip with `--no-rerun-blocked`, preview with `--dry-run`).
 
 ## 3. Parallel Host Cuts, Platform Decoupling & Zero-Leak GCP
 
