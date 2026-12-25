@@ -277,34 +277,461 @@ test "drm container: a cookie is written host-only or for its domain as said; a 
   t.dispose()
 }
 
-test "drm container: a cookie whose SameSite is unspecified fails the open before any cookie is written, and no page is opened" {
+test "drm container: a cookie whose SameSite is unspecified or omitted is written and preserved as unspecified" {
   let c = DrmContainer::new()
   let (t, heard) = drm_test_tree(c)
-  // (the first cookie could be written, the second cannot be written as it is, the third names none: as unspecified)
-  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://a.example/\",\"partition\":\"zan-drm-u\",\"cookies\":[{\"name\":\"ok\",\"value\":\"v\",\"domain\":\"a.example\",\"sameSite\":\"strict\"},{\"name\":\"u\",\"value\":\"v\",\"domain\":\"a.example\",\"sameSite\":\"unspecified\"}]}")
-  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":1,\"ok\":false,\"reason\":\"cookies_unsupported\"}", "failed with its code: \{drm_heard_last(heard, "drmActivated")}")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://a.example/\",\"partition\":\"zan-drm-u\",\"cookies\":[{\"name\":\"u\",\"value\":\"v1\",\"domain\":\"a.example\",\"sameSite\":\"unspecified\"},{\"name\":\"n\",\"value\":\"v2\",\"domain\":\"a.example\"},{\"name\":\"l\",\"value\":\"v3\",\"domain\":\"a.example\",\"sameSite\":\"lax\"}]}")
   t.frame()
   t.frame()
-  debug_assert(c.view is None && t.views().length() == 0, "no page opened: \{t.views().join(" | ")}")
-  let got : Array[Int] = [-1]
-  let asked = ui::browser_get_cookies("zan-drm-u", fn(r : hostapi::BrowserCookieListResult) -> Unit { got[0] = r.cookies.length() })
-  t.frame()
-  debug_assert(asked > 0 && got[0] == 0, "none of the batch written: \{got[0]}")
-  drm_container_command(c, "{\"op\":\"open\",\"gen\":2,\"url\":\"https://a.example/\",\"partition\":\"zan-drm-u\",\"cookies\":[{\"name\":\"n\",\"value\":\"v\",\"domain\":\"a.example\"}]}")
-  t.frame()
-  t.frame()
-  debug_assert(c.view is None && drm_heard_last(heard, "drmActivated") == "{\"gen\":2,\"ok\":false,\"reason\":\"cookies_unsupported\"}", "a cookie that names no SameSite is unspecified: \{drm_heard_last(heard, "drmActivated")}")
-  drm_container_command(c, "{\"op\":\"open\",\"gen\":3,\"url\":\"https://a.example/\",\"partition\":\"zan-drm-u\",\"cookies\":[{\"name\":\"l\",\"value\":\"v\",\"domain\":\"a.example\",\"sameSite\":\"lax\"}]}")
-  t.frame()
-  t.frame()
-  debug_assert(drm_view_id(c) != 0 && drm_heard_last(heard, "drmActivated") == "{\"gen\":3,\"ok\":true,\"reason\":\"\"}", "an explicit lax is written and the page opened: \{drm_heard_last(heard, "drmActivated")}")
+  debug_assert(drm_view_id(c) != 0 && drm_heard_last(heard, "drmActivated") == "{\"gen\":1,\"ok\":true,\"reason\":\"\"}", "activated with unspecified SameSite: \{drm_heard_last(heard, "drmActivated")}")
   let seen : Array[String] = []
-  let again = ui::browser_get_cookies("zan-drm-u", fn(r : hostapi::BrowserCookieListResult) -> Unit {
+  let asked = ui::browser_get_cookies("zan-drm-u", fn(r : hostapi::BrowserCookieListResult) -> Unit {
     for k in r.cookies {
-      seen.push("\{k.name} \{k.same_site}")
+      seen.push("\{k.name}=\{k.same_site}")
     }
   })
   t.frame()
-  debug_assert(again > 0 && seen.length() == 1 && seen[0] == "l lax", "as it was said: \{seen.join(" | ")}")
+  debug_assert(asked > 0 && seen.length() == 3, "three cookies written: \{seen.join(" | ")}")
+  let joined = seen.join(" | ")
+  debug_assert(joined.contains("u=unspecified") && joined.contains("n=unspecified") && joined.contains("l=lax"), "SameSite preserved verbatim: \{joined}")
+  t.dispose()
+}
+
+fn drm_test_tree_platform(c : DrmContainer, platform : Int) -> (ui::Tester, DrmHeard) {
+  let heard = DrmHeard::{ words: [] }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    build_drm_container_surface(root, c, fn(m : String, p : String) -> Unit { heard.words.push((m, p)) })
+  }, w=900.0, h=600.0, platform=platform, keys=platform)
+  (t, heard)
+}
+
+test "drm container: focus, fullscreen, mute, background playback, and audible page updates" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree_platform(c, 3)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://play.example/\",\"partition\":\"zan-drm-av\",\"initiallyMuted\":true,\"cookies\":[{\"name\":\"a\",\"value\":\"1\",\"domain\":\"play.example\",\"sameSite\":\"lax\"}]}")
+  // Focus while still opening is ignored; mute queued while cookies are in flight is applied when mounted.
+  drm_container_command(c, "{\"op\":\"focus\",\"gen\":1}")
+  t.frame()
+  t.frame()
+  let vid = drm_view_id(c)
+  debug_assert(vid != 0, "mounted after cookies")
+  debug_assert(t.browser_background_playback(vid), "background playback enabled")
+  debug_assert(t.browser_user_muted(vid), "initiallyMuted applied before first navigation")
+  debug_assert(t.browser_focus_calls(vid) == 0, "focus ignored while opening")
+
+  // Once active, focus reaches view and focus/fullscreen/audio callbacks emit words.
+  drm_container_command(c, "{\"op\":\"focus\",\"gen\":1}")
+  t.frame()
+  debug_assert(t.browser_focus_calls(vid) == 1, "focus called once active: \{t.browser_focus_calls(vid)}")
+  t.browser_set_focus(vid, true)
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmFocus") == "{\"gen\":1,\"value\":true}", "focus true: \{drm_heard_last(heard, "drmFocus")}")
+  t.browser_set_focus(vid, false)
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmFocus") == "{\"gen\":1,\"value\":false}", "focus false: \{drm_heard_last(heard, "drmFocus")}")
+
+  t.browser_set_fullscreen(vid, true)
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmFullscreen") == "{\"gen\":1,\"value\":true}", "fullscreen true: \{drm_heard_last(heard, "drmFullscreen")}")
+  t.browser_set_fullscreen(vid, false)
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmFullscreen") == "{\"gen\":1,\"value\":false}", "fullscreen false: \{drm_heard_last(heard, "drmFullscreen")}")
+
+  drm_container_command(c, "{\"op\":\"mute\",\"gen\":1,\"muted\":false}")
+  t.frame()
+  debug_assert(!t.browser_user_muted(vid), "unmuted by command")
+  drm_container_command(c, "{\"op\":\"mute\",\"gen\":99,\"muted\":true}")
+  t.frame()
+  debug_assert(!t.browser_user_muted(vid), "wrong gen mute ignored")
+
+  t.browser_set_audio_playing(vid, true)
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmPage").contains("\"audible\":true"), "audible true in drmPage: \{drm_heard_last(heard, "drmPage")}")
+  t.browser_set_audio_playing(vid, false)
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmPage").contains("\"audible\":false"), "audible false in drmPage: \{drm_heard_last(heard, "drmPage")}")
+
+  // After close, no further events.
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":1}")
+  t.frame()
+  let focus_n = drm_heard_count(heard, "drmFocus")
+  t.browser_set_focus(vid, true)
+  t.frame()
+  debug_assert(drm_heard_count(heard, "drmFocus") == focus_n, "no focus after close")
+
+  t.dispose()
+
+  // Focus while view is mounted (finish=false) but first page has not activated yet (drm_opening) is ignored.
+  let c2 = DrmContainer::new()
+  let heard2 = DrmHeard::{ words: [] }
+  let t2 = ui::Tester::tree(fn(root : view::View) -> Unit {
+    build_drm_container_surface(root, c2, fn(m : String, p : String) -> Unit { heard2.words.push((m, p)) })
+  }, w=900.0, h=600.0, platform=3, keys=3, finish=false)
+  t2.frame()
+  drm_container_command(c2, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://play2.example/\",\"partition\":\"zan-drm-av\"}")
+  t2.frame()
+  let vid2 = drm_view_id(c2)
+  debug_assert(vid2 != 0 && drm_heard_count(heard2, "drmActivated") == 0, "view mounted in opening phase")
+  drm_container_command(c2, "{\"op\":\"focus\",\"gen\":1}")
+  t2.frame()
+  debug_assert(t2.browser_focus_calls(vid2) == 0, "focus ignored while view mounted in opening phase: \{t2.browser_focus_calls(vid2)}")
+  t2.dispose()
+}
+
+test "drm container: renderer exit fails active container as renderer_exited while load failure keeps container active" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree_platform(c, 3)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://a.example/\",\"partition\":\"zan-drm-err\"}")
+  t.frame()
+  let vid1 = drm_view_id(c)
+  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":1,\"ok\":true,\"reason\":\"\"}", "gen 1 active")
+  // Regular page load error stays active, reported via drmPage.error alone.
+  t.browser_fails(vid1, "net::ERR_CONNECTION_RESET", kind=hostapi::BrowserErrorKind::LoadFailed)
+  t.frame()
+  debug_assert(drm_heard_count(heard, "drmFailed") == 0, "LoadFailed does not end active container")
+  debug_assert(drm_heard_last(heard, "drmPage").contains("\"error\":\"page_failed\"") && !drm_heard_last(heard, "drmPage").contains("ERR_CONNECTION_RESET"), "LoadFailed in drmPage without raw error text")
+  // Renderer crash ends active container with renderer_exited (never leaking raw host text in drmFailed or drmPage).
+  t.browser_fails(vid1, "secret-url-crash", kind=hostapi::BrowserErrorKind::RendererExited)
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmFailed") == "{\"gen\":1,\"reason\":\"renderer_exited\"}", "renderer_exited: \{drm_heard_last(heard, "drmFailed")}")
+  debug_assert(!drm_heard_last(heard, "drmFailed").contains("secret-url-crash"), "no raw error text leaked in drmFailed")
+  debug_assert(!drm_heard_last(heard, "drmPage").contains("secret-url-crash"), "no raw error text leaked in drmPage")
+  // Browser process crash emits web_view_failed.
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":2,\"url\":\"https://b.example/\",\"partition\":\"zan-drm-err\"}")
+  t.frame()
+  let vid2 = drm_view_id(c)
+  t.browser_fails(vid2, "browser-proc-died", kind=hostapi::BrowserErrorKind::BrowserExited)
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmFailed") == "{\"gen\":2,\"reason\":\"web_view_failed\"}", "web_view_failed: \{drm_heard_last(heard, "drmFailed")}")
+  t.dispose()
+}
+
+test "drm container: drm_classify_key full Windows and macOS whitelist and rejection matrix" {
+  // Windows whitelist: verify exact (shortcut, key) tuple because C++ wire.cc re-classifies by `key` + mods.
+  let win_allow : Array[(Int, Int, String, String)] = [
+    (1000 + 119, ui::mod_ctrl, "close_tab", "w"),
+    (1000 + 87, ui::mod_ctrl, "close_tab", "w"),
+    (1000 + 116, ui::mod_ctrl, "new_tab", "t"),
+    (1000 + 108, ui::mod_ctrl, "focus_location", "l"),
+    (1000 + 114, ui::mod_ctrl, "reload", "r"),
+    (1000 + 114, ui::mod_ctrl | ui::mod_shift_key, "reload_bypass_cache", "r"),
+    (1000 + 43, ui::mod_ctrl, "zoom_in", "+"),
+    (1000 + 43, ui::mod_ctrl | ui::mod_shift_key, "zoom_in", "+"),
+    (1000 + 61, ui::mod_ctrl, "zoom_in", "="),
+    (1000 + 61, ui::mod_ctrl | ui::mod_shift_key, "zoom_in", "="),
+    (1000 + 45, ui::mod_ctrl, "zoom_out", "-"),
+    (1000 + 48, ui::mod_ctrl, "zoom_reset", "0"),
+    (ui::key_code_f5, 0, "reload", "F5"),
+    (ui::key_code_f5, ui::mod_ctrl, "reload_bypass_cache", "F5"),
+    (ui::key_code_f5, ui::mod_shift_key, "reload_bypass_cache", "F5"),
+    (ui::key_tab, ui::mod_ctrl, "next_tab", "Tab"),
+    (ui::key_tab, ui::mod_ctrl | ui::mod_shift_key, "prev_tab", "Tab"),
+    (ui::key_code_page_down, ui::mod_ctrl, "next_tab", "PageDown"),
+    (ui::key_code_page_up, ui::mod_ctrl, "prev_tab", "PageUp"),
+  ]
+  for row in win_allow {
+    debug_assert(drm_classify_key(row.0, row.1, false) == Some((row.2, row.3)), "win allow failed for \{row.2}/\{row.3}")
+  }
+  let win_reject : Array[(Int, Int)] = [
+    (1000 + 119, ui::mod_alt),
+    (1000 + 101, ui::mod_ctrl | ui::mod_alt),
+    (1000 + 119, ui::mod_ctrl | ui::mod_alt),
+    (1000 + 119, ui::mod_cmd),
+    (1000 + 119, ui::mod_ctrl | ui::mod_cmd),
+    (ui::key_code_f5, ui::mod_ctrl | ui::mod_shift_key),
+    (ui::key_code_page_down, ui::mod_ctrl | ui::mod_shift_key),
+    (ui::key_code_page_up, ui::mod_ctrl | ui::mod_shift_key),
+    (1000 + 99, ui::mod_ctrl),
+    (1000 + 32, 0),
+    (1000 + 119, ui::mod_ctrl | 1024),
+  ]
+  for row in win_reject {
+    debug_assert(drm_classify_key(row.0, row.1, false) is None, "win reject failed for code=\{row.0} mods=\{row.1}")
+  }
+
+  // macOS whitelist: Cmd primary + Ctrl+Tab / Ctrl+Shift+Tab; never Cmd+Tab, Option, or F5.
+  let mac_allow : Array[(Int, Int, String, String)] = [
+    (1000 + 119, ui::mod_cmd, "close_tab", "w"),
+    (1000 + 87, ui::mod_cmd, "close_tab", "w"),
+    (1000 + 116, ui::mod_cmd, "new_tab", "t"),
+    (1000 + 108, ui::mod_cmd, "focus_location", "l"),
+    (1000 + 114, ui::mod_cmd, "reload", "r"),
+    (1000 + 114, ui::mod_cmd | ui::mod_shift_key, "reload_bypass_cache", "r"),
+    (1000 + 43, ui::mod_cmd, "zoom_in", "+"),
+    (1000 + 43, ui::mod_cmd | ui::mod_shift_key, "zoom_in", "+"),
+    (1000 + 61, ui::mod_cmd, "zoom_in", "="),
+    (1000 + 61, ui::mod_cmd | ui::mod_shift_key, "zoom_in", "="),
+    (1000 + 45, ui::mod_cmd, "zoom_out", "-"),
+    (1000 + 48, ui::mod_cmd, "zoom_reset", "0"),
+    (ui::key_tab, ui::mod_ctrl, "next_tab", "Tab"),
+    (ui::key_tab, ui::mod_ctrl | ui::mod_shift_key, "prev_tab", "Tab"),
+  ]
+  for row in mac_allow {
+    debug_assert(drm_classify_key(row.0, row.1, true) == Some((row.2, row.3)), "mac allow failed for \{row.2}/\{row.3}")
+  }
+  let mac_reject : Array[(Int, Int)] = [
+    (ui::key_tab, ui::mod_cmd),
+    (ui::key_tab, ui::mod_cmd | ui::mod_ctrl),
+    (1000 + 119, ui::mod_ctrl),
+    (1000 + 119, ui::mod_alt),
+    (1000 + 119, ui::mod_cmd | ui::mod_alt),
+    (ui::key_code_f5, 0),
+    (1000 + 32, 0),
+  ]
+  for row in mac_reject {
+    debug_assert(drm_classify_key(row.0, row.1, true) is None, "mac reject failed for code=\{row.0} mods=\{row.1}")
+  }
+}
+
+test "drm container: Windows shortcut whitelist emits exact drmShortcut JSON and preserves AltGr/page keys" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree_platform(c, 3)
+  // Before any open is active, nothing is taken.
+  debug_assert(!t.page_key(1000 + 119, mods=ui::mod_ctrl), "Ctrl+W ignored when no container open")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":5,\"url\":\"https://play.example/\",\"partition\":\"zan-drm-wk\"}")
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmActivated").contains("\"ok\":true"), "active")
+
+  debug_assert(t.page_key(1000 + 119, mods=ui::mod_ctrl), "Ctrl+W taken")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":5,\"shortcut\":\"close_tab\",\"key\":\"w\",\"ctrl\":true,\"shift\":false,\"alt\":false,\"cmd\":false}", "Ctrl+W exact JSON: \{drm_heard_last(heard, "drmShortcut")}")
+  debug_assert(t.page_key(1000 + 114, mods=ui::mod_ctrl | ui::mod_shift_key), "Ctrl+Shift+R taken")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":5,\"shortcut\":\"reload_bypass_cache\",\"key\":\"r\",\"ctrl\":true,\"shift\":true,\"alt\":false,\"cmd\":false}", "Ctrl+Shift+R exact JSON")
+  debug_assert(t.page_key(ui::key_code_f5, mods=0), "F5 taken")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":5,\"shortcut\":\"reload\",\"key\":\"F5\",\"ctrl\":false,\"shift\":false,\"alt\":false,\"cmd\":false}", "F5 exact JSON")
+  debug_assert(t.page_key(ui::key_code_f5, mods=ui::mod_shift_key), "Shift+F5 taken")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":5,\"shortcut\":\"reload_bypass_cache\",\"key\":\"F5\",\"ctrl\":false,\"shift\":true,\"alt\":false,\"cmd\":false}", "Shift+F5 exact JSON")
+  debug_assert(t.page_key(ui::key_tab, mods=ui::mod_ctrl), "Ctrl+Tab taken")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":5,\"shortcut\":\"next_tab\",\"key\":\"Tab\",\"ctrl\":true,\"shift\":false,\"alt\":false,\"cmd\":false}", "Ctrl+Tab exact JSON")
+  debug_assert(t.page_key(ui::key_tab, mods=ui::mod_ctrl | ui::mod_shift_key), "Ctrl+Shift+Tab taken")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":5,\"shortcut\":\"prev_tab\",\"key\":\"Tab\",\"ctrl\":true,\"shift\":true,\"alt\":false,\"cmd\":false}", "Ctrl+Shift+Tab exact JSON")
+  debug_assert(t.page_key(ui::key_code_page_down, mods=ui::mod_ctrl), "Ctrl+PageDown taken")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":5,\"shortcut\":\"next_tab\",\"key\":\"PageDown\",\"ctrl\":true,\"shift\":false,\"alt\":false,\"cmd\":false}", "Ctrl+PageDown exact JSON")
+  debug_assert(t.page_key(ui::key_code_page_up, mods=ui::mod_ctrl), "Ctrl+PageUp taken")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":5,\"shortcut\":\"prev_tab\",\"key\":\"PageUp\",\"ctrl\":true,\"shift\":false,\"alt\":false,\"cmd\":false}", "Ctrl+PageUp exact JSON")
+
+  let before_non_chrome = drm_heard_count(heard, "drmShortcut")
+  // Keys that enter the window key handler on Windows but must stay with the page (AltGr, Ctrl+C, Ctrl+Shift+F5, Win+W).
+  debug_assert(!t.page_key(1000 + 101, mods=ui::mod_ctrl | ui::mod_alt), "AltGr Ctrl+Alt+E left to page")
+  debug_assert(!t.page_key(1000 + 119, mods=ui::mod_ctrl | ui::mod_alt), "Ctrl+Alt+W left to page")
+  debug_assert(!t.page_key(1000 + 99, mods=ui::mod_ctrl), "Ctrl+C left to page")
+  debug_assert(!t.page_key(ui::key_code_f5, mods=ui::mod_ctrl | ui::mod_shift_key), "Ctrl+Shift+F5 left to page")
+  debug_assert(!t.page_key(1000 + 119, mods=ui::mod_cmd), "Win+W left to page")
+  debug_assert(drm_heard_count(heard, "drmShortcut") == before_non_chrome, "no shortcut emitted for page/AltGr keys")
+
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":5}")
+  t.frame()
+  debug_assert(!t.page_key(1000 + 119, mods=ui::mod_ctrl), "Ctrl+W ignored after close")
+  t.dispose()
+}
+
+test "drm container: macOS shortcut whitelist emits exact drmShortcut JSON and leaves Cmd+Tab to OS" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree_platform(c, 0)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://play.example/\",\"partition\":\"zan-drm-mk\"}")
+  t.frame()
+  debug_assert(t.page_key(1000 + 119, mods=ui::mod_cmd), "Cmd+W taken on macOS")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":1,\"shortcut\":\"close_tab\",\"key\":\"w\",\"ctrl\":false,\"shift\":false,\"alt\":false,\"cmd\":true}", "Cmd+W exact JSON: \{drm_heard_last(heard, "drmShortcut")}")
+  debug_assert(t.page_key(1000 + 108, mods=ui::mod_cmd), "Cmd+L taken on macOS")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":1,\"shortcut\":\"focus_location\",\"key\":\"l\",\"ctrl\":false,\"shift\":false,\"alt\":false,\"cmd\":true}", "Cmd+L exact JSON")
+  debug_assert(t.page_key(ui::key_tab, mods=ui::mod_ctrl), "Ctrl+Tab taken on macOS")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":1,\"shortcut\":\"next_tab\",\"key\":\"Tab\",\"ctrl\":true,\"shift\":false,\"alt\":false,\"cmd\":false}", "Ctrl+Tab exact JSON: \{drm_heard_last(heard, "drmShortcut")}")
+  debug_assert(t.page_key(ui::key_tab, mods=ui::mod_ctrl | ui::mod_shift_key), "Ctrl+Shift+Tab taken on macOS")
+  debug_assert(drm_heard_last(heard, "drmShortcut") == "{\"gen\":1,\"shortcut\":\"prev_tab\",\"key\":\"Tab\",\"ctrl\":true,\"shift\":true,\"alt\":false,\"cmd\":false}", "Ctrl+Shift+Tab exact JSON")
+  debug_assert(!t.page_key(ui::key_tab, mods=ui::mod_cmd), "Cmd+Tab never intercepted on macOS")
+  debug_assert(!t.page_key(1000 + 119, mods=ui::mod_ctrl), "Ctrl+W left to page on macOS")
+  debug_assert(!t.page_key(1000 + 119, mods=ui::mod_cmd | ui::mod_alt), "Cmd+Option+W left alone")
+  debug_assert(!t.page_key(ui::key_code_f5, mods=0), "F5 left to page on macOS")
+  t.dispose()
+}
+
+test "drm container: 4-step pre-open cookie read/delete/write/readback, dropPartition, and active reportCookies" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree_platform(c, 3)
+
+  // Empty partition is refused for cookie ops and ignored by dropPartition.
+  drm_container_command(c, "{\"op\":\"readCookiesForUrl\",\"gen\":1,\"reqId\":1,\"partition\":\"\",\"persistent\":true,\"url\":\"https://stream.example/\"}")
+  debug_assert(drm_heard_last(heard, "drmCookiesRead") == "{\"gen\":1,\"reqId\":1,\"ok\":false,\"cookies\":[]}", "empty partition refused")
+  drm_container_command(c, "{\"op\":\"dropPartition\",\"partition\":\"\"}")
+  debug_assert(t.browser_drops().length() == 0, "default partition never dropped")
+
+  // Pre-open write -> read (normalizes domain/partitionSite & caches id) -> delete -> readback empty -> open(cookies:[]).
+  drm_container_command(c, "{\"op\":\"writeCookies\",\"gen\":1,\"reqId\":2,\"partition\":\"zan-drm-r1\",\"persistent\":true,\"cookies\":[{\"name\":\"sid\",\"value\":\"s-val\",\"domain\":\"stream.example\",\"hostOnly\":true,\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"expires\":0,\"sameSite\":\"unspecified\"},{\"name\":\"dom\",\"value\":\"d-val\",\"domain\":\"stream.example\",\"hostOnly\":false,\"path\":\"/\",\"secure\":true,\"httpOnly\":false,\"expires\":1893456000,\"sameSite\":\"lax\",\"partitionSite\":\"stream.example\",\"partitionCrossSiteAncestor\":false}]}")
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmCookiesWritten") == "{\"gen\":1,\"reqId\":2,\"ok\":true,\"statuses\":[\"written\",\"written\"]}", "write statuses: \{drm_heard_last(heard, "drmCookiesWritten")}")
+
+  // Omitting includeValues defaults to false (fail-closed: secret value omitted).
+  drm_container_command(c, "{\"op\":\"readCookiesForUrl\",\"gen\":1,\"reqId\":30,\"partition\":\"zan-drm-r1\",\"persistent\":true,\"url\":\"https://stream.example/watch\"}")
+  t.frame()
+  let read_default = drm_heard_last(heard, "drmCookiesRead")
+  debug_assert(read_default.contains("\"reqId\":30") && !read_default.contains("s-val") && read_default.contains("\"value\":\"\""), "omitted includeValues defaults false: \{read_default}")
+
+  drm_container_command(c, "{\"op\":\"readCookiesForUrl\",\"gen\":1,\"reqId\":3,\"partition\":\"zan-drm-r1\",\"persistent\":true,\"url\":\"https://stream.example/watch\",\"includeValues\":true}")
+  t.frame()
+  let read1 = drm_heard_last(heard, "drmCookiesRead")
+  debug_assert(read1.contains("\"reqId\":3") && read1.contains("\"ok\":true"), "read1 ok: \{read1}")
+  debug_assert(read1.contains("\"name\":\"sid\"") && read1.contains("\"value\":\"s-val\"") && read1.contains("\"sameSite\":\"unspecified\""), "sid read back: \{read1}")
+  debug_assert(read1.contains("\"name\":\"dom\"") && read1.contains("\"domain\":\"stream.example\"") && read1.contains("\"hostOnly\":false") && read1.contains("\"partitionSite\":\"stream.example\""), "dom normalized bare domain & partitionSite: \{read1}")
+
+  // Delete 1 existing cookie + 1 absent cookie; verify per-item status ordering.
+  drm_container_command(c, "{\"op\":\"deleteCookies\",\"gen\":1,\"reqId\":4,\"partition\":\"zan-drm-r1\",\"persistent\":true,\"cookies\":[{\"name\":\"dom\",\"domain\":\"stream.example\",\"hostOnly\":false,\"path\":\"/\",\"partitionSite\":\"stream.example\",\"partitionCrossSiteAncestor\":false},{\"name\":\"missing\",\"domain\":\"stream.example\",\"hostOnly\":true,\"path\":\"/\"}]}")
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmCookiesDeleted") == "{\"gen\":1,\"reqId\":4,\"ok\":true,\"statuses\":[\"deleted\",\"wasAbsent\"]}", "delete statuses: \{drm_heard_last(heard, "drmCookiesDeleted")}")
+
+  // Readback confirms only sid remains.
+  drm_container_command(c, "{\"op\":\"readCookiesForUrl\",\"gen\":1,\"reqId\":5,\"partition\":\"zan-drm-r1\",\"persistent\":true,\"url\":\"https://stream.example/watch\",\"includeValues\":true}")
+  t.frame()
+  let read2 = drm_heard_last(heard, "drmCookiesRead")
+  debug_assert(read2.contains("\"name\":\"sid\"") && !read2.contains("\"name\":\"dom\""), "dom deleted, sid kept: \{read2}")
+
+  // Open with reportCookies=false ignores reportCookies command; open with reportCookies=true emits drmCookiesChanged.
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://stream.example/watch\",\"partition\":\"zan-drm-r1\",\"persistent\":true,\"reportCookies\":false,\"cookies\":[]}")
+  t.frame()
+  debug_assert(drm_view_id(c) != 0 && drm_heard_last(heard, "drmActivated") == "{\"gen\":1,\"ok\":true,\"reason\":\"\"}", "opened cleanly after reconcile")
+  let changed_before = drm_heard_count(heard, "drmCookiesChanged")
+  drm_container_command(c, "{\"op\":\"reportCookies\",\"gen\":1,\"url\":\"https://stream.example/watch\"}")
+  t.frame()
+  debug_assert(drm_heard_count(heard, "drmCookiesChanged") == changed_before, "reportCookies ignored when open.report_cookies is false")
+
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":2,\"url\":\"https://stream.example/watch\",\"partition\":\"zan-drm-r1\",\"persistent\":true,\"reportCookies\":true,\"cookies\":[]}")
+  t.frame()
+  t.frame()
+  drm_container_command(c, "{\"op\":\"reportCookies\",\"gen\":2,\"url\":\"https://stream.example/watch\"}")
+  t.frame()
+  let changed = drm_heard_last(heard, "drmCookiesChanged")
+  debug_assert(changed.contains("\"gen\":2") && changed.contains("\"url\":\"https://stream.example/watch\"") && changed.contains("\"name\":\"sid\""), "drmCookiesChanged: \{changed}")
+
+  // dropPartition refuses persistent and unknown partitions, and drops observed ephemeral partitions only.
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":2}")
+  t.frame()
+  drm_container_command(c, "{\"op\":\"dropPartition\",\"partition\":\"zan-drm-r1\"}")
+  drm_container_command(c, "{\"op\":\"dropPartition\",\"partition\":\"zan-drm-unknown\"}")
+  debug_assert(t.browser_drops().length() == 0, "persistent and unknown partitions never dropped")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":3,\"url\":\"https://stream.example/watch\",\"partition\":\"zan-drm-priv-9\",\"persistent\":false,\"cookies\":[]}")
+  t.frame()
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":3}")
+  t.frame()
+  drm_container_command(c, "{\"op\":\"dropPartition\",\"partition\":\"zan-drm-priv-9\"}")
+  debug_assert(t.browser_drops().length() == 1 && t.browser_drops()[0] == "zan-drm-priv-9", "observed ephemeral partition dropped")
+  t.dispose()
+}
+
+
+test "drm container: cross-site ancestor flag preserved for host safety net, includeValues=false omits secrets, and reportCookies emits on load finish" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree_platform(c, 3)
+
+  drm_container_command(c, "{\"op\":\"writeCookies\",\"gen\":1,\"reqId\":10,\"partition\":\"zan-drm-xs\",\"persistent\":false,\"cookies\":[{\"name\":\"xs\",\"value\":\"top-secret-99\",\"domain\":\"embed.example\",\"hostOnly\":true,\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"expires\":0,\"sameSite\":\"none\",\"partitionSite\":\"top.example\",\"partitionCrossSiteAncestor\":true}]}")
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmCookiesWritten") == "{\"gen\":1,\"reqId\":10,\"ok\":true,\"statuses\":[\"written\"]}", "xs written")
+
+  // Read with includeValues=false omits secret value while preserving partitionCrossSiteAncestor=true.
+  drm_container_command(c, "{\"op\":\"readCookiesForUrl\",\"gen\":1,\"reqId\":11,\"partition\":\"zan-drm-xs\",\"persistent\":false,\"url\":\"https://embed.example/\",\"includeValues\":false}")
+  t.frame()
+  let meta = drm_heard_last(heard, "drmCookiesRead")
+  debug_assert(meta.contains("\"partitionSite\":\"top.example\"") && meta.contains("\"partitionCrossSiteAncestor\":true"), "cross-site ancestor preserved: \{meta}")
+  debug_assert(!meta.contains("top-secret-99") && meta.contains("\"value\":\"\""), "includeValues=false omits secret value: \{meta}")
+
+  // Open with reportCookies=true; initial load finish and each subsequent loading true->false emit drmCookiesChanged.
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://embed.example/\",\"partition\":\"zan-drm-xs\",\"persistent\":false,\"reportCookies\":true,\"cookies\":[]}")
+  t.frame()
+  t.frame()
+  let vid = drm_view_id(c)
+  debug_assert(drm_heard_count(heard, "drmCookiesChanged") == 1, "initial load finish reported cookies once: \{drm_heard_count(heard, "drmCookiesChanged")}")
+  t.browser_page(vid, loading=true)
+  t.frame()
+  debug_assert(drm_heard_count(heard, "drmCookiesChanged") == 1, "loading=true does not re-report")
+  t.browser_page(vid, loading=false)
+  t.frame()
+  t.frame()
+  debug_assert(drm_heard_count(heard, "drmCookiesChanged") == 2, "second load finish reported cookies: \{drm_heard_count(heard, "drmCookiesChanged")}")
+  debug_assert(drm_heard_last(heard, "drmCookiesChanged").contains("\"name\":\"xs\""), "drmCookiesChanged carries cookie")
+
+  // bypassCache reload reaches view.
+  let reloads0 = t.browser_reloads(vid)
+  drm_container_command(c, "{\"op\":\"reload\",\"gen\":1,\"bypassCache\":true}")
+  t.frame()
+  debug_assert(t.browser_reloads(vid) == reloads0 + 1, "reload with bypassCache reached view")
+  t.dispose()
+}
+
+
+test "drm container: forget() suppresses in-flight pre-open cookie callbacks even when live == 0" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree_platform(c, 3)
+  // Start pre-open cookie ops while c.live == 0 (no open sent yet), then Invar closes the surface via forget().
+  drm_container_command(c, "{\"op\":\"readCookiesForUrl\",\"gen\":1,\"reqId\":1,\"partition\":\"zan-drm-fg\",\"persistent\":true,\"url\":\"https://stream.example/watch\",\"includeValues\":true}")
+  drm_container_command(c, "{\"op\":\"writeCookies\",\"gen\":1,\"reqId\":2,\"partition\":\"zan-drm-fg\",\"persistent\":true,\"cookies\":[{\"name\":\"k\",\"value\":\"v\",\"domain\":\"stream.example\",\"hostOnly\":true,\"path\":\"/\",\"sameSite\":\"lax\"}]}")
+  drm_container_command(c, "{\"op\":\"deleteCookies\",\"gen\":1,\"reqId\":3,\"partition\":\"zan-drm-fg\",\"persistent\":true,\"cookies\":[{\"name\":\"k\",\"domain\":\"stream.example\",\"hostOnly\":true,\"path\":\"/\"}]}")
+  c.forget()
+  t.frame()
+  t.frame()
+  debug_assert(drm_heard_count(heard, "drmCookiesRead") == 0, "forget() suppressed pre-open drmCookiesRead")
+  debug_assert(drm_heard_count(heard, "drmCookiesWritten") == 0, "forget() suppressed pre-open drmCookiesWritten")
+  debug_assert(drm_heard_count(heard, "drmCookiesDeleted") == 0, "forget() suppressed pre-open drmCookiesDeleted")
+  t.dispose()
+}
+
+test "drm container: stale cookie callbacks suppressed across close, newer open, and ended same-gen open" {
+  let c = DrmContainer::new()
+  let (t, heard) = drm_test_tree_platform(c, 3)
+
+  // 1. Pre-open read, write, and delete callbacks arriving after close(gen=1) are all suppressed.
+  drm_container_command(c, "{\"op\":\"readCookiesForUrl\",\"gen\":1,\"reqId\":1,\"partition\":\"zan-drm-st\",\"persistent\":true,\"url\":\"https://stream.example/\",\"includeValues\":true}")
+  drm_container_command(c, "{\"op\":\"writeCookies\",\"gen\":1,\"reqId\":2,\"partition\":\"zan-drm-st\",\"persistent\":true,\"cookies\":[{\"name\":\"a\",\"value\":\"1\",\"domain\":\"stream.example\",\"hostOnly\":true,\"path\":\"/\",\"sameSite\":\"lax\"}]}")
+  drm_container_command(c, "{\"op\":\"deleteCookies\",\"gen\":1,\"reqId\":3,\"partition\":\"zan-drm-st\",\"persistent\":true,\"cookies\":[{\"name\":\"a\",\"domain\":\"stream.example\",\"hostOnly\":true,\"path\":\"/\"}]}")
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":1}")
+  t.frame()
+  debug_assert(drm_heard_count(heard, "drmCookiesRead") == 0, "close suppressed pre-open read")
+  debug_assert(drm_heard_count(heard, "drmCookiesWritten") == 0, "close suppressed pre-open write")
+  debug_assert(drm_heard_count(heard, "drmCookiesDeleted") == 0, "close suppressed pre-open delete")
+
+  // 2. Pre-open read, write, and delete for gen=2 superseded by newer open(gen=3) (gen < self.gen) are all suppressed.
+  drm_container_command(c, "{\"op\":\"readCookiesForUrl\",\"gen\":2,\"reqId\":4,\"partition\":\"zan-drm-st\",\"persistent\":true,\"url\":\"https://stream.example/\",\"includeValues\":true}")
+  drm_container_command(c, "{\"op\":\"writeCookies\",\"gen\":2,\"reqId\":5,\"partition\":\"zan-drm-st\",\"persistent\":true,\"cookies\":[{\"name\":\"b\",\"value\":\"2\",\"domain\":\"stream.example\",\"hostOnly\":true,\"path\":\"/\",\"sameSite\":\"lax\"}]}")
+  drm_container_command(c, "{\"op\":\"deleteCookies\",\"gen\":2,\"reqId\":6,\"partition\":\"zan-drm-st\",\"persistent\":true,\"cookies\":[{\"name\":\"b\",\"domain\":\"stream.example\",\"hostOnly\":true,\"path\":\"/\"}]}")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":3,\"url\":\"https://stream.example/\",\"partition\":\"zan-drm-st\",\"persistent\":true,\"cookies\":[]}")
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":3,\"ok\":true,\"reason\":\"\"}", "gen 3 activated")
+  debug_assert(drm_heard_count(heard, "drmCookiesRead") == 0, "newer open suppressed superseded gen 2 read")
+  debug_assert(drm_heard_count(heard, "drmCookiesWritten") == 0, "newer open suppressed superseded gen 2 write")
+  debug_assert(drm_heard_count(heard, "drmCookiesDeleted") == 0, "newer open suppressed superseded gen 2 delete")
+
+  // 3. Same-gen open(gen=4) that fails synchronously (drm_ended) suppresses in-flight gen=4 cookie callbacks.
+  drm_container_command(c, "{\"op\":\"readCookiesForUrl\",\"gen\":4,\"reqId\":7,\"partition\":\"zan-drm-st\",\"persistent\":true,\"url\":\"https://stream.example/\",\"includeValues\":true}")
+  drm_container_command(c, "{\"op\":\"writeCookies\",\"gen\":4,\"reqId\":8,\"partition\":\"zan-drm-st\",\"persistent\":true,\"cookies\":[{\"name\":\"c\",\"value\":\"3\",\"domain\":\"stream.example\",\"hostOnly\":true,\"path\":\"/\",\"sameSite\":\"lax\"}]}")
+  drm_container_command(c, "{\"op\":\"deleteCookies\",\"gen\":4,\"reqId\":9,\"partition\":\"zan-drm-st\",\"persistent\":true,\"cookies\":[{\"name\":\"c\",\"domain\":\"stream.example\",\"hostOnly\":true,\"path\":\"/\"}]}")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":4,\"url\":\"https://stream.example/\",\"partition\":\"\"}")
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":4,\"ok\":false,\"reason\":\"no_partition\"}", "gen 4 failed synchronously")
+  debug_assert(drm_heard_count(heard, "drmCookiesRead") == 0, "failed same-gen open suppressed read")
+  debug_assert(drm_heard_count(heard, "drmCookiesWritten") == 0, "failed same-gen open suppressed write")
+  debug_assert(drm_heard_count(heard, "drmCookiesDeleted") == 0, "failed same-gen open suppressed delete")
+
+  // 4. Crashed active open(gen=5) also rejects subsequent cookie ops for gen=5.
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":5,\"url\":\"https://stream.example/\",\"partition\":\"zan-drm-st\",\"persistent\":true,\"cookies\":[]}")
+  t.frame()
+  let vid5 = drm_view_id(c)
+  t.browser_fails(vid5, "crash", kind=hostapi::BrowserErrorKind::RendererExited)
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmFailed") == "{\"gen\":5,\"reason\":\"renderer_exited\"}", "gen 5 crashed")
+  drm_container_command(c, "{\"op\":\"readCookiesForUrl\",\"gen\":5,\"reqId\":10,\"partition\":\"zan-drm-st\",\"persistent\":true,\"url\":\"https://stream.example/\",\"includeValues\":true}")
+  t.frame()
+  debug_assert(drm_heard_count(heard, "drmCookiesRead") == 0, "crashed open rejects cookie ops for its gen")
+
+  // 5. Partitioned cookie with empty/scheme-only top_level_site fails closed instead of becoming unpartitioned.
+  let bad_pk = hostapi::BrowserCookie::new(
+    "p",
+    "v",
+    "embed.example",
+    path="/",
+    host_only=true,
+    secure=true,
+    http_only=true,
+    expires_unix_sec=0.0,
+    same_site="none",
+    partition_key=hostapi::BrowserCookiePartitionKey::{ top_level_site: "https://", cross_site_ancestor: false },
+  )
+  let bad_wire = drm_cookie_wire_of(bad_pk, false)
+  debug_assert(bad_wire.partitionSite == "invalid://partition", "empty normalized partition key fails closed: \{bad_wire.partitionSite}")
   t.dispose()
 }
