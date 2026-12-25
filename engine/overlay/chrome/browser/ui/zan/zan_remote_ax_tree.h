@@ -688,6 +688,19 @@ inline RemoteAxChildDiffPlan PlanRemoteAxChildDiff(
   return plan;
 }
 
+// Whether a UIA SetFocus (`ax::mojom::Action::kFocus`) on a virtual child
+// should also move Chromium Views focus to the host `ZanRemoteInputViewWin`.
+// Overlays/dialogs (`!forward_shortcuts`) and editable text fields require
+// Views/IME focus; non-editable controls inside a sidebar
+// (`forward_shortcuts == true`) match legacy `invar` (`win_a11y.cpp`) by
+// forwarding `"focus"` to the remote tree without stealing Views focus from
+// the active webpage.
+inline constexpr bool ShouldRequestHostFocusOnRemoteAxFocus(
+    bool forward_shortcuts,
+    RemoteAxRole role) {
+  return !forward_shortcuts || role == RemoteAxRole::kTextField;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_AX_TREE_H_

@@ -54,6 +54,7 @@ class ZanRemoteInputViewWin final : public views::View,
   ~ZanRemoteInputViewWin() override;
 
   int32_t surface_id() const { return sid_; }
+  bool forward_shortcuts() const { return forward_shortcuts_; }
   void SetCursorKind(int kind) { cursor_kind_ = kind; }
   void SetTopResizePassthroughDip(int dip) {
     top_resize_passthrough_dip_ = dip > 0 ? dip : 0;
