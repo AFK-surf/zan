@@ -800,7 +800,15 @@ function assertSyncedWithRemoteMain(repo, run, env) {
   return headSha;
 }
 
-function checkHumanGcloudAuth(run, env = process.env) {
+export function isVersionCutFreeze(currentFreeze, version) {
+  const normalized = String(currentFreeze || "").trim();
+  const expected = `Cutting Zan ${version} hosts`;
+  if (normalized === expected) return true;
+  if (!normalized.startsWith(expected)) return false;
+  return normalized.slice(expected.length).trimStart().startsWith(";");
+}
+
+function checkHumanGcloudAuth(run, env = process.env, { checkToken = true } = {}) {
   for (const key of FORBIDDEN_GCLOUD_ENV_VARS) {
     if (String(env[key] || "").trim()) {
       throw new Error(`Refusing gcloud credential override env var ${key} (human gcloud auth login only; no IAM/WIF/impersonation/tokens)`);
@@ -845,15 +853,17 @@ function checkHumanGcloudAuth(run, env = process.env) {
   if (isSet(cfg?.core?.account) && String(cfg.core.account).trim() !== account) {
     throw new Error(`gcloud core.account (${cfg.core.account}) does not match active human account (${account})`);
   }
-  try {
-    const token = String(run("gcloud", ["auth", "print-access-token"], { env: gcloudEnv }) || "").trim();
-    if (!token) {
-      throw new Error("empty access token");
+  if (checkToken) {
+    try {
+      const token = String(run("gcloud", ["auth", "print-access-token"], { env: gcloudEnv }) || "").trim();
+      if (!token) {
+        throw new Error("empty access token");
+      }
+    } catch {
+      throw new Error(
+        `Active gcloud OAuth token for "${account}" is expired or unavailable. Run \`gcloud auth login\` to refresh credentials.`,
+      );
     }
-  } catch {
-    throw new Error(
-      `Active gcloud OAuth token for "${account}" is expired or unavailable. Run \`gcloud auth login\` to refresh credentials.`,
-    );
   }
   return { account, gcloudEnv };
 }
@@ -1566,7 +1576,7 @@ export async function runCutHosts(opts, deps = {}) {
       } catch (err) {
         if (!/409|already exists/i.test(`${err.stderr || ""}\n${err.message || ""}`)) throw err;
         const holder = readCurrentFreeze(repo, run, env);
-        if (holder !== freezeValue) {
+        if (!isVersionCutFreeze(holder, version)) {
           throw new Error(`Refusing cut-hosts: ZAN_ENGINE_FREEZE is already held by "${holder || "(unknown)"}" (cannot overwrite for Zan ${version})`);
         }
       }
@@ -1802,11 +1812,32 @@ export async function runPrepare(opts, deps = {}) {
         return "";
       }
     };
+    const isAncestor = (ancestorRef, descendantRef) => {
+      try {
+        execFileSync("git", ["-C", repo, "merge-base", "--is-ancestor", ancestorRef, descendantRef], {
+          encoding: "utf8",
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
     const headCommitSha = resolveRefSha("HEAD");
-    const originMainSha = resolveRefSha("refs/remotes/origin/main");
-    const checkOriginMain = Boolean(originMainSha && originMainSha !== headCommitSha);
+    const lsOut = String(run("git", ["-C", repo, "ls-remote", "origin", "refs/heads/main"], { env }) || "").trim();
+    const remoteMainSha = lsOut.split(/\s+/)[0] || "";
+    if (!/^[0-9a-f]{40}$/i.test(remoteMainSha)) {
+      throw new Error(`Failed to resolve remote refs/heads/main via git ls-remote (got ${JSON.stringify(lsOut)})`);
+    }
+    const originMainNotAncestor = Boolean(headCommitSha && !isAncestor(remoteMainSha, headCommitSha));
+    const originMainRefAvailable = Boolean(originMainNotAncestor && resolveRefSha(remoteMainSha));
 
     const allProblems = [];
+    if (originMainNotAncestor) {
+      allProblems.push(
+        `origin/main: prepare branch HEAD (${headCommitSha.slice(0, 12)}) is not based on latest origin/main (${remoteMainSha.slice(0, 12)}); fetch and rebase/merge origin/main first`,
+      );
+    }
     for (const platform of PLATFORMS) {
       const recProblems = checkRecord(repo, candidateManifest, platform);
       const rebindProblems = checkRebinding(gitBaseManifest, candidateManifest, platform);
@@ -1815,8 +1846,8 @@ export async function runPrepare(opts, deps = {}) {
         const build = candidateManifest.artifacts[platform].build;
         const gnProfile = build.gnProfile || "default";
         const drift = engineDrift(repo, build.zanCommit, "HEAD", platform, gnProfile);
-        const originDrift = checkOriginMain
-          ? engineDrift(repo, build.zanCommit, "refs/remotes/origin/main", platform, gnProfile)
+        const originDrift = originMainRefAvailable
+          ? engineDrift(repo, build.zanCommit, remoteMainSha, platform, gnProfile)
           : [];
         if (platform === deferHost) {
           deferredHosts.push({
@@ -1831,7 +1862,7 @@ export async function runPrepare(opts, deps = {}) {
           }
           if (originDrift.length > 0) {
             allProblems.push(
-              `${platform}.originMainEngineDrift: origin/main (${originMainSha.slice(0, 12)}) has advanced past HEAD (${headCommitSha.slice(0, 12)}) with ${originDrift.length} unbuilt file(s): ${originDrift.join(", ")}`,
+              `${platform}.originMainEngineDrift: origin/main (${remoteMainSha.slice(0, 12)}) has advanced past HEAD (${headCommitSha.slice(0, 12)}) with ${originDrift.length} unbuilt file(s): ${originDrift.join(", ")}`,
             );
           }
         }
@@ -1894,7 +1925,6 @@ export async function runPrepare(opts, deps = {}) {
       );
     }
 
-    const expectedFreeze = `Cutting Zan ${version} hosts`;
     if (opts.dryRun) {
       if (opts.noRerunBlocked) {
         rerunBlocked = {
@@ -1904,7 +1934,7 @@ export async function runPrepare(opts, deps = {}) {
       } else {
         try {
           const currentFreeze = readCurrentFreeze(repo, run, env);
-          if (currentFreeze === expectedFreeze) {
+          if (isVersionCutFreeze(currentFreeze, version)) {
             rerunBlocked = rerunFreezeBlockedRedlines({ repo, repoSlug, dryRun: true }, { run, env });
           } else if (currentFreeze) {
             freezePreserved = currentFreeze;
@@ -1922,7 +1952,7 @@ export async function runPrepare(opts, deps = {}) {
     } else {
       ({ lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, `prepare:${version}:${process.pid}`, () => {
         const currentFreeze = readCurrentFreeze(repo, run, env);
-        if (currentFreeze === expectedFreeze) {
+        if (isVersionCutFreeze(currentFreeze, version)) {
           run("gh", ["variable", "delete", "ZAN_ENGINE_FREEZE"], { cwd: repo, env });
           freezeCleared = true;
         } else if (currentFreeze) {
@@ -2082,10 +2112,11 @@ export async function runPublish(opts, deps = {}) {
     };
   }
 
-  // Validate gcloud account BEFORE dispatching so auth errors never mask an already-dispatched publish
+  // Validate gcloud account BEFORE dispatching so auth errors never mask an already-dispatched publish.
+  // Skip live access-token probe because revoking an already-expired OAuth credential should not block publish.
   let gcloudTarget = null;
   if (opts.revokeGcloud) {
-    gcloudTarget = checkHumanGcloudAuth(run, env);
+    gcloudTarget = checkHumanGcloudAuth(run, env, { checkToken: false });
   }
 
   run("gh", buildReleaseDispatchArgs({ publishRelease: true, reuseRunId: runId, allowChannelMismatch, rolloutPercent }), { cwd: repo, env });
