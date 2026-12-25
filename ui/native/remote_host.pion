@@ -3,7 +3,8 @@ import "hostapi"
 import "ui"
 import "view"
 
-extern "C" fn shell_parent() -> Ptr = "zan_remote_parent"
+extern "C" fn shell_parent_ptr() -> Ptr = "zan_remote_parent"
+fn shell_parent() -> hostapi::NativeHandle { unsafe { hostapi::NativeHandle::from_ptr(shell_parent_ptr()) } }
 extern "C" fn report_card(wid : Int, x : Double, y : Double, w : Double, h : Double, alpha : Int, left : Double, top : Double, right : Double, bottom : Double) -> Unit = "zan_remote_card"
 extern "C" fn set_backdrop_rect(wid : Int, side : Int, x : Double, y : Double, w : Double, h : Double, radius : Double) -> Int = "zan_remote_set_backdrop_rect"
 extern "C" fn set_backdrop_appearance(wid : Int, mode : Int) -> Int = "zan_remote_set_backdrop_appearance"
@@ -13,7 +14,7 @@ let card_reports : Map[Int, () -> Unit] = Map::new()
 
 fn watch_overlay_card(wid : Int, root : view::View, store : SidebarStore) -> Unit {
   let report = bind_overlay_card_observer(root, store, fn(x, y, w, h, alpha, left, top, right, bottom) {
-    report_card(wid, x, y, w, h, alpha, left, top, right, bottom)
+    unsafe { report_card(wid, x, y, w, h, alpha, left, top, right, bottom) }
   })
   root.owns(fn() { card_reports.remove(wid) })
   card_reports[wid] = report
@@ -33,15 +34,15 @@ fn install_shell_host() -> Unit {
     present(buf, n, r, g, b)
   }
   h.set_window_backdrop_rect = Some(fn(x, y, w, hh, radius) {
-    set_backdrop_rect(backdrop_surface_id(), 0, x, y, w, hh, radius) != 0
+    unsafe { set_backdrop_rect(backdrop_surface_id(), 0, x, y, w, hh, radius) } != 0
   })
   zan_side_backdrop.v = Some(fn(side, x, y, w, hh, radius) {
-    set_backdrop_rect(backdrop_surface_id(), side, x, y, w, hh, radius) != 0
+    unsafe { set_backdrop_rect(backdrop_surface_id(), side, x, y, w, hh, radius) } != 0
   })
   h.set_window_backdrop_appearance = Some(fn(mode) {
-    set_backdrop_appearance(backdrop_surface_id(), mode) != 0
+    unsafe { set_backdrop_appearance(backdrop_surface_id(), mode) } != 0
   })
   h.set_window_backdrop_opacity = Some(fn(opacity) {
-    set_backdrop_opacity(backdrop_surface_id(), opacity) != 0
+    unsafe { set_backdrop_opacity(backdrop_surface_id(), opacity) } != 0
   })
 }

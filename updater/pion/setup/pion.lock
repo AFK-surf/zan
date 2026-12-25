@@ -4,83 +4,83 @@ version = 1
 [[package]]
 name = "argp"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:dc9661411bec3854a90a2234c76d4ff22c3accc0"
-rev = "dc9661411bec3854a90a2234c76d4ff22c3accc0"
+ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
+rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/argp"
 
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:dc9661411bec3854a90a2234c76d4ff22c3accc0"
-rev = "dc9661411bec3854a90a2234c76d4ff22c3accc0"
+ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
+rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/base64"
 
 [[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:dc9661411bec3854a90a2234c76d4ff22c3accc0"
-rev = "dc9661411bec3854a90a2234c76d4ff22c3accc0"
+ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
+rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/crypto"
 
 [[package]]
 name = "flate"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:dc9661411bec3854a90a2234c76d4ff22c3accc0"
-rev = "dc9661411bec3854a90a2234c76d4ff22c3accc0"
+ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
+rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/flate"
 
 [[package]]
 name = "fs_ops"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "rev:82cacf32a59627e2e1136c32ce3284dd4402fdd9"
-rev = "82cacf32a59627e2e1136c32ce3284dd4402fdd9"
+ref = "tag:fs_ops-v0.4.1"
+rev = "35bbf1d846ee0b55b90666a9085a73ea581b84f4"
 subdir = "packages/fs_ops"
 
 [[package]]
 name = "strs"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:dc9661411bec3854a90a2234c76d4ff22c3accc0"
-rev = "dc9661411bec3854a90a2234c76d4ff22c3accc0"
+ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
+rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/strs"
 
 [[package]]
 name = "tar"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:dc9661411bec3854a90a2234c76d4ff22c3accc0"
-rev = "dc9661411bec3854a90a2234c76d4ff22c3accc0"
+ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
+rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/tar"
 
 [[package]]
 name = "time"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:dc9661411bec3854a90a2234c76d4ff22c3accc0"
-rev = "dc9661411bec3854a90a2234c76d4ff22c3accc0"
+ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
+rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/time"
 
 [[package]]
 name = "updater"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:dc9661411bec3854a90a2234c76d4ff22c3accc0"
-rev = "dc9661411bec3854a90a2234c76d4ff22c3accc0"
+ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
+rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/updater"
 
 [[package]]
 name = "win_ops"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "tag:win_ops-v0.4.0"
-rev = "e00cb2b476e31d906b34849038604cb3d77e3e4b"
+ref = "tag:win_ops-v0.4.1"
+rev = "35bbf1d846ee0b55b90666a9085a73ea581b84f4"
 subdir = "packages/win_ops"
 
 [[package]]
 name = "zip"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:dc9661411bec3854a90a2234c76d4ff22c3accc0"
-rev = "dc9661411bec3854a90a2234c76d4ff22c3accc0"
+ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
+rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/zip"
 
 [[package]]
 name = "zstd"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:dc9661411bec3854a90a2234c76d4ff22c3accc0"
-rev = "dc9661411bec3854a90a2234c76d4ff22c3accc0"
+ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
+rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/zstd"

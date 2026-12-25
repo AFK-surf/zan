@@ -8,4 +8,4 @@ fn install_shell_host() -> Unit {
   host::install()
   let _ = host_gpu3d::install()
 }
-fn shell_parent() -> Ptr { ptr_null() }
+fn shell_parent() -> hostapi::NativeHandle { hostapi::NativeHandle::none() }

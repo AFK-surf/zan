@@ -128,12 +128,12 @@ pub fn handle_update_cmd_native(world : World, cmd : UpdateCmd, emit : (UpdateEv
   match cmd {
     UpdateCmd::Listen => {
       let cap = 4096
-      let buf = ptr_alloc(cap.to_int64())
+      let buf = unsafe { ptr_alloc(cap.to_int64()) }
       listen_update_pipe(fn() -> Option[Bytes] {
-        let n = c_zan_stdin_read(buf, cap)
-        if n > 0 { Some(bytes_from_ptr(buf, n)) } else { None }
+        let n = unsafe { c_zan_stdin_read(buf, cap) }
+        if n > 0 { Some(unsafe { bytes_from_ptr(buf, n) }) } else { None }
       }, emit, linger=fn() -> Unit { sleep_ms(world, update_failed_linger_ms.to_int()) })
-      ptr_free(buf)
+      unsafe { ptr_free(buf) }
     }
   }
 }

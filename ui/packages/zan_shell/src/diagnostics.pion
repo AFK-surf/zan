@@ -30,7 +30,7 @@ fn diagnostic_attach(wid : Int, kind : String) -> Unit {
 }
 
 fn diagnostic_mark(s : FrameSurface, action : Int) -> Unit {
-  frame_log::mark(action)
+  unsafe { frame_log::mark(action) }
   s.action = action
   s.action_at = hostapi::now()
 }
@@ -77,7 +77,7 @@ fn diagnostic_observe(stats : ui::FrameStats) -> Unit {
   if stats.total_ms < 1.0 { return }
   guard diagnostic_surfaces.get(stats.wid) is Some(s) else { return }
   if stats.frame_at_ms < s.hz_at || stats.frame_at_ms - s.hz_at >= 500.0 {
-    s.budget = diagnostic_budget(frame_log::display_hz(stats.wid))
+    s.budget = diagnostic_budget(unsafe { frame_log::display_hz(stats.wid) })
     s.hz_at = stats.frame_at_ms
   }
   if !diagnostic_late(stats.total_ms, s.budget) { return }
@@ -85,21 +85,21 @@ fn diagnostic_observe(stats : ui::FrameStats) -> Unit {
   let elapsed = hostapi::now() - s.action_at
   let action = if elapsed >= 0.0 && elapsed <= stats.total_ms + 32.0 { s.action } else { 0 }
   let work = if stats.total_ms > 2147483.0 { 2147483000 } else { (stats.total_ms * 1000.0).round().to_int() }
-  frame_log::frame(diagnostic_frame_id.v, if action == 3 { 3 } else { s.surface }, action, work, s.budget)
+  unsafe { frame_log::frame(diagnostic_frame_id.v, if action == 3 { 3 } else { s.surface }, action, work, s.budget) }
 }
 
 fn diagnostic_begin() -> Unit {
-  frame_log::start()
+  unsafe { frame_log::start() }
   let _ = ui::on_frame_stats(diagnostic_observe)
 }
 
 fn diagnostic_detach(wid : Int) -> Unit {
   diagnostic_surfaces.remove(wid)
-  frame_log::forget(wid)
+  unsafe { frame_log::forget(wid) }
 }
 
 fn diagnostic_wait(row : view::View, sid : Int, label : signals::Signal[String], phase : signals::Signal[Int]) -> Unit {
-  let state = frame_log::state(sid)
+  let state = unsafe { frame_log::state(sid) }
   if state == 0 || state == 2 {
     let _ = row.at_moment(row.cause_at() + 50.0, fn() { diagnostic_wait(row, sid, label, phase) })
   } else {
@@ -125,19 +125,19 @@ fn build_diagnostics_row_with(g : view::View, store : SidebarStore, phase : sign
       let p = phase.get()
       if p == 1 { "Save file…" } else if p == 0 { "Preparing…" } else if p == 2 { "Saving…" } else { "Preview export" }
     }
-    let _ = tr.owns(fn() { if phase.untracked() != -2 { frame_log::forget(store.surface_id) } })
+    let _ = tr.owns(fn() { if phase.untracked() != -2 { unsafe { frame_log::forget(store.surface_id) } } })
     let _ = shell_ui::shell_settings_secondary(tr, name, fn() {
       let p = phase.untracked()
       if p == 0 || p == 2 { return }
       if p == 1 {
         phase.set(2)
-        frame_log::save(store.surface_id)
+        unsafe { frame_log::save(store.surface_id) }
       } else {
         page.set(0)
         phase.set(0)
         let ver = store.update_status.untracked().current_version
         frame_log::prepare(store.surface_id, ver, (100.0 * tr.pixel_scale()).round().to_int(),
-                           frame_log::display_hz(store.surface_id).round().to_int())
+                           unsafe { frame_log::display_hz(store.surface_id) }.round().to_int())
       }
       diagnostic_wait(tr, store.surface_id, summary, phase)
     }, text_by=name)
@@ -148,7 +148,7 @@ fn build_diagnostics_row_with(g : view::View, store : SidebarStore, phase : sign
   })
   g.show(fn() { phase.get() == 1 }, at_once=true, fn(box : view::View) -> Unit {
     let _ = box.padding((12.0, 0.0, 12.0, 10.0))
-    diagnostic_pages(box, page, frame_log::pages(store.surface_id), fn(n) { frame_log::contents(store.surface_id, n) })
+    diagnostic_pages(box, page, unsafe { frame_log::pages(store.surface_id) }, fn(n) { frame_log::contents(store.surface_id, n) })
   })
 }
 

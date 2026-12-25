@@ -918,6 +918,8 @@ int main(int argc, const char **argv) {
       sp1BtnR4 = ax_find_button(vR4, @"Space Work 1");
       return ax_find_button(vR4, @"Archived Tabs") == nil && sp1BtnR4 != nil;
     }, 5.0);
+    // (found again: one hidden and shown since, as the Library covered it, is another to who asks)
+    sp1BtnR4 = ax_find_button(vR4, @"Space Work 1");
     g_last_profile_switch[0] = '\0';
     BOOL sp1Ok = sp1BtnR4 != nil && [sp1BtnR4 accessibilityPerformPress];
     pump_until(^BOOL { return g_last_profile_switch[0] != '\0'; }, 5.0);
