@@ -39,6 +39,8 @@ let ZAN_MENU_NO_BACKDROP : (Double, Double, Double, Double, Double) = (0.0, 0.0,
 /// Lays the system's material under another rect of the window in place (1 for the card beside the window's own, 2 for
 /// the one beside that, ...), as hostapi::set_window_backdrop_rect does under its first: the host's
 /// (ui/native/remote_host.pion); none, or false, where it lays none.
+/// INFRA-WORKAROUND(invar): hostapi::set_window_backdrop_rect takes a single rect a window, so the others go past it. Exit:
+/// it takes several; this and zan_remote.m's `sides` go then.
 let zan_side_backdrop : signals::Ref[Option[(Int, Double, Double, Double, Double, Double) -> Bool]] = signals::ref_new(None)
 
 /// How many cards a window has a rect for, its own among them. (One past them is solid.)

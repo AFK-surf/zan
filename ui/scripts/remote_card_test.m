@@ -118,7 +118,39 @@ int main(void) {
     zan_remote_card(1, 420, 140, 600, 120, 0, 96, 80, 96, 100);
     assert(box.region.height == r_small.height && box.highWaterRegion.height == r_small.height);
 
+    // 10. A side card's material goes with the frame drawn with it; its frame canceled, with the next one, or without
+    //     any once the wait runs out.
+    __block int laid = 0;
+    ZanSideBackdrop *side = [ZanSideBackdrop new];
+    box.sides = [NSMutableDictionary dictionaryWithObject:side forKey:@1];
+    ZanRemoteLease frame = {.surface = 1, .serial = 7};
+    zan_side_change(side, ^{ laid++; });
+    side.serial = 7;
+    zan_side_canceled(frame);
+    assert(!laid && side.change && !side.serial);
+    side.serial = frame.serial = 8;
+    zan_side_drawn(frame);
+    assert(laid == 1 && !side.change);
+    zan_side_change(side, ^{ laid++; });
+    side.serial = frame.serial = 9;
+    zan_side_canceled(frame);
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
+    assert(laid == 2 && !side.change);
+
+    // 11. One dropped with its change still waiting is let go of.
+    __weak ZanSideBackdrop *dropped = nil;
+    @autoreleasepool {
+      ZanSideBackdrop *closing = [ZanSideBackdrop new];
+      box.sides = [NSMutableDictionary dictionaryWithObject:closing forKey:@1];
+      zan_remote_set_backdrop_rect(1, 1, 0, 0, 0, 0, 0);
+      assert(closing.change);
+      dropped = closing;
+      box.sides = nil;
+    }
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
+    assert(!dropped);
+
     boxes[1] = nil;
-    puts("REMOTE_CARD_OK high-water hold, grow, clear, invalid, shade, geometry, layout/scale and bounds resets");
+    puts("REMOTE_CARD_OK high-water hold, grow, clear, invalid, shade, geometry, layout/scale and bounds resets; side card frames");
   }
 }
