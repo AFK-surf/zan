@@ -399,15 +399,8 @@ try {
   Assert-Eq $LASTEXITCODE 0 "T15a: extract v0.5.14 updater/pion"
   # v0.5.14's own compiler builds its source and locks as they were; today's need not accept them.
   # Last build of this process, so nothing after it needs the current toolchain back.
-  $env:PION_REV = "77c3b899d52682198875f598501f08eeb0683ef9"
-  $v0514Pion = Join-Path $work "v0514-pion"
-  New-Item -ItemType Directory -Force -Path $v0514Pion | Out-Null
-  Push-Location $v0514Pion
-  try {
-    # Git's bash by path: a bare "bash" can be the WSL launcher.
-    & (Join-Path $env:ProgramFiles "Git\bin\bash.exe") ((Join-Path $repoRoot ".github\scripts\fetch-prebuilt-pion.sh") -replace '\\', '/') windows-x86_64 | Out-Host
-    Assert-Eq $LASTEXITCODE 0 "T15a: fetch v0.5.14 Pion $env:PION_REV"
-  } finally { Pop-Location }
+  $v0514Pion = $env:ZAN_V0514_PION_ROOT
+  if (-not $v0514Pion) { throw "T15a: ZAN_V0514_PION_ROOT must name the directory holding v0.5.14's .pion (updater-win-sfx in ci.yml)" }
   Use-PionToolchain $v0514Pion
   $v0514UpdaterBin = Join-Path $work "zan-updater-v0514-e2e.exe"
   & $env:PIONC build --locked (Join-Path $v0514Src "updater\pion\updater_e2e") -o $v0514UpdaterBin | Out-Host

@@ -723,6 +723,22 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      # T15a builds the v0.5.14 service with that release's own compiler. Its prebuilt package is pruned upstream in
+      # time; this action then restores it from the cache or bootstraps it from source.
+      - name: Install v0.5.14's Pion for the T15a service handoff
+        uses: ./.github/actions/setup-win-pion
+        with:
+          pion_rev: 77c3b899d52682198875f598501f08eeb0683ef9
+
+      # Out of .pion, where today's pinned toolchain goes next.
+      - name: Set v0.5.14's Pion aside
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "v0514-pion"
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Move-Item -LiteralPath .pion -Destination $dir
+          "ZAN_V0514_PION_ROOT=$dir" >> $env:GITHUB_ENV
+
       # The suite builds every Zan binary with this Pion (scripts/release/win-pion-env.ps1).
       - name: Install pinned Pion for Windows and record the CAS toolchain id
         id: deps
