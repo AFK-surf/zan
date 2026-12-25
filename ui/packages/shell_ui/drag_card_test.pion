@@ -675,3 +675,65 @@ test "Drag card prewarm empty -> first row snapshot lands directly at row height
     t.dispose()
   })
 }
+
+test "Drag card: decorative drag card exposes zero accessibility text nodes while keeping visual words" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "MDN Web Docs",
+      url: "https://developer.mozilla.org/",
+      sideways: true,
+      zone: DRAG_CARD_ZONE_OTHER_WINDOW,
+      target_window_title: "Work",
+      row_w: 225.0,
+      row_h: 36.0,
+      grab_x: 112.0,
+      grab_y: 18.0,
+    })
+    let t = card_case(state)
+    t.set_a11y(true)
+    t.draw()
+    t.frames(20, ms=16.0)
+    // Visual rendering still draws the title and target-window capsule.
+    let mut saw_title = false
+    let mut saw_capsule = false
+    for w in t.words() {
+      if w.0.contains("MDN") && w.5 > 0.5 { saw_title = true }
+      if w.0.contains("Move to") && w.5 > 0.5 { saw_capsule = true }
+    }
+    if !saw_title || !saw_capsule {
+      panic("drag card visual words must remain rendered: title=\{saw_title} capsule=\{saw_capsule}")
+    }
+    // Accessibility tree must expose zero Text or title/capsule nodes.
+    let mut leaked : Array[String] = []
+    for line in t.a11y_said().split("\n") {
+      if line == "" { continue }
+      let parts = line.split("\u{1f}")
+      if parts.length() > 9 {
+        let role = parts[3]
+        let label = parts[9]
+        if role == "Text" || label.contains("MDN") || label.contains("Move to") || label.contains("developer.mozilla.org") {
+          leaked.push("\{role}[\{label}]")
+        }
+      }
+    }
+    if leaked.length() != 0 {
+      panic("decorative drag card leaked accessibility nodes: " + leaked.join(", "))
+    }
+    // Also verify sideways without other-window capsule (where site host text mounts).
+    state.set({ ..state.get(), zone: "" })
+    t.frames(4, ms=16.0)
+    for line in t.a11y_said().split("\n") {
+      if line == "" { continue }
+      let parts = line.split("\u{1f}")
+      if parts.length() > 9 {
+        let role = parts[3]
+        let label = parts[9]
+        if role == "Text" || label.contains("MDN") || label.contains("developer.mozilla.org") {
+          panic("decorative drag card (site host state) leaked accessibility node: \{role}[\{label}]")
+        }
+      }
+    }
+    t.dispose()
+  })
+}

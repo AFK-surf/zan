@@ -696,3 +696,42 @@ test "Library Spaces columns: cross-Space fitem opens in place with target folde
     t.dispose()
   })
 }
+
+test "Library Spaces columns: tab drag overlay ghost is hidden from accessibility tree during drag" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5830, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(lib_spaces_rich_snapshot())
+    let t = lib_tester(store, 960.0)
+    t.set_a11y(true)
+    t.draw()
+    lib_cols_open(t)
+    t.frame(ms=16.0)
+    let home = t.get(view::Role::Group, label="Space Home Column")
+    let (bx, by, bw, bh) = t.get(view::Role::Button, label="Beta", within=home).rect
+    let (ax, ay, aw, _) = t.get(view::Role::Button, label="Alpha", within=home).rect
+    let count_beta_text = fn() -> Int {
+      let mut texts = 0
+      for line in t.a11y_said().split("\n") {
+        if line == "" { continue }
+        let parts = line.split("\u{1f}")
+        if parts.length() > 9 && parts[3] == "Text" && parts[9] == "Beta" {
+          texts += 1
+        }
+      }
+      texts
+    }
+    debug_assert(count_beta_text() == 0, "before drag: expected 0 Beta Text nodes, got \{count_beta_text()}")
+    // Start dragging Beta upward toward Alpha so zan_lib_tab_drag_overlay mounts its ghost pill.
+    t.move_to(bx + bw * 0.5, by + bh * 0.5)
+    t.press_at(bx + bw * 0.5, by + bh * 0.5)
+    t.hold_move(ax + aw * 0.5, ay + 4.0)
+    t.frames(2, ms=16.0)
+    let during_texts = count_beta_text()
+    debug_assert(during_texts == 0, "during library tab drag: expected 0 Beta Text ghost nodes, got \{during_texts}")
+    t.release(ax + aw * 0.5, ay + 4.0)
+    t.run_for(200.0)
+    debug_assert(count_beta_text() == 0, "after library tab drag: expected 0 Beta Text nodes, got \{count_beta_text()}")
+    t.dispose()
+  })
+}

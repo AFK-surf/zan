@@ -1641,3 +1641,63 @@ test "Live reorder: dual-window active drag cancel in Window B (tab deletion and
     }
   })
 }
+
+test "Live reorder: tab drag ghost is hidden from accessibility tree during drag and 135ms landing" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(
+      calls,
+      [sd_tab(1, "Profile smoke"), sd_tab(2, "Tab actions fixture"), sd_tab(3, "Gamma")],
+      active=2,
+      host_back=false,
+    )
+    let t = sd_tree(st)
+    t.set_a11y(true)
+    t.frame(ms=16.0)
+    let assert_unique_a11y = fn(phase : String) -> Unit {
+      let mut total = 0
+      let mut buttons = 0
+      let mut texts = 0
+      for line in t.a11y_said().split("\n") {
+        if line == "" { continue }
+        let parts = line.split("\u{1f}")
+        if parts.length() > 9 && parts[9] == "Tab actions fixture" {
+          total += 1
+          if parts[3] == "Button" { buttons += 1 }
+          if parts[3] == "Text" { texts += 1 }
+        }
+      }
+      debug_assert(
+        total == 1 && buttons == 1 && texts == 0,
+        "\{phase}: expected exactly 1 a11y node (Button) for 'Tab actions fixture', got total=\{total} buttons=\{buttons} texts=\{texts}",
+      )
+    }
+
+    assert_unique_a11y("before drag")
+    let (sx, sy) = sd_at(t, "Tab actions fixture", 0.4, 0.5)
+    let (px, py) = sd_at(t, "Profile smoke", 0.5, 0.1)
+    let dt60 = 1000.0 / 60.0
+
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(px, py)
+    t.frame(ms=dt60)
+    debug_assert(shell_ui::shell_tab_drag_active(), "tab drag must be active")
+    assert_unique_a11y("during active drag")
+
+    // Release while offset so the 135ms MO_LAND_MS landing flight runs with ghost still mounted.
+    t.release(px, py)
+    t.frame(ms=dt60)
+    debug_assert(shell_ui::shell_tab_landing(), "frame 1 after release must be in 135ms landing animation")
+    assert_unique_a11y("during 135ms landing frame 1")
+
+    t.run_for(60.0)
+    debug_assert(shell_ui::shell_tab_landing(), "mid-landing at ~76ms must still be in landing animation")
+    assert_unique_a11y("during 135ms landing mid-flight")
+
+    t.run_for(200.0)
+    debug_assert(!shell_ui::shell_tab_landing(), "landing must finish after 135ms")
+    assert_unique_a11y("after landing")
+    t.dispose()
+  })
+}
