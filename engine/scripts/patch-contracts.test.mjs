@@ -2022,3 +2022,330 @@ test("removing or weakening Mixed DRM Tab command hooks fails the contract", () 
     assert.throws(() => assertMixedDrmTabHooksContract(p, v, c), assert.AssertionError);
   }
 });
+
+function assertDrmEmeFailureSignalContract(
+  observerHdr,
+  binders,
+  proxyH,
+  proxyCc,
+  metricsH,
+  metricsCc,
+  helperH,
+  helperCc,
+) {
+  // 1. EligibleDrmEmeWebContents enforces active, live (non-crashed), non-ad,
+  // primary-page, observer-attached, and same-site subframe guards; Notify copies callback.
+  const eligible = squash(after(observerHdr, "EligibleDrmEmeWebContents("));
+  inOrder(
+    eligible,
+    "!rfh || !rfh->IsActive() || !rfh->IsRenderFrameLive() || rfh->IsAdFrame()",
+    "HasDrmEmeObserverHost(wc)",
+  );
+  inOrder(eligible, "HasDrmEmeObserverHost(wc)", "rfh->GetOutermostMainFrame() != primary_main");
+  inOrder(
+    eligible,
+    "frame_origin.opaque() || main_origin.opaque()",
+    "net::SchemefulSite(frame_origin) != net::SchemefulSite(main_origin)",
+  );
+  const notify = after(observerHdr, "void NotifyDrmEmeObserver(");
+  inOrder(notify, "auto cb = host->on_signal;", "cb.Run(signal);");
+
+  // 2. browser_interface_binders replaces RenderFrameHostImpl binding with
+  // BindZanMediaMetricsProvider, preserving full upstream parity (save_stats_cb,
+  // is_shutting_down_cb, auto_pip_reason_cb, incognito, top_frame, source_id)
+  // and capturing navigation serial on kStarted.
+  assert.ok(binders.includes('#include "content/public/browser/zan_drm_eme_observer.h"'));
+  assert.ok(binders.includes("map->Add<media::mojom::MediaMetricsProvider>(&BindZanMediaMetricsProvider);"));
+  const binderFn = squash(after(binders, "void BindZanMediaMetricsProvider(").split("template <auto Method")[0]);
+  assert.ok(
+    binderFn.includes(
+      "save_stats_cb = rfh->GetSiteInstance() ->GetBrowserContext() ->GetVideoDecodePerfHistory() ->GetSaveCallback();",
+    ),
+    "save_stats_cb parity",
+  );
+  assert.ok(
+    binderFn.includes(
+      "if (GetContentClient()->browser()->IsShuttingDown()) { return true; } return !weak_rfh || weak_rfh->GetLifecycleState() == RenderFrameHost::LifecycleState::kPendingDeletion;",
+    ),
+    "is_shutting_down_cb parity",
+  );
+  assert.ok(
+    binderFn.includes("return weak_rfh->delegate()->GetAutoPipInfo().auto_pip_reason;"),
+    "auto_pip_reason_cb parity",
+  );
+  assert.ok(
+    binderFn.includes(
+      "GetUserBrowserContext(*rfh)->IsOffTheRecord() ? media::MediaMetricsProvider::BrowsingMode::kIncognito : media::MediaMetricsProvider::BrowsingMode::kNormal",
+    ),
+    "incognito parity",
+  );
+  assert.ok(
+    binderFn.includes(
+      "rfh->IsOutermostMainFrame() ? media::MediaMetricsProvider::FrameStatus::kTopFrame : media::MediaMetricsProvider::FrameStatus::kNotTopFrame",
+    ),
+    "top_frame parity",
+  );
+  assert.ok(
+    binderFn.includes(
+      "rfh->GetPage().last_main_document_source_id(), std::move(save_stats_cb), std::move(is_shutting_down_cb), std::move(auto_pip_reason_cb), std::move(receiver), std::move(eme_signal_cb)",
+    ),
+    "Create() argument parity",
+  );
+  inOrder(binderFn, "zan::EligibleDrmEmeWebContents(RenderFrameHost::FromID(rfh_id))", "zan::GetDrmEmeNavigationSerial(wc)");
+  inOrder(binderFn, "if (*captured_serial == 0)", "zan::NotifyDrmEmeObserver(wc, signal)");
+  for (const kind of ["kPipelineError", "kWaitingForKeyStalled", "kWaitingForKeyTeardown", "kPlaybackHealthy"]) {
+    assert.ok(binderFn.includes(`zan::DrmEmeSignalKind::${kind}`), kind);
+  }
+
+  // 3. MediaInterfaceProxy wraps CreateCdm once, invokes original_cb before
+  // forwarding full kCdmCreationResult (cdm_created + status_code) to Zan
+  // policy (no status-code branching in patch), and retries via CreateCdmInternal.
+  assert.ok(proxyH.includes("void CreateCdmInternal("));
+  const createCdm = squash(
+    after(proxyCc, "void MediaInterfaceProxy::CreateCdm(").split("void MediaInterfaceProxy::CreateCdmInternal(")[0],
+  );
+  inOrder(createCdm, "zan::EligibleDrmEmeWebContents(&render_frame_host())", "zan::GetDrmEmeNavigationSerial(wc)");
+  inOrder(createCdm, "const bool cdm_created = static_cast<bool>(receiver);", "std::move(original_cb)");
+  inOrder(createCdm, "std::move(original_cb)", "zan::DrmEmeSignalKind::kCdmCreationResult");
+  inOrder(createCdm, "signal.status_code = static_cast<int>(status);", "signal.cdm_created = cdm_created;");
+  inOrder(createCdm, "zan::NotifyDrmEmeObserver(target_wc, signal);", "CreateCdmInternal(cdm_config, std::move(create_cdm_cb));");
+  const onCdmCreated = after(proxyCc, "void MediaInterfaceProxy::CreateCdmInternal(");
+  assert.ok(onCdmCreated.includes("CreateCdmInternal(cdm_config, std::move(callback));"));
+  assert.ok(!onCdmCreated.includes("CreateCdm(cdm_config, std::move(callback));"));
+
+  // 4. MediaMetricsProvider uses 6s stall timeout, single-source waiting-for-key
+  // gate excluding has_ever_played, emits teardown BEFORE IsInitialized/UKM
+  // early return, guards media_info_ in OnError, and reports healthy playback
+  // ONLY on SetHaveEnough and SetTimeToFirstFrame (never SetHasPlayed).
+  assert.ok(metricsH.includes("EmeSignalCallback eme_signal_cb = base::NullCallback()"));
+  assert.ok(metricsCc.includes("constexpr base::TimeDelta kEmeWaitingForKeyStallTimeout = base::Seconds(6);"));
+  const canReport = squash(
+    after(metricsCc, "bool MediaMetricsProvider::CanReportWaitingForKeyFailure() const {")
+      .split("MediaMetricsProvider::EmeSignal MediaMetricsProvider::BuildEmeSignal(")[0],
+  );
+  assert.ok(
+    canReport.includes(
+      "eme_observed_ && !eme_stall_reported_ && eme_signal_cb_ && uma_info_.is_eme && has_waiting_for_key_ && !uma_info_.has_reached_have_enough && time_to_first_frame_ == kNoTimestamp && (!media_info_.has_value() || media_info_->media_stream_type == mojom::MediaStreamType::kNone)",
+    ),
+    "CanReportWaitingForKeyFailure gate",
+  );
+  assert.ok(!canReport.includes("has_ever_played"), "has_ever_played must not block waiting-for-key");
+  const startTimer = squash(
+    after(metricsCc, "void MediaMetricsProvider::MaybeStartWaitingForKeyTimer() {")
+      .split("void MediaMetricsProvider::OnWaitingForKeyStallTimeout()")[0],
+  );
+  inOrder(startTimer, "!CanReportWaitingForKeyFailure()", "waiting_for_key_timer_.Start( FROM_HERE, kEmeWaitingForKeyStallTimeout,");
+  const onTimeout = squash(
+    after(metricsCc, "void MediaMetricsProvider::OnWaitingForKeyStallTimeout() {")
+      .split("void MediaMetricsProvider::NotifyEmePlaybackHealthy()")[0],
+  );
+  inOrder(onTimeout, "!CanReportWaitingForKeyFailure()", "EmeSignalKind::kWaitingForKeyStalled");
+  const dtor = after(metricsCc, "MediaMetricsProvider::~MediaMetricsProvider()").split("if (!IsInitialized())")[0];
+  assert.ok(dtor.includes("waiting_for_key_timer_.Stop();"));
+  assert.ok(dtor.includes("CanReportWaitingForKeyFailure()"));
+  assert.ok(dtor.includes("EmeSignalKind::kWaitingForKeyTeardown"));
+  assert.ok(dtor.includes("uma_info_.last_pipeline_status == PIPELINE_OK"));
+  const onError = after(metricsCc, "uma_info_.last_pipeline_status = status.code();").split("void MediaMetricsProvider::OnFallback(")[0];
+  inOrder(onError, "!media_info_.has_value() ||", "EmeSignalKind::kPipelineError");
+  assert.ok(!metricsCc.includes("has_ever_played"), "has_ever_played must not appear in MediaMetricsProvider patch hunks");
+  assert.ok(!metricsCc.includes("SetHasPlayed"), "SetHasPlayed must stay unpatched (must not emit kPlaybackHealthy)");
+  for (const pair of [
+    "uma_info_.has_reached_have_enough = true;\n  NotifyEmePlaybackHealthy();",
+    "time_to_first_frame_ = elapsed;\n  NotifyEmePlaybackHealthy();",
+  ]) {
+    assert.ok(metricsCc.includes(pair), pair);
+  }
+
+  // 5. ZanDrmTabHelper owns observer lifecycle, resets serial/cancels pending
+  // failure on navigation/hide/detach/destroy (including YouTube media scope
+  // switches), preserves one-shot failures across hide->show, and reports with
+  // controller_->navigation_serial().
+  assert.ok(helperH.includes("DrmEmeDeferredFailureState deferred_eme_failure_;"));
+  assert.ok(helperCc.includes("SetDrmEmeObserverHost("));
+  assert.ok(helperCc.includes("ClearDrmEmeObserverHost(web_contents());"));
+  const handleShown = squash(
+    after(helperCc, "void ZanDrmTabHelper::HandleShownChanged(bool shown) {")
+      .split("void ZanDrmTabHelper::OnDrmEmeSignal(")[0],
+  );
+  inOrder(
+    handleShown,
+    "if (!shown) { eme_defer_timer_.Stop(); deferred_eme_failure_.StashPendingOnHidden(); }",
+    "TakeHiddenOnShown(eme_signal_serial_)",
+  );
+  inOrder(handleShown, "TakeHiddenOnShown(eme_signal_serial_)", "else { CancelPendingEmeFailure(); }");
+  const setActive = after(helperCc, "void ZanDrmTabHelper::SetActiveInStrip(").split("void ZanDrmTabHelper::DidStartNavigation(")[0];
+  assert.ok(setActive.includes("HandleShownChanged(*next);"));
+  const onVis = after(helperCc, "void ZanDrmTabHelper::OnVisibilityChanged(").split("void ZanDrmTabHelper::WebContentsDestroyed(")[0];
+  assert.ok(onVis.includes("HandleShownChanged(*next);"));
+  const didFinish = squash(
+    after(helperCc, "void ZanDrmTabHelper::DidFinishNavigation(").split("void ZanDrmTabHelper::DidUpdateAudioMutingState(")[0],
+  );
+  inOrder(didFinish, "ComputeProtectedMediaScope(GurlToDrmUrl(handle->GetURL()))", "ShouldResetDrmEmeSerialOnNavigation(");
+  inOrder(didFinish, "ShouldResetDrmEmeSerialOnNavigation(", "CancelPendingEmeFailure();");
+  const onDetach = after(helperCc, "void ZanDrmTabHelper::OnDetachingFromWindow(").split("std::unique_ptr<DrmContainerHost>")[0];
+  assert.ok(onDetach.includes("CancelPendingEmeFailure();"));
+  const onSignal = after(helperCc, "void ZanDrmTabHelper::OnDrmEmeSignal(").split("void ZanDrmTabHelper::OnDeferredEmeFailureFired(")[0];
+  inOrder(onSignal, "controller_->state() != DrmTabState::kChromium", "EvaluateDrmEmeSignal(input)");
+  inOrder(onSignal, "DrmEmeSignalDecision::kDeferUntilShown", "DrmEmeSignalDecision::kDeferFailure");
+  inOrder(onSignal, "DrmEmeSignalDecision::kDeferFailure", "DrmEmeSignalDecision::kReportNow");
+  assert.ok(onSignal.includes("OnEmePlaybackFailure(controller_->navigation_serial());"), "OnDrmEmeSignal reports controller serial");
+  const onDeferred = after(helperCc, "void ZanDrmTabHelper::OnDeferredEmeFailureFired(").split("void ZanDrmTabHelper::OnPrefsChanged(")[0];
+  assert.ok(onDeferred.includes("OnEmePlaybackFailure(controller_->navigation_serial());"), "OnDeferredEmeFailureFired reports controller serial");
+}
+
+test("browser-side EME failure hooks wire MediaInterfaceProxy and MediaMetricsProvider into ZanDrmTabHelper", () => {
+  assertDrmEmeFailureSignalContract(
+    fs.readFileSync(path.join(root, "engine/overlay/content/public/browser/zan_drm_eme_observer.h"), "utf8"),
+    postImage("content/browser/browser_interface_binders.cc"),
+    postImage("content/browser/media/media_interface_proxy.h"),
+    postImage("content/browser/media/media_interface_proxy.cc"),
+    postImage("media/mojo/services/media_metrics_provider.h"),
+    postImage("media/mojo/services/media_metrics_provider.cc"),
+    overlay("zan_drm_tab_helper.h"),
+    overlay("zan_drm_tab_helper.cc"),
+  );
+});
+
+test("weakening EME frame eligibility, binder parity, stall gates, or helper cancellation fails the contract", async () => {
+  const observerHdr = fs.readFileSync(path.join(root, "engine/overlay/content/public/browser/zan_drm_eme_observer.h"), "utf8");
+  const binders = postImage("content/browser/browser_interface_binders.cc");
+  const proxyH = postImage("content/browser/media/media_interface_proxy.h");
+  const proxyCc = postImage("content/browser/media/media_interface_proxy.cc");
+  const metricsH = postImage("media/mojo/services/media_metrics_provider.h");
+  const metricsCc = postImage("media/mojo/services/media_metrics_provider.cc");
+  const helperH = overlay("zan_drm_tab_helper.h");
+  const helperCc = overlay("zan_drm_tab_helper.cc");
+
+  const cases = [
+    // 0: Drop live-frame check in EligibleDrmEmeWebContents (crashed renderer false positive)
+    [observerHdr.replace("!rfh->IsRenderFrameLive() ||", ""), binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc],
+    // 1: Drop ad check in EligibleDrmEmeWebContents
+    [observerHdr.replace("rfh->IsAdFrame()", "false"), binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc],
+    // 2: Drop same-site check in EligibleDrmEmeWebContents
+    [observerHdr.replace("net::SchemefulSite(frame_origin) != net::SchemefulSite(main_origin)", "false"), binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc],
+    // 3: Drop reentrancy callback copy in NotifyDrmEmeObserver
+    [observerHdr.replace("auto cb = host->on_signal;\n    cb.Run(signal);", "host->on_signal.Run(signal);"), binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc],
+    // 4: Drop BindZanMediaMetricsProvider registration
+    [observerHdr, binders.replace("&BindZanMediaMetricsProvider", "&RenderFrameHostImpl::BindMediaMetricsProviderReceiver"), proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc],
+    // 5: Binder incognito hardcoded kNormal
+    [observerHdr, binders.replace("media::MediaMetricsProvider::BrowsingMode::kIncognito", "media::MediaMetricsProvider::BrowsingMode::kNormal"), proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc],
+    // 6: Binder is_shutting_down inverted
+    [observerHdr, binders.replace("if (GetContentClient()->browser()->IsShuttingDown()) {\n          return true;", "if (GetContentClient()->browser()->IsShuttingDown()) {\n          return false;"), proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc],
+    // 7: Binder top_frame hardcoded kTopFrame
+    [observerHdr, binders.replace("media::MediaMetricsProvider::FrameStatus::kNotTopFrame", "media::MediaMetricsProvider::FrameStatus::kTopFrame"), proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc],
+    // 8: Binder drops save_stats_cb
+    [observerHdr, binders.replace("->GetSaveCallback();", ";"), proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc],
+    // 9: Binder drops auto_pip_reason_cb
+    [observerHdr, binders.replace("->GetAutoPipInfo().auto_pip_reason;", "->GetAutoPipInfo();"), proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc],
+    // 10: Retry calls CreateCdm instead of CreateCdmInternal (double-wrap bug)
+    [observerHdr, binders, proxyH, proxyCc.replace("CreateCdmInternal(cdm_config, std::move(callback));", "CreateCdm(cdm_config, std::move(callback));"), metricsH, metricsCc, helperH, helperCc],
+    // 11: Notify Zan BEFORE invoking original_cb in CreateCdm
+    [observerHdr, binders, proxyH, proxyCc.replace(
+      "std::move(original_cb)\n                .Run(std::move(receiver), std::move(cdm_context), status);",
+      "// moved",
+    ).replace(
+      "zan::NotifyDrmEmeObserver(target_wc, signal);",
+      "zan::NotifyDrmEmeObserver(target_wc, signal);\n              std::move(original_cb).Run(std::move(receiver), std::move(cdm_context), status);",
+    ), metricsH, metricsCc, helperH, helperCc],
+    // 12: Drop cdm_created forwarding in CreateCdm
+    [observerHdr, binders, proxyH, proxyCc.replace("signal.cdm_created = cdm_created;", ""), metricsH, metricsCc, helperH, helperCc],
+    // 13: Change stall timeout from 6s to 0s
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc.replace("base::Seconds(6)", "base::Seconds(0)"), helperH, helperCc],
+    // 14: Drop playback-progress gate from CanReportWaitingForKeyFailure
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc.replace("!uma_info_.has_reached_have_enough &&", ""), helperH, helperCc],
+    // 15: Re-introduce has_ever_played gating in CanReportWaitingForKeyFailure
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc.replace("!uma_info_.has_reached_have_enough &&", "!uma_info_.has_ever_played && !uma_info_.has_reached_have_enough &&"), helperH, helperCc],
+    // 16: Move teardown emission after IsInitialized() early return (skipped when UKM null)
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc.replace("EmeSignalKind::kWaitingForKeyTeardown", "EmeSignalKind::kStarted"), helperH, helperCc],
+    // 17: Remove media_info_.has_value() null-safety guard in OnError
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc.replaceAll("!media_info_.has_value() ||", ""), helperH, helperCc],
+    // 18: Remove NotifyEmePlaybackHealthy from SetHaveEnough
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc.replace("uma_info_.has_reached_have_enough = true;\n  NotifyEmePlaybackHealthy();", "uma_info_.has_reached_have_enough = true;"), helperH, helperCc],
+    // 19: Remove kChromium state guard in ZanDrmTabHelper::OnDrmEmeSignal
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc.replace("controller_->state() != DrmTabState::kChromium", "false")],
+    // 20: Remove CancelPendingEmeFailure on committed navigation
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc.replace("++eme_signal_serial_;\n    CancelPendingEmeFailure();", "++eme_signal_serial_;")],
+    // 21: Remove timer stop on tab hide
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc.replace("eme_defer_timer_.Stop();\n    deferred_eme_failure_.StashPendingOnHidden();", "")],
+    // 22: Drop protected media scope from DidFinishNavigation reset check
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc.replace("ComputeProtectedMediaScope(GurlToDrmUrl(handle->GetURL()))", "std::string()")],
+    // 23: Report signal.navigation_serial instead of controller_->navigation_serial()
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc.replace("OnEmePlaybackFailure(controller_->navigation_serial());", "OnEmePlaybackFailure(signal.navigation_serial);")],
+    // 24: Remove ClearDrmEmeObserverHost
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc.replaceAll("ClearDrmEmeObserverHost(web_contents());", "")],
+  ];
+
+  const baseline = [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc];
+  assert.ok(cases.length >= 25);
+  for (let i = 0; i < cases.length; i++) {
+    const args = cases[i];
+    assert.ok(args.some((v, j) => v !== baseline[j]), `case ${i} was a no-op mutation`);
+    assert.throws(() => assertDrmEmeFailureSignalContract(...args), assert.AssertionError, `case ${i} did not fail contract`);
+  }
+
+  // Verify upstream read-only drift guard catches changes in RenderFrameHostImpl's
+  // BindMediaMetricsProviderReceiver or CreateAutoPipReasonCallback.
+  const { verifyChildProbeBinding, childProbeSources } = await import("./verify-child-probe-binding.mjs");
+  assert.ok(childProbeSources.includes("content/browser/renderer_host/render_frame_host_impl.cc"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-eme-ro-"));
+  try {
+    const seed = {
+      "content/gpu/gpu_child_thread.cc": "ExposeInterfacesToBrowser(std::move(binders));",
+      "content/child/child_thread_impl.cc": "ExposeChildInterfacesToBrowser(GetIOTaskRunner(),IsInBrowserProcess(),&binders);",
+      "content/child/browser_exposed_child_interfaces.cc": "binders->Add<mojom::SyntheticTrialConfiguration>(&ChildProcessSyntheticTrialSyncer::Create,base::SequencedTaskRunner::GetCurrentDefault());",
+      "content/child/child_process_synthetic_trial_syncer.cc": "mojo::MakeSelfOwnedReceiver(std::make_unique<ChildProcessSyntheticTrialSyncer>(),std::move(receiver));",
+      "content/renderer/browser_exposed_renderer_interfaces.cc": "binders->Add<mojom::ResourceUsageReporter>(base::BindRepeating(&CreateResourceUsageReporter,render_thread),base::SingleThreadTaskRunner::GetCurrentDefault());",
+      "content/browser/renderer_host/render_frame_host_impl.cc": `
+void RenderFrameHostImpl::BindMediaMetricsProviderReceiver(
+    mojo::PendingReceiver<media::mojom::MediaMetricsProvider> receiver) {
+  media::VideoDecodePerfHistory::SaveCallback save_stats_cb;
+  if (GetSiteInstance()->GetBrowserContext()->GetVideoDecodePerfHistory()) {
+    save_stats_cb = GetSiteInstance()->GetBrowserContext()->GetVideoDecodePerfHistory()->GetSaveCallback();
+  }
+  auto is_shutting_down_cb = base::BindRepeating(
+      [](base::WeakPtr<RenderFrameHostImpl> rfh) {
+        if (GetContentClient()->browser()->IsShuttingDown()) {
+          return true;
+        }
+        return !rfh || rfh->GetLifecycleState() == LifecycleState::kPendingDeletion;
+      },
+      weak_ptr_factory_.GetWeakPtr());
+  media::MediaMetricsProvider::Create(
+      GetUserBrowserContext(*this)->IsOffTheRecord()
+          ? media::MediaMetricsProvider::BrowsingMode::kIncognito
+          : media::MediaMetricsProvider::BrowsingMode::kNormal,
+      IsOutermostMainFrame()
+          ? media::MediaMetricsProvider::FrameStatus::kTopFrame
+          : media::MediaMetricsProvider::FrameStatus::kNotTopFrame,
+      GetPage().last_main_document_source_id(), std::move(save_stats_cb),
+      std::move(is_shutting_down_cb), CreateAutoPipReasonCallback(),
+      std::move(receiver));
+}
+media::PictureInPictureEventsInfo::AutoPipReasonCallback
+RenderFrameHostImpl::CreateAutoPipReasonCallback() {
+  return base::BindRepeating(
+      [](base::WeakPtr<RenderFrameHostImpl> rfh) {
+        if (rfh == nullptr) {
+          return media::PictureInPictureEventsInfo::AutoPipReason::kUnknown;
+        }
+        return rfh->delegate()->GetAutoPipInfo().auto_pip_reason;
+      },
+      weak_ptr_factory_.GetWeakPtr());
+}`,
+    };
+    for (const [rel, body] of Object.entries(seed)) {
+      const full = path.join(tmp, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, body);
+    }
+    assert.doesNotThrow(() => verifyChildProbeBinding(tmp));
+    const rfhPath = path.join(tmp, "content/browser/renderer_host/render_frame_host_impl.cc");
+    const origRfh = fs.readFileSync(rfhPath, "utf8");
+    fs.writeFileSync(rfhPath, origRfh.replace("GetUserBrowserContext(*this)->IsOffTheRecord()", "false"));
+    assert.throws(() => verifyChildProbeBinding(tmp), /BindZanMediaMetricsProvider/);
+    fs.writeFileSync(rfhPath, origRfh.replace("GetAutoPipInfo().auto_pip_reason", "GetAutoPipInfo().reason"));
+    assert.throws(() => verifyChildProbeBinding(tmp), /BindZanMediaMetricsProvider/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -39,6 +39,7 @@
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/visibility.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/zan_drm_eme_observer.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "net/cookies/canonical_cookie.h"
 #include "net/cookies/cookie_access_result.h"
@@ -282,7 +283,14 @@ ZanDrmTabHelper::ZanDrmTabHelper(content::WebContents* contents)
       parking_mute_(contents->IsAudioMuted()),
       shown_tracker_(
           contents->GetVisibility() != content::Visibility::HIDDEN,
-          contents->GetVisibility() == content::Visibility::HIDDEN) {
+          contents->GetVisibility() == content::Visibility::HIDDEN),
+      eme_last_origin_and_path_(
+          contents->GetLastCommittedURL().is_valid()
+              ? contents->GetLastCommittedURL().GetWithEmptyPath().spec() +
+                    std::string(contents->GetLastCommittedURL().path())
+              : std::string()),
+      eme_last_media_scope_(ComputeProtectedMediaScope(
+          GurlToDrmUrl(contents->GetLastCommittedURL()))) {
   ++GlobalCounters().helpers_created;
   ++GlobalCounters().helpers_alive;
   Profile* profile = ProfileFor(contents);
@@ -295,6 +303,15 @@ ZanDrmTabHelper::ZanDrmTabHelper(content::WebContents* contents)
       shown_tracker_.shown());
   controller_->OnTabMutedChanged(contents->IsAudioMuted());
   SyncZoomFromWebContents();
+  SetDrmEmeObserverHost(
+      contents,
+      base::BindRepeating(
+          [](base::WeakPtr<ZanDrmTabHelper> self) -> uint64_t {
+            return self ? self->eme_signal_serial_ : 0;
+          },
+          weak_factory_.GetWeakPtr()),
+      base::BindRepeating(&ZanDrmTabHelper::OnDrmEmeSignal,
+                          weak_factory_.GetWeakPtr()));
   if (profile && !profile->ShutdownStarted()) {
     if (PrefService* prefs = profile->GetPrefs(); prefs) {
       pref_registrar_.Init(prefs);
@@ -312,6 +329,8 @@ ZanDrmTabHelper::ZanDrmTabHelper(content::WebContents* contents)
 ZanDrmTabHelper::~ZanDrmTabHelper() {
   pref_registrar_.RemoveAll();
   pending_leaving_handle_.reset();
+  CancelPendingEmeFailure();
+  ClearDrmEmeObserverHost(web_contents());
   activation_timer_.Stop();
   controller_.reset();
   if (GlobalCounters().helpers_alive > 0) --GlobalCounters().helpers_alive;
@@ -325,6 +344,100 @@ void ZanDrmTabHelper::SyncZoomFromWebContents() {
 }
 void ZanDrmTabHelper::NotifyRuntimeUnavailable() {
   if (controller_) controller_->OnRuntimeUnavailable();
+}
+void ZanDrmTabHelper::OnEmePlaybackFailure(uint64_t s) {
+  if (!controller_) return;
+  ++counters_.eme_failures_reported;
+  ++GlobalCounters().eme_failures_reported;
+  controller_->OnEmePlaybackFailure(s);
+}
+void ZanDrmTabHelper::CancelPendingEmeFailure() {
+  deferred_eme_failure_.Cancel();
+  eme_defer_timer_.Stop();
+}
+void ZanDrmTabHelper::HandleShownChanged(bool shown) {
+  if (!shown) {
+    eme_defer_timer_.Stop();
+    deferred_eme_failure_.StashPendingOnHidden();
+  } else if (controller_ && controller_->state() == DrmTabState::kChromium) {
+    if (const uint64_t hidden_serial =
+            deferred_eme_failure_.TakeHiddenOnShown(eme_signal_serial_);
+        hidden_serial != 0 && deferred_eme_failure_.Arm(hidden_serial)) {
+      eme_defer_timer_.Start(
+          FROM_HERE, base::Milliseconds(kDrmEmeDeferredFailureMs),
+          base::BindOnce(&ZanDrmTabHelper::OnDeferredEmeFailureFired,
+                         weak_factory_.GetWeakPtr()));
+    }
+  } else {
+    CancelPendingEmeFailure();
+  }
+  if (controller_) controller_->OnTabShownChanged(shown);
+}
+void ZanDrmTabHelper::OnDrmEmeSignal(const DrmEmeSignal& signal) {
+  if (!controller_ || controller_->state() != DrmTabState::kChromium) {
+    CancelPendingEmeFailure();
+    return;
+  }
+  DrmEmePolicyInput input;
+  switch (signal.kind) {
+    case DrmEmeSignalKind::kCdmCreationResult:
+      input.kind = DrmEmeEventKind::kCdmCreationResult;
+      break;
+    case DrmEmeSignalKind::kPipelineError:
+      input.kind = DrmEmeEventKind::kPipelineError;
+      break;
+    case DrmEmeSignalKind::kWaitingForKeyStalled:
+      input.kind = DrmEmeEventKind::kWaitingForKeyStalled;
+      break;
+    case DrmEmeSignalKind::kWaitingForKeyTeardown:
+      input.kind = DrmEmeEventKind::kWaitingForKeyTeardown;
+      break;
+    case DrmEmeSignalKind::kPlaybackHealthy:
+      input.kind = DrmEmeEventKind::kPlaybackHealthy;
+      break;
+  }
+  input.signal_serial = signal.navigation_serial;
+  input.current_serial = eme_signal_serial_;
+  input.tab_shown = shown_tracker_.shown();
+  input.key_system = signal.key_system;
+  input.status_code = signal.status_code;
+  input.cdm_created = signal.cdm_created;
+  input.has_waiting_for_key = signal.has_waiting_for_key;
+  input.has_reached_have_enough = signal.has_reached_have_enough;
+  input.has_first_frame = signal.has_first_frame;
+
+  switch (EvaluateDrmEmeSignal(input)) {
+    case DrmEmeSignalDecision::kIgnore:
+      return;
+    case DrmEmeSignalDecision::kCancelDeferred:
+      CancelPendingEmeFailure();
+      return;
+    case DrmEmeSignalDecision::kDeferUntilShown:
+      deferred_eme_failure_.ArmWhileHidden(signal.navigation_serial);
+      return;
+    case DrmEmeSignalDecision::kDeferFailure:
+      if (deferred_eme_failure_.Arm(signal.navigation_serial)) {
+        eme_defer_timer_.Start(
+            FROM_HERE, base::Milliseconds(kDrmEmeDeferredFailureMs),
+            base::BindOnce(&ZanDrmTabHelper::OnDeferredEmeFailureFired,
+                           weak_factory_.GetWeakPtr()));
+      }
+      return;
+    case DrmEmeSignalDecision::kReportNow:
+      CancelPendingEmeFailure();
+      OnEmePlaybackFailure(controller_->navigation_serial());
+      return;
+  }
+}
+void ZanDrmTabHelper::OnDeferredEmeFailureFired() {
+  if (!controller_ || controller_->state() != DrmTabState::kChromium) {
+    CancelPendingEmeFailure();
+    return;
+  }
+  if (deferred_eme_failure_.Fire(eme_signal_serial_, shown_tracker_.shown()) !=
+      0) {
+    OnEmePlaybackFailure(controller_->navigation_serial());
+  }
 }
 void ZanDrmTabHelper::OnPrefsChanged() {
   if (Profile* profile = ProfileFor(web_contents()))
@@ -341,8 +454,9 @@ void ZanDrmTabHelper::OnUserToggleMute(bool muted) {
 void ZanDrmTabHelper::SetActiveInStrip(bool active) {
   if (active) SyncZoomFromWebContents();
   if (const auto next = shown_tracker_.SetActiveInStrip(active);
-      next.has_value() && controller_)
-    controller_->OnTabShownChanged(*next);
+      next.has_value()) {
+    HandleShownChanged(*next);
+  }
 }
 void ZanDrmTabHelper::DidStartNavigation(content::NavigationHandle* handle) {
   if (!handle || !handle->IsInPrimaryMainFrame()) return;
@@ -360,6 +474,21 @@ void ZanDrmTabHelper::DidFinishNavigation(content::NavigationHandle* handle) {
     nav_tracker_.OnNavigationFinished(nav_id);
     return;
   }
+  const std::string next_origin_and_path =
+      handle->GetURL().is_valid()
+          ? handle->GetURL().GetWithEmptyPath().spec() +
+                std::string(handle->GetURL().path())
+          : std::string();
+  const std::string next_media_scope =
+      ComputeProtectedMediaScope(GurlToDrmUrl(handle->GetURL()));
+  if (ShouldResetDrmEmeSerialOnNavigation(
+          handle->IsSameDocument(), eme_last_origin_and_path_,
+          next_origin_and_path, eme_last_media_scope_, next_media_scope)) {
+    ++eme_signal_serial_;
+    CancelPendingEmeFailure();
+  }
+  eme_last_origin_and_path_ = next_origin_and_path;
+  eme_last_media_scope_ = next_media_scope;
   const DrmNavigationSource source = nav_tracker_.ClassifyCommittedNavigation(
       nav_id, handle->IsRendererInitiated(), handle->HasUserGesture());
   SyncZoomFromWebContents();
@@ -379,12 +508,15 @@ void ZanDrmTabHelper::DidUpdateAudioMutingState(bool muted) {
 void ZanDrmTabHelper::OnVisibilityChanged(content::Visibility visibility) {
   const bool hidden = visibility == content::Visibility::HIDDEN;
   if (const auto next = shown_tracker_.SetVisibilityHidden(hidden);
-      next.has_value() && controller_)
-    controller_->OnTabShownChanged(*next);
+      next.has_value()) {
+    HandleShownChanged(*next);
+  }
 }
 void ZanDrmTabHelper::WebContentsDestroyed() {
   pref_registrar_.RemoveAll();
   pending_leaving_handle_.reset();
+  CancelPendingEmeFailure();
+  ClearDrmEmeObserverHost(web_contents());
   activation_timer_.Stop();
   nav_tracker_.Reset();
   if (controller_) {
@@ -393,6 +525,7 @@ void ZanDrmTabHelper::WebContentsDestroyed() {
   }
 }
 void ZanDrmTabHelper::OnDetachingFromWindow() {
+  CancelPendingEmeFailure();
   // Tear down any active/activating container BEFORE the tab moves to another
   // top-level window so the child HWND is never stranded under the old parent,
   // without recording user take-off so the tab can re-enter in its new window.

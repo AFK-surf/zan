@@ -16,6 +16,7 @@
 #include "base/timer/timer.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "chrome/browser/ui/zan/zan_drm_eme_policy.h"
 #include "chrome/browser/ui/zan/zan_drm_tab_controller.h"
 #include "chrome/browser/ui/zan/zan_drm_wiring_policy.h"
 #include "components/prefs/pref_change_registrar.h"
@@ -34,6 +35,8 @@ class WebContents;
 }  // namespace content
 
 namespace zan {
+
+struct DrmEmeSignal;
 
 inline constexpr char kDrmTabEnabledPref[] = "zan.mixed_drm_tab.enabled";
 inline constexpr char kDrmTabAutoDedicatedPref[] =
@@ -65,6 +68,7 @@ struct DrmTabCounters {
   uint64_t leaving_loads_sent = 0;
   uint64_t shortcuts_run = 0;
   uint64_t park_transitions = 0;
+  uint64_t eme_failures_reported = 0;
 };
 
 const DrmTabCounters& GetDrmTabCounters();
@@ -108,9 +112,7 @@ class ZanDrmTabHelper final
   void OnConfigChanged(DrmRoutingConfig c) {
     if (controller_) controller_->OnConfigChanged(std::move(c));
   }
-  void OnEmePlaybackFailure(uint64_t s) {
-    if (controller_) controller_->OnEmePlaybackFailure(s);
-  }
+  void OnEmePlaybackFailure(uint64_t s);
   bool OnPromptDecision(DrmPromptChoice c, uint64_t id) {
     return controller_ && controller_->OnPromptDecision(c, id);
   }
@@ -181,6 +183,10 @@ class ZanDrmTabHelper final
   void OnPrefsChanged();
   void SyncZoomFromWebContents();
   void NotifyRuntimeUnavailable();
+  void HandleShownChanged(bool shown);
+  void OnDrmEmeSignal(const DrmEmeSignal& signal);
+  void OnDeferredEmeFailureFired();
+  void CancelPendingEmeFailure();
   void OnActivationTimeoutFired(uint64_t generation);
   void RefreshSnapshot();
   DrmInFlightNavTracker nav_tracker_;
@@ -188,12 +194,17 @@ class ZanDrmTabHelper final
   PrefChangeRegistrar pref_registrar_;
   DrmParkingMuteState parking_mute_;
   DrmTabShownTracker shown_tracker_;
+  DrmEmeDeferredFailureState deferred_eme_failure_;
+  uint64_t eme_signal_serial_ = 1;
+  std::string eme_last_origin_and_path_;
+  std::string eme_last_media_scope_;
   DrmTabCounters counters_;
   std::optional<DrmPromptRequest> active_prompt_;
   DrmDisplaySnapshot snapshot_;
   DrmUrl last_container_url_;
   bool container_focused_ = false;
   base::OneShotTimer activation_timer_;
+  base::OneShotTimer eme_defer_timer_;
   base::RepeatingClosure on_display_changed_;
   ShortcutCallback on_shortcut_;
   std::unique_ptr<DrmTabController> controller_;

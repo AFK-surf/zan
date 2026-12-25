@@ -19,7 +19,8 @@
       "engine/patches/0014-mac-continuous-corners.patch",
       "engine/patches/0015-download-bubble.patch",
       "engine/patches/0016-mac-accessibility-activation.patch",
-      "engine/patches/0017-mac-window-reveal.patch"
+      "engine/patches/0017-mac-window-reveal.patch",
+      "engine/patches/0018-drm-eme-signal.patch"
     ]
   },
   "upstreamPatches": [
@@ -170,14 +171,20 @@
     "chrome/browser/chrome_browser_application_mac.h",
     "chrome/browser/apps/app_shim/app_shim_host_mac.cc",
     "content/app_shim_remote_cocoa/render_widget_host_view_cocoa.mm",
-    "components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc"
+    "components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc",
+    "content/browser/browser_interface_binders.cc",
+    "content/browser/media/media_interface_proxy.cc",
+    "content/browser/media/media_interface_proxy.h",
+    "media/mojo/services/media_metrics_provider.cc",
+    "media/mojo/services/media_metrics_provider.h"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",
     "content/child/child_thread_impl.cc",
     "content/child/browser_exposed_child_interfaces.cc",
     "content/child/child_process_synthetic_trial_syncer.cc",
-    "content/renderer/browser_exposed_renderer_interfaces.cc"
+    "content/renderer/browser_exposed_renderer_interfaces.cc",
+    "content/browser/renderer_host/render_frame_host_impl.cc"
   ],
   "legacyUnpatch": [
     "chrome/browser/ui/webui/BUILD.gn",
@@ -199,7 +206,8 @@
       "cc/trees/zan_frame_observer.h",
       "chrome/browser/ui/tabs/zan_tab_lifecycle.cc",
       "chrome/browser/ui/tabs/zan_tab_lifecycle.h",
-      "content/public/browser/zan_created_window_info.h"
+      "content/public/browser/zan_created_window_info.h",
+      "content/public/browser/zan_drm_eme_observer.h"
     ]
   },
   "retiredZanOverlayFiles": [
@@ -432,6 +440,33 @@
       ],
       "negativeTestIds": [
         "engine/scripts/patch-contracts.test.mjs#removing GpuDataManager::IsGpuCompositingDisabled or OnGpuInfoUpdate fallback fails the contract"
+      ]
+    },
+    {
+      "id": "drm-eme-failure-signal",
+      "sideEffect": "Detect browser-side EME playback failures (CDM creation result, actionable EME pipeline error, waiting-for-key stall, and waiting-for-key teardown) on active live non-ad same-site frames and route them through DrmEmeObserverHost and ZanDrmTabHelper into DrmTabController::OnEmePlaybackFailure without patching Blink, mojom, or RenderFrameHostImpl (whose MediaMetricsProvider binder is pinned read-only via verify-child-probe-binding.mjs).",
+      "guardSymbol": "EligibleDrmEmeWebContents",
+      "writes": {
+        "engine/patches/0018-drm-eme-signal.patch": [
+          "content/browser/browser_interface_binders.cc",
+          "content/browser/media/media_interface_proxy.cc",
+          "content/browser/media/media_interface_proxy.h",
+          "media/mojo/services/media_metrics_provider.cc",
+          "media/mojo/services/media_metrics_provider.h"
+        ],
+        "engine/overlay": [
+          "content/public/browser/zan_drm_eme_observer.h",
+          "chrome/browser/ui/zan/zan_drm_eme_policy.h",
+          "chrome/browser/ui/zan/zan_drm_tab_helper.cc",
+          "chrome/browser/ui/zan/zan_drm_tab_helper.h"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#browser-side EME failure hooks wire MediaInterfaceProxy and MediaMetricsProvider into ZanDrmTabHelper",
+        "ui/scripts/drm_eme_policy_test.cc"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#weakening EME frame eligibility, binder parity, stall gates, or helper cancellation fails the contract"
       ]
     }
   ]
