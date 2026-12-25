@@ -74,6 +74,10 @@ extern "C" {
 // The library builds `kind = "download_flight"` surfaces (the badge a started
 // download throws from its click into the Library button).
 #define ZAN_INVAR_CAP_DOWNLOAD_FLIGHT (1u << 21)
+// Native `drm_container` surface supports Wave 3 capabilities (focus,
+// mute, audible, renderer exit, shortcuts, 4-step cookie ops, and
+// `dropPartition` over the surface command channel).
+#define ZAN_INVAR_CAP_DRM_CONTAINER (1u << 22)
 // The library's Downloads settle a held download (`hold` and `note` on a
 // snapshot's item, `keepDownload` / `discardDownload`). For one without it
 // Chromium's own bubble stays, which asks.
