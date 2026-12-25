@@ -137,6 +137,31 @@ function Assert-True([bool]$cond, [string]$msg) {
   if (-not $cond) { throw "ASSERTION FAILED: $msg" }
 }
 
+function Assert-ExeVersionResource(
+  [string]$exePath,
+  [string]$expectedVersion,
+  [string]$context,
+  [string]$expectedDescription = "",
+  [string]$expectedOriginalFilename = ""
+) {
+  Assert-True (Test-Path -LiteralPath $exePath) "${context}: missing binary $exePath"
+  $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
+  Assert-True (-not [string]::IsNullOrWhiteSpace($vi.FileVersion) -and $vi.FileVersion.Contains($expectedVersion)) `
+    "${context}: $exePath FileVersion '$($vi.FileVersion)' must contain '$expectedVersion'"
+  Assert-True (-not [string]::IsNullOrWhiteSpace($vi.ProductVersion) -and $vi.ProductVersion.Contains($expectedVersion)) `
+    "${context}: $exePath ProductVersion '$($vi.ProductVersion)' must contain '$expectedVersion'"
+  Assert-True (-not [string]::IsNullOrWhiteSpace($vi.FileDescription)) `
+    "${context}: $exePath FileDescription must be non-empty"
+  Assert-True (-not [string]::IsNullOrWhiteSpace($vi.OriginalFilename)) `
+    "${context}: $exePath OriginalFilename must be non-empty"
+  if ($expectedDescription) {
+    Assert-Eq $vi.FileDescription $expectedDescription "${context}: $exePath FileDescription"
+  }
+  if ($expectedOriginalFilename) {
+    Assert-Eq $vi.OriginalFilename $expectedOriginalFilename "${context}: $exePath OriginalFilename"
+  }
+}
+
 function Remove-IfExists([string]$p) {
   if (Test-Path -LiteralPath $p) {
     $item = Get-Item -LiteralPath $p -Force
@@ -460,6 +485,11 @@ try {
   foreach ($rel in @("Application\chrome.exe", "Application\zan-version.json", "Application\zan-updater.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico", ".zan-installed", "Uninstall.exe")) {
     Assert-True (Test-Path (Join-Path $installDir $rel)) "T5: missing $rel"
   }
+  Assert-ExeVersionResource $setup46 "0.4.6" "T5: setup46" "Zan Setup" "Zan-Setup.exe"
+  Assert-ExeVersionResource (Join-Path $installDir "ZanLauncher.exe") "0.4.6" "T5: ZanLauncher.exe" "Zan" "ZanLauncher.exe"
+  Assert-ExeVersionResource (Join-Path $installDir "zan-updater.exe") "0.4.6" "T5: zan-updater.exe" "Zan Updater" "zan-updater.exe"
+  Assert-ExeVersionResource (Join-Path $installDir "Application\zan-updater.exe") "0.4.6" "T5: Application\zan-updater.exe" "Zan Updater" "zan-updater.exe"
+  Assert-ExeVersionResource (Join-Path $installDir "Uninstall.exe") "0.4.6" "T5: Uninstall.exe" "Zan Setup" "Zan-Setup.exe"
   Assert-True (-not (Test-Path (Join-Path $installDir "current.json"))) "T5: no current.json in fixed Application layout"
   Assert-True (@(Get-ChildItem -Path $installDir -Filter "app-*" -ErrorAction SilentlyContinue).Count -eq 0) "T5: no app-* dirs"
   Assert-True ($null -eq (Get-Service ZanUpdateService -ErrorAction SilentlyContinue)) "T5: no ZanUpdateService"
@@ -567,6 +597,9 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   $verNow = (Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version
   Assert-Eq $verNow "0.4.7" "T8: upgraded version"
   Assert-Eq (Get-ItemPropertyValue $uninstKey "DisplayVersion") "0.4.7" "T8: HKLM DisplayVersion updated"
+  # setup47 carries the 0.4.7 machine stub (installed as Uninstall.exe); per-version launcher/updater upgrades are verified in T12c -> 0.4.8.
+  Assert-ExeVersionResource $setup47 "0.4.7" "T8: setup47" "Zan Setup" "Zan-Setup.exe"
+  Assert-ExeVersionResource (Join-Path $installDir "Uninstall.exe") "0.4.7" "T8: Uninstall.exe" "Zan Setup" "Zan-Setup.exe"
   Assert-True (-not (Test-Path (Join-Path $installDir "Application.old"))) "T8: Application.old cleaned"
   Assert-True (-not (Test-Path (Join-Path $installDir "Application.staging"))) "T8: Application.staging cleaned"
   Write-Host "PASS T8: clean upgrade 0.4.6 -> 0.4.7 succeeded"
@@ -794,6 +827,12 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
     Remove-Item Env:ZAN_WIN_E2E_SETUP47 -ErrorAction SilentlyContinue
     Remove-Item Env:ZAN_WIN_E2E_SETUP48 -ErrorAction SilentlyContinue
   }
+  Assert-ExeVersionResource $e2eSetups["0.4.7"] "0.4.7" "T12c: setup47-e2e" "Zan Setup" "Zan-Setup.exe"
+  Assert-ExeVersionResource $e2eSetups["0.4.8"] "0.4.8" "T12c: setup48-e2e" "Zan Setup" "Zan-Setup.exe"
+  Assert-ExeVersionResource (Join-Path $installDir "ZanLauncher.exe") "0.4.8" "T12c: upgraded ZanLauncher.exe" "Zan" "ZanLauncher.exe"
+  Assert-ExeVersionResource (Join-Path $installDir "zan-updater.exe") "0.4.8" "T12c: upgraded zan-updater.exe" "Zan Updater" "zan-updater.exe"
+  Assert-ExeVersionResource (Join-Path $installDir "Application\zan-updater.exe") "0.4.8" "T12c: upgraded Application\zan-updater.exe" "Zan Updater" "zan-updater.exe"
+  Assert-ExeVersionResource (Join-Path $installDir "Uninstall.exe") "0.4.8" "T12c: upgraded Uninstall.exe" "Zan Setup" "Zan-Setup.exe"
 
   # T12d: Clean uninstall removes all root binaries, .old backups, and Application\ with zero residuals
   Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -NoNewWindow | Out-Null

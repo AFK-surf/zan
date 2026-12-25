@@ -690,8 +690,70 @@ def test_run_built_exe_etxtbsy_retry() -> None:
         assert len(sleeps) == harness._ETXTBSY_MAX_ATTEMPTS - 1
 
 
+def test_compile_and_run_win32_nominmax() -> None:
+    """compile_and_run passes -DNOMINMAX on win32 by default (matching Chromium), honors nominmax=False, and avoids duplicates."""
+    def _capture_cmd(platform: str, **kwargs: object) -> list[str]:
+        seen: list[list[str]] = []
+
+        def fake_build(cmd: list[str], _out: Path, **_kw: object) -> tuple[int, str, str]:
+            seen.append(list(cmd))
+            return 0, "", "bypass"
+
+        with (
+            mock.patch.object(sys, "platform", platform),
+            mock.patch.object(harness, "linker_flags", return_value=[]),
+            mock.patch.object(harness, "cas_build", side_effect=fake_build),
+            mock.patch.object(harness, "_run_built_exe", return_value=""),
+        ):
+            harness.compile_and_run("int main() { return 0; }\n", "nominmax_cmd", sanitize=False, **kwargs)
+        assert len(seen) == 1
+        return seen[0]
+
+    assert "-DNOMINMAX" in _capture_cmd("win32")
+    assert "-DNOMINMAX" not in _capture_cmd("win32", nominmax=False)
+    assert _capture_cmd("win32", defines=("NOMINMAX",)).count("-DNOMINMAX") == 1
+    assert _capture_cmd("win32", defines=("NOMINMAX=1",)).count("-DNOMINMAX") == 0
+    assert _capture_cmd("win32", extra_flags=("-DNOMINMAX",)).count("-DNOMINMAX") == 1
+    assert _capture_cmd("win32", extra_flags=("-D", "NOMINMAX")).count("-DNOMINMAX") == 0
+    assert "-DNOMINMAX" not in _capture_cmd("darwin")
+    assert "-DNOMINMAX" not in _capture_cmd("linux")
+
+    if sys.platform == "win32":
+        code = r'''
+#include <windows.h>
+#include <iostream>
+#include <limits>
+
+int main() {
+  std::cout << "WIN_NOMINMAX_OK=" << (std::numeric_limits<int>::max() > 0 ? 1 : 0) << "\n";
+  return 0;
+}
+'''
+        out = harness.compile_and_run(
+            code,
+            "win_nominmax_real",
+            include_overlay=False,
+            capture_output=True,
+        )
+        assert out.strip() == "WIN_NOMINMAX_OK=1", out
+
+        opt_out_code = r'''
+#ifdef NOMINMAX
+#error "NOMINMAX must not be defined when nominmax=False"
+#endif
+int main() { return 0; }
+'''
+        harness.compile_and_run(
+            opt_out_code,
+            "win_nominmax_opt_out",
+            include_overlay=False,
+            nominmax=False,
+        )
+
+
 _PARALLEL_COMPILE_SUITES = (
     test_compile_and_run,
+    test_compile_and_run_win32_nominmax,
     test_cas_build_core_and_shadow,
     test_cas_build_corruption_and_recovery,
     test_cas_build_uncacheable_and_multi_src,
@@ -726,7 +788,7 @@ def main() -> int:
         test_run_built_exe_etxtbsy_retry()
         for fut in futures:
             fut.result()
-    print("CPP_HOST_HARNESS_TEST_OK (18 suites passed)")
+    print("CPP_HOST_HARNESS_TEST_OK (19 suites passed)")
     return 0
 
 
