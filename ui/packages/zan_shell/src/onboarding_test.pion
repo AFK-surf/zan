@@ -182,3 +182,75 @@ test "Staged Welcome onboarding waits briefly for remote GPU epoch 0 before fall
     t.dispose()
   })
 }
+
+test "ObLight incremental mote stepping matches direct float32 shader integration" {
+  let rate = 360.0
+  let begun = 1.0
+  // Independent reference matching the original GPU vertex shader's float32 time accumulation,
+  // including boundary motes k=-408 (negative birth), k=0, and k=168 (hits t==1.0f after 8 steps).
+  let gpu_f32_ref = fn(k : Int, now : Double) -> (Double, Double) {
+    let f = fn(x : Double) -> Double { x.to_float().to_double() }
+    let m0 = ob_mote_make(k, rate)
+    let mut px = m0.px
+    let mut py = m0.py
+    let mut vx = 0.0
+    let mut vy = 0.0
+    let mut t = f(f(k.to_double()) / f(rate))
+    let step = f(1.0 / 15.0)
+    let now_f = f(now)
+    let begun_f = f(begun)
+    for _ in 0..<76 {
+      if t >= f(now_f - 0.000001) { break }
+      let dt = dmath::min(step, f(now_f - t))
+      let stiff = if t < 0.0 { -2.0 } else if t < begun_f { 2.5 } else { -50.0 }
+      let tox = 554.85 - px
+      let toy = 2327.08 - py
+      let dist = (tox * tox + toy * toy).sqrt()
+      let pull = stiff * dmath::max(1.0 - (dist + 0.0001) / 1084.16, 0.0) * 0.16
+      vx = vx + pull * tox * dt
+      vy = vy + pull * toy * dt
+      px = px + vx * dt
+      py = py + vy * dt
+      t = f(t + dt)
+    }
+    (px, py)
+  }
+  for k in [-408, -12, 0, 37, 168, 180, 359, 412, 510] {
+    let m = ob_mote_make(k, rate)
+    let times = [-0.5, 0.0, 0.4, 0.75, 1.0, 1.0 + 1.0 / 15.0 + 0.0000005, 1.15, 1.5, 2.2]
+    for now in times {
+      if now <= m.birth { continue }
+      let (ix, iy) = ob_mote_eval_incremental(m, now, begun)
+      let (dx, dy) = ob_light_mote_pos_direct(k, rate, now, begun)
+      let (rx, ry) = gpu_f32_ref(k, now)
+      debug_assert((ix - dx).abs() < 0.000001 && (iy - dy).abs() < 0.000001, "incremental mote diverged from direct integration")
+      debug_assert((ix - rx).abs() < 0.000001 && (iy - ry).abs() < 0.000001, "incremental mote diverged from float32 GPU shader reference")
+    }
+  }
+}
+
+test "Onboarding wave precomputed tables match onboarding_opening_frame" {
+  let tune = ob_tune_new()
+  let tabs = ob_wave_tables(tune.of(OB_CURVE))
+  for ms in [0.0, 500.0, 1000.0, 1500.0, 2600.0, 3750.0, 4130.0] {
+    let ref_f = onboarding_opening_frame(ms, tune)
+    let opt_f = ob_opening_frame_with_tables(ms, tune, tabs)
+    debug_assert((ref_f.blur - opt_f.blur).abs() < 0.000001, "wave blur mismatch")
+    debug_assert((ref_f.dim - opt_f.dim).abs() < 0.000001, "wave dim mismatch")
+    debug_assert((ref_f.opacity - opt_f.opacity).abs() < 0.000001, "wave opacity mismatch")
+    debug_assert(ref_f.grid.vertex_count() == opt_f.grid.vertex_count() && opt_f.grid.is_valid(), "wave grid size mismatch")
+    debug_assert(ref_f.grid.src.length() == opt_f.grid.src.length(), "wave grid src length mismatch")
+    for i in 0..<ref_f.grid.src.length() {
+      let d = (ref_f.grid.src[i].to_double() - opt_f.grid.src[i].to_double()).abs()
+      debug_assert(d < 0.000001, "wave grid src vertex mismatch at " + i.to_string())
+    }
+  }
+  // Verify negative OB_HINT_LIFT tuning preserves sign identically
+  tune.vals[OB_HINT_LIFT] = -1.0
+  let ref_neg = onboarding_opening_frame(500.0, tune)
+  let opt_neg = ob_opening_frame_with_tables(500.0, tune, tabs)
+  for i in 0..<ref_neg.grid.src.length() {
+    let d = (ref_neg.grid.src[i].to_double() - opt_neg.grid.src[i].to_double()).abs()
+    debug_assert(d < 0.000001, "negative lift wave grid mismatch at " + i.to_string())
+  }
+}
