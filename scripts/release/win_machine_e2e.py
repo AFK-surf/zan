@@ -158,11 +158,15 @@ def held(path: Path):
 class Release:
     """A throwaway test-rel-1 key and envelopes it signs, made by the Pion release tool."""
 
-    def __init__(self, tool: Path, stage: Path):
+    def __init__(self, tool: Path, stage: Path, *, key_file: Path | None = None, public_key: str = ""):
         self.tool, self.stage = tool, stage
-        self.key = stage / "test-rel-1.key"
-        out = self.run("keygen", "--out-priv", str(self.key), "--key-id", "test-rel-1")
-        self.public = json.loads(out)["publicKey"]
+        if key_file is not None and public_key:
+            self.key = key_file
+            self.public = public_key
+        else:
+            self.key = stage / "test-rel-1.key"
+            out = self.run("keygen", "--out-priv", str(self.key), "--key-id", "test-rel-1")
+            self.public = json.loads(out)["publicKey"]
 
     def run(self, *args: str) -> str:
         p = subprocess.run([str(self.tool), *args], capture_output=True, text=True)
@@ -471,54 +475,87 @@ def launch_apply(release: Release) -> None:
     release is held or Zan runs on the profile, and after an installer was busy once more and no third time."""
     (setup47,) = need("ZAN_WIN_E2E_SFX47")
     before = tree_version()
-    with tempfile.TemporaryDirectory(prefix="zan-launch-apply-") as tmp:
-        ud = Path(os.path.realpath(tmp)) / "User Data"
-        updates, offer = stage_cold_start(release, setup47, ud)
-        # The last check found the release paused or not rolled out here: the browser starts, nothing is asked.
-        (updates / "launch-apply-held").write_text("1", encoding="utf-8")
-        start_cold(release, ud, relaunches=False)
-        if asked_for(updates) or tree_version() != before:
-            fail(f"a held release was asked for on a cold start: asked={asked_for(updates)!r} tree={tree_version()!r}")
-        (updates / "launch-apply-held").unlink()
-        # Zan runs on this profile (Chromium holds lockfile unshared): the same.
-        (ud / "lockfile").write_bytes(b"")
-        with held(ud / "lockfile"):
+    pin = r"SOFTWARE\ZanUpdaterE2E"
+    with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, pin) as key:
+        winreg.SetValueEx(key, "TestKey", 0, winreg.REG_SZ, release.public)
+    try:
+        with tempfile.TemporaryDirectory(prefix="zan-launch-apply-") as tmp:
+            ud = Path(os.path.realpath(tmp)) / "User Data"
+            updates, offer = stage_cold_start(release, setup47, ud)
+            # The last check found the release paused or not rolled out here: the browser starts, nothing is asked.
+            (updates / "launch-apply-held").write_text("1", encoding="utf-8")
             start_cold(release, ud, relaunches=False)
-        if asked_for(updates) or tree_version() != before:
-            fail(f"asked beside a running Zan: asked={asked_for(updates)!r} tree={tree_version()!r}")
-        (ud / "lockfile").unlink()
-        # Another installer at work: the apply fails, relaunch starts the launcher once (it asks for nothing: a
-        # second relaunch would leave " last"), and the offer is owed one more cold start.
-        with installer_busy():
+            if asked_for(updates) or tree_version() != before:
+                fail(f"a held release was asked for on a cold start: asked={asked_for(updates)!r} tree={tree_version()!r}")
+            (updates / "launch-apply-held").unlink()
+            # Zan runs on this profile (Chromium holds lockfile unshared): the same.
+            (ud / "lockfile").write_bytes(b"")
+            with held(ud / "lockfile"):
+                start_cold(release, ud, relaunches=False)
+            if asked_for(updates) or tree_version() != before:
+                fail(f"asked beside a running Zan: asked={asked_for(updates)!r} tree={tree_version()!r}")
+            (ud / "lockfile").unlink()
+            # Another installer at work: the apply fails, relaunch starts the launcher once (it asks for nothing: a
+            # second relaunch would leave " last"), and the offer is owed one more cold start.
+            with installer_busy():
+                _, relaunch = start_cold(release, ud)
+            if not relaunch.get("applyError") or tree_version() != before or asked_for(updates) != offer + " again" \
+                    or not (updates / "pending.json").exists():
+                fail(f"busy installer: tree={tree_version()!r} asked={asked_for(updates)!r} last-relaunch={relaunch}")
+            print(f"cold start beside a busy installer: {relaunch['applyError']}", flush=True)
+            # That one more cold start installs it via ZanUpdateService, and is the last this offer gets.
             _, relaunch = start_cold(release, ud)
-        if not relaunch.get("applyError") or tree_version() != before or asked_for(updates) != offer + " again" \
-                or not (updates / "pending.json").exists():
-            fail(f"busy installer: tree={tree_version()!r} asked={asked_for(updates)!r} last-relaunch={relaunch}")
-        print(f"cold start beside a busy installer: {relaunch['applyError']}", flush=True)
-        # That one more cold start installs it, and is the last this offer gets.
-        _, relaunch = start_cold(release, ud)
-        if relaunch.get("applyError") or not complete("0.4.7"):
-            fail(f"cold start did not commit 0.4.7: tree={tree_version()!r} last-relaunch={relaunch}")
-        if asked_for(updates) != offer + " last" or (updates / "pending.json").exists():
-            fail(f"offer not recorded or pending.json left behind: asked={asked_for(updates)!r}")
+            if relaunch.get("applyError") or not complete("0.4.7"):
+                fail(f"cold start did not commit 0.4.7: tree={tree_version()!r} last-relaunch={relaunch}")
+            if asked_for(updates) != offer + " last" or (updates / "pending.json").exists():
+                fail(f"offer not recorded or pending.json left behind: asked={asked_for(updates)!r}")
+    finally:
+        try:
+            winreg.DeleteKey(winreg.HKEY_LOCAL_MACHINE, pin)
+        except FileNotFoundError:
+            pass
     no_private_stages()
 
 
-def launch_apply_std(release: Release, work: Path, setup47: Path, env: dict) -> None:
-    """The cold start as people meet it: ZanLauncher.exe without administrator rights, which can write nothing under
-    Program Files. It must still find no Zan running, record the offer, hand the launch to relaunch, and have the
-    browser up with the link. Nobody can approve the elevation here, so the installed version must stay."""
+def launch_apply_std(release: Release, work: Path, setup: Path, env: dict, *,
+                     target_version: str = "0.4.7", expect_uac: bool = False) -> None:
+    """The cold start as standard users meet it: ZanLauncher.exe without administrator rights.
+    With ZanUpdateService present (expect_uac=False), applies with 0 UAC and starts the new version.
+    With ZanUpdateService absent/disabled (expect_uac=True), falls back to UAC (rc=1223) and opens the old version."""
     before = tree_version()
     ud = work / "User Data"
-    updates, offer = stage_cold_start(release, setup47, ud)
+    updates, offer = stage_cold_start(release, setup, ud)
+    if target_version != "0.4.7":
+        # Rewrite pending.json & envelope for target_version (e.g. 0.4.8 UAC fallback drill).
+        envelope = release.full(target_version, setup)
+        payload = updates / "staged" / f"Zan-Setup-{target_version}-win32-x64.exe"
+        payload.write_bytes(setup.read_bytes())
+        staged_envelope = updates / "staged" / f"Zan-Setup-{target_version}-latest.json"
+        staged_envelope.write_bytes(envelope.read_bytes())
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (updates / "pending.json").write_text(json.dumps({
+            "version": target_version, "fromVersion": before, "engineVersion": "160.0.8195.19", "treeSha256": "a" * 64,
+            "stagedPath": str(payload), "installPath": str(ROOT), "method": "installer",
+            "installerSha256": sha256(payload), "envelopePath": str(staged_envelope),
+            "downloadedBytes": payload.stat().st_size, "fullArchiveBytes": 1024, "readyAt": now,
+        }), encoding="utf-8")
+        offer = f"{target_version} {sha256(payload)}"
     launched, relaunch = start_cold(release, ud, env=env)
-    if asked_for(updates) != offer:
-        fail(f"standard user: the offer was not recorded once: asked={asked_for(updates)!r}")
-    # 1223 is ERROR_CANCELLED from the elevation request itself: anything else means the handoff stopped before it.
-    if relaunch.get("applyError") != "machine-apply exit 1223" or tree_version() != before:
-        fail(f"standard user: tree={tree_version()!r} (was {before!r}) last-relaunch={relaunch}")
-    print(f"standard-user cold start as {launched.get('user')!r}: asked once, the apply answered "
-          f"{relaunch['applyError']!r}, browser started with the link", flush=True)
+    if expect_uac:
+        if asked_for(updates) != offer:
+            fail(f"standard user (UAC fallback): the offer was not recorded once: asked={asked_for(updates)!r}")
+        if relaunch.get("applyError") != "machine-apply exit 1223" or tree_version() != before:
+            fail(f"standard user (UAC fallback): tree={tree_version()!r} (was {before!r}) last-relaunch={relaunch}")
+        print(f"standard-user UAC fallback as {launched.get('user')!r}: asked once, "
+              f"{relaunch['applyError']!r}, browser started with the link", flush=True)
+    else:
+        if relaunch.get("applyError") or not complete(target_version):
+            fail(f"standard user (0 UAC service): did not commit {target_version}: "
+                 f"tree={tree_version()!r} last-relaunch={relaunch}")
+        if asked_for(updates) != offer or (updates / "pending.json").exists():
+            fail(f"standard user (0 UAC service): offer not cleared: asked={asked_for(updates)!r}")
+        print(f"standard-user 0-UAC service apply as {launched.get('user')!r}: committed {target_version}, "
+              f"browser started at {launched.get('exe')!r} with the link", flush=True)
 
 
 def v0514_handoff(release: Release) -> None:
@@ -568,28 +605,18 @@ def v0514_handoff(release: Release) -> None:
             if start.returncode not in (0, 1056):
                 fail(f"sc start ZanUpdateService failed ({start.returncode}): {start.stdout}{start.stderr}")
             deadline = time.monotonic() + 90.0
-            scm_removed = False
+            svc_stopped = False
             last_query = ""
             while time.monotonic() < deadline:
                 q = subprocess.run(["sc.exe", "queryex", "ZanUpdateService"], capture_output=True, text=True)
                 last_query = f"rc={q.returncode} {q.stdout.strip()} {q.stderr.strip()}"
-                if q.returncode == 1060:
-                    scm_removed = True
-                    break
-                if "STOPPED" in q.stdout:
-                    # Wait briefly for SCM to purge delete-pending service entry once process exits.
-                    for _ in range(40):
-                        q2 = subprocess.run(["sc.exe", "queryex", "ZanUpdateService"], capture_output=True, text=True)
-                        last_query = f"rc={q2.returncode} {q2.stdout.strip()} {q2.stderr.strip()}"
-                        if q2.returncode == 1060:
-                            scm_removed = True
-                            break
-                        time.sleep(0.25)
+                if q.returncode == 0 and "STOPPED" in q.stdout:
+                    svc_stopped = True
                     break
                 time.sleep(0.25)
-            if not scm_removed:
+            if not svc_stopped:
                 pub = (ROOT / "updater-status.json").read_text(encoding="utf-8") if (ROOT / "updater-status.json").exists() else ""
-                fail(f"v0.5.14 ZanUpdateService did not exit and vanish from SCM: {last_query}; requests={requests}; status={pub}")
+                fail(f"v0.5.14 ZanUpdateService did not stop cleanly: {last_query}; requests={requests}; status={pub}")
         finally:
             if config.exists():
                 config.unlink()
@@ -665,7 +692,7 @@ def v0514_handoff(release: Release) -> None:
     no_private_stages()
     print(
         f"PASS v0514-handoff (busy={int(expect_busy)}): requests={requests}, watermark={watermark()}, "
-        f"status={st_json.get('state')}, launched={launched_exe}, scm_removed=True",
+        f"status={st_json.get('state')}, launched={launched_exe}, svc_stopped=True",
         flush=True,
     )
 
@@ -676,7 +703,11 @@ def main() -> None:
                                       "launch-apply-std", "v0514-handoff"))
     ap.add_argument("--tool", required=True, type=Path, help="Pion zan-release-tool.exe")
     ap.add_argument("--home", type=Path, help="launch-apply-std: the standard user's profile directory")
-    ap.add_argument("--setup", type=Path, help="launch-apply-std: the 0.4.7 E2E Setup")
+    ap.add_argument("--setup", type=Path, help="launch-apply-std: the E2E Setup")
+    ap.add_argument("--key-file", type=Path, help="launch-apply-std: pre-generated test-rel-1 private key")
+    ap.add_argument("--public-key", default="", help="launch-apply-std: base64 public key matching --key-file")
+    ap.add_argument("--target-version", default="0.4.7", help="launch-apply-std: target version to stage")
+    ap.add_argument("--expect-uac", action="store_true", help="launch-apply-std: expect UAC fallback (rc=1223)")
     args = ap.parse_args()
     admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
     if args.check == "launch-apply-std":
@@ -686,9 +717,10 @@ def main() -> None:
         local = args.home / "AppData" / "Local"
         env = {**os.environ, "USERPROFILE": str(args.home), "LOCALAPPDATA": str(local),
                "APPDATA": str(args.home / "AppData" / "Roaming"), "TEMP": str(local / "Temp"), "TMP": str(local / "Temp")}
-        work = local / "ZanColdStartStd"
-        (work / "stage").mkdir(parents=True)
-        launch_apply_std(Release(args.tool.resolve(), work / "stage"), work, args.setup, env)
+        work = local / ("ZanColdStartStdUac" if args.expect_uac else "ZanColdStartStd")
+        (work / "stage").mkdir(parents=True, exist_ok=True)
+        rel = Release(args.tool.resolve(), work / "stage", key_file=args.key_file, public_key=args.public_key)
+        launch_apply_std(rel, work, args.setup, env, target_version=args.target_version, expect_uac=args.expect_uac)
         print(f"PASS {args.check}", flush=True)
         return
     if not admin:
