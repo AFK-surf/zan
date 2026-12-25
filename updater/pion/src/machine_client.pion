@@ -366,6 +366,23 @@ fn machine_wait_service(w : World) -> Result[Option[Int], String] {
   Ok(Some(machine_service_exit(res.win32_exit_code, res.service_exit_code)))
 }
 
+fn machine_service_wait_commit(
+  w : World, root : String, version : String, wait_service : () -> Result[Option[Int], String],
+) -> Result[Option[Int], String] {
+  let mut result = wait_service()?
+  // If we attached to a service instance that was already winding down before
+  // our request landed, start it once more while our request is in place.
+  if result is Some(0) && !machine_complete(machine_state(w, root), version) {
+    result = wait_service()?
+  }
+  // If the service still exited 0 without committing (e.g. inbox saturated with
+  // 32 decoy req-* dirs), return None so machine_handoff falls back to UAC.
+  if result is Some(0) && !machine_complete(machine_state(w, root), version) {
+    return Ok(None)
+  }
+  Ok(result)
+}
+
 // Publishes a verified request to the randomized ProgramData inbox and starts
 // the demand-start LocalSystem service without UAC. Returns Ok(None) when the
 // service or inbox is unavailable so machine_handoff falls back to runas UAC.
@@ -394,13 +411,9 @@ fn machine_service_handoff(
     let raw_env = machine_read(w, env_path, MAX_RELEASE_MANIFEST_BYTES.to_int())?
     machine_copy_to_inbox(w, payload_path, path_join(dir, "payload.bin"), payload)?
     setup_atomic(path_join(dir, "envelope.json"), raw_env)?
-    let mut result = machine_wait_service(w)?
-    // If we attached to a service instance that was already winding down before
-    // our request landed, start it once more while our request is in place.
-    if result is Some(0) && !machine_complete(machine_state(w, root), version) {
-      result = machine_wait_service(w)?
-    }
-    Ok(result)
+    machine_service_wait_commit(w, root, version, fn() -> Result[Option[Int], String] {
+      machine_wait_service(w)
+    })
   }
   let result = submit()
   let _ = machine_remove_request(w, dir, journal)
