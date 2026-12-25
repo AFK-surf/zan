@@ -298,3 +298,34 @@ test "downloads peek: a held download says why, with no progress, and a press on
     t.dispose()
   })
 }
+
+test "the Library button is marked while a download waits to be kept, reviewed or discarded, and not once it is settled or in the open Library" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5317, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let push = fn(items : Array[String]) { store.apply_snapshot(fd_snapshot(downloads="{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[" + items.join(",") + "]}")) }
+    push([])
+    store.library_section.set("spaces")
+    let t = fd_tester(store, 280.0)
+    let marked = fn(label : String, want : Bool) {
+      t.run_for(400.0)
+      debug_assert(t.query(view::Role::Status, label="A blocked download is waiting for you") is Some(_) == want, label)
+    }
+    marked("nothing there", false)
+    for hold in ["keep", "review"] {
+      push([lib_held(71, "one.pkg", hold, "Unverified download blocked")])
+      marked(hold, true)
+      fd_audit(t, "marked " + hold)
+    }
+    push([lib_held(72, "policy.zip", "blocked", "Blocked by your organization")])
+    marked("a block there is nothing to do about", false)
+    push([lib_held(71, "one.pkg", "keep", "Unverified download blocked")])
+    marked("held again", true)
+    t.click(view::Role::Button, label="Library")
+    marked("the Library open", false)
+    t.click(view::Role::Button, label="Library")
+    marked("closed, and still held", true)
+    push([dp_item(71, "one.pkg", "complete", 1024L, 100, 1000.0)])
+    marked("kept", false)
+    t.dispose()
+  })
+}
