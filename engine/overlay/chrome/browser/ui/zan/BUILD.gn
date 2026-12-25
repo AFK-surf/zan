@@ -386,6 +386,7 @@ source_set("zan") {
     "zan_pane_drag.cc",
     "zan_pane_drag.h",
     "zan_pane_drag_policy.h",
+    "zan_split_header_color_policy.h",
     "zan_split_header_policy.h",
     "zan_standalone_shortcut_policy.h",
     "zan_standalone_web_contents_host.cc",

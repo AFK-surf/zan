@@ -243,3 +243,118 @@ test "split_header grip: drawn only for a host that drags panes, tells where it 
     t.dispose()
   })
 }
+
+test "split_header adaptive pageBg parses, falls back cleanly, and keeps contrast == 0" {
+  with_zan_test_globals(fn() {
+    // Mixed-version old host without pageBg keeps None & static background.
+    let old_host = sh_must_parse(sh_sample_json(true, false, "https://example.com", "example.com"))
+    debug_assert(old_host.page_bg == None, "missing pageBg yields None")
+
+    // Out-of-range pageBg is ignored safely.
+    let bad_bg = sh_must_parse("{\"tabId\":1,\"url\":\"https://a.test\",\"host\":\"a.test\",\"pageBg\":-1}")
+    debug_assert(bad_bg.page_bg == None, "negative pageBg ignored")
+
+    // Adaptive backgrounds across dark, light, vibrant, and mid-tone colors (both active and inactive).
+    let palette : Array[(String, Int, Bool)] = [
+      ("github-dark-active", 0x0D1117, true),
+      ("github-dark-inactive", 0x0D1117, false),
+      ("pixabay-slate-active", 0x4F637C, true),
+      ("pixabay-slate-inactive", 0x7E888F, false),
+      ("warm-brown-active", 0x675543, true),
+      ("pure-white-active", 0xFFFFFF, true),
+      ("pure-white-inactive", 0xFFFFFF, false),
+      ("vibrant-green-active", 0x2EA043, true),
+      ("vibrant-orange-inactive", 0xE67E22, false),
+    ]
+    for item in palette {
+      let (tag, rgb, act) = item
+      let a = if act { "true" } else { "false" }
+      let raw = "{\"tabId\":7,\"url\":\"https://pixabay.com\",\"host\":\"pixabay.com\",\"canGoBack\":true,\"active\":\{a},\"darkMode\":false,\"pageBg\":\{rgb}}"
+      let st = sh_must_parse(raw)
+      debug_assert(st.page_bg == Some((rgb.to_int64() << 8) | 0xFFL), "\{tag}: page_bg decoded")
+      let sig = signals::signal(st)
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          build_split_header_surface(root, sig, fn(_, _) { () })
+        },
+        w=520.0,
+        h=shell_ui::SPLIT_HEADER_H,
+        theme=lg::ui_theme,
+        dark=shell_ui::split_header_bg_is_dark(st),
+        fanout_limit=64,
+      )
+      t.draw()
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, "\{tag}: contrast_faults=\{cf.length()}")
+    }
+    // Exhaustive mid-tone + grayscale + RGB grid sweep (active and inactive) must have 0 contrast faults.
+    for gray in [0x00, 0x20, 0x40, 0x60, 0x74, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x80, 0xA0, 0xC0, 0xE0, 0xFF] {
+      let rgb = (gray << 16) | (gray << 8) | gray
+      for act in [true, false] {
+        let a = if act { "true" } else { "false" }
+        let raw = "{\"tabId\":8,\"url\":\"https://example.com\",\"host\":\"example.com\",\"canGoBack\":true,\"active\":\{a},\"darkMode\":false,\"pageBg\":\{rgb}}"
+        let st = sh_must_parse(raw)
+        let sig = signals::signal(st)
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit { build_split_header_surface(root, sig, fn(_, _) { () }) },
+          w=520.0, h=shell_ui::SPLIT_HEADER_H, theme=lg::ui_theme,
+          dark=shell_ui::split_header_bg_is_dark(st), fanout_limit=64,
+        )
+        t.draw()
+        let cf = t.contrast_faults()
+        debug_assert(cf.length() == 0, "gray=\{gray} active=\{a}: contrast_faults=\{cf.length()}")
+      }
+    }
+    let steps = [0x00, 0x33, 0x66, 0x78, 0x99, 0xCC, 0xFF]
+    for r in steps {
+      for g in steps {
+        for b in steps {
+          let rgb = (r << 16) | (g << 8) | b
+          let st = sh_must_parse("{\"tabId\":8,\"url\":\"https://example.com\",\"host\":\"example.com\",\"active\":true,\"pageBg\":\{rgb}}")
+          let bg = shell_ui::split_header_bg(st)
+          let primary = shell_ui::split_header_primary_ink(st)
+          let icon = shell_ui::split_header_icon_ink(st)
+          debug_assert(shell_ui::top_toolbar_eff_contrast(primary, bg) >= 4.5, "rgb=\{rgb} primary contrast < 4.5")
+          debug_assert(shell_ui::top_toolbar_eff_contrast(icon, bg) >= 4.5, "rgb=\{rgb} icon contrast < 4.5")
+        }
+      }
+    }
+  })
+}
+
+test "split_header adaptive bg transitions on same tab and settles idle == 0" {
+  with_zan_test_globals(fn() {
+    let s1 = sh_must_parse("{\"tabId\":9,\"url\":\"https://pixabay.com\",\"host\":\"pixabay.com\",\"active\":true,\"pageBg\":5202812}")
+    let s2 = sh_must_parse("{\"tabId\":9,\"url\":\"https://pixabay.com\",\"host\":\"pixabay.com\",\"active\":true,\"pageBg\":16777215}")
+    let s3 = sh_must_parse("{\"tabId\":10,\"url\":\"https://github.com\",\"host\":\"github.com\",\"active\":true,\"pageBg\":856343}")
+    let sig = signals::signal(s1)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_split_header_surface(root, sig, fn(_, _) { () })
+      },
+      w=520.0,
+      h=shell_ui::SPLIT_HEADER_H,
+      theme=lg::ui_theme,
+      dark=true,
+      fanout_limit=64,
+    )
+    t.draw()
+    // Same tab color change smoothly transitions and settles with zero idle redraws.
+    sig.set(s2)
+    t.draw()
+    t.advance(75.0)
+    t.advance(120.0)
+    t.advance(50.0)
+    let f0 = t.frames_on()
+    t.advance(2000.0)
+    debug_assert(t.frames_on() == f0, "0Hz idle after adaptive bg transition: \{f0} -> \{t.frames_on()}")
+    debug_assert(t.idle_said() is None, "idle_said None after adaptive bg transition")
+    // Tab switch updates instantaneously without stalling or leaving idle timers.
+    sig.set(s3)
+    t.draw()
+    let f1 = t.frames_on()
+    t.advance(2000.0)
+    debug_assert(t.frames_on() == f1, "0Hz idle after instant tab switch: \{f1} -> \{t.frames_on()}")
+    debug_assert(t.contrast_faults().length() == 0, "tab switch contrast == 0")
+  })
+}
