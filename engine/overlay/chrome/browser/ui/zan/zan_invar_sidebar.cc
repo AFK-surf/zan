@@ -2900,6 +2900,12 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   SetInvarChildBlurCallback(
       native_view, base::BindRepeating(&ZanInvarSidebar::DismissTransientPopovers,
                                        weak_factory_.GetWeakPtr()));
+  if (IsWinRemoteNativeHandle(native_view)) {
+    SetWinRemoteFallbackFocusCallback(
+        WinRemoteSurfaceIdFromHandle(native_view),
+        base::BindRepeating(&ZanInvarSidebar::FocusActiveWebContents,
+                            weak_factory_.GetWeakPtr()));
+  }
   flyout_visual_cleared_ = true;
   if (views::Widget* w = host_view_->GetWidget()) {
     ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
@@ -3551,7 +3557,18 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
     } else
 #endif
     if (void* native = NativePopupOpenerView()) {
+#if BUILDFLAG(IS_WIN)
+      const std::string* reason = event.FindString("reason");
+      const bool action_opened_field = reason && *reason == "action";
+      if (action_opened_field && IsWinRemoteNativeHandle(native)) {
+        FocusWinRemoteSurfaceForTemporaryIme(
+            WinRemoteSurfaceIdFromHandle(native));
+      } else {
+        FocusInvarNativeViewPlatform(host_view_, native);
+      }
+#else
       FocusInvarNativeViewPlatform(host_view_, native);
+#endif
     } else if (auto* active = GetActiveBrowser()) {
       if (auto* tab = active->GetTabStripModel()->GetActiveWebContents())
         tab->Focus();
@@ -3742,6 +3759,19 @@ void ZanInvarSidebar::RestoreWinFocusAfterChromeAction() {
   }
   if (!ShouldFallbackToActiveWebContentsAfterReclaim(
           focused != nullptr, focused_is_passive_win_invar)) {
+    return;
+  }
+  if (auto* wc = model->GetActiveWebContents();
+      wc && !IsEmptyPlaceholderTab(wc)) {
+    wc->Focus();
+  }
+}
+
+void ZanInvarSidebar::FocusActiveWebContents() {
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  if (!model) {
     return;
   }
   if (auto* wc = model->GetActiveWebContents();
@@ -5342,6 +5372,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     if (!weak) {
       return;
     }
+    last_overlay_nav_committed_ = true;
 #endif
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
@@ -5374,6 +5405,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       shell_view_->HandleBrowserShortcut("new_tab");
     }
     if (self) {
+#if BUILDFLAG(IS_WIN)
+      self->last_overlay_nav_committed_ = true;
+#endif
       self->Reply(reply_surface_id, req_id, true, base::Value(true));
     }
     return;
@@ -5527,6 +5561,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       wc->GetController().LoadURL(nav.url, content::Referrer(), nav.transition,
                                   std::string());
     }
+#if BUILDFLAG(IS_WIN)
+    last_overlay_nav_committed_ = true;
+#endif
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
@@ -7150,6 +7187,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         return;
       }
       restoring_archive_ids_.insert(*id);
+#if BUILDFLAG(IS_WIN)
+      last_overlay_nav_committed_ = true;
+#endif
       // Remove from archivedTabs FIRST; verify __removed_archivedTabs proves
       // THIS call actually claimed the record (zero double-open across rapid
       // double-click or concurrent windows), and re-insert if no browser exists

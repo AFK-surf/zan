@@ -70,8 +70,33 @@ assert "if (!weak)" in pre_handle_block
 can_focus_fn = extract_braced(VIEW_WIN, "bool CanFocusPopupWindowPlatform(")
 reclaim_fn = extract_braced(VIEW_WIN, "bool ReclaimBrowserHostFocusPlatform(")
 
-# Extract real ZanInvarSidebar::RestoreWinFocusAfterChromeAction from zan_invar_sidebar.cc.
+# Extract real ZanInvarSidebar::RestoreWinFocusAfterChromeAction &
+# FocusActiveWebContents from zan_invar_sidebar.cc.
 restore_fn = extract_braced(SIDEBAR, "void ZanInvarSidebar::RestoreWinFocusAfterChromeAction()")
+focus_active_wc_fn = extract_braced(SIDEBAR, "void ZanInvarSidebar::FocusActiveWebContents()")
+
+# Extract real ZanOverlayWidget Win32 focus-restore block from HideInternal(),
+# Show() reset, and HandleInvarInvoke() tail from zan_overlay_widget.cc.
+overlay_hide_win_block = upto(
+    OVERLAY[OVERLAY.index("bool ZanOverlayWidget::HideInternal("):],
+    "    views::Widget* restore_target = nullptr;",
+    "#else",
+)
+overlay_invoke_fn = extract_braced(OVERLAY, "void ZanOverlayWidget::HandleInvarInvoke(")
+overlay_invoke_tail = overlay_invoke_fn[
+    overlay_invoke_fn.rindex("  base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();"):
+    overlay_invoke_fn.rindex("\n}")
+]
+overlay_show_fn = extract_braced(OVERLAY, "bool ZanOverlayWidget::Show(")
+overlay_show_reset = upto(
+    overlay_show_fn,
+    "  const auto revision = ++root_revision_;",
+    "  const base::TimeTicks now = base::TimeTicks::Now();",
+)
+assert "OverlayInvokeCommitsNavigation(method)" in overlay_invoke_tail
+assert "std::exchange(focus_active_web_contents_on_hide_, false)" in OVERLAY
+assert "invar_sidebar_->FocusActiveWebContents();" in overlay_hide_win_block
+assert "focus_active_web_contents_on_hide_ = false;" in overlay_show_reset
 
 # Verify structural invariants across split header, sidebar, shell view, remote GPU, and overlay.
 assert "INFRA-WORKAROUND(invar): https://github.com/AFK-surf/invar/issues/2574" in SIDEBAR
@@ -88,6 +113,8 @@ mock = r'''#include <cstdint>
 #include <functional>
 #include <memory>
 #include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -138,9 +165,17 @@ static HWND g_foreground = nullptr;
 static HWND g_focus = nullptr;
 static int g_set_focus_calls = 0;
 static std::function<void(HWND)> g_on_set_focus;
+static std::function<void()> g_on_widget_activate;
 
 BOOL IsWindow(HWND w) { return (w && w->alive) ? TRUE : FALSE; }
 BOOL IsWindowEnabled(HWND w) { return (w && w->alive && w->enabled) ? TRUE : FALSE; }
+BOOL IsChild(HWND parent, HWND child) {
+  if (!parent || !child || !parent->alive || !child->alive) return FALSE;
+  for (HWND cur = child->parent; cur; cur = cur->parent) {
+    if (cur == parent) return TRUE;
+  }
+  return FALSE;
+}
 HWND GetAncestor(HWND w, int flag) {
   if (flag != GA_ROOT || !w || !w->alive) return nullptr;
   while (w->parent) w = w->parent;
@@ -167,6 +202,8 @@ int MapWindowPoints(HWND, HWND to, POINT* pts, UINT count) {
 }
 
 #define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "CHECK failed: %s\n", #cond); std::exit(2); } } while (0)
+#define BUILDFLAG_INTERNAL_IS_WIN() 1
+#define BUILDFLAG(X) BUILDFLAG_INTERNAL_##X()
 
 namespace base {
 template <class T>
@@ -175,6 +212,7 @@ struct WeakPtr {
   T* ptr = nullptr;
   explicit operator bool() const { return alive && *alive && ptr != nullptr; }
   T* get() const { return (*this) ? ptr : nullptr; }
+  T* operator->() const { return get(); }
 };
 template <class T>
 struct WeakPtrFactory {
@@ -301,7 +339,18 @@ struct FocusManager {
 struct Widget {
   HWND hwnd = nullptr;
   FocusManager* fm = nullptr;
+  bool visible = true;
+  bool minimized = false;
+  int activate_calls = 0;
   FocusManager* GetFocusManager() const { return fm; }
+  bool IsVisible() const { return visible; }
+  bool IsMinimized() const { return minimized; }
+  void Activate() {
+    ++activate_calls;
+    g_foreground = hwnd;
+    g_active = hwnd;
+    if (g_on_widget_activate) g_on_widget_activate();
+  }
 };
 HWND HWNDForWidget(Widget* w) { return w ? w->hwnd : nullptr; }
 }  // namespace views
@@ -360,12 +409,77 @@ class ZanInvarSidebar {
  public:
   BrowserWindowInterface* active_browser = nullptr;
   ZanShellView* shell_view_ = nullptr;
+  bool next_overlay_invoke_ok = true;
+  bool last_overlay_nav_committed = false;
   BrowserWindowInterface* GetActiveBrowser() const { return active_browser; }
+  bool ConsumeOverlayNavigationCommitted() {
+    return std::exchange(last_overlay_nav_committed, false);
+  }
+  void HandleOverlayInvokeJson(uint64_t, int32_t, const std::string&, const std::string&) {
+    last_overlay_nav_committed = next_overlay_invoke_ok;
+  }
   void RestoreWinFocusAfterChromeAction();
+  void FocusActiveWebContents();
   base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{this};
 };
 
-''' + restore_fn + r'''
+''' + restore_fn + "\n" + focus_active_wc_fn + r'''
+
+struct ZanWindowGroup {
+  views::Widget* active_member = nullptr;
+  views::Widget* GetActiveMemberWidget() const { return active_member; }
+};
+struct ZanWindowGroupManager {
+  static ZanWindowGroupManager* inst;
+  ZanWindowGroup* group = nullptr;
+  static ZanWindowGroupManager* GetInstance() { return inst; }
+  ZanWindowGroup* GetGroupForHost(BrowserWindowInterface*) const { return group; }
+};
+ZanWindowGroupManager* ZanWindowGroupManager::inst = nullptr;
+
+class ZanOverlayWidget {
+ public:
+  struct PopupOwner { int generation = 0; };
+  struct Surface { int32_t slot = 1; };
+  BrowserWindowInterface* browser_ = nullptr;
+  views::Widget* browser_widget_ = nullptr;
+  ZanInvarSidebar* invar_sidebar_ = nullptr;
+  bool showing_ = false;
+  PopupOwner popup_owner_;
+  uint64_t root_revision_ = 1;
+  bool focus_active_web_contents_on_hide_ = false;
+  base::WeakPtrFactory<ZanOverlayWidget> weak_factory_{this};
+
+  views::Widget* GetBrowserWidget() const { return browser_widget_; }
+  bool IsShowing() const { return showing_; }
+  Surface surface() const { return {1}; }
+  void KickVsyncPump() {}
+
+  void Show() {
+''' + overlay_show_reset + r'''
+    (void)revision;
+    showing_ = true;
+  }
+
+  void HandleInvoke(const std::string& method) {
+    const uint64_t req_id = 1;
+    const std::string params_json = "{}";
+''' + overlay_invoke_tail + r'''
+  }
+
+  bool HideWin(bool restore_member_focus, bool overlay_owned_focus, HWND overlay_hwnd) {
+    auto weak_self = weak_factory_.GetWeakPtr();
+    const auto revision = root_revision_;
+    const bool focus_web_contents =
+        std::exchange(focus_active_web_contents_on_hide_, false);
+    showing_ = false;
+    if (restore_member_focus) {
+''' + overlay_hide_win_block + r'''
+    }
+    return true;
+  }
+};
+using FakeOverlayHideHost = ZanOverlayWidget;
 }  // namespace zan
 
 #define EXPECT(cond) do { if (!(cond)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); return 1; } } while (0)
@@ -576,9 +690,173 @@ int main() {
     dyn_sb->RestoreWinFocusAfterChromeAction();
     g_on_set_focus = nullptr;
     EXPECT(!dyn_sb && active_wc.focus_calls == 2);
+
+    // 9. Real ZanOverlayWidget Win32 HideInternal focus handoff + FocusActiveWebContents:
+    //    a) Navigation commit (navigate/createTab/activateTab/restoreArchivedTab) -> wc->Focus() called.
+    //    b) Escape cancel (no navigation invoke) -> wc->Focus() NOT called (preserves prior stored focus).
+    //    c) Stale flag cleared on HideInternal(restore=false) and on Show() -> subsequent Escape does NOT steal focus.
+    //    d) External foreground -> neither Activate() nor wc->Focus() called.
+    //    e) Empty placeholder tab -> wc->Focus() NOT called.
+    //    f) Re-entrant revision bump or destruction inside Activate() -> 0 UAF, 0 wc->Focus().
+    active_wc.focus_calls = 0;
+    zan::FakeOverlayHideHost ov;
+    ov.browser_ = &bwi;
+    ov.browser_widget_ = &bw;
+    ov.invar_sidebar_ = &sb;
+    bw.activate_calls = 0;
+
+    // (a) Commit navigate -> focuses active_wc
+    for (const char* method : {"navigate", "createTab", "activateTab", "restoreArchivedTab"}) {
+      int before_wc = active_wc.focus_calls;
+      g_foreground = &overlay;
+      g_focus = &overlay;
+      ov.Show();
+      ov.HandleInvoke(method);
+      EXPECT(ov.HideWin(/*restore_member_focus=*/true, /*overlay_owned_focus=*/true, &overlay));
+      EXPECT(g_foreground == &browser && g_focus == &browser);
+      EXPECT(active_wc.focus_calls == before_wc + 1);
+    }
+
+    // (b) Escape cancel -> Activate & SetFocus restore browser, wc->Focus() NOT called
+    {
+      int before_wc = active_wc.focus_calls;
+      g_foreground = &overlay;
+      g_focus = &overlay;
+      ov.Show();
+      ov.HandleInvoke("omniboxQuery");
+      EXPECT(ov.HideWin(/*restore_member_focus=*/true, /*overlay_owned_focus=*/true, &overlay));
+      EXPECT(g_foreground == &browser && g_focus == &browser);
+      EXPECT(active_wc.focus_calls == before_wc);
+    }
+
+    // (c) Stale navigation flag cleared by restore=false hide AND by Show()
+    {
+      int before_wc = active_wc.focus_calls;
+      g_foreground = &overlay;
+      g_focus = &overlay;
+      ov.Show();
+      ov.HandleInvoke("navigate");
+      EXPECT(ov.HideWin(/*restore_member_focus=*/false, /*overlay_owned_focus=*/true, &overlay));
+      EXPECT(active_wc.focus_calls == before_wc);
+      // Next overlay open + Escape must NOT inherit prior flag
+      ov.Show();
+      EXPECT(ov.HideWin(/*restore_member_focus=*/true, /*overlay_owned_focus=*/true, &overlay));
+      EXPECT(active_wc.focus_calls == before_wc);
+    }
+
+    // (d) External app owns foreground -> never steals foreground or focuses wc
+    {
+      int before_wc = active_wc.focus_calls;
+      int before_act = bw.activate_calls;
+      g_foreground = &external_app;
+      g_focus = &external_app;
+      ov.Show();
+      ov.HandleInvoke("navigate");
+      EXPECT(ov.HideWin(/*restore_member_focus=*/true, /*overlay_owned_focus=*/true, &overlay));
+      EXPECT(g_foreground == &external_app && bw.activate_calls == before_act);
+      EXPECT(active_wc.focus_calls == before_wc);
+    }
+
+    // (e) Empty placeholder tab -> wc->Focus() NOT called
+    {
+      int before_wc = active_wc.focus_calls;
+      active_wc.empty_placeholder = true;
+      g_foreground = &overlay;
+      g_focus = &overlay;
+      ov.Show();
+      ov.HandleInvoke("navigate");
+      EXPECT(ov.HideWin(/*restore_member_focus=*/true, /*overlay_owned_focus=*/true, &overlay));
+      EXPECT(active_wc.focus_calls == before_wc);
+      active_wc.empty_placeholder = false;
+    }
+
+    // (f) Synchronous destruction inside Activate() -> 0 UAF, 0 wc->Focus()
+    {
+      int before_wc = active_wc.focus_calls;
+      auto dyn_ov = std::make_unique<zan::FakeOverlayHideHost>();
+      dyn_ov->browser_ = &bwi;
+      dyn_ov->browser_widget_ = &bw;
+      dyn_ov->invar_sidebar_ = &sb;
+      g_foreground = &overlay;
+      g_focus = &overlay;
+      dyn_ov->Show();
+      dyn_ov->HandleInvoke("navigate");
+      g_on_widget_activate = [&]() { dyn_ov.reset(); };
+      EXPECT(dyn_ov->HideWin(/*restore_member_focus=*/true, /*overlay_owned_focus=*/true, &overlay));
+      g_on_widget_activate = nullptr;
+      EXPECT(!dyn_ov && active_wc.focus_calls == before_wc);
+    }
+
+    // (g) Mutation M10: Show() resets stale focus_active_web_contents_on_hide_ without HideWin()!
+    {
+      int before_wc = active_wc.focus_calls;
+      g_foreground = &overlay;
+      g_focus = &overlay;
+      ov.Show();
+      ov.HandleInvoke("navigate");
+      EXPECT(ov.focus_active_web_contents_on_hide_);
+      ov.Show();
+      EXPECT(!ov.focus_active_web_contents_on_hide_);
+      EXPECT(ov.HideWin(/*restore_member_focus=*/true, /*overlay_owned_focus=*/true, &overlay));
+      EXPECT(active_wc.focus_calls == before_wc);
+    }
+
+    // (h) Mutation M11: Popup menu (popup_owner_.generation > 0) MUST NOT set navigation focus flag!
+    {
+      int before_wc = active_wc.focus_calls;
+      g_foreground = &overlay;
+      g_focus = &overlay;
+      ov.Show();
+      ov.popup_owner_.generation = 1;
+      ov.HandleInvoke("navigate");
+      EXPECT(!ov.focus_active_web_contents_on_hide_);
+      ov.popup_owner_.generation = 0;
+      EXPECT(ov.HideWin(/*restore_member_focus=*/true, /*overlay_owned_focus=*/true, &overlay));
+      EXPECT(active_wc.focus_calls == before_wc);
+    }
+
+    // (i) P2 failed navigation invoke clears focus_active_web_contents_on_hide_ so later Esc preserves prior focus!
+    {
+      int before_wc = active_wc.focus_calls;
+      g_foreground = &overlay;
+      g_focus = &overlay;
+      ov.Show();
+      sb.next_overlay_invoke_ok = false;
+      ov.HandleInvoke("navigate");
+      sb.next_overlay_invoke_ok = true;
+      EXPECT(!ov.focus_active_web_contents_on_hide_);
+      EXPECT(ov.HideWin(/*restore_member_focus=*/true, /*overlay_owned_focus=*/true, &overlay));
+      EXPECT(active_wc.focus_calls == before_wc);
+    }
+
+    // (j) Mutation M13: Re-entrant revision bump inside Activate() aborts without calling wc->Focus()!
+    {
+      int before_wc = active_wc.focus_calls;
+      g_foreground = &overlay;
+      g_focus = &overlay;
+      ov.Show();
+      ov.HandleInvoke("navigate");
+      g_on_widget_activate = [&]() { ++ov.root_revision_; };
+      EXPECT(ov.HideWin(/*restore_member_focus=*/true, /*overlay_owned_focus=*/true, &overlay));
+      g_on_widget_activate = nullptr;
+      EXPECT(active_wc.focus_calls == before_wc);
+    }
+
+    // (k) Mutation N3: overlay_owned_focus == false && focus_web_contents == true while browser
+    //     already owns foreground -> skips Activate() AND still focuses active_wc!
+    {
+      int before_wc = active_wc.focus_calls;
+      int before_act = bw.activate_calls;
+      g_foreground = &browser;
+      g_focus = &browser;
+      ov.Show();
+      ov.HandleInvoke("navigate");
+      EXPECT(ov.HideWin(/*restore_member_focus=*/true, /*overlay_owned_focus=*/false, &overlay));
+      EXPECT(bw.activate_calls == before_act && active_wc.focus_calls == before_wc + 1);
+    }
   }
 
-  std::printf("win_focus_reclaim_test: PASS (real OnMouseRange/OnPointer/PreHandleMSG re-entrancy & reparent, DevTools preserve vs passive Texture/Remote fallback, Route D GA_ROOT)\n");
+  std::printf("win_focus_reclaim_test: PASS (real OnMouseRange/OnPointer/PreHandleMSG re-entrancy & reparent, DevTools preserve vs passive Texture/Remote fallback, overlay navigation focus handoff vs Escape preserve, Route D GA_ROOT)\n");
   return 0;
 }
 '''

@@ -194,8 +194,9 @@ struct Screen {{
 
 using HWND = void*;
 [[maybe_unused]] constexpr unsigned int GA_ROOT = 2;
+static HWND g_win_foreground = nullptr;
 [[maybe_unused]] inline int IsWindow(HWND h) {{ return h != nullptr; }}
-[[maybe_unused]] inline HWND GetForegroundWindow() {{ return nullptr; }}
+[[maybe_unused]] inline HWND GetForegroundWindow() {{ return g_win_foreground; }}
 [[maybe_unused]] inline HWND GetFocus() {{ return nullptr; }}
 [[maybe_unused]] inline int IsChild(HWND, HWND) {{ return 0; }}
 [[maybe_unused]] inline HWND GetAncestor(HWND h, unsigned int) {{ return h; }}
@@ -277,7 +278,9 @@ struct ZanWindowGroupManager {{
 
 struct MockSidebar {{
   int stop_omnibox_calls = 0;
+  int focus_active_wc_calls = 0;
   void StopOmniboxSession() {{ ++stop_omnibox_calls; }}
+  void FocusActiveWebContents() {{ ++focus_active_wc_calls; }}
 }};
 
 class ZanOverlayWidget {{
@@ -300,6 +303,7 @@ class ZanOverlayWidget {{
   bool IsStaged() const {{ return stage_; }}
   bool stage_ = false;
   bool visual_cleared_ = false;
+  bool focus_active_web_contents_on_hide_ = false;
   gfx::Rect stage_screen_bounds_;
   int stage_dock_ = 0;
   base::OneShotTimer stage_timer_;
@@ -768,6 +772,17 @@ int main() {{
     ov.StageCard(gfx::Size(440, 560), gfx::Vector2d(0, 0));
 #if BUILDFLAG(IS_WIN)
     assert(ov.widget_->active);
+    // Navigation commit on Win32 overlay hands focus to active WebContents once on Hide().
+    MockSidebar nav_sb;
+    bw.visible = true;
+    ov.invar_sidebar_ = &nav_sb;
+    ov.focus_active_web_contents_on_hide_ = true;
+    g_win_foreground = views::HWNDForWidget(&bw);
+    assert(ov.Hide());
+    assert(nav_sb.focus_active_wc_calls == 1);
+    assert(!ov.focus_active_web_contents_on_hide_);
+    ov.invar_sidebar_ = nullptr;
+    g_win_foreground = nullptr;
 #else
     assert(!ov.widget_->active);
 #endif

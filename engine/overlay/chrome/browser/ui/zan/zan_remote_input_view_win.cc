@@ -447,8 +447,88 @@ bool ZanRemoteInputViewWin::DispatchAxAction(
 }
 
 void ZanRemoteInputViewWin::SetImeState(bool active, double x, double y, double w, double h) {
+  const bool was_active = remote_ime_.active;
   remote_ime_ = {active, x, y, w, h};
+  if (!active)
+    pending_ime_focus_on_activate_ = false;
+  if (forward_shortcuts_ && active && !was_active) {
+    if (HasFocus() && focus_acquired_for_drag_) {
+      focus_acquired_for_ime_ = true;
+    } else if (!HasFocus() && AcquireTemporaryFocus(/*for_ime=*/true)) {
+      if (ime_.focused)
+        ApplyRemoteImeState(/*notify_input_method=*/true);
+      return;
+    }
+  }
   ApplyRemoteImeState(/*notify_input_method=*/true);
+  if (forward_shortcuts_ && !active && was_active && focus_acquired_for_ime_) {
+    focus_acquired_for_ime_ = false;
+    ReleaseTemporaryFocus();
+  }
+}
+
+bool ZanRemoteInputViewWin::AcquireTemporaryFocus(bool for_ime) {
+  if (!forward_shortcuts_ || !IsFocusable() || HasFocus())
+    return false;
+  views::Widget* widget = GetWidget();
+  if (!widget || !widget->IsActive()) {
+    if (for_ime)
+      pending_ime_focus_on_activate_ = true;
+    return false;
+  }
+  auto weak = weak_factory_.GetWeakPtr();
+  if (!focus_acquired_for_ime_ && !focus_acquired_for_drag_) {
+    if (views::FocusManager* fm = GetFocusManager()) {
+      pre_temp_focus_view_.SetView(fm->GetFocusedView());
+    }
+  }
+  if (for_ime) {
+    focus_acquired_for_ime_ = true;
+    pending_ime_focus_on_activate_ = false;
+  } else {
+    focus_acquired_for_drag_ = true;
+  }
+  RequestFocus();
+  if (!weak)
+    return false;
+  if (!HasFocus()) {
+    if (for_ime)
+      focus_acquired_for_ime_ = false;
+    else
+      focus_acquired_for_drag_ = false;
+    if (!focus_acquired_for_ime_ && !focus_acquired_for_drag_)
+      pre_temp_focus_view_.SetView(nullptr);
+    return false;
+  }
+  return true;
+}
+
+void ZanRemoteInputViewWin::ReleaseTemporaryFocus() {
+  if (focus_acquired_for_ime_ || focus_acquired_for_drag_)
+    return;
+  views::View* restore = pre_temp_focus_view_.view();
+  pre_temp_focus_view_.SetView(nullptr);
+  if (!HasFocus())
+    return;
+  if (views::FocusManager* fm = GetFocusManager()) {
+    if (restore && restore != this && restore->IsFocusable() &&
+        restore->GetWidget() == GetWidget()) {
+      fm->SetFocusedView(restore);
+    } else if (fallback_focus_) {
+      auto cb = fallback_focus_;
+      cb.Run();
+    } else {
+      fm->ClearFocus();
+    }
+  }
+}
+
+void ZanRemoteInputViewWin::FocusForTemporaryIme() {
+  if (forward_shortcuts_ && !HasFocus()) {
+    AcquireTemporaryFocus(/*for_ime=*/true);
+  } else if (IsFocusable()) {
+    RequestFocus();
+  }
 }
 
 void ZanRemoteInputViewWin::ApplyRemoteImeState(bool notify_input_method) {
@@ -513,17 +593,24 @@ bool ZanRemoteInputViewWin::OnMousePressed(const ui::MouseEvent& event) {
     return false;
   pointer_focus_.Begin(HasFocus());
   ++input_generation_;
-  if (IsFocusable())
+  if (!forward_shortcuts_ && IsFocusable())
     RequestFocus();
+  auto weak = weak_factory_.GetWeakPtr();
   api_->input_pointer(sid_, ZAN_REMOTE_WIN_POINTER_DOWN, event.x(), event.y(),
                       MapMouseButton(event), EventMods(event), NowMs());
+  if (!weak)
+    return true;
   wake_.Run();
+  if (weak && forward_shortcuts_ && remote_ime_.active && !HasFocus())
+    AcquireTemporaryFocus(/*for_ime=*/true);
   return true;
 }
 
 bool ZanRemoteInputViewWin::OnMouseDragged(const ui::MouseEvent& event) {
   if (!api_ || !api_->input_pointer)
     return false;
+  if (forward_shortcuts_ && !HasFocus() && !focus_acquired_for_drag_)
+    AcquireTemporaryFocus(/*for_ime=*/false);
   api_->input_pointer(sid_, ZAN_REMOTE_WIN_POINTER_MOVE, event.x(), event.y(),
                       MapMouseButton(event), EventMods(event), NowMs());
   wake_.Run();
@@ -533,10 +620,17 @@ bool ZanRemoteInputViewWin::OnMouseDragged(const ui::MouseEvent& event) {
 void ZanRemoteInputViewWin::OnMouseReleased(const ui::MouseEvent& event) {
   if (!api_ || !api_->input_pointer)
     return;
+  auto weak = weak_factory_.GetWeakPtr();
   api_->input_pointer(sid_, ZAN_REMOTE_WIN_POINTER_UP, event.x(), event.y(),
                       MapMouseButton(event), EventMods(event), NowMs());
+  if (!weak)
+    return;
   pointer_focus_.pressed.reset();
   wake_.Run();
+  if (weak && focus_acquired_for_drag_) {
+    focus_acquired_for_drag_ = false;
+    ReleaseTemporaryFocus();
+  }
 }
 
 void ZanRemoteInputViewWin::OnMouseMoved(const ui::MouseEvent& event) {
@@ -556,6 +650,7 @@ void ZanRemoteInputViewWin::OnMouseExited(const ui::MouseEvent& event) {
 }
 
 void ZanRemoteInputViewWin::OnMouseCaptureLost() {
+  auto weak = weak_factory_.GetWeakPtr();
   pointer_focus_.pressed.reset();
   if (api_ &&
       api_->struct_size >=
@@ -563,7 +658,13 @@ void ZanRemoteInputViewWin::OnMouseCaptureLost() {
               sizeof(api_->input_capture_lost) &&
       api_->input_capture_lost) {
     api_->input_capture_lost(sid_);
+    if (!weak)
+      return;
     wake_.Run();
+  }
+  if (weak && focus_acquired_for_drag_) {
+    focus_acquired_for_drag_ = false;
+    ReleaseTemporaryFocus();
   }
 }
 
@@ -605,12 +706,37 @@ void ZanRemoteInputViewWin::OnFocus() {
 }
 
 void ZanRemoteInputViewWin::OnBlur() {
+  focus_acquired_for_ime_ = false;
+  focus_acquired_for_drag_ = false;
+  pending_ime_focus_on_activate_ = false;
+  pre_temp_focus_view_.SetView(nullptr);
   const bool was_focused = ime_.focused;
   EndInput();
   views::View::OnBlur();
   if (was_focused && blur_) {
     auto cb = blur_;
     cb.Run();
+  }
+}
+
+void ZanRemoteInputViewWin::AddedToWidget() {
+  views::View::AddedToWidget();
+  widget_observation_.Reset();
+  if (views::Widget* w = GetWidget())
+    widget_observation_.Observe(w);
+}
+
+void ZanRemoteInputViewWin::RemovedFromWidget() {
+  widget_observation_.Reset();
+  views::View::RemovedFromWidget();
+}
+
+void ZanRemoteInputViewWin::OnWidgetActivationChanged(views::Widget*,
+                                                      bool active) {
+  if (active && pending_ime_focus_on_activate_) {
+    pending_ime_focus_on_activate_ = false;
+    if (forward_shortcuts_ && remote_ime_.active && !HasFocus())
+      AcquireTemporaryFocus(/*for_ime=*/true);
   }
 }
 

@@ -121,9 +121,12 @@ bool AttachWinRemoteSurfaceView(views::NativeViewHost* host,
 void SyncWinRemoteSurfaceBounds(views::NativeViewHost* host, int32_t sid);
 void DetachWinRemoteSurfaceView(views::NativeViewHost* host, int32_t sid);
 void FocusWinRemoteSurface(views::NativeViewHost* host, int32_t sid);
+void FocusWinRemoteSurfaceForTemporaryIme(int32_t sid);
 bool WinRemoteSurfaceHasFocus(int32_t sid);
 bool WinRemoteSurfaceMounted(views::NativeViewHost* host, int32_t sid);
 void SetWinRemoteBlurCallback(int32_t sid, base::RepeatingClosure blur);
+void SetWinRemoteFallbackFocusCallback(int32_t sid,
+                                       base::RepeatingClosure fallback);
 void SetWinRemoteTopResizePassthroughDip(int32_t sid, int dip);
 void SetWinRemotePopupShortcutTarget(int32_t sid,
                                      base::RepeatingCallback<void*()> target);

@@ -299,6 +299,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
                            const gfx::Rect& overlay_rect);
 #if BUILDFLAG(IS_WIN)
   void RestoreWinFocusAfterChromeAction();
+  void FocusActiveWebContents();
 #endif
   void PushSnapshot();
   void PushSnapshotToEmptyNtp();
@@ -362,6 +363,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
                                const std::string& method,
                                const std::string& params_json);
   void HandleTextureSetDragRects(const ZanInvarRect* rects, uint32_t count);
+  bool ConsumeOverlayNavigationCommitted() {
+    const bool committed = last_overlay_nav_committed_;
+    last_overlay_nav_committed_ = false;
+    return committed;
+  }
 #endif
 
   // Snapshots effective per-tab (Space, Folder) placements owned by `host` for
@@ -1027,6 +1033,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::ScopedObservation<ProfileAttributesStorage,
                           ProfileAttributesStorage::Observer>
       profile_storage_observation_{this};
+#if BUILDFLAG(IS_WIN)
+  bool last_overlay_nav_committed_ = false;
+#endif
   base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{this};
 };
 

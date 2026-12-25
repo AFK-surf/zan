@@ -141,6 +141,10 @@ class DesktopInput:
         self._remote_seen = set()
         self._remote_miss_until = {}
 
+    @property
+    def require_remote(self):
+        return self._require_remote
+
     def _root_entries(self):
         entries = []
         top_windows = []

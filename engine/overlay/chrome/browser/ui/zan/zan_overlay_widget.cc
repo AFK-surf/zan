@@ -562,11 +562,29 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
     return;
   }
   base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
+#if BUILDFLAG(IS_WIN)
+  const bool set_nav_focus =
+      IsShowing() && popup_owner_.generation == 0 &&
+      OverlayInvokeCommitsNavigation(method);
+  if (set_nav_focus) {
+    focus_active_web_contents_on_hide_ = true;
+    if (invar_sidebar_) {
+      invar_sidebar_->ConsumeOverlayNavigationCommitted();
+    }
+  }
+#endif
   if (invar_sidebar_) {
     invar_sidebar_->HandleOverlayInvokeJson(req_id, surface().slot, method,
                                             params_json);
   }
   if (weak_self) {
+#if BUILDFLAG(IS_WIN)
+    if (set_nav_focus &&
+        (!weak_self->invar_sidebar_ ||
+         !weak_self->invar_sidebar_->ConsumeOverlayNavigationCommitted())) {
+      weak_self->focus_active_web_contents_on_hide_ = false;
+    }
+#endif
     weak_self->KickVsyncPump();
   }
 }
@@ -883,6 +901,9 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
       SetWindowGlassRegionPlatform(widget_.get(), 0, 0, 0, 0, 0, false, 0.0);
   }
   const auto revision = ++root_revision_;
+#if BUILDFLAG(IS_WIN)
+  focus_active_web_contents_on_hide_ = false;
+#endif
   const base::TimeTicks now = base::TimeTicks::Now();
   const std::string sig = RequestSignature(request);
   const bool duplicate_burst =
@@ -1338,6 +1359,10 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
                                     bool externally_hidden) {
   base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
   const auto revision = root_revision_;
+#if BUILDFLAG(IS_WIN)
+  const bool focus_web_contents =
+      std::exchange(focus_active_web_contents_on_hide_, false);
+#endif
   EndStage();
   if (!weak_self || root_revision_ != revision)
     return false;
@@ -1379,8 +1404,8 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
   RefreshPopupMouseAccess(false);
   if (restore_member_focus) {
 #if BUILDFLAG(IS_WIN)
-    if (overlay_owned_focus) {
-      views::Widget* restore_target = nullptr;
+    views::Widget* restore_target = nullptr;
+    if (overlay_owned_focus || focus_web_contents) {
       if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
         if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
           if (views::Widget* mw = group->GetActiveMemberWidget();
@@ -1395,18 +1420,20 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
           restore_target = bw;
         }
       }
-      if (restore_target) {
-        // Chromium's Win32 HWNDMessageHandler::Hide() uses SWP_NOACTIVATE, so
-        // hiding an active WS_EX_TOOLWINDOW overlay leaves fg/active/focus
-        // stuck on the hidden overlay HWND (and its embedded child HWND).
-        HWND target_hwnd = views::HWNDForWidget(restore_target);
-        HWND target_root_hwnd =
-            (target_hwnd && ::IsWindow(target_hwnd))
-                ? ::GetAncestor(target_hwnd, GA_ROOT)
-                : nullptr;
-        if (!target_root_hwnd) {
-          target_root_hwnd = target_hwnd;
-        }
+    }
+    if (restore_target) {
+      // Chromium's Win32 HWNDMessageHandler::Hide() uses SWP_NOACTIVATE, so
+      // hiding an active WS_EX_TOOLWINDOW overlay leaves fg/active/focus
+      // stuck on the hidden overlay HWND (and its embedded child HWND).
+      HWND target_hwnd = views::HWNDForWidget(restore_target);
+      HWND target_root_hwnd =
+          (target_hwnd && ::IsWindow(target_hwnd))
+              ? ::GetAncestor(target_hwnd, GA_ROOT)
+              : nullptr;
+      if (!target_root_hwnd) {
+        target_root_hwnd = target_hwnd;
+      }
+      if (overlay_owned_focus) {
         // Re-verify foreground after Hide(): only restore activation when we
         // can positively confirm foreground still belongs to the overlay or
         // target window (GetForegroundWindow() can return nullptr during
@@ -1418,7 +1445,7 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
              (target_root_hwnd && fg_after_hide == target_root_hwnd));
         if (fg_still_ours) {
           restore_target->Activate();
-          if (!weak_self) {
+          if (!weak_self || revision != root_revision_) {
             return true;
           }
           // Never dereference raw `restore_target` after Activate(): validate
@@ -1444,6 +1471,16 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
               }
             }
           }
+        }
+      }
+      if (focus_web_contents && weak_self && revision == root_revision_ &&
+          invar_sidebar_ && target_hwnd && ::IsWindow(target_hwnd)) {
+        HWND fg_final = ::GetForegroundWindow();
+        const bool target_owns_foreground =
+            fg_final == target_hwnd ||
+            (target_root_hwnd && fg_final == target_root_hwnd);
+        if (target_owns_foreground) {
+          invar_sidebar_->FocusActiveWebContents();
         }
       }
     }
@@ -2298,6 +2335,7 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
     remote_frame_stale_ = false;
 #if BUILDFLAG(IS_WIN)
     visual_cleared_ = false;
+    focus_active_web_contents_on_hide_ = false;
 #endif
     invar_host_ = nullptr;
     overlay_sync_state_.Reset();

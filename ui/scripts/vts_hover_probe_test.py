@@ -2551,6 +2551,9 @@ int main() {
     )
     fixture = fixture.replace(
         "struct Sidebar {",
+        "inline bool IsWinRemoteNativeHandle(const void*) { return false; }\n"
+        "inline int32_t WinRemoteSurfaceIdFromHandle(const void*) { return 0; }\n"
+        "inline void FocusWinRemoteSurfaceForTemporaryIme(int32_t) {}\n"
         "struct TextureViewStub { bool PointerStartedInSidebar(bool k) { return k; } void FinishPopupPointer() {} void RequestFocus() {} bool HasFocus() const { return false; } };\n"
         "struct Sidebar { void* browser_ = nullptr; bool legacy_snapshot_dirty_ = false; TextureViewStub* ActiveTextureHostView(bool = true) const { return nullptr; }",
     )

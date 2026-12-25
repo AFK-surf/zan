@@ -543,6 +543,7 @@ void TestChildHwndShortcutForwardingPolicy() {
   // Core browser shortcuts MUST forward from focused sidebar child HWND:
   assert(!ShouldForwardChildHwndKeyToParent('K', true, false, false, false));  // Ctrl+K belongs to web apps
   assert(ShouldForwardChildHwndKeyToParent('L', true, false, false, false));   // Ctrl+L
+  assert(ShouldForwardChildHwndKeyToParent('N', true, false, false, false));   // Ctrl+N (New Window)
   assert(ShouldForwardChildHwndKeyToParent('T', true, false, false, false));   // Ctrl+T
   assert(ShouldForwardChildHwndKeyToParent('W', true, false, false, false));   // Ctrl+W
   assert(ShouldForwardChildHwndKeyToParent('R', true, false, false, false));   // Ctrl+R
@@ -597,13 +598,26 @@ void TestChildHwndShortcutForwardingPolicy() {
   assert(!ShouldForwardChildHwndKeyToParent(0x79, false, true, false, true));   // Alt+F10
   assert(!ShouldForwardChildHwndKeyToParent(0x79, true, false, false, false));  // Ctrl+F10
   // European AltGr (Ctrl+Alt) printable combinations must NEVER be stolen!
-  for (uint32_t vk : {'K', 'L', 'T', 'W', 'S', 'C', '2', '7', '8', '9', '0'}) {
+  for (uint32_t vk : {'K', 'L', 'N', 'T', 'W', 'S', 'C', '2', '7', '8', '9', '0'}) {
     assert(!ShouldForwardChildHwndKeyToParent(vk, true, true, false, false));
     assert(!ShouldForwardChildHwndKeyToParent(vk, true, true, false, true));
     assert(!ShouldForwardChildHwndKeyToParent(vk, true, true, true, false));
   }
   // Alt+F4 belongs to OS DefWindowProc, not swallowed here
   assert(!ShouldForwardChildHwndKeyToParent(0x73, false, true, false, true));
+
+  // Overlay navigation-commit invokes hand focus back to active WebContents on hide;
+  // cancel / query / non-navigation invokes must preserve prior focus.
+  assert(zan::OverlayInvokeCommitsNavigation("navigate"));
+  assert(zan::OverlayInvokeCommitsNavigation("createTab"));
+  assert(zan::OverlayInvokeCommitsNavigation("activateTab"));
+  assert(zan::OverlayInvokeCommitsNavigation("restoreArchivedTab"));
+  assert(!zan::OverlayInvokeCommitsNavigation("overlayClose"));
+  assert(!zan::OverlayInvokeCommitsNavigation("omniboxQuery"));
+  assert(!zan::OverlayInvokeCommitsNavigation("omniboxStop"));
+  assert(!zan::OverlayInvokeCommitsNavigation("copyText"));
+  assert(!zan::OverlayInvokeCommitsNavigation("executeCommand"));
+  assert(!zan::OverlayInvokeCommitsNavigation(""));
 
   // ForwardedChildKeyTracker: paired keyup forwarding (even if modifiers were
   // released first, or after key-repeat downs) prevents M159 KeyEvent::IsRepeated

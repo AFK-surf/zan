@@ -1183,6 +1183,31 @@ class RecoveryOverlapAndMacAxTest(unittest.TestCase):
             self.assertTrue(mac._has_ancestor(addr, sidebar))
             self.assertFalse(mac._has_ancestor(sidebar, sidebar))
 
+    def test_sidebar_scroll_requirement_reads_real_require_remote_property(self):
+        import address_search
+
+        class FakeRemoteDesktop:
+            def __init__(self, require_remote):
+                self._require_remote = require_remote
+
+            @property
+            def require_remote(self):
+                return self._require_remote
+
+        class MissingAttrDesktop:
+            pass
+
+        with mock.patch.object(address_search.sys, "platform", "win32"):
+            self.assertTrue(address_search._requires_sidebar_space_scroll(FakeRemoteDesktop(True)))
+            self.assertFalse(address_search._requires_sidebar_space_scroll(FakeRemoteDesktop(False)))
+            with self.assertRaises(AttributeError):
+                address_search._requires_sidebar_space_scroll(MissingAttrDesktop())
+        with mock.patch.object(address_search.sys, "platform", "darwin"):
+            self.assertTrue(address_search._requires_sidebar_space_scroll(MissingAttrDesktop()))
+
+        win_src = (Path(__file__).resolve().parent / "real_browser" / "windows.py").read_text(encoding="utf-8")
+        self.assertIn("def require_remote(self):\n        return self._require_remote", win_src)
+
 
 if __name__ == "__main__":
     unittest.main()

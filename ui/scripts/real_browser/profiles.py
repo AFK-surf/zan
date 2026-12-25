@@ -21,7 +21,11 @@ import frame_intervals
 import layout
 import mac_candidate
 import win_candidate
-from address_search import check_search, search_provider
+from address_search import (
+    _requires_sidebar_space_scroll,
+    check_search,
+    search_provider,
+)
 from crashpad import environment, no_dumps, verify_handler, wind_down
 from session_recovery import recovery_session
 from runtime_inventory import ActionTrace
@@ -275,7 +279,10 @@ def case_folders(browser):
     window = browser.cdp("Browser.getWindowForTarget", targetId=original)["windowId"]
     browser.click("FolderToExercise")
     disclosure("collapsed folder retains its active child", True, True)
-    other = browser.cdp("Target.createTarget", url="data:text/html,<title>Outside%20folder</title>")["targetId"]
+    other = browser.cdp(
+        "Target.createTarget",
+        url="data:text/html,<title>Outside%20folder</title><div%20style='height:3000px'></div>",
+    )["targetId"]
     if browser.cdp("Browser.getWindowForTarget", targetId=other)["windowId"] != window:
         raise AssertionError("Folder fixture opened in another window")
     browser.cdp("Target.activateTarget", targetId=other)
@@ -293,6 +300,30 @@ def case_folders(browser):
     disclosure("expanded folder restores its inactive child", False, True)
     if not active() or set(favorites.pages(browser)) != {original, other}:
         raise AssertionError("Folder disclosure changed the active tab or the tab set")
+    until(
+        "active page retains keyboard focus after folder toggle",
+        lambda: browser.cdp(
+            "Runtime.evaluate", session=session, returnByValue=True,
+            expression="document.hasFocus()",
+        )["result"].get("value") is True,
+        browser.proc,
+    )
+    folder_scroll_required = _requires_sidebar_space_scroll(browser.desktop)
+    print(f"[focus-check] folder_scroll_required={folder_scroll_required}", flush=True)
+    if folder_scroll_required:
+        browser.cdp("Runtime.evaluate", session=session, expression="window.scrollTo(0, 0)")
+        if sys.platform == "darwin":
+            browser.desktop.key(49)
+        else:
+            browser.desktop.shortcut("{SPACE}")
+        until(
+            "Space scrolls active page after folder toggle",
+            lambda: float(browser.cdp(
+                "Runtime.evaluate", session=session, returnByValue=True,
+                expression="window.scrollY",
+            )["result"].get("value") or 0) > 0,
+            browser.proc,
+        )
     browser.cdp("Target.detachFromTarget", sessionId=session)
     browser.cdp("Target.closeTarget", targetId=other)
     until("original tab alone after folder test", lambda: set(favorites.pages(browser)) == {original}, browser.proc)

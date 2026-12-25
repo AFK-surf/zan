@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
 
@@ -854,6 +855,7 @@ inline bool ShouldForwardChildHwndKeyToParent(uint32_t vk,
       // & selection keys (A, C, V, X, Z, Y) so sidebar text inputs work natively.
       switch (vk) {
         case 'L':     // Address Bar / Location
+        case 'N':     // New Window
         case 'T':     // New Tab
         case 'W':     // Close Tab
         case 'R':     // Reload
@@ -998,6 +1000,15 @@ inline constexpr bool ShouldFallbackToActiveWebContentsAfterReclaim(
     bool has_focused_view,
     bool focused_is_passive_win_invar) {
   return !has_focused_view || focused_is_passive_win_invar;
+}
+
+// Overlay invokes that commit a page navigation or tab selection and must hand
+// keyboard focus back to the active WebContents when the overlay hides. Cancel
+// / query / non-navigation invokes (e.g. Escape -> overlayClose) return false
+// so FocusManager restores whatever view had focus before the overlay opened.
+inline constexpr bool OverlayInvokeCommitsNavigation(std::string_view method) {
+  return method == "navigate" || method == "createTab" ||
+         method == "activateTab" || method == "restoreArchivedTab";
 }
 
 }  // namespace zan

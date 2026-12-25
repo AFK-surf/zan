@@ -1974,8 +1974,10 @@ class ZanOverlayWidget {
   ZanInvarLoader* SurfaceLoader() const { return OverlayLoader(); }
   struct MockSidebar {
     int stop_omnibox_calls = 0;
+    int focus_active_wc_calls = 0;
     std::string active_profile_id = "Default";
     void StopOmniboxSession() { ++stop_omnibox_calls; }
+    void FocusActiveWebContents() { ++focus_active_wc_calls; }
     std::string GetActiveProfileId() const { return active_profile_id; }
   };
   struct ZanWindowGroup {
@@ -2014,6 +2016,7 @@ class ZanOverlayWidget {
   int32_t invar_surface_id_ = 1;
   bool invar_attached_ = true;
   bool visual_cleared_ = false;
+  bool focus_active_web_contents_on_hide_ = false;
   bool focusing_invar_surface_ = false;
   std::unique_ptr<views::PaintAsActiveLock> paint_as_active_lock_;
   base::WeakPtrFactory<ZanOverlayWidget> weak_factory_{this};
@@ -2049,6 +2052,8 @@ class ZanOverlayWidget {
   bool RunHideInternalWin(bool restore_member_focus, bool externally_hidden = false) {
     base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
     const auto revision = root_revision_;
+    const bool focus_web_contents =
+        std::exchange(focus_active_web_contents_on_hide_, false);
 """
         + hide_internal_body
         + r"""
@@ -2469,10 +2474,22 @@ int main() {
     const int prev_set_focus = g_set_focus_calls;
     const bool hid = ov_h.RunHideInternalWin(/*restore_member_focus=*/true);
     Check(hid && sb.stop_omnibox_calls == 1 && bw.activate_calls == 1 &&
+              sb.focus_active_wc_calls == 0 &&
               g_os_foreground == views::HWNDForWidget(&bw) &&
               g_os_focus == views::HWNDForWidget(&bw) &&
               g_set_focus_calls == prev_set_focus + 1,
-          "Win32 HideInternal restores foreground and moves Win32 focus off hidden child HWND to browser");
+          "Win32 HideInternal restores foreground and moves Win32 focus off hidden child HWND to browser without stealing WebContents focus on cancel");
+
+    // Committed navigation in overlay -> HideInternal hands focus to active WebContents once:
+    ov_h.widget_->visible = true;
+    ov_h.widget_->active = true;
+    ov_h.focus_active_web_contents_on_hide_ = true;
+    g_os_foreground = views::HWNDForWidget(ov_h.widget_.get());
+    g_os_focus = g_fake_child_nv;
+    const bool hid_nav = ov_h.RunHideInternalWin(/*restore_member_focus=*/true);
+    Check(hid_nav && sb.focus_active_wc_calls == 1 &&
+              !ov_h.focus_active_web_contents_on_hide_,
+          "Win32 HideInternal calls FocusActiveWebContents once after navigation commit");
 
     // External app holds foreground -> zero focus theft:
     ov_h.widget_->visible = true;
