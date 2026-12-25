@@ -1781,3 +1781,84 @@ test("removing GpuDataManager::IsGpuCompositingDisabled or OnGpuInfoUpdate fallb
     assert.throws(() => assertGpuCompositingDisabledContract(p, i, l, r), assert.AssertionError);
   }
 });
+
+test("Mixed DRM Tab hooks wire prefs, BrowserView, and commands", () => {
+  const prefs = postImage("chrome/browser/prefs/browser_prefs.cc");
+  assert.ok(prefs.includes("zan::RegisterDrmTabProfilePrefs(registry);"));
+
+  const view = postImage("chrome/browser/ui/views/frame/browser_view.cc");
+  assert.ok(view.includes("zan::EnsureDrmTabStripObserver("));
+  assert.ok(view.includes("zan::NotifyDrmTabBoundsChanged("));
+
+  const cmds = postImage("chrome/browser/ui/browser_commands.cc");
+  inOrder(
+    cmds,
+    "if (zan::DrmTabReload(new_tab, bypass_cache))",
+    "DevToolsWindow* const devtools =",
+  );
+  const canBack = after(cmds, "bool CanGoBack(content::WebContents*");
+  inOrder(
+    canBack,
+    "if (zan::DrmTabCanGoBack(web_contents).value_or(false))",
+    "BackWithoutHistory",
+  );
+  const afterCanBack = after(
+    canBack,
+    "BackToOpenerController::CanGoBackToOpener(",
+  );
+  inOrder(
+    afterCanBack,
+    "if (zan::DrmTabCanGoBack(web_contents).value_or(false))",
+    "web_contents->GetController().ShouldEnableBackButton()",
+  );
+  const goBackBrowser = after(cmds, "void GoBack(BrowserWindowInterface*");
+  inOrder(
+    goBackBrowser,
+    "zan::DrmTabCanGoBack(current).value_or(false)",
+    "GetTabAndRevertIfNecessary(browser, disposition)",
+  );
+  inOrder(
+    goBackBrowser,
+    "if (zan::DrmTabGoBack(web_contents))",
+    "if (web_contents->GetController().CanGoBack())",
+  );
+  const canFwdBrowser = after(
+    cmds,
+    "bool CanGoForward(const BrowserWindowInterface* browser)",
+  );
+  inOrder(
+    canFwdBrowser,
+    "if (zan::DrmTabCanGoForward(web_contents).value_or(false))",
+    "web_contents->GetController().CanGoForward()",
+  );
+  const canFwdWc = after(cmds, "bool CanGoForward(content::WebContents*");
+  inOrder(
+    canFwdWc,
+    "if (zan::DrmTabCanGoForward(web_contents).value_or(false))",
+    "web_contents->GetController().CanGoForward()",
+  );
+  const enableFwd = after(cmds, "bool ShouldEnableForwardButton(");
+  inOrder(
+    enableFwd,
+    "if (zan::DrmTabCanGoForward(web_contents).value_or(false))",
+    "ShouldEnableForwardButton()",
+  );
+  const goFwdBrowser = after(cmds, "void GoForward(BrowserWindowInterface*");
+  inOrder(
+    goFwdBrowser,
+    "zan::DrmTabCanGoForward(current).value_or(false)",
+    "if (zan::DrmTabGoForward(tab->GetContents()))",
+  );
+  const goFwdWc = after(cmds, "void GoForward(content::WebContents*");
+  inOrder(
+    goFwdWc,
+    "if (zan::DrmTabGoForward(web_contents))",
+    "web_contents->GetController().GoForward()",
+  );
+  const stop = after(cmds, "void Stop(BrowserWindowInterface* browser)");
+  inOrder(
+    stop,
+    "zan::DrmTabStop(wc)",
+    "browser->GetTabStripModel()->GetActiveWebContents()->Stop()",
+  );
+});
