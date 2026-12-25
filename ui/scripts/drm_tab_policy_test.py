@@ -270,6 +270,35 @@ void TestCookieSync() {
   // Isolation. Each case differs from the accepted one above in one field.
   DrmCookieSyncContext ctx = same;
   ctx.source_is_otr = true;
+  {
+    DrmCookieRecord c = good;
+    c.partition_site = "netflix.com";
+    check(ShouldSyncCookieForTarget(c, page, same) &&
+              ShouldSyncCookieForTarget(c, Url("netflix.com", "/"), same),
+          "A cookie in the page's own site's partition crosses");
+    c.partition_cross_site_ancestor = true;
+    check(!ShouldSyncCookieForTarget(c, page, same),
+          "One set under a cross-site ancestor is not the page's");
+    c.partition_cross_site_ancestor = false;
+    c.secure = false;
+    c.same_site = DrmSameSite::kLax;
+    check(!ShouldSyncCookieForTarget(c, page, same),
+          "A partitioned cookie that is not Secure is refused");
+    c = good;
+    c.partition_site = "example.com";
+    check(!ShouldSyncCookieForTarget(c, page, same),
+          "The site's cookie in another site's partition stays");
+    c.partition_site = "www.netflix.com";
+    check(!ShouldSyncCookieForTarget(c, Url("netflix.com", "/"), same),
+          "A partition the page is not in is not the page's");
+    c.partition_site = "https://netflix.com";
+    check(!ShouldSyncCookieForTarget(c, page, same),
+          "A partition that is not a canonical domain is refused");
+    c = good;
+    c.partition_cross_site_ancestor = true;
+    check(!ShouldSyncCookieForTarget(c, page, same),
+          "An ancestor with no partition is refused");
+  }
   check(!ShouldSyncCookieForTarget(good, page, ctx), "Never out of Incognito");
   ctx = same;
   ctx.target_is_otr = true;
