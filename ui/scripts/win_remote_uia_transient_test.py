@@ -119,6 +119,13 @@ def make_edit(name="Address Bar", *, focused=True, value="hello", rect=None, on_
 
 
 class FocusedAddressTransientRetryTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(
+            windows.win32process, "GetWindowThreadProcessId", return_value=(1, 4242)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_retries_transient_com_error_and_succeeds(self):
         desktop = make_desktop()
         calls = [0]
@@ -157,16 +164,15 @@ class FocusedAddressTransientRetryTest(unittest.TestCase):
         self.assertEqual(calls[0], 1)
         sleep_mock.assert_not_called()
 
-    def test_missing_address_bar_returns_none_immediately(self):
+    def test_missing_address_bar_with_no_roots_returns_none_immediately(self):
         desktop = make_desktop()
         calls = [0]
 
-        def descendants(title=None, control_type=None):
+        def foreground_roots(_w):
             calls[0] += 1
             return []
 
-        root = SimpleNamespace(descendants=descendants)
-        desktop.foreground_roots = lambda _w: [root]
+        desktop.foreground_roots = foreground_roots
         with mock.patch.object(windows.win32gui, "GetForegroundWindow", return_value=101), \
                 mock.patch.object(windows.time, "sleep") as sleep_mock:
             result = desktop.focused_address()
@@ -192,7 +198,7 @@ class FocusedAddressTransientRetryTest(unittest.TestCase):
         self.assertEqual(calls[0], 1)
         sleep_mock.assert_not_called()
 
-    def test_transient_exhausted_returns_none_after_three_attempts(self):
+    def test_transient_exhausted_returns_none_after_four_attempts(self):
         desktop = make_desktop()
         calls = [0]
 
@@ -206,8 +212,8 @@ class FocusedAddressTransientRetryTest(unittest.TestCase):
                 mock.patch.object(windows.time, "sleep") as sleep_mock:
             result = desktop.focused_address()
         self.assertIsNone(result)
-        self.assertEqual(calls[0], 3)
-        self.assertEqual(sleep_mock.call_count, 2)
+        self.assertEqual(calls[0], 4)
+        self.assertEqual(sleep_mock.call_count, 3)
 
 
 class SettingsPanelTransientRetryTest(unittest.TestCase):
