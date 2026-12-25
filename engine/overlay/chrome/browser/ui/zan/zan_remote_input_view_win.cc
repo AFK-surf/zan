@@ -433,11 +433,17 @@ void ZanRemoteInputViewWin::SyncAxTree(const RemoteAxTree& tree) {
     if (it != ax_nodes_.end()) next_vv = it->second.get();
   }
   if (next_vv) {
-    if (next_vv != prev_focus || focused_ax_id_ != next_focus) {
+    // Chromium's AXVirtualView::RemoveChildView clears active_descendant on
+    // owner_view whenever `this->Contains(active_view)` is true, even when only
+    // a sibling of the focused virtual view is removed. Check Chromium's live
+    // active descendant so we always re-establish it.
+    if (ax.GetActiveDescendantView() != next_vv ||
+        next_vv != prev_focus ||
+        focused_ax_id_ != next_focus) {
       ax.SetActiveDescendant(*next_vv);
       focused_ax_id_ = next_focus;
     }
-  } else if (focused_ax_id_ != 0) {
+  } else if (focused_ax_id_ != 0 || ax.GetActiveDescendantView() != nullptr) {
     ax.ClearActiveDescendant();
     focused_ax_id_ = 0;
   }
@@ -445,7 +451,7 @@ void ZanRemoteInputViewWin::SyncAxTree(const RemoteAxTree& tree) {
 
 void ZanRemoteInputViewWin::ClearAxTree() {
   auto& ax = GetViewAccessibility();
-  if (focused_ax_id_ != 0) {
+  if (focused_ax_id_ != 0 || ax.GetActiveDescendantView() != nullptr) {
     ax.ClearActiveDescendant();
     focused_ax_id_ = 0;
   }

@@ -303,15 +303,14 @@ class ViewAccessibility {
     active_descendant_ = nullptr;
     ++clear_active_calls_;
   }
+  ViewAccessibility* GetActiveDescendantView() const {
+    return active_descendant_;
+  }
+  virtual ViewAccessibility* GetOwnerAx() { return this; }
   void AddVirtualChildView(std::unique_ptr<AXVirtualView> v) {
     AddVirtualChildViewAt(std::move(v), virtual_children_.size());
   }
-  void AddVirtualChildViewAt(std::unique_ptr<AXVirtualView> v, size_t index) {
-    ++add_child_calls_;
-    virtual_children_.insert(
-        virtual_children_.begin() + static_cast<std::ptrdiff_t>(index),
-        std::move(v));
-  }
+  void AddVirtualChildViewAt(std::unique_ptr<AXVirtualView> v, size_t index);
   std::unique_ptr<AXVirtualView> RemoveVirtualChildView(AXVirtualView* v) {
     for (auto it = virtual_children_.begin(); it != virtual_children_.end(); ++it) {
       if (it->get() == v) {
@@ -346,13 +345,45 @@ class ViewAccessibility {
 
 class AXVirtualView : public ViewAccessibility {
  public:
+  ViewAccessibility* GetOwnerAx() override { return owner_ax_; }
+  void SetOwnerAx(ViewAccessibility* owner) {
+    owner_ax_ = owner;
+    for (const auto& child : virtual_children_) {
+      child->SetOwnerAx(owner);
+    }
+  }
+  bool Contains(const ViewAccessibility* view) const {
+    if (!view) return false;
+    if (view == this) return true;
+    for (const auto& child : virtual_children_) {
+      if (child->Contains(view)) return true;
+    }
+    return false;
+  }
   const AXVirtualViews& children() const { return virtual_children_; }
   void AddChildView(std::unique_ptr<AXVirtualView> v) { AddVirtualChildView(std::move(v)); }
   void AddChildViewAt(std::unique_ptr<AXVirtualView> v, size_t index) {
     AddVirtualChildViewAt(std::move(v), index);
   }
   std::unique_ptr<AXVirtualView> RemoveChildView(AXVirtualView* v) {
-    return RemoveVirtualChildView(v);
+    bool found = false;
+    for (const auto& child : virtual_children_) {
+      if (child.get() == v) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return nullptr;
+    // Mirror Chromium M159 ui/views/accessibility/ax_virtual_view.cc:175:
+    // RemoveChildView checks `this->Contains(active_view)` rather than
+    // `view->Contains(active_view)`, so removing any sibling under an ancestor
+    // container clears owner_view's active descendant.
+    if (owner_ax_ && Contains(owner_ax_->GetActiveDescendantView())) {
+      owner_ax_->ClearActiveDescendant();
+    }
+    auto owned = RemoveVirtualChildView(v);
+    if (owned) owned->SetOwnerAx(nullptr);
+    return owned;
   }
   void ReorderChildView(AXVirtualView* v, size_t index) {
     for (size_t cur = 0; cur < virtual_children_.size(); ++cur) {
@@ -393,7 +424,17 @@ class AXVirtualView : public ViewAccessibility {
   std::optional<bool> focusable_;
   bool forced_unfocusable_ = false;
   bool parent_drawn_ = true;
+  ViewAccessibility* owner_ax_ = nullptr;
 };
+
+inline void ViewAccessibility::AddVirtualChildViewAt(
+    std::unique_ptr<AXVirtualView> v, size_t index) {
+  ++add_child_calls_;
+  v->SetOwnerAx(GetOwnerAx());
+  virtual_children_.insert(
+      virtual_children_.begin() + static_cast<std::ptrdiff_t>(index),
+      std::move(v));
+}
 }  // namespace views
 
 namespace base {
@@ -547,7 +588,9 @@ int main() {
   assert(sidebar->children()[1].get() == edit);
   assert(sidebar->children()[2].get() == prog);
   assert(sidebar->children()[3].get() == tab);
-  assert(ax.active_descendant_ == edit && ax.set_active_calls_ == 1 && ax.clear_active_calls_ == 0);
+  // Chromium clears active_descendant when removing sibling 99 under sidebar;
+  // SyncAxTree must re-establish it on the surviving focused `edit` node.
+  assert(ax.active_descendant_ == edit && ax.clear_active_calls_ == 1 && ax.set_active_calls_ == 2);
 
   // Invoke, Focus (TextField requests host focus; sidebar Button does not), and SetValue actions.
   ui::AXActionData act;
