@@ -1096,6 +1096,28 @@ fn zan_move_favorite(store : SidebarStore, id : String, container : String, befo
   (store.invoke)("releaseFavorite", json_obj_release_favorite(id, pinned, folder, space, before_id, after))
 }
 
+///| The Spaces put in the order `ids`, drawn ahead of the host; the keys that go to one stay with its place, its color
+///| with it: one of no theme kept, drawn in its place's preset, keeps that one as it leaves the place.
+fn zan_reorder_spaces(store : SidebarStore, ids : Array[String]) -> Unit {
+  let spaces = store.snapshot.untracked().spaces
+  if ids.length() != spaces.length() || !signals::untracked(fn() { zan_lib_spaces_reorder_on(store) }) { return }
+  let themes : Array[(String, proto::SpaceTheme)] = []
+  let own : Array[String] = []
+  for i, sp in spaces {
+    if ids[i] != sp.id {
+      // (another Profile's now, the Profile in use having changed: not moved, nothing asked)
+      if !zan_space_can_edit(store, sp.id) { return }
+      if sp.theme.is_unset() { themes.push((sp.id, zan_space_preset_at(i).1)) }
+    }
+    if zan_space_can_edit(store, ids[i]) { own.push(ids[i]) }
+  }
+  store.draw_spaces_ahead(ids, themes, fn() {
+    // (before the order: the host does them one after another, so no order it tells of has a color to lose)
+    for t in themes { (store.invoke)("updateSpaceTheme", json_obj_space_theme(t.0, t.1)) }
+    (store.invoke)("reorderSpaces", json_obj_reorder_spaces(own))
+  })
+}
+
 ///| Whether tab `tid` is one of a Split View pair (another tab shares its split id).
 fn zan_tab_in_pair(snap : SidebarSnapshot, tid : Int) -> Bool {
   let mut sid = ""
@@ -2655,6 +2677,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         store.begin_popup("space", sid, button, root, m.wx, m.wy, by_keys,
           back=Some(fn() { button.alive() && button.ask_focus(visible=by_keys) }))
       }
+    }),
+    space_reorder: Some(shell_ui::ShellSpaceReorder::{
+      can: fn(sid) { zan_lib_spaces_reorder_on(store) && zan_space_can_edit(store, sid) },
+      moved: fn(ids, sid, by) { zan_lib_space_moved(ids, fn(id) { zan_space_can_edit(store, id) }, sid, by) },
+      drop: fn(ids) { zan_reorder_spaces(store, ids) },
     }),
     space_header_rename: Some(shell_ui::ShellSpaceHeaderRename::{
       on: fn() { store.space_edit.place.get() == "sidebar" && store.space_edit.mode.get() == SPACE_EDIT_ROW },

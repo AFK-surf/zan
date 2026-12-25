@@ -586,7 +586,7 @@ pub fn build_icon_rail(
       let _ = shell_frame_icon_btn(foot, model, "New Tab", ICON_PLUS, fn() { emit(ShellIntent::NewTab) })
       // (the Spaces' icons, a column of 32 x SPACE_ICON_RAIL_PITCH buttons scrolling past five; no tips,
       // as the rail has none: the page is beside it, where the sidebar draws nothing)
-      space_rail(foot, model, emit)
+      space_rail(foot, model, emit, reorder=match hooks { Some(h) => h.space_reorder; None => None })
     })
   })
 }

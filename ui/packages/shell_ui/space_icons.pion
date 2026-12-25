@@ -220,6 +220,20 @@ impl Eq for SpaceIconSlot {
   }
 }
 
+fn space_item_ids(all : Array[ShellSpaceItem]) -> Array[String] {
+  let out : Array[String] = []
+  for s in all { out.push(s.id) }
+  out
+}
+
+///| Where `id` is among `ids`, -1 where it is not.
+fn space_order_index(ids : Array[String], id : String) -> Int {
+  for i in 0..<ids.length() {
+    if ids[i] == id { return i }
+  }
+  -1
+}
+
 ///| The index of the active Space among `model`'s Spaces, -1 where it is none of them.
 fn space_active_index(model : ShellModel) -> Int {
   let all = model.spaces()
@@ -597,6 +611,76 @@ struct SpaceHover {
   keyed_id : signals::Ref[String]
 }
 
+///| The Spaces put in another order by dragging their icons in the foot (Arc's and Zen's Space bar), the host's part of it.
+pub struct ShellSpaceReorder {
+  ///| Whether Space `id` can be taken up (another Profile's keeps its place).
+  pub can : (String) -> Bool
+  ///| `ids` with Space `id` moved so many places among those that can be, the others where they are.
+  pub moved : (Array[String], String, Int) -> Array[String]
+  ///| The order let go of: the model has it as this returns, so what was drawn under the pointer stays drawn.
+  pub drop : (Array[String]) -> Unit
+}
+
+///| A Space's icon in hand: whose (`id`, "" none), where the pointer is along the strip, and the order drawn meanwhile.
+struct SpaceHold {
+  id : signals::Signal[String]
+  key : signals::Keyed[String]
+  at : signals::Signal[Double]
+  order : signals::Signal[Array[String]]
+  ///| the order it was taken up in, and the pointer's place then in the strip's own terms (its scroll counted)
+  base : signals::Ref[Array[String]]
+  from : signals::Ref[Double]
+  ///| each slot's way home from so far off its place, by Space
+  glides : Map[String, (Double) -> Unit]
+}
+
+fn SpaceHold::new() -> SpaceHold {
+  // (each Space's icon reads it)
+  let id : signals::Signal[String] = signals::signal("")
+  id.set_broadcast(true)
+  SpaceHold::{
+    id,
+    key: signals::keyed(),
+    at: signals::signal(0.0),
+    order: signals::signal([]),
+    base: signals::ref_new([]),
+    from: signals::ref_new(0.0),
+    glides: Map::new(),
+  }
+}
+
+///| `all` in the order `ids` names, or as it is where they are not the same Spaces.
+fn space_items_in(all : Array[ShellSpaceItem], ids : Array[String]) -> Array[ShellSpaceItem] {
+  if ids.length() != all.length() { return all }
+  let out : Array[ShellSpaceItem] = []
+  for id in ids {
+    for s in all {
+      if s.id == id {
+        out.push(s)
+        break
+      }
+    }
+  }
+  if out.length() == all.length() { out } else { all }
+}
+
+///| Where the mark of the `k`-th slot starts along the strip, `stride` apart, the `held`-th drawn `wider` than the rest
+///| (a row of dots, the one in hand an icon).
+pub fn space_icons_mark_at(k : Int, held : Int, stride : Double, wider : Double) -> Double {
+  k.to_double() * stride + (if held >= 0 && k > held { wider } else { 0.0 })
+}
+
+///| How many places the Space at `from` in `ids` goes among those that `can` be moved, let go over the `to`-th slot.
+pub fn space_icons_passed(ids : Array[String], can : (String) -> Bool, from : Int, to : Int) -> Int {
+  let mut by = 0
+  if to > from {
+    for i in (from + 1)..<(to + 1) { if can(ids[i]) { by += 1 } }
+  } else {
+    for i in to..<from { if can(ids[i]) { by -= 1 } }
+  }
+  by
+}
+
 ///| The Spaces' icons in `parent`: full-icon buttons at `pitch()` when `!compact()`; in `compact()` mode, an elastic
 ///| row with constant edge-to-edge gaps (`Lies::Between` over `span()` when all fit, the first mark's edge to the
 ///| last's all of `span()`; or `SPACE_ICON_COMPACT_GAP_MIN`
@@ -605,6 +689,9 @@ struct SpaceHover {
 ///| icon directly to a 2x dot that shrinks back to 1x over 110ms while its width narrows over 150ms.
 ///| `on_menu`: a Space's icon asked for its menu (ShellHostHooks::on_space_icon_menu); without it a secondary press
 ///| on an icon does nothing.
+///| `reorder`: an icon pressed and moved past the slop goes with the pointer along the strip, no further than its ends,
+///| the others making way at once; let go, that is the Spaces' order (Escape: as they were). A row of dots shows the
+///| one in hand as its icon, and scrolls as that one nears the edge of what is seen.
 fn space_icons(
   parent : view::View,
   model : ShellModel,
@@ -619,11 +706,14 @@ fn space_icons(
   vertical~ : Bool = false,
   swipe~ : Option[ShellSpaceSwipe] = None,
   on_menu~ : Option[(String, view::View, view::Menu, Bool) -> Unit] = None,
+  reorder~ : Option[ShellSpaceReorder] = None,
+  hold~ : SpaceHold,
+  scroll~ : view::Scroll,
 ) -> Unit {
   let slots_now = fn() -> Array[SpaceIconSlot] {
     // (a private window has no Spaces to move between: Arc's Incognito foot)
     if shell_private_on() { return [] }
-    let all = model.spaces()
+    let all = space_items_in(model.spaces(), hold.order.get())
     let out : Array[SpaceIconSlot] = []
     for i in 0..<all.length() {
       out.push(SpaceIconSlot::{ at: i, item: all[i] })
@@ -652,6 +742,115 @@ fn space_icons(
     track.reacts(model.active_space_id, fn(id : String) -> Unit {
       active_key.set(if id != "" { [id] } else { [] })
     })
+    // (the strip's own measure: from one mark to the next, and how much wider the one in hand is than a dot)
+    let stride = fn() -> Double {
+      if compact() { SPACE_ICON_COMPACT_DOT + space_icons_compact_gap(model.spaces().length(), span()) } else { pitch() }
+    }
+    let wider = fn() -> Double { if compact() { SPACE_ICON_COMPACT_ICON - SPACE_ICON_COMPACT_DOT } else { 0.0 } }
+    // (where the one in hand is drawn, in the strip's terms: as far from its first place as the pointer has gone,
+    // inside the strip, and where that scrolls inside what is seen of it)
+    let held_at = fn() -> Double {
+      let step = stride()
+      let mut lo = 0.0
+      let mut hi = (hold.base.v.length() - 1).to_double() * step
+      if scrolls() {
+        let off = scroll.drawn_now()
+        lo = dmath::max(lo, off)
+        hi = dmath::max(lo, dmath::min(hi, off + span() - SPACE_ICON_COMPACT_ICON))
+      }
+      let along = hold.at.get() + scroll.drawn_now() - hold.from.v
+      dmath::clamp(space_order_index(hold.base.v, hold.id.get()).to_double() * step + along, lo, hi)
+    }
+    // (how far that is off the place it is laid out in)
+    let held_off = fn() -> Double { held_at() - space_order_index(hold.order.get(), hold.id.get()).to_double() * stride() }
+    // The order drawn becomes `next`: each other Space that moves goes home from where it was.
+    let reordered = fn(next : Array[String], put : () -> Unit) -> Unit {
+      let was = hold.order.untracked()
+      let (step, more) = signals::untracked(fn() { (stride(), wider()) })
+      let held = hold.id.untracked()
+      let (h0, h1) = (space_order_index(was, held), space_order_index(next, held))
+      put()
+      if ui::reduced_motion() { return }
+      for k, id in next {
+        let k0 = space_order_index(was, id)
+        if id != held && k0 >= 0 && k0 != k && hold.glides.get(id) is Some(glide) {
+          glide(space_icons_mark_at(k0, h0, step, more) - space_icons_mark_at(k, h1, step, more))
+        }
+      }
+    }
+    let aim = fn(r : ShellSpaceReorder) -> Unit {
+      let id = hold.id.untracked()
+      let base = hold.base.v
+      let from = space_order_index(base, id)
+      if from < 0 { return }
+      let to = signals::untracked(fn() { (held_at() / stride() + 0.5).floor().to_int() }).max(0).min(base.length() - 1)
+      let next = (r.moved)(base, id, space_icons_passed(base, r.can, from, to))
+      if next == hold.order.untracked() { return }
+      reordered(next, fn() { hold.order.set(next) })
+      ui::haptic(ui::Haptic::TextHandleMove)
+      signals::untracked(fn() {
+        if scrolls() {
+          let now = scroll.drawn_now()
+          let want = space_icons_scroll_target(space_order_index(next, id), next.length(), pitch(), span(), now, compact=true)
+          if (want - now).abs() > 0.5 { scroll.spring_to(want) }
+        }
+      })
+    }
+    // Let go (`keep`: the order drawn is the Spaces' from now on), or called off: it goes to its place from where it is.
+    let let_go = fn(keep : Bool) -> Unit {
+      let id = hold.id.untracked()
+      if id == "" { return }
+      tab_drag_live.v = None
+      let order = hold.order.untracked()
+      let base = hold.base.v
+      let off = signals::untracked(held_off)
+      let step = signals::untracked(stride)
+      let home = if keep { off } else {
+        off + (space_order_index(order, id) - space_order_index(base, id)).to_double() * step
+      }
+      signals::batch(fn() {
+        let done = fn() {
+          hold.id.set("")
+          hold.key.set([])
+          hold.order.set([])
+        }
+        if keep {
+          if order != base && reorder is Some(r) { (r.drop)(order) }
+          done()
+          // (in a row of dots it stays the icon shown, till the pointer goes to another)
+          if hover.active.untracked() { hover.key.set([space_order_index(order, id)]) }
+        } else {
+          reordered(base, done)
+        }
+        if !ui::reduced_motion() && hold.glides.get(id) is Some(glide) { glide(home) }
+      })
+    }
+    if reorder is Some(r) {
+      // (the strip going on under the pointer: the one in hand passes more of the others)
+      track.reacts(fn() -> Double { if hold.id.get() != "" && scrolls() { scroll.drawn_now() } else { 0.0 } }, fn(_) -> Unit {
+        if hold.id.untracked() != "" { aim(r) }
+      }, at_start=false)
+      // (a Space made, deleted or moved elsewhere meanwhile, or the strip measured anew: called off)
+      track.reacts(fn() -> (Array[String], Double) { (space_item_ids(model.spaces()), stride()) }, fn(_) -> Unit { let_go(false) }, at_start=false)
+      // (it can be moved no more: the Profile in use changed, or the host)
+      track.reacts(fn() -> Bool {
+        let id = hold.id.get()
+        id == "" || (r.can)(id)
+      }, fn(ok : Bool) -> Unit { if !ok { let_go(false) } }, at_start=false)
+      let _ = track.owns(fn() {
+        if hold.id.untracked() != "" {
+          hold.id.set("")
+          hold.key.set([])
+          hold.order.set([])
+          tab_drag_live.v = None
+        }
+      })
+      let _ = track.on_key(fn(k : view::Key) -> Bool {
+        if k.code != ui::key_escape || hold.id.untracked() == "" { return false }
+        let_go(false)
+        true
+      })
+    }
     let ease_out = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
     let hover_spec = motion::tween_to(duration=SPACE_ICON_COMPACT_MS, ease=ease_out)
     let click_w_spec = motion::tween_to(duration=SPACE_ICON_COMPACT_CLICK_MS, ease=ease_out)
@@ -662,13 +861,27 @@ fn space_icons(
       fn(slot : view::View, slot_sig : signals::Signal[SpaceIconSlot]) -> Unit {
         let id = slot_sig.untracked().item.id
         let is_active = fn() { active_key.has(id) }
+        let in_hand = fn() { hold.key.has(id) }
+        let off = motion::NodeWay::new(0.0)
+        if reorder is Some(_) {
+          let _ = slot.offset(view::Live::By(fn() {
+            let d = if in_hand() { held_off() } else { off.shown(slot) }
+            if vertical { (SP_0, d) } else { (d, SP_0) }
+          }))
+          let _ = slot.drawn_over_in(track, view::Live::By(in_hand))
+          hold.glides.set(id, fn(d : Double) -> Unit {
+            off.go_from(slot, signals::untracked(fn() { off.shown(slot) }) + d, 0.0, tab_drag_shift_spec())
+          })
+          let _ = slot.owns(fn() { hold.glides.remove(id) })
+        }
         let icon = headless::button(
           slot,
           fn() { "Space " + slot_sig.get().item.name },
           fn(_e) -> Unit { emit(ShellIntent::SelectSpace(slot_sig.untracked().item.id)) },
           fn(b : view::View, btn : headless::Button) -> Unit {
             // (under the pointer, pressed, or with the keyboard on it: its ink deepens, and a glyph is no longer muted)
-            let lifted = fn() { btn.hovered() || btn.pressed() || btn.focus_shown() }
+            // (while one is in hand, that one alone)
+            let lifted = fn() { if hold.id.get() != "" { in_hand() } else { btn.hovered() || btn.pressed() || btn.focus_shown() } }
             let hover_t = shell_fade_asym(b, lifted)
             // (a sweep brought the Space in already: its color/icon there at once, as the frame's)
             let on_t = shell_fade(b, is_active, duration_ms=SPACE_ICON_MS, instant_on=snapped, instant_off=snapped)
@@ -703,9 +916,11 @@ fn space_icons(
                 if !comp {
                   return (false, act, act)
                 }
-                // (one icon at a time: the slot under the pointer; else the one the keyboard is on; else the active
+                // (one icon at a time: the one in hand; the slot under the pointer; else the one the keyboard is on; else the active
                 // Space's)
-                let lit_now = if hover.active.get() {
+                let lit_now = if hold.id.get() != "" {
+                  in_hand()
+                } else if hover.active.get() {
                   hover.key.has(slot_sig.get().at)
                 } else if btn.focus_shown() {
                   true
@@ -871,6 +1086,57 @@ fn space_icons(
             if tips is Some(tt) {
               tt.add(b, id)
             }
+            if reorder is Some(r) {
+              let down = signals::ref_new(0.0)
+              let ended = signals::ref_new(false)
+              let along = fn(d : view::Drag) -> Double { if vertical { d.wy } else { d.wx } }
+              let press = fn(d : view::Drag) -> Unit { if b.finger_target(d.wx, d.wy) { let _ = b.press() } }
+              // (a press is a click as it is let go; a finger drags an icon it has held, and scrolls the strip else)
+              let _ = b.gesture(
+                TAB_DRAG_SLOP,
+                press=fn(d : view::Drag) {
+                  down.v = along(d)
+                  ended.v = false
+                },
+                tap=press,
+                hold=(TAB_DRAG_HOLD_MS, fn(_d : view::Drag) { () }),
+                held_first=fn(_d : view::Drag) { !(ui::pointing() is ui::Pointing::Mouse) },
+                drag=fn(d : view::Drag) {
+                  match d.kind {
+                    Down => {
+                      let ids = signals::untracked(fn() { space_item_ids(model.spaces()) })
+                      if ids.length() < 2 || !signals::untracked(fn() { (r.can)(id) }) { return }
+                      if tips is Some(tt) { tt.group.dismiss() }
+                      ended.v = true
+                      hold.base.v = ids
+                      // (taken up on its way home: from where it is drawn)
+                      let (scrolled, late) = signals::untracked(fn() { (scroll.drawn_now(), off.shown(slot)) })
+                      hold.from.v = down.v + scrolled - late
+                      off.put(0.0)
+                      signals::batch(fn() {
+                        hold.at.set(along(d))
+                        hold.order.set(ids)
+                        hold.key.set([id])
+                        hold.id.set(id)
+                      })
+                      tab_drag_live.v = Some(fn() { let_go(false) })
+                      aim(r)
+                    }
+                    Moved => if hold.id.untracked() == id {
+                      hold.at.set(along(d))
+                      aim(r)
+                    }
+                    Up => if hold.id.untracked() == id {
+                      let_go(true)
+                    } else if !ended.v {
+                      press(d)
+                    }
+                    Off => if hold.id.untracked() == id { let_go(false) }
+                  }
+                },
+              )
+              let _ = b.cursor(view::Live::By(fn() { if in_hand() { Some(view::Cursor::Grabbing) } else { None } }))
+            }
             // (the whole slot pressed; its wash and focus ring on a face of the frame's icon buttons, radius 6)
             let _ = b.box(fn(face : view::View) -> Unit {
               let _ = face
@@ -992,6 +1258,7 @@ fn space_icons(
         // gives way to the menu)
         if on_menu is Some(open) {
           shell_context_trigger(slot, icon, fn(control, m, by_keys) {
+            if hold.id.untracked() != "" { return }
             if tips is Some(tt) { tt.group.dismiss() }
             open(id, control, m, by_keys)
           })
@@ -1090,6 +1357,7 @@ fn space_bar(
   strip_w~ : () -> Double,
   swipe~ : Option[ShellSpaceSwipe] = None,
   on_icon_menu~ : Option[(String, view::View, view::Menu, Bool) -> Unit] = None,
+  reorder~ : Option[ShellSpaceReorder] = None,
 ) -> Unit {
   let count = fn() -> Int { if shell_private_on() { 0 } else { model.spaces().length() } }
   let room = fn() -> Double {
@@ -1107,6 +1375,10 @@ fn space_bar(
   let compact = fn() -> Bool { compact_sig.get() }
   let scrolls = fn() -> Bool { scrolls_sig.get() }
   tips.enabled = fn() { !compact() }
+  // (no tip opens while an icon is in hand)
+  let hold = SpaceHold::new()
+  let tips_held = tips.held
+  tips.held = fn() { hold.id.get() != "" || tips_held() }
   let sc = view::Scroll::across()
   let hover = space_icons_attach_hover(strip, sc, count, compact, scrolls, room, vertical=false, centered=true)
   let _ = strip.box(fn(vp : view::View) -> Unit {
@@ -1127,7 +1399,7 @@ fn space_bar(
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .lies_along(view::Live::Is(view::Lies::Middle))
-        space_icons(body, model, emit, tips=tips, pitch~, compact~, scrolls~, span=room, hover~, cross=SP_32, swipe~, on_menu=on_icon_menu)
+        space_icons(body, model, emit, tips=tips, pitch~, compact~, scrolls~, span=room, hover~, cross=SP_32, swipe~, on_menu=on_icon_menu, reorder~, hold~, scroll=sc)
       },
       slop=ui::touch_slop(),
       fill=false,
@@ -1143,7 +1415,7 @@ fn space_bar(
 
 ///| The Spaces on the Icon Rail in `foot`: full icons up to SPACE_ICON_RAIL_MAX, elastic-width compact dot-icon column
 ///| inside the capped height past that, scrolling vertically with soft edge fades only past the 7.5pt minimum gap.
-fn space_rail(foot : view::View, model : ShellModel, emit : (ShellIntent) -> Unit) -> Unit {
+fn space_rail(foot : view::View, model : ShellModel, emit : (ShellIntent) -> Unit, reorder~ : Option[ShellSpaceReorder] = None) -> Unit {
   let count = fn() -> Int { if shell_private_on() { 0 } else { model.spaces().length() } }
   let rail_h = fn() -> Double { space_icons_rail_height(count()) }
   let pitch_sig = signals::computed(fn(_) -> Double { space_icons_rail_pitch(count()) })
@@ -1167,7 +1439,7 @@ fn space_rail(foot : view::View, model : ShellModel, emit : (ShellIntent) -> Uni
         sc,
         fn(body : view::View) -> Unit {
           let _ = body.width(view::Live::Is(Some(SP_32))).lines_up(view::Live::Is(Some(view::Along::Middle)))
-          space_icons(body, model, emit, pitch~, compact~, scrolls~, span=rail_h, hover~, cross=SP_32, vertical=true)
+          space_icons(body, model, emit, pitch~, compact~, scrolls~, span=rail_h, hover~, cross=SP_32, vertical=true, reorder~, hold=SpaceHold::new(), scroll=sc)
         },
         slop=ui::touch_slop(),
         fill=false,

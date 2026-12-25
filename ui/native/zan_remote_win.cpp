@@ -303,6 +303,7 @@ void zan_remote_card(int wid, double x, double y, double w, double h, int alpha,
 // as it did before remote_host.pion asked.
 int zan_remote_set_backdrop_rect(int, double, double, double, double, double) { return 0; }
 int zan_remote_set_backdrop_appearance(int, int) { return 0; }
+int zan_remote_set_backdrop_opacity(int, double) { return 0; }
 
 void* mb_embed_view(int32_t sid) { return iv_remote_view(sid); }
 
