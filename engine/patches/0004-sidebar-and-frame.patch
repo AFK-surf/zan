@@ -103,10 +103,10 @@ index 70eb3d5ac8ebd51ad55ac97076afc61a8798c748..168c2f07d65575e2778a686677e26d94
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec92759840101e26 100644
+index bac0151e6196b9606e0fd5ddd58e67f81aea6662..ffc209a743cfa2ea7baab19740a2f49f6f722c0f 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -3,6 +3,15 @@
+@@ -3,6 +3,16 @@
  // found in the LICENSE file.
  
  #include "chrome/browser/ui/views/frame/browser_view.h"
@@ -117,12 +117,13 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
 +#include "chrome/browser/ui/zan/zan_shell_view.h"
 +#include "chrome/browser/ui/zan/zan_switches.h"
 +#include "chrome/browser/ui/zan/zan_top_toolbar.h"
++#include "chrome/browser/ui/zan/zan_translate_bubble_policy.h"
 +#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 +#include "chrome/browser/ui/views/frame/custom_corners_background.h"
  
  #include <stdint.h>
  
-@@ -957,6 +966,7 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -957,6 +967,7 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
    toolbar_ = top_container_->AddChildView(
        std::make_unique<ToolbarView>(browser_.get(), this));
  
@@ -130,7 +131,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    top_container_separator_ = top_container_->AddChildView(
        ContentsSeparator::CreateContentsSeparator());
    top_container_separator_->SetProperty(views::kElementIdentifierKey,
-@@ -1065,8 +1075,9 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -1065,8 +1076,9 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
    registrar_.Add(
        prefs::kFullscreenAllowed,
        base::BindRepeating(&BrowserView::UpdateFullscreenAllowedFromPolicy,
@@ -142,7 +143,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
  
    WebUIContentsPreloadManager::GetInstance()->WarmupForBrowser(browser_.get());
  
-@@ -1253,6 +1264,14 @@ gfx::Rect BrowserView::GetFindBarBoundingBox() const {
+@@ -1253,6 +1265,14 @@ gfx::Rect BrowserView::GetFindBarBoundingBox() const {
      }
    }
  
@@ -157,7 +158,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    contents_bounds.Inset(gfx::Insets::TLBR(0, 0, 0, gfx::scrollbar_size()));
    return multi_contents_view_->GetMirroredRect(contents_bounds);
  }
-@@ -1271,13 +1290,15 @@ ClientFrameElementInfo BrowserView::GetFrameElementInfo() const {
+@@ -1271,13 +1291,15 @@ ClientFrameElementInfo BrowserView::GetFrameElementInfo() const {
                  .height()
            : 0;
    if (toolbar_ && ShouldDrawVerticalTabStrip()) {
@@ -175,7 +176,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    }
    return info;
  }
-@@ -1452,9 +1473,35 @@ bool BrowserView::ShouldDrawTabStrokes() const {
+@@ -1452,9 +1474,35 @@ bool BrowserView::ShouldDrawTabStrokes() const {
  #endif  // !BUILDFLAG(IS_CHROMEOS)
  }
  
@@ -211,7 +212,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    if (!WindowFeatureController::From(browser_)->SupportsWindowFeature(
            WindowFeatureController::WindowFeature::kFeatureTabStrip)) {
      return false;
-@@ -1641,6 +1688,7 @@ void BrowserView::OnVerticalTabStripModeChanged(
+@@ -1641,6 +1689,7 @@ void BrowserView::OnVerticalTabStripModeChanged(
    }
  
    GetFrameView()->OnTabStripStateChanged();
@@ -219,7 +220,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
  
    UpdateTabSearchBubbleHost();
    InvalidateLayout();
-@@ -1954,10 +2002,27 @@ void BrowserView::OnBookmarkBarStateChanged(
+@@ -1954,10 +2003,27 @@ void BrowserView::OnBookmarkBarStateChanged(
    }
  }
  
@@ -250,7 +251,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
  
    if (should_animate == IsLoadingAnimationRunning()) {
      return;
-@@ -2335,6 +2400,9 @@ void BrowserView::FullscreenStateChanged() {
+@@ -2335,6 +2401,9 @@ void BrowserView::FullscreenStateChanged() {
              GetAsWeakPtr()));
    }
  #endif
@@ -260,7 +261,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
  
  #if BUILDFLAG(IS_MAC)
    if (AppUsesWindowControlsOverlay()) {
-@@ -2357,6 +2425,12 @@ void BrowserView::FullscreenStateChanged() {
+@@ -2357,6 +2426,12 @@ void BrowserView::FullscreenStateChanged() {
    // On Mac, a failed enter never goes through ProcessFullscreen(false), so
    // PrepareFullscreen(false) never ran. We must tear down the host explicitly.
    if (!IsFullscreen()) {
@@ -273,7 +274,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
      if (auto* const fullscreen_control_host =
              FullscreenControlHost::From(browser_.get())) {
        fullscreen_control_host->OnExitFullscreen();
-@@ -2487,6 +2561,9 @@ void BrowserView::ResetToolbarTabState(content::WebContents* contents) {
+@@ -2487,6 +2562,9 @@ void BrowserView::ResetToolbarTabState(content::WebContents* contents) {
  }
  
  void BrowserView::FocusToolbar() {
@@ -283,7 +284,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    // Temporarily reveal the top-of-window views (if not already revealed) so
    // that the toolbar is visible and is considered focusable. If the
    // toolbar gains focus, ImmersiveModeController will keep the top-of-window
-@@ -2927,6 +3004,9 @@ void BrowserView::OnFocusBookmarksToolbar() {
+@@ -2927,6 +3005,9 @@ void BrowserView::OnFocusBookmarksToolbar() {
  }
  
  void BrowserView::FocusAppMenu() {
@@ -293,7 +294,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    // Chrome doesn't have a traditional menu bar, but it has a menu button in the
    // main toolbar that plays the same role.  If the user presses a key that
    // would typically focus the menu bar, tell the toolbar to focus the menu
-@@ -3140,6 +3220,11 @@ void BrowserView::DisableTabStripEditingForTesting() {
+@@ -3140,6 +3221,11 @@ void BrowserView::DisableTabStripEditingForTesting() {
  }
  
  bool BrowserView::IsToolbarVisible() const {
@@ -305,7 +306,23 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
  #if BUILDFLAG(IS_MAC)
    // Immersive full screen makes it possible to display the toolbar when
    // kShowFullscreenToolbar is not set.
-@@ -3340,6 +3425,60 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
+@@ -3214,6 +3300,15 @@ ShowTranslateBubbleResult BrowserView::ShowTranslateBubble(
+     const std::string& target_language,
+     translate::TranslateErrors error_type,
+     bool is_user_gesture) {
++  auto* const translate_controller = TranslateController::From(browser_.get());
++  const bool bubble_showing =
++      translate_controller &&
++      translate_controller->GetTranslateBubble() != nullptr;
++  if (zan::ShouldSuppressTranslateBubble(zan::IsShellEnabled(), is_user_gesture,
++                                         bubble_showing)) {
++    return ShowTranslateBubbleResult::kBrowserWindowNotValid;
++  }
++
+   views::View* contents_view = GetActiveContentsWebView();
+ 
+   if (contents_view->HasFocus() && !GetLocationBar()->IsMouseHovered() &&
+@@ -3340,6 +3435,60 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
    }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -366,7 +383,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    content::KeyboardEventProcessingResult result =
        browser_widget_->PreHandleKeyboardEvent(event);
    if (result != content::KeyboardEventProcessingResult::NOT_HANDLED) {
-@@ -3648,6 +3787,9 @@ void BrowserView::OnTabStripModelChanged(
+@@ -3648,6 +3797,9 @@ void BrowserView::OnTabStripModelChanged(
    // can change its preferred size. Re-lay-out the toolbar to reflect the
    // possible change.
    if (selection.active_tab_changed()) {
@@ -376,7 +393,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
      toolbar_->InvalidateLayout();
  
      // Update the accessible URL when the selected tab changes. This ensures
-@@ -3727,17 +3869,17 @@ bool BrowserView::GetAcceleratorForCommandId(
+@@ -3727,17 +3879,17 @@ bool BrowserView::GetAcceleratorForCommandId(
  // BrowserView, views::WidgetDelegate implementation:
  
  bool BrowserView::CanResize() const {
@@ -397,7 +414,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
           GetWebApiWindowResizable().value_or(true);
  }
  
-@@ -4567,7 +4709,8 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
+@@ -4567,7 +4719,8 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
    // If activity indicators or a permission request chip is visible, it must be
    // in the first position in the pane traversal order to be easily accessible
    // for keyboard users.
@@ -407,7 +424,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
        toolbar_->location_bar_view()->permission_dashboard_view() &&
        toolbar_->location_bar_view()
            ->permission_dashboard_view()
-@@ -4576,8 +4719,10 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
+@@ -4576,8 +4729,10 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
          toolbar_->location_bar_view()->permission_dashboard_view());
    }
  
@@ -420,7 +437,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    if (horizontal_tab_strip_region_view_) {
      panes->push_back(horizontal_tab_strip_region_view_);
    }
-@@ -4637,6 +4782,21 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
+@@ -4637,6 +4792,21 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
      }
    }
  
@@ -442,7 +459,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    return true;
  }
  
-@@ -4885,6 +5045,28 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
+@@ -4885,6 +5055,28 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
      }
    }
  
@@ -471,7 +488,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    // If the point's y coordinate is below the top of the topmost view and
    // otherwise within the bounds of this view, the point is considered to be
    // within the client area.
-@@ -4982,9 +5164,51 @@ void BrowserView::Layout(PassKey) {
+@@ -4982,9 +5174,51 @@ void BrowserView::Layout(PassKey) {
    }
  
    LayoutSuperclass<views::View>(this);
@@ -524,7 +541,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    GetFrameView()->UpdateMinimumSize();
  
    if (omnibox::IsWebUIOmniboxInBrowserViewEnabled()) {
-@@ -5222,9 +5446,41 @@ void BrowserView::AddedToWidget() {
+@@ -5222,9 +5456,41 @@ void BrowserView::AddedToWidget() {
    layout_views.top_container_separator = top_container_separator_;
    // LINT.ThenChange(//chrome/browser/ui/views/frame/layout/browser_view_layout.h:BrowserViewLayoutViews)
  
@@ -568,7 +585,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
  
    EnsureFocusOrder();
  
-@@ -5366,6 +5622,91 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
+@@ -5366,6 +5632,91 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
    }
  #endif
  
@@ -660,7 +677,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
    int command_id;
    // Though AcceleratorManager should not send unknown |accelerator| to us, it's
    // still possible the command cannot be executed now.
-@@ -5416,7 +5757,7 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
+@@ -5416,7 +5767,7 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
      return;
    }
  
@@ -669,7 +686,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..5c8bb80d0f4130cfaeb44b66ec927598
      // Loading animations are shown in the tab for tabbed windows. Update them
      // even if the tabstrip isn't currently visible so they're in the right
      // state when it returns.
-@@ -5818,14 +6159,102 @@ void BrowserView::LoadAccelerators() {
+@@ -5818,14 +6169,102 @@ void BrowserView::LoadAccelerators() {
      }
  #endif
  

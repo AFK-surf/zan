@@ -98,6 +98,7 @@ source_set("zan_hooks") {
     "zan_space_theme_policy.h",
     "zan_split_drag_policy.h",
     "zan_tab_undo_policy.h",
+    "zan_translate_bubble_policy.h",
     "zan_win_layout_policy.h",
     "zan_window_backdrop.h",
     "zan_window_backdrop_policy.h",
