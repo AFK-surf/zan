@@ -86,8 +86,15 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
           INPUT_REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+          INPUT_ROLLOUT_PERCENT: ${{ inputs.rollout_percent || '100' }}
         run: |
           set -euo pipefail
+          # Refused here, before anything is built, signed, uploaded or tagged: publish-r2-release.mjs applies the same
+          # rule (parseRolloutPercent), but only as the last step of the publishing job.
+          if [[ ! "${INPUT_ROLLOUT_PERCENT}" =~ ^([1-9][0-9]?|100)$ ]]; then
+            echo "ERROR: invalid rollout_percent '${INPUT_ROLLOUT_PERCENT}' (expected an integer from 1 to 100)" >&2
+            exit 1
+          fi
           REUSE_ID=""
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_REUSE_RUN_ID}" ]]; then
             if [[ ! "${INPUT_REUSE_RUN_ID}" =~ ^[0-9]+$ ]]; then
