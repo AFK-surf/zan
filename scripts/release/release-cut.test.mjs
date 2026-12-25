@@ -351,6 +351,9 @@ describe("release-cut cut-hosts", () => {
       if (cmd === "gcloud" && args[0] === "auth" && args[1] === "list") {
         return JSON.stringify(account ? [{ account, status: "ACTIVE" }] : []);
       }
+      if (cmd === "gcloud" && args[0] === "auth" && args[1] === "print-access-token") {
+        return "ya29.mock-access-token\n";
+      }
       return null;
     };
   }
@@ -3252,6 +3255,7 @@ describe("release-cut publish", () => {
         gcloudCalls.push(args);
         if (args[0] === "config" && args[1] === "list") return JSON.stringify({ core: { account: "operator@example.com" }, auth: {} });
         if (args[0] === "auth" && args[1] === "list") return JSON.stringify([{ account: "operator@example.com", status: "ACTIVE" }]);
+        if (args[0] === "auth" && args[1] === "print-access-token") return "ya29.mock-access-token\n";
         if (args[0] === "auth" && args[1] === "revoke" && revokeFails) throw new Error("revoke network error");
         return "";
       }
@@ -3438,6 +3442,9 @@ describe("release-cut --gn-profile and --deadline-minutes", () => {
         if (cmd === "gcloud" && args[0] === "auth" && args[1] === "list") {
           return JSON.stringify([{ account: "operator@example.com", status: "ACTIVE" }]);
         }
+        if (cmd === "gcloud" && args[0] === "auth" && args[1] === "print-access-token") {
+          return "ya29.mock-access-token\n";
+        }
         if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
         if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
           macArgsSeen.push(args);
@@ -3586,6 +3593,7 @@ describe("release-cut --gn-profile and --deadline-minutes", () => {
         if (cmd === "gh" && args[0] === "variable") return "";
         if (cmd === "gcloud" && args[0] === "config" && args[1] === "list") return JSON.stringify({ core: { account: "operator@example.com" }, auth: {} });
         if (cmd === "gcloud" && args[0] === "auth" && args[1] === "list") return JSON.stringify([{ account: "operator@example.com", status: "ACTIVE" }]);
+        if (cmd === "gcloud" && args[0] === "auth" && args[1] === "print-access-token") return "ya29.mock-access-token\n";
         if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
         if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
           macArgs.push(args);
@@ -3849,6 +3857,293 @@ describe("release-cut prepare --defer-host", () => {
       );
       assert.deepEqual(okRes.profileDowngrades, ["darwin-arm64"]);
       assert.deepEqual(okRes.updatedPlatforms, ["darwin-arm64"]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+describe("release-cut guardrails (origin/main drift, gcloud token probe, prefixed streaming, local lock)", () => {
+  const validEnv = {
+    PATH: process.env.PATH,
+    CLOUDFLARE_ACCOUNT_ID: "acc-test",
+    ZAN_ENGINE_CF_API_TOKEN: "cf-tok-test",
+    PIONC: process.execPath,
+  };
+  const plentyDisk = () => 120 * 1024 ** 3;
+
+  it("runPrepare rejects when origin/main has advanced past HEAD with unbuilt engine drift and refuses to write engine-manifest.json", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      const manifestBefore = fs.readFileSync(path.join(fx.repo, "engine-manifest.json"), "utf8");
+      // Advance a temporary branch with 1 unbuilt engine file and point refs/remotes/origin/main to it,
+      // while keeping local HEAD at the older commit matching host zanCommit.
+      git(fx.repo, ["checkout", "-q", "-b", "remote-advance"]);
+      writeFile(fx.repo, "engine/overlay/chrome/browser/ui/zan/stub.cc", "// v2 on origin/main\n");
+      git(fx.repo, ["add", "engine/overlay/chrome/browser/ui/zan/stub.cc"]);
+      git(fx.repo, ["commit", "-q", "-m", "feat(engine): landed on origin/main"]);
+      const remoteAdvanceSha = git(fx.repo, ["rev-parse", "HEAD"]);
+      git(fx.repo, ["update-ref", "refs/remotes/origin/main", remoteAdvanceSha]);
+      git(fx.repo, ["checkout", "-q", "main"]);
+
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", updateManifest: true }, { run: () => "" }),
+        (err) => {
+          assert.match(err.message, /origin\/main/i);
+          assert.match(err.message, /engine\/overlay\/chrome\/browser\/ui\/zan\/stub\.cc/);
+          return true;
+        },
+      );
+      assert.equal(
+        fs.readFileSync(path.join(fx.repo, "engine-manifest.json"), "utf8"),
+        manifestBefore,
+        "engine-manifest.json must not be modified when origin/main has unbuilt engine drift",
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("T1: checkHumanGcloudAuth runs gcloud auth print-access-token and rejects expired OAuth token without leaking token", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const seenGcloud = [];
+      const run = (cmd, args, opts) => {
+        if (cmd === "git") {
+          if (args.includes("ls-remote")) return `${fx.headSha}\trefs/heads/main\n`;
+          return execFileSync(cmd, args, { encoding: "utf8", ...opts, env: { ...process.env, ...opts?.env, PATH: process.env.PATH } });
+        }
+        if (cmd === "gh" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gcloud") {
+          seenGcloud.push(args.join(" "));
+          if (args[0] === "config" && args[1] === "list") return JSON.stringify({ core: { account: "operator@example.com" }, auth: {} });
+          if (args[0] === "auth" && args[1] === "list") return JSON.stringify([{ account: "operator@example.com", status: "ACTIVE" }]);
+          if (args[0] === "auth" && args[1] === "print-access-token") {
+            const err = new Error("ERROR: (gcloud.auth.print-access-token) Reauthentication failed. secret-token-SHOULD-NOT-LEAK");
+            err.stdout = "ya29.secret-token-SHOULD-NOT-LEAK";
+            throw err;
+          }
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      };
+
+      await assert.rejects(
+        () => runCutHosts(
+          { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out"), dryRun: true },
+          { run, getFreeBytes: plentyDisk, env: validEnv },
+        ),
+        (err) => {
+          assert.match(err.message, /gcloud auth login/i);
+          assert.doesNotMatch(err.message, /SHOULD-NOT-LEAK|ya29\./);
+          return true;
+        },
+      );
+      assert.ok(seenGcloud.includes("auth print-access-token"), "must invoke gcloud auth print-access-token");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("T2: defaultRunAsync streams lines with prefix in real time and parallel cut-hosts reports failed leg immediately", async () => {
+    // 1. Direct defaultRunAsync real-time line streaming with logPrefix while preserving buffer capture.
+    const streamed = [];
+    const logStream = { write: (s) => streamed.push(s) };
+    const fakeSpawn = () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => true;
+      setImmediate(() => {
+        child.stdout.emit("data", Buffer.from("step 1\nstep "));
+        assert.deepEqual(streamed, ["[mac] step 1\n"], "complete stdout line must stream immediately before child close");
+        child.stderr.emit("data", Buffer.from("warn A\n"));
+        assert.deepEqual(streamed, ["[mac] step 1\n", "[mac] warn A\n"], "complete stderr line must stream immediately");
+        child.stdout.emit("data", Buffer.from("2 tail"));
+        child.emit("close", 0, null);
+      });
+      return child;
+    };
+    const out = await defaultRunAsync("fake-mac", [], {
+      logPrefix: "[mac]",
+      logStream,
+      spawnImpl: fakeSpawn,
+    });
+    assert.equal(out, "step 1\nstep 2 tail");
+    assert.deepEqual(streamed, ["[mac] step 1\n", "[mac] warn A\n", "[mac] step 2 tail\n"]);
+
+    // 2. Parallel cut-hosts: when Win fails fast while Mac is still running, [win] FAILED is logged BEFORE Mac finishes.
+    const fx = createFixtureRepo({ driftMode: "both" });
+    try {
+      const outDir = path.join(fx.tmp, "out");
+      const events = [];
+      let releaseMac;
+      const macGate = new Promise((r) => { releaseMac = r; });
+      const liveLog = {
+        write: (line) => {
+          events.push({ kind: "log", line });
+        },
+      };
+      const run = (cmd, args, opts) => {
+        if (cmd === "git") {
+          if (args.includes("ls-remote")) return `${fx.headSha}\trefs/heads/main\n`;
+          return execFileSync(cmd, args, { encoding: "utf8", ...opts, env: { ...process.env, ...opts?.env, PATH: process.env.PATH } });
+        }
+        if (cmd === "gcloud" && args[0] === "config" && args[1] === "list") return JSON.stringify({ core: { account: "operator@example.com" }, auth: {} });
+        if (cmd === "gcloud" && args[0] === "auth" && args[1] === "list") return JSON.stringify([{ account: "operator@example.com", status: "ACTIVE" }]);
+        if (cmd === "gcloud" && args[0] === "auth" && args[1] === "print-access-token") return "ya29.test-token\n";
+        throw new Error(`Unexpected sync: ${cmd} ${args.join(" ")}`);
+      };
+      const runAsync = async (cmd, args, opts) => {
+        if (cmd === process.execPath && args[0].endsWith("build-mac-host.mjs")) {
+          assert.equal(opts?.logPrefix, "[mac]", "Mac build subprocess must pass logPrefix [mac]");
+          await macGate;
+          events.push({ kind: "mac-finished" });
+          const manifestOut = args[args.indexOf("--manifest-out") + 1];
+          const snip = makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC);
+          fs.writeFileSync(manifestOut, JSON.stringify(snip));
+          return "";
+        }
+        if (cmd === process.execPath && args[0].endsWith("gcp-win-release.mjs")) {
+          if (args.includes("--cleanup")) return "";
+          assert.equal(opts?.logPrefix, "[win]", "Win build subprocess must pass logPrefix [win]");
+          throw new Error("simulated win gcp failure");
+        }
+        if (cmd === "gcloud" && args[0] === "compute" && args[2] === "list") return "";
+        throw new Error(`Unexpected async: ${cmd} ${args.join(" ")}`);
+      };
+
+      const cutPromise = runCutHosts(
+        {
+          repo: fx.repo,
+          version: "0.5.14",
+          outDir,
+          externalGithubCoordination: true,
+          skipFreeze: true,
+          allowOpenEnginePrs: "triaged",
+        },
+        {
+          run,
+          runAsync,
+          logStream: liveLog,
+          getFreeBytes: plentyDisk,
+          env: validEnv,
+          nowSec: () => 1700000400,
+          fetchImpl: async () => ({ status: 404, body: { cancel: async () => {} } }),
+        },
+      );
+
+      // Wait until the win failure log line appears while Mac is still blocked on macGate.
+      const deadline = Date.now() + 3000;
+      while (!events.some((e) => e.kind === "log" && /\[win\].*FAILED/i.test(e.line))) {
+        if (Date.now() > deadline) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const failLogIdx = events.findIndex((e) => e.kind === "log" && /\[win\].*FAILED/i.test(e.line));
+      assert.ok(failLogIdx >= 0, `expected [win] FAILED line before Mac finished; events=${JSON.stringify(events)}`);
+      assert.equal(events.some((e) => e.kind === "mac-finished"), false, "Mac must still be running when [win] FAILED is emitted");
+
+      releaseMac();
+      await assert.rejects(() => cutPromise, /simulated win gcp failure/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("T7: --external-github-coordination acquires a local lockfile, blocks concurrent local run, reclaims stale PID, and releases on error", async () => {
+    const fx = createFixtureRepo({ driftMode: "both" });
+    const lockDir = path.join(fx.tmp, "locks");
+    fs.mkdirSync(lockDir, { recursive: true });
+    try {
+      const outDir = path.join(fx.tmp, "out");
+      let releaseFirst;
+      const firstEntered = new Promise((r) => { releaseFirst = r; });
+      let unblockFirst;
+      const firstHold = new Promise((r) => { unblockFirst = r; });
+
+      const baseRun = (cmd, args, opts) => {
+        if (cmd === "git") {
+          if (args.includes("ls-remote")) return `${fx.headSha}\trefs/heads/main\n`;
+          return execFileSync(cmd, args, { encoding: "utf8", ...opts, env: { ...process.env, ...opts?.env, PATH: process.env.PATH } });
+        }
+        if (cmd === "gcloud" && args[0] === "config" && args[1] === "list") return JSON.stringify({ core: { account: "operator@example.com" }, auth: {} });
+        if (cmd === "gcloud" && args[0] === "auth" && args[1] === "list") return JSON.stringify([{ account: "operator@example.com", status: "ACTIVE" }]);
+        if (cmd === "gcloud" && args[0] === "auth" && args[1] === "print-access-token") return "ya29.test-token\n";
+        throw new Error(`Unexpected sync: ${cmd} ${args.join(" ")}`);
+      };
+
+      const runOpts = {
+        repo: fx.repo,
+        version: "0.5.14",
+        outDir,
+        platform: "darwin-arm64",
+        externalGithubCoordination: true,
+        skipFreeze: true,
+        allowOpenEnginePrs: "triaged",
+      };
+
+      // 1. Start first cut-hosts and pause inside build-mac-host; second concurrent cut-hosts must fail on local lock.
+      const firstPromise = runCutHosts(runOpts, {
+        run: baseRun,
+        runAsync: async () => {
+          releaseFirst();
+          await firstHold;
+          throw new Error("intentional first failure to test finally unlock");
+        },
+        localLockDir: lockDir,
+        getFreeBytes: plentyDisk,
+        env: validEnv,
+        nowSec: () => 1700000500,
+        fetchImpl: async () => ({ status: 404, body: { cancel: async () => {} } }),
+      });
+
+      await firstEntered;
+      assert.equal(fs.readdirSync(lockDir).length, 1, "local lockfile must exist while external-coordination cut-hosts is running");
+
+      await assert.rejects(
+        () => runCutHosts(runOpts, {
+          run: baseRun,
+          runAsync: async () => "",
+          localLockDir: lockDir,
+          getFreeBytes: plentyDisk,
+          env: validEnv,
+          nowSec: () => 1700000501,
+          fetchImpl: async () => ({ status: 404, body: { cancel: async () => {} } }),
+        }),
+        /local lock.*already held/i,
+      );
+
+      // 2. Let first run fail; lockfile must be released in finally.
+      unblockFirst();
+      await assert.rejects(() => firstPromise, /intentional first failure/);
+      assert.deepEqual(fs.readdirSync(lockDir), [], "local lockfile must be removed after exception");
+
+      // 3. Plant a stale lockfile with a dead PID; next run must reclaim it and run.
+      const staleLockName = fs.readdirSync(lockDir)[0];
+      assert.equal(staleLockName, undefined);
+      const canonicalRepo = fs.realpathSync(fx.repo);
+      const repoHash = crypto.createHash("sha256").update(canonicalRepo).digest("hex").slice(0, 16);
+      const lockPath = path.join(lockDir, `zan-release-cut-${repoHash}.lock`);
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: 99999999, lockValue: "stale-run" }), "utf8");
+
+      let reclaimedRan = false;
+      await assert.rejects(
+        () => runCutHosts(runOpts, {
+          run: baseRun,
+          runAsync: async () => {
+            reclaimedRan = true;
+            throw new Error("ran after stale reclaim");
+          },
+          localLockDir: lockDir,
+          isPidAlive: () => false,
+          getFreeBytes: plentyDisk,
+          env: validEnv,
+          nowSec: () => 1700000502,
+          fetchImpl: async () => ({ status: 404, body: { cancel: async () => {} } }),
+        }),
+        /ran after stale reclaim/,
+      );
+      assert.equal(reclaimedRan, true, "stale dead-PID lock must be reclaimed");
+      assert.deepEqual(fs.readdirSync(lockDir), [], "lockfile must be cleaned up after reclaimed run");
     } finally {
       fx.cleanup();
     }

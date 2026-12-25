@@ -7,6 +7,7 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import {
   ENGINE_INPUTS,
@@ -150,12 +151,41 @@ export function defaultRunAsync(cmd, args, opts = {}) {
     killGraceMs = DEFAULT_KILL_GRACE_MS,
     encoding = "utf8",
     spawnImpl = spawn,
+    logPrefix = "",
+    logStream = null,
     ...spawnOpts
   } = opts;
   return new Promise((resolve, reject) => {
     const child = spawnImpl(cmd, args, { stdio: ["ignore", "pipe", "pipe"], ...spawnOpts });
     const stdoutState = { chunks: [], bytes: 0 };
     const stderrState = { chunks: [], bytes: 0 };
+    const streamTarget = logPrefix ? (logStream || process.stderr) : null;
+    const makeLineStreamer = () => {
+      if (!streamTarget) return null;
+      const decoder = new StringDecoder("utf8");
+      let pending = "";
+      return {
+        push(chunk) {
+          pending += decoder.write(chunk);
+          let nl;
+          while ((nl = pending.indexOf("\n")) !== -1) {
+            const line = pending.slice(0, nl).replace(/\r$/, "");
+            pending = pending.slice(nl + 1);
+            streamTarget.write(`${logPrefix} ${line}\n`);
+          }
+        },
+        flush() {
+          pending += decoder.end();
+          if (pending.length > 0) {
+            const line = pending.replace(/\r$/, "");
+            pending = "";
+            streamTarget.write(`${logPrefix} ${line}\n`);
+          }
+        },
+      };
+    };
+    const stdoutStreamer = makeLineStreamer();
+    const stderrStreamer = makeLineStreamer();
     let settled = false;
     let overflowError = null;
     let killSignalError = null;
@@ -181,7 +211,8 @@ export function defaultRunAsync(cmd, args, opts = {}) {
       }, killGraceMs);
       killTimer.unref?.();
     };
-    const handleChunk = (state, chunk, streamName) => {
+    const handleChunk = (state, chunk, streamName, streamer) => {
+      if (streamer) streamer.push(chunk);
       if (!captureOutput) {
         appendTailBuffer(state, chunk, tailBytes);
         return;
@@ -194,8 +225,8 @@ export function defaultRunAsync(cmd, args, opts = {}) {
       }
       state.chunks.push(chunk);
     };
-    child.stdout?.on("data", (chunk) => handleChunk(stdoutState, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), "stdout"));
-    child.stderr?.on("data", (chunk) => handleChunk(stderrState, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), "stderr"));
+    child.stdout?.on("data", (chunk) => handleChunk(stdoutState, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), "stdout", stdoutStreamer));
+    child.stderr?.on("data", (chunk) => handleChunk(stderrState, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), "stderr", stderrStreamer));
     child.on("error", (err) => {
       if (overflowError) {
         killSignalError ||= err;
@@ -204,6 +235,8 @@ export function defaultRunAsync(cmd, args, opts = {}) {
       finish(reject, err);
     });
     child.on("close", (code, signal) => {
+      stdoutStreamer?.flush();
+      stderrStreamer?.flush();
       const stdoutBuf = Buffer.concat(stdoutState.chunks);
       const stderrBuf = Buffer.concat(stderrState.chunks);
       const stdout = encoding && encoding !== "buffer" ? stdoutBuf.toString(encoding) : stdoutBuf;
@@ -484,6 +517,76 @@ function createRepoVariable(repoSlug, name, value, run, repo, env) {
   run("gh", ["api", "--method", "POST", `repos/${repoSlug}/actions/variables`, "-f", `name=${name}`, "-f", `value=${value}`], { cwd: repo, env });
 }
 
+function defaultIsPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+async function withLocalReleaseCutLock(repo, lockValue, fn, { lockDir = os.tmpdir(), isPidAlive = defaultIsPidAlive } = {}) {
+  let canonicalRepo = path.resolve(repo);
+  try {
+    canonicalRepo = fs.realpathSync(canonicalRepo);
+  } catch {}
+  const repoHash = crypto.createHash("sha256").update(canonicalRepo).digest("hex").slice(0, 16);
+  fs.mkdirSync(lockDir, { recursive: true });
+  const lockPath = path.join(lockDir, `zan-release-cut-${repoHash}.lock`);
+
+  let acquired = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+      try {
+        fs.writeFileSync(
+          fd,
+          `${JSON.stringify({ pid: process.pid, lockValue, repo: canonicalRepo, createdAt: new Date().toISOString() })}\n`,
+          "utf8",
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      let holder = null;
+      try {
+        holder = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      } catch {}
+      const holderPid = Number(holder?.pid);
+      if (attempt === 0 && Number.isInteger(holderPid) && holderPid > 0 && !isPidAlive(holderPid)) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch (uErr) {
+          if (uErr?.code !== "ENOENT") throw uErr;
+        }
+        continue;
+      }
+      throw new Error(
+        `Refusing concurrent local cut-hosts: local lock ${lockPath} is already held` +
+          `${Number.isInteger(holderPid) && holderPid > 0 ? ` by PID ${holderPid}` : ""}` +
+          `${holder?.lockValue ? ` (${holder.lockValue})` : ""}.`,
+      );
+    }
+  }
+  if (!acquired) {
+    throw new Error(`Failed to acquire local lock ${lockPath}`);
+  }
+  try {
+    return await fn();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch (uErr) {
+      if (uErr?.code !== "ENOENT") throw uErr;
+    }
+  }
+}
+
 async function withReleaseCutLock(repo, repoSlug, run, env, lockValue, fn) {
   try {
     createRepoVariable(repoSlug, "ZAN_RELEASE_CUT_LOCK", lockValue, run, repo, env);
@@ -741,6 +844,16 @@ function checkHumanGcloudAuth(run, env = process.env) {
   }
   if (isSet(cfg?.core?.account) && String(cfg.core.account).trim() !== account) {
     throw new Error(`gcloud core.account (${cfg.core.account}) does not match active human account (${account})`);
+  }
+  try {
+    const token = String(run("gcloud", ["auth", "print-access-token"], { env: gcloudEnv }) || "").trim();
+    if (!token) {
+      throw new Error("empty access token");
+    }
+  } catch {
+    throw new Error(
+      `Active gcloud OAuth token for "${account}" is expired or unavailable. Run \`gcloud auth login\` to refresh credentials.`,
+    );
   }
   return { account, gcloudEnv };
 }
@@ -1355,7 +1468,7 @@ export async function runCutHosts(opts, deps = {}) {
         ...(opts.allowArgsChange ? ["--allow-args-change"] : []),
         ...(prevMac ? ["--prev-tarball", prevMac] : []),
       ],
-      { cwd: repo, env: toolEnv, captureOutput: false },
+      { cwd: repo, env: toolEnv, captureOutput: false, logPrefix: "[mac]", logStream: deps.logStream },
     );
     const macSnippet = readJsonFile(stagedMacManifest);
     assertSnippetCommit("darwin-arm64", macSnippet);
@@ -1412,7 +1525,7 @@ export async function runCutHosts(opts, deps = {}) {
           ...(opts.reuseWinDisk ? ["--reuse-disk", opts.reuseWinDisk] : []),
           ...(prevWin ? ["--prev-zip", prevWin] : []),
         ],
-        { cwd: repo, env: winEnv, captureOutput: false },
+        { cwd: repo, env: winEnv, captureOutput: false, logPrefix: "[win]", logStream: deps.logStream },
       );
       const winSnippet = readJsonFile(path.join(winStage, "win32-x64.manifest.json"));
       assertSnippetCommit("win32-x64", winSnippet);
@@ -1434,7 +1547,7 @@ export async function runCutHosts(opts, deps = {}) {
           await runAsync(
             process.execPath,
             [path.join(repo, "engine", "scripts", "gcp-win-release.mjs"), "--cleanup", "--run-id", runId, "--out-dir", winStage],
-            { cwd: repo, env: winEnv, captureOutput: false },
+            { cwd: repo, env: winEnv, captureOutput: false, logPrefix: "[win]", logStream: deps.logStream },
           );
         } catch (cErr) { cleanupError = cErr.message; }
       }
@@ -1465,7 +1578,22 @@ export async function runCutHosts(opts, deps = {}) {
     }
 
     if (needMac && needWin) {
-      const [macRes, winRes] = await Promise.allSettled([runMacPhase({ deferUpload: true }), runWinPhase()]);
+      const logWriter = deps.logStream || process.stderr;
+      const emitFailNow = (tag, err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        const firstLine = msg.split(/\r?\n/)[0] || msg;
+        logWriter?.write?.(`[${tag}] FAILED: ${firstLine}\n`);
+      };
+      const [macRes, winRes] = await Promise.allSettled([
+        runMacPhase({ deferUpload: true }).catch((err) => {
+          emitFailNow("mac", err);
+          throw err;
+        }),
+        runWinPhase().catch((err) => {
+          emitFailNow("win", err);
+          throw err;
+        }),
+      ]);
       if (macRes.status === "rejected" && winRes.status === "rejected") {
         const macErr = macRes.reason instanceof Error ? macRes.reason : new Error(String(macRes.reason));
         const winErr = winRes.reason instanceof Error ? winRes.reason : new Error(String(winRes.reason));
@@ -1548,10 +1676,14 @@ export async function runCutHosts(opts, deps = {}) {
   };
 
   let lockReleaseError = null;
+  const lockValue = `cut-hosts:${version}:${targetPlatform}:${process.pid}`;
   if (externalGithubCoordination) {
-    await executeCut();
+    await withLocalReleaseCutLock(repo, lockValue, executeCut, {
+      lockDir: deps.localLockDir,
+      isPidAlive: deps.isPidAlive,
+    });
   } else {
-    ({ lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, `cut-hosts:${version}:${targetPlatform}:${process.pid}`, executeCut));
+    ({ lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, lockValue, executeCut));
   }
 
   return {
@@ -1658,6 +1790,22 @@ export async function runPrepare(opts, deps = {}) {
       candidateManifest.engineVersion = `${version}-m${chromiumVersion}`;
     }
 
+    const resolveRefSha = (ref) => {
+      try {
+        return String(
+          execFileSync("git", ["-C", repo, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "ignore"],
+          }) || "",
+        ).trim();
+      } catch {
+        return "";
+      }
+    };
+    const headCommitSha = resolveRefSha("HEAD");
+    const originMainSha = resolveRefSha("refs/remotes/origin/main");
+    const checkOriginMain = Boolean(originMainSha && originMainSha !== headCommitSha);
+
     const allProblems = [];
     for (const platform of PLATFORMS) {
       const recProblems = checkRecord(repo, candidateManifest, platform);
@@ -1665,11 +1813,27 @@ export async function runPrepare(opts, deps = {}) {
       for (const p of [...recProblems, ...rebindProblems]) allProblems.push(`${platform}.${p.field}: ${p.detail}`);
       if (recProblems.length === 0) {
         const build = candidateManifest.artifacts[platform].build;
-        const drift = engineDrift(repo, build.zanCommit, "HEAD", platform, build.gnProfile || "default");
+        const gnProfile = build.gnProfile || "default";
+        const drift = engineDrift(repo, build.zanCommit, "HEAD", platform, gnProfile);
+        const originDrift = checkOriginMain
+          ? engineDrift(repo, build.zanCommit, "refs/remotes/origin/main", platform, gnProfile)
+          : [];
         if (platform === deferHost) {
-          deferredHosts.push({ platform, zanCommit: build.zanCommit, gnProfile: build.gnProfile || "default", driftFiles: drift });
-        } else if (drift.length > 0) {
-          allProblems.push(`${platform}.engineDrift: ${drift.length} unbuilt file(s): ${drift.join(", ")}`);
+          deferredHosts.push({
+            platform,
+            zanCommit: build.zanCommit,
+            gnProfile,
+            driftFiles: originDrift.length > 0 ? [...new Set([...drift, ...originDrift])] : drift,
+          });
+        } else {
+          if (drift.length > 0) {
+            allProblems.push(`${platform}.engineDrift: ${drift.length} unbuilt file(s): ${drift.join(", ")}`);
+          }
+          if (originDrift.length > 0) {
+            allProblems.push(
+              `${platform}.originMainEngineDrift: origin/main (${originMainSha.slice(0, 12)}) has advanced past HEAD (${headCommitSha.slice(0, 12)}) with ${originDrift.length} unbuilt file(s): ${originDrift.join(", ")}`,
+            );
+          }
         }
       }
     }

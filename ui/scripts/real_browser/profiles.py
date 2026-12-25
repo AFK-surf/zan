@@ -1642,6 +1642,12 @@ def verify_win_remote_dlls(exe):
     return digests
 
 
+def meets_min_engine_version(version: str, min_version: tuple[int, ...] = (0, 4, 5)) -> bool:
+    if version.startswith("dev-"):
+        return True
+    return tuple(map(int, version.split("-")[0].split("."))) >= min_version
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=not TRACE.enabled)
     parser.add_argument("--suite", choices=("profiles", "sidebar", "layout", "ci"),
@@ -1661,7 +1667,7 @@ def main():
     _WIN_REMOTE_MODE = args.win_remote_mode
     manifest = json.loads(args.manifest.read_text())
     version = manifest["engineVersion"]
-    if tuple(map(int, version.split("-")[0].split("."))) < (0, 4, 5):
+    if not meets_min_engine_version(version):
         sys.exit("Profile gate requires the candidate engine with the profile fix (0.4.5 or later)")
     exe = args.exe
     if exe is None:
