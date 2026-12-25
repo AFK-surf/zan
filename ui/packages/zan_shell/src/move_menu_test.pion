@@ -222,6 +222,56 @@ test "move menu: a card open beside one of many folders goes with its row as the
     let moved = row("few").1 - from
     guard p.card("Move to Folder few Menu") is Some(now) else { panic("the pointer is on its row still") }
     debug_assert(moved < -4.0 && (now.1 - was.1 - moved).abs() < 1.0, "with its row: \{now.1 - was.1} \{moved}")
+    // The pointer in the card as the rows go on moving (a wheel let go; here the keys gone to a row half out of sight).
+    p.over("Move to Folder one")
+    rest()
+    guard p.card("Move to Folder few Menu") is Some(held) else { panic("the pointer is in it") }
+    let held_row = row("few").1
+    guard p.card("Move to Folder Menu") is Some(list) else { panic("the list") }
+    let edge = list.1 + list.3 - p.bounds.v.y.to_double()
+    let mut next = ""
+    for i in 0..<40 { if next == "" && row("m\{i}").1 + row("m\{i}").3 > edge - 8.0 { next = "m\{i}" } }
+    p.t.act(view::Role::Button, view::Action::Focus, label="Move to Folder " + next)
+    rest()
+    let gone = row("few").1 - held_row
+    guard p.card("Move to Folder few Menu") is Some(went) else { panic("not taken from under the pointer: \{next} \{gone}") }
+    debug_assert(gone < -2.0 && (went.1 - held.1 - gone).abs() < 1.0, "with its row: \{went.1 - held.1} \{gone}")
+    // Off the menu, the same; its row out of sight, closed.
+    // (the keys to the last row there is, or the first, and `more` on: only those in sight are there)
+    let focus = fn(last : Bool, more : Int) -> Unit {
+      let mut to = ""
+      for i in 0..<40 {
+        if (last || to == "") && p.t.query(view::Role::Button, label="Move to Folder m\{i}") is Some(_) { to = "Move to Folder m\{i}" }
+      }
+      p.t.act(view::Role::Button, view::Action::Focus, label=to)
+      for _ in 0..<more { p.t.key(if last { ui::key_code_down } else { ui::key_code_up }) }
+      rest()
+    }
+    p.t.move_to(2.0, 2.0)
+    rest()
+    let before = row("few").1
+    focus(false, 0)
+    debug_assert(row("few").1 != before && p.card("Move to Folder few Menu") is Some(_), "the pointer off the menu")
+    p.over("Move to Folder one")
+    rest()
+    focus(true, 10)
+    debug_assert(p.card("Move to Folder few Menu") is None, "its row is out of sight")
+    // Back from the card onto the menu, on no row of it: not in the card any more.
+    focus(false, 0)
+    for _ in 0..<20 { if p.t.query(view::Role::Button, label="Move to Folder m2") is None { p.t.key(ui::key_code_up); rest() } }
+    p.over("Move to Folder few")
+    rest()
+    p.over("Move to Folder one")
+    rest()
+    p.t.move_to(list.0 - p.bounds.v.x.to_double() + 30.0, list.1 - p.bounds.v.y.to_double() + 2.0)
+    rest()
+    debug_assert(p.card("Move to Folder few Menu") is Some(_), "open till the list moves")
+    focus(true, 0)
+    debug_assert(p.card("Move to Folder few Menu") is None, "the pointer is on the menu, not on its row")
+    focus(false, 0)
+    p.over("Move to Folder few")
+    rest()
+    debug_assert(p.card("Move to Folder few Menu") is Some(_), "open again")
     wheel("few", 40.0)
     debug_assert(p.t.query(view::Role::Button, label="Move to Folder few") is Some(_), "its row in sight still")
     debug_assert(p.card("Move to Folder few Menu") is None && p.card("Move to Folder Menu") is Some(_), "another under the pointer")
@@ -249,6 +299,28 @@ test "move menu: the corner of the host's window stays where it is as cards open
       debug_assert(p.card("Move to Folder Menu") is None && p.bounds.v.x == x && p.bounds.v.y == y, "\{at}: and after")
       p.t.dispose()
     }
+  })
+  // Three deep, with room for one on the right: the third past the menu to the left, the corner where it was.
+  with_zan_test_globals(fn() {
+    let p = spc_popup(480, false, kind="tab", of="1", folders=mvm_deep(3))
+    let x = p.bounds.v.x
+    for name in ["Move to Folder", "Move to Folder D0", "Move to Folder D1"] {
+      p.over(name)
+      (p.settle)(400.0)
+    }
+    guard p.card("Move to Folder D1 Menu") is Some(last) && p.card(SPC_MENU) is Some(menu) else { panic("the third") }
+    debug_assert(last.0 < menu.0 && p.bounds.v.x == x, "\{last.0} \{menu.0} \{p.bounds.v.x} \{x}")
+    p.t.dispose()
+    // No reach where Move to Folder is not offered, however deep the folders.
+    let at = fn(extra : String) -> Int {
+      let q = spc_popup(660, false, extra~, kind="tab", of="1", folders=mvm_deep(3))
+      let left = q.bounds.v.x
+      debug_assert((q.t.query(view::Role::Button, label="Move to Folder") is Some(_)) == (extra == ""), "offered: " + extra)
+      q.t.dispose()
+      left
+    }
+    let (filed, private_) = (at(""), at(",\"isOffTheRecord\":true"))
+    debug_assert(filed < private_ && private_ > 500, "\{filed} \{private_}")
   })
   // The window such a menu opens in: its own, and what a card needs above it and to its left.
   let area = PopupRect::{ x: 0, y: 0, w: 1000, h: 800 }

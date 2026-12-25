@@ -264,7 +264,6 @@ pub fn build_context_menu_surface(
 /// The menus with rows that open a card beside them: a Space's, a tab's, a selection's.
 fn menu_has_cards(kind : String) -> Bool { kind == "space" || kind == "tab" || kind == "tabs" }
 
-
 fn context_menu_escape(store : SidebarStore, kind : String, dismiss : (Bool) -> Unit) -> Unit {
   // (a card the menu's row opened beside it closes first)
   if menu_has_cards(kind) && store.popup.app_menu_escape.v is Some((_, h)) && h() { return }
@@ -315,17 +314,7 @@ fn build_tab_folder_menu_body(
       },
     )
     tm.show(
-      fn() {
-        if store.is_off_the_record.get() {
-          return false
-        }
-        match get_tab() {
-          Some(t) =>
-            sidebar_url_is_copyable(t.url) &&
-            (t.folder_id != "" || store.space_folder_ids(menu_tab_space(store, target_id_by)).length() > 0)
-          None => false
-        }
-      },
+      fn() { menu_tab_can_file(store, target_id_by) },
       at_once=true,
       fn(fw : view::View) -> Unit { sidebar_ctx_opener(fw, MOVE_SUB_FOLDER) },
     )
