@@ -11,20 +11,20 @@ import "ui"
 import "view"
 
 /// Three Spaces, Work (the window's, unless `active` says another), Home and Play, the first two the Profile in use's
-/// and Play `play_of`'s; `gone` left out. The host changes Spaces and gives the sidebar the keys (`caps`), and opens
+/// and Play `play_of`'s (Work `work_of`'s, where it is said; `one`: no Profile but the first); `gone` left out. The host changes Spaces and gives the sidebar the keys (`caps`), and opens
 /// popups of its own (`popup`).
-fn sim_snapshot(active~ : String = "s0", profile~ : String = "Default", play_of~ : String = "Default", gone~ : String = "", caps~ : Bool = true, popup~ : Bool = false, extra~ : String = "") -> SidebarSnapshot {
-  parse_snapshot_json(sim_json(active~, profile~, play_of~, gone~, caps~, popup~, extra~))
+fn sim_snapshot(active~ : String = "s0", profile~ : String = "Default", play_of~ : String = "Default", gone~ : String = "", caps~ : Bool = true, popup~ : Bool = false, extra~ : String = "", work_of~ : String = "Default", one~ : Bool = false) -> SidebarSnapshot {
+  parse_snapshot_json(sim_json(active~, profile~, play_of~, gone~, caps~, popup~, extra~, work_of~, one~))
 }
 
-fn sim_json(active~ : String = "s0", profile~ : String = "Default", play_of~ : String = "Default", gone~ : String = "", caps~ : Bool = true, popup~ : Bool = false, extra~ : String = "") -> String {
+fn sim_json(active~ : String = "s0", profile~ : String = "Default", play_of~ : String = "Default", gone~ : String = "", caps~ : Bool = true, popup~ : Bool = false, extra~ : String = "", work_of~ : String = "Default", one~ : Bool = false) -> String {
   let sp : Array[String] = []
-  for row in [("s0", "Work", "Default"), ("s1", "Home", "Default"), ("s2", "Play", play_of)] {
+  for row in [("s0", "Work", work_of), ("s1", "Home", "Default"), ("s2", "Play", play_of)] {
     if row.0 != gone { sp.push("{\"id\":\"\{row.0}\",\"name\":\"\{row.1}\",\"profileId\":\"\{row.2}\"}") }
   }
-  "{\"windowId\":\"w-sim\",\"darkMode\":false,\"hostCaps\":{\"updateSpaceV1\":\{caps},\"focusSidebarV1\":\{caps},\"popupV1\":\{popup}}," +
+  "{\"windowId\":\"w-sim\",\"darkMode\":false,\"hostCaps\":{\"updateSpaceV1\":\{caps},\"focusSidebarV1\":\{caps},\"setSpaceProfileV1\":\{caps},\"popupV1\":\{popup}}," +
   "\"activeProfileId\":\"\{profile}\",\"activeSpaceId\":\"\{active}\",\"activeTabId\":1,\"spaces\":[" + sp.join(",") + "]," +
-  "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":\{profile == "Default"}},{\"id\":\"Other\",\"name\":\"Studio\",\"active\":\{profile == "Other"}}]," +
+  "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":\{profile == "Default"}}" + (if one { "" } else { ",{\"id\":\"Other\",\"name\":\"Studio\",\"active\":\{profile == "Other"}}" }) + "]," +
   "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"s0\",\"items\":[]}]," +
   "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"s0\"}]" + extra + "}"
 }

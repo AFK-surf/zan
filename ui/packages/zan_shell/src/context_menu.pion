@@ -14,6 +14,7 @@ let CTX_FOOT_GAP : Double = 6.0
 /// laid out but not yet revealed (the host's popup may take the menu over before a frame of this one is seen): till
 /// then it is not read out, and takes no press and no keyboard focus.
 /// `field_close`: how the menu goes for a row that opens a field in the sidebar, where that is not as for any row.
+/// `subs`: the cards the Space's menu's rows open beside it.
 pub fn build_context_menu_surface(
   root : view::View,
   store : SidebarStore,
@@ -35,6 +36,7 @@ pub fn build_context_menu_surface(
   update_popup_bounds~ : Option[(PopupRect) -> Unit] = None,
   held_by~ : () -> Bool = fn() { false },
   field_close~ : Option[() -> Unit] = None,
+  subs~ : Option[MenuSubs] = None,
 ) -> Unit {
   let is_open = fn() -> Bool { kind_by() != "" }
   // (what the card shows and where it hangs are the menu's last one's while it leaves: it folds away whole, in place)
@@ -146,17 +148,40 @@ pub fn build_context_menu_surface(
         build_site_controls_popup_card(layer, root, store, anchor_by, area_by, dismiss, keys_by, measured, pivot_by, own_window, action_store, popup_state, height_limit, held_by, unseen)
         return
       }
+      let menu_w_by = fn() -> Double { (area_by().0 - 2.0 * shadow_pad).max(0.0).min(196.0) }
+      let hung_at = fn(menu_h : Double) -> (Double, Double) {
+        let (w, h) = area_by()
+        (anchor_by().0.min(w - menu_w_by() - shadow_pad).max(shadow_pad), anchor_by().1.min(h - menu_h - shadow_pad).max(shadow_pad))
+      }
+      // The Space's menu's rows open cards beside it (menu_cascade.pion): where the menu stands is the cascade's then,
+      // since the host's window that holds both grows round it.
+      let cascade = match subs {
+        Some(of) if signals::untracked(kind_by) == "space" => {
+          let cas = menu_cascade(layer, popup_state)
+          let est = fn(key : String) -> Double { (of.count)(key, target_id_by()).to_double() * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP + 2.0 * CTX_CARD_PAD }
+          Some((cas, of, cas.places(layer, popup_state, update_popup_bounds, 196, 196, shadow_pad.to_int(), est, area_by, menu_w_by, fn() { hung_at(cas.main_h.get()) })))
+        }
+        _ => None
+      }
+      if cascade is Some((cas, _, _)) {
+        store.popup.escape_by(layer, fn() { (cas.shut)(true) })
+        // (the host's popup asked for anew for the same Space: a menu with nothing open)
+        layer.reacts(fn() { match popup_state { Some(cur) => match cur() { Some(m) => m.generation, None => 0 }, None => 0 } }, fn(_) {
+          (cas.shut)(false) |> ignore
+          store.popup.escape_by(layer, fn() { (cas.shut)(true) })
+        }, at_start=false)
+      }
       let _ = layer.box(fn(pos : view::View) -> Unit {
+        sidebar_menu_cascade.provide_is(pos, match cascade { Some((cas, _, _)) => Some(cas), None => None })
         let _ = pos
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
         .margin(view::Live::By(fn() {
           if !anchored() { return (8.0, top_pad(), 8.0, 0.0) }
-          let (w, h) = area_by()
-          let menu_w = (w - 2.0 * shadow_pad).max(0.0).min(196.0)
-          let menu_h = match pos.laid_size_told() { Some(size) => size.1, None => 0.0 }
-          let x = anchor_by().0.min(w - menu_w - shadow_pad).max(shadow_pad)
-          let y = anchor_by().1.min(h - menu_h - shadow_pad).max(shadow_pad)
-          (x, y, (w - x - menu_w).max(shadow_pad), 0.0)
+          let (x, y) = match cascade {
+            Some((_, _, places)) => (places.main_at)()
+            None => hung_at(match pos.laid_size_told() { Some(size) => size.1, None => 0.0 })
+          }
+          (x, y, (area_by().0 - x - menu_w_by()).max(shadow_pad), 0.0)
         }))
         .points(view::Live::Is(false))
         // (a press where the unseen card lies is one outside it: the scrim's)
@@ -174,6 +199,7 @@ pub fn build_context_menu_surface(
           .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
           .on_press(fn() -> Unit { () })
           .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
+          if cascade is Some((cas, _, _)) { cas.main_card(card) }
           // (in the host's popup, a window of its own: on Windows the system's acrylic, elsewhere opaque; menu_card_surface.pion)
           zan_menu_card_surface(card, fn() { lg::is_dark_in(card) }, own_window~, shadow_room=shadow_pad)
           // (one reader of the Space for every row: their washes, dividers and shortcuts take its color)
@@ -191,10 +217,8 @@ pub fn build_context_menu_surface(
               let x = if kind == "app" || kind == "fitem" { ax } else { w / 2.0 }
               return shell_ui::shell_menu_pivot(x, ay, 8.0, top_pad(), w - 16.0, card_h())
             }
-            let menu_w = (w - 2.0 * shadow_pad).max(0.0).min(196.0)
-            let x = ax.min(w - menu_w - shadow_pad).max(shadow_pad)
-            let y = ay.min(h - card_h() - shadow_pad).max(shadow_pad)
-            shell_ui::shell_menu_pivot(ax, ay, x, y, menu_w, card_h())
+            let (x, y) = hung_at(card_h())
+            shell_ui::shell_menu_pivot(ax, ay, x, y, menu_w_by(), card_h())
           }, ready_by=fn() { card_h() > 0.0 && !held_by() }) }
 
           if measured is Some(report) {
@@ -220,11 +244,14 @@ pub fn build_context_menu_surface(
           })
         })
       })
+      if cascade is Some((cas, of, places)) { cas.sub_menu(layer, store, places, list_max_h, shadow_pad, of, target_id_by, own_window) }
     })
   })
 }
 
 fn context_menu_escape(store : SidebarStore, kind : String, target_id : String, dismiss : (Bool) -> Unit) -> Unit {
+  // (a card the menu's row opened beside it closes first)
+  if kind == "space" && store.popup.app_menu_escape.v is Some((_, h)) && h() { return }
   // (an open Move to Space list closes first, as Move to Folder's does)
   if kind == "tabs" && store.context_menu_spaces_open.untracked() {
     store.context_menu_spaces_open.set(false)

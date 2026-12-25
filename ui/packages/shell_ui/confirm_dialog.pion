@@ -1,6 +1,6 @@
-///| The one confirmation a destructive act asks for over the window (Arc's "Delete your Space?" alert): a card in the
-///| middle of the window over a dimmed page, what goes and what goes with it, then Cancel (`esc`) and the red act
-///| (`↵`) at its trailing foot. Modal: Escape, Cancel and a press outside it call it off, Return runs the act (the
+///| The one confirmation an act that is not easily taken back asks for over the window (Arc's "Delete your Space?"
+///| alert): a card in the middle of the window over a dimmed page, what goes and what goes with it, then Cancel (`esc`)
+///| and the act (`↵`: red where it destroys something, else the accent) at its trailing foot. Modal: Escape, Cancel and a press outside it call it off, Return runs the act (the
 ///| keys land on it as it opens), nothing under it takes input while it is open.
 
 import "dmath"
@@ -18,9 +18,10 @@ fn confirm_danger_ground(dark : Bool) -> Int64 {
   if dark { 0xC41E1EFFL } else { 0xB91C1CFFL }
 }
 
-///| One of its two buttons: 32pt tall, its words then the key that presses it as a quiet cap. `danger`: the act, filled
-///| red with white words; else Cancel, a quiet raised face.
-fn confirm_btn(parent : view::View, label : () -> String, words : String, cap : String, on_press : () -> Unit, danger~ : Bool = false) -> view::View {
+///| One of its two buttons: 32pt tall, its words then the key that presses it as a quiet cap. `danger` given: the act,
+///| filled red (or, false, the accent) with white words; else Cancel, a quiet raised face.
+fn confirm_btn(parent : view::View, label : () -> String, words : () -> String, cap : String, on_press : () -> Unit, danger? : () -> Bool) -> view::View {
+  let fills = danger is Some(_)
   headless::button(parent, label, fn(_e) -> Unit { on_press() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_fade(b, fn() { btn.hovered() && !btn.pressed() })
     let press_t = shell_fade(b, fn() { btn.pressed() }, duration_ms=MO_PRESS_MS)
@@ -38,19 +39,24 @@ fn confirm_btn(parent : view::View, label : () -> String, words : String, cap : 
     }))
     .ground(view::Live::By(fn() {
       let d = lg::is_dark_in(b)
-      if danger {
-        let lit = shell_mix(confirm_danger_ground(d), 0xFFFFFFFFL, 0.12 * hover_t())
-        shell_mix(lit, 0x000000FFL, 0.14 * press_t())
-      } else {
-        let base = if d { 0xFFFFFF14L } else { 0xFFFFFFFFL }
-        lg::over(base, lg::alpha(lg::surface_for(d).row_hover, dmath::max(hover_t(), press_t())))
+      match danger {
+        Some(red) => {
+          let ground = if red() { confirm_danger_ground(d) } else { lg::prominent_accent_fill(lg::surface_for(d).accent, high_contrast=true, dark=d) }
+          // (the accent darkens under the pointer: any lighter, its white words are hard to read)
+          let lit = if red() { shell_mix(ground, 0xFFFFFFFFL, 0.12 * hover_t()) } else { shell_mix(ground, 0x000000FFL, 0.08 * hover_t()) }
+          shell_mix(lit, 0x000000FFL, 0.14 * press_t())
+        }
+        None => {
+          let base = if d { 0xFFFFFF14L } else { 0xFFFFFFFFL }
+          lg::over(base, lg::alpha(lg::surface_for(d).row_hover, dmath::max(hover_t(), press_t())))
+        }
       }
     }))
     .edge(view::Live::By(fn() {
-      if danger { (0.0, 0L) } else { (1.0, if lg::is_dark_in(b) { 0xFFFFFF22L } else { 0x00000020L }) }
+      if fills { (0.0, 0L) } else { (1.0, if lg::is_dark_in(b) { 0xFFFFFF22L } else { 0x00000020L }) }
     })) |> ignore
     shell_press(b, fn() { btn.pressed() })
-    let _ = <ui::Text in={b} size={TX_BODY} weight={500} color_by=>{if danger { 0xFFFFFFFFL } else { lg::surface_in(b).ink }} text={words} />
+    let _ = <ui::Text in={b} size={TX_BODY} weight={500} color_by=>{if fills { 0xFFFFFFFFL } else { lg::surface_in(b).ink }} text_by=>{words()} />
     b.box(fn(k : view::View) -> Unit {
       k
       // (8pt in from the button's end and its edges, clear of its 8pt corner)
@@ -61,14 +67,15 @@ fn confirm_btn(parent : view::View, label : () -> String, words : String, cap : 
       .radius(SP_4)
       .center()
       .points(false)
-      .ground(view::Live::By(fn() { if danger { 0x00000038L } else { sk_fill(lg::is_dark_in(k)) } })) |> ignore
-      let _ = <ui::Text in={k} size={10.5} weight={600} color_by=>{if danger { 0xFFFFFFFFL } else { sk_ink_soft(lg::is_dark_in(k)) }} text={cap} />
+      .ground(view::Live::By(fn() { if fills { 0x00000038L } else { sk_fill(lg::is_dark_in(k)) } })) |> ignore
+      let _ = <ui::Text in={k} size={10.5} weight={600} color_by=>{if fills { 0xFFFFFFFFL } else { sk_ink_soft(lg::is_dark_in(k)) }} text={cap} />
     }) |> ignore
   })
 }
 
 ///| The confirmation in `root` (a layer over all of its window), there while `open` says: `title` (what is asked) over
-///| `text` (what goes with it), Cancel and the act `act_words` (said as `act_label`, Cancel as `cancel_label`).
+///| `text` (what goes with it), Cancel and the act `act_words` (said as `act_label`, Cancel as `cancel_label`; red while
+///| `danger` says it destroys something).
 ///| `on_cancel` as Escape, Cancel or a press outside calls it off, `on_confirm` as the act is pressed (or Return): each
 ///| is to make `open` false. It comes in over MO_DIALOG_MS from MO_DIALOG_SCALE and goes over MO_DIALOG_OUT_MS, taking
 ///| no press on its way out.
@@ -81,7 +88,8 @@ pub fn shell_confirm_dialog(
   on_confirm : () -> Unit,
   on_cancel : () -> Unit,
   dark_by~ : () -> Bool,
-  act_words~ : String = "Delete",
+  act_words~ : () -> String = fn() { "Delete" },
+  danger~ : () -> Bool = fn() { true },
   cancel_label~ : () -> String = fn() { "Cancel" },
 ) -> Unit {
   root.show(open, leave=MO_DIALOG_OUT_MS, fn(layer : view::View) -> Unit {
@@ -121,8 +129,8 @@ pub fn shell_confirm_dialog(
           let _ = <ui::Text in={card} size={TX_BODY} lines={3} wrap color_by=>{lg::surface_in(card).ink_secondary} text_by=>{text()} />
           card.box(fn(foot : view::View) -> Unit {
             foot.row(true).lines_up(Some(view::Along::Middle)).lies_along(view::Lies::End).gap(SP_8).margin((SP_0, SP_12, SP_0, SP_0)) |> ignore
-            let _ = confirm_btn(foot, cancel_label, "Cancel", "esc", cancel)
-            let _ = confirm_btn(foot, act_label, act_words, "↵", confirm, danger=true)
+            let _ = confirm_btn(foot, cancel_label, fn() { "Cancel" }, "esc", cancel)
+            let _ = confirm_btn(foot, act_label, act_words, "↵", confirm, danger=danger)
           }) |> ignore
         }, rests=rests, radius=SP_16, dark_by=dark_by, enters=fn() { (SP_0, SP_0, reveal.scale_on(dlg)) }, deep=true)
       },

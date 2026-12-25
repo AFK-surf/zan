@@ -76,6 +76,17 @@ class ZanSharedStore {
                     uintptr_t origin_id,
                     WriteCallback callback);
 
+  // Atomically gives a Space to Profile `profile_id` on the FIFO io_runner_:
+  // its folders (nested subfolders too), tabMetaByUrl entries, pinnedTabs and
+  // archivedTabs go with it, its ATC rules follow it, and its place among the
+  // Spaces stays. Fails with `cannot_move_last_space` for a Profile's last
+  // one, which it keeps as DeleteSpace does. Every window is told by a
+  // `spaceProfile` event.
+  void SetSpaceProfile(const std::string& space_id,
+                       const std::string& profile_id,
+                       uintptr_t origin_id,
+                       WriteCallback callback);
+
   // Atomically deletes a folder of `profile_id` on the FIFO io_runner_, as it
   // is on disk: its subfolders go with it (nested ones too), and the
   // tabMetaByUrl entries filed in them are left in no folder. Fails with
@@ -166,6 +177,9 @@ class ZanSharedStore {
       std::string fallback_profile_id);
   IoWriteResult DeleteSpaceOnIo(base::FilePath root, std::string space_id);
   IoWriteResult RestoreSpaceOnIo(base::FilePath root, base::DictValue snapshot);
+  IoWriteResult SetSpaceProfileOnIo(base::FilePath root,
+                                    std::string space_id,
+                                    std::string profile_id);
   IoWriteResult DeleteFolderOnIo(base::FilePath root,
                                  std::string profile_id,
                                  std::string folder_id,

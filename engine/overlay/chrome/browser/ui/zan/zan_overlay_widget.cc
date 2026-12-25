@@ -1121,9 +1121,11 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
       intent == "spaceTheme" || intent == "spaceThemeDraft";
   // (`confirmDeleteSpace`, `confirmDeleteFolder`: the window's dialog before a
   // Space or a folder is deleted, asked for by its menu, or by a redo with the
-  // Space or the folder as `initial_query`)
+  // Space or the folder as `initial_query`; `confirmSpaceProfile`: the same
+  // dialog before a Space is given to another Profile)
   request.Set("intent", (intent == "confirmDeleteSpace" ||
                          intent == "confirmDeleteFolder" ||
+                         intent == "confirmSpaceProfile" ||
                          intent == "navigate" || intent == "newTab" ||
                          intent == "boost" ||
                          intent == "settings" || space_theme)

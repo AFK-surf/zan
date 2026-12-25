@@ -1,5 +1,6 @@
 // A deletion asked again: a dialog in the middle of the window (shell_ui's `shell_confirm_dialog`, Arc's own alert)
-// before a Space goes with its tabs and folders, or a folder with its saved links and subfolders. The sidebar's and
+// before a Space goes with its tabs and folders, or a folder with its saved links and subfolders; and, the same way,
+// before a Space is given to another Profile, where its sites know another sign-in. The sidebar's and
 // the Library's menus ask for it; the window's overlay shows it, over the page and the sidebar both.
 
 import "shell_ui"
@@ -7,11 +8,12 @@ import "signals"
 import "ui"
 import "view"
 
-/// What a window is asked to delete.
+/// What a window is asked to delete, or (`SpaceProfile`) the Space it is asked to give to a Profile: (Space, Profile).
 #derive(Eq)
 pub enum ZanDeleteAsk {
   Space(String)
   Folder(String)
+  SpaceProfile(String, String)
 }
 
 /// What each window is asked to delete, waiting for its yes: (window, what), one a window and each window's its own,
@@ -19,11 +21,12 @@ pub enum ZanDeleteAsk {
 /// (or its popup), the dialog the overlay's, each with a store of its own.
 pub let zan_delete_ask : signals::Signal[Array[(String, ZanDeleteAsk)]] = signals::signal([])
 
-/// The overlay intents the dialog is asked for with, a Space's and a folder's. A host that keeps one shows the overlay
+/// The overlay intents the dialog is asked for with, a Space's, a folder's and a Space's Profile's. A host that keeps one shows the overlay
 /// bare; one that does not know it opens the overlay as `command`, where the dialog stands in for the Command Bar
 /// while its ask waits.
 pub let ZAN_SPACE_DELETE_INTENT : String = "confirmDeleteSpace"
 pub let ZAN_FOLDER_DELETE_INTENT : String = "confirmDeleteFolder"
+pub let ZAN_SPACE_PROFILE_INTENT : String = "confirmSpaceProfile"
 
 /// What this window's ask waits on (None: nothing).
 fn zan_delete_asked(store : SidebarStore) -> Option[ZanDeleteAsk] {
@@ -49,7 +52,8 @@ fn zan_delete_ask_put(wid : String, what : Option[ZanDeleteAsk]) -> Unit {
 }
 
 /// The name of `what` while it is there to delete (None once it is not): a Space while it is one of several, the last
-/// one never deleted; a folder while it is kept.
+/// one never deleted; a folder while it is kept; a Space to give to a Profile while both are there, it is not that
+/// one's yet and its own has another Space.
 fn zan_delete_named(store : SidebarStore, what : ZanDeleteAsk) -> Option[String] {
   match what {
     ZanDeleteAsk::Space(sid) => {
@@ -62,25 +66,55 @@ fn zan_delete_named(store : SidebarStore, what : ZanDeleteAsk) -> Option[String]
       }
       None
     }
+    ZanDeleteAsk::SpaceProfile(sid, pid) => {
+      if store.space_ids.get().contains(sid) && store.profile_ids.get().contains(pid) &&
+          zan_space_profile(store, sid) != pid && zan_space_leaves_others(store, sid) {
+        Some(store.space_signal(sid).get().name)
+      } else {
+        None
+      }
+    }
   }
 }
 
-/// What the dialog says of `what` by its `name`: what it asks, what goes with it, then how its act and its Cancel are
-/// said.
-fn zan_delete_words(what : ZanDeleteAsk, name : String) -> (String, String, String, String) {
+/// What the dialog says: what it asks, what goes with it, its act's button and whether that destroys anything, then
+/// how the act and Cancel are said.
+struct ZanAskWords {
+  title : String
+  text : String
+  act : String
+  danger : Bool
+  act_label : String
+  cancel_label : String
+}
+
+/// The dialog's words for `what`, by its `name`.
+fn zan_ask_words(store : SidebarStore, what : ZanDeleteAsk, name : String) -> ZanAskWords {
   match what {
-    ZanDeleteAsk::Space(_) => (
-      "Delete “" + name + "” Space?",
-      "This will delete all the tabs and folders inside it.",
-      "Confirm Delete Space " + name,
-      "Cancel Delete Space",
-    )
-    ZanDeleteAsk::Folder(_) => (
-      "Delete “" + name + "” Folder?",
-      "This will delete all the saved links and subfolders inside it. Open tabs stay open.",
-      "Confirm Delete Folder " + name,
-      "Cancel Delete Folder",
-    )
+    ZanDeleteAsk::Space(_) => ZanAskWords::{
+      title: "Delete “" + name + "” Space?",
+      text: "This will delete all the tabs and folders inside it.",
+      act: "Delete", danger: true,
+      act_label: "Confirm Delete Space " + name,
+      cancel_label: "Cancel Delete Space",
+    }
+    ZanDeleteAsk::Folder(_) => ZanAskWords::{
+      title: "Delete “" + name + "” Folder?",
+      text: "This will delete all the saved links and subfolders inside it. Open tabs stay open.",
+      act: "Delete", danger: true,
+      act_label: "Confirm Delete Folder " + name,
+      cancel_label: "Cancel Delete Folder",
+    }
+    ZanDeleteAsk::SpaceProfile(_, pid) => {
+      let to = cs_profile_name(store, pid)
+      ZanAskWords::{
+        title: "Use the “" + to + "” Profile for “" + name + "”?",
+        text: "Its tabs reload with that Profile’s sign-ins, extensions and Favorites. You may need to sign in to some sites again.",
+        act: "Set Profile", danger: false,
+        act_label: "Confirm Set Profile " + to,
+        cancel_label: "Cancel Set Profile",
+      }
+    }
   }
 }
 
@@ -102,6 +136,12 @@ fn zan_ask_delete_folder(store : SidebarStore, fid : String) -> Unit {
   zan_ask_delete(store, ZanDeleteAsk::Folder(fid), ZAN_FOLDER_DELETE_INTENT)
 }
 
+/// Asks this window whether the Space `sid`, the one it shows, is to be given to Profile `pid`.
+fn zan_ask_space_profile(store : SidebarStore, sid : String, pid : String) -> Unit {
+  if sid == "" || pid == "" { return }
+  zan_ask_delete(store, ZanDeleteAsk::SpaceProfile(sid, pid), ZAN_SPACE_PROFILE_INTENT)
+}
+
 /// This window's ask answered or called off.
 fn zan_delete_ask_drop(store : SidebarStore) -> Unit {
   zan_delete_ask_put(store.snapshot.untracked().window_id, None)
@@ -114,6 +154,7 @@ fn zan_delete_opened_for(what : ZanDeleteAsk, intent : String, sc : String, name
   let (own, id) = match what {
     ZanDeleteAsk::Space(sid) => (ZAN_SPACE_DELETE_INTENT, sid)
     ZanDeleteAsk::Folder(fid) => (ZAN_FOLDER_DELETE_INTENT, fid)
+    ZanDeleteAsk::SpaceProfile(sid, _) => (ZAN_SPACE_PROFILE_INTENT, sid)
   }
   if intent == own { named == "" || named == id } else { intent == "command" && sc == "all" && named == "" }
 }
@@ -137,7 +178,7 @@ fn zan_delete_on(store : SidebarStore) -> Bool {
 
 /// The dialog in the overlay `root`: there while the overlay is open for it on what this window asked about, that
 /// still there to delete. Cancel, Escape and a press outside close the overlay with nothing sent; Delete sends
-/// `deleteSpace` or `deleteFolder`, once. An ask waits for the overlay opened next: opened for it, it is shown there;
+/// `deleteSpace` or `deleteFolder`, once (Set Profile, `setSpaceProfile`). An ask waits for the overlay opened next: opened for it, it is shown there;
 /// opened for something else (Tab Search, the address bar, the Command Bar with words, another deletion), it is
 /// dropped, asked nowhere. One opened for something else that was already up when it was asked (the Boost editor,
 /// which stays while the sidebar is used) is not the overlay opened next: the ask waits under it. Shown, an ask goes
@@ -175,6 +216,9 @@ fn build_zan_delete_dialog(root : view::View, store : SidebarStore, dark_by : ()
             } else {
               close()
             }
+          } else if intent == ZAN_SPACE_PROFILE_INTENT {
+            // (only a menu asks it, and that ask is gone)
+            close()
           }
         }
         return
@@ -215,9 +259,10 @@ fn build_zan_delete_dialog(root : view::View, store : SidebarStore, dark_by : ()
     }
   }
   // (its words kept as it goes: those of what it asked about, not empty ones)
-  let kept : signals::Ref[(String, String, String, String)] = ui::ref_new(("", "", "", ""))
-  let words = fn() -> (String, String, String, String) {
-    if shown() is Some((what, name)) { kept.v = zan_delete_words(what, name) }
+  let kept : signals::Ref[ZanAskWords] =
+    ui::ref_new(ZanAskWords::{ title: "", text: "", act: "", danger: true, act_label: "", cancel_label: "" })
+  let words = fn() -> ZanAskWords {
+    if shown() is Some((what, name)) { kept.v = zan_ask_words(store, what, name) }
     kept.v
   }
   let done = fn() -> Unit {
@@ -227,20 +272,23 @@ fn build_zan_delete_dialog(root : view::View, store : SidebarStore, dark_by : ()
   shell_ui::shell_confirm_dialog(
     root,
     fn() { shown() is Some(_) },
-    fn() { words().0 },
-    fn() { words().1 },
-    fn() { words().2 },
+    fn() { words().title },
+    fn() { words().text },
+    fn() { words().act_label },
     fn() {
       if signals::untracked(shown) is Some((what, _)) {
         match what {
           ZanDeleteAsk::Space(sid) => (store.invoke)("deleteSpace", json_obj_str("id", sid))
           ZanDeleteAsk::Folder(fid) => (store.invoke)("deleteFolder", json_obj_str("id", fid))
+          ZanDeleteAsk::SpaceProfile(sid, pid) => (store.invoke)("setSpaceProfile", json_obj_str2("id", sid, "profileId", pid))
         }
       }
       done()
     },
     done,
     dark_by=dark_by,
-    cancel_label=fn() { words().3 },
+    act_words=fn() { words().act },
+    danger=fn() { words().danger },
+    cancel_label=fn() { words().cancel_label },
   )
 }

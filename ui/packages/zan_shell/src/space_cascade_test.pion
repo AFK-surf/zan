@@ -1,0 +1,199 @@
+// The cards the Space's menu's rows open beside it (menu_cascade.pion), in the host's popup and in the sidebar.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+/// The host's popup with the menu of Work (hung on `at_x`, 60 in a work area 920 wide), following the bounds it asks for.
+struct SpcPopup {
+  t : ui::Tester
+  calls : Array[(String, String)]
+  bounds : signals::Ref[PopupRect]
+  /// Lets it settle `ms`, then gives it the bounds it asked for last.
+  settle : (Double) -> Unit
+}
+
+fn spc_popup(at_x : Int, dark : Bool, extra~ : String = "") -> SpcPopup {
+  let calls : Array[(String, String)] = []
+  let store = SidebarStore::new(5790, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+  let bounds = signals::ref_new(PopupRect::{ x: (at_x - 52).min(920 - 300), y: 8, w: 300, h: 420 })
+  let snap = fn() -> SidebarSnapshot {
+    let raw = popup_open_json("sp-1", "sp-1", "space", "s0", false, PopupRect::{ x: at_x, y: 60, w: 0, h: 0 }, bounds.v)
+    let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w-sim\",\"generation\":9,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+    parse_snapshot_json(sim_json(popup=true, extra=extra + ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":9,\"popup\":" + packet + "}").replace("\"darkMode\":false", "\"darkMode\":\{dark}"))
+  }
+  store.apply_snapshot(snap())
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=300.0, h=420.0, theme=lg::ui_theme)
+  let asked = fn() -> Option[PopupRect] {
+    let mut out : Option[PopupRect] = None
+    for c in calls {
+      if c.0 != "popupUpdate" { continue }
+      let j = SnapJson::new(c.1)
+      if sj_begin_object(j) {
+        while sj_next_key(j) { if sj_key_eq(j, "boundsLocalDip") { out = Some(sj_popup_rect(j)) } else { sj_skip(j) } }
+      }
+    }
+    out
+  }
+  let settle = fn(ms : Double) -> Unit {
+    t.run_for(ms)
+    if asked() is Some(b) && b != bounds.v {
+      bounds.v = b
+      t.resize(b.w.to_double(), b.h.to_double())
+      store.apply_snapshot(snap())
+      t.run_for(60.0)
+    }
+  }
+  settle(250.0)
+  SpcPopup::{ t, calls, bounds, settle }
+}
+
+fn SpcPopup::card(self : SpcPopup, label : String) -> Option[(Double, Double, Double, Double)] {
+  match self.t.query(view::Role::Region, label=label) {
+    Some(n) => Some((n.rect.0 + self.bounds.v.x.to_double(), n.rect.1 + self.bounds.v.y.to_double(), n.rect.2, n.rect.3))
+    None => None
+  }
+}
+
+fn SpcPopup::over(self : SpcPopup, row : String, across~ : Double = 0.5, down~ : Double = 0.0) -> Unit {
+  let (x, y, w, h) = self.t.get(view::Role::Button, label=row).rect
+  self.t.move_to(x + w * across, y + h * 0.5 + down)
+}
+
+let SPC_MENU : String = "Sidebar Context Menu"
+
+test "space menu cascade: resting on Set Profile opens its card beside the menu, level with it; the menu's rows never move; another row closes it" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let p = spc_popup(60, dark)
+      guard p.card(SPC_MENU) is Some(menu) else { panic("the menu") }
+      let below = p.t.get(view::Role::Button, label="Delete Space").rect.1 + p.bounds.v.y.to_double()
+      p.over("Set Profile")
+      p.t.run_for(80.0)
+      debug_assert(p.card("Set Profile Menu") is None, "not before the delay")
+      (p.settle)(140.0)
+      guard p.card("Set Profile Menu") is Some(sub) else { panic("resting opens it") }
+      debug_assert(p.card(SPC_MENU) == Some(menu), "the menu where and as it was")
+      debug_assert((p.t.get(view::Role::Button, label="Delete Space").rect.1 + p.bounds.v.y.to_double() - below).abs() < 0.01, "no row pushed down")
+      debug_assert((sub.0 - (menu.0 + menu.2 - PAGE_MENU_SUB_OVERLAP)).abs() < 1.0, "beside it, on the right: \{sub.0}")
+      let row_y = p.t.get(view::Role::Button, label="Set Profile").rect.1
+      let first_y = p.t.get(view::Role::Button, label="Profile Personal, in use").rect.1
+      debug_assert((row_y - first_y).abs() < 1.0, "its first row level with the row that opened it: \{row_y} \{first_y}")
+      debug_assert(sub.0 + sub.2 <= (p.bounds.v.x + p.bounds.v.w).to_double() && sub.1 + sub.3 <= (p.bounds.v.y + p.bounds.v.h).to_double(), "the window holds both")
+      debug_assert(p.t.contrast_faults().length() == 0, "dark \{dark}: " + p.t.contrast_faults().join("; "))
+      p.t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space cascade dark=\{dark}")
+      // Heading for the card across the row below keeps it; straight to a row above closes it.
+      p.over("Set Profile", across=0.7)
+      p.t.frame(ms=16.0)
+      p.over("Set Profile", across=0.88, down=CTX_ROW_H)
+      p.t.run_for(100.0)
+      debug_assert(p.card("Set Profile Menu") is Some(_), "aimed at")
+      p.over("Profile Personal, in use")
+      p.t.run_for(500.0)
+      debug_assert(p.card("Set Profile Menu") is Some(_), "in it")
+      p.over("Set Profile", across=0.4)
+      p.t.frame(ms=16.0)
+      p.over("New Folder", across=0.3)
+      (p.settle)(400.0)
+      debug_assert(p.card("Set Profile Menu") is None && p.card(SPC_MENU) == Some(menu), "another row: the card gone, the menu still")
+      p.t.dispose()
+    }
+    lg::set_dark(None)
+  })
+}
+
+test "space menu cascade: near the right edge the card opens to the left, the menu still in its place" {
+  with_zan_test_globals(fn() {
+    let p = spc_popup(660, false)
+    guard p.card(SPC_MENU) is Some(menu) else { panic("the menu") }
+    p.t.click(view::Role::Button, label="Set Profile")
+    (p.settle)(60.0)
+    guard p.card("Set Profile Menu") is Some(sub) else { panic("a press opens it") }
+    debug_assert((sub.0 + sub.2 - menu.0 - PAGE_MENU_SUB_OVERLAP).abs() < 1.0, "on its left: \{sub.0}+\{sub.2} for \{menu.0}")
+    debug_assert(p.card(SPC_MENU) == Some(menu), "the menu where it was")
+    p.t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space cascade left")
+    p.t.dispose()
+  })
+}
+
+test "space menu cascade: → opens the card with the keys on its first row, ← and Escape give them back to Set Profile, Escape again closes the menu; Return picks" {
+  with_zan_test_globals(fn() {
+    let p = spc_popup(60, false)
+    let on = fn() -> String { match p.t.focused() { Some(n) => n.label, None => "" } }
+    for back in [ui::key_code_left, ui::key_escape] {
+      p.t.act(view::Role::Button, view::Action::Focus, label="Set Profile")
+      p.t.key(ui::key_code_right)
+      (p.settle)(100.0)
+      debug_assert(on() == "Profile Personal, in use", "the keys in the card: " + on())
+      p.t.key(ui::key_code_down)
+      p.t.run_for(20.0)
+      debug_assert(on() == "Set Profile Studio", "and along it: " + on())
+      p.t.key(back)
+      (p.settle)(100.0)
+      debug_assert(p.card("Set Profile Menu") is None && on() == "Set Profile", "back on its row: " + on())
+    }
+    for c in p.calls { debug_assert(c.0 != "popupClose", "the menu open all along") }
+    p.t.key(ui::key_code_right)
+    (p.settle)(100.0)
+    p.t.key(ui::key_code_down)
+    p.t.run_for(20.0)
+    p.calls.clear()
+    p.t.key(ui::key_enter)
+    p.t.run_for(100.0)
+    debug_assert(p.calls.length() > 0 && p.calls[0].0 == "popupClose", "Return picks and closes")
+    p.t.dispose()
+    let q = spc_popup(60, false)
+    q.calls.clear()
+    q.t.key(ui::key_escape)
+    q.t.run_for(100.0)
+    debug_assert(q.calls.length() > 0 && q.calls[0].0 == "popupClose", "Escape with no card open closes the menu")
+    q.t.dispose()
+  })
+}
+
+test "space menu cascade: the card has the system's material under it as the menu has, a rect of its own, taken away with it; solid where the host lays none" {
+  with_zan_test_globals(fn() {
+    for lays in [true, false] {
+      let main_asks : Array[(Double, Double, Double, Double, Double)] = []
+      let side_asks : Array[(Double, Double, Double, Double, Double)] = []
+      ma_host(signals::ref_new(true), main_asks)
+      zan_side_backdrop.v = Some(fn(x, y, w, h, r) {
+        side_asks.push((x, y, w, h, r))
+        lays || w == 0.0
+      })
+      let p = spc_popup(60, false)
+      debug_assert(side_asks.length() == 0, "no card open: none asked")
+      p.over("Set Profile")
+      (p.settle)(250.0)
+      let (x, y, w, h) = p.t.get(view::Role::Region, label="Set Profile Menu").rect
+      let of_menu = ma_last(main_asks)
+      debug_assert(ma_solid_asks(side_asks) >= 1, "asked for")
+      if lays { debug_assert(ma_last(side_asks) == (x, y, w, h, CTX_CARD_R), "under the card alone: " + ma_s(ma_last(side_asks))) }
+      debug_assert(p.t.contrast_faults().length() == 0, p.t.contrast_faults().join("; "))
+      p.t.key(ui::key_escape)
+      (p.settle)(100.0)
+      if lays { debug_assert(ma_last(side_asks).2 == 0.0, "gone with the card") }
+      debug_assert(ma_last(main_asks) == of_menu, "the menu's kept: " + ma_s(ma_last(main_asks)) + " " + ma_s(of_menu))
+      p.t.dispose()
+      zan_side_backdrop.v = None
+    }
+  })
+}
+
+test "space menu cascade: a card is not seen cut off while the host's window has yet to grow for it, and is seen all the same where it never does" {
+  with_zan_test_globals(fn() {
+    let p = spc_popup(60, false)
+    let ground = fn() -> Bool {
+      for d in p.t.drawn() { if d.x > 200.0 && d.w >= 190.0 && d.radius == CTX_CARD_R && d.alpha > 0.01 { return true } }
+      false
+    }
+    p.t.click(view::Role::Button, label="Set Profile")
+    p.t.run_for(30.0)
+    debug_assert(!ground(), "unseen in the window as it was")
+    p.t.run_for(200.0)
+    debug_assert(ground(), "seen, though the window never grew")
+    p.t.dispose()
+  })
+}
