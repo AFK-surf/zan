@@ -44,6 +44,8 @@ class ZanFaviconFetcher : public ProfileObserver {
     bool allow_remote = false;
   };
 
+  static bool IsAllowedRemoteTarget(const GURL& target, const GURL& origin_url);
+
   void Reset();
   void Request(Profile* profile, const std::string& scope, const GURL& page_url, bool allow_remote_fetch);
   void RequestBatch(Profile* profile,
@@ -78,7 +80,6 @@ class ZanFaviconFetcher : public ProfileObserver {
   };
 
   static int64_t NowMs();
-  static bool IsAllowedRemoteTarget(const GURL& target, const GURL& origin_url);
   void BindProfile(Profile* profile, const std::string& scope);
   void OnDiskBatchLoaded(std::string scope,
                          std::vector<PendingDiskTarget> targets,

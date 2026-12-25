@@ -208,12 +208,15 @@ inline bool IsRestrictedFaviconHost(std::string_view host) {
   if (host.empty()) return true;
   std::string lo = detail::AsciiLower(host);
   if (lo.front() == '[' && lo.back() == ']') lo = lo.substr(1, lo.size() - 2);
+  if (lo.empty()) return true;
   if (lo == "localhost" || lo.ends_with(".localhost") || lo.ends_with(".local") ||
       lo.ends_with(".internal") || lo.ends_with(".home.arpa")) return true;
   if (lo.find(':') != std::string::npos) {
     return lo == "::1" || lo == "::" || lo == "0:0:0:0:0:0:0:1" || lo == "0:0:0:0:0:0:0:0" ||
            lo.starts_with("fc") || lo.starts_with("fd") || lo.starts_with("fe8") ||
-           lo.starts_with("fe9") || lo.starts_with("fea") || lo.starts_with("feb") || lo.starts_with("::ffff:");
+           lo.starts_with("fe9") || lo.starts_with("fea") || lo.starts_with("feb") ||
+           lo.starts_with("ff") || lo.starts_with("::ffff:") ||
+           lo.starts_with("0:0:0:0:0:ffff:");
   }
   std::array<uint8_t, 4> ip{};
   size_t pos = 0;
@@ -236,6 +239,78 @@ inline bool IsRestrictedFaviconHost(std::string_view host) {
            (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
   }
   return lo.find('.') == std::string::npos;
+}
+
+inline int DefaultHttpPort(std::string_view scheme) {
+  if (detail::EqCI(scheme, "http")) return 80;
+  if (detail::EqCI(scheme, "https")) return 443;
+  return -1;
+}
+
+inline int EffectiveHttpPort(std::string_view scheme, int port) {
+  if (port > 0 && port <= 65535) return port;
+  return DefaultHttpPort(scheme);
+}
+
+inline bool IsSameHttpOrigin(std::string_view a_scheme,
+                             std::string_view a_host,
+                             int a_port,
+                             std::string_view b_scheme,
+                             std::string_view b_host,
+                             int b_port) {
+  const int eff_a = EffectiveHttpPort(a_scheme, a_port);
+  const int eff_b = EffectiveHttpPort(b_scheme, b_port);
+  if (eff_a <= 0 || eff_b <= 0 || eff_a != eff_b) return false;
+  if (!detail::EqCI(a_scheme, b_scheme)) return false;
+  const std::string_view ha = detail::Trim(a_host);
+  const std::string_view hb = detail::Trim(b_host);
+  return !ha.empty() && !hb.empty() && detail::EqCI(ha, hb);
+}
+
+// Whether `target` matches `origin` or is a same-host default-port HTTP->HTTPS
+// upgrade (e.g. http://nas.local:80 -> https://nas.local:443). HTTPS->HTTP
+// downgrades, cross-host targets, and non-default port changes are rejected.
+inline bool IsSameOrUpgradedHttpOrigin(std::string_view target_scheme,
+                                       std::string_view target_host,
+                                       int target_port,
+                                       std::string_view origin_scheme,
+                                       std::string_view origin_host,
+                                       int origin_port) {
+  if (IsSameHttpOrigin(target_scheme, target_host, target_port,
+                       origin_scheme, origin_host, origin_port)) {
+    return true;
+  }
+  const int eff_target = EffectiveHttpPort(target_scheme, target_port);
+  const int eff_origin = EffectiveHttpPort(origin_scheme, origin_port);
+  if (!detail::EqCI(origin_scheme, "http") || eff_origin != 80 ||
+      !detail::EqCI(target_scheme, "https") || eff_target != 443) {
+    return false;
+  }
+  const std::string_view th = detail::Trim(target_host);
+  const std::string_view oh = detail::Trim(origin_host);
+  return !th.empty() && !oh.empty() && detail::EqCI(th, oh);
+}
+
+// Shared SSRF target policy (favicons and live folders):
+// - Only http/https with non-empty host are allowed.
+// - Public hosts are allowed.
+// - Restricted/local/private/non-unique hosts (including caller-flagged
+//   net::IsLocalhost / net::IsHostnameNonUnique via `extra_restricted`) are
+//   allowed ONLY when same-origin with the user-supplied origin or a same-host
+//   default-port HTTP->HTTPS upgrade (http:80 -> https:443).
+inline bool IsAllowedRemoteTarget(std::string_view target_scheme,
+                                  std::string_view target_host,
+                                  int target_port,
+                                  std::string_view origin_scheme,
+                                  std::string_view origin_host,
+                                  int origin_port,
+                                  bool extra_restricted = false) {
+  if (DefaultHttpPort(target_scheme) <= 0) return false;
+  const std::string_view th = detail::Trim(target_host);
+  if (th.empty()) return false;
+  if (!extra_restricted && !IsRestrictedFaviconHost(th)) return true;
+  return IsSameOrUpgradedHttpOrigin(target_scheme, th, target_port,
+                                    origin_scheme, origin_host, origin_port);
 }
 
 inline bool IsSafeFaviconDataUrl(std::string_view url) {
@@ -400,6 +475,7 @@ struct FaviconPrefetchFolder {
   bool collapsed;
   bool newly_expanded;
   std::vector<std::string_view> urls;
+  bool is_live = false;
 };
 
 struct StoredFaviconPrefetchPlan {
@@ -445,6 +521,7 @@ inline StoredFaviconPrefetchPlan PlanStoredFaviconPrefetch(
   // Within each Space priority, a just-opened folder enters the batch before
   // already expanded siblings can fill it.
   std::array<std::vector<const FaviconPrefetchFolder*>, 4> expanded;
+  std::array<std::vector<const FaviconPrefetchFolder*>, 4> expanded_live;
   for (const auto& folder : folders) {
     if (folder.collapsed) {
       for (std::string_view url : folder.urls) {
@@ -454,7 +531,11 @@ inline StoredFaviconPrefetchPlan PlanStoredFaviconPrefetch(
     }
     const size_t priority = (folder.in_active_space ? 0 : 2) +
                             (folder.newly_expanded ? 0 : 1);
-    expanded[priority].push_back(&folder);
+    if (folder.is_live) {
+      expanded_live[priority].push_back(&folder);
+    } else {
+      expanded[priority].push_back(&folder);
+    }
   }
   size_t remaining = kMaxFolderFaviconPrefetches;
   for (const auto& bucket : expanded) {
@@ -462,6 +543,22 @@ inline StoredFaviconPrefetchPlan PlanStoredFaviconPrefetch(
       for (std::string_view url : folder->urls) {
         if (add_stored(url, /*allow_remote=*/true, remaining > 0)) {
           --remaining;
+        }
+      }
+    }
+  }
+  // Live folder entries are external feed items: only probe local favicon
+  // cache (allow_remote=false) and never enqueue them for remote fetches.
+  for (const auto& bucket : expanded_live) {
+    for (const auto* folder : bucket) {
+      for (std::string_view url : folder->urls) {
+        std::string host = NormalizeFaviconHostKey(url);
+        if (host.empty()) {
+          continue;
+        }
+        plan.stored_hosts[host].urls.emplace_back(url);
+        if (requested_hosts.insert(std::move(host)).second) {
+          plan.requests.push_back({url, /*allow_remote=*/false});
         }
       }
     }

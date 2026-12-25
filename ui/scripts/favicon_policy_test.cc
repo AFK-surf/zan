@@ -215,6 +215,9 @@ void TestRestrictedHostGuard() {
   assert(IsRestrictedFaviconHost("[fc00::1]"));
   assert(IsRestrictedFaviconHost("[fd12:3456::1]"));
   assert(IsRestrictedFaviconHost("[::ffff:127.0.0.1]"));
+  assert(IsRestrictedFaviconHost("[0:0:0:0:0:ffff:127.0.0.1]"));
+  assert(IsRestrictedFaviconHost("[ff02::1]"));
+  assert(IsRestrictedFaviconHost("[]"));
 
   assert(!IsRestrictedFaviconHost("github.com"));
   assert(!IsRestrictedFaviconHost("cdn.feishu.cn"));
@@ -222,6 +225,21 @@ void TestRestrictedHostGuard() {
   assert(!IsRestrictedFaviconHost("8.8.8.8"));
   assert(!IsRestrictedFaviconHost("172.32.0.1"));
   assert(!IsRestrictedFaviconHost("[2606:4700:4700::1111]"));
+
+  // Intranet HTTP->HTTPS default-port upgrade allowed; HTTPS->HTTP downgrade
+  // and cross-port/cross-host targets rejected.
+  assert(zan::IsAllowedRemoteTarget("https", "nas.local", 443,
+                                    "http", "nas.local", 80));
+  assert(zan::IsAllowedRemoteTarget("https", "nas.local", -1,
+                                    "http", "nas.local", -1));
+  assert(!zan::IsAllowedRemoteTarget("http", "nas.local", 80,
+                                     "https", "nas.local", 443));
+  assert(!zan::IsAllowedRemoteTarget("https", "nas.local", 8443,
+                                     "http", "nas.local", 80));
+  assert(!zan::IsAllowedRemoteTarget("https", "nas.local", 443,
+                                     "http", "nas.local", 8080));
+  assert(!zan::IsAllowedRemoteTarget("https", "other.local", 443,
+                                     "http", "nas.local", 80));
 }
 
 void TestExtensionIconFlightTracker() {
@@ -266,7 +284,8 @@ void TestStoredFaviconPrefetchImport() {
         .in_active_space = true,
         .collapsed = i != 0,
         .newly_expanded = false,
-        .urls = {}});
+        .urls = {},
+        .is_live = false});
     for (size_t j = 0; j < kItemsPerFolder; ++j) {
       const size_t index = i * kItemsPerFolder + j;
       urls[index] = "https://import-" + std::to_string(index) + ".example/";
@@ -306,13 +325,14 @@ void TestStoredFaviconPrefetchPriority() {
       "", "https://", "https://bad host.example/"};
   const std::array<zan::FaviconPrefetchFolder, 4> folders{{
       {.in_active_space = false, .collapsed = false, .newly_expanded = true,
-       .urls = {"https://other.example/"}},
+       .urls = {"https://other.example/"}, .is_live = false},
       {.in_active_space = true, .collapsed = true, .newly_expanded = false,
-       .urls = {"https://folded.example/"}},
+       .urls = {"https://folded.example/"}, .is_live = false},
       {.in_active_space = true, .collapsed = false, .newly_expanded = false,
-       .urls = {"https://fav.example/folder", "https://active.example/"}},
+       .urls = {"https://fav.example/folder", "https://active.example/"},
+       .is_live = false},
       {.in_active_space = true, .collapsed = false, .newly_expanded = true,
-       .urls = {"https://opened.example/"}},
+       .urls = {"https://opened.example/"}, .is_live = false},
   }};
   const std::array<std::string_view, 18> archived{
       "https://oldest.example/", "https://still-old.example/", "", "", "",
@@ -338,9 +358,9 @@ void TestStoredFaviconPrefetchBudget() {
   std::vector<std::string> urls(kLargeFolderSize);
   std::array<zan::FaviconPrefetchFolder, 2> folders{{
       {.in_active_space = true, .collapsed = false, .newly_expanded = false,
-       .urls = {}},
+       .urls = {}, .is_live = false},
       {.in_active_space = true, .collapsed = false, .newly_expanded = true,
-       .urls = {"https://clicked.example/"}},
+       .urls = {"https://clicked.example/"}, .is_live = false},
   }};
   for (size_t i = 0; i < urls.size(); ++i) {
     urls[i] = "https://large-" + std::to_string(i) + ".example/";
@@ -363,9 +383,9 @@ void TestCollapsedFaviconReconciliation() {
   const std::array favorites{kFavorite};
   std::array<zan::FaviconPrefetchFolder, 2> folders{{
       {.in_active_space = true, .collapsed = true, .newly_expanded = false,
-       .urls = {kFolded}},
+       .urls = {kFolded}, .is_live = false},
       {.in_active_space = true, .collapsed = true, .newly_expanded = false,
-       .urls = {"https://archived.example/folded"}},
+       .urls = {"https://archived.example/folded"}, .is_live = false},
   }};
   const std::array archived{kArchived};
   auto reconcile = [&] {
@@ -516,6 +536,44 @@ void TestFaviconPrefetchTracker() {
   assert(tracker.failed_size() <= zan::kMaxFaviconCacheEntries);
 }
 
+void TestLiveFolderFaviconPrefetchLocalOnly() {
+  const std::array<std::string_view, 1> favorites{"https://fav.example/home"};
+  const std::array<zan::FaviconPrefetchFolder, 3> folders{{
+      {.in_active_space = true, .collapsed = false, .newly_expanded = true,
+       .urls = {"https://feed-item.example/post",
+                "https://shared.example/from-live",
+                "https://fav.example/from-live"},
+       .is_live = true},
+      {.in_active_space = true, .collapsed = true, .newly_expanded = false,
+       .urls = {"https://collapsed-live.example/post"},
+       .is_live = true},
+      {.in_active_space = true, .collapsed = false, .newly_expanded = false,
+       .urls = {"https://shared.example/from-bookmark"},
+       .is_live = false},
+  }};
+
+  const auto plan = zan::PlanStoredFaviconPrefetch(favorites, folders, {});
+  // Favorites and regular expanded folders keep allow_remote=true.
+  // Expanded live folder entries produce allow_remote=false (local cache only)
+  // and never populate stored_hosts.remote_urls.
+  assert(plan.requests.size() == 3);
+  assert(plan.requests[0].url == "https://fav.example/home" &&
+         plan.requests[0].allow_remote);
+  assert(plan.requests[1].url == "https://shared.example/from-bookmark" &&
+         plan.requests[1].allow_remote);
+  assert(plan.requests[2].url == "https://feed-item.example/post" &&
+         !plan.requests[2].allow_remote);
+
+  assert(plan.stored_hosts.at("feed-item.example").remote_urls.empty());
+  assert(plan.stored_hosts.at("collapsed-live.example").remote_urls.empty());
+  assert(plan.stored_hosts.at("shared.example").remote_urls.size() == 1);
+  assert(plan.stored_hosts.at("shared.example").remote_urls[0] ==
+         "https://shared.example/from-bookmark");
+  assert(plan.stored_hosts.at("fav.example").remote_urls.size() == 1);
+  assert(plan.stored_hosts.at("fav.example").remote_urls[0] ==
+         "https://fav.example/home");
+}
+
 }  // namespace
 
 int main() {
@@ -529,6 +587,7 @@ int main() {
   TestStoredFaviconPrefetchBudget();
   TestCollapsedFaviconReconciliation();
   TestFaviconPrefetchTracker();
+  TestLiveFolderFaviconPrefetchLocalOnly();
   std::cout << "FAVICON_POLICY_TESTS_OK\n";
   return 0;
 }

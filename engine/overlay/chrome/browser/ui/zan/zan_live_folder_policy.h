@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include "chrome/browser/ui/zan/zan_favicon_policy.h"
+
 namespace zan {
 
 // Pure C++20 decisions of live folders (zan_live_folders.cc), without Chromium
@@ -49,8 +51,49 @@ struct LiveEntry {
 };
 
 // Whether an address is GitHub's own, the one the Profile is signed in to.
-inline bool IsGitHubSite(std::string_view scheme, std::string_view host) {
-  return scheme == "https" && host == "github.com";
+inline bool IsGitHubSite(std::string_view scheme,
+                         std::string_view host,
+                         int port = 443) {
+  return scheme == "https" && host == "github.com" &&
+         EffectiveHttpPort(scheme, port) == 443;
+}
+
+// Whether a redirect or entry target for a live folder source is permitted:
+// - GitHub PR live folders (credentialed) must stay on https://github.com:443.
+// - RSS/Atom live folders follow the shared SSRF policy: only http/https, and
+//   restricted/local/private/non-unique hosts are allowed only when same-origin
+//   with the user-supplied feed URL (or a same-host default-port http->https
+//   upgrade).
+inline bool IsAllowedLiveSourceTarget(bool github,
+                                      std::string_view target_scheme,
+                                      std::string_view target_host,
+                                      int target_port,
+                                      std::string_view origin_scheme,
+                                      std::string_view origin_host,
+                                      int origin_port,
+                                      bool extra_restricted = false) {
+  if (github) {
+    return IsGitHubSite(target_scheme, target_host, target_port);
+  }
+  return IsAllowedRemoteTarget(target_scheme, target_host, target_port,
+                               origin_scheme, origin_host, origin_port,
+                               extra_restricted);
+}
+
+// Whether a live folder fetch must enforce Chromium Network Service Local
+// Network Access blocking (`IPAddressSpace::kPublic` +
+// `LocalNetworkAccessRequestPolicy::kBlock`) on resolved IPs.
+// Enabled for GitHub PR folders and all non-restricted RSS/Atom feed hosts so
+// DNS records or rebinding pointing to loopback/private IPs are blocked on the
+// initial hop and every redirect; omitted only when the user explicitly entered
+// a literal restricted/intranet feed host (still confined by same-origin rules).
+inline bool ShouldBlockLocalNetworkForLiveSource(bool github,
+                                                 std::string_view host,
+                                                 bool extra_restricted = false) {
+  if (github) {
+    return true;
+  }
+  return !extra_restricted && !IsRestrictedFaviconHost(host);
 }
 
 // A pull request as an entry: the same for each time it is read, and named by

@@ -15,21 +15,27 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
+#include "chrome/browser/ui/zan/zan_favicon_fetcher.h"
 #include "chrome/browser/ui/zan/zan_member_restore.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "content/public/browser/storage_partition.h"
 #include "net/base/net_errors.h"
+#include "net/base/url_util.h"
 #include "net/cookies/site_for_cookies.h"
 #include "net/http/http_request_headers.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "net/url_request/redirect_info.h"
 #include "services/data_decoder/public/cpp/data_decoder.h"
 #include "services/data_decoder/public/cpp/safe_xml_parser.h"
 #include "services/data_decoder/public/mojom/xml_parser.mojom.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
 #include "services/network/public/cpp/simple_url_loader.h"
+#include "services/network/public/mojom/client_security_state.mojom.h"
 #include "services/network/public/mojom/fetch_api.mojom.h"
+#include "services/network/public/mojom/ip_address_space.mojom.h"
+#include "services/network/public/mojom/url_response_head.mojom.h"
 
 namespace zan {
 
@@ -180,7 +186,32 @@ base::ListValue ToItems(const LiveEntries& found) {
 }
 
 bool IsGitHub(const GURL& url) {
-  return IsGitHubSite(url.scheme(), url.host());
+  return url.is_valid() &&
+         IsGitHubSite(url.scheme(), url.host(), url.EffectiveIntPort());
+}
+
+bool IsAllowedLiveTarget(const LiveSource& source, const GURL& target) {
+  if (!target.is_valid() || target.host().empty()) {
+    return false;
+  }
+  const bool extra_restricted =
+      net::IsLocalhost(target) ||
+      net::IsHostnameNonUnique(target.HostNoBracketsPiece());
+  const bool origin_valid =
+      source.url.is_valid() && source.url.SchemeIsHTTPOrHTTPS();
+  if (!IsAllowedLiveSourceTarget(
+          source.github, target.scheme(), target.host(),
+          target.EffectiveIntPort(),
+          origin_valid ? source.url.scheme() : std::string_view(),
+          origin_valid ? source.url.host() : std::string_view(),
+          origin_valid ? source.url.EffectiveIntPort() : -1,
+          extra_restricted)) {
+    return false;
+  }
+  if (!source.github) {
+    return ZanFaviconFetcher::IsAllowedRemoteTarget(target, source.url);
+  }
+  return true;
 }
 
 base::DictValue LiveState(base::Time now, bool failed) {
@@ -193,7 +224,8 @@ base::DictValue LiveState(base::Time now, bool failed) {
 }  // namespace
 
 std::optional<LiveFeed> ReadLiveFeed(const base::Value& document,
-                                     const GURL& feed_url) {
+                                     const GURL& feed_url,
+                                     const GURL& origin_url) {
   std::string root;
   if (!data_decoder::GetXmlElementTagName(document, &root)) {
     return std::nullopt;
@@ -206,6 +238,7 @@ std::optional<LiveFeed> ReadLiveFeed(const base::Value& document,
   if (kind == LiveFeedKind::kNone || !channel) {
     return std::nullopt;
   }
+  const GURL& allowed_origin = origin_url.is_valid() ? origin_url : feed_url;
   LiveFeed feed;
   feed.title = ChildTitle(*channel);
   std::vector<const base::Value*> entries;
@@ -221,7 +254,9 @@ std::optional<LiveFeed> ReadLiveFeed(const base::Value& document,
     const std::string link = atom ? AtomLink(*entry) : ChildText(*entry, "link");
     // (nothing resolved is the feed's own address, which is no entry's)
     const GURL url = link.empty() ? GURL() : feed_url.Resolve(link);
-    if (!url.is_valid() || NormalizePinnedTabUrl(url.spec()).empty()) {
+    if (!url.is_valid() || NormalizePinnedTabUrl(url.spec()).empty() ||
+        !IsAllowedLiveTarget(LiveSource{allowed_origin, /*github=*/false},
+                             url)) {
       continue;
     }
     const std::string guid = ChildText(*entry, atom ? "id" : "guid");
@@ -349,6 +384,7 @@ base::ListValue ShownLiveItems(const base::DictValue& folder) {
 
 struct ZanLiveFolders::Request {
   LiveSource source;
+  GURL final_url;
   FeedCallback callback;
   std::unique_ptr<network::SimpleURLLoader> loader;
 };
@@ -510,7 +546,7 @@ void ZanLiveFolders::Fetch(const LiveSource& source, FeedCallback callback) {
       profile_ ? profile_->GetDefaultStoragePartition() : nullptr;
   auto factory =
       partition ? partition->GetURLLoaderFactoryForBrowserProcess() : nullptr;
-  if (!factory) {
+  if (!factory || !IsAllowedLiveTarget(source, source.url)) {
     // (later, as an answer comes: FetchDue is among the folders that are due)
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(std::move(callback), std::nullopt));
@@ -518,6 +554,21 @@ void ZanLiveFolders::Fetch(const LiveSource& source, FeedCallback callback) {
   }
   auto request = std::make_unique<network::ResourceRequest>();
   request->url = source.url;
+  request->redirect_mode = network::mojom::RedirectMode::kFollow;
+  const bool source_extra_restricted =
+      net::IsLocalhost(source.url) ||
+      net::IsHostnameNonUnique(source.url.HostNoBracketsPiece());
+  if (ShouldBlockLocalNetworkForLiveSource(source.github, source.url.host(),
+                                           source_extra_restricted)) {
+    auto client_security_state = network::mojom::ClientSecurityState::New();
+    client_security_state->ip_address_space =
+        network::mojom::IPAddressSpace::kPublic;
+    client_security_state->local_network_access_request_policy =
+        network::mojom::LocalNetworkAccessRequestPolicy::kBlock;
+    request->trusted_params = network::ResourceRequest::TrustedParams();
+    request->trusted_params->client_security_state =
+        std::move(client_security_state);
+  }
   if (source.github) {
     // As the one signed in there in this Profile, as if they opened the page.
     request->site_for_cookies = net::SiteForCookies::FromUrl(source.url);
@@ -538,11 +589,32 @@ void ZanLiveFolders::Fetch(const LiveSource& source, FeedCallback callback) {
                                              kGitHubTrafficTag)
           : network::SimpleURLLoader::Create(std::move(request), kTrafficTag);
   entry->loader->SetTimeoutDuration(kTimeout);
+  entry->loader->SetOnRedirectCallback(base::BindRepeating(
+      &ZanLiveFolders::OnRedirect, weak_factory_.GetWeakPtr(), fetch_id));
   entry->loader->DownloadToString(
       factory.get(),
       base::BindOnce(&ZanLiveFolders::OnBody, weak_factory_.GetWeakPtr(),
                      fetch_id),
       kMaxFeedBytes);
+}
+
+void ZanLiveFolders::OnRedirect(
+    uint64_t fetch_id,
+    const GURL& /*url_before_redirect*/,
+    const net::RedirectInfo& redirect_info,
+    const network::mojom::URLResponseHead& /*response_head*/,
+    std::vector<std::string>* /*removed_headers*/) {
+  auto it = requests_.find(fetch_id);
+  if (it == requests_.end()) {
+    return;
+  }
+  if (IsAllowedLiveTarget(it->second->source, redirect_info.new_url)) {
+    return;
+  }
+  std::unique_ptr<Request> request = std::move(it->second);
+  requests_.erase(it);
+  request->loader.reset();
+  std::move(request->callback).Run(std::nullopt);
 }
 
 void ZanLiveFolders::OnBody(uint64_t fetch_id,
@@ -561,10 +633,16 @@ void ZanLiveFolders::OnBody(uint64_t fetch_id,
                  : std::nullopt);
     return;
   }
-  // (links in it are relative to where it was found in the end)
+  // (links in it are relative to where it was found in the end, while SSRF
+  // same-origin checks stay anchored to the user-supplied `source.url`)
   if (const GURL& found = it->second->loader->GetFinalURL();
       found.is_valid()) {
-    it->second->source.url = found;
+    if (!IsAllowedLiveTarget(it->second->source, found)) {
+      it->second->loader.reset();
+      OnParsed(fetch_id, std::nullopt);
+      return;
+    }
+    it->second->final_url = found;
   }
   it->second->loader.reset();
   if (!body || !base::IsStringUTF8AllowingNoncharacters(*body)) {
@@ -596,8 +674,11 @@ void ZanLiveFolders::OnParsed(uint64_t fetch_id,
   }
   std::unique_ptr<Request> request = std::move(it->second);
   requests_.erase(it);
+  const GURL& base_url =
+      request->final_url.is_valid() ? request->final_url : request->source.url;
   std::move(request->callback)
-      .Run(document ? ReadLiveFeed(*document, request->source.url) : std::nullopt);
+      .Run(document ? ReadLiveFeed(*document, base_url, request->source.url)
+                    : std::nullopt);
 }
 
 }  // namespace zan
