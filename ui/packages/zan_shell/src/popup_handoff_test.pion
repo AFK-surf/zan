@@ -171,14 +171,19 @@ fn r2_menu_said(t : ui::Tester, card : (view::Role, String)) -> (Bool, Bool) {
 
 test "R2independent the sidebar's own card is not read out, focused or pressed until it is seen" {
   let caps = ",\"hostCaps\":{\"popupV1\":true,\"siteInfoV2\":true},\"activeUrl\":\"https://example.org/\",\"activeSecurityLevel\":\"secure\""
-  for kind in ["tab", "tabKeys", "siteControls"] {
+  for kind in ["tab", "tabKeys", "siteControls", "app", "appKeys"] {
     let card = if kind != "siteControls" { (view::Role::Region,"Sidebar Context Menu") } else { (view::Role::Dialog,"Site Controls") }
+    let is_app = kind == "app" || kind == "appKeys"
     for refused in [false,true] {
       let calls : Array[String] = []
       let st = SidebarStore::new(614,fn(m,_){calls.push(m)},fn(_,_,_,_){()})
       st.apply_snapshot(parse_snapshot_json(r2_snapshot(caps,"kept")))
       let tree : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
-      let t = ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=240.0,h=600.0,theme=lg::ui_theme)
+      let t = if is_app {
+        ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=240.0,h=600.0,platform=3,keys=3,theme=lg::ui_theme)
+      } else {
+        ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=240.0,h=600.0,theme=lg::ui_theme)
+      }
       guard tree.v is Some(tree) else { panic("no tree") }
       t.run_for(150.0)
       let open = fn() {
@@ -188,6 +193,11 @@ test "R2independent the sidebar's own card is not read out, focused or pressed u
         } else if kind == "tabKeys" {
           for _ in 0..60 { if !t.get(view::Role::Button,label="Opener").focused { t.tab() } }
           t.key(ui::key_code_f10,mods=ui::mod_shift_key)
+        } else if kind == "app" {
+          t.click(view::Role::Button,label="Zan Menu")
+        } else if kind == "appKeys" {
+          for _ in 0..60 { if !t.get(view::Role::Button,label="Zan Menu").focused { t.tab() } }
+          t.key(ui::key_code_enter)
         } else {
           let (x,y,w,h) = t.get(view::Role::Region,label="Address Bar Host").rect
           t.move_to(x+w/2.0,y+h/2.0)
@@ -201,6 +211,9 @@ test "R2independent the sidebar's own card is not read out, focused or pressed u
       for _ in 0..12 {
         t.frame(ms=1000.0/120.0)
         debug_assert(r2_menu_said(t,card) == (false,false),kind+": read out before it is seen")
+        if is_app {
+          debug_assert(t.query(view::Role::MenuItem,label="Settings") is None,kind+": Settings exposed before it is seen")
+        }
         debug_assert(tree.focused_now().0 is None,kind+": the unseen card took the keys: "+t.focus_said())
       }
       // It is there, whole and with the keys, from the first frame it is held no more.
@@ -213,6 +226,9 @@ test "R2independent the sidebar's own card is not read out, focused or pressed u
       debug_assert(!st.popup_holds_menu(),kind+": the wait has an end")
       t.frame(ms=1000.0/120.0)
       debug_assert(r2_menu_said(t,card) == (true,true),kind+": read out as soon as it shows")
+      if is_app {
+        debug_assert(t.query(view::Role::MenuItem,label="Settings") is Some(_),kind+": Settings read out as soon as it shows")
+      }
       t.key(ui::key_code_down)
       t.run_for(300.0)
       let (cx,cy,cw,ch) = t.get(card.0,label=card.1).rect
@@ -319,4 +335,27 @@ test "R2independent a card on screen keeps its rows, its keys and its presses as
     debug_assert(store.popup_holds_menu() && store.context_menu_kind.untracked() == "tab","a press on it stays its own")
     t.dispose()
   })
+}
+
+test "R2independent app menu asked of the host's popup measures for popupOpen while staying unpainted and out of a11y" {
+  let calls : Array[(String,String)] = []
+  let st = SidebarStore::new(619,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+  st.apply_snapshot(parse_snapshot_json(review_snapshot(false,"")))
+  let tree : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=240.0,h=600.0,platform=3,keys=3,theme=lg::ui_theme)
+  t.run_for(150.0)
+  t.click(view::Role::Button,label="Zan Menu")
+  debug_assert(st.popup_holds_menu(),"app menu waits for host popup")
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"app menu unpainted while waiting for popupGeometry")
+  debug_assert(t.query(view::Role::MenuItem,label="Settings") is None,"Settings hidden from a11y while waiting for popupGeometry")
+  st.track_invoke(1L,"popupGeometry")
+  st.handle_invoke_reply(1L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"app menu unpainted while waiting for popupOpen")
+  debug_assert(t.query(view::Role::MenuItem,label="Settings") is None,"Settings hidden from a11y while waiting for popupOpen")
+  debug_assert(calls.length() > 0 && calls[calls.length()-1].0 == "popupOpen","measured(h) still fires while held so popupOpen is sent")
+  st.track_invoke(2L,"popupOpen")
+  st.handle_invoke_reply(2L,true,"16")
+  debug_assert(r2_card_alpha(t,tree.v,120.0) == 0.0 && st.popup.presented.untracked(),"host popup alone shows app menu")
+  debug_assert(t.query(view::Role::MenuItem,label="Settings") is None,"Settings stays absent from sidebar a11y once presented")
+  t.dispose()
 }

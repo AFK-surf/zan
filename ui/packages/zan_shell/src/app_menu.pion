@@ -42,6 +42,8 @@ fn build_app_menu_cards(
   popup_state : Option[() -> Option[PopupMenuState]],
   update_popup_bounds : Option[(PopupRect) -> Unit],
   action_store : () -> SidebarStore,
+  held_by : () -> Bool,
+  unseen : () -> Bool,
 ) -> Unit {
   let _ = layer.box(fn(am : view::View) -> Unit {
     let _ = am
@@ -310,6 +312,8 @@ fn build_app_menu_cards(
         (x, y, 0.0, 0.0)
       }))
       .points(view::Live::Is(false))
+      // (a press where the unseen card lies is one outside it: the scrim's)
+      .presses(fn() { !unseen() })
 
       let _ = main_pos.box(fn(card : view::View) -> Unit {
         main_card_id.v = Some(card.id())
@@ -350,7 +354,7 @@ fn build_app_menu_cards(
             let (ax, ay) = anchor_by()
             let (mx, my) = main_pos_by()
             shell_ui::shell_menu_pivot(ax, ay, mx, my, main_w_by(), card_h())
-          }, ready_by=fn() { card_h() > 0.0 })
+          }, ready_by=fn() { card_h() > 0.0 && !held_by() })
 
           let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
             let _ = body.gap(view::Live::Is(CTX_ROW_GAP))
@@ -447,12 +451,23 @@ fn build_app_menu_cards(
                 // Keep focus inside `am` (main + submenu combined): Tab moving out of `am` closes the menu.
                 panel.focusable(true, keys=0).tab_stop(fn() { panel.focused() }) |> ignore
                 let was_inside = ui::ref_new(false)
-                panel.reacts(fn() { (am.focus_within(), root.focus_within()) }, fn(state) {
-                  let (inside, somewhere) = state
+                let let_go = ui::ref_new(false)
+                panel.reacts(fn() { (unseen(), am.focus_within(), root.focus_within()) }, fn(state) {
+                  let (waits, inside, somewhere) = state
+                  if waits {
+                    // (the keys leave the opener as the menu opens, but do not come to a card not seen yet)
+                    if somewhere && !inside && !let_go.v { root.tree.focus_to(None) |> ignore }
+                    let_go.v = true
+                    return
+                  }
                   if inside {
                     was_inside.v = true
                   } else if !was_inside.v {
-                    if keys_by() { menu.focus_first() |> ignore } else { panel.ask_focus(visible=false) |> ignore }
+                    // (once all that changed with it has: a menu closed as it waited is on its way out by then, its opener's the keys)
+                    signals::after_flush(fn() {
+                      if was_inside.v || !panel.alive() || !panel.tree.takes_keys(panel.id()) { return }
+                      if signals::untracked(keys_by) { menu.focus_first() |> ignore } else { panel.ask_focus(visible=false) |> ignore }
+                    })
                   } else if somewhere && kind_by() == "app" {
                     dismiss(false)
                   }
@@ -483,6 +498,7 @@ fn build_app_menu_cards(
         (x, y, 0.0, 0.0)
       }))
       .points(view::Live::Is(false))
+      .presses(fn() { !unseen() })
 
       let _ = sub_host.box(fn(sub_card : view::View) -> Unit {
         sub_card_id.v = Some(sub_card.id())

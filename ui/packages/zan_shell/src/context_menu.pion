@@ -73,9 +73,8 @@ pub fn build_context_menu_surface(
       })
     }, fn(layer : view::View) -> Unit {
       // Of this opening: once its card was let show it stays there to be read, pressed and typed into, also while the
-      // same menu, asked for again, waits for the host anew; one closed as it waits never shows. (The app menu does not
-      // wait: it is drawn from its first frame.)
-      let let_show = fn() -> Bool { is_open() && (kind_by() == "app" || !held_by()) }
+      // same menu, asked for again, waits for the host anew; one closed as it waits never shows.
+      let let_show = fn() -> Bool { is_open() && !held_by() }
       let was_let = signals::signal(signals::untracked(let_show))
       layer.reacts(let_show, fn(on) { if on { was_let.set(true) } }, at_start=true)
       let unseen = fn() -> Bool { !was_let.get() && !let_show() }
@@ -140,7 +139,7 @@ pub fn build_context_menu_surface(
         if avail > 64.0 { avail } else { 64.0 }
       }
       if signals::untracked(kind_by) == "app" {
-        build_app_menu_cards(layer, root, store, kind_by, anchor_by, area_by, top_pad, list_max_h, dismiss, keys_by, measured, pivot_by, popup_state, update_popup_bounds, action_store)
+        build_app_menu_cards(layer, root, store, kind_by, anchor_by, area_by, top_pad, list_max_h, dismiss, keys_by, measured, pivot_by, popup_state, update_popup_bounds, action_store, held_by, unseen)
         return
       }
       if signals::untracked(kind_by) == "siteControls" {
