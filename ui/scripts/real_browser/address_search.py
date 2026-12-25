@@ -125,6 +125,14 @@ def _press_shortcut(browser, win_combo, mac_code, mac_cmd=False):
         browser.desktop.shortcut(win_combo)
 
 
+def _evaluate(browser, session, expression):
+    try:
+        res = browser.cdp("Runtime.evaluate", session=session, expression=expression, returnByValue=True)
+    except KeyError:  # An error for an answer: the document went away while it was asked.
+        return None
+    return res.get("result", {}).get("value")
+
+
 def _assert_focus_and_space_scroll(browser, until, session, label, *, check_scroll=True):
     def page_has_focus():
         res = browser.cdp(
@@ -146,6 +154,13 @@ def _assert_focus_and_space_scroll(browser, until, session, label, *, check_scro
 
     until(f"active page has keyboard focus ({label})", page_has_focus, browser.proc)
     if check_scroll:
+        # Chromium drops the keys a new document gets while its first contentful paint is held
+        # (WidgetInputHandlerManager::DispatchEvent), and Space is pressed once.
+        until(
+            f"page painted ({label})",
+            lambda: _evaluate(browser, session, "performance.getEntriesByName('first-contentful-paint').length > 0"),
+            browser.proc,
+        )
         browser.cdp("Runtime.evaluate", session=session, expression="window.scrollTo(0, 0)")
         until(f"page scrolled to top ({label})", lambda: scroll_y() == 0, browser.proc)
         _press_shortcut(browser, "{SPACE}", 49)
@@ -243,8 +258,14 @@ def check_search(browser, until, provider):
             browser, until, session, "Back click", check_scroll=check_sidebar_scroll
         )
 
+        # (the page reloaded has the same address and title: told apart by a mark on the one before)
+        _evaluate(browser, session, "window.beforeReload = true")
         browser.click("Reload", control_type="Button")
-        until("Reload settled on search result page", committed, browser.proc)
+        until(
+            "Reload settled on search result page",
+            lambda: committed() and _evaluate(browser, session, "window.beforeReload === undefined"),
+            browser.proc,
+        )
         _assert_focus_and_space_scroll(
             browser, until, session, "Reload click", check_scroll=check_sidebar_scroll
         )
