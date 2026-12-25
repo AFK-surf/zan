@@ -6,8 +6,8 @@ ended in success, and every other job was skipped as planned. A failure, a cance
 was due, or a job that ran although it was not due (this table out of date with ci.yml) fails it.
 
 Inputs (environment): NEEDS_JSON (`toJSON(needs)`), EVENT_NAME (github.event_name), PR_DRAFT
-(github.event.pull_request.draft; empty outside pull requests). `--spec` prints {job: if-expression} so
-test-classify-ci-changes.sh can hold this table to ci.yml. Standard library only.
+(github.event.pull_request.draft; empty outside pull requests), SCHEDULE_CRON (github.event.schedule). `--spec`
+prints {job: if-expression} so test-classify-ci-changes.sh can hold this table to ci.yml. Standard library only.
 """
 import json
 import os
@@ -49,13 +49,13 @@ JOBS = {
     "native-ui": job("native-ui", "ui_mac", pr_output="ui_mac_pr", only_aliases=("browser-mac",)),
     "native-ui-offline": job("native-ui-offline", "ui_offline"),
     "native-ui-win": job("native-ui-win", "ui_win", pr_output="ui_win_pr", only_aliases=("browser-win",)),
-    "browser-mac": job("browser-mac", "browser", "pull_request", "schedule"),
-    "browser-win": job("browser-win", "browser", "pull_request", "schedule"),
+    "browser-mac": job("browser-mac", "browser", "pull_request"),
+    "browser-win": job("browser-win", "browser", "pull_request"),
     "patch-cold-check": job("patch-cold-check", "patch_cold"),
 }
 
 
-def judge(needs, event):
+def judge(needs, event, schedule_cron=""):
     """Return (ok, report lines)."""
     lines, ok = [], True
 
@@ -89,8 +89,13 @@ def judge(needs, event):
         bad(f"{event} must not set only_job={only_job!r}")
     if event == "workflow_dispatch" and only_job and only_job not in JOBS:
         bad(f"workflow_dispatch unknown only_job={only_job!r}")
-    if event == "schedule" and any(outputs[k] for k in ("updater", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "browser", "leak_long", "ui_mac_pr", "ui_win_pr")):
-        bad("schedule may only select cache jobs")
+    if event == "schedule":
+        if schedule_cron == "47 */4 * * *":
+            patrol_on = ("ui_mac", "ui_win", "browser", "leak_long")
+            if not all(outputs[k] for k in patrol_on) or any(outputs[k] for k in OUTPUTS if k not in patrol_on):
+                bad("schedule 47 */4 * * * must select only full patrol jobs (ui_mac, ui_win, browser, leak_long)")
+        elif any(outputs[k] for k in ("updater", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "browser", "leak_long", "ui_mac_pr", "ui_win_pr")):
+            bad("schedule may only select cache jobs")
     if outputs.get("ui_mac_pr") and not outputs.get("ui_mac"):
         bad("changes: ui_mac_pr=true requires ui_mac=true")
     if outputs.get("ui_win_pr") and not outputs.get("ui_win"):
@@ -131,7 +136,8 @@ def main(argv):
         return 1
     event = os.environ.get("EVENT_NAME", "")
     draft = os.environ.get("PR_DRAFT", "") == "true"
-    ok, lines = judge(needs, event)
+    schedule_cron = os.environ.get("SCHEDULE_CRON", "")
+    ok, lines = judge(needs, event, schedule_cron=schedule_cron)
     head = f"Integration Required ({event}{', draft' if draft else ''}): {'PASS' if ok else 'FAIL'}"
     report = "\n".join([head, *lines])
     print(report)

@@ -4,6 +4,7 @@
 #
 # Inputs (via environment variables):
 #   EVENT_NAME       GitHub event name (defaults to $GITHUB_EVENT_NAME)
+#   SCHEDULE_CRON    github.event.schedule cron string (distinguishes 4h cache warm vs 4h full patrol)
 #   PR_BASE_SHA      pull_request.base.sha
 #   PUSH_BEFORE_SHA  push event before SHA
 #   MERGE_GROUP_BASE_SHA  merge_group.base_sha (the target branch tip the queued group is built on)
@@ -79,6 +80,10 @@ case "${EVENT_NAME}" in
   push) BASE_SHA="${PUSH_BEFORE_SHA}" ;;
   merge_group) BASE_SHA="${MERGE_GROUP_BASE_SHA}" ;;
   schedule)
+    if [[ "${SCHEDULE_CRON:-}" == "47 */4 * * *" ]]; then
+      emit_outputs false false false true false true false true true false false false false false
+      exit 0
+    fi
     updater=false updater_win=true updater_win_sfx=false updater_win_sfx_pr=false updater_mac=false installer=true ui_mac=true ui_mac_pr=false ui_offline=true ui_win=true ui_win_pr=false browser=false leak_long=false patch_cold=true
     emit_main_plan --schedule
     exit 0

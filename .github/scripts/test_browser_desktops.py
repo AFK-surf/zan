@@ -580,7 +580,7 @@ class DesktopTest(unittest.TestCase):
         self.assertIn("timeout-minutes: 8\n", desktop)
         self.assertNotIn("strategy:", desktop)
         self.assertNotIn("matrix:", desktop)
-        self.assertIn('profiles.py --suite ci --ui "${CANDIDATE:?}" "${trace_args[@]}"', desktop)
+        self.assertIn('profiles.py --suite ci --tier "${BROWSER_TIER}" --ui "${CANDIDATE:?}" --trace-ui "ui/out/trace/${CANDIDATE##*/}"', desktop)
         self.assertIn('profiles.py --suite profiles "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
         self.assertIn('profiles.py --suite layout "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
         self.assertIn("Clean staged browser app", desktop)
@@ -755,17 +755,21 @@ class DesktopTest(unittest.TestCase):
             "browser_suites:",
             "browser_repeats: ${{ steps.soak.outputs.repeats }}",
             "browser_suites: ${{ steps.soak.outputs.suites }}",
+            "browser_tier: ${{ steps.browser_tier.outputs.tier }}",
             "repeats: ${{ needs.changes.outputs.browser_repeats }}",
             "suites: ${{ needs.changes.outputs.browser_suites }}",
+            "tier: ${{ needs.changes.outputs.browser_tier }}",
         ):
             self.assertIn(snippet, ci)
         self.assertEqual(ci.count("repeats: ${{ needs.changes.outputs.browser_repeats }}"), 2)
         self.assertEqual(ci.count("suites: ${{ needs.changes.outputs.browser_suites }}"), 2)
+        self.assertEqual(ci.count("tier: ${{ needs.changes.outputs.browser_tier }}"), 2)
 
         # browser-desktops.yml folds desktop into a single 8m job and isolates soak in its own 25m job.
         for snippet in (
             "      repeats:\n        type: string\n        default: '1'\n",
             "      suites:\n        type: string\n        default: 'all'\n",
+            "      tier:\n        type: string\n        default: 'full'\n",
         ):
             self.assertIn(snippet, full_bd)
         self.assertIn("    if: inputs.repeats == '1' && inputs.suites == 'all'\n", desktop)
@@ -783,6 +787,7 @@ class DesktopTest(unittest.TestCase):
         self.assertIn("          SOAK_SUITES: ${{ inputs.suites }}\n", budget)
         self.assertNotIn("repeats:", release)
         self.assertNotIn("suites:", release)
+        self.assertNotIn("tier:", release)
 
         # Execute the exact soak resolver script from ci.yml against all events and edge inputs.
         soak_step = ci.split("- name: Resolve browser soak inputs\n", 1)[1].split("run: |\n", 1)[1]
@@ -1315,6 +1320,110 @@ class DesktopTest(unittest.TestCase):
                     patch.dict("os.environ", {"ZAN_ENGINE_STAGE_ROOT": str(stage_root)}):
                 with self.assertRaisesRegex(RuntimeError, "Invalid candidate destination"):
                     mac.swap_libraries(exe, src_dir / mac.REMOTE)
+
+    def test_browser_tier_resolution_and_fail_closed_trace_id(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        ci = (workflows / "ci.yml").read_text()
+        full_bd = (workflows / "browser-desktops.yml").read_text()
+        desktop = full_bd.split("\n  desktop:\n", 1)[1].split("\n  soak:\n", 1)[0]
+
+        # Exercise the exact Resolve browser tier step from ci.yml.
+        tier_step = ci.split("- name: Resolve browser tier\n", 1)[1].split("run: |\n", 1)[1]
+        tier_lines = []
+        for line in tier_step.splitlines():
+            if line and not line.startswith("          "):
+                break
+            tier_lines.append(line[10:] if len(line) >= 10 else "")
+        tier_script = "\n".join(tier_lines) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            for event, inp, want in (
+                ("merge_group", "full", "smoke"),
+                ("push", "full", "smoke"),
+                ("pull_request", "full", "smoke"),
+                ("schedule", "smoke", "full"),
+                ("workflow_dispatch", "", "full"),
+                ("workflow_dispatch", "full", "full"),
+                ("workflow_dispatch", "smoke", "smoke"),
+            ):
+                out = Path(tmp, f"tier-{event}-{inp}.out")
+                res = subprocess.run(
+                    ["bash", "-e", "-c", tier_script],
+                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": event, "INPUT_TIER": inp, "GITHUB_OUTPUT": str(out)},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(out.read_text(), f"tier={want}\n")
+
+            bad_out = Path(tmp, "tier-bad.out")
+            res = subprocess.run(
+                ["bash", "-e", "-c", tier_script],
+                env={"PATH": "/usr/bin:/bin", "EVENT_NAME": "workflow_dispatch", "INPUT_TIER": "invalid",
+                     "GITHUB_OUTPUT": str(bad_out)},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+
+        # Exercise the exact Run browser suites step from browser-desktops.yml.
+        suites_step = desktop.split("- name: Run browser suites\n", 1)[1].split("run: |\n", 1)[1]
+        suites_lines = []
+        for line in suites_step.splitlines():
+            if line and not line.startswith("          "):
+                break
+            suites_lines.append(line[10:] if len(line) >= 10 else "")
+        suites_script = "\n".join(suites_lines) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            calls_log = Path(tmp, "calls.log")
+            stub = f'python() {{ printf "%s\\n" "$*" >> "{calls_log}"; }}\n'
+            for tier in ("smoke", "full"):
+                calls_log.write_text("")
+                res = subprocess.run(
+                    ["bash", "-e", "-c", stub + suites_script],
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "CANDIDATE_FLAG": "--ui",
+                        "CANDIDATE": "ui/out/libzan_remote.dylib",
+                        "BROWSER_TIER": tier,
+                        "TRACE_ID": "12345",
+                    },
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(
+                    calls_log.read_text().strip(),
+                    f"ui/scripts/real_browser/profiles.py --suite ci --tier {tier} "
+                    "--ui ui/out/libzan_remote.dylib --trace-ui ui/out/trace/libzan_remote.dylib",
+                )
+
+            # Empty TRACE_ID must fail closed before invoking python.
+            calls_log.write_text("")
+            res = subprocess.run(
+                ["bash", "-e", "-c", stub + suites_script],
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "CANDIDATE_FLAG": "--ui",
+                    "CANDIDATE": "ui/out/libzan_remote.dylib",
+                    "BROWSER_TIER": "smoke",
+                    "TRACE_ID": "",
+                },
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(calls_log.read_text(), "")
+
+            # Invalid BROWSER_TIER must fail closed before invoking python.
+            res = subprocess.run(
+                ["bash", "-e", "-c", stub + suites_script],
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "CANDIDATE_FLAG": "--ui",
+                    "CANDIDATE": "ui/out/libzan_remote.dylib",
+                    "BROWSER_TIER": "fast",
+                    "TRACE_ID": "12345",
+                },
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(calls_log.read_text(), "")
 
 
 if __name__ == "__main__":

@@ -314,17 +314,20 @@ class Stage1BehaviorContractsTest(unittest.TestCase):
         import multiselect
         events = []
 
-        def fake_check_profiles(b, lib, *, include_multiselect=False, include_e2e=False):
-            events.append(("profiles", profiles.TRACE.enabled, include_multiselect, include_e2e, b, lib))
+        def fake_check_profiles(b, lib, *, include_multiselect=False, include_e2e=False, smoke=False):
+            events.append(("profiles", profiles.TRACE.enabled, include_multiselect, include_e2e, smoke, b, lib))
+            profiles.timed_case("trace.fake" if profiles.TRACE.enabled else "profiles.fake", lambda: None)
 
         def fake_multiselect(b, lib):
             events.append(("multiselect", profiles.TRACE.enabled, b, lib))
 
         def fake_sidebar(b, lib):
             events.append(("sidebar", profiles.TRACE.enabled, b, lib))
+            profiles.timed_case("sidebar.fake", lambda: None)
 
         def fake_layout(b, lib):
             events.append(("layout", profiles.TRACE.enabled, b, lib))
+            profiles.timed_case("layout.fake", lambda: None)
 
         def fake_swap(plat_name):
             def _swap(b, tlib):
@@ -347,11 +350,11 @@ class Stage1BehaviorContractsTest(unittest.TestCase):
                 profiles.run_ci_suites(Path("/tmp/app"), Path("/tmp/ui"), Path("/tmp/trace"))
                 self.assertFalse(profiles.TRACE.enabled)
             self.assertEqual(events, [
-                ("profiles", False, True, True, Path("/tmp/app"), Path("/tmp/ui")),
+                ("profiles", False, True, True, False, Path("/tmp/app"), Path("/tmp/ui")),
                 ("sidebar", False, Path("/tmp/app"), Path("/tmp/ui")),
                 ("layout", False, Path("/tmp/app"), Path("/tmp/ui")),
                 (f"swap:{plat}", False, Path("/tmp/app"), Path("/tmp/trace")),
-                ("profiles", True, False, False, Path("/tmp/app"), Path("/tmp/swapped")),
+                ("profiles", True, False, False, False, Path("/tmp/app"), Path("/tmp/swapped")),
             ])
 
     def test_profiles_folds_multiselect_and_e2e_when_requested(self):
@@ -1264,10 +1267,11 @@ class DebrittleAndReportAllTest(unittest.TestCase):
 
         ran = []
 
-        def fake_profiles(b, lib, *, include_multiselect=False, include_e2e=False):
-            ran.append(("profiles", profiles.TRACE.enabled, include_e2e))
+        def fake_profiles(b, lib, *, include_multiselect=False, include_e2e=False, smoke=False):
+            ran.append(("profiles", profiles.TRACE.enabled, include_e2e, smoke))
             if not profiles.TRACE.enabled:
                 raise RuntimeError("profiles boom")
+            profiles.timed_case("trace.fake", lambda: None)
 
         def fake_sidebar(b, lib):
             ran.append(("sidebar", profiles.TRACE.enabled))
@@ -1292,10 +1296,10 @@ class DebrittleAndReportAllTest(unittest.TestCase):
             self.assertFalse(profiles.TRACE.enabled)
 
         self.assertEqual(ran, [
-            ("profiles", False, True),
+            ("profiles", False, True, False),
             ("sidebar", False),
             ("layout", False),
-            ("profiles", True, False),
+            ("profiles", True, False, False),
         ])
         msg = str(ctx.exception)
         self.assertIn("Run profiles: profiles boom", msg)
@@ -1597,6 +1601,181 @@ class DebrittleAndReportAllTest(unittest.TestCase):
                     self.assertEqual(tabs.find_control(desktop, "Top Address Toolbar: Shown", "Switch"), ["btn-toolbar"])
                 shown = layout.switch_value(browser, lambda _d, fn, _p: fn(), layout.TOOLBAR, "Shown", "Hidden")
                 self.assertTrue(shown)
+
+
+class CiTierSmokeAndTimingTest(unittest.TestCase):
+    """Behavior contracts for --tier smoke|full, per-case timing, and zero-case fail-closed guard."""
+
+    def test_run_ci_suites_smoke_runs_profiles_smoke_and_trace_only(self):
+        import io
+        from contextlib import redirect_stdout
+
+        events = []
+
+        def fake_profiles(b, lib, *, include_multiselect=False, include_e2e=False, smoke=False):
+            events.append(("profiles", profiles.TRACE.enabled, include_multiselect, include_e2e, smoke, b, lib))
+            profiles.timed_case("trace.case_create" if profiles.TRACE.enabled else "profiles.case_create", lambda: None)
+
+        def fail_unexpected(*_a, **_k):
+            raise AssertionError("smoke tier must not run sidebar or layout")
+
+        for plat in ("darwin", "win32"):
+            events.clear()
+            buf = io.StringIO()
+            with mock.patch.object(profiles.sys, "platform", plat), \
+                    mock.patch.object(profiles, "check_profiles", fake_profiles), \
+                    mock.patch.object(profiles, "check_sidebar_actions", fail_unexpected), \
+                    mock.patch.object(profiles, "layout_cases", fail_unexpected), \
+                    mock.patch.object(profiles.mac_candidate, "swap_libraries", lambda b, t: Path("/tmp/swapped")), \
+                    mock.patch.object(profiles.win_candidate, "swap_libraries", lambda b, t: Path("/tmp/swapped")), \
+                    mock.patch.object(profiles.TRACE, "configure",
+                                      side_effect=lambda on: setattr(profiles.TRACE, "enabled", bool(on))), \
+                    redirect_stdout(buf):
+                profiles.TRACE.enabled = False
+                profiles.run_ci_suites(Path("/tmp/app"), Path("/tmp/ui"), Path("/tmp/trace"), tier="smoke")
+                self.assertFalse(profiles.TRACE.enabled)
+            self.assertEqual(events, [
+                ("profiles", False, False, True, True, Path("/tmp/app"), Path("/tmp/ui")),
+                ("profiles", True, False, False, False, Path("/tmp/app"), Path("/tmp/swapped")),
+            ])
+            out = buf.getvalue()
+            self.assertIn("[timing] case=profiles.case_create ms=", out)
+            self.assertIn("[timing] case=trace.case_create ms=", out)
+            self.assertIn("[tier=smoke] phases=Run profiles,Run trace executed_cases=2 cases=profiles.case_create,trace.case_create", out)
+
+    def test_run_ci_suites_fails_closed_on_zero_cases_or_smoke_failure(self):
+        import io
+        from contextlib import redirect_stdout
+
+        def noop_profiles(*_a, **_k):
+            pass
+
+        with mock.patch.object(profiles.sys, "platform", "darwin"), \
+                mock.patch.object(profiles, "check_profiles", noop_profiles), \
+                mock.patch.object(profiles.mac_candidate, "swap_libraries", lambda b, t: Path("/tmp/swapped")), \
+                mock.patch.object(profiles.TRACE, "configure",
+                                  side_effect=lambda on: setattr(profiles.TRACE, "enabled", bool(on))), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "executed 0 cases"):
+                profiles.run_ci_suites(Path("/tmp/app"), Path("/tmp/ui"), Path("/tmp/trace"), tier="smoke")
+
+        def fail_trace(*_a, **_k):
+            if profiles.TRACE.enabled:
+                raise RuntimeError("trace contract failed")
+            profiles.timed_case("profiles.ok", lambda: None)
+
+        with mock.patch.object(profiles.sys, "platform", "darwin"), \
+                mock.patch.object(profiles, "check_profiles", fail_trace), \
+                mock.patch.object(profiles.mac_candidate, "swap_libraries", lambda b, t: Path("/tmp/swapped")), \
+                mock.patch.object(profiles.TRACE, "configure",
+                                  side_effect=lambda on: setattr(profiles.TRACE, "enabled", bool(on))), \
+                mock.patch.object(profiles.traceback, "print_exc"), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "Run trace: trace contract failed"):
+                profiles.run_ci_suites(Path("/tmp/app"), Path("/tmp/ui"), Path("/tmp/trace"), tier="smoke")
+
+        def fail_profiles(*_a, **_k):
+            if not profiles.TRACE.enabled:
+                raise RuntimeError("profiles smoke failed")
+            profiles.timed_case("trace.ok", lambda: None)
+
+        with mock.patch.object(profiles.sys, "platform", "darwin"), \
+                mock.patch.object(profiles, "check_profiles", fail_profiles), \
+                mock.patch.object(profiles.mac_candidate, "swap_libraries", lambda b, t: Path("/tmp/swapped")), \
+                mock.patch.object(profiles.TRACE, "configure",
+                                  side_effect=lambda on: setattr(profiles.TRACE, "enabled", bool(on))), \
+                mock.patch.object(profiles.traceback, "print_exc"), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "Run profiles: profiles smoke failed"):
+                profiles.run_ci_suites(Path("/tmp/app"), Path("/tmp/ui"), Path("/tmp/trace"), tier="smoke")
+
+    def test_check_profiles_smoke_single_launch_skips_recovery_delete_and_multiselect(self):
+        from contextlib import ExitStack, contextmanager
+
+        events = []
+        browser = mock.MagicMock()
+        browser.proc.poll.return_value = None
+        browser.desktop.find.return_value = []
+        browser.desktop.rename_profile_names.return_value = ["Your Zan"]
+        browser.settings.side_effect = lambda *a, **k: events.append("settings")
+        browser.click.side_effect = lambda label, **k: events.append(f"click:{label}")
+        browser.profile_id.side_effect = lambda name: (
+            events.append(f"profile_id:{name}"),
+            "Profile 1" if name == profiles.NAME else "Default",
+        )[1]
+
+        @contextmanager
+        def ctx(*a, **k):
+            events.append(("launch", k.get("dedicated_pgid"), k.get("verify_residuals")))
+            yield browser
+
+        @contextmanager
+        def tmp_ctx(prefix):
+            with tempfile.TemporaryDirectory(prefix=prefix) as d:
+                yield Path(d)
+
+        @contextmanager
+        def provider_ctx():
+            yield ("http://127.0.0.1:0", None)
+
+        def fail_called(name):
+            def _boom(*_a, **_k):
+                raise AssertionError(f"{name} must not run in smoke mode")
+            return _boom
+
+        with ExitStack() as stack:
+            for target, attr, repl in (
+                (profiles.TRACE, "enabled", False),
+                (profiles.e2e_checks, "verify_host_binary", lambda exe, lib: events.append(("host_check", exe, lib))),
+                (profiles.e2e_checks, "verify_in_launch",
+                 lambda _b, _u, tid, restore: (events.append(("e2e_inline", tid)), restore())),
+                (profiles, "recovery_session", fail_called("recovery_session")),
+                (profiles, "search_provider", provider_ctx),
+                (profiles, "only_page", lambda _b: {"targetId": "t1"}),
+                (profiles, "check_search", lambda *a: events.append("search")),
+                (profiles, "check_windows", lambda *a: events.append("windows")),
+                (profiles, "check_navigation", lambda *a, **k: events.append("nav")),
+                (profiles, "restore_control_page", lambda *a, **k: events.append("restore")),
+                (profiles, "scratch", tmp_ctx),
+                (profiles, "launch", ctx),
+                (profiles, "catalog", lambda _p: {}),
+                (profiles, "case_create", lambda _b, persisted=True: (events.append(f"create:{persisted}"), None)[1]),
+                (profiles, "check_tabs", lambda _b, _u: events.append("check_tabs")),
+                (profiles, "switch_rename_editor", fail_called("switch_rename_editor")),
+                (profiles, "case_rename", lambda _b, cid: events.append(f"rename:{cid}")),
+                (profiles, "case_switch", lambda _b, _o, _m: events.append("switch")),
+                (profiles, "names_on_disk", lambda _p: (events.append("names_on_disk"), {"Default": "Your Zan", "Profile 1": profiles.RENAMED})[1]),
+                (profiles, "case_delete", fail_called("case_delete")),
+                (profiles.subprocess, "run", fail_called("e2e_subprocess")),
+            ):
+                stack.enter_context(mock.patch.object(target, attr, repl))
+            profiles.check_profiles(Path("/bin/true"), Path("/tmp/lib"), include_multiselect=False, include_e2e=True, smoke=True)
+
+        launches = [e for e in events if isinstance(e, tuple) and e[0] == "launch"]
+        self.assertEqual(launches, [("launch", True, True)])
+        self.assertIn(("host_check", Path("/bin/true"), Path("/tmp/lib")), events)
+        self.assertIn(("e2e_inline", "t1"), events)
+        self.assertIn("search", events)
+        self.assertIn("windows", events)
+        self.assertIn("nav", events)
+        self.assertIn("check_tabs", events)
+        self.assertIn("rename:Profile 1", events)
+        self.assertIn("switch", events)
+        self.assertIn("names_on_disk", events)
+
+    def test_cli_rejects_tier_smoke_outside_suite_ci(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "chrome"
+            exe.write_bytes(b"exe")
+            manifest = root / "engine-manifest.json"
+            manifest.write_text(json.dumps({"engineVersion": "0.5.26", "chromiumVersion": "159.0.0.0"}), encoding="utf-8")
+            for suite in ("profiles", "sidebar", "layout"):
+                with self.subTest(suite=suite), \
+                        mock.patch.object(profiles.TRACE, "enabled", False), \
+                        mock.patch.object(sys, "argv", ["profiles.py", "--suite", suite, "--tier", "smoke", "--exe", str(exe), "--manifest", str(manifest)]):
+                    with self.assertRaisesRegex(RuntimeError, "--tier smoke requires --suite ci"):
+                        profiles.main()
 
 
 if __name__ == "__main__":

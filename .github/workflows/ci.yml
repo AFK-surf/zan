@@ -29,6 +29,14 @@ on:
         options:
           - 'all'
           - 'profiles'
+      browser_tier:
+        description: 'Browser suite tier on desktop (full or smoke)'
+        required: false
+        type: choice
+        default: 'full'
+        options:
+          - 'full'
+          - 'smoke'
       only_job:
         description: 'Optional single job id to run on workflow_dispatch (empty or all = full matrix; e.g. updater-win-sfx, native-ui-win, native-ui, native-ui-offline, updater, updater-win, win-installer-smoke, browser-mac, browser-win, patch-cold-check)'
         required: false
@@ -36,6 +44,7 @@ on:
         default: ''
   schedule:
     - cron: '17 */4 * * *'
+    - cron: '47 */4 * * *'
   # The merge queue builds each queued group on the main it would land on; Integration Required judges that result.
   merge_group:
     types: [checks_requested]
@@ -72,6 +81,7 @@ jobs:
       patch_cold: ${{ steps.filter.outputs.patch_cold }}
       browser_repeats: ${{ steps.soak.outputs.repeats }}
       browser_suites: ${{ steps.soak.outputs.suites }}
+      browser_tier: ${{ steps.browser_tier.outputs.tier }}
       only_job: ${{ steps.only_job.outputs.only_job }}
       pion_rev: ${{ steps.cache_keys.outputs.pion_rev }}
       invar_rev: ${{ steps.cache_keys.outputs.invar_rev }}
@@ -125,6 +135,7 @@ jobs:
         env:
           GH_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && github.token || '' }}
           EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
@@ -199,6 +210,32 @@ jobs:
             exit 1
           fi
           printf 'repeats=%s\nsuites=%s\n' "${repeats}" "${suites}" >> "$GITHUB_OUTPUT"
+      - name: Resolve browser tier
+        id: browser_tier
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TIER: ${{ inputs.browser_tier }}
+        run: |
+          set -euo pipefail
+          case "${EVENT_NAME}" in
+            merge_group|push|pull_request)
+              tier=smoke
+              ;;
+            schedule)
+              tier=full
+              ;;
+            workflow_dispatch)
+              tier="${INPUT_TIER:-full}"
+              if [[ "${tier}" != "full" && "${tier}" != "smoke" ]]; then
+                echo "::error::Invalid browser_tier (expected 'full' or 'smoke')" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              tier=full
+              ;;
+          esac
+          printf 'tier=%s\n' "${tier}" >> "$GITHUB_OUTPUT"
       - name: Resolve workflow_dispatch only_job input
         id: only_job
         env:
@@ -2573,7 +2610,7 @@ jobs:
   browser-mac:
     name: Browser darwin-arm64
     needs: [changes, native-ui]
-    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-mac')
+    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-mac')
     permissions:
       contents: read
       actions: read
@@ -2586,11 +2623,12 @@ jobs:
       trace_digest: ${{ needs.native-ui.outputs.trace_digest }}
       repeats: ${{ needs.changes.outputs.browser_repeats }}
       suites: ${{ needs.changes.outputs.browser_suites }}
+      tier: ${{ needs.changes.outputs.browser_tier }}
 
   browser-win:
     name: Browser win32-x64
     needs: [changes, native-ui-win]
-    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-win')
+    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-win')
     permissions:
       contents: read
       actions: read
@@ -2603,6 +2641,7 @@ jobs:
       trace_digest: ${{ needs.native-ui-win.outputs.trace_digest }}
       repeats: ${{ needs.changes.outputs.browser_repeats }}
       suites: ${{ needs.changes.outputs.browser_suites }}
+      tier: ${{ needs.changes.outputs.browser_tier }}
 
   patch-cold-check:
     outputs:
@@ -2687,6 +2726,7 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
           EVENT_NAME: ${{ github.event_name }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
         run: python3 -I -B .github/scripts/integration-required.py
 
       - name: Check 60s duration target
