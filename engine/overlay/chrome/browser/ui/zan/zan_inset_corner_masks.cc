@@ -284,19 +284,26 @@ class ZanCornerMaskView : public views::View {
 #endif
 
     if (fades_out_) {
-      // Keep all of the shadow at the card's side of the piece and none of it
-      // at the far side, so it ends without a step where the piece does.
+      // Keep full natural shadow weight next to the card and roll off smoothly
+      // to 0 at the far edge (1 - (1 - u)^3), avoiding both a weakened shadow
+      // and a hard vertical cut where the narrow strip meets the sidebar.
       const bool card_on_right = card_rect.x >= w;
       const SkPoint ends[2] = {
           SkPoint::Make(0.0f, 0.0f),
           SkPoint::Make(static_cast<SkScalar>(w), 0.0f)};
-      const SkColor4f keep[2] = {
-          card_on_right ? SkColors::kTransparent : SkColors::kBlack,
-          card_on_right ? SkColors::kBlack : SkColors::kTransparent};
+      const CardSideShadowFadeStops stops =
+          ComputeCardSideShadowFadeStops(card_on_right);
+      std::array<SkColor4f, kCardSideShadowFadeStopCount> keep{};
+      for (size_t i = 0; i < kCardSideShadowFadeStopCount; ++i) {
+        const uint8_t alpha =
+            static_cast<uint8_t>(std::lround(stops.alphas[i] * 255.0f));
+        keep[i] = SkColor4f::FromColor(SkColorSetA(SK_ColorBLACK, alpha));
+      }
       cc::PaintFlags fade;
       fade.setBlendMode(SkBlendMode::kDstIn);
       fade.setShader(cc::PaintShader::MakeLinearGradient(
-          ends, keep, nullptr, 2, SkTileMode::kClamp));
+          ends, keep.data(), stops.positions.data(),
+          static_cast<int>(kCardSideShadowFadeStopCount), SkTileMode::kClamp));
       sk_canvas->drawRect(
           SkRect::MakeWH(static_cast<SkScalar>(w), static_cast<SkScalar>(h)),
           fade);
@@ -366,10 +373,16 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
     if (parent() && !strip_observation_.IsObserving()) {
       strip_observation_.Observe(parent());
     }
+    if (parent() && parent()->parent() &&
+        !strip_parent_observation_.IsObserving()) {
+      strip_parent_observation_.Observe(parent()->parent());
+    }
     Place();
   }
   void RemovedFromWidget() override {
     strip_observation_.Reset();
+    strip_parent_observation_.Reset();
+    host_observation_.Reset();
     Watch(nullptr);
   }
 
@@ -380,13 +393,19 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
   void OnViewVisibilityChanged(views::View* observed_view,
                                views::View* /*starting_view*/,
                                bool /*visible*/) override {
-    if (observed_view == card_tile_) {
+    if (observed_view == card_tile_ || observed_view == parent()) {
       Place();
     }
   }
   void OnViewIsDeleting(views::View* observed_view) override {
     if (strip_observation_.GetSource() == observed_view) {
       strip_observation_.Reset();
+    }
+    if (strip_parent_observation_.GetSource() == observed_view) {
+      strip_parent_observation_.Reset();
+    }
+    if (host_observation_.GetSource() == observed_view) {
+      host_observation_.Reset();
     }
     if (card_tile_ == observed_view) {
       // Told from View's own destructor: the tile's members are already gone,
@@ -402,6 +421,7 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
     if (card_tile_ == card_tile) {
       return;
     }
+    host_observation_.Reset();
     if (card_tile_) {
       card_tile_->set_on_card_changed(base::RepeatingClosure());
       card_tile_->set_on_preview_suppressed_changed(base::RepeatingClosure());
@@ -410,6 +430,9 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
     card_tile_ = card_tile;
     if (card_tile_) {
       card_tile_->AddObserver(this);
+      if (card_tile_->parent()) {
+        host_observation_.Observe(card_tile_->parent());
+      }
       card_tile_->set_on_card_changed(base::BindRepeating(
           &ZanCardSideShadowView::Place, base::Unretained(this)));
       card_tile_->set_on_preview_suppressed_changed(base::BindRepeating(
@@ -421,9 +444,19 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
 
   void Place() {
     views::View* strip = parent();
+    if (strip && strip->parent() &&
+        strip_parent_observation_.GetSource() != strip->parent()) {
+      strip_parent_observation_.Reset();
+      strip_parent_observation_.Observe(strip->parent());
+    }
     if (!card_tile_ && GetWidget()) {
       Watch(views::AsViewClass<ZanCornerMaskView>(
           GetWidget()->GetRootView()->GetViewByID(kZanInsetTopLeftTileViewId)));
+    }
+    if (card_tile_ && card_tile_->parent() &&
+        host_observation_.GetSource() != card_tile_->parent()) {
+      host_observation_.Reset();
+      host_observation_.Observe(card_tile_->parent());
     }
     gfx::Rect bounds;
     InsetRect card_in_piece{};
@@ -464,6 +497,10 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
 
   base::ScopedObservation<views::View, views::ViewObserver>
       strip_observation_{this};
+  base::ScopedObservation<views::View, views::ViewObserver>
+      strip_parent_observation_{this};
+  base::ScopedObservation<views::View, views::ViewObserver>
+      host_observation_{this};
   raw_ptr<ZanCornerMaskView> card_tile_ = nullptr;
   float opacity_ = 1.0f;
 };

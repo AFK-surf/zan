@@ -841,6 +841,7 @@ class ZanShellView {{
   bool win_flyout_texture_active_ = false;
   bool win_flyout_texture_fallback_ = false;
   bool flyout_layout_active_ = false;
+  bool docking_flyout_active_ = false;
   bool empty_ntp_legacy_ = false;
   int flyout_top_corner_radius_dip_ = 0;
   int flyout_bottom_corner_radius_dip_ = 0;
