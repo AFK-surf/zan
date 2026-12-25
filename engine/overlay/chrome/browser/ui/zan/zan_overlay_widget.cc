@@ -401,6 +401,13 @@ static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_FOCUS_TOOLBAR));
 static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_FOCUS_LOCATION));
 static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_OPTIONS));
 static_assert(!ShouldDismissOverlayBeforeBrowserCommand(IDC_TAB_SEARCH));
+static_assert(ShouldBypassMainMenuThrottleInPostKeyEquivalent(IDC_FOCUS_TOOLBAR));
+static_assert(ShouldBypassMainMenuThrottleInPostKeyEquivalent(IDC_FOCUS_LOCATION));
+static_assert(ShouldBypassMainMenuThrottleInPostKeyEquivalent(IDC_OPTIONS));
+static_assert(ShouldBypassMainMenuThrottleInPostKeyEquivalent(IDC_TAB_SEARCH));
+static_assert(!ShouldBypassMainMenuThrottleInPostKeyEquivalent(IDC_NEW_TAB));
+static_assert(!ShouldBypassMainMenuThrottleInPostKeyEquivalent(IDC_FIND));
+static_assert(!ShouldBypassMainMenuThrottleInPostKeyEquivalent(IDC_RELOAD));
 
 void ZanOverlayWidget::ReplyToOverlay(int address, uint64_t request, bool ok,
                                       const std::string& payload) {

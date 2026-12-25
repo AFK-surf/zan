@@ -4885,7 +4885,7 @@ index a14cdf341eac4bfb9b56b86413d5d18d46985ce9..95fe89b7e40d5964e9d40b200d0c06bc
                                                     &msg_handled);
    // HandlePointerMessage() may result in |this| being deleted.
 diff --git a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
-index 261d99025282d4150b4a158a76e4f343ffa8df45..e04edb456b40f3a87719893995d2673ba0a735de 100644
+index 261d99025282d4150b4a158a76e4f343ffa8df45..e5431335e3d37e3dbab631c5dc0a3790c64e2300 100644
 --- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
 +++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
 @@ -29,6 +29,7 @@
@@ -4896,11 +4896,13 @@ index 261d99025282d4150b4a158a76e4f343ffa8df45..e04edb456b40f3a87719893995d2673b
  #import "chrome/browser/ui/cocoa/browser_window_command_handler.h"
  #import "chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.h"
  #import "chrome/browser/ui/cocoa/touchbar/browser_window_touch_bar_controller.h"
-@@ -48,6 +49,8 @@
+@@ -48,6 +49,10 @@
  #include "chrome/browser/ui/views/frame/glass_frame_service.h"
  #include "chrome/browser/ui/views/web_apps/frame_toolbar/web_app_frame_toolbar_utils.h"
  #include "chrome/browser/ui/web_applications/app_browser_controller.h"
 +#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "chrome/browser/ui/zan/zan_overlay_command_policy.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
 +#include "chrome/browser/ui/zan/zan_window_backdrop.h"
  #include "chrome/common/pref_names.h"
  #include "chrome/grit/generated_resources.h"
@@ -4984,7 +4986,7 @@ index 261d99025282d4150b4a158a76e4f343ffa8df45..e04edb456b40f3a87719893995d2673b
        // TODO(crbug.com/475222200): When in immersive, swapping between tab
        // strip types create duplicate tab strips. Until that is resolved,
        // disable the ability to swap between tab strips while in immersive.
-@@ -646,6 +694,12 @@ - (NSTouchBar*)makeTouchBar {
+@@ -646,6 +696,12 @@ - (NSTouchBar*)makeTouchBar {
        return false;
      }
  
@@ -4997,6 +4999,20 @@ index 261d99025282d4150b4a158a76e4f343ffa8df45..e04edb456b40f3a87719893995d2673b
      // If a command is reserved, then we also have it bypass the main menu.
      // This is based on the rough approximation that reserved commands are
      // also the ones that we want to be quickly repeatable.
+@@ -661,7 +717,13 @@ - (NSTouchBar*)makeTouchBar {
+     if (!chrome::BrowserCommandController::From(browser)
+              ->IsReservedCommandOrKey(command, dummy_event)) {
+       return false;
+     }
++  } else if (zan::IsShellEnabled() &&
++             zan::ShouldBypassMainMenuThrottleInPostKeyEquivalent(command)) {
++    if ([AppController.sharedController keyWindowIsModal] ||
++        !chrome::IsCommandEnabled(browser, command)) {
++      return false;
++    }
+   }
+ 
+   return true;
 @@ -675,6 +729,11 @@ - (NSTouchBar*)makeTouchBar {
    BrowserWindowInterface* browser = browser_view_->browser();
  
