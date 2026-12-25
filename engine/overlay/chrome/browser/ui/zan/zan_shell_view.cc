@@ -867,6 +867,31 @@ bool ZanShellView::IsRailInPlaceActive() const {
       browser_ && IsCollapsedIconRailPreferredForBrowser(browser_));
 }
 
+void ZanShellView::SetLaidOutExpandedSurfaceWidthDip(int width_dip) {
+  const int safe = width_dip > 0 ? width_dip : 0;
+  if (laid_out_expanded_surface_width_dip_ == safe) {
+    return;
+  }
+  laid_out_expanded_surface_width_dip_ = safe;
+  if (invar_sidebar_) {
+    invar_sidebar_->PushSnapshot();
+  }
+}
+
+void ZanShellView::SetRestingGapDip(int gap_dip) {
+  const int safe = gap_dip > 0 ? gap_dip : 0;
+  if (resting_gap_dip_ == safe) {
+    return;
+  }
+  resting_gap_dip_ = safe;
+  // Clear cached expanded surface width so the fallback recomputes immediately
+  // with the new resting gap (e.g. split view toggled while resting in rail).
+  laid_out_expanded_surface_width_dip_ = 0;
+  if (invar_sidebar_) {
+    invar_sidebar_->PushSnapshot();
+  }
+}
+
 void ZanShellView::OnRailInPlaceMotionEvent(RailInPlaceMotionEvent event) {
   const bool active = IsRailInPlaceActive();
   const RailInPlaceMotionEvent effective_event =

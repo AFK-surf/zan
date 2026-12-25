@@ -141,6 +141,12 @@ class ZanShellView : public views::View,
   bool HasRailInPlaceUiCap() const;
   bool IsRailInPlaceHostCapEnabled() const;
   bool IsRailInPlaceActive() const;
+  void SetLaidOutExpandedSurfaceWidthDip(int width_dip);
+  int laid_out_expanded_surface_width_dip() const {
+    return laid_out_expanded_surface_width_dip_;
+  }
+  void SetRestingGapDip(int gap_dip);
+  int resting_gap_dip() const { return resting_gap_dip_; }
   void OnRailInPlaceMotionEvent(RailInPlaceMotionEvent event);
   void OnRailInPlaceMotionSettled(RailMotionPresentation presentation);
   void SetRailTransientCallback(base::RepeatingCallback<void(bool)> cb) {
@@ -290,6 +296,8 @@ class ZanShellView : public views::View,
 #endif
   uint64_t flyout_focus_release_gen_ = 0;
   bool sidebar_transient_open_ = false;
+  int laid_out_expanded_surface_width_dip_ = 0;
+  int resting_gap_dip_ = 0;
   base::RepeatingCallback<void(bool)> rail_transient_cb_;
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   bool last_fullscreen_ = false;

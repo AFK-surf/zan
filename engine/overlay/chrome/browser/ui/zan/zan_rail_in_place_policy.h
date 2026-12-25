@@ -16,12 +16,11 @@ namespace zan {
 // shadow room expansion in PR 3.
 
 // Fail-open timeout for UI-driven in-place transitions.
-// Basis: under rail-in-place the host bypasses Chromium's 400/300 ms sidebar
-// width animations and lets UI animate on a single clock (`rail_morph.pion`:
-// pin 240 ms, unpin 180 ms, hover 160/110 ms). 350 ms gives 110 ms headroom
-// over the longest UI transition while still failing open promptly if a UI
-// `sidebarMotionSettled` message is dropped or the UI reloads mid-motion.
-inline constexpr int kRailPinFallbackTimeoutMs = 350;
+// Basis: UI review measured 366-400 ms to settle after mid-flight reversals
+// (with UI's own wait fallback set to 1000 ms). 550 ms gives ~150 ms headroom
+// over the 400 ms worst-case reversal while still failing open well ahead of
+// UI's 1000 ms guard if a `sidebarMotionSettled` message is dropped.
+inline constexpr int kRailPinFallbackTimeoutMs = 550;
 
 // Four `sidebarPresentation` values reported by UI in `sidebarMotionSettled`.
 enum class RailMotionPresentation {
@@ -137,10 +136,6 @@ constexpr RailInPlaceMotionEvent RailMotionEventFromSettled(
   return RailInPlaceMotionEvent::kUiSettledRail;
 }
 
-// Default resize handle width (DIP) matching `kResizeAreaWidth` in
-// `VerticalTabStripRegionView`.
-inline constexpr int kRailInPlaceDockedHandleWidthDip = 5;
-
 // Pure state transition for in-place pin / unpin / hover timing:
 // - `kStartPin` enters `kPinningPending` (page holds 52 DIP until `pinned` or
 //   fallback). Even on rapid unpin -> re-pin before `rail` arrives, this holds
@@ -216,41 +211,111 @@ constexpr bool ShouldForwardTopToolbarUpdateStatus(bool spans_window) {
   return spans_window;
 }
 
+// Drag-resize starting origin (DIP) when dragging the floating hover card's
+// edge: under rail-in-place, always starts from the stored `uncollapsed_width`
+// (fixing the -6 DIP jump from the legacy `shell_width + handle - 6` formula).
+constexpr int ComputeFloatingDragOriginDip(bool rail_in_place_active,
+                                           int uncollapsed_width_dip,
+                                           int shell_width_dip,
+                                           int resize_area_width_dip) {
+  if (rail_in_place_active) {
+    return uncollapsed_width_dip;
+  }
+  return shell_width_dip + resize_area_width_dip - 6;
+}
+
+// Whether the docked sidebar is eligible to claim the 8 DIP frame gap from
+// MultiContentsView. Hovering blocks claiming the live gap (`ignore_hover =
+// false`) for every user (including inactive/mainline), whereas the resting
+// gap query (`ignore_hover = true`) preserves the docked gap while hovering
+// so rail-in-place hover cards match settled pinned width.
+constexpr bool IsDockedGapEligibleForLayout(bool is_expanded_settled,
+                                            bool is_expanded_on_hover,
+                                            bool ignore_hover) {
+  return is_expanded_settled && (ignore_hover || !is_expanded_on_hover);
+}
+
+// Whether the docked expanded sidebar is settled for claiming the 8 DIP frame
+// gap from MultiContentsView. Under rail-in-place, must stay false while
+// `kPinningPending` so the webpage does not shift left by 8 DIP before UI
+// settles and moves the page to the pinned inset.
+constexpr bool IsRailInPlaceExpandedSettled(
+    bool rail_in_place_active,
+    bool is_expanded,
+    bool has_chromium_motion,
+    RailInPlaceMotionState motion_state) {
+  if (!is_expanded || has_chromium_motion) {
+    return false;
+  }
+  return !rail_in_place_active || motion_state == RailInPlaceMotionState::kIdle;
+}
+
 // Resize handle width reserved inside `VerticalTabStripRegionView` when
-// rail-in-place is active: 0 at rest in the 52 DIP rail, and
-// `docked_handle_width_dip` across floating, pinning, settled pinned, and
-// collapsing-to-rail so the Invar surface keeps the exact same width
-// (`uncollapsed_width - docked_handle_width_dip`) throughout every card/pin
-// transition (zero 5 DIP handoff jump).
+// rail-in-place is active (shared across macOS and Windows, zero platform
+// forks):
+// - Resting collapsed rail: 0.
+// - Hover card, pinning/unpinning animation, and settled pinned: uses the
+//   docked seam handle width `ComputeDockedSidebarHandleWidthDip(base, gap)`
+//   (4 DIP when `resting_gap_dip == 8`, 5 DIP when `resting_gap_dip == 0`),
+//   matching mainline's `seam_claimed` pinned surface width (`244 DIP` for
+//   `uncollapsed_width = 240`, leaving an exact `4 DIP` gap to the web page at
+//   `x = 248`) across all three states with zero handoff jump.
 constexpr int ComputeRailInPlaceHandleWidthDip(
     bool rail_in_place_active,
     bool resting_collapsed_rail,
     bool rail_in_place_animating,
     int legacy_handle_width_dip,
-    int docked_handle_width_dip) {
+    int base_handle_width_dip,
+    int resting_gap_dip) {
   if (!rail_in_place_active) {
     return legacy_handle_width_dip;
   }
   if (resting_collapsed_rail && !rail_in_place_animating) {
     return 0;
   }
-  return docked_handle_width_dip > 0 ? docked_handle_width_dip : 0;
+  return ComputeDockedSidebarHandleWidthDip(base_handle_width_dip,
+                                            resting_gap_dip);
 }
 
-// Snapshot `sidebarExpandedWidth` (DIP): under rail-in-place, reports the
-// exact surface content width (`uncollapsed_width - docked_handle_width_dip`),
-// matching floating card width, pinning animation width, and settled pinned
-// width. Inactive path returns `uncollapsed_width_dip` unchanged.
+// Hide the resize handle view while an in-place transition is animating
+// (`motion != kIdle`), keeping its slot reserved so the surface width stays
+// invariant while eliminating any opaque-theme strip at the trailing edge.
+constexpr bool ShouldShowRailInPlaceResizeArea(bool rail_in_place_active,
+                                               bool resting_collapsed_rail,
+                                               bool rail_in_place_animating,
+                                               int handle_width_dip) {
+  if (handle_width_dip <= 0) {
+    return false;
+  }
+  if (rail_in_place_active &&
+      (rail_in_place_animating || resting_collapsed_rail)) {
+    return false;
+  }
+  return true;
+}
+
+// Snapshot `sidebarExpandedWidth` (DIP): prefers the actual laid-out expanded
+// surface width recorded on `ZanShellView` (single source of truth across
+// live drag and narrow-window clamping), falling back to
+// `uncollapsed_width + resting_gap - docked_handle` before the first expanded
+// layout or after a resting-gap change (e.g. split view toggle while in rail).
+// Inactive path returns `uncollapsed_width_dip` unchanged.
 constexpr int ComputeRailInPlaceExpandedSurfaceWidthDip(
     bool rail_in_place_active,
+    int laid_out_expanded_surface_width_dip,
     int uncollapsed_width_dip,
-    int docked_handle_width_dip) {
+    int base_handle_width_dip,
+    int resting_gap_dip) {
   if (!rail_in_place_active) {
     return uncollapsed_width_dip;
   }
-  const int safe_handle =
-      docked_handle_width_dip > 0 ? docked_handle_width_dip : 0;
-  const int w = uncollapsed_width_dip - safe_handle;
+  if (laid_out_expanded_surface_width_dip > 0) {
+    return laid_out_expanded_surface_width_dip;
+  }
+  const int safe_gap = resting_gap_dip > 0 ? resting_gap_dip : 0;
+  const int handle =
+      ComputeDockedSidebarHandleWidthDip(base_handle_width_dip, safe_gap);
+  const int w = uncollapsed_width_dip + safe_gap - handle;
   return w > 0 ? w : 0;
 }
 
@@ -393,17 +458,25 @@ constexpr int ComputeRailInPlacePageInsetDip(
   return expanded_inset_dip;
 }
 
-// Under PDR-011, `trailingSeamInset` carries the card's shadow room (0 at rest
-// in rail or pinned; 40 DIP while floating or in motion in PR 3). When
-// rail-in-place is inactive, preserves the legacy docked trailing seam.
+// Under PDR-011, `trailingSeamInset` is invariant across every presentation
+// state (resting rail, hover card, pinning/unpinning animation, settled
+// pinned, and hidden) and equals mainline's docked trailing seam
+// (`ComputeDockedSidebarTrailingSeamDip(base_handle, resting_gap)`, e.g. 9 DIP
+// when resting_gap=8, 0 when resting_gap=0). Because UI renders a single
+// unified sidebar tree laid out at expanded width, keeping `trailingSeamInset`
+// constant prevents any row-width reflow on rail <-> hover <-> pinned
+// transitions; shadow margin is handled separately via `shadowRoom` (PR 3).
+// Inactive preserves legacy.
 constexpr int ComputeRailInPlaceTrailingSeamInsetDip(
     bool rail_in_place_active,
     int default_trailing_seam_dip,
-    int shadow_room_dip) {
+    int base_handle_width_dip,
+    int resting_gap_dip) {
   if (!rail_in_place_active) {
     return default_trailing_seam_dip;
   }
-  return shadow_room_dip > 0 ? shadow_room_dip : 0;
+  return ComputeDockedSidebarTrailingSeamDip(base_handle_width_dip,
+                                             resting_gap_dip);
 }
 
 }  // namespace zan

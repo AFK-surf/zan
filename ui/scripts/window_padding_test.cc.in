@@ -239,11 +239,24 @@ int main(int argc, char** argv) {
     assert(rail_region.y() == 40);
     // Parent layout call-site wiring (region width, page inset, toolbar span):
     enum class VerticalTabStripCollapsedState { kCollapsed, kExpanded };
-    struct { VerticalTabStripCollapsedState vertical_tab_strip_collapsed_state; }
-        horizontal_layout{VerticalTabStripCollapsedState::kExpanded};
+    struct {
+      VerticalTabStripCollapsedState vertical_tab_strip_collapsed_state;
+      bool is_split_view = false;
+      bool has_side_panel() const { return false; }
+    } horizontal_layout{VerticalTabStripCollapsedState::kExpanded};
+    struct LayoutDataStub { bool window_state = false; } layout_data_val;
+    LayoutDataStub* layout_data_ = &layout_data_val;
+    auto is_fullscreen = [](bool fs) { return fs; };
     struct VtsStub {
-      bool hover = false;
+      bool hover = true;
       bool is_expanded_on_hover() const { return hover; }
+      int ZanClaimedGapForLayout(bool fs, bool settled, bool split, bool panel,
+                                 bool ignore_hover = false) const {
+        return (!fs && !split && !panel &&
+                zan::IsDockedGapEligibleForLayout(settled, hover, ignore_hover))
+                   ? 8
+                   : 0;
+      }
     } vts_stub;
     struct ViewsStub {
       VtsStub* vertical_tab_strip_region_view;
@@ -252,14 +265,37 @@ int main(int argc, char** argv) {
     const bool zan_rail_in_place = true;
     const int vertical_tab_strip_width = 52;
     const int zan_claimed_gap = 0;
+/* RAIL_RESTING_GAP */
+    // B2: resting gap MUST ignore hover so hover card matches pinned width (248).
+    assert(zan_resting_gap == 8);
+    // E6: live claimed gap MUST stay 0 while hovering.
+    assert(vts_stub.ZanClaimedGapForLayout(false, true, false, false) == 0);
     const int zan_collapsed_w = 52;
     const int zan_target_width = 240;
     const int default_rail_inset = 240;
     const int zan_collapsed_inset = 52;
     const int zan_expanded_inset = 240;
     const auto zan_rail_motion = zan::RailInPlaceMotionState::kPinningPending;
+    struct { bool current_motion = false; } vertical_tab_strip_animation;
+    {
+      auto prev_state = horizontal_layout.vertical_tab_strip_collapsed_state;
+      horizontal_layout.vertical_tab_strip_collapsed_state =
+          VerticalTabStripCollapsedState::kExpanded;
+      {
+/* RAIL_EXPANDED_SETTLED */
+        // W3: kPinningPending must NOT claim the 8 DIP gap before UI settles.
+        assert(!zan_expanded_settled);
+      }
+      {
+        const auto zan_rail_motion = zan::RailInPlaceMotionState::kIdle;
+/* RAIL_EXPANDED_SETTLED */
+        assert(zan_expanded_settled);
+      }
+      horizontal_layout.vertical_tab_strip_collapsed_state = prev_state;
+    }
 /* RAIL_REGION_WIDTH */
-    assert(zan_region_width == 240);
+    // Expanded region width includes zan_resting_gap (240 + 8 = 248).
+    assert(zan_region_width == 248);
 /* RAIL_PAGE_INSET */
     assert(zan_rail_inset == 52);
     const int collapsed_vertical_tab_strip_adjustment = 0;
