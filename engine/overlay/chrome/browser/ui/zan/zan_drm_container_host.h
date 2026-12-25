@@ -104,6 +104,70 @@ struct DrmNavigationState {
 
 inline constexpr int kDrmCookieReportMinIntervalSec = 10;
 
+// What the master switch needs of a host. The controller acts on these and
+// has no other way to learn or to do them. While a platform's host leaves
+// out any of the seven, the Mixed DRM Tab stays off on that platform. Each
+// platform's host keeps the list of what it does not do yet, and which of
+// those hold the switch (the mask of these seven).
+//   1. Loading while hidden: with `initially_visible` false the first page
+//      still loads and activates (see "Activation"). Without it every
+//      activation in a tab that is not in front times out.
+//   2. Silence: `initially_muted` and `SetMuted(true)` really mute, and
+//      nothing is audible once `DetachAndDestroy` returns. Nobody stands
+//      behind the host here: a container that is not visible, its window
+//      minimized or hidden included, plays on as a background tab does (the
+//      engine does not stop it; Invar since invar#2658 does not either), and
+//      is silent only when it is told so by one of these.
+//   3. The keyboard: `Focus()` really gives its page the keyboard, and it
+//      reports `OnDrmContainerFocusChanged(true)` each time its page takes
+//      the keyboard, and `(false)` each time it loses it to anything else,
+//      its window being deactivated included. After `SetVisible(false)` it
+//      is taken to have lost it without saying so, and reports `true` again
+//      when it next takes it, also if that is the last thing it reported.
+//      (A host's tests include that one: hidden, shown, given the keyboard
+//      again, it says so again.)
+//   4. History: `DrmNavigationState::can_go_back` and `can_go_forward` as
+//      its page's history has them. Back and forward are the container's
+//      only as far as these say; without them every back is Chromium's.
+//   5. Crashes: `OnDrmContainerCrashed` when the web content process goes
+//      away at any time after `Attach`. Without it the tab stays on a dead
+//      page.
+//   6. Shortcuts: `OnDrmHostShortcut` for every browser shortcut typed
+//      while its page has the keyboard. Without it new tab, close tab, the
+//      address bar and tab switching do nothing while the user is in the
+//      container.
+//   7. Initial cookies written as given, every `DrmSameSite` included. A
+//      host that fails the activation over one it cannot write (Windows:
+//      SameSite unspecified, which most streaming sites' cookies are) fails
+//      every activation of that site once the Profile's cookies are carried
+//      in: the site does not work at all. Never written as another cookie.
+//
+// What a host may leave out with the switch on, and what its user then
+// sees:
+//   - `DrmNavigationState::url` after `Navigate`, before it committed. The
+//     rule: a host reports only the address of the document on screen,
+//     empty before the first commit, unchanged by a load that is under way,
+//     failed, cancelled or turned into a download (the address the user
+//     typed is the browser's to show meanwhile). Invar's view does so from
+//     invar bd02546b (invar#2604) on Windows and macOS. The one lesser
+//     service allowed is a host that reports the address the browser sent
+//     it to with `Navigate` before that committed: the tab may show, and
+//     leave its container for, an address its page never reached. An
+//     address its page is going to by itself is never reported before it
+//     commits, by any host: the address bar would name a page that is not
+//     the one below it.
+//   - `is_audible` always false: the tab shows no sound indicator while its
+//     container plays. (Muting the tab must then not depend on that
+//     indicator.)
+//   - `Reload(true)` not bypassing the cache: a hard reload is a plain one.
+//   - `OnDrmCookiesChanged` never called: what the user signs in to inside
+//     the container stays in the container; Chromium's page for that site
+//     is not signed in by it.
+//
+// Not decided, and in neither list until it is: a page's request for
+// fullscreen; a page opening a new window (a link meant for a new tab);
+// downloads; permission requests (camera, notifications); dialogs the page
+// raises (alert, confirm, a file chooser).
 class DrmContainerHostDelegate {
  public:
   virtual ~DrmContainerHostDelegate() = default;
