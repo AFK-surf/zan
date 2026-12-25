@@ -562,7 +562,8 @@ export async function verifyEnginePrApproval({
     throw new Error(`sensitive files changed in ${base}..${head} but git rev-list returned no commits (fail-closed)`);
   }
 
-  const candidatePrs = new Set();
+  const authoritativePrs = new Set();
+  const heuristicSubjectPrs = new Set();
   for (const sha of commits) {
     const pullsUrl = `${apiRoot}/repos/${owner}/${repoName}/commits/${sha}/pulls?per_page=100`;
     const pulls = await fetchAllPages(fetchImpl, pullsUrl, token, { ...netOpts, allowStatuses: [404, 422] });
@@ -571,20 +572,22 @@ export async function verifyEnginePrApproval({
     const chosenPulls = activePulls.length > 0 ? activePulls : validPulls;
     if (chosenPulls.length > 0) {
       for (const pr of chosenPulls) {
-        candidatePrs.add(pr.number);
+        authoritativePrs.add(pr.number);
       }
       continue;
     }
     const subject = gitImpl(repo, ["show", "-s", "--format=%s", sha]).trim();
     for (const n of extractPrNumbersFromSubject(subject)) {
-      candidatePrs.add(n);
+      heuristicSubjectPrs.add(n);
     }
   }
 
   const refPr = extractPrNumberFromRef(ref);
   if (refPr !== null) {
-    candidatePrs.add(refPr);
+    authoritativePrs.add(refPr);
   }
+
+  const candidatePrs = new Set([...authoritativePrs, ...heuristicSubjectPrs]);
 
   if (candidatePrs.size === 0) {
     return {
@@ -616,7 +619,16 @@ export async function verifyEnginePrApproval({
 
   for (const prNumber of sortedPrs) {
     const prUrl = `${apiRoot}/repos/${owner}/${repoName}/pulls/${prNumber}`;
-    const { data: pr } = await fetchJson(fetchImpl, prUrl, token, netOpts);
+    const isAuthoritative = authoritativePrs.has(prNumber);
+    const { status: prStatus, data: pr } = await fetchJson(
+      fetchImpl,
+      prUrl,
+      token,
+      isAuthoritative ? netOpts : { ...netOpts, allowStatuses: [404] },
+    );
+    if (!isAuthoritative && prStatus === 404) {
+      continue;
+    }
     const headSha = pr?.head?.sha;
     if (typeof headSha !== "string" || !SHA40_RE.test(headSha)) {
       throw new Error(`PR #${prNumber} returned invalid head.sha '${String(headSha ?? "")}' (fail-closed)`);

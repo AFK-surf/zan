@@ -1297,3 +1297,115 @@ test("15. updater/, installer/, and ui/native/ require allowlisted approval whil
     assert.equal(fetchCount, 0);
   }
 });
+
+test("16. heuristic subject issue number (#N) returning 404 is ignored while authoritative PR 404 and uncovered sensitive files stay fail-closed", async () => {
+  const api = "https://api.github.com/repos/AFK-surf/zan";
+
+  // 1) Repro #1385/#1383: synthetic merge_group commit ends with issue ref (#1370),
+  // commits/{sha}/pulls=[], ref maps authoritative pr-1385, /pulls/1370 -> 404, /pulls/1385 approved.
+  {
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [],
+      [`${api}/pulls/1370`]: () => makeResponse({ message: "Not Found" }, { status: 404 }),
+      [`${api}/pulls/1385`]: { number: 1385, head: { sha: PR_HEAD_A }, changed_files: 1 },
+      [`${api}/pulls/1385/files?per_page=100`]: [
+        { filename: "engine/overlay/chrome/browser/ui/zan/focus.cc" },
+      ],
+      [`${api}/issues/1385/comments?per_page=100`]: [
+        {
+          id: 13851,
+          user: { login: "bot-reviewer" },
+          created_at: "2026-12-25T15:00:00Z",
+          body: withMeta(`APPROVE ${PR_HEAD_A}`, { seat: "claude-fable-5-2" }),
+        },
+      ],
+      [`${api}/pulls/1385/reviews?per_page=100`]: [],
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1385-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      gitImpl: createFakeGit({
+        diffFiles: ["engine/overlay/chrome/browser/ui/zan/focus.cc"],
+        commits: [COMMIT_1],
+        subjects: {
+          [COMMIT_1]: "fix(mac): eliminate rapid Cmd+L address bar reopen focus stall (#1370)",
+        },
+      }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.skipped, false);
+    assert.equal(result.checkedPrs.length, 1);
+    assert.equal(result.checkedPrs[0].prNumber, 1385);
+    assert.deepEqual(result.skippedPrs, []);
+    assert.deepEqual(result.uncoveredSensitiveFiles, []);
+  }
+
+  // 2) Fail-closed 1: authoritative PR from merge_group ref returning 404 must still throw.
+  {
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [],
+      [`${api}/pulls/1385`]: () => makeResponse({ message: "Not Found" }, { status: 404 }),
+    });
+
+    await assert.rejects(
+      () =>
+        verifyEnginePrApproval({
+          repo: "/fake/repo",
+          base: BASE_SHA,
+          head: HEAD_SHA,
+          ref: "refs/heads/gh-readonly-queue/main/pr-1385-deadbeef",
+          githubRepo: "AFK-surf/zan",
+          token: "test-token",
+          gitImpl: createFakeGit({
+            diffFiles: ["engine/overlay/chrome/browser/ui/zan/focus.cc"],
+            commits: [COMMIT_1],
+            subjects: { [COMMIT_1]: "fix(mac): no issue suffix" },
+          }),
+          fetchImpl,
+          sleepImpl: NOOP_SLEEP,
+        }),
+      /HTTP 404/,
+    );
+  }
+
+  // 3) Fail-closed 2: heuristic (#1370) returns 404 and no other real PR covers sensitive files -> ok: false.
+  {
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [],
+      [`${api}/pulls/1370`]: () => makeResponse({ message: "Not Found" }, { status: 404 }),
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/main",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      gitImpl: createFakeGit({
+        diffFiles: ["engine/overlay/chrome/browser/ui/zan/focus.cc"],
+        commits: [COMMIT_1],
+        subjects: {
+          [COMMIT_1]: "fix(mac): eliminate rapid Cmd+L address bar reopen focus stall (#1370)",
+        },
+      }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.uncoveredSensitiveFiles, [
+      "engine/overlay/chrome/browser/ui/zan/focus.cc",
+    ]);
+    assert.equal(result.failures.length, 1);
+    assert.equal(result.failures[0].prNumber, null);
+  }
+});
