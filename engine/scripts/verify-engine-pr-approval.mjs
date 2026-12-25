@@ -3,8 +3,8 @@
 // ENGINE_INPUTS (SSOT from engine-build-id.mjs) or EXTRA_SENSITIVE_PATHS
 // (deps pins, workflows, release scripts, real_browser harness, or this gate)
 // must carry an explicit line-anchored `APPROVE <40-hex-head-sha>` comment
-// with auditable `Review seat` + ISO-8601 UTC `Verdict UTC` metadata (or a
-// GitHub native APPROVED review on head.sha), with no later
+// with auditable allowlisted `Review seat` (astra / neon / fable) + ISO-8601 UTC
+// `Verdict UTC` metadata (or a GitHub native APPROVED review on head.sha), with no later
 // `REQUEST_CHANGES <head-sha>` or native CHANGES_REQUESTED review on head.sha.
 // Pure UI/docs batches exit 0 with zero network calls.
 import { execFileSync } from "node:child_process";
@@ -26,6 +26,10 @@ export const SENSITIVE_PATHS = [...new Set([...ENGINE_INPUTS, ...EXTRA_SENSITIVE
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 const VERDICT_LINE_RE = /^(APPROVE|REQUEST_CHANGES)\s+([0-9a-f]{40})$/i;
 const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?Z$/;
+export const ALLOWED_REVIEW_SEATS = ["astra", "neon", "fable"];
+const ALLOWED_REVIEW_SEAT_RE = /(?:^|[^a-z0-9])(astra|neon|fable)(?:$|[^a-z0-9])/i;
+const DISALLOWED_REVIEW_SEAT_RE =
+  /(?:^|[^a-z0-9])(deepseek|dsh|ds|dsv\d+|opus|hydrogen|sonnet|haiku|flash|carbon|helium)(?:$|[^a-z0-9])|deepseek/i;
 const MAX_PAGES = 50;
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_MAX_RETRIES = 2;
@@ -137,8 +141,38 @@ function stripInlineMarkdown(value) {
   return s;
 }
 
+export function validateReviewSeat(value) {
+  const seat = String(value || "").trim();
+  if (!seat) {
+    return {
+      valid: false,
+      reason: "Review seat is empty (only astra / neon / fable are allowed)",
+    };
+  }
+  const disallowedMatch = seat.match(DISALLOWED_REVIEW_SEAT_RE);
+  if (disallowedMatch) {
+    const banned = (disallowedMatch[1] || disallowedMatch[0]).toLowerCase();
+    return {
+      valid: false,
+      reason: `disallowed Review seat ${JSON.stringify(seat)} (contains banned model '${banned}'; only astra / neon / fable are allowed)`,
+    };
+  }
+  if (!ALLOWED_REVIEW_SEAT_RE.test(seat)) {
+    return {
+      valid: false,
+      reason: `disallowed Review seat ${JSON.stringify(seat)} (only astra / neon / fable are allowed)`,
+    };
+  }
+  return { valid: true, reason: null };
+}
+
+export function isAllowedReviewSeat(value) {
+  return validateReviewSeat(value).valid;
+}
+
 export function parseVerdictMetadata(body) {
   let reviewSeat = null;
+  let reviewSeatError = null;
   let verdictUtc = null;
   let rawVerdictUtc = null;
   for (const rawLine of String(body || "").split(/\r?\n/)) {
@@ -152,16 +186,28 @@ export function parseVerdictMetadata(body) {
     const key = (match[2] || match[3]).toLowerCase().replace(/\s+/g, " ");
     const val = stripInlineMarkdown(match[4]);
     if (key === "review seat") {
-      if (val) reviewSeat = val;
+      if (val) {
+        const seatCheck = validateReviewSeat(val);
+        if (seatCheck.valid && !reviewSeatError) {
+          reviewSeat = val;
+        } else if (!seatCheck.valid) {
+          reviewSeat = null;
+          reviewSeatError = seatCheck.reason;
+        }
+      }
     } else if (key === "verdict utc") {
       rawVerdictUtc = val;
       if (isValidIsoUtcTimestamp(val)) {
         verdictUtc = val;
+      } else {
+        verdictUtc = null;
       }
     }
   }
   const missing = [];
-  if (!reviewSeat) missing.push("Review seat");
+  if (!reviewSeat) {
+    missing.push(reviewSeatError || "Review seat");
+  }
   if (!verdictUtc) {
     missing.push(rawVerdictUtc ? `valid Verdict UTC (got ${JSON.stringify(rawVerdictUtc)})` : "Verdict UTC");
   }
@@ -678,7 +724,7 @@ export async function verifyEnginePrApproval({
 function formatFailureDiagnostics(result) {
   const lines = [
     "ERROR: merge_group sensitive PR approval gate failed (fail-closed).",
-    "Every PR touching sensitive paths (ENGINE_INPUTS or EXTRA_SENSITIVE_PATHS) must have a line-anchored `APPROVE <40-char-head-sha>` comment with `Review seat` and ISO-8601 UTC `Verdict UTC` metadata, or a GitHub Approved review on its current head.sha (with no later REQUEST_CHANGES / CHANGES_REQUESTED on that SHA).",
+    "Every PR touching sensitive paths (ENGINE_INPUTS or EXTRA_SENSITIVE_PATHS) must have a line-anchored `APPROVE <40-char-head-sha>` comment with an allowlisted `Review seat` (astra / neon / fable) and ISO-8601 UTC `Verdict UTC` metadata, or a GitHub Approved review on its current head.sha (with no later REQUEST_CHANGES / CHANGES_REQUESTED on that SHA).",
   ];
   for (const f of result.failures) {
     lines.push("");
