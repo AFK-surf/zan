@@ -311,9 +311,13 @@ static int pred_uia_ready(void* ctx) {
 
 // ---- --sidebar-corners ----
 
-#define CARD_W 232
-#define CARD_H 290
 #define CARD_R_DIP 12
+
+static UINT g_corner_dpi = 96;
+static int dip(int v) { return MulDiv(v, (int)g_corner_dpi, 96); }
+
+#define CARD_W dip(232)
+#define CARD_H dip(290)
 
 static const COLORREF kParentColors[2] = {RGB(200, 32, 56), RGB(32, 88, 208)};
 static HWND g_card = NULL;
@@ -453,43 +457,59 @@ static int capture_rect_colorrefs(HDC screen, int x0, int y0, int r, COLORREF* o
   return ok;
 }
 
-// The first opaque surface has no composed callback. Its ground can stay at
-// RGB(237, 234, 229) while WIC decodes "zan-sidebar-paper-light" asynchronously.
-// Wait for the paper to appear and settle before measuring over both backgrounds.
-static void wait_card_settled(HWND parent, int r, zan_invar_tick_fn tick, DWORD max_ms) {
-  if (r <= 0) return;
+// A 16 x 16 pixel square of the card between its one tab row and its footer, where only its ground shows.
+#define GROUND_X dip(100)
+#define GROUND_Y dip(236)
+#define GROUND_PX 16
+
+// How far two pixels are apart, all channels together.
+static int color_step(COLORREF a, COLORREF b) {
+  return abs((int)GetRValue(a) - (int)GetRValue(b)) + abs((int)GetGValue(a) - (int)GetGValue(b)) +
+         abs((int)GetBValue(a) - (int)GetBValue(b));
+}
+
+// The first opaque surface has no composed callback, and shows unfinished grounds that hold still for a while: the
+// empty sidebar's flat gray, then the card with only one of its paper's two images (WIC decodes them apart). So wait,
+// held still, for both:
+// - the grain: neighbors 4+ levels apart. Simulated at 100-300% DPI: 60+ of the 240 pairs, none from the paper's own
+//   gradient, which moves up to 3;
+// - the paper's warm tint at (r-1, r-1), the pixel the stages compare: red over blue by 50+, under 10 on the grays.
+// 0 when they never came.
+static int wait_card_settled(HWND parent, int r, zan_invar_tick_fn tick, DWORD max_ms) {
+  static COLORREF px[2][GROUND_PX * GROUND_PX];
   const DWORD start = GetTickCount();
   HBRUSH brush = CreateSolidBrush(kParentColors[0]);
   if (!brush) {
     fprintf(stderr, "[corner] before: could not create background brush\n");
-    return;
+    return 0;
   }
   LONG_PTR previous = SetClassLongPtrW(parent, GCLP_HBRBACKGROUND, (LONG_PTR)brush);
   RedrawWindow(parent, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
-  if (r > 64) r = 64;  // Match sample_corner's capture bounds.
-  COLORREF prev = CLR_INVALID;
-  int matches = 0;
-  while (GetTickCount() - start < max_ms) {
+  int matches = 0, grain = 0, warm = 0, now = 0, had = 0;
+  while (matches < 3 && GetTickCount() - start < max_ms) {
     tick();
     pump_ms_until(40, start + max_ms);
-    if (GetTickCount() - start >= max_ms) break;
-    POINT inner = {r - 1, r - 1};
-    COLORREF c;
+    POINT card = {0, 0};
+    COLORREF corner = 0;
     HDC screen = GetDC(NULL);
-    if (!screen || !ClientToScreen(g_card, &inner) || !capture_rect_colorrefs(screen, inner.x, inner.y, 1, &c))
-      c = CLR_INVALID;
+    const int read = screen && ClientToScreen(g_card, &card) &&
+                     capture_rect_colorrefs(screen, card.x + GROUND_X, card.y + GROUND_Y, GROUND_PX, px[now]) &&
+                     capture_rect_colorrefs(screen, card.x + r - 1, card.y + r - 1, 1, &corner);
     if (screen) ReleaseDC(NULL, screen);
-    const int card = c != CLR_INVALID && GetRValue(c) + GetGValue(c) + GetBValue(c) > 120 &&
-                     !near_color(c, kParentColors[0]) && !near_color(c, kParentColors[1]) &&
-                     !near_color(c, RGB(237, 234, 229));
-    matches = card && c == prev ? matches + 1 : 0;
-    prev = c;
-    if (matches == 3) break;
+    grain = 0;
+    for (int i = 0; read && i < GROUND_PX * GROUND_PX; ++i)
+      if (i % GROUND_PX && color_step(px[now][i], px[now][i - 1]) >= 4) grain++;
+    warm = (int)GetRValue(corner) - (int)GetBValue(corner);
+    const int paper = grain >= 32 && warm >= 32;
+    matches = paper && had && memcmp(px[0], px[1], sizeof(px[0])) == 0 ? matches + 1 : 0;
+    had = read;
+    now ^= 1;
   }
   SetClassLongPtrW(parent, GCLP_HBRBACKGROUND, previous);
   DeleteObject(brush);
-  printf("[corner] before %s after %lums (%06lx)\n", matches == 3 ? "settled" : "timed out",
-         (unsigned long)(GetTickCount() - start), (unsigned long)prev);
+  printf("[corner] before %s after %lums (grain %d/%d, warm %d)\n", matches == 3 ? "settled" : "timed out",
+         (unsigned long)(GetTickCount() - start), grain, GROUND_PX * (GROUND_PX - 1), warm);
+  return matches == 3;
 }
 
 static void set_switch(const wchar_t* name, const wchar_t* value) {
@@ -571,7 +591,7 @@ static CornerLook sample_corner(const char* label, HWND parent, int r, zan_invar
 static HWND place_card(HWND parent, HWND child) {
   SetParent(child, parent);
   if (GetParent(child) != parent) return NULL;
-  SetWindowPos(child, HWND_TOP, 32, 32, CARD_W, CARD_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  SetWindowPos(child, HWND_TOP, dip(32), dip(32), CARD_W, CARD_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
   return child;
 }
 
@@ -585,8 +605,9 @@ static void park_card(HWND child, int32_t sid, zan_invar_detach_fn detach) {
 }
 
 // Every stage shows the same one tab (sidebar_card_corners_test.pion and the Tester 2x renders use it too), whole.
+// Light whatever Windows' own theme is: the dark paper is too faint to tell from a flat ground.
 static const char kCardSnapshot[] =
-    "{\"activeProfileId\":\"Default\",\"activeTabId\":1,"
+    "{\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeTabId\":1,"
     "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\"}]}";
 
 static int run_sidebar_corners(HMODULE dll, const ZanInvarHostVtable* vt, zan_invar_attach_fn attach,
@@ -605,6 +626,8 @@ static int run_sidebar_corners(HMODULE dll, const ZanInvarHostVtable* vt, zan_in
                                 400, NULL, NULL, GetModuleHandleW(NULL), NULL);
   if (!parent) return 0;
   const UINT dpi = GetDpiForWindow(parent);
+  g_corner_dpi = dpi;
+  SetWindowPos(parent, NULL, 0, 0, dip(320), dip(400), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
   const int r = CARD_R_DIP * (int)dpi / 96;  // (rounded down, as the browser's coverage region is)
   g_card_color = 0xFFFFFFFFu;
   printf("[corner] Mock host, Windows %u DPI, card radius %d DIP = %d px\n", dpi, CARD_R_DIP, r);
@@ -615,7 +638,17 @@ static int run_sidebar_corners(HMODULE dll, const ZanInvarHostVtable* vt, zan_in
   if (!g_card) return 0;
   push(sid, kCardSnapshot, (uint32_t)strlen(kCardSnapshot));
   card_region(g_card, r, 0);
-  wait_card_settled(parent, r, tick, 3000);
+  if (!wait_card_settled(parent, r, tick, 10000)) {
+    fprintf(stderr, "FAIL: [corner] before: the sidebar never showed its snapshot on its paper\n");
+    HDC screen = GetDC(NULL);
+    if (screen) {
+      save_client_bmp(screen, parent, "timed-out", 0);
+      ReleaseDC(NULL, screen);
+    }
+    park_card(g_card, sid, detach);
+    DestroyWindow(parent);
+    return 0;
+  }
   CornerLook before = sample_corner("before", parent, r, tick);
   park_card(g_card, sid, detach);
 
