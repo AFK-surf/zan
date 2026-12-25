@@ -3588,8 +3588,10 @@ int main() {
 #include "chrome/browser/ui/zan/zan_remote_flow.h"
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
 #include "chrome/browser/ui/zan/zan_remote_win_policy.h"
+#include "chrome/browser/ui/zan/zan_win_occlusion_policy.h"
 
 using zan::kWinRemotePreShowCloakTimeoutMs;
+using zan::ShouldEngageWinPreShowCloak;
 using zan::ShouldHoldShowLockOnPrepare;
 using zan::ShouldKeepPreShowCloakOnDirtyResolve;
 using zan::ShouldReleasePreShowCloakAfterTick;
@@ -3610,13 +3612,29 @@ using DWORD = uint32_t;
 constexpr DWORD DWMWA_CLOAK = 13u;
 
 static std::map<HWND, bool> g_valid_hwnds;
+static std::map<HWND, bool> g_visible_hwnds;
+static std::map<HWND, bool> g_iconic_hwnds;
 static std::map<HWND, bool> g_cloaked;
 static std::vector<std::string> g_cloak_log;
+static std::vector<HWND> g_wake_log;
 
 static BOOL IsWindow(HWND h) {
   auto it = g_valid_hwnds.find(h);
   return (it != g_valid_hwnds.end() && it->second) ? TRUE : FALSE;
 }
+static BOOL IsWindowVisible(HWND h) {
+  auto it = g_visible_hwnds.find(h);
+  return (it != g_visible_hwnds.end() && it->second) ? TRUE : FALSE;
+}
+static BOOL IsIconic(HWND h) {
+  auto it = g_iconic_hwnds.find(h);
+  return (it != g_iconic_hwnds.end() && it->second) ? TRUE : FALSE;
+}
+namespace zan {
+inline void WakeNativeWindowOcclusionWin(HWND h) {
+  g_wake_log.push_back(h);
+}
+}  // namespace zan
 static long DwmSetWindowAttribute(HWND h, DWORD attr, const void* pv, size_t cb) {
   assert(attr == DWMWA_CLOAK && cb == sizeof(BOOL));
   const bool on = (*static_cast<const BOOL*>(pv) != 0);
@@ -4047,10 +4065,12 @@ int main() {
   comp.FireNextPresent();
   assert(g_cloaked[&h1] && s.IsCloakedWaitingForFrame());
 
-  // 3. Fail-open 120ms watchdog timeout uncloaks cleanly.
+  // 3. Fail-open 120ms watchdog timeout uncloaks cleanly and wakes occlusion tracker.
   assert(s.cloak_timeout.IsRunning() && s.cloak_timeout.last_delay_ms == kWinRemotePreShowCloakTimeoutMs);
+  const size_t wakes_before_timeout = g_wake_log.size();
   s.cloak_timeout.Fire();
   assert(!g_cloaked[&h1] && s.cloak_hwnd == nullptr);
+  assert(g_wake_log.size() == wakes_before_timeout + 1 && g_wake_log.back() == &h1);
 
   // 4. Fail-open when Prepare() starts no draw (e.g. channel disconnected).
   s.flow.b = false;
@@ -4074,30 +4094,49 @@ int main() {
   assert(s.flow.busy() && g_cloaked[&h1]);
   r.Resolve({s.binding, Action::kDraw, 1, false}, true, false, gpu::SyncToken{true});
   assert(g_cloaked[&h1] && s.cloak_waiting_present);
+  const size_t wakes_before_present = g_wake_log.size();
   comp.FireNextPresent();
   assert(!g_cloaked[&h1]);
+  assert(g_wake_log.size() == wakes_before_present + 1 && g_wake_log.back() == &h1);
 
-  // 6. GPU error (!success) and ResetGpu() and HWND switch and ~SurfaceWin() all uncloak.
+  // 6. GPU error (!success) and ResetGpu() and HWND switch and ~SurfaceWin() all uncloak & wake.
   comp.visible = false;
   s.layer.layer_visible = false;
   r.Park(1);
   r.Prepare(1, &host1, 0);
   assert(g_cloaked[&h1]);
+  const size_t wakes_before_err = g_wake_log.size();
   r.Resolve({s.binding, Action::kDraw, 1, false}, false, false, gpu::SyncToken{true});
   assert(!g_cloaked[&h1]);
+  assert(g_wake_log.size() == wakes_before_err + 1 && g_wake_log.back() == &h1);
 
   r.Prepare(1, &host1, 0);
   assert(g_cloaked[&h1]);
+  const size_t wakes_before_switch = g_wake_log.size();
   s.EngagePreShowCloak(&h2);
   assert(!g_cloaked[&h1] && g_cloaked[&h2]);
+  assert(g_wake_log.size() == wakes_before_switch + 1 && g_wake_log.back() == &h1);
   r.ResetGpu();
   assert(!g_cloaked[&h2]);
+  assert(g_wake_log.size() == wakes_before_switch + 2 && g_wake_log.back() == &h2);
+
+  // 7. Already-visible or minimized HWND must NOT be cloaked on EngagePreShowCloak.
+  g_visible_hwnds[&h2] = true;
+  s.EngagePreShowCloak(&h2);
+  assert(!g_cloaked[&h2] && s.cloak_hwnd == nullptr);
+  g_visible_hwnds[&h2] = false;
+  g_iconic_hwnds[&h2] = true;
+  s.EngagePreShowCloak(&h2);
+  assert(!g_cloaked[&h2] && s.cloak_hwnd == nullptr);
+  g_iconic_hwnds[&h2] = false;
 
   r.channel_ = std::make_shared<FakeChannel>();
   r.Prepare(1, &host2, 0);
   assert(g_cloaked[&h2]);
+  const size_t wakes_before_dtor = g_wake_log.size();
   r.surfaces_.erase(1);
   assert(!g_cloaked[&h2]);
+  assert(g_wake_log.size() == wakes_before_dtor + 1 && g_wake_log.back() == &h2);
   return 0;
 }
 """

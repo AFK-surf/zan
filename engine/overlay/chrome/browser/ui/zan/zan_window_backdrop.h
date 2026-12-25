@@ -10,6 +10,7 @@
 
 class BrowserWindowInterface;
 #if BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_win_occlusion_policy.h"
 class Profile;
 struct HWND__;
 namespace ui {
@@ -49,6 +50,7 @@ void AttachWindowBackdropWin(const BrowserWindowInterface* browser,
 void SyncWindowBackdropWin(const BrowserWindowInterface* browser,
                            bool is_fullscreen);
 void DetachWindowBackdropWin(const BrowserWindowInterface* browser);
+void WakeNativeWindowOcclusionWin(HWND__* hwnd);
 #endif
 
 bool IsWindowBackdropTranslucent(const BrowserWindowInterface* browser);
