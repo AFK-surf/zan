@@ -2177,6 +2177,10 @@ void TestTextureInput() {
   assert(route(0x79, 1).route != R::kBrowser);
   assert(route('F', 6).route != R::kBrowser);
   assert(route(0x73, 4).route == R::kBrowser);  // Alt+F4 unchanged
+  assert(route(0x74, 2).route == R::kBrowser);  // Ctrl+F5 Hard Reload -> browser
+  assert(route(0x74, 1).route == R::kKey && route(0x74, 1).code == 46);  // Shift+F5 stays local key
+  assert(route(0x74, 6).route != R::kBrowser);  // Ctrl+Alt+F5 not forwarded
+  assert(route(0x74, 3).route != R::kBrowser);  // Ctrl+Shift+F5 not forwarded
   assert(route('T', 6).code == 1000 + 't');
   assert(RouteTextureKey('T', 6, true, false, true, 'T').route ==
          R::kCharacter);
@@ -2211,6 +2215,7 @@ void TestTextureInput() {
     assert(skip('Z', 3) && route('Z', 3, editable).code == 1000 + 'z');
     assert(!skip(0x21, 2) && !skip(0x22, 2) && !skip(0x73, 2));
     assert(!skip(0x73, 4) && !skip('T', 2) && !skip('N', 2) && !skip(0x25, 4));
+    assert(!skip(0x74, 2));  // Ctrl+F5 forwarded to browser without skipping default
     assert(skip(0x27, 4));
     assert(route('T', 2).SkipDefault(editable, true, false));
     assert(route('T', 2).SkipDefault(editable, false, true));

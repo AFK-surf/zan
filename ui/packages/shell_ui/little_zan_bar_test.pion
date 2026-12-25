@@ -1451,5 +1451,61 @@ test "little_zan_bar: Cmd/Ctrl+L, Windows Alt+D, host urlEditOpenSeq, Windows Al
   tw.key(ui::key_code_right, mods=ui::mod_alt)
   debug_assert(win_calls.length() == 2 && win_calls[0] == "goBack" && win_calls[1] == "goForward",
     "Windows Alt+Left/Right emit goBack/goForward: \{win_calls.join(", ")}")
+
+  // Windows remote GPU mode maps Alt+Right to ui::key_forward (code 40) with mods=0.
+  win_calls.clear()
+  tw.key(ui::key_forward)
+  debug_assert(win_calls.length() == 1 && win_calls[0] == "goForward",
+    "Windows ui::key_forward emits goForward: \{win_calls.join(", ")}")
+
+  // Closes open Space menu before navigating forward.
+  tw.click(view::Role::Button, label="Choose Space")
+  tw.run_for(200.0)
+  tw.draw()
+  debug_assert(_mow.untracked(), "Space menu open before ui::key_forward")
+  win_calls.clear()
+  tw.key(ui::key_forward)
+  tw.run_for(60.0)
+  tw.draw()
+  debug_assert(!_mow.untracked(), "ui::key_forward closes Space menu")
+  debug_assert(win_calls.contains("menu:close:0") && win_calls.contains("goForward"),
+    "ui::key_forward closes Space menu and fires goForward: \{win_calls.join(", ")}")
+
+  // Closes open URL edit modal before navigating forward.
+  tw.key(ui::key_of_char('l'), mods=ui::mod_ctrl)
+  tw.run_for(120.0)
+  tw.draw()
+  debug_assert(tw.query(view::Role::TextField, label="Search or Enter URL") is Some(_),
+    "URL edit modal open before ui::key_forward")
+  win_calls.clear()
+  tw.key(ui::key_forward)
+  tw.run_for(60.0)
+  tw.draw()
+  debug_assert(tw.query(view::Role::TextField, label="Search or Enter URL") is None,
+    "ui::key_forward closes URL edit modal")
+  debug_assert(win_calls.contains("urlEdit:close") && win_calls.contains("goForward"),
+    "ui::key_forward closes URL edit modal and fires goForward: \{win_calls.join(", ")}")
+
+  // With no forward history, ui::key_forward does not fire goForward (still consumed).
+  _stw.set(LittleZanState::{ .._stw.untracked(), can_go_forward: false })
+  tw.draw()
+  win_calls.clear()
+  tw.key(ui::key_forward)
+  debug_assert(win_calls.length() == 0,
+    "Windows ui::key_forward without forward history does not fire goForward: \{win_calls.join(", ")}")
   tw.dispose()
+
+  // macOS: ui::key_forward must NOT trigger goForward even when can_go_forward=true.
+  let mac_fwd_calls : Array[String] = []
+  let (tmf, _stmf, _momf) = lz_mount(
+    LittleZanState::{ ..lz_sample_state(false, is_mac=true, forward=true), can_edit_url: true },
+    w=860.0, h=560.0, calls=mac_fwd_calls,
+  )
+  tmf.run_for(120.0)
+  tmf.draw()
+  mac_fwd_calls.clear()
+  tmf.key(ui::key_forward)
+  debug_assert(mac_fwd_calls.length() == 0,
+    "macOS ui::key_forward must not fire goForward: \{mac_fwd_calls.join(", ")}")
+  tmf.dispose()
 }
