@@ -71,15 +71,24 @@ fn rail_push_tabs(out : Array[RailGroup], tabs : Array[ShellTabItem]) -> Unit {
   }
 }
 
+///| The root-most collapsed folder holding the active tab, plus that tab's id (and direct folder), or `None` when the
+///| active tab is not inside any collapsed folder. Wrapping this in a `Computed` lets callers avoid rebuilding their
+///| full tab list on ordinary active-tab switches.
+fn rail_collapsed_active(model : ShellModel) -> Option[(String, String, String)] {
+  let active = model.active_tab_id()
+  if active == "" { return None }
+  let af = match model.tab_by_id(active) { Some(t) => t.folder_id; None => "" }
+  if af == "" { return None }
+  let by_id : Map[String, ShellFolderItem] = Map::new()
+  for f in model.folders() { by_id.set(f.id, f) }
+  let root = shell_root_most_collapsed_ancestor(fn(fid) { by_id.get(fid) }, af)
+  if root != "" { Some((root, af, active)) } else { None }
+}
+
 ///| Each folder (its tile, then its tabs while it is open, or the tab shown while it is closed), then the Pinned
 ///| tabs, in the sidebar's order.
-fn rail_pinned_groups(model : ShellModel) -> Array[RailGroup] {
+fn rail_pinned_groups(model : ShellModel, collapsed_active~ : Option[Option[(String, String, String)]] = None) -> Array[RailGroup] {
   let out : Array[RailGroup] = []
-  let active = model.active_tab_id()
-  let active_folder = match model.tab_by_id(active) {
-    Some(t) => t.folder_id
-    None => ""
-  }
   let folders = model.folders()
   let by_id : Map[String, ShellFolderItem] = Map::new()
   let children : Map[String, Array[ShellFolderItem]] = Map::new()
@@ -97,10 +106,10 @@ fn rail_pinned_groups(model : ShellModel) -> Array[RailGroup] {
       roots.push(f)
     }
   }
-  let collapsed_active_root = if active_folder != "" {
-    shell_root_most_collapsed_ancestor(fn(fid) { by_id.get(fid) }, active_folder)
-  } else {
-    ""
+  let (collapsed_active_root, active_folder, active) = match collapsed_active {
+    Some(Some(c)) => c
+    Some(None) => ("", "", "")
+    None => match rail_collapsed_active(model) { Some(c) => c; None => ("", "", "") }
   }
   let seen : Map[String, Bool] = Map::new()
   let stack : Array[(ShellFolderItem, Int, Int)] = []

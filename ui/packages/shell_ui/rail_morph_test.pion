@@ -1,0 +1,339 @@
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+fn rm_test_tab(
+  id : String,
+  pinned~ : Bool = false,
+  folder_id~ : String = "",
+  split_id~ : String = "",
+  active~ : Bool = false,
+  playing_audio~ : Bool = false,
+) -> ShellTabItem {
+  ShellTabItem::{
+    id,
+    title: "Tab " + id,
+    url: "https://example.test/" + id,
+    folder_id,
+    space_id: "sp-work",
+    pinned,
+    favorite: false,
+    active,
+    playing_audio,
+    muted: false,
+    loading: false,
+    split_id,
+    unloaded: false,
+    discarded: false,
+  }
+}
+
+fn rm_test_fav(id : String) -> ShellFavoriteItem {
+  ShellFavoriteItem::{
+    id,
+    title: "Fav " + id,
+    url: "https://fav.example.test/" + id,
+    monogram: "F",
+    accent_rgba: 0x3366CCFFL,
+    tab_id: "",
+    active: false,
+    audible: false,
+    muted: false,
+    loading: false,
+    discarded: false,
+  }
+}
+
+fn rm_test_model(
+  favs : Array[ShellFavoriteItem],
+  folders : Array[ShellFolderItem],
+  tabs : Array[ShellTabItem],
+  active_id : String,
+) -> ShellModel {
+  let field = ui::Field::new()
+  let suggest = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
+  let folder_map : Map[String, ShellFolderItem] = Map::new()
+  for f in folders { folder_map[f.id] = f }
+  let tab_map : Map[String, ShellTabItem] = Map::new()
+  let pinned_root : Array[ShellTabItem] = []
+  let today_ids : Array[String] = []
+  let by_folder : Map[String, Array[ShellTabItem]] = Map::new()
+  for t in tabs {
+    tab_map[t.id] = t
+    if t.folder_id != "" {
+      match by_folder.get(t.folder_id) {
+        Some(list) => list.push(t)
+        None => by_folder[t.folder_id] = [t]
+      }
+    } else if t.pinned {
+      pinned_root.push(t)
+    } else {
+      today_ids.push(t.id)
+    }
+  }
+  ShellModel::{
+    ..ntp_test_model(field, suggest),
+    active_space_id: fn() { "sp-work" },
+    active_tab_id: fn() { active_id },
+    favorites: fn() { favs },
+    folders: fn() { folders },
+    tabs: fn() { tabs },
+    pinned_tabs: fn() { pinned_root },
+    today_tab_ids: fn() { today_ids },
+    folder_tabs: fn(fid : String) -> Array[ShellTabItem] { by_folder.get(fid).unwrap_or([]) },
+    folder_by_id: fn(id : String) -> Option[ShellFolderItem] { folder_map.get(id) },
+    tab_by_id: fn(id : String) -> Option[ShellTabItem] { tab_map.get(id) },
+  }
+}
+
+///| `rail_plan` places Favorites in a grid, emits open folder capsules BEFORE nested Split View capsules so split
+///| highlights paint on top, and keeps `sep:new` while fading `sep:fav`.
+test "rail_plan: favorites grid, open folder before nested split capsule, and separators" {
+  let favs = [rm_test_fav("f1"), rm_test_fav("f2"), rm_test_fav("f3"), rm_test_fav("f4"), rm_test_fav("f5"), rm_test_fav("f6")]
+  let folders = [ShellFolderItem::{ id: "fl", name: "Design", parent_id: "", collapsed: false }]
+  let tabs = [
+    rm_test_tab("t1", pinned=true, folder_id="fl", split_id="sp-in-fl", active=true),
+    rm_test_tab("t2", pinned=true, folder_id="fl", split_id="sp-in-fl"),
+    rm_test_tab("t3", pinned=true),
+    rm_test_tab("t4", split_id="sp-today"),
+    rm_test_tab("t5", split_id="sp-today"),
+  ]
+  let model = rm_test_model(favs, folders, tabs, "t1")
+  let pl = rail_plan(model, 250.0)
+  // 6 favorites -> 3x2 grid (items 0..2 on row 0, item 3 on row 1)
+  debug_assert(pl.items.length() == 13, "expected 6 favs + 1 folder + 5 tabs + 1 new, got \{pl.items.length()}")
+  debug_assert(pl.items[0].fixed && pl.items[1].fixed && pl.items[0].icon_px < pl.items[1].icon_px, "favorites 0 and 1 share row 0 in grid")
+  debug_assert(pl.items[0].py < pl.items[3].py, "favorite 3 starts second grid row")
+  // Open folder capsule must appear BEFORE nested split capsule in `decor` (paint order).
+  let mut folder_cap = -1
+  let mut nested_split_cap = -1
+  let mut sep_fav_stays : Option[Bool] = None
+  let mut sep_new_stays : Option[Bool] = None
+  for i in 0..<pl.decor.length() {
+    let d = pl.decor[i]
+    if d.key == "cap:folder:fl" { folder_cap = i }
+    if d.key == "cap:t1" { nested_split_cap = i }
+    if d.key == "sep:fav" { sep_fav_stays = Some(d.stays) }
+    if d.key == "sep:new" { sep_new_stays = Some(d.stays) }
+  }
+  debug_assert(folder_cap >= 0 && nested_split_cap > folder_cap, "open folder capsule (\{folder_cap}) must precede nested split capsule (\{nested_split_cap})")
+  debug_assert(sep_fav_stays == Some(false), "Favorites separator fades out on pin")
+  debug_assert(sep_new_stays == Some(true), "New Tab separator stays on pin")
+  // Nested split tabs share the same pinned y and first half carries positive `next` offset.
+  let mut s0 : Option[RailItem] = None
+  let mut s1 : Option[RailItem] = None
+  for it in pl.items {
+    if it.id == "t1" { s0 = Some(it) }
+    if it.id == "t2" { s1 = Some(it) }
+  }
+  match (s0, s1) {
+    (Some(a), Some(b)) => {
+      debug_assert(a.paired && b.paired, "split pair marked paired")
+      debug_assert((a.py - b.py).abs() < 0.01 && a.y < b.y, "stacked in rail, side by side when pinned")
+      debug_assert(a.next > 0.0 && b.next == 0.0, "only first split slot has positive next offset")
+    }
+    _ => panic("split pair items missing")
+  }
+}
+
+///| Private window planning omits Favorites, Folders, and tabs inside folders, keeps non-folder pinned tabs alongside
+///| Today tabs, and removes the 44pt Space header from `list_top`.
+test "rail_plan: private window omits favorites and folder tabs and removes space header" {
+  let prev_priv = shell_private_window.untracked()
+  shell_private_window.set(true)
+  let favs = [rm_test_fav("f1"), rm_test_fav("f2")]
+  let folders = [ShellFolderItem::{ id: "fl", name: "Hidden", parent_id: "", collapsed: false }]
+  let tabs = [
+    rm_test_tab("in-fl", pinned=true, folder_id="fl"),
+    rm_test_tab("pin-root", pinned=true),
+    rm_test_tab("today-1", active=true),
+  ]
+  let model = rm_test_model(favs, folders, tabs, "today-1")
+  let pl = rail_plan(model, 250.0)
+  shell_private_window.set(prev_priv)
+  // Expect only: New Tab, pin-root, today-1 (no favs, no folder, no in-fl)
+  let keys : Array[String] = []
+  for it in pl.items { keys.push(it.key) }
+  debug_assert(keys.length() == 3, "private window keeps New + root pinned + Today, got " + keys.join(","))
+  debug_assert(keys[0] == "new" && keys[1] == "tab:pin-root" && keys[2] == "tab:today-1", "unexpected private items: " + keys.join(","))
+  // No Space header (44pt) in private mode: list_top = RAIL_PIN_TOP - SP_8 = 4.0, first item py = SHELL_PRIVATE_ROW_H + SP_2.
+  debug_assert((pl.list_top - (RAIL_PIN_TOP - SP_8)).abs() < 0.01, "private list_top omits 44pt Space head: \{pl.list_top}")
+  debug_assert((pl.items[0].py - (SHELL_PRIVATE_ROW_H + SP_2)).abs() < 0.01, "private first item starts below private header: \{pl.items[0].py}")
+}
+
+///| `rail_pin_scroll` and `rail_unpin_scroll` anchor the visible active tab with minimal vertical jump and clamp bounds.
+test "rail_pin_scroll and rail_unpin_scroll: active tab anchor and clamp bounds" {
+  let tabs : Array[ShellTabItem] = []
+  for i in 0..<80 {
+    tabs.push(rm_test_tab("t\{i}", active=i == 30))
+  }
+  let favs = [rm_test_fav("f1"), rm_test_fav("f2"), rm_test_fav("f3"), rm_test_fav("f4"), rm_test_fav("f5"), rm_test_fav("f6")]
+  let model = rm_test_model(favs, [], tabs, "t30")
+  let pl = rail_plan(model, 250.0)
+  let mut active_item : Option[RailItem] = None
+  for it in pl.items { if it.id == "t30" { active_item = Some(it) } }
+  guard active_item is Some(act) else { panic("missing t30") }
+  let vh = 620.0
+  let pvh = 520.0
+  // Scroll rail so active tab sits near middle of viewport.
+  let rail_s = act.y - vh / 2.0
+  let pin_s = rail_pin_scroll(pl, "t30", rail_s, vh, pvh)
+  // After pin scroll, active tab's pinned screen y (`list_top + py - pin_s`) matches its rail screen y (`y - rail_s`).
+  let screen_rail = act.y - rail_s
+  let screen_pinned = pl.list_top + act.py - pin_s
+  debug_assert((screen_rail - screen_pinned).abs() < 0.5, "pin scroll should keep active tab still: rail=\{screen_rail} pinned=\{screen_pinned}")
+  // Active tab in viewport when returning to rail -> returns to top (0.0) so Favorite #1 stays visible.
+  let top_back = rail_unpin_scroll(pl, "t2", pin_s, 720.0, vh)
+  debug_assert(top_back == 0.0, "active tab already within rail viewport returns to top (0.0), got \{top_back}")
+  // Active tab below viewport -> scrolls only the minimum amount to make it visible.
+  let back_s = rail_unpin_scroll(pl, "t30", pin_s, 720.0, vh)
+  let want_min = (act.y + RAIL_PITCH - vh).max(0.0).min((pl.height - vh).max(0.0))
+  debug_assert((back_s - want_min).abs() < 0.5, "unpin scroll should scroll minimum needed to reveal active tab: want=\{want_min} got=\{back_s}")
+  // Active tab off-screen falls back to middle visible row and stays clamped within [0, most].
+  let off_pin = rail_pin_scroll(pl, "t30", 0.0, vh, pvh)
+  debug_assert(off_pin >= 0.0 && off_pin <= pl.list_h - pvh, "off-screen active pin scroll clamped: \{off_pin}")
+  let short_model = rm_test_model([], [], [rm_test_tab("only", active=true)], "only")
+  let short_pl = rail_plan(short_model, 250.0)
+  debug_assert(rail_pin_scroll(short_pl, "only", 0.0, 600.0, 500.0) == 0.0, "non-scrollable list returns 0")
+}
+
+///| `RailPlace::shape` clamps drawn card width to actual surface width (e.g. `expandedWidth - 5` or `52pt`) and mirrors on right.
+test "RailPlace::shape clamps to surface width and mirrors corners on right" {
+  for right in [false, true] {
+    let mode = signals::signal(RailMode::Hover)
+    let at = RailPlace::new(fn() { true }, fn() { mode.get() }, fn() { 250.0 }, fn() { right }, fn() { 0.0 }, on_settled=fn(_) { () })
+    let shape_ref : signals::Ref[Option[view::GroundShape]] = signals::ref_new(None)
+    // Surface width 245pt (expandedWidth - 5) while card width is 250pt: shape must clamp cw to 245pt.
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      at.follow(root)
+      let _ = root.fill().ground_drawn(fn() {
+        let g = at.shape(root)
+        shape_ref.v = Some(g)
+        g
+      })
+    }, w=245.0, h=600.0, theme=lg::ui_theme)
+    t.run_for(300.0)
+    guard shape_ref.v is Some(g) else { panic("shape not evaluated") }
+    debug_assert((g.dw).abs() < 0.01 && (g.dx).abs() < 0.01, "right=\{right}: shape clamps cw=245 to surface w=245, got dx=\{g.dx} dw=\{g.dw}")
+    match g.corners {
+      Some((tl, tr, br, bl)) => {
+        if right {
+          debug_assert(tl > 10.0 && bl > 10.0 && tr == 0.0 && br == 0.0, "right hover rounds left corners only")
+        } else {
+          debug_assert(tr > 10.0 && br > 10.0 && tl == 0.0 && bl == 0.0, "left hover rounds right corners only")
+        }
+      }
+      None => panic("expected corners")
+    }
+    t.dispose()
+  }
+}
+
+///| `rail_collapsed_active` returns `Some(...)` only when the active tab lives inside a collapsed folder.
+test "rail_collapsed_active: tracks active tab only when inside a collapsed folder" {
+  let active = signals::signal("t-in-closed")
+  let folders = [
+    ShellFolderItem::{ id: "f-closed", name: "Closed", parent_id: "", collapsed: true },
+    ShellFolderItem::{ id: "f-open", name: "Open", parent_id: "", collapsed: false },
+  ]
+  let tabs = [
+    rm_test_tab("t-in-closed", pinned=true, folder_id="f-closed"),
+    rm_test_tab("t-in-open", pinned=true, folder_id="f-open"),
+    rm_test_tab("t-today"),
+  ]
+  let base = rm_test_model([], folders, tabs, "t-in-closed")
+  let model = ShellModel::{ ..base, active_tab_id: fn() { active.get() } }
+  match rail_collapsed_active(model) {
+    Some((root_f, _, tid)) => debug_assert(root_f == "f-closed" && tid == "t-in-closed", "expected collapsed folder hit")
+    None => panic("expected Some for active tab inside collapsed folder")
+  }
+  active.set("t-in-open")
+  debug_assert(rail_collapsed_active(model) is None, "open folder must return None")
+  active.set("t-today")
+  debug_assert(rail_collapsed_active(model) is None, "ordinary Today tab must return None")
+}
+
+///| `RailPlace::follow` continues C1-smoothly (no first-frame velocity snap) under `sizes_steady` when reversed
+///| mid-flight at 1 to 5 frames at real 60Hz.
+test "RailPlace::follow: mid-flight reversal at 1 to 5 frames keeps width continuous under sizes_steady" {
+  let step = 1000.0 / 60.0
+  for right in [false, true] {
+    for delay in [1, 2, 3, 4, 5] {
+      let mode = signals::signal(RailMode::Hover)
+      let settled : Array[RailMode] = []
+      let at = RailPlace::new(fn() { true }, fn() { mode.get() }, fn() { 250.0 }, fn() { right }, fn() { 0.0 }, on_settled=fn(m) { settled.push(m) })
+      let cur_w : signals::Ref[Double] = signals::ref_new(250.0)
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+        at.follow(root)
+        let _ = root.fill().ground(view::Live::Is(0xFFFFFFFFL)).ground_drawn(fn() {
+          let g = at.shape(root)
+          cur_w.v = 250.0 + g.dw
+          g
+        })
+      }, w=250.0, h=600.0, theme=lg::ui_theme)
+      t.run_for(300.0)
+      mode.set(RailMode::Rail)
+      let mut prev_w = cur_w.v
+      let mut prev_dw = 0.0
+      for _ in 0..<delay {
+        t.run_for(step)
+        prev_dw = cur_w.v - prev_w
+        prev_w = cur_w.v
+      }
+      mode.set(RailMode::Hover)
+      t.run_for(step)
+      let rev_dw = cur_w.v - prev_w
+      debug_assert(!(prev_dw < -10.0 && rev_dw > 20.0),
+        "right=\{right} delay=\{delay}: mid-flight reversal snapped velocity: prev_dw=\{prev_dw} rev_dw=\{rev_dw}")
+      for _ in 0..<32 { t.run_for(step) }
+      t.run_for(300.0)
+      debug_assert(settled.length() >= 1 && settled[settled.length() - 1] == RailMode::Hover, "right=\{right} delay=\{delay}: must settle back at Hover")
+      t.dispose()
+    }
+  }
+}
+
+///| Replacing `shell_spec` (`Ease::Custom`) with `motion::tween(..., ease=ui::Ease::Bezier(...))` in `RailPlace::follow`
+///| preserves identical frame-by-frame curve samples (<= 1e-12) across all 6 non-reversed durations.
+test "RailPlace::follow: Ease::Bezier matches shell_spec frame-by-frame across all 6 non-reversed curves" {
+  let step = 1000.0 / 60.0
+  let curves : Array[(String, Double, Bool)] = [
+    ("open-left", MO_RAIL_OPEN_MS, false),
+    ("close-left", MO_RAIL_CLOSE_MS, false),
+    ("open-right", MO_RAIL_OPEN_FAR_MS, true),
+    ("close-right", MO_RAIL_CLOSE_FAR_MS, true),
+    ("pin", MO_RAIL_PIN_MS, true),
+    ("unpin", MO_RAIL_UNPIN_MS, true),
+  ]
+  for c in curves {
+    let (name, ms, gentle) = c
+    let w_old = motion::NodeWay::new(0.0)
+    let w_new = motion::NodeWay::new(0.0)
+    let v_old : signals::Ref[Double] = signals::ref_new(0.0)
+    let v_new : signals::Ref[Double] = signals::ref_new(0.0)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.fill().drawn_off(view::Live::By(fn() {
+        v_old.v = w_old.shown(root)
+        v_new.v = w_new.shown(root)
+        (0.0, 0.0)
+      }))
+      let old_spec = shell_spec(ms, ease=if gentle { shell_ease() } else { shell_ease_emil() })
+      let new_spec = motion::tween(ms, ease=if gentle { ui::Ease::Bezier(0.25, 0.1, 0.25, 1.0) } else { ui::Ease::Bezier(0.22, 1.0, 0.36, 1.0) })
+      w_old.go(root, 1.0, old_spec)
+      w_new.go(root, 1.0, new_spec)
+    }, w=100.0, h=100.0, theme=lg::ui_theme)
+    let frames = (ms / step).to_int() + 4
+    let mut max_err = 0.0
+    for k in 0..<frames {
+      t.run_for(step)
+      let err = (v_old.v - v_new.v).abs()
+      if err > max_err { max_err = err }
+      debug_assert(err <= 1.0e-7, "\{name} frame \{k}: Ease::Bezier drifted from shell_spec: old=\{v_old.v} new=\{v_new.v} err=\{err}")
+    }
+    debug_assert((v_new.v - 1.0).abs() <= 1.0e-12 && max_err <= 1.0e-7, "\{name}: did not settle cleanly (v=\{v_new.v} max_err=\{max_err})")
+    t.dispose()
+  }
+}
+
