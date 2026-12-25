@@ -11,6 +11,7 @@
 
 namespace {
 
+using zan::LibraryTakesDownloads;
 using zan::DownloadDockPopup;
 using zan::DownloadDockTile;
 using zan::DownloadFlightOrigin;
@@ -133,9 +134,21 @@ void TestDock() {
   }
 }
 
+void TestLibraryTakesDownloads() {
+  Check(LibraryTakesDownloads(ZAN_INVAR_CAP_DOWNLOAD_FLIGHT |
+                              ZAN_INVAR_CAP_DOWNLOAD_HOLD | 1u),
+        "a library with both");
+  Check(!LibraryTakesDownloads(ZAN_INVAR_CAP_DOWNLOAD_FLIGHT),
+        "one that cannot settle a held download leaves it to the bubble");
+  Check(!LibraryTakesDownloads(ZAN_INVAR_CAP_DOWNLOAD_HOLD) &&
+            !LibraryTakesDownloads(0),
+        "nor does one without the badge");
+}
+
 }  // namespace
 
 int main() {
+  TestLibraryTakesDownloads();
   TestOrigin();
   TestPlan();
   TestDock();

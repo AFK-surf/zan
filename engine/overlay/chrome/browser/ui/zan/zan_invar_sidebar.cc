@@ -8550,8 +8550,13 @@ bool ZanInvarSidebar::IsActiveHostWindow() const {
   return false;
 }
 
-void ZanInvarSidebar::OnDownloadToast(const std::string& message) {
-  if (!message.empty() && IsActiveHostWindow()) shell_view_->ShowToast(message);
+void ZanInvarSidebar::OnDownloadToast(const std::string& message, bool held) {
+  if (message.empty() || !IsActiveHostWindow()) return;
+  if (held) {
+    shell_view_->ShowNoticeToast(message);
+  } else {
+    shell_view_->ShowToast(message);
+  }
 }
 
 bool ZanInvarSidebar::ListsDownloads() const {

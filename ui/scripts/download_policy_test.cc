@@ -281,6 +281,14 @@ void TestHeldAndBlocked() {
   Check(resumed.toast_message == "one.pkg: Unverified download blocked", "resumed into a hold: told why");
   tracker.OnUpdated(item(22, S::kInProgress, "", ""), false, 3030);
   Check(tracker.OnUpdated(item(22, S::kComplete, "", ""), false, 3040).toast_message == "Downloaded one.pkg", "and its end is said");
+  Check(blocked.toast_held && resumed.toast_held, "neither is told as something done");
+  // (its end told already as it broke off, before it was ever held)
+  tracker.OnCreated(item(24, S::kInProgress, "", ""), false, 3100);
+  tracker.OnUpdated(item(24, S::kInterrupted, "", ""), false, 3110);
+  Check(tracker.OnUpdated(item(24, S::kInProgress, "keep", "Unverified download blocked"), false, 3120).toast_held, "broken off, then resumed into a hold");
+  tracker.OnUpdated(item(24, S::kInProgress, "", ""), false, 3130);
+  const auto ended = tracker.OnUpdated(item(24, S::kComplete, "", ""), false, 3140);
+  Check(ended.toast_message == "Downloaded one.pkg" && !ended.toast_held, "its end is said, as something done");
   auto old = tracker.OnCreated(item(23, S::kInterrupted, "blocked", "Blocked by your organization"), false, 4000);
   Check(!old.started && old.toast_message.empty(), "one from before says nothing");
   Check(zan::FormatDownloadHoldToast("a.pkg", "") == "a.pkg" && zan::FormatDownloadHoldToast("", "Blocked") == "Blocked",

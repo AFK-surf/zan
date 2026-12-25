@@ -129,6 +129,7 @@ class ZanToastWidget {{
   std::optional<uint32_t> space_frame_argb_;
   std::string action_kind_;
   std::optional<int> action_tab_id_;
+  bool notice_ = false;
   void PushToastSnapshot(int pad_dip);
 }};
 
@@ -165,6 +166,13 @@ int main() {{
   assert(g_last_json.find("\\"darkMode\\"") == std::string::npos);
   assert(g_last_json.find("\\"toastOnly\\":true") != std::string::npos);
   assert(g_last_json.find("\\"actionKind\\"") == std::string::npos);
+
+  // A notice says so; any other toast keeps its check.
+  assert(g_last_json.find("\\"notice\\"") == std::string::npos);
+  toast.notice_ = true;
+  toast.PushToastSnapshot(8);
+  assert(g_last_json.find("\\"notice\\":true") != std::string::npos);
+  toast.notice_ = false;
 
   // 4. Interactive background-tab toast emits actionKind + actionTabId.
   toast.message_ = std::string(kZanBackgroundTabToastMessage);

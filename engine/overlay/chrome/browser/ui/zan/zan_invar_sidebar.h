@@ -522,7 +522,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnExtensionsChanged();
   void SyncDownloadObserver();
   void OnDownloadsChanged();
-  void OnDownloadToast(const std::string& message);
+  void OnDownloadToast(const std::string& message, bool held);
   void OnDownloadStarted();
   // Throws a started download's badge into the Library button at `library`
   // (sidebar DIP); with none on show, to the window's foot where it would be.

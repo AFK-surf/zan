@@ -91,10 +91,13 @@ class ZanShellView : public views::View,
   ZanOverlayWidget* overlay() const { return overlay_.get(); }
   ZanMruSwitcher* mru_switcher() const { return mru_switcher_.get(); }
   bool ShowToast(const std::string& message);
+  // One about something that did not go through, with an info mark for its check.
+  bool ShowNoticeToast(const std::string& message);
   bool ShowActionToast(const std::string& message,
                        const std::string& action_kind,
                        int action_tab_id,
-                       base::OnceClosure on_action);
+                       base::OnceClosure on_action,
+                       bool notice = false);
   void DismissActionToast();
   void DismissToastIfActionTab(int tab_id);
   void CopyCurrentUrl(base::OnceCallback<void(bool)> done);

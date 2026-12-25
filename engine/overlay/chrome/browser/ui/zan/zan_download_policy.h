@@ -53,6 +53,8 @@ struct ZanDownloadEventEffect {
   bool push_snapshot_now = false, schedule_throttled_snapshot = false;
   int64_t throttle_delay_ms = 0;
   std::string toast_message;
+  // It says what holds or blocked the download, not that anything went well.
+  bool toast_held = false;
   // Its name known, a new download is under way (said once per download), or one
   // is held or blocked.
   bool started = false;
@@ -302,6 +304,7 @@ class ZanDownloadTracker {
     // (resumed into it, its end is still to be told)
     if (entry.view.state == ZanDownloadState::kInProgress) entry.complete_toast_sent = false;
     effect.started = true;
+    effect.toast_held = true;
     effect.toast_message = FormatDownloadHoldToast(entry.view.filename, entry.view.note);
   }
   void MarkImmediatePush(int64_t now_ms, ZanDownloadEventEffect& effect) {

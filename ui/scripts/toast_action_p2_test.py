@@ -390,6 +390,7 @@ class ZanToastWidget {{
   std::string action_kind_;
   std::optional<int> action_tab_id_;
   base::OnceClosure on_action_;
+  bool notice_ = false;
   uint64_t show_generation_ = 0;
   OneShotTimer dismiss_timer_;
   base::CallbackListSubscription remote_fallback_sub_;
@@ -406,7 +407,8 @@ class ZanToastWidget {{
             int top_inset_dip = 0,
             std::string action_kind = std::string(),
             std::optional<int> action_tab_id = std::nullopt,
-            base::OnceClosure on_action = base::OnceClosure());
+            base::OnceClosure on_action = base::OnceClosure(),
+            bool notice = false);
   void Dismiss();
   void DismissActionToast();
   void DismissIfActionTab(int tab_id);

@@ -306,10 +306,16 @@ bool ZanShellView::ShowToast(const std::string& message) {
   return ShowActionToast(message, std::string(), 0, base::OnceClosure());
 }
 
+bool ZanShellView::ShowNoticeToast(const std::string& message) {
+  return ShowActionToast(message, std::string(), 0, base::OnceClosure(),
+                         /*notice=*/true);
+}
+
 bool ZanShellView::ShowActionToast(const std::string& message,
                                    const std::string& action_kind,
                                    int action_tab_id,
-                                   base::OnceClosure on_action) {
+                                   base::OnceClosure on_action,
+                                   bool notice) {
   if (!toast_ || message.empty()) {
     return false;
   }
@@ -329,7 +335,7 @@ bool ZanShellView::ShowActionToast(const std::string& message,
       action_kind.empty() ? std::nullopt : std::optional<int>(action_tab_id);
   return toast_->Show(anchor, message, GetFrameColorForBrowser(browser_),
                       adjacent_toolbar_height_, action_kind, tab_id,
-                      std::move(on_action));
+                      std::move(on_action), notice);
 }
 
 void ZanShellView::DismissActionToast() {
