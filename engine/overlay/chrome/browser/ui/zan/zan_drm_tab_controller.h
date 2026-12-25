@@ -16,6 +16,13 @@
 #include "chrome/browser/ui/zan/zan_drm_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_drm_tab_state.h"
 
+#if defined(__has_include) && __has_include("base/memory/raw_ptr_exclusion.h")
+#include "base/memory/raw_ptr_exclusion.h"
+#endif
+#ifndef RAW_PTR_EXCLUSION
+#define RAW_PTR_EXCLUSION
+#endif
+
 namespace zan {
 
 // One tab's Mixed DRM Tab controller (docs/mixed-drm-tab.md). It owns the
@@ -1158,7 +1165,7 @@ class DrmTabController final : public DrmContainerHostDelegate {
   }
 
   // See `DrmTabControllerClient` for who keeps it alive.
-  DrmTabControllerClient* const client_;
+  RAW_PTR_EXCLUSION DrmTabControllerClient* const client_;
   DrmTabStateMachine machine_;
   const bool is_otr_;
   const std::string profile_id_;

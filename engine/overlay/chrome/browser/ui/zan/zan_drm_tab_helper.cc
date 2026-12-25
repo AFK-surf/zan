@@ -1,0 +1,586 @@
+#include "chrome/browser/ui/zan/zan_drm_tab_helper.h"
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "base/command_line.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/time/time.h"
+#include "build/build_config.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "components/prefs/pref_registry_simple.h"
+#include "components/prefs/pref_service.h"
+#include "components/prefs/scoped_user_pref_update.h"
+#include "content/public/browser/media_session.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/navigation_throttle.h"
+#include "content/public/browser/navigation_throttle_registry.h"
+#include "content/public/browser/reload_type.h"
+#include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/restore_type.h"
+#include "content/public/browser/storage_partition.h"
+#include "content/public/browser/visibility.h"
+#include "content/public/browser/web_contents.h"
+#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+#include "net/cookies/canonical_cookie.h"
+#include "net/cookies/cookie_access_result.h"
+#include "net/cookies/cookie_constants.h"
+#include "net/cookies/cookie_options.h"
+#include "net/cookies/cookie_partition_key.h"
+#include "net/cookies/cookie_partition_key_collection.h"
+#include "net/cookies/cookie_util.h"
+#include "services/network/public/mojom/cookie_manager.mojom.h"
+#include "ui/base/page_transition_types.h"
+#include "ui/display/display.h"
+#include "ui/display/screen.h"
+#include "ui/gfx/geometry/rect.h"
+#include "url/gurl.h"
+#include "url/origin.h"
+
+#if BUILDFLAG(IS_WIN)
+#include "ui/views/widget/widget.h"
+#include "ui/views/win/hwnd_util.h"
+#endif
+
+namespace zan {
+namespace {
+
+DrmTabCounters& GlobalCounters() {
+  static DrmTabCounters counters;
+  return counters;
+}
+DrmPlatform CurrentDrmPlatform() {
+#if BUILDFLAG(IS_MAC)
+  return DrmPlatform::kMacOS;
+#elif BUILDFLAG(IS_WIN)
+  return DrmPlatform::kWindows;
+#elif BUILDFLAG(IS_LINUX)
+  return DrmPlatform::kLinux;
+#else
+  return DrmPlatform::kOther;
+#endif
+}
+DrmUrl GurlToDrmUrl(const GURL& gurl) {
+  if (!gurl.is_valid()) return DrmUrl{};
+  const std::string_view path = gurl.path();
+  return DrmUrl{.spec = gurl.spec(),
+                .scheme = std::string(gurl.scheme()),
+                .host = std::string(gurl.host()),
+                .path = path.empty() ? std::string("/") : std::string(path),
+                .query = std::string(gurl.query())};
+}
+DrmSameSite FromNetSameSite(net::CookieSameSite same_site) {
+  switch (same_site) {
+    case net::CookieSameSite::NO_RESTRICTION: return DrmSameSite::kNone;
+    case net::CookieSameSite::LAX_MODE: return DrmSameSite::kLax;
+    case net::CookieSameSite::STRICT_MODE: return DrmSameSite::kStrict;
+    case net::CookieSameSite::UNSPECIFIED: return DrmSameSite::kUnspecified;
+  }
+  return DrmSameSite::kUnspecified;
+}
+net::CookieSameSite ToNetSameSite(DrmSameSite same_site) {
+  switch (same_site) {
+    case DrmSameSite::kNone: return net::CookieSameSite::NO_RESTRICTION;
+    case DrmSameSite::kLax: return net::CookieSameSite::LAX_MODE;
+    case DrmSameSite::kStrict: return net::CookieSameSite::STRICT_MODE;
+    case DrmSameSite::kUnspecified: return net::CookieSameSite::UNSPECIFIED;
+  }
+  return net::CookieSameSite::UNSPECIFIED;
+}
+
+std::optional<DrmCookieRecord> CanonicalToDrmCookie(
+    const net::CanonicalCookie& cookie) {
+  DrmRawCookieFields raw;
+  raw.name = cookie.Name();
+  raw.value = cookie.Value();
+  raw.raw_domain = cookie.Domain();
+  raw.path = cookie.Path();
+  raw.is_persistent = cookie.IsPersistent();
+  raw.expires_unix_sec =
+      cookie.IsPersistent()
+          ? (cookie.ExpiryDate() - base::Time::UnixEpoch()).InSeconds()
+          : 0;
+  raw.secure = cookie.SecureAttribute();
+  raw.http_only = cookie.IsHttpOnly();
+  raw.same_site = FromNetSameSite(cookie.SameSite());
+  if (const auto& pk = cookie.PartitionKey()) {
+    raw.has_partition = true;
+    const GURL site_url = pk->site().GetURL();
+    raw.partition_is_opaque = pk->site().opaque() || pk->nonce().has_value();
+    raw.partition_scheme = std::string(site_url.scheme());
+    raw.partition_registrable_domain =
+        net::registry_controlled_domains::GetDomainAndRegistry(
+            site_url,
+            net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+    raw.partition_cross_site_ancestor = pk->IsThirdParty();
+  }
+  return DrmCookieFromChromiumFields(raw);
+}
+std::unique_ptr<net::CanonicalCookie> DrmToCanonicalCookie(
+    const DrmCookieRecord& cookie,
+    base::Time now) {
+  const auto raw = DrmChromiumFieldsFromCookie(cookie);
+  if (!raw) return nullptr;
+  std::optional<net::CookiePartitionKey> partition_key;
+  if (raw->has_partition) {
+    auto parsed = net::CookiePartitionKey::FromUntrustedInput(
+        "https://" + raw->partition_registrable_domain,
+        raw->partition_cross_site_ancestor);
+    if (!parsed.has_value()) return nullptr;
+    partition_key = std::move(parsed.value());
+  }
+  const base::Time expiry =
+      raw->is_persistent
+          ? base::Time::UnixEpoch() + base::Seconds(raw->expires_unix_sec)
+          : base::Time();
+  return net::CanonicalCookie::FromStorage(
+      raw->name, raw->value, raw->raw_domain, raw->path, now, expiry, now, now,
+      raw->secure, raw->http_only, ToNetSameSite(raw->same_site),
+      net::COOKIE_PRIORITY_DEFAULT, std::move(partition_key),
+      net::CookieSourceScheme::kSecure, 443, net::CookieSourceType::kOther,
+      net::CanonicalCookieFromStorageCallSite::kSqlitePersistentCookieStore);
+}
+Profile* ProfileFor(content::WebContents* wc) {
+  return wc ? Profile::FromBrowserContext(wc->GetBrowserContext()) : nullptr;
+}
+Profile* WritableProfile(content::WebContents* wc) {
+  Profile* p = ProfileFor(wc);
+  return (p && !p->IsOffTheRecord() && !p->ShutdownStarted()) ? p : nullptr;
+}
+network::mojom::CookieManager* CookieManagerFor(Profile* p) {
+  auto* part = p ? p->GetDefaultStoragePartition() : nullptr;
+  return part ? part->GetCookieManagerForBrowserProcess() : nullptr;
+}
+void MarkInactive(content::WebContents* wc) {
+  if (auto* h = wc ? ZanDrmTabHelper::FromWebContents(wc) : nullptr)
+    h->SetActiveInStrip(false);
+}
+void AppendCanonicalDomains(const PrefService* prefs,
+                            const char* pref_name,
+                            std::vector<std::string>& out) {
+  if (!prefs || !prefs->FindPreference(pref_name)) return;
+  for (const base::Value& item : prefs->GetList(pref_name)) {
+    if (item.is_string() && IsCanonicalDrmDomain(item.GetString()))
+      out.push_back(item.GetString());
+  }
+}
+
+class DrmNavigationThrottle final : public content::NavigationThrottle {
+ public:
+  explicit DrmNavigationThrottle(content::NavigationThrottleRegistry& registry)
+      : content::NavigationThrottle(registry) {}
+  DrmNavigationThrottle(const DrmNavigationThrottle&) = delete;
+  DrmNavigationThrottle& operator=(const DrmNavigationThrottle&) = delete;
+  ~DrmNavigationThrottle() override = default;
+
+  ThrottleCheckResult WillStartRequest() override { return CheckNavigation(); }
+  ThrottleCheckResult WillRedirectRequest() override {
+    return CheckNavigation();
+  }
+  const char* GetNameForLogging() override {
+    return "ZanDrmNavigationThrottle";
+  }
+
+ private:
+  ThrottleCheckResult CheckNavigation() {
+    content::NavigationHandle* handle = navigation_handle();
+    if (!handle || !handle->IsInPrimaryMainFrame()) return PROCEED;
+    content::WebContents* wc = handle->GetWebContents();
+    auto* helper = wc ? ZanDrmTabHelper::FromWebContents(wc) : nullptr;
+    if (!helper) return PROCEED;
+    const uint64_t nav_id = static_cast<uint64_t>(handle->GetNavigationId());
+    const bool is_reload = handle->GetReloadType() != content::ReloadType::NONE;
+    const bool is_restore =
+        handle->GetRestoreType() != content::RestoreType::kNotRestored;
+    if (!helper->ShouldThrottleAskController(
+            nav_id, handle->IsRendererInitiated(), handle->IsHistory(),
+            is_reload, is_restore))
+      return PROCEED;
+    return helper->OnNavigationRequested(GurlToDrmUrl(handle->GetURL()))
+               ? CANCEL_AND_IGNORE
+               : PROCEED;
+  }
+};
+
+}  // namespace
+
+void RegisterDrmTabProfilePrefs(PrefRegistrySimple* registry) {
+  if (!registry) return;
+  registry->RegisterBooleanPref(kDrmTabEnabledPref, false);
+  registry->RegisterBooleanPref(kDrmTabAutoDedicatedPref, true);
+  registry->RegisterBooleanPref(kDrmTabAutoEmePref, false);
+  registry->RegisterListPref(kDrmTabAllowlistPref);
+  registry->RegisterListPref(kDrmTabDenylistPref);
+}
+bool IsDrmTabEnabled(Profile* profile) {
+  if (const auto* cmd = base::CommandLine::ForCurrentProcess();
+      cmd && cmd->HasSwitch(kDrmTabSwitch))
+    return true;
+  const PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+  return prefs && prefs->FindPreference(kDrmTabEnabledPref) &&
+         prefs->GetBoolean(kDrmTabEnabledPref);
+}
+DrmRoutingConfig DrmRoutingConfigFromPrefs(Profile* profile) {
+  DrmRoutingConfig cfg;
+  cfg.enabled = IsDrmTabEnabled(profile);
+  const PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+  if (!prefs) return cfg;
+  if (prefs->FindPreference(kDrmTabAutoDedicatedPref))
+    cfg.auto_switch_dedicated_domains =
+        prefs->GetBoolean(kDrmTabAutoDedicatedPref);
+  if (prefs->FindPreference(kDrmTabAutoEmePref))
+    cfg.auto_switch_on_demand_eme = prefs->GetBoolean(kDrmTabAutoEmePref);
+  AppendCanonicalDomains(prefs, kDrmTabAllowlistPref, cfg.user_allowlist);
+  AppendCanonicalDomains(prefs, kDrmTabDenylistPref, cfg.user_denylist);
+  return cfg;
+}
+const DrmTabCounters& GetDrmTabCounters() { return GlobalCounters(); }
+WEB_CONTENTS_USER_DATA_KEY_IMPL(ZanDrmTabHelper);
+ZanDrmTabHelper::ZanDrmTabHelper(content::WebContents* contents)
+    : content::WebContentsObserver(contents),
+      content::WebContentsUserData<ZanDrmTabHelper>(*contents),
+      parking_mute_(contents->IsAudioMuted()),
+      shown_tracker_(
+          contents->GetVisibility() != content::Visibility::HIDDEN,
+          contents->GetVisibility() == content::Visibility::HIDDEN) {
+  ++GlobalCounters().helpers_created;
+  ++GlobalCounters().helpers_alive;
+  Profile* profile = ProfileFor(contents);
+  const bool is_otr = !profile || profile->IsOffTheRecord();
+  const std::string raw_key =
+      profile ? profile->GetPath().BaseName().AsUTF8Unsafe() : std::string();
+  controller_ = std::make_unique<DrmTabController>(
+      this, CurrentDrmPlatform(), /*system_drm_available=*/false, is_otr,
+      DrmProfileIdFromKey(is_otr, raw_key), DrmRoutingConfigFromPrefs(profile),
+      shown_tracker_.shown());
+  controller_->OnTabMutedChanged(contents->IsAudioMuted());
+  RefreshSnapshot();
+}
+ZanDrmTabHelper::~ZanDrmTabHelper() {
+  activation_timer_.Stop();
+  controller_.reset();
+  if (GlobalCounters().helpers_alive > 0) --GlobalCounters().helpers_alive;
+}
+void ZanDrmTabHelper::OnUserToggleMute(bool muted) {
+  if (parking_mute_.parked()) {
+    parking_mute_.SetUserMutedWhileParked(muted);
+    if (controller_) controller_->OnTabMutedChanged(muted);
+    return;
+  }
+  if (web_contents()) web_contents()->SetAudioMuted(muted);
+}
+void ZanDrmTabHelper::SetActiveInStrip(bool active) {
+  if (const auto next = shown_tracker_.SetActiveInStrip(active);
+      next.has_value() && controller_)
+    controller_->OnTabShownChanged(*next);
+}
+void ZanDrmTabHelper::DidStartNavigation(content::NavigationHandle* handle) {
+  if (!handle || !handle->IsInPrimaryMainFrame()) return;
+  nav_tracker_.OnNavigationStarted(
+      static_cast<uint64_t>(handle->GetNavigationId()));
+}
+void ZanDrmTabHelper::DidFinishNavigation(content::NavigationHandle* handle) {
+  if (!handle || !handle->IsInPrimaryMainFrame()) return;
+  const uint64_t nav_id = static_cast<uint64_t>(handle->GetNavigationId());
+  if (!handle->HasCommitted()) {
+    nav_tracker_.OnNavigationFinished(nav_id);
+    return;
+  }
+  const DrmNavigationSource source = nav_tracker_.ClassifyCommittedNavigation(
+      nav_id, handle->IsRendererInitiated(), handle->HasUserGesture());
+  if (controller_)
+    controller_->OnChromiumNavigationCommitted(GurlToDrmUrl(handle->GetURL()),
+                                               source);
+}
+void ZanDrmTabHelper::DidUpdateAudioMutingState(bool muted) {
+  const DrmMuteEventAction action = parking_mute_.OnChromiumMuteChanged(muted);
+  if (action.reassert_park_mute && web_contents()) {
+    DrmParkingMuteState::ScopedApply guard(&parking_mute_);
+    web_contents()->SetAudioMuted(true);
+  }
+  if (action.forward_to_controller && controller_)
+    controller_->OnTabMutedChanged(action.controller_muted);
+}
+void ZanDrmTabHelper::OnVisibilityChanged(content::Visibility visibility) {
+  const bool hidden = visibility == content::Visibility::HIDDEN;
+  if (const auto next = shown_tracker_.SetVisibilityHidden(hidden);
+      next.has_value() && controller_)
+    controller_->OnTabShownChanged(*next);
+}
+void ZanDrmTabHelper::WebContentsDestroyed() {
+  activation_timer_.Stop();
+  nav_tracker_.Reset();
+  if (controller_) {
+    controller_->OnTabClosed();
+    controller_.reset();
+  }
+}
+std::unique_ptr<DrmContainerHost> ZanDrmTabHelper::CreateDrmContainerHost(
+    DrmContainerBackend) {
+  ++counters_.containers_created;
+  ++GlobalCounters().containers_created;
+  return nullptr;
+}
+void* ZanDrmTabHelper::GetDrmNativeParentView() {
+  if (!web_contents()) return nullptr;
+#if BUILDFLAG(IS_MAC)
+  return DrmMacNativeViewHandle(web_contents()->GetNativeView());
+#elif BUILDFLAG(IS_WIN)
+  return views::HWNDForNativeWindow(web_contents()->GetTopLevelNativeWindow());
+#else
+  return nullptr;
+#endif
+}
+DrmContainerBounds ZanDrmTabHelper::GetDrmContainerBounds() {
+  DrmContainerBounds bounds;
+  if (!web_contents()) return bounds;
+  const gfx::Rect rect = web_contents()->GetContainerBounds();
+  bounds.width = rect.width();
+  bounds.height = rect.height();
+#if BUILDFLAG(IS_WIN)
+  auto* widget = views::Widget::GetWidgetForNativeWindow(
+      web_contents()->GetTopLevelNativeWindow());
+  if (!widget) return DrmContainerBounds{};
+  const gfx::Rect client = widget->GetClientAreaBoundsInScreen();
+  bounds.x = rect.x() - client.x();
+  bounds.y = rect.y() - client.y();
+#endif
+  if (display::Screen* screen = display::Screen::Get()) {
+    bounds.device_scale_factor =
+        screen->GetDisplayNearestView(web_contents()->GetNativeView())
+            .device_scale_factor();
+  }
+  return bounds;
+}
+void ZanDrmTabHelper::DeleteDrmContainerHostSoon(
+    std::unique_ptr<DrmContainerHost> host) {
+  if (host)
+    base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
+        FROM_HERE, std::move(host));
+}
+void ZanDrmTabHelper::ScheduleDrmActivationTimeout(uint64_t generation) {
+  activation_timer_.Start(
+      FROM_HERE, base::Seconds(kDrmActivationTimeoutSec),
+      base::BindOnce(&ZanDrmTabHelper::OnActivationTimeoutFired,
+                     weak_factory_.GetWeakPtr(), generation));
+}
+DrmUrl ZanDrmTabHelper::CanonicalizeDrmUrl(std::string_view url) {
+  return GurlToDrmUrl(GURL(url));
+}
+void ZanDrmTabHelper::SetChromiumPageParked(bool parked) {
+  const DrmParkMuteAction action = parking_mute_.SetParked(parked);
+  if (!action.apply_chromium_mute && !action.stop_and_suspend) return;
+  ++counters_.park_transitions;
+  if (!web_contents()) return;
+  if (action.stop_and_suspend) {
+    web_contents()->Stop();
+    if (auto* session = content::MediaSession::GetIfExists(web_contents()))
+      session->Suspend(content::MediaSession::SuspendType::kSystem);
+  }
+  if (action.apply_chromium_mute) {
+    DrmParkingMuteState::ScopedApply guard(&parking_mute_);
+    web_contents()->SetAudioMuted(action.chromium_muted);
+  }
+}
+void ZanDrmTabHelper::LoadUrlInChromium(const DrmUrl& url) {
+  if (!web_contents()) return;
+  const DrmUrl leaving_from =
+      last_container_url_.is_https()
+          ? last_container_url_
+          : GurlToDrmUrl(web_contents()->GetLastCommittedURL());
+  const DrmLeavingLoadPlan plan = PlanDrmLeavingLoad(url, leaving_from);
+  if (!plan.valid) return;
+  content::NavigationController::LoadURLParams params(GURL(plan.target_spec));
+  params.is_renderer_initiated = plan.is_renderer_initiated;
+  params.has_user_gesture = plan.has_user_gesture;
+  params.transition_type = ui::PAGE_TRANSITION_LINK;
+  params.initiator_origin =
+      plan.initiator_spec.empty()
+          ? url::Origin()
+          : url::Origin::Create(GURL(plan.initiator_spec));
+  DrmInFlightNavTracker::ScopedLeavingLoad scope(&nav_tracker_);
+  ++counters_.leaving_loads_sent;
+  if (auto h = web_contents()->GetController().LoadURLWithParams(params))
+    nav_tracker_.MarkLeavingLoad(static_cast<uint64_t>(h->GetNavigationId()));
+}
+bool ZanDrmTabHelper::DrmPageAreaHasKeyboard() {
+  auto* view =
+      web_contents() ? web_contents()->GetRenderWidgetHostView() : nullptr;
+  return view && view->HasFocus();
+}
+void ZanDrmTabHelper::RunDrmHostShortcut(DrmHostShortcut shortcut) {
+  ++counters_.shortcuts_run;
+  if (on_shortcut_) on_shortcut_.Run(shortcut);
+}
+
+void ZanDrmTabHelper::ReadProfileCookies(
+    const DrmUrl& url,
+    std::function<void(DrmCookieList)> callback) {
+  ++counters_.cookies_read_calls;
+  auto* manager = CookieManagerFor(WritableProfile(web_contents()));
+  const GURL target(url.spec);
+  if (!manager || !target.is_valid()) return;
+  manager->GetCookieList(
+      target, net::CookieOptions::MakeAllInclusive(),
+      net::CookiePartitionKeyCollection::ContainsAll(),
+      base::BindOnce(
+          [](std::function<void(DrmCookieList)> cb,
+             const net::CookieAccessResultList& included,
+             const net::CookieAccessResultList&) {
+            DrmCookieList out;
+            out.reserve(included.size());
+            for (const auto& entry : included) {
+              if (auto rec = CanonicalToDrmCookie(entry.cookie))
+                out.push_back(std::move(*rec));
+            }
+            if (cb) cb(std::move(out));
+          },
+          std::move(callback)));
+}
+void ZanDrmTabHelper::WriteProfileCookies(const DrmUrl& url,
+                                          const DrmCookieList& set,
+                                          const DrmCookieList& gone) {
+  ++counters_.cookies_write_calls;
+  Profile* profile = WritableProfile(web_contents());
+  auto* manager = CookieManagerFor(profile);
+  if (!manager) return;
+  const base::Time now = base::Time::Now();
+  const net::CookieOptions options = net::CookieOptions::MakeAllInclusive();
+  for (const DrmCookieRecord& cookie : set) {
+    if (auto cc = DrmToCanonicalCookie(cookie, now)) {
+      const GURL src = net::cookie_util::SimulatedCookieSource(*cc, "https");
+      manager->SetCanonicalCookie(*cc, src, options, base::DoNothing());
+    }
+  }
+  const GURL target(url.spec);
+  if (gone.empty() || !target.is_valid()) return;
+  manager->GetCookieList(
+      target, options, net::CookiePartitionKeyCollection::ContainsAll(),
+      base::BindOnce(
+          [](base::WeakPtr<Profile> weak_profile, DrmCookieList to_delete,
+             const net::CookieAccessResultList& included,
+             const net::CookieAccessResultList&) {
+            if (!weak_profile || weak_profile->ShutdownStarted()) return;
+            auto* mgr = CookieManagerFor(weak_profile.get());
+            if (!mgr) return;
+            for (const auto& entry : included) {
+              const auto rec = CanonicalToDrmCookie(entry.cookie);
+              if (rec && DrmCookieMatchesAny(*rec, to_delete))
+                mgr->DeleteCanonicalCookie(entry.cookie, base::DoNothing());
+            }
+          },
+          profile->GetWeakPtr(), gone));
+}
+int64_t ZanDrmTabHelper::NowUnixSec() {
+  return (base::Time::Now() - base::Time::UnixEpoch()).InSeconds();
+}
+void ZanDrmTabHelper::PersistDrmAutoSwitchOnEme() {
+  Profile* profile = WritableProfile(web_contents());
+  PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+  if (prefs && prefs->FindPreference(kDrmTabAutoEmePref))
+    prefs->SetBoolean(kDrmTabAutoEmePref, true);
+}
+void ZanDrmTabHelper::PersistDrmDenylistDomain(std::string_view domain) {
+  if (!IsCanonicalDrmDomain(domain)) return;
+  Profile* profile = WritableProfile(web_contents());
+  PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+  if (!prefs || !prefs->FindPreference(kDrmTabDenylistPref)) return;
+  ScopedListPrefUpdate update(prefs, kDrmTabDenylistPref);
+  const std::string entry(domain);
+  for (const base::Value& existing : *update)
+    if (existing.is_string() && existing.GetString() == entry) return;
+  update->Append(entry);
+}
+void ZanDrmTabHelper::ShowDrmPrompt(const DrmPromptRequest& request) {
+  ++counters_.prompts_shown;
+  active_prompt_ = request;
+  RefreshSnapshot();
+}
+void ZanDrmTabHelper::HideDrmPrompt() {
+  ++counters_.prompts_hidden;
+  active_prompt_.reset();
+  RefreshSnapshot();
+}
+void ZanDrmTabHelper::OnDrmDisplayStateChanged() {
+  if (controller_ && controller_->display_state().in_container) {
+    const DrmUrl current =
+        CanonicalizeDrmUrl(controller_->display_state().navigation.url);
+    if (current.is_https()) last_container_url_ = current;
+  }
+  RefreshSnapshot();
+}
+void ZanDrmTabHelper::OnActivationTimeoutFired(uint64_t generation) {
+  ++counters_.activations_timed_out;
+  if (controller_) controller_->OnDrmActivationTimeout(generation);
+}
+void ZanDrmTabHelper::RefreshSnapshot() {
+  if (!controller_) return;
+  snapshot_ =
+      BuildDrmDisplaySnapshot(controller_->display_state(), active_prompt_);
+  if (on_display_changed_) on_display_changed_.Run();
+}
+void MaybeAddDrmNavigationThrottle(
+    content::NavigationThrottleRegistry& registry) {
+  content::NavigationHandle& handle = registry.GetNavigationHandle();
+  if (!handle.IsInPrimaryMainFrame()) return;
+  content::WebContents* wc = handle.GetWebContents();
+  if (!wc || !ZanDrmTabHelper::FromWebContents(wc)) return;
+  ++GlobalCounters().throttles_added;
+  registry.AddThrottle(std::make_unique<DrmNavigationThrottle>(registry));
+}
+ZanDrmTabStripObserver::ZanDrmTabStripObserver(TabStripModel* model)
+    : model_(model) {
+  if (!model_) return;
+  model_->AddObserver(this);
+  const int active_index = model_->active_index();
+  for (int i = 0; i < model_->count(); ++i)
+    AttachIfEnabled(model_->GetWebContentsAt(i), i == active_index);
+}
+ZanDrmTabStripObserver::~ZanDrmTabStripObserver() = default;
+void ZanDrmTabStripObserver::OnTabStripModelDestroyed(
+    TabStripModel* tab_strip_model) {
+  if (tab_strip_model == model_) model_ = nullptr;
+}
+void ZanDrmTabStripObserver::AttachIfEnabled(content::WebContents* contents,
+                                             bool active_in_strip) {
+  if (!contents) return;
+  auto* helper = ZanDrmTabHelper::FromWebContents(contents);
+  if (!helper) {
+    if (!IsDrmTabEnabled(ProfileFor(contents))) return;
+    ZanDrmTabHelper::CreateForWebContents(contents);
+    helper = ZanDrmTabHelper::FromWebContents(contents);
+  }
+  if (helper) helper->SetActiveInStrip(active_in_strip);
+}
+void ZanDrmTabStripObserver::OnTabStripModelChanged(
+    TabStripModel* tab_strip_model,
+    const TabStripModelChange& change,
+    const TabStripSelectionChange& selection) {
+  content::WebContents* active_wc =
+      tab_strip_model ? tab_strip_model->GetActiveWebContents() : nullptr;
+  if (change.type() == TabStripModelChange::kInserted) {
+    for (const auto& item : change.GetInsert()->contents)
+      AttachIfEnabled(item.contents, item.contents == active_wc);
+  } else if (change.type() == TabStripModelChange::kReplaced) {
+    auto* rep = change.GetReplace();
+    MarkInactive(rep->old_contents);
+    AttachIfEnabled(rep->new_contents, rep->new_contents == active_wc);
+  }
+  if (selection.active_tab_changed()) {
+    MarkInactive(selection.old_contents);
+    if (selection.new_contents) AttachIfEnabled(selection.new_contents, true);
+  }
+  if (change.type() == TabStripModelChange::kRemoved) {
+    for (const auto& removed : change.GetRemove()->contents)
+      MarkInactive(removed.contents);
+  }
+}
+
+}  // namespace zan
