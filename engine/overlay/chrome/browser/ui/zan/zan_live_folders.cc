@@ -8,6 +8,7 @@
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/hash/hash.h"
+#include "base/i18n/icu_string_conversions.h"
 #include "base/json/json_reader.h"
 #include "base/strings/escape.h"
 #include "base/strings/string_number_conversions.h"
@@ -19,11 +20,13 @@
 #include "chrome/browser/ui/zan/zan_member_restore.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "content/public/browser/network_service_instance.h"
 #include "content/public/browser/storage_partition.h"
 #include "net/base/net_errors.h"
 #include "net/base/url_util.h"
 #include "net/cookies/site_for_cookies.h"
 #include "net/http/http_request_headers.h"
+#include "net/http/http_response_headers.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "net/url_request/redirect_info.h"
 #include "services/data_decoder/public/cpp/data_decoder.h"
@@ -121,7 +124,8 @@ std::string ChildText(const base::Value& element, const std::string& tag) {
   return text;
 }
 
-std::string OneLine(const std::u16string& text) {
+std::string OneLine(std::u16string text) {
+  std::erase_if(text, IsBidiControl);
   std::string line;
   base::TruncateUTF8ToByteSize(
       base::UTF16ToUTF8(base::CollapseWhitespace(
@@ -212,6 +216,29 @@ bool IsAllowedLiveTarget(const LiveSource& source, const GURL& target) {
     return ZanFaviconFetcher::IsAllowedRemoteTarget(target, source.url);
   }
   return true;
+}
+
+// A feed as UTF-8, which its reader takes alone: one in another encoding (GBK,
+// Shift_JIS) out of what it says it is in, else what its answer does
+// (`charset`). Nothing where neither is so.
+std::optional<std::string> Utf8Feed(std::string body,
+                                    const std::string& charset) {
+  if (base::IsStringUTF8AllowingNoncharacters(body)) {
+    return body;
+  }
+  const XmlDeclaration said = ReadXmlDeclaration(body);
+  // (without that line, which would not be so of it any more)
+  const std::string_view text = std::string_view(body).substr(said.length);
+  for (const std::string& name : {said.encoding, charset}) {
+    std::u16string read;
+    if (!name.empty() &&
+        base::CodepageToUTF16(text, name.c_str(),
+                              base::OnStringConversionError::SUBSTITUTE,
+                              &read)) {
+      return base::UTF16ToUTF8(read);
+    }
+  }
+  return std::nullopt;
 }
 
 base::DictValue LiveState(base::Time now, bool failed) {
@@ -408,6 +435,15 @@ ZanLiveFolders::ZanLiveFolders(Profile* profile)
     : profile_(profile),
       profile_id_(profile->GetPath().BaseName().AsUTF8Unsafe()) {
   observation_.Observe(profile);
+  network::NetworkConnectionTracker* network =
+      content::GetNetworkConnectionTracker();
+  network_observation_.Observe(network);
+  auto type = net::NetworkChangeNotifier::CONNECTION_UNKNOWN;
+  if (network->GetConnectionType(
+          &type, base::BindOnce(&ZanLiveFolders::OnConnectionChanged,
+                                weak_factory_.GetWeakPtr()))) {
+    offline_ = type == net::NetworkChangeNotifier::CONNECTION_NONE;
+  }
 }
 
 ZanLiveFolders::~ZanLiveFolders() = default;
@@ -418,7 +454,19 @@ void ZanLiveFolders::OnProfileWillBeDestroyed(Profile* /*profile*/) {
   requests_.clear();
   folders_.clear();
   observation_.Reset();
+  network_observation_.Reset();
   profile_ = nullptr;
+}
+
+void ZanLiveFolders::OnConnectionChanged(
+    net::NetworkChangeNotifier::ConnectionType type) {
+  offline_ = type == net::NetworkChangeNotifier::CONNECTION_NONE;
+  if (!offline_) {
+    for (auto& [id, folder] : folders_) {
+      LiveRunOnline(folder.run);
+    }
+  }
+  FetchDue();
 }
 
 void ZanLiveFolders::Sync(const base::ListValue& folders) {
@@ -442,24 +490,31 @@ void ZanLiveFolders::Sync(const base::ListValue& folders) {
         was != folders_.end() && was->second.source == source
             ? std::optional<LiveFolderRun>(was->second.run)
             : std::nullopt);
+    entry.failed = state && state->FindBool("failed").value_or(false);
+    if (const base::ListValue* items = folder->FindList("items")) {
+      entry.items = items->Clone();
+    }
   }
   folders_ = std::move(next);
   FetchDue();
 }
 
 void ZanLiveFolders::FetchDue() {
-  // (a window opened reads the folders, which comes here again)
-  if (!profile_ || !HasOpenNormalBrowser(
+  // (a window opened reads the folders, and comes here again)
+  if (!profile_ ||
+      !HasOpenNormalBrowser(
                        ProfileBrowserCollection::GetForProfile(profile_))) {
     timer_.Stop();
     return;
   }
   const int64_t now = base::Time::Now().InMillisecondsSinceUnixEpoch();
   std::vector<std::string> due;
+  size_t running = 0;
   std::optional<int64_t> next;
   for (const auto& [id, folder] : folders_) {
     const std::optional<int64_t> at = NextLiveFetch(folder.run, now);
     if (!at) {
+      ++running;
       continue;
     }
     if (*at <= now) {
@@ -476,8 +531,9 @@ void ZanLiveFolders::FetchDue() {
   } else {
     timer_.Stop();
   }
+  due.resize(LiveFetchesToStart(due.size(), running));
   for (const std::string& id : due) {
-    FetchFolder(id);
+    FetchFolder(id, offline_);
   }
 }
 
@@ -487,15 +543,15 @@ bool ZanLiveFolders::Refresh(const std::string& folder_id) {
     return false;
   }
   if (!it->second.run.fetching) {
-    FetchFolder(folder_id);
+    FetchFolder(folder_id, /*offline=*/false);
   }
   return true;
 }
 
-void ZanLiveFolders::FetchFolder(const std::string& folder_id) {
+void ZanLiveFolders::FetchFolder(const std::string& folder_id, bool offline) {
   Folder& folder = folders_[folder_id];
-  folder.run = {base::Time::Now().InMillisecondsSinceUnixEpoch(),
-                /*fetching=*/true};
+  BeginLiveRun(folder.run, base::Time::Now().InMillisecondsSinceUnixEpoch(),
+               offline);
   const LiveSource source = folder.source;
   Fetch(source, base::BindOnce(&ZanLiveFolders::OnFetched,
                                weak_factory_.GetWeakPtr(), folder_id, source));
@@ -508,7 +564,13 @@ void ZanLiveFolders::OnFetched(const std::string& folder_id,
   if (it == folders_.end() || it->second.source != source) {
     return;  // Deleted, or another feed's, meanwhile.
   }
-  it->second.run.fetching = false;
+  Folder& folder = it->second;
+  if (!EndLiveRun(folder.run, !feed, offline_) ||
+      !LiveFetchChanges(!feed, folder.failed,
+                        feed && feed->items == folder.items)) {
+    FetchDue();
+    return;
+  }
   // Only a folder still saved is written to, and only these of its fields. A
   // feed that cannot be read leaves what the folder has.
   base::DictValue fields;
@@ -644,8 +706,17 @@ void ZanLiveFolders::OnBody(uint64_t fetch_id,
     }
     it->second->final_url = found;
   }
+  std::string charset;
+  if (const network::mojom::URLResponseHead* head =
+          it->second->loader->ResponseInfo();
+      head && head->headers) {
+    head->headers->GetCharset(&charset);
+  }
   it->second->loader.reset();
-  if (!body || !base::IsStringUTF8AllowingNoncharacters(*body)) {
+  if (body) {
+    body = Utf8Feed(std::move(*body), charset);
+  }
+  if (!body) {
     OnParsed(fetch_id, std::nullopt);
     return;
   }

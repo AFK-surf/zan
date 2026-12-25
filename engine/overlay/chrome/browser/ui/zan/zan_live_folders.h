@@ -18,6 +18,8 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_observer.h"
 #include "chrome/browser/ui/zan/zan_live_folder_policy.h"
+#include "net/base/network_change_notifier.h"
+#include "services/network/public/cpp/network_connection_tracker.h"
 #include "url/gurl.h"
 
 namespace net {
@@ -93,8 +95,10 @@ base::ListValue DismissedLiveItems(const base::DictValue& folder,
 
 // Keeps the live folders of a Profile up to date while a window of it is open,
 // whichever window that is. Not for a Profile off the record.
-class ZanLiveFolders : public base::SupportsUserData::Data,
-                       public ProfileObserver {
+class ZanLiveFolders
+    : public base::SupportsUserData::Data,
+      public ProfileObserver,
+      public network::NetworkConnectionTracker::NetworkConnectionObserver {
  public:
   using FeedCallback = base::OnceCallback<void(std::optional<LiveFeed>)>;
 
@@ -114,14 +118,22 @@ class ZanLiveFolders : public base::SupportsUserData::Data,
   // ProfileObserver:
   void OnProfileWillBeDestroyed(Profile* profile) override;
 
+  // network::NetworkConnectionTracker::NetworkConnectionObserver:
+  void OnConnectionChanged(
+      net::NetworkChangeNotifier::ConnectionType type) override;
+
  private:
   struct Folder {
     LiveSource source;
     LiveFolderRun run;
+    // As its record says.
+    base::ListValue items;
+    bool failed = false;
   };
 
   void FetchDue();
-  void FetchFolder(const std::string& folder_id);
+  // `offline`: see BeginLiveRun.
+  void FetchFolder(const std::string& folder_id, bool offline);
   void OnFetched(const std::string& folder_id,
                  const LiveSource& source,
                  std::optional<LiveFeed> feed);
@@ -142,7 +154,13 @@ class ZanLiveFolders : public base::SupportsUserData::Data,
   uint64_t last_fetch_id_ = 0;
   // (goes by the clock on the wall: a computer woken fetches what fell due)
   base::WallClockTimer timer_;
+  // (a hint: a fetch that fails then by itself does not count)
+  bool offline_ = false;
   base::ScopedObservation<Profile, ProfileObserver> observation_{this};
+  base::ScopedObservation<
+      network::NetworkConnectionTracker,
+      network::NetworkConnectionTracker::NetworkConnectionObserver>
+      network_observation_{this};
   base::WeakPtrFactory<ZanLiveFolders> weak_factory_{this};
 };
 
