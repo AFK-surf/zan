@@ -10,6 +10,7 @@ set -euo pipefail
 # what changed cannot be told, the long form is due. (Before anything below that needs the toolchain or the pins:
 # the classifier runs this on Linux.)
 LEAK_LONG_PATHS='^(ui/deps\.env|ui/packages/(zan_shell|shell_ui)/pion\.(toml|lock)|ui/packages/zan_shell/src/(entry\.pion|diagnostics\.pion|zan_invar_bridge\.c)|ui/packages/frame_log/.*|engine/overlay/chrome/browser/ui/zan/zan_invar_abi\.h|ui/scripts/(appkit_leak_gate\.m|appkit_leak_judge\.h|verify-native-ui\.sh)|\.github/workflows/ci\.yml)$'
+LEAK_SELF_CHECK_PATHS='^(ui/scripts/(appkit_leak_gate\.m|appkit_leak_judge\.h|verify-native-ui\.sh))$'
 # Internal classifier input only. Require the whole producer stream, at least
 # one path and a final empty record. A missing answer keeps the gate due.
 if [[ "${1:-}" == --leak-long-from-diff ]]; then
@@ -32,21 +33,28 @@ if [[ "${1:-}" == --leak-long-from-diff ]]; then
 fi
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-leak_long_due() { # <base> [<head>]: what changed since <base>, to <head> or else in the tree as it stands
-  local changed path due=1
+diff_matches_paths() { # <regex> <label> <base> [<head>]: whether changed paths match <regex>
+  local regex="$1" label="$2" changed path due=1
+  shift 2
   changed="$(mktemp)"
   # -z: the paths as they are, each ended by a NUL (without it git quotes one that is not plain ASCII, and no
   # quoted path is one of these).
   if ! git -C "$ROOT" diff -z --name-only --no-renames "$@" >"$changed"; then
     rm -f "$changed"
-    echo "leak gate: what changed cannot be told (git diff $* failed), so the long form is due" >&2
+    echo "$label: what changed cannot be told (git diff $* failed), so it is due" >&2
     return 0
   fi
   while IFS= read -r -d '' path; do
-    if [[ "$path" =~ $LEAK_LONG_PATHS ]]; then due=0; break; fi
+    if [[ "$path" =~ $regex ]]; then due=0; break; fi
   done <"$changed"
   rm -f "$changed"
   return "$due"
+}
+leak_long_due() { # <base> [<head>]: what changed since <base>, to <head> or else in the tree as it stands
+  diff_matches_paths "$LEAK_LONG_PATHS" "leak gate" "$@"
+}
+leak_self_check_due() { # <base> [<head>]: what changed since <base>, to <head> or else in the tree as it stands
+  diff_matches_paths "$LEAK_SELF_CHECK_PATHS" "leak gate self-check" "$@"
 }
 if [ "${1:-}" = "--leak-long-not-due" ]; then
   if [ -z "${2:-}" ]; then echo "usage: verify-native-ui.sh --leak-long-not-due <base> [<head>]" >&2; exit 2; fi
@@ -600,19 +608,82 @@ PY
   #    clear of can sink a 400-round one under its limit. Both run in the same process for each surface
   #    (ZAN_LEAK_BOTH=1): the short form first, then the long one on the same warm window. ZAN_LEAK_LONG=1 or 0 says
   #    so outright (CI does, from its changed paths).
-  LEAK_LONG="${ZAN_LEAK_LONG:-}"
-  if [ -z "$LEAK_LONG" ]; then
-    if BASE="$(git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null)"; then
-      if leak_long_due "$BASE"; then LEAK_LONG=1; else LEAK_LONG=0; fi
-    else
-      echo "leak gate: what this branch changes cannot be told (no merge base with origin/main), so the long form runs" >&2
-      LEAK_LONG=1
+  #    ZAN_LEAK_SELF_CHECK (0 or 1) overrides whether the 14 appkit_leak_gate self-checks run; when unset, they run
+  #    on workflow_dispatch (including release.yml dry-runs on main), when origin/main diff hits LEAK_SELF_CHECK_PATHS,
+  #    or (without a merge-base) when LEAK_LONG=1.
+  #    ZAN_LEAK_GATE (0 or 1) overrides whether phys_footprint measurement runs; when unset, pull_request/merge_group/push
+  #    default to LEAK_LONG (skipping noisy short-only VM runs on routine UI changes while still compiling
+  #    appkit_leak_gate.m), while schedule, workflow_dispatch (including release.yml), and local runs default to 1.
+  resolve_leak_gate_policy() {
+    LEAK_LONG="${ZAN_LEAK_LONG:-}"
+    local base="" has_base=""
+    if [ -z "$LEAK_LONG" ] || { [ -z "${ZAN_LEAK_SELF_CHECK:-}" ] && [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]; }; then
+      if base="$(git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null)"; then
+        has_base=1
+      else
+        has_base=0
+      fi
     fi
-  fi
-  if [ "$LEAK_LONG" != "0" ] && [ "$LEAK_LONG" != "1" ]; then
-    echo "ERROR: ZAN_LEAK_LONG=$LEAK_LONG is not 0 or 1" >&2
-    exit 1
-  fi
+    if [ -z "$LEAK_LONG" ]; then
+      if [ "$has_base" = "1" ]; then
+        if leak_long_due "$base"; then LEAK_LONG=1; else LEAK_LONG=0; fi
+      else
+        echo "leak gate: what this branch changes cannot be told (no merge base with origin/main), so the long form runs" >&2
+        LEAK_LONG=1
+      fi
+    fi
+    if [ "$LEAK_LONG" != "0" ] && [ "$LEAK_LONG" != "1" ]; then
+      echo "ERROR: ZAN_LEAK_LONG=$LEAK_LONG is not 0 or 1" >&2
+      exit 1
+    fi
+
+    LEAK_SELF_CHECK="${ZAN_LEAK_SELF_CHECK:-}"
+    LEAK_SELF_CHECK_REASON=""
+    if [ -z "$LEAK_SELF_CHECK" ]; then
+      if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+        LEAK_SELF_CHECK=1
+      elif [ "$has_base" = "1" ]; then
+        if leak_self_check_due "$base"; then
+          LEAK_SELF_CHECK=1
+        else
+          LEAK_SELF_CHECK=0
+          LEAK_SELF_CHECK_REASON="no leak-gate script changes since origin/main; set ZAN_LEAK_SELF_CHECK=1 to force"
+        fi
+      elif [ "$LEAK_LONG" = "1" ]; then
+        LEAK_SELF_CHECK=1
+      else
+        LEAK_SELF_CHECK=0
+        LEAK_SELF_CHECK_REASON="LEAK_LONG=0 and no origin/main merge-base; set ZAN_LEAK_SELF_CHECK=1 to force"
+      fi
+    elif [ "$LEAK_SELF_CHECK" = "0" ]; then
+      LEAK_SELF_CHECK_REASON="ZAN_LEAK_SELF_CHECK=0"
+    elif [ "$LEAK_SELF_CHECK" != "1" ]; then
+      echo "ERROR: ZAN_LEAK_SELF_CHECK=$LEAK_SELF_CHECK is not 0 or 1" >&2
+      exit 1
+    fi
+
+    LEAK_GATE="${ZAN_LEAK_GATE:-}"
+    LEAK_GATE_SKIP_REASON=""
+    if [ -z "$LEAK_GATE" ]; then
+      case "${GITHUB_EVENT_NAME:-}" in
+        pull_request|merge_group|push)
+          LEAK_GATE="$LEAK_LONG"
+          if [ "$LEAK_GATE" = "0" ]; then
+            LEAK_GATE_SKIP_REASON="LEAK_LONG=0; set ZAN_LEAK_GATE=1 to force"
+          fi
+          ;;
+        *)
+          LEAK_GATE=1
+          ;;
+      esac
+    elif [ "$LEAK_GATE" = "0" ]; then
+      LEAK_GATE_SKIP_REASON="ZAN_LEAK_GATE=0"
+    elif [ "$LEAK_GATE" != "1" ]; then
+      echo "ERROR: ZAN_LEAK_GATE=$LEAK_GATE is not 0 or 1" >&2
+      exit 1
+    fi
+  }
+  resolve_leak_gate_policy
 
   # On non-main GitHub Actions PR/MQ/dispatch Darwin runs (where pion-cas is never saved), APFS CoW-clone
   # PION_CACHE_DIR right after emit_cdylib finishes (zero 3-core contention with build-mac-remote, GPU,
@@ -671,105 +742,107 @@ PY
   #    blocking remote_test.sh or flooding a 3-core runner with Metal processes. (One at a time they outlast
   #    remote_test.sh and the GPU replay, and the job waits for them.)
   SELF_CHECKS=()
-  leak_gate_write_want() { # <n> <exit code> <what its one FAIL line must hold> <settings...>
-    printf '%s\n%s\n%s\n' "$2" "$3" "${*:4}" >"$SELF_DIR/$1.want"
-  }
-  leak_gate_run_one() { # <n> <settings...>
-    local n="$1" rc=0
-    shift
-    # (ZAN_LEAK_SURFACE=, ZAN_LEAK_LONG= and ZAN_LEAK_BOTH= first: one set outside, as CI sets ZAN_LEAK_LONG, would
-    # change what a check measures, and it could pass or fail for that)
-    env ZAN_LEAK_SURFACE= ZAN_LEAK_LONG= ZAN_LEAK_BOTH= "$@" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 || rc=$?
-    echo "$rc" >"$SELF_DIR/$n.rc"
-  }
-  leak_gate_fails() { # <exit code> <what its one FAIL line must hold> <settings...>
-    local n="${#SELF_CHECKS[@]}"
-    leak_gate_write_want "$n" "$@"
-    leak_gate_run_one "$n" "${@:3}" &
-    SELF_CHECKS+=("$!")
-  }
-  leak_gate_fails 2 'ZAN_LEAK_STRETCH=oops is not' ZAN_LEAK_STRETCH=oops ZAN_LEAK_WARM=0
-  leak_gate_fails 2 'ZAN_LEAK_STRETCH=0 is not' ZAN_LEAK_STRETCH=0
-  leak_gate_fails 2 'ZAN_LEAK_LIMIT_KB=0 is not' ZAN_LEAK_LIMIT_KB=0
-  leak_gate_fails 2 'ZAN_LEAK_LONG=yes is not' ZAN_LEAK_LONG=yes
-  leak_gate_fails 2 'ZAN_LEAK_SURFACE=bogus is not' ZAN_LEAK_SURFACE=bogus
-  leak_gate_fails 2 'ZAN_LEAK_SELFTEST_SURFACE=overlay is not measured with ZAN_LEAK_SURFACE=toast' \
-    ZAN_LEAK_SURFACE=toast ZAN_LEAK_SELFTEST_SURFACE=overlay ZAN_LEAK_SELFTEST_KB=4096
-  #    (the limit out of reach here: a surface over it is measured a second time, and at one round a stretch the
-  #    sidebar often is, which would put the seventh reading in the sidebar's second measurement, not the overlay's first)
-  leak_gate_write_want 6 5 'overlay: the process'"'"'s memory could not be read after stretch 2 of measurement 1' \
-    ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7
-  leak_gate_write_want 7 80 "sidebar keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
-    ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="sidebar"
-  leak_gate_write_want 8 80 "overlay keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
-    ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="overlay"
-  leak_gate_write_want 9 80 "toast keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
-    ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast"
-  (
-    _cur="" # the checks running now, "<n>:<pid> ..."
-    _launching=0
-    _stop_rc=""
-    _sc_stop() {
-      trap '' TERM INT
-      local e p
-      for e in $_cur; do
-        p="${e#*:}"
-        if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then kill "$p" 2>/dev/null || true; fi
-      done
-      for e in $_cur; do
-        p="${e#*:}"
-        if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then wait "$p" 2>/dev/null || true; fi
-      done
-      _cur=""
+  if [ "$LEAK_SELF_CHECK" = "1" ]; then
+    leak_gate_write_want() { # <n> <exit code> <what its one FAIL line must hold> <settings...>
+      printf '%s\n%s\n%s\n' "$2" "$3" "${*:4}" >"$SELF_DIR/$1.want"
     }
-    _sc_on_sig() {
-      if [ "$_launching" = 1 ]; then
-        _stop_rc="$1"
-        return 0
-      fi
-      _sc_stop
-      exit "$1"
-    }
-    _sc_start() { # <n> <settings...>
-      local n="$1"
+    leak_gate_run_one() { # <n> <settings...>
+      local n="$1" rc=0
       shift
-      _launching=1
-      env ZAN_LEAK_SURFACE= ZAN_LEAK_LONG= ZAN_LEAK_BOTH= "$@" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 &
-      _cur="${_cur:+$_cur }$n:$!"
-      _launching=0
-      if [ -n "$_stop_rc" ]; then
-        _sc_stop
-        exit "$_stop_rc"
-      fi
+      # (ZAN_LEAK_SURFACE=, ZAN_LEAK_LONG= and ZAN_LEAK_BOTH= first: one set outside, as CI sets ZAN_LEAK_LONG, would
+      # change what a check measures, and it could pass or fail for that)
+      env ZAN_LEAK_SURFACE= ZAN_LEAK_LONG= ZAN_LEAK_BOTH= "$@" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 || rc=$?
+      echo "$rc" >"$SELF_DIR/$n.rc"
     }
-    _sc_join() {
-      local e rc
-      for e in $_cur; do
-        rc=0
-        wait "${e#*:}" || rc=$?
-        _cur="${_cur#"$e"}"
-        _cur="${_cur# }"
-        echo "$rc" >"$SELF_DIR/${e%%:*}.rc"
-      done
+    leak_gate_fails() { # <exit code> <what its one FAIL line must hold> <settings...>
+      local n="${#SELF_CHECKS[@]}"
+      leak_gate_write_want "$n" "$@"
+      leak_gate_run_one "$n" "${@:3}" &
+      SELF_CHECKS+=("$!")
     }
-    trap '_sc_stop' EXIT
-    trap '_sc_on_sig 143' TERM
-    trap '_sc_on_sig 130' INT
-    _sc_start 6 ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7
-    _sc_start 7 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+    leak_gate_fails 2 'ZAN_LEAK_STRETCH=oops is not' ZAN_LEAK_STRETCH=oops ZAN_LEAK_WARM=0
+    leak_gate_fails 2 'ZAN_LEAK_STRETCH=0 is not' ZAN_LEAK_STRETCH=0
+    leak_gate_fails 2 'ZAN_LEAK_LIMIT_KB=0 is not' ZAN_LEAK_LIMIT_KB=0
+    leak_gate_fails 2 'ZAN_LEAK_LONG=yes is not' ZAN_LEAK_LONG=yes
+    leak_gate_fails 2 'ZAN_LEAK_SURFACE=bogus is not' ZAN_LEAK_SURFACE=bogus
+    leak_gate_fails 2 'ZAN_LEAK_SELFTEST_SURFACE=overlay is not measured with ZAN_LEAK_SURFACE=toast' \
+      ZAN_LEAK_SURFACE=toast ZAN_LEAK_SELFTEST_SURFACE=overlay ZAN_LEAK_SELFTEST_KB=4096
+    #    (the limit out of reach here: a surface over it is measured a second time, and at one round a stretch the
+    #    sidebar often is, which would put the seventh reading in the sidebar's second measurement, not the overlay's first)
+    leak_gate_write_want 6 5 'overlay: the process'"'"'s memory could not be read after stretch 2 of measurement 1' \
+      ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7
+    leak_gate_write_want 7 80 "sidebar keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
       ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="sidebar"
-    _sc_join
-    _sc_start 8 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+    leak_gate_write_want 8 80 "overlay keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
       ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="overlay"
-    _sc_start 9 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+    leak_gate_write_want 9 80 "toast keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
       ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast"
-    _sc_join
-  ) &
-  SELF_CHECKS+=("$!" "" "" "")
-  leak_gate_fails 2 'ZAN_LEAK_BOTH=yes is not' ZAN_LEAK_BOTH=yes
-  leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LONG=1
-  leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_STRETCH=10
-  leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LIMIT_KB=5
+    (
+      _cur="" # the checks running now, "<n>:<pid> ..."
+      _launching=0
+      _stop_rc=""
+      _sc_stop() {
+        trap '' TERM INT
+        local e p
+        for e in $_cur; do
+          p="${e#*:}"
+          if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then kill "$p" 2>/dev/null || true; fi
+        done
+        for e in $_cur; do
+          p="${e#*:}"
+          if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then wait "$p" 2>/dev/null || true; fi
+        done
+        _cur=""
+      }
+      _sc_on_sig() {
+        if [ "$_launching" = 1 ]; then
+          _stop_rc="$1"
+          return 0
+        fi
+        _sc_stop
+        exit "$1"
+      }
+      _sc_start() { # <n> <settings...>
+        local n="$1"
+        shift
+        _launching=1
+        env ZAN_LEAK_SURFACE= ZAN_LEAK_LONG= ZAN_LEAK_BOTH= "$@" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 &
+        _cur="${_cur:+$_cur }$n:$!"
+        _launching=0
+        if [ -n "$_stop_rc" ]; then
+          _sc_stop
+          exit "$_stop_rc"
+        fi
+      }
+      _sc_join() {
+        local e rc
+        for e in $_cur; do
+          rc=0
+          wait "${e#*:}" || rc=$?
+          _cur="${_cur#"$e"}"
+          _cur="${_cur# }"
+          echo "$rc" >"$SELF_DIR/${e%%:*}.rc"
+        done
+      }
+      trap '_sc_stop' EXIT
+      trap '_sc_on_sig 143' TERM
+      trap '_sc_on_sig 130' INT
+      _sc_start 6 ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7
+      _sc_start 7 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+        ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="sidebar"
+      _sc_join
+      _sc_start 8 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+        ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="overlay"
+      _sc_start 9 ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+        ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast"
+      _sc_join
+    ) &
+    SELF_CHECKS+=("$!" "" "" "")
+    leak_gate_fails 2 'ZAN_LEAK_BOTH=yes is not' ZAN_LEAK_BOTH=yes
+    leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LONG=1
+    leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_STRETCH=10
+    leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LIMIT_KB=5
+  fi
 
   # remote_test.sh only needs libzan_invar_gpu.dylib for its final replay step; defer that replay until GPU_PID finishes.
   T_RT_MS="$(t_ms)"
@@ -806,28 +879,32 @@ PY
     echo "[timing] remote_gpu_replay: $(( $(t_ms) - T_REPLAY_MS ))ms"
   fi
 
-  T_SC_MS="$(t_ms)"
-  SELF_FAILED=0
-  for n in "${!SELF_CHECKS[@]}"; do
-    [ -z "${SELF_CHECKS[$n]}" ] || wait "${SELF_CHECKS[$n]}" || true
-    { read -r want; read -r text; read -r settings; } <"$SELF_DIR/$n.want"
-    rc="$(cat "$SELF_DIR/$n.rc" 2>/dev/null || echo none)"
-    out="$(cat "$SELF_DIR/$n.out" 2>/dev/null || true)"
-    if [ "$rc" != "$want" ] || [ "$(grep -c '^FAIL: ' <<<"$out")" != "1" ] || ! grep -qF -- "FAIL: Leak gate: $text" <<<"$out"; then
-      echo "ERROR: leak gate self-check: with $settings it exited $rc (want $want, and one FAIL line holding '$text'):" >&2
-      echo "$out" >&2
-      SELF_FAILED=1
+  if [ "$LEAK_SELF_CHECK" = "1" ]; then
+    T_SC_MS="$(t_ms)"
+    SELF_FAILED=0
+    for n in "${!SELF_CHECKS[@]}"; do
+      [ -z "${SELF_CHECKS[$n]}" ] || wait "${SELF_CHECKS[$n]}" || true
+      { read -r want; read -r text; read -r settings; } <"$SELF_DIR/$n.want"
+      rc="$(cat "$SELF_DIR/$n.rc" 2>/dev/null || echo none)"
+      out="$(cat "$SELF_DIR/$n.out" 2>/dev/null || true)"
+      if [ "$rc" != "$want" ] || [ "$(grep -c '^FAIL: ' <<<"$out")" != "1" ] || ! grep -qF -- "FAIL: Leak gate: $text" <<<"$out"; then
+        echo "ERROR: leak gate self-check: with $settings it exited $rc (want $want, and one FAIL line holding '$text'):" >&2
+        echo "$out" >&2
+        SELF_FAILED=1
+      fi
+    done
+    if [ "$SELF_FAILED" != 0 ]; then
+      exit 1
     fi
-  done
-  if [ "$SELF_FAILED" != 0 ]; then
-    exit 1
+    if [ "${#SELF_CHECKS[@]}" != 14 ]; then
+      echo "ERROR: leak gate self-check: ${#SELF_CHECKS[@]} checks ran, want 14" >&2
+      exit 1
+    fi
+    echo "LEAK_GATE_SELF_CHECK_OK: 14/14 failed as they must"
+    echo "[timing] leak_self_check_tail: $(( $(t_ms) - T_SC_MS ))ms"
+  else
+    echo "LEAK_GATE_SELF_CHECK_SKIPPED: $LEAK_SELF_CHECK_REASON"
   fi
-  if [ "${#SELF_CHECKS[@]}" != 14 ]; then
-    echo "ERROR: leak gate self-check: ${#SELF_CHECKS[@]} checks ran, want 14" >&2
-    exit 1
-  fi
-  echo "LEAK_GATE_SELF_CHECK_OK: 14/14 failed as they must"
-  echo "[timing] leak_self_check_tail: $(( $(t_ms) - T_SC_MS ))ms"
 
   # Drain appkit_smoke, Pion tests and the arc_import tests completely before formal leak measurements (0 background
   # jobs allowed).
@@ -943,11 +1020,15 @@ PY
       exit "$measure_rc"
     fi
   }
-  T_LEAK_MS="$(t_ms)"
-  if [ "$LEAK_LONG" = "1" ]; then
-    run_leak_gate_parallel both
+  if [ "$LEAK_GATE" = "1" ]; then
+    T_LEAK_MS="$(t_ms)"
+    if [ "$LEAK_LONG" = "1" ]; then
+      run_leak_gate_parallel both
+    else
+      run_leak_gate_parallel 0
+    fi
+    echo "[timing] leak_gate_parallel(long=$LEAK_LONG): $(( $(t_ms) - T_LEAK_MS ))ms"
   else
-    run_leak_gate_parallel 0
+    echo "[timing] leak_gate: skipped ($LEAK_GATE_SKIP_REASON)"
   fi
-  echo "[timing] leak_gate_parallel(long=$LEAK_LONG): $(( $(t_ms) - T_LEAK_MS ))ms"
 fi

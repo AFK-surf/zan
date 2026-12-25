@@ -2368,14 +2368,14 @@ class NativeCI(unittest.TestCase):
         remote_marker = '  ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu"'
         launch_end = verify_text.index(remote_marker, launch_start)
         launch_block = verify_text[launch_start:launch_end]
-        drain_start = verify_text.index("  T_SC_MS=", launch_end)
-        drain_marker = '  echo "[timing] leak_self_check_tail:'
-        drain_end = verify_text.index("\n", verify_text.index(drain_marker, drain_start)) + 1
+        drain_start = verify_text.index('  if [ "$LEAK_SELF_CHECK" = "1" ]; then\n    T_SC_MS=', launch_end)
+        drain_end = verify_text.index("\n  fi\n", drain_start) + len("\n  fi\n")
         drain_block = verify_text[drain_start:drain_end]
 
         self.assertNotIn('wait "${SELF_CHECKS[', launch_block, "no self-check barrier may precede remote_test.sh")
         self.assertIn('wait "${SELF_CHECKS[$n]}"', drain_block)
         self.assertIn("LEAK_GATE_SELF_CHECK_OK: 14/14 failed as they must", drain_block)
+        self.assertIn("LEAK_GATE_SELF_CHECK_SKIPPED:", drain_block)
 
         if os.name == "nt":
             # POSIX shell execution runs in native-ui-offline; on Windows "bash" resolves to the WSL stub.
@@ -2476,6 +2476,8 @@ class NativeCI(unittest.TestCase):
             harness_sh = (
                 "set -euo pipefail\n"
                 "t_ms() { echo 0; }\n"
+                'LEAK_SELF_CHECK=1\n'
+                'LEAK_SELF_CHECK_REASON=""\n'
                 f'SELF_DIR="{self_dir}"\n'
                 f'LEAK_BIN="{stub_leak}"\n'
                 'DYLIB="dummy.dylib"\n'
@@ -2496,6 +2498,187 @@ class NativeCI(unittest.TestCase):
             else:
                 self.assertIn("overlay keeps at least", proc.stderr)
                 self.assertIn("wrong overlay message", proc.stderr)
+
+    def test_macos_leak_gate_tiering_and_self_check_policy(self):
+        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "LEAK_SELF_CHECK_PATHS='^(ui/scripts/(appkit_leak_gate\\.m|appkit_leak_judge\\.h|verify-native-ui\\.sh))$'",
+            verify_text,
+        )
+        # appkit_leak_gate.m must remain unconditionally compiled before policy gating on --macos-only.
+        self.assertLess(verify_text.index("ui/scripts/appkit_leak_gate.m"), verify_text.index("resolve_leak_gate_policy"))
+
+        if os.name == "nt":
+            # POSIX shell execution runs in native-ui-offline; on Windows "bash" resolves to the WSL stub.
+            return
+
+        paths_start = verify_text.index("LEAK_LONG_PATHS=")
+        paths_end = verify_text.index("\n# Internal classifier input only.", paths_start) + 1
+        paths_block = verify_text[paths_start:paths_end]
+
+        due_start = verify_text.index("diff_matches_paths()")
+        due_end = verify_text.index('\nif [ "${1:-}" = "--leak-long-not-due" ]; then', due_start) + 1
+        due_block = verify_text[due_start:due_end]
+
+        policy_start = verify_text.index("  resolve_leak_gate_policy() {\n")
+        policy_end = verify_text.index("\n  resolve_leak_gate_policy\n", policy_start) + len("\n  resolve_leak_gate_policy\n")
+        policy_block = verify_text[policy_start:policy_end]
+
+        launch_start = verify_text.index("  SELF_CHECKS=()\n")
+        launch_end = verify_text.index('  ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu"', launch_start)
+        launch_block = verify_text[launch_start:launch_end]
+
+        drain_start = verify_text.index('  if [ "$LEAK_SELF_CHECK" = "1" ]; then\n    T_SC_MS=', launch_end)
+        drain_end = verify_text.index("\n  fi\n", drain_start) + len("\n  fi\n")
+        drain_block = verify_text[drain_start:drain_end]
+
+        dispatch_start = verify_text.index('  if [ "$LEAK_GATE" = "1" ]; then\n')
+        dispatch_end = verify_text.index("\n  fi\n", dispatch_start) + len("\n  fi\n")
+        dispatch_block = verify_text[dispatch_start:dispatch_end]
+
+        sentinel_bin = self.root / "sentinel_leak_bin.sh"
+        sentinel_log = self.root / "sentinel_leak_bin.log"
+        sentinel_bin.write_text(
+            f"#!/usr/bin/env bash\necho invoked >> {shlex.quote(str(sentinel_log))}\nexit 99\n",
+            encoding="utf-8",
+        )
+        sentinel_bin.chmod(0o755)
+
+        def run_policy(repo_dir: Path, env_overrides: dict[str, str], *, run_self_check_blocks: bool = False):
+            sentinel_log.unlink(missing_ok=True)
+            self_dir = self.root / f"policy_self_{time.monotonic_ns()}"
+            self_dir.mkdir(parents=True, exist_ok=True)
+            extra_blocks = f"{launch_block}\n{drain_block}\n" if run_self_check_blocks else ""
+            harness_sh = (
+                "set -euo pipefail\n"
+                "t_ms() { echo 0; }\n"
+                f'ROOT="{repo_dir}"\n'
+                f'SELF_DIR="{self_dir}"\n'
+                f'LEAK_BIN="{sentinel_bin}"\n'
+                'DYLIB="dummy.dylib"\n'
+                'run_leak_gate_parallel() { echo "CALLED_LEAK_GATE_PARALLEL:$1"; }\n'
+                f"{paths_block}\n"
+                f"{due_block}\n"
+                f"{policy_block}\n"
+                'echo "RESOLVED:LONG=$LEAK_LONG:SELF=$LEAK_SELF_CHECK:GATE=$LEAK_GATE"\n'
+                f"{extra_blocks}"
+                f"{dispatch_block}\n"
+            )
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("ZAN_LEAK_LONG", "ZAN_LEAK_SELF_CHECK", "ZAN_LEAK_GATE", "GITHUB_EVENT_NAME")}
+            env["GIT_CEILING_DIRECTORIES"] = str(self.root)
+            env.update(env_overrides)
+            return subprocess.run(["bash", "-c", harness_sh], capture_output=True, text=True, env=env)
+
+        # 1. Shallow clone / no origin/main merge-base (CI pull_request / merge_group / push / schedule / workflow_dispatch).
+        no_git_dir = self.root / "no_git"
+        no_git_dir.mkdir()
+
+        # Routine UI change on merge_group / pull_request / push (ZAN_LEAK_LONG=0): skips 14 self-checks and leak gate.
+        for event_name in ("merge_group", "pull_request", "push"):
+            with self.subTest(event=event_name):
+                res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": event_name, "ZAN_LEAK_LONG": "0"},
+                                 run_self_check_blocks=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("RESOLVED:LONG=0:SELF=0:GATE=0", res.stdout)
+                self.assertIn("LEAK_GATE_SELF_CHECK_SKIPPED:", res.stdout)
+                self.assertIn("[timing] leak_gate: skipped (LEAK_LONG=0; set ZAN_LEAK_GATE=1 to force)", res.stdout)
+                self.assertNotIn("CALLED_LEAK_GATE_PARALLEL:", res.stdout)
+                self.assertFalse(sentinel_log.exists(), "skipped self-checks must not spawn LEAK_BIN")
+
+        # Memory-sensitive change (ZAN_LEAK_LONG=1): runs self-checks and full short+long leak gate.
+        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "1"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("RESOLVED:LONG=1:SELF=1:GATE=1", res.stdout)
+        self.assertIn("CALLED_LEAK_GATE_PARALLEL:both", res.stdout)
+
+        # Explicit ZAN_LEAK_GATE=1 with ZAN_LEAK_LONG=0 on merge_group runs short-only leak gate.
+        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "0", "ZAN_LEAK_GATE": "1"},
+                         run_self_check_blocks=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("RESOLVED:LONG=0:SELF=0:GATE=1", res.stdout)
+        self.assertIn("LEAK_GATE_SELF_CHECK_SKIPPED:", res.stdout)
+        self.assertIn("CALLED_LEAK_GATE_PARALLEL:0", res.stdout)
+        self.assertFalse(sentinel_log.exists())
+
+        # Scheduled patrol (schedule) with ZAN_LEAK_LONG=0 still runs short-only leak gate as safety net.
+        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "schedule", "ZAN_LEAK_LONG": "0"},
+                         run_self_check_blocks=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("RESOLVED:LONG=0:SELF=0:GATE=1", res.stdout)
+        self.assertIn("LEAK_GATE_SELF_CHECK_SKIPPED:", res.stdout)
+        self.assertIn("CALLED_LEAK_GATE_PARALLEL:0", res.stdout)
+        self.assertFalse(sentinel_log.exists())
+
+        # Explicit ZAN_LEAK_SELF_CHECK=0 / 1 and ZAN_LEAK_GATE=0 overrides.
+        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "1",
+                                      "ZAN_LEAK_SELF_CHECK": "0", "ZAN_LEAK_GATE": "0"},
+                         run_self_check_blocks=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("RESOLVED:LONG=1:SELF=0:GATE=0", res.stdout)
+        self.assertIn("LEAK_GATE_SELF_CHECK_SKIPPED: ZAN_LEAK_SELF_CHECK=0", res.stdout)
+        self.assertIn("[timing] leak_gate: skipped (ZAN_LEAK_GATE=0)", res.stdout)
+        self.assertFalse(sentinel_log.exists())
+
+        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "0", "ZAN_LEAK_SELF_CHECK": "1"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("RESOLVED:LONG=0:SELF=1:GATE=0", res.stdout)
+
+        # workflow_dispatch without origin/main merge-base runs self-checks and short leak gate even if ZAN_LEAK_LONG=0.
+        res = run_policy(no_git_dir, {"ZAN_LEAK_LONG": "0", "GITHUB_EVENT_NAME": "workflow_dispatch"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("RESOLVED:LONG=0:SELF=1:GATE=1", res.stdout)
+        self.assertIn("CALLED_LEAK_GATE_PARALLEL:0", res.stdout)
+
+        # Invalid ZAN_LEAK_SELF_CHECK / ZAN_LEAK_GATE values fail closed with exit 1.
+        for var_name in ("ZAN_LEAK_SELF_CHECK", "ZAN_LEAK_GATE"):
+            for bad in ("yes", "2"):
+                res = run_policy(no_git_dir, {"ZAN_LEAK_LONG": "0", var_name: bad})
+                self.assertEqual(res.returncode, 1, (var_name, bad, res.stdout, res.stderr))
+                self.assertIn(f"ERROR: {var_name}={bad} is not 0 or 1", res.stderr)
+
+        # 2. Local repo with origin/main merge-base: self-checks trigger on workflow_dispatch or LEAK_SELF_CHECK_PATHS;
+        #    local runs (empty GITHUB_EVENT_NAME) default LEAK_GATE=1 (short form on routine UI changes).
+        repo = self.root / "local_repo"
+        repo.mkdir()
+        git_env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True, env=git_env)
+        (repo / "README.md").write_text("init\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, env=git_env)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True, env=git_env)
+        subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True, env=git_env)
+
+        # release.yml dry-run (workflow_dispatch on main where origin/main == HEAD, ZAN_LEAK_LONG unset):
+        # still runs self-checks and short leak gate.
+        res = run_policy(repo, {"GITHUB_EVENT_NAME": "workflow_dispatch"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("RESOLVED:LONG=0:SELF=1:GATE=1", res.stdout)
+        self.assertIn("CALLED_LEAK_GATE_PARALLEL:0", res.stdout)
+
+        for rel_path, expected_resolved, expected_gate in (
+            ("ui/packages/zan_shell/src/sidebar.pion", "RESOLVED:LONG=0:SELF=0:GATE=1", "CALLED_LEAK_GATE_PARALLEL:0"),
+            ("ui/packages/zan_shell/src/entry.pion", "RESOLVED:LONG=1:SELF=0:GATE=1", "CALLED_LEAK_GATE_PARALLEL:both"),
+            ("ui/scripts/appkit_leak_judge.h", "RESOLVED:LONG=1:SELF=1:GATE=1", "CALLED_LEAK_GATE_PARALLEL:both"),
+        ):
+            with self.subTest(changed=rel_path):
+                subprocess.run(["git", "reset", "--hard", "-q", "origin/main"], cwd=repo, check=True, env=git_env)
+                subprocess.run(["git", "clean", "-fdq"], cwd=repo, check=True, env=git_env)
+                target = repo / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("// change\n", encoding="utf-8")
+                subprocess.run(["git", "add", rel_path], cwd=repo, check=True, env=git_env)
+                subprocess.run(["git", "commit", "-q", "-m", f"touch {rel_path}"], cwd=repo, check=True, env=git_env)
+                res = run_policy(repo, {})
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(expected_resolved, res.stdout)
+                self.assertIn(expected_gate, res.stdout)
+                if rel_path.endswith("sidebar.pion"):
+                    res_skip = run_policy(repo, {"ZAN_LEAK_GATE": "0"}, run_self_check_blocks=True)
+                    self.assertEqual(res_skip.returncode, 0, res_skip.stderr)
+                    self.assertIn("RESOLVED:LONG=0:SELF=0:GATE=0", res_skip.stdout)
+                    self.assertIn("[timing] leak_gate: skipped (ZAN_LEAK_GATE=0)", res_skip.stdout)
+                    self.assertNotIn("CALLED_LEAK_GATE_PARALLEL:", res_skip.stdout)
 
     def test_run_win_tests_excludes_linux_covered_budget_suite_only_on_windows_only(self):
         old_cwd = os.getcwd()
