@@ -58,15 +58,20 @@ def enabled(control):
     return bool(attr(control, "AXEnabled"))
 
 
-def _press_control(browser, control):
+def _press_control(browser, control, *, resolve=None):
     if sys.platform == "win32":
-        control.iface_invoke.Invoke()
+        from win_uia import invoke_control
+        invoke_control(resolve if resolve is not None else (lambda: control), initial=control)
     else:
         browser.desktop.click(control)
 
 
 def press(browser, label):
-    _press_control(browser, browser.control(label))
+    if sys.platform == "win32":
+        from win_uia import invoke_control
+        invoke_control(lambda: browser.control(label))
+    else:
+        browser.desktop.click(browser.control(label))
 
 
 def _settings_closed(browser):
@@ -84,7 +89,13 @@ def dismiss_settings(browser, until):
         raise RuntimeError("Ambiguous visible native control: Close Settings")
     if buttons:
         try:
-            _press_control(browser, buttons[0])
+            def resolve_close():
+                matches = browser.desktop.find("Close Settings")
+                if len(matches) > 1:
+                    raise RuntimeError("Ambiguous visible native control: Close Settings")
+                return matches[0] if matches else None
+
+            _press_control(browser, buttons[0], resolve=resolve_close)
         except Exception as error:
             press_error = error
     try:

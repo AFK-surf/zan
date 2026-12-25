@@ -33,12 +33,24 @@ def _is_invalid_window_handle(error):
     return winerror == ERROR_INVALID_WINDOW_HANDLE
 
 
+try:
+    from win_uia import invoke_control as _invoke_control, is_transient_uia_error
+except ModuleNotFoundError:
+    from pathlib import Path as _Path
+    import sys as _sys
+
+    _dir = str(_Path(__file__).resolve().parent)
+    if _dir not in _sys.path:
+        _sys.path.insert(0, _dir)
+    from win_uia import invoke_control as _invoke_control, is_transient_uia_error
+
+
 def _is_transient_uia_error(error):
-    """An element vanished mid-enumeration: UIA_E_ELEMENTNOTAVAILABLE, or pywinauto's
-    find_wrapper looking up the None control_type of an element already gone."""
-    if isinstance(error, COMError):
-        return error.hresult == -2147220991
-    return isinstance(error, KeyError) and error.args == (None,)
+    return is_transient_uia_error(error, COMError)
+
+
+def invoke_control(resolve_fn, *, initial=None, sleep=time.sleep):
+    return _invoke_control(resolve_fn, initial=initial, sleep=sleep, com_error_type=COMError)
 
 
 # Win64 ABI layouts (winuser.h): MOUSEINPUT is 32 bytes, INPUT is 40.
@@ -330,48 +342,105 @@ class DesktopInput:
         return buttons if win32gui.GetForegroundWindow() == window else []
 
     def focused_address(self):
-        window = win32gui.GetForegroundWindow()
-        try:
-            fields = [el for root in self.foreground_roots(window)
-                      for el in root.descendants(title="Address Bar", control_type="Edit")
-                      if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
-            if len(fields) > 1:
-                raise RuntimeError("Ambiguous address field in foreground window")
-            if fields and fields[0].element_info.element.CurrentHasKeyboardFocus:
-                value = self.field_value(fields[0])
-                if win32gui.GetForegroundWindow() == window and fields[0].element_info.element.CurrentHasKeyboardFocus:
-                    return window, value
-        except (COMError, KeyError) as error:
-            if not _is_transient_uia_error(error):
-                raise
+        for attempt in range(3):
+            window = win32gui.GetForegroundWindow()
+            try:
+                fields = [el for root in self.foreground_roots(window)
+                          for el in root.descendants(title="Address Bar", control_type="Edit")
+                          if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
+                if len(fields) > 1:
+                    raise RuntimeError("Ambiguous address field in foreground window")
+                if fields and fields[0].element_info.element.CurrentHasKeyboardFocus:
+                    value = self.field_value(fields[0])
+                    if win32gui.GetForegroundWindow() == window and fields[0].element_info.element.CurrentHasKeyboardFocus:
+                        return window, value
+                return None
+            except (COMError, KeyError) as error:
+                if not _is_transient_uia_error(error):
+                    raise
+                if attempt == 2:
+                    return None
+                time.sleep(.05)
 
     def settings_panel(self, roles):
-        window = win32gui.GetForegroundWindow()
+        for attempt in range(3):
+            window = win32gui.GetForegroundWindow()
+            try:
+                panels = [el for root in self.foreground_roots(window)
+                          for el in root.descendants(title="Settings", control_type="Window") if el.is_visible()]
+                if len(panels) != 1:
+                    return None
+                panel = panels[0]
+                items = []
+                focus = value = None
+                for el in panel.descendants():
+                    role = el.element_info.control_type
+                    label = el.element_info.name
+                    if roles.get(label) != role or not el.is_visible():
+                        continue
+                    rect = el.rectangle()
+                    if rect.width() <= 0 or rect.height() <= 0:
+                        continue
+                    items.append((label, el))
+                    if role == "Edit":
+                        focus = el.element_info.element.CurrentHasKeyboardFocus
+                        value = self.field_value(el)
+                if win32gui.GetForegroundWindow() == window:
+                    return window, items, focus, value
+                return None
+            except (COMError, KeyError) as error:
+                if not _is_transient_uia_error(error):
+                    raise
+                if attempt == 2:
+                    return None
+                time.sleep(.05)
+
+    def browser_window_metrics(self):
+        """Return (client_width_px, dpi_scale) for the unowned main Chrome_WidgetWin_1 window."""
+        hwnd = win32gui.GetForegroundWindow()
         try:
-            panels = [el for root in self.foreground_roots(window)
-                      for el in root.descendants(title="Settings", control_type="Window") if el.is_visible()]
-            if len(panels) != 1:
-                return
-            panel = panels[0]
-            items = []
-            focus = value = None
-            for el in panel.descendants():
-                role = el.element_info.control_type
-                label = el.element_info.name
-                if roles.get(label) != role or not el.is_visible():
-                    continue
-                rect = el.rectangle()
-                if rect.width() <= 0 or rect.height() <= 0:
-                    continue
-                items.append((label, el))
-                if role == "Edit":
-                    focus = el.element_info.element.CurrentHasKeyboardFocus
-                    value = self.field_value(el)
-            if win32gui.GetForegroundWindow() == window:
-                return window, items, focus, value
-        except (COMError, KeyError) as error:
-            if not _is_transient_uia_error(error):
+            if not (hwnd and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
+                    and win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1"
+                    and not _has_window_owner(hwnd)):
+                hwnd = None
+        except Exception as error:
+            if not _is_invalid_window_handle(error):
                 raise
+            hwnd = None
+        if not hwnd:
+            handles = []
+
+            def collect(h, _):
+                try:
+                    if (win32gui.IsWindowVisible(h)
+                            and win32process.GetWindowThreadProcessId(h)[1] == self.pid
+                            and win32gui.GetClassName(h) == "Chrome_WidgetWin_1"
+                            and not _has_window_owner(h)):
+                        handles.append(h)
+                except Exception as error:
+                    if not _is_invalid_window_handle(error):
+                        raise
+
+            win32gui.EnumWindows(collect, None)
+            hwnd = handles[0] if handles else None
+        if not hwnd:
+            return None, 1.0
+        try:
+            _, _, width, _ = win32gui.GetClientRect(hwnd)
+        except Exception as error:
+            if _is_invalid_window_handle(error):
+                return None, 1.0
+            raise
+        dpi = 96
+        get_dpi = getattr(self._user32, "GetDpiForWindow", None)
+        if get_dpi is not None:
+            try:
+                raw_dpi = int(get_dpi(hwnd))
+                if raw_dpi > 0:
+                    dpi = raw_dpi
+            except Exception:
+                pass
+        return (width if width > 0 else None), dpi / 96.0
 
     def find(self, label, *, within=None, buttons_only=False, control_type=None):
         # Closing a native menu can invalidate its UIA provider between the
@@ -402,6 +471,20 @@ class DesktopInput:
 
     def click(self, el, button="left"):
         self._last_click = send_click(self._user32, self.center(el), button, self._last_click)
+
+    def _resolve_center(self, resolve_fn, *, initial=None, sleep=time.sleep):
+        for attempt in range(3):
+            el = initial if (attempt == 0 and initial is not None) else resolve_fn()
+            try:
+                return el, self.center(el)
+            except (COMError, KeyError) as error:
+                if not _is_transient_uia_error(error) or attempt == 2:
+                    raise
+                sleep(.05)
+
+    def click_resolved(self, resolve_fn, *, initial=None, button="left", sleep=time.sleep):
+        _, point = self._resolve_center(resolve_fn, initial=initial, sleep=sleep)
+        self._last_click = send_click(self._user32, point, button, self._last_click)
 
     pointer_click = click
 
@@ -608,6 +691,10 @@ class DesktopInput:
         self.click(el)
         self.text(value)
 
+    def fill_resolved(self, resolve_fn, value, *, initial=None, sleep=time.sleep):
+        self.click_resolved(resolve_fn, initial=initial, sleep=sleep)
+        self.text(value)
+
     def tab(self):
         self.shortcut("{TAB}")
 
@@ -620,6 +707,38 @@ class DesktopInput:
                 if time.monotonic() > deadline:
                     raise RuntimeError("Field never took keyboard focus before Enter")
                 time.sleep(.025)
+        self.shortcut("{ENTER}")
+
+    def enter_resolved(self, resolve_fn, *, initial=None, timeout=5.0, sleep=time.sleep):
+        # Resolve focus state and click coordinates before injecting any input.
+        for attempt in range(3):
+            control = initial if (attempt == 0 and initial is not None) else resolve_fn()
+            try:
+                has_focus = bool(control.element_info.element.CurrentHasKeyboardFocus)
+                point = None if has_focus else self.center(control)
+                break
+            except (COMError, KeyError) as error:
+                if not _is_transient_uia_error(error) or attempt == 2:
+                    raise
+                sleep(.05)
+        if not has_focus:
+            self._last_click = send_click(self._user32, point, "left", self._last_click)
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    if control.element_info.element.CurrentHasKeyboardFocus:
+                        break
+                except (COMError, KeyError) as error:
+                    if not _is_transient_uia_error(error):
+                        raise
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("Field never took keyboard focus before Enter") from error
+                    sleep(.025)
+                    control = resolve_fn()
+                    continue
+                if time.monotonic() > deadline:
+                    raise RuntimeError("Field never took keyboard focus before Enter")
+                sleep(.025)
         self.shortcut("{ENTER}")
 
 

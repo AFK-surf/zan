@@ -82,11 +82,11 @@ def button(browser, title, until):
 
 
 def press(browser, title, until):
-    control = button(browser, title, until)
     if sys.platform == "win32":
-        control.iface_invoke.Invoke()
+        from win_uia import invoke_control
+        invoke_control(lambda: button(browser, title, until))
     else:
-        browser.desktop.click(control)
+        browser.desktop.click(button(browser, title, until))
 
 
 def popup_action(browser, label, until):

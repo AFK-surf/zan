@@ -98,6 +98,26 @@ def initial_profile_name(browser):
     return None
 
 
+from win_uia import invoke_control, is_transient_uia_error
+
+
+def _is_transient_win_uia_error(error):
+    return sys.platform == "win32" and is_transient_uia_error(error)
+
+
+def _rect_tuple(rect):
+    return (rect.left, rect.top, rect.right, rect.bottom)
+
+
+def _min_settled_settings_width(browser_w, scale):
+    # Matches ui/packages/shell_ui/settings_panel.pion:922-927:
+    # dlg_w = min(736, max(320, overlay_w - 32)) in DIP, scaled to physical px.
+    if browser_w is None or browser_w <= 0:
+        return 321
+    expected_w = min(736.0 * scale, max(320.0 * scale, browser_w - 32.0 * scale))
+    return int(expected_w * 0.85)
+
+
 class Browser:
     def __init__(self, proc, profile, ws, desktop, launch_title):
         self.launch_title = launch_title
@@ -155,8 +175,9 @@ class Browser:
         return until(label, unique, self.proc)
 
     def click(self, label, *, witness=None, invoke=False, preflight=None, before_dispatch=None, control_type=None):
-        control = self.control(label, sidebar=witness is not None and witness[1] == "sidebar",
-                               control_type=control_type)
+        sidebar = witness is not None and witness[1] == "sidebar"
+        resolve = lambda: self.control(label, sidebar=sidebar, control_type=control_type)
+        control = resolve()
         TRACE.finish()
         scope = nullcontext()
         if witness and TRACE.enabled:
@@ -177,13 +198,16 @@ class Browser:
             if before_dispatch is not None:
                 before_dispatch()
             if invoke and sys.platform == "win32":
-                control.iface_invoke.Invoke()
+                invoke_control(resolve, initial=control)
+            elif sys.platform == "win32" and hasattr(self.desktop, "click_resolved"):
+                self.desktop.click_resolved(resolve, initial=control)
             else:
                 self.desktop.click(control)
 
     def submit(self, label, *, witness=None):
         """Give up what a name field holds by Enter (Settings has no Add button beside a name)."""
-        control = self.control(label)
+        resolve = lambda: self.control(label)
+        control = resolve()
         TRACE.finish()
         scope = nullcontext()
         if witness and TRACE.enabled:
@@ -198,15 +222,88 @@ class Browser:
                     raise AssertionError(f"Unexpected native field for {label}")
             scope = TRACE.input(self, case, state, role, label, until, action="enter")
         with scope:
-            self.desktop.enter(control)
+            if sys.platform == "win32" and hasattr(self.desktop, "enter_resolved"):
+                self.desktop.enter_resolved(resolve, initial=control)
+            else:
+                self.desktop.enter(control)
 
     def fill(self, label, value):
         TRACE.finish()
-        self.desktop.fill(self.control(label), value)
+        if sys.platform == "win32" and hasattr(self.desktop, "fill_resolved"):
+            self.desktop.fill_resolved(lambda: self.control(label), value)
+        else:
+            self.desktop.fill(self.control(label), value)
         def entered():
-            matches = self.desktop.find(label)
-            return len(matches) == 1 and self.desktop.field_value(matches[0]) == value
+            try:
+                matches = self.desktop.find(label)
+                return len(matches) == 1 and self.desktop.field_value(matches[0]) == value
+            except Exception as error:
+                if _is_transient_win_uia_error(error):
+                    return False
+                raise
         until("exact value in " + label, entered, self.proc)
+
+    def _wait_for_settled_settings(self):
+        started_at = time.monotonic()
+        first_rects = None
+        stable_rects = None
+        stable_since = None
+
+        def settled():
+            nonlocal first_rects, stable_rects, stable_since
+            try:
+                panels = self.desktop.find("Settings", control_type="Window")
+                if len(panels) > 1:
+                    raise RuntimeError("Ambiguous visible native control: Settings")
+                filters = self.desktop.find("Filter Settings", control_type="Edit")
+                if len(filters) > 1:
+                    raise RuntimeError("Ambiguous visible native control: Filter Settings")
+                if len(panels) != 1 or len(filters) != 1:
+                    stable_rects = None
+                    stable_since = None
+                    return None
+                pr = _rect_tuple(panels[0].rectangle())
+                fr = _rect_tuple(filters[0].rectangle())
+                pw, ph = pr[2] - pr[0], pr[3] - pr[1]
+                fw, fh = fr[2] - fr[0], fr[3] - fr[1]
+                if pw <= 0 or ph <= 0 or fw <= 0 or fh <= 0:
+                    stable_rects = None
+                    stable_since = None
+                    return None
+                current = (pr, fr)
+                if first_rects is None:
+                    first_rects = current
+                inside = fr[0] >= pr[0] and fr[1] >= pr[1] and fr[2] <= pr[2] and fr[3] <= pr[3]
+                metrics_fn = getattr(self.desktop, "browser_window_metrics", None)
+                browser_w, scale = metrics_fn() if metrics_fn is not None else (None, 1.0)
+                min_w = _min_settled_settings_width(browser_w, scale)
+                if not inside or pw < min_w:
+                    stable_rects = None
+                    stable_since = None
+                    return None
+                now = time.monotonic()
+                if current != stable_rects:
+                    stable_rects = current
+                    stable_since = now
+                    return None
+                if now - stable_since < 0.08:
+                    return None
+                if first_rects != current:
+                    elapsed_ms = int((now - started_at) * 1000)
+                    print(
+                        f"[open-settings] settled panel={first_rects[0]}->{current[0]} "
+                        f"filter={first_rects[1]}->{current[1]} ms={elapsed_ms}",
+                        flush=True,
+                    )
+                return current
+            except Exception as error:
+                if _is_transient_win_uia_error(error):
+                    stable_rects = None
+                    stable_since = None
+                    return None
+                raise
+
+        until("settled Settings panel", settled, self.proc)
 
     def open_settings(self):
         TRACE.finish()
@@ -218,6 +315,7 @@ class Browser:
             # cannot divert a pointer click onto another menu row ("Save Page As…").
             self.click("Zan Menu", control_type="Button")
             self.click("Settings", control_type="MenuItem", invoke=True)
+            self._wait_for_settled_settings()
         else:
             self.desktop.settings()
 
@@ -344,11 +442,10 @@ def case_delete_folder(browser, retained):
     find = browser.desktop.find
 
     def press(label):
-        item = browser.control(label)
         if sys.platform == "win32":
-            item.iface_invoke.Invoke()
+            invoke_control(lambda: browser.control(label))
         else:
-            browser.desktop.click(item)
+            browser.desktop.click(browser.control(label))
 
     def saved():
         current = folders(browser)
@@ -553,11 +650,10 @@ def case_delete_space(browser, new_spaces):
         browser.control("Delete Space " + name)
     actions = ("Delete Space AfternoonSpace", "Confirm Delete Space AfternoonSpace")
     for label in actions:
-        item = browser.control(label)
         if sys.platform == "win32":
-            item.iface_invoke.Invoke()
+            invoke_control(lambda label=label: browser.control(label))
         else:
-            browser.desktop.click(item)
+            browser.desktop.click(browser.control(label))
 
     find = browser.desktop.find
     last = {}
