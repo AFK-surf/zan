@@ -40,6 +40,8 @@ def generate(chromium):
         'COLLAPSED_TOP': source[source.index('  if (!delegate().IsToolbarVisible()) {'):source.index('\n}', source.index('return std::max(exclusion_height, provisional_toolbar_height);'))],
         'PAGE_INSET': statement(mcv, '  const int zan_top_inset ='),
         'VIEWS_HIDDEN': extract_braced(hooks, 'bool IsViewsToolbarHiddenForBrowser('),
+        'RAIL_EXPANDED_SETTLED': statement(source, '      const bool zan_expanded_settled ='),
+        'RAIL_RESTING_GAP': statement(source, '      const int zan_resting_gap ='),
         'RAIL_REGION_WIDTH': statement(source, '      const int zan_region_width = zan::ComputeRailInPlaceRegionWidthDip('),
         'RAIL_PAGE_INSET': statement(source, '      const int zan_rail_inset = zan::ComputeRailInPlacePageInsetDip('),
         'RAIL_TOOLBAR_SPAN': statement(source, '    const zan::TopToolbarSpanAdjustment top_span ='),

@@ -11348,8 +11348,11 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
       shell_view_ && shell_view_->IsRailInPlaceActive();
   snap.Set("sidebarExpandedWidth",
            ComputeRailInPlaceExpandedSurfaceWidthDip(
-               rail_in_place_for_width, sidebar_layout_width,
-               kRailInPlaceDockedHandleWidthDip));
+               rail_in_place_for_width,
+               shell_view_ ? shell_view_->laid_out_expanded_surface_width_dip()
+                           : 0,
+               sidebar_layout_width, /*base_handle_width_dip=*/5,
+               shell_view_ ? shell_view_->resting_gap_dip() : 0));
   snap.Set("sidebarWidth",
            state_controller_
                ? OccupiedSidebarWidthDip(state_controller_->IsCollapsed(),

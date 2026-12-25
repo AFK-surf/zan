@@ -54,7 +54,8 @@ int main() {
       assert(ResolveSidebarPresentation(active, /*collapsed=*/true,
                                         /*flyout=*/false,
                                         /*rail=*/false) == "pinned");
-      assert(ComputeRailInPlaceTrailingSeamInsetDip(active, 13, 0) == 13);
+      assert(ComputeRailInPlaceTrailingSeamInsetDip(active, 13, kHandleW, 8) ==
+             13);
     } else {
       ++active_count;
       // Active: toolbar spans full window even when sidebar is pinned (240pt)
@@ -86,7 +87,15 @@ int main() {
       assert(ResolveSidebarPresentation(active, /*collapsed=*/true,
                                         /*flyout=*/false,
                                         /*rail=*/false) == "hidden");
-      assert(ComputeRailInPlaceTrailingSeamInsetDip(active, 13, 0) == 0);
+      // Active: `trailingSeamInset` is invariant across all presentations
+      // (rail, floating, animating, pinned, hidden) and equals mainline's
+      // docked trailing seam (`ComputeDockedSidebarTrailingSeamDip`).
+      assert(ComputeRailInPlaceTrailingSeamInsetDip(active, 0, kHandleW, 8) ==
+             ComputeDockedSidebarTrailingSeamDip(kHandleW, 8));
+      assert(ComputeRailInPlaceTrailingSeamInsetDip(active, 13, kHandleW, 8) ==
+             9);
+      assert(ComputeRailInPlaceTrailingSeamInsetDip(active, 13, kHandleW, 0) ==
+             0);
     }
   }
   assert(active_count == 1);
@@ -209,7 +218,7 @@ int main() {
                 RailMotionPresentation::kHidden);
   static_assert(!ParseSidebarMotionSettledPresentation(""));
   static_assert(!ParseSidebarMotionSettledPresentation("wide"));
-  static_assert(kRailPinFallbackTimeoutMs == 350);
+  static_assert(kRailPinFallbackTimeoutMs == 550);
 
   // Sequence A: hover settles "floating" right around clicking Pin (P1-3),
   // and an unexpected kStartHover while kPinningPending (P2-4) MUST NOT
@@ -269,60 +278,143 @@ int main() {
   static_assert(
       !ShouldStartRailMotionFallbackTimer(RailInPlaceMotionEvent::kDisabled));
 
-  // 5pt width alignment: floating card == pinning animation == settled pinned
-  // == collapsing-to-rail == snapshot `sidebarExpandedWidth` (zero 5 DIP jump).
+  // 4 DIP resting gap parity & three-state invariant surface width:
+  // floating card == pinning animation == settled pinned == collapsing-to-rail
+  // == snapshot `sidebarExpandedWidth`, and settled right edge matches
+  // mainline `seam_claimed` exactly (244 DIP surface + 4 DIP gap = 248 DIP).
   {
-    constexpr int kUserW = 250;
+    constexpr int kUserW = 240;
+    constexpr int kRestingGap = 8;
     constexpr int kH = 720;
-    constexpr int kHandle = kRailInPlaceDockedHandleWidthDip;  // 5
-    static_assert(kHandle == 5);
-    static_assert(ComputeRailInPlaceExpandedSurfaceWidthDip(true, kUserW,
-                                                            kHandle) == 245);
-    static_assert(ComputeRailInPlaceExpandedSurfaceWidthDip(true, kUserW, 0) ==
-                  250);
-    static_assert(ComputeRailInPlaceExpandedSurfaceWidthDip(false, kUserW,
-                                                            kHandle) == 250);
+    constexpr int kBaseHandle = 5;
+    constexpr int kDockedHandle =
+        ComputeDockedSidebarHandleWidthDip(kBaseHandle, kRestingGap);
+    static_assert(kDockedHandle == 4);
+    static_assert(ComputeRailInPlaceExpandedSurfaceWidthDip(
+                      true, /*laid_out=*/0, kUserW, kBaseHandle, kRestingGap) ==
+                  244);
+    static_assert(ComputeRailInPlaceExpandedSurfaceWidthDip(
+                      true, /*laid_out=*/210, kUserW, kBaseHandle,
+                      kRestingGap) == 210);
+    static_assert(ComputeRailInPlaceExpandedSurfaceWidthDip(
+                      true, /*laid_out=*/0, kUserW, kBaseHandle, 0) == 235);
+    static_assert(ComputeRailInPlaceExpandedSurfaceWidthDip(
+                      false, /*laid_out=*/210, kUserW, kBaseHandle,
+                      kRestingGap) == 240);
 
-    const int snap_expanded_w =
-        ComputeRailInPlaceExpandedSurfaceWidthDip(true, kUserW, kHandle);
-    const auto surface_w = [&](bool collapsed, bool hover,
-                               RailInPlaceMotionState ms) {
-      const bool resting_rail =
-          collapsed && !hover && ms == RailInPlaceMotionState::kIdle;
-      const bool animating = ms != RailInPlaceMotionState::kIdle;
-      const int rw = ComputeRailInPlaceRegionWidthDip(
-          true, 52, kRailW, kUserW, collapsed, hover, ms);
-      const int hw = ComputeRailInPlaceHandleWidthDip(
-          true, resting_rail, animating, /*legacy=*/0, kHandle);
-      return ComputeRailInPlaceShellLayout(true, rw, kH, hw, false,
-                                           SidebarShellLayout{})
-          .w;
-    };
-    const int w_rail =
-        surface_w(/*collapsed=*/true, /*hover=*/false,
-                  RailInPlaceMotionState::kIdle);
-    const int w_floating =
-        surface_w(/*collapsed=*/true, /*hover=*/true,
-                  RailInPlaceMotionState::kIdle);
-    const int w_pinning =
-        surface_w(/*collapsed=*/false, /*hover=*/false,
-                  RailInPlaceMotionState::kPinningPending);
-    const int w_pinned =
-        surface_w(/*collapsed=*/false, /*hover=*/false,
-                  RailInPlaceMotionState::kIdle);
-    const int w_collapsing =
-        surface_w(/*collapsed=*/true, /*hover=*/false,
-                  RailInPlaceMotionState::kCollapsingToRail);
-    assert(w_rail == kRailW);
-    assert(w_floating == 245);
-    assert(w_floating == w_pinning);
-    assert(w_pinning == w_pinned);
-    assert(w_pinned == w_collapsing);
-    assert(w_pinned == snap_expanded_w);
+    // Mainline `seam_claimed` settled pinned layout (240 + 8 gap, 4 DIP handle)
+    const SidebarShellLayout mainline_pinned = ComputeSidebarShellLayout(
+        kUserW + kRestingGap, kH, /*top_y=*/0, kDockedHandle,
+        kUserW + kRestingGap, 6, false, false, false, false, 0, 0, 0);
+    assert(mainline_pinned.visible && mainline_pinned.x == 0 &&
+           mainline_pinned.w == 244);
+
+    for (const int resting_gap : {kRestingGap, 0}) {
+      const int expanded_region_w = kUserW + resting_gap;
+      const int expected_handle =
+          ComputeDockedSidebarHandleWidthDip(kBaseHandle, resting_gap);
+      const int expected_surface = expanded_region_w - expected_handle;
+      const int expected_seam =
+          ComputeDockedSidebarTrailingSeamDip(kBaseHandle, resting_gap);
+      const int snap_fallback = ComputeRailInPlaceExpandedSurfaceWidthDip(
+          true, 0, kUserW, kBaseHandle, resting_gap);
+      assert(snap_fallback == expected_surface);
+
+      const auto surface_layout = [&](bool collapsed, bool hover,
+                                      RailInPlaceMotionState ms) {
+        const bool resting_rail =
+            collapsed && !hover && ms == RailInPlaceMotionState::kIdle;
+        const bool animating = ms != RailInPlaceMotionState::kIdle;
+        const int rw = ComputeRailInPlaceRegionWidthDip(
+            true, 52, kRailW, expanded_region_w, collapsed, hover, ms);
+        const int hw = ComputeRailInPlaceHandleWidthDip(
+            true, resting_rail, animating, /*legacy=*/0, kBaseHandle,
+            resting_gap);
+        assert(ShouldShowRailInPlaceResizeArea(true, resting_rail, animating,
+                                               hw) ==
+               (!resting_rail && !animating && hw > 0));
+        // Invariant across rail, floating, pinning, pinned, collapsing, hidden:
+        assert(ComputeRailInPlaceTrailingSeamInsetDip(
+                   true, /*default=*/0, kBaseHandle, resting_gap) ==
+               expected_seam);
+        assert(ComputeRailInPlaceTrailingSeamInsetDip(
+                   true, /*default=*/13, kBaseHandle, resting_gap) ==
+               expected_seam);
+        return ComputeRailInPlaceShellLayout(true, rw, kH, hw, false,
+                                             SidebarShellLayout{});
+      };
+
+      const auto l_rail =
+          surface_layout(true, false, RailInPlaceMotionState::kIdle);
+      const auto l_floating =
+          surface_layout(true, true, RailInPlaceMotionState::kIdle);
+      const auto l_pinning = surface_layout(
+          false, false, RailInPlaceMotionState::kPinningPending);
+      const auto l_pinned =
+          surface_layout(false, false, RailInPlaceMotionState::kIdle);
+      const auto l_collapsing = surface_layout(
+          true, false, RailInPlaceMotionState::kCollapsingToRail);
+      assert(l_rail.w == kRailW);
+      assert(l_floating.w == expected_surface);
+      assert(l_floating.w == l_pinning.w);
+      assert(l_pinning.w == l_pinned.w);
+      assert(l_pinned.w == l_collapsing.w);
+      assert(l_pinned.w == snap_fallback);
+      assert(ComputeRailInPlaceExpandedSurfaceWidthDip(
+                 true, l_pinned.w, kUserW, kBaseHandle, resting_gap) ==
+             l_pinned.w);
+      if (resting_gap == kRestingGap) {
+        // Settled right edge and trailingSeamInset match mainline `seam_claimed`
+        // pixel-for-pixel (244 DIP surface, 9 DIP trailing seam, 4 DIP gap).
+        assert(l_pinned.x + l_pinned.w ==
+               mainline_pinned.x + mainline_pinned.w);
+        assert(expanded_region_w - (l_pinned.x + l_pinned.w) == 4);
+        assert(expected_seam == 9);
+      }
+    }
     // Inactive path preserves legacy handle width unchanged.
-    static_assert(ComputeRailInPlaceHandleWidthDip(false, true, false, 4, 5) ==
-                  4);
+    static_assert(
+        ComputeRailInPlaceHandleWidthDip(false, true, false, 4, 5, 8) == 4);
   }
+
+  // P2-1: Floating drag origin uses stored uncollapsed width when active
+  // (no -6 DIP start jump); inactive preserves legacy `shell_w + handle - 6`.
+  static_assert(ComputeFloatingDragOriginDip(true, 300, 296, 5) == 300);
+  static_assert(ComputeFloatingDragOriginDip(false, 300, 296, 5) == 295);
+
+  // Docked gap eligibility: hovering blocks claiming the live gap for every
+  // user (E6 trunk guard), while `ignore_hover = true` preserves the resting
+  // gap so rail-in-place hover cards match settled pinned width.
+  static_assert(
+      !IsDockedGapEligibleForLayout(/*settled=*/true, /*hover=*/true,
+                                    /*ignore_hover=*/false));
+  static_assert(
+      IsDockedGapEligibleForLayout(/*settled=*/true, /*hover=*/true,
+                                   /*ignore_hover=*/true));
+  static_assert(
+      IsDockedGapEligibleForLayout(/*settled=*/true, /*hover=*/false,
+                                   /*ignore_hover=*/false));
+  static_assert(
+      !IsDockedGapEligibleForLayout(/*settled=*/false, /*hover=*/false,
+                                    /*ignore_hover=*/true));
+
+  // W3: IsRailInPlaceExpandedSettled must stay false while kPinningPending so
+  // the 8 DIP frame gap is claimed only once UI settles.
+  static_assert(!IsRailInPlaceExpandedSettled(
+      true, /*is_expanded=*/true, /*has_motion=*/false,
+      RailInPlaceMotionState::kPinningPending));
+  static_assert(IsRailInPlaceExpandedSettled(
+      true, /*is_expanded=*/true, /*has_motion=*/false,
+      RailInPlaceMotionState::kIdle));
+  static_assert(!IsRailInPlaceExpandedSettled(
+      true, /*is_expanded=*/false, /*has_motion=*/false,
+      RailInPlaceMotionState::kIdle));
+  static_assert(!IsRailInPlaceExpandedSettled(
+      true, /*is_expanded=*/true, /*has_motion=*/true,
+      RailInPlaceMotionState::kIdle));
+  static_assert(IsRailInPlaceExpandedSettled(
+      false, /*is_expanded=*/true, /*has_motion=*/false,
+      RailInPlaceMotionState::kPinningPending));
 
   // P2-3 pure policy predicates (B2, B4, S1, S2, S3, S4):
   // B2 / B4: transient expand lock only when active && collapsed && open.
