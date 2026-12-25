@@ -60,12 +60,14 @@ fn win_file_busy(w : World, path : String) -> Bool {
   }
 }
 
-fn win_apply_pending(w : World, data : String, pending : PendingAppUpdate, expected : String) -> Result[Int, String] {
+fn win_apply_pending(
+  w : World, data : String, pending : PendingAppUpdate, expected : String, trust : UpdaterTrust,
+) -> Result[Int, String] {
   if expected != "" && !eq_ignore_ascii_case(
     fs::canonicalize_existing(w, expected).unwrap_or(clean_path(expected)),
     fs::canonicalize_existing(w, pending.install_path).unwrap_or(clean_path(pending.install_path)),
   ) { return Err("pending update targets another installation") }
-  if pending.method == "installer" { return machine_handoff(w, data, pending) }
+  if pending.method == "installer" { return machine_handoff(w, data, pending, trust) }
   if machine_app_layout_root(w, pending.install_path) is Some(_) {
     return Err("machine installation requires an installer update")
   }

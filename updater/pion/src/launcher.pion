@@ -1,8 +1,9 @@
 ///| ZanLauncher.exe: finds the active app directory, starts Chrome
 ///| with the launcher's own command line (everything from an unquoted
 ///| `--single-argument` on is passed through byte for byte), then starts the
-///| updater in the background. Exit codes: 127 when Chrome cannot start, 126
-///| when it exits non-zero within 500 ms.
+///| updater in the background. A machine install with an update staged and no Zan
+///| running hands the launch to the updater first (launcher_apply.pion). Exit
+///| codes: 127 when Chrome cannot start, 126 when it exits non-zero within 500 ms.
 import "fs"
 import "os"
 import "proc"
@@ -189,6 +190,11 @@ fn run_launcher(w : World) -> Int {
   let fallback = updater_default_user_data(w).unwrap_or("")
   let user_data = extract_user_data_dir(before, fallback)
   if !resolved.is_machine && resolved.active != "" { cleanup_old_windows_versions(w, user_data, root, resolved.active) }
+  if resolved.is_machine {
+    if launch_apply_pending(w, root, user_data, updater, exe, raw) { return 0 }
+    // Chrome and what it starts later must not inherit it.
+    let _ = os::env_unset(w, LAUNCH_APPLY_SKIP_ENV)
+  }
   let cmdline = build_windows_chrome_cmdline(chrome, user_data, raw)
   match win_ops::spawn_raw_cmdline(chrome, cmdline, LAUNCH_PROBE_MS) {
     Err(_) => return LAUNCH_SPAWN_FAILED
@@ -197,7 +203,7 @@ fn run_launcher(w : World) -> Int {
   }
   if resolved.is_machine { integrate_machine_launch(w, root, user_data) }
   if fs::stat(w, updater).is_ok() {
-    spawn_background(w, [updater, "check", "--user-data-dir", user_data, "--bundle-dir", resolved.dir,
+    let _ = spawn_background(w, [updater, "check", "--user-data-dir", user_data, "--bundle-dir", resolved.dir,
       "--install-root", root, "--version-file", version_file, "--startup-delay", "15s", "--min-interval", "4h"])
   }
   0
@@ -205,13 +211,16 @@ fn run_launcher(w : World) -> Int {
 
 // Detached when this process may leave its Job Object. A job that refuses
 // breakaway gets what Go starts: a windowless child in the same job, let go
-// so it outlives the launcher.
-fn spawn_background(w : World, argv : Array[String]) -> Unit {
+// so it outlives the launcher. False: it did not start.
+fn spawn_background(w : World, argv : Array[String]) -> Bool {
   let quiet = proc::SpawnOptions::{
     ..proc::spawn_options(), stdin: proc::Stdio::Null, stdout: proc::Stdio::Null, stderr: proc::Stdio::Null,
   }
-  if proc::spawn_detached(w, argv, quiet).is_ok() { return }
-  if proc::start(w, argv, proc::SpawnOptions::{ ..quiet, keep_tree_on_close: true }) is Ok(child) { proc::child_close(w, child) }
+  if proc::spawn_detached(w, argv, quiet).is_ok() { return true }
+  match proc::start(w, argv, proc::SpawnOptions::{ ..quiet, keep_tree_on_close: true }) {
+    Ok(child) => { proc::child_close(w, child); true }
+    Err(_) => false
+  }
 }
 
 ///| The launcher's entry point; Windows only, like the Go launcher.

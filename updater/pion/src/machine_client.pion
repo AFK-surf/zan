@@ -188,6 +188,7 @@ fn machine_check(
 ) -> Result[Option[PendingAppUpdate], String] {
   let state = machine_state(w, ctx.install)
   let active = !release.paused && bucket < release.rollout_percent
+  launch_apply_hold(w, ctx.user_data, !active)
   let installed = if state.committed != "" {
     validate_installer_version(state.committed)?
     if compare_semver(state.committed, effective)? > 0 { state.committed } else { effective }
@@ -279,18 +280,28 @@ fn machine_retire_failed_pending(w : World, data : String, failed : PendingAppUp
   }, retries=200)
 }
 
-fn machine_handoff(w : World, data : String, pending : PendingAppUpdate) -> Result[Int, String] {
+// What the handoff verifies the staged envelope with: the production keys, and the E2E entry point's test key.
+fn machine_handoff_keys(trust : UpdaterTrust) -> Result[Array[UpdateKey], String] {
+  let keys = production_update_keys()?
+  if trust.test_key is Some(key) { keys.push(key) }
+  Ok(keys)
+}
+
+// `trust` is release_trust() in every release build (updater_main: fixed by the entry point, nothing read at run time);
+// updater_e2e's also admits its test key, as machine-apply does.
+fn machine_handoff(w : World, data : String, pending : PendingAppUpdate, trust : UpdaterTrust) -> Result[Int, String] {
   let delta = pending.delta_from_version != ""
   let root = machine_root()?
   if !eq_ignore_ascii_case(pending.install_path, root) { return Err("machine update targets another installation") }
-  let (updater, publisher) = machine_updater_for_client(w, root, release_trust())?
+  let (updater, publisher) = machine_updater_for_client(w, root, trust)?
+  let keys = machine_handoff_keys(trust)?
   let (exe, env) = machine_paths(data, pending.version, from=pending.delta_from_version)?
   if !eq_ignore_ascii_case(pending.staged_path, exe) || !eq_ignore_ascii_case(pending.envelope_path, env) {
     return Err("pending machine files outside staging")
   }
   let validate = fn() -> Result[FileArtifact, String] {
     let signed = verify_update_envelope(machine_read(w, env, MAX_RELEASE_MANIFEST_BYTES.to_int())?,
-      production_update_keys()?, empty_machine_watermark(), clock_now_ms(w) / 1000L, false)?
+      keys, empty_machine_watermark(), clock_now_ms(w) / 1000L, false)?
     let release = signed.manifest
     if release.paused || release.version != pending.version { return Err("pending release no longer active") }
     let artifact = match release.platforms.get("win32-x64") {

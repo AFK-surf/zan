@@ -351,6 +351,7 @@ test "machine_check offers a newer release only to buckets below rolloutPercent,
   for scenario in [
     (false, 100L, 0L, true), (false, 100L, 99L, true), (false, 21L, 20L, true), (false, 1L, 0L, true),
     (false, 21L, 21L, false), (false, 21L, 99L, false), (false, 1L, 1L, false), (true, 100L, 0L, false), (true, 21L, 20L, false),
+    (false, 100L, 0L, true),
   ] {
     let (paused, rollout_percent, bucket, offered) = scenario
     let label = "paused=" + paused.to_string() + " rolloutPercent=" + rollout_percent.to_string() + " bucket=" + bucket.to_string()
@@ -363,6 +364,8 @@ test "machine_check offers a newer release only to buckets below rolloutPercent,
       debug_assert(st.state == "up_to_date" && st.message == "No update active for this channel.", "status: " + label)
     }
     debug_assert(fs::lstat(w, mac_pending_path(ctx.user_data)).is_err(), "nothing staged: " + label)
+    // What a cold start goes by (launcher_apply.pion): held exactly while the release is not this install's to take.
+    debug_assert(fs::lstat(w, launch_apply_held_path(ctx.user_data)).is_ok() == !offered, "cold start held: " + label)
   }
   must_ok(io_result(fs::remove_all(w, dir)))
 }

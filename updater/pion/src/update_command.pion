@@ -36,6 +36,7 @@ fn updater_command_spec() -> argp::Spec {
   .opt("wait-pid", "", "PID", "Browser PID").int()
   .opt("running-bundle-dir", "", "DIR", "Path of the currently running bundle")
   .opt("timeout", "", "DURATION", "Maximum wait").default("30s")
+  .opt("launch-args", "", "ARGS", "Windows: the target's argument line, passed on as written")
   .sub("status", "Read the current update status")
   .done()
 }
@@ -213,12 +214,12 @@ fn updater_check_locked(
   check_and_stage_release(w, ctx, machine=machine)
 }
 
-fn updater_apply_command(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
+fn updater_apply_command(w : World, args : argp::Matches, user_data : String, trust : UpdaterTrust) -> Result[Int, String] {
   let pending = match mac_read_pending(w, user_data)? {
     Some(update) => update
     None => return Ok(2)
   }
-  if os::is_windows() { return win_apply_pending(w, user_data, pending, args.str("install-root").unwrap_or("")) }
+  if os::is_windows() { return win_apply_pending(w, user_data, pending, args.str("install-root").unwrap_or(""), trust) }
   if os::os_name() != "macos" { return Err("bundle apply requires the platform implementation") }
   let requested = args.str("install-root").unwrap_or("")
   let install = if requested == "" { pending.install_path } else { requested }
@@ -245,15 +246,15 @@ fn updater_watch_command(w : World, args : argp::Matches, user_data : String) ->
   }
 }
 
-fn updater_relaunch_command(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
+fn updater_relaunch_command(w : World, args : argp::Matches, user_data : String, trust : UpdaterTrust) -> Result[Int, String] {
   if !os::is_windows() && os::os_name() != "macos" { return Err("relaunch requires the platform implementation") }
   let timeout = updater_wait_ms(args.str("timeout").unwrap_or("30s"))?
-  relaunch_updater(w, RelaunchOptions::{
+  relaunch_updater_with(w, RelaunchOptions::{
     user_data, wait_pid: args.int("wait-pid").unwrap_or(0),
     target: args.str("target").unwrap_or(""),
     running_bundle_dir: args.str("running-bundle-dir").unwrap_or(""),
     timeout_ms: timeout, ui_program: relaunch_ui_program(w),
-  })?
+  }, args.str("launch-args").unwrap_or(""), trust)?
   Ok(0)
 }
 
@@ -267,9 +268,9 @@ fn execute_updater_command(w : World, args : argp::Matches, trust : UpdaterTrust
   match args.sub() {
     "check" => updater_begin_check(w, args, user_data, trust)
     "status" => updater_status_command(w, user_data)
-    "apply" => updater_apply_command(w, args, user_data)
+    "apply" => updater_apply_command(w, args, user_data, trust)
     "watch" => updater_watch_command(w, args, user_data)
-    "relaunch" => updater_relaunch_command(w, args, user_data)
+    "relaunch" => updater_relaunch_command(w, args, user_data, trust)
     _ => Err("unknown updater subcommand")
   }
 }

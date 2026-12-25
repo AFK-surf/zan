@@ -1,5 +1,5 @@
 # Windows PF64 machine-installer acceptance test suite (ZANSFX02, runs on GitHub Actions windows-latest).
-# Covers T1-T17 (T15a uses the real v0.5.14 service; T15b/T18 retired): /D= rejection, reparse/ACL/unowned pre-existing dir rejection, clean PF64 install, real standard-user
+# Covers T1-T18 (T15a uses the real v0.5.14 service; T15b retired; T18 is the cold-start apply): /D= rejection, reparse/ACL/unowned pre-existing dir rejection, clean PF64 install, real standard-user
 # write/rename/delete denial, standard-user launch + Profile preservation, running-browser upgrade rejection,
 # clean upgrade, 3 swap crash-point recoveries, uninstall, updater self-replacement, legacy per-user cleanup,
 # synthetic ADR-010 -> fixed Application\ migration + uninstall, installer mutex, machine-apply rows/delta,
@@ -218,7 +218,7 @@ try {
 #include <shlobj.h>
 #include <stdio.h>
 #include <string.h>
-/* A stand-in chrome.exe: records its image, its user and --user-data-dir in
+/* A stand-in chrome.exe: records its image, its user, --user-data-dir and its command line in
    <user data>\chrome-probe.json, keeps a profile sentinel, or with --hold-lock
    stays up five minutes. */
 static void json_string(FILE *f, const wchar_t *s) {
@@ -250,6 +250,7 @@ int wmain(int argc, wchar_t **argv) {
     fputs("{\"exe\":", f); json_string(f, exe);
     fputs(",\"user\":", f); json_string(f, user);
     fputs(",\"ud\":", f); json_string(f, ud);
+    fputs(",\"cmd\":", f); json_string(f, GetCommandLineW());
     fputs("}", f);
     fclose(f);
   }
@@ -1072,6 +1073,47 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   Uninstall-AndWait "T17"
   Remove-IfExists $progDataZan
   Write-Host "PASS T17: real root zan-updater.exe machine-apply --delta (0.4.6 -> 0.4.7 -> 0.4.8) and preserved Uninstall.exe verified"
+
+  # T18: a staged 0.4.7 nobody restarted for: starting ZanLauncher.exe alone (no browser running, no click in
+  # it) hands the launch to `zan-updater relaunch`, which applies it and starts the 0.4.7 browser with the link.
+  Remove-IfExists $progDataZan
+  Assert-Eq (Invoke-Setup $e2eSetups["0.4.6"] "/S") 0 "T18: install 0.4.6 e2e bundle"
+  # T18a: first as people start it: the disposable standard user's ZanLauncher.exe, which holds no administrator
+  # rights and can write nothing under Program Files. It must record the offer, hand the launch to relaunch and
+  # have the browser up with the link; nobody can approve the elevation here, so 0.4.6 stays.
+  $coldDir = Join-Path $env:PUBLIC "zan-cold-start-std"
+  Remove-IfExists $coldDir
+  New-Item -ItemType Directory -Path $coldDir | Out-Null
+  Copy-Item -LiteralPath $machineE2e, $releaseTool, $e2eSetups["0.4.7"] -Destination $coldDir
+  $coldArgs = @("-X", "utf8", (Join-Path $coldDir "win_machine_e2e.py"), "launch-apply-std",
+    "--tool", (Join-Path $coldDir "zan-release-tool.exe"), "--home", "C:\Users\$stdUser",
+    "--setup", (Join-Path $coldDir (Split-Path $e2eSetups["0.4.7"] -Leaf)))
+  $coldProc = Start-Process -FilePath (Get-Command python).Source -ArgumentList $coldArgs -Credential $cred -LoadUserProfile -WindowStyle Hidden -WorkingDirectory $coldDir -RedirectStandardOutput "$coldDir\out.txt" -RedirectStandardError "$coldDir\err.txt" -PassThru
+  $null = $coldProc.Handle
+  $coldDone = $coldProc.WaitForExit(300000)
+  foreach ($f in "out.txt", "err.txt") { if (Test-Path "$coldDir\$f") { Write-Host (Get-Content "$coldDir\$f" -Raw) } }
+  if (-not $coldDone) {
+    # What is still waiting (an approval nobody can give) is listed and stopped by process id.
+    $left = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in "zan-updater.exe", "zan-setup-ui.exe", "ZanLauncher.exe" -or $_.ProcessId -eq $coldProc.Id })
+    foreach ($p in $left) { Write-Host "T18a left: $($p.ProcessId) $($p.CommandLine)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    throw "ASSERTION FAILED (T18a): the standard-user cold start did not finish in 300 s"
+  }
+  Assert-Eq $coldProc.ExitCode 0 "T18a: standard-user ZanLauncher.exe cold start"
+  Assert-True (Test-Path (Join-Path $installDir "Application\chrome.exe")) "T18a: the installation stays"
+  Remove-IfExists $coldDir
+  Remove-IfExists "C:\Users\$stdUser\AppData\Local\ZanColdStartStd"
+  Write-Host "PASS T18a: a standard user's cold start asked once, reached relaunch and started the browser"
+
+  $env:ZAN_WIN_E2E_SFX47 = $e2eSetups["0.4.7"]
+  try {
+    & python -X utf8 $machineE2e launch-apply --tool $releaseTool
+    Assert-Eq $LASTEXITCODE 0 "T18: ZanLauncher.exe cold start applies the staged 0.4.7 E2E"
+  } finally {
+    Remove-Item Env:ZAN_WIN_E2E_SFX47 -ErrorAction SilentlyContinue
+  }
+  Uninstall-AndWait "T18"
+  Remove-IfExists $progDataZan
+  Write-Host "PASS T18: ZanLauncher.exe cold start applied the staged update and started the new browser"
 
   # T14: Authenticode-signed SFX (2-tier test CA -> leaf cert, signtool): the installer reads its payload back
   # behind the certificate table and installs the separately signed Uninstall.exe it carries.

@@ -9,6 +9,8 @@ updates while the checks below watch the real install:
   apply-rows    T16: resume, conflict, receipt and replay rows from an installed 0.4.6
   delta         T17: signed machine deltas 0.4.6 -> 0.4.7 -> 0.4.8
   release-refuses  T5b: the release root updater trusts no test key and runs no unsigned Setup
+  launch-apply  T18: ZanLauncher.exe alone applies a staged 0.4.7 on a cold start and starts its browser
+  launch-apply-std  T18a: the same launcher without administrator rights gets as far as asking for them
 
 Usage: python win_machine_e2e.py <check> --tool <zan-release-tool.exe>
 Inputs come from the environment test-win-machine-installer.ps1 sets.
@@ -361,6 +363,162 @@ def release_refuses(release: Release) -> None:
         fail("the release zan-updater.exe applied a test-key envelope with an unsigned Setup")
     if tree_version() != before:
         fail(f"the refused update changed Application from {before!r} to {tree_version()!r}")
+    # The same through a cold start: the release updater's handoff refuses the test-signed update before any Setup
+    # runs, and ZanLauncher.exe opens the installed version with the link it was given, asking once.
+    with tempfile.TemporaryDirectory(prefix="zan-launch-refuse-") as tmp:
+        _, relaunch, updates, offer = cold_start(release, setup47, tmp)
+        if not relaunch.get("applyError") or tree_version() != before or asked_for(updates) != offer:
+            fail(f"release cold start: tree={tree_version()!r} asked={asked_for(updates)!r} last-relaunch={relaunch}")
+        print(f"release cold start refused: {relaunch['applyError']}", flush=True)
+
+
+COLD_START_LINK = 'https://cold-start.test/?q="a b"&r=1'
+
+
+def stage_cold_start(release: Release, setup47: Path, ud: Path) -> tuple[Path, str]:
+    """Stages `setup47` in the fresh profile `ud` as a downloaded 0.4.7. Returns its updates directory and the offer."""
+    envelope = release.full("0.4.7", setup47)
+    updates = ud / "updates"
+    (updates / "staged").mkdir(parents=True)
+    payload = updates / "staged" / "Zan-Setup-0.4.7-win32-x64.exe"
+    payload.write_bytes(setup47.read_bytes())
+    staged_envelope = updates / "staged" / "Zan-Setup-0.4.7-latest.json"
+    staged_envelope.write_bytes(envelope.read_bytes())
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (updates / "pending.json").write_text(json.dumps({
+        "version": "0.4.7", "fromVersion": "0.4.6", "engineVersion": "160.0.8195.19", "treeSha256": "a" * 64,
+        "stagedPath": str(payload), "installPath": str(ROOT), "method": "installer",
+        "installerSha256": sha256(payload), "envelopePath": str(staged_envelope),
+        "downloadedBytes": payload.stat().st_size, "fullArchiveBytes": 1024, "readyAt": now,
+    }), encoding="utf-8")
+    # A recent check: the background `zan-updater check` each launch starts exits at once.
+    (updates / "state.json").write_text(json.dumps({"deviceBucket": 0, "lastCheckAt": now}), encoding="utf-8")
+    return updates, f"0.4.7 {sha256(payload)}"
+
+
+def start_cold(release: Release, ud: Path, *, relaunches: bool = True, env: dict | None = None) -> tuple[dict, dict]:
+    """Starts ZanLauncher.exe, and nothing else, with a link on the profile `ud`. Returns the browser's probe and
+    relaunch's report; with `relaunches` false the launcher must start the browser itself, relaunch never running."""
+    updates = ud / "updates"
+    probe, report = ud / "chrome-probe.json", updates / "last-relaunch.json"
+    for old in (probe, report):
+        old.unlink(missing_ok=True)
+    # The test key is in the environment of every drill: only the E2E updater may honour it.
+    lp = subprocess.run(f'"{LAUNCHER}" "--user-data-dir={ud}" --single-argument {COLD_START_LINK}',
+                        env={**(env or os.environ), "ZAN_TEST_PINNED_KEY_B64": release.public}, capture_output=True, text=True)
+    if lp.returncode != 0:
+        fail(f"ZanLauncher.exe failed ({lp.returncode}): {lp.stdout}{lp.stderr}")
+    deadline = time.monotonic() + 180.0
+    while not (probe.is_file() and (report.is_file() or not relaunches)) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    if not (probe.is_file() and (report.is_file() or not relaunches)):
+        fail(f"cold start: browser started={probe.is_file()}, relaunch reported={report.is_file()}")
+    time.sleep(0.5 if relaunches else 3.0)
+    if not relaunches and report.is_file():
+        fail(f"cold start was handed to relaunch: {report.read_text(encoding='utf-8')}")
+    launched = json.loads(probe.read_text(encoding="utf-8"))
+    relaunch = json.loads(report.read_text(encoding="utf-8")) if relaunches else {}
+    if relaunches and not relaunch.get("ok"):
+        fail(f"cold start: relaunch did not start Zan again: {relaunch}")
+    if launched.get("exe", "").lower() != str(active_app() / "chrome.exe").lower():
+        fail(f"cold start launched {launched.get('exe')!r}, want {active_app() / 'chrome.exe'}")
+    if not launched.get("cmd", "").endswith(f"--single-argument {COLD_START_LINK}"):
+        fail(f"the link did not reach the browser as written: {launched.get('cmd')!r}")
+    # relaunch's window stays a while after a failure; nothing of ours may outlive the drill.
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        tasks = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True).stdout.lower()
+        if not any(image in tasks for image in ("zan-updater.exe", "zan-setup-ui.exe", "zanlauncher.exe")):
+            break
+        time.sleep(0.5)
+    else:
+        fail("cold start left zan-updater.exe, zan-setup-ui.exe or ZanLauncher.exe running")
+    return launched, relaunch
+
+
+def cold_start(release: Release, setup47: Path, tmp: str) -> tuple[dict, dict, Path, str]:
+    """Stages `setup47` in a fresh profile and starts ZanLauncher.exe once. Returns the browser's probe, relaunch's
+    report, the profile's updates directory and the offer."""
+    ud = Path(os.path.realpath(tmp)) / "User Data"
+    updates, offer = stage_cold_start(release, setup47, ud)
+    launched, relaunch = start_cold(release, ud)
+    return launched, relaunch, updates, offer
+
+
+@contextmanager
+def installer_busy():
+    """Own the machine installer mutex, as a Setup at work does (T15c)."""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    handle = kernel32.CreateMutexW(None, True, "Global\\ZanMachineInstallerLock")
+    if not handle:
+        fail(f"take the installer mutex: {ctypes.WinError()}")
+    try:
+        yield
+    finally:
+        kernel32.ReleaseMutex(wintypes.HANDLE(handle))
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+
+
+def asked_for(updates: Path) -> str:
+    record = updates / "launch-apply-asked"
+    return record.read_text(encoding="utf-8").strip() if record.is_file() else ""
+
+
+def launch_apply(release: Release) -> None:
+    """A staged update nobody restarted for: starting ZanLauncher.exe, and nothing else, installs it; not while the
+    release is held or Zan runs on the profile, and after an installer was busy once more and no third time."""
+    (setup47,) = need("ZAN_WIN_E2E_SFX47")
+    before = tree_version()
+    with tempfile.TemporaryDirectory(prefix="zan-launch-apply-") as tmp:
+        ud = Path(os.path.realpath(tmp)) / "User Data"
+        updates, offer = stage_cold_start(release, setup47, ud)
+        # The last check found the release paused or not rolled out here: the browser starts, nothing is asked.
+        (updates / "launch-apply-held").write_text("1", encoding="utf-8")
+        start_cold(release, ud, relaunches=False)
+        if asked_for(updates) or tree_version() != before:
+            fail(f"a held release was asked for on a cold start: asked={asked_for(updates)!r} tree={tree_version()!r}")
+        (updates / "launch-apply-held").unlink()
+        # Zan runs on this profile (Chromium holds lockfile unshared): the same.
+        (ud / "lockfile").write_bytes(b"")
+        with held(ud / "lockfile"):
+            start_cold(release, ud, relaunches=False)
+        if asked_for(updates) or tree_version() != before:
+            fail(f"asked beside a running Zan: asked={asked_for(updates)!r} tree={tree_version()!r}")
+        (ud / "lockfile").unlink()
+        # Another installer at work: the apply fails, relaunch starts the launcher once (it asks for nothing: a
+        # second relaunch would leave " last"), and the offer is owed one more cold start.
+        with installer_busy():
+            _, relaunch = start_cold(release, ud)
+        if not relaunch.get("applyError") or tree_version() != before or asked_for(updates) != offer + " again" \
+                or not (updates / "pending.json").exists():
+            fail(f"busy installer: tree={tree_version()!r} asked={asked_for(updates)!r} last-relaunch={relaunch}")
+        print(f"cold start beside a busy installer: {relaunch['applyError']}", flush=True)
+        # That one more cold start installs it, and is the last this offer gets.
+        _, relaunch = start_cold(release, ud)
+        if relaunch.get("applyError") or not complete("0.4.7"):
+            fail(f"cold start did not commit 0.4.7: tree={tree_version()!r} last-relaunch={relaunch}")
+        if asked_for(updates) != offer + " last" or (updates / "pending.json").exists():
+            fail(f"offer not recorded or pending.json left behind: asked={asked_for(updates)!r}")
+    no_private_stages()
+
+
+def launch_apply_std(release: Release, work: Path, setup47: Path, env: dict) -> None:
+    """The cold start as people meet it: ZanLauncher.exe without administrator rights, which can write nothing under
+    Program Files. It must still find no Zan running, record the offer, hand the launch to relaunch, and have the
+    browser up with the link. Nobody can approve the elevation here, so the installed version must stay."""
+    before = tree_version()
+    ud = work / "User Data"
+    updates, offer = stage_cold_start(release, setup47, ud)
+    launched, relaunch = start_cold(release, ud, env=env)
+    if asked_for(updates) != offer:
+        fail(f"standard user: the offer was not recorded once: asked={asked_for(updates)!r}")
+    # 1223 is ERROR_CANCELLED from the elevation request itself: anything else means the handoff stopped before it.
+    if relaunch.get("applyError") != "machine-apply exit 1223" or tree_version() != before:
+        fail(f"standard user: tree={tree_version()!r} (was {before!r}) last-relaunch={relaunch}")
+    print(f"standard-user cold start as {launched.get('user')!r}: asked once, the apply answered "
+          f"{relaunch['applyError']!r}, browser started with the link", flush=True)
 
 
 def v0514_handoff(release: Release) -> None:
@@ -514,15 +672,31 @@ def v0514_handoff(release: Release) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("check", choices=("self-replace", "apply-rows", "delta", "release-refuses", "v0514-handoff"))
+    ap.add_argument("check", choices=("self-replace", "apply-rows", "delta", "release-refuses", "launch-apply",
+                                      "launch-apply-std", "v0514-handoff"))
     ap.add_argument("--tool", required=True, type=Path, help="Pion zan-release-tool.exe")
+    ap.add_argument("--home", type=Path, help="launch-apply-std: the standard user's profile directory")
+    ap.add_argument("--setup", type=Path, help="launch-apply-std: the 0.4.7 E2E Setup")
     args = ap.parse_args()
-    if not ctypes.windll.shell32.IsUserAnAdmin():
+    admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    if args.check == "launch-apply-std":
+        if admin or not (args.home and args.setup):
+            fail("launch-apply-std runs without administrator rights, with --home and --setup")
+        # A process started with other credentials is handed the starting user's environment.
+        local = args.home / "AppData" / "Local"
+        env = {**os.environ, "USERPROFILE": str(args.home), "LOCALAPPDATA": str(local),
+               "APPDATA": str(args.home / "AppData" / "Roaming"), "TEMP": str(local / "Temp"), "TMP": str(local / "Temp")}
+        work = local / "ZanColdStartStd"
+        (work / "stage").mkdir(parents=True)
+        launch_apply_std(Release(args.tool.resolve(), work / "stage"), work, args.setup, env)
+        print(f"PASS {args.check}", flush=True)
+        return
+    if not admin:
         fail("requires administrator privileges")
     with tempfile.TemporaryDirectory(prefix="zan-machine-e2e-") as stage:
         release = Release(args.tool.resolve(), Path(os.path.realpath(stage)))
         {"self-replace": self_replace, "apply-rows": apply_rows, "delta": delta,
-         "release-refuses": release_refuses, "v0514-handoff": v0514_handoff}[args.check](release)
+         "release-refuses": release_refuses, "launch-apply": launch_apply, "v0514-handoff": v0514_handoff}[args.check](release)
     print(f"PASS {args.check}", flush=True)
 
 

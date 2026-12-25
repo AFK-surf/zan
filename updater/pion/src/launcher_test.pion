@@ -119,3 +119,167 @@ test "legacy cleanup refuses paths that overlap User Data or the machine install
   }
   let _ = fs::remove_all(w, root)
 }
+
+struct LaunchApplyCase {
+  mut env : String
+  mut pending : Option[PendingAppUpdate]
+  mut running : Bool
+  mut now_s : Int64
+  mut asked : String
+  mut held : Bool
+  mut keeps : Bool
+  mut starts : Bool
+  mut started : Int
+}
+
+fn staged_machine_update(version : String, sha : String) -> PendingAppUpdate {
+  PendingAppUpdate::{
+    version, from_version: "0.5.25", delta_from_version: "", engine_version: "", tree_sha256: "", staged_path: "",
+    install_path: "C:\\Program Files\\Zan", running_bundle_path: "", method: "installer", installer_sha256: sha,
+    envelope_path: "", downloaded_bytes: 0L, full_archive_bytes: 0L, ready_at: "2026-12-25T00:00:00Z", swapped: false,
+    resume: false,
+  }
+}
+
+// 2026-12-25T00:00:00Z, when staged_machine_update became ready.
+let LAUNCH_APPLY_READY_S : Int64 = 1798156800L
+
+fn launch_apply_case() -> LaunchApplyCase {
+  LaunchApplyCase::{
+    env: "", pending: Some(staged_machine_update("0.5.26", "aa")), running: false, now_s: LAUNCH_APPLY_READY_S, asked: "",
+    held: false, keeps: true, starts: true, started: 0,
+  }
+}
+
+fn launch_apply_try(c : LaunchApplyCase, ready_hours : Int64 = 0L, root : String = "c:\\program files\\zan\\") -> Bool {
+  launch_apply_with(LaunchApplyBackend::{
+    env: fn(name : String) -> Option[String] { if name == LAUNCH_APPLY_SKIP_ENV && c.env != "" { Some(c.env) } else { None } },
+    pending: fn() -> Option[PendingAppUpdate] { c.pending },
+    committed: fn() -> String { "0.5.25" },
+    running: fn() -> Bool { c.running },
+    held: fn() -> Bool { c.held },
+    now_s: fn() -> Int64 { c.now_s },
+    asked: fn() -> String { c.asked },
+    mark: fn(offer : String) -> Bool {
+      if c.keeps { c.asked = offer }
+      c.keeps
+    },
+    start: fn() -> Bool {
+      c.started += 1
+      c.starts
+    },
+  }, root, ready_hours)
+}
+
+test "a cold start hands a staged machine update to relaunch once for each offer" {
+  let c = launch_apply_case()
+  debug_assert(launch_apply_try(c) && c.started == 1 && c.asked == "0.5.26 aa", "the first cold start applies")
+  debug_assert(!launch_apply_try(c) && c.started == 1, "the same version and hash is not asked for again")
+  c.pending = Some(staged_machine_update("0.5.26", "bb"))
+  debug_assert(launch_apply_try(c) && c.started == 2, "another payload of that version is a new offer")
+  c.pending = Some(staged_machine_update("0.5.27", "bb"))
+  debug_assert(launch_apply_try(c) && c.started == 3 && c.asked == "0.5.27 bb", "so is another version")
+}
+
+test "a launch started by relaunch, or beside a running Zan, starts the browser and asks for nothing" {
+  let c = launch_apply_case()
+  c.env = "1"
+  debug_assert(!launch_apply_try(c) && c.started == 0 && c.asked == "", "relaunch's launcher does not apply again")
+  c.env = ""
+  c.running = true
+  debug_assert(!launch_apply_try(c) && c.started == 0 && c.asked == "", "a running Zan keeps its files; the offer stays")
+  c.running = false
+  debug_assert(launch_apply_try(c) && c.started == 1, "the next cold start applies")
+}
+
+test "a paused or not rolled out release is not applied on a cold start until a check finds it active" {
+  let c = launch_apply_case()
+  c.held = true
+  debug_assert(!launch_apply_try(c) && c.started == 0 && c.asked == "", "held: nothing asked, the offer stays")
+  c.held = false
+  debug_assert(launch_apply_try(c) && c.started == 1, "active again: the next cold start applies")
+}
+
+test "an apply that found Zan or an installer busy earns its offer one more cold start, and no third" {
+  let c = launch_apply_case()
+  debug_assert(launch_apply_try(c) && c.asked == "0.5.26 aa", "asked")
+  c.asked = launch_apply_after_busy(c.asked)
+  debug_assert(c.asked == "0.5.26 aa again", "busy: it may be asked for once more")
+  debug_assert(launch_apply_try(c) && c.started == 2 && c.asked == "0.5.26 aa last", "asked the second time")
+  c.asked = launch_apply_after_busy(c.asked)
+  debug_assert(c.asked == "0.5.26 aa last", "busy again: the record stands")
+  debug_assert(!launch_apply_try(c) && c.started == 2, "and there is no third time")
+  debug_assert(launch_apply_after_busy("") == "" && launch_apply_after_busy("0.5.26 aa again") == "0.5.26 aa again",
+    "nothing asked, or a second time already owed: unchanged")
+  c.pending = Some(staged_machine_update("0.5.27", "bb"))
+  debug_assert(launch_apply_try(c) && c.started == 3 && c.asked == "0.5.27 bb", "another offer starts over")
+}
+
+test "the cold start waits LAUNCH_APPLY_READY_HOURS after staging; 0 is the next cold start" {
+  debug_assert(LAUNCH_APPLY_READY_HOURS == 0L, "shipped value")
+  let now = launch_apply_case()
+  debug_assert(launch_apply_try(now, ready_hours=0L) && now.started == 1, "0 hours: applied the moment it is staged")
+  let c = launch_apply_case()
+  c.now_s = LAUNCH_APPLY_READY_S + 24L * 3600L - 1L
+  debug_assert(!launch_apply_try(c, ready_hours=24L) && c.started == 0 && c.asked == "", "24 hours: not a second before")
+  c.now_s = LAUNCH_APPLY_READY_S + 24L * 3600L
+  debug_assert(launch_apply_try(c, ready_hours=24L) && c.started == 1, "24 hours: applied from then on")
+  let odd = launch_apply_case()
+  odd.pending = Some(PendingAppUpdate::{ ..staged_machine_update("0.5.26", "aa"), ready_at: "soon" })
+  odd.now_s = LAUNCH_APPLY_READY_S + 100L * 3600L
+  debug_assert(!launch_apply_try(odd, ready_hours=24L) && odd.started == 0, "an unreadable time never applies under a wait")
+  debug_assert(launch_apply_try(odd, ready_hours=0L), "and is not read without one")
+}
+
+test "only a newer installer update for this installation is handed over; a failed handover starts the browser" {
+  let none = launch_apply_case()
+  none.pending = None
+  debug_assert(!launch_apply_try(none), "nothing staged")
+  for other in [
+    PendingAppUpdate::{ ..staged_machine_update("0.5.26", "aa"), method: "delta" },
+    PendingAppUpdate::{ ..staged_machine_update("0.5.26", "aa"), install_path: "D:\\Zan" },
+    staged_machine_update("0.5.25", "aa"), staged_machine_update("0.5.24", "aa"), staged_machine_update("", "aa"),
+  ] {
+    let c = launch_apply_case()
+    c.pending = Some(other)
+    debug_assert(!launch_apply_try(c) && c.started == 0 && c.asked == "", "not handed over: " + other.version + " " + other.method)
+  }
+  let unkept = launch_apply_case()
+  unkept.keeps = false
+  debug_assert(!launch_apply_try(unkept) && unkept.started == 0, "an offer that cannot be recorded is not asked for")
+  let dead = launch_apply_case()
+  dead.starts = false
+  debug_assert(!launch_apply_try(dead) && dead.started == 1, "relaunch did not start: the launcher starts the browser")
+  debug_assert(!launch_apply_try(dead) && dead.started == 1, "and that offer was asked for once")
+}
+
+test "relaunch gets the launcher's arguments as written" {
+  debug_assert(launcher_raw_args("\"C:\\Program Files\\Zan\\ZanLauncher.exe\"") == "", "none")
+  debug_assert(launcher_raw_args("ZanLauncher.exe   --a \"b c\"  ") == "--a \"b c\"  ", "plain")
+  let tail = "--single-argument https://x.test/?q=\"d e\"&f=\\\"g"
+  debug_assert(launcher_raw_args("\"C:\\Z an\\ZanLauncher.exe\" " + tail) == tail, "a link is passed on byte for byte")
+}
+
+test "a cold start's offer is asked for again only when the apply found Zan or an installer busy" (w : World) {
+  debug_assert(launch_apply_forgets(win_apply_error(Ok(3))) && launch_apply_forgets(win_apply_error(Ok(4))), "busy: ask again")
+  for answered in [Ok(1223), Ok(5), Ok(15), Ok(17), Err("pending payload does not match signed release"), Ok(0)] {
+    debug_assert(!launch_apply_forgets(win_apply_error(answered)), "kept: " + win_apply_error(answered))
+  }
+  let user_data = path_join(mk_tmp(w, "launch-apply-asked"), "User Data")
+  debug_assert(launch_apply_asked(w, user_data) == "", "nothing asked yet")
+  debug_assert(launch_apply_mark(user_data, "0.5.26 aa") && launch_apply_asked(w, user_data) == "0.5.26 aa", "recorded")
+  launch_apply_forget(w, user_data)
+  debug_assert(launch_apply_asked(w, user_data) == "0.5.26 aa again", "once more")
+  launch_apply_forget(w, user_data)
+  debug_assert(launch_apply_asked(w, user_data) == "0.5.26 aa again", "and only once")
+  let _ = fs::remove_all(w, path_dir(user_data))
+}
+
+test "the machine handoff verifies with the production keys alone unless the E2E entry point adds its test key" {
+  let release = must_ok(machine_handoff_keys(release_trust()))
+  debug_assert(release.length() == must_ok(production_update_keys()).length(), "release: the production keys")
+  for key in release { debug_assert(key.id != "test-rel-1", "release: no test key") }
+  let test_key = must_ok(e2e_trust_key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="))
+  let e2e = must_ok(machine_handoff_keys(UpdaterTrust::{ test_key, unsigned_setups: true }))
+  debug_assert(e2e.length() == release.length() + 1 && e2e[e2e.length() - 1].id == "test-rel-1", "E2E: and its key")
+}
