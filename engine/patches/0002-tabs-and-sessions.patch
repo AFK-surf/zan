@@ -507,10 +507,12 @@ index 59f610ada3ad5ee08f0766cf05af435f2ca3b214..3121d465abfecf4bbd26fefb6f475f94
  }
  
 diff --git a/chrome/browser/ui/browser_commands.cc b/chrome/browser/ui/browser_commands.cc
-index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9dec82305d5 100644
+index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..16316a3692b9edc54d4af50e079d83114e62904b 100644
 --- a/chrome/browser/ui/browser_commands.cc
 +++ b/chrome/browser/ui/browser_commands.cc
-@@ -3,6 +3,7 @@
+@@ -1,11 +1,12 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
  
  #include "chrome/browser/ui/browser_commands.h"
@@ -518,18 +520,33 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
  
  #include <algorithm>
  #include <memory>
-@@ -772,6 +773,10 @@ void ReloadInternal(BrowserWindowInterface* browser,
-       new_tab->Focus();
-     }
+ #include <numeric>
+ #include <optional>
+ #include <ranges>
+@@ -763,12 +764,19 @@ void ReloadInternal(BrowserWindowInterface* browser,
+     tabs::TabInterface* const new_tab_interface =
+         GetTabAndRevertIfNecessaryHelper(browser, disposition, tab);
+     CHECK(new_tab_interface);
+     WebContents* const new_tab = new_tab_interface->GetContents();
+     CHECK(new_tab);
  
 +    if (zan::DrmTabReload(new_tab, bypass_cache)) {
++      if (tab == active_tab && !new_tab->FocusLocationBarByDefault()) {
++        zan::DrmTabFocusPage(new_tab);
++      }
 +      continue;
 +    }
 +
-     DevToolsWindow* const devtools =
-         DevToolsWindow::GetInstanceForInspectedWebContents(new_tab);
-     constexpr content::ReloadType kBypassingType =
-@@ -981,8 +986,18 @@ BrowserWindowInterface* OpenEmptyWindow(Profile* profile,
+     // If the `tab` is the activated page, give the focus to it, as this is
+     // caused by a user action
+     if (tab == active_tab && !new_tab->FocusLocationBarByDefault()) {
+       new_tab->Focus();
+     }
+ 
+@@ -978,14 +986,24 @@ BrowserWindowInterface* OpenEmptyWindow(Profile* profile,
+   BrowserWindowInterface* browser =
+       waap::CreateBrowserWindowAndRecordCreationSource(
+           std::move(params), waap::NewWindowCreationSource::kNewEmptyWindow);
  
    // Startup tabs could be created during browser creation. Add an empty tab
    // only if no tabs are created.
@@ -549,7 +566,13 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
    }
  
    browser->GetWindow()->Show();
-@@ -1009,6 +1024,12 @@ bool CanGoBack(const BrowserWindowInterface* browser) {
+   return browser;
+ }
+ 
+@@ -1006,12 +1024,18 @@ void OpenURLOffTheRecord(Profile* profile, const GURL& url) {
+ 
+ bool CanGoBack(const BrowserWindowInterface* browser) {
+   return CanGoBack(browser->GetTabStripModel()->GetActiveWebContents());
  }
  
  bool CanGoBack(content::WebContents* web_contents) {
@@ -562,7 +585,13 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
    return web_contents &&
           (web_contents->GetController().CanGoBack() ||
            back_to_opener::BackToOpenerController::CanGoBackToOpener(
-@@ -1022,11 +1043,18 @@ bool ShouldEnableBackButton(const BrowserWindowInterface* browser) {
+               web_contents));
+ }
+ 
+@@ -1019,17 +1043,24 @@ bool ShouldEnableBackButton(const BrowserWindowInterface* browser) {
+   content::WebContents* web_contents =
+       browser->GetTabStripModel()->GetActiveWebContents();
+   if (!web_contents) {
      return false;
    }
  
@@ -581,21 +610,33 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
    // If no regular back navigation, check for back-to-opener.
    return back_to_opener::BackToOpenerController::CanGoBackToOpener(
        web_contents);
-@@ -1079,6 +1107,13 @@ void MaybeShowFeatureBackNavigationMenuPromo(BrowserWindowInterface* browser,
+ }
+ 
+ enum class BackNavigationMenuIPHTrigger : int {
+@@ -1076,71 +1107,114 @@ void MaybeShowFeatureBackNavigationMenuPromo(BrowserWindowInterface* browser,
+         feature_engagement::kIPHBackNavigationMenuFeature);
+   }
+ }
  
  void GoBack(BrowserWindowInterface* browser,
              ui::mojom::WindowOpenDisposition disposition) {
 +  auto* current = browser->GetTabStripModel()->GetActiveWebContents();
-+  if (current && disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&
-+      !current->GetController().CanGoBack() &&
++  if (current &&
++      disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&
 +      (zan::DrmTabCanGoBack(current).value_or(false) ||
-+       zan::TabLifecycle::BackWithoutHistory(current, false).has_value())) {
++       (!current->GetController().CanGoBack() &&
++        zan::TabLifecycle::BackWithoutHistory(current, false).has_value()))) {
 +    return;
 +  }
    tabs::TabInterface* tab = GetTabAndRevertIfNecessary(browser, disposition);
    CHECK(tab);
    GoBack(tab->GetContents());
-@@ -1091,6 +1126,10 @@ void GoBack(content::WebContents* web_contents) {
+ }
+ 
+ void GoBack(content::WebContents* web_contents) {
+   base::RecordAction(UserMetricsAction("Back"));
+ 
+   if (!web_contents) {
      return;
    }
  
@@ -606,7 +647,12 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
    // Try regular back navigation first.
    if (web_contents->GetController().CanGoBack()) {
      web_contents->GetController().GoBack();
-@@ -1103,34 +1142,63 @@ void GoBack(content::WebContents* web_contents) {
+     BrowserWindowInterface* browser =
+         GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(
+             web_contents);
+     if (browser) {
+       MaybeShowFeatureBackNavigationMenuPromo(browser, web_contents);
+     }
      return;
    }
  
@@ -627,8 +673,8 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
 +  if (!web_contents) {
 +    return false;
 +  }
-+  if (zan::DrmTabCanGoForward(web_contents).value_or(false)) {
-+    return true;
++  if (auto can_forward = zan::DrmTabCanGoForward(web_contents)) {
++    return *can_forward;
 +  }
 +  return web_contents->GetController().CanGoForward();
  }
@@ -637,8 +683,8 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
 +  if (!web_contents) {
 +    return false;
 +  }
-+  if (zan::DrmTabCanGoForward(web_contents).value_or(false)) {
-+    return true;
++  if (auto can_forward = zan::DrmTabCanGoForward(web_contents)) {
++    return *can_forward;
 +  }
    return web_contents->GetController().CanGoForward();
  }
@@ -653,8 +699,8 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
 +  if (!web_contents) {
 +    return false;
 +  }
-+  if (zan::DrmTabCanGoForward(web_contents).value_or(false)) {
-+    return true;
++  if (auto can_forward = zan::DrmTabCanGoForward(web_contents)) {
++    return *can_forward;
 +  }
 +  return web_contents->GetController().ShouldEnableForwardButton();
  }
@@ -665,7 +711,6 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
 +  auto* current = browser->GetTabStripModel()->GetActiveWebContents();
 +  if (current &&
 +      disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&
-+      !current->GetController().CanGoForward() &&
 +      zan::DrmTabCanGoForward(current).value_or(false)) {
 +    return;
 +  }
@@ -678,7 +723,7 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
      tab->GetContents()->GetController().GoForward();
    }
  }
-@@ -1138,6 +1206,9 @@ void GoForward(BrowserWindowInterface* browser,
+ 
  void GoForward(content::WebContents* web_contents) {
    base::RecordAction(UserMetricsAction("Forward"));
    if (CanGoForward(web_contents)) {
@@ -688,7 +733,13 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
      web_contents->GetController().GoForward();
    }
  }
-@@ -1292,6 +1363,10 @@ base::WeakPtr<content::NavigationHandle> OpenCurrentURL(
+ 
+ void NavigateToIndexWithDisposition(
+     BrowserWindowInterface* browser,
+@@ -1289,12 +1363,16 @@ base::WeakPtr<content::NavigationHandle> OpenCurrentURL(
+ #endif
+   return result;
+ }
  
  void Stop(BrowserWindowInterface* browser) {
    base::RecordAction(UserMetricsAction("Stop"));
@@ -699,6 +750,9 @@ index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..aaaf23226d05131d5d5a52bc572ff9de
    browser->GetTabStripModel()->GetActiveWebContents()->Stop();
  }
  
+ void NewWindow(BrowserWindowInterface* browser) {
+   Profile* const profile = browser->GetProfile();
+ #if BUILDFLAG(IS_MAC)
 diff --git a/chrome/browser/ui/browser_tabrestore.cc b/chrome/browser/ui/browser_tabrestore.cc
 index f2a9542aea8d31977a7918886c41d5d9a49617af..24019c559189f8853c1023604148ee0372da6d50 100644
 --- a/chrome/browser/ui/browser_tabrestore.cc

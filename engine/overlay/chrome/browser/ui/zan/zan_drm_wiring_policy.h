@@ -340,6 +340,17 @@ inline DrmDisplaySnapshot BuildDrmDisplaySnapshot(
   }
   return snap;
 }
+inline std::optional<bool> DrmTabSnapshotCanGoBack(
+    const DrmDisplaySnapshot& snap) {
+  return (snap.in_container && snap.can_go_back)
+             ? std::optional<bool>(true)
+             : std::nullopt;
+}
+inline std::optional<bool> DrmTabSnapshotCanGoForward(
+    const DrmDisplaySnapshot& snap) {
+  return snap.in_container ? std::optional<bool>(snap.can_go_forward)
+                           : std::nullopt;
+}
 // 7. Active-tab + window-hidden visibility tracker (OCCLUDED is not hidden).
 class DrmTabShownTracker {
  public:

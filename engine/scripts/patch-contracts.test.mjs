@@ -1789,20 +1789,24 @@ test("removing GpuDataManager::IsGpuCompositingDisabled or OnGpuInfoUpdate fallb
   }
 });
 
-test("Mixed DRM Tab hooks wire prefs, BrowserView, and commands", () => {
-  const prefs = postImage("chrome/browser/prefs/browser_prefs.cc");
+function assertMixedDrmTabHooksContract(prefs, view, cmds) {
   assert.ok(prefs.includes("zan::RegisterDrmTabProfilePrefs(registry);"));
-
-  const view = postImage("chrome/browser/ui/views/frame/browser_view.cc");
   assert.ok(view.includes("zan::EnsureDrmTabStripObserver("));
   assert.ok(view.includes("zan::NotifyDrmTabBoundsChanged("));
 
-  const cmds = postImage("chrome/browser/ui/browser_commands.cc");
-  inOrder(
-    cmds,
-    "if (zan::DrmTabReload(new_tab, bypass_cache))",
-    "DevToolsWindow* const devtools =",
-  );
+  // P2-3: ReloadInternal routes container reload & FocusPage BEFORE Chromium's
+  // new_tab->Focus() so the parked Chromium page never steals focus.
+  const reloadBlock = cmds.split("BrowserWindowInterface* OpenEmptyWindow(")[0];
+  const reloadGuard =
+    "if (zan::DrmTabReload(new_tab, bypass_cache)) {\n" +
+    "      if (tab == active_tab && !new_tab->FocusLocationBarByDefault()) {\n" +
+    "        zan::DrmTabFocusPage(new_tab);\n" +
+    "      }\n" +
+    "      continue;\n" +
+    "    }";
+  assert.ok(reloadBlock.includes(reloadGuard), "missing DrmTabReload + DrmTabFocusPage block");
+  inOrder(reloadBlock, reloadGuard, "new_tab->Focus();");
+
   const canBack = after(cmds, "bool CanGoBack(content::WebContents*");
   inOrder(
     canBack,
@@ -1818,10 +1822,24 @@ test("Mixed DRM Tab hooks wire prefs, BrowserView, and commands", () => {
     "if (zan::DrmTabCanGoBack(web_contents).value_or(false))",
     "web_contents->GetController().ShouldEnableBackButton()",
   );
+
+  // P2-4: GoBack non-current-tab disposition guard protects container back
+  // unconditionally (even when parked Chromium page has back history), while
+  // keeping !CanGoBack() scoped to BackWithoutHistory.
   const goBackBrowser = after(cmds, "void GoBack(BrowserWindowInterface*");
+  const goBackGuard =
+    "  auto* current = browser->GetTabStripModel()->GetActiveWebContents();\n" +
+    "  if (current &&\n" +
+    "      disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&\n" +
+    "      (zan::DrmTabCanGoBack(current).value_or(false) ||\n" +
+    "       (!current->GetController().CanGoBack() &&\n" +
+    "        zan::TabLifecycle::BackWithoutHistory(current, false).has_value()))) {\n" +
+    "    return;\n" +
+    "  }";
+  assert.ok(goBackBrowser.includes(goBackGuard), "missing exact GoBack non-current-tab guard");
   inOrder(
     goBackBrowser,
-    "zan::DrmTabCanGoBack(current).value_or(false)",
+    goBackGuard,
     "GetTabAndRevertIfNecessary(browser, disposition)",
   );
   inOrder(
@@ -1829,31 +1847,58 @@ test("Mixed DRM Tab hooks wire prefs, BrowserView, and commands", () => {
     "if (zan::DrmTabGoBack(web_contents))",
     "if (web_contents->GetController().CanGoBack())",
   );
+
+  // Tri-state CanGoForward / ShouldEnableForwardButton: in_container always
+  // returns *can_forward (never leaks parked Chromium forward history).
+  const triStateForward =
+    "  if (auto can_forward = zan::DrmTabCanGoForward(web_contents)) {\n" +
+    "    return *can_forward;\n" +
+    "  }";
   const canFwdBrowser = after(
     cmds,
     "bool CanGoForward(const BrowserWindowInterface* browser)",
-  );
+  ).split("bool CanGoForward(content::WebContents*")[0];
   inOrder(
     canFwdBrowser,
-    "if (zan::DrmTabCanGoForward(web_contents).value_or(false))",
+    triStateForward,
     "web_contents->GetController().CanGoForward()",
   );
-  const canFwdWc = after(cmds, "bool CanGoForward(content::WebContents*");
+  const canFwdWc = after(
+    cmds,
+    "bool CanGoForward(content::WebContents*",
+  ).split("bool ShouldEnableForwardButton(")[0];
   inOrder(
     canFwdWc,
-    "if (zan::DrmTabCanGoForward(web_contents).value_or(false))",
+    triStateForward,
     "web_contents->GetController().CanGoForward()",
   );
-  const enableFwd = after(cmds, "bool ShouldEnableForwardButton(");
+  const enableFwd = after(
+    cmds,
+    "bool ShouldEnableForwardButton(",
+  ).split("void GoForward(BrowserWindowInterface*")[0];
   inOrder(
     enableFwd,
-    "if (zan::DrmTabCanGoForward(web_contents).value_or(false))",
-    "ShouldEnableForwardButton()",
+    triStateForward,
+    "web_contents->GetController().ShouldEnableForwardButton()",
   );
-  const goFwdBrowser = after(cmds, "void GoForward(BrowserWindowInterface*");
+
+  // P2-4: GoForward non-current-tab disposition guard protects container
+  // forward without gating on !current->GetController().CanGoForward().
+  const goFwdBrowser = after(
+    cmds,
+    "void GoForward(BrowserWindowInterface*",
+  ).split("void GoForward(content::WebContents*")[0];
+  const goFwdGuard =
+    "  auto* current = browser->GetTabStripModel()->GetActiveWebContents();\n" +
+    "  if (current &&\n" +
+    "      disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&\n" +
+    "      zan::DrmTabCanGoForward(current).value_or(false)) {\n" +
+    "    return;\n" +
+    "  }";
+  assert.ok(goFwdBrowser.includes(goFwdGuard), "missing exact GoForward non-current-tab guard");
   inOrder(
     goFwdBrowser,
-    "zan::DrmTabCanGoForward(current).value_or(false)",
+    goFwdGuard,
     "if (zan::DrmTabGoForward(tab->GetContents()))",
   );
   const goFwdWc = after(cmds, "void GoForward(content::WebContents*");
@@ -1868,4 +1913,97 @@ test("Mixed DRM Tab hooks wire prefs, BrowserView, and commands", () => {
     "zan::DrmTabStop(wc)",
     "browser->GetTabStripModel()->GetActiveWebContents()->Stop()",
   );
+}
+
+test("Mixed DRM Tab hooks wire prefs, BrowserView, and commands", () => {
+  assertMixedDrmTabHooksContract(
+    postImage("chrome/browser/prefs/browser_prefs.cc"),
+    postImage("chrome/browser/ui/views/frame/browser_view.cc"),
+    postImage("chrome/browser/ui/browser_commands.cc"),
+  );
+});
+
+test("removing or weakening Mixed DRM Tab command hooks fails the contract", () => {
+  const prefs = postImage("chrome/browser/prefs/browser_prefs.cc");
+  const view = postImage("chrome/browser/ui/views/frame/browser_view.cc");
+  const cmds = postImage("chrome/browser/ui/browser_commands.cc");
+
+  const reloadBlock =
+    "    if (zan::DrmTabReload(new_tab, bypass_cache)) {\n" +
+    "      if (tab == active_tab && !new_tab->FocusLocationBarByDefault()) {\n" +
+    "        zan::DrmTabFocusPage(new_tab);\n" +
+    "      }\n" +
+    "      continue;\n" +
+    "    }";
+  const focusBlock =
+    "    if (tab == active_tab && !new_tab->FocusLocationBarByDefault()) {\n" +
+    "      new_tab->Focus();\n" +
+    "    }";
+  const triState =
+    "  if (auto can_forward = zan::DrmTabCanGoForward(web_contents)) {\n" +
+    "    return *can_forward;\n" +
+    "  }";
+  const weakForward =
+    "  if (zan::DrmTabCanGoForward(web_contents).value_or(false)) {\n" +
+    "    return true;\n" +
+    "  }";
+  const replaceNth = (str, needle, repl, nth) => {
+    let idx = -1;
+    for (let i = 0; i <= nth; i++) {
+      idx = str.indexOf(needle, idx + 1);
+      assert.ok(idx >= 0, `missing occurrence ${nth} of ${needle}`);
+    }
+    return str.slice(0, idx) + repl + str.slice(idx + needle.length);
+  };
+
+  const cases = [
+    [prefs.replace("zan::RegisterDrmTabProfilePrefs(registry);", ""), view, cmds],
+    [prefs, view.replace("zan::EnsureDrmTabStripObserver(", "EnsureDrmTabStripObserverDisabled("), cmds],
+    [prefs, view.replace("zan::NotifyDrmTabBoundsChanged(", "NotifyDrmTabBoundsChangedDisabled("), cmds],
+    // ReloadInternal: swap reload after new_tab->Focus(), drop FocusPage, drop active_tab guard
+    [prefs, view, cmds.replace(reloadBlock, "").replace(focusBlock, focusBlock + "\n\n" + reloadBlock)],
+    [prefs, view, cmds.replace("zan::DrmTabFocusPage(new_tab);", "")],
+    [prefs, view, cmds.replace("if (tab == active_tab && !new_tab->FocusLocationBarByDefault()) {\n        zan::DrmTabFocusPage(new_tab);", "if (true) {\n        zan::DrmTabFocusPage(new_tab);")],
+    // CanGoBack / ShouldEnableBackButton
+    [prefs, view, replaceNth(cmds, "if (zan::DrmTabCanGoBack(web_contents).value_or(false))", "if (false)", 0)],
+    [prefs, view, replaceNth(cmds, "if (zan::DrmTabCanGoBack(web_contents).value_or(false))", "if (false)", 1)],
+    // GoBack non-current-tab guard mutations
+    [prefs, view, cmds.replace(
+      "  if (current &&\n      disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&\n      (zan::DrmTabCanGoBack(current).value_or(false) ||",
+      "  if (current &&\n      (zan::DrmTabCanGoBack(current).value_or(false) ||",
+    )],
+    [prefs, view, cmds.replace(
+      "      (zan::DrmTabCanGoBack(current).value_or(false) ||\n       (!current->GetController().CanGoBack() &&\n        zan::TabLifecycle::BackWithoutHistory(current, false).has_value()))) {",
+      "      !current->GetController().CanGoBack() &&\n      (zan::DrmTabCanGoBack(current).value_or(false) ||\n       zan::TabLifecycle::BackWithoutHistory(current, false).has_value())) {",
+    )],
+    [prefs, view, cmds.replace(
+      "       (!current->GetController().CanGoBack() &&\n        zan::TabLifecycle::BackWithoutHistory(current, false).has_value()))) {",
+      "       zan::TabLifecycle::BackWithoutHistory(current, false).has_value())) {",
+    )],
+    // GoBack(WebContents*)
+    [prefs, view, cmds.replace("if (zan::DrmTabGoBack(web_contents))", "if (false)")],
+    // CanGoForward (both overloads) and ShouldEnableForwardButton tri-state weakened
+    [prefs, view, replaceNth(cmds, triState, weakForward, 0)],
+    [prefs, view, replaceNth(cmds, triState, weakForward, 1)],
+    [prefs, view, replaceNth(cmds, triState, weakForward, 2)],
+    // GoForward non-current-tab guard mutations
+    [prefs, view, cmds.replace(
+      "  if (current &&\n      disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&\n      zan::DrmTabCanGoForward(current).value_or(false)) {",
+      "  if (current &&\n      zan::DrmTabCanGoForward(current).value_or(false)) {",
+    )],
+    [prefs, view, cmds.replace(
+      "  if (current &&\n      disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&\n      zan::DrmTabCanGoForward(current).value_or(false)) {",
+      "  if (current &&\n      disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&\n      !current->GetController().CanGoForward() &&\n      zan::DrmTabCanGoForward(current).value_or(false)) {",
+    )],
+    // GoForward(BrowserWindowInterface*) & GoForward(WebContents*) & Stop
+    [prefs, view, cmds.replace("if (zan::DrmTabGoForward(tab->GetContents()))", "if (false)")],
+    [prefs, view, cmds.replace("if (zan::DrmTabGoForward(web_contents))", "if (false)")],
+    [prefs, view, cmds.replace("zan::DrmTabStop(wc)", "false")],
+  ];
+
+  assert.ok(cases.length >= 18);
+  for (const [p, v, c] of cases) {
+    assert.ok(p !== prefs || v !== view || c !== cmds);
+    assert.throws(() => assertMixedDrmTabHooksContract(p, v, c), assert.AssertionError);
+  }
 });

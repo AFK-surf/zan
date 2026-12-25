@@ -600,9 +600,7 @@ void NotifyDrmTabBoundsChanged(TabStripModel* model) {
 std::optional<bool> DrmTabCanGoBack(content::WebContents* wc) {
   if (GlobalCounters().helpers_alive == 0 || !wc) return std::nullopt;
   auto* h = ZanDrmTabHelper::FromWebContents(wc);
-  return (h && h->snapshot().in_container && h->snapshot().can_go_back)
-             ? std::optional<bool>(true)
-             : std::nullopt;
+  return h ? DrmTabSnapshotCanGoBack(h->snapshot()) : std::nullopt;
 }
 bool DrmTabGoBack(content::WebContents* wc) {
   if (GlobalCounters().helpers_alive == 0 || !wc) return false;
@@ -612,9 +610,7 @@ bool DrmTabGoBack(content::WebContents* wc) {
 std::optional<bool> DrmTabCanGoForward(content::WebContents* wc) {
   if (GlobalCounters().helpers_alive == 0 || !wc) return std::nullopt;
   auto* h = ZanDrmTabHelper::FromWebContents(wc);
-  return (h && h->snapshot().in_container && h->snapshot().can_go_forward)
-             ? std::optional<bool>(true)
-             : std::nullopt;
+  return h ? DrmTabSnapshotCanGoForward(h->snapshot()) : std::nullopt;
 }
 bool DrmTabGoForward(content::WebContents* wc) {
   if (GlobalCounters().helpers_alive == 0 || !wc) return false;
@@ -630,6 +626,10 @@ bool DrmTabStop(content::WebContents* wc) {
   if (GlobalCounters().helpers_alive == 0 || !wc) return false;
   auto* h = ZanDrmTabHelper::FromWebContents(wc);
   return h && h->Stop();
+}
+void DrmTabFocusPage(content::WebContents* wc) {
+  if (GlobalCounters().helpers_alive == 0 || !wc) return;
+  if (auto* h = ZanDrmTabHelper::FromWebContents(wc)) h->FocusPage();
 }
 ZanDrmTabStripObserver::ZanDrmTabStripObserver(TabStripModel* model)
     : model_(model) {
@@ -681,12 +681,13 @@ void ZanDrmTabStripObserver::SyncVisibleInStrip() {
         }))
       return;
   }
-  for (const auto& old : visible_helpers_) {
+  auto prev = std::move(visible_helpers_);
+  visible_helpers_.clear();
+  for (const auto& old : prev) {
     if (old && std::find(cur.begin(), cur.end(), old->web_contents()) ==
                    cur.end())
       old->SetActiveInStrip(false);
   }
-  visible_helpers_.clear();
   for (content::WebContents* wc : cur) {
     AttachIfEnabled(wc, true);
     if (auto* h = ZanDrmTabHelper::FromWebContents(wc))
