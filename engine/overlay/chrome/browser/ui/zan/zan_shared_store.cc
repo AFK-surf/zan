@@ -414,38 +414,43 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
   return std::string();
 }
 
+// Puts a Profile's archived tabs in their order, the newest first (archivedAt),
+// and keeps as many of them as it may have.
+void KeepNewestArchived(base::ListValue* list) {
+  std::vector<base::Value> items;
+  items.reserve(list->size());
+  for (auto& item : *list) {
+    items.push_back(std::move(item));
+  }
+  std::stable_sort(items.begin(), items.end(),
+                   [](const base::Value& a, const base::Value& b) {
+                     const auto* da = a.GetIfDict();
+                     const auto* db = b.GetIfDict();
+                     const double ta =
+                         da ? da->FindDouble("archivedAt").value_or(0.0) : 0.0;
+                     const double tb =
+                         db ? db->FindDouble("archivedAt").value_or(0.0) : 0.0;
+                     return ta > tb;
+                   });
+  if (items.size() > kMaxArchivedTabsPerProfile) {
+    items.resize(kMaxArchivedTabsPerProfile);
+  }
+  list->clear();
+  for (auto& item : items) {
+    list->Append(std::move(item));
+  }
+}
+
 // Single authoritative collection-invariant pass applied to EVERY profile
 // write (both plain full-field writes and `__ops` incremental writes):
 //   - archivedTabs: newest-first (archivedAt descending), capped at 200
 //   - favorites: capped at 12 per Profile
+// (A Space put into a Profile whole keeps the first: PutSpaceIntoProfile.)
 void NormalizeProfileCollections(base::DictValue& candidate,
                                  base::DictValue& effective_patch) {
   if (effective_patch.contains("archivedTabs")) {
     if (base::ListValue* list = candidate.FindList("archivedTabs")) {
-      std::vector<base::Value> items;
-      items.reserve(list->size());
-      for (auto& item : *list) {
-        items.push_back(std::move(item));
-      }
-      std::stable_sort(items.begin(), items.end(),
-                       [](const base::Value& a, const base::Value& b) {
-                         const auto* da = a.GetIfDict();
-                         const auto* db = b.GetIfDict();
-                         const double ta =
-                             da ? da->FindDouble("archivedAt").value_or(0.0)
-                                : 0.0;
-                         const double tb =
-                             db ? db->FindDouble("archivedAt").value_or(0.0)
-                                : 0.0;
-                         return ta > tb;
-                       });
-      if (items.size() > kMaxArchivedTabsPerProfile) {
-        items.resize(kMaxArchivedTabsPerProfile);
-      }
-      list->clear();
-      for (auto& item : items) {
-        list->Append(std::move(item));
-      }
+      KeepNewestArchived(list);
       effective_patch.Set("archivedTabs", list->Clone());
     }
   }
@@ -649,6 +654,9 @@ base::DictValue PutSpaceIntoProfile(const base::DictValue& snapshot,
       }
     }
     prof_patch.Set(field, std::move(items));
+  }
+  if (base::ListValue* archived = prof_patch.FindList("archivedTabs")) {
+    KeepNewestArchived(archived);
   }
   return prof_patch;
 }

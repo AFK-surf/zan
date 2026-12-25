@@ -1329,9 +1329,13 @@ int main() {
         {"folders", L{D{{"id", "f-lab"}, {"spaceId", "sp-lab"}}, D{{"id", "f-home"}, {"spaceId", "sp-home"}},
                       D{{"id", "f-lab-sub"}, {"parentId", "f-lab"}}}},
         {"tabMetaByUrl", D{{"https://both.test/", D{{"spaceId", "sp-lab"}}}, {"https://sub.test/", D{{"folderId", "f-lab-sub"}}}}},
-        {"archivedTabs", L{D{{"id", "arch-lab"}, {"spaceId", "sp-lab"}}}},
+        {"archivedTabs", L{D{{"id", "arch-lab"}, {"spaceId", "sp-lab"}, {"archivedAt", 1500.0}},
+                           D{{"id", "arch-gone"}, {"spaceId", "sp-lab"}, {"archivedAt", 1.0}}}},
         {"pinnedTabs", L{D{{"id", "pin-lab"}, {"spaceId", "sp-lab"}}, D{{"id", "pin-home"}, {"spaceId", "sp-home"}}}}};
-    const D to{{"favorites", L{D{{"id", "fav-work"}}}},
+    L full;
+    for (int i = 0; i < 199; ++i) full.Append(base::Value(D{{"id", "arch-" + std::to_string(i)}, {"spaceId", "sp-work"}, {"archivedAt", 2000.0 - i * 10}}));
+    const D to{{"archivedTabs", std::move(full)},
+               {"favorites", L{D{{"id", "fav-work"}}}},
                {"folders", L{D{{"id", "f-work"}, {"spaceId", "sp-work"}}}},
                {"tabMetaByUrl", D{{"https://both.test/", D{{"spaceId", "sp-work"}}}}}};
     put(dir / "profiles" / "Default.json", from);
@@ -1348,6 +1352,10 @@ int main() {
     for (const char* part : {"f-lab", "f-lab-sub", "arch-lab", "pin-lab", "https://sub.test/"}) {
       Expect(!has(old_disk, part) && has(new_disk, part), "all that is in the Space goes with it, on disk");
     }
+    const base::ListValue& archived = *store.io_profiles_["Profile 1"].FindList("archivedTabs");
+    Expect(archived.size() == 200 && *archived[0].GetIfDict()->FindString("id") == "arch-0" &&
+               *archived[51].GetIfDict()->FindString("id") == "arch-lab" && !has(new_disk, "arch-gone"),
+           "its archived tabs go among the Profile's by when they were archived, the oldest past 200 left out");
     Expect(has(old_disk, "fav-home") && has(old_disk, "f-home") && has(old_disk, "pin-home") &&
                has(new_disk, "fav-work") && has(new_disk, "f-work") && !has(new_disk, "fav-home"),
            "Favorites and the other Spaces stay where they are");
@@ -1532,6 +1540,7 @@ int main() {
       };
       for (const bool all : {true, false}) {
         const auto fail_at = [all](int n) { (all ? base::g_fail_writes_from_call : base::g_fail_write_on_call) = n; };
+        left("SetSpaceProfile", 2, all, [&](Store& s, int n) { fail_at(n); return s.SetSpaceProfileOnIo(root, "sp-lab", "Profile 1"); });
         left("SetSpaceProfile", 3, all, [&](Store& s, int n) { fail_at(n); return s.SetSpaceProfileOnIo(root, "sp-lab", "Profile 1"); });
         left("MoveSpaceIntoFolder", 2, all, [&](Store& s, int n) { fail_at(n); return s.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-home", "made"); });
         left("RestoreSpace", 2, all, [&](Store& s, int n) {
