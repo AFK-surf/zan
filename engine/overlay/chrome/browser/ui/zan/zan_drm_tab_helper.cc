@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_drm_tab_helper.h"
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -9,11 +10,13 @@
 #include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/no_destructor.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
 #include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
@@ -55,6 +58,13 @@ namespace {
 DrmTabCounters& GlobalCounters() {
   static DrmTabCounters counters;
   return counters;
+}
+std::map<TabStripModel*, std::unique_ptr<ZanDrmTabStripObserver>>&
+DrmTabStripObservers() {
+  static base::NoDestructor<
+      std::map<TabStripModel*, std::unique_ptr<ZanDrmTabStripObserver>>>
+      observers;
+  return *observers;
 }
 DrmPlatform CurrentDrmPlatform() {
 #if BUILDFLAG(IS_MAC)
@@ -181,9 +191,6 @@ class DrmNavigationThrottle final : public content::NavigationThrottle {
   ~DrmNavigationThrottle() override = default;
 
   ThrottleCheckResult WillStartRequest() override { return CheckNavigation(); }
-  ThrottleCheckResult WillRedirectRequest() override {
-    return CheckNavigation();
-  }
   const char* GetNameForLogging() override {
     return "ZanDrmNavigationThrottle";
   }
@@ -261,12 +268,30 @@ ZanDrmTabHelper::ZanDrmTabHelper(content::WebContents* contents)
       DrmProfileIdFromKey(is_otr, raw_key), DrmRoutingConfigFromPrefs(profile),
       shown_tracker_.shown());
   controller_->OnTabMutedChanged(contents->IsAudioMuted());
+  if (profile && !profile->ShutdownStarted()) {
+    if (PrefService* prefs = profile->GetPrefs(); prefs) {
+      pref_registrar_.Init(prefs);
+      auto cb = base::BindRepeating(&ZanDrmTabHelper::OnPrefsChanged,
+                                    base::Unretained(this));
+      for (const char* pref : {kDrmTabEnabledPref, kDrmTabAutoDedicatedPref,
+                               kDrmTabAutoEmePref, kDrmTabAllowlistPref,
+                               kDrmTabDenylistPref}) {
+        if (prefs->FindPreference(pref)) pref_registrar_.Add(pref, cb);
+      }
+    }
+  }
   RefreshSnapshot();
 }
 ZanDrmTabHelper::~ZanDrmTabHelper() {
+  pref_registrar_.RemoveAll();
+  pending_leaving_handle_.reset();
   activation_timer_.Stop();
   controller_.reset();
   if (GlobalCounters().helpers_alive > 0) --GlobalCounters().helpers_alive;
+}
+void ZanDrmTabHelper::OnPrefsChanged() {
+  if (Profile* profile = ProfileFor(web_contents()))
+    OnConfigChanged(DrmRoutingConfigFromPrefs(profile));
 }
 void ZanDrmTabHelper::OnUserToggleMute(bool muted) {
   if (parking_mute_.parked()) {
@@ -283,11 +308,15 @@ void ZanDrmTabHelper::SetActiveInStrip(bool active) {
 }
 void ZanDrmTabHelper::DidStartNavigation(content::NavigationHandle* handle) {
   if (!handle || !handle->IsInPrimaryMainFrame()) return;
+  if (pending_leaving_handle_ && pending_leaving_handle_.get() == handle)
+    pending_leaving_handle_.reset();
   nav_tracker_.OnNavigationStarted(
       static_cast<uint64_t>(handle->GetNavigationId()));
 }
 void ZanDrmTabHelper::DidFinishNavigation(content::NavigationHandle* handle) {
   if (!handle || !handle->IsInPrimaryMainFrame()) return;
+  if (pending_leaving_handle_ && pending_leaving_handle_.get() == handle)
+    pending_leaving_handle_.reset();
   const uint64_t nav_id = static_cast<uint64_t>(handle->GetNavigationId());
   if (!handle->HasCommitted()) {
     nav_tracker_.OnNavigationFinished(nav_id);
@@ -315,6 +344,8 @@ void ZanDrmTabHelper::OnVisibilityChanged(content::Visibility visibility) {
     controller_->OnTabShownChanged(*next);
 }
 void ZanDrmTabHelper::WebContentsDestroyed() {
+  pref_registrar_.RemoveAll();
+  pending_leaving_handle_.reset();
   activation_timer_.Stop();
   nav_tracker_.Reset();
   if (controller_) {
@@ -407,8 +438,10 @@ void ZanDrmTabHelper::LoadUrlInChromium(const DrmUrl& url) {
           : url::Origin::Create(GURL(plan.initiator_spec));
   DrmInFlightNavTracker::ScopedLeavingLoad scope(&nav_tracker_);
   ++counters_.leaving_loads_sent;
-  if (auto h = web_contents()->GetController().LoadURLWithParams(params))
+  if (auto h = web_contents()->GetController().LoadURLWithParams(params)) {
+    pending_leaving_handle_ = h;
     nav_tracker_.MarkLeavingLoad(static_cast<uint64_t>(h->GetNavigationId()));
+  }
 }
 bool ZanDrmTabHelper::DrmPageAreaHasKeyboard() {
   auto* view =
@@ -535,6 +568,33 @@ void MaybeAddDrmNavigationThrottle(
   ++GlobalCounters().throttles_added;
   registry.AddThrottle(std::make_unique<DrmNavigationThrottle>(registry));
 }
+void EnsureDrmTabStripObserver(TabStripModel* model) {
+  if (!model) return;
+  auto& observers = DrmTabStripObservers();
+  if (observers.find(model) != observers.end()) return;
+  observers.emplace(model, std::make_unique<ZanDrmTabStripObserver>(model));
+}
+void NotifyDrmTabBoundsChanged(TabStripModel* model) {
+  if (!model) return;
+  const int active_index = model->active_index();
+  if (active_index == TabStripModel::kNoTab) return;
+  const auto active_split = model->GetSplitForTab(active_index);
+  if (!active_split.has_value()) {
+    if (auto* wc = model->GetWebContentsAt(active_index)) {
+      if (auto* helper = ZanDrmTabHelper::FromWebContents(wc))
+        helper->OnTabBoundsChanged();
+    }
+    return;
+  }
+  for (int i = 0; i < model->count(); ++i) {
+    if (i == active_index || model->GetSplitForTab(i) == active_split) {
+      if (auto* wc = model->GetWebContentsAt(i)) {
+        if (auto* helper = ZanDrmTabHelper::FromWebContents(wc))
+          helper->OnTabBoundsChanged();
+      }
+    }
+  }
+}
 ZanDrmTabStripObserver::ZanDrmTabStripObserver(TabStripModel* model)
     : model_(model) {
   if (!model_) return;
@@ -543,10 +603,15 @@ ZanDrmTabStripObserver::ZanDrmTabStripObserver(TabStripModel* model)
   for (int i = 0; i < model_->count(); ++i)
     AttachIfEnabled(model_->GetWebContentsAt(i), i == active_index);
 }
-ZanDrmTabStripObserver::~ZanDrmTabStripObserver() = default;
+ZanDrmTabStripObserver::~ZanDrmTabStripObserver() {
+  if (model_) model_->RemoveObserver(this);
+}
 void ZanDrmTabStripObserver::OnTabStripModelDestroyed(
     TabStripModel* tab_strip_model) {
-  if (tab_strip_model == model_) model_ = nullptr;
+  if (tab_strip_model == model_) {
+    model_ = nullptr;
+    DrmTabStripObservers().erase(tab_strip_model);
+  }
 }
 void ZanDrmTabStripObserver::AttachIfEnabled(content::WebContents* contents,
                                              bool active_in_strip) {
@@ -566,8 +631,16 @@ void ZanDrmTabStripObserver::OnTabStripModelChanged(
   content::WebContents* active_wc =
       tab_strip_model ? tab_strip_model->GetActiveWebContents() : nullptr;
   if (change.type() == TabStripModelChange::kInserted) {
-    for (const auto& item : change.GetInsert()->contents)
+    for (const auto& item : change.GetInsert()->contents) {
+      const bool had_helper =
+          item.contents &&
+          ZanDrmTabHelper::FromWebContents(item.contents) != nullptr;
       AttachIfEnabled(item.contents, item.contents == active_wc);
+      if (had_helper) {
+        if (auto* h = ZanDrmTabHelper::FromWebContents(item.contents))
+          h->OnTabBoundsChanged();
+      }
+    }
   } else if (change.type() == TabStripModelChange::kReplaced) {
     auto* rep = change.GetReplace();
     MarkInactive(rep->old_contents);

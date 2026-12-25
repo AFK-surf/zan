@@ -17,6 +17,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_drm_tab_controller.h"
 #include "chrome/browser/ui/zan/zan_drm_wiring_policy.h"
+#include "components/prefs/pref_change_registrar.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/web_contents_user_data.h"
 #include "ui/gfx/native_ui_types.h"
@@ -146,7 +147,8 @@ class ZanDrmTabHelper final
   DrmUrl CanonicalizeDrmUrl(std::string_view url) override;
   void SetChromiumPageParked(bool parked) override;
   bool IsChromiumPageNavigating() override {
-    return nav_tracker_.IsNavigating();
+    return nav_tracker_.IsNavigating() ||
+           static_cast<bool>(pending_leaving_handle_);
   }
   void LoadUrlInChromium(const DrmUrl& url) override;
   bool DrmPageAreaHasKeyboard() override;
@@ -167,9 +169,12 @@ class ZanDrmTabHelper final
  private:
   friend class content::WebContentsUserData<ZanDrmTabHelper>;
   explicit ZanDrmTabHelper(content::WebContents* contents);
+  void OnPrefsChanged();
   void OnActivationTimeoutFired(uint64_t generation);
   void RefreshSnapshot();
   DrmInFlightNavTracker nav_tracker_;
+  base::WeakPtr<content::NavigationHandle> pending_leaving_handle_;
+  PrefChangeRegistrar pref_registrar_;
   DrmParkingMuteState parking_mute_;
   DrmTabShownTracker shown_tracker_;
   DrmTabCounters counters_;
@@ -186,6 +191,8 @@ class ZanDrmTabHelper final
 };
 void MaybeAddDrmNavigationThrottle(
     content::NavigationThrottleRegistry& registry);
+void EnsureDrmTabStripObserver(TabStripModel* model);
+void NotifyDrmTabBoundsChanged(TabStripModel* model);
 class ZanDrmTabStripObserver final : public TabStripModelObserver {
  public:
   explicit ZanDrmTabStripObserver(TabStripModel* model);

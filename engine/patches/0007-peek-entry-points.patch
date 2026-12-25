@@ -1,8 +1,8 @@
 diff --git a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
-index ff67d9b69d9027e5723cc6fc86dd67bbf27fd581..2084297624cd7abcb93bd0d702df4aafddec4353 100644
+index ff67d9b69d9027e5723cc6fc86dd67bbf27fd581..a750ef120a2bbb0ab116fe43d98c7bdab8f8d5a8 100644
 --- a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
 +++ b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
-@@ -194,6 +194,14 @@
+@@ -194,6 +194,16 @@
  #include "chrome/browser/ui/search/new_tab_page_navigation_throttle.h"
  #endif
  
@@ -11,17 +11,20 @@ index ff67d9b69d9027e5723cc6fc86dd67bbf27fd581..2084297624cd7abcb93bd0d702df4aaf
 +namespace zan {
 +void MaybeAddPinnedAutoPeekNavigationThrottle(
 +    content::NavigationThrottleRegistry& registry);
++void MaybeAddDrmNavigationThrottle(
++    content::NavigationThrottleRegistry& registry);
 +}  // namespace zan
 +#endif  // !BUILDFLAG(IS_ANDROID)
 +
  namespace {
  
  // Wrapper for SSLErrorHandler::HandleSSLError() that supplies //chrome-level
-@@ -630,6 +638,7 @@ void CreateAndAddChromeThrottlesForNavigation(
+@@ -630,6 +640,8 @@ void CreateAndAddChromeThrottlesForNavigation(
    BackgroundContentsNavigationThrottle::MaybeCreateAndAdd(registry);
    web_app::IsolatedWebAppThrottle::MaybeCreateAndAdd(registry);
    DevToolsNavigationThrottle::MaybeCreateAndAdd(registry);
 +  zan::MaybeAddPinnedAutoPeekNavigationThrottle(registry);
++  zan::MaybeAddDrmNavigationThrottle(registry);
  #endif  // !BUILDFLAG(IS_ANDROID)
  
    actor::ActorNavigationThrottle::MaybeCreateAndAdd(registry);

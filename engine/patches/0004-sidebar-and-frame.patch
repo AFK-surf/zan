@@ -103,7 +103,7 @@ index 70eb3d5ac8ebd51ad55ac97076afc61a8798c748..168c2f07d65575e2778a686677e26d94
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index bac0151e6196b9606e0fd5ddd58e67f81aea6662..7b131ada2b490d87624fc0adcf58acc985f5065b 100644
+index bac0151e6196b9606e0fd5ddd58e67f81aea6662..551e4d6d648f694f85376ae1e2b3ef6a83ccf28a 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -2,8 +2,18 @@
@@ -529,7 +529,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..7b131ada2b490d87624fc0adcf58acc9
    // otherwise within the bounds of this view, the point is considered to be
    // within the client area.
    gfx::Rect bounds_from_toolbar_top = bounds();
-@@ -4981,11 +5173,60 @@ void BrowserView::Layout(PassKey) {
+@@ -4981,11 +5173,61 @@ void BrowserView::Layout(PassKey) {
      did_first_layout_while_top_controls_are_sliding_ = false;
    }
  
@@ -588,10 +588,11 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..7b131ada2b490d87624fc0adcf58acc9
 +  toolbar_->location_bar()->UpdateFocusBehavior(
 +      IsToolbarVisible() && !zan::IsViewsToolbarHiddenForBrowser(browser_));
    GetFrameView()->UpdateMinimumSize();
++  zan::NotifyDrmTabBoundsChanged(browser_->GetTabStripModel());
  
    if (omnibox::IsWebUIOmniboxInBrowserViewEnabled()) {
      // When the WebUI Omnibox is embedded directly in the `BrowserView` (instead
-@@ -5221,11 +5462,43 @@ void BrowserView::AddedToWidget() {
+@@ -5221,11 +5463,44 @@ void BrowserView::AddedToWidget() {
    layout_views.side_panel = side_panel_;
    layout_views.top_container_separator = top_container_separator_;
    // LINT.ThenChange(//chrome/browser/ui/views/frame/layout/browser_view_layout.h:BrowserViewLayoutViews)
@@ -633,11 +634,12 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..7b131ada2b490d87624fc0adcf58acc9
 +      zan_shell->BindEmptyNtpHost(multi_contents_view_);
 +    }
 +  }
++  zan::EnsureDrmTabStripObserver(browser_->GetTabStripModel());
  
    EnsureFocusOrder();
  
    // At this point a ToolbarButtonProvider must have been set. It is set only
-@@ -5365,8 +5638,93 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
+@@ -5365,8 +5640,93 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
      return true;
    }
  #endif
@@ -731,7 +733,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..7b131ada2b490d87624fc0adcf58acc9
    // Though AcceleratorManager should not send unknown |accelerator| to us, it's
    // still possible the command cannot be executed now.
    if (!FindCommandIdForAccelerator(accelerator, &command_id)) {
-@@ -5415,9 +5773,9 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
+@@ -5415,9 +5775,9 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
    if (!GetWidget() || GetWidget()->IsClosed()) {
      return;
    }
@@ -742,7 +744,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..7b131ada2b490d87624fc0adcf58acc9
      // even if the tabstrip isn't currently visible so they're in the right
      // state when it returns.
      tab_strip_view()->UpdateLoadingAnimations(timestamp -
-@@ -5817,16 +6175,104 @@ void BrowserView::LoadAccelerators() {
+@@ -5817,16 +6177,104 @@ void BrowserView::LoadAccelerators() {
        }
      }
  #endif

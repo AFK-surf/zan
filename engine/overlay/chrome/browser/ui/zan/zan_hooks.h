@@ -18,6 +18,7 @@
 
 class BrowserWindowInterface;
 class Profile;
+class TabStripModel;
 
 namespace content {
 class WebContents;
@@ -245,6 +246,10 @@ void SetEmptyNtpDragRectsForView(const void* key,
                                  std::vector<FrameDragRect> rects);
 bool IsPointInEmptyNtpDraggableRegion(const void* key, int x, int y);
 bool IsEmptyNtpMountedForView(const void* multi_contents_view_key);
+
+// Mixed DRM Tab lifecycle hooks (implemented in zan_drm_tab_helper.cc).
+void EnsureDrmTabStripObserver(TabStripModel* model);
+void NotifyDrmTabBoundsChanged(TabStripModel* model);
 
 }  // namespace zan
 
