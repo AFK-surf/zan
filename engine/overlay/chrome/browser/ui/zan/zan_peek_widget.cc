@@ -36,9 +36,11 @@
 #include "chrome/browser/ui/zan/zan_peek_backdrop.h"
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
+#include "chrome/browser/ui/zan/zan_peek_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_rail_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_rail_widget.h"
 #include "chrome/browser/ui/zan/zan_standalone_web_contents_host.h"
+#include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/common/pref_names.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
@@ -46,6 +48,7 @@
 #include "components/split_tabs/split_tab_id.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/vector_icons/vector_icons.h"
+#include "components/zoom/page_zoom.h"
 #include "content/public/browser/file_select_listener.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/media_stream_request.h"
@@ -54,11 +57,13 @@
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/page_navigator.h"
+#include "content/public/browser/reload_type.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/visibility.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "content/public/common/page_zoom.h"
 #include "content/public/common/referrer.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
 #include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
@@ -68,6 +73,8 @@
 #include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/base/accelerators/accelerator_manager.h"
+#include "ui/base/clipboard/clipboard.h"
+#include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/models/image_model.h"
@@ -129,11 +136,6 @@ constexpr char16_t kOpenAsTabTooltip[] = u"Open this page as a tab";
 constexpr char16_t kSplitTooltip[] = u"Open next to the current tab in Split View";
 // shell_ui PEEK_* flags of a rail button's state.
 constexpr int kRailHover = 1, kRailPress = 2, kRailFocus = 4, kRailOff = 8;
-
-double ArgbToRgba(SkColor c) {
-  return static_cast<double>((static_cast<uint64_t>(c & 0xFFFFFF) << 8) |
-                             (c >> 24));
-}
 
 // Whether `view` and all it is in take events.
 bool TakesEvents(const views::View* view) {
@@ -962,7 +964,7 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
     state.Set("split", buttons_[pm::kSplit]->flags());
     state.Set("confirming", false);
     state.Set("dark", dark_);
-    state.Set("accent", ArgbToRgba(Accent()));
+    state.Set("accent", static_cast<double>(ArgbToRgba(Accent())));
     rail_->Push(std::move(state), layout.shown > 0);
   }
 
@@ -1279,6 +1281,10 @@ ZanPeekWidget::~ZanPeekWidget() {
   }
   // Widgets before WebContents: a WebView must never point at a destroyed
   // WebContents.
+  if (toast_) {
+    toast_->Dismiss();
+    toast_.reset();
+  }
   DetachStandaloneHost();
   widget_.reset();
   pending_widgets_.clear();
@@ -1676,12 +1682,57 @@ void ZanPeekWidget::RegisterAcceleratorsOn(views::Widget* target,
       ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE),
       ui::AcceleratorManager::kHighPriority, this);
   if (include_window_commands) {
-    focus->RegisterAccelerator(
-        ui::Accelerator(ui::VKEY_W, ui::EF_PLATFORM_ACCELERATOR),
-        ui::AcceleratorManager::kHighPriority, this);
-    focus->RegisterAccelerator(
-        ui::Accelerator(ui::VKEY_O, ui::EF_PLATFORM_ACCELERATOR),
-        ui::AcceleratorManager::kHighPriority, this);
+    static_assert(ui::VKEY_C == kStandaloneKeyC &&
+                  ui::VKEY_D == kStandaloneKeyD &&
+                  ui::VKEY_L == kStandaloneKeyL &&
+                  ui::VKEY_O == kStandaloneKeyO &&
+                  ui::VKEY_R == kStandaloneKeyR &&
+                  ui::VKEY_W == kStandaloneKeyW &&
+                  ui::VKEY_0 == kStandaloneKey0 &&
+                  ui::VKEY_NUMPAD0 == kStandaloneKeyNumpad0 &&
+                  ui::VKEY_ADD == kStandaloneKeyAdd &&
+                  ui::VKEY_SUBTRACT == kStandaloneKeySubtract &&
+                  ui::VKEY_F5 == kStandaloneKeyF5 &&
+                  ui::VKEY_OEM_PLUS == kStandaloneKeyOemPlus &&
+                  ui::VKEY_OEM_MINUS == kStandaloneKeyOemMinus &&
+                  ui::VKEY_OEM_4 == kStandaloneKeyOem4 &&
+                  ui::VKEY_OEM_6 == kStandaloneKeyOem6 &&
+                  ui::VKEY_LEFT == kStandaloneKeyLeft &&
+                  ui::VKEY_RIGHT == kStandaloneKeyRight &&
+                  ui::VKEY_ESCAPE == kStandaloneKeyEscape);
+    for (const ui::Accelerator& accel :
+         {ui::Accelerator(ui::VKEY_W, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_O, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_OEM_4, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_OEM_6, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_R, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_R,
+                          ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_C,
+                          ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_OEM_PLUS, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_OEM_PLUS,
+                          ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_OEM_MINUS, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_OEM_MINUS,
+                          ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_ADD, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_SUBTRACT, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_0, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_NUMPAD0, ui::EF_PLATFORM_ACCELERATOR)}) {
+      focus->RegisterAccelerator(accel, ui::AcceleratorManager::kHighPriority,
+                                 this);
+    }
+#if !BUILDFLAG(IS_MAC)
+    for (const ui::Accelerator& accel :
+         {ui::Accelerator(ui::VKEY_F5, ui::EF_NONE),
+          ui::Accelerator(ui::VKEY_F5, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_LEFT, ui::EF_ALT_DOWN),
+          ui::Accelerator(ui::VKEY_RIGHT, ui::EF_ALT_DOWN)}) {
+      focus->RegisterAccelerator(accel, ui::AcceleratorManager::kHighPriority,
+                                 this);
+    }
+#endif
   }
 }
 
@@ -1726,6 +1777,111 @@ void ZanPeekWidget::OnPrimaryPageChanged() {
 
 void ZanPeekWidget::OnEscape() {
   RequestClose();
+}
+
+void ZanPeekWidget::CopyCurrentUrl() {
+  if (!CanRunPeekPageShortcut(IsOpen(), contents_ != nullptr,
+                              beforeunload_pending_) ||
+      !browser_) {
+    return;
+  }
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+  Profile* profile = browser_->GetProfile();
+  const PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+  if (!prefs || !prefs->GetBoolean(prefs::kDesktopSharingHubEnabled)) {
+    return;
+  }
+#endif
+  const GURL& visible = contents_->GetVisibleURL();
+  const GURL& committed = contents_->GetLastCommittedURL();
+  const std::string_view resolved = ResolveStandaloneCopyUrl(
+      /*sharing_hub_enabled=*/true, visible.spec(), visible.is_valid(),
+      committed.spec(), committed.is_valid());
+  if (resolved.empty()) {
+    return;
+  }
+  ui::Clipboard* clipboard = ui::Clipboard::GetForCurrentThread();
+  if (!clipboard) {
+    return;
+  }
+  const std::u16string expected = base::UTF8ToUTF16(resolved);
+  const ui::ClipboardSequenceNumberToken before =
+      clipboard->GetSequenceNumber(ui::ClipboardBuffer::kCopyPaste);
+  {
+    ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+    writer.WriteText(expected);
+  }
+  if (clipboard->GetSequenceNumber(ui::ClipboardBuffer::kCopyPaste) == before) {
+    return;
+  }
+  clipboard->ReadText(
+      ui::ClipboardBuffer::kCopyPaste, std::nullopt,
+      base::BindOnce(&ZanPeekWidget::OnCopyCurrentUrlVerified,
+                     weak_factory_.GetWeakPtr(), contents_generation_,
+                     expected));
+}
+
+void ZanPeekWidget::OnCopyCurrentUrlVerified(uint64_t contents_generation,
+                                             std::u16string expected,
+                                             std::u16string actual) {
+  if (!CanRunPeekPageShortcut(IsOpen(), contents_ != nullptr,
+                              beforeunload_pending_) ||
+      contents_generation_ != contents_generation) {
+    return;
+  }
+  const std::string expected_utf8 = base::UTF16ToUTF8(expected);
+  const std::string actual_utf8 = base::UTF16ToUTF8(actual);
+  if (ShouldShowVerifiedCopyUrlToast(/*seq_changed=*/true, expected_utf8,
+                                     actual_utf8)) {
+    ShowToast(std::string(kZanCopyUrlToastMessage));
+  }
+}
+
+void ZanPeekWidget::ShowToast(const std::string& message) {
+  if (!IsOpen() || !widget_ || widget_->IsClosed() || message.empty()) {
+    return;
+  }
+  if (!toast_) {
+    toast_ = std::make_unique<ZanToastWidget>();
+  }
+  toast_->Show(widget_.get(), message, GetFrameColorForBrowser(browser_),
+               /*top_inset_dip=*/0);
+}
+
+void ZanPeekWidget::ReloadPage(bool bypass_cache) {
+  if (!CanRunPeekPageShortcut(IsOpen(), contents_ != nullptr,
+                              beforeunload_pending_)) {
+    return;
+  }
+  contents_->GetController().Reload(
+      bypass_cache ? content::ReloadType::BYPASSING_CACHE
+                   : content::ReloadType::NORMAL,
+      /*check_for_repost=*/true);
+}
+
+void ZanPeekWidget::GoHistory(int step) {
+  if (!CanRunPeekPageShortcut(IsOpen(), contents_ != nullptr,
+                              beforeunload_pending_)) {
+    return;
+  }
+  auto& history = contents_->GetController();
+  if (step < 0) {
+    if (history.CanGoBack()) {
+      history.GoBack();
+    }
+  } else if (step > 0) {
+    if (history.CanGoForward()) {
+      history.GoForward();
+    }
+  }
+}
+
+void ZanPeekWidget::ZoomPage(content::PageZoom zoom) {
+  if (!CanRunPeekPageShortcut(IsOpen(), contents_ != nullptr,
+                              beforeunload_pending_)) {
+    return;
+  }
+  zoom::PageZoom::Zoom(contents_.get(), zoom);
 }
 
 void ZanPeekWidget::CancelPageDialogs() {
@@ -1829,6 +1985,10 @@ bool ZanPeekWidget::CloseInternal(CloseKind kind) {
   }
   if (widget_.get() != widget || open_generation_ != generation) {
     return !IsOpen();
+  }
+  if (toast_) {
+    toast_->Dismiss();
+    toast_.reset();
   }
   CancelOpening();
   UnregisterAcceleratorsFrom(widget_.get());
@@ -2306,22 +2466,56 @@ bool ZanPeekWidget::AcceleratorPressed(const ui::Accelerator& accelerator) {
   if (accelerator.IsRepeat()) {
     return true;
   }
-  if (accelerator.key_code() == ui::VKEY_ESCAPE &&
-      accelerator.modifiers() == ui::EF_NONE) {
+  const int mods = ui::Accelerator::MaskOutKeyEventFlags(accelerator.modifiers());
+  const bool command = (mods & ui::EF_PLATFORM_ACCELERATOR) != 0;
+  const bool shift = (mods & ui::EF_SHIFT_DOWN) != 0;
+  const bool alt = (mods & ui::EF_ALT_DOWN) != 0;
+  const int other_mask =
+      BUILDFLAG(IS_MAC) ? ui::EF_CONTROL_DOWN : ui::EF_COMMAND_DOWN;
+  const bool other_mod = (mods & other_mask) != 0;
+  if (accelerator.key_code() == ui::VKEY_ESCAPE && !command && !shift && !alt &&
+      !other_mod) {
     OnEscape();
     return true;
   }
-  if (accelerator.key_code() == ui::VKEY_W &&
-      accelerator.modifiers() == ui::EF_PLATFORM_ACCELERATOR) {
-    RequestClose();
-    return true;
+  const StandaloneShortcutAction act = ResolveStandaloneShortcut(
+      accelerator.key_code(), command, shift, alt, other_mod, BUILDFLAG(IS_MAC),
+      /*allow_focus_url=*/false);
+  switch (act) {
+    case StandaloneShortcutAction::kNone:
+    case StandaloneShortcutAction::kFocusUrl:
+      return false;
+    case StandaloneShortcutAction::kClose:
+      RequestClose();
+      return true;
+    case StandaloneShortcutAction::kPromote:
+      PromoteFromButton(/*split=*/false);
+      return true;
+    case StandaloneShortcutAction::kCopyUrl:
+      CopyCurrentUrl();
+      return true;
+    case StandaloneShortcutAction::kBack:
+      GoHistory(-1);
+      return true;
+    case StandaloneShortcutAction::kForward:
+      GoHistory(1);
+      return true;
+    case StandaloneShortcutAction::kReload:
+      ReloadPage(false);
+      return true;
+    case StandaloneShortcutAction::kReloadBypassCache:
+      ReloadPage(true);
+      return true;
+    case StandaloneShortcutAction::kZoomIn:
+      ZoomPage(content::PAGE_ZOOM_IN);
+      return true;
+    case StandaloneShortcutAction::kZoomOut:
+      ZoomPage(content::PAGE_ZOOM_OUT);
+      return true;
+    case StandaloneShortcutAction::kZoomReset:
+      ZoomPage(content::PAGE_ZOOM_RESET);
+      return true;
   }
-  if (accelerator.key_code() == ui::VKEY_O &&
-      accelerator.modifiers() == ui::EF_PLATFORM_ACCELERATOR) {
-    PromoteFromButton(/*split=*/false);
-    return true;
-  }
-  return false;
 }
 
 content::KeyboardEventProcessingResult ZanPeekWidget::PreHandleKeyboardEvent(

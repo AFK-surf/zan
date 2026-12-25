@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <string_view>
 
+#include "chrome/browser/ui/zan/zan_standalone_shortcut_policy.h"
+
 namespace zan {
 
 // Pure C++20 policy for the Peek entry points (link context menu item and
@@ -21,6 +23,12 @@ inline constexpr int64_t kZanPeekArmWindowUs = 1000000;
 // `ZanPeekWidget::IsAllowedUrl`).
 constexpr bool IsPeekEligibleScheme(std::string_view scheme) noexcept {
   return scheme == "http" || scheme == "https";
+}
+
+constexpr bool CanRunPeekPageShortcut(bool is_open,
+                                      bool has_contents,
+                                      bool beforeunload_pending) noexcept {
+  return is_open && has_contents && !beforeunload_pending;
 }
 
 enum class PeekInputKind { kOther, kMouseDown, kRawKeyDown };

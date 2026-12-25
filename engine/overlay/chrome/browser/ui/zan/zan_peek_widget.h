@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "base/callback_list.h"
@@ -15,6 +16,7 @@
 #include "base/values.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/web_contents_delegate.h"
+#include "content/public/common/page_zoom.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
@@ -46,6 +48,7 @@ namespace zan {
 class ZanPeekRootView;
 class ZanPeekTabArming;
 class ZanStandaloneWebContentsHost;
+class ZanToastWidget;
 
 // Peek: previews a link in a large rounded floating card above the current
 // page without creating a tab.
@@ -273,6 +276,14 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void CloseIfFocusMovedToBrowser(uint64_t generation);
   // Esc: closes Peek immediately.
   void OnEscape();
+  void CopyCurrentUrl();
+  void OnCopyCurrentUrlVerified(uint64_t contents_generation,
+                                std::u16string expected,
+                                std::u16string actual);
+  void ShowToast(const std::string& message);
+  void ReloadPage(bool bypass_cache);
+  void GoHistory(int step);
+  void ZoomPage(content::PageZoom zoom);
   // Another document in the page's main frame: cancels in-flight button gestures.
   void OnPrimaryPageChanged();
   // A JavaScript dialog of the Peek page closed: give Peek its focus back, as
@@ -290,6 +301,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
 
   std::unique_ptr<content::WebContents> contents_;
   std::unique_ptr<ZanStandaloneWebContentsHost> standalone_host_;
+  std::unique_ptr<ZanToastWidget> toast_;
   class PageObserver;
   std::unique_ptr<PageObserver> page_observer_;
   std::unique_ptr<views::Widget> widget_;

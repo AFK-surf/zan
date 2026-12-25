@@ -381,7 +381,7 @@ with TemporaryDirectory() as directory:
     exe = work / exe_name("toolbar")
     src.write_text(code)
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitizer_flags()]
-    cas_check_call([*cxx_command(cxx_compiler()), *flags, "-I", str(ZAN_DIR), str(src), "-o", str(exe)], exe, work=work)
+    cas_check_call([*cxx_command(cxx_compiler()), *flags, "-I", str(ZAN_DIR.parents[3]), "-I", str(ZAN_DIR), str(src), "-o", str(exe)], exe, work=work)
     for phase in ("save", "restore"):
         subprocess.run([str(exe), phase, directory], check=True)
 print("TOOLBAR_PREFERENCE_PASS two_processes same_profile active_member private fallback")

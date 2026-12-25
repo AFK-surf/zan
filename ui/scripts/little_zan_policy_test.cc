@@ -471,6 +471,94 @@ int main() {
                 LittleZanUnhandledKey::kNone);
   static_assert(LittleZanUnhandledKeyFor(true, 0x74u, 8u, false) ==
                 LittleZanUnhandledKey::kNone);
+  // Toast top inset tracks bar visibility (bar height when normal, 0 in tab fullscreen).
+  static_assert(zan::LittleZanToastTopInsetDip(false) ==
+                zan::kLittleZanBarHeight);
+  static_assert(zan::LittleZanToastTopInsetDip(true) == 0);
+  // New unhandled-key actions: Copy URL, Focus URL, Alt+Left/Right, Zoom in/out/reset.
+  // macOS:
+  static_assert(LittleZanUnhandledKeyFor(true, 8u, 9u, false) ==
+                LittleZanUnhandledKey::kCopyUrl);
+  static_assert(LittleZanUnhandledKeyFor(true, 8u, 8u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(true, 37u, 8u, false, false) ==
+                LittleZanUnhandledKey::kFocusUrl);
+  static_assert(LittleZanUnhandledKeyFor(true, 37u, 8u, false, true) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(true, 24u, 8u, false) ==
+                LittleZanUnhandledKey::kZoomIn);
+  static_assert(LittleZanUnhandledKeyFor(true, 24u, 9u, false) ==
+                LittleZanUnhandledKey::kZoomIn);
+  static_assert(LittleZanUnhandledKeyFor(true, 69u, 8u, false) ==
+                LittleZanUnhandledKey::kZoomIn);
+  static_assert(LittleZanUnhandledKeyFor(true, 69u, 9u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(true, 27u, 8u, false) ==
+                LittleZanUnhandledKey::kZoomOut);
+  static_assert(LittleZanUnhandledKeyFor(true, 27u, 9u, false) ==
+                LittleZanUnhandledKey::kZoomOut);
+  static_assert(LittleZanUnhandledKeyFor(true, 78u, 8u, false) ==
+                LittleZanUnhandledKey::kZoomOut);
+  static_assert(LittleZanUnhandledKeyFor(true, 29u, 8u, false) ==
+                LittleZanUnhandledKey::kZoomReset);
+  static_assert(LittleZanUnhandledKeyFor(true, 82u, 8u, false) ==
+                LittleZanUnhandledKey::kZoomReset);
+  static_assert(LittleZanUnhandledKeyFor(true, 29u, 9u, false) ==
+                LittleZanUnhandledKey::kNone);
+  // Windows embed + remote:
+  static_assert(LittleZanUnhandledKeyFor(false, 0x43u, 3u, false) ==
+                LittleZanUnhandledKey::kCopyUrl);
+  static_assert(LittleZanUnhandledKeyFor(false, 1099u, 3u, false) ==
+                LittleZanUnhandledKey::kCopyUrl);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x4Cu, 2u, false, false) ==
+                LittleZanUnhandledKey::kFocusUrl);
+  static_assert(LittleZanUnhandledKeyFor(false, 1108u, 2u, false, false) ==
+                LittleZanUnhandledKey::kFocusUrl);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x4Cu, 2u, false, true) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x44u, 4u, false, false) ==
+                LittleZanUnhandledKey::kFocusUrl);
+  static_assert(LittleZanUnhandledKeyFor(false, 1100u, 4u, false, false) ==
+                LittleZanUnhandledKey::kFocusUrl);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x44u, 4u, false, true) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x25u, 4u, false) ==
+                LittleZanUnhandledKey::kBack);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x27u, 4u, false) ==
+                LittleZanUnhandledKey::kForward);
+  static_assert(LittleZanUnhandledKeyFor(false, 0xBBu, 2u, false) ==
+                LittleZanUnhandledKey::kZoomIn);
+  static_assert(LittleZanUnhandledKeyFor(false, 0xBBu, 3u, false) ==
+                LittleZanUnhandledKey::kZoomIn);
+  static_assert(LittleZanUnhandledKeyFor(false, 1061u, 2u, false) ==
+                LittleZanUnhandledKey::kZoomIn);
+  static_assert(LittleZanUnhandledKeyFor(false, 1043u, 3u, false) ==
+                LittleZanUnhandledKey::kZoomIn);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x6Bu, 2u, false) ==
+                LittleZanUnhandledKey::kZoomIn);
+  static_assert(LittleZanUnhandledKeyFor(false, 0xBDu, 2u, false) ==
+                LittleZanUnhandledKey::kZoomOut);
+  static_assert(LittleZanUnhandledKeyFor(false, 0xBDu, 3u, false) ==
+                LittleZanUnhandledKey::kZoomOut);
+  static_assert(LittleZanUnhandledKeyFor(false, 1045u, 2u, false) ==
+                LittleZanUnhandledKey::kZoomOut);
+  static_assert(LittleZanUnhandledKeyFor(false, 1095u, 3u, false) ==
+                LittleZanUnhandledKey::kZoomOut);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x6Du, 2u, false) ==
+                LittleZanUnhandledKey::kZoomOut);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x30u, 2u, false) ==
+                LittleZanUnhandledKey::kZoomReset);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x60u, 2u, false) ==
+                LittleZanUnhandledKey::kZoomReset);
+  static_assert(LittleZanUnhandledKeyFor(false, 1048u, 2u, false) ==
+                LittleZanUnhandledKey::kZoomReset);
+  // Must not collide with VK_DOWN (40) or VK_DELETE (46).
+  static_assert(LittleZanUnhandledKeyFor(false, 40u, 0u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 46u, 0u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 46u, 2u, false) ==
+                LittleZanUnhandledKey::kNone);
   static_assert(zan::AllowLittleZanNavigation("http"));
   static_assert(zan::AllowLittleZanNavigation("https"));
   for (auto scheme : {"", "file", "chrome", "data", "javascript", "mailto",

@@ -310,3 +310,36 @@ test "little_zan_surface: decodes winCaptionButtons / maximized / windowActive (
     t.dispose()
   })
 }
+
+test "little_zan_surface: decodes urlEditOpenSeq (default 0 for older hosts) and opens URL edit on bump" {
+  with_zan_test_globals(fn() {
+    match parse_little_zan_json(lz_wire_snapshot(false)) {
+      Some(s) => debug_assert(s.url_edit_open_seq == 0, "older host snapshot defaults urlEditOpenSeq to 0")
+      None => debug_assert(false, "old snapshot must parse")
+    }
+    let raw = "{\"url\":\"https://example.com/page\",\"host\":\"example.com\",\"title\":\"Page\",\"loading\":false,\"dark\":false,\"isMac\":true,\"leadingCaptionInset\":0,\"trailingCaptionInset\":0,\"profileName\":\"Default\",\"targetSpaceId\":\"sp-personal\",\"menuCloseSeq\":0,\"urlEditOpenSeq\":2,\"canEditUrl\":true,\"windowHeight\":560,\"spaces\":[{\"id\":\"sp-personal\",\"name\":\"Personal\",\"icon\":\"icon:heart\",\"accentHex\":\"#D94A38\",\"active\":true}]}"
+    let parsed = parse_little_zan_json(raw)
+    match parsed {
+      Some(s) => debug_assert(s.url_edit_open_seq == 2, "urlEditOpenSeq decoded")
+      None => debug_assert(false, "new snapshot must parse")
+    }
+    let calls : Array[String] = []
+    let sig = signals::signal(parsed.unwrap_or(shell_ui::LittleZanState::empty()))
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_host_little_zan_bar(root, sig, fn(m, p) { calls.push(m + ":" + p) })
+      },
+      w=860.0,
+      h=560.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(120.0)
+    t.draw()
+    calls.clear()
+    sig.set(shell_ui::LittleZanState::{ ..sig.untracked(), url_edit_open_seq: 3 })
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(calls.contains("setUrlEditOpen:{\"open\":true}"), "urlEditOpenSeq bump emits setUrlEditOpen: \{calls.join(", ")}")
+    t.dispose()
+  })
+}

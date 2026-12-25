@@ -26,12 +26,44 @@
   ui::KeyboardCode code = ui::VKEY_UNKNOWN;
   int mods = ui::EF_NONE;
   if (flags == NSEventModifierFlagCommand) {
-    if ([key isEqual:@"w"]) {
+    if (event.keyCode == 69 /* kVK_ANSI_KeypadPlus */) {
+      code = ui::VKEY_ADD;
+    } else if (event.keyCode == 78 /* kVK_ANSI_KeypadMinus */) {
+      code = ui::VKEY_SUBTRACT;
+    } else if (event.keyCode == 82 /* kVK_ANSI_Keypad0 */) {
+      code = ui::VKEY_NUMPAD0;
+    } else if ([key isEqual:@"w"]) {
       code = ui::VKEY_W;
-      mods = ui::EF_COMMAND_DOWN;
     } else if ([key isEqual:@"o"]) {
       code = ui::VKEY_O;
+    } else if ([key isEqual:@"r"]) {
+      code = ui::VKEY_R;
+    } else if ([key isEqual:@"["]) {
+      code = ui::VKEY_OEM_4;
+    } else if ([key isEqual:@"]"]) {
+      code = ui::VKEY_OEM_6;
+    } else if ([key isEqual:@"="] || [key isEqual:@"+"]) {
+      code = ui::VKEY_OEM_PLUS;
+    } else if ([key isEqual:@"-"] || [key isEqual:@"_"]) {
+      code = ui::VKEY_OEM_MINUS;
+    } else if ([key isEqual:@"0"]) {
+      code = ui::VKEY_0;
+    }
+    if (code != ui::VKEY_UNKNOWN) {
       mods = ui::EF_COMMAND_DOWN;
+    }
+  } else if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
+    if ([key isEqual:@"c"]) {
+      code = ui::VKEY_C;
+    } else if ([key isEqual:@"r"]) {
+      code = ui::VKEY_R;
+    } else if ([key isEqual:@"+"] || [key isEqual:@"="]) {
+      code = ui::VKEY_OEM_PLUS;
+    } else if ([key isEqual:@"_"] || [key isEqual:@"-"]) {
+      code = ui::VKEY_OEM_MINUS;
+    }
+    if (code != ui::VKEY_UNKNOWN) {
+      mods = ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN;
     }
   } else if (flags == 0 && event.keyCode == 53 /* kVK_Escape */) {
     code = ui::VKEY_ESCAPE;
