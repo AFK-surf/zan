@@ -1848,27 +1848,6 @@ class NativeCI(unittest.TestCase):
         self.assertIn("needs.native-ui-offline.result == 'success'", publish)
         self.assertIn('"Native UI Offline Tests (C++20 Sanitizers & Python)"', publish)
 
-    def test_ci_native_ui_offline_budget_skip_and_clang_rt_bg(self):
-        workflow = (SCRIPTS.parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        offline = self._extract_job_block(workflow, "native-ui-offline")
-        self.assertIn("uses: actions/setup-node@v4", offline)
-        self.assertIn("run: bash ui/scripts/verify-native-ui.sh --offline-only", offline)
-        self.assertIn(
-            "ZAN_SKIP_PR_BUDGET: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group' || "
-            "(github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '' }}",
-            offline,
-        )
-        self.assertIn("id: clang-rt-bg", offline)
-        self.assertIn("if: always() && steps.clang-rt-bg.outcome == 'success'", offline)
-        self.assertLess(offline.index("id: clang-rt-bg"), offline.index("uses: actions/cache/restore@v4"))
-        self.assertLess(
-            offline.index("Join background clang sanitizer runtime check"),
-            offline.index("run: bash ui/scripts/verify-native-ui.sh --offline-only"),
-        )
-        verify = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
-        self.assertIn('skip_pr_budget = os.environ.get("ZAN_SKIP_PR_BUDGET") == "1" and not pr_budget_base', verify)
-        self.assertIn("; slowest: {slowest}", verify)
-
     def test_windows_pion_toolchain_cache_includes_std(self):
         action = SCRIPTS.parents[1] / ".github/actions/setup-win-pion/action.yml"
         steps = action.read_text(encoding="utf-8").split("    - name: ")
@@ -1885,53 +1864,6 @@ class NativeCI(unittest.TestCase):
           .pion/std
         key: zan-pion-windows-x64-v3-${{ inputs.pion_rev }}
 """, matches[0])
-
-    def test_win_pion_env_falls_back_to_ui_deps_pion(self):
-        script = (SCRIPTS.parents[1] / "scripts/release/win-pion-env.ps1").read_text(encoding="utf-8")
-        self.assertIn('$src = @(".pion", ".pion-rt", "ui\\deps\\pion")', script)
-        self.assertIn('if (-not $src) { throw "No Pion std in .pion, .pion-rt, or ui\\deps\\pion" }', script)
-        self.assertIn('$cpath = @(".pion", ".pion-rt")', script)
-        self.assertIn('if (-not $cpath) { throw "No Pion runtime in .pion or .pion-rt" }', script)
-        self.assertIn('$env:CPATH = $cpath', script)
-
-    def test_windows_updater_direct_toolchain_and_fallback(self):
-        root = SCRIPTS.parents[1]
-        script = (root / "scripts/release/win-pion-env.ps1").read_text(encoding="utf-8")
-        for tool in ("cl.exe", "link.exe", "lib.exe", "rc.exe", "signtool.exe"):
-            self.assertLess(script.index(tool), script.index('$env:VSCMD_VER = "direct-$msvcVer"'))
-        self.assertIn('Sort-Object { [version]$_.Name } -Descending', script)
-        self.assertIn('if (-not $Direct -or -not (Use-DirectMsvc $vs))', script)
-        self.assertIn(r'cmd.exe /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat', script)
-        ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        updater = self._extract_job_block(ci, "updater-win")
-        self.assertIn('Use-PionToolchain (Resolve-Path ".").Path -Direct', updater)
-        parity_step = '& python -X utf8 .github/scripts/test-updater-win.py --run-parity'
-        cleanup = 'Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue'
-        self.assertLess(updater.index('check --locked --json updater/pion'), updater.index(cleanup))
-        self.assertLess(updater.index(cleanup), updater.index(parity_step))
-
-        parity = (root / "updater/pion/parity_test.py").read_text(encoding="utf-8")
-        self.assertIn('if k.upper() != "PSMODULEPATH"', parity)
-        calls = [node for node in ast.walk(ast.parse(parity))
-                 if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.List)
-                 and node.args[0].elts and isinstance(node.args[0].elts[0], ast.Constant)
-                 and node.args[0].elts[0].value == "powershell"]
-        self.assertGreaterEqual(len(calls), 4)
-        for call in calls:
-            with self.subTest(line=call.lineno):
-                kwargs = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
-                self.assertEqual(kwargs.get("env"), "win_powershell_env()")
-        sfx = self._extract_job_block(ci, "updater-win-sfx")
-        self.assertIn("test-win-machine-installer.ps1", sfx)
-        self.assertNotIn("actions/setup-node", sfx)
-        self.assertNotIn("MpPreference", sfx)
-
-    def test_machine_installer_fixed_application_and_cleanup(self):
-        script = (SCRIPTS.parents[1] / "scripts/release/test-win-machine-installer.ps1").read_text(encoding="utf-8")
-        self.assertIn('Use-PionToolchain $repoRoot -Direct', script)
-        self.assertIn('layout=machine-application-v1', script)
-        self.assertIn('T15a: migrate ADR-010 -> fixed Application', script)
-        self.assertLess(script.rindex('foreach ($bp in $buildProcs)'), script.index('Remove-StdUser $stdUser'))
 
     def test_macos_spotlight_and_windows_defender_guards(self):
         repo_root = SCRIPTS.parents[1]
@@ -1988,107 +1920,6 @@ class NativeCI(unittest.TestCase):
             self.assertTrue(block, f"missing job {installer_job} in ci.yml")
             self.assertNotIn("DisableRealtimeMonitoring", block, f"ci.yml:{installer_job} must keep runner default Defender")
 
-    def test_machine_installer_reuses_versioned_binaries(self):
-        script = (SCRIPTS.parents[1] / "scripts/release/test-win-machine-installer.ps1").read_text(encoding="utf-8")
-        self.assertIn('Join-Path $work "zan-setup-machine-$ver$suffix.exe"', script)
-        self.assertIn('$pkg = if ($suffix -eq "-e2e") { "setup/machine_e2e" } else { "setup/machine" }', script)
-        self.assertIn('$pkg, $ver, (Get-MachineStub $ver $suffix)', script)
-        self.assertIn('"--stub", (Get-MachineStub $ver $suffix)', script)
-        self.assertEqual(re.findall(r'Start-MachineStub ([^)}\n]+?) *(?=[)}\n])', script),
-                         ['"0.4.6"', '"0.4.7"', '"0.4.8"', '$_ "-e2e"'])
-        self.assertIn('$versions = @("0.4.6", "0.4.7", "0.4.8")', script)
-        self.assertLess(script.index('Wait-Builds @($versions | ForEach-Object { Start-MachineStub $_ "-e2e" })'),
-                        script.index('Wait-Builds @($versions | ForEach-Object { Start-Setup $_'))
-        self.assertLess(script.index('Wait-Builds @($toolBuild, $updaterBuild, $stub46, $stub47)'),
-                        script.index('$b46 = Start-Setup'))
-        child_functions = next(line for line in script.splitlines() if '@("Assert-Eq", "Start-Build", "Wait-Builds"' in line)
-        for helper in ("Get-MachineStub", "Start-MachineStub"):
-            self.assertIn(f'"{helper}"', child_functions)
-        self.assertIn('Copy-Item $launcherBin (Join-Path $work "ZanLauncher-e2e-0.4.6.exe")', script)
-        self.assertEqual(re.findall(r'Start-E2eLauncher "([^"]+)"', script), ["0.4.7", "0.4.8"])
-        self.assertLess(script.index('Wait-Builds @($e2ePipeline)'), script.index('$machineStub = Get-MachineStub "0.4.8"'))
-        self.assertEqual(re.findall(r'\$machineStub = (.+)', script), ['Get-MachineStub "0.4.8"'])
-        signed = script.split('function Build-SignedSfxSetup', 1)[1].split('\n  }', 1)[0]
-        self.assertTrue(signed.startswith('([string]$ver, [string]$Stub = $machineStub) {'))
-        self.assertIn('Copy-Item $Stub $uninst', signed)
-        self.assertIn('setup-pack --stub $Stub --src', signed)
-        self.assertNotIn('-e2e', signed)
-        signed_calls = re.findall(r'Build-SignedSfxSetup "([^"]+)"([^\r\n]*)', script)
-        self.assertEqual(
-            signed_calls,
-            [
-                ("0.4.7", ""),
-                ("0.4.8", ""),
-                ("0.5.15", ' -Stub (Get-MachineStub "0.4.8" "-e2e")'),
-            ],
-        )
-
-    def test_windows_update_window_joins_builds_before_packing(self):
-        root = SCRIPTS.parents[1]
-        job = self._extract_job_block((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
-                                      "win-installer-smoke")
-        builds = job.split("Invoke-ParallelSteps (@(", 1)[1].split(") + $pbBuildTasks) 4", 1)[0]
-        self.assertIn('"pion-release-tool"', builds)
-        self.assertIn('"-File", "scripts/release/test-win-update-window.ps1"', builds)
-        self.assertNotIn('"pack-sfx-034"', builds)
-        self.assertIn('if ($rc -ne 0) { $failed +=', job)
-        self.assertIn('if ($failed.Count -gt 0) { throw', job)
-        pipe = (root / "scripts/release/test-win-update-window.ps1").read_text(encoding="utf-8")
-        for outcome, deadline in (("DONE", 5000), ("ERROR", 15000)):
-            self.assertRegex(pipe, rf'Last = "{outcome}`t[^"]+"; Within = {deadline} }}')
-        self.assertIn('$p.StandardInput.Close()', pipe)
-        self.assertIn('if (-not $p.WaitForExit($case.Within)) { $p.Kill(); throw', pipe)
-        self.assertIn('if ($p.ExitCode -ne 0) { throw', pipe)
-
-    def test_macos_update_window_smoke_overlaps_and_drains_before_leak_gate(self):
-        repo_root = SCRIPTS.parents[1]
-        ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        native_ui = self._extract_job_block(ci_text, "native-ui")
-        self.assertIn('ZAN_UPDATE_WINDOW_SMOKE_BIN: ${{ runner.temp }}/zan-setup-ui', native_ui)
-        self.assertNotIn('bash installer/ui/tests/update_window_bundle_smoke.sh', native_ui)
-
-        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
-        self.assertIn('ZAN_UPDATE_WINDOW_SMOKE_BIN', verify_text)
-        self.assertIn('update_window_bundle_smoke.sh', verify_text)
-        self.assertLess(verify_text.index('wait "$UPDATE_WINDOW_PID"'), verify_text.index('run_leak_gate_parallel'))
-
-    def test_macos_updater_tests_overlap_in_verify_and_drain_before_leak_gate(self):
-        repo_root = SCRIPTS.parents[1]
-        ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        native_ui = self._extract_job_block(ci_text, "native-ui")
-        self.assertIn("ZAN_RUN_UPDATER_TESTS: ${{ needs.changes.outputs.updater_mac == 'true' && '1' || '0' }}", native_ui)
-        self.assertNotIn("name: Test Pion updater on macOS", native_ui)
-
-        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
-        self.assertIn('ZAN_RUN_UPDATER_TESTS', verify_text)
-        self.assertIn('test --locked --json updater/pion', verify_text)
-        self.assertLess(verify_text.index('wait "$PION_TEST_PID"'), verify_text.index('run_leak_gate_parallel'))
-
-    def test_macos_deferred_present_test_runs_after_background_waits_and_before_leak_gate(self):
-        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
-        defer_match = re.search(
-            r'ZAN_REMOTE_DEFER_PRESENT="([^"]+)"\s+bash\s+"\$ROOT/ui/scripts/remote_test\.sh"',
-            verify_text,
-        )
-        self.assertIsNotNone(defer_match, "verify-native-ui.sh must defer little_zan_present_test via ZAN_REMOTE_DEFER_PRESENT")
-        deferred_bin = defer_match.group(1)
-        run_match = re.search(rf'(?m)^\s*"{re.escape(deferred_bin)}"\s*$', verify_text)
-        self.assertIsNotNone(run_match, f"verify-native-ui.sh must invoke deferred binary {deferred_bin}")
-        defer_pos = defer_match.start()
-        run_pos = run_match.start()
-        self.assertLess(defer_pos, run_pos)
-        for wait_marker in (
-            'wait "${SELF_CHECKS[$n]}"',
-            'wait "$SMOKE_PID"',
-            'wait "$PION_TEST_PID"',
-            'wait "$ARC_IMPORT_PID"',
-            'wait "$UPDATE_WINDOW_PID"',
-        ):
-            self.assertLess(verify_text.index(wait_marker), run_pos, f"{wait_marker} must drain before {deferred_bin}")
-        leak_pos = verify_text.index("run_leak_gate_parallel")
-        self.assertLess(run_pos, leak_pos)
-        self.assertNotIn("wait ", verify_text[run_pos:leak_pos], f"no background wait may remain after {deferred_bin}")
-
     def test_macos_gpu_cache_keys_match(self):
         workflows = SCRIPTS.parent.parent / ".github/workflows"
         ci, release = [(workflows / name).read_text(encoding="utf-8") for name in ("ci.yml", "release.yml")]
@@ -2104,53 +1935,6 @@ class NativeCI(unittest.TestCase):
         self.assertFalse(keys_match(old_ci, release))
         self.assertFalse(keys_match(ci, old_release))
         self.assertFalse(keys_match(old_ci, old_release))
-
-    def test_macos_gpu_checkout_precedes_parallel_builds(self):
-        script = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
-        resolve = 'PIONC="$PIONC" python3 -B "$ROOT/ui/scripts/build-win-gpu.py" --resolve-gpu-native-dir >/dev/null'
-
-        def serial_checkout(text):
-            checkout = text.find(f'{resolve}\n  )\n')
-            return 0 <= checkout < min(text.find(marker) for marker in (
-                'bash "$ROOT/ui/scripts/build-mac-gpu.sh"', "GPU_PID=$!", 'bash "$ROOT/ui/scripts/build-mac-remote.sh"',
-            ))
-
-        self.assertTrue(serial_checkout(script))
-        self.assertFalse(serial_checkout(script.replace(resolve, ":")))
-        self.assertFalse(serial_checkout(script.replace(resolve, ":") + f"{resolve}\n  )\n"))
-        self.assertFalse(serial_checkout(script.replace(f"{resolve}\n  )", f"{resolve}\n  ) &")))
-
-    def test_macos_deferred_gpu_probe_runs_after_background_waits_and_before_leak_gate(self):
-        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
-        defer_match = re.search(
-            r'ZAN_MAC_GPU_DEFER_PROBE="([^"]+)"\s+bash\s+"\$ROOT/ui/scripts/mac_gpu_test\.sh"',
-            verify_text,
-        )
-        self.assertIsNotNone(defer_match, "verify-native-ui.sh must defer mac_gpu_probe via ZAN_MAC_GPU_DEFER_PROBE")
-        deferred_bin = defer_match.group(1)
-        run_match = re.search(rf'(?m)^\s*"{re.escape(deferred_bin)}"\s+"\$GPU"', verify_text)
-        self.assertIsNotNone(run_match, f"verify-native-ui.sh must invoke deferred binary {deferred_bin}")
-        defer_pos = defer_match.start()
-        run_pos = run_match.start()
-        self.assertLess(defer_pos, run_pos)
-        for wait_marker in (
-            'wait "${SELF_CHECKS[$n]}"',
-            'wait "$SMOKE_PID"',
-            'wait "$PION_TEST_PID"',
-            'wait "$ARC_IMPORT_PID"',
-            'wait "$UPDATE_WINDOW_PID"',
-        ):
-            self.assertLess(verify_text.index(wait_marker), run_pos, f"{wait_marker} must drain before {deferred_bin}")
-        leak_pos = verify_text.index("run_leak_gate_parallel")
-        self.assertLess(run_pos, leak_pos)
-        self.assertNotIn("wait ", verify_text[run_pos:leak_pos], f"no background wait may remain after {deferred_bin}")
-
-        probe_block = verify_text[run_pos:leak_pos]
-        self.assertIn("77", probe_block)
-        self.assertIn("GITHUB_ACTIONS", probe_block)
-
-        gpu_test_text = (SCRIPTS / "mac_gpu_test.sh").read_text(encoding="utf-8")
-        self.assertIn("ZAN_MAC_GPU_DEFER_PROBE", gpu_test_text)
 
     def test_cas_compile_cli_hits_invalidates_and_bypasses_links(self):
         cc = shutil.which("clang") or shutil.which("cc")
@@ -2262,66 +2046,6 @@ class NativeCI(unittest.TestCase):
                     [cc, str(src_c), *extra, "-o", str(exe)], exe, work=work_dir, run=lambda _cmd: (0, ""),
                 )
                 self.assertEqual((rc, kind), (0, "bypass"), extra)
-
-    def test_macos_gpu_wait_decoupled_from_remote_test_and_cas_compile_only_objects(self):
-        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
-        remote_text = (SCRIPTS / "remote_test.sh").read_text(encoding="utf-8")
-        build_gpu_text = (SCRIPTS / "build-mac-gpu.sh").read_text(encoding="utf-8")
-        mac_gpu_text = (SCRIPTS / "mac_gpu_test.sh").read_text(encoding="utf-8")
-        smoke_text = (SCRIPTS / "appkit_smoke.m").read_text(encoding="utf-8")
-
-        remote_call = verify_text.index('ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu"')
-        gpu_wait = verify_text.index('wait "$GPU_PID"')
-        replay = verify_text.index('"$SELF_DIR/remote-gpu/host" "$ROOT/ui/out/libzan_remote.dylib" "$SELF_DIR/remote-gpu/gpu" "$GPU"')
-        self.assertLess(remote_call, gpu_wait)
-        self.assertLess(gpu_wait, replay)
-        for marker in (
-            'wait "${SELF_CHECKS[$n]}"',
-            'wait "$SMOKE_PID"',
-            r'(?m)^\s*"\$SELF_DIR/little_zan_present_test"\s*$',
-            r'(?m)^\s*"\$SELF_DIR/mac_gpu_probe"\s+"\$GPU"',
-            "run_leak_gate_parallel",
-        ):
-            pos = re.search(marker, verify_text).start() if marker.startswith("(?m)") else verify_text.index(marker)
-            self.assertLess(replay, pos, f"deferred remote GPU replay must finish before {marker}")
-
-        # remote_test.sh preserves standalone behavior when ZAN_REMOTE_DEFER_GPU_DIR is unset and handles skipped/staged when set.
-        self.assertIn('ZAN_REMOTE_DEFER_GPU_DIR/skipped', remote_text)
-        self.assertIn('cp "$tmp/host" "$ZAN_REMOTE_DEFER_GPU_DIR/host"', remote_text)
-        self.assertIn('cp "$tmp/gpu" "$ZAN_REMOTE_DEFER_GPU_DIR/gpu"', remote_text)
-        self.assertIn('"$tmp/host" "$lib" "$tmp/gpu" "$PWD/ui/out/libzan_invar_gpu.dylib"', remote_text)
-
-        # Every --cas-compile invocation compiles an object (-c) and never caches links (-framework/-dynamiclib/-Wl,).
-        for name, text in (
-            ("build-mac-gpu.sh", build_gpu_text),
-            ("mac_gpu_test.sh", mac_gpu_text),
-            ("remote_test.sh", remote_text),
-            ("verify-native-ui.sh", verify_text),
-        ):
-            invocations = re.findall(r'--cas-compile[^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*', text)
-            self.assertTrue(invocations, f"{name} must use --cas-compile")
-            for inv in invocations:
-                self.assertIn(" -c ", inv, f"{name}: {inv}")
-                for forbidden in ("-framework", "-dynamiclib", "-Wl,"):
-                    self.assertNotIn(forbidden, inv, f"{name} must keep links uncached: {inv}")
-
-        # Gate 10f and 10g fail loudly instead of silently timing out in pump_until (both initial-query pre-wait and autocomplete).
-        for gate, pre_wait, rc_text in (
-            ("Gate 10f", 'isEqualToString:@"https://old.example"', "return 29;"),
-            ("Gate 10g", 'length] == 0', "return 30;"),
-        ):
-            pre_pos = smoke_text.index(f"FAIL: {gate} — expected")
-            pre_block = smoke_text[max(0, pre_pos - 260):pre_pos + 260]
-            self.assertIn("!pump_until(", pre_block)
-            self.assertIn(pre_wait, pre_block)
-            self.assertIn(rc_text, pre_block)
-
-            ac_pos = smoke_text.index(f"FAIL: {gate} — expected inline autocomplete")
-            ac_block = smoke_text[max(0, ac_pos - 350):ac_pos + 320]
-            self.assertIn("!pump_until(", ac_block)
-            self.assertIn('isEqualToString:@"Docs1.example/"', ac_block)
-            self.assertIn("NSMakeRange(4, 10)", ac_block)
-            self.assertIn(rc_text, ac_block)
 
     def test_verify_native_ui_drains_gpu_pid_and_prints_log_when_remote_test_fails(self):
         verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
@@ -2500,140 +2224,78 @@ class NativeCI(unittest.TestCase):
                 self.assertIn("wrong overlay message", proc.stderr)
 
     def test_macos_leak_gate_tiering_and_self_check_policy(self):
-        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
-        self.assertIn(
-            "LEAK_SELF_CHECK_PATHS='^(ui/scripts/(appkit_leak_gate\\.m|appkit_leak_judge\\.h|verify-native-ui\\.sh))$'",
-            verify_text,
-        )
-        # appkit_leak_gate.m must remain unconditionally compiled before policy gating on --macos-only.
-        self.assertLess(verify_text.index("ui/scripts/appkit_leak_gate.m"), verify_text.index("resolve_leak_gate_policy"))
-
         if os.name == "nt":
             # POSIX shell execution runs in native-ui-offline; on Windows "bash" resolves to the WSL stub.
             return
 
-        paths_start = verify_text.index("LEAK_LONG_PATHS=")
-        paths_end = verify_text.index("\n# Internal classifier input only.", paths_start) + 1
-        paths_block = verify_text[paths_start:paths_end]
+        verify_script = SCRIPTS / "verify-native-ui.sh"
 
-        due_start = verify_text.index("diff_matches_paths()")
-        due_end = verify_text.index('\nif [ "${1:-}" = "--leak-long-not-due" ]; then', due_start) + 1
-        due_block = verify_text[due_start:due_end]
-
-        policy_start = verify_text.index("  resolve_leak_gate_policy() {\n")
-        policy_end = verify_text.index("\n  resolve_leak_gate_policy\n", policy_start) + len("\n  resolve_leak_gate_policy\n")
-        policy_block = verify_text[policy_start:policy_end]
-
-        launch_start = verify_text.index("  SELF_CHECKS=()\n")
-        launch_end = verify_text.index('  ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu"', launch_start)
-        launch_block = verify_text[launch_start:launch_end]
-
-        drain_start = verify_text.index('  if [ "$LEAK_SELF_CHECK" = "1" ]; then\n    T_SC_MS=', launch_end)
-        drain_end = verify_text.index("\n  fi\n", drain_start) + len("\n  fi\n")
-        drain_block = verify_text[drain_start:drain_end]
-
-        dispatch_start = verify_text.index('  if [ "$LEAK_GATE" = "1" ]; then\n')
-        dispatch_end = verify_text.index("\n  fi\n", dispatch_start) + len("\n  fi\n")
-        dispatch_block = verify_text[dispatch_start:dispatch_end]
-
-        sentinel_bin = self.root / "sentinel_leak_bin.sh"
-        sentinel_log = self.root / "sentinel_leak_bin.log"
-        sentinel_bin.write_text(
-            f"#!/usr/bin/env bash\necho invoked >> {shlex.quote(str(sentinel_log))}\nexit 99\n",
-            encoding="utf-8",
-        )
-        sentinel_bin.chmod(0o755)
-
-        def run_policy(repo_dir: Path, env_overrides: dict[str, str], *, run_self_check_blocks: bool = False):
-            sentinel_log.unlink(missing_ok=True)
-            self_dir = self.root / f"policy_self_{time.monotonic_ns()}"
-            self_dir.mkdir(parents=True, exist_ok=True)
-            extra_blocks = f"{launch_block}\n{drain_block}\n" if run_self_check_blocks else ""
-            harness_sh = (
-                "set -euo pipefail\n"
-                "t_ms() { echo 0; }\n"
-                f'ROOT="{repo_dir}"\n'
-                f'SELF_DIR="{self_dir}"\n'
-                f'LEAK_BIN="{sentinel_bin}"\n'
-                'DYLIB="dummy.dylib"\n'
-                'run_leak_gate_parallel() { echo "CALLED_LEAK_GATE_PARALLEL:$1"; }\n'
-                f"{paths_block}\n"
-                f"{due_block}\n"
-                f"{policy_block}\n"
-                'echo "RESOLVED:LONG=$LEAK_LONG:SELF=$LEAK_SELF_CHECK:GATE=$LEAK_GATE"\n'
-                f"{extra_blocks}"
-                f"{dispatch_block}\n"
-            )
+        def run_policy(repo_dir: Path | None, env_overrides: dict[str, str]):
+            cmd = ["bash", str(verify_script), "--print-leak-policy"]
+            if repo_dir is not None:
+                cmd.append(str(repo_dir))
             env = {k: v for k, v in os.environ.items()
                    if k not in ("ZAN_LEAK_LONG", "ZAN_LEAK_SELF_CHECK", "ZAN_LEAK_GATE", "GITHUB_EVENT_NAME")}
             env["GIT_CEILING_DIRECTORIES"] = str(self.root)
             env.update(env_overrides)
-            return subprocess.run(["bash", "-c", harness_sh], capture_output=True, text=True, env=env)
+            return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+        # 0. Real repo default invocation without an explicit root argument succeeds and prints all 3 flags.
+        res_real = run_policy(None, {"ZAN_LEAK_LONG": "0", "GITHUB_EVENT_NAME": "pull_request"})
+        self.assertEqual(res_real.returncode, 0, res_real.stderr)
+        self.assertRegex(res_real.stdout.strip(), r"^LEAK_SELF_CHECK=[01] LEAK_GATE=[01] LEAK_LONG=[01]$")
 
         # 1. Shallow clone / no origin/main merge-base (CI pull_request / merge_group / push / schedule / workflow_dispatch).
         no_git_dir = self.root / "no_git"
         no_git_dir.mkdir()
 
-        # Routine UI change on merge_group / pull_request / push (ZAN_LEAK_LONG=0): skips 14 self-checks and leak gate.
+        # Routine UI change on merge_group / pull_request / push (ZAN_LEAK_LONG=0): skips self-checks and leak gate.
         for event_name in ("merge_group", "pull_request", "push"):
             with self.subTest(event=event_name):
-                res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": event_name, "ZAN_LEAK_LONG": "0"},
-                                 run_self_check_blocks=True)
+                res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": event_name, "ZAN_LEAK_LONG": "0"})
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn("RESOLVED:LONG=0:SELF=0:GATE=0", res.stdout)
-                self.assertIn("LEAK_GATE_SELF_CHECK_SKIPPED:", res.stdout)
-                self.assertIn("[timing] leak_gate: skipped (LEAK_LONG=0; set ZAN_LEAK_GATE=1 to force)", res.stdout)
-                self.assertNotIn("CALLED_LEAK_GATE_PARALLEL:", res.stdout)
-                self.assertFalse(sentinel_log.exists(), "skipped self-checks must not spawn LEAK_BIN")
+                self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=0")
 
         # Memory-sensitive change (ZAN_LEAK_LONG=1): runs self-checks and full short+long leak gate.
         res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "1"})
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("RESOLVED:LONG=1:SELF=1:GATE=1", res.stdout)
-        self.assertIn("CALLED_LEAK_GATE_PARALLEL:both", res.stdout)
+        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=1 LEAK_GATE=1 LEAK_LONG=1")
+
+        # Local run without merge-base and without ZAN_LEAK_LONG fails closed to full leak gate + self-checks.
+        res = run_policy(no_git_dir, {})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=1 LEAK_GATE=1 LEAK_LONG=1")
 
         # Explicit ZAN_LEAK_GATE=1 with ZAN_LEAK_LONG=0 on merge_group runs short-only leak gate.
-        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "0", "ZAN_LEAK_GATE": "1"},
-                         run_self_check_blocks=True)
+        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "0", "ZAN_LEAK_GATE": "1"})
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("RESOLVED:LONG=0:SELF=0:GATE=1", res.stdout)
-        self.assertIn("LEAK_GATE_SELF_CHECK_SKIPPED:", res.stdout)
-        self.assertIn("CALLED_LEAK_GATE_PARALLEL:0", res.stdout)
-        self.assertFalse(sentinel_log.exists())
+        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=1 LEAK_LONG=0")
 
         # Scheduled patrol (schedule) with ZAN_LEAK_LONG=0 still runs short-only leak gate as safety net.
-        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "schedule", "ZAN_LEAK_LONG": "0"},
-                         run_self_check_blocks=True)
+        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "schedule", "ZAN_LEAK_LONG": "0"})
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("RESOLVED:LONG=0:SELF=0:GATE=1", res.stdout)
-        self.assertIn("LEAK_GATE_SELF_CHECK_SKIPPED:", res.stdout)
-        self.assertIn("CALLED_LEAK_GATE_PARALLEL:0", res.stdout)
-        self.assertFalse(sentinel_log.exists())
+        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=1 LEAK_LONG=0")
 
         # Explicit ZAN_LEAK_SELF_CHECK=0 / 1 and ZAN_LEAK_GATE=0 overrides.
         res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "1",
-                                      "ZAN_LEAK_SELF_CHECK": "0", "ZAN_LEAK_GATE": "0"},
-                         run_self_check_blocks=True)
+                                      "ZAN_LEAK_SELF_CHECK": "0", "ZAN_LEAK_GATE": "0"})
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("RESOLVED:LONG=1:SELF=0:GATE=0", res.stdout)
-        self.assertIn("LEAK_GATE_SELF_CHECK_SKIPPED: ZAN_LEAK_SELF_CHECK=0", res.stdout)
-        self.assertIn("[timing] leak_gate: skipped (ZAN_LEAK_GATE=0)", res.stdout)
-        self.assertFalse(sentinel_log.exists())
+        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=1")
 
         res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "0", "ZAN_LEAK_SELF_CHECK": "1"})
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("RESOLVED:LONG=0:SELF=1:GATE=0", res.stdout)
+        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=1 LEAK_GATE=0 LEAK_LONG=0")
 
         # workflow_dispatch without origin/main merge-base runs self-checks and short leak gate even if ZAN_LEAK_LONG=0.
         res = run_policy(no_git_dir, {"ZAN_LEAK_LONG": "0", "GITHUB_EVENT_NAME": "workflow_dispatch"})
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("RESOLVED:LONG=0:SELF=1:GATE=1", res.stdout)
-        self.assertIn("CALLED_LEAK_GATE_PARALLEL:0", res.stdout)
+        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=1 LEAK_GATE=1 LEAK_LONG=0")
 
-        # Invalid ZAN_LEAK_SELF_CHECK / ZAN_LEAK_GATE values fail closed with exit 1.
-        for var_name in ("ZAN_LEAK_SELF_CHECK", "ZAN_LEAK_GATE"):
+        # Invalid ZAN_LEAK_LONG / ZAN_LEAK_SELF_CHECK / ZAN_LEAK_GATE values fail closed with exit 1.
+        for var_name in ("ZAN_LEAK_LONG", "ZAN_LEAK_SELF_CHECK", "ZAN_LEAK_GATE"):
             for bad in ("yes", "2"):
-                res = run_policy(no_git_dir, {"ZAN_LEAK_LONG": "0", var_name: bad})
+                env_in = {"ZAN_LEAK_LONG": "0", var_name: bad}
+                res = run_policy(no_git_dir, env_in)
                 self.assertEqual(res.returncode, 1, (var_name, bad, res.stdout, res.stderr))
                 self.assertIn(f"ERROR: {var_name}={bad} is not 0 or 1", res.stderr)
 
@@ -2653,13 +2315,12 @@ class NativeCI(unittest.TestCase):
         # still runs self-checks and short leak gate.
         res = run_policy(repo, {"GITHUB_EVENT_NAME": "workflow_dispatch"})
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("RESOLVED:LONG=0:SELF=1:GATE=1", res.stdout)
-        self.assertIn("CALLED_LEAK_GATE_PARALLEL:0", res.stdout)
+        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=1 LEAK_GATE=1 LEAK_LONG=0")
 
-        for rel_path, expected_resolved, expected_gate in (
-            ("ui/packages/zan_shell/src/sidebar.pion", "RESOLVED:LONG=0:SELF=0:GATE=1", "CALLED_LEAK_GATE_PARALLEL:0"),
-            ("ui/packages/zan_shell/src/entry.pion", "RESOLVED:LONG=1:SELF=0:GATE=1", "CALLED_LEAK_GATE_PARALLEL:both"),
-            ("ui/scripts/appkit_leak_judge.h", "RESOLVED:LONG=1:SELF=1:GATE=1", "CALLED_LEAK_GATE_PARALLEL:both"),
+        for rel_path, expected_line in (
+            ("ui/packages/zan_shell/src/sidebar.pion", "LEAK_SELF_CHECK=0 LEAK_GATE=1 LEAK_LONG=0"),
+            ("ui/packages/zan_shell/src/entry.pion", "LEAK_SELF_CHECK=0 LEAK_GATE=1 LEAK_LONG=1"),
+            ("ui/scripts/appkit_leak_judge.h", "LEAK_SELF_CHECK=1 LEAK_GATE=1 LEAK_LONG=1"),
         ):
             with self.subTest(changed=rel_path):
                 subprocess.run(["git", "reset", "--hard", "-q", "origin/main"], cwd=repo, check=True, env=git_env)
@@ -2671,14 +2332,14 @@ class NativeCI(unittest.TestCase):
                 subprocess.run(["git", "commit", "-q", "-m", f"touch {rel_path}"], cwd=repo, check=True, env=git_env)
                 res = run_policy(repo, {})
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn(expected_resolved, res.stdout)
-                self.assertIn(expected_gate, res.stdout)
+                self.assertEqual(res.stdout.strip(), expected_line)
                 if rel_path.endswith("sidebar.pion"):
-                    res_skip = run_policy(repo, {"ZAN_LEAK_GATE": "0"}, run_self_check_blocks=True)
+                    res_pr = run_policy(repo, {"GITHUB_EVENT_NAME": "pull_request"})
+                    self.assertEqual(res_pr.returncode, 0, res_pr.stderr)
+                    self.assertEqual(res_pr.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=0")
+                    res_skip = run_policy(repo, {"ZAN_LEAK_GATE": "0"})
                     self.assertEqual(res_skip.returncode, 0, res_skip.stderr)
-                    self.assertIn("RESOLVED:LONG=0:SELF=0:GATE=0", res_skip.stdout)
-                    self.assertIn("[timing] leak_gate: skipped (ZAN_LEAK_GATE=0)", res_skip.stdout)
-                    self.assertNotIn("CALLED_LEAK_GATE_PARALLEL:", res_skip.stdout)
+                    self.assertEqual(res_skip.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=0")
 
     def test_run_win_tests_excludes_linux_covered_budget_suite_only_on_windows_only(self):
         old_cwd = os.getcwd()

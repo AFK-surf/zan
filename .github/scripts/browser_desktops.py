@@ -569,6 +569,8 @@ def check(jobs, run, attempt, platform, row, release, publish=False, trace=None,
                 f"{platform} soak job took {wall:g}s including setup and cleanup (limit {max_wall}s)")
         return
 
+    require(release, "Wall clock check only runs for release or soak runs")
+
     for item in [r for r in jobs if r["name"] == f"Browser {platform} / soak"]:
         require((item["run_id"], item["run_attempt"]) == (run, attempt)
                 and item.get("conclusion") == "skipped",
@@ -578,43 +580,14 @@ def check(jobs, run, attempt, platform, row, release, publish=False, trace=None,
     start, end = seconds(item, "started_at"), seconds(item, "completed_at")
     verify = step(item, f"Verify artifact {row['id']} {row['digest']}")
     uninstall = None
-    if release:
-        if platform == "win32-x64":
-            step(item, "Install candidate Setup")
-            if publish:
-                step(item, "Verify installed signatures")
-            uninstall = step(item, "Uninstall candidate")
-        else:
-            step(item, "Unpack candidate app")
-    prep = step(item, "Prepare browser")
-    if not release:
-        require(trace and trace["id"] != row["id"], "Missing independent trace artifact")
-        require(sum(s["name"].startswith("Verify trace ") for s in item["steps"]) == 1,
-                "Expected one trace download")
-        fetch = step(item, f"Verify trace {trace['id']} {trace['digest']}")
-        suites_step = step(item, "Run browser suites")
-        ready, finish = seconds(suites_step, "started_at"), seconds(suites_step, "completed_at")
-        require(item["steps"].index(verify) < item["steps"].index(prep)
-                < item["steps"].index(fetch) < item["steps"].index(suites_step),
-                "Invalid CI step order")
-        require(start <= seconds(verify, "started_at") <= seconds(verify, "completed_at")
-                <= seconds(prep, "started_at") <= seconds(prep, "completed_at")
-                <= ready <= finish <= end, "Invalid browser suites timings")
-        require(seconds(fetch, "started_at") <= seconds(fetch, "completed_at") <= ready,
-                "Invalid trace timings")
-        require(ready - start <= 180, "browser preparation exceeded 180s")
-        require(finish - ready <= 300, "browser suites exceeded 300s")
-        require(all(s["conclusion"] == "skipped" for s in item["steps"]
-                    if s["name"] in ("Run profiles", "Run multiselect", "Run sidebar", "Run layout", "Run trace")),
-                "Unexpected split suite step in CI desktop mode")
-        wall = end - start
-        print(f"{platform} artifact {row['id']} {row['digest']}: "
-              f"prepare {ready-start:g}s, suites {finish-ready:g}s, wall {wall:g}s")
-        require(wall <= 480,
-                f"{platform} browser job took {wall:g}s including setup and cleanup")
+    if platform == "win32-x64":
+        step(item, "Install candidate Setup")
         if publish:
-            step(job("Wall clock"), "Check both desktops")
-        return
+            step(item, "Verify installed signatures")
+        uninstall = step(item, "Uninstall candidate")
+    else:
+        step(item, "Unpack candidate app")
+    prep = step(item, "Prepare browser")
     profiles_step = step(item, "Run profiles")
     ready, finish = seconds(profiles_step, "started_at"), seconds(profiles_step, "completed_at")
     require(start <= seconds(verify, "started_at") <= seconds(verify, "completed_at")

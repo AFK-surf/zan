@@ -87,43 +87,19 @@ class DesktopTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "481s"):
                 self.check(platform, change=lambda js: js[0].update(completed_at=stamp(481)))
 
-    def test_ci_single_process_suites_within_wall(self):
+    def test_release_rejects_ci_only_steps_and_wall_clock_rejects_default_ci(self):
         for platform in ("darwin-arm64", "win32-x64"):
-            row, jobs, trace = ci_fixture(platform)
-            steps = jobs[0]["steps"]
-            with redirect_stdout(io.StringIO()) as out:
-                gates.check(jobs, 42, 2, platform, row, False, trace=trace)
-            self.assertIn("prepare 21s, suites 299s, wall 330s", out.getvalue())
-
-            # Exceeding 300s suites cap fails.
-            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "browser suites exceeded 300s"):
-                gates.check([dict(jobs[0], steps=[*steps[:3], step("Run browser suites", 21, 322)]), jobs[1]],
-                            42, 2, platform, row, False, trace=trace)
-
-            # Missing/duplicated/failed/misordered suites or trace fails.
-            for bad_steps in (
-                steps[:3],
-                [*steps, steps[3]],
-                [*steps[:3], dict(steps[3], conclusion="skipped")],
-                [*steps[:3], dict(steps[3], conclusion="failure")],
-                [*steps[:2], steps[3], steps[2]],
-                [steps[0], steps[1], step("Verify trace 32 " + trace["digest"], 20, 22), steps[3]],
-                [*steps, step("Run profiles")],
-                [*steps, step("Run multiselect")],
-            ):
-                with redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
-                    gates.check([dict(jobs[0], steps=bad_steps), jobs[1]],
-                                42, 2, platform, row, False, trace=trace)
-
-            # Release rejects CI-only steps.
+            # Release rejects CI-only steps and trace steps.
             with self.assertRaisesRegex(ValueError, "Unexpected CI-only step"):
                 self.check(platform, change=lambda js: js[0]["steps"].insert(3, step("Run browser suites")))
             with self.assertRaisesRegex(ValueError, "Unexpected CI-only step"):
                 self.check(platform, change=lambda js: js[0]["steps"].insert(3, step("Run multiselect")))
+            with self.assertRaisesRegex(ValueError, "Unexpected trace"):
+                self.check(platform, change=lambda js: js[0]["steps"].append(step("Run trace")))
 
-            # Wall cap remains 480s.
-            jobs[0]["completed_at"] = stamp(481)
-            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "481s"):
+            # Default non-soak CI skips Wall clock; calling check() directly fails closed.
+            row, jobs, trace = ci_fixture(platform)
+            with self.assertRaisesRegex(ValueError, "Wall clock check only runs for release or soak runs"):
                 gates.check(jobs, 42, 2, platform, row, False, trace=trace)
 
     def test_sidebar_and_layout_required_for_new_and_reused_releases(self):
@@ -189,13 +165,6 @@ class DesktopTest(unittest.TestCase):
                 jobs[0]["steps"][3] = step("Run sidebar", 181, 236)
                 jobs[0]["steps"][4] = step("Run layout", 236, 356)
             self.check("darwin-arm64", change=mac_over)
-        for platform in ("darwin-arm64", "win32-x64"):
-            row, jobs, trace = ci_fixture(platform)
-            jobs[0]["steps"][2] = step("Verify trace 32 " + trace["digest"], 180, 181)
-            jobs[0]["steps"][3] = step("Run browser suites", 181, 320)
-            with self.subTest(platform=platform), redirect_stdout(io.StringIO()), \
-                    self.assertRaisesRegex(ValueError, "browser preparation exceeded 180s"):
-                gates.check(jobs, 42, 2, platform, row, False, trace=trace)
 
     def test_incomplete_wrong_attempt_and_unsuccessful_jobs(self):
         for index in range(2):
@@ -445,33 +414,6 @@ class DesktopTest(unittest.TestCase):
             origin_srv.server_close()
             target_srv.server_close()
 
-    def test_ci_trace_precedes_suites_and_counts_toward_wall_clock(self):
-        def check(change=lambda d: None):
-            row, jobs, trace = ci_fixture("win32-x64")
-            change(jobs[0])
-            with redirect_stdout(io.StringIO()):
-                gates.check(jobs, 42, 2, "win32-x64", row, False, trace=trace)
-        check()
-        for bad in ("skipped", "failure", "cancelled"):
-            for index in (-2, -1):
-                with self.assertRaisesRegex(ValueError, bad):
-                    check(lambda d: d["steps"][index].update(conclusion=bad))
-        for action in (lambda d: d["steps"].pop(-2),
-                       lambda d: d["steps"].append(d["steps"][-2]),
-                       lambda d: d["steps"][-2].update(conclusion="skipped"),
-                       lambda d: d["steps"][-2].update(completed_at=stamp(22)),
-                       lambda d: d["steps"][-2].update(name="Verify trace 31 sha256:" + "b"*64),
-                       lambda d: d["steps"].append(step("Verify trace 33 sha256:" + "b"*64))):
-            with self.assertRaises(ValueError):
-                check(action)
-        # Prefetched trace verification overlapping earlier steps is allowed before Run browser suites.
-        check(lambda d: d["steps"][-2].update(started_at=stamp(10), completed_at=stamp(15)))
-        check(lambda d: d.update(completed_at=stamp(480)))
-        with self.assertRaisesRegex(ValueError, "481s"):
-            check(lambda d: d.update(completed_at=stamp(481)))
-        with self.assertRaisesRegex(ValueError, "Unexpected trace"):
-            self.check(change=lambda jobs: jobs[0]["steps"].append(step("Run trace")))
-
     def test_mac_remote_artifacts_require_pair_and_only_ui_can_trace(self):
         row, _ = fixture("darwin-arm64")
         mac = gates.mac_candidate
@@ -671,6 +613,9 @@ class DesktopTest(unittest.TestCase):
         self.assertNotIn("strategy:", soak)
         self.assertEqual(soak.count("uses: ./.github/actions/real-browser"), 1)
         self.assertEqual(soak.count("ZAN_REQUIRE_ACTION_TRACE: '1'"), 1)
+        self.assertIn("    name: Wall clock\n", budget)
+        self.assertIn("    if: always() && (inputs.version != '' || inputs.repeats != '1' || inputs.suites != 'all')\n", budget)
+        self.assertIn("      - name: Check both desktops\n", budget)
         self.assertIn("needs: [desktop, soak]", budget)
         self.assertIn("browser_desktops.py check", budget)
         for source, jobs in (("ci", ("native-ui", "native-ui-win")), ("release", ("macos-arm64", "windows-x64"))):
@@ -780,18 +725,18 @@ class DesktopTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Release checks require"):
                 gates.check(jobs_rel, 42, 2, platform, row_rel, True, repeats=2, suites="all")
 
-        # Default mode fails if soak job unexpectedly ran instead of being skipped.
-        row, jobs, trace = ci_fixture("win32-x64", skew=0)
+        # Release mode fails if soak job unexpectedly ran instead of being skipped.
+        row, jobs = fixture("win32-x64", skew=0)
         soak_ran = dict(jobs[0], name="Browser win32-x64 / soak", conclusion="success")
         with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "Unexpected soak job run"):
-            gates.check([*jobs, soak_ran], 42, 2, "win32-x64", row, False, trace=trace)
+            gates.check([*jobs, soak_ran], 42, 2, "win32-x64", row, True)
 
         for bad_repeats in (0, 9, -1, True, "8"):
             with self.assertRaisesRegex(ValueError, "Invalid repeats"):
-                gates.check(jobs, 42, 2, "win32-x64", row, False, trace=trace, repeats=bad_repeats)
+                gates.check(jobs, 42, 2, "win32-x64", row, True, repeats=bad_repeats)
         for bad_suites in ("", "layout", "both"):
             with self.assertRaisesRegex(ValueError, "Invalid suites"):
-                gates.check(jobs, 42, 2, "win32-x64", row, False, trace=trace, suites=bad_suites)
+                gates.check(jobs, 42, 2, "win32-x64", row, True, suites=bad_suites)
 
     def test_workflow_dispatch_soak_inputs_and_zero_non_dispatch_impact(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"

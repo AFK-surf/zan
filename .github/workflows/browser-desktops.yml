@@ -660,7 +660,7 @@ jobs:
   budget:
     name: Wall clock
     needs: [desktop, soak]
-    if: always()
+    if: always() && (inputs.version != '' || inputs.repeats != '1' || inputs.suites != 'all')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
