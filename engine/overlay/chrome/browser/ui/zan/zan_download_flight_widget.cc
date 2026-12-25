@@ -86,8 +86,7 @@ bool ZanDownloadFlightWidget::IsAvailable() {
   if (!IsDownloadFlightEnabled()) return false;
   auto* loader = FlightLoader();
   return loader->EnsureLoaded() && loader->attach_ex() &&
-         loader->HasCapability(ZAN_INVAR_CAP_DOWNLOAD_FLIGHT) &&
-         loader->HasCapability(ZAN_INVAR_CAP_DOWNLOAD_HOLD);
+         LibraryTakesDownloads(loader->capabilities());
 }
 
 ZanDownloadFlightWidget::ZanDownloadFlightWidget(

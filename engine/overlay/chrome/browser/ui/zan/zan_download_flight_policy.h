@@ -5,7 +5,17 @@
 #include <cstdint>
 #include <optional>
 
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
+
 namespace zan {
+
+// Whether a UI library of these capabilities takes a download over from
+// Chromium's bubble: it draws the badge, and settles what is held where it lands.
+inline bool LibraryTakesDownloads(uint32_t capabilities) {
+  constexpr uint32_t kNeeds =
+      ZAN_INVAR_CAP_DOWNLOAD_FLIGHT | ZAN_INVAR_CAP_DOWNLOAD_HOLD;
+  return (capabilities & kNeeds) == kNeeds;
+}
 
 // Where a started download's badge flies: from the click that asked for it,
 // along a thrown object's parabola, into the sidebar's Library button. Pure

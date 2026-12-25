@@ -498,3 +498,32 @@ fn check_toast_motion() -> Unit {
   r.dispose()
   ui::set_reduced_motion(None)
 }
+
+test "a notice (a download that was blocked) has an info mark where a plain toast has its check" {
+  with_zan_test_globals(fn() {
+    let pushed = fn(notice : String) -> ToastState {
+      match parse_toast_only_json("{\"toastOnly\":true,\"toast\":{\"message\":\"two.pkg: Unverified download blocked\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"pad\":28,\"darkMode\":false" + notice + "}}") {
+        Some(s) => s
+        None => panic("the toast's JSON must parse")
+      }
+    }
+    let state = signals::signal(pushed(""))
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_toast_view(r, state) }, w=390.0, h=100.0, theme=lg::ui_theme)
+    let mark = fn() -> String {
+      t.run_for(600.0)
+      t.draw()
+      lg::assert_apple_ui(t)
+      let sizes : Array[String] = []
+      for s in t.drawn_shapes() { sizes.push("\{s.2}x\{s.3}") }
+      sizes.join("|")
+    }
+    let check = mark()
+    debug_assert(check != "", "a plain one draws its check")
+    state.set(pushed(",\"notice\":true"))
+    let info = mark()
+    debug_assert(info != "" && info != check, "a notice draws another mark: " + info)
+    state.set(pushed(""))
+    debug_assert(mark() == check, "the next plain one has its check again")
+    t.dispose()
+  })
+}

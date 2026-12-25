@@ -107,7 +107,7 @@ ZanDownloadItemView BuildItemView(download::DownloadItem* item, int64_t updated_
 
 ZanDownloadObserver::ZanDownloadObserver(
     base::RepeatingClosure on_snapshot_changed,
-    base::RepeatingCallback<void(const std::string&)> on_toast,
+    base::RepeatingCallback<void(const std::string&, bool held)> on_toast,
     base::RepeatingClosure on_started)
     : on_snapshot_changed_(std::move(on_snapshot_changed)),
       on_toast_(std::move(on_toast)),
@@ -253,7 +253,7 @@ void ZanDownloadObserver::RemoveItem(download::DownloadItem* item) {
 }
 
 void ZanDownloadObserver::ApplyEffect(const ZanDownloadEventEffect& effect) {
-  if (!effect.toast_message.empty() && on_toast_) on_toast_.Run(effect.toast_message);
+  if (!effect.toast_message.empty() && on_toast_) on_toast_.Run(effect.toast_message, effect.toast_held);
   // (before the push, which carries what a start changes)
   if (effect.started && on_started_) on_started_.Run();
   if (effect.push_snapshot_now) {

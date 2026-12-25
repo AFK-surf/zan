@@ -17,7 +17,7 @@ loader = "chrome/browser/ui/zan/zan_invar_loader.h"
 MOCKS[loader] = (
     MOCKS[loader]
     .replace('name == "drag_card"', 'name == "download_flight"')
-    .replace("return this == Get(); }", "return g_has_cap; }")
+    .replace("return this == Get(); }", "return g_has_cap; }\n  uint32_t capabilities() const { return g_has_cap ? ~0u : 0u; }")
     .replace("class ZanInvarLoader {", "inline bool g_has_cap = true;\nclass ZanInvarLoader {", 1)
 )
 MOCKS["base/time/time.h"] = r'''#pragma once

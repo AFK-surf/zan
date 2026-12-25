@@ -23,6 +23,8 @@ pub struct ToastState {
   pub dark_mode : Option[Bool]
   pub action_kind : String
   pub action_tab_id : Int
+  /// It tells of something that did not go through: an info mark where another has its check.
+  pub notice : Bool
   /// How many times the toast up now was asked for again (`ToastState::said_after`): each one plays its beat.
   pub repeats : Int
 }
@@ -39,6 +41,7 @@ pub fn ToastState::empty() -> ToastState {
     dark_mode: None,
     action_kind: "",
     action_tab_id: 0,
+    notice: false,
     repeats: 0,
   }
 }
@@ -87,6 +90,7 @@ pub fn parse_toast_only_json(raw : String) -> Option[ToastState] {
             dark_mode,
             action_kind: jv_str(tm, "actionKind", ""),
             action_tab_id: jv_int(tm, "actionTabId", 0),
+            notice: jv_bool(tm, "notice", false),
             repeats: 0,
           })
         }
@@ -114,7 +118,7 @@ fn build_toast_badge(parent : view::View, state : signals::Signal[ToastState]) -
     }))
     let _ = shell_ui::shell_icon_by(
       badge,
-      fn() { shell_ui::ICON_CHECK },
+      fn() { if state.get().notice { shell_ui::ICON_INFO } else { shell_ui::ICON_CHECK } },
       size=shell_ui::IC_COMPACT,
       color_by=fn() { lg::alpha(state.get().ink_rgba, 0.85) },
     )

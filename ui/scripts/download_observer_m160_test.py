@@ -503,7 +503,7 @@ int main() {
     mgr.items[42] = &item;
     int snap_calls = 0;
     zan::ZanDownloadObserver obs(
-        [&]() { ++snap_calls; }, [](const std::string&) {});
+        [&]() { ++snap_calls; }, [](const std::string&, bool) {});
     obs.SetProfile(&prof);
     Check(mgr.observers.size() == 1 && item.observers.size() == 1,
           "SetProfile observes manager and item");
@@ -523,7 +523,7 @@ int main() {
     mgr_a.items[10] = &older;
     mgr_a.items[20] = &newer;
     Profile prof_a(&mgr_a);
-    zan::ZanDownloadObserver obs_a([]() {}, [](const std::string&) {});
+    zan::ZanDownloadObserver obs_a([]() {}, [](const std::string&, bool) {});
     obs_a.SetProfile(&prof_a);
     auto snap_a = obs_a.BuildSnapshotDict();
     const auto& list_a = snap_a.FindList("items").items;
@@ -536,7 +536,7 @@ int main() {
     // Case B: attached first, then delivered as newer (20) then older (10) via OnDownloadCreated.
     FakeDownloadManager mgr_b;
     Profile prof_b(&mgr_b);
-    zan::ZanDownloadObserver obs_b([]() {}, [](const std::string&) {});
+    zan::ZanDownloadObserver obs_b([]() {}, [](const std::string&, bool) {});
     obs_b.SetProfile(&prof_b);
     base::Time::g_now_unix_ms = 9000001;
     obs_b.OnDownloadCreated(&mgr_b, &newer);
@@ -566,7 +566,7 @@ int main() {
     mgr.items[7] = &cancelled;
     mgr.items[8] = &ready;
 
-    zan::ZanDownloadObserver obs([]() {}, [](const std::string&) {});
+    zan::ZanDownloadObserver obs([]() {}, [](const std::string&, bool) {});
     obs.SetProfile(&prof);
     Check(!obs.PerformAction("showDownloadInFolder", 7) &&
               cancelled.show_in_shell_calls == 0,
@@ -586,7 +586,7 @@ int main() {
     int starts = 0;
     int snaps_at_start = -1;
     zan::ZanDownloadObserver obs(
-        [&]() { ++snap_calls; }, [&](const std::string&) { ++toast_calls; },
+        [&]() { ++snap_calls; }, [&](const std::string&, bool) { ++toast_calls; },
         [&]() { ++starts; snaps_at_start = snap_calls; });
     obs.SetProfile(&prof);
 
@@ -643,7 +643,7 @@ int main() {
     base::DictValue latest_snap;
     zan::ZanDownloadObserver obs(
         [&]() { latest_snap = obs.BuildSnapshotDict(); },
-        [](const std::string&) {});
+        [](const std::string&, bool) {});
     obs.SetProfile(&prof);
 
     std::vector<std::unique_ptr<FakeDownloadItem>> items;
@@ -674,7 +674,7 @@ int main() {
     auto run_concurrent_case = [](bool with_start_ms) {
       FakeDownloadManager mgr;
       Profile prof(&mgr);
-      zan::ZanDownloadObserver obs([]() {}, [](const std::string&) {});
+      zan::ZanDownloadObserver obs([]() {}, [](const std::string&, bool) {});
       obs.SetProfile(&prof);
 
       FakeDownloadItem first, second;
@@ -770,7 +770,8 @@ int main() {
     item.id = 7;
     mgr.items[7] = &item;
     std::string toast;
-    zan::ZanDownloadObserver obs([]() {}, [&](const std::string& m) { toast = m; });
+    bool toast_held = false;
+    zan::ZanDownloadObserver obs([]() {}, [&](const std::string& m, bool held) { toast = m; toast_held = held; });
     obs.SetProfile(&prof);
     const auto check = [&](Item::DownloadState state, download::DownloadDangerType danger, Item::InsecureDownloadStatus insecure,
                            FailState why, const std::string& hold, const char* what) {
@@ -792,7 +793,7 @@ int main() {
     const auto none = download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS;
     check(Item::IN_PROGRESS, none, safe, FailState::NO_FAILURE, "", "an ordinary one");
     check(Item::IN_PROGRESS, download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE, safe, FailState::NO_FAILURE, "keep", "a kind of file to ask about");
-    Check(toast == "file.bin: Unverified download blocked", "said as it is held");
+    Check(toast_held && toast == "file.bin: Unverified download blocked", "said as it is held");
     check(Item::IN_PROGRESS, download::DOWNLOAD_DANGER_TYPE_UNCOMMON_CONTENT, safe, FailState::NO_FAILURE, "keep", "an uncommon one");
     check(Item::IN_PROGRESS, none, Item::InsecureDownloadStatus::BLOCK, FailState::NO_FAILURE, "keep", "over an insecure connection");
     check(Item::IN_PROGRESS, none, Item::InsecureDownloadStatus::SILENT_BLOCK, FailState::NO_FAILURE, "", "a silent block stays silent");
@@ -812,7 +813,7 @@ int main() {
     Check(name().empty(), "no name guessed while Chromium settles it");
     check(Item::INTERRUPTED, none, safe, FailState::FILE_BLOCKED, "blocked", "blocked before it had a path");
     Check(name() == "file.bin", "named by its address");
-    Check(toast == "file.bin: Unverified download blocked", "and said by that name");
+    Check(toast_held && toast == "file.bin: Unverified download blocked", "and said by that name");
     item.suggested = "report.zip";
     obs.OnDownloadUpdated(&item);
     Check(name() == "report.zip", "or as the page named it");

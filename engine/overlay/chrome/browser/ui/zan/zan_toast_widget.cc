@@ -243,7 +243,8 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
                           int top_inset_dip,
                           std::string action_kind,
                           std::optional<int> action_tab_id,
-                          base::OnceClosure on_action) {
+                          base::OnceClosure on_action,
+                          bool notice) {
   if (!anchor_widget || anchor_widget->IsClosed() || message.empty()) {
     return false;
   }
@@ -275,6 +276,7 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
   message_ = message;
   space_frame_argb_ = space_frame_argb;
   top_inset_dip_ = std::max(0, top_inset_dip);
+  notice_ = notice;
   action_kind_ = std::move(action_kind);
   action_tab_id_ = action_kind_.empty() ? std::nullopt : action_tab_id;
   on_action_ = action_kind_.empty() ? base::OnceClosure() : std::move(on_action);
@@ -415,6 +417,7 @@ void ZanToastWidget::PushToastSnapshot(int pad_dip) {
   toast.Set("border", static_cast<double>(ArgbToRgba(colors.border_argb)));
   toast.Set("rtl", base::i18n::IsRTL());
   toast.Set("pad", pad_dip);
+  if (notice_) toast.Set("notice", true);
   if (!action_kind_.empty()) {
     toast.Set("actionKind", action_kind_);
     if (action_tab_id_.has_value()) {
