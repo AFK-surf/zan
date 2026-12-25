@@ -256,7 +256,7 @@ Rules:
 
 ## PDR-011 — The collapsed rail grows where it stands; sidebar toggle in a full-width toolbar; left or right
 
-- **Status**: Proposed · **Date**: 2026-12-25 · **Ref**: `ui/packages/shell_ui/rail_plan.pion`, `ui/packages/shell_ui/icon_rail.pion`
+- **Status**: Proposed · **Date**: 2026-12-25 · **Ref**: `ui/packages/shell_ui/rail_plan.pion`, `ui/packages/shell_ui/rail_morph.pion`, `ui/packages/shell_ui/icon_rail.pion`
 - **Supersedes**: Nothing while Proposed. If the owner accepts it, it supersedes in PDR-008 the hover card of **Geometry & Motion (Model Y)**, **Button Ownership (2B)** and the permanent exclusion of right-edge placement, and in PDR-002 "no right sidebar" for the tab sidebar only. The Edge-style right Web App sidebar stays excluded. Both entries are then marked `Superseded in part by PDR-011` with their text left intact.
 - **Decision (proposed)**:
   - **Who gets it**: only when the host enables it for this window (`railInPlace: true` in the sidebar snapshot — e.g. who keeps the icon rail or has the sidebar at the right, with the native Top Address Toolbar on and not suppressed by macOS fullscreen). For everybody else nothing changes, in any state of the sidebar or the toolbar.

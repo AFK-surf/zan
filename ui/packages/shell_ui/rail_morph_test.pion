@@ -337,3 +337,252 @@ test "RailPlace::follow: Ease::Bezier matches shell_spec frame-by-frame across a
   }
 }
 
+// --- PR 2 scene tests ---
+
+fn rm_empty_foot(
+  media~ : () -> Option[RailMedia] = fn() { None },
+  focus_media~ : (String) -> Unit = fn(_) { () },
+  mute_media~ : (String, Bool) -> Unit = fn(_, _) { () },
+) -> RailFoot {
+  RailFoot::{
+    library: fn(_, _) { () },
+    library_adorn: fn(_) { () },
+    create: fn(_) { () },
+    media,
+    focus_media,
+    mute_media,
+  }
+}
+
+///| `build_rail_scene` windows both rows (`built`) and capsules (`built_decor`) to viewport + overscan for 120 tabs
+///| (25 split capsules), staying within `fanout_limit=64` and `scroll_each_limit=50` with 0 layout during hover motion.
+test "build_rail_scene: windows 120 tabs and 25 split capsules within fanout and layout budgets" {
+  let tabs : Array[ShellTabItem] = []
+  for i in 0..<120 {
+    let sp = if i < 50 { "sp-\{i / 2}" } else { "" }
+    tabs.push(rm_test_tab("t\{i}", split_id=sp, active=i == 0))
+  }
+  let model = rm_test_model([], [], tabs, "t0")
+  let mode = signals::signal(RailMode::Rail)
+  let at = RailPlace::new(fn() { true }, fn() { mode.get() }, fn() { 250.0 }, fn() { false }, fn() { 0.0 }, on_settled=fn(_) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.fill()
+    at.follow(root)
+    build_rail_scene(root, at, model, fn(_) { () }, None, rm_empty_foot(), fn() { false })
+  }, w=250.0, h=700.0, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+  t.run_for(100.0)
+  // Windowing: out of 120 tabs + New + Library + Space, only viewport + overscan (~25-35) buttons are built.
+  let btns = t.all(view::Role::Button).length()
+  debug_assert(btns >= 15 && btns <= 45, "expected viewport-windowed button count (15..45) out of 120 tabs, got \{btns}")
+  // Hover animation lays out 0 nodes and builds 0 nodes.
+  t.tree_frames_from_now()
+  mode.set(RailMode::Hover)
+  for _ in 0..<8 { t.frame(ms=16.0) }
+  let mut laid = 0
+  let mut made = 0
+  for f in t.tree_frames() {
+    laid += f.laid
+    made += f.made
+  }
+  debug_assert(laid == 0 && made == 0, "hover motion must lay out 0 and make 0 nodes, got laid=\{laid} made=\{made}")
+  t.dispose()
+}
+
+///| Playing tab shifts title +22pt toward the pinned inline speaker, and the background media card morphs to 2 lines
+///| with the `i/n` pill and interactive focus action.
+test "build_rail_scene: playing tab shifts title on pin and media card morphs with i/n pill and focus action" {
+  let tabs = [
+    rm_test_tab("t0", active=true),
+    rm_test_tab("t1", playing_audio=true),
+  ]
+  let model = rm_test_model([], [], tabs, "t0")
+  let mode = signals::signal(RailMode::Hover)
+  let focused : Array[String] = []
+  let at = RailPlace::new(fn() { true }, fn() { mode.get() }, fn() { 250.0 }, fn() { false }, fn() { 0.0 }, on_settled=fn(_) { () })
+  let media = RailMedia::{
+    id: "t1",
+    title: "Lo-Fi Radio",
+    url: "https://music.example.test/live",
+    caption: "music.example.test",
+    muted: false,
+    index: 0,
+    count: 2,
+  }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.fill()
+    at.follow(root)
+    build_rail_scene(root, at, model, fn(_) { () }, None, rm_empty_foot(media=fn() { Some(media) }, focus_media=fn(id) { focused.push(id) }), fn() { false })
+  }, w=250.0, h=700.0, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+  t.run_for(300.0)
+  let mut hover_title_x = -1.0
+  for w in t.drawn_words_found() {
+    if w.3 == "Tab t1" { hover_title_x = w.0.x }
+  }
+  debug_assert(hover_title_x > 0.0, "expected playing tab title drawn in Hover")
+  let mut clicked_media = false
+  for b in t.all(view::Role::Button) {
+    if b.label == "Lo-Fi Radio" {
+      let (bx, by, bw, bh) = b.rect
+      t.tap(bx + bw / 2.0, by + bh / 2.0)
+      t.frame(ms=16.0)
+      clicked_media = true
+      break
+    }
+  }
+  debug_assert(clicked_media && focused.length() == 1 && focused[0] == "t1", "clicking media row focuses playing tab")
+  mode.set(RailMode::Pinned)
+  t.run_for(320.0)
+  let mut pinned_title_x = -1.0
+  let mut saw_caption = false
+  let mut saw_pill = false
+  for w in t.drawn_words_found() {
+    if w.3 == "Tab t1" { pinned_title_x = w.0.x }
+    if w.3 == "music.example.test" { saw_caption = true }
+    if w.3 == "1/2" { saw_pill = true }
+  }
+  debug_assert((pinned_title_x - hover_title_x - 22.0).abs() < 1.0, "playing tab title should shift +22pt for inline speaker: hover=\{hover_title_x} pinned=\{pinned_title_x}")
+  debug_assert(saw_caption && saw_pill, "pinned media card should show caption and 1/2 pill")
+  t.dispose()
+}
+
+///| Private window hides the `Private` chip in the 52pt rail and reveals it in Hover and Pinned while omitting the Space row.
+test "build_rail_scene: private window hides Private chip in rail and shows it in Hover and Pinned" {
+  let prev_priv = shell_private_window.untracked()
+  let tabs = [rm_test_tab("t0", active=true)]
+  let model = rm_test_model([], [], tabs, "t0")
+  let mode = signals::signal(RailMode::Rail)
+  let at = RailPlace::new(fn() { true }, fn() { mode.get() }, fn() { 250.0 }, fn() { false }, fn() { 0.0 }, on_settled=fn(_) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    shell_private_window.set(true)
+    let _ = root.fill()
+    at.follow(root)
+    build_rail_scene(root, at, model, fn(_) { () }, None, rm_empty_foot(), fn() { false })
+  }, w=250.0, h=700.0, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+  t.run_for(100.0)
+  let private_alpha = fn() -> Double {
+    for w in t.drawn_words_found() {
+      if w.3 == "Private" { return w.0.alpha }
+    }
+    0.0
+  }
+  let has_work = fn() -> Bool {
+    for w in t.drawn_words_found() {
+      if w.3 == "Work" && w.0.alpha > 0.01 { return true }
+    }
+    false
+  }
+  debug_assert(private_alpha() <= 0.01, "Private chip must stay invisible in 52pt rail, alpha=\{private_alpha()}")
+  debug_assert(!has_work(), "Private window must omit Space row")
+  mode.set(RailMode::Hover)
+  t.run_for(300.0)
+  debug_assert(private_alpha() >= 0.99, "Private chip must be visible in Hover card, alpha=\{private_alpha()}")
+  mode.set(RailMode::Pinned)
+  t.run_for(320.0)
+  debug_assert(private_alpha() >= 0.99, "Private chip must stay visible in Pinned, alpha=\{private_alpha()}")
+  t.dispose()
+  shell_private_window.set(prev_priv)
+}
+
+///| Right-side hover keeps row ends locked when the pointer leaves the window and unlocks only after moving off the
+///| rail column; `+` is unpressable at frame 0 when hidden.
+test "build_rail_scene: right-side ends_free stays locked on window leave and unlocks off rail column" {
+  let tabs = [rm_test_tab("t0", active=true), rm_test_tab("t1")]
+  let model = rm_test_model([], [], tabs, "t0")
+  let mode = signals::signal(RailMode::Rail)
+  let at = RailPlace::new(fn() { true }, fn() { mode.get() }, fn() { 250.0 }, fn() { true }, fn() { 0.0 }, on_settled=fn(_) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.fill()
+    at.follow(root)
+    build_rail_scene(root, at, model, fn(_) { () }, None, rm_empty_foot(), fn() { false })
+  }, w=250.0, h=700.0, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+  t.run_for(100.0)
+  debug_assert(!at.ends_free.untracked(), "ends_free starts locked in Rail")
+  mode.set(RailMode::Hover)
+  t.move_to(225.0, 80.0)
+  t.run_for(300.0)
+  debug_assert(!at.ends_free.untracked(), "ends_free stays locked while pointer remains on right rail column")
+  t.leave()
+  t.frame(ms=16.0)
+  debug_assert(!at.ends_free.untracked(), "leaving the window must not unlock right-side ends_free")
+  t.move_to(100.0, 80.0)
+  t.frame(ms=16.0)
+  debug_assert(at.ends_free.untracked(), "moving pointer into card off rail column unlocks ends_free")
+  t.dispose()
+}
+
+///| Per-frame binding count stays bounded and O(1) between 100 and 1000 tabs across Hover, Pin, and Unpin.
+test "build_rail_scene: O(1) binding parity between 100 and 1000 tabs on hover, pin, and unpin" {
+  let measure = fn(n : Int) -> (Int, Int, Int) {
+    let favs = [rm_test_fav("f1"), rm_test_fav("f2"), rm_test_fav("f3"), rm_test_fav("f4"), rm_test_fav("f5"), rm_test_fav("f6")]
+    let tabs : Array[ShellTabItem] = []
+    for i in 0..<n { tabs.push(rm_test_tab("t\{i}", active=i == 0)) }
+    let model = rm_test_model(favs, [], tabs, "t0")
+    let mode = signals::signal(RailMode::Rail)
+    let at = RailPlace::new(fn() { true }, fn() { mode.get() }, fn() { 250.0 }, fn() { false }, fn() { 0.0 }, on_settled=fn(_) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.fill()
+      at.follow(root)
+      build_rail_scene(root, at, model, fn(_) { () }, None, rm_empty_foot(), fn() { false })
+    }, w=250.0, h=760.0, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+    t.run_for(100.0)
+    let peak = fn(next : RailMode) -> Int {
+      t.tree_frames_from_now()
+      mode.set(next)
+      for _ in 0..<20 { t.frame(ms=16.0) }
+      let mut m = 0
+      for f in t.tree_frames() { if f.bindings > m { m = f.bindings } }
+      m
+    }
+    let h = peak(RailMode::Hover)
+    let p = peak(RailMode::Pinned)
+    let u = peak(RailMode::Rail)
+    t.dispose()
+    (h, p, u)
+  }
+  let (h100, p100, u100) = measure(100)
+  let (h1000, p1000, u1000) = measure(1000)
+  debug_assert(h100 == h1000 && p100 == p1000 && u100 == u1000, "100 vs 1000 tabs must match exactly: 100=(\{h100},\{p100},\{u100}) 1000=(\{h1000},\{p1000},\{u1000})")
+  debug_assert(h100 <= 80 && p100 <= 180 && u100 <= 180, "per-frame bindings exceeded budget: hover=\{h100} pin=\{p100} unpin=\{u100}")
+}
+
+///| B.2 & B.5: Playing Favorite badge slides to the pinned tile corner (no handoff jump), Split View active half rounds
+///| to 12pt (`SHELL_SPLIT_SLOT_R`), and Split View audio badge fades out by pin settle.
+test "build_rail_scene: playing Favorite badge slides to tile corner and Split View active half rounds to 12pt" {
+  let fav = ShellFavoriteItem::{ ..rm_test_fav("f0"), tab_id: "901", audible: true }
+  let tabs = [
+    rm_test_tab("t0", split_id="sp-1", active=true, playing_audio=true),
+    rm_test_tab("t1", split_id="sp-1"),
+  ]
+  let model = rm_test_model([fav], [], tabs, "t0")
+  let mode = signals::signal(RailMode::Rail)
+  let at = RailPlace::new(fn() { true }, fn() { mode.get() }, fn() { 250.0 }, fn() { false }, fn() { 0.0 }, on_settled=fn(_) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.fill()
+    at.follow(root)
+    build_rail_scene(root, at, model, fn(_) { () }, None, rm_empty_foot(), fn() { false })
+  }, w=250.0, h=700.0, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+  t.run_for(100.0)
+  // In Rail: Favorite badge sits near rail icon corner (~x=26), Split tab badge also visible.
+  let count_badges = fn() -> Array[(Double, Double)] {
+    let out : Array[(Double, Double)] = []
+    for r in t.drawn_rect_corners() {
+      if (r.2 - 14.0).abs() < 0.5 && (r.3 - 14.0).abs() < 0.5 && (r.4 & 0xFFL) > 20L { out.push((r.0, r.1)) }
+    }
+    out
+  }
+  let rail_badges = count_badges()
+  debug_assert(rail_badges.length() == 2, "expected 2 audio badges in Rail (fav + split), got \{rail_badges.length()}")
+  mode.set(RailMode::Pinned)
+  t.run_for(320.0)
+  // At Pinned settle: Split badge faded out (only 1 badge left: Favorite), and Favorite badge slid right onto the tile corner.
+  let pin_badges = count_badges()
+  debug_assert(pin_badges.length() == 1, "Split View audio badge must fade out by pin settle, got \{pin_badges.length()}")
+  debug_assert(pin_badges[0].0 > rail_badges[0].0 + 15.0, "Favorite audio badge must slide onto pinned tile corner: rail=\{rail_badges[0].0} pin=\{pin_badges[0].0}")
+  // Active Split half surface must reach 12pt radius (`SHELL_SPLIT_SLOT_R`).
+  let mut saw_split_r12 = false
+  for r in t.drawn_rect_corners() {
+    if r.2 > 90.0 && r.2 < 140.0 && r.3 >= 30.0 && r.3 <= 38.0 && (r.5.0 - 12.0).abs() < 0.5 { saw_split_r12 = true }
+  }
+  debug_assert(saw_split_r12, "Split View active half must reach 12pt corner radius at pin settle")
+  t.dispose()
+}

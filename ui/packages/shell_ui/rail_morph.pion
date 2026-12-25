@@ -1,0 +1,798 @@
+// The collapsed rail scene views (PDR-011, Proposed): renders `RailPlan` driven by `RailPlace`.
+
+import "dmath"
+import "headless"
+import "lg"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+fn rail_ramp(t : Double, from : Double, to : Double) -> Double {
+  dmath::clamp((t - from) / (to - from), 0.0, 1.0)
+}
+
+///| One row of the scene: its ground, its icon, its title. `place`: how far it is drawn off its own place at `n`.
+///| `p_of` / `e_of` read the scene-level `p_anim` / `e_anim` hubs over `at.p` / `at.e`.
+fn rail_row(
+  row : view::View,
+  at : RailPlace,
+  model : ShellModel,
+  item : () -> RailItem,
+  label : () -> String,
+  active : () -> Bool,
+  dimmed : () -> Bool,
+  place : (view::View) -> (Double, Double),
+  p_of : () -> Double,
+  e_of : () -> Double,
+  on_press : (view::View) -> Unit,
+  on_menu : Option[(view::View, view::Menu, Bool) -> Unit],
+  icon : (view::View) -> Unit,
+  sidebar_paper : () -> Bool,
+  strong~ : () -> Bool = fn() { true },
+  rest~ : (() -> Double, Bool) -> Int64 = fn(_p, _d) { 0x00000000L },
+  has_rest~ : Bool = false,
+  hover_w~ : Double = 0.0,
+  close~ : Option[() -> Unit] = None,
+  weight~ : Int = TX_ROW_WEIGHT,
+  tint~ : Option[() -> Int64] = None,
+  audio_inline~ : Option[(() -> Bool, () -> Bool)] = None,
+  title_alpha_mul~ : () -> Double = fn() { 1.0 },
+) -> Unit {
+  let w = signals::untracked(at.width)
+  let wide = if hover_w > 0.0 { hover_w } else { w - SP_16 }
+  let hover_box : (Double, Double, Double, Double, Double) = (SP_8, (RAIL_PITCH - RAIL_FACE) / 2.0, wide, RAIL_FACE, SP_8)
+  let rail_box : (Double, Double, Double, Double, Double) = (RAIL_ICON_X - SP_8, (RAIL_PITCH - RAIL_FACE) / 2.0, RAIL_FACE, RAIL_FACE, SP_8)
+  let _ = row
+  .width(view::Live::Is(Some(w))).height(view::Live::Is(Some(RAIL_PITCH)))
+  .drawn_off(view::Live::By(fn() { place(row) }), exact=true)
+  let _ = headless::button(row, label, fn(v) -> Unit { on_press(v) }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+    let act_t = shell_fade(b, active, duration_ms=MO_KEY_MS)
+    let _ = b.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    let _ = b.box(fn(face : view::View) -> Unit {
+      let _ = face
+      .over(true, edges=(Some(hover_box.0), Some(hover_box.1), None, None)).width(view::Live::Is(Some(hover_box.2))).height(view::Live::Is(Some(hover_box.3))).points(false).radius(SP_8)
+      .ground_drawn(view::Live::By(fn() {
+        let lit = act_t() > 0.0 || hover_t() > 0.0 || btn.focus_shown()
+        if !lit && (!has_rest || p_of() <= 0.0) {
+          return view::GroundShape::{ dx: 0.0, dy: 0.0, dw: 0.0, dh: 0.0, corners: Some((SP_8, SP_8, SP_8, SP_8)) }
+        }
+        let it = item()
+        let dst_face = if it.paired { (it.face.0, it.face.1, it.face.2, it.face.3, SHELL_SPLIT_SLOT_R) } else { it.face }
+        let (x, y, bw, bh, r) = rail_mix_box(rail_mix_box(rail_box, hover_box, e_of()), dst_face, p_of())
+        view::GroundShape::{
+          dx: x - hover_box.0,
+          dy: y - hover_box.1, dw: bw - hover_box.2, dh: bh - hover_box.3, corners: Some((r, r, r, r)),
+        }
+      }))
+      .ground(view::Live::By(fn() {
+        let d = model.dark()
+        let a = act_t()
+        let base = lg::over(rest(p_of, d), lg::alpha(shell_wash_hover(d), hover_t()))
+        if a <= 0.0 { return base }
+        let lit = if strong() { shell_tab_selected(model) } else { shell_split_slot_active_wash(d) }
+        shell_mix_rgba(base, lit, a)
+      }))
+      .edge(view::Live::By(fn() {
+        let a = act_t()
+        if a <= 0.0 || !strong() { return (0.0, 0x00000000L) }
+        let (ew, c) = shell_tab_selected_edge(model.dark())
+        (ew, lg::alpha(c, a))
+      }))
+      .shadow(view::Live::By(fn() {
+        let a = act_t()
+        if a <= 0.0 || !strong() { return (0.0, 0.0, 0x00000000L) }
+        let (blur, dy, c) = shell_row_lift(model.dark())
+        (blur, dy, lg::alpha(c, a))
+      }))
+      .shadow_outside(true)
+      at.e.drives(face, view::WayAxis::OwnWidth)
+      at.e.drives(face, view::WayAxis::OwnLeft)
+      at.p.drives(face, view::WayAxis::OwnLeft)
+      at.p.drives(face, view::WayAxis::OwnTop)
+      at.p.drives(face, view::WayAxis::OwnWidth)
+      at.p.drives(face, view::WayAxis::OwnHeight)
+      shell_focus_ring(face, fn() { btn.focus_shown() }, SP_8)
+    })
+    if on_menu is Some(open) { shell_context_trigger(b, b, open) }
+    // (one shared horizontal transform carries icon + title together during pin whenever they share the same indent/column,
+    // halving per-row `p` bindings on Favorites, folders and indented tabs)
+    let _ = b.box(fn(content : view::View) -> Unit {
+      let _ = content
+      .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+      .drawn_off(view::Live::By(fn() {
+        let dx = item().icon_px - RAIL_ICON_X
+        if dx == 0.0 { return (0.0, 0.0) }
+        let p = p_of()
+        (if p <= 0.0 { 0.0 } else { dx * p }, 0.0)
+      }), exact=true)
+      at.p.drives(content, view::WayAxis::TranslateX)
+      let _ = content.box(fn(ic : view::View) -> Unit {
+        let _ = ic
+        .over(true, edges=(Some(RAIL_ICON_X), Some((RAIL_PITCH - SP_16) / 2.0), None, None)).width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).center().points(false)
+        .alpha(view::Live::By(fn() { if dimmed() { 0.55 } else { 1.0 } }))
+        icon(ic)
+      })
+      // (playing non-paired tab: fades in the pinned sidebar's inline 24x24 speaker beside the icon as p -> 1)
+      match audio_inline {
+        Some((heard, muted)) => {
+          content.show(fn() { heard() && !item().paired }, at_once=true, fn(sp : view::View) -> Unit {
+            let _ = sp
+            .over(true, edges=(Some(RAIL_ICON_X + SP_16 + SP_6), Some((RAIL_PITCH - SP_24) / 2.0), None, None))
+            .width(view::Live::Is(Some(SP_24))).height(view::Live::Is(Some(SP_24))).center().points(false)
+            .alpha(view::Live::By(fn() { rail_ramp(p_of(), 0.4, 1.0) }))
+            let _ = shell_icon_by(
+              sp,
+              fn() { if muted() { ICON_VOLUME_MUTE_FILLED } else { ICON_VOLUME_FILLED } },
+              size=IC_SM,
+              color_by=fn() { shell_frame_ink_secondary(model.dark()) },
+            )
+          })
+        }
+        None => ()
+      }
+      // (the title laid once at the card's width, uncovered by its edge; a Favorite's goes as its tile forms)
+      let tw = wide - (RAIL_TITLE_X - SP_8) - (if close is Some(_) { SHELL_TAB_CLOSE_ROOM } else { SP_8 })
+      let _ = content.box(fn(words : view::View) -> Unit {
+        let _ = words
+        .over(true, edges=(Some(RAIL_TITLE_X), Some(0.0), None, None)).width(view::Live::Is(Some(tw))).height(view::Live::Is(Some(RAIL_PITCH))).row(true).lines_up(Some(view::Along::Middle))
+        .justify(view::Lies::Start).points(false)
+        .alpha(view::Live::By(fn() {
+          let shown = rail_ramp(e_of(), 0.1, 0.7) * title_alpha_mul()
+          let it = item()
+          if it.title_pw <= 0.0 { return shown * (1.0 - rail_ramp(p_of(), 0.0, 0.35)) }
+          shown
+        }))
+        .drawn_off(view::Live::By(fn() {
+          let it = item()
+          let audio_dx = match audio_inline {
+            Some((heard, _)) if !it.paired && heard() => 22.0
+            _ => 0.0
+          }
+          let dx = it.title_pdx - RAIL_TITLE_DX + audio_dx
+          if dx == 0.0 { return (0.0, 0.0) }
+          let p = p_of()
+          (if p <= 0.0 { 0.0 } else { dx * p }, 0.0)
+        }), exact=true)
+        // (a pinned pair's titles are a size smaller)
+        .scale(view::Live::By(fn() { if item().paired { 1.0 - (1.0 - TX_BODY / TX_ROW) * p_of() } else { 1.0 } }), about=view::Pivot::At(0.0, 0.5))
+        .clips(view::Live::By(fn() { item().paired }))
+        .cut_across(view::Live::By(fn() {
+          let it = item()
+          if !it.paired { return None }
+          let p = p_of()
+          if p <= 0.0 { return None }
+          let mut keep = tw + (it.title_pw - tw) * rail_ramp(p, 0.0, 0.3)
+          // (the next half's icon comes up along this title: the words give way before it and come back behind it)
+          if it.next > 0.0 {
+            let room = dmath::max(0.0, it.next * p - it.title_pdx - SP_2) * TX_ROW / TX_BODY
+            keep = dmath::min(keep, keep + (room - keep) * rail_ramp(p, 0.25, 0.5))
+          }
+          Some((0.0, keep))
+        }))
+        let title = <ui::Text
+          in={words}
+          size={TX_ROW}
+          weight={weight}
+          lines={1}
+          color_by=>{if tint is Some(ink) { ink() } else { shell_tab_title_ink(model.dark(), sidebar_paper(), active(), false, dimmed()) }}
+          text_by=>{label()}
+        />
+        let _ = title.allow_ellipsis(true).min_width(view::Live::Is(Some(0.0)))
+      })
+    })
+  })
+  match close {
+    Some(cb) => {
+      // (only over a card that stands open: nothing is built while it grows)
+      row.show(fn() { at.open.get() && at.ends_free.get() && (row.pointed() || row.pointed_in()) }, at_once=true, fn(x : view::View) -> Unit {
+        let _ = x.over(true, edges=(Some(w - SP_16 - SP_24 + SP_4), Some(SP_6), None, None))
+        let _ = headless::button(x, fn() { "Close Tab" }, fn(_v) -> Unit { cb() }, fn(b : view::View, btn : headless::Button) -> Unit {
+          let t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+          let _ = b.width(view::Live::Is(Some(SP_24))).height(view::Live::Is(Some(SP_24))).center().radius(SP_6)
+          .ground(view::Live::By(fn() { lg::alpha(shell_wash_strong(model.dark()), t()) }))
+          shell_press(b, fn() { btn.pressed() })
+          let _ = shell_icon(b, ICON_CLOSE, size=IC_COMPACT, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
+        })
+      })
+    }
+    None => ()
+  }
+}
+
+///| A tab's or a Favorite's icon, its skeleton while it loads, and its speaker while it plays.
+fn rail_site_icon(
+  ic : view::View,
+  model : ShellModel,
+  url : () -> String,
+  loading : () -> Bool,
+  audio : () -> (String, Bool, Bool, Bool),
+  ns : String,
+  letter_by? : () -> String,
+  ground_by? : () -> Int64,
+  badge_alpha~ : () -> Double = fn() { 1.0 },
+  badge_off~ : () -> (Double, Double) = fn() { (0.0, 0.0) },
+  size~ : Double = SP_16,
+) -> Unit {
+  ic.pick(fn() { shell_favicon_needs_skeleton(loading, fn() { ns }, url) }, fn(slot : view::View, waits : Bool) -> Unit {
+    if waits {
+      shell_favicon_skeleton(slot, model, size)
+    } else {
+      let _ = shell_favicon_tile(slot, url, size=size, letter_by?=letter_by, ground_by?=ground_by, scope_by=fn() { ns }, alone=false, dark_by=model.dark)
+    }
+  }, at_once=true)
+  let heard = shell_audio_shown(ic, audio)
+  ic.show(fn() { heard.get() }, at_once=true, fn(ab : view::View) -> Unit {
+    let _ = ab
+    .over_at(view::Live::Is((None, None, Some(-6.0), Some(-6.0))))
+    .width(view::Live::Is(Some(14.0))).height(view::Live::Is(Some(14.0))).radius(7.0).center().points(false)
+    .alpha(view::Live::By(badge_alpha))
+    .drawn_off(view::Live::By(badge_off), exact=true)
+    .ground(view::Live::By(fn() { if model.dark() { 0x2C2C32FFL } else { 0xFFFFFFFFL } }))
+    .edge(view::Live::By(fn() { (lg::hairline_w, if model.dark() { 0xFFFFFF30L } else { 0x0000001CL }) }))
+    ab.pick(fn() { let (_, _, muted, _) = audio(); muted }, fn(slot : view::View, muted : Bool) -> Unit {
+      let _ = shell_icon(slot, if muted { ICON_VOLUME_MUTE_FILLED } else { ICON_VOLUME_FILLED }, size=IC_XS, color_by=fn() { if model.dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL } })
+    }, at_once=true)
+  })
+}
+
+///| The scene in `host`, as wide as the card and as tall as the sidebar.
+pub fn build_rail_scene(
+  host : view::View,
+  at : RailPlace,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  foot : RailFoot,
+  sidebar_paper : () -> Bool,
+  covered~ : () -> Bool = fn() { false },
+  cover_gone~ : Option[(view::View) -> Double] = None,
+) -> Unit {
+  let _ = host.box(fn(scene : view::View) -> Unit { rail_scene(scene, at, model, emit, hooks, foot, sidebar_paper, covered, cover_gone) })
+}
+
+fn rail_scene(
+  host : view::View,
+  at : RailPlace,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  foot : RailFoot,
+  sidebar_paper : () -> Bool,
+  covered : () -> Bool,
+  cover_gone : Option[(view::View) -> Double],
+) -> Unit {
+  let w = signals::untracked(at.width)
+  // (as wide as the card whatever the surface shows of it, from the window's edge)
+  let right = signals::untracked(at.right)
+  let _ = host
+  .over_at(view::Live::By(fn() { (if right { None } else { Some(0.0) }, Some((at.room)()), if right { Some(0.0) } else { None }, Some(0.0)) })).width(view::Live::Is(Some(w)))
+  .drawn_off(view::Live::By(fn() { (at.slide(host), 0.0) }), exact=true)
+  .says(Some(view::said(view::Role::Navigation, label="Sidebar")))
+  .presses(view::Live::By(fn() { !covered() }))
+  .in_use(view::Live::By(fn() { !covered() }))
+  .hides(view::Live::By(covered))
+  at.e.drives(host, view::WayAxis::TranslateX)
+  at.v.drives(host, view::WayAxis::TranslateX)
+  let cover_vis = fn(n : view::View) -> Double { match cover_gone { Some(g) => 1.0 - g(n); None => 1.0 } }
+  // INFRA-WORKAROUND(invar): Way.told / NodeWay.ended lack the broadcast mark t.clock has, so a scene-level way
+  // faults [FAN_OUT] on its first and last frame only; remove once the pinned invar carries the upstream fix.
+  let p_anim = signals::computed(fn(_) -> Double { at.p.shown(host) })
+  p_anim.set_broadcast(true)
+  // INFRA-WORKAROUND(invar): Way.told / NodeWay.ended lack the broadcast mark t.clock has, so a scene-level way
+  // faults [FAN_OUT] on its first and last frame only; remove once the pinned invar carries the upstream fix.
+  let e_anim = signals::computed(fn(_) -> Double { at.e.shown(host) })
+  e_anim.set_broadcast(true)
+  let p_of = fn() -> Double { p_anim.get() }
+  let e_of = fn() -> Double { e_anim.get() }
+  let col_active = signals::computed(fn(_) -> Option[(String, String, String)] { rail_collapsed_active(model) })
+  let plan = signals::computed(fn(_) -> RailPlan { rail_plan(model, w, collapsed_active=Some(col_active.get())) })
+  let list_top_c = signals::computed(fn(_) -> Double { plan.get().list_top })
+  let media = signals::computed(fn(_) -> Option[RailMedia] { (foot.media)() })
+  let playing = fn() -> Bool { media.get() is Some(_) }
+  let foot_h = fn() -> Double { RAIL_FOOT_PAD + RAIL_PITCH * ((if shell_private_on() { 1.0 } else { 2.0 }) + (if playing() { 1.0 } else { 0.0 })) }
+  let pinned_foot_h = fn() -> Double { RAIL_FOOT_PAD - RAIL_FOOT_DROP + RAIL_PITCH + (if playing() { 44.0 } else { 0.0 }) }
+  let shown : signals::Keyed[String] = signals::keyed()
+  host.reacts(model.active_tab_id, fn(id : String) -> Unit { shown.set(if id != "" { [id] } else { [] }) })
+  // (the profile's favicons, read once here: a profile switch makes the scene anew)
+  let ns = signals::untracked(model.favicon_scope)
+  let sc = view::Scroll::new()
+  let host_h = fn() -> Double { let _ = host.laid_size_told(); host.laid_size().1 }
+  // The pinned list's own scroll, set as the scene starts for its places: what is looked at moves least.
+  let pin_s = at.pin_s
+  let pinned_vh = fn() -> Double { host_h() - 44.0 - list_top_c.get() }
+  host.reacts(at.mode, fn(m : RailMode) -> Unit {
+    if m == RailMode::Pinned && at.p.value_at(host.cause_at()) <= 0.0 {
+      let to = signals::untracked(fn() { rail_pin_scroll(plan.get(), model.active_tab_id(), sc.drawn_now(), host_h() - foot_h(), pinned_vh()) })
+      pin_s.set(to)
+      at.pin_list.put(to)
+    }
+  }, at_start=false)
+  let put_back = fn(h : Double) -> Unit {
+    if h > 0.0 { sc.put(signals::untracked(fn() { rail_unpin_scroll(plan.get(), model.active_tab_id(), pin_s.get(), h, h - foot_h()) })) }
+  }
+  at.back.v = put_back
+  let _ = host.owns(fn() { at.back.v = fn(_) { () } })
+  // (made as the sidebar goes back to the rail for the first time)
+  if at.p.value_at(host.cause_at()) >= 1.0 { put_back(at.tall.v) }
+  // How far a row laid at `y` in the column is drawn off it for its pinned place `py` (from the sidebar's top).
+  let goes_at = fn(p : Double, y : Double, py : Double, fixed : Bool) -> Double {
+    if p <= 0.0 { return 0.0 }
+    let to = if fixed { py } else { list_top_c.get() + py - pin_s.get() }
+    (to + sc.drawn_now() - y) * p
+  }
+  let fav_floor = fn(p : Double, s : Double) -> Double {
+    let n_fav = if shell_private_on() { 0 } else { model.favorites().length() }
+    let rail_bot = if n_fav > 0 { RAIL_TOP + n_fav.to_double() * RAIL_PITCH - s } else { 0.0 }
+    rail_bot + (list_top_c.get() - rail_bot) * p
+  }
+  let _ = host.box(fn(vp : view::View) -> Unit {
+    let _ = vp
+    .over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(0.0), Some(foot_h())) }))
+    .clips_past(view::Live::By(fn() { (foot_h() - pinned_foot_h()) * p_of() }))
+    .alpha(view::Live::By(fn() { cover_vis(vp) }))
+    .says(Some(view::said(view::Role::Group, label="Tabs")))
+    let sight = signals::computed(fn(_) -> (Double, Double) {
+      let s = sc.drawn_now()
+      ((s / RAIL_SCROLL_STEP).floor() * RAIL_SCROLL_STEP, host_h())
+    })
+    // Only what shows is built, in the rail or in the pinned places a pin would take it to.
+    let built = fn() -> Array[RailItem] {
+      let (s, h) = sight.get()
+      let pl = plan.get()
+      let ps = pin_s.get()
+      let out : Array[RailItem] = []
+      for it in pl.items {
+        let near = it.y + RAIL_PITCH > s - RAIL_OVERSCAN && it.y < s + h + RAIL_OVERSCAN + RAIL_SCROLL_STEP
+        let pinned = it.fixed || (it.py - ps > 0.0 - RAIL_OVERSCAN && it.py - ps < h + RAIL_OVERSCAN)
+        if near || pinned { out.push(it) }
+      }
+      out
+    }
+    let built_decor = fn() -> Array[RailDecor] {
+      let (s, h) = sight.get()
+      let pl = plan.get()
+      let ps = pin_s.get()
+      let out : Array[RailDecor] = []
+      for d in pl.decor {
+        let near = d.y + d.h > s - RAIL_OVERSCAN && d.y < s + h + RAIL_OVERSCAN + RAIL_SCROLL_STEP
+        let pinned = d.py + d.ph - ps > 0.0 - RAIL_OVERSCAN && d.py - ps < h + RAIL_OVERSCAN
+        if near || pinned { out.push(d) }
+      }
+      out
+    }
+    let _ = vp.scrolls(sc, fn(col : view::View) -> Unit {
+      let _ = col.box(fn(canvas : view::View) -> Unit {
+        let _ = canvas.width(view::Live::Is(Some(w))).height(view::Live::By(fn() { Some(plan.get().height) })).rigid()
+        // Private window "Private" chip: hidden in 52pt rail, shown in hover card at its exact pinned coordinates so
+        // pinning hands over with zero jump.
+        canvas.show(shell_private_on, at_once=true, fn(priv_row : view::View) -> Unit {
+          let _ = priv_row
+          .over_at(view::Live::By(fn() { (Some(0.0), Some(list_top_c.get()), None, None) }))
+          .width(view::Live::Is(Some(w))).height(view::Live::Is(Some(SHELL_PRIVATE_ROW_H)))
+          .row(true).lines_up(Some(view::Along::Middle)).points(false)
+          .alpha(view::Live::By(fn() { rail_ramp(e_of(), 0.25, 0.85) }))
+          .drawn_off(view::Live::By(fn() { (0.0, goes_at(p_of(), list_top_c.get(), 0.0, false)) }), exact=true)
+          let _ = priv_row.box(fn(mark : view::View) -> Unit {
+            let _ = mark.rigid().margin((14.0, 3.0, SP_0, SP_0))
+            shell_private_chip(mark)
+          })
+        })
+        canvas.each(built_decor, fn(d : RailDecor) -> String { d.key }, fn(node : view::View, d : signals::Signal[RailDecor]) -> Unit {
+          rail_decor(node, at, model, d, shown, goes_at, fn(p : Double) { fav_floor(p, sc.drawn_now()) }, fn() { sc.drawn_now() }, p_of, e_of, sidebar_paper)
+        }, at_once=true)
+        canvas.each(built, fn(it : RailItem) -> String { it.key }, fn(row : view::View, it : signals::Signal[RailItem]) -> Unit {
+          let item = fn() -> RailItem { it.get() }
+          let _ = row.over_at(view::Live::By(fn() { (Some(0.0), Some(it.get().y), None, None) }))
+          at.p.drives(row, view::WayAxis::TranslateY)
+          // (a folder opening or closing over it: it goes from where it was)
+          let slip = motion::NodeWay::new(0.0)
+          let y_was = signals::ref_new(it.untracked().y)
+          row.reacts(fn() { it.get().y }, fn(y : Double) -> Unit {
+            let d = y_was.v - y
+            y_was.v = y
+            if d != 0.0 && !ui::reduced_motion() {
+              slip.go_from(row, signals::untracked(fn() { slip.shown(row) }) + d, 0.0, shell_spec(MO_RAIL_UNPIN_MS, ease=shell_ease_emil()))
+            }
+          }, at_start=false)
+          let place = fn(n : view::View) -> (Double, Double) {
+            let p = p_of()
+            let dy = if p <= 0.0 { 0.0 } else { let i = it.get(); goes_at(p, i.y, i.py, i.fixed) }
+            (0.0, dy + slip.shown(n))
+          }
+          // Non-fixed rows scrolled above the Favorites / Space-header floor stay hidden until their animated content
+          // band (`cur_y + 8`) clears `fav_floor(p)`, preventing far-scrolled tabs from bleeding over Favorites during
+          // unpin while keeping partially-visible top rows at `p = 1` at full ink to match the pinned list clip.
+          let _ = row.alpha(view::Live::By(fn() {
+            let i = it.get()
+            if i.fixed { return 1.0 }
+            let ps = pin_s.get()
+            if ps - i.py <= 0.0 { return 1.0 }
+            let p = p_of()
+            if p <= 0.0 { return 1.0 }
+            let s = sc.drawn_now()
+            let cur_y = i.y - s + goes_at(p, i.y, i.py, false)
+            if cur_y + SP_8 < fav_floor(p, s) { 0.0 } else { 1.0 }
+          }))
+          let i0 = it.untracked()
+          match i0.kind {
+            RailKind::Fav => {
+              let fav = signals::computed(fn(_) -> Option[ShellFavoriteItem] {
+                for f in model.favorites() { if f.id == i0.id { return Some(f) } }
+                None
+              })
+              let get = fn(f : (ShellFavoriteItem) -> String) -> String { match fav.get() { Some(x) => f(x); None => "" } }
+              let has = fn(f : (ShellFavoriteItem) -> Bool) -> Bool { match fav.get() { Some(x) => f(x); None => false } }
+              rail_row(row, at, model, item, fn() { get(fn(f) { f.title }) }, fn() { has(fn(f) { f.active }) }, fn() { has(fn(f) { f.discarded }) }, place, p_of, e_of,
+                fn(_v) { emit(ShellIntent::SelectFavorite(i0.id)) },
+                Some(fn(v : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+                  if hooks is Some(h) && h.on_favorite_context is Some(open) { open(i0.id, v, m, by_keys) }
+                }),
+                fn(ic) {
+                  rail_site_icon(ic, model, fn() { get(fn(f) { f.url }) }, fn() { has(fn(f) { f.loading }) },
+                    fn() { match fav.get() { Some(f) => (f.tab_id, f.audible, f.muted, f.discarded); None => ("", false, false, false) } }, ns,
+                    letter_by=fn() { get(fn(f) { f.monogram }) },
+                    ground_by=fn() { match fav.get() { Some(f) => lg::prominent_accent_fill(f.accent_rgba, high_contrast=true, dark=false); None => 0L } },
+                    badge_off=fn() {
+                      let p = p_of()
+                      if p <= 0.0 { return (0.0, 0.0) }
+                      let it = item()
+                      let dx = it.face.0 + it.face.2 - 17.0 - (it.icon_px + 8.0)
+                      let dy = it.face.1 + it.face.3 - 17.0 - ((RAIL_PITCH - SP_16) / 2.0 + 8.0)
+                      (dx * p, dy * p)
+                    })
+                },
+                sidebar_paper,
+                // (no ground of its own in the column; the grid's tile has one, coming with the grid)
+                // (and late: on their way the tiles would lie over one another)
+                rest=fn(pf, d) { lg::alpha(sidebar_control_wash(d, sidebar_paper()), rail_ramp(pf(), 0.6, 1.0)) }, has_rest=true)
+            }
+            RailKind::Folder => {
+              let folder = signals::computed(fn(_) -> Option[ShellFolderItem] { model.folder_by_id(i0.id) })
+              rail_row(row, at, model, item, fn() { match folder.get() { Some(f) => f.name; None => "Folder" } }, fn() { false }, fn() { false }, place, p_of, e_of,
+                fn(_v) { emit(ShellIntent::ToggleFolder(i0.id)) },
+                Some(fn(v : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+                  if hooks is Some(h) && h.on_folder_context is Some(open) { open(i0.id, v, m, by_keys) }
+                }),
+                fn(ic) {
+                  let open_t = shell_fade(ic, fn() { match folder.get() { Some(f) => !f.collapsed; None => false } }, duration_ms=150.0)
+                  let _ = shell_folder_icon(ic, fn() { shell_sidebar_accent(model) }, model.dark, fn(_n) { open_t() })
+                }, sidebar_paper, weight=600, tint=Some(fn() { shell_frame_ink(model.dark()) }))
+            }
+            RailKind::New => rail_row(row, at, model, item, fn() { "New Tab" }, fn() { false }, fn() { false }, place, p_of, e_of,
+              fn(_v) { emit(ShellIntent::NewTab) }, None,
+              fn(ic) { let _ = shell_icon(ic, ICON_PLUS, size=IC_MD, color_by=fn() { sidebar_dimmed_ink(model.dark(), sidebar_paper()) }) },
+              sidebar_paper, tint=Some(fn() { sidebar_dimmed_ink(model.dark(), sidebar_paper()) }))
+            _ => {
+              let tab = signals::computed(fn(_) -> ShellTabItem { rail_tab_of(model, i0.id) })
+              let tab_audio = fn() -> (String, Bool, Bool, Bool) { let t = tab.get(); (t.id, t.playing_audio, t.muted, t.discarded) }
+              let tab_heard = shell_audio_shown(row, tab_audio)
+              rail_row(row, at, model, item, fn() { let t = tab.get(); if t.title != "" { t.title } else { t.url } }, fn() { shown.has(i0.id) },
+                fn() { let t = tab.get(); t.discarded || t.unloaded }, place, p_of, e_of,
+                fn(_v) { emit(ShellIntent::SelectTab(i0.id)) },
+                Some(fn(v : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+                  if hooks is Some(h) && h.on_tab_context is Some(open) { open(i0.id, v, m, by_keys) }
+                }),
+                fn(ic) {
+                  rail_site_icon(ic, model, fn() { tab.get().url }, fn() { tab.get().loading }, tab_audio, ns,
+                    badge_alpha=fn() { 1.0 - rail_ramp(p_of(), 0.0, 0.4) })
+                },
+                sidebar_paper, strong=fn() { !it.get().paired }, close=Some(fn() { emit(ShellIntent::CloseTab(i0.id)) }),
+                audio_inline=Some((fn() { tab_heard.get() }, fn() { tab.get().muted })))
+            }
+          }
+        }, at_once=true)
+      })
+    }, slop=ui::touch_slop(), fill=false, fades=true)
+  })
+  rail_space_head(host, at, model, list_top_c, p_of, sidebar_paper, cover_vis)
+  rail_foot(host, at, model, hooks, foot, media, ns, p_of, e_of, sidebar_paper, covered, cover_vis)
+}
+
+///| A capsule or a separator, laid at the card's width and drawn as wide as the card shows.
+fn rail_decor(
+  node : view::View,
+  at : RailPlace,
+  model : ShellModel,
+  d : signals::Signal[RailDecor],
+  shown : signals::Keyed[String],
+  goes_at : (Double, Double, Double, Bool) -> Double,
+  floor_at : (Double) -> Double,
+  scroll_y : () -> Double,
+  p_of : () -> Double,
+  e_of : () -> Double,
+  sidebar_paper : () -> Bool,
+) -> Unit {
+  let w = signals::untracked(at.width)
+  let line = d.untracked().line
+  let lx = if line { SP_16 } else { SP_4 }
+  let lw = w - 2.0 * lx
+  let lit_t = shell_fade(node, fn() {
+    let mut any = false
+    for id in d.get().ids { if shown.has(id) { any = true } }
+    any
+  }, duration_ms=MO_KEY_MS)
+  at.e.drives(node, view::WayAxis::OwnWidth)
+  at.e.drives(node, view::WayAxis::OwnLeft)
+  at.p.drives(node, view::WayAxis::OwnWidth)
+  at.p.drives(node, view::WayAxis::OwnHeight)
+  at.p.drives(node, view::WayAxis::OwnLeft)
+  at.p.drives(node, view::WayAxis::TranslateY)
+  let _ = node
+  .over_at(view::Live::By(fn() { (Some(lx), Some(d.get().y), None, None) }))
+  .width(view::Live::Is(Some(lw))).height(view::Live::By(fn() { Some(d.get().h) })).points(false).radius(if line { 0.0 } else { RAIL_CAP_R })
+  .alpha(view::Live::By(fn() {
+    let i = d.get()
+    let p = p_of()
+    let base = if i.stays { 1.0 } else { 1.0 - rail_ramp(p, 0.0, 0.6) }
+    if p <= 0.0 || base <= 0.0 { return base }
+    let cur_y = i.y - scroll_y() + goes_at(p, i.y, i.py, false)
+    if cur_y + i.h < floor_at(p) { 0.0 } else { base }
+  }))
+  .drawn_off(view::Live::By(fn() { let i = d.get(); (0.0, goes_at(p_of(), i.y, i.py, false)) }), exact=true)
+  .ground_drawn(view::Live::By(fn() {
+    let i = d.get()
+    let p = p_of()
+    let rail : (Double, Double, Double, Double, Double) = if line { (RAIL_ICON_X - SP_2, 0.0, SP_20, i.h, 0.0) } else { (RAIL_ICON_X - SP_12, 0.0, SP_40, i.h, RAIL_CAP_R) }
+    let hover : (Double, Double, Double, Double, Double) = (lx, 0.0, lw, i.h, rail.4)
+    let pinned : (Double, Double, Double, Double, Double) = if line { (15.0, 0.0, w - SP_20, 1.0, 0.0) } else { (SP_8, 0.0, w - SP_10, i.ph, SHELL_ROW_R) }
+    let (x, y, bw, bh, r) = rail_mix_box(rail_mix_box(rail, hover, e_of()), pinned, p)
+    view::GroundShape::{ dx: x - lx, dy: y, dw: bw - lw, dh: bh - i.h, corners: Some((r, r, r, r)) }
+  }))
+  .ground(view::Live::By(fn() {
+    let dk = model.dark()
+    if line { return if dk { 0xFFFFFF1AL } else { 0x0000001AL } }
+    // (the pinned pair has no ground of its own until it is shown or pointed at)
+    let rest = lg::alpha(sidebar_control_wash(dk, sidebar_paper()), 1.0 - p_of())
+    shell_mix_rgba(rest, shell_tab_selected(model), lit_t())
+  }))
+  .edge(view::Live::By(fn() {
+    let a = lit_t()
+    if line || a <= 0.0 { return (0.0, 0x00000000L) }
+    let (ew, c) = shell_tab_selected_edge(model.dark())
+    (ew, lg::alpha(c, a))
+  }))
+  .shadow(view::Live::By(fn() {
+    let a = lit_t()
+    if line || a <= 0.0 { return (0.0, 0.0, 0x00000000L) }
+    let (blur, dy, c) = shell_row_lift(model.dark())
+    (blur, dy, lg::alpha(c, a))
+  }))
+  .shadow_outside(true)
+  // Split View capsule: fade in the pinned 1pt x 16pt vertical divider between halves when inactive.
+  if !line && d.untracked().ids.length() >= 2 {
+    let row_w = w - SP_8 - SHELL_DOCKED_TRAILING_INSET
+    let _ = node.box(fn(sep : view::View) -> Unit {
+      let _ = sep
+      .over_at(view::Live::By(fn() {
+        let ind = d.get().ind
+        let inner = row_w - ind - 2.0 * SHELL_SPLIT_GROUP_PAD
+        let slot = (inner - 1.0) / 2.0
+        (Some(SP_8 + ind + SHELL_SPLIT_GROUP_PAD + slot - lx), Some((SHELL_ROW_H - SHELL_SPLIT_DIVIDER_H) / 2.0), None, None)
+      }))
+      .width(view::Live::Is(Some(1.0))).height(view::Live::Is(Some(SHELL_SPLIT_DIVIDER_H))).points(false)
+      .ground(view::Live::By(fn() {
+        let p = p_of()
+        if p <= 0.5 || lit_t() > 0.0 { 0x00000000L } else { lg::alpha(shell_frame_divider(model.dark()), rail_ramp(p, 0.5, 1.0)) }
+      }))
+    })
+  }
+}
+
+///| The Space's name over the pinned list: the pinned sidebar's alone, coming with it.
+fn rail_space_head(
+  host : view::View,
+  at : RailPlace,
+  model : ShellModel,
+  list_top_c : signals::Computed[Double],
+  p_of : () -> Double,
+  sidebar_paper : () -> Bool,
+  cover_vis : (view::View) -> Double,
+) -> Unit {
+  let ink = fn() { sidebar_dimmed_ink(model.dark(), sidebar_paper()) }
+  let w = signals::untracked(at.width)
+  host.show(fn() { !shell_private_on() }, at_once=true, fn(head : view::View) -> Unit {
+    let _ = head
+    .over_at(view::Live::By(fn() { (Some(0.0), Some(list_top_c.get() - 44.0), None, None) }))
+    .width(view::Live::Is(Some(w))).height(view::Live::Is(Some(44.0))).points(false)
+    .alpha(view::Live::By(fn() { rail_ramp(p_of(), 0.7, 1.0) * cover_vis(head) }))
+    let _ = head.box(fn(ic : view::View) -> Unit {
+      let _ = ic.over(true, edges=(Some(SP_16 + 1.0), Some(14.0), None, None)).width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16)))
+      shell_space_head_mark(ic, fn() { shell_space_icon(model) }, color_by=ink)
+    })
+    let _ = head.box(fn(t : view::View) -> Unit {
+      let tx = SP_40 + SP_2
+      let tw = w - tx - SP_40
+      let _ = t.over(true, edges=(Some(tx), Some(0.0), None, None)).width(view::Live::Is(Some(tw))).height(view::Live::Is(Some(44.0)))
+      .row(true).lines_up(Some(view::Along::Middle)).justify(view::Lies::Start)
+      let _ = <ui::Text in={t} size={TX_BODY} weight={500} lines={1} color_by=>{ink()} text_by=>{shell_space_name(model)} />
+    })
+  })
+}
+
+///| The foot, one icon a row, the lowest first: the Library; the Space
+///| shown; and, only while another tab plays, that tab. Create New ends the Space's row once there is room: what it makes
+///| goes into that Space. In a private window the Space row is omitted and `+` (New Tab) shares the Library's row.
+fn rail_foot(
+  host : view::View,
+  at : RailPlace,
+  model : ShellModel,
+  hooks : Option[ShellHostHooks],
+  foot : RailFoot,
+  media : signals::Computed[Option[RailMedia]],
+  ns : String,
+  p_of : () -> Double,
+  e_of : () -> Double,
+  sidebar_paper : () -> Bool,
+  covered : () -> Bool,
+  cover_vis : (view::View) -> Double,
+) -> Unit {
+  let w = signals::untracked(at.width)
+  let ink = fn() { sidebar_dimmed_ink(model.dark(), sidebar_paper()) }
+  let cell = fn(up : () -> Double, item : () -> RailItem, label : () -> String, on_press : (view::View) -> Unit, icon : (view::View) -> Unit, hover_w : Double, rest : (() -> Double, Bool) -> Int64, has_rest : Bool, dy : () -> Double, title_alpha_mul : () -> Double) -> (view::View) -> Unit {
+    fn(row : view::View) -> Unit {
+      let _ = row
+      .over_at(view::Live::By(fn() { (Some(0.0), None, None, Some(RAIL_FOOT_PAD + RAIL_PITCH * up())) }))
+      .alpha(view::Live::By(fn() { cover_vis(row) }))
+      rail_row(row, at, model, item, label, fn() { false }, fn() { false }, fn(_n) { (0.0, (dy() + RAIL_FOOT_DROP) * p_of()) }, p_of, e_of, on_press, None, icon, sidebar_paper, hover_w=hover_w, rest=rest, has_rest=has_rest, title_alpha_mul=title_alpha_mul)
+    }
+  }
+  let bare = fn(_p : () -> Double, _d : Bool) -> Int64 { 0x00000000L }
+  let one = fn() -> Double { 1.0 }
+  let base = RailItem::{ key: "", kind: RailKind::Library, id: "", y: 0.0, py: 0.0, fixed: true, icon_px: 14.0, face: (SP_8, SP_4, 28.0, 28.0, SP_6), title_pdx: RAIL_TITLE_DX, title_pw: 0.0, paired: false, next: 0.0 }
+  // (a playing tab in the background: morphs smoothly into the pinned 44pt two-line Now Playing card with 24pt art
+  // and right-side mute icon so Pin/Unpin hands over with zero jump)
+  host.show(fn() { media.get() is Some(_) }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.over(true, edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(RAIL_PITCH * 3.0 + RAIL_FOOT_PAD))).points(false)
+    let last = signals::ref_new(RailMedia::{ id: "", title: "", url: "", caption: "Playing", muted: false, index: 0, count: 1 })
+    let cur = fn() -> RailMedia { match media.get() { Some(m) => { last.v = m; m }; None => last.v } }
+    let media_item = RailItem::{ ..base, kind: RailKind::Media, icon_px: 24.0, face: (SP_8, 0.0 - SP_4, w - SP_10, 44.0, 12.0), title_pw: 150.0 }
+    let media_dy = fn() -> Double { if shell_private_on() { 2.0 - RAIL_FOOT_DROP } else { SP_32 - SP_2 } }
+    let _ = slot.box(fn(row : view::View) -> Unit {
+      cell(
+        fn() { if shell_private_on() { 1.0 } else { 2.0 } },
+        fn() { media_item },
+        fn() { cur().title }, fn(_v) { (foot.focus_media)(cur().id) },
+        fn(ic) {
+          // Single 24pt favicon scaled from 16/24 -> 1.0 so it grows smoothly into the pinned 24x24 cover art.
+          let _ = ic.box(fn(art : view::View) -> Unit {
+            let _ = art
+            .over(true, edges=(Some(-4.0), Some(-4.0), None, None))
+            .width(view::Live::Is(Some(SP_24))).height(view::Live::Is(Some(SP_24))).center().points(false)
+            .scale(view::Live::By(fn() { (SP_16 / SP_24) + (1.0 - SP_16 / SP_24) * p_of() }), about=view::Pivot::At(0.5, 0.5))
+            rail_site_icon(art, model, fn() { cur().url }, fn() { false }, fn() { let m = cur(); (m.id, !m.muted, m.muted, false) }, ns,
+              badge_alpha=fn() { 1.0 - rail_ramp(p_of(), 0.0, 0.4) }, size=SP_24)
+          })
+        },
+        0.0, fn(pf, d) { lg::alpha(shell_wash(d), pf()) }, true, media_dy,
+        fn() { 1.0 - rail_ramp(p_of(), 0.0, 0.4) },
+      )(row)
+      // Pinned two-line Now Playing layout (caption + title + optional count + mute icon) crossfading in over p.
+      let _ = row.box(fn(pinned_bar : view::View) -> Unit {
+        let _ = pinned_bar
+        .over(true, edges=(Some(SP_8 + 12.0 + SP_24 + SP_8), Some(0.0 - SP_4), Some(SP_2 + SP_4), None))
+        .height(view::Live::Is(Some(44.0))).row(true).lines_up(Some(view::Along::Middle)).gap(2.0).points(false)
+        .alpha(view::Live::By(fn() { rail_ramp(p_of(), 0.4, 1.0) }))
+        let _ = pinned_bar.box(fn(words : view::View) -> Unit {
+          let _ = words.grow(1.0).shrink(1.0).basis(Some(0.0)).min_width(Some(0.0)).padding((0.0, 0.0, 6.0, 0.0)).gap(1.0)
+          let _ = <ui::Text in={words} size={11.0} lines={1} color_by=>{shell_frame_ink_secondary(model.dark())} text_by=>{cur().caption} />.allow_ellipsis(true)
+          let _ = <ui::Text in={words} size={12.0} weight={500} lines={1} color_by=>{shell_frame_ink(model.dark())} text_by=>{cur().title} />.allow_ellipsis(true)
+        })
+        pinned_bar.show(fn() { cur().count > 1 }, at_once=true, fn(cnt : view::View) -> Unit {
+          let _ = cnt.rigid().min_width(Some(32.0)).height(Some(36.0)).padding((4.0, 0.0, 4.0, 0.0)).center()
+          let _ = <ui::Text in={cnt} size={11.0} weight={500} lines={1} color_by=>{shell_frame_ink_secondary(model.dark())} text_by=>{ let m = cur(); "\{m.index + 1}/\{m.count}" } />
+        })
+        let _ = pinned_bar.box(fn(mute_box : view::View) -> Unit {
+          let _ = mute_box.rigid().width(Some(32.0)).height(Some(36.0)).center()
+          let _ = shell_icon_by(mute_box, fn() { if cur().muted { ICON_VOLUME_MUTE_FILLED } else { ICON_VOLUME_FILLED } }, size=IC_MD, color_by=fn() { shell_frame_ink(model.dark()) })
+        })
+      })
+    })
+  })
+  let index = fn() -> (Int, Int) {
+    let (list, id) = (model.spaces(), model.active_space_id())
+    let mut i = 0
+    for k in 0..<list.length() { if list[k].id == id { i = k } }
+    (i, list.length())
+  }
+  let mid = (SP_40 + SP_2 + (w - SHELL_DOCKED_TRAILING_INSET - SP_32 - SP_4)) / 2.0
+  let dot_x = fn(i : Int, n : Int) -> Double { mid + (i.to_double() - (n - 1).to_double() / 2.0) * 34.0 }
+  host.show(fn() { !shell_private_on() }, at_once=true, fn(sp_host : view::View) -> Unit {
+    let _ = sp_host.over(true, edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(RAIL_PITCH * 2.0 + RAIL_FOOT_PAD))).points(false)
+    let space_item = fn() -> RailItem {
+      let (si, sn) = index()
+      RailItem::{ ..base, kind: RailKind::Space, icon_px: dot_x(si, sn) - SP_8, face: (dot_x(si, sn) - 14.0, SP_4, 28.0, 28.0, SP_6) }
+    }
+    // (the Space shown goes along the foot to its own place among the others; one without an icon turns into its dot)
+    let _ = sp_host.box(cell(fn() { 1.0 }, space_item,
+      fn() { shell_space_name(model) }, fn(v) { if hooks is Some(h) && h.on_space_menu is Some(open) { open(v, false) } },
+      fn(ic) {
+        let _ = ic.box(fn(mark : view::View) -> Unit {
+          let _ = mark.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).alpha(view::Live::By(fn() {
+            if shell_space_icon_own(shell_space_icon(model)) { 1.0 } else { 1.0 - rail_ramp(p_of(), 0.3, 0.9) }
+          }))
+          shell_space_head_mark(mark, fn() { shell_space_icon(model) }, color_by=fn() {
+            let p = p_of()
+            let ic = shell_space_icon(model)
+            if p <= 0.0 || !shell_space_icon_own(ic) { return ink() }
+            if shell_space_icon_glyph(ic) is None {
+              return shell_mix_rgba(ink(), shell_frame_ink(model.dark()), p)
+            }
+            let active_id = model.active_space_id()
+            for sp in model.spaces() {
+              if sp.id == active_id {
+                return shell_mix_rgba(ink(), space_icon_active_ink(space_icon_theme(model, sp, true), model.dark()), p)
+              }
+            }
+            ink()
+          })
+        })
+      }, w - SP_16 - SP_40, bare, false, fn() { RAIL_PITCH }, one))
+    let _ = sp_host.box(fn(dots : view::View) -> Unit {
+      let _ = dots.over(true, edges=(Some(0.0), None, None, Some(SP_6))).width(view::Live::Is(Some(w))).height(view::Live::Is(Some(SP_32))).points(false)
+      .alpha(view::Live::By(fn() { rail_ramp(p_of(), 0.55, 1.0) * cover_vis(dots) }))
+      dots.each(model.spaces, fn(s : ShellSpaceItem) -> String { s.id }, fn(d : view::View, s : signals::Signal[ShellSpaceItem]) -> Unit {
+        let spot = fn() -> Double {
+          let list = model.spaces()
+          let mut i = 0
+          for k in 0..<list.length() { if list[k].id == s.get().id { i = k } }
+          dot_x(i, list.length())
+        }
+        let has = fn() -> Bool { shell_space_icon_own(s.get().icon) }
+        let on = fn() -> Bool { s.get().id == model.active_space_id() }
+        let _ = d
+        .over_at(view::Live::By(fn() { let sz = if has() { SP_16 } else { SP_6 }; (Some(spot() - sz / 2.0), Some(SP_16 - sz / 2.0), None, None) }))
+        .width(view::Live::By(fn() { Some(if has() { SP_16 } else { SP_6 }) }))
+        .height(view::Live::By(fn() { Some(if has() { SP_16 } else { SP_6 }) }))
+        d.pick(has, fn(slot : view::View, own : Bool) -> Unit {
+          let _ = slot.fill()
+          if own {
+            let is_glyph = fn() -> Bool { shell_space_icon_glyph(s.get().icon) is Some(_) }
+            let _ = slot
+            .alpha(view::Live::By(fn() {
+              if on() { 0.0 } else if is_glyph() { 1.0 } else { space_icon_emoji_rest(model.dark()) }
+            }))
+            .saturation(view::Live::By(fn() { if is_glyph() { 1.0 } else { 0.0 } }))
+            shell_space_icon_mark(slot, fn() { s.get().icon }, size=SP_16, color_by=fn() {
+              if is_glyph() { space_icon_rest_ink(model.dark(), 0.0) } else { shell_frame_ink(model.dark()) }
+            })
+          } else {
+            let _ = slot.radius(SP_4 - 1.0).ground(view::Live::By(fn() {
+              let dk = model.dark()
+              if on() { space_icon_active_ink(space_icon_theme(model, s.get(), true), dk) } else { space_icon_rest_ink(dk, 0.0) }
+            }))
+          }
+        }, at_once=true)
+      }, at_once=true)
+    })
+  })
+  let lib_item = RailItem::{ ..base, title_pw: 0.0 }
+  let _ = host.box(cell(fn() { 0.0 }, fn() { lib_item }, fn() { "Library" }, fn(v) { (foot.library)(v, false) }, fn(ic) {
+    let _ = shell_icon(ic, ICON_ARCHIVE, size=IC_MD, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
+    (foot.library_adorn)(ic)
+  }, 0.0, bare, false, fn() { 0.0 }, one))
+  let _ = host.box(fn(plus : view::View) -> Unit {
+    let free_t = shell_fade(plus, fn() { at.ends_free.get() || !(at.right)() })
+    let vis_plus = fn() -> Double { rail_ramp(e_of(), 0.3, 0.9) * dmath::max(free_t(), p_of()) }
+    let live_plus = fn() -> Bool {
+      !covered() && vis_plus() > 0.0 && (match (at.mode)() { RailMode::Rail | RailMode::Hidden => false; RailMode::Hover => at.ends_free.get() || !(at.right)(); _ => true })
+    }
+    let _ = plus.over_at(view::Live::By(fn() {
+      let row_off = if shell_private_on() { 0.0 } else { RAIL_PITCH }
+      (Some(w - SHELL_DOCKED_TRAILING_INSET - SP_32 - SP_4), None, None, Some(RAIL_FOOT_PAD + SP_2 + row_off))
+    })).width(view::Live::Is(Some(SP_32))).height(view::Live::Is(Some(SP_32))).center()
+    .alpha(view::Live::By(fn() { vis_plus() * cover_vis(plus) }))
+    // (down with the Space to where the pinned sidebar has it; private window is already on row 0)
+    .drawn_off(view::Live::By(fn() {
+      let p = p_of()
+      let drop = if shell_private_on() { RAIL_FOOT_DROP } else { RAIL_PITCH + RAIL_FOOT_DROP }
+      (SP_4 * p, drop * p)
+    }), exact=true)
+    .presses(view::Live::By(live_plus))
+    .in_use(view::Live::By(live_plus))
+    .hides(view::Live::By(fn() { !live_plus() }))
+    (foot.create)(plus)
+  })
+}
