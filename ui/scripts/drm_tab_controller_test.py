@@ -84,6 +84,7 @@ DrmRoutingConfig Enabled() {
 const DrmUrl kNetflix = Url("www.netflix.com", "/browse");
 const DrmUrl kNetflixWatch = Url("www.netflix.com", "/watch/1");
 const DrmUrl kDisney = Url("www.disneyplus.com", "/home");
+const DrmUrl kDisneyFilm = Url("www.disneyplus.com", "/video/1");
 const DrmUrl kElsewhere = Url("example.com");
 const DrmUrl kFilm = Url("www.youtube.com", "/watch", "v=FILM");
 
@@ -242,7 +243,8 @@ class FakeClient final : public DrmTabControllerClient {
   DrmUrl CanonicalizeDrmUrl(std::string_view url) override {
     ++calls;
     for (const DrmUrl* known :
-         {&kNetflix, &kNetflixWatch, &kDisney, &kElsewhere, &kFilm}) {
+         {&kNetflix, &kNetflixWatch, &kDisney, &kDisneyFilm, &kElsewhere,
+          &kFilm}) {
       if (known->spec == url) {
         return *known;
       }
@@ -257,7 +259,33 @@ class FakeClient final : public DrmTabControllerClient {
     ++park_calls;
     parked = p;
     parks += p ? 1 : 0;
+    if (p) {
+      heading = DrmUrl{};  // A parked page stops loading.
+      user_navigating = false;
+    }
     Out("SetChromiumPageParked");
+  }
+  bool IsChromiumPageNavigating() override {
+    ++calls;
+    return !heading.spec.empty();
+  }
+  void LoadUrlInChromium(const DrmUrl& url) override {
+    ++calls;
+    check(!parked, "Chromium's page is sent nowhere while it is parked");
+    loaded.push_back(url);
+    heading = url;
+    Out("LoadUrlInChromium");
+    check(url == loaded.back(),
+          "What a call was given is still what it was given when it returns");
+  }
+  // The user starts a navigation of Chromium's page that has not committed.
+  void UserNavigates(const DrmUrl& url) {
+    heading = url;
+    user_navigating = user_took_over = true;
+  }
+  // Where Chromium's page is, or is on its way to.
+  const DrmUrl& chromium_at() const {
+    return heading.spec.empty() ? committed : heading;
   }
   void ShowDrmPrompt(const DrmPromptRequest& request) override {
     ++calls;
@@ -323,6 +351,16 @@ class FakeClient final : public DrmTabControllerClient {
   // What the tab was last told about itself.
   bool tab_shown = true;
   bool tab_closed = false;
+  // Chromium's page: its last commit, the navigation under way if any and
+  // whether the user started it, and where the tab's latest move says the
+  // tab is (kept only by the tests that say so).
+  DrmUrl committed;
+  DrmUrl heading;
+  bool user_navigating = false;
+  bool user_took_over = false;
+  bool track_address = false;
+  DrmUrl tab_at;
+  std::vector<DrmUrl> loaded;
   int parks = 0;
   std::function<void()> hook;
   std::function<void(std::string_view)> on_every;
@@ -362,6 +400,14 @@ std::unique_ptr<DrmTabController> Tab(FakeClient& client,
 // The browser navigates the tab's Chromium page to `url`.
 void Go(DrmTabController& tab, const DrmUrl& url) {
   tab.OnChromiumNavigationCommitted(url, DrmNavigationSource::kBrowser);
+}
+
+// Chromium's page commits `url` in a tab whose addresses the test follows.
+void Commit(FakeClient& client, DrmTabController& tab, const DrmUrl& url) {
+  client.committed = client.tab_at = url;
+  client.heading = DrmUrl{};
+  client.user_navigating = client.user_took_over = false;
+  Go(tab, url);
 }
 
 // A normal-Profile tab that is in the container on Netflix.
@@ -830,6 +876,334 @@ void TestPrompts() {
         "...and \"never for this site\" is \"not now\"");
 }
 
+// Leaving a container for an address Chromium's page is not at.
+void TestLeavingLoadsTheAddress() {
+  for (const int how : {0, 1, 2, 3, 4}) {
+    FakeClient client;
+    auto tab = InContainer(client);
+    client.host()->FireNavigated(kNetflixWatch);
+    const DrmUrl* to = &kNetflixWatch;
+    if (how == 0) {
+      client.host()->FireNavigated(kElsewhere);
+      to = &kElsewhere;
+    } else if (how == 1) {
+      client.host()->FireCrashed();
+    } else if (how == 2) {
+      tab->OnUserSwitchToChromium();
+    } else if (how == 3) {
+      tab->OnConfigChanged(DrmRoutingConfig{});
+    } else {
+      tab->OnRuntimeUnavailable();
+    }
+    const auto unpark = std::find(client.trace.rbegin(), client.trace.rend(),
+                                  "SetChromiumPageParked");
+    check(client.loaded == std::vector<DrmUrl>{*to} && !client.parked &&
+              client.trace.back() != "SetChromiumPageParked" &&
+              std::find(client.trace.rbegin(), unpark, "LoadUrlInChromium") !=
+                  unpark,
+          "Walking off the site, a crash, the user, the switch, and a system "
+          "engine that went away each send Chromium's page, once it is "
+          "unparked, to where the container was");
+    Go(*tab, *to);
+    tab->OnTabShownChanged(true);
+    check(client.loaded.size() == 1, "...once");
+  }
+  {
+    FakeClient client;
+    auto tab = InContainer(client);
+    Go(*tab, kElsewhere);
+    check(tab->state() == DrmTabState::kChromium && client.loaded.empty(),
+          "Chromium committing another page takes the tab out with no load: "
+          "its page is already there");
+  }
+  {
+    FakeClient client;
+    auto tab = InContainer(client);
+    client.host()->FireNavigated(kNetflixWatch);
+    tab->OnTabClosed();
+    tab.reset();
+    FakeClient other;
+    auto failing = Tab(other);
+    Go(*failing, kNetflix);
+    other.host()->FireNavigated(kNetflixWatch);
+    other.host()->FireNavigated(kNetflix);
+    failing->OnDrmActivationTimeout(other.timeout_generation);
+    check(client.loaded.empty() && other.loaded.empty() &&
+              other.calls > 0 && !other.parked,
+          "A closed tab loads nothing, and neither does a container that "
+          "fails at the address it was started at: Chromium's page is there");
+  }
+  {
+    FakeClient client;
+    auto tab = Tab(client);
+    Go(*tab, kNetflix);
+    client.host()->FireNavigated(kNetflixWatch);
+    tab->OnDrmActivationTimeout(client.timeout_generation);
+    check(client.loaded == std::vector<DrmUrl>{kNetflixWatch},
+          "A container that moved on before it had shown a page and then "
+          "failed: Chromium's page is sent to where it had got to");
+    FakeClient moved;
+    auto gone = Tab(moved);
+    Go(*gone, kNetflix);
+    moved.host()->FireNavigated(kNetflixWatch);
+    Go(*gone, kElsewhere);
+    check(gone->state() == DrmTabState::kChromium && moved.loaded.empty(),
+          "...but not when Chromium committing another page is what took "
+          "the tab out");
+  }
+}
+
+// Between leaving a container and Chromium's page getting to where the tab
+// went, that page is still the one the tab left.
+void TestThePageTheTabLeftDoesNotSpeakForIt() {
+  for (const DrmUrl* left_for : {&kDisney, &kElsewhere}) {
+    FakeClient client;
+    auto tab = InContainer(client);
+    client.host()->FireNavigated(*left_for);
+    // The Netflix page, unparked a moment ago, replaces its own address.
+    tab->OnChromiumNavigationCommitted(kNetflixWatch,
+                                       DrmNavigationSource::kPage);
+    tab->OnChromiumNavigationCommitted(kNetflix, DrmNavigationSource::kPage);
+    check(tab->state() == DrmTabState::kChromium && client.hosts.size() == 1 &&
+              !client.parked && client.loaded == std::vector<DrmUrl>{*left_for},
+          "What the old page commits by itself while Chromium is on its way "
+          "elsewhere does not take the tab back into a container, and does "
+          "not stop the load");
+    if (left_for == &kDisney) {
+      tab->OnUserRequestContainer();
+      check(client.hosts.size() == 2 &&
+                client.host()->params.initial_url == kDisney.spec,
+            "...the tab is still where it went");
+      tab->OnDrmActivationTimeout(client.timeout_generation);
+      check(client.loaded == std::vector<DrmUrl>{kDisney, kDisney},
+            "...and the load is still owed");
+    }
+    Go(*tab, *left_for);
+    tab->OnChromiumNavigationCommitted(kFilm, DrmNavigationSource::kPage);
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    check(client.prompt_shown,
+          "Once Chromium has got there, what the page commits by itself is "
+          "the tab moving again");
+  }
+}
+
+// The user's own navigation of Chromium's page is newer than what a
+// container left behind.
+void TestTheUsersNavigationWins() {
+  {
+    // Typed in the address bar, not committed yet, and the container crashes.
+    FakeClient client;
+    auto tab = InContainer(client);
+    client.host()->FireNavigated(kNetflixWatch);
+    client.UserNavigates(Url("example.org"));
+    client.host()->FireCrashed();
+    check(tab->state() == DrmTabState::kChromium && !client.parked &&
+              client.loaded.empty(),
+          "A navigation of the user's under way when the tab leaves its "
+          "container is not replaced");
+    client.user_navigating = false;  // Stopped before it committed.
+    tab->OnTabShownChanged(false);
+    tab->OnTabShownChanged(true);
+    check(client.loaded.empty(),
+          "...and when it is given up, nothing is loaded in its place later");
+  }
+  for (const char* during : {"host.DetachAndDestroy", "SetChromiumPageParked"}) {
+    // Committed while the container was being taken down.
+    FakeClient client;
+    auto tab = InContainer(client);
+    client.hook_on = during;
+    client.hook = [&] { Go(*tab, Url("example.org")); };
+    client.host()->FireNavigated(kElsewhere);
+    check(tab->state() == DrmTabState::kChromium && client.loaded.empty(),
+          "Chromium committed somewhere newer before the address the "
+          "container left for was loaded: the older one is not loaded over "
+          "it");
+  }
+  {
+    // Sent to a third site's container while the second was being left.
+    FakeClient client;
+    auto tab = InContainer(client);
+    client.hook_on = "host.DetachAndDestroy";
+    client.hook = [&] { Go(*tab, Url("www.max.com")); };
+    client.host()->FireNavigated(kDisney);
+    check(tab->state() == DrmTabState::kActivating && client.loaded.empty(),
+          "In a container again before the address was loaded: Chromium is "
+          "not sent anywhere under it");
+  }
+}
+
+// A site whose container is never signed in: it is sent to a sign-in page
+// on another host, Chromium loads that page, and the tab is sent back to
+// the site, by a redirect or by the page's script. Whatever the browser
+// calls the load the tab asked for, it stops at the limit.
+void TestASignInRoundTripWithNoEnd() {
+  const auto commit = [](FakeClient& client, DrmTabController& tab,
+                         const DrmUrl& url, DrmNavigationSource source) {
+    client.heading = DrmUrl{};
+    client.user_navigating = false;
+    tab.OnChromiumNavigationCommitted(url, source);
+  };
+  for (const bool is_otr : {false, true}) {
+    for (const DrmNavigationSource said :
+         {DrmNavigationSource::kLeavingLoad, DrmNavigationSource::kBrowser}) {
+      for (const int way : {0, 1, 2}) {
+        const bool by_script = way == 1;
+        const bool old_page_first = way == 2;
+        FakeClient client;
+        auto tab = Tab(client, is_otr);
+        Go(*tab, kNetflix);
+        int rounds = 0;
+        while (rounds < 2 * kDrmContainerLeftByItselfLimit &&
+               tab->has_host()) {
+          ++rounds;
+          client.host()->FireActivated();
+          client.host()->FireNavigated(kElsewhere);
+          check(!tab->has_host() && client.loaded.back() == kElsewhere,
+                "setup: the tab left the container for the sign-in page");
+          if (old_page_first) {
+            // The page the tab left, unparked, commits by itself (a timer's
+            // `pushState`) before the load does.
+            tab->OnChromiumNavigationCommitted(kNetflix,
+                                               DrmNavigationSource::kPage);
+          }
+          if (by_script) {
+            commit(client, *tab, kElsewhere, said);
+            commit(client, *tab, kNetflix, DrmNavigationSource::kPage);
+          } else {
+            commit(client, *tab, kNetflix, said);
+          }
+        }
+        check(rounds == kDrmContainerLeftByItselfLimit &&
+                  client.hosts.size() == kDrmContainerLeftByItselfLimit &&
+                  tab->state() == DrmTabState::kChromium &&
+                  client.hosts_left() == 0 && !client.parked &&
+                  tab->display_state().last_fallback_reason ==
+                      DrmFallbackReason::kContainerKeptLeaving,
+              "A sign-in round trip with no end stops at the limit: the tab "
+              "stays in Chromium on the site, in a normal and an incognito "
+              "tab, also when the browser does not say which load was the "
+              "tab's");
+        Go(*tab, kElsewhere);
+        Go(*tab, kNetflix);
+        check(!tab->has_host(), "...also when the user navigates back to it");
+        tab->OnUserRequestContainer();
+        check(tab->has_host(), "...until the user asks for the container");
+      }
+    }
+  }
+  // The user's own navigation was under way each time, so no load was sent
+  // for the tab: what commits is the user's, whatever the browser calls it.
+  FakeClient client;
+  auto tab = Tab(client);
+  Go(*tab, kNetflix);
+  for (int round = 0; round < 2 * kDrmContainerLeftByItselfLimit; ++round) {
+    client.host()->FireActivated();
+    client.UserNavigates(kNetflix);
+    client.host()->FireNavigated(kElsewhere);
+    check(!tab->has_host() && client.loaded.empty(),
+          "setup: the tab left the container and nothing was loaded for it");
+    commit(client, *tab, kNetflix, DrmNavigationSource::kLeavingLoad);
+  }
+  check(tab->has_host() &&
+            client.hosts.size() == 2 * kDrmContainerLeftByItselfLimit + 1,
+        "A navigation is not the tab's own load when none was sent: the "
+        "user who goes back to the site each time has the container each "
+        "time");
+
+  // A browser that reports the tab's own load as the page's (it goes out
+  // as a page's navigation would) has it dropped. The loop does not run on.
+  FakeClient wrong;
+  auto misreported = Tab(wrong);
+  Go(*misreported, kNetflix);
+  for (int round = 0;
+       round < 2 * kDrmContainerLeftByItselfLimit && misreported->has_host();
+       ++round) {
+    wrong.host()->FireActivated();
+    wrong.host()->FireNavigated(kElsewhere);
+    commit(wrong, *misreported, kElsewhere, DrmNavigationSource::kPage);
+    commit(wrong, *misreported, kNetflix, DrmNavigationSource::kPage);
+  }
+  check(!misreported->has_host() &&
+            wrong.hosts.size() <= kDrmContainerLeftByItselfLimit,
+        "The tab's load reported as the page's own does not make the round "
+        "trip endless");
+
+  // Only the first navigation after the load was sent is taken for it.
+  FakeClient other;
+  auto second = Tab(other);
+  Go(*second, kNetflix);
+  for (int round = 0; round < 2 * kDrmContainerLeftByItselfLimit; ++round) {
+    other.host()->FireActivated();
+    other.host()->FireNavigated(kElsewhere);
+    commit(other, *second, kElsewhere, DrmNavigationSource::kBrowser);
+    commit(other, *second, kNetflix, DrmNavigationSource::kBrowser);
+  }
+  check(second->has_host(),
+        "The user who navigates back after the tab's load committed starts "
+        "the count again");
+}
+
+// A load that was sent and never committed is still owed.
+void TestALoadThatNeverCommittedIsStillOwed() {
+  FakeClient client;
+  auto tab = InContainer(client);
+  client.host()->FireNavigated(kDisney);
+  check(client.loaded == std::vector<DrmUrl>{kDisney} &&
+            tab->state() == DrmTabState::kChromium,
+        "setup: the container walked to another site and Chromium was sent "
+        "there");
+  // Before Chromium commits it, the user asks for the container on the page
+  // the tab is on: that site's, not the one Chromium still shows.
+  tab->OnUserRequestContainer();
+  check(tab->state() == DrmTabState::kActivating && client.parked &&
+            client.host()->params.initial_url == kDisney.spec &&
+            client.loaded.size() == 1,
+        "Asked for before the load committed: the container is the one of "
+        "the site the tab went to");
+  tab->OnDrmActivationTimeout(client.timeout_generation);
+  check(tab->state() == DrmTabState::kChromium && !client.parked &&
+            client.loaded == std::vector<DrmUrl>{kDisney, kDisney},
+        "It never came up: Chromium's page, whose load parking stopped, is "
+        "sent there again");
+  Go(*tab, kDisney);
+  tab->OnUserRequestContainer();
+  tab->OnDrmActivationTimeout(client.timeout_generation);
+  check(client.loaded.size() == 2,
+        "Once Chromium has committed, a container that fails owes nothing");
+
+  // Owed again, and this time the container that fails had moved on.
+  FakeClient again;
+  auto moving = InContainer(again);
+  again.host()->FireNavigated(kDisney);
+  moving->OnUserRequestContainer();
+  again.host()->FireNavigated(kDisneyFilm);
+  moving->OnDrmActivationTimeout(again.timeout_generation);
+  check(again.loaded == std::vector<DrmUrl>{kDisney, kDisneyFilm},
+        "What is owed is where the tab is when it leaves, each time");
+
+  // Owed from one leaving and never sent, and the next container goes
+  // without having moved.
+  FakeClient owing_client;
+  auto owing = InContainer(owing_client);
+  owing_client.host()->FireNavigated(kNetflixWatch);
+  owing_client.UserNavigates(Url("example.org"));
+  owing_client.host()->FireCrashed();
+  check(owing->state() == DrmTabState::kChromium &&
+            owing_client.loaded.empty(),
+        "setup: the container crashed on another page of the site while "
+        "the user's navigation was under way, so nothing was loaded");
+  owing->OnUserRequestContainer();
+  check(owing_client.host()->params.initial_url == kNetflixWatch.spec &&
+            owing_client.heading.spec.empty(),
+        "setup: asked for again where the tab is; parking stopped the "
+        "user's navigation");
+  // It reports the address it was started at, and then fails.
+  owing_client.host()->FireNavigated(kNetflixWatch);
+  owing_client.host()->FireActivationFailed();
+  check(owing_client.loaded == std::vector<DrmUrl>{kNetflixWatch},
+        "What one leaving owed and did not send, the next one sends");
+}
+
 // What the browser was last told is what the state the tab is in calls for.
 void CheckSettled(FakeClient& client, DrmTabController& tab, bool closed) {
   const DrmTabState state = tab.state();
@@ -858,6 +1232,10 @@ void CheckSettled(FakeClient& client, DrmTabController& tab, bool closed) {
         "The tab displays where it is, and nothing of a container it left");
   check(client.seen == display || client.display_changes == 0,
         "...and the browser was told to look after the last change");
+  check(held || !client.track_address || client.user_took_over ||
+            client.chromium_at() == client.tab_at,
+        "Out of a container, Chromium's page is at the tab's address or on "
+        "its way there, unless the user has sent it somewhere since");
   if (FakeHost* host = held ? client.host() : nullptr) {
     check(host->attach_calls == 1 && host->attached() &&
               host->visible == (client.tab_shown &&
@@ -959,9 +1337,10 @@ void TestInterruptedActionsSettle() {
     client.hook_on = "host.DetachAndDestroy";
     client.hook = [&] { tab->OnUserRequestContainer(); };
     tab->OnUserSwitchToChromium();
-    check(tab->state() == DrmTabState::kActivating && client.logs.size() == 2,
+    check(tab->state() == DrmTabState::kActivating && client.logs.size() == 2 &&
+              client.loaded.empty(),
           "Asked for again while the last container was being destroyed: "
-          "the tab gets a new one");
+          "the tab gets a new one, and Chromium is sent nowhere under it");
     CheckSettled(client, *tab, false);
   }
   for (const char* during :
@@ -1053,7 +1432,7 @@ void TestInterruptedActionsSettle() {
 
 enum class Reenter { kCloseTab, kDestroy, kOtherSite, kPlainSite, kSwitchOff,
                      kEngineGone, kBackToChromium, kAskForContainer,
-                     kPlaybackFails, kHide, kTimeout };
+                     kPlaybackFails, kHide, kTimeout, kUserNavigates };
 
 // A tab's whole life through every call the controller makes out: a film
 // that fails, the prompt accepted, the container's page, another site's
@@ -1068,19 +1447,35 @@ void Life(FakeClient& client, std::unique_ptr<DrmTabController>& tab) {
   };
   const DrmUrl other_film = Url("www.youtube.com", "/watch", "v=OTHER");
   bool blink = false;
+  // The container the tab has commits `url`.
+  const auto nav = [&](const DrmUrl& url) {
+    if (FakeHost* h = live()) {
+      client.tab_at = url;
+      h->FireNavigated(url, "W");
+    }
+  };
+  // The load Chromium's page was sent on commits.
+  const auto arrive = [&] {
+    if (!client.heading.spec.empty() && !client.user_navigating) {
+      Commit(client, *tab, DrmUrl(client.heading));
+    }
+  };
+  const auto activated = [&] { if (FakeHost* h = live()) h->FireActivated(); };
+  client.track_address = true;
   const std::function<void()> steps[] = {
-      [&] { Go(*tab, kFilm); },
+      [&] { Commit(client, *tab, kFilm); },
       [&] { tab->OnEmePlaybackFailure(tab->navigation_serial()); },
       [&] {
         tab->OnPromptDecision(DrmPromptChoice::kAutoSwitchProtectedFilms,
                               client.prompt.prompt_id);
       },
-      [&] { if (FakeHost* h = live()) h->FireActivated(); },
+      activated,
       [&] { if (FakeHost* h = live()) h->FireTheRest(); },
       // Another site takes the tab, and with it a container of its own.
-      [&] { Go(*tab, kNetflix); },
-      [&] { if (FakeHost* h = live()) h->FireActivated(); },
-      [&] { if (FakeHost* h = live()) h->FireNavigated(kNetflixWatch, "W"); },
+      [&] { Commit(client, *tab, kNetflix); },
+      [&] { nav(kNetflixWatch); },
+      activated,
+      [&] { nav(kNetflix); },
       [&] {
         // Unless what came back hid the tab for good.
         if ((blink = client.tab_shown)) {
@@ -1095,8 +1490,37 @@ void Life(FakeClient& client, std::unique_ptr<DrmTabController>& tab) {
         }
       },
       [&] { if (FakeHost* h = live()) h->FireAddress("about:blank"); },
-      [&] { if (FakeHost* h = live()) h->FireNavigated(kElsewhere); },
-      [&] { Go(*tab, other_film); },
+      // The container walks to another site: Chromium is sent there, and
+      // committing it starts that site's container.
+      [&] { nav(kDisney); },
+      [&] {
+        // The page the tab left commits something by itself meanwhile.
+        if (!client.heading.spec.empty() && !client.user_navigating &&
+            !tab->has_host()) {
+          tab->OnChromiumNavigationCommitted(kNetflix,
+                                             DrmNavigationSource::kPage);
+        }
+      },
+      arrive,
+      activated,
+      // It crashes; before Chromium has loaded where it was, the user asks
+      // for it again, and it never comes up.
+      [&] { if (FakeHost* h = live()) h->FireCrashed(); },
+      [&] { tab->OnUserRequestContainer(); },
+      [&] {
+        if (tab->state() == DrmTabState::kActivating) {
+          tab->OnDrmActivationTimeout(client.timeout_generation);
+        }
+      },
+      arrive,
+      // In a container again, the user types an address that has not
+      // committed when the container crashes, and then stops it.
+      [&] { Commit(client, *tab, kNetflix); },
+      activated,
+      [&] { client.UserNavigates(Url("example.net")); },
+      [&] { if (FakeHost* h = live()) h->FireCrashed(); },
+      [&] { client.heading = DrmUrl{}; client.user_navigating = false; },
+      [&] { Commit(client, *tab, other_film); },
       [&] { tab->OnEmePlaybackFailure(tab->navigation_serial()); },
       [&] {
         tab->OnPromptDecision(DrmPromptChoice::kNeverForDomain,
@@ -1125,7 +1549,7 @@ void TestEveryCallOutMayComeBack() {
     const int total = dry.out_calls;
     const std::set<std::string> expected = {
         "CreateDrmContainerHost", "DeleteDrmContainerHostSoon",
-        "HideDrmPrompt", "OnDrmDisplayStateChanged",
+        "HideDrmPrompt", "LoadUrlInChromium", "OnDrmDisplayStateChanged",
         "ScheduleDrmActivationTimeout", "SetChromiumPageParked",
         "ShowDrmPrompt", "host.Attach", "host.DetachAndDestroy",
         "host.SetVisible"};
@@ -1137,7 +1561,8 @@ void TestEveryCallOutMayComeBack() {
          {Reenter::kCloseTab, Reenter::kDestroy, Reenter::kOtherSite,
           Reenter::kPlainSite, Reenter::kSwitchOff, Reenter::kEngineGone,
           Reenter::kBackToChromium, Reenter::kAskForContainer,
-          Reenter::kPlaybackFails, Reenter::kHide, Reenter::kTimeout}) {
+          Reenter::kPlaybackFails, Reenter::kHide, Reenter::kTimeout,
+          Reenter::kUserNavigates}) {
       for (int at = 0; at < total; ++at) {
         FakeClient client;
         auto tab = Tab(client, is_otr);
@@ -1148,6 +1573,7 @@ void TestEveryCallOutMayComeBack() {
         int attaches_then = 0;
         int parks_then = 0;
         int calls_then = 0;
+        size_t loads_then = 0;
         bool ran = false;
         client.hook_at = at;
         client.hook = [&] {
@@ -1161,8 +1587,13 @@ void TestEveryCallOutMayComeBack() {
               tab->OnTabClosed();
               break;
             case Reenter::kDestroy: tab.reset(); break;
-            case Reenter::kOtherSite: Go(*tab, kDisney); break;
-            case Reenter::kPlainSite: Go(*tab, Url("example.org")); break;
+            case Reenter::kOtherSite: Commit(client, *tab, kDisney); break;
+            case Reenter::kPlainSite:
+              Commit(client, *tab, Url("example.org"));
+              break;
+            case Reenter::kUserNavigates:
+              client.UserNavigates(Url("example.org"));
+              break;
             case Reenter::kSwitchOff:
               tab->OnConfigChanged(DrmRoutingConfig{});
               break;
@@ -1188,6 +1619,7 @@ void TestEveryCallOutMayComeBack() {
           attaches_then = client.attaches();
           parks_then = client.parks;
           calls_then = client.calls;
+          loads_then = client.loaded.size();
         };
         Life(client, tab);
         check(ran, "setup: the call was reached");
@@ -1199,6 +1631,10 @@ void TestEveryCallOutMayComeBack() {
                 "After the tab closed, was destroyed, was switched off, or "
                 "lost its system engine, nothing more is created, attached, "
                 "or parked, and no host is left");
+        }
+        if (what == Reenter::kCloseTab || what == Reenter::kDestroy) {
+          check(client.loaded.size() == loads_then,
+                "...and a tab that is gone loads nothing");
         }
         if (!tab) {
           // At most the host that was being detached is still handed over.
@@ -1233,6 +1669,11 @@ int main() {
   TestCrashDoesNotLoop();
   TestAnotherSiteGetsItsOwnContainer();
   TestSwitches();
+  TestLeavingLoadsTheAddress();
+  TestTheUsersNavigationWins();
+  TestThePageTheTabLeftDoesNotSpeakForIt();
+  TestASignInRoundTripWithNoEnd();
+  TestALoadThatNeverCommittedIsStillOwed();
   TestSwitchingMark();
   TestTabCloseAndLifetime();
   TestPrompts();
