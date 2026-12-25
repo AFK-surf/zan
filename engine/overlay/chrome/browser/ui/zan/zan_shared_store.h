@@ -160,6 +160,8 @@ class ZanSharedStore {
     std::string error;
     base::DictValue effective_patch;
     bool global_updated = false;
+    // Not `ok`, and what was written of it could not be written back.
+    bool left_changed = false;
     base::DictValue updated_global_patch;
     // DeleteSpaceOnIo, DeleteFolderOnIo: all it removed (RestoreSpace's,
     // RestoreFolder's input). RestoreSpaceOnIo: the owner Profile's keys it
@@ -171,6 +173,9 @@ class ZanSharedStore {
 
   ZanSharedStore();
   ~ZanSharedStore();
+
+  // Has every window read anew after a failure that left things `left_changed`.
+  void TellIfLeftChanged(uintptr_t origin_id, const IoWriteResult& res);
 
   static const char* StatusToString(FileStatus status);
   base::FilePath ResolveRootDir();

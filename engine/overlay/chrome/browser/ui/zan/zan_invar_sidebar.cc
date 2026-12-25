@@ -1404,8 +1404,13 @@ void ZanInvarSidebar::RevivePin(const std::string& profile_id,
   if (cached_favorites_profile_id_ != profile_id) {
     return;
   }
-  auto node = ForgottenPins().extract({profile_id, pin_id});
-  if (node.empty() || FindPin(pin_id)) {
+  const auto gone = ForgottenPins().find({profile_id, pin_id});
+  // (one with nothing kept went to another Profile with its Space)
+  if (gone == ForgottenPins().end() || gone->second.empty()) {
+    return;
+  }
+  auto node = ForgottenPins().extract(gone);
+  if (FindPin(pin_id)) {
     return;
   }
   cached_pins_.Append(node.mapped().Clone());
@@ -2837,6 +2842,9 @@ bool ZanInvarSidebar::Init() {
                           *del_sid, *fb_sid,
                           owner_pid ? *owner_pid : std::string(),
                           prev_active_space_id);
+                      if (!self) {
+                        return;
+                      }
                     }
                   }
                 }
@@ -2850,6 +2858,9 @@ bool ZanInvarSidebar::Init() {
                 if (scope && *scope == "spaceIntoFolder") {
                   if (const base::DictValue* data = payload.FindDict("data")) {
                     self->OnSpaceIntoFolder(*data);
+                    if (!self) {
+                      return;
+                    }
                   }
                 }
                 if (scope && *scope == "spaceOutOfFolder") {
@@ -2857,6 +2868,9 @@ bool ZanInvarSidebar::Init() {
                     self->OnSpaceOutOfFolder(
                         *data,
                         origin_id == reinterpret_cast<uintptr_t>(&*self));
+                    if (!self) {
+                      return;
+                    }
                   }
                 }
                 if (scope && *scope == "profile" && changed_pid &&
@@ -7811,7 +7825,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("invalid_profile_id"));
       return;
     }
-    if (std::string err = SpaceOwnerRefusal(*to); !err.empty()) {
+    std::string err;
+    if (ProfileStoreWritable(active_profile, ProfileIdFor(active_profile),
+                             &err)) {
+      err = SpaceOwnerRefusal(*to);
+    }
+    if (!err.empty()) {
       Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
       return;
     }
@@ -8899,7 +8918,9 @@ void ZanInvarSidebar::OnSpaceLeftProfile(const base::DictValue& data,
     for (const base::Value& pin : *pins) {
       const base::DictValue* dict = pin.GetIfDict();
       if (const std::string* id = dict ? dict->FindString("id") : nullptr) {
-        ForgottenPins()[{*from, *id}] = dict->Clone();
+        // (nothing kept of it: a tab of it closed there and opened again is
+        // that Profile's own, and must not bring the pin back to it)
+        ForgottenPins()[{*from, *id}] = base::DictValue();
         ForgottenPins().erase({*to, *id});
       }
     }
@@ -9239,7 +9260,18 @@ void ZanInvarSidebar::OnSpaceProfileSet(const std::string& space_id,
   record.was_active_space = true;
   SaveWindowSpace(GetActiveBrowser(), space_id);
   RebindActiveTabStripObserver();
-  if (!OpenTabsOfSpace(to, record)) {
+  bool all_open = false;
+  if (!OpenTabsOfSpace(to, record, &all_open)) {
+    return;
+  }
+  if (!all_open) {
+    // (cut short: none is closed where it was, in the Space it falls back to)
+    OnSpaceLeftProfile(applied, /*asked_here=*/false);
+    if (old_weak && !old_weak->IsDeleteScheduled()) {
+      SaveWindowSpace(old_weak.get(), fallback);
+    }
+    RefreshSharedStoreState();
+    PushSnapshot();
     return;
   }
   if (BrowserWindowInterface* active = GetActiveBrowser();
@@ -9653,16 +9685,19 @@ void ZanInvarSidebar::OnDeletedSpaceRestored(
 
 // The tabs of `record` opened anew in its Space, in the browser this window
 // shows (Profile `pid`'s), and the one that was in front in front again when
-// the window showed that Space. False once the window is gone.
+// the window showed that Space. False once the window is gone; `all_open` says
+// whether every one was opened.
 bool ZanInvarSidebar::OpenTabsOfSpace(
     const std::string& pid,
-    const zan::DeleteSpaceUndoRecord& record) {
+    const zan::DeleteSpaceUndoRecord& record,
+    bool* all_open) {
   BrowserWindowInterface* active_browser = GetActiveBrowser();
   TabStripModel* model =
       active_browser ? active_browser->GetTabStripModel() : nullptr;
   if (!model) {
     return true;
   }
+  bool cut_short = false;
   base::WeakPtr<ZanInvarSidebar> weak = weak_factory_.GetWeakPtr();
   const bool was_suppressed = suppress_background_tab_toast_;
   suppress_background_tab_toast_ = true;
@@ -9679,6 +9714,7 @@ bool ZanInvarSidebar::OpenTabsOfSpace(
     }
     if (!wc || GetActiveBrowser() != active_browser ||
         active_browser->GetTabStripModel() != model) {
+      cut_short = true;
       break;
     }
     const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
@@ -9705,6 +9741,9 @@ bool ZanInvarSidebar::OpenTabsOfSpace(
     }
   }
   suppress_background_tab_toast_ = was_suppressed;
+  if (all_open) {
+    *all_open = !cut_short;
+  }
   if (record.was_active_space && GetActiveBrowser() == active_browser &&
       active_browser->GetTabStripModel() == model) {
     active_space_id_ = record.space_id;

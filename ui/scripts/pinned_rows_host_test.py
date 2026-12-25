@@ -507,7 +507,7 @@ struct ZanInvarSidebar {
   DeleteSpaceUndoRecord CollectDeleteSpaceUndoRecord(const std::string&) const;
   void OnSpaceDeletedByUser(const std::string&, DeleteSpaceUndoRecord, const base::DictValue&);
   void OnDeletedSpaceRestored(const std::string&, DeleteSpaceUndoRecord, const base::DictValue&);
-  bool OpenTabsOfSpace(const std::string&, const DeleteSpaceUndoRecord&);
+  bool OpenTabsOfSpace(const std::string&, const DeleteSpaceUndoRecord&, bool* all_open = nullptr);
   struct { void OnSpaceDeleted(const std::string&, const std::string&) {} } space_active_tabs_;
   void OnSpaceLeftProfile(const base::DictValue&, bool);
   void OnSpaceProfileSet(const std::string&, Profile*, const base::DictValue&);
@@ -936,6 +936,9 @@ int main() {
     Check(w.model.count() == 3 && w.bar.active_space_id_ == "s1", "its tabs are all open, the window on the fallback");
     for (int i = 0; i < 3; ++i) Check(w.At(i).space_id == "s1" && w.At(i).folder_id.empty() && !w.model.IsTabPinned(i), "in it, in no folder, unpinned");
     Check(w.store.pins.size() == 1 && w.store.pins.front().GetDict().FindString("id")->compare("c") == 0, "no pin made anew");
+    w.bar.RevivePin("Default", "a");
+    Drain();
+    Check(w.store.pins.size() == 1 && !w.bar.FindPin("a"), "a tab of it opened again does not bring the pin back");
     told.Set("fromProfileId", "P");
     told.Set("toProfileId", "Default");
     w.bar.OnSpaceLeftProfile(told, false);
