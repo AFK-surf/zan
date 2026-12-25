@@ -1424,6 +1424,7 @@ class NullHost final : public DrmContainerHost {
   DrmContainerBackend backend() const override {
     return DrmContainerBackend::kChromiumNative;
   }
+  bool ReportsCookies() const override { return false; }
   bool Attach(void*, const DrmContainerCreateParams&,
               DrmContainerHostDelegate*) override {
     return false;

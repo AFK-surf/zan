@@ -323,6 +323,16 @@ struct DrmCookieRecord {
   // 0: a session cookie. Positive: Unix time in seconds.
   int64_t expires_unix_sec = 0;
   bool host_only = false;
+  // The partition (CHIPS) the cookie is in. Empty: none, it is the site's
+  // own cookie. Else the top-level site it was set under, normalized by
+  // both the browser and each host via the PSL to the registrable domain
+  // in canonical form (e.g. "netflix.com", never a hostname like
+  // "www.netflix.com"; the site is an https one, a cookie in any other
+  // partition is never made a record), and whether the frame that set it
+  // had a cross-site ancestor. Whoever makes the record (the browser from
+  // Chromium's partition key, a host from its engine's) vouches for both.
+  std::string partition_site;
+  bool partition_cross_site_ancestor = false;
 
   bool operator==(const DrmCookieRecord&) const = default;
 };
@@ -388,6 +398,16 @@ inline bool ShouldSyncCookieForTarget(const DrmCookieRecord& cookie,
   }
   if (DrmCookieNameHasPrefix(cookie.name, "__host-") &&
       (!cookie.secure || !cookie.host_only || cookie.path != "/")) {
+    return false;
+  }
+  // The page's own request is sent the cookies of one partition only: its
+  // own site's, set with no cross-site ancestor (a cookie the site set
+  // while it was embedded elsewhere, or under a frame of another site, is
+  // not this page's). A partitioned cookie is always `Secure`.
+  if (cookie.partition_site.empty()
+          ? cookie.partition_cross_site_ancestor
+          : (!cookie.secure || cookie.partition_cross_site_ancestor ||
+             !DrmHostMatchesDomain(target.host, cookie.partition_site))) {
     return false;
   }
   // A domain that is not in canonical form (a leading dot, upper case) is not

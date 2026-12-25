@@ -162,6 +162,9 @@ class DrmInvarContainerHost final : public DrmContainerHost {
 
   ~DrmInvarContainerHost() override { DetachAndDestroy(); }
 
+  bool ReportsCookies() const override {
+    return !(kDrmInvarUnsupported & kDrmInvarNoCookieReport);
+  }
   DrmContainerBackend backend() const override {
     return DrmContainerBackend::kWebView2;
   }
