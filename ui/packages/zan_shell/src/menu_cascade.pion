@@ -1,0 +1,380 @@
+// A menu whose rows open a card of their own beside it (the Zan Menu's More Tools, the Space's menu's lists): the menu
+// stays where it is and as it is, the card floats out to its right, or to its left near the display's right edge,
+// level with the row that opened it. Resting on such a row opens it, and heading for the open card across the rows
+// between keeps it (`page_menu_aims`, as in the page's own menu); →, Enter and a press open it too, ← and Escape close it and
+// give the keys back to its row. In the host's popup both cards stand in its one window, whose bounds follow them.
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// Hover delay before a row's card opens on pointer rest (120-200ms desktop cascading feel).
+let MENU_CASCADE_OPEN_MS : Double = 150.0
+
+/// How long the host's window keeps the room of a card that closed (two frames at 60 Hz, to be sure of one).
+let MENU_CASCADE_SHRINK_MS : Double = 34.0
+
+/// How long an open card waits unseen for the host's window to have room for it.
+let MENU_CASCADE_ROOM_MS : Double = 120.0
+
+/// The cascade of one open menu, made with it. (`Ref`s hold node ids, never a View.)
+struct MenuCascade {
+  /// The key of the row whose card is open, "" for none.
+  open : signals::Signal[String]
+  by_keys : signals::Ref[Bool]
+  main_h : signals::Signal[Double]
+  sub_h : signals::Signal[Double]
+  row_y : signals::Signal[Double]
+  main_id : signals::Ref[Option[view::NodeId]]
+  sub_id : signals::Ref[Option[view::NodeId]]
+  /// Puts the keys on the open card's first row.
+  sub_enter : signals::Ref[Option[() -> Unit]]
+  rows : Map[String, view::NodeId]
+  /// Works out anew how far down the menu's card the open row stands.
+  track : () -> Unit
+  /// The pointer moved over a row that opens the card of a key, over any other row, into the open card, off them all.
+  over_row : (view::View, String) -> Unit
+  over_other : (view::View) -> Unit
+  over_sub : () -> Unit
+  left : () -> Unit
+  /// Opens the card of a key now, the keys on its first row if the keys asked.
+  show : (String, Bool) -> Unit
+  /// Closes the open card, the keys given back to its row (`true`: with their ring). False where none is open.
+  shut : (Bool) -> Bool
+}
+
+/// `am` holds both cards; `popup_state` the host's popup they stand in, if any.
+fn menu_cascade(am : view::View, popup_state : Option[() -> Option[PopupMenuState]]) -> MenuCascade {
+  let open = signals::signal("")
+  let by_keys = signals::ref_new(false)
+  let sub_h = signals::signal(0.0)
+  let row_y = signals::signal(0.0)
+  let main_id : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
+  let sub_id : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
+  let sub_enter : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let rows : Map[String, view::NodeId] = Map::new()
+  // (what the pointer is on: a row's key, "-" another row, "" neither; and whether it is in the open card)
+  let on_row = signals::ref_new("")
+  let in_sub = signals::ref_new(false)
+  let last_ptr : signals::Ref[(Double, Double)] = signals::ref_new((-1.0, -1.0))
+  // (where the pointer lay as the keys closed a card: a row it uncovers there was not gone to, and opens nothing)
+  let shut_at : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
+  let pending = signals::ref_new("")
+  let stop_timer : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let timer_gen = signals::ref_new(0)
+
+  let cancel = fn() -> Unit {
+    timer_gen.v += 1
+    pending.v = ""
+    (stop_timer.v)()
+    stop_timer.v = fn() { () }
+  }
+  am.owns(cancel) |> ignore
+  let schedule = fn(ms : Double, f : () -> Unit) -> Unit {
+    cancel()
+    let gen = timer_gen.v
+    stop_timer.v = ui::after(am, ms, fn() {
+      stop_timer.v = fn() { () }
+      pending.v = ""
+      if timer_gen.v == gen && am.alive() { f() }
+    })
+  }
+  let node = fn(id : Option[view::NodeId]) -> Option[view::View] {
+    match id { Some(n) => am.tree.view_of(n), None => None }
+  }
+  // (window-local places as work-area ones, so the jump of `bounds.x` as the card opens to the left never spoils the aim)
+  let origin = fn() -> (Double, Double) {
+    match popup_state {
+      Some(cur) => match signals::untracked(cur) {
+        Some(m) => (m.bounds.x.to_double(), m.bounds.y.to_double())
+        None => (0.0, 0.0)
+      }
+      None => (0.0, 0.0)
+    }
+  }
+  let sub_rect = fn() -> (Double, Double, Double, Double) {
+    guard node(sub_id.v) is Some(v) else { return (0.0, 0.0, 0.0, 0.0) }
+    let (ox, oy) = origin()
+    let (x, y, w, h) = v.placed_window_now()
+    (x + ox, y + oy, w, h)
+  }
+  let pointer = fn(v : view::View) -> (Double, Double) {
+    let (ox, oy) = origin()
+    let (vx, vy, _, _) = v.placed_window_now()
+    match v.pointer_here() {
+      Some((px, py)) => (ox + vx + px, oy + vy + py)
+      None => last_ptr.v
+    }
+  }
+  let place_row = fn(key : String) -> Unit {
+    guard node(main_id.v) is Some(mc) && node(rows.get(key)) is Some(r) else { return }
+    let rel = (r.placed_window_now().1 - mc.placed_window_now().1).max(0.0)
+    if (rel - row_y.untracked()).abs() > 0.5 { row_y.set(rel) }
+  }
+  let set_open = fn(key : String) -> Unit {
+    cancel()
+    if open.untracked() == key { return }
+    signals::batch(fn() {
+      if key != "" { place_row(key) }
+      sub_h.set(0.0)
+      open.set(key)
+    })
+  }
+  let shut = fn(shown : Bool) -> Bool {
+    let was = open.untracked()
+    by_keys.v = false
+    if was != "" { shut_at.v = match am.pointer_here() { Some(_) => Some(pointer(am)), None => None } }
+    set_open("")
+    if was != "" && node(rows.get(was)) is Some(r) { r.ask_focus(visible=shown) |> ignore }
+    was != ""
+  }
+  // (the pointer left the open card's row for another: the keys, if the card had them, go back to that row)
+  let drop_sub = fn() -> Unit {
+    if node(sub_id.v) is Some(v) && signals::untracked(fn() { v.focus_within() }) { shut(false) |> ignore } else { set_open("") }
+  }
+  let aimed = fn(row : view::View) -> Bool {
+    let from = last_ptr.v
+    last_ptr.v = pointer(row)
+    open.untracked() != "" && page_menu_aims(from, last_ptr.v, sub_rect())
+  }
+  MenuCascade::{
+    open, by_keys, main_h: signals::signal(0.0), sub_h, row_y, main_id, sub_id, sub_enter, rows,
+    track: fn() { let k = open.untracked(); if k != "" { place_row(k) } },
+    over_row: fn(row, key) {
+      if shut_at.v is Some(at) && at == pointer(row) { return }
+      shut_at.v = None
+      let aims = aimed(row)
+      on_row.v = key
+      in_sub.v = false
+      let now = open.untracked()
+      if now == key {
+        cancel()
+      } else if now != "" && !aims {
+        by_keys.v = false
+        set_open(key)
+      } else if now != "" || pending.v != key {
+        schedule(if now != "" { PAGE_MENU_AIM_MS } else { MENU_CASCADE_OPEN_MS }, fn() {
+          if on_row.v == key && !in_sub.v {
+            by_keys.v = false
+            set_open(key)
+          }
+        })
+        pending.v = key
+      }
+    },
+    over_other: fn(row) {
+      let aims = aimed(row)
+      on_row.v = "-"
+      in_sub.v = false
+      if open.untracked() == "" {
+        cancel()
+      } else if aims {
+        schedule(PAGE_MENU_AIM_MS, fn() { if on_row.v == "-" && !in_sub.v { drop_sub() } })
+      } else {
+        drop_sub()
+      }
+    },
+    over_sub: fn() {
+      in_sub.v = true
+      on_row.v = ""
+      cancel()
+    },
+    left: fn() {
+      on_row.v = ""
+      if pending.v != "" && open.untracked() == "" { cancel() }
+    },
+    show: fn(key, keys) {
+      cancel()
+      by_keys.v = keys
+      if open.untracked() != key { set_open(key) }
+      else if keys && sub_enter.v is Some(enter) { enter() }
+    },
+    shut,
+  }
+}
+
+/// Makes `row`, one of the menu's, the one that opens the card of `key`: resting on it, and → on it. (Its press is
+/// its maker's: `MenuCascade::show`.)
+fn MenuCascade::opens_by(self : MenuCascade, row : view::View, key : String) -> Unit {
+  self.rows[key] = row.id()
+  row.owns(fn() {
+    self.rows.remove(key)
+    if self.open.untracked() == key { (self.shut)(false) |> ignore }
+  }) |> ignore
+  row.on_pointer_moved(fn() { (self.over_row)(row, key) }) |> ignore
+  row.reacts(fn() { row.pointer_within() }, fn(inside : Bool) { if !inside { (self.left)() } }, at_start=false)
+  row.reacts(fn() { row.laid_size_told() }, fn(_) { (self.track)() }, at_start=true)
+  row.on_focused_key(fn(k) {
+    if k.mods != 0 || k.code != ui::key_code_right { return false }
+    (self.show)(key, true)
+    true
+  }) |> ignore
+}
+
+/// Follows `card`, the menu's own: its height, and the pointer going off it.
+fn MenuCascade::main_card(self : MenuCascade, card : view::View) -> Unit {
+  self.main_id.v = Some(card.id())
+  card.reacts(fn() { card.pointer_within() }, fn(inside : Bool) { if !inside { (self.left)() } }, at_start=false)
+  card.reacts(fn() { card.laid_size_told() }, fn(size) {
+    if size is Some((_, h)) && h > 0.0 {
+      if (h - self.main_h.untracked()).abs() > 0.5 { self.main_h.set(h) }
+      (self.track)()
+    }
+  }, at_start=true)
+}
+
+/// Whether `a` holds the whole of `b`.
+fn popup_holds(a : PopupRect, b : PopupRect) -> Bool {
+  a.x <= b.x && a.y <= b.y && a.x + a.w >= b.x + b.w && a.y + a.h >= b.y + b.h
+}
+
+/// Where the two cards stand, in the node that holds them, and how wide; whether the host's window has room for both.
+struct MenuCascadePlaces {
+  fits : () -> Bool
+  main_w : () -> Double
+  main_at : () -> (Double, Double)
+  sub_w : () -> Double
+  sub_at : () -> (Double, Double)
+}
+
+/// The cards' places in the host's popup (whose bounds are asked for through `update_bounds` as they change) or, with
+/// none, in a surface of `area_by`, where the menu's card is `inline_w` wide at `inline_at`. `sub_est` is how tall the
+/// open card is taken to be before it is first laid out.
+fn MenuCascade::places(
+  self : MenuCascade, am : view::View,
+  popup_state : Option[() -> Option[PopupMenuState]], update_bounds : Option[(PopupRect) -> Unit],
+  card_w : Int, sub_card_w : Int, shadow : Int,
+  sub_est : (String) -> Double, area_by : () -> (Double, Double),
+  inline_w : () -> Double, inline_at : () -> (Double, Double),
+) -> MenuCascadePlaces {
+  let sub_tall = fn() -> Double {
+    let h = self.sub_h.get()
+    if h > 0.0 { h } else { sub_est(self.open.get()) }
+  }
+  let layout = fn() -> Option[(PopupMenuState, MenuCascadeLayout)] {
+    guard popup_state is Some(cur) && cur() is Some(m) else { return None }
+    let mh = self.main_h.get()
+    let on = self.open.get() != ""
+    match menu_cascade_layout(m.area, m.anchor, card_w, if mh > 0.0 { mh.ceil().to_int() } else { (m.bounds.h - 2 * shadow).max(1) },
+      on, sub_card_w, if on { sub_tall().ceil().to_int() } else { 0 }, self.row_y.get().round().to_int(), shadow) {
+      Some(lay) => Some((m, lay))
+      None => None
+    }
+  }
+  // (both the bounds wanted and the ones the host has: a late answer to the ones before never leaves the window wide.
+  // A window made smaller waits for a frame without the card that is gone, which would show cut off)
+  if update_bounds is Some(send) {
+    let turn = signals::ref_new(0)
+    am.reacts(fn() {
+      match layout() {
+        Some((m, lay)) => Some((lay.bounds, m.bounds))
+        None => None
+      }
+    }, fn(told) {
+      turn.v += 1
+      guard told is Some((want, have)) else { return }
+      if want == have || !popup_holds(have, want) {
+        send(want)
+        return
+      }
+      let mine = turn.v
+      ui::after(am, MENU_CASCADE_SHRINK_MS, fn() { if turn.v == mine { send(want) } }) |> ignore
+    }, at_start=true)
+  }
+  let fits = fn() -> Bool {
+    match layout() {
+      Some((m, lay)) => popup_holds(m.bounds, lay.bounds)
+      None => true
+    }
+  }
+  let in_popup = fn(w : Int, m : PopupMenuState) -> Double { w.to_double().min((m.area.w - 2 * shadow).max(1).to_double()) }
+  let main_w = fn() -> Double { match layout() { Some((m, _)) => in_popup(card_w, m), None => inline_w() } }
+  let main_at = fn() -> (Double, Double) {
+    match layout() {
+      Some((m, lay)) => ((lay.main_card_x - m.bounds.x).to_double(), (lay.main_card_y - m.bounds.y).to_double())
+      None => inline_at()
+    }
+  }
+  let sub_w = fn() -> Double {
+    match layout() { Some((m, _)) => in_popup(sub_card_w, m), None => sub_card_w.to_double().min((area_by().0 - 16.0).max(0.0)) }
+  }
+  let sub_at = fn() -> (Double, Double) {
+    match layout() {
+      Some((m, lay)) => ((lay.sub_card_x - m.bounds.x).to_double(), (lay.sub_card_y - m.bounds.y).to_double())
+      None => {
+        let (w, h) = area_by()
+        let (mx, my) = main_at()
+        let sw = sub_w()
+        let right = mx + main_w() - PAGE_MENU_SUB_OVERLAP
+        let left = mx - sw + PAGE_MENU_SUB_OVERLAP
+        let x = if right + sw + 8.0 <= w { right } else if left >= 8.0 { left } else { (w - 8.0 - sw).max(8.0) }
+        (x, (my + self.row_y.get() - CTX_CARD_PAD).min(h - 8.0 - sub_tall()).max(8.0))
+      }
+    }
+  }
+  MenuCascadePlaces::{ fits, main_w, main_at, sub_w, sub_at }
+}
+
+/// The open card, in `am` over the menu's: `label_of` what it is called, `fill` makes its rows for a key (told how
+/// tall they may stand) and sets `sub_enter`. `own_window`: it stands in the host's popup, on the system's material as the
+/// menu's own card does, where the host lays it.
+fn MenuCascade::sub_card(
+  self : MenuCascade, am : view::View, store : SidebarStore, places : MenuCascadePlaces, max_h : () -> Double, shadow_room : Double,
+  label_of : (String) -> String, fill : (view::View, String) -> Unit, own_window~ : Bool = false,
+) -> Unit {
+  am.pick(fn() { self.open.get() }, at_once=true, fn(host : view::View, key : String) -> Unit {
+    if key == "" { return }
+    let unseen = sidebar_menu_unseen.untracked(host)
+    let _ = host
+    .over(true, edges=(Some(0.0), Some(0.0), None, None))
+    .width(fn() { Some((places.sub_w)()) })
+    .margin(fn() {
+      let (x, y) = (places.sub_at)()
+      (x, y, 0.0, 0.0)
+    })
+    .points(false)
+    // (a menu held back from being seen takes no press with its open card either)
+    .presses(fn() { !unseen() })
+    let _ = host.box(fn(card : view::View) -> Unit {
+      let me = card.id()
+      self.sub_id.v = Some(me)
+      self.sub_enter.v = None
+      card.owns(fn() {
+        if self.sub_id.v == Some(me) {
+          self.sub_id.v = None
+          self.sub_enter.v = None
+        }
+      }) |> ignore
+      let _ = card
+      .padding((CTX_CARD_PAD, CTX_CARD_PAD, CTX_CARD_PAD, CTX_CARD_PAD))
+      .rigid()
+      .cursor(view::Cursor::Arrow)
+      .on_press(fn() -> Unit { () })
+      .on_pointer_moved(self.over_sub)
+      .says(view::said(view::Role::Region, label=label_of(key)))
+      // (seen once the window has room for all of it, and from then on)
+      let seen = signals::signal(signals::untracked(places.fits))
+      if !seen.untracked() {
+        card.reacts(places.fits, fn(on : Bool) { if on { seen.set(true) } }, at_start=false)
+        ui::after(card, MENU_CASCADE_ROOM_MS, fn() { seen.set(true) }) |> ignore
+      }
+      card.alpha(fn() { if seen.get() { 1.0 } else { 0.0 } })
+      zan_menu_card_surface(card, fn() { lg::is_dark_in(card) }, own_window~, shown=fn() { seen.get() }, shadow_room~, side=true)
+      zan_menu_hue_ctx.provide_by(card, fn() { zan_menu_hue(store) })
+      card.reacts(fn() { card.pointer_within() }, fn(inside : Bool) { if inside { (self.over_sub)() } }, at_start=true)
+      card.reacts(fn() { card.laid_size_told() }, fn(size) {
+        if size is Some((_, h)) && h > 0.0 && (h - self.sub_h.untracked()).abs() > 0.5 { self.sub_h.set(h) }
+      }, at_start=true)
+      let _ = card.box(fn(wrap : view::View) -> Unit {
+        let _ = wrap.max_height(fn() { Some(max_h()) }).clips(true).rigid()
+        let _ = shell_ui::shell_scroll_box(wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
+          let _ = body.gap(CTX_ROW_GAP)
+          fill(body, key)
+        })
+      })
+      if self.by_keys.v && self.sub_enter.v is Some(enter) { enter() }
+    })
+  })
+}

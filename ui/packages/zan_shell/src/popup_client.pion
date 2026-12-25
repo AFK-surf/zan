@@ -35,7 +35,8 @@ pub struct PopupClient {
   presented : signals::Signal[Bool]
   surface : signals::Signal[Option[PopupMenuState]]
   sent_bounds : signals::Ref[Option[PopupRect]]
-  app_menu_escape : signals::Ref[Option[() -> Bool]]
+  // (the open menu's own Escape, by the node that holds it: true where it closed something of the menu's, not the menu)
+  app_menu_escape : signals::Ref[Option[(view::NodeId, () -> Bool)]]
 }
 
 fn PopupClient::new() -> PopupClient {
@@ -43,6 +44,14 @@ fn PopupClient::new() -> PopupClient {
     closing:signals::ref_new(None), closing_open:signals::signal(false), deleted_opener:signals::ref_new(None), focused:signals::ref_new(None),
     presented:signals::signal(false), surface:signals::signal(None), sent_bounds:signals::ref_new(None),
     app_menu_escape:signals::ref_new(None)}
+}
+
+/// `by`, a node of the open menu, takes the first Escape with `f`, till it goes: a menu's node let go after the next menu's
+/// is there leaves that one's in place.
+fn PopupClient::escape_by(self : PopupClient, by : view::View, f : () -> Bool) -> Unit {
+  let me = by.id()
+  self.app_menu_escape.v = Some((me, f))
+  by.owns(fn() { if self.app_menu_escape.v is Some((id, _)) && id == me { self.app_menu_escape.v = None } }) |> ignore
 }
 
 // Keep the native request observable until it closes or falls back to the sidebar.
@@ -467,7 +476,7 @@ fn SidebarStore::popup_key(self : SidebarStore, k : view::Key) -> Bool {
   if k.mods == 0 && k.code == ui::key_escape {
     if menu.kind == "app" || menu.kind == "siteControls" {
       match self.popup.app_menu_escape.v {
-        Some(h) => if h() { return true }
+        Some((_, h)) => if h() { return true }
         None => ()
       }
     }
