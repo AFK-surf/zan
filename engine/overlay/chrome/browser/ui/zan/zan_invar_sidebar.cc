@@ -4222,6 +4222,13 @@ void ZanInvarSidebar::PrefetchStoredFavicons(
   for (const auto& item : cached_folders_) {
     const auto* folder = item.GetIfDict();
     const auto* items = folder ? folder->FindList("items") : nullptr;
+    const bool is_live = folder && folder->FindDict("live");
+    // (a live folder's, without the entries taken out of it by hand)
+    base::ListValue live_items;
+    if (is_live) {
+      live_items = ShownLiveItems(*folder);
+      items = &live_items;
+    }
     if (!items || items->empty()) {
       continue;
     }
@@ -4235,7 +4242,7 @@ void ZanInvarSidebar::PrefetchStoredFavicons(
                      folder->FindBool("collapsed").value_or(false),
         .newly_expanded = id && previously_collapsed.contains(*id),
         .urls = {},
-        .is_live = folder->FindDict("live") != nullptr});
+        .is_live = is_live});
     entry.urls.reserve(items->size());
     for (const auto& child : *items) {
       entry.urls.push_back(read_url(child));

@@ -172,12 +172,85 @@ int main() {
   assert(NextLiveFetch({kNow + 1440 * kMinute, false}, kNow) ==
          kNow + 30 * kMinute);
 
+  // After a failure soon, then later each time; as ever once one is well.
+  int64_t before = 0;
+  for (const int64_t minutes : {2, 8, 32, 128, 240, 240}) {
+    LiveFolderRun failed{kNow, false, static_cast<int>(++before)};
+    assert(NextLiveFetch(failed, kNow) == kNow + minutes * kMinute);
+  }
+  assert(LiveFetchDelayMs(1'000'000) == 240 * kMinute);
+
+  // A few at once, those being fetched among them.
+  assert(LiveFetchesToStart(10, 0) == 3 && LiveFetchesToStart(10, 2) == 1);
+  assert(LiveFetchesToStart(10, 3) == 0 && LiveFetchesToStart(10, 5) == 0);
+  assert(LiveFetchesToStart(1, 0) == 1 && LiveFetchesToStart(0, 0) == 0);
+
+  // Written down only where something is new.
+  assert(!LiveFetchChanges(/*failed=*/false, /*was_failed=*/false, true));
+  assert(LiveFetchChanges(false, false, /*same_items=*/false));
+  assert(LiveFetchChanges(false, true, true));
+  assert(LiveFetchChanges(true, false, false));
+  assert(!LiveFetchChanges(true, true, false));
+
+  // What a feed says it is written in.
+  XmlDeclaration said =
+      ReadXmlDeclaration("<?xml version=\"1.0\" encoding=\"GBK\"?><rss/>");
+  assert(said.encoding == "GBK" && said.length == 36);
+  assert(ReadXmlDeclaration("<?xml version='1.0' encoding = 'Shift_JIS' ?>")
+             .encoding == "Shift_JIS");
+  said = ReadXmlDeclaration("<?xml version=\"1.0\"?><rss encoding=\"GBK\"/>");
+  assert(said.encoding.empty() && said.length == 21);
+  for (const char* none : {"", "<rss/>", "<?xml encoding=\"GBK\"",
+                           "\n<?xml encoding=\"GBK\"?>"}) {
+    said = ReadXmlDeclaration(none);
+    assert(said.encoding.empty() && said.length == 0);
+  }
+  assert(ReadXmlDeclaration("<?xml encoding=\"GBK?>").encoding.empty());
+
+  assert(IsBidiControl(0x202E) && IsBidiControl(0x2066) &&
+         IsBidiControl(0x200F));
+  assert(!IsBidiControl(u'a') && !IsBidiControl(0x200D) &&
+         !IsBidiControl(0x4E2D));
+
   // A fetch whose write is not in the record read again still counts.
   LiveFolderRun run = CarriedLiveRun(kNow - 60 * kMinute, LiveFolderRun{kNow, true});
   assert(run.tried_at == kNow && run.fetching);
   run = CarriedLiveRun(kNow, LiveFolderRun{0, false});
   assert(run.tried_at == kNow && !run.fetching);
+  assert(CarriedLiveRun(kNow, LiveFolderRun{0, false, 2}).failures == 2);
   run = CarriedLiveRun(kNow, std::nullopt);
   assert(run.tried_at == kNow && !run.fetching);
+
+  // With the system saying there is no connection, one that fails does not
+  // count, is tried again no sooner than the next is due, and is due at once
+  // when there is one.
+  run = {};
+  BeginLiveRun(run, kNow, /*offline=*/true);
+  assert(!NextLiveFetch(run, kNow));
+  assert(!EndLiveRun(run, /*failed=*/true, /*offline=*/true));
+  assert(run.failures == 0);
+  assert(NextLiveFetch(run, kNow) == kNow + 30 * kMinute);
+  run = CarriedLiveRun(0, run);
+  LiveRunOnline(run);
+  assert(NextLiveFetch(run, kNow) == kNow);
+  // (not again and again where the network says so of itself twice)
+  BeginLiveRun(run, kNow, false);
+  assert(EndLiveRun(run, true, false) && run.failures == 1);
+  LiveRunOnline(run);
+  assert(NextLiveFetch(run, kNow) == kNow + 2 * kMinute);
+  // After a failure that counted, no more often either.
+  BeginLiveRun(run, kNow, true);
+  assert(!EndLiveRun(run, true, true) && run.failures == 1);
+  assert(NextLiveFetch(run, kNow) == kNow + 30 * kMinute);
+  // The network came as it was being fetched.
+  BeginLiveRun(run, kNow, true);
+  LiveRunOnline(run);
+  assert(!NextLiveFetch(run, kNow));
+  assert(!EndLiveRun(run, true, false));
+  assert(NextLiveFetch(run, kNow) == kNow);
+  // The system was wrong: what comes through counts, and goes on so.
+  BeginLiveRun(run, kNow, true);
+  assert(EndLiveRun(run, false, true) && run.failures == 0 && !run.offline);
+  assert(NextLiveFetch(run, kNow) == kNow + 30 * kMinute);
   return 0;
 }
