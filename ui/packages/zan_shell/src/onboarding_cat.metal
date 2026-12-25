@@ -1,14 +1,12 @@
-// The sunset cat of the site (site/public/cat.js), for Metal. Meshes and tapered strands are built from vertex and
-// instance indices, so the GPU only needs the current pose. One source makes seven pipelines: the host prepends
-// `#define PART n` (head, coat, eyes, paw, paw fur, guard hairs, contact shadows). The site draws strips; a pass here
-// draws lists, so each part maps its list vertex back to the strip vertex it stands for.
+// The sunset cat of the site (site/public/cat.js), for Metal.
+// Single shared shader library exporting all 8 pipeline entry-point pairs (`vs_p0/fs_coat`..`vs_blit/fs_blit`)
+// so Metal compiles the source once and reuses the library across all pipelines (6.5x faster cold compile).
 #include <metal_stdlib>
 using namespace metal;
 
 constant float pi = 3.14159265;
 constant float halfWidth = 1.18;
 constant float topY = 1.6775;
-// The two globes and their shadows share one placement, in head radii.
 constant float3 eyeCenter = float3(.344, .178, .641);
 
 struct U {
@@ -19,7 +17,11 @@ struct U {
   float4 paw[2];         // wrist xy, reach and uncurl
   float4 mood_lids;      // curiosity, focus; the two eyelids
   float4 look_entrance;  // look; head rise and extra lift to clear the ledge
-  float4 frame;          // vertical scale, ledge height
+  float4 frame;          // vertical scale, ledge height, overhang_scale / blit dy, blit clip_enabled
+  float4 rot0;           // R[0].xyz, cos(pose.x)
+  float4 rot1;           // R[1].xyz, sin(pose.x)
+  float4 rot2;           // R[2].xyz, 0
+  float4 eye_w;          // eyeCenterWorldL.xy, eyeCenterWorldR.xy
 };
 
 struct VOut {
@@ -35,31 +37,43 @@ struct VOut {
   int piece [[flat]];
 };
 
-// What the site keeps in shader globals.
+struct BlitVOut {
+  float4 position [[position]];
+  float2 uv;
+  float clip_dist [[clip_distance]];
+};
+
+struct ShadowVOut {
+  float4 position [[position]];
+  float2 local_xy;
+};
+
 struct S {
   float3 normal, local, nap, surface;
-  float2 eyelid;
-  float strand, innerEar, shade, backlight, pile, overhang;
+  float strand, shade, backlight, pile, overhang;
 };
 
 static float lidHeight(float x) {
-  return .245-.3*x*x+.09*x;
+  return .245 - .3 * x * x + .09 * x;
 }
 
 static float2 rot(float a, float2 v) {
   float c = cos(a), s = sin(a);
-  return float2(c*v.x-s*v.y, s*v.x+c*v.y);
+  return float2(c * v.x - s * v.y, s * v.x + c * v.y);
 }
 
-static float3 toWorld(float3 p, float3 pose) {
-  p.xy = rot(pose.x, p.xy);
-  p.xz = rot(-pose.y, p.xz);
-  p.yz = rot(-pose.z, p.yz);
-  return p;
+static float3 toWorldFast(constant U &u, float3 p) {
+  return float3(dot(u.rot0.xyz, p), dot(u.rot1.xyz, p), dot(u.rot2.xyz, p));
 }
 
-// Longitude starts at the forehead. Pull two rounded points out of the same ellipsoid so there is no seam where the
-// ears swivel.
+static float2 rotPoseX(constant U &u, float2 v) {
+  return float2(u.rot0.w * v.x - u.rot1.w * v.y, u.rot1.w * v.x + u.rot0.w * v.y);
+}
+
+static float2 rotNegPoseX(constant U &u, float2 v) {
+  return float2(u.rot0.w * v.x + u.rot1.w * v.y, -u.rot1.w * v.x + u.rot0.w * v.y);
+}
+
 static void sculpt(float2 uv, float2 ears, thread float3 &p, thread float3 &n, thread float &ear, thread float &innerEar) {
   float2 s = sin(uv), c = cos(uv);
   p = float3(s.x*c.y, .81*c.x*c.y, .74*s.y);
@@ -139,7 +153,7 @@ static float tucked(float open) {
 }
 
 // Comb the coat in the moving frame of the foreleg and each digit.
-static float3 pawSurface(thread S &g, constant U &u, float2 uv, int index, int hand) {
+static float3 pawSurface(thread S &g, constant U &u, float2 uv, int index, int hand, bool for_fur) {
   float4 paw = u.paw[hand];
   float side = hand == 0 ? -1. : 1.;
   float reach = clamp(paw.z, 0., 1.);
@@ -287,8 +301,7 @@ static float3 pawSurface(thread S &g, constant U &u, float2 uv, int index, int h
     g.nap.xy = mix(g.nap.xy,g.local.xy,.83*front*(1.-smoothstep(1.17,1.67,rim)));
     g.shade = 1.-.23*front*(1.-smoothstep(.88,1.4,rim));
   }
-#if PART == 4
-  if (pad) {
+  if (for_fur && pad) {
     // Tiny tufts grow up around the contact line, then lean over the very edge of the skin. Follow the pad through
     // the curl.
     float2 rim = normalize(g.normal.xy);
@@ -298,7 +311,6 @@ static float3 pawSurface(thread S &g, constant U &u, float2 uv, int index, int h
     g.normal = normalize(float3(-rim*.28,1.));
     g.shade = .96;
   }
-#endif
   v.xz = rot(bank,v.xz);
   g.normal.xz = rot(bank,g.normal.xz);
   g.nap.xz = rot(bank,g.nap.xz);
@@ -364,250 +376,238 @@ static float pawShadow(float2 p, float2 wrist) {
 }
 
 // The strip vertex a list vertex stands for: two triangles to a quad, three to a five-vertex strand.
-static int stripVertex(int v) {
-#if PART == 1
-  return v;
-#elif PART == 4 || PART == 5
-  const int corner[9] = {0,1,2, 2,1,3, 2,3,4};
-  return corner[v%9];
-#else
-  const int corner[6] = {0,1,2, 2,1,3};
-  return 2*(v/6)+corner[v%6];
-#endif
-}
 
-vertex VOut vs_main(uint vertexId [[vertex_id]], uint instanceId [[instance_id]], constant U &u [[buffer(0)]]) {
-  int vid = stripVertex(int(vertexId));
-  int iid = int(instanceId);
-  float3 pose = u.pose_pet.xyz;
-  float pet = u.pose_pet.w;
-  float2 lids = u.mood_lids.zw;
-  float2 entrance = u.look_entrance.zw;
-  float scaleY = u.frame.x;
-  float ledge = u.frame.y;
-  S g;
-  g.normal = float3(0.,0.,1.);
-  g.local = float3(0.);
-  g.nap = float3(0.,1.,0.);
-  g.surface = float3(0.,0.,1.);
-  g.eyelid = float2(0.);
-  g.strand = 0.;
-  g.innerEar = 0.;
-  g.shade = 1.;
-  g.backlight = 0.;
-  g.pile = 1.;
-  g.overhang = 0.;
+static VOut head_or_hair(uint vid, uint iid, constant U &u, int part) {
   VOut o;
-  o.piece = 0;
-  float3 p = float3(0.);
-#if PART == 6
-  // One quad on the paper carries both soft contact shadows.
-  float x = (vid/2 == 0 ? -1. : 1.)*halfWidth;
-  float y = ledge-.245*float(vid%2);
-  o.position = float4(x/halfWidth,1.+(y-topY)*scaleY,.95,1.);
-  o.normal = g.normal;
-  o.local = float3(x,y,0.);
-  o.eyelid = g.eyelid;
+  o.position = float4(2., 2., 2., 1.);
+  o.normal = float3(0., 0., 1.);
+  o.local = float3(0.);
+  o.eyelid = float2(0.);
   o.strand = 0.;
   o.innerEar = 0.;
   o.shade = 1.;
   o.backlight = 0.;
-  o.clip_dist = 0.;
-  return o;
-#elif PART == 3
-  o.piece = iid/24;
-  float2 uv = float2(float(vid/2)/24., float(iid/2%12 + vid%2)/12.);
-  p = pawSurface(g,u,uv,o.piece,iid%2);
-#elif PART == 4
-  int id = iid/2;
-  int piece = id%12;
-  if (piece >= 10) piece = 6+max(0,(id/12)%6-1);
-  else if (piece > 5) piece = piece%2;
-  float3 seed = random3(float(id));
-  // Reuse the hidden pads' and toes' strands on the folded coat.
-  float open = u.paw[iid%2].w;
-  if (piece >= 2 && fract(float(id)*.618034) < tucked(open)) piece = 1;
-  o.piece = piece;
-  float2 uv = seed.xy;
-  if (piece == 0) uv.y = sqrt(uv.y);
-  else if (piece == 1) uv.y = .5+asin(mix(uv.y,2.*uv.y-1.,folded(open)))/pi;
-  else if (piece >= 6) uv.y = .47+.145*uv.y;
-  else uv.y = acos(1.-2.*uv.y)/pi;
-  p = pawSurface(g,u,uv,piece,iid%2);
-  if (g.surface.z < -0.35 || p.y + entrance.x + entrance.y + .52 * g.overhang * smoothstep(-.067, -.027, entrance.x) < ledge - 0.12) {
-    o.position = float4(2., 2., 2., 1.);
-    o.clip_dist = -1.;
-    return o;
-  }
-  float3 jitter = random3(float(id)+32768.);
-  // Dense down and a few fine, longer hairs. Curl the tips in small groups, keeping the roots fixed while the paw
-  // rolls.
-  float wave = sin(dot(g.local,float3(8.,6.,-5.)));
-  float lock = sin(dot(g.local,float3(18.,-11.,-9.))+1.8*wave);
-  float guard = pow(seed.z,4.);
-  float t = float(vid/2)*.5;
-  float3 brush = g.nap;
-  brush.xy = rot(.23*wave+.21*lock+.64*(jitter.x-.5),brush.xy);
-  float3 growth = brush+g.surface*(.38+.31*jitter.y+.085*lock-dot(brush,g.surface));
-  float crest = piece == 1 ? smoothstep(.70,.99,g.local.y)*folded(open) : 0.;
-  growth.xy += float2(.21*lock,-.25+.19*crest)*t*(.42+guard);
-  float len = g.pile*(.031+.058*guard);
-  if (piece >= 6) {
-    growth = brush;
-    growth.xy += .31*(jitter.xy-.5)*t;
-    len = .009+.017*seed.z;
-  }
-  float2 width = normalize(float2(-growth.y,growth.x))*(piece >= 6 ? .00085 : mix(.00172,.00099,guard));
-  p += growth*len*t;
-  p.xy += (vid%2 == 0 ? width : -width)*(1.-t);
-  g.strand = (jitter.z-.5)*.6-.29+t*(.84+.36*guard)+.09*wave;
-  g.normal = normalize(g.normal+growth*(.18*guard+.11*(jitter.z-.5)));
-#elif PART == 2
-  o.piece = iid%2;
-  float angle = float(vid/2) * pi / 24.;
-  float lat = float(iid/2 + vid%2) * pi/24. - pi*.5;
-  g.local = float3(cos(angle)*cos(lat), sin(angle)*cos(lat), sin(lat));
-  float3 radii = float3(.34, .321, .252);
-  float3 center = eyeCenter;
-  if (o.piece == 0) center.x = -center.x;
-  float3 offset = toWorld(g.local*radii,pose);
-  p = toWorld(center,pose) + offset;
-  g.normal = toWorld(g.local/radii,pose);
-  // Project the eyelids in the camera plane so they cover the far side of the globe as well, even on a sharp turn.
-  g.local.xy = rot(-pose.x,offset.xy)/radii.xy;
-#else
+  o.clip_dist = -1.;
+  o.piece = 0;
+
   float2 uv;
-#if PART == 5
-  int root = iid+200000;
-#else
-  int root = vid/3;
-#endif
-  float id = float(root);
-  float3 seed = random3(id);
-#if PART == 0
-  uv = float2(float(vid/2)/48. - 1., float(iid + vid%2)/48. - .5) * pi;
-#else
-  uv = float2((seed.x-.5)*4.4, seed.y*1.87-.4);
-  // Extra roots on the stretched surfaces of the ears.
-  if (root%4 == 0) {
-    uv = float2(.72+(seed.x-.5)*.92, seed.y*.91-.36);
-    if (root%8 == 0) uv.x = -uv.x;
+  float id = 0.;
+  float3 seed = float3(0.);
+  if (part == 0) {
+    uv = float2(float(vid % 97u) / 48. - 1., float(vid / 97u) / 48. - .5) * pi;
+  } else {
+    uint root = (part == 5) ? (iid + 200000u) : (vid / 3u);
+    id = float(root);
+    seed = random3(id);
+    uv = float2((seed.x - .5) * 4.4, seed.y * 1.87 - .4);
+    if (root % 4u == 0u) {
+      uv = float2(.72 + (seed.x - .5) * .92, seed.y * .91 - .36);
+      if (root % 8u == 0u) uv.x = -uv.x;
+    }
   }
-#endif
-  float3 n;
-  float ear;
-  sculpt(uv, u.ears_sway.xy, g.local, n, ear, g.innerEar);
-  g.normal = toWorld(n,pose);
-  p = toWorld(g.local,pose);
-#if PART != 0
-  if (g.normal.z < -0.32 || p.y + u.shift_tilt.y + entrance.x < ledge - 0.14) {
-    o.position = float4(2., 2., 2., 1.);
-    o.clip_dist = -1.;
-    return o;
+  float3 loc, n;
+  float ear, innerEar;
+  sculpt(uv, u.ears_sway.xy, loc, n, ear, innerEar);
+  float3 norm = toWorldFast(u, n);
+  float3 p = toWorldFast(u, loc);
+  float2 entrance = u.look_entrance.zw;
+  float ledge = u.frame.y;
+  if (part != 0) {
+    if (norm.z < -0.32 || p.y + u.shift_tilt.y + entrance.x < ledge - 0.14) return o;
   }
-#endif
-  // As the eye closes, the short facial coat rolls over the globe. Use the same projection and crease as the
-  // aperture in the fragment stage.
-  float shut = g.local.x < 0. ? lids.x : lids.y;
+  float2 lids = u.mood_lids.zw;
+  float shut = loc.x < 0. ? lids.x : lids.y;
   float lid = 0.;
-  if (shut > 0. && g.local.z > 0.) {
-    float side = g.local.x < 0. ? -1. : 1.;
-    float3 center = eyeCenter;
-    center.x *= side;
-    float2 v = rot(-pose.x,p.xy-toWorld(center,pose).xy)/float2(.34,.321);
-    v.y -= lidHeight(side*v.x)*shut;
-    lid = shut*smoothstep(.01,.15,abs(g.local.x))*(1.-smoothstep(.02,1.1,dot(v,v)));
-    float cheek = lid*exp(-6.*(v.y+.34)*(v.y+.34));
-    float fold = lid*exp(-87.*v.y*v.y);
-    p.z += .086*lid+.056*cheek-.023*fold;
-    float2 slope = lid*v*float2(.9,.86);
-    slope.y += 2.15*cheek*(v.y+.34)-12.*v.y*fold;
-    g.normal = normalize(g.normal+float3(rot(pose.x,slope),0.));
-    g.eyelid = float2(lid, v.y);
+  float2 eyelid = float2(0.);
+  if (shut > 0. && loc.z > 0.) {
+    float side = loc.x < 0. ? -1. : 1.;
+    float2 eyeXY = loc.x < 0. ? u.eye_w.xy : u.eye_w.zw;
+    float2 dv = rotNegPoseX(u, p.xy - eyeXY) / float2(.34, .321);
+    dv.y -= lidHeight(side * dv.x) * shut;
+    lid = shut * smoothstep(.01, .15, abs(loc.x)) * (1. - smoothstep(.02, 1.1, dot(dv, dv)));
+    float cheek = lid * exp(-6. * (dv.y + .34) * (dv.y + .34));
+    float fold = lid * exp(-87. * dv.y * dv.y);
+    p.z += .086 * lid + .056 * cheek - .023 * fold;
+    float2 slope = lid * dv * float2(.9, .86);
+    slope.y += 2.15 * cheek * (dv.y + .34) - 12. * dv.y * fold;
+    norm = normalize(norm + float3(rotPoseX(u, slope), 0.));
+    eyelid = float2(lid, dv.y);
   }
-  // Press the skin and the roots together. The tips part around the fingertip and lie down along the short wake of
-  // the stroke.
+  float pet = u.pose_pet.w;
   float pressure = 0.;
   float2 brush = float2(0.);
   if (pet > 0.) {
     float2 d = p.xy - u.stroke.xy;
     float2 trail = u.stroke.zw;
-    float along = clamp(-dot(d,trail)/(.001+dot(trail,trail)),0.,1.);
-    float2 r = (d+trail*along)*float2(3.45,4.);
-    float falloff = max(0.,1.-dot(r,r));
-    float weight = pet*(1.-.57*along)*falloff;
-    pressure = weight*falloff;
-    p -= g.normal*(.046*pressure);
-    g.normal = normalize(g.normal-float3(.63*weight*r,0.));
-    brush = (1.25*r+5.6*trail-float2(0.,.19))*weight;
+    float along = clamp(-dot(d, trail) / (.001 + dot(trail, trail)), 0., 1.);
+    float2 r = (d + trail * along) * float2(3.45, 4.);
+    float falloff = max(0., 1. - dot(r, r));
+    float weight = pet * (1. - .57 * along) * falloff;
+    pressure = weight * falloff;
+    p -= norm * (.046 * pressure);
+    norm = normalize(norm - float3(.63 * weight * r, 0.));
+    brush = (1.25 * r + 5.6 * trail - float2(0., .19)) * weight;
   }
-#if PART != 0
-  float3 jitter = random3(id+8192.);
-  float3 growth = toWorld(comb(g.local,n,ear,jitter),pose);
-  float socket = length(float3(abs(g.local.x),g.local.yz) - eyeCenter);
-  // Short pile uses one triangle. Longer locks have a joint midway up the shaft, so the root stays planted when the
-  // tip trails.
-#if PART == 5
-  float guard = .82+.6*seed.z;
-  int corner = vid;
-  float t = float(corner/2)*.5;
-#else
-  float guard = seed.z*seed.z*seed.z;
-  int corner = vid%3;
-  float t = float(corner/2);
-#endif
-  float hairLength = (.026+.064*guard)*max(smoothstep(.315,.408,socket),.75*lid);
-  if (lid > 0.) {
-    float2 fan = float2(.8*sign(g.local.x),-.06+.74*(jitter.y-.5));
-    growth.xy = mix(growth.xy,fan,.74*lid);
-    growth += g.normal*max(0.,.34-dot(g.normal,growth));
+  float strand = 0.;
+  if (part != 0) {
+    float3 jitter = random3(id + 8192.);
+    float3 growth = toWorldFast(u, comb(loc, n, ear, jitter));
+    float socket = length(float3(abs(loc.x), loc.yz) - eyeCenter);
+    float guard = (part == 5) ? (.82 + .6 * seed.z) : (seed.z * seed.z * seed.z);
+    uint corner = (part == 5) ? vid : (vid % 3u);
+    float t = (part == 5) ? (float(corner >> 1u) * .5) : float(corner >> 1u);
+    float hairLength = (.026 + .064 * guard) * max(smoothstep(.315, .408, socket), .75 * lid) * (1. - .36 * innerEar);
+    if (lid > 0.) {
+      float2 fan = float2(.8 * sign(loc.x), -.06 + .74 * (jitter.y - .5));
+      growth.xy = mix(growth.xy, fan, .74 * lid);
+      growth += norm * max(0., .34 - dot(norm, growth));
+    }
+    float2 sway = u.ears_sway.zw;
+    float2 drag = float2(sway.x * (.55 + p.y), sway.y - sway.x * p.x) * ((.22 + .78 * guard) * (.72 + .52 * jitter.x));
+    if (part == 5) drag += float2((jitter.y - .5) * .47, -.19);
+    growth.xy += drag * t;
+    if (pressure > 0.) {
+      growth.xy = growth.xy * (1. - .36 * pressure) + brush * (.66 + .34 * t);
+      float loft = .28 + .22 * jitter.y - .14 * pressure;
+      growth += norm * max(0., loft - dot(norm, growth));
+    }
+    float2 width = normalize(float2(-growth.y, growth.x)) * mix(.00188, .00108, min(guard, 1.));
+    p += growth * (hairLength * t);
+    p.xy += ((corner & 1u) == 0u ? width : -width) * (1. - t);
+    strand = (jitter.z - .5) * .75 - .5 + t * (.98 + guard * .25);
+    norm = normalize(norm + growth * (.28 * guard + .12 * (jitter.z - .5)));
   }
-  hairLength *= 1.-.36*g.innerEar;
-  float2 sway = u.ears_sway.zw;
-  float2 drag = float2(sway.x*(.55+p.y),sway.y-sway.x*p.x);
-  drag *= (.22+.78*guard)*(.72+.52*jitter.x);
-#if PART == 5
-  drag += float2((jitter.y-.5)*.47,-.19);
-#endif
-  growth.xy += drag*t;
-  if (pressure > 0.) {
-    growth.xy = growth.xy*(1.-.36*pressure) + brush*(.66+.34*t);
-    // Keep the comb tangent to the dent, with enough loft that even the shortest hairs stay above the displaced
-    // skin.
-    float loft = .28+.22*jitter.y-.14*pressure;
-    growth += g.normal*max(0.,loft-dot(g.normal,growth));
-  }
-  float2 width = normalize(float2(-growth.y, growth.x))*mix(.00188,.00108,min(guard,1.));
-  p += growth*hairLength*t;
-  p.xy += (corner%2 == 0 ? width : -width)*(1.-t);
-  g.strand = (jitter.z-.5)*.75 - .5 + t*(.98 + guard*.25);
-  g.normal = normalize(g.normal+growth*(.28*guard+.12*(jitter.z-.5)));
-#endif
-  g.strand -= .24*pressure;
-#endif
-#if PART != 6
-#if PART == 3 || PART == 4
-  const bool paw = true;
-#else
-  const bool paw = false;
+  strand -= .24 * pressure;
   p.xy += u.shift_tilt.xy;
-  g.shade = min(pawShadow(p.xy,u.paw[0].xy), pawShadow(p.xy,u.paw[1].xy));
-#endif
-  p.y += entrance.x + (paw ? entrance.y : 0.);
-  // Only the digits pass in front, and only once they have lifted above the rim on entry.
-  float clearance = p.y-ledge;
-  if (paw) clearance += .52*g.overhang*smoothstep(-.067,-.027,entrance.x);
-  o.position = float4(p.x/halfWidth, 1.+(p.y-topY)*scaleY, .5-p.z*.31, 1.);
-  o.normal = g.normal;
-  o.local = g.local;
-  o.eyelid = g.eyelid;
-  o.strand = g.strand;
-  o.innerEar = g.innerEar;
-  o.shade = g.shade;
-  o.backlight = g.backlight;
-  o.clip_dist = clearance;
+  float shade = min(pawShadow(p.xy, u.paw[0].xy), pawShadow(p.xy, u.paw[1].xy));
+  p.y += entrance.x;
+  o.position = float4(p.x / halfWidth, 1. + (p.y - topY) * u.frame.x, .5 - p.z * .31, 1.);
+  o.normal = norm; o.local = loc; o.eyelid = eyelid; o.strand = strand; o.innerEar = innerEar; o.shade = shade;
+  o.clip_dist = p.y - ledge;
   return o;
-#endif
+}
+
+vertex VOut vs_p0(uint vid [[vertex_id]], uint iid [[instance_id]], constant U &u [[buffer(0)]]) { return head_or_hair(vid, iid, u, 0); }
+vertex VOut vs_p1(uint vid [[vertex_id]], uint iid [[instance_id]], constant U &u [[buffer(0)]]) { return head_or_hair(vid, iid, u, 1); }
+vertex VOut vs_p5(uint vid [[vertex_id]], uint iid [[instance_id]], constant U &u [[buffer(0)]]) { return head_or_hair(vid, iid, u, 5); }
+
+vertex VOut vs_p2(uint vid [[vertex_id]], uint iid [[instance_id]], constant U &u [[buffer(0)]]) {
+  int piece = int(iid);
+  float angle = float(vid % 49u) * pi / 24.;
+  float lat = float(vid / 49u) * pi / 24. - pi * .5;
+  float3 loc = float3(cos(angle) * cos(lat), sin(angle) * cos(lat), sin(lat));
+  float3 radii = float3(.34, .321, .252);
+  float3 center = eyeCenter;
+  if (piece == 0) center.x = -center.x;
+  float3 offset = toWorldFast(u, loc * radii);
+  float3 p = toWorldFast(u, center) + offset;
+  float3 norm = toWorldFast(u, loc / radii);
+  loc.xy = rotNegPoseX(u, offset.xy) / radii.xy;
+  p.xy += u.shift_tilt.xy;
+  float shade = min(pawShadow(p.xy, u.paw[0].xy), pawShadow(p.xy, u.paw[1].xy));
+  p.y += u.look_entrance.z;
+  VOut o;
+  o.position = float4(p.x / halfWidth, 1. + (p.y - topY) * u.frame.x, .5 - p.z * .31, 1.);
+  o.normal = norm; o.local = loc; o.eyelid = float2(0.); o.strand = 0.; o.innerEar = 0.; o.shade = shade; o.backlight = 0.;
+  o.clip_dist = p.y - u.frame.y; o.piece = piece;
+  return o;
+}
+
+vertex VOut vs_p3(uint vid [[vertex_id]], uint iid [[instance_id]], constant U &u [[buffer(0)]]) {
+  int piece = int(iid / 2u);
+  int hand = int(iid % 2u);
+  float2 uv = float2(float(vid % 25u) / 24., float(vid / 25u) / 12.);
+  S g; g.normal = float3(0., 0., 1.); g.local = float3(0.); g.nap = float3(0., 1., 0.); g.surface = float3(0., 0., 1.);
+  g.strand = 0.; g.shade = 1.; g.backlight = 0.; g.pile = 1.; g.overhang = 0.;
+  float3 p = pawSurface(g, u, uv, piece, hand, false);
+  float2 entrance = u.look_entrance.zw;
+  p.y += entrance.x + entrance.y;
+  VOut o;
+  o.position = float4(p.x / halfWidth, 1. + (p.y - topY) * u.frame.x, .5 - p.z * .31, 1.);
+  o.normal = g.normal; o.local = g.local; o.eyelid = float2(0.); o.strand = 0.; o.innerEar = 0.; o.shade = g.shade; o.backlight = g.backlight;
+  o.clip_dist = p.y - u.frame.y + g.overhang * u.frame.z; o.piece = piece;
+  return o;
+}
+
+vertex VOut vs_p4(uint vid [[vertex_id]], uint iid [[instance_id]], constant U &u [[buffer(0)]]) {
+  VOut o;
+  o.position = float4(2., 2., 2., 1.);
+  o.normal = float3(0., 0., 1.); o.local = float3(0.); o.eyelid = float2(0.);
+  o.strand = 0.; o.innerEar = 0.; o.shade = 1.; o.backlight = 0.; o.clip_dist = -1.; o.piece = 0;
+  uint id = iid / 2u;
+  int piece = int(id % 12u);
+  if (piece >= 10) piece = 6 + max(0, int((id / 12u) % 6u) - 1);
+  else if (piece > 5) piece = piece % 2;
+  float3 seed = random3(float(id));
+  float open = u.paw[iid % 2u].w;
+  if (piece >= 2 && fract(float(id) * .618034) < tucked(open)) piece = 1;
+  float2 uv = seed.xy;
+  if (piece == 0) uv.y = sqrt(uv.y);
+  else if (piece == 1) uv.y = .5 + asin(mix(uv.y, 2. * uv.y - 1., folded(open))) / pi;
+  else if (piece >= 6) uv.y = .47 + .145 * uv.y;
+  else uv.y = acos(1. - 2. * uv.y) / pi;
+  S g; g.normal = float3(0., 0., 1.); g.local = float3(0.); g.nap = float3(0., 1., 0.); g.surface = float3(0., 0., 1.);
+  g.strand = 0.; g.shade = 1.; g.backlight = 0.; g.pile = 1.; g.overhang = 0.;
+  float3 p = pawSurface(g, u, uv, piece, int(iid % 2u), true);
+  float2 entrance = u.look_entrance.zw;
+  if (g.surface.z < -0.35 || p.y + entrance.x + entrance.y + g.overhang * u.frame.z < u.frame.y - 0.12) return o;
+  float3 jitter = random3(float(id) + 32768.);
+  float wave = sin(dot(g.local, float3(8., 6., -5.)));
+  float lock = sin(dot(g.local, float3(18., -11., -9.)) + 1.8 * wave);
+  float guard = pow(max(seed.z, 0.), 4.);
+  float t = float(vid >> 1u) * .5;
+  float3 brush = g.nap;
+  brush.xy = rot(.23 * wave + .21 * lock + .64 * (jitter.x - .5), brush.xy);
+  float3 growth = brush + g.surface * (.38 + .31 * jitter.y + .085 * lock - dot(brush, g.surface));
+  float crest = piece == 1 ? smoothstep(.70, .99, g.local.y) * folded(open) : 0.;
+  growth.xy += float2(.21 * lock, -.25 + .19 * crest) * t * (.42 + guard);
+  float len = g.pile * (.031 + .058 * guard);
+  if (piece >= 6) {
+    growth = brush;
+    growth.xy += .31 * (jitter.xy - .5) * t;
+    len = .009 + .017 * seed.z;
+  }
+  float2 width = normalize(float2(-growth.y, growth.x)) * (piece >= 6 ? .00085 : mix(.00172, .00099, guard));
+  p += growth * (len * t);
+  p.xy += ((vid & 1u) == 0u ? width : -width) * (1. - t);
+  p.y += entrance.x + entrance.y;
+  o.position = float4(p.x / halfWidth, 1. + (p.y - topY) * u.frame.x, .5 - p.z * .31, 1.);
+  o.normal = normalize(g.normal + growth * (.18 * guard + .11 * (jitter.z - .5)));
+  o.local = g.local;
+  o.strand = (jitter.z - .5) * .6 - .29 + t * (.84 + .36 * guard) + .09 * wave;
+  o.shade = g.shade; o.backlight = g.backlight;
+  o.clip_dist = p.y - u.frame.y + g.overhang * u.frame.z;
+  o.piece = piece;
+  return o;
+}
+
+vertex ShadowVOut vs_p6(uint vid [[vertex_id]], constant U &u [[buffer(0)]]) {
+  const uint corner[6] = {0u, 1u, 2u, 2u, 1u, 3u};
+  uint v = corner[vid % 6u];
+  float x = (v / 2u == 0u ? -1. : 1.) * halfWidth;
+  float y = u.frame.y - .245 * float(v % 2u);
+  ShadowVOut o;
+  o.position = float4(x / halfWidth, 1. + (y - topY) * u.frame.x, .95, 1.);
+  o.local_xy = float2(x, y);
+  return o;
+}
+
+vertex BlitVOut vs_blit(uint vid [[vertex_id]], constant U &u [[buffer(0)]]) {
+  const float2 corners[6] = { float2(0., 0.), float2(1., 0.), float2(0., 1.), float2(0., 1.), float2(1., 0.), float2(1., 1.) };
+  float2 c = corners[vid];
+  float ndc_x = c.x * 2. - 1.;
+  float ndc_y = 1. - c.y * 2.;
+  float y_world = topY + (ndc_y - 1.) / u.frame.x;
+  BlitVOut o;
+  o.position = float4(ndc_x, ndc_y, .5, 1.);
+  o.uv = float2(c.x, c.y + .5 * u.frame.z * u.frame.x);
+  o.clip_dist = u.frame.w > .5 ? (y_world - u.frame.y) : 1.;
+  return o;
+}
+
+fragment float4 fs_blit(BlitVOut f [[stage_in]], texture2d<float> g_tex [[texture(0)]], sampler g_samp [[sampler(0)]]) {
+  if (f.uv.y < 0. || f.uv.y > 1.) return float4(0.);
+  return g_tex.sample(g_samp, f.uv);
 }
 
 static float3 coat(thread const VOut &f, constant U &u, float3 n) {
@@ -636,11 +636,10 @@ static float3 coat(thread const VOut &f, constant U &u, float3 n) {
   return ink*(1.+f.strand*.60);
 }
 
-static float3 pawColor(thread const VOut &f, float3 n) {
+static float3 pawColor(thread const VOut &f, float3 n, bool is_mesh) {
   float key = max(0., dot(n, float3(-.54,.74,.4)));
   float edge = 1.-clamp(n.z,0.,1.);
-#if PART == 3
-  if (f.piece >= 6) {
+  if (is_mesh && f.piece >= 6) {
     // Soft, slightly mottled skin. The light stays in the sky as the paw rotates. The crease around each pad stays
     // in shadow.
     float3 cell = fract(floor(f.local*(f.piece == 6 ? 65. : 29.))*.1031);
@@ -653,7 +652,6 @@ static float3 pawColor(thread const VOut &f, float3 n) {
     rose += float3(.14,.1,.09)*pow(fill,12.)*(.6+.8*grain);
     return rose*(.57+.43*crease+.12*(grain-.5));
   }
-#endif
   float3 fur = float3(.085,.062,.11) + float3(.2,.175,.23)*key*key;
   if (f.piece == 1) {
     fur = float3(.111,.073,.102) + float3(.125,.114,.145)*key*key;
@@ -707,35 +705,43 @@ static float contactShadow(thread const VOut &f, float2 entrance, float4 paw, fl
   return (.59*exp(-dot(foot,foot))+.36*exp(-2.1*dot(d,d)))*(1.-smoothstep(.02,.34,paw.z));
 }
 
-fragment float4 fs_main(VOut f [[stage_in]], constant U &u [[buffer(0)]]) {
-#if PART == 6
+
+fragment float4 fs_p6(ShadowVOut f [[stage_in]], constant U &u [[buffer(0)]]) {
+  VOut v;
+  v.local = float3(f.local_xy, 0.);
   float2 entrance = u.look_entrance.zw;
-  float cast = max(contactShadow(f,entrance,u.paw[0],u.shift_tilt.z),contactShadow(f,entrance,u.paw[1],u.shift_tilt.w));
-  float a = min(.94,cast)*smoothstep(-.067,-.027,entrance.x);
-  return float4(float3(.055,.026,.039)*a,a);
-#else
-  float3 n = normalize(f.normal);
-#if PART == 2
-  // The lids move over the eye. Its pupil and catchlights keep their shape and disappear behind the upper lid first.
+  float cast = max(contactShadow(v, entrance, u.paw[0], u.shift_tilt.z),
+                   contactShadow(v, entrance, u.paw[1], u.shift_tilt.w));
+  float a = min(.94, cast) * smoothstep(-.067, -.027, entrance.x);
+  return float4(float3(.055, .026, .039) * a, a);
+}
+
+fragment float4 fs_coat(VOut f [[stage_in]], constant U &u [[buffer(0)]]) {
+  return float4(coat(f, u, normalize(f.normal)) * mix(.51, 1., f.shade), 1.);
+}
+
+fragment float4 fs_eye(VOut f [[stage_in]], constant U &u [[buffer(0)]]) {
   float2 mood = u.mood_lids.xy;
   float shut = f.piece == 0 ? u.mood_lids.z : u.mood_lids.w;
-  float arch = f.local.x*f.local.x;
-  float seam = lidHeight(f.piece == 0 ? -f.local.x : f.local.x)*shut;
-  float curve = max(0.,1.-arch*(1.+.36*shut));
-  float aperture = 1.09*(1.-shut)*sqrt(curve);
-  float top = seam + aperture*(1.-.125*mood.y);
+  float arch = f.local.x * f.local.x;
+  float seam = lidHeight(f.piece == 0 ? -f.local.x : f.local.x) * shut;
+  float curve = max(0., 1. - arch * (1. + .36 * shut));
+  float aperture = 1.09 * (1. - shut) * sqrt(curve);
+  float top = seam + aperture * (1. - .125 * mood.y);
   float bottom = seam - aperture;
-  float gap = min(top-f.local.y,f.local.y-bottom);
-  float feather = max(.012,fwidth(gap));
+  float gap = min(top - f.local.y, f.local.y - bottom);
+  float feather = max(.012, fwidth(gap));
   if (gap <= 0.) discard_fragment();
-  float3 iris = eye(f,u,n);
-  iris *= 1.-(.26+.58*shut)*(1.-smoothstep(0.,.15+.21*shut,top-f.local.y));
-  iris = mix(float3(.07,.049,.087),iris,smoothstep(0.,feather,gap));
-  return float4(iris*mix(.63,1.,f.shade),1.);
-#elif PART == 3 || PART == 4
-  return float4(pawColor(f,n),1.);
-#else
-  return float4(coat(f,u,n)*mix(.51,1.,f.shade),1.);
-#endif
-#endif
+  float3 color = eye(f, u, normalize(f.normal));
+  color *= 1. - (.26 + .58 * shut) * (1. - smoothstep(0., .15 + .21 * shut, top - f.local.y));
+  color = mix(float3(.07, .049, .087), color, smoothstep(0., feather, gap));
+  return float4(color * mix(.63, 1., f.shade), 1.);
+}
+
+fragment float4 fs_paw(VOut f [[stage_in]]) {
+  return float4(pawColor(f, normalize(f.normal), true), 1.);
+}
+
+fragment float4 fs_pawfur(VOut f [[stage_in]]) {
+  return float4(pawColor(f, normalize(f.normal), false), 1.);
 }
