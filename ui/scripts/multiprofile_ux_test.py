@@ -3313,6 +3313,10 @@ struct GURL {
   const std::string& spec() const { return s; }
 };
 """ + stubs.COPY_URL_CONTENTS + r"""
+inline std::optional<std::string> DrmTabVisibleUrl(content::WebContents*) {
+  return std::nullopt;
+}
+
 struct TabStripModel {
   content::WebContents* wc = nullptr;
   content::WebContents* GetActiveWebContents() const { return wc; }

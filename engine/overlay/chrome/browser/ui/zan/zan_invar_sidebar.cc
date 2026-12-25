@@ -1699,7 +1699,19 @@ void ZanInvarSidebar::TellPinnedRow(const std::string& profile_id,
     return;
   }
   const TabPlacement& placement = it->second;
-  const std::string& url = wc->GetVisibleURL().spec();
+  const base::DictValue* drm = entry.FindDict("drm");
+  const bool in_drm_container =
+      drm && drm->FindBool("inContainer").value_or(false);
+  const std::string* entry_url =
+      in_drm_container ? entry.FindString("url") : nullptr;
+  const std::string* entry_title =
+      in_drm_container ? entry.FindString("title") : nullptr;
+  const std::string wc_url = wc->GetVisibleURL().spec();
+  const std::string wc_title = base::UTF16ToUTF8(wc->GetTitle());
+  const DrmPinnedPageSource page_src = ResolveDrmPinnedPageSource(
+      in_drm_container, entry_url ? *entry_url : std::string_view(),
+      entry_title ? *entry_title : std::string_view(), wc_url, wc_title);
+  const std::string url(page_src.url);
   // (asleep and to wake at its pin, the row already is the pin's)
   const bool to_pin = placement.reset_from_url == url;
   if (to_pin) {
@@ -1708,10 +1720,9 @@ void ZanInvarSidebar::TellPinnedRow(const std::string& profile_id,
   if (const base::DictValue* pin = FindPin(placement.pin_id)) {
     const std::string* name = pin->FindString("name");
     const std::string* title = pin->FindString("title");
-    const std::string page = base::UTF16ToUTF8(wc->GetTitle());
     entry.Set("title", std::string(PinnedRowTitle(
                            name ? *name : std::string_view(),
-                           title ? *title : std::string_view(), page,
+                           title ? *title : std::string_view(), page_src.title,
                            to_pin || url == placement.pinned_url)));
     if (const int row = PinRowId(profile_id, placement.pin_id);
         held_back_rows_.contains(row)) {
@@ -5075,8 +5086,20 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   if (method == "drmPromptDecision" || method == "drmSwitchToChromium" ||
       method == "drmRequestContainer") {
     TabStripModel* active_model = active_browser->GetTabStripModel();
-    content::WebContents* wc =
-        active_model ? active_model->GetActiveWebContents() : nullptr;
+    content::WebContents* wc = nullptr;
+    if (params.Find("tabId") != nullptr) {
+      const std::optional<int> tab_id = params.FindInt("tabId");
+      const auto idx =
+          (active_model && tab_id) ? FindTabIndexById(active_model, *tab_id)
+                                   : std::nullopt;
+      if (!idx) {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      }
+      wc = active_model->GetWebContentsAt(*idx);
+    } else {
+      wc = active_model ? active_model->GetActiveWebContents() : nullptr;
+    }
     auto* helper = wc ? ZanDrmTabHelper::FromWebContents(wc) : nullptr;
     if (!helper) {
       Reply(reply_surface_id, req_id, false, base::Value("drm_inactive"));
@@ -5093,7 +5116,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         Reply(reply_surface_id, req_id, false, base::Value("invalid_prompt"));
         return;
       }
-      helper->OnPromptDecision(*choice, *prompt_id);
+      if (!helper->OnPromptDecision(*choice, *prompt_id)) {
+        Reply(reply_surface_id, req_id, false, base::Value("stale_prompt"));
+        return;
+      }
     } else if (method == "drmSwitchToChromium") {
       helper->OnUserSwitchToChromium();
     } else {
@@ -11607,14 +11633,14 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
           entry.Set("spaceId", active_space_id_);
         }
         PopulateTabMeta(wc, entry);
-        if (model->IsTabPinned(i)) {
-          TellPinnedRow(active_profile_id, tab_id, wc, i == active_index, entry);
-        }
         std::string effective_url = url;
         bool effective_back = chrome::CanGoBack(wc);
         bool effective_fwd = chrome::CanGoForward(wc);
         ApplyDrmTabSnapshot(wc, entry, effective_url, effective_back,
                             effective_fwd, i == active_index, active_drm);
+        if (model->IsTabPinned(i)) {
+          TellPinnedRow(active_profile_id, tab_id, wc, i == active_index, entry);
+        }
         if (i == active_index) {
           active_tab_id = tab_id;
           active_url = effective_url;

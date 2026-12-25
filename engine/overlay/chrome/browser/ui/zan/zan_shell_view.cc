@@ -391,7 +391,8 @@ void ZanShellView::CopyCurrentUrl(base::OnceCallback<void(bool)> done) {
         finish(false);
         return;
       }
-      const GURL& visible = wc->GetVisibleURL();
+      const std::optional<std::string> drm_url = DrmTabVisibleUrl(wc);
+      const GURL visible = drm_url ? GURL{*drm_url} : wc->GetVisibleURL();
       const GURL& url =
           visible.is_valid() ? visible : wc->GetLastCommittedURL();
       if (url.is_valid() && !url.IsAboutBlank() &&

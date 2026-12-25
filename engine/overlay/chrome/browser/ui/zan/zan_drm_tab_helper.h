@@ -111,8 +111,8 @@ class ZanDrmTabHelper final
   void OnEmePlaybackFailure(uint64_t s) {
     if (controller_) controller_->OnEmePlaybackFailure(s);
   }
-  void OnPromptDecision(DrmPromptChoice c, uint64_t id) {
-    if (controller_) controller_->OnPromptDecision(c, id);
+  bool OnPromptDecision(DrmPromptChoice c, uint64_t id) {
+    return controller_ && controller_->OnPromptDecision(c, id);
   }
   void OnUserSwitchToChromium() {
     if (controller_) controller_->OnUserSwitchToChromium();
@@ -179,6 +179,8 @@ class ZanDrmTabHelper final
   friend class content::WebContentsUserData<ZanDrmTabHelper>;
   explicit ZanDrmTabHelper(content::WebContents* contents);
   void OnPrefsChanged();
+  void SyncZoomFromWebContents();
+  void NotifyRuntimeUnavailable();
   void OnActivationTimeoutFired(uint64_t generation);
   void RefreshSnapshot();
   DrmInFlightNavTracker nav_tracker_;

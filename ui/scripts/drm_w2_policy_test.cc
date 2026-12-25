@@ -8,7 +8,11 @@
 #include <string>
 
 #include "chrome/browser/ui/zan/zan_drm_invar_surface_policy.h"
+#include "chrome/browser/ui/zan/zan_drm_tab_controller.h"
 #include "chrome/browser/ui/zan/zan_drm_w2_policy.h"
+#undef min
+#undef max
+#include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 
 namespace {
@@ -248,6 +252,118 @@ void TestWindowDetachDoesNotPoisonStateMachine() {
         DrmTabActionKind::kActivateContainer);
 }
 
+void TestLazyWinDrmAvailability() {
+  CHECK(!zan::IsWinDrmInvarCandidateAvailable(false, false, false, false));
+  CHECK(!zan::IsWinDrmInvarCandidateAvailable(false, true, true, true));
+  CHECK(zan::IsWinDrmInvarCandidateAvailable(true, false, false, false));
+  CHECK(!zan::IsWinDrmInvarCandidateAvailable(true, true, false, false));
+  CHECK(!zan::IsWinDrmInvarCandidateAvailable(true, true, true, false));
+  CHECK(!zan::IsWinDrmInvarCandidateAvailable(true, true, false, true));
+  CHECK(zan::IsWinDrmInvarCandidateAvailable(true, true, true, true));
+}
+
+void TestPinnedRowCustomTitlePreservedInContainer() {
+  const auto normal = zan::ResolveDrmPinnedPageSource(
+      false, "https://netflix.com/watch/1", "Show Title",
+      "https://netflix.com/browse", "Chromium Browse");
+  CHECK(normal.url == "https://netflix.com/browse");
+  CHECK(normal.title == "Chromium Browse");
+
+  const auto at_pin = zan::ResolveDrmPinnedPageSource(
+      true, "https://www.netflix.com/browse", "Home - Netflix",
+      "https://www.netflix.com/parked", "Parked");
+  CHECK(at_pin.url == "https://www.netflix.com/browse");
+  CHECK(at_pin.title == "Home - Netflix");
+  CHECK(zan::PinnedRowTitle("My Cinema", "Netflix", at_pin.title,
+                            at_pin.url == "https://www.netflix.com/browse") ==
+        "My Cinema");
+  CHECK(zan::PinnedRowTitle("", "Netflix", at_pin.title,
+                            at_pin.url == "https://www.netflix.com/browse") ==
+        "Netflix");
+
+  const auto away = zan::ResolveDrmPinnedPageSource(
+      true, "https://www.netflix.com/watch/42", "Episode 1 - Netflix",
+      "https://www.netflix.com/browse", "Parked");
+  CHECK(zan::PinnedRowTitle("", "Netflix", away.title,
+                            away.url == "https://www.netflix.com/browse") ==
+        "Episode 1 - Netflix");
+  CHECK(zan::PinnedRowTitle("My Cinema", "Netflix", away.title,
+                            away.url == "https://www.netflix.com/browse") ==
+        "My Cinema");
+
+  const auto empty_fallback = zan::ResolveDrmPinnedPageSource(
+      true, "", "", "https://www.netflix.com/browse", "Fallback Title");
+  CHECK(empty_fallback.url == "https://www.netflix.com/browse");
+  CHECK(empty_fallback.title == "Fallback Title");
+}
+
+struct StubPromptClient final : zan::DrmTabControllerClient {
+  uint64_t shown_prompt_id = 0;
+  bool prompt_visible = false;
+
+  std::unique_ptr<zan::DrmContainerHost> CreateDrmContainerHost(
+      zan::DrmContainerBackend) override {
+    return nullptr;
+  }
+  void* GetDrmNativeParentView() override { return nullptr; }
+  zan::DrmContainerBounds GetDrmContainerBounds() override { return {}; }
+  std::string GetDrmUserAgent(zan::DrmContainerBackend) override { return {}; }
+  void DeleteDrmContainerHostSoon(
+      std::unique_ptr<zan::DrmContainerHost>) override {}
+  void ScheduleDrmActivationTimeout(uint64_t) override {}
+  zan::DrmUrl CanonicalizeDrmUrl(std::string_view) override { return {}; }
+  void SetChromiumPageParked(bool) override {}
+  bool IsChromiumPageNavigating() override { return false; }
+  void LoadUrlInChromium(const zan::DrmUrl&) override {}
+  bool DrmPageAreaHasKeyboard() override { return false; }
+  void OnDrmContainerFocusChanged(bool) override {}
+  void RunDrmHostShortcut(zan::DrmHostShortcut) override {}
+  void ReadProfileCookies(const zan::DrmUrl&,
+                          std::function<void(zan::DrmCookieList)>) override {}
+  void WriteProfileCookies(const zan::DrmUrl&,
+                           const zan::DrmCookieList&,
+                           const zan::DrmCookieList&) override {}
+  int64_t NowUnixSec() override { return 1000; }
+  void PersistDrmAutoSwitchOnEme() override {}
+  void PersistDrmDenylistDomain(std::string_view) override {}
+  void ShowDrmPrompt(const zan::DrmPromptRequest& request) override {
+    shown_prompt_id = request.prompt_id;
+    prompt_visible = true;
+  }
+  void HideDrmPrompt() override { prompt_visible = false; }
+  void OnDrmDisplayStateChanged() override {}
+};
+
+void TestPromptDecisionAcceptanceReturn() {
+  StubPromptClient client;
+  zan::DrmRoutingConfig cfg;
+  cfg.enabled = true;
+  cfg.auto_switch_dedicated_domains = false;
+  cfg.auto_switch_on_demand_eme = false;
+  zan::DrmTabController ctrl(&client, zan::DrmPlatform::kWindows, true, false,
+                             "p1", cfg, true);
+  CHECK(!ctrl.OnPromptDecision(zan::DrmPromptChoice::kDismissForSession, 1));
+
+  zan::DrmUrl url;
+  url.scheme = "https";
+  url.host = "www.youtube.com";
+  url.path = "/watch";
+  url.query = "v=1";
+  url.spec = "https://www.youtube.com/watch?v=1";
+  ctrl.OnChromiumNavigationCommitted(url, zan::DrmNavigationSource::kBrowser);
+  ctrl.OnEmePlaybackFailure(ctrl.navigation_serial());
+  const uint64_t pid = client.shown_prompt_id;
+  CHECK(client.prompt_visible && pid > 0);
+
+  CHECK(!ctrl.OnPromptDecision(zan::DrmPromptChoice::kDismissForSession,
+                               pid + 99));
+  CHECK(client.prompt_visible);
+
+  CHECK(ctrl.OnPromptDecision(zan::DrmPromptChoice::kDismissForSession, pid));
+  CHECK(!client.prompt_visible);
+  CHECK(!ctrl.OnPromptDecision(zan::DrmPromptChoice::kDismissForSession, pid));
+}
+
 }  // namespace
 
 int main() {
@@ -257,6 +373,9 @@ int main() {
   TestMergeDisplayFields();
   TestRuntimeCapabilityGate();
   TestWindowDetachDoesNotPoisonStateMachine();
+  TestLazyWinDrmAvailability();
+  TestPinnedRowCustomTitlePreservedInContainer();
+  TestPromptDecisionAcceptanceReturn();
   if (g_failed != 0) {
     std::fprintf(stderr, "DRM_W2_POLICY_FAIL failed=%d/%d\n", g_failed,
                  g_checks);

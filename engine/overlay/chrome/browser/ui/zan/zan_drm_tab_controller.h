@@ -537,8 +537,13 @@ class DrmTabController final : public DrmContainerHostDelegate {
   // makes other tabs ask again. This tab was also taken off what it was
   // asked about (that film, or that whole site), and is not asked about it
   // again whatever the settings say, until the user asks for the container.
-  void OnPromptDecision(DrmPromptChoice choice, uint64_t prompt_id) {
+  bool OnPromptDecision(DrmPromptChoice choice, uint64_t prompt_id) {
+    if (machine_.state() != DrmTabState::kPromptPending ||
+        machine_.prompt_id() != prompt_id) {
+      return false;
+    }
     Apply(machine_.OnPromptDecision(choice, prompt_id, config_));
+    return true;
   }
   void OnUserSwitchToChromium() { Apply(machine_.OnUserSwitchToChromium()); }
   // Asking for the container takes back the "never for this site" an
@@ -620,10 +625,12 @@ class DrmTabController final : public DrmContainerHostDelegate {
     focus_owed_ = focus_owed_ && shown;
     Reconcile();
   }
-  // Final, whatever the state machine still had to say about it.
+  // Detaching from a window tears down the container without marking
+  // the site user-declined.
   void OnTabDetachedFromWindow() {
     Apply(machine_.OnTabDetachedFromWindow());
   }
+  // Final, whatever the state machine still had to say about it.
   void OnTabClosed() {
     closed_ = true;
     Apply(machine_.OnTabClosed());
