@@ -119,6 +119,7 @@ pub struct LittleZanState {
   pub profile_name : String
   pub target_space_id : String
   pub menu_close_seq : Int
+  pub url_edit_open_seq : Int
   pub spaces : Array[LittleZanSpace]
   ///| The window's height (the bar's own is 41): the frame's gradient runs over the whole window. 0: not said.
   pub window_h : Double
@@ -183,7 +184,7 @@ pub fn LittleZanState::empty() -> LittleZanState {
   LittleZanState::{
     url: "", host: "", title: "", loading: false, dark: false, is_mac: true, window_translucent: false,
     leading_caption_inset: 0.0, trailing_caption_inset: 0.0,
-    profile_name: "Default", target_space_id: "", menu_close_seq: 0, spaces: [], window_h: 0.0,
+    profile_name: "Default", target_space_id: "", menu_close_seq: 0, url_edit_open_seq: 0, spaces: [], window_h: 0.0,
     can_edit_url: false, omnibox_seq: 0, omnibox_query: "", omnibox_matches: [],
     can_go_back: false, can_go_forward: false,
     win_caption_buttons: false, maximized: false, window_active: true,
@@ -249,6 +250,38 @@ pub fn little_zan_display_host(s : LittleZanState) -> String {
   let (parsed_host, rest) = shell_url_parts(s.url)
   let raw = if parsed_host != "" { parsed_host } else { rest }
   if raw.starts_with("www.") && raw.length() > 4 { raw.slice(4, raw.length()) } else { raw }
+}
+
+fn lz_is_about_blank_url(url : String) -> Bool {
+  if !url.starts_with("about:blank") { return false }
+  let mut rest = url.slice(11, url.length())
+  if rest.starts_with("/") { rest = rest.slice(1, rest.length()) }
+  rest == "" || rest.starts_with("?") || rest.starts_with("#")
+}
+
+fn lz_is_internal_ntp_url(url : String) -> Bool {
+  let rest = if url.starts_with("chrome://") {
+    url.slice(9, url.length())
+  } else if url.starts_with("chrome-native://") {
+    url.slice(16, url.length())
+  } else {
+    return false
+  }
+  let mut end = rest.length()
+  let mut i = 0
+  while i < rest.length() {
+    let ch = rest.slice(i, i + 1)
+    if ch == "/" || ch == "?" || ch == "#" { end = i; break }
+    i += 1
+  }
+  let host = rest.slice(0, end)
+  host == "newtab" || host == "new-tab-page" || host == "new-tab-page-third-party"
+}
+
+///| Matches C++ `ShouldCopyTabUrl`: rejects empty, `about:blank`, and internal New Tab URLs.
+pub fn little_zan_can_copy_url(s : LittleZanState) -> Bool {
+  let u = s.url.trim()
+  u != "" && !lz_is_about_blank_url(u) && !lz_is_internal_ntp_url(u)
 }
 
 ///| Resolves the primary target Space for `[ Open in <Space> ]`.
@@ -722,6 +755,7 @@ pub fn build_little_zan_bar(
   let copied = signals::signal(false)
   let cancel_copy_timer : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
   let last_close_seq : signals::Ref[Int] = ui::ref_new(state.untracked().menu_close_seq)
+  let last_url_edit_open_seq : signals::Ref[Int] = ui::ref_new(state.untracked().url_edit_open_seq)
   let chevron_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
   let host_menu_open : signals::Ref[Bool] = ui::ref_new(false)
   let last_menu_h : signals::Ref[Int] = ui::ref_new(0)
@@ -855,6 +889,19 @@ pub fn build_little_zan_bar(
     }
   }, at_start=false)
 
+  // Host shortcut (Cmd/Ctrl+L or Windows Alt+D) requests opening or refocusing the URL edit modal.
+  root.reacts(fn() { state.get().url_edit_open_seq }, fn(seq : Int) -> Unit {
+    if seq != last_url_edit_open_seq.v {
+      last_url_edit_open_seq.v = seq
+      if url_edit_open.untracked() {
+        url_field.focus()
+        url_field.pick(0, url_field.text().length())
+      } else {
+        open_url_edit()
+      }
+    }
+  }, at_start=false)
+
   // Accept omnibox matches strictly for the active request sequence; drop stale or closed-modal responses.
   root.reacts(fn() { (state.get().omnibox_seq, state.get().omnibox_matches) }, fn(now : (Int, Array[LittleZanOmniMatch])) -> Unit {
     let (seq, list) = now
@@ -899,9 +946,22 @@ pub fn build_little_zan_bar(
         (cb.on_close)()
         return true
       }
+      if (k.mods == primary_mod && k.code == ui::key_of_char('l')) ||
+         (!s.is_mac && k.mods == ui::mod_alt && k.code == ui::key_of_char('d')) {
+        if s.can_edit_url {
+          if url_edit_open.untracked() {
+            url_field.focus()
+            url_field.pick(0, url_field.text().length())
+          } else {
+            open_url_edit()
+          }
+        }
+        return true
+      }
       // History: Back has a button once there is somewhere to go back to, forward only these keys.
-      if k.mods == primary_mod && (k.code == ui::key_of_char('[') || k.code == ui::key_of_char(']')) {
-        let back = k.code == ui::key_of_char('[')
+      if (k.mods == primary_mod && (k.code == ui::key_of_char('[') || k.code == ui::key_of_char(']'))) ||
+         (!s.is_mac && k.mods == ui::mod_alt && (k.code == ui::key_code_left || k.code == ui::key_code_right)) {
+        let back = k.code == ui::key_of_char('[') || k.code == ui::key_code_left
         if (if back { s.can_go_back } else { s.can_go_forward }) {
           close_menu_immediate(false)
           close_url_edit()
@@ -970,12 +1030,14 @@ pub fn build_little_zan_bar(
         fn() { if copied.get() { "Copied URL" } else { "Copy URL" } },
         fn(_v : view::View) -> Unit {
           (cb.on_copy_url)()
-          copied.set(true)
-          (cancel_copy_timer.v)()
-          cancel_copy_timer.v = ui::after(root, LITTLE_ZAN_COPY_FEEDBACK_MS, fn() {
-            cancel_copy_timer.v = fn() { () }
-            copied.set(false)
-          })
+          if little_zan_can_copy_url(state.untracked()) {
+            copied.set(true)
+            (cancel_copy_timer.v)()
+            cancel_copy_timer.v = ui::after(root, LITTLE_ZAN_COPY_FEEDBACK_MS, fn() {
+              cancel_copy_timer.v = fn() { () }
+              copied.set(false)
+            })
+          }
         },
         fn(b : view::View, btn : headless::Button) -> Unit {
           let hover_t = sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() })

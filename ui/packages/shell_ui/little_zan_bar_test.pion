@@ -45,6 +45,7 @@ fn lz_sample_state(dark : Bool, is_mac~ : Bool = true, lead~ : Double = 0.0, tra
     profile_name: "Default",
     target_space_id: "sp-personal",
     menu_close_seq: 0,
+    url_edit_open_seq: 0,
     spaces: lz_sample_spaces(),
     window_h: 0.0,
     can_edit_url: false,
@@ -1362,4 +1363,93 @@ test "little_zan_bar: on a Mac, Back coming in at 332pt keeps the domain's Addre
   t.run_for(60.0)
   debug_assert(calls.contains("urlEdit:open"), "332pt Mac: a press on the domain edits the address: \{calls.join(", ")}")
   t.dispose()
+}
+
+test "little_zan_bar: Cmd/Ctrl+L, Windows Alt+D, host urlEditOpenSeq, Windows Alt+Left/Right, and blank-URL Copy feedback" {
+  // little_zan_can_copy_url matches C++ ShouldCopyTabUrl.
+  debug_assert(little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "https://example.com" }), "https copyable")
+  debug_assert(!little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "" }), "empty not copyable")
+  debug_assert(!little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "about:blank" }), "about:blank not copyable")
+  debug_assert(!little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "about:blank?q=1" }), "about:blank?q=1 not copyable")
+  debug_assert(!little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "chrome://newtab/" }), "chrome://newtab not copyable")
+  debug_assert(!little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "chrome-native://newtab" }), "chrome-native://newtab not copyable")
+
+  // macOS: Cmd+L opens URL edit; host urlEditOpenSeq bump also opens/refocuses; blank URL copy does not show green check.
+  let calls : Array[String] = []
+  let init_mac = LittleZanState::{ ..lz_sample_state(false, is_mac=true), can_edit_url: true, window_h: 560.0 }
+  let (t, st, _mo) = lz_mount(init_mac, w=860.0, h=560.0, calls=calls)
+  t.run_for(120.0)
+  t.draw()
+
+  calls.clear()
+  t.key(ui::key_of_char('l'), mods=ui::mod_cmd)
+  t.run_for(120.0)
+  t.draw()
+  debug_assert(calls.contains("urlEdit:open"), "macOS Cmd+L opens URL edit: \{calls.join(", ")}")
+  debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "macOS Cmd+L shows URL field")
+
+  // Close modal, then trigger via host urlEditOpenSeq bump.
+  t.key(ui::key_escape)
+  t.run_for(120.0)
+  t.draw()
+  debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "Esc closes URL edit")
+  calls.clear()
+  st.set(LittleZanState::{ ..st.untracked(), url_edit_open_seq: 1 })
+  t.run_for(120.0)
+  t.draw()
+  debug_assert(calls.contains("urlEdit:open"), "host urlEditOpenSeq opens URL edit: \{calls.join(", ")}")
+  debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "host urlEditOpenSeq shows URL field")
+  t.key(ui::key_escape)
+  t.run_for(120.0)
+  t.draw()
+
+  // Blank URL: clicking Copy URL still invokes callback, but button label does NOT flip to "Copied URL".
+  st.set(LittleZanState::{ ..st.untracked(), url: "about:blank", host: "" })
+  t.run_for(60.0)
+  t.draw()
+  calls.clear()
+  t.click(view::Role::Button, label="Copy URL")
+  t.run_for(60.0)
+  t.draw()
+  debug_assert(calls.contains("copyUrl"), "blank URL still calls on_copy_url")
+  debug_assert(t.query(view::Role::Button, label="Copied URL") is None, "blank URL must not flash Copied URL check")
+  t.dispose()
+
+  // Windows: Ctrl+L, Alt+D, Alt+Left, Alt+Right.
+  let win_calls : Array[String] = []
+  let init_win = LittleZanState::{
+    ..lz_win_state(false),
+    can_edit_url: true,
+    can_go_back: true,
+    can_go_forward: true,
+    window_h: 560.0,
+  }
+  let (tw, _stw, _mow) = lz_mount(init_win, w=960.0, h=560.0, calls=win_calls)
+  tw.run_for(120.0)
+  tw.draw()
+
+  win_calls.clear()
+  tw.key(ui::key_of_char('d'), mods=ui::mod_alt)
+  tw.run_for(120.0)
+  tw.draw()
+  debug_assert(win_calls.contains("urlEdit:open"), "Windows Alt+D opens URL edit: \{win_calls.join(", ")}")
+  tw.key(ui::key_escape)
+  tw.run_for(120.0)
+  tw.draw()
+
+  win_calls.clear()
+  tw.key(ui::key_of_char('l'), mods=ui::mod_ctrl)
+  tw.run_for(120.0)
+  tw.draw()
+  debug_assert(win_calls.contains("urlEdit:open"), "Windows Ctrl+L opens URL edit: \{win_calls.join(", ")}")
+  tw.key(ui::key_escape)
+  tw.run_for(120.0)
+  tw.draw()
+
+  win_calls.clear()
+  tw.key(ui::key_code_left, mods=ui::mod_alt)
+  tw.key(ui::key_code_right, mods=ui::mod_alt)
+  debug_assert(win_calls.length() == 2 && win_calls[0] == "goBack" && win_calls[1] == "goForward",
+    "Windows Alt+Left/Right emit goBack/goForward: \{win_calls.join(", ")}")
+  tw.dispose()
 }

@@ -206,6 +206,7 @@ pub fn parse_little_zan_json(raw : String) -> Option[shell_ui::LittleZanState] {
         profile_name: profile_raw,
         target_space_id: jv_str(body, "targetSpaceId", ""),
         menu_close_seq: jv_int(body, "menuCloseSeq", 0),
+        url_edit_open_seq: jv_int(body, "urlEditOpenSeq", 0),
         spaces: lz_parse_spaces(body),
         window_h: jv_double_or(body, "windowHeight", 0.0),
         can_edit_url: jv_bool(body, "canEditUrl", false),

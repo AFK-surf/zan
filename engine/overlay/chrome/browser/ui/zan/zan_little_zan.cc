@@ -11,6 +11,7 @@
 #include "base/command_line.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/location.h"
@@ -65,6 +66,7 @@
 #include "components/omnibox/browser/autocomplete_match.h"
 #include "components/permissions/permission_request_manager.h"
 #include "components/prefs/pref_service.h"
+#include "components/zoom/page_zoom.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/file_select_listener.h"
 #include "content/public/browser/invalidate_type.h"
@@ -81,6 +83,7 @@
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/common/content_switches.h"
+#include "content/public/common/page_zoom.h"
 #include "content/public/common/referrer.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
 #include "third_party/blink/public/common/permissions/permission_utils.h"
@@ -91,6 +94,7 @@
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/base/base_window.h"
+#include "ui/base/clipboard/clipboard.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/base/window_open_disposition.h"
@@ -345,6 +349,10 @@ class LittleZan final : public views::WidgetDelegate,
             content::WebContents::CreateParams(profile))) {}
 
   ~LittleZan() override {
+    if (toast_) {
+      toast_->Dismiss();
+      toast_.reset();
+    }
     if (omnibox_session_) {
       omnibox_session_->Reset();
     }
@@ -461,25 +469,50 @@ class LittleZan final : public views::WidgetDelegate,
     root->AddObserver(this);
     widget_->AddObserver(this);
     auto* focus = widget_->GetFocusManager();
-    static_assert(ui::VKEY_OEM_4 == kLittleZanBackKey &&
-                  ui::VKEY_OEM_6 == kLittleZanForwardKey &&
-                  ui::VKEY_R == kLittleZanReloadKey &&
-                  ui::VKEY_F5 == kLittleZanF5Key &&
-                  ui::VKEY_O == kLittleZanPromoteKey &&
-                  ui::VKEY_W == kLittleZanCloseKey &&
-                  ui::VKEY_ESCAPE == kLittleZanEscapeKey);
-    for (auto key : {ui::Accelerator(ui::VKEY_W, kCommand),
-                     ui::Accelerator(ui::VKEY_O, kCommand),
-                     ui::Accelerator(ui::VKEY_OEM_4, kCommand),
-                     ui::Accelerator(ui::VKEY_OEM_6, kCommand),
-                     ui::Accelerator(ui::VKEY_R, kCommand),
-                     ui::Accelerator(ui::VKEY_R, kCommand | ui::EF_SHIFT_DOWN)}) {
+    static_assert(ui::VKEY_C == kStandaloneKeyC &&
+                  ui::VKEY_D == kStandaloneKeyD &&
+                  ui::VKEY_L == kStandaloneKeyL &&
+                  ui::VKEY_O == kStandaloneKeyO &&
+                  ui::VKEY_R == kStandaloneKeyR &&
+                  ui::VKEY_W == kStandaloneKeyW &&
+                  ui::VKEY_0 == kStandaloneKey0 &&
+                  ui::VKEY_NUMPAD0 == kStandaloneKeyNumpad0 &&
+                  ui::VKEY_ADD == kStandaloneKeyAdd &&
+                  ui::VKEY_SUBTRACT == kStandaloneKeySubtract &&
+                  ui::VKEY_F5 == kStandaloneKeyF5 &&
+                  ui::VKEY_OEM_PLUS == kStandaloneKeyOemPlus &&
+                  ui::VKEY_OEM_MINUS == kStandaloneKeyOemMinus &&
+                  ui::VKEY_OEM_4 == kStandaloneKeyOem4 &&
+                  ui::VKEY_OEM_6 == kStandaloneKeyOem6 &&
+                  ui::VKEY_LEFT == kStandaloneKeyLeft &&
+                  ui::VKEY_RIGHT == kStandaloneKeyRight &&
+                  ui::VKEY_ESCAPE == kStandaloneKeyEscape);
+    for (auto key :
+         {ui::Accelerator(ui::VKEY_W, kCommand),
+          ui::Accelerator(ui::VKEY_O, kCommand),
+          ui::Accelerator(ui::VKEY_OEM_4, kCommand),
+          ui::Accelerator(ui::VKEY_OEM_6, kCommand),
+          ui::Accelerator(ui::VKEY_R, kCommand),
+          ui::Accelerator(ui::VKEY_L, kCommand),
+          ui::Accelerator(ui::VKEY_R, kCommand | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_C, kCommand | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_OEM_PLUS, kCommand),
+          ui::Accelerator(ui::VKEY_OEM_PLUS, kCommand | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_OEM_MINUS, kCommand),
+          ui::Accelerator(ui::VKEY_OEM_MINUS, kCommand | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_ADD, kCommand),
+          ui::Accelerator(ui::VKEY_SUBTRACT, kCommand),
+          ui::Accelerator(ui::VKEY_0, kCommand),
+          ui::Accelerator(ui::VKEY_NUMPAD0, kCommand)}) {
       focus->RegisterAccelerator(key, ui::AcceleratorManager::kHighPriority,
                                  this);
     }
 #if !BUILDFLAG(IS_MAC)
     for (auto key : {ui::Accelerator(ui::VKEY_F5, ui::EF_NONE),
-                     ui::Accelerator(ui::VKEY_F5, kCommand)}) {
+                     ui::Accelerator(ui::VKEY_F5, kCommand),
+                     ui::Accelerator(ui::VKEY_LEFT, ui::EF_ALT_DOWN),
+                     ui::Accelerator(ui::VKEY_RIGHT, ui::EF_ALT_DOWN),
+                     ui::Accelerator(ui::VKEY_D, ui::EF_ALT_DOWN)}) {
       focus->RegisterAccelerator(key, ui::AcceleratorManager::kHighPriority,
                                  this);
     }
@@ -553,6 +586,7 @@ class LittleZan final : public views::WidgetDelegate,
       return;
     }
     ++mount_gen_;
+    url_edit_open_seq_ = 0;
     int id = std::exchange(surface_, -1);
     ZanInvarLoader* owner = owner_.get();
     owner_ = nullptr;
@@ -753,6 +787,10 @@ class LittleZan final : public views::WidgetDelegate,
     widget->RemoveObserver(this);
     GetContentsView()->RemoveObserver(this);
     weak_.InvalidateWeakPtrs();
+    if (toast_) {
+      toast_->Dismiss();
+      toast_.reset();
+    }
     if (omnibox_session_) {
       omnibox_session_->Reset();
     }
@@ -1214,6 +1252,7 @@ class LittleZan final : public views::WidgetDelegate,
              entry ? base::UTF16ToUTF8(entry->GetName()) : profile_id_);
     snap.Set("targetSpaceId", target_);
     snap.Set("menuCloseSeq", menu_close_seq_);
+    snap.Set("urlEditOpenSeq", url_edit_open_seq_);
     snap.Set("canEditUrl", true);
     snap.Set("canGoBack", contents_->GetController().CanGoBack());
     snap.Set("canGoForward", contents_->GetController().CanGoForward());
@@ -1253,6 +1292,13 @@ class LittleZan final : public views::WidgetDelegate,
       case LittleZanUnhandledKey::kPromote:
         AcceleratorPressed(ui::Accelerator(ui::VKEY_O, kCommand));
         return;
+      case LittleZanUnhandledKey::kCopyUrl:
+        AcceleratorPressed(
+            ui::Accelerator(ui::VKEY_C, kCommand | ui::EF_SHIFT_DOWN));
+        return;
+      case LittleZanUnhandledKey::kFocusUrl:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_L, kCommand));
+        return;
       case LittleZanUnhandledKey::kBack:
         AcceleratorPressed(ui::Accelerator(ui::VKEY_OEM_4, kCommand));
         return;
@@ -1265,6 +1311,15 @@ class LittleZan final : public views::WidgetDelegate,
       case LittleZanUnhandledKey::kReloadBypassCache:
         AcceleratorPressed(
             ui::Accelerator(ui::VKEY_R, kCommand | ui::EF_SHIFT_DOWN));
+        return;
+      case LittleZanUnhandledKey::kZoomIn:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_OEM_PLUS, kCommand));
+        return;
+      case LittleZanUnhandledKey::kZoomOut:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_OEM_MINUS, kCommand));
+        return;
+      case LittleZanUnhandledKey::kZoomReset:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_0, kCommand));
         return;
     }
   }
@@ -1324,13 +1379,29 @@ class LittleZan final : public views::WidgetDelegate,
       ReplyIfCurrent(mount_gen, sid, request, set);
       return;
     }
-    bool ok = false;
     if (method == "copyUrl") {
-      ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
-      writer.WriteText(base::UTF8ToUTF16(contents_->GetVisibleURL().spec()));
-      ok = true;
-    } else if (method == "openInSpace" && params &&
-               params->FindString("spaceId")) {
+      const bool keep_bar_focus =
+          params && params->FindBool("keepBarFocus").value_or(false);
+      CopyCurrentUrl(base::BindOnce(
+          [](base::WeakPtr<LittleZan> self, uint64_t mg, int32_t s,
+             uint64_t req, bool keep_focus, bool copied_ok) {
+            if (!self) {
+              return;
+            }
+            self->ReplyIfCurrent(mg, s, req, copied_ok);
+            if (copied_ok && self->contents_ && self->widget_ &&
+                !self->widget_->IsClosed() && self->widget_->IsActive() &&
+                !self->OverlayOpen() && !keep_focus) {
+              self->page_->RequestFocus();
+              self->contents_->Focus();
+            }
+          },
+          weak_.GetWeakPtr(), mount_gen, sid, request, keep_bar_focus));
+      return;
+    }
+    bool ok = false;
+    if (method == "openInSpace" && params &&
+        params->FindString("spaceId")) {
       ok = Promote(Field(*params, "spaceId"));
     } else if (method == "setSpaceMenuOpen" && params &&
                params->FindBool("open")) {
@@ -1524,29 +1595,169 @@ class LittleZan final : public views::WidgetDelegate,
     return true;
   }
 
+  void ShowToast(const std::string& message) {
+    if (!widget_ || widget_->IsClosed() || message.empty()) {
+      return;
+    }
+    if (!toast_) {
+      toast_ = std::make_unique<ZanToastWidget>();
+    }
+    toast_->Show(widget_.get(), message, frame_.solid_argb,
+                 LittleZanToastTopInsetDip(fullscreen_.IsTabFullscreen()));
+  }
+
+  void CopyCurrentUrl(base::OnceCallback<void(bool)> done) {
+    auto finish = [&done](bool ok) {
+      if (done) {
+        std::move(done).Run(ok);
+      }
+    };
+    if (!contents_ || !widget_ || widget_->IsClosed() || before_unload_) {
+      finish(false);
+      return;
+    }
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+    const PrefService* prefs = profile_ ? profile_->GetPrefs() : nullptr;
+    if (!prefs || !prefs->GetBoolean(prefs::kDesktopSharingHubEnabled)) {
+      finish(false);
+      return;
+    }
+#endif
+    const GURL& visible = contents_->GetVisibleURL();
+    const GURL& committed = contents_->GetLastCommittedURL();
+    const std::string_view resolved = ResolveStandaloneCopyUrl(
+        /*sharing_hub_enabled=*/true, visible.spec(), visible.is_valid(),
+        committed.spec(), committed.is_valid());
+    if (resolved.empty()) {
+      finish(false);
+      return;
+    }
+    ui::Clipboard* clipboard = ui::Clipboard::GetForCurrentThread();
+    if (!clipboard) {
+      finish(false);
+      return;
+    }
+    const std::string expected_utf8(resolved);
+    const std::u16string expected = base::UTF8ToUTF16(expected_utf8);
+    const ui::ClipboardSequenceNumberToken before =
+        clipboard->GetSequenceNumber(ui::ClipboardBuffer::kCopyPaste);
+    {
+      ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+      writer.WriteText(expected);
+    }
+    const bool seq_changed =
+        clipboard->GetSequenceNumber(ui::ClipboardBuffer::kCopyPaste) != before;
+    if (!seq_changed) {
+      finish(false);
+      return;
+    }
+    clipboard->ReadText(
+        ui::ClipboardBuffer::kCopyPaste, std::nullopt,
+        base::BindOnce(&LittleZan::OnCopyCurrentUrlVerified, weak_.GetWeakPtr(),
+                       seq_changed, expected_utf8, std::move(done)));
+  }
+
+  void OnCopyCurrentUrlVerified(bool seq_changed,
+                                std::string expected_utf8,
+                                base::OnceCallback<void(bool)> done,
+                                std::u16string actual) {
+    const std::string actual_utf8 = base::UTF16ToUTF8(actual);
+    const bool ok =
+        contents_ && widget_ && !widget_->IsClosed() && !before_unload_ &&
+        ShouldShowVerifiedCopyUrlToast(seq_changed, expected_utf8, actual_utf8);
+    if (ok) {
+      ShowToast(std::string(kZanCopyUrlToastMessage));
+    }
+    if (done) {
+      std::move(done).Run(ok);
+    }
+  }
+
+  void OpenUrlEditFromShortcut() {
+    if (!contents_ || !widget_ || widget_->IsClosed() || before_unload_ ||
+        !mounted_ || !StandaloneCanOpenUrlEdit(fullscreen_.IsTabFullscreen())) {
+      return;
+    }
+    ++url_edit_open_seq_;
+    Push();
+    if (widget_->IsActive()) {
+      FocusInvarNativeViewPlatform(bar_, NativeBar());
+    }
+  }
+
+  void ZoomPage(content::PageZoom zoom) {
+    if (!contents_ || !widget_ || widget_->IsClosed() || before_unload_) {
+      return;
+    }
+    zoom::PageZoom::Zoom(contents_.get(), zoom);
+  }
+
   bool CanHandleAccelerators() const override { return contents_ != nullptr; }
 
   bool AcceleratorPressed(const ui::Accelerator& key) override {
-    if (int step = LittleZanHistoryStep(key.key_code())) {
-      if (!key.IsRepeat()) {
-        GoHistory(step);
+    const bool command = (key.modifiers() & kCommand) != 0;
+    const bool shift = key.IsShiftDown();
+    const bool alt = key.IsAltDown();
+    const int other_mask =
+        BUILDFLAG(IS_MAC) ? ui::EF_CONTROL_DOWN : ui::EF_COMMAND_DOWN;
+    const bool other_mod = (key.modifiers() & other_mask) != 0;
+    if (key.key_code() == ui::VKEY_ESCAPE && !command && !shift && !alt &&
+        !other_mod) {
+      if (!key.IsRepeat() && contents_) {
+        widget_->Close();
       }
       return true;
     }
-    if (auto reload = LittleZanReloadFor(
-            key.key_code(), (key.modifiers() & kCommand) != 0,
-            key.IsShiftDown(), BUILDFLAG(IS_MAC));
-        reload != LittleZanReload::kNone) {
-      if (!key.IsRepeat()) {
-        ReloadPage(reload == LittleZanReload::kBypassCache);
-      }
+    const StandaloneShortcutAction act = ResolveStandaloneShortcut(
+        key.key_code(), command, shift, alt, other_mod, BUILDFLAG(IS_MAC),
+        /*allow_focus_url=*/true);
+    if (act == StandaloneShortcutAction::kNone) {
+      return false;
+    }
+    if (key.IsRepeat()) {
       return true;
     }
-    if (!key.IsRepeat() && contents_ &&
-        (key.key_code() != ui::VKEY_O || Promote(target_))) {
-      widget_->Close();
+    switch (act) {
+      case StandaloneShortcutAction::kNone:
+        return false;
+      case StandaloneShortcutAction::kClose:
+        if (contents_) {
+          widget_->Close();
+        }
+        return true;
+      case StandaloneShortcutAction::kPromote:
+        if (contents_ && Promote(target_)) {
+          widget_->Close();
+        }
+        return true;
+      case StandaloneShortcutAction::kCopyUrl:
+        CopyCurrentUrl(base::NullCallback());
+        return true;
+      case StandaloneShortcutAction::kFocusUrl:
+        OpenUrlEditFromShortcut();
+        return true;
+      case StandaloneShortcutAction::kBack:
+        GoHistory(-1);
+        return true;
+      case StandaloneShortcutAction::kForward:
+        GoHistory(1);
+        return true;
+      case StandaloneShortcutAction::kReload:
+        ReloadPage(false);
+        return true;
+      case StandaloneShortcutAction::kReloadBypassCache:
+        ReloadPage(true);
+        return true;
+      case StandaloneShortcutAction::kZoomIn:
+        ZoomPage(content::PAGE_ZOOM_IN);
+        return true;
+      case StandaloneShortcutAction::kZoomOut:
+        ZoomPage(content::PAGE_ZOOM_OUT);
+        return true;
+      case StandaloneShortcutAction::kZoomReset:
+        ZoomPage(content::PAGE_ZOOM_RESET);
+        return true;
     }
-    return true;
   }
 
   content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
@@ -1724,6 +1935,8 @@ class LittleZan final : public views::WidgetDelegate,
   bool menu_open_ = false;
   bool url_edit_open_ = false;
   int menu_close_seq_ = 0;
+  int url_edit_open_seq_ = 0;
+  std::unique_ptr<ZanToastWidget> toast_;
   std::unique_ptr<ZanOmniboxSession> omnibox_session_;
   uint64_t omnibox_seq_ = 0;
   std::string omnibox_query_;

@@ -433,6 +433,10 @@ void TestPinnedAutoPeek() {
 
 int main() {
   static_assert(zan::kZanOpenLinkInPeekCommandId == 50110);
+  static_assert(zan::CanRunPeekPageShortcut(true, true, false));
+  static_assert(!zan::CanRunPeekPageShortcut(false, true, false));
+  static_assert(!zan::CanRunPeekPageShortcut(true, false, false));
+  static_assert(!zan::CanRunPeekPageShortcut(true, true, true));
   TestInput();
   TestIntent();
   TestPinnedAutoPeek();

@@ -56,7 +56,28 @@ def take(start: str, end: str = "\n}\n") -> str:
 
 LIFE = r"""
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
+#include "chrome/browser/ui/zan/zan_peek_policy.h"
 namespace pm = zan::peek_motion;
+using zan::kStandaloneKey0;
+using zan::kStandaloneKeyAdd;
+using zan::kStandaloneKeyC;
+using zan::kStandaloneKeyD;
+using zan::kStandaloneKeyEscape;
+using zan::kStandaloneKeyF5;
+using zan::kStandaloneKeyL;
+using zan::kStandaloneKeyLeft;
+using zan::kStandaloneKeyNumpad0;
+using zan::kStandaloneKeyO;
+using zan::kStandaloneKeyOem4;
+using zan::kStandaloneKeyOem6;
+using zan::kStandaloneKeyOemMinus;
+using zan::kStandaloneKeyOemPlus;
+using zan::kStandaloneKeyR;
+using zan::kStandaloneKeyRight;
+using zan::kStandaloneKeySubtract;
+using zan::kStandaloneKeyW;
+using zan::ResolveStandaloneShortcut;
+using zan::StandaloneShortcutAction;
 """ + STD_INCLUDES + r"""#include <cmath>
 
 #define FROM_HERE 0
@@ -147,11 +168,34 @@ struct Animation { static bool PrefersReducedMotion() { return g_reduced; } };
 }  // namespace gfx
 namespace ui {
 struct Layer;
-enum KeyboardCode { VKEY_UNKNOWN = 0, VKEY_ESCAPE = 27, VKEY_O = 79, VKEY_W = 87 };
+enum KeyboardCode {
+  VKEY_UNKNOWN = 0,
+  VKEY_ESCAPE = 0x1B,
+  VKEY_LEFT = 0x25,
+  VKEY_RIGHT = 0x27,
+  VKEY_0 = 0x30,
+  VKEY_C = 0x43,
+  VKEY_D = 0x44,
+  VKEY_L = 0x4C,
+  VKEY_O = 0x4F,
+  VKEY_R = 0x52,
+  VKEY_W = 0x57,
+  VKEY_NUMPAD0 = 0x60,
+  VKEY_ADD = 0x6B,
+  VKEY_SUBTRACT = 0x6D,
+  VKEY_F5 = 0x74,
+  VKEY_OEM_PLUS = 0xBB,
+  VKEY_OEM_MINUS = 0xBD,
+  VKEY_OEM_4 = 0xDB,
+  VKEY_OEM_6 = 0xDD,
+};
 constexpr int EF_NONE = 0;
 constexpr int EF_SHIFT_DOWN = 1 << 0;
-constexpr int EF_PLATFORM_ACCELERATOR = 1 << 1;
-constexpr int EF_IS_REPEAT = 1 << 2;
+constexpr int EF_CONTROL_DOWN = 1 << 1;
+constexpr int EF_PLATFORM_ACCELERATOR = EF_CONTROL_DOWN;
+constexpr int EF_ALT_DOWN = 1 << 2;
+constexpr int EF_COMMAND_DOWN = 1 << 3;
+constexpr int EF_IS_REPEAT = 1 << 4;
 struct Accelerator {
   KeyboardCode code = VKEY_UNKNOWN;
   int mods = EF_NONE;
@@ -159,7 +203,7 @@ struct Accelerator {
   Accelerator(KeyboardCode c, int m, bool r = false)
       : code(c), mods(m | (r ? EF_IS_REPEAT : 0)) {}
   static int MaskOutKeyEventFlags(int flags) {
-    return flags & (EF_SHIFT_DOWN | EF_PLATFORM_ACCELERATOR);
+    return flags & (EF_SHIFT_DOWN | EF_CONTROL_DOWN | EF_ALT_DOWN | EF_COMMAND_DOWN);
   }
   KeyboardCode key_code() const { return code; }
   int modifiers() const { return mods; }
@@ -197,6 +241,7 @@ inline Accelerator GetAcceleratorFromNativeWebKeyboardEvent(
 }
 }  // namespace ui
 namespace content {
+enum PageZoom { PAGE_ZOOM_OUT = -1, PAGE_ZOOM_RESET = 0, PAGE_ZOOM_IN = 1 };
 enum class KeyboardEventProcessingResult { NOT_HANDLED, HANDLED };
 struct WebContents {
   std::string name;
@@ -378,6 +423,11 @@ static void UpdateMultiContentsDropTarget(const void*, std::nullopt_t, bool supp
   g_preview_resets += suppress_animation;
 }
 
+struct ZanToastWidget {
+  int dismiss_calls = 0;
+  void Dismiss() { ++dismiss_calls; }
+};
+
 class ZanPeekWidget : public ui::AcceleratorTarget {
  public:
   const void* browser_ = nullptr;
@@ -421,6 +471,7 @@ class ZanPeekWidget : public ui::AcceleratorTarget {
 
   std::unique_ptr<views::Widget> widget_;
   std::unique_ptr<content::WebContents> contents_;
+  std::unique_ptr<ZanToastWidget> toast_;
   std::unique_ptr<int> page_observer_;
   ZanPeekRootView* root_view_ = nullptr;
   views::WebView* web_view_ = nullptr;
@@ -448,6 +499,14 @@ class ZanPeekWidget : public ui::AcceleratorTarget {
   int shown_focus_contents_calls = 0;
   int promoted_tab_calls = 0;
   int promoted_split_calls = 0;
+  int copy_url_calls = 0;
+  int reload_calls = 0;
+  int reload_bypass_calls = 0;
+  int history_back_calls = 0;
+  int history_forward_calls = 0;
+  int zoom_in_calls = 0;
+  int zoom_out_calls = 0;
+  int zoom_reset_calls = 0;
   int dialog_cancels = 0;
   int standalone_detaches = 0;
   bool modal_dialog_active = false;
@@ -498,6 +557,14 @@ class ZanPeekWidget : public ui::AcceleratorTarget {
   }
   void DetachStandaloneHost(bool /*for_promote*/ = false) { ++standalone_detaches; }
   bool HasActiveStandaloneModalDialog() const { return modal_dialog_active; }
+  void CopyCurrentUrl() { ++copy_url_calls; }
+  void ReloadPage(bool bypass) { if (bypass) ++reload_bypass_calls; else ++reload_calls; }
+  void GoHistory(int step) { if (step < 0) ++history_back_calls; else if (step > 0) ++history_forward_calls; }
+  void ZoomPage(content::PageZoom z) {
+    if (z == content::PAGE_ZOOM_IN) ++zoom_in_calls;
+    else if (z == content::PAGE_ZOOM_OUT) ++zoom_out_calls;
+    else ++zoom_reset_calls;
+  }
   void OnPageDialogClosed();
 };
 """
@@ -885,9 +952,9 @@ int main() {
     // Repeated registration is idempotent (no duplicate FocusManager entries).
     p.RegisterAcceleratorsOn(p.widget_.get(), true);
     p.RegisterAcceleratorsOn(&browser, false);
-    Check(p.widget_->GetFocusManager()->entries.size() == 3 &&
+    Check(p.widget_->GetFocusManager()->entries.size() == 20 &&
           browser.GetFocusManager()->entries.size() == 1,
-          "high-priority Esc/Cmd+W/Cmd+O on Peek widget and Esc fallback on browser widget (idempotent)");
+          "high-priority standalone shortcuts on Peek widget and Esc-only fallback on browser widget (idempotent)");
 
     p.widget_->active = false;
     browser.active = true;
@@ -1037,6 +1104,74 @@ int main() {
               content::KeyboardEventProcessingResult::HANDLED &&
           !p.IsOpen(),
           "PreHandleKeyboardEvent intercepts kKeyDown Esc and closes Peek");
+
+    // 14g. New Peek shortcuts via PreHandleKeyboardEvent + Toast cleanup on Close.
+    p.browser_widget_ = &browser;
+    page = Open(p, root, "Shortcuts", /*moves=*/false);
+    p.toast_ = std::make_unique<ZanToastWidget>();
+    auto send_key = [&](ui::KeyboardCode code, int mods) {
+      input::NativeWebKeyboardEvent ev{blink::WebInputEvent::Type::kRawKeyDown,
+                                       ui::Accelerator(code, mods)};
+      return p.PreHandleKeyboardEvent(page, ev);
+    };
+    Check(send_key(ui::VKEY_C, ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.copy_url_calls == 1 && p.IsOpen(),
+          "Ctrl/Cmd+Shift+C invokes CopyCurrentUrl without closing Peek");
+    Check(send_key(ui::VKEY_R, ui::EF_PLATFORM_ACCELERATOR) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.reload_calls == 1,
+          "Ctrl/Cmd+R reloads Peek");
+    Check(send_key(ui::VKEY_R, ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.reload_bypass_calls == 1,
+          "Ctrl/Cmd+Shift+R hard reloads Peek");
+    Check(send_key(ui::VKEY_F5, ui::EF_NONE) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.reload_calls == 2,
+          "F5 reloads Peek on Windows/non-Mac");
+    Check(send_key(ui::VKEY_F5, ui::EF_PLATFORM_ACCELERATOR) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.reload_bypass_calls == 2,
+          "Ctrl+F5 hard reloads Peek on Windows/non-Mac");
+    Check(send_key(ui::VKEY_OEM_4, ui::EF_PLATFORM_ACCELERATOR) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.history_back_calls == 1,
+          "Ctrl/Cmd+[ goes back");
+    Check(send_key(ui::VKEY_OEM_6, ui::EF_PLATFORM_ACCELERATOR) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.history_forward_calls == 1,
+          "Ctrl/Cmd+] goes forward");
+    Check(send_key(ui::VKEY_LEFT, ui::EF_ALT_DOWN) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.history_back_calls == 2,
+          "Alt+Left goes back on Windows/non-Mac");
+    Check(send_key(ui::VKEY_RIGHT, ui::EF_ALT_DOWN) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.history_forward_calls == 2,
+          "Alt+Right goes forward on Windows/non-Mac");
+    Check(send_key(ui::VKEY_OEM_PLUS, ui::EF_PLATFORM_ACCELERATOR) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          send_key(ui::VKEY_ADD, ui::EF_PLATFORM_ACCELERATOR) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.zoom_in_calls == 2,
+          "Zoom in shortcuts reach ZoomPage(IN)");
+    Check(send_key(ui::VKEY_OEM_MINUS, ui::EF_PLATFORM_ACCELERATOR) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          send_key(ui::VKEY_SUBTRACT, ui::EF_PLATFORM_ACCELERATOR) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.zoom_out_calls == 2,
+          "Zoom out shortcuts reach ZoomPage(OUT)");
+    Check(send_key(ui::VKEY_0, ui::EF_PLATFORM_ACCELERATOR) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          send_key(ui::VKEY_NUMPAD0, ui::EF_PLATFORM_ACCELERATOR) ==
+              content::KeyboardEventProcessingResult::HANDLED &&
+          p.zoom_reset_calls == 2,
+          "Zoom reset shortcuts reach ZoomPage(RESET)");
+    Check(send_key(ui::VKEY_L, ui::EF_PLATFORM_ACCELERATOR) ==
+              content::KeyboardEventProcessingResult::NOT_HANDLED,
+          "Peek does not claim Ctrl/Cmd+L (no address bar)");
+    Check(p.Close() && !p.toast_, "Closing Peek dismisses and resets toast_");
   }
   {
     // Stale OnPageDialogClosed task must not steal focus when another

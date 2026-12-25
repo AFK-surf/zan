@@ -31,20 +31,36 @@
   NSString* key = event.charactersIgnoringModifiers.lowercaseString;
   // (Cmd+[ and Cmd+]: this window's history, not the Back and Forward of the
   // History menu, which act on a browser window; Cmd+R / Cmd+Shift+R: reload
-  // this window, not the View menu's browser window)
+  // this window; Cmd+L / Cmd+Shift+C / Cmd+Plus / Cmd+Minus / Cmd+0: act on
+  // this window rather than the parent browser menu)
   ui::KeyboardCode code = ui::VKEY_UNKNOWN;
   int mods = ui::EF_NONE;
   if (flags == NSEventModifierFlagCommand) {
-    code = [key isEqual:@"w"]   ? ui::VKEY_W
-           : [key isEqual:@"o"] ? ui::VKEY_O
-           : [key isEqual:@"["] ? ui::VKEY_OEM_4
-           : [key isEqual:@"]"] ? ui::VKEY_OEM_6
-           : [key isEqual:@"r"] ? ui::VKEY_R
-                                : ui::VKEY_UNKNOWN;
+    if (event.keyCode == 69 /* kVK_ANSI_KeypadPlus */) {
+      code = ui::VKEY_ADD;
+    } else if (event.keyCode == 78 /* kVK_ANSI_KeypadMinus */) {
+      code = ui::VKEY_SUBTRACT;
+    } else if (event.keyCode == 82 /* kVK_ANSI_Keypad0 */) {
+      code = ui::VKEY_NUMPAD0;
+    } else {
+      code = [key isEqual:@"w"]   ? ui::VKEY_W
+             : [key isEqual:@"o"] ? ui::VKEY_O
+             : [key isEqual:@"l"] ? ui::VKEY_L
+             : [key isEqual:@"["] ? ui::VKEY_OEM_4
+             : [key isEqual:@"]"] ? ui::VKEY_OEM_6
+             : [key isEqual:@"r"] ? ui::VKEY_R
+             : ([key isEqual:@"="] || [key isEqual:@"+"]) ? ui::VKEY_OEM_PLUS
+             : ([key isEqual:@"-"] || [key isEqual:@"_"]) ? ui::VKEY_OEM_MINUS
+             : [key isEqual:@"0"] ? ui::VKEY_0
+                                  : ui::VKEY_UNKNOWN;
+    }
     mods = ui::EF_COMMAND_DOWN;
-  } else if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift) &&
-             [key isEqual:@"r"]) {
-    code = ui::VKEY_R;
+  } else if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
+    code = [key isEqual:@"r"]                           ? ui::VKEY_R
+           : [key isEqual:@"c"]                         ? ui::VKEY_C
+           : ([key isEqual:@"+"] || [key isEqual:@"="]) ? ui::VKEY_OEM_PLUS
+           : ([key isEqual:@"_"] || [key isEqual:@"-"]) ? ui::VKEY_OEM_MINUS
+                                                        : ui::VKEY_UNKNOWN;
     mods = ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN;
   }
   if (code != ui::VKEY_UNKNOWN) {

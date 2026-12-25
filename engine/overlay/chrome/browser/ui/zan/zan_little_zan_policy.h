@@ -7,12 +7,18 @@
 #include <string_view>
 #include <utility>
 
+#include "chrome/browser/ui/zan/zan_standalone_shortcut_policy.h"
+
 namespace zan {
 
 inline constexpr char kLittleZanExternalLinks[] =
     "zan.little_zan_external_links";
 inline constexpr int kLittleZanBarHeight = 41;
 inline constexpr int kLittleZanCommandId = 50114;
+
+constexpr int LittleZanToastTopInsetDip(bool tab_fullscreen) noexcept {
+  return tab_fullscreen ? 0 : kLittleZanBarHeight;
+}
 
 // Windows: the bar draws the window's own buttons (Minimize, Maximize or
 // Restore, Close; `winCaptionButtons`), so the whole top row is the bar's and
@@ -346,10 +352,15 @@ enum class LittleZanUnhandledKey {
   kClose,
   kExitFullscreen,
   kPromote,
+  kCopyUrl,
+  kFocusUrl,
   kBack,
   kForward,
   kReload,
   kReloadBypassCache,
+  kZoomIn,
+  kZoomOut,
+  kZoomReset,
 };
 constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(
     bool mac,
@@ -358,6 +369,7 @@ constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(
     bool overlay_open,
     bool tab_fullscreen = false) {
   constexpr uint32_t kShift = 1u;
+  constexpr uint32_t kAlt = 4u;
   const uint32_t primary = mac ? 8u : 2u;
   if (mods == primary) {
     if (code == (mac ? 31u : static_cast<uint32_t>(kLittleZanPromoteKey)) ||
@@ -367,6 +379,12 @@ constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(
     if (code == (mac ? 13u : static_cast<uint32_t>(kLittleZanCloseKey)) ||
         (!mac && code == 1119u)) {
       return LittleZanUnhandledKey::kClose;
+    }
+    if (code == (mac ? 37u : static_cast<uint32_t>(kStandaloneKeyL)) ||
+        (!mac && code == 1108u)) {
+      return StandaloneCanOpenUrlEdit(tab_fullscreen)
+                 ? LittleZanUnhandledKey::kFocusUrl
+                 : LittleZanUnhandledKey::kNone;
     }
     if (code == (mac ? 33u : static_cast<uint32_t>(kLittleZanBackKey)) ||
         (!mac && code == 1091u)) {
@@ -383,12 +401,74 @@ constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(
     if (!mac && code == static_cast<uint32_t>(kLittleZanF5Key)) {
       return LittleZanUnhandledKey::kReloadBypassCache;
     }
+    if (mac) {
+      if (code == 24u || code == 69u) {
+        return LittleZanUnhandledKey::kZoomIn;
+      }
+      if (code == 27u || code == 78u) {
+        return LittleZanUnhandledKey::kZoomOut;
+      }
+      if (code == 29u || code == 82u) {
+        return LittleZanUnhandledKey::kZoomReset;
+      }
+    } else {
+      if (code == static_cast<uint32_t>(kStandaloneKeyOemPlus) ||
+          code == static_cast<uint32_t>(kStandaloneKeyAdd) || code == 1061u ||
+          code == 1043u) {
+        return LittleZanUnhandledKey::kZoomIn;
+      }
+      if (code == static_cast<uint32_t>(kStandaloneKeyOemMinus) ||
+          code == static_cast<uint32_t>(kStandaloneKeySubtract) ||
+          code == 1045u || code == 1095u) {
+        return LittleZanUnhandledKey::kZoomOut;
+      }
+      if (code == static_cast<uint32_t>(kStandaloneKey0) ||
+          code == static_cast<uint32_t>(kStandaloneKeyNumpad0) ||
+          code == 1048u) {
+        return LittleZanUnhandledKey::kZoomReset;
+      }
+    }
     return LittleZanUnhandledKey::kNone;
   }
   if (mods == (primary | kShift)) {
+    if (code == (mac ? 8u : static_cast<uint32_t>(kStandaloneKeyC)) ||
+        (!mac && code == 1099u)) {
+      return LittleZanUnhandledKey::kCopyUrl;
+    }
     if (code == (mac ? 15u : static_cast<uint32_t>(kLittleZanReloadKey)) ||
         (!mac && code == 1114u)) {
       return LittleZanUnhandledKey::kReloadBypassCache;
+    }
+    if (mac) {
+      if (code == 24u) {
+        return LittleZanUnhandledKey::kZoomIn;
+      }
+      if (code == 27u) {
+        return LittleZanUnhandledKey::kZoomOut;
+      }
+    } else {
+      if (code == static_cast<uint32_t>(kStandaloneKeyOemPlus) ||
+          code == 1061u || code == 1043u) {
+        return LittleZanUnhandledKey::kZoomIn;
+      }
+      if (code == static_cast<uint32_t>(kStandaloneKeyOemMinus) ||
+          code == 1045u || code == 1095u) {
+        return LittleZanUnhandledKey::kZoomOut;
+      }
+    }
+    return LittleZanUnhandledKey::kNone;
+  }
+  if (!mac && mods == kAlt) {
+    if (code == static_cast<uint32_t>(kStandaloneKeyD) || code == 1100u) {
+      return StandaloneCanOpenUrlEdit(tab_fullscreen)
+                 ? LittleZanUnhandledKey::kFocusUrl
+                 : LittleZanUnhandledKey::kNone;
+    }
+    if (code == static_cast<uint32_t>(kStandaloneKeyLeft)) {
+      return LittleZanUnhandledKey::kBack;
+    }
+    if (code == static_cast<uint32_t>(kStandaloneKeyRight)) {
+      return LittleZanUnhandledKey::kForward;
     }
     return LittleZanUnhandledKey::kNone;
   }

@@ -307,7 +307,8 @@ struct NativeWebKeyboardEvent {
 using Event = input::NativeWebKeyboardEvent;
 namespace ui {
 constexpr int VKEY_ESCAPE = 27, EF_NONE = 0, EF_SHIFT_DOWN = 1, EF_CONTROL_DOWN = 2, EF_COMMAND_DOWN = 8;
-constexpr int VKEY_O = 0x4F, VKEY_W = 0x57, VKEY_R = 0x52, VKEY_OEM_4 = 0xDB, VKEY_OEM_6 = 0xDD;
+constexpr int VKEY_C = 0x43, VKEY_L = 0x4C, VKEY_O = 0x4F, VKEY_W = 0x57, VKEY_R = 0x52, VKEY_0 = 0x30;
+constexpr int VKEY_OEM_PLUS = 0xBB, VKEY_OEM_MINUS = 0xBD, VKEY_OEM_4 = 0xDB, VKEY_OEM_6 = 0xDD;
 struct Accelerator : Event {
   Accelerator(int c, int m) : Event{c, m} {}
 };
@@ -635,28 +636,46 @@ int main() {
          host.last_accel_code == ui::VKEY_W);
   assert(run_unhandled(1111u, 2u) == 1 && host.closes == base_closes + 11 &&
          host.last_accel_code == ui::VKEY_O);
+  // New shortcuts via UnhandledKey: Copy URL, Focus URL, Alt+D, Alt+Left/Right, Zoom in/out/reset.
+  assert(run_unhandled(0x43u, 3u) == 1 && host.closes == base_closes + 12 &&
+         host.last_accel_code == ui::VKEY_C &&
+         host.last_accel_mods == (kCommand | ui::EF_SHIFT_DOWN));
+  assert(run_unhandled(0x4Cu, 2u) == 1 && host.closes == base_closes + 13 &&
+         host.last_accel_code == ui::VKEY_L && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0x44u, 4u) == 1 && host.closes == base_closes + 14 &&
+         host.last_accel_code == ui::VKEY_L && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0x25u, 4u) == 1 && host.closes == base_closes + 15 &&
+         host.last_accel_code == ui::VKEY_OEM_4 && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0x27u, 4u) == 1 && host.closes == base_closes + 16 &&
+         host.last_accel_code == ui::VKEY_OEM_6 && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0xBBu, 2u) == 1 && host.closes == base_closes + 17 &&
+         host.last_accel_code == ui::VKEY_OEM_PLUS && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0xBDu, 2u) == 1 && host.closes == base_closes + 18 &&
+         host.last_accel_code == ui::VKEY_OEM_MINUS && host.last_accel_mods == kCommand);
+  assert(run_unhandled(0x30u, 2u) == 1 && host.closes == base_closes + 19 &&
+         host.last_accel_code == ui::VKEY_0 && host.last_accel_mods == kCommand);
   // Editing keys & Ctrl+Delete stay unconsumed (return 0, zero posted tasks).
   assert(run_unhandled('C', 2u) == 0 && run_unhandled('V', 2u) == 0 &&
          run_unhandled('Z', 2u) == 0 && run_unhandled(0x2Eu, 2u) == 0 &&
-         host.closes == base_closes + 11);
+         host.closes == base_closes + 19);
   // Escape while menu/URL overlay is open stays unconsumed so the overlay closes first;
   // Ctrl+W / Ctrl+O still close/promote even while an overlay is open.
   host.url_edit_open_ = true;
-  assert(run_unhandled(0x1Bu, 0u) == 0 && host.closes == base_closes + 11);
-  assert(run_unhandled(0x57u, 2u) == 1 && host.closes == base_closes + 12);
+  assert(run_unhandled(0x1Bu, 0u) == 0 && host.closes == base_closes + 19);
+  assert(run_unhandled(0x57u, 2u) == 1 && host.closes == base_closes + 20);
   host.url_edit_open_ = false;
   // Inactive or closed window never consumes or dispatches.
   host.window.active = false;
-  assert(run_unhandled(0x57u, 2u) == 0 && host.closes == base_closes + 12);
+  assert(run_unhandled(0x57u, 2u) == 0 && host.closes == base_closes + 20);
   host.window.active = true;
   host.window.closed = true;
-  assert(run_unhandled(0x57u, 2u) == 0 && host.closes == base_closes + 12);
+  assert(run_unhandled(0x57u, 2u) == 0 && host.closes == base_closes + 20);
   host.window.closed = false;
   // Window deactivated after PostTask before RunAll must drop the queued task.
   assert(Host::UnhandledKey(&host, 0x57u, 2u) == 1 && runner->queue.size() == 1);
   host.window.active = false;
   runner->RunAll();
-  assert(host.closes == base_closes + 12);
+  assert(host.closes == base_closes + 20);
   host.window.active = true;
 
   // HTML5 tab fullscreen: CanEnterFullscreenModeForTab gate, WINDOW_MANAGEMENT

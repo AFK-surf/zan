@@ -2472,6 +2472,7 @@ struct LittleZanHarness {
   raw_ptr<ZanInvarLoader> owner_ = nullptr;
   int32_t surface_ = -1;
   uint64_t mount_gen_ = 1;
+  int url_edit_open_seq_ = 0;
   bool mounted_ = false;
   base::CallbackListSubscription remote_fallback_sub_;
   int layout_calls = 0;
@@ -2580,11 +2581,13 @@ int main() {
     lz2.owner_ = &remote;
     lz2.surface_ = 1;  // Same numeric ID as local will allocate!
     lz2.mounted_ = true;
+    lz2.url_edit_open_seq_ = 3;
     const uint64_t old_gen2 = lz2.mount_gen_;
     g_focused_nv = reinterpret_cast<void*>(uintptr_t{1});
     lz2.OnWinRemoteFallback();
     assert(lz2.owner_.get() == &local && lz2.surface_ == 1 && lz2.mounted_);
     assert(lz2.mount_gen_ != old_gen2);
+    assert(lz2.url_edit_open_seq_ == 0);
     assert(g_focus_calls == 1);
     lz2.Handle(old_gen2, 1, 56, "copyUrl", "{}");
     lz2.Handle(lz2.mount_gen_, 99, 57, "copyUrl", "{}");

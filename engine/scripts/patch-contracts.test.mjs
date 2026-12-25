@@ -380,10 +380,11 @@ test("Little Zan shares its 41 DIP bar with the native macOS window controls", (
        "ui::Accelerator(ui::VKEY_R, kCommand)", "ui::Accelerator(ui::VKEY_R, kCommand | ui::EF_SHIFT_DOWN)",
        "views::UnhandledKeyboardEventHandler unhandled_keyboard_event_handler_;",
        "unhandled_keyboard_event_handler_.HandleKeyboardEvent(",
-       "LittleZanReloadFor(", "ReloadPage(",
+       "ResolveStandaloneShortcut(", "ReloadPage(", "CopyCurrentUrl(",
+       "OpenUrlEditFromShortcut(", "ZoomPage(",
        'snap.Set("canGoBack", contents_->GetController().CanGoBack())',
        'snap.Set("canGoForward", contents_->GetController().CanGoForward())',
-       'ok = GoHistory(method == "goBack" ? -1 : 1)', "LittleZanHistoryStep(key.key_code())"]) {
+       'ok = GoHistory(method == "goBack" ? -1 : 1)']) {
     assert.ok(host.includes(fragment), fragment);
   }
   for (const fragment of ["WindowClass::kBrowser", "NSWindowStyleMaskFullSizeContentView",
