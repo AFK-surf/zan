@@ -324,6 +324,18 @@ class DrmTabStateMachine {
     return BeginActivation(scope, config);
   }
 
+  // The tab is detaching from its top-level window (`kInsertedIntoOtherTabStrip`
+  // / `kInsertedIntoSidePanel`). Tear down any active or activating container
+  // so its native child view is never stranded under the old window, without
+  // recording `taken_off_` or `left_by_itself_` so it can re-enter seamlessly.
+  DrmTabAction OnTabDetachedFromWindow() {
+    if (!HasContainer()) {
+      return DrmTabAction{};
+    }
+    return Leave(DrmFallbackReason::kNone,
+                 state_ == DrmTabState::kSystemContainer);
+  }
+
   // Final: nothing reported afterwards moves the tab again.
   DrmTabAction OnTabClosed() {
     const bool had_container = HasContainer();

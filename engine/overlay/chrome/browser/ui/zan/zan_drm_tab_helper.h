@@ -46,6 +46,7 @@ inline constexpr char kDrmTabSwitch[] = "zan-mixed-drm-tab";
 
 void RegisterDrmTabProfilePrefs(PrefRegistrySimple* registry);
 bool IsDrmTabEnabled(Profile* profile);
+bool IsSystemDrmAvailable();
 DrmRoutingConfig DrmRoutingConfigFromPrefs(Profile* profile);
 #if BUILDFLAG(IS_MAC)
 void* DrmMacNativeViewHandle(gfx::NativeView view);
@@ -125,11 +126,15 @@ class ZanDrmTabHelper final
   }
   const DrmTabCounters& counters() const { return counters_; }
   bool container_focused() const { return container_focused_; }
+  bool user_muted() const { return parking_mute_.user_muted(); }
+  void OnDetachingFromWindow();
   DrmTabController* controller() { return controller_.get(); }
   void SetDisplayStateChangedCallback(base::RepeatingClosure cb) {
     on_display_changed_ = std::move(cb);
   }
-  void SetShortcutHandler(base::RepeatingCallback<void(DrmHostShortcut)> h) {
+  using ShortcutCallback =
+      base::RepeatingCallback<void(content::WebContents*, DrmHostShortcut)>;
+  void SetShortcutHandler(ShortcutCallback h) {
     on_shortcut_ = std::move(h);
   }
 
@@ -188,7 +193,7 @@ class ZanDrmTabHelper final
   bool container_focused_ = false;
   base::OneShotTimer activation_timer_;
   base::RepeatingClosure on_display_changed_;
-  base::RepeatingCallback<void(DrmHostShortcut)> on_shortcut_;
+  ShortcutCallback on_shortcut_;
   std::unique_ptr<DrmTabController> controller_;
   base::WeakPtrFactory<ZanDrmTabHelper> weak_factory_{this};
   WEB_CONTENTS_USER_DATA_KEY_DECL();
@@ -207,12 +212,22 @@ class ZanDrmTabStripObserver final : public TabStripModelObserver {
       const TabStripSelectionChange& selection) override;
   void OnSplitTabChanged(const SplitTabChange& change) override;
   void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
+  void SetCallbacks(base::RepeatingClosure on_display_changed,
+                    ZanDrmTabHelper::ShortcutCallback on_shortcut);
  private:
   void AttachIfEnabled(content::WebContents* contents, bool active_in_strip);
+  void ApplyCallbacksToHelper(ZanDrmTabHelper* helper);
   void SyncVisibleInStrip();
   raw_ptr<TabStripModel> model_ = nullptr;
+  base::RepeatingClosure on_display_changed_;
+  ZanDrmTabHelper::ShortcutCallback on_shortcut_;
   std::vector<base::WeakPtr<ZanDrmTabHelper>> visible_helpers_;
 };
+
+void SetDrmTabStripCallbacks(
+    TabStripModel* model,
+    base::RepeatingClosure on_display_changed,
+    ZanDrmTabHelper::ShortcutCallback on_shortcut);
 
 }  // namespace zan
 

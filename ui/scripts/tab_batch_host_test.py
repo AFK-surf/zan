@@ -199,6 +199,15 @@ bool SetTabMuted(content::WebContents* wc, bool muted) {
   if (g_on_audio) g_on_audio();
   return true;
 }
+bool EffectiveDrmTabMuted(content::WebContents* wc) {
+  return wc && wc->IsAudioMuted();
+}
+std::string EffectiveDrmTabUrl(content::WebContents* wc) {
+  return wc ? wc->GetVisibleURL().spec() : std::string();
+}
+bool ApplyUserDrmTabMuted(content::WebContents* wc, bool muted) {
+  return wc && SetTabMuted(wc, muted);
+}
 
 struct Profile {
   bool otr = false;

@@ -78,9 +78,8 @@ void PopulateTabMeta(content::WebContents* wc, base::DictValue& entry) {
   if (!wc) {
     return;
   }
-  auto& nav = wc->GetController();
   entry.Set("canGoBack", chrome::CanGoBack(wc));
-  entry.Set("canGoForward", nav.CanGoForward());
+  entry.Set("canGoForward", chrome::CanGoForward(wc));
   entry.Set("audible", wc->IsCurrentlyAudible());
   entry.Set("muted", wc->IsAudioMuted());
   entry.Set("inPip", wc->HasPictureInPictureVideo() ||

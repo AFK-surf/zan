@@ -74,7 +74,10 @@
 #include "chrome/browser/ui/zan/zan_default_browser_platform.h"
 #include "chrome/browser/ui/zan/zan_download_flight_policy.h"
 #include "chrome/browser/ui/zan/zan_download_flight_widget.h"
+#include "chrome/browser/ui/browser_command_controller.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
+#include "chrome/browser/ui/zan/zan_drm_tab_helper.h"
+#include "chrome/browser/ui/zan/zan_drm_w2_policy.h"
 #include "chrome/browser/ui/zan/zan_drag_card_widget.h"
 #include "chrome/browser/ui/zan/zan_space_tip_widget.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
@@ -181,6 +184,99 @@ namespace zan {
 
 namespace {
 
+bool EffectiveDrmTabMuted(content::WebContents* wc) {
+  if (!wc) {
+    return false;
+  }
+  if (auto* drm = ZanDrmTabHelper::FromWebContents(wc);
+      drm && (drm->snapshot().in_container || drm->snapshot().activating)) {
+    return drm->user_muted();
+  }
+  return wc->IsAudioMuted();
+}
+
+bool ApplyUserDrmTabMuted(content::WebContents* wc, bool muted) {
+  if (!wc) {
+    return false;
+  }
+  if (auto* drm = ZanDrmTabHelper::FromWebContents(wc)) {
+    drm->OnUserToggleMute(muted);
+    return true;
+  }
+  return SetTabMuted(wc, muted);
+}
+
+std::string EffectiveDrmTabUrl(content::WebContents* wc) {
+  if (!wc) {
+    return std::string();
+  }
+  if (auto* drm = ZanDrmTabHelper::FromWebContents(wc);
+      drm && drm->snapshot().in_container && !drm->snapshot().url.empty()) {
+    return drm->snapshot().url;
+  }
+  return wc->GetVisibleURL().spec();
+}
+
+base::DictValue BuildDrmSnapshotDict(const DrmDisplaySnapshot& snap) {
+  base::DictValue d;
+  d.Set("activating", snap.activating);
+  d.Set("inContainer", snap.in_container);
+  d.Set("backend", snap.backend);
+  d.Set("fallbackReason", snap.fallback_reason);
+  if (snap.has_prompt) {
+    base::DictValue prompt;
+    prompt.Set("id", static_cast<double>(snap.prompt_id));
+    prompt.Set("backend", snap.prompt_backend);
+    prompt.Set("url", snap.prompt_url);
+    d.Set("prompt", std::move(prompt));
+  }
+  return d;
+}
+
+void ApplyDrmTabSnapshot(content::WebContents* wc,
+                         base::DictValue& entry,
+                         std::string& effective_url,
+                         bool& effective_back,
+                         bool& effective_fwd,
+                         bool is_active,
+                         std::optional<base::DictValue>& active_drm) {
+  auto* drm = wc ? ZanDrmTabHelper::FromWebContents(wc) : nullptr;
+  if (!drm) return;
+  const DrmDisplaySnapshot& ds = drm->snapshot();
+  if (ds.in_container) {
+    DrmEffectiveTabFields base_fields;
+    base_fields.url = effective_url;
+    if (const std::string* cur_title = entry.FindString("title")) {
+      base_fields.title = *cur_title;
+    } else {
+      base_fields.title = base::UTF16ToUTF8(wc->GetTitle());
+    }
+    base_fields.can_go_back = effective_back;
+    base_fields.can_go_forward = effective_fwd;
+    base_fields.is_loading = wc->ShouldShowLoadingUI();
+    base_fields.audible = wc->IsCurrentlyAudible();
+    base_fields.muted = wc->IsAudioMuted();
+    const DrmEffectiveTabFields merged =
+        MergeDrmTabDisplayFields(base_fields, ds, drm->user_muted());
+    effective_url = merged.url;
+    effective_back = merged.can_go_back;
+    effective_fwd = merged.can_go_forward;
+    entry.Set("url", merged.url);
+    entry.Set("title", merged.title);
+    entry.Set("loading", merged.is_loading);
+    entry.Set("canGoBack", merged.can_go_back);
+    entry.Set("canGoForward", merged.can_go_forward);
+    entry.Set("audible", merged.audible);
+    entry.Set("muted", merged.muted);
+  } else if (ds.activating) {
+    entry.Set("muted", drm->user_muted());
+  }
+  entry.Set("drm", BuildDrmSnapshotDict(ds));
+  if (is_active) {
+    active_drm = BuildDrmSnapshotDict(ds);
+  }
+}
+
 constexpr char kTopToolbarVisiblePref[] = "zan.top_toolbar_visible";
 
 // The Theme picked in Settings (`setThemeOverride`), for View › Appearance's
@@ -250,6 +346,10 @@ int ResolveCommandId(const std::string& command) {
   if (command == "back") return IDC_BACK;
   if (command == "forward") return IDC_FORWARD;
   if (command == "reload") return IDC_RELOAD;
+  if (command == "reloadBypassCache") return IDC_RELOAD_BYPASSING_CACHE;
+  if (command == "focusLocation") return IDC_FOCUS_LOCATION;
+  if (command == "nextTab") return IDC_CYCLE_TO_NEXT_TAB;
+  if (command == "prevTab") return IDC_CYCLE_TO_PREV_TAB;
   if (command == "stop") return IDC_STOP;
   if (command == "newTab") return IDC_NEW_TAB;
   if (command == "newWindow") return IDC_NEW_WINDOW;
@@ -916,6 +1016,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   clear_today_batches_.clear();
   tab_undo_stack_.ClearAll();
   if (observed_model_) {
+    ClearDrmTabStripCallbacks(observed_model_);
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
@@ -1211,6 +1312,7 @@ void ZanInvarSidebar::RebindActiveTabStripObserver() {
     return;
   }
   if (observed_model_) {
+    ClearDrmTabStripCallbacks(observed_model_);
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
@@ -1220,6 +1322,7 @@ void ZanInvarSidebar::RebindActiveTabStripObserver() {
   if (next_model) {
     observed_model_ = next_model;
     observed_model_->AddObserver(this);
+    BindDrmTabStripCallbacks(observed_model_);
     RebindActiveSecurityObserver();
     RebindActiveContentSettingsObserver();
     RebindActiveZoomObserver();
@@ -3163,6 +3266,7 @@ bool ZanInvarSidebar::ReattachLocalAfterRemoteFallback() {
 #endif
 
 void ZanInvarSidebar::OnHostBoundsChanged() {
+  NotifyDrmBoundsChanged();
   ZanInvarLoader* loader = SurfaceLoader();
   if (!attached_to_host_view_ || !host_view_ || surface_id_ <= 0 ||
       !loader->is_loaded()) {
@@ -4354,6 +4458,7 @@ void ZanInvarSidebar::OnActiveTabZoomChanged(content::WebContents* wc,
                                              double old_zoom_level,
                                              double new_zoom_level,
                                              bool can_show_bubble) {
+  ForwardDrmTabZoomChanged(wc, new_zoom_level);
   ScheduleCoalescedSnapshot();
   content::WebContents* active_wc =
       observed_model_ ? observed_model_->GetActiveWebContents() : nullptr;
@@ -4439,6 +4544,10 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     TabStripModel* tab_strip_model,
     const TabStripModelChange& change,
     const TabStripSelectionChange& selection) {
+  if (selection.active_tab_changed()) {
+    SyncDrmCommandStateForStrip(tab_strip_model, selection.old_contents,
+                                selection.new_contents);
+  }
   if (shell_view_ && shell_view_->overlay())
     shell_view_->overlay()->RefreshPopupMouseAccess();
   const std::string active_pid = GetActiveProfileId();
@@ -4962,6 +5071,37 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   }
   const base::DictValue empty_params;
   const base::DictValue& params = parsed ? *parsed : empty_params;
+
+  if (method == "drmPromptDecision" || method == "drmSwitchToChromium" ||
+      method == "drmRequestContainer") {
+    TabStripModel* active_model = active_browser->GetTabStripModel();
+    content::WebContents* wc =
+        active_model ? active_model->GetActiveWebContents() : nullptr;
+    auto* helper = wc ? ZanDrmTabHelper::FromWebContents(wc) : nullptr;
+    if (!helper) {
+      Reply(reply_surface_id, req_id, false, base::Value("drm_inactive"));
+      return;
+    }
+    if (method == "drmPromptDecision") {
+      const std::string* raw_choice = params.FindString("choice");
+      const auto choice = raw_choice ? ParseDrmPromptChoice(*raw_choice)
+                                     : std::nullopt;
+      const std::optional<double> raw_id = params.FindDouble("promptId");
+      const auto prompt_id =
+          raw_id.has_value() ? ParseDrmPromptId(*raw_id) : std::nullopt;
+      if (!choice.has_value() || !prompt_id.has_value()) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_prompt"));
+        return;
+      }
+      helper->OnPromptDecision(*choice, *prompt_id);
+    } else if (method == "drmSwitchToChromium") {
+      helper->OnUserSwitchToChromium();
+    } else {
+      helper->OnUserRequestContainer();
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
 
   if (method == "setSidebarTransientOpen") {
     const bool open = params.FindBool("open").value_or(false);
@@ -6461,7 +6601,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("invalid_mute"));
       return;
     }
-    const bool ok = SetTabMuted(model->GetWebContentsAt(*idx), *muted);
+    content::WebContents* mute_wc = model->GetWebContentsAt(*idx);
+    const bool ok = ApplyUserDrmTabMuted(mute_wc, *muted);
+    if (ok && mute_wc && ZanDrmTabHelper::FromWebContents(mute_wc)) {
+      ScheduleCoalescedSnapshot();
+    }
     Reply(reply_surface_id, req_id, ok, base::Value(ok));
     return;
   }
@@ -6712,7 +6856,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         return;
       }
       content::WebContents* wc = model->GetWebContentsAt(*bound_idx);
-      const bool ok = wc && SetTabMuted(wc, !wc->IsAudioMuted());
+      const bool ok =
+          wc && ApplyUserDrmTabMuted(wc, !EffectiveDrmTabMuted(wc));
       if (ok) {
         PushSnapshot();
       }
@@ -11274,6 +11419,19 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
                 bound_loading = bwc->ShouldShowLoadingUI();
                 bound_audible = bwc->IsCurrentlyAudible();
                 bound_muted = bwc->IsAudioMuted();
+                if (auto* drm = ZanDrmTabHelper::FromWebContents(bwc);
+                    drm && (drm->snapshot().in_container ||
+                            drm->snapshot().activating)) {
+                  DrmEffectiveTabFields fav_base;
+                  fav_base.is_loading = bound_loading;
+                  fav_base.audible = bound_audible;
+                  fav_base.muted = bound_muted;
+                  const DrmEffectiveTabFields merged = MergeDrmTabDisplayFields(
+                      fav_base, drm->snapshot(), drm->user_muted());
+                  bound_loading = merged.is_loading;
+                  bound_audible = merged.audible;
+                  bound_muted = merged.muted;
+                }
                 bound_discarded = IsTabDiscarded(bwc);
               }
             }
@@ -11395,6 +11553,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   std::string active_pwa_id;
   bool active_pwa_can_uninstall = false;
   base::DictValue active_site_security;
+  std::optional<base::DictValue> active_drm;
 
   if (BrowserWindowInterface* active_browser = GetActiveBrowser()) {
     if (TabStripModel* model = active_browser->GetTabStripModel()) {
@@ -11451,12 +11610,17 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         if (model->IsTabPinned(i)) {
           TellPinnedRow(active_profile_id, tab_id, wc, i == active_index, entry);
         }
+        std::string effective_url = url;
+        bool effective_back = chrome::CanGoBack(wc);
+        bool effective_fwd = chrome::CanGoForward(wc);
+        ApplyDrmTabSnapshot(wc, entry, effective_url, effective_back,
+                            effective_fwd, i == active_index, active_drm);
         if (i == active_index) {
           active_tab_id = tab_id;
-          active_url = url;
+          active_url = effective_url;
           split_active = in_split;
-          can_go_back = chrome::CanGoBack(wc);
-          can_go_forward = wc->GetController().CanGoForward();
+          can_go_back = effective_back;
+          can_go_forward = effective_fwd;
           active_site_security = GetSiteSecurityInfo(wc, active_security_level);
           active_site_permissions = GetSitePermissions(wc);
           const SitePwaInfo pwa = GetSitePwaState(wc);
@@ -11509,6 +11673,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("splitActive", split_active);
   snap.Set("canGoBack", can_go_back);
   snap.Set("canGoForward", can_go_forward);
+  if (active_drm.has_value()) {
+    snap.Set("activeDrm", std::move(*active_drm));
+  }
   snap.Set("tabs", std::move(tabs));
   if (extensions_bridge_) {
     BrowserWindowInterface* ext_browser = GetActiveBrowser();
@@ -12090,9 +12257,9 @@ mac_menu::Context ZanInvarSidebar::MenuBarContext() const {
   content::WebContents* wc = model->GetWebContentsAt(index);
   if (!wc || IsEmptyPlaceholderTab(wc)) return c;
   c.page_empty = false;
-  c.page_internal = !wc->GetVisibleURL().SchemeIsHTTPOrHTTPS();
+  c.page_internal = !GURL(EffectiveDrmTabUrl(wc)).SchemeIsHTTPOrHTTPS();
   c.tab_pinned = model->IsTabPinned(index);
-  c.tab_muted = wc->IsAudioMuted();
+  c.tab_muted = EffectiveDrmTabMuted(wc);
   c.tab_unloaded = IsTabDiscarded(wc);
   const std::string pid = GetActiveProfileId();
   const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
@@ -12118,6 +12285,94 @@ std::vector<std::string> ZanInvarSidebar::MenuBarSpaceNames() const {
                         : "Space " + base::NumberToString(names.size() + 1));
   }
   return names;
+}
+
+void ZanInvarSidebar::BindDrmTabStripCallbacks(TabStripModel* model) {
+  if (!model) return;
+  SetDrmTabStripCallbacks(
+      model,
+      base::BindRepeating(&ZanInvarSidebar::HandleDrmDisplayStateChanged,
+                          weak_factory_.GetWeakPtr()),
+      base::BindRepeating(&ZanInvarSidebar::HandleDrmHostShortcut,
+                          weak_factory_.GetWeakPtr()));
+}
+
+void ZanInvarSidebar::ClearDrmTabStripCallbacks(TabStripModel* model) {
+  if (!model) return;
+  SetDrmTabStripCallbacks(model, base::RepeatingClosure(),
+                          ZanDrmTabHelper::ShortcutCallback());
+}
+
+void ZanInvarSidebar::NotifyDrmBoundsChanged() {
+  NotifyDrmTabBoundsChanged(observed_model_);
+}
+
+void ZanInvarSidebar::ForwardDrmTabZoomChanged(content::WebContents* wc,
+                                               double new_zoom_level) {
+  if (!wc) return;
+  if (auto* h = ZanDrmTabHelper::FromWebContents(wc)) {
+    h->OnTabZoomChanged(blink::ZoomLevelToZoomFactor(new_zoom_level));
+  }
+}
+
+void ZanInvarSidebar::SyncActiveDrmCommandState() {
+  BrowserWindowInterface* active = GetActiveBrowser();
+  if (!active) return;
+  auto* cmd_ctrl = chrome::BrowserCommandController::From(active);
+  if (!cmd_ctrl) return;
+  cmd_ctrl->TabStateChanged();
+  TabStripModel* model = active->GetTabStripModel();
+  content::WebContents* wc = model ? model->GetActiveWebContents() : nullptr;
+  if (!wc) return;
+  bool is_loading = wc->ShouldShowLoadingUI();
+  if (auto* drm = ZanDrmTabHelper::FromWebContents(wc);
+      drm && drm->snapshot().in_container) {
+    is_loading = drm->snapshot().is_loading;
+  }
+  cmd_ctrl->LoadingStateChanged(is_loading, /*force=*/true);
+}
+
+void ZanInvarSidebar::SyncDrmCommandStateForStrip(
+    TabStripModel* tab_strip_model,
+    content::WebContents* old_contents,
+    content::WebContents* new_contents) {
+  if (!tab_strip_model || tab_strip_model != observed_model_) return;
+  const bool involves_drm =
+      (old_contents && ZanDrmTabHelper::FromWebContents(old_contents)) ||
+      (new_contents && ZanDrmTabHelper::FromWebContents(new_contents));
+  if (!involves_drm) return;
+  SyncActiveDrmCommandState();
+}
+
+void ZanInvarSidebar::HandleDrmDisplayStateChanged() {
+  SyncActiveDrmCommandState();
+  ScheduleCoalescedSnapshot();
+}
+
+void ZanInvarSidebar::HandleDrmHostShortcut(content::WebContents* source_wc,
+                                            DrmHostShortcut shortcut) {
+  const std::string_view cmd = DrmShortcutCommandName(shortcut);
+  if (cmd.empty() || !source_wc) return;
+  const int cmd_id = ResolveCommandId(std::string(cmd));
+  BrowserWindowInterface* target = GetActiveBrowser();
+  TabStripModel* model = target ? target->GetTabStripModel() : nullptr;
+  if (cmd_id == 0 || !target || !model) return;
+  const int source_idx = model->GetIndexOfWebContents(source_wc);
+  if (source_idx == TabStripModel::kNoTab) return;
+  const int active_idx = model->active_index();
+  if (source_idx != active_idx) {
+    const auto active_split =
+        active_idx != TabStripModel::kNoTab
+            ? model->GetSplitForTab(active_idx)
+            : std::nullopt;
+    const auto source_split = model->GetSplitForTab(source_idx);
+    if (!active_split.has_value() || source_split != active_split) {
+      return;
+    }
+    model->ActivateTabAt(source_idx);
+  }
+  if (!chrome::IsCommandEnabled(target, cmd_id)) return;
+  chrome::ExecuteCommand(target, cmd_id);
 }
 
 void ZanInvarSidebar::PushHostUiAction(std::string_view action) {
@@ -14157,8 +14412,8 @@ zan::TabBatchView ZanInvarSidebar::BuildTabBatchView(
       t.split_id = split->ToString();
     }
     t.pinned = model->IsTabPinned(i);
-    t.muted = wc->IsAudioMuted();
-    const std::string url = wc->GetVisibleURL().spec();
+    t.muted = EffectiveDrmTabMuted(wc);
+    const std::string url = EffectiveDrmTabUrl(wc);
     t.copyable = ShouldCopyTabUrl(url);
     t.refused_by_folder = IsBlankOrInternalNewTab(url);
     t.archive_pending = pending_archives_.contains(t.id);
@@ -14330,8 +14585,8 @@ void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
           break;
         case zan::TabBatchOp::kMute:
         case zan::TabBatchOp::kUnmute:
-          SetTabMuted(model->GetWebContentsAt(*idx),
-                      req.op == zan::TabBatchOp::kMute);
+          ApplyUserDrmTabMuted(model->GetWebContentsAt(*idx),
+                               req.op == zan::TabBatchOp::kMute);
           break;
         case zan::TabBatchOp::kFolder:
           PlaceTabInFolder(pid, tab_id, model->GetWebContentsAt(*idx),

@@ -596,6 +596,9 @@ struct ZanInvarSidebar : public TabStripModelObserver {
     }
   }
 
+  void BindDrmTabStripCallbacks(TabStripModel*) {}
+  void ClearDrmTabStripCallbacks(TabStripModel*) {}
+  void ForwardDrmTabZoomChanged(W*, double) {}
   void RebindActiveZoomObserver();
   void RebindActiveTabStripObserver();
   void OnActiveTabZoomChanged(W*, double, double, bool);

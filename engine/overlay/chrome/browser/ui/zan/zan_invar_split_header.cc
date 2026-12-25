@@ -24,6 +24,9 @@
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_drm_tab_helper.h"
+#include "chrome/browser/ui/zan/zan_drm_w2_policy.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_pane_drag.h"
@@ -514,13 +517,35 @@ class ZanInvarSplitHeader final
     if (!mounted() || !browser_ || !GetWidget()) return;
     base::DictValue snap;
     content::WebContents* wc = web_contents_.get();
-    const GURL url = (wc && !IsEmptyPlaceholderTab(wc)) ? wc->GetVisibleURL() : GURL();
+    GURL url = (wc && !IsEmptyPlaceholderTab(wc)) ? wc->GetVisibleURL() : GURL();
+    std::string title = wc ? base::UTF16ToUTF8(wc->GetTitle()) : std::string();
+    bool can_back = wc && wc->GetController().CanGoBack();
+    bool can_forward = wc && wc->GetController().CanGoForward();
+    bool loading = wc && wc->IsLoading();
+    if (auto* drm = wc ? ZanDrmTabHelper::FromWebContents(wc) : nullptr;
+        drm && drm->snapshot().in_container) {
+      DrmEffectiveTabFields base_fields;
+      base_fields.url = url.spec();
+      base_fields.title = title;
+      base_fields.can_go_back = can_back;
+      base_fields.can_go_forward = can_forward;
+      base_fields.is_loading = loading;
+      const DrmEffectiveTabFields merged = MergeDrmTabDisplayFields(
+          base_fields, drm->snapshot(), drm->user_muted());
+      if (!merged.url.empty()) {
+        url = GURL(merged.url);
+      }
+      title = merged.title;
+      can_back = merged.can_go_back;
+      can_forward = merged.can_go_forward;
+      loading = merged.is_loading;
+    }
     snap.Set("url", url.spec());
     snap.Set("host", url.has_port() ? url.GetHost() + ":" + url.GetPort() : url.GetHost());
-    snap.Set("title", wc ? base::UTF16ToUTF8(wc->GetTitle()) : std::string());
-    snap.Set("canGoBack", wc && wc->GetController().CanGoBack());
-    snap.Set("canGoForward", wc && wc->GetController().CanGoForward());
-    snap.Set("loading", wc && wc->IsLoading());
+    snap.Set("title", title);
+    snap.Set("canGoBack", can_back);
+    snap.Set("canGoForward", can_forward);
+    snap.Set("loading", loading);
     snap.Set("isSecure", !url.SchemeIs("http"));
     snap.Set("active", is_active_);
     snap.Set("darkMode", dark_mode_);
@@ -605,19 +630,27 @@ class ZanInvarSplitHeader final
         restore_active_focus();
         return true;
       case SplitHeaderIntent::kBack:
-        if (wc->GetController().CanGoBack()) wc->GetController().GoBack();
+        if (!DrmTabGoBack(wc) && wc->GetController().CanGoBack()) {
+          wc->GetController().GoBack();
+        }
         restore_active_focus();
         return true;
       case SplitHeaderIntent::kForward:
-        if (wc->GetController().CanGoForward()) wc->GetController().GoForward();
+        if (!DrmTabGoForward(wc) && wc->GetController().CanGoForward()) {
+          wc->GetController().GoForward();
+        }
         restore_active_focus();
         return true;
       case SplitHeaderIntent::kReload:
-        wc->GetController().Reload(content::ReloadType::NORMAL, true);
+        if (!DrmTabReload(wc, /*bypass_cache=*/false)) {
+          wc->GetController().Reload(content::ReloadType::NORMAL, true);
+        }
         restore_active_focus();
         return true;
       case SplitHeaderIntent::kStop:
-        wc->Stop();
+        if (!DrmTabStop(wc)) {
+          wc->Stop();
+        }
         restore_active_focus();
         return true;
       case SplitHeaderIntent::kCopy: {

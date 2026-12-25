@@ -60,7 +60,8 @@ base::DictValue ToolbarSnapshot(const base::DictValue& src) {
   base::DictValue out;
   for (const auto* key :
        {"activeTabId", "canGoBack", "canGoForward", "darkMode", "splitActive",
-        "faviconScope", "isOffTheRecord", "windowTranslucent"}) {
+        "activeDrm", "faviconScope", "isOffTheRecord",
+        "windowTranslucent"}) {
     if (auto* value = src.Find(key))
       out.Set(key, value->Clone());
   }
