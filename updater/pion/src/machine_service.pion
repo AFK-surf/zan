@@ -19,6 +19,13 @@ let MACHINE_INBOX_VALUE : String = "UpdateInboxName"
 let MACHINE_REQUEST_PREFIX : String = "req-"
 let MACHINE_PUBLIC_STATUS_FILE : String = "updater-status.json"
 let SERVICE_MAX_REQUESTS : Int = 32
+let SERVICE_MAX_PAYLOAD_FAILURES : Int = 3
+
+enum ServiceRequestOutcome {
+  Exit(Int)
+  Skip(String)
+  PayloadFailure(String)
+}
 
 fn service_inbox_name(name : String) -> Bool { service_random_name(name, MACHINE_INBOX_PREFIX) }
 
@@ -69,6 +76,7 @@ fn machine_provision_service(w : World, root : String) -> Unit {
     name: MACHINE_SERVICE_NAME, display_name: MACHINE_SERVICE_DISPLAY, description: MACHINE_SERVICE_DESC,
     bin_path: "\"" + exe + "\" service-run", dacl_sddl: MACHINE_SERVICE_SDDL, demand_start: true,
   })
+  let _ = machine_data_dir()
   let _ = machine_install_inbox(w)
   if machine_system_tool("schtasks.exe") is Ok(tool) {
     let _ = run_updater_tool(w, [tool, "/Delete", "/F", "/TN", MACHINE_TASK_NAME])
@@ -148,23 +156,36 @@ fn machine_remove_service_and_task(w : World, stop_timeout_ms : Int64 = 15000L) 
   Ok(inbox_clean)
 }
 
+fn service_request_before(a_future : Bool, a_time : Int64, b_future : Bool, b_time : Int64) -> Bool {
+  if a_future != b_future { return !a_future }
+  a_time > b_time
+}
+
 fn service_requests(w : World, inbox : String) -> Result[Array[String], String] {
   let dir = io_result(fs::open_dir(w, inbox))?
   let entries = fs::dir_read_dir(w, dir)
+  let now_ms = clock_now_ms(w)
   let names : Array[String] = []
   let times : Array[Int64] = []
+  let futures : Array[Bool] = []
   if entries is Ok(list) {
     for entry in list {
       if !service_request_name(entry.name) { continue }
       if fs::dir_symlink_metadata_at(w, dir, entry.name) is Ok(meta) &&
       meta.reparse_tag == 0 && meta.kind is fs::FileKind::Dir {
+        let is_future = meta.mtime_ms > now_ms
+        let eff_time = if is_future { now_ms } else { meta.mtime_ms }
         let mut i = names.length()
-        if i < SERVICE_MAX_REQUESTS { names.push(""); times.push(0L) }
-        while i > 0 && times[i - 1] < meta.mtime_ms {
-          if i < SERVICE_MAX_REQUESTS { names[i] = names[i - 1]; times[i] = times[i - 1] }
+        if i < SERVICE_MAX_REQUESTS { names.push(""); times.push(0L); futures.push(true) }
+        while i > 0 && service_request_before(is_future, eff_time, futures[i - 1], times[i - 1]) {
+          if i < SERVICE_MAX_REQUESTS {
+            names[i] = names[i - 1]
+            times[i] = times[i - 1]
+            futures[i] = futures[i - 1]
+          }
           i = i - 1
         }
-        if i < SERVICE_MAX_REQUESTS { names[i] = entry.name; times[i] = meta.mtime_ms }
+        if i < SERVICE_MAX_REQUESTS { names[i] = entry.name; times[i] = eff_time; futures[i] = is_future }
       }
     }
   }
@@ -173,49 +194,96 @@ fn service_requests(w : World, inbox : String) -> Result[Array[String], String] 
   Ok(names)
 }
 
-fn service_request_dir(w : World, cfg : MachineApply, dir : fs::Dir) -> Result[Int, String] {
+fn service_request_dir_with(
+  w : World, root : String, dir : fs::Dir,
+  verify : (String) -> Result[Manifest, String],
+  apply_payload : (String, fs::File, Bool) -> Result[Int, String],
+) -> ServiceRequestOutcome {
   let opts = fs::OpenOptions::{ ..fs::open_options(), nofollow: true, nonblock: true }
-  let env = io_result(fs::dir_open_file(w, dir, "envelope.json", opts))?
+  let env = match io_result(fs::dir_open_file(w, dir, "envelope.json", opts)) {
+    Ok(f) => f
+    Err(e) => return ServiceRequestOutcome::Skip(e)
+  }
   let raw = machine_read_limited(w, env, MAX_RELEASE_MANIFEST_BYTES.to_int())
   let _ = fs::close(w, env)
-  let envelope = raw?
-  let (release, _) = machine_verify_release(w, cfg, envelope)?
-  if release.paused { return Ok(17) }
+  let envelope = match raw {
+    Ok(s) => s
+    Err(e) => return ServiceRequestOutcome::Skip(e)
+  }
+  let release = match verify(envelope) {
+    Ok(r) => r
+    Err(e) => return ServiceRequestOutcome::Skip(e)
+  }
+  if release.paused { return ServiceRequestOutcome::Skip("manifest is paused") }
   let artifact = match release.platforms.get("win32-x64") {
     Some(a) => a
-    None => return Ok(17)
+    None => return ServiceRequestOutcome::Skip("manifest missing win32-x64")
   }
-  let file = io_result(fs::dir_open_file(w, dir, "payload.bin", opts))?
-  let apply = fn() -> Result[Int, String] {
-    let meta = io_result(fs::file_metadata(w, file))?
-    if !(meta.kind is fs::FileKind::File) || meta.size <= 0L || meta.size > MAX_MACHINE_SETUP { return Ok(17) }
-    let current = machine_state(w, cfg.root).committed
+  let file = match io_result(fs::dir_open_file(w, dir, "payload.bin", opts)) {
+    Ok(f) => f
+    Err(e) => return ServiceRequestOutcome::Skip(e)
+  }
+  let apply = fn() -> ServiceRequestOutcome {
+    let meta = match io_result(fs::file_metadata(w, file)) {
+      Ok(m) => m
+      Err(e) => return ServiceRequestOutcome::Skip(e)
+    }
+    if !(meta.kind is fs::FileKind::File) || meta.size <= 0L || meta.size > MAX_MACHINE_SETUP {
+      return ServiceRequestOutcome::Skip("invalid machine installer file")
+    }
+    let current = machine_state(w, root).committed
     let patch = if current != "" { machine_delta_for(artifact, current) } else { Err("no base") }
     let is_delta = patch is Ok(d) && d.size == meta.size
-    if !is_delta && meta.size != artifact.installer.size { return Ok(17) }
-    machine_apply_locked(w, cfg, envelope, file, if is_delta { Some(machine_registration()) } else { None })
+    if !is_delta && meta.size != artifact.installer.size {
+      return ServiceRequestOutcome::Skip("invalid machine installer size")
+    }
+    match apply_payload(envelope, file, is_delta) {
+      Ok(code) => ServiceRequestOutcome::Exit(code)
+      Err(e) => ServiceRequestOutcome::PayloadFailure(e)
+    }
   }
   let result = apply()
   let _ = fs::close(w, file)
   result
 }
 
+fn service_request_dir(w : World, cfg : MachineApply, dir : fs::Dir) -> ServiceRequestOutcome {
+  service_request_dir_with(
+    w, cfg.root, dir,
+    fn(envelope : String) -> Result[Manifest, String] {
+      let (release, _) = machine_verify_release(w, cfg, envelope)?
+      Ok(release)
+    },
+    fn(envelope : String, file : fs::File, is_delta : Bool) -> Result[Int, String] {
+      machine_apply_locked(w, cfg, envelope, file, if is_delta { Some(machine_registration()) } else { None })
+    },
+  )
+}
+
 fn service_inbox_at(
-  w : World, inbox : String, handle : (fs::Dir) -> Result[Int, String],
+  w : World, inbox : String, handle : (fs::Dir) -> ServiceRequestOutcome,
 ) -> Result[Int, String] {
   let requests = service_requests(w, inbox)?
   let parent = io_result(fs::open_dir(w, inbox))?
   let mut saw_conflict = false
+  let mut payload_failures = 0
   let mut outcome : Option[Int] = None
   for name in requests {
     if fs::open_subdir(w, parent, name) is Ok(dir) {
       let result = handle(dir)
       let _ = fs::dir_close(w, dir)
       match result {
-        Ok(0) => { outcome = Some(0); break }
-        Ok(17) => saw_conflict = true
-        Ok(code) => { outcome = Some(code); break }
-        Err(_) => ()
+        ServiceRequestOutcome::Exit(0) => { outcome = Some(0); break }
+        ServiceRequestOutcome::Exit(17) => saw_conflict = true
+        ServiceRequestOutcome::Exit(code) => { outcome = Some(code); break }
+        ServiceRequestOutcome::Skip(_) => ()
+        ServiceRequestOutcome::PayloadFailure(_) => {
+          payload_failures += 1
+          if payload_failures >= SERVICE_MAX_PAYLOAD_FAILURES {
+            outcome = Some(0)
+            break
+          }
+        }
       }
     }
   }
@@ -228,7 +296,7 @@ fn service_inbox_at(
 
 fn service_inbox(w : World, cfg : MachineApply) -> Result[Int, String] {
   let inbox = machine_inbox()?
-  service_inbox_at(w, inbox, fn(dir : fs::Dir) -> Result[Int, String] {
+  service_inbox_at(w, inbox, fn(dir : fs::Dir) -> ServiceRequestOutcome {
     service_request_dir(w, cfg, dir)
   })
 }

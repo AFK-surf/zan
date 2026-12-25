@@ -366,8 +366,16 @@ fn machine_wait_service(w : World) -> Result[Option[Int], String] {
   Ok(Some(machine_service_exit(res.win32_exit_code, res.service_exit_code)))
 }
 
+fn machine_is_local_conflict(state : MachineState, version : String, sha : String = "") -> Bool {
+  match machine_plan(state, version, sha, "") {
+    MachinePlan::Conflict | MachinePlan::Replay => true
+    _ => false
+  }
+}
+
 fn machine_service_wait_commit(
   w : World, root : String, version : String, wait_service : () -> Result[Option[Int], String],
+  sha : String = "",
 ) -> Result[Option[Int], String] {
   let mut result = wait_service()?
   // If we attached to a service instance that was already winding down before
@@ -375,9 +383,16 @@ fn machine_service_wait_commit(
   if result is Some(0) && !machine_complete(machine_state(w, root), version) {
     result = wait_service()?
   }
+  let state = machine_state(w, root)
   // If the service still exited 0 without committing (e.g. inbox saturated with
   // 32 decoy req-* dirs), return None so machine_handoff falls back to UAC.
-  if result is Some(0) && !machine_complete(machine_state(w, root), version) {
+  if result is Some(0) && !machine_complete(state, version) {
+    return Ok(None)
+  }
+  // Exit 17 from the shared inbox may come from another user's conflicting
+  // request. Only propagate it when local install state actually conflicts with
+  // this target version; otherwise fall back to UAC without retiring pending.
+  if result is Some(17) && !machine_complete(state, version) && !machine_is_local_conflict(state, version, sha) {
     return Ok(None)
   }
   Ok(result)
@@ -388,7 +403,7 @@ fn machine_service_wait_commit(
 // service or inbox is unavailable so machine_handoff falls back to runas UAC.
 fn machine_service_handoff(
   w : World, root : String, data : String, env_path : String, payload_path : String,
-  payload : FileArtifact, version : String,
+  payload : FileArtifact, version : String, installer_sha : String,
 ) -> Result[Option[Int], String] {
   match win_ops::service_query_status(MACHINE_SERVICE_NAME) {
     Err(e) => if machine_service_unavailable(e) { return Ok(None) } else { return Err(e.message()) }
@@ -413,7 +428,7 @@ fn machine_service_handoff(
     setup_atomic(path_join(dir, "envelope.json"), raw_env)?
     machine_service_wait_commit(w, root, version, fn() -> Result[Option[Int], String] {
       machine_wait_service(w)
-    })
+    }, sha=installer_sha)
   }
   let result = submit()
   let _ = machine_remove_request(w, dir, journal)
@@ -432,7 +447,7 @@ fn machine_handoff(w : World, data : String, pending : PendingAppUpdate, trust :
   if !eq_ignore_ascii_case(pending.staged_path, exe) || !eq_ignore_ascii_case(pending.envelope_path, env) {
     return Err("pending machine files outside staging")
   }
-  let validate = fn() -> Result[FileArtifact, String] {
+  let validate = fn() -> Result[(FileArtifact, String), String] {
     let signed = verify_update_envelope(machine_read(w, env, MAX_RELEASE_MANIFEST_BYTES.to_int())?,
       keys, empty_machine_watermark(), clock_now_ms(w) / 1000L, false)?
     let release = signed.manifest
@@ -456,17 +471,17 @@ fn machine_handoff(w : World, data : String, pending : PendingAppUpdate, trust :
     }
     machine_verify_file(w, exe, payload.size, payload.sha256)?
     if !delta { machine_trusts(publisher, exe)? }
-    Ok(payload)
+    Ok((payload, artifact.installer.sha256))
   }
-  let payload = match validate() {
-    Ok(p) => p
+  let (payload, installer_sha) = match validate() {
+    Ok(pair) => pair
     Err(err) => {
       machine_retire_failed_pending(w, data, pending)
       return Err(err)
     }
   }
   io_result(os::chdir(w, root))?
-  let code = match machine_service_handoff(w, root, data, env, exe, payload, pending.version)? {
+  let code = match machine_service_handoff(w, root, data, env, exe, payload, pending.version, installer_sha)? {
     Some(code) => code
     None => {
       let args = ["machine-apply", "--envelope", env, if delta { "--delta" } else { "--installer" }, exe]

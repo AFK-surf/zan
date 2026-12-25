@@ -160,6 +160,7 @@ fn machine_apply_file(
 
 fn machine_apply_command(w : World, args : argp::Matches, trust : UpdaterTrust) -> Result[Int, String] {
   if !os::is_windows() { return Err("machine-apply requires Windows") }
+  win_result(win_ops::set_default_dll_directories_system32())?
   if !win_result(win_ops::is_admin())? { return machine_exit(w, 5, "machine-apply requires administrator privileges") }
   let env = args.str("envelope").unwrap_or("")
   let installer = args.str("installer").unwrap_or("")
