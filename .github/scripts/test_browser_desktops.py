@@ -502,7 +502,9 @@ class DesktopTest(unittest.TestCase):
 
     def test_ci_library_marker_before_extraction(self):
         row, _ = fixture("win32-x64")
-        with tempfile.TemporaryDirectory() as tmp:
+        win = gates.win_candidate
+        # The fixture is the single library of a host before 0.5.26, whatever the checked-in manifest says.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(win, "libraries", return_value=(win.LOCAL,)):
             archive = Path(tmp, "fixture.zip")
             for trace in (False, True):
                 with zipfile.ZipFile(archive, "w") as z:
@@ -517,6 +519,41 @@ class DesktopTest(unittest.TestCase):
                         gates.download(row, dest, "darwin-arm64", trace=trace)
                     self.assertFalse(dest.exists())
                     gates.download(row, dest, "win32-x64", trace=trace)
+
+    def test_win_remote_artifacts_require_all_three_and_only_ui_can_trace(self):
+        row, _ = fixture("win32-x64")
+        win = gates.win_candidate
+        marker = b"ZAN_TEST_ACTION_TRACE_FILE"
+        three = (win.REMOTE, win.GPU, win.LOCAL)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(win, "libraries", return_value=three):
+            archive = Path(tmp, "three.zip")
+            for files, trace, error in [
+                ({win.REMOTE: marker, win.GPU: b"gpu"}, True, "Wrong CI library"),
+                ({win.LOCAL: b"shell"}, False, "Wrong CI library"),
+                ({win.REMOTE: marker, win.GPU: marker, win.LOCAL: b"shell"}, True, "marker"),
+                ({win.REMOTE: marker, win.GPU: b"gpu", win.LOCAL: marker}, True, "marker"),
+                ({win.REMOTE: marker, win.GPU: b"gpu", win.LOCAL: b"shell"}, False, "marker"),
+                ({win.REMOTE: marker, win.GPU: b"gpu", win.LOCAL: b"shell"}, True, None),
+                ({win.REMOTE: b"ui", win.GPU: b"gpu", win.LOCAL: b"shell"}, False, None),
+            ]:
+                with zipfile.ZipFile(archive, "w") as z:
+                    for name, data in files.items():
+                        z.writestr(name, data)
+                data = archive.read_bytes()
+                row["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+                with patch.object(gates, "_open_url", side_effect=lambda *_a, **_k: io.BytesIO(data)):
+                    dest = Path(tmp, f"{trace}-{len(files)}-{error}")
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            gates.download(row, dest, "win32-x64", trace=trace)
+                        self.assertFalse(dest.exists())
+                    else:
+                        gates.download(row, dest, "win32-x64", trace=trace)
+                        self.assertEqual({f.name: f.read_bytes() for f in dest.iterdir()}, files)
+                        gates.verify_library_dir(dest, "win32-x64", trace=trace)
+                        (dest / win.LOCAL).unlink()
+                        with self.assertRaisesRegex(ValueError, "Wrong CI library"):
+                            gates.verify_library_dir(dest, "win32-x64", trace=trace)
 
     def test_windows_verify_step_exports_the_current_git_bash(self):
         desktop = (Path(__file__).resolve().parents[1] / "workflows/browser-desktops.yml").read_text()
@@ -1224,16 +1261,19 @@ class DesktopTest(unittest.TestCase):
     def test_verify_library_dir_checks_exact_set_and_marker(self):
         mac = gates.mac_candidate
         marker = b"ZAN_TEST_ACTION_TRACE_FILE"
+        win_mod = gates.win_candidate
         with tempfile.TemporaryDirectory() as tmp:
             win = Path(tmp, "win")
             win.mkdir()
             (win / "zan_invar_shell.dll").write_bytes(marker)
-            gates.verify_library_dir(win, "win32-x64", trace=True)
-            with self.assertRaisesRegex(ValueError, "marker"):
-                gates.verify_library_dir(win, "win32-x64", trace=False)
-            (win / "extra.dll").write_bytes(b"extra")
-            with self.assertRaisesRegex(ValueError, "Wrong CI library"):
+            # A host before 0.5.26: one library, whatever the checked-in manifest says.
+            with patch.object(win_mod, "libraries", return_value=(win_mod.LOCAL,)):
                 gates.verify_library_dir(win, "win32-x64", trace=True)
+                with self.assertRaisesRegex(ValueError, "marker"):
+                    gates.verify_library_dir(win, "win32-x64", trace=False)
+                (win / "extra.dll").write_bytes(b"extra")
+                with self.assertRaisesRegex(ValueError, "Wrong CI library"):
+                    gates.verify_library_dir(win, "win32-x64", trace=True)
 
             mac_dir = Path(tmp, "mac")
             mac_dir.mkdir()

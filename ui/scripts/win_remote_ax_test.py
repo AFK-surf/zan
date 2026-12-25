@@ -1025,6 +1025,17 @@ class WinRemoteAxTest(unittest.TestCase):
             m26.write_text('{"engineVersion":"0.5.26-m159.0.8154.113"}', encoding="utf-8")
             self.assertEqual(win_cand.libraries(m26), ("zan_remote.dll", "zan_invar_gpu.dll", "zan_invar_shell.dll"))
 
+            # A packaged host (no --ui) from 0.5.26 on must carry the marker in default mode; an explicit mode, an
+            # earlier manifest, or a host with the marker passes.
+            (app_dir / "chrome.dll").write_bytes(b"host-dll-no-marker")
+            with self.assertRaisesRegex(RuntimeError, "Manifest 0.5.26-m159.0.8154.113 expects default Windows remote host"):
+                profiles_mod.require_win_default_remote_host(m26, exe, "default")
+            profiles_mod.require_win_default_remote_host(m26, exe, "enable")
+            profiles_mod.require_win_default_remote_host(m26, exe, "disable")
+            profiles_mod.require_win_default_remote_host(m25, exe, "default")
+            (app_dir / "chrome.dll").write_bytes(b"prefix ZAN_WIN_REMOTE_DEFAULT_V1 suffix")
+            profiles_mod.require_win_default_remote_host(m26, exe, "default")
+
             # N3 guard: staging remote DLLs onto a host WITHOUT ZAN_WIN_REMOTE_DEFAULT_V1
             # must fail loud in default mode, while explicit_remote=True (or a host WITH the
             # marker) succeeds.
