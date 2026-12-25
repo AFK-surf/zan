@@ -4,6 +4,7 @@ import sys
 import time
 from urllib.parse import quote
 
+from tabs import find_control
 from userdata import read
 
 TOOLBAR = "Top Address Toolbar: "
@@ -14,7 +15,7 @@ def switch_value(browser, until, prefix, on, off, expected=None):
     wanted = None if expected is None else (on if expected else off)
 
     def unique():
-        labels = [value for value in (on, off) for _ in browser.desktop.find(prefix + value)]
+        labels = [value for value in (on, off) for _ in find_control(browser.desktop, prefix + value, "Switch")]
         if len(labels) == 1 and (wanted is None or labels[0] == wanted):
             return labels[0]
 
@@ -76,12 +77,12 @@ def open_layout(browser):
 def change(browser, until):
     open_layout(browser)
     hover = not switch_value(browser, until, HOVER, "On", "Off")
-    browser.click(HOVER + ("Off" if hover else "On"))
+    browser.click(HOVER + ("Off" if hover else "On"), control_type="Switch")
     switch_value(browser, until, HOVER, "On", "Off", hover)
     browser.check("hover preference changed")
     shown = not switch_value(browser, until, TOOLBAR, "Shown", "Hidden")
     page, before = viewport(browser)
-    browser.click(TOOLBAR + ("Hidden" if shown else "Shown"))
+    browser.click(TOOLBAR + ("Hidden" if shown else "Shown"), control_type="Switch")
     toolbar(browser, until, shown)
     def resized():
         _, height = viewport(browser, page)
@@ -163,7 +164,7 @@ def wait_stable(browser, until, description, observe, *, settle=.5):
 
 
 def native_toolbar(browser, until, shown):
-    browser.click("Close Settings")
+    browser.click("Close Settings", control_type="Button")
 
     def visible():
         if browser.desktop.find("Close Settings"):
@@ -178,7 +179,7 @@ def native_toolbar(browser, until, shown):
 
 def set_toolbar(browser, until, shown):
     if switch_value(browser, until, TOOLBAR, "Shown", "Hidden") != shown:
-        browser.click(TOOLBAR + ("Hidden" if shown else "Shown"))
+        browser.click(TOOLBAR + ("Hidden" if shown else "Shown"), control_type="Switch")
     toolbar(browser, until, shown)
     native_toolbar(browser, until, shown)
 
@@ -190,9 +191,9 @@ def fullscreen_case(start, profile, until):
         if sys.platform == "win32":
             open_layout(browser)
             if not switch_value(browser, until, HOVER, "On", "Off"):
-                browser.click(HOVER + "Off")
+                browser.click(HOVER + "Off", control_type="Switch")
             switch_value(browser, until, HOVER, "On", "Off", True)
-            browser.click("Close Settings")
+            browser.click("Close Settings", control_type="Button")
         target = probe_target(browser)
 
         def bounds():
@@ -218,9 +219,9 @@ def fullscreen_case(start, profile, until):
             browser.fill("Filter Settings", "Toolbar")
             toolbar(browser, until, True)
             stage = "hide the toolbar once"
-            browser.click(TOOLBAR + "Shown")
+            browser.click(TOOLBAR + "Shown", control_type="Switch")
             toolbar(browser, until, False)
-            browser.click("Close Settings")
+            browser.click("Close Settings", control_type="Button")
             stage = "exit fullscreen"
             if sys.platform == "darwin":
                 browser.desktop.exit_fullscreen(browser, until, window, bounds)

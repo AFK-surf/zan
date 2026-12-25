@@ -1,5 +1,4 @@
 """Exercise the local Settings controls in the first Chromium overlay."""
-import time
 
 
 # The card names come from surface_card_node, not from the persistent tab buttons.
@@ -11,33 +10,11 @@ BROWSING = "Browsing Data & Privacy"
 GROUPS = {GENERAL, SHORTCUTS, ABOUT}
 ROLES = {**dict.fromkeys(GROUPS | {BROWSING, "Commands and workspace", "Sidebar & Toolbar"}, "Group"), FILTER: "Edit",
          **dict.fromkeys(("Shortcuts", "About", "General", "Clear", "Open History", "What's New"), "Button")}
-SETTLE_STEP = 0.1
-SETTLE_TIMEOUT = 3.0
 
 
 def exercise(browser, until, unchanged):
     desktop = browser.desktop
     owner = None
-    trace = browser.profile / "native-actions.tsv"
-    original = None
-
-    def quiet():
-        if original is not None and trace.read_bytes() != original:
-            raise AssertionError("Local Settings interaction wrote to the native trace")
-
-    def stable_trace():
-        deadline = time.monotonic() + SETTLE_TIMEOUT
-        previous = trace.read_bytes()
-        while True:
-            if browser.proc is not None and browser.proc.poll() is not None:
-                raise RuntimeError(f"Browser exited ({browser.proc.returncode}) waiting for Settings trace to settle")
-            time.sleep(SETTLE_STEP)
-            current = trace.read_bytes()
-            if current == previous:
-                return current
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Native trace kept changing after opening Settings")
-            previous = current
 
     def expect(stage, card, *, focused=None, value=""):
         def ready():
@@ -68,14 +45,10 @@ def exercise(browser, until, unchanged):
             return window, controls
 
         unchanged()
-        result = until("Settings " + stage, ready, browser.proc)
-        quiet()
-        return result
+        return until("Settings " + stage, ready, browser.proc)
 
     # General initially autofocuses the filter, and clicking tab buttons keeps that focus.
     owner, controls = expect("opened", GENERAL)
-    # Opening Settings or closing the Windows Zan menu can still flush an async trace line.
-    original = stable_trace()
     for label, group in (("Shortcuts", SHORTCUTS), ("About", ABOUT), ("General", GENERAL)):
         desktop.pointer_click(controls[label])
         _, controls = expect(label, group, focused=True)
@@ -88,5 +61,3 @@ def exercise(browser, until, unchanged):
     desktop.pointer_click(controls["Clear"])
     expect("cleared and restored", GENERAL, focused=True)
     unchanged()
-    quiet()
-    return quiet

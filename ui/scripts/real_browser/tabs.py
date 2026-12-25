@@ -2,6 +2,21 @@
 import sys
 import time
 
+_MAC_ROLES = {
+    "Button": "AXButton",
+    "Switch": "AXCheckBox",
+    "Edit": "AXTextField",
+    "MenuItem": "AXMenuItem",
+    "Group": "AXGroup",
+}
+_WIN_CONTROL_TYPES = {"Switch": "Button"}
+
+
+def find_control(desktop, label, control_type, **kwargs):
+    if sys.platform == "darwin":
+        return desktop.find(label, role=_MAC_ROLES[control_type], **kwargs)
+    return desktop.find(label, control_type=_WIN_CONTROL_TYPES.get(control_type, control_type), **kwargs)
+
 
 def menu_item(browser, until, action):
     # The local menu can move into a separate popup while it opens. Reacquire
@@ -10,7 +25,7 @@ def menu_item(browser, until, action):
 
     def settled():
         nonlocal previous
-        items = browser.desktop.find(action)
+        items = find_control(browser.desktop, action, "Button")
         point = browser.desktop.row_point(items[0]) if len(items) == 1 else None
         stable = point is not None and point == previous
         previous = point
@@ -60,11 +75,11 @@ def invoke(browser, until, action, item, seconds=15):
 
 
 def check_same_tab(browser, until, title):
-    browser.desktop.context_menu(browser.control(title))
+    browser.desktop.context_menu(browser.control(title, control_type="Button"))
     deadline = choose(browser, until, "Mute Tab", seconds=2)
     # No tab switch, navigation or CDP command between Mute and both observations.
     speaker = wait_for_unmute(browser.desktop, title, deadline)
-    row, = browser.desktop.find(title)
+    row, = find_control(browser.desktop, title, "Button")
     deadline = time.monotonic() + 2
     browser.desktop.context_menu(row)
     menu = wait_for_unmute(browser.desktop, "Tab", deadline)
@@ -88,8 +103,8 @@ def require_muted(title, menu, speaker):
 
 def mute_state(desktop, subject):
     expected, old = "Unmute " + subject, "Mute " + subject
-    matches = desktop.find(expected)
-    if desktop.find(old):
+    matches = find_control(desktop, expected, "Button")
+    if find_control(desktop, old, "Button"):
         return (old + " and " + expected if matches else old), None
     if len(matches) != 1:
         return ("ambiguous" if matches else "absent"), None
@@ -116,7 +131,7 @@ def wait_for_unmute(desktop, subject, deadline):
 def check_audible(browser, until):
     title = "Audible mute fixture"
     target = browser.cdp("Target.createTarget", url="data:text/html,<title>Preparing%20audio</title>")["targetId"]
-    browser.control("Preparing audio")
+    browser.control("Preparing audio", control_type="Button")
     session = browser.cdp("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
     result = browser.cdp("Runtime.evaluate", session=session, userGesture=True, awaitPromise=True, returnByValue=True,
                          expression="""(async () => {
@@ -132,7 +147,7 @@ def check_audible(browser, until):
     # below still waits for Chromium's live speaker indicator to appear.
     browser.cdp("Runtime.evaluate", session=session, expression="document.title = 'Audible mute fixture'")
     browser.cdp("Target.detachFromTarget", sessionId=session)
-    browser.control("Mute " + title)
+    browser.control("Mute " + title, control_type="Button")
     check_same_tab(browser, until, title)
     browser.cdp("Target.closeTarget", targetId=target)
 
@@ -143,25 +158,25 @@ def check_tabs(browser, until):
                 if t["type"] == "page"}
 
     control = "Profile smoke"
-    browser.control(control)
+    browser.control(control, control_type="Button")
     baseline, = targets()
     check_audible(browser, until)
     until("only control tab after audio fixture", lambda: set(targets()) == {baseline}, browser.proc)
     title = "Tab actions fixture"
     url = "data:text/html,<title>Tab%20actions%20fixture</title>"
     target = browser.cdp("Target.createTarget", url=url)["targetId"]
-    browser.control(title)
+    browser.control(title, control_type="Button")
     committed = targets()[target]
 
     def menu(row):
-        browser.desktop.context_menu(browser.control(row))
+        browser.desktop.context_menu(browser.control(row, control_type="Button"))
 
     def row_y(label):
-        return browser.desktop.row_point(browser.control(label))[1]
+        return browser.desktop.row_point(browser.control(label, control_type="Button"))[1]
 
     upper, lower = sorted((control, title), key=row_y)
-    browser.desktop.drag(browser.desktop.row_point(browser.control(lower)),
-                         browser.desktop.row_point(browser.control(upper), .22))
+    browser.desktop.drag(browser.desktop.row_point(browser.control(lower, control_type="Button")),
+                         browser.desktop.row_point(browser.control(upper, control_type="Button"), .22))
     until("drag changed the order of both tab rows", lambda: row_y(lower) < row_y(upper), browser.proc)
     if set(targets()) != {baseline, target}:
         raise AssertionError("Tab identities changed on drag")
@@ -177,7 +192,7 @@ def check_tabs(browser, until):
     browser.check("tab closed")
     menu(control)
     choose(browser, until, "Reopen Closed Tab")
-    browser.control(title)
+    browser.control(title, control_type="Button")
 
     def restored():
         current = targets()
@@ -197,9 +212,9 @@ def check_tabs(browser, until):
         return result["result"].get("value")
 
     for expected in ("Unmute Tab", "Mute Tab"):
-        browser.click(control)
+        browser.click(control, control_type="Button")
         until("fixture hidden", lambda: visible() == "hidden", browser.proc)
-        browser.click(title)
+        browser.click(title, control_type="Button")
         until("fixture visible", lambda: visible() == "visible", browser.proc)
         menu(title)
         if expected == "Unmute Tab":
