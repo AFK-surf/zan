@@ -1459,7 +1459,7 @@ def main():
         sys.platform == "win32"
         and lib is None
         and _WIN_REMOTE_MODE == "default"
-        and win_candidate.libraries(args.manifest) == (win_candidate.REMOTE, win_candidate.GPU)
+        and win_candidate.libraries(args.manifest)[0] == win_candidate.REMOTE
         and not win_candidate.host_defaults_remote(exe)
     ):
         raise RuntimeError(
