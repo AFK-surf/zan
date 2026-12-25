@@ -556,7 +556,7 @@ test "Library Spaces columns: right-click context menus on tabs, folders, and sa
     t.click(view::Role::Button, label="Move to Folder")
     t.run_for(150.0)
     // Work's folder "Design" is shown; Home's "Projects" is not mixed into Work's folder picker.
-    let ctx_menu = t.get(view::Role::Region, label="Sidebar Context Menu")
+    let ctx_menu = t.get(view::Role::Region, label="Move to Folder Menu")
     debug_assert(t.query(view::Role::Button, label="Move to Folder Design", within=ctx_menu) is Some(_), "Move to Folder lists Work's folder Design")
     debug_assert(t.query(view::Role::Button, label="Move to Folder Projects", within=ctx_menu) is None, "Move to Folder does not list Home's folder Projects")
     calls.clear()

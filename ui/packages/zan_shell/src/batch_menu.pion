@@ -156,6 +156,68 @@ pub fn batch_close_order(ids : Array[Int], shown : Int) -> Array[Int] {
   out
 }
 
+///| The ids of the ones of `list` that `keep` keeps, in its order.
+fn batch_ids_of(list : Array[TabItem], keep : (TabItem) -> Bool) -> Array[Int] {
+  let out : Array[Int] = []
+  for t in list {
+    if keep(t) {
+      out.push(t.id)
+    }
+  }
+  out
+}
+
+///| What a row of a batch's menu does: the target checked whole, then `act` on the tabs it holds, fixed; nothing at all
+///| when it no longer stands. The menu closes either way.
+fn batch_run(store : SidebarStore, target_by : () -> String, close : () -> Unit, act : (Array[TabItem]) -> Unit) -> Unit {
+  match batch_verify(store, store.snapshot.untracked(), signals::untracked(target_by)) {
+    Some(list) => act(list)
+    None => ()
+  }
+  close()
+}
+
+///| (a host that runs a whole batch is handed all of it, once, as it was selected: it checks it again whole and
+///| picks what its op changes; an older host gets the single calls, as `fallback` makes them)
+///| (`op_of` reads the same tabs the row is about to act on, checked as it was pressed: never a label's older ones)
+fn batch_do(
+  store : SidebarStore, target_by : () -> String, close : () -> Unit,
+  op_of : (Array[TabItem]) -> String, folder : Option[String], fallback : (Array[TabItem]) -> Unit,
+) -> Unit {
+  batch_run(store, target_by, close, fn(list) {
+    if !store.snapshot.untracked().tab_batch_capable {
+      fallback(list)
+      return
+    }
+    match parse_batch_target(signals::untracked(target_by)) {
+      Some(bt) => (store.invoke)("batchTabs", json_batch_tabs(op_of(list), bt, folder))
+      None => ()
+    }
+  })
+}
+
+///| The whole selection in one call that only a host with tabBatchV2 is asked for.
+fn batch_send(store : SidebarStore, target_by : () -> String, close : () -> Unit, op : String, to_space : Option[String]) -> Unit {
+  batch_run(store, target_by, close, fn(_) {
+    match parse_batch_target(signals::untracked(target_by)) {
+      Some(bt) => (store.invoke)("batchTabs", json_batch_tabs(op, bt, None, to_space=to_space))
+      None => ()
+    }
+  })
+}
+
+///| The other Spaces of this Profile, as the snapshot tells them now (followed: one added or removed while the menu is
+///| open comes or goes at once; read from the snapshot alone, so a Space gone is never asked of the store again).
+fn batch_other_spaces(store : SidebarStore) -> Array[(String, String)] {
+  let snap = store.snapshot.get()
+  let here = zan_effective_space_id(snap)
+  let out : Array[(String, String)] = []
+  for sp in snap.spaces {
+    if sp.id != here && (sp.profile_id == "" || sp.profile_id == snap.active_profile_id) { out.push((sp.id, sp.name)) }
+  }
+  out
+}
+
 ///| The menu of a right-click on a row of the selection: what it does reaches every tab selected, and only those.
 ///| Zen's groups, kept to what several tabs share: where they are kept (folders, pinned), how they sound, their
 ///| addresses, and closing them. Each row checks the whole target again as it is pressed (`batch_verify`) and acts on
@@ -176,44 +238,16 @@ fn build_batch_menu_body(
   bm.reacts(fn() { tabs().length() == 0 }, fn(gone : Bool) -> Unit {
     if gone { signals::after_flush(close) }
   }, at_start=true)
-  // (what a row does: the target checked whole, then the ids it holds, fixed; nothing at all when it no longer stands)
-  let run = fn(act : (Array[TabItem]) -> Unit) {
-    match batch_verify(store, store.snapshot.untracked(), signals::untracked(target_id_by)) {
-      Some(list) => act(list)
-      None => ()
-    }
-    close()
-  }
-  // (a host that runs a whole batch is handed all of it, once, as it was selected: it checks it again whole and
-  // picks what its op changes; an older host gets the single calls, as `fallback` makes them)
-  // (`op_of` reads the same tabs the row is about to act on, checked as it was pressed: never a label's older ones)
-  let batch = fn(op_of : (Array[TabItem]) -> String, folder : Option[String], fallback : (Array[TabItem]) -> Unit) {
-    run(fn(list) {
-      let snap = store.snapshot.untracked()
-      if snap.tab_batch_capable {
-        match parse_batch_target(signals::untracked(target_id_by)) {
-          Some(bt) => (store.invoke)("batchTabs", json_batch_tabs(op_of(list), bt, folder))
-          None => ()
-        }
-      } else {
-        fallback(list)
-      }
-    })
+  let run = fn(act : (Array[TabItem]) -> Unit) { batch_run(store, target_id_by, close, act) }
+  let batch = fn(op_of : (Array[TabItem]) -> String, fallback : (Array[TabItem]) -> Unit) {
+    batch_do(store, target_id_by, close, op_of, None, fallback)
   }
   let invoke_each = fn(method : String, ids : Array[Int], params : (Int) -> String) {
     for tid in ids {
       (store.invoke)(method, params(tid))
     }
   }
-  let ids_of = fn(list : Array[TabItem], keep : (TabItem) -> Bool) -> Array[Int] {
-    let out : Array[Int] = []
-    for t in list {
-      if keep(t) {
-        out.push(t.id)
-      }
-    }
-    out
-  }
+  let ids_of = batch_ids_of
   // What the menu is about, above its rows: how many tabs it takes in.
   let _ = bm.box(fn(cap : view::View) -> Unit {
     let _ = cap.padding(view::Live::Is((10.0, 4.0, 10.0, 4.0))).points(view::Live::Is(false))
@@ -229,66 +263,7 @@ fn build_batch_menu_body(
 
   // Group 1: where they are kept
   bm.show(fn() { batch_can_file(store, tabs()) }, at_once=true, fn(fw : view::View) -> Unit {
-    let _ = fw.gap(view::Live::Is(CTX_ROW_GAP))
-    sidebar_ctx_row(
-      fw,
-      fn() { "Move to Folder" },
-      fn() { shell_ui::ICON_FOLDER },
-      fn() {
-        store.context_menu_spaces_open.set(false)
-        store.context_menu_folders_open.set(!store.context_menu_folders_open.untracked())
-      },
-      trailing_by=Some(fn() { if store.context_menu_folders_open.get() { "▾" } else { "▸" } }),
-    )
-    fw.show(fn() { store.context_menu_folders_open.get() }, at_once=true, fn(sub : view::View) -> Unit {
-      let _ = sub
-      .gap(view::Live::Is(CTX_ROW_GAP))
-      .padding(view::Live::Is((12.0, 2.0, 0.0, 2.0)))
-      let fileable = fn(t : TabItem) { sidebar_url_is_copyable(t.url) }
-      build_folder_pick_list(sub, store, fn(fid) {
-        // (checked when every tab that can be filed is in it already)
-        let mut any = false
-        for t in tabs() {
-          if fileable(t) {
-            if t.folder_id != fid { return false }
-            any = true
-          }
-        }
-        any
-      }, fn(fid) {
-        run(fn(list) {
-          let snap = store.snapshot.untracked()
-          let unpinned_targets = ids_of(list, fn(t) { fileable(t) && t.folder_id != fid && !t.pinned })
-          if snap.tab_batch_capable {
-            match parse_batch_target(signals::untracked(target_id_by)) {
-              Some(bt) => {
-                if unpinned_targets.length() > 0 {
-                  store.pending_folder_pin_call.v = Some((fid, unpinned_targets))
-                }
-                (store.invoke)("batchTabs", json_batch_tabs("folder", bt, Some(fid)))
-                store.pending_folder_pin_call.v = None
-              }
-              None => ()
-            }
-          } else {
-            let sp = zan_effective_space_id(snap)
-            for tid in ids_of(list, fn(t) { fileable(t) && t.folder_id != fid }) {
-              zan_move_tab_to_folder(store, tid, fid, sp)
-            }
-          }
-        })
-      })
-      sub.show(fn() { ids_of(tabs(), fn(t) { t.folder_id != "" }).length() > 0 }, at_once=true, fn(rmw : view::View) -> Unit {
-        sidebar_ctx_row(rmw, fn() { "Remove from Folder" }, fn() { shell_ui::ICON_CLOSE }, fn() {
-          batch(fn(_) { "folder" }, Some(""), fn(list) {
-            let sp = zan_effective_space_id(store.snapshot.untracked())
-            invoke_each("moveTabToFolder", ids_of(list, fn(t) { t.folder_id != "" }), fn(tid) {
-              json_obj_move_tab_to_folder(tid, "", sp)
-            })
-          })
-        })
-      })
-    })
+    sidebar_ctx_opener(fw, MOVE_SUB_FOLDER)
   })
   // Pinned: any not pinned are pinned (in the sidebar's order, each after the last); all pinned, all let go (from the
   // last up, as each goes to the top of Today, so they keep their order).
@@ -300,7 +275,7 @@ fn build_batch_menu_body(
       fn() { if any_unpinned() { "Pin Tabs" } else { "Unpin Tabs" } },
       fn() { shell_ui::ICON_PIN },
       fn() {
-        batch(fn(l) { if ids_of(l, fn(t) { !t.pinned }).length() > 0 { "pin" } else { "unpin" } }, None, fn(list) {
+        batch(fn(l) { if ids_of(l, fn(t) { !t.pinned }).length() > 0 { "pin" } else { "unpin" } }, fn(list) {
           let to_pin = ids_of(list, fn(t) { !t.pinned })
           if to_pin.length() > 0 {
             invoke_each("setTabPinned", to_pin, fn(tid) { json_obj_int_bool(tid, "pinned", true) })
@@ -322,32 +297,13 @@ fn build_batch_menu_body(
   // with tabBatchV2 only, the whole selection in one call. An older host is never asked to do either tab by tab (a
   // split it would build around the tab shown, a move it would leave half done or the window on a Space without its
   // page), so there the rows are not offered.
-  let send_v2 = fn(op : String, to_space : Option[String]) {
-    run(fn(_) {
-      match parse_batch_target(signals::untracked(target_id_by)) {
-        Some(bt) => (store.invoke)("batchTabs", json_batch_tabs(op, bt, None, to_space=to_space))
-        None => ()
-      }
-    })
-  }
   bm.show(fn() {
     let l = tabs()
     store.snapshot.get().tab_batch_v2 && l.length() == 2 && !l[0].in_split && !l[1].in_split &&
       l[0].pinned == l[1].pinned && l[0].folder_id == l[1].folder_id
   }, at_once=true, fn(sw : view::View) -> Unit {
-    sidebar_ctx_row(sw, fn() { "Open Side by Side" }, fn() { shell_ui::ICON_SPLIT }, fn() { send_v2("split", None) })
+    sidebar_ctx_row(sw, fn() { "Open Side by Side" }, fn() { shell_ui::ICON_SPLIT }, fn() { batch_send(store, target_id_by, close, "split", None) })
   })
-  // The other Spaces of this Profile, as the snapshot tells them now (followed: one added or removed while the menu is
-  // open comes or goes at once; read from the snapshot alone, so a Space gone is never asked of the store again).
-  let other_spaces = fn() -> Array[(String, String)] {
-    let snap = store.snapshot.get()
-    let here = zan_effective_space_id(snap)
-    let out : Array[(String, String)] = []
-    for sp in snap.spaces {
-      if sp.id != here && (sp.profile_id == "" || sp.profile_id == snap.active_profile_id) { out.push((sp.id, sp.name)) }
-    }
-    out
-  }
   // (a split goes whole or not at all: the row waits until both halves are selected)
   let splits_whole = fn() -> Bool {
     let l = tabs()
@@ -363,25 +319,9 @@ fn build_batch_menu_body(
     true
   }
   bm.show(fn() {
-    store.snapshot.get().tab_batch_v2 && !store.is_off_the_record.get() && other_spaces().length() > 0 && splits_whole()
+    store.snapshot.get().tab_batch_v2 && !store.is_off_the_record.get() && batch_other_spaces(store).length() > 0 && splits_whole()
   }, at_once=true, fn(mw : view::View) -> Unit {
-    let _ = mw.gap(view::Live::Is(CTX_ROW_GAP))
-    sidebar_ctx_row(
-      mw,
-      fn() { "Move to Space" },
-      fn() { shell_ui::ICON_LAYERS },
-      fn() {
-        store.context_menu_folders_open.set(false)
-        store.context_menu_spaces_open.set(!store.context_menu_spaces_open.untracked())
-      },
-      trailing_by=Some(fn() { if store.context_menu_spaces_open.get() { "▾" } else { "▸" } }),
-    )
-    mw.show(fn() { store.context_menu_spaces_open.get() }, at_once=true, fn(sub : view::View) -> Unit {
-      let _ = sub
-      .gap(view::Live::Is(CTX_ROW_GAP))
-      .padding(view::Live::Is((12.0, 2.0, 0.0, 2.0)))
-      build_space_pick_list(sub, other_spaces, fn(sid) { send_v2("space", Some(sid)) })
-    })
+    sidebar_ctx_opener(mw, MOVE_SUB_SPACE)
   })
 
   sidebar_ctx_divider(bm)
@@ -393,7 +333,7 @@ fn build_batch_menu_body(
     fn() { if any_unmuted() { "Mute Tabs" } else { "Unmute Tabs" } },
     fn() { if any_unmuted() { shell_ui::ICON_VOLUME_MUTE } else { shell_ui::ICON_VOLUME } },
     fn() {
-      batch(fn(l) { if ids_of(l, fn(t) { !t.muted }).length() > 0 { "mute" } else { "unmute" } }, None, fn(list) {
+      batch(fn(l) { if ids_of(l, fn(t) { !t.muted }).length() > 0 { "mute" } else { "unmute" } }, fn(list) {
         let to_mute = ids_of(list, fn(t) { !t.muted })
         if to_mute.length() > 0 {
           invoke_each("setTabMuted", to_mute, fn(tid) { json_obj_int_bool(tid, "muted", true) })
@@ -429,7 +369,7 @@ fn build_batch_menu_body(
     fn() { "Close " + tabs().length().to_string() + " Tabs" },
     fn() { shell_ui::ICON_CLOSE },
     fn() {
-      batch(fn(_) { "close" }, None, fn(list) {
+      batch(fn(_) { "close" }, fn(list) {
         let order = batch_close_order(ids_of(list, fn(_) { true }), store.snapshot.untracked().active_tab_id)
         invoke_each("closeTab", order, fn(tid) { json_obj_int("id", tid) })
       })
@@ -457,8 +397,8 @@ fn json_batch_tabs(op : String, bt : BatchTarget, folder : Option[String], to_sp
 }
 
 ///| The other Spaces as rows of a menu: pressing one hands its id to `pick`. `spaces_by` gives (id, name), followed; `said`:
-///| what the press does, before the name; `in_card`: in a card beside the menu, not under its row.
-fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, String)], pick : (String) -> Unit, said~ : String = "Move to Space", in_card~ : Bool = false) -> Unit {
+///| what the press does, before the name.
+fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, String)], pick : (String) -> Unit, said~ : String) -> Unit {
   let ids_by = fn() -> Array[String] {
     let out : Array[String] = []
     for sp in spaces_by() { out.push(sp.0) }
@@ -470,8 +410,7 @@ fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, Stri
     }
     ""
   }
-  let build = if in_card { build_pick_rows } else { build_pick_list }
-  build(sub, ids_by, name_of, shell_ui::ICON_LAYERS, fn(_) { false }, fn(sid) { said + " " + name_of(sid) }, pick)
+  build_pick_rows(sub, ids_by, name_of, shell_ui::ICON_LAYERS, fn(_) { false }, fn(sid) { said + " " + name_of(sid) }, pick)
 }
 
 ///| A row of a list one is picked from: `id_by` by its name and spoken label, checked while it is `on`.
@@ -500,36 +439,4 @@ fn build_pick_rows(
   card.each(ids_by, fn(id) { id }, fn(row_host : view::View, id : signals::Signal[String]) -> Unit {
     pick_row(row_host, fn() { id.get() }, name_of, icon, on, said_of, pick)
   }, at_once=true)
-}
-
-///| `ids_by` (followed) as rows under the row of a menu that opens them, each by its name and spoken label, the one
-///| that is `on` checked (a short list that scrolls past five, as the folders'): pressing one hands its id to `pick`.
-fn build_pick_list(
-  sub : view::View, ids_by : () -> Array[String], name_of : (String) -> String, icon : String,
-  on : (String) -> Bool, said_of : (String) -> String, pick : (String) -> Unit,
-) -> Unit {
-  let sub_scroll = view::Scroll::new()
-  let list_h = fn() -> Double {
-    ctx_sub_list_h(ids_by().length())
-  }
-  let _ = sub.box(fn(slist_wrap : view::View) -> Unit {
-    let _ = slist_wrap
-    .height(view::Live::By(fn() { Some(list_h()) }))
-    .clips(view::Live::Is(true))
-    .rigid()
-    let _ = slist_wrap.box(fn(vp : view::View) -> Unit {
-      let _ = vp
-      .scrolls_reused(
-        sub_scroll,
-        ids_by,
-        fn(row_host : view::View, id_by : () -> String) -> Unit {
-          pick_row(row_host, id_by, name_of, icon, on, said_of, pick)
-        },
-        est=CTX_ROW_H,
-        gap=CTX_ROW_GAP,
-        slop=ui::touch_slop(),
-      )
-      .fill()
-    })
-  })
 }

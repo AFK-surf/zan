@@ -235,9 +235,9 @@ test "foot menus: another tab shown closes them, as a Space or Profile switch do
   })
 }
 
-test "menus: Move to Folder's list shows 1, 2 and 5 folders whole, and scrolls past five" {
+test "menus: Move to Folder's card shows its folders whole, as many as the window has room for" {
   with_zan_test_globals(fn() {
-    for n in [1, 2, 5, 7] {
+    for n in [1, 2, 7, 60] {
       let store = SidebarStore::new(5406, fn(_, _) { () }, fn(_, _, _, _) { () })
       let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=260.0, h=900.0, theme=lg::ui_theme)
       store.apply_snapshot(fm_snapshot(folders=n))
@@ -247,7 +247,11 @@ test "menus: Move to Folder's list shows 1, 2 and 5 folders whole, and scrolls p
       t.run_for(150.0)
       t.click(view::Role::Button, label="Move to Folder")
       t.run_for(150.0)
-      let shown = if n > 5 { 5 } else { n }
+      let card = t.get(view::Role::Region, label="Move to Folder Menu").rect
+      debug_assert(card.1 >= 8.0 && card.1 + card.3 <= 892.0, "\{n} folders: the card inside the window \{card.1} \{card.3}")
+      let fits = ((card.3 - 2.0 * CTX_CARD_PAD + CTX_ROW_GAP) / (CTX_ROW_H + CTX_ROW_GAP)).to_int()
+      debug_assert(fits == n || (n == 60 && fits > 20), "\{n} folders: room for \{fits}")
+      let shown = fits.min(n)
       for i in 0..<shown {
         let (rx, ry, rw, rh) = t.get(view::Role::Button, label="Move to Folder F\{i}").rect
         debug_assert(rh == CTX_ROW_H, "\{n} folders: row \{i} is \{CTX_ROW_H}pt (got \{rh})")
@@ -261,7 +265,6 @@ test "menus: Move to Folder's list shows 1, 2 and 5 folders whole, and scrolls p
         }
         debug_assert(whole, "\{n} folders: row \{i} (\{ry}..\{ry + rh}) drawn whole inside the list's clip")
       }
-      debug_assert(ctx_sub_list_h(n) == (if n > 5 { 5 } else { n }).to_double() * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP, "\{n}: the list is as tall as its rows, five at most")
       t.dispose()
     }
   })

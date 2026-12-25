@@ -733,7 +733,9 @@ test "multi-select popup with a whole-batch host: cold and warm popups send one 
         t.run_for(100.0)
         if label == "Remove from Folder" {
           t.click(view::Role::Button, label="Move to Folder")
-          t.run_for(80.0)
+          // (the host's window grows for the card beside the menu)
+          t.resize(520.0, 520.0)
+          t.run_for(200.0)
         }
         calls.clear()
         t.click(view::Role::Button, label=label)
@@ -849,7 +851,9 @@ test "multi-select V2 popup: cold and warm popups send one batchTabs to split or
         t.run_for(100.0)
         if label.starts_with("Move to Space ") {
           t.click(view::Role::Button, label="Move to Space")
-          t.run_for(80.0)
+          // (the host's window grows for the card beside the menu)
+          t.resize(520.0, 520.0)
+          t.run_for(200.0)
         }
         calls.clear()
         t.click(view::Role::Button, label=label)

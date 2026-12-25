@@ -5,7 +5,7 @@
 // via hostapi::set_window_backdrop_appearance), and the card tints it (acrylic wash on Windows; system glass on macOS).
 // Where the host gives none (software rendering, transparency effects off, battery saver, a remote session, or an
 // opaque window) the card is solid, its words as they read on the menus' solid ground. A card open beside the window's
-// own (menu_cascade.pion) has a rect of its own there (`side`, zan_side_backdrop). Elsewhere (inline sidebar menus, and
+// own (menu_cascade.pion), and each open beside that, has a rect of its own there (`side`, zan_side_backdrop). Elsewhere (inline sidebar menus, and
 // the Zan Menu's two cards, `own_window=false`) the card paints the opaque menu ground directly.
 
 import "hostapi"
@@ -36,26 +36,30 @@ fn zan_menu_backdrop_tint(dark : Bool) -> Int64 {
 /// The rect the host lays acrylic under: none.
 let ZAN_MENU_NO_BACKDROP : (Double, Double, Double, Double, Double) = (0.0, 0.0, 0.0, 0.0, 0.0)
 
-/// Lays the system's material under a second rect of the window in place, as hostapi::set_window_backdrop_rect does
-/// under its first: the host's (ui/native/remote_host.pion); none, or false, where it lays none.
-let zan_side_backdrop : signals::Ref[Option[(Double, Double, Double, Double, Double) -> Bool]] = signals::ref_new(None)
+/// Lays the system's material under another rect of the window in place (1 for the card beside the window's own, 2 for
+/// the one beside that, ...), as hostapi::set_window_backdrop_rect does under its first: the host's
+/// (ui/native/remote_host.pion); none, or false, where it lays none.
+let zan_side_backdrop : signals::Ref[Option[(Int, Double, Double, Double, Double, Double) -> Bool]] = signals::ref_new(None)
 
-/// The key in `zan_menu_backdrops` of the rect of the card beside window `wid`'s own.
-fn zan_side_key(wid : Int) -> Int { -1 - wid }
+/// How many cards a window has a rect for, its own among them. (One past them is solid.)
+let ZAN_MENU_RECTS : Int = 16
 
-/// Asks the host for the rect `key` names: a window's own (its id), or the one beside it.
+/// The key in `zan_menu_backdrops` of the rect of window `wid`'s card `side` steps from its own (0: its own, by its id).
+fn zan_side_key(wid : Int, side : Int) -> Int { if side == 0 { wid } else { -(wid * ZAN_MENU_RECTS + side) } }
+
+/// Asks the host for the rect `key` names (`zan_side_key`).
 fn zan_menu_ask_rect(key : Int, x : Double, y : Double, w : Double, h : Double, r : Double) -> Bool {
   if key >= 0 { return hostapi::set_window_backdrop_rect(x, y, w, h, r) }
   match zan_side_backdrop.v {
-    Some(ask) => ask(x, y, w, h, r)
+    Some(ask) => ask(-key % ZAN_MENU_RECTS, x, y, w, h, r)
     None => false
   }
 }
 
 /// Decorates `card` (radius CTX_CARD_R) as a menu card. `own_window`: the card is alone in a transparent window of its
 /// own, shown while `shown` holds (read tracked: the card hides as it stops) and it is not leaving; each change of
-/// `reopen_key` is another opening of it, unfolding anew (a submenu's level shown for another parent row). `side`: the
-/// card open beside the window's own, which stands whole at once.
+/// `reopen_key` is another opening of it, unfolding anew (a submenu's level shown for another parent row). `side`: how
+/// many cards from the window's own it is open; one that is not that stands whole at once.
 fn zan_menu_card_surface(
   card : view::View,
   dark : () -> Bool,
@@ -63,9 +67,9 @@ fn zan_menu_card_surface(
   shown~ : () -> Bool = fn() { true },
   reopen_key~ : () -> String = fn() { "" },
   shadow_room~ : Double = 8.0,
-  side~ : Bool = false,
+  side~ : Int = 0,
 ) -> Unit {
-  if !own_window || (ui::platform() != 3 && !proto::keys_are_macos(ui::platform())) {
+  if !own_window || side >= ZAN_MENU_RECTS || (ui::platform() != 3 && !proto::keys_are_macos(ui::platform())) {
     card
     .radius(view::Live::Is(CTX_CARD_R))
     .clips(view::Live::Is(true))
@@ -100,10 +104,10 @@ fn zan_menu_card_surface(
     }
   }))
   .shadow_outside(view::Live::Is(true)) |> ignore
-  zan_menu_follow_backdrop(card, backed, dark, shown, reopen_key, unfolds=!side, side~)
+  zan_menu_follow_backdrop(card, backed, dark, shown, reopen_key, unfolds=side == 0, side~)
 }
 
-/// What the host holds under a window's menu card, by window (`zan_side_key` for the card beside it) (the host's rect is the window's, not a card's), while
+/// What the host holds under a window's menu card, by window (`zan_side_key` for the cards beside it) (the host's rect is the window's, not a card's), while
 /// the window lives: a card let go of while its window was not the host's in place leaves its rect here, for that
 /// window's next card to replace (a refusal of which clears it) or, with none, its next frame to clear (`clear_hook`).
 /// A window gone for good (detached, closed) is forgotten at once, what was left for its next frame with it: its id
@@ -146,7 +150,8 @@ fn zan_menu_backdrop_at(wid : Int) -> ZanMenuBackdrop {
 
 /// Window `wid` gone for good (entry.pion's forget_surface, Invar's close): nothing of a menu's left to it.
 fn forget_menu_backdrop(wid : Int) -> Unit {
-  for key in [wid, zan_side_key(wid)] {
+  for side in 0..<ZAN_MENU_RECTS {
+    let key = zan_side_key(wid, side)
     guard zan_menu_backdrops.get(key) is Some(b) else { continue }
     b.live = false
     if b.clear_hook >= 0 { ui::remove_before_frame(b.clear_hook) }
@@ -187,10 +192,10 @@ fn zan_menu_backdrop_clear(wid : Int, b : ZanMenuBackdrop, caller~ : Int = 0, ex
 ///   where its window is the host's in place, and a refusal forgotten, so the next opening asks again.
 /// Asked at least once each time it shows, then only as the rect changes; a host that refuses is not asked again until
 /// the card has been hidden, or opened anew where it stands (`reopen_key`).
-/// `side`: the card beside the window's own. `radius`: the card's corners. `unfolds` false: it stands whole at once, so it is whole from the first asking.
-fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], dark : () -> Bool, shown : () -> Bool, reopen_key : () -> String, radius~ : Double = CTX_CARD_R, unfolds~ : Bool = true, reprobe~ : Bool = false, side~ : Bool = false) -> Unit {
+/// `side`: how many cards from the window's own. `radius`: the card's corners. `unfolds` false: it stands whole at once, so it is whole from the first asking.
+fn zan_menu_follow_backdrop(card : view::View, backed : signals::Signal[Bool], dark : () -> Bool, shown : () -> Bool, reopen_key : () -> String, radius~ : Double = CTX_CARD_R, unfolds~ : Bool = true, reprobe~ : Bool = false, side~ : Int = 0) -> Unit {
   let wid = ui::current_window_id()
-  let key = if side { zan_side_key(wid) } else { wid }
+  let key = zan_side_key(wid, side)
   let held = zan_menu_backdrop_at(key)
   zan_menu_backdrop_next_owner.v += 1
   let owner_id = zan_menu_backdrop_next_owner.v

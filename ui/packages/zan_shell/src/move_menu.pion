@@ -1,0 +1,264 @@
+// Move to Folder and Move to Space, the rows of a tab's menu and of a selection's that open a card of their own beside
+// it (menu_cascade.pion). What such a menu is of is its target: a tab's id, or a batch target (batch_menu.pion).
+
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+let MOVE_SUB_FOLDER : String = "Move to Folder"
+
+let MOVE_SUB_SPACE : String = "Move to Space"
+
+/// Before a folder's id: the key of the card of the folders in it, open beside the card it is in.
+let MOVE_IN : String = "\n\n"
+
+/// What stands for Remove from Folder among the folders' ids (no id holds a line break).
+let MOVE_OUT : String = "\n"
+
+/// The tab a menu is of (followed), while it is there.
+fn menu_tab(store : SidebarStore, target : String) -> Option[TabItem] {
+  guard parse_tab_id_str(target) is Some(tid) && store.live_tab_ids.has(tid) else { return None }
+  let t = store.tab_signal(tid).get()
+  if t.id == tid { Some(t) } else { None }
+}
+
+/// The Space whose folders the tab a menu is of can go into: its own, or the one in use where that is not there.
+fn menu_tab_space(store : SidebarStore, target_by : () -> String) -> String {
+  let snap = store.snapshot.untracked()
+  if parse_tab_id_str(signals::untracked(target_by)) is Some(tid) && store.tab_by_id(tid) is Some(t) && t.space_id != "" {
+    for sp in snap.spaces {
+      if sp.id == t.space_id { return t.space_id }
+    }
+  }
+  zan_effective_space_id(snap)
+}
+
+/// The tabs a menu is of (followed), one or a selection.
+fn menu_tabs(store : SidebarStore, target : String) -> Array[TabItem] {
+  match menu_tab(store, target) {
+    Some(t) => [t]
+    None => batch_verify(store, store.snapshot.get(), target).unwrap_or([])
+  }
+}
+
+/// The folders its tabs can go into, each with the one of them it is in (followed): "" for one whose parent is not among
+/// them, or is in it itself.
+fn menu_folder_tree(store : SidebarStore, target_by : () -> String) -> Array[(String, String)] {
+  let up : Map[String, String] = Map::new()
+  let ids = menu_folders(store, target_by)
+  for fid in ids { up[fid] = store.folder_signal(fid).get().parent_id }
+  let out : Array[(String, String)] = []
+  for fid in ids {
+    let own = up.get(fid).unwrap_or("")
+    let mut at = own
+    let mut steps = 0
+    while at != "" && steps <= ids.length() {
+      at = up.get(at).unwrap_or("")
+      steps += 1
+    }
+    out.push((fid, if at == "" && up.get(own) is Some(_) { own } else { "" }))
+  }
+  out
+}
+
+/// Those of `tree` right in `parent` ("": in none).
+fn menu_folders_in(tree : Array[(String, String)], parent : String) -> Array[String] {
+  let out : Array[String] = []
+  for f in tree { if f.1 == parent { out.push(f.0) } }
+  out
+}
+
+/// The folder whose card `key` is, "" for the first card.
+fn menu_key_folder(key : String) -> String { if key.starts_with(MOVE_IN) { key.slice(MOVE_IN.length(), key.length()) } else { "" } }
+
+/// The folders its tabs can go into (followed).
+fn menu_folders(store : SidebarStore, target_by : () -> String) -> Array[String] {
+  if parse_tab_id_str(target_by()) is Some(_) { store.space_folder_ids(menu_tab_space(store, target_by)) } else { store.folder_ids.get() }
+}
+
+fn menu_any_in_folder(tabs : Array[TabItem]) -> Bool {
+  for t in tabs { if t.folder_id != "" { return true } }
+  false
+}
+
+/// The cards of the sidebar's menus: these two, and the Space's menu's (space_menu.pion).
+fn zan_sidebar_menu_subs(store : SidebarStore, close : () -> Unit, field_close : Option[() -> Unit], action_store : () -> SidebarStore) -> MenuSubs {
+  let space = zan_space_menu_subs(store, close, field_close, action_store)
+  MenuSubs::{
+    name: fn(key) {
+      if key.starts_with(MOVE_IN) { MOVE_SUB_FOLDER + " " + signals::untracked(fn() { store.folder_signal(menu_key_folder(key)).get().name }) } else { (space.name)(key) }
+    },
+    count: fn(key, target) {
+      if key == MOVE_SUB_SPACE { batch_other_spaces(store).length() }
+      else if key.starts_with(MOVE_IN) { menu_folders_in(menu_folder_tree(store, fn() { target }), menu_key_folder(key)).length() }
+      else if key == MOVE_SUB_FOLDER {
+        menu_folders_in(menu_folder_tree(store, fn() { target }), "").length() + (if menu_any_in_folder(menu_tabs(store, target)) { 1 } else { 0 })
+      } else { (space.count)(key, target) }
+    },
+    rows: fn(sub : view::View, key : String, target_by : () -> String, max_h : () -> Double) -> Unit {
+      if key == MOVE_SUB_SPACE {
+        build_space_pick_list(sub, fn() { batch_other_spaces(store) }, fn(sid) {
+          batch_send(store, target_by, close, "space", Some(sid))
+        }, said=MOVE_SUB_SPACE)
+      } else if key == MOVE_SUB_FOLDER || key.starts_with(MOVE_IN) {
+        build_move_folder_rows(sub, store, target_by, close, max_h, menu_key_folder(key))
+      } else {
+        (space.rows)(sub, key, target_by, max_h)
+      }
+    },
+  }
+}
+
+fn build_move_folder_rows(sub : view::View, store : SidebarStore, target_by : () -> String, close : () -> Unit, max_h : () -> Double, parent : String) -> Unit {
+  let tabs = signals::computed(fn(_prev) -> Array[TabItem] { menu_tabs(store, target_by()) })
+  let tree = signals::computed(fn(_prev) -> Array[(String, String)] { menu_folder_tree(store, target_by) })
+  let removable = fn() -> Bool { parent == "" && menu_any_in_folder(tabs.get()) }
+  let fileable = fn(t : TabItem) -> Bool { sidebar_url_is_copyable(t.url) }
+  // The folder checked: the one every tab that can be filed is in already. Keyed, so another field of a tab that
+  // changes (muted, its title) tells none of the rows.
+  let checked : signals::Keyed[String] = signals::keyed()
+  sub.reacts(fn() -> String {
+    let mut on = ""
+    for t in tabs.get() {
+      if fileable(t) {
+        if t.folder_id == "" || (on != "" && on != t.folder_id) { return "" }
+        on = t.folder_id
+      }
+    }
+    on
+  }, fn(fid : String) -> Unit { checked.set(if fid == "" { [] } else { [fid] }) }, at_start=true)
+  let take_out = fn() -> Unit {
+    if parse_tab_id_str(signals::untracked(target_by)) is Some(tid) {
+      (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", menu_tab_space(store, target_by)))
+      close()
+      return
+    }
+    batch_do(store, target_by, close, fn(_) { "folder" }, Some(""), fn(list) {
+      let sp = zan_effective_space_id(store.snapshot.untracked())
+      for tid in batch_ids_of(list, fn(t) { t.folder_id != "" }) {
+        (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", sp))
+      }
+    })
+  }
+  build_folder_pick_list(sub, store, fn(fid) { checked.has(fid) }, fn(fid) {
+    if fid == MOVE_OUT { take_out() } else { menu_move_to_folder(store, target_by, close, fid) }
+  }, fn() { menu_folders_in(tree.get(), parent) }, fn(fid) {
+    for f in tree.get() { if f.1 == fid && fid != "" { return MOVE_IN + fid } }
+    ""
+  }, removable, max_h)
+}
+
+/// Puts the tabs a menu is of in folder `fid`, and closes it.
+fn menu_move_to_folder(store : SidebarStore, target_by : () -> String, close : () -> Unit, fid : String) -> Unit {
+  if parse_tab_id_str(signals::untracked(target_by)) is Some(tid) {
+    zan_move_tab_to_folder(store, tid, fid, menu_tab_space(store, target_by))
+    close()
+    return
+  }
+  batch_run(store, target_by, close, fn(list) {
+    let snap = store.snapshot.untracked()
+    let goes = fn(t : TabItem) -> Bool { sidebar_url_is_copyable(t.url) && t.folder_id != fid }
+    if !snap.tab_batch_capable {
+      let sp = zan_effective_space_id(snap)
+      for tid in batch_ids_of(list, goes) { zan_move_tab_to_folder(store, tid, fid, sp) }
+      return
+    }
+    guard parse_batch_target(signals::untracked(target_by)) is Some(bt) else { return }
+    let to_pin = batch_ids_of(list, fn(t) { goes(t) && !t.pinned })
+    if to_pin.length() > 0 { store.pending_folder_pin_call.v = Some((fid, to_pin)) }
+    (store.invoke)("batchTabs", json_batch_tabs("folder", bt, Some(fid)))
+    store.pending_folder_pin_call.v = None
+  })
+}
+
+/// Folders as rows of a card, and last Remove from Folder while `removable` (`MOVE_OUT`): as tall as `room` lets the list
+/// be, which scrolls then. Pressing one hands its id to `pick`; resting on one with folders in it opens their card
+/// (`opens`: its key); `checked` marks the one the menu's tabs are in already. The arrows go by place in the list, a row not made yet (out of sight) included.
+fn build_folder_pick_list(
+  sub : view::View,
+  store : SidebarStore,
+  checked : (String) -> Bool,
+  pick : (String) -> Unit,
+  folder_ids_by : () -> Array[String],
+  opens : (String) -> String,
+  removable : () -> Bool,
+  room : () -> Double,
+) -> Unit {
+  let folders = signals::computed(fn(_prev) -> Array[String] { folder_ids_by() })
+  let ordered_ids = fn() -> Array[String] {
+    let out = folders.get().copy()
+    if removable() { out.push(MOVE_OUT) }
+    out
+  }
+  let name_of = fn(fid : String) -> String {
+    if fid == "" { "" } else if fid == MOVE_OUT { "Remove from Folder" } else { store.folder_signal(fid).get().name }
+  }
+  sub.show(fn() { ordered_ids().length() > 0 }, at_once=true, fn(flist_wrap : view::View) -> Unit {
+    let sub_scroll = view::Scroll::new()
+    let list_h = fn() -> Double {
+      (ordered_ids().length().to_double() * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP).min(room()).max(CTX_ROW_H)
+    }
+    let wanted : signals::Keyed[String] = signals::keyed()
+    let go = fn(index : Int) -> Bool {
+      let ids = signals::untracked(ordered_ids)
+      if index < 0 || index >= ids.length() { return false }
+      let y = index.to_double() * (CTX_ROW_H + CTX_ROW_GAP)
+      let (top, tall) = (sub_scroll.drawn_now(), signals::untracked(list_h))
+      if y < top { sub_scroll.put(y) } else if y + CTX_ROW_H > top + tall { sub_scroll.put(y + CTX_ROW_H - tall) }
+      wanted.set([ids[index]])
+      true
+    }
+    let _ = flist_wrap
+    .height(view::Live::By(fn() { Some(list_h()) }))
+    .clips(view::Live::Is(true))
+    .rigid()
+    let _ = flist_wrap.box(fn(vp : view::View) -> Unit {
+      let _ = vp
+      .scrolls_reused(
+        sub_scroll,
+        ordered_ids,
+        fn(row_host : view::View, fid_by : () -> String) -> Unit {
+          sidebar_ctx_row(
+            row_host,
+            fn() { name_of(fid_by()) },
+            fn() { if fid_by() == MOVE_OUT { shell_ui::ICON_CLOSE } else { shell_ui::ICON_FOLDER } },
+            fn() {
+              let fid = signals::untracked(fid_by)
+              if fid != "" { pick(fid) }
+            },
+            trailing_by=Some(fn() {
+              let fid = fid_by()
+              if fid != "" && checked(fid) { "✓" } else { "" }
+            }),
+            a11y_by=Some(fn() {
+              let fid = fid_by()
+              if fid == MOVE_OUT { name_of(fid) } else { (MOVE_SUB_FOLDER + " " + name_of(fid)).trim() }
+            }),
+            opens_by=Some(fn() { opens(fid_by()) }),
+          )
+          row_host.reacts(fn() { wanted.has(fid_by()) }, fn(on : Bool) -> Unit {
+            if on && row_host.tree.first_focusable_in(row_host.id()) is Some(id) &&
+              row_host.tree.view_of(id) is Some(button) && button.ask_focus(visible=true) {
+              wanted.remove(fid_by())
+            }
+          }, at_start=true)
+          row_host.on_focused_key(fn(k) {
+            let step = if k.code == ui::key_code_down { 1 } else if k.code == ui::key_code_up { -1 } else { 0 }
+            if k.mods != 0 || step == 0 { return false }
+            let ids = signals::untracked(ordered_ids)
+            let here = fid_by()
+            for i, id in ids {
+              if id == here { return go((i + step + ids.length()) % ids.length()) }
+            }
+            false
+          }) |> ignore
+        },
+        est=CTX_ROW_H,
+        gap=CTX_ROW_GAP,
+        slop=ui::touch_slop(),
+      )
+      .fill()
+    })
+  })
+}

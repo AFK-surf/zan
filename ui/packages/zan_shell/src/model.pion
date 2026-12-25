@@ -2319,9 +2319,6 @@ pub struct SidebarStore {
   pub context_menu_kind : signals::Signal[String]
   pub context_menu_target_id : signals::Signal[String]
   pub context_menu_anchor_y : signals::Signal[Double]
-  pub context_menu_folders_open : signals::Signal[Bool]
-  ///| The batch menu's Move to Space list is open (one of it and Move to Folder at a time).
-  pub context_menu_spaces_open : signals::Signal[Bool]
   pub status_notice : signals::Signal[String]
   pub arc_import : signals::Signal[ArcImport]
   pub arc_import_req_seq : signals::Ref[Int]
@@ -2740,8 +2737,6 @@ pub fn SidebarStore::new(
     context_menu_kind: signals::signal(""),
     context_menu_target_id: signals::signal(""),
     context_menu_anchor_y: signals::signal(0.0),
-    context_menu_folders_open: signals::signal(false),
-    context_menu_spaces_open: signals::signal(false),
     status_notice: signals::signal(""),
     arc_import,
     arc_import_req_seq: signals::ref_new(0),
@@ -2913,8 +2908,6 @@ pub fn SidebarStore::close_context_menu(self : SidebarStore, at_once~ : Bool = f
   }
   self.context_menu_kind.set("")
   self.context_menu_target_id.set("")
-  self.context_menu_folders_open.set(false)
-  self.context_menu_spaces_open.set(false)
 }
 
 // Only menus whose scrim lives in this sidebar. Native popups own their close.
@@ -4506,27 +4499,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
         self.popup.deleted_opener.v = Some(req)
       }
       self.close_context_menu(at_once=true)
-    } else if ctx_kind == "tab" && self.context_menu_folders_open.untracked() {
-      let submenu_valid = if snap.is_off_the_record {
-        false
-      } else {
-        match parse_tab_id_str(ctx_id) {
-          Some(tid) =>
-            match self.tabs_by_id.v.get(tid) {
-              Some(t) =>
-                t.url != "" &&
-                t.url != "about:blank" &&
-                t.url != "chrome://newtab/" &&
-                t.url != "chrome://newtab" &&
-                (t.folder_id != "" || cur_folders.length() > 0)
-              None => false
-            }
-          None => false
-        }
-      }
-      if !submenu_valid {
-        self.context_menu_folders_open.set(false)
-      }
     }
   }
   self.snapshot.set(snap)

@@ -14,6 +14,17 @@
 }
 @end
 
+// The material of a card open beside the window's own, or beside another such card.
+@interface ZanSideBackdrop : NSObject
+@property(nonatomic, strong) NSView *view;
+@property NSRect place;
+// What it is to become, till the frame drawn with it (its serial, 0 while none is) is handed over.
+@property(nonatomic, copy) void (^change)(void);
+@property uint64_t serial;
+@end
+@implementation ZanSideBackdrop
+@end
+
 @interface ZanRemoteBox : NSView
 @property int surface;
 @property NSSize layout;
@@ -23,31 +34,27 @@
 @property int backdropAppearance;
 @property double backdropOpacity;
 @property(nonatomic, strong) NSView *backdropView;
-@property(nonatomic, strong) NSView *sideBackdropView;
+// (by how many cards from the window's own)
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, ZanSideBackdrop *> *sides;
 @property NSRect backdropPlace;
-@property NSRect sideBackdropPlace;
-// What the side material is to become, till the frame drawn with it (its serial, 0 while none is) is handed over.
-@property(nonatomic, copy) void (^sideChange)(void);
-@property uint64_t sideSerial;
 @property ZanRemoteRegion region;
 @property ZanRemoteRegion highWaterRegion;
 - (void)removeBackdropView;
-- (void)removeBackdropView:(BOOL)side;
+- (void)removeMainBackdropView;
 - (void)placeBackdrop:(NSView *)v at:(NSRect)place;
 @end
 @implementation ZanRemoteBox
-- (void)removeBackdropView:(BOOL)side {
-  [(side ? _sideBackdropView : _backdropView) removeFromSuperview];
-  if (side) {
-    _sideBackdropView = nil;
-    self.sideChange = nil;
-  } else {
-    _backdropView = nil;
-  }
+- (void)removeMainBackdropView {
+  [_backdropView removeFromSuperview];
+  _backdropView = nil;
 }
 - (void)removeBackdropView {
-  [self removeBackdropView:NO];
-  [self removeBackdropView:YES];
+  [self removeMainBackdropView];
+  for (ZanSideBackdrop *side in _sides.allValues) {
+    [side.view removeFromSuperview];
+    side.change = nil;
+  }
+  [_sides removeAllObjects];
 }
 // The places are told from the box's top left corner, once: they are worked out again as the box moves or grows
 // (a menu whose window grows for the card beside it), or the material would keep to the bottom.
@@ -60,7 +67,7 @@
 }
 - (void)placeBackdrops {
   [self placeBackdrop:_backdropView at:_backdropPlace];
-  [self placeBackdrop:_sideBackdropView at:_sideBackdropPlace];
+  for (ZanSideBackdrop *side in _sides.allValues) [self placeBackdrop:side.view at:side.place];
 }
 - (void)setFrameSize:(NSSize)size {
   [super setFrameSize:size];
@@ -190,7 +197,7 @@ int zan_remote_set_backdrop_appearance(int wid, int mode) {
   if (!box) return 0;
   box.backdropAppearance = mode;
   zan_apply_backdrop_appearance(box.backdropView, mode);
-  zan_apply_backdrop_appearance(box.sideBackdropView, mode);
+  for (ZanSideBackdrop *side in box.sides.allValues) zan_apply_backdrop_appearance(side.view, mode);
   return 1;
 }
 
@@ -201,15 +208,17 @@ int zan_remote_set_backdrop_opacity(int wid, double opacity) {
   if (!box) return 0;
   box.backdropOpacity = fmin(1.0, fmax(0.0, opacity));
   box.backdropView.alphaValue = box.backdropOpacity;
-  box.sideBackdropView.alphaValue = box.backdropOpacity;
+  for (ZanSideBackdrop *side in box.sides.allValues) side.view.alphaValue = box.backdropOpacity;
   return 1;
 }
 
-static void zan_lay_backdrop(ZanRemoteBox *box, BOOL side, NSRect place, CGFloat r) {
+// (`n`: 0 the window's own, else which of `sides`, there already)
+static void zan_lay_backdrop(ZanRemoteBox *box, int n, NSRect place, CGFloat r) {
   NSView *content = box.window.contentView;
   if (!content) return;
   Class systemGlass = NSClassFromString(@"NSGlassEffectView");
-  NSView *v = side ? box.sideBackdropView : box.backdropView;
+  ZanSideBackdrop *side = n ? box.sides[@(n)] : nil;
+  NSView *v = n ? side.view : box.backdropView;
   if (!v) {
     if (systemGlass) {
       v = [[systemGlass alloc] initWithFrame:NSZeroRect];
@@ -223,12 +232,14 @@ static void zan_lay_backdrop(ZanRemoteBox *box, BOOL side, NSRect place, CGFloat
     }
     v.autoresizingMask = NSViewNotSizable;
     v.alphaValue = box.backdropOpacity;
-    if (side) box.sideBackdropView = v;
+    if (n) side.view = v;
     else box.backdropView = v;
   }
   if (v.superview != content) {
     [v removeFromSuperview];
-    NSView *under = side && box.backdropView.superview == content ? box.backdropView : nil;
+    NSView *under = n && box.backdropView.superview == content ? box.backdropView : nil;
+    for (int i = 1; i < n; i++)
+      if (box.sides[@(i)].view.superview == content) under = box.sides[@(i)].view;
     [content addSubview:v positioned:under ? NSWindowAbove : NSWindowBelow relativeTo:under];
   }
   zan_apply_backdrop_appearance(v, box.backdropAppearance);
@@ -237,9 +248,9 @@ static void zan_lay_backdrop(ZanRemoteBox *box, BOOL side, NSRect place, CGFloat
     [v setValue:@(r) forKey:@"cornerRadius"];
   } else {
     NSVisualEffectView *frost = (NSVisualEffectView *)v;
-    const CGFloat side = 2.0 * r + 1.0;
-    if (!frost.maskImage || fabs(frost.maskImage.size.width - side) > 0.25) {
-      NSImage *mask = [NSImage imageWithSize:NSMakeSize(side, side)
+    const CGFloat across = 2.0 * r + 1.0;
+    if (!frost.maskImage || fabs(frost.maskImage.size.width - across) > 0.25) {
+      NSImage *mask = [NSImage imageWithSize:NSMakeSize(across, across)
                                      flipped:NO
                               drawingHandler:^BOOL(NSRect rect) {
                                 [NSColor.blackColor set];
@@ -251,53 +262,65 @@ static void zan_lay_backdrop(ZanRemoteBox *box, BOOL side, NSRect place, CGFloat
       frost.maskImage = mask;
     }
   }
-  if (side) box.sideBackdropPlace = place;
+  if (n) side.place = place;
   else box.backdropPlace = place;
   [box placeBackdrop:v at:place];
 }
 
-// A window's own material is laid at once: its card unfolds over it. The one beside opens and closes whole, and what is
+// A window's own material is laid at once: its card unfolds over it. One beside it opens and closes whole, and what is
 // drawn reaches the screen later than a view does, by as much as the GPU is behind: laid at once, its words would stand
 // without their card. It waits for the frame drawn with the change to be handed to the compositor (retire). A frame
 // that does not come (nothing left to draw) holds it for kSideBackdropWaitNs.
 static const int64_t kSideBackdropWaitNs = 250 * NSEC_PER_MSEC;
 
-static void zan_side_apply(ZanRemoteBox *box) {
-  void (^change)(void) = box.sideChange;
-  box.sideChange = nil;
+static void zan_side_apply(ZanSideBackdrop *side) {
+  void (^change)(void) = side.change;
+  side.change = nil;
   if (change) change();
 }
 
-static void zan_side_change(ZanRemoteBox *box, void (^change)(void)) {
-  box.sideChange = change;
-  box.sideSerial = 0;
-  void (^told)(void) = box.sideChange;
+static void zan_side_change(ZanSideBackdrop *side, void (^change)(void)) {
+  side.change = change;
+  side.serial = 0;
+  void (^told)(void) = side.change;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kSideBackdropWaitNs), dispatch_get_main_queue(), ^{
-    if (box.sideChange == told && !box.sideSerial) zan_side_apply(box);
+    if (side.change == told && !side.serial) zan_side_apply(side);
   });
 }
 
 static void zan_side_drawn(ZanRemoteLease k) {
   ZanRemoteBox *box = k.surface < ZAN_MAX_SURFACES ? boxes[k.surface] : nil;
-  if (!box.sideChange || !box.sideSerial || k.serial < box.sideSerial) return;
-  zan_side_apply(box);
+  for (ZanSideBackdrop *side in box.sides.allValues)
+    if (side.change && side.serial && k.serial >= side.serial) zan_side_apply(side);
 }
 
-// `side`: the card open beside the window's own, with a material of its own.
-int zan_remote_set_backdrop_rect(int wid, int side, double x, double y, double w, double h, double radius) {
-  if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(radius)) return 0;
+// `n`: how many cards from the window's own the card is, each with a material of its own.
+int zan_remote_set_backdrop_rect(int wid, int n, double x, double y, double w, double h, double radius) {
+  if (n < 0 || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(radius)) return 0;
   ZanRemoteBox *box = wid > 0 && wid < ZAN_MAX_SURFACES ? boxes[wid] : nil;
+  ZanSideBackdrop *side = n ? box.sides[@(n)] : nil;
   if (!(w > 0.0 && h > 0.0)) {
-    if (!side) [box removeBackdropView:NO];
-    else if (box) zan_side_change(box, ^{ [boxes[wid] removeBackdropView:YES]; });
+    if (!n) [box removeMainBackdropView];
+    else if (side) zan_side_change(side, ^{
+      [side.view removeFromSuperview];
+      side.view = nil;
+    });
     return 1;
   }
   NSWindow *win = box.window;
   if (!box.clearBg || !win.contentView || win.opaque) return 0;
   const NSRect place = NSMakeRect(x, y, w, h);
   const CGFloat r = (CGFloat)fmax(radius, 0.0);
-  if (side) zan_side_change(box, ^{ if (boxes[wid]) zan_lay_backdrop(boxes[wid], YES, place, r); });
-  else zan_lay_backdrop(box, NO, place, r);
+  if (!n) {
+    zan_lay_backdrop(box, 0, place, r);
+    return 1;
+  }
+  if (!side) {
+    if (!box.sides) box.sides = [NSMutableDictionary new];
+    box.sides[@(n)] = side = [ZanSideBackdrop new];
+  }
+  // (nothing for a box taken down meanwhile, or one its sides were taken from)
+  zan_side_change(side, ^{ if (boxes[wid].sides[@(n)] == side) zan_lay_backdrop(boxes[wid], n, place, r); });
   return 1;
 }
 
@@ -307,7 +330,8 @@ static int packet(void *ctx, const iv_gpu_lease *l, const uint8_t *data, size_t 
   uint32_t flags;
   memcpy(&flags, data + 20, sizeof(flags));
   ZanRemoteBox *box = key.surface < ZAN_MAX_SURFACES ? boxes[key.surface] : nil;
-  if (box.sideChange && !box.sideSerial) box.sideSerial = key.serial;
+  for (ZanSideBackdrop *side in box.sides.allValues)
+    if (side.change && !side.serial) side.serial = key.serial;
   NSData *bytes = [NSData dataWithBytesNoCopy:(void *)data length:size freeWhenDone:NO];
   return submit(ctx, key, (__bridge void *)bytes, CFSwapInt32LittleToHost(flags));
 }

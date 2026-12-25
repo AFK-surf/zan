@@ -107,11 +107,11 @@ test "Popup overlay uses the same menu body, dismisses one level, and preserves 
         if kind == "tab" {
           t.click(view::Role::Button,label="Move to Folder")
           t.run_for(80.0)
-          debug_assert(store.context_menu_folders_open.untracked(), "nested folder list opens")
+          debug_assert(t.query(view::Role::Region, label="Move to Folder Menu") is Some(_), "nested folder list opens")
           calls.clear()
           t.key(ui::key_escape)
           t.run_for(80.0)
-          debug_assert(!store.context_menu_folders_open.untracked(), "first Escape collapses only nested list")
+          debug_assert(t.query(view::Role::Region, label="Move to Folder Menu") is None, "first Escape collapses only nested list")
           for call in calls { debug_assert(call.0 != "popupClose", "first Escape keeps root") }
         }
         calls.clear()

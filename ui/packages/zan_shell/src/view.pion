@@ -1434,12 +1434,6 @@ let CTX_ROW_ICON_GAP : Double = 6.0
 /// What a row's shortcut, chevron or controls keep from its words on top of `CTX_ROW_ICON_GAP` (12pt in all).
 let CTX_ROW_TRAILING_GAP : Double = 6.0
 
-/// The height of a menu's short list of rows `CTX_ROW_GAP` apart (Move to Folder, Move to Space): every row while there
-/// are five or fewer, else five and it scrolls; never less than one row.
-fn ctx_sub_list_h(n : Int) -> Double {
-  (n.to_double() * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP).min(5.0 * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP).max(CTX_ROW_H)
-}
-
 /// The space above and below a menu's dividers: with `CTX_ROW_GAP`, 5pt from the line to the row (11pt total divider
 /// pitch, matching macOS NSMenu separator height).
 let CTX_DIVIDER_SPACE : Double = 5.0
@@ -1609,6 +1603,14 @@ fn zan_menu_row_lead(
   })
 }
 
+// (at the end of a row that opens a card beside its menu, or turns the card to a page of its own: a quiet chevron, as
+// Settings' rows that open one)
+fn sidebar_ctx_row_chevron(ch : view::View) -> Unit {
+  let _ = ch.width(view::Live::Is(Some(12.0))).height(view::Live::Is(Some(12.0))).rigid().center().points(view::Live::Is(false))
+    .margin(view::Live::Is((CTX_ROW_TRAILING_GAP, 0.0, 2.0, 0.0)))
+  let _ = shell_ui::shell_icon(ch, shell_ui::ICON_CHEVRON_RIGHT, size=shell_ui::IC_SM, color_by=fn() { zan_menu_key_ink(zan_menu_hue_ctx.get(ch), lg::is_dark_in(ch)) })
+}
+
 fn sidebar_ctx_row_look(
   b : view::View,
   lit : () -> Bool,
@@ -1673,14 +1675,7 @@ fn sidebar_ctx_row_look(
       }
       None => ()
     }
-    // (a row that turns the card to a page of its own: a quiet chevron at its end, as Settings' rows that open one)
-    if opens {
-      let _ = b.box(fn(ch : view::View) -> Unit {
-        let _ = ch.width(view::Live::Is(Some(12.0))).height(view::Live::Is(Some(12.0))).rigid().center().points(view::Live::Is(false))
-          .margin(view::Live::Is((CTX_ROW_TRAILING_GAP, 0.0, 2.0, 0.0)))
-        let _ = shell_ui::shell_icon(ch, shell_ui::ICON_CHEVRON_RIGHT, size=shell_ui::IC_SM, color_by=fn() { zan_menu_key_ink(zan_menu_hue_ctx.get(ch), lg::is_dark_in(ch)) })
-      })
-    }
+    if opens { b.box(sidebar_ctx_row_chevron) |> ignore }
 }
 
 // Whether the menu a panel lies in has yet to show its card (build_context_menu_surface): until it does, no keys go there.
@@ -1745,21 +1740,31 @@ fn sidebar_ctx_row(
   trailing_by~ : Option[() -> String] = None,
   a11y_by~ : Option[() -> String] = None,
   danger~ : Bool = false,
+  opens_by~ : Option[() -> String] = None,
 ) -> Unit {
   let a11y_fn = match a11y_by {
     Some(f) => f
     None => label_by
+  }
+  let opened = match (sidebar_menu_cascade.untracked(parent), opens_by) {
+    (Some(cas), Some(key)) => fn() { cas.open.get() != "" && cas.open.get() == key() }
+    _ => fn() { false }
   }
   let row = headless::button(
     parent,
     a11y_fn,
     fn(_e) -> Unit { on_press() },
     fn(b : view::View, btn : headless::Button) -> Unit {
-      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() }, label_by, icon_by, trailing_by, danger=danger, show_icon=false)
+      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() || opened() }, label_by, icon_by, trailing_by, danger=danger, show_icon=false)
+      if opens_by is Some(key) { b.show(fn() { key() != "" }, at_once=true, sidebar_ctx_row_chevron) }
     },
   )
   if sidebar_menu_arrows.try_untracked(parent) is Some(arrows) { arrows.add(row) }
-  if sidebar_menu_cascade.untracked(parent) is Some(cas) { row.on_pointer_moved(fn() { (cas.over_other)(row) }) |> ignore }
+  match (sidebar_menu_cascade.untracked(parent), opens_by) {
+    (Some(cas), Some(key)) => cas.opens_by(row, key)
+    (Some(cas), None) => row.on_pointer_moved(fn() { (cas.over_other)(row) }) |> ignore
+    _ => ()
+  }
 }
 
 /// A row named `label` that opens the card of that name beside its menu (menu_cascade.pion; the card's rows:
@@ -1774,7 +1779,7 @@ fn sidebar_ctx_opener(parent : view::View, label : String) -> Unit {
       sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() || cas.open.get() == label }, fn() { label }, fn() { "" }, None, opens=true, show_icon=false)
     },
   )
-  cas.opens_by(row, label)
+  cas.opens_by(row, fn() { label })
   if sidebar_menu_arrows.try_untracked(parent) is Some(arrows) { arrows.add(row) }
 }
 
@@ -2007,7 +2012,7 @@ fn build_sidebar_context_menu(
       let w = store.sidebar_content_w(root)
       let h = root.window_h()
       (if w > 0.0 { w } else { 240.0 }, if h > 0.0 { h } else { 800.0 })
-    }, dismiss, keys_by=fn() { store.context_menu_kind.untracked() == "app" && menu_opener.v is Some((_, true)) }, measured=Some(fn(h) { store.measure_popup_opener(h) }), held_by=fn() { store.popup_holds_menu() }, subs=Some(zan_space_menu_subs(store, fn() { store.close_context_menu() }, None, fn() { store })), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
+    }, dismiss, keys_by=fn() { store.context_menu_kind.untracked() == "app" && menu_opener.v is Some((_, true)) }, measured=Some(fn(h) { store.measure_popup_opener(h) }), held_by=fn() { store.popup_holds_menu() }, subs=Some(zan_sidebar_menu_subs(store, fn() { store.close_context_menu() }, None, fn() { store })), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
     // 2-3. An Essential's menu and a folder's saved link's (shared with the host's popup: context_menu.pion)
     build_essential_menu_rows(body, store, kind_by, target_by, fn() { store.close_context_menu() })
 
@@ -2327,7 +2332,6 @@ fn zan_foot_btn(
       zan_close_inline_creators(store)
       store.library_open.set(false)
       let (x, y, w, h) = v.placed_window_now()
-      store.context_menu_folders_open.set(false)
       // (a top button's menu opens below it; a foot button's ends just above it, hung from the button's top measured up
       // from the window's foot, so the card follows the foot as the window is resized: context_menu.pion; it unfolds
       // from the button's middle)
@@ -2586,7 +2590,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.extensions_menu_open.set(false)
       store.library_open.set(false)
       zan_close_inline_creators(store)
-      store.context_menu_folders_open.set(false)
       // (all tab, batch, Essential and saved-link menus go to the host's popup so they clear any sidebar width)
       let row_menu = next_kind == "tab" || next_kind == "tabs" || next_kind == "favorite" || next_kind == "fitem"
       if row_menu { menu_opener.v = Some((button.id(), by_keys)) }
@@ -2611,7 +2614,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.extensions_menu_open.set(false)
       store.library_open.set(false)
       zan_close_inline_creators(store)
-      store.context_menu_folders_open.set(false)
       menu_opener.v = Some((button.id(), by_keys))
       store.context_menu_anchor_x.set(m.wx)
       store.context_menu_anchor_y.set(m.wy)
@@ -2627,7 +2629,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       zan_close_inline_creators(store)
       store.extensions_menu_open.set(false)
       store.library_open.set(false)
-      store.context_menu_folders_open.set(false)
       menu_opener.v = Some((button.id(), by_keys))
       store.context_menu_anchor_x.set(m.wx)
       store.context_menu_anchor_y.set(m.wy)
@@ -3104,7 +3105,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       let kind = store.context_menu_kind.untracked()
       if kind != "" {
         if kind == "siteControls" && site_info_escape(store, root.tree) { return true }
-        context_menu_escape(store, kind, store.context_menu_target_id.untracked(), dismiss_context_menu)
+        context_menu_escape(store, kind, dismiss_context_menu)
         return true
       }
       if store.extensions_menu_open.untracked() {
