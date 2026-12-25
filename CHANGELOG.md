@@ -4,7 +4,7 @@ All notable changes to **Zan** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and desktop release notes are published at [zan.bz/changelog](https://zan.bz/changelog).
 
-## [Unreleased]
+## [0.5.28] - 2026-12-25
 
 ### Added & Improved
 - **Live Folders in Spaces (#1292, #1294, #1358)**: **New Live Folder…** in a Space's menu can now create a folder backed by an RSS or Atom feed (refreshed every 30 minutes or on demand, fetched without cookies and parsed in an isolated process) or by your ten most recently updated open **GitHub Pull Requests** (using the active Profile's GitHub session). Cross-origin redirects, item links, and favicon fetches in RSS live folders are hardened against SSRF.
@@ -24,6 +24,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Pion & Invar upgrades (`b50e8585` / `f239e912`) (#1234, #1354)**: Upgrades Pion to `b50e8585` and Invar to `f239e912` (building on `04aea662`), delivering pixel-snapped crisp 1px borders on 1× displays, retiring the previous Windows remote GPU workaround, and gating Windows warp and scrim rendering cleanly.
 - **Groundwork, off by default — Mixed DRM Tab (#1257, #1295, #1301, #1306, #1309, #1318, #1362, #1363, #1368, #1380, #1382, #1389, #1390, #1393)**: Adds the platform-neutral Mixed DRM Tab controller, navigation/keyboard/geometry/prompt handling, cookie handoff and CHIPS partition reconciliation, private Windows container store cleanup, fallback-off-site rules, a shared `DrmInvarContainerHost` (macOS WKWebView and Windows WebView2) with C++-to-Pion JSON wire codec and Windows `ZanDrmInvarSurface`, and the `ZanDrmTabHelper` wiring policy layer. Chromium lifecycle hooks and the Invar DRM container surface are wired in behind the default-off preference `zan.mixed_drm_tab.enabled` (`false` by default) / `--zan-mixed-drm-tab` flag and are not enabled or user-visible by default in `0.5.28`.
 - **Release, CI & security gates (#1340, #1341, #1344, #1345, #1346, #1348, #1349, #1355, #1357, #1361, #1373, #1391)**: Extends the PR approval gate to `updater/`, `installer/`, and `ui/native/`, enforces the `astra`/`neon`/`fable` review seat allowlist, and ignores non-PR 404 issue suffixes from commit subjects in the merge-queue approval gate; adds bidirectional `BUILD.gn` coverage checks for `engine/overlay/`, automatic re-runs of freeze-blocked PR redline checks on unfreeze, Windows executable version resource verification, a symmetric browser smoke tier with per-case timing and 4-hour patrol, debrittled real-browser tests, and an updated Windows release warm snapshot.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`159.96 MiB`, `0.5.27 → 0.5.28` `.zdelta` `109.75 MiB`, `-31.4%`, built at `11352431`) and `win32-x64` (`210.08 MiB`, `0.5.27 → 0.5.28` `.zdelta` `84.78 MiB`, `-59.6%`, built at `11352431`) `0.5.28-m159.0.8154.113` hosts with the `release` GN profile (official PGO + ThinLTO) on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `b50e8585` and Invar `f239e912` (0 post-cut engine commits).
 
 ## [0.5.27] - 2026-12-25
 
