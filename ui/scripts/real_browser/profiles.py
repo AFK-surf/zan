@@ -1394,6 +1394,21 @@ def expected_win_remote_host(mode, host_default_remote, *, local_lib_override=Fa
     return bool(host_default_remote and not local_lib_override)
 
 
+def require_win_default_remote_host(manifest, exe, mode):
+    """A packaged host from 0.5.26 on must itself default to the remote UI host: without the marker it would run the
+    legacy host and the suites would pass on the wrong one."""
+    if (
+        mode == "default"
+        and win_candidate.libraries(manifest)[0] == win_candidate.REMOTE
+        and not win_candidate.host_defaults_remote(exe)
+    ):
+        version = json.loads(Path(manifest).read_text(encoding="utf-8"))["engineVersion"]
+        raise RuntimeError(
+            f"Manifest {version} expects default Windows remote host, but {exe} lacks "
+            f"{win_candidate.WIN_REMOTE_DEFAULT_MARKER.decode('ascii')}"
+        )
+
+
 def verify_win_remote_dlls(exe):
     missing = [name for name in _WIN_REMOTE_DLLS if not exe.with_name(name).is_file()]
     if missing:
@@ -1455,17 +1470,8 @@ def main():
           "UI SHA256", hashlib.sha256(binary).hexdigest(),
           flush=True)
     t_stage = time.monotonic()
-    if (
-        sys.platform == "win32"
-        and lib is None
-        and _WIN_REMOTE_MODE == "default"
-        and win_candidate.libraries(args.manifest)[0] == win_candidate.REMOTE
-        and not win_candidate.host_defaults_remote(exe)
-    ):
-        raise RuntimeError(
-            f"Manifest {version} expects default Windows remote host, but {exe} lacks "
-            f"{win_candidate.WIN_REMOTE_DEFAULT_MARKER.decode('ascii')}"
-        )
+    if sys.platform == "win32" and lib is None:
+        require_win_default_remote_host(args.manifest, exe, _WIN_REMOTE_MODE)
     candidate_ctx = (
         (lambda e, l: win_candidate.candidate(e, l, explicit_remote=(_WIN_REMOTE_MODE == "enable")))
         if sys.platform == "win32"
