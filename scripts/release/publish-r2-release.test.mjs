@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { shouldUploadViaS3 } from "./r2-s3.mjs";
+import { parseRolloutPercent } from "./r2-state.mjs";
 
 const version = "0.4.0";
 const zip = `releases/${version}/Zan-${version}-win32-x64.zip`;
@@ -261,12 +262,41 @@ test("--set-live-rollout refuses bad input, another version, and a live manifest
 });
 
 test("renewal keeps a changed rollout and pause, and still refuses any other difference from the signed release", (t) => {
-  const renewed = resigned(publish(t, "renew", [], live({ rolloutPercent: 10, paused: true })));
+  const renewal = publish(t, "renew", [], live({ rolloutPercent: 10, paused: true }));
+  const renewed = resigned(renewal);
   assert.deepEqual([renewed.rolloutPercent, renewed.paused], [10, true]);
+  assert.match(renewal.stdout, /Renewing Zan 0\.3\.8 as it is: rolloutPercent=10 paused=true/, "the run's log says what it kept");
+  assert.match(publish(t, "renew").stdout, /Renewing Zan 0\.3\.8 as it is: rolloutPercent=100 paused=false/);
   for (const other of [{ minBinaryVersion: "0.1.0" }, { engineVersion: "new" }, { shellUpdatesPaused: true }, { platforms: {} }]) {
     const refused = publish(t, "renew", [], live({ rolloutPercent: 10, ...other }));
     failedBeforeLatest(refused, /diverges from signed immutable/);
   }
+});
+
+test("release.yml refuses a bad rollout_percent in resolve-version, by the rule the publisher applies last", () => {
+  const yml = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../../.github/workflows/release.yml"), "utf8");
+  const check = yml.match(/if \[\[ ! "\$\{INPUT_ROLLOUT_PERCENT\}" =~ (\S+) \]\]; then/);
+  assert.ok(check, "resolve-version checks INPUT_ROLLOUT_PERCENT");
+  // Before the job has resolved, built, signed, uploaded or tagged anything.
+  assert.ok(check.index < yml.indexOf('REUSE_ID=""'), "the check is the first thing resolve-version does");
+  assert.match(yml, /INPUT_ROLLOUT_PERCENT: \$\{\{ inputs\.rollout_percent \|\| '100' \}\}/);
+  const workflow = new RegExp(check[1]);
+  const accepts = (raw) => {
+    try {
+      return parseRolloutPercent(raw);
+    } catch {
+      return null;
+    }
+  };
+  for (let n = -1; n <= 101; n += 1) {
+    assert.equal(workflow.test(String(n)), accepts(String(n)) !== null, `rollout_percent ${n}`);
+  }
+  for (const bad of ["", " ", "abc", "1.5", "1e1", "+5", "0x10", "50%", "5 0", "1000"]) {
+    assert.equal(workflow.test(bad), false, `workflow refuses ${JSON.stringify(bad)}`);
+    assert.equal(accepts(bad), null, `publisher refuses ${JSON.stringify(bad)}`);
+  }
+  // Stricter than the publisher on spelling only: it never lets through what the publisher would refuse.
+  for (const spelled of ["050", " 50", "50 "]) assert.equal(workflow.test(spelled), false, JSON.stringify(spelled));
 });
 
 test("same-engine ancestors are not counted against maxCrossEngineBases", (t) => {

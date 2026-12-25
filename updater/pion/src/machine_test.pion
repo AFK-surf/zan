@@ -338,6 +338,35 @@ test "win_check_locations + machine_bundle_in keep running version and machine_c
   must_ok(io_result(fs::remove_all(w, dir)))
 }
 
+test "machine_check offers a newer release only to buckets below rolloutPercent, and to none while paused" (w : World) {
+  let dir = mk_tmp(w, "machine-rollout-bucket")
+  let root = path_join(dir, "Zan")
+  test_machine_install(w, root, "0.5.15")
+  let ctx = UpdateContext::{ ..test_update_context(dir), install: root, bundle_dir: path_join(root, "Application") }
+  // A release with no Windows artifact tells the two apart without a download: an install it is offered to fails
+  // on the missing artifact, any other install is told nothing is active and stages nothing.
+  let nothing : Map[String, PlatformArtifact] = Map()
+  let release = Manifest::{ ..sample_manifest_obj("0.5.16", "2026-12-07T12:00:00Z", "2027-01-06T12:00:00Z"), platforms: nothing }
+  let feed = FetchedEnvelope::{ body: "{}", base_url: "" }
+  for scenario in [
+    (false, 100L, 0L, true), (false, 100L, 99L, true), (false, 21L, 20L, true), (false, 1L, 0L, true),
+    (false, 21L, 21L, false), (false, 21L, 99L, false), (false, 1L, 1L, false), (true, 100L, 0L, false), (true, 21L, 20L, false),
+  ] {
+    let (paused, rollout_percent, bucket, offered) = scenario
+    let label = "paused=" + paused.to_string() + " rolloutPercent=" + rollout_percent.to_string() + " bucket=" + bucket.to_string()
+    let result = machine_check(w, ctx, feed, Manifest::{ ..release, paused, rollout_percent }, "0.5.15", bucket)
+    if offered {
+      debug_assert(result is Err(e) && e == "manifest missing win32-x64", "offered: " + label)
+    } else {
+      debug_assert(result is Ok(None), "not offered: " + label)
+      let st = test_read_update_status(w, ctx)
+      debug_assert(st.state == "up_to_date" && st.message == "No update active for this channel.", "status: " + label)
+    }
+    debug_assert(fs::lstat(w, mac_pending_path(ctx.user_data)).is_err(), "nothing staged: " + label)
+  }
+  must_ok(io_result(fs::remove_all(w, dir)))
+}
+
 test "Windows machine_check stages 0.5.16 delta from committed 0.5.15 while running 0.5.14" (w : World) {
   if !os::is_windows() { return }
   let dir = mk_tmp(w, "machine-stage-16")

@@ -462,6 +462,9 @@ try {
       if (pausedFlag === "true") liveManifest.paused = true;
       if (pausedFlag === "false") delete liveManifest.paused;
       console.log(`Zan ${version}: ${before} -> rolloutPercent=${liveManifest.rolloutPercent ?? 100} paused=${liveManifest.paused === true}`);
+    } else {
+      // A renewal re-signs whatever rollout the live manifest carries, a pause included: say so in the run's log.
+      console.log(`Renewing Zan ${liveManifest.version} as it is: rolloutPercent=${liveManifest.rolloutPercent ?? 100} paused=${liveManifest.paused === true}`);
     }
     delete liveManifest.publishedAt;
     delete liveManifest.expiresAt;
