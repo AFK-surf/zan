@@ -52,3 +52,11 @@ frameworks = [
   "CoreVideo",
   "WebKit",
 ]
+
+[link.windows]
+# INFRA-WORKAROUND(pion): clang.exe targeting windows-msvc embeds live wall-clock
+# TimeDateStamp into COFF .obj unless -mno-incremental-linker-compatible is set,
+# causing identical zan_invar_bridge.c compiles across MQ and push:main to hash
+# differently and trip reach_drv fallback=env_changed (~50-87s/run). Remove once
+# AFK-surf/pion injects this flag in compiler/src/cli/native_link.pion and Zan bumps PION_VERSION.
+cc_flags = ["-mno-incremental-linker-compatible"]
