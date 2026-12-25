@@ -2,7 +2,6 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_PANE_DRAG_H_
 
 #include <memory>
-#include <optional>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
@@ -41,7 +40,7 @@ class ZanPaneDrag : public ui::CompositorAnimationObserver,
                     public views::ViewObserver,
                     public views::WidgetObserver {
  public:
-  enum class Phase { kMove, kLeave, kDrop };
+  using Phase = pane_drag::Phase;
   struct Callbacks {
     Callbacks();
     Callbacks(Callbacks&&);
@@ -74,7 +73,7 @@ class ZanPaneDrag : public ui::CompositorAnimationObserver,
   void OnSidebarAnswer(pane_drag::Answer answer);
   // Whether the sidebar still draws the pane as its own: ended from elsewhere,
   // it has to be told.
-  bool sidebar_holds() const { return sidebar_holds_; }
+  bool sidebar_holds() const { return course_.sidebar_holds(); }
 
   // ui::CompositorAnimationObserver:
   void OnAnimationStep(base::TimeTicks timestamp) override;
@@ -93,7 +92,6 @@ class ZanPaneDrag : public ui::CompositorAnimationObserver,
 
  private:
   class CardShadow;
-  enum class State { kIdle, kCarried, kInSidebar, kAwaitingSidebar, kSettling };
 
   // What the pane and its sibling had before the drag.
   struct Pane {
@@ -104,16 +102,12 @@ class ZanPaneDrag : public ui::CompositorAnimationObserver,
 
   bool TakeLayer(Pane& pane);
   void GiveLayerBack(Pane& pane);
-  void Tell(Phase phase, const gfx::Point& screen);
-  void SetPose(const pane_drag::Pose& pose);
-  void SetTraded(bool traded, base::TimeTicks now);
-  void SlideSibling(base::TimeTicks now);
-  void ShowHeld(bool shown);
-  void Settle(bool traded);
+  // Both panes as `course_` has them.
+  void Draw();
+  void Interrupt(pane_drag::Interruption why);
   // Ends at once, layers given back. `Settled` tells `finished` within the same
   // task, so no frame shows the panes back where they were before they trade.
   void Settled();
-  void Abort();
   void TearDown();
   gfx::Point ScreenPoint() const;
   pane_drag::Point ToParent(const gfx::Point& screen) const;
@@ -124,26 +118,12 @@ class ZanPaneDrag : public ui::CompositorAnimationObserver,
   const float corner_radius_;
   Callbacks callbacks_;
 
-  State state_ = State::kIdle;
+  pane_drag::Course course_;
+  // Where the held pane is laid out.
   pane_drag::Rect held_rect_;
-  pane_drag::Rect sibling_rect_;
-  pane_drag::Trade trade_;
-  pane_drag::Swing swing_;
-  pane_drag::Pose pose_;
-  pane_drag::Pose settle_from_;
-  bool traded_ = false;
-  bool sidebar_holds_ = false;
-  // Until the pointer is out of the sidebar again.
-  bool sidebar_refused_ = false;
-  double slide_from_ = 0;
-  double slide_ = 0;
-  gfx::Point told_;
-  double pointer_x_ = 0;
-  // Unset until the first frame.
-  std::optional<base::TimeTicks> last_step_;
-  base::TimeTicks lifted_at_;
-  base::TimeTicks slide_at_;
-  base::TimeTicks state_at_;
+  // As last drawn.
+  bool drawn_shown_ = true;
+  pane_drag::Point drawn_sibling_;
 
   raw_ptr<ui::Compositor> compositor_ = nullptr;
   std::unique_ptr<CardShadow> shadow_;
