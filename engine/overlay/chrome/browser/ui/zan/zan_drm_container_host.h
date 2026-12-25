@@ -162,23 +162,13 @@ inline constexpr int kDrmCookieReportMinIntervalSec = 10;
 // container) the report is all there is: a host on an engine that cannot
 // tell "no SameSite" from `None` reports `kUnspecified` for both, the one
 // that does not make the cookie cross sites in Chromium.
-// Deleting: both engines can delete a cookie; real deletion landed on
-// `invar main` in invar#2724 (`3f32f7f8`, closing invar#2723), but Zan's
-// current Invar pin (`a3241d66`) does not include it yet. Until Zan bumps
-// its Invar pin and the host switches directly to the real deletion API
-// (dropping the expiry-write workaround), a host deletes by writing the
-// cookie as the store gave it, every attribute untouched, with its expiry
-// set to 1 (0 or less makes a session cookie and deletes nothing), and
-// reads the store itself to say how each went (that write's own answer
-// says nothing: WebView2 looks for the cookie it wrote and so calls a
-// deletion that worked a failure).
-// That is a way around Invar's gap, to be replaced by the real deletion
-// once Zan bumps its Invar pin (step 4 stays), and the code that does it
-// carries `// INFRA-WORKAROUND(invar): ...`. It does not delete everything:
-// not a cookie in a CHIPS partition on Windows, and on macOS, as measured
-// on a store that is not kept, not an `HttpOnly` one. What it leaves fails
-// the activation, each time, until the Profile has the cookie again or it
-// expires.
+// Deleting: both engines support real cookie deletion via
+// `iv_web_cookies_delete` (landed in invar#2724 and pinned since
+// invar@e8603382, with CHIPS partition fields from invar#2899). Hosts on
+// `iv_webview.h` (`DrmWebViewContainerHost`) delete directly through
+// `cookies_delete` and re-read the store in step 5 to verify the result.
+// Any remaining host that has not yet switched to `cookies_delete` may still
+// fall back to expiry-write deletion (carried with `// INFRA-WORKAROUND(invar)`).
 // Only a kept store holds anything before step 3.
 
 // One cookie of a store, whatever its value and its other attributes: its
@@ -579,6 +569,10 @@ class DrmContainerHost {
   virtual void SetZoomFactor(double zoom_factor) = 0;
 
   virtual bool IsAlive() const = 0;
+
+  // Periodic cookie writeback poll while the container is active.
+  virtual bool NeedsPeriodicCookieWriteback() const { return false; }
+  virtual void PollPeriodicCookieWriteback() {}
 };
 
 }  // namespace zan

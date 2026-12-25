@@ -80,12 +80,40 @@ struct FakeWebViewApi {
     std::string value;
     std::string domain;
     std::string path;
+    std::string partition_site;
+    int32_t partition_cross_site_ancestor = 0;
+
+    StoredCookie() = default;
+    StoredCookie(int32_t host_only_,
+                 int32_t secure_,
+                 int32_t http_only_,
+                 int32_t same_site_,
+                 double expires_unix_,
+                 std::string name_,
+                 std::string value_,
+                 std::string domain_,
+                 std::string path_,
+                 std::string partition_site_ = {},
+                 int32_t partition_cross_site_ancestor_ = 0)
+        : host_only(host_only_),
+          secure(secure_),
+          http_only(http_only_),
+          same_site(same_site_),
+          expires_unix(expires_unix_),
+          name(std::move(name_)),
+          value(std::move(value_)),
+          domain(std::move(domain_)),
+          path(std::move(path_)),
+          partition_site(std::move(partition_site_)),
+          partition_cross_site_ancestor(partition_cross_site_ancestor_) {}
   };
 
   struct DeletedKey {
     std::string name;
     std::string domain;
     std::string path;
+    std::string partition_site;
+    int32_t partition_cross_site_ancestor = 0;
   };
 
   struct PendingRead {
@@ -290,6 +318,8 @@ struct FakeWebViewApi {
       sc.value = CopyText(c->value);
       sc.domain = CopyText(c->domain);
       sc.path = CopyText(c->path);
+      sc.partition_site = CopyText(c->partition_site);
+      sc.partition_cross_site_ancestor = c->partition_cross_site_ancestor;
       current->written_cookies.push_back(std::move(sc));
     }
     const iv_web_request req = ++current->next_req;
@@ -322,7 +352,8 @@ struct FakeWebViewApi {
                         i * sizeof(iv_web_cookie_key);
       const auto* k = reinterpret_cast<const iv_web_cookie_key*>(addr);
       current->deleted_keys.push_back(
-          {CopyText(k->name), CopyText(k->domain), CopyText(k->path)});
+          {CopyText(k->name), CopyText(k->domain), CopyText(k->path),
+           CopyText(k->partition_site), k->partition_cross_site_ancestor});
     }
     const iv_web_request req = ++current->next_req;
     current->pending_deletes.push_back({req, store, done, context, false});
@@ -513,6 +544,8 @@ struct FakeWebViewApi {
       c.value = MakeText(sc.value);
       c.domain = MakeText(sc.domain);
       c.path = MakeText(sc.path);
+      c.partition_site = MakeText(sc.partition_site);
+      c.partition_cross_site_ancestor = sc.partition_cross_site_ancestor;
       arr.push_back(c);
     }
     r.done(r.context, r.req, res, arr.empty() ? nullptr : arr.data(),
@@ -655,8 +688,8 @@ void TestHiddenPreloadAndValidation() {
           "pure capabilities mask == 0 with full caps");
     Check((host.unsupported() & kDrmInvarBlocksMasterSwitch) != 0u &&
               (host.unsupported() & kDrmInvarNoCookieReconcile) != 0u &&
-              (host.unsupported() & kDrmInvarNoCookieReport) != 0u,
-          "effective unsupported() blocks master switch until CHIPS lands");
+              (host.unsupported() & kDrmInvarNoCookieReport) == 0u,
+          "effective unsupported() holds NoCookieReconcile only (no NoCookieReport contradiction)");
 
     auto p = MakeParams();
     p.user_agent = "ZanTest/1.0";
@@ -981,7 +1014,7 @@ void TestCookieReconciliation() {
           "P1-1(b) duplicate identity collision -> stale-cookie");
   }
 
-  // Step 3 CHIPS partitioned cookie -> fail-closed without calling cookies_set!
+  // Step 3 CHIPS partitioned cookie (same-site ancestor): round-trips on macOS.
   {
     FakeWebViewApi fake;
     RecordingDelegate del;
@@ -992,12 +1025,37 @@ void TestCookieReconciliation() {
     p.initial_cookies = {chips};
     Check(host.Attach(&dummy_parent, p, &del), "Attach ok");
     fake.ResolveLastRead(IV_WEB_OK, {});
-    Check(fake.written_cookies.empty(), "CHIPS cookie never written");
+    Check(fake.written_cookies.size() == 1 &&
+              fake.written_cookies[0].partition_site == "https://netflix.com" &&
+              fake.written_cookies[0].partition_cross_site_ancestor == 0,
+          "CHIPS cookie written with https:// partition_site");
+    fake.ResolveLastWrite(IV_WEB_OK);
+    fake.ResolveLastRead(
+        IV_WEB_OK,
+        {{0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "chips", "1",
+          ".netflix.com", "/", "https://netflix.com", 0}});
+    Check(fake.views.size() == 1 && del.failed.empty(),
+          "CHIPS same-site partitioned cookie round-trips cleanly");
+  }
+  // CHIPS partition_cross_site_ancestor==true on macOS fails closed.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api);
+    auto p = MakeParams(DrmContainerBackend::kWebKitFairPlay, true, true);
+    auto chips_csa = MakeCookie("chips_csa", "1", "netflix.com", false);
+    chips_csa.partition_site = "netflix.com";
+    chips_csa.partition_cross_site_ancestor = true;
+    p.initial_cookies = {chips_csa};
+    Check(host.Attach(&dummy_parent, p, &del), "Attach ok");
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    Check(fake.written_cookies.empty(),
+          "macOS WebKit cross-site-ancestor cookie never written");
     Check(del.failed.size() == 1 &&
               del.failed[0].second == kDrmCookieNotWrittenFailure,
-          "CHIPS cookie fails closed with cookie-not-written");
+          "macOS WebKit cross-site-ancestor fails closed with cookie-not-written");
   }
-  // CHIPS partition_cross_site_ancestor==true even with empty partition_site.
+  // CHIPS partition_cross_site_ancestor==true with empty partition_site fails closed.
   {
     FakeWebViewApi fake;
     RecordingDelegate del;
@@ -1008,10 +1066,10 @@ void TestCookieReconciliation() {
     p.initial_cookies = {chips2};
     Check(host.Attach(&dummy_parent, p, &del), "Attach ok");
     fake.ResolveLastRead(IV_WEB_OK, {});
-    Check(fake.written_cookies.empty(), "cross-site-ancestor cookie never written");
+    Check(fake.written_cookies.empty(), "malformed cross-site-ancestor cookie never written");
     Check(del.failed.size() == 1 &&
               del.failed[0].second == kDrmCookieNotWrittenFailure,
-          "cross-site-ancestor CHIPS fails closed");
+          "malformed cross-site-ancestor fails closed");
   }
 
   // Step 4 read-back: missing cookie -> cookie-not-written.
@@ -1128,8 +1186,8 @@ void TestCapabilitiesMask() {
         "effective mask blocks master switch until CHIPS + real host verify");
   Check((DrmWebViewUnsupportedMask(kFullMacCaps) &
          (kDrmInvarNoCookieReconcile | kDrmInvarNoCookieReport)) ==
-            (kDrmInvarNoCookieReconcile | kDrmInvarNoCookieReport),
-        "effective mask includes NoCookieReconcile | NoCookieReport");
+            kDrmInvarNoCookieReconcile,
+        "effective mask includes NoCookieReconcile and clears NoCookieReport");
   Check(DrmWebViewCapabilitiesUnsupportedMask(kFullMacCaps & ~IV_WEB_CAN_KEEP) ==
             kDrmInvarNoCookieReconcile,
         "missing CAN_KEEP -> kDrmInvarNoCookieReconcile");
@@ -2254,6 +2312,662 @@ void TestEdgeCasesAndMutantKillers() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 11. Slice M2: CHIPS full path, P2-1/P2-2, and Fable R2 9 mutant killers
+// ---------------------------------------------------------------------------
+void TestM2ChipsP2AndMutantKillers() {
+  int dummy_parent = 1;
+
+  // 11a. CHIPS delete + PSL normalization + non-https skip + invalid empty+csa reject.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    auto psl = [](std::string_view site) -> std::string {
+      if (site == "https://www.netflix.com") return "netflix.com";
+      if (site == "https://netflix.com") return "netflix.com";
+      return {};
+    };
+    DrmWebViewContainerHost host(&fake.api, DrmContainerBackend::kWebKitFairPlay,
+                                 nullptr, psl);
+    auto p = MakeParams(DrmContainerBackend::kWebKitFairPlay, true, true);
+    auto keep = MakeCookie("keep", "v2", "netflix.com", false);
+    keep.partition_site = "netflix.com";
+    p.initial_cookies = {keep};
+    Check(host.Attach(&dummy_parent, p, &del), "11a Attach");
+
+    // Store initially has: stale CHIPS cookie on https://www.netflix.com (normalized to netflix.com),
+    // plus an http:// partitioned cookie (must be skipped, not cause failure or delete).
+    fake.ResolveLastRead(
+        IV_WEB_OK,
+        {
+            {0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "stale_chips", "old",
+             ".netflix.com", "/", "https://www.netflix.com", 0},
+            {0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "http_chips", "x",
+             ".netflix.com", "/", "http://netflix.com", 0},
+            {0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "opaque_chips", "y",
+             ".netflix.com", "/", "null", 0},
+        });
+    Check(fake.deleted_keys.size() == 1 &&
+              fake.deleted_keys[0].name == "stale_chips" &&
+              fake.deleted_keys[0].domain == ".netflix.com" &&
+              fake.deleted_keys[0].partition_site == "https://netflix.com" &&
+              fake.deleted_keys[0].partition_cross_site_ancestor == 0,
+          "11a stale CHIPS deleted with PSL-normalized https:// partition_site; non-https skipped");
+    fake.ResolveLastDelete(IV_WEB_OK);
+    Check(fake.written_cookies.size() == 1 &&
+              fake.written_cookies[0].partition_site == "https://netflix.com",
+          "11a CHIPS written");
+    fake.ResolveLastWrite(IV_WEB_OK);
+    fake.ResolveLastRead(
+        IV_WEB_OK,
+        {{0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "keep", "v2",
+          ".netflix.com", "/", "https://www.netflix.com", 0}});
+    Check(fake.views.size() == 1 && del.failed.empty(),
+          "11a CHIPS PSL read-back matches");
+  }
+
+  // 11b. Empty partition_site with partition_cross_site_ancestor != 0 rejected on read.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api);
+    auto p = MakeParams(DrmContainerBackend::kWebKitFairPlay, true, true);
+    Check(host.Attach(&dummy_parent, p, &del), "11b Attach");
+    fake.ResolveLastRead(
+        IV_WEB_OK,
+        {{0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "bad", "1",
+          ".netflix.com", "/", "", 1}});
+    Check(del.failed.size() == 1 &&
+              del.failed[0].second == kDrmCookieStoreUnreadFailure,
+          "11b empty partition_site + csa!=0 rejected as unread");
+  }
+
+  // 11c. WebView2 passes partition_cross_site_ancestor=1 to cookies_set (not blocked like WebKit).
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api, DrmContainerBackend::kWebView2);
+    auto p = MakeParams(DrmContainerBackend::kWebView2, true, true);
+    auto csa = MakeCookie("csa", "1", "netflix.com", false);
+    csa.partition_site = "netflix.com";
+    csa.partition_cross_site_ancestor = true;
+    p.initial_cookies = {csa};
+    Check(host.Attach(&dummy_parent, p, &del), "11c Attach WebView2");
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    Check(fake.written_cookies.size() == 1 &&
+              fake.written_cookies[0].partition_site == "https://netflix.com" &&
+              fake.written_cookies[0].partition_cross_site_ancestor == 1,
+          "11c WebView2 forwards partition_cross_site_ancestor=1");
+  }
+
+  // 11d. P2-1 + P2-2 real DrmTabController integration:
+  //   - In-flight /browse read completing after navigating to /watch/1 does NOT
+  //     eat the 10s throttle window and immediately reads /watch/1.
+  //   - PollPeriodicCookieWriteback triggers after 10s even with no pending flag.
+  {
+    struct MiniClient final : public DrmTabControllerClient {
+      FakeWebViewApi* fake = nullptr;
+      int64_t* now_sec = nullptr;
+      int dummy = 42;
+      std::vector<std::pair<std::string, DrmCookieList>> writes;
+
+      std::unique_ptr<DrmContainerHost> CreateDrmContainerHost(
+          DrmContainerBackend backend) override {
+        return std::make_unique<DrmWebViewContainerHost>(
+            &fake->api, backend, [this]() { return *now_sec; });
+      }
+      void* GetDrmNativeParentView() override { return &dummy; }
+      DrmContainerBounds GetDrmContainerBounds() override {
+        return {0, 0, 800, 600, 2.0f, 0};
+      }
+      std::string GetDrmUserAgent(DrmContainerBackend) override { return {}; }
+      void DeleteDrmContainerHostSoon(std::unique_ptr<DrmContainerHost> h) override {
+        h.reset();
+      }
+      void ScheduleDrmActivationTimeout(uint64_t) override {}
+      DrmUrl CanonicalizeDrmUrl(std::string_view url) override {
+        DrmUrl out;
+        out.spec = std::string(url);
+        const size_t sep = url.find("://");
+        if (sep == std::string_view::npos) return out;
+        out.scheme = std::string(url.substr(0, sep));
+        const size_t hstart = sep + 3;
+        const size_t pend = url.find('/', hstart);
+        out.host = std::string(pend == std::string_view::npos
+                                   ? url.substr(hstart)
+                                   : url.substr(hstart, pend - hstart));
+        out.path = pend == std::string_view::npos ? "/" : std::string(url.substr(pend));
+        return out;
+      }
+      void SetChromiumPageParked(bool) override {}
+      bool IsChromiumPageNavigating() override { return false; }
+      void LoadUrlInChromium(const DrmUrl&) override {}
+      bool DrmPageAreaHasKeyboard() override { return true; }
+      void OnDrmContainerFocusChanged(bool) override {}
+      void RunDrmHostShortcut(DrmHostShortcut) override {}
+      void ReadProfileCookies(const DrmUrl&,
+                              std::function<void(DrmCookieList)> cb) override {
+        cb({MakeCookie("sid", "v1", "netflix.com", false)});
+      }
+      void WriteProfileCookies(const DrmUrl& url,
+                               const DrmCookieList& set,
+                               const DrmCookieList&) override {
+        writes.push_back({url.spec, set});
+      }
+      int64_t NowUnixSec() override { return 1700000000; }
+      void PersistDrmAutoSwitchOnEme() override {}
+      void PersistDrmDenylistDomain(std::string_view) override {}
+      void ShowDrmPrompt(const DrmPromptRequest&) override {}
+      void HideDrmPrompt() override {}
+      void OnDrmDisplayStateChanged() override {}
+    };
+
+    FakeWebViewApi fake;
+    int64_t now = 100;
+    MiniClient client;
+    client.fake = &fake;
+    client.now_sec = &now;
+    DrmRoutingConfig cfg;
+    cfg.enabled = true;
+    cfg.auto_switch_dedicated_domains = true;
+    DrmTabController ctrl(&client, DrmPlatform::kMacOS, true, false,
+                          "profile-1", cfg, true);
+    ctrl.OnChromiumNavigationCommitted(
+        client.CanonicalizeDrmUrl("https://www.netflix.com/browse"),
+        DrmNavigationSource::kBrowser);
+    // Complete initial 4-step cookie reconcile.
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.ResolveLastWrite(IV_WEB_OK);
+    fake.ResolveLastRead(
+        IV_WEB_OK,
+        {{0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "sid", "v1",
+          ".netflix.com", "/", "", 0}});
+    Check(fake.views.size() == 1, "11d view created");
+    fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+
+    // Page finishes loading /browse -> starts writeback read #1.
+    iv_web_state st1{};
+    st1.struct_size = sizeof(st1);
+    st1.url = MakeTextLit("https://www.netflix.com/browse");
+    st1.loading = 0;
+    fake.EmitState(0, st1);
+    Check(fake.pending_reads.size() == 1 &&
+              fake.pending_reads.back().url == "https://www.netflix.com/browse",
+          "11d /browse writeback read in flight");
+
+    // Before /browse read completes, page navigates to /watch/1.
+    now = 101;
+    iv_web_state st2{};
+    st2.struct_size = sizeof(st2);
+    st2.url = MakeTextLit("https://www.netflix.com/watch/1");
+    st2.loading = 0;
+    fake.EmitState(0, st2);
+    Check(fake.pending_reads.size() == 1, "11d /watch/1 coalesced behind in-flight /browse");
+
+    // Now /browse read finishes at t=102: must NOT eat 10s throttle, must immediately read /watch/1!
+    now = 102;
+    fake.ResolveLastRead(
+        IV_WEB_OK,
+        {{0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "sid", "v1",
+          ".netflix.com", "/", "", 0}});
+    Check(fake.pending_reads.size() == 1 &&
+              fake.pending_reads.back().url == "https://www.netflix.com/watch/1",
+          "11d P2-1 stale /browse read immediately triggers /watch/1 read without 10s wait");
+
+    // /watch/1 read completes with updated sid=v2 -> reaches WriteProfileCookies.
+    fake.ResolveLastRead(
+        IV_WEB_OK,
+        {{0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "sid", "v2",
+          ".netflix.com", "/", "", 0}});
+    Check(client.writes.size() == 1 &&
+              client.writes[0].first == "https://www.netflix.com/watch/1" &&
+              client.writes[0].second.size() == 1 &&
+              client.writes[0].second[0].value == "v2",
+          "11d P2-1 /watch/1 cookie update written to profile");
+
+    // P2-2: PollPeriodicCookieWriteback before 10s -> no read.
+    now = 102 + kDrmCookieReportMinIntervalSec - 1;
+    ctrl.PollPeriodicCookieWriteback();
+    Check(fake.pending_reads.empty(), "11d P2-2 periodic poll respects 10s window");
+
+    // P2-2: PollPeriodicCookieWriteback at +10s with NO pending flag -> triggers read!
+    now = 102 + kDrmCookieReportMinIntervalSec;
+    ctrl.PollPeriodicCookieWriteback();
+    Check(fake.pending_reads.size() == 1 &&
+              fake.pending_reads.back().url == "https://www.netflix.com/watch/1",
+          "11d P2-2 periodic poll triggers read after 10s without pending flag");
+    fake.ResolveLastRead(
+        IV_WEB_OK,
+        {{0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "sid", "v3",
+          ".netflix.com", "/", "", 0}});
+    Check(client.writes.size() == 2 && client.writes[1].second[0].value == "v3",
+          "11d P2-2 periodic writeback delivers sid=v3");
+  }
+
+  // 11e. Fable R2 9 mutant killers:
+  // (1) Visible but not yet active, and hidden while active, gate focus=true.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api);
+    auto p = MakeParams();
+    p.initially_visible = true;
+    Check(host.Attach(&dummy_parent, p, &del), "11e-1 Attach");
+    iv_web_state st{};
+    st.struct_size = sizeof(st);
+    st.changed = IV_WEB_CHANGED_FOCUS;
+    st.focused = 1;
+    fake.EmitState(0, st);
+    Check(del.focus_events.empty(), "11e-1 visible but activating does not emit focus yet");
+    fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+    Check(del.focus_events.size() == 1 && del.focus_events[0],
+          "11e-1 pending focus flushes once activated while visible");
+    host.SetVisible(false);
+    fake.EmitState(0, st);
+    Check(del.focus_events.size() == 1, "11e-1 hidden while active suppresses focus=true");
+  }
+
+  // (2) Navigate after crash is a no-op.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api);
+    Check(host.Attach(&dummy_parent, MakeParams(), &del), "11e-2 Attach");
+    fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+    iv_web_state crash{};
+    crash.struct_size = sizeof(crash);
+    crash.error = IV_WEB_ERROR_RENDERER_GONE;
+    fake.EmitState(0, crash);
+    Check(del.crashed.size() == 1 && !host.IsAlive(), "11e-2 crashed");
+    host.Navigate("https://www.netflix.com/watch/99");
+    Check(fake.loaded_urls.empty(), "11e-2 Navigate after crash does not call load");
+  }
+
+  // (3) SetVisible(true) during cookie reconcile creates view with visible=1.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api);
+    auto p = MakeParams(DrmContainerBackend::kWebKitFairPlay, true, true);
+    p.initially_visible = false;
+    Check(host.Attach(&dummy_parent, p, &del), "11e-3 Attach");
+    host.SetVisible(true);
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    Check(fake.views.size() == 1 && fake.views[0].visible == 1,
+          "11e-3 SetVisible(true) during reconcile creates visible view");
+  }
+
+  // (4) Reparent before view creation updates parent used by create().
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api);
+    auto p = MakeParams(DrmContainerBackend::kWebKitFairPlay, true, true);
+    Check(host.Attach(&dummy_parent, p, &del), "11e-4 Attach");
+    int parent2 = 99;
+    DrmContainerBounds b2{1, 2, 640, 480, 1.0f, 4};
+    Check(host.Reparent(&parent2, b2), "11e-4 Reparent before view exists");
+    Check(fake.reparent_calls.empty(), "11e-4 set_parent not called before view exists");
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    Check(fake.views.size() == 1 && fake.views[0].parent == &parent2 &&
+              fake.views[0].place.width == 640.0,
+          "11e-4 view created under reparented parent & bounds");
+  }
+
+  // (5) SetVisible(false) clears pending_focus_ accumulated during activation.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api);
+    auto p = MakeParams();
+    p.initially_visible = true;
+    Check(host.Attach(&dummy_parent, p, &del), "11e-5 Attach");
+    iv_web_state st{};
+    st.struct_size = sizeof(st);
+    st.changed = IV_WEB_CHANGED_FOCUS;
+    st.focused = 1;
+    fake.EmitState(0, st);
+    host.SetVisible(false);
+    host.SetVisible(true);
+    fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+    Check(del.focus_events.empty(), "11e-5 SetVisible(false) cleared pending_focus_");
+  }
+
+  // (6) Forced writeback on hide cancels in-flight same-host read and starts fresh read.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    int64_t now = 200;
+    DrmWebViewContainerHost host(&fake.api, DrmContainerBackend::kWebKitFairPlay,
+                                 [&]() { return now; });
+    auto p = MakeParams(DrmContainerBackend::kWebKitFairPlay, true, true);
+    p.initially_visible = true;
+    Check(host.Attach(&dummy_parent, p, &del), "11e-6 Attach");
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+    iv_web_state st{};
+    st.struct_size = sizeof(st);
+    st.url = MakeTextLit("https://www.netflix.com/browse");
+    st.loading = 0;
+    fake.EmitState(0, st);
+    Check(fake.pending_reads.size() == 1, "11e-6 initial writeback in flight");
+    const iv_web_request first_req = fake.pending_reads.back().req;
+    host.SetVisible(false);
+    Check(fake.cancelled_reqs.size() == 1 && fake.cancelled_reqs[0] == first_req,
+          "11e-6 hide force-read cancels in-flight same-host read");
+    Check(fake.pending_reads.size() == 2 && fake.pending_reads.back().req != first_req,
+          "11e-6 hide force-read starts replacement read");
+  }
+
+  // (7) Failed writeback read auto-flushes coalesced pending writeback.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    int64_t now = 300;
+    DrmWebViewContainerHost host(&fake.api, DrmContainerBackend::kWebKitFairPlay,
+                                 [&]() { return now; });
+    auto p = MakeParams(DrmContainerBackend::kWebKitFairPlay, true, true);
+    Check(host.Attach(&dummy_parent, p, &del), "11e-7 Attach");
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+    iv_web_state st{};
+    st.struct_size = sizeof(st);
+    st.url = MakeTextLit("https://www.netflix.com/browse");
+    st.loading = 0;
+    fake.EmitState(0, st);
+    // Queue a pending writeback while first is in flight.
+    st.loading = 1;
+    fake.EmitState(0, st);
+    st.loading = 0;
+    fake.EmitState(0, st);
+    Check(fake.pending_reads.size() == 1, "11e-7 second read coalesced");
+    fake.ResolveLastRead(IV_WEB_FAILED, {});
+    Check(fake.pending_reads.size() == 1,
+          "11e-7 failed read immediately retries pending writeback");
+  }
+
+  // (8) Throttle key normalizes uppercase host to lowercase.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    int64_t now = 400;
+    DrmWebViewContainerHost host(&fake.api, DrmContainerBackend::kWebKitFairPlay,
+                                 [&]() { return now; });
+    auto p = MakeParams(DrmContainerBackend::kWebKitFairPlay, true, true);
+    Check(host.Attach(&dummy_parent, p, &del), "11e-8 Attach");
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+    iv_web_state st{};
+    st.struct_size = sizeof(st);
+    st.url = MakeTextLit("HTTPS://WWW.NETFLIX.COM/browse");
+    st.loading = 0;
+    fake.EmitState(0, st);
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    // Same host in lowercase 1s later must hit the 10s throttle (no new read).
+    now = 401;
+    st.url = MakeTextLit("https://www.netflix.com/watch/1");
+    fake.EmitState(0, st);
+    Check(fake.pending_reads.empty(),
+          "11e-8 mixed-case and lowercase host share throttle key");
+  }
+
+  // (9) file:/// URL with empty host never calls cookies_for_url.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api);
+    auto p = MakeParams(DrmContainerBackend::kWebKitFairPlay, true, true);
+    Check(host.Attach(&dummy_parent, p, &del), "11e-9 Attach");
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+    const int calls_before = fake.cookies_for_url_calls;
+    iv_web_state st{};
+    st.struct_size = sizeof(st);
+    st.url = MakeTextLit("file:///tmp/index.html");
+    st.loading = 0;
+    fake.EmitState(0, st);
+    Check(fake.cookies_for_url_calls == calls_before,
+          "11e-9 file:/// URL with empty host does not query cookie store");
+  }
+
+  // (10) NeedsPeriodicCookieWriteback: non-OTR is true, OTR is false.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    DrmWebViewContainerHost non_otr_host(&fake.api);
+    auto p = MakeParams(DrmContainerBackend::kWebKitFairPlay, true, true);
+    Check(non_otr_host.Attach(&dummy_parent, p, &del), "11e-10 non-OTR Attach");
+    Check(non_otr_host.NeedsPeriodicCookieWriteback(),
+          "11e-10 non-OTR host needs periodic cookie writeback");
+
+    DrmWebViewContainerHost otr_host(&fake.api);
+    auto p_otr = MakeParams(DrmContainerBackend::kWebKitFairPlay, false, false);
+    Check(otr_host.Attach(&dummy_parent, p_otr, &del), "11e-10 OTR Attach");
+    Check(!otr_host.NeedsPeriodicCookieWriteback(),
+          "11e-10 OTR host does not need periodic cookie writeback");
+  }
+
+  // (11) NormalizePartitionSite accepts uppercase HTTPS:// scheme.
+  {
+    FakeWebViewApi fake;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api);
+    auto p = MakeParams(DrmContainerBackend::kWebKitFairPlay, true, true);
+    Check(host.Attach(&dummy_parent, p, &del), "11e-11 Attach");
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.ResolveLastRead(IV_WEB_OK, {});
+    fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+    iv_web_state st{};
+    st.struct_size = sizeof(st);
+    st.url = MakeTextLit("https://www.netflix.com/watch/1");
+    st.loading = 0;
+    fake.EmitState(0, st);
+    fake.ResolveLastRead(
+        IV_WEB_OK,
+        {{0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "chips_hi", "v1",
+          ".netflix.com", "/", "HTTPS://NETFLIX.COM", 0}});
+    Check(del.cookies.size() == 1 &&
+              del.cookies[0].second.size() == 1 &&
+              del.cookies[0].second[0].partition_site == "netflix.com",
+          "11e-11 HTTPS://NETFLIX.COM normalizes to netflix.com");
+  }
+
+  // (12) DrmTabController::NeedsPeriodicCookieWriteback & PollPeriodicCookieWriteback
+  // boundary matrix (kills all 4 mutants: normal active, OTR, crashed/inactive,
+  // and host returning NeedsPeriodicCookieWriteback() == false).
+  {
+    struct NoPeriodicHost final : public DrmContainerHost {
+      DrmWebViewContainerHost inner;
+      NoPeriodicHost(const ZanWebViewApi* api, DrmContainerBackend b,
+                     std::function<int64_t()> clock_fn)
+          : inner(api, b, std::move(clock_fn)) {}
+      DrmContainerBackend backend() const override { return inner.backend(); }
+      bool ReportsCookies() const override { return inner.ReportsCookies(); }
+      bool NeedsPeriodicCookieWriteback() const override { return false; }
+      void PollPeriodicCookieWriteback() override {
+        inner.PollPeriodicCookieWriteback();
+      }
+      bool Attach(void* p, const DrmContainerCreateParams& params,
+                  DrmContainerHostDelegate* d) override {
+        return inner.Attach(p, params, d);
+      }
+      void DetachAndDestroy() override { inner.DetachAndDestroy(); }
+      void SetBounds(const DrmContainerBounds& b) override { inner.SetBounds(b); }
+      void SetVisible(bool v) override { inner.SetVisible(v); }
+      void SetMuted(bool m) override { inner.SetMuted(m); }
+      void Focus() override { inner.Focus(); }
+      void Navigate(std::string_view u) override { inner.Navigate(u); }
+      void GoBack() override { inner.GoBack(); }
+      void GoForward() override { inner.GoForward(); }
+      void Reload(bool b) override { inner.Reload(b); }
+      void Stop() override { inner.Stop(); }
+      void SetZoomFactor(double z) override { inner.SetZoomFactor(z); }
+      bool IsAlive() const override { return inner.IsAlive(); }
+    };
+
+    struct BoundaryClient final : public DrmTabControllerClient {
+      FakeWebViewApi* fake = nullptr;
+      int64_t* now_sec = nullptr;
+      bool disable_periodic = false;
+      int dummy = 42;
+
+      std::unique_ptr<DrmContainerHost> CreateDrmContainerHost(
+          DrmContainerBackend b) override {
+        if (disable_periodic) {
+          return std::make_unique<NoPeriodicHost>(
+              &fake->api, b, [this]() { return *now_sec; });
+        }
+        return std::make_unique<DrmWebViewContainerHost>(
+            &fake->api, b, [this]() { return *now_sec; });
+      }
+      void* GetDrmNativeParentView() override { return &dummy; }
+      DrmContainerBounds GetDrmContainerBounds() override {
+        return {0, 0, 800, 600, 2.0f, 0};
+      }
+      std::string GetDrmUserAgent(DrmContainerBackend) override { return {}; }
+      void DeleteDrmContainerHostSoon(
+          std::unique_ptr<DrmContainerHost> h) override {
+        h.reset();
+      }
+      void ScheduleDrmActivationTimeout(uint64_t) override {}
+      DrmUrl CanonicalizeDrmUrl(std::string_view url) override {
+        DrmUrl out;
+        out.spec = std::string(url);
+        const size_t sep = url.find("://");
+        if (sep == std::string_view::npos) return out;
+        out.scheme = std::string(url.substr(0, sep));
+        const size_t hstart = sep + 3;
+        const size_t pend = url.find('/', hstart);
+        out.host = std::string(pend == std::string_view::npos
+                                   ? url.substr(hstart)
+                                   : url.substr(hstart, pend - hstart));
+        out.path = pend == std::string_view::npos
+                       ? "/"
+                       : std::string(url.substr(pend));
+        return out;
+      }
+      void SetChromiumPageParked(bool) override {}
+      bool IsChromiumPageNavigating() override { return false; }
+      void LoadUrlInChromium(const DrmUrl&) override {}
+      bool DrmPageAreaHasKeyboard() override { return true; }
+      void OnDrmContainerFocusChanged(bool) override {}
+      void RunDrmHostShortcut(DrmHostShortcut) override {}
+      void ReadProfileCookies(
+          const DrmUrl&,
+          std::function<void(DrmCookieList)> cb) override {
+        cb({MakeCookie("sid", "v1", "netflix.com", false)});
+      }
+      void WriteProfileCookies(const DrmUrl&,
+                               const DrmCookieList&,
+                               const DrmCookieList&) override {}
+      int64_t NowUnixSec() override { return 1700000000; }
+      void PersistDrmAutoSwitchOnEme() override {}
+      void PersistDrmDenylistDomain(std::string_view) override {}
+      void ShowDrmPrompt(const DrmPromptRequest&) override {}
+      void HideDrmPrompt() override {}
+      void OnDrmDisplayStateChanged() override {}
+    };
+
+    auto open_netflix = [](FakeWebViewApi& fake, DrmTabController& ctrl,
+                           BoundaryClient& client, bool is_otr) {
+      ctrl.OnChromiumNavigationCommitted(
+          client.CanonicalizeDrmUrl("https://www.netflix.com/watch/1"),
+          DrmNavigationSource::kBrowser);
+      if (!is_otr) {
+        fake.ResolveLastRead(IV_WEB_OK, {});
+        fake.ResolveLastWrite(IV_WEB_OK);
+        fake.ResolveLastRead(
+            IV_WEB_OK,
+            {{0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "sid", "v1",
+              ".netflix.com", "/", "", 0}});
+      }
+      fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+      iv_web_state st{};
+      st.struct_size = sizeof(st);
+      st.url = MakeTextLit("https://www.netflix.com/watch/1");
+      st.loading = 0;
+      fake.EmitState(0, st);
+      if (!is_otr && !fake.pending_reads.empty()) {
+        fake.ResolveLastRead(IV_WEB_OK, {});
+      }
+    };
+
+    DrmRoutingConfig cfg;
+    cfg.enabled = true;
+    cfg.auto_switch_dedicated_domains = true;
+
+    // 12a. Normal profile + active page + periodic-capable host -> true.
+    {
+      FakeWebViewApi fake;
+      int64_t now = 500;
+      BoundaryClient client;
+      client.fake = &fake;
+      client.now_sec = &now;
+      DrmTabController ctrl(&client, DrmPlatform::kMacOS, true, false,
+                            "profile-1", cfg, true);
+      Check(!ctrl.NeedsPeriodicCookieWriteback(),
+            "11e-12a inactive tab does not need periodic writeback");
+      open_netflix(fake, ctrl, client, false);
+      Check(ctrl.NeedsPeriodicCookieWriteback(),
+            "11e-12a normal active container needs periodic writeback");
+
+      // 12c. After crash (ContainerHasPage() == false) -> false & poll is no-op.
+      iv_web_state crash{};
+      crash.struct_size = sizeof(crash);
+      crash.error = IV_WEB_ERROR_RENDERER_GONE;
+      fake.EmitState(0, crash);
+      Check(!ctrl.NeedsPeriodicCookieWriteback(),
+            "11e-12c crashed container does not need periodic writeback");
+      const int calls_before = fake.cookies_for_url_calls;
+      now += kDrmCookieReportMinIntervalSec + 5;
+      ctrl.PollPeriodicCookieWriteback();
+      Check(fake.cookies_for_url_calls == calls_before &&
+                fake.pending_reads.empty(),
+            "11e-12c crashed container PollPeriodicCookieWriteback is a no-op");
+    }
+
+    // 12b. OTR profile + active page -> false.
+    {
+      FakeWebViewApi fake;
+      int64_t now = 500;
+      BoundaryClient client;
+      client.fake = &fake;
+      client.now_sec = &now;
+      DrmTabController ctrl(&client, DrmPlatform::kMacOS, true, true,
+                            "profile-otr", cfg, true);
+      open_netflix(fake, ctrl, client, true);
+      Check(!ctrl.NeedsPeriodicCookieWriteback(),
+            "11e-12b OTR active container does not need periodic writeback");
+      const int calls_before = fake.cookies_for_url_calls;
+      now += kDrmCookieReportMinIntervalSec + 5;
+      ctrl.PollPeriodicCookieWriteback();
+      Check(fake.cookies_for_url_calls == calls_before,
+            "11e-12b OTR PollPeriodicCookieWriteback does not read cookies");
+    }
+
+    // 12d. Host with NeedsPeriodicCookieWriteback() == false -> controller returns false.
+    {
+      FakeWebViewApi fake;
+      int64_t now = 500;
+      BoundaryClient client;
+      client.fake = &fake;
+      client.now_sec = &now;
+      client.disable_periodic = true;
+      DrmTabController ctrl(&client, DrmPlatform::kMacOS, true, false,
+                            "profile-1", cfg, true);
+      open_netflix(fake, ctrl, client, false);
+      Check(!ctrl.NeedsPeriodicCookieWriteback(),
+            "11e-12d host without periodic writeback makes controller return false");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2267,6 +2981,7 @@ int main() {
   TestReentrantDetachAllCallbacks();
   TestEndToEndWithRealController();
   TestEdgeCasesAndMutantKillers();
+  TestM2ChipsP2AndMutantKillers();
   std::cout << "PASS: drm_webview_host_test (" << g_checks << " checks)\n";
   return 0;
 }

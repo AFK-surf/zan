@@ -66,12 +66,18 @@ build_remote_locked() {
   python3 -B ui/scripts/cpp_host_harness.py --cas-compile -o "$pkg/zan_remote.o" -- \
     clang -DMBAhead=ZanRemoteAhead -DMBDrawn=ZanRemoteDrawn -arch arm64 -gline-tables-only -fdebug-compilation-dir=. \
     -fobjc-arc -fno-autolink -Iengine/overlay -Iengine/overlay/chrome/browser/ui/zan \
+    -Iui/deps/invar/packages/host/native \
     -Iui/deps/invar/packages/host_remote/native "${cflags[@]}" -c ui/native/zan_remote.m -o "$pkg/zan_remote.o"
+  python3 -B ui/scripts/cpp_host_harness.py --cas-compile -o "$pkg/apple_webview.o" -- \
+    clang -arch arm64 -gline-tables-only -fdebug-compilation-dir=. \
+    -fobjc-arc -fno-autolink -Iui/deps/invar/packages/host/compat \
+    -Iui/deps/invar/packages/host/native "${cflags[@]}" -c ui/deps/invar/packages/host/native/apple_webview.m -o "$pkg/apple_webview.o"
   # Keep checkout paths out of the generated TOML. With the package as
   # working directory, ld expands -oso_prefix . to its physical path.
   cat >>"$pkg/pion.toml" <<'TOML'
 [link.macos]
-objects = ["zan_remote.o"]
+objects = ["zan_remote.o", "apple_webview.o"]
+frameworks = ["WebKit"]
 flags = ["-Wl,-oso_prefix,.", "-Wl,-install_name,@rpath/libzan_remote.dylib", "-Wl,-exported_symbol,_zan_remote_v1"]
 TOML
   cp ui/packages/zan_shell/pion.lock "$pkg/pion.lock"

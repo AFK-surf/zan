@@ -150,7 +150,7 @@ while :; do
       ui=true
       browser=true
       ;;
-    engine/overlay/chrome/browser/ui/zan/zan_*_abi.h|engine/overlay/chrome/browser/ui/zan/zan_remote_api.h|engine/overlay/chrome/browser/ui/zan/zan_remote_win_api.h|engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h|engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h)
+    engine/overlay/chrome/browser/ui/zan/zan_*_abi.h|engine/overlay/chrome/browser/ui/zan/zan_remote_api.h|engine/overlay/chrome/browser/ui/zan/zan_remote_win_api.h|engine/overlay/chrome/browser/ui/zan/zan_drm_webview_api.h|engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h|engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h)
       # the ABI headers (embed, diagnostics) and the Windows flyout card's region (the Win32 smoke shapes its child
       # with it): the engine files the native library and its harnesses are built from
       updater=true

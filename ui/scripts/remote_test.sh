@@ -26,10 +26,10 @@ build_harnesses() {
     clang "${flags[@]}" -I"$host/remote" -c "$host/wire/iv_wire.c" -o "$tmp/wire.o" &
   cc_pids+=("$!")
   python3 -B "$cas_cc" --cas-compile -o "$tmp/invoke.o" -- \
-    clang "${flags[@]}" -Iui/deps/invar/packages/host_remote/native -c ui/scripts/remote_invoke_test.m -o "$tmp/invoke.o" &
+    clang "${flags[@]}" -I"$host/native" -Iui/deps/invar/packages/host_remote/native -c ui/scripts/remote_invoke_test.m -o "$tmp/invoke.o" &
   cc_pids+=("$!")
   python3 -B "$cas_cc" --cas-compile -o "$tmp/card.o" -- \
-    clang "${flags[@]}" -Iui/deps/invar/packages/host_remote/native -c ui/scripts/remote_card_test.m -o "$tmp/card.o" &
+    clang "${flags[@]}" -I"$host/native" -Iui/deps/invar/packages/host_remote/native -c ui/scripts/remote_card_test.m -o "$tmp/card.o" &
   cc_pids+=("$!")
   python3 -B "$cas_cc" --cas-compile -o "$tmp/reentry.o" -- \
     clang "${flags[@]}" -c ui/scripts/remote_reentry_test.m -o "$tmp/reentry.o" &
@@ -42,6 +42,18 @@ build_harnesses() {
   cc_pids+=("$!")
   python3 -B "$cas_cc" --cas-compile -o "$tmp/gpu.o" -- \
     clang "${flags[@]}" -c ui/scripts/remote_gpu_test.m -o "$tmp/gpu.o" &
+  cc_pids+=("$!")
+  python3 -B "$cas_cc" --cas-compile -o "$tmp/abi_up.o" -- \
+    cc -std=c11 -Wall -Wextra -Werror -pedantic -DABI_UPSTREAM -I"$host/native" \
+    -c ui/scripts/webview_abi_parity_test.c -o "$tmp/abi_up.o" &
+  cc_pids+=("$!")
+  python3 -B "$cas_cc" --cas-compile -o "$tmp/abi_mir.o" -- \
+    cc -std=c11 -Wall -Wextra -Werror -pedantic -DABI_MIRROR -Iengine/overlay -Iengine/overlay/chrome/browser/ui/zan \
+    -c ui/scripts/webview_abi_parity_test.c -o "$tmp/abi_mir.o" &
+  cc_pids+=("$!")
+  python3 -B "$cas_cc" --cas-compile -o "$tmp/abi_drv.o" -- \
+    cc -std=c11 -Wall -Wextra -Werror -pedantic -DABI_DRIVER \
+    -c ui/scripts/webview_abi_parity_test.c -o "$tmp/abi_drv.o" &
   cc_pids+=("$!")
   for cc_pid in "${cc_pids[@]}"; do
     wait "$cc_pid" || cc_rc=$?
@@ -64,6 +76,8 @@ build_harnesses() {
     -framework AppKit -framework Foundation -framework QuartzCore -o "$out_dir/present" &
   ld_pids+=("$!")
   clang -fobjc-arc "$tmp/gpu.o" -framework Foundation -framework Metal -o "$out_dir/gpu" &
+  ld_pids+=("$!")
+  cc "$tmp/abi_up.o" "$tmp/abi_mir.o" "$tmp/abi_drv.o" -o "$out_dir/abi_parity" &
   ld_pids+=("$!")
   for ld_pid in "${ld_pids[@]}"; do
     wait "$ld_pid" || ld_rc=$?
@@ -117,7 +131,7 @@ test ! -s "$tmp/conflicts" || { cat "$tmp/conflicts"; exit 1; }
 echo "Remote: no Metal imports, selectors or duplicate Objective-C classes"
 
 if [[ -n "${ZAN_REMOTE_HARNESS_DIR:-}" ]]; then
-  for bin in host invoke card reentry bar present gpu; do
+  for bin in host invoke card reentry bar present gpu abi_parity; do
     test -x "$ZAN_REMOTE_HARNESS_DIR/$bin" || {
       echo "ERROR: missing prebuilt remote test harness: $ZAN_REMOTE_HARNESS_DIR/$bin" >&2
       exit 1
@@ -133,6 +147,7 @@ fi
 # little_zan_present_test asserts global WindowServer key-window focus and cross-process Z-order,
 # so never run it concurrently with other AppKit window harnesses (and let verify-native-ui.sh defer
 # it until all background AppKit tests have drained).
+"$tmp/abi_parity"
 "$tmp/invoke" >"$tmp/invoke.out" 2>&1 &
 run_invoke=$!
 "$tmp/card" >"$tmp/card.out" 2>&1 &

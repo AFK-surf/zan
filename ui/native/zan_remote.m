@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#include "iv_webview.h"
 #include "zan_remote_api.h"
 #include "iv_remote.h"
 
@@ -378,7 +379,7 @@ static int start(void *ctx, void (*wake)(void *), ZanRemotePacket send, uint64_t
   if (zan_invar_init(ZAN_INVAR_ABI_VERSION) <= 0) return 0;
   // Process-wide like the recorder. No borrowed surface or host context.
   iv_remote_set_diagnostic(diagnostic, NULL);
-  return reports ? ZAN_REMOTE_WITH_CAPABILITIES : ZAN_REMOTE_WITH_SPLIT_HEADER;
+  return reports ? ZAN_REMOTE_WITH_WEBVIEW : ZAN_REMOTE_WITH_SPLIT_HEADER;
 }
 
 static void report(const uint8_t *bytes, size_t length) {
@@ -548,6 +549,47 @@ extern uint32_t zan_diag_action_v1(void);
 extern void zan_diag_heartbeat_v2(const ZanDiagEvent *, int64_t, int64_t);
 extern void zan_diag_child_v1(const ZanDiagEvent *);
 
+static const ZanWebViewApi *webview_api(void) {
+  static int inited = 0;
+  if (!inited) {
+    iv_web_config cfg = {.struct_size = sizeof(cfg), .abi_version = IV_WEB_ABI_V1};
+    if (iv_web_init(&cfg) != IV_WEB_OK) return NULL;
+    inited = 1;
+  }
+  static const ZanWebViewApi api = {
+    .struct_size = sizeof(ZanWebViewApi),
+    .abi_version = ZAN_WEBVIEW_API_V1,
+    .capabilities = iv_web_capabilities,
+    .ask_kinds = iv_web_ask_kinds,
+    .store_open = iv_web_store_open,
+    .store_close = iv_web_store_close,
+    .cookies_for_url = iv_web_cookies_for_url,
+    .cookies_set = iv_web_cookies_set,
+    .cookies_delete = iv_web_cookies_delete,
+    .store_clear = iv_web_store_clear,
+    .cancel = iv_web_cancel,
+    .create = iv_web_create,
+    .destroy = iv_web_destroy,
+    .set_place = iv_web_set_place,
+    .set_visible = iv_web_set_visible,
+    .set_parent = iv_web_set_parent,
+    .set_order = iv_web_set_order,
+    .native_view = iv_web_native_view,
+    .parent_moved = iv_web_parent_moved,
+    .load = iv_web_load,
+    .go = iv_web_go,
+    .reload = iv_web_reload,
+    .stop = iv_web_stop,
+    .set_zoom = iv_web_set_zoom,
+    .set_muted = iv_web_set_muted,
+    .set_background_playback = iv_web_set_background_playback,
+    .focus = iv_web_focus,
+    .exit_fullscreen = iv_web_exit_fullscreen,
+    .answer = iv_web_answer,
+  };
+  return &api;
+}
+
 __attribute__((visibility("default"))) const ZanRemoteApi *zan_remote_v1(void) {
   static const ZanRemoteApi api = {
     start, attach, attach_ex, view, zan_invar_push_snapshot, zan_invar_invoke_reply,
@@ -558,7 +600,8 @@ __attribute__((visibility("default"))) const ZanRemoteApi *zan_remote_v1(void) {
      zan_diag_heartbeat_v2, zan_diag_child_v1},
     report,
     iv_remote_set_paused,
-    zan_invar_capabilities
+    zan_invar_capabilities,
+    webview_api
   };
   return &api;
 }

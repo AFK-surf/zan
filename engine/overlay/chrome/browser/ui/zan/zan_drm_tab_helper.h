@@ -188,6 +188,7 @@ class ZanDrmTabHelper final
   void OnDeferredEmeFailureFired();
   void CancelPendingEmeFailure();
   void OnActivationTimeoutFired(uint64_t generation);
+  void OnPeriodicCookieWritebackTick();
   void RefreshSnapshot();
   DrmInFlightNavTracker nav_tracker_;
   base::WeakPtr<content::NavigationHandle> pending_leaving_handle_;
@@ -205,6 +206,7 @@ class ZanDrmTabHelper final
   bool container_focused_ = false;
   base::OneShotTimer activation_timer_;
   base::OneShotTimer eme_defer_timer_;
+  base::RepeatingTimer cookie_writeback_timer_;
   base::RepeatingClosure on_display_changed_;
   ShortcutCallback on_shortcut_;
   std::unique_ptr<DrmTabController> controller_;
