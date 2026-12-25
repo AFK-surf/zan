@@ -132,6 +132,7 @@ class DrmTabStateMachine {
       : platform_(platform), system_drm_available_(system_drm_available) {}
 
   DrmTabState state() const { return state_; }
+  uint64_t prompt_id() const { return prompt_id_; }
   DrmContainerBackend active_backend() const { return active_backend_; }
   uint64_t generation() const { return generation_; }
   uint64_t navigation_serial() const { return navigation_serial_; }

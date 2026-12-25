@@ -258,6 +258,8 @@ bool DrmTabGoForward(content::WebContents* web_contents);
 bool DrmTabReload(content::WebContents* web_contents, bool bypass_cache);
 bool DrmTabStop(content::WebContents* web_contents);
 void DrmTabFocusPage(content::WebContents* web_contents);
+std::optional<std::string> DrmTabVisibleUrl(
+    content::WebContents* web_contents);
 
 }  // namespace zan
 

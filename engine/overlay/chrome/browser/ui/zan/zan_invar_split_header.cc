@@ -23,7 +23,6 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
-#include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_drm_tab_helper.h"
 #include "chrome/browser/ui/zan/zan_drm_w2_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
@@ -654,7 +653,8 @@ class ZanInvarSplitHeader final
         restore_active_focus();
         return true;
       case SplitHeaderIntent::kCopy: {
-        const GURL url = wc->GetVisibleURL();
+        const std::optional<std::string> drm_url = DrmTabVisibleUrl(wc);
+        const GURL url = drm_url ? GURL(*drm_url) : wc->GetVisibleURL();
         if (url.is_empty() || IsEmptyPlaceholderTab(wc)) return false;
         ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste).WriteText(base::UTF8ToUTF16(url.spec()));
         restore_active_focus();

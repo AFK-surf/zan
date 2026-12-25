@@ -47,6 +47,7 @@ class ZanInvarLoader {
 #endif
   void BindDiagnostics(const ZanDiagApi& api);
   bool is_loaded() const { return loaded_; }
+  bool load_attempted() const { return attempted_; }
 
   zan_invar_attach_fn attach() const { return attach_; }
   zan_invar_attach_ex_fn attach_ex() const { return attach_ex_; }

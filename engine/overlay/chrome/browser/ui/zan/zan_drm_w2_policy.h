@@ -75,6 +75,21 @@ inline std::optional<uint64_t> ParseDrmPromptId(double raw_id) {
 // Returns the Invar capability unsupported_mask for `backend` on the in-process
 // `ZanInvarLoader::Get()` route (Windows WebView2). macOS FairPlay containers
 // mount through `libzan_remote.dylib` (`ZanWebViewApi`), not `ZanInvarLoader`.
+//
+// Windows WebView2 per-bit status (`docs/mixed-drm-tab.md` section 6):
+//   - kHiddenLoad: wired via invar#2708 `prepare_show` + kept-partition probe
+//     verified on Real WebView2 131.0.2903.86 CI.
+//   - kSilence: wired via `setMuted` + view teardown (`drm_container_surface`).
+//   - kKeyboard: wired via `focus` + `onFocusChanged`; real-window verification
+//     scheduled in batched Windows probe before master-switch flip.
+//   - kHistory: wired via `canGoBack`/`canGoForward` snapshot & nav commands.
+//   - kCrashReport: wired via renderer-end error event (verified on Real
+//     WebView2 CI `errorAfterRendererEnd=true`).
+//   - kShortcuts: wired via 51-row shortcut bridge (`drm_container_surface`).
+//   - kCookies: wired via `DrmInitialCookies` + `DRM_CAPS_CKX` (verified on
+//     Real WebView2 131.0.2903.86 CI for both kept=false and kept=true).
+// Master switch (`zan.mixed_drm_tab.enabled`) remains off until the batched
+// real-window Windows verification closes all UI-window bits.
 inline std::optional<uint32_t> DrmInvarHostUnsupportedMask(
     DrmContainerBackend backend) {
   switch (backend) {
@@ -85,6 +100,49 @@ inline std::optional<uint32_t> DrmInvarHostUnsupportedMask(
       return std::nullopt;
   }
   return std::nullopt;
+}
+
+// Decides whether the Windows in-process `zan_invar_shell.dll` DRM host is
+// available without forcing `LoadLibraryW` during normal tab creation.
+// Before any container is requested (`!load_attempted`), returns true so tabs
+// that never open a DRM container pay zero DLL load cost; once a load attempt
+// has completed, reports the real loaded + capability state.
+inline bool IsWinDrmInvarCandidateAvailable(bool has_loader,
+                                            bool load_attempted,
+                                            bool loaded,
+                                            bool caps_ready) {
+  if (!has_loader) {
+    return false;
+  }
+  if (!load_attempted) {
+    return true;
+  }
+  return loaded && caps_ready;
+}
+
+struct DrmPinnedPageSource {
+  std::string_view url;
+  std::string_view title;
+};
+
+// Resolves the page URL and title fed into `PinnedRowTitle` for a pinned tab.
+// Outside a DRM container, Chromium's URL/title are returned untouched so
+// normal pinned tabs are bit-for-bit unchanged; inside a container, non-empty
+// container URL/title take precedence while leaving user custom pin names to
+// `PinnedRowTitle`.
+inline DrmPinnedPageSource ResolveDrmPinnedPageSource(
+    bool in_container,
+    std::string_view container_url,
+    std::string_view container_title,
+    std::string_view chromium_url,
+    std::string_view chromium_title) {
+  if (!in_container) {
+    return {chromium_url, chromium_title};
+  }
+  return {
+      container_url.empty() ? chromium_url : container_url,
+      container_title.empty() ? chromium_title : container_title,
+  };
 }
 
 struct DrmEffectiveTabFields {

@@ -27,6 +27,7 @@
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
 #include "components/tabs/public/split_tab_data.h"
+#include "components/zoom/zoom_controller.h"
 #include "content/public/browser/media_session.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
@@ -43,6 +44,7 @@
 #include "net/cookies/cookie_access_result.h"
 #include "net/cookies/cookie_constants.h"
 #include "net/cookies/cookie_options.h"
+#include "third_party/blink/public/common/page/page_zoom.h"
 #include "net/cookies/cookie_partition_key.h"
 #include "net/cookies/cookie_partition_key_collection.h"
 #include "net/cookies/cookie_util.h"
@@ -241,14 +243,19 @@ bool IsDrmTabEnabled(Profile* profile) {
   return prefs && prefs->FindPreference(kDrmTabEnabledPref) &&
          prefs->GetBoolean(kDrmTabEnabledPref);
 }
+bool IsWinDrmLoaderCapsReady(ZanInvarLoader* loader) {
+  return loader && loader->is_loaded() &&
+         DrmInvarSurfaceCapsReady(
+             loader->capabilities(), loader->attach_ex() != nullptr,
+             loader->detach() != nullptr, loader->push_snapshot() != nullptr,
+             loader->native_view() != nullptr);
+}
 bool IsSystemDrmAvailable() {
 #if BUILDFLAG(IS_WIN)
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-  if (!loader || !loader->EnsureLoaded()) return false;
-  return DrmInvarSurfaceCapsReady(
-      loader->capabilities(), loader->attach_ex() != nullptr,
-      loader->detach() != nullptr, loader->push_snapshot() != nullptr,
-      loader->native_view() != nullptr);
+  return IsWinDrmInvarCandidateAvailable(
+      loader != nullptr, loader && loader->load_attempted(),
+      loader && loader->is_loaded(), IsWinDrmLoaderCapsReady(loader));
 #else
   return false;
 #endif
@@ -287,6 +294,7 @@ ZanDrmTabHelper::ZanDrmTabHelper(content::WebContents* contents)
       DrmProfileIdFromKey(is_otr, raw_key), DrmRoutingConfigFromPrefs(profile),
       shown_tracker_.shown());
   controller_->OnTabMutedChanged(contents->IsAudioMuted());
+  SyncZoomFromWebContents();
   if (profile && !profile->ShutdownStarted()) {
     if (PrefService* prefs = profile->GetPrefs(); prefs) {
       pref_registrar_.Init(prefs);
@@ -308,6 +316,16 @@ ZanDrmTabHelper::~ZanDrmTabHelper() {
   controller_.reset();
   if (GlobalCounters().helpers_alive > 0) --GlobalCounters().helpers_alive;
 }
+void ZanDrmTabHelper::SyncZoomFromWebContents() {
+  if (!controller_ || !web_contents()) return;
+  if (auto* zc = zoom::ZoomController::FromWebContents(web_contents())) {
+    controller_->OnTabZoomChanged(
+        blink::ZoomLevelToZoomFactor(zc->GetZoomLevel()));
+  }
+}
+void ZanDrmTabHelper::NotifyRuntimeUnavailable() {
+  if (controller_) controller_->OnRuntimeUnavailable();
+}
 void ZanDrmTabHelper::OnPrefsChanged() {
   if (Profile* profile = ProfileFor(web_contents()))
     OnConfigChanged(DrmRoutingConfigFromPrefs(profile));
@@ -321,6 +339,7 @@ void ZanDrmTabHelper::OnUserToggleMute(bool muted) {
   if (web_contents()) web_contents()->SetAudioMuted(muted);
 }
 void ZanDrmTabHelper::SetActiveInStrip(bool active) {
+  if (active) SyncZoomFromWebContents();
   if (const auto next = shown_tracker_.SetActiveInStrip(active);
       next.has_value() && controller_)
     controller_->OnTabShownChanged(*next);
@@ -343,6 +362,7 @@ void ZanDrmTabHelper::DidFinishNavigation(content::NavigationHandle* handle) {
   }
   const DrmNavigationSource source = nav_tracker_.ClassifyCommittedNavigation(
       nav_id, handle->IsRendererInitiated(), handle->HasUserGesture());
+  SyncZoomFromWebContents();
   if (controller_)
     controller_->OnChromiumNavigationCommitted(GurlToDrmUrl(handle->GetURL()),
                                                source);
@@ -385,6 +405,15 @@ std::unique_ptr<DrmContainerHost> ZanDrmTabHelper::CreateDrmContainerHost(
 #if BUILDFLAG(IS_WIN)
   const auto unsupported = DrmInvarHostUnsupportedMask(backend);
   if (!unsupported.has_value()) return nullptr;
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  if (!loader || !loader->EnsureLoaded() ||
+      !IsWinDrmLoaderCapsReady(loader)) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&ZanDrmTabHelper::NotifyRuntimeUnavailable,
+                       weak_factory_.GetWeakPtr()));
+    return nullptr;
+  }
   auto host = CreateZanDrmInvarContainerHost(backend, *unsupported);
   if (host) {
     ++counters_.containers_created;
@@ -665,6 +694,14 @@ bool DrmTabStop(content::WebContents* wc) {
 void DrmTabFocusPage(content::WebContents* wc) {
   if (GlobalCounters().helpers_alive == 0 || !wc) return;
   if (auto* h = ZanDrmTabHelper::FromWebContents(wc)) h->FocusPage();
+}
+std::optional<std::string> DrmTabVisibleUrl(content::WebContents* wc) {
+  if (GlobalCounters().helpers_alive == 0 || !wc) return std::nullopt;
+  auto* h = ZanDrmTabHelper::FromWebContents(wc);
+  if (!h || !h->snapshot().in_container || h->snapshot().url.empty()) {
+    return std::nullopt;
+  }
+  return h->snapshot().url;
 }
 ZanDrmTabStripObserver::ZanDrmTabStripObserver(TabStripModel* model)
     : model_(model) {
