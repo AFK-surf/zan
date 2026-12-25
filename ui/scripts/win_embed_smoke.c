@@ -1639,6 +1639,7 @@ static int run_drm_probe(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_at
 // each thing a person or the browser would do. Every wait has its own limit; every line is flushed as it is known.
 static int g_caps_focus_true, g_caps_focus_false, g_caps_audio_true, g_caps_audio_false, g_caps_keys, g_caps_key_taken;
 static int g_caps_said_keys, g_caps_open_tab, g_caps_full_true, g_caps_full_false, g_caps_cookies_url, g_caps_title_a;
+static int g_caps_ckx_done;
 static int g_caps_title_b, g_caps_title_slow, g_caps_kind_renderer, g_caps_kind_browser, g_caps_can_back;
 static int g_caps_can_forward, g_caps_loading_on_a, g_caps_said_audio, g_caps_built, g_caps_focused;
 static volatile LONG g_caps_box_false_before_close = -1;
@@ -1670,6 +1671,9 @@ static void drm_caps_heard(const char* method, uint32_t method_len, const char* 
     if (strstr(buf, "\"what\":\"open_tab\"")) g_caps_open_tab++;
     if (strstr(buf, "\"what\":\"said\",\"detail\":\"typed ")) { g_caps_typed++; if (strstr(buf, "typed U+20ac")) g_caps_typed_euro++; }
     if (strstr(buf, "\"what\":\"cookies_url\"")) g_caps_cookies_url++;
+    // (the cookie cases' own lines, as the surface told them: no value is in them)
+    if (strstr(buf, "\"what\":\"ckx_")) { printf("DRM_CAPS_CKX %s\n", buf); fflush(stdout); }
+    if (strstr(buf, "\"what\":\"ckx_done\"")) g_caps_ckx_done++;
   }
 }
 
@@ -2105,6 +2109,14 @@ static int run_drm_caps(const ZanInvarHostVtable* vt, zan_invar_attach_fn fn_att
       int ck = pump_until(pred_caps_nonzero, &g_caps_cookies_url, 15000);
       printf("DRM_CAPS cookies_for_url answered=%d\n", ck);
       fflush(stdout);
+      // 7b. Cookies written, read both ways, deleted by what was read and read again: a store not kept, then one kept.
+      for (int kept = 0; kept < 2; kept++) {
+        g_caps_ckx_done = 0;
+        caps_push(fn_push, sid, kept ? "{\"cmd\":\"cookie_cases\",\"kept\":true}" : "{\"cmd\":\"cookie_cases\",\"kept\":false}");
+        int cx = pump_until(pred_caps_nonzero, &g_caps_ckx_done, 30000);
+        printf("DRM_CAPS cookie_cases kept=%d finished=%d\n", kept, cx);
+        fflush(stdout);
+      }
       // 8. The page's own process ended.
       n = drm_procs(procs, 64);
       int ended = 0;

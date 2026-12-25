@@ -11,13 +11,6 @@ subdir = "packages/base64"
 [[package]]
 name = "dmath"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:dmath-v0.1.0"
-rev = "1810d97be2f8ab2a61c05554fd83060c594729b6"
-subdir = "packages/dmath"
-
-[[package]]
-name = "dmath"
-git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:dmath-v0.1.1"
 rev = "0b95a828c11f27b4aa6c4a826bf0c60f34662067"
 subdir = "packages/dmath"

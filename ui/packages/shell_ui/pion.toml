@@ -14,7 +14,7 @@ lg = { path = "../../deps/invar/packages/lg" }
 icons = { path = "../../deps/invar/packages/icons" }
 icon_pack = { path = "../../deps/icon_pack" }
 motion = { path = "../../deps/invar/packages/motion" }
-dmath = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "dmath-v0.1.0", subdir = "packages/dmath" }
+dmath = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "dmath-v0.1.1", subdir = "packages/dmath" }
 paint = { path = "../../deps/invar/packages/paint" }
 pixels = { path = "../../deps/invar/packages/pixels" }
 color = { path = "../../deps/invar/packages/color" }

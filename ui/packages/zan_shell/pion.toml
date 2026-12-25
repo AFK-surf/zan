@@ -30,7 +30,7 @@ lg = { path = "../../deps/invar/packages/lg" }
 motion = { path = "../../deps/invar/packages/motion" }
 paint = { path = "../../deps/invar/packages/paint" }
 pixels = { path = "../../deps/invar/packages/pixels" }
-dmath = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "dmath-v0.1.0", subdir = "packages/dmath" }
+dmath = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "dmath-v0.1.1", subdir = "packages/dmath" }
 text = { path = "../../deps/invar/packages/text" }
 proto = { path = "../proto" }
 shell_ui = { path = "../shell_ui" }

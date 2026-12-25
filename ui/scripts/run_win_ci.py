@@ -357,13 +357,9 @@ def _run_lane_a(
             return rc
 
         env_r2 = _clean_env(clean_env, unset_vars=("INVAR_NO_DCOMP", "INVAR_ALLOW_OPAQUE_CLEAR"))
-        rc, out = _timed_step(timings, "smoke_r2", [smoke_exec, dll_rel, "--sidebar-corners", corners_rel], env=env_r2, cwd=cwd)
-        chunks.append(out)
-        if rc != 0:
-            return rc
 
-        # SPIKE (never merged): Invar's system web view in an embedded surface. Its findings are read from the log.
-        # SPIKE (never merged): the container as the Mixed DRM Tab would open it, on pages of this test's own.
+        # SPIKE (never merged): run DRM caps/cookie/kept probes before --sidebar-corners
+        # so unrelated sidebar-corner drift never skips the real WebView2 #2833/#2750 probe.
         for run in range(_DRM_CAPS_SHOW_ONLY_RUNS):
             chunks.append(f"DRM_CAPS show_only process={run}\n")
             chunks.append(_drm_caps_round(smoke_exec, dll_rel, env_r2, cwd, show_only=True))
@@ -380,6 +376,11 @@ def _run_lane_a(
                     env=env_r2, cwd=cwd,
                 )
                 chunks.append(f"DRM_PROBE_CDB {mode} BEGIN\n{cdb_out}\nDRM_PROBE_CDB {mode} END\n")
+
+        rc, out = _timed_step(timings, "smoke_r2", [smoke_exec, dll_rel, "--sidebar-corners", corners_rel], env=env_r2, cwd=cwd)
+        chunks.append(out)
+        if rc != 0:
+            return rc
 
         env_r3 = _clean_env(clean_env, set_vars={"INVAR_ALLOW_OPAQUE_CLEAR": "1"}, unset_vars=("INVAR_NO_DCOMP",))
         rc, out = _timed_step(timings, "smoke_r3", [smoke_exec, dll_rel], env=env_r3, cwd=cwd)

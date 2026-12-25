@@ -242,5 +242,118 @@ fn drm_caps_command(probe : DrmProbe, raw : String) -> Unit {
       if got <= 0 { note("cookies_url", "unsupported") }
     })
     if req <= 0 { note("cookies_set", "unsupported") }
+  } else if cmd == "cookie_cases" {
+    drm_caps_cookie_cases(note, jv_bool(root, "kept", false))
   }
+}
+
+fn ckx_id_text(id : hostapi::BrowserCookieId) -> String {
+  let key = match id.partition_key {
+    Some(k) => " pk=" + k.top_level_site + "," + (if k.cross_site_ancestor { "cross" } else { "same" })
+    None => ""
+  }
+  id.name + "|" + id.domain + "|" + id.path + key
+}
+
+fn ckx_delete_text(done : hostapi::BrowserCookieDeleteResult) -> String {
+  let said : Array[String] = []
+  for it in done.items {
+    let status = match it.status {
+      hostapi::BrowserCookieDeleteStatus::Deleted => "Deleted"
+      hostapi::BrowserCookieDeleteStatus::NotFound => "NotFound"
+      hostapi::BrowserCookieDeleteStatus::StillThere => "StillThere"
+    }
+    said.push(it.index.to_string() + ":" + ckx_id_text(it.id) + "=" + status + (if it.error == "" { "" } else { "(" + it.error + ")" }))
+  }
+  "ok=" + (if done.ok { "true" } else { "false" }) + " error=" + done.error + " n=" + done.items.length().to_string() + " " + said.join(" ; ")
+}
+
+/// SPIKE: a store's cookies written, read both ways, deleted by what was read and read again, all in one store kept
+/// (`kept`) or not. Told as `ckx_*` notes, every one with `kept=`; `ckx_done` is the last. No value is told.
+fn drm_caps_cookie_cases(note0 : (String, String) -> Unit, kept : Bool) -> Unit {
+  let part = if kept { "zan-drm-ckx-kept" } else { "zan-drm-ckx-private" }
+  let note = fn(what : String, detail : String) -> Unit { note0(what, "kept=" + (if kept { "true" } else { "false" }) + " " + detail) }
+  let yes = fn(b : Bool) -> String { if b { "true" } else { "false" } }
+  let host = "ckx.example.invalid"
+  let key = hostapi::BrowserCookiePartitionKey::{ top_level_site: "https://top.invalid", cross_site_ancestor: true }
+  let ours = fn(name : String) -> Bool { name == "plain" || name == "honly" || name == "dot" || name == "chips" }
+  // Those of ours in the whole store, as read.
+  let whole = fn(what : String, then : (Array[hostapi::BrowserCookieId]) -> Unit) -> Unit {
+    let got = ui::browser_get_cookies(part, fn(res : hostapi::BrowserCookieListResult) -> Unit {
+      let ids : Array[hostapi::BrowserCookieId] = []
+      let said : Array[String] = []
+      for c in res.cookies {
+        if ours(c.name) {
+          ids.push(c.id())
+          said.push(ckx_id_text(c.id()) + " host_only=" + yes(c.host_only) + " http_only=" + yes(c.http_only) + " secure=" + yes(c.secure))
+        }
+      }
+      note(what, "ok=" + yes(res.ok) + " error=" + res.error + " ours=" + ids.length().to_string() + " " + said.join(" ; "))
+      then(ids)
+    }, persistent=kept)
+    if got <= 0 { note(what, "unsupported"); note("ckx_done", "stopped_at=" + what) }
+  }
+  let cookies = [
+    hostapi::BrowserCookie::new("plain", "v1", host, secure=true, same_site="lax"),
+    hostapi::BrowserCookie::new("honly", "v2", host, secure=true, http_only=true, same_site="lax"),
+    hostapi::BrowserCookie::new("dot", "v3", ".example.invalid", secure=true, same_site="lax"),
+    hostapi::BrowserCookie::new("chips", "v4", host, secure=true, same_site="none", partition_key=key),
+    // (one the engine may not take: `__Host-` without Secure. Never to be told written.)
+    hostapi::BrowserCookie::new("__Host-refused", "v5", host, secure=false, same_site="lax"),
+  ]
+  let set = ui::browser_set_cookies_async(part, cookies, fn(done : hostapi::BrowserCookieSetResult) -> Unit {
+    let said : Array[String] = []
+    for it in done.items {
+      let status = match it.status {
+        hostapi::BrowserCookieItemStatus::Written => "Written"
+        hostapi::BrowserCookieItemStatus::Skipped => "Skipped"
+        hostapi::BrowserCookieItemStatus::Failed => "Failed"
+      }
+      said.push(it.index.to_string() + ":" + it.name + "=" + status + (if it.error == "" { "" } else { "(" + it.error + ")" }))
+    }
+    note("ckx_set", "ok=" + yes(done.ok) + " written=" + done.written.to_string() + " failed=" + done.failed.to_string() + " error=" + done.error + " " + said.join(" ; "))
+    whole("ckx_whole", fn(ids : Array[hostapi::BrowserCookieId]) -> Unit {
+      // The same cookies read by address: are they told by the same name, domain, path and partition key?
+      let by_url = ui::browser_cookies_for_url(part, "https://" + host + "/", fn(res : hostapi::BrowserCookieForUrlResult) -> Unit {
+        let said : Array[String] = []
+        let mut same = 0
+        let mut n = 0
+        for c in res.cookies {
+          if ours(c.name) {
+            n = n + 1
+            let mut found = false
+            for id in ids { if id == c.id() { found = true } }
+            if found { same = same + 1 }
+            said.push(ckx_id_text(c.id()) + " value=" + (if c.value == "" { "none" } else { "there" }) + " in_whole=" + yes(found))
+          }
+        }
+        note("ckx_by_url", "ok=" + yes(res.ok) + " error=" + res.error + " ours=" + n.to_string() + " same_id=" + same.to_string() + " " + said.join(" ; "))
+        // The partitioned one asked for by the other value of its cross-site bit: not the same cookie.
+        let wrong = hostapi::BrowserCookieId::new("chips", host, partition_key=hostapi::BrowserCookiePartitionKey::{ top_level_site: key.top_level_site, cross_site_ancestor: !key.cross_site_ancestor })
+        let d0 = ui::browser_delete_cookies(part, [wrong], fn(done : hostapi::BrowserCookieDeleteResult) -> Unit {
+          note("ckx_delete_wrong_bit", ckx_delete_text(done))
+          // Every one of ours as the whole store told it, and one that was never there.
+          let asked : Array[hostapi::BrowserCookieId] = []
+          for id in ids { asked.push(id) }
+          asked.push(hostapi::BrowserCookieId::new("never", host))
+          let d1 = ui::browser_delete_cookies(part, asked, fn(done : hostapi::BrowserCookieDeleteResult) -> Unit {
+            note("ckx_delete", "asked=" + asked.length().to_string() + " " + ckx_delete_text(done))
+            // Read at once, from inside the answer: what was told deleted has to be gone already.
+            whole("ckx_after_delete", fn(left : Array[hostapi::BrowserCookieId]) -> Unit {
+              let d2 = ui::browser_delete_cookies(part, asked, fn(done : hostapi::BrowserCookieDeleteResult) -> Unit {
+                note("ckx_delete_again", ckx_delete_text(done))
+                if !kept { ui::browser_drop_partition(part) }
+                note("ckx_done", "left=" + left.length().to_string())
+              }, persistent=kept)
+              if d2 <= 0 { note("ckx_done", "stopped_at=delete_again") }
+            })
+          }, persistent=kept)
+          if d1 <= 0 { note("ckx_delete", "unsupported"); note("ckx_done", "stopped_at=delete") }
+        }, persistent=kept)
+        if d0 <= 0 { note("ckx_delete_wrong_bit", "unsupported"); note("ckx_done", "stopped_at=delete_wrong_bit") }
+      }, persistent=kept)
+      if by_url <= 0 { note("ckx_by_url", "unsupported"); note("ckx_done", "stopped_at=by_url") }
+    })
+  }, persistent=kept)
+  if set <= 0 { note("ckx_set", "unsupported"); note("ckx_done", "stopped_at=set") }
 }

@@ -11,13 +11,6 @@ subdir = "packages/base64"
 [[package]]
 name = "dmath"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:dmath-v0.1.0"
-rev = "1810d97be2f8ab2a61c05554fd83060c594729b6"
-subdir = "packages/dmath"
-
-[[package]]
-name = "dmath"
-git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:dmath-v0.1.1"
 rev = "0b95a828c11f27b4aa6c4a826bf0c60f34662067"
 subdir = "packages/dmath"
@@ -32,8 +25,8 @@ subdir = "packages/flate"
 [[package]]
 name = "gpu"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "tag:gpu-v0.9.2"
-rev = "35bbf1d846ee0b55b90666a9085a73ea581b84f4"
+ref = "tag:gpu-v0.10.0"
+rev = "c360fd810276742793fc3cf2a9b94b0ac4a674f6"
 subdir = "packages/gpu"
 
 [[package]]
