@@ -551,6 +551,143 @@ class RemoteAxTree {
   int32_t focused_id_ = 0;
 };
 
+// Whether a Windows remote surface's AX tree can be pushed immediately to its
+// ZanRemoteInputViewWin, or must be deferred while the surface is unbound,
+// rebinding (`NeedsBind()`), or parked.
+inline bool CanSyncRemoteAxTreeNow(bool has_surface,
+                                   bool needs_bind,
+                                   bool parked) {
+  return has_surface && !needs_bind && !parked;
+}
+
+struct RemoteAxExistingChild {
+  int32_t id = 0;
+  bool matches_shape = false;
+};
+
+struct RemoteAxChildMove {
+  int32_t id = 0;
+  size_t to_index = 0;
+};
+
+struct RemoteAxChildInsert {
+  int32_t id = 0;
+  size_t at_index = 0;
+};
+
+struct RemoteAxChildDiffPlan {
+  // Indices in `current` to remove, in descending index order.
+  std::vector<size_t> remove_indices;
+  // Minimal moves among surviving children (applied after removals, before
+  // inserts). Each `to_index` uses AXVirtualView::ReorderChildView semantics:
+  // erase from current index, then insert at `to_index`.
+  std::vector<RemoteAxChildMove> moves;
+  // New children to insert (applied after moves), in ascending `at_index` order.
+  std::vector<RemoteAxChildInsert> inserts;
+};
+
+inline RemoteAxChildDiffPlan PlanRemoteAxChildDiff(
+    const std::vector<RemoteAxExistingChild>& current,
+    const std::vector<int32_t>& desired) {
+  RemoteAxChildDiffPlan plan;
+  std::unordered_map<int32_t, size_t> desired_pos;
+  desired_pos.reserve(desired.size());
+  for (size_t i = 0; i < desired.size(); ++i) {
+    desired_pos.emplace(desired[i], i);
+  }
+
+  std::unordered_set<int32_t> kept_ids;
+  kept_ids.reserve(current.size());
+  std::vector<int32_t> live;
+  live.reserve(current.size());
+  std::vector<size_t> live_ranks;
+  live_ranks.reserve(current.size());
+
+  for (size_t i = 0; i < current.size(); ++i) {
+    const auto& entry = current[i];
+    auto it = desired_pos.find(entry.id);
+    if (it != desired_pos.end() && entry.matches_shape &&
+        kept_ids.insert(entry.id).second) {
+      live.push_back(entry.id);
+      live_ranks.push_back(it->second);
+    } else {
+      plan.remove_indices.push_back(i);
+    }
+  }
+  std::reverse(plan.remove_indices.begin(), plan.remove_indices.end());
+
+  const size_t m = live.size();
+  if (m > 1) {
+    // Longest Increasing Subsequence (LIS) of `live_ranks` identifies the
+    // largest subset of surviving siblings that can stay in place untouched.
+    std::vector<size_t> tail_indices;
+    tail_indices.reserve(m);
+    std::vector<size_t> prev_index(m, m);
+    for (size_t i = 0; i < m; ++i) {
+      size_t lo = 0;
+      size_t hi = tail_indices.size();
+      while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (live_ranks[tail_indices[mid]] < live_ranks[i]) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      if (lo > 0) prev_index[i] = tail_indices[lo - 1];
+      if (lo == tail_indices.size()) {
+        tail_indices.push_back(i);
+      } else {
+        tail_indices[lo] = i;
+      }
+    }
+    std::unordered_set<int32_t> in_lis;
+    in_lis.reserve(tail_indices.size());
+    for (size_t idx = tail_indices.back(); idx < m; idx = prev_index[idx]) {
+      in_lis.insert(live[idx]);
+      if (prev_index[idx] == m) break;
+    }
+
+    if (in_lis.size() < m) {
+      std::vector<int32_t> sorted_survivors;
+      sorted_survivors.reserve(m);
+      for (int32_t id : desired) {
+        if (kept_ids.count(id)) sorted_survivors.push_back(id);
+      }
+      for (size_t r = sorted_survivors.size(); r-- > 0;) {
+        const int32_t id = sorted_survivors[r];
+        if (in_lis.count(id)) continue;
+        size_t cur = 0;
+        while (cur < live.size() && live[cur] != id) ++cur;
+        if (cur >= live.size()) continue;
+        size_t target = 0;
+        if (r + 1 == sorted_survivors.size()) {
+          target = live.size() - 1;
+        } else {
+          const int32_t next_id = sorted_survivors[r + 1];
+          size_t next_pos = 0;
+          while (next_pos < live.size() && live[next_pos] != next_id) {
+            ++next_pos;
+          }
+          target = cur < next_pos ? next_pos - 1 : next_pos;
+        }
+        if (cur != target) {
+          plan.moves.push_back({id, target});
+          live.erase(live.begin() + static_cast<std::ptrdiff_t>(cur));
+          live.insert(live.begin() + static_cast<std::ptrdiff_t>(target), id);
+        }
+      }
+    }
+  }
+
+  for (size_t i = 0; i < desired.size(); ++i) {
+    if (!kept_ids.count(desired[i])) {
+      plan.inserts.push_back({desired[i], i});
+    }
+  }
+  return plan;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_AX_TREE_H_

@@ -304,8 +304,23 @@ class ViewAccessibility {
     ++clear_active_calls_;
   }
   void AddVirtualChildView(std::unique_ptr<AXVirtualView> v) {
+    AddVirtualChildViewAt(std::move(v), virtual_children_.size());
+  }
+  void AddVirtualChildViewAt(std::unique_ptr<AXVirtualView> v, size_t index) {
     ++add_child_calls_;
-    virtual_children_.push_back(std::move(v));
+    virtual_children_.insert(
+        virtual_children_.begin() + static_cast<std::ptrdiff_t>(index),
+        std::move(v));
+  }
+  std::unique_ptr<AXVirtualView> RemoveVirtualChildView(AXVirtualView* v) {
+    for (auto it = virtual_children_.begin(); it != virtual_children_.end(); ++it) {
+      if (it->get() == v) {
+        auto owned = std::move(*it);
+        virtual_children_.erase(it);
+        return owned;
+      }
+    }
+    return nullptr;
   }
   void RemoveAllVirtualChildViews() {
     ++remove_all_calls_;
@@ -333,6 +348,23 @@ class AXVirtualView : public ViewAccessibility {
  public:
   const AXVirtualViews& children() const { return virtual_children_; }
   void AddChildView(std::unique_ptr<AXVirtualView> v) { AddVirtualChildView(std::move(v)); }
+  void AddChildViewAt(std::unique_ptr<AXVirtualView> v, size_t index) {
+    AddVirtualChildViewAt(std::move(v), index);
+  }
+  std::unique_ptr<AXVirtualView> RemoveChildView(AXVirtualView* v) {
+    return RemoveVirtualChildView(v);
+  }
+  void ReorderChildView(AXVirtualView* v, size_t index) {
+    for (size_t cur = 0; cur < virtual_children_.size(); ++cur) {
+      if (virtual_children_[cur].get() == v) {
+        if (cur == index) return;
+        auto owned = std::move(virtual_children_[cur]);
+        virtual_children_.erase(virtual_children_.begin() + static_cast<std::ptrdiff_t>(cur));
+        virtual_children_.insert(virtual_children_.begin() + static_cast<std::ptrdiff_t>(index), std::move(owned));
+        return;
+      }
+    }
+  }
   void RemoveAllChildViews() { RemoveAllVirtualChildViews(); }
   void ForceSetIsFocusable(bool f) {
     if (!f) forced_unfocusable_ = true;
@@ -488,6 +520,32 @@ int main() {
   assert(ax.add_child_calls_ == adds_before && ax.remove_all_calls_ == removes_before);
   assert(ax.set_active_calls_ == 1 && ax.clear_active_calls_ == 0);
   assert(edit->value_ == "https://example.org");
+
+  // Hover-style sibling insertion & removal preserves existing sibling AXVirtualView pointers.
+  std::string w_hover_add;
+  w_hover_add += row({"T", "0", "3"});
+  w_hover_add += row({"N", "1", "Group", "", "0", "0", "260", "500", "Sidebar", "", "", "", "", "", "", "0", "2,99,3,5,6"});
+  w_hover_add += row({"N", "99", "Button", "", "130", "12", "20", "20", "Close Tab", "", "", "", "", "", "a", "99", ""});
+  assert(tree.ApplyWireUpdate(w_hover_add));
+  view.SyncAxTree(tree);
+  assert(sidebar->children().size() == 5);
+  assert(sidebar->children()[0].get() == btn);
+  assert(sidebar->children()[2].get() == edit);
+  assert(sidebar->children()[3].get() == prog);
+  assert(sidebar->children()[4].get() == tab);
+  assert(ax.active_descendant_ == edit && ax.set_active_calls_ == 1 && ax.clear_active_calls_ == 0);
+
+  std::string w_hover_rm;
+  w_hover_rm += row({"T", "0", "3"});
+  w_hover_rm += row({"N", "1", "Group", "", "0", "0", "260", "500", "Sidebar", "", "", "", "", "", "", "0", "2,3,5,6"});
+  assert(tree.ApplyWireUpdate(w_hover_rm));
+  view.SyncAxTree(tree);
+  assert(sidebar->children().size() == 4);
+  assert(sidebar->children()[0].get() == btn);
+  assert(sidebar->children()[1].get() == edit);
+  assert(sidebar->children()[2].get() == prog);
+  assert(sidebar->children()[3].get() == tab);
+  assert(ax.active_descendant_ == edit && ax.set_active_calls_ == 1 && ax.clear_active_calls_ == 0);
 
   // Invoke, Focus (with host RequestFocus), and SetValue actions dispatch JSON via input_ax_action + wake.
   ui::AXActionData act;

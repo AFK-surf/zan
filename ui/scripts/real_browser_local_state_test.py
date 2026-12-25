@@ -1427,6 +1427,65 @@ class DebrittleAndReportAllTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "UIA focus or button changed"):
             driver.guard(win, stale_btn, (50, 50), check_node=False)
 
+    def test_multiselect_windows_guard_re_resolves_stale_ax_virtual_view(self):
+        import multiselect
+        import types
+
+        win = 100
+        child_hwnd = 101
+        rect = types.SimpleNamespace(left=10, top=10, right=120, bottom=40)
+
+        def make_node(name, *, enabled=True, visible=True, node_rect=rect):
+            return types.SimpleNamespace(
+                element_info=types.SimpleNamespace(name=name, control_type="Button"),
+                is_enabled=lambda: enabled,
+                is_visible=lambda: visible,
+                rectangle=lambda: node_rect,
+            )
+
+        # Transient UIA error: KeyError(None) is recognized by win_uia.is_transient_uia_error on all platforms.
+        def raise_transient():
+            raise KeyError(None)
+
+        stale_btn = types.SimpleNamespace(is_enabled=raise_transient)
+        state = {"matches": [make_node("Zan selection B", enabled=True)]}
+        root = types.SimpleNamespace(
+            descendants=lambda title=None: state["matches"] if title == "Zan selection B" else []
+        )
+
+        driver = multiselect.Windows.__new__(multiselect.Windows)
+        driver.d = types.SimpleNamespace(pid=42, foreground_roots=lambda _w: [root])
+        driver.gui = types.SimpleNamespace(
+            WindowFromPoint=lambda _pt: child_hwnd,
+            IsChild=lambda parent, h: parent == win and h == child_hwnd,
+        )
+        driver.pid = lambda _h: 42
+        driver.focus = lambda: win
+        driver.remember(stale_btn, "Zan selection B", "Button")
+
+        # Stale handle re-resolves to the live enabled Button at the same point.
+        driver.guard(win, stale_btn, (50, 25))
+
+        # Re-resolved disabled Button fails.
+        state["matches"] = [make_node("Zan selection B", enabled=False)]
+        with self.assertRaisesRegex(AssertionError, "UIA focus or button changed"):
+            driver.guard(win, stale_btn, (50, 25))
+
+        # Re-resolved ambiguous (2 matching Buttons at point) fails.
+        state["matches"] = [make_node("Zan selection B", enabled=True), make_node("Zan selection B", enabled=True)]
+        with self.assertRaisesRegex(AssertionError, "UIA focus or button changed"):
+            driver.guard(win, stale_btn, (50, 25))
+
+        # Re-resolved missing fails.
+        state["matches"] = []
+        with self.assertRaisesRegex(AssertionError, "UIA focus or button changed"):
+            driver.guard(win, stale_btn, (50, 25))
+
+        # Non-transient errors are never swallowed.
+        bad_btn = types.SimpleNamespace(is_enabled=lambda: (_ for _ in ()).throw(ValueError("unexpected")))
+        with self.assertRaises(ValueError):
+            driver.guard(win, bad_btn, (50, 25))
+
     def test_multiselect_click_checks_node_only_before_move(self):
         import multiselect
 

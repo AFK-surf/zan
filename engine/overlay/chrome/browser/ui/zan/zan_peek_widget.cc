@@ -655,6 +655,8 @@ class ZanPeekRootView : public views::View, public PeekRailHost {
     card_->SetMirrored(false);
     shadow_ = content_->AddChildView(std::make_unique<ShadowFrameView>(
         16, ShadowFrameView::ShadowAlpha{0.12, 0.08, 0.25, 0.18}));
+    shadow_->GetViewAccessibility().SetIsInvisible(true);
+    shadow_->GetViewAccessibility().SetIsIgnored(true);
     shadow_->SetShadowCornerRadius(static_cast<int>(kCardRadius));
     shadow_->SetShadowVisible(true);  // (no shadow is made before)
     // The page may not have a frame yet. Only the page fades in over the

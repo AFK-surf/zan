@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -257,7 +258,12 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     input_views_[sid] = host->AddChildView(std::move(view));
     input_hosts_[sid] = host;
     if (auto it = ax_trees_.find(sid); it != ax_trees_.end() && !it->second.empty()) {
-      input_views_[sid]->SyncAxTree(it->second);
+      if (CanSyncAxTreeForSurface(sid)) {
+        ax_tree_pending_sync_.erase(sid);
+        input_views_[sid]->SyncAxTree(it->second);
+      } else {
+        ax_tree_pending_sync_.insert(sid);
+      }
     }
     if (auto it = ime_states_.find(sid); it != ime_states_.end()) {
       const auto& st = it->second;
@@ -281,6 +287,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   void OnSurfaceDetached(int32_t sid) {
     DetachView(sid);
     ax_trees_.erase(sid);
+    ax_tree_pending_sync_.erase(sid);
     ime_states_.erase(sid);
     if (api_ && api_->detach) api_->detach(sid);
   }
@@ -371,6 +378,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     if (warm_unpark || (s.binding.serial != 0 && !s.NeedsBind())) {
       if (auto canceled = std::exchange(s.parked_cancel, std::nullopt)) api_->retire(*canceled, 1);
       else api_->invalidate(id);
+      FlushDeferredAxTree(id);
     } else if (auto stale = std::exchange(s.parked_cancel, std::nullopt)) {
       api_->retire(*stale, 0);
     }
@@ -398,9 +406,11 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     if (ConfigureSurface(s, host, radius)) {
       if (auto canceled = std::exchange(s.parked_cancel, std::nullopt)) api_->retire(*canceled, 1);
       else api_->invalidate(id);
+      FlushDeferredAxTree(id);
       Schedule(0);
     } else {
       if (auto stale = std::exchange(s.parked_cancel, std::nullopt)) api_->retire(*stale, 0);
+      if (!s.NeedsBind() && !s.parked) FlushDeferredAxTree(id);
       if (s.NeedsBind() || s.visible != s.CanProduceFrame() ||
           (host && s.scale != s.layer.device_scale_factor())) {
         Schedule(0);
@@ -429,6 +439,22 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     writer.WriteText(base::UTF8ToUTF16(std::string_view(utf8 ? utf8 : "", utf8_len)));
     return 1;
   }
+  bool CanSyncAxTreeForSurface(int32_t id) const {
+    auto it = surfaces_.find(id);
+    const bool has_surface = it != surfaces_.end();
+    return CanSyncRemoteAxTreeNow(has_surface,
+                                  has_surface && it->second.NeedsBind(),
+                                  has_surface && it->second.parked);
+  }
+  void FlushDeferredAxTree(int32_t id) {
+    if (!ax_tree_pending_sync_.count(id) || !CanSyncAxTreeForSurface(id)) return;
+    auto* v = FindInputView(id);
+    if (!v) return;
+    ax_tree_pending_sync_.erase(id);
+    if (auto it = ax_trees_.find(id); it != ax_trees_.end() && !it->second.empty()) {
+      v->SyncAxTree(it->second);
+    }
+  }
   static void OnSetAxTree(void* ctx, int id, const uint8_t* bytes, size_t len) {
     if (id <= 0 || (!bytes && len > 0)) return;
     auto* self = static_cast<RemoteHostWin*>(ctx);
@@ -439,7 +465,16 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
             len))) {
       return;
     }
-    if (auto* v = self->FindInputView(id)) v->SyncAxTree(tree);
+    if (!self->CanSyncAxTreeForSurface(id)) {
+      self->ax_tree_pending_sync_.insert(id);
+      return;
+    }
+    if (auto* v = self->FindInputView(id)) {
+      self->ax_tree_pending_sync_.erase(id);
+      v->SyncAxTree(tree);
+    } else {
+      self->ax_tree_pending_sync_.insert(id);
+    }
   }
   static void OnRequestDrag(void* ctx, int id) {
     if (auto* v = static_cast<RemoteHostWin*>(ctx)->FindInputView(id)) v->RequestNativeDrag();
@@ -580,6 +615,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     gpu_data_observation_.Reset();
     if (receipts_) cc::SetZanFrameObserver(nullptr);
     ax_trees_.clear();
+    ax_tree_pending_sync_.clear();
     ime_states_.clear();
     ResetGpu();
     fallback_callbacks_.Notify();
@@ -662,6 +698,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
           continue;
         }
       }
+      if (!s.NeedsBind() && !s.parked) FlushDeferredAxTree(id);
       if (!s.NeedsBind() && show && channel_) SubmitNext(s);
       if (policy_.is_fallen_back() || retry_pending_) return;
       can_tick |= show && !s.NeedsBind() && !s.flow.busy();
@@ -1154,6 +1191,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     double h = 0.0;
   };
   std::map<int32_t, RemoteAxTree> ax_trees_;
+  std::unordered_set<int32_t> ax_tree_pending_sync_;
   std::map<int32_t, RemoteImeState> ime_states_;
   std::vector<Lease> skipped_;
   WinRemoteWinPolicy policy_;
