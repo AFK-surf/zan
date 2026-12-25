@@ -26,6 +26,8 @@ def _load_module(name: str, filename: str):
 
 build_win_gpu = _load_module("build_win_gpu", "build-win-gpu.py")
 build_win_remote = _load_module("build_win_remote", "build-win-remote.py")
+build_trace = _load_module("build_trace", "real_browser/build_trace.py")
+WIN_DETERMINISTIC_COFF_FLAG = "-mno-incremental-linker-compatible"
 
 SAMPLE_GPU_EXPORTS_PROD = """\
 Dump of file ui\\out\\zan_invar_gpu.dll
@@ -496,6 +498,53 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
 
         rewritten_trace = tomllib.loads(build_win_remote.render_remote_pion_toml(raw, trace=True))
         self.assertIn("-DZAN_TEST_ACTION_TRACE", rewritten_trace["link"]["windows"]["cc_flags"])
+        self.assertIn(WIN_DETERMINISTIC_COFF_FLAG, rewritten["link"]["windows"]["cc_flags"])
+        self.assertIn(WIN_DETERMINISTIC_COFF_FLAG, rewritten_trace["link"]["windows"]["cc_flags"])
+
+    def test_windows_deterministic_coff_flags_in_manifests(self):
+        for pkg_name in ("zan_shell", "frame_log"):
+            manifest_path = SCRIPTS.parent / "packages" / pkg_name / "pion.toml"
+            parsed = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            link = parsed.get("link", {})
+            win_flags = link.get("windows", {}).get("cc_flags", [])
+            self.assertIn(
+                WIN_DETERMINISTIC_COFF_FLAG,
+                win_flags,
+                f"{pkg_name}/pion.toml [link.windows].cc_flags must suppress COFF TimeDateStamp",
+            )
+            self.assertNotIn(WIN_DETERMINISTIC_COFF_FLAG, link.get("cc_flags", []))
+            for non_win in ("macos", "linux"):
+                self.assertNotIn(
+                    WIN_DETERMINISTIC_COFF_FLAG,
+                    link.get(non_win, {}).get("cc_flags", []),
+                    f"{pkg_name}/pion.toml [link.{non_win}].cc_flags must not carry Windows-only flag",
+                )
+
+    def test_build_trace_injects_only_base_link_cc_flags(self):
+        real_toml_path = SCRIPTS.parent / "packages" / "zan_shell" / "pion.toml"
+        raw = real_toml_path.read_text(encoding="utf-8")
+        orig = tomllib.loads(raw)
+        injected_text = build_trace.inject_trace_cc_flag(raw)
+        injected = tomllib.loads(injected_text)
+
+        self.assertEqual(
+            injected["link"]["cc_flags"],
+            ["-DZAN_TEST_ACTION_TRACE", *orig["link"]["cc_flags"]],
+        )
+        self.assertEqual(
+            injected["link"]["windows"]["cc_flags"],
+            orig["link"]["windows"]["cc_flags"],
+        )
+        self.assertNotIn("-DZAN_TEST_ACTION_TRACE", injected["link"]["windows"]["cc_flags"])
+
+        # Reject missing [link], missing cc_flags inside [link], or duplicate cc_flags inside [link].
+        for bad_toml in (
+            '[package]\nname = "x"\n\n[link.windows]\ncc_flags = ["-O2"]\n',
+            '[package]\nname = "x"\n\n[link]\nc_sources = ["a.c"]\n\n[link.windows]\ncc_flags = ["-O2"]\n',
+            '[package]\nname = "x"\n\n[link]\ncc_flags = ["-O2"]\ncc_flags = ["-O3"]\n',
+        ):
+            with self.assertRaises(ValueError):
+                build_trace.inject_trace_cc_flag(bad_toml)
 
     def test_remote_verify_rejects_extra_exports_and_gpu_imports(self):
         dll = self.root / "zan_remote.dll"

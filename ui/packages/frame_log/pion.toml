@@ -11,7 +11,8 @@ frameworks = ["AppKit"]
 
 [link.windows]
 c_sources = ["desktop_win.cpp"]
-cc_flags = ["-std=c++17", "-O2"]
+# INFRA-WORKAROUND(pion): suppress COFF TimeDateStamp for deterministic cstub .obj hashing until pion injects it.
+cc_flags = ["-std=c++17", "-O2", "-mno-incremental-linker-compatible"]
 libs = ["comdlg32", "shell32", "advapi32"]
 
 [link.linux]
