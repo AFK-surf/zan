@@ -247,9 +247,16 @@ void SetEmptyNtpDragRectsForView(const void* key,
 bool IsPointInEmptyNtpDraggableRegion(const void* key, int x, int y);
 bool IsEmptyNtpMountedForView(const void* multi_contents_view_key);
 
-// Mixed DRM Tab lifecycle hooks (implemented in zan_drm_tab_helper.cc).
+// Mixed DRM Tab lifecycle and command hooks (implemented in
+// zan_drm_tab_helper.cc).
 void EnsureDrmTabStripObserver(TabStripModel* model);
 void NotifyDrmTabBoundsChanged(TabStripModel* model);
+std::optional<bool> DrmTabCanGoBack(content::WebContents* web_contents);
+bool DrmTabGoBack(content::WebContents* web_contents);
+std::optional<bool> DrmTabCanGoForward(content::WebContents* web_contents);
+bool DrmTabGoForward(content::WebContents* web_contents);
+bool DrmTabReload(content::WebContents* web_contents, bool bypass_cache);
+bool DrmTabStop(content::WebContents* web_contents);
 
 }  // namespace zan
 

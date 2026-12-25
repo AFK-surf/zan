@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
@@ -119,6 +120,9 @@ class ZanDrmTabHelper final
     if (controller_) controller_->OnUserRequestContainer();
   }
   const DrmDisplaySnapshot& snapshot() const { return snapshot_; }
+  base::WeakPtr<ZanDrmTabHelper> GetWeakPtr() {
+    return weak_factory_.GetWeakPtr();
+  }
   const DrmTabCounters& counters() const { return counters_; }
   bool container_focused() const { return container_focused_; }
   DrmTabController* controller() { return controller_.get(); }
@@ -191,8 +195,6 @@ class ZanDrmTabHelper final
 };
 void MaybeAddDrmNavigationThrottle(
     content::NavigationThrottleRegistry& registry);
-void EnsureDrmTabStripObserver(TabStripModel* model);
-void NotifyDrmTabBoundsChanged(TabStripModel* model);
 class ZanDrmTabStripObserver final : public TabStripModelObserver {
  public:
   explicit ZanDrmTabStripObserver(TabStripModel* model);
@@ -203,10 +205,13 @@ class ZanDrmTabStripObserver final : public TabStripModelObserver {
       TabStripModel* tab_strip_model,
       const TabStripModelChange& change,
       const TabStripSelectionChange& selection) override;
+  void OnSplitTabChanged(const SplitTabChange& change) override;
   void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
  private:
   void AttachIfEnabled(content::WebContents* contents, bool active_in_strip);
+  void SyncVisibleInStrip();
   raw_ptr<TabStripModel> model_ = nullptr;
+  std::vector<base::WeakPtr<ZanDrmTabHelper>> visible_helpers_;
 };
 
 }  // namespace zan

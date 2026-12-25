@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_drm_tab_helper.h"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -20,6 +21,7 @@
 #include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
+#include "components/tabs/public/split_tab_data.h"
 #include "content/public/browser/media_session.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
@@ -575,7 +577,7 @@ void EnsureDrmTabStripObserver(TabStripModel* model) {
   observers.emplace(model, std::make_unique<ZanDrmTabStripObserver>(model));
 }
 void NotifyDrmTabBoundsChanged(TabStripModel* model) {
-  if (!model) return;
+  if (GlobalCounters().helpers_alive == 0 || !model) return;
   const int active_index = model->active_index();
   if (active_index == TabStripModel::kNoTab) return;
   const auto active_split = model->GetSplitForTab(active_index);
@@ -586,30 +588,65 @@ void NotifyDrmTabBoundsChanged(TabStripModel* model) {
     }
     return;
   }
-  for (int i = 0; i < model->count(); ++i) {
-    if (i == active_index || model->GetSplitForTab(i) == active_split) {
-      if (auto* wc = model->GetWebContentsAt(i)) {
+  if (const auto* data = model->GetSplitData(*active_split)) {
+    for (tabs::TabInterface* tab : data->ListTabs()) {
+      if (auto* wc = tab ? tab->GetContents() : nullptr) {
         if (auto* helper = ZanDrmTabHelper::FromWebContents(wc))
           helper->OnTabBoundsChanged();
       }
     }
   }
 }
+std::optional<bool> DrmTabCanGoBack(content::WebContents* wc) {
+  if (GlobalCounters().helpers_alive == 0 || !wc) return std::nullopt;
+  auto* h = ZanDrmTabHelper::FromWebContents(wc);
+  return (h && h->snapshot().in_container && h->snapshot().can_go_back)
+             ? std::optional<bool>(true)
+             : std::nullopt;
+}
+bool DrmTabGoBack(content::WebContents* wc) {
+  if (GlobalCounters().helpers_alive == 0 || !wc) return false;
+  auto* h = ZanDrmTabHelper::FromWebContents(wc);
+  return h && h->GoBack();
+}
+std::optional<bool> DrmTabCanGoForward(content::WebContents* wc) {
+  if (GlobalCounters().helpers_alive == 0 || !wc) return std::nullopt;
+  auto* h = ZanDrmTabHelper::FromWebContents(wc);
+  return (h && h->snapshot().in_container && h->snapshot().can_go_forward)
+             ? std::optional<bool>(true)
+             : std::nullopt;
+}
+bool DrmTabGoForward(content::WebContents* wc) {
+  if (GlobalCounters().helpers_alive == 0 || !wc) return false;
+  auto* h = ZanDrmTabHelper::FromWebContents(wc);
+  return h && h->GoForward();
+}
+bool DrmTabReload(content::WebContents* wc, bool bypass_cache) {
+  if (GlobalCounters().helpers_alive == 0 || !wc) return false;
+  auto* h = ZanDrmTabHelper::FromWebContents(wc);
+  return h && h->Reload(bypass_cache);
+}
+bool DrmTabStop(content::WebContents* wc) {
+  if (GlobalCounters().helpers_alive == 0 || !wc) return false;
+  auto* h = ZanDrmTabHelper::FromWebContents(wc);
+  return h && h->Stop();
+}
 ZanDrmTabStripObserver::ZanDrmTabStripObserver(TabStripModel* model)
     : model_(model) {
   if (!model_) return;
   model_->AddObserver(this);
-  const int active_index = model_->active_index();
+  SyncVisibleInStrip();
   for (int i = 0; i < model_->count(); ++i)
-    AttachIfEnabled(model_->GetWebContentsAt(i), i == active_index);
+    if (auto* wc = model_->GetWebContentsAt(i);
+        wc && !ZanDrmTabHelper::FromWebContents(wc))
+      AttachIfEnabled(wc, false);
 }
-ZanDrmTabStripObserver::~ZanDrmTabStripObserver() {
-  if (model_) model_->RemoveObserver(this);
-}
+ZanDrmTabStripObserver::~ZanDrmTabStripObserver() = default;
 void ZanDrmTabStripObserver::OnTabStripModelDestroyed(
     TabStripModel* tab_strip_model) {
   if (tab_strip_model == model_) {
     model_ = nullptr;
+    visible_helpers_.clear();
     DrmTabStripObservers().erase(tab_strip_model);
   }
 }
@@ -624,35 +661,75 @@ void ZanDrmTabStripObserver::AttachIfEnabled(content::WebContents* contents,
   }
   if (helper) helper->SetActiveInStrip(active_in_strip);
 }
-void ZanDrmTabStripObserver::OnTabStripModelChanged(
-    TabStripModel* tab_strip_model,
-    const TabStripModelChange& change,
-    const TabStripSelectionChange& selection) {
-  content::WebContents* active_wc =
-      tab_strip_model ? tab_strip_model->GetActiveWebContents() : nullptr;
-  if (change.type() == TabStripModelChange::kInserted) {
-    for (const auto& item : change.GetInsert()->contents) {
-      const bool had_helper =
-          item.contents &&
-          ZanDrmTabHelper::FromWebContents(item.contents) != nullptr;
-      AttachIfEnabled(item.contents, item.contents == active_wc);
-      if (had_helper) {
-        if (auto* h = ZanDrmTabHelper::FromWebContents(item.contents))
-          h->OnTabBoundsChanged();
+void ZanDrmTabStripObserver::SyncVisibleInStrip() {
+  if (!model_) return;
+  std::vector<content::WebContents*> cur;
+  const int idx = model_->active_index();
+  if (idx != TabStripModel::kNoTab) {
+    if (const auto split = model_->GetSplitForTab(idx)) {
+      if (const auto* data = model_->GetSplitData(*split)) {
+        for (tabs::TabInterface* t : data->ListTabs())
+          if (auto* wc = t ? t->GetContents() : nullptr) cur.push_back(wc);
       }
     }
-  } else if (change.type() == TabStripModelChange::kReplaced) {
-    auto* rep = change.GetReplace();
-    MarkInactive(rep->old_contents);
-    AttachIfEnabled(rep->new_contents, rep->new_contents == active_wc);
+    if (cur.empty())
+      if (auto* wc = model_->GetWebContentsAt(idx)) cur.push_back(wc);
   }
-  if (selection.active_tab_changed()) {
-    MarkInactive(selection.old_contents);
-    if (selection.new_contents) AttachIfEnabled(selection.new_contents, true);
+  if (visible_helpers_.empty() && GlobalCounters().helpers_alive == 0) {
+    if (std::none_of(cur.begin(), cur.end(), [](content::WebContents* wc) {
+          return IsDrmTabEnabled(ProfileFor(wc));
+        }))
+      return;
   }
-  if (change.type() == TabStripModelChange::kRemoved) {
-    for (const auto& removed : change.GetRemove()->contents)
-      MarkInactive(removed.contents);
+  for (const auto& old : visible_helpers_) {
+    if (old && std::find(cur.begin(), cur.end(), old->web_contents()) ==
+                   cur.end())
+      old->SetActiveInStrip(false);
+  }
+  visible_helpers_.clear();
+  for (content::WebContents* wc : cur) {
+    AttachIfEnabled(wc, true);
+    if (auto* h = ZanDrmTabHelper::FromWebContents(wc))
+      visible_helpers_.push_back(h->GetWeakPtr());
+  }
+}
+void ZanDrmTabStripObserver::OnSplitTabChanged(const SplitTabChange&) {
+  SyncVisibleInStrip();
+  if (GlobalCounters().helpers_alive > 0) NotifyDrmTabBoundsChanged(model_);
+}
+void ZanDrmTabStripObserver::OnTabStripModelChanged(
+    TabStripModel*,
+    const TabStripModelChange& change,
+    const TabStripSelectionChange& selection) {
+  std::vector<content::WebContents*> moved;
+  const auto type = change.type();
+  if (type == TabStripModelChange::kInserted) {
+    for (const auto& item : change.GetInsert()->contents)
+      if (item.contents && ZanDrmTabHelper::FromWebContents(item.contents))
+        moved.push_back(item.contents);
+  } else if (type == TabStripModelChange::kReplaced) {
+    MarkInactive(change.GetReplace()->old_contents);
+  } else if (type == TabStripModelChange::kRemoved) {
+    for (const auto& r : change.GetRemove()->contents)
+      MarkInactive(r.contents);
+  }
+  if (type == TabStripModelChange::kInserted ||
+      type == TabStripModelChange::kReplaced ||
+      type == TabStripModelChange::kRemoved ||
+      selection.active_tab_changed()) {
+    SyncVisibleInStrip();
+  }
+  if (type == TabStripModelChange::kInserted) {
+    for (const auto& item : change.GetInsert()->contents)
+      if (item.contents && !ZanDrmTabHelper::FromWebContents(item.contents))
+        AttachIfEnabled(item.contents, false);
+    for (content::WebContents* wc : moved)
+      if (auto* h = ZanDrmTabHelper::FromWebContents(wc))
+        h->OnTabBoundsChanged();
+  } else if (type == TabStripModelChange::kReplaced) {
+    if (content::WebContents* wc = change.GetReplace()->new_contents;
+        wc && !ZanDrmTabHelper::FromWebContents(wc))
+      AttachIfEnabled(wc, false);
   }
 }
 

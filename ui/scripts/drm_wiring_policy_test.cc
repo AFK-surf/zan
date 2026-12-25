@@ -96,14 +96,22 @@ class WiringFakeHost final : public DrmContainerHost {
     ++navigate_calls_;
     last_navigated_url_ = std::string(url);
   }
-  void GoBack() override {}
-  void GoForward() override {}
-  void Reload(bool) override {}
-  void Stop() override {}
+  void GoBack() override { ++go_back_calls_; }
+  void GoForward() override { ++go_forward_calls_; }
+  void Reload(bool bypass_cache) override {
+    ++reload_calls_;
+    last_reload_bypass_cache_ = bypass_cache;
+  }
+  void Stop() override { ++stop_calls_; }
   void SetZoomFactor(double) override {}
   bool IsAlive() const override { return alive_; }
 
   int navigate_calls() const { return navigate_calls_; }
+  int go_back_calls() const { return go_back_calls_; }
+  int go_forward_calls() const { return go_forward_calls_; }
+  int reload_calls() const { return reload_calls_; }
+  bool last_reload_bypass_cache() const { return last_reload_bypass_cache_; }
+  int stop_calls() const { return stop_calls_; }
   const std::string& last_navigated_url() const { return last_navigated_url_; }
 
   void FireActivated() {
@@ -111,11 +119,14 @@ class WiringFakeHost final : public DrmContainerHost {
       delegate_->OnDrmContainerActivated(generation_);
     }
   }
-  void FireNavState(const DrmUrl& url, bool can_go_back = false) {
+  void FireNavState(const DrmUrl& url,
+                    bool can_go_back = false,
+                    bool can_go_forward = false) {
     if (attached_ && delegate_) {
       DrmNavigationState st;
       st.url = url.spec;
       st.can_go_back = can_go_back;
+      st.can_go_forward = can_go_forward;
       delegate_->OnDrmNavigationStateChanged(st);
     }
   }
@@ -126,6 +137,11 @@ class WiringFakeHost final : public DrmContainerHost {
   bool alive_ = false;
   uint64_t generation_ = 0;
   int navigate_calls_ = 0;
+  int go_back_calls_ = 0;
+  int go_forward_calls_ = 0;
+  int reload_calls_ = 0;
+  bool last_reload_bypass_cache_ = false;
+  int stop_calls_ = 0;
   std::string last_navigated_url_;
   DrmContainerHostDelegate* delegate_ = nullptr;
 };
@@ -155,10 +171,15 @@ class SimulatedWiring final : public DrmTabControllerClient {
   uint64_t last_leaving_nav_id() const { return last_leaving_nav_id_; }
 
   // Controls how LoadUrlInChromium behaves to test synchronous re-entry
-  // and beforeunload deferred throttle ordering.
+  // and beforeunload deferred throttle / unstarted-handle ordering.
   bool defer_leaving_throttle = false;
+  bool defer_leaving_unstarted = false;
   bool leaving_load_fires_sync_commit = false;
   DrmUrl sync_commit_override;
+
+  void CancelPendingUnstartedLeavingLoad() {
+    pending_leaving_unstarted_ = false;
+  }
 
   uint64_t NextNavId() { return ++next_nav_id_; }
 
@@ -240,13 +261,20 @@ class SimulatedWiring final : public DrmTabControllerClient {
       chromium_muted_ = act.chromium_muted;
     }
   }
-  bool IsChromiumPageNavigating() override { return tracker_.IsNavigating(); }
+  bool IsChromiumPageNavigating() override {
+    return tracker_.IsNavigating() || pending_leaving_unstarted_;
+  }
   void LoadUrlInChromium(const DrmUrl& url) override {
     ++leaving_loads_;
     last_leaving_plan_ = PlanDrmLeavingLoad(url, last_container_url_);
     check(last_leaving_plan_.valid, "leaving load plan must be valid");
     const uint64_t nav_id = NextNavId();
     last_leaving_nav_id_ = nav_id;
+    if (defer_leaving_unstarted) {
+      pending_leaving_unstarted_ = true;
+      tracker_.MarkLeavingLoad(nav_id);
+      return;
+    }
     {
       // Simulate LoadURLWithParams synchronously firing DidStartNavigation
       // (and WillStartRequest unless deferred by beforeunload).
@@ -297,6 +325,7 @@ class SimulatedWiring final : public DrmTabControllerClient {
   int leaving_loads_ = 0;
   uint64_t last_leaving_nav_id_ = 0;
   bool chromium_muted_ = false;
+  bool pending_leaving_unstarted_ = false;
   DrmUrl chromium_url_;
   DrmUrl last_container_url_;
   DrmLeavingLoadPlan last_leaving_plan_;
@@ -987,6 +1016,125 @@ void TestTabShownTracker() {
         "shown_tracker: attach in window B emits shown=true");
 }
 
+void TestAdversarialPendingUnstartedBeforeUnloadCancelAndRetry() {
+  // Real-order sequence: container leaves -> LoadUrlInChromium returns an
+  // unstarted handle held by beforeunload (pending_leaving_unstarted_=true) ->
+  // parked page fires spontaneous commit (dropped while leaving load is
+  // pending) -> user cancels beforeunload -> user returns to in-site page ->
+  // 2nd leaving load succeeds cleanly.
+  SimulatedWiring w;
+  const uint64_t n0 = w.NextNavId();
+  w.StartAndThrottle(n0, kNetflix, false);
+  w.Commit(n0, kNetflix, false, true);
+  w.host()->FireActivated();
+  check(w.containers_created() == 1, "adv5: 1st container active");
+
+  w.defer_leaving_unstarted = true;
+  w.host()->FireNavState(kLogin);
+  check(w.leaving_loads() == 1, "adv5: 1st leaving load sent");
+  check(w.IsChromiumPageNavigating(),
+        "adv5: pending_unstarted keeps IsChromiumPageNavigating true");
+  check(!w.tracker().IsNavigating(),
+        "adv5: tracker in_flight_ stays empty before DidStartNavigation");
+
+  // Parked page fires a spontaneous script commit while beforeunload is open.
+  const uint64_t parked_commit = w.NextNavId();
+  w.tracker().OnNavigationStarted(parked_commit);
+  w.Commit(parked_commit, kNetflix, /*is_renderer_initiated=*/true,
+           /*has_user_gesture=*/false);
+  check(w.controller().state() == DrmTabState::kChromium,
+        "adv5: parked spontaneous commit dropped, stays in Chromium");
+  check(w.containers_created() == 1,
+        "adv5: parked spontaneous commit did not spawn a 2nd container");
+
+  // User cancels beforeunload: pending handle dies without DidStart/DidFinish.
+  w.CancelPendingUnstartedLeavingLoad();
+  check(!w.IsChromiumPageNavigating(),
+        "adv5: IsChromiumPageNavigating clears after beforeunload cancel");
+
+  // User navigates back to in-site page; container re-enters and leaves again.
+  w.defer_leaving_unstarted = false;
+  const uint64_t reenter = w.NextNavId();
+  check(!w.StartAndThrottle(reenter, kNetflix, false),
+        "adv5: user nav back to in-site proceeds");
+  w.Commit(reenter, kNetflix, false, true);
+  check(w.containers_created() == 2, "adv5: 2nd container created");
+  w.host()->FireActivated();
+
+  w.host()->FireNavState(kLogin);
+  check(w.leaving_loads() == 2, "adv5: 2nd leaving load sent");
+  w.Commit(w.last_leaving_nav_id(), kLogin, true, false);
+  check(w.controller().state() == DrmTabState::kChromium,
+        "adv5: 2nd leaving load committed cleanly in Chromium");
+  check(!w.IsChromiumPageNavigating(),
+        "adv5: idle after 2nd leaving load commit");
+}
+
+void TestAdversarialContainerNavigationPriorityVsRootFallback() {
+  // Verifies DrmTabCanGoBack/Forward + GoBack/GoForward/Reload/Stop semantics:
+  // in_container with internal history prioritizes container; root page falls
+  // back to Chromium history (std::nullopt / false) while Reload & Stop stay
+  // routed to the active container.
+  SimulatedWiring w;
+  auto can_go_back = [&]() -> std::optional<bool> {
+    const DrmDisplaySnapshot snap =
+        BuildDrmDisplaySnapshot(w.controller().display_state(), std::nullopt);
+    return (snap.in_container && snap.can_go_back) ? std::optional<bool>(true)
+                                                   : std::nullopt;
+  };
+  auto can_go_forward = [&]() -> std::optional<bool> {
+    const DrmDisplaySnapshot snap =
+        BuildDrmDisplaySnapshot(w.controller().display_state(), std::nullopt);
+    return (snap.in_container && snap.can_go_forward)
+               ? std::optional<bool>(true)
+               : std::nullopt;
+  };
+
+  // Outside container (kChromium): everything defers to Chromium.
+  check(!can_go_back().has_value() && !can_go_forward().has_value(),
+        "adv6: outside container can_go_back/forward return nullopt");
+  check(!w.controller().GoBack() && !w.controller().GoForward() &&
+            !w.controller().Reload(false) && !w.controller().Stop(),
+        "adv6: outside container commands return false");
+
+  // Activate container with internal back & forward history.
+  const uint64_t n0 = w.NextNavId();
+  w.StartAndThrottle(n0, kNetflix, false);
+  w.Commit(n0, kNetflix, false, true);
+  w.host()->FireActivated();
+  w.host()->FireNavState(kNetflix, /*can_go_back=*/true,
+                         /*can_go_forward=*/true);
+  check(can_go_back() == std::optional<bool>(true),
+        "adv6: in_container with history can_go_back=true");
+  check(can_go_forward() == std::optional<bool>(true),
+        "adv6: in_container with history can_go_forward=true");
+  check(w.controller().GoBack() && w.host()->go_back_calls() == 1,
+        "adv6: GoBack handled inside container");
+  check(w.controller().GoForward() && w.host()->go_forward_calls() == 1,
+        "adv6: GoForward handled inside container");
+  check(w.controller().Reload(true) && w.host()->reload_calls() == 1 &&
+            w.host()->last_reload_bypass_cache(),
+        "adv6: Reload(bypass_cache=true) handled inside container");
+  check(w.controller().Stop() && w.host()->stop_calls() == 1,
+        "adv6: Stop handled inside container");
+
+  // Container root page (can_go_back=false, can_go_forward=false):
+  // back/forward fall back to Chromium history; reload/stop stay in container.
+  w.host()->FireNavState(kNetflix, /*can_go_back=*/false,
+                         /*can_go_forward=*/false);
+  check(!can_go_back().has_value() && !can_go_forward().has_value(),
+        "adv6: container root page returns nullopt to fall back to Chromium");
+  check(!w.controller().GoBack() && w.host()->go_back_calls() == 1,
+        "adv6: root GoBack returns false for Chromium history fallback");
+  check(!w.controller().GoForward() && w.host()->go_forward_calls() == 1,
+        "adv6: root GoForward returns false for Chromium history fallback");
+  check(w.controller().Reload(false) && w.host()->reload_calls() == 2 &&
+            !w.host()->last_reload_bypass_cache(),
+        "adv6: root Reload still handled by container");
+  check(w.controller().Stop() && w.host()->stop_calls() == 2,
+        "adv6: root Stop still handled by container");
+}
+
 }  // namespace
 
 int main() {
@@ -1000,6 +1148,8 @@ int main() {
   TestAdversarialAsyncBeforeUnloadMarkLeavingLoad();
   TestAdversarialBeforeUnloadCancelledLeavingLoadDoesNotWedge();
   TestAdversarialLeavingLoadRejectsNonHttpSchemes();
+  TestAdversarialPendingUnstartedBeforeUnloadCancelAndRetry();
+  TestAdversarialContainerNavigationPriorityVsRootFallback();
   TestPlanDrmLeavingLoad();
   TestParkingMuteState();
   TestCookieConversion();
