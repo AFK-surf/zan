@@ -430,6 +430,29 @@ void TestShortcutGuards() {
   Check(!ShouldHandleTabUndoAccelerator(false, false, true),
         "reject when WebContents editable element focused");
 
+  // (is_mac, key_code, shift, ctrl, alt, cmd)
+  using zan::IsTabUndoOrRedoAccelerator;
+  Check(IsTabUndoOrRedoAccelerator(true, 0x5A, false, false, false, true),
+        "macOS: the page is offered Cmd+Z first");
+  Check(IsTabUndoOrRedoAccelerator(true, 0x5A, true, false, false, true),
+        "macOS: the page is offered Shift+Cmd+Z first");
+  Check(!IsTabUndoOrRedoAccelerator(true, 0x59, false, false, false, true),
+        "macOS: Cmd+Y (History) is not redo");
+  Check(!IsTabUndoOrRedoAccelerator(true, 0x5A, false, true, false, false) &&
+            !IsTabUndoOrRedoAccelerator(true, 0x5A, false, false, true, true) &&
+            !IsTabUndoOrRedoAccelerator(true, 0x5A, false, true, false, true),
+        "macOS: Ctrl+Z, Alt+Cmd+Z and Ctrl+Cmd+Z are not tab undo");
+  Check(IsTabUndoOrRedoAccelerator(false, 0x5A, false, true, false, false),
+        "Win: the page is offered Ctrl+Z first");
+  Check(IsTabUndoOrRedoAccelerator(false, 0x5A, true, true, false, false) &&
+            IsTabUndoOrRedoAccelerator(false, 0x59, false, true, false, false),
+        "Win: the page is offered Ctrl+Shift+Z and Ctrl+Y first");
+  Check(!IsTabUndoOrRedoAccelerator(false, 0x59, true, true, false, false) &&
+            !IsTabUndoOrRedoAccelerator(false, 0x5A, false, true, true, false) &&
+            !IsTabUndoOrRedoAccelerator(false, 0x5A, false, false, false, false) &&
+            !IsTabUndoOrRedoAccelerator(false, 0x57, false, true, false, false),
+        "Win: Ctrl+Shift+Y, AltGr+Z, plain Z and Ctrl+W are not");
+
   Check(IsInvarUnhandledTabUndoKey(true, 6u, 8u), "macOS Cmd+Z matches");
   Check(!IsInvarUnhandledTabUndoKey(true, 6u, 9u),
         "macOS Cmd+Shift+Z does not match");
