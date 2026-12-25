@@ -518,10 +518,13 @@ def launch_apply(release: Release) -> None:
 
 
 def launch_apply_std(release: Release, work: Path, setup: Path, env: dict, *,
-                     target_version: str = "0.4.7", expect_uac: bool = False) -> None:
+                     target_version: str = "0.4.7", expect_uac: bool = False,
+                     expect_uac_policy_denied: bool = False) -> None:
     """The cold start as standard users meet it: ZanLauncher.exe without administrator rights.
-    With ZanUpdateService present (expect_uac=False), applies with 0 UAC and starts the new version.
-    With ZanUpdateService absent/disabled (expect_uac=True), falls back to UAC (rc=1223) and opens the old version."""
+    With ZanUpdateService present (expect_uac=False, expect_uac_policy_denied=False), applies with 0 UAC and starts the new version.
+    With ZanUpdateService absent/disabled:
+      - expect_uac=True expects interactive/timeout UAC cancel (rc=1223) and opens the old version;
+      - expect_uac_policy_denied=True expects ConsentPromptBehaviorUser=0 auto-deny (OS error 1260) and opens the old version."""
     before = tree_version()
     ud = work / "User Data"
     updates, offer = stage_cold_start(release, setup, ud)
@@ -541,7 +544,16 @@ def launch_apply_std(release: Release, work: Path, setup: Path, env: dict, *,
         }), encoding="utf-8")
         offer = f"{target_version} {sha256(payload)}"
     launched, relaunch = start_cold(release, ud, env=env)
-    if expect_uac:
+    if expect_uac_policy_denied:
+        if asked_for(updates) != offer:
+            fail(f"standard user (UAC policy denied): the offer was not recorded once: asked={asked_for(updates)!r}")
+        if not (updates / "pending.json").exists():
+            fail("standard user (UAC policy denied): pending.json was unexpectedly removed")
+        if relaunch.get("applyError") != "OS error 1260: ShellExecuteExW failed (0x000004ec)" or tree_version() != before:
+            fail(f"standard user (UAC policy denied): tree={tree_version()!r} (was {before!r}) last-relaunch={relaunch}")
+        print(f"standard-user UAC fallback (policy denied) as {launched.get('user')!r}: asked once, "
+              f"{relaunch['applyError']!r}, browser started with the link", flush=True)
+    elif expect_uac:
         if asked_for(updates) != offer:
             fail(f"standard user (UAC fallback): the offer was not recorded once: asked={asked_for(updates)!r}")
         if relaunch.get("applyError") != "machine-apply exit 1223" or tree_version() != before:
@@ -708,6 +720,8 @@ def main() -> None:
     ap.add_argument("--public-key", default="", help="launch-apply-std: base64 public key matching --key-file")
     ap.add_argument("--target-version", default="0.4.7", help="launch-apply-std: target version to stage")
     ap.add_argument("--expect-uac", action="store_true", help="launch-apply-std: expect UAC fallback (rc=1223)")
+    ap.add_argument("--expect-uac-policy-denied", action="store_true",
+                    help="launch-apply-std: expect UAC fallback auto-denied by ConsentPromptBehaviorUser=0 (OS error 1260)")
     args = ap.parse_args()
     admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
     if args.check == "launch-apply-std":
@@ -717,10 +731,11 @@ def main() -> None:
         local = args.home / "AppData" / "Local"
         env = {**os.environ, "USERPROFILE": str(args.home), "LOCALAPPDATA": str(local),
                "APPDATA": str(args.home / "AppData" / "Roaming"), "TEMP": str(local / "Temp"), "TMP": str(local / "Temp")}
-        work = local / ("ZanColdStartStdUac" if args.expect_uac else "ZanColdStartStd")
+        work = local / ("ZanColdStartStdUac" if (args.expect_uac or args.expect_uac_policy_denied) else "ZanColdStartStd")
         (work / "stage").mkdir(parents=True, exist_ok=True)
         rel = Release(args.tool.resolve(), work / "stage", key_file=args.key_file, public_key=args.public_key)
-        launch_apply_std(rel, work, args.setup, env, target_version=args.target_version, expect_uac=args.expect_uac)
+        launch_apply_std(rel, work, args.setup, env, target_version=args.target_version,
+                         expect_uac=args.expect_uac, expect_uac_policy_denied=args.expect_uac_policy_denied)
         print(f"PASS {args.check}", flush=True)
         return
     if not admin:

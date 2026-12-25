@@ -1161,24 +1161,42 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
     Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T18a: standard user upgraded to 0.4.7 with 0 UAC"
     Assert-Eq ([string](Get-Service ZanUpdateService).Status) "Stopped" "T18a: ZanUpdateService exited back to Stopped"
 
-    # T18a-fallback: disable service -> standard user falls back to UAC (rc=1223) and still opens 0.4.7.
+    # T18a-fallback: disable service -> standard user falls back to ShellExecuteExW("runas") and still opens 0.4.7.
+    # On headless Windows CI, default ConsentPromptBehaviorUser=3 launches consent.exe and stalls 120s until timeout;
+    # temporarily setting ConsentPromptBehaviorUser=0 (restored in finally) makes ShellExecuteExW("runas") return
+    # ERROR_ACCESS_DISABLED_BY_POLICY (1260) immediately while exercising the full service-disabled -> UAC fallback path.
     & sc.exe config ZanUpdateService start= disabled | Out-Null
     Assert-Eq $LASTEXITCODE 0 "T18a-fallback: disable ZanUpdateService"
     $uacArgs = @("-X", "utf8", (Join-Path $coldDir "win_machine_e2e.py"), "launch-apply-std",
       "--tool", (Join-Path $coldDir "zan-release-tool.exe"), "--home", "C:\Users\$stdUser",
       "--setup", (Join-Path $coldDir (Split-Path $e2eSetups["0.4.8"] -Leaf)),
-      "--key-file", $stdKeyFile, "--public-key", $stdKeyJson.publicKey, "--target-version", "0.4.8", "--expect-uac")
-    $uacProc = Start-Process -FilePath (Get-Command python).Source -ArgumentList $uacArgs -Credential $cred -LoadUserProfile -WindowStyle Hidden -WorkingDirectory $coldDir -RedirectStandardOutput "$coldDir\uac-out.txt" -RedirectStandardError "$coldDir\uac-err.txt" -PassThru
-    $null = $uacProc.Handle
-    $uacDone = $uacProc.WaitForExit(300000)
-    foreach ($f in "uac-out.txt", "uac-err.txt") { if (Test-Path "$coldDir\$f") { Write-Host (Get-Content "$coldDir\$f" -Raw) } }
-    if (-not $uacDone) {
-      $left = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in "zan-updater.exe", "zan-setup-ui.exe", "ZanLauncher.exe" -or $_.ProcessId -eq $uacProc.Id })
-      foreach ($p in $left) { Write-Host "T18a-fallback left: $($p.ProcessId) $($p.CommandLine)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
-      throw "ASSERTION FAILED (T18a-fallback): the standard-user UAC fallback cold start did not finish in 300 s"
+      "--key-file", $stdKeyFile, "--public-key", $stdKeyJson.publicKey, "--target-version", "0.4.8", "--expect-uac-policy-denied")
+    $uacPolicyKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+    $uacPolicyProp = Get-ItemProperty -Path $uacPolicyKey -Name "ConsentPromptBehaviorUser" -ErrorAction SilentlyContinue
+    $hadConsentPromptBehaviorUser = ($null -ne $uacPolicyProp) -and ($null -ne $uacPolicyProp.PSObject.Properties["ConsentPromptBehaviorUser"])
+    $origConsentPromptBehaviorUser = if ($hadConsentPromptBehaviorUser) { $uacPolicyProp.ConsentPromptBehaviorUser } else { $null }
+    try {
+      New-ItemProperty -Path $uacPolicyKey -Name "ConsentPromptBehaviorUser" -Value 0 -PropertyType DWord -Force | Out-Null
+      $origLabel = if ($hadConsentPromptBehaviorUser) { "$origConsentPromptBehaviorUser" } else { "<absent>" }
+      Write-Host "T18a-fallback: set ConsentPromptBehaviorUser=0 (was $origLabel) to auto-deny elevation without headless consent.exe 120s wait"
+      $uacProc = Start-Process -FilePath (Get-Command python).Source -ArgumentList $uacArgs -Credential $cred -LoadUserProfile -WindowStyle Hidden -WorkingDirectory $coldDir -RedirectStandardOutput "$coldDir\uac-out.txt" -RedirectStandardError "$coldDir\uac-err.txt" -PassThru
+      $null = $uacProc.Handle
+      $uacDone = $uacProc.WaitForExit(300000)
+      foreach ($f in "uac-out.txt", "uac-err.txt") { if (Test-Path "$coldDir\$f") { Write-Host (Get-Content "$coldDir\$f" -Raw) } }
+      if (-not $uacDone) {
+        $left = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in "zan-updater.exe", "zan-setup-ui.exe", "ZanLauncher.exe" -or $_.ProcessId -eq $uacProc.Id })
+        foreach ($p in $left) { Write-Host "T18a-fallback left: $($p.ProcessId) $($p.CommandLine)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+        throw "ASSERTION FAILED (T18a-fallback): the standard-user UAC fallback cold start did not finish in 300 s"
+      }
+      Assert-Eq $uacProc.ExitCode 0 "T18a-fallback: standard-user UAC fallback when service disabled"
+      Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T18a-fallback: 0.4.7 stays when UAC cancelled"
+    } finally {
+      if ($hadConsentPromptBehaviorUser) {
+        New-ItemProperty -Path $uacPolicyKey -Name "ConsentPromptBehaviorUser" -Value ([int]$origConsentPromptBehaviorUser) -PropertyType DWord -Force | Out-Null
+      } else {
+        Remove-ItemProperty -Path $uacPolicyKey -Name "ConsentPromptBehaviorUser" -ErrorAction SilentlyContinue
+      }
     }
-    Assert-Eq $uacProc.ExitCode 0 "T18a-fallback: standard-user UAC fallback when service disabled"
-    Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T18a-fallback: 0.4.7 stays when UAC cancelled"
   } finally {
     Remove-Item -Path $e2ePinKey -Recurse -Force -ErrorAction SilentlyContinue
   }
