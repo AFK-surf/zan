@@ -944,8 +944,8 @@ int main() {
     w.bar.OnSpaceLeftProfile(told, false);
     Check(!zan::ForgottenPins().contains({"Default", "a"}), "given back, its pins are the Profile's again");
   }
-  for (const char* shown : {"Default", "Q"}) {  // The window that asked, its Profile not loaded any more, or gone to
-    // another Profile while the move was written: the Space's tabs are all open, in the one the Profile falls back to.
+  for (const char* shown : {"Default", "Q", "cut"}) {  // The window that asked, its Profile not loaded any more, or gone
+    // to another Profile while the move was written, or a tab that would not open there: the Space's tabs are all open, in the one the Profile falls back to.
     World w;
     w.bar.active_space_id_ = "s2";
     w.Tab("https://a.test/", false, {"s2", ""});
@@ -954,9 +954,12 @@ int main() {
     D told = Params({{"spaceId", "s2"}, {"fallbackSpaceId", "s1"}, {"fromProfileId", "Default"}, {"toProfileId", "P"}});
     told.Set("spaces", base::ListValue{});
     w.bar.OnSpaceLeftProfile(told, true);
-    w.bar.profile_id_ = shown;
+    const bool cut = *shown == 'c';
+    w.bar.profile_id_ = cut ? "Default" : shown;
+    chrome::g_fail_next_add = cut;
     zan::ZanWindowGroupManager::GetInstance()->group.show = [&] { w.bar.profile_id_ = "P"; };
-    w.bar.OnSpaceProfileSet("s2", *shown == 'Q' ? &w.browser.profile : nullptr, told);
+    w.bar.OnSpaceProfileSet("s2", *shown != 'D' ? &w.browser.profile : nullptr, told);
+    Check(!chrome::g_fail_next_add, "the tab was asked for");
     w.bar.profile_id_ = "Default";
     Drain();
     Check(w.model.count() == 2 && w.At(0).space_id == "s1" && w.At(1).space_id == "s1" && w.At(1).folder_id.empty(), shown);

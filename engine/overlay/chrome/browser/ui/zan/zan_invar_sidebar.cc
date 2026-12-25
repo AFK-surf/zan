@@ -7853,7 +7853,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
               } else if (self->space_moving_ ||
                          self->EffectiveSpaceId(nullptr) != space_id) {
                 err = "space_not_shown";
-              } else {
+              } else if (BrowserWindowInterface* active =
+                             self->GetActiveBrowser();
+                         self->ProfileStoreWritable(
+                             active ? active->GetProfile() : nullptr,
+                             self->GetActiveProfileId(), &err)) {
                 err = SpaceOwnerRefusal(profile_id);
               }
               if (!err.empty()) {

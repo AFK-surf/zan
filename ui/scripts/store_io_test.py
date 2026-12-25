@@ -30,6 +30,14 @@ SIDEBAR_CHANGE_CB_BODY = (
 )
 
 
+def space_reply(name):
+    return take(
+        STORE_SRC[STORE_SRC.index(f"void ZanSharedStore::{name}(") :],
+        "          [](ZanSharedStore* self, uintptr_t origin, WriteCallback cb,",
+        "          base::Unretained(this), origin_id, std::move(callback)));",
+    ).rstrip().rstrip(",")
+
+
 HARNESS_CODE = (
     stubs.STD_INCLUDES
     + r"""#include "chrome/browser/ui/zan/zan_boost_policy.h"
@@ -610,11 +618,13 @@ bool CreateDirectory(const FilePath& p) {
 
 inline int g_write_call_count = 0;
 inline int g_fail_write_on_call = 0;
+inline int g_fail_writes_from_call = 0;
 
 struct ImportantFileWriter {
   static bool WriteFileAtomically(const FilePath& p, string content) {
     ++g_write_call_count;
-    if (g_fail_write_on_call > 0 && g_write_call_count == g_fail_write_on_call) {
+    if ((g_fail_write_on_call > 0 && g_write_call_count == g_fail_write_on_call) ||
+        (g_fail_writes_from_call > 0 && g_write_call_count >= g_fail_writes_from_call)) {
       return false;
     }
     std::ofstream f(p.p, std::ios::binary | std::ios::trunc);
@@ -800,6 +810,7 @@ struct ZanSharedStore {
   base::flat_map<string, FileStatus> io_profile_status_;
   base::flat_map<string, base::DictValue> io_profiles_;
 
+  void TellIfLeftChanged(uintptr_t origin_id, const IoWriteResult& res);
   static bool IsSafeProfileId(const string& profile_id);
   void EnsureGlobalLoadedOnIo(const base::FilePath& root);
   void EnsureProfileLoadedOnIo(const base::FilePath& root,
@@ -873,6 +884,22 @@ struct ZanSharedStore {
     return rec;
   }
 
+  // (the reply of the Space write named, to a store's own events)
+  std::shared_ptr<CallbackRecord> DispatchSpaceReply(const string& name, IoWriteResult res) {
+    auto restore = """
+    + space_reply("RestoreSpace") + r""";
+    auto profile = """
+    + space_reply("SetSpaceProfile") + r""";
+    auto folder = """
+    + space_reply("MoveSpaceIntoFolder") + r""";
+    WriteCallback cb;
+    auto rec = cb.rec;
+    if (name == "RestoreSpace") restore(this, 1, std::move(cb), std::move(res));
+    else if (name == "SetSpaceProfile") profile(this, 1, std::move(cb), std::move(res));
+    else folder(this, 1, std::move(cb), std::move(res));
+    return rec;
+  }
+
   std::shared_ptr<CallbackRecord> DispatchReconcileReply(uintptr_t origin,
                                                          IoWriteResult res) {
     auto fn = """
@@ -889,6 +916,7 @@ struct ZanSharedStore {
   }
 };
 """
+    + take(STORE_SRC, "void ZanSharedStore::TellIfLeftChanged(", "void ZanSharedStore::RestoreSpace(")
     + take(STORE_SRC, "bool ZanSharedStore::IsSafeProfileId(", "const char* ZanSharedStore::StatusToString")
     + take(STORE_SRC, "void ZanSharedStore::EnsureGlobalLoadedOnIo(", "ZanSharedStore::IoReadResult ZanSharedStore::ReadOnIo(")
     + take(STORE_SRC, "ZanSharedStore::IoWriteResult ZanSharedStore::WriteGlobalOnIo(", "void ZanSharedStore::ReadState(")
@@ -926,9 +954,13 @@ static MigrationGateStub& GlobalProfileMigrationGate() {
 
 struct DualHostStandIn {
   struct Placement { std::string space_id; };
+  // (`closes`: a tab closed by it takes the window, and this with it)
+  bool closes = false;
+  DualHostStandIn* live = this;
+  void MayClose() { if (closes) live = nullptr; }
   void OnSpaceLeftProfile(const base::DictValue&, bool) {}
-  void OnSpaceIntoFolder(const base::DictValue&) {}
-  void OnSpaceOutOfFolder(const base::DictValue&, bool) {}
+  void OnSpaceIntoFolder(const base::DictValue&) { MayClose(); }
+  void OnSpaceOutOfFolder(const base::DictValue&, bool) { MayClose(); }
   struct ShellView { void DismissActionToast() {} };
   ShellView* shell_view_ = nullptr;
   int events = 0;
@@ -954,6 +986,7 @@ struct DualHostStandIn {
                                 const std::string& /*fallback_space_id*/,
                                 const std::string& owner_profile_id,
                                 const std::string& /*prev_active_space_id*/) {
+    MayClose();
     for (auto& [pid_key, pmap] : tab_placements_by_profile_) {
       if (!owner_profile_id.empty() && pid_key != owner_profile_id) continue;
       for (auto it = pmap.begin(); it != pmap.end();) {
@@ -965,11 +998,14 @@ struct DualHostStandIn {
       }
     }
   }
-  void RefreshSharedStoreState() { ++events; }
+  void RefreshSharedStoreState() {
+    Expect(live, "nothing is asked of a window that is gone");
+    ++events;
+  }
   void Reject(int, const std::string&) { ++rejects; }
   void Resolve(int, base::Value) { ++resolves; }
   void EmitSharedStateChange(uintptr_t origin_id, const base::DictValue& payload) {
-    DualHostStandIn* self = this;
+    DualHostStandIn*& self = live;
 """
     + SIDEBAR_CHANGE_CB_BODY
     + r"""
@@ -1460,6 +1496,58 @@ int main() {
                  at(of(now, "pinnedTabs", "pin-sub"), "folderId") == "f-sub" && at(of(now, "pinnedTabs", "pin-sub"), "spaceId") == "sp-home" &&
                  now.FindList("folders")->size() == 3 && now.FindList("pinnedTabs")->size() == 2,
              "one moved out of it since stays where it was put, once");
+    }
+    // (taken out of a folder to the top of the one made, that folder then moved out: back in the Space, in none)
+    {
+      put(dir / "global.json", *base::JSONReader::ReadDict(first_global, 0));
+      put(dir / "profiles" / "Default.json", *base::JSONReader::ReadDict(first_profile, 0));
+      Store since;
+      auto went = since.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-home", "made");
+      since.WriteProfileOnIo(root, "Default",
+          D{{"__ops", D{{"folders", D{{"upsert", L{D{{"id", "f-sub"}, {"spaceId", "sp-home"}, {"parentId", "made"}},
+                                                   D{{"id", "f-lab"}, {"spaceId", "sp-home"}, {"parentId", "f-home"}}}}}}}}});
+      Expect(since.RestoreSpaceOnIo(root, went.deleted_snapshot.Clone()).ok, "undone");
+      const D& now = since.io_profiles_["Default"];
+      Expect(at(of(now, "folders", "f-sub"), "spaceId") == "sp-lab" && at(of(now, "folders", "f-sub"), "parentId") == "-" &&
+                 at(of(now, "folders", "f-lab"), "spaceId") == "sp-home" && at(of(now, "pinnedTabs", "pin-sub"), "spaceId") == "sp-lab",
+             "it is not left under a folder that is in another Space");
+    }
+    // (a write that fails, and then the ones that would undo it: what is left is read anew by every window, once)
+    {
+      const auto left = [&](const char* name, int from_call, bool told, auto write) {
+        put(dir / "global.json", *base::JSONReader::ReadDict(first_global, 0));
+        put(dir / "profiles" / "Default.json", *base::JSONReader::ReadDict(first_profile, 0));
+        put(dir / "profiles" / "Profile 1.json", D{{"favorites", L{}}});
+        Store s;
+        base::g_write_call_count = 0;
+        auto res = write(s, from_call);
+        base::g_fail_writes_from_call = base::g_fail_write_on_call = 0;
+        Expect(!res.ok && res.left_changed == told, name);
+        s.version_ = 0;
+        auto reply = s.DispatchSpaceReply(name, std::move(res));
+        Expect(reply->called && !reply->ok && !reply->error.empty(), "the one that asked is told it failed");
+        Expect(s.change_callbacks_.events.size() == (told ? 1u : 0u) &&
+                   (!told || at(s.change_callbacks_.events[0].second, "scope") == "global"),
+               "the windows are told only of what is left");
+      };
+      for (const bool all : {true, false}) {
+        const auto fail_at = [all](int n) { (all ? base::g_fail_writes_from_call : base::g_fail_write_on_call) = n; };
+        left("SetSpaceProfile", 3, all, [&](Store& s, int n) { fail_at(n); return s.SetSpaceProfileOnIo(root, "sp-lab", "Profile 1"); });
+        left("MoveSpaceIntoFolder", 2, all, [&](Store& s, int n) { fail_at(n); return s.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-home", "made"); });
+        left("RestoreSpace", 2, all, [&](Store& s, int n) {
+          auto went = s.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-home", "made");
+          base::g_write_call_count = 0;
+          fail_at(n);
+          return s.RestoreSpaceOnIo(root, went.deleted_snapshot.Clone());
+        });
+      }
+    }
+    // (a window that a Space change closes is asked nothing more)
+    for (const char* scope : {"spaceIntoFolder", "spaceOutOfFolder", "deleteSpace"}) {
+      DualHostStandIn window;
+      window.closes = true;
+      window.EmitSharedStateChange(0, D{{"scope", scope}, {"data", D{{"spaces", L{}}, {"deletedSpaceId", "a"}, {"fallbackSpaceId", "b"}}}});
+      Expect(!window.live && window.events == 0, scope);
     }
     // (the folder gone with its Space to another Profile: nothing is had twice)
     {
