@@ -8,15 +8,18 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { recordFor } from "../../engine/scripts/engine-build-id.mjs";
 import {
+  PR_REDLINE_WORKFLOW_NAME,
   classifyOpenPrs,
   defaultRunAsync,
   discoverBaselines,
   main,
   parseCliArgs,
+  rerunFreezeBlockedRedlines,
   runCutHosts,
   runPlan,
   runPrepare,
   runPublish,
+  selectFailedRedlineRuns,
   verifyRemoteObjectIntegrity,
 } from "./release-cut.mjs";
 
@@ -2944,6 +2947,223 @@ describe("release-cut prepare", () => {
       assert.ok(doubleErr);
       assert.equal(doubleErr.lockReleaseError, "lock delete 500");
       assert.match(doubleErr.message, /dispatch 502.*WARNING: failed to release ZAN_RELEASE_CUT_LOCK: lock delete 500/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("auto-reruns only failed PR Red-Line runs after unfreezing, skips green/unrelated/stale runs, continues on single rerun error, and supports --dry-run / --no-rerun-blocked / 0-failure", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      const makePrNode = ({ number, title = `PR #${number}`, oid, commitOid = oid, isDraft = false, suites = [] }) => ({
+        number,
+        title,
+        headRefName: `feat/pr-${number}`,
+        headRefOid: oid,
+        isDraft,
+        commits: {
+          nodes: [
+            {
+              commit: {
+                oid: commitOid,
+                checkSuites: { nodes: suites },
+              },
+            },
+          ],
+        },
+      });
+      const makeSuite = (name, runId, status, conclusion, event = "pull_request") => ({
+        status,
+        conclusion,
+        workflowRun: runId === null ? null : { databaseId: runId, event, workflow: { name } },
+      });
+
+      const page1Nodes = [
+        // #101: failed redline (5001) + failed unrelated CI (5002) -> ONLY rerun 5001
+        makePrNode({
+          number: 101,
+          oid: "a".repeat(40),
+          suites: [
+            makeSuite(PR_REDLINE_WORKFLOW_NAME, 5001, "COMPLETED", "FAILURE"),
+            makeSuite("CI (Native UI & Updater)", 5002, "COMPLETED", "FAILURE"),
+          ],
+        }),
+        // #102 (draft): older cancelled redline (5010), latest failed redline (5011) -> rerun 5011
+        makePrNode({
+          number: 102,
+          oid: "b".repeat(40),
+          isDraft: true,
+          suites: [
+            makeSuite(PR_REDLINE_WORKFLOW_NAME, 5010, "COMPLETED", "CANCELLED"),
+            makeSuite(PR_REDLINE_WORKFLOW_NAME, 5011, "COMPLETED", "FAILURE"),
+          ],
+        }),
+        // #103: older failed redline (5020), newer green redline (5021) -> IGNORE
+        makePrNode({
+          number: 103,
+          oid: "c".repeat(40),
+          suites: [
+            makeSuite(PR_REDLINE_WORKFLOW_NAME, 5020, "COMPLETED", "FAILURE"),
+            makeSuite(PR_REDLINE_WORKFLOW_NAME, 5021, "COMPLETED", "SUCCESS"),
+          ],
+        }),
+        // #104: redline already in progress (idempotent rerun check) -> IGNORE
+        makePrNode({
+          number: 104,
+          oid: "d".repeat(40),
+          suites: [
+            makeSuite(PR_REDLINE_WORKFLOW_NAME, 5030, "IN_PROGRESS", null),
+          ],
+        }),
+      ];
+      const page2Nodes = [
+        // #105: unrelated CI failed (5040), redline succeeded (5041) -> IGNORE
+        makePrNode({
+          number: 105,
+          oid: "e".repeat(40),
+          suites: [
+            makeSuite("CI (Native UI & Updater)", 5040, "COMPLETED", "FAILURE"),
+            makeSuite(PR_REDLINE_WORKFLOW_NAME, 5041, "COMPLETED", "SUCCESS"),
+          ],
+        }),
+        // #106: merge_group failure (5050), not pull_request -> IGNORE
+        makePrNode({
+          number: 106,
+          oid: "f".repeat(40),
+          suites: [
+            makeSuite(PR_REDLINE_WORKFLOW_NAME, 5050, "COMPLETED", "FAILURE", "merge_group"),
+          ],
+        }),
+        // #107: null workflowRun + mismatched commit oid -> IGNORE cleanly
+        makePrNode({
+          number: 107,
+          oid: "1".repeat(40),
+          commitOid: "2".repeat(40),
+          suites: [
+            makeSuite(PR_REDLINE_WORKFLOW_NAME, null, "QUEUED", null),
+            makeSuite(PR_REDLINE_WORKFLOW_NAME, 5060, "COMPLETED", "FAILURE"),
+          ],
+        }),
+        // #108: duplicate runId 5001 -> deduplicated
+        makePrNode({
+          number: 108,
+          oid: "a".repeat(40),
+          suites: [
+            makeSuite(PR_REDLINE_WORKFLOW_NAME, 5001, "COMPLETED", "FAILURE"),
+          ],
+        }),
+      ];
+
+      // Pure selector check
+      const selected = selectFailedRedlineRuns([...page1Nodes, ...page2Nodes]);
+      assert.deepEqual(
+        selected.map((c) => ({ prNumber: c.prNumber, runId: c.runId, isDraft: c.isDraft })),
+        [
+          { prNumber: 101, runId: 5001, isDraft: false },
+          { prNumber: 102, runId: 5011, isDraft: true },
+        ],
+      );
+
+      // CLI flag validation
+      assert.equal(parseCliArgs(["prepare", "--version", "0.5.14", "--dispatch-dry-run", "--no-rerun-blocked"]).opts.noRerunBlocked, true);
+      assert.throws(() => parseCliArgs(["plan", "--no-rerun-blocked"]), /not allowed for subcommand "plan"/);
+
+      const makePrepareRunner = ({
+        freezeVal = "Cutting Zan 0.5.14 hosts",
+        pages = [page1Nodes, page2Nodes],
+        failRunIds = new Set(),
+        ghCalls = [],
+      } = {}) => (cmd, args, opts) => {
+        if (cmd === process.execPath) return execFileSync(cmd, args, { encoding: "utf8", ...opts });
+        ghCalls.push(args);
+        if (args[0] === "api" && args[1].includes("contents/engine-manifest.json")) {
+          return encodeContentsManifest({ appVersion: "0.5.14" });
+        }
+        if (args[0] === "api" && args[1].includes("/workflows/release.yml/runs?status=")) {
+          return JSON.stringify({ workflow_runs: [] });
+        }
+        if (args[0] === "variable" && args[1] === "get") return `${freezeVal}\n`;
+        if (args[0] === "api" && args[1] === "graphql") {
+          const cursorArg = args.find((a) => a.startsWith("cursor="));
+          const pageIdx = cursorArg ? Number(cursorArg.slice("cursor=p".length)) : 0;
+          const hasNextPage = pageIdx + 1 < pages.length;
+          return JSON.stringify({
+            data: {
+              repository: {
+                pullRequests: {
+                  pageInfo: { hasNextPage, endCursor: hasNextPage ? `p${pageIdx + 1}` : null },
+                  nodes: pages[pageIdx] || [],
+                },
+              },
+            },
+          });
+        }
+        if (args[0] === "run" && args[1] === "rerun") {
+          const id = Number(args[2]);
+          if (failRunIds.has(id)) throw new Error(`HTTP 500 rerunning ${id}`);
+          return "";
+        }
+        return "";
+      };
+
+      // Case 1: unfreeze succeeds + 5001 rerun fails -> 5011 STILL reruns, warning printed, release.yml dispatched
+      const callsPartial = [];
+      const logsPartial = [];
+      await main(
+        ["prepare", "--repo", fx.repo, "--version", "0.5.14", "--dispatch-dry-run"],
+        {
+          run: makePrepareRunner({ failRunIds: new Set([5001]), ghCalls: callsPartial }),
+          log: (s) => logsPartial.push(s),
+        },
+      );
+      const rerunCallsPartial = callsPartial.filter((a) => a[0] === "run" && a[1] === "rerun");
+      assert.deepEqual(rerunCallsPartial, [
+        ["run", "rerun", "5001", "--repo", "AFK-surf/zan"],
+        ["run", "rerun", "5011", "--repo", "AFK-surf/zan"],
+      ]);
+      const outPartial = logsPartial.join("\n");
+      assert.match(outPartial, /Unfreeze redline rerun: triggered 1\/2 "PR Red-Line & Patch Budget Gate" run\(s\): PR #102 \(run 5011\)/);
+      assert.match(outPartial, /WARNING: failed to rerun "PR Red-Line & Patch Budget Gate" for PR #101 \(run 5001\): HTTP 500 rerunning 5001/);
+      assert.ok(callsPartial.some((a) => a[0] === "workflow" && a[1] === "run"));
+
+      // Case 2: --dry-run discovers candidates but makes 0 write calls (no delete, no rerun, no dispatch)
+      const callsDry = [];
+      const logsDry = [];
+      await main(
+        ["prepare", "--repo", fx.repo, "--version", "0.5.14", "--dispatch-dry-run", "--dry-run"],
+        {
+          run: makePrepareRunner({ ghCalls: callsDry }),
+          log: (s) => logsDry.push(s),
+        },
+      );
+      assert.equal(callsDry.some((a) => a[0] === "run" && a[1] === "rerun"), false);
+      assert.equal(callsDry.some((a) => a[0] === "variable" && a[1] === "delete"), false);
+      assert.equal(callsDry.some((a) => a[0] === "workflow" && a[1] === "run"), false);
+      assert.match(logsDry.join("\n"), /Unfreeze redline rerun \(dry-run\): would rerun 2 "PR Red-Line & Patch Budget Gate" run\(s\): PR #101 \(run 5001\), PR #102 \(run 5011\)/);
+
+      // Case 3: --no-rerun-blocked skips GraphQL discovery and rerun calls completely
+      const callsSkip = [];
+      const resSkip = await runPrepare(
+        { repo: fx.repo, version: "0.5.14", dispatchDryRun: true, noRerunBlocked: true },
+        { run: makePrepareRunner({ ghCalls: callsSkip }) },
+      );
+      assert.equal(resSkip.freezeCleared, true);
+      assert.equal(resSkip.dryRunDispatched, true);
+      assert.equal(resSkip.rerunBlocked.skipped, true);
+      assert.equal(callsSkip.some((a) => a[0] === "api" && a[1] === "graphql"), false);
+      assert.equal(callsSkip.some((a) => a[0] === "run" && a[1] === "rerun"), false);
+
+      // Case 4: no failed redline PRs -> 0 write calls (gh run rerun never called)
+      const callsZero = [];
+      const resZero = rerunFreezeBlockedRedlines(
+        { repo: fx.repo, repoSlug: "AFK-surf/zan", dryRun: false },
+        { run: makePrepareRunner({ pages: [[page1Nodes[2], page1Nodes[3], page2Nodes[0]]], ghCalls: callsZero }) },
+      );
+      assert.deepEqual(resZero.candidates, []);
+      assert.deepEqual(resZero.triggered, []);
+      assert.deepEqual(resZero.failed, []);
+      assert.equal(callsZero.filter((a) => a[0] === "api" && a[1] === "graphql").length, 1);
+      assert.equal(callsZero.some((a) => a[0] === "run" && a[1] === "rerun"), false);
     } finally {
       fx.cleanup();
     }

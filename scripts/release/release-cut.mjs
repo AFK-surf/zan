@@ -30,6 +30,7 @@ export const DEFAULT_MIN_FREE_GIB = 40;
 export const DEFAULT_R2_BASE_URL = "https://engine.zan.bz";
 export const RELEASE_WORKFLOW = "release.yml";
 export const RELEASE_WORKFLOW_PATH = ".github/workflows/release.yml";
+export const PR_REDLINE_WORKFLOW_NAME = "PR Red-Line & Patch Budget Gate";
 const UPDATER_JOB_NAME = "Test Pion Updater & R2 Proxy";
 const MAC_JOB_NAME = "macOS arm64 (Native GPU UI + DMG + AFK Signing)";
 const WIN_JOB_NAME = "Windows x64 (Native GPU UI + Installer + Portable Zip)";
@@ -66,7 +67,7 @@ const ALLOWED_FLAGS = {
   ]),
   prepare: new Set([
     "--repo", "--version", "--manifest-dir", "--update-manifest", "--defer-host", "--allow-profile-downgrade",
-    "--dispatch-dry-run", "--allow-channel-mismatch", "--dry-run", "--json",
+    "--dispatch-dry-run", "--allow-channel-mismatch", "--no-rerun-blocked", "--dry-run", "--json",
   ]),
   publish: new Set([
     "--repo", "--run-id", "--allow-channel-mismatch", "--rollout-percent", "--confirm-publish", "--revoke-gcloud", "--json",
@@ -79,6 +80,34 @@ const OPEN_PRS_GRAPHQL = `query($owner: String!, $name: String!, $cursor: String
       nodes {
         number title headRefName isDraft
         files(first: 100) { pageInfo { hasNextPage } nodes { path } }
+      }
+    }
+  }
+}`;
+const OPEN_PR_REDLINE_RUNS_GRAPHQL = `query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 100, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title headRefName headRefOid isDraft
+        commits(last: 1) {
+          nodes {
+            commit {
+              oid
+              checkSuites(last: 50) {
+                nodes {
+                  status
+                  conclusion
+                  workflowRun {
+                    databaseId
+                    event
+                    workflow { name }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -545,6 +574,110 @@ function listOpenPrs(repo, run, env = process.env, explicitSlug = "") {
     if (!cursor) throw new Error("Open PR pagination reported hasNextPage without endCursor");
   }
   throw new Error("Open PR pagination exceeded 50 pages (fail-closed)");
+}
+
+function listOpenPrRedlineRuns(repo, repoSlug, run, env = process.env) {
+  const [owner, name] = repoSlug.split("/");
+  if (!owner || !name) throw new Error(`Invalid GitHub repository slug: ${JSON.stringify(repoSlug)}`);
+  const nodes = [];
+  let cursor = null;
+  for (let page = 0; page < 50; page++) {
+    const args = ["api", "graphql", "-f", `query=${OPEN_PR_REDLINE_RUNS_GRAPHQL}`, "-f", `owner=${owner}`, "-f", `name=${name}`];
+    if (cursor) args.push("-f", `cursor=${cursor}`);
+    const payload = JSON.parse(run("gh", args, { cwd: repo, env }) || "{}");
+    if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
+      throw new Error(`GitHub GraphQL error: ${payload.errors.map((e) => e?.message || JSON.stringify(e)).join("; ")}`);
+    }
+    const conn = payload?.data?.repository?.pullRequests;
+    if (!conn || !Array.isArray(conn.nodes)) {
+      throw new Error("Failed to paginate open PR redline runs via GitHub GraphQL");
+    }
+    for (const node of conn.nodes) {
+      if (node) nodes.push(node);
+    }
+    if (!conn.pageInfo?.hasNextPage) return nodes;
+    cursor = conn.pageInfo.endCursor;
+    if (!cursor) throw new Error("Open PR redline run pagination reported hasNextPage without endCursor");
+  }
+  throw new Error("Open PR redline run pagination exceeded 50 pages (fail-closed)");
+}
+
+export function selectFailedRedlineRuns(prNodes) {
+  const seenRunIds = new Set();
+  const candidates = [];
+  for (const pr of prNodes || []) {
+    const headOid = String(pr?.headRefOid || "").trim();
+    const latestCommit = pr?.commits?.nodes?.[0]?.commit;
+    if (!latestCommit) continue;
+    const commitOid = String(latestCommit.oid || "").trim();
+    if (headOid && commitOid && commitOid.toLowerCase() !== headOid.toLowerCase()) continue;
+    const suites = Array.isArray(latestCommit?.checkSuites?.nodes) ? latestCommit.checkSuites.nodes : [];
+    let latestRedline = null;
+    for (const suite of suites) {
+      const wfRun = suite?.workflowRun;
+      const runId = Number(wfRun?.databaseId);
+      if (!Number.isSafeInteger(runId) || runId <= 0) continue;
+      if (wfRun?.workflow?.name !== PR_REDLINE_WORKFLOW_NAME) continue;
+      if (wfRun?.event && wfRun.event !== "pull_request") continue;
+      if (!latestRedline || runId > latestRedline.runId) {
+        latestRedline = {
+          runId,
+          status: String(suite?.status || "").toUpperCase(),
+          conclusion: String(suite?.conclusion || "").toUpperCase(),
+        };
+      }
+    }
+    if (!latestRedline) continue;
+    if (latestRedline.status !== "COMPLETED" || latestRedline.conclusion !== "FAILURE") continue;
+    if (seenRunIds.has(latestRedline.runId)) continue;
+    seenRunIds.add(latestRedline.runId);
+    candidates.push({
+      prNumber: pr.number,
+      title: String(pr?.title || ""),
+      headRefOid: commitOid || headOid,
+      isDraft: Boolean(pr?.isDraft),
+      runId: latestRedline.runId,
+    });
+  }
+  return candidates;
+}
+
+export function rerunFreezeBlockedRedlines(opts = {}, deps = {}) {
+  const run = deps.run || defaultRun;
+  const env = deps.env || process.env;
+  const repo = path.resolve(opts.repo || defaultRepoDir());
+  const repoSlug = opts.repoSlug || opts.githubRepo || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
+  const dryRun = Boolean(opts.dryRun);
+
+  const prNodes = listOpenPrRedlineRuns(repo, repoSlug, run, env);
+  const candidates = selectFailedRedlineRuns(prNodes);
+  const triggered = [];
+  const failed = [];
+  const warnings = [];
+
+  if (!dryRun) {
+    for (const target of candidates) {
+      try {
+        run("gh", ["run", "rerun", String(target.runId), "--repo", repoSlug], { cwd: repo, env });
+        triggered.push(target);
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        failed.push({ ...target, error });
+        warnings.push(`Failed to rerun ${PR_REDLINE_WORKFLOW_NAME} for PR #${target.prNumber} (run ${target.runId}): ${error}`);
+      }
+    }
+  }
+
+  return {
+    skipped: false,
+    dryRun,
+    repoSlug,
+    workflowName: PR_REDLINE_WORKFLOW_NAME,
+    candidates,
+    triggered,
+    failed,
+    warnings,
+  };
 }
 
 function assertSyncedWithRemoteMain(repo, run, env) {
@@ -1571,6 +1704,7 @@ export async function runPrepare(opts, deps = {}) {
   let freezePreserved = null;
   let lockReleaseError = null;
   let dryRunDispatched = false;
+  let rerunBlocked = null;
 
   if (opts.dispatchDryRun) {
     const repoSlug = opts.githubRepo || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
@@ -1596,8 +1730,32 @@ export async function runPrepare(opts, deps = {}) {
       );
     }
 
-    if (!opts.dryRun) {
-      const expectedFreeze = `Cutting Zan ${version} hosts`;
+    const expectedFreeze = `Cutting Zan ${version} hosts`;
+    if (opts.dryRun) {
+      if (opts.noRerunBlocked) {
+        rerunBlocked = {
+          skipped: true, reason: "disabled by --no-rerun-blocked", dryRun: true,
+          repoSlug, workflowName: PR_REDLINE_WORKFLOW_NAME, candidates: [], triggered: [], failed: [], warnings: [],
+        };
+      } else {
+        try {
+          const currentFreeze = readCurrentFreeze(repo, run, env);
+          if (currentFreeze === expectedFreeze) {
+            rerunBlocked = rerunFreezeBlockedRedlines({ repo, repoSlug, dryRun: true }, { run, env });
+          } else if (currentFreeze) {
+            freezePreserved = currentFreeze;
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          rerunBlocked = {
+            skipped: false, dryRun: true, repoSlug, workflowName: PR_REDLINE_WORKFLOW_NAME,
+            candidates: [], triggered: [], failed: [],
+            warnings: [`Failed to discover freeze-blocked PR redline runs: ${msg}`],
+            error: msg,
+          };
+        }
+      }
+    } else {
       ({ lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, `prepare:${version}:${process.pid}`, () => {
         const currentFreeze = readCurrentFreeze(repo, run, env);
         if (currentFreeze === expectedFreeze) {
@@ -1607,6 +1765,26 @@ export async function runPrepare(opts, deps = {}) {
           freezePreserved = currentFreeze;
         }
       }));
+      if (freezeCleared) {
+        if (opts.noRerunBlocked) {
+          rerunBlocked = {
+            skipped: true, reason: "disabled by --no-rerun-blocked", dryRun: false,
+            repoSlug, workflowName: PR_REDLINE_WORKFLOW_NAME, candidates: [], triggered: [], failed: [], warnings: [],
+          };
+        } else {
+          try {
+            rerunBlocked = rerunFreezeBlockedRedlines({ repo, repoSlug, dryRun: false }, { run, env });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            rerunBlocked = {
+              skipped: false, dryRun: false, repoSlug, workflowName: PR_REDLINE_WORKFLOW_NAME,
+              candidates: [], triggered: [], failed: [],
+              warnings: [`Failed to discover freeze-blocked PR redline runs: ${msg}`],
+              error: msg,
+            };
+          }
+        }
+      }
       try {
         run("gh", buildReleaseDispatchArgs({ publishRelease: false, allowChannelMismatch }), { cwd: repo, env });
       } catch (dispatchErr) {
@@ -1627,6 +1805,7 @@ export async function runPrepare(opts, deps = {}) {
     ...(profileDowngrades.length > 0 ? { profileDowngrades } : {}),
     changelogVerified: true, siteChangelogVerified: true,
     freezeCleared, freezePreserved, lockReleaseError, dryRunDispatched, allowChannelMismatch: allowChannelMismatch || null,
+    ...(rerunBlocked ? { rerunBlocked } : {}),
   };
 }
 
@@ -1780,7 +1959,7 @@ export function parseCliArgs(argv) {
     minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", allowArgsChange: false, gnProfile: undefined,
     deadlineMinutes: null, skipFreeze: false, keepWinDisk: false, reuseWinDisk: "",
     externalGithubCoordination: false, dryRun: false,
-    manifestDir: "", updateManifest: false, deferHost: "", allowProfileDowngrade: "", dispatchDryRun: false, runId: "", allowChannelMismatch: "",
+    manifestDir: "", updateManifest: false, deferHost: "", allowProfileDowngrade: "", dispatchDryRun: false, noRerunBlocked: false, runId: "", allowChannelMismatch: "",
     confirmPublish: false, revokeGcloud: false, json: false,
   };
   const valueFlags = new Map([
@@ -1795,7 +1974,7 @@ export function parseCliArgs(argv) {
     ["--allow-args-change", "allowArgsChange"],
     ["--skip-freeze", "skipFreeze"], ["--external-github-coordination", "externalGithubCoordination"], ["--keep-win-disk", "keepWinDisk"],
     ["--dry-run", "dryRun"], ["--update-manifest", "updateManifest"],
-    ["--dispatch-dry-run", "dispatchDryRun"], ["--confirm-publish", "confirmPublish"],
+    ["--dispatch-dry-run", "dispatchDryRun"], ["--no-rerun-blocked", "noRerunBlocked"], ["--confirm-publish", "confirmPublish"],
     ["--revoke-gcloud", "revokeGcloud"], ["--json", "json"],
   ]);
 
@@ -1863,6 +2042,31 @@ function formatHuman(result) {
       `NOTE: CHANGELOG 必须用 \`node scripts/release/check-changelog-drift.mjs --emit-post-cut\` 列出该平台（${result.deferredHosts.map((d) => d.platform).join(", ")}）未编入的引擎提交`,
     );
   }
+  if (result.command === "prepare" && result.rerunBlocked) {
+    const rb = result.rerunBlocked;
+    if (rb.skipped) {
+      notes.push(`Unfreeze redline rerun: skipped (${rb.reason})`);
+    } else if (rb.error) {
+      notes.push(`WARNING: unfreeze redline rerun discovery failed: ${rb.error}`);
+    } else if (rb.dryRun) {
+      if (rb.candidates.length === 0) {
+        notes.push(`Unfreeze redline rerun (dry-run): 0 failed "${rb.workflowName}" run(s) on open PRs`);
+      } else {
+        const list = rb.candidates.map((c) => `PR #${c.prNumber} (run ${c.runId})`).join(", ");
+        notes.push(`Unfreeze redline rerun (dry-run): would rerun ${rb.candidates.length} "${rb.workflowName}" run(s): ${list}`);
+      }
+    } else if (rb.candidates.length === 0) {
+      notes.push(`Unfreeze redline rerun: 0 failed "${rb.workflowName}" run(s) on open PRs`);
+    } else {
+      const triggeredList = rb.triggered.map((c) => `PR #${c.prNumber} (run ${c.runId})`).join(", ");
+      notes.push(
+        `Unfreeze redline rerun: triggered ${rb.triggered.length}/${rb.candidates.length} "${rb.workflowName}" run(s)${triggeredList ? `: ${triggeredList}` : ""}`,
+      );
+      for (const f of rb.failed) {
+        notes.push(`WARNING: failed to rerun "${rb.workflowName}" for PR #${f.prNumber} (run ${f.runId}): ${f.error}`);
+      }
+    }
+  }
   if (result.lockReleaseError) notes.push(`WARNING: failed to release ZAN_RELEASE_CUT_LOCK: ${result.lockReleaseError}`);
   return notes.length > 0 ? `${body}\n${notes.join("\n")}` : body;
 }
@@ -1880,7 +2084,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         "            [--external-github-coordination] [--keep-win-disk [--reuse-win-disk DISK]] [--dry-run] [--json]\n" +
         "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--defer-host darwin-arm64|win32-x64]\n" +
         "            [--allow-profile-downgrade darwin-arm64|win32-x64] [--dispatch-dry-run] [--allow-channel-mismatch REASON]\n" +
-        "            [--dry-run] [--json]\n" +
+        "            [--no-rerun-blocked] [--dry-run] [--json]\n" +
         "  publish   --run-id ID [--allow-channel-mismatch REASON] [--rollout-percent 1-100] [--confirm-publish] [--revoke-gcloud] [--json]",
     );
     return 0;
