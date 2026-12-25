@@ -4,6 +4,7 @@
 import "dmath"
 import "headless"
 import "lg"
+import "motion"
 import "signals"
 import "ui"
 import "view"
@@ -18,6 +19,7 @@ pub let SPLIT_HEADER_GRIP_W : Double = 18.0
 let SPLIT_HEADER_GRIP_SLOP : Double = 4.0
 let SPLIT_HEADER_GRIP_DOT : Double = 2.5
 pub let SPLIT_HEADER_COPY_FEEDBACK_MS : Double = 1400.0
+pub let SPLIT_HEADER_BG_TRANSITION_MS : Double = 150.0
 let SPLIT_HEADER_DIVIDER_H : Double = 1.0
 
 let SH_BG_LIGHT_ACTIVE : Int64 = 0xF7F7F5FFL
@@ -53,6 +55,7 @@ pub struct SplitHeaderState {
   pub corner_radius : Double
   ///| The host drags the pane by the header's grip (`paneDragV1`; an older host does not, and no grip is drawn).
   pub pane_drag : Bool
+  pub page_bg : Option[Int64]
 }
 
 pub fn SplitHeaderState::empty() -> SplitHeaderState {
@@ -60,6 +63,7 @@ pub fn SplitHeaderState::empty() -> SplitHeaderState {
     tab_id: "", url: "", host: "", title: "",
     can_go_back: false, can_go_forward: false, loading: false, is_secure: true,
     active: true, dark: false, is_private: false, corner_radius: SPLIT_HEADER_DEFAULT_R, pane_drag: false,
+    page_bg: None,
   }
 }
 
@@ -99,21 +103,93 @@ pub fn split_header_layout(active : Bool, width : Double, grip~ : Bool = false) 
 pub fn split_header_effective_dark(s : SplitHeaderState) -> Bool { s.dark || s.is_private }
 
 pub fn split_header_bg(s : SplitHeaderState) -> Int64 {
-  if s.is_private { if s.active { SH_BG_PRIVATE_ACTIVE } else { SH_BG_PRIVATE_INACTIVE } }
-  else if s.dark { if s.active { SH_BG_DARK_ACTIVE } else { SH_BG_DARK_INACTIVE } }
-  else { if s.active { SH_BG_LIGHT_ACTIVE } else { SH_BG_LIGHT_INACTIVE } }
+  match s.page_bg {
+    Some(bg) => bg | 0xFFL
+    None =>
+      if s.is_private { if s.active { SH_BG_PRIVATE_ACTIVE } else { SH_BG_PRIVATE_INACTIVE } }
+      else if s.dark { if s.active { SH_BG_DARK_ACTIVE } else { SH_BG_DARK_INACTIVE } }
+      else { if s.active { SH_BG_LIGHT_ACTIVE } else { SH_BG_LIGHT_INACTIVE } }
+  }
+}
+
+pub fn split_header_bg_is_dark(s : SplitHeaderState) -> Bool {
+  match s.page_bg {
+    Some(bg) => {
+      let opaque = bg | 0xFFL
+      ui::contrast_ratio(0xFFFFFFFFL, opaque) >= ui::contrast_ratio(0x000000FFL, opaque)
+    }
+    None => split_header_effective_dark(s)
+  }
+}
+
+fn split_header_pick_ink(cands : Array[Int64], bg : Int64) -> Int64 {
+  let mut best_c = cands[0]
+  let mut best_r = -1.0
+  for c in cands {
+    let r = top_toolbar_eff_contrast(c, bg)
+    if r >= 4.65 { return c }
+    if r > best_r { best_c = c; best_r = r }
+  }
+  best_c
 }
 
 pub fn split_header_primary_ink(s : SplitHeaderState) -> Int64 {
-  let dark = split_header_effective_dark(s)
-  if s.active { if dark { SH_INK_DARK_ACTIVE } else { SH_INK_LIGHT_ACTIVE } }
-  else { if dark { SH_INK_DARK_INACTIVE } else { SH_INK_LIGHT_INACTIVE } }
+  match s.page_bg {
+    Some(_) => {
+      let bg = split_header_bg(s)
+      let dark = split_header_bg_is_dark(s)
+      let cands = if s.active {
+        if dark { [0xF4F5F7FFL, 0xFFFFFFFFL] } else { [0x181A1EFFL, 0x000000FFL] }
+      } else {
+        if dark { [0xFFFFFFB8L, 0xFFFFFFD0L, 0xFFFFFFE6L, 0xFFFFFFFFL] }
+        else { [0x181A1EB8L, 0x181A1ED0L, 0x181A1EE6L, 0x000000FFL] }
+      }
+      split_header_pick_ink(cands, bg)
+    }
+    None => {
+      let dark = split_header_effective_dark(s)
+      if s.active { if dark { SH_INK_DARK_ACTIVE } else { SH_INK_LIGHT_ACTIVE } }
+      else { if dark { SH_INK_DARK_INACTIVE } else { SH_INK_LIGHT_INACTIVE } }
+    }
+  }
 }
 
 pub fn split_header_icon_ink(s : SplitHeaderState) -> Int64 {
-  let dark = split_header_effective_dark(s)
-  if s.active { if dark { SH_INK_DARK_SECONDARY } else { SH_INK_LIGHT_SECONDARY } }
-  else { if dark { SH_INK_DARK_INACTIVE } else { SH_INK_LIGHT_INACTIVE } }
+  match s.page_bg {
+    Some(_) => {
+      let bg = split_header_bg(s)
+      let dark = split_header_bg_is_dark(s)
+      let cands = if s.active {
+        if dark { [0xFFFFFFCCL, 0xFFFFFFE6L, 0xFFFFFFFFL] }
+        else { [0x181A1ECCL, 0x181A1EE6L, 0x000000FFL] }
+      } else {
+        if dark { [0xFFFFFFB0L, 0xFFFFFFCCL, 0xFFFFFFE6L, 0xFFFFFFFFL] }
+        else { [0x181A1EB0L, 0x181A1ECCL, 0x181A1EE6L, 0x000000FFL] }
+      }
+      split_header_pick_ink(cands, bg)
+    }
+    None => {
+      let dark = split_header_effective_dark(s)
+      if s.active { if dark { SH_INK_DARK_SECONDARY } else { SH_INK_LIGHT_SECONDARY } }
+      else { if dark { SH_INK_DARK_INACTIVE } else { SH_INK_LIGHT_INACTIVE } }
+    }
+  }
+}
+
+fn split_header_copied_ink(s : SplitHeaderState) -> Int64 {
+  match s.page_bg {
+    Some(_) => {
+      let bg = split_header_bg(s)
+      let dark = split_header_bg_is_dark(s)
+      let cands = if dark {
+        [SH_COPIED_DARK, SH_COPIED_LIGHT, split_header_primary_ink(s)]
+      } else {
+        [SH_COPIED_LIGHT, SH_COPIED_DARK, split_header_primary_ink(s)]
+      }
+      split_header_pick_ink(cands, bg)
+    }
+    None => if split_header_effective_dark(s) { SH_COPIED_DARK } else { SH_COPIED_LIGHT }
+  }
 }
 
 pub fn split_header_url_display(s : SplitHeaderState) -> (String, Bool) {
@@ -142,8 +218,11 @@ fn split_header_tab_key(s : SplitHeaderState) -> String {
   if tid != "" { "tab:" + tid } else { "url:" + s.url }
 }
 
-fn split_header_btn_wash(dark : Bool, is_private : Bool, hover : Double) -> Int64 {
-  lg::alpha(if is_private { SHELL_PRIVATE_HOVER } else { shell_wash_hover(dark) }, hover)
+fn split_header_btn_wash(s : SplitHeaderState, hover : Double) -> Int64 {
+  match s.page_bg {
+    Some(_) => lg::alpha(if split_header_bg_is_dark(s) { 0xFFFFFF22L } else { 0x00000012L }, hover)
+    None => lg::alpha(if s.is_private { SHELL_PRIVATE_HOVER } else { shell_wash_hover(split_header_effective_dark(s)) }, hover)
+  }
 }
 
 fn split_header_icon_btn(
@@ -156,13 +235,13 @@ fn split_header_icon_btn(
   spin? : ShellSpin,
   icon_size~ : Double = IC_COMPACT,
 ) -> view::View {
-  let dark_by = fn() { split_header_effective_dark(state_s.get()) }
+  let dark_by = fn() { split_header_bg_is_dark(state_s.get()) }
   headless::button(parent, label_by, fn(v : view::View) { if !disabled() { on_press(v) } }, disabled=disabled, fn(b : view::View, btn : headless::Button) {
     let hover_t = shell_fade_asym(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
     let _ = b.width(SPLIT_HEADER_BTN_W).height(SPLIT_HEADER_H - SPLIT_HEADER_DIVIDER_H).rigid().center()
     let _ = b.box(fn(face : view::View) {
       let _ = face.width(SPLIT_HEADER_BTN_FACE).height(SPLIT_HEADER_BTN_FACE).radius(SPLIT_HEADER_BTN_R).points(false).center()
-        .ground(fn() { let s = state_s.get(); split_header_btn_wash(split_header_effective_dark(s), s.is_private, hover_t()) })
+        .ground(fn() { split_header_btn_wash(state_s.get(), hover_t()) })
       shell_press(face, fn() { btn.pressed() && !disabled() })
       shell_focus_ring(face, fn() { btn.focus_shown() }, SPLIT_HEADER_BTN_R, dark_by=dark_by)
       let glyph = shell_icon_by(face, icon_by, size=icon_size, color_by=fn() {
@@ -218,7 +297,7 @@ fn split_header_grip(
       })
     let _ = grip.box(fn(face : view::View) {
       let _ = face.width(SPLIT_HEADER_GRIP_W - 4.0).height(SPLIT_HEADER_BTN_FACE).radius(SPLIT_HEADER_BTN_R).points(false).center().gap(2.5)
-        .ground(fn() { let s = state_s.get(); split_header_btn_wash(split_header_effective_dark(s), s.is_private, hover_t()) })
+        .ground(fn() { split_header_btn_wash(state_s.get(), hover_t()) })
       for _ in 0..<3 {
         let _ = face.box(fn(line : view::View) {
           let _ = line.row(true).rigid().gap(2.5)
@@ -240,7 +319,7 @@ pub fn build_split_header(
   state : signals::Signal[SplitHeaderState],
   emit : (SplitHeaderIntent) -> Unit,
 ) -> Unit {
-  let dark_by = fn() { split_header_effective_dark(state.get()) }
+  let dark_by = fn() { split_header_bg_is_dark(state.get()) }
   let layout_c = signals::computed(fn(_prev) { split_header_layout(state.get().active, root.window_w(), grip=state.get().pane_drag) })
   let reload_spin = ShellSpin::new()
   let stops_loading = fn() { state.get().loading && !reload_spin.turning() }
@@ -248,10 +327,34 @@ pub fn build_split_header(
   let copy_seq = signals::ref_new(0)
   let copy_disposed = signals::ref_new(false)
   let _ = root.owns(fn() { copy_disposed.v = true })
+  let init_s = state.untracked()
+  let bg_from = signals::ref_new(split_header_bg(init_s))
+  let bg_to = signals::ref_new(split_header_bg(init_s))
+  let bg_tab = signals::ref_new(split_header_tab_key(init_s))
+  let bg_way = motion::NodeWay::new(1.0)
   root.reacts(fn() { let s = state.get(); (split_header_tab_key(s), s.url) }, fn(_k) {
     reload_spin.cancel()
     copy_seq.v += 1
     if copied.untracked() { copied.set(false) }
+  }, at_start=false)
+  root.reacts(fn() { let s = state.get(); (split_header_tab_key(s), split_header_bg(s), s.page_bg is Some(_)) }, fn(triple) {
+    let (tab_k, next_bg, adaptive) = triple
+    if next_bg == bg_to.v {
+      bg_tab.v = tab_k
+      return
+    }
+    if tab_k != bg_tab.v || !adaptive {
+      bg_tab.v = tab_k
+      bg_from.v = next_bg
+      bg_to.v = next_bg
+      bg_way.put(1.0)
+    } else {
+      let cur = shell_mix(bg_from.v, bg_to.v, bg_way.shown(root))
+      bg_from.v = cur
+      bg_to.v = next_bg
+      bg_way.put(0.0)
+      shell_go(bg_way, root, 1.0, SPLIT_HEADER_BG_TRANSITION_MS)
+    }
   }, at_start=false)
 
   lg::provide_dark_by(root, fn() { Some(dark_by()) })
@@ -264,7 +367,10 @@ pub fn build_split_header(
       .height(fn() { Some(SPLIT_HEADER_H + dmath::max(0.0, state.get().corner_radius)) })
       .radius(fn() { dmath::max(0.0, state.get().corner_radius) })
       .points(false)
-      .ground(fn() { split_header_bg(state.get()) })
+      .ground(fn() {
+        let _ = state.get()
+        shell_mix(bg_from.v, bg_to.v, bg_way.shown(bg))
+      })
   })
 
   let bar_h = SPLIT_HEADER_H - SPLIT_HEADER_DIVIDER_H
@@ -318,12 +424,12 @@ pub fn build_split_header(
         }, disabled=copy_disabled, fn(b : view::View, btn : headless::Button) {
           let hover_t = shell_fade_asym(b, fn() { (btn.hovered() || btn.pressed()) && !copy_disabled() })
           let _ = b.width(22.0).height(22.0).rigid().radius(5.0).center()
-            .ground(fn() { let s = state.get(); split_header_btn_wash(split_header_effective_dark(s), s.is_private, hover_t()) })
+            .ground(fn() { split_header_btn_wash(state.get(), hover_t()) })
           shell_press(b, fn() { btn.pressed() && !copy_disabled() })
           shell_focus_ring(b, fn() { btn.focus_shown() }, 5.0, dark_by=dark_by)
           let _ = shell_icon_by(b, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=12.5, color_by=fn() {
             let s = state.get()
-            if copied.get() { if split_header_effective_dark(s) { SH_COPIED_DARK } else { SH_COPIED_LIGHT } }
+            if copied.get() { split_header_copied_ink(s) }
             else { let ink = split_header_icon_ink(s); if copy_disabled() { lg::alpha(ink, 0.36) } else { ink } }
           })
         })
@@ -336,7 +442,7 @@ pub fn build_split_header(
         let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
         let _ = b.height(SPLIT_HEADER_BTN_FACE).shrink(1.0).min_width(0.0).max_width(360.0)
           .row(true).lines_up(Some(view::Along::Middle)).gap(4.0).padding((SP_4, SP_0, SP_6, SP_0)).radius(SPLIT_HEADER_BTN_R).clips(true)
-          .ground(fn() { let s = state.get(); split_header_btn_wash(split_header_effective_dark(s), s.is_private, hover_t()) })
+          .ground(fn() { split_header_btn_wash(state.get(), hover_t()) })
         shell_press(b, fn() { btn.pressed() }, sink=0.015)
         shell_focus_ring(b, fn() { btn.focus_shown() }, SPLIT_HEADER_BTN_R, dark_by=dark_by)
         b.show(fn() { split_header_url_insecure(state.get()) }, at_once=true, fn(warn : view::View) {
@@ -348,7 +454,7 @@ pub fn build_split_header(
             .words(fn() { if copied.get() { "Copied" } else { split_header_url_display(state.get()).0 } }, look=view::WordsLook::of(12.5, weight=500, wrap=true, max_lines=1))
             .ink(fn() {
               let s = state.get()
-              if copied.get() { if split_header_effective_dark(s) { SH_COPIED_DARK } else { SH_COPIED_LIGHT } } else { split_header_primary_ink(s) }
+              if copied.get() { split_header_copied_ink(s) } else { split_header_primary_ink(s) }
             })
             .allow_ellipsis(true)
         })

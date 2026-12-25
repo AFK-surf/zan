@@ -36,6 +36,16 @@ fn sh_jv_double_opt(m : json::JsonValue, key : String) -> Option[Double] {
   }
 }
 
+fn sh_jv_page_bg_opt(m : json::JsonValue, key : String) -> Option[Int64] {
+  match json::obj_get(m, key) {
+    Some(json::JsonValue::JInt(n)) => {
+      let v = n.to_int64()
+      if v >= 0L && v <= 0xFFFFFFL { Some((v << 8) | 0xFFL) } else { None }
+    }
+    _ => None
+  }
+}
+
 /// Decodes a flat JSON snapshot (or `{"splitHeader":{...}}`) for `kind = "split_header"`.
 pub fn parse_split_header_json(raw : String) -> Option[shell_ui::SplitHeaderState] {
   match json::parse(raw) {
@@ -62,6 +72,7 @@ pub fn parse_split_header_json(raw : String) -> Option[shell_ui::SplitHeaderStat
         is_private: jv_bool(m, "isPrivate", jv_bool(m, "isOffTheRecord", false)),
         corner_radius: sh_jv_double_opt(m, "cornerRadius").unwrap_or(empty.corner_radius),
         pane_drag: jv_bool(m, "paneDragV1", false),
+        page_bg: sh_jv_page_bg_opt(m, "pageBg"),
       })
     }
     _ => None

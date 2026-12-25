@@ -1,6 +1,7 @@
 #include "chrome/browser/ui/zan/zan_invar_split_header.h"
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -13,7 +14,10 @@
 #include "base/memory/raw_ptr.h"
 #include "base/no_destructor.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/bind_post_task.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -23,14 +27,25 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_pane_drag.h"
+#include "chrome/browser/ui/zan/zan_split_header_color_policy.h"
 #include "chrome/browser/ui/zan/zan_split_header_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "components/tabs/public/split_tab_data.h"
 #include "components/tabs/public/tab_interface.h"
+#include "components/viz/common/frame_sinks/copy_output_result.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_widget_host.h"
+#include "content/public/browser/render_widget_host_observer.h"
+#include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_observer.h"
+#include "third_party/blink/public/common/input/web_input_event.h"
+#include "third_party/blink/public/common/input/web_keyboard_event.h"
+#include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/base/clipboard/clipboard_buffer.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
@@ -65,7 +80,11 @@ std::vector<ZanInvarSplitHeader*>& LiveHeaders() {
   return *headers;
 }
 
-class ZanInvarSplitHeader final : public views::View {
+class ZanInvarSplitHeader final
+    : public views::View,
+      public content::WebContentsObserver,
+      public content::RenderWidgetHost::InputEventObserver,
+      public content::RenderWidgetHostObserver {
   METADATA_HEADER(ZanInvarSplitHeader, views::View)
 
  public:
@@ -92,7 +111,8 @@ class ZanInvarSplitHeader final : public views::View {
 
   bool UpdateState(content::WebContents* wc, bool is_in_split, bool is_active) {
     const bool was_visible = GetVisible() && mounted();
-    if (wc != web_contents_.get()) EndPaneDrag();
+    const bool wc_changed = web_contents_.get() != wc;
+    if (wc_changed) EndPaneDrag();
     web_contents_ = wc ? wc->GetWeakPtr() : nullptr;
     is_active_ = is_active;
     if (!browser_ || !is_in_split || !IsShellEnabled() || !GetWidget()) {
@@ -105,16 +125,23 @@ class ZanInvarSplitHeader final : public views::View {
       return was_visible;
     }
     SetVisible(true);
+    if (wc_changed || web_contents() != wc) {
+      BindWebContentsForSampling(wc);
+    }
     Push();
     return !was_visible;
   }
 
   void ApplyThemeAndRefresh(base::WeakPtr<ZanInvarSidebar> sidebar,
                             bool dark_mode, bool is_private) {
+    const bool dark_changed = dark_mode_ != dark_mode;
     sidebar_ = std::move(sidebar);
     dark_mode_ = dark_mode;
     is_private_ = is_private;
-    if (mounted() && GetVisible()) Push();
+    if (mounted() && GetVisible()) {
+      Push();
+      if (dark_changed) ScheduleSample(kSplitHeaderNavSampleMs);
+    }
   }
 
   void SetTopCorners(const gfx::RoundedCornersF& top_radii) {
@@ -148,9 +175,89 @@ class ZanInvarSplitHeader final : public views::View {
   void RemovedFromWidget() override { Release(); views::View::RemovedFromWidget(); }
   void VisibilityChanged(views::View* from, bool visible) override {
     views::View::VisibilityChanged(from, visible);
-    if (visible) Sync();
+    if (visible) {
+      Sync();
+      if (mounted() && (!sampled_bg_.has_value() || sample_dirty_)) {
+        ScheduleSample(kSplitHeaderThemeSampleMs);
+      }
+    } else {
+      CancelSampling();
+    }
   }
-  void Layout(PassKey) override { LayoutSuperclass<views::View>(this); Sync(); }
+  void Layout(PassKey) override {
+    LayoutSuperclass<views::View>(this);
+    const gfx::Size sz = size();
+    const bool resized = sz != last_layout_size_;
+    last_layout_size_ = sz;
+    Sync();
+    if (resized && mounted() && GetVisible() && !sz.IsEmpty()) {
+      ScheduleSample(kSplitHeaderResizeSettleMs);
+    }
+  }
+
+  // content::WebContentsObserver (pure event-driven triggers; zero polling):
+  void DidFirstVisuallyNonEmptyPaint() override { ScheduleSample(0); }
+  void DidFinishLoad(content::RenderFrameHost* rfh, const GURL&) override {
+    if (rfh && rfh->IsInPrimaryMainFrame()) {
+      ScheduleSample(kSplitHeaderLoadSettleMs);
+    }
+  }
+  void DidFinishNavigation(content::NavigationHandle* handle) override {
+    if (handle && handle->IsInPrimaryMainFrame() && handle->HasCommitted()) {
+      ScheduleSample(kSplitHeaderNavSampleMs);
+    }
+  }
+  void DidChangeThemeColor() override { ScheduleSample(kSplitHeaderThemeSampleMs); }
+  void OnBackgroundColorChanged() override { ScheduleSample(kSplitHeaderThemeSampleMs); }
+  void DidChangeVerticalScrollDirection(viz::VerticalScrollDirection) override {
+    ScheduleSample(kSplitHeaderScrollSettleMs);
+  }
+  void RenderFrameHostChanged(content::RenderFrameHost*,
+                              content::RenderFrameHost*) override {
+    RebindRwhObserver();
+  }
+  void RenderViewReady() override { RebindRwhObserver(); }
+  void WebContentsDestroyed() override {
+    DetachRwhObserver();
+    CancelSampling();
+    sampled_bg_.reset();
+  }
+
+  // content::RenderWidgetHost::InputEventObserver:
+  void OnInputEvent(const content::RenderWidgetHost&,
+                    const blink::WebInputEvent& event,
+                    InputEventSource) override {
+    switch (event.GetType()) {
+      case blink::WebInputEvent::Type::kMouseWheel:
+      case blink::WebInputEvent::Type::kGestureScrollUpdate:
+      case blink::WebInputEvent::Type::kGestureScrollEnd:
+        ScheduleSample(kSplitHeaderScrollSettleMs);
+        break;
+      case blink::WebInputEvent::Type::kGestureFlingStart:
+        ScheduleSample(kSplitHeaderSmoothScrollSettleMs);
+        break;
+      case blink::WebInputEvent::Type::kMouseUp:
+        // Covers scrollbar release, in-page anchor jumps, SPA theme toggles, and
+        // click-triggered smooth scrolls with zero idle/video overhead.
+        ScheduleSample(kSplitHeaderSmoothScrollSettleMs);
+        break;
+      case blink::WebInputEvent::Type::kRawKeyDown:
+      case blink::WebInputEvent::Type::kKeyDown:
+        if (IsSplitHeaderScrollKeyCode(
+                static_cast<const blink::WebKeyboardEvent&>(event)
+                    .windows_key_code)) {
+          ScheduleSample(kSplitHeaderSmoothScrollSettleMs);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  // content::RenderWidgetHostObserver:
+  void RenderWidgetHostDestroyed(content::RenderWidgetHost* rwh) override {
+    if (rwh == observed_rwh_) DetachRwhObserver();
+  }
 
   // The held pane's tab leaves the Split View next: the pane that stays is the
   // one to show then.
@@ -352,6 +459,7 @@ class ZanInvarSplitHeader final : public views::View {
 
   void Release() {
     EndPaneDrag();
+    ResetSampling();
     if (!mounted()) return;
     carried_ = false;
     const int id = std::exchange(surface_, -1);
@@ -393,6 +501,7 @@ class ZanInvarSplitHeader final : public views::View {
     const bool was_visible = GetVisible();
     Release();
     if (was_visible && Mount()) {
+      BindWebContentsForSampling(web_contents_.get());
       Sync();
       Push();
     } else {
@@ -419,6 +528,9 @@ class ZanInvarSplitHeader final : public views::View {
     snap.Set("paneDragV1", true);
     snap.Set("cornerRadius", static_cast<double>(
         top_radii_.upper_left() > 0.0f ? top_radii_.upper_left() : 8.0f));
+    if (sampled_bg_.has_value()) {
+      snap.Set("pageBg", static_cast<int>(*sampled_bg_));
+    }
     if (wc && browser_->GetTabStripModel()) {
       const int idx = browser_->GetTabStripModel()->GetIndexOfWebContents(wc);
       if (idx != TabStripModel::kNoTab) {
@@ -426,8 +538,11 @@ class ZanInvarSplitHeader final : public views::View {
           snap.Set("tabId", static_cast<int>(tab->GetHandle().raw_value()));
       }
     }
-    stand_in_->layer()->AsSolidColor()->SetColor(SkColor4f::FromColor(
-        SplitHeaderGround(is_active_, dark_mode_, is_private_)));
+    const SkColor stand_in_color = sampled_bg_.has_value()
+        ? (0xFF000000u | *sampled_bg_)
+        : SplitHeaderGround(is_active_, dark_mode_, is_private_);
+    stand_in_->layer()->AsSolidColor()->SetColor(
+        SkColor4f::FromColor(stand_in_color));
     auto json = base::WriteJson(snap);
     if (!json || *json == last_) return;
     last_ = *json;
@@ -539,11 +654,146 @@ class ZanInvarSplitHeader final : public views::View {
     }
   }
 
+  void ResetSampling() {
+    DetachRwhObserver();
+    Observe(nullptr);
+    CancelSampling();
+    sampled_bg_.reset();
+    last_layout_size_ = gfx::Size();
+  }
+
+  void BindWebContentsForSampling(content::WebContents* wc) {
+    DetachRwhObserver();
+    CancelSampling();
+    sampled_bg_.reset();
+    Observe(wc);
+    RebindRwhObserver();
+    if (wc && mounted() && GetVisible()) {
+      ScheduleSample(kSplitHeaderThemeSampleMs);
+    }
+  }
+
+  void DetachRwhObserver() {
+    if (!observed_rwh_) return;
+    observed_rwh_->RemoveInputEventObserver(this);
+    observed_rwh_->RemoveObserver(this);
+    observed_rwh_ = nullptr;
+  }
+
+  void RebindRwhObserver() {
+    DetachRwhObserver();
+    content::WebContents* wc = web_contents();
+    if (!wc || wc->IsBeingDestroyed()) return;
+    content::RenderWidgetHostView* view = wc->GetRenderWidgetHostView();
+    content::RenderWidgetHost* rwh = view ? view->GetRenderWidgetHost() : nullptr;
+    if (!rwh) return;
+    observed_rwh_ = rwh;
+    observed_rwh_->AddInputEventObserver(this);
+    observed_rwh_->AddObserver(this);
+  }
+
+  void CancelSampling() {
+    sample_timer_.Stop();
+    ++sample_seq_;
+    sample_in_flight_ = false;
+  }
+
+  void ScheduleSample(int delay_ms) {
+    if (!mounted() || !GetVisible()) {
+      sample_dirty_ = true;
+      return;
+    }
+    if (!observed_rwh_) RebindRwhObserver();
+    const int64_t now_ms =
+        (base::TimeTicks::Now() - base::TimeTicks()).InMilliseconds();
+    const int64_t last_ms =
+        last_sample_time_.is_null()
+            ? 0
+            : (last_sample_time_ - base::TimeTicks()).InMilliseconds();
+    const int effective_ms =
+        PlanSplitHeaderSampleDelayMs(now_ms, last_ms, delay_ms);
+    sample_dirty_ = false;
+    sample_timer_.Start(
+        FROM_HERE, base::Milliseconds(effective_ms),
+        base::BindOnce(&ZanInvarSplitHeader::RunSample, weak_.GetWeakPtr()));
+  }
+
+  void RunSample() {
+    if (sample_in_flight_) {
+      if (!last_sample_time_.is_null() &&
+          (base::TimeTicks::Now() - last_sample_time_).InMilliseconds() >=
+              kSplitHeaderInFlightStaleMs) {
+        sample_in_flight_ = false;
+        ++sample_seq_;
+      } else {
+        sample_dirty_ = true;
+        return;
+      }
+    }
+    content::WebContents* wc = web_contents();
+    views::Widget* widget = GetWidget();
+    const bool has_wc = wc && !wc->IsBeingDestroyed();
+    const bool ok = ShouldSampleSplitHeader(
+        mounted(), GetVisible(), widget && widget->IsVisible(),
+        widget && widget->IsMinimized(), has_wc,
+        has_wc && IsEmptyPlaceholderTab(wc),
+        has_wc && wc->WasDiscarded(),
+        has_wc && wc->IsCrashed(), sample_in_flight_);
+    if (!ok) return;
+
+    content::RenderWidgetHostView* view = wc->GetRenderWidgetHostView();
+    if (!view || !view->IsSurfaceAvailableForCopy()) return;
+    const gfx::Rect bounds = view->GetViewBounds();
+    const SplitHeaderSampleRect plan =
+        PlanSplitHeaderSampleRect(bounds.width(), bounds.height());
+    if (plan.empty()) return;
+
+    sample_in_flight_ = true;
+    last_sample_time_ = base::TimeTicks::Now();
+    const uint64_t seq = ++sample_seq_;
+    view->CopyFromSurface(
+        gfx::Rect(plan.x, plan.y, plan.w, plan.h),
+        gfx::Size(kSplitHeaderSampleWidth, kSplitHeaderSampleHeight),
+        base::Milliseconds(kSplitHeaderCaptureTimeoutMs),
+        base::BindPostTaskToCurrentDefault(base::BindOnce(
+            &ZanInvarSplitHeader::OnSampled, weak_.GetWeakPtr(), seq)));
+  }
+
+  void OnSampled(uint64_t seq, const content::CopyFromSurfaceResult& result) {
+    if (seq != sample_seq_) return;
+    sample_in_flight_ = false;
+    const bool rerun = std::exchange(sample_dirty_, false);
+    if (result.has_value()) {
+      const SkBitmap& bmp = result->bitmap;
+      if (!bmp.drawsNothing() && bmp.width() > 0 && bmp.height() > 0 &&
+          bmp.width() <= kSplitHeaderSampleWidth * 2 &&
+          bmp.height() <= kSplitHeaderSampleHeight * 2) {
+        std::array<uint32_t, kSplitHeaderSampleMaxPixels> pixels{};
+        size_t count = 0;
+        for (int y = 0; y < bmp.height() && count < pixels.size(); ++y) {
+          for (int x = 0; x < bmp.width() && count < pixels.size(); ++x) {
+            pixels[count++] = static_cast<uint32_t>(bmp.getColor(x, y));
+          }
+        }
+        const auto color = ExtractSplitHeaderColor(
+            std::span<const uint32_t>(pixels.data(), count));
+        if (color.has_value() && ShouldAcceptSampledColor(sampled_bg_, *color)) {
+          sampled_bg_ = *color;
+          Push();
+        }
+      }
+    }
+    if (rerun && mounted() && GetVisible()) {
+      ScheduleSample(kSplitHeaderScrollSettleMs);
+    }
+  }
+
   base::WeakPtr<BrowserWindowInterface> browser_;
   base::WeakPtr<ZanInvarSidebar> sidebar_;
   base::WeakPtr<content::WebContents> web_contents_;
   // Under a native header: its ground, for while it is away (SetCarried).
   raw_ptr<views::View> stand_in_;
+  raw_ptr<content::RenderWidgetHost> observed_rwh_ = nullptr;
   raw_ptr<views::NativeViewHost> host_;
   raw_ptr<views::View> anchor_;
   raw_ptr<ZanInvarLoader> loader_ = nullptr;
@@ -553,6 +803,12 @@ class ZanInvarSplitHeader final : public views::View {
 #endif
   int surface_ = -1;
   bool is_active_ = true, dark_mode_ = false, is_private_ = false;
+  bool sample_in_flight_ = false, sample_dirty_ = false;
+  uint64_t sample_seq_ = 0;
+  base::TimeTicks last_sample_time_;
+  base::OneShotTimer sample_timer_;
+  std::optional<uint32_t> sampled_bg_;
+  gfx::Size last_layout_size_;
   gfx::RoundedCornersF top_radii_;
   // The pane drag this header's grip began, and whether its pane is part of one.
   std::unique_ptr<ZanPaneDrag> drag_;

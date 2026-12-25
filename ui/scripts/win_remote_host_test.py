@@ -2367,6 +2367,7 @@ struct SplitHeaderHarness {
   void EndPaneDrag() {}
   uint64_t Key() const { return 1; }
   views::Widget* GetWidget() { return &w; }
+  void ResetSampling() {}
 """
             + split_rel_src
             + r"""
