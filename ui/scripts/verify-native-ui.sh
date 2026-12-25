@@ -62,6 +62,87 @@ if [ "${1:-}" = "--leak-long-not-due" ]; then
   exit 0
 fi
 
+# Resolve leak-gate tiering and self-check policy from env overrides, GitHub event, and git diff against origin/main.
+# Kept above toolchain/Darwin setup so `--print-leak-policy` can query the single source of truth without building.
+resolve_leak_gate_policy() {
+  LEAK_LONG="${ZAN_LEAK_LONG:-}"
+  local base="" has_base=""
+  if [ -z "$LEAK_LONG" ] || { [ -z "${ZAN_LEAK_SELF_CHECK:-}" ] && [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]; }; then
+    if base="$(git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null)"; then
+      has_base=1
+    else
+      has_base=0
+    fi
+  fi
+  if [ -z "$LEAK_LONG" ]; then
+    if [ "$has_base" = "1" ]; then
+      if leak_long_due "$base"; then LEAK_LONG=1; else LEAK_LONG=0; fi
+    else
+      echo "leak gate: what this branch changes cannot be told (no merge base with origin/main), so the long form runs" >&2
+      LEAK_LONG=1
+    fi
+  fi
+  if [ "$LEAK_LONG" != "0" ] && [ "$LEAK_LONG" != "1" ]; then
+    echo "ERROR: ZAN_LEAK_LONG=$LEAK_LONG is not 0 or 1" >&2
+    exit 1
+  fi
+
+  LEAK_SELF_CHECK="${ZAN_LEAK_SELF_CHECK:-}"
+  LEAK_SELF_CHECK_REASON=""
+  if [ -z "$LEAK_SELF_CHECK" ]; then
+    if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+      LEAK_SELF_CHECK=1
+    elif [ "$has_base" = "1" ]; then
+      if leak_self_check_due "$base"; then
+        LEAK_SELF_CHECK=1
+      else
+        LEAK_SELF_CHECK=0
+        LEAK_SELF_CHECK_REASON="no leak-gate script changes since origin/main; set ZAN_LEAK_SELF_CHECK=1 to force"
+      fi
+    elif [ "$LEAK_LONG" = "1" ]; then
+      LEAK_SELF_CHECK=1
+    else
+      LEAK_SELF_CHECK=0
+      LEAK_SELF_CHECK_REASON="LEAK_LONG=0 and no origin/main merge-base; set ZAN_LEAK_SELF_CHECK=1 to force"
+    fi
+  elif [ "$LEAK_SELF_CHECK" = "0" ]; then
+    LEAK_SELF_CHECK_REASON="ZAN_LEAK_SELF_CHECK=0"
+  elif [ "$LEAK_SELF_CHECK" != "1" ]; then
+    echo "ERROR: ZAN_LEAK_SELF_CHECK=$LEAK_SELF_CHECK is not 0 or 1" >&2
+    exit 1
+  fi
+
+  LEAK_GATE="${ZAN_LEAK_GATE:-}"
+  LEAK_GATE_SKIP_REASON=""
+  if [ -z "$LEAK_GATE" ]; then
+    case "${GITHUB_EVENT_NAME:-}" in
+      pull_request|merge_group|push)
+        LEAK_GATE="$LEAK_LONG"
+        if [ "$LEAK_GATE" = "0" ]; then
+          LEAK_GATE_SKIP_REASON="LEAK_LONG=0; set ZAN_LEAK_GATE=1 to force"
+        fi
+        ;;
+      *)
+        LEAK_GATE=1
+        ;;
+    esac
+  elif [ "$LEAK_GATE" = "0" ]; then
+    LEAK_GATE_SKIP_REASON="ZAN_LEAK_GATE=0"
+  elif [ "$LEAK_GATE" != "1" ]; then
+    echo "ERROR: ZAN_LEAK_GATE=$LEAK_GATE is not 0 or 1" >&2
+    exit 1
+  fi
+}
+
+if [ "${1:-}" = "--print-leak-policy" ]; then
+  if [ -n "${2:-}" ]; then
+    ROOT="$2"
+  fi
+  resolve_leak_gate_policy
+  printf 'LEAK_SELF_CHECK=%s LEAK_GATE=%s LEAK_LONG=%s\n' "$LEAK_SELF_CHECK" "$LEAK_GATE" "$LEAK_LONG"
+  exit 0
+fi
+
 # With PIONC unset, use the toolchain bootstrapped for the pinned PION_REV when it is on this
 # machine (~/.cache/shelf/pion-<rev>/out), so a stale `pionc` on PATH is never picked up silently.
 if [ -z "${PIONC:-}" ]; then
@@ -614,75 +695,6 @@ PY
   #    ZAN_LEAK_GATE (0 or 1) overrides whether phys_footprint measurement runs; when unset, pull_request/merge_group/push
   #    default to LEAK_LONG (skipping noisy short-only VM runs on routine UI changes while still compiling
   #    appkit_leak_gate.m), while schedule, workflow_dispatch (including release.yml), and local runs default to 1.
-  resolve_leak_gate_policy() {
-    LEAK_LONG="${ZAN_LEAK_LONG:-}"
-    local base="" has_base=""
-    if [ -z "$LEAK_LONG" ] || { [ -z "${ZAN_LEAK_SELF_CHECK:-}" ] && [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]; }; then
-      if base="$(git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null)"; then
-        has_base=1
-      else
-        has_base=0
-      fi
-    fi
-    if [ -z "$LEAK_LONG" ]; then
-      if [ "$has_base" = "1" ]; then
-        if leak_long_due "$base"; then LEAK_LONG=1; else LEAK_LONG=0; fi
-      else
-        echo "leak gate: what this branch changes cannot be told (no merge base with origin/main), so the long form runs" >&2
-        LEAK_LONG=1
-      fi
-    fi
-    if [ "$LEAK_LONG" != "0" ] && [ "$LEAK_LONG" != "1" ]; then
-      echo "ERROR: ZAN_LEAK_LONG=$LEAK_LONG is not 0 or 1" >&2
-      exit 1
-    fi
-
-    LEAK_SELF_CHECK="${ZAN_LEAK_SELF_CHECK:-}"
-    LEAK_SELF_CHECK_REASON=""
-    if [ -z "$LEAK_SELF_CHECK" ]; then
-      if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
-        LEAK_SELF_CHECK=1
-      elif [ "$has_base" = "1" ]; then
-        if leak_self_check_due "$base"; then
-          LEAK_SELF_CHECK=1
-        else
-          LEAK_SELF_CHECK=0
-          LEAK_SELF_CHECK_REASON="no leak-gate script changes since origin/main; set ZAN_LEAK_SELF_CHECK=1 to force"
-        fi
-      elif [ "$LEAK_LONG" = "1" ]; then
-        LEAK_SELF_CHECK=1
-      else
-        LEAK_SELF_CHECK=0
-        LEAK_SELF_CHECK_REASON="LEAK_LONG=0 and no origin/main merge-base; set ZAN_LEAK_SELF_CHECK=1 to force"
-      fi
-    elif [ "$LEAK_SELF_CHECK" = "0" ]; then
-      LEAK_SELF_CHECK_REASON="ZAN_LEAK_SELF_CHECK=0"
-    elif [ "$LEAK_SELF_CHECK" != "1" ]; then
-      echo "ERROR: ZAN_LEAK_SELF_CHECK=$LEAK_SELF_CHECK is not 0 or 1" >&2
-      exit 1
-    fi
-
-    LEAK_GATE="${ZAN_LEAK_GATE:-}"
-    LEAK_GATE_SKIP_REASON=""
-    if [ -z "$LEAK_GATE" ]; then
-      case "${GITHUB_EVENT_NAME:-}" in
-        pull_request|merge_group|push)
-          LEAK_GATE="$LEAK_LONG"
-          if [ "$LEAK_GATE" = "0" ]; then
-            LEAK_GATE_SKIP_REASON="LEAK_LONG=0; set ZAN_LEAK_GATE=1 to force"
-          fi
-          ;;
-        *)
-          LEAK_GATE=1
-          ;;
-      esac
-    elif [ "$LEAK_GATE" = "0" ]; then
-      LEAK_GATE_SKIP_REASON="ZAN_LEAK_GATE=0"
-    elif [ "$LEAK_GATE" != "1" ]; then
-      echo "ERROR: ZAN_LEAK_GATE=$LEAK_GATE is not 0 or 1" >&2
-      exit 1
-    fi
-  }
   resolve_leak_gate_policy
 
   # On non-main GitHub Actions PR/MQ/dispatch Darwin runs (where pion-cas is never saved), APFS CoW-clone
