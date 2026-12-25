@@ -2,12 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { ENGINE_INPUTS } from "./engine-build-id.mjs";
 import {
+  ALLOWED_REVIEW_SEATS,
   EXTRA_SENSITIVE_PATHS,
   SENSITIVE_PATHS,
+  isAllowedReviewSeat,
   isSensitivePath,
   isValidIsoUtcTimestamp,
   parseVerdictLines,
   parseVerdictMetadata,
+  validateReviewSeat,
   verifyEnginePrApproval,
 } from "./verify-engine-pr-approval.mjs";
 
@@ -885,20 +888,20 @@ test("13. comment APPROVE requires auditable Review seat and ISO-8601 UTC Verdic
   assert.equal(isValidIsoUtcTimestamp("2026-13-01T00:00:00Z"), false);
   assert.equal(isValidIsoUtcTimestamp("not-a-timestamp"), false);
 
-  assert.deepEqual(parseVerdictMetadata("- **Review seat**: Opus 4.7\n- **Verdict UTC**: `2026-12-24T02:05Z`"), {
+  assert.deepEqual(parseVerdictMetadata("- **Review seat**: claude-fable-5-2\n- **Verdict UTC**: `2026-12-24T02:05Z`"), {
     valid: true,
-    reviewSeat: "Opus 4.7",
+    reviewSeat: "claude-fable-5-2",
     verdictUtc: "2026-12-24T02:05Z",
     missing: [],
   });
   for (const [label, body] of [
-    ["plain label + **bold** value", "Review seat: **QA**\nVerdict UTC: **2026-12-24T02:05Z**"],
-    ["plain label + __bold__ value", "Review seat: __QA__\nVerdict UTC: __2026-12-24T02:05Z__"],
-    ["bold label + **bold** value", "**Review seat:** **QA**\n**Verdict UTC:** **2026-12-24T02:05Z**"],
+    ["plain label + **bold** value", "Review seat: **gpt-6.3-astra**\nVerdict UTC: **2026-12-24T02:05Z**"],
+    ["plain label + __bold__ value", "Review seat: __gpt-6.3-astra__\nVerdict UTC: __2026-12-24T02:05Z__"],
+    ["bold label + **bold** value", "**Review seat:** **gpt-6.3-astra**\n**Verdict UTC:** **2026-12-24T02:05Z**"],
   ]) {
     assert.deepEqual(
       parseVerdictMetadata(body),
-      { valid: true, reviewSeat: "QA", verdictUtc: "2026-12-24T02:05Z", missing: [] },
+      { valid: true, reviewSeat: "gpt-6.3-astra", verdictUtc: "2026-12-24T02:05Z", missing: [] },
       label,
     );
   }
@@ -944,10 +947,10 @@ test("13. comment APPROVE requires auditable Review seat and ISO-8601 UTC Verdic
   // Positive cases: Markdown bold, list, plain key-value, HH:MMZ and HH:MM:SSZ, plus review body.
   const validFormats = [
     ["markdown bold list + HH:MM:SSZ", `- **Review seat**: Neon (High)\n- **Verdict UTC**: 2026-12-24T02:05:11Z\n\nAPPROVE ${PR_HEAD_A}`],
-    ["plain list + HH:MMZ", `- Review seat: Codex 5.4\n- Verdict UTC: 2026-12-24T02:05Z\nAPPROVE ${PR_HEAD_A}`],
-    ["plain lines + backticks", `Review seat: \`Opus\`\nVerdict UTC: \`2026-12-24T02:05:11Z\`\nAPPROVE ${PR_HEAD_A}`],
-    ["colon inside bold", `* **Review seat:** Carbon\n* **Verdict UTC:** 2026-12-24T02:05Z\nAPPROVE ${PR_HEAD_A}`],
-    ["plain label + bold value", `Review seat: **QA**\nVerdict UTC: **2026-12-24T02:05Z**\nAPPROVE ${PR_HEAD_A}`],
+    ["plain list + HH:MMZ", `- Review seat: codex/gpt-6.3-astra\n- Verdict UTC: 2026-12-24T02:05Z\nAPPROVE ${PR_HEAD_A}`],
+    ["plain lines + backticks", `Review seat: \`claude-fable-5-2\`\nVerdict UTC: \`2026-12-24T02:05:11Z\`\nAPPROVE ${PR_HEAD_A}`],
+    ["colon inside bold", `* **Review seat:** gemini-4-neon\n* **Verdict UTC:** 2026-12-24T02:05Z\nAPPROVE ${PR_HEAD_A}`],
+    ["plain label + bold value", `Review seat: **agy/gemini-4-neon (high)**\nVerdict UTC: **2026-12-24T02:05Z**\nAPPROVE ${PR_HEAD_A}`],
   ];
 
   for (const [label, body] of validFormats) {
@@ -1032,5 +1035,117 @@ test("13. comment APPROVE requires auditable Review seat and ISO-8601 UTC Verdic
     });
 
     assert.equal(result.ok, true);
+  }
+});
+
+test("14. Review seat allowlist only accepts astra/neon/fable and rejects deepseek/ds/opus/hydrogen and hybrid bypasses", async () => {
+  const api = "https://api.github.com/repos/AFK-surf/zan";
+  assert.deepEqual(ALLOWED_REVIEW_SEATS, ["astra", "neon", "fable"]);
+
+  const validSeats = [
+    "claude-fable-5-2",
+    "gpt-6.3-astra",
+    "gemini-4-neon",
+    "agy/gemini-4-neon (high)",
+    "codex/gpt-6.3-astra",
+    "Neon (High)",
+    "FABLE",
+  ];
+  for (const seat of validSeats) {
+    assert.equal(isAllowedReviewSeat(seat), true, `expected allowed: ${seat}`);
+    assert.equal(validateReviewSeat(seat).valid, true, `expected valid: ${seat}`);
+
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 1401, state: "open" }],
+      [`${api}/pulls/1401`]: { number: 1401, head: { sha: PR_HEAD_A }, changed_files: 1 },
+      [`${api}/pulls/1401/files?per_page=100`]: [{ filename: "engine/scripts/verify-engine-pr-approval.mjs" }],
+      [`${api}/issues/1401/comments?per_page=100`]: [
+        {
+          id: 1,
+          user: { login: "bot-reviewer" },
+          created_at: "2026-12-25T12:00:00Z",
+          body: withMeta(`APPROVE ${PR_HEAD_A}`, { seat }),
+        },
+      ],
+      [`${api}/pulls/1401/reviews?per_page=100`]: [],
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1401-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      gitImpl: createFakeGit({ diffFiles: ["engine/scripts/verify-engine-pr-approval.mjs"], commits: [COMMIT_1] }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, true, `expected end-to-end approval for seat: ${seat}`);
+    assert.equal(result.checkedPrs[0].match.metadata?.reviewSeat, seat);
+  }
+
+  const invalidSeats = [
+    ["dsh/deepseek-v4-pro", /only astra \/ neon \/ fable are allowed/],
+    ["deepseek-v4", /only astra \/ neon \/ fable are allowed/],
+    ["claude-opus-5-6", /only astra \/ neon \/ fable are allowed/],
+    ["gemini-4-hydrogen", /only astra \/ neon \/ fable are allowed/],
+    ["deepseek-fable", /banned model/],
+    ["dsh/fable", /banned model/],
+    ["ds/neon", /banned model/],
+    ["dsv4-astra", /banned model/],
+    ["claude-opus-5-6 + claude-fable-5-2", /banned model/],
+    ["gemini-4-hydrogen / gemini-4-neon", /banned model/],
+    ["claude-sonnet-4", /banned model/],
+    ["claude-haiku-4", /banned model/],
+    ["gemini-2.5-flash", /banned model/],
+    ["", /empty/],
+    ["   ", /empty/],
+    ["fabled-reviewer", /only astra \/ neon \/ fable are allowed/],
+    ["unknown-model", /only astra \/ neon \/ fable are allowed/],
+  ];
+
+  for (const [seat, expectedPattern] of invalidSeats) {
+    const check = validateReviewSeat(seat);
+    assert.equal(check.valid, false, `expected rejected: ${JSON.stringify(seat)}`);
+    assert.match(check.reason, expectedPattern, `unexpected reason for ${JSON.stringify(seat)}: ${check.reason}`);
+
+    const { fetchImpl } = createRouterFetch({
+      [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 1402, state: "open" }],
+      [`${api}/pulls/1402`]: { number: 1402, head: { sha: PR_HEAD_A }, changed_files: 1 },
+      [`${api}/pulls/1402/files?per_page=100`]: [{ filename: "engine/scripts/verify-engine-pr-approval.mjs" }],
+      [`${api}/issues/1402/comments?per_page=100`]: [
+        {
+          id: 2,
+          user: { login: "bot-reviewer" },
+          created_at: "2026-12-25T12:00:00Z",
+          body: withMeta(`APPROVE ${PR_HEAD_A}`, { seat }),
+        },
+      ],
+      [`${api}/pulls/1402/reviews?per_page=100`]: [],
+    });
+
+    const result = await verifyEnginePrApproval({
+      repo: "/fake/repo",
+      base: BASE_SHA,
+      head: HEAD_SHA,
+      ref: "refs/heads/gh-readonly-queue/main/pr-1402-deadbeef",
+      githubRepo: "AFK-surf/zan",
+      token: "test-token",
+      gitImpl: createFakeGit({ diffFiles: ["engine/scripts/verify-engine-pr-approval.mjs"], commits: [COMMIT_1] }),
+      fetchImpl,
+      sleepImpl: NOOP_SLEEP,
+    });
+
+    assert.equal(result.ok, false, `expected end-to-end rejection for seat: ${JSON.stringify(seat)}`);
+    assert.match(result.failures[0].reason, /Review seat/, `failure reason should mention Review seat for ${JSON.stringify(seat)}`);
+    if (seat.trim()) {
+      assert.match(
+        result.failures[0].reason,
+        /only astra \/ neon \/ fable are allowed/,
+        `failure reason should state allowlist for ${JSON.stringify(seat)}`,
+      );
+    }
   }
 });
