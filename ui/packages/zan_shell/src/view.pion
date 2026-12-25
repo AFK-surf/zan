@@ -2249,10 +2249,28 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
   build_media_bar(sb, store)
 }
 
-/// A ready update's quiet mark on the `...` button: a 6pt dot in its top right corner, in the Space's color (the ink
-/// on Paper), over the glyph and taking no press (the button's whole face stays its own).
+/// A ready update's quiet mark on the `...` button.
 fn zan_update_dot(b : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
-  b.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(dot : view::View) -> Unit {
+  zan_btn_dot(b, store, dark_by, fn() { store.update_status.get().state == "ready" }, "")
+}
+
+/// The Library button's mark while a download in there waits to be kept, reviewed or discarded, where that button does
+/// not lead back out of it.
+fn zan_held_dot(b : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
+  zan_btn_dot(b, store, dark_by, fn() {
+    if store.library_open.get() { return false }
+    for it in store.downloads.get().items {
+      if it.held() { return true }
+    }
+    false
+  }, "A blocked download is waiting for you")
+}
+
+/// A button's quiet mark while `shown`: a 6pt dot in its top right corner, in the Space's color (the ink on Paper),
+/// over the glyph and taking no press (the button's whole face stays its own). It says `label`, if any.
+fn zan_btn_dot(b : view::View, store : SidebarStore, dark_by : () -> Bool, shown : () -> Bool, label : String) -> Unit {
+  b.show(shown, at_once=true, fn(dot : view::View) -> Unit {
+    if label != "" { dot.says(view::Live::Is(Some(view::said(view::Role::Status, label~)))) |> ignore }
     let _ = dot
     .over(view::Live::Is(true), edges=(None, Some(3.0), Some(3.0), None))
     .width(view::Live::Is(Some(6.0)))
@@ -2870,7 +2888,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
         held_icon=Some(shell_ui::ICON_BACK),
         width_by=foot_btn_w,
-        adorn=Some(fn(b) { zan_dl_foot_progress(b, store); zan_dl_foot_catches(b, store); dl_peek(b) }))
+        adorn=Some(fn(b) { zan_dl_foot_progress(b, store); zan_held_dot(b, store, spaced.dark); zan_dl_foot_catches(b, store); dl_peek(b) }))
       // (beside it while the Library is open, as Arc's second foot button: what leads on from the section shown, its
       // glyph alone. It comes once the foot's Spaces have gone under the Library, never while they still fade: the
       // room it takes in the foot is theirs, and they would be seen laid out again by what is left as they go. As
