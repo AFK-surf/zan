@@ -219,6 +219,30 @@ void TestAllPermutationsOfSizeFive() {
   assert(count == 120);
 }
 
+void TestShouldRequestHostFocusOnRemoteAxFocus() {
+  using zan::RemoteAxRole;
+  using zan::ShouldRequestHostFocusOnRemoteAxFocus;
+
+  // Sidebar (`forward_shortcuts == true`): only editable TextFields request
+  // host Views focus on UIA SetFocus; non-editable buttons (e.g. Zan Menu)
+  // forward `"focus"` to the remote tree without stealing webpage focus.
+  assert(!ShouldRequestHostFocusOnRemoteAxFocus(/*forward_shortcuts=*/true,
+                                                RemoteAxRole::kButton));
+  assert(!ShouldRequestHostFocusOnRemoteAxFocus(/*forward_shortcuts=*/true,
+                                                RemoteAxRole::kTab));
+  assert(!ShouldRequestHostFocusOnRemoteAxFocus(/*forward_shortcuts=*/true,
+                                                RemoteAxRole::kMenuItem));
+  assert(ShouldRequestHostFocusOnRemoteAxFocus(/*forward_shortcuts=*/true,
+                                               RemoteAxRole::kTextField));
+
+  // Overlays/dialogs (`forward_shortcuts == false`): all focusable controls
+  // request host Views focus.
+  assert(ShouldRequestHostFocusOnRemoteAxFocus(/*forward_shortcuts=*/false,
+                                               RemoteAxRole::kButton));
+  assert(ShouldRequestHostFocusOnRemoteAxFocus(/*forward_shortcuts=*/false,
+                                               RemoteAxRole::kTextField));
+}
+
 }  // namespace
 
 int main() {
@@ -229,5 +253,6 @@ int main() {
   TestReorderUsesMinimalMoves();
   TestEmptyAndMixedEdits();
   TestAllPermutationsOfSizeFive();
+  TestShouldRequestHostFocusOnRemoteAxFocus();
   return 0;
 }

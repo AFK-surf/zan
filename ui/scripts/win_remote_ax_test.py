@@ -419,6 +419,7 @@ class ZanRemoteInputViewWin {
                         std::string_view verb,
                         std::optional<std::string_view> text = std::nullopt);
 
+  bool forward_shortcuts() const { return forward_shortcuts_; }
   int32_t sid_;
   const ZanRemoteWinApi* api_;
   base::RepeatingClosure wake_;
@@ -426,6 +427,7 @@ class ZanRemoteInputViewWin {
   std::unordered_map<int32_t, raw_ptr<views::AXVirtualView>> ax_nodes_;
   int32_t focused_ax_id_ = 0;
   bool focusable_ = true;
+  bool forward_shortcuts_ = true;
   int focus_requests_ = 0;
 };
 
@@ -547,7 +549,7 @@ int main() {
   assert(sidebar->children()[3].get() == tab);
   assert(ax.active_descendant_ == edit && ax.set_active_calls_ == 1 && ax.clear_active_calls_ == 0);
 
-  // Invoke, Focus (with host RequestFocus), and SetValue actions dispatch JSON via input_ax_action + wake.
+  // Invoke, Focus (TextField requests host focus; sidebar Button does not), and SetValue actions.
   ui::AXActionData act;
   act.action = ax::mojom::Action::kDoDefault;
   assert(btn->HandleAccessibleAction(act));
@@ -559,17 +561,35 @@ int main() {
   assert(view.focus_requests_ == 1);
   assert(g_action_sid == 5 && g_action_json == R"({"id":22,"action":"focus","wid":5})" && wakes == 2);
 
+  // Sidebar Button with 'f' action must NOT steal host Views focus on UIA SetFocus,
+  // matching legacy invar win_a11y.cpp so Zan Menu Invoke -> Esc restores webpage focus.
+  std::string w_menu;
+  w_menu += row({"T", "0", "3"});
+  w_menu += row({"N", "1", "Group", "", "0", "0", "260", "500", "Sidebar", "", "", "", "", "", "", "0", "2,3,5,6,7"});
+  w_menu += row({"N", "7", "Button", "f", "8", "140", "32", "32", "Zan Menu", "", "", "", "", "", "af", "24", ""});
+  assert(tree.ApplyWireUpdate(w_menu));
+  view.SyncAxTree(tree);
+  auto* menu_btn = sidebar->children()[4].get();
+  assert(menu_btn->HandleAccessibleAction(focus_act));
+  assert(view.focus_requests_ == 1);
+  assert(g_action_sid == 5 && g_action_json == R"({"id":24,"action":"focus","wid":5})" && wakes == 3);
+  // Overlay (`forward_shortcuts_ == false`) Button still requests host Views focus.
+  view.forward_shortcuts_ = false;
+  assert(menu_btn->HandleAccessibleAction(focus_act));
+  assert(view.focus_requests_ == 2);
+  view.forward_shortcuts_ = true;
+
   // Host view HandleAccessibleAction must never synthesize a center click on kDoDefault.
   assert(!view.HandleAccessibleAction(act));
-  assert(wakes == 2);
+  assert(wakes == 4);
   assert(view.HandleAccessibleAction(focus_act));
-  assert(view.focus_requests_ == 2);
+  assert(view.focus_requests_ == 3);
 
   ui::AXActionData setv;
   setv.action = ax::mojom::Action::kSetValue;
   setv.value = "hello \"world\"";
   assert(edit->HandleAccessibleAction(setv));
-  assert(g_action_json == R"({"id":22,"action":"set_text","wid":5,"text":"hello \"world\""})" && wakes == 3);
+  assert(g_action_json == R"({"id":22,"action":"set_text","wid":5,"text":"hello \"world\""})" && wakes == 5);
 
   // Old DLL without input_ax_action returns false safely.
   ZanRemoteWinApi old_api = {};

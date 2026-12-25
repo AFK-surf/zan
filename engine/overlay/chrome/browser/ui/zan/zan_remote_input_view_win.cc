@@ -251,7 +251,11 @@ class RemoteAxVirtualView final : public views::AXVirtualView {
                owner_->DispatchAxAction(widget_id_, "activate");
       case ax::mojom::Action::kFocus:
         if (actions_.find('f') == std::string::npos) return false;
-        if (owner_->IsFocusable()) owner_->RequestFocus();
+        if (owner_->IsFocusable() &&
+            ShouldRequestHostFocusOnRemoteAxFocus(
+                owner_->forward_shortcuts(), MapRemoteAxRole(role_key_))) {
+          owner_->RequestFocus();
+        }
         return owner_->DispatchAxAction(widget_id_, "focus");
       case ax::mojom::Action::kSetValue:
         return actions_.find('t') != std::string::npos &&
