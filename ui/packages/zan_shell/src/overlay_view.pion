@@ -1342,15 +1342,17 @@ fn ov_space_icon_btn(parent : view::View, label : () -> String, act : () -> Unit
 // AND `build_settings_panel(general_has_match=...)` so empty-state never disagrees with groups).
 let ov_kw_appearance : String = "general appearance theme light dark system color mode"
 let ov_kw_chrome : String = "general chrome; sidebar & toolbar; top address toolbar; expand sidebar on hover"
+let ov_kw_chrome_side : String = "sidebar position; left; right"
 let ov_kw_chrome_rail : String = "keep tab icons when collapsed; tab icons; collapsed; icon rail"
 
 fn ov_chrome_rail_visible(store : SidebarStore) -> Bool {
-  store.collapsed_icon_rail_capable.get() && store.top_toolbar_preferred_visible.get()
+  store.collapsed_icon_rail_capable.get() && (store.top_toolbar_preferred_visible.get() || store.right_holds_toolbar())
 }
 
 fn ov_chrome_matches(store : SidebarStore, query : String) -> Bool {
   shell_ui::shell_settings_matches_filter(query, ov_kw_chrome) ||
-  (ov_chrome_rail_visible(store) && shell_ui::shell_settings_matches_filter(query, ov_kw_chrome_rail))
+  (ov_chrome_rail_visible(store) && shell_ui::shell_settings_matches_filter(query, ov_kw_chrome_rail)) ||
+  (store.snapshot.get().rail_in_place_capable && shell_ui::shell_settings_matches_filter(query, ov_kw_chrome_side))
 }
 let ov_kw_little_zan : String = "general little zan; open external links in little zan; external links quick window"
 let ov_kw_pip : String = "general media; picture in picture pip automatic picture-in-picture video floating mini player"
@@ -1480,23 +1482,36 @@ fn build_zan_settings_extra_general(
         "layout-grid",
         "Top Address Toolbar",
         fn(tr : view::View) -> Unit {
-          let _ = shell_ui::shell_settings_toggle(
+          tr.show(fn() { store.right_holds_toolbar() }, at_once=true, fn(why : view::View) -> Unit {
+            let _ = why.padding((0.0, 0.0, 10.0, 0.0))
+            let _ = <ui::Text in={why} size={shell_ui::TX_BODY} lines={1} color_by=>{lg::surface_in(why).ink_secondary} text="Required for right sidebar" />
+          })
+          let _ = shell_ui::sk_switch(
             tr,
-            fn() { store.top_toolbar_preferred_visible.get() },
+            fn() { store.top_toolbar_preferred_visible.get() || store.right_holds_toolbar() },
             fn(next : Bool) -> Unit {
               (store.invoke)("setTopToolbarVisible", json_obj_bool("visible", next))
             },
             fn() {
-              if store.top_toolbar_preferred_visible.get() {
+              if store.top_toolbar_preferred_visible.get() || store.right_holds_toolbar() {
                 "Top Address Toolbar: Shown"
               } else {
                 "Top Address Toolbar: Hidden"
               }
             },
+            disabled=fn() { store.right_holds_toolbar() },
           )
         },
         group=0,
       )
+      // (above what it brings, so choosing a side never moves it from under the pointer)
+      g.show(fn() { store.snapshot.get().rail_in_place_capable }, at_once=true, fn(slot : view::View) -> Unit {
+        shell_ui::shell_settings_rule(slot)
+        shell_ui::shell_settings_row(slot, "panel-right", "Sidebar Position", fn(tr : view::View) -> Unit {
+          let _ = shell_ui::sk_segmented(tr, [("left", "Left"), ("right", "Right")], fn() { if store.sidebar_side_right.get() { "right" } else { "left" } },
+            fn(side : String) -> Unit { (store.invoke)("setSidebarSide", json_obj_str("side", side)) }, "Sidebar Position")
+        }, group=0, whole=true)
+      })
       g.show(
         fn() { ov_chrome_rail_visible(store) },
         at_once=true,

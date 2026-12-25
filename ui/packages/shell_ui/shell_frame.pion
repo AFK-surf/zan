@@ -8830,7 +8830,13 @@ pub fn build_embedded_sidebar(
     Some(r) => r.on
     None => fn() { false }
   }
-  let windows_flyout = fn() { ui::platform() == 3 && !(model.dock)().sidebar_open && !rail_active() }
+  // (PDR-011: one card from the rail to the pinned sidebar, its edge the root's drawn ground)
+  let place = match rail { Some(r) => r.place; None => None }
+  let in_place = fn() { match place { Some((at, _)) => (at.on)(); None => false } }
+  // (at the window's right edge the rows start on the page's side, so the room at their two ends changes places)
+  let from_page = fn() { match place { Some((at, _)) => (at.on)() && (at.right)(); None => false } }
+  let rail_floats = fn() { match place { Some((at, _)) => (at.on)() && ((at.mode)() == RailMode::Hover || (at.mode)() == RailMode::HiddenHover); None => false } }
+  let windows_flyout = fn() { !in_place() && ui::platform() == 3 && !(model.dock)().sidebar_open && !rail_active() }
   let toolbar_height = fn() { if windows_flyout() { 36.0 } else { SHELL_TOP_ROW_H } }
   let frame_built : signals::Ref[Bool] = ui::ref_new(false)
   let eff_leading_inset = fn() -> Double {
@@ -8884,11 +8890,18 @@ pub fn build_embedded_sidebar(
   // page underneath never bleeds through.
   let surface_translucent = fn() -> Bool {
     let d = (model.dock)()
-    (model.window_translucent)() && (d.sidebar_open || rail_active()) && !d.sidebar_docking
+    (model.window_translucent)() && (d.sidebar_open || rail_active()) && !d.sidebar_docking && !rail_floats()
   }
   let _ = root.ground(view::Live::By(fn() {
     if surface_translucent() { 0x00000000L } else { frame_stops()[0] }
   })).fill()
+  if place is Some((at, _)) {
+    at.follow(root)
+    let _ = root
+    .ground_drawn(view::Live::By(fn() { if in_place() { at.shape(root) } else { view::GroundShape::{ dx: 0.0, dy: 0.0, dw: 0.0, dh: 0.0, corners: None } } }))
+    .shadow(view::Live::By(fn() { if in_place() { at.shadow(root, (model.dark)()) } else { (0.0, 0.0, 0L) } }))
+    .shadow_outside(view::Live::By(in_place))
+  }
   build_space_theme_ground(
     root,
     model,
@@ -8954,15 +8967,20 @@ pub fn build_embedded_sidebar(
   }
 
   let build_arc = fn(host : view::View) -> Unit {
-    let tabs_scroll = view::Scroll::new()
+    let under_toolbar = signals::untracked(in_place)
+    let tabs_scroll = match place { Some((at, _)) if under_toolbar => at.pin_list; _ => view::Scroll::new() }
     let _ = host.box(fn(sb : view::View) -> Unit {
       // (8pt from the window edge to every row, as Zen's 6pt toolbox padding and 2pt tab margin; on the page side 2pt
       // and what the host gives as `trailing_seam`, which the docked sidebar sets so the rows end 8pt from the card
       // too; Zen's 6pt foot. Sections touch, each carrying Zen's own rhythm.)
       let _ = sb
       .fill()
-      .margin(view::Live::By(fn() { (SP_0, SP_0, eff_trailing_seam(), SP_0) }))
-      .padding(view::Live::By(fn() { (SP_8, eff_top_inset(), eff_trailing_inset(), SP_6) }))
+      .margin(view::Live::By(fn() {
+        let room = match place { Some((at, _)) => (at.room)(); None => SP_0 }
+        let s = eff_trailing_seam() + room
+        if from_page() { (s, room, SP_0, SP_0) } else { (SP_0, room, s, SP_0) }
+      }))
+      .padding(view::Live::By(fn() { let (a, b) = if from_page() { (eff_trailing_inset(), SP_8) } else { (SP_8, eff_trailing_inset()) }; (a, eff_top_inset(), b, SP_6) }))
       .gap(view::Live::Is(SP_0))
       .min_height(view::Live::Is(Some(0.0)))
       .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="Sidebar"))))
@@ -8971,6 +8989,8 @@ pub fn build_embedded_sidebar(
       let sb_hovered = signals::computed(fn(_prev) -> Bool { sb.pointed() || sb.pointed_in() })
 
       // Top row: macOS traffic-light clearance + flat nav controls + draggable spacer.
+      // (none under a toolbar that runs the window's whole width: its toggle and navigation are there, PDR-011)
+      if !under_toolbar {
       // Below the single-row width threshold, action buttons smoothly glide onto a second row
       // (same View nodes interpolated via `wrap_way`, zero unmount/remount or frame jumps).
       let _ = sb.box(fn(top : view::View) -> Unit {
@@ -9229,6 +9249,11 @@ pub fn build_embedded_sidebar(
           None => ()
         }
       })
+      } else {
+        let _ = sb.box(fn(gap : view::View) -> Unit { let _ = gap.height(view::Live::Is(Some(SP_4))).rigid() })
+        // (a hidden sidebar's card has 8pt on the page's side, the pinned one 2: the rest of the way between is drawn)
+        if place is Some((at, _)) { let _ = sb.drawn_off(fn() { (if from_page() { (SP_8 - SHELL_DOCKED_TRAILING_INSET) * (at.f.shown(sb) - (if (at.mode)() == RailMode::HiddenHover { 1.0 } else { 0.0 })) } else { 0.0 }, 0.0) }) }
+      }
 
       let _ = sb.box(fn(tabs : view::View) -> Unit {
         let _ = tabs.fill().gap(view::Live::Is(SP_0)).min_height(view::Live::Is(Some(0.0)))
@@ -9259,7 +9284,7 @@ pub fn build_embedded_sidebar(
           cover_slot=match cover {
             Some(c) => Some(fn(outer : view::View) -> Unit {
               let _ = outer.box(fn(slot : view::View) -> Unit {
-                let _ = slot.over_at(view::Live::By(fn() { (Some(SP_0 - SP_8), Some(SP_0 - (toolbar_height() + lights_pad() + SP_4)), Some(SP_0 - eff_trailing_inset()), Some(SP_0 - SP_6)) }))
+                let _ = slot.over_at(view::Live::By(fn() { let (a, b) = if from_page() { (eff_trailing_inset(), SP_8) } else { (SP_8, eff_trailing_inset()) }; (Some(SP_0 - a), Some(SP_0 - (toolbar_height() + lights_pad() + SP_4)), Some(SP_0 - b), Some(SP_0 - SP_6)) }))
                 (c.build)(slot, fn() { (lights_pad(), toolbar_height()) })
               })
             })
@@ -9285,8 +9310,17 @@ pub fn build_embedded_sidebar(
   }
   match rail {
     None => build_arc(root)
+    // (at rest in the pinned places the scene hands over to the sidebar itself, standing in the same ones; each is made
+    // once and kept asleep while the other is up, so the frame that changes them makes nothing)
+    Some(r) => root.pick(in_place, fn(host : view::View, grows : Bool) -> Unit { match r.place {
+    Some((at, foot)) if grows => host.pick_kept(fn() {
+      // (the scene is made for its width, its side and its profile; the sidebar for its side)
+      if at.handed.get() { (true, 0.0, (at.right)(), "") } else { (false, (at.width)(), (at.right)(), (model.favicon_scope)()) }
+    }, fn(slot : view::View, now : (Bool, Double, Bool, String)) -> Unit {
+      if now.0 { build_arc(slot) } else { build_rail_scene(slot, at, model, emit, hooks, foot, sidebar_paper) }
+    }, at_once=true, contents=true, keeps_max=2, on_take=fn(_v, now) { if !now.0 { (at.back.v)() } })
     // The Icon Rail style: the rail or the Arc sidebar, one at a time, laid out by `root` as the sidebar alone is.
-    Some(r) => root.pick(r.on, fn(slot : view::View, on : Bool) -> Unit {
+    _ => host.pick(r.on, fn(slot : view::View, on : Bool) -> Unit {
       if on {
         build_icon_rail(
           slot,
@@ -9302,6 +9336,7 @@ pub fn build_embedded_sidebar(
         build_arc(slot)
       }
     }, at_once=true, contents=true)
+    } }, at_once=true, contents=true)
   }
 
   frame_built.v = true

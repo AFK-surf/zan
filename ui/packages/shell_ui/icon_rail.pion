@@ -32,6 +32,8 @@ pub struct ShellRail {
   pub on : () -> Bool
   pub expand : () -> Unit
   pub app_menu : Option[(view::View) -> Unit]
+  ///| The rail that grows where it stands (PDR-011) and what the host gives its foot; None: PDR-008's rail.
+  pub place : Option[(RailPlace, RailFoot)]
 }
 
 ///| A run of the rail's tabs drawn as one: a folder's tile (`folder` its id), a tab alone, or the two tabs of a Split

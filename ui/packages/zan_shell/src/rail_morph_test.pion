@@ -1,0 +1,654 @@
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+// The rail that grows where it stands (PDR-011): what must hold of it, over the sidebar surface a host with
+// `railInPlaceV1` gives.
+
+/// The review's data: `favs` Favorites, a folder of two, two Pinned, `n` Today tabs (the 3rd and 4th a Split View).
+fn rd_snapshot(presentation : String, width : Int, dark~ : Bool = false, favs~ : Int = 6, n~ : Int = 7, extra~ : String = "") -> String {
+  let names = ["Docs", "Calendar", "Mail", "Board", "Music", "Notes", "Maps", "Drive", "Chat", "Wiki", "News", "Shop"]
+  let fs : Array[String] = []
+  for i in 0..<favs { fs.push("{\"id\":\"f\{i}\",\"title\":\"\{names[i]}\",\"url\":\"https://\{["docs", "calendar", "mail", "board", "music", "notes", "maps", "drive", "chat", "wiki", "news", "shop"][i]}.example.com\"}") }
+  let tabs : Array[String] = [
+    "{\"id\":10,\"title\":\"Design Spec\",\"url\":\"https://spec.example.com\",\"spaceId\":\"sp-work\",\"pinned\":true,\"folderId\":\"fl\"}",
+    "{\"id\":13,\"title\":\"Icon Library\",\"url\":\"https://icons.example.com\",\"spaceId\":\"sp-work\",\"pinned\":true,\"folderId\":\"fl\"}",
+    "{\"id\":11,\"title\":\"Release Plan\",\"url\":\"https://plan.example.com\",\"spaceId\":\"sp-work\",\"pinned\":true}",
+    "{\"id\":12,\"title\":\"Build Status\",\"url\":\"https://build.example.com\",\"spaceId\":\"sp-work\",\"pinned\":true}",
+  ]
+  let ts = ["Weekly Review", "Travel Guide", "Color Contrast", "Type Scale", "Garden Journal", "Recipe Box", "Open Source News"]
+  for i in 0..<n {
+    let split = if i == 2 || i == 3 { ",\"splitId\":\"s1\"" } else { "" }
+    let title = if i < 7 { ts[i] } else { "Reading List \{i}" }
+    tabs.push("{\"id\":\{100 + i},\"title\":\"\{title}\",\"url\":\"https://\{if i < 7 { ["weekly", "travel", "color", "type", "garden", "recipes", "news"][i] } else { "reading\{i}" }}.example.com\",\"spaceId\":\"sp-work\"\{split}}")
+  }
+  "{\"windowId\":\"w-rail\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":100,\"activeUrl\":\"https://weeklyreview.example.com\",\"sidebarWidth\":\{width},\"topToolbarVisible\":true,\"sidebarPresentation\":\"\{presentation}\",\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"hostCaps\":{\"collapsedIconRailV1\":true,\"appMenuV2\":true}\{extra},\"folders\":[{\"id\":\"fl\",\"name\":\"Design\",\"spaceId\":\"sp-work\",\"collapsed\":false}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-read\",\"name\":\"Reading\",\"profileId\":\"Default\"}],\"favorites\":[" + fs.join(",") + "],\"tabs\":[" + tabs.join(",") + "]}"
+}
+
+
+fn rd_place_extra(mirror : Bool, w : Int) -> String {
+  ",\"sidebarExpandedWidth\":\{w},\"sidebarSide\":\"\{if mirror { "right" } else { "left" }}\",\"windowWidth\":1100,\"windowHeight\":800"
+}
+
+/// The new rail's snapshot: the review's data under a host that lets the rail grow in place.
+fn rd_new_snapshot(presentation : String, dark~ : Bool = false, favs~ : Int = 6, n~ : Int = 7, mirror~ : Bool = false, playing~ : Bool = false) -> String {
+  let s = rd_snapshot(presentation, 250, dark~, favs~, n~, extra=rd_place_extra(mirror, 250)).replace("\"collapsedIconRailV1\":true", "\"collapsedIconRailV1\":true,\"railInPlaceV1\":true")
+  if playing { s.replace("\"id\":12,", "\"audible\":true,\"id\":12,") } else { s }
+}
+
+fn rd_store(id : Int, snap : String) -> SidebarStore {
+  let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(snap))
+  store
+}
+
+fn rd_tester(store : SidebarStore, platform~ : Int = 0, h~ : Double = 760.0) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=250.0, h=h, platform=platform, keys=platform, theme=lg::ui_theme, scroll_each_limit=400, fanout_limit=400)
+  t.run_for(300.0)
+  t
+}
+
+/// Every site icon drawn, by its colour: (colour, x, y) of its 16pt tile.
+fn rd_icons(t : ui::Tester) -> Array[(Int64, Double, Double)] {
+  let out : Array[(Int64, Double, Double)] = []
+  for r in t.drawn_rect_corners() {
+    let (x, y, w, h, c, _) = r
+    if (w - 16.0).abs() < 0.3 && (h - 16.0).abs() < 0.3 && c % 256L == 255L { out.push((c, x, y)) }
+  }
+  out
+}
+
+fn rd_same(a : Array[(Int64, Double, Double)], b : Array[(Int64, Double, Double)], eps : Double) -> Array[String] {
+  let bad : Array[String] = []
+  for i in a {
+    let mut near = 1.0e9
+    let mut said = "gone"
+    for j in b {
+      if j.0 != i.0 { continue }
+      let d = (j.1 - i.1).abs() + (j.2 - i.2).abs()
+      if d < near { near = d; said = "(\{j.1}, \{j.2})" }
+    }
+    if near > eps { bad.push("\{i.0} (\{i.1}, \{i.2}) -> \{said}") }
+  }
+  bad
+}
+
+
+fn rd_go_to(store : SidebarStore, pres : String, favs~ : Int = 6, n~ : Int = 7, mirror~ : Bool = false) -> Unit {
+  store.apply_snapshot(parse_snapshot_json(rd_new_snapshot(pres, favs~, n~, mirror~)))
+}
+
+/// The tabs, Favorites and folder shown whole or in part: (label, top, how much of it shows).
+fn rd_rows(t : ui::Tester, foot : Double, h~ : Double = 760.0) -> Array[(String, Double, Double)] {
+  let out : Array[(String, Double, Double)] = []
+  for n in t.all(view::Role::Button) {
+    let (_, y, _, bh) = n.rect
+    if bh < 35.0 { continue }
+    let part = (if y + bh > h - foot { h - foot - y } else { bh }) / bh
+    if part > 0.0 { out.push((n.label, y, part)) }
+  }
+  out
+}
+
+/// Icons as (y, colour, x), as they are drawn.
+fn rd_column(t : ui::Tester) -> Array[(Double, Int64, Double)] {
+  let out : Array[(Double, Int64, Double)] = []
+  for i in rd_icons(t) { out.push((i.2, i.0, i.1)) }
+  out
+}
+
+/// Hovering, there and back: no icon ever goes up or down. Where rows start at the window's edge none goes across
+/// either; where they start on the page's side all of them go with the card's edge, one column all the way.
+test "rail in place: hovering moves no icon up or down; at the right the column goes with the card's edge" {
+  with_zan_test_globals(fn() {
+    for case in [(false, 6, 7), (true, 6, 7), (false, 0, 7), (true, 9, 100)] {
+      let (mirror, favs, n) = case
+      let tag = "right=\{mirror} favs=\{favs} tabs=\{n}"
+      let store = rd_store(9301, rd_new_snapshot("rail", favs~, n~, mirror~))
+      let t = rd_tester(store)
+      let before = rd_column(t)
+      debug_assert(before.length() >= 10, "\{tag}: the rail draws its icons, got \{before.length()}")
+      let at_rest = (if mirror { 198.0 } else { 0.0 }) + 17.5
+      let open_x = 17.5
+      let mut was = at_rest
+      for i in before { debug_assert((i.2 - at_rest).abs() < 0.3, "\{tag}: one column, got x \{i.2}") }
+      for leg in [("floating", open_x), ("rail", at_rest)] {
+        let (pres, to) = leg
+        rd_go_to(store, pres, favs~, n~, mirror~)
+        for k in 0..<24 {
+          t.run_for(1000.0 / 60.0)
+          let now = rd_column(t)
+          debug_assert(now.length() == before.length(), "\{tag} \{pres} frame \{k}: \{now.length()} icons of \{before.length()}")
+          let x = now[0].2
+          for i in 0..<now.length() {
+            debug_assert(now[i].1 == before[i].1 && (now[i].0 - before[i].0).abs() < 0.05, "\{tag} \{pres} frame \{k}: an icon at y \{before[i].0} is at \{now[i].0}")
+            debug_assert((now[i].2 - x).abs() < 0.05, "\{tag} \{pres} frame \{k}: one column, got \{x} and \{now[i].2}")
+          }
+          debug_assert((to - was) * (x - was) >= 0.0 - 0.05 && (x - to).abs() <= (was - to).abs() + 0.05, "\{tag} \{pres} frame \{k}: only ever towards \{to}: \{was} to \{x}")
+          was = x
+        }
+        debug_assert((was - to).abs() < 0.3, "\{tag} \{pres}: comes to \{to}, got \{was}")
+      }
+      t.dispose()
+    }
+  })
+}
+
+test "rail in place: under a still pointer the target is the same before, during and after the card opens" {
+  with_zan_test_globals(fn() {
+    for mirror in [false, true] {
+      for id in ["101", "104", "11"] {
+        let calls : Array[String] = []
+        let store = SidebarStore::new(9310, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(rd_new_snapshot("rail", mirror~)))
+        let t = rd_tester(store)
+        let label = match id { "101" => "Travel Guide"; "104" => "Garden Journal"; _ => "Release Plan" }
+        let (_, y, _, h) = t.get(view::Role::Button, label=label).rect
+        let (px, py) = (if mirror { 250.0 - 25.5 } else { 25.5 }, y + h / 2.0)
+        t.move_to(px, py)
+        let hit = fn(at : String) -> Unit {
+          calls.clear()
+          t.tap(px, py)
+          let got = calls.join(" | ")
+          debug_assert(got.contains(id) && !got.contains("lose"), "right=\{mirror}: \{label} \{at}: pressed \{got}")
+        }
+        hit("in the rail")
+        rd_go_to(store, "floating", mirror~)
+        t.run_for(66.0)
+        hit("while it opens")
+        t.run_for(400.0)
+        hit("in the card")
+        rd_go_to(store, "rail", mirror~)
+        t.run_for(50.0)
+        hit("while it closes")
+        t.run_for(400.0)
+        hit("in the rail again")
+        t.dispose()
+      }
+    }
+  })
+}
+
+/// Every place of the rail's own 52pt, the foot's rows too: what takes a press there is the same node all the way.
+test "rail in place: the rail's 52pt keep their targets through a hover, and rows' ends come once left" {
+  with_zan_test_globals(fn() {
+    let step = 1000.0 / 60.0
+    for mirror in [false, true] {
+    let col = fn(x : Double) -> Double { if mirror { 250.0 - x } else { x } }
+    let probe = rd_tester(rd_store(9311, rd_new_snapshot("rail", mirror~)))
+    let ys : Array[Double] = []
+    let mut y = 10.0
+    while y < 758.0 { if probe.press_lands_at(col(20.0), y) == "pressed" { ys.push(y) }; y += 18.0 }
+    probe.dispose()
+    debug_assert(ys.length() >= 30, "the column takes presses, \{ys.length()} places")
+    for px in [col(46.0), col(26.0), col(4.0)] {
+      for y in ys {
+        let store = rd_store(9312, rd_new_snapshot("rail", mirror~))
+        let t = rd_tester(store)
+        t.move_to(px, y)
+        t.run_for(step)
+        let first = t.press_target_at(px, y)
+        for pres in ["floating", "rail"] {
+          rd_go_to(store, pres, mirror~)
+          for k in 0..<15 {
+            t.run_for(step)
+            debug_assert(t.press_target_at(px, y) == first, "right=\{mirror} (\{px}, \{y}) \{pres} frame \{k}: another target")
+          }
+        }
+        t.dispose()
+      }
+    }
+    }
+    // (the pointer off the column once: the row it comes back to has its Close at its end)
+    let store = rd_store(9313, rd_new_snapshot("rail", mirror=true))
+    let t = rd_tester(store)
+    let (_, ry, _, rh) = t.get(view::Role::Button, label="Travel Guide").rect
+    t.move_to(224.0, ry + rh / 2.0)
+    rd_go_to(store, "floating", mirror=true)
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label="Close Tab") is None, "no Close under a pointer that never moved")
+    t.move_to(120.0, ry + rh / 2.0)
+    t.run_for(50.0)
+    debug_assert(t.query(view::Role::Button, label="Close Tab") is Some(_), "Close once it has left the column")
+    t.move_to(224.0, ry + rh / 2.0)
+    t.run_for(50.0)
+    debug_assert(t.query(view::Role::Button, label="Close Tab") is Some(_), "and still there on the way back to it")
+    t.dispose()
+  })
+}
+
+test "rail in place: 760pt shows at least twice the Today tabs of PDR-008's rail" {
+  with_zan_test_globals(fn() {
+    let today = ["Weekly Review", "Travel Guide", "Color Contrast", "Type Scale", "Garden Journal", "Recipe Box", "Open Source News"]
+    let seen = fn(t : ui::Tester, foot : Double) -> Double {
+      let mut sum = 0.0
+      for r in rd_rows(t, foot) { if today.contains(r.0) { sum += r.2 } }
+      sum
+    }
+    let store = rd_store(9320, rd_new_snapshot("rail"))
+    let t = rd_tester(store)
+    let now = seen(t, 84.0)
+    t.dispose()
+    debug_assert(now >= 5.0, "Today tabs in sight at 760pt: \{now}")
+  })
+}
+
+test "rail in place: no animated frame lays anything out, with 7 and with 100 tabs, and it rests at zero" {
+  with_zan_test_globals(fn() {
+    let said : Array[String] = []
+    for n in [7, 100] {
+      for mirror in [false, true] {
+        let store = rd_store(9330, rd_new_snapshot("rail", n~, mirror~))
+        let t = rd_tester(store)
+        for leg in [("open", "floating"), ("close", "rail"), ("open again", "floating"), ("pin from the card", "pinned"), ("unpin", "rail"), ("pin from the rail", "pinned"), ("hide", "hidden")] {
+          let (name, pres) = leg
+          t.tree_frames_from_now()
+          rd_go_to(store, pres, n~, mirror~)
+          t.run_for(1000.0 / 60.0)
+          let first = t.tree_frames()
+          let mut first_laid = 0
+          for f in first { first_laid += f.laid }
+          t.tree_frames_from_now()
+          let ms = if pres == "pinned" { 210.0 } else if name == "close" { 80.0 } else if pres == "floating" { 130.0 } else { 150.0 }
+          for _k in 0..<(ms * 60.0 / 1000.0).to_int() { t.run_for(1000.0 / 60.0) }
+          let mut laid = 0
+          let mut made = 0
+          let mut most = 0
+          let fr = t.tree_frames()
+          for f in fr { laid += f.laid; made += f.made; if f.bindings > most { most = f.bindings } }
+          debug_assert(fr.length() >= 4, "\{name}: frames were drawn, \{fr.length()}")
+          debug_assert(laid == 0 && made == 0, "tabs=\{n} right=\{mirror} \{name}: \{laid} laid and \{made} made over \{fr.length()} frames")
+          // (what a pin's end or an unpin's start costs once: the rows in sight, never the tabs there are)
+          debug_assert(first_laid < 400, "tabs=\{n} \{name}: the first frame laid \{first_laid}")
+          said.push("tabs=\{n} right=\{mirror} \{name}: frames=\{fr.length()} laid=\{laid} made=\{made} bindings<=\{most} first=\{first_laid}")
+          t.run_for(500.0)
+          // (at rest it asks for no frame, for two seconds, and one drawn all the same works nothing out)
+          t.tree_frames_from_now()
+          for _k in 0..<4 { t.run_for(500.0); t.assert_idle() }
+          for f in t.tree_frames() { debug_assert(f.laid == 0 && f.made == 0 && f.bindings == 0, "tabs=\{n} \{name}: at rest: \{f.laid} laid, \{f.bindings} bindings") }
+        }
+        t.dispose()
+      }
+    }
+    debug_assert(said.length() == 28, "every leg ran")
+  })
+}
+
+test "rail in place: the sidebar takes over from the scene with every icon where it was" {
+  with_zan_test_globals(fn() {
+    for case in [(false, 6, 7), (true, 6, 7), (false, 0, 7), (true, 9, 40)] {
+      let (mirror, favs, n) = case
+      let tag = "right=\{mirror} favs=\{favs} tabs=\{n}"
+      let store = rd_store(9340, rd_new_snapshot("rail", favs~, n~, mirror~))
+      let t = rd_tester(store)
+      rd_go_to(store, "pinned", favs~, n~, mirror~)
+      t.run_for(236.0)
+      let (scene, scene_words) = (rd_icons(t), t.drawn_glyphs())
+      t.run_for(400.0)
+      let (own, own_words) = (rd_icons(t), t.drawn_glyphs())
+      let bad = rd_same(own, scene, 0.3)
+      let mut off = 0
+      for g in own_words {
+        let mut near = false
+        for s in scene_words { if (s.0 - g.0).abs() < 0.6 && (s.1 - g.1).abs() < 0.6 && rd_near_ink(s.2, g.2) { near = true; break } }
+        if !near { off += 1; if off <= 12 { bad.push("glyph (\{g.0}, \{g.1})") } }
+      }
+      if off > 0 { bad.push("\{off} of \{own_words.length()} glyphs") }
+      debug_assert(bad.length() == 0, "\{tag}: \{bad.join(" | ")}")
+      t.dispose()
+    }
+  })
+}
+
+/// The two are made once and kept: each goes on from where the other stood, the list scrolled and its tabs changed
+/// meanwhile, and neither makes a node again.
+test "rail in place: pinned a second time, from another scroll and with other tabs, every icon is still where it was" {
+  with_zan_test_globals(fn() {
+    let store = rd_store(9341, rd_new_snapshot("rail", favs=9, n=40))
+    let t = rd_tester(store)
+    let mut n = 40
+    for round in 0..<3 {
+      t.tree_frames_from_now()
+      rd_go_to(store, "pinned", favs=9, n~)
+      t.run_for(236.0)
+      let scene = rd_icons(t)
+      t.run_for(400.0)
+      let made = { let mut m = 0; for f in t.tree_frames() { m += f.made }; m }
+      // (a row half under the list's top edge fades there, each in its way)
+      let whole : Array[(Int64, Double, Double)] = []
+      for i in rd_icons(t) { if i.2 < 170.0 || i.2 > 235.0 { whole.push(i) } }
+      debug_assert(whole.length() >= 15, "pin \{round}: \{whole.length()} icons")
+      let bad = rd_same(whole, scene, 0.3)
+      debug_assert(bad.length() == 0, "pin \{round}: \{bad.join(" | ")}")
+      debug_assert(round == 0 || made < 60, "pin \{round}: made \{made} again")
+      t.wheel(120.0, 500.0, 180.0)
+      t.run_for(600.0)
+      let own = rd_icons(t)
+      rd_go_to(store, "rail", favs=9, n~)
+      t.run_for(1.0)
+      let off = rd_same(rd_icons(t), own, 30.0)
+      debug_assert(off.length() == 0, "unpin \{round}: \{off.join(" | ")}")
+      t.run_for(500.0)
+      n -= 3
+      rd_go_to(store, "rail", favs=9, n~)
+      t.run_for(300.0)
+      debug_assert(rd_column(t).length() >= 10, "the rail is whole again")
+    }
+    t.dispose()
+  })
+}
+
+/// Two inks no eye tells apart: 12 of 255 a channel.
+fn rd_near_ink(a : Int64, b : Int64) -> Bool {
+  for by in [1L, 256L, 65536L, 16777216L] {
+    let d = a / by % 256L - b / by % 256L
+    if d > 12L || d < -12L { return false }
+  }
+  true
+}
+
+test "rail in place: turned back halfway, every icon goes on from where it is" {
+  with_zan_test_globals(fn() {
+    for legs in [("rail", "pinned", false), ("rail", "floating", false), ("floating", "pinned", false), ("rail", "pinned", true), ("rail", "floating", true), ("floating", "pinned", true)] {
+      let (from, to, mirror) = legs
+      let store = rd_store(9345, rd_new_snapshot(from, mirror~))
+      let t = rd_tester(store)
+      rd_go_to(store, to, mirror~)
+      for _k in 0..<5 { t.run_for(1000.0 / 60.0) }
+      let held = rd_icons(t)
+      rd_go_to(store, from, mirror~)
+      t.run_for(1000.0 / 60.0)
+      // (at most 30pt in the first frame, where a jump back is up to 185)
+      let bad = rd_same(held, rd_icons(t), 30.0)
+      debug_assert(bad.length() == 0, "\{from} to \{to} and back: \{bad.join(" | ")}")
+      t.run_for(500.0)
+      t.assert_idle()
+      t.dispose()
+    }
+  })
+}
+
+test "rail in place: reduced motion goes there at once" {
+  with_zan_test_globals(fn() {
+    let store = rd_store(9350, rd_new_snapshot("rail"))
+    let t = rd_tester(store)
+    t.set_reduce_motion(true)
+    t.run_for(50.0)
+    let before = rd_icons(t)
+    rd_go_to(store, "floating")
+    t.run_for(34.0)
+    debug_assert(rd_same(before, rd_icons(t), 0.05).length() == 0, "no icon moves")
+    let wide = fn() -> Double { let mut w = 0.0; for r in t.drawn_rect_corners() { if r.3 > 700.0 && r.2 > w { w = r.2 } }; w }
+    debug_assert(wide() > 249.0, "the card is whole on the next frame: \{wide()}")
+    t.dispose()
+  })
+}
+
+test "rail in place: a host without railInPlaceV1 keeps PDR-008's rail" {
+  with_zan_test_globals(fn() {
+    let old = rd_snapshot("rail", 52)
+    let store = rd_store(9360, old)
+    debug_assert(!store.rail_in_place.get(), "off without the bit")
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=52.0, h=760.0, platform=0, theme=lg::ui_theme, scroll_each_limit=200, fanout_limit=64)
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Button, label="Expand Sidebar") is Some(_), "its Expand button is there")
+    t.dispose()
+  })
+}
+
+/// All a surface draws: its grounds and its words, where they are and in what ink.
+fn rd_drawn(t : ui::Tester) -> (Array[(Double, Double, Double, Double, Int64, (Double, Double, Double, Double))], Array[(Double, Double, Int64)]) {
+  (t.drawn_rect_corners(), t.drawn_glyphs())
+}
+
+fn rd_setting(snap : String, rail : Bool, bar : Bool) -> String {
+  snap.replace("\"collapsedIconRailPref\":true", "\"collapsedIconRailPref\":\{rail}").replace("\"topToolbarVisible\":true", "\"topToolbarVisible\":\{bar}")
+}
+
+/// PDR-011 is for who keeps the icon rail or has the sidebar at the right: for the rest a capable host changes nothing.
+test "rail in place: with neither setting on, a capable host draws what one without the bit does" {
+  with_zan_test_globals(fn() {
+    for platform in [0, 3] {
+      for dark in [false, true] {
+        for bar in [true, false] {
+          for pres in ["pinned", "floating"] {
+            let tag = "platform=\{platform} dark=\{dark} toolbar=\{bar} \{pres}"
+            let old = rd_store(9370, rd_setting(rd_snapshot(pres, 250, dark~, extra=rd_place_extra(false, 250)), false, bar))
+            let new = rd_store(9371, rd_setting(rd_new_snapshot(pres, dark~), false, bar))
+            debug_assert(!new.rail_in_place.get(), "\{tag}: off")
+            let a = rd_tester(old, platform~)
+            let da = rd_drawn(a)
+            a.dispose()
+            let b = rd_tester(new, platform~)
+            let db = rd_drawn(b)
+            b.dispose()
+            debug_assert(da.0.length() > 10 && da.0 == db.0, "\{tag}: the same grounds")
+            debug_assert(da.1.length() > 10 && da.1 == db.1, "\{tag}: the same words")
+          }
+        }
+      }
+    }
+  })
+}
+
+test "rail in place: a setting turned on or off changes an open window's sidebar at once, to what a new one has" {
+  with_zan_test_globals(fn() {
+    let on = rd_new_snapshot("pinned")
+    let right = rd_setting(rd_new_snapshot("pinned", mirror=true), false, true)
+    let off = rd_setting(on, false, true)
+    let steps = [("rail on", on), ("off", off), ("right alone", right), ("off again", off), ("rail on again", on), ("toolbar off", rd_setting(on, true, false)), ("toolbar on", on)]
+    let store = rd_store(9372, off)
+    let t = rd_tester(store)
+    let turned : Array[(Array[(Double, Double, Double, Double, Int64, (Double, Double, Double, Double))], Array[(Double, Double, Int64)])] = []
+    for step in steps {
+      store.apply_snapshot(parse_snapshot_json(step.1))
+      t.run_for(600.0)
+      turned.push(rd_drawn(t))
+    }
+    t.dispose()
+    for i, step in steps {
+      let fresh = rd_tester(rd_store(9373, step.1))
+      fresh.run_for(600.0)
+      let now = rd_drawn(fresh)
+      debug_assert(turned[i].0 == now.0, "\{step.0}: the same grounds")
+      debug_assert(turned[i].1 == now.1, "\{step.0}: the same words")
+      fresh.dispose()
+    }
+  })
+}
+
+test "rail in place: the toolbar of an open window takes the toggle and the Zan Menu in, and gives them back" {
+  with_zan_test_globals(fn() {
+    for platform in [0, 3] {
+      let base = shell_ui::TopToolbarState::{ ..shell_ui::TopToolbarState::empty(), active_tab_id: "100", url: "https://weekly.example.com/", host: "weekly.example.com", title: "Weekly Review", sidebar_visible: true, is_mac: platform == 0, window_w: 1100.0, window_h: 800.0 }
+      let st = signals::signal(base)
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { shell_ui::build_top_toolbar(root, st, fn(_i) { () }) }, w=1100.0, h=40.0, platform~, keys=platform, theme=lg::ui_theme)
+      t.run_for(300.0)
+      let before = rd_drawn(t)
+      debug_assert(!(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_)), "off: the toggle is the sidebar's own")
+      st.set(shell_ui::TopToolbarState::{ ..base, spans_window: true })
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "on: the toggle is here, the sidebar pinned or not")
+      debug_assert((t.query(view::Role::Button, label="Zan Menu") is Some(_)) == (platform == 3), "on: the Zan Menu where there is no menu bar")
+      st.set(base)
+      t.run_for(300.0)
+      let after = rd_drawn(t)
+      debug_assert(before.0 == after.0 && before.1 == after.1, "off again: as it was")
+      t.dispose()
+    }
+  })
+}
+
+/// The sidebar kept asleep is as wide in every place it is shown in, so it comes back as it went: nothing of it is
+/// laid out again.
+test "rail in place: the sidebar comes back as it was put by; a hidden one's card is pinned without a jump" {
+  with_zan_test_globals(fn() {
+    for right in [false, true] {
+      let snap = fn(pres : String, rail : Bool) -> String {
+        rd_setting(rd_new_snapshot(pres, n=100, mirror=right), rail, true).replace("\"windowId\"", "\"\{proto::SNAP_KEY_TRAILING_SEAM_INSET}\":12,\"windowId\"")
+      }
+      let store = rd_store(9380, snap("pinned", true))
+      let t = rd_tester(store)
+      for back in ["pinned", "hidden", "pinned"] {
+        store.apply_snapshot(parse_snapshot_json(snap("rail", true)))
+        t.run_for(600.0)
+        store.apply_snapshot(parse_snapshot_json(snap(back, true)))
+        t.run_for(100.0)
+        t.tree_frames_from_now()
+        t.run_for(600.0)
+        for f in t.tree_frames() { debug_assert(f.laid <= 12 && f.made == 0, "right=\{right} \{back}: \{f.laid} laid, \{f.made} made as it comes back") }
+      }
+      t.dispose()
+      if !right { continue }
+      // (right alone: the hidden one's card has 8pt on the page's side, and pinning takes its icons the 6pt on, no jump)
+      let own = rd_store(9381, snap("hidden", false))
+      let p = rd_tester(own)
+      own.apply_snapshot(parse_snapshot_json(snap("floating", false)))
+      p.run_for(600.0)
+      let mut was = rd_icons(p)
+      let first = was
+      own.apply_snapshot(parse_snapshot_json(snap("pinned", false)))
+      for k in 0..<24 {
+        p.run_for(1000.0 / 60.0)
+        let now = rd_icons(p)
+        // (rows: only the way's own steps; Favorites' tiles are 2pt wider each at once, up to 5pt for the last)
+        let rows : Array[(Int64, Double, Double)] = []
+        for i in was { if i.2 > 140.0 { rows.push(i) } }
+        let bad = rd_same(rows, now, 2.5)
+        debug_assert(rows.length() >= 9 && bad.length() == 0, "pin frame \{k}: \{bad.join(" | ")}")
+        debug_assert(rd_same(was, now, 5.0).length() == 0, "pin frame \{k}: a Favorite jumps")
+        was = now
+      }
+      let row = fn(a : Array[(Int64, Double, Double)]) -> Double { a[a.length() - 1].1 }
+      debug_assert((row(first) - row(was) - 6.0).abs() < 0.3, "6pt in all, got \{row(first)} to \{row(was)}")
+      p.dispose()
+    }
+  })
+}
+
+/// How strong the hover card's cast is, of 255.
+fn rd_lift(t : ui::Tester) -> Int {
+  let mut cast = 0
+  for s in t.drawn_shadows() { if s.3 > 700.0 { cast = (s.6 & 0xFFL).to_int() } }
+  cast
+}
+
+/// The host gives a floating card's surface `room` more on the page's side and over the toolbar, for the shadow alone:
+/// it is whole there, comes and goes with the card a step at a time, and nothing in the card stands elsewhere for it.
+test "rail in place: only a floating card casts a shadow, whole in its room, and pinning lets it go smoothly" {
+  with_zan_test_globals(fn() {
+    let room = 40
+    for right in [false, true] {
+      for keeps in [true, false] {
+        if !keeps && !right { continue }
+        let tag = "right=\{right} rail=\{keeps}"
+        let store = rd_store(9390, rd_setting(rd_new_snapshot(if keeps { "rail" } else { "hidden" }, mirror=right), keeps, true))
+        let t = rd_tester(store)
+        let go = fn(pres : String, more : Int) -> Unit {
+          let s = rd_setting(rd_new_snapshot(pres, mirror=right), keeps, true)
+          t.resize_next((250 + more).to_double(), (760 + more).to_double())
+          store.apply_snapshot(parse_snapshot_json(s.replace("\"windowId\"", "\"\{proto::SNAP_KEY_TRAILING_SEAM_INSET}\":\{more},\"windowId\"")))
+        }
+        debug_assert(rd_lift(t) == 0, "\{tag}: none at rest, got \{rd_lift(t)}")
+        // (without the room, as a check on where things stand)
+        go("floating", 0)
+        t.run_for(600.0)
+        let plain = rd_icons(t)
+        go("floating", room)
+        t.run_for(600.0)
+        let by = if right { room.to_double() } else { 0.0 }
+        let moved : Array[(Int64, Double, Double)] = []
+        for i in plain { moved.push((i.0, i.1 + by, i.2 + room.to_double())) }
+        let bad = rd_same(moved, rd_icons(t), 0.1)
+        debug_assert(plain.length() >= 10 && bad.length() == 0, "\{tag}: the room moves \{bad.join(" | ")}")
+        let full = rd_lift(t)
+        debug_assert((full - 61).abs() <= 1, "\{tag}: the card's cast, got \{full}")
+        let mut reach = 0.0
+        for s in t.drawn_shadows() {
+          // (even all round: over the toolbar as beside the card, none of it cut by the surface's top)
+          if s.3 > 700.0 { reach = 3.0 * s.5 + 2.0; debug_assert((s.1 - room.to_double()).abs() < 0.1, "\{tag}: cast from \{s.1}, the card's top at \{room}") }
+        }
+        debug_assert(reach > 0.0 && reach <= room.to_double(), "\{tag}: it reaches \{reach} of \{room}")
+        for leg in [("pinned", true), (if keeps { "rail" } else { "hidden" }, false), ("floating", false), (if keeps { "rail" } else { "hidden" }, false)] {
+          let (pres, pins) = leg
+          let up = pres == "floating"
+          go(pres, room)
+          let mut was = if up { 0 } else if rd_lift(t) > 0 { full } else { 0 }
+          for k in 0..<24 {
+            t.run_for(1000.0 / 60.0)
+            let now = rd_lift(t)
+            let (a, b) = if up { (now, was) } else { (was, now) }
+            debug_assert(a >= b && a - b <= (if pins { 24 } else { 40 }), "\{tag} \{pres} frame \{k}: \{was} to \{now}")
+            was = now
+            if k == 0 { t.tree_frames_from_now() }
+            if k == 9 { for f in t.tree_frames() { debug_assert(f.laid == 0 && f.made == 0, "\{tag} \{pres}: \{f.laid} laid on the way") } }
+          }
+          debug_assert(was == (if up { full } else { 0 }), "\{tag} \{pres}: ends at \{was}")
+          if pins {
+            // (and cut back to the card's own width once it stands)
+            let stood = rd_icons(t)
+            t.tree_frames_from_now()
+            go(pres, 0)
+            t.run_for(100.0)
+            let back : Array[(Int64, Double, Double)] = []
+            for i in stood { back.push((i.0, i.1 - by, i.2 - room.to_double())) }
+            let off = rd_same(back, rd_icons(t), 0.1)
+            debug_assert(off.length() == 0, "\{tag}: cut back moves \{off.join(" | ")}")
+            let mut laid = 0
+            for f in t.tree_frames() { laid += f.laid }
+            debug_assert(laid <= 40, "\{tag}: cut back lays out \{laid}")
+          }
+        }
+        t.dispose()
+      }
+    }
+  })
+}
+
+/// The Space's ground is one gradient over the whole window: the card shows its own part of it, the toolbar's neighbour,
+/// in the rail, floating, pinned and every frame between, at either side, wherever the host has set the surface.
+test "rail in place: the card's ground is the window's own at every point, in every state and on the way" {
+  with_zan_test_globals(fn() {
+    for right in [false, true] {
+      for dark in [false, true] {
+        let at = fn(pres : String, more : Int) -> String {
+          let x = if right { 1100 - 250 - more } else { 0 }
+          rd_new_snapshot(pres, dark~, mirror=right).replace("\"windowId\"", "\"\{proto::SNAP_KEY_TRAILING_SEAM_INSET}\":\{more},\"sidebarOriginX\":\{x},\"sidebarOriginY\":\{40 - more},\"windowId\"")
+        }
+        let store = rd_store(9391, at("rail", 0))
+        let t = rd_tester(store)
+        // (the paper's gradient: how far across and down it a point of the window falls, and how strong it is drawn)
+        let holds = fn(tag : String, more : Int) -> Unit {
+          let ox = if right { (1100 - 250 - more).to_double() } else { 0.0 }
+          let oy = (40 - more).to_double()
+          let mut seen = 0
+          for i in t.drawn_images() {
+            if i[2] < 600.0 { continue }
+            seen += 1
+            for p in [(if right { 1074.0 } else { 26.0 }, 60.0), (if right { 1090.0 } else { 10.0 }, 420.0), (if right { 870.0 } else { 230.0 }, 780.0)] {
+              let nx = (p.0 - ox - i[0]) / i[2]
+              let ny = (p.1 - oy - i[1]) / i[3]
+              debug_assert((nx - p.0 / 1100.0).abs() < 0.0005 && (ny - p.1 / 800.0).abs() < 0.0005 && i[8] > 0.999, "\{tag}: at \{p.0}, \{p.1} the gradient's \{nx}, \{ny} at \{i[8]}")
+            }
+          }
+          debug_assert(seen == 1, "\{tag}: \{seen} gradients")
+        }
+        holds("right=\{right} dark=\{dark} at rest", 0)
+        for pres in ["floating", "pinned", "floating", "rail"] {
+          t.resize_next(290.0, 800.0)
+          store.apply_snapshot(parse_snapshot_json(at(pres, 40)))
+          for k in 0..<20 { t.run_for(1000.0 / 60.0); holds("right=\{right} dark=\{dark} \{pres} frame \{k}", 40) }
+          if pres != "floating" {
+            t.resize_next(250.0, 760.0)
+            store.apply_snapshot(parse_snapshot_json(at(pres, 0)))
+            for k in 0..<4 { t.run_for(1000.0 / 60.0); holds("right=\{right} dark=\{dark} \{pres} cut back, frame \{k}", 0) }
+          }
+        }
+        t.dispose()
+      }
+    }
+  })
+}

@@ -391,6 +391,10 @@ pub struct SidebarSnapshot {
   pub collapsed_icon_rail_capable : Bool
   pub collapsed_icon_rail_pref : Bool
   pub collapsed_icon_rail_width : Int
+  ///| Whether the host lets the rail grow in place (PDR-011), how wide its card grows, and the side it stands at.
+  pub rail_in_place_capable : Bool
+  pub sidebar_expanded_width : Int
+  pub sidebar_side_right : Bool
   ///| The Library section last shown in this Profile (`zan.library_section`): `"downloads"`, `"spaces"`, `"boosts"`
   ///| or `"archive"`; `""` from a private window or an older host that says nothing (the section shown stays).
   pub library_section : String
@@ -472,6 +476,9 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     collapsed_icon_rail_capable: false,
     collapsed_icon_rail_pref: false,
     collapsed_icon_rail_width: 0,
+    rail_in_place_capable: false,
+    sidebar_expanded_width: 0,
+    sidebar_side_right: false,
     library_section: "",
     window_width: 0,
     window_height: 0,
@@ -1445,6 +1452,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut collapsed_icon_rail_capable = false
   let mut collapsed_icon_rail_pref = false
   let mut collapsed_icon_rail_width = 0
+  let mut rail_in_place_capable = false
+  let mut sidebar_expanded_width = 0
+  let mut sidebar_side_right = false
   let mut library_section = ""
   let mut window_width = 0
   let mut window_height = 0
@@ -1528,6 +1538,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
     else if sj_key_eq(j, "collapsedIconRailPref") { collapsed_icon_rail_pref = sj_read_bool(j, false) }
     else if sj_key_eq(j, "collapsedIconRailWidth") { collapsed_icon_rail_width = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "sidebarExpandedWidth") { sidebar_expanded_width = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "sidebarSide") { sidebar_side_right = sj_read_str(j, "") == "right" }
     else if sj_key_eq(j, "librarySection") { library_section = library_section_of(sj_read_str(j, "")) }
     else if sj_key_eq(j, "windowWidth") { window_width = sj_read_int(j, 0) }
     else if sj_key_eq(j, "windowHeight") { window_height = sj_read_int(j, 0) }
@@ -1549,6 +1561,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "hostCaps") {
       let hc = sj_host_caps(j)
       collapsed_icon_rail_capable = hc.collapsed_icon_rail
+      rail_in_place_capable = hc.rail_in_place
       space_tip_popup_capable = hc.space_tip_popup
       favorites_drag_capable = hc.favorites_drag
       app_menu_v2 = hc.app_menu_v2
@@ -1654,7 +1667,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     },
     boosts, boosts_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
-    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_capable, collapsed_icon_rail_pref, collapsed_icon_rail_width, library_section,
+    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_capable, collapsed_icon_rail_pref, collapsed_icon_rail_width, rail_in_place_capable, sidebar_expanded_width, sidebar_side_right, library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, trailing_seam_inset, overlay, mru_switcher, omnibox_seq, omnibox_query, omnibox_matches,
@@ -2340,6 +2353,10 @@ pub struct SidebarStore {
   pub collapsed_icon_rail_capable : signals::Signal[Bool]
   pub collapsed_icon_rail_pref : signals::Signal[Bool]
   pub collapsed_icon_rail_width : signals::Signal[Int]
+  pub rail_in_place : signals::Signal[Bool]
+  pub sidebar_expanded_width : signals::Signal[Int]
+  pub sidebar_side_right : signals::Signal[Bool]
+  pub rail_mode : signals::Signal[shell_ui::RailMode]
   pub window_width : signals::Signal[Int]
   pub window_height : signals::Signal[Int]
   pub sidebar_origin_x : signals::Signal[Int]
@@ -2754,6 +2771,10 @@ pub fn SidebarStore::new(
     collapsed_icon_rail_capable: signals::signal(false),
     collapsed_icon_rail_pref: signals::signal(false),
     collapsed_icon_rail_width: signals::signal(0),
+    rail_in_place: signals::signal(false),
+    sidebar_expanded_width: signals::signal(0),
+    sidebar_side_right: signals::signal(false),
+    rail_mode: signals::signal(shell_ui::RailMode::Pinned),
     window_width: signals::signal(0),
     window_height: signals::signal(0),
     sidebar_origin_x: signals::signal(0),
@@ -3895,6 +3916,9 @@ fn SidebarStore::put_spaces_back(self : SidebarStore, told : Array[SpaceItem]) -
   self.draw_spaces(told)
 }
 
+/// The sidebar at the right always has the toolbar with it (PDR-011); what was chosen for the toolbar is kept for the left.
+fn SidebarStore::right_holds_toolbar(self : SidebarStore) -> Bool { self.snapshot.get().rail_in_place_capable && self.sidebar_side_right.get() }
+
 pub fn SidebarStore::apply_snapshot(self : SidebarStore, told : SidebarSnapshot) -> Unit {
   let prev = self.snapshot.untracked()
   let mut snap = told
@@ -4682,6 +4706,17 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.sidebar_rail_active.set(is_rail)
   self.collapsed_icon_rail_capable.set(snap.collapsed_icon_rail_capable)
   self.collapsed_icon_rail_pref.set(snap.collapsed_icon_rail_pref)
+  // (PDR-011: for who keeps the icon rail or has the sidebar at the right, and nobody else; with the toolbar that holds
+  // the toggle, and a host that sizes the surface for it)
+  self.rail_in_place.set(snap.rail_in_place_capable && snap.top_toolbar_visible && (snap.collapsed_icon_rail_pref || snap.sidebar_side_right))
+  if snap.sidebar_expanded_width > 0 { self.sidebar_expanded_width.set(snap.sidebar_expanded_width) }
+  self.sidebar_side_right.set(snap.sidebar_side_right)
+  self.rail_mode.set(match snap.sidebar_presentation {
+    "rail" => shell_ui::RailMode::Rail
+    "floating" => if snap.collapsed_icon_rail_pref { shell_ui::RailMode::Hover } else { shell_ui::RailMode::HiddenHover }
+    "hidden" => shell_ui::RailMode::Hidden
+    _ => shell_ui::RailMode::Pinned
+  })
   self.collapsed_icon_rail_width.set(if snap.collapsed_icon_rail_width > 0 { snap.collapsed_icon_rail_width } else { 0 })
   match snap.sidebar_presentation {
     "pinned" => self.sidebar_pinned.set(true)
@@ -4928,13 +4963,16 @@ pub let SIDEBAR_SEAM_REACH : Int = 7
 /// trailing edge; 0 when floating or on hosts that do not claim the gap. Everything except the scrollbar treats
 /// sidebar width as `window_w() - effective_trailing_seam()`.
 pub fn SidebarStore::effective_trailing_seam(self : SidebarStore) -> Double {
-  if self.sidebar_pinned.get() {
+  if self.sidebar_pinned.get() && !self.rail_in_place.get() {
     let v = self.trailing_seam_inset.get() - SIDEBAR_SEAM_REACH
     if v > 0 { v.to_double() } else { 0.0 }
   } else {
     0.0
   }
 }
+
+/// How much wider and taller than its card the host has made a sidebar that grows in place, for the card's shadow (PDR-011).
+pub fn SidebarStore::shadow_room(self : SidebarStore) -> Double { if self.rail_in_place.get() { self.trailing_seam_inset.get().to_double() } else { 0.0 } }
 
 /// How much wider than the docked sidebar the surface is now: what a panel (the Library) pushes the page aside by,
 /// as far as the host has moved it. The sidebar under the panel keeps its docked width; only the panel is laid out in
@@ -4950,7 +4988,7 @@ pub fn SidebarStore::push_extra(self : SidebarStore, v : view::View) -> Double {
 /// by. Every sidebar-surface layout breakpoint and overlay width calculation must
 /// read through this helper instead of raw `window_w()`.
 pub fn SidebarStore::sidebar_content_w(self : SidebarStore, v : view::View) -> Double {
-  v.window_w() - self.effective_trailing_seam() - self.push_extra(v)
+  v.window_w() - self.effective_trailing_seam() - self.push_extra(v) - self.shadow_room()
 }
 
 pub fn SidebarStore::submit_url_text(self : SidebarStore, raw : String) -> Unit {

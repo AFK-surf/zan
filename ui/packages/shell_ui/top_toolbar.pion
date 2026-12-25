@@ -51,6 +51,10 @@ pub struct TopToolbarState {
   pub loading : Bool
   pub is_secure : Bool
   pub sidebar_visible : Bool
+  ///| It runs the window's whole width with the sidebar under it in every state (PDR-011: for who keeps the icon rail or
+  ///| has the sidebar at the right): the sidebar toggle, and the Zan Menu where the system gives no menu bar, are its
+  ///| first buttons and never move.
+  pub spans_window : Bool
   pub dark : Bool
   pub is_mac : Bool
   pub leading_caption_inset : Double
@@ -77,7 +81,7 @@ pub fn TopToolbarState::empty() -> TopToolbarState {
   TopToolbarState::{
     active_tab_id: "", url: "", host: "", path: "", title: "",
     can_go_back: false, can_go_forward: false, loading: false, is_secure: true,
-    sidebar_visible: true, dark: false, is_mac: proto::keys_are_macos(ui::platform()),
+    sidebar_visible: true, spans_window: false, dark: false, is_mac: proto::keys_are_macos(ui::platform()),
     leading_caption_inset: 0.0, trailing_caption_inset: 0.0, leading_seam_inset: 0.0,
     space_theme: proto::space_theme_unset(), frame_resolved: false, frame_bg: 0L,
     paper_noise: true, is_paper: true, is_private: false, window_translucent: false,
@@ -98,6 +102,7 @@ pub enum TopToolbarIntent {
   OpenSiteControls(Double, Double, Double, Double)
   ActivateExtension(String, Double, Double, Double, Double)
   OpenExtensionsMenu(Double, Double, Double, Double)
+  OpenAppMenu(Double, Double, Double, Double)
 }
 
 #derive(Eq)
@@ -110,6 +115,7 @@ pub struct TopToolbarLayout {
   pub url_min_w : Double
   pub show_addr : Bool
   pub show_sidebar_toggle : Bool
+  pub show_app_menu : Bool
   pub show_copy : Bool
   pub show_copy_word : Bool
   pub show_split : Bool
@@ -205,8 +211,9 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   let base_lead = dmath::max(0.0, SP_8 - seam)
   let lead = dmath::max(base_lead, if s.leading_caption_inset > 0.0 { s.leading_caption_inset } else { 0.0 })
   let trail = dmath::max(SP_8, if s.trailing_caption_inset > 0.0 { s.trailing_caption_inset } else { 0.0 })
-  let show_sidebar_toggle = !s.sidebar_visible
-  let left_n = (if show_sidebar_toggle { 1 } else { 0 }) + 3
+  let show_sidebar_toggle = !s.sidebar_visible || s.spans_window
+  let show_app_menu = s.spans_window && !s.is_mac
+  let left_n = (if show_sidebar_toggle { 1 } else { 0 }) + (if show_app_menu { 1 } else { 0 }) + 3
   let inner = dmath::max(0.0, w - lead - trail)
   let need_std = (left_n + 1).to_double() * TOP_TOOLBAR_BTN_W + SP_6 + SP_8 + 40.0
   let compact = inner < need_std
@@ -241,7 +248,7 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   let url_max_w = if !show_addr { 0.0 } else { dmath::clamp(url_budget, url_min_w, TOP_TOOLBAR_URL_MAX_W) }
   TopToolbarLayout::{
     lead, trail, btn_w, gap_l, spacer_min, url_min_w, show_addr,
-    show_sidebar_toggle, show_copy, show_copy_word, show_split, show_more,
+    show_sidebar_toggle, show_app_menu, show_copy, show_copy_word, show_split, show_more,
     visible_ext_count, overflow_ext_count: ext_total - visible_ext_count, url_max_w,
   }
 }
@@ -724,6 +731,7 @@ pub fn build_top_toolbar(
   let split_s = signals::signal((s0.split_active || s0.split_count > 1, s0.split_count))
   let favicon_scope_s = signals::signal(s0.favicon_scope)
   let exts_s = signals::signal(s0.extensions)
+  let spans_s = signals::signal(s0.spans_window)
   let layout_inputs_s = signals::signal((s0.sidebar_visible, s0.leading_caption_inset, s0.trailing_caption_inset, s0.leading_seam_inset, s0.extensions.length()))
 
   root.reacts(fn() { state.get() }, fn(s : TopToolbarState) -> Unit {
@@ -746,6 +754,7 @@ pub fn build_top_toolbar(
     let sp = (s.split_active || s.split_count > 1, s.split_count); if split_s.untracked() != sp { split_s.set(sp) }
     if favicon_scope_s.untracked() != s.favicon_scope { favicon_scope_s.set(s.favicon_scope) }
     if exts_s.untracked() != s.extensions { exts_s.set(s.extensions) }
+    if spans_s.untracked() != s.spans_window { spans_s.set(s.spans_window) }
     let li = (s.sidebar_visible, s.leading_caption_inset, s.trailing_caption_inset, s.leading_seam_inset, s.extensions.length())
     if layout_inputs_s.untracked() != li { layout_inputs_s.set(li) }
   }, at_start=false)
@@ -758,7 +767,7 @@ pub fn build_top_toolbar(
     let (sb_vis, lead, trail, seam, ext_len) = layout_inputs_s.get()
     let probe = TopToolbarState::{
       ..TopToolbarState::empty(),
-      sidebar_visible: sb_vis, leading_caption_inset: lead, trailing_caption_inset: trail,
+      sidebar_visible: sb_vis, spans_window: spans_s.get(), is_mac: s0.is_mac, leading_caption_inset: lead, trailing_caption_inset: trail,
       leading_seam_inset: seam,
       extensions: if ext_len == 0 { [] } else { exts_s.untracked() },
     }
@@ -794,6 +803,13 @@ pub fn build_top_toolbar(
 
     let _ = bar.box(fn(nav : view::View) -> Unit {
       let _ = nav.row(true).rigid().lines_up(Some(view::Along::Middle)).moves_window(false)
+      nav.show(fn() { layout_c.get().show_app_menu }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.rigid().moves_window(false)
+        let _ = top_toolbar_icon_btn(slot, th, btn_w_c, fn() { "Zan Menu" }, fn() { ICON_MORE }, fn(v) {
+          let (x, y, w, h) = v.placed_window_now()
+          emit(TopToolbarIntent::OpenAppMenu(x, y, w, h))
+        })
+      })
       nav.show(fn() { layout_c.get().show_sidebar_toggle }, at_once=true, fn(slot : view::View) -> Unit {
         let _ = slot.rigid().moves_window(false)
         let _ = top_toolbar_icon_btn(slot, th, btn_w_c, fn() { "Toggle Sidebar" }, fn() { ICON_SIDEBAR }, fn(_v) { emit(TopToolbarIntent::ToggleSidebar) })
@@ -850,7 +866,8 @@ pub fn build_top_toolbar(
         let _ = slot.rigid().moves_window(false)
         let _ = top_toolbar_icon_btn(slot, th, btn_w_c,
           fn() { let n = layout_c.get().overflow_ext_count; if n > 0 { "Extensions (\{n} more)" } else { "Extensions" } },
-          fn() { ICON_MORE }, fn(v) {
+          // (`…` is the Zan Menu's; beside it, two of the same glyph would open two things)
+          fn() { if spans_s.get() { ICON_EXTENSIONS } else { ICON_MORE } }, fn(v) {
             let (x, y, w, h) = v.placed_window_now()
             emit(TopToolbarIntent::OpenExtensionsMenu(x, y, w, h))
           })

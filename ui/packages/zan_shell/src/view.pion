@@ -2493,7 +2493,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     if top > 0.0 || bottom > 0.0 { Some((top, top, bottom, bottom)) } else { None }
   }).clips(fn() {
     let (top, bottom) = card_radii()
-    top > 0.0 || bottom > 0.0
+    top > 0.0 || bottom > 0.0 || store.rail_in_place.get()
   })
   let model = zan_store_to_shell_model(
     store,
@@ -2801,9 +2801,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   }
   // (the recent downloads lifted over the sidebar while the pointer rests on the foot's Library: downloads_view.pion; in
   // the Space's own appearance, as the foot it lies over)
-  // (the sidebar's place in the window and the window's size, while it is pinned: its ground runs on across the window)
+  // (the sidebar's place in the window and the window's size, while it is pinned, or grows in place:
+  // its ground runs on across the window)
   let sidebar_frame = fn() -> (Double, Double, Double, Double) {
-    if !store.sidebar_pinned.get() && !store.sidebar_rail_active.get() {
+    if !store.sidebar_pinned.get() && !store.sidebar_rail_active.get() && !store.rail_in_place.get() {
       return (0.0, 0.0, 0.0, 0.0)
     }
     let ww = store.window_width.get()
@@ -2816,8 +2817,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   }
   // (and what a panel pushes the page aside by: the sidebar keeps its docked width under the panel)
   let trailing_seam = fn() -> Double { store.effective_trailing_seam() + store.push_extra(root) }
+  let sidebar_edges = fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+    let (l, r) = if store.sidebar_side_right.get() { (store.shadow_room(), 0.0) } else { (0.0, store.shadow_room()) }
+    (Some(l), Some(store.shadow_room()), Some(trailing_seam() + r), Some(0.0))
+  }
   let dl_body = root.box(fn(b : view::View) -> Unit {
-    let _ = b.over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(trailing_seam()), Some(0.0)) })).points(view::Live::Is(false)).stacked(view::Live::Is(48))
+    let _ = b.over_at(view::Live::By(sidebar_edges)).points(view::Live::Is(false)).stacked(view::Live::Is(48))
   })
   let dl_menu = zan_download_menu(root, store, menu_opener)
   let (dl_peek, dl_veil) = zan_dl_peek(dl_body, store, dl_menu)
@@ -2826,11 +2831,34 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let library_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let library_gone = motion::NodeWay::new(0.0)
   let trailing = fn() {
-    if store.sidebar_pinned.get() {
+    if store.sidebar_pinned.get() || (store.rail_in_place.get() && store.rail_mode.get() != shell_ui::RailMode::HiddenHover) {
       shell_ui::SHELL_DOCKED_TRAILING_INSET
     } else {
       shell_ui::SHELL_FLYOUT_TRAILING_INSET
     }
+  }
+  let rail_place = {
+    let at = shell_ui::RailPlace::new(
+      fn() { store.rail_in_place.get() },
+      fn() { store.rail_mode.get() },
+      fn() { let w = store.sidebar_expanded_width.get(); if w > 0 { w.to_double() } else { 250.0 } },
+      fn() { store.sidebar_side_right.get() },
+      fn() { store.shadow_room() },
+      // (the host keeps the surface as wide as the card till it stands, then cuts it back to the rail)
+      on_settled=fn(m) { (store.invoke)("sidebarMotionSettled", json_obj_str("presentation", if m == shell_ui::RailMode::Rail { "rail" } else { "wide" })) },
+    )
+    Some((at, shell_ui::RailFoot::{
+      library: fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) },
+      library_adorn: fn(b) { zan_dl_foot_progress(b, store) },
+      create: fn(slot) {
+        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, weight=icons::IconWeight::Semibold, opener=Some(menu_opener), turns=true, popup_root=Some(root))
+      },
+      media: fn() {
+        for t in (model.tabs)() { if t.playing_audio && !t.muted && !t.active && t.id != (model.active_tab_id)() { return Some(t) } }
+        None
+      },
+      focus_media: fn(id) { handle_sidebar_intent(store, shell_ui::ShellIntent::SelectTab(id)) },
+    }))
   }
   shell_ui::build_embedded_sidebar(
     root,
@@ -2971,6 +2999,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
             adorn=Some(fn(b) { zan_update_dot(b, store, spaced.dark) }))
         })
       },
+      place: rail_place,
     }),
     window_frame=Some(sidebar_frame),
     on_frame_theme=Some(fn(payload : String) -> Unit {
@@ -3022,7 +3051,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   }
   // Sidebar Space icon picker popover (opened from Space menu "Change Icon…"), anchored below the Space header icon.
   let icon_picker_layer = root.box(fn(b : view::View) -> Unit {
-    let _ = b.over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(trailing_seam()), Some(0.0)) })).points(view::Live::Is(false)).stacked(view::Live::Is(49))
+    let _ = b.over_at(view::Live::By(sidebar_edges)).points(view::Live::Is(false)).stacked(view::Live::Is(49))
   })
   let icon_picker_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let se = store.space_edit
@@ -3089,6 +3118,20 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     store.sidebar_tree.v = None
   }) |> ignore
   build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener)
+  if rail_place is Some((at, _)) {
+    // (the card's own hairline, drawn on its edge as it grows)
+    root.show(at.on, at_once=true, contents=true, fn(rim_host : view::View) -> Unit { let _ = rim_host.box(fn(rim : view::View) -> Unit {
+      let _ = rim.over(true).points(false).ground_drawn(fn() {
+        // (its line shows on the page's side alone: the other three lie a point past the root's own cut)
+        let g = at.shape(rim)
+        let out = if (at.right)() { 0.0 } else { 1.0 }
+        view::GroundShape::{ ..g, dx: g.dx - out, dy: g.dy - 1.0, dw: g.dw + 1.0, dh: g.dh + 2.0 }
+      }).edge(fn() {
+        let t = at.f.shown(rim)
+        if t <= 0.0 { (0.0, 0L) } else { (1.0, lg::alpha(if (spaced.dark)() { 0xFFFFFF24L } else { 0x00000014L }, t)) }
+      })
+    }) })
+  }
   // Draw above the rows without changing their clipping or hit targets. On
   // macOS the host rounds its own layer and sends no radii to the sidebar.
   let rim_radii = fn() -> (Double, Double) {
@@ -3096,7 +3139,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     else if store.composed.get().unwrap_or(false) { store.flyout_radii.get() }
     else { (ZAN_FLYOUT_CARD_R, ZAN_FLYOUT_CARD_R) }
   }
-  let _ = root.box(fn(rim : view::View) -> Unit {
+  root.show(fn() { !store.rail_in_place.get() }, at_once=true, contents=true, fn(rim_host : view::View) -> Unit { let _ = rim_host.box(fn(rim : view::View) -> Unit {
     let _ = rim.over(true).points(false).corners(fn() {
       let (top, bottom) = rim_radii()
       if top > 0.0 || bottom > 0.0 { Some((top, top, bottom, bottom)) } else { None }
@@ -3107,7 +3150,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       else if (spaced.dark)() { (1.0, 0xFFFFFF4DL) }
       else { (1.0, 0xFFFFFF73L) }
     })
-  })
+  }) })
   // A batch menu is for the selection it was opened on: when that changes (a click, a tab gone), it closes.
   root.reacts(fn() { store.tab_selection.ids().join(",") }, fn(now : String) -> Unit {
     if store.context_menu_kind.untracked() == "tabs" && batch_target_ids(store.context_menu_target_id.untracked()) != now {
