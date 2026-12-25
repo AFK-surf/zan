@@ -63,6 +63,7 @@ source_set("zan_switches") {
     "zan_fullscreen_sidebar.h",
     "zan_switches.h",
     "zan_window_close_policy.h",
+    "zan_window_min_size_policy.h",
   ]
   sources = [
     "zan_switches.cc",
@@ -296,6 +297,8 @@ source_set("zan") {
     "zan_download_observer.h",
     "zan_download_policy.h",
     "zan_drm_container_host.h",
+    "zan_drm_container_host_invar.h",
+    "zan_drm_container_partition.h",
     "zan_drm_tab_controller.h",
     "zan_drm_tab_policy.h",
     "zan_drm_tab_state.h",
@@ -357,6 +360,7 @@ source_set("zan") {
     "zan_shared_store.cc",
     "zan_shared_store.h",
     "zan_shell_view.cc",
+    "zan_sidebar_dismiss_policy.h",
     "zan_site_data.cc",
     "zan_tab_meta.cc",
     "zan_tab_meta.h",
@@ -559,6 +563,7 @@ source_set("zan") {
     sources += [
       "zan_arc_import_safari_mac.mm",
       "zan_content_window_drag_mac.mm",
+      "zan_invar_clip_mac.h",
       "zan_invar_view_mac.mm",
       "zan_overlay_corner_policy.h",
       "zan_overlay_widget_mac.mm",

@@ -281,6 +281,8 @@ PID_CXX=$!
   python3 "$ROOT/ui/scripts/check_contrast_workarounds.py" "$ROOT"
   # 4l. Disallow raw macOS ui::platform() == 0/1 or match ui::platform() in production Pion UI.
   python3 "$ROOT/ui/scripts/check_macos_platform.py" "$ROOT"
+  # 4m. Bidirectional file coverage between engine/overlay/chrome/browser/ui/zan/ and its BUILD.gn.
+  python3 "$ROOT/ui/scripts/check_zan_build_gn.py" "$ROOT"
   echo "REDLINE_LINT_GATES_OK"
 ) > "$STAGE_DIR/lint.out" 2> "$STAGE_DIR/lint.err" &
 PID_LINT=$!
