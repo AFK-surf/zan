@@ -153,16 +153,59 @@ test("a git that hangs is killed: check and apply fail in time, naming the step"
   assert.equal(fs.readFileSync(path.join(src, "a/x.cc"), "utf8"), X, "nothing written");
 });
 
+const PS_LIST_MAX_BUFFER = 16 * 1024 * 1024;
+function listMatchingProcesses(mark, { platform = process.platform, spawnSyncImpl = spawnSync, maxBuffer = PS_LIST_MAX_BUFFER } = {}) {
+  const [cmd, args] = platform === "win32"
+    ? ["powershell", ["-NoProfile", "-NonInteractive", "-Command",
+      `Get-CimInstance Win32_Process | Where-Object { $_.Name -ne 'powershell.exe' -and $_.CommandLine -and $_.CommandLine.Contains('${mark.replace(/'/g, "''")}') } | ForEach-Object { $_.CommandLine }`]]
+    : ["ps", ["-xo", "command="]];
+  const r = spawnSyncImpl(cmd, args, { encoding: "utf8", maxBuffer });
+  if (r.error) {
+    throw new Error(`process listing failed (${cmd} ${args.join(" ")}): ${r.error.message || r.error}`, { cause: r.error });
+  }
+  if (r.status !== 0) {
+    const detail = String(r.stderr || "").trim();
+    throw new Error(`process listing exited ${r.status} (${cmd} ${args.join(" ")})${detail ? `: ${detail}` : ""}`);
+  }
+  return String(r.stdout || "").split(/\r?\n/).filter((l) => l.includes(mark));
+}
+
 test("what a hung git started dies with it, on Windows too", () => {
   const mark = `sleep ${30_000 + process.pid}`;
-  const alive = () => (process.platform === "win32"
-    ? execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command",
-      "Get-CimInstance Win32_Process | Where-Object { $_.Name -ne 'powershell.exe' } | ForEach-Object { $_.CommandLine }"], { encoding: "utf8" })
-    : execFileSync("ps", ["-axo", "command="], { encoding: "utf8" })).split(/\r?\n/).filter((l) => l.includes(mark));
   const t0 = Date.now();
   assert.throws(() => runGit(["-c", `alias.zanhang=!${mark}`, "zanhang"], { limitMs: 2000, ownGroup: process.platform !== "win32" }), GitTimeout);
   assert.ok(Date.now() - t0 < 60_000, "in time");
-  assert.deepEqual(alive(), []);
+  assert.deepEqual(listMatchingProcesses(mark), []);
+});
+
+test("process listing handles >1 MiB output without ENOBUFS and surfaces spawn errors explicitly", () => {
+  const mark = "sleep 999999";
+  const seen = [];
+  const bigOutputRunner = (cmd, args, opts) => {
+    seen.push({ cmd, args, opts });
+    return spawnSync(process.execPath, [
+      "-e",
+      `process.stdout.write("x".repeat(1500000) + "\\n" + ${JSON.stringify(mark)} + "\\n");`,
+    ], opts);
+  };
+  assert.deepEqual(listMatchingProcesses(mark, { platform: "linux", spawnSyncImpl: bigOutputRunner }), [mark]);
+  assert.deepEqual(seen[0].args, ["-xo", "command="]);
+  assert.ok(seen[0].opts.maxBuffer >= 16 * 1024 * 1024);
+
+  // Too-small maxBuffer hits real ENOBUFS and must throw explicitly instead of returning [].
+  assert.throws(
+    () => listMatchingProcesses(mark, { platform: "linux", spawnSyncImpl: bigOutputRunner, maxBuffer: 1024 }),
+    /process listing failed \(ps -xo command=\):.*ENOBUFS/,
+  );
+
+  // Non-zero exit code must throw explicitly instead of returning [].
+  assert.throws(
+    () => listMatchingProcesses(mark, {
+      platform: "linux",
+      spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "ps denied", error: undefined }),
+    }),
+    /process listing exited 1 \(ps -xo command=\): ps denied/,
+  );
 });
 
 test("at a terminal git stays in our process group, so that Ctrl-C reaches it", { skip: process.platform === "win32" }, () => {
