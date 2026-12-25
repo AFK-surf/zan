@@ -339,6 +339,7 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
   .fill()
   .ground(view::Live::Is(0L))
   .points(view::Live::Is(false))
+  .hides(view::Live::Is(true))
   .center()
   // 0 sidebar row, 1 card (upright or sideways); the first shape is shown at once.
   let morph = motion::NodeWay::new(1.0)

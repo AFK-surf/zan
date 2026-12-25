@@ -5750,6 +5750,7 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
       Some(match to_now() { Some((_, _, _, h, _, _)) => mix(vh, h); None => vh })
     }))
     .points(view::Live::Is(false))
+    .hides(view::Live::Is(true))
     .in_hand(view::Live::By(fn() { dr.id.get() != "" && dr.landing.get() == "" }))
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))

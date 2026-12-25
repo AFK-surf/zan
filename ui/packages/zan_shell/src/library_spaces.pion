@@ -1197,6 +1197,7 @@ fn zan_lib_tab_drag_overlay(host : view::View, store : SidebarStore, model : she
     .height(view::Live::Is(Some(2.0)))
     .radius(view::Live::Is(1.0))
     .points(view::Live::Is(false))
+    .hides(view::Live::Is(true))
     .ground(view::Live::By(fn() { lg::surface_in(line).accent }))
   })
   host.show(fn() { tab_drag.active() }, at_once=true, fn(ghost : view::View) -> Unit {
@@ -1213,6 +1214,7 @@ fn zan_lib_tab_drag_overlay(host : view::View, store : SidebarStore, model : she
     .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
     .gap(view::Live::Is(8.0))
     .points(view::Live::Is(false))
+    .hides(view::Live::Is(true))
     .ground(view::Live::By(fn() {
       let base = if lg::is_dark_in(ghost) { 0x26262BFFL } else { 0xFFFFFFFFL }
       lg::over(base, shell_ui::shell_tab_selected(model))
