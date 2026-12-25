@@ -4282,6 +4282,7 @@ struct ZanInvarSidebar {
       cb();
     }
   }
+  void NotifyDrmBoundsChanged() {}
   void OnHostBoundsChanged();
   void OnComposed(bool composed);
 ''' + sidebar_backdrop_probe(sidebar_src) + r'''

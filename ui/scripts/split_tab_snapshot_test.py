@@ -161,6 +161,7 @@ struct SessionTabHelper {
 
 namespace chrome {
 bool CanGoBack(content::WebContents*) { return false; }
+bool CanGoForward(content::WebContents* wc) { return wc && wc->GetController().CanGoForward(); }
 }  // namespace chrome
 
 struct TabRow {
@@ -216,6 +217,14 @@ struct Placement {
   std::string essential_id;
 };
 
+void ApplyDrmTabSnapshot(content::WebContents*,
+                         base::DictValue&,
+                         std::string&,
+                         bool&,
+                         bool&,
+                         bool,
+                         std::optional<base::DictValue>&) {}
+
 int main() {
   TabStripModel model_obj;
   model_obj.rows.push_back({{100, "Plain", {"https://plain.example"}, false, false, {}}, false, std::nullopt});
@@ -239,6 +248,7 @@ int main() {
   std::string active_pwa_id;
   bool active_pwa_can_uninstall = false;
   base::DictValue active_site_security;
+  std::optional<base::DictValue> active_drm;
   std::string active_profile_id = "Default";
   std::string active_space_id_ = "sp-work";
   std::map<std::string, std::map<int, Placement>> tab_placements_by_profile_;

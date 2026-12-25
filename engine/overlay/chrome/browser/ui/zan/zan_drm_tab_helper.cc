@@ -16,8 +16,13 @@
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/tab_list/tab_removed_reason.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/zan/zan_drm_invar_surface.h"
+#include "chrome/browser/ui/zan/zan_drm_invar_surface_policy.h"
+#include "chrome/browser/ui/zan/zan_drm_w2_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
@@ -236,6 +241,18 @@ bool IsDrmTabEnabled(Profile* profile) {
   return prefs && prefs->FindPreference(kDrmTabEnabledPref) &&
          prefs->GetBoolean(kDrmTabEnabledPref);
 }
+bool IsSystemDrmAvailable() {
+#if BUILDFLAG(IS_WIN)
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  if (!loader || !loader->EnsureLoaded()) return false;
+  return DrmInvarSurfaceCapsReady(
+      loader->capabilities(), loader->attach_ex() != nullptr,
+      loader->detach() != nullptr, loader->push_snapshot() != nullptr,
+      loader->native_view() != nullptr);
+#else
+  return false;
+#endif
+}
 DrmRoutingConfig DrmRoutingConfigFromPrefs(Profile* profile) {
   DrmRoutingConfig cfg;
   cfg.enabled = IsDrmTabEnabled(profile);
@@ -266,7 +283,7 @@ ZanDrmTabHelper::ZanDrmTabHelper(content::WebContents* contents)
   const std::string raw_key =
       profile ? profile->GetPath().BaseName().AsUTF8Unsafe() : std::string();
   controller_ = std::make_unique<DrmTabController>(
-      this, CurrentDrmPlatform(), /*system_drm_available=*/false, is_otr,
+      this, CurrentDrmPlatform(), IsSystemDrmAvailable(), is_otr,
       DrmProfileIdFromKey(is_otr, raw_key), DrmRoutingConfigFromPrefs(profile),
       shown_tracker_.shown());
   controller_->OnTabMutedChanged(contents->IsAudioMuted());
@@ -355,11 +372,29 @@ void ZanDrmTabHelper::WebContentsDestroyed() {
     controller_.reset();
   }
 }
+void ZanDrmTabHelper::OnDetachingFromWindow() {
+  // Tear down any active/activating container BEFORE the tab moves to another
+  // top-level window so the child HWND is never stranded under the old parent,
+  // without recording user take-off so the tab can re-enter in its new window.
+  if (controller_ && (snapshot_.in_container || snapshot_.activating)) {
+    controller_->OnTabDetachedFromWindow();
+  }
+}
 std::unique_ptr<DrmContainerHost> ZanDrmTabHelper::CreateDrmContainerHost(
-    DrmContainerBackend) {
-  ++counters_.containers_created;
-  ++GlobalCounters().containers_created;
+    DrmContainerBackend backend) {
+#if BUILDFLAG(IS_WIN)
+  const auto unsupported = DrmInvarHostUnsupportedMask(backend);
+  if (!unsupported.has_value()) return nullptr;
+  auto host = CreateZanDrmInvarContainerHost(backend, *unsupported);
+  if (host) {
+    ++counters_.containers_created;
+    ++GlobalCounters().containers_created;
+  }
+  return host;
+#else
+  (void)backend;
   return nullptr;
+#endif
 }
 void* ZanDrmTabHelper::GetDrmNativeParentView() {
   if (!web_contents()) return nullptr;
@@ -452,7 +487,7 @@ bool ZanDrmTabHelper::DrmPageAreaHasKeyboard() {
 }
 void ZanDrmTabHelper::RunDrmHostShortcut(DrmHostShortcut shortcut) {
   ++counters_.shortcuts_run;
-  if (on_shortcut_) on_shortcut_.Run(shortcut);
+  if (on_shortcut_) on_shortcut_.Run(web_contents(), shortcut);
 }
 
 void ZanDrmTabHelper::ReadProfileCookies(
@@ -650,6 +685,38 @@ void ZanDrmTabStripObserver::OnTabStripModelDestroyed(
     DrmTabStripObservers().erase(tab_strip_model);
   }
 }
+void ZanDrmTabStripObserver::ApplyCallbacksToHelper(ZanDrmTabHelper* helper) {
+  if (!helper) return;
+  helper->SetDisplayStateChangedCallback(on_display_changed_);
+  helper->SetShortcutHandler(on_shortcut_);
+}
+void ZanDrmTabStripObserver::SetCallbacks(
+    base::RepeatingClosure on_display_changed,
+    ZanDrmTabHelper::ShortcutCallback on_shortcut) {
+  on_display_changed_ = std::move(on_display_changed);
+  on_shortcut_ = std::move(on_shortcut);
+  if (!model_) return;
+  for (int i = 0; i < model_->count(); ++i) {
+    if (auto* wc = model_->GetWebContentsAt(i)) {
+      ApplyCallbacksToHelper(ZanDrmTabHelper::FromWebContents(wc));
+    }
+  }
+}
+void SetDrmTabStripCallbacks(
+    TabStripModel* model,
+    base::RepeatingClosure on_display_changed,
+    ZanDrmTabHelper::ShortcutCallback on_shortcut) {
+  if (!model) return;
+  const bool has_callbacks =
+      static_cast<bool>(on_display_changed) || static_cast<bool>(on_shortcut);
+  if (has_callbacks) EnsureDrmTabStripObserver(model);
+  auto& observers = DrmTabStripObservers();
+  auto it = observers.find(model);
+  if (it != observers.end() && it->second) {
+    it->second->SetCallbacks(std::move(on_display_changed),
+                             std::move(on_shortcut));
+  }
+}
 void ZanDrmTabStripObserver::AttachIfEnabled(content::WebContents* contents,
                                              bool active_in_strip) {
   if (!contents) return;
@@ -659,7 +726,10 @@ void ZanDrmTabStripObserver::AttachIfEnabled(content::WebContents* contents,
     ZanDrmTabHelper::CreateForWebContents(contents);
     helper = ZanDrmTabHelper::FromWebContents(contents);
   }
-  if (helper) helper->SetActiveInStrip(active_in_strip);
+  if (helper) {
+    ApplyCallbacksToHelper(helper);
+    helper->SetActiveInStrip(active_in_strip);
+  }
 }
 void ZanDrmTabStripObserver::SyncVisibleInStrip() {
   if (!model_) return;
@@ -709,10 +779,25 @@ void ZanDrmTabStripObserver::OnTabStripModelChanged(
       if (item.contents && ZanDrmTabHelper::FromWebContents(item.contents))
         moved.push_back(item.contents);
   } else if (type == TabStripModelChange::kReplaced) {
-    MarkInactive(change.GetReplace()->old_contents);
+    content::WebContents* old_wc = change.GetReplace()->old_contents;
+    MarkInactive(old_wc);
+    if (auto* h = old_wc ? ZanDrmTabHelper::FromWebContents(old_wc) : nullptr) {
+      h->SetDisplayStateChangedCallback(base::RepeatingClosure());
+      h->SetShortcutHandler(ZanDrmTabHelper::ShortcutCallback());
+    }
   } else if (type == TabStripModelChange::kRemoved) {
-    for (const auto& r : change.GetRemove()->contents)
+    for (const auto& r : change.GetRemove()->contents) {
       MarkInactive(r.contents);
+      if (auto* h = r.contents ? ZanDrmTabHelper::FromWebContents(r.contents)
+                               : nullptr) {
+        h->SetDisplayStateChangedCallback(base::RepeatingClosure());
+        h->SetShortcutHandler(ZanDrmTabHelper::ShortcutCallback());
+        if (r.remove_reason == TabRemovedReason::kInsertedIntoOtherTabStrip ||
+            r.remove_reason == TabRemovedReason::kInsertedIntoSidePanel) {
+          h->OnDetachingFromWindow();
+        }
+      }
+    }
   }
   if (type == TabStripModelChange::kInserted ||
       type == TabStripModelChange::kReplaced ||
@@ -725,12 +810,18 @@ void ZanDrmTabStripObserver::OnTabStripModelChanged(
       if (item.contents && !ZanDrmTabHelper::FromWebContents(item.contents))
         AttachIfEnabled(item.contents, false);
     for (content::WebContents* wc : moved)
-      if (auto* h = ZanDrmTabHelper::FromWebContents(wc))
+      if (auto* h = ZanDrmTabHelper::FromWebContents(wc)) {
+        ApplyCallbacksToHelper(h);
         h->OnTabBoundsChanged();
+      }
   } else if (type == TabStripModelChange::kReplaced) {
-    if (content::WebContents* wc = change.GetReplace()->new_contents;
-        wc && !ZanDrmTabHelper::FromWebContents(wc))
-      AttachIfEnabled(wc, false);
+    if (content::WebContents* wc = change.GetReplace()->new_contents) {
+      if (auto* h = ZanDrmTabHelper::FromWebContents(wc)) {
+        ApplyCallbacksToHelper(h);
+      } else {
+        AttachIfEnabled(wc, false);
+      }
+    }
   }
 }
 

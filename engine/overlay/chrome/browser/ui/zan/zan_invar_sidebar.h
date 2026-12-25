@@ -77,6 +77,7 @@ enum class ToolbarIntent;
 class ZanArcImport;
 class ZanBoostManager;
 class ZanDownloadObserver;
+enum class DrmHostShortcut;
 class ZanDownloadFlightWidget;
 class ZanDragCardWidget;
 class ZanSpaceTipWidget;
@@ -1091,6 +1092,18 @@ class ZanInvarSidebar : public TabStripModelObserver,
 #if BUILDFLAG(IS_WIN)
   bool last_overlay_nav_committed_ = false;
 #endif
+  void BindDrmTabStripCallbacks(TabStripModel* model);
+  void ClearDrmTabStripCallbacks(TabStripModel* model);
+  void NotifyDrmBoundsChanged();
+  void ForwardDrmTabZoomChanged(content::WebContents* wc,
+                                double new_zoom_level);
+  void SyncActiveDrmCommandState();
+  void SyncDrmCommandStateForStrip(TabStripModel* tab_strip_model,
+                                   content::WebContents* old_contents,
+                                   content::WebContents* new_contents);
+  void HandleDrmDisplayStateChanged();
+  void HandleDrmHostShortcut(content::WebContents* source_wc,
+                             DrmHostShortcut shortcut);
   base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{this};
 };
 

@@ -621,6 +621,9 @@ class DrmTabController final : public DrmContainerHostDelegate {
     Reconcile();
   }
   // Final, whatever the state machine still had to say about it.
+  void OnTabDetachedFromWindow() {
+    Apply(machine_.OnTabDetachedFromWindow());
+  }
   void OnTabClosed() {
     closed_ = true;
     Apply(machine_.OnTabClosed());

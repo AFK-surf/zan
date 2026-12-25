@@ -196,10 +196,15 @@ bool PointerStartedInSidebarPlatform(void* native, bool keyboard) {
 void FocusInvarNativeViewPlatform(Widget* host, void*) { if (host->on_focus) host->on_focus(); }
 bool InvarNativeViewHasFocusPlatform(void* native) { return native && ZanInvarLoader::focused; }
 struct TabStripModelChange {};
-struct TabStripSelectionChange {};
+struct TabStripSelectionChange {
+  void* old_contents = nullptr;
+  void* new_contents = nullptr;
+  bool active_tab_changed() const { return false; }
+};
 struct SplitTabChange {};
 struct Sidebar {
   static ZanInvarLoader* SurfaceLoader() { return ZanInvarLoader::ForSidebar(); }
+  void SyncDrmCommandStateForStrip(TabStripModel*, void*, void*) {}
   void OnTabStripModelChanged(TabStripModel*, const TabStripModelChange&, const TabStripSelectionChange&);
   void OnSplitTabChanged(const SplitTabChange&);
   void PushSnapshot() {}
