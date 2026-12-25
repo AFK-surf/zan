@@ -754,14 +754,23 @@ bool KeepWhatIsStillInMadeFolder(const base::DictValue& prof,
     }
     return live;
   };
-  // `now` put where the Space had it (`was`), when it is right in the folder.
+  std::set<std::string> taken;
+  if (const base::ListValue* gone = snapshot->FindList("folders")) {
+    for (const base::Value& entry : *gone) {
+      taken.insert(TextOf(*entry.GetDict().FindDict("folder"), "id"));
+    }
+  }
+  // `now` put where the Space had it (`was`), when it is right in the folder:
+  // in none, unless it was in one that is not among those taken. (Out of one
+  // that was, it was moved since, and that one may be elsewhere now.)
   const auto as_in_space = [&](const base::DictValue& now,
                                const base::DictValue& was,
                                const char* parent_key) {
     base::DictValue out = now.Clone();
     out.Set("spaceId", space_id);
     if (TextOf(out, parent_key) == made_id) {
-      if (const base::Value* parent = was.Find(parent_key)) {
+      if (const base::Value* parent = was.Find(parent_key);
+          parent && !taken.contains(TextOf(was, parent_key))) {
         out.Set(parent_key, parent->Clone());
       } else {
         out.Remove(parent_key);
@@ -773,12 +782,6 @@ bool KeepWhatIsStillInMadeFolder(const base::DictValue& prof,
   const auto folders = live_by_id("folders");
   if (!folders.contains(made_id)) {
     return false;
-  }
-  std::set<std::string> taken;
-  if (const base::ListValue* gone = snapshot->FindList("folders")) {
-    for (const base::Value& entry : *gone) {
-      taken.insert(TextOf(*entry.GetDict().FindDict("folder"), "id"));
-    }
   }
   // The folders that go back: the Space's own still in it, and any made in
   // those since. (One made right in it since stays: TakeMadeFolderOutOfProfile)
