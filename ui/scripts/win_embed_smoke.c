@@ -346,6 +346,13 @@ static void on_card_composed(void* host_ctx, int32_t sid, int32_t composed) {
   if (g_card) card_region(g_card, g_card_r, composed);
 }
 
+// What the card said last, 0 while it has said nothing. It may speak before it is placed (Invar builds a surface's
+// first frame out of sight), so whoever sets the region afterwards goes by this, as the browser does (`composed_`).
+static int card_composed(void) {
+  const int n = g_composed_n < 8 ? g_composed_n : 8;
+  return n > 0 ? g_composed_said[n - 1] : 0;
+}
+
 static int pred_composed_said(void* ctx) {
   return g_composed_n >= *(const int*)ctx;
 }
@@ -618,7 +625,7 @@ static int run_sidebar_corners(HMODULE dll, const ZanInvarHostVtable* vt, zan_in
   g_card = sid > 0 ? place_card(parent, (HWND)view(sid)) : NULL;
   if (!g_card) return 0;
   g_card_r = r;
-  card_region(g_card, r, 0);  // (composed unknown till its first frame: as the browser starts)
+  card_region(g_card, r, card_composed());
   corners(sid, CARD_R_DIP, CARD_R_DIP);
   push(sid, kCardSnapshot, (uint32_t)strlen(kCardSnapshot));
   int one = 1;
@@ -639,7 +646,7 @@ static int run_sidebar_corners(HMODULE dll, const ZanInvarHostVtable* vt, zan_in
   g_card = sid > 0 ? place_card(parent, (HWND)view(sid)) : NULL;
   if (!g_card) return 0;
   g_card_r = r;
-  card_region(g_card, r, 0);
+  card_region(g_card, r, card_composed());
   corners(sid, CARD_R_DIP, CARD_R_DIP);
   push(sid, kCardSnapshot, (uint32_t)strlen(kCardSnapshot));
   pump_until(pred_composed_said, &one, 3000);

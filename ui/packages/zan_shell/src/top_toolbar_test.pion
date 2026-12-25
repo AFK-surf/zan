@@ -133,7 +133,7 @@ test "top_toolbar flat JSON parsing, activeTabId, URL split, SpaceTheme & set_in
     let wid1 = 7
     register_attached_surface(wid1, "top_toolbar")
     // Order A: set_insets(78) first, then snapshot omitting inset fields preserves 78; explicit 0 clears.
-    zan_pion_set_insets(wid1, 0, 78)
+    unsafe { zan_pion_set_insets(wid1, 0, 78) }
     route_snapshot(wid1, "{\"activeTabId\":1,\"url\":\"https://a.example\",\"sidebarVisible\":false}")
     let s1 = top_toolbars_by_wid[wid1].untracked()
     debug_assert(s1.active_tab_id == "1" && s1.leading_caption_inset == 78.0 && s1.url == "https://a.example", "JInt activeTabId & omitted inset preserved, got tab=\{s1.active_tab_id} lead=\{s1.leading_caption_inset}")
@@ -147,7 +147,7 @@ test "top_toolbar flat JSON parsing, activeTabId, URL split, SpaceTheme & set_in
     let wid2 = 8
     register_attached_surface(wid2, "top_toolbar")
     route_snapshot(wid2, "{\"url\":\"https://b.example\",\"leadingCaptionInset\":64,\"trailingCaptionInset\":138}")
-    zan_pion_set_insets(wid2, 0, 78)
+    unsafe { zan_pion_set_insets(wid2, 0, 78) }
     let mid = top_toolbars_by_wid[wid2].untracked()
     debug_assert(mid.leading_caption_inset == 78.0 && mid.trailing_caption_inset == 138.0, "set_insets updates leading & keeps trailing")
     route_snapshot(wid2, "{\"url\":\"https://c.example\"}")
@@ -771,13 +771,13 @@ test "top_toolbar real zan_pion_detach clears routes & diagnostics and same-wid 
     // Open a real Invar window slot, register, route snapshot + insets, and draw a frame.
     let wid = ui::window_open_here("top_toolbar")
     register_attached_surface(wid, "top_toolbar")
-    zan_pion_set_insets(wid, 0, 78)
+    unsafe { zan_pion_set_insets(wid, 0, 78) }
     route_snapshot(wid, tt_sample_snapshot(true, false, 78, 0, ""))
     let _ = ui::window_frame(wid, 1200.0, 40.0, 2.0, 0.0)
     debug_assert(top_toolbars_by_wid.contains(wid) && diagnostic_surfaces.contains(wid), "top_toolbar registered & in diagnostics")
 
     // Real zan_pion_detach(wid) must immediately clear BOTH top_toolbars_by_wid and diagnostic_surfaces.
-    zan_pion_detach(wid)
+    unsafe { zan_pion_detach(wid) }
     debug_assert(!top_toolbars_by_wid.contains(wid), "zan_pion_detach must clear top_toolbars_by_wid")
     debug_assert(!diagnostic_surfaces.contains(wid), "zan_pion_detach must clear diagnostic_surfaces")
 
@@ -792,7 +792,7 @@ test "top_toolbar real zan_pion_detach clears routes & diagnostics and same-wid 
     let s2 = top_toolbars_by_wid[wid].untracked()
     debug_assert(s2.url == "https://reused-after-detach.example" && s2.leading_caption_inset == 0.0 && s2.sidebar_visible, "reused wid routes cleanly without old inset 78")
 
-    zan_pion_detach(wid)
+    unsafe { zan_pion_detach(wid) }
     t.frame()
     debug_assert(!top_toolbars_by_wid.contains(wid) && !diagnostic_surfaces.contains(wid), "final zan_pion_detach cleans routes & diagnostics")
     t.dispose()

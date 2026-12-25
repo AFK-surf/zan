@@ -748,10 +748,14 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   CHECK(ivo_gpu3d_buffer_create(1, 2, 3, reinterpret_cast<const uint8_t*>(u_color),
                                 static_cast<int>(sizeof(u_color))) == 1);
   CHECK(ivo_gpu3d_pipeline_create(1, 1, g3d_pipe.data(), static_cast<int>(g3d_pipe.size())) == 1);
+  // The device compiles the pipeline on another thread. Until its report says that it is ready, a pass
+  // with it is refused without an error, for the app to draw later.
+  CHECK((dev_g3d_caps & IV_G3D_CAP_LATE_PIPELINES) != 0u);
+  CHECK(ivo_gpu3d_pipeline_status(1) == IVO_G3D_PIPELINE_PENDING);
   CHECK(ivo_gpu3d_pass_run(1, 4, 16, 16, 0, g3d_pass.data(),
-                           static_cast<int>(g3d_pass.size())) == 1);
-  const uint64_t expected_batch1_ops = ivo_g.next_op_seq;
-  CHECK(expected_batch1_ops == 8u && ivo_g.unacked_ops.count == 8u && ivo_g.acked_op_seq == 0u);
+                           static_cast<int>(g3d_pass.size())) == 0);
+  CHECK(ivo_gpu3d_last_error() == 0);  // MB_GPU3D_ERR_NONE
+  CHECK(ivo_g.next_op_seq == 7u && ivo_g.unacked_ops.count == 7u && ivo_g.acked_op_seq == 0u);
 
   auto encode_v2_ops = [&](const ZanLease& lease, uint64_t first_seq,
                            const iv_op* op_list, uint32_t op_count,
@@ -787,30 +791,77 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
 
   ivo_present_batch batch1 = {};
   ivo_fill(&batch1);
-  CHECK(batch1.ops_first_seq == 1u && batch1.op_count == 8u);
+  CHECK(batch1.ops_first_seq == 1u && batch1.op_count == 7u);
   const ZanLease v2_op1 = {kEpochV2, 1, 1, 99, 0};
   std::vector<uint8_t> op_pkt1;
   CHECK(encode_v2_ops(v2_op1, batch1.ops_first_seq, batch1.ops, batch1.op_count, op_pkt1));
   ivo_sent(&batch1, batch1.op_count, 1);
   ivo_fill_end(&batch1);
-  CHECK(ivo_g.unacked_ops.count == 8u && ivo_g.sent_op_seq == 8u);
+  CHECK(ivo_g.unacked_ops.count == 7u && ivo_g.sent_op_seq == 7u);
 
   CHECK(gpu_api2->calls.encode(gpu_v2, v2_op1, wt.ctx, wt.target,
                                op_pkt1.data(), op_pkt1.size()));
+  // The post-encode report acknowledges all 7 ops with no failure. The compile may have ended already, so
+  // here and below a report may also carry the pipeline's one READY record.
+  uint32_t ready_records = 0;
+  auto take_ready_report = [&]() -> size_t {
+    const size_t len = gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf));
+    if (!len) return 0;
+    CHECK(len >= IV_REPORT_HEADER_BYTES && rd32(rep_buf + 0) == IV_REPORT_V3);
+    const uint32_t count = rd32(rep_buf + 4);
+    CHECK(len == IV_REPORT_HEADER_BYTES + static_cast<size_t>(count) * IV_REPORT_RECORD_BYTES);
+    for (size_t at = IV_REPORT_HEADER_BYTES; at + IV_REPORT_RECORD_BYTES <= len;
+         at += IV_REPORT_RECORD_BYTES) {
+      CHECK(rd32(rep_buf + at) == IV_OP_G3D_PIPELINE_READY);
+      CHECK(rd32(rep_buf + at + 8) == IV_G3D_OBJ_PIPELINE && rd32(rep_buf + at + 12) == 1u);
+    }
+    ready_records += count;
+    CHECK(rd32(rep_buf + 12) == dev_g3d_caps && rd64(rep_buf + 16) == kEpochV2);
+    CHECK(rd64(rep_buf + 32) == 7u && rd64(rep_buf + 48) == ready_records);
+    ivo_report(rep_buf, len);
+    return len;
+  };
+  CHECK(take_ready_report() != 0);
+  CHECK(ivo_g.unacked_ops.count == 0u && ivo_g.acked_op_seq == 7u);
+  CHECK(gpu_api2->calls.retire(gpu_v2, v2_op1));
+  // Ready without another frame. A minute is for WARP on a busy runner.
+  const ULONGLONG ready_until = GetTickCount64() + 60000;
+  while (ivo_gpu3d_pipeline_status(1) == IVO_G3D_PIPELINE_PENDING && GetTickCount64() < ready_until) {
+    if (!take_ready_report()) Sleep(2);
+  }
+  CHECK(ivo_gpu3d_pipeline_status(1) == IVO_G3D_PIPELINE_READY);
+  CHECK(ready_records == 1u && ivo_g.dev_fail_total == 1u);  // fail_total counts READY too
+  CHECK(ivo_g.stream_gen == gen_before);
+  CHECK(g_ivo_outside_reset_calls == notify_after_init);
+
+  // The pass is taken now, and drawn from the next packet.
+  CHECK(ivo_gpu3d_pass_run(1, 4, 16, 16, 0, g3d_pass.data(),
+                           static_cast<int>(g3d_pass.size())) == 1);
+  CHECK(ivo_g.next_op_seq == 8u && ivo_g.unacked_ops.count == 1u);
+  ivo_present_batch pass_batch = {};
+  ivo_fill(&pass_batch);
+  CHECK(pass_batch.ops_first_seq == 8u && pass_batch.op_count == 1u);
+  const ZanLease v2_pass = {kEpochV2, 1, 2, 99, 0};
+  std::vector<uint8_t> pass_pkt;
+  CHECK(encode_v2_ops(v2_pass, pass_batch.ops_first_seq, pass_batch.ops, pass_batch.op_count, pass_pkt));
+  ivo_sent(&pass_batch, pass_batch.op_count, 1);
+  ivo_fill_end(&pass_batch);
+  CHECK(gpu_api2->calls.encode(gpu_v2, v2_pass, wt.ctx, wt.target,
+                               pass_pkt.data(), pass_pkt.size()));
   // Two-phase take_report: post-encode gets the 56B ok report, post-retire is empty.
   const size_t rlen1 = gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf));
   CHECK(rlen1 == IV_REPORT_HEADER_BYTES);
   CHECK(rd32(rep_buf + 0) == IV_REPORT_V3 && rd32(rep_buf + 4) == 0u);
   CHECK(rd32(rep_buf + 12) == dev_g3d_caps);
-  CHECK(rd64(rep_buf + 16) == kEpochV2 && rd64(rep_buf + 32) == 8u && rd64(rep_buf + 48) == 0u);
-  CHECK(gpu_api2->calls.retire(gpu_v2, v2_op1));
+  CHECK(rd64(rep_buf + 16) == kEpochV2 && rd64(rep_buf + 32) == 8u && rd64(rep_buf + 48) == 1u);
+  CHECK(gpu_api2->calls.retire(gpu_v2, v2_pass));
   uint8_t retire_rep_buf[ZAN_MAX_REPORT] = {};
   CHECK(gpu_api2->take_report(gpu_v2, retire_rep_buf, sizeof(retire_rep_buf)) == 0);
-  // Feed report 1 into producer op-queue: normal ack drains unacked_ops to 0 with 0 resets.
+  // Feed it into producer op-queue: normal ack drains unacked_ops to 0 with 0 resets.
   ivo_report(rep_buf, rlen1);
   CHECK(ivo_g.unacked_ops.count == 0u);
   CHECK(ivo_g.acked_op_seq == 8u);
-  CHECK(ivo_g.dev_fail_total == 0u);
+  CHECK(ivo_g.dev_fail_total == 1u);
   CHECK(ivo_g.stream_gen == gen_before);
   CHECK(g_ivo_outside_reset_calls == notify_after_init);
 
@@ -822,7 +873,7 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   ivo_present_batch batch2 = {};
   ivo_fill(&batch2);
   CHECK(batch2.ops_first_seq == 9u && batch2.op_count == 1u);
-  const ZanLease v2_op2 = {kEpochV2, 1, 2, 99, 0};
+  const ZanLease v2_op2 = {kEpochV2, 1, 3, 99, 0};
   std::vector<uint8_t> op_pkt2;
   CHECK(encode_v2_ops(v2_op2, batch2.ops_first_seq, batch2.ops, batch2.op_count, op_pkt2));
   ivo_sent(&batch2, batch2.op_count, 1);
@@ -833,7 +884,7 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   const size_t rlen2 = gpu_api2->take_report(gpu_v2, rep_buf, sizeof(rep_buf));
   CHECK(rlen2 == IV_REPORT_HEADER_BYTES + IV_REPORT_RECORD_BYTES);
   CHECK(rd32(rep_buf + 0) == IV_REPORT_V3 && rd32(rep_buf + 4) == 1u);
-  CHECK(rd64(rep_buf + 32) == 9u && rd64(rep_buf + 48) == 1u);
+  CHECK(rd64(rep_buf + 32) == 9u && rd64(rep_buf + 48) == 2u);
   CHECK(rd32(rep_buf + IV_REPORT_HEADER_BYTES + 0) == IV_OP_FAIL_COMPILE);
   CHECK(rd32(rep_buf + IV_REPORT_HEADER_BYTES + 12) == 11u);
   CHECK(gpu_api2->calls.retire(gpu_v2, v2_op2));
@@ -841,7 +892,7 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   ivo_report(rep_buf, rlen2);
   CHECK(ivo_g.unacked_ops.count == 0u);
   CHECK(ivo_g.acked_op_seq == 9u);
-  CHECK(ivo_g.dev_fail_total == 1u);
+  CHECK(ivo_g.dev_fail_total == 2u);
   CHECK(ivo_u32_set_has(&ivo_g.failed_programs, 11u));
   CHECK(ivo_g.stream_gen == gen_before);
   CHECK(g_ivo_outside_reset_calls == notify_after_init);

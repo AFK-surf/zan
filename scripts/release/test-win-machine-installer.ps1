@@ -397,15 +397,18 @@ try {
   Assert-Eq $LASTEXITCODE 0 "T15a: git archive $v0514Rev updater/pion"
   & tar -xf $v0514Tar -C $v0514Src | Out-Host
   Assert-Eq $LASTEXITCODE 0 "T15a: extract v0.5.14 updater/pion"
-  $v0514Manifest = Join-Path $v0514Src "updater\pion\updater_e2e\pion.toml"
-  $v0514ManifestText = Get-Content -Raw -Path $v0514Manifest
-  if ($v0514ManifestText -notmatch '(?m)^\[native\]\s*$') {
-    [System.IO.File]::AppendAllText(
-      $v0514Manifest,
-      "`n[native]`nallow_deps = [`"crypto_accel`", `"fs_ops`", `"win_ops`"]`n",
-      [System.Text.UTF8Encoding]::new($false)
-    )
-  }
+  # v0.5.14's own compiler builds its source and locks as they were; today's need not accept them.
+  # Last build of this process, so nothing after it needs the current toolchain back.
+  $env:PION_REV = "77c3b899d52682198875f598501f08eeb0683ef9"
+  $v0514Pion = Join-Path $work "v0514-pion"
+  New-Item -ItemType Directory -Force -Path $v0514Pion | Out-Null
+  Push-Location $v0514Pion
+  try {
+    # Git's bash by path: a bare "bash" can be the WSL launcher.
+    & (Join-Path $env:ProgramFiles "Git\bin\bash.exe") ((Join-Path $repoRoot ".github\scripts\fetch-prebuilt-pion.sh") -replace '\\', '/') windows-x86_64 | Out-Host
+    Assert-Eq $LASTEXITCODE 0 "T15a: fetch v0.5.14 Pion $env:PION_REV"
+  } finally { Pop-Location }
+  Use-PionToolchain $v0514Pion
   $v0514UpdaterBin = Join-Path $work "zan-updater-v0514-e2e.exe"
   & $env:PIONC build --locked (Join-Path $v0514Src "updater\pion\updater_e2e") -o $v0514UpdaterBin | Out-Host
   Assert-Eq $LASTEXITCODE 0 "T15a: build real v0.5.14 updater_e2e"

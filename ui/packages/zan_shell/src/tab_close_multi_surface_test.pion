@@ -67,7 +67,7 @@ test "Multi-surface sidebar: X click routes to own surface and survives second s
     debug_assert(!calls2.contains("closeTab:{\"id\":101}"), "live dual-surface: X click on Split Left must NOT route to store2, got s2=" + calls2.join(","))
 
     // 2) Detaching surface 2 (whose rows share identical NodeIds in its own Tree) must NOT evict surface 1's rows.
-    zan_pion_detach(wid2)
+    unsafe { zan_pion_detach(wid2) }
     t.run_for(120.0)
 
     calls1.clear()

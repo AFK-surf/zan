@@ -24,13 +24,13 @@ extern "C" fn c_zan_window_fit_height(h : Double) -> Unit = "zan_window_fit_heig
 
 /// Resizes the installer window to `h` logical pixels tall, top-left and width kept (Windows; nothing elsewhere).
 pub fn fit_window_height(h : Double) -> Unit {
-  c_zan_window_fit_height(h)
+  unsafe { c_zan_window_fit_height(h) }
 }
 
 /// Releases any tracked in-flight launcher handle on installer shutdown
 /// (called only after worker thread has exited).
 pub fn reset_pending_launch() -> Unit {
-  c_zan_launch_reset_pending()
+  unsafe { c_zan_launch_reset_pending() }
 }
 
 /// Formats a user-facing diagnostic message for a non-zero `zan_launch_installed` status.
@@ -68,14 +68,14 @@ pub fn run_engine_pipe(
   }
   let eng_bytes = engine_exe.to_bytes()
   let dir_bytes = dir.to_bytes()
-  let handle = c_zan_pipe_start(
+  let handle = unsafe { c_zan_pipe_start(
     bytes_data_ptr(eng_bytes),
     eng_bytes.length(),
     bytes_data_ptr(dir_bytes),
     dir_bytes.length(),
     if create_desktop { 1 } else { 0 },
     if set_default_browser { 1 } else { 0 },
-  )
+  ) }
   if handle == 0L {
     emit(InstallerEv::Failed("Could not launch installer engine: \{engine_exe}"))
     return -1
@@ -86,7 +86,7 @@ pub fn run_engine_pipe(
   let mut last_error = ""
   let mut line_overflow = false
   while true {
-    let n = c_zan_pipe_read_line(handle, bytes_data_ptr(buf), 65536)
+    let n = unsafe { c_zan_pipe_read_line(handle, bytes_data_ptr(buf), 65536) }
     if n == -2 {
       line_overflow = true
       break
@@ -104,7 +104,7 @@ pub fn run_engine_pipe(
       }
     }
   }
-  let code = c_zan_pipe_finish(handle)
+  let code = unsafe { c_zan_pipe_finish(handle) }
   if line_overflow {
     emit(InstallerEv::Failed("Installer engine sent an oversized protocol line."))
     return if code != 0 { code } else { -2 }
@@ -132,7 +132,7 @@ pub fn run_engine_pipe(
 
 /// Terminates any in-flight installer engine subprocess safely from UI cancel/close.
 pub fn cancel_active_engine() -> Unit {
-  c_zan_pipe_cancel()
+  unsafe { c_zan_pipe_cancel() }
 }
 
 /// Native background-thread command handler wired to `ui::Worker::pair()`.
@@ -146,7 +146,7 @@ pub fn handle_cmd_native(
     InstallerCmd::StartInstall(dir, create_desktop, set_default_browser) => {
       // Drop any tracked launcher handle from a prior install attempt so a
       // reinstall to the same directory never reuses a stale pre-reinstall result.
-      c_zan_launch_reset_pending()
+      unsafe { c_zan_launch_reset_pending() }
       if engine_exe == "" {
         emit(InstallerEv::Failed("Installer engine path is not configured. Please launch Zan Setup directly."))
       } else {
@@ -155,13 +155,13 @@ pub fn handle_cmd_native(
     }
     InstallerCmd::LaunchZan(dir) => {
       let db = dir.to_bytes()
-      let status = c_zan_launch_installed(bytes_data_ptr(db), db.length())
+      let status = unsafe { c_zan_launch_installed(bytes_data_ptr(db), db.length()) }
       if status == 0 {
         emit(InstallerEv::LaunchSucceeded)
       } else {
         emit(InstallerEv::LaunchFailed(format_launch_error(dir, status)))
       }
     }
-    InstallerCmd::CancelInstall => c_zan_pipe_cancel()
+    InstallerCmd::CancelInstall => unsafe { c_zan_pipe_cancel() }
   }
 }

@@ -147,7 +147,7 @@ test "rail lease: an explicit detach forgets first, so nothing is told; a close 
     let wid = ui::window_open_here("peek_rail")
     register_attached_surface(wid, "peek_rail", lease=11)
     route_snapshot(wid, rail_json(11L, 3))
-    zan_pion_detach(wid)
+    unsafe { zan_pion_detach(wid) }
     t.frame()
     debug_assert(told.length() == 0, "the host ended it: no gone")
     debug_assert(!peek_rails_by_wid.contains(wid), "routes forgotten")
@@ -160,7 +160,7 @@ test "rail lease: an explicit detach forgets first, so nothing is told; a close 
         told.push((w, m, p))
       }
       if m == "peekRailGone" {
-        zan_pion_detach(w)
+        unsafe { zan_pion_detach(w) }
         t.close_window_beside(w)
       }
     }
@@ -183,7 +183,7 @@ test "rail lease: fifty opens and closes leave nothing behind and tell each clos
       if i % 2 == 0 {
         t.close_window_beside(wid)
       } else {
-        zan_pion_detach(wid)
+        unsafe { zan_pion_detach(wid) }
       }
       t.frame()
     }
@@ -312,7 +312,7 @@ test "rail lease: an explicit detach lets the bridge entry go once with nothing 
     surface_closed_tell.v = fn(wid : Int, method : String, _params : String) -> Unit { closed.push((wid, method)) }
     let wid = ui::window_open_here("peek_rail")
     register_attached_surface(wid, "peek_rail", lease=11)
-    zan_pion_detach(wid)  // the host's detach: the bridge cleared the entry before this
+    unsafe { zan_pion_detach(wid) }  // the host's detach: the bridge cleared the entry before this
     register_attached_surface(wid, "peek_rail", lease=12)  // B takes the id
     t.frame()
     debug_assert(closed.length() == 1 && closed[0] == (wid, ""), "once, nothing told (it was the host's own)")

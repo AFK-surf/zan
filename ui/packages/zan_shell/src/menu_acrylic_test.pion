@@ -695,7 +695,7 @@ test "Windows page submenu detached with no frame to come: its window forgotten 
    debug_assert(ma_last(asked).2>0.0 && hostapi::window_current()!=wid,"no rect")
    logs.push("live "+r3_status(wid))
    asked.clear()
-   zan_pion_detach(wid)
+   unsafe { zan_pion_detach(wid) }
    debug_assert(!page_menus_by_wid.contains(wid),"still registered")
    for _ in 0..<3 { t.frame(ms=16.7) }
    logs.push("detached "+r3_status(wid)+" keys=\{zan_menu_backdrops.keys().length()} calls=\{r2_dump(asked)}")
