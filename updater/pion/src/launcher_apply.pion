@@ -1,0 +1,145 @@
+///| A machine update that is staged but was never applied (only the browser's own Restart to Update asks for it)
+///| is applied when Zan is next started cold: ZanLauncher.exe hands that launch to `zan-updater relaunch`, which
+///| asks for administrator approval, applies, and starts the launcher again with what it was started with.
+///| Nothing here is a reason not to start the browser: at any doubt the launcher starts it as it always did.
+import "fs"
+
+/// Set by relaunch for the launcher it starts: that launch applies nothing (see launch_target).
+pub let LAUNCH_APPLY_SKIP_ENV : String = "ZAN_LAUNCHER_SKIP_PENDING_APPLY"
+
+/// Hours an update must have been staged before a cold start applies it. 0: the next cold start does.
+let LAUNCH_APPLY_READY_HOURS : Int64 = 0L
+
+struct LaunchApplyBackend {
+  env : (String) -> Option[String]
+  pending : () -> Option[PendingAppUpdate]
+  /// The installed version (.zan-installed).
+  committed : () -> String
+  /// A Zan is running on this profile (see launch_apply_pending for what that leaves out).
+  running : () -> Bool
+  /// The last update check found the live release paused or not rolled out to this install.
+  held : () -> Bool
+  now_s : () -> Int64
+  /// The offer a cold start last asked for ("" none), and recording one (false: it could not be kept).
+  asked : () -> String
+  mark : (String) -> Bool
+  /// Starts relaunch (false: it did not start).
+  start : () -> Bool
+}
+
+fn launch_apply_offer(pending : PendingAppUpdate) -> String {
+  pending.version + " " + pending.installer_sha256
+}
+
+/// Whether this launch was handed to relaunch; the caller starts the browser itself otherwise. One offer (version and
+/// payload hash) is asked for once: it is recorded before relaunch starts, so a cancelled approval, a failed apply or
+/// a relaunch that never got to start Zan is not met again at every start (Restart to Update in the browser still
+/// applies it). An apply that only found Zan or an installer busy (launch_apply_forgets) earns the offer one more
+/// cold start, and no third (launch_apply_after_busy): an installer that stays stuck is not asked about at every start.
+fn launch_apply_with(b : LaunchApplyBackend, root : String, ready_hours : Int64) -> Bool {
+  if b.env(LAUNCH_APPLY_SKIP_ENV).unwrap_or("") != "" { return false }
+  let pending = match b.pending() {
+    Some(pending) => pending
+    None => return false
+  }
+  let same_root = eq_ignore_ascii_case(clean_path_for(pending.install_path, true), clean_path_for(root, true))
+  if pending.method != "installer" || !same_root { return false }
+  if !(compare_semver(pending.version, b.committed()) is Ok(1)) { return false }
+  if ready_hours > 0L {
+    match parse_rfc3339(pending.ready_at) {
+      Ok(ready) => if b.now_s() - ready.secs < ready_hours * 3600L { return false }
+      Err(_) => return false
+    }
+  }
+  if b.held() || b.running() { return false }
+  let offer = launch_apply_offer(pending)
+  let asked = b.asked()
+  let record = if asked == offer + LAUNCH_APPLY_AGAIN {
+    offer + LAUNCH_APPLY_LAST
+  } else if asked == offer || asked == offer + LAUNCH_APPLY_LAST {
+    return false
+  } else {
+    offer
+  }
+  if !b.mark(record) { return false }
+  b.start()
+}
+
+/// What follows the offer in the record: it may be asked for once more; that was its second and last time.
+let LAUNCH_APPLY_AGAIN : String = " again"
+let LAUNCH_APPLY_LAST : String = " last"
+
+/// The record after an apply that found Zan or an installer busy: an offer asked for once may be asked for once more.
+fn launch_apply_after_busy(asked : String) -> String {
+  let settled = asked == "" || asked.ends_with(LAUNCH_APPLY_AGAIN) || asked.ends_with(LAUNCH_APPLY_LAST)
+  if settled { asked } else { asked + LAUNCH_APPLY_AGAIN }
+}
+
+fn launch_apply_asked_path(user_data : String) -> String {
+  path_join(user_data, "updates/launch-apply-asked")
+}
+
+fn launch_apply_asked(w : World, user_data : String) -> String {
+  trim_go_space(read_text(w, launch_apply_asked_path(user_data)).unwrap_or(""))
+}
+
+fn launch_apply_mark(user_data : String, offer : String) -> Bool {
+  mac_write_json(launch_apply_asked_path(user_data), offer).is_ok()
+}
+
+/// A failed apply that was nobody's answer: machine-apply found Zan still running (3) or another installer at work (4).
+fn launch_apply_forgets(apply_error : String) -> Bool {
+  win_apply_exit_is(apply_error, 3) || win_apply_exit_is(apply_error, 4)
+}
+
+fn launch_apply_forget(w : World, user_data : String) -> Unit {
+  let asked = launch_apply_asked(w, user_data)
+  let next = launch_apply_after_busy(asked)
+  if next != asked { let _ = launch_apply_mark(user_data, next) }
+}
+
+fn launch_apply_held_path(user_data : String) -> String {
+  path_join(user_data, "updates/launch-apply-held")
+}
+
+/// Kept by every update check of a machine install (machine_check): whether the live release was paused or not rolled
+/// out to this install when last looked at. A cold start applies nothing while it is; Restart to Update is not held.
+fn launch_apply_hold(w : World, user_data : String, hold : Bool) -> Unit {
+  let path = launch_apply_held_path(user_data)
+  if hold {
+    let _ = mac_write_json(path, "1")
+  } else if fs::stat(w, path).is_ok() {
+    let _ = fs::remove_file(w, path)
+  }
+}
+
+/// The launcher's command line after its own name, as written.
+fn launcher_raw_args(raw : String) -> String {
+  let (_, first) = next_win_token(raw, skip_win_spaces(raw, 0))
+  raw.slice(skip_win_spaces(raw, first), raw.length())
+}
+
+fn launch_apply_pending(
+  w : World, root : String, user_data : String, updater : String, launcher : String, raw : String,
+) -> Bool {
+  if user_data == "" || fs::stat(w, updater).is_err() { return false }
+  launch_apply_with(LaunchApplyBackend::{
+    env: fn(name : String) -> Option[String] { env_get(w, name) },
+    pending: fn() -> Option[PendingAppUpdate] { mac_read_pending(w, user_data).unwrap_or(None) },
+    committed: fn() -> String { machine_state(w, root).committed },
+    // The launcher is not elevated: it cannot probe the installed files as Setup does (win_app_busy opens them for
+    // writing, which Program Files refuses it whether or not Zan runs). The profile's lockfile is its own to open. A Zan
+    // of another profile or another user is left to the elevated machine-apply, which refuses with exit 3.
+    running: fn() -> Bool { win_file_busy(w, path_join(user_data, "lockfile")) },
+    held: fn() -> Bool { fs::stat(w, launch_apply_held_path(user_data)).is_ok() },
+    now_s: fn() -> Int64 { clock_now_ms(w) / 1000L },
+    asked: fn() -> String { launch_apply_asked(w, user_data) },
+    mark: fn(offer : String) -> Bool { launch_apply_mark(user_data, offer) },
+    start: fn() -> Bool {
+      let argv = [updater, "relaunch", "--user-data-dir", user_data, "--target", launcher]
+      let args = launcher_raw_args(raw)
+      if args != "" { argv.push("--launch-args=" + args) }
+      spawn_background(w, argv)
+    },
+  }, root, LAUNCH_APPLY_READY_HOURS)
+}
