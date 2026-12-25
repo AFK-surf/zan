@@ -19,6 +19,7 @@
 #include "components/history/core/browser/history_types.h"
 #include "components/omnibox/browser/autocomplete_controller.h"
 
+class GURL;
 class Profile;
 
 namespace history {
@@ -46,8 +47,11 @@ class ZanOmniboxSession : public AutocompleteController::Observer,
 
   // Starts a new synchronous + asynchronous autocomplete query for `profile`.
   // Returns the synchronous snapshot of matches available immediately.
+  // `space_engine`: the engine the window's Space searches with
+  // (zan_space_search.h), "" for the Profile's default.
   base::ListValue Query(Profile* profile,
                         const std::string& profile_id,
+                        const std::string& space_engine,
                         uint64_t seq,
                         const std::string& query,
                         bool is_new_tab);
@@ -66,7 +70,8 @@ class ZanOmniboxSession : public AutocompleteController::Observer,
   void OnProfileWillBeDestroyed(Profile* profile) override;
 
  private:
-  void EnsureController(Profile* profile);
+  void EnsureController(Profile* profile, const std::string& space_engine);
+  bool IsSearchResultsPage(const GURL& url) const;
   base::ListValue SerializeCurrentResult() const;
   std::vector<ZanTopSiteRow> BuildTopSiteRows(
       const history::MostVisitedURLList& urls,
@@ -107,6 +112,7 @@ class ZanOmniboxSession : public AutocompleteController::Observer,
   std::string active_profile_id_;
   uint64_t active_seq_ = 0;
   std::string active_query_;
+  std::string space_engine_;
   base::TimeTicks last_top_sites_sync_;
   base::CancelableTaskTracker history_task_tracker_;
   base::WeakPtrFactory<ZanOmniboxSession> top_sites_weak_factory_{this};

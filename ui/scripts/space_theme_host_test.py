@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Production C++20 test of the sidebar's Space and theme edits.
+"""Production C++20 test of the sidebar's Space, theme and search engine edits.
 
-Extracts and runs the REAL `updateSpace` / `updateSpaceTheme` branch of `ZanInvarSidebar`'s invoke handler and
+Extracts and runs the REAL `updateSpace` / `updateSpaceTheme` / `setSpaceSearchEngine` branch of `ZanInvarSidebar`'s invoke handler and
 `MakeCollectionItemPatch` from `zan_invar_sidebar.cc` against a fake `base::Value`, Profile and store, with
 ASan/UBSan where available:
   a) a valid theme is written as a patch of the Space's `theme` and `accentColor` only (never an upsert, so a Space
@@ -24,8 +24,9 @@ OVERLAY_CC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
 
 ITEM_PATCH = extract_braced(SIDEBAR_CC, "base::DictValue MakeCollectionItemPatch(")
 READ_THEME = extract_braced(SIDEBAR_CC, "std::string ReadSpaceThemeFields(")
+READ_ENGINE = extract_braced(SIDEBAR_CC, "std::string ReadSpaceSearchEngine(")
 READ_EDIT = extract_braced(SIDEBAR_CC, "std::string ReadSpaceEditFields(")
-BRANCH = extract_braced(SIDEBAR_CC, '  if (method == "updateSpaceTheme" || method == "updateSpace")')
+BRANCH = extract_braced(SIDEBAR_CC, '  if (method == "updateSpaceTheme" || method == "updateSpace" ||\n      method == "setSpaceSearchEngine")')
 
 HARNESS = stubs.STD_INCLUDES + r"""#include "chrome/browser/ui/zan/zan_space_theme_policy.h"
 
@@ -79,6 +80,17 @@ std::string EffectiveSpaceProfileId(const base::DictValue& sp) {
 }
 
 ITEM_PATCH_SLOT
+
+// (the Profile's engines: zan_space_search.cc, space_search_policy_test.cc)
+base::ListValue SpaceSearchEngines(Profile*) {
+  base::ListValue out;
+  for (const char* id : {"g", "ddg"}) {
+    base::DictValue e;
+    e.Set("id", id);
+    out.Append(std::move(e));
+  }
+  return out;
+}
 
 struct Reply {
   int32_t sid;
@@ -356,6 +368,26 @@ int main() {
     Check(c.Run(Params("spA", std::move(no_mode))) == "invalid_theme", "d: no mode");
     Check(c.store.writes.empty(), "d: nothing written");
   }
+  // The engine: one of the Profile's, or "" for its default; the Space's name, icon and theme are not touched.
+  {
+    Case c;
+    auto pick = [&](base::Value engine) {
+      auto p = Params("spA", Theme());
+      p.Set("name", "Other");
+      p.Set("searchEngine", std::move(engine));
+      return c.Run(std::move(p), "setSpaceSearchEngine");
+    };
+    Check(c.Run(Params("spA", std::nullopt), "setSpaceSearchEngine") == "invalid_search_engine", "engine: none told");
+    Check(pick("gone") == "invalid_search_engine", "engine: not one of the Profile's");
+    Check(pick(1) == "invalid_search_engine", "engine: no string");
+    Check(c.store.writes.empty(), "engine: nothing written");
+    for (const char* id : {"ddg", ""}) {
+      Check(pick(id) == "<pending>", "engine: waits for the store");
+      const auto* patch = c.store.writes.back().FindDict("__ops")->FindDict("spaces")->FindList("patch");
+      const auto* item = patch && patch->size() == 1 ? patch->begin()->GetIfDict() : nullptr;
+      Check(item && item->m.size() == 2 && *item->FindString("id") == "spA" && *item->FindString("searchEngine") == id, "engine: it alone");
+    }
+  }
   // e) the sidebar gone before the store answers: no reply.
   {
     Case c;
@@ -386,7 +418,7 @@ def main() -> None:
     assert 'HideHostIntent(\n                               "spaceThemeDraft")' in close, "closeSpaceThemeDraft hides only the draft editor"
     hide = extract_braced(OVERLAY_CC, "bool ZanOverlayWidget::HideHostIntent(")
     assert 'last_overlay_request_.FindString("intent")' in hide and "*shown == intent && Hide()" in hide, "HideHostIntent checks the intent shown"
-    code = HARNESS.replace("ITEM_PATCH_SLOT", "\n".join((READ_EDIT, READ_THEME, ITEM_PATCH))).replace("BRANCH_SLOT", BRANCH)
+    code = HARNESS.replace("ITEM_PATCH_SLOT", "\n".join((READ_ENGINE, READ_EDIT, READ_THEME, ITEM_PATCH))).replace("BRANCH_SLOT", BRANCH)
     compile_and_run(code, "space_theme_host_test")
     print("SPACE_THEME_HOST_TEST_OK")
 

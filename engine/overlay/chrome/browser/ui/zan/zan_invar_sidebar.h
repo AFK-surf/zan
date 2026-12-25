@@ -328,6 +328,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
                    PopupFocusReturn focus);
   BrowserWindowInterface* GetActiveBrowser() const;
   std::string GetActiveProfileId() const;
+  // The engine the Space in view searches with, "" for the Profile's default.
+  std::string ActiveSpaceSearchEngine() const;
   void ActivateTabById(int tab_id);
   void CollectSpaceTabEntriesForMru(
       TabStripModel* model,

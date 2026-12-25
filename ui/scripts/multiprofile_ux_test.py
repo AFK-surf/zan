@@ -727,7 +727,7 @@ struct ResolvedNav {
   GURL url;
   int transition = 0;
 };
-ResolvedNav ResolveNavUrl(Profile*, const string& raw) {
+ResolvedNav ResolveNavUrl(Profile*, const string& raw, const string&) {
   return ResolvedNav{GURL(raw), 1};
 }
 struct FakeNavTabStripModel {
@@ -775,6 +775,7 @@ struct NavigateHarness {
     ).rsplit("}", 1)[0]
     + r"""
   }
+  string ActiveSpaceSearchEngine() const { return {}; }
   void InvokeNavigate(const base::DictValue& params) {
     reply_count = 0;
     last_ok = false;

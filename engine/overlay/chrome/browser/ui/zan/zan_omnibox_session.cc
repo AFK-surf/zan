@@ -17,9 +17,12 @@
 #include "chrome/browser/search_engines/template_url_service_factory.h"
 #include "chrome/browser/ui/zan/zan_arc_import_proprietary.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
+#include "chrome/browser/ui/zan/zan_space_search.h"
+#include "chrome/browser/ui/zan/zan_space_search_policy.h"
 #include "components/history/core/browser/history_service.h"
 #include "components/history/core/browser/top_sites.h"
 #include "components/keyed_service/core/service_access_type.h"
+#include "components/search_engines/template_url.h"
 #include "components/search_engines/template_url_service.h"
 #include "components/omnibox/browser/autocomplete_classifier.h"
 #include "components/omnibox/browser/autocomplete_controller_config.h"
@@ -34,6 +37,22 @@ namespace zan {
 
 namespace {
 constexpr size_t kMaxOmniboxMatches = 8;
+
+// What is typed goes to the Profile's default engine for suggestions as it is
+// typed. In a Space that searches with another engine it is not sent there.
+class SpaceProviderClient : public ChromeAutocompleteProviderClient {
+ public:
+  SpaceProviderClient(Profile* profile, bool own_engine)
+      : ChromeAutocompleteProviderClient(profile), own_engine_(own_engine) {}
+
+  bool SearchSuggestEnabled() const override {
+    return MaySuggestFromDefault(
+        own_engine_, ChromeAutocompleteProviderClient::SearchSuggestEnabled());
+  }
+
+ private:
+  const bool own_engine_;
+};
 }  // namespace
 
 ZanOmniboxSession::ZanOmniboxSession(ResultsCallback on_results)
@@ -43,20 +62,26 @@ ZanOmniboxSession::~ZanOmniboxSession() {
   Reset();
 }
 
-void ZanOmniboxSession::EnsureController(Profile* profile) {
+void ZanOmniboxSession::EnsureController(Profile* profile,
+                                         const std::string& space_engine) {
   if (!profile) {
     Reset();
     return;
   }
-  if (controller_ && profile_ == profile) {
+  // (an engine that stands for the Profile's default counts as none)
+  const std::string own_engine =
+      SpaceSearchEngine(profile, space_engine) ? space_engine : std::string();
+  if (controller_ && profile_ == profile && space_engine_ == own_engine) {
     return;
   }
   Reset();
+  space_engine_ = own_engine;
   AutocompleteControllerConfig config;
   config.provider_types = AutocompleteClassifier::DefaultOmniboxProviders();
   config.show_iph_matches = false;
   controller_ = std::make_unique<AutocompleteController>(
-      std::make_unique<ChromeAutocompleteProviderClient>(profile), config);
+      std::make_unique<SpaceProviderClient>(profile, !space_engine_.empty()),
+      config);
   observation_.Observe(controller_.get());
   profile_observation_.Observe(profile);
   profile_ = profile;
@@ -65,6 +90,7 @@ void ZanOmniboxSession::EnsureController(Profile* profile) {
 
 base::ListValue ZanOmniboxSession::Query(Profile* profile,
                                          const std::string& profile_id,
+                                         const std::string& space_engine,
                                          uint64_t seq,
                                          const std::string& query,
                                          bool is_new_tab) {
@@ -72,7 +98,7 @@ base::ListValue ZanOmniboxSession::Query(Profile* profile,
   history_task_tracker_.TryCancelAll();
   last_emitted_empty_rows_.clear();
   received_live_history_empty_rows_ = false;
-  EnsureController(profile);
+  EnsureController(profile, space_engine);
   if (!controller_) {
     return base::ListValue();
   }
@@ -201,10 +227,12 @@ base::ListValue ZanOmniboxSession::SerializeCurrentResult() const {
   }
   std::set<std::string> seen_urls;
   const AutocompleteResult& res = controller_->result();
-  for (const AutocompleteMatch& match : res) {
+  for (const AutocompleteMatch& found : res) {
     if (out.size() >= kMaxOmniboxMatches) {
       break;
     }
+    AutocompleteMatch match = found;
+    SearchWithSpaceEngine(profile_, space_engine_, &match);
     const bool valid_url = match.destination_url.is_valid() &&
                            !match.destination_url.is_empty();
     const ZanOmniMatchKind kind = ClassifyOmniboxMatchType(
@@ -237,12 +265,21 @@ base::ListValue ZanOmniboxSession::SerializeCurrentResult() const {
   return out;
 }
 
+bool ZanOmniboxSession::IsSearchResultsPage(const GURL& url) const {
+  const TemplateURLService* service =
+      profile_ ? TemplateURLServiceFactory::GetForProfile(profile_) : nullptr;
+  if (!service) {
+    return false;
+  }
+  const TemplateURL* own = SpaceSearchEngine(profile_, space_engine_);
+  return service->IsSearchResultsPageFromDefaultSearchProvider(url) ||
+         (own && own->IsSearchURL(url, service->search_terms_data()));
+}
+
 std::vector<ZanTopSiteRow> ZanOmniboxSession::BuildTopSiteRows(
     const history::MostVisitedURLList& urls,
     const std::set<std::string>& prepopulated_urls,
     history::TopSites* top_sites) const {
-  TemplateURLService* template_url_service =
-      profile_ ? TemplateURLServiceFactory::GetForProfile(profile_) : nullptr;
   std::vector<ZanTopSiteEntry> entries;
   entries.reserve(urls.size());
   for (const history::MostVisitedURL& mv : urls) {
@@ -254,10 +291,7 @@ std::vector<ZanTopSiteRow> ZanOmniboxSession::BuildTopSiteRows(
     }
     const std::string spec = mv.url.spec();
     const bool is_prepopulated = prepopulated_urls.contains(spec);
-    const bool is_srp =
-        template_url_service &&
-        template_url_service->IsSearchResultsPageFromDefaultSearchProvider(
-            mv.url);
+    const bool is_srp = IsSearchResultsPage(mv.url);
     entries.push_back(ZanTopSiteEntry{
         .url = spec,
         .title = base::UTF16ToUTF8(mv.title),
@@ -394,8 +428,6 @@ void ZanOmniboxSession::OnHistoryFallbackAvailable(
   }
   scoped_refptr<history::TopSites> top_sites =
       TopSitesFactory::GetForProfile(profile_);
-  TemplateURLService* template_url_service =
-      TemplateURLServiceFactory::GetForProfile(profile_);
   std::vector<ZanHistoryFallbackEntry> fallback_entries;
   fallback_entries.reserve(results.size());
   for (const history::URLResult& r : results) {
@@ -404,10 +436,7 @@ void ZanOmniboxSession::OnHistoryFallbackAvailable(
     }
     const std::string spec = r.url().spec();
     const bool is_prepopulated = prepopulated_urls.contains(spec);
-    const bool is_srp =
-        template_url_service &&
-        template_url_service->IsSearchResultsPageFromDefaultSearchProvider(
-            r.url());
+    const bool is_srp = IsSearchResultsPage(r.url());
     const bool is_blocked = top_sites && top_sites->IsBlocked(r.url());
     fallback_entries.push_back(ZanHistoryFallbackEntry{
         .url = spec,

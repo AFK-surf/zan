@@ -2,8 +2,9 @@
 // opens it where it was pressed. It holds what the Space already has, in two clean groups:
 // Edit Theme Color…, New Folder, Set Profile (its Profiles in a card beside it; a pick is asked again in a dialog
 // before the Space goes to it), Export into Folder (the Spaces in such a card: the Space becomes a folder of the one
-// picked, at once, as Undo brings it back), Manage Spaces… | Delete Space (red, while another Space is left to go to; asked
-// again in a dialog over the window before it goes, delete_dialog.pion).
+// picked, at once, as Undo brings it back), Search Engine (such a card: the one searches made in the Space go to),
+// Manage Spaces… | Delete Space (red, while another Space is left to go to; asked again in a dialog over the window
+// before it goes, delete_dialog.pion).
 // A Space's icon in the foot opens it too (`on_space_icon_menu`), for that Space: the one the window shows or another.
 // Another Space's holds the same rows. What is done in the sidebar itself is done for the Space the window shows (its
 // name and its icon's picker at the header, a folder in its list, its theme), so the window goes to the Space first and
@@ -60,6 +61,29 @@ fn zan_space_profile(store : SidebarStore, sid : String) -> String {
     if sp.id == sid { return zan_named_profile(sp.profile_id) }
   }
   zan_named_profile("")
+}
+
+///| The row of the engines' list for the Profile's default (a list's rows have ids that are not "").
+let SPACE_ENGINE_DEFAULT : String = "default"
+
+///| The row of the engines' list Space `sid` searches with: an engine the Profile no longer has counts as its default.
+fn zan_space_engine(store : SidebarStore, sid : String) -> String {
+  let snap = store.snapshot.get()
+  for sp in snap.spaces {
+    if sp.id == sid {
+      for e in snap.search_engines { if e.id == sp.search_engine { return e.id } }
+    }
+  }
+  SPACE_ENGINE_DEFAULT
+}
+
+///| What the engines' list calls row `id`: "Default (Google)" for the Profile's default.
+fn zan_engine_label(engines : Array[SearchEngineItem], id : String) -> String {
+  for e in engines {
+    if e.id == id { return e.name }
+    if id == SPACE_ENGINE_DEFAULT && e.fallback { return "Default (" + e.name + ")" }
+  }
+  "Default"
 }
 
 ///| Whether the Profile of Space `sid` has another Space left once it is gone from it.
@@ -181,6 +205,8 @@ let SPACE_SUB_PROFILE : String = "Set Profile"
 
 let SPACE_SUB_EXPORT : String = "Export into Folder"
 
+let SPACE_SUB_ENGINE : String = "Search Engine"
+
 ///| The other Spaces (id, name) of the Profile of Space `sid`: those it can become a folder of (the host takes none of
 ///| another Profile).
 fn zan_spaces_beside(store : SidebarStore, sid : String) -> Array[(String, String)] {
@@ -196,7 +222,11 @@ fn zan_spaces_beside(store : SidebarStore, sid : String) -> Array[(String, Strin
 fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : Option[() -> Unit], action_store : () -> SidebarStore) -> MenuSubs {
   let close_to_field = match field_close { Some(f) => f, None => close }
   MenuSubs::{
-    count: fn(key, sid) { if key == SPACE_SUB_EXPORT { zan_spaces_beside(store, sid).length() } else { store.profile_ids.get().length() } },
+    count: fn(key, sid) {
+      if key == SPACE_SUB_EXPORT { zan_spaces_beside(store, sid).length() }
+      else if key == SPACE_SUB_ENGINE { store.snapshot.get().search_engines.length() + 1 }
+      else { store.profile_ids.get().length() }
+    },
     rows: fn(sub : view::View, key : String, target_by : () -> String) -> Unit {
       if key == SPACE_SUB_EXPORT {
         build_space_pick_list(sub, fn() { zan_spaces_beside(store, target_by()) }, fn(to) {
@@ -205,6 +235,31 @@ fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : O
           // (as the sidebar's own call: a refusal is said there, the menu gone)
           (sb.invoke)("moveSpaceIntoFolder", json_obj_str2("id", sid, "toSpaceId", to))
         }, said="Export into Folder in", in_card=true)
+        return
+      }
+      if key == SPACE_SUB_ENGINE {
+        let own = fn() -> String { zan_space_engine(store, target_by()) }
+        let named = fn(id : String) -> String { zan_engine_label(store.snapshot.get().search_engines, id) }
+        build_pick_rows(
+          sub,
+          // (first the Profile's default, whichever it is)
+          fn() {
+            let ids = [SPACE_ENGINE_DEFAULT]
+            for e in store.snapshot.get().search_engines { ids.push(e.id) }
+            ids
+          },
+          named,
+          shell_ui::ICON_SEARCH,
+          fn(id) { id == own() },
+          fn(id) { "Search Engine " + named(id) + (if id == own() { ", in use" } else { "" }) },
+          fn(id) {
+            let (sid, was, sb) = (target_by(), signals::untracked(own), action_store())
+            close()
+            if id != was {
+              (sb.invoke)("setSpaceSearchEngine", json_obj_str2("id", sid, "searchEngine", if id == SPACE_ENGINE_DEFAULT { "" } else { id }))
+            }
+          },
+        )
         return
       }
       let act = zan_space_menu_act(store, action_store, target_by, close, close_to_field)
@@ -268,6 +323,10 @@ fn build_space_menu_rows(
     sm.show(fn() {
       store.snapshot.get().space_into_folder_capable && zan_space_profile(store, target_by()) == zan_named_profile(store.active_profile_id.get()) && zan_spaces_beside(store, target_by()).length() > 0
     }, at_once=true, fn(ew : view::View) -> Unit { sidebar_ctx_opener(ew, SPACE_SUB_EXPORT) })
+    // (for a Space of the Profile in use, whose engines the host tells)
+    sm.show(fn() {
+      store.snapshot.get().search_engines.length() > 1 && zan_space_profile(store, target_by()) == zan_named_profile(store.active_profile_id.get())
+    }, at_once=true, fn(gw : view::View) -> Unit { sidebar_ctx_opener(gw, SPACE_SUB_ENGINE) })
     sidebar_ctx_row(sm, fn() { "Manage Spaces…" }, fn() { shell_ui::ICON_LAYERS }, fn() {
       close()
       manage_spaces()

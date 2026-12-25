@@ -109,6 +109,17 @@ pub struct SpaceItem {
   pub icon : String
   ///| The keys the host binds to go to it (`⌃4`, `Ctrl+4`), as its tip shows them; "" where it binds none.
   pub shortcut : String
+  ///| The engine it searches with (an id of `SidebarSnapshot::search_engines`), "" for the Profile's default.
+  pub search_engine : String
+}
+
+///| An engine a Space of the Profile in use may search with.
+#derive(Eq)
+pub struct SearchEngineItem {
+  pub id : String
+  pub name : String
+  ///| The Profile's default.
+  pub fallback : Bool
 }
 
 #derive(Eq)
@@ -287,6 +298,9 @@ pub struct SidebarSnapshot {
   pub set_space_profile_capable : Bool
   ///| The host turns a Space into a folder of another (`moveSpaceIntoFolder`, hostCaps.moveSpaceIntoFolderV1).
   pub space_into_folder_capable : Bool
+  ///| The engines a Space of the Profile in use may search with (`setSpaceSearchEngine`): none on a host that has no
+  ///| engine for a Space, or where a policy picks the default.
+  pub search_engines : Array[SearchEngineItem]
   ///| The host opens a new window and a private one from the sidebar (`newWindow`, `newIncognitoWindow`): its
   ///| `canOpenWindow` / `canOpenIncognito`, each counted only beside hostCaps.privateWindowV1 (an older host: neither).
   pub can_open_window : Bool
@@ -394,7 +408,7 @@ pub struct SidebarSnapshot {
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, focus_sidebar_capable:false, set_space_profile_capable:false, space_into_folder_capable:false, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, focus_sidebar_capable:false, set_space_profile_capable:false, space_into_folder_capable:false, search_engines:[], popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
     app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
     host_ui_action_seq: 0, host_ui_action: "",
@@ -818,12 +832,14 @@ fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
       let mut theme = proto::space_theme_unset()
       let mut icon = ""
       let mut shortcut = ""
+      let mut search_engine = ""
       while sj_next_key(j) {
         if sj_key_eq(j, "id") { sid = sj_read_str(j, "") }
         else if sj_key_eq(j, "icon") { icon = sj_read_str(j, "") }
         else if sj_key_eq(j, "name") { sname = sj_read_str(j, "") }
         else if sj_key_eq(j, "shortcut") { shortcut = sj_read_str(j, "") }
         else if sj_key_eq(j, "profileId") { raw_pid = sj_read_str(j, "") }
+        else if sj_key_eq(j, "searchEngine") { search_engine = sj_read_str(j, "") }
         else if sj_key_eq(j, "theme") { theme = sj_parse_space_theme(j) }
         else { sj_skip(j) }
       }
@@ -835,6 +851,7 @@ fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
           theme,
           icon,
           shortcut,
+          search_engine,
         })
       }
     }
@@ -903,6 +920,26 @@ fn sj_parse_profiles(j : SnapJson) -> Array[ProfileItem] {
       if pid != "" {
         out.push(ProfileItem::{ id: pid, name: if pname != "" { pname } else { pid }, active })
       }
+    }
+  }
+  out
+}
+
+fn sj_parse_search_engines(j : SnapJson) -> Array[SearchEngineItem] {
+  let out : Array[SearchEngineItem] = []
+  if !sj_begin_array(j) { return out }
+  while sj_next_elem(j) {
+    if sj_begin_object(j) {
+      let mut id = ""
+      let mut name = ""
+      let mut fallback = false
+      while sj_next_key(j) {
+        if sj_key_eq(j, "id") { id = sj_read_str(j, "") }
+        else if sj_key_eq(j, "name") { name = sj_read_str(j, "") }
+        else if sj_key_eq(j, "default") { fallback = sj_read_bool(j, false) }
+        else { sj_skip(j) }
+      }
+      if id != "" && name != "" { out.push(SearchEngineItem::{ id, name, fallback }) }
     }
   }
   out
@@ -1320,6 +1357,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut focus_sidebar_capable = false
   let mut set_space_profile_capable = false
   let mut space_into_folder_capable = false
+  let mut search_engines : Array[SearchEngineItem] = []
   let mut private_window_v1 = false
   let mut can_open_window = false
   let mut can_open_incognito = false
@@ -1521,6 +1559,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "updateStatus") { update_status = sj_parse_update_status(j) }
     else if sj_key_eq(j, "downloads") { downloads = sj_parse_downloads(j) }
     else if sj_key_eq(j, "profiles") { profiles = sj_parse_profiles(j) }
+    else if sj_key_eq(j, "searchEngines") { search_engines = sj_parse_search_engines(j) }
     else if sj_key_eq(j, "spaces") { spaces = sj_parse_spaces(j) }
     else if sj_key_eq(j, "favorites") { favorites = sj_parse_favorites(j) }
     else if sj_key_eq(j, "folders") { folders = sj_parse_folders(j) }
@@ -1569,7 +1608,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     sidebar_transient_dismiss_capable, sidebar_dismiss_seq,
     popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, favorites_drag_capable, space_tip_popup_capable, update_space_capable, pin_edit_capable, folder_rename_capable,
     sidebar_push_capable, sidebar_push_docked: if sidebar_push_capable && sidebar_push_docked > 0 { sidebar_push_docked } else { 0 },
-    reorder_spaces_capable, focus_sidebar_capable, set_space_profile_capable, space_into_folder_capable,
+    reorder_spaces_capable, focus_sidebar_capable, set_space_profile_capable, space_into_folder_capable, search_engines,
     popup_surface, popup_closed,
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
     app_menu_v2, boost_floating_v1, welcome_overlay_v1, zoom_percent: if app_menu_v2 && zoom_percent > 0 { zoom_percent } else { 100 },
@@ -2881,7 +2920,7 @@ pub fn SidebarStore::space_signal(self : SidebarStore, sid : String) -> signals:
   match self.space_signals.get(sid) {
     Some(sig) => sig
     None => {
-      let sig = signals::signal(SpaceItem::{ id: sid, name: sid, profile_id: "", theme: proto::space_theme_unset(), icon: "", shortcut: "" })
+      let sig = signals::signal(SpaceItem::{ id: sid, name: sid, profile_id: "", theme: proto::space_theme_unset(), icon: "", shortcut: "", search_engine: "" })
       self.space_signals[sid] = sig
       sig
     }
