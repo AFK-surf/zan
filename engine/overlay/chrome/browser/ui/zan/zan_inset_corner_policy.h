@@ -357,10 +357,40 @@ inline CornerMaskTileSpec ComputeCardSideShadowPiece(const InsetRect& strip,
   spec.container_in_tile = MirrorContainerInTileForPaint(
       strip.w, InsetRect{card.x - strip.x, card.y - top, card.w, card.h},
       is_rtl);
-  spec.radius = std::min(
+  spec.radius = (std::min)(
       radius,
-      std::min(static_cast<float>(card.w), static_cast<float>(card.h)) * 0.5f);
+      (std::min)(static_cast<float>(card.w), static_cast<float>(card.h)) *
+          0.5f);
   return spec;
+}
+
+// Multi-stop smooth fade-out mask for a side shadow strip narrower than
+// kZanCardShadowReach (the 4 DIP claimed-seam resize strip beside the docked
+// sidebar). Keeps full natural shadow strength right beside the card edge
+// (matching the top/right/bottom 8 DIP gutters with zero slope at the seam)
+// and tapers smoothly to exact 0 at the far edge via `1 - (1 - u)^3` so there
+// is no visible vertical step where the strip meets the sidebar surface.
+inline constexpr size_t kCardSideShadowFadeStopCount = 5;
+
+struct CardSideShadowFadeStops {
+  std::array<float, kCardSideShadowFadeStopCount> positions{};
+  std::array<float, kCardSideShadowFadeStopCount> alphas{};
+};
+
+inline constexpr CardSideShadowFadeStops ComputeCardSideShadowFadeStops(
+    bool card_on_right) noexcept {
+  constexpr std::array<float, kCardSideShadowFadeStopCount> kPos = {
+      0.0f, 0.25f, 0.50f, 0.75f, 1.0f};
+  // Evaluates keep(u) = 1 - (1 - u)^3 for u in {0, 0.25, 0.5, 0.75, 1}.
+  constexpr std::array<float, kCardSideShadowFadeStopCount> kKeep = {
+      0.0f, 0.578125f, 0.875f, 0.984375f, 1.0f};
+  CardSideShadowFadeStops out;
+  out.positions = kPos;
+  for (size_t i = 0; i < kCardSideShadowFadeStopCount; ++i) {
+    out.alphas[i] =
+        card_on_right ? kKeep[i] : kKeep[kCardSideShadowFadeStopCount - 1 - i];
+  }
+  return out;
 }
 
 // Zen-parity Split View drop-target fill & 2px border colors derived from the

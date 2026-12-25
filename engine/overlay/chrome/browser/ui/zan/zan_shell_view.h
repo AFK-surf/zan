@@ -130,7 +130,7 @@ class ZanShellView : public views::View,
   bool HasDismissableSidebarTransientPopover() const;
   void ReleaseFlyoutPassiveFocus();
   void CancelFlyoutPassiveFocusRelease();
-  void SetDockingFlyoutActive(bool active);
+  void SetDockingFlyoutActive(bool active, ShadowFrameView* shadow = nullptr);
   bool docking_flyout_active() const { return docking_flyout_active_; }
   void SetCollapsedRailActive(bool active);
   bool collapsed_rail_active() const { return collapsed_rail_active_; }

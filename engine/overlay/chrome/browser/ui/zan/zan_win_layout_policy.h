@@ -372,8 +372,83 @@ inline TrailingCornerRadiiDip FlyoutCardRadii(bool floating,
   if (!floating) {
     return {};
   }
-  return {std::max(top_radius_dip, kZanFlyoutMinCornerRadiusDip),
-          std::max(bottom_radius_dip, kZanFlyoutMinCornerRadiusDip)};
+  return {(std::max)(top_radius_dip, kZanFlyoutMinCornerRadiusDip),
+          (std::max)(bottom_radius_dip, kZanFlyoutMinCornerRadiusDip)};
+}
+
+// Scales floating card corner radii smoothly from their full floating values
+// (`dock_progress = 0`) down to 0 (`dock_progress = 1`) while a hover flyout
+// docks into place, eliminating the single-frame corner snap when Pin is
+// clicked.
+inline TrailingCornerRadiiDip ComputeDockingFlyoutCornerRadii(
+    int top_radius_dip,
+    int bottom_radius_dip,
+    double dock_progress) noexcept {
+  const double remaining = 1.0 - std::clamp(dock_progress, 0.0, 1.0);
+  if (remaining <= 0.0) {
+    return {};
+  }
+  const auto base =
+      FlyoutCardRadii(/*floating=*/true, top_radius_dip, bottom_radius_dip);
+  return TrailingCornerRadiiDip{
+      static_cast<int>(std::lround(static_cast<double>(base.top) * remaining)),
+      static_cast<int>(
+          std::lround(static_cast<double>(base.bottom) * remaining)),
+  };
+}
+
+// Resolves the corner radii applied to ZanShellView's native/texture surface:
+// - Floating: enforce at least kZanFlyoutMinCornerRadiusDip.
+// - Docking from flyout: preserve the smoothly tapering radii (> 0) as given.
+// - Docked/settled: 0 DIP.
+inline TrailingCornerRadiiDip ResolveSidebarShellCornerRadii(
+    bool flyout_layout_active,
+    bool docking_flyout_active,
+    int top_radius_dip,
+    int bottom_radius_dip) noexcept {
+  if (flyout_layout_active) {
+    return FlyoutCardRadii(/*floating=*/true, top_radius_dip,
+                           bottom_radius_dip);
+  }
+  if (docking_flyout_active) {
+    return TrailingCornerRadiiDip{
+        top_radius_dip > 0 ? top_radius_dip : 0,
+        bottom_radius_dip > 0 ? bottom_radius_dip : 0,
+    };
+  }
+  return {};
+}
+
+// The sidebar resize strip sits over the web page while floating OR while
+// docking back from a hover flyout, and on translucent frames the window
+// backdrop paints through it. Keep its background transparent in all of those
+// states so no opaque vertical seam flashes during the pin animation.
+inline constexpr bool ShouldResizeAreaUseTransparentBackground(
+    bool is_translucent,
+    bool flyout_layout_active,
+    bool docking_flyout_active) noexcept {
+  return is_translucent || flyout_layout_active || docking_flyout_active;
+}
+
+// During a hover-flyout-to-docked pin transition, hide the docked resize strip
+// until the docking animation settles so it never flashes along the sliding
+// sidebar's trailing edge.
+inline constexpr bool ShouldHideResizeAreaDuringLayout(
+    bool shell_enabled,
+    bool docking_flyout_active) noexcept {
+  return shell_enabled && docking_flyout_active;
+}
+
+// Keep the flyout drop shadow alive while hovering, collapsing from hover, or
+// docking from hover (while hover width is still > 0) so ShadowFrameView fades
+// out smoothly instead of snapping off on frame 1 of Pin.
+inline constexpr bool ShouldShowFlyoutShadowDuringTransition(
+    bool is_expanded_on_hover,
+    bool is_collapsing_on_hover,
+    bool is_expanding_from_hover,
+    double expand_on_hover_width) noexcept {
+  return is_expanded_on_hover || is_collapsing_on_hover ||
+         (is_expanding_from_hover && expand_on_hover_width > 0.0);
 }
 
 // Extracts the physical trailing-edge (top & bottom) corner radii from a

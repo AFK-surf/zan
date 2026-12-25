@@ -637,7 +637,8 @@ void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {
         invar_texture_view_->has_committed_frame(),
         invar_texture_view_->is_recovering(), IsEmptyNtpShowingLegacyHwnd(),
         /*allow_docked_texture=*/true,
-        ZanInvarLoader::Get()->HasTextureTextInputSupport());
+        ZanInvarLoader::Get()->HasTextureTextInputSupport(),
+        docking_flyout_active_);
   };
   FlyoutTexturePresentationPlan plan = compute_plan();
   if (plan.should_attach_texture && invar_sidebar_ && GetWidget()) {
@@ -803,9 +804,17 @@ void ZanShellView::SetTrailingSeamInsetDip(int inset_dip) {
   }
 }
 
-void ZanShellView::SetDockingFlyoutActive(bool active) {
+void ZanShellView::SetDockingFlyoutActive(bool active,
+                                          ShadowFrameView* shadow) {
   if (docking_flyout_active_ != active) {
     docking_flyout_active_ = active;
+    if (!active && !flyout_layout_active_) {
+      SetFlyoutCornerRadii(0, 0, shadow);
+      UpdateFlyoutShadowClip(shadow);
+    }
+#if BUILDFLAG(IS_WIN)
+    SyncWinFlyoutTextureHost(shadow);
+#endif
     // Publish before sizing the native child so the sidebar keeps an opaque
     // backdrop while docking_flyout slides over the page and restores
     // translucency as soon as the dock settles.
@@ -852,7 +861,7 @@ void ZanShellView::UpdateFlyoutShadowClip(ShadowFrameView* shadow) const {
   }
   for (ui::Layer* decoration : shadow->GetLayersInOrder(views::ViewLayer::kExclude)) {
     gfx::Rect clip;
-    if (flyout_layout_active_) {
+    if (flyout_layout_active_ || docking_flyout_active_) {
       const int inset = GetFlyoutWindowInset();
       const gfx::Rect card = shadow->layer()->bounds();
       clip = decoration->bounds();
@@ -871,9 +880,11 @@ void ZanShellView::UpdateFlyoutShadowClip(ShadowFrameView* shadow) const {
 void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
   if (flyout_layout_active_ != active) {
     flyout_layout_active_ = active;
-    SetFlyoutCornerRadii(0, 0, shadow);
-    if (!active) {
+    if (!active && !docking_flyout_active_) {
+      SetFlyoutCornerRadii(0, 0, shadow);
       UpdateFlyoutShadowClip(shadow);
+    } else if (active) {
+      SetFlyoutCornerRadii(0, 0, shadow);
     }
 #if BUILDFLAG(IS_WIN)
     SyncWinFlyoutTextureHost(shadow);
@@ -889,11 +900,12 @@ void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
 void ZanShellView::SetFlyoutCornerRadii(int top_radius_dip,
                                         int bottom_radius_dip,
                                         ShadowFrameView* shadow) {
-  if (flyout_layout_active_) {
+  if (flyout_layout_active_ || docking_flyout_active_) {
     UpdateFlyoutShadowClip(shadow);
   }
-  const auto radii =
-      FlyoutCardRadii(flyout_layout_active_, top_radius_dip, bottom_radius_dip);
+  const auto radii = ResolveSidebarShellCornerRadii(
+      flyout_layout_active_, docking_flyout_active_, top_radius_dip,
+      bottom_radius_dip);
 #if BUILDFLAG(IS_WIN)
   if (shadow) {
     shadow->SetShadowCornerRadii(

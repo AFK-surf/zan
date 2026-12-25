@@ -902,17 +902,23 @@ inline FlyoutTexturePresentationPlan ResolveFlyoutTexturePresentation(
     bool texture_recovering = false,
     bool native_page_visible = false,
     bool allow_docked_texture = false,
-    bool has_text_input_support = true) {
+    bool has_text_input_support = true,
+    bool docking_flyout_active = false) {
   FlyoutTexturePresentationPlan plan;
   if (flyout_active) {
-    const int min_r = std::max(0, min_flyout_radius_dip);
-    plan.shadow_top_radius_dip = std::max(top_radius_dip, min_r);
-    plan.shadow_bottom_radius_dip = std::max(bottom_radius_dip, min_r);
+    const int min_r = (std::max)(0, min_flyout_radius_dip);
+    plan.shadow_top_radius_dip = (std::max)(top_radius_dip, min_r);
+    plan.shadow_bottom_radius_dip = (std::max)(bottom_radius_dip, min_r);
+  } else if (docking_flyout_active) {
+    plan.shadow_top_radius_dip = top_radius_dip > 0 ? top_radius_dip : 0;
+    plan.shadow_bottom_radius_dip =
+        bottom_radius_dip > 0 ? bottom_radius_dip : 0;
   }
   // A Views texture cannot sit above the empty page's native input HWND.
   // Keep the sidebar on its native sibling while that page is mounted.
   if (!switch_enabled || !has_text_input_support || texture_fallback ||
-      native_page_visible || (!flyout_active && !allow_docked_texture)) {
+      native_page_visible ||
+      (!flyout_active && !docking_flyout_active && !allow_docked_texture)) {
     return plan;
   }
   const bool has_lifecycle = texture_attached || texture_recovering;

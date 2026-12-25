@@ -583,9 +583,10 @@ struct PaintShader {
   static PaintShader MakeLinearGradient(const SkPoint* points,
                                         const SkColor4f* colors,
                                         const SkScalar* /*pos*/,
-                                        int /*count*/,
+                                        int count,
                                         SkTileMode /*mode*/) {
-    return {true, points[0], points[1], colors[0], colors[1]};
+    return {true, points[0], points[1], colors[0],
+            colors[count > 0 ? count - 1 : 0]};
   }
 };
 }

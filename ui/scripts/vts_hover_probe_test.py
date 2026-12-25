@@ -1095,6 +1095,7 @@ namespace zan {
 class ZanShellView {
  public:
   bool flyout_layout_active() const { return flyout_layout_active_; }
+  bool docking_flyout_active() const { return docking_flyout_active_; }
   bool GetVisible() const { return visible_; }
   void UpdateFlyoutShadowClip(ShadowFrameView*) const {}
   void SetFlyoutLayoutActive(bool, ShadowFrameView*);
@@ -1108,7 +1109,7 @@ class ZanShellView {
     ++win_texture_sync_calls;
     if (!flyout_layout_active_) sidebar.ReplayDirtyLegacySnapshot();
   }
-  bool flyout_layout_active_ = true, visible_ = true;
+  bool flyout_layout_active_ = true, docking_flyout_active_ = false, visible_ = true;
   int flyout_top_corner_radius_dip_ = 0, flyout_bottom_corner_radius_dip_ = 0;
   int win_texture_sync_calls = 0;
   MockSidebar sidebar{.card_active = &flyout_layout_active_};
@@ -1160,6 +1161,8 @@ struct VtsView {
   ShadowFrameView* shadow_frame() { return &shadow; }
   zan::ZanShellView shell;
   int min_w = 0;
+  double dock_progress = 1.0;
+  double zan_dock_progress() const { return dock_progress; }
   gfx::Size GetMinimumSize() const { return {min_w, 0}; }
   CustomCornersBackground* background() { return &bg; }
   void* GetViewByID(int id) { return id == zan::kZanShellViewId ? &shell : nullptr; }
@@ -2708,7 +2711,7 @@ def run_toggle_sidebar_probe(td: pathlib.Path, hover: str) -> None:
     layout_block = upto(apply_src, "void VerticalTabStripRegionView::LayoutZanSidebar(int allocated_width) {\n",
                         "\n}\n\ngfx::Size VerticalTabStripRegionView::GetMinimumSize() const {", False)
 
-    layout_block = layout_block.replace("    if (flying_out || (state_controller_->IsCollapsed() && collapsed_w == 0)) {\n      shadow_frame_->SetBoundsRect(zan_shell->bounds());\n      zan_shell->UpdateFlyoutShadowClip(shadow_frame());\n    }", "")
+    layout_block = layout_block.replace("    if (floating_geometry || (state_controller_->IsCollapsed() && collapsed_w == 0)) {\n      shadow_frame_->SetBoundsRect(zan_shell->bounds());\n      zan_shell->UpdateFlyoutShadowClip(shadow_frame());\n    }", "")
     s1 = apply_src.index("struct ZanFlyoutCurveState")
     curve_state = apply_src[s1:apply_src.index("DEFINE_UI_CLASS_PROPERTY_TYPE", s1)]
     s2 = apply_src.index("double InvertZanShortExpandTween")
@@ -2933,7 +2936,7 @@ struct ZanShellView {
       RecordSnapshotCheck();
     }
   }
-  void SetDockingFlyoutActive(bool a) {
+  void SetDockingFlyoutActive(bool a, void* = nullptr) {
     if (docking_flyout != a) {
       docking_flyout = a;
       RecordSnapshotCheck();
