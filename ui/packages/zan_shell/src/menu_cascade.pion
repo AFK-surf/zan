@@ -47,8 +47,10 @@ struct MenuCascade {
   over_row : (view::View, String) -> Unit
   over_other : (view::View) -> Unit
   over_sub : () -> Unit
+  /// The pointer is on the menu's own card, on a row of it or not.
+  over_main : () -> Unit
   left : () -> Unit
-  /// The menu's rows scrolled: the open card goes with its row while the pointer is on it, and closes once it is not.
+  /// The menu's rows scrolled: the open card goes with its row, and closes once the pointer is on another of them.
   scrolled : () -> Unit
   /// Opens the card of a key now, the keys on its first row if the keys asked.
   show : (String, Bool) -> Unit
@@ -200,6 +202,7 @@ fn menu_cascade(am : view::View, popup_state : Option[() -> Option[PopupMenuStat
       cancel()
       if up is Some(u) { (u.over_sub)() }
     },
+    over_main: fn() { in_sub.v = false },
     left: fn() {
       on_row.v = ""
       if pending.v != "" && open.untracked() == "" { cancel() }
@@ -207,9 +210,17 @@ fn menu_cascade(am : view::View, popup_state : Option[() -> Option[PopupMenuStat
     scrolled: fn() {
       let key = open.untracked()
       if key == "" { return }
-      if node(rows.get(key)) is Some(r) && r.pointer_here() is Some((x, y)) {
-        let (_, _, w, h) = r.placed_window_now()
-        if x >= 0.0 && x < w && y >= 0.0 && y < h {
+      let over = fn(v : view::View) -> Bool {
+        let (_, _, w, h) = v.placed_window_now()
+        v.pointer_here() is Some((x, y)) && x >= 0.0 && x < w && y >= 0.0 && y < h
+      }
+      if node(rows.get(key)) is Some(r) && node(main_id.v) is Some(mc) {
+        // (the pointer in the open card, or off the menu: rows still moving under a wheel let go do not take the card
+        // from it, till its row is out of sight)
+        let (_, ry, _, rh) = r.laid_window_now()
+        let (_, my, _, mh) = mc.laid_window_now()
+        let mid = ry + rh * 0.5 - my
+        if over(r) || (in_sub.v || !over(mc)) && mid > 0.0 && mid < mh {
           place_row(key)
           return
         }
@@ -269,6 +280,7 @@ fn MenuCascade::opens_by(self : MenuCascade, row : view::View, key_by : () -> St
 /// Follows `card`, the menu's own: its height, and the pointer going off it.
 fn MenuCascade::main_card(self : MenuCascade, card : view::View) -> Unit {
   self.main_id.v = Some(card.id())
+  card.on_pointer_moved(self.over_main) |> ignore
   card.reacts(fn() { card.pointer_within() }, fn(inside : Bool) { if !inside { (self.left)() } }, at_start=false)
   card.reacts(fn() { card.laid_size_told() }, fn(size) {
     if size is Some((_, h)) && h > 0.0 {
@@ -564,7 +576,11 @@ fn MenuCascade::sub_card(
         .rigid()
         .cursor(view::Cursor::Arrow)
         .on_press(fn() -> Unit { () })
-        .on_pointer_moved(self.over_sub)
+        // (a node has one such handler: this takes the place of `main_card`'s)
+        .on_pointer_moved(fn() {
+          (self.over_sub)()
+          if after is Some((cas, _)) { (cas.over_main)() }
+        })
         .says(view::said(view::Role::Region, label=label_of(key)))
         // (seen once the window has room for all of it, and from then on)
         let seen = signals::signal(signals::untracked(places.fits))

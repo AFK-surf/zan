@@ -218,6 +218,22 @@ fn batch_other_spaces(store : SidebarStore) -> Array[(String, String)] {
   out
 }
 
+///| Whether `tabs` are offered another Space (followed). A split goes whole or not at all: the row waits until both
+///| halves are selected.
+fn batch_can_change_space(store : SidebarStore, tabs : Array[TabItem]) -> Bool {
+  if !store.snapshot.get().tab_batch_v2 || store.is_off_the_record.get() || batch_other_spaces(store).length() == 0 { return false }
+  let ids : Map[Int, Bool] = Map::new()
+  for t in tabs { ids.set(t.id, true) }
+  for t in tabs {
+    if t.split_id != "" {
+      for o in store.snapshot.get().tabs {
+        if o.id != t.id && o.split_id == t.split_id && !ids.contains(o.id) { return false }
+      }
+    }
+  }
+  true
+}
+
 ///| The menu of a right-click on a row of the selection: what it does reaches every tab selected, and only those.
 ///| Zen's groups, kept to what several tabs share: where they are kept (folders, pinned), how they sound, their
 ///| addresses, and closing them. Each row checks the whole target again as it is pressed (`batch_verify`) and acts on
@@ -304,23 +320,7 @@ fn build_batch_menu_body(
   }, at_once=true, fn(sw : view::View) -> Unit {
     sidebar_ctx_row(sw, fn() { "Open Side by Side" }, fn() { shell_ui::ICON_SPLIT }, fn() { batch_send(store, target_id_by, close, "split", None) })
   })
-  // (a split goes whole or not at all: the row waits until both halves are selected)
-  let splits_whole = fn() -> Bool {
-    let l = tabs()
-    let ids : Map[Int, Bool] = Map::new()
-    for t in l { ids.set(t.id, true) }
-    for t in l {
-      if t.split_id != "" {
-        for o in store.snapshot.get().tabs {
-          if o.id != t.id && o.split_id == t.split_id && !ids.contains(o.id) { return false }
-        }
-      }
-    }
-    true
-  }
-  bm.show(fn() {
-    store.snapshot.get().tab_batch_v2 && !store.is_off_the_record.get() && batch_other_spaces(store).length() > 0 && splits_whole()
-  }, at_once=true, fn(mw : view::View) -> Unit {
+  bm.show(fn() { batch_can_change_space(store, tabs()) }, at_once=true, fn(mw : view::View) -> Unit {
     sidebar_ctx_opener(mw, MOVE_SUB_SPACE)
   })
 
