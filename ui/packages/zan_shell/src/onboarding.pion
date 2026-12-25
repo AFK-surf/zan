@@ -342,7 +342,8 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
       let (_, _, _, h) = card()
       ob_mix(h - (ob_hero_h - ob_hero_top) * u_in(), ob_banner, to_icon.get())
     }
-    let cat = onboarding_cat(page, 576.0, still=still)
+    let cat = onboarding_cat(page, 576.0, still=still, visible=false)
+    page.reacts(fn() { cat_in.get() }, fn(on : Bool) { cat.set_visible(on) }, at_start=true)
     // (behind the Dock: the host lays a shade of its coat under the Dock, as wide as its body there, for as long as
     // it rests on it)
     let dock_shade = signals::signal(0.0)

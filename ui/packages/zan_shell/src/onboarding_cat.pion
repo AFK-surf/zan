@@ -1,7 +1,7 @@
-// The site's sunset cat (site/public/cat.js) drawn by the GPU process: the same meshes and strands built from vertex
-// and instance indices (onboarding_cat.metal), the same springs. It peeks over a level ledge, follows the pointer with
-// its eyes and head, swats at it with a paw and leans into a stroke on its forehead. A host without 3D passes draws no
-// cat (`OnboardingCat::shown` stays false) and the page stands without it.
+// The site's sunset cat (site/public/cat.js) drawn by the GPU process: indexed meshes, shared
+// Metal shader library, CPU-precomputed head rotation matrix, and two-layer temporal caching
+// (head layer + paw layer composited with premultiplied alpha) so rise, shrink, and interactive
+// gaze/blink/petting avoid re-rendering unchanged 3D geometry.
 
 import "dmath"
 import "signals"
@@ -11,29 +11,21 @@ import "view"
 let ob_cat_msl : String = include_str("onboarding_cat.metal")
 let ob_cat_hlsl : String = include_str("onboarding_cat.hlsl")
 
-///| The picture's frame in head radii, as the site has it: half its width, and the height of its top edge.
 let ob_cat_half_width : Double = 1.18
 let ob_cat_top : Double = 1.6775
-
-///| Where the ledge the paws rest on lies, and how tall the picture is for its width (room for the toes below it).
 let ob_cat_ledge : Double = -0.2
-
-///| How far under the ledge the paws rest, so the toes hang down over its edge.
 let ob_cat_hang : Double = 0.09
 pub let ONBOARDING_CAT_ASPECT : Double = 0.9
 
-///| How long the paws take to come back to the ledge: up open, then set down (ms).
 let ob_cat_up_ms : Double = 900.0
-
-///| How long the paw stays open over the pointer before it scoops, and how long the scoop takes (ms).
 let ob_cat_hold_open : Double = 480.0
 let ob_cat_curl : Double = 190.0
-
-///| Where it looks with nothing to follow: up and to the right, as on the site.
 let ob_cat_star_x : Double = 0.64
 let ob_cat_star_y : Double = 0.77
 
-///| One spring an axis. Small integration steps keep the same response at different frame rates.
+let ob_cat_block_bytes : Int = 208
+let ob_cat_paw_ref_y : Double = 0.306
+
 struct ObSpring {
   home : Array[Double]
   value : Array[Double]
@@ -50,7 +42,6 @@ fn ObSpring::new(home : Array[Double]) -> ObSpring {
   ObSpring::{ home, value, speed }
 }
 
-///| One step towards `goal`; whether it is still moving.
 fn ObSpring::follow(self : ObSpring, goal : Array[Double], elapsed : Double) -> Bool {
   let mut moving = false
   for i in 0..<self.value.length() {
@@ -84,14 +75,115 @@ fn ob_hypot(x : Double, y : Double) -> Double {
   (x * x + y * y).sqrt()
 }
 
-///| The cat: what the GPU holds for it and where its springs are.
+fn ob_grid_index16_bytes(cols : Int, rows : Int) -> Bytes {
+  let count = cols * rows * 6
+  let b = Bytes::new(count * 2)
+  let stride = cols + 1
+  let mut off = 0
+  for r in 0..<rows {
+    for c in 0..<cols {
+      let v00 = r * stride + c
+      let v01 = (r + 1) * stride + c
+      let v10 = r * stride + c + 1
+      let v11 = (r + 1) * stride + c + 1
+      b.write_i32_le(off, v00 | (v01 << 16))
+      b.write_i32_le(off + 4, v10 | (v10 << 16))
+      b.write_i32_le(off + 8, v01 | (v11 << 16))
+      off = off + 12
+    }
+  }
+  b
+}
+
+fn ob_strand5_index16_bytes() -> Bytes {
+  // 9 u16 indices padded to 20 bytes (even i32 words)
+  let b = Bytes::new(20)
+  b.write_i32_le(0, 0 | (1 << 16))
+  b.write_i32_le(4, 2 | (2 << 16))
+  b.write_i32_le(8, 1 | (3 << 16))
+  b.write_i32_le(12, 2 | (3 << 16))
+  b.write_i32_le(16, 4)
+  b
+}
+
+fn ob_cat_block_put(b : Bytes, at : Int, v0 : Double, v1 : Double, v2 : Double, v3 : Double) -> Unit {
+  b.write_f32_le(at * 16, v0.to_float())
+  b.write_f32_le(at * 16 + 4, v1.to_float())
+  b.write_f32_le(at * 16 + 8, v2.to_float())
+  b.write_f32_le(at * 16 + 12, v3.to_float())
+}
+
+fn ob_cat_to_world(x : Double, y : Double, z : Double, cx : Double, sx : Double, cy : Double, sy : Double, cz : Double, sz : Double) -> (Double, Double, Double) {
+  let x1 = cx * x - sx * y
+  let y1 = sx * x + cx * y
+  let x2 = cy * x1 - sy * z
+  let z2 = sy * x1 + cy * z
+  let y3 = cz * y1 - sz * z2
+  let z3 = sz * y1 + cz * z2
+  (x2, y3, z3)
+}
+
+fn ob_cat_fill_rot(b : Bytes, tilt : Double, turn : Double, lift : Double) -> Unit {
+  let cx = dmath::cos(tilt)
+  let sx = dmath::sin(tilt)
+  let cy = dmath::cos(-turn)
+  let sy = dmath::sin(-turn)
+  let cz = dmath::cos(-lift)
+  let sz = dmath::sin(-lift)
+  let (c0x, c0y, c0z) = ob_cat_to_world(1.0, 0.0, 0.0, cx, sx, cy, sy, cz, sz)
+  let (c1x, c1y, c1z) = ob_cat_to_world(0.0, 1.0, 0.0, cx, sx, cy, sy, cz, sz)
+  let (c2x, c2y, c2z) = ob_cat_to_world(0.0, 0.0, 1.0, cx, sx, cy, sy, cz, sz)
+  ob_cat_block_put(b, 9, c0x, c1x, c2x, cx)
+  ob_cat_block_put(b, 10, c0y, c1y, c2y, sx)
+  ob_cat_block_put(b, 11, c0z, c1z, c2z, 0.0)
+  let (elx, ely, _) = ob_cat_to_world(-0.344, 0.178, 0.641, cx, sx, cy, sy, cz, sz)
+  let (erx, ery, _) = ob_cat_to_world(0.344, 0.178, 0.641, cx, sx, cy, sy, cz, sz)
+  ob_cat_block_put(b, 12, elx, ely, erx, ery)
+}
+
+fn ob_cat_bytes_eq(a : Bytes, b : Bytes, n : Int) -> Bool {
+  for i in 0..<n {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+fn ob_cat_slice_eq(a : Bytes, b : Bytes, off : Int, n : Int) -> Bool {
+  for i in off..<(off + n) {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
 pub struct OnboardingCat {
   host : view::View
   target : ui::ShaderTarget
+  head_target : ui::ShaderTarget
+  paw_target : ui::ShaderTarget
   pipes : Array[ui::Gpu3dPipeline]
   mut verts : Option[ui::Gpu3dBuffer]
-  mut uniforms : Option[ui::Gpu3dBuffer]
+  mut ib_head : Option[ui::Gpu3dBuffer]
+  mut ib_eye : Option[ui::Gpu3dBuffer]
+  mut ib_paw : Option[ui::Gpu3dBuffer]
+  mut ib_strand5 : Option[ui::Gpu3dBuffer]
+  mut u_head : Option[ui::Gpu3dBuffer]
+  mut u_paw : Option[ui::Gpu3dBuffer]
+  mut u_blit_head : Option[ui::Gpu3dBuffer]
+  mut u_blit_paw : Option[ui::Gpu3dBuffer]
+  mut u_shadow : Option[ui::Gpu3dBuffer]
+  mut samp : Option[ui::Gpu3dSampler]
   block : Bytes
+  last_block : Bytes
+  head_key : Bytes
+  paw_key : Bytes
+  prev_head_key : Bytes
+  prev_paw_key : Bytes
+  work_block : Bytes
+  mut has_drawn : Bool
+  mut head_valid : Bool
+  mut paw_valid : Bool
+  mut paw_cache_mode : Int
+  mut prev_paw_mode : Int
   mut samples : Int
   drawn : signals::Signal[Bool]
   strands : Int
@@ -103,17 +195,12 @@ pub struct OnboardingCat {
   paws : Array[ObSpring]
   mut look_x : Double
   mut look_y : Double
-  // (the paws let go of the ledge and drawn down out of the picture: asked for, and how far along)
   mut tuck : Bool
   mut tucked : Double
-  // (how far its toes hang over the ledge, for what is drawn about the cat to follow)
   hang_said : signals::Signal[Double]
-  // (its paws held up open and then set down on the ledge, as on its way in: since when, and how far along)
   mut up_at : Double
   mut up : Double
-  // (how far the ledge is kept where it is while the paws are let go: the coat ends at it all the same)
   mut ledge_held : Double
-  // (how far, in the cat's own measure, the coat runs on under the ledge with the paws still on it)
   mut ledge_sunk : Double
   mut entered : Double
   mut rise_ms : Double
@@ -138,41 +225,66 @@ pub struct OnboardingCat {
   mut trail_x : Double
   mut trail_y : Double
   mut ticking : Bool
-  // (waiting for the next blink with nothing moving; and which wait is the one that counts)
   mut idle : Bool
   mut beat : Int
   mut still : Bool
+  mut visible : Bool
 }
 
-///| One of the seven parts: head, coat, eyes, paw, paw fur, guard hairs, contact shadows.
 fn ob_cat_pipeline(part : Int, samples : Int) -> Option[ui::Gpu3dPipeline] {
+  let (msl_vs, msl_fs) = match part {
+    0 => ("vs_p0", "fs_coat")
+    1 => ("vs_p1", "fs_coat")
+    2 => ("vs_p2", "fs_eye")
+    3 => ("vs_p3", "fs_paw")
+    4 => ("vs_p4", "fs_pawfur")
+    5 => ("vs_p5", "fs_coat")
+    6 => ("vs_p6", "fs_p6")
+    _ => ("vs_blit", "fs_blit")
+  }
+  let is_composite = part >= 6
   ui::Gpu3dPipeline::new(ui::Gpu3dPipelineDesc::{
     ..ui::Gpu3dPipelineDesc::default(),
     shader: ui::Gpu3dShaderSource::per_backend(
-      msl="#define PART \{part}\n" + ob_cat_msl,
+      msl=ob_cat_msl,
+      msl_vertex_entry=msl_vs,
+      msl_fragment_entry=msl_fs,
       hlsl="#define PART \{part}\n" + ob_cat_hlsl,
     ),
     uniform_blocks: [(0, "U")],
-    // Nothing is read from the vertex buffer: every vertex is worked out from its index.
+    texture_bindings: if part == 7 { [(0, 0, "g_tex")] } else { [] },
     vertex_layout: ui::Gpu3dVertexLayout::{ stride: 4, attrs: [] },
     has_depth: true,
     sample_count: samples,
-    depth_state: ui::Gpu3dDepthState::less(),
+    depth_state: if is_composite { ui::Gpu3dDepthState::disabled() } else { ui::Gpu3dDepthState::less() },
+    blend_state: if part == 7 { ui::Gpu3dBlendState::premul_alpha() } else { ui::Gpu3dBlendState::disabled() },
   })
 }
 
-///| The cat `width` points wide in `host` (ONBOARDING_CAT_ASPECT as tall), rising over its ledge once the GPU has it.
-/// `still`: the pose it settles in, drawn once, for reduced motion.
-pub fn onboarding_cat(host : view::View, width : Double, still~ : Bool = false) -> OnboardingCat {
+pub fn onboarding_cat(host : view::View, width : Double, still~ : Bool = false, visible~ : Bool = true) -> OnboardingCat {
   let pw = dmath::min(768.0, (width * 2.0).round()).to_int()
   let ph = (pw.to_double() * ONBOARDING_CAT_ASPECT).ceil().to_int()
   let target = ui::ShaderTarget::new(pw, ph)
   target.bind(host)
+  let head_target = ui::ShaderTarget::new(pw, ph)
+  head_target.bind(host)
+  let paw_target = ui::ShaderTarget::new(pw, ph)
+  paw_target.bind(host)
   let now = host.cause_at()
   let cat = OnboardingCat::{
-    host, target, pipes: [], verts: None, uniforms: None, block: Bytes::new(144), samples: 1,
+    host, target, head_target, paw_target, pipes: [],
+    verts: None, ib_head: None, ib_eye: None, ib_paw: None, ib_strand5: None,
+    u_head: None, u_paw: None, u_blit_head: None, u_blit_paw: None, u_shadow: None, samp: None,
+    block: Bytes::new(ob_cat_block_bytes),
+    last_block: Bytes::new(ob_cat_block_bytes),
+    head_key: Bytes::new(ob_cat_block_bytes),
+    paw_key: Bytes::new(64),
+    prev_head_key: Bytes::new(ob_cat_block_bytes),
+    prev_paw_key: Bytes::new(64),
+    work_block: Bytes::new(ob_cat_block_bytes),
+    has_drawn: false, head_valid: false, paw_valid: false, paw_cache_mode: 0, prev_paw_mode: 0,
+    samples: 1,
     drawn: signals::signal(false),
-    // Part of the coat budget goes to longer, jointed hairs.
     strands: if pw * 84 < 64000 { pw * 84 } else { 64000 },
     width,
     eyes: ObSpring::new([ob_cat_star_x, ob_cat_star_y]),
@@ -186,21 +298,30 @@ pub fn onboarding_cat(host : view::View, width : Double, still~ : Bool = false) 
     last: 0.0, gesture: 0.0, next_blink: now + 3400.0, seed: 20261220, twitch_left: true,
     side: 0, pounce: 0.0, chase: 0.0, point_x: 0.0, point_y: 0.0, caught: false,
     pressed: false, petting: false, comfort: 0.0, brow_y: 0.0, brow_tilt: 0.0,
-    finger_x: 0.0, finger_y: 0.0, trail_x: 0.0, trail_y: 0.0, ticking: false, idle: false, beat: 0, still,
+    finger_x: 0.0, finger_y: 0.0, trail_x: 0.0, trail_y: 0.0, ticking: false, idle: false, beat: 0, still, visible,
   }
   host.owns(fn() { cat.drop() })
-  // The GPU's objects are made as it says it draws 3D (a remote device says so with its first report) and again
-  // whenever it has lost them; the surface epoch moves at both.
   host.reacts(fn() { ui::gpu_surface_epoch() }, fn(_) {
     if cat.build() {
       if !cat.drawn.untracked() && !cat.still { cat.entered = cat.host.cause_at() }
-      cat.wake()
+      if cat.visible { cat.wake() }
     }
   }, at_start=true)
   cat
 }
 
-///| Whether the GPU has drawn it: the page gives it room and fades it in only then.
+pub fn OnboardingCat::set_visible(self : OnboardingCat, on : Bool) -> Unit {
+  if self.visible == on { return }
+  self.visible = on
+  if on {
+    self.wake()
+  } else {
+    self.beat = self.beat + 1
+    self.ticking = false
+    self.idle = false
+  }
+}
+
 pub fn OnboardingCat::shown(self : OnboardingCat) -> Bool {
   self.drawn.get()
 }
@@ -208,37 +329,74 @@ pub fn OnboardingCat::shown(self : OnboardingCat) -> Bool {
 fn OnboardingCat::drop(self : OnboardingCat) -> Unit {
   for p in self.pipes { p.release() }
   self.pipes.clear()
-  match self.verts {
-    Some(b) => b.release()
-    None => ()
-  }
-  match self.uniforms {
-    Some(b) => b.release()
-    None => ()
-  }
+  match self.verts { Some(b) => b.release(); None => () }
+  match self.ib_head { Some(b) => b.release(); None => () }
+  match self.ib_eye { Some(b) => b.release(); None => () }
+  match self.ib_paw { Some(b) => b.release(); None => () }
+  match self.ib_strand5 { Some(b) => b.release(); None => () }
+  match self.u_head { Some(b) => b.release(); None => () }
+  match self.u_paw { Some(b) => b.release(); None => () }
+  match self.u_blit_head { Some(b) => b.release(); None => () }
+  match self.u_blit_paw { Some(b) => b.release(); None => () }
+  match self.u_shadow { Some(b) => b.release(); None => () }
+  match self.samp { Some(s) => s.release(); None => () }
   self.verts = None
-  self.uniforms = None
+  self.ib_head = None
+  self.ib_eye = None
+  self.ib_paw = None
+  self.ib_strand5 = None
+  self.u_head = None
+  self.u_paw = None
+  self.u_blit_head = None
+  self.u_blit_paw = None
+  self.u_shadow = None
+  self.samp = None
+  self.has_drawn = false
+  self.head_valid = false
+  self.paw_valid = false
+  self.paw_cache_mode = 0
+  self.prev_paw_mode = 0
 }
 
-///| Whether the GPU holds everything a draw needs.
 fn OnboardingCat::held(self : OnboardingCat) -> Bool {
-  guard self.verts is Some(v) && self.uniforms is Some(u) else { return false }
-  if !v.is_alive() || !u.is_alive() || self.pipes.length() != 7 { return false }
+  guard self.verts is Some(v) && self.ib_head is Some(ih) && self.ib_eye is Some(ie) &&
+    self.ib_paw is Some(ip) && self.ib_strand5 is Some(is5) && self.u_head is Some(uh) &&
+    self.u_paw is Some(up) && self.u_blit_head is Some(ubh) && self.u_blit_paw is Some(ubp) &&
+    self.u_shadow is Some(us) && self.samp is Some(sp) else { return false }
+  if !v.is_alive() || !ih.is_alive() || !ie.is_alive() || !ip.is_alive() || !is5.is_alive() ||
+    !uh.is_alive() || !up.is_alive() || !ubh.is_alive() || !ubp.is_alive() || !us.is_alive() ||
+    !sp.is_alive() || self.pipes.length() != 8 {
+    return false
+  }
   for p in self.pipes {
     if !p.is_alive() { return false }
   }
   true
 }
 
-///| Make what the GPU has not got (anew after it lost them); false where it draws no 3D.
 fn OnboardingCat::build(self : OnboardingCat) -> Bool {
   if !ui::gpu3d_supported() { return false }
   if self.held() { return true }
   self.drop()
   self.samples = if ui::gpu3d_caps().msaa_4x { 4 } else { 1 }
   self.verts = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Vertex, Bytes::new(16))
-  self.uniforms = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
-  for part in 0..<7 {
+  self.ib_head = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Index16, ob_grid_index16_bytes(96, 48))
+  self.ib_eye = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Index16, ob_grid_index16_bytes(48, 24))
+  self.ib_paw = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Index16, ob_grid_index16_bytes(24, 12))
+  self.ib_strand5 = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Index16, ob_strand5_index16_bytes())
+  self.u_head = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
+  self.u_paw = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
+  self.u_blit_head = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
+  self.u_blit_paw = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
+  self.u_shadow = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
+  self.samp = ui::Gpu3dSampler::new(ui::Gpu3dSamplerDesc::{
+    wrap_s: ui::Gpu3dAddressMode::ClampToEdge,
+    wrap_t: ui::Gpu3dAddressMode::ClampToEdge,
+    mag_filter: ui::Gpu3dFilterMode::Linear,
+    min_filter: ui::Gpu3dFilterMode::Linear,
+    compare: ui::Gpu3dCompareFunc::None,
+  })
+  for part in 0..<8 {
     match ob_cat_pipeline(part, self.samples) {
       Some(p) => self.pipes.push(p)
       None => ()
@@ -251,24 +409,21 @@ fn OnboardingCat::build(self : OnboardingCat) -> Bool {
   true
 }
 
-///| The picture to show: the caller places it (`ui::shader_view`) `width` by `width * ONBOARDING_CAT_ASPECT`.
 pub fn OnboardingCat::picture(self : OnboardingCat) -> ui::ShaderTarget {
   self.target
 }
 
-///| Start again from below the ledge, as it first came up.
 pub fn OnboardingCat::rise(self : OnboardingCat) -> Unit {
   if self.still { return }
+  self.visible = true
   self.entered = self.host.cause_at()
-  // (the picture still holds the pose it was last drawn in: it is not shown again until it has been drawn from here)
   self.drawn.set(false)
+  self.has_drawn = false
   self.wake()
 }
 
-///| Draw from now on until it rests: most of the time it is still, and nothing is drawn.
 pub fn OnboardingCat::wake(self : OnboardingCat) -> Unit {
-  // (a wait for the next blink is cut short: what was just asked of it starts now)
-  if (self.ticking && !self.idle) || !self.held() { return }
+  if !self.visible || (self.ticking && !self.idle) || !self.held() { return }
   self.ticking = true
   self.idle = false
   self.beat = self.beat + 1
@@ -276,8 +431,6 @@ pub fn OnboardingCat::wake(self : OnboardingCat) -> Unit {
   let _ = self.host.at_moment(self.host.cause_at(), fn() { if self.beat == beat { self.tick() } })
 }
 
-///| The pointer, where `over` (the view the picture is in) has it: the cat follows it wherever it is in the window.
-/// `shown`: how wide the picture is drawn there. A press that starts on the forehead strokes it.
 pub fn OnboardingCat::follow_pointer(self : OnboardingCat, over : view::View, shown : Double, pressed~ : Bool = false) -> Unit {
   if self.still || shown <= 0.0 { return }
   match over.pointer_here() {
@@ -290,25 +443,21 @@ pub fn OnboardingCat::follow_pointer(self : OnboardingCat, over : view::View, sh
   self.wake()
 }
 
-///| The button let go: a stroke ends, the gaze stays.
 pub fn OnboardingCat::released(self : OnboardingCat) -> Unit {
   self.pressed = false
   self.petting = false
   self.wake()
 }
 
-///| The paws under the ledge and out of sight (the pose of Zan's icon), or back on it.
 pub fn OnboardingCat::tuck_paws(self : OnboardingCat, on : Bool) -> Unit {
   self.tuck = on
   self.wake()
 }
 
-///| How far the toes hang over the ledge (1: resting on it; 0: let go, or held up), followed.
 pub fn OnboardingCat::hang_now(self : OnboardingCat) -> Double {
   self.hang_said.get()
 }
 
-///| The paws back from out of sight as on the cat's way in: up from behind the ledge, held open, then set down on it.
 pub fn OnboardingCat::raise_paws(self : OnboardingCat) -> Unit {
   self.tuck = false
   self.up_at = self.host.cause_at()
@@ -317,8 +466,6 @@ pub fn OnboardingCat::raise_paws(self : OnboardingCat) -> Unit {
   self.wake()
 }
 
-///| The coat runs on `by` of the picture's width under the ledge its paws rest on: the ledge is not to be seen yet
-/// (the Dock, while the opening still warps it).
 pub fn OnboardingCat::sink_ledge(self : OnboardingCat, by : Double) -> Unit {
   let d = by * 2.0 * ob_cat_half_width
   if d != self.ledge_sunk {
@@ -327,7 +474,6 @@ pub fn OnboardingCat::sink_ledge(self : OnboardingCat, by : Double) -> Unit {
   }
 }
 
-///| How far (0 to 1) the ledge stays where it is while the paws are let go, the coat ending at it all the same.
 pub fn OnboardingCat::hold_ledge(self : OnboardingCat, by : Double) -> Unit {
   if by != self.ledge_held {
     self.ledge_held = by
@@ -335,7 +481,6 @@ pub fn OnboardingCat::hold_ledge(self : OnboardingCat, by : Double) -> Unit {
   }
 }
 
-///| Nothing to follow: back to the star.
 pub fn OnboardingCat::rest(self : OnboardingCat) -> Unit {
   self.pressed = false
   self.petting = false
@@ -351,8 +496,6 @@ fn OnboardingCat::aim(self : OnboardingCat, x : Double, y : Double, pressed : Bo
   let distance = (x * x + (y - 0.178) * (y - 0.178) + 0.31 * 0.31).sqrt()
   self.look_x = x / distance
   self.look_y = (y - 0.178) / distance
-  // Decide on contact, so a drag that starts on the face keeps steering the gaze even if it crosses the forehead.
-  // Allow for the head bowing.
   let height = y - self.brow_y - self.brow_tilt * x
   let forehead = self.brow_y > -0.36 && x.abs() < 0.62 && height > 0.45 && height < 0.88 - 0.22 * x * x
   if pressed {
@@ -372,8 +515,6 @@ fn OnboardingCat::aim(self : OnboardingCat, x : Double, y : Double, pressed : Bo
       self.finger_y = y
     }
   }
-  // Wait for the pointer to come down from the ears to the face. Give the current paw some leeway at the nose and
-  // silhouette.
   let reach = if self.side != 0 { 1.08 } else { 1.0 }
   let near = !self.petting && !forehead && y > -0.25 && ob_hypot(x / 1.14, (y - 0.21) / 0.59) < reach
   let closest = if x.abs() < 0.16 && self.side != 0 { self.side } else if x < 0.0 { -1 } else { 1 }
@@ -389,9 +530,12 @@ fn OnboardingCat::aim(self : OnboardingCat, x : Double, y : Double, pressed : Bo
 }
 
 fn OnboardingCat::tick(self : OnboardingCat) -> Unit {
+  if !self.visible {
+    self.ticking = false
+    return
+  }
   let now = dmath::max(self.host.cause_at(), ui::clock_now())
   let moving = self.update(now)
-  // A blink and an ear flick now and then, the only thing that stirs it when nothing else does.
   let wait = if moving { 4.0 } else { dmath::max(4.0, self.next_blink - now) }
   if self.still {
     self.ticking = false
@@ -413,7 +557,6 @@ fn OnboardingCat::update(self : OnboardingCat, now : Double) -> Bool {
   let dt = if self.last > 0.0 { dmath::min((now - self.last) / 1000.0, 0.05) } else { 1.0 / 60.0 }
   self.last = now
   let goal = [self.look_x, self.look_y]
-  // The eyes lead, the head catches up a beat later.
   let mut moving = self.eyes.follow(goal, dt * 2.4)
   if self.head.follow(goal, dt) { moving = true }
   let tuck_to = if self.tuck { 1.0 } else { 0.0 }
@@ -425,12 +568,8 @@ fn OnboardingCat::update(self : OnboardingCat, now : Double) -> Bool {
   }
   self.up = ob_clamp((now - self.up_at) / ob_cat_up_ms, 0.0, 1.0)
   if self.up < 1.0 { moving = true }
-  // (let go, the room under the ledge is shut before the paws' tops are down past it, or their tips would show
-  // there on their own)
   let hang = (1.0 - ob_ease(0.0, 0.1, self.tucked)) * ob_ease(0.5, 1.0, self.up)
   if self.hang_said.untracked() != hang { self.hang_said.set(hang) }
-  // A short, damped trail combs the fur along the drag. Both a held press and a released stroke can settle
-  // completely between gestures.
   if self.petting || self.comfort > 0.0 {
     let want = if self.petting { 1.0 } else { 0.0 }
     self.comfort = self.comfort + (want - self.comfort) * (1.0 - dmath::exp(-dt * (if self.petting { 14.0 } else { 8.0 })))
@@ -445,12 +584,9 @@ fn OnboardingCat::update(self : OnboardingCat, now : Double) -> Bool {
       moving = true
     }
   }
-  // Angular velocity bends the coat against the turn. Its own spring lets the tips settle after the skull stops.
   let drag = [ob_clamp(-self.head.speed[0] * 0.076, -0.62, 0.62), ob_clamp(-self.head.speed[1] * 0.046, -0.4, 0.4)]
   if self.fur.follow(drag, dt * 1.65) { moving = true }
 
-  // Follow with the toes spread. Only start the scoop after the pointer settles, so a moving target can't close the
-  // paw mid-reach.
   let chasing = self.side != 0
   let grip = now - self.chase - ob_cat_hold_open
   let age = now - self.pounce
@@ -471,7 +607,6 @@ fn OnboardingCat::update(self : OnboardingCat, now : Double) -> Bool {
       }
     }
     if hand.follow(want, dt * (if mine { 2.45 } else { 1.7 })) { moving = true }
-    // Leave room for the outer toe on a fast centre-to-edge sweep.
     if hand.value[0] * side > 0.805 {
       hand.value[0] = 0.805 * side
       hand.speed[0] = 0.0
@@ -491,12 +626,10 @@ fn OnboardingCat::update(self : OnboardingCat, now : Double) -> Bool {
   let left = self.face.value[2]
   let right = self.face.value[3]
 
-  // Keep the pupil on the globe even when the spring overshoots.
   let gaze = (0.58 - 0.12 * curious) / dmath::max(1.0, ob_hypot(self.eyes.value[0], self.eyes.value[1]))
   let turn = self.head.value[0]
   let lift = self.head.value[1]
   let tilt = ob_clamp(0.07 + 0.36 * turn, -0.26, 0.30)
-  // Straighten up when looking down so both pupils clear the horizon.
   let down = ob_clamp(-lift, 0.0, 1.0)
   let blink_age = dmath::max(0.0, now - self.gesture)
   let gestured = self.gesture > 0.0
@@ -525,22 +658,36 @@ fn OnboardingCat::update(self : OnboardingCat, now : Double) -> Bool {
 }
 
 fn OnboardingCat::put(self : OnboardingCat, at : Int, a : Double, b : Double, c : Double, d : Double) -> Unit {
-  self.block.write_f32_le(at * 16, a.to_float())
-  self.block.write_f32_le(at * 16 + 4, b.to_float())
-  self.block.write_f32_le(at * 16 + 8, c.to_float())
-  self.block.write_f32_le(at * 16 + 12, d.to_float())
+  ob_cat_block_put(self.block, at, a, b, c, d)
 }
 
 fn ob_cat_part(
-  pipe : ui::Gpu3dPipeline, verts : ui::Gpu3dBuffer, uniforms : ui::Gpu3dBuffer, count : Int, instances : Int,
+  pipe : ui::Gpu3dPipeline, verts : ui::Gpu3dBuffer, uniforms : ui::Gpu3dBuffer,
+  index_buffer : Option[ui::Gpu3dBuffer], count : Int, instances : Int,
 ) -> ui::Gpu3dDrawCall {
   ui::Gpu3dDrawCall::{
     ..ui::Gpu3dDrawCall::default(),
     pipeline: pipe,
     vertex_buffers: [verts],
+    index_buffer,
     count,
     instance_count: instances,
     uniforms: [(0, uniforms)],
+  }
+}
+
+fn ob_cat_blit(
+  pipe : ui::Gpu3dPipeline, verts : ui::Gpu3dBuffer, uniforms : ui::Gpu3dBuffer,
+  tex_id : Int, samp : ui::Gpu3dSampler,
+) -> ui::Gpu3dDrawCall {
+  ui::Gpu3dDrawCall::{
+    ..ui::Gpu3dDrawCall::default(),
+    pipeline: pipe,
+    vertex_buffers: [verts],
+    count: 6,
+    instance_count: 1,
+    uniforms: [(0, uniforms)],
+    textures: [(0, 0, tex_id, samp)],
   }
 }
 
@@ -553,8 +700,6 @@ fn OnboardingCat::draw(
   let focused = self.face.value[1]
   let left_lid = dmath::max(closed, dmath::min(1.0, self.face.value[2]))
   let right_lid = dmath::max(closed, dmath::min(1.0, self.face.value[3]))
-  // Show both open paws on the way up. Curl the toes before the wrists settle, easing back into the live pose.
-  // (and the same again when its paws come back to the ledge)
   let raised = dmath::max(1.0 - ob_ease(0.62, 1.0, rise), 1.0 - ob_ease(0.5, 1.0, self.up))
   let spread = dmath::max(1.0 - ob_ease(0.61, 0.83, rise), 1.0 - ob_ease(0.48, 0.78, self.up))
   let below = dmath::max(0.0, 1.0 - rise / 0.68)
@@ -562,48 +707,195 @@ fn OnboardingCat::draw(
   let live = 1.0 - raised
   let p0 = self.paws[0]
   let p1 = self.paws[1]
-  // Lean away from a raised paw, then bow into the stroke. Project the fingertip back into the same space as the
-  // coat roots.
   let shift_x = 0.034 * live * (p0.value[2] - p1.value[2])
   let shift_y = 0.061 * (0.90 * raised + live * dmath::max(p0.value[2], p1.value[2])) - 0.059 * self.comfort
+  let extra_lift = 0.306 * ob_ease(0.12, 0.46, rise) * raised
+  let scale_y = 1.0 / (ob_cat_half_width * ONBOARDING_CAT_ASPECT)
+  let ledge = ob_cat_ledge - dmath::max(0.6 * self.tucked * (1.0 - self.ledge_held), self.ledge_sunk)
+  let overhang_scale = 0.52 * ob_ease(-0.067, -0.027, offset)
+  let p0_reach = 0.90 * raised + p0.value[2] * live
+  let p1_reach = 0.90 * raised + p1.value[2] * live
+  let p0_x = p0.home[0] * raised + p0.value[0] * live
+  let p0_y = p0.home[1] * raised + p0.value[1] * live - 0.9 * self.tucked
+  let p1_x = p1.home[0] * raised + p1.value[0] * live
+  let p1_y = p1.home[1] * raised + p1.value[1] * live - 0.9 * self.tucked
+  let p0_open = spread * raised + p0.value[3] * live
+  let p1_open = spread * raised + p1.value[3] * live
+
   self.brow_tilt = tilt
   self.brow_y = offset + shift_y
   self.put(0, tilt, turn, lift, self.comfort)
   self.put(1, self.finger_x - shift_x, self.finger_y - self.brow_y, self.finger_x - self.trail_x, self.finger_y - self.trail_y)
   self.put(2, left_ear, right_ear, self.fur.value[0], self.fur.value[1])
   self.put(3, shift_x, shift_y, 0.0, 0.0)
-  for i in 0..<2 {
-    let hand = self.paws[i]
-    self.put(
-      4 + i,
-      hand.home[0] * raised + hand.value[0] * live, hand.home[1] * raised + hand.value[1] * live - 0.9 * self.tucked,
-      0.90 * raised + hand.value[2] * live, spread * raised + hand.value[3] * live,
-    )
-  }
+  self.put(4, p0_x, p0_y, p0_reach, p0_open)
+  self.put(5, p1_x, p1_y, p1_reach, p1_open)
   self.put(6, curious, focused, left_lid, right_lid)
-  self.put(7, x, y, offset, 0.306 * ob_ease(0.12, 0.46, rise) * raised)
-  // (with the paws let go there is no ledge to end at: the coat runs on to the picture's foot)
-  self.put(8, 1.0 / (ob_cat_half_width * ONBOARDING_CAT_ASPECT), ob_cat_ledge - dmath::max(0.6 * self.tucked * (1.0 - self.ledge_held), self.ledge_sunk), 0.0, 0.0)
-  guard self.held() && self.verts is Some(verts) && self.uniforms is Some(uniforms) else { return }
-  if !uniforms.update(0, self.block) { return }
+  self.put(7, x, y, offset, extra_lift)
+  self.put(8, scale_y, ledge, overhang_scale, 0.0)
+  ob_cat_fill_rot(self.block, tilt, turn, lift)
+
+  guard self.held() && self.verts is Some(verts) && self.ib_head is Some(ib_head) &&
+    self.ib_eye is Some(ib_eye) && self.ib_paw is Some(ib_paw) && self.ib_strand5 is Some(ib_strand5) &&
+    self.u_head is Some(u_head) && self.u_paw is Some(u_paw) &&
+    self.u_blit_head is Some(u_blit_head) && self.u_blit_paw is Some(u_blit_paw) &&
+    self.u_shadow is Some(u_shadow) && self.samp is Some(samp) else { return }
+
+  if self.has_drawn && ob_cat_bytes_eq(self.block, self.last_block, ob_cat_block_bytes) {
+    return
+  }
+
   let ps = self.pipes
-  // Opaque shapes first, so hidden fur can fail the depth test early. The forelegs and folded coats hide all nine toe
-  // and pad meshes.
-  let pieces = if spread > 0.0 || p0.value[3] > 0.0 || p1.value[3] > 0.0 { 11 } else { 2 }
-  let draws = [ob_cat_part(ps[3], verts, uniforms, 144, 2 * pieces * 12)]
-  if left_lid < 1.0 || right_lid < 1.0 { draws.push(ob_cat_part(ps[2], verts, uniforms, 288, 48)) }
-  draws.push(ob_cat_part(ps[0], verts, uniforms, 576, 48))
-  draws.push(ob_cat_part(ps[1], verts, uniforms, self.strands * 3, 1))
-  draws.push(ob_cat_part(ps[5], verts, uniforms, 9, self.strands / 12))
-  draws.push(ob_cat_part(ps[4], verts, uniforms, 9, 2 * (self.strands / 7)))
-  draws.push(ob_cat_part(ps[6], verts, uniforms, 6, 1))
+
+  // 1. Head layer cache (depends on pose_pet, stroke when comfort>0, ears_sway, shift_tilt.xy, paw[0..1].xy, mood_lids, look_entrance.xy)
+  // Rendered unclipped at entrance.x = 0.0, ledge = -10.0, then shifted & clipped at composite time (4x MSAA).
+  self.block.blit_to(self.work_block, 0, 0, ob_cat_block_bytes)
+  // Zero stroke when comfort == 0 (shaders guard stroke on pet > 0) so rising offset does not bust the head cache.
+  if self.comfort == 0.0 {
+    ob_cat_block_put(self.work_block, 1, 0.0, 0.0, 0.0, 0.0)
+  }
+  // Normalize paw reach/open out of head key (only paw.xy affects pawShadow on the head)
+  ob_cat_block_put(self.work_block, 4, p0_x, p0_y, 0.0, 0.0)
+  ob_cat_block_put(self.work_block, 5, p1_x, p1_y, 0.0, 0.0)
+  ob_cat_block_put(self.work_block, 7, x, y, 0.0, 0.0)
+  ob_cat_block_put(self.work_block, 8, scale_y, -10.0, 0.0, 0.0)
+  let head_changed = !self.head_valid || !ob_cat_bytes_eq(self.work_block, self.head_key, ob_cat_block_bytes)
+
+  // 2. Paw layer cache key:
+  // - Mode 1 (overhang_scale == 0, during rise 0..0.46): render unclipped at y_ref = ob_cat_paw_ref_y, shift & clip at composite.
+  // - Mode 2 (overhang_scale > 0, settled / gaze / blink / pet / uncurl): render exact at (offset, extra_lift, ledge).
+  let paw_mode = if offset <= -0.067 { 1 } else { 2 }
+  let cur_paw_key = Bytes::new(64)
+  ob_cat_block_put(cur_paw_key, 0, p0_x, p0_y, p0_reach, p0_open)
+  ob_cat_block_put(cur_paw_key, 1, p1_x, p1_y, p1_reach, p1_open)
+  if paw_mode == 1 {
+    ob_cat_block_put(cur_paw_key, 2, 0.0, 0.0, 0.0, 0.0)
+    ob_cat_block_put(cur_paw_key, 3, scale_y, 0.0, 0.0, 1.0)
+  } else {
+    ob_cat_block_put(cur_paw_key, 2, offset, extra_lift, ledge, overhang_scale)
+    ob_cat_block_put(cur_paw_key, 3, scale_y, 0.0, 0.0, 2.0)
+  }
+  let paw_changed = !self.paw_valid || self.paw_cache_mode != paw_mode || !ob_cat_slice_eq(cur_paw_key, self.paw_key, 0, 64)
+  let head_moving = !self.has_drawn || !ob_cat_bytes_eq(self.work_block, self.prev_head_key, ob_cat_block_bytes)
+  let paw_moving = !self.has_drawn || self.prev_paw_mode != paw_mode || !ob_cat_slice_eq(cur_paw_key, self.prev_paw_key, 0, 64)
+
+  // When paws reach dynamically across the face (pounce) or both layers are actively moving
+  // frame-to-frame, render one unified 4x MSAA + shared-depth pass directly into `self.target`
+  // for exact per-sample Z occlusion. Tracking `prev_*_key` separately from cached `head_key`/`paw_key`
+  // guarantees layered caching resumes cleanly once either layer stops moving (e.g. post-rise blink).
+  let unified = (rise >= 1.0 && (p0_reach > 0.0 || p1_reach > 0.0)) ||
+    (head_moving && paw_moving && self.has_drawn)
+  if unified {
+    if !u_shadow.update(0, self.block) { return }
+    let pieces = if spread > 0.0 || p0.value[3] > 0.0 || p1.value[3] > 0.0 { 11 } else { 2 }
+    let draws : Array[ui::Gpu3dDrawCall] = []
+    if offset > -0.067 && (p0_reach < 0.34 || p1_reach < 0.34) {
+      draws.push(ob_cat_part(ps[6], verts, u_shadow, None, 6, 1))
+    }
+    if left_lid < 1.0 || right_lid < 1.0 {
+      draws.push(ob_cat_part(ps[2], verts, u_shadow, Some(ib_eye), 48 * 24 * 6, 2))
+    }
+    draws.push(ob_cat_part(ps[0], verts, u_shadow, Some(ib_head), 96 * 48 * 6, 1))
+    draws.push(ob_cat_part(ps[1], verts, u_shadow, None, self.strands * 3, 1))
+    draws.push(ob_cat_part(ps[5], verts, u_shadow, Some(ib_strand5), 9, self.strands / 12))
+    draws.push(ob_cat_part(ps[3], verts, u_shadow, Some(ib_paw), 24 * 12 * 6, 2 * pieces))
+    draws.push(ob_cat_part(ps[4], verts, u_shadow, Some(ib_strand5), 9, 2 * (self.strands / 7)))
+    let ok = self.target.draw_3d(ui::Gpu3dPassDesc::{
+      ..ui::Gpu3dPassDesc::default(),
+      has_depth: true,
+      sample_count: self.samples,
+      clear_color: Some((0.0, 0.0, 0.0, 0.0)),
+      clear_depth: Some(1.0),
+      draws,
+    })
+    if ok {
+      self.block.blit_to(self.last_block, 0, 0, ob_cat_block_bytes)
+      self.work_block.blit_to(self.prev_head_key, 0, 0, ob_cat_block_bytes)
+      cur_paw_key.blit_to(self.prev_paw_key, 0, 0, 64)
+      self.prev_paw_mode = paw_mode
+      self.has_drawn = true
+      if !self.drawn.untracked() { self.drawn.set(true) }
+    }
+    return
+  }
+
+  if head_changed {
+    if !u_head.update(0, self.work_block) { return }
+    let head_draws : Array[ui::Gpu3dDrawCall] = []
+    if left_lid < 1.0 || right_lid < 1.0 {
+      head_draws.push(ob_cat_part(ps[2], verts, u_head, Some(ib_eye), 48 * 24 * 6, 2))
+    }
+    head_draws.push(ob_cat_part(ps[0], verts, u_head, Some(ib_head), 96 * 48 * 6, 1))
+    head_draws.push(ob_cat_part(ps[1], verts, u_head, None, self.strands * 3, 1))
+    head_draws.push(ob_cat_part(ps[5], verts, u_head, Some(ib_strand5), 9, self.strands / 12))
+    if !self.head_target.draw_3d(ui::Gpu3dPassDesc::{
+      ..ui::Gpu3dPassDesc::default(),
+      has_depth: true,
+      sample_count: self.samples,
+      clear_color: Some((0.0, 0.0, 0.0, 0.0)),
+      clear_depth: Some(1.0),
+      draws: head_draws,
+    }) { return }
+    self.work_block.blit_to(self.head_key, 0, 0, ob_cat_block_bytes)
+    self.head_valid = true
+  }
+
+  if paw_changed {
+    self.block.blit_to(self.work_block, 0, 0, ob_cat_block_bytes)
+    if paw_mode == 1 {
+      ob_cat_block_put(self.work_block, 7, x, y, 0.0, ob_cat_paw_ref_y)
+      ob_cat_block_put(self.work_block, 8, scale_y, -10.0, 0.0, 0.0)
+    }
+    if !u_paw.update(0, self.work_block) { return }
+    let pieces = if spread > 0.0 || p0.value[3] > 0.0 || p1.value[3] > 0.0 { 11 } else { 2 }
+    let paw_draws = [
+      ob_cat_part(ps[3], verts, u_paw, Some(ib_paw), 24 * 12 * 6, 2 * pieces),
+      ob_cat_part(ps[4], verts, u_paw, Some(ib_strand5), 9, 2 * (self.strands / 7)),
+    ]
+    if !self.paw_target.draw_3d(ui::Gpu3dPassDesc::{
+      ..ui::Gpu3dPassDesc::default(),
+      has_depth: true,
+      sample_count: self.samples,
+      clear_color: Some((0.0, 0.0, 0.0, 0.0)),
+      clear_depth: Some(1.0),
+      draws: paw_draws,
+    }) { return }
+    cur_paw_key.blit_to(self.paw_key, 0, 0, 64)
+    self.paw_valid = true
+    self.paw_cache_mode = paw_mode
+  }
+
+  // 3. Final composite pass (4x MSAA so ledge clip_dist and P6 contact shadow keep full sub-pixel AA)
+  let comp_draws : Array[ui::Gpu3dDrawCall] = []
+  if offset > -0.067 && (p0_reach < 0.34 || p1_reach < 0.34) {
+    if !u_shadow.update(0, self.block) { return }
+    comp_draws.push(ob_cat_part(ps[6], verts, u_shadow, None, 6, 1))
+  }
+  self.block.blit_to(self.work_block, 0, 0, ob_cat_block_bytes)
+  ob_cat_block_put(self.work_block, 8, scale_y, ledge, offset, 1.0)
+  if !u_blit_head.update(0, self.work_block) { return }
+  comp_draws.push(ob_cat_blit(ps[7], verts, u_blit_head, self.head_target.texture_id(), samp))
+
+  let paw_dy = if paw_mode == 1 { offset + extra_lift - ob_cat_paw_ref_y } else { 0.0 }
+  let paw_clip = if paw_mode == 1 { 1.0 } else { 0.0 }
+  ob_cat_block_put(self.work_block, 8, scale_y, ledge, paw_dy, paw_clip)
+  if !u_blit_paw.update(0, self.work_block) { return }
+  comp_draws.push(ob_cat_blit(ps[7], verts, u_blit_paw, self.paw_target.texture_id(), samp))
+
   let ok = self.target.draw_3d(ui::Gpu3dPassDesc::{
     ..ui::Gpu3dPassDesc::default(),
     has_depth: true,
     sample_count: self.samples,
     clear_color: Some((0.0, 0.0, 0.0, 0.0)),
     clear_depth: Some(1.0),
-    draws,
+    draws: comp_draws,
   })
-  if ok && !self.drawn.untracked() { self.drawn.set(true) }
+  if ok {
+    self.block.blit_to(self.last_block, 0, 0, ob_cat_block_bytes)
+    self.head_key.blit_to(self.prev_head_key, 0, 0, ob_cat_block_bytes)
+    self.paw_key.blit_to(self.prev_paw_key, 0, 0, 64)
+    self.prev_paw_mode = self.paw_cache_mode
+    self.has_drawn = true
+    if !self.drawn.untracked() { self.drawn.set(true) }
+  }
 }
