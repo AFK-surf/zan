@@ -269,8 +269,9 @@ static void zan_lay_backdrop(ZanRemoteBox *box, int n, NSRect place, CGFloat r) 
 
 // A window's own material is laid at once: its card unfolds over it. One beside it opens and closes whole, and what is
 // drawn reaches the screen later than a view does, by as much as the GPU is behind: laid at once, its words would stand
-// without their card. It waits for the frame drawn with the change to be handed to the compositor (retire). A frame
-// that does not come (nothing left to draw), or is canceled with none after it, holds it for kSideBackdropWaitNs.
+// without their card. It waits for the frame drawn with the change, or any later one, to be handed to the compositor
+// (retire). A frame that does not come (nothing left to draw), or is canceled with none after it, holds it for
+// kSideBackdropWaitNs.
 // (This host's own pairing of a view with a frame: Invar's remote host tells it of each frame, by serial, and has no view.)
 static const int64_t kSideBackdropWaitNs = 250 * NSEC_PER_MSEC;
 
@@ -280,24 +281,25 @@ static void zan_side_apply(ZanSideBackdrop *side) {
   if (change) change();
 }
 
-static void zan_side_wait(ZanSideBackdrop *side) {
-  side.serial = 0;
+// `canceled`: the frame it waits for is not to come.
+static void zan_side_wait(ZanSideBackdrop *side, BOOL canceled) {
   void (^told)(void) = side.change;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kSideBackdropWaitNs), dispatch_get_main_queue(), ^{
-    if (side.change == told && !side.serial) zan_side_apply(side);
+    if (side.change == told && (canceled || !side.serial)) zan_side_apply(side);
   });
 }
 
 static void zan_side_change(ZanSideBackdrop *side, void (^change)(void)) {
   side.change = change;
-  zan_side_wait(side);
+  side.serial = 0;
+  zan_side_wait(side, NO);
 }
 
-// The frame a change waits for is not drawn: the next one is, or the wait runs out.
+// The frame a change waits for is not drawn: a later one lays it, one already on its way too, or the wait runs out.
 static void zan_side_canceled(ZanRemoteLease k) {
   ZanRemoteBox *box = k.surface < ZAN_MAX_SURFACES ? boxes[k.surface] : nil;
   for (ZanSideBackdrop *side in box.sides.allValues)
-    if (side.change && side.serial && side.serial == k.serial) zan_side_wait(side);
+    if (side.change && side.serial && side.serial == k.serial) zan_side_wait(side, YES);
 }
 
 static void zan_side_drawn(ZanRemoteLease k) {

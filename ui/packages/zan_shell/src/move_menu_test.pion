@@ -183,11 +183,57 @@ test "move menu: cards with no room left on the right go on to the left, whole i
   })
 }
 
+test "move menu: a card open beside one of many folders goes with its row as they scroll, and closes, it alone, once another is under the pointer; its own scrolling keeps it" {
+  with_zan_test_globals(fn() {
+    let all : Array[String] = []
+    let add = fn(id : String, up : String) -> Unit {
+      all.push("{\"id\":\"\{id}\",\"name\":\"\{id}\",\"spaceId\":\"s0\"" + (if up == "" { "" } else { ",\"parentId\":\"\{up}\"" }) + ",\"items\":[]}")
+    }
+    for i in 0..<40 {
+      if i == 3 {
+        add("few", "")
+        add("many", "")
+      }
+      add("m\{i}", "")
+      add("n\{i}", "many")
+    }
+    add("one", "few")
+    let p = spc_popup(60, false, kind="tab", of="1", folders=all.join(",") + ",")
+    let rest = fn() -> Unit { for _ in 0..<3 { (p.settle)(200.0) } }
+    let row = fn(id : String) -> (Double, Double, Double, Double) { p.t.get(view::Role::Button, label="Move to Folder " + id).rect }
+    let wheel = fn(id : String, by : Double) -> Unit {
+      let (x, y, w, h) = row(id)
+      p.t.wheel(x + w * 0.5, y + h * 0.5, by)
+      rest()
+    }
+    p.over("Move to Folder")
+    rest()
+    p.over("Move to Folder many")
+    rest()
+    p.over("Move to Folder n1")
+    rest()
+    wheel("n1", 60.0)
+    debug_assert(p.card("Move to Folder many Menu") is Some(_), "its own rows scroll")
+    p.over("Move to Folder few")
+    rest()
+    guard p.card("Move to Folder few Menu") is Some(was) else { panic("the other's") }
+    let from = row("few").1
+    wheel("few", 8.0)
+    let moved = row("few").1 - from
+    guard p.card("Move to Folder few Menu") is Some(now) else { panic("the pointer is on its row still") }
+    debug_assert(moved < -4.0 && (now.1 - was.1 - moved).abs() < 1.0, "with its row: \{now.1 - was.1} \{moved}")
+    wheel("few", 40.0)
+    debug_assert(p.t.query(view::Role::Button, label="Move to Folder few") is Some(_), "its row in sight still")
+    debug_assert(p.card("Move to Folder few Menu") is None && p.card("Move to Folder Menu") is Some(_), "another under the pointer")
+    p.t.dispose()
+  })
+}
+
 test "move menu: the corner of the host's window stays where it is as cards open and close, a card of many folders and one to the left among them; such a card is as tall as there is room and scrolls" {
   with_zan_test_globals(fn() {
     let many : Array[String] = []
     for i in 0..<40 { many.push("{\"id\":\"m\{i}\",\"name\":\"M\{i}\",\"spaceId\":\"s0\",\"parentId\":\"d0\",\"items\":[]}") }
-    for at in [60, 700] {
+    for at in [60, 480, 700] {
       let p = spc_popup(at, false, kind="tab", of="1", folders=mvm_deep(1) + many.join(",") + ",")
       (p.settle)(200.0)
       let (x, y) = (p.bounds.v.x, p.bounds.v.y)
@@ -207,10 +253,18 @@ test "move menu: the corner of the host's window stays where it is as cards open
   // The window such a menu opens in: its own, and what a card needs above it and to its left.
   let area = PopupRect::{ x: 0, y: 0, w: 1000, h: 800 }
   let high = PopupRect::{ x: 100, y: 60, w: 300, h: 300 }
-  debug_assert(menu_cards_window(area, high, 196, 52, false) == high, "room below and to the right")
-  let low = menu_cards_window(area, PopupRect::{ x: 100, y: 600, w: 300, h: 200 }, 196, 52, false)
+  debug_assert(menu_cards_window(area, high, 196, 52, 1) == high, "room below and to the right")
+  let low = menu_cards_window(area, PopupRect::{ x: 100, y: 600, w: 300, h: 200 }, 196, 52, 1)
   debug_assert(low == PopupRect::{ x: 100, y: 800 - 2 * 52 - MENU_CARDS_TALL, w: 300, h: 2 * 52 + MENU_CARDS_TALL }, "low: \{low.y} \{low.h}")
-  let right = menu_cards_window(area, PopupRect::{ x: 700, y: 60, w: 300, h: 300 }, 196, 52, false)
+  let at_right = PopupRect::{ x: 700, y: 60, w: 300, h: 300 }
+  let right = menu_cards_window(area, at_right, 196, 52, 1)
   debug_assert(right.x == 700 - 196 + PAGE_MENU_SUB_OVERLAP.to_int() && right.x + right.w == 1000 && right.y == 60, "right: \{right.x}")
-  debug_assert(menu_cards_window(area, PopupRect::{ x: 700, y: 60, w: 300, h: 300 }, 196, 52, true).x == 0, "right, any depth")
+  let step = 196 - PAGE_MENU_SUB_OVERLAP.to_int()
+  debug_assert(menu_cards_window(area, at_right, 196, 52, 2).x == 700 - 2 * step, "right, two deep: as far as the second goes")
+  debug_assert(menu_cards_window(area, at_right, 196, 52, 9).x == 700 - 3 * step, "right, deeper than there is room: as far as there is for a whole card")
+  debug_assert(menu_cards_window(area, at_right, 196, 52, 0) == at_right, "no card to open: its own")
+  // (one to the right, then back over the menu and past it: the room for that from the first)
+  let mid = PopupRect::{ x: 500, y: 60, w: 300, h: 300 }
+  debug_assert(menu_cards_window(area, mid, 196, 52, 1) == mid, "one to the right")
+  debug_assert(menu_cards_window(area, mid, 196, 52, 3).x < mid.x, "the third left of the menu: \{menu_cards_window(area, mid, 196, 52, 3).x}")
 }

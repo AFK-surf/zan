@@ -91,14 +91,20 @@ fn menu_cards_top(area : PopupRect, main_y : Int, shadow : Int) -> Int {
 
 /// The window of a menu whose rows open cards `sub_w` wide, from the first: where the menu's own is `base`, with the
 /// room above and to the left that a card beside it can take. What is drawn in a window follows its move by a frame, so
-/// the menu would jump for one if its corner moved once it is seen: it only grows to the right and down then. `deep`: its
-/// cards open more, each further to the left where the first goes there.
-fn menu_cards_window(area : PopupRect, base : PopupRect, sub_w : Int, shadow : Int, deep : Bool) -> PopupRect {
-  let (x, y) = (base.x + shadow, base.y + shadow)
-  let (at, _, left) = menu_card_beside(area, x, y, base.w - 2 * shadow, sub_w.min((area.w - 2 * shadow).max(1)), 1, 0, shadow, false)
-  popup_both(base, Some(PopupRect::{
-    x: if !left { base.x } else if deep { area.x } else { (at - shadow).max(area.x) }, y: (menu_cards_top(area, y, shadow) - shadow).max(area.y), w: 1, h: 1,
-  }))
+/// the menu would jump for one if its corner moved once it is seen: it only grows to the right and down then. `levels`:
+/// how many cards may stand open beside one another (`menu_cards_levels`): it reaches as far to the left as the furthest
+/// of them, and no further, since a press on what is clear of it closes the menu and does not reach what is under it.
+fn menu_cards_window(area : PopupRect, base : PopupRect, sub_w : Int, shadow : Int, levels : Int) -> PopupRect {
+  if levels <= 0 { return base }
+  let w = sub_w.min((area.w - 2 * shadow).max(1))
+  let mut on = (base.x + shadow, base.w - 2 * shadow, false)
+  let mut far = on.0
+  for _ in 0..<levels {
+    let (x, _, left) = menu_card_beside(area, on.0, base.y + shadow, on.1, w, 1, 0, shadow, on.2)
+    on = (x, w, left)
+    far = far.min(x)
+  }
+  popup_both(base, Some(PopupRect::{ x: (far - shadow).max(area.x), y: (menu_cards_top(area, base.y + shadow, shadow) - shadow).max(area.y), w: 1, h: 1 }))
 }
 
 /// `a` with `by` more on every side, as far as `area` goes.

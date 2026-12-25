@@ -62,6 +62,26 @@ fn menu_folder_tree(store : SidebarStore, target_by : () -> String) -> Array[(St
   out
 }
 
+/// How many cards the rows of a menu of `kind` may have open beside one another (followed): a Space's one, a tab's and a
+/// selection's as many as its folders are deep.
+fn menu_cards_levels(store : SidebarStore, kind : String, target_by : () -> String) -> Int {
+  if kind == "space" { return 1 }
+  let up : Map[String, String] = Map::new()
+  let tree = menu_folder_tree(store, target_by)
+  for f in tree { up[f.0] = f.1 }
+  let mut most = if kind == "tabs" && batch_other_spaces(store).length() > 0 { 1 } else { 0 }
+  for f in tree {
+    let mut at = f.0
+    let mut deep = 0
+    while at != "" {
+      deep += 1
+      at = up.get(at).unwrap_or("")
+    }
+    most = most.max(deep)
+  }
+  most
+}
+
 /// Those of `tree` right in `parent` ("": in none).
 fn menu_folders_in(tree : Array[(String, String)], parent : String) -> Array[String] {
   let out : Array[String] = []
@@ -196,6 +216,7 @@ fn build_folder_pick_list(
   }
   sub.show(fn() { ordered_ids().length() > 0 }, at_once=true, fn(flist_wrap : view::View) -> Unit {
     let sub_scroll = view::Scroll::new()
+    if sidebar_menu_cascade.untracked(sub) is Some(cas) { cas.follows_scroll(flist_wrap, sub_scroll) }
     let list_h = fn() -> Double {
       (ordered_ids().length().to_double() * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP).min(room()).max(CTX_ROW_H)
     }

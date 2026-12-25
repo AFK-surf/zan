@@ -48,6 +48,8 @@ struct MenuCascade {
   over_other : (view::View) -> Unit
   over_sub : () -> Unit
   left : () -> Unit
+  /// The menu's rows scrolled: the open card goes with its row while the pointer is on it, and closes once it is not.
+  scrolled : () -> Unit
   /// Opens the card of a key now, the keys on its first row if the keys asked.
   show : (String, Bool) -> Unit
   /// Closes the open card, the keys given back to its row (`true`: with their ring). False where none is open.
@@ -123,7 +125,8 @@ fn menu_cascade(am : view::View, popup_state : Option[() -> Option[PopupMenuStat
   }
   let place_row = fn(key : String) -> Unit {
     guard node(main_id.v) is Some(mc) && node(rows.get(key)) is Some(r) else { return }
-    let rel = (r.placed_window_now().1 - mc.placed_window_now().1).max(0.0)
+    // (as laid out now: where it was last placed knows nothing of a scroll since)
+    let rel = (r.laid_window_now().1 - mc.laid_window_now().1).max(0.0)
     if (rel - row_y.untracked()).abs() > 0.5 { row_y.set(rel) }
   }
   let set_open = fn(key : String) -> Unit {
@@ -201,6 +204,19 @@ fn menu_cascade(am : view::View, popup_state : Option[() -> Option[PopupMenuStat
       on_row.v = ""
       if pending.v != "" && open.untracked() == "" { cancel() }
     },
+    scrolled: fn() {
+      let key = open.untracked()
+      if key == "" { return }
+      if node(rows.get(key)) is Some(r) && r.pointer_here() is Some((x, y)) {
+        let (_, _, w, h) = r.placed_window_now()
+        if x >= 0.0 && x < w && y >= 0.0 && y < h {
+          place_row(key)
+          return
+        }
+      }
+      cancel()
+      drop_sub()
+    },
     show: fn(key, keys) {
       cancel()
       by_keys.v = keys
@@ -260,6 +276,11 @@ fn MenuCascade::main_card(self : MenuCascade, card : view::View) -> Unit {
       (self.track)()
     }
   }, at_start=true)
+}
+
+/// Tells the cascade as its menu's rows, in `on`, are scrolled by `scroll` (`scrolled`).
+fn MenuCascade::follows_scroll(self : MenuCascade, on : view::View, scroll : view::Scroll) -> Unit {
+  on.reacts(fn() { scroll.drawn_now() }, fn(_) { (self.scrolled)() }, at_start=false)
 }
 
 /// The cards the rows of a sidebar's menu open (menus of `sidebar_ctx_row`): `rows` makes the card of a key for what
@@ -392,14 +413,14 @@ fn MenuCascade::places_beyond(self : MenuCascade, up : MenuCascade, am : view::V
 /// The cards' places in the host's popup (whose bounds are asked for through `update_bounds` as they change) or, with
 /// none, in a surface of `area_by`, where the menu's card is `inline_w` wide at `inline_at`. `sub_est` is how tall the
 /// open card is taken to be before it is first laid out. `roomy`: the popup's window has room for the cards from the first
-/// (`menu_cards_window`, `deep` its).
+/// (`menu_cards_window`, `levels` its).
 fn MenuCascade::places(
   self : MenuCascade, am : view::View,
   popup_state : Option[() -> Option[PopupMenuState]], update_bounds : Option[(PopupRect) -> Unit],
   card_w : Int, sub_card_w : Int, shadow : Int,
   sub_est : (String) -> Double, area_by : () -> (Double, Double),
   inline_w : () -> Double, inline_at : () -> (Double, Double),
-  roomy~ : Bool = false, deep~ : Bool = false,
+  roomy~ : Bool = false, levels~ : () -> Int = fn() { 1 },
 ) -> MenuCascadePlaces {
   let main_tall = fn(m : PopupMenuState) -> Int {
     let mh = self.main_h.get()
@@ -441,7 +462,7 @@ fn MenuCascade::places(
           let all = popup_both(lay.bounds, self.deep_room.get())
           if !roomy { return Some((all, m.bounds)) }
           let base = PopupRect::{ x: lay.main_card_x - shadow, y: lay.main_card_y - shadow, w: menu_card_w(card_w, m, shadow) + 2 * shadow, h: 1 }
-          Some((popup_both(all, Some(menu_cards_window(m.area, base, sub_card_w, shadow, deep))), m.bounds))
+          Some((popup_both(all, Some(menu_cards_window(m.area, base, sub_card_w, shadow, levels()))), m.bounds))
         }
         None => None
       }
@@ -560,7 +581,9 @@ fn MenuCascade::sub_card(
         }, at_start=true)
         let _ = card.box(fn(wrap : view::View) -> Unit {
           let _ = wrap.max_height(fn() { Some(max_h()) }).clips(true).rigid()
-          let _ = shell_ui::shell_scroll_box(wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
+          let scroll = view::Scroll::new()
+          if after is Some((cas, _)) { cas.follows_scroll(wrap, scroll) }
+          let _ = shell_ui::shell_scroll_box(wrap, scroll=scroll, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
             let _ = body.gap(CTX_ROW_GAP)
             fill(body, key)
           })
