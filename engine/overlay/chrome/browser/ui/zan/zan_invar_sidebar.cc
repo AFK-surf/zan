@@ -109,6 +109,7 @@
 #include "chrome/browser/ui/zan/zan_pane_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
+#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #include "chrome/browser/ui/zan/zan_session_placement.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
@@ -3146,12 +3147,23 @@ bool ZanInvarSidebar::OnAddedToWidget() {
 void ZanInvarSidebar::DismissTransientPopovers() {
   if (!transient_dismiss_.TriggerDismiss())
     return;
+  app_menu_anchor_.reset();
   if (shell_view_)
     shell_view_->SetSidebarTransientOpen(false);
   PushSnapshot();
 }
 
 void ZanInvarSidebar::ToggleAppMenuFromShortcut() {
+  app_menu_anchor_.reset();
+  ++app_menu_toggle_seq_;
+  PushSnapshot();
+  if (void* native = NativePopupOpenerView(/*require_drawn=*/true)) {
+    FocusInvarNativeViewPlatform(host_view_, native);
+  }
+}
+
+void ZanInvarSidebar::ToggleAppMenuAtAnchor(const gfx::Rect& anchor) {
+  app_menu_anchor_ = anchor.IsEmpty() ? std::nullopt : std::optional(anchor);
   ++app_menu_toggle_seq_;
   PushSnapshot();
   if (void* native = NativePopupOpenerView(/*require_drawn=*/true)) {
@@ -4119,6 +4131,13 @@ bool ZanInvarSidebar::RunTopToolbarIntent(ToolbarIntent intent,
       bounds.Set("h", overlay_rect.height());
       request.Set("anchor", std::move(bounds));
       return shell_view_->overlay()->Show(std::move(request));
+    }
+    case kAppMenu: {
+      if (shell_view_->overlay() && shell_view_->overlay()->IsShowing()) {
+        shell_view_->overlay()->Hide();
+      }
+      ToggleAppMenuAtAnchor(overlay_rect);
+      return true;
     }
   }
 }
@@ -5130,6 +5149,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "setSidebarTransientOpen") {
     const bool open = params.FindBool("open").value_or(false);
+    if (!open) {
+      app_menu_anchor_.reset();
+    }
     transient_dismiss_.SetTransientOpen(open);
     if (shell_view_)
       shell_view_->SetSidebarTransientOpen(open);
@@ -5563,6 +5585,23 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       SetCollapsedIconRailPreferredForBrowser(browser_, *enabled);
       RelayoutForCollapsedRail();
       PushSnapshot();
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (method == "sidebarMotionSettled") {
+    const std::string* presentation = params.FindString("presentation");
+    const auto parsed =
+        presentation ? ParseSidebarMotionSettledPresentation(*presentation)
+                     : std::nullopt;
+    if (!parsed) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("invalid_presentation"));
+      return;
+    }
+    if (shell_view_) {
+      shell_view_->OnRailInPlaceMotionSettled(*parsed);
     }
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
@@ -11175,6 +11214,8 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("boostFloatingV1", true);
   caps.Set("spaceTipPopupV1", ZanSpaceTipWidget::IsAvailable());
   caps.Set("collapsedIconRailV1", true);
+  caps.Set("railInPlaceV1",
+           shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled());
   caps.Set("welcomeOverlayV1", true);
   snap.Set("hostCaps", std::move(caps));
   if (transient_dismiss_.dismiss_seq() > 0)
@@ -11192,6 +11233,14 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("canOpenWindow",
            browser_ && IsWindowCommandEnabled(browser_, active, IDC_NEW_WINDOW));
   snap.Set("windowId", window_id_);
+  if (app_menu_toggle_seq_ > 0 && app_menu_anchor_) {
+    base::DictValue anchor;
+    anchor.Set("x", app_menu_anchor_->x());
+    anchor.Set("y", app_menu_anchor_->y());
+    anchor.Set("w", app_menu_anchor_->width());
+    anchor.Set("h", app_menu_anchor_->height());
+    snap.Set("appMenuAnchor", std::move(anchor));
+  }
   snap.Set("otherWindows", BuildOtherWindowsList());
   snap.Set("activeProfileId", active_profile_id);
   snap.Set("activeSpaceId", active_space_id_);
@@ -11252,11 +11301,22 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   }
   snap.Set("topToolbarRequiresOwnWindow", GetActiveBrowser() != browser_);
   if (shell_view_) {
-    const char* presentation =
-        shell_view_->flyout_layout_active()
-            ? "floating"
-            : (shell_view_->collapsed_rail_active() ? "rail" : "pinned");
-    snap.Set("sidebarPresentation", presentation);
+    const bool rail_in_place = shell_view_->IsRailInPlaceActive();
+    if (rail_in_place) {
+      snap.Set("railInPlace", true);
+      snap.Set("spansWindow", true);
+    }
+    const bool is_collapsed =
+        state_controller_ && state_controller_->IsCollapsed();
+    const bool collapsed_rail =
+        shell_view_->collapsed_rail_active() ||
+        ShouldInferCollapsedRailPresentation(
+            rail_in_place, is_collapsed, shell_view_->flyout_layout_active(),
+            shell_view_->CollapsedRailWidthDip());
+    const std::string_view presentation = ResolveSidebarPresentation(
+        rail_in_place, is_collapsed, shell_view_->flyout_layout_active(),
+        collapsed_rail);
+    snap.Set("sidebarPresentation", std::string(presentation));
     if (shell_view_->docking_flyout_active()) {
       snap.Set("sidebarDocking", true);
     }
@@ -11285,6 +11345,12 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   }
   const int sidebar_layout_width =
       state_controller_ ? state_controller_->GetUncollapsedWidth() : 240;
+  const bool rail_in_place_for_width =
+      shell_view_ && shell_view_->IsRailInPlaceActive();
+  snap.Set("sidebarExpandedWidth",
+           ComputeRailInPlaceExpandedSurfaceWidthDip(
+               rail_in_place_for_width, sidebar_layout_width,
+               kRailInPlaceDockedHandleWidthDip));
   snap.Set("sidebarWidth",
            state_controller_
                ? OccupiedSidebarWidthDip(state_controller_->IsCollapsed(),

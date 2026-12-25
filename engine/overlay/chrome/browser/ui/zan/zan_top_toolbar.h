@@ -17,7 +17,8 @@ namespace zan {
 void InstallTopToolbar(views::View* container, BrowserWindowInterface* browser);
 views::View* PrepareTopToolbar(views::View* container, bool vertical,
                                bool visible, bool fullscreen,
-                               int leading, int trailing);
+                               int leading, int trailing,
+                               bool defer_insets = false);
 views::View* AdjustTopToolbarForCollapsedLeading(views::View* container,
                                                  int browser_leading,
                                                  int browser_trailing);

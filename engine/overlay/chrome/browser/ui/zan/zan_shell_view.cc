@@ -45,6 +45,7 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
+#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
@@ -837,6 +838,73 @@ int ZanShellView::CollapsedRailWidthDip() const {
           loader->HasCapability(ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL));
 }
 
+bool ZanShellView::HasRailInPlaceUiCap() const {
+  const auto* loader = ZanInvarLoader::ForSidebar();
+  return loader && loader->is_loaded() &&
+         loader->HasCapability(ZAN_INVAR_CAP_RAIL_IN_PLACE);
+}
+
+bool ZanShellView::IsRailInPlaceHostCapEnabled() const {
+  return IsRailInPlaceDevEnabled();
+}
+
+bool ZanShellView::IsRailInPlaceActive() const {
+  // Short-circuit on the cheap command-line check first so hot paths (layout,
+  // mouse move) pay zero overhead when the dev switch is off.
+  if (!IsRailInPlaceHostCapEnabled()) {
+    return false;
+  }
+  return zan::IsRailInPlaceActive(
+      /*host_enabled=*/true, IsShellEnabled(),
+      browser_ && browser_->GetType() == BrowserWindowInterface::TYPE_NORMAL,
+      browser_ && IsMemberBrowser(browser_),
+      GetWidget() && GetWidget()->IsFullscreen(), HasRailInPlaceUiCap(),
+      browser_ && IsNativeTopToolbarActiveForBrowser(browser_),
+      browser_ && IsCollapsedIconRailPreferredForBrowser(browser_));
+}
+
+void ZanShellView::OnRailInPlaceMotionEvent(RailInPlaceMotionEvent event) {
+  const bool active = IsRailInPlaceActive();
+  const RailInPlaceMotionEvent effective_event =
+      active ? event : RailInPlaceMotionEvent::kDisabled;
+  const RailInPlaceMotionState next =
+      StepRailInPlaceMotionState(rail_in_place_motion_state_, effective_event);
+  switch (ResolveRailMotionTimerAction(next, effective_event)) {
+    case RailMotionTimerAction::kStop:
+      rail_pin_fallback_timer_.Stop();
+      break;
+    case RailMotionTimerAction::kStart:
+      rail_pin_fallback_timer_.Start(
+          FROM_HERE, base::Milliseconds(kRailPinFallbackTimeoutMs), this,
+          &ZanShellView::OnRailPinFallbackTimeout);
+      break;
+    case RailMotionTimerAction::kNone:
+      break;
+  }
+  if (rail_in_place_motion_state_ != next) {
+    rail_in_place_motion_state_ = next;
+    if (views::View* p = parent()) {
+      p->InvalidateLayout();
+    }
+  }
+}
+
+void ZanShellView::OnRailInPlaceMotionSettled(
+    RailMotionPresentation presentation) {
+  OnRailInPlaceMotionEvent(RailMotionEventFromSettled(presentation));
+}
+
+void ZanShellView::OnRailPinFallbackTimeout() {
+  const RailInPlaceMotionState next = StepRailInPlaceMotionState(
+      rail_in_place_motion_state_, RailInPlaceMotionEvent::kFallbackTimeout);
+  if (rail_in_place_motion_state_ != next) {
+    rail_in_place_motion_state_ = next;
+    if (views::View* p = parent()) {
+      p->InvalidateLayout();
+    }
+  }
+}
+
 int ZanShellView::GetFlyoutWindowInset() const {
   auto* contents = browser_->GetTabStripModel()->GetActiveWebContents();
   return FlyoutWindowInset(GetWidget() && GetWidget()->IsFullscreen(),
@@ -1002,6 +1070,10 @@ void ZanShellView::SetSidebarTransientOpen(bool open) {
   sidebar_transient_open_ = open;
   if (!open) {
     sidebar_press_monitor_.reset();
+    if (ShouldDispatchRailTransientCallback(IsRailInPlaceActive(), false) &&
+        rail_transient_cb_) {
+      rail_transient_cb_.Run(false);
+    }
     return;
   }
   auto* widget = GetWidget();
@@ -1010,6 +1082,10 @@ void ZanShellView::SetSidebarTransientOpen(bool open) {
     sidebar_press_monitor_ = views::EventMonitor::CreateWindowMonitor(
         this, widget->GetNativeWindow(),
         {ui::EventType::kMousePressed, ui::EventType::kTouchPressed});
+  }
+  if (ShouldDispatchRailTransientCallback(IsRailInPlaceActive(), true) &&
+      rail_transient_cb_) {
+    rail_transient_cb_.Run(true);
   }
 }
 

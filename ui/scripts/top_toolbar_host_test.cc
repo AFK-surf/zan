@@ -90,6 +90,7 @@ int main() {
   assert(route("focusAddressBar", 4, box) == kAddress);
   assert(route("openSiteControls", 4, box) == kSite);
   assert(route("openExtensionsMenu", 4, box) == kExtensions);
+  assert(route("openAppMenu", 4, box) == kAppMenu);
   assert(route("activateExtension", 5, box, id) == kExtension);
   assert(!route("openAppMenu") && !route("executeCommand"));
   assert(!route("reload", 4, box) && !route("openSiteControls"));
@@ -107,6 +108,7 @@ int main() {
                             {INT_MAX, 0, 32, 40},
                             {830, INT_MAX, 32, 1}}) {
     assert(!route("focusAddressBar", 4, bad));
+    assert(!route("openAppMenu", 4, bad));
     assert(!route("activateExtension", 5, bad, id));
   }
 }

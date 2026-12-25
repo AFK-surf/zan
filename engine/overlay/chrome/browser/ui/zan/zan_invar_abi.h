@@ -85,6 +85,10 @@ extern "C" {
 // Windows embedded surface supports Invar #2708 `mb_embed_prepare_show`
 // (pre-reveal paint ticket so DRM WebView2 surfaces do not flash white).
 #define ZAN_INVAR_CAP_PREPARE_SHOW (1u << 24)
+// The UI supports PDR-011 rail-in-place (full-width top toolbar with toggle
+// and Windows `...` button, in-place hover card, `hidden` presentation,
+// `sidebarMotionSettled`, and right-side placement).
+#define ZAN_INVAR_CAP_RAIL_IN_PLACE (1u << 25)
 
 typedef struct ZanInvarRect {
   float x;

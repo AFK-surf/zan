@@ -65,7 +65,8 @@ enum class ToolbarIntent {
   kSplit,
   kSite,
   kExtension,
-  kExtensions
+  kExtensions,
+  kAppMenu
 };
 
 struct ToolbarAnchor {
@@ -110,6 +111,8 @@ constexpr std::optional<ToolbarIntent> TopToolbarRoute(std::string_view method,
       return kSite;
     if (method == "openExtensionsMenu")
       return kExtensions;
+    if (method == "openAppMenu")
+      return kAppMenu;
   }
   return std::nullopt;
 }

@@ -1253,7 +1253,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
       loader->capabilities_ |=
           RemoteHostWin::Get().ui_capabilities() &
           (ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL | ZAN_INVAR_CAP_FOLDER_DELETE_ASK |
-           ZAN_INVAR_CAP_DOWNLOAD_FLIGHT | ZAN_INVAR_CAP_DOWNLOAD_HOLD);
+           ZAN_INVAR_CAP_DOWNLOAD_FLIGHT | ZAN_INVAR_CAP_DOWNLOAD_HOLD |
+           ZAN_INVAR_CAP_RAIL_IN_PLACE);
       loader->loaded_ = true;
     }
   }
