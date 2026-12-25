@@ -1,0 +1,217 @@
+// A Space's icon in the sidebar's foot dragged to another place (shell_ui's `space_reorder`), on the mock host: drawn at
+// once, asked of the host once (`reorderSpaces`), put back by its no; nothing where the host cannot.
+
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn sro_mid(t : ui::Tester, name : String) -> Double {
+  let (x, _, w, _) = t.get(view::Role::Button, label="Space " + name).rect
+  x + w / 2.0
+}
+
+fn sro_drag(t : ui::Tester, name : String, to : String) -> Unit {
+  let (x, y, w, h) = t.get(view::Role::Button, label="Space " + name).rect
+  let (sx, sy) = (x + w / 2.0, y + h / 2.0)
+  let tx = sro_mid(t, to)
+  t.move_to(sx, sy)
+  t.press_at(sx, sy)
+  t.motion_unjudged(true)
+  for i in 1..=8 { t.hold_move(sx + (tx - sx) * i.to_double() / 8.0, sy) }
+  t.motion_unjudged(false)
+  t.run_for(200.0)
+  t.release(tx, sy)
+  t.run_for(300.0)
+}
+
+/// The reorder asked and not answered yet.
+fn sro_asked(st : SidebarStore) -> Int64 {
+  match st.spaces_ahead.v { Some(a) => a.req, None => -1L }
+}
+
+fn sro_snap(able : Bool, play_of~ : String = "Default", themed~ : Bool = true) -> SidebarSnapshot {
+  let snap = sim_snapshot(play_of~)
+  let keyed : Array[SpaceItem] = []
+  for i, sp in snap.spaces { keyed.push(SpaceItem::{ ..sp, shortcut: "⌃\{i + 1}", theme: if themed { zan_space_preset_at(i + 4).1 } else { proto::space_theme_unset() } }) }
+  SidebarSnapshot::{ ..snap, reorder_spaces_capable: able, spaces: keyed }
+}
+
+test "Space icons drag: drawn at once, asked of the host once, each place's keys staying with it; its no puts them back" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sim_store(calls)
+    st.apply_snapshot(sro_snap(true))
+    let t = sim_tree(st)
+    let rest = [sro_mid(t, "Work"), sro_mid(t, "Home"), sro_mid(t, "Play")]
+    calls.clear()
+    sro_drag(t, "Work", "Play")
+    debug_assert(calls == ["reorderSpaces:{\"ids\":[\"s1\",\"s2\",\"s0\"]}"], calls.join(" | "))
+    debug_assert((sro_mid(t, "Home") - rest[0]).abs() < 0.6 && (sro_mid(t, "Play") - rest[1]).abs() < 0.6 && (sro_mid(t, "Work") - rest[2]).abs() < 0.6, "in their new order before the host's own")
+    debug_assert(st.space_signal("s1").get().shortcut == "⌃1" && st.space_signal("s0").get().shortcut == "⌃3", "a place's keys go to whichever Space is there")
+    debug_assert(st.active_space_id.get() == "s0", "the window stays on its Space")
+    // (sim_store counts its requests from 700; the one asked last is the one refused)
+    st.handle_invoke_reply(sro_asked(st), false, "\"space_not_found\"")
+    t.run_for(300.0)
+    debug_assert(st.space_ids.get() == ["s0", "s1", "s2"] && (sro_mid(t, "Work") - rest[0]).abs() < 0.6, "refused: as the host has them")
+    t.dispose()
+  })
+}
+
+test "Space icons drag: another Profile's Space keeps its place, and a host that cannot reorder is asked nothing" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sim_store(calls)
+    st.apply_snapshot(sro_snap(true, play_of="Other"))
+    let t = sim_tree(st)
+    calls.clear()
+    sro_drag(t, "Work", "Play")
+    debug_assert(calls == ["reorderSpaces:{\"ids\":[\"s1\",\"s0\"]}"], "only the Profile in use's are named: " + calls.join(" | "))
+    debug_assert(st.space_ids.get() == ["s1", "s0", "s2"], st.space_ids.get().join(","))
+    st.handle_invoke_reply(sro_asked(st), true, "true")
+    st.apply_snapshot(sro_snap(false))
+    t.run_for(300.0)
+    calls.clear()
+    sro_drag(t, "Work", "Play")
+    debug_assert(calls.length() == 0 && st.space_ids.get() == ["s0", "s1", "s2"], calls.join(" | "))
+    t.dispose()
+  })
+}
+
+test "Space icons drag: a Space of no theme kept keeps the color it was drawn in, and a snapshot told before the answer the new order" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sim_store(calls)
+    let was = sro_snap(true, themed=false)
+    st.apply_snapshot(was)
+    let t = sim_tree(st)
+    let color = fn(id : String) -> Int64 {
+      for i, sid in st.space_ids.get() { if sid == id { return zan_space_accent_of(st.space_signal(id).get(), i) } }
+      0L
+    }
+    let rest = [color("s0"), color("s1"), color("s2")]
+    calls.clear()
+    sro_drag(t, "Home", "Play")
+    let kept = fn(id : String, at : Int) -> String { "updateSpaceTheme:" + json_obj_space_theme(id, zan_space_preset_at(at).1) }
+    debug_assert(calls == [kept("s1", 1), kept("s2", 2), "reorderSpaces:{\"ids\":[\"s0\",\"s2\",\"s1\"]}"], calls.join(" | "))
+    debug_assert([color("s0"), color("s1"), color("s2")] == rest, "each its own color still")
+    // (the host tells of itself before it has the order: not drawn back)
+    st.apply_snapshot(was)
+    debug_assert(st.space_ids.get() == ["s0", "s2", "s1"], st.space_ids.get().join(","))
+    debug_assert([color("s0"), color("s1"), color("s2")] == rest, "nor in its place's color before the host has kept its own")
+    st.handle_invoke_reply(sro_asked(st), false, "\"space_not_found\"")
+    debug_assert(st.space_ids.get() == ["s0", "s1", "s2"] && [color("s0"), color("s1"), color("s2")] == rest, "refused: as the host last told")
+    t.dispose()
+  })
+}
+
+test "Space icons drag: a tab moved before the host answers neither keeps a refused order nor is put back by it" {
+  with_zan_test_globals(fn() {
+    for tab_ok in [true, false] {
+      let calls : Array[String] = []
+      let st = sim_store(calls)
+      st.apply_snapshot(sro_snap(true))
+      let t = sim_tree(st)
+      sro_drag(t, "Work", "Play")
+      let asked = sro_asked(st)
+      debug_assert(asked >= 0L, "asked of the host")
+      let now = st.snapshot.untracked()
+      st.draw_snapshot_ahead(now)
+      st.call_ahead("moveTab", "{}")
+      debug_assert(st.split_ahead_req.v != asked, "a request of its own")
+      st.handle_invoke_reply(st.split_ahead_req.v, tab_ok, if tab_ok { "true" } else { "\"stale\"" })
+      debug_assert(st.space_ids.get() == ["s1", "s2", "s0"], "the Spaces as asked still: " + st.space_ids.get().join(","))
+      st.handle_invoke_reply(asked, false, "\"space_not_found\"")
+      debug_assert(st.space_ids.get() == ["s0", "s1", "s2"], "refused: as the host has them: " + st.space_ids.get().join(","))
+      debug_assert(st.spaces_ahead.v is None && st.split_ahead_of.v is None, "nothing drawn ahead is left")
+      t.dispose()
+    }
+  })
+}
+
+test "Space icons drag: the Profile in use changed meanwhile, it is called off and nothing is asked" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sim_store(calls)
+    let snap = sro_snap(true, play_of="Other")
+    st.apply_snapshot(snap)
+    let t = sim_tree(st)
+    let (x, y, w, h) = t.get(view::Role::Button, label="Space Work").rect
+    let (sx, sy) = (x + w / 2.0, y + h / 2.0)
+    let tx = sro_mid(t, "Home")
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.motion_unjudged(true)
+    for i in 1..=8 { t.hold_move(sx + (tx - sx) * i.to_double() / 8.0, sy) }
+    t.motion_unjudged(false)
+    calls.clear()
+    st.apply_snapshot(SidebarSnapshot::{ ..snap, active_profile_id: "Other" })
+    t.run_for(300.0)
+    t.release(tx, sy)
+    t.run_for(300.0)
+    let mut asked = false
+    for c in calls { if c.starts_with("reorderSpaces") || c.starts_with("updateSpaceTheme") { asked = true } }
+    debug_assert(!asked && st.space_ids.get() == ["s0", "s1", "s2"], calls.join(" | "))
+    t.dispose()
+  })
+}
+
+test "Space icons drag: the host's answer counts after the Profile in use changed: refused, they go back; done, the next order told is drawn" {
+  with_zan_test_globals(fn() {
+    for done in [true, false] {
+      let calls : Array[String] = []
+      let st = sim_store(calls)
+      let snap = sro_snap(true, play_of="Other")
+      st.apply_snapshot(snap)
+      let t = sim_tree(st)
+      sro_drag(t, "Work", "Home")
+      let asked = sro_asked(st)
+      st.apply_snapshot(SidebarSnapshot::{ ..snap, active_profile_id: "Other" })
+      debug_assert(st.space_ids.get() == ["s1", "s0", "s2"], "as asked still: " + st.space_ids.get().join(","))
+      st.handle_invoke_reply(asked, done, if done { "true" } else { "\"space_not_found\"" })
+      debug_assert(st.spaces_ahead.v is None, "answered: nothing drawn ahead is left")
+      if !done { debug_assert(st.space_ids.get() == ["s0", "s1", "s2"], "refused: " + st.space_ids.get().join(",")) }
+      let sp = snap.spaces
+      st.apply_snapshot(SidebarSnapshot::{ ..snap, active_profile_id: "Other", spaces: [sp[2], sp[1], sp[0]] })
+      debug_assert(st.space_ids.get() == ["s2", "s1", "s0"], "an order told since is drawn: " + st.space_ids.get().join(","))
+      t.dispose()
+    }
+  })
+}
+
+test "Space icons drag: dropped again before the first is answered, the second alone answers for the order" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sim_store(calls)
+    st.apply_snapshot(sro_snap(true))
+    let t = sim_tree(st)
+    sro_drag(t, "Work", "Play")
+    let first = sro_asked(st)
+    sro_drag(t, "Home", "Play")
+    let second = sro_asked(st)
+    debug_assert(second != first && st.space_ids.get() == ["s2", "s1", "s0"], st.space_ids.get().join(","))
+    st.handle_invoke_reply(first, false, "\"space_not_found\"")
+    debug_assert(st.space_ids.get() == ["s2", "s1", "s0"], "the first's no changes nothing: " + st.space_ids.get().join(","))
+    st.handle_invoke_reply(second, false, "\"space_not_found\"")
+    debug_assert(st.space_ids.get() == ["s0", "s1", "s2"], "the second's no: as the host has them: " + st.space_ids.get().join(","))
+    t.dispose()
+  })
+}
+
+test "Space icons drag: a Space gone before the answer, the host's own list is drawn and a late no leaves it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sim_store(calls)
+    let snap = sro_snap(true)
+    st.apply_snapshot(snap)
+    let t = sim_tree(st)
+    sro_drag(t, "Work", "Play")
+    let asked = sro_asked(st)
+    st.apply_snapshot(SidebarSnapshot::{ ..snap, spaces: [snap.spaces[0], snap.spaces[2]] })
+    debug_assert(st.space_ids.get() == ["s0", "s2"] && st.spaces_ahead.v is None, st.space_ids.get().join(","))
+    st.handle_invoke_reply(asked, false, "\"space_not_found\"")
+    debug_assert(st.space_ids.get() == ["s0", "s2"], "not brought back: " + st.space_ids.get().join(","))
+    t.dispose()
+  })
+}

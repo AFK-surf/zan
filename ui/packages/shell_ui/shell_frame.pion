@@ -83,6 +83,8 @@ pub struct ShellHostHooks {
   ///| keys on it): the Space's id, its icon, where it was asked, and whether the keys asked. Without it the icons
   ///| have no menu.
   pub on_space_icon_menu : Option[(String, view::View, view::Menu, Bool) -> Unit]
+  ///| The Spaces' icons in the foot dragged into another order. Without it they stay where they are.
+  pub space_reorder : Option[ShellSpaceReorder]
   pub on_tab_count_click : Option[() -> Unit]
   pub hide_demo_export_pdf : Bool
   pub peek_can_back : Option[() -> Bool]
@@ -198,6 +200,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     space_icon_picker_open: None,
     on_list_blank_menu: None,
     on_space_icon_menu: None,
+    space_reorder: None,
     on_tab_count_click: None,
     hide_demo_export_pdf: false,
     peek_can_back: None,
@@ -1431,7 +1434,7 @@ fn TabDrag::moved(self : TabDrag) -> (Double, Double) {
   (x - x0, y - y0)
 }
 
-///| How the tab drag in progress is called off (None: no tab is held). The app's own key handler asks it first,
+///| How the tab drag in progress (or a Space's icon's: space_icons.pion) is called off (None: nothing is held). The app's own key handler asks it first,
 ///| so Escape cancels a drag before it closes whatever layer is open (`shell_tab_drag_cancel`).
 let tab_drag_live : signals::Ref[Option[() -> Unit]] = view::ref_new(None)
 
@@ -8106,7 +8109,7 @@ fn build_sidebar_contents(
   // 5. Space bar: optional host leading pill(s), the Spaces' icons in the center (the active one in its color), and
   //    trailing search/action icon(s) on the right — one clean 40pt row.
   let on_icon_menu = match hooks { Some(h) => h.on_space_icon_menu; None => None }
-  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, trailing_seam=trailing_seam, swipe~, covered~, space_tips=Some(space_tips), space_tip_external=space_tip_external, on_icon_menu~)
+  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, trailing_seam=trailing_seam, swipe~, covered~, space_tips=Some(space_tips), space_tip_external=space_tip_external, on_icon_menu~, reorder=match hooks { Some(h) => h.space_reorder; None => None })
 
   // 5b. Sidebar hover tooltips (Direction C, opaque Space-adaptive cards), outside scroll clip and below drag ghost.
   sidebar_tips.layer(outer, model, trailing_seam=trailing_seam)
@@ -8297,6 +8300,7 @@ fn build_space_carousel_bar(
   space_tips~ : Option[SpaceTips] = None,
   space_tip_external~ : Option[SpaceTipExternal] = None,
   on_icon_menu~ : Option[(String, view::View, view::Menu, Bool) -> Unit] = None,
+  reorder~ : Option[ShellSpaceReorder] = None,
 ) -> Unit {
   let tips = match space_tips { Some(t) => t; None => space_tips_new() }
   // (under a cover only the leading button stays: the Spaces and the trailing buttons go with the sidebar)
@@ -8327,7 +8331,7 @@ fn build_space_carousel_bar(
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
-      space_bar(spaces, model, emit, tips~, strip_w=fn() { given.width() }, swipe~, on_icon_menu~)
+      space_bar(spaces, model, emit, tips~, strip_w=fn() { given.width() }, swipe~, on_icon_menu~, reorder~)
     })
     let _ = strip
     .grow(view::Live::Is(1.0))

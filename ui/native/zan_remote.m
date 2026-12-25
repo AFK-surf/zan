@@ -21,6 +21,7 @@
 @property BOOL overlay;
 @property BOOL clearBg;
 @property int backdropAppearance;
+@property double backdropOpacity;
 @property(nonatomic, strong) NSView *backdropView;
 @property ZanRemoteRegion region;
 @property ZanRemoteRegion highWaterRegion;
@@ -157,6 +158,16 @@ int zan_remote_set_backdrop_appearance(int wid, int mode) {
   return 1;
 }
 
+// How much of the glass shows (0..1), that laid later too: 1 till told.
+int zan_remote_set_backdrop_opacity(int wid, double opacity) {
+  if (wid <= 0 || wid >= ZAN_MAX_SURFACES || !isfinite(opacity)) return 0;
+  ZanRemoteBox *box = boxes[wid];
+  if (!box) return 0;
+  box.backdropOpacity = fmin(1.0, fmax(0.0, opacity));
+  box.backdropView.alphaValue = box.backdropOpacity;
+  return 1;
+}
+
 int zan_remote_set_backdrop_rect(int wid, double x, double y, double w, double h, double radius) {
   if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(radius)) return 0;
   if (!(w > 0.0 && h > 0.0)) {
@@ -186,6 +197,7 @@ int zan_remote_set_backdrop_rect(int wid, double x, double y, double w, double h
       v = frost;
     }
     v.autoresizingMask = NSViewNotSizable;
+    v.alphaValue = box.backdropOpacity;
     box.backdropView = v;
   }
   if (v.superview != content) {
@@ -292,6 +304,7 @@ static int attach_ex(const char *kind, uint32_t len, int clear, int flags,
     parent.overlay = len == 7 && !memcmp(kind, "overlay", 7);
     parent.clearBg = clear != 0;
     parent.backdropAppearance = -1;
+    parent.backdropOpacity = 1.0;
   }
   parent = nil;
   return sid;

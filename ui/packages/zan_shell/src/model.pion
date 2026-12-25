@@ -2335,6 +2335,7 @@ pub struct SidebarStore {
   ///| the call that change was drawn ahead of (-1 none), and whether the call being made now is it (`track_invoke`)
   split_ahead_req : signals::Ref[Int64]
   split_ahead_calling : signals::Ref[Bool]
+  spaces_ahead : signals::Ref[Option[SpacesAhead]]
   ///| Last `zone` returned by host `tabDragUpdate` reply (e.g. "webview_left", "cancel").
   pub external_drag_zone : signals::Ref[String]
   ///| True once the host has confirmed its floating drag card presented a frame (`cardShown: true`).
@@ -2729,6 +2730,7 @@ pub fn SidebarStore::new(
     split_ahead_on: signals::ref_new(false),
     split_ahead_req: signals::ref_new(-1L),
     split_ahead_calling: signals::ref_new(false),
+    spaces_ahead: signals::ref_new(None),
     external_drag_zone: signals::ref_new(""),
     external_card_shown: signals::signal(false),
     external_drag_epoch: signals::ref_new(0),
@@ -2969,6 +2971,9 @@ pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : 
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
     self.split_ahead_calling.v = false
+  }
+  if method == "reorderSpaces" && self.spaces_ahead.v is Some(a) && a.req < 0L {
+    self.spaces_ahead.v = Some(SpacesAhead::{ ..a, req: req_id })
   }
   if method == "executeCommand" && self.pending_window_command.v != "" {
     self.pending_window_commands[req_id] = self.pending_window_command.v
@@ -3226,6 +3231,11 @@ pub fn SidebarStore::handle_invoke_reply(
     }
     return
   }
+  // (the Spaces are every Profile's: the answer to their order counts whichever is in use by now)
+  if self.spaces_ahead.v is Some(a) && a.req == req_id {
+    self.spaces_ahead.v = None
+    if !ok { self.put_spaces_back(a.told) }
+  }
   if origin_profile != "" && origin_profile != self.active_profile_id.get() {
     return
   }
@@ -3264,7 +3274,11 @@ pub fn SidebarStore::handle_invoke_reply(
   if req_id == self.split_ahead_req.v {
     self.split_ahead_req.v = -1L
     match self.split_ahead_of.v {
-      Some(base) if !ok => self.apply_snapshot(base)
+      // (its Spaces as the host told them, not as drawn ahead)
+      Some(base) if !ok => self.apply_snapshot(match self.spaces_ahead.v {
+        Some(a) => SidebarSnapshot::{ ..base, spaces: a.told }
+        None => base
+      })
       _ => self.split_ahead_of.v = None
     }
   }
@@ -3731,8 +3745,82 @@ fn snapshot_tabs_layout_changed(prev : Array[TabItem], next : Array[TabItem]) ->
   false
 }
 
-pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
+/// `spaces` in the order `ids`, each place's shortcut staying there; None where they are not the same Spaces.
+fn spaces_in_order(spaces : Array[SpaceItem], ids : Array[String]) -> Option[Array[SpaceItem]] {
+  if spaces.length() != ids.length() { return None }
+  let out : Array[SpaceItem] = []
+  for i, id in ids {
+    for sp in spaces { if sp.id == id { out.push(SpaceItem::{ ..sp, shortcut: spaces[i].shortcut }) } }
+  }
+  if out.length() == ids.length() { Some(out) } else { None }
+}
+
+/// The Spaces drawn ahead of the host in another order, till it answers: whatever it tells meanwhile (a theme kept, a
+/// tab's title) is drawn so. Apart from what a tab's move draws ahead (`split_ahead_of`), which may be asked meanwhile.
+struct SpacesAhead {
+  ///| the `reorderSpaces` asked (-1 till it is)
+  req : Int64
+  ids : Array[String]
+  ///| the colors asked to be kept with it, by Space, drawn while the host tells of none
+  themes : Array[(String, proto::SpaceTheme)]
+  ///| the Spaces as the host last told them, put back by its no
+  told : Array[SpaceItem]
+}
+
+fn SpacesAhead::over(self : SpacesAhead, spaces : Array[SpaceItem]) -> Option[Array[SpaceItem]] {
+  let out = spaces.copy()
+  for i, sp in spaces {
+    if sp.theme.is_unset() {
+      for t in self.themes { if t.0 == sp.id { out[i] = SpaceItem::{ ..sp, theme: t.1 } } }
+    }
+  }
+  spaces_in_order(out, self.ids)
+}
+
+/// Draws the Spaces asked for `ids` ahead of the host, `themes` kept with them, and asks it by `ask`.
+fn SidebarStore::draw_spaces_ahead(self : SidebarStore, ids : Array[String], themes : Array[(String, proto::SpaceTheme)], ask : () -> Unit) -> Unit {
+  let now = self.snapshot.untracked()
+  // (asked again before the first is answered: what the host told is from before both, and so are the colors)
+  let (told, kept) = match self.spaces_ahead.v {
+    Some(a) => (a.told, a.themes.copy())
+    None => (now.spaces, [])
+  }
+  for t in themes { kept.push(t) }
+  let ahead = SpacesAhead::{ req: -1L, ids, themes: kept, told }
+  guard ahead.over(now.spaces) is Some(spaces) else { return }
+  self.spaces_ahead.v = Some(ahead)
+  self.draw_spaces(spaces)
+  ask()
+  // (no request made of it: nothing will answer)
+  if self.spaces_ahead.v is Some(a) && a.req < 0L { self.spaces_ahead.v = None }
+}
+
+/// `spaces` drawn, what a tab's move draws ahead left as it is.
+fn SidebarStore::draw_spaces(self : SidebarStore, spaces : Array[SpaceItem]) -> Unit {
+  let on = self.split_ahead_on.v
+  self.split_ahead_on.v = true
+  self.apply_snapshot(SidebarSnapshot::{ ..self.snapshot.untracked(), spaces, popup_closed: None })
+  self.split_ahead_on.v = on
+}
+
+/// The host refused the order: its own again, also in what a tab's move still asked would put back.
+fn SidebarStore::put_spaces_back(self : SidebarStore, told : Array[SpaceItem]) -> Unit {
+  if self.split_ahead_of.v is Some(base) { self.split_ahead_of.v = Some(SidebarSnapshot::{ ..base, spaces: told }) }
+  self.draw_spaces(told)
+}
+
+pub fn SidebarStore::apply_snapshot(self : SidebarStore, told : SidebarSnapshot) -> Unit {
   let prev = self.snapshot.untracked()
+  let mut snap = told
+  if self.spaces_ahead.v is Some(a) {
+    match a.over(told.spaces) {
+      Some(spaces) => {
+        if !self.split_ahead_on.v { self.spaces_ahead.v = Some(SpacesAhead::{ ..a, told: told.spaces }) }
+        snap = SidebarSnapshot::{ ..told, spaces }
+      }
+      None => self.spaces_ahead.v = None
+    }
+  }
   let wid = if snap.window_id != "" { snap.window_id } else { prev.window_id }
   if !self.split_ahead_on.v {
     if self.split_ahead_of.v is Some(_) && !snapshot_matches_ahead_layout(prev, snap) {

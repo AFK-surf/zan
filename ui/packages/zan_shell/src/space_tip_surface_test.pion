@@ -107,19 +107,103 @@ test "space_tip surface: Windows Acrylic tint and opaque fallback when host refu
     hostapi::set_host(h)
 
     sig.set(st_parse(st_tip_json(dark=false)))
-    t.run_for(50.0)
+    t.run_for(250.0)
     debug_assert(st_card_ground(t) == 0xF9F9F9EDL, "Windows light acrylic tint, got \{st_card_ground(t)}")
 
     sig.set(st_parse(st_tip_json(dark=true, key="sp-win-dark")))
-    t.run_for(50.0)
+    t.run_for(250.0)
     debug_assert(st_card_ground(t) == 0x1F1F1FE6L, "Windows dark acrylic tint, got \{st_card_ground(t)}")
 
     // Host refuses backdrop -> falls back to opaque space_tip_ground.
     allow.v = false
     sig.set(st_parse(st_tip_json(dark=false, key="sp-win-refused")))
-    t.run_for(50.0)
+    t.run_for(250.0)
     debug_assert(st_card_ground(t) == shell_ui::space_tip_ground(false), "refused backdrop falls back to opaque light ground")
 
+    t.dispose()
+  })
+}
+
+fn st_card_alpha(t : ui::Tester) -> Double {
+  for d in t.drawn() {
+    if d.radius == shell_ui::SP_16 && d.h == shell_ui::SP_32 {
+      return d.alpha
+    }
+  }
+  -1.0
+}
+
+test "space_tip surface: it comes in with its glass, unseen where a press closes it as it opens; the next one stands at once" {
+  with_zan_test_globals(fn() {
+    let glass : Array[Double] = []
+    let rects = signals::ref_new(0)
+    let sig = signals::signal(SpaceTipState::empty())
+    let t = ui::Tester::tree(fn(root) {
+      build_space_tip_surface(root, sig)
+    }, w=304.0, h=56.0, platform=0, keys=0, theme=lg::ui_theme)
+    let h = hostapi::host()
+    h.set_window_backdrop_rect = Some(fn(_, _, w, _, _) {
+      if w > 0.0 { rects.v += 1 }
+      true
+    })
+    h.set_window_backdrop_opacity = Some(fn(a) {
+      glass.push(a)
+      true
+    })
+    hostapi::set_host(h)
+    let last = fn() -> Double { glass[glass.length() - 1] }
+    t.run_for(1000.0)
+
+    // Two frames in, where the press that flashed it closed it: the glass is laid and all but unseen, the card too.
+    sig.set(st_parse(st_tip_json()))
+    t.frame(ms=16.0)
+    debug_assert(rects.v == 1 && glass[0] <= 0.05, "the glass starts unseen, got \{glass[0]}")
+    t.frame(ms=8.0)
+    debug_assert(last() <= 0.08 && st_card_alpha(t) <= 0.08, "25ms in: glass \{last()}, card \{st_card_alpha(t)}")
+
+    // Closed there and opened later: from nothing again, then whole, and told no more.
+    sig.set(st_parse(st_tip_json(visible=false)))
+    t.run_for(1000.0)
+    let n = glass.length()
+    sig.set(st_parse(st_tip_json()))
+    t.run_for(250.0)
+    debug_assert(glass[n] <= 0.05, "opened again it starts unseen, got \{glass[n]}")
+    debug_assert(last() == 1.0 && st_card_alpha(t) == 1.0, "there: glass \{last()}, card \{st_card_alpha(t)}")
+    let whole = glass.length()
+    t.run_for(200.0)
+    debug_assert(glass.length() == whole, "at rest the host is told nothing")
+
+    // On to the next icon within the group's warm-up: it stands at once.
+    sig.set(st_parse(st_tip_json(visible=false)))
+    t.frame(ms=16.0)
+    sig.set(st_parse(st_tip_json(name="Home", key="sp-3")))
+    t.frame(ms=16.0)
+    debug_assert(last() == 1.0 && st_card_alpha(t) == 1.0, "warm: glass \{last()}, card \{st_card_alpha(t)}")
+    t.dispose()
+  })
+}
+
+test "space_tip surface: Windows fades the card on its solid ground, the acrylic laid once it is there" {
+  with_zan_test_globals(fn() {
+    let laid = signals::ref_new(0)
+    let sig = signals::signal(SpaceTipState::empty())
+    let t = ui::Tester::tree(fn(root) {
+      build_space_tip_surface(root, sig)
+    }, w=304.0, h=56.0, platform=3, keys=3, theme=lg::ui_theme)
+    let h = hostapi::host()
+    h.set_window_backdrop_rect = Some(fn(_, _, w, _, _) {
+      if w > 0.0 { laid.v += 1 }
+      true
+    })
+    h.set_window_backdrop_opacity = Some(fn(_) { false })
+    hostapi::set_host(h)
+    t.run_for(1000.0)
+    sig.set(st_parse(st_tip_json()))
+    t.frame(ms=16.0)
+    t.frame(ms=8.0)
+    debug_assert(laid.v == 0 && st_card_alpha(t) <= 0.08, "25ms in: \{laid.v} acrylic, card \{st_card_alpha(t)}")
+    t.run_for(250.0)
+    debug_assert(laid.v == 1 && st_card_alpha(t) == 1.0 && st_card_ground(t) == 0xF9F9F9EDL, "there: \{laid.v} acrylic, card \{st_card_alpha(t)}")
     t.dispose()
   })
 }

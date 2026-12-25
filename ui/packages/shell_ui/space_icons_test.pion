@@ -447,3 +447,216 @@ test "space bar: while a menu is up no Space's tip opens beside it and the one t
     t.dispose()
   })
 }
+
+/// The foot (`rail`: the Icon Rail's) with `n` Spaces that can be put in another order, all but those in `fixed`:
+/// the tester, the orders let go of (each the Spaces' own from then on) and the Spaces picked.
+fn spi_sort_foot(n : Int, active~ : Int = 0, fixed~ : Array[String] = [], rail~ : Bool = false, spaces~ : Option[signals::Signal[Array[ShellSpaceItem]]] = None) -> (ui::Tester, Array[String], Array[String]) {
+  let base = spi_bar_model(n, active~)
+  let items = match spaces { Some(s) => s; None => signals::signal((base.spaces)()) }
+  let model = ShellModel::{ ..base, spaces: fn() { items.get() } }
+  let dropped : Array[String] = []
+  let picked : Array[String] = []
+  let can = fn(id : String) -> Bool { !fixed.contains(id) }
+  let reorder = ShellSpaceReorder::{
+    can,
+    moved: fn(ids, id, by) {
+      let seq : Array[String] = []
+      for x in ids { if can(x) && x != id { seq.push(x) } }
+      let mut at = 0
+      for x in ids {
+        if x == id { break }
+        if can(x) { at += 1 }
+      }
+      seq.insert(at + by, id)
+      let out : Array[String] = []
+      let mut k = 0
+      for x in ids {
+        if can(x) {
+          out.push(seq[k])
+          k += 1
+        } else {
+          out.push(x)
+        }
+      }
+      out
+    },
+    drop: fn(ids) {
+      dropped.push(ids.join(","))
+      items.set(space_items_in(items.untracked(), ids))
+    },
+  }
+  let emit = fn(i : ShellIntent) -> Unit { if i is ShellIntent::SelectSpace(id) { picked.push(id) } }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.box(fn(sb : view::View) -> Unit {
+        if rail {
+          let _ = sb.rigid().lines_up(view::Live::Is(Some(view::Along::Middle)))
+          space_rail(sb, model, emit, reorder=Some(reorder))
+        } else {
+          let _ = sb.fill().padding(view::Live::Is((SP_8, SP_0, SP_2, SP_6)))
+          build_space_carousel_bar(
+            sb,
+            model,
+            emit,
+            leading_slot=Some(fn(bar : view::View) -> Unit { spi_bar_button(bar, "Library") }),
+            trailing_slot=Some(fn(right : view::View) -> Unit { spi_bar_button(right, "Create New") }),
+            reorder=Some(reorder),
+          )
+        }
+      })
+    },
+    w=if rail { 48.0 } else { 240.0 },
+    h=if rail { 400.0 } else { 80.0 },
+    theme=lg::ui_theme,
+  )
+  t.run_for(300.0)
+  (t, dropped, picked)
+}
+
+/// The middle of Space `k`'s icon as drawn.
+fn spi_mid(t : ui::Tester, k : Int) -> (Double, Double) {
+  let (x, y, w, h) = t.get(view::Role::Button, label="Space Space \{k}").rect
+  (x + w / 2.0, y + h / 2.0)
+}
+
+fn spi_close(a : (Double, Double), b : (Double, Double)) -> Bool {
+  (a.0 - b.0).abs() < 0.6 && (a.1 - b.1).abs() < 0.6
+}
+
+/// Takes Space `k`'s icon to `(x, y)` in 8 moves, a frame each.
+fn spi_carry(t : ui::Tester, k : Int, x : Double, y : Double) -> Unit {
+  let (sx, sy) = spi_mid(t, k)
+  t.move_to(sx, sy)
+  t.press_at(sx, sy)
+  t.motion_unjudged(true)
+  for i in 1..=8 {
+    let f = i.to_double() / 8.0
+    t.hold_move(sx + (x - sx) * f, sy + (y - sy) * f)
+  }
+  t.motion_unjudged(false)
+}
+
+test "space bar drag: an icon goes with the pointer, the others make way, and let go nothing jumps; told once, no Space picked, a click still picks one" {
+  test_state::isolated(fn() {
+    let (t, dropped, picked) = spi_sort_foot(4)
+    let rest = [spi_mid(t, 0), spi_mid(t, 1), spi_mid(t, 2), spi_mid(t, 3)]
+    let (tx, ty) = rest[2]
+    spi_carry(t, 0, tx + 3.0, ty - 9.0)
+    t.run_for(200.0)
+    debug_assert(spi_close(spi_mid(t, 0), (tx + 3.0, rest[0].1)), "under the pointer along the strip, on the strip's line across it (\{spi_mid(t, 0).0},\{spi_mid(t, 0).1})")
+    debug_assert(spi_close(spi_mid(t, 1), rest[0]) && spi_close(spi_mid(t, 2), rest[1]) && spi_close(spi_mid(t, 3), rest[3]), "the two it passed close up")
+    debug_assert(dropped.length() == 0, "nothing told while it is in hand")
+    // (within one place nothing is laid out)
+    guard ui::view_tree() is Some(tree) else { panic("no tree") }
+    let laid = tree.work().laid
+    for i in 0..<6 { t.hold_move(tx - 3.0 + i.to_double(), ty) }
+    debug_assert(tree.work().laid == laid, "moves within one place lay out nothing (\{tree.work().laid - laid})")
+    // (past the strip's end it stays inside it)
+    t.hold_move(400.0, ty)
+    t.run_for(200.0)
+    debug_assert(spi_close(spi_mid(t, 0), rest[3]), "no further than the last place (\{spi_mid(t, 0).0} vs \{rest[3].0})")
+    t.hold_move(tx + 3.0, ty)
+    t.run_for(200.0)
+    t.release(tx + 3.0, ty)
+    let mut last = spi_mid(t, 0).0
+    debug_assert((last - tx - 3.0).abs() < 0.6, "let go, it sets out from where it was (\{last})")
+    for i in 0..<20 {
+      t.run_for(1000.0 / 60.0)
+      let now = spi_mid(t, 0).0
+      debug_assert(now <= last + 0.01 && now >= tx - 0.01, "frame \{i}: straight to its place (\{last} -> \{now})")
+      last = now
+      debug_assert(spi_close(spi_mid(t, 1), rest[0]) && spi_close(spi_mid(t, 2), rest[1]) && spi_close(spi_mid(t, 3), rest[3]), "frame \{i}: letting go moves no other")
+    }
+    debug_assert(spi_close(spi_mid(t, 0), rest[2]), "on its place")
+    debug_assert(dropped == ["s1,s2,s0,s3"] && picked.length() == 0, "told once, no Space picked: \{dropped.join(" | ")} / \{picked.join(",")}")
+    debug_assert(!shell_tab_drag_active(), "nothing left held")
+    t.move_to(rest[3].0, rest[3].1)
+    t.press_at(rest[3].0, rest[3].1)
+    t.release(rest[3].0, rest[3].1)
+    t.run_for(200.0)
+    debug_assert(picked == ["s3"] && dropped.length() == 1, "a click picks its Space (\{picked.join(",")})")
+    t.dispose()
+  })
+}
+
+test "space bar drag: let go where it was, or called off by Escape or by a Space going meanwhile, the Spaces are as they were and nothing is told" {
+  test_state::isolated(fn() {
+    let items = signals::signal((spi_bar_model(4).spaces)())
+    let (t, dropped, picked) = spi_sort_foot(4, spaces=Some(items))
+    let rest = [spi_mid(t, 0), spi_mid(t, 1), spi_mid(t, 2), spi_mid(t, 3)]
+    let same = fn(why : String) -> Unit {
+      t.run_for(400.0)
+      for k in 0..<4 { debug_assert(spi_close(spi_mid(t, k), rest[k]), "\{why}: \{k} at rest (\{spi_mid(t, k).0} vs \{rest[k].0})") }
+      debug_assert(dropped.length() == 0 && picked.length() == 0 && !shell_tab_drag_active(), "\{why}: nothing told, picked or held")
+    }
+    spi_carry(t, 1, rest[1].0 + 9.0, rest[1].1)
+    t.release(rest[1].0 + 9.0, rest[1].1)
+    same("let go on its own place")
+    spi_carry(t, 3, rest[0].0, rest[0].1)
+    t.run_for(200.0)
+    debug_assert(spi_close(spi_mid(t, 0), rest[1]), "the others made way")
+    t.key(ui::key_escape)
+    t.release(rest[0].0, rest[0].1)
+    same("Escape")
+    spi_carry(t, 0, rest[2].0, rest[2].1)
+    let all = items.get()
+    items.set([all[0], all[1], all[2]])
+    t.run_for(300.0)
+    debug_assert(!shell_tab_drag_active(), "a Space gone: called off")
+    t.release(rest[2].0, rest[2].1)
+    debug_assert(dropped.length() == 0 && picked.length() == 0, "and nothing told")
+    t.dispose()
+  })
+}
+
+test "space bar drag: another Profile's Spaces keep their places, and are not taken up" {
+  test_state::isolated(fn() {
+    let (t, dropped, picked) = spi_sort_foot(4, fixed=["s1"])
+    let rest = [spi_mid(t, 0), spi_mid(t, 1), spi_mid(t, 2), spi_mid(t, 3)]
+    spi_carry(t, 1, rest[3].0, rest[3].1)
+    t.run_for(200.0)
+    for k in 0..<4 { debug_assert(spi_close(spi_mid(t, k), rest[k]), "held back: \{k} where it was") }
+    t.release(rest[3].0, rest[3].1)
+    t.run_for(200.0)
+    spi_carry(t, 0, rest[2].0, rest[2].1)
+    t.run_for(200.0)
+    debug_assert(spi_close(spi_mid(t, 1), rest[1]) && spi_close(spi_mid(t, 2), rest[0]), "passed over: it stays, the next one takes the free place")
+    t.release(rest[2].0, rest[2].1)
+    t.run_for(200.0)
+    debug_assert(dropped == ["s2,s1,s0,s3"] && picked.length() == 0, "\{dropped.join(" | ")} / \{picked.join(",")}")
+    t.dispose()
+  })
+}
+
+test "space bar drag: a row of dots, one that scrolls and the rail's column are put in order the same way, the one in hand its icon" {
+  test_state::isolated(fn() {
+    for rail in [false, true] {
+      let (t, dropped, _) = spi_sort_foot(9, active=4, rail~)
+      let tag = if rail { "rail" } else { "dots" }
+      let a = spi_mid(t, 1)
+      let b = spi_mid(t, 6)
+      spi_carry(t, 1, b.0, b.1)
+      t.run_for(300.0)
+      let at = spi_mid(t, 1)
+      let off = if rail { at.1 - b.1 } else { at.0 - b.0 }
+      debug_assert(off.abs() < 12.0, "\{tag}: it is at the pointer (\{off})")
+      let (_, _, w, h) = t.get(view::Role::Button, label="Space Space 1").rect
+      let (_, _, w4, h4) = t.get(view::Role::Button, label="Space Space 4").rect
+      debug_assert((if rail { h - h4 } else { w - w4 } - (SPACE_ICON_COMPACT_ICON - SPACE_ICON_COMPACT_DOT)).abs() < 0.1, "\{tag}: the one in hand its icon, the active one a dot")
+      t.release(b.0, b.1)
+      t.run_for(400.0)
+      debug_assert(dropped.length() == 1 && dropped[0].starts_with("s0,s2,s3,s4,s5") && dropped[0] != "s0,s2,s3,s4,s5,s6,s7,s8,s1", "\{tag}: \{dropped.join(" | ")} (from \{a.0},\{a.1})")
+      debug_assert(t.scroll_faults().length() == 0, "\{tag}: \{t.scroll_faults().join(" | ")}")
+      t.dispose()
+    }
+    // (24 in the foot scroll: held at its far edge, the strip goes on under the pointer to its end)
+    let (t, dropped, _) = spi_sort_foot(24)
+    let (x, y) = spi_mid(t, 1)
+    spi_carry(t, 1, x + 130.0, y)
+    t.run_for(3000.0)
+    t.release(x + 130.0, y)
+    t.run_for(400.0)
+    debug_assert(dropped.length() == 1 && dropped[0].ends_with("s23,s1"), "scrolls to its end: \{dropped.join(" | ")}")
+    t.dispose()
+  })
+}

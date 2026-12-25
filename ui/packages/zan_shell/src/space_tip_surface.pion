@@ -7,7 +7,9 @@
 
 import "dmath"
 import "headless"
+import "hostapi"
 import "json"
+import "motion"
 import "proto"
 import "shell_ui"
 import "signals"
@@ -110,6 +112,46 @@ pub fn space_tip_surface_ground(backed : Bool, dark : Bool) -> Int64 {
   }
 }
 
+///| How long the tip takes to come in, and how soon after one closed the next stands at once
+///| (`headless::TooltipGroup`'s own warm-up: from one Space's icon to the next, no fade between).
+let space_tip_in_ms : Double = 150.0
+let space_tip_warm_ms : Double = 300.0
+
+///| The tip `b` coming in, its card and the host's glass under it as one: whether it is there. It starts slow (a
+///| twentieth of it 25ms in), so that a press landing just as it opens, which closes it, shows nothing: no empty
+///| glass for a frame as an icon is taken up. `warm`: there at once.
+fn space_tip_comes(b : view::View, warm : Bool) -> () -> Bool {
+  let come = motion::NodeWay::new(if warm { 1.0 } else { 0.0 })
+  let there = fn() -> Bool { come.target() == 1.0 && !come.goes(b) }
+  let _ = b.alpha(view::Live::By(fn() { come.shown(b) }))
+  let wid = ui::current_window_id()
+  let begun = signals::ref_new(warm)
+  let told = signals::ref_new(-1.0)
+  let hook = ui::on_before_frame(fn() {
+    if ui::current_window_id() != wid || !b.alive() { return }
+    // (from its first frame: the host opens it between frames, where the tree's clock still stands at the last one
+    // drawn, the tip before this: begun then, it would be over before it is seen)
+    if !begun.v {
+      begun.v = true
+      let _ = b.at_moment(ui::clock_now(), fn() {
+        shell_ui::shell_go(come, b, 1.0, space_tip_in_ms, ease=motion::cubic_bezier(0.65, 0.0, 0.35, 1.0))
+      })
+    }
+    // (the host's glass is none of the canvas: told how much of it shows)
+    let a = signals::untracked(fn() { if there() { 1.0 } else { come.shown(b) } })
+    if a != told.v {
+      told.v = a
+      hostapi::set_window_backdrop_opacity(a) |> ignore
+    }
+  })
+  // (there: a frame to say so in, and for the glass of a host that cannot fade it)
+  b.reacts(there, at_start=false, fn(on) {
+    if on && hostapi::window_current() == wid { hostapi::request_frame_here() }
+  })
+  let _ = b.owns(fn() { ui::remove_before_frame(hook) })
+  there
+}
+
 pub fn build_space_tip_surface(
   root : view::View,
   state : signals::Signal[SpaceTipState],
@@ -129,8 +171,18 @@ pub fn build_space_tip_surface(
     "\{s.key}:\{s.place_above}"
   }
 
+  let gone_at : signals::Ref[Option[Double]] = signals::ref_new(None)
   root.show(shown, at_once=true, fn(host : view::View) -> Unit {
     let _ = host.fill().points(view::Live::Is(false))
+    let warm = match gone_at.v {
+      Some(at) => hostapi::now() - at <= space_tip_warm_ms
+      None => false
+    }
+    let there = space_tip_comes(host, warm)
+    let _ = host.owns(fn() { gone_at.v = Some(hostapi::now()) })
+    // Only macOS fades its glass: Windows lays its acrylic once the card is there, over the solid ground till then
+    // (the acrylic's tint is all but that ground).
+    let glass_shown = fn() -> Bool { shown() && (proto::keys_are_macos(ui::platform()) || there()) }
     host.switch_by(fn() { state.get().place_above }, fn(slot : view::View, above : Bool) -> Unit {
       let _ = slot.fill().points(view::Live::Is(false))
       let anchor_box = slot.box(fn(_ : view::View) -> Unit { () })
@@ -167,7 +219,7 @@ pub fn build_space_tip_surface(
                 card,
                 backed,
                 dark,
-                shown,
+                glass_shown,
                 reopen_key,
                 radius=shell_ui::SP_16,
                 unfolds=false,
