@@ -96,3 +96,58 @@ test "uninstall removes nested inbox links without descending into their targets
   debug_assert(!machine_remove_inbox(w, blocked), "incomplete removal returns false")
   let _ = fs::remove_all(w, root)
 }
+
+fn decoy_request_name(index : Int) -> String {
+  let digits = "0123456789abcdef"
+  let hi = digits.slice(index / 16, index / 16 + 1)
+  let lo = digits.slice(index % 16, index % 16 + 1)
+  "req-ffffffffffffffffffffffffffffff" + hi + lo
+}
+
+test "service handoff falls back to UAC when 32 decoy inbox dirs starve commit, never on hard failure" (w : World) {
+  let tmp = mk_tmp(w, "service-inbox-dos")
+  let root = path_join(tmp, "install")
+  let inbox = path_join(tmp, test_inbox_name())
+  // Seed an incomplete/older install (0.4.6) so target 0.4.7 is not committed.
+  write_fake(w, path_join(root, ".zan-installed"), "zan=0.4.6\r\nlayout=machine-application-v1\r\n")
+  write_fake(w, path_join(root, "Application/zan-version.json"), "{\"version\":\"0.4.6\"}")
+  write_fake(w, path_join(root, "Application/chrome.exe"), "old")
+  write_fake(w, path_join(root, "ZanLauncher.exe"), "old")
+  write_fake(w, path_join(root, "zan-updater.exe"), "old")
+  write_fake(w, path_join(root, "Uninstall.exe"), "old")
+
+  // Place our valid request first, then 32 newer empty decoy req-* dirs to evict it from the top-32 scan.
+  let real_req = "req-00000000000000000000000000000001"
+  write_fake(w, path_join(path_join(inbox, real_req), "envelope.json"), "good")
+  sleep_ms(w, 25)
+  for i in 0..<SERVICE_MAX_REQUESTS {
+    let _ = fs::create_dir_all(w, path_join(inbox, decoy_request_name(i)))
+  }
+  let scanned = must_ok(service_requests(w, inbox))
+  debug_assert(scanned.length() == SERVICE_MAX_REQUESTS && !scanned.contains(real_req),
+    "32 newer decoy dirs evict the real request from top-32 scan")
+
+  // Service returns Ok(0) on both initial start and retry without committing -> must return Ok(None) for UAC fallback.
+  let mut calls = 0
+  let fallback = must_ok(machine_service_wait_commit(w, root, "0.4.7", fn() -> Result[Option[Int], String] {
+    calls += 1
+    let rc = service_inbox_at(w, inbox, fn(dir : fs::Dir) -> Result[Int, String] {
+      let f = io_result(fs::dir_open_file(w, dir, "envelope.json", fs::OpenOptions::{ ..fs::open_options(), nofollow: true }))?
+      let text = machine_read_limited(w, f, 64)
+      let _ = fs::close(w, f)
+      if text? == "good" { Ok(0) } else { Err("missing") }
+    })?
+    Ok(Some(rc))
+  }))
+  debug_assert(calls == 2 && fallback is None, "uncommitted Some(0) after retry must return Ok(None) to fall back to UAC")
+
+  // Confirmed server-side hard failures (non-zero exit codes) must NOT fall back to UAC.
+  for hard_code in [1, 3, 4, 15, 17] {
+    let res = must_ok(machine_service_wait_commit(w, root, "0.4.7", fn() -> Result[Option[Int], String] {
+      Ok(Some(hard_code))
+    }))
+    debug_assert(res is Some(c) && c == hard_code, "hard failure code must propagate without UAC fallback")
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
