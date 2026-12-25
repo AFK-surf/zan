@@ -186,6 +186,10 @@ pub struct OnboardingCat {
   mut prev_paw_mode : Int
   mut samples : Int
   drawn : signals::Signal[Bool]
+  // (moves each time its pipelines are made anew, so what waits for them asks the new ones)
+  made : signals::Signal[Int]
+  // (the GPU draws 3D and would not make them: nothing asks again before it is lost and back)
+  mut refused : Bool
   strands : Int
   width : Double
   eyes : ObSpring
@@ -229,6 +233,30 @@ pub struct OnboardingCat {
   mut beat : Int
   mut still : Bool
   mut visible : Bool
+}
+
+///| What the GPU says of a set of pipelines: every one compiled, some still to come, or one that never will be.
+pub let OB_GPU_READY : Int = 1
+pub let OB_GPU_WAITING : Int = 0
+pub let OB_GPU_NEVER : Int = -1
+
+fn ob_gpu_ready(pipes : Array[ui::Gpu3dPipeline], refused : Bool) -> Int {
+  if refused { return OB_GPU_NEVER }
+  // (none made: the GPU has not said that it draws 3D. A remote one that draws none need not say so at all: that is
+  // waited for like one still to answer)
+  if pipes.length() == 0 {
+    return if ui::gpu_surface_epoch() > 0 && !ui::gpu3d_supported() { OB_GPU_NEVER } else { OB_GPU_WAITING }
+  }
+  let mut all = OB_GPU_READY
+  // (every one is asked, so that each is followed)
+  for p in pipes {
+    match p.status() {
+      Some(ui::Gpu3dPipelineStatus::Ready) => ()
+      Some(ui::Gpu3dPipelineStatus::Failed) => all = OB_GPU_NEVER
+      _ => if all == OB_GPU_READY { all = OB_GPU_WAITING }
+    }
+  }
+  all
 }
 
 fn ob_cat_pipeline(part : Int, samples : Int) -> Option[ui::Gpu3dPipeline] {
@@ -284,7 +312,7 @@ pub fn onboarding_cat(host : view::View, width : Double, still~ : Bool = false, 
     work_block: Bytes::new(ob_cat_block_bytes),
     has_drawn: false, head_valid: false, paw_valid: false, paw_cache_mode: 0, prev_paw_mode: 0,
     samples: 1,
-    drawn: signals::signal(false),
+    drawn: signals::signal(false), made: signals::signal(0), refused: false,
     strands: if pw * 84 < 64000 { pw * 84 } else { 64000 },
     width,
     eyes: ObSpring::new([ob_cat_star_x, ob_cat_star_y]),
@@ -302,12 +330,23 @@ pub fn onboarding_cat(host : view::View, width : Double, still~ : Bool = false, 
   }
   host.owns(fn() { cat.drop() })
   host.reacts(fn() { ui::gpu_surface_epoch() }, fn(_) {
-    if cat.build() {
-      if !cat.drawn.untracked() && !cat.still { cat.entered = cat.host.cause_at() }
-      if cat.visible { cat.wake() }
-    }
+    let _ = cat.build()
+  }, at_start=true)
+  // It comes up once the GPU has compiled what draws it: nothing is sent to be drawn before that. (`made` too:
+  // whichever of a loss and what is made after it is heard first, the picture is to be drawn again.)
+  host.reacts(fn() { (cat.made.get(), cat.ready()) }, fn(v : (Int, Int)) {
+    if v.1 != OB_GPU_READY { return }
+    if !cat.drawn.untracked() && !cat.still { cat.entered = cat.host.cause_at() }
+    cat.wake()
   }, at_start=true)
   cat
+}
+
+///| Whether the GPU can draw it yet (OB_GPU_READY, OB_GPU_WAITING, OB_GPU_NEVER), followed: a first run compiles its
+/// shaders, which takes a second or more.
+pub fn OnboardingCat::ready(self : OnboardingCat) -> Int {
+  let _ = self.made.get()
+  ob_gpu_ready(self.pipes, self.refused)
 }
 
 pub fn OnboardingCat::set_visible(self : OnboardingCat, on : Bool) -> Unit {
@@ -375,7 +414,14 @@ fn OnboardingCat::held(self : OnboardingCat) -> Bool {
 }
 
 fn OnboardingCat::build(self : OnboardingCat) -> Bool {
-  if !ui::gpu3d_supported() { return false }
+  if !ui::gpu3d_supported() {
+    // (back from a loss without 3D: what it had made is no longer waited for)
+    if self.pipes.length() > 0 {
+      self.drop()
+      self.made.set(self.made.untracked() + 1)
+    }
+    return false
+  }
   if self.held() { return true }
   self.drop()
   self.samples = if ui::gpu3d_caps().msaa_4x { 4 } else { 1 }
@@ -402,11 +448,10 @@ fn OnboardingCat::build(self : OnboardingCat) -> Bool {
       None => ()
     }
   }
-  if !self.held() {
-    self.drop()
-    return false
-  }
-  true
+  self.refused = !self.held()
+  if self.refused { self.drop() }
+  self.made.set(self.made.untracked() + 1)
+  !self.refused
 }
 
 pub fn OnboardingCat::picture(self : OnboardingCat) -> ui::ShaderTarget {
@@ -423,7 +468,7 @@ pub fn OnboardingCat::rise(self : OnboardingCat) -> Unit {
 }
 
 pub fn OnboardingCat::wake(self : OnboardingCat) -> Unit {
-  if !self.visible || (self.ticking && !self.idle) || !self.held() { return }
+  if !self.visible || (self.ticking && !self.idle) || !self.held() || signals::untracked(fn() { self.ready() }) != OB_GPU_READY { return }
   self.ticking = true
   self.idle = false
   self.beat = self.beat + 1
@@ -735,6 +780,8 @@ fn OnboardingCat::draw(
   self.put(8, scale_y, ledge, overhang_scale, 0.0)
   ob_cat_fill_rot(self.block, tilt, turn, lift)
 
+  // (lost and made again while it moves: not before they are compiled)
+  if signals::untracked(fn() { self.ready() }) != OB_GPU_READY { return }
   guard self.held() && self.verts is Some(verts) && self.ib_head is Some(ib_head) &&
     self.ib_eye is Some(ib_eye) && self.ib_paw is Some(ib_paw) && self.ib_strand5 is Some(ib_strand5) &&
     self.u_head is Some(u_head) && self.u_paw is Some(u_paw) &&

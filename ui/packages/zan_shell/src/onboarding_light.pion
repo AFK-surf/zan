@@ -116,6 +116,10 @@ fn ob_mote_eval_incremental(m : ObMote, now : Double, begun : Double) -> (Double
 
 pub struct ObLight {
   target : ui::ShaderTarget
+  // (moves each time its pipelines are made anew)
+  made : signals::Signal[Int]
+  // (the GPU draws 3D and would not make them)
+  mut refused : Bool
   block : Bytes
   last_block : Bytes
   mote_bytes : Bytes
@@ -140,6 +144,8 @@ pub fn ob_light(host : view::View) -> ObLight {
   target.bind(host)
   let light = ObLight::{
     target,
+    made: signals::signal(0),
+    refused: false,
     block: Bytes::new(112),
     last_block: Bytes::new(112),
     mote_bytes: Bytes::new(ob_light_max_motes * ob_light_mote_stride),
@@ -169,6 +175,15 @@ pub fn ObLight::picture(self : ObLight) -> ui::ShaderTarget {
   self.target
 }
 
+///| Whether the GPU can draw it yet, as `OnboardingCat::ready`.
+pub fn ObLight::ready(self : ObLight) -> Int {
+  let _ = self.made.get()
+  match (self.pipe, self.motes) {
+    (Some(p), Some(m)) => ob_gpu_ready([p, m], self.refused)
+    _ => ob_gpu_ready([], self.refused)
+  }
+}
+
 fn ObLight::drop(self : ObLight) -> Unit {
   match self.pipe { Some(p) => p.release(); None => () }
   match self.motes { Some(p) => p.release(); None => () }
@@ -192,7 +207,13 @@ fn ObLight::held(self : ObLight) -> Bool {
 }
 
 fn ObLight::build(self : ObLight) -> Bool {
-  if !ui::gpu3d_supported() { return false }
+  if !ui::gpu3d_supported() {
+    if self.pipe is Some(_) {
+      self.drop()
+      self.made.set(self.made.untracked() + 1)
+    }
+    return false
+  }
   if self.held() { return true }
   self.drop()
   self.verts = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Vertex, Bytes::new(16))
@@ -238,11 +259,10 @@ fn ObLight::build(self : ObLight) -> Bool {
       }],
     }),
   )
-  if !self.held() {
-    self.drop()
-    return false
-  }
-  true
+  self.refused = !self.held()
+  if self.refused { self.drop() }
+  self.made.set(self.made.untracked() + 1)
+  !self.refused
 }
 
 fn ObLight::pack_motes(

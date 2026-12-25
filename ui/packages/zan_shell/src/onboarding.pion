@@ -205,6 +205,11 @@ fn ob_opening_frame_with_tables(ms : Double, t : ObTune, tabs : ObWaveTables) ->
   ui::WarpFrame::new(f.grid, blur=f.blur, dim=f.dim / (1.0 + s), opacity=1.0 - s * s)
 }
 
+///| How long the opening waits for the GPU to be able to draw the cat before Welcome shows without it (ms).
+/// With the opening itself it is to stay well inside the host's own limit (`kStageLimit`, 12 s from asking for Welcome,
+/// zan_overlay_widget.cc), past which the host puts Welcome away.
+let ob_gpu_wait_ms : Double = 3000.0
+
 ///| Whether desktop backdrop warp is enabled for the staged opening on this host.
 /// Forward guard: at invar@04aea662 `mb_backdrop_warp_supported()` already returns 0 off macOS,
 /// so `ui::platform() != 3` keeps Windows on the dimmed-scrim + Acrylic fallback until upstream
@@ -1040,34 +1045,37 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
       let _ = page.at_moment(t0 + t.of(OB_SHRINK_AT), draw_in)
     }
     // The host says whether it staged an opening with the request (its anchor), and the overlay covers the display a
-    // little after that: decide once both are in. On a remote GPU, the first device report carrying `gpu3d_supported()`
-    // arrives asynchronously (bumping `gpu_surface_epoch()`), so wait briefly for it before falling back to `settle()`.
+    // little after that: decide once both are in. The opening then waits until the GPU can draw all of it: the
+    // desktop's warp is the system's own and would start at once, seconds before a first run has compiled the cat and
+    // the light. No cat by `ob_gpu_wait_ms`, or a GPU that cannot make one: Welcome as it is, without the opening.
     let decided = signals::ref_new(false)
-    let waiting_gpu = signals::ref_new(false)
+    let waiting = signals::ref_new(false)
     let decide = fn(last : Bool) {
       if decided.v { return }
       let a = store.overlay_anchor.untracked()
       let covers = a.w > 0 && page.window_w() >= a.w.to_double() - 1.0
       if a.w > 0 && !covers { return }
       if a.w <= 0 && !last { return }
-      let can_open = covers && !still && (ob_warp_enabled() || ui::gpu3d_supported())
-      if covers && !still && !can_open && ui::gpu_surface_epoch() == 0 {
-        if !waiting_gpu.v {
-          waiting_gpu.v = true
-          let _ = page.at_moment(page.cause_at() + 400.0, fn() {
+      let cat_ready = if covers && !still { signals::untracked(fn() { cat.ready() }) } else { OB_GPU_NEVER }
+      let light_waits = signals::untracked(fn() { light.ready() }) == OB_GPU_WAITING
+      if cat_ready == OB_GPU_WAITING || (cat_ready == OB_GPU_READY && light_waits) {
+        if !waiting.v {
+          waiting.v = true
+          let _ = page.at_moment(page.cause_at() + ob_gpu_wait_ms, fn() {
             if !page.alive() || decided.v { return }
             decided.v = true
-            if ob_warp_enabled() || ui::gpu3d_supported() { open_stage() } else { settle() }
+            // (the cat is what it waits for: the light alone does not keep it from opening)
+            if signals::untracked(fn() { cat.ready() }) == OB_GPU_READY { open_stage() } else { settle() }
           })
         }
         return
       }
       decided.v = true
-      if can_open { open_stage() } else { settle() }
+      if cat_ready == OB_GPU_READY { open_stage() } else { settle() }
     }
     page.reacts(fn() {
       let a = store.overlay_anchor.get()
-      (a.x, a.y, a.w, a.h, page.window_w(), ui::gpu_surface_epoch())
+      (a.x, a.y, a.w, a.h, page.window_w(), cat.ready(), light.ready())
     }, fn(_) { decide(false) }, at_start=true)
     signals::after_flush(fn() { if page.alive() { decide(true) } })
   })
