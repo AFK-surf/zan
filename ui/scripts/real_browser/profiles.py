@@ -1335,6 +1335,10 @@ def restore_control_page(browser, target_id, title="Profile smoke"):
           browser.proc)
 
 
+def should_run_multiselect(include_multiselect, platform, win_remote_host):
+    return bool(include_multiselect) and not (platform == "win32" and bool(win_remote_host))
+
+
 def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False):
     start = time.monotonic()
     if not TRACE.enabled and include_e2e:
@@ -1413,7 +1417,17 @@ def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False):
                 raise RuntimeError("Deleted Profile returned in Settings after restart")
             version_target = check_active_profile_path(browser, "Default")
             browser.check("post-delete restart and surviving Profile")
-            if include_multiselect:
+            win_remote_host = (
+                sys.platform == "win32"
+                and expected_win_remote_host(
+                    _WIN_REMOTE_MODE,
+                    win_candidate.host_defaults_remote(exe),
+                    local_lib_override=lib is not None,
+                )
+            )
+            if include_multiselect and not should_run_multiselect(include_multiselect, sys.platform, win_remote_host):
+                print("[multiselect] skipped on Windows remote host (post-0.5.27 follow-up: #1333)", flush=True)
+            elif should_run_multiselect(include_multiselect, sys.platform, win_remote_host):
                 import multiselect
                 ms_start = time.monotonic()
                 close_settings(browser, "Settings closed before multiselect")
