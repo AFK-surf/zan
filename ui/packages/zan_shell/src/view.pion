@@ -1381,9 +1381,9 @@ pub fn zan_run_host_ui_action(store : SidebarStore, action : String) -> Unit {
   }
 }
 
-fn zan_open_new_folder(store : SidebarStore) -> Unit {
+fn zan_open_new_folder(store : SidebarStore, live~ : Bool = false) -> Unit {
   store.library_open.set(false)
-  new_folder_open_row(store, "")
+  new_folder_open_row(store, "", live~)
 }
 
 ///| Opens the inline folder placeholder targeting `parent_fid` as the new subfolder's parent.

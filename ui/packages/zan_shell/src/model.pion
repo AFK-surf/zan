@@ -89,6 +89,8 @@ pub struct FolderItem {
   pub parent_id : String
   pub collapsed : Bool
   pub items : Array[FolderChildItem]
+  ///| A live folder's last fetch, "ok" or "failed" (its items are a feed's entries); "" for any other folder.
+  pub live : String
 }
 
 #derive(Eq)
@@ -298,6 +300,9 @@ pub struct SidebarSnapshot {
   pub set_space_profile_capable : Bool
   ///| The host turns a Space into a folder of another (`moveSpaceIntoFolder`, hostCaps.moveSpaceIntoFolderV1).
   pub space_into_folder_capable : Bool
+  ///| The host fills live folders from their feeds (`createLiveFolder`, `refreshLiveFolder`, `dismissLiveItem`,
+  ///| hostCaps.liveFoldersV1).
+  pub live_folders_capable : Bool
   ///| The engines a Space of the Profile in use may search with (`setSpaceSearchEngine`): none on a host that has no
   ///| engine for a Space, or where a policy picks the default.
   pub search_engines : Array[SearchEngineItem]
@@ -408,7 +413,7 @@ pub struct SidebarSnapshot {
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, focus_sidebar_capable:false, set_space_profile_capable:false, space_into_folder_capable:false, search_engines:[], popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, focus_sidebar_capable:false, set_space_profile_capable:false, space_into_folder_capable:false, live_folders_capable:false, search_engines:[], popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
     app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
     host_ui_action_seq: 0, host_ui_action: "",
@@ -982,6 +987,7 @@ fn sj_parse_folders(j : SnapJson) -> Array[FolderItem] {
       let mut parent_id = ""
       let mut collapsed = false
       let mut items : Array[FolderChildItem] = []
+      let mut live = ""
       while sj_next_key(j) {
         if sj_key_eq(j, "id") { fid = sj_read_str(j, "") }
         else if sj_key_eq(j, "name") { fname = sj_read_str(j, "") }
@@ -989,11 +995,12 @@ fn sj_parse_folders(j : SnapJson) -> Array[FolderItem] {
         else if sj_key_eq(j, "parentId") { parent_id = sj_read_str(j, "") }
         else if sj_key_eq(j, "collapsed") { collapsed = sj_read_bool(j, false) }
         else if sj_key_eq(j, "items") { items = sj_parse_folder_children(j) }
+        else if sj_key_eq(j, "live") { live = sj_read_str(j, "") }
         else { sj_skip(j) }
       }
       if fid != "" {
         out.push(FolderItem::{
-          id: fid, name: if fname != "" { fname } else { fid }, space_id, parent_id, collapsed, items,
+          id: fid, name: if fname != "" { fname } else { fid }, space_id, parent_id, collapsed, items, live,
         })
       }
     }
@@ -1357,6 +1364,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut focus_sidebar_capable = false
   let mut set_space_profile_capable = false
   let mut space_into_folder_capable = false
+  let mut live_folders_capable = false
   let mut search_engines : Array[SearchEngineItem] = []
   let mut private_window_v1 = false
   let mut can_open_window = false
@@ -1531,6 +1539,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       focus_sidebar_capable = hc.focus_sidebar
       set_space_profile_capable = hc.set_space_profile
       space_into_folder_capable = hc.move_space_into_folder
+      live_folders_capable = hc.live_folders
       sidebar_transient_dismiss_capable = hc.dismiss
       popup_capable = hc.popup
       tab_batch_capable = hc.batch
@@ -1608,7 +1617,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     sidebar_transient_dismiss_capable, sidebar_dismiss_seq,
     popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, favorites_drag_capable, space_tip_popup_capable, update_space_capable, pin_edit_capable, folder_rename_capable,
     sidebar_push_capable, sidebar_push_docked: if sidebar_push_capable && sidebar_push_docked > 0 { sidebar_push_docked } else { 0 },
-    reorder_spaces_capable, focus_sidebar_capable, set_space_profile_capable, space_into_folder_capable, search_engines,
+    reorder_spaces_capable, focus_sidebar_capable, set_space_profile_capable, space_into_folder_capable, live_folders_capable, search_engines,
     popup_surface, popup_closed,
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
     app_menu_v2, boost_floating_v1, welcome_overlay_v1, zoom_percent: if app_menu_v2 && zoom_percent > 0 { zoom_percent } else { 100 },
@@ -2257,6 +2266,8 @@ pub struct SidebarStore {
   pub new_folder_opened : signals::Signal[Int]
   ///| The folder just named in the sidebar, until the host's snapshot holds it (folder_row.pion).
   pub new_folder_landing : signals::Signal[Option[NewFolderLanding]]
+  ///| The row being named is a live folder's: its field takes a feed's address.
+  pub new_folder_live : signals::Signal[Bool]
   pub new_space_open : signals::Signal[Bool]
   pub new_space_epoch : signals::Ref[Int]
   pub new_space_in_flight : signals::Ref[Bool]
@@ -2683,6 +2694,7 @@ pub fn SidebarStore::new(
     new_folder_parent_id: signals::signal(""),
     new_folder_opened: signals::signal(0),
     new_folder_landing: signals::signal(None),
+    new_folder_live: signals::signal(false),
     new_space_open: signals::signal(false),
     new_space_epoch: signals::ref_new(1),
     new_space_in_flight: signals::ref_new(false),
@@ -2975,7 +2987,7 @@ pub fn SidebarStore::folder_signal(self : SidebarStore, fid : String) -> signals
   match self.folder_signals.get(fid) {
     Some(sig) => sig
     None => {
-      let sig = signals::signal(FolderItem::{ id: fid, name: "Folder", space_id: "", parent_id: "", collapsed: false, items: [] })
+      let sig = signals::signal(FolderItem::{ id: fid, name: "Folder", space_id: "", parent_id: "", collapsed: false, items: [], live: "" })
       self.folder_signals[fid] = sig
       sig
     }
@@ -3071,6 +3083,8 @@ fn format_invoke_error(method : String, raw_payload : String, window_command~ : 
     "Tab close cancelled"
   } else if code == "archive_write_failed" {
     "Archive save failed (tab restored)"
+  } else if code == "invalid_feed" {
+    "No RSS or Atom feed was found at that address"
   } else if code == "invalid_url" {
     "Open a web page first"
   } else if code == "cannot_delete_last_space" {

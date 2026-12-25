@@ -1,0 +1,131 @@
+// Live folders in the sidebar: made from a feed's address (the Space's menu), refreshed, and an entry taken out by
+// hand. On the mock host; reading feeds is the host's (live_folder_policy_test.cc).
+
+import "ui"
+import "view"
+
+/// The sim's snapshot with its folder live (`live`: "" for a plain one) and two entries in it.
+fn lf_snapshot(live : String, active~ : String = "s0") -> SidebarSnapshot {
+  parse_snapshot_json(
+    sim_json(active=active).replace("\"hostCaps\":{", "\"hostCaps\":{\"liveFoldersV1\":true,").replace(
+      "\"spaceId\":\"s0\",\"items\":[]",
+      (if live == "" { "" } else { "\"live\":\"\{live}\"," }) + "\"spaceId\":\"s0\",\"items\":[{\"id\":\"e1\",\"title\":\"First post\",\"url\":\"https://feed.test/1\"},{\"id\":\"e2\",\"title\":\"Second post\",\"url\":\"https://feed.test/2\"}]",
+    ),
+  )
+}
+
+fn lf_press(t : ui::Tester, label : String) -> Unit {
+  let (x, y, _w, h) = t.get(view::Role::Button, label=label).rect
+  t.right_click(x + 40.0, y + h / 2.0)
+  t.run_for(300.0)
+}
+
+test "live folder: New Live Folder… opens a field for a feed's address and tells the host; one that is no feed is said" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let t = sim_tree(store)
+    // (a host without live folders has no row for them)
+    let _ = sim_open(t, store, "Work", "s0")
+    debug_assert(t.query(view::Role::Button, label="New Folder") is Some(_) && t.query(view::Role::Button, label="New Live Folder…") is None, "an older host")
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    store.apply_snapshot(lf_snapshot(""))
+    let _ = sim_open(t, store, "Work", "s0")
+    t.click(view::Role::Button, label="New Live Folder…")
+    t.run_for(300.0)
+    debug_assert(store.new_folder_open.get() && store.context_menu_kind.get() == "", "its field in the list")
+    debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
+    calls.clear()
+    t.type_text(" feed.test/rss ")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    debug_assert(calls == ["createLiveFolder:{\"url\":\"feed.test/rss\",\"spaceId\":\"s0\"}"], calls.join(","))
+    debug_assert(store.new_folder_landing.untracked() is None && !store.new_folder_open.untracked(), "no row waits under the address for the folder, which its feed names")
+    debug_assert(!store.new_folder_open.get(), "the field closed")
+    store.track_invoke(900L, "createLiveFolder")
+    store.handle_invoke_reply(900L, false, "\"invalid_feed\"")
+    t.run_for(100.0)
+    debug_assert(store.status_notice.get() == "No RSS or Atom feed was found at that address", store.status_notice.get())
+    // Escape makes none; New Folder after it is an ordinary one again.
+    let _ = sim_open(t, store, "Work", "s0")
+    t.click(view::Role::Button, label="New Live Folder…")
+    t.run_for(300.0)
+    calls.clear()
+    t.type_text("feed.test")
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    debug_assert(calls.length() == 0, calls.join(","))
+    let _ = sim_open(t, store, "Work", "s0")
+    t.click(view::Role::Button, label="New Folder")
+    t.run_for(300.0)
+    calls.clear()
+    t.type_text("Docs")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    debug_assert(calls.length() == 1 && calls[0].starts_with("createFolder:"), calls.join(","))
+    t.dispose()
+  })
+}
+
+test "live folder: another Space's New Live Folder… goes to that Space first" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let t = sim_tree(store)
+    store.apply_snapshot(lf_snapshot(""))
+    let _ = sim_open(t, store, "Home", "s1")
+    calls.clear()
+    t.click(view::Role::Button, label="New Live Folder…")
+    t.run_for(300.0)
+    debug_assert(calls == [sim_go("Default", "s1")] && !store.new_folder_open.get(), calls.join(","))
+    sim_lands(t, store, lf_snapshot("", active="s1"))
+    calls.clear()
+    t.type_text("feed.test")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    debug_assert(calls == ["createLiveFolder:{\"url\":\"feed.test\",\"spaceId\":\"s1\"}"], calls.join(","))
+    t.dispose()
+  })
+}
+
+test "live folder: its menu refreshes it and says a fetch that failed; an entry is taken out of it, a plain folder's is not" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let t = sim_tree(store)
+    for of in [("", ""), ("ok", "Refresh Reading"), ("failed", "Couldn’t Refresh, Try Again Reading")] {
+      let (live, row) = of
+      store.apply_snapshot(lf_snapshot(live))
+      t.run_for(300.0)
+      lf_press(t, "Reading")
+      debug_assert(store.context_menu_kind.get() == "folder", "the folder's menu, got '" + store.context_menu_kind.get() + "'")
+      for said in ["Refresh Reading", "Couldn’t Refresh, Try Again Reading"] {
+        debug_assert(t.query(view::Role::Button, label=said) is Some(_) == (said == row), live + ": " + said)
+      }
+      debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
+      if row != "" {
+        calls.clear()
+        t.click(view::Role::Button, label=row)
+        t.run_for(300.0)
+        debug_assert(calls == ["refreshLiveFolder:{\"id\":\"f\"}"] && store.context_menu_kind.get() == "", calls.join(","))
+      } else {
+        t.key(ui::key_escape)
+        t.run_for(300.0)
+      }
+      lf_press(t, "First post")
+      debug_assert(store.context_menu_kind.get() == "fitem", "the entry's menu, got '" + store.context_menu_kind.get() + "'")
+      debug_assert(t.query(view::Role::Button, label="Remove from Folder") is Some(_) == (live != ""), live + ": Remove from Folder")
+      if live != "" {
+        calls.clear()
+        t.click(view::Role::Button, label="Remove from Folder")
+        t.run_for(300.0)
+        debug_assert(calls == ["dismissLiveItem:{\"id\":\"f\",\"itemId\":\"e1\"}"], calls.join(","))
+      } else {
+        t.key(ui::key_escape)
+        t.run_for(300.0)
+      }
+    }
+    t.dispose()
+  })
+}

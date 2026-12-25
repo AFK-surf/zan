@@ -748,6 +748,17 @@ fn build_tab_folder_menu_body(
         close()
       }, a11y_by=Some(fn() { "Add Tab to " + name() }))
     })
+    // (a live folder's: fetched again now, and said where the last fetch failed, which leaves the entries it had)
+    fm.show(fn() { store.folder_signal(target_id_by()).get().live != "" }, at_once=true, fn(lr : view::View) -> Unit {
+      let label = fn() -> String {
+        if store.folder_signal(target_id_by()).get().live == "failed" { "Couldn’t Refresh, Try Again" } else { "Refresh" }
+      }
+      sidebar_ctx_row(lr, label, fn() { shell_ui::ICON_RELOAD }, fn() {
+        let (fid, sb) = (signals::untracked(target_id_by), action_store())
+        close()
+        (sb.invoke)("refreshLiveFolder", json_obj_str("id", fid))
+      }, a11y_by=Some(fn() { label() + " " + name() }))
+    })
     // (a group of its own in the danger ink, as the Space menu's Delete Space, and asked about again as that is, in
     // the window's dialog, delete_dialog.pion, whatever the folder holds: the menu closes and deletes nothing itself)
     sidebar_ctx_divider(fm)
@@ -994,6 +1005,23 @@ fn build_essential_menu_rows(
           }
         },
       )
+    })
+    // (an entry of a live folder: taken out of it until its feed no longer has it)
+    let entry_of = fn() -> Option[(String, String)] {
+      match zan_parse_folder_item_id(target_id_by()) {
+        Some((fid, cid)) if store.folder_signal(fid).get().live != "" => Some((fid, cid))
+        _ => None
+      }
+    }
+    im.show(fn() { entry_of() is Some(_) }, at_once=true, fn(rm_w : view::View) -> Unit {
+      sidebar_ctx_row(rm_w, fn() { "Remove from Folder" }, fn() { shell_ui::ICON_CLOSE }, fn() {
+        let sb = action_store()
+        let entry = signals::untracked(entry_of)
+        close()
+        if entry is Some((fid, cid)) {
+          (sb.invoke)("dismissLiveItem", json_obj_str2("id", fid, "itemId", cid))
+        }
+      })
     })
   })
 }

@@ -7,6 +7,7 @@
 
 class BrowserWindowInterface;
 class Profile;
+class ProfileBrowserCollection;
 
 namespace zan {
 
@@ -20,6 +21,9 @@ struct MemberRestorePlan {
   bool restore = false;
 };
 MemberRestorePlan PlanMemberRestore(Profile* profile);
+
+// Whether a normal window among a Profile's is open and stays so.
+bool HasOpenNormalBrowser(ProfileBrowserCollection* windows);
 
 // The crash lock of a member restore in flight, held until the session is
 // read and the member filled (or the restore is cancelled).

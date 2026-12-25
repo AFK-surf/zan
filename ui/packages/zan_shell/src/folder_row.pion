@@ -88,12 +88,14 @@ fn new_folder_answered(store : SidebarStore, ok : Bool) -> Unit {
   }
 }
 
-///| Opens the New Folder row under `parent_id` ("": after the last folder): its room opens as a tab's does.
-fn new_folder_open_row(store : SidebarStore, parent_id : String) -> Unit {
+///| Opens the New Folder row under `parent_id` ("": after the last folder), or a live folder's, whose field takes a
+///| feed's address (`live`): its room opens as a tab's does.
+fn new_folder_open_row(store : SidebarStore, parent_id : String, live~ : Bool = false) -> Unit {
   shell_ui::shell_tab_list_transition(fn() {
     zan_close_inline_creators(store)
     store.new_folder_landing.set(None)
     store.new_folder_parent_id.set(parent_id)
+    store.new_folder_live.set(live)
     store.new_folder_field.set("")
     store.new_folder_opened.set(store.new_folder_opened.untracked() + 1)
     store.new_folder_open.set(true)
@@ -109,12 +111,15 @@ pub fn zan_new_folder_close(store : SidebarStore, commit~ : Bool, at_once~ : Boo
   }
   let trimmed = store.new_folder_field.text().trim()
   let parent_id = store.new_folder_parent_id.untracked()
+  let live = store.new_folder_live.untracked()
   let named = commit && trimmed != ""
+  // (a live folder is named by its feed: there is no name yet to hold its place with)
+  let lands = named && !live
   // (cleared before the row is on its way out, whose field takes no words any more)
   store.new_folder_field.set("")
   let close = fn() {
     signals::batch(fn() -> Unit {
-      if named {
+      if lands {
         store.new_folder_landing.set(Some(NewFolderLanding::{
           name: trimmed,
           parent_id,
@@ -126,12 +131,17 @@ pub fn zan_new_folder_close(store : SidebarStore, commit~ : Bool, at_once~ : Boo
       store.new_folder_parent_id.set("")
     })
   }
-  if named || at_once { close() } else { shell_ui::shell_tab_list_transition(close) }
+  if lands || at_once { close() } else { shell_ui::shell_tab_list_transition(close) }
   store.new_folder_field.let_go()
   store.status_notice.set("")
   if named {
     let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-    (store.invoke)("createFolder", json_obj_create_folder(trimmed, eff_sp, parent_id))
+    if live {
+      // (made once its feed is read, named after it: `invalid_feed` says there is none)
+      (store.invoke)("createLiveFolder", json_obj_str2("url", trimmed, "spaceId", eff_sp))
+    } else {
+      (store.invoke)("createFolder", json_obj_create_folder(trimmed, eff_sp, parent_id))
+    }
   }
   true
 }
@@ -142,13 +152,14 @@ fn build_folder_inline_field(
   label : String,
   on_commit : () -> Unit,
   on_cancel : () -> Unit,
+  placeholder~ : String = "Folder name…",
 ) -> Unit {
   let _ = at.box(fn(fw : view::View) -> Unit {
     let _ = fw.grow(1.0).basis(0.0).min_width(0.0).height(20.0).clips(true)
     let f = ui::field(
       fw,
       field,
-      placeholder="Folder name…",
+      placeholder=placeholder,
       font_size=shell_ui::TX_ROW,
       weight=600,
       max_lines=1,
@@ -204,12 +215,14 @@ fn zan_folder_row(store : SidebarStore) -> shell_ui::ShellFolderRow {
     landing: fn() { match store.new_folder_landing.get() { Some(l) => l.name; None => "" } },
     opened: fn() { store.new_folder_opened.get() },
     create: fn(at) {
+      let live = store.new_folder_live.untracked()
       build_folder_inline_field(
         at,
         store.new_folder_field,
-        "New Folder Name",
+        if live { "New Live Folder Feed" } else { "New Folder Name" },
         fn() { zan_new_folder_close(store, commit=true) |> ignore },
         fn() { zan_new_folder_close(store, commit=false) |> ignore },
+        placeholder=if live { "RSS or Atom feed URL…" } else { "Folder name…" },
       )
       // (opened again while its row was closing: the keys go to this field, not the one it takes the place of)
       if store.new_folder_open.untracked() { store.new_folder_field.focus() }

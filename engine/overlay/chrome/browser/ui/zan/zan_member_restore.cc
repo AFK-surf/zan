@@ -29,6 +29,8 @@ MemberRestores() {
   return *restores;
 }
 
+}  // namespace
+
 bool HasOpenNormalBrowser(ProfileBrowserCollection* windows) {
   if (!windows) {
     return false;
@@ -45,8 +47,6 @@ bool HasOpenNormalBrowser(ProfileBrowserCollection* windows) {
   });
   return found;
 }
-
-}  // namespace
 
 MemberRestorePlan PlanMemberRestore(Profile* profile) {
   MemberRestorePlan plan;
