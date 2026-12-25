@@ -101,6 +101,11 @@ class ZanInvarLoader {
   zan_invar_cancel_presented_fn cancel_presented() const {
     return cancel_presented_;
   }
+  zan_invar_set_prepared_callback_fn set_prepared_callback() const {
+    return set_prepared_callback_;
+  }
+  zan_invar_prepare_show_fn prepare_show() const { return prepare_show_; }
+  zan_invar_cancel_prepare_fn cancel_prepare() const { return cancel_prepare_; }
   zan_diag_event_fn diagnostic_event() const { return diagnostic_event_; }
   zan_diag_heartbeat_fn heartbeat() const { return heartbeat_; }
   zan_diag_event_fn child_event() const { return child_event_; }
@@ -119,6 +124,10 @@ class ZanInvarLoader {
   bool HasPresentedReceipts() const {
     return HasCapability(ZAN_INVAR_CAP_PRESENTED) && set_presented_callback_ &&
            request_presented_ && cancel_presented_;
+  }
+  bool HasPrepareShowSupport() const {
+    return HasCapability(ZAN_INVAR_CAP_PREPARE_SHOW) &&
+           set_prepared_callback_ && prepare_show_ && cancel_prepare_;
   }
   bool HasTextureSurfaceSupport() const {
     return HasCapability(ZAN_INVAR_CAP_TEXTURE_SURFACE) && attach_texture_ &&
@@ -203,6 +212,9 @@ class ZanInvarLoader {
   zan_invar_set_presented_callback_fn set_presented_callback_ = nullptr;
   zan_invar_request_presented_fn request_presented_ = nullptr;
   zan_invar_cancel_presented_fn cancel_presented_ = nullptr;
+  zan_invar_set_prepared_callback_fn set_prepared_callback_ = nullptr;
+  zan_invar_prepare_show_fn prepare_show_ = nullptr;
+  zan_invar_cancel_prepare_fn cancel_prepare_ = nullptr;
   zan_invar_put_site_icon_fn put_site_icon_ = nullptr;
   uint32_t capabilities_ = 0;
   base::RepeatingClosure heartbeat_wake_;

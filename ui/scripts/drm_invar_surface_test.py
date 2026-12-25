@@ -46,13 +46,15 @@ struct NullLog {
 STUB_BASE_BIND_H = r"""#ifndef BASE_FUNCTIONAL_BIND_H_
 #define BASE_FUNCTIONAL_BIND_H_
 #include <functional>
+#include <tuple>
 #include <utility>
 namespace base {
 using OnceClosure = std::function<void()>;
-template <typename Fn, typename Arg>
-OnceClosure BindOnce(Fn fn, Arg&& arg) {
-  return [fn = std::move(fn), a = std::forward<Arg>(arg)]() mutable {
-    fn(std::move(a));
+template <typename Fn, typename... Args>
+OnceClosure BindOnce(Fn fn, Args&&... args) {
+  return [fn = std::move(fn),
+          tup = std::make_tuple(std::forward<Args>(args)...)]() mutable {
+    std::apply(std::move(fn), std::move(tup));
   };
 }
 }  // namespace base
@@ -64,6 +66,7 @@ STUB_TASK_RUNNER_H = r"""#ifndef BASE_TASK_SEQUENCED_TASK_RUNNER_H_
 #include <deque>
 #include "base/functional/bind.h"
 #include "base/location.h"
+#include "base/time/time.h"
 namespace base {
 class SequencedTaskRunner {
  public:
@@ -71,6 +74,22 @@ class SequencedTaskRunner {
   static bool HasCurrentDefault() { return current_ != nullptr; }
   static void SetCurrentForTest(SequencedTaskRunner* r) { current_ = r; }
 
+  void PostDelayedTask(const Location&, OnceClosure task, TimeDelta delay) {
+    last_delay_ms_ = delay.ms;
+    delayed_queue_.push_back(std::move(task));
+  }
+  size_t DrainDelayed() {
+    size_t ran = 0;
+    while (!delayed_queue_.empty()) {
+      auto fn = std::move(delayed_queue_.front());
+      delayed_queue_.pop_front();
+      fn();
+      ++ran;
+    }
+    return ran;
+  }
+  size_t PendingDelayed() const { return delayed_queue_.size(); }
+  int64_t last_delay_ms() const { return last_delay_ms_; }
   void PostTask(const Location&, OnceClosure task) {
     queue_.push_back(std::move(task));
   }
@@ -89,6 +108,8 @@ class SequencedTaskRunner {
  private:
   static inline SequencedTaskRunner* current_ = nullptr;
   std::deque<OnceClosure> queue_;
+  std::deque<OnceClosure> delayed_queue_;
+  int64_t last_delay_ms_ = 0;
 };
 }  // namespace base
 #endif
@@ -128,6 +149,13 @@ class ZanInvarLoader {
   zan_invar_attach_ex_fn attach_ex() const { return attach_ex_; }
   zan_invar_detach_fn detach() const { return detach_; }
   zan_invar_push_snapshot_fn push_snapshot() const { return push_snapshot_; }
+  bool HasPrepareShowSupport() const {
+    return (capabilities_ & ZAN_INVAR_CAP_PREPARE_SHOW) != 0 &&
+           set_prepared_callback_ && prepare_show_ && cancel_prepare_;
+  }
+  zan_invar_set_prepared_callback_fn set_prepared_callback() const { return set_prepared_callback_; }
+  zan_invar_prepare_show_fn prepare_show() const { return prepare_show_; }
+  zan_invar_cancel_prepare_fn cancel_prepare() const { return cancel_prepare_; }
   zan_invar_native_view_fn native_view() const { return native_view_; }
 
   bool loaded_ = true;
@@ -136,6 +164,9 @@ class ZanInvarLoader {
   zan_invar_detach_fn detach_ = nullptr;
   zan_invar_push_snapshot_fn push_snapshot_ = nullptr;
   zan_invar_native_view_fn native_view_ = nullptr;
+  zan_invar_set_prepared_callback_fn set_prepared_callback_ = nullptr;
+  zan_invar_prepare_show_fn prepare_show_ = nullptr;
+  zan_invar_cancel_prepare_fn cancel_prepare_ = nullptr;
 };
 }  // namespace zan
 #endif
@@ -160,6 +191,7 @@ HARNESS_CC = r"""
 #include <iostream>
 #include <limits>
 #include <string>
+#include <map>
 #include <vector>
 
 #include "base/json/json_reader.h"
@@ -220,6 +252,15 @@ struct FakeRuntime {
   int platform_attach_calls = 0;
   int platform_detach_calls = 0;
   int platform_place_calls = 0;
+  std::vector<std::pair<void*, bool>> place_events;
+  std::map<int32_t, void*> views_by_sid;
+  bool multi_surface_mode = false;
+  zan_invar_prepared_fn prepared_cb = nullptr;
+  uint64_t next_prepare_ticket = 500;
+  int prepare_show_calls = 0;
+  int cancel_prepare_calls = 0;
+  uint64_t last_cancelled_ticket = 0;
+  bool sync_prepare_ready = false;
   zan::DrmContainerBounds last_place_bounds{};
   bool last_place_visible = false;
 
@@ -258,7 +299,12 @@ int32_t FakeAttachEx(const char* kind,
   if (g_rt->clear_push_on_attach) {
     g_rt->loader.push_snapshot_ = nullptr;
   }
-  return g_rt->next_surface_id++;
+  const int32_t sid = g_rt->next_surface_id++;
+  if (g_rt->multi_surface_mode) {
+    g_rt->views_by_sid[sid] = reinterpret_cast<void*>(
+        static_cast<uintptr_t>(0x3000 + sid));
+  }
+  return sid;
 }
 
 void FakeDetach(int32_t surface_id) {
@@ -285,8 +331,33 @@ void FakePushSnapshot(int32_t /*surface_id*/,
   g_rt->lifecycle_events.push_back(std::string("push:") + (op ? *op : "?"));
 }
 
-void* FakeNativeView(int32_t /*surface_id*/) {
-  return g_rt->null_native_view ? nullptr : g_rt->fake_native_view;
+void FakeSetPreparedCallback(zan_invar_prepared_fn fn) {
+  g_rt->prepared_cb = fn;
+}
+
+uint64_t FakePrepareShow(int32_t surface_id) {
+  ++g_rt->prepare_show_calls;
+  g_rt->lifecycle_events.push_back("prepare_show");
+  const uint64_t ticket = g_rt->next_prepare_ticket++;
+  if (g_rt->sync_prepare_ready && g_rt->prepared_cb) {
+    g_rt->prepared_cb(surface_id, ticket, ZAN_INVAR_PREPARED_READY);
+  }
+  return ticket;
+}
+
+void FakeCancelPrepare(int32_t /*surface_id*/, uint64_t ticket) {
+  ++g_rt->cancel_prepare_calls;
+  g_rt->last_cancelled_ticket = ticket;
+  g_rt->lifecycle_events.push_back("cancel_prepare");
+}
+
+void* FakeNativeView(int32_t surface_id) {
+  if (g_rt->null_native_view) return nullptr;
+  if (g_rt->multi_surface_mode) {
+    auto it = g_rt->views_by_sid.find(surface_id);
+    return it != g_rt->views_by_sid.end() ? it->second : nullptr;
+  }
+  return g_rt->fake_native_view;
 }
 
 void InitRuntime(FakeRuntime& rt) {
@@ -643,7 +714,7 @@ void TestMixedVersionAndRollback() {
     host->Reload(false);
     CHECK(rt.pushed_jsons.size() == 1);  // Push suppressed!
     host.reset();
-    CHECK(rt.platform_detach_calls == 1);
+    CHECK(rt.platform_detach_calls == 0);  // Foreign/recycled view NOT touched!
     CHECK(rt.detach_calls == 0);  // Foreign surface NOT detached!
   }
 }
@@ -886,12 +957,15 @@ bool AttachDrmInvarViewPlatform(void* native_parent_view, void* native_view) {
 }
 
 void PlaceDrmInvarViewPlatform(void* /*native_parent_view*/,
-                               void* /*native_view*/,
+                               void* native_view,
                                const DrmContainerBounds& bounds,
                                bool visible) {
   ++g_rt->platform_place_calls;
   g_rt->last_place_bounds = bounds;
   g_rt->last_place_visible = visible;
+  g_rt->place_events.push_back({native_view, visible});
+  g_rt->lifecycle_events.push_back(visible ? "platform_place_show"
+                                           : "platform_place_hide");
 }
 
 void DetachDrmInvarViewPlatform(void* /*native_parent_view*/,
@@ -1051,6 +1125,333 @@ void TestWireRejectFailsOpenInsteadOfHanging() {
   }
 }
 
+
+void TestPrepareShowSurfaceIntegration() {
+  base::SequencedTaskRunner runner;
+  base::SequencedTaskRunner::SetCurrentForTest(&runner);
+  void* parent = reinterpret_cast<void*>(static_cast<uintptr_t>(0x7777));
+
+  auto EnablePrepare = [](FakeRuntime& rt) {
+    rt.loader.capabilities_ |= ZAN_INVAR_CAP_PREPARE_SHOW;
+    rt.loader.set_prepared_callback_ = &FakeSetPreparedCallback;
+    rt.loader.prepare_show_ = &FakePrepareShow;
+    rt.loader.cancel_prepare_ = &FakeCancelPrepare;
+  };
+
+  // 1. Happy path: SetVisible(true) places hidden FIRST, asks prepare_show,
+  //    stays hidden until READY, reveals at exact bounds, and visible SetBounds
+  //    updates bounds immediately.
+  {
+    FakeRuntime rt;
+    InitRuntime(rt);
+    EnablePrepare(rt);
+
+    auto host = zan::CreateZanDrmInvarContainerHost(
+        zan::DrmContainerBackend::kWebView2, 0);
+    RecordingDelegate del;
+    auto p = MakeParams(/*persistent=*/false);
+    CHECK(host->Attach(parent, p, &del));
+    CHECK(rt.platform_place_calls == 1);
+    CHECK(!rt.last_place_visible);
+
+    host->SetVisible(true);
+    CHECK(rt.platform_place_calls == 2);  // Hidden pre-size Place(visible=false)
+    CHECK(!rt.last_place_visible);
+    CHECK(BoundsEqual(rt.last_place_bounds, p.bounds));
+    CHECK(rt.prepare_show_calls == 1);
+    CHECK(runner.PendingDelayed() == 1);
+    CHECK(runner.last_delay_ms() == zan::kDrmPrepareShowFailOpenMs);
+    const size_t i_ps = FindEventIndex(rt.lifecycle_events, "prepare_show");
+    const size_t i_ph = FindEventIndex(rt.lifecycle_events, "platform_place_hide");
+    CHECK(i_ph != std::string::npos && i_ps != std::string::npos && i_ph < i_ps);
+
+    // Stale ticket ignored; matching READY reveals.
+    CHECK(rt.prepared_cb != nullptr);
+    rt.prepared_cb(7, 499, ZAN_INVAR_PREPARED_READY);
+    CHECK(!rt.last_place_visible);
+    rt.prepared_cb(7, 500, ZAN_INVAR_PREPARED_READY);
+    CHECK(rt.platform_place_calls == 3);
+    CHECK(rt.last_place_visible);
+    CHECK(BoundsEqual(rt.last_place_bounds, p.bounds));
+
+    // Visible resize passes updated bounds immediately (no re-prepare).
+    zan::DrmContainerBounds grown{20, 30, 1280, 900, 1.5f, 0};
+    host->SetBounds(grown);
+    CHECK(rt.prepare_show_calls == 1);
+    CHECK(rt.platform_place_calls == 4);
+    CHECK(rt.last_place_visible);
+    CHECK(BoundsEqual(rt.last_place_bounds, grown));
+
+    // Stale delayed timeout after READY is a safe no-op.
+    runner.DrainDelayed();
+    CHECK(rt.cancel_prepare_calls == 0);
+    host.reset();
+  }
+
+  // 2. Local 150ms fail-open timeout reveals WITHOUT cancelling (avoiding
+  //    hide-then-show flash); hiding afterward cancels the unreaped late ticket.
+  {
+    FakeRuntime rt;
+    InitRuntime(rt);
+    EnablePrepare(rt);
+
+    auto host = zan::CreateZanDrmInvarContainerHost(
+        zan::DrmContainerBackend::kWebView2, 0);
+    RecordingDelegate del;
+    CHECK(host->Attach(parent, MakeParams(false), &del));
+    host->SetVisible(true);
+    CHECK(!rt.last_place_visible);
+    CHECK(runner.PendingDelayed() == 1);
+    runner.DrainDelayed();
+    CHECK(rt.cancel_prepare_calls == 0);  // Revealed without cancel!
+    CHECK(rt.last_place_visible);
+
+    host->SetVisible(false);
+    CHECK(!rt.last_place_visible);
+    CHECK(rt.cancel_prepare_calls == 1);
+    CHECK(rt.last_cancelled_ticket == 500);
+    host.reset();
+  }
+
+  // 3. Synchronous re-entrancy inside prepare_show reveals immediately with 0 timers.
+  {
+    FakeRuntime rt;
+    InitRuntime(rt);
+    EnablePrepare(rt);
+    rt.sync_prepare_ready = true;
+
+    auto host = zan::CreateZanDrmInvarContainerHost(
+        zan::DrmContainerBackend::kWebView2, 0);
+    RecordingDelegate del;
+    CHECK(host->Attach(parent, MakeParams(false), &del));
+    host->SetVisible(true);
+    CHECK(rt.prepare_show_calls == 1);
+    CHECK(rt.last_place_visible);
+    CHECK(runner.PendingDelayed() == 0);
+    host.reset();
+  }
+
+  // 4. TIMED_OUT reveals; SetVisible(false) while preparing cancels ticket;
+  //    Destroy while preparing cancels ticket BEFORE platform_detach and detach;
+  //    delayed timeout after Destroy is a safe no-op (no raw-ptr UAF).
+  {
+    FakeRuntime rt;
+    InitRuntime(rt);
+    EnablePrepare(rt);
+
+    auto host = zan::CreateZanDrmInvarContainerHost(
+        zan::DrmContainerBackend::kWebView2, 0);
+    RecordingDelegate del;
+    CHECK(host->Attach(parent, MakeParams(false), &del));
+    host->SetVisible(true);
+    rt.prepared_cb(7, 500, ZAN_INVAR_PREPARED_TIMED_OUT);
+    CHECK(rt.last_place_visible);
+    runner.DrainDelayed();
+
+    host->SetVisible(false);
+    host->SetVisible(true);  // ticket 501
+    CHECK(!rt.last_place_visible);
+    host->SetVisible(false);
+    CHECK(rt.cancel_prepare_calls == 1);
+    CHECK(rt.last_cancelled_ticket == 501);
+    runner.DrainDelayed();
+
+    host->SetVisible(true);  // ticket 502
+    CHECK(runner.PendingDelayed() == 1);
+    host.reset();
+    CHECK(rt.cancel_prepare_calls == 2);
+    CHECK(rt.last_cancelled_ticket == 502);
+    const size_t i_can = FindEventIndex(rt.lifecycle_events, "cancel_prepare");
+    const size_t i_pd = FindEventIndex(rt.lifecycle_events, "platform_detach");
+    const size_t i_det = FindEventIndex(rt.lifecycle_events, "detach");
+    CHECK(i_can != std::string::npos && i_pd != std::string::npos &&
+          i_det != std::string::npos);
+    CHECK(i_can < i_pd && i_pd < i_det);
+    runner.DrainDelayed();
+  }
+
+  // 5. Continuous resize during kPreparing updates hidden bounds in place
+  //    without re-issuing ticket or resetting timer, and reveals at latest bounds.
+  {
+    FakeRuntime rt;
+    InitRuntime(rt);
+    EnablePrepare(rt);
+
+    auto host = zan::CreateZanDrmInvarContainerHost(
+        zan::DrmContainerBackend::kWebView2, 0);
+    RecordingDelegate del;
+    CHECK(host->Attach(parent, MakeParams(false), &del));
+    host->SetVisible(true);
+    CHECK(rt.prepare_show_calls == 1);
+    CHECK(runner.PendingDelayed() == 1);
+
+    zan::DrmContainerBounds latest{10, 10, 1000, 700, 1.25f, 0};
+    for (int i = 0; i < 10; ++i) {
+      latest.width += 10;
+      host->SetBounds(latest);
+    }
+    CHECK(rt.prepare_show_calls == 1);     // Still single ticket!
+    CHECK(rt.cancel_prepare_calls == 0);   // No cancel churn!
+    CHECK(runner.PendingDelayed() == 1);   // Deadline not reset!
+    CHECK(!rt.last_place_visible);
+    CHECK(BoundsEqual(rt.last_place_bounds, latest));
+
+    rt.prepared_cb(7, 500, ZAN_INVAR_PREPARED_READY);
+    CHECK(rt.last_place_visible);
+    CHECK(BoundsEqual(rt.last_place_bounds, latest));
+    runner.DrainDelayed();
+    host.reset();
+  }
+
+  // 6. Deferred kFocus while kPreparing: NOT pushed while hidden, flushed on reveal;
+  //    cleared if hidden before reveal.
+  {
+    FakeRuntime rt;
+    InitRuntime(rt);
+    EnablePrepare(rt);
+
+    auto host = zan::CreateZanDrmInvarContainerHost(
+        zan::DrmContainerBackend::kWebView2, 0);
+    RecordingDelegate del;
+    CHECK(host->Attach(parent, MakeParams(false), &del));
+    host->OnSurfaceActivated(1, true, "");
+    runner.Drain();
+    const size_t pushed_before = rt.pushed_jsons.size();
+
+    host->SetVisible(true);
+    host->Focus();
+    CHECK(rt.pushed_jsons.size() == pushed_before);
+
+    rt.prepared_cb(7, 500, ZAN_INVAR_PREPARED_READY);
+    CHECK(rt.last_place_visible);
+    CHECK(rt.pushed_jsons.size() == pushed_before + 1);
+    CHECK(rt.pushed_jsons.back().find("\"op\":\"focus\"") != std::string::npos);
+    runner.DrainDelayed();
+
+    host->SetVisible(false);
+    host->SetVisible(true);  // ticket 501
+    host->Focus();
+    host->SetVisible(false);
+    const size_t pushed_after_hide = rt.pushed_jsons.size();
+    host->SetVisible(true);  // ticket 502
+    rt.prepared_cb(7, 502, ZAN_INVAR_PREPARED_READY);
+    CHECK(rt.pushed_jsons.size() == pushed_after_hide);
+    runner.DrainDelayed();
+    host.reset();
+  }
+
+  // 7. Two concurrent surfaces route OnInvarPrepared strictly by surface_id.
+  {
+    FakeRuntime rt;
+    InitRuntime(rt);
+    EnablePrepare(rt);
+    rt.multi_surface_mode = true;
+    rt.next_surface_id = 10;
+
+    auto host1 = zan::CreateZanDrmInvarContainerHost(
+        zan::DrmContainerBackend::kWebView2, 0);
+    auto host2 = zan::CreateZanDrmInvarContainerHost(
+        zan::DrmContainerBackend::kWebView2, 0);
+    RecordingDelegate del1, del2;
+    CHECK(host1->Attach(parent, MakeParams(false), &del1));  // sid 10
+    CHECK(host2->Attach(parent, MakeParams(false), &del2));  // sid 11
+    host1->SetVisible(true);  // ticket 500
+    host2->SetVisible(true);  // ticket 501
+    rt.place_events.clear();
+
+    rt.prepared_cb(11, 501, ZAN_INVAR_PREPARED_READY);
+    CHECK(rt.place_events.size() == 1);
+    CHECK(rt.place_events[0].first == rt.views_by_sid[11]);
+    CHECK(rt.place_events[0].second == true);
+
+    rt.prepared_cb(10, 500, ZAN_INVAR_PREPARED_READY);
+    CHECK(rt.place_events.size() == 2);
+    CHECK(rt.place_events[1].first == rt.views_by_sid[10]);
+    CHECK(rt.place_events[1].second == true);
+    runner.DrainDelayed();
+    host2.reset();
+    host1.reset();
+  }
+
+  // 8. !SurfaceStillOwned() (recycled foreign surface_id) skips cancel_prepare,
+  //    prepare_show, Place, platform_detach, and detach in BOTH ApplyPrepareAction
+  //    and Destroy.
+  {
+    FakeRuntime rt;
+    InitRuntime(rt);
+    EnablePrepare(rt);
+
+    auto host = zan::CreateZanDrmInvarContainerHost(
+        zan::DrmContainerBackend::kWebView2, 0);
+    RecordingDelegate del;
+    CHECK(host->Attach(parent, MakeParams(false), &del));
+    void* const orig_view = rt.fake_native_view;
+    host->SetVisible(true);  // ticket 500
+    CHECK(rt.prepare_show_calls == 1);
+
+    rt.fake_native_view = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(orig_view) ^ 0x0F0Fu);
+    const int places_before = rt.platform_place_calls;
+
+    host->SetVisible(false);
+    CHECK(rt.cancel_prepare_calls == 0);
+    CHECK(rt.platform_place_calls == places_before);
+
+    host->SetVisible(true);
+    CHECK(rt.prepare_show_calls == 1);
+    CHECK(rt.platform_place_calls == places_before);
+
+    rt.fake_native_view = orig_view;
+    host->SetVisible(false);
+    host->SetVisible(true);  // ticket 501 while owned
+    CHECK(rt.prepare_show_calls == 2);
+    rt.fake_native_view = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(orig_view) ^ 0xFF00u);
+    const int cancels_before_destroy = rt.cancel_prepare_calls;
+    host.reset();
+    CHECK(rt.cancel_prepare_calls == cancels_before_destroy);
+    CHECK(rt.platform_detach_calls == 0);
+    CHECK(rt.detach_calls == 0);
+    runner.DrainDelayed();
+  }
+
+  // 9. Missing one of the 3 symbols OR missing SequencedTaskRunner fails open.
+  {
+    FakeRuntime rt;
+    InitRuntime(rt);
+    rt.loader.capabilities_ |= ZAN_INVAR_CAP_PREPARE_SHOW;
+    rt.loader.set_prepared_callback_ = &FakeSetPreparedCallback;
+    rt.loader.prepare_show_ = &FakePrepareShow;
+    rt.loader.cancel_prepare_ = nullptr;  // Missing 1 of 3 symbols!
+
+    auto host = zan::CreateZanDrmInvarContainerHost(
+        zan::DrmContainerBackend::kWebView2, 0);
+    RecordingDelegate del;
+    auto p = MakeParams(false);
+    CHECK(host->Attach(parent, p, &del));
+    host->SetVisible(true);
+    CHECK(rt.prepare_show_calls == 0);
+    CHECK(rt.last_place_visible);
+    CHECK(BoundsEqual(rt.last_place_bounds, p.bounds));
+    zan::DrmContainerBounds b2{5, 6, 700, 500, 1.0f, 0};
+    host->SetBounds(b2);
+    CHECK(BoundsEqual(rt.last_place_bounds, b2));
+    host.reset();
+  }
+  {
+    base::SequencedTaskRunner::SetCurrentForTest(nullptr);
+    FakeRuntime rt;
+    InitRuntime(rt);
+    EnablePrepare(rt);
+    auto host = zan::CreateZanDrmInvarContainerHost(
+        zan::DrmContainerBackend::kWebView2, 0);
+    RecordingDelegate del;
+    CHECK(host->Attach(parent, MakeParams(false), &del));
+    host->SetVisible(true);
+    CHECK(rt.last_place_visible);
+    host.reset();
+    base::SequencedTaskRunner::SetCurrentForTest(&runner);
+  }
+}
+
 int main() {
   TestPolicyMath();
   TestMixedVersionAndRollback();
@@ -1059,6 +1460,7 @@ int main() {
   TestEphemeralDropPartitionOrdering();
   TestCommandForwarding();
   TestWireRejectFailsOpenInsteadOfHanging();
+  TestPrepareShowSurfaceIntegration();
   std::cout << "DRM_INVAR_SURFACE_PASS checks=" << g_checks << "\n";
   return 0;
 }
@@ -1092,6 +1494,30 @@ def verify_static_invariants() -> None:
         raise AssertionError(
             "Dead zan_drm_invar_surface_mac.mm must not exist while macOS Get() never loads"
         )
+    win_view = (zan_dir / "zan_invar_view_win.cc").read_text(encoding="utf-8")
+    pol = (zan_dir / "zan_drm_invar_surface_policy.h").read_text(encoding="utf-8")
+    if 'L"Zan.FlyoutSidebar"' not in win_view or 'L"Zan.FlyoutSidebar"' not in pol:
+        raise AssertionError("kDrmWinFlyoutSidebarProp drifted from zan_invar_view_win.cc")
+    abi = (zan_dir / "zan_invar_abi.h").read_text(encoding="utf-8")
+    bridge = (
+        REPO_ROOT / "ui" / "packages" / "zan_shell" / "src" / "zan_invar_bridge.c"
+    ).read_text(encoding="utf-8")
+    loader_h = (zan_dir / "zan_invar_loader.h").read_text(encoding="utf-8")
+    loader_cc = (zan_dir / "zan_invar_loader.cc").read_text(encoding="utf-8")
+    if "#define ZAN_INVAR_CAP_PREPARE_SHOW (1u << 24)" not in abi:
+        raise AssertionError("zan_invar_abi.h missing ZAN_INVAR_CAP_PREPARE_SHOW (1u << 24)")
+    if "#define ZAN_INVAR_CAP_PREPARE_SHOW (1u << 24)" not in bridge:
+        raise AssertionError("zan_invar_bridge.c missing ZAN_INVAR_CAP_PREPARE_SHOW (1u << 24)")
+    for sym in (
+        "zan_invar_set_prepared_callback",
+        "zan_invar_prepare_show",
+        "zan_invar_cancel_prepare",
+    ):
+        if sym not in bridge or sym not in loader_cc:
+            raise AssertionError(f"missing {sym} in bridge or loader")
+    if "HasPrepareShowSupport()" not in loader_h:
+        raise AssertionError("missing HasPrepareShowSupport() in zan_invar_loader.h")
+
 
 
 def main() -> int:
@@ -1122,6 +1548,12 @@ def main() -> int:
         )
         (tp / "base" / "logging.h").write_text(
             STUB_BASE_LOGGING_H, encoding="utf-8"
+        )
+        (tp / "base" / "time").mkdir(parents=True, exist_ok=True)
+        (tp / "base" / "time" / "time.h").write_text(
+            "#pragma once\nnamespace base { struct TimeDelta { int ms = 0; }; "
+            "inline TimeDelta Milliseconds(int ms) { return {ms}; } }\n",
+            encoding="utf-8",
         )
         (tp / "base" / "functional" / "bind.h").write_text(
             STUB_BASE_BIND_H, encoding="utf-8"

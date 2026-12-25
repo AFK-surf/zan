@@ -43,6 +43,10 @@
 #define ZAN_INVAR_CAP_DOWNLOAD_HOLD (1u << 23)
 #endif
 
+#ifndef ZAN_INVAR_CAP_PREPARE_SHOW
+#define ZAN_INVAR_CAP_PREPARE_SHOW (1u << 24)
+#endif
+
 #ifdef ZAN_TEST_ACTION_TRACE
 #include <stdio.h>
 #endif
@@ -72,6 +76,10 @@
 #endif
 extern void* mb_embed_view(int32_t wid);
 extern int mb_embed_needs_frame(void);
+typedef void (*zan_mb_prepared_fn)(int32_t wid, uint64_t ticket, int32_t how);
+extern void mb_embed_set_prepared_callback(zan_mb_prepared_fn fn);
+extern uint64_t mb_embed_prepare_show(int32_t wid);
+extern void mb_embed_cancel_prepare(int32_t wid, uint64_t ticket);
 extern void* mb_render_device_acquire(uint64_t* gen_out);
 extern int mb_render_is_software_fallback(void);
 typedef void (*zan_mb_tex_ready_fn)(int32_t, int32_t, void*, uint64_t, int32_t,
@@ -809,6 +817,39 @@ ZAN_INVAR_EXPORT void zan_invar_cancel_presented(int32_t surface_id,
 #endif
 }
 
+ZAN_INVAR_EXPORT void zan_invar_set_prepared_callback(
+    zan_invar_prepared_fn fn) {
+#if defined(_WIN32)
+  mb_embed_set_prepared_callback(fn);
+#else
+  (void)fn;
+#endif
+}
+
+ZAN_INVAR_EXPORT uint64_t zan_invar_prepare_show(int32_t surface_id) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return 0;
+  }
+#if defined(_WIN32)
+  return mb_embed_prepare_show(surface_id);
+#else
+  return 0;
+#endif
+}
+
+ZAN_INVAR_EXPORT void zan_invar_cancel_prepare(int32_t surface_id,
+                                               uint64_t ticket) {
+#if defined(_WIN32)
+  if (surface_id > 0 && surface_id < ZAN_MAX_SURFACES && ticket != 0) {
+    mb_embed_cancel_prepare(surface_id, ticket);
+  }
+#else
+  (void)surface_id;
+  (void)ticket;
+#endif
+}
+
 ZAN_INVAR_EXPORT void zan_invar_tick(void) {
   zan_pion_tick();
 }
@@ -914,6 +955,9 @@ ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
 #if defined(_WIN32)
          | ZAN_INVAR_CAP_TEXTURE_SURFACE | ZAN_INVAR_CAP_FRAME_DEMAND |
          ZAN_INVAR_CAP_TEXTURE_TEXT_INPUT
+#if !defined(ZAN_REMOTE)
+         | ZAN_INVAR_CAP_PREPARE_SHOW
+#endif
 #endif
       ;
 }

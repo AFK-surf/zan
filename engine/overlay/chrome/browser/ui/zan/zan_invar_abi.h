@@ -82,6 +82,9 @@ extern "C" {
 // snapshot's item, `keepDownload` / `discardDownload`). For one without it
 // Chromium's own bubble stays, which asks.
 #define ZAN_INVAR_CAP_DOWNLOAD_HOLD (1u << 23)
+// Windows embedded surface supports Invar #2708 `mb_embed_prepare_show`
+// (pre-reveal paint ticket so DRM WebView2 surfaces do not flash white).
+#define ZAN_INVAR_CAP_PREPARE_SHOW (1u << 24)
 
 typedef struct ZanInvarRect {
   float x;
@@ -266,6 +269,21 @@ typedef void (*zan_invar_set_presented_callback_fn)(zan_invar_presented_fn fn);
 typedef uint64_t (*zan_invar_request_presented_fn)(int32_t surface_id);
 typedef void (*zan_invar_cancel_presented_fn)(int32_t surface_id,
                                               uint64_t ticket);
+// Invar #2708 (`embed_prepare.h`): prepare a hidden Windows embedded surface
+// (and its native web view) before reveal, preventing white/stale-size flash
+// on first show and tab switch. Optional; missing symbols fail open.
+#define ZAN_INVAR_PREPARED_READY 1
+#define ZAN_INVAR_PREPARED_TIMED_OUT 2
+#define ZAN_INVAR_PREPARED_CANCELLED 3
+#define ZAN_INVAR_PREPARED_DETACHED 4
+#define ZAN_INVAR_PREPARED_LAPSED 5
+typedef void (*zan_invar_prepared_fn)(int32_t surface_id,
+                                      uint64_t ticket,
+                                      int32_t how);
+typedef void (*zan_invar_set_prepared_callback_fn)(zan_invar_prepared_fn fn);
+typedef uint64_t (*zan_invar_prepare_show_fn)(int32_t surface_id);
+typedef void (*zan_invar_cancel_prepare_fn)(int32_t surface_id,
+                                            uint64_t ticket);
 typedef void (*zan_invar_put_site_icon_fn)(const char* key_utf8,
                                            uint32_t key_len,
                                            const char* hash_utf8,

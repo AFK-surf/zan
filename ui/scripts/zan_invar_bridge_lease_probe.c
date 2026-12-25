@@ -246,6 +246,28 @@ int mb_render_warm_embed_sync(void) { return 1; }
 int mb_render_warm_embed_status(void) { return 0; }
 int mb_render_warm_embed_wait(void) { return 1; }
 void mb_render_warm_embed_discard(void) {}
+static zan_invar_prepared_fn g_prepared_fn = 0;
+static int32_t g_prepare_wid = 0;
+static int g_prepare_calls = 0;
+static int32_t g_cancel_prepare_wid = 0;
+static uint64_t g_cancel_prepare_ticket = 0;
+static int g_cancel_prepare_calls = 0;
+void mb_embed_set_prepared_callback(zan_invar_prepared_fn fn) {
+  g_prepared_fn = fn;
+}
+uint64_t mb_embed_prepare_show(int32_t wid) {
+  g_prepare_wid = wid;
+  ++g_prepare_calls;
+  return 88;
+}
+void mb_embed_cancel_prepare(int32_t wid, uint64_t ticket) {
+  g_cancel_prepare_wid = wid;
+  g_cancel_prepare_ticket = ticket;
+  ++g_cancel_prepare_calls;
+}
+static void Prepared(int32_t wid, uint64_t ticket, int32_t how) {
+  (void)wid; (void)ticket; (void)how;
+}
 #endif
 
 #include "../packages/zan_shell/src/zan_invar_bridge.c"
@@ -588,8 +610,49 @@ int main(void) {
         "collapsed_icon_rail capability advertised");
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_FOLDER_DELETE_ASK) != 0,
         "folder_delete_ask capability advertised");
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_DRM_CONTAINER) != 0,
+        "drm_container capability advertised");
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_DOWNLOAD_HOLD) != 0,
         "download_hold capability advertised");
+#if defined(_WIN32)
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PREPARE_SHOW) != 0,
+        "prepare_show capability advertised on Windows");
+  zan_invar_set_prepared_callback(Prepared);
+  Check(g_prepared_fn == Prepared,
+        "set_prepared_callback forwards to mb_embed_set_prepared_callback");
+  Check(zan_invar_prepare_show(0) == 0 &&
+            zan_invar_prepare_show(ZAN_MAX_SURFACES) == 0 &&
+            g_prepare_calls == 0,
+        "prepare_show rejects invalid/out-of-range surface_id without calling Invar");
+  zan_invar_cancel_prepare(5, 0);
+  zan_invar_cancel_prepare(0, 88);
+  zan_invar_cancel_prepare(ZAN_MAX_SURFACES, 88);
+  Check(g_cancel_prepare_calls == 0,
+        "cancel_prepare ignores ticket==0 and invalid/out-of-range surface_id");
+  Check(zan_invar_prepare_show(5) == 0 && g_prepare_calls == 0,
+        "prepare_show rejects inactive surface_id without calling Invar");
+  int prep_ctx = 0;
+  const ZanInvarHostVtable prep_vt = {
+      sizeof(ZanInvarHostVtable), 0u, Invoke, 0, 0};
+  g_next_attach_sid = 5;
+  Check(zan_invar_attach("drm_container", 13, 1, &prep_vt, &prep_ctx) == 5,
+        "drm_container attaches cleanly for prepare_show check");
+  Check(zan_invar_prepare_show(5) == 88 && g_prepare_calls == 1 &&
+            g_prepare_wid == 5,
+        "prepare_show forwards active surface_id to mb_embed_prepare_show");
+  zan_invar_cancel_prepare(5, 88);
+  Check(g_cancel_prepare_calls == 1 && g_cancel_prepare_wid == 5 &&
+            g_cancel_prepare_ticket == 88,
+        "cancel_prepare forwards active surface_id and ticket");
+  zan_invar_detach(5);
+  Check(zan_invar_prepare_show(5) == 0 && g_prepare_calls == 1,
+        "prepare_show returns 0 after detach without calling Invar");
+#else
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PREPARE_SHOW) == 0,
+        "prepare_show capability not advertised off Windows");
+  Check(zan_invar_prepare_show(5) == 0,
+        "prepare_show returns 0 off Windows");
+#endif
 #if defined(__APPLE__) || defined(_WIN32)
 #if defined(_WIN32)
   Check(g_unhandled_key_fn == 0,

@@ -106,6 +106,9 @@ int mb_render_warm_embed_sync(void) { return 0; }
 int mb_render_warm_embed_status(void) { return 0; }
 int mb_render_warm_embed_wait(void) { return 0; }
 void mb_render_warm_embed_discard(void) {}
+void mb_embed_set_prepared_callback(zan_invar_prepared_fn fn) { (void)fn; }
+uint64_t mb_embed_prepare_show(int32_t w) { (void)w; return 0; }
+void mb_embed_cancel_prepare(int32_t w, uint64_t t) { (void)w; (void)t; }
 #endif
 
 #include "zan_invar_bridge.c"
