@@ -112,7 +112,7 @@ test("Peek entry points: link context menu item, NavigateImpl, and Pinned auto-P
   inOrder(shown, "kZanOpenLinkInPeekCommandId", "if (is_submenu)");
   inOrder(navigator, "zan::MaybeOpenLinkInPeek(*params)", "if (!params->source_contents && params->browser)");
   assert.match(navigator, /kNewWindow \|\|\s+params->disposition ==\s+ui::mojom::WindowOpenDisposition::kNewForegroundTab\) &&\s+zan::MaybeOpenLinkInPeek\(\*params\)\) \{\s+return nullptr;/);
-  assert.match(throttles, /#if !BUILDFLAG\(IS_ANDROID\)[\s\S]*DevToolsNavigationThrottle::MaybeCreateAndAdd\(registry\);\s+zan::MaybeAddPinnedAutoPeekNavigationThrottle\(registry\);\s+#endif/);
+  assert.match(throttles, /#if !BUILDFLAG\(IS_ANDROID\)[\s\S]*DevToolsNavigationThrottle::MaybeCreateAndAdd\(registry\);\s+zan::MaybeAddPinnedAutoPeekNavigationThrottle\(registry\);\s+zan::MaybeAddDrmNavigationThrottle\(registry\);\s+#endif/);
   const wci = postImage("content/browser/web_contents/web_contents_impl.cc");
   assert.ok(wci.includes('#include "content/public/browser/zan_created_window_info.h"'));
   inOrder(wci, "zan::SetCreatedWindowInfo(", "delegate_->AddNewContents(");

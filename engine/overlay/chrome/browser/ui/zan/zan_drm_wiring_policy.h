@@ -23,7 +23,8 @@
 namespace zan {
 
 // Pure C++20 wiring policy for Mixed DRM Tabs (docs/mixed-drm-tab.md).
-// Free of Chromium headers and bare std::min/std::max.
+// Free of bare std::min/std::max; conditionally includes Chromium's
+// base/memory/raw_ptr_exclusion.h when compiled inside Chromium.
 
 // 1. In-flight primary main-frame navigation & leaving-load tracker.
 class DrmInFlightNavTracker {
@@ -57,10 +58,10 @@ class DrmInFlightNavTracker {
       leaving_claimed_in_scope_ = true;
     }
   }
-  void MarkLeavingLoad(uint64_t nav_id) {
-    in_flight_.insert(nav_id);
-    leaving_loads_.insert(nav_id);
-  }
+  // Records a leaving load ID without inserting into in_flight_. If
+  // beforeunload cancels the request before DidStartNavigation, in_flight_
+  // never wedges; ZanDrmTabHelper tracks the pending handle via WeakPtr.
+  void MarkLeavingLoad(uint64_t nav_id) { leaving_loads_.insert(nav_id); }
   bool IsNavigating() const { return !in_flight_.empty(); }
   bool IsLeavingLoad(uint64_t nav_id) const {
     return leaving_loads_.count(nav_id) > 0;

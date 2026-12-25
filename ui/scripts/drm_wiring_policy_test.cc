@@ -308,7 +308,7 @@ class SimulatedWiring final : public DrmTabControllerClient {
 };
 
 // ---------------------------------------------------------------------------
-// 1. Invariant 4: all 5 paths with real DrmTabController + DrmInFlightNavTracker
+// 1. Invariant 4: all 5 paths with real DrmTabController + nav tracker
 // ---------------------------------------------------------------------------
 
 void TestInvariant4Path1_302RedirectBack() {
@@ -317,7 +317,8 @@ void TestInvariant4Path1_302RedirectBack() {
   w.sync_commit_override = kNetflix;
 
   const uint64_t first_nav = w.NextNavId();
-  check(!w.StartAndThrottle(first_nav, kNetflix, false), "initial nav proceeds");
+  check(!w.StartAndThrottle(first_nav, kNetflix, false),
+        "initial nav proceeds");
   w.Commit(first_nav, kNetflix, false, true);
   check(w.containers_created() == 1, "path1: 1st container created");
   w.host()->FireActivated();
@@ -448,7 +449,7 @@ void TestInvariant4Path4_PushStateWhileLeavingLoadInFlight() {
   const DrmNavigationSource leaving_src =
       w.tracker().ClassifyCommittedNavigation(leaving_id, true, false);
   check(leaving_src == DrmNavigationSource::kBrowser,
-        "path4: leaving load classifies as kBrowser despite renderer+nogesture");
+        "path4: leaving load classifies as kBrowser despite script nav");
   w.controller().OnChromiumNavigationCommitted(kLogin, leaving_src);
   w.Cancel(concurrent_nav);
   check(!w.IsChromiumPageNavigating(),
@@ -565,22 +566,50 @@ void TestAdversarialDiscardedReloadAndRestoreDoNotInterruptContainer() {
 void TestAdversarialAsyncBeforeUnloadMarkLeavingLoad() {
   // When beforeunload delays DidStartNavigation, LoadUrlInChromium calls
   // MarkLeavingLoad(id) directly before DidStartNavigation fires.
-  // IsNavigating() must immediately be true, ShouldThrottleAskController must
-  // return false, and OnNavigationFinished(id) must clear both sets.
+  // MarkLeavingLoad records leaving_loads_ without wedging in_flight_ (the
+  // helper tracks the pending handle via WeakPtr); once DidStartNavigation
+  // fires, in_flight_ tracks it and OnNavigationFinished clears both sets.
   DrmInFlightNavTracker tracker;
   const uint64_t async_id = 777;
   check(!tracker.IsNavigating(), "adv3: starts idle");
   tracker.MarkLeavingLoad(async_id);
-  check(tracker.IsNavigating(),
-        "adv3: MarkLeavingLoad immediately marks in-flight before DidStart");
+  check(!tracker.IsNavigating(),
+        "adv3: MarkLeavingLoad does not wedge in_flight_ before DidStart");
   check(tracker.IsLeavingLoad(async_id), "adv3: marked as leaving load");
   check(!tracker.ShouldThrottleAskController(async_id, false, false, false,
                                              false),
         "adv3: throttle will not ask controller for async leaving load");
+  tracker.OnNavigationStarted(async_id);
+  check(tracker.IsNavigating(), "adv3: in_flight_ active once DidStart fires");
   tracker.OnNavigationFinished(async_id);
   check(!tracker.IsNavigating(), "adv3: cleared after OnNavigationFinished");
   check(!tracker.IsLeavingLoad(async_id),
         "adv3: leaving flag cleared after OnNavigationFinished");
+}
+
+void TestAdversarialBeforeUnloadCancelledLeavingLoadDoesNotWedge() {
+  // User cancels beforeunload dialog on a leaving load: LoadURLWithParams
+  // returned a handle (so MarkLeavingLoad was called), then the request is
+  // destroyed without ever firing DidStartNavigation or DidFinishNavigation.
+  // Re-entering the container and leaving again must not wedge.
+  SimulatedWiring w;
+  const uint64_t n0 = w.NextNavId();
+  w.StartAndThrottle(n0, kNetflix, false);
+  w.Commit(n0, kNetflix, false, true);
+  w.host()->FireActivated();
+
+  const uint64_t cancelled_id = w.NextNavId();
+  w.tracker().MarkLeavingLoad(cancelled_id);
+  check(!w.tracker().IsNavigating(),
+        "adv3b: cancelled beforeunload leaving load never wedges IsNavigating");
+
+  const int loads_before = w.leaving_loads();
+  w.host()->FireNavState(kLogin);
+  check(w.leaving_loads() == loads_before + 1,
+        "adv3b: subsequent leaving load still sends LoadUrlInChromium");
+  w.Commit(w.last_leaving_nav_id(), kLogin, true, false);
+  check(!w.tracker().IsNavigating(),
+        "adv3b: tracker returns idle after subsequent leaving load commits");
 }
 
 void TestAdversarialLeavingLoadRejectsNonHttpSchemes() {
@@ -969,6 +998,7 @@ int main() {
   TestAdversarialHistoryBackFromContainerFirstPage();
   TestAdversarialDiscardedReloadAndRestoreDoNotInterruptContainer();
   TestAdversarialAsyncBeforeUnloadMarkLeavingLoad();
+  TestAdversarialBeforeUnloadCancelledLeavingLoadDoesNotWedge();
   TestAdversarialLeavingLoadRejectsNonHttpSchemes();
   TestPlanDrmLeavingLoad();
   TestParkingMuteState();
