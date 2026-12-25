@@ -365,7 +365,7 @@
     },
     {
       "id": "download-bubble-never-by-itself",
-      "sideEffect": "In a window whose sidebar lists the downloads in place of the toolbar (with a UI library that draws the flight, and on Windows --zan-win-download-flight), Chromium's download bubble neither plays its started animation nor opens by itself, in use or behind another app. A download held for the user's Keep or Discard, or blocked by a policy or a scan, says so on its row in the Library.",
+      "sideEffect": "In a window whose sidebar lists the downloads in place of the toolbar (with a UI library that draws the flight), Chromium's download bubble neither plays its started animation nor opens by itself, in use or behind another app. A download held for the user's Keep or Discard, or blocked by a policy or a scan, says so on its row in the Library.",
       "guardSymbol": "AnnouncesDownloads",
       "writes": {
         "engine/patches/0015-download-bubble.patch": [

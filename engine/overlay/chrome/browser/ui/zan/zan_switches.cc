@@ -65,14 +65,6 @@ bool IsWinTextureProbeEnabled() {
          cmd->HasSwitch(kZanWinTextureProbeSwitch);
 }
 
-bool IsDownloadFlightEnabled() {
-#if BUILDFLAG(IS_WIN)  // (Chromium's bubble stays until a release tried this)
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-  if (!cmd->HasSwitch(kZanWinDownloadFlightSwitch)) return false;
-#endif
-  return IsInvarUiEnabled();
-}
-
 std::string GetWinTextureProbeMode() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
   std::string mode = cmd->GetSwitchValueASCII(kZanWinTextureProbeSwitch);
