@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,11 +16,12 @@
 
 namespace zan {
 
-// The Windows `DrmContainerHost`: the system web view Invar already hosts
-// (`NativeView::browser`, WebView2) in an embedded surface of kind
+// The Invar-backed `DrmContainerHost` shared by macOS (`kWebKitFairPlay`,
+// WKWebView) and Windows (`kWebView2`, WebView2): the system web view Invar
+// already hosts (`NativeView::browser`) in an embedded surface of kind
 // `drm_container` (`ui/packages/zan_shell/src/drm_container_surface.pion`).
 // This file is the whole of the contract's logic and is free of Chromium and
-// Win32 headers, so it is compiled and tested offline; `DrmInvarSurface` is
+// platform headers, so it is compiled and tested offline; `DrmInvarSurface` is
 // what touches a window and the UI library. (`DrmInvarSurface` is this
 // surface's shape, not a platform-neutral one: a move to Invar's C-level web
 // view will change it, and the host with it where that view can do more.)
@@ -73,21 +75,98 @@ enum DrmInvarUnsupportedBit : uint32_t {
   kDrmInvarNoBackForward = 1u << 10,
   // At its start a kept store is not made to hold the Profile's cookies and
   // no others: what is there and the Profile does not have is not deleted,
-  // and nothing reads the store back to see that it is gone. The other half
-  // of the contract's seventh required item: clearing
+  // and nothing reads the store back to see that it is gone. Depends on
+  // Invar's per-cookie delete/write status (invar#2723, invar#2724); writing
+  // an expired cookie and reading back does not clear this bit. The other
+  // half of the contract's seventh required item: clearing
   // `kDrmInvarNoCookieReport` does not clear this.
   kDrmInvarNoCookieReconcile = 1u << 11,
 };
 inline constexpr uint32_t kDrmInvarUnsupported = (1u << 12) - 1;
+// What the macOS WKWebView host does not yet do at the pinned Invar revision
+// (hidden load, mute, focus, and renderer_exited are verified on macOS;
+// shortcuts via mac_page_keys.h embed_mode, back/forward wiring, and
+// real-surface cookie wiring still hold the master switch off).
+inline constexpr uint32_t kDrmInvarMacUnsupported =
+    kDrmInvarNoBypassCacheReload | kDrmInvarNoCommittedUrl |
+    kDrmInvarNoAudible | kDrmInvarNoShortcuts | kDrmInvarNoCookieReport |
+    kDrmInvarNoUnspecifiedSameSite | kDrmInvarNoBackForward |
+    kDrmInvarNoCookieReconcile;
 // Those of them the container may not be turned on with: while any of these
-// is in `kDrmInvarUnsupported`, the master switch stays off. The rest are
-// lesser service the switch may be on with, each said in the contract as
+// is in a platform's unsupported mask, the master switch stays off. The rest
+// are lesser service the switch may be on with, each said in the contract as
 // what its user then sees.
 inline constexpr uint32_t kDrmInvarBlocksMasterSwitch =
     kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoFocus |
     kDrmInvarNoBackForward | kDrmInvarNoRendererCrash | kDrmInvarNoShortcuts |
     kDrmInvarNoUnspecifiedSameSite | kDrmInvarNoCookieReport |
     kDrmInvarNoCookieReconcile;
+
+// Classifies a key event forwarded by a Windows web view into a browser
+// shortcut. Rejects anything with Alt up front so AltGr combinations (such as
+// Right Alt+E -> `€` on German keyboards, which Windows reports as Ctrl+Alt)
+// always stay with the page.
+inline constexpr DrmHostShortcut ClassifyWindowsDrmKey(std::string_view key,
+                                                       bool ctrl,
+                                                       bool shift,
+                                                       bool alt) {
+  if (alt || key.empty()) {
+    return DrmHostShortcut::kNone;
+  }
+  if (key.size() == 1) {
+    return ClassifyDrmHostShortcut(DrmPlatform::kWindows, key.front(), ctrl,
+                                   shift, false);
+  }
+  if (key == "Tab") {
+    if (!ctrl) {
+      return DrmHostShortcut::kNone;
+    }
+    return shift ? DrmHostShortcut::kPrevTab : DrmHostShortcut::kNextTab;
+  }
+  if (key == "F5") {
+    if (ctrl && shift) {
+      return DrmHostShortcut::kNone;
+    }
+    return (ctrl || shift) ? DrmHostShortcut::kReloadBypassCache
+                           : DrmHostShortcut::kReload;
+  }
+  if (key == "PageDown") {
+    return (ctrl && !shift) ? DrmHostShortcut::kNextTab
+                            : DrmHostShortcut::kNone;
+  }
+  if (key == "PageUp") {
+    return (ctrl && !shift) ? DrmHostShortcut::kPrevTab
+                            : DrmHostShortcut::kNone;
+  }
+  return DrmHostShortcut::kNone;
+}
+
+// Classifies a key event forwarded by a macOS WKWebView into a browser
+// shortcut: Cmd+key delegates to `ClassifyDrmHostShortcut`, and without Cmd
+// only Ctrl+Tab / Ctrl+Shift+Tab switch tabs.
+inline constexpr DrmHostShortcut ClassifyMacDrmKey(std::string_view key,
+                                                   bool cmd,
+                                                   bool ctrl,
+                                                   bool shift,
+                                                   bool alt) {
+  if (alt || key.empty()) {
+    return DrmHostShortcut::kNone;
+  }
+  if (!cmd) {
+    if (ctrl && (key == "Tab" || key == "\t")) {
+      return shift ? DrmHostShortcut::kPrevTab : DrmHostShortcut::kNextTab;
+    }
+    return DrmHostShortcut::kNone;
+  }
+  if (ctrl) {
+    return DrmHostShortcut::kNone;
+  }
+  if (key.size() == 1 && key.front() != '\t') {
+    return ClassifyDrmHostShortcut(DrmPlatform::kMacOS, key.front(), true,
+                                   shift, false);
+  }
+  return DrmHostShortcut::kNone;
+}
 
 // An open is named by its generation on the surface too, whose numbers are
 // 32-bit: one above this is refused by `Attach`, never truncated.
@@ -102,6 +181,8 @@ struct DrmInvarOpen {
   std::string partition;
   bool persistent = false;
   int corner_radius_dip = 0;
+  bool initially_muted = false;
+  bool report_cookies = false;
   std::vector<DrmCookieRecord> cookies;
 };
 
@@ -113,16 +194,23 @@ enum class DrmInvarCommand {
   kStop,
   kZoom,
   kCornerRadius,
+  kMute,
+  kFocus,
+  kReloadBypassCache,
+  kReportCookies,
 };
 
 // Why the surface's web view is gone for good.
 enum class DrmInvarFailure {
   // The web view's own browser process ended.
   kBrowserExited,
+  // The page's web content / renderer process exited.
+  kRendererExited,
 };
 
 // The embedded surface and the window it sits in. The browser's
-// implementation drives `zan_invar_abi.h` and Win32; tests use a fake.
+// implementation drives `zan_invar_abi.h` and the platform window; tests use
+// a fake.
 class DrmInvarSurface {
  public:
   virtual ~DrmInvarSurface() = default;
@@ -133,9 +221,10 @@ class DrmInvarSurface {
   // Synchronous: when it returns the surface is out of the window and its
   // web view is closed. Nothing is heard from it afterwards.
   virtual void Destroy() = 0;
-  // After `Destroy`, and only for a partition that is not kept: removes its
-  // store (cookies, storage) from the process. Never asked for a Profile's
-  // partition, whose store it would delete from the device.
+  // After `Close` and before `Destroy`, and only for a partition that is not
+  // kept: removes its store (cookies, storage) over the still-mounted surface
+  // channel so no separate process-level C ABI is needed. Never asked for a
+  // Profile's partition, whose store it would delete from the device.
   virtual void DropPartition(std::string_view partition) = 0;
   virtual void Place(const DrmContainerBounds& bounds, bool visible) = 0;
   virtual void Open(const DrmInvarOpen& open) = 0;
@@ -144,6 +233,26 @@ class DrmInvarSurface {
                        DrmInvarCommand command,
                        std::string_view url,
                        double number) = 0;
+  // Initial-cookie reconciliation steps, each tagged with `generation` and a
+  // monotonic `req_id`. Reads are scoped to `url` (only the cookies the store
+  // would send to that first page) so no other site's cookies in the same
+  // Profile store are touched. Default no-ops keep fakes that do not exercise
+  // cookie reconciliation compiling without change.
+  virtual void ReadCookiesForUrl(uint64_t /*generation*/,
+                                 uint64_t /*req_id*/,
+                                 std::string_view /*partition*/,
+                                 bool /*persistent*/,
+                                 std::string_view /*url*/) {}
+  virtual void DeleteCookies(uint64_t /*generation*/,
+                             uint64_t /*req_id*/,
+                             std::string_view /*partition*/,
+                             bool /*persistent*/,
+                             const std::vector<DrmCookieRecord>& /*cookies*/) {}
+  virtual void WriteCookies(uint64_t /*generation*/,
+                            uint64_t /*req_id*/,
+                            std::string_view /*partition*/,
+                            bool /*persistent*/,
+                            const std::vector<DrmCookieRecord>& /*cookies*/) {}
   // A call asked for something this container cannot do (one
   // `DrmInvarUnsupportedBit`): for a log line or a counter, so that it is
   // seen. Nothing else is to be done about it here.
@@ -154,8 +263,13 @@ class DrmInvarSurface {
 
 class DrmInvarContainerHost final : public DrmContainerHost {
  public:
-  explicit DrmInvarContainerHost(std::unique_ptr<DrmInvarSurface> surface)
-      : surface_(std::move(surface)) {}
+  explicit DrmInvarContainerHost(
+      std::unique_ptr<DrmInvarSurface> surface,
+      DrmContainerBackend backend = DrmContainerBackend::kWebView2,
+      uint32_t unsupported = kDrmInvarUnsupported)
+      : surface_(std::move(surface)),
+        backend_(backend),
+        unsupported_(unsupported) {}
 
   DrmInvarContainerHost(const DrmInvarContainerHost&) = delete;
   DrmInvarContainerHost& operator=(const DrmInvarContainerHost&) = delete;
@@ -163,18 +277,18 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   ~DrmInvarContainerHost() override { DetachAndDestroy(); }
 
   bool ReportsCookies() const override {
-    return !(kDrmInvarUnsupported & kDrmInvarNoCookieReport);
+    return !HasUnsupported(kDrmInvarNoCookieReport);
   }
-  DrmContainerBackend backend() const override {
-    return DrmContainerBackend::kWebView2;
-  }
+  DrmContainerBackend backend() const override { return backend_; }
+  uint32_t unsupported() const { return unsupported_; }
 
   bool Attach(void* native_parent_view,
               const DrmContainerCreateParams& params,
               DrmContainerHostDelegate* delegate) override {
     if (attached_once_ || !surface_ || !native_parent_view || !delegate ||
-        params.backend != DrmContainerBackend::kWebView2 ||
-        params.generation == 0 ||
+        (backend_ != DrmContainerBackend::kWebView2 &&
+         backend_ != DrmContainerBackend::kWebKitFairPlay) ||
+        params.backend != backend_ || params.generation == 0 ||
         params.generation > kDrmInvarMaxGeneration ||
         params.initial_url.empty()) {
       return false;
@@ -200,6 +314,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     bounds_ = params.bounds;
     visible_ = params.initially_visible;
     muted_ = params.initially_muted;
+    focused_ = false;
     phase_ = Phase::kActivating;
     surface_->Place(bounds_, visible_);
 
@@ -212,12 +327,32 @@ class DrmInvarContainerHost final : public DrmContainerHost {
       dropped_partition_ = std::move(partition.name);
     }
     open.corner_radius_dip = bounds_.corner_radius_dip;
-    open.cookies = params.initial_cookies;
-    surface_->Open(open);
-    if (muted_) {
+    open.initially_muted = muted_;
+    open.report_cookies =
+        ReportsCookies() && params.storage.allow_cookie_writeback_to_profile;
+
+    const bool reconcile_cookies =
+        params.storage.allow_cookie_sync_from_profile &&
+        !HasUnsupported(kDrmInvarNoCookieReconcile);
+    if (reconcile_cookies) {
+      pending_open_ = std::move(open);
+      cookie_reconcile_ =
+          std::make_unique<DrmInitialCookies>(params.initial_cookies);
+      cookie_step_ = CookieStep::kReadingInitial;
+      cookie_req_id_ = ++next_cookie_req_id_;
+      surface_->ReadCookiesForUrl(generation_, cookie_req_id_,
+                                  pending_open_->partition,
+                                  pending_open_->persistent,
+                                  pending_open_->url);
+    } else {
+      open.cookies = params.initial_cookies;
+      open_sent_ = true;
+      surface_->Open(open);
+    }
+    if (muted_ && HasUnsupported(kDrmInvarNoMute)) {
       NotDone(kDrmInvarNoMute);
     }
-    if (!visible_) {
+    if (!visible_ && HasUnsupported(kDrmInvarNoHiddenLoad)) {
       NotDone(kDrmInvarNoHiddenLoad);
     }
     return true;
@@ -229,24 +364,10 @@ class DrmInvarContainerHost final : public DrmContainerHost {
       link_.reset();
     }
     delegate_ = nullptr;
+    focused_ = false;
     phase_ = Phase::kGone;
-    if (surface_) {
-      // Moved out first: a surface that calls back while it is destroyed
-      // finds a host that is already detached.
-      std::unique_ptr<DrmInvarSurface> surface = std::move(surface_);
-      // Closed by name first: what of this open is still on its way inside
-      // the surface (its cookies being written) then finds it closed, and
-      // makes no view after the container is gone.
-      if (generation_ != 0) {
-        surface->Close(generation_);
-      }
-      surface->Destroy();
-      // Last, the view closed: a store that is not kept goes with its
-      // container, so nothing of it stays in the process.
-      if (!dropped_partition_.empty()) {
-        surface->DropPartition(dropped_partition_);
-      }
-    }
+    ClearCookieReconcile();
+    DestroySurface();
   }
 
   void SetBounds(const DrmContainerBounds& bounds) override {
@@ -256,8 +377,11 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     const bool corner_changed =
         bounds.corner_radius_dip != bounds_.corner_radius_dip;
     bounds_ = bounds;
+    if (pending_open_) {
+      pending_open_->corner_radius_dip = bounds_.corner_radius_dip;
+    }
     surface_->Place(bounds_, visible_);
-    if (corner_changed) {
+    if (corner_changed && open_sent_) {
       surface_->Command(generation_, DrmInvarCommand::kCornerRadius, {},
                         static_cast<double>(bounds_.corner_radius_dip));
     }
@@ -267,35 +391,77 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     if (!attached() || !IsAlive() || visible == visible_) {
       return;
     }
+    if (!visible && phase_ == Phase::kActive && open_sent_ &&
+        ReportsCookies() && storage_.allow_cookie_writeback_to_profile) {
+      Send(DrmInvarCommand::kReportCookies, {}, 0.0);
+    }
     visible_ = visible;
+    if (!visible_) {
+      focused_ = false;
+    }
     surface_->Place(bounds_, visible_);
   }
 
   void SetMuted(bool muted) override {
+    if (!attached() || !IsAlive() || muted == muted_) {
+      return;
+    }
     muted_ = muted;
-    if (muted) {
-      NotDone(kDrmInvarNoMute);
+    if (pending_open_) {
+      pending_open_->initially_muted = muted_;
+    }
+    if (HasUnsupported(kDrmInvarNoMute)) {
+      if (muted) {
+        NotDone(kDrmInvarNoMute);
+      }
+      return;
+    }
+    if (open_sent_) {
+      Send(DrmInvarCommand::kMute, {}, muted ? 1.0 : 0.0);
     }
   }
-  void Focus() override { NotDone(kDrmInvarNoFocus); }
+
+  void Focus() override {
+    if (!attached() || phase_ != Phase::kActive || !visible_) {
+      return;
+    }
+    if (HasUnsupported(kDrmInvarNoFocus)) {
+      NotDone(kDrmInvarNoFocus);
+      return;
+    }
+    Send(DrmInvarCommand::kFocus, {}, 0.0);
+  }
 
   void Navigate(std::string_view url) override {
-    NotDone(kDrmInvarNoCommittedUrl);
+    if (HasUnsupported(kDrmInvarNoCommittedUrl)) {
+      NotDone(kDrmInvarNoCommittedUrl);
+    }
     Send(DrmInvarCommand::kLoad, url, 0.0);
   }
   void GoBack() override { Send(DrmInvarCommand::kBack, {}, 0.0); }
   void GoForward() override { Send(DrmInvarCommand::kForward, {}, 0.0); }
   void Reload(bool bypass_cache) override {
     if (bypass_cache) {
-      NotDone(kDrmInvarNoBypassCacheReload);
+      if (HasUnsupported(kDrmInvarNoBypassCacheReload)) {
+        NotDone(kDrmInvarNoBypassCacheReload);
+        Send(DrmInvarCommand::kReload, {}, 0.0);
+      } else {
+        Send(DrmInvarCommand::kReloadBypassCache, {}, 0.0);
+      }
+      return;
     }
     Send(DrmInvarCommand::kReload, {}, 0.0);
   }
   void Stop() override { Send(DrmInvarCommand::kStop, {}, 0.0); }
   void SetZoomFactor(double zoom_factor) override {
-    if (zoom_factor > 0.0) {
-      Send(DrmInvarCommand::kZoom, {}, zoom_factor);
+    if (!attached() || !IsAlive() || !(zoom_factor > 0.0)) {
+      return;
     }
+    if (!open_sent_) {
+      pending_zoom_ = zoom_factor;
+      return;
+    }
+    Send(DrmInvarCommand::kZoom, {}, zoom_factor);
   }
 
   bool IsAlive() const override {
@@ -317,7 +483,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
                           std::string_view reason) {
     PostToHost(generation,
                [ok, reason = std::string(reason)](DrmInvarContainerHost& h) {
-                 if (h.phase_ != Phase::kActivating) {
+                 if (h.phase_ != Phase::kActivating || !h.open_sent_) {
                    return;
                  }
                  DrmContainerHostDelegate* delegate = h.delegate_;
@@ -327,6 +493,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
                    delegate->OnDrmContainerActivated(gen);
                  } else {
                    h.phase_ = Phase::kGone;
+                   h.focused_ = false;
                    delegate->OnDrmContainerActivationFailed(gen, reason);
                  }
                });
@@ -334,10 +501,12 @@ class DrmInvarContainerHost final : public DrmContainerHost {
 
   void OnSurfaceNavigationState(uint64_t generation,
                                 DrmNavigationState state) {
-    state.is_audible = false;
+    if (HasUnsupported(kDrmInvarNoAudible)) {
+      state.is_audible = false;
+    }
     PostToHost(generation,
                [state = std::move(state)](DrmInvarContainerHost& h) {
-                 if (h.has_state_ && h.state_ == state) {
+                 if (!h.open_sent_ || (h.has_state_ && h.state_ == state)) {
                    return;
                  }
                  h.has_state_ = true;
@@ -346,8 +515,8 @@ class DrmInvarContainerHost final : public DrmContainerHost {
                });
   }
 
-  void OnSurfaceFailed(uint64_t generation, DrmInvarFailure /*failure*/) {
-    PostToHost(generation, [](DrmInvarContainerHost& h) {
+  void OnSurfaceFailed(uint64_t generation, DrmInvarFailure failure) {
+    PostToHost(generation, [failure](DrmInvarContainerHost& h) {
       // A crash is only ever one of an activated container; one that goes
       // before its first page is an activation that failed, and one that
       // already failed or crashed has nothing more to say.
@@ -356,13 +525,31 @@ class DrmInvarContainerHost final : public DrmContainerHost {
         return;
       }
       h.phase_ = Phase::kGone;
+      h.focused_ = false;
+      h.ClearCookieReconcile();
       DrmContainerHostDelegate* delegate = h.delegate_;
       const uint64_t gen = h.generation_;
       if (was == Phase::kActivating) {
-        delegate->OnDrmContainerActivationFailed(gen, "web_view_exited");
+        const std::string_view reason =
+            failure == DrmInvarFailure::kRendererExited ? "renderer_exited"
+                                                        : "web_view_exited";
+        delegate->OnDrmContainerActivationFailed(gen, reason);
       } else {
         delegate->OnDrmContainerCrashed(gen);
       }
+    });
+  }
+
+  void OnSurfaceFocusChanged(uint64_t generation, bool focused) {
+    PostToHost(generation, [focused](DrmInvarContainerHost& h) {
+      if (focused && (h.phase_ != Phase::kActive || !h.visible_)) {
+        return;
+      }
+      if (h.focused_ == focused) {
+        return;
+      }
+      h.focused_ = focused;
+      h.delegate_->OnDrmContainerFocusChanged(focused);
     });
   }
 
@@ -371,6 +558,9 @@ class DrmInvarContainerHost final : public DrmContainerHost {
       return;
     }
     PostToHost(generation, [shortcut](DrmInvarContainerHost& h) {
+      if (h.phase_ != Phase::kActive) {
+        return;
+      }
       h.delegate_->OnDrmHostShortcut(shortcut);
     });
   }
@@ -383,8 +573,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
                         std::string_view /*url*/,
                         bool /*user_gesture*/) {}
 
-  // The store's cookies for the container's page. Dropped here, before they
-  // are copied anywhere, unless this container may write back to its Profile.
+  // Legacy cookie report entry kept for existing callers/tests.
   void OnSurfaceCookies(uint64_t generation,
                         std::string_view page_url,
                         std::vector<DrmCookieRecord> cookies) {
@@ -401,6 +590,127 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     });
   }
 
+  // Runtime cookie report from the surface while active. Dropped before any
+  // copy unless this host reports cookies and may write back to its Profile;
+  // malformed lists are dropped whole per `DrmContainerHostDelegate`.
+  void OnSurfaceCookiesChanged(uint64_t generation,
+                               std::string_view page_url,
+                               std::vector<DrmCookieRecord> cookies) {
+    if (!attached() || !storage_.allow_cookie_writeback_to_profile ||
+        !ReportsCookies() || !AreWellFormedDrmCookies(cookies)) {
+      return;
+    }
+    PostToHost(generation, [page_url = std::string(page_url),
+                            cookies = std::move(cookies)](
+                               DrmInvarContainerHost& h) mutable {
+      if (h.phase_ != Phase::kActive ||
+          !h.storage_.allow_cookie_writeback_to_profile ||
+          !h.ReportsCookies()) {
+        return;
+      }
+      h.delegate_->OnDrmCookiesChanged(page_url, std::move(cookies));
+    });
+  }
+
+  // Step 1 (`kReadingInitial`) and step 4 (`kReadingBack`) of initial-cookie
+  // reconciliation. Dispatched by the pending step and `req_id`; stale or
+  // post-detach callbacks are safely dropped.
+  void OnSurfaceCookiesRead(uint64_t generation,
+                            uint64_t req_id,
+                            bool ok,
+                            std::vector<DrmCookieRecord> cookies) {
+    PostToHost(generation, [req_id, ok, cookies = std::move(cookies)](
+                               DrmInvarContainerHost& h) {
+      if (h.phase_ != Phase::kActivating || !h.cookie_reconcile_ ||
+          !h.pending_open_ || req_id != h.cookie_req_id_) {
+        return;
+      }
+      if (h.cookie_step_ == CookieStep::kReadingInitial) {
+        if (!h.cookie_reconcile_->OnStoreRead(ok, cookies)) {
+          h.FailCookieReconcile(h.cookie_reconcile_->failure());
+          return;
+        }
+        if (h.cookie_reconcile_->to_delete().empty()) {
+          if (!h.cookie_reconcile_->OnDeleted({})) {
+            h.FailCookieReconcile(h.cookie_reconcile_->failure());
+            return;
+          }
+          h.AdvanceToCookieWriteOrReadBack();
+          return;
+        }
+        h.cookie_step_ = CookieStep::kDeleting;
+        h.cookie_req_id_ = ++h.next_cookie_req_id_;
+        h.surface_->DeleteCookies(h.generation_, h.cookie_req_id_,
+                                  h.pending_open_->partition,
+                                  h.pending_open_->persistent,
+                                  h.cookie_reconcile_->to_delete());
+        return;
+      }
+      if (h.cookie_step_ == CookieStep::kReadingBack) {
+        if (!h.cookie_reconcile_->OnStoreReadBack(ok, cookies)) {
+          h.FailCookieReconcile(h.cookie_reconcile_->failure());
+          return;
+        }
+        DrmInvarOpen open = std::move(*h.pending_open_);
+        const std::optional<double> pending_zoom = h.pending_zoom_;
+        h.ClearCookieReconcile();
+        h.open_sent_ = true;
+        h.surface_->Open(open);
+        if (pending_zoom) {
+          h.Send(DrmInvarCommand::kZoom, {}, *pending_zoom);
+        }
+      }
+    });
+  }
+
+  // Step 2 of initial-cookie reconciliation.
+  void OnSurfaceCookiesDeleted(uint64_t generation,
+                               uint64_t req_id,
+                               bool ok,
+                               std::vector<DrmCookieDeletion> statuses) {
+    PostToHost(generation, [req_id, ok, statuses = std::move(statuses)](
+                               DrmInvarContainerHost& h) {
+      if (h.phase_ != Phase::kActivating || !h.cookie_reconcile_ ||
+          !h.pending_open_ || h.cookie_step_ != CookieStep::kDeleting ||
+          req_id != h.cookie_req_id_) {
+        return;
+      }
+      if (!ok) {
+        h.FailCookieReconcile(kDrmStaleCookieFailure);
+        return;
+      }
+      if (!h.cookie_reconcile_->OnDeleted(statuses)) {
+        h.FailCookieReconcile(h.cookie_reconcile_->failure());
+        return;
+      }
+      h.AdvanceToCookieWriteOrReadBack();
+    });
+  }
+
+  // Step 3 of initial-cookie reconciliation.
+  void OnSurfaceCookiesWritten(uint64_t generation,
+                               uint64_t req_id,
+                               bool ok,
+                               std::vector<DrmCookieWrite> statuses) {
+    PostToHost(generation, [req_id, ok, statuses = std::move(statuses)](
+                               DrmInvarContainerHost& h) {
+      if (h.phase_ != Phase::kActivating || !h.cookie_reconcile_ ||
+          !h.pending_open_ || h.cookie_step_ != CookieStep::kWriting ||
+          req_id != h.cookie_req_id_) {
+        return;
+      }
+      if (!ok) {
+        h.FailCookieReconcile(kDrmCookieNotWrittenFailure);
+        return;
+      }
+      if (!h.cookie_reconcile_->OnWritten(statuses)) {
+        h.FailCookieReconcile(h.cookie_reconcile_->failure());
+        return;
+      }
+      h.StartCookieReadBack();
+    });
+  }
+
  private:
   // What a posted task holds instead of the host: cleared by
   // `DetachAndDestroy`, so a task that runs later finds nobody.
@@ -414,7 +724,87 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   // told from there, and no navigation is forwarded).
   enum class Phase { kIdle, kActivating, kActive, kGone };
 
+  enum class CookieStep {
+    kNone,
+    kReadingInitial,
+    kDeleting,
+    kWriting,
+    kReadingBack,
+  };
+
   bool attached() const { return link_ != nullptr && surface_ != nullptr; }
+  bool HasUnsupported(uint32_t bit) const { return (unsupported_ & bit) != 0; }
+
+  void ClearCookieReconcile() {
+    cookie_reconcile_.reset();
+    pending_open_.reset();
+    pending_zoom_.reset();
+    cookie_step_ = CookieStep::kNone;
+    cookie_req_id_ = 0;
+  }
+
+  void DestroySurface() {
+    if (!surface_) {
+      return;
+    }
+    // Moved out first: a surface that calls back while it is destroyed
+    // finds a host that is already detached.
+    std::unique_ptr<DrmInvarSurface> surface = std::move(surface_);
+    // Closed by name first: what of this open is still on its way inside
+    // the surface (pre-open cookie reconciliation or cookies being written)
+    // then finds it closed, and makes no view after the container is gone.
+    if (generation_ != 0) {
+      surface->Close(generation_);
+    }
+    // After `Close` and before `Destroy`: drop any non-persistent partition
+    // over the still-mounted surface channel so no extra process-level C ABI
+    // export is required.
+    if (!dropped_partition_.empty()) {
+      surface->DropPartition(dropped_partition_);
+    }
+    surface->Destroy();
+  }
+
+  void AdvanceToCookieWriteOrReadBack() {
+    if (cookie_reconcile_->to_write().empty()) {
+      if (!cookie_reconcile_->OnWritten({})) {
+        FailCookieReconcile(cookie_reconcile_->failure());
+        return;
+      }
+      StartCookieReadBack();
+      return;
+    }
+    cookie_step_ = CookieStep::kWriting;
+    cookie_req_id_ = ++next_cookie_req_id_;
+    surface_->WriteCookies(generation_, cookie_req_id_,
+                           pending_open_->partition, pending_open_->persistent,
+                           cookie_reconcile_->to_write());
+  }
+
+  void StartCookieReadBack() {
+    cookie_step_ = CookieStep::kReadingBack;
+    cookie_req_id_ = ++next_cookie_req_id_;
+    surface_->ReadCookiesForUrl(generation_, cookie_req_id_,
+                                pending_open_->partition,
+                                pending_open_->persistent, pending_open_->url);
+  }
+
+  void FailCookieReconcile(std::string_view reason) {
+    DrmContainerHostDelegate* delegate = delegate_;
+    const uint64_t gen = generation_;
+    if (link_) {
+      link_->host = nullptr;
+      link_.reset();
+    }
+    delegate_ = nullptr;
+    focused_ = false;
+    phase_ = Phase::kGone;
+    ClearCookieReconcile();
+    DestroySurface();
+    if (delegate) {
+      delegate->OnDrmContainerActivationFailed(gen, reason);
+    }
+  }
 
   void NotDone(uint32_t what) {
     if (attached() && IsAlive()) {
@@ -424,7 +814,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   }
 
   void Send(DrmInvarCommand command, std::string_view url, double number) {
-    if (attached() && IsAlive()) {
+    if (attached() && IsAlive() && open_sent_) {
       surface_->Command(generation_, command, url, number);
     }
   }
@@ -448,6 +838,8 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   }
 
   std::unique_ptr<DrmInvarSurface> surface_;
+  DrmContainerBackend backend_ = DrmContainerBackend::kWebView2;
+  uint32_t unsupported_ = kDrmInvarUnsupported;
   std::shared_ptr<Link> link_;
   DrmContainerHostDelegate* delegate_ = nullptr;
   DrmStoragePolicy storage_;
@@ -458,9 +850,17 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   // The partition to drop once the view is closed: this host's own, never a
   // Profile's. Empty: none.
   std::string dropped_partition_;
+  std::unique_ptr<DrmInitialCookies> cookie_reconcile_;
+  std::optional<DrmInvarOpen> pending_open_;
+  std::optional<double> pending_zoom_;
+  CookieStep cookie_step_ = CookieStep::kNone;
+  uint64_t cookie_req_id_ = 0;
+  uint64_t next_cookie_req_id_ = 0;
   bool attached_once_ = false;
+  bool open_sent_ = false;
   bool visible_ = false;
   bool muted_ = false;
+  bool focused_ = false;
   Phase phase_ = Phase::kIdle;
   bool has_state_ = false;
 };
