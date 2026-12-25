@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Offline C++20 test of the Windows Mixed DRM Tab container host in
-zan_drm_container_host_invar.h against a fake surface: that it keeps the
+"""Offline C++20 test of the shared Invar Mixed DRM Tab container host in
+zan_drm_container_host_invar.h across both Windows (`kWebView2`) and macOS
+(`kWebKitFairPlay`) backends against a fake surface: that it keeps the
 contract of zan_drm_container_host.h (nothing told inside a call, nothing told
 after a detach, one activation result, a delegate that detaches inside a
 call), and that it keeps cookies where they belong (none into a store that
@@ -119,6 +120,9 @@ class FakeSurface final : public DrmInvarSurface {
     log_->calls.push_back("command " + std::to_string(static_cast<int>(command)) + " " +
                           std::string(url) + " " + std::to_string(static_cast<int>(number * 100)));
   }
+  void ReadCookiesForUrl(uint64_t, uint64_t, std::string_view, bool, std::string_view) override {}
+  void DeleteCookies(uint64_t, uint64_t, std::string_view, bool, const std::vector<DrmCookieRecord>&) override {}
+  void WriteCookies(uint64_t, uint64_t, std::string_view, bool, const std::vector<DrmCookieRecord>&) override {}
   void Unsupported(uint32_t what) override { log_->calls.push_back("unsupported " + std::to_string(what)); }
   void Post(std::function<void()> task) override { log_->tasks.push_back(std::move(task)); }
 
@@ -132,6 +136,7 @@ struct Delegate final : DrmContainerHostDelegate {
   std::vector<bool> audible_states;
   std::vector<DrmHostShortcut> shortcuts;
   DrmContainerHost* detach_on_activated = nullptr;
+  DrmContainerHost* detach_on_failed = nullptr;
   int cookie_reports = 0;
 
   void OnDrmContainerActivated(uint64_t generation) override {
@@ -142,6 +147,9 @@ struct Delegate final : DrmContainerHostDelegate {
   }
   void OnDrmContainerActivationFailed(uint64_t generation, std::string_view reason) override {
     heard.push_back("failed " + std::to_string(generation) + " " + std::string(reason));
+    if (detach_on_failed) {
+      detach_on_failed->DetachAndDestroy();
+    }
   }
   void OnDrmContainerCrashed(uint64_t generation) override {
     heard.push_back("crashed " + std::to_string(generation));
@@ -388,6 +396,7 @@ void TestFailureBeforeAndAfterActivation() {
 
 void TestCookiesStayWhereTheyBelong() {
   // A Profile's container: its own kept partition, the Profile's cookies seeded.
+  // Default unsupported mask keeps ReportsCookies()==false, so OnSurfaceCookiesChanged is dropped.
   {
     Log log;
     Delegate d;
@@ -399,9 +408,37 @@ void TestCookiesStayWhereTheyBelong() {
               log.opens[0].partition == "zan-drm-profile-Profile.201",
           "the Profile's partition, kept on the device");
     check(log.opens[0].cookies.size() == 1, "the Profile's cookies go in with the open");
-    host.OnSurfaceCookies(1, "https://www.netflix.com/", {Cookie("id")});
+    host.OnSurfaceActivated(1, true, "");
     log.Run();
-    check(d.cookie_reports == 1, "a Profile's container reports its cookies back");
+    check(!host.ReportsCookies(), "default unsupported mask keeps ReportsCookies() false");
+    host.OnSurfaceCookiesChanged(1, "https://www.netflix.com/", {Cookie("id")});
+    check(log.tasks.empty(), "default ReportsCookies()==false drops report before queuing");
+    log.Run();
+    check(d.cookie_reports == 0, "no cookie reported while ReportsCookies() is false");
+  }
+  // When cookie reporting is enabled and container is active, well-formed cookies are reported;
+  // malformed cookies (e.g. leading dot domain) and non-active state are dropped whole.
+  {
+    Log log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
+                               DrmContainerBackend::kWebView2,
+                               kDrmInvarUnsupported & ~kDrmInvarNoCookieReport);
+    DrmContainerCreateParams p = Params(1, ProfileStorage("Profile 1"));
+    p.initial_cookies.push_back(Cookie("id"));
+    check(host.Attach(&g_parent, p, &d), "attached");
+    host.OnSurfaceCookiesChanged(1, "https://www.netflix.com/", {Cookie("id")});
+    log.Run();
+    check(d.cookie_reports == 0, "dropped before kActive");
+    host.OnSurfaceActivated(1, true, "");
+    log.Run();
+    DrmCookieRecord bad = Cookie("id");
+    bad.domain = ".netflix.com";
+    host.OnSurfaceCookiesChanged(1, "https://www.netflix.com/", {bad});
+    check(log.tasks.empty(), "malformed cookie list dropped before queuing");
+    host.OnSurfaceCookiesChanged(1, "https://www.netflix.com/", {Cookie("id")});
+    log.Run();
+    check(d.cookie_reports == 1, "a Profile's container reports its cookies back when active");
   }
   check(DrmContainerPartitionForProfile("Profile 1") != DrmContainerPartitionForProfile("Profile.201") &&
             DrmContainerPartitionForProfile("a/b") != DrmContainerPartitionForProfile("a.2fb"),
@@ -410,14 +447,17 @@ void TestCookiesStayWhereTheyBelong() {
   {
     Log log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log));
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
+                               DrmContainerBackend::kWebView2,
+                               kDrmInvarUnsupported & ~kDrmInvarNoCookieReport);
     const DrmStoragePolicy otr = ComputeDrmStoragePolicy(true, "Profile 1");
     check(host.Attach(&g_parent, Params(1, otr), &d), "attached");
     check(!log.opens[0].persistent && log.opens[0].partition.rfind("zan-drm-private-", 0) == 0,
           "incognito: this host's own partition, never kept, not the Profile's");
     check(log.opens[0].cookies.empty(), "incognito: no cookie goes in");
+    host.OnSurfaceActivated(1, true, "");
     log.Run();
-    host.OnSurfaceCookies(1, "https://www.netflix.com/", {Cookie("id")});
+    host.OnSurfaceCookiesChanged(1, "https://www.netflix.com/", {Cookie("id")});
     check(log.tasks.empty(), "incognito: a cookie report is not even queued");
     log.Run();
     check(d.cookie_reports == 0, "incognito: no cookie comes out");
@@ -637,10 +677,16 @@ class CookieFakeSurface final : public DrmInvarSurface {
   CookieSurfaceLog* log_;
 };
 
-DrmContainerCreateParams MacParams(uint64_t generation, const DrmStoragePolicy& storage) {
+DrmContainerCreateParams ParamsFor(DrmContainerBackend backend,
+                                   uint64_t generation,
+                                   const DrmStoragePolicy& storage) {
   DrmContainerCreateParams p = Params(generation, storage);
-  p.backend = DrmContainerBackend::kWebKitFairPlay;
+  p.backend = backend;
   return p;
+}
+
+DrmContainerCreateParams MacParams(uint64_t generation, const DrmStoragePolicy& storage) {
+  return ParamsFor(DrmContainerBackend::kWebKitFairPlay, generation, storage);
 }
 
 DrmCookieRecord SecureCookie(std::string_view name, std::string_view value) {
@@ -737,14 +783,12 @@ void TestMacBackendAndMasterSwitchMask() {
   }
 }
 
-void TestMuteFocusAndAudibleWhenSupported() {
+void TestMuteFocusAndAudibleWhenSupported(DrmContainerBackend backend) {
   Log log;
   Delegate d;
   const uint32_t caps = kDrmInvarMacUnsupported & ~kDrmInvarNoAudible;
-  DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
-                             DrmContainerBackend::kWebKitFairPlay,
-                             caps);
-  DrmContainerCreateParams p = MacParams(10, ProfileStorage("p"));
+  DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), backend, caps);
+  DrmContainerCreateParams p = ParamsFor(backend, 10, ProfileStorage("p"));
   p.initially_visible = false;
   p.initially_muted = true;
   check(host.Attach(&g_parent, p, &d), "attached");
@@ -828,13 +872,13 @@ void TestMuteFocusAndAudibleWhenSupported() {
         "dead host ignores SetMuted, Focus, and late focus callbacks");
 }
 
-void TestRendererExitedDuringActivation() {
+void TestRendererExitedDuringActivation(DrmContainerBackend backend) {
   Log log;
   Delegate d;
   DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
-                             DrmContainerBackend::kWebKitFairPlay,
+                             backend,
                              kDrmInvarMacUnsupported);
-  check(host.Attach(&g_parent, MacParams(12, ProfileStorage("p")), &d), "attached");
+  check(host.Attach(&g_parent, ParamsFor(backend, 12, ProfileStorage("p")), &d), "attached");
   host.OnSurfaceFailed(12, DrmInvarFailure::kRendererExited);
   log.Run();
   check(!host.IsAlive() && d.heard.size() == 1 && d.heard[0] == "failed 12 renderer_exited",
@@ -891,6 +935,12 @@ void TestShortcutClassifiersAndActiveGating() {
             ClassifyMacDrmKey("\t", false, true, true, false) == DrmHostShortcut::kPrevTab &&
             ClassifyMacDrmKey("\t", true, false, false, false) == DrmHostShortcut::kNone &&
             ClassifyMacDrmKey("\t", true, false, true, false) == DrmHostShortcut::kNone &&
+            ClassifyMacDrmKey("\x19", false, true, true, false) == DrmHostShortcut::kPrevTab &&
+            ClassifyMacDrmKey("\x19", false, true, false, false) == DrmHostShortcut::kPrevTab &&
+            ClassifyMacDrmKey("\x19", true, false, true, false) == DrmHostShortcut::kNone &&
+            ClassifyMacDrmKey("\x19", true, false, false, false) == DrmHostShortcut::kNone &&
+            ClassifyMacDrmKey("\x19", false, true, false, true) == DrmHostShortcut::kNone &&
+            ClassifyMacDrmKey("\x19", false, true, true, true) == DrmHostShortcut::kNone &&
             ClassifyMacDrmKey("w", false, true, false, false) == DrmHostShortcut::kNone &&
             ClassifyMacDrmKey("w", true, true, false, false) == DrmHostShortcut::kNone &&
             ClassifyMacDrmKey("w", true, false, false, true) == DrmHostShortcut::kNone &&
@@ -899,50 +949,67 @@ void TestShortcutClassifiersAndActiveGating() {
             ClassifyMacDrmKey("", true, false, false, false) == DrmHostShortcut::kNone,
         "macOS shortcut classifier");
 
-  // OnSurfaceShortcut only forwards when phase_ == kActive.
-  Log log;
-  Delegate d;
-  DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
-                             DrmContainerBackend::kWebKitFairPlay,
-                             kDrmInvarMacUnsupported & ~kDrmInvarNoShortcuts);
-  check(host.Attach(&g_parent, MacParams(15, ProfileStorage("p")), &d), "attached");
-  host.OnSurfaceShortcut(15, DrmHostShortcut::kCloseTab);
-  log.Run();
-  check(d.shortcuts.empty(), "shortcut dropped before activation");
-  host.OnSurfaceActivated(15, true, "");
-  log.Run();
-  host.OnSurfaceShortcut(15, DrmHostShortcut::kNone);
-  host.OnSurfaceShortcut(15, DrmHostShortcut::kCloseTab);
-  log.Run();
-  check(d.shortcuts.size() == 1 && d.shortcuts[0] == DrmHostShortcut::kCloseTab,
-        "shortcut forwarded once active");
+  // OnSurfaceShortcut only forwards when phase_ == kActive (both backends).
+  for (const DrmContainerBackend backend :
+       {DrmContainerBackend::kWebView2, DrmContainerBackend::kWebKitFairPlay}) {
+    Log log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
+                               backend,
+                               kDrmInvarMacUnsupported & ~kDrmInvarNoShortcuts);
+    check(host.Attach(&g_parent, ParamsFor(backend, 15, ProfileStorage("p")), &d), "attached");
+    host.OnSurfaceShortcut(15, DrmHostShortcut::kCloseTab);
+    log.Run();
+    check(d.shortcuts.empty(), "shortcut dropped before activation");
+    host.OnSurfaceActivated(15, true, "");
+    log.Run();
+    host.OnSurfaceShortcut(15, DrmHostShortcut::kNone);
+    host.OnSurfaceShortcut(15, DrmHostShortcut::kCloseTab);
+    log.Run();
+    check(d.shortcuts.size() == 1 && d.shortcuts[0] == DrmHostShortcut::kCloseTab,
+          "shortcut forwarded once active");
+  }
 }
 
-void TestRuntimeCookieReportGating() {
+void TestRuntimeCookieReportGating(DrmContainerBackend backend) {
   // ReportsCookies() false: OnSurfaceCookiesChanged is dropped.
   {
     Log log;
     Delegate d;
     DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
+                               backend,
                                kDrmInvarMacUnsupported);
     check(!host.ReportsCookies(), "cookie report off");
-    check(host.Attach(&g_parent, MacParams(1, ProfileStorage("p")), &d), "attached");
+    check(host.Attach(&g_parent, ParamsFor(backend, 1, ProfileStorage("p")), &d), "attached");
     host.OnSurfaceActivated(1, true, "");
     log.Run();
     host.OnSurfaceCookiesChanged(1, "https://www.netflix.com/", {SecureCookie("sid", "1")});
     log.Run();
     check(d.cookie_reports == 0, "dropped when ReportsCookies() is false");
   }
+  // ReportsCookies() true: dropped before Open (during cookie reconciliation).
+  {
+    CookieSurfaceLog log;
+    Delegate d;
+    const uint32_t with_cookies =
+        kDrmInvarMacUnsupported & ~(kDrmInvarNoCookieReport | kDrmInvarNoCookieReconcile);
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    check(host.Attach(&g_parent, ParamsFor(backend, 2, ProfileStorage("p")), &d), "attached");
+    check(log.base.opens.empty(), "Open not sent yet");
+    host.OnSurfaceCookiesChanged(2, "https://www.netflix.com/", {SecureCookie("sid", "1")});
+    check(log.base.tasks.empty(), "OnSurfaceCookiesChanged dropped before Open");
+    log.base.Run();
+    check(d.cookie_reports == 0, "no cookie reported before Open");
+  }
   // ReportsCookies() true: requires kActive, writeback policy, and well-formed cookies.
   {
     Log log;
     Delegate d;
     DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
+                               backend,
                                kDrmInvarMacUnsupported & ~kDrmInvarNoCookieReport);
     check(host.ReportsCookies(), "cookie report on");
-    check(host.Attach(&g_parent, MacParams(1, ProfileStorage("p")), &d), "attached");
+    check(host.Attach(&g_parent, ParamsFor(backend, 1, ProfileStorage("p")), &d), "attached");
     host.OnSurfaceCookiesChanged(1, "https://www.netflix.com/", {SecureCookie("sid", "1")});
     log.Run();
     check(d.cookie_reports == 0, "dropped while still activating");
@@ -959,15 +1026,15 @@ void TestRuntimeCookieReportGating() {
   }
 }
 
-void TestOpenReportCookiesReloadBypassAndHideReport() {
+void TestOpenReportCookiesReloadBypassAndHideReport(DrmContainerBackend backend) {
   // 1. DrmInvarOpen::report_cookies reflects ReportsCookies() && allow_cookie_writeback.
   {
     Log log;
     Delegate d;
     DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
+                               backend,
                                kDrmInvarMacUnsupported);
-    check(host.Attach(&g_parent, MacParams(30, ProfileStorage("p")), &d), "attached");
+    check(host.Attach(&g_parent, ParamsFor(backend, 30, ProfileStorage("p")), &d), "attached");
     check(log.opens.size() == 1 && !log.opens[0].report_cookies,
           "report_cookies false when kDrmInvarNoCookieReport is set");
   }
@@ -975,10 +1042,8 @@ void TestOpenReportCookiesReloadBypassAndHideReport() {
     Log log;
     Delegate d;
     const uint32_t report_on = kDrmInvarMacUnsupported & ~kDrmInvarNoCookieReport;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
-                               report_on);
-    check(host.Attach(&g_parent, MacParams(31, ProfileStorage("p")), &d), "attached");
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), backend, report_on);
+    check(host.Attach(&g_parent, ParamsFor(backend, 31, ProfileStorage("p")), &d), "attached");
     check(log.opens.size() == 1 && log.opens[0].report_cookies,
           "report_cookies true for normal Profile when ReportsCookies() is true");
   }
@@ -986,10 +1051,8 @@ void TestOpenReportCookiesReloadBypassAndHideReport() {
     Log log;
     Delegate d;
     const uint32_t report_on = kDrmInvarMacUnsupported & ~kDrmInvarNoCookieReport;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
-                               report_on);
-    check(host.Attach(&g_parent, MacParams(32, ComputeDrmStoragePolicy(true, "p")), &d),
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), backend, report_on);
+    check(host.Attach(&g_parent, ParamsFor(backend, 32, ComputeDrmStoragePolicy(true, "p")), &d),
           "attached OTR");
     check(log.opens.size() == 1 && !log.opens[0].report_cookies,
           "report_cookies false for OTR even when ReportsCookies() is true");
@@ -1005,9 +1068,9 @@ void TestOpenReportCookiesReloadBypassAndHideReport() {
     Log log;
     Delegate d;
     DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
+                               backend,
                                kDrmInvarMacUnsupported);
-    check(host.Attach(&g_parent, MacParams(33, ProfileStorage("p")), &d), "attached");
+    check(host.Attach(&g_parent, ParamsFor(backend, 33, ProfileStorage("p")), &d), "attached");
     host.Reload(true);
     check(log.NotDone(kDrmInvarNoBypassCacheReload) == 1 &&
               log.calls.back() == "command 3  0",
@@ -1018,10 +1081,8 @@ void TestOpenReportCookiesReloadBypassAndHideReport() {
     Delegate d;
     const uint32_t bypass_ok =
         kDrmInvarMacUnsupported & ~kDrmInvarNoBypassCacheReload;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
-                               bypass_ok);
-    check(host.Attach(&g_parent, MacParams(34, ProfileStorage("p")), &d), "attached");
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), backend, bypass_ok);
+    check(host.Attach(&g_parent, ParamsFor(backend, 34, ProfileStorage("p")), &d), "attached");
     host.Reload(true);
     check(log.NotDone(kDrmInvarNoBypassCacheReload) == 0 &&
               log.calls.back() == "command 9  0",
@@ -1036,10 +1097,8 @@ void TestOpenReportCookiesReloadBypassAndHideReport() {
     Log log;
     Delegate d;
     const uint32_t report_on = kDrmInvarMacUnsupported & ~kDrmInvarNoCookieReport;
-    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
-                               report_on);
-    check(host.Attach(&g_parent, MacParams(35, ProfileStorage("p")), &d), "attached");
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), backend, report_on);
+    check(host.Attach(&g_parent, ParamsFor(backend, 35, ProfileStorage("p")), &d), "attached");
     // While still kActivating: hiding must not send kReportCookies.
     host.SetVisible(false);
     check(log.Count("command 10 ") == 0,
@@ -1056,21 +1115,21 @@ void TestOpenReportCookiesReloadBypassAndHideReport() {
   }
 }
 
-void TestInitialCookieReconciliation() {
+void TestInitialCookieReconciliation(DrmContainerBackend backend) {
   const uint32_t with_cookies =
       kDrmInvarMacUnsupported & ~(kDrmInvarNoCookieReport | kDrmInvarNoCookieReconcile);
   const DrmCookieRecord stale = SecureCookie("stale", "old");
   const DrmCookieRecord keep = SecureCookie("keep", "v1");
   const DrmCookieRecord fresh = SecureCookie("fresh", "v2");
 
-  // 1. Full 4-step success: read -> delete -> write -> read-back -> Open -> Activate.
+  // 1. Full 4-step success: read -> delete -> write -> read-back -> Open -> Activate,
+  // including pre-open Navigate/Reload(true) not polluting unsupported_used (P2-7) and
+  // same-drain premature OnSurfaceActivated/OnSurfaceNavigationState dropped (P2-3).
   {
     CookieSurfaceLog log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
-                               with_cookies);
-    DrmContainerCreateParams p = MacParams(20, ProfileStorage("p"));
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 20, ProfileStorage("p"));
     p.initial_cookies = {keep, fresh};
     p.initially_muted = false;
     check(host.Attach(&g_parent, p, &d), "attached");
@@ -1090,49 +1149,69 @@ void TestInitialCookieReconciliation() {
     check(d.heard.empty() && log.deletes.empty(),
           "premature activate, pre-open nav state, and wrong req_id ignored");
 
-    // Pre-open mute/bounds/zoom changes: no kZoom/kReload command before Open;
-    // mute and corner_radius go into Open, zoom replays immediately after Open.
+    // Pre-open mute/bounds/zoom/Navigate/Reload(true) changes: no commands and no
+    // Unsupported() pollution before Open; mute & corner_radius go into Open,
+    // zoom replays immediately after Open.
     host.SetMuted(true);
     DrmContainerBounds b = p.bounds;
     b.corner_radius_dip = 12;
     host.SetBounds(b);
     host.SetZoomFactor(1.5);
+    host.Navigate("https://www.netflix.com/browse");
+    host.Reload(true);
     host.Reload(false);
-    check(log.base.Count("command ") == 0,
-          "no surface commands (including kZoom) are sent before Open");
+    check(log.base.Count("command ") == 0 && host.unsupported_used() == 0 &&
+              log.base.Count("unsupported ") == 0,
+          "no surface commands or Unsupported() pollution before Open");
 
-    // Step 1 response -> Step 2 DeleteCookies({stale}).
-    host.OnSurfaceCookiesRead(20, log.reads[0].req_id, true, {stale, keep});
+    // Step 1 response + duplicate same req_id -> Step 2 DeleteCookies({stale}) once.
+    const uint64_t req1 = log.reads[0].req_id;
+    host.OnSurfaceCookiesRead(20, req1, true, {stale, keep});
+    host.OnSurfaceCookiesRead(20, req1, true, {stale, keep});
     log.base.Run();
     check(log.deletes.size() == 1 && log.deletes[0].cookies.size() == 1 &&
               log.deletes[0].cookies[0].name == "stale" && log.base.opens.empty(),
-          "step 2 deletes only cookies not in initial_cookies");
+          "step 2 deletes only cookies not in initial_cookies; duplicate req1 dropped");
 
-    // Step 2 response -> Step 3 WriteCookies({keep, fresh}).
-    host.OnSurfaceCookiesDeleted(20, log.deletes[0].req_id, true, {DrmCookieDeletion::kDeleted});
+    // Step 2 response + duplicate same req_id -> Step 3 WriteCookies({keep, fresh}) once.
+    const uint64_t req2 = log.deletes[0].req_id;
+    host.OnSurfaceCookiesDeleted(20, req2, true, {DrmCookieDeletion::kDeleted});
+    host.OnSurfaceCookiesDeleted(20, req2, true, {DrmCookieDeletion::kDeleted});
     log.base.Run();
     check(log.writes.size() == 1 && log.writes[0].cookies.size() == 2 && log.base.opens.empty(),
-          "step 3 writes all initial_cookies");
+          "step 3 writes all initial_cookies; duplicate req2 dropped");
 
-    // Step 3 response -> Step 4 ReadCookiesForUrl.
-    host.OnSurfaceCookiesWritten(20, log.writes[0].req_id, true,
+    // Step 3 response + duplicate same req_id -> Step 4 ReadCookiesForUrl once.
+    const uint64_t req3 = log.writes[0].req_id;
+    host.OnSurfaceCookiesWritten(20, req3, true,
+                                 {DrmCookieWrite::kWritten, DrmCookieWrite::kWritten});
+    host.OnSurfaceCookiesWritten(20, req3, true,
                                  {DrmCookieWrite::kWritten, DrmCookieWrite::kWritten});
     log.base.Run();
     check(log.reads.size() == 2 && log.reads[1].url == p.initial_url && log.base.opens.empty(),
-          "step 4 reads back cookies for initial_url");
+          "step 4 reads back cookies for initial_url; duplicate req3 dropped");
 
-    // Step 4 response -> Open (with updated mute & corner radius, empty cookies list)
-    // immediately followed by replayed kZoom=1.5 -> Activate.
-    host.OnSurfaceCookiesRead(20, log.reads[1].req_id, true, {keep, fresh});
+    // Step 4 response queued, immediately followed BEFORE drain by premature
+    // OnSurfaceActivated & OnSurfaceNavigationState (P2-3 regression test) and
+    // duplicate req4: Open runs on drain, but both premature events are dropped.
+    const uint64_t req4 = log.reads[1].req_id;
+    host.OnSurfaceCookiesRead(20, req4, true, {keep, fresh});
+    host.OnSurfaceCookiesRead(20, req4, true, {keep, fresh});
+    host.OnSurfaceActivated(20, true, "");
+    host.OnSurfaceNavigationState(20, stray);
     log.base.Run();
     const size_t n = log.base.calls.size();
     check(log.base.opens.size() == 1 && log.base.opens[0].cookies.empty() &&
               log.base.opens[0].initially_muted && log.base.opens[0].report_cookies &&
               log.base.opens[0].corner_radius_dip == 12,
-          "Open called only after step 4 passes, carrying latest mute, report_cookies, and radius");
+          "Open called once after step 4 passes, carrying latest mute, report_cookies, and radius");
     check(n >= 2 && log.base.calls[n - 2].rfind("open ", 0) == 0 &&
               log.base.calls[n - 1] == "command 5  150",
           "pending SetZoomFactor(1.5) is replayed immediately after Open");
+    check(d.heard.empty() && host.IsAlive(),
+          "premature activate and nav state queued before Open drained are dropped");
+
+    // Genuine activate & nav state after Open now succeed.
     host.OnSurfaceActivated(20, true, "");
     host.OnSurfaceNavigationState(20, stray);
     log.base.Run();
@@ -1145,10 +1224,8 @@ void TestInitialCookieReconciliation() {
   {
     CookieSurfaceLog log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
-                               with_cookies);
-    DrmContainerCreateParams p = MacParams(21, ProfileStorage("p"));
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 21, ProfileStorage("p"));
     p.initial_cookies = {keep};
     check(host.Attach(&g_parent, p, &d), "attached");
     host.OnSurfaceCookiesRead(21, log.reads[0].req_id, true, {stale, keep});
@@ -1165,10 +1242,8 @@ void TestInitialCookieReconciliation() {
   {
     CookieSurfaceLog log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
-                               with_cookies);
-    DrmContainerCreateParams p = MacParams(22, ProfileStorage("p"));
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 22, ProfileStorage("p"));
     p.initial_cookies = {keep};
     check(host.Attach(&g_parent, p, &d), "attached");
     // Empty initial store skips DeleteCookies and goes straight to WriteCookies.
@@ -1187,10 +1262,8 @@ void TestInitialCookieReconciliation() {
   {
     CookieSurfaceLog log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
-                               with_cookies);
-    DrmContainerCreateParams p = MacParams(23, ProfileStorage("p"));
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 23, ProfileStorage("p"));
     p.initial_cookies = {keep};
     check(host.Attach(&g_parent, p, &d), "attached");
     host.OnSurfaceCookiesRead(23, log.reads[0].req_id, true, {});
@@ -1210,10 +1283,8 @@ void TestInitialCookieReconciliation() {
     CookieSurfaceLog log;
     Delegate d;
     auto host = std::make_unique<DrmInvarContainerHost>(
-        std::make_unique<CookieFakeSurface>(&log),
-        DrmContainerBackend::kWebKitFairPlay,
-        with_cookies);
-    DrmContainerCreateParams p = MacParams(24, ProfileStorage("p"));
+        std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 24, ProfileStorage("p"));
     p.initial_cookies = {keep};
     check(host->Attach(&g_parent, p, &d), "attached");
     const uint64_t req1 = log.reads[0].req_id;
@@ -1235,10 +1306,8 @@ void TestInitialCookieReconciliation() {
   {
     CookieSurfaceLog log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
-                               with_cookies);
-    DrmContainerCreateParams p = MacParams(25, ProfileStorage("p"));
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 25, ProfileStorage("p"));
     p.initial_cookies = {keep};
     check(host.Attach(&g_parent, p, &d), "attached");
     DrmCookieRecord xsite = SecureCookie("x", "1");
@@ -1254,10 +1323,8 @@ void TestInitialCookieReconciliation() {
   {
     CookieSurfaceLog log;
     Delegate d;
-    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log),
-                               DrmContainerBackend::kWebKitFairPlay,
-                               with_cookies);
-    DrmContainerCreateParams p = MacParams(26, ProfileStorage("p"));
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 26, ProfileStorage("p"));
     p.initial_cookies = {keep};
     check(host.Attach(&g_parent, p, &d), "attached");
     host.OnSurfaceCookiesRead(26, log.reads[0].req_id, true, {});
@@ -1274,6 +1341,147 @@ void TestInitialCookieReconciliation() {
               d.heard.size() == 1 && d.heard[0] == "failed 26 cookie-store-unread",
           "cross-site ancestor cookie on read-back fails with cookie-store-unread");
   }
+
+  // 7. Gap 1: ok=false on initial read, delete, and write each fails activation cleanly.
+  {
+    CookieSurfaceLog log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 27, ProfileStorage("p"));
+    p.initial_cookies = {keep};
+    check(host.Attach(&g_parent, p, &d), "attached");
+    host.OnSurfaceCookiesRead(27, log.reads[0].req_id, false, {});
+    log.base.Run();
+    check(!host.IsAlive() && log.base.destroyed && log.base.opens.empty() &&
+              d.heard.size() == 1 && d.heard[0] == "failed 27 cookie-store-unread",
+          "step 1 read ok=false fails activation with cookie-store-unread");
+  }
+  {
+    CookieSurfaceLog log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 28, ProfileStorage("p"));
+    p.initial_cookies = {keep};
+    check(host.Attach(&g_parent, p, &d), "attached");
+    host.OnSurfaceCookiesRead(28, log.reads[0].req_id, true, {stale, keep});
+    log.base.Run();
+    host.OnSurfaceCookiesDeleted(28, log.deletes[0].req_id, false, {});
+    log.base.Run();
+    check(!host.IsAlive() && log.base.destroyed && log.base.opens.empty() &&
+              d.heard.size() == 1 && d.heard[0] == "failed 28 stale-cookie",
+          "step 2 delete ok=false fails activation with stale-cookie");
+  }
+  {
+    CookieSurfaceLog log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 29, ProfileStorage("p"));
+    p.initial_cookies = {keep};
+    check(host.Attach(&g_parent, p, &d), "attached");
+    host.OnSurfaceCookiesRead(29, log.reads[0].req_id, true, {});
+    log.base.Run();
+    host.OnSurfaceCookiesWritten(29, log.writes[0].req_id, false, {});
+    log.base.Run();
+    check(!host.IsAlive() && log.base.destroyed && log.base.opens.empty() &&
+              d.heard.size() == 1 && d.heard[0] == "failed 29 cookie-not-written",
+          "step 3 write ok=false fails activation with cookie-not-written");
+  }
+
+  // 8. Gap 2: Write status array length mismatch fails activation cleanly.
+  {
+    CookieSurfaceLog log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 30, ProfileStorage("p"));
+    p.initial_cookies = {keep, fresh};
+    check(host.Attach(&g_parent, p, &d), "attached");
+    host.OnSurfaceCookiesRead(30, log.reads[0].req_id, true, {});
+    log.base.Run();
+    check(log.writes.size() == 1 && log.writes[0].cookies.size() == 2, "requested 2 writes");
+    host.OnSurfaceCookiesWritten(30, log.writes[0].req_id, true, {DrmCookieWrite::kWritten});
+    log.base.Run();
+    check(!host.IsAlive() && log.base.destroyed && log.base.opens.empty() &&
+              d.heard.size() == 1 && d.heard[0] == "failed 30 cookie-not-written",
+          "write status count mismatch fails activation with cookie-not-written");
+  }
+
+  // 9. Gap 3: Empty initial_cookies and empty store skips delete & write, reads back then opens.
+  {
+    CookieSurfaceLog log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 31, ProfileStorage("p"));
+    p.initial_cookies.clear();
+    check(host.Attach(&g_parent, p, &d), "attached");
+    check(log.reads.size() == 1 && log.base.opens.empty(), "step 1 read issued");
+    host.OnSurfaceCookiesRead(31, log.reads[0].req_id, true, {});
+    log.base.Run();
+    check(log.deletes.empty() && log.writes.empty() && log.reads.size() == 2 &&
+              log.base.opens.empty(),
+          "empty initial_cookies + empty store skips delete & write, goes straight to read-back");
+    host.OnSurfaceCookiesRead(31, log.reads[1].req_id, true, {});
+    log.base.Run();
+    check(log.base.opens.size() == 1 && log.base.opens[0].cookies.empty(),
+          "Open issued after empty read-back");
+    host.OnSurfaceActivated(31, true, "");
+    log.base.Run();
+    check(d.heard.size() == 1 && d.heard[0] == "activated 31", "activates after empty reconcile");
+  }
+
+  // 10. Gap 5: OnSurfaceFailed mid-reconciliation aborts, notifies activation failure, and
+  // clears reconcile state so late cookie callbacks never trigger Open.
+  {
+    CookieSurfaceLog log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmContainerCreateParams p = ParamsFor(backend, 32, ProfileStorage("p"));
+    p.initial_cookies = {keep};
+    check(host.Attach(&g_parent, p, &d), "attached");
+    const uint64_t req1 = log.reads[0].req_id;
+    host.OnSurfaceFailed(32, DrmInvarFailure::kRendererExited);
+    log.base.Run();
+    check(!host.IsAlive() && d.heard.size() == 1 && d.heard[0] == "failed 32 renderer_exited",
+          "OnSurfaceFailed mid-reconciliation fails activation with renderer_exited");
+    host.OnSurfaceCookiesRead(32, req1, true, {});
+    log.base.Run();
+    check(log.writes.empty() && log.base.opens.empty() && d.heard.size() == 1,
+          "reconcile state cleared; late cookie callbacks dropped");
+  }
+
+  // 11. Gap 6: Re-entrant DetachAndDestroy inside activation-failure callback on a
+  // non-persistent partition runs Close -> DropPartition -> Destroy exactly once each,
+  // emits no second callback, and stays clean under ASan/UBSan.
+  {
+    CookieSurfaceLog log;
+    Delegate d;
+    DrmInvarContainerHost host(std::make_unique<CookieFakeSurface>(&log), backend, with_cookies);
+    DrmStoragePolicy non_persistent;
+    non_persistent.persistent = false;
+    non_persistent.allow_cookie_sync_from_profile = true;
+    non_persistent.allow_cookie_writeback_to_profile = false;
+    DrmContainerCreateParams p = ParamsFor(backend, 33, non_persistent);
+    p.initial_cookies = {keep};
+    check(host.Attach(&g_parent, p, &d), "attached non-persistent with reconcile");
+    check(log.reads.size() == 1 && !log.reads[0].persistent &&
+              log.reads[0].partition.rfind("zan-drm-private-", 0) == 0,
+          "non-persistent private partition enters cookie reconcile");
+    const std::string part = log.reads[0].partition;
+    d.detach_on_failed = &host;
+    host.OnSurfaceCookiesRead(33, log.reads[0].req_id, false, {});
+    log.base.Run();
+    const size_t n = log.base.calls.size();
+    check(!host.IsAlive() && log.base.destroyed && log.base.opens.empty(),
+          "failed reconcile destroys host cleanly");
+    check(log.base.Count("close") == 1 && log.base.Count("drop ") == 1 &&
+              log.base.Count("destroy") == 1,
+          "Close, DropPartition, and Destroy each run exactly once on re-entrant detach");
+    check(n >= 3 && log.base.calls[n - 3] == "close" &&
+              log.base.calls[n - 2] == "drop " + part &&
+              log.base.calls[n - 1] == "destroy",
+          "exact teardown order: Close -> DropPartition -> Destroy");
+    check(d.heard.size() == 1 && d.heard[0] == "failed 33 cookie-store-unread",
+          "single activation-failure callback with no re-entrant duplicate");
+  }
 }
 
 }  // namespace
@@ -1286,12 +1494,15 @@ int main() {
   TestFailureBeforeAndAfterActivation();
   TestCookiesStayWhereTheyBelong();
   TestMacBackendAndMasterSwitchMask();
-  TestMuteFocusAndAudibleWhenSupported();
-  TestRendererExitedDuringActivation();
   TestShortcutClassifiersAndActiveGating();
-  TestRuntimeCookieReportGating();
-  TestOpenReportCookiesReloadBypassAndHideReport();
-  TestInitialCookieReconciliation();
+  for (const DrmContainerBackend backend :
+       {DrmContainerBackend::kWebView2, DrmContainerBackend::kWebKitFairPlay}) {
+    TestMuteFocusAndAudibleWhenSupported(backend);
+    TestRendererExitedDuringActivation(backend);
+    TestRuntimeCookieReportGating(backend);
+    TestOpenReportCookiesReloadBypassAndHideReport(backend);
+    TestInitialCookieReconciliation(backend);
+  }
   std::cout << "DRM_CONTAINER_HOST_INVAR_PASS checks=" << g_checks << "\n";
   return 0;
 }
