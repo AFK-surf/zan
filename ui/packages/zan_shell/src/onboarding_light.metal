@@ -1,20 +1,17 @@
-// The opening's coloured light, for Metal: what rides the ridge as it runs up the desktop. A rainbow arc on its
-// leading edge, a soft shadow behind the arc, a broad spectral sheen that follows, and red and blue fringes on the
-// two slopes of the ridge and of the ripple after it; and (`#define PART 1`, a second pipeline over the first) the
-// motes: specks adrift over the foot of the screen, drawn in toward a point there through the hint and flung from it
-// by the shock. All of it is worked out here; nothing is sampled. The colour is
-// premultiplied: rgb is the light, alpha how much of the desktop under it gives way.
+// The opening's coloured light, for Metal. Single shader library with two entry-point pairs
+// (`vs_p0`/`fs_p0` for the arc/glow/fringes and `vs_p1`/`fs_p1` for instanced motes) so Metal
+// compiles the library once and shares it across both pipelines.
 #include <metal_stdlib>
 using namespace metal;
 
 struct U {
-  float4 time;   // seconds into the hint, seconds into the shock, shock begun, how much still shows
-  float4 gain;   // rainbow, fringe, ripple fringe, the arc's radius at its largest (screen heights)
-  float4 ridge;  // how far up the ridge runs, its width, its bow, the screen's width over its height
-  float4 motes;  // how long the hint lasts (s), how strong they are, how big, how many are born a second
-  float4 more;   // how soft the arc is, -, -, -
-  float4 glow_at;   // the three glows: how far down the screen each one's middle is (screen heights)
-  float4 glow_lit;  // how strong each is
+  float4 p0;       // wide, show, radius, inv_radius
+  float4 p1;       // centre_y, inv_hw, inv_hw32, arc_color_scale
+  float4 p2;       // haze_scale, s_centre_y, s_scale, inv_sheen_x
+  float4 p3;       // sheen_y, sheen_scale, ridge_y0, inv_ridge_w
+  float4 p4;       // ridge_bow, ridge_scale, ring_at, ring_scale
+  float4 glow_at;  // glow_at.xyz, shock_active (1 or 0)
+  float4 glow_lit; // glow_lit.xyz, 0
 };
 
 struct VOut {
@@ -23,171 +20,112 @@ struct VOut {
   float4 tint;
 };
 
-// The opening's one spring (mass 2, damping 50, stiffness 300), begun at `begin` and run at `pace`.
-static float ca(float t, float begin, float pace) {
-  float l = max(t-begin, 0.)*.7*pace;
-  return saturate(1.-3.*exp(-10.*l)+2.*exp(-15.*l));
-}
+struct MoteIn {
+  float4 pos_half [[attribute(0)]];
+  float4 tint [[attribute(1)]];
+};
 
-static float caLoose(float t, float begin, float pace) {
-  float l = max(t-begin, 0.)*.7*pace;
-  return 1.-exp(-3.*l)*(cos(11.87434*l)+.252646*sin(11.87434*l));
-}
-
-#if PART == 1
-// One of 2^32 evenly spread numbers in 0..1 for `seed`.
-static float chance(uint seed) {
-  uint t = seed+0x6D2B79F5u;
-  t = (t^(t>>15))*(t|1u);
-  t ^= t+(t^(t>>7))*(t|61u);
-  return float(t^(t>>14))/4294967296.;
-}
-
-// The motes: `motes.w` are born a second and each lives 5; instance `i` is the i-th of those
-// that could be alive now. Where one is follows from its birth alone: it is walked from there to now, 30 steps a
-// second, pushed off a point near the foot of the screen before the hint, drawn to it through the hint, and thrown
-// from it once the shock begins.
-vertex VOut vs_main(uint id [[vertex_id]], uint i [[instance_id]], constant U &u [[buffer(0)]]) {
+vertex VOut vs_p1(uint id [[vertex_id]], MoteIn inst [[stage_in]]) {
+  float2 corner = float2((id & 1u) ? 1.0 : -1.0, (id >= 2u) ? 1.0 : -1.0);
   VOut o;
-  o.position = float4(2., 2., 0., 1.);
-  o.uv = float2(0.);
-  o.tint = float4(0.);
-  float ht = u.time.x, st = u.time.y, on = u.time.z;
-  float begun = u.motes.x, now = ht+st;
-  float rate = u.motes.w;
-  int k = int(ceil((now-5.)*rate))+int(i);
-  float birth = float(k)/rate, age = now-birth;
-  if (age <= 0. || age >= 5.) return o;
-  float seen = ca(ht, .3, 1.2);
-  if (on > 0.) seen = (seen+(1.-seen)*ca(st, 0., 1.))*(1.-ca(st, 1.595, 1.));
-  float soft = mix(5., .25, ca(ht, .055, .5))+1.75*ca(st, .11, .616)*on;
-  float base_gain = seen*u.motes.y*u.time.w/(1.+soft*.6);
-  if (base_gain < .003) return o;
-  uint seed = uint(k)*1013904223u;
-  float2 p = float2(576.41, 1803.44)+(float2(chance(seed), chance(seed+1u))-.5)*float2(1275.12, 757.68);
-  float2 v = float2(0.);
-  float t = birth;
-  for (int n = 0; n < 76 && t < now-1e-6; n++) {
-    float dt = min(1./15., now-t);
-    float stiff = t < 0. ? -2. : (t < begun ? 2.5 : -50.);
-    float2 to = float2(554.85, 2327.08)-p;
-    float pull = stiff*max(1.-(length(to)+1e-4)/1084.16, 0.)*.16;
-    v += pull*to*dt;
-    p += v*dt;
-    t += dt;
-  }
-  float life = age/5.;
-  float alpha = life < .0486 ? life/.0486 : (life > .957 ? (1.-life)/.043 : 1.);
-  alpha *= 1.+(chance(seed+2u)-.5)*.4;
-  float lit = .38+max(1.-length(p-float2(533.29, 2348.63))/924., 0.);
-  alpha *= min(lit, 1.)*base_gain;
-  if (alpha < .004) return o;
-  float size = 20.*max(.15+(chance(seed+3u)-.5)*.5, .02)*3.08*(1.+soft*.35)*u.motes.z;
-  p.y += 94.*ca(st, 0., 1.)*on;
-  float2 corner = float2(id == 1u || id == 2u || id == 4u ? 1. : 0., id == 2u || id == 4u || id == 5u ? 1. : 0.);
-  // (the page is as tall as the screen: a size on it is that many 2556ths of the height, whatever the width)
-  float2 at = float2(p.x/1179., p.y/2556.)+(corner-.5)*max(size/2556., .0011)*float2(1./u.ridge.w, 1.);
-  o.position = float4(at.x*2.-1., 1.-at.y*2., 0., 1.);
-  o.uv = corner*2.-1.;
-  o.tint = float4((1.+(float3(chance(seed+4u), chance(seed+5u), chance(seed+6u))-.5))*lit, alpha);
+  o.position = float4(inst.pos_half.xy + corner * inst.pos_half.zw, 0.0, 1.0);
+  o.uv = corner;
+  o.tint = inst.tint;
   return o;
 }
 
-// A mote: a soft round speck.
-fragment float4 fs_main(VOut f [[stage_in]]) {
-  float a = exp(-3.6*dot(f.uv, f.uv))*f.tint.a;
-  return float4(saturate(f.tint.rgb)*a, a);
+fragment float4 fs_p1(VOut f [[stage_in]]) {
+  float a = exp(-3.6 * dot(f.uv, f.uv)) * f.tint.a;
+  return float4(saturate(f.tint.rgb) * a, a);
 }
-#else
-vertex VOut vs_main(uint id [[vertex_id]]) {
+
+vertex VOut vs_p0(uint id [[vertex_id]]) {
   float2 p = float2((id << 1) & 2, id & 2);
   VOut o;
-  o.position = float4(p*2.-1., 0., 1.);
-  o.uv = float2(p.x, 1.-p.y);
-  o.tint = float4(0.);
+  o.position = float4(p * 2.0 - 1.0, 0.0, 1.0);
+  o.uv = float2(p.x, 1.0 - p.y);
+  o.tint = float4(0.0);
   return o;
 }
 
 static float erf_of(float x) {
-  float x2 = x*x;
-  return sign(x)*sqrt(1.-exp(-x2*(1.2732395+.147*x2)/(1.+.147*x2)));
+  float x2 = x * x;
+  return sign(x) * sqrt(max(0.0, 1.0 - exp(-x2 * (1.2732395 + 0.147 * x2) / (1.0 + 0.147 * x2))));
 }
 
-// A white pill `ext` across and tall with its middle `mid` down the screen, as a Gaussian of deviation `soft` leaves
-// it (all in screen heights): how much of it is at `p`.
-static float glow(float2 p, float2 ext, float mid, float soft) {
-  float k = .70710678/soft;
-  float reach = ext.x-.3*ext.y;
-  return .25*(erf_of((reach-p.x)*k)+erf_of((reach+p.x)*k))*(erf_of((ext.y-(p.y-mid))*k)+erf_of((ext.y+(p.y-mid))*k));
+static float glow(float2 p, float reach, float ext_y, float mid, float k) {
+  return 0.25 * (erf_of((reach - p.x) * k) + erf_of((reach + p.x) * k)) *
+         (erf_of((ext_y - (p.y - mid)) * k) + erf_of((ext_y + (p.y - mid)) * k));
 }
 
-// Blue through green and yellow to red, as `t` goes 0..1.
 static float3 spectrum(float t) {
   t = saturate(t);
-  float3 blue = float3(.16,.30,1.), green = float3(.20,.95,.55), gold = float3(1.,.86,.22), red = float3(1.,.22,.12);
-  float3 c = mix(blue, green, smoothstep(0., .36, t));
-  c = mix(c, gold, smoothstep(.30, .62, t));
-  return mix(c, red, smoothstep(.58, 1., t));
+  float3 blue = float3(0.16, 0.30, 1.0), green = float3(0.20, 0.95, 0.55), gold = float3(1.0, 0.86, 0.22), red = float3(1.0, 0.22, 0.12);
+  float3 c = mix(blue, green, smoothstep(0.0, 0.36, t));
+  c = mix(c, gold, smoothstep(0.30, 0.62, t));
+  return mix(c, red, smoothstep(0.58, 1.0, t));
 }
 
-fragment float4 fs_main(VOut f [[stage_in]], constant U &u [[buffer(0)]]) {
-  float st = u.time.y, on = u.time.z;
-  float3 light = float3(0.);
-  float dark = 0.;
-
-  // The screen in its own heights: across from the middle, and down from the top.
-  float wide = u.ridge.w;
-  float2 p = float2((f.uv.x-.5)*wide, f.uv.y);
-  float grow = ca(st, .105, 1.)*on;
-  float out = ca(st, .15, .652)*on;
-  float soften = ca(st, .25, 1.)*on;
-
-  // The arc: part of a ring that swells from under the foot of the screen, its top climbing a quarter of the way up.
-  // A phone shows so little of the ring that it reads as nearly level; over a screen this wide its bow shows whole.
-  float radius = mix(.16, u.gain.w, grow);
-  float2 centre = float2(0., mix(1.022, .746, grow)+radius);
-  float2 from = p-centre;
-  float d = length(from)-radius;
-  float ends = (1.-smoothstep(.62, .97, abs(from.x)/radius))*step(from.y, 0.);
-  float half_width = mix(.010, .019, soften)*u.more.x;
-  float band = exp(-(d/half_width)*(d/half_width))*ends;
-  float halo = .30*exp(-(d/(half_width*3.2))*(d/(half_width*3.2)))*ends;
-  float haze = .06*exp(-((d+.05)/.08)*((d+.05)/.08))*ends;
-  // (red leads, on the outside of the ring; blue trails)
-  float3 hue = spectrum(.5+.5*d/half_width);
-  light += (hue*(band+halo)*mix(.78, .52, soften)+haze)*(1.-out)*on*u.gain.x;
-
-  // Its shadow: the same ring, a little behind and far softer.
-  float2 sfrom = p-float2(0., mix(1.022, .640, ca(st, .105, 1.044)*on)+radius+.03);
-  float sd = length(sfrom)-radius;
-  dark += .30*exp(-(sd/.07)*(sd/.07))*(1.-smoothstep(.75, 1.1, abs(sfrom.x)/radius))*step(sfrom.y, 0.)*(1.-out)*on*u.gain.x;
-
-  // The sheen: a wide low mound of colour, blue on top, gold through the middle, red beneath.
-  float2 hp = float2(p.x/(.62*wide), (p.y-mix(.702, .486, ca(st, .26, 1.)*on))/.105);
-  float mound = exp(-1.15*dot(hp, hp));
-  light += spectrum(.5+.42*hp.y)*mound*.62*.5*ca(st, .105, 1.)*on*(1.-ca(st, .315, .5)*on)*u.gain.x;
-
-  // The fringes: where the ridge bends the desktop one way the light leans red, the other way blue.
-  float x = (f.uv.x-.5)*2., y = 1.-f.uv.y;
-  float q = (y-(mix(-.18, u.ridge.x, ca(st, .105, 1.068)*on)+u.ridge.z*x*x))/u.ridge.y;
-  float bend = -2.*q*exp(-q*q)*(1.-ca(st, .105, .46)*on)*on;
-  float at = .12+.16*caLoose(st, .105, .70)*on+.035*ca(st, .105, .30)*on;
-  float rq = (y-(at+.030*x*x))/.085;
-  float ripple = -2.*rq*exp(-rq*rq)*ca(st, .105, 3.)*on;
-  float lean = bend*u.gain.y+ripple*u.gain.z;
-  light += (max(lean, 0.)*float3(1., .26, .10)+max(-lean, 0.)*float3(.10, .34, 1.))*.20;
-
-  // Light this strong would only wash out over a pale desktop: it also covers what is under it, by as much as its
-  // strongest colour, so the colour holds.
-  light = saturate(light*u.time.w);
-  float cover = .8*max(light.r, max(light.g, light.b));
-  float alpha = saturate(dark*u.time.w);
-  alpha = alpha+(1.-alpha)*cover;
-  // The glows, over all of it: one swelling at the screen's foot with the hint, a smaller one in it, and one riding
-  // up behind the ridge.
-  float g = saturate(glow(p, float2(.31*wide, .10), u.glow_at.x, .07)*u.glow_lit.x);
-  g = g+(1.-g)*saturate(glow(p, float2(.17*wide, .06), u.glow_at.y, .04)*u.glow_lit.y);
-  g = g+(1.-g)*saturate(glow(p, float2(.55*wide, .11), u.glow_at.z, .09)*u.glow_lit.z);
-  return float4(light*(1.-g)+float3(1., .984, .941)*g, alpha*(1.-g)+g);
+fragment float4 fs_p0(VOut f [[stage_in]], constant U &u [[buffer(0)]]) {
+  float wide = u.p0.x;
+  float show = u.p0.y;
+  float2 p = float2((f.uv.x - 0.5) * wide, f.uv.y);
+  float3 light = float3(0.0);
+  float dark = 0.0;
+  if (u.glow_at.w > 0.0) {
+    float radius = u.p0.z;
+    float inv_r = u.p0.w;
+    float2 from = float2(p.x, p.y - u.p1.x);
+    if (from.y <= 0.0) {
+      float ends = 1.0 - smoothstep(0.62, 0.97, abs(from.x) * inv_r);
+      if (ends > 0.0) {
+        float d = length(from) - radius;
+        float d_hw = d * u.p1.y;
+        float d_hw32 = d * u.p1.z;
+        float d_hz = (d + 0.05) * 12.5;
+        float band = exp(-d_hw * d_hw) * ends;
+        float halo = 0.30 * exp(-d_hw32 * d_hw32) * ends;
+        float haze = 0.06 * exp(-d_hz * d_hz) * ends;
+        light += spectrum(0.5 + 0.5 * d_hw) * (band + halo) * u.p1.w + haze * u.p2.x;
+      }
+    }
+    float2 sfrom = float2(p.x, p.y - u.p2.y);
+    if (sfrom.y <= 0.0) {
+      float sends = 1.0 - smoothstep(0.75, 1.1, abs(sfrom.x) * inv_r);
+      if (sends > 0.0) {
+        float sd = (length(sfrom) - radius) * (1.0 / 0.07);
+        dark += u.p2.z * exp(-sd * sd) * sends;
+      }
+    }
+    if (u.p3.y > 0.0) {
+      float2 hp = float2(p.x * u.p2.w, (p.y - u.p3.x) * (1.0 / 0.105));
+      float h2 = dot(hp, hp);
+      if (h2 < 12.0) {
+        light += spectrum(0.5 + 0.42 * hp.y) * exp(-1.15 * h2) * u.p3.y;
+      }
+    }
+    float x = (f.uv.x - 0.5) * 2.0, y = 1.0 - f.uv.y;
+    float x2 = x * x;
+    float q = (y - (u.p3.z + u.p4.x * x2)) * u.p3.w;
+    float bend = (q * q < 14.0) ? (-2.0 * q * exp(-q * q) * u.p4.y) : 0.0;
+    float rq = (y - (u.p4.z + 0.030 * x2)) * (1.0 / 0.085);
+    float ripple = (rq * rq < 14.0) ? (-2.0 * rq * exp(-rq * rq) * u.p4.w) : 0.0;
+    float lean = bend + ripple;
+    light += (max(lean, 0.0) * float3(1.0, 0.26, 0.10) + max(-lean, 0.0) * float3(0.10, 0.34, 1.0)) * 0.20;
+  }
+  light = saturate(light * show);
+  float cover = 0.8 * max(light.r, max(light.g, light.b));
+  float alpha = saturate(dark * show);
+  alpha = alpha + (1.0 - alpha) * cover;
+  float g = 0.0;
+  if (u.glow_lit.x > 0.0 && abs(p.y - u.glow_at.x) < 0.42) {
+    g = saturate(glow(p, 0.31 * wide - 0.03, 0.10, u.glow_at.x, 10.1015254) * u.glow_lit.x);
+  }
+  if (u.glow_lit.y > 0.0 && abs(p.y - u.glow_at.y) < 0.24) {
+    g = g + (1.0 - g) * saturate(glow(p, 0.17 * wide - 0.018, 0.06, u.glow_at.y, 17.6776695) * u.glow_lit.y);
+  }
+  if (u.glow_lit.z > 0.0 && abs(p.y - u.glow_at.z) < 0.52) {
+    g = g + (1.0 - g) * saturate(glow(p, 0.55 * wide - 0.033, 0.11, u.glow_at.z, 7.8567420) * u.glow_lit.z);
+  }
+  return float4(light * (1.0 - g) + float3(1.0, 0.984, 0.941) * g, alpha * (1.0 - g) + g);
 }
-#endif

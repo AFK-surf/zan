@@ -1,6 +1,8 @@
-// The opening's coloured light (onboarding_light.metal), drawn into one picture the page lays over the whole display,
-// under its scene: the rainbow arc on the ridge, its shadow, the sheen after it and the fringes on the ridge's slopes.
+// The opening's coloured light (onboarding_light.metal / onboarding_light.hlsl), drawn into one
+// picture the page lays over the whole display, under its scene: the rainbow arc on the ridge,
+// its shadow, the sheen after it, the fringes on the ridge's slopes, and the drifting motes.
 
+import "dmath"
 import "signals"
 import "ui"
 import "view"
@@ -8,12 +10,127 @@ import "view"
 let ob_light_msl : String = include_str("onboarding_light.metal")
 let ob_light_hlsl : String = include_str("onboarding_light.hlsl")
 
+let ob_light_max_motes : Int = 4096
+let ob_light_mote_stride : Int = 32
+
+fn ob_f32(x : Double) -> Double {
+  x.to_float().to_double()
+}
+
+struct ObMote {
+  k : Int
+  birth : Double
+  mut px : Double
+  mut py : Double
+  mut vx : Double
+  mut vy : Double
+  mut t : Double
+  mut n : Int
+  a_mul : Double
+  s_base : Double
+  cr : Double
+  cg : Double
+  cb : Double
+}
+
+fn ob_light_chance(seed : Int64) -> Double {
+  let mask : Int64 = 0xFFFFFFFFL
+  let mut t = (seed + 0x6D2B79F5L) & mask
+  t = ((t ^ (t >> 15)) * (t | 1L)) & mask
+  t = (t ^ ((t + (((t ^ (t >> 7)) * (t | 61L)) & mask)) & mask)) & mask
+  ((t ^ (t >> 14)) & mask).to_double() / 4294967296.0
+}
+
+fn ob_mote_make(k : Int, rate : Double) -> ObMote {
+  let mask : Int64 = 0xFFFFFFFFL
+  let seed = (k.to_int64() * 1013904223L) & mask
+  let px = 576.41 + (ob_light_chance(seed) - 0.5) * 1275.12
+  let py = 1803.44 + (ob_light_chance((seed + 1L) & mask) - 0.5) * 757.68
+  let a_mul = 1.0 + (ob_light_chance((seed + 2L) & mask) - 0.5) * 0.4
+  let s_base = 20.0 * dmath::max(0.15 + (ob_light_chance((seed + 3L) & mask) - 0.5) * 0.5, 0.02) * 3.08
+  let cr = 1.0 + (ob_light_chance((seed + 4L) & mask) - 0.5)
+  let cg = 1.0 + (ob_light_chance((seed + 5L) & mask) - 0.5)
+  let cb = 1.0 + (ob_light_chance((seed + 6L) & mask) - 0.5)
+  let birth = ob_f32(ob_f32(k.to_double()) / ob_f32(rate))
+  ObMote::{ k, birth, px, py, vx: 0.0, vy: 0.0, t: birth, n: 0, a_mul, s_base, cr, cg, cb }
+}
+
+fn ob_mote_step(px : Double, py : Double, vx : Double, vy : Double, t : Double, dt : Double, begun : Double) -> (Double, Double, Double, Double) {
+  let stiff = if t < 0.0 { -2.0 } else if t < begun { 2.5 } else { -50.0 }
+  let tox = 554.85 - px
+  let toy = 2327.08 - py
+  let dist = (tox * tox + toy * toy).sqrt()
+  let pull = stiff * dmath::max(1.0 - (dist + 0.0001) / 1084.16, 0.0) * 0.16
+  let nvx = vx + pull * tox * dt
+  let nvy = vy + pull * toy * dt
+  (px + nvx * dt, py + nvy * dt, nvx, nvy)
+}
+
+///| Evaluate one mote's `(px, py)` at `now` directly from birth using the original shader's float32 time steps.
+pub fn ob_light_mote_pos_direct(k : Int, rate : Double, now : Double, begun : Double) -> (Double, Double) {
+  let m = ob_mote_make(k, rate)
+  let mut px = m.px
+  let mut py = m.py
+  let mut vx = 0.0
+  let mut vy = 0.0
+  let mut t = m.birth
+  let mut n = 0
+  let step = ob_f32(1.0 / 15.0)
+  let now_f = ob_f32(now)
+  let begun_f = ob_f32(begun)
+  while n < 76 && t < ob_f32(now_f - 0.000001) {
+    let dt = dmath::min(step, ob_f32(now_f - t))
+    let (npx, npy, nvx, nvy) = ob_mote_step(px, py, vx, vy, t, dt, begun_f)
+    px = npx
+    py = npy
+    vx = nvx
+    vy = nvy
+    t = ob_f32(t + dt)
+    n = n + 1
+  }
+  (px, py)
+}
+
+fn ob_mote_eval_incremental(m : ObMote, now : Double, begun : Double) -> (Double, Double) {
+  let step = ob_f32(1.0 / 15.0)
+  let now_f = ob_f32(now)
+  let begun_f = ob_f32(begun)
+  let limit = ob_f32(now_f - 0.000001)
+  while m.n < 76 && ob_f32(m.t + step) <= limit {
+    let (npx, npy, nvx, nvy) = ob_mote_step(m.px, m.py, m.vx, m.vy, m.t, step, begun_f)
+    m.px = npx
+    m.py = npy
+    m.vx = nvx
+    m.vy = nvy
+    m.t = ob_f32(m.t + step)
+    m.n = m.n + 1
+  }
+  if m.n < 76 && m.t < limit {
+    let rem = dmath::min(step, ob_f32(now_f - m.t))
+    let (npx, npy, _, _) = ob_mote_step(m.px, m.py, m.vx, m.vy, m.t, rem, begun_f)
+    (npx, npy)
+  } else {
+    (m.px, m.py)
+  }
+}
+
 pub struct ObLight {
   target : ui::ShaderTarget
   block : Bytes
+  last_block : Bytes
+  mote_bytes : Bytes
+  mote_ring : Array[ObMote]
+  mut mote_ring_head : Int
+  mut mote_last_now : Double
+  mut mote_last_rate : Double
+  mut mote_last_begun : Double
+  mut has_drawn : Bool
+  mut last_vis_motes : Int
   mut pipe : Option[ui::Gpu3dPipeline]
   mut motes : Option[ui::Gpu3dPipeline]
   mut verts : Option[ui::Gpu3dBuffer]
+  mut mote_inst : Option[ui::Gpu3dBuffer]
+  mut quad_idx : Option[ui::Gpu3dBuffer]
   mut uniforms : Option[ui::Gpu3dBuffer]
 }
 
@@ -21,9 +138,26 @@ pub struct ObLight {
 pub fn ob_light(host : view::View) -> ObLight {
   let target = ui::ShaderTarget::new(768, 480)
   target.bind(host)
-  let light = ObLight::{ target, block: Bytes::new(112), pipe: None, motes: None, verts: None, uniforms: None }
+  let light = ObLight::{
+    target,
+    block: Bytes::new(112),
+    last_block: Bytes::new(112),
+    mote_bytes: Bytes::new(ob_light_max_motes * ob_light_mote_stride),
+    mote_ring: [],
+    mote_ring_head: 0,
+    mote_last_now: -1.0e9,
+    mote_last_rate: 0.0,
+    mote_last_begun: 0.0,
+    has_drawn: false,
+    last_vis_motes: -1,
+    pipe: None,
+    motes: None,
+    verts: None,
+    mote_inst: None,
+    quad_idx: None,
+    uniforms: None,
+  }
   host.owns(fn() { light.drop() })
-  // (made as the GPU says it draws 3D, and again whenever it has lost them: the surface epoch moves at both)
   host.reacts(fn() { ui::gpu_surface_epoch() }, fn(_) {
     let _ = light.build()
   }, at_start=true)
@@ -39,16 +173,22 @@ fn ObLight::drop(self : ObLight) -> Unit {
   match self.pipe { Some(p) => p.release(); None => () }
   match self.motes { Some(p) => p.release(); None => () }
   match self.verts { Some(b) => b.release(); None => () }
+  match self.mote_inst { Some(b) => b.release(); None => () }
+  match self.quad_idx { Some(b) => b.release(); None => () }
   match self.uniforms { Some(b) => b.release(); None => () }
   self.pipe = None
   self.motes = None
   self.verts = None
+  self.mote_inst = None
+  self.quad_idx = None
   self.uniforms = None
+  self.has_drawn = false
 }
 
 fn ObLight::held(self : ObLight) -> Bool {
-  guard self.pipe is Some(p) && self.motes is Some(m) && self.verts is Some(v) && self.uniforms is Some(u) else { return false }
-  p.is_alive() && m.is_alive() && v.is_alive() && u.is_alive()
+  guard self.pipe is Some(p) && self.motes is Some(m) && self.verts is Some(v) &&
+    self.mote_inst is Some(mi) && self.quad_idx is Some(qi) && self.uniforms is Some(u) else { return false }
+  p.is_alive() && m.is_alive() && v.is_alive() && mi.is_alive() && qi.is_alive() && u.is_alive()
 }
 
 fn ObLight::build(self : ObLight) -> Bool {
@@ -56,27 +196,48 @@ fn ObLight::build(self : ObLight) -> Bool {
   if self.held() { return true }
   self.drop()
   self.verts = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Vertex, Bytes::new(16))
+  self.mote_inst = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Vertex, self.mote_bytes)
+  let qib = Bytes::new(12)
+  qib.write_i32_le(0, 0 | (1 << 16))
+  qib.write_i32_le(4, 2 | (2 << 16))
+  qib.write_i32_le(8, 1 | (3 << 16))
+  self.quad_idx = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Index16, qib)
   self.uniforms = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
   self.pipe = ui::Gpu3dPipeline::new(ui::Gpu3dPipelineDesc::{
     ..ui::Gpu3dPipelineDesc::default(),
     shader: ui::Gpu3dShaderSource::per_backend(
-      msl="#define PART 0\n" + ob_light_msl,
+      msl=ob_light_msl,
+      msl_vertex_entry="vs_p0",
+      msl_fragment_entry="fs_p0",
       hlsl="#define PART 0\n" + ob_light_hlsl,
     ),
     uniform_blocks: [(0, "U")],
-    // Nothing is read from the vertex buffer: the three corners come from their index.
     vertex_layout: ui::Gpu3dVertexLayout::{ stride: 4, attrs: [] },
   })
-  self.motes = ui::Gpu3dPipeline::new(ui::Gpu3dPipelineDesc::{
-    ..ui::Gpu3dPipelineDesc::default(),
-    shader: ui::Gpu3dShaderSource::per_backend(
-      msl="#define PART 1\n" + ob_light_msl,
-      hlsl="#define PART 1\n" + ob_light_hlsl,
-    ),
-    uniform_blocks: [(0, "U")],
-    vertex_layout: ui::Gpu3dVertexLayout::{ stride: 4, attrs: [] },
-    blend_state: ui::Gpu3dBlendState::premul_alpha(),
-  })
+  self.motes = ui::Gpu3dPipeline::new(
+    ui::Gpu3dPipelineDesc::{
+      ..ui::Gpu3dPipelineDesc::default(),
+      shader: ui::Gpu3dShaderSource::per_backend(
+        msl=ob_light_msl,
+        msl_vertex_entry="vs_p1",
+        msl_fragment_entry="fs_p1",
+        hlsl="#define PART 1\n" + ob_light_hlsl,
+      ),
+      uniform_blocks: [(0, "U")],
+      blend_state: ui::Gpu3dBlendState::premul_alpha(),
+    },
+    options=Some(ui::Gpu3dPipelineOptions::{
+      ..ui::Gpu3dPipelineOptions::default(),
+      vertex_streams: [ui::Gpu3dVertexStream::{
+        stride: ob_light_mote_stride,
+        step_mode: ui::Gpu3dVertexStepMode::Instance,
+        attrs: [
+          ui::Gpu3dVertexAttr::{ location: 0, format: ui::Gpu3dVertexFormat::Float32x4, offset: 0 },
+          ui::Gpu3dVertexAttr::{ location: 1, format: ui::Gpu3dVertexFormat::Float32x4, offset: 16 },
+        ],
+      }],
+    }),
+  )
   if !self.held() {
     self.drop()
     return false
@@ -84,13 +245,99 @@ fn ObLight::build(self : ObLight) -> Bool {
   true
 }
 
+fn ObLight::pack_motes(
+  self : ObLight,
+  ht : Double, st : Double, on : Double, show : Double,
+  begun : Double, motes_gain : Double, mote_size : Double, rate : Double, wide : Double,
+) -> Int {
+  let mut seen = ob_ca(ht, 0.3, 1.2)
+  if on > 0.0 {
+    seen = (seen + (1.0 - seen) * ob_ca(st, 0.0, 1.0)) * (1.0 - ob_ca(st, 1.595, 1.0))
+  }
+  let soft = ob_mix(5.0, 0.25, ob_ca(ht, 0.055, 0.5)) + 1.75 * ob_ca(st, 0.11, 0.616) * on
+  let base_gain = seen * motes_gain * show / (1.0 + soft * 0.6)
+  if base_gain < 0.003 || rate <= 0.0 { return 0 }
+  let now = ht + st
+  let max_n = (rate * 5.0).to_int() + 2
+  let k0 = ((now - 5.0) * rate).ceil().to_int()
+  let k_end = k0 + max_n
+  if now < self.mote_last_now - 0.000001 || (rate - self.mote_last_rate).abs() > 0.000001 || (begun - self.mote_last_begun).abs() > 0.000001 {
+    self.mote_ring.clear()
+    self.mote_ring_head = 0
+  }
+  self.mote_last_now = now
+  self.mote_last_rate = rate
+  self.mote_last_begun = begun
+  while self.mote_ring_head < self.mote_ring.length() && self.mote_ring[self.mote_ring_head].k < k0 {
+    self.mote_ring_head = self.mote_ring_head + 1
+  }
+  if self.mote_ring_head > 256 {
+    let kept : Array[ObMote] = []
+    for i in self.mote_ring_head..<self.mote_ring.length() { kept.push(self.mote_ring[i]) }
+    self.mote_ring.clear()
+    for m in kept { self.mote_ring.push(m) }
+    self.mote_ring_head = 0
+  }
+  let next_k = if self.mote_ring_head < self.mote_ring.length() {
+    self.mote_ring[self.mote_ring.length() - 1].k + 1
+  } else {
+    k0
+  }
+  let start_k = if next_k > k0 { next_k } else { k0 }
+  for k in start_k..<k_end {
+    let birth = k.to_double() / rate
+    if now - birth <= 0.0 { break }
+    self.mote_ring.push(ob_mote_make(k, rate))
+  }
+  let size_scale = (1.0 + soft * 0.35) * mote_size
+  let y_shift = 94.0 * ob_ca(st, 0.0, 1.0) * on
+  let inv_wide = 1.0 / dmath::max(0.0001, wide)
+  let mut vis = 0
+  for idx in self.mote_ring_head..<self.mote_ring.length() {
+    if vis >= ob_light_max_motes { break }
+    let m = self.mote_ring[idx]
+    let age = now - m.birth
+    if age <= 0.0 || age >= 5.0 { continue }
+    let (px, py0) = ob_mote_eval_incremental(m, now, begun)
+    let life = age / 5.0
+    let mut alpha = if life < 0.0486 { life / 0.0486 } else if life > 0.957 { (1.0 - life) / 0.043 } else { 1.0 }
+    alpha = alpha * m.a_mul
+    let dx = px - 533.29
+    let dy = py0 - 2348.63
+    let lit = 0.38 + dmath::max(1.0 - (dx * dx + dy * dy).sqrt() / 924.0, 0.0)
+    alpha = alpha * dmath::min(lit, 1.0) * base_gain
+    if alpha < 0.004 { continue }
+    let sz = m.s_base * size_scale
+    let py = py0 + y_shift
+    let cx = (px / 1179.0) * 2.0 - 1.0
+    let cy = 1.0 - (py / 2556.0) * 2.0
+    let half_s = dmath::max(sz / 2556.0, 0.0011)
+    let hx = half_s * inv_wide
+    let hy = -half_s
+    if cx.abs() - hx > 1.05 || cy.abs() - half_s > 1.05 { continue }
+    let base = vis * ob_light_mote_stride
+    self.mote_bytes.write_f32_le(base, cx.to_float())
+    self.mote_bytes.write_f32_le(base + 4, cy.to_float())
+    self.mote_bytes.write_f32_le(base + 8, hx.to_float())
+    self.mote_bytes.write_f32_le(base + 12, hy.to_float())
+    self.mote_bytes.write_f32_le(base + 16, (m.cr * lit).to_float())
+    self.mote_bytes.write_f32_le(base + 20, (m.cg * lit).to_float())
+    self.mote_bytes.write_f32_le(base + 24, (m.cb * lit).to_float())
+    self.mote_bytes.write_f32_le(base + 28, alpha.to_float())
+    vis = vis + 1
+  }
+  vis
+}
+
+fn ob_bytes_eq(a : Bytes, b : Bytes, n : Int) -> Bool {
+  for i in 0..<n {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
 ///| Draw the light as it is `hint` s into the hint and `shock` s into the shock wave (0: not begun), `show` (0..1) of
-/// it. `rainbow`, `fringe`, `ripple`: how strong the arc with its sheen, and the fringes on the ridge and on the
-/// ripple behind it, are. `to`, `wide`, `bow`: the ridge's run up the screen, its width and its bow. `hint_s`: how long
-/// the hint lasts; `motes`, `mote_size`, `mote_rate`: how strong and how big the motes are and how many are born a
-/// second. `aspect`: the display's width over its height; `arc`: the rainbow's radius at its largest, in display
-/// heights; `soft`: how soft it is. `glow_at`, `glow_lit`: the three glows, how far down the screen (in its heights)
-/// each one's middle is and how strong it is.
+/// it.
 pub fn ObLight::draw(
   self : ObLight, hint : Double, shock : Double, show : Double,
   rainbow~ : Double, fringe~ : Double, ripple~ : Double, to~ : Double, wide~ : Double, bow~ : Double,
@@ -99,27 +346,75 @@ pub fn ObLight::draw(
   glow_at~ : (Double, Double, Double), glow_lit~ : (Double, Double, Double),
 ) -> Unit {
   if !self.build() { return }
-  guard self.pipe is Some(pipe) && self.motes is Some(specks) && self.verts is Some(verts) && self.uniforms is Some(uniforms) else { return }
-  let vals = [hint, shock, if shock > 0.0 { 1.0 } else { 0.0 }, show, rainbow, fringe, ripple, arc, to, wide, bow, aspect, hint_s, motes, mote_size, mote_rate, soft, 0.0, 0.0, 0.0, glow_at.0, glow_at.1, glow_at.2, 0.0, glow_lit.0, glow_lit.1, glow_lit.2, 0.0]
+  guard self.pipe is Some(pipe) && self.motes is Some(specks) && self.verts is Some(verts) &&
+    self.mote_inst is Some(mote_inst) && self.quad_idx is Some(quad_idx) && self.uniforms is Some(uniforms) else { return }
+  let on = if shock > 0.0 { 1.0 } else { 0.0 }
+  let grow = ob_ca(shock, 0.105, 1.0) * on
+  let out_fade = ob_ca(shock, 0.15, 0.652) * on
+  let soften = ob_ca(shock, 0.25, 1.0) * on
+  let radius = ob_mix(0.16, arc, grow)
+  let inv_radius = 1.0 / dmath::max(0.0001, radius)
+  let centre_y = ob_mix(1.022, 0.746, grow) + radius
+  let hw = dmath::max(0.0001, ob_mix(0.010, 0.019, soften) * soft)
+  let inv_hw = 1.0 / hw
+  let inv_hw32 = 1.0 / (hw * 3.2)
+  let arc_color_scale = ob_mix(0.78, 0.52, soften) * (1.0 - out_fade) * on * rainbow
+  let haze_scale = (1.0 - out_fade) * on * rainbow
+  let s_centre_y = ob_mix(1.022, 0.640, ob_ca(shock, 0.105, 1.044) * on) + radius + 0.03
+  let s_scale = 0.30 * (1.0 - out_fade) * on * rainbow
+  let inv_sheen_x = 1.0 / dmath::max(0.0001, 0.62 * aspect)
+  let sheen_y = ob_mix(0.702, 0.486, ob_ca(shock, 0.26, 1.0) * on)
+  let sheen_scale = 0.62 * 0.5 * ob_ca(shock, 0.105, 1.0) * on * (1.0 - ob_ca(shock, 0.315, 0.5) * on) * rainbow
+  let ridge_y0 = ob_mix(-0.18, to, ob_ca(shock, 0.105, 1.068) * on)
+  let inv_ridge_w = 1.0 / dmath::max(0.0001, wide)
+  let ridge_scale = (1.0 - ob_ca(shock, 0.105, 0.46) * on) * on * fringe
+  let ring_at = 0.12 + 0.16 * ob_ca_loose(shock, 0.105, 0.70) * on + 0.035 * ob_ca(shock, 0.105, 0.30) * on
+  let ring_scale = ob_ca(shock, 0.105, 3.0) * on * ripple
+
+  let vals = [
+    aspect, show, radius, inv_radius,
+    centre_y, inv_hw, inv_hw32, arc_color_scale,
+    haze_scale, s_centre_y, s_scale, inv_sheen_x,
+    sheen_y, sheen_scale, ridge_y0, inv_ridge_w,
+    bow, ridge_scale, ring_at, ring_scale,
+    glow_at.0, glow_at.1, glow_at.2, on,
+    glow_lit.0, glow_lit.1, glow_lit.2, 0.0,
+  ]
   for i, v in vals { self.block.write_f32_le(i * 4, v.to_float()) }
+  let vis_motes = self.pack_motes(hint, shock, on, show, hint_s, motes, mote_size, mote_rate, aspect)
+  if self.has_drawn && vis_motes == 0 && self.last_vis_motes == 0 && ob_bytes_eq(self.block, self.last_block, 112) {
+    return
+  }
   if !uniforms.update(0, self.block) { return }
-  let _ = self.target.draw_3d(ui::Gpu3dPassDesc::{
+  let draws = [ui::Gpu3dDrawCall::{
+    ..ui::Gpu3dDrawCall::default(),
+    pipeline: pipe,
+    vertex_buffers: [verts],
+    count: 3,
+    uniforms: [(0, uniforms)],
+  }]
+  if vis_motes > 0 {
+    let slice = Bytes::new(vis_motes * ob_light_mote_stride)
+    self.mote_bytes.blit_to(slice, 0, 0, vis_motes * ob_light_mote_stride)
+    if mote_inst.update(0, slice) {
+      draws.push(ui::Gpu3dDrawCall::{
+        ..ui::Gpu3dDrawCall::default(),
+        pipeline: specks,
+        vertex_buffers: [mote_inst],
+        index_buffer: Some(quad_idx),
+        count: 6,
+        instance_count: vis_motes,
+        uniforms: [(0, uniforms)],
+      })
+    }
+  }
+  if self.target.draw_3d(ui::Gpu3dPassDesc::{
     ..ui::Gpu3dPassDesc::default(),
     clear_color: Some((0.0, 0.0, 0.0, 0.0)),
-    draws: [ui::Gpu3dDrawCall::{
-      ..ui::Gpu3dDrawCall::default(),
-      pipeline: pipe,
-      vertex_buffers: [verts],
-      count: 3,
-      uniforms: [(0, uniforms)],
-    }, ui::Gpu3dDrawCall::{
-      ..ui::Gpu3dDrawCall::default(),
-      pipeline: specks,
-      vertex_buffers: [verts],
-      count: 6,
-      // (all that can be alive at once: five seconds' worth)
-      instance_count: (mote_rate * 5.0).to_int() + 2,
-      uniforms: [(0, uniforms)],
-    }],
-  })
+    draws,
+  }) {
+    self.block.blit_to(self.last_block, 0, 0, 112)
+    self.has_drawn = true
+    self.last_vis_motes = vis_motes
+  }
 }

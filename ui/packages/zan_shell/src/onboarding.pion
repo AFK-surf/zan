@@ -99,16 +99,122 @@ pub fn onboarding_opening_frame(ms : Double, t : ObTune) -> ui::WarpFrame {
   ui::WarpFrame::new(f.grid, blur=f.blur, dim=f.dim / (1.0 + s), opacity=1.0 - s * s)
 }
 
+struct ObWaveTables {
+  col_nx : Array[Double]
+  col_ny : Array[Double]
+  col_bow_x2 : Array[Double]
+  col_ring_x2 : Array[Double]
+  col_push_x : Array[Double]
+  row_y : Array[Double]
+  row_lift_k : Array[Double]
+}
+
+fn ob_wave_tables(bow : Double) -> ObWaveTables {
+  let band = 1243.55 / 2556.0
+  let col_nx : Array[Double] = []
+  let col_ny : Array[Double] = []
+  let col_bow_x2 : Array[Double] = []
+  let col_ring_x2 : Array[Double] = []
+  let col_push_x : Array[Double] = []
+  for c in 0..<(ob_wave_cols + 1) {
+    let u = c.to_double() / ob_wave_cols.to_double()
+    let x = (u - 0.5) * 2.0
+    let x2 = x * x
+    let nl = dmath::sqrt(0.0081 * x2 + 1.0)
+    col_nx.push(-0.09 * x / nl)
+    col_ny.push(1.0 / nl)
+    col_bow_x2.push(bow * x2)
+    col_ring_x2.push(0.030 * x2)
+    col_push_x.push(0.10 * x * x.abs())
+  }
+  let row_y : Array[Double] = []
+  let row_lift_k : Array[Double] = []
+  for r in 0..<(ob_wave_rows + 1) {
+    let v = r.to_double() / ob_wave_rows.to_double()
+    let y = 1.0 - v
+    let depth = dmath::max(0.0, dmath::min(1.0, (band - y) / band))
+    row_y.push(y)
+    row_lift_k.push(depth * ob_mix(0.25, 0.34, ob_smooth(0.75, 1.0, depth)) * band)
+  }
+  ObWaveTables::{ col_nx, col_ny, col_bow_x2, col_ring_x2, col_push_x, row_y, row_lift_k }
+}
+
+fn ob_wave_frame_with_tables(ms : Double, t : ObTune, tabs : ObWaveTables, gone~ : Double = 0.0) -> ui::WarpFrame {
+  let (ht, st) = ob_phase(ms, t)
+  let shock = if st > 0.0 { 1.0 } else { 0.0 }
+  let let_go = ob_ca(st, 0.0, 1.0) * shock
+  let lift = ob_ca(ht, 0.0, 0.10) * (1.0 - let_go) * t.of(OB_HINT_LIFT)
+  let ridge_at = ob_mix(-0.18, t.of(OB_RIDGE_TO), ob_ca(st, 0.105, 1.068) * shock)
+  let ridge_on = (1.0 - ob_ca(st, 0.105, 0.46) * shock) * shock
+  let ring_at = 0.12 + 0.16 * ob_ca_loose(st, 0.105, 0.70) * shock + 0.035 * ob_ca(st, 0.105, 0.30) * shock
+  let ring_on = ob_ca(st, 0.105, 3.0) * shock * (1.0 - gone)
+  let (bend, push, ring) = (t.of(OB_REFRACT), t.of(OB_MESH), t.of(OB_RECOIL))
+  let inv_wide = 1.0 / t.of(OB_RIDGE_W)
+  let inv_017 = 1.0 / 0.17
+  let inv_085 = 1.0 / 0.085
+  let bend_k = 0.010 * bend * ridge_on
+  let push_k = 0.0035 * push * ridge_on
+  let across_k = push * ridge_on
+  let ring_k = 0.0035 * ring * ring_on
+  let mut ci = 0
+  let mut ri = 0
+  let grid = ui::WarpGrid::from_displacement(ob_wave_cols, ob_wave_rows, fn(_u, _v) {
+    let col = ci
+    let row = ri
+    ci = ci + 1
+    if ci > ob_wave_cols {
+      ci = 0
+      ri = ri + 1
+    }
+    let mut up = tabs.row_lift_k[row] * lift
+    let mut across = 0.0
+    if ridge_on > 0.0 || ring_on > 0.0 {
+      let y = tabs.row_y[row]
+      let nx = tabs.col_nx[col]
+      let ny = tabs.col_ny[col]
+      if ridge_on > 0.0 {
+        let d = y - (ridge_at + tabs.col_bow_x2[col])
+        let q = d * inv_wide
+        let d17 = d * inv_017
+        let lens = -2.0 * q * dmath::exp(-q * q)
+        let body = dmath::exp(-d17 * d17)
+        let by = lens * bend_k + body * push_k
+        up = up + ny * by
+        across = across + nx * by - tabs.col_push_x[col] * body * across_k
+      }
+      if ring_on > 0.0 {
+        let rq = (y - (ring_at + tabs.col_ring_x2[col])) * inv_085
+        let rby = -2.0 * rq * dmath::exp(-rq * rq) * ring_k
+        up = up + ny * rby
+        across = across + nx * rby
+      }
+    }
+    (across, -up)
+  })
+  let dim_on = dmath::max(ob_ca(ht, 0.0, 0.40), ob_ca(st, 0.0, 1.10) * shock)
+  let dim = ob_mix(t.of(OB_DIM), t.of(OB_DIM_REST), ob_ca(st, 0.36, 0.50) * shock) * dim_on
+  let soft = dmath::max(0.5 * ob_ca(ht, 0.0, 0.64) * (1.0 - let_go), 0.875 * (1.0 - ob_ca(st, 0.13, 0.46) * shock) * shock)
+  ui::WarpFrame::new(grid, blur=t.of(OB_BLUR) * soft * (1.0 - gone), dim=dim, opacity=1.0)
+}
+
+fn ob_opening_frame_with_tables(ms : Double, t : ObTune, tabs : ObWaveTables) -> ui::WarpFrame {
+  let lift_at = t.of(OB_SHRINK_AT)
+  if ms <= lift_at { return ob_wave_frame_with_tables(ms, t, tabs) }
+  let s = ob_smooth(0.0, 1.0, (ms - lift_at) / t.of(OB_SHRINK_MS))
+  let f = ob_wave_frame_with_tables(ms, t, tabs, gone=s)
+  ui::WarpFrame::new(f.grid, blur=f.blur, dim=f.dim / (1.0 + s), opacity=1.0 - s * s)
+}
+
 ///| The opening over the display `wid` is on, above every window but the overlay's, in one run (a second run started
 /// over the first shows a frame of neither); None where the host cannot warp the desktop.
 pub fn onboarding_wave_play(wid : Int, t : ObTune) -> Option[ui::BackdropWarp] {
   if !ui::backdrop_warp_supported() { return None }
   let total = t.of(OB_SHRINK_AT) + t.of(OB_SHRINK_MS)
-  // (as many moments as the host takes, at most)
   let n = dmath::min(180.0, dmath::max(8.0, total / 1000.0 * 24.0)).to_int()
+  let tabs = ob_wave_tables(t.of(OB_CURVE))
   let frames : Array[ui::WarpFrame] = []
   for i in 0..<n {
-    frames.push(onboarding_opening_frame(total * i.to_double() / (n - 1).to_double(), t))
+    frames.push(ob_opening_frame_with_tables(total * i.to_double() / (n - 1).to_double(), t, tabs))
   }
   match ui::BackdropWarp::fullscreen(at_window=wid, cols=ob_wave_cols, rows=ob_wave_rows, sample_scale=0.5) {
     Some(w) => if w.play(frames, total) { Some(w) } else { w.release(); None }
