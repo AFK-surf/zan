@@ -61,6 +61,7 @@ source_set("zan_switches") {
   public = [
     "zan_frame_spacing.h",
     "zan_fullscreen_sidebar.h",
+    "zan_overlay_command_policy.h",
     "zan_switches.h",
     "zan_window_close_policy.h",
     "zan_window_min_size_policy.h",
@@ -342,7 +343,6 @@ source_set("zan") {
     "zan_omnibox_session.cc",
     "zan_omnibox_session.h",
     "zan_onboarding_policy.h",
-    "zan_overlay_command_policy.h",
     "zan_overlay_floating_policy.h",
     "zan_overlay_widget.cc",
     "zan_overlay_widget.h",

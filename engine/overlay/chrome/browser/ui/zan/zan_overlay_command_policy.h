@@ -30,6 +30,23 @@ constexpr bool ShouldDismissOverlayBeforeBrowserCommand(
          command_id != kZanIdcTabSearch;
 }
 
+// Non-reserved macOS menu shortcuts that open or retarget Zan's floating
+// overlay (Cmd+L, Cmd+Shift+A, Cmd+,, Focus Toolbar). In stock Chromium,
+// ChromeCommandDispatcherDelegate::postPerformKeyEquivalent: returns
+// kPassToMainMenu for any non-reserved command present in NSMenu, which
+// routes through -[NSMenu performKeyEquivalent:] -> _NSHighlightMenu ->
+// NSMENU_IS_THROTTLING_REPEATED_MENU_ITEM_INVOCATIONS (a ~100-180ms
+// synchronous usleep on CrBrowserMain when reopened within AppKit's ~250-300ms
+// highlight throttle window). Executing these commands directly inside
+// postPerformKeyEquivalent: preserves webpage shortcut priority while
+// eliminating the rapid-reopen stall.
+constexpr bool ShouldBypassMainMenuThrottleInPostKeyEquivalent(
+    int command_id) noexcept {
+  return command_id == kZanIdcFocusToolbar ||
+         command_id == kZanIdcFocusLocation || command_id == kZanIdcOptions ||
+         command_id == kZanIdcTabSearch;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_OVERLAY_COMMAND_POLICY_H_

@@ -148,10 +148,19 @@ index 7182077016dc6e932a039a6f0fd75f939dca50a9..557a4a1be5379f72b2a69ce46b5a9a13
          AcceleratorForCloseWindow();
    }
 diff --git a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
-index d60c0876abe85e1b05d350b942cf10560ec68891..1c41828056d82e78ce5d97040eac6ee41351ecb0 100644
+index d60c0876abe85e1b05d350b942cf10560ec68891..0d2f55dcc36050cc08b48b9361909cb994134147 100644
 --- a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
 +++ b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
-@@ -99,6 +99,7 @@ - (BOOL)eventHandledByViewsFocusManager:(NSEvent*)event
+@@ -8,6 +8,8 @@
+ #include "base/check.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/global_keyboard_shortcuts_mac.h"
++#include "chrome/browser/ui/zan/zan_overlay_command_policy.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window_host.mojom.h"
+@@ -99,6 +101,7 @@ - (BOOL)eventHandledByViewsFocusManager:(NSEvent*)event
    // Ignore new tab/window events if |event| is a key repeat to prevent
    // users from accidentally opening too many empty tabs or windows.
    if (event.isARepeat && (result.chrome_command == IDC_NEW_TAB ||
@@ -159,3 +168,23 @@ index d60c0876abe85e1b05d350b942cf10560ec68891..1c41828056d82e78ce5d97040eac6ee4
                            result.chrome_command == IDC_NEW_WINDOW ||
                            result.chrome_command == IDC_NEW_INCOGNITO_WINDOW)) {
      return ui::PerformKeyEquivalentResult::kDrop;
+@@ -166,7 +169,18 @@ - (ui::PerformKeyEquivalentResult)postPerformKeyEquivalent:(NSEvent*)event
+       // reserved. As such, we let all events with main menu keyEquivalents be
+       // handled by the main menu.
+       if (result.from_main_menu) {
+-        return ui::PerformKeyEquivalentResult::kPassToMainMenu;
++        if (!zan::IsShellEnabled() ||
++            !zan::ShouldBypassMainMenuThrottleInPostKeyEquivalent(
++                result.chrome_command)) {
++          return ui::PerformKeyEquivalentResult::kPassToMainMenu;
++        }
++        bool was_executed = false;
++        bridge->host()->ExecuteCommand(
++            result.chrome_command,
++            ui::mojom::WindowOpenDisposition::kCurrentTab,
++            /*is_before_first_responder=*/false, &was_executed);
++        return was_executed ? ui::PerformKeyEquivalentResult::kHandled
++                            : ui::PerformKeyEquivalentResult::kPassToMainMenu;
+       }
+ 
+       bool was_executed = false;

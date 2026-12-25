@@ -46,6 +46,15 @@ assert "Hide();" in exec_body
 assert "chrome::ExecuteCommand(target, command_id);" in exec_body
 assert '"zan_overlay_command_policy.h"' in build_gn
 
+# 1b. Static wiring checks for macOS postPerformKeyEquivalent NSMenu-throttle bypass (#1370).
+commands_patch = (root / "engine/patches/0003-commands.patch").read_text(encoding="utf-8")
+frame_patch = (root / "engine/patches/0004-sidebar-and-frame.patch").read_text(encoding="utf-8")
+assert "ShouldBypassMainMenuThrottleInPostKeyEquivalent(" in commands_patch
+assert "zan::IsShellEnabled()" in commands_patch
+assert "ShouldBypassMainMenuThrottleInPostKeyEquivalent(command)" in frame_patch
+assert "keyWindowIsModal" in frame_patch
+assert "chrome::IsCommandEnabled(browser, command)" in frame_patch
+
 # 2. Pure C++20 test of production CanExecuteBrowserCommand / ExecuteBrowserCommand (all platforms).
 cxx = os.environ.get("CXX", "clang++")
 with tempfile.TemporaryDirectory() as tmp:
