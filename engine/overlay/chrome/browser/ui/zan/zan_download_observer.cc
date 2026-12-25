@@ -45,32 +45,32 @@ ZanDownloadState MapDownloadState(download::DownloadItem::DownloadState state) {
   return ZanDownloadState::kInterrupted;
 }
 
-// What holds `item` back, as ZanDownloadItemView::hold has it. Keep is offered
-// where chrome://downloads gives it on one press; what that page puts behind a
-// dialog (known malware), a password or a review is left to it.
-std::string HoldOf(download::DownloadItem* item) {
-  if (item->GetInsecureDownloadStatus() == download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK) return "";
-  if (item->GetState() == download::DownloadItem::IN_PROGRESS) {
-    if (item->IsInsecure()) return "keep";
-    switch (item->GetDangerType()) {
-      case download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE:
-      case download::DOWNLOAD_DANGER_TYPE_UNCOMMON_CONTENT:
-      case download::DOWNLOAD_DANGER_TYPE_DEEP_SCANNED_FAILED:
-        return "keep";
-      case download::DOWNLOAD_DANGER_TYPE_PROMPT_FOR_SCANNING:
-      case download::DOWNLOAD_DANGER_TYPE_PROMPT_FOR_LOCAL_PASSWORD_SCANNING:
-        return "review";
-      default:
-        return item->IsDangerous() ? "review" : "";
-    }
+// What Chromium knows of `item`, for DownloadHold.
+ZanDownloadHoldFacts HoldFactsOf(download::DownloadItem* item) {
+  ZanDownloadHoldFacts facts;
+  facts.state = MapDownloadState(item->GetState());
+  facts.silent_block = item->GetInsecureDownloadStatus() == download::DownloadItem::InsecureDownloadStatus::SILENT_BLOCK;
+  facts.insecure = item->IsInsecure();
+  facts.dangerous = item->IsDangerous();
+  switch (item->GetDangerType()) {
+    case download::DOWNLOAD_DANGER_TYPE_DANGEROUS_FILE:
+    case download::DOWNLOAD_DANGER_TYPE_UNCOMMON_CONTENT:
+      facts.one_press = true;
+      break;
+    case download::DOWNLOAD_DANGER_TYPE_PROMPT_FOR_SCANNING:
+    case download::DOWNLOAD_DANGER_TYPE_PROMPT_FOR_LOCAL_PASSWORD_SCANNING:
+      facts.scan_prompt = true;
+      break;
+    default:
+      break;
   }
-  if (item->GetState() != download::DownloadItem::INTERRUPTED) return "";
-  using offline_items_collection::FailState;
-  const FailState why = DownloadItemModel(item).GetLastFailState();
-  return why == FailState::FILE_BLOCKED || why == FailState::LOCAL_DOWNLOAD_BLOCKED ||
-                 why == FailState::FILE_VIRUS_INFECTED || why == FailState::FILE_SECURITY_CHECK_FAILED
-             ? "blocked"
-             : "";
+  if (facts.state == ZanDownloadState::kInterrupted) {
+    using offline_items_collection::FailState;
+    const FailState why = DownloadItemModel(item).GetLastFailState();
+    facts.blocked = why == FailState::FILE_BLOCKED || why == FailState::LOCAL_DOWNLOAD_BLOCKED ||
+                    why == FailState::FILE_VIRUS_INFECTED || why == FailState::FILE_SECURITY_CHECK_FAILED;
+  }
+  return facts;
 }
 
 ZanDownloadItemView BuildItemView(download::DownloadItem* item, int64_t updated_ms) {
@@ -94,7 +94,7 @@ ZanDownloadItemView BuildItemView(download::DownloadItem* item, int64_t updated_
   view.can_open = (view.state == ZanDownloadState::kComplete &&
                    !item->GetFileExternallyRemoved() && item->CanOpenDownload());
   view.is_paused = item->IsPaused();
-  view.hold = HoldOf(item);
+  view.hold = DownloadHold(HoldFactsOf(item));
   if (!view.hold.empty()) {
     view.note = base::UTF16ToUTF8(
         DownloadItemModel(item, std::make_unique<DownloadUIModel::BubbleStatusTextBuilder>()).GetStatusText());
@@ -194,7 +194,7 @@ bool ZanDownloadObserver::PerformAction(std::string_view method, uint32_t id) {
   }
   if (method == "keepDownload" || method == "discardDownload") {
     const bool keep = method == "keepDownload";
-    const std::string hold = HoldOf(item);
+    const std::string_view hold = DownloadHold(HoldFactsOf(item));
     if (hold != "keep" && (keep || hold != "review")) return false;
     // (the item may be gone after either)
     DownloadItemModel model(item);

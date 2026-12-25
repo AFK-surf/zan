@@ -34,7 +34,8 @@ class ZanInvarLoader;
 // surface, drawn as a tile, its popup taking the pointer and never the focus.
 class ZanDownloadFlightWidget : public views::WidgetObserver {
  public:
-  // Whether the loaded shell library draws "download_flight" surfaces.
+  // Whether the loaded shell library draws "download_flight" surfaces, and
+  // settles a held download where the badge lands.
   static bool IsAvailable();
 
   explicit ZanDownloadFlightWidget(views::Widget* parent,

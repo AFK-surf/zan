@@ -588,6 +588,8 @@ int main(void) {
         "collapsed_icon_rail capability advertised");
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_FOLDER_DELETE_ASK) != 0,
         "folder_delete_ask capability advertised");
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_DOWNLOAD_HOLD) != 0,
+        "download_hold capability advertised");
 #if defined(__APPLE__) || defined(_WIN32)
 #if defined(_WIN32)
   Check(g_unhandled_key_fn == 0,

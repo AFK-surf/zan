@@ -74,6 +74,10 @@ extern "C" {
 // The library builds `kind = "download_flight"` surfaces (the badge a started
 // download throws from its click into the Library button).
 #define ZAN_INVAR_CAP_DOWNLOAD_FLIGHT (1u << 21)
+// The library's Downloads settle a held download (`hold` and `note` on a
+// snapshot's item, `keepDownload` / `discardDownload`). For one without it
+// Chromium's own bubble stays, which asks.
+#define ZAN_INVAR_CAP_DOWNLOAD_HOLD (1u << 23)
 
 typedef struct ZanInvarRect {
   float x;
