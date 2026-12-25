@@ -1698,3 +1698,69 @@ void TestReuseSidBeforeHostErasePausesNewInvarSurface() {
   assert(iv.serial[1] == 1 && h.surfaces_[1].flow.busy());
   assert(iv.serial[2] == 0);
 }
+
+void TestMixedVersionWebViewApiLevelGate() {
+  // Mixed-version ABI gate (ZAN_REMOTE_WITH_WEBVIEW = 11):
+  // Older UI dylib reporting level 10 must leave webview_api_getter_ unset
+  // (HasWebViewApi() == false, GetWebViewApi() == nullptr) without invoking
+  // any getter; level 11 exposes HasWebViewApi() == true with zero side
+  // effects until GetWebViewApi() lazily initializes and caches the table.
+  static int getter_calls = 0;
+  static uint32_t fake_caps = IV_WEB_CAN_SHOW;
+  static ZanWebViewApi fake_wv = {};
+  fake_wv.struct_size = sizeof(ZanWebViewApi);
+  fake_wv.abi_version = ZAN_WEBVIEW_API_V1;
+  fake_wv.capabilities = []() -> uint32_t { return fake_caps; };
+  auto ok_getter = []() -> const ZanWebViewApi* {
+    ++getter_calls;
+    return &fake_wv;
+  };
+  auto fail_getter = []() -> const ZanWebViewApi* {
+    ++getter_calls;
+    return nullptr;
+  };
+
+  ZanRemoteApi raw = {};
+  raw.webview_api = ok_getter;
+
+  // Level 10 (< ZAN_REMOTE_WITH_WEBVIEW): webview API stays invisible.
+  {
+    RemoteHost old_ui;
+    const int level = ZAN_REMOTE_WITH_WEBVIEW - 1;
+    old_ui.webview_api_getter_ =
+        (level >= ZAN_REMOTE_WITH_WEBVIEW) ? raw.webview_api : nullptr;
+    getter_calls = 0;
+    assert(!old_ui.HasWebViewApi());
+    assert(old_ui.GetWebViewApi() == nullptr);
+    assert(getter_calls == 0);
+  }
+
+  // Level 11 (== ZAN_REMOTE_WITH_WEBVIEW): zero-side-effect probe + lazy init.
+  {
+    RemoteHost new_ui;
+    const int level = ZAN_REMOTE_WITH_WEBVIEW;
+    new_ui.webview_api_getter_ =
+        (level >= ZAN_REMOTE_WITH_WEBVIEW) ? raw.webview_api : nullptr;
+    getter_calls = 0;
+    assert(new_ui.HasWebViewApi());
+    assert(getter_calls == 0);
+    assert(new_ui.GetWebViewApi() == &fake_wv);
+    assert(getter_calls == 1);
+    assert(new_ui.HasWebViewApi());
+    assert(new_ui.GetWebViewApi() == &fake_wv);
+    assert(getter_calls == 1);
+  }
+
+  // Init failure latches webview_api_init_failed_ so HasWebViewApi() turns false.
+  {
+    RemoteHost failed_ui;
+    failed_ui.webview_api_getter_ = fail_getter;
+    getter_calls = 0;
+    assert(failed_ui.HasWebViewApi());
+    assert(failed_ui.GetWebViewApi() == nullptr);
+    assert(getter_calls == 1);
+    assert(!failed_ui.HasWebViewApi());
+    assert(failed_ui.GetWebViewApi() == nullptr);
+    assert(getter_calls == 1);
+  }
+}

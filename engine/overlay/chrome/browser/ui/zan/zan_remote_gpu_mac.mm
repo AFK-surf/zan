@@ -414,6 +414,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
         (level >= ZAN_REMOTE_WITH_CAPABILITIES && api->capabilities)
             ? api->capabilities()
             : 0u;
+    webview_api_getter_ =
+        (level >= ZAN_REMOTE_WITH_WEBVIEW) ? api->webview_api : nullptr;
     if (receipts_)
       cc::SetZanFrameObserver(&RemoteHost::Submitted);
     api_ = api;
@@ -428,6 +430,23 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool split_header() const { return split_header_; }
   bool space_tip() const { return space_tip_; }
   uint32_t ui_capabilities() const { return ui_capabilities_; }
+  bool HasWebViewApi() const {
+    if (!webview_api_getter_ || webview_api_init_failed_)
+      return false;
+    if (webview_api_) {
+      return webview_api_->capabilities &&
+             (webview_api_->capabilities() & IV_WEB_CAN_SHOW) != 0;
+    }
+    return true;
+  }
+  const ZanWebViewApi* GetWebViewApi() {
+    if (!webview_api_ && !webview_api_init_failed_ && webview_api_getter_) {
+      webview_api_ = webview_api_getter_();
+      if (!webview_api_)
+        webview_api_init_failed_ = true;
+    }
+    return webview_api_;
+  }
 
   void Watch(int id, base::RepeatingClosure changed) {
     if (health_.is_tripped())
@@ -1352,6 +1371,9 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool paused_api_ = false;
   bool space_tip_ = false;
   uint32_t ui_capabilities_ = 0;
+  const ZanWebViewApi* (*webview_api_getter_)(void) = nullptr;
+  raw_ptr<const ZanWebViewApi> webview_api_ = nullptr;
+  bool webview_api_init_failed_ = false;
   bool pacing_settling_ = false;
   bool in_tick_ = false;
   bool wake_pending_ = false;
@@ -1363,7 +1385,11 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
   base::OneShotTimer timer_;
 };
+bool g_mac_remote_load_attempted = false;
+
 }  // namespace
+
+bool IsMacRemoteLoadAttempted() { return g_mac_remote_load_attempted; }
 
 ZanInvarLoader* ZanInvarLoader::Remote() {
   static base::NoDestructor<ZanInvarLoader> loader;
@@ -1382,6 +1408,7 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
   auto* loader = Remote();
   if (!loader->attempted_) {
     loader->attempted_ = true;
+    g_mac_remote_load_attempted = true;
     const auto gpu_state = QueryGpuHardwareState();
     const auto start_decision = EvaluateMacRemoteStart(
         gpu_state.hw_accel_enabled, gpu_state.uses_swiftshader);
@@ -1423,6 +1450,15 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
     }
   }
   return loader;
+}
+
+bool HasMacRemoteWebViewApi() {
+  return ZanInvarLoader::RemoteIfLoaded() && RemoteHost::Get().HasWebViewApi();
+}
+
+const ZanWebViewApi* GetMacRemoteWebViewApi() {
+  return ZanInvarLoader::RemoteIfLoaded() ? RemoteHost::Get().GetWebViewApi()
+                                          : nullptr;
 }
 
 void PrepareRemoteLayer(ZanInvarLoader* owner,

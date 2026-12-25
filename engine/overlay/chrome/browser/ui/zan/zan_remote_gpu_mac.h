@@ -3,12 +3,17 @@
 
 #include "base/functional/callback_forward.h"
 
+struct ZanWebViewApi;
+
 namespace views {
 class NativeViewHost;
 }
 
 namespace zan {
 class ZanInvarLoader;
+bool IsMacRemoteLoadAttempted();
+bool HasMacRemoteWebViewApi();
+const ZanWebViewApi* GetMacRemoteWebViewApi();
 void PrepareRemoteLayer(ZanInvarLoader* owner,
                         int id,
                         views::NativeViewHost* host,

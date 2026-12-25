@@ -3310,6 +3310,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
   }
 
   // 1. Farview Omnibox Palette (Cmd+L / Cmd+T / Address Bar click).
+  shell_ui::bind_omnibox_paste(store.overlay_query_field)
   let omni_wrap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
   let omni_panel_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
   shell_ui::build_omnibox_palette(
@@ -3376,20 +3377,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       }
       ensure_omni_session_synced()
       let comp = store.overlay_query_field.composing()
-      let (eff_now, eff_sel_a, eff_sel_b) = if !comp {
-        match shell_ui::sanitize_omnibox_field_edit(e) {
-          Some((clean_text, clean_a, clean_b)) => {
-            write_omni_field(clean_text, clean_a, clean_b)
-            if clean_text == e.was && (clean_a, clean_b) == e.was_selection {
-              return
-            }
-            (clean_text, clean_a, clean_b)
-          }
-          None => (e.now, e.selection.0, e.selection.1)
-        }
-      } else {
-        (e.now, e.selection.0, e.selection.1)
-      }
+      let (eff_now, eff_sel_a, eff_sel_b) = (e.now, e.selection.0, e.selection.1)
       let text_changed = eff_now != e.was
       let was_lo = if e.was_selection.0 <= e.was_selection.1 { e.was_selection.0 } else { e.was_selection.1 }
       let was_hi = if e.was_selection.0 <= e.was_selection.1 { e.was_selection.1 } else { e.was_selection.0 }

@@ -111,64 +111,61 @@ test "omnibox_paste: URL, wrapped URL, search query, Unicode line separators, an
   )
 }
 
-test "omnibox_paste: FieldEdit pure-newline rollback, UTF-16 CJK/emoji caret, and non-paste fallback" {
-  // Pure newline paste over selected URL rolls back to original text and selection
-  let e_nl = ui::FieldEdit::{
-    was: "https://example.com/",
-    was_selection: (0, 20),
-    now: "\r\n",
-    selection: (2, 2),
-    by: ui::FieldEditBy::Pasted,
-    removed_spans: [],
-  }
+test "omnibox_paste: bind_omnibox_paste pure-newline rollback, UTF-16 CJK/emoji caret, wrapped URL, mid-field paste, and Undo" {
+  let fld = ui::Field::new(text="https://example.com/")
+  bind_omnibox_paste(fld)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = ui::field(root, fld, max_lines=1, label="Omnibox").width(400.0)
+  }, w=440.0, h=80.0, theme=lg::ui_theme)
+  fld.focus()
+  fld.pick(0, 20)
+  t.draw()
+
+  // 1. Pure CRLF paste over selected URL is a no-op (preserves text and selection).
+  t.paste("\r\n")
+  t.draw()
   debug_assert(
-    sanitize_omnibox_field_edit(e_nl) == Some(("https://example.com/", 0, 20)),
-    "pure CRLF paste must roll back without deleting selection",
+    fld.text() == "https://example.com/" && fld.selection() == (0, 20),
+    "pure CRLF paste must preserve text and selection, got=\{fld.text()} sel=\{fld.selection().0}:\{fld.selection().1}",
   )
 
-  // UTF-16 caret accuracy with CJK (1 UTF-16 unit each) and emoji (2 UTF-16 units each)
+  // 2. Full-field wrapped URL replace joins without space, and single-step Undo restores previous URL.
+  t.paste("https://example.com/\nrandom-play/\n")
+  t.draw()
+  debug_assert(
+    fld.text() == "https://example.com/random-play/" && fld.selection() == (32, 32),
+    "wrapped URL paste must join cleanly, got=\{fld.text()} sel=\{fld.selection().0}:\{fld.selection().1}",
+  )
+  let cmd = if proto::keys_are_macos(ui::platform()) { ui::mod_cmd } else { ui::mod_ctrl }
+  t.key(ui::key_of_char('z'), mods=cmd)
+  t.draw()
+  debug_assert(
+    fld.text() == "https://example.com/",
+    "single-step Undo must restore previous URL, got=\{fld.text()}",
+  )
+
+  // 3. UTF-16 caret accuracy with CJK (1 UTF-16 unit each) and emoji (2 UTF-16 units each).
   // Prefix "你好🚀 " has UTF-16 length 2 + 2 + 1 = 5.
   // Pasted "世界\n🎉\n" sanitizes to "世界 🎉" with UTF-16 length 2 + 1 + 2 = 5 -> caret at 10.
-  let e_u16 = ui::FieldEdit::{
-    was: "你好🚀 ",
-    was_selection: (5, 5),
-    now: "你好🚀 世界\n🎉\n",
-    selection: (12, 12),
-    by: ui::FieldEditBy::Pasted,
-    removed_spans: [],
-  }
+  fld.set("你好🚀 ", caret=5)
+  t.draw()
+  t.paste("世界\n🎉\n")
+  t.draw()
   debug_assert(
-    sanitize_omnibox_field_edit(e_u16) == Some(("你好🚀 世界 🎉", 10, 10)),
-    "UTF-16 caret must stay exact across CJK and emoji surrogate pairs",
+    fld.text() == "你好🚀 世界 🎉" && fld.selection() == (10, 10),
+    "UTF-16 caret must stay exact across CJK and emoji surrogate pairs, got=\{fld.text()} sel=\{fld.selection().0}:\{fld.selection().1}",
   )
 
-  // Replacing selected URL that shares common prefix "https://" with pasted URL
-  let e_replace = ui::FieldEdit::{
-    was: "https://github.com/AFK-surf/zan",
-    was_selection: (0, 31),
-    now: "https://example.com/\nrandom-play/\n",
-    selection: (34, 34),
-    by: ui::FieldEditBy::Pasted,
-    removed_spans: [],
-  }
+  // 4. Mid-field paste preserves intentional leading space while stripping trailing newline.
+  fld.set("hello", caret=5)
+  t.draw()
+  t.paste(" world\n")
+  t.draw()
   debug_assert(
-    sanitize_omnibox_field_edit(e_replace) == Some(("https://example.com/random-play/", 32, 32)),
-    "full-field replace with shared prefix still recognizes full URL",
+    fld.text() == "hello world" && fld.selection() == (11, 11),
+    "mid-field paste must preserve leading space, got=\{fld.text()}",
   )
-
-  // Non-paste fallback (e.g. Shift+Enter) strips line breaks and keeps UTF-16 caret
-  let e_typed = ui::FieldEdit::{
-    was: "hello",
-    was_selection: (5, 5),
-    now: "hello\n",
-    selection: (6, 6),
-    by: ui::FieldEditBy::Typed,
-    removed_spans: [],
-  }
-  debug_assert(
-    sanitize_omnibox_field_edit(e_typed) == Some(("hello", 5, 5)),
-    "non-paste line break fallback strips trailing LF",
-  )
+  t.dispose()
 }
 
 test "little_zan_bar: pasting URL with trailing CRLF keeps field single-line, visible inside clip rect, and sends clean omniboxQuery" {

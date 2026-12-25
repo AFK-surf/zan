@@ -749,12 +749,12 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
                                 static_cast<int>(sizeof(u_color))) == 1);
   CHECK(ivo_gpu3d_pipeline_create(1, 1, g3d_pipe.data(), static_cast<int>(g3d_pipe.size())) == 1);
   // The device compiles the pipeline on another thread. Until its report says that it is ready, a pass
-  // with it is refused without an error, for the app to draw later.
+  // with it is refused with MB_GPU3D_ERR_WAITS (4), for the app to draw later.
   CHECK((dev_g3d_caps & IV_G3D_CAP_LATE_PIPELINES) != 0u);
   CHECK(ivo_gpu3d_pipeline_status(1) == IVO_G3D_PIPELINE_PENDING);
   CHECK(ivo_gpu3d_pass_run(1, 4, 16, 16, 0, g3d_pass.data(),
                            static_cast<int>(g3d_pass.size())) == 0);
-  CHECK(ivo_gpu3d_last_error() == 0);  // MB_GPU3D_ERR_NONE
+  CHECK(ivo_gpu3d_last_error() == 4);  // MB_GPU3D_ERR_WAITS
   CHECK(ivo_g.next_op_seq == 7u && ivo_g.unacked_ops.count == 7u && ivo_g.acked_op_seq == 0u);
 
   auto encode_v2_ops = [&](const ZanLease& lease, uint64_t first_seq,

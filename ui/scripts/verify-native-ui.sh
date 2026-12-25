@@ -216,13 +216,25 @@ if [ "$UI_PINS" != "$INST_PINS" ]; then
   exit 1
 fi
 
-# 1b. Run pure C++20 offline state machine unit tests (-Wall -Wextra -Werror).
+# 1b. Run pure C++20 offline state machine unit tests (-Wall -Wextra -Werror)
+#     and pure C11 header syntax gate for C ABI boundary headers.
 # Fail loudly if no C++20 compiler is available (never silently skip a gate).
 CXX_BIN="${CXX:-clang++}"
 if ! command -v "$CXX_BIN" >/dev/null 2>&1; then
   echo "ERROR: C++20 compiler '$CXX_BIN' not found (required for offline C++ unit tests)" >&2
   exit 1
 fi
+CC_BIN="${CC:-cc}"
+if ! command -v "$CC_BIN" >/dev/null 2>&1; then
+  echo "ERROR: C11 compiler '$CC_BIN' not found (required for C11 ABI header gate)" >&2
+  exit 1
+fi
+printf '%s\n' \
+  '#include "zan_drm_webview_api.h"' \
+  '#include "zan_remote_api.h"' \
+  'int zan_c11_abi_probe(void) { return (int)(sizeof(kZanRemoteKinds) + sizeof(ZanRemoteApi) + sizeof(ZanWebViewApi)); }' \
+  | "$CC_BIN" -x c -std=c11 -Wall -Wextra -Werror -pedantic -fsyntax-only \
+      -I"$ROOT/engine/overlay" -I"$ROOT/engine/overlay/chrome/browser/ui/zan" -
 SANITIZE_FLAGS=()
 if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
   SANITIZE_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer)

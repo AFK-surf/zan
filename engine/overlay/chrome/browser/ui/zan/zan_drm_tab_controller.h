@@ -640,6 +640,17 @@ class DrmTabController final : public DrmContainerHostDelegate {
     Apply(machine_.OnContainerActivationFailed(generation));
   }
 
+  // Periodic cookie writeback poll while the container has its page.
+  bool NeedsPeriodicCookieWriteback() const {
+    return ContainerHasPage() && host_ && host_->ReportsCookies() &&
+           host_->NeedsPeriodicCookieWriteback();
+  }
+  void PollPeriodicCookieWriteback() {
+    if (ContainerHasPage() && host_ && host_->ReportsCookies()) {
+      host_->PollPeriodicCookieWriteback();
+    }
+  }
+
   // --- DrmContainerHostDelegate -------------------------------------------
   // A host the tab should no longer have may still call until `Reconcile`
   // has destroyed it. It is not heard: the state machine knows its

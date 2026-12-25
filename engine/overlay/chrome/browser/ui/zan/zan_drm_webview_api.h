@@ -2,11 +2,16 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_DRM_WEBVIEW_API_H_
 
 // Pure C11/ObjC/C++20-compatible ABI header for Invar's standalone C web view
-// (`iv_webview.h` ABI v1, verbatim copy of AFK-surf/invar@79fb3ec92e964cbf47ad065211967304b58ba504
+// (`iv_webview.h` ABI v1, matching AFK-surf/invar@e860338298aa7c548729957d3947a5d98fff9706
 // `packages/host/native/iv_webview.h`) and Zan's `ZanWebViewApi` function table.
-// INFRA-WORKAROUND(invar): Zan ui/deps.env pinned to f239e912 (predates iv_webview.h);
-// exit: in Slice M2 when bumping INVAR_REV >= 79fb3ec9, delete fallback copy and
-// #include upstream iv_webview.h directly (+ add C11 TU & layout parity static_assert test).
+// INFRA-WORKAROUND(invar): Chromium overlay GN builds under
+// ~/zan-chromium/src/chrome/browser/ui/zan/ cannot #include
+// ui/deps/invar/packages/host/native/iv_webview.h across trees; keep this
+// verbatim C ABI mirror mechanically pinned by
+// ui/scripts/webview_abi_parity_test.c (227 sizeof/offsetof/enum/signature
+// checks + compile-time _Static_assert checks). Exit: when Chromium overlay
+// GN gains a sanctioned path to include pinned Invar C headers directly (or
+// engine build scripts sync iv_webview.h into overlay).
 // Include order: when both headers are included in one TU, #include "iv_webview.h"
 // MUST precede #include "zan_drm_webview_api.h" so `#ifndef IV_WEBVIEW_H` is skipped.
 
@@ -55,6 +60,8 @@ typedef struct {
   int32_t host_only, secure, http_only, same_site;
   double expires_unix;
   iv_web_text name, value, domain, path;
+  iv_web_text partition_site;
+  int32_t partition_cross_site_ancestor;
 } iv_web_cookie;
 
 typedef void (*iv_web_done_fn)(void *context, iv_web_request request, iv_web_result result);
@@ -64,6 +71,8 @@ typedef void (*iv_web_cookies_fn)(void *context, iv_web_request request, iv_web_
 typedef struct {
   uint32_t struct_size;
   iv_web_text name, domain, path;
+  iv_web_text partition_site;
+  int32_t partition_cross_site_ancestor;
 } iv_web_cookie_key;
 
 enum {

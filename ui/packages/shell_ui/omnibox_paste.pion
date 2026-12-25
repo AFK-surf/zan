@@ -26,33 +26,6 @@ fn op_utf16_len(s : String) -> Int {
   units
 }
 
-fn op_utf16_to_byte(s : String, u16_off : Int) -> Int {
-  if u16_off <= 0 {
-    return 0
-  }
-  let n = s.length()
-  let mut i = 0
-  let mut units = 0
-  while i < n && units < u16_off {
-    let b = s.code_unit_at(i).to_int() & 0xFF
-    let (step_b, step_u) = if b < 0x80 {
-      (1, 1)
-    } else if b < 0xE0 {
-      (2, 1)
-    } else if b < 0xF0 {
-      (3, 1)
-    } else {
-      (4, 2)
-    }
-    if units + step_u > u16_off {
-      break
-    }
-    units += step_u
-    i += step_b
-  }
-  if i > n { n } else { i }
-}
-
 fn op_linebreak_bytes_at(s : String, i : Int) -> Int {
   let n = s.length()
   if i >= n {
@@ -91,35 +64,6 @@ fn op_ws_or_lb_bytes_at(s : String, i : Int) -> Int {
     return 1
   }
   0
-}
-
-fn op_contains_linebreak(s : String) -> Bool {
-  let n = s.length()
-  let mut i = 0
-  while i < n {
-    if op_linebreak_bytes_at(s, i) > 0 {
-      return true
-    }
-    let b = s.code_unit_at(i).to_int() & 0xFF
-    i += if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
-  }
-  false
-}
-
-fn op_is_only_linebreaks(s : String) -> Bool {
-  let n = s.length()
-  if n == 0 {
-    return false
-  }
-  let mut i = 0
-  while i < n {
-    let lb = op_linebreak_bytes_at(s, i)
-    if lb <= 0 {
-      return false
-    }
-    i += lb
-  }
-  true
 }
 
 fn op_trim_edges(s : String, trim_ws : Bool) -> String {
@@ -376,63 +320,16 @@ pub fn sanitize_omnibox_text_for_paste(raw : String, whole_field~ : Bool = true)
   }
 }
 
-fn op_pasted_u16_range(e : ui::FieldEdit) -> (Int, Int) {
-  let was_lo = if e.was_selection.0 <= e.was_selection.1 { e.was_selection.0 } else { e.was_selection.1 }
-  let was_hi = if e.was_selection.0 <= e.was_selection.1 { e.was_selection.1 } else { e.was_selection.0 }
-  let was_u16 = op_utf16_len(e.was)
-  let now_u16 = op_utf16_len(e.now)
-  let suffix_u16 = was_u16 - was_hi
-  let cand_start = was_lo
-  let cand_end = now_u16 - suffix_u16
-  if cand_start >= 0 && cand_end >= cand_start && cand_end <= now_u16 {
-    let was_b_lo = op_utf16_to_byte(e.was, was_lo)
-    let was_b_hi = op_utf16_to_byte(e.was, was_hi)
-    let now_b_start = op_utf16_to_byte(e.now, cand_start)
-    let now_b_end = op_utf16_to_byte(e.now, cand_end)
-    if e.was.slice(0, was_b_lo) == e.now.slice(0, now_b_start) &&
-    e.was.slice(was_b_hi, e.was.length()) == e.now.slice(now_b_end, e.now.length()) {
-      return (cand_start, cand_end)
-    }
-  }
-  let (sp_start, _old_end, new_end) = e.span()
-  (sp_start, new_end)
-}
-
-///| Inspect a `ui::FieldEdit` on an omnibox field and return `Some((clean_text, anchor_u16, caret_u16))`
-///| whenever the edit requires sanitization or a pure-newline paste rollback.
-pub fn sanitize_omnibox_field_edit(e : ui::FieldEdit) -> Option[(String, Int, Int)] {
-  if e.by == ui::FieldEditBy::Pasted {
-    let (u16_start, u16_end) = op_pasted_u16_range(e)
-    let b_start = op_utf16_to_byte(e.now, u16_start)
-    let b_end = op_utf16_to_byte(e.now, u16_end)
-    let pasted_raw = e.now.slice(b_start, b_end)
-    if op_is_only_linebreaks(pasted_raw) {
-      return Some((e.was, e.was_selection.0, e.was_selection.1))
-    }
-    let whole_field = b_start == 0 && b_end == e.now.length()
-    let clean_chunk = sanitize_omnibox_text_for_paste(pasted_raw, whole_field=whole_field)
-    let prefix = e.now.slice(0, b_start)
-    let suffix = e.now.slice(b_end, e.now.length())
-    let next_text = prefix + clean_chunk + suffix
-    if next_text != e.now {
-      let new_caret = u16_start + op_utf16_len(clean_chunk)
-      return Some((next_text, new_caret, new_caret))
-    }
-    return None
-  }
-  // INFRA-WORKAROUND(invar): strip non-paste line breaks in max_lines=1 omnibox field until Invar upstream single-line field sanitization (AFK-surf/invar#2874) lands and ui/deps.env bumps
-  if !op_contains_linebreak(e.now) {
-    return None
-  }
-  let clean_all = sanitize_omnibox_text_for_paste(e.now, whole_field=false)
-  let max_u16 = op_utf16_len(clean_all)
-  let map_u16 = fn(pos : Int) -> Int {
-    let b_pos = op_utf16_to_byte(e.now, pos)
-    let clean_pre = sanitize_omnibox_text_for_paste(e.now.slice(0, b_pos), whole_field=false)
-    let u = op_utf16_len(clean_pre)
-    if u > max_u16 { max_u16 } else { u }
-  }
-  let new_a = map_u16(e.selection.0)
-  let new_b = if e.selection.0 == e.selection.1 { new_a } else { map_u16(e.selection.1) }
-  Some((clean_all, new_a, new_b))
+///| Attach Chromium-aligned omnibox paste sanitization to `field` via Invar's
+///| native `Field::on_paste` preprocessing hook (`AFK-surf/invar#2911`).
+///| Pure-linebreak pastes return `""`, which Invar preserves as a no-op
+///| (keeping text, selection, and undo history intact).
+pub fn bind_omnibox_paste(field : ui::Field) -> Unit {
+  field.on_paste(fn(raw : String) -> String {
+    let (a, b) = field.selection()
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    let whole_field = lo == 0 && hi == op_utf16_len(field.text())
+    sanitize_omnibox_text_for_paste(raw, whole_field=whole_field)
+  })
 }

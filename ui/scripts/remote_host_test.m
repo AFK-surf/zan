@@ -781,9 +781,19 @@ static void test_set_paused(void) {
                                 ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY |
                                     ZAN_REMOTE_DEVICE_REPORTS);
   assert(paused_level >= ZAN_REMOTE_WITH_SPACE_TIP &&
-         paused_level == ZAN_REMOTE_WITH_CAPABILITIES);
+         paused_level == ZAN_REMOTE_WITH_WEBVIEW);
   assert(api->capabilities != NULL &&
          (api->capabilities() & ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL) != 0);
+  assert(api->webview_api != NULL);
+  const ZanWebViewApi *wv = api->webview_api();
+  assert(wv != NULL && wv == api->webview_api());
+  assert(wv->struct_size == sizeof(ZanWebViewApi) &&
+         wv->abi_version == ZAN_WEBVIEW_API_V1);
+  assert(wv->capabilities != NULL && (wv->capabilities() & IV_WEB_CAN_SHOW) != 0);
+  assert(wv->store_open != NULL && wv->store_close != NULL &&
+         wv->cookies_for_url != NULL && wv->cookies_set != NULL &&
+         wv->cookies_delete != NULL && wv->create != NULL &&
+         wv->destroy != NULL);
   assert(api->set_paused != NULL);
   ZanInvarHostVtable host = {.struct_size = sizeof(host)};
   assert(api->attach("sidebar", 7, 0, &host, NULL) == 1);
@@ -807,7 +817,8 @@ static void test_set_paused(void) {
   many = 0;
   counts[1] = 0;
   counts[2] = 0;
-  puts("REMOTE_PAUSED_OK level=8, paused surface skipped, unpause wakes and ticks");
+  printf("REMOTE_PAUSED_OK level=%d, paused surface skipped, unpause wakes and ticks\n",
+         paused_level);
 }
 
 int main(int argc, char **argv) {

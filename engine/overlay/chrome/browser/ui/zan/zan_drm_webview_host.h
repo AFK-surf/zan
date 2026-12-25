@@ -49,10 +49,11 @@ inline constexpr uint32_t DrmWebViewCapabilitiesUnsupportedMask(uint64_t caps) {
 }
 
 // Effective master-switch unsupported mask for `DrmWebViewContainerHost`.
-// INFRA-WORKAROUND(invar): AFK-surf/invar@79fb3ec9 iv_web_cookie/iv_web_cookie_key omit CHIPS partition fields (reported to Invar C WebView seat, queued after invar#2885) and real macOS host is unverified; exit: clear once invar exposes partition_site/partition_cross_site_ancestor and real macOS host verifies CHIPS round-trip.
+// Keeps `kDrmInvarNoCookieReconcile` until Slice M3 verifies real macOS window
+// cookie round-trip and FairPlay playback on `sf-00`.
 inline constexpr uint32_t DrmWebViewUnsupportedMask(uint64_t caps) {
   return DrmWebViewCapabilitiesUnsupportedMask(caps) |
-         kDrmInvarNoCookieReconcile | kDrmInvarNoCookieReport;
+         kDrmInvarNoCookieReconcile;
 }
 
 namespace detail {
@@ -142,17 +143,23 @@ inline constexpr DrmHostShortcut ClassifyWebViewDrmKey(
 // Pure C++20 `DrmContainerHost` backed by Invar's standalone C web view ABI v1.
 // Ownership: `api_` and `parent_` are borrowed raw pointers; caller must keep
 // both alive until `DetachAndDestroy()` returns (detach before destroying parent).
-// Scope (M1): `CreateView` leaves `asks`/`engine_ui`/`popup` unset (default-deny
-// confirm/download/HTTP-auth/popup; evaluated on real windows in M2/M3). No OS
-// timer thread is owned here: M2 calls `FlushPendingCookieWritebackIfDue()`
-// every `kDrmCookieReportMinIntervalSec`.
+// Scope (M2): `CreateView` leaves `asks`/`engine_ui`/`popup` unset (default-deny
+// confirm/download/HTTP-auth/popup; evaluated on real windows in M3). No OS
+// timer thread is owned here: the tab helper drives `PollPeriodicCookieWriteback()`
+// every `kDrmCookieReportMinIntervalSec` while active.
 class DrmWebViewContainerHost final : public DrmContainerHost {
  public:
+  using PartitionSiteNormalizer = std::function<std::string(std::string_view)>;
+
   explicit DrmWebViewContainerHost(
       const ZanWebViewApi* api,
       DrmContainerBackend backend = DrmContainerBackend::kWebKitFairPlay,
-      std::function<int64_t()> now_sec_fn = {})
-      : api_(api), backend_(backend), now_sec_fn_(std::move(now_sec_fn)) {}
+      std::function<int64_t()> now_sec_fn = {},
+      PartitionSiteNormalizer partition_site_normalizer = {})
+      : api_(api),
+        backend_(backend),
+        now_sec_fn_(std::move(now_sec_fn)),
+        partition_site_normalizer_(std::move(partition_site_normalizer)) {}
 
   DrmWebViewContainerHost(const DrmWebViewContainerHost&) = delete;
   DrmWebViewContainerHost& operator=(const DrmWebViewContainerHost&) = delete;
@@ -332,18 +339,43 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
     return true;
   }
 
-  void FlushPendingCookieWritebackIfDue() {
+  bool NeedsPeriodicCookieWriteback() const override {
+    return storage_.allow_cookie_writeback_to_profile;
+  }
+
+  void PollPeriodicCookieWriteback() override {
     if (!attached() || phase_ != Phase::kActive ||
-        !storage_.allow_cookie_writeback_to_profile || !writeback_pending_ ||
-        writeback_req_ != 0 || writeback_pending_url_.empty()) {
+        !storage_.allow_cookie_writeback_to_profile || state_.url.empty() ||
+        writeback_req_ != 0) {
       return;
     }
-    const std::string host = detail::ExtractCookieThrottleHost(writeback_pending_url_);
+    const std::string host = detail::ExtractCookieThrottleHost(state_.url);
+    if (host.empty()) return;
     if (has_last_writeback_ && last_writeback_host_ == host) {
       const int64_t elapsed = NowMonotonicSec() - last_writeback_sec_;
       if (elapsed >= 0 && elapsed < kDrmCookieReportMinIntervalSec) return;
     }
-    const std::string url = std::move(writeback_pending_url_);
+    writeback_pending_ = false;
+    writeback_pending_url_.clear();
+    MaybeStartCookieWriteback(state_.url, /*force=*/false);
+  }
+
+  void FlushPendingCookieWritebackIfDue() {
+    if (!attached() || phase_ != Phase::kActive ||
+        !storage_.allow_cookie_writeback_to_profile || !writeback_pending_ ||
+        writeback_req_ != 0) {
+      return;
+    }
+    const std::string& target_url =
+        !state_.url.empty() ? state_.url : writeback_pending_url_;
+    if (target_url.empty()) return;
+    const std::string host = detail::ExtractCookieThrottleHost(target_url);
+    if (host.empty()) return;
+    if (has_last_writeback_ && last_writeback_host_ == host) {
+      const int64_t elapsed = NowMonotonicSec() - last_writeback_sec_;
+      if (elapsed >= 0 && elapsed < kDrmCookieReportMinIntervalSec) return;
+    }
+    const std::string url = target_url;
     writeback_pending_ = false;
     writeback_pending_url_.clear();
     MaybeStartCookieWriteback(url, /*force=*/false);
@@ -430,6 +462,28 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
     return p;
   }
 
+  std::string NormalizePartitionSite(std::string_view site) const {
+    constexpr std::string_view kHttpsPrefix = "https://";
+    if (site.size() <= kHttpsPrefix.size()) {
+      return {};
+    }
+    for (size_t i = 0; i < kHttpsPrefix.size(); ++i) {
+      if (DrmAsciiToLower(site[i]) != kHttpsPrefix[i]) {
+        return {};
+      }
+    }
+    std::string out;
+    if (partition_site_normalizer_) {
+      out = partition_site_normalizer_(site);
+    } else {
+      const std::string_view rest = site.substr(kHttpsPrefix.size());
+      const size_t end = rest.find_first_of(":/?#");
+      out.assign(end == std::string_view::npos ? rest : rest.substr(0, end));
+    }
+    for (char& ch : out) ch = DrmAsciiToLower(ch);
+    return IsCanonicalDrmDomain(out) ? out : std::string{};
+  }
+
   bool ConvertIvCookies(const iv_web_cookie* cookies, size_t count,
                         std::vector<DrmCookieRecord>* out) const {
     out->clear();
@@ -441,11 +495,28 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
       if (!c || c->struct_size < sizeof(iv_web_cookie) ||
           !IsValidIvText(c->name) || !IsValidIvText(c->value) ||
           !IsValidIvText(c->domain) || !IsValidIvText(c->path) ||
+          !IsValidIvText(c->partition_site) ||
           !std::isfinite(c->expires_unix) || c->expires_unix < 0.0 ||
           c->expires_unix > kMaxSafeUnixDouble) {
         out->clear();
         return false;
       }
+      const std::string raw_partition = FromIvText(c->partition_site);
+      std::string partition_site;
+      bool partition_cross_site_ancestor = false;
+      if (raw_partition.empty()) {
+        if (c->partition_cross_site_ancestor != 0) {
+          out->clear();
+          return false;
+        }
+      } else {
+        partition_site = NormalizePartitionSite(raw_partition);
+        if (partition_site.empty()) {
+          continue;
+        }
+        partition_cross_site_ancestor = (c->partition_cross_site_ancestor != 0);
+      }
+
       std::string domain = FromIvText(c->domain);
       if (c->host_only == 0 && !domain.empty() && domain.front() == '.') {
         domain.erase(domain.begin());
@@ -462,6 +533,8 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
       rec.same_site = FromIvSameSite(c->same_site);
       rec.expires_unix_sec = static_cast<int64_t>(c->expires_unix);
       rec.host_only = c->host_only != 0;
+      rec.partition_site = std::move(partition_site);
+      rec.partition_cross_site_ancestor = partition_cross_site_ancestor;
       out->push_back(std::move(rec));
     }
     return true;
@@ -525,16 +598,27 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
       StartCookieReadBack();
       return;
     }
-    // INFRA-WORKAROUND(invar): AFK-surf/invar@79fb3ec9 iv_web_cookie lacks CHIPS
-    // partition fields; fail closed instead of silently dropping partitions.
     for (const DrmCookieRecord& rec : to_write) {
-      if (!rec.partition_site.empty() || rec.partition_cross_site_ancestor) {
-        cookie_reconcile_->OnWritten(
-            std::vector<DrmCookieWrite>(to_write.size(), DrmCookieWrite::kNotWritten));
-        FailActivation(cookie_reconcile_->failure());
-        return;
+      if (rec.partition_site.empty()) {
+        if (rec.partition_cross_site_ancestor) {
+          cookie_reconcile_->OnWritten(
+              std::vector<DrmCookieWrite>(to_write.size(), DrmCookieWrite::kNotWritten));
+          FailActivation(cookie_reconcile_->failure());
+          return;
+        }
+      } else {
+        if (!IsCanonicalDrmDomain(rec.partition_site) ||
+            (backend_ == DrmContainerBackend::kWebKitFairPlay &&
+             rec.partition_cross_site_ancestor)) {
+          cookie_reconcile_->OnWritten(
+              std::vector<DrmCookieWrite>(to_write.size(), DrmCookieWrite::kNotWritten));
+          FailActivation(cookie_reconcile_->failure());
+          return;
+        }
       }
     }
+    std::vector<std::string> partition_storage;
+    partition_storage.reserve(to_write.size());
     std::vector<iv_web_cookie> iv_cookies;
     iv_cookies.reserve(to_write.size());
     for (const DrmCookieRecord& rec : to_write) {
@@ -549,6 +633,11 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
       c.value = ToIvText(rec.value);
       c.domain = ToIvText(rec.domain);
       c.path = ToIvText(rec.path);
+      if (!rec.partition_site.empty()) {
+        partition_storage.push_back("https://" + rec.partition_site);
+        c.partition_site = ToIvText(partition_storage.back());
+        c.partition_cross_site_ancestor = rec.partition_cross_site_ancestor ? 1 : 0;
+      }
       iv_cookies.push_back(c);
     }
     cookie_step_ = CookieStep::kWriting;
@@ -595,8 +684,18 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
       // Domain cookies need leading '.' in iv_web_cookie_key.domain (apple_webview.m).
       std::vector<std::string> domain_storage;
       domain_storage.reserve(to_del.size());
+      std::vector<std::string> partition_storage;
+      partition_storage.reserve(to_del.size());
       for (const DrmCookieRecord& rec : to_del) {
+        if (!rec.partition_site.empty() && !IsCanonicalDrmDomain(rec.partition_site)) {
+          cookie_reconcile_->OnDeleted(
+              std::vector<DrmCookieDeletion>(to_del.size(), DrmCookieDeletion::kStillThere));
+          FailActivation(cookie_reconcile_->failure());
+          return;
+        }
         domain_storage.push_back(rec.host_only ? rec.domain : ("." + rec.domain));
+        partition_storage.push_back(
+            rec.partition_site.empty() ? std::string{} : ("https://" + rec.partition_site));
       }
       std::vector<iv_web_cookie_key> keys;
       keys.reserve(to_del.size());
@@ -606,6 +705,10 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
         k.name = ToIvText(to_del[i].name);
         k.domain = ToIvText(domain_storage[i]);
         k.path = ToIvText(to_del[i].path);
+        if (!partition_storage[i].empty()) {
+          k.partition_site = ToIvText(partition_storage[i]);
+          k.partition_cross_site_ancestor = to_del[i].partition_cross_site_ancestor ? 1 : 0;
+        }
         keys.push_back(k);
       }
       cookie_step_ = CookieStep::kDeleting;
@@ -722,15 +825,28 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
     writeback_url_.clear();
     const std::string done_host = std::move(writeback_inflight_host_);
     writeback_inflight_host_.clear();
+    const bool url_moved = !state_.url.empty() && state_.url != page_url;
+    const bool pending_other_url =
+        writeback_pending_ && !writeback_pending_url_.empty() &&
+        writeback_pending_url_ != page_url;
+    const bool stale_page = url_moved || pending_other_url;
     if (result == IV_WEB_OK) {
       std::vector<DrmCookieRecord> parsed;
       if (ConvertIvCookies(cookies, count, &parsed) && AreWellFormedDrmCookies(parsed)) {
-        has_last_writeback_ = true;
-        last_writeback_host_ = done_host;
-        last_writeback_sec_ = NowMonotonicSec();
+        if (!stale_page) {
+          has_last_writeback_ = true;
+          last_writeback_host_ = done_host;
+          last_writeback_sec_ = NowMonotonicSec();
+        }
         delegate_->OnDrmCookiesChanged(page_url, std::move(parsed));
         if (!attached() || phase_ != Phase::kActive) return;
       }
+    }
+    if (stale_page && !state_.url.empty()) {
+      writeback_pending_ = false;
+      writeback_pending_url_.clear();
+      MaybeStartCookieWriteback(state_.url, /*force=*/false);
+      return;
     }
     FlushPendingCookieWritebackIfDue();
   }
@@ -866,6 +982,7 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
   ZAN_DRM_RAW_PTR_EXCLUSION const ZanWebViewApi* api_ = nullptr;
   DrmContainerBackend backend_ = DrmContainerBackend::kWebKitFairPlay;
   std::function<int64_t()> now_sec_fn_;
+  PartitionSiteNormalizer partition_site_normalizer_;
   ZAN_DRM_RAW_PTR_EXCLUSION DrmContainerHostDelegate* delegate_ = nullptr;
   ZAN_DRM_RAW_PTR_EXCLUSION void* parent_ = nullptr;
 

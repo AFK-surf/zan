@@ -14,6 +14,7 @@ namespace cc { void SetZanFrameObserver(std::nullptr_t) {} }
 struct GpuHardwareState { bool hw_accel_enabled = true, uses_swiftshader = false; };
 GpuHardwareState hardware;
 GpuHardwareState QueryGpuHardwareState() { return hardware; }
+#include "chrome/browser/ui/zan/zan_remote_api.h"
 #include "chrome/browser/ui/zan/zan_remote_flow.h"
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #define VLOG(x) if (false) std::clog
@@ -348,6 +349,9 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
     }
   };
   std::unique_ptr<Api> api_ = std::make_unique<Api>();
+  const ZanWebViewApi* (*webview_api_getter_)() = nullptr;
+  const ZanWebViewApi* webview_api_ = nullptr;
+  bool webview_api_init_failed_ = false;
   Api& api = *api_;
   struct Provider {
     int observers = 0;
@@ -559,6 +563,7 @@ int main() {
   TestWatchWaitingPausesSurface();
   TestRemountAfterHostEraseUnpausesInvarSurface();
   TestReuseSidBeforeHostErasePausesNewInvarSurface();
+  TestMixedVersionWebViewApiLevelGate();
   // Pre-show Prepare(): acquires 16ms CompositorLock, synchronously ticks &
   // dispatches GPU draw while compositor is still invisible, suppresses
   // spurious visibility dirtying on ShowInactive, avoids redundant Sync(),
@@ -716,6 +721,8 @@ if __name__ == "__main__":
                         ("struct Reply", "struct Surface"))
     structs = structs.replace(extract_braced(src, "void Shade("), "void Shade(uint8_t) {}")
     methods = "\n".join(extract_braced(src, sig) for sig in (
+        "bool HasWebViewApi(",
+        "const ZanWebViewApi* GetWebViewApi(",
         "bool SurfaceReadyToTick(",
         "void SyncPause(",
         "static void Wake(",

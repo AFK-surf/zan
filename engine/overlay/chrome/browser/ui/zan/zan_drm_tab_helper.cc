@@ -57,7 +57,10 @@
 #include "url/gurl.h"
 #include "url/origin.h"
 
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/zan/zan_drm_webview_host.h"
+#include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#elif BUILDFLAG(IS_WIN)
 #include "ui/views/widget/widget.h"
 #include "ui/views/win/hwnd_util.h"
 #endif
@@ -257,6 +260,9 @@ bool IsSystemDrmAvailable() {
   return IsWinDrmInvarCandidateAvailable(
       loader != nullptr, loader && loader->load_attempted(),
       loader && loader->is_loaded(), IsWinDrmLoaderCapsReady(loader));
+#elif BUILDFLAG(IS_MAC)
+  if (!IsMacRemoteLoadAttempted()) return true;
+  return HasMacRemoteWebViewApi();
 #else
   return false;
 #endif
@@ -332,6 +338,7 @@ ZanDrmTabHelper::~ZanDrmTabHelper() {
   CancelPendingEmeFailure();
   ClearDrmEmeObserverHost(web_contents());
   activation_timer_.Stop();
+  cookie_writeback_timer_.Stop();
   controller_.reset();
   if (GlobalCounters().helpers_alive > 0) --GlobalCounters().helpers_alive;
 }
@@ -518,6 +525,7 @@ void ZanDrmTabHelper::WebContentsDestroyed() {
   CancelPendingEmeFailure();
   ClearDrmEmeObserverHost(web_contents());
   activation_timer_.Stop();
+  cookie_writeback_timer_.Stop();
   nav_tracker_.Reset();
   if (controller_) {
     controller_->OnTabClosed();
@@ -552,6 +560,30 @@ std::unique_ptr<DrmContainerHost> ZanDrmTabHelper::CreateDrmContainerHost(
     ++counters_.containers_created;
     ++GlobalCounters().containers_created;
   }
+  return host;
+#elif BUILDFLAG(IS_MAC)
+  if (backend != DrmContainerBackend::kWebKitFairPlay) return nullptr;
+  ZanInvarLoader::ForSurface("sidebar");
+  const ZanWebViewApi* api = GetMacRemoteWebViewApi();
+  if (!api || !api->capabilities ||
+      (api->capabilities() & IV_WEB_CAN_SHOW) == 0) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&ZanDrmTabHelper::NotifyRuntimeUnavailable,
+                       weak_factory_.GetWeakPtr()));
+    return nullptr;
+  }
+  auto psl_normalizer = [](std::string_view site) -> std::string {
+    const GURL site_url(site);
+    if (!site_url.is_valid() || !site_url.SchemeIs("https")) return {};
+    return net::registry_controlled_domains::GetDomainAndRegistry(
+        site_url,
+        net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+  };
+  auto host = std::make_unique<DrmWebViewContainerHost>(
+      api, backend, std::function<int64_t()>{}, std::move(psl_normalizer));
+  ++counters_.containers_created;
+  ++GlobalCounters().containers_created;
   return host;
 #else
   (void)backend;
@@ -752,10 +784,22 @@ void ZanDrmTabHelper::OnActivationTimeoutFired(uint64_t generation) {
   ++counters_.activations_timed_out;
   if (controller_) controller_->OnDrmActivationTimeout(generation);
 }
+void ZanDrmTabHelper::OnPeriodicCookieWritebackTick() {
+  if (controller_) controller_->PollPeriodicCookieWriteback();
+}
 void ZanDrmTabHelper::RefreshSnapshot() {
   if (!controller_) return;
   snapshot_ =
       BuildDrmDisplaySnapshot(controller_->display_state(), active_prompt_);
+  if (snapshot_.in_container && controller_->NeedsPeriodicCookieWriteback()) {
+    if (!cookie_writeback_timer_.IsRunning()) {
+      cookie_writeback_timer_.Start(
+          FROM_HERE, base::Seconds(kDrmCookieReportMinIntervalSec), this,
+          &ZanDrmTabHelper::OnPeriodicCookieWritebackTick);
+    }
+  } else {
+    cookie_writeback_timer_.Stop();
+  }
   if (on_display_changed_) on_display_changed_.Run();
 }
 void MaybeAddDrmNavigationThrottle(

@@ -5,6 +5,7 @@
 
 #include "zan_diag_abi.h"
 #include "zan_invar_abi.h"
+#include "zan_drm_webview_api.h"
 
 enum {
   ZAN_REMOTE_SIDEBAR = 1u << 0,
@@ -19,13 +20,15 @@ enum {
   ZAN_REMOTE_SPLIT_HEADER = 1u << 9,
   ZAN_REMOTE_SPACE_TIP = 1u << 10,
   ZAN_REMOTE_DOWNLOAD_FLIGHT = 1u << 11,
-  // Not a surface: the host's GPU service drives `zan_gpu_v2` and returns each
-  // frame's device report through `report`. The UI may then run custom
-  // shaders, layer renders, meshes and 3D passes on the device. Both
-  // libraries of one bundle are built from one revision, so a UI library that
-  // answers ZAN_REMOTE_WITH_REPORTS is paired with a device that grants them.
-  ZAN_REMOTE_DEVICE_REPORTS = 1u << 31,
 };
+
+// Not a surface: the host's GPU service drives `zan_gpu_v2` and returns each
+// frame's device report through `report`. The UI may then run custom
+// shaders, layer renders, meshes and 3D passes on the device. Both
+// libraries of one bundle are built from one revision, so a UI library that
+// answers ZAN_REMOTE_WITH_REPORTS is paired with a device that grants them.
+// Defined as a macro rather than an enum constant for strict ISO C11 `-pedantic`.
+#define ZAN_REMOTE_DEVICE_REPORTS (1u << 31)
 
 static const struct {
   const char* name;
@@ -75,6 +78,7 @@ enum {
   ZAN_REMOTE_WITH_PAUSED = 8,
   ZAN_REMOTE_WITH_SPACE_TIP = 9,
   ZAN_REMOTE_WITH_CAPABILITIES = 10,
+  ZAN_REMOTE_WITH_WEBVIEW = 11,
 };
 
 typedef struct {
@@ -107,6 +111,9 @@ typedef struct {
   void (*set_paused)(int id, int paused);
   // Only at level >= ZAN_REMOTE_WITH_CAPABILITIES: forward UI `ZAN_INVAR_CAP_*`.
   zan_invar_capabilities_fn capabilities;
+  // Only at level >= ZAN_REMOTE_WITH_WEBVIEW: lazily initialized standalone
+  // WKWebView ABI v1 function table (NULL if initialization fails).
+  const ZanWebViewApi* (*webview_api)(void);
 } ZanRemoteApi;
 
 #endif
