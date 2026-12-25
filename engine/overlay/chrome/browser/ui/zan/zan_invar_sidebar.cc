@@ -6934,25 +6934,32 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     if (method == "createLiveFolder") {
       // Made once its feed is read, with its name and what it holds.
       const std::string* typed = params.FindString("url");
-      const GURL url = LiveFeedUrl(typed ? *typed : std::string());
+      const std::string* type = params.FindString("type");
+      const LiveSource source =
+          type && *type == "github"
+              ? LivePullRequests()
+              : LiveSource{LiveFeedUrl(typed ? *typed : std::string())};
       auto* live = ZanLiveFolders::Get(prof);
-      if (!url.is_valid() || !live) {
+      if (!source.url.is_valid() || !live) {
         Reply(reply_surface_id, req_id, false, base::Value("invalid_feed"));
         return;
       }
       const std::string* space = params.FindString("spaceId");
       live->Fetch(
-          url,
+          source,
           base::BindOnce(
               [](base::WeakPtr<ZanInvarSidebar> self, std::string profile_id,
-                 std::string space_id, GURL feed_url,
+                 std::string space_id, LiveSource source,
                  ZanSharedStore::WriteCallback done,
                  std::optional<LiveFeed> feed) {
                 if (!self) {
                   return;
                 }
                 if (!feed) {
-                  std::move(done).Run(false, 0, "invalid_feed",
+                  std::move(done).Run(false, 0,
+                                      source.github
+                                          ? "github_unavailable"
+                                          : "invalid_feed",
                                       base::DictValue());
                   return;
                 }
@@ -6962,12 +6969,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                         "folders",
                         MakeLiveFolder(
                             base::Uuid::GenerateRandomV4().AsLowercaseString(),
-                            space_id, feed_url, std::move(*feed),
+                            space_id, source, std::move(*feed),
                             base::Time::Now())),
                     reinterpret_cast<uintptr_t>(self.get()), std::move(done));
               },
               weak_factory_.GetWeakPtr(), pid,
-              space && !space->empty() ? *space : active_space_id_, url,
+              space && !space->empty() ? *space : active_space_id_, source,
               std::move(send_write_reply)));
       return;
     }
@@ -10721,6 +10728,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("setSpaceProfileV1", true);
   caps.Set("moveSpaceIntoFolderV1", true);
   caps.Set("liveFoldersV1", true);
+  caps.Set("liveFoldersGithubV1", true);
   // (reorderFavorites, releaseFavorite, addFavorite's `beforeFavoriteId`,
   // tabDragUpdate's `favoriteId`)
   caps.Set("favoritesDragV1", true);

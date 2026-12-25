@@ -8,6 +8,7 @@
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/hash/hash.h"
+#include "base/json/json_reader.h"
 #include "base/strings/escape.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
@@ -19,6 +20,8 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "content/public/browser/storage_partition.h"
 #include "net/base/net_errors.h"
+#include "net/cookies/site_for_cookies.h"
+#include "net/http/http_request_headers.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "services/data_decoder/public/cpp/data_decoder.h"
 #include "services/data_decoder/public/cpp/safe_xml_parser.h"
@@ -60,6 +63,31 @@ constexpr net::NetworkTrafficAnnotationTag kTrafficTag =
         policy_exception_justification: "Runs only for a feed the user added."
       })");
 
+constexpr net::NetworkTrafficAnnotationTag kGitHubTrafficTag =
+    net::DefineNetworkTrafficAnnotation("zan_live_folder_github_fetch", R"(
+      semantics {
+        sender: "Zan Live Folders"
+        description:
+          "Fetches the list of the user's own pull requests from github.com for "
+          "a live folder in the sidebar."
+        trigger:
+          "The user makes a live folder of GitHub pull requests or refreshes "
+          "one; then every 30 minutes while its Profile has a window open."
+        data: "A search for the user's pull requests, with github.com's cookies."
+        destination: WEBSITE
+        internal {
+          contacts { owners: "//chrome/browser/ui/zan/BUILD.gn" }
+        }
+        user_data { type: ACCESS_TOKEN }
+        last_reviewed: "2026-12-25"
+      }
+      policy {
+        cookies_allowed: YES
+        cookies_store: "user"
+        setting: "Deleting the live folder stops it."
+        policy_exception_justification: "Runs only for a folder the user added."
+      })");
+
 // All text under `element`, however deep (an Atom title may hold markup), in
 // data_decoder's tree: GetXmlElementText gives an element's first text alone.
 void AppendText(const base::Value& element, std::string* out) {
@@ -87,15 +115,19 @@ std::string ChildText(const base::Value& element, const std::string& tag) {
   return text;
 }
 
+std::string OneLine(const std::u16string& text) {
+  std::string line;
+  base::TruncateUTF8ToByteSize(
+      base::UTF16ToUTF8(base::CollapseWhitespace(
+          text, /*trim_sequences_with_line_breaks=*/true)),
+      kMaxTitleBytes, &line);
+  return line;
+}
+
 // (a feed's titles often hold HTML's own escapes, and line breaks)
 std::string ChildTitle(const base::Value& element) {
-  const std::u16string plain = base::CollapseWhitespace(
-      base::UnescapeForHTML(base::UTF8ToUTF16(ChildText(element, "title"))),
-      /*trim_sequences_with_line_breaks=*/true);
-  std::string title;
-  base::TruncateUTF8ToByteSize(base::UTF16ToUTF8(plain), kMaxTitleBytes,
-                               &title);
-  return title;
+  return OneLine(
+      base::UnescapeForHTML(base::UTF8ToUTF16(ChildText(element, "title"))));
 }
 
 // An Atom entry's page: its first `alternate` link, which one of no `rel` is.
@@ -112,11 +144,15 @@ std::string AtomLink(const base::Value& entry) {
   return std::string();
 }
 
-std::string LiveFolderFeed(const base::DictValue& folder) {
+// (of no valid address: `folder` is not a live one)
+LiveSource LiveFolderSource(const base::DictValue& folder) {
   const base::DictValue* live = folder.FindDict("live");
   const std::string* type = live ? live->FindString("type") : nullptr;
   const std::string* url = live ? live->FindString("url") : nullptr;
-  return type && *type == "rss" && url ? *url : std::string();
+  if (type && *type == "github") {
+    return LivePullRequests();
+  }
+  return {GURL(type && *type == "rss" && url ? *url : std::string())};
 }
 
 std::set<std::string> DismissedIds(const base::DictValue& folder) {
@@ -141,6 +177,10 @@ base::ListValue ToItems(const LiveEntries& found) {
     items.Append(std::move(item));
   }
   return items;
+}
+
+bool IsGitHub(const GURL& url) {
+  return IsGitHubSite(url.scheme(), url.host());
 }
 
 base::DictValue LiveState(base::Time now, bool failed) {
@@ -194,6 +234,49 @@ std::optional<LiveFeed> ReadLiveFeed(const base::Value& document,
   return feed;
 }
 
+std::optional<LiveFeed> ReadLivePullRequests(const std::string& body) {
+  std::optional<base::DictValue> page =
+      base::JSONReader::ReadDict(body, base::JSON_PARSE_RFC);
+  const base::ListValue* results =
+      page ? page->FindListByDottedPath(
+                 "payload.pullsDashboardSurfaceContentRoute.results")
+           : nullptr;
+  if (!results) {
+    return std::nullopt;
+  }
+  LiveFeed feed;
+  feed.title = "Pull Requests";
+  const GURL site = LivePullRequests().url;
+  LiveEntries found;
+  for (const base::Value& result : *results) {
+    if (found.full()) {
+      break;
+    }
+    const base::DictValue* pull = result.GetIfDict();
+    const std::string* title = pull ? pull->FindString("title") : nullptr;
+    const std::string* repo =
+        pull ? pull->FindString("repoNameWithOwner") : nullptr;
+    const std::string* link = pull ? pull->FindString("permalink") : nullptr;
+    const std::optional<int> number =
+        pull ? pull->FindInt("number") : std::nullopt;
+    const GURL url = link && !link->empty() ? site.Resolve(*link) : GURL();
+    if (!title || !repo || !number || !IsGitHub(url)) {
+      continue;
+    }
+    found.Add(LivePullEntry(*repo, *number, OneLine(base::UTF8ToUTF16(*title)),
+                            url.spec()));
+  }
+  feed.items = ToItems(found);
+  return feed;
+}
+
+LiveSource LivePullRequests() {
+  return {GURL("https://github.com/pulls?q=is%3Apr+is%3Aopen+archived%3Afalse+"
+               "sort%3Aupdated-desc+(author%3A%40me+OR+assignee%3A%40me+OR+"
+               "user-review-requested%3A%40me)"),
+          /*github=*/true};
+}
+
 GURL LiveFeedUrl(const std::string& typed) {
   std::string text;
   base::TrimWhitespaceASCII(typed, base::TRIM_ALL, &text);
@@ -204,15 +287,19 @@ GURL LiveFeedUrl(const std::string& typed) {
 
 base::DictValue MakeLiveFolder(const std::string& id,
                                const std::string& space_id,
-                               const GURL& feed_url,
+                               const LiveSource& source,
                                LiveFeed feed,
                                base::Time now) {
   base::DictValue live;
-  live.Set("type", "rss");
-  live.Set("url", feed_url.spec());
+  if (source.github) {
+    live.Set("type", "github");
+  } else {
+    live.Set("type", "rss");
+    live.Set("url", source.url.spec());
+  }
   base::DictValue folder;
   folder.Set("id", id);
-  folder.Set("name", feed.title.empty() ? std::string(feed_url.host())
+  folder.Set("name", feed.title.empty() ? std::string(source.url.host())
                                         : std::move(feed.title));
   if (!space_id.empty()) {
     folder.Set("spaceId", space_id);
@@ -261,7 +348,7 @@ base::ListValue ShownLiveItems(const base::DictValue& folder) {
 }
 
 struct ZanLiveFolders::Request {
-  GURL url;
+  LiveSource source;
   FeedCallback callback;
   std::unique_ptr<network::SimpleURLLoader> loader;
 };
@@ -303,19 +390,20 @@ void ZanLiveFolders::Sync(const base::ListValue& folders) {
   for (const base::Value& item : folders) {
     const base::DictValue* folder = item.GetIfDict();
     const std::string* id = folder ? folder->FindString("id") : nullptr;
-    const GURL url(folder ? LiveFolderFeed(*folder) : std::string());
-    if (!id || id->empty() || !url.is_valid()) {
+    const LiveSource source =
+        folder ? LiveFolderSource(*folder) : LiveSource();
+    if (!id || id->empty() || !source.url.is_valid()) {
       continue;
     }
     Folder& entry = next[*id];
-    entry.url = url;
+    entry.source = source;
     const base::DictValue* state = folder->FindDict("liveState");
     const auto was = folders_.find(*id);
     entry.run = CarriedLiveRun(
         base::Time::FromMillisecondsSinceUnixEpoch(
             state ? state->FindDouble("fetchedAt").value_or(0) : 0)
             .InMillisecondsSinceUnixEpoch(),
-        was != folders_.end() && was->second.url == url
+        was != folders_.end() && was->second.source == source
             ? std::optional<LiveFolderRun>(was->second.run)
             : std::nullopt);
   }
@@ -372,16 +460,16 @@ void ZanLiveFolders::FetchFolder(const std::string& folder_id) {
   Folder& folder = folders_[folder_id];
   folder.run = {base::Time::Now().InMillisecondsSinceUnixEpoch(),
                 /*fetching=*/true};
-  const GURL url = folder.url;
-  Fetch(url, base::BindOnce(&ZanLiveFolders::OnFetched,
-                            weak_factory_.GetWeakPtr(), folder_id, url));
+  const LiveSource source = folder.source;
+  Fetch(source, base::BindOnce(&ZanLiveFolders::OnFetched,
+                               weak_factory_.GetWeakPtr(), folder_id, source));
 }
 
 void ZanLiveFolders::OnFetched(const std::string& folder_id,
-                               const GURL& url,
+                               const LiveSource& source,
                                std::optional<LiveFeed> feed) {
   auto it = folders_.find(folder_id);
-  if (it == folders_.end() || it->second.url != url) {
+  if (it == folders_.end() || it->second.source != source) {
     return;  // Deleted, or another feed's, meanwhile.
   }
   it->second.run.fetching = false;
@@ -417,7 +505,7 @@ void ZanLiveFolders::OnFetched(const std::string& folder_id,
   FetchDue();
 }
 
-void ZanLiveFolders::Fetch(const GURL& url, FeedCallback callback) {
+void ZanLiveFolders::Fetch(const LiveSource& source, FeedCallback callback) {
   auto* partition =
       profile_ ? profile_->GetDefaultStoragePartition() : nullptr;
   auto factory =
@@ -429,16 +517,26 @@ void ZanLiveFolders::Fetch(const GURL& url, FeedCallback callback) {
     return;
   }
   auto request = std::make_unique<network::ResourceRequest>();
-  request->url = url;
-  request->credentials_mode = network::mojom::CredentialsMode::kOmit;
+  request->url = source.url;
+  if (source.github) {
+    // As the one signed in there in this Profile, as if they opened the page.
+    request->site_for_cookies = net::SiteForCookies::FromUrl(source.url);
+    request->headers.SetHeader(net::HttpRequestHeaders::kAccept,
+                               "application/json");
+  } else {
+    request->credentials_mode = network::mojom::CredentialsMode::kOmit;
+  }
   const uint64_t fetch_id = ++last_fetch_id_;
   auto& entry = requests_[fetch_id];
   entry = std::make_unique<Request>();
-  entry->url = url;
+  entry->source = source;
   entry->callback = std::move(callback);
   // (an answer that is an error has no body: nothing is read from it)
   entry->loader =
-      network::SimpleURLLoader::Create(std::move(request), kTrafficTag);
+      source.github
+          ? network::SimpleURLLoader::Create(std::move(request),
+                                             kGitHubTrafficTag)
+          : network::SimpleURLLoader::Create(std::move(request), kTrafficTag);
   entry->loader->SetTimeoutDuration(kTimeout);
   entry->loader->DownloadToString(
       factory.get(),
@@ -453,10 +551,20 @@ void ZanLiveFolders::OnBody(uint64_t fetch_id,
   if (it == requests_.end()) {
     return;
   }
+  if (it->second->source.github) {
+    std::unique_ptr<Request> request = std::move(it->second);
+    requests_.erase(it);
+    // (led elsewhere, whatever answered is not GitHub)
+    std::move(request->callback)
+        .Run(body && IsGitHub(request->loader->GetFinalURL())
+                 ? ReadLivePullRequests(*body)
+                 : std::nullopt);
+    return;
+  }
   // (links in it are relative to where it was found in the end)
   if (const GURL& found = it->second->loader->GetFinalURL();
       found.is_valid()) {
-    it->second->url = found;
+    it->second->source.url = found;
   }
   it->second->loader.reset();
   if (!body || !base::IsStringUTF8AllowingNoncharacters(*body)) {
@@ -489,7 +597,7 @@ void ZanLiveFolders::OnParsed(uint64_t fetch_id,
   std::unique_ptr<Request> request = std::move(it->second);
   requests_.erase(it);
   std::move(request->callback)
-      .Run(document ? ReadLiveFeed(*document, request->url) : std::nullopt);
+      .Run(document ? ReadLiveFeed(*document, request->source.url) : std::nullopt);
 }
 
 }  // namespace zan

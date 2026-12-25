@@ -80,6 +80,7 @@ struct ParsedHostCaps {
   set_space_profile : Bool
   move_space_into_folder : Bool
   live_folders : Bool
+  live_github : Bool
   app_menu_v2 : Bool
   boost_floating_v1 : Bool
   welcome_overlay_v1 : Bool
@@ -91,7 +92,7 @@ struct ParsedHostCaps {
 fn ParsedHostCaps::none() -> ParsedHostCaps {
   ParsedHostCaps::{
     popup: false, batch: false, batch2: false, webview_split_drag: false, update_space: false,
-    site_info_v2: false, private_window: false, dismiss: false, push: false, reorder: false, focus_sidebar: false, set_space_profile: false, move_space_into_folder: false, live_folders: false,
+    site_info_v2: false, private_window: false, dismiss: false, push: false, reorder: false, focus_sidebar: false, set_space_profile: false, move_space_into_folder: false, live_folders: false, live_github: false,
     app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, favorites_drag: false,
     space_tip_popup: false, collapsed_icon_rail: false,
   }
@@ -111,6 +112,7 @@ fn sj_host_caps(j : SnapJson) -> ParsedHostCaps {
   let mut set_space_profile = false
   let mut move_space_into_folder = false
   let mut live_folders = false
+  let mut live_github = false
   let mut dismiss = false
   let mut private_window = false
   let mut popup = false
@@ -134,6 +136,7 @@ fn sj_host_caps(j : SnapJson) -> ParsedHostCaps {
     else if sj_key_eq(j, "setSpaceProfileV1") { set_space_profile = sj_read_bool(j, false) }
     else if sj_key_eq(j, "moveSpaceIntoFolderV1") { move_space_into_folder = sj_read_bool(j, false) }
     else if sj_key_eq(j, "liveFoldersV1") { live_folders = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "liveFoldersGithubV1") { live_github = sj_read_bool(j, false) }
     else if sj_key_eq(j, "appMenuV2") { app_menu_v2 = sj_read_bool(j, false) }
     else if sj_key_eq(j, "boostFloatingV1") { boost_floating_v1 = sj_read_bool(j, false) }
     else if sj_key_eq(j, "welcomeOverlayV1") { welcome_overlay_v1 = sj_read_bool(j, false) }
@@ -144,7 +147,7 @@ fn sj_host_caps(j : SnapJson) -> ParsedHostCaps {
   }
   ParsedHostCaps::{
     popup, batch, batch2, webview_split_drag, update_space, site_info_v2, private_window, dismiss,
-    push, reorder, focus_sidebar, set_space_profile, move_space_into_folder, live_folders, app_menu_v2, boost_floating_v1, welcome_overlay_v1, favorites_drag,
+    push, reorder, focus_sidebar, set_space_profile, move_space_into_folder, live_folders, live_github, app_menu_v2, boost_floating_v1, welcome_overlay_v1, favorites_drag,
     space_tip_popup, collapsed_icon_rail,
   }
 }

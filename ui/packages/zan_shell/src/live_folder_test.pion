@@ -5,9 +5,9 @@ import "ui"
 import "view"
 
 /// The sim's snapshot with its folder live (`live`: "" for a plain one) and two entries in it.
-fn lf_snapshot(live : String, active~ : String = "s0") -> SidebarSnapshot {
+fn lf_snapshot(live : String, active~ : String = "s0", github~ : Bool = false) -> SidebarSnapshot {
   parse_snapshot_json(
-    sim_json(active=active).replace("\"hostCaps\":{", "\"hostCaps\":{\"liveFoldersV1\":true,").replace(
+    sim_json(active=active).replace("\"hostCaps\":{", "\"hostCaps\":{\"liveFoldersV1\":true,\"liveFoldersGithubV1\":\{github},").replace(
       "\"spaceId\":\"s0\",\"items\":[]",
       (if live == "" { "" } else { "\"live\":\"\{live}\"," }) + "\"spaceId\":\"s0\",\"items\":[{\"id\":\"e1\",\"title\":\"First post\",\"url\":\"https://feed.test/1\"},{\"id\":\"e2\",\"title\":\"Second post\",\"url\":\"https://feed.test/2\"}]",
     ),
@@ -126,6 +126,59 @@ test "live folder: its menu refreshes it and says a fetch that failed; an entry 
         t.run_for(300.0)
       }
     }
+    t.dispose()
+  })
+}
+
+test "live folder: New Live Folder lists its kinds where the host has GitHub's: a feed's field, or pull requests made at once" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    // (room for a card beside the menu)
+    let t = sim_tree(store, w=640.0)
+    store.apply_snapshot(lf_snapshot("", github=true))
+    let _ = sim_open(t, store, "Work", "s0")
+    debug_assert(t.query(view::Role::Button, label="New Live Folder…") is None && t.query(view::Role::Button, label="GitHub Pull Requests") is None, "no card at first")
+    t.click(view::Role::Button, label="New Live Folder")
+    t.run_for(300.0)
+    debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
+    // One card at a time; Escape closes the card, then the menu.
+    t.click(view::Role::Button, label="Search Engine")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="GitHub Pull Requests") is None, "Search Engine's card in its place")
+    t.click(view::Role::Button, label="New Live Folder")
+    t.run_for(300.0)
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "space" && t.query(view::Role::Button, label="GitHub Pull Requests") is None, "Escape: the card alone closed")
+    t.click(view::Role::Button, label="New Live Folder")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="RSS or Atom Feed…")
+    t.run_for(300.0)
+    debug_assert(store.new_folder_open.get() && store.new_folder_live.get(), "a feed's field")
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    let _ = sim_open(t, store, "Work", "s0")
+    t.click(view::Role::Button, label="New Live Folder")
+    t.run_for(300.0)
+    calls.clear()
+    t.click(view::Role::Button, label="GitHub Pull Requests")
+    t.run_for(300.0)
+    debug_assert(calls == ["createLiveFolder:{\"type\":\"github\",\"spaceId\":\"s0\"}"] && !store.new_folder_open.get() && store.context_menu_kind.get() == "", calls.join(","))
+    store.track_invoke(900L, "createLiveFolder")
+    store.handle_invoke_reply(900L, false, "\"github_unavailable\"")
+    t.run_for(100.0)
+    debug_assert(store.status_notice.get().contains("Sign in to github.com"), store.status_notice.get())
+    // Another Space's: the window goes there first.
+    let _ = sim_open(t, store, "Home", "s1")
+    t.click(view::Role::Button, label="New Live Folder")
+    t.run_for(300.0)
+    calls.clear()
+    t.click(view::Role::Button, label="GitHub Pull Requests")
+    t.run_for(300.0)
+    debug_assert(calls == [sim_go("Default", "s1")], calls.join(","))
+    sim_lands(t, store, lf_snapshot("", active="s1", github=true))
+    debug_assert(calls[calls.length() - 1] == "createLiveFolder:{\"type\":\"github\",\"spaceId\":\"s1\"}", calls.join(","))
     t.dispose()
   })
 }

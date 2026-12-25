@@ -303,6 +303,8 @@ pub struct SidebarSnapshot {
   ///| The host fills live folders from their feeds (`createLiveFolder`, `refreshLiveFolder`, `dismissLiveItem`,
   ///| hostCaps.liveFoldersV1).
   pub live_folders_capable : Bool
+  ///| It makes one of GitHub pull requests too (`createLiveFolder`'s type "github", hostCaps.liveFoldersGithubV1).
+  pub live_github_capable : Bool
   ///| The engines a Space of the Profile in use may search with (`setSpaceSearchEngine`): none on a host that has no
   ///| engine for a Space, or where a policy picks the default.
   pub search_engines : Array[SearchEngineItem]
@@ -413,7 +415,7 @@ pub struct SidebarSnapshot {
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, focus_sidebar_capable:false, set_space_profile_capable:false, space_into_folder_capable:false, live_folders_capable:false, search_engines:[], popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, focus_sidebar_capable:false, set_space_profile_capable:false, space_into_folder_capable:false, live_folders_capable:false, live_github_capable:false, search_engines:[], popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
     app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
     host_ui_action_seq: 0, host_ui_action: "",
@@ -1365,6 +1367,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut set_space_profile_capable = false
   let mut space_into_folder_capable = false
   let mut live_folders_capable = false
+  let mut live_github_capable = false
   let mut search_engines : Array[SearchEngineItem] = []
   let mut private_window_v1 = false
   let mut can_open_window = false
@@ -1540,6 +1543,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       set_space_profile_capable = hc.set_space_profile
       space_into_folder_capable = hc.move_space_into_folder
       live_folders_capable = hc.live_folders
+      live_github_capable = hc.live_github
       sidebar_transient_dismiss_capable = hc.dismiss
       popup_capable = hc.popup
       tab_batch_capable = hc.batch
@@ -1617,7 +1621,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     sidebar_transient_dismiss_capable, sidebar_dismiss_seq,
     popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, favorites_drag_capable, space_tip_popup_capable, update_space_capable, pin_edit_capable, folder_rename_capable,
     sidebar_push_capable, sidebar_push_docked: if sidebar_push_capable && sidebar_push_docked > 0 { sidebar_push_docked } else { 0 },
-    reorder_spaces_capable, focus_sidebar_capable, set_space_profile_capable, space_into_folder_capable, live_folders_capable, search_engines,
+    reorder_spaces_capable, focus_sidebar_capable, set_space_profile_capable, space_into_folder_capable, live_folders_capable, live_github_capable, search_engines,
     popup_surface, popup_closed,
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
     app_menu_v2, boost_floating_v1, welcome_overlay_v1, zoom_percent: if app_menu_v2 && zoom_percent > 0 { zoom_percent } else { 100 },
@@ -3085,6 +3089,8 @@ fn format_invoke_error(method : String, raw_payload : String, window_command~ : 
     "Archive save failed (tab restored)"
   } else if code == "invalid_feed" {
     "No RSS or Atom feed was found at that address"
+  } else if code == "github_unavailable" {
+    "Could not read your pull requests. Sign in to github.com in this profile and try again."
   } else if code == "invalid_url" {
     "Open a web page first"
   } else if code == "cannot_delete_last_space" {

@@ -39,6 +39,16 @@ int main() {
   assert(found.full() && found.entries().size() == kMaxLiveFolderItems);
   assert(found.entries().back().id == "n7");
 
+  // GitHub's pull requests, and what is not GitHub's.
+  LiveEntry pull = LivePullEntry("lin/app", 7, "Fix it", "https://github.com/7");
+  assert(pull.id == "lin/app#7" && pull.title == "Fix it");
+  assert(LivePullEntry("lin/app", 8, "", "https://github.com/8").title ==
+         "lin/app#8");
+  assert(IsGitHubSite("https", "github.com"));
+  assert(!IsGitHubSite("http", "github.com"));
+  assert(!IsGitHubSite("https", "github.com.feed.test"));
+  assert(!IsGitHubSite("https", "gist.github.com"));
+
   // One taken out stays out while the feed has it, and is forgotten after.
   assert((KeptDismissals({"a", "b", "c"}, {"c"}, "a") ==
           std::vector<std::string>{"a", "c"}));
