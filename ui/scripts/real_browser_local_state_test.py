@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 REAL_BROWSER_DIR = Path(__file__).resolve().parent / "real_browser"
@@ -1182,6 +1183,31 @@ class RecoveryOverlapAndMacAxTest(unittest.TestCase):
             self.assertFalse(mac._has_ancestor(cyc_a, sidebar))
             self.assertTrue(mac._has_ancestor(addr, sidebar))
             self.assertFalse(mac._has_ancestor(sidebar, sidebar))
+
+    def test_space_is_pressed_only_once_the_page_has_painted(self):
+        import address_search
+
+        page = {"polls": 0, "y": 0}
+
+        def cdp(_method, *, session, expression, **_params):
+            if "first-contentful-paint" in expression:
+                page["polls"] += 1
+                if page["polls"] == 1:
+                    raise KeyError("result")  # (asked as the document changed)
+                return {"result": {"value": page["polls"] > 3}}
+            return {"result": {"value": True if "hasFocus" in expression else page["y"]}}
+
+        def press(*_args, **_kwargs):
+            page["y"] = 100 if page["polls"] > 3 else 0  # A key before the paint is dropped.
+
+        def until(description, observe, _proc):
+            if not any(observe() for _ in range(6)):
+                raise RuntimeError(description)
+
+        browser = SimpleNamespace(cdp=cdp, proc=None)
+        with mock.patch.object(address_search, "_press_shortcut", press):
+            address_search._assert_focus_and_space_scroll(browser, until, "s", "test")
+        self.assertEqual((page["polls"], page["y"]), (4, 100))
 
     def test_sidebar_scroll_requirement_reads_real_require_remote_property(self):
         import address_search
