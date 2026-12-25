@@ -1,10 +1,11 @@
 // The Space's menu: a secondary press on the sidebar's empty end, under its last tab (shell_ui's `on_list_blank_menu`),
 // opens it where it was pressed. It holds what the Space already has, in two clean groups:
-// Edit Theme Color…, New Folder, New Live Folder… (its field takes a feed's address), Set Profile (its Profiles in a
-// card beside it; a pick is asked again in a dialog before the Space goes to it), Export into Folder (the Spaces in
-// such a card: the Space becomes a folder of the one picked, at once, as Undo brings it back), Search Engine (such a
-// card: the one searches made in the Space go to), Manage Spaces… | Delete Space (red, while another Space is left to
-// go to; asked again in a dialog over the window before it goes, delete_dialog.pion).
+// Edit Theme Color…, New Folder, New Live Folder (its kinds in a card beside the menu: a feed, whose address its
+// field takes, or GitHub pull requests), Set Profile (its Profiles in such a card; a pick is asked again in a dialog
+// before the Space goes to it), Export into Folder (the Spaces in such a card: the Space becomes a folder of the one
+// picked, at once, as Undo brings it back), Search Engine (such a card: the one searches made in the Space go to),
+// Manage Spaces… | Delete Space (red, while another Space is left to go to; asked again in a dialog over the window
+// before it goes, delete_dialog.pion).
 // A Space's icon in the foot opens it too (`on_space_icon_menu`), for that Space: the one the window shows or another.
 // Another Space's holds the same rows. What is done in the sidebar itself is done for the Space the window shows (its
 // name and its icon's picker at the header, a folder in its list, its theme), so the window goes to the Space first and
@@ -42,6 +43,7 @@ enum SpaceMenuAct {
   Icon
   Folder
   LiveFolder
+  LivePulls
   Theme
   Profile(String)
   Delete
@@ -115,6 +117,8 @@ fn zan_space_menu_do(store : SidebarStore, sb : SidebarStore, sid : String, what
     }
     SpaceMenuAct::Folder => zan_open_new_folder(sb)
     SpaceMenuAct::LiveFolder => zan_open_new_folder(sb, live=true)
+    // (made once GitHub's page is read: `github_unavailable` says it could not be)
+    SpaceMenuAct::LivePulls => (sb.invoke)("createLiveFolder", json_obj_str2("type", "github", "spaceId", sid))
     SpaceMenuAct::Theme => zan_open_space_theme(store)
     SpaceMenuAct::Profile(pid) => zan_ask_space_profile(store, sid, pid)
     SpaceMenuAct::Delete => zan_ask_delete_space(store, sid)
@@ -141,7 +145,7 @@ fn zan_space_go_answered(sb : SidebarStore, req_id : Int64, landed : Bool) -> Un
   if !landed || sid != zan_effective_space_id(sb.snapshot.untracked()) { return }
   // (a field or a picker of the sidebar's opens once what the switch itself closes there is closed)
   match what {
-    SpaceMenuAct::Theme | SpaceMenuAct::Profile(_) | SpaceMenuAct::Delete => zan_space_menu_do(sb, sb, sid, what)
+    SpaceMenuAct::Theme | SpaceMenuAct::Profile(_) | SpaceMenuAct::LivePulls | SpaceMenuAct::Delete => zan_space_menu_do(sb, sb, sid, what)
     _ => signals::after_flush(fn() {
       guard sb.sidebar_tree.v is Some(tree) && sid == zan_effective_space_id(sb.snapshot.untracked()) else { return }
       // (in the sidebar's own window: an answer that came inside a press in the host's popup ends with that popup's
@@ -203,6 +207,8 @@ fn zan_space_menu_act(
 }
 
 ///| The rows of the Space's menu that open a card beside it, by their names.
+let SPACE_SUB_LIVE : String = "New Live Folder"
+
 let SPACE_SUB_PROFILE : String = "Set Profile"
 
 let SPACE_SUB_EXPORT : String = "Export into Folder"
@@ -225,11 +231,18 @@ fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : O
   let close_to_field = match field_close { Some(f) => f, None => close }
   MenuSubs::{
     count: fn(key, sid) {
-      if key == SPACE_SUB_EXPORT { zan_spaces_beside(store, sid).length() }
+      if key == SPACE_SUB_LIVE { 2 }
+      else if key == SPACE_SUB_EXPORT { zan_spaces_beside(store, sid).length() }
       else if key == SPACE_SUB_ENGINE { store.snapshot.get().search_engines.length() + 1 }
       else { store.profile_ids.get().length() }
     },
     rows: fn(sub : view::View, key : String, target_by : () -> String) -> Unit {
+      let act = zan_space_menu_act(store, action_store, target_by, close, close_to_field)
+      if key == SPACE_SUB_LIVE {
+        sidebar_ctx_row(sub, fn() { "GitHub Pull Requests" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::LivePulls))
+        sidebar_ctx_row(sub, fn() { "RSS or Atom Feed…" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::LiveFolder))
+        return
+      }
       if key == SPACE_SUB_EXPORT {
         build_space_pick_list(sub, fn() { zan_spaces_beside(store, target_by()) }, fn(to) {
           let (sid, sb) = (target_by(), action_store())
@@ -264,7 +277,6 @@ fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : O
         )
         return
       }
-      let act = zan_space_menu_act(store, action_store, target_by, close, close_to_field)
       let own = fn() -> String { zan_space_profile(store, target_by()) }
       build_pick_rows(
         sub,
@@ -318,9 +330,15 @@ fn build_space_menu_rows(
     sm.show(can_type, at_once=true, fn(nf : view::View) -> Unit {
       sidebar_ctx_row(nf, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::Folder))
     })
-    sm.show(fn() { can_type() && store.snapshot.get().live_folders_capable }, at_once=true, fn(lf : view::View) -> Unit {
+    let live = fn(github : Bool) -> Bool {
+      let snap = store.snapshot.get()
+      can_type() && snap.live_folders_capable && snap.live_github_capable == github
+    }
+    // (a host that makes one of a feed alone has no list of kinds)
+    sm.show(fn() { live(false) }, at_once=true, fn(lf : view::View) -> Unit {
       sidebar_ctx_row(lf, fn() { "New Live Folder…" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::LiveFolder))
     })
+    sm.show(fn() { live(true) }, at_once=true, fn(lw : view::View) -> Unit { sidebar_ctx_opener(lw, SPACE_SUB_LIVE) })
     // (one Profile alone, or the last Space of its own, which every Profile keeps: nothing to set)
     sm.show(fn() {
       store.snapshot.get().set_space_profile_capable && store.profile_ids.get().length() > 1 && zan_space_leaves_others(store, target_by())

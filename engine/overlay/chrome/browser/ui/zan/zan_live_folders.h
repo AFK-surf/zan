@@ -27,7 +27,8 @@ namespace zan {
 
 // A live folder is a folder whose saved links are a feed's entries. Its record
 // has, beside a folder's own fields:
-//   live          {type: "rss", url}
+//   live          {type: "rss", url}, or {type: "github"}: the pull requests of
+//                 the one signed in to GitHub in the Profile
 //   liveState     {fetchedAt: ms since the epoch, failed}
 //   liveDismissed the ids of entries taken out of it by hand
 // and its `items` are written by ZanLiveFolders alone.
@@ -42,14 +43,32 @@ struct LiveFeed {
 std::optional<LiveFeed> ReadLiveFeed(const base::Value& document,
                                      const GURL& feed_url);
 
+// Where a live folder's entries come from. GitHub's is told apart by `github`
+// and not by its address, which one may type for a feed's: that is asked for
+// without cookies as any other is.
+struct LiveSource {
+  GURL url;
+  bool github = false;
+  bool operator==(const LiveSource&) const = default;
+};
+
+// Reads what GitHub's own pull requests page gives as JSON; nothing if `body`
+// is anything else (the page to sign in on).
+std::optional<LiveFeed> ReadLivePullRequests(const std::string& body);
+
+// The open pull requests one made, is assigned or is asked to review, the
+// lately updated first.
+LiveSource LivePullRequests();
+
 // The address of a feed as typed: https where no scheme is; empty if it is no
 // web address.
 GURL LiveFeedUrl(const std::string& typed);
 
-// The record of a new live folder with what `feed` holds.
+// The record of a new live folder with what `feed`, read from `source`,
+// holds.
 base::DictValue MakeLiveFolder(const std::string& id,
                                const std::string& space_id,
-                               const GURL& feed_url,
+                               const LiveSource& source,
                                LiveFeed feed,
                                base::Time now);
 
@@ -79,21 +98,21 @@ class ZanLiveFolders : public base::SupportsUserData::Data,
   void Sync(const base::ListValue& folders);
   // Fetches a live folder now, however lately it was; false if there is none.
   bool Refresh(const std::string& folder_id);
-  void Fetch(const GURL& url, FeedCallback callback);
+  void Fetch(const LiveSource& source, FeedCallback callback);
 
   // ProfileObserver:
   void OnProfileWillBeDestroyed(Profile* profile) override;
 
  private:
   struct Folder {
-    GURL url;
+    LiveSource source;
     LiveFolderRun run;
   };
 
   void FetchDue();
   void FetchFolder(const std::string& folder_id);
   void OnFetched(const std::string& folder_id,
-                 const GURL& url,
+                 const LiveSource& source,
                  std::optional<LiveFeed> feed);
   void OnBody(uint64_t fetch_id, std::optional<std::string> body);
   void OnParsed(uint64_t fetch_id, std::optional<base::Value> document);

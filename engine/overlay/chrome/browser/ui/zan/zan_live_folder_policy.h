@@ -48,6 +48,24 @@ struct LiveEntry {
   std::string url;  // Empty for one that leads to no web page.
 };
 
+// Whether an address is GitHub's own, the one the Profile is signed in to.
+inline bool IsGitHubSite(std::string_view scheme, std::string_view host) {
+  return scheme == "https" && host == "github.com";
+}
+
+// A pull request as an entry: the same for each time it is read, and named by
+// that where it has no title.
+inline LiveEntry LivePullEntry(const std::string& repo,
+                               int number,
+                               std::string title,
+                               std::string url) {
+  std::string id = repo + "#" + std::to_string(number);
+  if (title.empty()) {
+    title = id;
+  }
+  return {std::move(id), std::move(title), std::move(url)};
+}
+
 // A folder's entries out of its feed's, added in the feed's order: the first
 // ones that lead to a page, each once.
 class LiveEntries {
