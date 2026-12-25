@@ -106,9 +106,10 @@ fn forget_surface(wid : Int) -> Unit {
   little_zan_bars_by_wid.remove(wid)
   top_toolbars_by_wid.remove(wid)
   split_headers_by_wid.remove(wid)
-  // (closed before it is forgotten: what of its open is still on its way back finds it closed)
+  // (forgotten before it is dropped: closes any live open and seals pre-open cookie ops so
+  // nothing in flight can ever invoke a reused window id)
   match drm_containers_by_wid.get(wid) {
-    Some(c) => c.close()
+    Some(c) => c.forget()
     None => ()
   }
   drm_containers_by_wid.remove(wid)

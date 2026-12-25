@@ -1,23 +1,18 @@
-// Mixed DRM Tab's Windows container (`kind = "drm_container"`): the system web view Invar already hosts
-// (`ui::NativeView::browser`, WebView2 on Windows) filling an embedded surface. The browser's `DrmContainerHost`
-// adapter drives it with one JSON command per push and hears what the view says through `invoke`.
+// Mixed DRM Tab's container surface (`kind = "drm_container"`): the system web view Invar already hosts
+// (`ui::NativeView::browser`, WebView2 on Windows and WKWebView on macOS) filling an embedded surface. The browser's
+// `DrmContainerHost` adapter drives it with one JSON command per push and hears what the view says through `invoke`.
 //
 // One open is on at a time, named by its `gen` (1..2147483646, each greater than the last; the adapter refuses
 // anything else), and is in one of three states: opening (its activation result not told yet), active (told as
 // activated), ended (told as failed, before or after its activation). Everything that comes back later than it was
-// asked for (cookies written, a word of the view, a command) passes the one check `DrmContainer::takes` first: its open
-// still on, of that `gen`, in a state that still takes it. So nothing of an open closed, replaced or ended is acted
-// on or told. The words back are sent as the view tells them, which may be within the adapter's own push: the
-// adapter posts them to its event loop before they reach a delegate.
-//
-// What Invar's view cannot do yet is left undone here, never worked around (see `docs/mixed-drm-tab.md`): reading
-// cookies with their values, focus asked by the app and told to it, a page's fullscreen, playing on while hidden
-// and muting, telling a process that ended from a page that did not load, telling the address a page committed
-// from the one it was last asked to load (`drmPage.url` is the latter after a `load`), and writing a cookie whose
-// SameSite is unspecified (an open with one fails with `cookies_unsupported`).
+// asked for (cookies read/deleted/written, a word of the view, a command) passes `DrmContainer::takes` or
+// `DrmContainer::takes_cookie_op` first so nothing of an open closed, replaced or ended is acted on or told.
+// The words back are sent as the view tells them, which may be within the adapter's own push: the adapter posts them
+// to its event loop before they reach a delegate.
 
 import "hostapi"
 import "json"
+import "proto"
 import "signals"
 import "ui"
 import "view"
@@ -35,6 +30,7 @@ struct DrmPageWord {
   can_forward : Bool
   icon : String
   error : String
+  audible : Bool
 }
 
 #derive(Json)
@@ -43,6 +39,58 @@ struct DrmFailedWord { gen : Int; reason : String }
 #derive(Json)
 struct DrmUrlWord { gen : Int; url : String; gesture : Bool }
 
+#derive(Json)
+struct DrmBoolWord { gen : Int; value : Bool }
+
+#derive(Json)
+struct DrmShortcutWord {
+  gen : Int
+  shortcut : String
+  key : String
+  ctrl : Bool
+  shift : Bool
+  alt : Bool
+  cmd : Bool
+}
+
+#derive(Json)
+struct DrmCookieWire {
+  name : String
+  value : String
+  domain : String
+  hostOnly : Bool
+  path : String
+  secure : Bool
+  httpOnly : Bool
+  expires : Double
+  sameSite : String
+  partitionSite : String
+  partitionCrossSiteAncestor : Bool
+}
+
+#derive(Json)
+struct DrmCookiesReadWord {
+  gen : Int
+  reqId : Int
+  ok : Bool
+  cookies : Array[DrmCookieWire]
+}
+
+#derive(Json)
+struct DrmCookiesStatusWord {
+  gen : Int
+  reqId : Int
+  ok : Bool
+  statuses : Array[String]
+}
+
+#derive(Json)
+struct DrmCookiesChangedWord {
+  gen : Int
+  url : String
+  cookies : Array[DrmCookieWire]
+}
+
 /// One open of the container: where it starts, whose cookies it keeps (a partition per browser Profile, kept on the
 /// device unless the Profile is incognito).
 struct DrmOpen {
@@ -50,6 +98,7 @@ struct DrmOpen {
   url : String
   partition : String
   persistent : Bool
+  report_cookies : Bool
 }
 
 let drm_opening : Int = 1
@@ -62,15 +111,26 @@ struct DrmContainer {
   opens : Map[Int, DrmOpen]
   /// The newest open ever asked for: an open that is not newer does nothing.
   mut gen : Int
+  /// The highest `gen` explicitly closed: suppresses in-flight pre-open cookie ops for that or older gens.
+  mut closed_gen : Int
   /// The open that is on (its cookies may still be on their way in), 0 once it is closed.
   mut live : Int
   /// Where the open that is on stands: `drm_opening`, `drm_active` or `drm_ended`.
   mut phase : Int
   mut view : Option[ui::NativeView]
-  /// How round the shown view's corners are, in DIP, and its page's zoom (1 as it is): kept for the open that is on,
-  /// so that one asked for while its cookies are written is there as its view is made.
+  /// How round the shown view's corners are, in DIP, its page's zoom (1 as it is), and whether the app muted it:
+  /// kept for the open that is on, so anything asked for while its cookies are written is there as its view is made.
   corner : signals::Signal[Double]
+  audible : signals::Signal[Bool]
   mut zoom : Double
+  mut muted : Bool
+  /// Exact `BrowserCookieId`s cached from `browser_cookies_for_url` reads, so a follow-up `deleteCookies` hands Invar
+  /// back the verbatim identity (leading dot and partition scheme intact).
+  cookie_ids : Map[String, hostapi::BrowserCookieId]
+  /// Defense-in-depth partition classification observed by this surface: `dropPartition` only drops partitions
+  /// explicitly observed as ephemeral (`persistent: false`) and never drops any persistent or unknown partition.
+  ephemeral_partitions : Map[String, Bool]
+  persistent_partitions : Map[String, Bool]
   mut invoke : (String, String) -> Unit
 }
 
@@ -79,18 +139,49 @@ fn DrmContainer::new() -> DrmContainer {
     shown: signals::signal(0),
     opens: Map::new(),
     gen: 0,
+    closed_gen: 0,
     live: 0,
     phase: drm_ended,
     view: None,
     corner: signals::signal(0.0),
+    audible: signals::signal(false),
     zoom: 1.0,
+    muted: false,
+    cookie_ids: Map::new(),
+    ephemeral_partitions: Map::new(),
+    persistent_partitions: Map::new(),
     invoke: fn(_m : String, _p : String) -> Unit { () },
+  }
+}
+
+fn DrmContainer::note_partition(self : DrmContainer, partition : String, persistent : Bool) -> Unit {
+  if partition == "" {
+    return
+  }
+  if persistent {
+    self.persistent_partitions[partition] = true
+    self.ephemeral_partitions.remove(partition)
+  } else if !self.persistent_partitions.contains(partition) {
+    self.ephemeral_partitions[partition] = true
   }
 }
 
 /// The one check of whatever comes back for an open: still on, that open, and in `phase` (0: opening or active).
 fn DrmContainer::takes(self : DrmContainer, gen : Int, phase : Int) -> Bool {
   self.live != 0 && gen == self.live && (if phase == 0 { self.phase != drm_ended } else { self.phase == phase })
+}
+
+/// Whether an async cookie op for `gen` is still valid. Pre-open 4-step reconciliation runs before `open` sets
+/// `self.gen`/`self.live`, so any `gen` not superseded by a newer open and not explicitly closed is valid; once
+/// `open` has started for `gen`, it also stops if that open ended.
+fn DrmContainer::takes_cookie_op(self : DrmContainer, gen : Int) -> Bool {
+  if gen <= 0 || gen >= 2147483647 || gen <= self.closed_gen || gen < self.gen {
+    return false
+  }
+  if gen == self.gen {
+    return self.live == gen && self.phase != drm_ended
+  }
+  true
 }
 
 /// The open's one activation result: activated, or failed with a code of this file's own (never a text of the
@@ -103,12 +194,253 @@ fn DrmContainer::activated_word(self : DrmContainer, gen : Int, ok : Bool, reaso
   (self.invoke)("drmActivated", json::to_string(DrmActivatedWord::{ gen, ok, reason }))
 }
 
-fn drm_page_word(gen : Int, nv : ui::NativeView) -> DrmPageWord {
+fn drm_error_code(nv : ui::NativeView) -> String {
+  match nv.page_error_kind() {
+    hostapi::BrowserErrorKind::RendererExited => "renderer_exited"
+    hostapi::BrowserErrorKind::BrowserExited => "web_view_failed"
+    hostapi::BrowserErrorKind::RendererUnresponsive => "renderer_unresponsive"
+    hostapi::BrowserErrorKind::LoadFailed => "page_failed"
+    hostapi::BrowserErrorKind::None => if nv.page_error() != "" { "page_failed" } else { "" }
+  }
+}
+
+fn drm_page_word(gen : Int, nv : ui::NativeView, audible : Bool) -> DrmPageWord {
   let (url, can_back, can_forward, loading, title) = nv.page_at()
   // (`error` is a code of this file's own, as every reason told is: never the host's text, which may name an
   // address)
-  let error = if nv.page_error() != "" { "page_failed" } else { "" }
-  DrmPageWord::{ gen, url, title, loading, can_back, can_forward, icon: nv.page_icon(), error }
+  let error = drm_error_code(nv)
+  DrmPageWord::{ gen, url, title, loading, can_back, can_forward, icon: nv.page_icon(), error, audible }
+}
+
+fn drm_ascii_lower(s : String) -> String {
+  ov_ascii_lower(s)
+}
+
+fn drm_strip_leading_dot(domain : String) -> String {
+  if domain.starts_with(".") {
+    domain.slice(1, domain.length())
+  } else {
+    domain
+  }
+}
+
+fn drm_partition_site_from_invar(site : String) -> String {
+  let lower = drm_ascii_lower(site)
+  if lower == "" {
+    return ""
+  }
+  // Per `zan_drm_tab_policy.h` (#1318), only HTTPS CHIPS partitions map to a bare site;
+  // any non-HTTPS scheme (e.g. `http://`) keeps its scheme intact so the C++ host rejects it
+  // instead of mistaking it for an HTTPS partition.
+  let rest = if lower.starts_with("https://") {
+    lower.slice(8, lower.length())
+  } else if lower.contains("://") {
+    return lower
+  } else {
+    lower
+  }
+  let bs = rest.to_bytes()
+  let mut stop = bs.length()
+  let mut i = 0
+  while i < bs.length() {
+    let b = bs[i].to_int()
+    if b == 47 || b == 63 || b == 35 {
+      stop = i
+      break
+    }
+    i = i + 1
+  }
+  let host = rest.slice(0, stop)
+  if host.ends_with(".") && host.length() > 1 {
+    host.slice(0, host.length() - 1)
+  } else {
+    host
+  }
+}
+
+fn drm_partition_site_to_invar(site : String) -> String {
+  if site == "" {
+    return ""
+  }
+  let lower = drm_ascii_lower(site)
+  if lower.starts_with("https://") || lower.starts_with("http://") {
+    lower
+  } else {
+    "https://" + lower
+  }
+}
+
+fn drm_cookie_cache_key(
+  name : String,
+  domain_bare : String,
+  host_only : Bool,
+  path : String,
+  partition_site : String,
+  cross_site_ancestor : Bool,
+) -> String {
+  let ho = if host_only { "1" } else { "0" }
+  let xs = if cross_site_ancestor { "1" } else { "0" }
+  name + "\u{1f}" + drm_ascii_lower(domain_bare) + "\u{1f}" + ho + "\u{1f}" + path + "\u{1f}" + drm_ascii_lower(partition_site) + "\u{1f}" + xs
+}
+
+fn drm_cookie_wire_of(k : hostapi::BrowserCookie, include_value : Bool) -> DrmCookieWire {
+  let has_dot = k.domain.starts_with(".")
+  let domain = drm_strip_leading_dot(k.domain)
+  let host_only = k.host_only && !has_dot
+  let (partition_site, partition_cross) = match k.partition_key {
+    Some(pk) => {
+      let ps = drm_partition_site_from_invar(pk.top_level_site)
+      // Fail-closed: a partitioned cookie whose site normalizes to empty must never be
+      // misclassified as unpartitioned; emit an invalid scheme marker so the C++ host rejects it.
+      let safe_ps = if ps == "" { "invalid://partition" } else { ps }
+      (safe_ps, pk.cross_site_ancestor)
+    }
+    None => ("", false)
+  }
+  DrmCookieWire::{
+    name: k.name,
+    value: if include_value { k.value } else { "" },
+    domain,
+    hostOnly: host_only,
+    path: k.path,
+    secure: k.secure,
+    httpOnly: k.http_only,
+    expires: k.expires_unix_sec,
+    sameSite: k.same_site,
+    partitionSite: partition_site,
+    partitionCrossSiteAncestor: partition_cross,
+  }
+}
+
+fn DrmContainer::drm_wires_from_invar(
+  self : DrmContainer,
+  cookies : Array[hostapi::BrowserCookie],
+  include_value : Bool,
+  cache_ids : Bool,
+) -> Array[DrmCookieWire] {
+  let out : Array[DrmCookieWire] = []
+  for k in cookies {
+    let w = drm_cookie_wire_of(k, include_value)
+    if cache_ids {
+      let key = drm_cookie_cache_key(w.name, w.domain, w.hostOnly, w.path, w.partitionSite, w.partitionCrossSiteAncestor)
+      self.cookie_ids[key] = k.id()
+    }
+    out.push(w)
+  }
+  out
+}
+
+/// Classifies a pre-page key press against the browser chrome shortcut whitelist.
+/// Returns `Some((shortcut_wire, key_name))` when the browser claims the key (leaving the web view untouched),
+/// or `None` when the key belongs to the page.
+/// Never claims pass-2 (`key_left_over`/`key_offered`) events, and never claims any `Alt` combination (protecting
+/// Windows European AltGr / `Ctrl+Alt` and macOS `Option` text input).
+/// Note: on macOS embedded surfaces Invar (`window_zoom.pion`) does not query the key handler while an embedded web
+/// view owns keyboard focus, and macOS production builds do not load `libzan_invar_shell.dylib`; the macOS branch stays
+/// aligned with `ClassifyMacDrmKey` for unit parity and future remote-host routing.
+fn drm_classify_key(code : Int, mods : Int, is_mac : Bool) -> Option[(String, String)] {
+  let known_mods = ui::mod_shift_key | ui::mod_ctrl | ui::mod_alt | ui::mod_cmd
+  if (mods & known_mods) != mods {
+    return None
+  }
+  if (mods & ui::mod_alt) != 0 {
+    return None
+  }
+  let shift = (mods & ui::mod_shift_key) != 0
+  let ctrl = (mods & ui::mod_ctrl) != 0
+  let cmd = (mods & ui::mod_cmd) != 0
+  if is_mac {
+    if ctrl && !cmd && code == ui::key_tab {
+      return Some((if shift { "prev_tab" } else { "next_tab" }, "Tab"))
+    }
+    if !cmd || ctrl {
+      return None
+    }
+    if code < 1000 {
+      return None
+    }
+    let raw = code - 1000
+    let ch = if raw >= 65 && raw <= 90 { raw + 32 } else { raw }
+    if !shift {
+      if ch == 119 { return Some(("close_tab", "w")) }
+      if ch == 116 { return Some(("new_tab", "t")) }
+      if ch == 108 { return Some(("focus_location", "l")) }
+      if ch == 114 { return Some(("reload", "r")) }
+      if ch == 43 { return Some(("zoom_in", "+")) }
+      if ch == 61 { return Some(("zoom_in", "=")) }
+      if ch == 45 { return Some(("zoom_out", "-")) }
+      if ch == 48 { return Some(("zoom_reset", "0")) }
+      return None
+    }
+    if ch == 114 { return Some(("reload_bypass_cache", "r")) }
+    if ch == 43 { return Some(("zoom_in", "+")) }
+    if ch == 61 { return Some(("zoom_in", "=")) }
+    return None
+  }
+  // Windows (and non-macOS desktop): never take Meta/Win key combinations.
+  if cmd {
+    return None
+  }
+  if code == ui::key_code_f5 {
+    if !ctrl && !shift {
+      return Some(("reload", "F5"))
+    }
+    if (ctrl && !shift) || (!ctrl && shift) {
+      return Some(("reload_bypass_cache", "F5"))
+    }
+    return None
+  }
+  if !ctrl {
+    return None
+  }
+  if code == ui::key_tab {
+    return Some((if shift { "prev_tab" } else { "next_tab" }, "Tab"))
+  }
+  if code == ui::key_code_page_down && !shift {
+    return Some(("next_tab", "PageDown"))
+  }
+  if code == ui::key_code_page_up && !shift {
+    return Some(("prev_tab", "PageUp"))
+  }
+  if code < 1000 {
+    return None
+  }
+  let raw = code - 1000
+  let ch = if raw >= 65 && raw <= 90 { raw + 32 } else { raw }
+  if !shift {
+    if ch == 119 { return Some(("close_tab", "w")) }
+    if ch == 116 { return Some(("new_tab", "t")) }
+    if ch == 108 { return Some(("focus_location", "l")) }
+    if ch == 114 { return Some(("reload", "r")) }
+    if ch == 43 { return Some(("zoom_in", "+")) }
+    if ch == 61 { return Some(("zoom_in", "=")) }
+    if ch == 45 { return Some(("zoom_out", "-")) }
+    if ch == 48 { return Some(("zoom_reset", "0")) }
+    return None
+  }
+  if ch == 114 { return Some(("reload_bypass_cache", "r")) }
+  if ch == 43 { return Some(("zoom_in", "+")) }
+  if ch == 61 { return Some(("zoom_in", "=")) }
+  None
+}
+
+fn DrmContainer::report_cookies_for_url(
+  self : DrmContainer,
+  gen : Int,
+  partition : String,
+  persistent : Bool,
+  url : String,
+) -> Unit {
+  if !self.takes(gen, drm_active) || partition == "" || url == "" {
+    return
+  }
+  let _ = ui::browser_cookies_for_url(partition, url, fn(res : hostapi::BrowserCookieForUrlResult) -> Unit {
+    if !self.takes(gen, drm_active) || !res.ok {
+      return
+    }
+    let wires = self.drm_wires_from_invar(res.cookies, true, false)
+    (self.invoke)("drmCookiesChanged", json::to_string(DrmCookiesChangedWord::{ gen, url, cookies: wires }))
+  }, persistent=persistent)
 }
 
 /// The open's view made and mounted in `at`; its page told at each change, its activation told once: done as its
@@ -119,9 +451,26 @@ fn DrmContainer::mount(self : DrmContainer, at : view::View, open : DrmOpen) -> 
     open.url,
     partition=open.partition,
     persistent=open.persistent,
+    background_playback=true,
+    muted=self.muted,
     open_tab=fn(u : String, gesture : Bool) -> Unit {
       if self.takes(gen, drm_active) {
         (self.invoke)("drmOpenTab", json::to_string(DrmUrlWord::{ gen, url: u, gesture }))
+      }
+    },
+    on_focus=fn(focused : Bool) -> Unit {
+      if self.takes(gen, drm_active) {
+        (self.invoke)("drmFocus", json::to_string(DrmBoolWord::{ gen, value: focused }))
+      }
+    },
+    on_fullscreen=fn(active : Bool) -> Unit {
+      if self.takes(gen, drm_active) {
+        (self.invoke)("drmFullscreen", json::to_string(DrmBoolWord::{ gen, value: active }))
+      }
+    },
+    on_audio_playing=fn(playing : Bool) -> Unit {
+      if self.takes(gen, 0) && self.audible.get() != playing {
+        self.audible.set(playing)
       }
     },
   )
@@ -139,35 +488,78 @@ fn DrmContainer::mount(self : DrmContainer, at : view::View, open : DrmOpen) -> 
     nv.set_scale(self.zoom)
   }
   let said : signals::Ref[String] = signals::ref_new("")
-  at.reacts(fn() { (json::to_string(drm_page_word(gen, nv)), nv.state()) }, fn(now : (String, Int)) -> Unit {
-    if !self.takes(gen, 0) {
-      return
-    }
-    if now.0 != said.v {
-      said.v = now.0
-      (self.invoke)("drmPage", now.0)
-    }
-    // (its host's own word that its first page is loaded, or that it failed: never guessed from `loading`)
-    if self.phase == drm_active {
-      // (only the host's own word that the web view is gone ends an active open: a page that did not load is told
-      // in `drmPage`, and Invar does not yet tell an ended process from it)
-      if now.1 < 0 {
-        self.phase = drm_ended
-        (self.invoke)("drmFailed", json::to_string(DrmFailedWord::{ gen, reason: "web_view_failed" }))
+  let was_loading : signals::Ref[Bool] = signals::ref_new(false)
+  at.reacts(
+    fn() {
+      let word = drm_page_word(gen, nv, self.audible.get())
+      (json::to_string(word), nv.state(), nv.page_error_kind(), word.loading, word.url)
+    },
+    fn(now : (String, Int, hostapi::BrowserErrorKind, Bool, String)) -> Unit {
+      if !self.takes(gen, 0) {
+        return
       }
-    } else if now.1 < 0 {
-      self.activated_word(gen, false, "web_view_failed")
-    } else if nv.page_error() != "" {
-      self.activated_word(gen, false, "page_failed")
-    } else if now.1 == 1 {
-      self.activated_word(gen, true, "")
-    }
-  })
+      if now.0 != said.v {
+        said.v = now.0
+        (self.invoke)("drmPage", now.0)
+      }
+      let prev_loading = was_loading.v
+      was_loading.v = now.3
+      let kind = now.2
+      // (its host's own word that its first page is loaded, or that it failed: never guessed from `loading`)
+      if self.phase == drm_active {
+        if now.1 < 0 || kind == hostapi::BrowserErrorKind::BrowserExited {
+          self.phase = drm_ended
+          (self.invoke)("drmFailed", json::to_string(DrmFailedWord::{ gen, reason: "web_view_failed" }))
+        } else if kind == hostapi::BrowserErrorKind::RendererExited {
+          self.phase = drm_ended
+          (self.invoke)("drmFailed", json::to_string(DrmFailedWord::{ gen, reason: "renderer_exited" }))
+        } else if open.report_cookies && prev_loading && !now.3 && now.4 != "" {
+          self.report_cookies_for_url(gen, open.partition, open.persistent, now.4)
+        }
+      } else if now.1 < 0 || kind == hostapi::BrowserErrorKind::BrowserExited {
+        self.activated_word(gen, false, "web_view_failed")
+      } else if kind == hostapi::BrowserErrorKind::RendererExited {
+        self.activated_word(gen, false, "renderer_exited")
+      } else if nv.page_error() != "" || kind == hostapi::BrowserErrorKind::LoadFailed {
+        self.activated_word(gen, false, "page_failed")
+      } else if now.1 == 1 {
+        self.activated_word(gen, true, "")
+        if open.report_cookies && !now.3 && now.4 != "" {
+          self.report_cookies_for_url(gen, open.partition, open.persistent, now.4)
+        }
+      }
+    },
+  )
 }
 
 /// Mounts the `kind = "drm_container"` surface: empty until an open is shown, then that open's view alone.
+/// Registers a per-window key handler to forward whitelisted browser chrome shortcuts to the host.
 fn build_drm_container_surface(root : view::View, c : DrmContainer, invoke : (String, String) -> Unit) -> Unit {
   c.invoke = invoke
+  ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
+    if c.live == 0 || c.phase != drm_active || c.view is None {
+      return false
+    }
+    let is_mac = proto::keys_are_macos(ui::platform())
+    match drm_classify_key(code, mods, is_mac) {
+      Some((shortcut, key)) => {
+        let ctrl = (mods & ui::mod_ctrl) != 0
+        let shift = (mods & ui::mod_shift_key) != 0
+        let cmd = (mods & ui::mod_cmd) != 0
+        (c.invoke)("drmShortcut", json::to_string(DrmShortcutWord::{
+          gen: c.live,
+          shortcut,
+          key,
+          ctrl,
+          shift,
+          alt: false,
+          cmd,
+        }))
+        true
+      }
+      None => false
+    }
+  })
   root.fill()
   root.pick(fn() { c.shown.get() }, at_once=true, fn(at : view::View, gen : Int) -> Unit {
     match c.opens.get(gen) {
@@ -189,43 +581,243 @@ fn drm_cookie_same_site(v : json::JsonValue) -> String {
   jv_str(v, "sameSite", "unspecified")
 }
 
+fn drm_cookie_partition_key_of(v : json::JsonValue) -> Option[hostapi::BrowserCookiePartitionKey] {
+  let site = drm_partition_site_to_invar(jv_str(v, "partitionSite", ""))
+  if site == "" {
+    None
+  } else {
+    Some(hostapi::BrowserCookiePartitionKey::{
+      top_level_site: site,
+      cross_site_ancestor: jv_bool(v, "partitionCrossSiteAncestor", false),
+    })
+  }
+}
+
 fn drm_cookie_of(v : json::JsonValue) -> hostapi::BrowserCookie {
   let expires = drm_number(v, "expires")
   // (Invar tells a host-only cookie from a domain's by its domain's leading dot; the adapter sends the domain bare
   // and says which it is)
-  let domain = jv_str(v, "domain", "")
+  let domain = drm_strip_leading_dot(jv_str(v, "domain", ""))
+  let host_only = jv_bool(v, "hostOnly", true)
+  let wire_domain = if host_only || domain == "" { domain } else { "." + domain }
   let same_site = drm_cookie_same_site(v)
-  hostapi::BrowserCookie::new(
-    jv_str(v, "name", ""),
-    jv_str(v, "value", ""),
-    if jv_bool(v, "hostOnly", true) || domain == "" { domain } else { "." + domain },
-    path=jv_str(v, "path", "/"),
-    secure=jv_bool(v, "secure", true),
-    http_only=jv_bool(v, "httpOnly", true),
-    expires_unix_sec=expires,
-    same_site=same_site,
-  )
+  match drm_cookie_partition_key_of(v) {
+    Some(pk) => hostapi::BrowserCookie::new(
+      jv_str(v, "name", ""),
+      jv_str(v, "value", ""),
+      wire_domain,
+      path=jv_str(v, "path", "/"),
+      host_only=host_only,
+      secure=jv_bool(v, "secure", true),
+      http_only=jv_bool(v, "httpOnly", true),
+      expires_unix_sec=expires,
+      same_site=same_site,
+      partition_key=pk,
+    )
+    None => hostapi::BrowserCookie::new(
+      jv_str(v, "name", ""),
+      jv_str(v, "value", ""),
+      wire_domain,
+      path=jv_str(v, "path", "/"),
+      host_only=host_only,
+      secure=jv_bool(v, "secure", true),
+      http_only=jv_bool(v, "httpOnly", true),
+      expires_unix_sec=expires,
+      same_site=same_site,
+    )
+  }
+}
+
+fn drm_cookie_id_of(v : json::JsonValue, cache : Map[String, hostapi::BrowserCookieId]) -> hostapi::BrowserCookieId {
+  let name = jv_str(v, "name", "")
+  let domain = drm_strip_leading_dot(jv_str(v, "domain", ""))
+  let host_only = jv_bool(v, "hostOnly", true)
+  let raw_path = jv_str(v, "path", "/")
+  let path = if raw_path == "" { "/" } else { raw_path }
+  let part_site_raw = jv_str(v, "partitionSite", "")
+  let part_site_bare = drm_partition_site_from_invar(part_site_raw)
+  let part_cross = jv_bool(v, "partitionCrossSiteAncestor", false)
+  let key = drm_cookie_cache_key(name, domain, host_only, path, part_site_bare, part_cross)
+  match cache.get(key) {
+    Some(cached) => cached
+    None => {
+      let wire_domain = if host_only || domain == "" { domain } else { "." + domain }
+      match drm_cookie_partition_key_of(v) {
+        Some(pk) => hostapi::BrowserCookieId::new(name, wire_domain, path=path, partition_key=pk)
+        None => hostapi::BrowserCookieId::new(name, wire_domain, path=path)
+      }
+    }
+  }
 }
 
 /// What is shown let go of (its view closed with its node), nothing of it told any more.
 fn DrmContainer::close(self : DrmContainer) -> Unit {
+  if self.live > self.closed_gen {
+    self.closed_gen = self.live
+  }
   self.live = 0
   self.phase = drm_ended
   self.view = None
+  self.audible.set(false)
   self.opens.clear()
+  self.cookie_ids.clear()
   self.shown.set(0)
 }
 
-/// `{"op":"open","gen":N,"url":…,"partition":…,"persistent":…,"cornerRadius":…,"cookies":[…]}`: whatever was open
-/// closed, the cookies (`name`, `value`, `domain` with no leading dot, `hostOnly`, `path`, `secure`, `httpOnly`,
-/// `expires`, `sameSite` of `unspecified|none|lax|strict`) written into the partition's store, and only once they
-/// are there the view made (so its first request already carries them). A store that refuses them, or a cookie it
-/// cannot write as it is, fails the activation: the page is never loaded without, and no cookie is written as
-/// another.
+/// Permanently retires this surface when Invar forgets its window ID: seals `closed_gen` so in-flight
+/// pre-open cookie callbacks can never emit into a reused window ID, tears down any live view, clears caches,
+/// and detaches `invoke`.
+fn DrmContainer::forget(self : DrmContainer) -> Unit {
+  self.closed_gen = 2147483646
+  self.close()
+  self.ephemeral_partitions.clear()
+  self.persistent_partitions.clear()
+  self.invoke = fn(_m : String, _p : String) -> Unit { () }
+}
+
+fn DrmContainer::read_cookies_for_url_cmd(self : DrmContainer, root : json::JsonValue) -> Unit {
+  let gen = jv_int(root, "gen", 0)
+  let req_id = jv_int(root, "reqId", 0)
+  if req_id <= 0 || req_id >= 2147483647 || !self.takes_cookie_op(gen) {
+    return
+  }
+  let partition = jv_str(root, "partition", "")
+  let persistent = jv_bool(root, "persistent", false)
+  let url = jv_str(root, "url", "")
+  let include_values = jv_bool(root, "includeValues", false)
+  if partition == "" || url == "" {
+    (self.invoke)("drmCookiesRead", json::to_string(DrmCookiesReadWord::{ gen, reqId: req_id, ok: false, cookies: [] }))
+    return
+  }
+  self.note_partition(partition, persistent)
+  let asked = ui::browser_cookies_for_url(partition, url, fn(res : hostapi::BrowserCookieForUrlResult) -> Unit {
+    if !self.takes_cookie_op(gen) {
+      return
+    }
+    if !res.ok {
+      (self.invoke)("drmCookiesRead", json::to_string(DrmCookiesReadWord::{ gen, reqId: req_id, ok: false, cookies: [] }))
+      return
+    }
+    let wires = self.drm_wires_from_invar(res.cookies, include_values, true)
+    (self.invoke)("drmCookiesRead", json::to_string(DrmCookiesReadWord::{ gen, reqId: req_id, ok: true, cookies: wires }))
+  }, persistent=persistent)
+  if asked <= 0 {
+    (self.invoke)("drmCookiesRead", json::to_string(DrmCookiesReadWord::{ gen, reqId: req_id, ok: false, cookies: [] }))
+  }
+}
+
+fn DrmContainer::delete_cookies_cmd(self : DrmContainer, root : json::JsonValue) -> Unit {
+  let gen = jv_int(root, "gen", 0)
+  let req_id = jv_int(root, "reqId", 0)
+  if req_id <= 0 || req_id >= 2147483647 || !self.takes_cookie_op(gen) {
+    return
+  }
+  let partition = jv_str(root, "partition", "")
+  let persistent = jv_bool(root, "persistent", false)
+  if partition == "" {
+    (self.invoke)("drmCookiesDeleted", json::to_string(DrmCookiesStatusWord::{ gen, reqId: req_id, ok: false, statuses: [] }))
+    return
+  }
+  self.note_partition(partition, persistent)
+  let ids : Array[hostapi::BrowserCookieId] = []
+  match json::obj_get(root, "cookies") {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        ids.push(drm_cookie_id_of(item, self.cookie_ids))
+      }
+    }
+    _ => ()
+  }
+  if ids.length() == 0 {
+    (self.invoke)("drmCookiesDeleted", json::to_string(DrmCookiesStatusWord::{ gen, reqId: req_id, ok: true, statuses: [] }))
+    return
+  }
+  let count = ids.length()
+  let asked = ui::browser_delete_cookies(partition, ids, fn(res : hostapi::BrowserCookieDeleteResult) -> Unit {
+    if !self.takes_cookie_op(gen) {
+      return
+    }
+    if !res.ok || res.items.length() != count {
+      (self.invoke)("drmCookiesDeleted", json::to_string(DrmCookiesStatusWord::{ gen, reqId: req_id, ok: false, statuses: [] }))
+      return
+    }
+    let statuses : Array[String] = Array::make(count, "stillThere")
+    for i = 0; i < res.items.length(); i = i + 1 {
+      let it = res.items[i]
+      let idx = if it.index >= 0 && it.index < count { it.index } else { i }
+      statuses[idx] = match it.status {
+        hostapi::BrowserCookieDeleteStatus::Deleted => "deleted"
+        hostapi::BrowserCookieDeleteStatus::NotFound => "wasAbsent"
+        hostapi::BrowserCookieDeleteStatus::StillThere => "stillThere"
+      }
+    }
+    (self.invoke)("drmCookiesDeleted", json::to_string(DrmCookiesStatusWord::{ gen, reqId: req_id, ok: true, statuses }))
+  }, persistent=persistent)
+  if asked <= 0 {
+    (self.invoke)("drmCookiesDeleted", json::to_string(DrmCookiesStatusWord::{ gen, reqId: req_id, ok: false, statuses: [] }))
+  }
+}
+
+fn DrmContainer::write_cookies_cmd(self : DrmContainer, root : json::JsonValue) -> Unit {
+  let gen = jv_int(root, "gen", 0)
+  let req_id = jv_int(root, "reqId", 0)
+  if req_id <= 0 || req_id >= 2147483647 || !self.takes_cookie_op(gen) {
+    return
+  }
+  let partition = jv_str(root, "partition", "")
+  let persistent = jv_bool(root, "persistent", false)
+  if partition == "" {
+    (self.invoke)("drmCookiesWritten", json::to_string(DrmCookiesStatusWord::{ gen, reqId: req_id, ok: false, statuses: [] }))
+    return
+  }
+  self.note_partition(partition, persistent)
+  let cookies : Array[hostapi::BrowserCookie] = []
+  match json::obj_get(root, "cookies") {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        cookies.push(drm_cookie_of(item))
+      }
+    }
+    _ => ()
+  }
+  if cookies.length() == 0 {
+    (self.invoke)("drmCookiesWritten", json::to_string(DrmCookiesStatusWord::{ gen, reqId: req_id, ok: true, statuses: [] }))
+    return
+  }
+  let count = cookies.length()
+  let asked = ui::browser_set_cookies_async(partition, cookies, fn(res : hostapi::BrowserCookieSetResult) -> Unit {
+    if !self.takes_cookie_op(gen) {
+      return
+    }
+    if !res.ok || res.items.length() != count {
+      (self.invoke)("drmCookiesWritten", json::to_string(DrmCookiesStatusWord::{ gen, reqId: req_id, ok: false, statuses: [] }))
+      return
+    }
+    let statuses : Array[String] = Array::make(count, "notWritten")
+    for i = 0; i < res.items.length(); i = i + 1 {
+      let it = res.items[i]
+      let idx = if it.index >= 0 && it.index < count { it.index } else { i }
+      statuses[idx] = match it.status {
+        hostapi::BrowserCookieItemStatus::Written => "written"
+        hostapi::BrowserCookieItemStatus::Skipped => "notWritten"
+        hostapi::BrowserCookieItemStatus::Failed => "notWritten"
+      }
+    }
+    (self.invoke)("drmCookiesWritten", json::to_string(DrmCookiesStatusWord::{ gen, reqId: req_id, ok: true, statuses }))
+  }, persistent=persistent)
+  if asked <= 0 {
+    (self.invoke)("drmCookiesWritten", json::to_string(DrmCookiesStatusWord::{ gen, reqId: req_id, ok: false, statuses: [] }))
+  }
+}
+
+/// `{"op":"open","gen":N,"url":…,"partition":…,"persistent":…,"cornerRadius":…,"initiallyMuted":…,"reportCookies":…,"cookies":[…]}`:
+/// whatever was open closed, any inline cookies written into the partition's store (preserving `sameSite: "unspecified"`
+/// and CHIPS partition keys), and only once they are there the view made (so its first request already carries them).
+/// When the host performs 4-step reconciliation ahead of `open`, `cookies` is empty and the view mounts immediately.
 fn DrmContainer::open(self : DrmContainer, root : json::JsonValue) -> Unit {
   let gen = jv_int(root, "gen", 0)
   // (2147483647 is what a greater number is read as: never an open's)
-  if gen <= self.gen || gen >= 2147483647 {
+  if gen <= self.gen || gen <= self.closed_gen || gen >= 2147483647 {
     return
   }
   self.close()
@@ -233,29 +825,26 @@ fn DrmContainer::open(self : DrmContainer, root : json::JsonValue) -> Unit {
   self.live = gen
   self.phase = drm_opening
   self.zoom = 1.0
+  self.muted = jv_bool(root, "initiallyMuted", false)
+  self.audible.set(false)
   self.corner.set(drm_number(root, "cornerRadius"))
   let open = DrmOpen::{
     gen,
     url: jv_str(root, "url", ""),
     partition: jv_str(root, "partition", ""),
     persistent: jv_bool(root, "persistent", false),
+    report_cookies: jv_bool(root, "reportCookies", false),
   }
   if open.partition == "" {
     // (the default partition is every other view's too: a container never shares its cookies with them)
     self.activated_word(gen, false, "no_partition")
     return
   }
+  self.note_partition(open.partition, open.persistent)
   let cookies : Array[hostapi::BrowserCookie] = []
   match json::obj_get(root, "cookies") {
     Some(json::JsonValue::JArr(items)) => {
       for item in items {
-        // A cookie's attributes go in as the Profile has them or not at all. The pinned Invar writes `lax`, `strict`
-        // and `none` alone, so an open with a cookie whose SameSite is unspecified fails before anything is written
-        // and no page is opened: never written as another. (Until Invar writes `unspecified`: invar#2603.)
-        if drm_cookie_same_site(item) == "unspecified" {
-          self.activated_word(gen, false, "cookies_unsupported")
-          return
-        }
         cookies.push(drm_cookie_of(item))
       }
     }
@@ -284,10 +873,10 @@ fn DrmContainer::open(self : DrmContainer, root : json::JsonValue) -> Unit {
   }
 }
 
-/// One command of the adapter's. Besides `open`: `close`, and for the open shown `load` (`url`), `back`, `forward`,
-/// `reload`, `stop`, `zoom` (`value`, 1 as the page is) and `corner` (`value`, in DIP). A command whose `gen` is not
-/// the open that is on, or that comes after that open ended, does nothing; a zoom or a corner asked for while its
-/// cookies are still being written is there as its view is made.
+/// One command of the adapter's.
+/// Pre-open / lifecycle: `readCookiesForUrl`, `deleteCookies`, `writeCookies`, `dropPartition`, `open`, `close`.
+/// For an open in flight or active: `corner`, `zoom`, `mute`.
+/// For an active view: `focus`, `reportCookies`, `load`, `back`, `forward`, `reload`, `stop`.
 fn drm_container_command(c : DrmContainer, raw : String) -> Unit {
   guard json::parse(raw) is Ok(root) else { return }
   let op = jv_str(root, "op", "")
@@ -295,8 +884,34 @@ fn drm_container_command(c : DrmContainer, raw : String) -> Unit {
     c.open(root)
     return
   }
+  if op == "dropPartition" {
+    let partition = jv_str(root, "partition", "")
+    if partition != "" && c.ephemeral_partitions.contains(partition) && !c.persistent_partitions.contains(partition) {
+      c.ephemeral_partitions.remove(partition)
+      ui::browser_drop_partition(partition)
+    }
+    return
+  }
+  if op == "readCookiesForUrl" {
+    c.read_cookies_for_url_cmd(root)
+    return
+  }
+  if op == "deleteCookies" {
+    c.delete_cookies_cmd(root)
+    return
+  }
+  if op == "writeCookies" {
+    c.write_cookies_cmd(root)
+    return
+  }
   let gen = jv_int(root, "gen", 0)
   if op == "close" {
+    if gen > c.closed_gen && gen < 2147483647 {
+      c.closed_gen = gen
+      if c.live == 0 {
+        c.cookie_ids.clear()
+      }
+    }
     if c.live != 0 && gen == c.live {
       c.close()
     }
@@ -320,15 +935,41 @@ fn drm_container_command(c : DrmContainer, raw : String) -> Unit {
     }
     return
   }
+  if op == "mute" {
+    let muted = jv_bool(root, "muted", false)
+    c.muted = muted
+    match c.view {
+      Some(nv) => nv.set_muted(muted)
+      None => ()
+    }
+    return
+  }
   guard c.view is Some(nv) else { return }
-  if op == "load" {
+  if op == "focus" {
+    if c.phase == drm_active {
+      nv.focus()
+    }
+  } else if op == "reportCookies" {
+    if c.phase == drm_active {
+      match c.opens.get(gen) {
+        Some(open) => {
+          if open.report_cookies {
+            let req_url = jv_str(root, "url", "")
+            let target_url = if req_url != "" { req_url } else { nv.page_at().0 }
+            c.report_cookies_for_url(gen, open.partition, open.persistent, target_url)
+          }
+        }
+        None => ()
+      }
+    }
+  } else if op == "load" {
     nv.load(jv_str(root, "url", ""))
   } else if op == "back" {
     nv.go_back()
   } else if op == "forward" {
     nv.go_forward()
   } else if op == "reload" {
-    nv.reload()
+    nv.reload(bypass_cache=jv_bool(root, "bypassCache", false))
   } else if op == "stop" {
     nv.stop_loading()
   }
