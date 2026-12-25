@@ -48,7 +48,8 @@ def choose(browser, until, action, seconds=15):
 def invoke(browser, until, action, item, seconds=15):
     deadline = time.monotonic() + seconds
     if sys.platform == "win32":
-        item.iface_invoke.Invoke()
+        from win_uia import invoke_control
+        invoke_control(lambda: menu_item(browser, until, action), initial=item)
     else:
         browser.desktop.click(item)
     until("tab menu dismissed after " + action,

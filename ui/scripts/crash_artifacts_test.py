@@ -196,6 +196,7 @@ class CrashArtifactsTest(unittest.TestCase):
         profiles = _load_profiles()
         browser = object.__new__(profiles.Browser)
         browser.click = mock.Mock()
+        browser._wait_for_settled_settings = mock.Mock()
         with mock.patch.object(profiles.sys, "platform", "win32"), \
                 mock.patch.object(profiles.TRACE, "finish"):
             browser.open_settings()
@@ -206,6 +207,7 @@ class CrashArtifactsTest(unittest.TestCase):
                 mock.call("Settings", control_type="MenuItem", invoke=True),
             ],
         )
+        browser._wait_for_settled_settings.assert_called_once_with()
 
     def test_control_forwards_control_type_only_when_specified(self):
         profiles = _load_profiles()

@@ -30,9 +30,10 @@ def check_pages(browser, until, *, settings=False):
         return until(label + " menu item", find, browser.proc)
 
     def select_menu(path):
+        from win_uia import invoke_control
         browser.click("Zan Menu")
         for label in path:
-            menu_item(label).iface_invoke.Invoke()
+            invoke_control(lambda label=label: menu_item(label))
 
     initial = pages()
     original, = initial
