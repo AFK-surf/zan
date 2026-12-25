@@ -547,6 +547,10 @@ void TestChildHwndShortcutForwardingPolicy() {
   assert(ShouldForwardChildHwndKeyToParent('T', true, false, false, false));   // Ctrl+T
   assert(ShouldForwardChildHwndKeyToParent('W', true, false, false, false));   // Ctrl+W
   assert(ShouldForwardChildHwndKeyToParent('R', true, false, false, false));   // Ctrl+R
+  assert(ShouldForwardChildHwndKeyToParent(0x74, true, false, false, false));  // Ctrl+F5 (Hard Reload)
+  assert(!ShouldForwardChildHwndKeyToParent(0x74, true, true, false, false));  // Ctrl+Alt+F5
+  assert(!ShouldForwardChildHwndKeyToParent(0x74, true, false, true, false));  // Ctrl+Shift+F5
+  assert(!ShouldForwardChildHwndKeyToParent(0x74, false, false, true, false)); // Shift+F5
   assert(ShouldForwardChildHwndKeyToParent('F', true, false, false, false));   // Ctrl+F
   assert(ShouldForwardChildHwndKeyToParent('S', true, false, false, false));   // Ctrl+S (Save Page)
   assert(ShouldForwardChildHwndKeyToParent('S', true, false, true, false));    // Ctrl+Shift+S (Toggle Sidebar)

@@ -859,6 +859,7 @@ inline bool ShouldForwardChildHwndKeyToParent(uint32_t vk,
         case 'T':     // New Tab
         case 'W':     // Close Tab
         case 'R':     // Reload
+        case 0x74:    // VK_F5 (Ctrl+F5 Hard Reload)
         case 'F':     // Find in Page
         case 'S':     // Save Page
         case 0xBC:    // VK_OEM_COMMA (Ctrl+, Settings)

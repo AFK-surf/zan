@@ -930,45 +930,51 @@ pub fn build_little_zan_bar(
     }
   }, at_start=false)
 
+  let handle_bar_shortcuts = fn(k : view::Key) -> Bool {
+    let s = state.untracked()
+    let primary_mod = if s.is_mac { ui::mod_cmd } else { ui::mod_ctrl }
+    if k.mods == primary_mod && k.code == ui::key_of_char('o') {
+      close_menu_immediate(false)
+      close_url_edit()
+      (cb.on_open_in_space)(little_zan_target_space(s).id)
+      return true
+    }
+    if k.mods == primary_mod && k.code == ui::key_of_char('w') {
+      close_menu_immediate(false)
+      close_url_edit()
+      (cb.on_close)()
+      return true
+    }
+    if (k.mods == primary_mod && k.code == ui::key_of_char('l')) ||
+       (!s.is_mac && k.mods == ui::mod_alt && k.code == ui::key_of_char('d')) {
+      if s.can_edit_url {
+        if url_edit_open.untracked() {
+          url_field.focus()
+          url_field.pick(0, url_field.text().length())
+        } else {
+          open_url_edit()
+        }
+      }
+      return true
+    }
+    // History: Back has a button once there is somewhere to go back to, forward only these keys.
+    if (k.mods == primary_mod && (k.code == ui::key_of_char('[') || k.code == ui::key_of_char(']'))) ||
+       (!s.is_mac && k.mods == ui::mod_alt && (k.code == ui::key_code_left || k.code == ui::key_code_right)) ||
+       (!s.is_mac && k.mods == 0 && k.code == ui::key_forward) {
+      let back = k.code == ui::key_of_char('[') || k.code == ui::key_code_left
+      if (if back { s.can_go_back } else { s.can_go_forward }) {
+        close_menu_immediate(false)
+        close_url_edit()
+        if back { (cb.on_go_back)() } else { (cb.on_go_forward)() }
+      }
+      return true
+    }
+    false
+  }
+
   let _ = root.fill().ground(0L)
     .on_key(fn(k : view::Key) -> Bool {
-      let s = state.untracked()
-      let primary_mod = if s.is_mac { ui::mod_cmd } else { ui::mod_ctrl }
-      if k.mods == primary_mod && k.code == ui::key_of_char('o') {
-        close_menu_immediate(false)
-        close_url_edit()
-        (cb.on_open_in_space)(little_zan_target_space(s).id)
-        return true
-      }
-      if k.mods == primary_mod && k.code == ui::key_of_char('w') {
-        close_menu_immediate(false)
-        close_url_edit()
-        (cb.on_close)()
-        return true
-      }
-      if (k.mods == primary_mod && k.code == ui::key_of_char('l')) ||
-         (!s.is_mac && k.mods == ui::mod_alt && k.code == ui::key_of_char('d')) {
-        if s.can_edit_url {
-          if url_edit_open.untracked() {
-            url_field.focus()
-            url_field.pick(0, url_field.text().length())
-          } else {
-            open_url_edit()
-          }
-        }
-        return true
-      }
-      // History: Back has a button once there is somewhere to go back to, forward only these keys.
-      if (k.mods == primary_mod && (k.code == ui::key_of_char('[') || k.code == ui::key_of_char(']'))) ||
-         (!s.is_mac && k.mods == ui::mod_alt && (k.code == ui::key_code_left || k.code == ui::key_code_right)) {
-        let back = k.code == ui::key_of_char('[') || k.code == ui::key_code_left
-        if (if back { s.can_go_back } else { s.can_go_forward }) {
-          close_menu_immediate(false)
-          close_url_edit()
-          if back { (cb.on_go_back)() } else { (cb.on_go_forward)() }
-        }
-        return true
-      }
+      if handle_bar_shortcuts(k) { return true }
       if k.mods == 0 && k.code == ui::key_escape {
         if url_edit_open.untracked() {
           if cmd_ime_composing(url_field) {
@@ -1561,7 +1567,7 @@ pub fn build_little_zan_bar(
           fn(dlg : view::View, _d : headless::Dialog) -> Unit {
             let _ = dlg.width(view::Live::By(fn() { Some(pal_w()) }))
             let _ = shell_palette_panel(dlg, pal_w, fn(card : view::View) -> Unit {
-              let _ = card.moves_window(false)
+              let _ = card.moves_window(false).on_key(handle_bar_shortcuts)
               cmd_field_row(
                 card,
                 url_field,
