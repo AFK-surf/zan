@@ -31,6 +31,30 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.27">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.27</span>
+        <time class="cl-date" datetime="2026-12-25">December 25, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Windows sidebar and toolbar on the remote GPU host by default, keyboard focus stays on the page on Windows, a downloaded Windows update installs at the next start, Undo on toasts, Settings glass fixes, smoother New Folder, drag to reorder Spaces, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Windows: the sidebar and toolbar now run on the remote GPU host by default (#1173, #1300, #1307)</strong>: On Windows the sidebar, toolbar and pop-ups are now drawn by the split remote GPU host by default (it was opt-in in 0.5.24). Where GPU compositing is unavailable or is lost while running, Zan falls back to the previous host; the address bar reports its text to screen readers through UI Automation's ValuePattern.</li>
+        <li><strong>Windows: keyboard focus stays on the page, and Ctrl+N works from the sidebar (#1322)</strong>: Clicking blank space, a tab row, a folder or the toolbar buttons no longer takes keyboard focus away from the web page; after going to an address from the Address Bar, typing and Space go to the page again; and Ctrl+N opens a new window while the sidebar or the Address Bar has focus.</li>
+        <li><strong>Windows: a downloaded update installs the next time Zan is started (#1316)</strong>: On a machine install (<code>C:\Program Files\Zan</code>), an update that was downloaded but never applied is now installed when Zan is next started, after a Windows administrator prompt; declining it starts Zan as usual and it is not asked again for that update. Before, it was installed only from <strong>Restart to Update</strong> inside the browser.</li>
+        <li><strong>Undo on toasts (#1277)</strong>: A toast that says something can be undone now ends in an <strong>Undo</strong> button: it restores the folder or Space just deleted, or reopens every tab closed by <strong>Clear Today</strong>.</li>
+        <li><strong>Sidebar: drag a Space's icon to reorder Spaces (#1323)</strong>: Dragging a Space's icon in the row at the foot of the sidebar now moves that Space to another place in the order.</li>
+        <li><strong>Welcome animation renders faster (#1327, #1328)</strong>: The 3D welcome animation shown the first time Zan starts does less work each frame on macOS and Windows.</li>
+        <li><strong>Settings glass (#1279, #1278, #1302)</strong>: On macOS the page behind Settings is blurred from the first frame instead of showing sharp text as the dialog fades in, a second sheet of glass keeps large bold text from showing through once it has settled, and opening <strong>Import from Another Browser…</strong> over Settings no longer leaves a Settings-shaped pane of glass behind.</li>
+        <li><strong>Settings no longer flashes after closing (#1230)</strong>: Pressing Cmd/Ctrl+T right after closing Settings could show the closed dialog and its dimmed backdrop for one frame; it no longer does, on macOS and Windows.</li>
+        <li><strong>Sidebar: New Folder eases in (#1280)</strong>: The New Folder and New Subfolder rows now open and close smoothly instead of jumping the list, and the list scrolls to the row only when it is out of sight.</li>
+        <li><strong>Sidebar menus &amp; screen readers (#1308, #1325, #1326)</strong>: A sidebar menu card that is not on screen yet can no longer be reached by screen readers, the keyboard or clicks; this includes the Zan Menu, whose items could appear twice to screen readers for a moment while it opened on Windows, and the picture that follows the pointer while a tab or folder is dragged, which is now hidden from screen readers.</li>
+        <li><strong>Groundwork, not visible yet (#1304, #1299)</strong>: Adds the interface side of dragging a Split View pane by a grip in its header, which shows once a later host supports it, and corrects one rule of the Mixed DRM Tab state machine, which is not connected to the browser yet.</li>
+        <li><strong>Release &amp; build tooling (#1312, #1317, #1310, #1314, #1311, #1298, #1303, #1281, #1319, #1320, #1329, #1332, #1338)</strong>: A release can now be published to a percentage of installs, and that percentage changed or the release paused afterwards; the Windows host build stops when <code>gn check</code> fails and prints all of it; a hung <code>git</code> can no longer hold the Chromium build lock; and the Windows browser suites stage and verify all three remote host libraries; on the remote GPU host the multi-select check is skipped until a follow-up.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>159.84 MiB</code>, <code>0.5.25 → 0.5.27</code> <code>.zdelta</code> <code>93.42 MiB</code>, <code>-41.6%</code>, built at <code>b62b6e81</code>) and <code>win32-x64</code> (<code>209.94 MiB</code>, <code>0.5.25 → 0.5.27</code> <code>.zdelta</code> <code>74.15 MiB</code>, <code>-64.7%</code>, built at <code>b62b6e81</code>) <code>0.5.27-m159.0.8154.113</code> hosts with the <code>release</code> GN profile (official PGO + ThinLTO) on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>322fddc5</code> and Invar <code>a3241d66</code> (0 post-cut engine commits). Version 0.5.26 was not released.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.25">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.25</span>

@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.27] - 2026-12-25
+
+### Added & Improved
+- **Windows: the sidebar and toolbar now run on the remote GPU host by default (#1173, #1300, #1307)**: On Windows the sidebar, toolbar and pop-ups are now drawn by the split remote GPU host by default (it was opt-in in 0.5.24). Where GPU compositing is unavailable or is lost while running, Zan falls back to the previous host; the address bar reports its text to screen readers through UI Automation's ValuePattern.
+- **Windows: keyboard focus stays on the page, and Ctrl+N works from the sidebar (#1322)**: Clicking blank space, a tab row, a folder or the toolbar buttons no longer takes keyboard focus away from the web page; after going to an address from the Address Bar, typing and Space go to the page again; and Ctrl+N opens a new window while the sidebar or the Address Bar has focus.
+- **Windows: a downloaded update installs the next time Zan is started (#1316)**: On a machine install (`C:\Program Files\Zan`), an update that was downloaded but never applied is now installed when Zan is next started, after a Windows administrator prompt; declining it starts Zan as usual and it is not asked again for that update. Before, it was installed only from **Restart to Update** inside the browser.
+- **Undo on toasts (#1277)**: A toast that says something can be undone now ends in an **Undo** button: it restores the folder or Space just deleted, or reopens every tab closed by **Clear Today**.
+- **Sidebar: drag a Space's icon to reorder Spaces (#1323)**: Dragging a Space's icon in the row at the foot of the sidebar now moves that Space to another place in the order.
+- **Welcome animation renders faster (#1327, #1328)**: The 3D welcome animation shown the first time Zan starts does less work each frame on macOS and Windows.
+- **Settings glass (#1279, #1278, #1302)**: On macOS the page behind Settings is blurred from the first frame instead of showing sharp text as the dialog fades in, a second sheet of glass keeps large bold text from showing through once it has settled, and opening **Import from Another Browser…** over Settings no longer leaves a Settings-shaped pane of glass behind.
+- **Settings no longer flashes after closing (#1230)**: Pressing Cmd/Ctrl+T right after closing Settings could show the closed dialog and its dimmed backdrop for one frame; it no longer does, on macOS and Windows.
+- **Sidebar: New Folder eases in (#1280)**: The New Folder and New Subfolder rows now open and close smoothly instead of jumping the list, and the list scrolls to the row only when it is out of sight.
+- **Sidebar menus & screen readers (#1308, #1325, #1326)**: A sidebar menu card that is not on screen yet can no longer be reached by screen readers, the keyboard or clicks; this includes the Zan Menu, whose items could appear twice to screen readers for a moment while it opened on Windows, and the picture that follows the pointer while a tab or folder is dragged, which is now hidden from screen readers.
+- **Groundwork, not visible yet (#1304, #1299)**: Adds the interface side of dragging a Split View pane by a grip in its header, which shows once a later host supports it, and corrects one rule of the Mixed DRM Tab state machine, which is not connected to the browser yet.
+- **Release & build tooling (#1312, #1317, #1310, #1314, #1311, #1298, #1303, #1281, #1319, #1320, #1329, #1332, #1338)**: A release can now be published to a percentage of installs, and that percentage changed or the release paused afterwards; the Windows host build stops when `gn check` fails and prints all of it; a hung `git` can no longer hold the Chromium build lock; and the Windows browser suites stage and verify all three remote host libraries; on the remote GPU host the multi-select check is skipped until a follow-up.
+
+### Engine
+- Rebuilt both `darwin-arm64` (`159.84 MiB`, `0.5.25 → 0.5.27` `.zdelta` `93.42 MiB`, `-41.6%`, built at `b62b6e81`) and `win32-x64` (`209.94 MiB`, `0.5.25 → 0.5.27` `.zdelta` `74.15 MiB`, `-64.7%`, built at `b62b6e81`) `0.5.27-m159.0.8154.113` hosts with the `release` GN profile (official PGO + ThinLTO) on Chromium Stable `159.0.8154.113` (`d5259508`) hosted on `https://engine.zan.bz`, paired with Pion `322fddc5` and Invar `a3241d66` (0 post-cut engine commits). Version 0.5.26 was not released.
+
 ## [0.5.25] - 2026-12-25
 
 ### Added & Improved
