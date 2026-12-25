@@ -25,6 +25,7 @@ fn sim_json(active~ : String = "s0", profile~ : String = "Default", play_of~ : S
   "{\"windowId\":\"w-sim\",\"darkMode\":false,\"hostCaps\":{\"updateSpaceV1\":\{caps},\"focusSidebarV1\":\{caps},\"setSpaceProfileV1\":\{caps},\"moveSpaceIntoFolderV1\":\{caps},\"popupV1\":\{popup}}," +
   "\"activeProfileId\":\"\{profile}\",\"activeSpaceId\":\"\{active}\",\"activeTabId\":1,\"spaces\":[" + sp.join(",") + "]," +
   "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":\{profile == "Default"}}" + (if one { "" } else { ",{\"id\":\"Other\",\"name\":\"Studio\",\"active\":\{profile == "Other"}}" }) + "]," +
+  (if caps { "\"searchEngines\":[{\"id\":\"g\",\"name\":\"Google\",\"default\":true},{\"id\":\"d\",\"name\":\"DuckDuckGo\",\"default\":false}]," } else { "" }) +
   "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"s0\",\"items\":[]}]," +
   "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"s0\"}]" + extra + "}"
 }

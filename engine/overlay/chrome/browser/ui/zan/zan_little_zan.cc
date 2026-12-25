@@ -1444,8 +1444,10 @@ class LittleZan final : public views::WidgetDelegate,
         }
         omnibox_seq_ = seq;
         omnibox_query_ = query;
-        omnibox_matches_ = omnibox_session_->Query(profile_, profile_id_, seq,
-                                                   query, /*is_new_tab=*/false);
+        // (its window is no Space's: the Profile's default engine)
+        omnibox_matches_ = omnibox_session_->Query(
+            profile_, profile_id_, /*space_engine=*/std::string(), seq, query,
+            /*is_new_tab=*/false);
         Push();
         ok = true;
       }

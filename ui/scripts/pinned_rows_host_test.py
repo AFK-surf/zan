@@ -381,7 +381,7 @@ struct ShellView {
   }
 };
 struct NavResolution { GURL url; };
-NavResolution ResolveNavUrl(Profile*, const std::string& raw) { return {GURL(raw)}; }
+NavResolution ResolveNavUrl(Profile*, const std::string& raw, const std::string&) { return {GURL(raw)}; }
 void SaveWindowSpace(BrowserWindowInterface*, const std::string&) {}
 struct ZanWindowGroup {
   std::function<void()> show;
@@ -426,6 +426,7 @@ struct ZanInvarSidebar {
   explicit ZanInvarSidebar(BrowserWindowInterface* b) : browser(b) {}
   BrowserWindowInterface* GetActiveBrowser() const { return browser; }
   std::string GetActiveProfileId() const { return profile_id_; }
+  std::string ActiveSpaceSearchEngine() const { return {}; }
   std::string EffectiveSpaceId(std::set<std::string>* profile_spaces) const {
     if (profile_spaces) *profile_spaces = {"s1", "s2"};
     return active_space_id_;

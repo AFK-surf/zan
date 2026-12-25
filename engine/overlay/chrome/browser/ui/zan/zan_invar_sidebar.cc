@@ -107,6 +107,7 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_site_controls_policy.h"
+#include "chrome/browser/ui/zan/zan_space_search.h"
 #include "chrome/browser/ui/zan/zan_space_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
@@ -194,7 +195,11 @@ struct ResolvedNav {
   ui::PageTransition transition = ui::PAGE_TRANSITION_TYPED;
 };
 
-ResolvedNav ResolveNavUrl(Profile* profile, const std::string& raw) {
+// `space_engine`: the engine the Space it is typed in searches with, "" for the
+// Profile's default (zan_space_search.h).
+ResolvedNav ResolveNavUrl(Profile* profile,
+                          const std::string& raw,
+                          const std::string& space_engine = std::string()) {
   std::string trimmed;
   base::TrimWhitespaceASCII(raw, base::TRIM_ALL, &trimmed);
   if (trimmed.empty()) {
@@ -209,6 +214,7 @@ ResolvedNav ResolveNavUrl(Profile* profile, const std::string& raw) {
                            /*allow_exact_keyword_match=*/true,
                            metrics::OmniboxEventProto::OTHER, &match,
                            /*alternate_nav_url=*/nullptr);
+      SearchWithSpaceEngine(profile, space_engine, &match);
       if (match.destination_url.is_valid()) {
         return {match.destination_url, match.transition};
       }
@@ -586,6 +592,25 @@ std::string ReadSpaceEditFields(const base::DictValue& params,
   return {};
 }
 
+// Reads the engine a Space is to search with (`setSpaceSearchEngine`): one of
+// `engines` (SpaceSearchEngines), or "" for the Profile's default.
+std::string ReadSpaceSearchEngine(const base::DictValue& params,
+                                  const base::ListValue& engines,
+                                  base::DictValue* fields) {
+  const std::string* picked = params.FindString("searchEngine");
+  bool known = picked && picked->empty();
+  for (const base::Value& item : engines) {
+    const base::DictValue* engine = item.GetIfDict();
+    const std::string* id = engine ? engine->FindString("id") : nullptr;
+    known |= picked && id && *id == *picked;
+  }
+  if (!known) {
+    return "invalid_search_engine";
+  }
+  fields->Set("searchEngine", *picked);
+  return {};
+}
+
 // Reads a Space theme as the shell sends it (`updateSpaceTheme`,
 // `createSpace`) and checks it (zan_space_theme_policy.h). Returns "" with
 // `fields` holding the Space's `theme` and `accentColor` to keep, else the
@@ -927,6 +952,23 @@ BrowserWindowInterface* ZanInvarSidebar::GetActiveBrowser() const {
     }
   }
   return browser_;
+}
+
+std::string ZanInvarSidebar::ActiveSpaceSearchEngine() const {
+  std::set<std::string> own_spaces;
+  const std::string shown = EffectiveSpaceId(&own_spaces);
+  if (!own_spaces.contains(shown)) {
+    return std::string();
+  }
+  for (const base::Value& item : cached_spaces_) {
+    const base::DictValue* sp = item.GetIfDict();
+    const std::string* id = sp ? sp->FindString("id") : nullptr;
+    if (id && *id == shown) {
+      const std::string* engine = sp->FindString("searchEngine");
+      return engine ? *engine : std::string();
+    }
+  }
+  return std::string();
 }
 
 std::string ZanInvarSidebar::GetActiveProfileId() const {
@@ -5452,7 +5494,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     auto self = weak_factory_.GetWeakPtr();
     const std::string* url = params.FindString("url");
     const GURL target = url && !url->empty()
-                            ? ResolveNavUrl(active_browser->GetProfile(), *url).url
+                            ? ResolveNavUrl(active_browser->GetProfile(), *url,
+                                            ActiveSpaceSearchEngine())
+                                  .url
                             : GURL();
     const std::string* folder_id = params.FindString("folderId");
     const bool want_pinned = params.FindBool("pinned").value_or(false) ||
@@ -5617,7 +5661,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     const ResolvedNav nav =
-        ResolveNavUrl(active_browser->GetProfile(), *raw_url);
+        ResolveNavUrl(active_browser->GetProfile(), *raw_url,
+                      ActiveSpaceSearchEngine());
     if (!nav.url.is_valid()) {
       Reply(reply_surface_id, req_id, true, base::Value(false));
       return;
@@ -6065,7 +6110,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     cached_omnibox_query_ = query;
     const uint64_t expected_generation = omnibox_session_generation_;
     cached_omnibox_matches_ =
-        omnibox_session_->Query(active_profile, active_pid, seq, query, is_new_tab);
+        omnibox_session_->Query(active_profile, active_pid,
+                                ActiveSpaceSearchEngine(), seq, query,
+                                is_new_tab);
     PrefetchFaviconsForMatchList(cached_omnibox_matches_);
     Reply(reply_surface_id, req_id, true, base::Value(true));
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -7676,7 +7723,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
-  if (method == "updateSpaceTheme" || method == "updateSpace") {
+  if (method == "updateSpaceTheme" || method == "updateSpace" ||
+      method == "setSpaceSearchEngine") {
     // Only patch the requested fields on the FIFO runner. A deleted Space
     // stays deleted, and a concurrent theme or name change is preserved.
     Profile* host_profile = browser_->GetProfile();
@@ -7704,8 +7752,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
     base::DictValue fields;
     if (std::string err =
-            method == "updateSpace"
-                ? ReadSpaceEditFields(params, &fields)
+            method == "updateSpace" ? ReadSpaceEditFields(params, &fields)
+            : method == "setSpaceSearchEngine"
+                ? ReadSpaceSearchEngine(
+                      params, SpaceSearchEngines(active_profile), &fields)
                 : ReadSpaceThemeFields(params.FindDict("theme"), &fields);
         !err.empty()) {
       Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
@@ -10781,12 +10831,20 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
       if (const base::DictValue* theme = sp->FindDict("theme")) {
         out.Set("theme", theme->Clone());
       }
+      if (const std::string* engine = sp->FindString("searchEngine");
+          engine && !engine->empty()) {
+        out.Set("searchEngine", *engine);
+      }
       spaces_out.Append(std::move(out));
     }
   }
   snap.Set("spaces", std::move(spaces_out));
 
   BrowserWindowInterface* snapshot_browser = GetActiveBrowser();
+  // (the Profile in use's: what one of its Spaces may search with)
+  snap.Set("searchEngines",
+           SpaceSearchEngines(snapshot_browser ? snapshot_browser->GetProfile()
+                                               : nullptr));
   TabStripModel* snapshot_model =
       snapshot_browser ? snapshot_browser->GetTabStripModel() : nullptr;
   const int snapshot_active_index =

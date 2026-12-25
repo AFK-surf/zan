@@ -58,7 +58,11 @@ struct WeakFactory2 {
   WeakSelf GetWeakPtr() { return {}; }
 };
 struct Navigation { GURL url; };
-Navigation ResolveNavUrl(int, const std::string& value) { return {GURL(value)}; }
+Navigation ResolveNavUrl(int, const std::string& value, const std::string& engine) {
+  assert(engine == "own");  // The Space's engine goes with what is typed.
+  return {GURL(value)};
+}
+std::string ActiveSpaceSearchEngine() { return "own"; }
 struct Call { Browser* window; GURL url; int position; bool active; };
 std::vector<Call> calls;
 std::vector<std::string> shortcuts;
