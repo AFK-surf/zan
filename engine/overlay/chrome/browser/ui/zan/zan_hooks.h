@@ -257,6 +257,7 @@ std::optional<bool> DrmTabCanGoForward(content::WebContents* web_contents);
 bool DrmTabGoForward(content::WebContents* web_contents);
 bool DrmTabReload(content::WebContents* web_contents, bool bypass_cache);
 bool DrmTabStop(content::WebContents* web_contents);
+void DrmTabFocusPage(content::WebContents* web_contents);
 
 }  // namespace zan
 

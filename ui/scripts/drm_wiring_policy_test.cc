@@ -1071,28 +1071,25 @@ void TestAdversarialPendingUnstartedBeforeUnloadCancelAndRetry() {
 }
 
 void TestAdversarialContainerNavigationPriorityVsRootFallback() {
-  // Verifies DrmTabCanGoBack/Forward + GoBack/GoForward/Reload/Stop semantics:
-  // in_container with internal history prioritizes container; root page falls
-  // back to Chromium history (std::nullopt / false) while Reload & Stop stay
+  // Verifies production DrmTabSnapshotCanGoBack/Forward + GoBack/GoForward/
+  // Reload/Stop semantics: in_container with internal history prioritizes
+  // container; container root page falls back to Chromium back history
+  // (std::nullopt) while explicitly returning false for forward (never
+  // leaking parked Chromium page forward history), and Reload & Stop stay
   // routed to the active container.
   SimulatedWiring w;
-  auto can_go_back = [&]() -> std::optional<bool> {
-    const DrmDisplaySnapshot snap =
-        BuildDrmDisplaySnapshot(w.controller().display_state(), std::nullopt);
-    return (snap.in_container && snap.can_go_back) ? std::optional<bool>(true)
-                                                   : std::nullopt;
-  };
-  auto can_go_forward = [&]() -> std::optional<bool> {
-    const DrmDisplaySnapshot snap =
-        BuildDrmDisplaySnapshot(w.controller().display_state(), std::nullopt);
-    return (snap.in_container && snap.can_go_forward)
-               ? std::optional<bool>(true)
-               : std::nullopt;
+  auto snapshot = [&]() -> DrmDisplaySnapshot {
+    return BuildDrmDisplaySnapshot(w.controller().display_state(),
+                                   std::nullopt);
   };
 
   // Outside container (kChromium): everything defers to Chromium.
-  check(!can_go_back().has_value() && !can_go_forward().has_value(),
-        "adv6: outside container can_go_back/forward return nullopt");
+  {
+    const DrmDisplaySnapshot snap = snapshot();
+    check(!DrmTabSnapshotCanGoBack(snap).has_value() &&
+              !DrmTabSnapshotCanGoForward(snap).has_value(),
+          "adv6: outside container can_go_back/forward return nullopt");
+  }
   check(!w.controller().GoBack() && !w.controller().GoForward() &&
             !w.controller().Reload(false) && !w.controller().Stop(),
         "adv6: outside container commands return false");
@@ -1104,10 +1101,13 @@ void TestAdversarialContainerNavigationPriorityVsRootFallback() {
   w.host()->FireActivated();
   w.host()->FireNavState(kNetflix, /*can_go_back=*/true,
                          /*can_go_forward=*/true);
-  check(can_go_back() == std::optional<bool>(true),
-        "adv6: in_container with history can_go_back=true");
-  check(can_go_forward() == std::optional<bool>(true),
-        "adv6: in_container with history can_go_forward=true");
+  {
+    const DrmDisplaySnapshot snap = snapshot();
+    check(DrmTabSnapshotCanGoBack(snap) == std::optional<bool>(true),
+          "adv6: in_container with history can_go_back=true");
+    check(DrmTabSnapshotCanGoForward(snap) == std::optional<bool>(true),
+          "adv6: in_container with history can_go_forward=true");
+  }
   check(w.controller().GoBack() && w.host()->go_back_calls() == 1,
         "adv6: GoBack handled inside container");
   check(w.controller().GoForward() && w.host()->go_forward_calls() == 1,
@@ -1119,11 +1119,18 @@ void TestAdversarialContainerNavigationPriorityVsRootFallback() {
         "adv6: Stop handled inside container");
 
   // Container root page (can_go_back=false, can_go_forward=false):
-  // back/forward fall back to Chromium history; reload/stop stay in container.
+  // back falls back to Chromium history (nullopt), while forward explicitly
+  // returns false so parked Chromium forward history never leaks; reload/stop
+  // stay in container.
   w.host()->FireNavState(kNetflix, /*can_go_back=*/false,
                          /*can_go_forward=*/false);
-  check(!can_go_back().has_value() && !can_go_forward().has_value(),
-        "adv6: container root page returns nullopt to fall back to Chromium");
+  {
+    const DrmDisplaySnapshot snap = snapshot();
+    check(!DrmTabSnapshotCanGoBack(snap).has_value(),
+          "adv6: container root page can_go_back returns nullopt for Chromium fallback");
+    check(DrmTabSnapshotCanGoForward(snap) == std::optional<bool>(false),
+          "adv6: container root page can_go_forward returns explicit false");
+  }
   check(!w.controller().GoBack() && w.host()->go_back_calls() == 1,
         "adv6: root GoBack returns false for Chromium history fallback");
   check(!w.controller().GoForward() && w.host()->go_forward_calls() == 1,
