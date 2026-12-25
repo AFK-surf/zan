@@ -79,6 +79,7 @@ source_set("zan_win_policies") {
     "zan_remote_win_policy.h",
     "zan_win_identity_policy.h",
     "zan_win_jumplist_policy.h",
+    "zan_win_occlusion_policy.h",
   ]
 }
 

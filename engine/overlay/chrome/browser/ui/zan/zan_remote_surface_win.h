@@ -32,6 +32,8 @@
 #include "chrome/browser/ui/zan/zan_remote_receipt.h"
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
 #include "chrome/browser/ui/zan/zan_remote_win_policy.h"
+#include "chrome/browser/ui/zan/zan_win_occlusion_policy.h"
+#include "chrome/browser/ui/zan/zan_window_backdrop.h"
 #include "components/viz/common/frame_timing_details.h"
 #include "components/viz/common/quads/compositor_frame.h"
 #include "components/viz/common/surfaces/local_surface_id.h"
@@ -165,6 +167,9 @@ inline void SetWindowCloakedWin(HWND hwnd, bool cloaked) {
   if (!hwnd || !::IsWindow(hwnd)) return;
   const BOOL value = cloaked ? TRUE : FALSE;
   ::DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &value, sizeof(value));
+  if (!cloaked) {
+    zan::WakeNativeWindowOcclusionWin(hwnd);
+  }
 }
 
 // Per-surface layer, buffer pool, flow queue, and compositor visibility state.
@@ -232,7 +237,12 @@ struct SurfaceWin final : public ui::CompositorObserver {
     return cloak_hwnd != nullptr && !cloak_waiting_present;
   }
   void EngagePreShowCloak(HWND hwnd) {
-    if (!hwnd || !::IsWindow(hwnd)) return;
+    if (!ShouldEngageWinPreShowCloak(
+            hwnd != nullptr, hwnd && ::IsWindow(hwnd) != FALSE,
+            hwnd && ::IsWindowVisible(hwnd) != FALSE,
+            hwnd && ::IsIconic(hwnd) != FALSE)) {
+      return;
+    }
     if (cloak_hwnd && cloak_hwnd != hwnd)
       SetWindowCloakedWin(cloak_hwnd, false);
     cloak_hwnd = hwnd;

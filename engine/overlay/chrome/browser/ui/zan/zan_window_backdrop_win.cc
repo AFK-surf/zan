@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/command_line.h"
+#include "base/feature_list.h"
 #include "base/memory/raw_ptr.h"
 #include "base/no_destructor.h"
 #include "base/win/registry.h"
@@ -18,7 +19,13 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_win_occlusion_policy.h"
 #include "content/public/browser/gpu_data_manager.h"
+// Private to //ui/aura/BUILD.gn but AURA_EXPORT'd; matches browser_view.cc.
+#include "ui/aura/native_window_occlusion_tracker_win.h"  // nogncheck
+#include "ui/aura/window.h"
+#include "ui/aura/window_tree_host.h"
+#include "ui/base/ui_base_features.h"
 #include "ui/views/view.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/win/hwnd_util.h"
@@ -190,6 +197,49 @@ void DetachWindowBackdropWin(const BrowserWindowInterface* browser) {
     BackdropMap().erase(it);
   }
   CallbackMap().erase(browser);
+}
+
+void WakeNativeWindowOcclusionWin(HWND hwnd) {
+  if (!hwnd || !::IsWindow(hwnd)) {
+    return;
+  }
+  const bool window_visible = ::IsWindowVisible(hwnd) != FALSE;
+  const bool window_iconic = ::IsIconic(hwnd) != FALSE;
+  BOOL dwm_cloaked = FALSE;
+  const bool window_cloaked =
+      SUCCEEDED(::DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &dwm_cloaked,
+                                        sizeof(dwm_cloaked))) &&
+      dwm_cloaked != FALSE;
+  const bool feature_enabled =
+      base::FeatureList::IsEnabled(features::kCalculateNativeWinOcclusion);
+  if (!ShouldWakeWinOcclusionTracker(
+          /*has_hwnd=*/true, /*is_window=*/true, window_visible, window_iconic,
+          window_cloaked, feature_enabled, /*host_occlusion_enabled=*/true,
+          /*root_is_root=*/true, /*root_visible=*/true,
+          /*tracker_observing_root=*/true)) {
+    return;
+  }
+  aura::WindowTreeHost* host =
+      aura::WindowTreeHost::GetForAcceleratedWidget(hwnd);
+  aura::Window* root = host ? host->window() : nullptr;
+  if (!host || !root ||
+      !ShouldWakeWinOcclusionTracker(
+          /*has_hwnd=*/true, /*is_window=*/true, window_visible, window_iconic,
+          window_cloaked, feature_enabled,
+          host->IsNativeWindowOcclusionEnabled(), root->IsRootWindow(),
+          root->IsVisible(), /*tracker_observing_root=*/true)) {
+    return;
+  }
+  aura::NativeWindowOcclusionTrackerWin* tracker =
+      aura::NativeWindowOcclusionTrackerWin::GetOrCreateInstance();
+  if (!ShouldWakeWinOcclusionTracker(
+          /*has_hwnd=*/true, /*is_window=*/true, window_visible, window_iconic,
+          window_cloaked, feature_enabled,
+          host->IsNativeWindowOcclusionEnabled(), root->IsRootWindow(),
+          root->IsVisible(), tracker && root->HasObserver(tracker))) {
+    return;
+  }
+  tracker->OnWindowVisibilityChanged(root, true);
 }
 
 bool IsWindowBackdropTranslucent(const BrowserWindowInterface* browser) {

@@ -6,6 +6,7 @@
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "chrome/browser/ui/zan/zan_window_backdrop.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -1493,6 +1494,7 @@ void SetWindowUnseenPlatform(views::Widget* widget, bool unseen) {
                      SWP_FRAMECHANGED);
     RedrawWindow(hwnd, nullptr, nullptr,
                  RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    WakeNativeWindowOcclusionWin(hwnd);
   }
 }
 

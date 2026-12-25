@@ -733,7 +733,7 @@ index a24088e544656cbe911895ef714c7ee08b93fb2e..ff0dd8f98e2a3539e9bb5b866272e507
 +
    // On Windows, the caption buttons are always on the right. If the horizontal
 diff --git a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
-index 234e7a390abf8ea6129503181a9f682767e87c6e..e6c9aa58ec47aabc45c1e64f411cdbf13c800c74 100644
+index 234e7a390abf8ea6129503181a9f682767e87c6e..50e0e56420d6acc4f8a89ac3e558dd389af72909 100644
 --- a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
 @@ -3,6 +3,8 @@
@@ -767,7 +767,18 @@ index 234e7a390abf8ea6129503181a9f682767e87c6e..e6c9aa58ec47aabc45c1e64f411cdbf1
    // This will make BrowserWindowState remember the initial workspace.
    // It has to be called after DesktopNativeWidgetAura is observing the host
    // and the session service is tracking the window.
-@@ -383,6 +395,16 @@ bool BrowserDesktopWindowTreeHostWin::GetDwmFrameInsetsInPixels(
+@@ -312,6 +324,10 @@ void BrowserDesktopWindowTreeHostWin::Show(
+     }
+   }
+   DesktopWindowTreeHostWin::Show(show_state, restore_bounds);
++  if (zan::ShouldWakeWinOcclusionAfterShow(
++          show_state == ui::mojom::WindowShowState::kMinimized)) {
++    zan::WakeNativeWindowOcclusionWin(GetHWND());
++  }
+ }
+ 
+ void BrowserDesktopWindowTreeHostWin::HandleWindowMinimizedOrRestored(
+@@ -383,6 +399,16 @@ bool BrowserDesktopWindowTreeHostWin::GetDwmFrameInsetsInPixels(
      return false;
    }
  
@@ -784,7 +795,7 @@ index 234e7a390abf8ea6129503181a9f682767e87c6e..e6c9aa58ec47aabc45c1e64f411cdbf1
    // Don't extend the glass in at all if it won't be visible.
    *insets = gfx::Insets();
    return true;
-@@ -409,6 +431,9 @@ void BrowserDesktopWindowTreeHostWin::HandleCreate() {
+@@ -409,6 +435,9 @@ void BrowserDesktopWindowTreeHostWin::HandleCreate() {
  }
  
  void BrowserDesktopWindowTreeHostWin::HandleDestroying() {
@@ -794,7 +805,7 @@ index 234e7a390abf8ea6129503181a9f682767e87c6e..e6c9aa58ec47aabc45c1e64f411cdbf1
    browser_window_property_manager_.reset();
    DesktopWindowTreeHostWin::HandleDestroying();
  }
-@@ -417,6 +442,24 @@ bool BrowserDesktopWindowTreeHostWin::PreHandleMSG(UINT message,
+@@ -417,6 +446,24 @@ bool BrowserDesktopWindowTreeHostWin::PreHandleMSG(UINT message,
                                                     WPARAM w_param,
                                                     LPARAM l_param,
                                                     LRESULT* result) {
@@ -819,7 +830,7 @@ index 234e7a390abf8ea6129503181a9f682767e87c6e..e6c9aa58ec47aabc45c1e64f411cdbf1
    switch (message) {
      case WM_ENDSESSION:
        chrome::SessionEnding();
-@@ -491,6 +534,14 @@ void BrowserDesktopWindowTreeHostWin::PostHandleMSG(UINT message,
+@@ -491,6 +538,14 @@ void BrowserDesktopWindowTreeHostWin::PostHandleMSG(UINT message,
        }
        break;
      }
@@ -834,7 +845,7 @@ index 234e7a390abf8ea6129503181a9f682767e87c6e..e6c9aa58ec47aabc45c1e64f411cdbf1
    }
  }
  
-@@ -544,7 +595,7 @@ bool BrowserDesktopWindowTreeHostWin::ShouldUseNativeFrame() const {
+@@ -544,7 +599,7 @@ bool BrowserDesktopWindowTreeHostWin::ShouldUseNativeFrame() const {
  bool BrowserDesktopWindowTreeHostWin::ShouldWindowContentsBeTransparent()
      const {
    CHECK(browser_view_);
