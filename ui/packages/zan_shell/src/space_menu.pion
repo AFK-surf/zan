@@ -1,10 +1,10 @@
 // The Space's menu: a secondary press on the sidebar's empty end, under its last tab (shell_ui's `on_list_blank_menu`),
 // opens it where it was pressed. It holds what the Space already has, in two clean groups:
-// Edit Theme Color…, New Folder, Set Profile (its Profiles in a card beside it; a pick is asked again in a dialog
-// before the Space goes to it), Export into Folder (the Spaces in such a card: the Space becomes a folder of the one
-// picked, at once, as Undo brings it back), Search Engine (such a card: the one searches made in the Space go to),
-// Manage Spaces… | Delete Space (red, while another Space is left to go to; asked again in a dialog over the window
-// before it goes, delete_dialog.pion).
+// Edit Theme Color…, New Folder, New Live Folder… (its field takes a feed's address), Set Profile (its Profiles in a
+// card beside it; a pick is asked again in a dialog before the Space goes to it), Export into Folder (the Spaces in
+// such a card: the Space becomes a folder of the one picked, at once, as Undo brings it back), Search Engine (such a
+// card: the one searches made in the Space go to), Manage Spaces… | Delete Space (red, while another Space is left to
+// go to; asked again in a dialog over the window before it goes, delete_dialog.pion).
 // A Space's icon in the foot opens it too (`on_space_icon_menu`), for that Space: the one the window shows or another.
 // Another Space's holds the same rows. What is done in the sidebar itself is done for the Space the window shows (its
 // name and its icon's picker at the header, a folder in its list, its theme), so the window goes to the Space first and
@@ -41,6 +41,7 @@ enum SpaceMenuAct {
   Rename
   Icon
   Folder
+  LiveFolder
   Theme
   Profile(String)
   Delete
@@ -113,6 +114,7 @@ fn zan_space_menu_do(store : SidebarStore, sb : SidebarStore, sid : String, what
       None => zan_space_edit_open(sb, "sidebar", sid, SPACE_EDIT_ICON)
     }
     SpaceMenuAct::Folder => zan_open_new_folder(sb)
+    SpaceMenuAct::LiveFolder => zan_open_new_folder(sb, live=true)
     SpaceMenuAct::Theme => zan_open_space_theme(store)
     SpaceMenuAct::Profile(pid) => zan_ask_space_profile(store, sid, pid)
     SpaceMenuAct::Delete => zan_ask_delete_space(store, sid)
@@ -188,7 +190,7 @@ fn zan_space_menu_act(
     fn() {
       let (sid, sb) = (target_by(), action_store())
       match what {
-        SpaceMenuAct::Rename | SpaceMenuAct::Icon | SpaceMenuAct::Folder => close_to_field()
+        SpaceMenuAct::Rename | SpaceMenuAct::Icon | SpaceMenuAct::Folder | SpaceMenuAct::LiveFolder => close_to_field()
         _ => close()
       }
       if zan_space_menu_here(sb, sid, what) {
@@ -315,6 +317,9 @@ fn build_space_menu_rows(
     })
     sm.show(can_type, at_once=true, fn(nf : view::View) -> Unit {
       sidebar_ctx_row(nf, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::Folder))
+    })
+    sm.show(fn() { can_type() && store.snapshot.get().live_folders_capable }, at_once=true, fn(lf : view::View) -> Unit {
+      sidebar_ctx_row(lf, fn() { "New Live Folder…" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::LiveFolder))
     })
     // (one Profile alone, or the last Space of its own, which every Profile keeps: nothing to set)
     sm.show(fn() {

@@ -99,6 +99,7 @@
 #include "chrome/browser/ui/zan/zan_window_backdrop.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
+#include "chrome/browser/ui/zan/zan_live_folders.h"
 #include "chrome/browser/ui/zan/zan_onboarding_policy.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
@@ -2109,6 +2110,11 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
       cached_archived_tabs_.clear();
       cached_pins_.clear();
       cached_tab_meta_by_url_.clear();
+    }
+    BrowserWindowInterface* shown = GetActiveBrowser();
+    if (auto* live =
+            ZanLiveFolders::Get(shown ? shown->GetProfile() : nullptr)) {
+      live->Sync(cached_folders_);
     }
 
     const StoreReadAction action = GlobalProfileMigrationGate().OnStoreRead(
@@ -6695,7 +6701,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       method == "reorderFavorites" || method == "releaseFavorite" ||
       method == "createFolder" || method == "toggleFolderCollapsed" ||
       method == "renameFolder" || method == "moveFolder" ||
-      method == "deleteFolder" ||
+      method == "deleteFolder" || method == "createLiveFolder" ||
+      method == "refreshLiveFolder" || method == "dismissLiveItem" ||
       method == "moveTabToFolder" || method == "archiveTab" ||
       method == "clearToday" || method == "restoreArchivedTab") {
     Profile* prof = active_browser->GetProfile();
@@ -6920,6 +6927,82 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       folder.Set("collapsed", false);
       store->WriteProfile(
           pid, MakeCollectionUpsertPatch("folders", std::move(folder)),
+          reinterpret_cast<uintptr_t>(this), std::move(send_write_reply));
+      return;
+    }
+
+    if (method == "createLiveFolder") {
+      // Made once its feed is read, with its name and what it holds.
+      const std::string* typed = params.FindString("url");
+      const GURL url = LiveFeedUrl(typed ? *typed : std::string());
+      auto* live = ZanLiveFolders::Get(prof);
+      if (!url.is_valid() || !live) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_feed"));
+        return;
+      }
+      const std::string* space = params.FindString("spaceId");
+      live->Fetch(
+          url,
+          base::BindOnce(
+              [](base::WeakPtr<ZanInvarSidebar> self, std::string profile_id,
+                 std::string space_id, GURL feed_url,
+                 ZanSharedStore::WriteCallback done,
+                 std::optional<LiveFeed> feed) {
+                if (!self) {
+                  return;
+                }
+                if (!feed) {
+                  std::move(done).Run(false, 0, "invalid_feed",
+                                      base::DictValue());
+                  return;
+                }
+                ZanSharedStore::GetInstance()->WriteProfile(
+                    profile_id,
+                    MakeCollectionUpsertPatch(
+                        "folders",
+                        MakeLiveFolder(
+                            base::Uuid::GenerateRandomV4().AsLowercaseString(),
+                            space_id, feed_url, std::move(*feed),
+                            base::Time::Now())),
+                    reinterpret_cast<uintptr_t>(self.get()), std::move(done));
+              },
+              weak_factory_.GetWeakPtr(), pid,
+              space && !space->empty() ? *space : active_space_id_, url,
+              std::move(send_write_reply)));
+      return;
+    }
+
+    if (method == "refreshLiveFolder") {
+      const std::string* id = params.FindString("id");
+      auto* live = ZanLiveFolders::Get(prof);
+      const bool ok = id && live && live->Refresh(*id);
+      Reply(reply_surface_id, req_id, ok,
+            ok ? base::Value(true) : base::Value("folder_not_found"));
+      return;
+    }
+
+    if (method == "dismissLiveItem") {
+      const std::string* folder_id = params.FindString("id");
+      const std::string* item_id = params.FindString("itemId");
+      base::DictValue* folder = nullptr;
+      for (base::Value& fitem : cached_folders_) {
+        base::DictValue* fd = fitem.GetIfDict();
+        const std::string* fid = fd ? fd->FindString("id") : nullptr;
+        if (fid && folder_id && *fid == *folder_id && fd->FindDict("live")) {
+          folder = fd;
+        }
+      }
+      if (!folder || !item_id || cached_favorites_profile_id_ != pid) {
+        Reply(reply_surface_id, req_id, false, base::Value("folder_not_found"));
+        return;
+      }
+      // (here at once: another taken out before this is written adds to it)
+      base::ListValue dismissed = DismissedLiveItems(*folder, *item_id);
+      folder->Set("liveDismissed", dismissed.Clone());
+      store->WriteProfile(
+          pid,
+          MakeCollectionFieldPatch("folders", *folder_id, "liveDismissed",
+                                   base::Value(std::move(dismissed))),
           reinterpret_cast<uintptr_t>(this), std::move(send_write_reply));
       return;
     }
@@ -10637,6 +10720,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("focusSidebarV1", true);
   caps.Set("setSpaceProfileV1", true);
   caps.Set("moveSpaceIntoFolderV1", true);
+  caps.Set("liveFoldersV1", true);
   // (reorderFavorites, releaseFavorite, addFavorite's `beforeFavoriteId`,
   // tabDragUpdate's `favoriteId`)
   caps.Set("favoritesDragV1", true);
@@ -10963,7 +11047,18 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         }
         out.Set("collapsed", f->FindBool("collapsed").value_or(false));
         base::ListValue items_out;
-        if (const base::ListValue* items = f->FindList("items")) {
+        const base::ListValue* items = f->FindList("items");
+        // (a live folder's, without the entries taken out of it by hand)
+        base::ListValue live_items;
+        if (f->FindDict("live")) {
+          live_items = ShownLiveItems(*f);
+          items = &live_items;
+          const base::DictValue* state = f->FindDict("liveState");
+          out.Set("live", state && state->FindBool("failed").value_or(false)
+                              ? "failed"
+                              : "ok");
+        }
+        if (items) {
           for (const base::Value& child : *items) {
             if (const base::DictValue* cd = child.GetIfDict()) {
               const std::string* curl = cd->FindString("url");

@@ -1,0 +1,116 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_LIVE_FOLDERS_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_LIVE_FOLDERS_H_
+
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+
+#include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
+#include "base/supports_user_data.h"
+#include "base/time/time.h"
+#include "base/timer/wall_clock_timer.h"
+#include "base/values.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profile_observer.h"
+#include "chrome/browser/ui/zan/zan_live_folder_policy.h"
+#include "url/gurl.h"
+
+namespace network {
+class SimpleURLLoader;
+}  // namespace network
+
+namespace zan {
+
+// A live folder is a folder whose saved links are a feed's entries. Its record
+// has, beside a folder's own fields:
+//   live          {type: "rss", url}
+//   liveState     {fetchedAt: ms since the epoch, failed}
+//   liveDismissed the ids of entries taken out of it by hand
+// and its `items` are written by ZanLiveFolders alone.
+
+struct LiveFeed {
+  std::string title;
+  base::ListValue items;  // {id, title, url}, the feed's first entries.
+};
+
+// Reads a parsed RSS 2.0, RSS 1.0 or Atom document (data_decoder's tree) from
+// `feed_url`; nothing if it is none of these.
+std::optional<LiveFeed> ReadLiveFeed(const base::Value& document,
+                                     const GURL& feed_url);
+
+// The address of a feed as typed: https where no scheme is; empty if it is no
+// web address.
+GURL LiveFeedUrl(const std::string& typed);
+
+// The record of a new live folder with what `feed` holds.
+base::DictValue MakeLiveFolder(const std::string& id,
+                               const std::string& space_id,
+                               const GURL& feed_url,
+                               LiveFeed feed,
+                               base::Time now);
+
+// Drops what was dismissed from `items` of `folder`, as the sidebar shows them.
+base::ListValue ShownLiveItems(const base::DictValue& folder);
+
+// What `folder` has dismissed with `item_id`, without the ids of entries its
+// feed no longer has.
+base::ListValue DismissedLiveItems(const base::DictValue& folder,
+                                   const std::string& item_id);
+
+// Keeps the live folders of a Profile up to date while a window of it is open,
+// whichever window that is. Not for a Profile off the record.
+class ZanLiveFolders : public base::SupportsUserData::Data,
+                       public ProfileObserver {
+ public:
+  using FeedCallback = base::OnceCallback<void(std::optional<LiveFeed>)>;
+
+  static ZanLiveFolders* Get(Profile* profile);
+
+  explicit ZanLiveFolders(Profile* profile);
+  ZanLiveFolders(const ZanLiveFolders&) = delete;
+  ZanLiveFolders& operator=(const ZanLiveFolders&) = delete;
+  ~ZanLiveFolders() override;
+
+  // `folders`: the Profile's, as they are saved now.
+  void Sync(const base::ListValue& folders);
+  // Fetches a live folder now, however lately it was; false if there is none.
+  bool Refresh(const std::string& folder_id);
+  void Fetch(const GURL& url, FeedCallback callback);
+
+  // ProfileObserver:
+  void OnProfileWillBeDestroyed(Profile* profile) override;
+
+ private:
+  struct Folder {
+    GURL url;
+    LiveFolderRun run;
+  };
+
+  void FetchDue();
+  void FetchFolder(const std::string& folder_id);
+  void OnFetched(const std::string& folder_id,
+                 const GURL& url,
+                 std::optional<LiveFeed> feed);
+  void OnBody(uint64_t fetch_id, std::optional<std::string> body);
+  void OnParsed(uint64_t fetch_id, std::optional<base::Value> document);
+
+  struct Request;
+
+  raw_ptr<Profile> profile_;
+  const std::string profile_id_;
+  std::map<std::string, Folder> folders_;
+  std::map<uint64_t, std::unique_ptr<Request>> requests_;
+  uint64_t last_fetch_id_ = 0;
+  // (goes by the clock on the wall: a computer woken fetches what fell due)
+  base::WallClockTimer timer_;
+  base::ScopedObservation<Profile, ProfileObserver> observation_{this};
+  base::WeakPtrFactory<ZanLiveFolders> weak_factory_{this};
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_LIVE_FOLDERS_H_
