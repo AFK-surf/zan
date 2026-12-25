@@ -14,14 +14,26 @@
 #include "chrome/browser/ui/zan/zan_drm_container_partition.h"
 #include "chrome/browser/ui/zan/zan_drm_tab_policy.h"
 
+#if defined(__has_include)
+#if __has_include("base/memory/raw_ptr_exclusion.h")
+#include "base/memory/raw_ptr_exclusion.h"
+#define ZAN_DRM_RAW_PTR_EXCLUSION RAW_PTR_EXCLUSION
+#endif
+#endif
+#ifndef ZAN_DRM_RAW_PTR_EXCLUSION
+#define ZAN_DRM_RAW_PTR_EXCLUSION
+#endif
+
 namespace zan {
 
 // The Invar-backed `DrmContainerHost` shared by macOS (`kWebKitFairPlay`,
 // WKWebView) and Windows (`kWebView2`, WebView2): the system web view Invar
 // already hosts (`NativeView::browser`) in an embedded surface of kind
 // `drm_container` (`ui/packages/zan_shell/src/drm_container_surface.pion`).
-// This file is the whole of the contract's logic and is free of Chromium and
-// platform headers, so it is compiled and tested offline; `DrmInvarSurface` is
+// This file is the whole of the contract's logic and is free of Chromium
+// (except the optional `base/memory/raw_ptr_exclusion.h` annotation when
+// compiled inside Chromium) and platform headers, so it is compiled and
+// tested offline; `DrmInvarSurface` is
 // what touches a window and the UI library. (`DrmInvarSurface` is this
 // surface's shape, not a platform-neutral one: a move to Invar's C-level web
 // view will change it, and the host with it where that view can do more.)
@@ -715,7 +727,9 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   // What a posted task holds instead of the host: cleared by
   // `DetachAndDestroy`, so a task that runs later finds nobody.
   struct Link {
-    DrmInvarContainerHost* host = nullptr;
+    // Non-owning back-pointer cleared by DetachAndDestroy; header stays
+    // offline-compilable outside Chromium.
+    ZAN_DRM_RAW_PTR_EXCLUSION DrmInvarContainerHost* host = nullptr;
   };
 
   // One state, so that an activation's result and a crash can never both be
@@ -841,7 +855,9 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   DrmContainerBackend backend_ = DrmContainerBackend::kWebView2;
   uint32_t unsupported_ = kDrmInvarUnsupported;
   std::shared_ptr<Link> link_;
-  DrmContainerHostDelegate* delegate_ = nullptr;
+  // Non-owning delegate cleared by DetachAndDestroy / FailCookieReconcile;
+  // header stays offline-compilable outside Chromium.
+  ZAN_DRM_RAW_PTR_EXCLUSION DrmContainerHostDelegate* delegate_ = nullptr;
   DrmStoragePolicy storage_;
   DrmContainerBounds bounds_;
   DrmNavigationState state_;
