@@ -1,0 +1,230 @@
+// Unit tests for `omnibox_paste.pion` and `ui::Tester` regression tests for Little Zan URL bar paste.
+
+import "ui"
+import "view"
+
+fn op_lz_visible_glyphs_in_rect(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Int {
+  let (rx, ry, rw, rh) = rect
+  let rx1 = rx + rw
+  let ry1 = ry + rh
+  let mut count = 0
+  for g in t.glyphs_shown() {
+    let (x0, y0, x1, y1) = g
+    if x1 > rx && x0 < rx1 && y1 > ry && y0 < ry1 {
+      count += 1
+    }
+  }
+  count
+}
+
+test "omnibox_paste: URL, wrapped URL, search query, Unicode line separators, and mid-field spacing" {
+  // Trailing LF / CRLF / surrounding whitespace on URLs
+  debug_assert(
+    sanitize_omnibox_text_for_paste("https://example.com/random-play/\n") == "https://example.com/random-play/",
+    "trailing LF URL",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("https://example.com/random-play/\r\n") == "https://example.com/random-play/",
+    "trailing CRLF URL",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("  \t\nhttps://example.com/random-play/\r\n  ") == "https://example.com/random-play/",
+    "surrounding whitespace and line breaks on URL",
+  )
+
+  // Line-wrapped URLs join without inserting spaces
+  debug_assert(
+    sanitize_omnibox_text_for_paste("https://example.com/\nrandom-play/") == "https://example.com/random-play/",
+    "wrapped https URL",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("HTTP://EXAMPLE.COM/\r\npath\t/item") == "HTTP://EXAMPLE.COM/path/item",
+    "wrapped uppercase HTTP URL with tab",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("www.example.com/\nfoo") == "www.example.com/foo",
+    "wrapped www. URL",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("example.com/\nfoo/bar") == "example.com/foo/bar",
+    "wrapped host.tld/path URL",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("chrome://settings/\nappearance") == "chrome://settings/appearance",
+    "wrapped chrome:// URL",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("zan://history/\nrecent") == "zan://history/recent",
+    "wrapped zan:// URL",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("about:\nblank") == "about:blank",
+    "wrapped about: URL",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("mailto:user@\nexample.com") == "mailto:user@example.com",
+    "wrapped mailto: URL",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("data:text/plain,\nhello") == "data:text/plain,hello",
+    "wrapped data: URL",
+  )
+
+  // Multi-line plain search queries collapse internal breaks + adjacent horizontal whitespace to a single space
+  debug_assert(
+    sanitize_omnibox_text_for_paste("foo\n  bar\r\n") == "foo bar",
+    "multi-line query with indent and trailing CRLF",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("hello\nworld\n") == "hello world",
+    "two-line search query",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("a\r\n\r\nb") == "a b",
+    "blank line between search terms",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("foo  \n  bar") == "foo bar",
+    "spaces before and after newline collapse to one space",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("hello\u{2028}world\u{2029}") == "hello world",
+    "U+2028 and U+2029 line/paragraph separators",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("v0.5.28\nrelease") == "v0.5.28 release",
+    "version string with dots is treated as search query, not URL",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("https://example.com/foo\ncheck this out") == "https://example.com/foo check this out",
+    "URL followed by multi-word text on next line collapses linebreak to space instead of gluing",
+  )
+  debug_assert(
+    sanitize_omnibox_text_for_paste("https://example.com/search?q=a b\n") == "https://example.com/search?q=a b",
+    "URL with space and trailing newline keeps interior space and strips trailing newline",
+  )
+
+  // Mid-field paste preserves intentional leading/trailing spaces while stripping line breaks
+  debug_assert(
+    sanitize_omnibox_text_for_paste(" world\n", whole_field=false) == " world",
+    "mid-field paste preserves leading space",
+  )
+}
+
+test "omnibox_paste: FieldEdit pure-newline rollback, UTF-16 CJK/emoji caret, and non-paste fallback" {
+  // Pure newline paste over selected URL rolls back to original text and selection
+  let e_nl = ui::FieldEdit::{
+    was: "https://example.com/",
+    was_selection: (0, 20),
+    now: "\r\n",
+    selection: (2, 2),
+    by: ui::FieldEditBy::Pasted,
+    removed_spans: [],
+  }
+  debug_assert(
+    sanitize_omnibox_field_edit(e_nl) == Some(("https://example.com/", 0, 20)),
+    "pure CRLF paste must roll back without deleting selection",
+  )
+
+  // UTF-16 caret accuracy with CJK (1 UTF-16 unit each) and emoji (2 UTF-16 units each)
+  // Prefix "你好🚀 " has UTF-16 length 2 + 2 + 1 = 5.
+  // Pasted "世界\n🎉\n" sanitizes to "世界 🎉" with UTF-16 length 2 + 1 + 2 = 5 -> caret at 10.
+  let e_u16 = ui::FieldEdit::{
+    was: "你好🚀 ",
+    was_selection: (5, 5),
+    now: "你好🚀 世界\n🎉\n",
+    selection: (12, 12),
+    by: ui::FieldEditBy::Pasted,
+    removed_spans: [],
+  }
+  debug_assert(
+    sanitize_omnibox_field_edit(e_u16) == Some(("你好🚀 世界 🎉", 10, 10)),
+    "UTF-16 caret must stay exact across CJK and emoji surrogate pairs",
+  )
+
+  // Replacing selected URL that shares common prefix "https://" with pasted URL
+  let e_replace = ui::FieldEdit::{
+    was: "https://github.com/AFK-surf/zan",
+    was_selection: (0, 31),
+    now: "https://example.com/\nrandom-play/\n",
+    selection: (34, 34),
+    by: ui::FieldEditBy::Pasted,
+    removed_spans: [],
+  }
+  debug_assert(
+    sanitize_omnibox_field_edit(e_replace) == Some(("https://example.com/random-play/", 32, 32)),
+    "full-field replace with shared prefix still recognizes full URL",
+  )
+
+  // Non-paste fallback (e.g. Shift+Enter) strips line breaks and keeps UTF-16 caret
+  let e_typed = ui::FieldEdit::{
+    was: "hello",
+    was_selection: (5, 5),
+    now: "hello\n",
+    selection: (6, 6),
+    by: ui::FieldEditBy::Typed,
+    removed_spans: [],
+  }
+  debug_assert(
+    sanitize_omnibox_field_edit(e_typed) == Some(("hello", 5, 5)),
+    "non-paste line break fallback strips trailing LF",
+  )
+}
+
+test "little_zan_bar: pasting URL with trailing CRLF keeps field single-line, visible inside clip rect, and sends clean omniboxQuery" {
+  let calls : Array[String] = []
+  let init = LittleZanState::{ ..lz_sample_state(false, is_mac=true), can_edit_url: true, window_h: 560.0 }
+  let (t, _st, _mo) = lz_mount(init, w=860.0, h=560.0, calls=calls)
+  t.run_for(120.0)
+  t.draw()
+
+  t.key(ui::key_of_char('l'), mods=ui::mod_cmd)
+  t.run_for(120.0)
+  t.draw()
+
+  // 1. Pasting pure newline over selected URL preserves existing URL without emitting omniboxQuery.
+  calls.clear()
+  t.paste("\r\n")
+  t.draw()
+  debug_assert(
+    t.field_words() == "https://github.com/AFK-surf/zan",
+    "pure CRLF paste must preserve existing Little Zan URL, got=\{t.field_words()}",
+  )
+  for c in calls {
+    debug_assert(!c.starts_with("omniboxQuery:"), "pure CRLF paste must not emit omniboxQuery: \{c}")
+  }
+
+  // 2. Pasting URL with trailing CRLF replaces cleanly, stays visibly drawn, and sends 1 clean omniboxQuery.
+  calls.clear()
+  t.paste("https://example.com/random-play/\r\n")
+  t.draw()
+
+  let url = "https://example.com/random-play/"
+  let got = t.field_words()
+  let field_node = match t.query(view::Role::TextField, label="Search or Enter URL") {
+    Some(n) => n
+    None => {
+      debug_assert(false, "Little Zan URL TextField must be mounted")
+      return
+    }
+  }
+  let visible_glyphs = op_lz_visible_glyphs_in_rect(t, field_node.rect)
+  debug_assert(
+    got == url,
+    "Little Zan URL field must strip trailing CRLF: got=\{got} visible_glyphs=\{visible_glyphs}",
+  )
+  debug_assert(
+    visible_glyphs >= 10,
+    "Little Zan pasted URL must be visibly drawn inside TextField clip rect (visible_glyphs=\{visible_glyphs})",
+  )
+  let mut omni_count = 0
+  for c in calls {
+    if c.starts_with("omniboxQuery:") {
+      omni_count += 1
+      debug_assert(!c.contains("\n") && !c.contains("\r"), "Little Zan omniboxQuery must not contain line breaks: \{c}")
+      debug_assert(c.ends_with(":" + url), "Little Zan omniboxQuery must carry clean URL: \{c}")
+    }
+  }
+  debug_assert(omni_count == 1, "expected exactly 1 clean omniboxQuery after paste, got \{omni_count}: " + calls.join(", "))
+  t.dispose()
+}

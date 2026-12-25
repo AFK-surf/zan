@@ -749,6 +749,7 @@ pub fn build_little_zan_bar(
   let menu_open = menu_open_out.unwrap_or(signals::signal(false))
   let url_edit_open = signals::signal(false)
   let url_field = ui::Field::new()
+  let applying_url_field : signals::Ref[Bool] = signals::ref_new(false)
   let omni_req_seq : signals::Ref[Int] = ui::ref_new(0)
   let omni_matches : signals::Signal[Array[LittleZanOmniMatch]] = signals::signal([])
   let omni_sel : signals::Signal[Int] = signals::signal(-1)
@@ -1591,9 +1592,30 @@ pub fn build_little_zan_bar(
                     false
                   })
                 },
-                edited=fn(q : String) {
-                  omni_sel.set(-1)
-                  send_omni_query(q)
+                edit=fn(e : ui::FieldEdit) -> Unit {
+                  if applying_url_field.v { return }
+                  let mut eff_now = e.now
+                  if !cmd_ime_composing(url_field) {
+                    match sanitize_omnibox_field_edit(e) {
+                      Some((clean_text, clean_a, clean_b)) => {
+                        applying_url_field.v = true
+                        url_field.set(clean_text, caret=clean_b)
+                        if clean_a != clean_b {
+                          url_field.pick(clean_a, clean_b)
+                        }
+                        applying_url_field.v = false
+                        if clean_text == e.was && (clean_a, clean_b) == e.was_selection {
+                          return
+                        }
+                        eff_now = clean_text
+                      }
+                      None => ()
+                    }
+                  }
+                  if eff_now != e.was {
+                    omni_sel.set(-1)
+                    send_omni_query(eff_now)
+                  }
                 },
                 label="Search or Enter URL",
                 dark_by=dark,

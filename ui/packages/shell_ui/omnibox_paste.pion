@@ -1,0 +1,438 @@
+// Omnibox paste sanitization aligned with Chromium `OmniboxView::SanitizeTextForPaste`.
+// Shared by the main window Command Bar (`zan_shell`) and the Little Zan URL bar (`shell_ui`).
+
+import "ui"
+
+fn op_utf16_len(s : String) -> Int {
+  let n = s.length()
+  let mut i = 0
+  let mut units = 0
+  while i < n {
+    let b = s.code_unit_at(i).to_int() & 0xFF
+    if b < 0x80 {
+      units += 1
+      i += 1
+    } else if b < 0xE0 {
+      units += 1
+      i += 2
+    } else if b < 0xF0 {
+      units += 1
+      i += 3
+    } else {
+      units += 2
+      i += 4
+    }
+  }
+  units
+}
+
+fn op_utf16_to_byte(s : String, u16_off : Int) -> Int {
+  if u16_off <= 0 {
+    return 0
+  }
+  let n = s.length()
+  let mut i = 0
+  let mut units = 0
+  while i < n && units < u16_off {
+    let b = s.code_unit_at(i).to_int() & 0xFF
+    let (step_b, step_u) = if b < 0x80 {
+      (1, 1)
+    } else if b < 0xE0 {
+      (2, 1)
+    } else if b < 0xF0 {
+      (3, 1)
+    } else {
+      (4, 2)
+    }
+    if units + step_u > u16_off {
+      break
+    }
+    units += step_u
+    i += step_b
+  }
+  if i > n { n } else { i }
+}
+
+fn op_linebreak_bytes_at(s : String, i : Int) -> Int {
+  let n = s.length()
+  if i >= n {
+    return 0
+  }
+  let b = s.code_unit_at(i).to_int() & 0xFF
+  if b == 0x0D {
+    if i + 1 < n && (s.code_unit_at(i + 1).to_int() & 0xFF) == 0x0A {
+      return 2
+    }
+    return 1
+  }
+  if b == 0x0A {
+    return 1
+  }
+  // U+2028 LINE SEPARATOR (E2 80 A8) and U+2029 PARAGRAPH SEPARATOR (E2 80 A9).
+  if b == 0xE2 && i + 2 < n && (s.code_unit_at(i + 1).to_int() & 0xFF) == 0x80 {
+    let b2 = s.code_unit_at(i + 2).to_int() & 0xFF
+    if b2 == 0xA8 || b2 == 0xA9 {
+      return 3
+    }
+  }
+  0
+}
+
+fn op_is_ascii_horiz_ws(b : Int) -> Bool {
+  b == 0x20 || b == 0x09 || b == 0x0B || b == 0x0C
+}
+
+fn op_ws_or_lb_bytes_at(s : String, i : Int) -> Int {
+  let lb = op_linebreak_bytes_at(s, i)
+  if lb > 0 {
+    return lb
+  }
+  if i < s.length() && op_is_ascii_horiz_ws(s.code_unit_at(i).to_int() & 0xFF) {
+    return 1
+  }
+  0
+}
+
+fn op_contains_linebreak(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    if op_linebreak_bytes_at(s, i) > 0 {
+      return true
+    }
+    let b = s.code_unit_at(i).to_int() & 0xFF
+    i += if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+  }
+  false
+}
+
+fn op_is_only_linebreaks(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let lb = op_linebreak_bytes_at(s, i)
+    if lb <= 0 {
+      return false
+    }
+    i += lb
+  }
+  true
+}
+
+fn op_trim_edges(s : String, trim_ws : Bool) -> String {
+  let n = s.length()
+  let mut start = 0
+  while start < n {
+    let step = if trim_ws { op_ws_or_lb_bytes_at(s, start) } else { op_linebreak_bytes_at(s, start) }
+    if step <= 0 {
+      break
+    }
+    start += step
+  }
+  let mut end = n
+  while end > start {
+    let last_b = s.code_unit_at(end - 1).to_int() & 0xFF
+    if last_b == 0x0A {
+      end -= 1
+      if end > start && (s.code_unit_at(end - 1).to_int() & 0xFF) == 0x0D {
+        end -= 1
+      }
+    } else if last_b == 0x0D {
+      end -= 1
+    } else if trim_ws && op_is_ascii_horiz_ws(last_b) {
+      end -= 1
+    } else if (last_b == 0xA8 || last_b == 0xA9) && end - 3 >= start &&
+    (s.code_unit_at(end - 3).to_int() & 0xFF) == 0xE2 &&
+    (s.code_unit_at(end - 2).to_int() & 0xFF) == 0x80 {
+      end -= 3
+    } else {
+      break
+    }
+  }
+  s.slice(start, end)
+}
+
+fn op_ascii_lower_byte(b : Int) -> Int {
+  if b >= 0x41 && b <= 0x5A { b + 32 } else { b }
+}
+
+fn op_starts_with_ascii_ci(s : String, prefix : String) -> Bool {
+  let pn = prefix.length()
+  if s.length() < pn {
+    return false
+  }
+  let mut i = 0
+  while i < pn {
+    if op_ascii_lower_byte(s.code_unit_at(i).to_int() & 0xFF) !=
+    op_ascii_lower_byte(prefix.code_unit_at(i).to_int() & 0xFF) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn op_is_ascii_alpha(b : Int) -> Bool {
+  let lb = op_ascii_lower_byte(b)
+  lb >= 0x61 && lb <= 0x7A
+}
+
+fn op_is_host_char(b : Int) -> Bool {
+  op_is_ascii_alpha(b) || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x2E
+}
+
+fn op_looks_like_url(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  // Any ASCII space means this is multi-word text (e.g. a URL followed by a sentence on the next line),
+  // not a single line-wrapped URL; let search-query collapsing preserve a space across line breaks.
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i).to_int() & 0xFF
+    if b == 0x20 {
+      return false
+    }
+    i += 1
+  }
+  let schemes : Array[String] = [
+    "http://",
+    "https://",
+    "ftp://",
+    "file://",
+    "chrome://",
+    "zan://",
+    "about:",
+    "view-source:",
+    "mailto:",
+    "data:",
+  ]
+  for sch in schemes {
+    if op_starts_with_ascii_ci(s, sch) && s.length() > sch.length() {
+      return true
+    }
+  }
+  // Without an explicit scheme, treat spaceless `www.` or `host.tld[/path]` as URL-like.
+  if op_starts_with_ascii_ci(s, "www.") && s.length() > 4 {
+    return true
+  }
+  // Check `host.tld` (with optional `:port` and `/path`, ignoring embedded line breaks/tabs).
+  let mut host_len = 0
+  let mut last_dot = -1
+  let mut tld_len = 0
+  let mut tld_all_alpha = true
+  let mut has_slash = false
+  let mut idx = 0
+  let mut in_port = false
+  while idx < n {
+    let lb = op_linebreak_bytes_at(s, idx)
+    if lb > 0 {
+      idx += lb
+      continue
+    }
+    let b = s.code_unit_at(idx).to_int() & 0xFF
+    if b == 0x09 {
+      idx += 1
+      continue
+    }
+    if b == 0x2F || b == 0x3F || b == 0x23 {
+      has_slash = b == 0x2F
+      break
+    }
+    if b == 0x3A {
+      if host_len == 0 || in_port {
+        return false
+      }
+      in_port = true
+      idx += 1
+      continue
+    }
+    if in_port {
+      if b < 0x30 || b > 0x39 {
+        return false
+      }
+      idx += 1
+      continue
+    }
+    if !op_is_host_char(b) {
+      return false
+    }
+    if b == 0x2E {
+      if host_len == 0 || last_dot == host_len - 1 {
+        return false
+      }
+      last_dot = host_len
+      tld_len = 0
+      tld_all_alpha = true
+    } else if last_dot >= 0 {
+      tld_len += 1
+      if !op_is_ascii_alpha(b) {
+        tld_all_alpha = false
+      }
+    }
+    host_len += 1
+    idx += 1
+  }
+  last_dot > 0 && tld_len >= 2 && tld_all_alpha && (has_slash || host_len >= 4)
+}
+
+fn op_strip_url_breaks_and_tabs(s : String) -> String {
+  let sb = StringBuilder::new()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let lb = op_linebreak_bytes_at(s, i)
+    if lb > 0 {
+      i += lb
+      continue
+    }
+    let b = s.code_unit_at(i).to_int() & 0xFF
+    if b == 0x09 {
+      i += 1
+      continue
+    }
+    let step = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    let end = if i + step <= n { i + step } else { n }
+    sb.write_string(s.slice(i, end))
+    i = end
+  }
+  sb.to_string()
+}
+
+fn op_collapse_search_linebreaks(s : String) -> String {
+  let sb = StringBuilder::new()
+  let n = s.length()
+  let mut i = 0
+  let mut wrote_any = false
+  while i < n {
+    let lb = op_linebreak_bytes_at(s, i)
+    if lb > 0 {
+      // Collapse contiguous line breaks and adjacent horizontal whitespace into one ASCII space.
+      i += lb
+      while i < n {
+        let step = op_ws_or_lb_bytes_at(s, i)
+        if step <= 0 {
+          break
+        }
+        i += step
+      }
+      if wrote_any && i < n {
+        sb.write_string(" ")
+      }
+      continue
+    }
+    let b = s.code_unit_at(i).to_int() & 0xFF
+    if op_is_ascii_horiz_ws(b) {
+      // Look ahead: if this horizontal whitespace run immediately precedes a line break,
+      // absorb it into the line-break collapse so `"foo  \n  bar"` becomes `"foo bar"`.
+      let ws_start = i
+      while i < n && op_is_ascii_horiz_ws(s.code_unit_at(i).to_int() & 0xFF) {
+        i += 1
+      }
+      if i < n && op_linebreak_bytes_at(s, i) > 0 {
+        while i < n {
+          let step = op_ws_or_lb_bytes_at(s, i)
+          if step <= 0 {
+            break
+          }
+          i += step
+        }
+        if wrote_any && i < n {
+          sb.write_string(" ")
+        }
+      } else {
+        sb.write_string(s.slice(ws_start, i))
+        wrote_any = true
+      }
+      continue
+    }
+    let step = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    let end = if i + step <= n { i + step } else { n }
+    sb.write_string(s.slice(i, end))
+    wrote_any = true
+    i = end
+  }
+  sb.to_string()
+}
+
+///| Sanitize pasted text for a single-line omnibox field, following Chromium
+///| `OmniboxView::SanitizeTextForPaste`:
+///| - Strips leading/trailing line breaks (and surrounding spaces/tabs when `whole_field` is true).
+///| - Joins line-wrapped URLs by removing embedded `\r`/`\n`/`\t`/`\u{2028}`/`\u{2029}` with no space.
+///| - Collapses line breaks (and adjacent horizontal whitespace) in plain search queries to a single `" "`.
+pub fn sanitize_omnibox_text_for_paste(raw : String, whole_field~ : Bool = true) -> String {
+  let trimmed = op_trim_edges(raw, whole_field)
+  if trimmed == "" {
+    return ""
+  }
+  if op_looks_like_url(trimmed) {
+    op_strip_url_breaks_and_tabs(trimmed)
+  } else {
+    op_collapse_search_linebreaks(trimmed)
+  }
+}
+
+fn op_pasted_u16_range(e : ui::FieldEdit) -> (Int, Int) {
+  let was_lo = if e.was_selection.0 <= e.was_selection.1 { e.was_selection.0 } else { e.was_selection.1 }
+  let was_hi = if e.was_selection.0 <= e.was_selection.1 { e.was_selection.1 } else { e.was_selection.0 }
+  let was_u16 = op_utf16_len(e.was)
+  let now_u16 = op_utf16_len(e.now)
+  let suffix_u16 = was_u16 - was_hi
+  let cand_start = was_lo
+  let cand_end = now_u16 - suffix_u16
+  if cand_start >= 0 && cand_end >= cand_start && cand_end <= now_u16 {
+    let was_b_lo = op_utf16_to_byte(e.was, was_lo)
+    let was_b_hi = op_utf16_to_byte(e.was, was_hi)
+    let now_b_start = op_utf16_to_byte(e.now, cand_start)
+    let now_b_end = op_utf16_to_byte(e.now, cand_end)
+    if e.was.slice(0, was_b_lo) == e.now.slice(0, now_b_start) &&
+    e.was.slice(was_b_hi, e.was.length()) == e.now.slice(now_b_end, e.now.length()) {
+      return (cand_start, cand_end)
+    }
+  }
+  let (sp_start, _old_end, new_end) = e.span()
+  (sp_start, new_end)
+}
+
+///| Inspect a `ui::FieldEdit` on an omnibox field and return `Some((clean_text, anchor_u16, caret_u16))`
+///| whenever the edit requires sanitization or a pure-newline paste rollback.
+pub fn sanitize_omnibox_field_edit(e : ui::FieldEdit) -> Option[(String, Int, Int)] {
+  if e.by == ui::FieldEditBy::Pasted {
+    let (u16_start, u16_end) = op_pasted_u16_range(e)
+    let b_start = op_utf16_to_byte(e.now, u16_start)
+    let b_end = op_utf16_to_byte(e.now, u16_end)
+    let pasted_raw = e.now.slice(b_start, b_end)
+    if op_is_only_linebreaks(pasted_raw) {
+      return Some((e.was, e.was_selection.0, e.was_selection.1))
+    }
+    let whole_field = b_start == 0 && b_end == e.now.length()
+    let clean_chunk = sanitize_omnibox_text_for_paste(pasted_raw, whole_field=whole_field)
+    let prefix = e.now.slice(0, b_start)
+    let suffix = e.now.slice(b_end, e.now.length())
+    let next_text = prefix + clean_chunk + suffix
+    if next_text != e.now {
+      let new_caret = u16_start + op_utf16_len(clean_chunk)
+      return Some((next_text, new_caret, new_caret))
+    }
+    return None
+  }
+  // INFRA-WORKAROUND(invar): strip non-paste line breaks in max_lines=1 omnibox field until Invar upstream single-line field sanitization (AFK-surf/invar#2874) lands and ui/deps.env bumps
+  if !op_contains_linebreak(e.now) {
+    return None
+  }
+  let clean_all = sanitize_omnibox_text_for_paste(e.now, whole_field=false)
+  let max_u16 = op_utf16_len(clean_all)
+  let map_u16 = fn(pos : Int) -> Int {
+    let b_pos = op_utf16_to_byte(e.now, pos)
+    let clean_pre = sanitize_omnibox_text_for_paste(e.now.slice(0, b_pos), whole_field=false)
+    let u = op_utf16_len(clean_pre)
+    if u > max_u16 { max_u16 } else { u }
+  }
+  let new_a = map_u16(e.selection.0)
+  let new_b = if e.selection.0 == e.selection.1 { new_a } else { map_u16(e.selection.1) }
+  Some((clean_all, new_a, new_b))
+}

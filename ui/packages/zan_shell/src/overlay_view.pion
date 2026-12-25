@@ -3275,7 +3275,22 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
         return
       }
       ensure_omni_session_synced()
-      let text_changed = e.now != e.was
+      let comp = store.overlay_query_field.composing()
+      let (eff_now, eff_sel_a, eff_sel_b) = if !comp {
+        match shell_ui::sanitize_omnibox_field_edit(e) {
+          Some((clean_text, clean_a, clean_b)) => {
+            write_omni_field(clean_text, clean_a, clean_b)
+            if clean_text == e.was && (clean_a, clean_b) == e.was_selection {
+              return
+            }
+            (clean_text, clean_a, clean_b)
+          }
+          None => (e.now, e.selection.0, e.selection.1)
+        }
+      } else {
+        (e.now, e.selection.0, e.selection.1)
+      }
+      let text_changed = eff_now != e.was
       let was_lo = if e.was_selection.0 <= e.was_selection.1 { e.was_selection.0 } else { e.was_selection.1 }
       let was_hi = if e.was_selection.0 <= e.was_selection.1 { e.was_selection.1 } else { e.was_selection.0 }
       let is_delete = if !text_changed {
@@ -3283,12 +3298,11 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       } else if e.by == ui::FieldEditBy::Undone {
         true
       } else if was_hi > was_lo {
-        utf16_code_unit_len(e.now) <= utf16_code_unit_len(e.was) - (was_hi - was_lo)
+        utf16_code_unit_len(eff_now) <= utf16_code_unit_len(e.was) - (was_hi - was_lo)
       } else {
-        let (sp_start, old_end, new_end) = e.span()
+        let (sp_start, old_end, new_end) = ui::words_changed(e.was, eff_now)
         old_end > sp_start && new_end == sp_start
       }
-      let comp = store.overlay_query_field.composing()
       let from_comp = if !comp && omni_commit_from_comp.v {
         omni_commit_from_comp.v = false
         true
@@ -3301,12 +3315,12 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       let (prev_da, prev_db) = omni_sm_ref.v.draft_sel
       let was_inline_accept = !text_changed && (omni_sm_ref.v.phase is OmniAcPhase::InlineProposed(_, _))
       let was_stepping = omni_sm_ref.v.phase is OmniAcPhase::Stepping(_, _)
-      omni_last_field_text_ref.v = e.now
+      omni_last_field_text_ref.v = eff_now
       let r = omni_sm_on_field_edit(
         omni_sm_ref.v,
-        e.now,
-        e.selection.0,
-        e.selection.1,
+        eff_now,
+        eff_sel_a,
+        eff_sel_b,
         is_delete,
         text_changed,
         composing=comp,
