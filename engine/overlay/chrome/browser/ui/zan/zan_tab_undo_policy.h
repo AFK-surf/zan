@@ -17,12 +17,12 @@ namespace zan {
 
 // Pure, Chromium-free per-window (profile-isolated) operation undo stack and
 // planning policy. Extensible via TabUndoOpKind; records drag-to-split pairing
-// operations, Space deletions, folder deletions, and tab closures. Undone Space
-// deletions, folder deletions and tab closures can be redone (a Space deletion
-// asks again before it deletes, and so does a folder's when the folder holds
-// saved links or subfolders; a tab closure closes the restored tab(s) again and
-// pushes back to the undo stack without clearing remaining redo entries, as a
-// Space's or a folder's deletion redone does).
+// operations, Space deletions, Spaces turned into folders, folder deletions, and
+// tab closures. Undone Space deletions, folder deletions and tab closures can be
+// redone (a Space deletion asks again before it deletes, and so does a folder's
+// when the folder holds saved links or subfolders; a tab closure closes the
+// restored tab(s) again and pushes back to the undo stack without clearing
+// remaining redo entries, as a Space's or a folder's deletion redone does).
 
 inline constexpr size_t kDefaultMaxTabUndoEntriesPerProfile = 32;
 
@@ -31,6 +31,7 @@ enum class TabUndoOpKind {
   kDeleteSpace,
   kCloseTab,
   kDeleteFolder,
+  kSpaceIntoFolder,
 };
 
 struct PairSplitUndoRecord {
@@ -114,12 +115,20 @@ struct DeleteFolderUndoRecord {
   std::vector<DeletedFolderTabRecord> tabs;
 };
 
+// A Space turned into a folder: its undo puts the Space back with all it held.
+struct SpaceIntoFolderUndoRecord {
+  std::string space_id;
+  // ZanSharedStore::MoveSpaceIntoFolder's `deletedSnapshot`, as JSON.
+  std::string snapshot_json;
+};
+
 struct TabUndoEntry {
   TabUndoOpKind kind = TabUndoOpKind::kPairSplit;
   PairSplitUndoRecord pair_split;
   DeleteSpaceUndoRecord delete_space;
   CloseTabUndoRecord close_tab;
   DeleteFolderUndoRecord delete_folder;
+  SpaceIntoFolderUndoRecord space_into_folder;
   // Which push this is, given by the stack: what a toast's Undo button names.
   uint64_t serial = 0;
 };
@@ -160,6 +169,9 @@ inline bool IsValidTabUndoEntry(const TabUndoEntry& entry) {
     case TabUndoOpKind::kDeleteFolder:
       return !entry.delete_folder.folder_id.empty() &&
              !entry.delete_folder.snapshot_json.empty();
+    case TabUndoOpKind::kSpaceIntoFolder:
+      return !entry.space_into_folder.space_id.empty() &&
+             !entry.space_into_folder.snapshot_json.empty();
   }
   return false;
 }
@@ -178,6 +190,7 @@ inline bool IsValidTabRedoEntry(const TabRedoEntry& entry) {
       }
       return false;
     case TabUndoOpKind::kPairSplit:
+    case TabUndoOpKind::kSpaceIntoFolder:
       return false;
   }
   return false;
@@ -563,7 +576,13 @@ inline std::string FormatSpaceDeletedToast(bool is_mac) {
                 : "Space deleted! Use Ctrl+Z to undo.";
 }
 
-// The same once a folder is.
+// The same once a Space is turned into a folder.
+inline std::string FormatSpaceIntoFolderToast(bool is_mac) {
+  return is_mac ? "Space is now a folder! Use \xE2\x8C\x98Z to undo."
+                : "Space is now a folder! Use Ctrl+Z to undo.";
+}
+
+// The same once a folder is deleted.
 inline std::string FormatFolderDeletedToast(bool is_mac) {
   return is_mac ? "Folder deleted! Use \xE2\x8C\x98Z to undo."
                 : "Folder deleted! Use Ctrl+Z to undo.";

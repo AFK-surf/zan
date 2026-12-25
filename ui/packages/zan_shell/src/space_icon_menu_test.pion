@@ -22,7 +22,7 @@ fn sim_json(active~ : String = "s0", profile~ : String = "Default", play_of~ : S
   for row in [("s0", "Work", work_of), ("s1", "Home", "Default"), ("s2", "Play", play_of)] {
     if row.0 != gone { sp.push("{\"id\":\"\{row.0}\",\"name\":\"\{row.1}\",\"profileId\":\"\{row.2}\"}") }
   }
-  "{\"windowId\":\"w-sim\",\"darkMode\":false,\"hostCaps\":{\"updateSpaceV1\":\{caps},\"focusSidebarV1\":\{caps},\"setSpaceProfileV1\":\{caps},\"popupV1\":\{popup}}," +
+  "{\"windowId\":\"w-sim\",\"darkMode\":false,\"hostCaps\":{\"updateSpaceV1\":\{caps},\"focusSidebarV1\":\{caps},\"setSpaceProfileV1\":\{caps},\"moveSpaceIntoFolderV1\":\{caps},\"popupV1\":\{popup}}," +
   "\"activeProfileId\":\"\{profile}\",\"activeSpaceId\":\"\{active}\",\"activeTabId\":1,\"spaces\":[" + sp.join(",") + "]," +
   "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":\{profile == "Default"}}" + (if one { "" } else { ",{\"id\":\"Other\",\"name\":\"Studio\",\"active\":\{profile == "Other"}}" }) + "]," +
   "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"s0\",\"items\":[]}]," +

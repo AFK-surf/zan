@@ -71,7 +71,10 @@ class ZanSharedStore {
   // callback was given, on the FIFO io_runner_: the Space at its old place,
   // its folders, tabMetaByUrl entries, pinnedTabs, archivedTabs and ATC rules, each only
   // where nothing with that id (or key) has taken its place since. Fails with
-  // `space_exists` when the Space is already there.
+  // `space_exists` when the Space is already there. From a MoveSpaceIntoFolder's
+  // snapshot the folder made goes first, with what went into it; what was put
+  // in it since stays in that Space, in no folder. The callback is given the
+  // Profile's keys it wrote, as `profile`.
   void RestoreSpace(base::DictValue snapshot,
                     uintptr_t origin_id,
                     WriteCallback callback);
@@ -86,6 +89,19 @@ class ZanSharedStore {
                        const std::string& profile_id,
                        uintptr_t origin_id,
                        WriteCallback callback);
+
+  // Atomically turns a Space into a folder of Space `to_space_id`, another of
+  // the same Profile, on the FIFO io_runner_. The folder has the Space's name
+  // and id `folder_id`; the Space's own folders are its subfolders, and its
+  // tabMetaByUrl entries, pinnedTabs and ATC rules are in it (its archivedTabs
+  // in `to_space_id`). The Space is gone. Every window is told by a
+  // `spaceIntoFolder` event; the callback alone is given what went, as
+  // `deletedSnapshot`, which RestoreSpace takes to put all of it back.
+  void MoveSpaceIntoFolder(const std::string& space_id,
+                           const std::string& to_space_id,
+                           const std::string& folder_id,
+                           uintptr_t origin_id,
+                           WriteCallback callback);
 
   // Atomically deletes a folder of `profile_id` on the FIFO io_runner_, as it
   // is on disk: its subfolders go with it (nested ones too), and the
@@ -180,6 +196,10 @@ class ZanSharedStore {
   IoWriteResult SetSpaceProfileOnIo(base::FilePath root,
                                     std::string space_id,
                                     std::string profile_id);
+  IoWriteResult MoveSpaceIntoFolderOnIo(base::FilePath root,
+                                        std::string space_id,
+                                        std::string to_space_id,
+                                        std::string folder_id);
   IoWriteResult DeleteFolderOnIo(base::FilePath root,
                                  std::string profile_id,
                                  std::string folder_id,

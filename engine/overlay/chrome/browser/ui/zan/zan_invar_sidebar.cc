@@ -2797,6 +2797,18 @@ bool ZanInvarSidebar::Init() {
                         origin_id == reinterpret_cast<uintptr_t>(&*self));
                   }
                 }
+                if (scope && *scope == "spaceIntoFolder") {
+                  if (const base::DictValue* data = payload.FindDict("data")) {
+                    self->OnSpaceIntoFolder(*data);
+                  }
+                }
+                if (scope && *scope == "spaceOutOfFolder") {
+                  if (const base::DictValue* data = payload.FindDict("data")) {
+                    self->OnSpaceOutOfFolder(
+                        *data,
+                        origin_id == reinterpret_cast<uintptr_t>(&*self));
+                  }
+                }
                 if (scope && *scope == "profile" && changed_pid &&
                     *changed_pid != self->GetActiveProfileId()) {
                   return;
@@ -7516,6 +7528,67 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "moveSpaceIntoFolder") {
+    // A Space of the Profile this window shows, turned into a folder of another
+    // (ZanSharedStore::MoveSpaceIntoFolder): its tabs stay open, in the folder.
+    const std::string* id = params.FindString("id");
+    const std::string* to = params.FindString("toSpaceId");
+    Profile* active_profile = active_browser->GetProfile();
+    const std::string pid = ProfileIdFor(active_profile);
+    if (std::string err; !ProfileStoreWritable(active_profile, pid, &err)) {
+      Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
+      return;
+    }
+    std::set<std::string> own_spaces;
+    EffectiveSpaceId(&own_spaces);
+    if (!id || !to || *id == *to || !own_spaces.contains(*id) ||
+        !own_spaces.contains(*to)) {
+      Reply(reply_surface_id, req_id, false, base::Value("space_not_found"));
+      return;
+    }
+    zan::SpaceIntoFolderUndoRecord record;
+    record.space_id = *id;
+    ZanSharedStore::GetInstance()->MoveSpaceIntoFolder(
+        *id, *to, base::Uuid::GenerateRandomV4().AsLowercaseString(),
+        reinterpret_cast<uintptr_t>(this),
+        base::BindOnce(
+            [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+               uint64_t rid, std::string undo_pid,
+               zan::SpaceIntoFolderUndoRecord record, bool ok, uint64_t /*ver*/,
+               std::string err, base::DictValue applied) {
+              if (!self) {
+                return;
+              }
+              const base::DictValue* snapshot =
+                  applied.FindDict("deletedSnapshot");
+              if (std::optional<std::string> json =
+                      ok && snapshot ? base::WriteJson(*snapshot)
+                                     : std::nullopt) {
+                zan::TabUndoEntry entry;
+                entry.kind = zan::TabUndoOpKind::kSpaceIntoFolder;
+                entry.space_into_folder = std::move(record);
+                entry.space_into_folder.snapshot_json = std::move(*json);
+                self->tab_undo_stack_.Push(undo_pid, std::move(entry));
+                // (undone only while the window shows its Profile)
+                base::OnceClosure undo;
+                if (self->GetActiveProfileId() == undo_pid) {
+                  undo = base::BindOnce(
+                      &ZanInvarSidebar::UndoDeletionBySerial, self, undo_pid,
+                      self->tab_undo_stack_.TopSerial(undo_pid));
+                }
+                self->ShowToastIfActive(
+                    zan::FormatSpaceIntoFolderToast(BUILDFLAG(IS_MAC)),
+                    std::move(undo));
+              }
+              self->ReplyForMount(
+                  sid, gen, rid, ok,
+                  ok ? base::Value(true) : base::Value(std::move(err)));
+            },
+            weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id,
+            pid, std::move(record)));
+    return;
+  }
+
   if (method == "setSpaceProfile") {
     // The Space this window shows, given to another Profile and shown there:
     // what is saved in it goes with it (ZanSharedStore::SetSpaceProfile), its
@@ -8651,6 +8724,275 @@ void ZanInvarSidebar::OnSpaceLeftProfile(const base::DictValue& data,
   SaveSessionPlacements();
 }
 
+// What the store wrote of `pid`'s folders, pins and tab records, known here at
+// once: a re-read lands later, and a tab placed by the new ones would be put
+// back by the old.
+void ZanInvarSidebar::TakeProfileWrite(const std::string& pid,
+                                       const base::DictValue& wrote) {
+  if (cached_favorites_profile_id_ != pid) {
+    return;
+  }
+  TakeFolderWrite(pid, wrote);
+  if (const base::ListValue* pins = wrote.FindList("pinnedTabs")) {
+    cached_pins_ = pins->Clone();
+    cached_pins_.EraseIf([&](const base::Value& item) {
+      const base::DictValue* pin = item.GetIfDict();
+      const std::string* id = pin ? pin->FindString("id") : nullptr;
+      return !id || ForgottenPins().contains({pid, *id});
+    });
+  }
+}
+
+// (a Space with no tab open here has the page of another in front)
+void ZanInvarSidebar::KeepTabOfActiveSpaceInFront(
+    BrowserWindowInterface* browser) {
+  content::WebContents* front =
+      browser->GetTabStripModel()->GetActiveWebContents();
+  const TabPlacement* at =
+      front ? FindTabPlacement(
+                  GetActiveProfileId(),
+                  sessions::SessionTabHelper::IdForTab(front).id())
+            : nullptr;
+  if (!at || at->space_id != active_space_id_) {
+    ActivateTabForActiveSpace(browser);
+  }
+}
+
+// A Space turned into a folder (`moveSpaceIntoFolder`), told to every window by
+// the store: its tabs stay open and are in the folder, or in the subfolder they
+// were in, and a window that showed it shows the Space that holds the folder.
+void ZanInvarSidebar::OnSpaceIntoFolder(const base::DictValue& data) {
+  const std::string* space_id = data.FindString("spaceId");
+  const std::string* to = data.FindString("toSpaceId");
+  const std::string* folder_id = data.FindString("folderId");
+  const std::string* pid = data.FindString("ownerProfileId");
+  const base::ListValue* spaces = data.FindList("spaces");
+  const base::DictValue* wrote = data.FindDict("profile");
+  if (!space_id || !to || !folder_id || !pid || !spaces || !wrote) {
+    return;
+  }
+  cached_spaces_ = spaces->Clone();
+  TakeProfileWrite(*pid, *wrote);
+  space_active_tabs_.OnSpaceDeleted(*pid, *space_id);
+  const bool shows_profile = GetActiveProfileId() == *pid;
+  const bool shown = shows_profile && active_space_id_ == *space_id;
+  // (for its undo, which each window does for its own tabs)
+  SpaceInFolder& here = spaces_in_folders_[*folder_id];
+  here = {*to, shown, {}};
+  std::vector<int> filed;
+  if (auto it = tab_placements_by_profile_.find(*pid);
+      it != tab_placements_by_profile_.end()) {
+    for (auto& [tid, placement] : it->second) {
+      if (placement.space_id != *space_id) {
+        continue;
+      }
+      placement.space_id = *to;
+      if (!placement.essential_id.empty()) {
+        placement.folder_id.clear();
+      } else if (placement.folder_id.empty()) {
+        placement.folder_id = *folder_id;
+        filed.push_back(tid);
+        if (!shows_profile && placement.pin_id.empty()) {
+          here.filed.push_back(tid);
+        }
+      }
+      if (placement.pin_synced) {
+        placement.AgreeWithPin();
+      }
+    }
+  }
+  base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+  BrowserWindowInterface* browser = GetActiveBrowser();
+  if (shown) {
+    active_space_id_ = *to;
+    if (browser) {
+      SaveWindowSpace(browser, active_space_id_);
+    }
+    if (shell_view_) {
+      shell_view_->DismissActionToast();
+    }
+  }
+  if (shows_profile && browser) {
+    TabStripModel* model = browser->GetTabStripModel();
+    base::WeakPtr<BrowserWindowInterface> live = browser->GetWeakPtr();
+    snapshot_batch_.Begin();
+    for (const int tid : filed) {
+      const std::optional<int> index = FindTabIndexById(model, tid);
+      if (!index || model->IsTabPinned(*index)) {
+        continue;
+      }
+      spaces_in_folders_[*folder_id].filed.push_back(tid);
+      model->SetTabPinned(*index, true);
+      if (!self) {
+        return;
+      }
+      if (!live || GetActiveBrowser() != live.get()) {
+        break;
+      }
+      if (const std::optional<int> now = FindTabIndexById(model, tid)) {
+        SyncPinnedUrlForTab(model, *now);
+      }
+    }
+    snapshot_batch_.End();
+  }
+  if (shown && browser && GetActiveBrowser() == browser) {
+    KeepTabOfActiveSpaceInFront(browser);
+    if (!self) {
+      return;
+    }
+  }
+  SaveSessionPlacements();
+  PushSnapshot();
+}
+
+bool ZanInvarSidebar::UndoSpaceIntoFolder(
+    const std::string& pid,
+    zan::SpaceIntoFolderUndoRecord record) {
+  auto* store = ZanSharedStore::GetInstance();
+  std::optional<base::DictValue> snapshot = base::JSONReader::ReadDict(
+      record.snapshot_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  if (!store || !snapshot) {
+    return false;
+  }
+  store->RestoreSpace(
+      std::move(*snapshot), reinterpret_cast<uintptr_t>(this),
+      base::BindOnce(
+          [](base::WeakPtr<ZanInvarSidebar> self, std::string undo_pid,
+             zan::SpaceIntoFolderUndoRecord record, bool ok, uint64_t /*ver*/,
+             std::string err, base::DictValue /*applied*/) {
+            // (done, every window is told, this one too: OnSpaceOutOfFolder.
+            // Not written this time, it is still there to undo)
+            if (self && !ok &&
+                (err == "owner_profile_update_failed" ||
+                 err == "global_update_failed")) {
+              zan::TabUndoEntry entry;
+              entry.kind = zan::TabUndoOpKind::kSpaceIntoFolder;
+              entry.space_into_folder = std::move(record);
+              self->tab_undo_stack_.PushUndoPreservingRedo(undo_pid,
+                                                           std::move(entry));
+            }
+          },
+          weak_factory_.GetWeakPtr(), pid, std::move(record)));
+  return true;
+}
+
+// The Space is back with its pins and folders, told to every window by the store:
+// the tabs of those are in it again, and so are the ones the folder had pinned,
+// unpinned. A window that was taken from it goes back to it, one other than the
+// one that asked only if it still shows the Space that held the folder.
+void ZanInvarSidebar::OnSpaceOutOfFolder(const base::DictValue& data,
+                                         bool asked_here) {
+  const std::string* space_id = data.FindString("spaceId");
+  const std::string* folder_id = data.FindString("folderId");
+  const std::string* pid = data.FindString("ownerProfileId");
+  const base::ListValue* spaces = data.FindList("spaces");
+  const base::DictValue* wrote = data.FindDict("profile");
+  if (!space_id || !folder_id || !pid || !spaces || !wrote) {
+    return;
+  }
+  cached_spaces_ = spaces->Clone();
+  TakeProfileWrite(*pid, *wrote);
+  if (asked_here && shell_view_) {
+    shell_view_->DismissActionToast();
+  }
+  SpaceInFolder here;
+  if (auto it = spaces_in_folders_.find(*folder_id);
+      it != spaces_in_folders_.end()) {
+    here = std::move(it->second);
+    spaces_in_folders_.erase(it);
+  }
+  std::map<std::string, std::string> folder_of_pin;
+  if (const base::ListValue* pins = wrote->FindList("pinnedTabs")) {
+    for (const base::Value& item : *pins) {
+      const base::DictValue* pin = item.GetIfDict();
+      const std::string* id = pin ? pin->FindString("id") : nullptr;
+      const std::string* space = pin ? pin->FindString("spaceId") : nullptr;
+      const std::string* folder = pin ? pin->FindString("folderId") : nullptr;
+      if (id && space && *space == *space_id) {
+        folder_of_pin[*id] = folder ? *folder : std::string();
+      }
+    }
+  }
+  std::set<std::string> folders_back;
+  if (const base::ListValue* folders = wrote->FindList("folders")) {
+    for (const base::Value& item : *folders) {
+      const base::DictValue* folder = item.GetIfDict();
+      const std::string* id = folder ? folder->FindString("id") : nullptr;
+      const std::string* space =
+          folder ? folder->FindString("spaceId") : nullptr;
+      if (id && space && *space == *space_id) {
+        folders_back.insert(*id);
+      }
+    }
+  }
+  for (auto& [tid, placement] : tab_placements_by_profile_[*pid]) {
+    if (auto pin = folder_of_pin.find(placement.pin_id);
+        pin != folder_of_pin.end()) {
+      placement.space_id = *space_id;
+      placement.folder_id = pin->second;
+      placement.AgreeWithPin();
+    } else if (folders_back.contains(placement.folder_id)) {
+      placement.space_id = *space_id;
+    }
+  }
+  BrowserWindowInterface* browser =
+      GetActiveProfileId() == *pid ? GetActiveBrowser() : nullptr;
+  if (!browser) {
+    // (tabs of a Profile the window does not show now: one the folder pinned
+    // stays pinned where it is)
+    for (const int tid : here.filed) {
+      TabPlacement* placement = FindTabPlacement(*pid, tid);
+      if (placement && placement->pin_id.empty() &&
+          placement->folder_id == *folder_id) {
+        placement->space_id = *space_id;
+        placement->folder_id.clear();
+      }
+    }
+    SaveSessionPlacements();
+    return;
+  }
+  TabStripModel* model = browser->GetTabStripModel();
+  base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+  base::WeakPtr<BrowserWindowInterface> live = browser->GetWeakPtr();
+  snapshot_batch_.Begin();
+  for (const int tid : here.filed) {
+    const std::optional<int> index = FindTabIndexById(model, tid);
+    TabPlacement* placement = FindTabPlacement(*pid, tid);
+    // (moved out of the folder since, it stays where it was put)
+    if (!index || !placement || placement->folder_id != *folder_id) {
+      continue;
+    }
+    placement->space_id = *space_id;
+    placement->folder_id.clear();
+    if (!model->IsTabPinned(*index)) {
+      continue;
+    }
+    model->SetTabPinned(*index, false);
+    if (!self) {
+      return;
+    }
+    if (!live || GetActiveBrowser() != live.get()) {
+      break;
+    }
+    if (const std::optional<int> now = FindTabIndexById(model, tid)) {
+      SyncPinnedUrlForTab(model, *now);
+    }
+  }
+  snapshot_batch_.End();
+  SaveSessionPlacements();
+  if (live && GetActiveBrowser() == live.get()) {
+    if (here.shown && (asked_here || active_space_id_ == here.to_space_id)) {
+      active_space_id_ = *space_id;
+      SaveWindowSpace(live.get(), active_space_id_);
+    }
+    KeepTabOfActiveSpaceInFront(live.get());
+    if (!self) {
+      return;
+    }
+  }
+  PushSnapshot();
+}
+
 // The Space this window showed is `target`'s now: the window goes there with
 // it, its tabs opened again, then closed where they were. A pinned one that was
 // not the tab in front comes back as its pin, asleep, as after a restart.
@@ -9021,6 +9363,8 @@ void ZanInvarSidebar::UndoDeletionBySerial(const std::string& pid,
     UndoDeleteSpace(pid, std::move(entry->delete_space));
   } else if (entry->kind == zan::TabUndoOpKind::kDeleteFolder) {
     UndoDeleteFolder(pid, std::move(entry->delete_folder));
+  } else if (entry->kind == zan::TabUndoOpKind::kSpaceIntoFolder) {
+    UndoSpaceIntoFolder(pid, std::move(entry->space_into_folder));
   }
 }
 
@@ -10242,6 +10586,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("reorderSpacesV1", true);
   caps.Set("focusSidebarV1", true);
   caps.Set("setSpaceProfileV1", true);
+  caps.Set("moveSpaceIntoFolderV1", true);
   // (reorderFavorites, releaseFavorite, addFavorite's `beforeFavoriteId`,
   // tabDragUpdate's `favoriteId`)
   caps.Set("favoritesDragV1", true);
@@ -12921,6 +13266,12 @@ bool ZanInvarSidebar::HandleUndoTabOperationShortcut() {
   while (auto entry = tab_undo_stack_.Pop(pid)) {
     if (entry->kind == zan::TabUndoOpKind::kDeleteSpace) {
       if (UndoDeleteSpace(pid, std::move(entry->delete_space))) {
+        return true;
+      }
+      continue;
+    }
+    if (entry->kind == zan::TabUndoOpKind::kSpaceIntoFolder) {
+      if (UndoSpaceIntoFolder(pid, std::move(entry->space_into_folder))) {
         return true;
       }
       continue;

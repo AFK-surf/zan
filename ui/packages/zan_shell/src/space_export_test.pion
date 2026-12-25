@@ -1,0 +1,78 @@
+// Export into Folder in the Space's menu (space_menu.pion): the Profile's other Spaces in a card, and what the host is
+// told. On the mock host; what becomes of the Space is the host's (store_io_test.py, pinned_rows_host_test.py).
+
+import "ui"
+import "view"
+
+test "space menu: Export into Folder lists the Profile's other Spaces beside it; the one picked is told to the host, the window where it was" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    // (room for a card beside the menu)
+    let t = sim_tree(store, w=640.0)
+    // (the window's own Space, then another: the host does either from where the window is)
+    for of in [("Work", "s0", "Home", "s1", "Play"), ("Home", "s1", "Work", "s0", "Play")] {
+      let (name, sid, to, to_sid, also) = of
+      calls.clear()
+      let _ = sim_open(t, store, name, sid)
+      debug_assert(t.query(view::Role::Button, label="Export into Folder in " + to) is None, "no card at first")
+      t.click(view::Role::Button, label="Export into Folder")
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Export into Folder in " + also) is Some(_) && t.query(view::Role::Button, label="Export into Folder in " + name) is None, "the others, not itself")
+      debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
+      // One card at a time.
+      t.click(view::Role::Button, label="Set Profile")
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Export into Folder in " + to) is None && t.query(view::Role::Button, label="Set Profile Studio") is Some(_), "Set Profile's card in its place")
+      t.click(view::Role::Button, label="Export into Folder")
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Set Profile Studio") is None, "and the other way")
+      // Escape closes the card, then the menu.
+      t.key(ui::key_escape)
+      t.run_for(300.0)
+      debug_assert(store.context_menu_kind.get() == "space" && t.query(view::Role::Button, label="Export into Folder in " + to) is None, "Escape: the card alone closed")
+      t.click(view::Role::Button, label="Export into Folder")
+      t.run_for(300.0)
+      t.click(view::Role::Button, label="Export into Folder in " + to)
+      t.run_for(300.0)
+      debug_assert(store.context_menu_kind.get() == "" && calls == ["moveSpaceIntoFolder:{\"id\":\"\{sid}\",\"toSpaceId\":\"\{to_sid}\"}"], name + ": " + calls.join(","))
+    }
+    t.dispose()
+  })
+}
+
+test "space menu: no Export into Folder for a Profile's last Space, for a Space of another Profile, or on a host that cannot" {
+  with_zan_test_globals(fn() {
+    let has = fn(snap : SidebarSnapshot, name : String, sid : String) -> Bool {
+      let store = sim_store([])
+      store.apply_snapshot(snap)
+      let t = sim_tree(store)
+      let _ = sim_open(t, store, name, sid)
+      let there = t.query(view::Role::Button, label="Export into Folder") is Some(_)
+      t.dispose()
+      there
+    }
+    debug_assert(has(sim_snapshot(play_of="Other"), "Work", "s0"), "Work, one of two")
+    debug_assert(!has(sim_snapshot(play_of="Other"), "Play", "s2"), "Play, the last of another Profile")
+    debug_assert(!has(sim_snapshot(play_of="Other", gone="s1"), "Work", "s0"), "Work, the last of its Profile")
+    debug_assert(!has(sim_snapshot(active="s2", profile="Other", play_of="Other"), "Work", "s0"), "Work, of a Profile not in use")
+    debug_assert(!has(sim_snapshot(caps=false), "Work", "s0"), "a host that cannot")
+  })
+}
+
+test "space menu cascade: from one row that opens a card to the next, the next one's card takes its place, the menu still" {
+  with_zan_test_globals(fn() {
+    let p = spc_popup(60, false)
+    let menu = p.card(SPC_MENU)
+    p.over("Set Profile", across=0.3)
+    (p.settle)(200.0)
+    debug_assert(p.card("Set Profile Menu") is Some(_) && p.card("Export into Folder Menu") is None, "Set Profile's")
+    p.over("Export into Folder", across=0.25)
+    (p.settle)(400.0)
+    guard p.card("Export into Folder Menu") is Some(sub) else { panic("Export into Folder's") }
+    debug_assert(p.card("Set Profile Menu") is None && p.card(SPC_MENU) == menu, "in Set Profile's place, the menu where it was")
+    let row_y = p.t.get(view::Role::Button, label="Export into Folder").rect.1
+    debug_assert((p.t.get(view::Role::Button, label="Export into Folder in Home").rect.1 - row_y).abs() < 1.0, "level with its own row: \{sub.1}")
+    p.t.dispose()
+  })
+}

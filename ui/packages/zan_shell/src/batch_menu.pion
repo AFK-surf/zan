@@ -456,8 +456,9 @@ fn json_batch_tabs(op : String, bt : BatchTarget, folder : Option[String], to_sp
   jw_end(sb)
 }
 
-///| The other Spaces as rows of a menu: pressing one hands its id to `pick`. `spaces_by` gives (id, name), followed.
-fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, String)], pick : (String) -> Unit) -> Unit {
+///| The other Spaces as rows of a menu: pressing one hands its id to `pick`. `spaces_by` gives (id, name), followed; `said`:
+///| what the press does, before the name; `in_card`: in a card beside the menu, not under its row.
+fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, String)], pick : (String) -> Unit, said~ : String = "Move to Space", in_card~ : Bool = false) -> Unit {
   let ids_by = fn() -> Array[String] {
     let out : Array[String] = []
     for sp in spaces_by() { out.push(sp.0) }
@@ -469,7 +470,8 @@ fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, Stri
     }
     ""
   }
-  build_pick_list(sub, ids_by, name_of, shell_ui::ICON_LAYERS, fn(_) { false }, fn(sid) { "Move to Space " + name_of(sid) }, pick)
+  let build = if in_card { build_pick_rows } else { build_pick_list }
+  build(sub, ids_by, name_of, shell_ui::ICON_LAYERS, fn(_) { false }, fn(sid) { said + " " + name_of(sid) }, pick)
 }
 
 ///| A row of a list one is picked from: `id_by` by its name and spoken label, checked while it is `on`.

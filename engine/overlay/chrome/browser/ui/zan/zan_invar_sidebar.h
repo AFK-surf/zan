@@ -552,6 +552,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnSpaceProfileSet(const std::string& space_id,
                          Profile* target,
                          const base::DictValue& applied);
+  void OnSpaceIntoFolder(const base::DictValue& data);
+  bool UndoSpaceIntoFolder(const std::string& pid,
+                           zan::SpaceIntoFolderUndoRecord record);
+  void OnSpaceOutOfFolder(const base::DictValue& data, bool asked_here);
+  void KeepTabOfActiveSpaceInFront(BrowserWindowInterface* browser);
+  void TakeProfileWrite(const std::string& pid, const base::DictValue& wrote);
   void OnDeletedSpaceRestored(const std::string& pid,
                               zan::DeleteSpaceUndoRecord record,
                               const base::DictValue& applied);
@@ -961,6 +967,15 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // Whether this window is giving a Space to another Profile
   // (`setSpaceProfile`): one at a time.
   bool space_moving_ = false;
+  // By the folder a Space was turned into: the Space it is in, whether this
+  // window showed the Space that went, and the tabs that were in no folder and
+  // not pinned here. For its undo.
+  struct SpaceInFolder {
+    std::string to_space_id;
+    bool shown = false;
+    std::vector<int> filed;
+  };
+  std::map<std::string, SpaceInFolder> spaces_in_folders_;
   std::string cached_favorites_profile_id_;
   bool folders_loaded_for_profile_ = false;
   base::ListValue cached_spaces_;

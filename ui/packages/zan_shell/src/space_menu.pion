@@ -1,7 +1,8 @@
 // The Space's menu: a secondary press on the sidebar's empty end, under its last tab (shell_ui's `on_list_blank_menu`),
 // opens it where it was pressed. It holds what the Space already has, in two clean groups:
 // Edit Theme Color…, New Folder, Set Profile (its Profiles in a card beside it; a pick is asked again in a dialog
-// before the Space goes to it), Manage Spaces… | Delete Space (red, while another Space is left to go to; asked
+// before the Space goes to it), Export into Folder (the Spaces in such a card: the Space becomes a folder of the one
+// picked, at once, as Undo brings it back), Manage Spaces… | Delete Space (red, while another Space is left to go to; asked
 // again in a dialog over the window before it goes, delete_dialog.pion).
 // A Space's icon in the foot opens it too (`on_space_icon_menu`), for that Space: the one the window shows or another.
 // Another Space's holds the same rows. What is done in the sidebar itself is done for the Space the window shows (its
@@ -44,26 +45,28 @@ enum SpaceMenuAct {
   Delete
 }
 
+///| Profile `pid` by its id: where none is told, the first one's.
+fn zan_named_profile(pid : String) -> String { if pid != "" { pid } else { "Default" } }
+
 ///| Whether Space `sid` is one of the Profile in use's (as zan_space_editable_ids counts them).
 fn zan_space_in_profile_in_use(store : SidebarStore, sid : String) -> Bool {
-  let named = fn(pid : String) -> String { if pid != "" { pid } else { "Default" } }
   store.space_ids.untracked().contains(sid) &&
-    named(store.space_signal(sid).untracked().profile_id) == named(store.active_profile_id.untracked())
+    zan_named_profile(store.space_signal(sid).untracked().profile_id) == zan_named_profile(store.active_profile_id.untracked())
 }
 
 ///| The Profile Space `sid` is of (a Space that names none is the first Profile's).
 fn zan_space_profile(store : SidebarStore, sid : String) -> String {
   for sp in store.snapshot.get().spaces {
-    if sp.id == sid && sp.profile_id != "" { return sp.profile_id }
+    if sp.id == sid { return zan_named_profile(sp.profile_id) }
   }
-  "Default"
+  zan_named_profile("")
 }
 
 ///| Whether the Profile of Space `sid` has another Space left once it is gone from it.
 fn zan_space_leaves_others(store : SidebarStore, sid : String) -> Bool {
   let own = zan_space_profile(store, sid)
   for sp in store.snapshot.get().spaces {
-    if sp.id != sid && (if sp.profile_id != "" { sp.profile_id } else { "Default" }) == own { return true }
+    if sp.id != sid && zan_named_profile(sp.profile_id) == own { return true }
   }
   false
 }
@@ -176,12 +179,34 @@ fn zan_space_menu_act(
 ///| The rows of the Space's menu that open a card beside it, by their names.
 let SPACE_SUB_PROFILE : String = "Set Profile"
 
+let SPACE_SUB_EXPORT : String = "Export into Folder"
+
+///| The other Spaces (id, name) of the Profile of Space `sid`: those it can become a folder of (the host takes none of
+///| another Profile).
+fn zan_spaces_beside(store : SidebarStore, sid : String) -> Array[(String, String)] {
+  let own = zan_space_profile(store, sid)
+  let out : Array[(String, String)] = []
+  for sp in store.snapshot.get().spaces {
+    if sp.id != sid && zan_named_profile(sp.profile_id) == own { out.push((sp.id, sp.name)) }
+  }
+  out
+}
+
 ///| Those cards (`sidebar_ctx_opener`), for the menu `close` closes, `field_close` for a row that opens a field.
 fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : Option[() -> Unit], action_store : () -> SidebarStore) -> MenuSubs {
   let close_to_field = match field_close { Some(f) => f, None => close }
   MenuSubs::{
-    count: fn(_, _) { store.profile_ids.get().length() },
-    rows: fn(sub : view::View, _ : String, target_by : () -> String) -> Unit {
+    count: fn(key, sid) { if key == SPACE_SUB_EXPORT { zan_spaces_beside(store, sid).length() } else { store.profile_ids.get().length() } },
+    rows: fn(sub : view::View, key : String, target_by : () -> String) -> Unit {
+      if key == SPACE_SUB_EXPORT {
+        build_space_pick_list(sub, fn() { zan_spaces_beside(store, target_by()) }, fn(to) {
+          let (sid, sb) = (target_by(), action_store())
+          close()
+          // (as the sidebar's own call: a refusal is said there, the menu gone)
+          (sb.invoke)("moveSpaceIntoFolder", json_obj_str2("id", sid, "toSpaceId", to))
+        }, said="Export into Folder in", in_card=true)
+        return
+      }
       let act = zan_space_menu_act(store, action_store, target_by, close, close_to_field)
       let own = fn() -> String { zan_space_profile(store, target_by()) }
       build_pick_rows(
@@ -240,6 +265,9 @@ fn build_space_menu_rows(
     sm.show(fn() {
       store.snapshot.get().set_space_profile_capable && store.profile_ids.get().length() > 1 && zan_space_leaves_others(store, target_by())
     }, at_once=true, fn(pw : view::View) -> Unit { sidebar_ctx_opener(pw, SPACE_SUB_PROFILE) })
+    sm.show(fn() {
+      store.snapshot.get().space_into_folder_capable && zan_space_profile(store, target_by()) == zan_named_profile(store.active_profile_id.get()) && zan_spaces_beside(store, target_by()).length() > 0
+    }, at_once=true, fn(ew : view::View) -> Unit { sidebar_ctx_opener(ew, SPACE_SUB_EXPORT) })
     sidebar_ctx_row(sm, fn() { "Manage Spaces…" }, fn() { shell_ui::ICON_LAYERS }, fn() {
       close()
       manage_spaces()
