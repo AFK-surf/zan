@@ -96,9 +96,13 @@ enum DrmInvarUnsupportedBit : uint32_t {
 };
 inline constexpr uint32_t kDrmInvarUnsupported = (1u << 12) - 1;
 // What the macOS WKWebView host does not yet do at the pinned Invar revision
-// (hidden load, mute, focus, and renderer_exited are verified on macOS;
-// shortcuts via mac_page_keys.h embed_mode, back/forward wiring, and
-// real-surface cookie wiring still hold the master switch off).
+// (`ui/deps.env` `f239e912`). That revision already provides WKWebView hidden
+// load, mute, focus, and renderer_exited primitives, so those four bits are
+// cleared here; however, they are not yet wired and verified end-to-end
+// through `drm_container_surface.pion` and the macOS production container
+// host, and shortcuts, back/forward, and cookie wiring remain unfinished, so
+// `kDrmInvarMacUnsupported` still keeps the master switch off until every
+// blocking bit is wired and verified on a real macOS host.
 inline constexpr uint32_t kDrmInvarMacUnsupported =
     kDrmInvarNoBypassCacheReload | kDrmInvarNoCommittedUrl |
     kDrmInvarNoAudible | kDrmInvarNoShortcuts | kDrmInvarNoCookieReport |
@@ -115,9 +119,12 @@ inline constexpr uint32_t kDrmInvarBlocksMasterSwitch =
     kDrmInvarNoCookieReconcile;
 
 // Classifies a key event forwarded by a Windows web view into a browser
-// shortcut. Rejects anything with Alt up front so AltGr combinations (such as
-// Right Alt+E -> `€` on German keyboards, which Windows reports as Ctrl+Alt)
-// always stay with the page.
+// shortcut. Accepted `key` vocabulary: ASCII/VK-normalized single characters
+// (non-Latin layouts must pass the VK-normalized Latin character) and the
+// named keys `"Tab"`, `"F5"`, `"PageUp"`, and `"PageDown"`. Rejects anything
+// with Alt up front so AltGr combinations (such as Right Alt+E -> `€` on
+// German keyboards, which Windows reports as Ctrl+Alt) always stay with the
+// page.
 inline constexpr DrmHostShortcut ClassifyWindowsDrmKey(std::string_view key,
                                                        bool ctrl,
                                                        bool shift,
@@ -154,8 +161,10 @@ inline constexpr DrmHostShortcut ClassifyWindowsDrmKey(std::string_view key,
 }
 
 // Classifies a key event forwarded by a macOS WKWebView into a browser
-// shortcut: Cmd+key delegates to `ClassifyDrmHostShortcut`, and without Cmd
-// only Ctrl+Tab / Ctrl+Shift+Tab switch tabs.
+// shortcut. Accepted `key` vocabulary: AppKit `charactersIgnoringModifiers`
+// single characters (including `0x19` `NSBackTabCharacter` and `'\t'`) and
+// DOM `"Tab"`. Cmd+key delegates to `ClassifyDrmHostShortcut`; without Cmd,
+// only Ctrl+Tab / Ctrl+Shift+Tab (including `0x19`) switch tabs.
 inline constexpr DrmHostShortcut ClassifyMacDrmKey(std::string_view key,
                                                    bool cmd,
                                                    bool ctrl,
@@ -165,15 +174,20 @@ inline constexpr DrmHostShortcut ClassifyMacDrmKey(std::string_view key,
     return DrmHostShortcut::kNone;
   }
   if (!cmd) {
-    if (ctrl && (key == "Tab" || key == "\t")) {
-      return shift ? DrmHostShortcut::kPrevTab : DrmHostShortcut::kNextTab;
+    if (ctrl) {
+      if (key == "\x19") {
+        return DrmHostShortcut::kPrevTab;
+      }
+      if (key == "\t" || key == "Tab") {
+        return shift ? DrmHostShortcut::kPrevTab : DrmHostShortcut::kNextTab;
+      }
     }
     return DrmHostShortcut::kNone;
   }
   if (ctrl) {
     return DrmHostShortcut::kNone;
   }
-  if (key.size() == 1 && key.front() != '\t') {
+  if (key.size() == 1 && key.front() != '\t' && key.front() != '\x19') {
     return ClassifyDrmHostShortcut(DrmPlatform::kMacOS, key.front(), true,
                                    shift, false);
   }
@@ -233,13 +247,19 @@ class DrmInvarSurface {
   // Synchronous: when it returns the surface is out of the window and its
   // web view is closed. Nothing is heard from it afterwards.
   virtual void Destroy() = 0;
-  // After `Close` and before `Destroy`, and only for a partition that is not
-  // kept: removes its store (cookies, storage) over the still-mounted surface
-  // channel so no separate process-level C ABI is needed. Never asked for a
-  // Profile's partition, whose store it would delete from the device.
+  // Synchronous delivery prerequisite: called after `Close` and before
+  // `Destroy`, and only for a partition that is not kept. Must deliver the
+  // drop synchronously over the still-mounted surface channel before `Destroy`
+  // tears the channel down (never queued past `Destroy`, or the non-persistent
+  // store would remain resident in process memory), so no separate
+  // process-level C ABI is needed. Never asked for a Profile's partition,
+  // whose store it would delete from the device.
   virtual void DropPartition(std::string_view partition) = 0;
   virtual void Place(const DrmContainerBounds& bounds, bool visible) = 0;
   virtual void Open(const DrmInvarOpen& open) = 0;
+  // Synchronous caller-side prerequisite: immediately marks `generation`
+  // closed on the surface side before returning, blocking any in-flight open,
+  // cookie reconciliation, or web view creation for that generation.
   virtual void Close(uint64_t generation) = 0;
   virtual void Command(uint64_t generation,
                        DrmInvarCommand command,
@@ -248,23 +268,24 @@ class DrmInvarSurface {
   // Initial-cookie reconciliation steps, each tagged with `generation` and a
   // monotonic `req_id`. Reads are scoped to `url` (only the cookies the store
   // would send to that first page) so no other site's cookies in the same
-  // Profile store are touched. Default no-ops keep fakes that do not exercise
-  // cookie reconciliation compiling without change.
-  virtual void ReadCookiesForUrl(uint64_t /*generation*/,
-                                 uint64_t /*req_id*/,
-                                 std::string_view /*partition*/,
-                                 bool /*persistent*/,
-                                 std::string_view /*url*/) {}
-  virtual void DeleteCookies(uint64_t /*generation*/,
-                             uint64_t /*req_id*/,
-                             std::string_view /*partition*/,
-                             bool /*persistent*/,
-                             const std::vector<DrmCookieRecord>& /*cookies*/) {}
-  virtual void WriteCookies(uint64_t /*generation*/,
-                            uint64_t /*req_id*/,
-                            std::string_view /*partition*/,
-                            bool /*persistent*/,
-                            const std::vector<DrmCookieRecord>& /*cookies*/) {}
+  // Profile store are touched. Pure virtual so any surface missing cookie
+  // reconciliation wiring fails at compile time instead of timing out at run
+  // time.
+  virtual void ReadCookiesForUrl(uint64_t generation,
+                                 uint64_t req_id,
+                                 std::string_view partition,
+                                 bool persistent,
+                                 std::string_view url) = 0;
+  virtual void DeleteCookies(uint64_t generation,
+                             uint64_t req_id,
+                             std::string_view partition,
+                             bool persistent,
+                             const std::vector<DrmCookieRecord>& cookies) = 0;
+  virtual void WriteCookies(uint64_t generation,
+                            uint64_t req_id,
+                            std::string_view partition,
+                            bool persistent,
+                            const std::vector<DrmCookieRecord>& cookies) = 0;
   // A call asked for something this container cannot do (one
   // `DrmInvarUnsupportedBit`): for a log line or a counter, so that it is
   // seen. Nothing else is to be done about it here.
@@ -445,6 +466,9 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   }
 
   void Navigate(std::string_view url) override {
+    if (!attached() || !IsAlive() || !open_sent_) {
+      return;
+    }
     if (HasUnsupported(kDrmInvarNoCommittedUrl)) {
       NotDone(kDrmInvarNoCommittedUrl);
     }
@@ -453,6 +477,9 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   void GoBack() override { Send(DrmInvarCommand::kBack, {}, 0.0); }
   void GoForward() override { Send(DrmInvarCommand::kForward, {}, 0.0); }
   void Reload(bool bypass_cache) override {
+    if (!attached() || !IsAlive() || !open_sent_) {
+      return;
+    }
     if (bypass_cache) {
       if (HasUnsupported(kDrmInvarNoBypassCacheReload)) {
         NotDone(kDrmInvarNoBypassCacheReload);
@@ -493,6 +520,9 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   void OnSurfaceActivated(uint64_t generation,
                           bool ok,
                           std::string_view reason) {
+    if (!open_sent_) {
+      return;
+    }
     PostToHost(generation,
                [ok, reason = std::string(reason)](DrmInvarContainerHost& h) {
                  if (h.phase_ != Phase::kActivating || !h.open_sent_) {
@@ -513,6 +543,9 @@ class DrmInvarContainerHost final : public DrmContainerHost {
 
   void OnSurfaceNavigationState(uint64_t generation,
                                 DrmNavigationState state) {
+    if (!open_sent_) {
+      return;
+    }
     if (HasUnsupported(kDrmInvarNoAudible)) {
       state.is_audible = false;
     }
@@ -585,31 +618,16 @@ class DrmInvarContainerHost final : public DrmContainerHost {
                         std::string_view /*url*/,
                         bool /*user_gesture*/) {}
 
-  // Legacy cookie report entry kept for existing callers/tests.
-  void OnSurfaceCookies(uint64_t generation,
-                        std::string_view page_url,
-                        std::vector<DrmCookieRecord> cookies) {
-    if (!attached() || !storage_.allow_cookie_writeback_to_profile) {
-      return;
-    }
-    PostToHost(generation, [page_url = std::string(page_url),
-                            cookies = std::move(cookies)](
-                               DrmInvarContainerHost& h) mutable {
-      if (!h.storage_.allow_cookie_writeback_to_profile) {
-        return;
-      }
-      h.delegate_->OnDrmCookiesChanged(page_url, std::move(cookies));
-    });
-  }
-
   // Runtime cookie report from the surface while active. Dropped before any
-  // copy unless this host reports cookies and may write back to its Profile;
-  // malformed lists are dropped whole per `DrmContainerHostDelegate`.
+  // copy unless this host reports cookies, has sent Open, and may write back
+  // to its Profile; malformed lists are dropped whole per
+  // `DrmContainerHostDelegate`.
   void OnSurfaceCookiesChanged(uint64_t generation,
                                std::string_view page_url,
                                std::vector<DrmCookieRecord> cookies) {
-    if (!attached() || !storage_.allow_cookie_writeback_to_profile ||
-        !ReportsCookies() || !AreWellFormedDrmCookies(cookies)) {
+    if (!attached() || !open_sent_ ||
+        !storage_.allow_cookie_writeback_to_profile || !ReportsCookies() ||
+        !AreWellFormedDrmCookies(cookies)) {
       return;
     }
     PostToHost(generation, [page_url = std::string(page_url),
