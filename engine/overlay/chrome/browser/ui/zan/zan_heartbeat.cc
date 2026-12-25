@@ -1,6 +1,5 @@
 #include "chrome/browser/ui/zan/zan_heartbeat.h"
 #include <utility>
-#include "base/command_line.h"
 #include "base/no_destructor.h"
 #include "base/power_monitor/power_monitor.h"
 #include "base/power_monitor/power_observer.h"
@@ -59,9 +58,7 @@ struct Monitor : public base::PowerSuspendObserver,
     auto* loader = ZanInvarLoader::Get();
     const bool child_on = foreground && loader->child_event();
     if (loader->child_event()) SetChildMonitoringActive(foreground);
-    if (!foreground || !loader->heartbeat() ||
-        base::CommandLine::ForCurrentProcess()->HasSwitch(
-            "zan-disable-ui-heartbeat")) {
+    if (!foreground || !loader->heartbeat()) {
       if (cancel) {
         ui_wake.Reset();
         std::move(cancel).Run();
@@ -92,8 +89,7 @@ Monitor& GetMonitor() {
 std::unique_ptr<HeartbeatWindow> HeartbeatWindow::Observe(
     views::Widget* widget) {
   auto* loader = ZanInvarLoader::Get();
-  const bool heartbeat = loader->heartbeat() && !base::CommandLine::ForCurrentProcess()->HasSwitch("zan-disable-ui-heartbeat");
-  if (!widget || (!heartbeat && !loader->child_event()))
+  if (!widget || (!loader->heartbeat() && !loader->child_event()))
     return nullptr;
   return std::unique_ptr<HeartbeatWindow>(new HeartbeatWindow(widget));
 }

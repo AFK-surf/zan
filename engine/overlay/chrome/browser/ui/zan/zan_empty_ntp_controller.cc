@@ -363,7 +363,7 @@ void ZanEmptyNtpController::SyncMount() {
 #if BUILDFLAG(IS_WIN)
   const bool use_remote_ntp = loader == ZanInvarLoader::RemoteIfLoaded();
   const auto presentation = ResolveEmptyNtpPresentation(
-      !use_remote_ntp && IsWinTextureEmbedEnabled(),
+      !use_remote_ntp,
       loader->HasTextureTextInputSupport(),
       texture_fallback_, can_mount);
   if (presentation == EmptyNtpPresentation::kTexture && AttachTexture()) {

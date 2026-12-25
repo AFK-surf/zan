@@ -3,7 +3,6 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <utility>
 
@@ -15,7 +14,6 @@
 #include "base/win/scoped_handle.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
-#include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "components/viz/common/frame_timing_details.h"
@@ -49,9 +47,6 @@
 
 namespace zan {
 namespace {
-constexpr int kProbeDipW = 240, kProbeDipH = 160;
-constexpr std::array<const char*, 4> kProbePatterns = {
-    "black", "white", "premul", "srgb_probe"};
 void ReleaseSlotViaLoader(const TextureFrameQuad& q) {
   auto* l = ZanInvarLoader::Get();
   if (l->is_loaded() && l->release_texture_slot())
@@ -1026,7 +1021,6 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
     ReleaseSlotViaLoader({sid, slot, gen, serial});
     return;
   }
-  const base::TimeTicks ready_ts = base::TimeTicks::Now();
   const uint64_t submitted_epoch = self->recovery_.context_epoch;
   struct Ops {
     raw_ptr<ZanInvarTextureViewWin> self;
@@ -1139,61 +1133,15 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
     if (views::Widget* w = self->GetWidget(); w && w->GetCompositor()) {
       w->GetCompositor()->RequestSuccessfulPresentationTimeForNextFrame(base::BindOnce(
           [](base::WeakPtr<ZanInvarTextureViewWin> weak_self, uint64_t ep,
-             uint64_t pg, bool log_probe, uint64_t s, base::TimeTicks t,
-             const viz::FrameTimingDetails& d) {
+             uint64_t pg, const viz::FrameTimingDetails&) {
             if (weak_self) MarkPresentedForEpoch(weak_self->recovery_, ep, pg);
-            if (log_probe) {
-              LOG(INFO) << "[zan-tex-probe] next_present serial=" << s
-                        << " next_present_after_ready_us="
-                        << (d.presentation_feedback.timestamp - t).InMicroseconds();
-            }
           },
-          self->weak_factory_.GetWeakPtr(), submitted_epoch, pres_gen,
-          self->surface_kind_ == "tex_probe", serial, ready_ts));
+          self->weak_factory_.GetWeakPtr(), submitted_epoch, pres_gen));
     }
   }
 }
 
 BEGIN_METADATA(ZanInvarTextureViewWin)
 END_METADATA
-
-ZanWinTextureProbeHost::ZanWinTextureProbeHost(views::Widget* parent) {
-  if (!parent || !IsWinTextureProbeEnabled()) return;
-  views::Widget::InitParams p(views::Widget::InitParams::CLIENT_OWNS_WIDGET,
-                              views::Widget::InitParams::TYPE_POPUP);
-  p.activatable = views::Widget::InitParams::Activatable::kNo;
-  p.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
-  p.accept_events = false;
-  p.shadow_type = views::Widget::InitParams::ShadowType::kNone;
-  p.parent = parent->GetNativeView();
-  const gfx::Rect wb = parent->GetWindowBoundsInScreen();
-  p.bounds = gfx::Rect(wb.x() + 40, wb.y() + 40, kProbeDipW, kProbeDipH);
-  p.name = "ZanWinTextureProbe";
-  widget_ = std::make_unique<views::Widget>();
-  widget_->Init(std::move(p));
-  auto view = std::make_unique<ZanInvarTextureViewWin>("tex_probe");
-  view->SetBounds(0, 0, kProbeDipW, kProbeDipH);
-  view_ = widget_->SetContentsView(std::move(view));
-  if (!view_->AttachIfSupported()) { view_ = nullptr; widget_.reset(); return; }
-  widget_->ShowInactive();
-  if (const std::string mode = GetWinTextureProbeMode(); mode == "cycle") {
-    AdvanceCyclePattern();
-    cycle_timer_.Start(FROM_HERE, base::Milliseconds(750), this,
-                       &ZanWinTextureProbeHost::AdvanceCyclePattern);
-  } else {
-    view_->PushSnapshot(mode);
-  }
-}
-
-ZanWinTextureProbeHost::~ZanWinTextureProbeHost() {
-  cycle_timer_.Stop();
-  if (view_) { view_->Detach(); view_ = nullptr; }
-  if (widget_) { widget_->CloseNow(); widget_.reset(); }
-}
-
-void ZanWinTextureProbeHost::AdvanceCyclePattern() {
-  if (!view_) return;
-  view_->PushSnapshot(kProbePatterns.at(cycle_index_++ % kProbePatterns.size()));
-}
 
 }  // namespace zan

@@ -729,7 +729,7 @@ struct View {{
 
 namespace zan {{
 
-static bool IsWinTextureEmbedEnabled() {{ return true; }}
+static bool IsInvarUiEnabled() {{ return true; }}
 
 struct ShadowFrameView {{
   void SetShadowCornerRadii(const gfx::RoundedCornersF&) {{}}

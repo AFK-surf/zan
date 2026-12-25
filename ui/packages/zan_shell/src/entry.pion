@@ -74,7 +74,6 @@ let stores_by_wid : Map[Int, SidebarStore] = Map::new()
 let toasts_by_wid : Map[Int, signals::Signal[ToastState]] = Map::new()
 let page_menus_by_wid : Map[Int, signals::Signal[PageMenuState]] = Map::new()
 let peek_rails_by_wid : Map[Int, signals::Signal[shell_ui::PeekRailState]] = Map::new()
-let tex_probes_by_wid : Map[Int, signals::Signal[String]] = Map::new()
 let drag_cards_by_wid : Map[Int, signals::Signal[shell_ui::DragCardState]] = Map::new()
 let little_zan_bars_by_wid : Map[Int, signals::Signal[shell_ui::LittleZanState]] = Map::new()
 let top_toolbars_by_wid : Map[Int, signals::Signal[shell_ui::TopToolbarState]] = Map::new()
@@ -101,7 +100,6 @@ fn forget_surface(wid : Int) -> Unit {
   toasts_by_wid.remove(wid)
   page_menus_by_wid.remove(wid)
   peek_rails_by_wid.remove(wid)
-  tex_probes_by_wid.remove(wid)
   drag_cards_by_wid.remove(wid)
   little_zan_bars_by_wid.remove(wid)
   top_toolbars_by_wid.remove(wid)
@@ -171,45 +169,6 @@ fn install_surface_hooks() -> Unit {
   ui::when_window_closed(surface_closed)
 }
 
-fn build_tex_probe_view(root : view::View, pattern : signals::Signal[String]) -> Unit {
-  let probe_color = fn(expected : Int64) -> Int64 {
-    if pattern.get() == "srgb_probe" { expected } else { 0x00000000L }
-  }
-  let _ = root.box(fn(box : view::View) -> Unit {
-    let _ = box.fill().as_col().points(view::Live::Is(false)).ground(view::Live::By(fn() {
-      let p = pattern.get()
-      if p == "black" { 0x000000FFL }
-      else if p == "white" { 0xFFFFFFFFL }
-      else if p == "premul" { 0xE0802080L }
-      else { 0x00000000L }
-    }))
-    let _ = box.box(fn(top_row : view::View) -> Unit {
-      let _ = top_row.fill().row(view::Live::Is(true)).points(view::Live::Is(false))
-      let _ = top_row.box(fn(tl : view::View) -> Unit {
-        let _ = tl.fill().points(view::Live::Is(false)).ground(view::Live::By(fn() { probe_color(0x000000FFL) }))
-      })
-      let _ = top_row.box(fn(tr : view::View) -> Unit {
-        let _ = tr.fill().points(view::Live::Is(false)).ground(view::Live::By(fn() { probe_color(0xFFFFFFFFL) }))
-      })
-    })
-    let _ = box.box(fn(bot_row : view::View) -> Unit {
-      let _ = bot_row.fill().row(view::Live::Is(true)).points(view::Live::Is(false))
-      let _ = bot_row.box(fn(bl : view::View) -> Unit {
-        let _ = bl.fill().points(view::Live::Is(false)).ground(view::Live::By(fn() { probe_color(0x808080FFL) }))
-      })
-      let _ = bot_row.box(fn(br : view::View) -> Unit {
-        let _ = br.fill().row(view::Live::Is(true)).points(view::Live::Is(false))
-        let alphas : Array[Int64] = [0xFFFFFF00L, 0xFFFFFF33L, 0xFFFFFF66L, 0xFFFFFF99L, 0xFFFFFFCCL]
-        for rgba in alphas {
-          let _ = br.box(fn(step : view::View) -> Unit {
-            let _ = step.fill().points(view::Live::Is(false)).ground(view::Live::By(fn() { probe_color(rgba) }))
-          })
-        }
-      })
-    })
-  })
-}
-
 fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit {
   let req = next_req_id.v
   next_req_id.v = req + 1L
@@ -252,15 +211,6 @@ fn build_host_toast(root : view::View, state : signals::Signal[ToastState], send
 }
 
 fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
-  if tex_probes_by_wid.length() > 0 {
-    match tex_probes_by_wid.get(wid) {
-      Some(probe_sig) =>
-        return fn(root : view::View) -> Unit {
-          build_tex_probe_view(root, probe_sig)
-        }
-      None => ()
-    }
-  }
   if kind == "toast" {
     let toast_sig = match toasts_by_wid.get(wid) {
       Some(existing) => existing
@@ -496,12 +446,6 @@ pub extern "C" fn zan_pion_init() -> Int {
 fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit {
   // (before its tree is made: Invar makes it lazily, at the id's first frame or in_window)
   forget_surface(wid)
-  if kind == "tex_probe" {
-    if !tex_probes_by_wid.contains(wid) {
-      tex_probes_by_wid[wid] = signals::signal("srgb_probe")
-    }
-    return
-  }
   diagnostic_attach(wid, kind)
   if kind == "toast" {
     if !toasts_by_wid.contains(wid) {
@@ -661,17 +605,6 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
       return
     }
     None => ()
-  }
-  if tex_probes_by_wid.length() > 0 {
-    match tex_probes_by_wid.get(surface_id) {
-      Some(probe_sig) => {
-        ui::in_window(surface_id, fn() -> Unit {
-          probe_sig.set(raw)
-        })
-        return
-      }
-      None => ()
-    }
   }
   match toasts_by_wid.get(surface_id) {
     Some(toast_sig) => {

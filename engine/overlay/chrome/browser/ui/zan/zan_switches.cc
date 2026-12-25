@@ -35,17 +35,7 @@ bool IsInvarUiEnabled() {
 }
 
 bool IsTopToolbarHiddenByDefault() {
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-  return IsShellEnabled() && !cmd->HasSwitch(kZanShowToolbarSwitch);
-}
-
-bool IsWinTextureEmbedEnabled() {
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-#if BUILDFLAG(IS_WIN)
-  return IsInvarUiEnabled() && !cmd->HasSwitch(kDisableZanWinTextureEmbedSwitch);
-#else
-  return IsInvarUiEnabled() && cmd->HasSwitch(kZanWinTextureEmbedSwitch);
-#endif
+  return IsShellEnabled();
 }
 
 bool IsWinRemoteGpuExplicitlyEnabled() {
@@ -57,18 +47,6 @@ bool IsWinRemoteGpuExplicitlyEnabled() {
 bool IsWinRemoteGpuExplicitlyDisabled() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
   return cmd->HasSwitch(kDisableZanWinRemoteGpuSwitch);
-}
-
-bool IsWinTextureProbeEnabled() {
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-  return IsWinTextureEmbedEnabled() &&
-         cmd->HasSwitch(kZanWinTextureProbeSwitch);
-}
-
-std::string GetWinTextureProbeMode() {
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-  std::string mode = cmd->GetSwitchValueASCII(kZanWinTextureProbeSwitch);
-  return mode.empty() ? "cycle" : mode;
 }
 
 #if !BUILDFLAG(IS_MAC)

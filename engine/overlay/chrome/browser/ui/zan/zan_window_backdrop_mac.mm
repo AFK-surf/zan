@@ -57,7 +57,7 @@ uint64_t g_next_backdrop_token = 1;
 
 bool IsSoftwareRendererMac() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
-  return cmd && (cmd->HasSwitch("disable-gpu") || cmd->HasSwitch(kDisableZanBackdropSwitch));
+  return cmd && cmd->HasSwitch("disable-gpu");
 }
 
 bool ShouldReduceTransparencyMac() {

@@ -28,7 +28,6 @@ HARNESS_CODE = (
 #define BUILDFLAG(x) BUILDFLAG_INTERNAL_##x()
 
 using std::string;
-using zan::IsOnboardingEnabledForPlatform;
 using zan::RemapLegacySpaceId;
 
 """ + stubs.EXPECT + r"""

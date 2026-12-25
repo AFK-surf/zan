@@ -58,7 +58,6 @@ class ZanPeekWidget;
 class ZanToastWidget;
 #if BUILDFLAG(IS_WIN)
 class ZanInvarTextureViewWin;
-class ZanWinTextureProbeHost;
 #endif
 
 // Native GPU (Pion + Invar) sidebar container view. Also owns the window-scoped
@@ -293,7 +292,6 @@ class ZanShellView : public views::View,
   base::ScopedObservation<views::View, views::ViewObserver>
       multi_contents_view_observation_{this};
 #if BUILDFLAG(IS_WIN)
-  std::unique_ptr<ZanWinTextureProbeHost> win_texture_probe_;
 #endif
   bool needs_fallback_toolbar_ = false;
   base::ScopedObservation<views::Widget, views::WidgetObserver>
