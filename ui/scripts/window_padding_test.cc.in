@@ -1,6 +1,7 @@
 // Mock host with the production region layout spliced in at build time.
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
+#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -115,6 +116,8 @@ struct Harness {
   // (the window controls' strip across the top on Windows when a static
   // controls strip is reserved)
   int zan_controls_strip = 0;
+  bool zan_rail_in_place = false;
+  int zan_toolbar_height = 0;
   Contents contents;
   Views refs{&browser, &region, &bookmarks, &contents};
   Layout layout;
@@ -226,6 +229,45 @@ int main(int argc, char** argv) {
     h.Apply(bar);
     const auto region = h.layout.children.at(&h.region).bounds;
     assert(region.y() == 40 - 2 * zan::FlyoutWindowInset(false, false));
+    // Under PDR-011 rail-in-place, the hover card starts directly below the
+    // full-width top toolbar (y=40) without shifting up into the toolbar.
+    h.zan_rail_in_place = true;
+    h.zan_toolbar_height = 40;
+    h.layout.children[&h.region] = {h.region.rect};
+    h.Apply(bar);
+    const auto rail_region = h.layout.children.at(&h.region).bounds;
+    assert(rail_region.y() == 40);
+    // Parent layout call-site wiring (region width, page inset, toolbar span):
+    enum class VerticalTabStripCollapsedState { kCollapsed, kExpanded };
+    struct { VerticalTabStripCollapsedState vertical_tab_strip_collapsed_state; }
+        horizontal_layout{VerticalTabStripCollapsedState::kExpanded};
+    struct VtsStub {
+      bool hover = false;
+      bool is_expanded_on_hover() const { return hover; }
+    } vts_stub;
+    struct ViewsStub {
+      VtsStub* vertical_tab_strip_region_view;
+    } views_stub{&vts_stub};
+    auto views = [&]() -> ViewsStub& { return views_stub; };
+    const bool zan_rail_in_place = true;
+    const int vertical_tab_strip_width = 52;
+    const int zan_claimed_gap = 0;
+    const int zan_collapsed_w = 52;
+    const int zan_target_width = 240;
+    const int default_rail_inset = 240;
+    const int zan_collapsed_inset = 52;
+    const int zan_expanded_inset = 240;
+    const auto zan_rail_motion = zan::RailInPlaceMotionState::kPinningPending;
+/* RAIL_REGION_WIDTH */
+    assert(zan_region_width == 240);
+/* RAIL_PAGE_INSET */
+    assert(zan_rail_inset == 52);
+    const int collapsed_vertical_tab_strip_adjustment = 0;
+    const int zan_rail_in_place_sidebar_inset = 240;
+    const int zan_sidebar_push = 120;
+/* RAIL_TOOLBAR_SPAN */
+    assert(top_span.outset_left_dip == 240 &&
+           top_span.shift_left_dip == 120);
   }
   std::puts("Native toolbar: y=40, no separators, 0 DIP extra top inset, RTL and flyout passed");
   {

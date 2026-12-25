@@ -49,6 +49,11 @@ bool IsWinRemoteGpuExplicitlyDisabled() {
   return cmd->HasSwitch(kDisableZanWinRemoteGpuSwitch);
 }
 
+bool IsRailInPlaceDevEnabled() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return IsInvarUiEnabled() && cmd->HasSwitch(kZanRailInPlaceDevSwitch);
+}
+
 #if !BUILDFLAG(IS_MAC)
 base::FilePath GetInvarLibraryPath() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();

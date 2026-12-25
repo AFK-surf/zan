@@ -22,6 +22,7 @@
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
@@ -67,6 +68,18 @@ base::DictValue ToolbarSnapshot(const base::DictValue& src) {
   }
   out.Set("isMac", !!BUILDFLAG(IS_MAC));
   out.Set("sidebarVisible", src.FindInt("sidebarWidth").value_or(0) > 0);
+  const bool spans_window = src.FindBool("spansWindow").value_or(false);
+  if (spans_window)
+    out.Set("spansWindow", true);
+  if (ShouldForwardTopToolbarUpdateStatus(spans_window)) {
+    if (const auto* update_status = src.FindDict("updateStatus")) {
+      if (const auto* state = update_status->FindString("state")) {
+        base::DictValue minimal_update;
+        minimal_update.Set("state", *state);
+        out.Set("updateStatus", std::move(minimal_update));
+      }
+    }
+  }
   const bool placeholder = src.FindBool("activeIsPlaceholder").value_or(false);
   const GURL url(placeholder ? std::string() : Field(src, "activeUrl"));
   out.Set("isPlaceholder", placeholder);
@@ -185,20 +198,22 @@ class ZanInvarTopToolbar final : public views::View {
   bool Prepare(bool vertical,
                bool visible,
                bool fullscreen,
-               ToolbarInsets insets) {
+               ToolbarInsets insets,
+               bool defer_insets = false) {
     if (!browser_ || !sidebar_ || !sidebar_->IsAttached() || !GetWidget() ||
         !UseToolbarFrame(vertical, visible, fullscreen)) {
       Release(/*relayout=*/vertical && !fullscreen);
       return false;
     }
-    const bool changed =
-        insets_.left != insets.left || insets_.right != insets.right;
-    insets_ = insets;
     if (mounted()) {
-      if (changed)
+      if (!defer_insets &&
+          (insets_.left != insets.left || insets_.right != insets.right)) {
+        insets_ = insets;
         Sync();
+      }
       return true;
     }
+    insets_ = insets;
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     loader_ = ZanInvarLoader::ForSurface(kKind);
 #else
@@ -535,11 +550,13 @@ views::View* PrepareTopToolbar(views::View* container,
                                bool visible,
                                bool fullscreen,
                                int leading,
-                               int trailing) {
+                               int trailing,
+                               bool defer_insets) {
   auto* bar = Find(container);
   if (bar &&
       bar->Prepare(vertical, visible, fullscreen,
-                   TopToolbarInsets(leading, trailing, base::i18n::IsRTL())))
+                   TopToolbarInsets(leading, trailing, base::i18n::IsRTL()),
+                   defer_insets))
     return bar;
   return nullptr;
 }

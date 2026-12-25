@@ -14,6 +14,7 @@
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_push_policy.h"
 #include "third_party/skia/include/core/SkRegion.h"
 #include "ui/base/metadata/metadata_header_macros.h"
@@ -137,6 +138,17 @@ class ZanShellView : public views::View,
   void SetCollapsedRailActive(bool active);
   bool collapsed_rail_active() const { return collapsed_rail_active_; }
   int CollapsedRailWidthDip() const;
+  bool HasRailInPlaceUiCap() const;
+  bool IsRailInPlaceHostCapEnabled() const;
+  bool IsRailInPlaceActive() const;
+  void OnRailInPlaceMotionEvent(RailInPlaceMotionEvent event);
+  void OnRailInPlaceMotionSettled(RailMotionPresentation presentation);
+  void SetRailTransientCallback(base::RepeatingCallback<void(bool)> cb) {
+    rail_transient_cb_ = std::move(cb);
+  }
+  RailInPlaceMotionState rail_in_place_motion_state() const {
+    return rail_in_place_motion_state_;
+  }
   int GetFlyoutWindowInset() const;
   void UpdateFlyoutShadowClip(ShadowFrameView* shadow) const;
   void SetFlyoutCornerRadii(int top_radius_dip,
@@ -226,6 +238,7 @@ class ZanShellView : public views::View,
   void OnWinFlyoutTextureDragRects(const ZanInvarRect* rects, uint32_t count);
   bool OnWinFlyoutTextureUnhandledKey(uint32_t key_code, uint32_t mods);
 #endif
+  void OnRailPinFallbackTimeout();
   void CompleteReleaseFlyoutPassiveFocus(uint64_t generation);
   void CompleteDismissSidebarTransientPopovers(uint64_t generation);
   void DismissSidebarInlinePopovers();
@@ -248,6 +261,9 @@ class ZanShellView : public views::View,
   bool flyout_layout_active_ = false;
   bool docking_flyout_active_ = false;
   bool collapsed_rail_active_ = false;
+  RailInPlaceMotionState rail_in_place_motion_state_ =
+      RailInPlaceMotionState::kIdle;
+  base::OneShotTimer rail_pin_fallback_timer_;
   int flyout_top_corner_radius_dip_ = 0;
   int flyout_bottom_corner_radius_dip_ = 0;
   const std::string window_id_;
@@ -274,6 +290,7 @@ class ZanShellView : public views::View,
 #endif
   uint64_t flyout_focus_release_gen_ = 0;
   bool sidebar_transient_open_ = false;
+  base::RepeatingCallback<void(bool)> rail_transient_cb_;
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   bool last_fullscreen_ = false;
   // Whether this window has had its one chance to open the first-run welcome.
