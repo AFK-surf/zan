@@ -299,6 +299,9 @@ source_set("zan") {
     "zan_drm_container_host.h",
     "zan_drm_container_host_invar.h",
     "zan_drm_container_partition.h",
+    "zan_drm_invar_surface.cc",
+    "zan_drm_invar_surface.h",
+    "zan_drm_invar_surface_policy.h",
     "zan_drm_invar_wire.cc",
     "zan_drm_invar_wire.h",
     "zan_drm_tab_controller.h",
@@ -569,6 +572,7 @@ source_set("zan") {
     sources += [
       "zan_arc_import_safari_mac.mm",
       "zan_content_window_drag_mac.mm",
+      "zan_drm_invar_surface_stub.cc",
       "zan_drm_tab_helper_mac.mm",
       "zan_invar_clip_mac.h",
       "zan_invar_view_mac.mm",
@@ -612,6 +616,7 @@ source_set("zan") {
     sources += [
       "zan_arc_import_safari_stub.cc",
       "zan_content_window_drag_win.cc",
+      "zan_drm_invar_surface_win.cc",
       "zan_invar_texture_view_win.cc",
       "zan_invar_texture_view_win.h",
       "zan_invar_view_win.cc",
@@ -655,6 +660,7 @@ source_set("zan") {
     sources += [
       "zan_arc_import_safari_stub.cc",
       "zan_content_window_drag_stub.cc",
+      "zan_drm_invar_surface_stub.cc",
       "zan_invar_view_stub.cc",
       "zan_mru_switcher_stub.cc",
     ]
