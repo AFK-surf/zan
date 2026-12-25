@@ -288,7 +288,7 @@ fn machine_activate_delta(
     Ok(_) => ()
   }
   if fs::remove_file(w, marker) is Err(e) { return machine_exit(w, 16, e.message) }
-  if cfg.mutex == MACHINE_INSTALL_MUTEX { machine_cleanup_legacy_service(w) }
+  if cfg.mutex == MACHINE_INSTALL_MUTEX { machine_provision_service(w, root) }
   machine_cleanup_after_commit(w, root)
   Ok(0)
 }

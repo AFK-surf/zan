@@ -1,9 +1,10 @@
 import "fs"
 import "fs_ops"
+import "win_ops"
 
 fn test_inbox_name() -> String { "ZanUpdateInbox-0123456789abcdef0123456789abcdef" }
 
-test "machine inbox registry value is a literal randomized name" {
+test "machine inbox registry value and request names are strict randomized hex" {
   let valid = test_inbox_name()
   debug_assert(service_inbox_name(valid), "32 lowercase hex digits")
   for name in ["", "ZanUpdateInbox", "ZanUpdateInbox-", valid + "0", valid.slice(0, valid.length() - 1),
@@ -11,9 +12,69 @@ test "machine inbox registry value is a literal randomized name" {
     valid.replace("0", "\\"), valid.replace("0", ":"), "../" + valid, valid.replace("Zan", "zan")] {
     debug_assert(!service_inbox_name(name), "reject " + name)
   }
+  let req = machine_request_name("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+  debug_assert(service_request_name(req), "derived request name matches strict req-<32 hex>")
+  debug_assert(!service_request_name("req-1234") && !service_request_name("req-0123456789ABCDEF0123456789abcdef"),
+    "reject malformed request names")
 }
 
-test "uninstall removes nested legacy inbox links without descending into their targets" (w : World) {
+test "service SDDL grants interactive users only query and start rights" {
+  debug_assert(MACHINE_SERVICE_SDDL.contains("(A;;LCRP;;;IU)"), "IU gets SERVICE_QUERY_STATUS + SERVICE_START only")
+  debug_assert(!MACHINE_SERVICE_SDDL.contains(";;;WD)") && !MACHINE_SERVICE_SDDL.contains(";;;AU)"),
+    "no World or Authenticated Users ACE")
+  debug_assert(machine_service_exit(0, 0) == 0, "clean exit")
+  debug_assert(machine_service_exit(1066, 3) == 3, "preserve busy exit code 3")
+  debug_assert(machine_service_exit(1066, 15) == 15, "preserve apply failure code 15")
+  debug_assert(machine_service_exit(1066, 17) == 17, "preserve conflict/replay code 17")
+  debug_assert(machine_service_exit(1066, 0) == 1 && machine_service_exit(5, 0) == 1, "non-specific failure maps to 1")
+  debug_assert(machine_service_unavailable(win_ops::WinOpsError::NotFound("ZanUpdateService")), "missing falls back to UAC")
+  debug_assert(machine_service_unavailable(win_ops::WinOpsError::OsError(1058L, "disabled")), "disabled falls back to UAC")
+  debug_assert(machine_service_unavailable(win_ops::WinOpsError::OsError(5L, "denied")), "denied falls back to UAC")
+  debug_assert(!machine_service_unavailable(win_ops::WinOpsError::OsError(1053L, "timeout")), "timeout does not silently fall back")
+}
+
+test "service_requests ignores symlinks, files and bad names and service_inbox_at skips invalid requests" (w : World) {
+  let root = mk_tmp(w, "service-inbox-scan")
+  let inbox = path_join(root, test_inbox_name())
+  let outside = path_join(root, "outside")
+  let req_bad = "req-00000000000000000000000000000001"
+  let req_good = "req-00000000000000000000000000000002"
+  let req_link = "req-00000000000000000000000000000003"
+  write_fake(w, path_join(outside, "envelope.json"), "evil")
+  write_fake(w, path_join(path_join(inbox, req_bad), "envelope.json"), "bad")
+  write_fake(w, path_join(path_join(inbox, req_good), "envelope.json"), "good")
+  write_fake(w, path_join(inbox, "req-00000000000000000000000000000004"), "regular-file-not-dir")
+  write_fake(w, path_join(path_join(inbox, "not-a-request"), "envelope.json"), "ignored")
+  let link_path = path_join(inbox, req_link)
+  if fs::is_windows() {
+    let _ = must_ok(run_updater_tool(w, ["cmd.exe", "/d", "/c", "mklink", "/J", link_path, outside]))
+  } else { must_ok(fs_result(fs_ops::symlink(outside, link_path))) }
+
+  let listed = must_ok(service_requests(w, inbox))
+  debug_assert(listed.length() == 2 && listed.contains(req_bad) && listed.contains(req_good),
+    "only plain req-<32 hex> directories are listed; links, files, and foreign names rejected")
+
+  // Invalid request is skipped and valid request is applied; busy (3) stops immediately.
+  let mut seen = 0
+  let rc = must_ok(service_inbox_at(w, inbox, fn(dir : fs::Dir) -> Result[Int, String] {
+    seen += 1
+    let f = io_result(fs::dir_open_file(w, dir, "envelope.json", fs::OpenOptions::{ ..fs::open_options(), nofollow: true }))?
+    let text = machine_read_limited(w, f, 64)
+    let _ = fs::close(w, f)
+    if text? == "good" { Ok(0) } else { Err("invalid signature") }
+  }))
+  debug_assert(rc == 0 && seen >= 1, "skips invalid request and applies valid one")
+
+  let busy_rc = must_ok(service_inbox_at(w, inbox, fn(_dir : fs::Dir) -> Result[Int, String] { Ok(3) }))
+  debug_assert(busy_rc == 3, "busy code 3 returned directly")
+
+  let conflict_rc = must_ok(service_inbox_at(w, inbox, fn(_dir : fs::Dir) -> Result[Int, String] { Ok(17) }))
+  debug_assert(conflict_rc == 17, "conflict/replay code 17 propagated when no valid request succeeded")
+
+  let _ = fs::remove_all(w, root)
+}
+
+test "uninstall removes nested inbox links without descending into their targets" (w : World) {
   let root = mk_tmp(w, "inbox-uninstall")
   let inbox = path_join(root, test_inbox_name())
   let request = path_join(inbox, "req-0123456789abcdef0123456789abcdef")

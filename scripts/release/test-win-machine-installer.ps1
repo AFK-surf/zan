@@ -492,13 +492,25 @@ try {
   Assert-ExeVersionResource (Join-Path $installDir "Uninstall.exe") "0.4.6" "T5: Uninstall.exe" "Zan Setup" "Zan-Setup.exe"
   Assert-True (-not (Test-Path (Join-Path $installDir "current.json"))) "T5: no current.json in fixed Application layout"
   Assert-True (@(Get-ChildItem -Path $installDir -Filter "app-*" -ErrorAction SilentlyContinue).Count -eq 0) "T5: no app-* dirs"
-  Assert-True ($null -eq (Get-Service ZanUpdateService -ErrorAction SilentlyContinue)) "T5: no ZanUpdateService"
+  $svc = Get-Service ZanUpdateService -ErrorAction SilentlyContinue
+  Assert-True ($null -ne $svc) "T5: ZanUpdateService must be installed"
+  Assert-Eq ([string]$svc.StartType) "Manual" "T5: ZanUpdateService StartType must be Manual (DEMAND_START)"
+  Assert-Eq ([string]$svc.Status) "Stopped" "T5: ZanUpdateService must be Stopped on idle"
+  $svcQc = (& sc.exe qc ZanUpdateService | Out-String)
+  Assert-True ($svcQc.Contains('"' + (Join-Path $installDir 'zan-updater.exe') + '" service-run')) "T5: ZanUpdateService binPath mismatch: $svcQc"
+  $svcSddl = ((& sc.exe sdshow ZanUpdateService | Out-String).Trim())
+  Assert-True ($svcSddl.Contains("(A;;LCRP;;;IU)")) "T5: ZanUpdateService SDDL must grant LCRP to IU: $svcSddl"
+  Assert-True (-not ($svcSddl -match '\(A;;[^;]*(DC|WD|WO|WP|DT|SD|SW|CC|GA|GW)[^;]*;;;(IU|AU|BU|WD)\)')) "T5: ZanUpdateService SDDL must not grant write/config/delete/stop to non-admins: $svcSddl"
   Assert-True ($null -eq (Get-ScheduledTask -TaskName ZanUpdateTaskMachine -ErrorAction SilentlyContinue)) "T5: no ZanUpdateTaskMachine"
 
   # Verify 64-bit HKLM registry keys and zero HKCU keys
   $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zan"
   Assert-Eq (Get-ItemPropertyValue $uninstKey "DisplayVersion") "0.4.6" "T5: HKLM DisplayVersion"
   Assert-Eq (Get-ItemPropertyValue $uninstKey "InstallLocation") $installDir "T5: HKLM InstallLocation"
+  $t5InboxName = Get-ItemPropertyValue $uninstKey "UpdateInboxName"
+  Assert-True ($t5InboxName -match '^ZanUpdateInbox-[0-9a-f]{32}$') "T5: UpdateInboxName must be randomized: $t5InboxName"
+  $t5InboxDir = Join-Path $env:ProgramData $t5InboxName
+  Assert-True (Test-Path -LiteralPath $t5InboxDir) "T5: update inbox dir must exist: $t5InboxDir"
   Assert-True (Test-Path "HKLM:\SOFTWARE\Clients\StartMenuInternet\Zan\Capabilities") "T5: HKLM StartMenuInternet"
   Assert-True (Test-Path "HKLM:\SOFTWARE\Classes\ZanHTML\shell\open\command") "T5: HKLM ZanHTML"
   Assert-Eq (Get-ItemPropertyValue "HKLM:\SOFTWARE\RegisteredApplications" "Zan") "Software\Clients\StartMenuInternet\Zan\Capabilities" "T5: HKLM RegisteredApplications"
@@ -550,7 +562,10 @@ foreach (`$op in @(
   @{ Name='write-root'; Action={ [IO.File]::WriteAllText((Join-Path `$inst 'unauth.tmp'), 'x') } },
   @{ Name='write-app'; Action={ [IO.File]::WriteAllText((Join-Path `$inst 'Application\unauth.tmp'), 'x') } },
   @{ Name='rename-chrome'; Action={ Rename-Item (Join-Path `$inst 'Application\chrome.exe') 'chrome.hijack.exe' } },
-  @{ Name='delete-ver'; Action={ Remove-Item (Join-Path `$inst 'Application\zan-version.json') -Force } }
+  @{ Name='delete-ver'; Action={ Remove-Item (Join-Path `$inst 'Application\zan-version.json') -Force } },
+  @{ Name='svc-config'; Action={ & sc.exe config ZanUpdateService start= auto 2>&1 | Out-Null; if (`$LASTEXITCODE -ne 0) { throw "denied" } } },
+  @{ Name='svc-sdset'; Action={ & sc.exe sdset ZanUpdateService 'D:(A;;GA;;;WD)' 2>&1 | Out-Null; if (`$LASTEXITCODE -ne 0) { throw "denied" } } },
+  @{ Name='svc-delete'; Action={ & sc.exe delete ZanUpdateService 2>&1 | Out-Null; if (`$LASTEXITCODE -ne 0) { throw "denied" } } }
 )) {
   `$denied = `$false
   try { & `$op.Action } catch { `$denied = `$true }
@@ -577,7 +592,7 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   }
   Remove-Item $stdErrFile -Force -ErrorAction SilentlyContinue
   $stdOut = Get-Content $stdResultFile -Raw
-  foreach ($tok in @("DENIED:write-root", "DENIED:write-app", "DENIED:rename-chrome", "DENIED:delete-ver", "LAUNCH:OK")) {
+  foreach ($tok in @("DENIED:write-root", "DENIED:write-app", "DENIED:rename-chrome", "DENIED:delete-ver", "DENIED:svc-config", "DENIED:svc-sdset", "DENIED:svc-delete", "LAUNCH:OK")) {
     Assert-True ($stdOut.Contains($tok)) "T6: missing $tok in standard user output: $stdOut"
   }
   $stdProfileDir = "C:\Users\$stdUser\AppData\Local\Zan\User Data"
@@ -722,6 +737,8 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
     Start-Sleep -Milliseconds 250
   }
   Assert-True (-not (Test-Path $installDir)) "T10b: $installDir must be completely removed after uninstall"
+  Assert-True ($null -eq (Get-Service ZanUpdateService -ErrorAction SilentlyContinue)) "T10b: ZanUpdateService must be removed after uninstall"
+  Assert-True (-not (Test-Path -LiteralPath $t5InboxDir)) "T10b: update inbox dir must be removed after uninstall"
   Assert-True (-not (Test-Path $uninstKey)) "T10b: HKLM Uninstall key must be removed"
   Assert-True (-not (Test-Path "HKLM:\SOFTWARE\Clients\StartMenuInternet\Zan")) "T10b: HKLM StartMenuInternet must be removed"
   Assert-True (-not (Test-Path "HKLM:\SOFTWARE\Classes\ZanHTML")) "T10b: HKLM ZanHTML must be removed"
@@ -1117,31 +1134,67 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   # it) hands the launch to `zan-updater relaunch`, which applies it and starts the 0.4.7 browser with the link.
   Remove-IfExists $progDataZan
   Assert-Eq (Invoke-Setup $e2eSetups["0.4.6"] "/S") 0 "T18: install 0.4.6 e2e bundle"
-  # T18a: first as people start it: the disposable standard user's ZanLauncher.exe, which holds no administrator
-  # rights and can write nothing under Program Files. It must record the offer, hand the launch to relaunch and
-  # have the browser up with the link; nobody can approve the elevation here, so 0.4.6 stays.
+  # T18a: standard user cold start:
+  #   1) with ZanUpdateService present -> applies 0.4.6 -> 0.4.7 with 0 UAC and launches 0.4.7;
+  #   2) with ZanUpdateService disabled (simulating v0.5.27 or admin-disabled service) -> falls back to UAC (rc=1223) and opens 0.4.7.
   $coldDir = Join-Path $env:PUBLIC "zan-cold-start-std"
   Remove-IfExists $coldDir
   New-Item -ItemType Directory -Path $coldDir | Out-Null
-  Copy-Item -LiteralPath $machineE2e, $releaseTool, $e2eSetups["0.4.7"] -Destination $coldDir
-  $coldArgs = @("-X", "utf8", (Join-Path $coldDir "win_machine_e2e.py"), "launch-apply-std",
-    "--tool", (Join-Path $coldDir "zan-release-tool.exe"), "--home", "C:\Users\$stdUser",
-    "--setup", (Join-Path $coldDir (Split-Path $e2eSetups["0.4.7"] -Leaf)))
-  $coldProc = Start-Process -FilePath (Get-Command python).Source -ArgumentList $coldArgs -Credential $cred -LoadUserProfile -WindowStyle Hidden -WorkingDirectory $coldDir -RedirectStandardOutput "$coldDir\out.txt" -RedirectStandardError "$coldDir\err.txt" -PassThru
-  $null = $coldProc.Handle
-  $coldDone = $coldProc.WaitForExit(300000)
-  foreach ($f in "out.txt", "err.txt") { if (Test-Path "$coldDir\$f") { Write-Host (Get-Content "$coldDir\$f" -Raw) } }
-  if (-not $coldDone) {
-    # What is still waiting (an approval nobody can give) is listed and stopped by process id.
-    $left = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in "zan-updater.exe", "zan-setup-ui.exe", "ZanLauncher.exe" -or $_.ProcessId -eq $coldProc.Id })
-    foreach ($p in $left) { Write-Host "T18a left: $($p.ProcessId) $($p.CommandLine)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
-    throw "ASSERTION FAILED (T18a): the standard-user cold start did not finish in 300 s"
+  Copy-Item -LiteralPath $machineE2e, $releaseTool, $e2eSetups["0.4.7"], $e2eSetups["0.4.8"] -Destination $coldDir
+  $stdKeyFile = Join-Path $coldDir "test-rel-1.key"
+  $stdKeyJson = (& $releaseTool keygen --out-priv $stdKeyFile --key-id "test-rel-1" | Out-String) | ConvertFrom-Json
+  Assert-Eq $LASTEXITCODE 0 "T18a: keygen for standard-user 0-UAC apply"
+  $e2ePinKey = "HKLM:\SOFTWARE\ZanUpdaterE2E"
+  New-Item -Path $e2ePinKey -Force | Out-Null
+  Set-ItemProperty -Path $e2ePinKey -Name "TestKey" -Value $stdKeyJson.publicKey
+  try {
+    $coldArgs = @("-X", "utf8", (Join-Path $coldDir "win_machine_e2e.py"), "launch-apply-std",
+      "--tool", (Join-Path $coldDir "zan-release-tool.exe"), "--home", "C:\Users\$stdUser",
+      "--setup", (Join-Path $coldDir (Split-Path $e2eSetups["0.4.7"] -Leaf)),
+      "--key-file", $stdKeyFile, "--public-key", $stdKeyJson.publicKey, "--target-version", "0.4.7")
+    $coldProc = Start-Process -FilePath (Get-Command python).Source -ArgumentList $coldArgs -Credential $cred -LoadUserProfile -WindowStyle Hidden -WorkingDirectory $coldDir -RedirectStandardOutput "$coldDir\out.txt" -RedirectStandardError "$coldDir\err.txt" -PassThru
+    $null = $coldProc.Handle
+    $coldDone = $coldProc.WaitForExit(300000)
+    foreach ($f in "out.txt", "err.txt") { if (Test-Path "$coldDir\$f") { Write-Host (Get-Content "$coldDir\$f" -Raw) } }
+    if (-not $coldDone) {
+      $left = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in "zan-updater.exe", "zan-setup-ui.exe", "ZanLauncher.exe" -or $_.ProcessId -eq $coldProc.Id })
+      foreach ($p in $left) { Write-Host "T18a left: $($p.ProcessId) $($p.CommandLine)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+      throw "ASSERTION FAILED (T18a): the standard-user 0-UAC cold start did not finish in 300 s"
+    }
+    Assert-Eq $coldProc.ExitCode 0 "T18a: standard-user ZanLauncher.exe 0-UAC apply via ZanUpdateService"
+    Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T18a: standard user upgraded to 0.4.7 with 0 UAC"
+    Assert-Eq ([string](Get-Service ZanUpdateService).Status) "Stopped" "T18a: ZanUpdateService exited back to Stopped"
+
+    # T18a-fallback: disable service -> standard user falls back to UAC (rc=1223) and still opens 0.4.7.
+    & sc.exe config ZanUpdateService start= disabled | Out-Null
+    Assert-Eq $LASTEXITCODE 0 "T18a-fallback: disable ZanUpdateService"
+    $uacArgs = @("-X", "utf8", (Join-Path $coldDir "win_machine_e2e.py"), "launch-apply-std",
+      "--tool", (Join-Path $coldDir "zan-release-tool.exe"), "--home", "C:\Users\$stdUser",
+      "--setup", (Join-Path $coldDir (Split-Path $e2eSetups["0.4.8"] -Leaf)),
+      "--key-file", $stdKeyFile, "--public-key", $stdKeyJson.publicKey, "--target-version", "0.4.8", "--expect-uac")
+    $uacProc = Start-Process -FilePath (Get-Command python).Source -ArgumentList $uacArgs -Credential $cred -LoadUserProfile -WindowStyle Hidden -WorkingDirectory $coldDir -RedirectStandardOutput "$coldDir\uac-out.txt" -RedirectStandardError "$coldDir\uac-err.txt" -PassThru
+    $null = $uacProc.Handle
+    $uacDone = $uacProc.WaitForExit(300000)
+    foreach ($f in "uac-out.txt", "uac-err.txt") { if (Test-Path "$coldDir\$f") { Write-Host (Get-Content "$coldDir\$f" -Raw) } }
+    if (-not $uacDone) {
+      $left = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in "zan-updater.exe", "zan-setup-ui.exe", "ZanLauncher.exe" -or $_.ProcessId -eq $uacProc.Id })
+      foreach ($p in $left) { Write-Host "T18a-fallback left: $($p.ProcessId) $($p.CommandLine)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+      throw "ASSERTION FAILED (T18a-fallback): the standard-user UAC fallback cold start did not finish in 300 s"
+    }
+    Assert-Eq $uacProc.ExitCode 0 "T18a-fallback: standard-user UAC fallback when service disabled"
+    Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T18a-fallback: 0.4.7 stays when UAC cancelled"
+  } finally {
+    Remove-Item -Path $e2ePinKey -Recurse -Force -ErrorAction SilentlyContinue
   }
-  Assert-Eq $coldProc.ExitCode 0 "T18a: standard-user ZanLauncher.exe cold start"
-  Assert-True (Test-Path (Join-Path $installDir "Application\chrome.exe")) "T18a: the installation stays"
   Remove-IfExists $coldDir
   Remove-IfExists "C:\Users\$stdUser\AppData\Local\ZanColdStartStd"
-  Write-Host "PASS T18a: a standard user's cold start asked once, reached relaunch and started the browser"
+  Remove-IfExists "C:\Users\$stdUser\AppData\Local\ZanColdStartStdUac"
+  Write-Host "PASS T18a: standard user applied 0.4.6 -> 0.4.7 with 0 UAC via ZanUpdateService, and fell back to UAC when service disabled"
+
+  # Reset cleanly to 0.4.6 with ZanUpdateService enabled for T18.
+  Uninstall-AndWait "T18a-reset"
+  Remove-IfExists $progDataZan
+  Assert-Eq (Invoke-Setup $e2eSetups["0.4.6"] "/S") 0 "T18: reinstall clean 0.4.6 e2e bundle"
 
   $env:ZAN_WIN_E2E_SFX47 = $e2eSetups["0.4.7"]
   try {
@@ -1263,10 +1316,16 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   }
   & schtasks.exe /Query /TN ZanUpdateTaskMachine 2>&1 | Out-Null
   Assert-True ($LASTEXITCODE -ne 0) "T15a(exited): ZanUpdateTaskMachine removed"
-  Assert-True (-not (Test-Path $v1.Inbox)) "T15a(exited): legacy inbox removed"
-  Assert-True ($null -eq (Get-ItemProperty -Path $uninstKey -Name "UpdateInboxName" -ErrorAction SilentlyContinue)) "T15a(exited): UpdateInboxName removed"
+  $v1Svc = Get-Service ZanUpdateService -ErrorAction SilentlyContinue
+  Assert-True ($null -ne $v1Svc) "T15a(exited): ZanUpdateService kept and updated"
+  Assert-Eq ([string]$v1Svc.StartType) "Manual" "T15a(exited): ZanUpdateService StartType Manual"
+  Assert-Eq ([string]$v1Svc.Status) "Stopped" "T15a(exited): ZanUpdateService Stopped"
+  $v1InboxName = Get-ItemPropertyValue -Path $uninstKey -Name "UpdateInboxName"
+  Assert-True ($v1InboxName -match '^ZanUpdateInbox-[0-9a-f]{32}$') "T15a(exited): UpdateInboxName valid: $v1InboxName"
+  $v1InboxDir = Join-Path $env:ProgramData $v1InboxName
+  Assert-True (Test-Path -LiteralPath $v1InboxDir) "T15a(exited): inbox dir exists: $v1InboxDir"
 
-  # P2-4: Locked legacy inbox blocks uninstall with rc=3 and preserves UpdateInboxName; unlock + retry cleans everything.
+  # P2-4: Locked inbox blocks uninstall with rc=3 and preserves UpdateInboxName; unlock + retry cleans everything.
   $lockedInboxName = "ZanUpdateInbox-" + ("c" * 32)
   $lockedInboxDir = Join-Path $env:ProgramData $lockedInboxName
   Remove-IfExists $lockedInboxDir
@@ -1278,7 +1337,7 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   $lockedInboxHandle = [IO.File]::Open($lockedChild, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
   try {
     $unBusy = Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -Wait -PassThru -NoNewWindow
-    Assert-Eq $unBusy.ExitCode 3 "P2-4: locked legacy inbox must block uninstall with rc=3"
+    Assert-Eq $unBusy.ExitCode 3 "P2-4: locked inbox must block uninstall with rc=3"
     Assert-Eq (Get-ItemPropertyValue -Path $uninstKey -Name "UpdateInboxName") $lockedInboxName "P2-4: UpdateInboxName preserved when inbox locked"
     Assert-True (Test-Path (Join-Path $installDir "Application\chrome.exe")) "P2-4: Application intact when inbox locked"
     Write-Host "PASS P2-4(locked): uninstall returned rc=3 and preserved UpdateInboxName=$lockedInboxName"
@@ -1287,7 +1346,8 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
     $lockedInboxHandle = $null
   }
   Uninstall-AndWait "T15a(exited+P2-4-retry)"
-  Assert-True (-not (Test-Path $lockedInboxDir)) "P2-4: unlocked legacy inbox removed on retry"
+  Assert-True (-not (Test-Path $lockedInboxDir)) "P2-4: unlocked inbox removed on retry"
+  Remove-IfExists $v1InboxDir
   Write-Host "PASS P2-4(unlocked-retry): uninstall returned rc=0 and removed $lockedInboxDir + HKLM Uninstall key"
 
   # T15a Scenario 2: Real v0.5.14 ZanUpdateService full-Setup handoff while app-0.5.14\chrome.exe is RUNNING.

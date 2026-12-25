@@ -156,6 +156,18 @@ Rules:
 - **Why**: Over-coupled string-anchor tests and heavy flaky sweeps slowed PR/MQ iteration, broke on harmless refactors, and obscured real regressions without increasing user-facing confidence.
 - **Consequences**: Security, signing, architecture, and anti-cheat redlines remain mandatory; new host policies default to pure C++20 header tests; brittle source-slicing and duplicate offline tests are retired rather than expanded.
 
+## ADR-016 — Windows fixed Application\ path + minimal on-demand LocalSystem update service (0 UAC)
+
+- **Status**: Accepted (approved by `pengxiao` on 2026-12-25) · **Date**: 2026-12-25 · **Ref**: `updater/pion/src/machine_service.pion`, `updater/pion/src/machine_client.pion`, `updater/pion/src/setup_engine.pion`, `updater/pion/src/machine_delta.pion`
+- **Supersedes**: ADR-011 (service-retirement clause only; fixed `C:\Program Files\Zan\Application\chrome.exe` layout remains unchanged) and ADR-014 (standard-user cold-start UAC clause when `ZanUpdateService` is available)
+- **Decision**: Keep the fixed `C:\Program Files\Zan\Application\chrome.exe` layout (`layout=machine-application-v1`) so 1Password, Windows Defender Firewall rules, and taskbar pins remain valid across updates, and pair it with a minimal pure-Pion on-demand LocalSystem service `ZanUpdateService` (`SERVICE_DEMAND_START`, `"C:\Program Files\Zan\zan-updater.exe" service-run`):
+  - **Strict SDDL**: `D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;LCRP;;;IU)` — grants interactive users (`IU`) only `SERVICE_QUERY_STATUS` (`LC`) and `SERVICE_START` (`RP`), with no write, config, delete, or stop rights.
+  - **On-demand, no scheduled task**: `ZanUpdateService` is never auto-started and never creates `ZanUpdateTaskMachine`. It starts on demand, scans pending requests in the randomized `ProgramData\ZanUpdateInbox-<32 hex>` (`ManagedParent` ACL) via handle-relative no-follow opens, copies payloads into private `AdminOnly` storage (`ProgramData\Zan\Updater\stage-*`), verifies Ed25519 manifest + revocation + anti-downgrade watermark + SHA-256 + Authenticode publisher, applies atomically with rollback under the machine mutex, reports its exit code via `dwServiceSpecificExitCode`, and exits immediately.
+  - **Smooth `v0.5.27` migration & fallback**: When `ZanUpdateService` or its inbox is absent or disabled (upgrading from `v0.5.27` or on machines where an admin disabled the service), `machine_handoff` falls back to one UAC prompt (`run_elevated_with_options`), during which Setup provisions `ZanUpdateService` and the inbox so all subsequent `N -> N+1` updates run with 0 UAC.
+  - **Clean uninstall**: Silent uninstall stops and deletes `ZanUpdateService`, deletes the inbox (returning `rc=3` if locked so retry finishes cleanly), and removes `Program Files\Zan` with zero residue while preserving user Profiles.
+- **Why**: Everyday UAC prompts on Restart to Update and cold-start apply disrupted updates and blocked standard users, while ADR-010's periodic scheduled task and versioned `app-<ver>\` directories broke `chrome.exe` path stability.
+- **Consequences**: Standard and admin users update `N -> N+1` with 0 UAC on an immutable `Application\chrome.exe` path; `v0.5.27` installs prompt UAC at most once to provision the service.
+
 ## PDR-001 — Headerless Arc-style Peek card + floating right 3-disc rail
 
 - **Status**: Accepted · **Date**: 2026-12-16 · **Ref**: `c4454a2a` (#620)

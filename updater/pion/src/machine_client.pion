@@ -1,7 +1,11 @@
 ///| Non-elevated machine checks never publish a per-user app directory.
+import "crypto"
 import "fs"
 import "fs_ops"
+import "ioerr"
 import "os"
+import "proc"
+import "rand"
 import "win_ops"
 
 fn machine_bundle_in(w : World, install : String, version_file : String) -> Result[BundleVersion, String] {
@@ -287,6 +291,122 @@ fn machine_handoff_keys(trust : UpdaterTrust) -> Result[Array[UpdateKey], String
   Ok(keys)
 }
 
+fn machine_service_unavailable(error : win_ops::WinOpsError) -> Bool {
+  match error {
+    win_ops::WinOpsError::NotFound(_)
+    | win_ops::WinOpsError::OsError(5L, _)
+    | win_ops::WinOpsError::OsError(1058L, _)
+    | win_ops::WinOpsError::OsError(1072L, _) => true
+    _ => false
+  }
+}
+
+fn machine_service_exit(win32 : Int, code : Int) -> Int {
+  if win32 == 0 { return 0 }
+  if win32 == 1066 && code > 0 { return code }
+  1
+}
+
+// Names in the shared inbox are enumerable. Derive the public name from a
+// private random journal token so copying another user's directory name cannot
+// direct cleanup at their request.
+fn machine_request_name(token : String) -> String {
+  let hash = crypto::Sha256::new()
+  hash.update(token.to_bytes())
+  MACHINE_REQUEST_PREFIX + hash.finalize_hex().slice(0, 32)
+}
+
+fn machine_remove_request(w : World, dir : String, journal : String) -> Result[Unit, String] {
+  match fs::lstat(w, dir) {
+    Ok(m) => if m.reparse_tag == 0 && m.kind is fs::FileKind::Dir { io_result(fs::remove_all(w, dir))? }
+    Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) }
+  }
+  setup_remove(w, journal)
+}
+
+fn machine_clear_request(w : World, inbox : String, journal : String) -> Result[Unit, String] {
+  if read_optional_updater_file(w, journal)? is Some(token) && validate_sha256(token).is_ok() {
+    machine_remove_request(w, path_join(inbox, machine_request_name(token)), journal)?
+  }
+  Ok(())
+}
+
+fn machine_copy_to_inbox(w : World, src_path : String, dst_path : String, payload : FileArtifact) -> Result[Unit, String] {
+  let src = machine_open_input(w, src_path)?
+  let dst = fs::open(w, dst_path, fs::OpenOptions::{ ..fs::open_options(), write: true, create_new: true, nofollow: true })
+  let result = match dst {
+    Err(e) => Err(e.message)
+    Ok(out) => {
+      let copied = machine_transfer(w, src, Some(out), payload.size, payload.sha256)
+      let closed = io_result(fs::close(w, out))
+      match copied {
+        Err(e) => Err(e)
+        Ok(_) => closed
+      }
+    }
+  }
+  let _ = fs::close(w, src)
+  result
+}
+
+fn machine_wait_service(w : World) -> Result[Option[Int], String] {
+  let deadline = proc::monotonic_ms(w) + 600000L
+  let mut res = match win_ops::service_start_and_wait(MACHINE_SERVICE_NAME, 400L) {
+    Err(e) => if machine_service_unavailable(e) { return Ok(None) } else { return Err(e.message()) }
+    Ok(result) => result
+  }
+  while !res.completed {
+    if proc::monotonic_ms(w) >= deadline { return Err("machine update service timed out") }
+    sleep_ms(w, 200)
+    res = match win_ops::service_query_status(MACHINE_SERVICE_NAME) {
+      Err(e) => if machine_service_unavailable(e) { return Ok(None) } else { return Err(e.message()) }
+      Ok(result) => result
+    }
+  }
+  Ok(Some(machine_service_exit(res.win32_exit_code, res.service_exit_code)))
+}
+
+// Publishes a verified request to the randomized ProgramData inbox and starts
+// the demand-start LocalSystem service without UAC. Returns Ok(None) when the
+// service or inbox is unavailable so machine_handoff falls back to runas UAC.
+fn machine_service_handoff(
+  w : World, root : String, data : String, env_path : String, payload_path : String,
+  payload : FileArtifact, version : String,
+) -> Result[Option[Int], String] {
+  match win_ops::service_query_status(MACHINE_SERVICE_NAME) {
+    Err(e) => if machine_service_unavailable(e) { return Ok(None) } else { return Err(e.message()) }
+    Ok(_) => ()
+  }
+  let inbox = match machine_inbox() {
+    Ok(dir) => dir
+    Err(_) => return Ok(None)
+  }
+  let journal = path_join(data, "updates/inbox-request")
+  let _ = machine_clear_request(w, inbox, journal)
+  let token = io_result(rand::random_hex(w, 32))?
+  let dir = path_join(inbox, machine_request_name(token))
+  if !(fs::create_dir(w, dir) is Ok(true)) { return Ok(None) }
+  if setup_atomic(journal, token) is Err(_) {
+    let _ = fs::remove_dir(w, dir)
+    return Ok(None)
+  }
+  let submit = fn() -> Result[Option[Int], String] {
+    let raw_env = machine_read(w, env_path, MAX_RELEASE_MANIFEST_BYTES.to_int())?
+    machine_copy_to_inbox(w, payload_path, path_join(dir, "payload.bin"), payload)?
+    setup_atomic(path_join(dir, "envelope.json"), raw_env)?
+    let mut result = machine_wait_service(w)?
+    // If we attached to a service instance that was already winding down before
+    // our request landed, start it once more while our request is in place.
+    if result is Some(0) && !machine_complete(machine_state(w, root), version) {
+      result = machine_wait_service(w)?
+    }
+    Ok(result)
+  }
+  let result = submit()
+  let _ = machine_remove_request(w, dir, journal)
+  result
+}
+
 // `trust` is release_trust() in every release build (updater_main: fixed by the entry point, nothing read at run time);
 // updater_e2e's also admits its test key, as machine-apply does.
 fn machine_handoff(w : World, data : String, pending : PendingAppUpdate, trust : UpdaterTrust) -> Result[Int, String] {
@@ -333,12 +453,17 @@ fn machine_handoff(w : World, data : String, pending : PendingAppUpdate, trust :
     }
   }
   io_result(os::chdir(w, root))?
-  let args = ["machine-apply", "--envelope", env, if delta { "--delta" } else { "--installer" }, exe]
-  let options = win_ops::ElevateOptions::{ ..win_ops::ElevateOptions::default(), working_dir: root }
-  let code = match win_ops::run_elevated_with_options(updater, args, options) {
-    Err(win_ops::WinOpsError::Cancelled) => return machine_exit(w, 1223, "administrator approval cancelled")
-    Err(error) => return Err(error.message())
-    Ok(code) => code
+  let code = match machine_service_handoff(w, root, data, env, exe, payload, pending.version)? {
+    Some(code) => code
+    None => {
+      let args = ["machine-apply", "--envelope", env, if delta { "--delta" } else { "--installer" }, exe]
+      let options = win_ops::ElevateOptions::{ ..win_ops::ElevateOptions::default(), working_dir: root }
+      match win_ops::run_elevated_with_options(updater, args, options) {
+        Err(win_ops::WinOpsError::Cancelled) => return machine_exit(w, 1223, "administrator approval cancelled")
+        Err(error) => return Err(error.message())
+        Ok(code) => code
+      }
+    }
   }
   if delta { machine_record_delta_result(data, payload.sha256, code) }
   if code == 17 && machine_complete(machine_state(w, root), pending.version) {

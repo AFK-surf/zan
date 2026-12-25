@@ -275,7 +275,7 @@ fn setup_install_open(
     let _ = setup_remove(w, marker + ".tmp")
     let is_real_root = os::is_windows() && machine_root() is Ok(expected) && eq_ignore_ascii_case(clean_path(root), expected)
     if is_real_root {
-      machine_cleanup_legacy_service(w)
+      machine_provision_service(w, root)
     }
     machine_cleanup_after_commit_with(w, root, fn(path : String, dir : Bool) {
       if is_real_root {
@@ -319,7 +319,7 @@ fn setup_uninstall_machine(w : World, engine : SetupEngine) -> Result[Unit, Stri
   for name in owned { setup_idle(w, engine, name)? }
   if os::is_windows() && eq_ignore_ascii_case(clean_path(root), machine_root()?) {
     if !machine_remove_service_and_task(w)? {
-      return setup_fail(engine, 3, "legacy update inbox is busy")
+      return setup_fail(engine, 3, "update inbox is busy")
     }
   }
   setup_remove(w, path_join(root, MACHINE_PUBLIC_STATUS_FILE))?

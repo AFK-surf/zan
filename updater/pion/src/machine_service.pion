@@ -1,17 +1,28 @@
-///| Legacy ADR-010 service/task/inbox cleanup (ADR-011 retired the LocalSystem
-///| updater service; machine upgrades and uninstalls remove any leftover
-///| ZanUpdateService, ZanUpdateTaskMachine, and ProgramData inbox).
+///| Minimal on-demand LocalSystem update service for fixed Application\ installs.
+///| Registered as SERVICE_DEMAND_START with strict SDDL (IU: query + start only).
+///| Accepts no paths or commands; reads signed requests from a randomized
+///| ProgramData inbox, verifies in private AdminOnly storage, applies, and exits.
 import "fs"
 import "ioerr"
+import "os"
+import "rand"
 import "win_ops"
 
 let MACHINE_SERVICE_NAME : String = "ZanUpdateService"
+let MACHINE_SERVICE_DISPLAY : String = "Zan Update Service"
+let MACHINE_SERVICE_DESC : String = "Applies verified Zan Browser updates on demand."
+// SY: standard service rights; BA: full control; IU: SERVICE_QUERY_STATUS (LC) + SERVICE_START (RP) only.
+let MACHINE_SERVICE_SDDL : String = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;LCRP;;;IU)"
 let MACHINE_TASK_NAME : String = "ZanUpdateTaskMachine"
 let MACHINE_INBOX_PREFIX : String = "ZanUpdateInbox-"
 let MACHINE_INBOX_VALUE : String = "UpdateInboxName"
+let MACHINE_REQUEST_PREFIX : String = "req-"
 let MACHINE_PUBLIC_STATUS_FILE : String = "updater-status.json"
+let SERVICE_MAX_REQUESTS : Int = 32
 
 fn service_inbox_name(name : String) -> Bool { service_random_name(name, MACHINE_INBOX_PREFIX) }
+
+fn service_request_name(name : String) -> Bool { service_random_name(name, MACHINE_REQUEST_PREFIX) }
 
 fn service_random_name(name : String, prefix : String) -> Bool {
   if !name.starts_with(prefix) || name.length() != prefix.length() + 32 { return false }
@@ -27,6 +38,41 @@ fn machine_inbox_path(name : String) -> Result[String, String] {
   let data = win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData))?
   machine_parents(data)?
   Ok(path_join(data, name))
+}
+
+// Only an administrator can publish the name. Never adopt or delete an
+// existing directory solely because its name matches the expected form.
+fn machine_inbox() -> Result[String, String] {
+  let name = win_result(win_ops::reg_get_string(win_ops::RegHive::LocalMachine, SETUP_UNINSTALL, MACHINE_INBOX_VALUE))?
+  let inbox = machine_inbox_path(name)?
+  win_result(win_ops::verify_path_security(inbox, true, win_ops::AdminAclPolicy::ManagedParent))?
+  Ok(inbox)
+}
+
+fn machine_install_inbox(w : World) -> Result[Unit, String] {
+  if machine_inbox() is Ok(existing) {
+    return win_result(win_ops::ensure_managed_parent_dir(existing))
+  }
+  let name = MACHINE_INBOX_PREFIX + io_result(rand::random_hex(w, 16))?
+  let inbox = machine_inbox_path(name)?
+  win_result(win_ops::ensure_managed_parent_dir(inbox))?
+  let saved = win_result(win_ops::reg_set_string(win_ops::RegHive::LocalMachine, SETUP_UNINSTALL, MACHINE_INBOX_VALUE, name))
+  if saved.is_err() { let _ = fs::remove_dir(w, inbox) }
+  saved
+}
+
+// Provision independently after commit. A disabled SCM or inaccessible
+// ProgramData must not turn a successful activation into a failed install.
+fn machine_provision_service(w : World, root : String) -> Unit {
+  let exe = path_join(root, "zan-updater.exe")
+  let _ = win_ops::service_install_or_update(win_ops::ServiceConfig::{
+    name: MACHINE_SERVICE_NAME, display_name: MACHINE_SERVICE_DISPLAY, description: MACHINE_SERVICE_DESC,
+    bin_path: "\"" + exe + "\" service-run", dacl_sddl: MACHINE_SERVICE_SDDL, demand_start: true,
+  })
+  let _ = machine_install_inbox(w)
+  if machine_system_tool("schtasks.exe") is Ok(tool) {
+    let _ = run_updater_tool(w, [tool, "/Delete", "/F", "/TN", MACHINE_TASK_NAME])
+  }
 }
 
 // Handle-relative lstat and no-follow opens so a concurrent rename cannot turn
@@ -70,9 +116,10 @@ fn machine_remove_inbox(w : World, inbox : String) -> Bool {
   }
 }
 
-// Returns Ok(true) when any registered legacy inbox is absent or completely
-// removed (and UpdateInboxName cleared), or Ok(false) when a registered inbox
-// could not be fully removed so UpdateInboxName is preserved for retry.
+// Returns Ok(true) when the service, any legacy task, and any registered inbox
+// are absent or completely removed (and UpdateInboxName cleared), or Ok(false)
+// when a registered inbox could not be fully removed so UpdateInboxName is
+// preserved for retry.
 fn machine_remove_service_and_task(w : World, stop_timeout_ms : Int64 = 15000L) -> Result[Bool, String] {
   match win_ops::service_delete(MACHINE_SERVICE_NAME, stop_timeout_ms) {
     Err(win_ops::WinOpsError::NotFound(_)) | Ok(_) => ()
@@ -101,17 +148,120 @@ fn machine_remove_service_and_task(w : World, stop_timeout_ms : Int64 = 15000L) 
   Ok(inbox_clean)
 }
 
-// Best-effort cleanup of retired ADR-010 service/task/inbox during upgrades.
-// Missing or already-removed entries must never fail or roll back an install.
-fn machine_cleanup_legacy_service(w : World) -> Unit {
-  let _ = machine_remove_service_and_task(w, stop_timeout_ms=2000L)
+fn service_requests(w : World, inbox : String) -> Result[Array[String], String] {
+  let dir = io_result(fs::open_dir(w, inbox))?
+  let entries = fs::dir_read_dir(w, dir)
+  let names : Array[String] = []
+  let times : Array[Int64] = []
+  if entries is Ok(list) {
+    for entry in list {
+      if !service_request_name(entry.name) { continue }
+      if fs::dir_symlink_metadata_at(w, dir, entry.name) is Ok(meta) &&
+      meta.reparse_tag == 0 && meta.kind is fs::FileKind::Dir {
+        let mut i = names.length()
+        if i < SERVICE_MAX_REQUESTS { names.push(""); times.push(0L) }
+        while i > 0 && times[i - 1] < meta.mtime_ms {
+          if i < SERVICE_MAX_REQUESTS { names[i] = names[i - 1]; times[i] = times[i - 1] }
+          i = i - 1
+        }
+        if i < SERVICE_MAX_REQUESTS { names[i] = entry.name; times[i] = meta.mtime_ms }
+      }
+    }
+  }
+  let _ = fs::dir_close(w, dir)
+  let _ = io_result(entries)?
+  Ok(names)
 }
 
-fn machine_service_command(_w : World, _trust : UpdaterTrust, tick : Bool) -> Result[Int, String] {
+fn service_request_dir(w : World, cfg : MachineApply, dir : fs::Dir) -> Result[Int, String] {
+  let opts = fs::OpenOptions::{ ..fs::open_options(), nofollow: true, nonblock: true }
+  let env = io_result(fs::dir_open_file(w, dir, "envelope.json", opts))?
+  let raw = machine_read_limited(w, env, MAX_RELEASE_MANIFEST_BYTES.to_int())
+  let _ = fs::close(w, env)
+  let envelope = raw?
+  let (release, _) = machine_verify_release(w, cfg, envelope)?
+  if release.paused { return Ok(17) }
+  let artifact = match release.platforms.get("win32-x64") {
+    Some(a) => a
+    None => return Ok(17)
+  }
+  let file = io_result(fs::dir_open_file(w, dir, "payload.bin", opts))?
+  let apply = fn() -> Result[Int, String] {
+    let meta = io_result(fs::file_metadata(w, file))?
+    if !(meta.kind is fs::FileKind::File) || meta.size <= 0L || meta.size > MAX_MACHINE_SETUP { return Ok(17) }
+    let current = machine_state(w, cfg.root).committed
+    let patch = if current != "" { machine_delta_for(artifact, current) } else { Err("no base") }
+    let is_delta = patch is Ok(d) && d.size == meta.size
+    if !is_delta && meta.size != artifact.installer.size { return Ok(17) }
+    machine_apply_locked(w, cfg, envelope, file, if is_delta { Some(machine_registration()) } else { None })
+  }
+  let result = apply()
+  let _ = fs::close(w, file)
+  result
+}
+
+fn service_inbox_at(
+  w : World, inbox : String, handle : (fs::Dir) -> Result[Int, String],
+) -> Result[Int, String] {
+  let requests = service_requests(w, inbox)?
+  let parent = io_result(fs::open_dir(w, inbox))?
+  let mut saw_conflict = false
+  let mut outcome : Option[Int] = None
+  for name in requests {
+    if fs::open_subdir(w, parent, name) is Ok(dir) {
+      let result = handle(dir)
+      let _ = fs::dir_close(w, dir)
+      match result {
+        Ok(0) => { outcome = Some(0); break }
+        Ok(17) => saw_conflict = true
+        Ok(code) => { outcome = Some(code); break }
+        Err(_) => ()
+      }
+    }
+  }
+  let _ = fs::dir_close(w, parent)
+  match outcome {
+    Some(code) => Ok(code)
+    None => Ok(if saw_conflict { 17 } else { 0 })
+  }
+}
+
+fn service_inbox(w : World, cfg : MachineApply) -> Result[Int, String] {
+  let inbox = machine_inbox()?
+  service_inbox_at(w, inbox, fn(dir : fs::Dir) -> Result[Int, String] {
+    service_request_dir(w, cfg, dir)
+  })
+}
+
+fn service_run(w : World, trust : UpdaterTrust) -> Result[Int, String] {
+  if !win_result(win_ops::is_admin())? { return Ok(5) }
+  let root = machine_root()?
+  let (_, publisher) = machine_updater(w, root, trust)?
+  let keys = production_update_keys()?
+  if trust.test_key is Some(key) { keys.push(key) }
+  let data = machine_data_dir()?
+  io_result(os::chdir(w, data))?
+  let lock = path_join(data, "apply.lock")
+  with_update_lock(w, lock, fn() -> Result[Int, String] {
+    win_result(win_ops::verify_path_security(lock, false, win_ops::AdminAclPolicy::AdminOnly))?
+    let cfg = MachineApply::{
+      root, data, publisher, keys, now: clock_now_ms(w) / 1000L,
+      setup: machine_run_setup, mutex: MACHINE_INSTALL_MUTEX,
+      idle_wait_ms: machine_idle_wait(trust),
+    }
+    service_inbox(w, cfg)
+  }, retries=200, busy=Some(4))
+}
+
+fn machine_service_command(w : World, trust : UpdaterTrust, tick : Bool) -> Result[Int, String] {
   win_result(win_ops::set_default_dll_directories_system32())?
   if tick { return Ok(0) }
-  if win_ops::ServiceSession::start(MACHINE_SERVICE_NAME) is Ok(session) {
-    let _ = session.finish(0)
+  let session = win_result(win_ops::ServiceSession::start(MACHINE_SERVICE_NAME))?
+  let result = service_run(w, trust)
+  let code = match result {
+    Ok(c) => c
+    Err(_) => 1
   }
-  Ok(0)
+  win_result(session.finish(code))?
+  result
 }
