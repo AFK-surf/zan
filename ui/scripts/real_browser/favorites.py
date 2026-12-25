@@ -58,6 +58,12 @@ def enabled(control):
     return bool(attr(control, "AXEnabled"))
 
 
+def _find_buttons(browser, label):
+    if sys.platform == "darwin":
+        return browser.desktop.find(label, role="AXButton")
+    return browser.desktop.find(label, control_type="Button")
+
+
 def _press_control(browser, control, *, resolve=None):
     if sys.platform == "win32":
         from win_uia import invoke_control
@@ -66,12 +72,12 @@ def _press_control(browser, control, *, resolve=None):
         browser.desktop.click(control)
 
 
-def press(browser, label):
+def press(browser, label, *, control_type="Button"):
     if sys.platform == "win32":
         from win_uia import invoke_control
-        invoke_control(lambda: browser.control(label))
+        invoke_control(lambda: browser.control(label, control_type=control_type))
     else:
-        browser.desktop.click(browser.control(label))
+        browser.desktop.click(browser.control(label, control_type=control_type))
 
 
 def _settings_closed(browser):
@@ -84,13 +90,13 @@ def dismiss_settings(browser, until):
     # Reuse any discovered Close Settings control without waiting for it to
     # reappear, and judge success by Settings actually being closed.
     press_error = None
-    buttons = browser.desktop.find("Close Settings")
+    buttons = _find_buttons(browser, "Close Settings")
     if len(buttons) > 1:
         raise RuntimeError("Ambiguous visible native control: Close Settings")
     if buttons:
         try:
             def resolve_close():
-                matches = browser.desktop.find("Close Settings")
+                matches = _find_buttons(browser, "Close Settings")
                 if len(matches) > 1:
                     raise RuntimeError("Ambiguous visible native control: Close Settings")
                 return matches[0] if matches else None
@@ -108,12 +114,16 @@ def dismiss_settings(browser, until):
 
 def save(browser, until, url):
     target = browser.cdp("Target.createTarget", url=url)["targetId"]
-    browser.control(TITLE)
+    browser.control(TITLE, control_type="Button")
     url = pages(browser)[target]
     browser.settings()
     browser.fill("Filter Settings", "Favorites")
     # The row takes a press only while the active tab is a web page not yet a Favorite.
-    until("Favorite Current Tab enabled", lambda: enabled(browser.control("Favorite Current Tab")), browser.proc)
+    until(
+        "Favorite Current Tab enabled",
+        lambda: enabled(browser.control("Favorite Current Tab", control_type="Button")),
+        browser.proc,
+    )
     press(browser, "Favorite Current Tab")
     def saved():
         entries = records(browser.profile)
@@ -122,7 +132,7 @@ def save(browser, until, url):
     dismiss_settings(browser, until)
     browser.cdp("Target.closeTarget", targetId=target)
     until("only the Essentials tile retains the closed title",
-          lambda: target not in pages(browser) and len(browser.desktop.find(TITLE)) == 1, browser.proc)
+          lambda: target not in pages(browser) and len(_find_buttons(browser, TITLE)) == 1, browser.proc)
     browser.check("favorite saved to Default")
     return favorite
 
@@ -148,6 +158,6 @@ def reopen_and_remove(browser, favorite, until):
     def removed():
         entries = records(browser.profile)
         return (entries is not None and not any(f["id"] == favorite["id"] for f in entries)
-                and not browser.desktop.find("Remove Favorite " + TITLE))
+                and not _find_buttons(browser, "Remove Favorite " + TITLE))
     until("favorite removed from the native settings and profile file", removed, browser.proc)
     browser.check("favorite removed")

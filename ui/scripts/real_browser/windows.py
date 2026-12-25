@@ -341,24 +341,50 @@ class DesktopInput:
         buttons = self.find(label, within=groups[0], buttons_only=True) if groups else []
         return buttons if win32gui.GetForegroundWindow() == window else []
 
+    def _is_own_window(self, hwnd):
+        if not hwnd:
+            return False
+        try:
+            return win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
+        except Exception as error:
+            if not _is_invalid_window_handle(error):
+                raise
+            return False
+
     def focused_address(self):
-        for attempt in range(3):
+        for attempt in range(4):
             window = win32gui.GetForegroundWindow()
+            if not self._is_own_window(window):
+                return None
             try:
-                fields = [el for root in self.foreground_roots(window)
+                roots = self.foreground_roots(window)
+                fields = [el for root in roots
                           for el in root.descendants(title="Address Bar", control_type="Edit")
                           if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
                 if len(fields) > 1:
                     raise RuntimeError("Ambiguous address field in foreground window")
-                if fields and fields[0].element_info.element.CurrentHasKeyboardFocus:
+                if not fields:
+                    if roots and attempt < 3:
+                        time.sleep(.05)
+                        continue
+                    return None
+                if fields[0].element_info.element.CurrentHasKeyboardFocus:
                     value = self.field_value(fields[0])
-                    if win32gui.GetForegroundWindow() == window and fields[0].element_info.element.CurrentHasKeyboardFocus:
+                    fg_after = win32gui.GetForegroundWindow()
+                    has_focus_after = bool(fields[0].element_info.element.CurrentHasKeyboardFocus)
+                    if fg_after == window and has_focus_after:
                         return window, value
+                    if fg_after != window and self._is_own_window(fg_after):
+                        if attempt < 3:
+                            time.sleep(.05)
+                            continue
+                        return None
+                    return None
                 return None
             except (COMError, KeyError) as error:
                 if not _is_transient_uia_error(error):
                     raise
-                if attempt == 2:
+                if attempt == 3:
                     return None
                 time.sleep(.05)
 
