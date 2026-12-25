@@ -106,30 +106,77 @@ namespace zan {
 // The Profile's cookies. A container of a normal Profile starts with the
 // Profile's cookies for the site it is for: they are read before it is
 // attached, so that its first request is already signed in, and the read
-// counts against the activation deadline. What the container then reports
-// for the site the tab is on is written back to the Profile, the same set
-// once, also when the tab closes or the controller is destroyed before the
-// browser has been given it. Nothing of another site crosses either way, and
+// counts against the activation deadline. They are all the container's
+// store then holds for that page: what the Profile no longer has (the user
+// signed out in Chromium) the store loses too. What the container then
+// reports for the page the tab is on is compared with what its store was
+// last known to hold for that page, and the difference goes to the Profile:
+// a cookie that is new or changed is set, one that is gone (the user signed
+// out in the container) is deleted, one that is as it was is not written
+// again. A cookie that was known keeps the `Secure`, `HttpOnly` and
+// SameSite it was known with, whatever the store says of them now and
+// whether or not its value changed (a store does not give back every
+// attribute it was given, and the Profile's sign-in is not rewritten
+// weaker over that; a site that changes only those is not followed). A
+// report with a record that is not well formed (`IsWellFormedDrmCookie`)
+// is dropped whole: it is not evidence that anything is gone. A
+// report that says the page has no cookie left, where some were known,
+// counts when the next one says so too: a page seldom loses every cookie,
+// and a store that could not be read must never pass for an empty one. So
+// a sign-out that clears them all reaches the Profile one report later,
+// and not at all if the tab closes or leaves its container before that
+// report: the Profile keeps the sign-in, and the next container starts
+// with it. A report that has cookies, none of them this page's, is one
+// with no cookie.
+// Each difference goes once, also when the tab closes or the controller is
+// destroyed before the browser has been given it. A report for another
+// address than the tab is on, its query included, is dropped: it does not
+// say what is gone from this one, and dropping one loses less than taking
+// it for this page's would. Nothing of another site crosses either way, and
 // nothing at all for an incognito tab (`ComputeDrmStoragePolicy`,
-// `ShouldSyncCookieForTarget`). What crosses is less than the site's sign-in
-// in three ways:
+// `ShouldSyncCookieForTarget`), nor for a host that reports no cookies:
+// that one is given none either, and its store keeps its own sign-in. What
+// crosses is less than the site's sign-in in these ways:
 //   - only the cookies the first page would be sent go in. One for another
 //     path or another host of the site (`/watch`, `help.`) is not read when
-//     the container gets there;
-//   - cookies are set and never deleted, either way. One the container
-//     deleted (the user signed out in it) stays in the Profile and is given
-//     to the next container;
-//   - what a container did after its last report, at most
-//     `kDrmCookieReportMinIntervalSec` apart and none on its way out, never
-//     reaches the Profile.
+//     the container gets there, and one the Profile no longer has is not
+//     deleted from the store there: when the container gets to that page
+//     it is reported, is new to the controller, and is written back to the
+//     Profile. So signing out in Chromium keeps the next container signed
+//     out only as far as the first page's cookies go;
+//   - a cookie deleted in Chromium while a container is open stays in that
+//     container until it closes. It is not written back as long as the
+//     container leaves it as it was; a site that renews it (a session that
+//     rolls) brings it back to the Profile;
+//   - two tabs of a Profile share its kept store. A sign-in made in one
+//     tab's container and not yet reported is deleted from the store by a
+//     container another tab starts on the site in those seconds;
+//   - what a container did after its last report never reaches the
+//     Profile, and the next container starts with the Profile's copy over
+//     it. A host reports when its page finished loading, when its tab is
+//     switched away from, and every `kDrmCookieReportMinIntervalSec`
+//     otherwise, and none on its way out. So what is lost is what a page
+//     did without navigating (a sign-out or a renewed session by script)
+//     in the last seconds before its tab, in front, was closed, left its
+//     container, or the browser quit.
 //
 // What this controller does not do yet. Each of these is absent from the
 // interfaces below, not half done, and each is a change of its own:
 //   - Another parent view for a container that is attached (the tab is
 //     dragged to another window). It needs a change to the host contract
 //     first.
-//   - Deleting a cookie, either way: a host has no way to say one is gone
-//     nor to be told of one, the client none to delete one.
+//   - A real deletion of a cookie in a kept store (Invar exports none;
+//     see "Initial cookies" in zan_drm_container_host.h). Until then a
+//     store that will not let go of a cookie the Profile no longer has
+//     (`kDrmStaleCookieFailure`) costs the site its container, each time
+//     the user asks for one.
+//   - A last report from a container that is going (see what is lost,
+//     above). Reading its store takes longer than `DetachAndDestroy()` may,
+//     so the container would have to outlive its tab, silent and out of the
+//     window, for 2 seconds at most, and the Profile be written by something
+//     that outlives the tab too.
+//   - Telling an open container of a cookie deleted in Chromium, and
+//     clearing a kept store when the user clears browsing data.
 // Wiring this into the browser with the master switch still off needs a
 // browser that shows a tab before it asks its page to take the keyboard.
 // Turning the switch on also needs:
@@ -160,24 +207,27 @@ namespace zan {
 //     of the wiring's. The cookies make
 //     the round trip rarer and do not stop it: an incognito tab is given
 //     none, and a site may not take them for a sign-in;
-//   - cookies that are deleted where they were deleted, both ways. Signing
-//     out inside a container is otherwise undone by the next one, which
-//     starts with the Profile's copy. And signing out in Chromium, or
-//     clearing its cookies, is undone by a container whose store is kept:
-//     it still holds the sign-in, reports it, and it is written back into
-//     the Profile. That needs the host to say which cookies are gone, the
-//     client to delete them, and an answer to what "clear browsing data"
-//     does to a container's kept store (today: nothing);
 //   - `LoadUrlInChromium` shown on real Chromium to go out as the leaving
 //     site's navigation: a cross-site return carries no `SameSite=Strict`
 //     cookie;
-//   - a host that reports its cookies, or one that is given none: the
-//     Profile's copy is written into the container's store at every start,
-//     over what the user signed in to there, when the Profile never hears
-//     of it;
-//   - on Windows, a host that writes an initial cookie with no SameSite as
-//     given (the seventh of the host's list; today that activation fails,
-//     so a site with one such cookie never gets a container).
+//   - an answer to what "clear browsing data" does to a container's kept
+//     store (today: nothing; its cookies for a page are replaced by the
+//     Profile's at the next start there, the rest of it stays);
+//   - a real deletion of a cookie in a kept store, on both platforms:
+//     Invar exporting the engine's, or writing an expiry shown, on that
+//     platform's kept store, to delete an `HttpOnly` cookie and one in a
+//     partition (on macOS it was measured not to delete an `HttpOnly` one
+//     in a store that is not kept; the kept store is measured with the
+//     macOS host). Without it the user who signs out in Chromium once has
+//     no container for the site again;
+//   - each platform's host shown, on its real store, to keep to "Initial
+//     cookies": cookies of every kind (`HttpOnly`, `Secure`, each SameSite
+//     and none, host-only, with a path) are read back and first reported
+//     as given, and one the Profile does not have is deleted or fails the
+//     activation with `kDrmStaleCookieFailure`;
+//   - on Windows, a host that reports its cookies (today it does not, so
+//     it is given none and no container of it is signed in) and writes an
+//     initial cookie with no SameSite as given.
 
 // What the sidebar and the address bar show for the tab while the container
 // has its page, in place of what Chromium's own (parked) page says.
@@ -290,15 +340,19 @@ class DrmTabControllerClient {
   // become the site's own in the container. `callback` may run
   // inside the call or later, and more than once, also after the controller
   // is gone: only the first answer for the container it was asked for is
-  // used.
+  // used. A read that failed is not answered (the activation then runs out
+  // of time), never with an empty list: the container's store would be
+  // cleared of the sign-in the Profile still has.
   virtual void ReadProfileCookies(
       const DrmUrl& url,
       std::function<void(DrmCookieList)> callback) = 0;
-  // Set `cookies` in the Profile; `url` is the page they were set on. May
-  // be called from the controller's destructor, and must then not call the
-  // controller.
+  // Set `set` in the Profile and delete `gone` from it (`IsSameDrmCookie`,
+  // whatever value the Profile has for it by now); `url` is the page they
+  // changed on. May be called from the controller's destructor, and must
+  // then not call the controller.
   virtual void WriteProfileCookies(const DrmUrl& url,
-                                   const DrmCookieList& cookies) = 0;
+                                   const DrmCookieList& set,
+                                   const DrmCookieList& gone) = 0;
   virtual int64_t NowUnixSec() = 0;
 
   // --- What the user chose on the prompt ----------------------------------
@@ -361,6 +415,10 @@ class DrmTabController final : public DrmContainerHostDelegate {
   // What the tab should display; the client is told whenever it changes.
   const DrmTabDisplayState& display_state() const { return display_; }
   bool has_host() const { return host_ != nullptr; }
+  // Why the host said the tab's last activation failed (for the log; one
+  // is `kDrmStaleCookieFailure`). Empty since a container was last asked
+  // for, until one fails.
+  const std::string& activation_failure() const { return activation_failure_; }
   // Names the document Chromium's page is on, for `OnEmePlaybackFailure`.
   uint64_t navigation_serial() const { return machine_.navigation_serial(); }
 
@@ -565,7 +623,8 @@ class DrmTabController final : public DrmContainerHostDelegate {
     Reconcile();
   }
   void OnDrmContainerActivationFailed(uint64_t generation,
-                                      std::string_view) override {
+                                      std::string_view reason) override {
+    activation_failure_ = std::string(reason);
     Apply(machine_.OnContainerActivationFailed(generation));
   }
   void OnDrmContainerCrashed(uint64_t generation) override {
@@ -607,20 +666,54 @@ class DrmTabController final : public DrmContainerHostDelegate {
     }
   }
   // See "The Profile's cookies".
-  void OnDrmCookiesChanged(std::string_view, DrmCookieList cookies) override {
+  void OnDrmCookiesChanged(std::string_view page_url,
+                           DrmCookieList cookies) override {
     if (!ContainerHasPage() || !storage_.allow_cookie_writeback_to_profile ||
-        cookies.empty()) {
+        !host_->ReportsCookies()) {
       return;
     }
     const DrmUrl url = machine_.current_url();
-    DrmCookieList own = FilterForProfile(std::move(cookies), url);
-    if (own.empty() || own == written_cookies_) {
+    if (client_->CanonicalizeDrmUrl(page_url) != url ||
+        !AreWellFormedDrmCookies(cookies)) {
       return;
     }
-    written_cookies_ = own;
-    write_ = std::move(own);
+    const DrmCookieList had = FilterForProfile(known_cookies_, url);
+    for (DrmCookieRecord& cookie : cookies) {
+      for (const DrmCookieRecord& known : had) {
+        if (IsSameDrmCookie(cookie, known)) {
+          cookie.secure = known.secure;
+          cookie.http_only = known.http_only;
+          cookie.same_site = known.same_site;
+        }
+      }
+    }
+    DrmCookieList has = FilterForProfile(std::move(cookies), url);
+    const bool emptied = has.empty() && !had.empty();
+    if (emptied && std::exchange(emptied_at_, url) != url) {
+      return;  // Said once; see "The Profile's cookies".
+    }
+    if (!emptied) {
+      emptied_at_ = DrmUrl{};
+    }
+    if (has == had) {
+      return;
+    }
+    // One whose value changed is gone and then set: the later word stays.
+    for (const DrmCookieRecord& cookie : had) {
+      if (std::find(has.begin(), has.end(), cookie) == has.end()) {
+        Owe(&DrmCookieChanges::gone, cookie);
+      }
+    }
+    for (const DrmCookieRecord& cookie : has) {
+      if (std::find(had.begin(), had.end(), cookie) == had.end()) {
+        Owe(&DrmCookieChanges::set, cookie);
+      }
+    }
+    std::erase_if(known_cookies_, [&had](const DrmCookieRecord& cookie) {
+      return std::find(had.begin(), had.end(), cookie) != had.end();
+    });
+    known_cookies_.insert(known_cookies_.end(), has.begin(), has.end());
     write_url_ = url;
-    write_owed_ = true;
     Reconcile();
   }
 
@@ -641,6 +734,21 @@ class DrmTabController final : public DrmContainerHostDelegate {
     std::string url = {};
   };
   // How far the host the tab has was taken.
+  struct DrmCookieChanges {
+    DrmCookieList set;
+    DrmCookieList gone;
+  };
+  // The latest that is owed about one cookie is all that is owed about it.
+  void Owe(DrmCookieList DrmCookieChanges::* to,
+           const DrmCookieRecord& cookie) {
+    const auto same = [&cookie](const DrmCookieRecord& other) {
+      return IsSameDrmCookie(cookie, other);
+    };
+    std::erase_if(owed_.set, same);
+    std::erase_if(owed_.gone, same);
+    (owed_.*to).push_back(cookie);
+  }
+
   enum class HostStage {
     kCreated, kDeadlineSet, kReadingCookies, kReadyToAttach, kAttached
   };
@@ -727,10 +835,9 @@ class DrmTabController final : public DrmContainerHostDelegate {
         prompt_ = DrmPromptRequest{};
         // Not under a container, and parking stops one that was sent.
         load_owed_ = leaving_load_sent_ = false;
+        activation_failure_.clear();
         want_ = Wanted{true, action.generation, action.backend,
                        action.target_url};
-        // The Profile may have changed since a container last wrote to it.
-        written_cookies_.clear();
         // Nothing an earlier container reported carries over; until this
         // one reports its own page, the tab is at the address it was sent
         // to.
@@ -856,7 +963,8 @@ class DrmTabController final : public DrmContainerHostDelegate {
       return true;
     }
     if (host_ && stage_ == HostStage::kDeadlineSet) {
-      if (storage_.allow_cookie_sync_from_profile) {
+      if (storage_.allow_cookie_sync_from_profile &&
+          host_->ReportsCookies()) {
         stage_ = HostStage::kReadingCookies;
         ReadCookies();
       } else {
@@ -930,16 +1038,15 @@ class DrmTabController final : public DrmContainerHostDelegate {
     return false;
   }
 
-  // Gives the Profile the cookies a container reported and it does not have
-  // yet, if there are any.
+  // Gives the Profile what a container's reports changed and it was not
+  // yet given, if there is any.
   bool WriteCookies() {
-    if (!write_owed_) {
+    if (owed_.set.empty() && owed_.gone.empty()) {
       return false;
     }
-    write_owed_ = false;
     const DrmUrl url = write_url_;
-    const DrmCookieList cookies = std::move(write_);
-    client_->WriteProfileCookies(url, cookies);
+    const DrmCookieChanges changes = std::exchange(owed_, {});
+    client_->WriteProfileCookies(url, changes.set, changes.gone);
     return true;
   }
 
@@ -1000,7 +1107,14 @@ class DrmTabController final : public DrmContainerHostDelegate {
     params.storage = storage_;
     params.generation = host_generation_;
     params.initial_url = want_.url.spec;
-    params.initial_cookies = std::exchange(initial_cookies_, {});
+    if (!host_->ReportsCookies()) {
+      // Its store is its own: nothing of the Profile's goes in or comes out.
+      params.storage.allow_cookie_sync_from_profile =
+          params.storage.allow_cookie_writeback_to_profile = false;
+    }
+    known_cookies_ = params.initial_cookies =
+        std::exchange(initial_cookies_, {});
+    emptied_at_ = DrmUrl{};
     params.user_agent = client_->GetDrmUserAgent(params.backend);
     bounds_stale_ = false;
     host_bounds_ = params.bounds = client_->GetDrmContainerBounds();
@@ -1072,11 +1186,9 @@ class DrmTabController final : public DrmContainerHostDelegate {
   // An incognito tab's, kept here for as long as the tab.
   bool otr_auto_switch_ = false;
   std::vector<std::string> otr_denylist_;
-  // The site's cookies a container reported and the Profile was not yet
-  // given.
-  bool write_owed_ = false;
+  // What containers' reports changed and the Profile was not yet given.
   DrmUrl write_url_;
-  DrmCookieList write_;
+  DrmCookieChanges owed_;
   // Browser shortcuts a container reported, for the browser to run.
   std::vector<DrmHostShortcut> shortcuts_;
 
@@ -1086,10 +1198,12 @@ class DrmTabController final : public DrmContainerHostDelegate {
   HostStage stage_ = HostStage::kCreated;
   // What the host that is waiting to be attached starts with.
   DrmCookieList initial_cookies_;
-  // What the Profile was last given by the container the tab has, so that
-  // a store that reports every change with all its cookies does not write
-  // the same ones again.
-  DrmCookieList written_cookies_;
+  std::string activation_failure_;
+  // What the store of the container the tab has was last known to hold:
+  // what it started with, and what it reported since.
+  DrmCookieList known_cookies_;
+  // The page whose last report had no cookie where some were known.
+  DrmUrl emptied_at_;
   bool host_visible_ = false;
   bool host_muted_ = false;
   double host_zoom_ = 1.0;

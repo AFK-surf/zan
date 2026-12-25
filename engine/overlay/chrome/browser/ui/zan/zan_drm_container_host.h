@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "chrome/browser/ui/zan/zan_drm_tab_policy.h"
@@ -47,6 +48,17 @@ namespace zan {
 //   - After `OnDrmContainerCrashed` the host is dead (`IsAlive()` is false);
 //     the controller calls `DetachAndDestroy()`.
 //
+// Stores
+//   - A store that is kept (`storage.persistent`: a normal Profile's) is
+//     never dropped by a host: not by `DetachAndDestroy()`, not when an
+//     activation fails, not when the engine dies. It holds the sign-ins of
+//     every container of the Profile.
+//   - A store that is not kept is one container's alone (see
+//     zan_drm_container_partition.h) and goes with it: the host closes the
+//     container's view first and then drops the store, in that order (an
+//     engine may keep the store's processes for as long as a view holds
+//     it). Until then nothing of it is on disk.
+//
 // Free of Chromium headers and of bare std::min/std::max, so it compiles in
 // offline C++20 tests and in Chromium's `zan` source_set alike.
 
@@ -75,9 +87,14 @@ struct DrmContainerCreateParams {
   DrmStoragePolicy storage;
   uint64_t generation = 0;
   std::string initial_url;
-  // In the container's store before `initial_url` is requested, so the first
-  // request already carries the Profile's sign-in. Empty whenever
-  // `storage.allow_cookie_sync_from_profile` is false.
+  // With `storage.allow_cookie_sync_from_profile`: of the cookies the store
+  // would send to `initial_url`, it holds exactly these when `initial_url`
+  // is requested, or the activation fails (see "Initial cookies" below).
+  // The first request then carries the Profile's sign-in, and none the
+  // Profile no longer has (the user signed out in Chromium, changed
+  // accounts there, or cleared its cookies, since a container last used the
+  // store). Without the flag the list is empty and the store is left as it
+  // is.
   // For `initial_url` only: a container's page going to another site is
   // reported after it committed, so that one request left without the other
   // site's Profile cookies. Stopping it needs a before-navigation hook, which
@@ -103,6 +120,271 @@ struct DrmNavigationState {
 };
 
 inline constexpr int kDrmCookieReportMinIntervalSec = 10;
+
+// Initial cookies. A host with `storage.allow_cookie_sync_from_profile` does
+// five things before `initial_url` is requested. Their order and what they
+// decide are `DrmInitialCookies` below, the same object on every platform;
+// a host is its own only in how it reads, writes and deletes, and requests
+// `initial_url` only when that object says `passed()`:
+//   1. reads what its store would send to `initial_url`. A read that fails
+//      fails the activation (`kDrmCookieStoreUnreadFailure`): a store that
+//      cannot be read is not an empty one;
+//   2. deletes what the store holds and was not given, and says of each
+//      one how that went (`DrmCookieDeletion`). "Deleted" is its word that
+//      the store was looked at afterwards and no longer has the cookie:
+//      the host, or the framework under it, reads again, and where the
+//      engine deletes late (WebView2 does) reads a bounded number of times
+//      before it says "still there". One that is still there, or one
+//      nothing is said of, fails the activation (`kDrmStaleCookieFailure`);
+//   3. writes `initial_cookies`, each as given, and says of each one how
+//      that went (`DrmCookieWrite`). "Written" is its word that the store
+//      was looked at afterwards and has that cookie with the value and the
+//      attributes given: the host, or the framework under it, reads that
+//      cookie again. What the engine's write returns is not that word
+//      (WKWebView has said "written" without looking). One that is not
+//      written, or one nothing is said of, fails the activation
+//      (`kDrmCookieNotWrittenFailure`);
+//   4. reads the store again, the whole of what it would send;
+//   5. fails the activation unless that is exactly the cookies given, by
+//      name, domain, path and host-only, each with the `Secure` and
+//      `HttpOnly` given, and no other.
+// The read of steps 1 and 4 need not carry values (Invar's does not): the
+// value of a cookie is checked where it is written, in step 3, and step 4
+// is what shows that nothing else is there. A host whose read does carry
+// them may compare them itself before it says "written".
+// "As given" is every attribute. Where an engine cannot keep one, the host
+// says so in its list of what it does not do, and what it reports later
+// may differ in it: WKWebView gives a `Secure` cookie written with no
+// SameSite back as `kNone`. So step 5 goes by the cookie, `Secure` and
+// `HttpOnly` (both engines give those back right), not by SameSite; and for
+// a cookie the controller knew, what a report says of those three is not
+// taken. For one it did not know (a sign-in made in the
+// container) the report is all there is: a host on an engine that cannot
+// tell "no SameSite" from `None` reports `kUnspecified` for both, the one
+// that does not make the cookie cross sites in Chromium.
+// Deleting: both engines can delete a cookie; real deletion landed on
+// `invar main` in invar#2724 (`3f32f7f8`, closing invar#2723), but Zan's
+// current Invar pin (`a3241d66`) does not include it yet. Until Zan bumps
+// its Invar pin and the host switches directly to the real deletion API
+// (dropping the expiry-write workaround), a host deletes by writing the
+// cookie as the store gave it, every attribute untouched, with its expiry
+// set to 1 (0 or less makes a session cookie and deletes nothing), and
+// reads the store itself to say how each went (that write's own answer
+// says nothing: WebView2 looks for the cookie it wrote and so calls a
+// deletion that worked a failure).
+// That is a way around Invar's gap, to be replaced by the real deletion
+// once Zan bumps its Invar pin (step 4 stays), and the code that does it
+// carries `// INFRA-WORKAROUND(invar): ...`. It does not delete everything:
+// not a cookie in a CHIPS partition on Windows, and on macOS, as measured
+// on a store that is not kept, not an `HttpOnly` one. What it leaves fails
+// the activation, each time, until the Profile has the cookie again or it
+// expires.
+// Only a kept store holds anything before step 3.
+
+// One cookie of a store, whatever its value and its other attributes. A
+// record has no partition key: a host leaves the cookies of a CHIPS
+// partition out of every list it reads where the engine tells them apart,
+// and where it does not, one of them is the same cookie as the site's own.
+inline bool IsSameDrmCookie(const DrmCookieRecord& a,
+                            const DrmCookieRecord& b) {
+  return a.name == b.name && a.domain == b.domain && a.path == b.path &&
+         a.host_only == b.host_only;
+}
+
+// A record as this contract has it: the domain canonical, with no leading
+// dot (the engines' own interfaces give a domain cookie with one), and a
+// path from the root. A list with one that is not is no list: not read
+// right, and never evidence that some cookie is gone.
+inline bool IsWellFormedDrmCookie(const DrmCookieRecord& cookie) {
+  return IsCanonicalDrmDomain(cookie.domain) && !cookie.path.empty() &&
+         cookie.path.front() == '/';
+}
+inline bool AreWellFormedDrmCookies(
+    const std::vector<DrmCookieRecord>& cookies) {
+  for (const DrmCookieRecord& cookie : cookies) {
+    if (!IsWellFormedDrmCookie(cookie)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The `reason` of an activation that failed over its initial cookies: the
+// store could not be read; it still holds a cookie the Profile no longer
+// has; one of the Profile's was not written, or the store does not hold
+// it, or holds it with another `Secure` or `HttpOnly`.
+inline constexpr std::string_view kDrmCookieStoreUnreadFailure =
+    "cookie-store-unread";
+inline constexpr std::string_view kDrmStaleCookieFailure = "stale-cookie";
+inline constexpr std::string_view kDrmCookieNotWrittenFailure =
+    "cookie-not-written";
+
+// Of `held`, what the store would send to the first page before anything
+// was written, the cookies that are none of `given`.
+inline std::vector<DrmCookieRecord> DrmCookiesToDelete(
+    const std::vector<DrmCookieRecord>& given,
+    const std::vector<DrmCookieRecord>& held) {
+  std::vector<DrmCookieRecord> gone;
+  for (const DrmCookieRecord& cookie : held) {
+    bool wanted = false;
+    for (const DrmCookieRecord& other : given) {
+      wanted = wanted || IsSameDrmCookie(cookie, other);
+    }
+    if (!wanted) {
+      gone.push_back(cookie);
+    }
+  }
+  return gone;
+}
+
+// Empty when `read_back`, what the store would send to the first page after
+// the host wrote and deleted, is exactly `given`: every one of them with
+// its `Secure` and `HttpOnly`, and no other. Values are not looked at: a
+// read may come without them, and `DrmCookieWrite` is what says of them.
+// Else the reason the activation fails with.
+inline std::string_view DrmCheckInitialCookies(
+    const std::vector<DrmCookieRecord>& given,
+    const std::vector<DrmCookieRecord>& read_back) {
+  if (!DrmCookiesToDelete(given, read_back).empty()) {
+    return kDrmStaleCookieFailure;
+  }
+  for (size_t i = 0; i < read_back.size(); ++i) {
+    for (size_t j = i + 1; j < read_back.size(); ++j) {
+      if (IsSameDrmCookie(read_back[i], read_back[j])) {
+        return kDrmStaleCookieFailure;
+      }
+    }
+  }
+  for (const DrmCookieRecord& cookie : given) {
+    bool there = false;
+    for (const DrmCookieRecord& other : read_back) {
+      there = there ||
+              (IsSameDrmCookie(cookie, other) &&
+               cookie.secure == other.secure &&
+               cookie.http_only == other.http_only);
+    }
+    if (!there) {
+      return kDrmCookieNotWrittenFailure;
+    }
+  }
+  return {};
+}
+
+// How deleting one cookie went. `kDeleted` and `kWasAbsent` are said only
+// after the store was read again and did not have it.
+enum class DrmCookieDeletion { kDeleted, kWasAbsent, kStillThere };
+
+// How writing one cookie went. `kWritten` is said only after that cookie
+// was read again and had the value and the attributes given.
+enum class DrmCookieWrite { kWritten, kNotWritten };
+
+// The steps of "Initial cookies", in their order. A host makes one for an
+// activation that has `storage.allow_cookie_sync_from_profile`, reads its
+// store and calls `OnStoreRead`, deletes `to_delete()` and calls
+// `OnDeleted` with how each went, in that order, writes `to_write()` and
+// calls `OnWritten` with how each went, in that order, reads again and
+// calls `OnStoreReadBack`, and requests `initial_url` only
+// if `passed()`; else it fails the activation with `failure()`. A read
+// that failed is `ok` false. A step out of its order fails like a store
+// that was not read.
+class DrmInitialCookies {
+ public:
+  explicit DrmInitialCookies(std::vector<DrmCookieRecord> given)
+      : given_(std::move(given)) {}
+
+  // True: go on with `to_delete()`. False: failed.
+  bool OnStoreRead(bool ok, const std::vector<DrmCookieRecord>& held) {
+    if (step_ != Step::kNew || !ok || !AreWellFormedDrmCookies(held)) {
+      return Fail(kDrmCookieStoreUnreadFailure);
+    }
+    step_ = Step::kDeleting;
+    to_delete_ = DrmCookiesToDelete(given_, held);
+    return true;
+  }
+  // Empty when there is nothing to delete; `OnDeleted` is called all the
+  // same.
+  const std::vector<DrmCookieRecord>& to_delete() const { return to_delete_; }
+  // `outcomes[i]` is how deleting `to_delete()[i]` went. True: go on with
+  // `to_write()`. False: failed.
+  bool OnDeleted(const std::vector<DrmCookieDeletion>& outcomes) {
+    if (step_ != Step::kDeleting) {
+      return Fail(kDrmCookieStoreUnreadFailure);
+    }
+    if (outcomes.size() != to_delete_.size()) {
+      return Fail(kDrmStaleCookieFailure);
+    }
+    for (const DrmCookieDeletion outcome : outcomes) {
+      if (outcome == DrmCookieDeletion::kStillThere) {
+        return Fail(kDrmStaleCookieFailure);
+      }
+    }
+    step_ = Step::kWriting;
+    to_delete_.clear();
+    return true;
+  }
+  // Empty except between `OnDeleted` and `OnWritten`; `OnWritten` is called
+  // also when it is empty.
+  const std::vector<DrmCookieRecord>& to_write() const {
+    return step_ == Step::kWriting ? given_ : nothing_;
+  }
+  // `outcomes[i]` is how writing `to_write()[i]` went. True: go on and read
+  // the store again. False: failed.
+  bool OnWritten(const std::vector<DrmCookieWrite>& outcomes) {
+    if (step_ != Step::kWriting) {
+      return Fail(kDrmCookieStoreUnreadFailure);
+    }
+    if (outcomes.size() != given_.size()) {
+      return Fail(kDrmCookieNotWrittenFailure);
+    }
+    for (const DrmCookieWrite outcome : outcomes) {
+      if (outcome != DrmCookieWrite::kWritten) {
+        return Fail(kDrmCookieNotWrittenFailure);
+      }
+    }
+    step_ = Step::kReadingBack;
+    return true;
+  }
+  // True: passed.
+  bool OnStoreReadBack(bool ok, const std::vector<DrmCookieRecord>& read_back) {
+    if (step_ != Step::kReadingBack || !ok ||
+        !AreWellFormedDrmCookies(read_back)) {
+      return Fail(kDrmCookieStoreUnreadFailure);
+    }
+    const std::string_view failure = DrmCheckInitialCookies(given_, read_back);
+    if (!failure.empty()) {
+      return Fail(failure);
+    }
+    step_ = Step::kPassed;
+    return true;
+  }
+  bool passed() const { return step_ == Step::kPassed; }
+  // Empty until it failed.
+  std::string_view failure() const { return failure_; }
+
+ private:
+  enum class Step {
+    kNew,
+    kDeleting,
+    kWriting,
+    kReadingBack,
+    kPassed,
+    kFailed
+  };
+  bool Fail(std::string_view reason) {
+    if (step_ != Step::kFailed) {
+      step_ = Step::kFailed;
+      failure_ = reason;
+      to_delete_.clear();
+    }
+    return false;
+  }
+
+  const std::vector<DrmCookieRecord> given_;
+  const std::vector<DrmCookieRecord> nothing_;
+  std::vector<DrmCookieRecord> to_delete_;
+  Step step_ = Step::kNew;
+  std::string_view failure_;
+};
 
 // What the master switch needs of a host. The controller acts on these and
 // has no other way to learn or to do them. While a platform's host leaves
@@ -136,11 +418,20 @@ inline constexpr int kDrmCookieReportMinIntervalSec = 10;
 //      while its page has the keyboard. Without it new tab, close tab, the
 //      address bar and tab switching do nothing while the user is in the
 //      container.
-//   7. Initial cookies written as given, every `DrmSameSite` included. A
-//      host that fails the activation over one it cannot write (Windows:
-//      SameSite unspecified, which most streaming sites' cookies are) fails
-//      every activation of that site once the Profile's cookies are carried
-//      in: the site does not work at all. Never written as another cookie.
+//   7. The Profile's cookies: it reports its cookies (`ReportsCookies()`
+//      is true; one that does not is given none, so its container is never
+//      signed in, which for a site that plays only to its subscribers is
+//      no container), and it starts with the initial cookies and no other
+//      for that address, written as given, every `DrmSameSite` included,
+//      each one said written only after it was read again, and the whole
+//      checked by a second read (see "Initial cookies"). A host that
+//      fails the activation over one it cannot write (SameSite unspecified,
+//      which most streaming sites' cookies are) fails every activation of
+//      that site: the site does not work at all. Never written as another
+//      cookie. And a real deletion: the engine's own, through Invar, or
+//      writing an expiry shown on the platform's kept store to delete an
+//      `HttpOnly` cookie and one in a partition. Without it, signing out in
+//      Chromium once leaves the site with no container and no way to one.
 //
 // What a host may leave out with the switch on, and what its user then
 // sees:
@@ -160,12 +451,6 @@ inline constexpr int kDrmCookieReportMinIntervalSec = 10;
 //     container plays. (Muting the tab must then not depend on that
 //     indicator.)
 //   - `Reload(true)` not bypassing the cache: a hard reload is a plain one.
-//   - `OnDrmCookiesChanged` never called: what the user signs in to inside
-//     the container stays in the container; Chromium's page for that site
-//     is not signed in by it. Lesser service only for a host that is given
-//     no `initial_cookies`: one that is has the Profile's copy written over
-//     that sign-in at every start, and holds the switch (see "Turning the
-//     switch on" in zan_drm_tab_controller.h).
 //
 // Not decided, and in neither list until it is: a page's request for
 // fullscreen; a page opening a new window (a link meant for a new tab);
@@ -191,12 +476,20 @@ class DrmContainerHostDelegate {
   // What the container's store would now send to `page_url`, its current
   // page, for writing back to the Profile. This is a report, not a change
   // event (WebView2 has none): an implementation reports when a navigation
-  // completes and, while the page stays, at most once every
-  // `kDrmCookieReportMinIntervalSec`; reporting the same cookies again is
-  // fine. An implementation that cannot read cookie values never calls it,
-  // and the controller must work without: what the user signs in to inside
-  // the container then stays in the container. Never called when
-  // `storage.allow_cookie_writeback_to_profile` is false.
+  // completes, when `SetVisible(false)` hides a container that has
+  // activated (the tab was switched away from: the last moment the store is
+  // sure to be read before the tab closes), and, while the page stays, at
+  // most once every `kDrmCookieReportMinIntervalSec`; reporting the same
+  // cookies again is fine. The list is whole: a cookie an earlier report
+  // for the page had, or `initial_cookies`, and this one has not, is taken
+  // as deleted in the container and is deleted from the Profile. So a read
+  // of the store that failed (the engine's own process went away) is no
+  // report: nothing is called for it, never an empty or a shorter list, and
+  // it is not tried again. Every record is well formed
+  // (`IsWellFormedDrmCookie`): a list with one that is not is dropped whole.
+  // Never called when
+  // `storage.allow_cookie_writeback_to_profile` is false, nor by a host
+  // whose `ReportsCookies()` is false.
   virtual void OnDrmCookiesChanged(std::string_view page_url,
                                    std::vector<DrmCookieRecord> cookies) = 0;
   // The container took keyboard focus (a click into its page, `Focus()`), or
@@ -210,6 +503,11 @@ class DrmContainerHost {
   virtual ~DrmContainerHost() = default;
 
   virtual DrmContainerBackend backend() const = 0;
+  // Whether this host calls `OnDrmCookiesChanged`. The same answer for the
+  // host's whole life, asked before `Attach`. One that says no is given no
+  // `initial_cookies` and neither cookie flag, its store keeps its own
+  // sign-in, and its platform's master switch stays off (the seventh).
+  virtual bool ReportsCookies() const = 0;
 
   // `native_parent_view` per platform:
   //   - macOS: the `NSView*` that hosts the tab's page (the native view of the
