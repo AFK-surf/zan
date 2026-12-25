@@ -323,44 +323,66 @@ void SyncVirtualChildren(
   }
   const auto& current =
       real_parent ? real_parent->virtual_children() : virtual_parent->children();
-  bool reuse = current.size() == desired.size();
-  if (reuse) {
-    for (size_t i = 0; i < desired.size(); ++i) {
-      const RemoteAxNode* node = tree.Find(desired[i]);
-      const auto* existing =
-          static_cast<const RemoteAxVirtualView*>(current[i].get());
-      if (!node || !existing->MatchesShape(*node)) {
-        reuse = false;
+  std::vector<RemoteAxExistingChild> current_desc;
+  current_desc.reserve(current.size());
+  for (const auto& child : current) {
+    const auto* existing =
+        static_cast<const RemoteAxVirtualView*>(child.get());
+    const RemoteAxNode* node = tree.Find(existing->node_id());
+    current_desc.push_back(
+        {existing->node_id(), node && existing->MatchesShape(*node)});
+  }
+
+  const RemoteAxChildDiffPlan plan =
+      PlanRemoteAxChildDiff(current_desc, desired);
+
+  auto& owner_ax = owner->GetViewAccessibility();
+  for (size_t remove_idx : plan.remove_indices) {
+    views::AXVirtualView* victim = current[remove_idx].get();
+    EraseSubtreeIds(*victim, index, owner_ax, focused_ax_id);
+    if (real_parent) real_parent->RemoveVirtualChildView(victim);
+    else virtual_parent->RemoveChildView(victim);
+  }
+
+  for (const auto& mv : plan.moves) {
+    views::AXVirtualView* target = nullptr;
+    for (const auto& child : current) {
+      if (static_cast<const RemoteAxVirtualView*>(child.get())->node_id() ==
+          mv.id) {
+        target = child.get();
         break;
       }
     }
-  }
-  if (!reuse) {
-    auto& owner_ax = owner->GetViewAccessibility();
-    for (const auto& child : current) {
-      EraseSubtreeIds(*child, index, owner_ax, focused_ax_id);
+    if (!target) continue;
+    if (real_parent) {
+      // ViewAccessibility::RemoveVirtualChildView clears kActivedescendantId
+      // when the moved subtree contains it; reset focused_ax_id_ so SyncAxTree
+      // re-establishes active descendant after reconciliation.
+      if (focused_ax_id != 0) focused_ax_id = 0;
+      auto owned = real_parent->RemoveVirtualChildView(target);
+      if (owned) real_parent->AddVirtualChildViewAt(std::move(owned), mv.to_index);
+    } else {
+      virtual_parent->ReorderChildView(target, mv.to_index);
     }
-    if (real_parent) real_parent->RemoveAllVirtualChildViews();
-    else virtual_parent->RemoveAllChildViews();
-    for (int32_t child_id : desired) {
-      const RemoteAxNode* node = tree.Find(child_id);
-      const ax::mojom::Role ax_role = MapChromiumAxRole(MapRemoteAxRole(node->role));
-      const bool has_selected_attr =
-          IsSelectableAxRole(ax_role) || node->HasFlag('s');
-      auto vv = std::make_unique<RemoteAxVirtualView>(
-          owner, node->id, node->role, node->actions, has_selected_attr);
-      RemoteAxVirtualView* raw = vv.get();
-      if (real_parent) real_parent->AddVirtualChildView(std::move(vv));
-      else virtual_parent->AddChildView(std::move(vv));
-      index[node->id] = raw;
-      raw->SyncFromNode(*node, tree.ResolveBounds(node->id));
-      SyncVirtualChildren(owner, nullptr, raw, tree, node->id, index, placed,
-                          focused_ax_id, depth + 1);
-    }
-    return;
   }
-  for (size_t i = 0; i < desired.size(); ++i) {
+
+  for (const auto& ins : plan.inserts) {
+    const RemoteAxNode* node = tree.Find(ins.id);
+    if (!node) continue;
+    const ax::mojom::Role ax_role = MapChromiumAxRole(MapRemoteAxRole(node->role));
+    const bool has_selected_attr =
+        IsSelectableAxRole(ax_role) || node->HasFlag('s');
+    auto vv = std::make_unique<RemoteAxVirtualView>(
+        owner, node->id, node->role, node->actions, has_selected_attr);
+    RemoteAxVirtualView* raw = vv.get();
+    if (real_parent) real_parent->AddVirtualChildViewAt(std::move(vv), ins.at_index);
+    else virtual_parent->AddChildViewAt(std::move(vv), ins.at_index);
+    index[node->id] = raw;
+  }
+
+  for (size_t i = 0; i < desired.size() && i < current.size(); ++i) {
     const RemoteAxNode* node = tree.Find(desired[i]);
+    if (!node) continue;
     auto* raw = static_cast<RemoteAxVirtualView*>(current[i].get());
     raw->SyncFromNode(*node, tree.ResolveBounds(node->id));
     SyncVirtualChildren(owner, nullptr, raw, tree, node->id, index, placed,

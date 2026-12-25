@@ -1936,6 +1936,7 @@ struct FakeRemoteHost {
   std::map<int, int> top_resize_passthrough_dip_;
   std::map<int, int> input_views_;
   std::map<int, int> ax_trees_;
+  struct { void clear() {} } ax_tree_pending_sync_;
   std::map<int, int> ime_states_;
   std::vector<int> detached_input_views;
   base::RepeatingClosureList fallback_callbacks_;
@@ -2705,8 +2706,10 @@ class RemoteHostWin {
   std::map<int32_t, views::NativeViewHost*> input_hosts_;
   std::map<int32_t, int> top_resize_passthrough_dip_;
   std::map<int32_t, RemoteAxTree> ax_trees_;
+  struct { void insert(int32_t) {} void erase(int32_t) {} } ax_tree_pending_sync_;
   std::map<int32_t, RemoteImeState> ime_states_;
 
+  bool CanSyncAxTreeForSurface(int32_t) const { return true; }
   bool is_fallen_back() const { return policy_.is_fallen_back(); }
   void Schedule(int) {}
   void DetachView(int32_t sid) {
@@ -2979,6 +2982,7 @@ class RemoteHostWin {
     ++rebinds_[id];
     if (show) s.dirty = false;
   }
+  void FlushDeferredAxTree(int32_t) {}
   void SubmitNext(SurfaceWin&) {}
   void SchedulePendingWake(SurfaceWin* = nullptr) {
     if (policy_.is_fallen_back() || !wake_pending_) return;
@@ -3910,6 +3914,7 @@ class RemoteHostWin {
   void ApplyDecision(WinRemoteDecision) {}
   void FinishRebuild(uint64_t) {}
   void FinishTrip() {}
+  void FlushDeferredAxTree(int32_t) {}
   void DeliverReport(const std::optional<std::vector<uint8_t>>&) {}
   void Release(uint64_t, Lease, int, bool, const gpu::SyncToken&, bool) {}
   void Send(Action, Lease, FakeBuffer*, int, bool = false) {}
@@ -4387,6 +4392,7 @@ class RemoteHostWin {
   void Lost() { assert(false); }
   void Connected(uint64_t, int) {}
   void Rebind(SurfaceWin&, int, bool) {}
+  void FlushDeferredAxTree(int32_t) {}
   void SubmitNext(SurfaceWin&) {}
   void Schedule(int = 8) {}
   void SchedulePendingWake(SurfaceWin* = nullptr) {}

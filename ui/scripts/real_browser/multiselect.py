@@ -1,7 +1,10 @@
 """Standalone native multi-selection check. Run from Zan's root on an isolated desktop."""
 import argparse
 import sys
+import time
 from pathlib import Path
+
+from win_uia import is_transient_uia_error
 
 TITLES = tuple("Zan selection " + key for key in "ABCDE")
 MENU = "Sidebar Context Menu"
@@ -114,6 +117,73 @@ class Windows:
         self.d, self.api, self.c, self.gui = desktop, win32api, win32con, win32gui
         self.pid = lambda h: win32process.GetWindowThreadProcessId(h)[1]
         self.keys = {"primary": win32con.VK_CONTROL, "shift": win32con.VK_SHIFT}
+        self._node_meta = {}
+
+    def remember(self, node, label, control_type="Button"):
+        meta = getattr(self, "_node_meta", None)
+        if meta is None:
+            meta = {}
+            self._node_meta = meta
+        meta[id(node)] = (label, control_type)
+
+    @staticmethod
+    def _rect_contains(rect, point):
+        px, py = point
+        return rect.left <= px <= rect.right and rect.top <= py <= rect.bottom
+
+    def _node_label_and_type(self, node):
+        meta = getattr(self, "_node_meta", None)
+        if meta and id(node) in meta:
+            return meta[id(node)]
+        try:
+            info = getattr(node, "element_info", None)
+            if info is not None:
+                return getattr(info, "name", None), getattr(info, "control_type", None)
+        except Exception as error:
+            if not is_transient_uia_error(error):
+                raise
+        return None, None
+
+    def _re_resolve_stale_node(self, window, node, point):
+        label, want_type = self._node_label_and_type(node)
+        foreground_roots = getattr(self.d, "foreground_roots", None)
+        if not label or foreground_roots is None:
+            return None
+        for attempt in range(3):
+            try:
+                matches = []
+                for root in foreground_roots(window):
+                    for el in root.descendants(title=label):
+                        info = getattr(el, "element_info", None)
+                        el_type = getattr(info, "control_type", None) if info is not None else None
+                        if want_type is not None and el_type is not None and el_type != want_type:
+                            continue
+                        if not el.is_visible():
+                            continue
+                        if self._rect_contains(el.rectangle(), point):
+                            matches.append(el)
+                return matches[0] if len(matches) == 1 else None
+            except Exception as error:
+                if not is_transient_uia_error(error) or attempt == 2:
+                    return None
+                time.sleep(.05)
+        return None
+
+    def _node_enabled(self, window, node, point):
+        try:
+            return bool(node.is_enabled())
+        except Exception as error:
+            if not is_transient_uia_error(error):
+                raise
+            fresh = self._re_resolve_stale_node(window, node, point)
+            if fresh is None:
+                return False
+            try:
+                return bool(fresh.is_enabled())
+            except Exception as retry_error:
+                if is_transient_uia_error(retry_error):
+                    return False
+                raise
 
     def focus(self):
         w = self.gui.GetForegroundWindow()
@@ -135,7 +205,9 @@ class Windows:
     def guard(self, window, node, point, *, check_node=True):
         h = self.gui.WindowFromPoint(point)
         require(h and self.pid(h) == self.d.pid and (h == window or self.gui.IsChild(window, h)), "Foreign HWND")
-        require(self.focus() == window and (not check_node or node.is_enabled()), "UIA focus or button changed")
+        require(self.focus() == window, "UIA focus or button changed")
+        if check_node:
+            require(self._node_enabled(window, node, point), "UIA focus or button changed")
 
     def clean(self):
         for key in (*self.keys.values(), self.c.VK_MENU, self.c.VK_LWIN, self.c.VK_RWIN):
@@ -190,13 +262,22 @@ def check(browser, driver, until, probe_url):
 
         def sample():
             nonlocal previous
-            if driver.focus() != window or not driver.scope(window, "Tabs"):
-                previous = None
-                return
-            visible = rows(desktop)
-            if after_close and not menu_dismissed():
-                previous = None
-                return
+            try:
+                if driver.focus() != window or not driver.scope(window, "Tabs"):
+                    previous = None
+                    return
+                visible = rows(desktop)
+                if after_close and not menu_dismissed():
+                    previous = None
+                    return
+            except Exception as error:
+                if sys.platform == "win32" and is_transient_uia_error(error):
+                    previous = None
+                    return
+                raise
+            if hasattr(driver, "remember"):
+                for label, (node, _) in visible.items():
+                    driver.remember(node, label, "Button")
             points = [(name, point) for name, (_, point) in visible.items()]
             stable = points == previous and set(visible) == set(names)
             previous = points
@@ -239,12 +320,19 @@ def check(browser, driver, until, probe_url):
             retained(modifier or "right click", expected)
 
         def menu_action():
-            focused = driver.focus()
-            menu = (focused and driver.menu_window(window, focused) and driver.scope(window, "Tabs")
-                    and driver.scope(focused, MENU))
-            actions = driver.actions(menu) if menu else []
-            item = actions[0] if len(actions) == 1 else None
-            return (focused, item, desktop.row_point(item)) if item else None
+            try:
+                focused = driver.focus()
+                menu = (focused and driver.menu_window(window, focused) and driver.scope(window, "Tabs")
+                        and driver.scope(focused, MENU))
+                actions = driver.actions(menu) if menu else []
+                item = actions[0] if len(actions) == 1 else None
+                if item and hasattr(driver, "remember"):
+                    driver.remember(item, CLOSE, "Button")
+                return (focused, item, desktop.row_point(item)) if item else None
+            except Exception as error:
+                if sys.platform == "win32" and is_transient_uia_error(error):
+                    return None
+                raise
 
         previous = None
 
