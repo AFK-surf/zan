@@ -555,7 +555,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool UndoDeleteSpace(const std::string& pid,
                        zan::DeleteSpaceUndoRecord record);
   bool OpenTabsOfSpace(const std::string& pid,
-                       const zan::DeleteSpaceUndoRecord& record);
+                       const zan::DeleteSpaceUndoRecord& record,
+                       bool* all_open = nullptr);
   void OnSpaceLeftProfile(const base::DictValue& data, bool asked_here);
   void OnSpaceProfileSet(const std::string& space_id,
                          Profile* target,

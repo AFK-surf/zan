@@ -762,6 +762,7 @@ struct ZanSharedStore {
     string error;
     base::DictValue effective_patch;
     bool global_updated = false;
+    bool left_changed = false;
     base::DictValue updated_global_patch;
     base::DictValue deleted_snapshot;
     base::DictValue restored_profile_patch;
@@ -1435,6 +1436,47 @@ int main() {
                again.io_profiles_["Default"].FindList("folders")->size() == 3 &&
                again.io_profiles_["Default"].FindList("pinnedTabs")->size() == 3,
            "done and undone, nothing is left over");
+    const string undone_profile = ReadFileText(dir / "profiles" / "Default.json");
+    // (what was done in it since is kept: one renamed, one closed, one moved out, a folder moved out with its pin)
+    {
+      put(dir / "profiles" / "Default.json", *base::JSONReader::ReadDict(first_profile, 0));
+      Store since;
+      auto went = since.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-home", "made");
+      auto op = [&](const char* field, D ops) {
+        Expect(since.WriteProfileOnIo(root, "Default", D{{"__ops", D{{field, std::move(ops)}}}}).ok, "written since");
+      };
+      op("pinnedTabs", D{{"upsert", L{D{{"id", "pin-top"}, {"name", "Renamed"}, {"spaceId", "sp-home"}, {"folderId", "made"}}}},
+                         {"remove", L{"pin-home"}}});
+      op("folders", D{{"upsert", L{D{{"id", "f-sub"}, {"spaceId", "sp-home"}, {"parentId", "f-home"}}}}});
+      op("archivedTabs", D{{"remove", L{"arch"}}});
+      Expect(since.RestoreSpaceOnIo(root, went.deleted_snapshot.Clone()).ok, "undone");
+      const D& now = since.io_profiles_["Default"];
+      Expect(at(of(now, "pinnedTabs", "pin-top"), "name") == "Renamed" && at(of(now, "pinnedTabs", "pin-top"), "spaceId") == "sp-lab" &&
+                 at(of(now, "pinnedTabs", "pin-top"), "folderId").empty(),
+             "one renamed since goes back by its new name");
+      Expect(at(of(now, "archivedTabs", "arch"), "id") == "-" && at(of(now, "pinnedTabs", "pin-home"), "id") == "-",
+             "one removed since does not come back");
+      Expect(at(of(now, "folders", "f-sub"), "parentId") == "f-home" && at(of(now, "folders", "f-sub"), "spaceId") == "sp-home" &&
+                 at(of(now, "pinnedTabs", "pin-sub"), "folderId") == "f-sub" && at(of(now, "pinnedTabs", "pin-sub"), "spaceId") == "sp-home" &&
+                 now.FindList("folders")->size() == 3 && now.FindList("pinnedTabs")->size() == 2,
+             "one moved out of it since stays where it was put, once");
+    }
+    // (the folder gone with its Space to another Profile: nothing is had twice)
+    {
+      put(dir / "global.json", *base::JSONReader::ReadDict(first_global, 0));
+      put(dir / "profiles" / "Default.json", *base::JSONReader::ReadDict(first_profile, 0));
+      Store away;
+      Expect(away.WriteGlobalOnIo(root, D{{"spaces", L{D{{"id", "sp-lab"}, {"name", "Lab"}}, D{{"id", "sp-home"}}, D{{"id", "sp-last"}}}}}).ok, "a third Space");
+      auto went = away.MoveSpaceIntoFolderOnIo(root, "sp-lab", "sp-home", "made");
+      Expect(went.ok && away.SetSpaceProfileOnIo(root, "sp-home", "Profile 1").ok, "its Space given away");
+      const string there = ReadFileText(dir / "profiles" / "Default.json"), spaces = ReadFileText(dir / "global.json");
+      auto undone = away.RestoreSpaceOnIo(root, went.deleted_snapshot.Clone());
+      Expect(!undone.ok && undone.error == "folder_not_found" && ReadFileText(dir / "profiles" / "Default.json") == there &&
+                 ReadFileText(dir / "global.json") == spaces,
+             "not undone, nothing written");
+      put(dir / "global.json", *base::JSONReader::ReadDict(first_global, 0));
+      put(dir / "profiles" / "Default.json", *base::JSONReader::ReadDict(undone_profile, 0));
+    }
     // (a write that fails changes nothing: global.json cannot be replaced)
     const string whole = ReadFileText(dir / "profiles" / "Default.json");
     std::filesystem::remove(dir / "global.json");
