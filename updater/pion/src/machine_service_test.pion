@@ -1,3 +1,5 @@
+import "base64"
+import "crypto"
 import "fs"
 import "fs_ops"
 import "win_ops"
@@ -56,19 +58,25 @@ test "service_requests ignores symlinks, files and bad names and service_inbox_a
 
   // Invalid request is skipped and valid request is applied; busy (3) stops immediately.
   let mut seen = 0
-  let rc = must_ok(service_inbox_at(w, inbox, fn(dir : fs::Dir) -> Result[Int, String] {
+  let rc = must_ok(service_inbox_at(w, inbox, fn(dir : fs::Dir) -> ServiceRequestOutcome {
     seen += 1
-    let f = io_result(fs::dir_open_file(w, dir, "envelope.json", fs::OpenOptions::{ ..fs::open_options(), nofollow: true }))?
+    let f = match io_result(fs::dir_open_file(w, dir, "envelope.json", fs::OpenOptions::{ ..fs::open_options(), nofollow: true })) {
+      Ok(file) => file
+      Err(e) => return ServiceRequestOutcome::Skip(e)
+    }
     let text = machine_read_limited(w, f, 64)
     let _ = fs::close(w, f)
-    if text? == "good" { Ok(0) } else { Err("invalid signature") }
+    match text {
+      Ok("good") => ServiceRequestOutcome::Exit(0)
+      _ => ServiceRequestOutcome::Skip("invalid signature")
+    }
   }))
   debug_assert(rc == 0 && seen >= 1, "skips invalid request and applies valid one")
 
-  let busy_rc = must_ok(service_inbox_at(w, inbox, fn(_dir : fs::Dir) -> Result[Int, String] { Ok(3) }))
+  let busy_rc = must_ok(service_inbox_at(w, inbox, fn(_dir : fs::Dir) -> ServiceRequestOutcome { ServiceRequestOutcome::Exit(3) }))
   debug_assert(busy_rc == 3, "busy code 3 returned directly")
 
-  let conflict_rc = must_ok(service_inbox_at(w, inbox, fn(_dir : fs::Dir) -> Result[Int, String] { Ok(17) }))
+  let conflict_rc = must_ok(service_inbox_at(w, inbox, fn(_dir : fs::Dir) -> ServiceRequestOutcome { ServiceRequestOutcome::Exit(17) }))
   debug_assert(conflict_rc == 17, "conflict/replay code 17 propagated when no valid request succeeded")
 
   let _ = fs::remove_all(w, root)
@@ -131,23 +139,208 @@ test "service handoff falls back to UAC when 32 decoy inbox dirs starve commit, 
   let mut calls = 0
   let fallback = must_ok(machine_service_wait_commit(w, root, "0.4.7", fn() -> Result[Option[Int], String] {
     calls += 1
-    let rc = service_inbox_at(w, inbox, fn(dir : fs::Dir) -> Result[Int, String] {
-      let f = io_result(fs::dir_open_file(w, dir, "envelope.json", fs::OpenOptions::{ ..fs::open_options(), nofollow: true }))?
+    let rc = service_inbox_at(w, inbox, fn(dir : fs::Dir) -> ServiceRequestOutcome {
+      let f = match io_result(fs::dir_open_file(w, dir, "envelope.json", fs::OpenOptions::{ ..fs::open_options(), nofollow: true })) {
+        Ok(file) => file
+        Err(e) => return ServiceRequestOutcome::Skip(e)
+      }
       let text = machine_read_limited(w, f, 64)
       let _ = fs::close(w, f)
-      if text? == "good" { Ok(0) } else { Err("missing") }
+      match text {
+        Ok("good") => ServiceRequestOutcome::Exit(0)
+        _ => ServiceRequestOutcome::Skip("missing")
+      }
     })?
     Ok(Some(rc))
   }))
   debug_assert(calls == 2 && fallback is None, "uncommitted Some(0) after retry must return Ok(None) to fall back to UAC")
 
   // Confirmed server-side hard failures (non-zero exit codes) must NOT fall back to UAC.
-  for hard_code in [1, 3, 4, 15, 17] {
+  for hard_code in [1, 3, 4, 15] {
     let res = must_ok(machine_service_wait_commit(w, root, "0.4.7", fn() -> Result[Option[Int], String] {
       Ok(Some(hard_code))
     }))
     debug_assert(res is Some(c) && c == hard_code, "hard failure code must propagate without UAC fallback")
   }
+  // Exit 17 propagates only when local install state actually conflicts (e.g. downgrade 0.4.6 -> 0.4.5).
+  let real_conflict = must_ok(machine_service_wait_commit(w, root, "0.4.5", fn() -> Result[Option[Int], String] {
+    Ok(Some(17))
+  }))
+  debug_assert(real_conflict is Some(17), "real downgrade conflict must propagate without UAC fallback")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+fn test_service_signed_fixture(payload_bytes : String, paused : Bool = false, include_win : Bool = true) -> (UpdateKey, Manifest, String, Int64) {
+  let seed = Bytes::new(32)
+  let key = match crypto::ed25519_public_key(seed) {
+    Ok(pub_key) => UpdateKey::{ id: "fixture", root: true, public_key: pub_key }
+    Err(_) => panic("test root key")
+  }
+  let hash = crypto::Sha256::new()
+  hash.update(payload_bytes.to_bytes())
+  let sha = hash.finalize_hex()
+  let m = Manifest::{ ..test_update_manifest(), version: "0.4.7", paused }
+  if include_win {
+    let artifact = m.platforms["win32-x64"]
+    let installer = FileArtifact::{ ..artifact.installer, sha256: sha, size: payload_bytes.length().to_int64() }
+    m.platforms["win32-x64"] = PlatformArtifact::{ ..artifact, installer }
+  } else {
+    let _ = m.platforms.remove("win32-x64")
+  }
+  let raw = marshal_envelope(must_ok(sign_update_with_base64_key(m, key.id, base64::encode(seed))))
+  let now = must_ok(parse_rfc3339(m.published_at)).secs
+  (key, m, raw, now)
+}
+
+test "future mtime decoys and malformed payload requests cannot poison exit 17 or starve UAC fallback" (w : World) {
+  let tmp = mk_tmp(w, "service-future-mtime-p1")
+  let root = path_join(tmp, "install")
+  let inbox = path_join(tmp, test_inbox_name())
+  let user_data = path_join(tmp, "user-data")
+  test_machine_install(w, root, "0.4.6")
+
+  let good_payload = "valid-installer-payload-bytes-0.4.7"
+  let (key, m, raw, now) = test_service_signed_fixture(good_payload)
+  let (_, _, paused_raw, _) = test_service_signed_fixture(good_payload, paused=true)
+  let (_, _, nowin_raw, _) = test_service_signed_fixture(good_payload, include_win=false)
+  let artifact = m.platforms["win32-x64"]
+
+  // 31 future-mtime empty req-* dirs + 1 future-mtime req-* with valid envelope.json and 1-byte payload.bin.
+  let future = clock_now_ms(w) + 60000L
+  for i in 0..<(SERVICE_MAX_REQUESTS - 1) {
+    let decoy = path_join(inbox, decoy_request_name(i))
+    let _ = fs::create_dir_all(w, decoy)
+    must_ok(io_result(fs::set_times(w, decoy, future, future)))
+  }
+  let bad_size_req = path_join(inbox, decoy_request_name(SERVICE_MAX_REQUESTS - 1))
+  write_fake(w, path_join(bad_size_req, "envelope.json"), raw)
+  write_fake(w, path_join(bad_size_req, "payload.bin"), "x")
+  must_ok(io_result(fs::set_times(w, bad_size_req, future, future)))
+
+  let verify = fn(env : String) -> Result[Manifest, String] {
+    Ok(verify_update_envelope(env, [key], empty_machine_watermark(), now, false)?.manifest)
+  }
+  let mut applied = 0
+  let apply_ok = fn(_env : String, file : fs::File, _is_delta : Bool) -> Result[Int, String] {
+    machine_transfer(w, file, None, artifact.installer.size, artifact.installer.sha256)?
+    applied += 1
+    Ok(0)
+  }
+
+  // Without victim request: 31 empty + 1 bad-size request must exit 0 (never poison exit 17).
+  let rc_no_victim = must_ok(service_inbox_at(w, inbox, fn(dir : fs::Dir) -> ServiceRequestOutcome {
+    service_request_dir_with(w, root, dir, verify, apply_ok)
+  }))
+  debug_assert(rc_no_victim == 0 && applied == 0, "1-byte payload.bin must be skipped as Err, never poison exit 17")
+
+  // Directory payload.bin, paused manifest, and missing win32-x64 must also be skipped without exit 17.
+  let bad_dir_inbox = path_join(tmp, "bad-variants-inbox")
+  let req_dir_payload = path_join(bad_dir_inbox, "req-10000000000000000000000000000001")
+  write_fake(w, path_join(req_dir_payload, "envelope.json"), raw)
+  let _ = fs::create_dir_all(w, path_join(req_dir_payload, "payload.bin"))
+  let req_paused = path_join(bad_dir_inbox, "req-10000000000000000000000000000002")
+  write_fake(w, path_join(req_paused, "envelope.json"), paused_raw)
+  write_fake(w, path_join(req_paused, "payload.bin"), good_payload)
+  let req_nowin = path_join(bad_dir_inbox, "req-10000000000000000000000000000003")
+  write_fake(w, path_join(req_nowin, "envelope.json"), nowin_raw)
+  write_fake(w, path_join(req_nowin, "payload.bin"), good_payload)
+  let rc_variants = must_ok(service_inbox_at(w, bad_dir_inbox, fn(dir : fs::Dir) -> ServiceRequestOutcome {
+    service_request_dir_with(w, root, dir, verify, apply_ok)
+  }))
+  debug_assert(rc_variants == 0 && applied == 0, "directory payload.bin, paused, and missing win32-x64 must never return 17")
+
+  // Now add victim's normal-mtime request: it must rank ahead of all 32 future-mtime decoys and succeed.
+  let real_req = "req-000000000000000000000000000000aa"
+  let victim_dir = path_join(inbox, real_req)
+  write_fake(w, path_join(victim_dir, "envelope.json"), raw)
+  write_fake(w, path_join(victim_dir, "payload.bin"), good_payload)
+  let listed = must_ok(service_requests(w, inbox))
+  debug_assert(listed.length() == SERVICE_MAX_REQUESTS && listed[0] == real_req,
+    "normal-mtime request must rank ahead of future-mtime decoys")
+  let rc_victim = must_ok(service_inbox_at(w, inbox, fn(dir : fs::Dir) -> ServiceRequestOutcome {
+    service_request_dir_with(w, root, dir, verify, apply_ok)
+  }))
+  debug_assert(rc_victim == 0 && applied == 1, "victim request applied despite 32 future-mtime decoys")
+
+  // Even if another user's replayed conflict pollutes exit 17, valid upgrade (0.4.6 -> 0.4.7) falls back to UAC
+  // (Ok(None)) and leaves pending.json + staged installer intact.
+  let (staged_exe, staged_env) = must_ok(machine_paths(user_data, "0.4.7"))
+  write_fake(w, staged_exe, good_payload)
+  write_fake(w, staged_env, raw)
+  let pending = PendingAppUpdate::{
+    ..must_ok(parse_pending_app_update("{}")),
+    version: "0.4.7", method: "installer", installer_sha256: artifact.installer.sha256,
+    staged_path: staged_exe, envelope_path: staged_env, install_path: root,
+  }
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(pending)))
+  let polluted = must_ok(machine_service_wait_commit(w, root, "0.4.7", fn() -> Result[Option[Int], String] {
+    Ok(Some(17))
+  }, sha=artifact.installer.sha256))
+  debug_assert(polluted is None, "polluted exit 17 on valid upgrade must fall back to UAC")
+  debug_assert(must_ok(mac_read_pending(w, user_data)) is Some(_) && fs::lstat(w, staged_exe).is_ok(),
+    "UAC fallback on polluted exit 17 must not delete pending.json or staged installer")
+
+  // Genuine downgrade (0.4.6 -> 0.4.5) must still propagate Some(17).
+  let downgrade = must_ok(machine_service_wait_commit(w, root, "0.4.5", fn() -> Result[Option[Int], String] {
+    Ok(Some(17))
+  }))
+  debug_assert(downgrade is Some(17), "real downgrade conflict must still propagate exit 17")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "service_inbox_at caps repeated bad-digest payload copy attempts at SERVICE_MAX_PAYLOAD_FAILURES" (w : World) {
+  let tmp = mk_tmp(w, "service-payload-cap")
+  let root = path_join(tmp, "install")
+  let inbox = path_join(tmp, test_inbox_name())
+  test_machine_install(w, root, "0.4.6")
+
+  let good_payload = "valid-installer-payload-bytes-0.4.7"
+  let bad_payload = "WRONG-installer-payload-bytes-0.4.7"
+  debug_assert(good_payload.length() == bad_payload.length(), "matching size forces digest check")
+  let (key, m, raw, now) = test_service_signed_fixture(good_payload)
+  let artifact = m.platforms["win32-x64"]
+
+  // Seed 10 matching-size bad-digest requests (simulating sparse-file write amplification).
+  for i in 0..<10 {
+    let dir = path_join(inbox, decoy_request_name(i))
+    write_fake(w, path_join(dir, "envelope.json"), raw)
+    write_fake(w, path_join(dir, "payload.bin"), bad_payload)
+  }
+
+  let verify = fn(env : String) -> Result[Manifest, String] {
+    Ok(verify_update_envelope(env, [key], empty_machine_watermark(), now, false)?.manifest)
+  }
+  let mut copy_attempts = 0
+  let rc = must_ok(service_inbox_at(w, inbox, fn(dir : fs::Dir) -> ServiceRequestOutcome {
+    service_request_dir_with(w, root, dir, verify, fn(_env : String, file : fs::File, _is_delta : Bool) -> Result[Int, String] {
+      copy_attempts += 1
+      machine_transfer(w, file, None, artifact.installer.size, artifact.installer.sha256)?
+      Ok(0)
+    })
+  }))
+  debug_assert(rc == 0 && copy_attempts == SERVICE_MAX_PAYLOAD_FAILURES,
+    "must stop after SERVICE_MAX_PAYLOAD_FAILURES failed payload copies instead of scanning all requests")
+
+  // Cheap metadata/empty skips must NOT consume the payload failure budget.
+  let inbox2 = path_join(tmp, "skip-budget-inbox")
+  let valid_dir = path_join(inbox2, "req-000000000000000000000000000000bb")
+  write_fake(w, path_join(valid_dir, "envelope.json"), raw)
+  write_fake(w, path_join(valid_dir, "payload.bin"), good_payload)
+  sleep_ms(w, 25)
+  for i in 0..<5 {
+    let _ = fs::create_dir_all(w, path_join(inbox2, decoy_request_name(i)))
+  }
+  let mut succeeded = 0
+  let rc2 = must_ok(service_inbox_at(w, inbox2, fn(dir : fs::Dir) -> ServiceRequestOutcome {
+    service_request_dir_with(w, root, dir, verify, fn(_env : String, file : fs::File, _is_delta : Bool) -> Result[Int, String] {
+      machine_transfer(w, file, None, artifact.installer.size, artifact.installer.sha256)?
+      succeeded += 1
+      Ok(0)
+    })
+  }))
+  debug_assert(rc2 == 0 && succeeded == 1, "empty decoy skips must not exhaust the payload failure cap")
 
   let _ = fs::remove_all(w, tmp)
 }
