@@ -14537,10 +14537,9 @@ bool ZanInvarSidebar::ProfileStoreWritable(Profile* prof,
     *err = "profile_store_unavailable";
     return false;
   }
-  // Block all Profile mutations while legacy migration is still pending or
-  // failed (e.g. corrupt global.json), so user actions can never create a
-  // bare profiles/<id>.json that flips profileStatus to "ok" and seals off
-  // recovery on the next launch.
+  // Not while a state file cannot be read (e.g. corrupt global.json) or the
+  // gate is still to be answered: an action then would go over what may yet be
+  // recovered.
   if (!GlobalProfileMigrationGate().IsWritable(pid)) {
     *err = "profile_not_ready";
     return false;

@@ -145,6 +145,7 @@ Value Value::Clone() const {
 using D = base::DictValue;
 using L = base::ListValue;
 constexpr size_t kMaxFavoritesPerProfile = 12;
+constexpr size_t kMaxArchivedTabsPerProfile = 200;
 """
     + take(STORE_SRC, "base::ListValue UnionSpacesById(", "// Single authoritative collection")
     + take(SIDEBAR_SRC, "std::string EffectiveSpaceProfileId(", "base::DictValue MakeCollectionUpsertPatch(")
