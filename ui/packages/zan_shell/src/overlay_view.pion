@@ -1341,6 +1341,7 @@ fn ov_space_icon_btn(parent : view::View, label : () -> String, act : () -> Unit
 // Single source of truth for General Settings group filter keywords (shared by group visibility
 // AND `build_settings_panel(general_has_match=...)` so empty-state never disagrees with groups).
 let ov_kw_appearance : String = "general appearance theme light dark system color mode"
+let ov_kw_default_browser : String = "general default browser; default web browser; make default; set zan as default browser; open links; http https"
 let ov_kw_chrome : String = "general chrome; sidebar & toolbar; top address toolbar; expand sidebar on hover"
 let ov_kw_chrome_rail : String = "keep tab icons when collapsed; tab icons; collapsed; icon rail"
 
@@ -1363,9 +1364,23 @@ let ov_kw_favorites : String = "general favorites favorite star pin remove add c
 let ov_kw_chromium : String = "general browsing data & privacy; history; downloads; bookmarks; passwords & privacy; chromium settings; search engine; cookies; site permissions; clear browsing data; extensions"
 let ov_kw_extensions : String = "general extensions extension add-ons addons pin sidebar; manage extensions"
 
+fn ov_default_browser_visible(store : SidebarStore) -> Bool {
+  !store.is_off_the_record.get() && store.default_browser_state.get() != Some("unavailable")
+}
+
+fn ov_default_browser_is_default(store : SidebarStore) -> Bool {
+  match store.default_browser_state.get() {
+    Some(s) => s == "default"
+    None => store.default_browser_local_default.get()
+  }
+}
+
 fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   let m = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(query, kw) }
   if m(ov_kw_appearance) || ov_chrome_matches(store, query) || m(ov_kw_little_zan) || m(ov_kw_chromium) || m(ov_kw_extensions) {
+    return true
+  }
+  if ov_default_browser_visible(store) && m(ov_kw_default_browser) {
     return true
   }
   if store.window_close_tab_policy.get() is Some(_) && m(ov_kw_window_close) {
@@ -1455,6 +1470,91 @@ fn build_zan_settings_extra_general(
             fn(key : String) -> Unit { zan_apply_theme_override(store, key) },
             "Theme",
           )
+        },
+        group=0,
+        whole=true,
+      )
+    },
+  )
+
+  // 1b. Default Browser (OS-backed via Chromium shell_integration::DefaultBrowserWorker).
+  shell_ui::shell_settings_group_dyn(
+    parent,
+    "Default Browser",
+    fn() {
+      if ov_default_browser_is_default(store) {
+        "Zan is your default web browser."
+      } else if store.default_browser_busy.get() {
+        "Waiting for system confirmation…"
+      } else {
+        let out = store.default_browser_outcome.get()
+        if out == "windows_settings" {
+          "Opened Default Apps settings — choose Zan there to finish."
+        } else if out == "mac_prompt" {
+          "Confirm in the system prompt to make Zan your default browser."
+        } else if out == "error" {
+          if ui::platform() == 3 {
+            "Couldn’t change your default browser right now. You can set it in Windows Settings."
+          } else {
+            "Couldn’t change your default browser right now. You can set it in System Settings."
+          }
+        } else {
+          "Open links from other apps in Zan."
+        }
+      }
+    },
+    fn() { ov_default_browser_visible(store) && matches(ov_kw_default_browser) },
+    fn(g : view::View) -> Unit {
+      shell_ui::shell_settings_row(
+        g,
+        shell_ui::ICON_GLOBE,
+        "Default Web Browser",
+        fn(tr : view::View) -> Unit {
+          tr.show(fn() { ov_default_browser_is_default(store) }, at_once=true, fn(ok_row : view::View) -> Unit {
+            let _ = ok_row
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(6.0))
+            .rigid()
+            let _ = shell_ui::shell_icon(
+              ok_row,
+              shell_ui::ICON_CHECK,
+              size=shell_ui::IC_SM,
+              color_by=fn() { lg::surface_in(ok_row).positive },
+              weight=icons::IconWeight::Semibold,
+            )
+            let _ = <ui::Text
+              in={ok_row}
+              size={13.0}
+              lines={1}
+              color_by=>{lg::surface_in(ok_row).ink_secondary}
+              text={"Default"}
+            />
+          })
+          tr.show(fn() { !ov_default_browser_is_default(store) }, at_once=true, fn(btn_wrap : view::View) -> Unit {
+            let _ = btn_wrap.rigid()
+            let _ = shell_ui::sk_button(
+              btn_wrap,
+              fn() { "Make Zan Your Default Browser" },
+              fn() {
+                if store.default_browser_busy.untracked() {
+                  return
+                }
+                store.default_browser_req_seq.v = store.default_browser_req_seq.v + 1
+                store.default_browser_busy.set(true)
+                store.default_browser_outcome.set("")
+                store.default_browser_calling.v = true
+                (store.invoke)("setDefaultBrowser", "{}")
+                store.default_browser_calling.v = false
+              },
+              kind=shell_ui::SkButton::Primary,
+              text_by=fn() {
+                if store.default_browser_busy.get() { "Setting…" } else { "Make Default" }
+              },
+              disabled=fn() { store.default_browser_busy.get() },
+              min_w=96.0,
+            )
+          })
         },
         group=0,
         whole=true,

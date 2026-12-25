@@ -2038,6 +2038,8 @@ class ZanOverlayWidget {
   void OnRemoteFrameHidden() {}
   void PushInvarOverlayDeltaOnly(const base::DictValue&, bool) {}
   void KickVsyncPump();
+  int default_browser_refresh_calls = 0;
+  void MaybeRefreshDefaultBrowserStatus() { ++default_browser_refresh_calls; }
   void SyncBounds();
   bool RunShowLockAndPresent(views::Widget* browser_widget,
                              bool duplicate_burst = false) {
@@ -2116,16 +2118,19 @@ int main() {
   Check(host.request_focus_calls == 1 && g_focus_native_calls == 2,
         "Real ZanOverlayNativeViewHost::OnFocus forwards without RequestFocus loop");
 
-  // 3. Activation restores native child focus with 0 delayed hide posts.
+  // 3. Activation restores native child focus with 0 delayed hide posts and refreshes default-browser state.
   host.focused = false;
+  const int db_calls_before_act = ov.default_browser_refresh_calls;
   ov.OnWidgetActivationChanged(ov.widget_.get(), true);
   Check(host.request_focus_calls == 2 && g_focus_native_calls == 3 &&
-            base::g_delayed_hide_posts == 0,
-        "OnWidgetActivationChanged(overlay, true) refocuses child");
+            base::g_delayed_hide_posts == 0 &&
+            ov.default_browser_refresh_calls == db_calls_before_act + 1,
+        "OnWidgetActivationChanged(overlay, true) refocuses child and refreshes default browser");
 
-  // 4. Deactivation schedules hide without touching native focus.
+  // 4. Deactivation schedules hide without touching native focus or refreshing default browser.
   ov.OnWidgetActivationChanged(ov.widget_.get(), false);
-  Check(g_focus_native_calls == 3 && base::g_delayed_hide_posts == 1,
+  Check(g_focus_native_calls == 3 && base::g_delayed_hide_posts == 1 &&
+            ov.default_browser_refresh_calls == db_calls_before_act + 1,
         "OnWidgetActivationChanged(overlay, false) schedules hide only");
 
   // 5. Real Win32 subclass install -> WM_SETFOCUS while active & Views still focused.

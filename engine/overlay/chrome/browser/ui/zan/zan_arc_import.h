@@ -36,7 +36,7 @@ class WebContents;
 
 namespace zan {
 
-// "Import from Arc" for one window (`arcImportScan` / `Pick` / `Run` / `Dismiss` / `Extensions`, `setDefaultBrowser`).
+// "Import from Arc" for one window (`arcImportScan` / `Pick` / `Run` / `Dismiss` / `Extensions`).
 // Arc's files are only read; what came from Arc keeps ids made from Arc's, so importing again refreshes it and adds no
 // second copy. History, extensions and progress: zan_arc_import_extra.cc; saved passwords:
 // zan_arc_import_passwords.cc.
@@ -142,7 +142,6 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
                              base::ScopedClosureRunner copy_guard,
                              ReplyCallback reply,
                              std::unique_ptr<ExtDataRunData> data);
-  static void SetDefaultBrowser(ReplyCallback reply);
 
   void Replied(bool is_run, ReplyCallback reply, bool ok, const base::Value& result);
   std::string source_id_, run_id_;

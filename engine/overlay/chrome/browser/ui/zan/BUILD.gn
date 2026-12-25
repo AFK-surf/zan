@@ -291,6 +291,8 @@ source_set("zan") {
     "zan_context_menu_widget.cc",
     "zan_context_menu_widget.h",
     "zan_crash_config.h",
+    "zan_default_browser_platform.h",
+    "zan_default_browser_policy.h",
     "zan_diag_abi.h",
     "zan_download_flight_policy.h",
     "zan_download_flight_widget.cc",
@@ -573,6 +575,7 @@ source_set("zan") {
     sources += [
       "zan_arc_import_safari_mac.mm",
       "zan_content_window_drag_mac.mm",
+      "zan_default_browser_posix.cc",
       "zan_drm_invar_surface_stub.cc",
       "zan_drm_tab_helper_mac.mm",
       "zan_invar_clip_mac.h",
@@ -617,6 +620,7 @@ source_set("zan") {
     sources += [
       "zan_arc_import_safari_stub.cc",
       "zan_content_window_drag_win.cc",
+      "zan_default_browser_win.cc",
       "zan_drm_invar_surface_win.cc",
       "zan_invar_texture_view_win.cc",
       "zan_invar_texture_view_win.h",
@@ -661,6 +665,7 @@ source_set("zan") {
     sources += [
       "zan_arc_import_safari_stub.cc",
       "zan_content_window_drag_stub.cc",
+      "zan_default_browser_posix.cc",
       "zan_drm_invar_surface_stub.cc",
       "zan_invar_view_stub.cc",
       "zan_mru_switcher_stub.cc",

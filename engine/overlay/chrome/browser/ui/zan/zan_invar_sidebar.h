@@ -25,6 +25,7 @@
 #include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_address_anchor_policy.h"
+#include "chrome/browser/ui/zan/zan_default_browser_policy.h"
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_arc_import_open_tabs_policy.h"
@@ -365,6 +366,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
                                int32_t reply_surface_id,
                                const std::string& method,
                                const std::string& params_json);
+  void RefreshDefaultBrowserStatusAsync();
 #if BUILDFLAG(IS_WIN)
   void HandleTextureInvokeJson(uint64_t req_id,
                                int32_t reply_surface_id,
@@ -464,6 +466,24 @@ class ZanInvarSidebar : public TabStripModelObserver,
                          std::string profile_id,
                          base::DictValue state);
   void RefreshUpdateStatusAsync();
+  void OnDefaultBrowserStatusLoaded(uint64_t seq,
+                                    DefaultBrowserProbeResult probe);
+  void HandleSetDefaultBrowser(int32_t reply_surface_id,
+                               uint64_t req_id,
+                               Profile* prof);
+  void OnSetDefaultBrowserFinished(uint64_t op_id,
+                                   int32_t reply_surface_id,
+                                   uint64_t expected_mount_gen,
+                                   uint64_t req_id,
+                                   DefaultBrowserProbeResult probe);
+  void OnSetDefaultBrowserTimedOut(uint64_t op_id,
+                                   int32_t reply_surface_id,
+                                   uint64_t expected_mount_gen,
+                                   uint64_t req_id);
+  void FinishSetDefaultBrowser(const DefaultBrowserSetComplete& done,
+                               int32_t reply_surface_id,
+                               uint64_t expected_mount_gen,
+                               uint64_t req_id);
   void OnUpdateStatusPollTick();
   void OnBackgroundUpdateCheckSpawned(bool spawned);
   void OnUpdateStatusLoaded(uint64_t seq, UpdateStatusInfo info);
@@ -1046,6 +1066,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool update_relaunch_in_flight_ = false;
   int update_check_poll_count_ = 0;
   UpdateStatusInfo cached_update_status_;
+  DefaultBrowserHostState default_browser_host_state_;
+  base::OneShotTimer default_browser_set_timeout_timer_;
 
   PrefChangeRegistrar toolbar_pref_;
   PrefChangeRegistrar member_toolbar_pref_;
