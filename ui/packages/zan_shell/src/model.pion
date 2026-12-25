@@ -381,6 +381,9 @@ pub struct SidebarSnapshot {
   ///| Settings' Closing the Last Window policy (`windowCloseTabPolicy`, `zan.window_close_tab_policy`):
   ///| None from an older host that does not send the field (hides the group).
   pub window_close_tab_policy : Option[String]
+  ///| OS default browser state (`defaultBrowserState`: `"default"`, `"not_default"`, `"unavailable"`),
+  ///| None when unchecked or from an older host that does not report it.
+  pub default_browser_state : Option[String]
   /// Settings' Automatic Picture-in-Picture switch: the active profile's default is Allow.
   pub auto_pip_enabled : Bool
   pub split_active : Bool
@@ -464,6 +467,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     little_zan_external_links: false,
     crash_reporting_enabled: None,
     window_close_tab_policy: None,
+    default_browser_state: None,
     auto_pip_enabled: true,
     split_active: false,
     sidebar_width: 240,
@@ -664,6 +668,22 @@ fn sj_read_window_close_policy_opt(j : SnapJson) -> Option[String] {
   if j.failed { return None }
   match j.r.read_string() {
     Ok(s) => if s == "keep_all" || s == "keep_pinned" || s == "clear_all" { Some(s) } else { None }
+    Err(e) => {
+      match e.kind {
+        json::DecodeErrorKind::Type => sj_skip(j)
+        _ => j.failed = true
+      }
+      None
+    }
+  }
+}
+
+///| A valid `defaultBrowserState` JSON string (`"default"`, `"not_default"`, `"unavailable"`),
+///| or None for anything else (older host, mistyped, or unknown value).
+fn sj_read_default_browser_state_opt(j : SnapJson) -> Option[String] {
+  if j.failed { return None }
+  match j.r.read_string() {
+    Ok(s) => if s == "default" || s == "not_default" || s == "unavailable" { Some(s) } else { None }
     Err(e) => {
       match e.kind {
         json::DecodeErrorKind::Type => sj_skip(j)
@@ -1437,6 +1457,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut little_zan_external_links = false
   let mut crash_reporting_enabled : Option[Bool] = None
   let mut window_close_tab_policy : Option[String] = None
+  let mut default_browser_state : Option[String] = None
   let mut auto_pip_enabled = true
   let mut split_active = false
   let mut sidebar_presentation = ""
@@ -1521,6 +1542,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "littleZanExternalLinks") { little_zan_external_links = sj_read_bool(j, false) }
     else if sj_key_eq(j, "crashReportingEnabled") { crash_reporting_enabled = sj_read_bool_opt(j) }
     else if sj_key_eq(j, "windowCloseTabPolicy") { window_close_tab_policy = sj_read_window_close_policy_opt(j) }
+    else if sj_key_eq(j, "defaultBrowserState") { default_browser_state = sj_read_default_browser_state_opt(j) }
     else if sj_key_eq(j, "autoPipEnabled") { auto_pip_enabled = sj_read_bool(j, true) }
     else if sj_key_eq(j, "splitActive") { split_active = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarPresentation") { sidebar_presentation = sj_read_str(j, "") }
@@ -1654,7 +1676,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     },
     boosts, boosts_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
-    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_capable, collapsed_icon_rail_pref, collapsed_icon_rail_width, library_section,
+    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, default_browser_state, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_capable, collapsed_icon_rail_pref, collapsed_icon_rail_width, library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, trailing_seam_inset, overlay, mru_switcher, omnibox_seq, omnibox_query, omnibox_matches,
@@ -2274,6 +2296,12 @@ pub struct SidebarStore {
   pub little_zan_external_links : signals::Signal[Bool]
   pub crash_reporting_enabled : signals::Signal[Option[Bool]]
   pub window_close_tab_policy : signals::Signal[Option[String]]
+  pub default_browser_state : signals::Signal[Option[String]]
+  pub default_browser_local_default : signals::Signal[Bool]
+  pub default_browser_busy : signals::Signal[Bool]
+  pub default_browser_outcome : signals::Signal[String]
+  pub default_browser_req_seq : signals::Ref[Int]
+  pub default_browser_calling : signals::Ref[Bool]
   pub auto_pip_enabled : signals::Signal[Bool]
   pub split_active : signals::Signal[Bool]
   /// The Library over the sidebar (library_view.pion): its Downloads, Spaces, Boosts and Archived Tabs.
@@ -2703,6 +2731,12 @@ pub fn SidebarStore::new(
     little_zan_external_links: signals::signal(false),
     crash_reporting_enabled: signals::signal(None),
     window_close_tab_policy: signals::signal(None),
+    default_browser_state: signals::signal(None),
+    default_browser_local_default: signals::signal(false),
+    default_browser_busy: signals::signal(false),
+    default_browser_outcome: signals::signal(""),
+    default_browser_req_seq: signals::ref_new(0),
+    default_browser_calling: signals::ref_new(false),
     auto_pip_enabled: signals::signal(true),
     split_active: signals::signal(false),
     library_open: signals::signal(false),
@@ -3048,7 +3082,7 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "overlayGlassRegion" { self.overlay_glass_asking.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "overlayGlassRegion" { self.overlay_glass_asking.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method == "setDefaultBrowser" && self.default_browser_calling.v { 0 - self.default_browser_req_seq.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
@@ -3217,6 +3251,38 @@ pub fn SidebarStore::handle_invoke_reply(
     return
   }
   if site_info_reply(self, method, origin_space_epoch, ok, payload_json) || site_info_quiet_refusal(method, ok, payload_json) {
+    return
+  }
+  if method == "setDefaultBrowser" && origin_space_epoch < 0 {
+    if 0 - origin_space_epoch != self.default_browser_req_seq.v {
+      return
+    }
+    self.default_browser_busy.set(false)
+    let parsed = json::parse(payload_json).unwrap_or(json::JsonValue::JNull)
+    if !ok {
+      let err_code = match json::obj_get(parsed, "error") {
+        Some(json::JsonValue::JStr(s)) => s
+        _ => ""
+      }
+      if err_code == "default_browser_not_allowed" {
+        self.default_browser_state.set(Some("unavailable"))
+        self.default_browser_outcome.set("")
+      } else {
+        self.default_browser_outcome.set("error")
+      }
+      return
+    }
+    let is_def = json::as_bool(json::obj_get(parsed, "isDefault").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    if is_def {
+      self.default_browser_outcome.set("")
+      if self.default_browser_state.untracked() is Some(_) {
+        self.default_browser_state.set(Some("default"))
+      } else {
+        self.default_browser_local_default.set(true)
+      }
+    } else {
+      self.default_browser_outcome.set(if ui::platform() == 3 { "windows_settings" } else { "mac_prompt" })
+    }
     return
   }
   if method.starts_with("arcImport") || method == "setDefaultBrowser" {
@@ -3628,6 +3694,14 @@ fn utf16_code_unit_len(s : String) -> Int {
   units
 }
 
+fn reset_default_browser_transient(store : SidebarStore) -> Unit {
+  store.default_browser_outcome.set("")
+  if store.default_browser_busy.untracked() {
+    store.default_browser_busy.set(false)
+  }
+  store.default_browser_req_seq.v = store.default_browser_req_seq.v + 1
+}
+
 fn SidebarStore::superseded_overlay_close(self : SidebarStore, ov : OverlayState) -> Bool {
   if ov.open || ov.seq <= 0 { return false }
   if self.popup.surface.untracked() is Some(menu) { return ov.seq < menu.generation }
@@ -3675,6 +3749,7 @@ pub fn SidebarStore::apply_overlay_only(
       reset_field_clean(self.new_space_field, "")
       reset_field_clean(self.new_folder_field, "")
       self.status_notice.set("")
+      reset_default_browser_transient(self)
       self.confirm_delete_profile_id.set("")
       self.confirm_delete_space_id.set("")
       self.confirm_delete_folder_id.set("")
@@ -3705,6 +3780,7 @@ pub fn SidebarStore::apply_overlay_only(
       if was_open {
         set_field_if_changed(self.new_folder_field, "")
       }
+      reset_default_browser_transient(self)
       self.confirm_delete_profile_id.set("")
       self.confirm_delete_space_id.set("")
       self.confirm_delete_folder_id.set("")
@@ -4660,6 +4736,14 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.little_zan_external_links.set(snap.little_zan_external_links)
   self.crash_reporting_enabled.set(snap.crash_reporting_enabled)
   self.window_close_tab_policy.set(snap.window_close_tab_policy)
+  self.default_browser_state.set(snap.default_browser_state)
+  if snap.default_browser_state is Some(dbs) {
+    self.default_browser_local_default.set(false)
+    if dbs == "default" {
+      self.default_browser_outcome.set("")
+      self.default_browser_busy.set(false)
+    }
+  }
   self.auto_pip_enabled.set(snap.auto_pip_enabled)
   self.split_active.set(snap.split_active)
   if snap.extensions != self.extensions.untracked() {
@@ -4733,6 +4817,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     reset_field_clean(self.new_space_field, "")
     reset_field_clean(self.new_folder_field, "")
     self.status_notice.set("")
+    reset_default_browser_transient(self)
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.confirm_delete_folder_id.set("")
@@ -4758,6 +4843,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     reset_field_clean(self.new_space_field, "")
     reset_field_clean(self.new_folder_field, "")
     self.status_notice.set("")
+    reset_default_browser_transient(self)
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.confirm_delete_folder_id.set("")
@@ -4778,6 +4864,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     if was_open {
       set_field_if_changed(self.new_folder_field, "")
     }
+    reset_default_browser_transient(self)
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.confirm_delete_folder_id.set("")

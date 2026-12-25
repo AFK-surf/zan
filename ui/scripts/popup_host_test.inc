@@ -242,6 +242,7 @@ struct ZanOverlayWidget {
   void HideIfFocusMovedToBrowser(uint64_t) {}
   void FocusInvarSurface(bool) {}
   void KickVsyncPump() {}
+  void MaybeRefreshDefaultBrowserStatus() {}
   base::Value HandlePopup(const std::string&, const base::DictValue&, PopupSurface, const PopupOrigin&, const gfx::Rect&, const gfx::Point&);
   bool ClosePopup(const std::string&, bool = false);
   void DismissPopup();

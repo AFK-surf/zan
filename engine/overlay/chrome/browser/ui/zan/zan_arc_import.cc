@@ -718,8 +718,6 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
     else std::move(start).Run();
   } else if (method == "arcImportExtensions") {
     QueueExtensions(params, profile, std::move(reply));
-  } else if (method == "setDefaultBrowser") {
-    SetDefaultBrowser(std::move(reply));
   } else if (method == "arcImportOpenFullDiskAccess") {
     const bool opened = OpenSafariFullDiskAccessSettings();
     std::move(reply).Run(opened, base::Value(base::DictValue().Set("opened", opened)));

@@ -28,8 +28,8 @@
 #include "chrome/browser/history/history_service_factory.h"
 #include "chrome/browser/history/top_sites_factory.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/shell_integration.h"
 #include "chrome/browser/ui/zan/zan_arc_import.h"
+#include "chrome/browser/ui/zan/zan_default_browser_platform.h"
 #include "chrome/browser/ui/zan/zan_arc_import_autofill.h"
 #include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extdata.h"
@@ -568,7 +568,7 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     result.Set("extensionDataAvailable", false);
     result.Set("extensions", base::ListValue());
     result.Set("platform", kPlatform);
-    result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
+    result.Set("isDefaultBrowser", ProbeDefaultBrowserBlocking() == DefaultBrowserProbeResult::kIsDefault);
     return result;
   }
   if (arc::IsSafariFamily(source)) {
@@ -602,7 +602,7 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     result.Set("sitePermissions", 0);
     result.Set("extensions", base::ListValue());
     result.Set("platform", kPlatform);
-    result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
+    result.Set("isDefaultBrowser", ProbeDefaultBrowserBlocking() == DefaultBrowserProbeResult::kIsDefault);
     return result;
   }
   const base::FilePath user_data = SourceUserDataDir(source, root);
@@ -668,7 +668,7 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   }
   result.Set("extensions", std::move(extensions));
   result.Set("platform", kPlatform);
-  result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
+  result.Set("isDefaultBrowser", ProbeDefaultBrowserBlocking() == DefaultBrowserProbeResult::kIsDefault);
   return result;
 }
 
@@ -1048,21 +1048,6 @@ void ZanArcImport::OnExtensionDataCopied(base::WeakPtr<Profile> profile_weak,
   if (!summary.error.empty()) out.Set("extensionDataError", summary.error);
   if (!summary.idb_error.empty()) out.Set("extensionDataIdbError", summary.idb_error);
   std::move(reply).Run(true, base::Value(std::move(out)));
-}
-
-void ZanArcImport::SetDefaultBrowser(ReplyCallback reply) {
-  // (Windows 10+ opens its Default apps settings: the answer is the state once that returns)
-  base::MakeRefCounted<shell_integration::DefaultBrowserWorker>()->StartSetAsDefault(base::BindOnce(
-      [](ReplyCallback reply, shell_integration::DefaultWebClientState state) {
-        const bool known = state == shell_integration::IS_DEFAULT || state == shell_integration::NOT_DEFAULT ||
-                           state == shell_integration::OTHER_MODE_IS_DEFAULT;
-        base::DictValue result;
-        result.Set("ok", known);
-        result.Set("isDefault", state == shell_integration::IS_DEFAULT);
-        if (!known) result.Set("error", "default_browser_unknown");
-        std::move(reply).Run(known, base::Value(std::move(result)));
-      },
-      std::move(reply)));
 }
 
 }  // namespace zan

@@ -51,6 +51,7 @@
 #include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/browser/sessions/session_restore.h"
 #include "chrome/browser/sessions/tab_restore_service_factory.h"
+#include "chrome/browser/shell_integration.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_live_tab_context.h"
 #include "chrome/browser/ui/browser_tabrestore.h"
@@ -70,6 +71,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_boost_manager.h"
 #include "chrome/browser/ui/zan/zan_crash_config.h"
+#include "chrome/browser/ui/zan/zan_default_browser_platform.h"
 #include "chrome/browser/ui/zan/zan_download_flight_policy.h"
 #include "chrome/browser/ui/zan/zan_download_flight_widget.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
@@ -121,6 +123,7 @@
 #include "chrome/browser/ui/zan/zan_window_close_policy.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "chrome/common/chrome_paths.h"
+#include "chrome/common/pref_names.h"
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 #include "components/crash/core/app/crashpad.h"
 #endif
@@ -2953,6 +2956,7 @@ bool ZanInvarSidebar::Init() {
   SyncDownloadObserver();
   SyncBoostManager();
   RefreshUpdateStatusAsync();
+  RefreshDefaultBrowserStatusAsync();
   startup_update_refresh_timer_.Start(
       FROM_HERE, base::Seconds(25),
       base::BindOnce(&ZanInvarSidebar::RefreshUpdateStatusAsync,
@@ -5164,11 +5168,16 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "setDefaultBrowser") {
+    HandleSetDefaultBrowser(reply_surface_id, req_id,
+                            active_browser->GetProfile());
+    return;
+  }
+
   if (method == "arcImportScan" || method == "arcImportPick" ||
       method == "arcImportRun" || method == "arcImportDismiss" ||
       method == "arcImportExtensions" ||
-      method == "arcImportOpenFullDiskAccess" ||
-      method == "setDefaultBrowser") {
+      method == "arcImportOpenFullDiskAccess") {
     // Looking only reads Arc; importing and putting away need the store read.
     Profile* prof = active_browser->GetProfile();
     const std::string pid = ProfileIdFor(prof);
@@ -6097,6 +6106,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     if (ok) {
       if (intent_copy == "settings") {
         RefreshUpdateStatusAsync();
+        RefreshDefaultBrowserStatusAsync();
       }
       const uint64_t boost_profile_revision = profile_revision_;
       const std::string boost_profile_id =
@@ -8264,6 +8274,144 @@ void ZanInvarSidebar::RefreshUpdateStatusAsync() {
       base::BindOnce(&ReadUpdateStatusBlocking, user_data_dir, exe_dir),
       base::BindOnce(&ZanInvarSidebar::OnUpdateStatusLoaded,
                      weak_factory_.GetWeakPtr(), seq));
+}
+
+namespace {
+
+constexpr base::TimeDelta kDefaultBrowserSetTimeout = base::Seconds(15);
+
+bool CanSetDefaultBrowserAllowed() {
+  if (!shell_integration::CanSetAsDefaultBrowser()) {
+    return false;
+  }
+  const PrefService* local_state =
+      g_browser_process ? g_browser_process->local_state() : nullptr;
+  if (local_state) {
+    if (const PrefService::Preference* pref =
+            local_state->FindPreference(prefs::kDefaultBrowserSettingEnabled);
+        pref && pref->IsManaged() && pref->GetValue()->is_bool() &&
+        !pref->GetValue()->GetBool()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+base::DictValue DefaultBrowserOutcomeToDict(
+    const DefaultBrowserSetOutcome& outcome) {
+  base::DictValue result;
+  result.Set("ok", outcome.ok);
+  result.Set("isDefault", outcome.is_default);
+  if (!outcome.error.empty()) {
+    result.Set("error", std::string(outcome.error));
+  }
+  return result;
+}
+
+}  // namespace
+
+void ZanInvarSidebar::RefreshDefaultBrowserStatusAsync() {
+  const DefaultBrowserCheckBegin begin =
+      default_browser_host_state_.BeginCheck(CanSetDefaultBrowserAllowed());
+  if (begin.snapshot_dirty) {
+    ScheduleCoalescedSnapshot();
+  }
+  if (!begin.should_dispatch) {
+    return;
+  }
+  if (!StartDefaultBrowserCheck(base::BindOnce(
+          &ZanInvarSidebar::OnDefaultBrowserStatusLoaded,
+          weak_factory_.GetWeakPtr(), begin.seq))) {
+    OnDefaultBrowserStatusLoaded(begin.seq,
+                                 DefaultBrowserProbeResult::kUnknown);
+  }
+}
+
+void ZanInvarSidebar::OnDefaultBrowserStatusLoaded(
+    uint64_t seq,
+    DefaultBrowserProbeResult probe) {
+  const DefaultBrowserCheckComplete done =
+      default_browser_host_state_.CompleteCheck(seq, probe,
+                                                CanSetDefaultBrowserAllowed());
+  if (done.snapshot_dirty) {
+    ScheduleCoalescedSnapshot();
+  }
+}
+
+void ZanInvarSidebar::HandleSetDefaultBrowser(int32_t reply_surface_id,
+                                              uint64_t req_id,
+                                              Profile* prof) {
+  if (!g_browser_process || g_browser_process->IsShuttingDown() || !prof ||
+      prof->ShutdownStarted() || prof->IsOffTheRecord() ||
+      prof->IsGuestSession()) {
+    Reply(reply_surface_id, req_id, false, base::Value("profile_not_ready"));
+    return;
+  }
+  const DefaultBrowserSetBegin begin =
+      default_browser_host_state_.BeginSet(CanSetDefaultBrowserAllowed());
+  if (begin.snapshot_dirty) {
+    ScheduleCoalescedSnapshot();
+  }
+  if (begin.kind != DefaultBrowserSetStartKind::kStarted) {
+    Reply(reply_surface_id, req_id, begin.outcome.ok,
+          base::Value(DefaultBrowserOutcomeToDict(begin.outcome)));
+    return;
+  }
+
+  const uint64_t expected_mount_gen = mount_gen_;
+  default_browser_set_timeout_timer_.Start(
+      FROM_HERE, kDefaultBrowserSetTimeout,
+      base::BindOnce(&ZanInvarSidebar::OnSetDefaultBrowserTimedOut,
+                     weak_factory_.GetWeakPtr(), begin.op_id, reply_surface_id,
+                     expected_mount_gen, req_id));
+  if (!StartDefaultBrowserSet(base::BindOnce(
+          &ZanInvarSidebar::OnSetDefaultBrowserFinished,
+          weak_factory_.GetWeakPtr(), begin.op_id, reply_surface_id,
+          expected_mount_gen, req_id))) {
+    OnSetDefaultBrowserTimedOut(begin.op_id, reply_surface_id,
+                                expected_mount_gen, req_id);
+  }
+}
+
+void ZanInvarSidebar::OnSetDefaultBrowserFinished(
+    uint64_t op_id,
+    int32_t reply_surface_id,
+    uint64_t expected_mount_gen,
+    uint64_t req_id,
+    DefaultBrowserProbeResult probe) {
+  const DefaultBrowserSetComplete done =
+      default_browser_host_state_.CompleteSet(op_id, probe,
+                                              CanSetDefaultBrowserAllowed());
+  FinishSetDefaultBrowser(done, reply_surface_id, expected_mount_gen, req_id);
+}
+
+void ZanInvarSidebar::OnSetDefaultBrowserTimedOut(uint64_t op_id,
+                                                  int32_t reply_surface_id,
+                                                  uint64_t expected_mount_gen,
+                                                  uint64_t req_id) {
+  const DefaultBrowserSetComplete done = default_browser_host_state_.TimeoutSet(
+      op_id, CanSetDefaultBrowserAllowed());
+  FinishSetDefaultBrowser(done, reply_surface_id, expected_mount_gen, req_id);
+}
+
+void ZanInvarSidebar::FinishSetDefaultBrowser(
+    const DefaultBrowserSetComplete& done,
+    int32_t reply_surface_id,
+    uint64_t expected_mount_gen,
+    uint64_t req_id) {
+  if (!done.accepted) {
+    return;
+  }
+  default_browser_set_timeout_timer_.Stop();
+  if (done.snapshot_dirty) {
+    ScheduleCoalescedSnapshot();
+  }
+  base::WeakPtr<ZanInvarSidebar> weak_self = weak_factory_.GetWeakPtr();
+  ReplyForMount(reply_surface_id, expected_mount_gen, req_id, done.outcome.ok,
+                base::Value(DefaultBrowserOutcomeToDict(done.outcome)));
+  if (weak_self && done.should_refresh) {
+    weak_self->RefreshDefaultBrowserStatusAsync();
+  }
 }
 
 void ZanInvarSidebar::OnUpdateStatusPollTick() {
@@ -10935,6 +11083,11 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
                    : WindowCloseTabPolicy::kKeepAll)));
   snap.Set("autoPipEnabled",
            GetAutoPipDefaultEnabled(active ? active->GetProfile() : nullptr));
+  if (const std::string_view db_wire =
+          DefaultBrowserStateToWire(default_browser_host_state_.cached_state);
+      !db_wire.empty()) {
+    snap.Set("defaultBrowserState", std::string(db_wire));
+  }
   snap.Set("topToolbarRequiresOwnWindow", GetActiveBrowser() != browser_);
   if (shell_view_) {
     const char* presentation =

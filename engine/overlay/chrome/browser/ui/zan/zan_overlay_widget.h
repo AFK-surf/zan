@@ -178,6 +178,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void OnWidgetShowStateChanged(views::Widget* widget) override;
 #endif
   void KickVsyncPump();
+  void MaybeRefreshDefaultBrowserStatus();
   bool BeginRemoteFrameCloak(ZanInvarLoader* loader);
   void ScheduleRemoteFrameUncloak();
   void EndRemoteFrameCloak();

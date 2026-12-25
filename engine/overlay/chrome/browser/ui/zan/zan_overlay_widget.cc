@@ -21,6 +21,7 @@
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/zan/zan_default_browser_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_mru_switcher.h"
@@ -218,6 +219,16 @@ void ZanOverlayWidget::SetInvarSidebar(ZanInvarSidebar* sidebar) {
     DestroyWidget();
   }
   invar_sidebar_ = sidebar;
+}
+
+void ZanOverlayWidget::MaybeRefreshDefaultBrowserStatus() {
+  if (!invar_sidebar_) {
+    return;
+  }
+  const std::string* intent = last_overlay_request_.FindString("intent");
+  if (intent && ShouldRefreshDefaultBrowserOnOverlayIntent(*intent)) {
+    invar_sidebar_->RefreshDefaultBrowserStatusAsync();
+  }
 }
 
 bool ZanOverlayWidget::CanPushOmniboxDelta() const {
@@ -953,6 +964,7 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
 
   if (!lifecycle || revision != root_revision_)
     return false;
+  MaybeRefreshDefaultBrowserStatus();
   if (IsFloatingBoost()) {
     floating_boost_profile_id_ = invar_sidebar_->GetActiveProfileId();
   } else {
@@ -2240,6 +2252,7 @@ void ZanOverlayWidget::OnWidgetActivationChanged(views::Widget* widget,
     return;
   }
   if (widget == widget_.get() && active) {
+    MaybeRefreshDefaultBrowserStatus();
     base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
     views::Widget* const target_widget = widget_.get();
     const uint64_t saved_revision = root_revision_;
@@ -2281,6 +2294,9 @@ void ZanOverlayWidget::OnWidgetActivationChanged(views::Widget* widget,
     }
   }
   const bool browser_activated = (widget == browser_widget_ && active);
+  if (browser_activated) {
+    MaybeRefreshDefaultBrowserStatus();
+  }
   if (!overlay_deactivated && !browser_activated) {
     return;
   }
