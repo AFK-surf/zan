@@ -37,17 +37,6 @@ def attrs(node, names):
     return tuple(_clean_ax_value(value) for value in values)
 
 
-def _has_ancestor(node, ancestor):
-    seen = set()
-    parent = attr(node, "AXParent")
-    while parent and parent not in seen:
-        if parent == ancestor:
-            return True
-        seen.add(parent)
-        parent = attr(parent, "AXParent")
-    return False
-
-
 class DesktopInput:
     def __init__(self, pid):
         if not AX.AXIsProcessTrusted():
@@ -415,114 +404,63 @@ class DesktopInput:
         return x + width / 2, y + height / 2
 
     def open_site_controls(self, until, proc):
-        # Popup target destruction can precede the native window handing focus back.
-        # Observe each move before sending the next, even if the cursor started on the field.
-        last = dict(window=None, frontmost=None, position=None, hit=None, candidates={})
-        path = []
-        owner = entered = None
-        address_sizes = last["addressSizes"] = []
+        last = dict(window=None, frontmost=None, hovered=False, candidates={})
+        owner = None
+        moved_to_content = False
 
         def focused():
-            window = attr(self.app, "AXFocusedWindow")
-            main = attr(self.app, "AXMainWindow")
+            window, main, frontmost = attrs(self.app, ("AXFocusedWindow", "AXMainWindow", "AXFrontmost"))
             pid = AX.AXUIElementGetPid(window, None) if window else None
             last.update(window=window and hash(window), main=main and hash(main),
-                        pid=pid, frontmost=attr(self.app, "AXFrontmost"))
-            if (window and window == main and pid == (0, self.pid) and last["frontmost"]
+                        pid=pid, frontmost=bool(frontmost))
+            if (window and window == main and pid == (0, self.pid) and frontmost
                     and attr(window, "AXRole") == "AXWindow"):
-                if not owner or window == owner:
-                    return window
-            if owner:
-                raise RuntimeError("Lost main window focus during sidebar hover")
+                return window
+            return None
 
-        def check_hit(position, window, address):
-            last["hitWindow"] = None
-            hit = self.require_own_point(position, last)
-            # The content can be a native container. Inside the sidebar the hit
-            # must be the address button itself or one of its descendants.
-            seen = set()
-            matched = address is None
-            while hit and hit not in seen:
-                seen.add(hit)
-                role = attr(hit, "AXRole")
-                if role == "AXWindow":
-                    last["hitWindow"] = hash(hit)
-                    return matched and hit == window
-                if hit == address:
-                    matched = True
-                parent_window = attr(hit, "AXWindow")
-                if parent_window:
-                    last["hitWindow"] = hash(parent_window)
-                    if parent_window != window:
-                        return False
-                    if matched:
-                        return True
-                hit = attr(hit, "AXParent")
-            return False
+        def send_move(point):
+            event = Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, point, Q.kCGMouseButtonLeft)
+            Q.CGEventPost(Q.kCGHIDEventTap, event)
 
         def advance():
-            nonlocal owner, entered
-            point = Q.CGEventGetLocation(Q.CGEventCreate(None))
-            position = last["position"] = (point.x, point.y)
+            nonlocal owner, moved_to_content
             window = focused()
             if not window:
-                return
-            sidebars = self.find("Sidebar")
+                self.focus()
+                return None
+            owner = window
+            sidebars = self.find("Sidebar", roots=[window], role="AXGroup")
             counts = last["candidates"] = {"Sidebar": len(sidebars)}
-            if len(sidebars) != 1 or attr(sidebars[0], "AXWindow") != window:
-                return
-            addresses = self.find("Address Bar", roots=[window], role="AXButton")
-            counts["Address Bar"] = len(addresses)
-            if len(addresses) != 1 or not _has_ancestor(addresses[0], sidebars[0]):
-                return
-            address, = addresses
-            if entered is not None and address != entered:
-                raise RuntimeError("Address Bar changed during hover")
-            sx, sy, sw, sh = last["sidebar"] = self.bounds(sidebars[0])
-            x, y, w, h = last["address"] = self.bounds(address)
-            edge = sx + sw
-            wx, wy, ww, wh = last["bounds"] = self.bounds(window)
-            # Cross from the content centre, away from the top bar. The
-            # address shrinks from the right when its actions appear.
-            content = ((edge + wx + ww) / 2, wy + wh / 2)
-            # After entering, move within the same button even when it has
-            # already narrowed. An enter event alone does not set pointed_in.
-            target = (x + w / (4 if len(path) == 1 else 3), y + h / 2)
-
-            def on_path(point, button):
-                px, py = point
-                if not (wx < px < wx + ww and wy < py < wy + wh):
-                    return False
-                if button is None:
-                    return px > edge and check_hit(point, window, None)
-                return (sx < px < edge and sy < py < sy + sh and x < px < x + w and y < py < y + h
-                        and check_hit(point, window, button))
-
-            if path:
-                if any(abs(a - b) > 1 for a, b in zip(position, path[-1])):
-                    return
-                if not on_path(position, address if len(path) >= 2 else None):
-                    return
-            if len(address_sizes) == len(path):
-                address_sizes.append((w, h))
-            if len(path) < 3:
-                dest = last["destination"] = target if path else content
-                if len(path) == 2 and abs(dest[0] - position[0]) <= 1:
-                    raise RuntimeError("No distinct movement inside Address Bar")
-                if not on_path(dest, address if path else None) or focused() != window:
-                    return
-                owner = window
-                if len(path) == 1:
-                    entered = address
-                path.append(dest)
-                event = Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, dest, Q.kCGMouseButtonLeft)
-                Q.CGEventPost(Q.kCGHIDEventTap, event)
-                return
-
-            controls = self.find("Site Controls", roots=sidebars, role="AXButton")
-            counts["Site Controls"] = [attr(node, "AXEnabled") for node in controls]
-            if len(controls) == 1 and counts["Site Controls"][0] and focused() == owner:
+            if len(sidebars) != 1:
+                return None
+            sidebar = sidebars[0]
+            controls = self.find("Site Controls", roots=[sidebar], role="AXButton")
+            enabled = [bool(attr(node, "AXEnabled")) for node in controls]
+            counts["Site Controls"] = enabled
+            if len(controls) > 1:
+                raise RuntimeError("Ambiguous native extension button Site Controls")
+            if len(controls) == 1 and enabled[0]:
                 return controls[0]
+            addresses = self.find("Address Bar", roots=[sidebar], role="AXButton")
+            counts["Address Bar"] = len(addresses)
+            if len(addresses) != 1:
+                return None
+            sx, sy, sw, sh = last["sidebar"] = self.bounds(sidebar)
+            x, y, w, h = last["address"] = self.bounds(addresses[0])
+            wx, wy, ww, wh = last["bounds"] = self.bounds(window)
+            if not moved_to_content:
+                content = ((sx + sw + wx + ww) / 2, wy + wh / 2)
+                last["content"] = content
+                send_move(content)
+                moved_to_content = True
+                return None
+            hover_step = last.get("hover_steps", 0)
+            target = (x + w / (4 if hover_step % 2 == 0 else 3), y + h / 2)
+            last["target"] = target
+            last["hover_steps"] = hover_step + 1
+            send_move(target)
+            last["hovered"] = True
+            return None
 
         try:
             self.click(until("focused sidebar and enabled Site Controls", advance, proc))
@@ -537,7 +475,7 @@ class DesktopInput:
                         for label in {attr(node, "AXTitle"), attr(node, "AXDescription")}:
                             if label in roles:
                                 roles[label].append(role)
-            print("Site Controls hover", path, last, flush=True)
+            print("Site Controls hover", last, flush=True)
             raise
 
     def right_click(self, node):

@@ -332,7 +332,7 @@ class Stage1BehaviorContractsTest(unittest.TestCase):
                 return Path("/tmp/swapped")
             return _swap
 
-        for plat, expect_e2e in (("darwin", True), ("win32", False)):
+        for plat in ("darwin", "win32"):
             events.clear()
             with mock.patch.object(profiles.sys, "platform", plat), \
                     mock.patch.object(profiles, "check_profiles", fake_check_profiles), \
@@ -347,7 +347,7 @@ class Stage1BehaviorContractsTest(unittest.TestCase):
                 profiles.run_ci_suites(Path("/tmp/app"), Path("/tmp/ui"), Path("/tmp/trace"))
                 self.assertFalse(profiles.TRACE.enabled)
             self.assertEqual(events, [
-                ("profiles", False, True, expect_e2e, Path("/tmp/app"), Path("/tmp/ui")),
+                ("profiles", False, True, True, Path("/tmp/app"), Path("/tmp/ui")),
                 ("sidebar", False, Path("/tmp/app"), Path("/tmp/ui")),
                 ("layout", False, Path("/tmp/app"), Path("/tmp/ui")),
                 (f"swap:{plat}", False, Path("/tmp/app"), Path("/tmp/trace")),
@@ -737,11 +737,17 @@ class InitialProfileNameAndFastDeleteTest(unittest.TestCase):
                 mock.patch.object(profiles.time, "sleep"):
             profiles.case_delete(browser, wait_disk=False)
         self.assertEqual(catalog_calls, [])
-        browser.click.assert_any_call("Delete Profile " + profiles.RENAMED, invoke=True, witness=None)
+        browser.click.assert_any_call(
+            "Delete Profile " + profiles.RENAMED,
+            invoke=True,
+            witness=None,
+            control_type="Button",
+        )
         browser.click.assert_any_call(
             "Confirm Delete Profile " + profiles.RENAMED,
             invoke=True,
             witness=("case_delete", "settings-delete"),
+            control_type="Button",
         )
         browser.check.assert_called_once_with("delete")
 
@@ -1094,7 +1100,7 @@ class RecoveryOverlapAndMacAxTest(unittest.TestCase):
             session_recovery.verify_recovery("zan", "lib", lambda *a: None)
         self.assertEqual(called, [("enter", "zan", "lib"), "finish"])
 
-    def test_mac_open_site_controls_dedupes_ax_walks_and_preserves_invariants(self):
+    def test_mac_open_site_controls_hovers_and_clicks_enabled_button(self):
         import types
 
         class FakeNode:
@@ -1105,20 +1111,23 @@ class RecoveryOverlapAndMacAxTest(unittest.TestCase):
             def __repr__(self):
                 return f"FakeNode({self.name})"
 
+        posted = []
+        clicked = []
+
+        def fake_copy_multi(node, names, _flags, _out):
+            return (0, [node.attrs.get(name) for name in names])
+
         fake_ax = types.SimpleNamespace(
             AXUIElementCopyAttributeValue=lambda node, attr_name, _out: (
                 (0, node.attrs[attr_name]) if attr_name in node.attrs else (-25212, None)
             ),
+            AXUIElementCopyMultipleAttributeValues=fake_copy_multi,
             AXUIElementGetPid=lambda node, _out: (0, node.attrs.get("_pid", 123)),
-            AXUIElementPerformAction=lambda node, action: 0,
-            AXUIElementCreateSystemWide=lambda: "sys",
-            AXUIElementCopyElementAtPosition=lambda *a: (0, a[0]),
+            AXUIElementPerformAction=lambda node, action: (clicked.append((node.name, action)), 0)[1],
         )
         fake_q = types.SimpleNamespace(
-            CGEventCreate=lambda _src: "evt",
-            CGEventGetLocation=lambda _evt: types.SimpleNamespace(x=10.0, y=10.0),
-            CGEventCreateMouseEvent=lambda *a: ("mouse", a),
-            CGEventPost=lambda *a: None,
+            CGEventCreateMouseEvent=lambda _src, kind, point, btn: (kind, point, btn),
+            CGEventPost=lambda _tap, evt: posted.append(evt),
             kCGHIDEventTap=0,
             kCGEventMouseMoved=5,
             kCGMouseButtonLeft=0,
@@ -1127,62 +1136,73 @@ class RecoveryOverlapAndMacAxTest(unittest.TestCase):
             sys.modules.pop("mac", None)
             import mac
 
-            def run_tick(sidebar_node, addr_node, window_node, other_window_node=None):
-                desktop = mac.DesktopInput.__new__(mac.DesktopInput)
-                desktop.pid = 123
-                desktop.app = FakeNode("app", {"AXFocusedWindow": window_node, "AXMainWindow": window_node, "AXFrontmost": True})
-                calls = []
-                bounds_calls = []
-
-                def fake_find(label, *, roots=None, role=None):
-                    calls.append((label, roots, role))
-                    if label == "Sidebar":
-                        return [sidebar_node] if sidebar_node is not None else []
-                    if label == "Address Bar":
-                        return [addr_node] if addr_node is not None else []
-                    return []
-
-                desktop.find = fake_find
-                desktop.bounds = lambda n: (bounds_calls.append(n.name), (0, 0, 200, 100))[1]
-                desktop.require_own_point = lambda pos, last=None: window_node
-
-                def run_until(_label, fn, _proc):
-                    fn()
-
-                desktop.open_site_controls(run_until, None)
-                return calls, bounds_calls
-
             win = FakeNode("win", {"AXRole": "AXWindow", "_pid": 123})
-            other_win = FakeNode("other", {"AXRole": "AXWindow", "_pid": 123})
-            sidebar = FakeNode("sidebar", {"AXWindow": win, "AXParent": win})
-            container = FakeNode("container", {"AXParent": sidebar})
-            addr = FakeNode("addr", {"AXParent": container, "AXWindow": win})
+            sidebar = FakeNode("sidebar", {"AXRole": "AXGroup", "_pid": 123})
+            addr = FakeNode("addr", {"AXRole": "AXButton", "_pid": 123})
+            site_btn = FakeNode("site_btn", {"AXRole": "AXButton", "AXEnabled": True, "_pid": 123})
 
-            # Valid hierarchy: strictly 2 find() walks (Sidebar global + Address Bar in [window]).
-            calls, bounds_calls = run_tick(sidebar, addr, win)
-            self.assertEqual(calls, [("Sidebar", None, None), ("Address Bar", [win], "AXButton")])
-            self.assertIn("sidebar", bounds_calls)
-            self.assertIn("addr", bounds_calls)
+            # Case 1: Site Controls not yet visible -> tick 1 moves to content, tick 2 moves to x+w/4,
+            # tick 3 moves to x+w/3 (alternating displacement), tick 4 clicks Site Controls once enabled.
+            posted.clear()
+            clicked.clear()
+            desktop = mac.DesktopInput.__new__(mac.DesktopInput)
+            desktop.pid = 123
+            desktop.app = FakeNode("app", {"AXFocusedWindow": win, "AXMainWindow": win, "AXFrontmost": True})
+            desktop.focus = lambda: True
+            bounds_map = {"win": (0, 0, 1000, 640), "sidebar": (0, 0, 240, 640), "addr": (12, 40, 210, 32)}
+            desktop.bounds = lambda n: bounds_map[n.name]
 
-            # Sidebar owned by another window: rejected without querying Address Bar or bounds.
-            bad_sidebar = FakeNode("bad_sidebar", {"AXWindow": other_win, "AXParent": other_win})
-            calls, bounds_calls = run_tick(bad_sidebar, addr, win)
-            self.assertEqual(calls, [("Sidebar", None, None)])
-            self.assertEqual(bounds_calls, [])
+            def fake_find_hover(label, *, roots=None, role=None):
+                if label == "Sidebar" and roots == [win] and role == "AXGroup":
+                    return [sidebar]
+                if label == "Address Bar" and roots == [sidebar] and role == "AXButton":
+                    return [addr]
+                if label == "Site Controls" and roots == [sidebar] and role == "AXButton":
+                    return [site_btn] if len(posted) >= 3 else []
+                return []
 
-            # Address Bar in window but outside sidebar: rejected before bounds.
-            orphan_addr = FakeNode("orphan_addr", {"AXParent": win, "AXWindow": win})
-            calls, bounds_calls = run_tick(sidebar, orphan_addr, win)
-            self.assertEqual(calls, [("Sidebar", None, None), ("Address Bar", [win], "AXButton")])
-            self.assertEqual(bounds_calls, [])
+            desktop.find = fake_find_hover
 
-            # Cycle in AXParent terminates cleanly and returns False.
-            cyc_a = FakeNode("cyc_a", {})
-            cyc_b = FakeNode("cyc_b", {"AXParent": cyc_a})
-            cyc_a.attrs["AXParent"] = cyc_b
-            self.assertFalse(mac._has_ancestor(cyc_a, sidebar))
-            self.assertTrue(mac._has_ancestor(addr, sidebar))
-            self.assertFalse(mac._has_ancestor(sidebar, sidebar))
+            def run_until(_label, fn, _proc):
+                for _ in range(6):
+                    res = fn()
+                    if res is not None:
+                        return res
+                raise RuntimeError("timed out")
+
+            desktop.open_site_controls(run_until, None)
+            self.assertEqual(len(posted), 3)
+            # Tick 1: content area (x > sidebar right edge 240).
+            self.assertGreater(posted[0][1][0], 240)
+            # Tick 2 & 3: inside Address Bar, alternating x + w/4 and x + w/3.
+            self.assertAlmostEqual(posted[1][1][0], 12 + 210 / 4)
+            self.assertAlmostEqual(posted[2][1][0], 12 + 210 / 3)
+            self.assertNotEqual(posted[1][1][0], posted[2][1][0])
+            self.assertEqual(clicked, [("site_btn", "AXPress")])
+
+            # Case 2: Site Controls already visible & enabled -> clicks directly without sending mouse moves.
+            posted.clear()
+            clicked.clear()
+
+            def fake_find_ready(label, *, roots=None, role=None):
+                if label == "Sidebar" and roots == [win] and role == "AXGroup":
+                    return [sidebar]
+                if label == "Site Controls" and roots == [sidebar] and role == "AXButton":
+                    return [site_btn]
+                return []
+
+            desktop.find = fake_find_ready
+            desktop.open_site_controls(run_until, None)
+            self.assertEqual(posted, [])
+            self.assertEqual(clicked, [("site_btn", "AXPress")])
+
+            # Case 3: Ambiguous Site Controls raises immediately.
+            desktop.find = lambda label, *, roots=None, role=None: (
+                [sidebar] if label == "Sidebar" else [site_btn, site_btn] if label == "Site Controls" else []
+            )
+            desktop.nodes = lambda _roots: []
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+                desktop.open_site_controls(run_until, None)
 
     def test_space_is_pressed_only_once_the_page_has_painted(self):
         import address_search
@@ -1233,6 +1253,350 @@ class RecoveryOverlapAndMacAxTest(unittest.TestCase):
 
         win_src = (Path(__file__).resolve().parent / "real_browser" / "windows.py").read_text(encoding="utf-8")
         self.assertIn("def require_remote(self):\n        return self._require_remote", win_src)
+
+
+class DebrittleAndReportAllTest(unittest.TestCase):
+    """Offline tests for non-fail-fast run_ci_suites, debrittled guards, control-type scoping, and settings_local."""
+
+    def test_run_ci_suites_runs_all_phases_and_aggregates_failures(self):
+        import io
+        from contextlib import redirect_stdout
+
+        ran = []
+
+        def fake_profiles(b, lib, *, include_multiselect=False, include_e2e=False):
+            ran.append(("profiles", profiles.TRACE.enabled, include_e2e))
+            if not profiles.TRACE.enabled:
+                raise RuntimeError("profiles boom")
+
+        def fake_sidebar(b, lib):
+            ran.append(("sidebar", profiles.TRACE.enabled))
+
+        def fake_layout(b, lib):
+            ran.append(("layout", profiles.TRACE.enabled))
+            raise ValueError("layout boom")
+
+        buf = io.StringIO()
+        with mock.patch.object(profiles.sys, "platform", "darwin"), \
+                mock.patch.object(profiles, "check_profiles", fake_profiles), \
+                mock.patch.object(profiles, "check_sidebar_actions", fake_sidebar), \
+                mock.patch.object(profiles, "layout_cases", fake_layout), \
+                mock.patch.object(profiles.mac_candidate, "swap_libraries", lambda b, t: Path("/tmp/swapped")), \
+                mock.patch.object(profiles.TRACE, "configure",
+                                  side_effect=lambda on: setattr(profiles.TRACE, "enabled", bool(on))), \
+                mock.patch.object(profiles.traceback, "print_exc"), \
+                redirect_stdout(buf):
+            profiles.TRACE.enabled = False
+            with self.assertRaises(RuntimeError) as ctx:
+                profiles.run_ci_suites(Path("/tmp/app"), Path("/tmp/ui"), Path("/tmp/trace"))
+            self.assertFalse(profiles.TRACE.enabled)
+
+        self.assertEqual(ran, [
+            ("profiles", False, True),
+            ("sidebar", False),
+            ("layout", False),
+            ("profiles", True, False),
+        ])
+        msg = str(ctx.exception)
+        self.assertIn("Run profiles: profiles boom", msg)
+        self.assertIn("Run layout: layout boom", msg)
+        out = buf.getvalue()
+        self.assertIn("::error::[phase=Run profiles] profiles boom", out)
+        self.assertIn("::error::[phase=Run layout] layout boom", out)
+        self.assertIn("[timing] suites_total ", out)
+
+    def test_multiselect_mac_guard_allows_same_window_overlay_and_rejects_foreign_unfocused_disabled(self):
+        import multiselect
+        import types
+
+        win = object()
+        other_win = object()
+        btn = object()
+        overlay_hit = object()
+
+        state = {"hit_err": 0, "hit": overlay_hit, "hit_pid": 42, "focused": win, "enabled": True}
+
+        driver = multiselect.Mac.__new__(multiselect.Mac)
+        driver.d = types.SimpleNamespace(pid=42, bounds=lambda _w: (0, 0, 800, 600))
+        driver.ax = types.SimpleNamespace(
+            AXUIElementCreateSystemWide=lambda: "sys",
+            AXUIElementCopyElementAtPosition=lambda _sys, _x, _y, _out: (state["hit_err"], state["hit"]),
+            AXUIElementGetPid=lambda _el, _out: (0, state["hit_pid"]),
+        )
+        driver.attr = lambda node, name: state["enabled"] if (node is btn and name == "AXEnabled") else None
+        driver.focus = lambda: state["focused"]
+
+        # Same-process overlay hit (different AX element, no AXParent walk) passes.
+        driver.guard(win, btn, (100, 100))
+
+        # Foreign-process hit fails.
+        state["hit_pid"] = 999
+        with self.assertRaisesRegex(AssertionError, "Foreign AX hit"):
+            driver.guard(win, btn, (100, 100))
+        state["hit_pid"] = 42
+
+        # Fail-closed: AX hit-test error or empty hit fails.
+        state["hit_err"] = -25204
+        with self.assertRaisesRegex(AssertionError, "Foreign AX hit"):
+            driver.guard(win, btn, (100, 100))
+        state["hit_err"] = 0
+        state["hit"] = None
+        with self.assertRaisesRegex(AssertionError, "Foreign AX hit"):
+            driver.guard(win, btn, (100, 100))
+        state["hit"] = overlay_hit
+
+        # Point outside window bounds fails.
+        with self.assertRaisesRegex(AssertionError, "outside window bounds"):
+            driver.guard(win, btn, (900, 100))
+
+        # Unfocused window fails.
+        state["focused"] = other_win
+        with self.assertRaisesRegex(AssertionError, "focus or enabled"):
+            driver.guard(win, btn, (100, 100))
+        state["focused"] = win
+
+        # Disabled button fails when check_node=True, but check_node=False skips node access while still enforcing window/focus.
+        state["enabled"] = False
+        with self.assertRaisesRegex(AssertionError, "focus or enabled"):
+            driver.guard(win, btn, (100, 100))
+
+        def boom_attr(_node, _name):
+            raise RuntimeError("stale AX node")
+
+        driver.attr = boom_attr
+        driver.guard(win, btn, (100, 100), check_node=False)
+        state["hit_pid"] = 999
+        with self.assertRaisesRegex(AssertionError, "Foreign AX hit"):
+            driver.guard(win, btn, (100, 100), check_node=False)
+        state["hit_pid"] = 42
+        state["focused"] = other_win
+        with self.assertRaisesRegex(AssertionError, "focus or enabled"):
+            driver.guard(win, btn, (100, 100), check_node=False)
+
+    def test_multiselect_windows_guard_allows_same_window_overlay_and_rejects_foreign_unfocused_disabled(self):
+        import multiselect
+        import types
+
+        win = 100
+        child_hwnd = 101
+        foreign_hwnd = 200
+        state = {"hwnd": child_hwnd, "pids": {win: 42, child_hwnd: 42, foreign_hwnd: 999}, "focused": win, "enabled": True}
+
+        btn = types.SimpleNamespace(is_enabled=lambda: state["enabled"])
+        driver = multiselect.Windows.__new__(multiselect.Windows)
+        # desktop.from_point is intentionally omitted/unused (no UIA hit-test ancestor walk).
+        driver.d = types.SimpleNamespace(pid=42)
+        driver.gui = types.SimpleNamespace(
+            WindowFromPoint=lambda _pt: state["hwnd"],
+            IsChild=lambda parent, h: parent == win and h == child_hwnd,
+        )
+        driver.pid = lambda h: state["pids"][h]
+        driver.focus = lambda: state["focused"]
+
+        # Own-process child HWND (e.g. transparent ShadowFrameView) passes without UIA from_point.
+        driver.guard(win, btn, (50, 50))
+
+        # Foreign HWND fails.
+        state["hwnd"] = foreign_hwnd
+        with self.assertRaisesRegex(AssertionError, "Foreign HWND"):
+            driver.guard(win, btn, (50, 50))
+        state["hwnd"] = child_hwnd
+
+        # Unfocused window fails.
+        state["focused"] = foreign_hwnd
+        with self.assertRaisesRegex(AssertionError, "UIA focus or button changed"):
+            driver.guard(win, btn, (50, 50))
+        state["focused"] = win
+
+        # Disabled button fails when check_node=True, but check_node=False skips stale UIA node access while still enforcing window/focus.
+        state["enabled"] = False
+        with self.assertRaisesRegex(AssertionError, "UIA focus or button changed"):
+            driver.guard(win, btn, (50, 50))
+
+        stale_btn = types.SimpleNamespace(is_enabled=lambda: (_ for _ in ()).throw(RuntimeError("UIA_E_ELEMENTNOTAVAILABLE")))
+        driver.guard(win, stale_btn, (50, 50), check_node=False)
+        state["hwnd"] = foreign_hwnd
+        with self.assertRaisesRegex(AssertionError, "Foreign HWND"):
+            driver.guard(win, stale_btn, (50, 50), check_node=False)
+        state["hwnd"] = child_hwnd
+        state["focused"] = foreign_hwnd
+        with self.assertRaisesRegex(AssertionError, "UIA focus or button changed"):
+            driver.guard(win, stale_btn, (50, 50), check_node=False)
+
+    def test_multiselect_click_checks_node_only_before_move(self):
+        import multiselect
+
+        calls = []
+
+        class FakeDriver:
+            def clean(self):
+                calls.append(("clean",))
+
+            def guard(self, window, node, point, *, check_node=True):
+                calls.append(("guard", check_node))
+
+            def move(self, point):
+                calls.append(("move",))
+
+            def key(self, name, down):
+                calls.append(("key", name, down))
+
+            def button(self, point, right, down, modifier):
+                calls.append(("button", right, down, modifier))
+
+        multiselect.click(FakeDriver(), "win", "node", (10, 20), modifier="primary")
+        guard_calls = [c for c in calls if c[0] == "guard"]
+        self.assertEqual(guard_calls, [
+            ("guard", True),
+            ("guard", False),
+            ("guard", False),
+            ("guard", False),
+        ])
+
+    def test_settings_local_exercise_does_not_read_native_actions_trace(self):
+        import settings_local
+        import types
+
+        # Profile directory has NO native-actions.tsv at all.
+        with tempfile.TemporaryDirectory(prefix="zan-settings-local-") as tmp:
+            profile = Path(tmp)
+            state = {"card": settings_local.GENERAL, "focused": True, "value": ""}
+            actions = []
+
+            class FakeDesktop:
+                def settings_panel(self, roles):
+                    items = [
+                        (settings_local.FILTER, "filter-node"),
+                        ("Shortcuts", "btn-shortcuts"),
+                        ("About", "btn-about"),
+                        ("General", "btn-general"),
+                    ]
+                    if state["value"]:
+                        items.extend([
+                            (settings_local.BROWSING, "grp-browsing"),
+                            ("Open History", "btn-history"),
+                            ("Clear", "btn-clear"),
+                        ])
+                    else:
+                        items.append((state["card"], "grp-" + state["card"]))
+                        if state["card"] == settings_local.GENERAL:
+                            items.append(("Sidebar & Toolbar", "grp-sidebar"))
+                    return ("win-1", items, state["focused"], state["value"])
+
+                def pointer_click(self, node):
+                    actions.append(("click", node))
+                    if node == "btn-shortcuts":
+                        state["card"] = settings_local.SHORTCUTS
+                    elif node == "btn-about":
+                        state["card"] = settings_local.ABOUT
+                    elif node == "btn-general":
+                        state["card"] = settings_local.GENERAL
+                    elif node == "filter-node":
+                        state["focused"] = True
+                    elif node == "btn-clear":
+                        state["value"] = ""
+
+                def tab(self):
+                    actions.append(("tab",))
+                    state["focused"] = False
+
+                def text(self, value):
+                    actions.append(("text", value))
+                    state["value"] = value
+
+            browser = types.SimpleNamespace(desktop=FakeDesktop(), profile=profile, proc=None)
+            unchanged_calls = []
+            ret = settings_local.exercise(
+                browser,
+                lambda _desc, fn, _proc: fn(),
+                lambda: unchanged_calls.append(1),
+            )
+            self.assertIsNone(ret)
+            self.assertFalse((profile / "native-actions.tsv").exists())
+            self.assertIn(("text", "Chromium"), actions)
+            self.assertIn(("click", "btn-clear"), actions)
+            self.assertGreater(len(unchanged_calls), 0)
+
+    def test_control_type_scoping_ignores_same_name_tooltip(self):
+        import layout
+        import tabs
+        import types
+
+        # Fake desktop with both a ToolTip and a Button/Edit sharing the exact same label.
+        class TooltipDesktop:
+            def __init__(self, plat):
+                self.plat = plat
+                self.elements = [
+                    ("Filter Settings", "Edit", "AXTextField", "edit-node"),
+                    ("Filter Settings", "ToolTip", "AXHelpTag", "tip-edit"),
+                    ("Mute Tab", "Button", "AXButton", "btn-mute"),
+                    ("Mute Tab", "ToolTip", "AXHelpTag", "tip-mute"),
+                    ("Unmute Tab", "Button", "AXButton", "btn-unmute"),
+                    ("Unmute Tab", "ToolTip", "AXHelpTag", "tip-unmute"),
+                    ("Top Address Toolbar: Shown", "Button", "AXCheckBox", "btn-toolbar"),
+                    ("Top Address Toolbar: Shown", "ToolTip", "AXHelpTag", "tip-toolbar"),
+                ]
+                self.filled = []
+                self.entered = []
+
+            def find(self, label, *, role=None, control_type=None):
+                out = []
+                for name, win_ct, mac_role, node in self.elements:
+                    if name != label:
+                        continue
+                    if self.plat == "darwin":
+                        if role is not None and mac_role != role:
+                            continue
+                    else:
+                        if control_type is not None and win_ct != control_type:
+                            continue
+                    out.append(node)
+                return out
+
+            def fill(self, node, value):
+                self.filled.append((node, value))
+
+            def field_value(self, node):
+                return "Spaces" if node == "edit-node" else "wrong"
+
+            def enter(self, node):
+                self.entered.append(node)
+
+            def row_point(self, node):
+                return (10, 20)
+
+        for plat in ("darwin", "win32"):
+            desktop = TooltipDesktop(plat)
+            browser = profiles.Browser(
+                proc=types.SimpleNamespace(poll=lambda: None),
+                profile=Path("/tmp/unused"),
+                ws=None,
+                desktop=desktop,
+                launch_title="Profile smoke",
+            )
+            with mock.patch.object(sys, "platform", plat), \
+                    mock.patch.object(profiles.sys, "platform", plat), \
+                    mock.patch.object(tabs.sys, "platform", plat), \
+                    mock.patch.object(profiles.TRACE, "enabled", False):
+                browser.fill("Filter Settings", "Spaces")
+                self.assertEqual(desktop.filled, [("edit-node", "Spaces")])
+                browser.submit("Filter Settings")
+                self.assertEqual(desktop.entered, ["edit-node"])
+
+                # tabs.menu_item & tabs.mute_state resolve only the Button, ignoring the ToolTip.
+                item = tabs.menu_item(browser, lambda _d, fn, _p: (fn(), fn())[1], "Mute Tab")
+                self.assertEqual(item, "btn-mute")
+                # Remove Mute Tab button so only Unmute Tab + ToolTip remain.
+                desktop.elements = [e for e in desktop.elements if e[3] != "btn-mute"]
+                state, node = tabs.mute_state(desktop, "Tab")
+                self.assertEqual((state, node), ("Unmute Tab", "btn-unmute"))
+
+                # layout.switch_value resolves only the Switch (AXCheckBox on macOS, Button on Windows), ignoring ToolTip.
+                if plat == "darwin":
+                    self.assertEqual(tabs.find_control(desktop, "Top Address Toolbar: Shown", "Button"), [])
+                    self.assertEqual(tabs.find_control(desktop, "Top Address Toolbar: Shown", "Switch"), ["btn-toolbar"])
+                shown = layout.switch_value(browser, lambda _d, fn, _p: fn(), layout.TOOLBAR, "Shown", "Hidden")
+                self.assertTrue(shown)
 
 
 if __name__ == "__main__":

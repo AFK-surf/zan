@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 
 import websocket
 
@@ -32,7 +33,7 @@ from runtime_inventory import ActionTrace
 from window_actions import exercise as check_windows
 from userdata import read, scratch, settle
 from sidebar_navigation import exercise as check_navigation, only_page
-from tabs import check_tabs, choose
+from tabs import check_tabs, choose, find_control
 
 TRACE = ActionTrace()
 
@@ -156,17 +157,12 @@ class Browser:
         no_dumps(self.profile)
         print(stage, roles, flush=True)
 
-    _MAC_ROLES = {"Button": "AXButton", "Edit": "AXTextField", "MenuItem": "AXMenuItem", "Group": "AXGroup"}
-
     def control(self, label, *, sidebar=False, control_type=None):
         def unique():
             if sidebar:
                 matches = self.desktop.sidebar_buttons(label)
             elif control_type is not None:
-                if sys.platform == "darwin":
-                    matches = self.desktop.find(label, role=self._MAC_ROLES[control_type])
-                else:
-                    matches = self.desktop.find(label, control_type=control_type)
+                matches = find_control(self.desktop, label, control_type)
             else:
                 matches = self.desktop.find(label)
             if len(matches) > 1:
@@ -206,7 +202,7 @@ class Browser:
 
     def submit(self, label, *, witness=None):
         """Give up what a name field holds by Enter (Settings has no Add button beside a name)."""
-        resolve = lambda: self.control(label)
+        resolve = lambda: self.control(label, control_type="Edit")
         control = resolve()
         TRACE.finish()
         scope = nullcontext()
@@ -230,12 +226,12 @@ class Browser:
     def fill(self, label, value):
         TRACE.finish()
         if sys.platform == "win32" and hasattr(self.desktop, "fill_resolved"):
-            self.desktop.fill_resolved(lambda: self.control(label), value)
+            self.desktop.fill_resolved(lambda: self.control(label, control_type="Edit"), value)
         else:
-            self.desktop.fill(self.control(label), value)
+            self.desktop.fill(self.control(label, control_type="Edit"), value)
         def entered():
             try:
-                matches = self.desktop.find(label)
+                matches = find_control(self.desktop, label, "Edit")
                 return len(matches) == 1 and self.desktop.field_value(matches[0]) == value
             except Exception as error:
                 if _is_transient_win_uia_error(error):
@@ -322,7 +318,7 @@ class Browser:
     def settings(self, section="Profiles"):
         self.open_settings()
         self.fill("Filter Settings", section)
-        self.control("New Space Name" if section == "Spaces" else "New Profile Name")
+        self.control("New Space Name" if section == "Spaces" else "New Profile Name", control_type="Edit")
 
     def profile_id(self, name):
         return until("persisted profile " + name,
@@ -354,20 +350,20 @@ def case_folders(browser):
     for name in FOLDER_NAMES:
         browser.fill("New Folder Name", name)
         browser.submit("New Folder Name")
-        browser.control("Delete Folder " + name)
+        browser.control("Delete Folder " + name, control_type="Button")
     retained = saved_folder_ids(browser)
     if len(set(retained.values())) != 2:
         raise RuntimeError("Distinct native folders share an ID")
-    browser.click("Add Active Tab to Folder FolderToExercise")
-    browser.click("Close Settings")
-    browser.control("Profile smoke")
+    browser.click("Add Active Tab to Folder FolderToExercise", control_type="Button")
+    browser.click("Close Settings", control_type="Button")
+    browser.control("Profile smoke", control_type="Button")
 
     def disclosure(stage, collapsed, visible):
         def changed():
             record = folders(browser).get("FolderToExercise", {})
             return (record.get("id") == retained["FolderToExercise"] and record.get("collapsed") is collapsed
-                    and len(browser.desktop.find("FolderToExercise")) == 1
-                    and len(browser.desktop.find("Profile smoke")) == int(visible))
+                    and len(find_control(browser.desktop, "FolderToExercise", "Button")) == 1
+                    and len(find_control(browser.desktop, "Profile smoke", "Button")) == int(visible))
         until(stage, changed, browser.proc)
         browser.check(stage)
 
@@ -375,7 +371,7 @@ def case_folders(browser):
     # and switch to a different tab in the same window to test disclosure.
     original, = favorites.pages(browser)
     window = browser.cdp("Browser.getWindowForTarget", targetId=original)["windowId"]
-    browser.click("FolderToExercise")
+    browser.click("FolderToExercise", control_type="Button")
     disclosure("collapsed folder retains its active child", True, True)
     other = browser.cdp(
         "Target.createTarget",
@@ -384,7 +380,7 @@ def case_folders(browser):
     if browser.cdp("Browser.getWindowForTarget", targetId=other)["windowId"] != window:
         raise AssertionError("Folder fixture opened in another window")
     browser.cdp("Target.activateTarget", targetId=other)
-    browser.control("Outside folder")
+    browser.control("Outside folder", control_type="Button")
     session = browser.cdp("Target.attachToTarget", targetId=other, flatten=True)["sessionId"]
     def active():
         result = browser.cdp("Runtime.evaluate", session=session, returnByValue=True,
@@ -394,7 +390,7 @@ def case_folders(browser):
     disclosure("collapsed folder hides its inactive child", True, False)
     if not active() or set(favorites.pages(browser)) != {original, other}:
         raise AssertionError("Folder collapse lost the original tab or the outside selection")
-    browser.click("FolderToExercise")
+    browser.click("FolderToExercise", control_type="Button")
     disclosure("expanded folder restores its inactive child", False, True)
     if not active() or set(favorites.pages(browser)) != {original, other}:
         raise AssertionError("Folder disclosure changed the active tab or the tab set")
@@ -443,9 +439,9 @@ def case_delete_folder(browser, retained):
 
     def press(label):
         if sys.platform == "win32":
-            invoke_control(lambda: browser.control(label))
+            invoke_control(lambda: browser.control(label, control_type="Button"))
         else:
-            browser.desktop.click(browser.control(label))
+            browser.desktop.click(browser.control(label, control_type="Button"))
 
     def saved():
         current = folders(browser)
@@ -457,16 +453,20 @@ def case_delete_folder(browser, retained):
     def kept():
         current = saved()
         return (current is not None and exercised(current)
-                and len(find(trash)) == 1 and not find(confirm) and not find(cancel))
+                and len(find_control(browser.desktop, trash, "Button")) == 1
+                and not find_control(browser.desktop, confirm, "Button")
+                and not find_control(browser.desktop, cancel, "Button"))
 
     def removed():
         current = saved()
         return (current is not None and "FolderToExercise" not in current
-                and len(find("Delete Folder FolderToKeep")) == 1
-                and not find(trash) and not find(confirm) and not find(cancel))
+                and len(find_control(browser.desktop, "Delete Folder FolderToKeep", "Button")) == 1
+                and not find_control(browser.desktop, trash, "Button")
+                and not find_control(browser.desktop, confirm, "Button")
+                and not find_control(browser.desktop, cancel, "Button"))
 
     press(trash)
-    browser.control(confirm)
+    browser.control(confirm, control_type="Button")
     if not exercised(until("folders on disk under the row's ask", saved, browser.proc)):
         raise AssertionError("Settings' Delete Folder deleted without asking in its row")
     press(cancel)
@@ -481,7 +481,7 @@ def case_delete_folder(browser, retained):
 def case_create(browser, persisted=True):
     browser.fill("New Profile Name", NAME)
     browser.submit("New Profile Name", witness=("case_create", "settings-create"))
-    browser.control("Rename Profile " + NAME)
+    browser.control("Rename Profile " + NAME, control_type="Button")
     # Without `persisted` the caller reads the new ID from disk later on.
     profile_id = browser.profile_id(NAME) if persisted else None
     browser.check("create")
@@ -489,26 +489,26 @@ def case_create(browser, persisted=True):
 
 
 def switch_rename_editor(browser, original):
-    browser.click("Rename Profile " + NAME)
+    browser.click("Rename Profile " + NAME, control_type="Button")
     browser.fill("Rename Profile", "Unsaved draft")
     print("Secondary Profile draft open; moving to active Profile", flush=True)
-    browser.click("Rename Profile " + original)
+    browser.click("Rename Profile " + original, control_type="Button")
 
     def transferred():
         # Both rows use the same field label. The old row releases it before
         # the new one opens on the next signal flush.
-        find = browser.desktop.find
-        if len(find("Save Rename Profile " + original)) != 1 or find("Save Rename Profile " + NAME):
+        if (len(find_control(browser.desktop, "Save Rename Profile " + original, "Button")) != 1
+                or find_control(browser.desktop, "Save Rename Profile " + NAME, "Button")):
             return False
-        fields = find("Rename Profile")
+        fields = find_control(browser.desktop, "Rename Profile", "Edit")
         return len(fields) == 1 and browser.desktop.field_value(fields[0]) == original
 
     until("one rename editor showing the active Profile's own name", transferred, browser.proc)
     changed = "HandoffHome"
     browser.fill("Rename Profile", changed)
-    browser.click("Save Rename Profile " + original)
-    browser.control("Switch to Profile " + NAME)
-    browser.control("Rename Profile " + changed)
+    browser.click("Save Rename Profile " + original, control_type="Button")
+    browser.control("Switch to Profile " + NAME, control_type="Button")
+    browser.control("Rename Profile " + changed, control_type="Button")
     # Which Profile on disk took which name is checked after shutdown (check_profiles).
     browser.check("editor moved to active Profile")
     return changed
@@ -517,11 +517,12 @@ def switch_rename_editor(browser, original):
 def case_rename(browser, profile_id):
     if profile_id == "Default":
         raise AssertionError("Rename fixture requires the newly created secondary Profile")
-    browser.control("Switch to Profile " + NAME)
-    browser.click("Rename Profile " + NAME)
+    browser.control("Switch to Profile " + NAME, control_type="Button")
+    browser.click("Rename Profile " + NAME, control_type="Button")
     browser.fill("Rename Profile", RENAMED)
-    browser.click("Save Rename Profile " + NAME, witness=("case_rename", "settings-rename-secondary"))
-    browser.control("Switch to Profile " + RENAMED)
+    browser.click("Save Rename Profile " + NAME, witness=("case_rename", "settings-rename-secondary"),
+                  control_type="Button")
+    browser.control("Switch to Profile " + RENAMED, control_type="Button")
     # The persisted identity is checked on disk later: after shutdown
     # (check_profiles), or before deletion under the action trace (case_delete).
     browser.check("rename")
@@ -537,7 +538,7 @@ def check_active_profile_path(browser, expected_id):
     if settings_targets():
         raise RuntimeError("Unexpected existing settings tab in the fixture")
     browser.fill("Filter Settings", "Chromium")
-    browser.click("Open Chromium Settings")
+    browser.click("Open Chromium Settings", control_type="Button")
     target, = until("Chromium settings tab opened from the active Profile", settings_targets, browser.proc)
     session = browser.cdp("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
     browser.cdp("Page.navigate", session=session, url="chrome://version/")
@@ -562,13 +563,14 @@ def case_switch(browser, original, ids):
     for target, previous in ((RENAMED, original), (original, RENAMED)):
         switch = "Switch to Profile " + target
         witness = ("case_switch", "settings-profiles") if target == RENAMED else None
-        browser.click(switch, witness=witness)
+        browser.click(switch, witness=witness, control_type="Button")
         # Activating the other Chromium window can dismiss the Settings surface.
-        until("switch action left the old profile", lambda: not browser.desktop.find(switch), browser.proc)
-        if not browser.desktop.find("Filter Settings"):
+        until("switch action left the old profile",
+              lambda: not find_control(browser.desktop, switch, "Button"), browser.proc)
+        if not find_control(browser.desktop, "Filter Settings", "Edit"):
             browser.settings()
-        browser.control("Switch to Profile " + previous)
-        if browser.desktop.find(switch):
+        browser.control("Switch to Profile " + previous, control_type="Button")
+        if find_control(browser.desktop, switch, "Button"):
             raise RuntimeError("Target profile still offers Switch after it became active")
         if not TRACE.enabled:
             check_active_profile_path(browser, ids[target])
@@ -587,14 +589,14 @@ def case_delete(browser, profile_id=None, *, wait_disk=True):
         raise RuntimeError("Renamed profile identity changed before deletion")
     for action in ("Delete Profile ", "Confirm Delete Profile "):
         witness = ("case_delete", "settings-delete") if action.startswith("Confirm") else None
-        browser.click(action + RENAMED, invoke=True, witness=witness)
+        browser.click(action + RENAMED, invoke=True, witness=witness, control_type="Button")
     def removed():
         if wait_disk:
             profiles = catalog(browser.profile)
             if "Default" not in profiles or profile_id in profiles:
                 return False
-        return (not browser.desktop.find("Rename Profile " + RENAMED)
-                and not browser.desktop.find("Confirm Delete Profile " + RENAMED))
+        return (not find_control(browser.desktop, "Rename Profile " + RENAMED, "Button")
+                and not find_control(browser.desktop, "Confirm Delete Profile " + RENAMED, "Button"))
     until("profile removed from UI" + (" and disk" if wait_disk else ""), removed, browser.proc)
     browser.check("delete")
 
@@ -618,7 +620,7 @@ def case_create_spaces(browser):
         new_spaces[name] = space_id
         browser.check("create space " + name)
     for name in new_spaces:
-        browser.control("Delete Space " + name)
+        browser.control("Delete Space " + name, control_type="Button")
     if len(set(new_spaces.values())) != 3:
         raise AssertionError("The three created spaces must have distinct IDs")
     return new_spaces
@@ -628,18 +630,19 @@ def case_switch_spaces(browser):
     # Only the inactive space exposes Switch. Make each one active in turn.
     for target, other in (("AfternoonSpace", "MorningSpace"), ("MorningSpace", "AfternoonSpace")):
         switch = "Switch to Space " + target
-        browser.click(switch)
-        until("switch left the old space", lambda: not browser.desktop.find(switch), browser.proc)
-        if not browser.desktop.find("Filter Settings"):
+        browser.click(switch, control_type="Button")
+        until("switch left the old space",
+              lambda: not find_control(browser.desktop, switch, "Button"), browser.proc)
+        if not find_control(browser.desktop, "Filter Settings", "Edit"):
             browser.settings("Spaces")
-        browser.control("Switch to Space " + other)
-        if browser.desktop.find("Switch to Space " + target):
+        browser.control("Switch to Space " + other, control_type="Button")
+        if find_control(browser.desktop, "Switch to Space " + target, "Button"):
             raise AssertionError("Target space did not become active: " + target)
         browser.check("switch to " + target)
 
 
 def case_delete_space(browser, new_spaces):
-    if browser.desktop.find("Filter Settings"):
+    if find_control(browser.desktop, "Filter Settings", "Edit"):
         browser.fill("Filter Settings", "Spaces")
     else:
         browser.settings("Spaces")
@@ -647,13 +650,13 @@ def case_delete_space(browser, new_spaces):
     for name, space_id in new_spaces.items():
         if restored.get(space_id, {}).get("name") != name:
             raise AssertionError("Created space did not survive restart: " + name)
-        browser.control("Delete Space " + name)
+        browser.control("Delete Space " + name, control_type="Button")
     actions = ("Delete Space AfternoonSpace", "Confirm Delete Space AfternoonSpace")
     for label in actions:
         if sys.platform == "win32":
-            invoke_control(lambda label=label: browser.control(label))
+            invoke_control(lambda label=label: browser.control(label, control_type="Button"))
         else:
-            browser.desktop.click(browser.control(label))
+            browser.desktop.click(browser.control(label, control_type="Button"))
 
     find = browser.desktop.find
     last = {}
@@ -661,7 +664,10 @@ def case_delete_space(browser, new_spaces):
     def removed():
         spaces = stored_spaces(browser)
         last["spaces"] = {key: item.get("name") for key, item in spaces.items()}
-        last["settings"] = {label: len(find(label)) for label in ("Filter Settings", *actions)}
+        last["settings"] = {
+            "Filter Settings": len(find_control(browser.desktop, "Filter Settings", "Edit")),
+            **{label: len(find_control(browser.desktop, label, "Button")) for label in actions},
+        }
         return (last["spaces"].get(new_spaces["MorningSpace"]) == "MorningSpace"
                 and new_spaces["AfternoonSpace"] not in spaces
                 and last["settings"]["Filter Settings"] == 1
@@ -685,7 +691,7 @@ def case_delete_space(browser, new_spaces):
 
     try:
         until("space removed on disk and in Settings", removed, browser.proc)
-        browser.click("Close Settings")
+        browser.click("Close Settings", control_type="Button")
         until("space Settings closed", closed, browser.proc)
         until("only MorningSpace in the sidebar", sidebar_updated, browser.proc)
     finally:
@@ -927,11 +933,11 @@ def member_case(start, profile, until):
         for name, previous, shown in ((NAME, original, True), (original, NAME, False)):
             browser.settings()
             switch = "Switch to Profile " + name
-            browser.click(switch)
-            until("Profile switch", lambda: not browser.desktop.find(switch), browser.proc)
-            if not browser.desktop.find("Filter Settings"):
+            browser.click(switch, control_type="Button")
+            until("Profile switch", lambda: not find_control(browser.desktop, switch, "Button"), browser.proc)
+            if not find_control(browser.desktop, "Filter Settings", "Edit"):
                 browser.settings()
-            browser.control("Switch to Profile " + previous)
+            browser.control("Switch to Profile " + previous, control_type="Button")
             active_target = check_active_profile_path(browser, member_id if shown else "Default")
             if shown:
                 check_member_pages(browser, host_target, active_target)
@@ -972,16 +978,15 @@ def case_space_icon_menu(browser, name, space_id, shown):
     # one press on that menu's row, the window on `shown` each time.
     here = "Hide Pinned Tabs of " + shown
     browser.desktop.click(browser.control("Space " + shown, sidebar=True))
-    browser.control(here)
+    browser.control(here, control_type="Button")
     confirm, cancel = "Confirm Delete Space " + name, "Cancel Delete Space"
     # (Rename… and Change Icon… are there on a host that gives the sidebar the keys, `focusSidebarV1`)
     menu = {"Delete Space": 1, here: 1}
-    find = browser.desktop.find
     last = {"menus": 0, "pressed": False}
     asked_at = 0.0
 
     def seen(labels):
-        return {label: len(find(label)) for label in labels}
+        return {label: len(find_control(browser.desktop, label, "Button")) for label in labels}
 
     def asked():
         nonlocal asked_at
@@ -995,7 +1000,7 @@ def case_space_icon_menu(browser, name, space_id, shown):
             # (only that Space's menu, asked for here, is pressed, and once, on its row found anew: the window's
             # own menu, one still closing beside it, or one up before the icon was asked is waited out)
             last["rows"] = rows
-            row = find("Delete Space")
+            row = find_control(browser.desktop, "Delete Space", "Button")
             if last["menus"] and rows == menu and len(row) == 1:
                 browser.desktop.click(row[0])
                 last["pressed"] = True
@@ -1013,7 +1018,7 @@ def case_space_icon_menu(browser, name, space_id, shown):
         until("Delete Space dialog for " + name + " from its icon", asked, browser.proc)
         if space_id not in stored_spaces(browser):
             raise AssertionError("The icon's menu deleted its Space without the dialog")
-        browser.desktop.click(browser.control(cancel))
+        browser.desktop.click(browser.control(cancel, control_type="Button"))
         until("space kept by its dialog's Cancel, the window where it was", kept, browser.proc)
     finally:
         print("Space icon menu", name, last, flush=True)
@@ -1048,14 +1053,15 @@ def case_delete_space_menu(browser, name, space_id):
     def asked():
         nonlocal last_menu_open
         # (the Space's switch may still be landing: ask again until the dialog names this Space)
-        last["dialog"] = {label: len(browser.desktop.find(label)) for label in (confirm, "Cancel Delete Space")}
+        last["dialog"] = {label: len(find_control(browser.desktop, label, "Button"))
+                          for label in (confirm, "Cancel Delete Space")}
         if last["dialog"] == {confirm: 1, "Cancel Delete Space": 1}:
             return True
-        cancel = browser.desktop.find("Cancel Delete Space")
+        cancel = find_control(browser.desktop, "Cancel Delete Space", "Button")
         if cancel:
             browser.desktop.click(cancel[0])
             last_menu_open = 0.0
-        elif delete_item := browser.desktop.find("Delete Space"):
+        elif delete_item := find_control(browser.desktop, "Delete Space", "Button"):
             browser.desktop.click(delete_item[0])
             last_menu_open = time.monotonic()
         elif time.monotonic() - last_menu_open >= .4:
@@ -1073,7 +1079,7 @@ def case_delete_space_menu(browser, name, space_id):
         until("Delete Space dialog for " + name, asked, browser.proc)
         if space_id not in stored_spaces(browser):
             raise AssertionError("The menu's Delete Space deleted without its dialog")
-        browser.desktop.click(browser.control(confirm))
+        browser.desktop.click(browser.control(confirm, control_type="Button"))
         until("space removed by its dialog", removed, browser.proc)
     finally:
         print("Space menu deletion", name, last, flush=True)
@@ -1088,7 +1094,7 @@ def case_menu_folder(browser):
     # menu, in the Space the sidebar shows.
     browser.fill("New Folder Name", MENU_FOLDER)
     browser.submit("New Folder Name")
-    browser.control("Delete Folder " + MENU_FOLDER)
+    browser.control("Delete Folder " + MENU_FOLDER, control_type="Button")
     return until("saved folder " + MENU_FOLDER, lambda: folders(browser).get(MENU_FOLDER, {}).get("id"), browser.proc)
 
 
@@ -1141,10 +1147,10 @@ def case_delete_folder_menu(browser, folder_id, kept_id):
 
     def ask_and_cancel(subfolder_id, holding):
         menu("Delete Folder")
-        browser.control(confirm)
+        browser.control(confirm, control_type="Button")
         if not pair(until("folders on disk under the dialog", saved, browser.proc), subfolder_id):
             raise AssertionError("The menu's Delete Folder deleted without its dialog, the folder holding " + holding)
-        browser.desktop.click(browser.control(cancel))
+        browser.desktop.click(browser.control(cancel, control_type="Button"))
         until("folder holding " + holding + " kept by its dialog's Cancel", answered(True, subfolder_id), browser.proc)
 
     def answered(kept, subfolder_id):
@@ -1173,7 +1179,7 @@ def case_delete_folder_menu(browser, folder_id, kept_id):
         ask_and_cancel(subfolder_id, "a subfolder")
         browser.check("keep folder from its menu")
         menu("Delete Folder")
-        browser.desktop.click(browser.control(confirm))
+        browser.desktop.click(browser.control(confirm, control_type="Button"))
         until("folder and subfolder removed by its dialog", answered(False, subfolder_id), browser.proc)
     finally:
         print("Folder menu deletion", MENU_FOLDER, last, flush=True)
@@ -1208,7 +1214,7 @@ def check_sidebar_actions(exe, lib):
             browser.settings()
             case_delete_folder(browser, retained)
             menu_folder = case_menu_folder(browser)
-            browser.click("Close Settings")
+            browser.click("Close Settings", control_type="Button")
             until("folder Settings closed", lambda: not browser.desktop.find("Filter Settings")
                   and not browser.desktop.find("Close Settings"), browser.proc)
             case_delete_folder_menu(browser, menu_folder, retained["FolderToKeep"])
@@ -1311,13 +1317,13 @@ def seed_compact_spaces(profile):
 
 def case_compact_spaces(browser):
     for i in (*range(1, 12), 0):
-        browser.click(f"Space S{i}", witness=(f"case_space_s{i}", "site-controls"), invoke=True)
-        browser.control(f"Hide Pinned Tabs of S{i}")
+        browser.click(f"Space S{i}", witness=(f"case_space_s{i}", "site-controls"), invoke=True, control_type="Button")
+        browser.control(f"Hide Pinned Tabs of S{i}", control_type="Button")
     browser.check("compact spaces")
 
 
 def close_settings(browser, description="Settings closed"):
-    browser.click("Close Settings")
+    browser.click("Close Settings", control_type="Button")
     until(description, lambda: not browser.desktop.find("Filter Settings")
           and not browser.desktop.find("Close Settings"), browser.proc)
 
@@ -1333,10 +1339,6 @@ def restore_control_page(browser, target_id, title="Profile smoke"):
           lambda: (page := only_page(browser)) and page["targetId"] == target_id
           and page["title"] == title and page["url"] == url,
           browser.proc)
-
-
-def should_run_multiselect(include_multiselect, platform, win_remote_host):
-    return bool(include_multiselect) and not (platform == "win32" and bool(win_remote_host))
 
 
 def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False):
@@ -1412,22 +1414,12 @@ def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False):
             browser.settings()
             if browser.profile_id(original) != "Default" or created in catalog(profile):
                 raise RuntimeError("Unexpected Profile catalog after restarting following deletion")
-            browser.control("Rename Profile " + original)
-            if browser.desktop.find("Rename Profile " + RENAMED):
+            browser.control("Rename Profile " + original, control_type="Button")
+            if find_control(browser.desktop, "Rename Profile " + RENAMED, "Button"):
                 raise RuntimeError("Deleted Profile returned in Settings after restart")
             version_target = check_active_profile_path(browser, "Default")
             browser.check("post-delete restart and surviving Profile")
-            win_remote_host = (
-                sys.platform == "win32"
-                and expected_win_remote_host(
-                    _WIN_REMOTE_MODE,
-                    win_candidate.host_defaults_remote(exe),
-                    local_lib_override=lib is not None,
-                )
-            )
-            if include_multiselect and not should_run_multiselect(include_multiselect, sys.platform, win_remote_host):
-                print("[multiselect] skipped on Windows remote host (post-0.5.27 follow-up: #1333)", flush=True)
-            elif should_run_multiselect(include_multiselect, sys.platform, win_remote_host):
+            if include_multiselect:
                 import multiselect
                 ms_start = time.monotonic()
                 close_settings(browser, "Settings closed before multiselect")
@@ -1503,25 +1495,44 @@ def verify_trace_library(trace_lib):
 
 def run_ci_suites(browser, override, trace_lib=None):
     t_total = time.monotonic()
+    failures = []
+
+    def run_phase(label, fn):
+        try:
+            run_ci_phase(label, fn)
+        except Exception as exc:
+            traceback.print_exc()
+            print(f"::error::[phase={label}] {exc}", flush=True)
+            failures.append((label, exc))
+
     try:
-        run_ci_phase(
+        run_phase(
             "Run profiles",
-            lambda: check_profiles(browser, override, include_multiselect=True, include_e2e=sys.platform == "darwin"),
+            lambda: check_profiles(browser, override, include_multiselect=True, include_e2e=True),
         )
-        run_ci_phase("Run sidebar", lambda: check_sidebar_actions(browser, override))
-        run_ci_phase("Run layout", lambda: layout_cases(browser, override))
+        run_phase("Run sidebar", lambda: check_sidebar_actions(browser, override))
+        run_phase("Run layout", lambda: layout_cases(browser, override))
         if trace_lib is not None:
-            t_swap = time.monotonic()
-            trace_override = (win_candidate.swap_libraries(browser, trace_lib) if sys.platform == "win32"
-                              else mac_candidate.swap_libraries(browser, trace_lib))
-            print(f"[timing] swap_trace_ui ms={(time.monotonic() - t_swap) * 1000:.0f}", flush=True)
-            TRACE.configure(True)
             try:
-                run_ci_phase("Run trace", lambda: check_profiles(browser, trace_override))
-            finally:
-                TRACE.configure(False)
+                t_swap = time.monotonic()
+                trace_override = (win_candidate.swap_libraries(browser, trace_lib) if sys.platform == "win32"
+                                  else mac_candidate.swap_libraries(browser, trace_lib))
+                print(f"[timing] swap_trace_ui ms={(time.monotonic() - t_swap) * 1000:.0f}", flush=True)
+            except Exception as exc:
+                traceback.print_exc()
+                print(f"::error::[phase=Run trace] {exc}", flush=True)
+                failures.append(("Run trace", exc))
+            else:
+                TRACE.configure(True)
+                try:
+                    run_phase("Run trace", lambda: check_profiles(browser, trace_override))
+                finally:
+                    TRACE.configure(False)
     finally:
         print(f"[timing] suites_total ms={(time.monotonic() - t_total) * 1000:.0f}", flush=True)
+    if failures:
+        summary = "; ".join(f"{label}: {exc}" for label, exc in failures)
+        raise RuntimeError(f"CI suites failed ({len(failures)} phase(s)): {summary}")
 
 
 _WIN_REMOTE_DLLS = ("zan_invar_shell.dll", "zan_remote.dll", "zan_invar_gpu.dll")

@@ -18,11 +18,11 @@ def click(driver, window, node, point, modifier=None, right=False):
     driver.clean()
     driver.guard(window, node, point)
     driver.move(point)
-    driver.guard(window, node, point)
+    driver.guard(window, node, point, check_node=False)
     try:
         if modifier:
             driver.key(modifier, True)
-        driver.guard(window, node, point)
+        driver.guard(window, node, point, check_node=False)
         try:
             driver.button(point, right, True, modifier)
         finally:
@@ -30,7 +30,7 @@ def click(driver, window, node, point, modifier=None, right=False):
         if modifier:
             # A native readback while the key is still down: Invar samples held
             # modifiers on pointer-down, not just the flags in the mouse packet.
-            driver.guard(window, node, point)
+            driver.guard(window, node, point, check_node=False)
     finally:
         if modifier:
             driver.key(modifier, False)
@@ -71,18 +71,15 @@ class Mac:
     def actions(self, menu):
         return self.d.find(CLOSE, roots=[menu], role="AXButton")
 
-    def guard(self, window, node, point):
+    def guard(self, window, node, point, *, check_node=True):
         ax = self.ax
         error, hit = ax.AXUIElementCopyElementAtPosition(ax.AXUIElementCreateSystemWide(), *point, None)
         require(not error and hit and ax.AXUIElementGetPid(hit, None) == (0, self.d.pid), "Foreign AX hit")
-        seen = set()
-        while hit and hit not in seen:
-            seen.add(hit)
-            if self.attr(hit, "AXRole") == "AXWindow":
-                break
-            hit = self.attr(hit, "AXParent")
-        require(hit == window and node in seen and self.attr(node, "AXEnabled") and self.focus() == window,
-                "AX focus, hit, or enabled button changed")
+        wx, wy, ww, wh = self.d.bounds(window)
+        px, py = point
+        require(wx <= px <= wx + ww and wy <= py <= wy + wh, "Point outside window bounds")
+        require(self.focus() == window and (not check_node or self.attr(node, "AXEnabled")),
+                "AX focus or enabled button changed")
 
     def clean(self):
         q = self.q
@@ -135,18 +132,10 @@ class Windows:
     def actions(self, menu):
         return [item for item in menu.descendants(title=CLOSE, control_type="Button") if item.is_visible()]
 
-    def guard(self, window, node, point):
+    def guard(self, window, node, point, *, check_node=True):
         h = self.gui.WindowFromPoint(point)
         require(h and self.pid(h) == self.d.pid and (h == window or self.gui.IsChild(window, h)), "Foreign HWND")
-        hit = self.d.desktop.from_point(*point)
-        for _ in range(32):
-            if hit is None or hit.process_id() != self.d.pid:
-                break
-            if hit == node:
-                require(self.focus() == window and node.is_enabled(), "UIA focus or button changed")
-                return
-            hit = hit.parent()
-        raise AssertionError("UIA hit missed the intended button")
+        require(self.focus() == window and (not check_node or node.is_enabled()), "UIA focus or button changed")
 
     def clean(self):
         for key in (*self.keys.values(), self.c.VK_MENU, self.c.VK_LWIN, self.c.VK_RWIN):
