@@ -76,6 +76,7 @@ jobs:
           MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           RUN_PREBUILT_PION_TEST: "1"
           ZAN_ENGINE_FREEZE: ${{ vars.ZAN_ENGINE_FREEZE }}
+          ZAN_PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           MODE_ARGS=()

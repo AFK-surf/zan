@@ -2102,6 +2102,87 @@ test("pr-redlines.yml wires ZAN_ENGINE_FREEZE and check-pr-budget.sh enforces EN
     execFileSync("git", ["commit", "-q", "-m", "ui only"], { cwd: tmpRepo });
     const uiOnly = runBudget({ ZAN_ENGINE_FREEZE: "0.5.11 release cut in progress", EVENT_NAME: "pull_request" });
     assert.equal(uiOnly.status, 0, `${uiOnly.stdout}\n${uiOnly.stderr}`);
+
+    // (5) ZAN_ENGINE_FREEZE exact PR allowlist (allow=1406 / ALLOW=1406,1407) across pull_request and merge_group.
+    assert.ok(
+      prRedlinesYml.includes("ZAN_PR_NUMBER: ${{ github.event.pull_request.number }}"),
+      "pr-redlines.yml must pass github.event.pull_request.number as ZAN_PR_NUMBER",
+    );
+    resetBase();
+    fs.appendFileSync(path.join(tmpRepo, "engine/overlay/chrome/browser/ui/zan/zan_switches.cc"), "\n// allowlist test\n");
+    execFileSync("git", ["add", "engine/overlay/chrome/browser/ui/zan/zan_switches.cc"], { cwd: tmpRepo });
+    execFileSync("git", ["commit", "-q", "-m", "touch overlay for allowlist"], { cwd: tmpRepo });
+
+    // Allowed via ZAN_PR_NUMBER on pull_request
+    const allowByEnv = runBudget({
+      ZAN_ENGINE_FREEZE: "Cutting Zan 0.5.29 hosts; allow=1406",
+      EVENT_NAME: "pull_request",
+      ZAN_PR_NUMBER: "1406",
+      GITHUB_REF: "",
+      GITHUB_REF_NAME: "",
+      GITHUB_HEAD_REF: "",
+    });
+    assert.equal(allowByEnv.status, 0, `allowlisted PR via ZAN_PR_NUMBER must pass:\n${allowByEnv.stdout}\n${allowByEnv.stderr}`);
+    assert.match(`${allowByEnv.stdout}\n${allowByEnv.stderr}`, /allow.*1406|PR #1406/i);
+
+    // Allowed via GITHUB_REF refs/pull/<N>/merge (case-insensitive ALLOW= with multiple PRs)
+    const allowByPrRef = runBudget({
+      ZAN_ENGINE_FREEZE: "Cutting Zan 0.5.29 hosts; ALLOW=1405,1406,1407",
+      EVENT_NAME: "pull_request",
+      ZAN_PR_NUMBER: "",
+      GITHUB_REF: "refs/pull/1406/merge",
+      GITHUB_REF_NAME: "",
+      GITHUB_HEAD_REF: "",
+    });
+    assert.equal(allowByPrRef.status, 0, `allowlisted PR via GITHUB_REF must pass:\n${allowByPrRef.stdout}\n${allowByPrRef.stderr}`);
+
+    // Allowed via merge_group ref (GITHUB_REF / GITHUB_REF_NAME)
+    const allowByMergeGroupRef = runBudget(
+      {
+        ZAN_ENGINE_FREEZE: "Cutting Zan 0.5.29 hosts; allow=1406,1407",
+        EVENT_NAME: "merge_group",
+        ZAN_PR_NUMBER: "",
+        GITHUB_REF: "refs/heads/gh-readonly-queue/main/pr-1407-0123456789abcdef",
+        GITHUB_REF_NAME: "gh-readonly-queue/main/pr-1407-0123456789abcdef",
+        GITHUB_HEAD_REF: "",
+      },
+      ["--merge-group"],
+    );
+    assert.equal(
+      allowByMergeGroupRef.status,
+      0,
+      `allowlisted PR via merge_group ref must pass:\n${allowByMergeGroupRef.stdout}\n${allowByMergeGroupRef.stderr}`,
+    );
+
+    // Non-allowlisted PR must be rejected
+    const notAllowed = runBudget({
+      ZAN_ENGINE_FREEZE: "Cutting Zan 0.5.29 hosts; allow=1406,1407",
+      EVENT_NAME: "pull_request",
+      ZAN_PR_NUMBER: "1408",
+      GITHUB_REF: "refs/pull/1408/merge",
+    });
+    assert.notEqual(notAllowed.status, 0, "PR outside allowlist must be blocked");
+    assert.match(`${notAllowed.stdout}\n${notAllowed.stderr}`, /ZAN_ENGINE_FREEZE is active/);
+
+    // Prefix substring match (allow=140 vs PR 1406) MUST be rejected
+    const prefixBlocked = runBudget({
+      ZAN_ENGINE_FREEZE: "Cutting Zan 0.5.29 hosts; allow=140",
+      EVENT_NAME: "pull_request",
+      ZAN_PR_NUMBER: "1406",
+      GITHUB_REF: "refs/pull/1406/merge",
+    });
+    assert.notEqual(prefixBlocked.status, 0, "prefix substring allow=140 must NOT allow PR 1406");
+    assert.match(`${prefixBlocked.stdout}\n${prefixBlocked.stderr}`, /ZAN_ENGINE_FREEZE is active/);
+
+    // No allow= in ZAN_ENGINE_FREEZE rejects even when PR number is set
+    const noAllowBlocked = runBudget({
+      ZAN_ENGINE_FREEZE: "Cutting Zan 0.5.29 hosts",
+      EVENT_NAME: "pull_request",
+      ZAN_PR_NUMBER: "1406",
+      GITHUB_REF: "refs/pull/1406/merge",
+    });
+    assert.notEqual(noAllowBlocked.status, 0, "freeze without allow= must reject PR 1406");
+    assert.match(`${noAllowBlocked.stdout}\n${noAllowBlocked.stderr}`, /ZAN_ENGINE_FREEZE is active/);
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }

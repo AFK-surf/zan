@@ -101,10 +101,50 @@ if [ "$BASE_OK" -eq 1 ]; then
       FREEZE_HITS+=("$changed_path")
     done < "$FREEZE_HITS_FILE"
     if [ "${#FREEZE_HITS[@]}" -gt 0 ]; then
-      echo "ERROR: ZAN_ENGINE_FREEZE is active (${FREEZE_REASON}) — refusing ENGINE_INPUTS changes:" >&2
-      printf '  %s\n' "${FREEZE_HITS[@]}" >&2
-      echo "Hint: Retry after the release freeze lifts. See docs/release-policy.md for the host cut procedure." >&2
-      exit 1
+      ALLOWED_PR="$(
+        FREEZE_REASON="$FREEZE_REASON" node --input-type=module -e '
+          const reason = process.env.FREEZE_REASON || "";
+          const eventName = process.env.EVENT_NAME || "";
+          const allowSet = new Set();
+          const allowRe = /(?:^|[\s;,])allow=([0-9]+(?:\s*,\s*[0-9]+)*)(?=$|[\s;,])/gi;
+          for (const m of reason.matchAll(allowRe)) {
+            for (const part of m[1].split(",")) {
+              const num = part.trim();
+              if (/^[0-9]+$/.test(num)) allowSet.add(num);
+            }
+          }
+          const resolvePr = () => {
+            const explicit = (process.env.ZAN_PR_NUMBER || "").trim();
+            if (/^[0-9]+$/.test(explicit)) return explicit;
+            const ghRef = (process.env.GITHUB_REF || "").trim();
+            let m = ghRef.match(/^refs\/pull\/([0-9]+)(?:\/|$)/);
+            if (m) return m[1];
+            m = ghRef.match(/^refs\/heads\/gh-readonly-queue\/.+\/pr-([0-9]+)-/);
+            if (m) return m[1];
+            const ghRefName = (process.env.GITHUB_REF_NAME || "").trim();
+            m = ghRefName.match(/^gh-readonly-queue\/.+\/pr-([0-9]+)-/);
+            if (m) return m[1];
+            if (eventName !== "pull_request") {
+              const ghHeadRef = (process.env.GITHUB_HEAD_REF || "").trim();
+              m = ghHeadRef.match(/^gh-readonly-queue\/.+\/pr-([0-9]+)-/);
+              if (m) return m[1];
+            }
+            return "";
+          };
+          const prNum = resolvePr();
+          if (prNum && allowSet.has(prNum)) {
+            process.stdout.write(prNum);
+          }
+        '
+      )"
+      if [ -n "$ALLOWED_PR" ]; then
+        echo "ZAN_ENGINE_FREEZE_ALLOWLIST_OK: PR #${ALLOWED_PR} is explicitly allowed by ZAN_ENGINE_FREEZE (${FREEZE_REASON}) — permitting ${#FREEZE_HITS[@]} ENGINE_INPUTS file(s)" >&2
+      else
+        echo "ERROR: ZAN_ENGINE_FREEZE is active (${FREEZE_REASON}) — refusing ENGINE_INPUTS changes:" >&2
+        printf '  %s\n' "${FREEZE_HITS[@]}" >&2
+        echo "Hint: Retry after the release freeze lifts. See docs/release-policy.md for the host cut procedure." >&2
+        exit 1
+      fi
     fi
   fi
 
