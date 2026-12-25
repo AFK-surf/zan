@@ -1,0 +1,517 @@
+diff --git a/content/browser/browser_interface_binders.cc b/content/browser/browser_interface_binders.cc
+index 937378e819d0637789200a3cd5c72d307c6dae29..938265ab6c672e96bef5a05f4a4f0eb7826ab83f 100644
+--- a/content/browser/browser_interface_binders.cc
++++ b/content/browser/browser_interface_binders.cc
+@@ -60,6 +60,7 @@
+ #include "content/browser/renderer_host/media/media_stream_manager.h"
+ #include "content/browser/renderer_host/media/rtc_logging_dispatcher.h"
+ #include "content/browser/renderer_host/media/video_capture_host.h"
++#include "content/browser/renderer_host/render_frame_host_delegate.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/browser/renderer_host/render_process_host_impl.h"
+ #include "content/browser/security/cpsp/child_process_security_policy_impl.h"
+@@ -91,7 +92,9 @@
+ #include "content/public/browser/shared_worker_instance.h"
+ #include "content/public/browser/site_isolation_policy.h"
+ #include "content/public/browser/storage_partition.h"
++#include "content/public/browser/user_browser_context.h"
+ #include "content/public/browser/web_ui_controller_interface_binder.h"
++#include "content/public/browser/zan_drm_eme_observer.h"
+ #include "content/public/common/content_client.h"
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
+@@ -112,6 +115,7 @@
+ #include "media/mojo/mojom/video_decode_perf_history.mojom.h"
+ #include "media/mojo/mojom/video_encoder_metrics_provider.mojom.h"
+ #include "media/mojo/mojom/webrtc_video_perf.mojom.h"
++#include "media/mojo/services/media_metrics_provider.h"
+ #include "media/mojo/services/mojo_video_encoder_metrics_provider_service.h"
+ #include "media/mojo/services/webrtc_video_perf_recorder.h"
+ #include "mojo/public/cpp/bindings/binder_map.h"
+@@ -970,6 +974,98 @@ void BindPictureInPictureService(
+   PictureInPictureServiceImpl::Create(host, std::move(receiver));
+ }
+ 
++void BindZanMediaMetricsProvider(
++    RenderFrameHost* host,
++    mojo::PendingReceiver<media::mojom::MediaMetricsProvider> receiver) {
++  auto* rfh = RenderFrameHostImpl::From(host);
++  media::VideoDecodePerfHistory::SaveCallback save_stats_cb;
++  if (rfh->GetSiteInstance()->GetBrowserContext()->GetVideoDecodePerfHistory()) {
++    save_stats_cb = rfh->GetSiteInstance()
++                        ->GetBrowserContext()
++                        ->GetVideoDecodePerfHistory()
++                        ->GetSaveCallback();
++  }
++
++  auto is_shutting_down_cb = base::BindRepeating(
++      [](base::WeakPtr<RenderFrameHostImpl> weak_rfh) {
++        if (GetContentClient()->browser()->IsShuttingDown()) {
++          return true;
++        }
++        return !weak_rfh ||
++               weak_rfh->GetLifecycleState() ==
++                   RenderFrameHost::LifecycleState::kPendingDeletion;
++      },
++      rfh->GetWeakPtr());
++
++  auto auto_pip_reason_cb = base::BindRepeating(
++      [](base::WeakPtr<RenderFrameHostImpl> weak_rfh) {
++        if (!weak_rfh || !weak_rfh->delegate()) {
++          return media::PictureInPictureEventsInfo::AutoPipReason::kUnknown;
++        }
++        return weak_rfh->delegate()->GetAutoPipInfo().auto_pip_reason;
++      },
++      rfh->GetWeakPtr());
++
++  auto eme_signal_cb = base::BindRepeating(
++      [](GlobalRenderFrameHostId rfh_id,
++         std::shared_ptr<uint64_t> captured_serial,
++         const media::MediaMetricsProvider::EmeSignal& raw) -> bool {
++        WebContents* wc =
++            zan::EligibleDrmEmeWebContents(RenderFrameHost::FromID(rfh_id));
++        if (!wc) {
++          return false;
++        }
++        if (raw.kind == media::MediaMetricsProvider::EmeSignalKind::kStarted) {
++          if (*captured_serial == 0) {
++            *captured_serial = zan::GetDrmEmeNavigationSerial(wc);
++          }
++          return *captured_serial != 0;
++        }
++        if (*captured_serial == 0) {
++          return false;
++        }
++        zan::DrmEmeSignal signal;
++        switch (raw.kind) {
++          case media::MediaMetricsProvider::EmeSignalKind::kStarted:
++            return false;
++          case media::MediaMetricsProvider::EmeSignalKind::kPipelineError:
++            signal.kind = zan::DrmEmeSignalKind::kPipelineError;
++            break;
++          case media::MediaMetricsProvider::EmeSignalKind::
++              kWaitingForKeyStalled:
++            signal.kind = zan::DrmEmeSignalKind::kWaitingForKeyStalled;
++            break;
++          case media::MediaMetricsProvider::EmeSignalKind::
++              kWaitingForKeyTeardown:
++            signal.kind = zan::DrmEmeSignalKind::kWaitingForKeyTeardown;
++            break;
++          case media::MediaMetricsProvider::EmeSignalKind::kPlaybackHealthy:
++            signal.kind = zan::DrmEmeSignalKind::kPlaybackHealthy;
++            break;
++        }
++        signal.navigation_serial = *captured_serial;
++        signal.key_system = raw.key_system;
++        signal.status_code = raw.pipeline_status;
++        signal.has_waiting_for_key = raw.has_waiting_for_key;
++        signal.has_reached_have_enough = raw.has_reached_have_enough;
++        signal.has_first_frame = raw.has_first_frame;
++        zan::NotifyDrmEmeObserver(wc, signal);
++        return true;
++      },
++      rfh->GetGlobalId(), std::make_shared<uint64_t>(0));
++
++  media::MediaMetricsProvider::Create(
++      GetUserBrowserContext(*rfh)->IsOffTheRecord()
++          ? media::MediaMetricsProvider::BrowsingMode::kIncognito
++          : media::MediaMetricsProvider::BrowsingMode::kNormal,
++      rfh->IsOutermostMainFrame()
++          ? media::MediaMetricsProvider::FrameStatus::kTopFrame
++          : media::MediaMetricsProvider::FrameStatus::kNotTopFrame,
++      rfh->GetPage().last_main_document_source_id(), std::move(save_stats_cb),
++      std::move(is_shutting_down_cb), std::move(auto_pip_reason_cb),
++      std::move(receiver), std::move(eme_signal_cb));
++}
++
+ template <auto Method, typename Interface>
+ void BindRenderFrameHostImpl(RenderFrameHost* host,
+                              mojo::PendingReceiver<Interface> receiver)
+@@ -1331,9 +1427,7 @@ void PopulateBinderMapWithContext(
+           &RenderFrameHostImpl::BindKeySystemSupportReceiver>);
+ #endif
+ 
+-  map->Add<media::mojom::MediaMetricsProvider>(
+-      &BindRenderFrameHostImpl<
+-          &RenderFrameHostImpl::BindMediaMetricsProviderReceiver>);
++  map->Add<media::mojom::MediaMetricsProvider>(&BindZanMediaMetricsProvider);
+ 
+   map->Add<media::mojom::VideoEncoderMetricsProvider>(
+       &BindRenderFrameHostImpl<
+diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/media/media_interface_proxy.cc
+index 985e260a0b196bc44939accd3ae8263b8929106e..fdf7735d6bedec204c942a7b2ccea6b07a7b9db9 100644
+--- a/content/browser/media/media_interface_proxy.cc
++++ b/content/browser/media/media_interface_proxy.cc
+@@ -31,6 +31,7 @@
+ #include "content/public/browser/service_process_host.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/zan_drm_eme_observer.h"
+ #include "content/public/common/cdm_info.h"
+ #include "content/public/common/content_client.h"
+ #include "media/base/cdm_context.h"
+@@ -544,6 +545,40 @@ void MediaInterfaceProxy::CreateMediaFoundationRenderer(
+ void MediaInterfaceProxy::CreateCdm(const media::CdmConfig& cdm_config,
+                                     CreateCdmCallback create_cdm_cb) {
+   CHECK(thread_checker_.CalledOnValidThread(), base::NotFatalUntil::M160);
++  if (WebContents* wc = zan::EligibleDrmEmeWebContents(&render_frame_host())) {
++    const uint64_t entry_serial = zan::GetDrmEmeNavigationSerial(wc);
++    if (entry_serial != 0) {
++      create_cdm_cb = base::BindOnce(
++          [](CreateCdmCallback original_cb, GlobalRenderFrameHostId rfh_id,
++             uint64_t serial, std::string key_system,
++             mojo::PendingRemote<media::mojom::ContentDecryptionModule>
++                 receiver,
++             media::mojom::CdmContextPtr cdm_context,
++             media::CreateCdmStatus status) {
++            const bool cdm_created = static_cast<bool>(receiver);
++            std::move(original_cb)
++                .Run(std::move(receiver), std::move(cdm_context), status);
++            if (WebContents* target_wc = zan::EligibleDrmEmeWebContents(
++                    RenderFrameHost::FromID(rfh_id))) {
++              zan::DrmEmeSignal signal;
++              signal.kind = zan::DrmEmeSignalKind::kCdmCreationResult;
++              signal.navigation_serial = serial;
++              signal.key_system = std::move(key_system);
++              signal.status_code = static_cast<int>(status);
++              signal.cdm_created = cdm_created;
++              zan::NotifyDrmEmeObserver(target_wc, signal);
++            }
++          },
++          std::move(create_cdm_cb), render_frame_host().GetGlobalId(),
++          entry_serial, cdm_config.key_system);
++    }
++  }
++  CreateCdmInternal(cdm_config, std::move(create_cdm_cb));
++}
++
++void MediaInterfaceProxy::CreateCdmInternal(const media::CdmConfig& cdm_config,
++                                            CreateCdmCallback create_cdm_cb) {
++  CHECK(thread_checker_.CalledOnValidThread(), base::NotFatalUntil::M160);
+   DVLOG(1) << __func__ << ": cdm_config=" << cdm_config;
+ 
+   // Handle `use_hw_secure_codecs` cases first.
+@@ -699,7 +734,7 @@ void MediaInterfaceProxy::OnCdmCreated(
+     }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+-    CreateCdm(cdm_config, std::move(callback));
++    CreateCdmInternal(cdm_config, std::move(callback));
+     return;
+   }
+ 
+diff --git a/content/browser/media/media_interface_proxy.h b/content/browser/media/media_interface_proxy.h
+index fb8250fdd8a0651e5aa14d9a1a1858ddcca322ea..9e95702ba93905134b7a5e8b74896160566e1299 100644
+--- a/content/browser/media/media_interface_proxy.h
++++ b/content/browser/media/media_interface_proxy.h
+@@ -102,6 +102,9 @@ class CONTENT_EXPORT MediaInterfaceProxy final
+   mojo::PendingRemote<media::mojom::FrameInterfaceFactory> GetFrameServices(
+       const media::CdmType& cdm_type);
+ 
++  void CreateCdmInternal(const media::CdmConfig& cdm_config,
++                         CreateCdmCallback create_cdm_cb);
++
+   void OnCdmCreated(
+       const media::CdmConfig& cdm_config,
+       CreateCdmCallback callback,
+diff --git a/media/mojo/services/media_metrics_provider.cc b/media/mojo/services/media_metrics_provider.cc
+index 6004e0f089747865636c11ac903c6168599571a6..cd5cf7fa26f5c62e8888463bc9c2df6d5bf94712 100644
+--- a/media/mojo/services/media_metrics_provider.cc
++++ b/media/mojo/services/media_metrics_provider.cc
+@@ -8,6 +8,7 @@
+ #include <utility>
+ 
+ #include "base/atomic_sequence_num.h"
++#include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "build/build_config.h"
+@@ -60,6 +61,13 @@ MediaPlayerUkmId GetNextMediaPlayerUkmId() {
+ 
+ constexpr char kInvalidInitialize[] = "Initialize() was not called correctly.";
+ 
++constexpr base::TimeDelta kEmeWaitingForKeyStallTimeout = base::Seconds(6);
++
++MediaMetricsProvider::EmeSignal::EmeSignal() = default;
++MediaMetricsProvider::EmeSignal::EmeSignal(const EmeSignal&) = default;
++MediaMetricsProvider::EmeSignal& MediaMetricsProvider::EmeSignal::operator=(
++    const EmeSignal&) = default;
++MediaMetricsProvider::EmeSignal::~EmeSignal() = default;
+ 
+ MediaMetricsProvider::PipelineInfo::PipelineInfo(bool is_incognito)
+     : is_incognito(is_incognito) {}
+@@ -72,16 +80,25 @@ MediaMetricsProvider::MediaMetricsProvider(
+     ukm::SourceId source_id,
+     VideoDecodePerfHistory::SaveCallback save_cb,
+     IsShuttingDownCallback is_shutting_down_cb,
+-    PictureInPictureEventsInfo::AutoPipReasonCallback auto_pip_reason_cb)
++    PictureInPictureEventsInfo::AutoPipReasonCallback auto_pip_reason_cb,
++    EmeSignalCallback eme_signal_cb)
+     : player_id_(GetNextMediaPlayerUkmId()),
+       is_top_frame_(is_top_frame == FrameStatus::kTopFrame),
+       source_id_(source_id),
+       save_cb_(std::move(save_cb)),
+       is_shutting_down_cb_(std::move(is_shutting_down_cb)),
+       auto_pip_reason_cb_(std::move(auto_pip_reason_cb)),
++      eme_signal_cb_(std::move(eme_signal_cb)),
+       uma_info_(is_incognito == BrowsingMode::kIncognito) {}
+ 
+ MediaMetricsProvider::~MediaMetricsProvider() {
++  waiting_for_key_timer_.Stop();
++  if (CanReportWaitingForKeyFailure() &&
++      uma_info_.last_pipeline_status == PIPELINE_OK &&
++      (!is_shutting_down_cb_ || !is_shutting_down_cb_.Run())) {
++    eme_signal_cb_.Run(BuildEmeSignal(EmeSignalKind::kWaitingForKeyTeardown));
++  }
++
+   if (!IsInitialized())
+     return;
+ 
+@@ -247,11 +264,13 @@ void MediaMetricsProvider::Create(
+     VideoDecodePerfHistory::SaveCallback save_cb,
+     IsShuttingDownCallback is_shutting_down_cb,
+     PictureInPictureEventsInfo::AutoPipReasonCallback auto_pip_reason_cb,
+-    mojo::PendingReceiver<mojom::MediaMetricsProvider> receiver) {
++    mojo::PendingReceiver<mojom::MediaMetricsProvider> receiver,
++    EmeSignalCallback eme_signal_cb) {
+   mojo::MakeSelfOwnedReceiver(
+       std::make_unique<MediaMetricsProvider>(
+           is_incognito, is_top_frame, source_id, std::move(save_cb),
+-          std::move(is_shutting_down_cb), std::move(auto_pip_reason_cb)),
++          std::move(is_shutting_down_cb), std::move(auto_pip_reason_cb),
++          std::move(eme_signal_cb)),
+       std::move(receiver));
+ }
+ 
+@@ -271,6 +290,7 @@ void MediaMetricsProvider::SetHasVideo(VideoCodec video_codec) {
+ 
+ void MediaMetricsProvider::SetHaveEnough() {
+   uma_info_.has_reached_have_enough = true;
++  NotifyEmePlaybackHealthy();
+ }
+ 
+ void MediaMetricsProvider::SetVideoPipelineInfo(const VideoPipelineInfo& info) {
+@@ -300,6 +320,9 @@ void MediaMetricsProvider::Initialize(
+       .url_scheme = url_scheme,
+       .media_stream_type = media_stream_type,
+   });
++  if (media_stream_type != mojom::MediaStreamType::kNone) {
++    waiting_for_key_timer_.Stop();
++  }
+   CHECK(IsInitialized(), base::NotFatalUntil::M163);
+ }
+ 
+@@ -323,6 +346,13 @@ void MediaMetricsProvider::OnError(const PipelineStatus& status) {
+   }
+ 
+   uma_info_.last_pipeline_status = status.code();
++  waiting_for_key_timer_.Stop();
++  if (eme_observed_ && uma_info_.is_eme && status.code() != PIPELINE_OK &&
++      (!media_info_.has_value() ||
++       media_info_->media_stream_type == mojom::MediaStreamType::kNone) &&
++      eme_signal_cb_) {
++    eme_signal_cb_.Run(BuildEmeSignal(EmeSignalKind::kPipelineError));
++  }
+ }
+ 
+ void MediaMetricsProvider::OnFallback(const PipelineStatus& status) {
+@@ -338,6 +368,8 @@ void MediaMetricsProvider::OnFallback(const PipelineStatus& status) {
+ void MediaMetricsProvider::SetIsEME() {
+   // This may be called before Initialize().
+   uma_info_.is_eme = true;
++  EnsureEmeObservationStarted();
++  MaybeStartWaitingForKeyTimer();
+ }
+ 
+ void MediaMetricsProvider::SetHasTrackChange() {
+@@ -354,6 +386,7 @@ void MediaMetricsProvider::SetTimeToFirstFrame(base::TimeDelta elapsed) {
+   CHECK(IsInitialized(), base::NotFatalUntil::M163);
+   CHECK_EQ(time_to_first_frame_, kNoTimestamp, base::NotFatalUntil::M163);
+   time_to_first_frame_ = elapsed;
++  NotifyEmePlaybackHealthy();
+ }
+ 
+ void MediaMetricsProvider::SetTimeToPlayReady(base::TimeDelta elapsed) {
+@@ -383,10 +416,18 @@ void MediaMetricsProvider::SetDemuxerType(DemuxerType demuxer_type) {
+ 
+ void MediaMetricsProvider::SetKeySystem(const std::string& key_system) {
+   key_system_ = key_system;
++  if (uma_info_.is_eme) {
++    EnsureEmeObservationStarted();
++    MaybeStartWaitingForKeyTimer();
++  }
+ }
+ 
+ void MediaMetricsProvider::SetHasWaitingForKey() {
+   has_waiting_for_key_ = true;
++  if (uma_info_.is_eme) {
++    EnsureEmeObservationStarted();
++    MaybeStartWaitingForKeyTimer();
++  }
+ }
+ 
+ void MediaMetricsProvider::SetIsHardwareSecure() {
+@@ -435,6 +476,64 @@ void MediaMetricsProvider::AcquirePlaybackEventsRecorder(
+ #endif
+ }
+ 
++bool MediaMetricsProvider::CanReportWaitingForKeyFailure() const {
++  return eme_observed_ && !eme_stall_reported_ && eme_signal_cb_ &&
++         uma_info_.is_eme && has_waiting_for_key_ &&
++         !uma_info_.has_reached_have_enough &&
++         time_to_first_frame_ == kNoTimestamp &&
++         (!media_info_.has_value() ||
++          media_info_->media_stream_type == mojom::MediaStreamType::kNone);
++}
++
++MediaMetricsProvider::EmeSignal MediaMetricsProvider::BuildEmeSignal(
++    EmeSignalKind kind) const {
++  EmeSignal signal;
++  signal.kind = kind;
++  signal.key_system = key_system_;
++  signal.pipeline_status = uma_info_.last_pipeline_status;
++  signal.has_waiting_for_key = has_waiting_for_key_;
++  signal.has_reached_have_enough = uma_info_.has_reached_have_enough;
++  signal.has_first_frame = time_to_first_frame_ != kNoTimestamp;
++  return signal;
++}
++
++void MediaMetricsProvider::EnsureEmeObservationStarted() {
++  if (eme_observation_attempted_ || !eme_signal_cb_) {
++    return;
++  }
++  eme_observation_attempted_ = true;
++  eme_observed_ = eme_signal_cb_.Run(BuildEmeSignal(EmeSignalKind::kStarted));
++}
++
++void MediaMetricsProvider::MaybeStartWaitingForKeyTimer() {
++  if (!CanReportWaitingForKeyFailure() || waiting_for_key_timer_.IsRunning()) {
++    return;
++  }
++  waiting_for_key_timer_.Start(
++      FROM_HERE, kEmeWaitingForKeyStallTimeout,
++      base::BindOnce(&MediaMetricsProvider::OnWaitingForKeyStallTimeout,
++                     base::Unretained(this)));
++}
++
++void MediaMetricsProvider::OnWaitingForKeyStallTimeout() {
++  if (!CanReportWaitingForKeyFailure() ||
++      (is_shutting_down_cb_ && is_shutting_down_cb_.Run())) {
++    return;
++  }
++  eme_stall_reported_ = true;
++  eme_signal_cb_.Run(BuildEmeSignal(EmeSignalKind::kWaitingForKeyStalled));
++}
++
++void MediaMetricsProvider::NotifyEmePlaybackHealthy() {
++  waiting_for_key_timer_.Stop();
++  if (!eme_observed_ || eme_healthy_reported_ || !uma_info_.is_eme ||
++      !eme_signal_cb_ || (is_shutting_down_cb_ && is_shutting_down_cb_.Run())) {
++    return;
++  }
++  eme_healthy_reported_ = true;
++  eme_signal_cb_.Run(BuildEmeSignal(EmeSignalKind::kPlaybackHealthy));
++}
++
+ bool MediaMetricsProvider::IsInitialized() const {
+   return media_info_.has_value();
+ }
+diff --git a/media/mojo/services/media_metrics_provider.h b/media/mojo/services/media_metrics_provider.h
+index c70a9fb973c931ec35f0d43851be14785ebf4533..6b3a7f821210ba7a28964b39466314c589c1cff8 100644
+--- a/media/mojo/services/media_metrics_provider.h
++++ b/media/mojo/services/media_metrics_provider.h
+@@ -10,7 +10,9 @@
+ #include <optional>
+ #include <string>
+ 
++#include "base/functional/callback_helpers.h"
+ #include "base/time/time.h"
++#include "base/timer/timer.h"
+ #include "base/types/id_type.h"
+ #include "media/base/container_names.h"
+ #include "media/base/demuxer.h"
+@@ -44,13 +46,38 @@ class MEDIA_MOJO_EXPORT MediaMetricsProvider
+ 
+   using IsShuttingDownCallback = base::RepeatingCallback<bool(void)>;
+ 
++  enum class EmeSignalKind {
++    kStarted,
++    kPipelineError,
++    kWaitingForKeyStalled,
++    kWaitingForKeyTeardown,
++    kPlaybackHealthy,
++  };
++
++  struct MEDIA_MOJO_EXPORT EmeSignal {
++    EmeSignal();
++    EmeSignal(const EmeSignal&);
++    EmeSignal& operator=(const EmeSignal&);
++    ~EmeSignal();
++
++    EmeSignalKind kind = EmeSignalKind::kStarted;
++    std::string key_system;
++    int pipeline_status = PIPELINE_OK;
++    bool has_waiting_for_key = false;
++    bool has_reached_have_enough = false;
++    bool has_first_frame = false;
++  };
++
++  using EmeSignalCallback = base::RepeatingCallback<bool(const EmeSignal&)>;
++
+   MediaMetricsProvider(
+       BrowsingMode is_incognito,
+       FrameStatus is_top_frame,
+       ukm::SourceId source_id,
+       VideoDecodePerfHistory::SaveCallback save_cb,
+       IsShuttingDownCallback is_shutting_down_cb,
+-      PictureInPictureEventsInfo::AutoPipReasonCallback auto_pip_reason_cb);
++      PictureInPictureEventsInfo::AutoPipReasonCallback auto_pip_reason_cb,
++      EmeSignalCallback eme_signal_cb = base::NullCallback());
+ 
+   MediaMetricsProvider(const MediaMetricsProvider&) = delete;
+   MediaMetricsProvider& operator=(const MediaMetricsProvider&) = delete;
+@@ -72,7 +99,8 @@ class MEDIA_MOJO_EXPORT MediaMetricsProvider
+       VideoDecodePerfHistory::SaveCallback save_cb,
+       IsShuttingDownCallback is_shutting_down_cb,
+       PictureInPictureEventsInfo::AutoPipReasonCallback auto_pip_reason_cb,
+-      mojo::PendingReceiver<mojom::MediaMetricsProvider> receiver);
++      mojo::PendingReceiver<mojom::MediaMetricsProvider> receiver,
++      EmeSignalCallback eme_signal_cb = base::NullCallback());
+ 
+  private:
+   struct PipelineInfo {
+@@ -138,6 +166,13 @@ class MEDIA_MOJO_EXPORT MediaMetricsProvider
+   void ReportPipelineUMA();
+   std::string GetUMANameForAVStream(const PipelineInfo& player_info);
+ 
++  bool CanReportWaitingForKeyFailure() const;
++  EmeSignal BuildEmeSignal(EmeSignalKind kind) const;
++  void EnsureEmeObservationStarted();
++  void MaybeStartWaitingForKeyTimer();
++  void OnWaitingForKeyStallTimeout();
++  void NotifyEmePlaybackHealthy();
++
+   bool IsInitialized() const;
+ 
+   // Session unique ID which maps to a given WebMediaPlayerImpl instances. Used
+@@ -152,6 +187,7 @@ class MEDIA_MOJO_EXPORT MediaMetricsProvider
+   const VideoDecodePerfHistory::SaveCallback save_cb_;
+   const IsShuttingDownCallback is_shutting_down_cb_;
+   const PictureInPictureEventsInfo::AutoPipReasonCallback auto_pip_reason_cb_;
++  const EmeSignalCallback eme_signal_cb_;
+ 
+   // UMA pipeline packaged data
+   PipelineInfo uma_info_;
+@@ -172,6 +208,12 @@ class MEDIA_MOJO_EXPORT MediaMetricsProvider
+   std::optional<double> visibility_ratio_at_playback_start_;
+ 
+   std::optional<container_names::MediaContainerName> container_name_;
++
++  bool eme_observation_attempted_ = false;
++  bool eme_observed_ = false;
++  bool eme_stall_reported_ = false;
++  bool eme_healthy_reported_ = false;
++  base::OneShotTimer waiting_for_key_timer_;
+ };
+ 
+ }  // namespace media
