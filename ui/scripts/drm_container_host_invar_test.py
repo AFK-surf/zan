@@ -702,17 +702,24 @@ DrmCookieRecord SecureCookie(std::string_view name, std::string_view value) {
 }
 
 void TestMacBackendAndMasterSwitchMask() {
-  // macOS unsupported mask still blocks the master switch (shortcuts, back/forward, cookies).
-  check((kDrmInvarMacUnsupported & kDrmInvarBlocksMasterSwitch) != 0,
-        "macOS mask still blocks master switch");
+  // macOS unsupported mask keeps all unverified blocking bits set and blocks
+  // the master switch (hidden load, mute, focus, renderer crash, shortcuts,
+  // back/forward, and cookies).
+  const uint32_t kFourUnverifiedBits =
+      kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoFocus |
+      kDrmInvarNoRendererCrash;
+  check((kDrmInvarMacUnsupported & kDrmInvarBlocksMasterSwitch) ==
+            kDrmInvarBlocksMasterSwitch,
+        "macOS mask keeps all master-switch blocking bits set");
+  check((kDrmInvarMacUnsupported & kFourUnverifiedBits) == kFourUnverifiedBits,
+        "macOS mask keeps unverified hidden-load, mute, focus, and renderer-crash bits set");
   check((kDrmInvarMacUnsupported & kDrmInvarNoShortcuts) != 0 &&
             (kDrmInvarMacUnsupported & kDrmInvarNoBackForward) != 0 &&
             (kDrmInvarMacUnsupported & kDrmInvarNoCookieReport) != 0 &&
             (kDrmInvarMacUnsupported & kDrmInvarNoCookieReconcile) != 0,
         "macOS mask keeps shortcuts, back/forward and cookie bits set");
-  check((kDrmInvarMacUnsupported &
-         (kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoFocus | kDrmInvarNoRendererCrash)) == 0,
-        "macOS mask clears verified hidden-load, mute, focus, and renderer-crash bits");
+  check(kDrmInvarMacUnsupported == kDrmInvarUnsupported,
+        "macOS mask remains conservative until end-to-end verified");
 
   // Reject wrong backends.
   Delegate d;
@@ -740,7 +747,7 @@ void TestMacBackendAndMasterSwitchMask() {
     check(!bad.Attach(&g_parent, native, &d), "host constructed with kChromiumNative refuses Attach");
   }
 
-  // Hidden load on macOS: no kDrmInvarNoHiddenLoad unsupported report, activates while hidden.
+  // Default macOS mask reports hidden load and initial mute as unsupported until verified.
   {
     Log log;
     Delegate d2;
@@ -751,8 +758,8 @@ void TestMacBackendAndMasterSwitchMask() {
     p.initially_visible = false;
     p.initially_muted = true;
     check(host.Attach(&g_parent, p, &d2), "macOS hidden attach succeeds");
-    check(log.NotDone(kDrmInvarNoHiddenLoad) == 0 && log.NotDone(kDrmInvarNoMute) == 0,
-          "macOS hidden load and initial mute do not report unsupported");
+    check(log.NotDone(kDrmInvarNoHiddenLoad) == 1 && log.NotDone(kDrmInvarNoMute) == 1,
+          "default macOS mask reports hidden load and initial mute as unsupported");
     check(log.opens.size() == 1 && log.opens[0].initially_muted, "initially_muted passed to Open");
     host.OnSurfaceActivated(3, true, "");
     log.Run();
@@ -786,7 +793,10 @@ void TestMacBackendAndMasterSwitchMask() {
 void TestMuteFocusAndAudibleWhenSupported(DrmContainerBackend backend) {
   Log log;
   Delegate d;
-  const uint32_t caps = kDrmInvarMacUnsupported & ~kDrmInvarNoAudible;
+  const uint32_t caps =
+      kDrmInvarMacUnsupported &
+      ~(kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoFocus |
+        kDrmInvarNoRendererCrash | kDrmInvarNoAudible);
   DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), backend, caps);
   DrmContainerCreateParams p = ParamsFor(backend, 10, ProfileStorage("p"));
   p.initially_visible = false;
@@ -948,6 +958,12 @@ void TestShortcutClassifiersAndActiveGating() {
             ClassifyMacDrmKey("Tab", false, false, false, false) == DrmHostShortcut::kNone &&
             ClassifyMacDrmKey("", true, false, false, false) == DrmHostShortcut::kNone,
         "macOS shortcut classifier");
+  // Non-Latin layout contract on macOS: multi-byte Cyrillic 'ц' (U+0446, UTF-8
+  // 0xD1 0x86) returns kNone, while the physical key's normalized Latin 'w' +
+  // Cmd returns kCloseTab.
+  check(ClassifyMacDrmKey("\xD1\x86", true, false, false, false) == DrmHostShortcut::kNone &&
+            ClassifyMacDrmKey("w", true, false, false, false) == DrmHostShortcut::kCloseTab,
+        "macOS non-Latin key returns kNone while normalized Latin key with Cmd classifies");
 
   // OnSurfaceShortcut only forwards when phase_ == kActive (both backends).
   for (const DrmContainerBackend backend :
@@ -1117,7 +1133,9 @@ void TestOpenReportCookiesReloadBypassAndHideReport(DrmContainerBackend backend)
 
 void TestInitialCookieReconciliation(DrmContainerBackend backend) {
   const uint32_t with_cookies =
-      kDrmInvarMacUnsupported & ~(kDrmInvarNoCookieReport | kDrmInvarNoCookieReconcile);
+      kDrmInvarMacUnsupported &
+      ~(kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoCookieReport |
+        kDrmInvarNoCookieReconcile);
   const DrmCookieRecord stale = SecureCookie("stale", "old");
   const DrmCookieRecord keep = SecureCookie("keep", "v1");
   const DrmCookieRecord fresh = SecureCookie("fresh", "v2");
@@ -1484,6 +1502,154 @@ void TestInitialCookieReconciliation(DrmContainerBackend backend) {
   }
 }
 
+void TestReentrantCallbackTeardownWhileSurfaceAlive(DrmContainerBackend backend) {
+  enum class Path {
+    kActivationFailed,
+    kExitedDuringReconcile,
+    kExitedWhileActive,
+  };
+  enum class Reentry {
+    kDetachAndDestroy,
+    kDestroyHost,
+  };
+
+  struct ReentrantDelegate final : DrmContainerHostDelegate {
+    int failed_count = 0;
+    int crashed_count = 0;
+    std::function<void()> on_failed;
+    std::function<void()> on_crashed;
+
+    void OnDrmContainerActivated(uint64_t) override {}
+    void OnDrmContainerActivationFailed(uint64_t, std::string_view) override {
+      ++failed_count;
+      if (on_failed) {
+        auto fn = std::move(on_failed);
+        fn();
+      }
+    }
+    void OnDrmContainerCrashed(uint64_t) override {
+      ++crashed_count;
+      if (on_crashed) {
+        auto fn = std::move(on_crashed);
+        fn();
+      }
+    }
+    void OnDrmNavigationStateChanged(const DrmNavigationState&) override {}
+    void OnDrmHostShortcut(DrmHostShortcut) override {}
+    void OnDrmCookiesChanged(std::string_view, std::vector<DrmCookieRecord>) override {}
+    void OnDrmContainerFocusChanged(bool) override {}
+  };
+
+  const uint32_t with_reconcile =
+      kDrmInvarMacUnsupported &
+      ~(kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoCookieReport |
+        kDrmInvarNoCookieReconcile);
+  const DrmCookieRecord keep = SecureCookie("keep", "v1");
+
+  for (const Path path :
+       {Path::kActivationFailed, Path::kExitedDuringReconcile, Path::kExitedWhileActive}) {
+    for (const bool persistent : {true, false}) {
+      for (const Reentry reentry : {Reentry::kDetachAndDestroy, Reentry::kDestroyHost}) {
+        CookieSurfaceLog log;
+        ReentrantDelegate d;
+        const uint32_t mask = (path == Path::kExitedDuringReconcile)
+                                  ? with_reconcile
+                                  : kDrmInvarMacUnsupported;
+        auto host = std::make_unique<DrmInvarContainerHost>(
+            std::make_unique<CookieFakeSurface>(&log), backend, mask);
+
+        DrmStoragePolicy storage;
+        if (persistent) {
+          storage = ProfileStorage("p");
+        } else if (path == Path::kExitedDuringReconcile) {
+          storage.persistent = false;
+          storage.allow_cookie_sync_from_profile = true;
+          storage.allow_cookie_writeback_to_profile = false;
+        } else {
+          storage = ComputeDrmStoragePolicy(true, "p");
+        }
+
+        const uint64_t gen = 40;
+        DrmContainerCreateParams p = ParamsFor(backend, gen, storage);
+        if (path == Path::kExitedDuringReconcile) {
+          p.initial_cookies = {keep};
+        }
+        check(host->Attach(&g_parent, p, &d), "reentrant teardown test attached");
+
+        std::string partition;
+        if (path == Path::kExitedDuringReconcile) {
+          check(log.reads.size() == 1 && log.base.opens.empty(),
+                "mid-reconcile path stops before Open");
+          partition = log.reads[0].partition;
+        } else {
+          check(log.base.opens.size() == 1, "open sent immediately");
+          partition = log.base.opens[0].partition;
+        }
+        check(persistent ? (partition == DrmContainerPartitionForProfile("p"))
+                         : (partition.rfind("zan-drm-private-", 0) == 0),
+              "partition matches persistence mode");
+
+        if (path == Path::kExitedWhileActive) {
+          host->OnSurfaceActivated(gen, true, "");
+          log.base.Run();
+          check(host->IsAlive() && d.failed_count == 0 && d.crashed_count == 0,
+                "active before runtime exit");
+        }
+
+        auto action = [&]() {
+          if (reentry == Reentry::kDetachAndDestroy) {
+            host->DetachAndDestroy();
+          } else {
+            host.reset();
+          }
+        };
+        if (path == Path::kExitedWhileActive) {
+          d.on_crashed = action;
+          host->OnSurfaceFailed(gen, DrmInvarFailure::kRendererExited);
+        } else if (path == Path::kExitedDuringReconcile) {
+          d.on_failed = action;
+          host->OnSurfaceFailed(gen, DrmInvarFailure::kRendererExited);
+        } else {
+          d.on_failed = action;
+          host->OnSurfaceActivated(gen, false, "activation_failed");
+        }
+        log.base.Run();
+
+        if (reentry == Reentry::kDetachAndDestroy) {
+          check(host != nullptr && !host->IsAlive(), "detached host not alive");
+          host.reset();
+        } else {
+          check(host == nullptr, "host destroyed inside callback");
+        }
+
+        const size_t n = log.base.calls.size();
+        check(log.base.destroyed, "surface destroyed");
+        check(log.base.Count("close") == 1, "Close called exactly once");
+        check(log.base.Count("destroy") == 1, "Destroy called exactly once");
+        if (persistent) {
+          check(log.base.Count("drop ") == 0, "persistent partition never dropped");
+          check(n >= 2 && log.base.calls[n - 2] == "close" &&
+                    log.base.calls[n - 1] == "destroy",
+                "persistent teardown order: Close -> Destroy");
+        } else {
+          check(log.base.Count("drop ") == 1, "non-persistent partition dropped once");
+          check(n >= 3 && log.base.calls[n - 3] == "close" &&
+                    log.base.calls[n - 2] == "drop " + partition &&
+                    log.base.calls[n - 1] == "destroy",
+                "non-persistent teardown order: Close -> DropPartition -> Destroy");
+        }
+        if (path == Path::kExitedWhileActive) {
+          check(d.crashed_count == 1 && d.failed_count == 0,
+                "single crash callback");
+        } else {
+          check(d.failed_count == 1 && d.crashed_count == 0,
+                "single activation-failed callback");
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1502,6 +1668,7 @@ int main() {
     TestRuntimeCookieReportGating(backend);
     TestOpenReportCookiesReloadBypassAndHideReport(backend);
     TestInitialCookieReconciliation(backend);
+    TestReentrantCallbackTeardownWhileSurfaceAlive(backend);
   }
   std::cout << "DRM_CONTAINER_HOST_INVAR_PASS checks=" << g_checks << "\n";
   return 0;
