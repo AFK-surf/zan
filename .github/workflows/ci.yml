@@ -510,74 +510,16 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Turn off Defender real-time scan
-        shell: pwsh
-        run: |
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          $paths = [string[]]@(@($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA,
-            "C:\Program Files\LLVM", "C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Windows Kits") |
-            Where-Object { $_ })
-          # Call native CimCmdlets directly (~0.2-0.5 s) to avoid loading the slow Defender CDXML/WinCompat module on pwsh;
-          # fall back to the CDXML cmdlets inside a 12 s bounded runspace only if CIM fails.
-          $ns = 'root/Microsoft/Windows/Defender'
-          $setVia = 'cim'
-          $needFallback = $false
-          try {
-            $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
-            if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
-          } catch {
-            $setVia = 'cim-err'
-            $needFallback = $true
-          }
-          $statVia = 'cim'
-          $rtp = try {
-            $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
-            if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
-            if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
-          } catch {
-            $statVia = 'cim-err'
-            $needFallback = $true
-            'unknown'
-          }
-          $ex = 'skipped (rtp=disabled)'
-          if ($rtp -ne 'disabled' -and -not $needFallback) {
-            try {
-              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
-              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
-              $ex = "excluded $($paths.Count) dirs (cim)"
-            } catch {
-              $needFallback = $true
-            }
-          }
-          if ($needFallback) {
-            $ps = [powershell]::Create()
-            [void]$ps.AddScript({
-              param($paths)
-              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
-              try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
-              catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
-              try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
-              catch { $rtp = "unknown: $($_.Exception.Message)" }
-              "Defender rtp=$rtp; $ex (cmdlet fallback)"
-            }).AddArgument($paths)
-            $run = $ps.BeginInvoke()
-            if ($run.AsyncWaitHandle.WaitOne(12000)) {
-              Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
-            } else {
-              [void]$ps.BeginStop($null, $null)
-              Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
-              [Console]::Out.Flush()
-              [Environment]::Exit(0)
-            }
-          } else {
-            Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
-          }
-
       - uses: actions/checkout@v4
+
+      - name: Turn off Defender real-time scan
+        uses: ./.github/actions/win-disable-defender
+        with:
+          include_toolchain_paths: 'true'
 
       # WIN_TC_ID names the clang, MSVC and Windows SDK the Pion step below builds with (as win-installer-smoke and
       # native-ui-win name theirs), so CAS objects of another toolchain never land in this slot.
-      - name: Install pinned Pion for Windows and record the CAS toolchain id
+      - name: Record pinned Pion revision and CAS toolchain id
         id: deps
         shell: bash
         run: |
@@ -585,8 +527,6 @@ jobs:
           echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
           source ui/deps.env
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
-          export PION_REV
-          bash .github/scripts/fetch-prebuilt-pion.sh windows-x86_64
           CLANG="/c/Program Files/LLVM/bin/clang.exe"
           [ -x "$CLANG" ] || CLANG="$(command -v clang.exe)"
           CLANG_ID="$("$CLANG" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
@@ -594,6 +534,11 @@ jobs:
           MSVC_ID="$(ls "$(cygpath -u "$VSINSTALL")/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
           WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
           echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Setup Windows pionc toolchain
+        uses: ./.github/actions/setup-win-pion
+        with:
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
 
       # Pull requests and merge groups restore only; main runs save. A new toolchain or Pion pin starts from the
       # installer's or the shell's snapshot of the same toolchain and pin; the pack below drops what this run did not use.
@@ -694,21 +639,24 @@ jobs:
           "ZAN_V0514_PION_ROOT=$dir" >> $env:GITHUB_ENV
 
       # The suite builds every Zan binary with this Pion (scripts/release/win-pion-env.ps1).
-      - name: Install pinned Pion for Windows and record the CAS toolchain id
+      - name: Record pinned Pion revision and CAS toolchain id
         id: deps
         shell: bash
         run: |
           set -euo pipefail
           source ui/deps.env
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
-          export PION_REV
-          bash .github/scripts/fetch-prebuilt-pion.sh windows-x86_64
           CLANG="/c/Program Files/LLVM/bin/clang.exe"
           CLANG_ID="$("$CLANG" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
           VSINSTALL="$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')"
           MSVC_ID="$(ls "$(cygpath -u "$VSINSTALL")/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
           WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
           echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Setup Windows pionc toolchain
+        uses: ./.github/actions/setup-win-pion
+        with:
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
 
       - name: Restore Windows updater Pion CAS
         uses: actions/cache/restore@v4
@@ -1582,87 +1530,19 @@ jobs:
           echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
 
       # Merge groups restore only; main runs save.
-      - name: Restore Pion toolchain cache (macOS arm64)
-        id: pion-cache
-        uses: actions/cache/restore@v4
+      - name: Setup macOS Pion toolchain
+        uses: ./.github/actions/setup-macos-pion
         with:
-          path: |
-            .pion/out/pionc2
-            .pion/out/qbe
-            .pion/out/libpionrt.a
-            .pion/out/libpionrt_simd.a
-          key: zan-pion-simd-macos-arm64-${{ steps.deps.outputs.pion_rev }}
-
-      - name: Install pinned macOS Pion toolchain
-        if: steps.pion-cache.outputs.cache-hit != 'true'
-        env:
-          PION_REV: ${{ steps.deps.outputs.pion_rev }}
-        run: |
-          set -euo pipefail
-          if bash .github/scripts/fetch-prebuilt-pion.sh darwin-arm64; then
-            exit 0
-          fi
-          echo "::warning::macOS Pion package unavailable or invalid, bootstrapping from source"
-          git clone --filter=blob:none https://github.com/AFK-surf/pion.git .pion
-          git -C .pion checkout "$PION_REV"
-          OUT_DIR="$PWD/.pion/out"
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          mkdir -p "$OUT_DIR"
-          export PION_QBE="$OUT_DIR/qbe"
-          export PION_RT_LIB="$OUT_DIR/libpionrt.a"
-          sh .pion/scripts/build-qbe.sh "$PION_QBE"
-          # Match the prebuilt runtime so a bootstrap on a newer Mac can still link the pinned host's UI.
-          MACOSX_DEPLOYMENT_TARGET=12.0 sh .pion/scripts/build-runtime.sh --out-dir "$OUT_DIR" --cli
-          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/pionc-seed.ssa"
-          "$PION_QBE" -t arm64_apple --obj -o "$TMP_DIR/pionc0.o" "$TMP_DIR/pionc-seed.ssa"
-          cc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$OUT_DIR/pionc0"
-          PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pionc0" build -o "$OUT_DIR/pionc1" .pion/compiler/src/core .pion/compiler/src/cli
-          PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pionc1" build -o "$OUT_DIR/pionc2" .pion/compiler/src/core .pion/compiler/src/cli
-          rm -f "$OUT_DIR/pionc0" "$OUT_DIR/pionc1" "$OUT_DIR/libpionrt_cli.a"
-
-      - name: Save Pion toolchain cache (macOS arm64, main only)
-        if: github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            .pion/out/pionc2
-            .pion/out/qbe
-            .pion/out/libpionrt.a
-            .pion/out/libpionrt_simd.a
-          key: zan-pion-simd-macos-arm64-${{ steps.deps.outputs.pion_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
 
       # Merge groups restore only; main runs save (includes ui/deps/icon_pack_src to avoid a separate cache restore RTT).
-      - name: Restore pinned Invar, Pion std, and icon pack source
+      - name: Setup pinned Invar, Pion std, and icon pack source
         id: native-deps
-        uses: actions/cache/restore@v4
+        uses: ./.github/actions/setup-invar-deps
         with:
-          path: |
-            ui/deps/invar
-            ui/deps/pion
-            ui/deps/icon_pack_src
-          key: zan-native-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
-
-      - name: Checkout pinned Invar
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.native-deps.outputs.cache-hit }}" != "true" ] && [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
-            echo "Cached ui/deps/invar working tree was dirty; resetting to clean state" >&2
-            git -C ui/deps/invar reset --hard -q
-            git -C ui/deps/invar clean -fdq
-          fi
-          bash ui/scripts/fetch-deps.sh
-
-      - name: Save pinned Invar, Pion std, and icon pack source (main only)
-        id: native-deps-save
-        if: github.ref == 'refs/heads/main' && steps.native-deps.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ui/deps/invar
-            ui/deps/pion
-            ui/deps/icon_pack_src
-          key: ${{ steps.native-deps.outputs.cache-primary-key }}
+          invar_rev: ${{ steps.deps.outputs.invar_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          cache_version: v2
 
       # Merge groups restore only; main runs save (keeps PR runs from writing per-PR CAS snapshots).
       # Kept after Join checkout with the exact hashFiles key shared with release.yml (native_ci_test.py).
@@ -1814,10 +1694,10 @@ jobs:
       # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
       - name: Record macOS UI cache prefixes for Linux prune job
         id: prune-out
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success' || steps.setup-ui-save.outcome == 'success'
+        if: steps.native-deps.outputs.cache-saved == 'true' || steps.pion-cas-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success' || steps.setup-ui-save.outcome == 'success'
         shell: bash
         env:
-          DEPS_SAVED: ${{ steps.native-deps-save.outcome }}
+          DEPS_SAVED: ${{ steps.native-deps.outputs.cache-saved }}
           PION_SAVED: ${{ steps.pion-cas-save.outcome }}
           CPP_SAVED: ${{ steps.cpp-cas-save.outcome }}
           REACH_SAVED: ${{ steps.reach-save.outcome }}
@@ -1825,7 +1705,7 @@ jobs:
         run: |
           prefixes=()
           [ "$PION_SAVED" = success ] && prefixes+=("zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-")
-          [ "$DEPS_SAVED" = success ] && prefixes+=("zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-")
+          [ "$DEPS_SAVED" = true ] && prefixes+=("zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-")
           [ "$CPP_SAVED" = success ] && prefixes+=("zan-macos-cpp-cas-v1-${MACOS_TC_ID}-")
           [ "$REACH_SAVED" = success ] && prefixes+=("zan-macos-reach-v1-${MACOS_TC_ID}-")
           [ "$SETUP_UI_SAVED" = success ] && prefixes+=("zan-macos-setup-ui-v1-${MACOS_TC_ID}-")
@@ -1906,38 +1786,17 @@ jobs:
           node-version: 24
 
       # Pull requests and merge groups restore only; main runs save.
-      - name: Restore pinned Invar and Pion std
-        id: native-deps
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ui/deps/invar
-            ui/deps/pion
-          key: zan-native-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
-
       # Several offline tests read pinned Invar's host sources (win_ime.h and others), and check-pr-budget.sh holds
       # ui/deps/invar to INVAR_REV: the same checkout as native-ui's.
-      - name: Checkout pinned Invar
-        env:
-          ZAN_ICONS: invar # no Pion build here: the empty icon pack, no npm
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.native-deps.outputs.cache-hit }}" != "true" ] && [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
-            echo "Cached ui/deps/invar working tree was dirty; resetting to clean state" >&2
-            git -C ui/deps/invar reset --hard -q
-            git -C ui/deps/invar clean -fdq
-          fi
-          bash ui/scripts/fetch-deps.sh
-
-      - name: Save pinned Invar and Pion std (main only)
-        id: native-deps-save
-        if: github.ref == 'refs/heads/main' && steps.native-deps.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+      - name: Setup pinned Invar and Pion std
+        id: native-deps
+        uses: ./.github/actions/setup-invar-deps
         with:
-          path: |
-            ui/deps/invar
-            ui/deps/pion
-          key: ${{ steps.native-deps.outputs.cache-primary-key }}
+          invar_rev: ${{ steps.deps.outputs.invar_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          cache_version: v1
+          include_icons: 'false'
+          zan_icons: invar
 
       # The host tests' compiled binaries (cpp_host_harness.py; every binary still runs), per clang: pull requests and
       # merge groups restore only, main saves what its run used when these inputs changed.
@@ -2033,7 +1892,7 @@ jobs:
 
       # main keeps the newest 2 snapshots of each; it runs only after main saved a fresh one.
       - name: Prune superseded Linux native-deps, C++ test and red-line caches (main keeps 2)
-        if: steps.native-deps-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success'
+        if: steps.native-deps.outputs.cache-saved == 'true' || steps.cpp-cas-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -2055,9 +1914,8 @@ jobs:
     permissions:
       contents: read
     steps:
-      # pwsh, not bash: a cold Git Bash start is slow, and Defender scans every file the build writes until it is off.
-      # Only this build-and-unit-test job turns it off: the jobs that run real installers keep the runner default.
-      - name: Turn off Defender real-time scan
+      # pwsh, not bash: a cold Git Bash start is slow. Compute WIN_TC_ID before background checkout and cache restores.
+      - name: Prepare Windows toolchain ID and git LF
         shell: pwsh
         run: |
           # pwsh equivalent of PION_CAS_SINCE=$(date +%s) (avoids cold bash start before Restore Windows Pion CAS).
@@ -2066,7 +1924,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git config --global core.eol lf
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # Compute WIN_TC_ID before Defender fallback so even a 12s timeout exit leaves it exported.
           $clangLine = (& 'C:\Program Files\LLVM\bin\clang.exe' --version | Select-Object -First 1)
           if ($LASTEXITCODE -ne 0 -or -not $clangLine) { throw "clang.exe --version failed ($LASTEXITCODE)" }
           $clangId = ([regex]::Replace("$clangLine`n", '[^A-Za-z0-9._-]+', '-')) -replace '-$', ''
@@ -2080,67 +1937,6 @@ jobs:
           $msvcId = Get-LatestVerDir 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC'
           $sdkId = Get-LatestVerDir 'C:\Program Files (x86)\Windows Kits\10\Include'
           "WIN_TC_ID=$clangId-msvc$(if ($msvcId) { $msvcId } else { 'unknown' })-sdk$(if ($sdkId) { $sdkId } else { 'unknown' })" >> $env:GITHUB_ENV
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          # Registered before checkout and cache restore create them, so no existence check.
-          $paths = [string[]]@(@($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA,
-            "C:\Program Files\LLVM", "C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Windows Kits") |
-            Where-Object { $_ })
-          # Call native CimCmdlets directly (~0.2-0.5 s) to avoid loading the slow Defender CDXML/WinCompat module on pwsh;
-          # fall back to the CDXML cmdlets inside a 12 s bounded runspace only if CIM fails (e.g. stopped service 0x800106ba).
-          $ns = 'root/Microsoft/Windows/Defender'
-          $setVia = 'cim'
-          $needFallback = $false
-          try {
-            $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
-            if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
-          } catch {
-            $setVia = 'cim-err'
-            $needFallback = $true
-          }
-          $statVia = 'cim'
-          $rtp = try {
-            $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
-            if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
-            if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
-          } catch {
-            $statVia = 'cim-err'
-            $needFallback = $true
-            'unknown'
-          }
-          $ex = 'skipped (rtp=disabled)'
-          if ($rtp -ne 'disabled' -and -not $needFallback) {
-            try {
-              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
-              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
-              $ex = "excluded $($paths.Count) dirs (cim)"
-            } catch {
-              $needFallback = $true
-            }
-          }
-          if ($needFallback) {
-            $ps = [powershell]::Create()
-            [void]$ps.AddScript({
-              param($paths)
-              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
-              try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
-              catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
-              try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
-              catch { $rtp = "unknown: $($_.Exception.Message)" }
-              "Defender rtp=$rtp; $ex (cmdlet fallback)"
-            }).AddArgument($paths)
-            $run = $ps.BeginInvoke()
-            if ($run.AsyncWaitHandle.WaitOne(12000)) {
-              Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
-            } else {
-              # Disposing a runspace waits for its pipeline: stop it without waiting and leave the process directly.
-              [void]$ps.BeginStop($null, $null)
-              Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
-              [Console]::Out.Flush()
-              [Environment]::Exit(0)
-            }
-          } else {
-            Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
-          }
 
       # AFK-surf/zan is public: replaces actions/checkout@v4 so $RUNNER_TEMP cache restores overlap
       # fetch/checkout. Joined fail-closed (exit code + HEAD == GITHUB_SHA) before workspace steps run.
@@ -2314,6 +2110,12 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $head -ne $want) { throw "HEAD $head != GITHUB_SHA $want" }
           "Join background checkout ok in $($sw.ElapsedMilliseconds)ms (head=$head)"
 
+      # Only this build-and-unit-test job turns Defender off: jobs that run real installers keep the runner default.
+      - name: Turn off Defender real-time scan
+        uses: ./.github/actions/win-disable-defender
+        with:
+          include_toolchain_paths: 'true'
+
       - name: Load pinned Pion & Invar revisions
         id: deps
         shell: bash
@@ -2328,44 +2130,14 @@ jobs:
         with:
           pion_rev: ${{ steps.deps.outputs.pion_rev }}
 
-      - name: Restore pinned Invar, Pion std, and icon pack source
+      - name: Setup pinned Invar, Pion std, icon pack, and WebView2
         id: native-deps
-        uses: actions/cache/restore@v4
+        uses: ./.github/actions/setup-invar-deps
         with:
-          path: |
-            ui/deps/invar
-            ui/deps/pion
-            ui/deps/icon_pack_src
-          key: zan-native-deps-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
-
-      - name: Checkout pinned Invar
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.native-deps.outputs.cache-hit }}" != "true" ] && [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
-            echo "Cached ui/deps/invar working tree was dirty; resetting to clean state" >&2
-            git -C ui/deps/invar reset --hard -q
-            git -C ui/deps/invar clean -fdq
-          fi
-          bash ui/scripts/fetch-deps.sh
-
-      - name: Fetch WebView2
-        shell: bash
-        run: |
-          set -euo pipefail
-          . .github/scripts/ensure-win-unzip.sh
-          (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
-
-      - name: Save pinned Invar, Pion std, and icon pack source (main only)
-        id: native-deps-save
-        if: github.ref == 'refs/heads/main' && steps.native-deps.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ui/deps/invar
-            ui/deps/pion
-            ui/deps/icon_pack_src
-          key: ${{ steps.native-deps.outputs.cache-primary-key }}
+          invar_rev: ${{ steps.deps.outputs.invar_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          cache_version: v3
+          fetch_webview2: 'true'
 
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
         env:
@@ -2492,17 +2264,17 @@ jobs:
       # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
       - name: Record Windows UI cache prefixes for Linux prune job
         id: prune-out
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success'
+        if: steps.native-deps.outputs.cache-saved == 'true' || steps.pion-cas-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success'
         shell: bash
         env:
-          DEPS_SAVED: ${{ steps.native-deps-save.outcome }}
+          DEPS_SAVED: ${{ steps.native-deps.outputs.cache-saved }}
           PION_SAVED: ${{ steps.pion-cas-save.outcome }}
           CPP_SAVED: ${{ steps.cpp-cas-save.outcome }}
           REACH_SAVED: ${{ steps.reach-save.outcome }}
         run: |
           prefixes=()
           [ "$PION_SAVED" = success ] && prefixes+=("zan-win-ui-pion-cas-v2-${WIN_TC_ID}-")
-          [ "$DEPS_SAVED" = success ] && prefixes+=("zan-native-deps-v3-${RUNNER_OS}-${RUNNER_ARCH}-")
+          [ "$DEPS_SAVED" = true ] && prefixes+=("zan-native-deps-v3-${RUNNER_OS}-${RUNNER_ARCH}-")
           [ "$CPP_SAVED" = success ] && prefixes+=("zan-win-cpp-cas-v1-${WIN_TC_ID}-")
           [ "$REACH_SAVED" = success ] && prefixes+=("zan-win-reach-v1-${WIN_TC_ID}-")
           echo "prefixes=${prefixes[*]}" >> "$GITHUB_OUTPUT"

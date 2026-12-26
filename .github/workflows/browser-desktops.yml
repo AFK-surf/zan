@@ -59,71 +59,6 @@ jobs:
           (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
           touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
 
-      - name: Turn off Defender real-time scan
-        if: runner.os == 'Windows' && inputs.version == ''
-        shell: pwsh
-        run: |
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          # Registered before checkout and artifact download create them, so no existence check.
-          # Only CI DLL runs turn Defender off; release installer runs keep the runner default.
-          $paths = [string[]]@(@($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA) |
-            Where-Object { $_ })
-          # Call native CimCmdlets directly (~0.2-0.5 s) to avoid loading the slow Defender CDXML/WinCompat module on pwsh;
-          # fall back to the CDXML cmdlets inside a 12 s bounded runspace only if CIM fails.
-          $ns = 'root/Microsoft/Windows/Defender'
-          $setVia = 'cim'
-          $needFallback = $false
-          try {
-            $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
-            if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
-          } catch {
-            $setVia = 'cim-err'
-            $needFallback = $true
-          }
-          $statVia = 'cim'
-          $rtp = try {
-            $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
-            if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
-            if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
-          } catch {
-            $statVia = 'cim-err'
-            $needFallback = $true
-            'unknown'
-          }
-          $ex = 'skipped (rtp=disabled)'
-          if ($rtp -ne 'disabled' -and -not $needFallback) {
-            try {
-              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
-              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
-              $ex = "excluded $($paths.Count) dirs (cim)"
-            } catch {
-              $needFallback = $true
-            }
-          }
-          if ($needFallback) {
-            $ps = [powershell]::Create()
-            [void]$ps.AddScript({
-              param($paths)
-              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
-              try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
-              catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
-              try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
-              catch { $rtp = "unknown: $($_.Exception.Message)" }
-              "Defender rtp=$rtp; $ex (cmdlet fallback)"
-            }).AddArgument($paths)
-            $run = $ps.BeginInvoke()
-            if ($run.AsyncWaitHandle.WaitOne(12000)) {
-              Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
-            } else {
-              [void]$ps.BeginStop($null, $null)
-              Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
-              [Console]::Out.Flush()
-              [Environment]::Exit(0)
-            }
-          } else {
-            Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
-          }
-
       - name: Checkout repository
         shell: bash
         env:
@@ -206,6 +141,12 @@ jobs:
           fi
           t_end="$(now_ms)"
           echo "[timing] checkout init=$((t_fetch - t0))ms fetch=$((t_co - t_fetch))ms co=$((t_end - t_co))ms total=$((t_end - t0))ms head=$head"
+
+      # Only CI DLL runs turn Defender off; release installer runs keep the runner default.
+      - name: Turn off Defender real-time scan
+        if: runner.os == 'Windows' && inputs.version == ''
+        uses: ./.github/actions/win-disable-defender
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -420,72 +361,14 @@ jobs:
           (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
           touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
 
-      - name: Turn off Defender real-time scan
-        if: runner.os == 'Windows' && inputs.version == ''
-        shell: pwsh
-        run: |
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          $paths = [string[]]@(@($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA) |
-            Where-Object { $_ })
-          # Call native CimCmdlets directly (~0.2-0.5 s) to avoid loading the slow Defender CDXML/WinCompat module on pwsh;
-          # fall back to the CDXML cmdlets inside a 12 s bounded runspace only if CIM fails.
-          $ns = 'root/Microsoft/Windows/Defender'
-          $setVia = 'cim'
-          $needFallback = $false
-          try {
-            $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
-            if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
-          } catch {
-            $setVia = 'cim-err'
-            $needFallback = $true
-          }
-          $statVia = 'cim'
-          $rtp = try {
-            $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
-            if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
-            if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
-          } catch {
-            $statVia = 'cim-err'
-            $needFallback = $true
-            'unknown'
-          }
-          $ex = 'skipped (rtp=disabled)'
-          if ($rtp -ne 'disabled' -and -not $needFallback) {
-            try {
-              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
-              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
-              $ex = "excluded $($paths.Count) dirs (cim)"
-            } catch {
-              $needFallback = $true
-            }
-          }
-          if ($needFallback) {
-            $ps = [powershell]::Create()
-            [void]$ps.AddScript({
-              param($paths)
-              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
-              try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
-              catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
-              try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
-              catch { $rtp = "unknown: $($_.Exception.Message)" }
-              "Defender rtp=$rtp; $ex (cmdlet fallback)"
-            }).AddArgument($paths)
-            $run = $ps.BeginInvoke()
-            if ($run.AsyncWaitHandle.WaitOne(12000)) {
-              Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
-            } else {
-              [void]$ps.BeginStop($null, $null)
-              Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
-              [Console]::Out.Flush()
-              [Environment]::Exit(0)
-            }
-          } else {
-            Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms (set=$setVia status=$statVia)"
-          }
-
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Turn off Defender real-time scan
+        if: runner.os == 'Windows' && inputs.version == ''
+        uses: ./.github/actions/win-disable-defender
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

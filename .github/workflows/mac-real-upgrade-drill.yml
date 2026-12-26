@@ -60,13 +60,18 @@ jobs:
         shell: bash
         run: python3 -m unittest -v scripts/release/test_mac_real_upgrade_drill.py
 
+      - name: Setup macOS Pion toolchain
+        if: inputs.use_head_relaunch_updater
+        uses: ./.github/actions/setup-macos-pion
+        with:
+          use_cache: 'false'
+          save_cache: 'false'
+
       - name: Build HEAD zan-updater for Path 2 relaunch drill
         if: inputs.use_head_relaunch_updater
         shell: bash
         run: |
           set -euo pipefail
-          PION_REV="$(grep -E '^PION_REV=' ui/deps.env | cut -d= -f2 | tr -d '[:space:]')"
-          PION_REV="$PION_REV" bash .github/scripts/fetch-prebuilt-pion.sh darwin-arm64
           PION_QBE="$PWD/.pion/out/qbe" \
           PION_RT_LIB="$PWD/.pion/out/libpionrt.a" \
           PION_SRC="$PWD/.pion" \
