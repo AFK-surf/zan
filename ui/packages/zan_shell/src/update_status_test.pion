@@ -144,3 +144,88 @@ test "Settings About Chromium row: shown below Version when present, hidden with
     }
   })
 }
+
+test "Settings About download progress: bar stays steady across 0%..100% in tabular digits (Light+Dark, 320pt..1280pt)" {
+  with_zan_test_globals(fn() {
+    let mut id = 4350
+    for dark in [false, true] {
+      let theme_tag = if dark { "dark" } else { "light" }
+      for cfg in [(320.0, 640.0, true), (360.0, 640.0, true), (640.0, 640.0, true), (1280.0, 800.0, false)] {
+        let (w, h, allow_large) = cfg
+        id += 1
+        let dark_s = if dark { "true" } else { "false" }
+        let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+          w=w,
+          h=h,
+          dark=dark,
+          theme=lg::ui_theme,
+        )
+        let mut base_x = -1.0
+        let mut base_y = -1.0
+        let mut base_pct_right = -1.0
+        for pct in [0L, 1L, 9L, 10L, 15L, 21L, 49L, 83L, 99L, 100L] {
+          let tag = "\{theme_tag} w=\{w} pct=\{pct}%"
+          let done = pct * 1000000L
+          store.apply_snapshot(parse_snapshot_json(
+            "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"darkMode\":" + dark_s +
+            ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{" +
+            "\"state\":\"downloading\",\"currentVersion\":\"0.5.27\",\"chromiumVersion\":\"159.0.8154.113\"," +
+            "\"availableVersion\":\"0.5.29\",\"layer\":\"delta\",\"downloadedBytes\":" + done.to_string() +
+            ",\"totalBytes\":100000000},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+          ))
+          t.draw()
+          t.run_for(250.0)
+          let pb = match t.query(view::Role::ProgressBar) {
+            Some(node) => node
+            None => {
+              debug_assert(false, "\{tag}: missing ProgressBar")
+              continue
+            }
+          }
+          if base_x < 0.0 {
+            base_x = pb.rect.0
+            base_y = pb.rect.1
+          }
+          debug_assert(
+            (pb.rect.0 - base_x).abs() < 0.01 && (pb.rect.1 - base_y).abs() < 0.01 && (pb.rect.2 - 88.0).abs() < 0.01,
+            "\{tag}: progress bar moved from (\{base_x}, \{base_y}) to (\{pb.rect.0}, \{pb.rect.1}, w=\{pb.rect.2})",
+          )
+          let (ux, _, uw, _) = us_exact_word_rect(t, "Updates").unwrap_or((0.0, 0.0, 0.0, 0.0))
+          debug_assert(uw > 0.0 && pb.rect.0 >= ux + uw, "\{tag}: progress bar overlaps Updates label")
+          let want = pct.to_string() + "%"
+          let mut found_pct = false
+          for word in t.drawn_words_found() {
+            let (d, _, _, txt, _) = word
+            if txt == want {
+              found_pct = true
+              debug_assert(d.words_look.tabular == Some(true), "\{tag}: percentage must use tabular digits")
+              debug_assert(d.x >= pb.rect.0 + pb.rect.2 && d.x + d.w <= w, "\{tag}: percentage out of bounds or overlapping bar")
+              let right = d.x + d.w
+              if base_pct_right < 0.0 {
+                base_pct_right = right
+              }
+              debug_assert((right - base_pct_right).abs() <= 0.5, "\{tag}: percentage right edge drifted (\{right} vs \{base_pct_right})")
+            }
+          }
+          debug_assert(found_pct, "\{tag}: missing rendered percentage text '\{want}'")
+        }
+        lg::assert_apple_ui(t, label="Settings About download steady " + theme_tag + " " + w.to_string(), allow_large_overlay=allow_large)
+
+        // Negative downloadedBytes matches ov_update_status_label fallback ("Downloading…") without a bar.
+        store.apply_snapshot(parse_snapshot_json(
+          "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"darkMode\":" + dark_s +
+          ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{" +
+          "\"state\":\"downloading\",\"currentVersion\":\"0.5.27\",\"availableVersion\":\"0.5.29\"," +
+          "\"downloadedBytes\":-1,\"totalBytes\":100000000},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+        ))
+        t.draw()
+        t.run_for(200.0)
+        debug_assert(t.query(view::Role::ProgressBar) is None, "\{theme_tag} w=\{w}: negative downloadedBytes hides progress bar")
+        debug_assert(us_words(t).contains("Downloading…"), "\{theme_tag} w=\{w}: negative downloadedBytes falls back to Downloading…")
+        t.dispose()
+      }
+    }
+  })
+}
