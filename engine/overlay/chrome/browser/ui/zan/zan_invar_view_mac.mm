@@ -3,6 +3,7 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -17,6 +18,7 @@
 #include "chrome/browser/ui/zan/zan_invar_clip_mac.h"
 #include "chrome/browser/ui/zan/zan_invar_mount.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #include "ui/gfx/native_ui_types.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
@@ -145,6 +147,29 @@ class SidebarPointerDispatch final : public content::NativeEventProcessorObserve
 @implementation ZanSidebarInputObserver
 @end
 
+@interface ZanSidebarPassthroughBoxView : NSView
+@property(nonatomic) int shadowRoomDip;
+@property(nonatomic) BOOL visualRightSide;
+@end
+
+@implementation ZanSidebarPassthroughBoxView
+
+- (NSView*)hitTest:(NSPoint)p {
+  if (_shadowRoomDip > 0) {
+    const NSPoint local = [self convertPoint:p fromView:self.superview];
+    const int w = static_cast<int>(std::lround(self.bounds.size.width));
+    const int lx = static_cast<int>(std::floor(local.x));
+    if (!zan::DoesRectIntersectRailInPlaceCardBand(
+            lx, 1, w, _visualRightSide != NO, _shadowRoomDip)) {
+      return nil;
+    }
+  }
+  NSView* hit = [super hitTest:p];
+  return hit == self ? nil : hit;
+}
+
+@end
+
 namespace zan {
 namespace {
 char kSidebarPointerObserver;
@@ -206,15 +231,45 @@ bool CanFocusPopupWindowPlatform(views::Widget* widget) {
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view,
                                    bool forward_browser_shortcuts,
-                                   uint64_t /*vsync_surface_key*/) {
+                                   uint64_t /*vsync_surface_key*/,
+                                   bool wrap_shadow_room_passthrough) {
   if (!host || !native_view || !host->GetWidget()) {
     return false;
   }
   NSView* ns_view = (__bridge NSView*)native_view;
-  host->Attach(gfx::NativeView(ns_view));
-  if (forward_browser_shortcuts)
+  if (wrap_shadow_room_passthrough) {
+    ZanSidebarPassthroughBoxView* container =
+        [[ZanSidebarPassthroughBoxView alloc] initWithFrame:NSZeroRect];
+    container.autoresizesSubviews = YES;
+    container.wantsLayer = YES;
+    ns_view.frame = container.bounds;
+    ns_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [container addSubview:ns_view];
+    host->Attach(gfx::NativeView(container));
+  } else {
+    host->Attach(gfx::NativeView(ns_view));
+  }
+  if (forward_browser_shortcuts) {
     ObserveSidebarPointer(ns_view);
+  }
   return true;
+}
+
+void SetSidebarShadowRoomPassthroughPlatform(views::NativeViewHost* host,
+                                             int shadow_room_dip,
+                                             bool visual_right_side) {
+  if (!host || !host->native_view()) {
+    return;
+  }
+  NSView* attached = host->native_view().GetNativeNSView();
+  if (!attached ||
+      ![attached isKindOfClass:[ZanSidebarPassthroughBoxView class]]) {
+    return;
+  }
+  ZanSidebarPassthroughBoxView* container =
+      static_cast<ZanSidebarPassthroughBoxView*>(attached);
+  container.shadowRoomDip = shadow_room_dip > 0 ? shadow_room_dip : 0;
+  container.visualRightSide = visual_right_side ? YES : NO;
 }
 
 void SetWindowUnseenPlatform(views::Widget* widget, bool unseen) {
@@ -560,6 +615,14 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
   if (native_view)
     objc_setAssociatedObject((__bridge NSView*)native_view, &kSidebarPointerObserver, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   if (host) {
+    NSView* attached = host->native_view().GetNativeNSView();
+    if (native_view && attached &&
+        [attached isKindOfClass:[ZanSidebarPassthroughBoxView class]]) {
+      NSView* box = (__bridge NSView*)native_view;
+      if (box.superview == attached) {
+        [box removeFromSuperview];
+      }
+    }
     host->Detach();
   }
 }

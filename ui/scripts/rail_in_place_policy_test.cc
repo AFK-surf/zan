@@ -4,6 +4,7 @@
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_resize_policy.h"
+#include "chrome/browser/ui/zan/zan_top_toolbar_policy.h"
 
 int main() {
   using namespace zan;
@@ -167,39 +168,39 @@ int main() {
     assert(rw == kPinnedW);
   }
 
-  // Hover start / mid / settled: region=240, surface visible at x=0, w=235.
+  // Hover start / mid / settled: region=240+40 shadow room, surface visible at x=0, w=235+40.
   {
     const int rw = ComputeRailInPlaceRegionWidthDip(
         true, 52, kRailW, kPinnedW, /*collapsed=*/true, /*hover=*/true,
         RailInPlaceMotionState::kIdle);
-    assert(rw == kPinnedW);
-    check_active_layout(rw, kPinnedW - kHandleW);
+    assert(rw == kPinnedW + kRailInPlaceShadowRoomDip);
+    check_active_layout(rw, kPinnedW - kHandleW + kRailInPlaceShadowRoomDip);
   }
 
-  // Pin from rail (start / mid): region=240, surface visible at x=0, w=235,
-  // page stays at 52 until UI settles "pinned".
+  // Pin from rail (start / mid): region=240+40 shadow room, surface visible at
+  // x=0, w=235+40, page stays at 52 until UI settles "pinned".
   {
     const auto st = StepRailInPlaceMotionState(
         RailInPlaceMotionState::kIdle, RailInPlaceMotionEvent::kStartPin);
     assert(st == RailInPlaceMotionState::kPinningPending);
     const int rw = ComputeRailInPlaceRegionWidthDip(
         true, 52, kRailW, kPinnedW, /*collapsed=*/false, /*hover=*/false, st);
-    assert(rw == kPinnedW);
-    check_active_layout(rw, kPinnedW - kHandleW);
+    assert(rw == kPinnedW + kRailInPlaceShadowRoomDip);
+    check_active_layout(rw, kPinnedW - kHandleW + kRailInPlaceShadowRoomDip);
     assert(ComputeRailInPlacePageInsetDip(true, 150, kRailW, kPinnedW,
                                           /*collapsed=*/false, st) == kRailW);
   }
 
   // Unpin start (collapsing to rail): snapshot is "rail" and page is 52
-  // immediately, while region stays at 240 (x=0, w=235) until UI settles "rail".
+  // immediately, while region stays at 240+40 until UI settles "rail".
   {
     const auto st = StepRailInPlaceMotionState(
         RailInPlaceMotionState::kIdle, RailInPlaceMotionEvent::kStartUnpin);
     assert(st == RailInPlaceMotionState::kCollapsingToRail);
     const int rw = ComputeRailInPlaceRegionWidthDip(
         true, 52, kRailW, kPinnedW, /*collapsed=*/true, /*hover=*/false, st);
-    assert(rw == kPinnedW);
-    check_active_layout(rw, kPinnedW - kHandleW);
+    assert(rw == kPinnedW + kRailInPlaceShadowRoomDip);
+    check_active_layout(rw, kPinnedW - kHandleW + kRailInPlaceShadowRoomDip);
     assert(ComputeRailInPlacePageInsetDip(true, 150, kRailW, kPinnedW,
                                           /*collapsed=*/true, st) == kRailW);
     const auto settled =
@@ -357,10 +358,13 @@ int main() {
       const auto l_collapsing = surface_layout(
           true, false, RailInPlaceMotionState::kCollapsingToRail);
       assert(l_rail.w == kRailW);
-      assert(l_floating.w == expected_surface);
+      // Floating, pinning, and collapsing expand by +40 DIP shadow room while
+      // keeping the card width (`w - shadow_room`) identical to settled pinned.
+      assert(l_floating.w == expected_surface + kRailInPlaceShadowRoomDip);
       assert(l_floating.w == l_pinning.w);
-      assert(l_pinning.w == l_pinned.w);
-      assert(l_pinned.w == l_collapsing.w);
+      assert(l_pinning.w == l_collapsing.w);
+      assert(l_pinned.w == expected_surface);
+      assert(l_floating.w - kRailInPlaceShadowRoomDip == l_pinned.w);
       assert(l_pinned.w == snap_fallback);
       assert(ComputeRailInPlaceExpandedSurfaceWidthDip(
                  true, l_pinned.w, kUserW, kBaseHandle, resting_gap) ==
@@ -511,7 +515,8 @@ int main() {
     st = StepRailInPlaceMotionState(st, RailInPlaceMotionEvent::kEndHover);
     assert(st == RailInPlaceMotionState::kCollapsingToRail);
     assert(ComputeRailInPlaceRegionWidthDip(true, 52, kRailW, kPinnedW, true,
-                                            false, st) == kPinnedW);
+                                            false, st) ==
+           kPinnedW + kRailInPlaceShadowRoomDip);
     st = StepRailInPlaceMotionState(st,
                                     RailInPlaceMotionEvent::kFallbackTimeout);
     assert(st == RailInPlaceMotionState::kIdle);
@@ -670,6 +675,206 @@ int main() {
     assert(!IsSidebarResizeGapDocked(1032, 1036, 0, 8,
                                      IsSidebarOnVisualRightEdge(true, false)));
   }
+
+  // PR 3: +40 DIP shadow room, click-through card hit band, keep-alive
+  // trimming, host shadow suppression, and `sidebarDocking` parity.
+  static_assert(kRailInPlaceShadowRoomDip == 40);
+  // Inactive: shadowRoom always 0, sidebarDocking preserves legacy, host
+  // shadow not suppressed.
+  static_assert(ComputeRailInPlaceShadowRoomDip(
+                    false, true, RailInPlaceMotionState::kPinningPending) == 0);
+  static_assert(IsRailInPlaceSidebarDocking(
+                    false, true, RailInPlaceMotionState::kIdle));
+  static_assert(!IsRailInPlaceSidebarDocking(
+                    false, false, RailInPlaceMotionState::kPinningPending));
+  static_assert(!ShouldSuppressHostFlyoutShadow(false));
+  static_assert(ShouldSuppressHostFlyoutShadow(true));
+
+  // Active `shadowRoom` across all 6 states:
+  static_assert(ComputeRailInPlaceShadowRoomDip(
+                    true, false, RailInPlaceMotionState::kIdle) == 0);
+  static_assert(ComputeRailInPlaceShadowRoomDip(
+                    true, true, RailInPlaceMotionState::kIdle) == 40);
+  static_assert(ComputeRailInPlaceShadowRoomDip(
+                    true, false, RailInPlaceMotionState::kPinningPending) ==
+                40);
+  static_assert(ComputeRailInPlaceShadowRoomDip(
+                    true, false, RailInPlaceMotionState::kCollapsingToRail) ==
+                40);
+
+  // Active `sidebarDocking` across all 6 states:
+  // - kIdle (resting rail, hidden, hover, settled pinned): false
+  // - kPinningPending (pin animation while page still at 60): true
+  // - kCollapsingToRail (unpin / hover-exit while page already at 60): true
+  static_assert(!IsRailInPlaceSidebarDocking(
+                    true, true, RailInPlaceMotionState::kIdle));
+  static_assert(IsRailInPlaceSidebarDocking(
+                    true, false, RailInPlaceMotionState::kPinningPending));
+  static_assert(IsRailInPlaceSidebarDocking(
+                    true, false, RailInPlaceMotionState::kCollapsingToRail));
+
+  // Left & right card window-rect and handle window-rect invariance with
+  // shadowRoom = 40 vs 0 (client_w = 1280, uncollapsed = 240, resting_gap = 8,
+  // handle = 4):
+  {
+    constexpr int kClientW = 1280;
+    constexpr int kExpandedW = 248;  // 240 + 8
+    constexpr int kHandle = 4;
+    for (bool right : {false, true}) {
+      const int pinned_rw = ComputeRailInPlaceRegionWidthDip(
+          true, 52, kRailW, kExpandedW, false, false,
+          RailInPlaceMotionState::kIdle);
+      const int hover_rw = ComputeRailInPlaceRegionWidthDip(
+          true, 52, kRailW, kExpandedW, true, true,
+          RailInPlaceMotionState::kIdle);
+      assert(pinned_rw == 248 && hover_rw == 288);
+      const int pinned_rx =
+          ComputeRailInPlaceRegionXDip(right, 0, kClientW, pinned_rw);
+      const int hover_rx =
+          ComputeRailInPlaceRegionXDip(right, 0, kClientW, hover_rw);
+      const auto pinned_shell = ComputeRailInPlaceShellLayout(
+          true, right, pinned_rw, 720, kHandle, false, SidebarShellLayout{});
+      const auto hover_shell = ComputeRailInPlaceShellLayout(
+          true, right, hover_rw, 720, kHandle, false, SidebarShellLayout{});
+      assert(pinned_shell.w == 244 && hover_shell.w == 284);
+      // Card window-space span is pixel-identical between hover and pinned!
+      const auto pinned_card = TrimRailInPlaceShadowRoom(
+          pinned_rx + pinned_shell.x, pinned_shell.w, right, 0);
+      const auto hover_card = TrimRailInPlaceShadowRoom(
+          hover_rx + hover_shell.x, hover_shell.w, right,
+          kRailInPlaceShadowRoomDip);
+      assert(pinned_card.x == hover_card.x &&
+             pinned_card.width == hover_card.width &&
+             pinned_card.width == 244);
+      assert(pinned_card.x == (right ? 1036 : 0));
+      // Resize handle window-space x is pixel-identical between hover & pinned!
+      const int pinned_handle_win_x =
+          pinned_rx + ComputeRailInPlaceResizeAreaXDip(
+                          right, pinned_shell.x, pinned_shell.w, 0);
+      const int hover_handle_win_x =
+          hover_rx + ComputeRailInPlaceResizeAreaXDip(
+                         right, hover_shell.x, hover_shell.w,
+                         kRailInPlaceShadowRoomDip);
+      assert(pinned_handle_win_x == hover_handle_win_x);
+      assert(pinned_handle_win_x == (right ? 1032 : 244));
+    }
+  }
+
+  // Click-through hit band (`DoesRectIntersectRailInPlaceCardBand`):
+  // - shadow_room == 0: always hits.
+  static_assert(DoesRectIntersectRailInPlaceCardBand(250, 1, 284, false, 0));
+  // - Visual left (`visual_right_side = false`, 284 wide, 40 shadow room on
+  //   right => card [0, 244)):
+  static_assert(DoesRectIntersectRailInPlaceCardBand(0, 1, 284, false, 40));
+  static_assert(DoesRectIntersectRailInPlaceCardBand(243, 1, 284, false, 40));
+  static_assert(!DoesRectIntersectRailInPlaceCardBand(244, 1, 284, false, 40));
+  static_assert(!DoesRectIntersectRailInPlaceCardBand(265, 1, 284, false, 40));
+  // - Visual right (`visual_right_side = true`, 284 wide, 40 shadow room on
+  //   left => card [40, 284)):
+  static_assert(!DoesRectIntersectRailInPlaceCardBand(0, 1, 284, true, 40));
+  static_assert(!DoesRectIntersectRailInPlaceCardBand(39, 1, 284, true, 40));
+  static_assert(DoesRectIntersectRailInPlaceCardBand(40, 1, 284, true, 40));
+  static_assert(DoesRectIntersectRailInPlaceCardBand(283, 1, 284, true, 40));
+  // - RTL XOR (`IsSidebarOnVisualRightEdge(right_side_active, is_rtl)`):
+  //   LTR+left -> visual left; LTR+right -> visual right;
+  //   RTL+left -> visual right; RTL+right -> visual left.
+  for (bool right : {false, true}) {
+    for (bool rtl : {false, true}) {
+      const bool visual_right = IsSidebarOnVisualRightEdge(right, rtl);
+      assert(visual_right == (right != rtl));
+      assert(DoesRectIntersectRailInPlaceCardBand(10, 1, 284, visual_right,
+                                                  40) == !visual_right);
+      assert(DoesRectIntersectRailInPlaceCardBand(270, 1, 284, visual_right,
+                                                  40) == visual_right);
+      const auto trimmed =
+          TrimRailInPlaceShadowRoom(100, 284, visual_right, 40);
+      assert(trimmed.width == 244);
+      assert(trimmed.x == (visual_right ? 140 : 100));
+    }
+  }
+
+  // `ShouldCapturePrivateWindowTopToolbarPreference` 16-case truth table
+  // (migrated from deleted `toolbar_preference_test.py`: covers N17/N17d/N17e
+  // capture-once guard and P2-9 N17cp/N17fp/N17gp flag-off / left-side
+  // non-capture): true iff !has_profile_prefs && host_cap && side_right &&
+  // !has_recorded_preference.
+  for (bool has_prefs : {false, true}) {
+    for (bool host_cap : {false, true}) {
+      for (bool side_right : {false, true}) {
+        for (bool has_recorded : {false, true}) {
+          const bool expected =
+              !has_prefs && host_cap && side_right && !has_recorded;
+          assert(ShouldCapturePrivateWindowTopToolbarPreference(
+                     has_prefs, host_cap, side_right, has_recorded) ==
+                 expected);
+        }
+      }
+    }
+  }
+  // N17 / N17d / N17e: private window cold-start & repeat ApplyTopToolbar:
+  // captures pre-force visibility on first pass, never overwrites on repeat.
+  static_assert(ShouldCapturePrivateWindowTopToolbarPreference(
+      /*has_profile_prefs=*/false, /*host_cap=*/true, /*side_right=*/true,
+      /*has_recorded_preference=*/false));
+  static_assert(!ShouldCapturePrivateWindowTopToolbarPreference(
+      /*has_profile_prefs=*/false, /*host_cap=*/true, /*side_right=*/true,
+      /*has_recorded_preference=*/true));
+  // N17cp / N17fp / N17gp: flag OFF or left side never captures.
+  static_assert(!ShouldCapturePrivateWindowTopToolbarPreference(
+      false, /*host_cap=*/false, /*side_right=*/true, false));
+  static_assert(!ShouldCapturePrivateWindowTopToolbarPreference(
+      false, /*host_cap=*/true, /*side_right=*/false, false));
+
+  // O3/O4/O5/O7 (migrated from deleted `toolbar_preference_test.py`): when dev
+  // flag is OFF (`host_cap = false`), `setSidebarSide` is rejected, top toolbar
+  // is NOT forced visible even when stored pref is "right", `IsRailInPlaceActive`
+  // and `IsRightSideActive` are false, `shadowRoom` is 0, and `sidebarDocking`
+  // preserves legacy `docking_flyout` unchanged.
+  static_assert(!ShouldAcceptSetSidebarSide(/*host_enabled=*/false, "left"));
+  static_assert(!ShouldAcceptSetSidebarSide(/*host_enabled=*/false, "right"));
+  static_assert(!IsEffectiveTopToolbarVisible(
+      /*pref_visible=*/false, /*invar_ui_enabled=*/true,
+      /*sidebar_right_active=*/false));
+  static_assert(IsEffectiveTopToolbarVisible(
+      /*pref_visible=*/false, /*invar_ui_enabled=*/true,
+      /*sidebar_right_active=*/true));
+  static_assert(!IsRailInPlaceActive(
+      /*host_enabled=*/false, true, true, false, false, true, true, true,
+      true));
+  static_assert(!IsRightSideActive(/*rail_in_place_active=*/false, true));
+  // S60/S61 + Ruling B (migrated from deleted `toolbar_preference_test.py`):
+  // shadowRoom=40 & sidebarDocking=true while pinning/collapsing when active;
+  // shadowRoom=0 & sidebarDocking follows legacy docking_flyout when inactive.
+  static_assert(ComputeRailInPlaceShadowRoomDip(
+                    true, false, RailInPlaceMotionState::kPinningPending) == 40);
+  static_assert(IsRailInPlaceSidebarDocking(
+      true, false, RailInPlaceMotionState::kPinningPending));
+  static_assert(ComputeRailInPlaceShadowRoomDip(
+                    true, false, RailInPlaceMotionState::kIdle) == 0);
+  static_assert(!IsRailInPlaceSidebarDocking(
+      true, false, RailInPlaceMotionState::kIdle));
+  static_assert(ComputeRailInPlaceShadowRoomDip(
+                    false, true, RailInPlaceMotionState::kPinningPending) == 0);
+  static_assert(IsRailInPlaceSidebarDocking(
+      false, /*legacy_docking_flyout=*/true, RailInPlaceMotionState::kIdle));
+  static_assert(!IsRailInPlaceSidebarDocking(
+      false, /*legacy_docking_flyout=*/false,
+      RailInPlaceMotionState::kPinningPending));
+
+  // P2-2: `DoesRailInPlaceRegionAcceptHit` pure region hit-test policy.
+  static_assert(!DoesRailInPlaceRegionAcceptHit(false, 0, true, true));
+  static_assert(DoesRailInPlaceRegionAcceptHit(true, 0, false, false));
+  static_assert(DoesRailInPlaceRegionAcceptHit(true, 40, true, false));
+  static_assert(DoesRailInPlaceRegionAcceptHit(true, 40, false, true));
+  static_assert(!DoesRailInPlaceRegionAcceptHit(true, 40, false, false));
+
+  // P2-8: `ComputeRailInPlaceSidePanelClipStartDip` follows visible card edge
+  // rather than the +40 DIP shadow room surface edge on left-side hover.
+  static_assert(ComputeRailInPlaceSidePanelClipStartDip(288, false, 40) == 248);
+  static_assert(ComputeRailInPlaceSidePanelClipStartDip(248, false, 0) == 248);
+  static_assert(ComputeRailInPlaceSidePanelClipStartDip(1280, true, 40) ==
+                1280);
+  static_assert(ComputeRailInPlaceSidePanelClipStartDip(20, false, 40) == 0);
 
   std::puts("RAIL_IN_PLACE_POLICY_OK");
   return 0;

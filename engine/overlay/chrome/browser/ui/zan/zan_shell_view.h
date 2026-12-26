@@ -25,6 +25,7 @@
 #include "ui/gfx/geometry/size.h"
 #include "ui/views/view.h"
 #include "ui/views/view_observer.h"
+#include "ui/views/view_targeter_delegate.h"
 #include "ui/views/widget/widget_observer.h"
 
 class BrowserWindowInterface;
@@ -67,6 +68,7 @@ class ZanInvarTextureViewWin;
 // lifetime is bounded by this browser window's vertical tab strip region.
 class ZanShellView : public views::View,
                      public views::ViewObserver,
+                     public views::ViewTargeterDelegate,
                      public views::WidgetObserver,
                      public ui::EventObserver,
                      public gfx::AnimationDelegate {
@@ -152,6 +154,12 @@ class ZanShellView : public views::View,
   }
   void SetRestingGapDip(int gap_dip);
   int resting_gap_dip() const { return resting_gap_dip_; }
+  void SetShadowRoomDip(int shadow_room_dip);
+  int shadow_room_dip() const { return shadow_room_dip_; }
+
+  // views::ViewTargeterDelegate:
+  bool DoesIntersectRect(const views::View* target,
+                         const gfx::Rect& rect) const override;
   void OnRailInPlaceMotionEvent(RailInPlaceMotionEvent event);
   void OnRailInPlaceMotionSettled(RailMotionPresentation presentation);
   void SetRailTransientCallback(base::RepeatingCallback<void(bool)> cb) {
@@ -303,6 +311,7 @@ class ZanShellView : public views::View,
   bool sidebar_transient_open_ = false;
   int laid_out_expanded_surface_width_dip_ = 0;
   int resting_gap_dip_ = 0;
+  int shadow_room_dip_ = 0;
   base::RepeatingCallback<void(bool)> rail_transient_cb_;
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   bool last_fullscreen_ = false;

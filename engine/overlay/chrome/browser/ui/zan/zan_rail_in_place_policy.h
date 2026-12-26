@@ -10,10 +10,9 @@
 namespace zan {
 
 // PDR-011 "rail in place" host policy (pure C++20 header, zero Chromium deps).
-// PR 1 scope: left-side rail-in-place core; `RailMotionPresentation::kHidden`
-// is part of the 4-value `sidebarMotionSettled` contract (used when 0-DIP /
-// right-side lands in PR 2). Right-side prefs/placement helpers land in PR 2;
-// shadow room expansion in PR 3.
+// Covers left/right-side rail-in-place core, 550 ms fail-open motion state
+// machine, 4 DIP gap parity, +40 DIP shadow room expansion, click-through hit
+// band, and `sidebarDocking` parity during in-place transitions.
 
 // Fail-open timeout for UI-driven in-place transitions.
 // Basis: UI review measured 366-400 ms to settle after mid-flight reversals
@@ -21,6 +20,14 @@ namespace zan {
 // over the 400 ms worst-case reversal while still failing open well ahead of
 // UI's 1000 ms guard if a `sidebarMotionSettled` message is dropped.
 inline constexpr int kRailPinFallbackTimeoutMs = 550;
+
+// Extra horizontal surface margin (DIP) reserved ONLY on the page-facing side
+// for the floating/animating card's drop shadow: `y`, height, top, bottom, and
+// the window-edge side are unchanged; on the right side the surface origin
+// shifts horizontally toward the webpage by `shadowRoom`. UI draws soft shadow
+// inside this horizontal band while the host passes pointer events outside the
+// card through to the web page.
+inline constexpr int kRailInPlaceShadowRoomDip = 40;
 
 // Profile pref for sidebar side (`PDR-011`): `"left"` (default) or `"right"`.
 enum class SidebarSide {
@@ -491,11 +498,151 @@ constexpr TopToolbarSpanAdjustment ComputeTopToolbarSpanAdjustment(
   return {safe_inset, 0, safe_push};
 }
 
+// Horizontal shadow margin (DIP) added ONLY on the page-facing side of the
+// rail-in-place sidebar surface (`y`, height, top, bottom, and window-edge side
+// are unchanged; on the right side the surface origin shifts toward the webpage
+// by `shadowRoom`):
+// - 40 DIP while hovering (`floating`), pinning (`kPinningPending`), or
+//   unpinning/hover-exiting (`kCollapsingToRail`) so UI's card shadow is never
+//   clipped by the surface edge.
+// - 0 DIP at rest in `rail`, `hidden`, or settled `pinned` (and always 0 when
+//   rail-in-place is inactive).
+constexpr int ComputeRailInPlaceShadowRoomDip(
+    bool rail_in_place_active,
+    bool is_expanded_on_hover,
+    RailInPlaceMotionState motion_state) {
+  if (!rail_in_place_active) {
+    return 0;
+  }
+  return (is_expanded_on_hover ||
+          motion_state != RailInPlaceMotionState::kIdle)
+             ? kRailInPlaceShadowRoomDip
+             : 0;
+}
+
+// Whether `sidebarDocking` is active in sidebar snapshots (computed directly in
+// `BuildSnapshot`, leaving legacy `docking_flyout` untouched under rail-in-place
+// so Chromium clip-path rounding and Windows texture-host switching are not
+// triggered):
+// - Inactive: preserves mainline `legacy_docking_flyout`.
+// - Active: true during `kPinningPending` (card is over the webpage while
+//   waiting for `uiSettledPinned` before the page moves to 248) AND during
+//   `kCollapsingToRail` (webpage has already returned to 60 while the card
+//   morphs back to 52), and false at rest (`kIdle`: resting rail, resting
+//   hidden, hover card, settled pinned).
+constexpr bool IsRailInPlaceSidebarDocking(
+    bool rail_in_place_active,
+    bool legacy_docking_flyout,
+    RailInPlaceMotionState motion_state) {
+  if (!rail_in_place_active) {
+    return legacy_docking_flyout;
+  }
+  return motion_state != RailInPlaceMotionState::kIdle;
+}
+
+// Under rail-in-place, UI renders its own card shadow inside `shadowRoom`, so
+// Chromium's outer `ShadowFrameView` must stay hidden to avoid double shadows.
+constexpr bool ShouldSuppressHostFlyoutShadow(bool rail_in_place_active) {
+  return rail_in_place_active;
+}
+
+// Returns true when `local_rect` `[local_x, local_x + local_w)` intersects the
+// interactive card band of a `surface_width_dip`-wide `ZanShellView`, excluding
+// the page-facing `shadow_room_dip` margin (visual right edge when
+// `!visual_right_side`, visual left edge when `visual_right_side`). Callers
+// MUST pass `IsSidebarOnVisualRightEdge(right_side_active, is_rtl)` for
+// `visual_right_side`. Returns true unconditionally when `shadow_room_dip <= 0`.
+constexpr bool DoesRectIntersectRailInPlaceCardBand(int local_x,
+                                                    int local_w,
+                                                    int surface_width_dip,
+                                                    bool visual_right_side,
+                                                    int shadow_room_dip) {
+  if (shadow_room_dip <= 0 || surface_width_dip <= 0) {
+    return true;
+  }
+  const int card_left = visual_right_side ? shadow_room_dip : 0;
+  const int card_right =
+      visual_right_side ? surface_width_dip
+                        : (surface_width_dip - shadow_room_dip);
+  if (card_right <= card_left) {
+    return false;
+  }
+  const int rect_right = local_x + (local_w > 0 ? local_w : 1);
+  return local_x < card_right && rect_right > card_left;
+}
+
+// Region-level hit-test decision for `VerticalTabStripRegionView` when
+// `shadow_room_dip > 0`: returns true if the region should claim the hit (either
+// because the hit intersects the visible resize handle or because it intersects
+// the visible shell's interactive card band / child hit-test); returns false
+// when the hit lands in the page-facing shadow band so it passes through to the
+// webpage. When `shadow_room_dip <= 0`, returns true unconditionally.
+constexpr bool DoesRailInPlaceRegionAcceptHit(bool in_region_bounds,
+                                              int shadow_room_dip,
+                                              bool resize_area_hit,
+                                              bool shell_hit) {
+  if (!in_region_bounds) {
+    return false;
+  }
+  if (shadow_room_dip <= 0) {
+    return true;
+  }
+  return resize_area_hit || shell_hit;
+}
+
+// Side-panel left clip boundary (DIP) in `BrowserViewTabbedLayoutImpl`: follows
+// the visible sidebar card edge rather than the +40 DIP shadow-room surface
+// edge on the left side, so Chromium's Side Panel is not over-clipped by 40 DIP
+// while the sidebar hover card is open.
+constexpr int ComputeRailInPlaceSidePanelClipStartDip(int vts_right_dip,
+                                                      bool right_side_active,
+                                                      int shadow_room_dip) {
+  if (right_side_active || shadow_room_dip <= 0) {
+    return vts_right_dip;
+  }
+  return vts_right_dip > shadow_room_dip ? (vts_right_dip - shadow_room_dip)
+                                         : 0;
+}
+
+// Whether a private/guest window (no profile-backed top toolbar pref) should
+// snapshot its pre-force top toolbar visibility before right-side placement
+// forces the toolbar visible, so switching back to Left restores it.
+// Captures at most once (`!has_recorded_preference`) and only when right-side
+// placement is actually forcing visibility (`host_cap && side_right`).
+constexpr bool ShouldCapturePrivateWindowTopToolbarPreference(
+    bool has_profile_prefs,
+    bool host_cap,
+    bool side_right,
+    bool has_recorded_preference) {
+  return !has_profile_prefs && host_cap && side_right &&
+         !has_recorded_preference;
+}
+
+struct HorizontalSpan {
+  int x = 0;
+  int width = 0;
+};
+
+// Trims the page-facing `shadow_room_dip` margin from a screen-coordinate
+// `ZanShellView` horizontal span so hover keep-alive hit-testing tracks the
+// visible card rather than the transparent 40 DIP shadow room.
+constexpr HorizontalSpan TrimRailInPlaceShadowRoom(int x,
+                                                   int width,
+                                                   bool right_side_active,
+                                                   int shadow_room_dip) {
+  if (shadow_room_dip <= 0 || width <= 0) {
+    return {x, width};
+  }
+  const int trimmed_w = width > shadow_room_dip ? (width - shadow_room_dip) : 0;
+  const int trimmed_x = right_side_active ? (x + shadow_room_dip) : x;
+  return {trimmed_x, trimmed_w};
+}
+
 // Region width (DIP) for `VerticalTabStripRegionView`:
 // - Inactive: unchanged from main.
-// - Active: full expanded card width whenever pinned, hovering, pinning, or
-//   collapsing-to-rail (so UI's in-place morph is never clipped to 52 DIP);
-//   shrinks to collapsed width (52 DIP) only at rest in `rail`.
+// - Active: full expanded card width + `shadowRoom` (40 DIP when hovering or
+//   animating, 0 DIP when settled pinned) so UI's in-place morph and shadow are
+//   never clipped; shrinks to collapsed width (52 DIP) only at rest in `rail`.
 constexpr int ComputeRailInPlaceRegionWidthDip(
     bool rail_in_place_active,
     int default_region_width_dip,
@@ -509,7 +656,9 @@ constexpr int ComputeRailInPlaceRegionWidthDip(
   }
   if (!is_collapsed || is_expanded_on_hover ||
       motion_state != RailInPlaceMotionState::kIdle) {
-    return expanded_width_dip;
+    return expanded_width_dip +
+           ComputeRailInPlaceShadowRoomDip(true, is_expanded_on_hover,
+                                           motion_state);
   }
   return collapsed_width_dip;
 }
@@ -542,12 +691,17 @@ constexpr SidebarShellLayout ComputeRailInPlaceShellLayout(
 }
 
 // Resize handle x-coordinate inside `VerticalTabStripRegionView`:
-// on the left side it sits at the trailing edge of `zan_shell` (`x = shell_x +
-// shell_w`); on the right side it sits at the leading/page-facing edge (`x = 0`).
+// tracks the card's page-facing edge even when `zan_shell` is expanded by
+// `shadow_room_dip` (left side: `shell_x + shell_w - shadow_room`, right side:
+// `shadow_room`), keeping the handle pixel-aligned with the settled pinned
+// seam on both sides.
 constexpr int ComputeRailInPlaceResizeAreaXDip(bool right_side_active,
                                                int shell_x_dip,
-                                               int shell_w_dip) {
-  return right_side_active ? 0 : (shell_x_dip + shell_w_dip);
+                                               int shell_w_dip,
+                                               int shadow_room_dip = 0) {
+  const int safe_shadow = shadow_room_dip > 0 ? shadow_room_dip : 0;
+  return right_side_active ? safe_shadow
+                           : (shell_x_dip + shell_w_dip - safe_shadow);
 }
 
 // Target sidebar width (DIP) during a resize drag or keyboard resize:

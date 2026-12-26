@@ -176,9 +176,11 @@ struct Widget {
 struct ShellCardView {
   bool visible = true;
   bool transient_popover = false;
+  int shadow_room_dip_ = 0;
   gfx::Rect bounds{100, 8, 240, 784};
   bool GetVisible() const { return visible; }
   bool HasOpenSidebarTransientPopover() const { return transient_popover; }
+  int shadow_room_dip() const { return shadow_room_dip_; }
   gfx::Rect GetBoundsInScreen() const { return bounds; }
 };
 
@@ -190,13 +192,14 @@ struct Vts {
   int collapsed_w = 0;
   int y_pos = 40;
   int h_pos = 760;
+  gfx::Rect bounds_in_screen{100, 0, 240, 800};
   Widget* GetWidget() { return &w; }
   int ZanCollapsedWidthDip() const { return collapsed_w; }
   bool IsZanRailInPlaceActive() const { return false; }
   bool IsZanRightSideActive() const { return right_side; }
   int y() const { return y_pos; }
   int height() const { return h_pos; }
-  gfx::Rect GetBoundsInScreen() const { return gfx::Rect{100, 0, 240, 800}; }
+  gfx::Rect GetBoundsInScreen() const { return bounds_in_screen; }
   const ShellCardView* GetViewByID(int id) const {
     return (has_card && id == zan::kZanShellViewId) ? &card : nullptr;
   }
@@ -652,6 +655,38 @@ int main() {
   assert(h.expand_calls == before_rail + 1 && h.expanded);
   h.expanded = false;
   h.v.collapsed_w = 0;
+
+  // S40 / S41: Hover keep-alive trims the 40 DIP shadow room from the
+  // page-facing edge on BOTH left and right sides so moving into the shadow
+  // band leaves the keep-alive zone and collapses the hover card.
+  for (bool right_side : {false, true}) {
+    h.v.right_side = right_side;
+    h.v.card.shadow_room_dip_ = zan::kRailInPlaceShadowRoomDip;
+    // Left surface [100, 384) => card [100, 344), shadow band [344, 384).
+    // Right surface [816, 1100) => shadow band [816, 856), card [856, 1100).
+    h.v.bounds_in_screen = right_side ? gfx::Rect{812, 40, 288, 760}
+                                      : gfx::Rect{100, 40, 288, 760};
+    h.v.card.bounds = right_side ? gfx::Rect{816, 40, 284, 760}
+                                 : gfx::Rect{100, 40, 284, 760};
+    const gfx::Point on_card =
+        right_side ? gfx::Point{1060, 300} : gfx::Point{140, 300};
+    const gfx::Point in_shadow_band =
+        right_side ? gfx::Point{836, 300} : gfx::Point{364, 300};
+    h.expanded = true;
+    h.outside_since_.reset();
+    display::Screen::Get()->p = on_card;
+    assert(h.IsCursorInKeepAliveZone());
+    display::Screen::Get()->p = in_shadow_band;
+    assert(!h.IsCursorInKeepAliveZone());
+    base::now = 4000;
+    h.CheckFlyoutExit();
+    base::now = 4200;
+    h.CheckFlyoutExit();
+    assert(!h.expanded);
+  }
+  h.v.bounds_in_screen = gfx::Rect{100, 0, 240, 800};
+  h.v.right_side = false;
+  h.v.card.shadow_room_dip_ = 0;
 
   return 0;
 }
@@ -1996,7 +2031,7 @@ int main() {
   assert(GetParent(childA) == HWND_MESSAGE && g_wins[childA].has_rgn);
   g_fail_next_unclip = true;
   g_unclip_attempts = 0;
-  assert(AttachInvarNativeViewPlatform(&hostA, childA, true, 0x1111));
+  assert(AttachInvarNativeViewPlatform(&hostA, childA, true, 0x1111, false));
   assert(GetParent(childA) == parent);
   assert(g_unclip_attempts == 1 && g_wins[childA].has_rgn);
   PositionChildHwnd(&hostA, childA, 0, 0, false, false);
@@ -2036,7 +2071,7 @@ int main() {
   HWND page = reinterpret_cast<HWND>(0x4001);
   g_wins[page] = MockWin{true, HWND_MESSAGE, false, 0, 0, 0, 0, false, 0};
   views::NativeViewHost ntp{&w, true, gfx::Rect(8, 8, 900, 600), kZanEmptyNtpHostViewId};
-  assert(AttachInvarNativeViewPlatform(&ntp, page, true, 0));
+  assert(AttachInvarNativeViewPlatform(&ntp, page, true, 0, false));
   assert(!g_wins[page].visible);
   PositionChildHwnd(&ntp, page, 12, 12, true);
   assert(g_wins[page].visible && g_wins[page].has_rgn);
@@ -2117,7 +2152,7 @@ int main() {
   assert(!GetPropW(parent, kFlyoutProperty));
   assert(GetPropW(other, kFlyoutProperty) == childA);
   hostA.widget = &w;
-  assert(AttachInvarNativeViewPlatform(&hostA, childA, true, 0));
+  assert(AttachInvarNativeViewPlatform(&hostA, childA, true, 0, false));
   assert(props.empty());
   // Re-expanding then detaching also tears down the hook cleanly:
   PositionChildHwnd(&hostA, childA, 12, 12, true, false);
@@ -2132,7 +2167,7 @@ int main() {
   // SetWindowSubclass failure MUST fail Attach, erase ChildInputConfigs, and restore prev parent:
   g_wins[childA].parent = reinterpret_cast<HWND>(0x9999);
   g_fail_set_window_subclass = true;
-  assert(!AttachInvarNativeViewPlatform(&hostA, childA, true, 0x1111));
+  assert(!AttachInvarNativeViewPlatform(&hostA, childA, true, 0x1111, false));
   assert(ChildInputConfigs().empty());
   assert(g_wins[childA].parent == reinterpret_cast<HWND>(0x9999));
   g_fail_set_window_subclass = false;
@@ -3019,7 +3054,15 @@ struct ZanShellView {
     rail_motion_state =
         zan::StepRailInPlaceMotionState(rail_motion_state, ev);
   }
-  void SetCollapsedRailActive(bool a) { collapsed_rail_active_ = a; }
+  bool sized_in_pass = false;
+  int flag_after_size_count = 0;
+  void NoteFlagChange() {
+    if (sized_in_pass) ++flag_after_size_count;
+  }
+  void SetCollapsedRailActive(bool a) {
+    if (collapsed_rail_active_ != a) NoteFlagChange();
+    collapsed_rail_active_ = a;
+  }
   bool GetVisible() const { return visible; }
   void RecordSnapshotCheck() {
     // Mirrors shell_frame.pion: surface_translucent = window_translucent && !flyout_active && !docking_flyout.
@@ -3031,12 +3074,14 @@ struct ZanShellView {
   }
   void SetFlyoutLayoutActive(bool a, void*) {
     if (flyout_active != a) {
+      NoteFlagChange();
       flyout_active = a;
       RecordSnapshotCheck();
     }
   }
   void SetDockingFlyoutActive(bool a, void* = nullptr) {
     if (docking_flyout != a) {
+      NoteFlagChange();
       docking_flyout = a;
       RecordSnapshotCheck();
     }
@@ -3045,7 +3090,10 @@ struct ZanShellView {
     return window_translucent && !flyout_active && !docking_flyout;
   }
   int trailing_seam_inset = 0;
-  void SetTrailingSeamInsetDip(int v) { trailing_seam_inset = v; }
+  void SetTrailingSeamInsetDip(int v) {
+    trailing_seam_inset = v;
+    sized_in_pass = false;
+  }
   // (no panel pushes the page in these probes: sidebar_push_test replays that)
   int push_docked = 0;
   int requested_push_dip = 0;
@@ -3056,6 +3104,7 @@ struct ZanShellView {
   void SetFlyoutCornerRadii(int, int) {}
   int laid_out_expanded_surface_w = 0;
   int resting_gap_dip_ = 0;
+  int shadow_room_dip_ = 0;
   int set_resting_gap_calls = 0;
   void SetLaidOutExpandedSurfaceWidthDip(int w) {
     laid_out_expanded_surface_w = w;
@@ -3071,8 +3120,19 @@ struct ZanShellView {
     }
   }
   int resting_gap_dip() const { return resting_gap_dip_; }
-  void SetVisible(bool v) { visible = v; }
-  void SetBoundsRect(gfx::Rect r) { rect = r; }
+  void SetShadowRoomDip(int s) { shadow_room_dip_ = s > 0 ? s : 0; }
+  int shadow_room_dip() const { return shadow_room_dip_; }
+  void SetVisible(bool v) {
+    if (v && !visible) sized_in_pass = true;
+    visible = v;
+  }
+  void SetBoundsRect(gfx::Rect r) {
+    if (r.width() != rect.width() || r.x() != rect.x() ||
+        r.height() != rect.height()) {
+      sized_in_pass = true;
+    }
+    rect = r;
+  }
   bool keep_flyout_open_for_focus = true;
   bool transient_popover_open = false;
   int cancel_focus_release_calls = 0;
@@ -4069,6 +4129,10 @@ int main() {
     });
     assert(r.is_expanded_on_hover_ && r.region_w == 250 && r.shell.flyout_active);
     assert(!r.shell.collapsed_rail_active_ && r.shell.rect.width() == 241);
+    // S37b: inactive users never receive shadowRoom on hover, and P1-1 order
+    // invariant holds (presentation flags published before SetBoundsRect/Show).
+    assert(r.shell.shadow_room_dip() == 0);
+    assert(r.shell.flag_after_size_count == 0);
     const int flyout_row_w = r.shell.rect.width() - 8 - 8;
     // Pin handoff from 250 -> 240 DIP keeps row width stationary:
     scene.ToggleSidebar(/*collapse=*/false);
@@ -4134,17 +4198,20 @@ int main() {
                true, r.shell.laid_out_expanded_surface_width_dip(), r.docked_w,
                5, r.shell.resting_gap_dip()) == 244);
     // 1b. Hidden state (region_w == 0, !shell.visible) with resize_area_width_ == 2
-    //     keeps trailingSeamInset == 9 (kills F6).
+    //     keeps trailingSeamInset == 9 (kills F6) and clears shadowRoom to 0
+    //     (kills S31).
+    r.shell.SetShadowRoomDip(zan::kRailInPlaceShadowRoomDip);
     r.region_w = 0;
     r.Layout();
-    assert(!r.shell.visible && r.shell.trailing_seam_inset == 9);
+    assert(!r.shell.visible && r.shell.trailing_seam_inset == 9 &&
+           r.shell.shadow_room_dip() == 0);
     r.region_w = 52;
     r.Layout();
     assert(r.shell.visible && r.shell.trailing_seam_inset == 9);
     // 2. Hover via production AnimateExpandOnHover(true): Chromium animation
-    //    bypassed (motion==0), surface visible at x=0, w=244 (240 + 8 gap - 4
-    //    handle, matching mainline `seam_claimed` & snapshot `sidebarExpandedWidth`),
-    //    handle visible at x=244..248.
+    //    bypassed (motion==0), surface expanded by +40 DIP shadowRoom (244 + 40
+    //    = 284), while laid_out_expanded_surface_width_dip stays 244, handle
+    //    stays at x=244..248, and sidebarDocking is false.
     const int kExpectedExpandedW = zan::ComputeRailInPlaceExpandedSurfaceWidthDip(
         true, 0, r.docked_w, /*base_handle=*/5, r.zan_resting_gap_dip_);
     assert(kExpectedExpandedW == 244);
@@ -4152,32 +4219,49 @@ int main() {
     assert(BrowserAnimationController::Get().motion == 0);
     assert(r.is_expanded_on_hover_);
     assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kIdle);
-    r.region_w = r.docked_w + r.zan_resting_gap_dip_;
+    r.region_w = r.docked_w + r.zan_resting_gap_dip_ +
+                 zan::kRailInPlaceShadowRoomDip;
     r.Layout();
     assert(r.shell.visible && r.shell.rect.x() == 0 && r.shell.rect.y() == 0 &&
-           r.shell.rect.width() == kExpectedExpandedW && r.shell.flyout_active &&
+           r.shell.rect.width() ==
+               kExpectedExpandedW + zan::kRailInPlaceShadowRoomDip &&
+           r.shell.shadow_room_dip() == zan::kRailInPlaceShadowRoomDip &&
+           r.shell.flyout_active && !r.shell.docking_flyout &&
            !r.shell.collapsed_rail_active_);
     assert(r.shell.laid_out_expanded_surface_width_dip() == kExpectedExpandedW);
     assert(r.shell.trailing_seam_inset == 9);
     assert(r.resize_area_->visible && r.resize_area_->rect.x() == 244 &&
            r.resize_area_->rect.width() == 4);
-    // Hover exit via production AnimateExpandOnHover(false): enters kCollapsingToRail
-    // and hides resize handle during animation (P2-2) while keeping surface at 244.
+    // Hover exit via production AnimateExpandOnHover(false): enters
+    // kCollapsingToRail, sets sidebarDocking=true (webpage behind shrinking
+    // card), keeps shadowRoom=40 & surface 284, hides resize handle (P2-2).
     r.AnimateExpandOnHover(/*expand=*/false);
     assert(BrowserAnimationController::Get().motion == 0);
     assert(!r.is_expanded_on_hover_);
     assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kCollapsingToRail);
     r.Layout();
-    assert(r.shell.rect.width() == kExpectedExpandedW);
+    assert(r.shell.rect.width() ==
+           kExpectedExpandedW + zan::kRailInPlaceShadowRoomDip);
+    assert(r.shell.shadow_room_dip() == zan::kRailInPlaceShadowRoomDip);
+    // Ruling B: legacy docking_flyout stays false under rail-in-place;
+    // BuildSnapshot computes sidebarDocking directly from motion state.
+    assert(!r.shell.docking_flyout &&
+           zan::IsRailInPlaceSidebarDocking(
+               true, r.shell.docking_flyout, r.shell.rail_motion_state) &&
+           r.shell.collapsed_rail_active_ && !r.shell.flyout_active);
     assert(r.shell.trailing_seam_inset == 9);
     assert(!r.resize_area_->visible);
     r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledRail);
     assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kIdle);
+    r.region_w = 52;
+    r.Layout();
+    assert(!r.shell.docking_flyout && r.shell.shadow_room_dip() == 0 &&
+           r.shell.rect.width() == 52);
     // 3. Pin from rail via RequestCollapse(false): Chromium width animation is
     //    bypassed with Reset(kExpand) so DockedWidth() is 240 (NOT collapsed 52!),
-    //    Run(false) MUST run before Reset(kExpand) (L3), surface width stays 244
-    //    (identical to hover & settled pinned), resize handle hidden during
-    //    kPinningPending (P2-2).
+    //    Run(false) MUST run before Reset(kExpand) (L3), sidebarDocking=true
+    //    and shadowRoom=40 (surface 284, card 244) during kPinningPending,
+    //    resize handle hidden (P2-2).
     std::optional<bool> reset_saw_collapsed;
     BrowserAnimationController::Get().on_reset = [&]() {
       reset_saw_collapsed = r.state.collapsed;
@@ -4190,19 +4274,28 @@ int main() {
     assert(!r.state.collapsed && !r.is_expanded_on_hover_);
     assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kPinningPending);
     assert(r.DockedWidth() == 240);
+    r.region_w = r.DockedWidth() + r.zan_resting_gap_dip_ +
+                 zan::kRailInPlaceShadowRoomDip;
+    r.Layout();
+    assert(r.shell.visible && r.shell.rect.x() == 0 && r.shell.rect.y() == 0 &&
+           r.shell.rect.width() ==
+               kExpectedExpandedW + zan::kRailInPlaceShadowRoomDip &&
+           r.shell.shadow_room_dip() == zan::kRailInPlaceShadowRoomDip &&
+           !r.shell.flyout_active && !r.shell.docking_flyout &&
+           zan::IsRailInPlaceSidebarDocking(
+               true, r.shell.docking_flyout, r.shell.rail_motion_state));
+    assert(r.shell.laid_out_expanded_surface_width_dip() == kExpectedExpandedW);
+    assert(r.shell.trailing_seam_inset == 9);
+    assert(!r.resize_area_->visible);
+    // 4. Settled pinned: shadowRoom drops to 0, sidebarDocking flips to false
+    //    on the same frame, surface shrinks to 244, handle visible at x=244..248.
+    r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledPinned);
+    assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kIdle);
     r.region_w = r.DockedWidth() + r.zan_resting_gap_dip_;
     r.Layout();
     assert(r.shell.visible && r.shell.rect.x() == 0 && r.shell.rect.y() == 0 &&
-           r.shell.rect.width() == kExpectedExpandedW && !r.shell.flyout_active);
-    assert(r.shell.trailing_seam_inset == 9);
-    assert(!r.resize_area_->visible);
-    // 4. Settled pinned: same 244 surface width, trailingSeamInset == 9, handle
-    //    visible at x=244..248; drag-resize to 320 works; duplicate pin no-op.
-    r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledPinned);
-    assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kIdle);
-    r.Layout();
-    assert(r.shell.visible && r.shell.rect.x() == 0 && r.shell.rect.y() == 0 &&
-           r.shell.rect.width() == kExpectedExpandedW);
+           r.shell.rect.width() == kExpectedExpandedW &&
+           r.shell.shadow_room_dip() == 0 && !r.shell.docking_flyout);
     assert(r.shell.trailing_seam_inset == 9);
     assert(r.resize_area_->visible && r.resize_area_->rect.x() == 244 &&
            r.resize_area_->rect.width() == 4);
@@ -4228,9 +4321,8 @@ int main() {
     assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kIdle);
     // 5. Unpin via RequestCollapse(true): Run(true) runs before Reset(kCollapse)
     //    (L3), Reset(kCollapse) returns DockedWidth to 52, motion enters
-    //    kCollapsingToRail, LayoutZanSidebar reports rail immediately, surface
-    //    stays visible at x=0, w=244 until settled, handle hidden, and
-    //    trailingSeamInset stays 9 even with production resize_area_width_ == 2.
+    //    kCollapsingToRail, LayoutZanSidebar reports rail + sidebarDocking=true
+    //    immediately, surface stays at 284 (shadowRoom=40) until settled.
     reset_saw_collapsed.reset();
     r.RequestCollapse(/*collapse=*/true);
     r.OnCollapseStateChanged();
@@ -4239,11 +4331,18 @@ int main() {
     assert(BrowserAnimationController::Get().motion == 0);
     assert(r.state.collapsed && r.DockedWidth() == 52);
     assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kCollapsingToRail);
-    r.region_w = r.docked_w + r.zan_resting_gap_dip_;
+    r.region_w = r.docked_w + r.zan_resting_gap_dip_ +
+                 zan::kRailInPlaceShadowRoomDip;
     r.Layout();
     assert(r.shell.visible && r.shell.collapsed_rail_active_ &&
-           !r.shell.flyout_active && r.shell.rect.x() == 0 &&
-           r.shell.rect.width() == kExpectedExpandedW);
+           !r.shell.flyout_active && !r.shell.docking_flyout &&
+           zan::IsRailInPlaceSidebarDocking(
+               true, r.shell.docking_flyout, r.shell.rail_motion_state) &&
+           r.shell.shadow_room_dip() == zan::kRailInPlaceShadowRoomDip &&
+           r.shell.rect.x() == 0 &&
+           r.shell.rect.width() ==
+               kExpectedExpandedW + zan::kRailInPlaceShadowRoomDip);
+    assert(r.shell.laid_out_expanded_surface_width_dip() == kExpectedExpandedW);
     assert(r.shell.trailing_seam_inset == 9);
     assert(!r.resize_area_->visible);
     r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledRail);
@@ -4254,15 +4353,19 @@ int main() {
     //        (UpdateExpandOnHoverState(false)), until explicitly closed.
     r.region_w = 52;
     r.Layout();
-    assert(!r.is_expanded_on_hover_ && r.shell.collapsed_rail_active_);
+    assert(!r.is_expanded_on_hover_ && r.shell.collapsed_rail_active_ &&
+           !r.shell.docking_flyout && r.shell.shadow_room_dip() == 0);
     r.state.hover_pref = false;
     r.OnZanRailTransientOpenChanged(/*open=*/true);
     assert(r.is_expanded_on_hover_ && BrowserAnimationController::Get().motion == 0);
-    r.region_w = r.docked_w + r.zan_resting_gap_dip_;
+    r.region_w = r.docked_w + r.zan_resting_gap_dip_ +
+                 zan::kRailInPlaceShadowRoomDip;
     r.Layout();
     assert(r.shell.visible && r.shell.flyout_active &&
-           !r.shell.collapsed_rail_active_ &&
-           r.shell.rect.width() == kExpectedExpandedW);
+           !r.shell.docking_flyout && !r.shell.collapsed_rail_active_ &&
+           r.shell.shadow_room_dip() == zan::kRailInPlaceShadowRoomDip &&
+           r.shell.rect.width() ==
+               kExpectedExpandedW + zan::kRailInPlaceShadowRoomDip);
     r.UpdateExpandOnHoverState(/*hovered=*/false);
     assert(r.is_expanded_on_hover_);
     r.OnZanRailTransientOpenChanged(/*open=*/false);
@@ -4337,7 +4440,8 @@ int main() {
     r.region_w = r.docked_w + r.zan_resting_gap_dip_;  // 248
     r.zan_claimed_gap_dip_ = r.zan_resting_gap_dip_;   // 8
     r.Layout();
-    assert(r.shell.visible && r.shell.rect.x() == 4 && r.shell.rect.width() == 244);
+    assert(r.shell.visible && r.shell.rect.x() == 4 && r.shell.rect.width() == 244 &&
+           r.shell.shadow_room_dip() == 0 && !r.shell.docking_flyout);
     assert(r.resize_area_->visible && r.resize_area_->rect.x() == 0 &&
            r.resize_area_->rect.width() == 4);
     assert(r.resize_area_->grip.trailing_side);
@@ -4350,16 +4454,24 @@ int main() {
     assert(r.ZanSidebarPushForLayout(1280, 248, true) == 0);
     assert(r.FloatingResizeTargetDip(240, -60) == 300);
     assert(r.DockedResizeTargetDip(240, -60) == 300);
-    // Hover card on right: surface still 244 DIP at x=4, handle at [0, 4).
+    // Hover card on right: surface expands to 284 DIP (244 card + 40 shadow
+    // room on page-facing left edge) at x=4, handle at [40, 44) (same window x
+    // as settled pinned [0, 4)), laid_out_expanded_surface_width_dip stays 244.
     r.RequestCollapse(/*collapse=*/true);
     r.OnCollapseStateChanged();
     r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledRail);
     r.AnimateExpandOnHover(/*expand=*/true);
-    r.region_w = r.docked_w + r.zan_resting_gap_dip_;
+    r.region_w = r.docked_w + r.zan_resting_gap_dip_ +
+                 zan::kRailInPlaceShadowRoomDip;
     r.zan_claimed_gap_dip_ = 0;
     r.Layout();
-    assert(r.shell.visible && r.shell.rect.x() == 4 && r.shell.rect.width() == 244);
-    assert(r.resize_area_->visible && r.resize_area_->rect.x() == 0 &&
+    assert(r.shell.visible && r.shell.rect.x() == 4 &&
+           r.shell.rect.width() == 244 + zan::kRailInPlaceShadowRoomDip &&
+           r.shell.shadow_room_dip() == zan::kRailInPlaceShadowRoomDip &&
+           !r.shell.docking_flyout &&
+           r.shell.laid_out_expanded_surface_width_dip() == 244);
+    assert(r.resize_area_->visible &&
+           r.resize_area_->rect.x() == zan::kRailInPlaceShadowRoomDip &&
            r.resize_area_->rect.width() == 4);
     assert(r.resize_area_->grip.trailing_side);
     assert(r.shell.trailing_seam_inset == 9);
@@ -4371,16 +4483,27 @@ int main() {
     assert(r.ZanSidebarPushForLayout(1280, 248, true) == 0);
     assert(r.FloatingResizeTargetDip(240, -60) == 300);
     assert(r.DockedResizeTargetDip(240, -60) == 300);
-    // Collapsing animation on right: handle hidden, surface stays 244 at x=4.
+    // Collapsing animation on right: handle hidden, sidebarDocking=true
+    // (computed in BuildSnapshot, legacy docking_flyout stays false),
+    // surface stays 284 (shadowRoom=40) at x=4.
     r.AnimateExpandOnHover(/*expand=*/false);
     r.Layout();
-    assert(r.shell.visible && r.shell.rect.x() == 4 && r.shell.rect.width() == 244);
+    assert(r.shell.visible && r.shell.rect.x() == 4 &&
+           r.shell.rect.width() == 244 + zan::kRailInPlaceShadowRoomDip &&
+           r.shell.shadow_room_dip() == zan::kRailInPlaceShadowRoomDip &&
+           !r.shell.docking_flyout &&
+           zan::IsRailInPlaceSidebarDocking(
+               true, r.shell.docking_flyout, r.shell.rail_motion_state) &&
+           r.shell.collapsed_rail_active_);
     assert(!r.resize_area_->visible);
-    // Resting rail on right: 48 DIP at x=0, handle hidden.
+    // Resting rail on right: 48 DIP at x=0, shadowRoom=0, sidebarDocking=false,
+    // handle hidden.
     r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledRail);
     r.region_w = 48;
     r.Layout();
-    assert(r.shell.visible && r.shell.rect.x() == 0 && r.shell.rect.width() == 48);
+    assert(r.shell.visible && r.shell.rect.x() == 0 && r.shell.rect.width() == 48 &&
+           r.shell.shadow_room_dip() == 0 && !r.shell.docking_flyout);
+    assert(r.shell.flag_after_size_count == 0);
     assert(!r.resize_area_->visible);
     assert(r.shell.trailing_seam_inset == 9);
     r.shell.right_side = false;

@@ -948,7 +948,8 @@ void SetInvarChildTopResizePassthroughDip(void* native_view, int dip) {
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view,
                                    bool forward_browser_shortcuts,
-                                   uint64_t vsync_surface_key) {
+                                   uint64_t vsync_surface_key,
+                                   bool /*wrap_shadow_room_passthrough*/) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
   if (!host || handle.is_null()) {
     return false;
@@ -1215,6 +1216,10 @@ void UnmountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
     DetachInvarNativeViewPlatform(host, view);  // parked, out of the popup
   }
 }
+
+void SetSidebarShadowRoomPassthroughPlatform(views::NativeViewHost* /*host*/,
+                                             int /*shadow_room_dip*/,
+                                             bool /*visual_right_side*/) {}
 
 void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view) {

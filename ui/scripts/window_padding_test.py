@@ -52,9 +52,12 @@ def generate(chromium):
         'RAIL_TOOLBAR_OUTSET': statement(source, '        top_container_layout.bounds.Outset(gfx::Outsets::TLBR('),
         'RAIL_TOOLBAR_GROW': statement(source, '      const int toolbar_width_grow ='),
         'MCV_RIGHT_INSETS': statement(mcv, '    const bool sidebar_right =', 'const int zan_right_inset ='),
-        'MCV_GAP_GRIP': mcv[mcv.index(';\n', mcv.index('zan_state && zan_state->sidebar_resize_gap')) + 2:
+        'MCV_GAP_GRIP': mcv[mcv.index('    const bool sidebar_right =', mcv.index('zan_state && zan_state->sidebar_resize_gap')):
                             mcv.index('    const int gap =', mcv.index('zan_state && zan_state->sidebar_resize_gap'))] +
                         statement(mcv, '    const int gap_x ='),
+        'SHADOW_FRAME_GUARD': source[source.index('    if (!zan::ShouldSuppressHostFlyoutShadow('):
+                                     source.index(') {', source.index('    if (!zan::ShouldSuppressHostFlyoutShadow(')) + 3],
+        'SIDE_PANEL_CLIP': statement(source, '    side_panel_start = zan::ComputeRailInPlaceSidePanelClipStartDip('),
     }
     for key, block in blocks.items():
         template = template.replace('/* ' + key + ' */', block)

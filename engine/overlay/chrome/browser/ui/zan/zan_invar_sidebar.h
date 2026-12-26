@@ -118,7 +118,14 @@ void ResetPopupPointerPlatform(void* native_view);
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view,
                                    bool forward_browser_shortcuts = false,
-                                   uint64_t vsync_surface_key = 0);
+                                   uint64_t vsync_surface_key = 0,
+                                   bool wrap_shadow_room_passthrough = false);
+// Updates the platform-level click-through shadow band on an embedded sidebar
+// native view so pointer events in the page-facing `shadow_room_dip` margin
+// pass straight through to the web page (macOS AppKit `hitTest:`).
+void SetSidebarShadowRoomPassthroughPlatform(views::NativeViewHost* host,
+                                             int shadow_room_dip,
+                                             bool visual_right_side);
 // A window neither seen nor in the pointer's way (first run's opening plays
 // over the display before the browser window shows), or as it was.
 void SetWindowUnseenPlatform(views::Widget* widget, bool unseen);
