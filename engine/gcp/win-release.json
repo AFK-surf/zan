@@ -3,6 +3,7 @@
   "project": "afk-internal",
   "region": "us-central1",
   "zone": "us-central1-c",
+  "fallbackZones": ["us-central1-a", "us-central1-b", "us-central1-f"],
   "vpc": "zan-build-vpc",
   "subnet": "zan-build-us-central1",
   "router": "zan-build-router",

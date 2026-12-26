@@ -33,6 +33,44 @@ const TRANSIENT_RE = /SSLError|ProxyError|ConnectionError|RemoteDisconnected|UNE
 const ZAN_WIN_BOOT_DISK_RE = /^zan-win-[a-z0-9-]+-boot$/;
 const RELEASE_WARM_SNAPSHOT_RE = /^zan-linux-win-m\d+-release-warm-[a-z0-9-]{1,40}$/;
 const MACHINE_TYPE_RE = /^[a-z0-9]+(-[a-z0-9]+)+$/;
+const ZONE_RE = /^[a-z]+-[a-z0-9]+-[a-z]$/;
+const ZONE_RETRYABLE_CREATE_RE =
+  /ZONE_RESOURCE_POOL_EXHAUSTED|RESOURCE_POOL_EXHAUSTED|STOCKOUT|does not have enough resources|not available in zone|does not exist in zone/i;
+const MAX_GCLOUD_ERR_LEN = 800;
+
+function isRetryableCreateError(msg) {
+  return ZONE_RETRYABLE_CREATE_RE.test(msg) || TRANSIENT_RE.test(msg);
+}
+
+function summarizeGcloudError(err) {
+  const raw = String(err?.stderr || "").trim() || String(err?.stdout || "").trim() || String(err?.message || "").trim();
+  if (!raw) return "unknown gcloud error";
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  if (lines.length === 0) return "unknown gcloud error";
+  const errIdx = lines.findIndex((l) => /(?:^|\s)ERROR:/.test(l));
+  const selected = errIdx >= 0 ? lines.slice(errIdx) : lines;
+  const text = selected.join(" | ");
+  if (text.length <= MAX_GCLOUD_ERR_LEN) return text;
+  return `...${text.slice(-(MAX_GCLOUD_ERR_LEN - 3))}`;
+}
+
+export function resolveCandidateZones(opts) {
+  const base = opts.zones?.length
+    ? opts.zones
+    : [opts.config.zone, ...(Array.isArray(opts.config.fallbackZones) ? opts.config.fallbackZones : [])];
+  const seen = new Set();
+  const out = [];
+  for (const z of base) {
+    if (z && !seen.has(z)) {
+      seen.add(z);
+      out.push(z);
+    }
+  }
+  return out;
+}
 
 export function sanitizeRunId(raw) {
   const cleaned = String(raw || "")
@@ -105,6 +143,9 @@ export function formatReuseDiskCommand(opts, diskName) {
   if (opts.machineTypes?.length) {
     parts.push("--machine-types", opts.machineTypes.join(","));
   }
+  if (opts.zones?.length) {
+    parts.push("--zones", opts.zones.join(","));
+  }
   if (opts.uploadR2) {
     parts.push("--upload-r2");
   }
@@ -136,6 +177,14 @@ export function loadReleaseConfig(repoDir, configPath = "") {
   if (!Array.isArray(cfg.machineTypes) || cfg.machineTypes.length === 0) {
     throw new Error(`Missing or empty "machineTypes" in ${p}`);
   }
+  if (cfg.fallbackZones !== undefined) {
+    if (
+      !Array.isArray(cfg.fallbackZones) ||
+      cfg.fallbackZones.some((z) => typeof z !== "string" || !ZONE_RE.test(z) || !z.startsWith(`${cfg.region}-`))
+    ) {
+      throw new Error(`Invalid "fallbackZones" in ${p} (expected GCE zones in region "${cfg.region}")`);
+    }
+  }
   return cfg;
 }
 
@@ -160,6 +209,7 @@ export function parseReleaseArgs(
     saveSnapshot: null,
     noSpot: false,
     machineTypes: null,
+    zones: null,
     uploadR2: false,
     uploadSymbols: false,
     dryRun: false,
@@ -180,6 +230,7 @@ export function parseReleaseArgs(
     ["--deadline-minutes", "deadlineMinutes"],
     ["--save-snapshot", "saveSnapshot"],
     ["--machine-types", "machineTypes"],
+    ["--zones", "zones"],
     ["--reuse-disk", "reuseDisk"],
   ]);
 
@@ -257,6 +308,20 @@ export function parseReleaseArgs(
     machineTypes = list;
   }
 
+  let zones = null;
+  if (flags.zones !== null) {
+    const list = String(flags.zones)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (list.length === 0 || list.some((z) => !ZONE_RE.test(z) || !z.startsWith(`${config.region}-`))) {
+      throw new Error(
+        `Invalid --zones: ${flags.zones} (expected comma-separated GCE zones in region "${config.region}", e.g. ${config.region}-c,${config.region}-a)`,
+      );
+    }
+    zones = list;
+  }
+
   const rawDeadline = flags.deadlineMinutes !== null ? String(flags.deadlineMinutes) : String(config.maxRunMinutes || 40);
   if (!/^[1-9]\d*$/.test(rawDeadline)) {
     throw new Error(`Invalid --deadline-minutes: ${rawDeadline} (must be a positive integer)`);
@@ -291,6 +356,7 @@ export function parseReleaseArgs(
     saveSnapshot,
     noSpot: flags.noSpot,
     machineTypes,
+    zones,
     uploadR2: flags.uploadR2,
     uploadSymbols: flags.uploadSymbols,
     dryRun: flags.dryRun,
@@ -690,12 +756,18 @@ function retryGcloud(args, { run = execFileSync, attempts = 6, delayMs = 4000, s
   throw lastErr;
 }
 
-export function cleanupGcpResources(opts, { run = execFileSync, log = console.log, sleep = sleepMs, keepDisk = false, env = process.env } = {}) {
+export function cleanupGcpResources(opts, { run = execFileSync, log = console.log, sleep = sleepMs, keepDisk = false, env = process.env, zone = "" } = {}) {
   const { config, runId, outDir } = opts;
   const names = resourceNames(config, runId);
   const diskName = opts.reuseDisk || names.bootDisk;
   const preserveDisk = Boolean(keepDisk && !opts.cleanup);
   const delOpts = { run, attempts: 6, delayMs: 4000, sleep, allowNotFound: true, env: stripSentryToken(env) };
+  const targetZones = zone
+    ? [zone]
+    : opts.cleanup
+      ? resolveCandidateZones({ ...opts, reuseDisk: "" })
+      : [config.zone];
+  const primaryZone = targetZones[0] || config.zone;
 
   const routerMark = path.join(outDir, `.created-router-${names.safeId}`);
   const natMark = path.join(outDir, `.created-nat-${names.safeId}`);
@@ -708,9 +780,12 @@ export function cleanupGcpResources(opts, { run = execFileSync, log = console.lo
   } else {
     log(`=== [CLEANUP] Destroying ${names.vm}, ${diskName}${delNat ? ", NAT" : ""}${delRouter ? ", router" : ""}, and ${names.gcsUri} ===`);
   }
+  const zoneSteps = targetZones.flatMap((z) => [
+    { args: ["compute", "instances", "delete", names.vm, `--zone=${z}`, `--project=${config.project}`, "--quiet"] },
+    ...(preserveDisk ? [] : [{ args: ["compute", "disks", "delete", diskName, `--zone=${z}`, `--project=${config.project}`, "--quiet"] }]),
+  ]);
   const steps = [
-    { args: ["compute", "instances", "delete", names.vm, `--zone=${config.zone}`, `--project=${config.project}`, "--quiet"] },
-    ...(preserveDisk ? [] : [{ args: ["compute", "disks", "delete", diskName, `--zone=${config.zone}`, `--project=${config.project}`, "--quiet"] }]),
+    ...zoneSteps,
     ...(delNat ? [{ args: ["compute", "routers", "nats", "delete", config.nat, `--router=${config.router}`, `--region=${config.region}`, `--project=${config.project}`, "--quiet"], mark: natMark }] : []),
     ...(delRouter ? [{ args: ["compute", "routers", "delete", config.router, `--region=${config.region}`, `--project=${config.project}`, "--quiet"], mark: routerMark }] : []),
     { args: ["storage", "rm", "-r", names.gcsUri] },
@@ -745,7 +820,7 @@ export function cleanupGcpResources(opts, { run = execFileSync, log = console.lo
     const cleanupCmd = opts.reuseDisk
       ? `node engine/scripts/gcp-win-release.mjs --cleanup --run-id ${names.safeId} --reuse-disk ${diskName}`
       : `node engine/scripts/gcp-win-release.mjs --cleanup --run-id ${names.safeId}`;
-    const gcloudDeleteCmd = `gcloud compute disks delete ${diskName} --zone=${config.zone} --project=${config.project} --quiet`;
+    const gcloudDeleteCmd = `gcloud compute disks delete ${diskName} --zone=${primaryZone} --project=${config.project} --quiet`;
     lines.push(`=== [KEPT DISK] Boot disk preserved (${keepReason}) ===`);
     lines.push(`disk: ${diskName}`);
     lines.push(`reuse: ${reuseCmd}`);
@@ -961,6 +1036,7 @@ export async function runWinRelease(
     );
   }
   const machineTypes = opts.machineTypes?.length ? opts.machineTypes : opts.config.machineTypes;
+  const zones = resolveCandidateZones(opts);
 
   const resolvedSha = resolveBuildCommit(opts, run);
   const surface = readPatchSurface(opts.repoDir);
@@ -986,7 +1062,8 @@ export async function runWinRelease(
   const plan = {
     platform: PLATFORM,
     project: opts.config.project,
-    zone: opts.config.zone,
+    zone: zones[0],
+    zones,
     snapshot: snapshotName || null,
     machineTypes,
     coldFromDefaultSnapshot: Boolean(opts.coldFromDefaultSnapshot),
@@ -1079,6 +1156,7 @@ export async function runWinRelease(
   let primaryErr = null;
   let diskReadyOnGcp = Boolean(opts.reuseDisk);
   let keepDiskForSnapshotFailure = false;
+  let activeZone = zones[0];
   try {
     run("git", ["-C", opts.repoDir, "archive", "--format=tar.gz", "-o", tarPath, resolvedSha, "--", "engine", "engine-manifest.json"], { env: cleanEnv });
     const { sha256: zanTarSha, size: zanTarSize } = hashFile(tarPath);
@@ -1105,72 +1183,134 @@ export async function runWinRelease(
       fs.writeFileSync(path.join(opts.outDir, `.created-nat-${names.safeId}`), "", "utf8");
     }
 
-    // Prepare boot disk: reuse existing disk or create from warm snapshot, then wait until READY.
-    if (opts.reuseDisk) {
-      log(`Reusing existing boot disk ${diskName} (skipping snapshot create)`);
-    } else {
-      retryGcloud(
-        ["compute", "disks", "create", diskName, `--project=${config.project}`, `--zone=${config.zone}`, `--source-snapshot=projects/${config.project}/global/snapshots/${snapshotName}`, `--type=${config.diskType}`, `--size=${config.diskSizeGb}GB`, "--labels=zan-ci=true,zan-purpose=win-host-release", "--quiet"],
-        { run, sleep, env: cleanEnv },
-      );
-      diskReadyOnGcp = true;
-    }
-    for (let i = 0; i < 120; i++) {
-      const st = run(
-        "gcloud",
-        ["compute", "disks", "describe", diskName, `--zone=${config.zone}`, `--project=${config.project}`, "--format=value(status)"],
-        { encoding: "utf8", env: cleanEnv },
-      ).trim();
-      if (st === "READY") break;
-      if (i === 119) throw new Error(`Disk ${diskName} did not reach READY (status=${st})`);
-      sleep(5000);
-    }
-
-    // Boot VM across configured machine types (Spot by default; Standard with --no-spot).
+    // Prepare boot disk and boot VM across candidate zones & machine types (Spot by default; Standard with --no-spot).
     // GCE supports --max-run-duration + --instance-termination-action=DELETE on both Standard and Spot VMs.
-    let created = false;
-    for (const mtype of machineTypes) {
-      for (let attempt = 1; attempt <= 5; attempt++) {
+    let candidateZones = zones;
+    if (opts.reuseDisk) {
+      const probeZones = resolveCandidateZones({ ...opts, reuseDisk: "" });
+      const foundZones = [];
+      for (const z of probeZones) {
         try {
           run(
             "gcloud",
-            [
-              "compute",
-              "instances",
-              "create",
-              names.vm,
-              `--project=${config.project}`,
-              `--zone=${config.zone}`,
-              `--machine-type=${mtype}`,
-              ...(opts.noSpot ? [] : ["--provisioning-model=SPOT"]),
-              "--instance-termination-action=DELETE",
-              `--max-run-duration=${(opts.deadlineMinutes + 5) * 60}s`,
-              `--network-interface=subnet=${config.subnet},no-address`,
-              `--service-account=${config.workerServiceAccount}`,
-              "--scopes=https://www.googleapis.com/auth/devstorage.read_write",
-              `--disk=name=${diskName},boot=yes,auto-delete=no`,
-              `--metadata=zan-run-id=${names.safeId},zan-tar-sha=${zanTarSha},serial-port-logging-enable=true`,
-              `--metadata-from-file=startup-script=${scriptPath}`,
-              "--labels=zan-ci=true,zan-purpose=win-host-release",
-              "--quiet",
-            ],
+            ["compute", "disks", "describe", diskName, `--zone=${z}`, `--project=${config.project}`, "--format=value(status)"],
             { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv },
           );
-          log(`VM created: ${names.vm} (${mtype}, ${opts.noSpot ? "STANDARD" : "SPOT"})`);
-          created = true;
-          break;
+          foundZones.push(z);
         } catch (err) {
           const msg = `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}`;
-          if (TRANSIENT_RE.test(msg)) {
-            sleep(5000);
-            continue;
-          }
-          break;
+          if (/was not found|NOT_FOUND/i.test(msg)) continue;
+          throw err;
         }
       }
-      if (created) break;
+      if (foundZones.length === 0) {
+        throw new Error(`Reused boot disk ${diskName} not found in any candidate zone (${probeZones.join(", ")})`);
+      }
+      if (foundZones.length > 1) {
+        throw new Error(
+          `Reused boot disk ${diskName} found in multiple candidate zones (${foundZones.join(", ")}); pass --zones <zone> to disambiguate`,
+        );
+      }
+      candidateZones = foundZones;
+      activeZone = foundZones[0];
     }
-    if (!created) throw new Error(`Failed to create Spot VM ${names.vm} in ${config.zone}`);
+
+    let created = false;
+    const createErrors = [];
+    for (let zi = 0; zi < candidateZones.length; zi++) {
+      activeZone = candidateZones[zi];
+      if (opts.reuseDisk) {
+        log(`Reusing existing boot disk ${diskName} in ${activeZone} (skipping snapshot create)`);
+      } else {
+        retryGcloud(
+          ["compute", "disks", "create", diskName, `--project=${config.project}`, `--zone=${activeZone}`, `--source-snapshot=projects/${config.project}/global/snapshots/${snapshotName}`, `--type=${config.diskType}`, `--size=${config.diskSizeGb}GB`, "--labels=zan-ci=true,zan-purpose=win-host-release", "--quiet"],
+          { run, sleep, env: cleanEnv },
+        );
+        diskReadyOnGcp = true;
+      }
+      for (let i = 0; i < 120; i++) {
+        const st = run(
+          "gcloud",
+          ["compute", "disks", "describe", diskName, `--zone=${activeZone}`, `--project=${config.project}`, "--format=value(status)"],
+          { encoding: "utf8", env: cleanEnv },
+        ).trim();
+        if (st === "READY") break;
+        if (i === 119) throw new Error(`Disk ${diskName} in ${activeZone} did not reach READY (status=${st})`);
+        sleep(5000);
+      }
+
+      let zoneHasRetryable = false;
+      for (const mtype of machineTypes) {
+        let lastErrSummary = "";
+        let mtypeRetryable = false;
+        for (let attempt = 1; attempt <= 5; attempt++) {
+          try {
+            run(
+              "gcloud",
+              [
+                "compute",
+                "instances",
+                "create",
+                names.vm,
+                `--project=${config.project}`,
+                `--zone=${activeZone}`,
+                `--machine-type=${mtype}`,
+                ...(opts.noSpot ? [] : ["--provisioning-model=SPOT"]),
+                "--instance-termination-action=DELETE",
+                `--max-run-duration=${(opts.deadlineMinutes + 5) * 60}s`,
+                `--network-interface=subnet=${config.subnet},no-address`,
+                `--service-account=${config.workerServiceAccount}`,
+                "--scopes=https://www.googleapis.com/auth/devstorage.read_write",
+                `--disk=name=${diskName},boot=yes,auto-delete=no`,
+                `--metadata=zan-run-id=${names.safeId},zan-tar-sha=${zanTarSha},serial-port-logging-enable=true`,
+                `--metadata-from-file=startup-script=${scriptPath}`,
+                "--labels=zan-ci=true,zan-purpose=win-host-release",
+                "--quiet",
+              ],
+              { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv },
+            );
+            log(`VM created: ${names.vm} (${activeZone}, ${mtype}, ${opts.noSpot ? "STANDARD" : "SPOT"})`);
+            created = true;
+            break;
+          } catch (err) {
+            const outputMsg = `${err.stderr || ""}\n${err.stdout || ""}`.trim() || String(err.message || "");
+            lastErrSummary = summarizeGcloudError(err);
+            if (TRANSIENT_RE.test(outputMsg)) {
+              mtypeRetryable = true;
+              sleep(5000);
+              continue;
+            }
+            if (isRetryableCreateError(outputMsg)) {
+              mtypeRetryable = true;
+            }
+            break;
+          }
+        }
+        if (created) break;
+        if (mtypeRetryable) zoneHasRetryable = true;
+        const entry = `${activeZone}/${mtype}: ${lastErrSummary || "failed"}`;
+        createErrors.push(entry);
+        log(`VM create ${mtypeRetryable ? "exhausted" : "failed"} (${activeZone}, ${mtype}, ${opts.noSpot ? "STANDARD" : "SPOT"}): ${lastErrSummary || "failed"}`);
+      }
+      if (created) break;
+      if (!zoneHasRetryable) {
+        const modelLabel = opts.noSpot ? "Standard" : "Spot";
+        throw new Error(`Failed to create ${modelLabel} VM ${names.vm} in ${activeZone} (non-retryable): ${createErrors.join(" | ")}`);
+      }
+      if (!opts.reuseDisk && zi + 1 < candidateZones.length) {
+        log(`Zone ${activeZone} exhausted for ${names.vm}; deleting boot disk ${diskName} in ${activeZone} before trying ${candidateZones[zi + 1]}`);
+        retryGcloud(
+          ["compute", "disks", "delete", diskName, `--zone=${activeZone}`, `--project=${config.project}`, "--quiet"],
+          { run, attempts: 6, delayMs: 4000, sleep, allowNotFound: true, env: cleanEnv },
+        );
+        diskReadyOnGcp = false;
+      }
+    }
+    if (!created) {
+      const modelLabel = opts.noSpot ? "Standard" : "Spot";
+      const detail = createErrors.length > 0 ? `: ${createErrors.join(" | ")}` : "";
+      throw new Error(`Failed to create ${modelLabel} VM ${names.vm} in ${candidateZones.join(",")}${detail}`);
+    }
 
     // Poll GCS for RESULT.json.
     const deadlineMs = startMs + (opts.deadlineMinutes || config.maxRunMinutes || 40) * 60 * 1000;
@@ -1202,7 +1342,7 @@ export async function runWinRelease(
       try {
         vmState = run(
           "gcloud",
-          ["compute", "instances", "describe", names.vm, `--zone=${config.zone}`, `--project=${config.project}`, "--format=value(status)"],
+          ["compute", "instances", "describe", names.vm, `--zone=${activeZone}`, `--project=${config.project}`, "--format=value(status)"],
           { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv },
         ).trim();
       } catch (err) {
@@ -1239,7 +1379,7 @@ export async function runWinRelease(
     if (opts.saveSnapshot) {
       try {
         retryGcloud(
-          ["compute", "instances", "delete", names.vm, `--zone=${config.zone}`, `--project=${config.project}`, "--quiet"],
+          ["compute", "instances", "delete", names.vm, `--zone=${activeZone}`, `--project=${config.project}`, "--quiet"],
           { run, sleep, allowNotFound: true, env: cleanEnv },
         );
         retryGcloud(
@@ -1249,7 +1389,7 @@ export async function runWinRelease(
             "create",
             opts.saveSnapshot,
             `--source-disk=${diskName}`,
-            `--source-disk-zone=${config.zone}`,
+            `--source-disk-zone=${activeZone}`,
             `--project=${config.project}`,
             "--labels=zan-ci=true,zan-purpose=win-release-warm",
             "--quiet",
@@ -1271,8 +1411,8 @@ export async function runWinRelease(
         log(`Saved release warm snapshot: ${savedSnapshot}`);
       } catch (err) {
         keepDiskForSnapshotFailure = true;
-        const snapCmd = `gcloud compute snapshots create ${opts.saveSnapshot} --source-disk=${diskName} --source-disk-zone=${config.zone} --project=${config.project} --labels=zan-ci=true,zan-purpose=win-release-warm --quiet`;
-        const delCmd = `gcloud compute disks delete ${diskName} --zone=${config.zone} --project=${config.project} --quiet`;
+        const snapCmd = `gcloud compute snapshots create ${opts.saveSnapshot} --source-disk=${diskName} --source-disk-zone=${activeZone} --project=${config.project} --labels=zan-ci=true,zan-purpose=win-release-warm --quiet`;
+        const delCmd = `gcloud compute disks delete ${diskName} --zone=${activeZone} --project=${config.project} --quiet`;
         log(
           `WARNING: failed to save snapshot ${opts.saveSnapshot} (non-fatal; host.zip verified, preserving boot disk ${diskName}): ${err.message}\n` +
             `  retry snapshot: ${snapCmd}\n` +
@@ -1350,7 +1490,7 @@ export async function runWinRelease(
     const keepDisk = Boolean(
       keepDiskForSnapshotFailure || (diskReadyOnGcp && opts.keepDisk) || (primaryErr && diskReadyOnGcp && (opts.keepDiskOnFailure || opts.reuseDisk)),
     );
-    const cleanupRes = cleanupGcpResources(opts, { run, log, sleep, keepDisk, env: cleanEnv });
+    const cleanupRes = cleanupGcpResources(opts, { run, log, sleep, keepDisk, env: cleanEnv, zone: activeZone });
     if (cleanupRes.errors.length > 0) {
       const msg = `GCP cleanup failed: ${cleanupRes.errors.join("; ")}`;
       if (primaryErr) log(`ERROR: ${msg}`);
