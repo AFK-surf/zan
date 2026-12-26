@@ -31,6 +31,23 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.6.0">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.0</span>
+        <time class="cl-date" datetime="2026-12-26">December 26, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">System Playback for protected video, site controls and Windows update fixes</h2>
+      <ul class="cl-items">
+        <li><strong>System Playback for protected video</strong>: System Playback is on by default. On supported streaming sites, Zan can play protected video in the same tab using WKWebView with FairPlay on macOS or WebView2 with PlayReady or Widevine on Windows. Playback depends on the service, device and available system runtime. Windows video players can enter fullscreen directly from the tab.</li>
+        <li><strong>Playback controls by site (#1424, #1427, #1439)</strong>: If protected playback fails on an unlisted site, a prompt lets you choose whether to switch and remember your choice. Click the sidebar badge to open the System Playback status card. From the card or Site Controls, you can choose “Switch Back to Normal”, retry playback or forget a saved choice.</li>
+        <li><strong>Windows installation and updates</strong>: For all-users installs, the uninstaller and update files now inherit the correct folder permissions. The progress bar in Settings → About stays in place as the percentage changes.</li>
+        <li><strong>Sidebar and menus</strong>: Switching tabs in a large sidebar highlights the new selection faster. Pressing Escape returns focus to the control that opened a sidebar menu. Submenus stay open under the pointer as the parent list scrolls.</li>
+        <li><strong>Spaces and Live Folders</strong>: Live Folders catch up when you reconnect. Moving a Space to another Profile keeps archived tabs in order. Editing a folder or pin from the Library now opens the right Space and closes the Library before editing.</li>
+        <li><strong>Engine</strong>: Rebuilt both darwin-arm64 and win32-x64 hosts at 6dde02da on Chromium Stable 159.0.8154.113 (0.6.0-m159.0.8154.113). For upgrades from 0.5.29, the macOS delta is 121.67 MiB versus 160.02 MiB for the full download (-24.0%). The Windows delta is 77.34 MiB versus 210.18 MiB for the full download (-63.2%).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.29">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.29</span>
