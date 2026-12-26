@@ -301,8 +301,6 @@ RUN_FIRST = (
     "native_ci_test.py",
     "store_io_test.py",
     "inset_corner_masks_test.py",
-    "tab_batch_host_test.py",
-    "multiprofile_ux_test.py",
     "peek_rail_widget_test.py",
     "webview_drag_host_test.py",
     "vts_hover_probe_test.py",
