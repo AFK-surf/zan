@@ -2165,7 +2165,7 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
   // Arc-style compact Update Ready pill in the sidebar footer when a staged
   // incremental update is ready to apply on restart.
   sb.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(wrap : view::View) -> Unit {
-    let _ = wrap.padding(view::Live::Is((4.0, 2.0, 4.0, 4.0))).rigid()
+    let _ = wrap.padding(view::Live::Is((4.0, 4.0, 4.0, 4.0))).rigid()
     let label_by = fn() -> String {
       if store.update_restarting.get() {
         "Restarting…"
