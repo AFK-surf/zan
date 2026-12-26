@@ -80,14 +80,18 @@ inline std::optional<uint64_t> ParseDrmPromptId(double raw_id) {
 //   - kHiddenLoad: wired via invar#2708 `prepare_show` + kept-partition probe
 //     verified on Real WebView2 131.0.2903.86 CI.
 //   - kSilence: wired via `setMuted` + view teardown (`drm_container_surface`).
-//   - kKeyboard: wired via `focus` + `onFocusChanged`; real-window verification
-//     scheduled in batched Windows probe before master-switch flip.
+//   - kKeyboard: wired via `focus` + `onFocusChanged` + deferred focus flush
+//     across `prepare_show`; real-window focus verification is required before
+//     flipping the master switch (mask returns 0u only while default-off so
+//     Windows real-machine probes can exercise the full stack behind
+//     `--zan-mixed-drm-tab`).
 //   - kHistory: wired via `canGoBack`/`canGoForward` snapshot & nav commands.
 //   - kCrashReport: wired via renderer-end error event (verified on Real
 //     WebView2 CI `errorAfterRendererEnd=true`).
 //   - kShortcuts: wired via 51-row shortcut bridge (`drm_container_surface`).
 //   - kCookies: wired via `DrmInitialCookies` + `DRM_CAPS_CKX` (verified on
-//     Real WebView2 131.0.2903.86 CI for both kept=false and kept=true).
+//     Real WebView2 131.0.2903.86 CI for both kept=false and kept=true), plus
+//     10s `PollPeriodicCookieWriteback()` parity with macOS.
 // Master switch (`zan.mixed_drm_tab.enabled`) remains off until the batched
 // real-window Windows verification closes all UI-window bits.
 inline std::optional<uint32_t> DrmInvarHostUnsupportedMask(

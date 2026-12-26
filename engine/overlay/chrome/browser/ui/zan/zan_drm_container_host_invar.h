@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_DRM_CONTAINER_HOST_INVAR_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_DRM_CONTAINER_HOST_INVAR_H_
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -302,10 +303,12 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   explicit DrmInvarContainerHost(
       std::unique_ptr<DrmInvarSurface> surface,
       DrmContainerBackend backend = DrmContainerBackend::kWebView2,
-      uint32_t unsupported = kDrmInvarUnsupported)
+      uint32_t unsupported = kDrmInvarUnsupported,
+      std::function<int64_t()> now_sec_fn = {})
       : surface_(std::move(surface)),
         backend_(backend),
-        unsupported_(unsupported) {}
+        unsupported_(unsupported),
+        now_sec_fn_(std::move(now_sec_fn)) {}
 
   DrmInvarContainerHost(const DrmInvarContainerHost&) = delete;
   DrmInvarContainerHost& operator=(const DrmInvarContainerHost&) = delete;
@@ -351,6 +354,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     visible_ = params.initially_visible;
     muted_ = params.initially_muted;
     focused_ = false;
+    ResetCookieReportThrottle();
     phase_ = Phase::kActivating;
     surface_->Place(bounds_, visible_);
 
@@ -401,6 +405,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     }
     delegate_ = nullptr;
     focused_ = false;
+    ResetCookieReportThrottle();
     phase_ = Phase::kGone;
     ClearCookieReconcile();
     DestroySurface();
@@ -429,6 +434,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     }
     if (!visible && phase_ == Phase::kActive && open_sent_ &&
         ReportsCookies() && storage_.allow_cookie_writeback_to_profile) {
+      NoteCookieReportSent(NowMonotonicSec(), state_.url);
       Send(DrmInvarCommand::kReportCookies, {}, 0.0);
     }
     visible_ = visible;
@@ -508,6 +514,27 @@ class DrmInvarContainerHost final : public DrmContainerHost {
 
   bool IsAlive() const override {
     return phase_ == Phase::kActivating || phase_ == Phase::kActive;
+  }
+
+  bool NeedsPeriodicCookieWriteback() const override {
+    return attached() && IsAlive() && ReportsCookies() &&
+           storage_.allow_cookie_writeback_to_profile;
+  }
+
+  void PollPeriodicCookieWriteback() override {
+    if (!attached() || phase_ != Phase::kActive || !open_sent_ ||
+        !ReportsCookies() || !storage_.allow_cookie_writeback_to_profile) {
+      return;
+    }
+    const int64_t now = NowMonotonicSec();
+    if (has_last_cookie_report_ && last_cookie_report_url_ == state_.url) {
+      const int64_t elapsed = now - last_cookie_report_sec_;
+      if (elapsed >= 0 && elapsed < kDrmCookieReportMinIntervalSec) {
+        return;
+      }
+    }
+    NoteCookieReportSent(now, state_.url);
+    Send(DrmInvarCommand::kReportCookies, {}, 0.0);
   }
 
   bool muted_for_test() const { return muted_; }
@@ -641,6 +668,14 @@ class DrmInvarContainerHost final : public DrmContainerHost {
           !h.ReportsCookies()) {
         return;
       }
+      const int64_t now = h.NowMonotonicSec();
+      const bool within_recent_poll =
+          h.has_last_cookie_report_ && h.last_cookie_report_url_ == page_url &&
+          (now - h.last_cookie_report_sec_) >= 0 &&
+          (now - h.last_cookie_report_sec_) < kDrmCookieReportMinIntervalSec;
+      if (!within_recent_poll) {
+        h.NoteCookieReportSent(now, page_url);
+      }
       h.delegate_->OnDrmCookiesChanged(page_url, std::move(cookies));
     });
   }
@@ -769,6 +804,24 @@ class DrmInvarContainerHost final : public DrmContainerHost {
 
   bool attached() const { return link_ != nullptr && surface_ != nullptr; }
   bool HasUnsupported(uint32_t bit) const { return (unsupported_ & bit) != 0; }
+  int64_t NowMonotonicSec() const {
+    if (now_sec_fn_) {
+      return now_sec_fn_();
+    }
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+  void NoteCookieReportSent(int64_t now_sec, std::string_view url) {
+    has_last_cookie_report_ = true;
+    last_cookie_report_sec_ = now_sec;
+    last_cookie_report_url_.assign(url);
+  }
+  void ResetCookieReportThrottle() {
+    has_last_cookie_report_ = false;
+    last_cookie_report_sec_ = 0;
+    last_cookie_report_url_.clear();
+  }
 
   void ClearCookieReconcile() {
     cookie_reconcile_.reset();
@@ -833,6 +886,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     }
     delegate_ = nullptr;
     focused_ = false;
+    ResetCookieReportThrottle();
     phase_ = Phase::kGone;
     ClearCookieReconcile();
     DestroySurface();
@@ -875,6 +929,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   std::unique_ptr<DrmInvarSurface> surface_;
   DrmContainerBackend backend_ = DrmContainerBackend::kWebView2;
   uint32_t unsupported_ = kDrmInvarUnsupported;
+  std::function<int64_t()> now_sec_fn_;
   std::shared_ptr<Link> link_;
   // Non-owning delegate cleared by DetachAndDestroy / FailCookieReconcile;
   // header stays offline-compilable outside Chromium.
@@ -900,6 +955,9 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   bool focused_ = false;
   Phase phase_ = Phase::kIdle;
   bool has_state_ = false;
+  bool has_last_cookie_report_ = false;
+  int64_t last_cookie_report_sec_ = 0;
+  std::string last_cookie_report_url_;
 };
 
 }  // namespace zan

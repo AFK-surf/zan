@@ -342,6 +342,7 @@ void TestPromptDecisionAcceptanceReturn() {
   cfg.auto_switch_on_demand_eme = false;
   zan::DrmTabController ctrl(&client, zan::DrmPlatform::kWindows, true, false,
                              "p1", cfg, true);
+  CHECK(!ctrl.OnPromptDecision(zan::DrmPromptChoice::kDismissForSession, 0));
   CHECK(!ctrl.OnPromptDecision(zan::DrmPromptChoice::kDismissForSession, 1));
 
   zan::DrmUrl url;
@@ -355,6 +356,7 @@ void TestPromptDecisionAcceptanceReturn() {
   const uint64_t pid = client.shown_prompt_id;
   CHECK(client.prompt_visible && pid > 0);
 
+  CHECK(!ctrl.OnPromptDecision(zan::DrmPromptChoice::kDismissForSession, 0));
   CHECK(!ctrl.OnPromptDecision(zan::DrmPromptChoice::kDismissForSession,
                                pid + 99));
   CHECK(client.prompt_visible);

@@ -45,11 +45,11 @@
 #include "net/cookies/cookie_access_result.h"
 #include "net/cookies/cookie_constants.h"
 #include "net/cookies/cookie_options.h"
-#include "third_party/blink/public/common/page/page_zoom.h"
 #include "net/cookies/cookie_partition_key.h"
 #include "net/cookies/cookie_partition_key_collection.h"
 #include "net/cookies/cookie_util.h"
 #include "services/network/public/mojom/cookie_manager.mojom.h"
+#include "third_party/blink/public/common/page/page_zoom.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/display/display.h"
 #include "ui/display/screen.h"
@@ -79,6 +79,30 @@ DrmTabStripObservers() {
       observers;
   return *observers;
 }
+std::vector<ZanDrmTabHelper*>& LiveDrmTabHelpers() {
+  static base::NoDestructor<std::vector<ZanDrmTabHelper*>> helpers;
+  return *helpers;
+}
+void BroadcastRuntimeUnavailable() {
+  std::vector<base::WeakPtr<ZanDrmTabHelper>> targets;
+  auto& live = LiveDrmTabHelpers();
+  targets.reserve(live.size());
+  for (ZanDrmTabHelper* helper : live) {
+    if (helper) targets.push_back(helper->GetWeakPtr());
+  }
+  for (const auto& weak : targets) {
+    if (weak) weak->NotifyRuntimeUnavailable();
+  }
+}
+#if BUILDFLAG(IS_WIN)
+bool IsWinDrmLoaderCapsReady(ZanInvarLoader* loader) {
+  return loader && loader->is_loaded() &&
+         DrmInvarSurfaceCapsReady(
+             loader->capabilities(), loader->attach_ex() != nullptr,
+             loader->detach() != nullptr, loader->push_snapshot() != nullptr,
+             loader->native_view() != nullptr);
+}
+#endif
 DrmPlatform CurrentDrmPlatform() {
 #if BUILDFLAG(IS_MAC)
   return DrmPlatform::kMacOS;
@@ -247,13 +271,6 @@ bool IsDrmTabEnabled(Profile* profile) {
   return prefs && prefs->FindPreference(kDrmTabEnabledPref) &&
          prefs->GetBoolean(kDrmTabEnabledPref);
 }
-bool IsWinDrmLoaderCapsReady(ZanInvarLoader* loader) {
-  return loader && loader->is_loaded() &&
-         DrmInvarSurfaceCapsReady(
-             loader->capabilities(), loader->attach_ex() != nullptr,
-             loader->detach() != nullptr, loader->push_snapshot() != nullptr,
-             loader->native_view() != nullptr);
-}
 bool IsSystemDrmAvailable() {
 #if BUILDFLAG(IS_WIN)
   ZanInvarLoader* loader = ZanInvarLoader::Get();
@@ -299,6 +316,7 @@ ZanDrmTabHelper::ZanDrmTabHelper(content::WebContents* contents)
           GurlToDrmUrl(contents->GetLastCommittedURL()))) {
   ++GlobalCounters().helpers_created;
   ++GlobalCounters().helpers_alive;
+  LiveDrmTabHelpers().push_back(this);
   Profile* profile = ProfileFor(contents);
   const bool is_otr = !profile || profile->IsOffTheRecord();
   const std::string raw_key =
@@ -340,6 +358,7 @@ ZanDrmTabHelper::~ZanDrmTabHelper() {
   activation_timer_.Stop();
   cookie_writeback_timer_.Stop();
   controller_.reset();
+  std::erase(LiveDrmTabHelpers(), this);
   if (GlobalCounters().helpers_alive > 0) --GlobalCounters().helpers_alive;
 }
 void ZanDrmTabHelper::SyncZoomFromWebContents() {
@@ -550,9 +569,7 @@ std::unique_ptr<DrmContainerHost> ZanDrmTabHelper::CreateDrmContainerHost(
   if (!loader || !loader->EnsureLoaded() ||
       !IsWinDrmLoaderCapsReady(loader)) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(&ZanDrmTabHelper::NotifyRuntimeUnavailable,
-                       weak_factory_.GetWeakPtr()));
+        FROM_HERE, base::BindOnce(&BroadcastRuntimeUnavailable));
     return nullptr;
   }
   auto host = CreateZanDrmInvarContainerHost(backend, *unsupported);
@@ -568,9 +585,7 @@ std::unique_ptr<DrmContainerHost> ZanDrmTabHelper::CreateDrmContainerHost(
   if (!api || !api->capabilities ||
       (api->capabilities() & IV_WEB_CAN_SHOW) == 0) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(&ZanDrmTabHelper::NotifyRuntimeUnavailable,
-                       weak_factory_.GetWeakPtr()));
+        FROM_HERE, base::BindOnce(&BroadcastRuntimeUnavailable));
     return nullptr;
   }
   auto psl_normalizer = [](std::string_view site) -> std::string {

@@ -635,7 +635,12 @@ class ZanInvarSplitHeader final
         restore_active_focus();
         return true;
       case SplitHeaderIntent::kForward:
-        if (!DrmTabGoForward(wc) && wc->GetController().CanGoForward()) {
+        if (const auto drm_can_forward = DrmTabCanGoForward(wc);
+            drm_can_forward.has_value()) {
+          if (*drm_can_forward) {
+            DrmTabGoForward(wc);
+          }
+        } else if (wc->GetController().CanGoForward()) {
           wc->GetController().GoForward();
         }
         restore_active_focus();
@@ -653,9 +658,16 @@ class ZanInvarSplitHeader final
         restore_active_focus();
         return true;
       case SplitHeaderIntent::kCopy: {
+        if (IsEmptyPlaceholderTab(wc)) return false;
         const std::optional<std::string> drm_url = DrmTabVisibleUrl(wc);
-        const GURL url = drm_url ? GURL(*drm_url) : wc->GetVisibleURL();
-        if (url.is_empty() || IsEmptyPlaceholderTab(wc)) return false;
+        GURL url;
+        if (drm_url) {
+          url = GURL(*drm_url);
+        } else {
+          const GURL visible = wc->GetVisibleURL();
+          url = visible.is_valid() ? visible : wc->GetLastCommittedURL();
+        }
+        if (!url.is_valid() || url.is_empty()) return false;
         ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste).WriteText(base::UTF8ToUTF16(url.spec()));
         restore_active_focus();
         return true;

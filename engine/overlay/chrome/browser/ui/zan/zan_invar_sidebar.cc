@@ -209,9 +209,8 @@ std::string EffectiveDrmTabUrl(content::WebContents* wc) {
   if (!wc) {
     return std::string();
   }
-  if (auto* drm = ZanDrmTabHelper::FromWebContents(wc);
-      drm && drm->snapshot().in_container && !drm->snapshot().url.empty()) {
-    return drm->snapshot().url;
+  if (const std::optional<std::string> drm_url = DrmTabVisibleUrl(wc)) {
+    return *drm_url;
   }
   return wc->GetVisibleURL().spec();
 }
