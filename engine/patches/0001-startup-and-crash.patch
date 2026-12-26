@@ -558,8 +558,23 @@ index 76fae29e58107f66ffc0539387735647c212f336..3c6c173abb67c3a29a4057d6de133b34
             : tabs),
        (behavior == BrowserOpenBehavior::USE_EXISTING_AND_OVERWRITE_ACTIVE_TAB
             ? (TabOverWrite::kYes)
+diff --git a/chrome/browser/app_controller_mac.h b/chrome/browser/app_controller_mac.h
+index 62f68487c9a3ebca32c4100ceceec7f74e90c586..aa7fb9964814da99ffae28685892b662d091a4da 100644
+--- a/chrome/browser/app_controller_mac.h
++++ b/chrome/browser/app_controller_mac.h
+@@ -66,6 +66,10 @@ class ColorProvider;
+ 
+ - (void)didEndMainMessageLoop;
+ 
++// Called from ChromeBrowserMainPartsMac::PostBrowserStart() once initial
++// browser startup and synchronous session restore have returned.
++- (void)browserDidStart;
++
+ // Try to close all browser windows, and if that succeeds then quit.
+ - (void)tryToTerminateApplication;
+ 
 diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
-index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d717c74d26 100644
+index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969c5a0b7ac 100644
 --- a/chrome/browser/app_controller_mac.mm
 +++ b/chrome/browser/app_controller_mac.mm
 @@ -153,6 +153,18 @@
@@ -686,7 +701,20 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
                                           Profile* profile);
  
  void OpenStartupTabsInBrowser(StartupTabs tabs) {
-@@ -918,6 +1019,11 @@ - (void)mainMenuCreated {
+@@ -715,8 +816,11 @@ @implementation AppController {
+   // If we're told to open URLs (in particular, via |-application:openURLs:| by
+   // Launch Services) before we've launched the browser, we queue them up in
+   // |_startupTabs| so that they can go in the first browser window/tab.
+-  StartupTabs _startupTabs;
++  // One entry per openURLs/Handoff request so independent clicks replay as
++  // separate foreground openings instead of flattening into a single batch.
++  std::vector<StartupTabs> _startupTabBatches;
+   BOOL _startupComplete;
++  BOOL _browserStarted;
+ 
+   // Outlets for testing close tab/window menu items.
+   NSMenuItem* __strong _cmdWMenuItemForTesting;
+@@ -918,6 +1022,11 @@ - (void)mainMenuCreated {
    // Set up the command updater for when there are no windows open
    [self initMenuState];
  
@@ -698,7 +726,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
    // Initialize the Profile menu.
    [self initProfileMenu];
  }
-@@ -937,6 +1043,7 @@ - (void)applicationWillFinishLaunching:(NSNotification*)notification {
+@@ -937,6 +1046,7 @@ - (void)applicationWillFinishLaunching:(NSNotification*)notification {
  
  - (void)tryToTerminateApplication {
    if ([self confirmQuitIfNeeded] == ConfirmQuitResultAborted) {
@@ -706,7 +734,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
      return;
    }
  
-@@ -962,6 +1069,7 @@ - (void)tryToTerminateApplication {
+@@ -962,6 +1072,7 @@ - (void)tryToTerminateApplication {
    // Check for in-process downloads, and prompt the user if they really want
    // to quit (and thus cancel downloads).
    if (![self shouldQuitWithInProgressDownloads]) {
@@ -714,7 +742,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
      return;
    }
  
-@@ -978,6 +1086,7 @@ - (void)tryToTerminateApplication {
+@@ -978,6 +1089,7 @@ - (void)tryToTerminateApplication {
      // DownloadCoreService::Shutdown().
      DownloadCoreService::CancelAllDownloads(
          DownloadCoreService::CancelDownloadsTrigger::kShutdown);
@@ -722,7 +750,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
  
      return;
    }
-@@ -993,6 +1102,7 @@ - (void)cancelConfirmQuitPanel {
+@@ -993,6 +1105,7 @@ - (void)cancelConfirmQuitPanel {
  }
  
  - (void)stopTryingToTerminateApplication {
@@ -730,7 +758,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
    if (browser_shutdown::IsTryingToQuit()) {
      // Reset the "trying to quit" state, so that closing all browser windows
      // will no longer lead to termination.
-@@ -1135,7 +1245,9 @@ - (void)windowDidBecomeMain:(NSNotification*)notify {
+@@ -1135,7 +1248,9 @@ - (void)windowDidBecomeMain:(NSNotification*)notify {
    // subscription each time a window becomes the main.
    _verticalTabSubscription = {};
  
@@ -741,7 +769,63 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
      if (!_tabMenuBridge) {
        _tabMenuBridge = std::make_unique<TabMenuBridge>(
            [[NSApp mainMenu] itemWithTag:IDC_TAB_MENU]);
-@@ -1753,17 +1865,22 @@ - (void)executeCommand:(id)sender withProfile:(Profile*)profile {
+@@ -1251,8 +1366,25 @@ - (void)setUpdateCheckInterval {
+ 
+ - (void)openStartupUrls {
+   CHECK(_startupComplete);
+-  [self openStartupTabsReplacingNTP:std::move(_startupTabs)];
+-  _startupTabs.clear();
++  // SessionRestoreImpl::Restore() runs a nestable RunLoop before
++  // PostBrowserStart(), which lets AppKit fire applicationDidFinishLaunching:
++  // before the initial startup window exists. Keep queued batches until
++  // browserDidStart mirrors ProcessSingletonStartupLock::Unlock().
++  if (!_browserStarted) {
++    return;
++  }
++  std::vector<StartupTabs> batches = std::move(_startupTabBatches);
++  _startupTabBatches.clear();
++  for (auto& batch : batches) {
++    [self openStartupTabsReplacingNTP:std::move(batch)];
++  }
++}
++
++- (void)browserDidStart {
++  _browserStarted = YES;
++  if (_startupComplete) {
++    [self openStartupUrls];
++  }
+ }
+ 
+ - (void)openStartupTabsReplacingNTP:(StartupTabs)tabs {
+@@ -1260,10 +1392,8 @@ - (void)openStartupTabsReplacingNTP:(StartupTabs)tabs {
+     return;
+   }
+ 
+-  if (!_startupComplete) {
+-    for (auto& tab : tabs) {
+-      _startupTabs.push_back(std::move(tab));
+-    }
++  if (!_startupComplete || !_browserStarted) {
++    _startupTabBatches.push_back(std::move(tabs));
+     return;
+   }
+ 
+@@ -1702,8 +1832,12 @@ - (void)commandDispatch:(id)sender {
+   // Ignore commands during session restore's browser creation.  It uses a
+   // nested run loop and commands dispatched during this operation cause
+   // havoc.
+-  if (lastProfile && SessionRestore::IsRestoring(lastProfile) &&
+-      base::RunLoop::IsNestedOnCurrentThread()) {
++  // Also block commands before PostBrowserStart(): during cold launch,
++  // SessionRestoreImpl::Restore() runs the first-level RunLoop, so
++  // IsNestedOnCurrentThread() is false and SetQuitClosure() has not run yet.
++  if (!_browserStarted ||
++      (lastProfile && SessionRestore::IsRestoring(lastProfile) &&
++       base::RunLoop::IsNestedOnCurrentThread())) {
+     return;
+   }
+ 
+@@ -1753,17 +1887,22 @@ - (void)executeCommand:(id)sender withProfile:(Profile*)profile {
          break;
        }
        [[fallthrough]];  // To create new window.
@@ -772,7 +856,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
      case IDC_NEW_INCOGNITO_WINDOW:
      case IDC_NEW_ISOLATED_WINDOW:
        CreateBrowser(profile->GetPrimaryOTRProfile(/*create_if_needed=*/true));
-@@ -1771,9 +1888,12 @@ - (void)executeCommand:(id)sender withProfile:(Profile*)profile {
+@@ -1771,9 +1910,12 @@ - (void)executeCommand:(id)sender withProfile:(Profile*)profile {
      case IDC_RESTORE_TAB:
        app_controller_mac::TabRestorer::RestoreMostRecent(profile);
        break;
@@ -787,7 +871,16 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
      case IDC_CLEAR_BROWSING_DATA: {
        // There may not be a browser open, so use the default profile.
        if (BrowserWindowInterface* browser = ActivateBrowser(profile)) {
-@@ -1894,6 +2014,11 @@ - (BOOL)applicationShouldHandleReopen:(NSApplication*)theApplication
+@@ -1856,7 +1998,7 @@ - (BOOL)applicationShouldHandleReopen:(NSApplication*)theApplication
+                     hasVisibleWindows:(BOOL)hasVisibleWindows {
+   // If the browser is currently trying to quit, don't do anything and return NO
+   // to prevent AppKit from doing anything.
+-  if (browser_shutdown::IsTryingToQuit())
++  if (browser_shutdown::IsTryingToQuit() || !_browserStarted)
+     return NO;
+ 
+   // Bring all browser windows to the front. Specifically, this brings them in
+@@ -1894,6 +2036,11 @@ - (BOOL)applicationShouldHandleReopen:(NSApplication*)theApplication
        apps::AppShimTerminationManager::Get()->ShouldRestoreSession() ||
        (!doneOnce && base::mac::WasLaunchedAsHiddenLoginItem());
    doneOnce = YES;
@@ -799,7 +892,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
  
    // If the profile is locked or was off-the-record, open the profile picker.
    if (lastProfilePath == ProfileManager::GetGuestProfilePath() ||
-@@ -2301,6 +2426,8 @@ - (void)setLastProfile:(Profile*)profile {
+@@ -2301,6 +2448,8 @@ - (void)setLastProfile:(Profile*)profile {
    if (_lastProfile == nullptr)
      return;
  
@@ -808,7 +901,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
    auto& entry = _profileBookmarkMenuBridgeMap[profile->GetPath()];
    if (!entry || !entry->GetProfile()) {
      // This creates a deep copy, but only the first 3 items in the root menu
-@@ -2322,8 +2449,11 @@ - (void)setLastProfile:(Profile*)profile {
+@@ -2322,8 +2471,11 @@ - (void)setLastProfile:(Profile*)profile {
    // No need to |BuildMenu| here.  It is done lazily upon menu access.
    bookmarkItem.submenu = _bookmarkMenuBridge->BookmarkMenu();
    bookmarkItem.hidden = hidden;
@@ -820,7 +913,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
    _historyMenuBridge->BuildMenu();
  
  
-@@ -2644,7 +2774,7 @@ void UpdateProfileInUse(Profile* profile) {
+@@ -2644,7 +2796,7 @@ void UpdateProfileInUse(Profile* profile) {
    [AppController.sharedController setLastProfile:profile];
  }
  
@@ -829,7 +922,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
                                           Profile* profile) {
    if (!profile)
      return;  // No suitable profile to open the URLs, do nothing.
-@@ -2653,10 +2783,19 @@ void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
+@@ -2653,10 +2805,19 @@ void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
      profile = ProfileManager::MaybeForceOffTheRecordMode(
          profile->GetOriginalProfile());
    }
@@ -849,6 +942,34 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..4c807f92eeea133306fb99a106f071d7
    int startupIndex = TabStripModel::kNoTab;
    content::WebContents* startupContent = nullptr;
    if (browser && browser->GetTabStripModel()->count() == 1) {
+diff --git a/chrome/browser/chrome_browser_main_mac.h b/chrome/browser/chrome_browser_main_mac.h
+index 35bec6d86b33bf4be8df95f962a5398784db44fe..d8e264438576e07327f36a8b10e2d58c6527d9d1 100644
+--- a/chrome/browser/chrome_browser_main_mac.h
++++ b/chrome/browser/chrome_browser_main_mac.h
+@@ -32,6 +32,7 @@ class ChromeBrowserMainPartsMac : public ChromeBrowserMainPartsPosix {
+   int PreCreateThreads() override;
+   void PreProfileInit() override;
+   void PostProfileInit(Profile* profile, bool is_initial_profile) override;
++  void PostBrowserStart() override;
+ 
+   // Perform platform-specific work that needs to be done after the main event
+   // loop has ended. The embedder must be sure to call this.
+diff --git a/chrome/browser/chrome_browser_main_mac.mm b/chrome/browser/chrome_browser_main_mac.mm
+index 091cd3a0f3af2d856b9f94262378f689326f6c04..6ef8f70b0b56725cf28425979315b87bd8a0b1b4 100644
+--- a/chrome/browser/chrome_browser_main_mac.mm
++++ b/chrome/browser/chrome_browser_main_mac.mm
+@@ -181,6 +181,11 @@
+   ChromeBrowserMainPartsPosix::PostProfileInit(profile, is_initial_profile);
+ }
+ 
++void ChromeBrowserMainPartsMac::PostBrowserStart() {
++  ChromeBrowserMainPartsPosix::PostBrowserStart();
++  [AppController.sharedController browserDidStart];
++}
++
+ void ChromeBrowserMainPartsMac::DidEndMainMessageLoop() {
+   [AppController.sharedController didEndMainMessageLoop];
+ }
 diff --git a/ui/shell_dialogs/base_shell_dialog_win.cc b/ui/shell_dialogs/base_shell_dialog_win.cc
 index 644de9a39067b87cd8409562249e2eda6905c13b..94e6aaf3e45c6fcd2f60f68c636634047d8ae723 100644
 --- a/ui/shell_dialogs/base_shell_dialog_win.cc
