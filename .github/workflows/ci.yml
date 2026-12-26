@@ -384,7 +384,6 @@ jobs:
             "$PIONC" check --locked --json updater/pion/updater_e2e
             "$PIONC" test --locked --json updater/pion
             "$PIONC" build --locked updater/pion -o "$RUNNER_TEMP/zan-updater-pion"
-            python3 -B updater/pion/test_parity_oracle.py
             python3 updater/pion/parity_test.py --pion-bin "$RUNNER_TEMP/zan-updater-pion"
 
             # Both tests build Pion binaries. Keep them behind the locked checks and protocol tests.

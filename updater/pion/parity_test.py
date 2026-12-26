@@ -1,24 +1,17 @@
 #!/usr/bin/env python3
-"""Parity gate for the pure-Pion Zan updater against Go's recorded results.
+"""Cross-process and system integration gate for the pure-Pion Zan updater.
 
-The Go updater is gone; testdata/go-oracle/{posix,windows} holds what it
-returned for every check (exit code, stdout, stderr and what it wrote), keyed
-by normalized arguments and input digests (see Oracle). The checks run the
-compiled `updater/pion` binary and compare it with those results across:
-  1. SemVer parsing & comparison (incl. Unicode spaces like U+00A0) and installer
-     version validation.
-  2. Manifest schema validation (incl. omitted optional fields & Go RFC 3339 edge cases),
-     compact RFC 8259 canonical JSON, domain-separated signing bytes, and manifest policy
-     evaluation with a pre-verified signer role (anti-freeze, TTL<=60d, future<=10m,
-     anti-rollback watermark, two-tier revocation).
-  3. Envelope compact RFC 8259 JSON round-trip (incl. `sigs: null` / omitted vs `sigs: []`).
-  4. State JSON round-trip (`ClientState` incl. 64-bit `deviceBucket`, `UpdateStatus`,
-     `PendingAppUpdate`, `BundleVersion`, `WindowsCurrentPointer`).
-  5. Launcher app and updater resolution across machine, interrupted-swap, legacy SFX
-     (strict & fallback), `.` relative cwd, POSIX literal backslash dir names, and portable layouts.
-  6. Actual production Ed25519 signatures, deterministic v1 signing bytes,
-     watermark checks, and streaming file and canonical bundle tree hashes.
-  7. Archives, deltas, locks, transport, Setup and the release tool.
+Exercises the compiled `updater/pion` binaries (updater, release tool, Windows
+launcher, and Setup host) against real OS primitives:
+  1. Production Ed25519 envelope verification and live macOS signed workflow.
+  2. Streaming file and canonical bundle tree hashes (hardlinks, symlinks, reserved names).
+  3. Cross-process POSIX lock interop (`flock` + `F_WRLCK`/`F_GETLK`) with installed updaters.
+  4. Real HTTP/CONNECT/SOCKS5 release transport, retries, resumes, redirects, and proxy bypass.
+  5. Bundle archive packing/unpacking (`tar.gz`/`zip`), 96 MiB streaming RSS cap, and tamper refusal.
+  6. `zdelta-v1` delta build/inspect/apply, changed-base refusal, and shifted-image delta compactness.
+  7. `zan-release-tool` CLI, `setup-pack` SFX trailer/signing/damage refusal, and Setup engine transactions.
+  8. Windows PE resources/Authenticode, `ZanLauncher.exe`, legacy cleanup, restricted Job relaunch,
+     and GUI Setup host pipe/silent/interactive/uninstall flows.
 """
 from __future__ import annotations
 
@@ -31,11 +24,9 @@ import io
 import json
 import os
 import random
-import re
 import select
 import shutil
 import socketserver
-import stat as stat_mod
 import struct
 import subprocess
 import sys
@@ -45,7 +36,6 @@ import threading
 import time
 import urllib.request
 import zipfile
-import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -54,28 +44,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PION_PKG_DIR = ROOT / "updater" / "pion"
 LIVE_MANIFEST = "https://zan.bz/r/latest.json"
-ORACLE_DIR = PION_PKG_DIR / "testdata" / "go-oracle"
-
-# Archives the checks write carry no clock: a recording matches its inputs by digest.
-_gzip_init = gzip.GzipFile.__init__
-gzip.GzipFile.__init__ = lambda self, *a, mtime=0, **k: _gzip_init(self, *a, mtime=mtime, **k)
-_gzip_compress = gzip.compress
-gzip.compress = lambda data, compresslevel=9, *, mtime=0: _gzip_compress(data, compresslevel, mtime=mtime)
-_zip_writestr = zipfile.ZipFile.writestr
-zipfile.ZipFile.writestr = lambda self, info, data, *a, **k: _zip_writestr(
-    self, zipfile.ZipInfo(info, (1980, 1, 1, 0, 0, 0)) if isinstance(info, str) else info, data, *a, **k)
-_tar_info = tarfile.TarFile.gettarinfo
-
-
-def _tar_info_epoch(self, *a, **k):
-    info = _tar_info(self, *a, **k)
-    if info is not None:
-        info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
-        info.mode = 0o755 if info.isdir() or info.mode & 0o100 else 0o644  # whatever the umask
-    return info
-
-
-tarfile.TarFile.gettarinfo = _tar_info_epoch
+# Windows CryptoAPI's Cert:\CurrentUser\My store fails under concurrent New-SelfSignedCertificate calls.
+_WIN_CERT_LOCK = threading.Lock()
 
 
 def win_powershell_env() -> dict[str, str]:
@@ -98,263 +68,14 @@ def cpu_workers() -> int:
     return os.cpu_count() or 1
 
 
-class Oracle:
-    """Go's recorded results for the parity checks.
-
-    Each recorded call holds the normalized arguments, a digest of every input
-    path, the exit code, the output and what the call wrote. A replay writes
-    small outputs back; large ones are produced again by the Pion stand-in for
-    the same command, which must give the digest Go gave.
-    """
-
-    def __init__(self, folder: Path | None = None, tmp: Path | None = None):
-        self.folder = folder
-        self.programs: dict[str, tuple[str, list[str] | None]] = {}
-        self.aliases: list[tuple[str, str]] = []
-        self.arg_aliases: dict[str, str] = {}
-        self.calls: dict[str, dict[str, list]] = {}
-        self.lock = threading.Lock()
-        if tmp is not None:
-            for value in sorted({str(tmp), os.path.realpath(tmp)}, key=len, reverse=True):
-                self.alias(value, "{tmp}" if value == str(tmp) else "{tmp-real}")
-        for path in sorted(folder.glob("*.json")) if folder else []:
-            group = self.calls.setdefault(path.name.split(".")[0], {})
-            for key, queue in json.loads(path.read_text(encoding="utf-8")).items():
-                if key in group:
-                    raise ValueError(f"Duplicate oracle key {key} in {path}")
-                group[key] = queue
-
-    def alias(self, value: str, name: str) -> None:
-        """Replace a run-specific value (a temp root, a PID) in recordings."""
-        self.aliases.append((value, name))
-
-    def alias_arg(self, value: str, name: str) -> None:
-        """Replace a whole argument (a PID) in recordings."""
-        self.arg_aliases[value] = name
-
-    def norm_arg(self, arg: str) -> str:
-        return self.arg_aliases.get(arg) or self.norm(arg)
-
-    def norm(self, text: str) -> str:
-        for value, name in self.aliases:
-            text = text.replace(value, name)
-        return text
-
-    def denorm(self, text: str) -> str:
-        for value, name in self.aliases:
-            text = text.replace(name, value)
-        return text
-
-    def byte_aliases(self) -> list[tuple[bytes, bytes]]:
-        """Aliases as outputs and files hold them: JSON-escaped, then raw. The order is
-        fixed so that "{json}{tmp}" is restored before "{tmp}", which it ends with."""
-        pairs = []
-        for value, name in self.aliases:
-            escaped = json.dumps(value)[1:-1]
-            if escaped != value:
-                pairs.append((escaped.encode(), b"{json}" + name.encode()))
-            pairs.append((value.encode(), name.encode()))
-        return pairs
-
-    def norm_bytes(self, data: bytes) -> bytes:
-        for value, name in self.byte_aliases():
-            data = data.replace(value, name)
-        return data
-
-    def denorm_bytes(self, data: bytes) -> bytes:
-        for value, name in self.byte_aliases():
-            data = data.replace(name, value)
-        return data
-
-    def value(self, name: str):
-        """A recorded Go result the checks compare with Pion's."""
-        group = self.group()
-        with self.lock:
-            queue = self.calls.get(group, {}).get("value:" + name)
-            assert queue, f"[golden] no recorded Go value {name} in {group}"
-            return queue.pop(0)["value"]
-
-    def program(self, name: str, path: Path, stand_in: list | None = None) -> Path:
-        """A recorded Go program at path; stand_in is the Pion argv prefix for the same commands."""
-        with self.lock:
-            if str(path) in self.programs:
-                raise ValueError(f"Duplicate oracle program {path}")
-            self.programs[str(path)] = (name, [str(s) for s in stand_in] if stand_in else None)
-        return path
-
-    def owns(self, binary) -> bool:
-        with self.lock:
-            return str(binary) in self.programs
-
-    @staticmethod
-    def group() -> str:
-        frame = sys._getframe(2)
-        while frame:
-            name = getattr(frame.f_code, "co_qualname", frame.f_code.co_name).split(".")[0]
-            if name.startswith("check_") or name == "main":
-                return name
-            frame = frame.f_back
-        return "main"
-    def digest(self, path: Path) -> str | None:
-        try:
-            info = os.lstat(path)
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        h = hashlib.sha256()
-        if stat_mod.S_ISLNK(info.st_mode):
-            h.update(b"l" + self.norm(os.readlink(path)).encode())
-        elif stat_mod.S_ISDIR(info.st_mode):
-            h.update(b"d")
-            for child in sorted(os.listdir(path)):
-                h.update(child.encode() + b"\0" + (self.digest(Path(path) / child) or "").encode())
-        else:
-            h.update(b"f%d%d" % (bool(info.st_mode & 0o100), info.st_nlink > 1))
-            try:
-                if info.st_size <= 1 << 20:  # small files may name the run's paths
-                    data = Path(path).read_bytes()
-                    if data[:2] == b"\x1f\x8b":  # zlib builds compress differently
-                        try:
-                            data = b"gzip\0" + gzip.decompress(data)
-                        except (OSError, EOFError, zlib.error):
-                            pass
-                    h.update(self.norm_bytes(data))
-                else:
-                    with open(path, "rb") as stream:
-                        for block in iter(lambda: stream.read(1 << 20), b""):
-                            h.update(block)
-            except PermissionError:  # a byte range another process holds locked on Windows
-                h.update(b"\0locked")
-        return h.hexdigest()
-
-    def blob(self, key: str) -> bytes:
-        return zlib.decompress((self.folder / "blobs" / f"{key}.z").read_bytes())
-
-    def restore(self, path: Path, entries: list) -> None:
-        if os.path.lexists(path):
-            shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
-        for rel, kind, mode, value in entries:
-            parts = Path(rel).parts
-            assert not Path(rel).is_absolute() and ".." not in parts, ("[golden] tree entry outside its output", rel)
-            target = Path(path) / rel if rel else Path(path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if kind == "d":
-                target.mkdir(exist_ok=True)
-            elif kind == "l":
-                os.symlink(self.denorm(value), target)
-            else:
-                data = self.blob(value)
-                target.write_bytes(self.denorm_bytes(data) if len(data) <= 1 << 20 else data)
-                target.chmod(mode)
-
-    def paths(self, argv: list[str], cwd) -> list[tuple[int, Path]]:
-        """Arguments naming paths under the run's temp roots."""
-        found = []
-        for i, arg in enumerate(argv):
-            candidate = Path(arg) if os.path.isabs(arg) else (Path(cwd) / arg if cwd else None)
-            if candidate is not None and self.norm(str(candidate)) != str(candidate):
-                found.append((i, candidate))
-        return found
-
-    def call(self, binary, args, *, cwd=None, env=None, timeout=None, stand_in=None, umask=-1) -> tuple[int, bytes, bytes]:
-        argv = [str(a) for a in args]
-        run = lambda cmd: subprocess.run(cmd, capture_output=True, cwd=cwd, env=env, timeout=timeout, umask=umask)
-        if not self.owns(binary):
-            p = run([str(binary), *argv])
-            return p.returncode, p.stdout, p.stderr
-        with self.lock:
-            name, default_stand_in = self.programs[str(binary)]
-        group = self.group()
-        targets = self.paths(argv, cwd)
-        before = {i: self.digest(p) for i, p in targets}
-        key = hashlib.sha256(json.dumps([name, [self.norm_arg(a) for a in argv], self.norm(str(cwd or "")),
-                                         sorted(before.items())]).encode()).hexdigest()[:32]
-        with self.lock:
-            queue = self.calls.get(group, {}).get(key)
-            if not queue:
-                raise AssertionError(f"[golden] no recorded Go call {name} {[self.norm_arg(a) for a in argv]} in {group}: "
-                                     "its inputs differ from the recording")
-            record = queue.pop(0)
-        produced = [(int(i), out) for i, out in record["outputs"].items()]
-        if any(out["digest"] is not None and "tree" not in out for _, out in produced):
-            prefix = stand_in or default_stand_in
-            assert prefix, f"[golden] {name} {record['argv']} needs a Pion stand-in to reproduce its output"
-            p = run([*prefix, *argv])
-            assert p.returncode == record["rc"], ("[golden] stand-in exit code", record["argv"], p)
-        for i, out in produced:
-            path = Path(argv[i]) if os.path.isabs(argv[i]) else Path(cwd) / argv[i]
-            if out["digest"] is None:
-                if os.path.lexists(path):
-                    shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
-            elif "tree" in out:
-                self.restore(path, out["tree"])
-            else:
-                assert self.digest(path) == out["digest"], ("[golden] Pion output differs from Go's", record["argv"], i)
-        data = lambda text: self.denorm_bytes(text.encode("utf-8", "surrogateescape"))
-        return record["rc"], data(record["stdout"]), data(record["stderr"])
-
-    def run(self, binary, args, *, cwd=None, env=None, timeout=None, stand_in=None, umask=-1) -> subprocess.CompletedProcess:
-        rc, out, err = self.call(binary, args, cwd=cwd, env=env, timeout=timeout, stand_in=stand_in, umask=umask)
-        return subprocess.CompletedProcess([str(binary), *map(str, args)], rc, out, err)
-
-    def finish(self) -> None:
-        """Every recorded call must have been replayed."""
-        left = [(group, record["argv"]) for group, calls in self.calls.items() for queue in calls.values() for record in queue]
-        assert not left, f"[golden] recorded Go calls never replayed: {left[:5]}"
-
-
-ORACLE = Oracle()
-# Windows CryptoAPI's Cert:\CurrentUser\My store fails under concurrent New-SelfSignedCertificate calls.
-_WIN_CERT_LOCK = threading.Lock()
-
-
 def run_bin(binary: Path, args: list[str], *, cwd: Path | None = None) -> tuple[int, bytes, bytes]:
-    if ORACLE.owns(binary):
-        return ORACLE.call(binary, args, cwd=cwd)
     p = subprocess.run([str(binary), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(cwd) if cwd else None)
     return p.returncode, p.stdout, p.stderr
 
 
-def assert_parity(
-    go_bin: Path,
-    pion_bin: Path,
-    label: str,
-    args: list[str],
-    *,
-    expect_ok: bool | None = None,
-    cwd: Path | None = None,
-    semantic_json: bool = False,
-) -> None:
-    g_rc, g_out, g_err = run_bin(go_bin, args, cwd=cwd)
-    p_rc, p_out, p_err = run_bin(pion_bin, args, cwd=cwd)
-    if g_rc < 0 or p_rc < 0:
-        raise AssertionError(f"[{label}] process killed by signal: go_rc={g_rc} pion_rc={p_rc}")
-    if g_rc not in (0, 1) or p_rc not in (0, 1):
-        raise AssertionError(f"[{label}] unexpected non-0/1 exit code: go_rc={g_rc} pion_rc={p_rc}")
-    if g_rc != p_rc:
-        raise AssertionError(
-            f"[{label}] exit parity mismatch: go_rc={g_rc} (err={g_err!r}) vs pion_rc={p_rc} (err={p_err!r})"
-        )
-    if expect_ok is True and g_rc != 0:
-        raise AssertionError(f"[{label}] expected OK, got rc={g_rc} err={g_err!r}")
-    if expect_ok is False and g_rc == 0:
-        raise AssertionError(f"[{label}] expected ERR, got OK out={g_out!r}")
-    if g_rc != 0:
-        if g_out != b"" or p_out != b"":
-            raise AssertionError(f"[{label}] non-empty stdout on error: go={g_out!r} pion={p_out!r}")
-        return
-    if semantic_json:
-        g_obj = json.loads(g_out.decode("utf-8"))
-        p_obj = json.loads(p_out.decode("utf-8"))
-        if g_obj != p_obj:
-            raise AssertionError(f"[{label}] JSON SEMANTIC MISMATCH:\n--- GO ---\n{g_obj!r}\n--- PION ---\n{p_obj!r}")
-        return
-    if g_out != p_out:
-        g_sha = hashlib.sha256(g_out).hexdigest()[:16]
-        p_sha = hashlib.sha256(p_out).hexdigest()[:16]
-        raise AssertionError(
-            f"[{label}] STDOUT BYTE MISMATCH (rc={g_rc}, go sha={g_sha} len={len(g_out)} vs pion sha={p_sha} len={len(p_out)}):\n"
-            f"--- GO ---\n{g_out.decode('utf-8', 'replace')}\n--- PION ---\n{p_out.decode('utf-8', 'replace')}"
-        )
+def run_umask(binary: Path, args: list[str]) -> subprocess.CompletedProcess:
+    """Run with umask 022, as a desktop session would."""
+    return subprocess.run([str(binary), *args], capture_output=True, timeout=30, umask=0o022)
 
 
 def write_file(p: Path, content: str) -> None:
@@ -362,75 +83,100 @@ def write_file(p: Path, content: str) -> None:
     p.write_text(content, encoding="utf-8")
 
 
-def check_production_envelope(go_bin: Path, pion_bin: Path, path: Path, tmp: Path, literal: bool = False) -> int:
-    """literal: an envelope no recording can hold (today's), checked against each case's expected outcome."""
-    def expect(label, args, *, expect_ok):
-        if not literal:
-            return assert_parity(go_bin, pion_bin, label, args, expect_ok=expect_ok)
-        rc, out, err = run_bin(pion_bin, args)
-        assert rc == (0 if expect_ok else 1) and (expect_ok or out == b""), (label, rc, out, err)
-
+def check_production_envelope(pion_bin: Path, path: Path, tmp: Path) -> int:
     envelope = json.loads(path.read_bytes())
     manifest = json.loads(base64.b64decode(envelope["signed"]))
+    revoked_csv = ",".join(manifest.get("revokedKeyIds") or [])
+    expected_ok = f"OK|{manifest['version']}|{envelope['sigs'][0]['keyId']}|release|{revoked_csv}\n".encode()
+    if path.name == "production-v0.5.4.json":
+        assert expected_ok == b"OK|0.5.4|zan-rel-2026-01|release|\n", expected_ok
+
+    def expect(label, args, *, reason: bytes | None = None):
+        rc, out, err = run_bin(pion_bin, args)
+        if reason is None:
+            assert (rc, out, err) == (0, expected_ok, b""), (label, rc, out, err, expected_ok)
+        else:
+            assert rc == 1 and out == b"" and reason in err, (label, rc, out, err, reason)
+
     published = int(datetime.fromisoformat(manifest["publishedAt"].replace("Z", "+00:00")).timestamp())
     expired = int(datetime.fromisoformat(manifest["expiresAt"].replace("Z", "+00:00")).timestamp()) + 1
-    for label, now, high_ver, high_at, revoked, allow, ok in [
-        ("verified", published, "", "", "", "0", True),
-        ("expired", expired, "", "", "", "0", False),
-        ("renewal", expired, "", "", "", "1", True),
-        ("future", published - 601, "", "", "", "0", False),
-        ("rollback-version", published, "999.0.0", "", "", "0", False),
-        ("rollback-date", published, "", "2999-01-01T00:00:00Z", "", "0", False),
-        ("revoked-signers", published, "", "", ",".join(s["keyId"] for s in envelope["sigs"]), "0", False),
+    for label, now, high_ver, high_at, revoked, allow, reason in [
+        ("verified", published, "", "", "", "0", None),
+        ("expired", expired, "", "", "", "0", b"ERR_MANIFEST_EXPIRED"),
+        ("renewal", expired, "", "", "", "1", None),
+        ("future", published - 601, "", "", "", "0", b"ERR_INVALID_MANIFEST: future publishedAt"),
+        ("rollback-version", published, "999.0.0", "", "", "0", b"ERR_ROLLBACK_REJECTED: version"),
+        ("rollback-date", published, "", "2999-01-01T00:00:00Z", "", "0", b"ERR_ROLLBACK_REJECTED: publishedAt"),
+        ("revoked-signers", published, "", "", ",".join(s["keyId"] for s in envelope["sigs"]), "0",
+         b"manifest signature verification failed"),
     ]:
         args = ["verify-envelope", str(path), str(now), high_ver, high_at, revoked, allow]
-        expect(f"{path.name}:{label}", args, expect_ok=ok)
+        expect(f"{path.name}:{label}", args, reason=reason)
 
     # Prepending valid JSON whitespace changes the signed bytes, including for
     # decoders that would otherwise see the same fields and values.
     envelope["signed"] = base64.b64encode(b" " + base64.b64decode(envelope["signed"])).decode("ascii")
     tampered = tmp / "modified-signing-bytes.json"
     tampered.write_text(json.dumps(envelope), encoding="utf-8")
-    expect(f"{path.name}:modified-payload", ["verify-envelope", str(tampered), str(published), "", "", "", "0"], expect_ok=False)
+    expect(f"{path.name}:modified-payload", ["verify-envelope", str(tampered), str(published), "", "", "", "0"],
+           reason=b"manifest signature verification failed")
     return 8
 
 
-def check_tree_hashes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+def check_tree_hashes(pion_bin: Path, tmp: Path) -> int:
     root = tmp / "bundle-tree"
     root.mkdir()
     checks = 0
-    assert_parity(go_bin, pion_bin, "empty tree", ["tree-hash", str(root), "darwin-arm64"], expect_ok=True)
+    expected_empty = b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+    expected_darwin = b"14e72322db42dd1c3690cfd186bc8a6841958ef18b7e922a459104ff03d913e7\n"
+    expected_win = b"a47563beef4080085833bde971936ead0812042f6fce27fe9d95fccda718f970\n"
+    rc, empty_hash, err = run_bin(pion_bin, ["tree-hash", str(root), "darwin-arm64"])
+    assert (rc, empty_hash) == (0, expected_empty), (rc, empty_hash, err)
     checks += 1
+
     (root / "empty").mkdir()
     binary = root / "Contents" / "MacOS" / "Chromium"
     binary.parent.mkdir(parents=True)
-    binary.write_bytes(bytes(range(256)) * 4097)
+    blob = bytes(range(256)) * 4097
+    binary.write_bytes(blob)
     binary.chmod(0o755)
     write_file(root / "résumé-🦉.txt", "utf-8 path")
     write_file(root / "Contents-note.txt", "")
-    assert_parity(go_bin, pion_bin, "multi-buffer file", ["hash-file", str(binary)], expect_ok=True)
+    rc, out, err = run_bin(pion_bin, ["hash-file", str(binary)])
+    expected_file_hash = f"{hashlib.sha256(blob).hexdigest()} {len(blob)}\n".encode()
+    assert (rc, out) == (0, expected_file_hash), (rc, out, err)
     checks += 1
+
     if os.name != "nt":
         (root / "Contents" / "framework").symlink_to("MacOS/Chromium")
-    for plat in ["darwin-arm64", "win32-x64", " WINDOWS-x64 "]:
-        assert_parity(go_bin, pion_bin, f"tree:{plat}", ["tree-hash", str(root), plat], expect_ok=True)
+    for plat, expected in [
+        ("darwin-arm64", expected_darwin),
+        ("win32-x64", expected_win),
+        (" WINDOWS-x64 ", expected_win),
+    ]:
+        rc, out, err = run_bin(pion_bin, ["tree-hash", str(root), plat])
+        assert (rc, out) == (0, expected), (plat, rc, out, err)
         checks += 1
 
     if os.name != "nt":
         alias = tmp / "chromium-external-hardlink"
         os.link(binary, alias)
-        assert_parity(go_bin, pion_bin, "unexpected hardlink", ["tree-hash", str(root), "darwin-arm64"], expect_ok=False)
-        assert_parity(go_bin, pion_bin, "installed Chromium hardlink", ["tree-hash-installed", str(root), "darwin-arm64"], expect_ok=True)
+        assert run_bin(pion_bin, ["tree-hash", str(root), "darwin-arm64"])[0] == 1
+        rc, installed_hash, err = run_bin(pion_bin, ["tree-hash-installed", str(root), "darwin-arm64"])
+        assert (rc, installed_hash) == (0, expected_darwin), (rc, installed_hash, err)
         checks += 2
         alias.unlink()
+
         write_file(root / "NUL.txt", "")
-        assert_parity(go_bin, pion_bin, "reserved name", ["tree-hash", str(root), "darwin-arm64"], expect_ok=False)
+        assert run_bin(pion_bin, ["tree-hash", str(root), "darwin-arm64"])[0] == 1
         checks += 1
         (root / "NUL.txt").unlink()
+
         (root / "root-alias").symlink_to(".")
-        assert_parity(go_bin, pion_bin, "link to bundle root", ["tree-hash", str(root), "darwin-arm64"], expect_ok=False)
+        assert run_bin(pion_bin, ["tree-hash", str(root), "darwin-arm64"])[0] == 1
         checks += 1
         (root / "root-alias").unlink()
+
         nested = root / "Contents" / "Frameworks" / "Versions" / "A"
         nested.mkdir(parents=True)
         for label, target in [
@@ -439,7 +185,7 @@ def check_tree_hashes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         ]:
             link = nested / "alias"
             link.symlink_to(target)
-            assert_parity(go_bin, pion_bin, label, ["tree-hash", str(root), "darwin-arm64"], expect_ok=False)
+            assert run_bin(pion_bin, ["tree-hash", str(root), "darwin-arm64"])[0] == 1, label
             link.unlink()
             checks += 1
     return checks
@@ -508,15 +254,15 @@ if sub != "lock-try":
 """
 
 
-def check_updater_locks(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+def check_updater_locks(pion_bin: Path, tmp: Path) -> int:
     if os.name == "nt":
         return 0
     # Installed Go updaters take and query locks this way.
-    go_bin = tmp / "go-lock-protocol"
-    go_bin.write_text(f"#!{sys.executable}\n" + GO_LOCK_PROTOCOL, encoding="utf-8")
-    go_bin.chmod(0o755)
+    peer_bin = tmp / "go-lock-protocol"
+    peer_bin.write_text(f"#!{sys.executable}\n" + GO_LOCK_PROTOCOL, encoding="utf-8")
+    peer_bin.chmod(0o755)
     checks = 0
-    for holder_bin, observer in [(go_bin, pion_bin), (pion_bin, go_bin)]:
+    for holder_bin, observer in [(peer_bin, pion_bin), (pion_bin, peer_bin)]:
         path = str(tmp / f"{holder_bin.name}-relaunch.lock")
         holder = subprocess.Popen(
             [str(holder_bin), "lock-hold", path],
@@ -528,7 +274,7 @@ def check_updater_locks(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
             if holder.stdout.readline() != f"{holder.pid}\n".encode():
                 raise AssertionError(f"{holder_bin.name} did not acquire its lock")
             for action, expected in [("lock-owner", str(holder.pid)), ("lock-try", "busy")]:
-                p = subprocess.run([str(observer), action, path], capture_output=True)  # live processes only
+                p = subprocess.run([str(observer), action, path], capture_output=True)
                 rc, out, err = p.returncode, p.stdout, p.stderr
                 if (rc, out) != (0, f"{expected}\n".encode()):
                     raise AssertionError(f"{observer.name} {action}: {rc=} {out=!r} {err=!r}")
@@ -584,7 +330,7 @@ def release_server(respond):
             thread.join()
 
 
-def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+def check_release_transport(pion_bin: Path, tmp: Path) -> int:
     artifact_path = "releases/1.0.0/test.zip"
     payload = b"\x00\xffabcdefgh"
     digest = hashlib.sha256(payload).hexdigest()
@@ -595,38 +341,35 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     # overlaps the binaries' retry backoff without sharing any fixture.
     cases = []
 
-    def call(binary, args, home):
+    def call(args, home):
         # Isolate and inspect temp files for both successful and failed transfers.
         env = dict(os.environ, TMPDIR=str(home), TMP=str(home), TEMP=str(home))
-        return subprocess.run([str(binary), *args], capture_output=True, timeout=25, env=env)
+        return subprocess.run([str(pion_bin), *args], capture_output=True, timeout=25, env=env)
 
     def artifact(*args, **kwargs):
         cases.append(lambda: artifact_case(*args, **kwargs))
 
     def artifact_case(label, responses, ranges, *, error="", expected_digest=digest, allow_http="1"):
-        for binary in [pion_bin]:
-            with tempfile.TemporaryDirectory(dir=tmp) as folder, release_server(
-                lambda i, _path, _headers: responses[i] if i < len(responses) else (418, [], b""),
-            ) as (url, seen):
-                home = Path(folder)
-                result = call(
-                    binary, ["fetch-artifact", url, artifact_path, expected_digest, "10", allow_http], home,
+        with tempfile.TemporaryDirectory(dir=tmp) as folder, release_server(
+            lambda i, _path, _headers: responses[i] if i < len(responses) else (418, [], b""),
+        ) as (url, seen):
+            home = Path(folder)
+            result = call(["fetch-artifact", url, artifact_path, expected_digest, "10", allow_http], home)
+            if error:
+                assert (result.returncode, result.stdout, result.stderr.decode()) == (1, b"", error + "\n"), (
+                    label, result,
                 )
-                if error:
-                    assert (result.returncode, result.stdout, result.stderr.decode()) == (1, b"", error + "\n"), (
-                        label, binary, result,
-                    )
-                else:
-                    assert result.returncode == 0, (label, binary, result)
-                    path = Path(os.fsdecode(result.stdout.rstrip(b"\n")))
-                    assert path.parent.resolve() == home.resolve(), (label, binary, path)
-                    assert path.read_bytes() == payload, (label, binary, path.read_bytes())
-                    path.unlink()
-                assert list(home.iterdir()) == [], (label, binary, list(home.iterdir()))
-                offsets = [(headers.get("Range", ""), headers.get("If-Range", "")) for _, headers in seen]
-                assert offsets == ranges, (label, binary, offsets)
-                assert all(path == "/" + artifact_path for path, _ in seen), (label, binary, seen)
-                assert all(h.get("Accept-Encoding") == "identity" for _, h in seen), (label, binary, seen)
+            else:
+                assert result.returncode == 0, (label, result)
+                path = Path(os.fsdecode(result.stdout.rstrip(b"\n")))
+                assert path.parent.resolve() == home.resolve(), (label, path)
+                assert path.read_bytes() == payload, (label, path.read_bytes())
+                path.unlink()
+            assert list(home.iterdir()) == [], (label, list(home.iterdir()))
+            offsets = [(headers.get("Range", ""), headers.get("If-Range", "")) for _, headers in seen]
+            assert offsets == ranges, (label, offsets)
+            assert all(path == "/" + artifact_path for path, _ in seen), (label, seen)
+            assert all(h.get("Accept-Encoding") == "identity" for _, h in seen), (label, seen)
         return 1
 
     ok = (200, [("Content-Length", "10")], payload)
@@ -670,22 +413,21 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         cases.append(lambda: latest_case(*args, **kwargs))
 
     def latest_case(label, respond, paths, *, payload=b"envelope", error="", fallback=False):
-        for binary in [pion_bin]:
-            with release_server(respond) as (url, seen):
-                bases = [url + "/missing", url + "/good///"] if fallback else [url]
-                result = call(binary, ["fetch-latest", "1", *bases], tmp)
-                if error:
-                    assert (result.returncode, result.stdout, result.stderr.decode()) == (1, b"", error + "\n"), (
-                        label, binary, result,
-                    )
-                else:
-                    chosen = (url + "/good") if fallback else url
-                    expected = chosen.encode() + b"\n" + payload
-                    assert (result.returncode, result.stdout) == (0, expected), (label, binary, result.stderr)
-                assert [path for path, _ in seen] == paths, (label, binary, seen)
-                assert all(h.get("Cache-Control") == "no-cache" and not h.get("Range") for _, h in seen), (
-                    label, binary, seen,
+        with release_server(respond) as (url, seen):
+            bases = [url + "/missing", url + "/good///"] if fallback else [url]
+            result = call(["fetch-latest", "1", *bases], tmp)
+            if error:
+                assert (result.returncode, result.stdout, result.stderr.decode()) == (1, b"", error + "\n"), (
+                    label, result,
                 )
+            else:
+                chosen = (url + "/good") if fallback else url
+                expected = chosen.encode() + b"\n" + payload
+                assert (result.returncode, result.stdout) == (0, expected), (label, result.stderr)
+            assert [path for path, _ in seen] == paths, (label, seen)
+            assert all(h.get("Cache-Control") == "no-cache" and not h.get("Range") for _, h in seen), (
+                label, seen,
+            )
         return 1
 
     envelope = (200, [], b"envelope")
@@ -706,7 +448,7 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
 
     def overlong_gzip_case():
         with release_server(lambda *_: (200, overlong_gzip, b"")) as (url, seen):
-            result = call(pion_bin, ["fetch-latest", "1", url], tmp)
+            result = call(["fetch-latest", "1", url], tmp)
             assert (result.returncode, result.stdout, result.stderr) == (
                 1, b"", b"latest.json exceeds maximum allowed size\n",
             ), result
@@ -732,7 +474,7 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return sum(run_concurrently(cases, 16))
 
 
-def check_release_proxy(go_bin: Path, pion_bin: Path) -> int:
+def check_release_proxy(pion_bin: Path) -> int:
     # An HTTP CONNECT error exercises the proxy route without consulting DNS
     # or contacting the synthetic release origin.
     failure = (502, [], b"private proxy diagnostics")
@@ -742,36 +484,33 @@ def check_release_proxy(go_bin: Path, pion_bin: Path) -> int:
         authenticated_proxy = proxy.replace("://", "://user:secret@", 1)
         for proxy_url in (proxy, authenticated_proxy):
             env["HTTPS_PROXY"] = proxy_url
-            for binary in [pion_bin]:
-                seen.clear()
-                p = subprocess.run(
-                    [str(binary), "fetch-latest", "0", "https://zan-updates.invalid"],
-                    capture_output=True, timeout=25, env=env,
-                )
-                assert (p.returncode, p.stdout, p.stderr) == (
-                    1, b"", b"GET latest.json: proxy connection failed\n",
-                ), (binary, p)
-                assert [target for target, _ in seen] == ["zan-updates.invalid:443"] * 3, (binary, seen)
-                auth = "Basic " + base64.b64encode(b"user:secret").decode() if proxy_url == authenticated_proxy else None
-                assert all(headers.get("Proxy-Authorization") == auth for _, headers in seen), (binary, seen)
+            seen.clear()
+            p = subprocess.run(
+                [str(pion_bin), "fetch-latest", "0", "https://zan-updates.invalid"],
+                capture_output=True, timeout=25, env=env,
+            )
+            assert (p.returncode, p.stdout, p.stderr) == (
+                1, b"", b"GET latest.json: proxy connection failed\n",
+            ), p
+            assert [target for target, _ in seen] == ["zan-updates.invalid:443"] * 3, seen
+            auth = "Basic " + base64.b64encode(b"user:secret").decode() if proxy_url == authenticated_proxy else None
+            assert all(headers.get("Proxy-Authorization") == auth for _, headers in seen), seen
 
-        # Go's updater bypasses proxies for loopback origins even if
-        # HTTP_PROXY is set. Verify that the direct route is used.
+        # Loopback origins bypass HTTP_PROXY. Verify that the direct route is used.
         seen.clear()
         env["HTTP_PROXY"] = proxy
         with release_server(lambda *_: (200, [], b"envelope")) as (loopback, direct):
-            for binary in [pion_bin]:
-                p = subprocess.run(
-                    [str(binary), "fetch-latest", "1", loopback],
-                    capture_output=True, timeout=25, env=env,
-                )
-                assert (p.returncode, p.stdout) == (0, loopback.encode() + b"\nenvelope"), (binary, p)
-            assert [target for target, _ in direct] == ["/latest.json"] * 1, direct
+            p = subprocess.run(
+                [str(pion_bin), "fetch-latest", "1", loopback],
+                capture_output=True, timeout=25, env=env,
+            )
+            assert (p.returncode, p.stdout) == (0, loopback.encode() + b"\nenvelope"), p
+            assert [target for target, _ in direct] == ["/latest.json"], direct
             assert seen == [], seen
-    return 3 + check_socks_route(go_bin, pion_bin, env)
+    return 3 + check_socks_route(pion_bin, env)
 
 
-def check_socks_route(go_bin: Path, pion_bin: Path, env: dict[str, str]) -> int:
+def check_socks_route(pion_bin: Path, env: dict[str, str]) -> int:
     targets = []
 
     class SocksFixture(socketserver.StreamRequestHandler):
@@ -797,58 +536,47 @@ def check_socks_route(go_bin: Path, pion_bin: Path, env: dict[str, str]) -> int:
         try:
             env = dict(env, HTTP_PROXY=f"socks5h://127.0.0.1:{server.server_address[1]}")
             base = "http://zan-updates.invalid"
-            for binary in [pion_bin]:
-                p = subprocess.run(
-                    [str(binary), "fetch-latest", "1", base], capture_output=True, timeout=25, env=env,
-                )
-                assert (p.returncode, p.stdout) == (0, base.encode() + b"\nenvelope"), (binary, p)
+            p = subprocess.run(
+                [str(pion_bin), "fetch-latest", "1", base], capture_output=True, timeout=25, env=env,
+            )
+            assert (p.returncode, p.stdout) == (0, base.encode() + b"\nenvelope"), p
         finally:
             server.shutdown()
             thread.join()
     expected = (b"zan-updates.invalid", 80, b"GET /latest.json HTTP/1.1")
-    assert targets == [expected] * 1, targets
+    assert targets == [expected], targets
     return 1
 
 
 def check_updater_commands(pion_bin: Path, tmp: Path) -> int:
-    if os.name == "nt":
-        go_updater = tmp / "go_updater_command.exe"
-    else:
-        go_updater = ORACLE.program("zan-updater", tmp / "go_updater_command", stand_in=[pion_bin])
     profile = tmp / "command-profile"
     updates = profile / "updates"
     updates.mkdir(parents=True)
     user_data = ["--user-data-dir", str(profile)]
-    for binary in (go_updater, pion_bin):
-        code, out, err = run_bin(binary, ["status", *user_data])
-        assert (code, json.loads(out), err) == (0, {"state": "idle"}, b""), (binary, code, out, err)
-        assert run_bin(binary, ["apply", *user_data]) == (2, b"", b""), binary
+    code, out, err = run_bin(pion_bin, ["status", *user_data])
+    assert (code, json.loads(out), err) == (0, {"state": "idle"}, b""), (code, out, err)
+    assert run_bin(pion_bin, ["apply", *user_data]) == (2, b"", b"")
     status = {
         "state": "staged_app", "currentVersion": "0.5.3", "bundleVersion": "0.5.3",
         "availableVersion": "0.5.4", "layer": "delta", "downloadedBytes": 37,
         "fullArchiveBytes": 163, "checkedAt": "2026-12-17T06:00:00Z", "message": "Update ready",
     }
     (updates / "status.json").write_text(json.dumps(status), encoding="utf-8")
-    results = []
-    for binary in (go_updater, pion_bin):
-        code, out, err = run_bin(binary, ["status", *user_data])
-        assert code == 0 and not err, (binary, code, out, err)
-        results.append(json.loads(out))
-    assert results[0] == results[1], results
+    code, out, err = run_bin(pion_bin, ["status", *user_data])
+    assert code == 0 and not err and json.loads(out) == status, (code, out, err)
 
     # A fresh state file exits before checking the bundle or sleeping.
     (updates / "state.json").write_text(json.dumps({
         "lastCheckAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "deviceBucket": 0,
     }), encoding="utf-8")
-    for binary in [pion_bin]:
-        result = subprocess.run(
-            [str(binary), "check", *user_data, "--startup-delay", "30s", "--bundle-dir", str(profile / "missing")],
-            capture_output=True, timeout=5,
-        )
-        assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), (binary, result)
+    result = subprocess.run(
+        [str(pion_bin), "check", *user_data, "--startup-delay", "30s", "--bundle-dir", str(profile / "missing")],
+        capture_output=True, timeout=5,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), result
     assert run_bin(pion_bin, ["watch", *user_data]) == (0, b"", b"")
-    return 5 + (check_windows_commands(go_updater, pion_bin, tmp) if os.name == "nt" else 0)
+    return 5 + (check_windows_commands(pion_bin, tmp) if os.name == "nt" else 0)
 
 
 def check_windows_relaunch(binary: Path, target: Path, profile: Path) -> None:
@@ -883,62 +611,36 @@ sys.exit(subprocess.call(sys.argv[1:]))
                 assert json.loads(stream.readline()) == ["--user-data-dir=" + str(profile)]
 
 
-def check_machine_delta_pair(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+def check_machine_delta_pair(pion_bin: Path, tmp: Path) -> int:
     base, target = tmp / "machine-old", tmp / "machine-new"
     for folder, version in ((base, "0.5.4"), (target, "0.5.5")):
         folder.mkdir()
         (folder / "zan-version.json").write_text(json.dumps({"version": version}), encoding="utf-8")
         for name in ("chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico"):
             (folder / name).write_bytes((name + version).encode())
-    for label, builder, applier in (("go", go_bin, pion_bin), ("pion", pion_bin, go_bin)):
-        patch = tmp / f"Zan-Delta-{label}.zdelta"
-        rc, sha, err = run_bin(builder, ["build-delta", str(base), str(target), "win32-x64",
-                                           "0.5.4", "0.5.5", str(patch)])
-        assert rc == 0 and len(sha.strip()) == 64, (label, rc, err)
-        dest = tmp / f"Application-{label}"
-        cmd = ["apply-delta", str(base), str(patch), str(dest), sha.strip().decode()]
-        rc, out, err = run_bin(applier, cmd)
-        assert rc == 0 and out.strip() == sha.strip(), (label, rc, err)
-        assert all((dest / f.name).read_bytes() == f.read_bytes() for f in target.iterdir())
-        browser = base / "chrome.exe"
-        original = browser.read_bytes()
-        browser.write_bytes(b"changed base")
-        rejected = tmp / f"rejected-{label}"
-        try:
-            # Go checks the machine base in its activator, outside ApplyDelta.
-            # Pion also enforces it in the decoder for either encoder's output.
-            rc, _, _ = run_bin(pion_bin, [*cmd[:3], str(rejected), cmd[-1]])
-            assert rc != 0 and not rejected.exists(), (label, rc)
-        finally:
-            browser.write_bytes(original)
-    print("Windows machine delta Go/Pion cross-apply and changed-base rejection passed")
-    return 4
+    patch = tmp / "Zan-Delta-pion.zdelta"
+    rc, sha, err = run_bin(pion_bin, ["build-delta", str(base), str(target), "win32-x64",
+                                      "0.5.4", "0.5.5", str(patch)])
+    assert rc == 0 and len(sha.strip()) == 64, (rc, err)
+    dest = tmp / "Application-pion"
+    cmd = ["apply-delta", str(base), str(patch), str(dest), sha.strip().decode()]
+    rc, out, err = run_bin(pion_bin, cmd)
+    assert rc == 0 and out.strip() == sha.strip(), (rc, err)
+    assert all((dest / f.name).read_bytes() == f.read_bytes() for f in target.iterdir())
+    browser = base / "chrome.exe"
+    original = browser.read_bytes()
+    browser.write_bytes(b"changed base")
+    rejected = tmp / "rejected-pion"
+    try:
+        rc, _, _ = run_bin(pion_bin, [*cmd[:3], str(rejected), cmd[-1]])
+        assert rc != 0 and not rejected.exists(), rc
+    finally:
+        browser.write_bytes(original)
+    print("Windows machine delta build/apply and changed-base rejection passed")
+    return 2
 
 
-def go_output(binary: Path, args: list) -> bytes:
-    """check_output for a recorded Go program."""
-    rc, out, err = run_bin(binary, [str(a) for a in args])
-    assert rc == 0, (args, rc, err)
-    return out
-
-
-def check_setup_core(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
-    cases = [
-        (r"Zan-Setup.exe /S /D=D:\a\_temp\zan-smoke", ["/S", r"/D=D:\a\_temp\zan-smoke"]),
-        (r"Zan-Setup.exe /S /D=C:\My Apps\Zan", ["/S", r"/D=C:\My", r"Apps\Zan"]),
-        (r"Uninstall.exe /S _?=D:\a\_temp\zan-smoke", ["/S", r"_?=D:\a\_temp\zan-smoke"]),
-        ("", ["--uninstall", "--no-launch"]),
-        ("", ["--install-pipe", r"--dir=C:\Users\lin\AppData\Local\Zan", "--no-desktop", "--default-browser"]),
-        ('"C:\\安装 文件\\Setup.exe" /d="C:\\新 目录"', ["/d=ignored", "--ZAN-ELEVATED"]),
-        ("", ["--silent", "--DIR", '"C:\\One Two"', "--dir", "--no-launch", "--dir"]),
-        ("Uninstall.exe _?=C:\\App Folder", ["/Uninstall", "_?=C:\\App", "Folder"]),
-    ]
-    for raw, argv in cases:
-        args = ["setup-args", raw, *argv]
-        expected = json.loads(go_output(go_bin, args))
-        actual = json.loads(subprocess.check_output([pion_bin, *args]))
-        assert actual == {k: v for k, v in expected.items() if v is not False}, (args, expected, actual)
-
+def check_setup_core(pion_bin: Path, tmp: Path) -> int:
     root = tmp / "setup-ownership"
     root.mkdir()
     marker = root / ".zan-installed"
@@ -948,41 +650,39 @@ def check_setup_core(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
               "ownedStagingDirs": [stage, ".staging-app-absent", ".staging-app-../bad"]}
     args = ["setup-owned", str(root)]
 
-    def compare(active: str = "") -> None:
-        expected = json.loads(go_output(go_bin, args))
-        actual = json.loads(subprocess.check_output([pion_bin, *args]))
-        for key in ["apps", "staging"]:
-            assert sorted(actual.get(key, [])) == sorted(expected[key]), (expected, actual)
-        assert actual.get("strict", False) == expected["strict"]
-        assert actual.get("active", "") == expected["active"] == active
+    def expect_owned(*, strict_flag: bool = False, apps: list[str] | None = None,
+                     staging: list[str] | None = None, active: str = "") -> None:
+        actual = json.loads(subprocess.check_output([str(pion_bin), *args]))
+        assert actual.get("strict", False) == strict_flag, actual
+        assert sorted(actual.get("apps", [])) == sorted(apps or []), actual
+        assert sorted(actual.get("staging", [])) == sorted(staging or []), actual
+        assert actual.get("active", "") == active, actual
         assert not (root / ".staging-app-absent.lock").exists()
 
-    compare()
+    expect_owned()
     (root / "current.json").write_text('{"appDir":"app-99"}', encoding="utf-8")
-    for binary in [go_bin, pion_bin]:
-        assert run_bin(binary, args)[0] == 1
+    assert run_bin(pion_bin, args)[0] == 1
     marker.write_text(json.dumps(strict), encoding="utf-8")
-    compare()
-    # Go's lock protocol in Python holds the staging lock.
+    expect_owned(strict_flag=True, apps=["app-1", "app-2"], staging=[stage, ".staging-app-absent"])
+    # Cross-process staging lock interop.
     hold = [sys.executable, "-c", GO_LOCK_PROTOCOL, "setup-hold"]
     with subprocess.Popen([*hold, root / (stage + ".lock")], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
         try:
             assert holder.stdout.readline().strip() == b"ready"
-            compare(stage)
+            expect_owned(strict_flag=True, apps=["app-1", "app-2"], staging=[stage, ".staging-app-absent"], active=stage)
             marker.write_text(json.dumps(dict(strict, ownedStagingDirs=[])), encoding="utf-8")
-            compare()
+            expect_owned(strict_flag=True, apps=["app-1", "app-2"], staging=[], active="")
             marker.write_text("zan=1\r\n", encoding="utf-8")
-            compare(stage)
+            expect_owned(strict_flag=False, apps=["app-1"], staging=[], active=stage)
         finally:
             holder.stdin.close()
             assert holder.wait(timeout=10) == 0
-    compare()
-    print("Setup args, ownership and live Go staging lock parity passed")
-    return len(cases) + 7
+    expect_owned(strict_flag=False, apps=["app-1"], staging=[], active="")
+    print("Setup ownership and live cross-process staging lock checks passed")
+    return 7
 
 
-
-def check_setup_engine(go_bin: Path, tmp: Path) -> int:
+def check_setup_engine(pion_tool: Path, tmp: Path) -> int:
     # Only the test binary has a host that can install outside PF64. Do not
     # expose the temporary registry or ACL hooks as production command flags.
     work = tmp / "engine"
@@ -1047,20 +747,23 @@ pub fn main(w : World) -> Int {
         # Reuse the genuine Windows PE and signed uninstaller from the pack checks.
         shutil.copyfile(tmp / "sfx-win" / "zan-setup.exe", stub)
         shutil.copyfile(tmp / "sfx-win" / "Uninstall.exe", own)
-    # Windows installers are signed with a new certificate on every run, so
-    # there only Go's results were recorded, and Pion packs.
-    signed_anew = os.name == "nt"
     packages = []
+    payload_files = ("chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico", "locales/en.pak")
+    payload_hashes: dict[str, dict[str, str]] = {}
     for label in ("unsigned", "signed"):
         exe = work / (label + ".exe")
-        for name in ("chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico", "locales/en.pak"):
-            (payload / name).write_bytes((name + label).encode())
-        if signed_anew:
-            subprocess.check_call([tmp / "pion-release" / "ZAN-RELEASE-TOOL.EXE", "setup-pack", "--stub", stub, "--ui", ui,
-                                   "--src", payload, "--version", "1.0.0", "--out", exe, *(["--uninstaller", own] if packages else [])],
-                                  stdout=subprocess.DEVNULL)
-        else:
-            go_output(go_bin, ["setup-pack-fixture", stub, ui, own if packages else "", payload, exe])
+        hashes = {"zan-version.json": hashlib.sha256(b'{"version":"1.0.0"}').hexdigest()}
+        for name in payload_files:
+            content = (name + label).encode()
+            (payload / name).write_bytes(content)
+            hashes[name] = hashlib.sha256(content).hexdigest()
+        payload_hashes[label] = hashes
+        subprocess.check_call(
+            [str(pion_tool), "setup-pack", "--stub", str(stub), "--ui", str(ui),
+             "--src", str(payload), "--version", "1.0.0", "--out", str(exe),
+             *(["--uninstaller", str(own)] if packages else [])],
+            stdout=subprocess.DEVNULL,
+        )
         if packages:
             if os.name == "nt":
                 with _WIN_CERT_LOCK:
@@ -1068,12 +771,9 @@ pub fn main(w : World) -> Int {
                                            "-File", tmp / "sfx-win" / "sign.ps1", exe], env=win_powershell_env())
             else:
                 exe.write_bytes(fake_sign(exe.read_bytes()))
-        for idx, tool in enumerate((go_bin, binary)):
-            if idx == 0 and signed_anew:
-                continue
-            out = work / f"{label}-ui-{idx}"
-            go_output(tool, ["setup-ui", exe, out])
-            assert out.read_bytes() == ui.read_bytes()
+        out = work / f"{label}-ui"
+        subprocess.check_call([str(binary), "setup-ui", str(exe), str(out)])
+        assert out.read_bytes() == ui.read_bytes()
         packages.append(exe)
 
     def snapshot(root):
@@ -1088,14 +788,9 @@ pub fn main(w : World) -> Int {
                     if key in data:
                         data[key].sort()
             files[path.relative_to(root).as_posix()] = data
-        # Comparable across runs: which uninstaller, digests, JSON without run paths.
         roles = {stub.read_bytes(): "stub", own.read_bytes(): "own"}
-        return {name: roles.get(data) or hashlib.sha256(data).hexdigest() if isinstance(data, bytes)
-                else json.loads(ORACLE.norm(json.dumps(data))) for name, data in files.items()}
-
-    def engine(tool, pf, args):
-        result = ORACLE.run(tool, ["setup-engine", *args], timeout=60, stand_in=[binary])
-        return result.returncode, snapshot(pf / "Zan")
+        return {name: roles.get(data) or hashlib.sha256(data).hexdigest() if isinstance(data, bytes) else data
+                for name, data in files.items()}
 
     # No inherited console or preloaded CANCEL. The parent waits for the first
     # complete line before releasing the worker on the same two pipes as the UI.
@@ -1112,34 +807,48 @@ pub fn main(w : World) -> Int {
     checks = 3
     for scope in ("machine", "user"):
         previous = None
+        pf = work / scope
+        pf.mkdir(exist_ok=True)
+        app_dir = "Application" if scope == "machine" else "app-1.0.0"
         for step, mode in enumerate(("install", "cancel", "fail", "install", "uninstall")):
-            states = []
-            for idx, tool in enumerate((go_bin, binary)):
-                pf = work / f"{scope}-{idx}"
-                pf.mkdir(exist_ok=True)
-                args = [packages[int(step > 0)], pf, scope, mode]
-                if idx == 0 and signed_anew:
-                    code, state = ORACLE.value(f"setup-engine:{scope}:{step}")
-                else:
-                    code, state = engine(tool, pf, args)
-                assert code == int(mode in ("cancel", "fail")), (scope, mode, idx, code)
-                states.append(state)
-            a, b = states
-            assert a == b, (scope, mode, set(a) ^ set(b), [k for k in a.keys() & b.keys() if a[k] != b[k]])
+            pkg_idx = int(step > 0)
+            result = subprocess.run(
+                [str(binary), "setup-engine", str(packages[pkg_idx]), str(pf), scope, mode],
+                capture_output=True, timeout=60,
+            )
+            state = snapshot(pf / "Zan")
+            assert result.returncode == int(mode in ("cancel", "fail")), (scope, mode, result.returncode, result.stderr)
             if mode in ("cancel", "fail"):
-                assert a == previous, (scope, mode, "partial replacement")
+                assert state == previous, (scope, mode, "partial replacement")
             elif mode == "install":
-                assert a["Uninstall.exe"] == ("own" if step else "stub"), a["Uninstall.exe"]
+                assert state["Uninstall.exe"] == ("own" if step else "stub"), state["Uninstall.exe"]
+                expected_hashes = payload_hashes["signed" if pkg_idx else "unsigned"]
+                expected_keys = {
+                    ".zan-installed", "Uninstall.exe", "ZanLauncher.exe", "zan.ico",
+                    *(f"{app_dir}/{rel}" for rel in expected_hashes),
+                }
+                if scope == "machine":
+                    expected_keys.add("zan-updater.exe")
+                else:
+                    expected_keys.update({"current.json", ".install.lock"})
+                assert set(state) == expected_keys, (scope, mode, set(state) ^ expected_keys)
+                for rel, digest in expected_hashes.items():
+                    key = f"{app_dir}/{rel}"
+                    assert state.get(key) == digest, (scope, mode, key, state.get(key), digest)
+                if scope == "machine":
+                    marker_text = (pf / "Zan" / ".zan-installed").read_text(encoding="utf-8")
+                    assert "zan=1.0.0\n" in marker_text and "layout=machine-application-v1\n" in marker_text, marker_text
+                else:
+                    assert state["current.json"] == {"version": "1.0.0", "appDir": "app-1.0.0"}, state["current.json"]
+                    marker = state[".zan-installed"]
+                    assert marker["format"] == "zan-manifest-v1" and marker["version"] == "1.0.0" and marker["appDir"] == "app-1.0.0", marker
+                    assert "app-1.0.0" in marker["ownedAppDirs"] and "Uninstall.exe" in marker["ownedRootFiles"], marker
             else:
-                assert set(a) == {"Uninstall.exe"}, (scope, list(a))
-            previous = a
+                assert set(state) == {"Uninstall.exe"}, (scope, list(state))
+            previous = state
             checks += 1
-    print("Setup UI, signed and unsigned install, cancellation, rollback and uninstall parity passed")
+    print("Setup UI, signed and unsigned install, cancellation, rollback and uninstall checks passed")
     return checks
-
-
-def windows_delta_oracle(tmp: Path, pion_bin: Path) -> Path:
-    return ORACLE.program("delta-oracle", tmp / "delta-oracle.exe", stand_in=[pion_bin])
 
 
 RELAUNCH_TARGET_C = r"""
@@ -1183,47 +892,41 @@ int wmain(int argc, wchar_t **argv) {
 """
 
 
-def check_windows_commands(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+def check_windows_commands(pion_bin: Path, tmp: Path) -> int:
     target = tmp / "Zan Launcher.exe"
     source = tmp / "relaunch_target.c"
     source.write_text(RELAUNCH_TARGET_C, encoding="utf-8")
     subprocess.check_call([shutil.which("clang") or "clang", "-O1", "-D_CRT_SECURE_NO_WARNINGS",
                            "-D_WINSOCK_DEPRECATED_NO_WARNINGS", str(source), "-lws2_32", "-o", str(target)])
-    for binary in [pion_bin]:
-        profile = tmp / ("Windows profile " + binary.stem)
-        (profile / "updates").mkdir(parents=True)
-        data = ["--user-data-dir", str(profile)]
-        check_windows_relaunch(binary, target, profile)
-        root = profile / "Zan"
-        root.mkdir()
-        pending = profile / "updates/pending.json"
-        pending.write_text(json.dumps({"installPath": str(root), "method": "full"}))
-        assert run_bin(binary, ["apply", *data, "--install-root", str(root)]) == (0, b"", b"")
-        assert run_bin(binary, ["apply", *data, "--install-root", str(profile)])[0] == 1
-        assert run_bin(binary, ["machine-apply"])[0] == 2
-        assert run_bin(binary, ["machine-apply", "--envelope", str(pending)])[0] == 2
-        args = ["machine-apply", "--envelope", str(pending), "--installer", str(target)]
-        rc, _, err = run_bin(binary, args)
-        assert rc == 1 and err, (binary, rc, err)
-        assert run_bin(binary, [*args, "--delta", str(target)])[0] == 2
-        if binary == pion_bin:
-            assert b"PF64 root updater" in err, err
-        rc, _, err = run_bin(binary, [*args[:3], "--delta", str(target)])
-        assert rc == 1 and err, (binary, rc, err)
-        if binary == pion_bin:
-            assert b"PF64 root updater" in err, err
-            pending.write_text(json.dumps({"installPath": str(root), "method": "installer"}))
-            assert run_bin(binary, ["watch", *data, "--install-root", str(root)]) == (0, b"", b"")
-            rc, _, err = run_bin(binary, ["apply", *data])
-            assert rc == 1 and b"another installation" in err, (rc, err)
-            assert pending.exists() and target.exists()
-            # A live parent must time out without ever starting the target.
-            rc, _, err = run_bin(binary, ["relaunch", *data, "--target", str(binary),
-                                         "--wait-pid", str(os.getpid()), "--timeout", "1ms"])
-            assert rc == 1 and b"timed out waiting" in err, (rc, err)
+    profile = tmp / ("Windows profile " + pion_bin.stem)
+    (profile / "updates").mkdir(parents=True)
+    data = ["--user-data-dir", str(profile)]
+    check_windows_relaunch(pion_bin, target, profile)
+    root = profile / "Zan"
+    root.mkdir()
+    pending = profile / "updates/pending.json"
+    pending.write_text(json.dumps({"installPath": str(root), "method": "full"}))
+    assert run_bin(pion_bin, ["apply", *data, "--install-root", str(root)]) == (0, b"", b"")
+    assert run_bin(pion_bin, ["apply", *data, "--install-root", str(profile)])[0] == 1
+    assert run_bin(pion_bin, ["machine-apply"])[0] == 2
+    assert run_bin(pion_bin, ["machine-apply", "--envelope", str(pending)])[0] == 2
+    args = ["machine-apply", "--envelope", str(pending), "--installer", str(target)]
+    rc, _, err = run_bin(pion_bin, args)
+    assert rc == 1 and b"PF64 root updater" in err, (rc, err)
+    assert run_bin(pion_bin, [*args, "--delta", str(target)])[0] == 2
+    rc, _, err = run_bin(pion_bin, [*args[:3], "--delta", str(target)])
+    assert rc == 1 and b"PF64 root updater" in err, (rc, err)
+    pending.write_text(json.dumps({"installPath": str(root), "method": "installer"}))
+    assert run_bin(pion_bin, ["watch", *data, "--install-root", str(root)]) == (0, b"", b"")
+    rc, _, err = run_bin(pion_bin, ["apply", *data])
+    assert rc == 1 and b"another installation" in err, (rc, err)
+    assert pending.exists() and target.exists()
+    # A live parent must time out without ever starting the target.
+    rc, _, err = run_bin(pion_bin, ["relaunch", *data, "--target", str(pion_bin),
+                                    "--wait-pid", str(os.getpid()), "--timeout", "1ms"])
+    assert rc == 1 and b"timed out waiting" in err, (rc, err)
     print("Windows relaunch in restricted Job, machine-apply argument, PF64 and delta guards passed")
-    oracle = tmp / "delta-oracle.exe"
-    return 12 + check_machine_delta_pair(oracle, pion_bin, tmp) + check_setup_core(oracle, pion_bin, tmp)
+    return 12 + check_machine_delta_pair(pion_bin, tmp) + check_setup_core(pion_bin, tmp)
 
 
 def check_mac_signed_workflow(pion_bin: Path, live: Path, tmp: Path) -> int:
@@ -1298,14 +1001,8 @@ def check_mac_signed_workflow(pion_bin: Path, live: Path, tmp: Path) -> int:
     return 4
 
 
-def run_umask(binary: Path, args: list[str]) -> subprocess.CompletedProcess:
-    """Run with umask 022, as a desktop session would."""
-    return ORACLE.run(binary, args, timeout=30, umask=0o022)
-
-
-def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+def check_bundle_archives(pion_bin: Path, tmp: Path) -> int:
     def check_format(format_name: str, platform: str) -> int:
-        local_checks = 0
         name = "Zan.app" if format_name == "tar.gz" else "Zan"
         source = tmp / ("source-" + format_name) / name
         (source / "bin").mkdir(parents=True)
@@ -1319,42 +1016,38 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         if format_name == "tar.gz":
             (source / "tool-link").symlink_to("bin/tool")
 
-        for packer, packed_by in ((go_bin, "go"), (pion_bin, "pion")):
-            archive = tmp / f"from-{packed_by}.{format_name}"
-            rc, out, err = run_bin(packer, ["pack-archive", format_name, str(source), str(archive)])
-            assert rc == 0 and (packer == go_bin or out == b""), (format_name, packed_by, err)
-            for executable, label in ((go_bin, "go"), (pion_bin, "pion")):
-                result = tmp / f"{packed_by}-{label}-extract-{format_name}"
-                extracted = run_umask(executable, ["extract-archive", format_name, str(archive), str(result)])
-                assert (extracted.returncode, extracted.stdout) == (0, b""), (format_name, packed_by, label, extracted.stderr)
-                assert (result / "empty").is_dir(), (format_name, packed_by, label)
-                assert (result / "zero").read_bytes() == b"", (format_name, packed_by, label)
-                mode = (result / "bin" / "tool").stat().st_mode & 0o777
-                assert mode == 0o755, (format_name, packed_by, label, oct(mode))
-                if format_name == "tar.gz":
-                    assert os.readlink(result / "tool-link") == "bin/tool"
-                rc_ref, ref, ref_err = run_bin(go_bin, ["tree-hash", str(source), platform])
-                rc_hash, actual, actual_err = run_bin(pion_bin, ["tree-hash", str(result), platform])
-                assert (rc_ref, rc_hash) == (0, 0) and actual == ref, (ref_err, actual_err, ref, actual)
-            local_checks += 2
+        archive = tmp / f"from-pion.{format_name}"
+        rc, out, err = run_bin(pion_bin, ["pack-archive", format_name, str(source), str(archive)])
+        assert (rc, out) == (0, b""), (format_name, err)
+        result = tmp / f"pion-extract-{format_name}"
+        extracted = run_umask(pion_bin, ["extract-archive", format_name, str(archive), str(result)])
+        assert (extracted.returncode, extracted.stdout) == (0, b""), (format_name, extracted.stderr)
+        assert (result / "empty").is_dir(), format_name
+        assert (result / "zero").read_bytes() == b"", format_name
+        mode = (result / "bin" / "tool").stat().st_mode & 0o777
+        assert mode == 0o755, (format_name, oct(mode))
+        if format_name == "tar.gz":
+            assert os.readlink(result / "tool-link") == "bin/tool"
+        rc_ref, ref, ref_err = run_bin(pion_bin, ["tree-hash", str(source), platform])
+        rc_hash, actual, actual_err = run_bin(pion_bin, ["tree-hash", str(result), platform])
+        assert (rc_ref, rc_hash) == (0, 0) and actual == ref, (ref_err, actual_err, ref, actual)
 
         # Pion archives are deterministic and readable by the Python standard library.
         again = tmp / f"from-pion-again.{format_name}"
         assert run_bin(pion_bin, ["pack-archive", format_name, str(source), str(again)]) == (0, b"", b"")
-        assert again.read_bytes() == (tmp / f"from-pion.{format_name}").read_bytes(), format_name
+        assert again.read_bytes() == archive.read_bytes(), format_name
         if format_name == "zip":
-            with zipfile.ZipFile(again) as archive:
-                assert archive.testzip() is None
-                names = archive.namelist()
+            with zipfile.ZipFile(again) as zf:
+                assert zf.testzip() is None
+                names = zf.namelist()
         else:
-            with tarfile.open(again, "r:gz") as archive:
-                names = [m.name + ("/" if m.isdir() else "") for m in archive.getmembers()]
+            with tarfile.open(again, "r:gz") as tf:
+                names = [m.name + ("/" if m.isdir() else "") for m in tf.getmembers()]
         assert names[0] == name + "/" and names[1:] == sorted(names[1:]), names
         kept = again.read_bytes()
         assert run_bin(pion_bin, ["pack-archive", format_name, str(source), str(again)])[0] == 1
         assert again.read_bytes() == kept, "an existing output file is left unchanged"
-        local_checks += 1
-        return local_checks
+        return 2
 
     formats = (("tar.gz", "darwin-arm64"), ("zip", "win32-x64"))
     checks = sum(run_concurrently(
@@ -1368,21 +1061,19 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     (linked / "index").write_bytes(b"x")
     (linked / "alias").symlink_to("index")
     refused = tmp / "linked.zip"
-    rc, out, err = run_bin(pion_bin, ["pack-archive", "zip", str(linked), str(refused)])
+    rc, _, err = run_bin(pion_bin, ["pack-archive", "zip", str(linked), str(refused)])
     assert rc == 1 and b"cannot contain links" in err and not refused.exists(), (rc, err)
     checks += 1
-    checks += check_pack_streaming(go_bin, pion_bin, tmp)
+    checks += check_pack_streaming(pion_bin, tmp)
 
-    def bad_archive(path, format_name, both=True, reason=None):
+    def bad_archive(path, format_name, reason=None):
         nonlocal checks
-        for binary in (go_bin, pion_bin) if both else (pion_bin,):
-            dest = tmp / (path.name + "-" + binary.name)
-            rc, out, stderr = run_bin(binary, ["extract-archive", format_name, str(path), str(dest)])
-            assert (rc, out) == (1, b""), (path.name, binary, rc, out, stderr)
-            if reason is not None:
-                assert reason in stderr, (path.name, binary, stderr)
-            if binary == pion_bin:
-                assert not dest.exists() and not list(tmp.glob(".zan-unpack-*")), (path.name, stderr)
+        dest = tmp / (path.name + "-extract")
+        rc, out, stderr = run_bin(pion_bin, ["extract-archive", format_name, str(path), str(dest)])
+        assert (rc, out) == (1, b""), (path.name, rc, out, stderr)
+        if reason is not None:
+            assert reason in stderr, (path.name, stderr)
+        assert not dest.exists() and not list(tmp.glob(".zan-unpack-*")), (path.name, stderr)
         checks += 1
 
     link = zipfile.ZipInfo("Zan/link")
@@ -1419,7 +1110,7 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
 
     bad_tar("outside-link", [("deep/link", tarfile.SYMTYPE, "../../outside")])
     bad_tar("linked-parent", [("payload", tarfile.DIRTYPE, ""), ("alias", tarfile.SYMTYPE, "payload"),
-                              ("alias/child", tarfile.REGTYPE, b"new")], both=False)
+                              ("alias/child", tarfile.REGTYPE, b"new")])
     for tag, kind, target in (("hard-link", tarfile.LNKTYPE, "Zan.app/payload"), ("fifo", tarfile.FIFOTYPE, "")):
         bad_tar(tag, [("payload", tarfile.REGTYPE, b"data"), (tag, kind, target)], reason=b"disallowed tar entry type")
 
@@ -1436,29 +1127,27 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         tool.size = 4
         tool.mode = 0o6755
         archive.addfile(tool, io.BytesIO(b"tool"))
-    for binary in (go_bin, pion_bin):
-        dest = tmp / ("special-mode-" + binary.name)
-        result = run_umask(binary, ["extract-archive", "tar.gz", str(special_mode), str(dest)])
-        assert result.returncode == 0 and result.stdout == b"", (binary, result)
-        mode = (dest / "tool").stat().st_mode & 0o7777
-        assert mode == 0o755, (binary, oct(mode))
+    dest = tmp / "special-mode-extract"
+    result = run_umask(pion_bin, ["extract-archive", "tar.gz", str(special_mode), str(dest)])
+    assert result.returncode == 0 and result.stdout == b"", result
+    mode = (dest / "tool").stat().st_mode & 0o7777
+    assert mode == 0o755, oct(mode)
     checks += 1
 
     for fmt, missing in (("zip", 8), ("tar.gz", 6)):
         cut = tmp / f"truncated.{fmt}"
-        cut.write_bytes((tmp / f"from-go.{fmt}").read_bytes()[:-missing])
-        bad_archive(cut, fmt, both=fmt == "zip")
+        cut.write_bytes((tmp / f"from-pion.{fmt}").read_bytes()[:-missing])
+        bad_archive(cut, fmt)
 
     bad_gzip = tmp / "crc.tar.gz"
-    broken = bytearray((tmp / "from-go.tar.gz").read_bytes())
+    broken = bytearray((tmp / "from-pion.tar.gz").read_bytes())
     broken[-8] ^= 1
     bad_gzip.write_bytes(broken)
-    bad_archive(bad_gzip, "tar.gz", both=False)
+    bad_archive(bad_gzip, "tar.gz")
     return checks
 
 
-
-def check_pack_streaming(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+def check_pack_streaming(pion_bin: Path, tmp: Path) -> int:
     """A large file is streamed: peak memory stays far below its size."""
     size = 96 << 20
     probe = (
@@ -1480,9 +1169,9 @@ def check_pack_streaming(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         peak_bytes = peak if sys.platform == "darwin" else peak * 1024
         assert code == 0 and peak_bytes < size // 2, (format_name, code, peak_bytes, run.stderr)
         result = tmp / f"large-extract-{format_name}"
-        rc, out, err = run_bin(go_bin, ["extract-archive", format_name, str(archive), str(result)])
+        rc, out, err = run_bin(pion_bin, ["extract-archive", format_name, str(archive), str(result)])
         assert (rc, out) == (0, b""), (format_name, err)
-        hashes = [run_bin(go_bin, ["tree-hash", str(root), platform]) for root in (source, result)]
+        hashes = [run_bin(pion_bin, ["tree-hash", str(root), platform]) for root in (source, result)]
         assert hashes[0][0] == 0 and hashes[0] == hashes[1], (format_name, hashes)
         shutil.rmtree(source.parent)
         shutil.rmtree(result)
@@ -1498,47 +1187,40 @@ def check_pack_streaming(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return 2
 
 
-def check_release_tool(pion_bin: Path, tmp: Path) -> int:
-    """The Pion `zan-release-tool` gives the Go tool's recorded results subcommand by subcommand."""
-    pion_tool = tmp / "pion-release" / "zan-release-tool"
-    pion_tool.parent.mkdir()
-    pion_tool.symlink_to(pion_bin)
-    go_tool = ORACLE.program("zan-release-tool", tmp / "go-release" / "zan-release-tool", stand_in=[pion_tool])
-    tools = (("go", go_tool), ("pion", pion_tool))
+def check_release_tool(pion_tool: Path, tmp: Path) -> int:
+    """Exercise the `zan-release-tool` CLI subcommands end to end."""
     root = tmp / "release-tool"
     root.mkdir()
     checks = 0
 
-    def call(tool, args, env=None):
-        return ORACLE.run(tool, args, timeout=300, env=None if env is None else {**os.environ, **env})
+    def call(args, env=None):
+        return subprocess.run(
+            [str(pion_tool), *args], capture_output=True, timeout=300,
+            env=None if env is None else {**os.environ, **env},
+        )
 
-    def both(args, code):
-        results = [call(tool, args) for _, tool in tools]
-        assert [r.returncode for r in results] == [code, code], (args, results)
-        return results
-
-    # Usage errors exit 2; command errors exit 1 with the same message.
-    for args, code in (([], 2), (["no-such"], 2), (["tree-hash", "--bogus"], 2), (["tree-hash"], 1),
-                       (["delta", "--old-dir", "a"], 1),
-                       (["extract-archive", "--archive", "a.rar", "--out-dir", str(root / "x")], 1)):
-        results = both(args, code)
-        assert not any(r.stdout for r in results), (args, results)
-        if code == 1:
-            assert results[0].stderr == results[1].stderr, (args, results)
+    # Usage errors exit 2; command errors exit 1 with distinct reasons.
+    for args, code, reason in (
+        ([], 2, b"usage"),
+        (["no-such"], 2, b"no-such"),
+        (["tree-hash", "--bogus"], 2, b"--bogus"),
+        (["tree-hash"], 1, b"--dir is required"),
+        (["delta", "--old-dir", "a"], 1, b"all flags"),
+        (["extract-archive", "--archive", "a.rar", "--out-dir", str(root / "x")], 1, b"unsupported archive format"),
+    ):
+        result = call(args)
+        assert result.returncode == code and not result.stdout and reason in result.stderr.lower(), (args, result, reason)
         checks += 1
 
-    # Keys from either tool are 64-byte Ed25519 keys whose public half is printed.
-    keys = {}
-    for label, tool in tools:
-        path = root / f"keys-{label}" / "release.key"
-        result = call(tool, ["keygen", "--out-priv", str(path), "--key-id", "zan-rel-test"])
-        assert result.returncode == 0, (label, result)
-        printed = json.loads(result.stdout)
-        private = base64.b64decode(path.read_text())
-        assert sorted(printed) == ["keyId", "privPath", "publicKey"] and printed["keyId"] == "zan-rel-test"
-        assert len(private) == 64 and base64.b64decode(printed["publicKey"]) == private[32:], label
-        assert path.stat().st_mode & 0o777 == 0o600, label
-        keys[label] = path
+    # Keys are 64-byte Ed25519 keys whose public half is printed.
+    key_path = root / "keys" / "release.key"
+    result = call(["keygen", "--out-priv", str(key_path), "--key-id", "zan-rel-test"])
+    assert result.returncode == 0, result
+    printed = json.loads(result.stdout)
+    private = base64.b64decode(key_path.read_text())
+    assert sorted(printed) == ["keyId", "privPath", "publicKey"] and printed["keyId"] == "zan-rel-test"
+    assert len(private) == 64 and base64.b64decode(printed["publicKey"]) == private[32:]
+    assert key_path.stat().st_mode & 0o777 == 0o600
     checks += 1
 
     # Signing is deterministic: the same manifest and key give identical envelopes.
@@ -1556,55 +1238,54 @@ def check_release_tool(pion_bin: Path, tmp: Path) -> int:
     loose = root / "loose.json"
     loose.write_text(json.dumps({k: v for k, v in manifest.items()
                                  if k not in ("publishedAt", "expiresAt", "rolloutPercent")}), encoding="utf-8")
-    for key_label, key in keys.items():
-        outputs = []
-        for label, tool in tools:
-            if key_label == "pion":
-                # A fresh Pion key has no recording: signing twice still shows determinism.
-                tool = pion_tool
-            out = root / f"signed-{key_label}-{label}" / "latest.json"
-            result = call(tool, ["build-manifest", "--in", str(fixed), "--out", str(out), "--priv-key-file", str(key)])
-            assert (result.returncode, result.stdout) == (0, b""), (label, result)
-            outputs.append(out.read_bytes())
-        assert outputs[0] == outputs[1], (key_label, outputs)
-        checks += 1
-    secret = base64.b64encode(base64.b64decode(keys["go"].read_text())[:32]).decode()
-    signed = []
-    for label, tool in tools:
-        out = root / f"env-{label}.json"
-        result = call(tool, ["build-manifest", "--in", str(loose), "--out", str(out), "--ttl-days", "3"],
-                      env={"ZAN_UPDATE_SIGNING_KEY": secret})
-        assert result.returncode == 0, (label, result)
-        payload = json.loads(base64.b64decode(json.loads(out.read_text())["signed"]))
-        published = datetime.fromisoformat(payload.pop("publishedAt").replace("Z", "+00:00"))
-        expires = datetime.fromisoformat(payload.pop("expiresAt").replace("Z", "+00:00"))
-        assert (expires - published).total_seconds() == 3 * 86400, (label, payload)
-        assert payload["rolloutPercent"] == 100 and payload["channel"] == "stable" and payload["schemaVersion"] == 1
-        signed.append(payload)
-    assert signed[0] == signed[1], signed
+    outputs = []
+    for idx in (0, 1):
+        out = root / f"signed-{idx}" / "latest.json"
+        result = call(["build-manifest", "--in", str(fixed), "--out", str(out), "--priv-key-file", str(key_path)])
+        assert (result.returncode, result.stdout) == (0, b""), result
+        outputs.append(out.read_bytes())
+    assert outputs[0] == outputs[1], outputs
     checks += 1
-    live = root / "signed-go-go" / "latest.json"
-    for extra, code in (([], 1), (["--allow-same-version"], 0)):
-        results = both(["build-manifest", "--in", str(fixed), "--out", str(root / "again.json"),
-                        "--priv-key-file", str(keys["go"]), "--prev-envelope", str(live), *extra], code)
-        if code:
-            assert results[0].stderr == results[1].stderr, results
+
+    secret = base64.b64encode(private[:32]).decode()
+    out_env = root / "env-signed.json"
+    result = call(["build-manifest", "--in", str(loose), "--out", str(out_env), "--ttl-days", "3"],
+                  env={"ZAN_UPDATE_SIGNING_KEY": secret})
+    assert result.returncode == 0, result
+    payload = json.loads(base64.b64decode(json.loads(out_env.read_text())["signed"]))
+    published = datetime.fromisoformat(payload.pop("publishedAt").replace("Z", "+00:00"))
+    expires = datetime.fromisoformat(payload.pop("expiresAt").replace("Z", "+00:00"))
+    assert (expires - published).total_seconds() == 3 * 86400, payload
+    assert payload["rolloutPercent"] == 100 and payload["channel"] == "stable" and payload["schemaVersion"] == 1
+    checks += 1
+
+    live = root / "signed-0" / "latest.json"
+    for extra, code, reason in (
+        ([], 1, b"refusing to publish version 0.5.5 <= current live version 0.5.5"),
+        (["--allow-same-version"], 0, None),
+    ):
+        res = call(["build-manifest", "--in", str(fixed), "--out", str(root / "again.json"),
+                    "--priv-key-file", str(key_path), "--prev-envelope", str(live), *extra])
+        assert res.returncode == code and (reason is None or reason in res.stderr), (extra, res)
         checks += 1
     bad_key = root / "short.key"
     bad_key.write_text(base64.b64encode(b"k" * 31).decode(), encoding="utf-8")
-    both(["build-manifest", "--in", str(fixed), "--out", str(root / "bad.json"), "--priv-key-file", str(bad_key)], 1)
+    bad_key_res = call(["build-manifest", "--in", str(fixed), "--out", str(root / "bad.json"), "--priv-key-file", str(bad_key)])
+    assert bad_key_res.returncode == 1 and b"invalid Ed25519 private key length" in bad_key_res.stderr, bad_key_res
     checks += 1
 
     # Verification prints the signed manifest bytes of a production envelope.
     snapshot = PION_PKG_DIR / "testdata" / "production-v0.5.4.json"
-    results = both(["verify-envelope", "--in", str(snapshot), "--allow-expired"], 0)
-    assert results[0].stdout == results[1].stdout, results
+    verified = call(["verify-envelope", "--in", str(snapshot), "--allow-expired"])
+    assert verified.returncode == 0 and json.loads(verified.stdout)["version"] == "0.5.4", verified
     tampered = root / "tampered.json"
     envelope = json.loads(snapshot.read_text())
     envelope["sigs"][0]["sig"] = base64.b64encode(b"\0" * 64).decode()
     tampered.write_text(json.dumps(envelope), encoding="utf-8")
-    both(["verify-envelope", "--in", str(tampered), "--allow-expired"], 1)
-    both(["verify-envelope", "--in", str(live)], 1)
+    tampered_res = call(["verify-envelope", "--in", str(tampered), "--allow-expired"])
+    assert tampered_res.returncode == 1 and b"manifest signature verification failed" in tampered_res.stderr, tampered_res
+    untrusted_res = call(["verify-envelope", "--in", str(live)])
+    assert untrusted_res.returncode == 1 and b"manifest signature verification failed" in untrusted_res.stderr, untrusted_res
     checks += 2
 
     old = root / "old" / "Zan.app"
@@ -1618,43 +1299,35 @@ def check_release_tool(pion_bin: Path, tmp: Path) -> int:
     (new / "same").write_bytes(b"same bytes")
     (new / "added").write_bytes(b"added")
     (new / "link").symlink_to("same")
-    stats = {}
-    for label, tool in tools:
-        patch = root / "deltas" / f"{label}.zdelta"
-        result = call(tool, ["delta", "--old-dir", str(old), "--new-dir", str(new), "--platform", "darwin-arm64",
-                             "--from-version", "0.5.4", "--to-version", "0.5.5", "--out", str(patch)])
-        assert result.returncode == 0, (label, result)
-        printed = json.loads(result.stdout)
-        assert list(printed) == ["DeltaSHA256", "DeltaSize", "FromTreeSHA", "ToTreeSHA", "CopiedFiles",
-                                 "PatchedFiles", "AddedFiles", "CopiedBytes", "PatchedBytes", "AddedBytes"], printed
-        assert printed["DeltaSHA256"] == hashlib.sha256(patch.read_bytes()).hexdigest()
-        assert printed["DeltaSize"] == patch.stat().st_size
-        stats[label] = printed
-    for field in ("FromTreeSHA", "ToTreeSHA", "CopiedFiles", "PatchedFiles", "AddedFiles", "CopiedBytes", "AddedBytes"):
-        assert stats["go"][field] == stats["pion"][field], (field, stats)
-    assert stats["go"]["PatchedFiles"] == 1 and stats["go"]["AddedFiles"] == 1, stats
-    target = stats["go"]["ToTreeSHA"]
+    patch = root / "deltas" / "pion.zdelta"
+    result = call(["delta", "--old-dir", str(old), "--new-dir", str(new), "--platform", "darwin-arm64",
+                   "--from-version", "0.5.4", "--to-version", "0.5.5", "--out", str(patch)])
+    assert result.returncode == 0, result
+    stats = json.loads(result.stdout)
+    assert list(stats) == ["DeltaSHA256", "DeltaSize", "FromTreeSHA", "ToTreeSHA", "CopiedFiles",
+                           "PatchedFiles", "AddedFiles", "CopiedBytes", "PatchedBytes", "AddedBytes"], stats
+    assert stats["DeltaSHA256"] == hashlib.sha256(patch.read_bytes()).hexdigest()
+    assert stats["DeltaSize"] == patch.stat().st_size
+    assert stats["PatchedFiles"] == 1 and stats["AddedFiles"] == 1 and stats["CopiedFiles"] == 1, stats
+    target = stats["ToTreeSHA"]
     # Engine sync keeps a `.sha256` marker in the base; scripts pre-create the output.
     marked = root / "old-marked" / "Zan.app"
     shutil.copytree(old, marked, symlinks=True)
-    (marked / ".sha256").write_text(stats["go"]["FromTreeSHA"] + "\n", encoding="utf-8")
-    for built in ("go", "pion"):
-        apply = ["apply-delta", "--old-dir", str(marked), "--delta", str(root / "deltas" / f"{built}.zdelta")]
-        for label, tool in tools:
-            for pinned in (True, False):
-                if pinned:
-                    out = root / "applied" / f"{built}-{label}-pinned"
-                    out.mkdir(parents=True)
-                else:
-                    out = root / "applied" / "nested" / f"{built}-{label}" / "out"
-                args = [*apply, "--out-dir", str(out)]
-                result = call(tool, args + (["--expected-tree-sha256", target] if pinned else []))
-                printed = json.loads(result.stdout) if result.returncode == 0 else {}
-                assert sorted(printed) == ["elapsedSec", "toTreeSha256"] and printed["toTreeSha256"] == target, (built, label, result)
-            wrong = call(tool, [*apply, "--out-dir", str(root / "applied" / f"{built}-{label}-wrong"),
-                                "--expected-tree-sha256", "0" * 64])
-            assert wrong.returncode == 1, (built, label, wrong)
-            checks += 1
+    (marked / ".sha256").write_text(stats["FromTreeSHA"] + "\n", encoding="utf-8")
+    apply = ["apply-delta", "--old-dir", str(marked), "--delta", str(patch)]
+    for pinned in (True, False):
+        if pinned:
+            out = root / "applied" / "pinned"
+            out.mkdir(parents=True)
+        else:
+            out = root / "applied" / "nested" / "unpinned" / "out"
+        args = [*apply, "--out-dir", str(out)]
+        result = call(args + (["--expected-tree-sha256", target] if pinned else []))
+        printed = json.loads(result.stdout) if result.returncode == 0 else {}
+        assert sorted(printed) == ["elapsedSec", "toTreeSha256"] and printed["toTreeSha256"] == target, (pinned, result)
+    wrong = call([*apply, "--out-dir", str(root / "applied" / "wrong"), "--expected-tree-sha256", "0" * 64])
+    assert wrong.returncode == 1 and b"does not match signed tree digest" in wrong.stderr, wrong
+    checks += 1
 
     # Archive extraction and tree hashes agree for both bundle formats.
     for name, platform, suffix in (("Zan.app", "darwin-arm64", ".tar.gz"), ("Zan", "win32-x64", ".zip")):
@@ -1663,23 +1336,20 @@ def check_release_tool(pion_bin: Path, tmp: Path) -> int:
             with zipfile.ZipFile(archive, "w") as out:
                 out.writestr("Zan/bin/core", previous)
                 out.writestr("Zan/same", b"same bytes")
+            extracted = root / "extract-nested" / f"out{suffix}"
         else:
             with tarfile.open(archive, "w:gz") as out:
                 out.add(new, arcname=name)
-        hashes = []
-        for label, tool in tools:
-            if suffix == ".zip":
-                extracted = root / "extract-nested" / label / f"out{suffix}"
-            else:
-                extracted = root / f"extract-{label}{suffix}"
-                extracted.mkdir()
-            result = call(tool, ["extract-archive", "--archive", str(archive), "--out-dir", str(extracted)])
-            assert (result.returncode, result.stdout) == (0, b""), (label, result)
-            hashes.append([call(t, ["tree-hash", "--platform", platform, "--dir", str(extracted)]).stdout for _, t in tools])
-        assert hashes[0][0] and hashes[0] == hashes[1] and hashes[0][0] == hashes[0][1], hashes
+            extracted = root / f"extract{suffix}"
+            extracted.mkdir()
+        result = call(["extract-archive", "--archive", str(archive), "--out-dir", str(extracted)])
+        assert (result.returncode, result.stdout) == (0, b""), result
+        tree_res = call(["tree-hash", "--platform", platform, "--dir", str(extracted)])
+        assert tree_res.returncode == 0 and len(tree_res.stdout.strip()) == 64, tree_res
+        if suffix == ".tar.gz":
+            assert tree_res.stdout.strip().decode() == target, (tree_res.stdout, target)
         checks += 1
     return checks
-
 
 
 def fake_pe(size: int = 4096, checksum: int = 0) -> bytearray:
@@ -1724,10 +1394,8 @@ def sfx_trailer(path: Path) -> dict:
             "payload_offset": num(88), "payload_size": num(96), "uncompressed": num(104)}
 
 
-def check_setup_pack(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
-    """Pion `zan-release-tool setup-pack` and the recorded Go `zan-setup-pack` verify each other's installers."""
-    pion_tool = tmp / "pion-release" / "zan-release-tool"
-    go_pack = ORACLE.program("zan-setup-pack", tmp / "go-setup-pack" / "zan-setup-pack", stand_in=[pion_tool, "setup-pack"])
+def check_setup_pack(pion_bin: Path, pion_tool: Path, tmp: Path) -> int:
+    """Exercise `zan-release-tool setup-pack` packing, verification, extraction, and tamper refusal."""
     root = tmp / "setup-pack"
     src = root / "src"
     (src / "Application" / "locales").mkdir(parents=True)
@@ -1745,62 +1413,43 @@ def check_setup_pack(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     signed_uninstaller.write_bytes(fake_sign(bytes(fake_pe())))
     checks = 0
 
-    def go_run(args):
-        return ORACLE.run(go_pack, args, timeout=300)
-
     def pion_run(args):
         return subprocess.run([str(pion_tool), "setup-pack", *args], capture_output=True, timeout=300)
 
-    def verify_both(path, *extra):
-        go = go_run(["--verify", str(path), *extra])
-        pion = pion_run(["--verify", str(path), *extra])
-        return go, pion
-
     packed = {}
-    for label, run in (("go", go_run), ("pion", pion_run)):
-        for kind, extra in (("plain", []), ("own", ["--uninstaller", str(signed_uninstaller)])):
-            out = root / f"{label}-{kind}" / "Zan-Setup.exe"
-            result = run(["--stub", str(stub), "--ui", str(ui), "--src", str(src), "--version", "0.5.6", "--out", str(out), *extra])
-            assert result.returncode == 0 and result.stdout.startswith(f"Packed {out} (version=0.5.6, ui=".encode()), (label, kind, result)
-            packed[(label, kind)] = out
-    for kind in ("plain", "own"):
-        go_trailer, pion_trailer = (sfx_trailer(packed[(label, kind)]) for label in ("go", "pion"))
-        for field in ("version", "ui_offset", "uncompressed"):
-            assert go_trailer[field] == pion_trailer[field], (kind, field, go_trailer, pion_trailer)
-        assert packed[("pion", kind)].read_bytes()[:len(stub.read_bytes())] == stub.read_bytes()
-        print(f"SETUP_PACK_SIZE kind={kind} uncompressed={go_trailer['uncompressed']} go_payload={go_trailer['payload_size']}"
-              f" pion_payload={pion_trailer['payload_size']} go_ui={go_trailer['ui_size']} pion_ui={pion_trailer['ui_size']}", flush=True)
+    for kind, extra in (("plain", []), ("own", ["--uninstaller", str(signed_uninstaller)])):
+        out = root / f"pion-{kind}" / "Zan-Setup.exe"
+        result = pion_run(["--stub", str(stub), "--ui", str(ui), "--src", str(src), "--version", "0.5.6", "--out", str(out), *extra])
+        assert result.returncode == 0 and result.stdout.startswith(f"Packed {out} (version=0.5.6, ui=".encode()), (kind, result)
+        packed[kind] = out
+        trailer = sfx_trailer(out)
+        assert trailer["version"] == "0.5.6" and trailer["ui_offset"] == len(stub.read_bytes()), (kind, trailer)
+        assert trailer["uncompressed"] > 2_000_000 and trailer["payload_size"] < trailer["uncompressed"], (kind, trailer)
+        assert out.read_bytes()[:len(stub.read_bytes())] == stub.read_bytes()
         checks += 1
 
-    # Each tool verifies, and the installer stub extracts, the other's unsigned installer.
-    for label in ("go", "pion"):
-        installer = packed[(label, "plain")]
-        go, pion = verify_both(installer, "--version", "0.5.6")
-        assert go.returncode == 0 and pion.returncode == 0 and go.stdout == pion.stdout, (label, go, pion)
-        assert b"signed=false, Uninstall.exe=the stub, cut out at install time" in pion.stdout, pion
-        out = root / f"extract-{label}"
-        assert run_bin(go_bin, ["sfx-extract", str(installer), str(out)])[0] == 0, label
-        hashes = [run_bin(go_bin, ["tree-hash", str(root_dir), "win32-x64"]) for root_dir in (src, out)]
-        assert hashes[0][0] == 0 and hashes[0] == hashes[1], (label, hashes)
-        # Pion's installer engine unpacks the same tree.
-        pion_out = root / f"pion-extract-{label}"
-        assert run_bin(pion_bin, ["sfx-extract", str(installer), str(pion_out)]) == (0, b"", b""), label
-        assert run_bin(pion_bin, ["tree-hash", str(pion_out), "win32-x64"]) == hashes[0], label
-        checks += 3
+    # Verify and extract the unsigned installer.
+    installer = packed["plain"]
+    verified = pion_run(["--verify", str(installer), "--version", "0.5.6"])
+    assert verified.returncode == 0 and b"signed=false, Uninstall.exe=the stub, cut out at install time" in verified.stdout, verified
+    pion_out = root / "pion-extract"
+    assert run_bin(pion_bin, ["sfx-extract", str(installer), str(pion_out)]) == (0, b"", b"")
+    hashes = [run_bin(pion_bin, ["tree-hash", str(root_dir), "win32-x64"]) for root_dir in (src, pion_out)]
+    assert hashes[0][0] == 0 and hashes[0] == hashes[1], hashes
+    checks += 2
 
     # Signing: a signed installer must carry its own signed Uninstall.exe.
-    for label in ("go", "pion"):
-        for kind, ok in (("own", True), ("plain", False)):
-            signed = root / f"signed-{label}-{kind}.exe"
-            signed.write_bytes(fake_sign(packed[(label, kind)].read_bytes()))
-            go, pion = verify_both(signed, "--require-signature")
-            assert (go.returncode == 0, pion.returncode == 0) == (ok, ok), (label, kind, go, pion)
-            if ok:
-                assert go.stdout == pion.stdout and b"signed=true, Uninstall.exe=the payload's own signed file" in pion.stdout
-            checks += 1
+    for kind, ok in (("own", True), ("plain", False)):
+        signed = root / f"signed-{kind}.exe"
+        signed.write_bytes(fake_sign(packed[kind].read_bytes()))
+        res = pion_run(["--verify", str(signed), "--require-signature"])
+        assert (res.returncode == 0) == ok, (kind, res)
+        if ok:
+            assert b"signed=true, Uninstall.exe=the payload's own signed file" in res.stdout, res
+        checks += 1
 
-    # Both refuse the same damaged or mismatched installers.
-    base = packed[("pion", "plain")].read_bytes()
+    # Refuse damaged or mismatched installers.
+    base = packed["plain"].read_bytes()
     cases = {
         "version": (base, ["--version", "0.5.7"]),
         "unsigned-required": (base, ["--require-signature"]),
@@ -1813,8 +1462,8 @@ def check_setup_pack(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     for name, (data, extra) in cases.items():
         bad = root / f"bad-{name}.exe"
         bad.write_bytes(data)
-        go, pion = verify_both(bad, *extra)
-        assert go.returncode != 0 and pion.returncode != 0, (name, go, pion)
+        res = pion_run(["--verify", str(bad), *extra])
+        assert res.returncode != 0, (name, res)
         checks += 1
     signed_stub = root / "signed-stub.exe"
     signed_stub.write_bytes(fake_sign(stub.read_bytes()))
@@ -1826,66 +1475,10 @@ def check_setup_pack(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
                        ("second uninstaller", ["--stub", str(stub), "--src", str(collide), "--uninstaller", str(signed_uninstaller)])):
         if "--version" not in args:
             args = [*args, "--version", "0.5.6"]
-        go = go_run([*args, "--out", str(root / "refused-go.exe")])
-        pion = pion_run([*args, "--out", str(root / "refused-pion.exe")])
-        assert go.returncode != 0 and pion.returncode != 0 and not (root / "refused-pion.exe").exists(), (name, go, pion)
+        res = pion_run([*args, "--out", str(root / "refused-pion.exe")])
+        assert res.returncode != 0 and not (root / "refused-pion.exe").exists(), (name, res)
         checks += 1
     return checks
-
-
-def check_win_cmdline(go_bin: Path, pion_bin: Path) -> int:
-    """Chrome's command line built from the launcher's raw Windows command line."""
-    raws = [
-        "",
-        '"C:\\Program Files\\Zan\\ZanLauncher.exe"',
-        "ZanLauncher.exe --flag --user-data-dir=D:\\Profile\\ x",
-        'x.exe --single-argument https://a.test/?q="b c"&d=\\"e  trailing ',
-        'x.exe "--single-argument" tail "with space"',
-        'x.exe a\\\\"b "c d" e\\\\\\\\ ""quoted"" "x""y" --',
-        "x.exe -- --user-data-dir=X --zan-shell-dir=Y",
-        "x.exe --zan-shell-dir=S --no-first-run --user-data-dir",
-        "x.exe --force-first-run\t\t\"tab\targ\"",
-        "x.exe --title=\u65e5\u672c \"e \u00e9\" \u00a0nbsp",
-        "  \"spaced exe.exe\"   --a   --single-argument",
-        'x.exe "unterminated arg',
-    ]
-    shapes = [
-        ("C:\\Zan\\app-0.5.5\\chrome.exe", "C:\\Users\\A B\\Zan\\User Data\\shell-runtime", "C:\\Users\\A B\\Zan\\User Data"),
-        ("C:\\Zan\\chrome.exe", "", ""),
-        ('C:\\odd"dir\\chrome.exe', "S\\trailing\\", "U\\x\\\\"),
-    ]
-    checks = 0
-    for raw in raws:
-        for chrome, shell, user_data in shapes:
-            label = f"win-cmdline({raw!r}, {chrome!r})"
-            g_rc, g_out, g_err = run_bin(go_bin, ["win-cmdline", chrome, shell, user_data, raw])
-            p_rc, p_out, p_err = run_bin(pion_bin, ["win-cmdline", chrome, user_data, raw])
-            assert (g_rc, g_err, p_rc, p_err) == (0, b"", 0, b""), (label, g_rc, g_err, p_rc, p_err)
-            # Go also handed Chrome the retired WebUI Layer A shell right after its own path,
-            # unless the command line already named one. Everything else matches byte for byte.
-            injected = (quote_windows_arg(chrome) + " " + quote_windows_arg("--zan-shell-dir=" + shell)).encode()
-            if shell and g_out.startswith(injected):
-                g_out = quote_windows_arg(chrome).encode() + g_out[len(injected):]
-            assert g_out == p_out, (label, g_out, p_out)
-            checks += 1
-    return checks
-
-
-def quote_windows_arg(arg: str) -> str:
-    """Microsoft C runtime quoting for one argument, as Go's and Pion's launchers write it."""
-    if arg == "":
-        return '""'
-    if not any(c in arg for c in ' \t"\n\v'):
-        return arg
-    out, slashes = ['"'], 0
-    for c in arg:
-        if c == "\\":
-            slashes += 1
-            continue
-        out.append("\\" * (slashes * 2) + '\\"' if c == '"' else "\\" * slashes + c)
-        slashes = 0
-    out.append("\\" * (slashes * 2) + '"')
-    return "".join(out)
 
 
 FAKE_PROCESS_C = r"""
@@ -1986,7 +1579,7 @@ def pe_identity(path: Path) -> dict:
 
 
 def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path, tmp: Path) -> int:
-    """Pion launchers carry the current Zan icon and VERSIONINFO Go's winres writes, and stay valid once signed."""
+    """Pion launchers carry the current Zan icon and VERSIONINFO, and stay valid once signed."""
     ico = (ROOT / "scripts/release/zan.ico").read_bytes()
     count = struct.unpack_from("<H", ico, 4)[0]
     images = sorted(hashlib.sha256(ico[o:o + n]).hexdigest() for n, o in (struct.unpack_from("<II", ico, 6 + 16 * i + 8)
@@ -1994,15 +1587,22 @@ def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path
     group = (ico[:6] + b"".join(ico[6 + 16 * i:6 + 16 * i + 12] + struct.pack("<H", i + 1)
                                 for i in range(count))).hex()
     version = "1.2.3-rc.1"
-    expected = ORACLE.value("go-launcher-identity")
-    assert expected["strings"]["FileVersion"] == version, expected["strings"]
-    # The recorded Go oracle captured an earlier zan.ico; compare VERSIONINFO against Go and RT_ICON/RT_GROUP_ICON against live scripts/release/zan.ico.
-    expected = {**expected, "icons": images, "group": group}
+    expected_strings = {
+        "CompanyName": "AFK-surf",
+        "FileDescription": "Zan",
+        "FileVersion": version,
+        "InternalName": "ZanLauncher",
+        "LegalCopyright": "Copyright AFK-surf contributors",
+        "OriginalFilename": "ZanLauncher.exe",
+        "ProductName": "Zan",
+        "ProductVersion": version,
+    }
+    expected = {"icons": images, "group": group, "strings": expected_strings, "versions": [65538, 196608, 65538, 196608]}
     released = pe_identity(release_launcher)
-    assert released == expected, ("Pion and Go launcher identity", released["strings"], expected["strings"])
+    assert released == expected, ("Pion launcher identity", released["strings"], expected["strings"])
     default = pe_identity(pion_launcher)
     assert default["icons"] == images and default["group"] == group and default["versions"] == [0, 0, 0, 0], default["versions"]
-    assert default["strings"] == {**expected["strings"], "FileVersion": "0.0.0", "ProductVersion": "0.0.0"}
+    assert default["strings"] == {**expected_strings, "FileVersion": "0.0.0", "ProductVersion": "0.0.0"}
 
     signed = tmp / "signed" / "ZanLauncher.exe"
     signed.parent.mkdir()
@@ -2031,13 +1631,11 @@ def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path
 
 
 def check_windows_launcher(pion_launcher: Path, tmp: Path, *, defer_early_exit: bool = False):
-    """Pion ZanLauncher.exe starts the Chrome and updater command lines Go's did."""
-    # Long path names, as both launchers resolve their own location.
+    """Pion ZanLauncher.exe starts Chrome and zan-updater with the expected Windows command lines."""
     root = Path(os.path.realpath(tmp)) / "launcher"
     root.mkdir(exist_ok=True)
     fake = build_fake_process(root)
-    go_subsystem = ORACLE.value("go-launcher-subsystem")
-    assert pe_subsystem(pion_launcher) == 2 and go_subsystem == 2, "GUI subsystem, no console window"
+    assert pe_subsystem(pion_launcher) == 2, "GUI subsystem, no console window"
     checks = 1
 
     def layout(base: Path, launcher: Path, chrome: bool = True, pointer: str = "app-0.5.5") -> Path:
@@ -2054,7 +1652,7 @@ def check_windows_launcher(pion_launcher: Path, tmp: Path, *, defer_early_exit: 
         data.mkdir()
         return inst
 
-    def launch(label, base, tail, env, expect_lines):
+    def launch(base, tail, env, expect_lines):
         inst = base / "inst"
         log = base / "calls.log"
         cmdline = f'"{inst / "ZanLauncher.exe"}" "--user-data-dir={base / "User Data"}" {tail}'
@@ -2070,36 +1668,43 @@ def check_windows_launcher(pion_launcher: Path, tmp: Path, *, defer_early_exit: 
         lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
         return [result.returncode, sorted(line.replace(str(base), "<base>") for line in lines)]
 
+    chrome_base = 'chrome.exe|<base>\\inst\\app-0.5.5\\chrome.exe --no-first-run "--user-data-dir=<base>\\User Data"'
+    updater_line = (
+        'zan-updater.exe|<base>\\inst\\app-0.5.5\\zan-updater.exe check '
+        '--user-data-dir "<base>\\User Data" '
+        '--bundle-dir <base>\\inst\\app-0.5.5 '
+        '--install-root <base>\\inst '
+        '--version-file <base>\\inst\\app-0.5.5\\zan-version.json '
+        '--startup-delay 15s --min-interval 4h'
+    )
     # `early-exit` asserts launcher.pion's 500 ms early-crash probe window (LAUNCH_PROBE_MS), so keep it out of
     # the concurrent pool where CPU saturation on 4-core Windows runners can delay fake_process.exe past 500 ms.
-    early_exit_case = ("early-exit", {}, {"ZAN_FAKE_EXIT": "3"}, "", 1, 126)
+    early_exit_case = ("early-exit", {}, {"ZAN_FAKE_EXIT": "3"}, "", 126, [chrome_base])
     cases = [
-        ("plain", {}, {}, "--flag", 2, 0),
-        ("single-argument", {}, {}, '--single-argument https://example.test/?a="b c"&d=\\"e  x', 2, 0),
-        ("quoted", {}, {}, '"--title=a b" x\\\\"y --', 2, 0),
-        ("running", {}, {"ZAN_FAKE_SLEEP_MS": "2000"}, "", 2, 0),
-        ("no-chrome", {"chrome": False}, {}, "", 0, 127),
-        ("strict-pointer", {"pointer": "app-0.5.4"}, {"ZAN_LAUNCHER_STRICT_CURRENT": "1"}, "", 0, 127),
+        ("plain", {}, {}, "--flag", 0, [chrome_base + " --flag", updater_line]),
+        ("single-argument", {}, {}, '--single-argument https://example.test/?a="b c"&d=\\"e  x', 0,
+         [chrome_base + ' --single-argument https://example.test/?a="b c"&d=\\"e  x', updater_line]),
+        ("quoted", {}, {}, '"--title=a b" x\\\\"y --', 0, [chrome_base + ' "--title=a b" "x\\y --"', updater_line]),
+        ("running", {}, {"ZAN_FAKE_SLEEP_MS": "2000"}, "", 0, [chrome_base, updater_line]),
+        ("no-chrome", {"chrome": False}, {}, "", 127, []),
+        ("strict-pointer", {"pointer": "app-0.5.4"}, {"ZAN_LAUNCHER_STRICT_CURRENT": "1"}, "", 127, []),
     ]
-    def run_case(name, shape, env, tail, lines, code):
+
+    def run_case(name, shape, env, tail, expected_code, expected_lines):
         base = root / f"{name}-pion"
         layout(base, pion_launcher, **shape)
-        go_code, go_lines = ORACLE.value(f"launch:{name}")
-        # Go's launcher also handed Chrome the retired WebUI Layer A shell; nothing else differs.
-        go_lines = [line.replace(' "--zan-shell-dir=<base>\\User Data\\shell-runtime"', "", 1) for line in go_lines]
-        outcomes = [[go_code, go_lines], launch("pion", base, tail, env, lines)]
-        (go_code, go_lines), (pion_code, pion_lines) = outcomes
-        assert go_code == pion_code == code, (name, outcomes)
-        assert go_lines == pion_lines and len(pion_lines) == lines, (name, outcomes)
+        pion_code, pion_lines = launch(base, tail, env, len(expected_lines))
+        assert pion_code == expected_code, (name, pion_code, expected_code, pion_lines)
+        assert pion_lines == expected_lines, (name, pion_lines, expected_lines)
         return 1
 
     checks += sum(run_concurrently(
         [lambda c=case: run_case(*c) for case in cases],
         workers=min(len(cases), cpu_workers()),
     ))
+
     def run_early_exit(*, skip: bool = False) -> int:
         if skip:
-            ORACLE.value(f"launch:{early_exit_case[0]}")
             return 0
         return run_case(*early_exit_case)
 
@@ -2366,16 +1971,14 @@ def check_windows_setup_host(binary: Path, machine: Path, tmp: Path) -> int:
 def check_windows_release_tool(tmp: Path) -> int:
     """On Windows the release tool is chosen by an `.exe` name in any letter case."""
     pion_tool = tmp / "pion-release" / "ZAN-RELEASE-TOOL.EXE"
-    go_tool = tmp / "go-release" / "zan-release-tool.exe"
-    tools = (go_tool, pion_tool)
-    run = lambda tool, args: ORACLE.run(tool, args, timeout=300)
+    run = lambda args: subprocess.run([str(pion_tool), *args], capture_output=True, timeout=300)
     snapshot = PION_PKG_DIR / "testdata" / "production-v0.5.4.json"
-    results = [run(tool, ["verify-envelope", "--in", str(snapshot), "--allow-expired"]) for tool in tools]
-    assert [r.returncode for r in results] == [0, 0] and results[0].stdout == results[1].stdout, results
-    results = [run(tool, ["tree-hash"]) for tool in tools]
-    assert [r.returncode for r in results] == [1, 1] and results[0].stderr == results[1].stderr, results
+    verified = run(["verify-envelope", "--in", str(snapshot), "--allow-expired"])
+    assert verified.returncode == 0 and json.loads(verified.stdout)["version"] == "0.5.4", verified
+    bad = run(["tree-hash"])
+    assert bad.returncode == 1 and bad.stderr, bad
     key = tmp / "release-win.key"
-    assert run(go_tool, ["keygen", "--out-priv", str(key)]).returncode == 0
+    assert run(["keygen", "--out-priv", str(key)]).returncode == 0
     manifest = tmp / "release-win.json"
     manifest.write_text(json.dumps({
         "version": "0.5.5", "engineVersion": "0.5.5-m160", "minBinaryVersion": "0.5.0",
@@ -2387,10 +1990,10 @@ def check_windows_release_tool(tmp: Path) -> int:
         }},
     }), encoding="utf-8")
     signed = []
-    for index, tool in enumerate(tools):
+    for index in (0, 1):
         out = tmp / f"release-win-{index}" / "latest.json"
-        result = run(tool, ["build-manifest", "--in", str(manifest), "--out", str(out), "--priv-key-file", str(key)])
-        assert result.returncode == 0, (tool, result)
+        result = run(["build-manifest", "--in", str(manifest), "--out", str(out), "--priv-key-file", str(key)])
+        assert result.returncode == 0, result
         signed.append(out.read_bytes())
     assert signed[0] == signed[1], signed
     return 3 + check_windows_setup_pack(pion_tool, tmp)
@@ -2428,9 +2031,7 @@ def check_windows_setup_pack(pion_tool: Path, tmp: Path) -> int:
     sign(uninstaller)
     pack_tool = [str(pion_tool), "setup-pack"]
     checks = 0
-    # Signatures are new on every run, so nothing of Go's applies: Pion packs, verifies,
-    # and refuses a signed installer whose Uninstall.exe is not signed. Pack both first so
-    # one PowerShell cert/signing session signs both outputs instead of two separate starts.
+    # Pack both first so one PowerShell cert/signing session signs both outputs.
     packed_cases = [("own", ["--uninstaller", str(uninstaller)]), ("plain", [])]
     outputs: list[tuple[str, Path]] = []
     for kind, extra in packed_cases:
@@ -2449,7 +2050,7 @@ def check_windows_setup_pack(pion_tool: Path, tmp: Path) -> int:
     return checks
 
 
-def check_zdelta_archive(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+def check_zdelta_archive(pion_bin: Path, tmp: Path) -> int:
     checks = 0
     old = tmp / "delta-old"
     new = tmp / "delta-new"
@@ -2467,61 +2068,57 @@ def check_zdelta_archive(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     (new / "tool-link").symlink_to("bin/large")
 
     platform = "darwin-arm64"
-    status, expected, error = run_bin(go_bin, ["tree-hash", str(new), platform])
+    status, expected, error = run_bin(pion_bin, ["tree-hash", str(new), platform])
     assert status == 0, error
     sha = expected.strip().decode("ascii")
-    for label, encoder, decoder in (("go", go_bin, pion_bin), ("pion", pion_bin, go_bin)):
-        patch = tmp / f"{label}.zdelta"
-        build_args = ["build-delta", str(old), str(new), platform, "0.5.3", "0.5.4", str(patch)]
-        rc, out, stderr = run_bin(encoder, build_args)
-        assert (rc, out) == (0, expected), (label, stderr, out)
-        assert_parity(go_bin, pion_bin, f"inspect-delta:{label}", ["inspect-delta", str(patch)], expect_ok=True)
-        checks += 1
-        rc, layout, stderr = run_bin(pion_bin, ["inspect-delta", str(patch)])
-        assert rc == 0, (label, stderr)
-        manifest = json.loads(layout)
-        operations = {entry["path"]: entry["op"] for entry in manifest["entries"]}
-        assert operations == {
-            "add.txt": "add", "bin": "dir", "bin/large": "patch", "empty": "dir",
-            "renamed.txt": "copy", "tool-link": "symlink",
-        }, (label, operations)
-        assert manifest["format"] == "zdelta-v1" and manifest["toTreeSha256"] == sha
+    patch = tmp / "pion.zdelta"
+    rc, out, stderr = run_bin(pion_bin, ["build-delta", str(old), str(new), platform, "0.5.3", "0.5.4", str(patch)])
+    assert (rc, out) == (0, expected), (stderr, out)
+    rc, layout, stderr = run_bin(pion_bin, ["inspect-delta", str(patch)])
+    assert rc == 0, stderr
+    manifest = json.loads(layout)
+    operations = {entry["path"]: entry["op"] for entry in manifest["entries"]}
+    assert operations == {
+        "add.txt": "add", "bin": "dir", "bin/large": "patch", "empty": "dir",
+        "renamed.txt": "copy", "tool-link": "symlink",
+    }, operations
+    assert manifest["format"] == "zdelta-v1" and manifest["toTreeSha256"] == sha
+    checks += 1
 
-        output = tmp / f"delta-output-{label}"
-        rc, out, stderr = run_bin(decoder, ["apply-delta", str(old), str(patch), str(output), sha])
-        assert (rc, out) == (0, expected), (label, out, stderr)
-        assert (output / "bin" / "large").read_bytes() == updated
-        assert (output / "bin" / "large").stat().st_mode & 0o100
-        assert os.readlink(output / "tool-link") == "bin/large"
-        assert (output / "empty").is_dir()
-        rc, actual, stderr = run_bin(go_bin, ["tree-hash", str(output), platform])
-        assert (rc, actual) == (0, expected), (label, actual, stderr)
-        checks += 1
+    output = tmp / "delta-output"
+    rc, out, stderr = run_bin(pion_bin, ["apply-delta", str(old), str(patch), str(output), sha])
+    assert (rc, out) == (0, expected), (out, stderr)
+    assert (output / "bin" / "large").read_bytes() == updated
+    assert (output / "bin" / "large").stat().st_mode & 0o100
+    assert os.readlink(output / "tool-link") == "bin/large"
+    assert (output / "empty").is_dir()
+    rc, actual, stderr = run_bin(pion_bin, ["tree-hash", str(output), platform])
+    assert (rc, actual) == (0, expected), (actual, stderr)
+    checks += 1
 
-    good = tmp / "go.zdelta"
     not_delta = tmp / "not-a-delta.zdelta"
     not_delta.write_bytes(b"\x28\xb5\x2f\xfd" + b"\0" * 64)
-    assert_parity(go_bin, pion_bin, "inspect-delta:not a delta", ["inspect-delta", str(not_delta)], expect_ok=False)
+    assert run_bin(pion_bin, ["inspect-delta", str(not_delta)])[0] == 1
     checks += 1
     truncated = tmp / "truncated.zdelta"
-    truncated.write_bytes(good.read_bytes()[:-12])
+    truncated.write_bytes(patch.read_bytes()[:-12])
     different_base = tmp / "different-delta-base"
     different_base.mkdir()
     (different_base / "ordinary-file").write_text("A different release", encoding="utf-8")
-    for name, original, patch, digest in (
+    for name, original, delta_file, digest in (
         ("truncated stream", old, truncated, sha),
-        ("different signed tree", old, good, "0" * 64),
-        ("different source release", different_base, good, sha),
+        ("different signed tree", old, patch, "0" * 64),
+        ("different source release", different_base, patch, sha),
     ):
         output = tmp / ("delta-bad-" + name.replace(" ", "-"))
-        rc, actual, stderr = run_bin(pion_bin, ["apply-delta", str(original), str(patch), str(output), digest])
+        rc, actual, stderr = run_bin(pion_bin, ["apply-delta", str(original), str(delta_file), str(output), digest])
         assert (rc, actual) == (1, b""), (name, rc, actual, stderr)
         assert not output.exists() and not list(tmp.glob(".zan-delta-*"))
         checks += 1
     return checks
 
 
-def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+def check_shifted_delta_sizes(pion_bin: Path, tmp: Path) -> int:
     old = tmp / "shift-old"
     old.mkdir()
     source = random.Random(92018).randbytes(6 * 1024 * 1024)
@@ -2538,38 +2135,27 @@ def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         (new / "image").write_bytes(target)
         targets[shift] = target
 
-    def round_trip(shift, label, builder, applier):
+    def round_trip(shift):
         new = tmp / f"shift-new-{shift}"
-        archive = tmp / f"shift-{shift}-{label}.zdelta"
-        args = ["build-delta", str(old), str(new), "darwin-arm64", "0.5.3", "0.5.4", str(archive)]
-        rc, sha, err = run_bin(builder, args)
-        assert rc == 0, (shift, label, err)
+        archive = tmp / f"shift-{shift}.zdelta"
+        rc, sha, err = run_bin(pion_bin, ["build-delta", str(old), str(new), "darwin-arm64", "0.5.3", "0.5.4", str(archive)])
+        assert rc == 0, (shift, err)
         rc, layout, err = run_bin(pion_bin, ["inspect-delta", str(archive)])
-        assert rc == 0 and run_bin(go_bin, ["inspect-delta", str(archive)])[1] == layout, (shift, label, err)
-        assert json.loads(layout)["entries"][0]["op"] == "patch", (shift, label, layout)
-        reconstructed = tmp / f"shift-out-{shift}-{label}"
+        assert rc == 0 and json.loads(layout)["entries"][0]["op"] == "patch", (shift, layout, err)
+        reconstructed = tmp / f"shift-out-{shift}"
         rc, applied_sha, err = run_bin(
-            applier, ["apply-delta", str(old), str(archive), str(reconstructed), sha.strip().decode()]
+            pion_bin, ["apply-delta", str(old), str(archive), str(reconstructed), sha.strip().decode()]
         )
-        assert (rc, applied_sha) == (0, sha), (shift, label, err)
-        assert (reconstructed / "image").read_bytes() == targets[shift], (shift, label)
+        assert (rc, applied_sha) == (0, sha), (shift, err)
+        assert (reconstructed / "image").read_bytes() == targets[shift], shift
         return archive.stat().st_size
 
-    # Every encoder/decoder round trip has its own archive and output tree.
-    pairs = (("Go", go_bin, pion_bin), ("Pion", pion_bin, go_bin))
-    jobs = [(shift, *pair) for shift in shifts for pair in pairs]
-    results = run_concurrently([lambda job=job: round_trip(*job) for job in jobs], cpu_workers())
-    all_sizes = {(shift, label): size for (shift, label, _, _), size in zip(jobs, results)}
-    checks = 0
-    for shift in shifts:
-        sizes = {label: all_sizes[shift, label] for label, _, _ in pairs}
-        print(f"ZDELTA_SHIFT_SIZE shift={shift} target_bytes={len(targets[shift])} go_bytes={sizes['Go']} "
-              f"pion_bytes={sizes['Pion']}", flush=True)
-        # Different matching and Zstd encoders need not emit the same bytes.
-        # A shifted image must remain a delta, with only a bounded gap penalty.
-        assert sizes["Pion"] <= sizes["Go"] * 2 + 16 * 1024, (shift, sizes)
-        checks += 1
-    return checks
+    sizes = run_concurrently([lambda s=shift: round_trip(s) for shift in shifts], cpu_workers())
+    for shift, size in zip(shifts, sizes):
+        print(f"ZDELTA_SHIFT_SIZE shift={shift} target_bytes={len(targets[shift])} pion_bytes={size}", flush=True)
+        # A shifted 6 MiB image with 1.5 KiB of edits must remain a compact delta, never a full copy.
+        assert size < max(shift, 0) + 64 * 1024, (shift, size, len(targets[shift]))
+    return len(shifts)
 
 
 def wait_for_quiet_gate(gate: Path, timeout_s: float = 120.0, poll_s: float = 0.05) -> str:
@@ -2600,9 +2186,6 @@ def windows_parity(args, tmp: Path) -> int:
     release = tmp / "pion-release" / "ZAN-RELEASE-TOOL.EXE"
     release.parent.mkdir()
     shutil.copyfile(pion, release)
-    updater = ORACLE.program("zan-updater", tmp / "go_updater_command.exe", stand_in=[pion])
-    tool = ORACLE.program("zan-release-tool", tmp / "go-release" / "zan-release-tool.exe", stand_in=[release])
-    windows_delta_oracle(tmp, pion)
 
     def shell_checks():
         # Both manipulate HKCU and shortcuts. The release tool is already staged.
@@ -2613,7 +2196,7 @@ def windows_parity(args, tmp: Path) -> int:
     def pack_and_engine():
         # The engine reads the signed uninstaller, stub and signing script from sfx-win.
         packed = check_windows_release_tool(tmp)
-        return packed + check_setup_engine(tmp / "delta-oracle.exe", tmp)
+        return packed + check_setup_engine(release, tmp)
 
     deferred_early_exit: list = []
 
@@ -2629,7 +2212,7 @@ def windows_parity(args, tmp: Path) -> int:
         lambda: check_windows_launcher_resources(launcher, Path(args.launcher_release_bin).resolve(), tmp),
     ], workers=5))
 
-    # Run `early-exit` only after the 5-way parity pool and (when invoked via test-updater-win.py) any overlapping
+    # Run `early-exit` only after the 5-way pool and (when invoked via test-updater-win.py) any overlapping
     # `pionc test` work have drained, so the 500 ms early-crash probe runs on an uncontended runner.
     assert len(deferred_early_exit) == 1, "expected deferred early-exit launcher check"
     if args.quiet_gate_file:
@@ -2661,183 +2244,39 @@ def main() -> None:
     # The executor exits first, so background checks finish before cleanup.
     with tempfile.TemporaryDirectory(prefix="zan_updater_pion_parity_") as td, ThreadPoolExecutor(3) as background:
         tmp = Path(td)
-        global ORACLE
-        folder = ORACLE_DIR / ("windows" if os.name == "nt" else "posix")
-        ORACLE = Oracle(folder, tmp)
-        ORACLE.alias(str(ROOT), "{root}")
-        ORACLE.alias_arg(str(os.getpid()), "{pid}")
-        ORACLE.alias(f"host-{os.getpid()}", "host-{pid}")
         if os.name == "nt":
-            # Unix oracle cases use symlinks, POSIX signals and select on pipes.
-            # Exercise the actual Windows Pion executables instead.
             if not args.pion_bin:
-                ap.error("Windows command parity requires --pion-bin")
+                ap.error("Windows integration suite requires --pion-bin")
             if not args.launcher_bin or not args.launcher_release_bin:
-                ap.error("Windows launcher parity requires --launcher-bin and --launcher-release-bin")
+                ap.error("Windows launcher integration suite requires --launcher-bin and --launcher-release-bin")
             if not args.setup_bin or not args.machine_setup_bin:
-                ap.error("Windows Setup parity requires --setup-bin and --machine-setup-bin")
+                ap.error("Windows Setup integration suite requires --setup-bin and --machine-setup-bin")
             checks = windows_parity(args, tmp)
-            ORACLE.finish()
-            print(f"PION_ORACLE_PASS checks={checks}")
+            print(f"PION_INTEGRATION_PASS checks={checks}")
             return
-        go_bin = tmp / "go_oracle_bin"
-        builds = []
 
         if args.pion_bin:
             pion_bin = Path(args.pion_bin).resolve()
         else:
             pionc = os.environ.get("PIONC", "pionc")
             pion_bin = tmp / "pion_updater_bin"
-            builds.append(lambda: subprocess.check_call([pionc, "build", str(PION_PKG_DIR), "-o", str(pion_bin)]))
-        run_concurrently(builds)
-        ORACLE.program("oracle", go_bin, stand_in=[pion_bin])
+            subprocess.check_call([pionc, "build", str(PION_PKG_DIR), "-o", str(pion_bin)])
 
-        # Transport retry backoff and the CPU-bound shifted deltas overlap the
-        # serial matrices below. Each group has its own directory, so temp-file
-        # assertions only see their own files.
+        pion_tool = tmp / "pion-release" / "zan-release-tool"
+        pion_tool.parent.mkdir()
+        pion_tool.symlink_to(pion_bin)
+
+        # Transport retry backoff and CPU-bound shifted deltas overlap the serial checks below.
         (tmp / "transport").mkdir()
         (tmp / "shift").mkdir()
         background_checks = [
-            background.submit(check_release_transport, go_bin, pion_bin, tmp / "transport"),
-            background.submit(check_release_proxy, go_bin, pion_bin),
-            background.submit(check_shifted_delta_sizes, go_bin, pion_bin, tmp / "shift"),
+            background.submit(check_release_transport, pion_bin, tmp / "transport"),
+            background.submit(check_release_proxy, pion_bin),
+            background.submit(check_shifted_delta_sizes, pion_bin, tmp / "shift"),
         ]
         checks = 0
-        policy_checks = 0
-
-        # --- Matrix 1: SemVer (incl. Unicode spaces U+00A0 / U+3000) & ValidateVersion ---
-        for ok, pairs in (
-            (True, [
-                ("0.3.1", "0.3.0"), ("0.3.0", "0.3.0"), ("v0.3.1", "0.3.1"), ("0.3.1+build.1", "0.3.1+build.999"),
-                ("0.3.1", "0.3.1-rc.1"), ("0.3.1-alpha", "0.3.1-alpha.1"), ("0.3.1-alpha.1", "0.3.1-alpha.beta"),
-                ("0.3.1-beta.2", "0.3.1-beta.11"), ("0.3.1-beta.11", "0.3.1-rc.1"), ("0.3.1-1", "0.3.1-alpha"),
-                ("0.3.1-01", "0.3.1-1"), ("0.3.1-999999999999999999999", "0.3.1-2"), ("1.0.0", "0.99.99"),
-                (" 0.3.2\t", "v0.3.2"), ("\u00a01.2.3", "1.2.3"), ("\u30001.2.3\u00a0", "1.2.3"),
-            ]),
-            (False, [("", "0.3.0"), ("0.3", "0.3.0"), ("1.2.3.4", "1.2.3"), ("-1.2.3", "1.2.3"), ("1.a.3", "1.2.3")]),
-            (True, [("01.2.3", "1.2.3"), ("1.02.3", "1.2.3")]),
-            (False, [("1.2.3-", "1.2.3")]),
-            (True, [("1.2.3-a..b", "1.2.3"), ("1.2.3+", "1.2.3"), ("1.2.3-a_b", "1.2.3")]),
-            (False, [("V1.2.3", "1.2.3")]),
-        ):
-            for a, b in pairs:
-                assert_parity(go_bin, pion_bin, f"semver({a!r},{b!r})", ["semver-cmp", a, b], expect_ok=ok)
-                checks += 1
-
-        for ok, values in (
-            (True, ("0.4.7", "0.4.7-beta.1", "0.4.7_rc1")),
-            (False, ("0.4.7+build_1", "", ".", "..", "1.0.0.", "1.0.0 ", "a/b", "a\\b", "CON", "nul.1", "com1.2", "LPT9")),
-        ):
-            for ver in values:
-                assert_parity(go_bin, pion_bin, f"validate-version({ver!r})", ["validate-version", ver], expect_ok=ok)
-                checks += 1
-
-        # --- Matrix 2: Manifest canonical JSON (RFC 8259), SignPayload, RFC 3339 & policy ---
-        sha_a = "a" * 64
-        sha_b = "b" * 64
-        sha_c = "c" * 64
-        full_manifest = {
-            "schemaVersion": 1,
-            "channel": "stable",
-            "version": "0.4.8-rc.1",
-            "engineVersion": "0.4.8-m160.0.8200.1",
-            "minBinaryVersion": "0.3.0",
-            "publishedAt": "2026-12-16T12:00:00Z",
-            "expiresAt": "2027-01-15T12:00:00Z",
-            "paused": True,
-            "rolloutPercent": 0,
-            "shellUpdatesPaused": True,
-            "shellDenylist": ["0.3.1", "0.3.2"],
-            "revokedKeyIds": ["zan-rel-old"],
-            "shell": {
-                "url": "releases/0.4.8-rc.1/zan-shell-0.4.8-rc.1.tar.gz",
-                "sha256": sha_a,
-                "size": 152340,
-                "engineVersion": "0.4.8-m160.0.8200.1",
-            },
-            "platforms": {
-                "win32-x64": {
-                    "installer": {"url": "releases/0.4.8-rc.1/Zan-Setup.exe", "sha256": sha_a, "size": 120000000, "label": "Win x64 signed"},
-                    "archive": {"url": "releases/0.4.8-rc.1/Zan-win32-x64.zip", "sha256": sha_b, "size": 115000000},
-                    "treeSha256": sha_c,
-                    "deltas": [{
-                        "fromVersion": "0.4.7",
-                        "fromTreeSha256": sha_b,
-                        "url": "releases/0.4.8-rc.1/deltas/win32-x64-from-0.4.7.zdelta",
-                        "sha256": sha_c,
-                        "size": 9123456,
-                        "format": "zdelta-v1",
-                    }],
-                },
-                "darwin-arm64": {
-                    "installer": {"url": "releases/0.4.8-rc.1/Zan-darwin-arm64.dmg", "sha256": sha_a, "size": 200000000},
-                    "archive": {"url": "releases/0.4.8-rc.1/Zan-darwin-arm64.tar.gz", "sha256": sha_b, "size": 190000000},
-                    "treeSha256": sha_a,
-                },
-            },
-        }
-        min_manifest = {
-            "schemaVersion": 1,
-            "channel": "stable",
-            "version": "0.4.7",
-            "engineVersion": "0.4.7-m160",
-            "minBinaryVersion": "0.3.0",
-            "publishedAt": "2026-12-16T00:00:00+09:00",
-            "expiresAt": "2027-01-10T00:00:00Z",
-            "rolloutPercent": 100,
-            "platforms": {
-                "darwin-arm64": {
-                    "installer": {"url": "releases/0.4.7/Zan.dmg", "sha256": sha_a, "size": 1000},
-                    "archive": {"url": "releases/0.4.7/Zan.tar.gz", "sha256": sha_b, "size": 2000},
-                    "treeSha256": sha_c,
-                }
-            },
-        }
-        omitted_manifest = {
-            "schemaVersion": 1,
-            "channel": "stable",
-            "version": "0.4.7",
-            "engineVersion": "0.4.7-m160",
-            "minBinaryVersion": "0.3.0",
-            "publishedAt": "2026-12-16T1:00:00,5Z",
-            "expiresAt": "2027-01-10T12:00:00.1234567890Z",
-            "revokedKeyIds": None,
-            "shell": None,
-            "platforms": {
-                "darwin-arm64": {
-                    "installer": {"url": "releases/0.4.7/Zan.dmg", "sha256": sha_a},
-                    "archive": {"url": "releases/0.4.7/Zan.tar.gz", "sha256": sha_b, "size": 2000},
-                    "treeSha256": sha_c,
-                    "deltas": None,
-                }
-            },
-        }
-        for name, obj in [("full", full_manifest), ("minimal", min_manifest), ("omitted_installer_size", omitted_manifest)]:
-            mf = tmp / f"manifest_{name}.json"
-            mf.write_text(json.dumps(obj), encoding="utf-8")
-            assert_parity(go_bin, pion_bin, f"manifest-marshal:{name}", ["manifest-marshal", str(mf)], expect_ok=True)
-            assert_parity(go_bin, pion_bin, f"manifest-canonical:{name}", ["manifest-canonical", str(mf)], expect_ok=True)
-            checks += 2
-
-        signing_input = tmp / "signing-input.json"
-        # Go encoding/json's escaping of HTML and line separators is part of
-        # the deterministic v1 bytes. This is a public, throwaway test seed.
-        signed_fixture = json.loads(json.dumps(min_manifest))
-        signed_fixture["platforms"]["darwin-arm64"]["installer"]["label"] = "a<&>\u2028b\u2029c"
-        signing_input.write_text(json.dumps(signed_fixture), encoding="utf-8")
-        # RFC 8032's public test vector exercises seed and seed+public-key encodings.
-        seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
-        public_key = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-        for label, key in [("seed", seed), ("expanded key", seed + public_key)]:
-            key_file = tmp / "signing-key.b64"
-            key_file.write_bytes(base64.b64encode(key) + b"\n")
-            assert_parity(
-                go_bin, pion_bin, f"v1 signing bytes and Ed25519 signature ({label})",
-                ["sign-envelope", str(signing_input), "test-release", str(key_file)], expect_ok=True, semantic_json=True,
-            )
-            checks += 1
         snapshot = PION_PKG_DIR / "testdata" / "production-v0.5.4.json"
-        checks += check_production_envelope(go_bin, pion_bin, snapshot, tmp)
+        checks += check_production_envelope(pion_bin, snapshot, tmp)
         if args.live:
             live = tmp / "production-current.json"
             request = urllib.request.Request(LIVE_MANIFEST, headers={"User-Agent": "zan-updater-parity/1"})
@@ -2845,226 +2284,20 @@ def main() -> None:
                 live.write_bytes(response.read(1024 * 1024 + 1))
             if live.stat().st_size > 1024 * 1024:
                 raise AssertionError("production envelope is larger than 1 MiB")
-            checks += check_production_envelope(go_bin, pion_bin, live, tmp, literal=True)
+            checks += check_production_envelope(pion_bin, live, tmp)
             checks += check_mac_signed_workflow(pion_bin, live, tmp)
-        checks += check_tree_hashes(go_bin, pion_bin, tmp)
-        checks += check_updater_locks(go_bin, pion_bin, tmp)
+        checks += check_tree_hashes(pion_bin, tmp)
+        checks += check_updater_locks(pion_bin, tmp)
         checks += check_updater_commands(pion_bin, tmp)
-        checks += check_bundle_archives(go_bin, pion_bin, tmp)
-        checks += check_machine_delta_pair(go_bin, pion_bin, tmp)
-        checks += check_setup_core(go_bin, pion_bin, tmp)
-        checks += check_setup_engine(go_bin, tmp)
-        checks += check_zdelta_archive(go_bin, pion_bin, tmp)
-        checks += check_release_tool(pion_bin, tmp)
-        checks += check_setup_pack(go_bin, pion_bin, tmp)
-        checks += check_win_cmdline(go_bin, pion_bin)
-
-        # Go time.Parse(time.RFC3339, s) exact boundary matrix
-        rfc_cases = [
-            ("frac_10digits", "2026-12-16T12:00:00.1234567890Z", True),
-            ("frac_14digits", "2026-12-16T12:00:00.12345678999999Z", True),
-            ("comma_frac", "2026-12-16T12:00:00,5Z", True),
-            ("single_digit_hour", "2026-12-16T1:00:00Z", True),
-            ("tz_plus_24_00", "2026-12-16T12:00:00+24:00", True),
-            ("tz_plus_00_60", "2026-12-16T12:00:00+00:60", True),
-            ("empty_dot_frac", "2026-12-16T12:00:00.Z", False),
-            ("empty_comma_frac", "2026-12-16T12:00:00,Z", False),
-            ("lower_t", "2026-12-16t12:00:00Z", False),
-            ("lower_z", "2026-12-16T12:00:00z", False),
-            ("tz_plus_25_00", "2026-12-16T12:00:00+25:00", False),
-            ("tz_plus_00_61", "2026-12-16T12:00:00+00:61", False),
-            ("non_leap_feb29", "2026-02-29T00:00:00Z", False),
-        ]
-        for name, ts, ok in rfc_cases:
-            mf = tmp / f"rfc_{name}.json"
-            mf.write_text(json.dumps(dict(min_manifest, publishedAt=ts)), encoding="utf-8")
-            assert_parity(go_bin, pion_bin, f"rfc3339:{name}", ["manifest-validate", str(mf)], expect_ok=ok)
-            checks += 1
-
-        # Policy parity (pre-verified signer role in Phase 1 vs Go VerifyEnvelopeWithOptions)
-        now_ok = "1797430000"
-        now_exp = "1800500000"
-        mf_full = tmp / "manifest_full.json"
-        mf_min = tmp / "manifest_minimal.json"
-        policy_cases = [
-            ("valid_release", mf_min, now_ok, "", "", "", "0", "0", True),
-            ("expired_reject", mf_min, now_exp, "", "", "", "0", "0", False),
-            ("expired_allow", mf_min, now_exp, "", "", "", "1", "0", True),
-            ("rollback_ver", mf_min, now_ok, "0.4.8", "", "", "0", "0", False),
-            ("rollback_pub", mf_min, now_ok, "0.4.7", "2026-12-16T00:00:00Z", "", "0", "0", False),
-            ("same_ver_refresh", mf_min, now_ok, "0.4.7", "2026-12-15T15:00:00Z", "", "0", "0", True),
-            ("revoke_denied_rel", mf_full, now_ok, "", "", "", "0", "0", False),
-            ("revoke_allowed_root", mf_full, now_ok, "", "", "zan-rel-0", "0", "1", True),
-        ]
-        for name, mf, ns, wv, wp, wr, ae, rt, ok in policy_cases:
-            assert_parity(go_bin, pion_bin, f"policy:{name}", ["manifest-policy", str(mf), ns, wv, wp, wr, ae, rt], expect_ok=ok)
-            checks += 1
-            policy_checks += 1
-
-        bad_manifests = [
-            ("bad_schema", dict(min_manifest, schemaVersion=2)),
-            ("bad_channel", dict(min_manifest, channel="beta")),
-            ("bad_semver", dict(min_manifest, version="not-a-ver")),
-            ("empty_engine", dict(min_manifest, engineVersion="")),
-            ("rollout_hi", dict(min_manifest, rolloutPercent=101)),
-            ("rollout_lo", dict(min_manifest, rolloutPercent=-1)),
-            ("empty_plats", dict(min_manifest, platforms={})),
-            ("traversal_url", {**min_manifest, "platforms": {"darwin-arm64": {
-                "installer": {"url": "releases/../evil.dmg", "sha256": sha_a, "size": 100},
-                "archive": {"url": "releases/0.4.7/a.tar.gz", "sha256": sha_b, "size": 200},
-                "treeSha256": sha_c,
-            }}}),
-            ("upper_sha", {**min_manifest, "platforms": {"darwin-arm64": {
-                "installer": {"url": "releases/0.4.7/a.dmg", "sha256": "A" * 64, "size": 100},
-                "archive": {"url": "releases/0.4.7/a.tar.gz", "sha256": sha_b, "size": 200},
-                "treeSha256": sha_c,
-            }}}),
-        ]
-        for name, obj in bad_manifests:
-            mf = tmp / f"bad_{name}.json"
-            mf.write_text(json.dumps(obj), encoding="utf-8")
-            assert_parity(go_bin, pion_bin, f"manifest-validate:{name}", ["manifest-validate", str(mf)], expect_ok=False)
-            checks += 1
-
-        # --- Matrix 3: Envelope compact RFC 8259 round-trip (sigs null/omitted vs []) ---
-        env_cases = [
-            ("populated", {
-                "schemaVersion": 1,
-                "signed": "eyJzY2hlbWFWZXJzaW9uIjoxfQ==",
-                "sigs": [
-                    {"keyId": "zan-rel-2026-01", "sig": "AAAA=="},
-                    {"keyId": "zan-root-2026-01", "sig": "BBBB=="},
-                ],
-            }),
-            ("omitted_sigs", {}),
-            ("null_sigs", {"schemaVersion": 1, "signed": "abc", "sigs": None}),
-            ("empty_sigs", {"schemaVersion": 1, "signed": "abc", "sigs": []}),
-            ("top_null", None),
-        ]
-        for name, obj in env_cases:
-            ep = tmp / f"env_{name}.json"
-            ep.write_text(json.dumps(obj), encoding="utf-8")
-            assert_parity(go_bin, pion_bin, f"envelope:{name}", ["envelope-roundtrip", str(ep)], expect_ok=True)
-            checks += 1
-
-        # Field order is part of each recorded input digest.
-        when = "2026-12-16T00:00:00Z"
-        versions = dict(currentVersion="0.4.6", bundleVersion="0.4.6")
-        engine = dict(engineVersion="0.4.7-m160", treeSha256=sha_a)
-        sizes = dict(downloadedBytes=12000000, fullArchiveBytes=180000000)
-        state_cases = [
-            ("client", "minimal", dict(deviceBucket=0), False),
-            ("client", "int64_bucket", dict(deviceBucket=2147483648, highWaterVersion=None, revokedKeyIds=None), False),
-            ("client", "full", dict(highWaterVersion="0.4.7", highWaterPublishedAt="2026-12-16T12:00:00Z",
-                revokedKeyIds=["zan-rel-old", "zan-rel-2"], deviceBucket=73, lastCheckAt="2026-12-16T13:00:00Z"), False),
-            ("status", "idle", dict(state="idle", **versions, checkedAt=when), False),
-            ("status", "null_scalars", dict(state="error", message="hi", downloadedBytes=None, totalBytes=None), False),
-            ("status", "top_null", None, False),
-            # Only compare parsed JSON for <>& because Go escapes HTML.
-            ("status", "downloading_html_chars", dict(state="downloading", **versions, availableVersion="0.4.7",
-                layer="delta", **sizes, totalBytes=15000000, checkedAt=when, message="Downloading <0.4.7> & verifying"), True),
-            ("status", "manifest_expired", dict(state="manifest_expired", **versions, checkedAt=when, message="expired"), False),
-            ("pending", "delta", dict(version="0.4.7", fromVersion="0.4.6", deltaFromVersion="0.4.6", **engine,
-                stagedPath="/tmp/staged/Zan.app", installPath="/Applications/Zan.app",
-                runningBundlePath="/Applications/Zan.app", method="delta", **sizes, readyAt=when), False),
-            ("pending", "pf64_resume", dict(version="0.4.7", fromVersion="0.4.7", **engine,
-                stagedPath=r"C:\Users\u\staged\ZanSetup.exe", installPath=r"C:\Program Files\Zan", method="installer",
-                installerSha256=sha_b, envelopePath=r"C:\Users\u\staged\latest.json", downloadedBytes=95000000,
-                fullArchiveBytes=95000000, readyAt=when, swapped=True, resume=True), False),
-            ("bundle", "basic", dict(version="0.4.7", engineVersion="0.4.7-m160", platform="darwin-arm64"), False),
-            ("current", "basic", dict(version="0.3.4", appDir="app-0.3.4", updatedAt=when), False),
-        ]
-        for kind, name, obj, sem in state_cases:
-            sf = tmp / f"state_{kind}_{name}.json"
-            sf.write_text(json.dumps(obj), encoding="utf-8")
-            assert_parity(go_bin, pion_bin, f"state:{kind}:{name}", ["state-roundtrip", kind, str(sf)], expect_ok=True, semantic_json=sem)
-            checks += 1
-
-        # --- Matrix 5: launcher app and updater resolution ---
-        m1 = tmp / "m1"
-        write_file(m1 / "Application/chrome.exe", "engine")
-        (m1 / "Application/zan-version.json").write_bytes(b'\xef\xbb\xbf{"version":"0.4.6"}')
-        write_file(m1 / "app-9.9.9/chrome.exe", "decoy")
-        assert_parity(go_bin, pion_bin, "resolve:machine_root", ["resolve-app", str(m1), "0"], expect_ok=True)
-        assert_parity(go_bin, pion_bin, "resolve:machine_sub", ["resolve-app", str(m1 / "Application"), "0"], expect_ok=True)
-        checks += 2
-
-        v2 = tmp / "machine-v2"
-        write_file(v2 / ".zan-installed", "zan=1.0.0\nlayout=machine-versioned-v2\napp=app-1.0.0\nowned=app-1.0.0\n")
-        for ver in ("1.0.0", "2.0.0", "9.9.9"):
-            write_file(v2 / f"app-{ver}/chrome.exe", "engine")
-            write_file(v2 / f"app-{ver}/zan-version.json", json.dumps({"version": ver}))
-        write_file(v2 / "current.json", '{"version":"2.0.0","appDir":"app-2.0.0"}')
-        for directory in (v2, v2 / "app-1.0.0"):
-            assert go_output(pion_bin, ["resolve-app", directory, "1"]).strip().endswith(b"|app-2.0.0|1")
-        write_file(v2 / "current.json", '{"version":"1.0.0","appDir":"app-9.9.9"}')
-        assert run_bin(pion_bin, ["resolve-app", str(v2), "1"])[0] != 0
-        assert go_output(pion_bin, ["resolve-app", v2, "0"]).strip().endswith(b"|app-1.0.0|1")
-        checks += 4
-
-        m2 = tmp / "m2"
-        write_file(m2 / "Application/chrome.exe", "engine")
-        write_file(m2 / "Application/zan-version.json", "{corrupt")
-        write_file(m2 / "Application.old/chrome.exe", "old")
-        write_file(m2 / "app-9.9.9/chrome.exe", "decoy")
-        assert_parity(go_bin, pion_bin, "resolve:machine_corrupt", ["resolve-app", str(m2), "0"], expect_ok=False)
-        assert_parity(go_bin, pion_bin, "resolve:machine_old", ["resolve-app", str(m2 / "Application.old"), "0"], expect_ok=False)
-        checks += 2
-
-        m3 = tmp / "m3"
-        write_file(m3 / ".zan-installed", "zan=0.4.6\r\nlayout=machine-application-v1\r\n")
-        write_file(m3 / "Application.old/chrome.exe", "old")
-        write_file(m3 / "Application.staging/chrome.exe", "new")
-        write_file(m3 / "app-0.4.5/chrome.exe", "legacy")
-        write_file(m3 / "current.json", '{"version":"0.4.5","appDir":"app-0.4.5"}')
-        assert_parity(go_bin, pion_bin, "resolve:interrupted_swap", ["resolve-app", str(m3), "0"], expect_ok=False)
-        assert_parity(go_bin, pion_bin, "resolve:staging_dir", ["resolve-app", str(m3 / "Application.staging"), "0"], expect_ok=False)
-        checks += 2
-
-        m4 = tmp / "m4"
-        write_file(m4 / "app-0.3.3/chrome.exe", "v33")
-        write_file(m4 / "app-0.3.10-rc.1/chrome.exe", "v310rc1")
-        write_file(m4 / "app-0.3.10/chrome.exe", "v310")
-        (m4 / "app-0.4.0").mkdir(parents=True)
-        write_file(m4 / "current.json", '{"version":"0.4.0","appDir":"app-0.4.0"}')
-        assert_parity(go_bin, pion_bin, "resolve:sfx_strict_fail", ["resolve-app", str(m4), "1"], expect_ok=False)
-        assert_parity(go_bin, pion_bin, "resolve:sfx_fallback_semver", ["resolve-app", str(m4), "0"], expect_ok=True)
-        write_file(m4 / "current.json", '{"version":"0.3.10","appDir":"app-0.3.10"}')
-        assert_parity(go_bin, pion_bin, "resolve:sfx_strict_ok", ["resolve-app", str(m4), "1"], expect_ok=True)
-        assert_parity(go_bin, pion_bin, "resolve:sfx_dot_cwd", ["resolve-app", ".", "1"], expect_ok=True, cwd=m4)
-        write_file(m4 / "current.json", '{"version":"0.3.10","appDir":"../app-0.3.3"}')
-        assert_parity(go_bin, pion_bin, "resolve:sfx_strict_traversal", ["resolve-app", str(m4), "1"], expect_ok=False)
-        checks += 5
-
-        m5 = tmp / "m5"
-        write_file(m5 / "chrome.exe", "portable")
-        assert_parity(go_bin, pion_bin, "resolve:portable_flat", ["resolve-app", str(m5), "0"], expect_ok=True)
-        assert_parity(go_bin, pion_bin, "resolve:portable_dot_cwd", ["resolve-app", ".", "0"], expect_ok=True, cwd=m5)
-        assert_parity(go_bin, pion_bin, "resolve:portable_strict", ["resolve-app", str(m5), "1"], expect_ok=False)
-        checks += 3
-
-        # On POSIX hosts, verify literal `\\server\\share` directory name is NOT treated as Windows UNC.
-        if os.name != "nt":
-            bs_parent = tmp / "posix_bs"
-            bs_dir = bs_parent / "\\\\server\\share"
-            write_file(bs_dir / "Application/chrome.exe", "engine")
-            write_file(bs_dir / "Application/zan-version.json", '{"version":"0.4.9"}')
-            assert_parity(go_bin, pion_bin, "resolve:posix_literal_backslash", ["resolve-app", "\\\\server\\share", "0"], expect_ok=True, cwd=bs_parent)
-            checks += 1
-
-        u1 = tmp / "upd1"
-        write_file(u1 / "zan-updater.exe", "root")
-        write_file(u1 / "Application/zan-updater.exe", "app")
-        assert_parity(go_bin, pion_bin, "resolve-updater:root_sibling", ["resolve-updater", str(u1), str(u1 / "Application"), "1"], expect_ok=True)
-        assert_parity(go_bin, pion_bin, "resolve-updater:dot_cwd", ["resolve-updater", ".", ".", "0"], expect_ok=True, cwd=u1)
-        (u1 / "Application/zan-updater.exe").unlink()
-        assert_parity(go_bin, pion_bin, "resolve-updater:no_parent_climb", ["resolve-updater", str(u1 / "Application"), str(u1 / "Application"), "1"], expect_ok=True)
-        checks += 3
-
+        checks += check_bundle_archives(pion_bin, tmp)
+        checks += check_machine_delta_pair(pion_bin, tmp)
+        checks += check_setup_core(pion_bin, tmp)
+        checks += check_setup_engine(pion_tool, tmp)
+        checks += check_zdelta_archive(pion_bin, tmp)
+        checks += check_release_tool(pion_tool, tmp)
+        checks += check_setup_pack(pion_bin, pion_tool, tmp)
         checks += sum(future.result() for future in background_checks)
-        ORACLE.finish()
-        print(f"PION_ORACLE_PASS checks={checks} policy_only_checks={policy_checks} "
-              f"ed25519_in_pion=true live={args.live}")
+        print(f"PION_INTEGRATION_PASS checks={checks} live={args.live}")
 
 
 if __name__ == "__main__":

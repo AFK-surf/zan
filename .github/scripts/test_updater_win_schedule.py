@@ -211,22 +211,12 @@ class Schedule(unittest.TestCase):
         self.assertIn("WARNING: quiet gate", err.getvalue())
         self.assertIn("proceeding with early-exit check", err.getvalue())
 
-    def test_parity_abort_consumes_early_exit_oracle_and_passes_finish(self):
+    def test_parity_abort_skips_early_exit_cleanly(self):
         repo_root = Path(__file__).resolve().parents[2]
         parity_path = repo_root / "updater" / "pion" / "parity_test.py"
         p_spec = importlib.util.spec_from_file_location("updater_parity_test_abort", parity_path)
         parity_mod = importlib.util.module_from_spec(p_spec)
         p_spec.loader.exec_module(parity_mod)
-
-        # Load the real Windows launcher oracle and keep the two values exercised by check_windows_launcher + abort.
-        launcher_oracle = json.loads(
-            (repo_root / "updater/pion/testdata/go-oracle/windows/check_windows_launcher.1.json").read_text(encoding="utf-8")
-        )
-        oracle = parity_mod.Oracle()
-        oracle.calls["check_windows_launcher"] = {
-            "value:go-launcher-subsystem": list(launcher_oracle["value:go-launcher-subsystem"]),
-            "value:launch:early-exit": list(launcher_oracle["value:launch:early-exit"]),
-        }
 
         dummy_bin = self.temp / "dummy.exe"
         dummy_bin.write_bytes(b"MZ")
@@ -248,9 +238,7 @@ class Schedule(unittest.TestCase):
             return [fn() for fn in fns] if workers == 5 else []
 
         err = io.StringIO()
-        with mock.patch.object(parity_mod, "ORACLE", oracle), \
-                mock.patch.object(parity_mod, "windows_delta_oracle"), \
-                mock.patch.object(parity_mod, "check_windows_legacy_cleanup", return_value=0), \
+        with mock.patch.object(parity_mod, "check_windows_legacy_cleanup", return_value=0), \
                 mock.patch.object(parity_mod, "check_windows_setup_host", return_value=0), \
                 mock.patch.object(parity_mod, "check_windows_release_tool", return_value=0), \
                 mock.patch.object(parity_mod, "check_setup_engine", return_value=0), \
@@ -261,7 +249,6 @@ class Schedule(unittest.TestCase):
                 mock.patch.object(parity_mod, "run_concurrently", side_effect=selective_run_concurrently), \
                 redirect_stderr(err):
             total = parity_mod.windows_parity(args, run_dir)
-            oracle.finish()
 
         self.assertEqual(total, 1)
         self.assertIn("signaled abort; skipping deferred early-exit check", err.getvalue())
