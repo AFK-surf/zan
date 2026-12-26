@@ -117,10 +117,11 @@ test "A folder's field asked for from the host's popup takes the keys as the pop
   })
 }
 
-///| Three Spaces, the first in use: a folder and a pin in it, and a folder and a pin in the second.
-fn frp_lib_snap(extra : String) -> String {
-  "{\"windowId\":\"A\",\"pinEditCapable\":true,\"folderRenameCapable\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":12,\"sidebarWidth\":240,\"sidebarPushDocked\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720," +
-    "\"hostCaps\":{\"popupV1\":true,\"sidebarPushV1\":true,\"updateSpaceV1\":true,\"reorderSpacesV1\":true}," +
+///| Three Spaces, `active` in use: a folder and a pin in the first, and a folder and a pin in the second.
+fn frp_lib_snap(extra : String, active~ : String = "sp-a") -> String {
+  let active_tab = if active == "sp-b" { 22 } else { 12 }
+  "{\"windowId\":\"A\",\"pinEditCapable\":true,\"folderRenameCapable\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\{active}\",\"activeTabId\":\{active_tab},\"sidebarWidth\":240,\"sidebarPushDocked\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720," +
+    "\"hostCaps\":{\"popupV1\":true,\"sidebarPushV1\":true,\"updateSpaceV1\":true,\"reorderSpacesV1\":true,\"focusSidebarV1\":true}," +
     "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]," +
     "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-c\",\"name\":\"Reading\",\"profileId\":\"Default\"}]," +
     "\"folders\":[{\"id\":\"f-proj\",\"name\":\"Projects\",\"spaceId\":\"sp-a\",\"collapsed\":false},{\"id\":\"f-design\",\"name\":\"Design\",\"spaceId\":\"sp-b\",\"collapsed\":false}]," +
@@ -132,31 +133,41 @@ fn frp_lib_snap(extra : String) -> String {
     "]" + extra + "}"
 }
 
-///| The Library's columns open the same menus on every Space's rows, and the sidebar has rows (so fields) for the Space
-///| in use alone: a row picked for another Space's folder or pin has no field to send the keys to, and its close must
-///| leave them where the host puts them, or the sidebar would hold keys nothing in it takes. A folder's field closes
-///| the Library to show its row; a pin's leaves it open over the rows, so it has none either.
-test "From a Library column, a row of the host's popup asks the keys for the sidebar only where the sidebar shows the row its field is in" {
+///| From a Library column, folder Rename / New Subfolder and pinned tab Rename work for both the active Space and
+///| another Space: switching to the target Space when needed, closing the Library, requesting sidebar keyboard focus,
+///| and opening the inline field so typed keys land in it.
+test "From a Library column, folder Rename / New Subfolder and pinned tab Rename switch Space if needed, close Library, and focus the inline field" {
   with_zan_test_globals(fn() {
-    // (the column, the row asked from, the menu's row, whether the sidebar has a field for it)
-    let picks : Array[(String, String, String, Bool)] = [
-      ("Space Work Column", "Design", "Rename Design", false),
-      ("Space Work Column", "Design", "New Subfolder in Design", false),
-      ("Space Work Column", "Inbox", "Rename…", false),
-      ("Space Home Column", "Projects", "Rename Projects", true),
-      ("Space Home Column", "Projects", "New Subfolder in Projects", true),
-      ("Space Home Column", "Dashboard", "Rename…", false),
+    // (column, row, menu item, target Space, expected field kind: "folder_rename"|"new_subfolder"|"pin_rename", target id)
+    let picks : Array[(String, String, String, String, String, String)] = [
+      ("Space Work Column", "Design", "Rename Design", "sp-b", "folder_rename", "f-design"),
+      ("Space Work Column", "Design", "New Subfolder in Design", "sp-b", "new_subfolder", "f-design"),
+      ("Space Work Column", "Inbox", "Rename…", "sp-b", "pin_rename", "21"),
+      ("Space Home Column", "Projects", "Rename Projects", "sp-a", "folder_rename", "f-proj"),
+      ("Space Home Column", "Projects", "New Subfolder in Projects", "sp-a", "new_subfolder", "f-proj"),
+      ("Space Home Column", "Dashboard", "Rename…", "sp-a", "pin_rename", "11"),
     ]
     let mut gen = 30
     for pick in picks {
-      let (column, from, item, field) = pick
+      let (column, from, item, want_space, kind, target_id) = pick
       gen += 1
       let sb_calls : Array[(String, String)] = []
       let ov_calls : Array[(String, String)] = []
-      let sb = SidebarStore::new(7204, fn(m, p) { sb_calls.push((m, p)) }, fn(_, _, _, _) { () })
+      let active = signals::ref_new("sp-a")
+      let sb_ref : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+      let sb = SidebarStore::new(7204, fn(m, p) {
+        sb_calls.push((m, p))
+        guard m == "showProfileInWindow" && sb_ref.v is Some(st) else { return }
+        st.track_invoke(700L, m)
+        active.v = want_space
+        st.apply_snapshot(parse_snapshot_json(frp_lib_snap("", active=want_space)))
+        st.handle_invoke_reply(700L, true, "true")
+      }, fn(_, _, _, _) { () })
+      sb_ref.v = Some(sb)
       let ov = SidebarStore::new(7205, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
-      sb.apply_snapshot(parse_snapshot_json(frp_lib_snap("")))
-      ov.apply_snapshot(parse_snapshot_json(frp_lib_snap("")))
+      let snap = fn(extra : String) -> String { frp_lib_snap(extra, active=active.v) }
+      sb.apply_snapshot(parse_snapshot_json(snap("")))
+      ov.apply_snapshot(parse_snapshot_json(snap("")))
       let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sb) }, w=960.0, h=720.0, theme=lg::ui_theme, windows_beside=true)
       ui::set_window_tree(fn(_id : Int, _what : String) {
         fn(root : view::View) -> Unit { build_overlay_view(root, ov) }
@@ -168,15 +179,126 @@ test "From a Library column, a row of the host's popup asks the keys for the sid
       t.run_for(100.0)
       lib_cols_open(t)
       let (x, y, w, h) = t.get(view::Role::Button, label=from, within=t.get(view::Role::Group, label=column)).rect
-      frp_pick(t, sb, ov, sb_calls, ov_calls, wid, gen, fn() { t.right_click(x + w / 2.0, y + h / 2.0) }, item, 0, snap=frp_lib_snap, field~)
-      if field {
-        t.type_text("Zed")
-        let typed = sb.folder_rename.name.text() == "Zed" || sb.new_folder_field.text() == "Zed" || sb.pin_rename.name.text() == "Zed"
-        debug_assert(typed, column + " / " + item + ": the field the row opened takes the keys, focus=" + t.focus_said())
+      frp_pick(t, sb, ov, sb_calls, ov_calls, wid, gen, fn() { t.right_click(x + w / 2.0, y + h / 2.0) }, item, 0, snap~, field=true)
+      debug_assert(!sb.library_open.untracked(), column + " / " + item + ": Library closed")
+      debug_assert(sb.active_space_id.untracked() == want_space, column + " / " + item + ": active Space is " + want_space + ", got " + sb.active_space_id.untracked())
+      let mut switched = false
+      let mut focused_sb = false
+      for c in sb_calls {
+        if c.0 == "showProfileInWindow" && c.1 == json_obj_space_switch("Default", want_space) { switched = true }
+        if c.0 == "focusSidebar" { focused_sb = true }
+      }
+      if want_space != "sp-a" {
+        debug_assert(switched, column + " / " + item + ": requested showProfileInWindow for " + want_space)
+        debug_assert(focused_sb, column + " / " + item + ": requested focusSidebar after Space switch")
       } else {
-        debug_assert(t.focus_said() == "none", column + " / " + item + ": no field of the sidebar's took the focus: " + t.focus_said())
+        debug_assert(!switched, column + " / " + item + ": active Space does not emit redundant showProfileInWindow")
+      }
+      t.type_text("Zed")
+      if kind == "folder_rename" {
+        debug_assert(sb.folder_rename.at.has(target_id) && sb.folder_rename.name.text() == "Zed", column + " / " + item + ": folder rename field takes keys, got '" + sb.folder_rename.name.text() + "', focus=" + t.focus_said())
+      } else if kind == "new_subfolder" {
+        debug_assert(sb.new_folder_open.untracked() && sb.new_folder_parent_id.untracked() == target_id && sb.new_folder_field.text() == "Zed", column + " / " + item + ": new subfolder field takes keys, got '" + sb.new_folder_field.text() + "', focus=" + t.focus_said())
+      } else {
+        let tid = zan_parse_int_opt(target_id).unwrap_or(-1)
+        debug_assert(sb.pin_rename.at.has(tid) && sb.pin_rename.name.text() == "Zed", column + " / " + item + ": pin rename field takes keys, got '" + sb.pin_rename.name.text() + "', focus=" + t.focus_said())
       }
       t.dispose()
+    }
+  })
+}
+
+///| When `showProfileInWindow` replies asynchronously (after the popup closes), cross-Space folder and pin edits wait
+///| for the Space switch to land before opening their inline field; a refused switch opens nothing.
+test "From a Library column, cross-Space folder and pin edits wait for an async Space switch reply and do not open if refused" {
+  with_zan_test_globals(fn() {
+    let cases : Array[(String, String, String, String)] = [
+      ("Design", "Rename Design", "folder_rename", "f-design"),
+      ("Design", "New Subfolder in Design", "new_subfolder", "f-design"),
+      ("Inbox", "Rename…", "pin_rename", "21"),
+    ]
+    let mut gen = 60
+    for c in cases {
+      let (from, item, kind, target_id) = c
+      for succeed in [true, false] {
+        gen += 1
+        let sb_calls : Array[(String, String)] = []
+        let ov_calls : Array[(String, String)] = []
+        let sb_ref : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+        let sb = SidebarStore::new(7206, fn(m, p) {
+          sb_calls.push((m, p))
+          if m == "showProfileInWindow" && sb_ref.v is Some(st) {
+            st.track_invoke(701L, m)
+          }
+        }, fn(_, _, _, _) { () })
+        sb_ref.v = Some(sb)
+        let ov = SidebarStore::new(7207, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
+        sb.apply_snapshot(parse_snapshot_json(frp_lib_snap("")))
+        ov.apply_snapshot(parse_snapshot_json(frp_lib_snap("")))
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sb) }, w=960.0, h=720.0, theme=lg::ui_theme, windows_beside=true)
+        ui::set_window_tree(fn(_id : Int, _what : String) {
+          fn(root : view::View) -> Unit { build_overlay_view(root, ov) }
+        })
+        t.run_for(200.0)
+        let wid = ui::window_open_here("popup")
+        t.set_window_state(wid, false, false)
+        t.set_window_state(0, true, true)
+        t.run_for(100.0)
+        lib_cols_open(t)
+        let (x, y, w, h) = t.get(view::Role::Button, label=from, within=t.get(view::Role::Group, label="Space Work Column")).rect
+        let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+        sb_calls.clear()
+        t.right_click(x + w / 2.0, y + h / 2.0)
+        t.run_for(100.0)
+        sb.track_invoke(1L, "popupGeometry")
+        sb.handle_invoke_reply(1L, true, area)
+        t.run_for(100.0)
+        let (_, raw) = sb_calls[sb_calls.length() - 1]
+        let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":\{sb.surface_id},\"generation\":\{gen},\"workAreaLocalDip\":" + area + "}"
+        guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid popup packet") }
+        sb.track_invoke(2L, "popupOpen")
+        sb.handle_invoke_reply(2L, true, gen.to_string())
+        t.set_window_beside_size(wid, menu.bounds.w.to_double(), menu.bounds.h.to_double())
+        ov.apply_snapshot(parse_snapshot_json(frp_lib_snap(",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":\{gen},\"popup\":" + packet + "}")))
+        t.set_window_state(wid, true, true)
+        t.run_for(200.0)
+        sb_calls.clear()
+        ov_calls.clear()
+        t.in_window(wid, fn() { t.click(view::Role::Button, label=item) })
+        debug_assert(!sb.library_open.untracked(), item + " (async \{succeed}): Library closed immediately")
+        debug_assert(ov_calls.length() > 0 && ov_calls[ov_calls.length() - 1].0 == "popupClose" && ov_calls[ov_calls.length() - 1].1.contains("\"focus\":\"sidebar\""), item + ": popupClose asks sidebar focus")
+        // Close popup before Space switch reply arrives.
+        ov.apply_snapshot(parse_snapshot_json(frp_lib_snap("")))
+        t.set_window_state(wid, false, false)
+        t.set_window_state(0, true, true)
+        sb.apply_snapshot(parse_snapshot_json(frp_lib_snap(",\"popupClosed\":{\"popupId\":\"" + menu.id + "\",\"openerToken\":\"" + menu.id + "\",\"generation\":\{gen},\"reason\":\"action\",\"restoreFocus\":false}")))
+        t.run_for(50.0)
+        debug_assert(!sb.folder_rename.at.has(target_id) && !sb.new_folder_open.untracked() && !sb.pin_rename.at.has(21), item + ": field does not open before Space switch lands")
+        if succeed {
+          sb.apply_snapshot(parse_snapshot_json(frp_lib_snap("", active="sp-b")))
+          sb.handle_invoke_reply(701L, true, "true")
+          t.run_for(100.0)
+          let mut focused_sb = false
+          for call in sb_calls { if call.0 == "focusSidebar" { focused_sb = true } }
+          debug_assert(focused_sb, item + " (async): requested focusSidebar on Space switch")
+          t.type_text("Zed")
+          if kind == "folder_rename" {
+            debug_assert(sb.folder_rename.at.has(target_id) && sb.folder_rename.name.text() == "Zed", item + " (async): folder rename takes keys")
+          } else if kind == "new_subfolder" {
+            debug_assert(sb.new_folder_open.untracked() && sb.new_folder_parent_id.untracked() == target_id && sb.new_folder_field.text() == "Zed", item + " (async): new subfolder takes keys")
+          } else {
+            debug_assert(sb.pin_rename.at.has(21) && sb.pin_rename.name.text() == "Zed", item + " (async): pin rename takes keys")
+          }
+        } else {
+          sb.handle_invoke_reply(701L, false, "\"profile_switch_failed\"")
+          t.run_for(100.0)
+          let mut focused_sb = false
+          for call in sb_calls { if call.0 == "focusSidebar" { focused_sb = true } }
+          debug_assert(!focused_sb, item + " (refused): does not invoke focusSidebar")
+          debug_assert(!sb.folder_rename.at.has(target_id) && !sb.new_folder_open.untracked() && !sb.pin_rename.at.has(21), item + " (refused): field does not open")
+        }
+        t.dispose()
+      }
     }
   })
 }

@@ -47,6 +47,9 @@ enum SpaceMenuAct {
   Theme
   Profile(String)
   Delete
+  FolderRename(String)
+  FolderNewSubfolder(String)
+  PinRename(Int)
 }
 
 ///| Profile `pid` by its id: where none is told, the first one's.
@@ -122,6 +125,18 @@ fn zan_space_menu_do(store : SidebarStore, sb : SidebarStore, sid : String, what
     SpaceMenuAct::Theme => zan_open_space_theme(store)
     SpaceMenuAct::Profile(pid) => zan_ask_space_profile(store, sid, pid)
     SpaceMenuAct::Delete => zan_ask_delete_space(store, sid)
+    SpaceMenuAct::FolderRename(fid) =>
+      if has_str_id(sb.folder_ids.untracked(), fid) {
+        folder_rename_open(sb, fid)
+      }
+    SpaceMenuAct::FolderNewSubfolder(fid) =>
+      if has_str_id(sb.folder_ids.untracked(), fid) {
+        zan_open_new_subfolder(sb, fid)
+      }
+    SpaceMenuAct::PinRename(tid) =>
+      if sb.tab_by_id(tid) is Some(t) && sb.visible_tab_ids.has(tid) {
+        pin_rename_open(sb, t)
+      }
   }
 }
 
@@ -152,7 +167,9 @@ fn zan_space_go_answered(sb : SidebarStore, req_id : Int64, landed : Bool) -> Un
       // in place, where a field of the sidebar's is given no keys)
       ui::in_tree_window(tree, fn() {
         // (the tab the Space shows took the keys as the window went there: asked back, for the field)
-        (sb.invoke)("focusSidebar", "{}")
+        if sb.snapshot.untracked().focus_sidebar_capable {
+          (sb.invoke)("focusSidebar", "{}")
+        }
         zan_space_menu_do(sb, sb, sid, what)
       })
     })
