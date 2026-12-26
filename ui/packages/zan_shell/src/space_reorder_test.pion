@@ -31,11 +31,11 @@ fn sro_asked(st : SidebarStore) -> Int64 {
   match st.spaces_ahead.v { Some(a) => a.req, None => -1L }
 }
 
-fn sro_snap(able : Bool, play_of~ : String = "Default", themed~ : Bool = true) -> SidebarSnapshot {
+fn sro_snap(_able : Bool, play_of~ : String = "Default", themed~ : Bool = true) -> SidebarSnapshot {
   let snap = sim_snapshot(play_of~)
   let keyed : Array[SpaceItem] = []
   for i, sp in snap.spaces { keyed.push(SpaceItem::{ ..sp, shortcut: "⌃\{i + 1}", theme: if themed { zan_space_preset_at(i + 4).1 } else { proto::space_theme_unset() } }) }
-  SidebarSnapshot::{ ..snap, reorder_spaces_capable: able, spaces: keyed }
+  SidebarSnapshot::{ ..snap, spaces: keyed }
 }
 
 test "Space icons drag: drawn at once, asked of the host once, each place's keys staying with it; its no puts them back" {
@@ -59,7 +59,7 @@ test "Space icons drag: drawn at once, asked of the host once, each place's keys
   })
 }
 
-test "Space icons drag: another Profile's Space keeps its place, and a host that cannot reorder is asked nothing" {
+test "Space icons drag: another Profile's Space keeps its place" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let st = sim_store(calls)
@@ -70,11 +70,6 @@ test "Space icons drag: another Profile's Space keeps its place, and a host that
     debug_assert(calls == ["reorderSpaces:{\"ids\":[\"s1\",\"s0\"]}"], "only the Profile in use's are named: " + calls.join(" | "))
     debug_assert(st.space_ids.get() == ["s1", "s0", "s2"], st.space_ids.get().join(","))
     st.handle_invoke_reply(sro_asked(st), true, "true")
-    st.apply_snapshot(sro_snap(false))
-    t.run_for(300.0)
-    calls.clear()
-    sro_drag(t, "Work", "Play")
-    debug_assert(calls.length() == 0 && st.space_ids.get() == ["s0", "s1", "s2"], calls.join(" | "))
     t.dispose()
   })
 }

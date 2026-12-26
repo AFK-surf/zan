@@ -54,10 +54,10 @@ pub fn SpaceEditState::new() -> SpaceEditState {
 }
 
 ///| The Spaces the host lets this window change (`snap`): those of the Profile in use ("" counts as "Default"), none
-///| without `updateSpaceV1` or in a private window.
+///| in a private window.
 pub fn zan_space_editable_ids(snap : SidebarSnapshot) -> Array[String] {
   let out : Array[String] = []
-  if !snap.update_space_capable || snap.is_off_the_record { return out }
+  if snap.is_off_the_record { return out }
   let active = if snap.active_profile_id != "" { snap.active_profile_id } else { "Default" }
   for sp in snap.spaces {
     if (if sp.profile_id != "" { sp.profile_id } else { "Default" }) == active { out.push(sp.id) }

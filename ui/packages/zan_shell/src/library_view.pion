@@ -57,7 +57,7 @@ pub fn zan_lib_rail_w(sidebar_w : Double) -> Double {
 /// far as the window leaves ZAN_LIB_PAGE_PEEK of the page in it. None where the host cannot move the page aside, for
 /// a floating sidebar (it lies over the page already) or the Icon Rail.
 pub fn zan_lib_push_want(store : SidebarStore, root : view::View, sec~ : String = "") -> Int {
-  if !store.sidebar_push_capable.get() || !store.sidebar_pinned.get() || store.sidebar_rail_active.get() { return 0 }
+  if !store.sidebar_pinned.get() || store.sidebar_rail_active.get() { return 0 }
   let base = store.sidebar_content_w(root)
   if base <= 0.0 { return 0 }
   // (the Spaces: a column each, whole, where the window has room for them)
@@ -66,7 +66,8 @@ pub fn zan_lib_push_want(store : SidebarStore, root : view::View, sec~ : String 
   } else { 0.0 }
   let need = (if cols > ZAN_LIB_MIN_W { cols } else { ZAN_LIB_MIN_W }) - base
   let window = store.window_width.get().to_double()
-  let room = if window > 0.0 { window - (root.window_w() - store.push_extra(root)) - ZAN_LIB_PAGE_PEEK } else { need }
+  if window <= 0.0 { return 0 }
+  let room = window - (root.window_w() - store.push_extra(root)) - ZAN_LIB_PAGE_PEEK
   let extra = if need < room { need } else { room }
   if extra > 0.0 { extra.to_int() } else { 0 }
 }
@@ -643,7 +644,7 @@ pub fn build_zan_library(
   slot.reacts(fn() { if open() { zan_lib_push_want(store, root, sec=shown.get()) } else { -1 } }, fn(want : Int) -> Unit {
     let extra = if want > 0 { want } else { 0 }
     if want >= 0 { store.library_push.set(extra) }
-    if extra != asked.v && store.sidebar_push_capable.untracked() {
+    if extra != asked.v {
       asked.v = extra
       (store.invoke)("setSidebarPush", json_obj_int("extra", extra))
     }

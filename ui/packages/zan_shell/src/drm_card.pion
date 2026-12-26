@@ -108,35 +108,20 @@ fn drm_card_toggle(
     return
   }
   opener.v = Some((button.id(), keys))
-  if store.snapshot.untracked().popup_capable {
-    if store.context_menu_kind.untracked() == "drmCard" && store.context_menu_target_id.untracked() == eff_target {
-      store.close_context_menu()
-      return
-    }
-    store.extensions_menu_open.set(false)
-    store.drm_card_open.set(false)
-    store.library_open.set(false)
-    zan_close_inline_creators(store)
-    boost_close(store)
-    let (bx, by, _, bh) = button.placed_window_now()
-    store.context_menu_anchor_x.set(bx)
-    store.context_menu_anchor_y.set(by + bh)
-    store.select_context_menu("drmCard", eff_target)
-    store.begin_popup("drmCard", eff_target, button, root, bx, by + bh, keys)
+  if store.context_menu_kind.untracked() == "drmCard" && store.context_menu_target_id.untracked() == eff_target {
+    store.close_context_menu()
     return
   }
-  let is_same = store.drm_card_open.untracked() && store.drm_card_target.untracked() == eff_target
-  if is_same {
-    view::transition(fn() { store.drm_card_open.set(false) })
-  } else {
-    store.extensions_menu_open.set(false)
-    store.library_open.set(false)
-    zan_close_inline_creators(store)
-    store.close_context_menu()
-    boost_close(store)
-    store.drm_card_target.set(eff_target)
-    store.drm_card_open.set(true)
-  }
+  store.extensions_menu_open.set(false)
+  store.drm_card_open.set(false)
+  store.library_open.set(false)
+  zan_close_inline_creators(store)
+  boost_close(store)
+  let (bx, by, _, bh) = button.placed_window_now()
+  store.context_menu_anchor_x.set(bx)
+  store.context_menu_anchor_y.set(by + bh)
+  store.select_context_menu("drmCard", eff_target)
+  store.begin_popup("drmCard", eff_target, button, root, bx, by + bh, keys)
 }
 
 ///| Auto-opens the Prompt Card non-modally without stealing keyboard focus.
@@ -149,29 +134,19 @@ fn drm_card_open_prompt(
 ) -> Unit {
   let eff_target = if target == "" { "active" } else { target }
   opener.v = Some((anchor_view.id(), false))
-  if store.snapshot.untracked().popup_capable {
-    if store.context_menu_kind.untracked() == "drmCard" && store.context_menu_target_id.untracked() == eff_target {
-      return
-    }
-    store.extensions_menu_open.set(false)
-    store.drm_card_open.set(false)
-    store.library_open.set(false)
-    zan_close_inline_creators(store)
-    boost_close(store)
-    let (bx, by, _, bh) = anchor_view.placed_window_now()
-    store.context_menu_anchor_x.set(bx)
-    store.context_menu_anchor_y.set(by + bh)
-    store.select_context_menu("drmCard", eff_target)
-    store.begin_popup("drmCard", eff_target, anchor_view, root, bx, by + bh, false)
+  if store.context_menu_kind.untracked() == "drmCard" && store.context_menu_target_id.untracked() == eff_target {
     return
   }
   store.extensions_menu_open.set(false)
+  store.drm_card_open.set(false)
   store.library_open.set(false)
   zan_close_inline_creators(store)
-  store.close_context_menu()
   boost_close(store)
-  store.drm_card_target.set(eff_target)
-  store.drm_card_open.set(true)
+  let (bx, by, _, bh) = anchor_view.placed_window_now()
+  store.context_menu_anchor_x.set(bx)
+  store.context_menu_anchor_y.set(by + bh)
+  store.select_context_menu("drmCard", eff_target)
+  store.begin_popup("drmCard", eff_target, anchor_view, root, bx, by + bh, false)
 }
 
 ///| Escape handler for System Playback card: sends `dismiss` when a prompt is pending, then closes.
@@ -759,13 +734,19 @@ fn build_drm_card_popup(
         }, at_start=true)
       } else {
         let entered = ui::ref_new(false)
+        let waited = ui::ref_new(false)
         card.reacts(fn() { (!held_by(), card.focus_within(), root.focus_within()) }, fn(state) {
-          if !state.0 { return }
+          if !state.0 { waited.v = true; return }
           let by_keys = signals::untracked(keys_by)
           if !by_keys && is_prompt_now() { return }
           if state.1 { entered.v = true }
           else if !entered.v {
-            if by_keys { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }
+            let enter = fn() -> Unit {
+              if !entered.v && !held_by() && store.context_menu_kind.untracked() == "drmCard" && !card.focus_within() {
+                if by_keys { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }
+              }
+            }
+            if waited.v { ui::after(card, 0.0, enter) } else { enter() }
           } else if state.2 { close() }
           else if store.context_menu_kind.untracked() == "drmCard" { card.ask_focus(visible=false) |> ignore }
         }, at_start=true)

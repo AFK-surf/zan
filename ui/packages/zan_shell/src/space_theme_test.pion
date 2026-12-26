@@ -86,7 +86,7 @@ test "space theme: Edit Theme… in the Spaces menu, the Command Bar and Setting
   with_zan_test_globals(fn() {
     for otr in [false, true] {
       let calls : Array[String] = []
-      let store = SidebarStore::new(7302, fn(m, p) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+      let store = SidebarStore::new(7302, fn(m, p) { if m != "setFrameColor" && m != "setSidebarTransientOpen" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
       let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
       store.apply_snapshot(parse_snapshot_json(ste_snapshot(otr~)))
       t.draw()

@@ -44,7 +44,6 @@ gap:historical	site-controls	Button/Manage Extensions	0	activate	executeCommand
 gap:historical	site-controls	Button/New Tab	0	activate	openCommandOverlay
 gap:historical	site-controls	Button/Reload	0	activate	executeCommand
 gap:historical	site-controls	Button/Site Data and Permissions	0	activate	createTab
-gap:historical	site-controls	Button/Site Information: Secure	0	activate	createTab
 gap:historical	site-controls	Button/Site Settings	0	activate	createTab
 case_space_s0	site-controls	Button/Space S0	0	activate	showProfileInWindow
 case_space_s1	site-controls	Button/Space S1	0	activate	showProfileInWindow

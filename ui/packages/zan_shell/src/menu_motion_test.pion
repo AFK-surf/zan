@@ -31,6 +31,7 @@ fn mm_open(t : ui::Tester, kind : String) -> Unit {
   } else {
     t.click(view::Role::Button, label=if kind == "create" { "Create New" } else { "Zan Menu" })
   }
+  t.run_for(POPUP_HOLD_MS)
 }
 
 /// The card's rect each 60 Hz frame for `ms`.
@@ -247,8 +248,9 @@ test "Site Controls and Boost unfold from their button's corner, fold back as a 
     t.move_to(60.0, 300.0)
     t.run_for(250.0)
     t.click(.Button, label="Site Controls")
+    t.run_for(POPUP_HOLD_MS)
     let way_in = mm_panel_frames(t, 300.0)
-    debug_assert(store.extensions_menu_open.get() && way_in.length() > 4, "Site Controls opens")
+    debug_assert(store.context_menu_kind.get() == "siteControls" && way_in.length() > 4, "Site Controls opens")
     let (rx, ry, rw, _, _) = way_in[way_in.length() - 1]
     let (_, _, w0, _, _) = way_in[0]
     debug_assert(w0 < rw * 0.995, "Site Controls: its first frame is on its way in")
@@ -257,38 +259,22 @@ test "Site Controls and Boost unfold from their button's corner, fold back as a 
       debug_assert((x + w - (rx + rw)).abs() < 0.6 && (y - ry).abs() < 0.6, "Site Controls: its top right stays under its button")
     }
     t.key(ui::key_escape)
-    debug_assert(!store.extensions_menu_open.get(), "Escape closes Site Controls")
+    debug_assert(store.context_menu_kind.get() != "siteControls", "Escape closes Site Controls")
     let way_out = mm_panel_frames(t, 300.0)
     debug_assert(way_out.length() >= 2 && way_out.length() <= 9, "Site Controls folds away over frames (\{way_out.length()})")
     // Opened again as it leaves: one panel, made anew, the keys in it as a pointer's opening leaves them.
     t.click(.Button, label="Site Controls")
-    t.run_for(300.0)
+    t.run_for(500.0)
     t.key(ui::key_escape)
     t.frame(ms=1000.0 / 60.0)
     t.click(.Button, label="Site Controls")
-    t.run_for(300.0)
-    debug_assert(store.extensions_menu_open.get() && t.all(.Dialog, label="Site Controls").length() == 1, "opened again as it leaves: one panel")
+    t.run_for(500.0)
+    debug_assert(store.context_menu_kind.get() == "siteControls" && t.all(.Dialog, label="Site Controls").length() == 1, "opened again as it leaves: one panel")
     t.key(ui::key_tab)
     t.run_for(100.0)
-    debug_assert(store.extensions_menu_open.get(), "opened again, its keys start clean: Tab moves within it, it stays open")
+    debug_assert(store.context_menu_kind.get() == "siteControls", "opened again, its keys start clean: Tab moves within it, it stays open")
     t.key(ui::key_escape)
     t.run_for(300.0)
-
-    // Boost: in from its corner, out as its Close is pressed.
-    boost_open(store, "main")
-    let b_in = mm_panel_frames(t, 300.0)
-    debug_assert(store.boost_open.get() && b_in.length() > 4, "Boost opens")
-    let (bx, by, bw, _, _) = b_in[b_in.length() - 1]
-    let (_, _, bw0, _, _) = b_in[0]
-    debug_assert(bw0 < bw * 0.995, "Boost: its first frame is on its way in")
-    for r in b_in {
-      let (x, y, w, _, _) = r
-      debug_assert((x + w - (bx + bw)).abs() < 0.6 && (y - by).abs() < 0.6, "Boost: its top right stays put")
-    }
-    t.click(.Button, label="Close Boost")
-    debug_assert(!store.boost_open.get(), "Close puts Boost away")
-    let b_out = mm_panel_frames(t, 300.0)
-    debug_assert(b_out.length() >= 2 && b_out.length() <= 9, "Boost folds away over frames (\{b_out.length()})")
     t.dispose()
   })
 }

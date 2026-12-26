@@ -18,7 +18,7 @@ fn smx_snapshot(spaces~ : Int = 2, otr~ : Bool = false) -> SidebarSnapshot {
 }
 
 fn smx_store(calls : Array[String], spaces~ : Int = 2, otr~ : Bool = false) -> SidebarStore {
-  let store = SidebarStore::new(5601, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  let store = SidebarStore::new(5601, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" && m != "popupGeometry" && m != "popupOpen" && m != "popupClose" && m != "setSidebarTransientOpen" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
   store.apply_snapshot(smx_snapshot(spaces~, otr~))
   store
 }
@@ -34,7 +34,7 @@ fn smx_r(r : (Double, Double, Double, Double)) -> String { "(\{r.0}, \{r.1}, \{r
 fn smx_open(t : ui::Tester, store : SidebarStore) -> (Double, Double) {
   let (bx, by) = smx_blank(t)
   t.right_click(bx, by)
-  t.run_for(250.0)
+  t.run_for(500.0)
   debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == "s0", "the empty end opens the Space's menu (got '\{store.context_menu_kind.get()}')")
   (bx, by)
 }
@@ -103,7 +103,7 @@ test "space menu: a row's own secondary press never opens the Space's menu; the 
     let (hx, hy, _, hh) = t.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
     let (nx, ny) = (hx + 30.0, hy + hh / 2.0)
     t.right_click(nx, ny)
-    t.run_for(250.0)
+    t.run_for(500.0)
     debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == "s0", "the Space's name opens its menu (got '\{store.context_menu_kind.get()}' for '\{store.context_menu_target_id.get()}')")
     let (px, py, pw, ph) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
     debug_assert(px == nx.min(240.0 - pw - 8.0) && py == ny.min(720.0 - ph - 8.0), "at the pointer: \{px},\{py} for \{nx},\{ny}")
@@ -304,7 +304,7 @@ fn smx_editable_store(calls : Array[String], rid : signals::Ref[Int64], name~ : 
   let next : signals::Ref[Int64] = signals::ref_new(900L)
   let me : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
   let store = SidebarStore::new(5610, fn(m : String, p : String) {
-    if m == "setFrameColor" || m == "setAddressAnchor" { return }
+    if m == "setFrameColor" || m == "setAddressAnchor" || m == "popupGeometry" || m == "popupOpen" || m == "popupClose" || m == "setSidebarTransientOpen" { return }
     calls.push(m + ":" + p)
     if me.v is Some(st) { st.track_invoke(next.v, m) }
     if m == "updateSpace" { rid.v = next.v }
@@ -435,16 +435,7 @@ fn smx_icon_snapshot(caps~ : Bool = true, icon~ : String = "🪐", profile_id~ :
 
 test "space menu: Change Icon… is gated by zan_space_can_edit" {
   with_zan_test_globals(fn() {
-    // 1. Without hostCaps.updateSpaceV1: hidden.
-    let s_no_cap = SidebarStore::new(5610, fn(_, _) { () }, fn(_, _, _, _) { () })
-    s_no_cap.apply_snapshot(smx_icon_snapshot(caps=false))
-    let t1 = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, s_no_cap) }, w=240.0, h=720.0, theme=lg::ui_theme)
-    t1.draw()
-    let _ = smx_open(t1, s_no_cap)
-    debug_assert(t1.query(view::Role::Button, label="Change Icon…") is None, "hidden without updateSpaceV1")
-    t1.dispose()
-
-    // 2. Space belongs to another Profile: hidden even with updateSpaceV1.
+    // 1. Space belongs to another Profile: hidden.
     let s_other = SidebarStore::new(5611, fn(_, _) { () }, fn(_, _, _, _) { () })
     s_other.apply_snapshot(smx_icon_snapshot(caps=true, profile_id="Other"))
     let t2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, s_other) }, w=240.0, h=720.0, theme=lg::ui_theme)
@@ -470,7 +461,7 @@ test "space menu: Change Icon… switches chevron back to Space icon, opens icon
       for dark in [false, true] {
         lg::set_dark(Some(dark))
         let calls : Array[String] = []
-        let store = SidebarStore::new(5620, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+        let store = SidebarStore::new(5620, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" && m != "popupGeometry" && m != "popupOpen" && m != "popupClose" && m != "setSidebarTransientOpen" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
         store.apply_snapshot(smx_icon_snapshot(caps=true, icon="🪐", dark=dark))
         let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=640.0, theme=lg::ui_theme, fanout_limit=64)
         t.run_for(300.0)

@@ -36,11 +36,11 @@ let sim_go_rid : signals::Ref[Int64] = signals::ref_new(0L)
 let sim_go_at_once : signals::Ref[Option[SidebarSnapshot]] = signals::ref_new(None)
 
 /// A store whose calls are kept, and each tracked as the host's request (ids from 700), as entry.pion tracks them.
-fn sim_store(calls : Array[String], id~ : Int = 5701) -> SidebarStore {
+fn sim_store(calls : Array[String], id~ : Int = 5701, include_popup~ : Bool = false) -> SidebarStore {
   let rid : signals::Ref[Int64] = signals::ref_new(700L)
   let me : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
   let store = SidebarStore::new(id, fn(m : String, p : String) {
-    if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) }
+    if m != "setFrameColor" && m != "setAddressAnchor" && m != "setSidebarTransientOpen" && (include_popup || (m != "popupGeometry" && m != "popupOpen" && m != "popupClose")) { calls.push(m + ":" + p) }
     let req = rid.v
     rid.v = req + 1L
     guard me.v is Some(st) else { return }
@@ -75,7 +75,7 @@ fn sim_tree(store : SidebarStore, w~ : Double = 240.0) -> ui::Tester {
 fn sim_ask(t : ui::Tester, name : String) -> (Double, Double) {
   let (x, y, w, h) = t.get(view::Role::Button, label="Space " + name).rect
   t.right_click(x + w / 2.0, y + h / 2.0)
-  t.run_for(250.0)
+  t.run_for(500.0)
   (x + w / 2.0, y + h / 2.0)
 }
 
@@ -130,7 +130,7 @@ fn sim_picks(calls : Array[String]) -> Int {
 fn sim_dots(n : Int, calls : Array[String], active~ : String = "d0") -> SidebarStore {
   let sp : Array[String] = []
   for i in 0..<n { sp.push("{\"id\":\"d\{i}\",\"name\":\"Dot \{i}\",\"profileId\":\"Default\"}") }
-  let store = SidebarStore::new(5704, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  let store = SidebarStore::new(5704, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" && m != "popupGeometry" && m != "popupOpen" && m != "popupClose" && m != "setSidebarTransientOpen" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
   store.apply_snapshot(parse_snapshot_json(
     "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\{active}\",\"activeTabId\":1,\"hostCaps\":{\"updateSpaceV1\":true},\"spaces\":[" + sp.join(",") + "]," +
     "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}],\"folders\":[]," +
@@ -511,7 +511,7 @@ test "space icon menu: the keys on an icon open its menu on its first row, and E
         t.act(view::Role::Button, view::Action::Focus, label="Space " + of.0)
         t.run_for(100.0)
         if menu_key { t.key(ui::key_code_context_menu) } else { t.key(ui::key_code_f10, mods=ui::mod_shift_key) }
-        t.run_for(250.0)
+        t.run_for(500.0)
         debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == of.1, "the keys open its menu (" + tag + ")")
         debug_assert(t.focused() is Some(f) && f.label == of.2 && tree.focused_now().1, "its first row has the keys, seen (" + tag + ")")
         debug_assert(calls.length() == 0, "no Space picked: " + calls.join(","))
@@ -611,21 +611,6 @@ test "space icon menu: another Profile's Space is themed and deleted in its own 
     sim_lands(t, store, sim_snapshot(active="s2", profile="Other", play_of="Other"))
     debug_assert(store.space_edit.id.v == "s2" && store.space_edit.name.focused() && store.space_edit.name.text() == "Play", "Play's name edited once the window shows it")
     t.dispose()
-    // A host that cannot change a Space's name or icon (no `updateSpaceV1`): no icon's menu has Rename… or Change
-    // Icon…; nor give the sidebar the keys (no `focusSidebarV1`): New Folder in the shown Space's alone. The rest stands.
-    let plain = SidebarStore::new(5702, fn(_, _) { () }, fn(_, _, _, _) { () })
-    plain.apply_snapshot(sim_snapshot(play_of="Other", caps=false))
-    let t2 = sim_tree(plain)
-    for of in [("Work", "s0"), ("Home", "s1"), ("Play", "s2")] {
-      let name = of.0
-      let _ = sim_open(t2, plain, name, of.1)
-      debug_assert(t2.query(view::Role::Button, label="Rename…") is None && t2.query(view::Role::Button, label="Change Icon…") is None, name + ": no Rename… or Change Icon… where the host cannot change one")
-      debug_assert(t2.query(view::Role::Button, label="New Folder") is Some(_) == (name == "Work"), name + ": New Folder where its field gets the keys")
-      debug_assert(t2.query(view::Role::Button, label="Edit Theme Color…") is Some(_) && t2.query(view::Role::Button, label="Delete Space") is Some(_), name + ": the rest of its rows")
-      t2.key(ui::key_escape)
-      t2.run_for(250.0)
-    }
-    t2.dispose()
   })
 }
 

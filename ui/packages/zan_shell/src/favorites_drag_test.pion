@@ -345,27 +345,6 @@ test "Favorites drag: the only Favorite held out keeps its room, and a Favorite 
   })
 }
 
-test "Favorites drag: an older host sees tiles that never lift and the add it always took" {
-  with_zan_test_globals(fn() {
-    let calls : Array[String] = []
-    let st = fd_store(calls, fd_snap(fd_favs(5), fd_tabs(), new_host=false))
-    let t = sd_tree(st, corners=false)
-    let maps = fd_mid(t, "Maps")
-    fd_carry(t, "Mail", maps.0, maps.1)
-    t.run_for(200.0)
-    debug_assert(!shell_ui::shell_tab_drag_active() && fd_near(fd_mid(t, "Maps"), maps), "no tile lifts")
-    t.release(maps.0, maps.1)
-    t.run_for(200.0)
-    debug_assert(calls.length() == 0, "nothing told: " + calls.join(","))
-    fd_carry(t, "Gamma", maps.0, maps.1)
-    t.run_for(200.0)
-    debug_assert(fd_near(fd_mid(t, "Maps"), maps), "no place opens")
-    t.release(maps.0, maps.1)
-    debug_assert(fd_only(calls, "addFavorite") == ["addFavorite:{\"url\":\"https://t3.example\",\"title\":\"Gamma\",\"tabId\":3}"], "the add it always took: " + calls.join(","))
-    t.dispose()
-  })
-}
-
 test "Favorites drag: held and let go, contrast, shadows, words and fanout pass in light and dark" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {

@@ -24,6 +24,7 @@ fn inventory_mount(state : String, calls : Array[String], payloads~ : Array[Stri
     return t
   }
   let store = SidebarStore::new(6110, fn(method, params) {
+    if method == "setSidebarTransientOpen" || method == "popupGeometry" { return }
     calls.push(method)
     if state == "settings-chromium" { payloads.push(params) }
   }, fn(_, _, _, _) { () })
@@ -78,9 +79,11 @@ fn inventory_mount(state : String, calls : Array[String], payloads~ : Array[Stri
     t.draw()
     if state == "app-menu" {
       t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+      t.run_for(500.0)
     } else if state == "tab-menu" {
       let r = t.get(view::Role::Button, label="Alpha").rect
       t.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
+      t.run_for(500.0)
     }
   }
   t.draw()
@@ -136,6 +139,7 @@ fn inventory_actions(world : World) -> Unit {
     } else if state == "sidebar" {
       let r = initial.get(view::Role::Button, label="Alpha").rect
       initial.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
+      initial.run_for(500.0)
       debug_assert(initial.query(view::Role::Button, label="Mute Tab") is Some(_), "right click opened tab menu")
       lines.push("ZAN_ENTRY\tsidebar\tButton/Alpha\t0\tcontext-menu\t" + (if calls.length() == 0 { "-" } else { calls.join(",") }))
     }

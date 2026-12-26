@@ -151,16 +151,15 @@ fn boost_method(method : String) -> Bool {
 }
 
 /// Omitting customCss preserves saved CSS. An explicit empty string clears it.
-/// On legacy hosts (`v2=false`), `name` and `colorSaturation` are omitted to match the v1 wire schema.
-pub fn json_obj_boost(b : BoostItem, css~ : Bool = true, v2~ : Bool = true) -> String {
+pub fn json_obj_boost(b : BoostItem, css~ : Bool = true) -> String {
   let sb = StringBuilder()
   jw_field(sb, "host", b.host)
-  if v2 { jw_field(sb, "name", b.name) }
+  jw_field(sb, "name", b.name)
   jw_field(sb, "enabled", b.enabled)
   jw_field(sb, "colorHex", b.color_hex)
   jw_field(sb, "colorContrast", b.color_contrast)
   jw_field(sb, "colorLightness", b.color_lightness)
-  if v2 { jw_field(sb, "colorSaturation", b.color_saturation) }
+  jw_field(sb, "colorSaturation", b.color_saturation)
   jw_field(sb, "invert", b.invert)
   jw_field(sb, "fontFamily", b.font_family)
   jw_field(sb, "fontSizePct", b.font_size_pct)
@@ -197,7 +196,7 @@ fn boost_put(store : SidebarStore, b : BoostItem, css~ : Bool = false) -> Unit {
     next.push(b)
     store.boosts.set(next)
   }
-  (store.invoke)("saveBoost", json_obj_boost(b, css=css || !b.custom_css_omitted, v2=store.boost_floating_v1.untracked()))
+  (store.invoke)("saveBoost", json_obj_boost(b, css=css || !b.custom_css_omitted))
 }
 
 /// `toggleBoost`'s parameters.
@@ -266,49 +265,31 @@ fn boost_floating_mark(wid : String, open : Bool) -> Unit {
   }
 }
 
-/// Opens Boosts on `tab`, putting Site Controls away.
-/// On hosts with `hostCaps.boostFloatingV1`, opens the right-side non-modal floating overlay (`intent: "boost"`);
-/// on older hosts, falls back to the sidebar-embedded panel (handing off via `zan_boost_ask` when invoked from
-/// an overlay surface such as toolbar Site Controls).
+/// Opens the right-side non-modal floating Boosts overlay (`intent: "boost"`) on `tab`, putting Site Controls away.
 fn boost_open(store : SidebarStore, tab : String, close_menu~ : Bool = true) -> Unit {
   let in_site_overlay = store.overlay_open.untracked() && store.overlay_intent.untracked() == "siteControls"
-  if !(store.boost_floating_v1.untracked() && in_site_overlay) {
+  if !in_site_overlay {
     store.extensions_menu_open.set(false)
   }
   store.library_open.set(false)
   zan_close_inline_creators(store)
   if close_menu { store.close_context_menu() }
-  if store.boost_floating_v1.untracked() {
-    store.boost_open.set(false)
-    let ov_scope = if tab == "code" { "code" } else if tab == "all" { "boosts" } else { "all" }
-    (store.invoke)("openCommandOverlay", json_obj_overlay("boost", ov_scope))
-    return
-  }
-  let resolved = if tab == "zap" { "main" } else { tab }
-  if store.overlay_open.untracked() {
-    // Invoked from an overlay surface (e.g. top-toolbar Site Controls) on a legacy host: hand off to the window's sidebar.
-    let (_, n, _) = zan_boost_ask.untracked()
-    zan_boost_ask.set((store.snapshot.untracked().window_id, n + 1, if resolved != "" { resolved } else { "main" }))
-    return
-  }
-  if resolved != "" { store.boost_tab.set(resolved) }
-  store.boost_open.set(true)
+  let ov_scope = if tab == "code" { "code" } else if tab == "all" { "boosts" } else { "all" }
+  (store.invoke)("openCommandOverlay", json_obj_overlay("boost", ov_scope))
 }
 
 fn boost_close(store : SidebarStore) -> Unit {
   if store.boost_zap_active.untracked() { boost_zap(store, false) }
-  store.boost_open.set(false)
 }
 
 /// Closes the right-side floating Boost overlay, exiting in-page Zap mode first if active.
 fn boost_floating_close(store : SidebarStore) -> Unit {
   if store.boost_zap_active.untracked() { boost_zap(store, false) }
-  store.boost_open.set(false)
   ov_close(store)
 }
 
-/// The Command Bar's Boost actions: `edit` and `zap` open the floating Boost overlay (or sidebar panel on older
-/// hosts), `toggle` turns the page's Boost on or off (opening Boosts where there is none yet).
+/// The Command Bar's Boost actions: `edit` and `zap` open the floating Boost overlay, `toggle` turns the page's Boost
+/// on or off (opening Boosts where there is none yet).
 /// Returns `true` when the overlay was transitioned in-place (`openCommandOverlay`), so the caller must not close it.
 fn boost_command(store : SidebarStore, what : String) -> Bool {
   let host = store.active_boost_host.untracked()
@@ -316,39 +297,15 @@ fn boost_command(store : SidebarStore, what : String) -> Bool {
     boost_turn(store, host, !b.enabled)
     return false
   }
-  if store.boost_floating_v1.untracked() {
-    if what == "zap" && host != "" && !store.boost_zap_active.untracked() {
-      boost_zap(store, true)
-    }
-    (store.invoke)("openCommandOverlay", json_obj_overlay("boost", "all"))
-    return true
+  if what == "zap" && host != "" && !store.boost_zap_active.untracked() {
+    boost_zap(store, true)
   }
-  let ask = fn(tab : String) {
-    let (_, n, _) = zan_boost_ask.untracked()
-    zan_boost_ask.set((store.snapshot.untracked().window_id, n + 1, tab))
-  }
-  // (the Command Bar closes as this runs: the sidebar that hears the ask starts the Zap, so its replies are its own)
-  if what == "zap" && host != "" {
-    ask("zap")
-  } else {
-    ask("main")
-  }
-  false
+  (store.invoke)("openCommandOverlay", json_obj_overlay("boost", "all"))
+  true
 }
 
 /// Curated harmonious shuffle presets: (color_hex, contrast, lightness, font_family).
-/// Restricted to the 5 host-supported font families so older/current hosts never clear the user's typeface.
 let boost_shuffle_presets : Array[(String, Int, Int, String)] = [
-  ("#6c8ef5", 55, 52, "sans"),
-  ("#e87b5a", 54, 48, "serif"),
-  ("#4ca982", 52, 50, "rounded"),
-  ("#9a77e6", 58, 46, "sans"),
-  ("#d6a24c", 50, 54, ""),
-  ("#e06c9f", 56, 50, "mono"),
-]
-
-/// Curated shuffle presets for hosts with the full 20-font catalog (`hostCaps.boostFloatingV1`).
-let boost_shuffle_presets_v2 : Array[(String, Int, Int, String)] = [
   ("#6c8ef5", 55, 52, "grotesk"),
   ("#e87b5a", 54, 48, "editorial"),
   ("#4ca982", 52, 50, "rounded"),
@@ -590,7 +547,7 @@ fn boost_popover_slider(
 let boost_send_ms : Double = 60.0
 let boost_edge : Double = 18.0
 
-fn boost_canvas(page : view::View, store : SidebarStore, cur : () -> BoostItem, put : (BoostItem) -> Unit, on_interact : () -> Unit, dark_by~ : () -> Bool, floating~ : Bool = false) -> Unit {
+fn boost_canvas(page : view::View, store : SidebarStore, cur : () -> BoostItem, put : (BoostItem) -> Unit, on_interact : () -> Unit, dark_by~ : () -> Bool) -> Unit {
   let dragged : signals::Signal[String] = signals::signal("")
   let dragging : signals::Signal[Bool] = signals::signal(false)
   let drag_ctx : signals::Ref[Option[(String, Int, String)]] = ui::ref_new(None)
@@ -834,13 +791,11 @@ fn boost_main_page(
   put : (BoostItem) -> Unit,
   sub_layer : signals::Signal[String],
   tune_anchor : signals::Ref[Option[view::NodeId]],
-  full_v2 : () -> Bool,
   dark_by~ : () -> Bool,
-  floating~ : Bool = false,
 ) -> Unit {
   let window_dark = dark_by
   let dismiss_sub = fn() { if sub_layer.untracked() != "" { sub_layer.set("") } }
-  boost_canvas(page, store, cur, put, dismiss_sub, dark_by=boost_dark(window_dark), floating=floating)
+  boost_canvas(page, store, cur, put, dismiss_sub, dark_by=boost_dark(window_dark))
   let dark_by = boost_dark(window_dark)
   let invert_c = signals::computed(fn(_) { cur().invert })
   let face_c = signals::computed(fn(_) { cur().font_family })
@@ -871,7 +826,7 @@ fn boost_main_page(
       let _ = shell_ui::shell_none_icon(b, size=shell_ui::IC_MD, color_by=ink)
     }, dark_by=dark_by, disabled=fn() { colors_plain_c.get() })
   })
-  // Raised font specimen card: 5×4 (20 fonts) on `boostFloatingV1` hosts, 1×5 legacy fallback on older hosts.
+  // Raised font specimen card: 5×4 (20 fonts).
   let grid_dark = boost_dark(window_dark)
   let face_sel : signals::Keyed[String] = signals::keyed()
   page.reacts(fn() { face_c.get() }, fn(k) { face_sel.set([k]) }, at_start=true)
@@ -909,22 +864,13 @@ fn boost_main_page(
     .shadow(fn() {
       if grid_dark() { (5.0, 2.5, 0x00000044L) } else { (5.0, 2.5, 0x00000018L) }
     }).shadow_outside(true)
-    card.pick(full_v2, fn(grid : view::View, is_v2 : Bool) -> Unit {
+    let _ = card.box(fn(grid : view::View) -> Unit {
       let _ = grid.gap(1.0).rigid()
-      if is_v2 {
-        for r in 0..<4 {
-          let _ = grid.box(fn(faces : view::View) -> Unit {
-            let _ = faces.row(true).gap(1.0).rigid()
-            for c in 0..<5 {
-              render_face(faces, boost_font_faces[r * 5 + c], 22.0, 12.0)
-            }
-          })
-        }
-      } else {
+      for r in 0..<4 {
         let _ = grid.box(fn(faces : view::View) -> Unit {
-          let _ = faces.row(true).gap(2.0).rigid()
-          for i in 0..<5 {
-            render_face(faces, boost_font_faces[i], 28.0, 12.0)
+          let _ = faces.row(true).gap(1.0).rigid()
+          for c in 0..<5 {
+            render_face(faces, boost_font_faces[r * 5 + c], 22.0, 12.0)
           }
         })
       }
@@ -986,10 +932,10 @@ fn boost_main_page(
   }, dark_by=dark_by, braces=true)
 }
 
-fn boost_code_page(page : view::View, store : SidebarStore, css : ui::Field, cur : () -> BoostItem, dark_by~ : () -> Bool, floating~ : Bool = false) -> Unit {
+fn boost_code_page(page : view::View, store : SidebarStore, css : ui::Field, cur : () -> BoostItem, dark_by~ : () -> Bool) -> Unit {
   let dirty = fn() { boost_css_value(store, cur()) is Some(saved) && css.text() != saved }
   let apply = fn() { if dirty() { boost_put(store, BoostItem::{ ..cur(), custom_css: css.text() }, css=true) } }
-  let code_lines = if floating { 19 } else { 9 }
+  let code_lines = 19
   let _ = page.box(fn(fw : view::View) -> Unit {
     let _ = fw.padding((0.0, 4.0, 0.0, 4.0)).rigid().clips(true)
     .ground(fn() { boost_card_bg(dark_by()) })
@@ -1037,11 +983,7 @@ fn boost_all_page(page : view::View, store : SidebarStore, dark_by~ : () -> Bool
   page.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(foot : view::View) -> Unit {
     let _ = foot.rigid()
     boost_bar(foot, "Manage Boosts in Settings", "Manage in Settings…", shell_ui::ICON_SETTINGS, fn() {
-      if store.boost_floating_v1.untracked() {
-        if store.boost_zap_active.untracked() { boost_zap(store, false) }
-      } else {
-        boost_close(store)
-      }
+      if store.boost_zap_active.untracked() { boost_zap(store, false) }
       boosts_manage_open(store)
     }, dark_by=dark_by)
   })
@@ -1087,8 +1029,7 @@ fn boost_menu_row(
   }, disabled=disabled)
 }
 
-/// Shared Boosts 2.0 card shell rendered either inside the legacy sidebar popover (`floating=false`, 5-font fallback)
-/// or full-bleed inside the right-side non-modal floating overlay (`floating=true`, full 20 fonts / Rename / Saturation).
+/// Boosts 2.0 card shell rendered full-bleed inside the right-side non-modal floating overlay.
 fn build_boost_card_shell(
   root : view::View,
   layer : view::View,
@@ -1097,9 +1038,6 @@ fn build_boost_card_shell(
   cur : signals::Computed[BoostItem],
   put : (BoostItem) -> Unit,
   css : ui::Field,
-  anchors : Array[signals::Ref[Option[(view::NodeId, Bool)]]],
-  floating : Bool,
-  full_v2 : () -> Bool,
   on_close : () -> Unit,
   escape_out : Option[signals::Ref[Option[() -> Bool]]],
   dark_by~ : () -> Bool,
@@ -1167,50 +1105,24 @@ fn build_boost_card_shell(
     sub_layer.set("")
     renaming.set(false)
   }, at_start=false)
-  let panel_w = fn() { let w = store.sidebar_content_w(root); if w > 0.0 { (w - 16.0).min(208.0) } else { 208.0 } }
   let _ = layer.box(fn(card) {
-    let mut hung_on : Option[view::View] = None
-    if floating {
-      let _ = card.width(fn() { Some((root.window_w() - 14.0).min(214.0).max(180.0)) })
-      .radius(20.0).rigid()
-      .says(Some(view::said(.Dialog, label="Boost")))
-      .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
-      .on_press(fn() { if sub_layer.untracked() != "" { sub_layer.set("") } })
-      .on_focused_key(escape_sub)
-      .ground(fn() { boost_card_bg(dark_by()) })
-      .edge(fn() { (0.5, boost_card_edge(dark_by())) })
-      .shadow(fn() { if dark_by() { (5.0, 2.0, 0x00000058L) } else { (5.0, 2.0, 0x0000001EL) } })
-      .shadow_outside(true)
-    } else {
-      for a in anchors {
-        if hung_on is None && a.v is Some((id, _)) && root.tree.view_of(id) is Some(v) {
-          let _ = card.beside(id, side=.Bottom, along=.End, offset=6.0, padding=8.0)
-          hung_on = Some(v)
-        }
-      }
-      if hung_on is None { let _ = card.over(true, edges=(None, Some(store.top_inset.untracked().to_double() + 44.0), Some(8.0), None)) }
-      let _ = card.width(fn() { Some(panel_w()) })
-      .radius(12.0).rigid()
-      .says(Some(view::said(.Dialog, label="Boost")))
-      .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
-      .on_press(fn() { if sub_layer.untracked() != "" { sub_layer.set("") } })
-      .on_focused_key(escape_sub)
-      .ground(fn() { sidebar_menu_ground_for(dark_by()) })
-      .edge(fn() { (0.5, shell_ui::shell_popover_edge_color(dark_by())) })
-      .shadow(fn() { shell_ui::shell_popover_shadow(dark_by(), room=8.0) })
-      .shadow_outside(true)
-    }
+    let _ = card.width(fn() { Some((root.window_w() - 14.0).min(214.0).max(180.0)) })
+    .radius(20.0).rigid()
+    .says(Some(view::said(.Dialog, label="Boost")))
+    .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+    .on_press(fn() { if sub_layer.untracked() != "" { sub_layer.set("") } })
+    .on_focused_key(escape_sub)
+    .ground(fn() { boost_card_bg(dark_by()) })
+    .edge(fn() { (0.5, boost_card_edge(dark_by())) })
+    .shadow(fn() { if dark_by() { (5.0, 2.0, 0x00000058L) } else { (5.0, 2.0, 0x0000001EL) } })
+    .shadow_outside(true)
     card.focusable(true, keys=0).tab_stop(fn() { card.focused() }) |> ignore
     let _ = card.box(fn(words : view::View) -> Unit {
-      if !floating {
-        shell_ui::shell_menu_reveal(card, body=words, fn() { (1.0, 0.0) }, ready_by=fn() { card.laid_size_told() is Some(_) })
-      }
       // Arc-style cool #F5F5F7 top header (38pt) + 0.5pt bottom hairline divider.
       let _ = words.box(fn(head_wrap : view::View) -> Unit {
         let _ = head_wrap.rigid()
         let _ = head_wrap.box(fn(head_bg : view::View) -> Unit {
-          let head_r = if floating { 20.0 } else { 12.0 }
-          let _ = head_bg.corners(Some((head_r, head_r, 0.0, 0.0))).rigid()
+          let _ = head_bg.corners(Some((20.0, 20.0, 0.0, 0.0))).rigid()
           .ground(fn() { boost_header_bg(dark_by()) })
           boost_row(head_bg, 40.0, fn(head) {
             let _ = head.gap(4.0).padding((10.0, 0.0, 10.0, 0.0))
@@ -1322,28 +1234,21 @@ fn build_boost_card_shell(
           if store.is_off_the_record.get() { "A private window keeps no Boosts." } else { "Open a site to change its colors, type and clutter. Your Boosts are below." }
         } />
       })
-      let top = match hung_on { Some(v) => { let (_, y, _, h) = v.laid_window_now(); y + h + 6.0 }; None => store.top_inset.untracked().to_double() + 44.0 }
       let held : signals::Ref[Option[view::View]] = ui::ref_new(None)
       let held_rev = signals::signal(0)
       let _ = words.box(fn(body : view::View) -> Unit {
         let _ = body.clips(true).rigid().height(fn() {
-          let room = if floating {
-            (root.window_h() - 43.0 - (if host() == "" { 44.0 } else { 0.0 })).max(120.0)
-          } else {
-            (root.window_h() - top - 44.0 - 8.0).max(120.0)
-          }
+          let room = (root.window_h() - 43.0 - (if host() == "" { 44.0 } else { 0.0 })).max(120.0)
           let _ = held_rev.get()
           match held.v { Some(c) => match c.laid_size_told() { Some(z) => Some(z.1.min(room)); None => Some(room) }; None => Some(room) }
         })
         let _ = shell_ui::shell_scroll_box(body, dark_by=dark_by, fn(rows : view::View) -> Unit {
           rows.pick(tab, fn(page : view::View, which : String) -> Unit {
             let dark_by = boost_dark(dark_by)
-            let pad_x = if floating { 16.0 } else { 12.0 }
-            let pad_b = if floating { 16.0 } else { 12.0 }
-            let _ = page.padding((pad_x, 10.0, pad_x, pad_b)).gap(if floating { 6.0 } else { 8.0 }).rigid()
-            if which == "code" { boost_code_page(page, store, css, fn() { cur.get() }, dark_by=dark_by, floating=floating) }
+            let _ = page.padding((16.0, 10.0, 16.0, 16.0)).gap(6.0).rigid()
+            if which == "code" { boost_code_page(page, store, css, fn() { cur.get() }, dark_by=dark_by) }
             else if which == "all" { boost_all_page(page, store, dark_by=dark_by) }
-            else { boost_main_page(page, store, fn() { cur.get() }, put, sub_layer, tune_anchor, full_v2, dark_by=dark_by, floating=floating) }
+            else { boost_main_page(page, store, fn() { cur.get() }, put, sub_layer, tune_anchor, dark_by=dark_by) }
           })
           held.v = Some(rows)
           held_rev.set(1)
@@ -1354,11 +1259,8 @@ fn build_boost_card_shell(
   // Floating Boost Title Dropdown Menu (Arc Boosts 2.0, Ref 05-53-00).
   layer.show(fn() { sub_layer.get() == "menu" && !sub() }, at_once=true, fn(mwrap : view::View) -> Unit {
     let menu_dark = boost_dark(dark_by)
-    let menu_w = fn() {
-      if floating { (root.window_w() - 32.0).min(198.0).max(176.0) }
-      else { let w = store.sidebar_content_w(root); if w > 0.0 { (w - 16.0).min(188.0) } else { 188.0 } }
-    }
-    let menu_pad = if floating { 14.0 } else { 8.0 }
+    let menu_w = fn() { (root.window_w() - 32.0).min(198.0).max(176.0) }
+    let menu_pad = 14.0
     let _ = mwrap.box(fn(menu : view::View) -> Unit {
       match title_anchor.v {
         Some(aid) => { let _ = menu.beside(aid, side=.Bottom, along=.Start, offset=4.0, padding=menu_pad) }
@@ -1371,32 +1273,28 @@ fn build_boost_card_shell(
       .on_focused_key(escape_sub)
       .ground(fn() { boost_font_card_bg(menu_dark()) })
       .edge(fn() { (0.5, boost_card_edge(menu_dark())) })
-      .shadow(fn() { shell_ui::shell_popover_shadow(menu_dark(), room=if floating { 12.0 } else { 8.0 }) }).shadow_outside(true)
+      .shadow(fn() { shell_ui::shell_popover_shadow(menu_dark(), room=12.0) }).shadow_outside(true)
       menu.focusable(true, keys=0).tab_stop(fn() { menu.focused() }) |> ignore
       menu.ask_focus(visible=false) |> ignore
       let _ = menu.box(fn(mbody : view::View) -> Unit {
         let _ = mbody.clips(true).rigid().height(fn() {
           let wh = root.window_h()
-          let room = if wh > 0.0 { (wh - (if floating { 68.0 } else { 44.0 })).max(72.0) } else { 320.0 }
-          let ch = 138.0 + (if full_v2() { 32.0 } else { 0.0 }) + (if cur.get().zapped_selectors.length() > 0 { 64.0 } else { 0.0 })
+          let room = if wh > 0.0 { (wh - 68.0).max(72.0) } else { 320.0 }
+          let ch = 170.0 + (if cur.get().zapped_selectors.length() > 0 { 64.0 } else { 0.0 })
           Some(ch.min(room))
         })
         let _ = shell_ui::shell_scroll_box(mbody, dark_by=menu_dark, fn(items : view::View) -> Unit {
           let _ = items.gap(2.0)
-          items.show(full_v2, at_once=true, fn(rn : view::View) -> Unit {
-            let _ = rn.rigid()
-            boost_menu_row(rn, "Rename this Boost...", fn() {
-              sub_layer.set("")
-              rename_field.set(cur.untracked().name)
-              renaming.set(true)
-            }, dark_by=menu_dark)
-          })
+          boost_menu_row(items, "Rename this Boost...", fn() {
+            sub_layer.set("")
+            rename_field.set(cur.untracked().name)
+            renaming.set(true)
+          }, dark_by=menu_dark)
           boost_menu_row(items, "Shuffle", fn() {
             sub_layer.set("")
-            let presets = if full_v2() { boost_shuffle_presets_v2 } else { boost_shuffle_presets }
-            let idx = shuffle_idx.v % presets.length()
+            let idx = shuffle_idx.v % boost_shuffle_presets.length()
             shuffle_idx.v = idx + 1
-            let (hex, con, lit, font) = presets[idx]
+            let (hex, con, lit, font) = boost_shuffle_presets[idx]
             put(BoostItem::{ ..cur.untracked(), color_hex: hex, color_contrast: con, color_lightness: lit, color_saturation: 100, font_family: font })
           }, dark_by=menu_dark)
           items.show(fn() { cur.get().zapped_selectors.length() > 0 }, at_once=true, fn(zops : view::View) -> Unit {
@@ -1439,11 +1337,8 @@ fn build_boost_card_shell(
     let contrast_c = signals::computed(fn(_) { cur.get().color_contrast })
     let light_c = signals::computed(fn(_) { cur.get().color_lightness })
     let sat_c = signals::computed(fn(_) { cur.get().color_saturation })
-    let pop_w = fn() {
-      if floating { (root.window_w() - 28.0).min(238.0).max(200.0) }
-      else { let w = store.sidebar_content_w(root); if w > 0.0 { (w - 16.0).min(208.0) } else { 208.0 } }
-    }
-    let pop_pad = if floating { 14.0 } else { 8.0 }
+    let pop_w = fn() { (root.window_w() - 28.0).min(238.0).max(200.0) }
+    let pop_pad = 14.0
     let opened_ctx = (host(), store.active_tab_id.untracked(), store.active_space_id.untracked())
     let put_slider = fn(b : BoostItem) {
       if (host(), store.active_tab_id.untracked(), store.active_space_id.untracked()) == opened_ctx {
@@ -1462,15 +1357,12 @@ fn build_boost_card_shell(
       .on_focused_key(escape_sub)
       .ground(fn() { boost_font_card_bg(pop_dark()) })
       .edge(fn() { (0.5, boost_card_edge(pop_dark())) })
-      .shadow(fn() { shell_ui::shell_popover_shadow(pop_dark(), room=if floating { 12.0 } else { 8.0 }) }).shadow_outside(true)
+      .shadow(fn() { shell_ui::shell_popover_shadow(pop_dark(), room=12.0) }).shadow_outside(true)
       pop.focusable(true, keys=0).tab_stop(fn() { pop.focused() }) |> ignore
       pop.ask_focus(visible=false) |> ignore
       boost_popover_slider(pop, "Contrast", fn() { contrast_c.get() }, fn(v) { put_slider(BoostItem::{ ..cur.untracked(), color_contrast: v }) }, untinted, dark_by=pop_dark)
       boost_popover_slider(pop, "Brightness", fn() { light_c.get() }, fn(v) { put_slider(BoostItem::{ ..cur.untracked(), color_lightness: v }) }, untinted, dark_by=pop_dark)
-      pop.show(full_v2, at_once=true, fn(sat_wrap : view::View) -> Unit {
-        let _ = sat_wrap.rigid()
-        boost_popover_slider(sat_wrap, "Original Saturation", fn() { sat_c.get() }, fn(v) { put_slider(BoostItem::{ ..cur.untracked(), color_saturation: v }) }, fn() { false }, dark_by=pop_dark)
-      })
+      boost_popover_slider(pop, "Original Saturation", fn() { sat_c.get() }, fn(v) { put_slider(BoostItem::{ ..cur.untracked(), color_saturation: v }) }, fn() { false }, dark_by=pop_dark)
       // Upward caret centered above the popover card, painted after pop's ground to seamlessly overlap its top hairline.
       let _ = pop.box(fn(caret_row : view::View) -> Unit {
         let _ = caret_row.over(true, edges=(Some(0.0), Some(-6.0), Some(0.0), None)).height(7.0).rigid().center().points(false)
@@ -1489,54 +1381,18 @@ fn build_boost_card_shell(
   })
 }
 
-/// The legacy sidebar-embedded Boost panel (used on older hosts without `hostCaps.boostFloatingV1`).
-fn build_boost_panel(root : view::View, store : SidebarStore, anchors : Array[signals::Ref[Option[(view::NodeId, Bool)]]], dark_by~ : () -> Bool) -> Unit {
-  let host = fn() { if store.is_off_the_record.get() { "" } else { store.active_boost_host.get() } }
-  let cur = signals::computed(fn(_) -> BoostItem {
-    let h = host()
-    match boost_find(store, h) { Some(b) => b; None => BoostItem::blank(h) }
-  })
-  let put = fn(b : BoostItem) {
-    if b.host == "" { return }
-    match boost_find(store, b.host) {
-      Some(prev) if prev == b => ()
-      _ => boost_put(store, b)
-    }
-  }
-  let css = store.boost_css
-  let kept_css : signals::Ref[String] = ui::ref_new("")
-  root.reacts(fn() { (host(), store.active_profile_id.get()) }, fn(_) {
-    kept_css.v = boost_css_value(store, cur.untracked()).unwrap_or("")
-    css.set(kept_css.v)
-  }, at_start=true)
-  boost_watch_css(root, store, host, fn() { store.boost_open.get() && !store.boost_floating_v1.get() }, css, kept_css)
-  root.reacts(fn() { zan_boost_ask.get() }, fn(ask) {
-    let (window, n, tab) = ask
-    if n > 0 && window != "" && window == store.snapshot.untracked().window_id {
-      if tab == "zap" && host() != "" && !store.boost_zap_active.untracked() { boost_zap(store, true) }
-      boost_open(store, tab)
-    }
-  }, at_start=false)
+/// Keeps floating Boost & Zap lifecycle synchronized with sidebar menus, toolbar switches, and external Zap starts.
+fn boost_watch_external_zap(root : view::View, store : SidebarStore) -> Unit {
   root.reacts(fn() { store.context_menu_kind.get() != "" }, fn(open) { if open { boost_close(store) } }, at_start=false)
   root.reacts(fn() { store.top_toolbar_visible.get() }, fn(_) { boost_close(store) }, at_start=false)
   root.reacts(fn() { store.boost_zap_active.get() }, fn(on) {
     let wid = store.snapshot.untracked().window_id
     let floating_open = (wid != "" && zan_boost_floating_windows.untracked().contains(wid)) ||
       (store.overlay_open.untracked() && store.overlay_intent.untracked() == "boost")
-    if on && !(store.boost_floating_v1.untracked() && floating_open) {
+    if on && !floating_open {
       boost_open(store, "main")
     }
   }, at_start=true)
-  shell_ui::shell_menu_show(root, fn() { store.boost_open.get() && !store.boost_floating_v1.get() }, fn(layer) {
-    let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).stacked(51)
-  }, fn(layer) {
-    build_boost_card_shell(
-      root, layer, store, host, cur, put, css, anchors,
-      false, fn() { false },
-      shell_ui::shell_menu_closes(fn() { boost_close(store) }),
-      None, dark_by=dark_by,
-    )
-  })
 }
 
 /// Right-side non-modal floating Boosts 2.0 overlay (`overlay_view.pion`, `intent == "boost"`).
@@ -1593,8 +1449,7 @@ fn build_boost_floating_overlay(
       if wid_ref.v != "" { boost_floating_mark(wid_ref.v, false); wid_ref.v = "" }
     })
     build_boost_card_shell(
-      root, layer, store, host, cur, put, css, [],
-      true, fn() { store.boost_floating_v1.get() },
+      root, layer, store, host, cur, put, css,
       fn() { boost_floating_close(store) },
       Some(escape_out), dark_by=dark_by,
     )
@@ -1643,7 +1498,7 @@ fn site_boost_row(section : view::View, store : SidebarStore, close : () -> Unit
   site_row(section, store, fn(row : view::View) -> Unit {
     let _ = site_row_button(row, store, fn() { if found() is Some(_) { "Edit Boost" } else { "Boost This Site" } }, fn(_) {
       let popup_open = store.context_menu_kind.untracked() == "siteControls" && store.popup.presented.untracked()
-      if !(store.boost_floating_v1.untracked() && store.overlay_open.untracked() && store.overlay_intent.untracked() == "siteControls") {
+      if !(store.overlay_open.untracked() && store.overlay_intent.untracked() == "siteControls") {
         close()
       }
       boost_open(store, "main", close_menu=!popup_open)

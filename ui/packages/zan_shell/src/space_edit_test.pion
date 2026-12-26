@@ -70,12 +70,11 @@ fn sex_audit(t : ui::Tester, label : String, overlay~ : Bool = false) -> Unit {
   debug_assert(t.fanout_faults().length() == 0, label + ": no signal feeds more than 64: " + t.fanout_faults().join("; "))
 }
 
-test "updateSpace: only what changed, an icon of \"\" for the default, and hostCaps.updateSpaceV1 read" {
+test "updateSpace: only what changed, an icon of \"\" for the default" {
   debug_assert(json_obj_update_space("sp-a", Some("Work"), None) == "{\"id\":\"sp-a\",\"name\":\"Work\"}", "name")
   debug_assert(json_obj_update_space("sp-a", None, Some("🚀")) == "{\"id\":\"sp-a\",\"icon\":\"🚀\"}", "emoji")
   debug_assert(json_obj_update_space("sp-a", None, Some("")) == "{\"id\":\"sp-a\",\"icon\":\"\"}", "default icon")
   debug_assert(json_obj_update_space("sp-\"a", Some("A \"B\""), Some("icon:heart")) == "{\"id\":\"sp-\\\"a\",\"name\":\"A \\\"B\\\"\",\"icon\":\"icon:heart\"}", "escaped, both")
-  debug_assert(parse_snapshot_json(sex_json()).update_space_capable && !parse_snapshot_json(sex_json(caps=false)).update_space_capable, "hostCaps")
 }
 
 test "Library Spaces: the pen opens the row's editor; icon and name go with one updateSpace, once; a reply closes it" {
@@ -209,19 +208,12 @@ test "Library Spaces: the editor and its picker fit a narrow sidebar; nothing to
       sex_audit(t, "library space editor \{w}")
       t.dispose()
     }
-    for json in [sex_json(caps=false), sex_json(otr=true)] {
-      let store = sex_store([], signals::ref_new(0L), json~)
-      let t = sex_library(store, 280.0)
-      debug_assert(t.query(view::Role::Button, label="Edit Space Work") is None && t.query(view::Role::Button, label="Change Icon of Space Work") is None, "no entry")
-      zan_space_edit_open(store, "library", "sp-b", SPACE_EDIT_ROW)
-      debug_assert(store.space_edit.id.v == "", "nor opened")
-      t.dispose()
-    }
-    // A host that stops offering it closes an editor open.
-    let store = sex_store([], signals::ref_new(0L))
+    let store = sex_store([], signals::ref_new(0L), json=sex_json(otr=true))
+    let t = sex_library(store, 280.0)
+    debug_assert(t.query(view::Role::Button, label="Edit Space Work") is None && t.query(view::Role::Button, label="Change Icon of Space Work") is None, "no entry in private window")
     zan_space_edit_open(store, "library", "sp-b", SPACE_EDIT_ROW)
-    store.apply_snapshot(parse_snapshot_json(sex_json(caps=false)))
-    debug_assert(store.space_edit.id.v == "", "closed with the host's leave")
+    debug_assert(store.space_edit.id.v == "", "nor opened")
+    t.dispose()
   })
 }
 
@@ -278,10 +270,6 @@ test "Settings Spaces: the pen edits the name, the avatar the icon under the row
     t.key(ui::key_escape)
     t.run_for(100.0)
     debug_assert(store.space_edit.id.v == "" && store.overlay_open.get(), "Escape: the picker gone, Settings kept")
-    // Without the host's leave: the avatars are only avatars, no pen.
-    store.apply_snapshot(parse_snapshot_json(sex_json(caps=false, overlay=true)))
-    t.run_for(200.0)
-    debug_assert(t.query(view::Role::Button, label="Edit Space Work") is None && t.query(view::Role::Button, label="Change Icon of Space Home") is None, "none")
     t.dispose()
   })
 }

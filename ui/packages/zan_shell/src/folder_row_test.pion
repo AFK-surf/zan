@@ -31,6 +31,7 @@ test "New Folder placeholder inserts at exact final slot (root-end and subfolder
 
     // 1. Top-level New Folder: placeholder lands below last root folder (Beta) and above PinTab.
     t.click(view::Role::Button, label="Create New")
+    t.run_for(500.0)
     t.click(view::Role::Button, label="New Folder")
     t.run_for(200.0)
     debug_assert(store.new_folder_open.get() && store.new_folder_field.focused(), "top-level placeholder opens and focuses")
@@ -111,7 +112,7 @@ test "Rename Folder: context menu entry, inline edit commit/cancel/IME/outside-c
     // 1. Folder context menu exposes Rename… and clicking it opens inline rename pre-filled with Alpha.
     let alpha_r = t.get(view::Role::Button, label="Alpha").rect
     t.right_click(alpha_r.0 + 40.0, alpha_r.1 + 16.0)
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(t.query(view::Role::Button, label="Rename Alpha") is Some(_) && t.find("Rename…") is Some(_), "folder menu shows Rename…")
     t.act(view::Role::Button, view::Action::Activate, label="Rename Alpha")
     t.run_for(200.0)
@@ -200,7 +201,7 @@ test "Rename Folder mixed-version gate hides menu item when host lacks folderRen
     t.draw()
     let alpha_r = t.get(view::Role::Button, label="Alpha").rect
     t.right_click(alpha_r.0 + 40.0, alpha_r.1 + 16.0)
-    t.draw()
+    t.run_for(500.0)
     debug_assert(t.query(view::Role::Button, label="Rename Alpha") is None, "old host without folderRenameCapable hides Rename Folder")
     debug_assert(t.query(view::Role::Button, label="New Subfolder in Alpha") is Some(_), "other folder menu actions remain visible")
 
@@ -236,6 +237,7 @@ test "New Folder placeholder mounts, scrolls into view, and focuses from bottom 
     t.run_for(200.0)
 
     t.click(view::Role::Button, label="Create New")
+    t.run_for(500.0)
     t.click(view::Role::Button, label="New Folder")
     t.run_for(200.0)
 
@@ -261,6 +263,7 @@ test "Late createFolder reply from prior sidebar submit does not clobber newly o
 
     // Submit draft A from sidebar inline placeholder (closes synchronously, invoke in-flight).
     t.click(view::Role::Button, label="Create New")
+    t.run_for(500.0)
     t.click(view::Role::Button, label="New Folder")
     t.draw()
     store.new_folder_field.set("DraftA")
@@ -272,6 +275,7 @@ test "Late createFolder reply from prior sidebar submit does not clobber newly o
 
     // User immediately opens New Folder again and types DraftB before DraftA reply arrives.
     t.click(view::Role::Button, label="Create New")
+    t.run_for(500.0)
     t.click(view::Role::Button, label="New Folder")
     t.draw()
     store.new_folder_field.set("DraftB")

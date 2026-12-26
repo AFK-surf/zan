@@ -91,9 +91,8 @@ pub fn LibSpaceDrag::order(self : LibSpaceDrag, keys : Array[String]) -> Array[S
   held
 }
 
-/// Whether Spaces are put in order here: the host can, and at least two of them are the Profile in use's.
+/// Whether Spaces are put in order here: at least two of them belong to the Profile in use.
 pub fn zan_lib_spaces_reorder_on(store : SidebarStore) -> Bool {
-  if !store.snapshot.get().reorder_spaces_capable { return false }
   let mut n = 0
   for id in store.space_ids.get() { if zan_space_can_edit(store, id) { n += 1 } }
   n >= 2

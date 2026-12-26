@@ -43,7 +43,7 @@ test "app menu v2: Zoom, Full Screen, Print and Exit reach the host; − % + kee
     store.apply_snapshot(amv2_snapshot("\"zoomPercent\":125,"))
     t.draw()
     t.click(view::Role::Button, label="Zan Menu")
-    t.run_for(200.0)
+    t.run_for(500.0)
     for label in amv2_layer2 {
       debug_assert(t.query(view::Role::MenuItem, label=label) is Some(_), "the menu lists " + label)
     }
@@ -89,7 +89,7 @@ test "app menu v2: Zoom, Full Screen, Print and Exit reach the host; − % + kee
     for step in [("Enter Full Screen", "fullscreen", false), ("Print", "print", false), ("Exit Zan", "exit", false)] {
       if store.context_menu_kind.get() != "app" {
         t.click(view::Role::Button, label="Zan Menu")
-        t.run_for(200.0)
+        t.run_for(500.0)
       }
       calls.clear()
       t.click(view::Role::MenuItem, label=step.0)
@@ -100,7 +100,7 @@ test "app menu v2: Zoom, Full Screen, Print and Exit reach the host; − % + kee
     // In full screen the row offers the way out.
     store.apply_snapshot(amv2_snapshot("\"isFullscreen\":true,"))
     t.click(view::Role::Button, label="Zan Menu")
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(t.query(view::Role::MenuItem, label="Exit Full Screen") is Some(_) && t.query(view::Role::MenuItem, label="Enter Full Screen") is None, "full screen: Exit Full Screen")
     calls.clear()
     t.click(view::Role::MenuItem, label="Exit Full Screen")
@@ -119,9 +119,9 @@ test "app menu v2: More Tools adds Delete Browsing Data and Task Manager, never 
     t.draw()
     for step in [("Delete Browsing Data", "clearBrowsingData"), ("Task Manager", "taskManager")] {
       t.click(view::Role::Button, label="Zan Menu")
-      t.run_for(200.0)
+      t.run_for(500.0)
       t.click(view::Role::MenuItem, label="More Tools")
-      t.run_for(200.0)
+      t.run_for(500.0)
       debug_assert(t.query(view::Role::MenuItem, label="Chromium Settings") is None, "no Chromium Settings in More Tools")
       am_assert_rules(t, "v2 More Tools", region="More Tools Menu")
       am_assert_whole(t, "v2 More Tools at 240pt")
@@ -141,10 +141,10 @@ test "app menu v2: More Tools adds Delete Browsing Data and Task Manager, never 
       let tag = if dark { "dark" } else { "light" }
       for more in [false, true] {
         t.click(view::Role::Button, label="Zan Menu")
-        t.run_for(200.0)
+        t.run_for(500.0)
         if more {
           t.click(view::Role::MenuItem, label="More Tools")
-          t.run_for(200.0)
+          t.run_for(500.0)
         }
         let what = "v2 " + tag + (if more { " More Tools" } else { " menu" })
         debug_assert(t.contrast_faults().length() == 0, what + " contrast: " + t.contrast_faults().join("; "))
@@ -161,28 +161,6 @@ test "app menu v2: More Tools adds Delete Browsing Data and Task Manager, never 
   })
 }
 
-test "app menu v2: an older host shows none of the Layer 2 rows" {
-  with_zan_test_globals(fn() {
-    let store = SidebarStore::new(5305, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = amv2_tester(store)
-    store.apply_snapshot(amv2_snapshot("\"zoomPercent\":125,\"appMenuToggleSeq\":3,", v2=false))
-    t.draw()
-    t.click(view::Role::Button, label="Zan Menu")
-    t.run_for(200.0)
-    for label in amv2_layer2 {
-      debug_assert(t.query(view::Role::MenuItem, label=label) is None, "an older host: no " + label)
-    }
-    am_assert_rules(t, "older host menu")
-    t.click(view::Role::MenuItem, label="More Tools")
-    t.run_for(200.0)
-    for label in ["Delete Browsing Data", "Task Manager"] {
-      debug_assert(t.query(view::Role::MenuItem, label=label) is None, "an older host: no " + label)
-    }
-    am_assert_rules(t, "older host More Tools", region="More Tools Menu")
-    t.dispose()
-  })
-}
-
 test "app menu v2: on the empty tab − % + and Print read as off and tell the host nothing; Full Screen still works" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
@@ -194,7 +172,7 @@ test "app menu v2: on the empty tab − % + and Print read as off and tell the h
       store.has_host_dark_mode.set(dark)
       store.dark_mode.set(dark)
       t.click(view::Role::Button, label="Zan Menu")
-      t.run_for(200.0)
+      t.run_for(500.0)
       for label in ["Zoom Out", "Reset Zoom to 100%", "Zoom In", "Print"] {
         calls.clear()
         t.click(view::Role::MenuItem, label=label)
@@ -222,7 +200,7 @@ test "app menu v2: the keys pass the Zoom row with one step each way, move along
     t.draw()
     t.key(ui::key_tab)
     t.key(ui::key_code_enter)
-    t.run_for(200.0)
+    t.run_for(500.0)
     // New Tab, New Window, New Private Window, Reopen Closed Tab: three Downs to Reopen.
     for _ in 0..<3 { t.key(ui::key_code_down) }
     t.draw()
@@ -255,7 +233,7 @@ test "app menu v2: the keys pass the Zoom row with one step each way, move along
     store.apply_snapshot(amv2_snapshot("\"activeIsPlaceholder\":true,"))
     t.draw()
     t.key(ui::key_code_enter)
-    t.run_for(200.0)
+    t.run_for(500.0)
     for _ in 0..<4 { t.key(ui::key_code_down) }
     debug_assert(amv2_focused().0 == "Enter Full Screen", "empty tab: Down enters the row at Full Screen (" + amv2_focused().0 + ")")
     t.key(ui::key_code_left)
@@ -273,25 +251,25 @@ test "app menu v2: Alt+F / F10 (appMenuToggleSeq) open the menu as the keys do a
     // (a sidebar made anew finds the host's count already at 4: nothing opens)
     store.apply_snapshot(amv2_snapshot("\"appMenuToggleSeq\":4,"))
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(store.context_menu_kind.get() == "", "an old count opens nothing")
     store.apply_snapshot(amv2_snapshot("\"appMenuToggleSeq\":4,\"zoomPercent\":110,"))
     t.draw()
     debug_assert(store.context_menu_kind.get() == "", "the same count again opens nothing")
     store.apply_snapshot(amv2_snapshot("\"appMenuToggleSeq\":5,"))
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(store.context_menu_kind.get() == "app", "the next count opens the Zan Menu")
     debug_assert(amv2_focused() == ("Open a New Tab", true), "opened by the keys: the first row has the focus, shown (" + amv2_focused().0 + ")")
     store.apply_snapshot(amv2_snapshot("\"appMenuToggleSeq\":6,"))
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(store.context_menu_kind.get() == "", "the next closes it")
     debug_assert(amv2_focused() == ("Zan Menu", true), "the focus back on its button (" + amv2_focused().0 + ")")
     // A private window too.
     store.apply_snapshot(amv2_snapshot("\"appMenuToggleSeq\":7,\"isOffTheRecord\":true,"))
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(store.context_menu_kind.get() == "app", "a private window's opens too")
     t.dispose()
   })
@@ -306,10 +284,10 @@ test "app menu v2: a private window's More Tools keeps Task Manager and drops De
     store.dark_mode.set(true)
     t.draw()
     t.click(view::Role::Button, label="Zan Menu")
-    t.run_for(200.0)
+    t.run_for(500.0)
     am_assert_rules(t, "private v2 menu")
     t.click(view::Role::MenuItem, label="More Tools")
-    t.run_for(200.0)
+    t.run_for(500.0)
     for label in ["Bookmarks", "Import Browser Data…", "Delete Browsing Data"] {
       debug_assert(t.query(view::Role::MenuItem, label=label) is None, "a private window: no " + label)
     }

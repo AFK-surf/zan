@@ -12,7 +12,7 @@ fn mvm_open(n : Int, calls : Array[String]) -> (SidebarStore, ui::Tester) {
   t.draw()
   let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
   t.right_click(x + 30.0, y + h / 2.0)
-  t.run_for(250.0)
+  t.run_for(500.0)
   (store, t)
 }
 

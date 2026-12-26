@@ -28,7 +28,7 @@ test "Pinned tab context menu dispatches resetPinnedTab, unloadTab, force closeT
       calls.clear()
       let r = t.get(view::Role::Button, label=label).rect
       t.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
-      t.draw()
+      t.run_for(500.0)
     }
 
     open_menu("Mail")

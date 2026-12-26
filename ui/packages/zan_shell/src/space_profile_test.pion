@@ -82,7 +82,7 @@ test "space menu: another Space's Set Profile asks once the window shows that Sp
   })
 }
 
-test "space menu: no Set Profile for the last Space of a Profile, with one Profile alone, or on a host that cannot" {
+test "space menu: no Set Profile for the last Space of a Profile or with one Profile alone" {
   with_zan_test_globals(fn() {
     let has = fn(snap : SidebarSnapshot, name : String, sid : String) -> Bool {
       let store = sim_store([])
@@ -95,7 +95,6 @@ test "space menu: no Set Profile for the last Space of a Profile, with one Profi
     }
     debug_assert(has(sim_snapshot(play_of="Other"), "Work", "s0"), "Work, one of two of its Profile")
     debug_assert(!has(sim_snapshot(play_of="Other"), "Play", "s2"), "Play, the last of its Profile")
-    debug_assert(!has(sim_snapshot(caps=false), "Work", "s0"), "a host that cannot")
     debug_assert(!has(sim_snapshot(one=true), "Work", "s0"), "one Profile alone")
   })
 }

@@ -208,18 +208,6 @@ test "Library Spaces columns: a Space is put in a new place among the Profile in
     debug_assert(calls.length() == 0 && x_of("Home") < x_of("Work"), "a short drag: nothing asked: " + calls.join(","))
     fd_audit(t, "library spaces columns reorder")
     t.dispose()
-
-    // (a host that cannot: no handle, no Move rows)
-    let none : Array[String] = []
-    let old = lib_cols_store(5807, none)
-    let t2 = lib_tester(old, 900.0)
-    t2.draw()
-    lib_cols_open(t2)
-    debug_assert(t2.query(view::Role::Button, label="Move Space Home") is None, "no handle without reorderSpacesV1")
-    t2.click(view::Role::Button, label="More for Space Home")
-    t2.run_for(300.0)
-    debug_assert(t2.query(view::Role::Button, label="Move Right") is None, "no Move rows either")
-    t2.dispose()
   })
 }
 
@@ -551,7 +539,7 @@ test "Library Spaces columns: right-click context menus on tabs, folders, and sa
     // 1. Right-click a tab in non-active Space Work: opens Tab context menu with Move to Folder scoped to Work's folders.
     let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Docs", within=work).rect
     t.right_click(dx + dw * 0.5, dy + dh * 0.5)
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(store.library_open.get() && store.context_menu_kind.get() == "tab" && store.context_menu_target_id.get() == "22", "tab right-click opens tab menu without closing Library")
     t.click(view::Role::Button, label="Move to Folder")
     t.run_for(150.0)
@@ -567,7 +555,7 @@ test "Library Spaces columns: right-click context menus on tabs, folders, and sa
     // 2. Right-click a folder in Work: opens Folder context menu without closing Library; Escape closes menu first, keeping Library open.
     let (fx, fy, fw, fh) = t.get(view::Role::Button, label="Design", within=work).rect
     t.right_click(fx + fw * 0.5, fy + fh * 0.5)
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(store.library_open.get() && store.context_menu_kind.get() == "folder" && store.context_menu_target_id.get() == "f-design", "folder right-click opens folder menu")
     t.key(ui::key_escape)
     t.run_for(150.0)
@@ -577,7 +565,7 @@ test "Library Spaces columns: right-click context menus on tabs, folders, and sa
     // holding a saved link and a subfolder. The menu deletes nothing itself, and the Library stays open through both.
     let asks_about = fn(name : String, fid : String, x : Double, y : Double) -> Unit {
       t.right_click(x, y)
-      t.run_for(200.0)
+      t.run_for(500.0)
       debug_assert(t.query(view::Role::Button, label="Unpack " + name) is None && t.query(view::Role::Button, label="Remove " + name) is None, "one row deletes " + name + ", by one name")
       calls.clear()
       t.click(view::Role::Button, label="Delete Folder " + name)
@@ -593,7 +581,7 @@ test "Library Spaces columns: right-click context menus on tabs, folders, and sa
     // 3. Right-click a saved folder link in Home: opens fitem context menu.
     let (sx, sy, sw, sh) = t.get(view::Role::Button, label="Saved Ref", within=home).rect
     t.right_click(sx + sw * 0.5, sy + sh * 0.5)
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(store.library_open.get() && store.context_menu_kind.get() == "fitem", "saved link right-click opens fitem menu")
     t.key(ui::key_escape)
     t.run_for(150.0)
