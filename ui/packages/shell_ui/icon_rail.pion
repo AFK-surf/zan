@@ -239,7 +239,7 @@ fn rail_tile(
     fn(_e) -> Unit { on_press() },
     fn(tile : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_fade_asym(tile, fn() { btn.hovered() || btn.pressed() })
-      let act_t = shell_fade(tile, active, duration_ms=MO_KEY_MS)
+      let act_t = shell_tab_active_fade(tile, active)
       let _ = tile
       .width(view::Live::Is(Some(SHELL_RAIL_TILE_W)))
       .height(view::Live::Is(Some(SHELL_RAIL_TILE_H)))
