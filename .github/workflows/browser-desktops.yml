@@ -51,10 +51,6 @@ jobs:
       ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}
       ZAN_DISABLE_CRASH_UPLOAD: "1"
     steps:
-      - name: Record job start
-        shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
       - name: Disable Spotlight
         if: runner.os == 'macOS'
         shell: bash
@@ -335,6 +331,7 @@ jobs:
           python ui/scripts/real_browser/profiles.py --suite ci --tier "${BROWSER_TIER}" --ui "${CANDIDATE:?}" --trace-ui "ui/out/trace/${CANDIDATE##*/}"
 
       - name: Extended desktop smoke
+        timeout-minutes: 3
         if: inputs.version == '' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.extended_smoke == 'true'))
         shell: bash
         env:
@@ -405,17 +402,6 @@ jobs:
           if ($p.ExitCode -ne 0 -or (Test-Path $dir) -or (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zan")) {
             throw "Silent uninstall failed"
           }
-      - name: Check 60s duration target
-        if: always()
-        shell: bash
-        run: |
-          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
-            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-            echo "desktop took ${ELAPSED}s"
-            if [ "$ELAPSED" -gt 60 ]; then
-              echo "::warning title=CI duration > 60s::desktop took ${ELAPSED}s (target <= 60s)"
-            fi
-          fi
 
   soak:
     name: soak
@@ -427,10 +413,6 @@ jobs:
       ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}
       ZAN_DISABLE_CRASH_UPLOAD: "1"
     steps:
-      - name: Record job start
-        shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
       - name: Disable Spotlight
         if: runner.os == 'macOS'
         shell: bash
@@ -661,18 +643,6 @@ jobs:
             ${{ runner.temp }}/zan-crashes/**/*.json
           retention-days: 3
 
-      - name: Check 60s duration target
-        if: always()
-        shell: bash
-        run: |
-          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
-            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-            echo "soak took ${ELAPSED}s"
-            if [ "$ELAPSED" -gt 60 ]; then
-              echo "::warning title=CI duration > 60s::soak took ${ELAPSED}s (target <= 60s)"
-            fi
-          fi
-
   budget:
     name: Wall clock
     needs: [desktop, soak]
@@ -680,10 +650,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Record job start
-        shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -707,15 +673,3 @@ jobs:
             test "${{ needs.desktop.result }}" = skipped
           fi
           python3 .github/scripts/browser_desktops.py check "$PLATFORM" "$ART_ID" "$DIGEST"
-
-      - name: Check 60s duration target
-        if: always()
-        shell: bash
-        run: |
-          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
-            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-            echo "budget took ${ELAPSED}s"
-            if [ "$ELAPSED" -gt 60 ]; then
-              echo "::warning title=CI duration > 60s::budget took ${ELAPSED}s (target <= 60s)"
-            fi
-          fi

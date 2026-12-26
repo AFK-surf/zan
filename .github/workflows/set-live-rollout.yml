@@ -33,10 +33,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Record job start
-        shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -64,15 +60,3 @@ jobs:
           if [[ -n "${INPUT_ROLLOUT_PERCENT}" ]]; then cmd+=(--rollout-percent "${INPUT_ROLLOUT_PERCENT}"); fi
           if [[ "${INPUT_PAUSED}" != "unchanged" ]]; then cmd+=(--paused "${INPUT_PAUSED}"); fi
           "${cmd[@]}"
-
-      - name: Check 60s duration target
-        if: always()
-        shell: bash
-        run: |
-          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
-            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-            echo "set-rollout took ${ELAPSED}s"
-            if [ "$ELAPSED" -gt 60 ]; then
-              echo "::warning title=CI duration > 60s::set-rollout took ${ELAPSED}s (target <= 60s)"
-            fi
-          fi
