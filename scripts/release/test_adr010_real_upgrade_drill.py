@@ -284,6 +284,32 @@ class TestLayoutServiceAndFallback(unittest.TestCase):
         # Retirement assertions (including empty-string UpdateInboxName, schtasks rc=5 / Access Denied, and updater stages)
         self.assertTrue(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=1, update_inbox_reg_value=None, residual_inbox_dirs=[])["ok"])
         self.assertFalse(drill.validate_adr011_retirement(service_query_rc=0, task_query_rc=1, update_inbox_reg_value=None, residual_inbox_dirs=[])["ok"])
+        # 0.5.29+ 0-UAC ZanUpdateService: expect_service=True requires rc=0, valid UpdateInboxName, and exact matching single dir
+        valid_inbox = "ZanUpdateInbox-0123456789abcdef0123456789abcdef"
+        self.assertTrue(drill.validate_adr011_retirement(service_query_rc=0, task_query_rc=1, update_inbox_reg_value=valid_inbox, residual_inbox_dirs=[valid_inbox], expect_service=True)["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=1, update_inbox_reg_value=valid_inbox, residual_inbox_dirs=[valid_inbox], expect_service=True)["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=0, task_query_rc=0, update_inbox_reg_value=valid_inbox, residual_inbox_dirs=[valid_inbox], expect_service=True)["ok"])
+        # Missing/malformed UpdateInboxName or missing/mismatched/multiple inbox dirs fail under expect_service=True
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=0, task_query_rc=1, update_inbox_reg_value=None, residual_inbox_dirs=[], expect_service=True)["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=0, task_query_rc=1, update_inbox_reg_value="ZanUpdateInbox-short", residual_inbox_dirs=["ZanUpdateInbox-short"], expect_service=True)["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=0, task_query_rc=1, update_inbox_reg_value=valid_inbox, residual_inbox_dirs=[], expect_service=True)["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=0, task_query_rc=1, update_inbox_reg_value=valid_inbox, residual_inbox_dirs=["ZanUpdateInbox-fedcba9876543210fedcba9876543210"], expect_service=True)["ok"])
+        self.assertFalse(drill.validate_adr011_retirement(service_query_rc=0, task_query_rc=1, update_inbox_reg_value=valid_inbox, residual_inbox_dirs=[valid_inbox, "ZanUpdateInbox-extra"], expect_service=True)["ok"])
+        self.assertFalse(drill.version_registers_update_service("0.5.27"))
+        self.assertFalse(drill.version_registers_update_service("0.5.28"))
+        self.assertTrue(drill.version_registers_update_service("0.5.29"))
+        self.assertTrue(drill.version_registers_update_service("0.5.30"))
+        # <0.5.29 incremental updater upgrading to 0.5.29 does not register ZanUpdateService; 0.5.29 -> 0.5.30+ does.
+        self.assertFalse(drill.expect_service_after_adr011_upgrade(base_version="0.5.27", target_version="0.5.29", base_is_v2=False))
+        self.assertFalse(drill.expect_service_after_adr011_upgrade(base_version="0.5.28", target_version="0.5.29", base_is_v2=False))
+        self.assertTrue(drill.expect_service_after_adr011_upgrade(base_version="0.5.29", target_version="0.5.30", base_is_v2=False))
+        self.assertTrue(drill.expect_service_after_adr011_upgrade(base_version="0.5.30", target_version="0.5.31", base_is_v2=False))
+        # Full-installer fallback runs target Setup.exe /S directly, so 0.5.27 -> 0.5.29 registers ZanUpdateService.
+        self.assertTrue(drill.expect_service_after_adr011_upgrade(base_version="0.5.27", target_version="0.5.29", base_is_v2=False, full_fallback_observed=True))
+        self.assertFalse(drill.expect_service_after_adr011_upgrade(base_version="0.5.27", target_version="0.5.28", base_is_v2=False, full_fallback_observed=True))
+        # Legacy v2 handoff runs target Setup.exe /S directly.
+        self.assertFalse(drill.expect_service_after_adr011_upgrade(base_version="0.5.14", target_version="0.5.28", base_is_v2=True))
+        self.assertTrue(drill.expect_service_after_adr011_upgrade(base_version="0.5.14", target_version="0.5.29", base_is_v2=True))
         self.assertFalse(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=0, update_inbox_reg_value=None, residual_inbox_dirs=[])["ok"])
         self.assertFalse(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=5, update_inbox_reg_value=None, residual_inbox_dirs=[])["ok"])
         self.assertFalse(drill.validate_adr011_retirement(service_query_rc=1060, task_query_rc=1, task_query_stderr="ERROR: Access is denied.", update_inbox_reg_value=None, residual_inbox_dirs=[])["ok"])
@@ -310,9 +336,54 @@ class TestLayoutServiceAndFallback(unittest.TestCase):
         self.assertTrue(drill.validate_windows_integration(pf_zan, "0.5.15", good_reg, good_lnk)["ok"])
         self.assertFalse(drill.validate_windows_integration(pf_zan, "0.5.15", {**good_reg, "UpdateInboxName": ""}, good_lnk)["ok"])
         self.assertFalse(drill.validate_windows_integration(pf_zan, "0.5.15", {**good_reg, "UpdateInboxName": "ZanUpdateInbox-1"}, good_lnk)["ok"])
+        self.assertTrue(drill.validate_windows_integration(pf_zan, "0.5.15", {**good_reg, "UpdateInboxName": valid_inbox}, good_lnk, expect_service=True)["ok"])
+        self.assertFalse(drill.validate_windows_integration(pf_zan, "0.5.15", good_reg, good_lnk, expect_service=True)["ok"])
+        self.assertFalse(drill.validate_windows_integration(pf_zan, "0.5.15", {**good_reg, "UpdateInboxName": "ZanUpdateInbox-bad"}, good_lnk, expect_service=True)["ok"])
         self.assertFalse(drill.validate_windows_integration(pf_zan, "0.5.15", good_reg, {**good_lnk, "desktopZan": r"C:\Program Files\Zan\app-0.5.14\chrome.exe"})["ok"])
 
-        # Silent uninstall zero-residue assertions
+        # Silent uninstall zero-residue assertions: ONLY service_query_rc=1060 passes (0 and 5 must fail)
+        self.assertTrue(drill.validate_uninstall_zero_residue(
+            install_root_exists=False, service_query_rc=1060, task_query_rc=1,
+            residual_reg_keys=[], residual_shortcuts=[], residual_inbox_dirs=[], profile_intact=True,
+        )["ok"])
+        for bad_rc in (0, 5):
+            self.assertFalse(drill.validate_uninstall_zero_residue(
+                install_root_exists=False, service_query_rc=bad_rc, task_query_rc=1,
+                residual_reg_keys=[], residual_shortcuts=[], residual_inbox_dirs=[], profile_intact=True,
+            )["ok"])
+
+        # v2 -> 0.5.29+ service handoff retains ZanUpdateService (STOPPED exit=0 + watermark == target_version, never rc=1060)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "install"
+            root.mkdir()
+            wm_path = Path(td) / "watermark.json"
+            stopped_out = "        STATE              : 1  STOPPED\n        WIN32_EXIT_CODE    : 0  (0x0)\n        SERVICE_EXIT_CODE  : 0  (0x0)\n"
+            running_out = "        STATE              : 4  RUNNING\n        WIN32_EXIT_CODE    : 0  (0x0)\n        SERVICE_EXIT_CODE  : 0  (0x0)\n"
+            calls = []
+
+            def fake_runner(cmd, **_kw):
+                calls.append(cmd)
+                if len(calls) == 1:
+                    return drill.subprocess.CompletedProcess(cmd, 0, running_out, "")
+                wm_path.write_text(json.dumps({"highWaterVersion": "0.5.29"}), encoding="utf-8")
+                return drill.subprocess.CompletedProcess(cmd, 0, stopped_out, "")
+
+            res = drill._wait_for_service_removal(
+                root, target_version="0.5.29", watermark_path=wm_path,
+                timeout_s=5.0, expect_service=True, runner=fake_runner, sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(res["scmRemoved"])
+            self.assertTrue(res["serviceRetained"])
+            self.assertEqual(res["watermarkVersion"], "0.5.29")
+
+            # Unexpected rc=1060 when expect_service=True fails immediately
+            with self.assertRaisesRegex(RuntimeError, "unexpectedly vanished"):
+                drill._wait_for_service_removal(
+                    root, target_version="0.5.29", watermark_path=wm_path,
+                    timeout_s=5.0, expect_service=True,
+                    runner=lambda cmd, **_kw: drill.subprocess.CompletedProcess(cmd, 1060, "", "not found"),
+                    sleep_fn=lambda _s: None,
+                )
         self.assertTrue(drill.validate_uninstall_zero_residue(
             install_root_exists=False, service_query_rc=1060, task_query_rc=1,
             residual_reg_keys=[], residual_shortcuts=[], residual_inbox_dirs=[], profile_intact=True,

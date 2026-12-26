@@ -118,6 +118,66 @@ else
   fi
 fi
 
+# Fail-closed check: refuse reusing artifacts from RUN_SHA if critical release execution
+# surfaces changed between RUN_SHA and TARGET_SHA (HEAD).
+if [[ "${RUN_SHA}" != "${TARGET_SHA}" ]]; then
+  extract_pion_rev() {
+    local rev="$1"
+    local file="$2"
+    local content
+    if ! content="$(git -C "${REPO_DIR}" show "${rev}:${file}" 2>/dev/null)"; then
+      printf ''
+      return 0
+    fi
+    # Match shell `source` semantics: last non-comment PION_REV= assignment wins.
+    printf '%s\n' "${content}" | awk '/^[[:space:]]*PION_REV=/{line=$0; sub(/^[[:space:]]*PION_REV=/, "", line); gsub(/[[:space:]\r]/, "", line); val=line} END{printf "%s", val}'
+  }
+
+  DIFF_PATHS_FILE="$(mktemp)"
+  trap 'rm -f "${DIFF_PATHS_FILE}"' EXIT
+  if ! git -C "${REPO_DIR}" diff -z --no-renames --name-only "${RUN_SHA}" "${TARGET_SHA}" > "${DIFF_PATHS_FILE}"; then
+    echo "ERROR: failed to compute git diff between ${RUN_SHA} and ${TARGET_SHA} (fail-closed)" >&2
+    exit 1
+  fi
+
+  BLOCKED_CHANGES=()
+  while IFS= read -r -d '' changed_path; do
+    [[ -n "${changed_path}" ]] || continue
+    case "${changed_path}" in
+      *.test.mjs)
+        continue
+        ;;
+      .github/workflows/release.yml|\
+      scripts/release/publish-r2-release.mjs|\
+      scripts/release/r2-state.mjs|\
+      scripts/release/r2-s3.mjs|\
+      scripts/release/win-pion-build.mjs|\
+      updater/*|\
+      CHANGELOG.md|\
+      .github/scripts/verify-reuse-run-sha.sh|\
+      .github/scripts/fetch-prebuilt-pion.sh|\
+      .github/actions/setup-linux-pion|\
+      .github/actions/setup-linux-pion/*)
+        BLOCKED_CHANGES+=("${changed_path}")
+        ;;
+      ui/deps.env|installer/deps.env)
+        old_pion_rev="$(extract_pion_rev "${RUN_SHA}" "${changed_path}")"
+        new_pion_rev="$(extract_pion_rev "${TARGET_SHA}" "${changed_path}")"
+        if [[ "${old_pion_rev}" != "${new_pion_rev}" ]]; then
+          BLOCKED_CHANGES+=("${changed_path}:PION_REV(${old_pion_rev:-missing}->${new_pion_rev:-missing})")
+        fi
+        ;;
+    esac
+  done < "${DIFF_PATHS_FILE}"
+  rm -f "${DIFF_PATHS_FILE}"
+  trap - EXIT
+
+  if [[ "${#BLOCKED_CHANGES[@]}" -gt 0 ]]; then
+    echo "ERROR: refusing to reuse run ${REUSE_RUN_ID} (${RUN_SHA}) from TARGET_SHA (${TARGET_SHA}): release execution surface changed between RUN_SHA and HEAD: ${BLOCKED_CHANGES[*]}" >&2
+    exit 1
+  fi
+fi
+
 MANIFEST_JSON="$(git -C "${REPO_DIR}" show "${RUN_SHA}:engine-manifest.json")" || {
   echo "ERROR: failed to read ${RUN_SHA}:engine-manifest.json" >&2
   exit 1

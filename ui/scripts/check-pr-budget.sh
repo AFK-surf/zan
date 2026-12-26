@@ -102,17 +102,12 @@ if [ "$BASE_OK" -eq 1 ]; then
     done < "$FREEZE_HITS_FILE"
     if [ "${#FREEZE_HITS[@]}" -gt 0 ]; then
       ALLOWED_PR="$(
-        FREEZE_REASON="$FREEZE_REASON" node --input-type=module -e '
+        FREEZE_REASON="$FREEZE_REASON" ENGINE_FREEZE_PATH="$ROOT/scripts/release/engine-freeze.mjs" node --input-type=module -e '
+          import { pathToFileURL } from "node:url";
+          const { parseEngineFreeze } = await import(pathToFileURL(process.env.ENGINE_FREEZE_PATH).href);
           const reason = process.env.FREEZE_REASON || "";
           const eventName = process.env.EVENT_NAME || "";
-          const allowSet = new Set();
-          const allowRe = /(?:^|[\s;,])allow=([0-9]+(?:\s*,\s*[0-9]+)*)(?=$|[\s;,])/gi;
-          for (const m of reason.matchAll(allowRe)) {
-            for (const part of m[1].split(",")) {
-              const num = part.trim();
-              if (/^[0-9]+$/.test(num)) allowSet.add(num);
-            }
-          }
+          const allowSet = new Set(parseEngineFreeze(reason).allow);
           const resolvePr = () => {
             const explicit = (process.env.ZAN_PR_NUMBER || "").trim();
             if (/^[0-9]+$/.test(explicit)) return explicit;
