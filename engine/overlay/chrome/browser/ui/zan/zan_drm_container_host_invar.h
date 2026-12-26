@@ -103,18 +103,18 @@ inline constexpr uint32_t kDrmInvarUnsupported = (1u << 12) - 1;
 // here because they have not been wired and verified end-to-end through
 // `DrmInvarContainerHost`, and the macOS production path has moved to
 // `DrmWebViewContainerHost` / `iv_webview.h`. `kDrmInvarMacUnsupported`
-// therefore keeps the master switch off.
+// therefore keeps `DrmInvarContainerHost` fail-open on macOS.
 inline constexpr uint32_t kDrmInvarMacUnsupported =
     kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoFocus |
     kDrmInvarNoRendererCrash | kDrmInvarNoBypassCacheReload |
     kDrmInvarNoCommittedUrl | kDrmInvarNoAudible | kDrmInvarNoShortcuts |
     kDrmInvarNoCookieReport | kDrmInvarNoUnspecifiedSameSite |
     kDrmInvarNoBackForward | kDrmInvarNoCookieReconcile;
-// Those of them the container may not be turned on with: while any of these
-// is in a platform's unsupported mask, the master switch stays off. The rest
-// are lesser service the switch may be on with, each said in the contract as
-// what its user then sees.
-inline constexpr uint32_t kDrmInvarBlocksMasterSwitch =
+// Blocking bits that must all be 0 for a host to be runtime-ready: while any
+// of these is in a platform's unsupported mask, that host fails open to
+// Chromium. The remaining bits are lesser service that does not block runtime
+// readiness, each documented in the contract as what the user then sees.
+inline constexpr uint32_t kDrmInvarBlocksRuntimeReady =
     kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoFocus |
     kDrmInvarNoBackForward | kDrmInvarNoRendererCrash | kDrmInvarNoShortcuts |
     kDrmInvarNoUnspecifiedSameSite | kDrmInvarNoCookieReport |

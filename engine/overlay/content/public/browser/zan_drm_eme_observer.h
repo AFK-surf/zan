@@ -20,7 +20,7 @@ namespace zan {
 // without adding `content/` -> `chrome/` link dependencies or new Mojo IPCs.
 //
 // Attached as `WebContents` user data only while `ZanDrmTabHelper` is alive
-// (i.e. never when `zan.mixed_drm_tab.enabled` is false).
+// (i.e. never on platforms where `IsSystemDrmAvailable()` is false).
 enum class DrmEmeSignalKind {
   kCdmCreationResult,
   kPipelineError,

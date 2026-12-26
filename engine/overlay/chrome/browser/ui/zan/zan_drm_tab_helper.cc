@@ -8,7 +8,6 @@
 #include <string_view>
 #include <utility>
 
-#include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/no_destructor.h"
@@ -284,20 +283,11 @@ class DrmNavigationThrottle final : public content::NavigationThrottle {
 
 void RegisterDrmTabProfilePrefs(PrefRegistrySimple* registry) {
   if (!registry) return;
-  registry->RegisterBooleanPref(kDrmTabEnabledPref, false);
   registry->RegisterBooleanPref(kDrmTabAutoDedicatedPref, true);
   registry->RegisterBooleanPref(kDrmTabAutoEmePref, false);
   registry->RegisterListPref(kDrmTabAllowlistPref);
   registry->RegisterListPref(kDrmTabOnDemandAllowlistPref);
   registry->RegisterListPref(kDrmTabDenylistPref);
-}
-bool IsDrmTabEnabled(Profile* profile) {
-  if (const auto* cmd = base::CommandLine::ForCurrentProcess();
-      cmd && cmd->HasSwitch(kDrmTabSwitch))
-    return true;
-  const PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
-  return prefs && prefs->FindPreference(kDrmTabEnabledPref) &&
-         prefs->GetBoolean(kDrmTabEnabledPref);
 }
 bool IsSystemDrmAvailable() {
 #if BUILDFLAG(IS_WIN)
@@ -307,16 +297,13 @@ bool IsSystemDrmAvailable() {
       loader && loader->is_loaded(), IsWinDrmLoaderCapsReady(loader));
 #elif BUILDFLAG(IS_MAC)
   if (!IsMacRemoteLoadAttempted()) return true;
-  const ZanWebViewApi* api = GetMacRemoteWebViewApi();
-  return api != nullptr && api->capabilities != nullptr &&
-         (api->capabilities() & IV_WEB_CAN_SHOW) != 0;
+  return IsMacDrmWebViewRuntimeReady(GetMacRemoteWebViewApi());
 #else
   return false;
 #endif
 }
 DrmRoutingConfig DrmRoutingConfigFromPrefs(Profile* profile) {
   DrmRoutingConfig cfg;
-  cfg.enabled = IsDrmTabEnabled(profile);
   const PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
   if (!prefs) return cfg;
   if (prefs->FindPreference(kDrmTabAutoDedicatedPref))
@@ -392,8 +379,8 @@ ZanDrmTabHelper::ZanDrmTabHelper(content::WebContents* contents)
       pref_registrar_.Init(prefs);
       auto cb = base::BindRepeating(&ZanDrmTabHelper::OnPrefsChanged,
                                     base::Unretained(this));
-      for (const char* pref : {kDrmTabEnabledPref, kDrmTabAutoDedicatedPref,
-                               kDrmTabAutoEmePref, kDrmTabAllowlistPref,
+      for (const char* pref : {kDrmTabAutoDedicatedPref, kDrmTabAutoEmePref,
+                               kDrmTabAllowlistPref,
                                kDrmTabOnDemandAllowlistPref,
                                kDrmTabDenylistPref}) {
         if (prefs->FindPreference(pref)) pref_registrar_.Add(pref, cb);
@@ -640,8 +627,7 @@ std::unique_ptr<DrmContainerHost> ZanDrmTabHelper::CreateDrmContainerHost(
   if (backend != DrmContainerBackend::kWebKitFairPlay) return nullptr;
   ZanInvarLoader::ForSurface("sidebar");
   const ZanWebViewApi* api = GetMacRemoteWebViewApi();
-  if (!api || !api->capabilities ||
-      (api->capabilities() & IV_WEB_CAN_SHOW) == 0) {
+  if (!IsMacDrmWebViewRuntimeReady(api)) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(&BroadcastRuntimeUnavailable));
     return nullptr;
@@ -1013,7 +999,7 @@ ZanDrmTabStripObserver::ZanDrmTabStripObserver(TabStripModel* model)
   for (int i = 0; i < model_->count(); ++i)
     if (auto* wc = model_->GetWebContentsAt(i);
         wc && !ZanDrmTabHelper::FromWebContents(wc))
-      AttachIfEnabled(wc, false);
+      AttachHelper(wc, false);
 }
 ZanDrmTabStripObserver::~ZanDrmTabStripObserver() = default;
 void ZanDrmTabStripObserver::OnTabStripModelDestroyed(
@@ -1062,12 +1048,12 @@ void SetDrmTabStripCallbacks(
                              std::move(on_fallback_toast));
   }
 }
-void ZanDrmTabStripObserver::AttachIfEnabled(content::WebContents* contents,
-                                             bool active_in_strip) {
+void ZanDrmTabStripObserver::AttachHelper(content::WebContents* contents,
+                                          bool active_in_strip) {
   if (!contents) return;
   auto* helper = ZanDrmTabHelper::FromWebContents(contents);
   if (!helper) {
-    if (!IsDrmTabEnabled(ProfileFor(contents))) return;
+    if (!IsSystemDrmAvailable()) return;
     ZanDrmTabHelper::CreateForWebContents(contents);
     helper = ZanDrmTabHelper::FromWebContents(contents);
   }
@@ -1090,12 +1076,9 @@ void ZanDrmTabStripObserver::SyncVisibleInStrip() {
     if (cur.empty())
       if (auto* wc = model_->GetWebContentsAt(idx)) cur.push_back(wc);
   }
-  if (visible_helpers_.empty() && GlobalCounters().helpers_alive == 0) {
-    if (std::none_of(cur.begin(), cur.end(), [](content::WebContents* wc) {
-          return IsDrmTabEnabled(ProfileFor(wc));
-        }))
-      return;
-  }
+  if (visible_helpers_.empty() && GlobalCounters().helpers_alive == 0 &&
+      !IsSystemDrmAvailable())
+    return;
   auto prev = std::move(visible_helpers_);
   visible_helpers_.clear();
   for (const auto& old : prev) {
@@ -1104,7 +1087,7 @@ void ZanDrmTabStripObserver::SyncVisibleInStrip() {
       old->SetActiveInStrip(false);
   }
   for (content::WebContents* wc : cur) {
-    AttachIfEnabled(wc, true);
+    AttachHelper(wc, true);
     if (auto* h = ZanDrmTabHelper::FromWebContents(wc))
       visible_helpers_.push_back(h->GetWeakPtr());
   }
@@ -1155,7 +1138,7 @@ void ZanDrmTabStripObserver::OnTabStripModelChanged(
   if (type == TabStripModelChange::kInserted) {
     for (const auto& item : change.GetInsert()->contents)
       if (item.contents && !ZanDrmTabHelper::FromWebContents(item.contents))
-        AttachIfEnabled(item.contents, false);
+        AttachHelper(item.contents, false);
     for (content::WebContents* wc : moved)
       if (auto* h = ZanDrmTabHelper::FromWebContents(wc)) {
         ApplyCallbacksToHelper(h);
@@ -1166,7 +1149,7 @@ void ZanDrmTabStripObserver::OnTabStripModelChanged(
       if (auto* h = ZanDrmTabHelper::FromWebContents(wc)) {
         ApplyCallbacksToHelper(h);
       } else {
-        AttachIfEnabled(wc, false);
+        AttachHelper(wc, false);
       }
     }
   }

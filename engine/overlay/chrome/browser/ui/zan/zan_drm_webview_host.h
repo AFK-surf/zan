@@ -48,14 +48,31 @@ inline constexpr uint32_t DrmWebViewCapabilitiesUnsupportedMask(uint64_t caps) {
   return mask;
 }
 
-// Effective master-switch unsupported mask for `DrmWebViewContainerHost`.
+// Effective runtime unsupported mask for `DrmWebViewContainerHost`.
 // Slice M3 verified real macOS window lifecycle, Normal/OTR cookie round-trip,
 // CHIPS partitioning, SetMuted, and FairPlay/HLS playback on Real Chromium
-// 159.0.8154.113; master-switch readiness is now determined purely by runtime
+// 159.0.8154.113; readiness is determined purely by runtime
 // `iv_web_capabilities()` (0 on full macOS 14+ caps; missing CAN_SHOW /
-// CAN_KEEP / CAN_MUTE / KEYS_BEFORE_PAGE still blocks the master switch).
+// CAN_KEEP / CAN_MUTE / KEYS_BEFORE_PAGE blocks container activation).
 inline constexpr uint32_t DrmWebViewUnsupportedMask(uint64_t caps) {
   return DrmWebViewCapabilitiesUnsupportedMask(caps);
+}
+
+inline bool HasValidDrmWebViewApi(const ZanWebViewApi* api) {
+  return api != nullptr && api->struct_size >= sizeof(ZanWebViewApi) &&
+         api->abi_version == ZAN_WEBVIEW_API_V1 && api->capabilities &&
+         api->store_open && api->store_close && api->cookies_for_url &&
+         api->cookies_set && api->cookies_delete && api->cancel &&
+         api->create && api->destroy && api->set_place && api->set_visible &&
+         api->set_parent && api->load && api->go && api->reload && api->stop &&
+         api->set_zoom && api->set_muted && api->set_background_playback &&
+         api->focus;
+}
+
+inline bool IsMacDrmWebViewRuntimeReady(const ZanWebViewApi* api) {
+  return HasValidDrmWebViewApi(api) &&
+         (DrmWebViewUnsupportedMask(api->capabilities()) &
+          kDrmInvarBlocksRuntimeReady) == 0u;
 }
 
 namespace detail {
@@ -387,16 +404,7 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
   enum class Phase { kIdle, kActivating, kActive, kGone };
   enum class CookieStep { kNone, kReadingInitial, kDeleting, kWriting, kReadingBack };
 
-  bool HasValidApi() const {
-    return api_ != nullptr && api_->struct_size >= sizeof(ZanWebViewApi) &&
-           api_->abi_version == ZAN_WEBVIEW_API_V1 && api_->capabilities &&
-           api_->store_open && api_->store_close && api_->cookies_for_url &&
-           api_->cookies_set && api_->cookies_delete && api_->cancel &&
-           api_->create && api_->destroy && api_->set_place &&
-           api_->set_visible && api_->set_parent && api_->load && api_->go &&
-           api_->reload && api_->stop && api_->set_zoom && api_->set_muted &&
-           api_->set_background_playback && api_->focus;
-  }
+  bool HasValidApi() const { return HasValidDrmWebViewApi(api_); }
 
   bool attached() const { return delegate_ != nullptr; }
   int64_t NowMonotonicSec() const {

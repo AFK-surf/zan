@@ -407,11 +407,11 @@ class DrmInitialCookies {
   std::string_view failure_;
 };
 
-// What the master switch needs of a host. The controller acts on these and
+// What runtime readiness requires of a host. The controller acts on these and
 // has no other way to learn or to do them. While a platform's host leaves
-// out any of the seven, the Mixed DRM Tab stays off on that platform. Each
+// out any of the seven, that platform fails open to Chromium. Each
 // platform's host keeps the list of what it does not do yet, and which of
-// those hold the switch (the mask of these seven).
+// those block runtime readiness (the mask of these seven).
 //   1. Loading while hidden: with `initially_visible` false the first page
 //      still loads and activates (see "Activation"). Without it every
 //      activation in a tab that is not in front times out.
@@ -530,7 +530,7 @@ class DrmContainerHost {
   // Whether this host calls `OnDrmCookiesChanged`. The same answer for the
   // host's whole life, asked before `Attach`. One that says no is given no
   // `initial_cookies` and neither cookie flag, its store keeps its own
-  // sign-in, and its platform's master switch stays off (the seventh).
+  // sign-in, and its platform fails open to Chromium (the seventh item).
   virtual bool ReportsCookies() const = 0;
 
   // `native_parent_view` per platform:

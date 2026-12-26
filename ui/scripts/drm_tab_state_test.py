@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline C++20 test of the Mixed DRM Tab per-tab state machine in
-zan_drm_tab_state.h (routing, prompts, activation, leaving, the kill switch)
+zan_drm_tab_state.h (routing, prompts, activation, leaving, runtime availability)
 and a compile check of the container contract in zan_drm_container_host.h.
 
 Compiles and runs under `-std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage`
@@ -65,11 +65,16 @@ DrmUrl Url(std::string_view host,
   return url;
 }
 
-// Routing is off until someone turns it on; the tests of what it then does
-// start from here.
+// Routing is enabled by default with zero flags.
 DrmRoutingConfig Enabled() {
+  return DrmRoutingConfig{};
+}
+
+// Production withdrawal path: denylisting active sites via settings.
+DrmRoutingConfig DenyAllKnown() {
   DrmRoutingConfig config;
-  config.enabled = true;
+  config.user_denylist = {"netflix.com", "disneyplus.com", "youtube.com",
+                          "youtu.be"};
   return config;
 }
 
@@ -109,19 +114,50 @@ DrmTabStateMachine InNetflixContainer(const DrmRoutingConfig& cfg) {
   return tab;
 }
 
-void TestOffByDefault() {
-  const DrmRoutingConfig untouched;
+void TestDefaultConfigZeroIntrusion() {
+  const DrmRoutingConfig default_cfg;
+  DrmUrl http_netflix = Url("netflix.com", "/watch/1");
+  http_netflix.scheme = "http";
+  http_netflix.spec = "http://netflix.com/watch/1";
+  DrmUrl chrome_settings;
+  chrome_settings.scheme = "chrome";
+  chrome_settings.host = "settings";
+  chrome_settings.spec = "chrome://settings";
+  DrmUrl about_blank;
+  about_blank.scheme = "about";
+  about_blank.spec = "about:blank";
+
   for (DrmPlatform platform : {DrmPlatform::kMacOS, DrmPlatform::kWindows}) {
     DrmTabStateMachine tab(platform, true);
-    for (const DrmUrl& url : {kNetflix, kFilmA, kElsewhere}) {
-      check(IsNone(Go(tab, url, untouched)) &&
-                IsNone(tab.OnEmePlaybackFailure(tab.navigation_serial(),
-                                                untouched)) &&
-                IsNone(tab.OnUserRequestContainer(untouched)) &&
+    for (const DrmUrl& url :
+         {kElsewhere, Url("github.com", "/AFK-surf/zan"),
+          Url("google.com", "/search", "q=zan"),
+          Url("wikipedia.org", "/wiki/Browser"), http_netflix, chrome_settings,
+          about_blank, Url("spotify.com", "/"), Url("open.spotify.com", "/track/1"),
+          Url("tidal.com", "/"), kYouTubeHome, kFilmA,
+          Url("youtu.be", "/FILM_A")}) {
+      check(IsNone(Go(tab, url, default_cfg)) &&
                 tab.state() == DrmTabState::kChromium &&
                 tab.generation() == 0 &&
                 !ShouldInterceptHotPathForDrmTab(tab.state()),
-            "With the default settings no site routes, prompts, or activates");
+            "Default config: ordinary/non-HTTPS/L3/on-demand sites stay in Chromium");
+    }
+  }
+
+  for (DrmTabStateMachine tab :
+       {DrmTabStateMachine(DrmPlatform::kLinux, true),
+        DrmTabStateMachine(DrmPlatform::kMacOS, false),
+        DrmTabStateMachine(DrmPlatform::kWindows, false)}) {
+    for (const DrmUrl& url :
+         {kNetflix, Url("tv.apple.com", "/"), kFilmA, kElsewhere}) {
+      check(IsNone(Go(tab, url, default_cfg)) &&
+                IsNone(tab.OnEmePlaybackFailure(tab.navigation_serial(),
+                                                default_cfg)) &&
+                IsNone(tab.OnUserRequestContainer(default_cfg)) &&
+                tab.state() == DrmTabState::kChromium &&
+                tab.generation() == 0 &&
+                !ShouldInterceptHotPathForDrmTab(tab.state()),
+            "Linux or unavailable runtime stays in Chromium even on streaming sites");
     }
   }
 }
@@ -308,10 +344,10 @@ void TestLeavingStaysLeft() {
             IsNone(tab.OnContainerNavigationCommitted(gen, kNetflix, cfg)) &&
             tab.state() == DrmTabState::kChromium,
         "Late events of the container that was left are ignored");
-  const DrmRoutingConfig off;
-  check(IsNone(tab.OnPolicyConfigChanged(off)) &&
+  const DrmRoutingConfig denied = DenyAllKnown();
+  check(IsNone(tab.OnPolicyConfigChanged(denied)) &&
             tab.state() == DrmTabState::kChromium,
-        "The kill switch after a switch-back finds nothing left to undo");
+        "Denylisting after a switch-back finds nothing left to undo");
   check(Go(tab, kDisney, cfg).kind ==
             DrmTabActionKind::kActivateContainer,
         "Another dedicated site still routes");
@@ -365,20 +401,20 @@ void TestLeavingStaysLeft() {
         "A crash before the first page leaves Chromium's page as it is");
 }
 
-void TestKillSwitchAndRuntimeLoss() {
+void TestDenylistAndRuntimeLoss() {
   DrmRoutingConfig cfg = Enabled();
-  const DrmRoutingConfig off;
+  const DrmRoutingConfig off = DenyAllKnown();
 
   DrmTabStateMachine in = InNetflixContainer(cfg);
   const DrmTabAction leave = in.OnPolicyConfigChanged(off);
   check(leave.kind == DrmTabActionKind::kLeaveContainer &&
             leave.fallback_reason == DrmFallbackReason::kPolicyDisabled &&
             leave.load_in_chromium && in.state() == DrmTabState::kChromium,
-        "The kill switch takes a tab out of the container at once");
+        "Denylisting takes a tab out of the container at once");
   check(IsNone(Go(in, kNetflix, off)) &&
             IsNone(in.OnUserRequestContainer(off)) &&
             IsNone(in.OnEmePlaybackFailure(in.navigation_serial(), off)),
-        "...and nothing routes, prompts, or activates while it is off");
+        "...and nothing routes, prompts, or activates while denylisted");
 
   DrmTabStateMachine activating(DrmPlatform::kMacOS, true);
   const DrmTabAction act = Go(activating, kNetflix, cfg);
@@ -387,7 +423,7 @@ void TestKillSwitchAndRuntimeLoss() {
             !cancel.load_in_chromium &&
             !activating.OnContainerActivated(act.generation) &&
             activating.state() == DrmTabState::kChromium,
-        "The kill switch cancels an activation in flight");
+        "Denylisting cancels an activation in flight");
 
   DrmTabStateMachine prompting(DrmPlatform::kMacOS, true);
   Go(prompting, kFilmA, cfg);
@@ -397,7 +433,7 @@ void TestKillSwitchAndRuntimeLoss() {
             prompting.state() == DrmTabState::kChromium &&
             IsNone(prompting.OnPromptDecision(DrmPromptChoice::kThisFilmOnly,
                                               prompt.prompt_id, off)),
-        "The kill switch takes a prompt down, and its late answer does nothing");
+        "Denylisting takes a prompt down, and its late answer does nothing");
 
   DrmRoutingConfig denied = cfg;
   denied.user_denylist = {"netflix.com"};
@@ -722,16 +758,16 @@ void TestStaleDocumentCannotActivate() {
             b.target_url == kFilmB && b.scope == Film("FILM_B"),
         "Film B's own document can");
 
-  // The same gap after the kill switch, and with a prompt instead of
+  // The same gap after denylist withdrawal, and with a prompt instead of
   // auto-switch.
   DrmRoutingConfig ask = Enabled();
   DrmTabStateMachine killed = InNetflixContainer(ask);
   const uint64_t parked = killed.navigation_serial();
-  killed.OnPolicyConfigChanged(DrmRoutingConfig{});
+  killed.OnPolicyConfigChanged(DenyAllKnown());
   ask.auto_switch_dedicated_domains = false;
   check(IsNone(killed.OnEmePlaybackFailure(parked, ask)) &&
             killed.state() == DrmTabState::kChromium,
-        "After the kill switch the parked document cannot raise a prompt");
+        "After denylist withdrawal the parked document cannot raise a prompt");
   Go(killed, kNetflixWatch, ask);
   check(killed.OnEmePlaybackFailure(killed.navigation_serial(), ask).kind ==
             DrmTabActionKind::kShowPrompt,
@@ -1662,12 +1698,12 @@ void TestUnlistedEmeAndWave4C() {
 }  // namespace
 
 int main() {
-  TestOffByDefault();
+  TestDefaultConfigZeroIntrusion();
   TestDedicatedSiteRoutes();
   TestNavigationInsideAndOutOfContainer();
   TestNavigationWhileActivating();
   TestLeavingStaysLeft();
-  TestKillSwitchAndRuntimeLoss();
+  TestDenylistAndRuntimeLoss();
   TestOnDemandPrompts();
   TestL3AudioSites();
   TestTabClose();

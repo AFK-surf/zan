@@ -300,14 +300,14 @@ void TestActivationOnceAndNeverInsideACall() {
         "and kept for whoever decides whether the container may be turned on");
   check((kDrmInvarUnsupported & kDrmInvarNoBackForward) != 0 && kDrmInvarUnsupported == 4095u,
         "nor is whether the page can go back or forward said to be told, until its wiring and tests are in");
-  check(kDrmInvarBlocksMasterSwitch ==
+  check(kDrmInvarBlocksRuntimeReady ==
             (kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoFocus | kDrmInvarNoBackForward |
              kDrmInvarNoRendererCrash | kDrmInvarNoShortcuts | kDrmInvarNoUnspecifiedSameSite |
              kDrmInvarNoCookieReport | kDrmInvarNoCookieReconcile) &&
-            (kDrmInvarUnsupported & kDrmInvarBlocksMasterSwitch) == kDrmInvarBlocksMasterSwitch,
+            (kDrmInvarUnsupported & kDrmInvarBlocksRuntimeReady) == kDrmInvarBlocksRuntimeReady,
         "and hidden loading, muting, focus, back/forward, a page's crash, shortcuts and cookies (the initial ones "
         "written as they are, an unspecified SameSite among them, the others deleted and read back, and their "
-        "changes reported) are what the master switch waits for: seven required items in nine bits, all still undone");
+        "changes reported) are what runtime readiness requires: seven required items in nine bits, all still undone");
 }
 
 void TestNothingAfterDetachAndDetachInsideACallback() {
@@ -702,16 +702,16 @@ DrmCookieRecord SecureCookie(std::string_view name, std::string_view value) {
   return c;
 }
 
-void TestMacBackendAndMasterSwitchMask() {
+void TestMacBackendAndRuntimeReadyMask() {
   // macOS unsupported mask keeps all unverified blocking bits set and blocks
-  // the master switch (hidden load, mute, focus, renderer crash, shortcuts,
+  // runtime readiness (hidden load, mute, focus, renderer crash, shortcuts,
   // back/forward, and cookies).
   const uint32_t kFourUnverifiedBits =
       kDrmInvarNoHiddenLoad | kDrmInvarNoMute | kDrmInvarNoFocus |
       kDrmInvarNoRendererCrash;
-  check((kDrmInvarMacUnsupported & kDrmInvarBlocksMasterSwitch) ==
-            kDrmInvarBlocksMasterSwitch,
-        "macOS mask keeps all master-switch blocking bits set");
+  check((kDrmInvarMacUnsupported & kDrmInvarBlocksRuntimeReady) ==
+            kDrmInvarBlocksRuntimeReady,
+        "macOS mask keeps all runtime-readiness blocking bits set");
   check((kDrmInvarMacUnsupported & kFourUnverifiedBits) == kFourUnverifiedBits,
         "macOS mask keeps unverified hidden-load, mute, focus, and renderer-crash bits set");
   check((kDrmInvarMacUnsupported & kDrmInvarNoShortcuts) != 0 &&
@@ -1776,7 +1776,7 @@ int main() {
   TestNothingAfterDetachAndDetachInsideACallback();
   TestFailureBeforeAndAfterActivation();
   TestCookiesStayWhereTheyBelong();
-  TestMacBackendAndMasterSwitchMask();
+  TestMacBackendAndRuntimeReadyMask();
   TestShortcutClassifiersAndActiveGating();
   for (const DrmContainerBackend backend :
        {DrmContainerBackend::kWebView2, DrmContainerBackend::kWebKitFairPlay}) {

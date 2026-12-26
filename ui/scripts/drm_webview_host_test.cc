@@ -687,7 +687,7 @@ void TestHiddenPreloadAndValidation() {
     Check(DrmWebViewCapabilitiesUnsupportedMask(kFullMacCaps) == 0u,
           "pure capabilities mask == 0 with full caps");
     Check(host.unsupported() == 0u &&
-              (host.unsupported() & kDrmInvarBlocksMasterSwitch) == 0u,
+              (host.unsupported() & kDrmInvarBlocksRuntimeReady) == 0u,
           "effective unsupported() == 0 with full macOS 14+ caps");
 
     auto p = MakeParams();
@@ -1182,30 +1182,116 @@ void TestCapabilitiesMask() {
         "full macOS 14+ caps -> 0 pure capability unsupported bits");
   Check(DrmWebViewUnsupportedMask(kFullMacCaps) == 0u,
         "full macOS 14+ caps -> 0 effective unsupported bits");
-  Check((DrmWebViewUnsupportedMask(kFullMacCaps) & kDrmInvarBlocksMasterSwitch) ==
+  Check((DrmWebViewUnsupportedMask(kFullMacCaps) & kDrmInvarBlocksRuntimeReady) ==
             0u,
-        "effective mask clears master-switch blockers on full macOS 14+ caps");
+        "effective mask clears runtime-readiness blockers on full macOS 14+ caps");
   Check(DrmWebViewCapabilitiesUnsupportedMask(kFullMacCaps & ~IV_WEB_CAN_KEEP) ==
             kDrmInvarNoCookieReconcile,
         "missing CAN_KEEP -> kDrmInvarNoCookieReconcile");
   Check((DrmWebViewCapabilitiesUnsupportedMask(kFullMacCaps & ~IV_WEB_CAN_KEEP) &
-         kDrmInvarBlocksMasterSwitch) != 0u,
-        "missing CAN_KEEP blocks master switch in capabilities mask");
+         kDrmInvarBlocksRuntimeReady) != 0u,
+        "missing CAN_KEEP blocks runtime readiness in capabilities mask");
   Check((DrmWebViewUnsupportedMask(kFullMacCaps & ~IV_WEB_CAN_KEEP) &
-         kDrmInvarBlocksMasterSwitch) != 0u,
-        "missing CAN_KEEP blocks master switch in effective mask");
+         kDrmInvarBlocksRuntimeReady) != 0u,
+        "missing CAN_KEEP blocks runtime readiness in effective mask");
   Check(DrmWebViewCapabilitiesUnsupportedMask(kFullMacCaps & ~IV_WEB_CAN_MUTE) ==
             kDrmInvarNoMute,
         "missing CAN_MUTE -> kDrmInvarNoMute");
+  Check((DrmWebViewUnsupportedMask(kFullMacCaps & ~IV_WEB_CAN_MUTE) &
+         kDrmInvarNoMute) == kDrmInvarNoMute &&
+            (DrmWebViewUnsupportedMask(kFullMacCaps & ~IV_WEB_CAN_MUTE) &
+             kDrmInvarBlocksRuntimeReady) != 0u,
+        "missing CAN_MUTE blocks runtime readiness in effective mask");
   Check(DrmWebViewCapabilitiesUnsupportedMask(kFullMacCaps & ~IV_WEB_CAN_HEAR) ==
             kDrmInvarNoAudible,
         "missing CAN_HEAR -> kDrmInvarNoAudible");
+  Check((DrmWebViewUnsupportedMask(kFullMacCaps & ~IV_WEB_CAN_HEAR) &
+         kDrmInvarBlocksRuntimeReady) == 0u,
+        "missing CAN_HEAR alone does not block runtime readiness");
   Check(DrmWebViewCapabilitiesUnsupportedMask(kFullMacCaps &
                                               ~IV_WEB_KEYS_BEFORE_PAGE) ==
             kDrmInvarNoShortcuts,
         "missing KEYS_BEFORE_PAGE -> kDrmInvarNoShortcuts");
-  Check(DrmWebViewCapabilitiesUnsupportedMask(0u) == kDrmInvarBlocksMasterSwitch,
+  Check((DrmWebViewUnsupportedMask(kFullMacCaps & ~IV_WEB_KEYS_BEFORE_PAGE) &
+         kDrmInvarNoShortcuts) == kDrmInvarNoShortcuts &&
+            (DrmWebViewUnsupportedMask(kFullMacCaps &
+                                       ~IV_WEB_KEYS_BEFORE_PAGE) &
+             kDrmInvarBlocksRuntimeReady) != 0u,
+        "missing KEYS_BEFORE_PAGE blocks runtime readiness in effective mask");
+  Check(DrmWebViewCapabilitiesUnsupportedMask(0u) == kDrmInvarBlocksRuntimeReady,
         "missing CAN_SHOW -> full blocking mask");
+  Check((DrmWebViewUnsupportedMask(kFullMacCaps & ~IV_WEB_CAN_SHOW) &
+         kDrmInvarBlocksRuntimeReady) == kDrmInvarBlocksRuntimeReady,
+        "missing CAN_SHOW -> full blocking bits in effective mask");
+
+  // HasValidDrmWebViewApi & IsMacDrmWebViewRuntimeReady runtime gate checks.
+  {
+    Check(!HasValidDrmWebViewApi(nullptr), "null API table rejected");
+    Check(!IsMacDrmWebViewRuntimeReady(nullptr),
+          "null API table -> runtime not ready");
+
+    FakeWebViewApi fake;
+    fake.caps = kFullMacCaps;
+    Check(HasValidDrmWebViewApi(&fake.api), "complete API table accepted");
+    Check(IsMacDrmWebViewRuntimeReady(&fake.api),
+          "full macOS 14+ caps -> runtime ready");
+
+    fake.caps = kFullMacCaps & ~IV_WEB_CAN_HEAR;
+    Check(IsMacDrmWebViewRuntimeReady(&fake.api),
+          "full caps without CAN_HEAR -> still runtime ready");
+
+    for (uint64_t missing_bit :
+         {static_cast<uint64_t>(IV_WEB_CAN_SHOW),
+          static_cast<uint64_t>(IV_WEB_CAN_KEEP),
+          static_cast<uint64_t>(IV_WEB_CAN_MUTE),
+          static_cast<uint64_t>(IV_WEB_KEYS_BEFORE_PAGE)}) {
+      fake.caps = kFullMacCaps & ~missing_bit;
+      Check(!IsMacDrmWebViewRuntimeReady(&fake.api),
+            "missing required capability bit -> runtime not ready");
+    }
+
+    fake.caps = kFullMacCaps;
+    ZanWebViewApi broken_size = fake.api;
+    broken_size.struct_size = sizeof(uint32_t);
+    Check(!HasValidDrmWebViewApi(&broken_size) &&
+              !IsMacDrmWebViewRuntimeReady(&broken_size),
+          "undersized API struct rejected");
+
+    ZanWebViewApi broken_ver = fake.api;
+    broken_ver.abi_version = 0;
+    Check(!HasValidDrmWebViewApi(&broken_ver) &&
+              !IsMacDrmWebViewRuntimeReady(&broken_ver),
+          "wrong ABI version rejected");
+
+    auto check_null_fn = [&](auto clear_field, const char* field_name) {
+      ZanWebViewApi broken = fake.api;
+      clear_field(broken);
+      std::string msg = std::string("API table missing ") + field_name + " rejected";
+      Check(!HasValidDrmWebViewApi(&broken) &&
+                !IsMacDrmWebViewRuntimeReady(&broken),
+            msg.c_str());
+    };
+    check_null_fn([](ZanWebViewApi& a) { a.capabilities = nullptr; }, "capabilities");
+    check_null_fn([](ZanWebViewApi& a) { a.store_open = nullptr; }, "store_open");
+    check_null_fn([](ZanWebViewApi& a) { a.store_close = nullptr; }, "store_close");
+    check_null_fn([](ZanWebViewApi& a) { a.cookies_for_url = nullptr; }, "cookies_for_url");
+    check_null_fn([](ZanWebViewApi& a) { a.cookies_set = nullptr; }, "cookies_set");
+    check_null_fn([](ZanWebViewApi& a) { a.cookies_delete = nullptr; }, "cookies_delete");
+    check_null_fn([](ZanWebViewApi& a) { a.cancel = nullptr; }, "cancel");
+    check_null_fn([](ZanWebViewApi& a) { a.create = nullptr; }, "create");
+    check_null_fn([](ZanWebViewApi& a) { a.destroy = nullptr; }, "destroy");
+    check_null_fn([](ZanWebViewApi& a) { a.set_place = nullptr; }, "set_place");
+    check_null_fn([](ZanWebViewApi& a) { a.set_visible = nullptr; }, "set_visible");
+    check_null_fn([](ZanWebViewApi& a) { a.set_parent = nullptr; }, "set_parent");
+    check_null_fn([](ZanWebViewApi& a) { a.load = nullptr; }, "load");
+    check_null_fn([](ZanWebViewApi& a) { a.go = nullptr; }, "go");
+    check_null_fn([](ZanWebViewApi& a) { a.reload = nullptr; }, "reload");
+    check_null_fn([](ZanWebViewApi& a) { a.stop = nullptr; }, "stop");
+    check_null_fn([](ZanWebViewApi& a) { a.set_zoom = nullptr; }, "set_zoom");
+    check_null_fn([](ZanWebViewApi& a) { a.set_muted = nullptr; }, "set_muted");
+    check_null_fn([](ZanWebViewApi& a) { a.set_background_playback = nullptr; }, "set_background_playback");
+    check_null_fn([](ZanWebViewApi& a) { a.focus = nullptr; }, "focus");
+  }
 
   // Missing CAN_SHOW refuses Attach & ReportsCookies.
   {
@@ -1901,7 +1987,6 @@ void TestEndToEndWithRealController() {
   };
 
   DrmRoutingConfig cfg;
-  cfg.enabled = true;
   DrmTabController controller(&client, DrmPlatform::kMacOS, true, false,
                               "default-profile", cfg, /*shown=*/true);
 
@@ -2465,7 +2550,6 @@ void TestM2ChipsP2AndMutantKillers() {
     client.fake = &fake;
     client.now_sec = &now;
     DrmRoutingConfig cfg;
-    cfg.enabled = true;
     cfg.auto_switch_dedicated_domains = true;
     DrmTabController ctrl(&client, DrmPlatform::kMacOS, true, false,
                           "profile-1", cfg, true);
@@ -2896,7 +2980,6 @@ void TestM2ChipsP2AndMutantKillers() {
     };
 
     DrmRoutingConfig cfg;
-    cfg.enabled = true;
     cfg.auto_switch_dedicated_domains = true;
 
     // 12a. Normal profile + active page + periodic-capable host -> true.

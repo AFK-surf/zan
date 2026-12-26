@@ -84,10 +84,11 @@ inline std::optional<uint64_t> ParseDrmPromptId(double raw_id) {
 //     verified on Real WebView2 131.0.2903.86 CI.
 //   - kSilence: wired via `setMuted` + view teardown (`drm_container_surface`).
 //   - kKeyboard: wired via `focus` + `onFocusChanged` + deferred focus flush
-//     across `prepare_show`; real-window focus verification is required before
-//     flipping the master switch (mask returns 0u only while default-off so
-//     Windows real-machine probes can exercise the full stack behind
-//     `--zan-mixed-drm-tab`).
+//     across `prepare_show`; real-window Windows keyboard focus verification
+//     (alongside hidden load, silence, crash fallback, and shortcuts) is a
+//     mandatory `v0.6.0` pre-release gate after cutting the dual-platform host
+//     (per repo policy forbidding GCP builds for PRs and owner decisions on
+//     2026-12-26T03:17Z and 2026-12-26T06:08Z).
 //   - kHistory: wired via `canGoBack`/`canGoForward` snapshot & nav commands.
 //   - kCrashReport: wired via renderer-end error event (verified on Real
 //     WebView2 CI `errorAfterRendererEnd=true`).
@@ -95,8 +96,15 @@ inline std::optional<uint64_t> ParseDrmPromptId(double raw_id) {
 //   - kCookies: wired via `DrmInitialCookies` + `DRM_CAPS_CKX` (verified on
 //     Real WebView2 131.0.2903.86 CI for both kept=false and kept=true), plus
 //     10s `PollPeriodicCookieWriteback()` parity with macOS.
-// Master switch (`zan.mixed_drm_tab.enabled`) remains off until the batched
-// real-window Windows verification closes all UI-window bits.
+// Mixed DRM Tab is enabled by default with no feature flag. On Windows,
+// `IsSystemDrmAvailable()` currently checks the Invar UI library and capability
+// bits without probing WebView2 Runtime upfront; machines missing WebView2
+// Runtime fall back to Chromium on first container activation
+// (`no_system_web_view` in `drm_container_surface.pion`, per-attempt fallback
+// requiring user reload of the parked page). Latching missing Runtime as
+// runtime-unavailable after first failure and restoring/reloading parked pages
+// on activation failure are tracked as `v0.6.0` Windows pre-release gate /
+// follow-up engine items.
 inline std::optional<uint32_t> DrmInvarHostUnsupportedMask(
     DrmContainerBackend backend) {
   switch (backend) {

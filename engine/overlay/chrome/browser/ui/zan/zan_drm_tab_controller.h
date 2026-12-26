@@ -191,64 +191,50 @@ namespace zan {
 //     that outlives the tab too.
 //   - Telling an open container of a cookie deleted in Chromium, and
 //     clearing a kept store when the user clears browsing data.
-// Wiring this into the browser with the master switch still off needs a
-// browser that shows a tab before it asks its page to take the keyboard.
-// Turning the switch on also needs:
-//   - a host that does all seven of "What the master switch needs of a
-//     host" in zan_drm_container_host.h. The switch stays off on a platform
-//     whose host leaves out any of them (each platform's host keeps the
-//     list of what it does not do yet, and which of those hold the
-//     switch); what else a host leaves out is lesser service, said there as
-//     what the user then sees;
-//   - fullscreen decided (it is "not decided" there): a film is what the
-//     container is for;
-//   - a way to ask for the container in an incognito window
-//     (`OnUserRequestContainer` has no caller there yet): until then
-//     "never for this site" chosen in an incognito tab cannot be taken
-//     back for as long as the tab lives;
-//   - the wiring's report of who navigated Chromium's page, checked on
-//     real Chromium. A site that sends a signed-out container to a
-//     sign-in page on another host, and is sent back by it, takes the tab
-//     in and out of containers; the state machine stops that at
-//     `kDrmContainerLeftByItselfLimit`, and to tell it from a user coming
-//     back goes by three things the wiring says: `kPage` or not, the
-//     navigation and page commands it calls before each of the user's, and
-//     `IsChromiumPageNavigating`. A navigation that is not the user's
-//     and calls one of those commands, or a page's own redirect reported
-//     as not `kPage`, takes the brake away; a user's navigation that calls
-//     none brings it early. The five runs that show the wiring has it
-//     right are in docs/mixed-drm-tab.md (invariant 4), each also a test
-//     of the wiring's. The cookies make
-//     the round trip rarer and do not stop it: an incognito tab is given
-//     none, and a site may not take them for a sign-in;
-//   - the browser giving and taking each cookie's partition from and to
-//     Chromium's partition key (the site as its registrable domain, the
-//     cross-site ancestor bit), and each host its engine's: shown, on the
-//     real stores, for a cookie the site set with `Partitioned`;
-//   - on macOS, an answer to the cookies WKWebView cannot tell were set
-//     under a cross-site ancestor (the limit above): shown not to be what
-//     a site's sign-in is kept in, or told apart some other way;
-//   - `LoadUrlInChromium` shown on real Chromium to go out as the leaving
-//     site's navigation: a cross-site return carries no `SameSite=Strict`
-//     cookie;
-//   - an answer to what "clear browsing data" does to a container's kept
-//     store (today: nothing; its cookies for a page are replaced by the
-//     Profile's at the next start there, the rest of it stays);
-//   - a real deletion of a cookie in a kept store, on both platforms:
-//     Invar exporting the engine's, or writing an expiry shown, on that
-//     platform's kept store, to delete an `HttpOnly` cookie and one in a
-//     partition (on macOS it was measured not to delete an `HttpOnly` one
-//     in a store that is not kept; the kept store is measured with the
-//     macOS host). Without it the user who signs out in Chromium once has
-//     no container for the site again;
-//   - each platform's host shown, on its real store, to keep to "Initial
-//     cookies": cookies of every kind (`HttpOnly`, `Secure`, each SameSite
-//     and none, host-only, with a path) are read back and first reported
-//     as given, and one the Profile does not have is deleted or fails the
-//     activation with `kDrmStaleCookieFailure`;
-//   - on Windows, a host that reports its cookies (today it does not, so
-//     it is given none and no container of it is signed in) and writes an
-//     initial cookie with no SameSite as given.
+// Browser wiring requires a host that shows a tab before asking its page to
+// take the keyboard, and implements all seven required items in
+// `zan_drm_container_host.h` ("What runtime readiness requires of a host").
+// Current rollout status (kept in sync with `docs/mixed-drm-tab.md` and
+// PDR-010 in `docs/decisions.md`):
+//   - Landed & verified:
+//     * Runtime capability gating: Linux always fails open with zero helper
+//       attachment; macOS gates on `IsMacDrmWebViewRuntimeReady()` (real-window
+//       lifecycle, Normal/OTR cookie round-trip, CHIPS, `SetMuted`, stale
+//       cookie deletion via `iv_web_cookies_delete`, and FairPlay/HLS verified
+//       on `sf-00` with `Real Chromium 159.0.8154.113`); Windows WebView2
+//       cookies (`DrmInitialCookies` + `iv_web_cookies_delete` + 10s periodic
+//       writeback), hidden load, and renderer crash verified on Real WebView2
+//       CI; Windows `drmFullscreen` forwarding landed in `#1433` (`abdc3d1e`);
+//       macOS `WKWebView` native fullscreen trigger and post-exit recovery
+//       verified on `sf-00` (sustained Space retention spot-checked on an
+//       unlocked Mac).
+//     * CHIPS partition handling: browser and host exchange partition keys for
+//       `Partitioned` cookies; macOS 27.3 WebKit/CFNetwork 1-tuple `A->B->A`
+//       empirical behavior is documented in `docs/mixed-drm-tab.md` section 5.
+//   - Mandatory real-Chromium verification (macOS runs tracked on `sf-00` and
+//     recorded in PR `#1429`):
+//     * The five-run loop-brake wiring suite in `docs/mixed-drm-tab.md`
+//       (invariant 4: `kPage` classification, browser navigation commands, and
+//       `IsChromiumPageNavigating`).
+//     * `LoadUrlInChromium` cross-site return carrying no `SameSite=Strict`
+//       cookie.
+//   - `v0.6.0` pre-release Windows real-window gate (after cutting the dual-
+//     platform host and before live release; repo policy forbids GCP builds
+//     for PRs, per owner decisions on 2026-12-26T03:17Z and 2026-12-26T06:08Z):
+//     * End-to-end Windows real-window verification of keyboard focus in/out,
+//       hidden load, silence/mute, crash fallback, and shortcuts.
+//     * Follow-up engine hardening: latch missing WebView2 Runtime
+//       (`no_system_web_view`) as runtime-unavailable after first failure, and
+//       restore/reload the parked Chromium page when container activation fails.
+//   - `v0.6.0` co-release gate (`#1439`, Wave 4C-2B):
+//     * Native GPU exit-from-system-playback, prompt interaction, Incognito
+//       re-entry/forget controls (`OnUserRequestContainer`), and the
+//       `auto_switch_dedicated` toggle UI must ship in the same `v0.6.0`
+//       release as default-on Mixed DRM Tab.
+//   - Known open limit:
+//     * "Clear browsing data" does not yet purge kept container stores directly
+//       (a page's cookies are still replaced by the Profile's on next container
+//       start; other store data remains).
 
 // What the sidebar and the address bar show for the tab while the container
 // has its page, in place of what Chromium's own (parked) page says.
@@ -641,7 +627,7 @@ class DrmTabController final : public DrmContainerHostDelegate {
     Reconcile();
   }
 
-  // The master switch and every other settings change.
+  // Routing policy and settings changes (denylist, allowlist, auto-switch).
   void OnConfigChanged(DrmRoutingConfig config) {
     base_config_ = config;
     config_ = std::move(config);
