@@ -1385,54 +1385,43 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
                 assert not dest.exists() and not list(tmp.glob(".zan-unpack-*")), (path.name, stderr)
         checks += 1
 
-    bad_zip = tmp / "traversal.zip"
-    with zipfile.ZipFile(bad_zip, "w") as archive:
-        archive.writestr("Zan/../outside", b"isolated fixture")
-    bad_archive(bad_zip, "zip")
-    assert not (tmp / "outside").exists()
+    link = zipfile.ZipInfo("Zan/link")
+    link.create_system = 3
+    link.external_attr = 0o120777 << 16
+    for tag, entries in (
+        ("traversal", [("Zan/../outside", b"isolated fixture")]),
+        ("link", [(link, "file")]),
+        ("collision", [("Zan/FILE", b"first"), ("Zan/file", b"second")]),
+        ("checksum", [("Zan/file", b"original content")]),
+    ):
+        path = tmp / f"{tag}.zip"
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+            for name, data in entries:
+                archive.writestr(name, data)
+        if tag == "checksum":
+            path.write_bytes(path.read_bytes().replace(b"original content", b"modified content", 1))
+        bad_archive(path, "zip")
+        assert not (tmp / "outside").exists()
 
-    link_zip = tmp / "link.zip"
-    with zipfile.ZipFile(link_zip, "w") as archive:
-        info = zipfile.ZipInfo("Zan/link")
-        info.create_system = 3
-        info.external_attr = 0o120777 << 16
-        archive.writestr(info, "file")
-    bad_archive(link_zip, "zip")
+    def bad_tar(tag, entries, **expect):
+        path = tmp / f"{tag}.tar.gz"
+        with tarfile.open(path, "w:gz") as archive:
+            for name, kind, value in entries:
+                info = tarfile.TarInfo("Zan.app/" + name)
+                info.type = kind
+                if kind == tarfile.REGTYPE:
+                    info.size = len(value)
+                    archive.addfile(info, io.BytesIO(value))
+                else:
+                    info.linkname = value
+                    archive.addfile(info)
+        bad_archive(path, "tar.gz", **expect)
 
-    bad_link = tmp / "outside-link.tar.gz"
-    with tarfile.open(bad_link, "w:gz") as archive:
-        info = tarfile.TarInfo("Zan.app/deep/link")
-        info.type = tarfile.SYMTYPE
-        info.linkname = "../../outside"
-        archive.addfile(info)
-    bad_archive(bad_link, "tar.gz")
-
-    linked_parent = tmp / "linked-parent.tar.gz"
-    with tarfile.open(linked_parent, "w:gz") as archive:
-        directory = tarfile.TarInfo("Zan.app/payload")
-        directory.type = tarfile.DIRTYPE
-        archive.addfile(directory)
-        link = tarfile.TarInfo("Zan.app/alias")
-        link.type = tarfile.SYMTYPE
-        link.linkname = "payload"
-        archive.addfile(link)
-        file = tarfile.TarInfo("Zan.app/alias/child")
-        file.size = 3
-        archive.addfile(file, io.BytesIO(b"new"))
-    bad_archive(linked_parent, "tar.gz", both=False)
-
-    for tag, kind in (("hard-link", tarfile.LNKTYPE), ("fifo", tarfile.FIFOTYPE)):
-        special = tmp / f"{tag}.tar.gz"
-        with tarfile.open(special, "w:gz") as archive:
-            payload = tarfile.TarInfo("Zan.app/payload")
-            payload.size = 4
-            archive.addfile(payload, io.BytesIO(b"data"))
-            entry = tarfile.TarInfo("Zan.app/" + tag)
-            entry.type = kind
-            if kind == tarfile.LNKTYPE:
-                entry.linkname = "Zan.app/payload"
-            archive.addfile(entry)
-        bad_archive(special, "tar.gz", reason=b"disallowed tar entry type")
+    bad_tar("outside-link", [("deep/link", tarfile.SYMTYPE, "../../outside")])
+    bad_tar("linked-parent", [("payload", tarfile.DIRTYPE, ""), ("alias", tarfile.SYMTYPE, "payload"),
+                              ("alias/child", tarfile.REGTYPE, b"new")], both=False)
+    for tag, kind, target in (("hard-link", tarfile.LNKTYPE, "Zan.app/payload"), ("fifo", tarfile.FIFOTYPE, "")):
+        bad_tar(tag, [("payload", tarfile.REGTYPE, b"data"), (tag, kind, target)], reason=b"disallowed tar entry type")
 
     oversized = tmp / "oversized-entry.tar.gz"
     header = tarfile.TarInfo("Zan.app/payload")
@@ -1455,31 +1444,16 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         assert mode == 0o755, (binary, oct(mode))
     checks += 1
 
-    collision = tmp / "collision.zip"
-    with zipfile.ZipFile(collision, "w") as archive:
-        archive.writestr("Zan/FILE", b"first")
-        archive.writestr("Zan/file", b"second")
-    bad_archive(collision, "zip")
-
-    checksum = tmp / "checksum.zip"
-    with zipfile.ZipFile(checksum, "w", compression=zipfile.ZIP_STORED) as archive:
-        archive.writestr("Zan/file", b"original content")
-    checksum.write_bytes(checksum.read_bytes().replace(b"original content", b"modified content", 1))
-    bad_archive(checksum, "zip")
-
-    cut = tmp / "truncated.zip"
-    cut.write_bytes((tmp / "from-go.zip").read_bytes()[:-8])
-    bad_archive(cut, "zip")
+    for fmt, missing in (("zip", 8), ("tar.gz", 6)):
+        cut = tmp / f"truncated.{fmt}"
+        cut.write_bytes((tmp / f"from-go.{fmt}").read_bytes()[:-missing])
+        bad_archive(cut, fmt, both=fmt == "zip")
 
     bad_gzip = tmp / "crc.tar.gz"
     broken = bytearray((tmp / "from-go.tar.gz").read_bytes())
     broken[-8] ^= 1
     bad_gzip.write_bytes(broken)
     bad_archive(bad_gzip, "tar.gz", both=False)
-
-    cut_gzip = tmp / "truncated.tar.gz"
-    cut_gzip.write_bytes((tmp / "from-go.tar.gz").read_bytes()[:-6])
-    bad_archive(cut_gzip, "tar.gz", both=False)
     return checks
 
 
@@ -1538,15 +1512,17 @@ def check_release_tool(pion_bin: Path, tmp: Path) -> int:
     def call(tool, args, env=None):
         return ORACLE.run(tool, args, timeout=300, env=None if env is None else {**os.environ, **env})
 
-    def both(args, env=None):
-        return [call(tool, args, env) for _, tool in tools]
+    def both(args, code):
+        results = [call(tool, args) for _, tool in tools]
+        assert [r.returncode for r in results] == [code, code], (args, results)
+        return results
 
     # Usage errors exit 2; command errors exit 1 with the same message.
     for args, code in (([], 2), (["no-such"], 2), (["tree-hash", "--bogus"], 2), (["tree-hash"], 1),
                        (["delta", "--old-dir", "a"], 1),
                        (["extract-archive", "--archive", "a.rar", "--out-dir", str(root / "x")], 1)):
-        results = both(args)
-        assert [r.returncode for r in results] == [code, code] and not any(r.stdout for r in results), (args, results)
+        results = both(args, code)
+        assert not any(r.stdout for r in results), (args, results)
         if code == 1:
             assert results[0].stderr == results[1].stderr, (args, results)
         checks += 1
@@ -1610,28 +1586,25 @@ def check_release_tool(pion_bin: Path, tmp: Path) -> int:
     live = root / "signed-go-go" / "latest.json"
     for extra, code in (([], 1), (["--allow-same-version"], 0)):
         results = both(["build-manifest", "--in", str(fixed), "--out", str(root / "again.json"),
-                        "--priv-key-file", str(keys["go"]), "--prev-envelope", str(live), *extra])
-        assert [r.returncode for r in results] == [code, code], (extra, results)
+                        "--priv-key-file", str(keys["go"]), "--prev-envelope", str(live), *extra], code)
         if code:
             assert results[0].stderr == results[1].stderr, results
         checks += 1
     bad_key = root / "short.key"
     bad_key.write_text(base64.b64encode(b"k" * 31).decode(), encoding="utf-8")
-    results = both(["build-manifest", "--in", str(fixed), "--out", str(root / "bad.json"), "--priv-key-file", str(bad_key)])
-    assert [r.returncode for r in results] == [1, 1], results
+    both(["build-manifest", "--in", str(fixed), "--out", str(root / "bad.json"), "--priv-key-file", str(bad_key)], 1)
     checks += 1
 
     # Verification prints the signed manifest bytes of a production envelope.
     snapshot = PION_PKG_DIR / "testdata" / "production-v0.5.4.json"
-    results = both(["verify-envelope", "--in", str(snapshot), "--allow-expired"])
-    assert [r.returncode for r in results] == [0, 0] and results[0].stdout == results[1].stdout, results
+    results = both(["verify-envelope", "--in", str(snapshot), "--allow-expired"], 0)
+    assert results[0].stdout == results[1].stdout, results
     tampered = root / "tampered.json"
     envelope = json.loads(snapshot.read_text())
     envelope["sigs"][0]["sig"] = base64.b64encode(b"\0" * 64).decode()
     tampered.write_text(json.dumps(envelope), encoding="utf-8")
-    assert [r.returncode for r in both(["verify-envelope", "--in", str(tampered), "--allow-expired"])] == [1, 1]
-    results = both(["verify-envelope", "--in", str(live)])
-    assert [r.returncode for r in results] == [1, 1], results
+    both(["verify-envelope", "--in", str(tampered), "--allow-expired"], 1)
+    both(["verify-envelope", "--in", str(live)], 1)
     checks += 2
 
     old = root / "old" / "Zan.app"
@@ -1666,6 +1639,7 @@ def check_release_tool(pion_bin: Path, tmp: Path) -> int:
     shutil.copytree(old, marked, symlinks=True)
     (marked / ".sha256").write_text(stats["go"]["FromTreeSHA"] + "\n", encoding="utf-8")
     for built in ("go", "pion"):
+        apply = ["apply-delta", "--old-dir", str(marked), "--delta", str(root / "deltas" / f"{built}.zdelta")]
         for label, tool in tools:
             for pinned in (True, False):
                 if pinned:
@@ -1673,13 +1647,11 @@ def check_release_tool(pion_bin: Path, tmp: Path) -> int:
                     out.mkdir(parents=True)
                 else:
                     out = root / "applied" / "nested" / f"{built}-{label}" / "out"
-                args = ["apply-delta", "--old-dir", str(marked), "--delta", str(root / "deltas" / f"{built}.zdelta"),
-                        "--out-dir", str(out)]
+                args = [*apply, "--out-dir", str(out)]
                 result = call(tool, args + (["--expected-tree-sha256", target] if pinned else []))
                 printed = json.loads(result.stdout) if result.returncode == 0 else {}
                 assert sorted(printed) == ["elapsedSec", "toTreeSha256"] and printed["toTreeSha256"] == target, (built, label, result)
-            wrong = call(tool, ["apply-delta", "--old-dir", str(marked), "--delta", str(root / "deltas" / f"{built}.zdelta"),
-                                "--out-dir", str(root / "applied" / f"{built}-{label}-wrong"),
+            wrong = call(tool, [*apply, "--out-dir", str(root / "applied" / f"{built}-{label}-wrong"),
                                 "--expected-tree-sha256", "0" * 64])
             assert wrong.returncode == 1, (built, label, wrong)
             checks += 1
@@ -2734,59 +2706,31 @@ def main() -> None:
         policy_checks = 0
 
         # --- Matrix 1: SemVer (incl. Unicode spaces U+00A0 / U+3000) & ValidateVersion ---
-        semver_cases = [
-            ("0.3.1", "0.3.0", True),
-            ("0.3.0", "0.3.0", True),
-            ("v0.3.1", "0.3.1", True),
-            ("0.3.1+build.1", "0.3.1+build.999", True),
-            ("0.3.1", "0.3.1-rc.1", True),
-            ("0.3.1-alpha", "0.3.1-alpha.1", True),
-            ("0.3.1-alpha.1", "0.3.1-alpha.beta", True),
-            ("0.3.1-beta.2", "0.3.1-beta.11", True),
-            ("0.3.1-beta.11", "0.3.1-rc.1", True),
-            ("0.3.1-1", "0.3.1-alpha", True),
-            ("0.3.1-01", "0.3.1-1", True),
-            ("0.3.1-999999999999999999999", "0.3.1-2", True),
-            ("1.0.0", "0.99.99", True),
-            (" 0.3.2\t", "v0.3.2", True),
-            ("\u00a01.2.3", "1.2.3", True),
-            ("\u30001.2.3\u00a0", "1.2.3", True),
-            ("", "0.3.0", False),
-            ("0.3", "0.3.0", False),
-            ("1.2.3.4", "1.2.3", False),
-            ("-1.2.3", "1.2.3", False),
-            ("1.a.3", "1.2.3", False),
-            ("01.2.3", "1.2.3", True),
-            ("1.02.3", "1.2.3", True),
-            ("1.2.3-", "1.2.3", False),
-            ("1.2.3-a..b", "1.2.3", True),
-            ("1.2.3+", "1.2.3", True),
-            ("1.2.3-a_b", "1.2.3", True),
-            ("V1.2.3", "1.2.3", False),
-        ]
-        for a, b, ok in semver_cases:
-            assert_parity(go_bin, pion_bin, f"semver({a!r},{b!r})", ["semver-cmp", a, b], expect_ok=ok)
-            checks += 1
+        for ok, pairs in (
+            (True, [
+                ("0.3.1", "0.3.0"), ("0.3.0", "0.3.0"), ("v0.3.1", "0.3.1"), ("0.3.1+build.1", "0.3.1+build.999"),
+                ("0.3.1", "0.3.1-rc.1"), ("0.3.1-alpha", "0.3.1-alpha.1"), ("0.3.1-alpha.1", "0.3.1-alpha.beta"),
+                ("0.3.1-beta.2", "0.3.1-beta.11"), ("0.3.1-beta.11", "0.3.1-rc.1"), ("0.3.1-1", "0.3.1-alpha"),
+                ("0.3.1-01", "0.3.1-1"), ("0.3.1-999999999999999999999", "0.3.1-2"), ("1.0.0", "0.99.99"),
+                (" 0.3.2\t", "v0.3.2"), ("\u00a01.2.3", "1.2.3"), ("\u30001.2.3\u00a0", "1.2.3"),
+            ]),
+            (False, [("", "0.3.0"), ("0.3", "0.3.0"), ("1.2.3.4", "1.2.3"), ("-1.2.3", "1.2.3"), ("1.a.3", "1.2.3")]),
+            (True, [("01.2.3", "1.2.3"), ("1.02.3", "1.2.3")]),
+            (False, [("1.2.3-", "1.2.3")]),
+            (True, [("1.2.3-a..b", "1.2.3"), ("1.2.3+", "1.2.3"), ("1.2.3-a_b", "1.2.3")]),
+            (False, [("V1.2.3", "1.2.3")]),
+        ):
+            for a, b in pairs:
+                assert_parity(go_bin, pion_bin, f"semver({a!r},{b!r})", ["semver-cmp", a, b], expect_ok=ok)
+                checks += 1
 
-        for ver, ok in [
-            ("0.4.7", True),
-            ("0.4.7-beta.1", True),
-            ("0.4.7_rc1", True),
-            ("0.4.7+build_1", False),
-            ("", False),
-            (".", False),
-            ("..", False),
-            ("1.0.0.", False),
-            ("1.0.0 ", False),
-            ("a/b", False),
-            ("a\\b", False),
-            ("CON", False),
-            ("nul.1", False),
-            ("com1.2", False),
-            ("LPT9", False),
-        ]:
-            assert_parity(go_bin, pion_bin, f"validate-version({ver!r})", ["validate-version", ver], expect_ok=ok)
-            checks += 1
+        for ok, values in (
+            (True, ("0.4.7", "0.4.7-beta.1", "0.4.7_rc1")),
+            (False, ("0.4.7+build_1", "", ".", "..", "1.0.0.", "1.0.0 ", "a/b", "a\\b", "CON", "nul.1", "com1.2", "LPT9")),
+        ):
+            for ver in values:
+                assert_parity(go_bin, pion_bin, f"validate-version({ver!r})", ["validate-version", ver], expect_ok=ok)
+                checks += 1
 
         # --- Matrix 2: Manifest canonical JSON (RFC 8259), SignPayload, RFC 3339 & policy ---
         sha_a = "a" * 64
@@ -3003,72 +2947,32 @@ def main() -> None:
             assert_parity(go_bin, pion_bin, f"envelope:{name}", ["envelope-roundtrip", str(ep)], expect_ok=True)
             checks += 1
 
-        # --- Matrix 4: State compact RFC 8259 round-trips (incl. 64-bit Int64 & null fields) ---
+        # Field order is part of each recorded input digest.
+        when = "2026-12-16T00:00:00Z"
+        versions = dict(currentVersion="0.4.6", bundleVersion="0.4.6")
+        engine = dict(engineVersion="0.4.7-m160", treeSha256=sha_a)
+        sizes = dict(downloadedBytes=12000000, fullArchiveBytes=180000000)
         state_cases = [
-            ("client", "minimal", {"deviceBucket": 0}, False),
-            ("client", "int64_bucket", {"deviceBucket": 2147483648, "highWaterVersion": None, "revokedKeyIds": None}, False),
-            ("client", "full", {
-                "highWaterVersion": "0.4.7",
-                "highWaterPublishedAt": "2026-12-16T12:00:00Z",
-                "revokedKeyIds": ["zan-rel-old", "zan-rel-2"],
-                "deviceBucket": 73,
-                "lastCheckAt": "2026-12-16T13:00:00Z",
-            }, False),
-            ("status", "idle", {"state": "idle", "currentVersion": "0.4.6", "bundleVersion": "0.4.6", "checkedAt": "2026-12-16T00:00:00Z"}, False),
-            ("status", "null_scalars", {"state": "error", "message": "hi", "downloadedBytes": None, "totalBytes": None}, False),
+            ("client", "minimal", dict(deviceBucket=0), False),
+            ("client", "int64_bucket", dict(deviceBucket=2147483648, highWaterVersion=None, revokedKeyIds=None), False),
+            ("client", "full", dict(highWaterVersion="0.4.7", highWaterPublishedAt="2026-12-16T12:00:00Z",
+                revokedKeyIds=["zan-rel-old", "zan-rel-2"], deviceBucket=73, lastCheckAt="2026-12-16T13:00:00Z"), False),
+            ("status", "idle", dict(state="idle", **versions, checkedAt=when), False),
+            ("status", "null_scalars", dict(state="error", message="hi", downloadedBytes=None, totalBytes=None), False),
             ("status", "top_null", None, False),
-            # `<>&` verified for semantic RFC 8259 JSON equality (Pion does not emulate Go HTML-escaping).
-            ("status", "downloading_html_chars", {
-                "state": "downloading",
-                "currentVersion": "0.4.6",
-                "bundleVersion": "0.4.6",
-                "availableVersion": "0.4.7",
-                "layer": "delta",
-                "downloadedBytes": 12000000,
-                "fullArchiveBytes": 180000000,
-                "totalBytes": 15000000,
-                "checkedAt": "2026-12-16T00:00:00Z",
-                "message": "Downloading <0.4.7> & verifying",
-            }, True),
-            ("status", "manifest_expired", {
-                "state": "manifest_expired",
-                "currentVersion": "0.4.6",
-                "bundleVersion": "0.4.6",
-                "checkedAt": "2026-12-16T00:00:00Z",
-                "message": "expired",
-            }, False),
-            ("pending", "delta", {
-                "version": "0.4.7",
-                "fromVersion": "0.4.6",
-                "deltaFromVersion": "0.4.6",
-                "engineVersion": "0.4.7-m160",
-                "treeSha256": sha_a,
-                "stagedPath": "/tmp/staged/Zan.app",
-                "installPath": "/Applications/Zan.app",
-                "runningBundlePath": "/Applications/Zan.app",
-                "method": "delta",
-                "downloadedBytes": 12000000,
-                "fullArchiveBytes": 180000000,
-                "readyAt": "2026-12-16T00:00:00Z",
-            }, False),
-            ("pending", "pf64_resume", {
-                "version": "0.4.7",
-                "fromVersion": "0.4.7",
-                "engineVersion": "0.4.7-m160",
-                "treeSha256": sha_a,
-                "stagedPath": "C:\\Users\\u\\staged\\ZanSetup.exe",
-                "installPath": "C:\\Program Files\\Zan",
-                "method": "installer",
-                "installerSha256": sha_b,
-                "envelopePath": "C:\\Users\\u\\staged\\latest.json",
-                "downloadedBytes": 95000000,
-                "fullArchiveBytes": 95000000,
-                "readyAt": "2026-12-16T00:00:00Z",
-                "swapped": True,
-                "resume": True,
-            }, False),
-            ("bundle", "basic", {"version": "0.4.7", "engineVersion": "0.4.7-m160", "platform": "darwin-arm64"}, False),
-            ("current", "basic", {"version": "0.3.4", "appDir": "app-0.3.4", "updatedAt": "2026-12-16T00:00:00Z"}, False),
+            # Only compare parsed JSON for <>& because Go escapes HTML.
+            ("status", "downloading_html_chars", dict(state="downloading", **versions, availableVersion="0.4.7",
+                layer="delta", **sizes, totalBytes=15000000, checkedAt=when, message="Downloading <0.4.7> & verifying"), True),
+            ("status", "manifest_expired", dict(state="manifest_expired", **versions, checkedAt=when, message="expired"), False),
+            ("pending", "delta", dict(version="0.4.7", fromVersion="0.4.6", deltaFromVersion="0.4.6", **engine,
+                stagedPath="/tmp/staged/Zan.app", installPath="/Applications/Zan.app",
+                runningBundlePath="/Applications/Zan.app", method="delta", **sizes, readyAt=when), False),
+            ("pending", "pf64_resume", dict(version="0.4.7", fromVersion="0.4.7", **engine,
+                stagedPath=r"C:\Users\u\staged\ZanSetup.exe", installPath=r"C:\Program Files\Zan", method="installer",
+                installerSha256=sha_b, envelopePath=r"C:\Users\u\staged\latest.json", downloadedBytes=95000000,
+                fullArchiveBytes=95000000, readyAt=when, swapped=True, resume=True), False),
+            ("bundle", "basic", dict(version="0.4.7", engineVersion="0.4.7-m160", platform="darwin-arm64"), False),
+            ("current", "basic", dict(version="0.3.4", appDir="app-0.3.4", updatedAt=when), False),
         ]
         for kind, name, obj, sem in state_cases:
             sf = tmp / f"state_{kind}_{name}.json"

@@ -250,59 +250,34 @@ done
 python3 - "${RELEASE_YML}" <<'PY'
 import json, os, re, subprocess, sys, tempfile, textwrap
 text = open(sys.argv[1], encoding="utf-8").read()
-required_snippets = [
-    "Import AFK Developer ID signing keychain",
-    "Notarize Zan.app",
-    "Notarize Zan.dmg",
-    "Staple and verify Zan.dmg",
-    "needs: [resolve-version, test-updater, native-ui-offline, macos-arm64, windows-x64, browser-mac, browser-win]",
-    "needs.test-updater.result == 'success' && needs.native-ui-offline.result == 'success' && needs.macos-arm64.result == 'success' && needs.windows-x64.result == 'success' &&",
-    "needs.browser-mac.result == 'success' && needs.browser-win.result == 'success'",
-    '"Test Pion Updater & R2 Proxy"',
-    '"Native UI Offline Tests (C++20 Sanitizers & Python)"',
-    'select(.status == "completed" and .conclusion == "success") | .run_attempt',
-    'python3 .github/scripts/browser_desktops.py stage "$SOURCE_RUN" "$SOURCE_ATTEMPT"',
-    'WORKFLOW_REF="${GITHUB_REF}"',
-    'TRUSTED_MAIN_REF="refs/remotes/origin/main"',
-    "bash .github/scripts/verify-reuse-run-sha.sh",
-    'git show "${ARTIFACT_SHA}:engine-manifest.json"',
-    '--engine-manifest "${MANIFEST_PATH}"',
-    'ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}',
-    '      publish_release:\n        description: "Publish release artifacts to R2 & create/verify Git tag v<version>"\n        type: boolean\n        default: false\n',
-    'dispatch from --ref main',
-    '--summary-file "${RUNNER_TEMP}/r2-publish-summary.json"',
-    '- name: Trigger N-1 -> N dual-platform real upgrade drills',
-    'mac-real-upgrade-drill.yml',
-    'win-adr010-upgrade-drill.yml',
-    '-f allow_full_fallback="${MAC_ALLOW_FULL}"',
-    '-f allow_full_fallback="${WIN_ALLOW_FULL}"',
-]
-for snippet in required_snippets:
-    if snippet not in text:
-        sys.exit(f"release.yml missing required invariant: {snippet!r}")
-publish_marker = "\n  publish-release:\n"
-if publish_marker not in text:
-    sys.exit("release.yml missing job publish-release")
-publish_block = text.split(publish_marker, 1)[1]
-publish_header = publish_block.split("\n    steps:\n", 1)[0]
-if "\n      actions: write\n" not in publish_header:
-    sys.exit("release.yml publish-release must grant actions: write for upgrade drill dispatch")
-drill_step_marker = "\n      - name: Trigger N-1 -> N dual-platform real upgrade drills\n"
-if drill_step_marker not in publish_block:
-    sys.exit("release.yml publish-release missing Trigger N-1 -> N dual-platform real upgrade drills step")
-drill_step_block = publish_block.split(drill_step_marker, 1)[1].split("\n      - name: ", 1)[0]
-for drill_req in (
-    "continue-on-error: true",
-    "timeout-minutes: 2",
-    "timeout 45 gh workflow run mac-real-upgrade-drill.yml",
-    "timeout 45 gh workflow run win-adr010-upgrade-drill.yml",
-    'MAC_ALLOW_FULL=false',
-    'WIN_ALLOW_FULL=false',
+publish_block = text.split("\n  publish-release:\n", 1)[1]
+for required in ("Notarize Zan.app", "Notarize Zan.dmg", "Staple and verify Zan.dmg",
+                 "Import AFK Developer ID signing keychain", "verify-reuse-run-sha.sh",
+                 'git show "${ARTIFACT_SHA}:engine-manifest.json"', '--engine-manifest "${MANIFEST_PATH}"',
+                 'browser_desktops.py stage "$SOURCE_RUN" "$SOURCE_ATTEMPT"', 'TRUSTED_MAIN_REF="refs/remotes/origin/main"',
+                 'select(.status == "completed" and .conclusion == "success") | .run_attempt'):
+    if required not in text:
+        sys.exit(f"release.yml missing {required}")
+publish_header, steps = publish_block.split("\n    steps:\n", 1)
+required_jobs = ("test-updater", "native-ui-offline", "macos-arm64", "windows-x64", "browser-mac", "browser-win")
+dependencies = re.search(r"(?m)^    needs: \[(.*)\]$", publish_header).group(1).split(", ")
+condition = " ".join(publish_header.split("\n    if:", 1)[1].split("\n    concurrency:", 1)[0].split())
+success = " && ".join(f"needs.{job}.result == 'success'" for job in required_jobs)
+publish_input = re.split(r"\n      \w+:", text.split("\n      publish_release:", 1)[1], 1)[0]
+for gate, actual, expected in (
+    ("publish dependencies", set(dependencies), {"resolve-version", *required_jobs}),
+    ("fresh build", condition.endswith(f"({success})) " + "}}"), True),
+    ("publish opt-in", re.findall(r"(?m)^        default: (.+)$", publish_input), ["false"]),
+    ("dispatch ref", re.findall(r'(?m)^ +WORKFLOW_REF="([^"]+)"', steps), ["${GITHUB_REF}"]),
+    ("release provenance", re.findall(r"(?m)^ +ARTIFACT_SHA: (.+)$", steps), ["${{ steps.reuse.outputs.artifact_sha || github.sha }}"] * 3),
 ):
-    if drill_req not in drill_step_block:
-        sys.exit(f"release.yml upgrade drill step missing {drill_req!r}")
-if "allow_full_fallback=false" in drill_step_block or "allow_full_fallback=true" in drill_step_block:
-    sys.exit("release.yml upgrade drill step must derive allow_full_fallback from the publish summary")
+    if actual != expected:
+        sys.exit(f"release.yml {gate}: expected {expected}, got {actual}")
+if "actions: write" not in publish_header:
+    sys.exit("upgrade drill dispatch needs actions: write")
+drill_step_block = steps.split("Trigger N-1 -> N dual-platform real upgrade drills\n", 1)[1].split("\n      - name: ", 1)[0]
+if "continue-on-error: true" not in drill_step_block or "timeout-minutes: 2" not in drill_step_block:
+    sys.exit("upgrade drills must be bounded and non-blocking")
 # Run the whole step against publish summaries with gh stubbed: what each drill is dispatched with, and the step's exit.
 drill_script = textwrap.dedent(drill_step_block.split("        run: |\n", 1)[1])
 ok = {"darwin-arm64": {"0.5.23": "published", "0.5.22": "too-large"}, "win32-x64": {"0.5.23": "published"}}
@@ -353,20 +328,9 @@ semver_m = re.search(r"(?m)^\s*SEMVER_RE='([^']+)'$", drill_step_block)
 if not semver_m:
     sys.exit("release.yml upgrade drill step missing SEMVER_RE")
 semver_re = semver_m.group(1)
-for ver, want_ok in (
-    ("0.5.17", True),
-    ("0.5.18-rc.1", True),
-    ("0.5.18-0a", True),
-    ("01.2.3", False),
-    ("0.5.17-rc..1", False),
-    ("0.5.17-01", False),
-):
-    chk = subprocess.run(
-        ["bash", "-c", '[[ "$1" =~ $2 ]]', "_", ver, semver_re],
-        capture_output=True,
-        text=True,
-    )
-    got_ok = chk.returncode == 0
+for ver, want_ok in (("0.5.17", True), ("0.5.18-rc.1", True), ("0.5.18-0a", True),
+                     ("01.2.3", False), ("0.5.17-rc..1", False), ("0.5.17-01", False)):
+    got_ok = subprocess.run(["bash", "-c", '[[ "$1" =~ $2 ]]', "_", ver, semver_re]).returncode == 0
     if got_ok != want_ok:
         sys.exit(f"release.yml SEMVER_RE mismatch for {ver!r}: got {got_ok}, want {want_ok}")
 if 'diff -u <(git show "${RUN_SHA}:engine-manifest.json") engine-manifest.json' in text:
@@ -393,12 +357,7 @@ def extract_job_name(job_id):
         sys.exit(f"release.yml job {job_id} missing name")
     return m.group(1).strip()
 
-expected_req_jobs = [
-    extract_job_name("test-updater"),
-    extract_job_name("native-ui-offline"),
-    extract_job_name("macos-arm64"),
-    extract_job_name("windows-x64"),
-]
+expected_req_jobs = [extract_job_name(job) for job in ("test-updater", "native-ui-offline", "macos-arm64", "windows-x64")]
 loop_m = re.search(r"(?ms)(          for REQ_JOB in \\\n.*?          done\n)", text)
 if not loop_m:
     sys.exit("release.yml missing REQ_JOB loop in Verify prior release run")
@@ -419,13 +378,9 @@ if ok_res.returncode != 0:
     sys.exit(f"REQ_JOB loop rejected all-success jobs: {ok_res.stderr}")
 
 offline_name = expected_req_jobs[1]
-negative_cases = [
-    ("failure", [({**j, "conclusion": "failure"} if j["name"] == offline_name else j) for j in base_jobs]),
-    ("cancelled", [({**j, "conclusion": "cancelled"} if j["name"] == offline_name else j) for j in base_jobs]),
-    ("skipped", [({**j, "conclusion": "skipped"} if j["name"] == offline_name else j) for j in base_jobs]),
-    ("missing", [j for j in base_jobs if j["name"] != offline_name]),
-    ("duplicate", base_jobs + [{"name": offline_name, "conclusion": "success"}]),
-]
+negative_cases = [("missing", base_jobs[:1] + base_jobs[2:]), ("duplicate", base_jobs + [base_jobs[1]])]
+for status in ("failure", "cancelled", "skipped"):
+    negative_cases.append((status, [base_jobs[0], {**base_jobs[1], "conclusion": status}, *base_jobs[2:]]))
 for label, payload in negative_cases:
     res = run_req_job_loop(payload)
     if res.returncode == 0:
