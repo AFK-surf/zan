@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -1416,6 +1416,456 @@ describe("release-cut cut-hosts", () => {
       }
     });
   });
+
+  it("--upload-symbols / --no-upload-symbols: CLI validation, release-profile default matrix, fail-fast Sentry preflight, token isolation, and single-platform scoping", async () => {
+    // 1. CLI mutual exclusion, value rejection, subcommand scoping, and programmatic type validation
+    assert.throws(
+      () => parseCliArgs(["cut-hosts", "--version", "0.5.14", "--upload-symbols", "--no-upload-symbols"]),
+      /Cannot specify both --upload-symbols and --no-upload-symbols/,
+    );
+    assert.throws(
+      () => parseCliArgs(["cut-hosts", "--version", "0.5.14", "--upload-symbols=true"]),
+      /Unknown argument: --upload-symbols=true/,
+    );
+    assert.throws(
+      () => parseCliArgs(["cut-hosts", "--version", "0.5.14", "--no-upload-symbols=false"]),
+      /Unknown argument: --no-upload-symbols=false/,
+    );
+    assert.throws(
+      () => parseCliArgs(["plan", "--upload-symbols"]),
+      /not allowed for subcommand "plan"/,
+    );
+    assert.equal(parseCliArgs(["cut-hosts", "--version", "0.5.14"]).opts.uploadSymbols, undefined);
+    assert.equal(parseCliArgs(["cut-hosts", "--version", "0.5.14", "--upload-symbols"]).opts.uploadSymbols, true);
+    assert.equal(parseCliArgs(["cut-hosts", "--version", "0.5.14", "--no-upload-symbols"]).opts.uploadSymbols, false);
+
+    const helpLines = [];
+    await main(["--help"], { log: (s) => helpLines.push(s) });
+    assert.match(helpLines.join("\n"), /--upload-symbols.*--no-upload-symbols/);
+
+    let invalidCalls = 0;
+    const failRun = () => { invalidCalls++; throw new Error("must not run"); };
+    for (const badOpts of [
+      { uploadSymbols: "true" },
+      { uploadSymbols: 1 },
+      { uploadSymbols: null },
+      { noUploadSymbols: "true" },
+      { uploadSymbols: true, noUploadSymbols: true },
+      { uploadSymbols: false, noUploadSymbols: false },
+      { uploadSymbols: false, noUploadSymbols: true },
+      { uploadSymbols: true, noUploadSymbols: false },
+    ]) {
+      await assert.rejects(
+        () => runCutHosts({ repo: sharedFx.both.repo, version: "0.5.14", ...badOpts }, { run: failRun, getFreeBytes: plentyDisk, env: validEnv }),
+        /Invalid (?:uploadSymbols|noUploadSymbols)|Cannot specify both/,
+      );
+    }
+    assert.equal(invalidCalls, 0);
+
+    // 2. Fixture repo with release profile + releaseSnapshot for full matrix
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      writeFile(fx.repo, "engine/gn/profiles/release.gn", "is_official_build = true\nsymbol_level = 1\n");
+      const winCfgPath = path.join(fx.repo, "engine/gcp/win-release.json");
+      const winCfg = JSON.parse(fs.readFileSync(winCfgPath, "utf8"));
+      winCfg.releaseSnapshot = "zan-release-warm-snap";
+      fs.writeFileSync(winCfgPath, JSON.stringify(winCfg, null, 2));
+      git(fx.repo, ["add", "engine/gn/profiles/release.gn", "engine/gcp/win-release.json"]);
+      git(fx.repo, ["commit", "-q", "-m", "add release profile & snapshot"]);
+      const pinSha = git(fx.repo, ["rev-parse", "HEAD"]);
+      const mPath = path.join(fx.repo, "engine-manifest.json");
+      const m = JSON.parse(fs.readFileSync(mPath, "utf8"));
+      m.artifacts["darwin-arm64"].build = recordFor(fx.repo, pinSha, "darwin-arm64", SHA_MAC_1, "receipt", "release");
+      m.artifacts["win32-x64"].build = recordFor(fx.repo, pinSha, "win32-x64", SHA_WIN_1, "receipt", "release");
+      fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+      git(fx.repo, ["add", "engine-manifest.json"]);
+      git(fx.repo, ["commit", "-q", "-m", "pin release hosts"]);
+      writeFile(fx.repo, "engine/overlay/chrome/browser/ui/zan/stub.cc", "// v4 release drift\n");
+      git(fx.repo, ["add", "engine/overlay/chrome/browser/ui/zan/stub.cc"]);
+      git(fx.repo, ["commit", "-q", "-m", "engine drift"]);
+      fx.headSha = git(fx.repo, ["rev-parse", "HEAD"]);
+      git(fx.repo, ["update-ref", "refs/remotes/origin/main", fx.headSha]);
+
+      const SECRET = "super-secret-tok";
+      const fullSentryEnv = { ...validEnv, SENTRY_AUTH_TOKEN: SECRET, SENTRY_ORG: "afk-surf", SENTRY_PROJECT: "zan-browser" };
+
+      // 2a. Fail-fast preflight before ZAN_ENGINE_FREEZE (0 gh writes), Mac build (0), Win build (0)
+      for (const [label, partialEnv] of [
+        ["missing token", { SENTRY_ORG: "afk-surf", SENTRY_PROJECT: "zan-browser" }],
+        ["missing org", { SENTRY_AUTH_TOKEN: SECRET, SENTRY_PROJECT: "zan-browser" }],
+        ["missing project", { SENTRY_AUTH_TOKEN: SECRET, SENTRY_ORG: "afk-surf" }],
+        ["whitespace-only token", { SENTRY_AUTH_TOKEN: "   ", SENTRY_ORG: "afk-surf", SENTRY_PROJECT: "zan-browser" }],
+        ["whitespace-only org", { SENTRY_AUTH_TOKEN: SECRET, SENTRY_ORG: "\t ", SENTRY_PROJECT: "zan-browser" }],
+      ]) {
+        let ghWrites = 0, macBuilds = 0, winBuilds = 0;
+        const stub = makeCutStub(fx, {
+          onGh: (a) => {
+            if (a[0] === "api" && a.includes("POST")) { ghWrites++; return ""; }
+            if (a[0] === "variable") { ghWrites++; return ""; }
+          },
+          onMacBuild: () => { macBuilds++; throw new Error("must not build mac"); },
+          onWinBuild: () => { winBuilds++; throw new Error("must not build win"); },
+        });
+        await assert.rejects(
+          () => runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, `ff-${label}`), gnProfile: "release" }, {
+            run: stub, getFreeBytes: plentyDisk, fetchImpl: head404, env: { ...validEnv, ...partialEnv },
+          }),
+          /--upload-symbols requires/,
+          label,
+        );
+        assert.equal(ghWrites, 0, `${label}: 0 gh writes`);
+        assert.equal(macBuilds, 0, `${label}: 0 mac builds`);
+        assert.equal(winBuilds, 0, `${label}: 0 win builds`);
+      }
+
+      // 2b. --dry-run does not throw on missing Sentry env, reports uploadSymbols + sentryEnvReady, never leaks token
+      const dryMissing = await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "dry-miss"), gnProfile: "release", dryRun: true },
+        { run: makeCutStub(fx), getFreeBytes: plentyDisk, fetchImpl: head404, env: { ...validEnv, SENTRY_AUTH_TOKEN: SECRET } },
+      );
+      assert.deepEqual(dryMissing.uploadSymbols, { "darwin-arm64": true, "win32-x64": true });
+      assert.equal(dryMissing.sentryEnvReady, false);
+      assert.equal(JSON.stringify(dryMissing).includes(SECRET), false);
+
+      const dryReady = await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "dry-ready"), gnProfile: "release", dryRun: true },
+        { run: makeCutStub(fx), getFreeBytes: plentyDisk, fetchImpl: head404, env: fullSentryEnv },
+      );
+      assert.deepEqual(dryReady.uploadSymbols, { "darwin-arm64": true, "win32-x64": true });
+      assert.equal(dryReady.sentryEnvReady, true);
+      assert.equal(JSON.stringify(dryReady).includes(SECRET), false);
+
+      // 2c. Inherited gnProfile="release" from engine-manifest.json (no explicit --gn-profile) -> both Mac + Win get --upload-symbols + token isolation
+      const makeObservingRunner = (upMap, { failWin = false, macProfile = "release", winProfile = "release" } = {}) => {
+        const obs = { git: [], gh: [], gcloud: [], upload: [], mac: [], win: [], cleanup: [] };
+        const base = makeCutStub(fx, {
+          uploaded: upMap,
+          macProfile,
+          winProfile,
+          onGh: (a, o) => { obs.gh.push({ args: a, env: o?.env }); },
+          onGcloud: (a, o) => { obs.gcloud.push({ args: a, env: o?.env }); },
+          onMacBuild: (a, o) => {
+            obs.mac.push({ args: a, env: o?.env });
+            fs.writeFileSync(a[a.indexOf("--manifest-out") + 1], JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC, macProfile)));
+            return "";
+          },
+          onUpload: (a, o) => {
+            obs.upload.push({ args: a, env: o?.env });
+            for (let i = 0; i < a.length; i++) {
+              if (a[i] === "--file" && a[i + 1]) {
+                upMap.set(`https://engine.zan.bz/${a[i + 1].slice(a[i + 1].lastIndexOf(":") + 1)}`, 123456);
+              }
+            }
+            return "[]";
+          },
+          onWinBuild: (a, o) => {
+            obs.win.push({ args: a, env: o?.env });
+            if (failWin) throw new Error("simulated win fail for cleanup env check");
+            const s = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN, winProfile);
+            upMap.set(`https://engine.zan.bz/${s.url}`, s.size);
+            fs.writeFileSync(path.join(a[a.indexOf("--out-dir") + 1], "win32-x64.manifest.json"), JSON.stringify(s));
+            return "";
+          },
+          onCleanup: (a, o) => { obs.cleanup.push({ args: a, env: o?.env }); return ""; },
+        });
+        const wrappedRun = (cmd, args, opts) => {
+          if (cmd === "git") obs.git.push({ args, env: opts?.env });
+          return base(cmd, args, opts);
+        };
+        return { obs, run: wrappedRun };
+      };
+
+      const upInh = new Map();
+      const { obs: obsInh, run: runInh } = makeObservingRunner(upInh);
+      const resInh = await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-inh") },
+        { run: runInh, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(upInh), env: fullSentryEnv, nowSec: () => 1700001100 },
+      );
+      assert.deepEqual(resInh.uploadSymbols, { "darwin-arm64": true, "win32-x64": true });
+      assert.equal(obsInh.mac[0].args.includes("--upload-symbols"), true);
+      assert.equal(obsInh.win[0].args.includes("--upload-symbols"), true);
+      assert.equal(obsInh.mac[0].env?.SENTRY_AUTH_TOKEN, SECRET);
+      assert.equal(obsInh.win[0].env?.SENTRY_AUTH_TOKEN, SECRET);
+      assert.ok(obsInh.git.length > 0 && obsInh.git.every((c) => !("SENTRY_AUTH_TOKEN" in (c.env || {}))));
+      assert.ok(obsInh.gh.length > 0 && obsInh.gh.every((c) => !("SENTRY_AUTH_TOKEN" in (c.env || {}))));
+      assert.ok(obsInh.gcloud.length > 0 && obsInh.gcloud.every((c) => !("SENTRY_AUTH_TOKEN" in (c.env || {}))));
+      assert.ok(obsInh.upload.length > 0 && obsInh.upload.every((c) => !("SENTRY_AUTH_TOKEN" in (c.env || {}))));
+
+      // 2d. Win failure triggers --cleanup WITHOUT SENTRY_AUTH_TOKEN
+      const upFail = new Map();
+      const { obs: obsFail, run: runFail } = makeObservingRunner(upFail, { failWin: true });
+      await assert.rejects(
+        () => runCutHosts(
+          { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-cleanup-iso"), gnProfile: "release" },
+          { run: runFail, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(upFail), env: fullSentryEnv, nowSec: () => 1700001101 },
+        ),
+        /simulated win fail/,
+      );
+      assert.equal(obsFail.win[0].env?.SENTRY_AUTH_TOKEN, SECRET);
+      assert.equal(obsFail.cleanup.length, 1);
+      assert.equal("SENTRY_AUTH_TOKEN" in (obsFail.cleanup[0].env || {}), false);
+
+      // 2e. --gn-profile release --no-upload-symbols -> skips Sentry validation, omits --upload-symbols, strips token from Mac & Win too
+      const upNoSym = new Map();
+      const { obs: obsNoSym, run: runNoSym } = makeObservingRunner(upNoSym);
+      const resNoSym = await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-nosym"), gnProfile: "release", uploadSymbols: false },
+        { run: runNoSym, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(upNoSym), env: { ...validEnv, SENTRY_AUTH_TOKEN: SECRET }, nowSec: () => 1700001102 },
+      );
+      assert.deepEqual(resNoSym.uploadSymbols, { "darwin-arm64": false, "win32-x64": false });
+      assert.equal(obsNoSym.mac[0].args.includes("--upload-symbols"), false);
+      assert.equal(obsNoSym.win[0].args.includes("--upload-symbols"), false);
+      assert.equal("SENTRY_AUTH_TOKEN" in (obsNoSym.mac[0].env || {}), false);
+      assert.equal("SENTRY_AUTH_TOKEN" in (obsNoSym.win[0].env || {}), false);
+
+      // 2f. --gn-profile default (no flag) -> neither platform uploads symbols and token is stripped
+      const upDef = new Map();
+      const { obs: obsDef, run: runDef } = makeObservingRunner(upDef, { macProfile: "default", winProfile: "default" });
+      await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-def"), gnProfile: "default" },
+        { run: runDef, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(upDef), env: { ...validEnv, SENTRY_AUTH_TOKEN: SECRET }, nowSec: () => 1700001103 },
+      );
+      assert.equal(obsDef.mac[0].args.includes("--upload-symbols"), false);
+      assert.equal(obsDef.win[0].args.includes("--upload-symbols"), false);
+      assert.equal("SENTRY_AUTH_TOKEN" in (obsDef.mac[0].env || {}), false);
+      assert.equal("SENTRY_AUTH_TOKEN" in (obsDef.win[0].env || {}), false);
+
+      // 2g. --gn-profile default --upload-symbols -> explicitly enabled, validates Sentry env, forwards --upload-symbols + token
+      await assert.rejects(
+        () => runCutHosts(
+          { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-def-sym-fail"), gnProfile: "default", uploadSymbols: true },
+          { run: makeCutStub(fx), getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv },
+        ),
+        /--upload-symbols requires/,
+      );
+      const upDefSym = new Map();
+      const { obs: obsDefSym, run: runDefSym } = makeObservingRunner(upDefSym, { macProfile: "default", winProfile: "default" });
+      await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir: path.join(fx.tmp, "out-def-sym-ok"), gnProfile: "default", uploadSymbols: true },
+        { run: runDefSym, getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(upDefSym), env: fullSentryEnv, nowSec: () => 1700001104 },
+      );
+      assert.equal(obsDefSym.mac[0].args.includes("--upload-symbols"), true);
+      assert.equal(obsDefSym.win[0].args.includes("--upload-symbols"), true);
+      assert.equal(obsDefSym.mac[0].env?.SENTRY_AUTH_TOKEN, SECRET);
+      assert.equal(obsDefSym.win[0].env?.SENTRY_AUTH_TOKEN, SECRET);
+
+      // 2h. Single-platform --platform darwin-arm64: only Mac gets uploadSymbols=true
+      const dryMacOnly = await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", platform: "darwin-arm64", outDir: path.join(fx.tmp, "dry-mac-only"), dryRun: true },
+        { run: makeCutStub(fx), getFreeBytes: plentyDisk, fetchImpl: head404, env: validEnv },
+      );
+      assert.deepEqual(dryMacOnly.uploadSymbols, { "darwin-arm64": true, "win32-x64": false });
+
+      // 2i. Staged reuse (tryReuseVerifiedSnippet) strips SENTRY_AUTH_TOKEN on backfill R2 upload and GCP audit
+      const outReuse = path.join(fx.tmp, "out-reuse-iso");
+      const winStage = path.join(outReuse, ".staging", "win-rel-0.5.14-100");
+      fs.mkdirSync(winStage, { recursive: true });
+      const winBytes = Buffer.from("win-host-bytes"), deltaBytes = Buffer.from("win-delta-bytes");
+      const deltaRel = `0.5.14-m${CHROMIUM_VERSION}/deltas/win32-x64-from-0.5.13.zdelta`;
+      const winSnip = {
+        ...makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", sha256Of(winBytes), TREE_WIN, "release"),
+        size: winBytes.length,
+        deltas: [{ url: deltaRel, sha256: sha256Of(deltaBytes), size: deltaBytes.length }],
+      };
+      const macBytes = Buffer.from("mac-host-bytes");
+      const macSnip = { ...makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", sha256Of(macBytes), TREE_MAC, "release"), size: macBytes.length };
+      fs.writeFileSync(path.join(outReuse, "0.5.14-darwin-arm64.manifest.json"), JSON.stringify(macSnip));
+      fs.writeFileSync(path.join(winStage, "win32-x64.manifest.json"), JSON.stringify(winSnip));
+      fs.writeFileSync(path.join(winStage, path.basename(deltaRel)), deltaBytes);
+      const reuseR2 = new Map([
+        [`https://engine.zan.bz/${macSnip.url}`, macBytes],
+        [`https://engine.zan.bz/${winSnip.url}`, winBytes],
+      ]);
+      const reuseEnvs = [];
+      const runReuseIso = makeCutStub(fx, {
+        onMacBuild: () => { throw new Error("must reuse mac"); },
+        onWinBuild: () => { throw new Error("must reuse win"); },
+        onUpload: (a, o) => {
+          reuseEnvs.push({ kind: "upload", env: o?.env });
+          reuseR2.set(`https://engine.zan.bz/${deltaRel}`, deltaBytes);
+          return "[]";
+        },
+        onGcloud: (a, o) => { reuseEnvs.push({ kind: "gcloud", env: o?.env }); },
+      });
+      const resReuse = await runCutHosts(
+        { repo: fx.repo, version: "0.5.14", outDir: outReuse },
+        { run: runReuseIso, getFreeBytes: plentyDisk, fetchImpl: mockR2Fetch(reuseR2), env: fullSentryEnv },
+      );
+      assert.equal(resReuse.artifacts["win32-x64"].recoveredFromStaging, true);
+      assert.ok(reuseEnvs.some((e) => e.kind === "upload"));
+      assert.ok(reuseEnvs.every((e) => !("SENTRY_AUTH_TOKEN" in (e.env || {}))));
+    } finally { fx.cleanup(); }
+
+    // 3. Single-platform drift (win-only): Mac has release in manifest (0 drift), Win has default (drifted) -> neither requires Sentry env
+    const fxWinOnly = createFixtureRepo({ driftMode: "none" });
+    try {
+      writeFile(fxWinOnly.repo, "engine/gn/profiles/release.gn", "is_official_build = true\nsymbol_level = 1\n");
+      git(fxWinOnly.repo, ["add", "engine/gn/profiles/release.gn"]);
+      git(fxWinOnly.repo, ["commit", "-q", "-m", "add release profile"]);
+      const pinSha = git(fxWinOnly.repo, ["rev-parse", "HEAD"]);
+      const mPath = path.join(fxWinOnly.repo, "engine-manifest.json");
+      const m = JSON.parse(fs.readFileSync(mPath, "utf8"));
+      m.artifacts["darwin-arm64"].build = recordFor(fxWinOnly.repo, pinSha, "darwin-arm64", SHA_MAC_1, "receipt", "release");
+      m.artifacts["win32-x64"].build = recordFor(fxWinOnly.repo, pinSha, "win32-x64", SHA_WIN_1, "receipt", "default");
+      fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+      git(fxWinOnly.repo, ["add", "engine-manifest.json"]);
+      git(fxWinOnly.repo, ["commit", "-q", "-m", "pin mixed"]);
+      writeFile(fxWinOnly.repo, "engine/gn/win.gn", 'target_cpu = "x64"\n# win only drift\n');
+      git(fxWinOnly.repo, ["add", "engine/gn/win.gn"]);
+      git(fxWinOnly.repo, ["commit", "-q", "-m", "win drift"]);
+      fxWinOnly.headSha = git(fxWinOnly.repo, ["rev-parse", "HEAD"]);
+      git(fxWinOnly.repo, ["update-ref", "refs/remotes/origin/main", fxWinOnly.headSha]);
+
+      const macUrl = `https://engine.zan.bz/${m.artifacts["darwin-arm64"].url}`;
+      const upWo = new Map([[macUrl, m.artifacts["darwin-arm64"].size]]);
+      const winArgs = [];
+      const resWo = await runCutHosts(
+        { repo: fxWinOnly.repo, version: "0.5.14", outDir: path.join(fxWinOnly.tmp, "out-wo") },
+        {
+          run: makeCutStub(fxWinOnly, {
+            uploaded: upWo,
+            onMacBuild: () => { throw new Error("mac has 0 drift"); },
+            onWinBuild: (a) => {
+              winArgs.push(a);
+              const s = makeSnippet(fxWinOnly.repo, fxWinOnly.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN, "default");
+              upWo.set(`https://engine.zan.bz/${s.url}`, s.size);
+              fs.writeFileSync(path.join(a[a.indexOf("--out-dir") + 1], "win32-x64.manifest.json"), JSON.stringify(s));
+              return "";
+            },
+          }),
+          getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(upWo), env: validEnv, nowSec: () => 1700001200,
+        },
+      );
+      assert.deepEqual(resWo.uploadSymbols, { "darwin-arm64": false, "win32-x64": false });
+      assert.equal(winArgs[0].includes("--upload-symbols"), false);
+    } finally { fxWinOnly.cleanup(); }
+
+    // 4. Real-subprocess env contract: direct execFileSync("git", ...) in plan, cut-hosts --dry-run, prepare, and detectGitHubRepoSlug never inherits SENTRY_AUTH_TOKEN
+    await withTmp(async (tmp) => {
+      const realGit = execFileSync(process.platform === "win32" ? "where" : "which", ["git"], { encoding: "utf8" })
+        .trim()
+        .split(/\r?\n/)[0]
+        .trim();
+      const fakeBinDir = path.join(tmp, "fake-bin");
+      fs.mkdirSync(fakeBinDir, { recursive: true });
+      const logFile = path.join(tmp, "git-probe.ndjson");
+      const fakeGitJs = path.join(tmp, "fake-git.mjs");
+      fs.writeFileSync(
+        fakeGitJs,
+        `import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+const hasSentryToken = "SENTRY_AUTH_TOKEN" in process.env;
+fs.appendFileSync(process.env.GIT_PROBE_LOG, JSON.stringify({ argv: process.argv.slice(2), hasSentryToken }) + "\\n");
+if (hasSentryToken) {
+  process.stderr.write("LEAKED_SENTRY_AUTH_TOKEN\\n");
+  process.exit(99);
+}
+const res = spawnSync(process.env.REAL_GIT, process.argv.slice(2), { stdio: "inherit" });
+process.exit(res.status ?? 1);
+`,
+        "utf8",
+      );
+      if (process.platform === "win32") {
+        fs.writeFileSync(path.join(fakeBinDir, "git.cmd"), `@echo off\r\n"${process.execPath}" "${fakeGitJs}" %*\r\n`, "utf8");
+      } else {
+        const wrapper = path.join(fakeBinDir, "git");
+        fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${fakeGitJs}" "$@"\n`, { mode: 0o755 });
+      }
+
+      const releaseCutUrl = new URL("./release-cut.mjs", import.meta.url).href;
+      const changelogUrl = new URL("./check-changelog-drift.mjs", import.meta.url).href;
+      const probeScript = `
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { runPlan, runCutHosts, runPrepare } from ${JSON.stringify(releaseCutUrl)};
+import { detectGitHubRepoSlug } from ${JSON.stringify(changelogUrl)};
+
+const repoBoth = process.env.PROBE_REPO_BOTH;
+const repoNone = process.env.PROBE_REPO_NONE;
+const headNone = process.env.PROBE_HEAD_NONE;
+const outDir = process.env.PROBE_OUT_DIR;
+const pioncBin = process.env.PROBE_PIONC;
+
+assert.equal(detectGitHubRepoSlug(repoBoth), "AFK-surf/zan");
+
+const emptyGh = (cmd, args) => {
+  if (cmd === "gh" && args[1] === "graphql") {
+    return JSON.stringify({ data: { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } });
+  }
+  if (cmd === "gh" && args[0] === "issue") return "[]";
+  throw new Error("unexpected run: " + cmd + " " + args.join(" "));
+};
+const planRes = await runPlan({ repo: repoBoth }, { run: emptyGh });
+assert.equal(planRes.channel, "Full-Host");
+
+const head404 = async () => ({ status: 404, headers: { get: () => null }, body: { cancel: async () => {} } });
+const cutRes = await runCutHosts(
+  {
+    repo: repoBoth, version: "0.5.14", outDir, platform: "darwin-arm64", dryRun: true,
+    externalGithubCoordination: true, skipFreeze: true, allowOpenEnginePrs: "probe",
+  },
+  {
+    run: (cmd, args, opts) => {
+      if (cmd === "git" && args.includes("ls-remote")) return process.env.PROBE_HEAD_BOTH + "\\trefs/heads/main\\n";
+      if (cmd === "git") return execFileSync(cmd, args, { encoding: "utf8", ...opts });
+      throw new Error("unexpected run: " + cmd + " " + args.join(" "));
+    },
+    getFreeBytes: () => 80 * 1024 ** 3,
+    fetchImpl: head404,
+    env: { ...process.env, CLOUDFLARE_ACCOUNT_ID: "acct", ZAN_ENGINE_CF_API_TOKEN: "tok", PIONC: pioncBin },
+  },
+);
+assert.equal(cutRes.dryRun, true);
+
+const prepRes = await runPrepare(
+  { repo: repoNone, version: "0.5.14", updateManifest: true, dryRun: true },
+  {
+    run: (cmd, args) => {
+      if (cmd === "git" && args.includes("ls-remote")) return headNone + "\\trefs/heads/main\\n";
+      return "";
+    },
+  },
+);
+assert.equal(prepRes.mode, "UI-only");
+`;
+      const probeEnv = {
+        ...process.env,
+        PATH: `${fakeBinDir}${path.delimiter}${process.env.PATH || ""}`,
+        SENTRY_AUTH_TOKEN: "super-secret-leak-probe",
+        GIT_PROBE_LOG: logFile,
+        REAL_GIT: realGit,
+        PROBE_REPO_BOTH: sharedFx.both.repo,
+        PROBE_HEAD_BOTH: sharedFx.both.headSha,
+        PROBE_REPO_NONE: sharedFx.none.repo,
+        PROBE_HEAD_NONE: sharedFx.none.headSha,
+        PROBE_OUT_DIR: path.join(tmp, "out"),
+        PROBE_PIONC: testPioncBin,
+      };
+      delete probeEnv.GITHUB_REPOSITORY;
+
+      const child = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+        env: probeEnv,
+        encoding: "utf8",
+      });
+      assert.equal(child.status, 0, `probe child failed:\nstdout: ${child.stdout}\nstderr: ${child.stderr}`);
+      const entries = fs
+        .readFileSync(logFile, "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => JSON.parse(line));
+      assert.ok(entries.length >= 10, `expected >= 10 real git calls, got ${entries.length}`);
+      assert.ok(entries.some((e) => e.argv.includes("remote") && e.argv.includes("get-url")), "must exercise detectGitHubRepoSlug git remote get-url");
+      assert.ok(entries.some((e) => e.argv.includes("show")), "must exercise engine-build-id showAt");
+      assert.ok(entries.some((e) => e.argv.includes("diff")), "must exercise engine-build-id engineDrift");
+      assert.ok(entries.some((e) => e.argv.includes("merge-base")), "must exercise runPrepare isAncestor");
+      assert.ok(entries.some((e) => e.argv.includes("status")), "must exercise runCutHosts git status");
+      assert.equal(
+        entries.filter((e) => e.hasSentryToken).length,
+        0,
+        `expected 0 git invocations with SENTRY_AUTH_TOKEN, saw: ${JSON.stringify(entries.filter((e) => e.hasSentryToken))}`,
+      );
+    });
+  });
 });
 
 describe("release-cut prepare, --gn-profile, --defer-host, and origin/main drift", () => {
@@ -1561,16 +2011,19 @@ describe("release-cut prepare, --gn-profile, --defer-host, and origin/main drift
       git(fx.repo, ["update-ref", "refs/remotes/origin/main", fx.headSha]);
 
       const outMix = path.join(fx.tmp, "out-mix"), upMix = new Map(), macA = [], winA = [];
+      const sentryEnv = { ...validEnv, SENTRY_AUTH_TOKEN: "tok-sentry", SENTRY_ORG: "afk-surf", SENTRY_PROJECT: "zan" };
       await runCutHosts({ repo: fx.repo, version: "0.5.14", outDir: outMix }, {
         run: makeCutStub(fx, {
           uploaded: upMix, macProfile: "release", winProfile: "default",
           onMacBuild: (a) => { macA.push(a); fs.writeFileSync(a[a.indexOf("--manifest-out") + 1], JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC, "release"))); return ""; },
           onWinBuild: (a) => { winA.push(a); const s = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN, "default"); upMix.set(`https://engine.zan.bz/${s.url}`, s.size); fs.writeFileSync(path.join(a[a.indexOf("--out-dir") + 1], "win32-x64.manifest.json"), JSON.stringify(s)); return ""; },
         }),
-        getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(upMix), env: validEnv, nowSec: () => 1700000950,
+        getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(upMix), env: sentryEnv, nowSec: () => 1700000950,
       });
       assert.equal(macA[0][macA[0].indexOf("--gn-profile") + 1], "release");
+      assert.equal(macA[0].includes("--upload-symbols"), true);
       assert.equal(winA[0].includes("--gn-profile"), false);
+      assert.equal(winA[0].includes("--upload-symbols"), false);
 
       // Seed default Mac snippet; requesting --gn-profile release + --deadline-minutes 58 rebuilds Mac and forwards flags
       const outRel = path.join(fx.tmp, "out-rel"), upRel = new Map(), macR = [], winR = [];
@@ -1582,9 +2035,11 @@ describe("release-cut prepare, --gn-profile, --defer-host, and origin/main drift
           onMacBuild: (a) => { macR.push(a); fs.writeFileSync(a[a.indexOf("--manifest-out") + 1], JSON.stringify(makeSnippet(fx.repo, fx.headSha, "darwin-arm64", "0.5.14", SHA_MAC_2, TREE_MAC, "release"))); return ""; },
           onWinBuild: (a) => { winR.push(a); const s = makeSnippet(fx.repo, fx.headSha, "win32-x64", "0.5.14", SHA_WIN_2, TREE_WIN, "release"); upRel.set(`https://engine.zan.bz/${s.url}`, s.size); fs.writeFileSync(path.join(a[a.indexOf("--out-dir") + 1], "win32-x64.manifest.json"), JSON.stringify(s)); return ""; },
         }),
-        getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(upRel), env: validEnv, nowSec: () => 1700000951,
+        getFreeBytes: plentyDisk, fetchImpl: makeStatefulHead(upRel), env: sentryEnv, nowSec: () => 1700000951,
       });
       assert.equal(resRel.artifacts["darwin-arm64"].reused, false);
+      assert.equal(macR[0].includes("--upload-symbols"), true);
+      assert.equal(winR[0].includes("--upload-symbols"), true);
       assert.equal(winR[0][winR[0].indexOf("--deadline-minutes") + 1], "58");
 
       // prepare silent downgrade guard vs --allow-profile-downgrade
