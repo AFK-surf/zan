@@ -1,0 +1,537 @@
+///| Comprehensive unit and craft tests for Wave 4C-2A ("System Playback" chrome badges,
+///| `drmRetry` action toast, and activating curtain):
+///| - Mixed-version safety (old host omitting `drm` / `activeDrm` renders 0 DRM buttons/images across all surfaces)
+///| - Full wire JSON decoding (`activeDrm`, per-tab `drm`, nested `prompt`, `canReenter`, `remembered`)
+///| - Top Toolbar (`activeDrm` key, narrow widths 400/460/620/800pt mid-pill & settled, anchor match, split-view suppression)
+///| - Split Header (active & inactive, narrow widths 180/220/260/320/420pt mid-pill & settled, 22pt height, non-zero anchor)
+///| - Sidebar capsule (80/96/126/240pt, non-interactive display badge, zero overflow) & Collapsed Icon Rail (click grid hits `activateTab`)
+///| - Crash / activation-failed `drmRetry` action toast (light & dark, contrast, unclipped shadow, `toastAction`)
+///| - Activating curtain (0..399ms hidden, >=400ms veil, >=4s slow hint, >=8s "Stay in Standard Mode" button -> `drmSwitchToChromium`,
+///|   re-open resets timers, close clears curtain, `reduced_motion` stops ring cycles, custom `bg` adaptive contrast, 0Hz idle)
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn drm_ui_store(calls : Array[(String, String)]) -> SidebarStore {
+  SidebarStore::new(1, fn(m : String, p : String) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+}
+
+fn drm_ui_sample_snap(
+  active_drm_json : String,
+  tab42_drm_json : String,
+  width~ : Int = 240,
+  otr~ : Bool = false,
+  split~ : Bool = false,
+  tab10_drm_json~ : String = "",
+  omit_top_active_drm~ : Bool = false,
+) -> SidebarSnapshot {
+  let otr_s = if otr { "true" } else { "false" }
+  let split_s = if split { ",\"splitActive\":true,\"splitCount\":2,\"splitTabIds\":[10,42]" } else { "" }
+  let active_field = if !omit_top_active_drm && active_drm_json != "" { ",\"activeDrm\":" + active_drm_json } else { "" }
+  let t10 = if tab10_drm_json != "" { tab10_drm_json } else if omit_top_active_drm { active_drm_json } else { "" }
+  let tab10_field = if t10 != "" { ",\"drm\":" + t10 } else { "" }
+  let tab42_field = if tab42_drm_json != "" { ",\"drm\":" + tab42_drm_json } else { "" }
+  let raw = "{\"windowId\":\"w-drm\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":10,\"activeUrl\":\"https://cinema.example/film/2041\",\"isOffTheRecord\":\{otr_s},\"darkMode\":false,\"sidebarPinned\":true,\"sidebarWidth\":\{width}" +
+    split_s +
+    ",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":10,\"title\":\"Where the Light Ends\",\"url\":\"https://cinema.example/film/2041\",\"spaceId\":\"sp-1\",\"pinned\":false" +
+    tab10_field +
+    "},{\"id\":42,\"title\":\"Other Cinema\",\"url\":\"https://stream.example/watch/9\",\"spaceId\":\"sp-1\",\"pinned\":false" +
+    tab42_field + "}]" + active_field + "}"
+  parse_snapshot_json(raw)
+}
+
+fn drm_ui_zero_hz(t : ui::Tester, label : String) -> Unit {
+  let mut unwanted = 0
+  for _ in 0..<24 {
+    if t.wanted_after().is_finite() || t.frames_paced() > 0.0 || !t.cycles().is_empty() {
+      unwanted += 1
+      t.frame(ms=16.6667)
+    }
+  }
+  debug_assert(
+    unwanted == 0 && !t.wanted_after().is_finite() && t.frames_paced() == 0.0 && t.cycles().is_empty(),
+    "\{label}: expected 0Hz idle, got unwanted=\{unwanted} wanted_after=\{t.wanted_after()} cycles=\{t.cycles().join(",")}",
+  )
+}
+
+fn drm_assert_no_drm_nodes(t : ui::Tester, label : String) -> Unit {
+  for lbl in ["System Playback", "Using System Playback", "Switching to System Playback"] {
+    debug_assert(t.query(view::Role::Button, label=lbl) is None, "\{label}: unexpected DRM Button \{lbl}")
+    debug_assert(t.query(view::Role::Image, label=lbl) is None, "\{label}: unexpected DRM Image \{lbl}")
+  }
+}
+
+test "mixed-version safety: snapshot omitting activeDrm/drm parses cleanly to empty and renders 0 DRM nodes everywhere" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = drm_ui_store(calls)
+    store.apply_snapshot(drm_ui_sample_snap("", ""))
+    debug_assert(store.active_drm.untracked() == shell_ui::DrmBadgeState::empty(), "active_drm empty on old host")
+    debug_assert(!shell_ui::drm_badge_visible(store.active_drm.untracked()), "badge hidden on old host")
+
+    // Sidebar with omitted activeDrm/drm renders 0 DRM nodes.
+    let sb_t = rail_tester(store, 240.0)
+    sb_t.draw()
+    drm_assert_no_drm_nodes(sb_t, "sidebar old host")
+    sb_t.dispose()
+
+    // Top toolbar with omitted `activeDrm`/`drm` renders 0 DRM nodes.
+    let tt_sig = signals::signal(tt_must_parse(tt_sample_snapshot(false, true, 0, 0, "")))
+    let tt_t = ui::Tester::tree(fn(r) { build_top_toolbar_surface(r, tt_sig, fn(_, _) { () }) }, w=800.0, h=shell_ui::TOP_TOOLBAR_H, theme=lg::ui_theme)
+    tt_t.draw()
+    drm_assert_no_drm_nodes(tt_t, "top toolbar old host")
+    tt_t.dispose()
+
+    // Split header with omitted `drm` renders 0 DRM nodes.
+    let sh_sig = signals::signal(sh_must_parse(sh_sample_json(true, false, "https://cinema.example/", "cinema.example")))
+    let sh_t = ui::Tester::tree(fn(r) { build_split_header_surface(r, sh_sig, fn(_, _) { () }) }, w=520.0, h=shell_ui::SPLIT_HEADER_H, theme=lg::ui_theme)
+    sh_t.draw()
+    drm_assert_no_drm_nodes(sh_t, "split header old host")
+    sh_t.dispose()
+  })
+}
+
+test "DRM wire decoding parses activeDrm, per-tab drm, nested prompt object, canReenter, and remembered" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = drm_ui_store(calls)
+    let active_json = "{\"activating\":false,\"inContainer\":false,\"backend\":\"\",\"fallbackReason\":\"user-requested\",\"canReenter\":true,\"remembered\":\"site\",\"prompt\":{\"id\":7,\"backend\":\"webview2\",\"url\":\"https://cinema.example/film/2041\"}}"
+    let tab42_json = "{\"activating\":false,\"inContainer\":true,\"backend\":\"wkwebview\",\"fallbackReason\":\"none\",\"canReenter\":true,\"remembered\":\"\"}"
+    // 1. Top-level `activeDrm` alone (no per-tab `drm` on active tab 10) populates store.active_drm.
+    store.apply_snapshot(drm_ui_sample_snap(active_json, tab42_json))
+
+    let a = store.active_drm.untracked()
+    debug_assert(a.prompt_id == 7 && a.prompt_backend == "webview2" && a.prompt_url == "https://cinema.example/film/2041", "nested prompt parsed from top-level activeDrm")
+    debug_assert(a.can_reenter && a.fallback_reason == "user-requested" && a.remembered == "site", "canReenter/fallbackReason/remembered parsed")
+    debug_assert(shell_ui::drm_badge_visual(a) == "prompt", "active_drm visual is prompt")
+
+    match store.tab_signals.get(42) {
+      Some(sig) => {
+        let d = sig.untracked().drm
+        debug_assert(d.in_container && d.backend == "wkwebview" && d.can_reenter && d.prompt_id == 0, "per-tab drm parsed for tab 42")
+      }
+      None => panic("tab 42 must exist in store.tab_signals")
+    }
+
+    // 2. Active tab falls back to its own per-tab `drm` when top-level `activeDrm` is omitted.
+    let store_fb = drm_ui_store(calls)
+    store_fb.apply_snapshot(drm_ui_sample_snap(tab42_json, "", omit_top_active_drm=true))
+    let fb = store_fb.active_drm.untracked()
+    debug_assert(fb.in_container && fb.backend == "wkwebview" && fb.can_reenter, "active_drm falls back to active tab's per-tab drm")
+
+    // 3. Top toolbar real host key `activeDrm` (without `drm` key) parses nested prompt & fields identically.
+    let tt_state = tt_must_parse(tt_sample_snapshot(false, true, 0, 0, ",\"activeDrm\":" + active_json))
+    debug_assert(tt_state.drm.prompt_id == 7 && tt_state.drm.prompt_backend == "webview2" && tt_state.drm.can_reenter && tt_state.drm.remembered == "site", "top toolbar activeDrm parsed")
+  })
+}
+
+test "Top Toolbar DRM badge: activeDrm key, long URL frame-by-frame widths 400..1200, smooth shrink, anchor, split suppression" {
+  with_zan_test_globals(fn() {
+    let act_json = "{\"activating\":true,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\"}"
+    let play_json = "{\"activating\":false,\"inContainer\":true,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":true,\"remembered\":\"\"}"
+    let long_url = "\"activeUrl\":\"https://cinema.example/watch/a-very-long-film-title-for-narrow-toolbar-budget-check/episode-12\""
+
+    for width in [400.0, 460.0, 620.0, 700.0, 800.0, 1200.0] {
+      let tt_calls : Array[(String, String)] = []
+      let mk = fn(drm_j : String) -> String {
+        tt_sample_snapshot(false, true, 0, 0, ",\"activeDrm\":" + drm_j).replace(
+          "\"activeUrl\":\"https://github.com/AFK-surf/zan\"",
+          long_url,
+        )
+      }
+      let tt_sig = signals::signal(tt_must_parse(mk(act_json)))
+      let tt_t = ui::Tester::tree(fn(r) { build_top_toolbar_surface(r, tt_sig, fn(m, p) { tt_calls.push((m, p)) }) }, w=width, h=shell_ui::TOP_TOOLBAR_H, theme=lg::ui_theme)
+      tt_t.run_for(250.0)
+      tt_t.draw()
+      tt_assert_no_overlap_in_bounds(tt_t, width, shell_ui::TOP_TOOLBAR_H, "top toolbar activating w=\{width}")
+
+      // Transition activating -> playing and step frame-by-frame to verify smooth shrink with zero overlap or jump.
+      let mut prev_addr_w = tt_t.get(view::Role::Button, label="Address Bar").rect.2
+      tt_sig.set(tt_must_parse(mk(play_json)))
+      for _ in 0..<18 {
+        tt_t.frame(ms=16.6667)
+        tt_t.draw()
+        tt_assert_no_overlap_in_bounds(tt_t, width, shell_ui::TOP_TOOLBAR_H, "top toolbar playing step w=\{width}")
+        let cur_addr_w = tt_t.get(view::Role::Button, label="Address Bar").rect.2
+        if width >= 1200.0 {
+          debug_assert((cur_addr_w - prev_addr_w).abs() < 35.0, "top toolbar long URL must not jump >35pt in 1 frame: \{prev_addr_w} -> \{cur_addr_w}")
+        }
+        prev_addr_w = cur_addr_w
+      }
+
+      // Settle past 2.4s hold and step collapse frame-by-frame.
+      tt_t.run_for(shell_ui::DRM_BADGE_WORD_HOLD_MS)
+      for _ in 0..<18 {
+        tt_t.frame(ms=16.6667)
+        tt_t.draw()
+        tt_assert_no_overlap_in_bounds(tt_t, width, shell_ui::TOP_TOOLBAR_H, "top toolbar collapse step w=\{width}")
+      }
+      tt_t.run_for(300.0)
+      tt_t.draw()
+      tt_assert_no_overlap_in_bounds(tt_t, width, shell_ui::TOP_TOOLBAR_H, "top toolbar playing settled w=\{width}")
+      tt_t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
+      tt_t.draw()
+      debug_assert(tt_calls.length() == 1 && tt_calls[0].0 == "openDrmCard", "top toolbar w=\{width} emits openDrmCard")
+      tt_assert_anchor_matches(tt_calls[0].1, tt_t.get(view::Role::Button, label="Using System Playback").rect, "top toolbar DRM anchor w=\{width}")
+      tt_t.dispose()
+    }
+
+    // Split view active suppresses Top Toolbar DRM badge (single visible chrome indicator in split header instead).
+    let split_sig = signals::signal(tt_must_parse(tt_sample_snapshot(false, true, 0, 0, ",\"splitActive\":true,\"splitCount\":2,\"activeDrm\":" + play_json)))
+    let split_t = ui::Tester::tree(fn(r) { build_top_toolbar_surface(r, split_sig, fn(_, _) { () }) }, w=800.0, h=shell_ui::TOP_TOOLBAR_H, theme=lg::ui_theme)
+    split_t.draw()
+    drm_assert_no_drm_nodes(split_t, "top toolbar hides DRM badge during split view")
+    split_t.dispose()
+  })
+}
+
+test "Split Header DRM badge: frame-by-frame widths 180..520 active & inactive, pill budget, 22pt height, zero overlap, anchor" {
+  with_zan_test_globals(fn() {
+    let act_json = "{\"activating\":true,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\"}"
+    let play_json = "{\"activating\":false,\"inContainer\":true,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":true,\"remembered\":\"\"}"
+
+    for active in [true, false] {
+      let act_s = if active { "true" } else { "false" }
+      for width in [180.0, 220.0, 260.0, 320.0, 360.0, 380.0, 400.0, 420.0, 440.0, 520.0] {
+        let sh_calls : Array[(String, String)] = []
+        let mk = fn(drm_j : String) -> String {
+          "{\"tabId\":42,\"url\":\"https://cinema.example/watch/long-episode-title\",\"host\":\"cinema.example\",\"title\":\"Cinema\",\"canGoBack\":true,\"canGoForward\":false,\"loading\":false,\"isSecure\":true,\"active\":\{act_s},\"darkMode\":false,\"isPrivate\":false,\"drm\":" + drm_j + "}"
+        }
+        let sh_sig = signals::signal(sh_must_parse(mk(act_json)))
+        let sh_t = ui::Tester::tree(fn(r) { build_split_header_surface(r, sh_sig, fn(m, p) { sh_calls.push((m, p)) }) }, w=width, h=shell_ui::SPLIT_HEADER_H, theme=lg::ui_theme)
+        sh_t.run_for(250.0)
+        sh_t.draw()
+        sh_assert_no_overlap(sh_t, width, shell_ui::SPLIT_HEADER_H, "split header activating active=\{active} w=\{width}")
+
+        sh_sig.set(sh_must_parse(mk(play_json)))
+        for _ in 0..<18 {
+          sh_t.frame(ms=16.6667)
+          sh_t.draw()
+          sh_assert_no_overlap(sh_t, width, shell_ui::SPLIT_HEADER_H, "split header expand step active=\{active} w=\{width}")
+        }
+        let want_pill = if active { width >= 440.0 } else { width >= 360.0 }
+        if want_pill {
+          debug_assert(sh_t.find("System Playback") is Some(_), "split header active=\{active} w=\{width} expands pill")
+        } else {
+          debug_assert(sh_t.find("System Playback") is None, "split header active=\{active} w=\{width} suppresses pill")
+        }
+
+        sh_t.run_for(shell_ui::DRM_BADGE_WORD_HOLD_MS)
+        for _ in 0..<18 {
+          sh_t.frame(ms=16.6667)
+          sh_t.draw()
+          sh_assert_no_overlap(sh_t, width, shell_ui::SPLIT_HEADER_H, "split header collapse step active=\{active} w=\{width}")
+        }
+        sh_t.run_for(300.0)
+        sh_t.draw()
+        sh_assert_no_overlap(sh_t, width, shell_ui::SPLIT_HEADER_H, "split header playing settled active=\{active} w=\{width}")
+
+        let badge = sh_t.get(view::Role::Button, label="Using System Playback")
+        debug_assert((badge.rect.3 - 22.0).abs() <= 0.5, "split header DRM badge height 22pt (active=\{active} w=\{width}), got \{badge.rect.3}")
+        sh_t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
+        sh_t.draw()
+        debug_assert(sh_calls.length() == 1 && sh_calls[0].0 == "openDrmCard", "split header emits openDrmCard")
+        tt_assert_anchor_matches(sh_calls[0].1, badge.rect, "split header DRM anchor active=\{active} w=\{width}")
+        sh_t.dispose()
+      }
+    }
+  })
+}
+
+test "Sidebar capsule (80..240pt, activeDrm-only, favicon replacement, click pass-through, split hide) & Collapsed Icon Rail" {
+  with_zan_test_globals(fn() {
+    let act_json = "{\"activating\":true,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\"}"
+    let play_json = "{\"activating\":false,\"inContainer\":true,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":true,\"remembered\":\"\"}"
+
+    // 1. Sidebar capsule across narrow (80, 96, 126) and standard (240) widths using top-level `activeDrm` alone.
+    for width in [80, 96, 126, 240] {
+      let calls : Array[(String, String)] = []
+      let store = drm_ui_store(calls)
+      store.apply_snapshot(drm_ui_sample_snap(act_json, "", width=width))
+      let t = rail_tester(store, width.to_double())
+      t.run_for(250.0)
+      t.draw()
+      store.apply_snapshot(drm_ui_sample_snap(play_json, "", width=width))
+      t.run_for(300.0)
+      t.draw()
+      // Pure display badge in Wave 4C-2A: Role::Image present, 0 dead DRM Role::Buttons, stays strictly in bounds.
+      debug_assert(t.query(view::Role::Button, label="Using System Playback") is None, "sidebar w=\{width} has no dead DRM button")
+      let img = t.get(view::Role::Image, label="Using System Playback")
+      debug_assert(
+        img.rect.0 >= -0.5 && img.rect.0 + img.rect.2 <= width.to_double() + 0.5,
+        "sidebar w=\{width} DRM badge out of bounds: (\{img.rect.0},\{img.rect.1},\{img.rect.2},\{img.rect.3})",
+      )
+      // Clicking directly over the display-only badge in the capsule must openCommandOverlay (zero click dead zone).
+      let before_c = calls.length()
+      let bx = img.rect.0 + img.rect.2 * 0.5
+      let by = img.rect.1 + img.rect.3 * 0.5
+      t.press_at(bx, by)
+      t.release(bx, by)
+      t.draw()
+      debug_assert(
+        calls.length() > before_c && calls[before_c].0 == "openCommandOverlay",
+        "sidebar w=\{width} click over display-only DRM badge must fire openCommandOverlay",
+      )
+      t.dispose()
+    }
+
+    // 2. Sidebar capsule replaces the 16x16 site favicon (never renders both side-by-side) and hides badge in split view.
+    let calls_f : Array[(String, String)] = []
+    let store_f = drm_ui_store(calls_f)
+    store_f.apply_snapshot(drm_ui_sample_snap("", "", width=240))
+    let tf = rail_tester(store_f, 240.0)
+    tf.run_for(100.0)
+    tf.draw()
+    let addr_r0 = tf.get(view::Role::Button, label="Address Bar").rect
+    let count_capsule_favicons = fn(tester : ui::Tester, ar : (Double, Double, Double, Double)) -> Int {
+      let mut n = 0
+      for d in tester.drawn() {
+        if d.x >= ar.0 - 1.0 && d.x <= ar.0 + 40.0 && d.y >= ar.1 && d.y + d.h <= ar.1 + ar.3 + 1.0 &&
+            (d.w - 16.0).abs() <= 0.5 && (d.h - 16.0).abs() <= 0.5 && d.radius >= 3.0 {
+          n += 1
+        }
+      }
+      n
+    }
+    let fav_without_drm = count_capsule_favicons(tf, addr_r0)
+    debug_assert(fav_without_drm >= 1, "baseline address capsule renders 16x16 favicon tile (got \{fav_without_drm})")
+
+    store_f.apply_snapshot(drm_ui_sample_snap(play_json, "", width=240))
+    tf.run_for(250.0)
+    tf.draw()
+    let addr_r1 = tf.get(view::Role::Button, label="Address Bar").rect
+    debug_assert(count_capsule_favicons(tf, addr_r1) == 0, "DRM badge must replace capsule favicon (never show both)")
+
+    // Split view hides sidebar capsule DRM badge so Split Header is the single visible indicator.
+    store_f.apply_snapshot(drm_ui_sample_snap(play_json, "", width=240, split=true))
+    tf.run_for(200.0)
+    tf.draw()
+    drm_assert_no_drm_nodes(tf, "sidebar hides DRM badge in split view")
+    tf.dispose()
+
+    // 3. Collapsed 52pt Icon Rail: tab 101 carries DRM playing badge, yet clicks across its entire 36x36 tile fire activateTab.
+    let rail_calls : Array[(String, String)] = []
+    let store = SidebarStore::new(4399, fn(m, p) { rail_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let raw = pdr008_rail_snapshot("rail", 52).replace(
+      "\"id\":101,\"title\":\"Today 1\"",
+      "\"id\":101,\"title\":\"Today 1\",\"drm\":" + play_json,
+    )
+    store.apply_snapshot(parse_snapshot_json(raw))
+    let rt = rail_tester(store, 52.0)
+    rt.run_for(250.0)
+    rt.draw()
+    debug_assert(rt.query(view::Role::Button, label="Using System Playback") is None, "icon rail mounts 0 DRM buttons")
+    let badge_img = rt.get(view::Role::Image, label="Using System Playback")
+    let tile = rt.get(view::Role::Button, label="Today 1")
+    // Click center, bottom-left (directly over the 14x14 badge!), and top-right of the 36x36 tile.
+    let pts = [
+      (tile.rect.0 + tile.rect.2 * 0.5, tile.rect.1 + tile.rect.3 * 0.5),
+      (badge_img.rect.0 + badge_img.rect.2 * 0.5, badge_img.rect.1 + badge_img.rect.3 * 0.5),
+      (tile.rect.0 + tile.rect.2 - 4.0, tile.rect.1 + 4.0),
+    ]
+    for pt in pts {
+      let before = rail_calls.length()
+      rt.press_at(pt.0, pt.1)
+      rt.release(pt.0, pt.1)
+      rt.draw()
+      debug_assert(
+        rail_calls.length() == before + 1 && rail_calls[before].0 == "activateTab",
+        "icon rail click at (\{pt.0},\{pt.1}) must fire activateTab, got \{rail_calls.length() - before} calls",
+      )
+    }
+    rt.dispose()
+  })
+}
+
+test "drmRetry action toast renders Retry button with 0 contrast faults, unclipped shadow, and emits toastAction" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let state : signals::Signal[ToastState] = signals::signal(ToastState::empty())
+      let fired : Array[(String, Int)] = []
+      let t = ui::Tester::tree(
+        fn(r : view::View) -> Unit {
+          build_toast_view(r, state, on_action=fn(kind : String, tid : Int) { fired.push((kind, tid)) })
+        },
+        w=460.0,
+        h=100.0,
+        theme=lg::ui_theme,
+        corners_held=false,
+      )
+      let json_str = if dark {
+        "{\"toastOnly\":true,\"toast\":{\"message\":\"System Playback stopped. Back in normal mode.\",\"fill\":507153151,\"ink\":4294967295,\"badge\":36,\"border\":4294967086,\"rtl\":false,\"pad\":28,\"darkMode\":true,\"actionKind\":\"drmRetry\",\"actionTabId\":10}}"
+      } else {
+        "{\"toastOnly\":true,\"toast\":{\"message\":\"System Playback stopped. Back in normal mode.\",\"fill\":3899352319,\"ink\":336860671,\"badge\":36,\"border\":4294967078,\"rtl\":false,\"pad\":28,\"darkMode\":false,\"actionKind\":\"drmRetry\",\"actionTabId\":10}}"
+      }
+      match parse_toast_only_json(json_str) {
+        Some(st) => {
+          debug_assert(st.action_kind == TOAST_DRM_RETRY && st.action_tab_id == 10, "parsed drmRetry action")
+          state.set(st)
+        }
+        None => panic("drmRetry toast JSON must parse")
+      }
+      t.run_for(600.0)
+      t.draw()
+      debug_assert(t.find("System Playback stopped. Back in normal mode.") is Some(_), "toast message")
+      debug_assert(t.query(view::Role::Button, label="Retry") is Some(_), "Retry action button")
+      debug_assert(t.contrast_faults().length() == 0, "drmRetry toast contrast (dark=\{dark}): " + t.contrast_faults().join("; "))
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="drmRetry toast dark=\{dark}")
+      t.act(view::Role::Button, view::Action::Activate, label="Retry")
+      t.draw()
+      debug_assert(fired.length() == 1 && fired[0].0 == TOAST_DRM_RETRY && fired[0].1 == 10, "Retry invokes on_action")
+      t.dispose()
+    }
+  })
+}
+
+test "drm container curtain: 400ms delay, 4s slow hint, 8s fallback button, reopen reset, close clear, reduced_motion, 0Hz" {
+  let saved_rm = ui::reduced_motion_override()
+  ui::set_reduced_motion(Some(false))
+  let c = DrmContainer::new()
+  let heard = DrmHeard::{ words: [] }
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      build_drm_container_surface(root, c, fn(m, p) { heard.words.push((m, p)) })
+    },
+    w=800.0,
+    h=500.0,
+    finish=false,
+  )
+  t.frame()
+  drm_ui_zero_hz(t, "drm container idle before open")
+
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://cinema.example/watch\",\"partition\":\"zan-drm-p1\",\"persistent\":true}")
+  t.frame()
+  debug_assert(c.opening.untracked(), "opening signal true while first page loads")
+  debug_assert(t.find("Switching to System Playback") is None, "curtain hidden at 0ms (< 400ms)")
+
+  // At 350ms (< 400ms), curtain must still be hidden.
+  t.run_for(350.0)
+  t.draw()
+  debug_assert(t.find("Switching to System Playback") is None, "curtain stays hidden at 350ms")
+
+  // Past 400ms -> veil appears with monogram "C" and spinning ring; slow hint & 8s button still hidden.
+  t.run_for(150.0)
+  t.draw()
+  debug_assert(t.find("Switching to System Playback") is Some(_), "curtain revealed after 400ms")
+  debug_assert(t.find("C") is Some(_), "site monogram C rendered")
+  debug_assert(t.find("The first time takes a little longer.") is None, "slow hint hidden at 500ms")
+  debug_assert(t.query(view::Role::Button, label="Stay in Standard Mode") is None, "fallback button hidden at 500ms")
+  debug_assert(!t.cycles().is_empty(), "curtain arc paces frames while opening")
+
+  // At 3800ms (< 4000ms), slow hint must still be hidden.
+  t.run_for(3300.0)
+  t.draw()
+  debug_assert(t.find("The first time takes a little longer.") is None, "slow hint hidden at 3800ms")
+
+  // At 4200ms (>= 4000ms), slow hint appears; 8s fallback button still hidden.
+  t.run_for(400.0)
+  t.draw()
+  debug_assert(t.find("The first time takes a little longer.") is Some(_), "slow hint shown after 4s")
+  debug_assert(t.query(view::Role::Button, label="Stay in Standard Mode") is None, "fallback button hidden at 4.2s")
+
+  // At 7900ms (< 8000ms), fallback button must still be hidden.
+  t.run_for(3700.0)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Stay in Standard Mode") is None, "fallback button hidden at 7900ms")
+
+  // At 8200ms (>= 8000ms), "Stay in Standard Mode" button appears; verify BOTH pointer click AND keyboard Enter.
+  t.run_for(300.0)
+  t.draw()
+  let fb_btn = t.get(view::Role::Button, label="Stay in Standard Mode")
+  let fcx = fb_btn.rect.0 + fb_btn.rect.2 * 0.5
+  let fcy = fb_btn.rect.1 + fb_btn.rect.3 * 0.5
+  let words_before_ptr = heard.words.length()
+  t.press_at(fcx, fcy)
+  t.release(fcx, fcy)
+  t.draw()
+  debug_assert(
+    heard.words.length() == words_before_ptr + 1 && drm_heard_last(heard, "drmSwitchToChromium") == "{\"gen\":1}",
+    "8s fallback pointer click emits drmSwitchToChromium with gen",
+  )
+  // Keyboard Enter on focused fallback button also emits drmSwitchToChromium.
+  let words_before_key = heard.words.length()
+  t.act(view::Role::Button, view::Action::Focus, label="Stay in Standard Mode")
+  t.key(ui::key_enter)
+  t.draw()
+  debug_assert(
+    heard.words.length() == words_before_key + 1 && drm_heard_last(heard, "drmSwitchToChromium") == "{\"gen\":1}",
+    "8s fallback keyboard Enter emits drmSwitchToChromium with gen",
+  )
+
+  // Batched re-open with gen=2 (no intermediate settle) resets 400ms/4s/8s timers immediately via open_gen pick key,
+  // and applies custom light bg `#F7F8FA`.
+  signals::batch(fn() {
+    drm_container_command(c, "{\"op\":\"open\",\"gen\":2,\"url\":\"https://stream.example/watch\",\"partition\":\"zan-drm-p1\",\"persistent\":true,\"bg\":\"#F7F8FA\"}")
+  })
+  t.frame()
+  debug_assert(c.open_bg.untracked() == 0xF7F8FAFFL, "hex bg parsed to 0xF7F8FAFF")
+  debug_assert(t.find("Switching to System Playback") is None, "batched re-open resets 400ms curtain delay")
+  debug_assert(t.find("The first time takes a little longer.") is None, "batched re-open resets 4s slow hint")
+  debug_assert(t.query(view::Role::Button, label="Stay in Standard Mode") is None, "batched re-open resets 8s fallback")
+
+  // Advance past 8.5s so veil, slow hint, and 8s button are ALL settled (no pending ui::after timers left):
+  // verify custom bg actually painted, 0 contrast faults, ring actively paces before reduced_motion,
+  // and reduced_motion pauses ring to strict `!wanted_after().is_finite() && frames_paced() == 0.0`.
+  t.run_for(8600.0)
+  t.draw()
+  debug_assert(t.find("Switching to System Playback") is Some(_), "gen=2 curtain revealed after 400ms")
+  let mut saw_custom_bg = false
+  for d in t.drawn() {
+    if d.ground == 0xF7F8FAFFL && d.w >= 799.0 && d.h >= 499.0 {
+      saw_custom_bg = true
+    }
+  }
+  debug_assert(saw_custom_bg, "curtain must actually paint custom host bg 0xF7F8FAFF")
+  debug_assert(t.contrast_faults().length() == 0, "light bg curtain contrast: " + t.contrast_faults().join("; "))
+  debug_assert(t.wanted_after().is_finite(), "curtain ring actively paces before reduced_motion")
+  ui::set_reduced_motion(Some(true))
+  t.run_for(64.0)
+  t.draw()
+  debug_assert(
+    !t.wanted_after().is_finite() && t.frames_paced() == 0.0,
+    "reduced_motion must pause curtain ring to strict 0Hz (wanted_after=\{t.wanted_after()} frames_paced=\{t.frames_paced()})",
+  )
+  ui::set_reduced_motion(Some(false))
+
+  // Mid-gray host bgs (`#808080`, `#767676`) and numeric 24-bit RGB `bg` maintain >= 4.5:1 contrast across title, slow hint & button.
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":3,\"url\":\"https://stream.example/watch\",\"partition\":\"zan-drm-p1\",\"persistent\":true,\"bg\":16251130}")
+  debug_assert(c.open_bg.untracked() == 0xF7F8FAFFL, "numeric 24-bit RGB bg matches pageBg convention")
+  for mid_case in [(4, "#808080"), (5, "#767676")] {
+    drm_container_command(c, "{\"op\":\"open\",\"gen\":\{mid_case.0},\"url\":\"https://stream.example/watch\",\"partition\":\"zan-drm-p1\",\"persistent\":true,\"bg\":\"\{mid_case.1}\"}")
+    t.run_for(8600.0)
+    t.draw()
+    debug_assert(t.contrast_faults().length() == 0, "mid-tone bg \{mid_case.1} contrast: " + t.contrast_faults().join("; "))
+  }
+
+  drm_container_command(c, "{\"op\":\"close\",\"gen\":5}")
+  t.frame()
+  debug_assert(!c.opening.untracked() && t.find("Switching to System Playback") is None, "close clears curtain immediately")
+  drm_ui_zero_hz(t, "drm container 0Hz after close")
+
+  // Open gen=6 and activate via host state==1 -> curtain unmounts immediately and settles to 0Hz.
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":6,\"url\":\"https://cinema.example/watch\",\"partition\":\"zan-drm-p1\",\"persistent\":true}")
+  t.run_for(600.0)
+  t.draw()
+  debug_assert(t.find("Switching to System Playback") is Some(_), "gen=6 curtain visible before activation")
+  let id = drm_view_id(c)
+  debug_assert(t.view_said("{\"info\":{\"view\":\{id},\"state\":1,\"at\":[0,0,0,0,0,0,0,0,0,0]}}"), "host signals first page loaded")
+  t.frame()
+  debug_assert(drm_heard_last(heard, "drmActivated") == "{\"gen\":6,\"ok\":true,\"reason\":\"\"}", "drmActivated ok:true emitted")
+  debug_assert(!c.opening.untracked() && t.find("Switching to System Playback") is None, "curtain unmounted after activation")
+  drm_ui_zero_hz(t, "drm container settled after activation")
+  t.dispose()
+
+  // Fast-path activation (finish=true, 0ms) never mounts curtain and stays 0Hz idle.
+  let c2 = DrmContainer::new()
+  let (t2, heard2) = drm_test_tree(c2)
+  drm_container_command(c2, "{\"op\":\"open\",\"gen\":7,\"url\":\"https://cinema.example/watch\",\"partition\":\"zan-drm-p1\",\"persistent\":true}")
+  t2.frame()
+  debug_assert(drm_heard_last(heard2, "drmActivated") == "{\"gen\":7,\"ok\":true,\"reason\":\"\"}", "fast-path activated")
+  debug_assert(!c2.opening.untracked() && t2.find("Switching to System Playback") is None, "fast-path skips curtain")
+  drm_ui_zero_hz(t2, "drm container fast-path 0Hz")
+  t2.dispose()
+  ui::set_reduced_motion(saved_rm)
+}

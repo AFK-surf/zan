@@ -1,0 +1,349 @@
+///| Unit and craft tests for `shell_ui/drm_badge.pion`:
+///| - All 5 visual states (`""`, `"prompt"`, `"activating"`, `"playing"`, `"offer"`) + `"never"` hiding
+///| - Light & dark themes, 0 contrast faults, strict 0Hz idle
+///| - Smooth 220ms pill width animation (intermediate width strictly between 26pt and 124pt)
+///| - Epistemic silence: no pill on initial `"playing"` mount, no pill on cross-tab switch, no pill when `allow_pill_by=false`
+///| - Filled (`playing`) vs outlined (`offer`) glyph visual difference
+///| - `ui::reduced_motion()` stops spinning arc cycles (`t.cycles().is_empty()`)
+///| - Pure display mode (`on_press=None` & `RailMini`): 0 `Role::Button`s, `Role::Image` only, pointer pass-through
+///| - Exact `Compact` (22pt) and `RailMini` (14pt) heights
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn drm_test_zero_hz(t : ui::Tester, label : String) -> Unit {
+  let mut unwanted = 0
+  for _ in 0..<24 {
+    if t.wanted_after().is_finite() || t.frames_paced() > 0.0 || !t.cycles().is_empty() {
+      unwanted += 1
+      t.frame(ms=16.6667)
+    }
+  }
+  debug_assert(
+    unwanted == 0 && !t.wanted_after().is_finite() && t.frames_paced() == 0.0 && t.cycles().is_empty(),
+    "\{label}: expected 0Hz idle, got unwanted=\{unwanted} wanted_after=\{t.wanted_after()} cycles=\{t.cycles().join(",")}",
+  )
+}
+
+test "drm_badge_visual and drm_badge_label cover all 5 states and hide on empty/never" {
+  let empty = DrmBadgeState::empty()
+  debug_assert(drm_badge_visual(empty) == "" && !drm_badge_visible(empty), "empty hidden")
+
+  let prompt = DrmBadgeState::{ ..empty, prompt_id: 7, prompt_url: "https://cinema.example/watch" }
+  debug_assert(drm_badge_visual(prompt) == "prompt" && drm_badge_visible(prompt), "prompt")
+  debug_assert(drm_badge_label(prompt) == "System Playback", "prompt label")
+
+  let activating = DrmBadgeState::{ ..empty, activating: true }
+  debug_assert(drm_badge_visual(activating) == "activating" && drm_badge_label(activating) == "Switching to System Playback", "activating")
+
+  let playing = DrmBadgeState::{ ..empty, in_container: true, backend: "webview2" }
+  debug_assert(drm_badge_visual(playing) == "playing" && drm_badge_label(playing) == "Using System Playback", "playing")
+
+  let offer = DrmBadgeState::{ ..empty, can_reenter: true, fallback_reason: "user-requested" }
+  debug_assert(drm_badge_visual(offer) == "offer" && drm_badge_label(offer) == "System Playback", "offer")
+
+  // Never-for-site suppresses offer badge completely.
+  let never = DrmBadgeState::{ ..offer, remembered: "never" }
+  debug_assert(drm_badge_visual(never) == "" && !drm_badge_visible(never), "never suppresses offer")
+
+  // Shape contract: outlined glyph has stroke + play triangle (2 shapes); filled glyph has 1 even-odd shape.
+  let line_shapes = drm_glyph_line_shapes(17.0)
+  let fill_shapes = drm_glyph_fill_shapes(17.0)
+  debug_assert(line_shapes.length() == 2 && fill_shapes.length() == 1, "line vs fill shape counts")
+}
+
+test "drm_badge lifecycle: 0px empty, smooth 220ms pill, reduced_motion 0 cycles, filled vs outlined pixels, 0Hz idle" {
+  let saved_rm = ui::reduced_motion_override()
+  ui::set_reduced_motion(Some(false))
+  for dark in [false, true] {
+    let state = signals::signal(DrmBadgeState::empty())
+    let open = signals::signal(false)
+    let saying = signals::signal(false)
+    let presses = signals::ref_new(0)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.ground(if dark { 0x1F1F1FFFL } else { 0xF4F4F4FFL }).padding((12.0, 12.0, 12.0, 12.0))
+        lg::provide_dark_by(root, fn() { Some(dark) })
+        build_drm_badge(
+          root,
+          fn() { state.get() },
+          Some(fn(_b, _k) { presses.v += 1 }),
+          ink_by=fn() { shell_frame_ink(dark) },
+          halo_by=fn() { if dark { 0x1F1F1FFFL } else { 0xF4F4F4FFL } },
+          hover_wash_by=fn() { shell_wash_hover(dark) },
+          open_by=fn() { open.get() },
+          dark_by=fn() { dark },
+          tab_key_by=fn() { "tab-1" },
+          on_saying=Some(fn(v) { saying.set(v) }),
+        )
+      },
+      w=240.0,
+      h=64.0,
+      theme=lg::ui_theme,
+    )
+    t.draw()
+    // 1. Empty -> 0 buttons mounted, 0Hz idle.
+    debug_assert(t.all(view::Role::Button).length() == 0, "empty state mounts 0 buttons (dark=\{dark})")
+    drm_test_zero_hz(t, "drm badge empty dark=\{dark}")
+
+    // 2. Prompt state -> 1 button, accent dot rendered, click works, 0Hz idle, 0 contrast faults.
+    state.set(DrmBadgeState::{ ..DrmBadgeState::empty(), prompt_id: 11 })
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(t.all(view::Role::Button).length() == 1, "prompt mounts 1 button")
+    let want_accent = lg::surface_for(dark).accent | 0xFFL
+    let mut prompt_dot_nodes = 0
+    for d in t.drawn() {
+      if d.ground == want_accent && d.w <= 8.0 && d.h <= 8.0 && d.w >= 4.0 {
+        prompt_dot_nodes += 1
+      }
+    }
+    debug_assert(prompt_dot_nodes == 1, "prompt state must render 1 accent dot (dark=\{dark}, got \{prompt_dot_nodes})")
+    t.act(view::Role::Button, view::Action::Activate, label="System Playback")
+    t.draw()
+    debug_assert(presses.v == 1, "badge activate invokes callback")
+    debug_assert(t.contrast_faults().length() == 0, "prompt contrast dark=\{dark}: " + t.contrast_faults().join("; "))
+    drm_test_zero_hz(t, "drm badge prompt dark=\{dark}")
+
+    // 3. Activating -> after 150ms delay + 200ms fade-in settles, only the spinning arc paces frames;
+    //    verify `in_box=true` pivots about exact box center (not arc raster bbox), and reduced_motion pauses to strict 0Hz.
+    state.set(DrmBadgeState::{ ..DrmBadgeState::empty(), activating: true })
+    t.run_for(450.0)
+    t.draw()
+    debug_assert(!t.cycles().is_empty() && t.wanted_after().is_finite(), "activating paces spinning ring (dark=\{dark})")
+    let act_btn = t.get(view::Role::Button, label="Switching to System Playback").rect
+    let want_px = act_btn.0 + act_btn.2 * 0.5
+    let want_py = act_btn.1 + act_btn.3 * 0.5
+    let mut saw_centered_spin = false
+    for row in t.drawn_instances() {
+      if row[5] == 11.0 && (row[33] - want_px).abs() <= 0.5 && (row[34] - want_py).abs() <= 0.5 {
+        saw_centered_spin = true
+      }
+    }
+    debug_assert(saw_centered_spin, "activating arc must spin with in_box=true centered at (\{want_px},\{want_py}) (dark=\{dark})")
+    ui::set_reduced_motion(Some(true))
+    t.run_for(64.0)
+    t.draw()
+    debug_assert(!t.wanted_after().is_finite() && t.frames_paced() == 0.0, "reduced_motion pauses activating ring to 0Hz (dark=\{dark})")
+    ui::set_reduced_motion(Some(false))
+    t.run_for(32.0)
+    t.draw()
+
+    // 4. Transition to playing -> smooth 220ms width animation (intermediate frame strictly between 26 and 124).
+    state.set(DrmBadgeState::{ ..DrmBadgeState::empty(), in_container: true, backend: "webview2" })
+    t.frame(ms=16.6667)
+    let mut saw_mid_w = false
+    for _ in 0..<14 {
+      t.frame(ms=16.6667)
+      let r = t.get(view::Role::Button, label="Using System Playback").rect
+      if r.2 > 28.0 && r.2 < 120.0 {
+        saw_mid_w = true
+      }
+    }
+    debug_assert(saw_mid_w, "playing pill must animate smoothly through intermediate widths (dark=\{dark})")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(saying.untracked(), "playing transition announces System Playback pill")
+    debug_assert(t.find("System Playback") is Some(_), "word pill text rendered during hold")
+    debug_assert(t.get(view::Role::Button, label="Using System Playback").rect.2 >= 122.0, "pill expanded to ~124pt")
+    debug_assert(t.contrast_faults().length() == 0, "playing pill contrast dark=\{dark}: " + t.contrast_faults().join("; "))
+
+    // Advance past 2.4s hold + 220ms collapse -> smooth collapse back to 26pt and strict 0Hz idle.
+    t.run_for(DRM_BADGE_WORD_HOLD_MS + 600.0)
+    t.draw()
+    debug_assert(!saying.untracked(), "word pill collapses after hold")
+    let play_rect = t.get(view::Role::Button, label="Using System Playback").rect
+    debug_assert((play_rect.2 - 26.0).abs() <= 0.5, "collapsed playing badge returns to 26pt, got \{play_rect.2}")
+    drm_test_zero_hz(t, "drm badge playing settled dark=\{dark}")
+
+    // 5. Verify playing draws solid even-odd filled glyph (1 shape, 2 outlines, no stroke),
+    //    whereas offer draws outlined glyph (2 shapes, stroked frame).
+    let mut play_fill_nodes = 0
+    for d in t.drawn() {
+      if d.shapes.length() == 1 && d.shapes[0].outlines.length() == 2 && d.shapes[0].stroke == 0L {
+        play_fill_nodes += 1
+      }
+    }
+    debug_assert(play_fill_nodes == 1, "playing must draw solid even-odd filled glyph (dark=\{dark}, got \{play_fill_nodes})")
+
+    state.set(DrmBadgeState::{ ..DrmBadgeState::empty(), can_reenter: true, fallback_reason: "user-requested" })
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(t.all(view::Role::Button).length() == 1, "offer mounts 1 button")
+    let mut offer_line_nodes = 0
+    for d in t.drawn() {
+      if d.shapes.length() == 2 && d.shapes[0].stroke != 0L {
+        offer_line_nodes += 1
+      }
+    }
+    debug_assert(offer_line_nodes == 1, "offer must draw outlined glyph (dark=\{dark}, got \{offer_line_nodes})")
+    let mut offer_dot_nodes = 0
+    for d in t.drawn() {
+      if d.ground == want_accent && d.w <= 8.0 && d.h <= 8.0 && d.w >= 4.0 {
+        offer_dot_nodes += 1
+      }
+    }
+    debug_assert(offer_dot_nodes == 0, "offer state must not render prompt dot (dark=\{dark})")
+    drm_test_zero_hz(t, "drm badge offer dark=\{dark}")
+    t.dispose()
+  }
+  ui::set_reduced_motion(saved_rm)
+}
+
+test "drm_badge epistemic silence: no pill on initial playing mount, cross-tab switch, or allow_pill=false" {
+  // 1. Initial mount already in playing -> must stay icon-only, no pill.
+  let saying0 = signals::signal(false)
+  let t0 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.ground(0xF4F4F4FFL).padding((8.0, 8.0, 8.0, 8.0))
+      lg::provide_dark_by(root, fn() { Some(false) })
+      build_drm_badge(
+        root,
+        fn() { DrmBadgeState::{ ..DrmBadgeState::empty(), in_container: true, backend: "webview2" } },
+        Some(fn(_, _) { () }),
+        ink_by=fn() { shell_frame_ink(false) },
+        halo_by=fn() { 0xF4F4F4FFL },
+        hover_wash_by=fn() { shell_wash_hover(false) },
+        dark_by=fn() { false },
+        tab_key_by=fn() { "tab-1" },
+        on_saying=Some(fn(v) { saying0.set(v) }),
+      )
+    },
+    w=200.0,
+    h=48.0,
+    theme=lg::ui_theme,
+  )
+  t0.run_for(250.0)
+  t0.draw()
+  debug_assert(!saying0.untracked() && t0.find("System Playback") is None, "initial playing mount must not pop word pill")
+  debug_assert(t0.get(view::Role::Button, label="Using System Playback").rect.2 <= 27.0, "initial playing mount stays 26pt")
+  drm_test_zero_hz(t0, "initial playing mount 0Hz")
+  t0.dispose()
+
+  // 2. Switching from tab-A (prompt) to tab-B (already playing) must not pop word pill.
+  let tab_key = signals::signal("tab-A")
+  let st = signals::signal(DrmBadgeState::{ ..DrmBadgeState::empty(), prompt_id: 4 })
+  let allow_pill = signals::signal(true)
+  let saying1 = signals::signal(false)
+  let t1 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.ground(0xF4F4F4FFL).padding((8.0, 8.0, 8.0, 8.0))
+      lg::provide_dark_by(root, fn() { Some(false) })
+      build_drm_badge(
+        root,
+        fn() { st.get() },
+        Some(fn(_, _) { () }),
+        ink_by=fn() { shell_frame_ink(false) },
+        halo_by=fn() { 0xF4F4F4FFL },
+        hover_wash_by=fn() { shell_wash_hover(false) },
+        dark_by=fn() { false },
+        tab_key_by=fn() { tab_key.get() },
+        allow_pill_by=fn() { allow_pill.get() },
+        on_saying=Some(fn(v) { saying1.set(v) }),
+      )
+    },
+    w=200.0,
+    h=48.0,
+    theme=lg::ui_theme,
+  )
+  t1.run_for(100.0)
+  t1.draw()
+  tab_key.set("tab-B")
+  st.set(DrmBadgeState::{ ..DrmBadgeState::empty(), in_container: true, backend: "webview2" })
+  t1.run_for(250.0)
+  t1.draw()
+  debug_assert(!saying1.untracked() && t1.find("System Playback") is None, "cross-tab switch to playing must not pop pill")
+  debug_assert(t1.get(view::Role::Button, label="Using System Playback").rect.2 <= 27.0, "cross-tab switch stays 26pt")
+
+  // 3. Same-tab transition activating -> playing with allow_pill=false suppresses pill.
+  allow_pill.set(false)
+  st.set(DrmBadgeState::{ ..DrmBadgeState::empty(), activating: true })
+  t1.run_for(100.0)
+  st.set(DrmBadgeState::{ ..DrmBadgeState::empty(), in_container: true, backend: "webview2" })
+  t1.run_for(250.0)
+  t1.draw()
+  debug_assert(!saying1.untracked() && t1.find("System Playback") is None, "allow_pill=false suppresses pill")
+  debug_assert(t1.get(view::Role::Button, label="Using System Playback").rect.2 <= 27.0, "allow_pill=false stays 26pt")
+  t1.dispose()
+}
+
+test "drm_badge Compact (22pt), RailMini (14pt), and on_press=None display-only pass clicks through" {
+  // Compact interactive: exact 22pt height (matches Split Header Site Controls).
+  let tc = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.ground(0xF4F4F4FFL).padding((8.0, 8.0, 8.0, 8.0))
+      lg::provide_dark_by(root, fn() { Some(false) })
+      build_drm_badge(
+        root,
+        fn() { DrmBadgeState::{ ..DrmBadgeState::empty(), prompt_id: 3 } },
+        Some(fn(_, _) { () }),
+        ink_by=fn() { shell_frame_ink(false) },
+        halo_by=fn() { 0xF4F4F4FFL },
+        hover_wash_by=fn() { shell_wash_hover(false) },
+        variant=DrmBadgeVariant::Compact,
+        dark_by=fn() { false },
+      )
+    },
+    w=120.0,
+    h=48.0,
+    theme=lg::ui_theme,
+  )
+  tc.run_for(200.0)
+  tc.draw()
+  let cb = tc.get(view::Role::Button, label="System Playback").rect
+  debug_assert((cb.3 - 22.0).abs() <= 0.5, "Compact badge height must be 22pt, got \{cb.3}")
+  debug_assert(tc.contrast_faults().length() == 0, "Compact contrast: " + tc.contrast_faults().join("; "))
+  drm_test_zero_hz(tc, "Compact idle")
+  tc.dispose()
+
+  // RailMini & Standard with on_press=None: 0 buttons mounted, Role::Image only, underlying button receives clicks.
+  for variant in [DrmBadgeVariant::Standard, DrmBadgeVariant::RailMini] {
+    let host_clicks = signals::ref_new(0)
+    let td = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.ground(0xF4F4F4FFL).padding((8.0, 8.0, 8.0, 8.0))
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = headless::button(
+          root,
+          fn() { "Host Tile" },
+          fn(_) { host_clicks.v += 1 },
+          fn(tile : view::View, _btn : headless::Button) -> Unit {
+            let _ = tile.width(36.0).height(36.0).rigid().center()
+            let _ = build_drm_badge(
+              tile,
+              fn() { DrmBadgeState::{ ..DrmBadgeState::empty(), in_container: true } },
+              None,
+              ink_by=fn() { shell_frame_ink(false) },
+              halo_by=fn() { 0xFFFFFFFFL },
+              hover_wash_by=fn() { shell_wash_hover(false) },
+              variant=variant,
+              dark_by=fn() { false },
+            )
+          },
+        )
+      },
+      w=80.0,
+      h=80.0,
+      theme=lg::ui_theme,
+    )
+    td.run_for(200.0)
+    td.draw()
+    // Only the host tile is a Button; the badge itself is non-interactive Role::Image.
+    debug_assert(td.all(view::Role::Button).length() == 1, "display-only badge adds 0 buttons")
+    let img = td.get(view::Role::Image, label="Using System Playback")
+    if variant is DrmBadgeVariant::RailMini {
+      debug_assert((img.rect.2 - 14.0).abs() <= 0.5 && (img.rect.3 - 14.0).abs() <= 0.5, "RailMini 14x14")
+    }
+    let cx = img.rect.0 + img.rect.2 * 0.5
+    let cy = img.rect.1 + img.rect.3 * 0.5
+    td.press_at(cx, cy)
+    td.release(cx, cy)
+    td.draw()
+    debug_assert(host_clicks.v == 1, "clicking over display-only badge passes through to host tile")
+    debug_assert(td.contrast_faults().length() == 0, "display-only contrast: " + td.contrast_faults().join("; "))
+    drm_test_zero_hz(td, "display-only idle")
+    td.dispose()
+  }
+}

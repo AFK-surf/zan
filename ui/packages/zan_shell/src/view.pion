@@ -2543,6 +2543,16 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.space_edit.place.get() == "sidebar"
     }),
     menu_open: Some(fn() { store.context_menu_kind.get() != "" }),
+    active_drm: Some(fn() { store.active_drm.get() }),
+    tab_drm: Some(fn(raw_id : String) {
+      match parse_tab_id_str(raw_id) {
+        Some(tid) => match store.tab_signals.get(tid) {
+          Some(sig) => sig.get().drm
+          None => shell_ui::DrmBadgeState::empty()
+        }
+        None => shell_ui::DrmBadgeState::empty()
+      }
+    }),
     tab_selection: Some(store.tab_selection),
     row_session: Some(fn(key) {
       if zan_parse_int_opt(key) is Some(n) && n < -1 && store.row_sessions.get(-1 - n) is Some(sig) {

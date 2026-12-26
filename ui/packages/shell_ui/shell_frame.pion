@@ -120,6 +120,9 @@ pub struct ShellHostHooks {
   pub space_swipe_held : Option[() -> Bool]
   ///| A menu opened from the sidebar is up: while it holds, no Space's tip opens beside it.
   pub menu_open : Option[() -> Bool]
+  ///| Mixed DRM Tab ("System Playback") state for the active tab and any tab id.
+  pub active_drm : Option[() -> DrmBadgeState]
+  pub tab_drm : Option[(String) -> DrmBadgeState]
 }
 
 ///| What a pinned tab's row does besides a tab's, each by its session id.
@@ -221,6 +224,8 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     space_page: None,
     space_swipe_held: None,
     menu_open: None,
+    active_drm: None,
+    tab_drm: None,
   }
 }
 
@@ -6068,6 +6073,13 @@ fn build_address_capsule(
       Some(h) => match h.site_info_open { Some(f) => f; None => fn() { false } }
       None => fn() { false }
     }
+    let drm_state_by = match hooks {
+      Some(h) => match h.active_drm { Some(f) => f; None => fn() { DrmBadgeState::empty() } }
+      None => fn() { DrmBadgeState::empty() }
+    }
+    let show_drm_badge = fn() -> Bool {
+      drm_badge_visible(drm_state_by()) && !((model.page)().layout is PageLayout::Split)
+    }
     let hover_t = shell_fade_asym(cap, fn() { cap.pointed() || cap.pointed_in() })
     let _ = cap
     .fill()
@@ -6112,14 +6124,41 @@ fn build_address_capsule(
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .padding(view::Live::By(fn() {
+          if show_drm_badge() {
+            return (5.0, SP_0, SP_4, SP_0)
+          }
           let cw = cap.laid_size().0
           let lead = if windows_flyout() { 7.0 } else if cw > 0.0 && cw < 92.0 { SP_6 } else { SP_10 }
           (lead, SP_0, SP_4, SP_0)
         }))
         .gap(view::Live::By(fn() {
+          if show_drm_badge() {
+            return 5.0
+          }
           let cw = cap.laid_size().0
           if cw > 0.0 && cw < 92.0 { SP_6 } else { SP_10 }
         }))
+        btn_v.show(show_drm_badge, at_once=true, fn(drm_slot : view::View) -> Unit {
+          let _ = drm_slot.row(true).lines_up(Some(view::Along::Middle)).rigid().points(false)
+          let _ = build_drm_badge(
+            drm_slot,
+            drm_state_by,
+            None,
+            dark_by=model.dark,
+            ink_by=fn() { shell_frame_ink(model.dark()) },
+            halo_by=fn() {
+              let d = model.dark()
+              let stops = st_stops_of(shell_space_theme(model), d)
+              let base = if stops.length() > 0 { stops[0] | 0xFFL } else { st_paper(d) | 0xFFL }
+              lg::over(base, sidebar_control_wash(d, sidebar_paper()))
+            },
+            hover_wash_by=fn() { shell_wash_hover(model.dark()) },
+            say_wash_by=fn() { sidebar_control_wash(model.dark(), sidebar_paper()) },
+            variant=DrmBadgeVariant::Standard,
+            tab_key_by=model.active_tab_id,
+            allow_pill_by=fn() { cap.laid_size().0 >= 210.0 },
+          )
+        })
         // Zen's identity icon: search magnifier when empty/no active tab, the site's own icon on HTTPS, a warning
         // shield on plain HTTP, and on internal/extension URLs the real icon when cached (else a globe).
         let sec_c = signals::computed(fn(_prev) -> OmniboxSecurity { model.omnibox_security() })
@@ -6137,7 +6176,7 @@ fn build_address_capsule(
             _ => false
           }
         })
-        let _ = btn_v.box(fn(ic : view::View) -> Unit {
+        btn_v.show(fn() { !show_drm_badge() }, at_once=true, fn(ic : view::View) -> Unit {
           let _ = ic.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
           ic.show(fn() { show_addr_favicon.get() }, at_once=true, fn(fv : view::View) -> Unit {
             // (laid over its 16pt slot: a mark hung in the field's end, its own 4pt corner, not the field's)

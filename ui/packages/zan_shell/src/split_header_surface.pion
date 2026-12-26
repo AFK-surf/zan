@@ -58,6 +58,10 @@ pub fn parse_split_header_json(raw : String) -> Option[shell_ui::SplitHeaderStat
       let url = jv_str(m, "url", empty.url)
       let is_secure = sh_jv_bool_opt(m, "isSecure").unwrap_or(!url.trim().starts_with("http://"))
       let dark = sh_jv_bool_opt(m, "dark").unwrap_or(jv_bool(m, "darkMode", jv_bool(root, "darkMode", empty.dark)))
+      let drm = match json::obj_get(m, "drm") {
+        Some(v) => parse_drm_state_json_val(v)
+        None => shell_ui::DrmBadgeState::empty()
+      }
       Some(shell_ui::SplitHeaderState::{
         tab_id: sh_jv_id_str(m, "tabId"),
         url,
@@ -73,6 +77,7 @@ pub fn parse_split_header_json(raw : String) -> Option[shell_ui::SplitHeaderStat
         corner_radius: sh_jv_double_opt(m, "cornerRadius").unwrap_or(empty.corner_radius),
         pane_drag: jv_bool(m, "paneDragV1", false),
         page_bg: sh_jv_page_bg_opt(m, "pageBg"),
+        drm,
       })
     }
     _ => None
@@ -99,6 +104,7 @@ pub fn build_split_header_surface(
       shell_ui::SplitHeaderIntent::CopyUrl => invoke("copyUrl", "{}")
       shell_ui::SplitHeaderIntent::FocusAddressBar(x, y, w, h) => invoke("focusAddressBar", sh_rect_json(x, y, w, h))
       shell_ui::SplitHeaderIntent::OpenSiteControls(x, y, w, h) => invoke("openSiteControls", sh_rect_json(x, y, w, h))
+      shell_ui::SplitHeaderIntent::OpenDrmCard(x, y, w, h) => invoke("openDrmCard", sh_rect_json(x, y, w, h))
       shell_ui::SplitHeaderIntent::ToggleSplitView => invoke("toggleSplitView", "{}")
       shell_ui::SplitHeaderIntent::ClosePane => invoke("closePane", "{}")
       shell_ui::SplitHeaderIntent::BeginPaneDrag(x, y) =>

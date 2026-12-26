@@ -248,8 +248,18 @@ fn toast_action_btn_border(s : ToastState) -> Int64 {
   }
 }
 
-///| The action of a toast that says how to undo what was done (`kZanToastUndoAction`); any other goes to a tab.
+///| The action of a toast that says how to undo what was done (`kZanToastUndoAction`),
+///| or retry System Playback (`kZanToastDrmRetryAction`); any other goes to a tab.
 let TOAST_UNDO : String = "undo"
+let TOAST_DRM_RETRY : String = "drmRetry"
+
+fn toast_is_word_action(kind : String) -> Bool {
+  kind == TOAST_UNDO || kind == TOAST_DRM_RETRY
+}
+
+fn toast_word_action_label(kind : String) -> String {
+  if kind == TOAST_DRM_RETRY { "Retry" } else { "Undo" }
+}
 
 ///| How wide the Undo button is: the host makes a toast that has one as much wider than a plain one's 28pt check
 ///| (`kZanToastUndoButtonWidthDip`).
@@ -279,7 +289,10 @@ fn build_toast_action_button(
 ) -> Unit {
   let _ = headless::button(
     parent,
-    fn() { if state.get().action_kind == TOAST_UNDO { "Undo" } else { "Switch to tab" } },
+    fn() {
+      let k = state.get().action_kind
+      if toast_is_word_action(k) { toast_word_action_label(k) } else { "Switch to tab" }
+    },
     fn(_v) {
       let s = state.get()
       if s.action_kind != "" {
@@ -288,14 +301,14 @@ fn build_toast_action_button(
     },
     fn(b : view::View, btn : headless::Button) -> Unit {
       let _ = b
-      .width(view::Live::By(fn() { Some(if state.get().action_kind == TOAST_UNDO { TOAST_UNDO_W } else { 28.0 }) }))
+      .width(view::Live::By(fn() { Some(if toast_is_word_action(state.get().action_kind) { TOAST_UNDO_W } else { 28.0 }) }))
       .height(view::Live::Is(Some(28.0)))
-      .radius(view::Live::By(fn() { if state.get().action_kind == TOAST_UNDO { TOAST_UNDO_R } else { 14.0 } }))
+      .radius(view::Live::By(fn() { if toast_is_word_action(state.get().action_kind) { TOAST_UNDO_R } else { 14.0 } }))
       .rigid()
       .center()
       .ground(view::Live::By(fn() {
         let s = state.get()
-        if s.action_kind == TOAST_UNDO {
+        if toast_is_word_action(s.action_kind) {
           toast_undo_btn_fill(s, btn.hovered(), btn.pressed())
         } else {
           toast_action_btn_fill(s, btn.hovered(), btn.pressed())
@@ -303,17 +316,17 @@ fn build_toast_action_button(
       }))
       .edge(view::Live::By(fn() {
         let s = state.get()
-        if s.action_kind == TOAST_UNDO { (0.0, 0L) } else { (1.0, toast_action_btn_border(s)) }
+        if toast_is_word_action(s.action_kind) { (0.0, 0L) } else { (1.0, toast_action_btn_border(s)) }
       }))
       .focus_ring(view::Live::By(fn() {
         Some((2.0, 0.0, state.get().ink_rgba))
       }))
       .ring_inset(true)
       shell_ui::shell_press(b, fn() { btn.pressed() })
-      b.show(fn() { state.get().action_kind == TOAST_UNDO }, at_once=true, fn(w : view::View) -> Unit {
-        let _ = <ui::Text in={w} size={13.0} weight={600} lines={1} color_by=>{state.get().ink_rgba} text="Undo" />
+      b.show(fn() { toast_is_word_action(state.get().action_kind) }, at_once=true, fn(w : view::View) -> Unit {
+        let _ = <ui::Text in={w} size={13.0} weight={600} lines={1} color_by=>{state.get().ink_rgba} text_by=>{toast_word_action_label(state.get().action_kind)} />
       })
-      b.show(fn() { state.get().action_kind != TOAST_UNDO }, at_once=true, fn(w : view::View) -> Unit {
+      b.show(fn() { !toast_is_word_action(state.get().action_kind) }, at_once=true, fn(w : view::View) -> Unit {
         let _ = shell_ui::shell_icon_by(
           w,
           fn() { shell_ui::ICON_TAB },
