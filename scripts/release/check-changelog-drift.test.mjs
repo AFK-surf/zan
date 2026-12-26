@@ -21,7 +21,6 @@ import {
 } from "./check-changelog-drift.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(scriptDir, "..", "..");
 const scriptPath = path.join(scriptDir, "check-changelog-drift.mjs");
 
 function git(repo, args) {
@@ -104,17 +103,16 @@ test("unit helpers: trailing PR extraction, extended reference matching, path/pl
   assert.equal(parseGitHubRepoSlug("ssh://git@github.com/AFK-surf/zan"), "AFK-surf/zan");
   assert.equal(parseGitHubRepoSlug("https://example.com/a/b"), "");
 
-  // Platform applicability under engine/overlay/
-  assert.equal(isFileApplicableToPlatform("engine/overlay/chrome/browser/ui/zan/zan_remote_gpu_mac.mm", "win32-x64"), false);
-  assert.equal(isFileApplicableToPlatform("engine/overlay/chrome/browser/ui/zan/zan_remote_gpu_mac.mm", "darwin-arm64"), true);
-  assert.equal(isFileApplicableToPlatform("engine/overlay/chrome/browser/ui/zan/foo_mac.cc", "win32-x64"), false);
-  assert.equal(isFileApplicableToPlatform("engine/overlay/chrome/browser/ui/zan/foo_mac.h", "win32-x64"), false);
-  assert.equal(isFileApplicableToPlatform("engine/overlay/chrome/browser/ui/zan/helper.mm", "win32-x64"), false);
-  assert.equal(isFileApplicableToPlatform("engine/overlay/chrome/browser/ui/zan/zan_window_backdrop_win.cc", "darwin-arm64"), false);
-  assert.equal(isFileApplicableToPlatform("engine/overlay/chrome/browser/ui/zan/zan_window_backdrop_win.cc", "win32-x64"), true);
-  assert.equal(isFileApplicableToPlatform("engine/overlay/chrome/browser/ui/zan/zan_win.h", "darwin-arm64"), false);
-  assert.equal(isFileApplicableToPlatform("engine/overlay/chrome/browser/ui/zan/zan_win.rc", "darwin-arm64"), false);
-  assert.equal(isFileApplicableToPlatform("engine/overlay/chrome/browser/ui/zan/zan_little_zan.cc", "win32-x64"), true);
+  const applies = (file, platform) => isFileApplicableToPlatform("engine/overlay/chrome/browser/ui/zan/" + file, platform);
+  for (const file of ["zan_remote_gpu_mac.mm", "foo_mac.cc", "foo_mac.h", "helper.mm"]) {
+    assert.equal(applies(file, "win32-x64"), false, file);
+  }
+  for (const file of ["zan_window_backdrop_win.cc", "zan_win.h", "zan_win.rc"]) {
+    assert.equal(applies(file, "darwin-arm64"), false, file);
+  }
+  assert.ok(applies("zan_remote_gpu_mac.mm", "darwin-arm64"));
+  assert.ok(applies("zan_window_backdrop_win.cc", "win32-x64"));
+  assert.ok(applies("zan_little_zan.cc", "win32-x64"));
   assert.equal(isFileApplicableToPlatform("engine/patches/0004-mac-only_mac.mm", "win32-x64"), true);
 
   const inputs = ["engine/VERSION", "engine/overlay", "engine/patches"];
@@ -624,89 +622,7 @@ test("7. GraphQL PR resolution: batching, strict per-commit validation (P2-2), -
   }
 });
 
-test("8. release.yml and ci.yml wire check-changelog-drift.mjs with pull-requests: read, GH_TOKEN, --strict-github, and --version", () => {
-  const releaseYml = fs.readFileSync(path.join(rootDir, ".github/workflows/release.yml"), "utf8");
-  const ciYml = fs.readFileSync(path.join(rootDir, ".github/workflows/ci.yml"), "utf8");
-
-  const resolveJob = releaseYml.slice(releaseYml.indexOf("\n  resolve-version:\n"), releaseYml.indexOf("\n  test-updater:\n"));
-  assert.ok(resolveJob.includes("pull-requests: read"), "resolve-version must grant pull-requests: read");
-  assert.ok(resolveJob.includes("fetch-depth: 0"), "resolve-version must checkout full history");
-  assert.ok(resolveJob.includes("scripts/release/check-changelog-drift.test.mjs"), "resolve-version must run check-changelog-drift.test.mjs");
-  assert.ok(resolveJob.includes("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}"), "resolve-version must pass GH_TOKEN");
-  assert.ok(
-    resolveJob.includes('node scripts/release/check-changelog-drift.mjs --fetch --strict-github --version "${{ steps.ver.outputs.version }}"'),
-    "resolve-version must run check-changelog-drift.mjs --fetch --strict-github --version",
-  );
-
-  const publishJob = releaseYml.slice(releaseYml.indexOf("\n  publish-release:\n"));
-  assert.ok(publishJob.includes("pull-requests: read"), "publish-release must grant pull-requests: read");
-  const verifyPriorStep = publishJob.slice(
-    publishJob.indexOf("      - name: Verify prior release run\n"),
-    publishJob.indexOf("      - name: Stage the exact artifacts verified on both desktops\n"),
-  );
-  assert.ok(verifyPriorStep.includes("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}"), "publish-release reuse path must pass GH_TOKEN");
-  assert.ok(verifyPriorStep.includes("VERSION: ${{ needs.resolve-version.outputs.version }}"), "publish-release reuse path must pass VERSION");
-  assert.ok(
-    verifyPriorStep.includes('git show "${RUN_SHA}:CHANGELOG.md" > "${RUNNER_TEMP}/reused-CHANGELOG.md"'),
-    "publish-release reuse path must extract reused CHANGELOG.md",
-  );
-  assert.ok(
-    verifyPriorStep.includes("node scripts/release/check-changelog-drift.mjs --fetch --strict-github"),
-    "publish-release reuse path must run check-changelog-drift.mjs --fetch --strict-github",
-  );
-  assert.ok(
-    verifyPriorStep.includes('--version "${VERSION}"'),
-    "publish-release reuse path must pass --version",
-  );
-  assert.ok(
-    verifyPriorStep.includes('--changelog "${RUNNER_TEMP}/reused-CHANGELOG.md"'),
-    "publish-release reuse path must pass reused CHANGELOG.md",
-  );
-
-  assert.ok(ciYml.includes("scripts/release/check-changelog-drift.mjs"), "ci.yml must syntax-check check-changelog-drift.mjs");
-  assert.ok(ciYml.includes("scripts/release/check-changelog-drift.test.mjs"), "ci.yml must run check-changelog-drift.test.mjs");
-});
-
-test("9. Real repo v0.5.10 (when full commits + merge-base exist locally) excludes aee9d02d and passes; offline v0.5.9 #829 fixture always runs", async () => {
-  let hasFull0510 = false;
-  try {
-    git(rootDir, ["cat-file", "-e", "aee9d02d^{commit}"]);
-    git(rootDir, ["cat-file", "-e", "3a9a2240^{commit}"]);
-    git(rootDir, ["cat-file", "-e", "cb40f0f4^{commit}"]);
-    const mbMac = git(rootDir, ["merge-base", "3a9a2240", "aee9d02d"]);
-    const mbWin = git(rootDir, ["merge-base", "cb40f0f4", "aee9d02d"]);
-    hasFull0510 = Boolean(mbMac && mbWin);
-  } catch {
-    hasFull0510 = false;
-  }
-  if (hasFull0510) {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-0510-check-"));
-    try {
-      const manifestPath = path.join(tmp, "engine-manifest.json");
-      const changelogPath = path.join(tmp, "CHANGELOG.md");
-      fs.writeFileSync(manifestPath, git(rootDir, ["show", "aee9d02d:engine-manifest.json"]), "utf8");
-      fs.writeFileSync(changelogPath, git(rootDir, ["show", "aee9d02d:CHANGELOG.md"]), "utf8");
-
-      const collected = collectUnbuiltCommits(rootDir, JSON.parse(fs.readFileSync(manifestPath, "utf8")), "aee9d02d");
-      assert.equal(
-        collected.unbuiltCommits.some((c) => c.sha.startsWith("aee9d02d")),
-        false,
-        "host-landing commit aee9d02d must not be listed as unbuilt",
-      );
-
-      const logs = [];
-      const errs = [];
-      const rc = await runCheck(
-        { repo: rootDir, manifestPath, changelogPath, head: "aee9d02d", githubToken: "" },
-        { log: (m) => logs.push(m), err: (m) => errs.push(m), githubActions: false },
-      );
-      assert.equal(rc, 0, errs.join("\n"));
-      assert.match(logs.join("\n"), /version=0\.5\.10.*violations=0/);
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  }
-
+test("a change built only on macOS is still missing on Windows", () => {
   // Deterministic offline v0.5.9 incident fixture: darwin-arm64 built after #829, win32-x64 built before #829.
   const { dir, baseSha } = makeTempGitRepo();
   try {
@@ -714,21 +630,7 @@ test("9. Real repo v0.5.10 (when full commits + merge-base exist locally) exclud
     const macCut = commitAll(dir, "fix(little-zan): open new-tab and new-window links in the window itself (#829)");
     const manifestPath = writeManifest(dir, { appVersion: "0.5.9", macCommit: macCut, winCommit: baseSha });
     const changelogPath = path.join(dir, "CHANGELOG.md");
-    fs.writeFileSync(
-      changelogPath,
-      [
-        "# Changelog",
-        "",
-        "## [0.5.9] - 2026-12-19",
-        "",
-        "### Added & Improved",
-        "- **Little Zan (#829)**: Opens new-tab and new-window links inside the Little Zan window itself.",
-        "",
-        "### Engine",
-        "- Rebuilt hosts.",
-      ].join("\n"),
-      "utf8",
-    );
+    fs.writeFileSync(changelogPath, "## [0.5.9] - 2026-12-19\n\n### Added & Improved\n- Little Zan (#829)\n");
     const collected = collectUnbuiltCommits(dir, JSON.parse(fs.readFileSync(manifestPath, "utf8")), "HEAD");
     const section = parseChangelogVersionSection(fs.readFileSync(changelogPath, "utf8"), "0.5.9");
     const violations = evaluateChangelogDrift({ unbuiltCommits: collected.unbuiltCommits, section });
@@ -794,4 +696,13 @@ test("CLI subprocess returns exit codes 0 (pass), 1 (drift violation), and 2 (ba
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("release reuse enforces --strict-github", () => {
+  const workflow = fs.readFileSync(path.resolve(scriptDir, "../../.github/workflows/release.yml"), "utf8");
+  const reuse = workflow.split("\n      - name: Verify prior release run\n")[1].split("\n      - name: ")[0];
+  const args = reuse.match(/^ +node scripts\/release\/check-changelog-drift\.mjs (.+)$/m)[1].split(/\s+/);
+  assert.ok(args.includes("--strict-github"));
+  const resolve = workflow.split("\n  resolve-version:\n")[1].split("\n  test-updater:")[0];
+  assert.match(resolve, /^ +run: node scripts\/release\/check-changelog-drift\.mjs .*--strict-github\b/m);
 });

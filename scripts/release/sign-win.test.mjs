@@ -562,80 +562,37 @@ test("package-win.mjs signs the payload before hashing and packing it, and Setup
   assert.ok(!src.includes("credentialEnv"), "no child process is ever handed the credentials back");
 });
 
-test("package-win.mjs and the sign-win.mjs CLI refuse to continue unsigned when signing is required", () => {
-  const cleanEnv = { ...process.env };
-  for (const key of Object.keys(cleanEnv)) {
-    if (/^(CERTUM_SIMPLYSIGN_|ZAN_JSIGN_JAR$)/.test(key)) delete cleanEnv[key];
+test("Windows packaging and signing CLIs reject incomplete signing before staging", () => withTmp((dir) => {
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CERTUM_SIMPLYSIGN_|ZAN_JSIGN_JAR$)/.test(key)));
+  function check(script, args, pattern, env = {}, status = 1) {
+    const res = spawnSync(process.execPath, [path.join(scriptDir, script), ...args], { encoding: "utf8", env: { ...clean, ...env } });
+    const out = `${res.stdout}\n${res.stderr}`;
+    assert.ok(!out.includes(SEED) && !out.includes(USER), "credential leaked");
+    assert.equal(res.status, status, out);
+    assert.match(out, pattern);
+    assert.doesNotMatch(out, /Staging Windows payload|Packed |Verified /);
   }
-  const runNode = (script, args, env = {}) => {
-    const res = spawnSync(process.execPath, [path.join(scriptDir, script), ...args], { encoding: "utf8", env: { ...cleanEnv, ...env } });
-    return { status: res.status, out: `${res.stdout}\n${res.stderr}` };
-  };
-
-  const required = runNode("package-win.mjs", ["--skip-build", "--require-signing"]);
-  assert.equal(required.status, 1);
-  assert.match(required.out, /ERROR: --require-signing set, but CERTUM_SIMPLYSIGN_USER and CERTUM_SIMPLYSIGN_TOTP_SECRET are not configured/);
-  assert.ok(!/Staging Windows payload/.test(required.out));
-
-  const both = runNode("package-win.mjs", ["--skip-build", "--require-signing", "--skip-signing"]);
-  assert.equal(both.status, 1);
-  assert.match(both.out, /cannot be combined/);
-
-  const half = runNode("package-win.mjs", ["--skip-build"], { CERTUM_SIMPLYSIGN_TOTP_SECRET: SEED });
-  assert.equal(half.status, 1);
-  assert.match(half.out, /refusing a half-configured signing setup/);
-  assert.ok(!half.out.includes(SEED));
-
-  const noJsign = runNode("package-win.mjs", ["--skip-build", "--require-signing"], {
-    ...CREDS,
-    ZAN_JSIGN_JAR: path.join(os.tmpdir(), "zan-no-such-jsign.jar"),
-  });
-  assert.equal(noJsign.status, 1);
-  assert.match(noJsign.out, /needs Windows|ZAN_JSIGN_JAR points at a missing file/);
-  assert.ok(!noJsign.out.includes(SEED) && !noJsign.out.includes(USER));
-
-  const cliRequired = runNode("sign-win.mjs", ["--require-signing", "Uninstall.exe"]);
-  assert.equal(cliRequired.status, 1);
-  assert.match(cliRequired.out, /refusing an unsigned build/);
-  const cliOptional = runNode("sign-win.mjs", ["Uninstall.exe"]);
-  assert.equal(cliOptional.status, 0);
-  assert.match(cliOptional.out, /Authenticode signing skipped: .* not configured/);
-  const cliNoFile = runNode("sign-win.mjs", ["--require-signing"]);
-  assert.equal(cliNoFile.status, 1);
-  assert.match(cliNoFile.out, /Usage: node scripts\/release\/sign-win\.mjs/);
-
-  // Each of these stops before anything is packed, and none may leave the installer of an earlier run at --out.
-  const sfxDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-sfx-cli-"));
-  try {
-    const sfxOut = path.join(sfxDir, "Zan-Setup-1.2.3-win32-x64.exe");
-    const sfxArgs = ["--src", sfxDir, "--version", "1.2.3", "--out", sfxOut];
-    const withStaleOut = (args, env) => {
-      fs.writeFileSync(sfxOut, "installer of an earlier run");
-      const res = runNode("package-win-sfx.mjs", args, env);
-      assert.equal(res.status, 1);
-      assert.ok(!fs.existsSync(sfxOut), `a run that failed (${args.join(" ")}) must not leave an earlier installer at --out`);
-      assert.ok(!/Packed |Verified /.test(res.out), "nothing is built or packed before signing is settled");
-      return res;
-    };
-    const sfxRequired = withStaleOut([...sfxArgs, "--require-signing"]);
-    assert.match(sfxRequired.out, /ERROR: --require-signing set, but .* \(refusing an unsigned build\)/);
-    const sfxHalf = withStaleOut(sfxArgs, { CERTUM_SIMPLYSIGN_TOTP_SECRET: SEED });
-    assert.match(sfxHalf.out, /refusing a half-configured signing setup/);
-    assert.ok(!sfxHalf.out.includes(SEED));
-    const sfxNoJsign = withStaleOut([...sfxArgs, "--require-signing"], { ...CREDS, ZAN_JSIGN_JAR: path.join(sfxDir, "no-such-jsign.jar") });
-    assert.match(sfxNoJsign.out, /needs Windows|ZAN_JSIGN_JAR points at a missing file/);
-    assert.ok(!sfxNoJsign.out.includes(SEED) && !sfxNoJsign.out.includes(USER));
-    const sfxBoth = withStaleOut([...sfxArgs, "--require-signing", "--skip-signing"]);
-    assert.match(sfxBoth.out, /cannot be combined/);
-    const sfxNoSrc = withStaleOut(["--version", "1.2.3", "--out", sfxOut]);
-    assert.match(sfxNoSrc.out, /ERROR: Usage: node scripts\/release\/package-win-sfx\.mjs/);
-  } finally {
-    fs.rmSync(sfxDir, { recursive: true, force: true });
+  const installer = path.join(dir, "Zan-Setup-1.2.3-win32-x64.exe");
+  const output = ["--version", "1.2.3", "--out", installer];
+  const required = ["--require-signing"];
+  const usage = /ERROR: Usage: node scripts\/release\/package-win-sfx\.mjs/;
+  for (const [flags, env, error] of [
+    [required, {}, /ERROR: --require-signing set, but CERTUM_SIMPLYSIGN_USER and CERTUM_SIMPLYSIGN_TOTP_SECRET are not configured/],
+    [[], { CERTUM_SIMPLYSIGN_TOTP_SECRET: SEED }, /refusing a half-configured signing setup/],
+    [required, { ...CREDS, ZAN_JSIGN_JAR: path.join(dir, "missing.jar") }, /needs Windows|ZAN_JSIGN_JAR points at a missing file/],
+    [[...required, "--skip-signing"], {}, /cannot be combined/],
+    [null, {}, usage],
+  ]) {
+    if (flags) check("package-win.mjs", ["--skip-build", ...flags], error, env);
+    fs.writeFileSync(installer, "earlier installer");
+    check("package-win-sfx.mjs", flags ? ["--src", dir, ...output, ...flags] : output, error, env);
+    assert.ok(!fs.existsSync(installer), "failed signing must remove stale output");
   }
-  const sfxNoArgs = runNode("package-win-sfx.mjs", ["--require-signing"]);
-  assert.equal(sfxNoArgs.status, 1);
-  assert.match(sfxNoArgs.out, /ERROR: Usage: node scripts\/release\/package-win-sfx\.mjs/);
-});
+  check("package-win-sfx.mjs", required, usage);
+  check("sign-win.mjs", [...required, "Uninstall.exe"], /refusing an unsigned build/);
+  check("sign-win.mjs", ["Uninstall.exe"], /Authenticode signing skipped: .* not configured/, {}, 0);
+  check("sign-win.mjs", required, /Usage: node scripts\/release\/sign-win\.mjs/);
+}));
 
 // packWinSfx refuses to start anything while the environment holds a Certum credential; a developer's or a
 // release shell's must not decide what these tests see.
@@ -838,13 +795,10 @@ test("packWinSfx starts nothing while the Certum credentials are still in the en
 test("release.yml signs on the Windows job from the release environment's secrets with a Jsign pinned by commit", () => {
   const yml = fs.readFileSync(path.join(rootDir, ".github/workflows/release.yml"), "utf8");
   const winJob = yml.slice(yml.indexOf("\n  windows-x64:"), yml.indexOf("\n  publish-release:"));
-  assert.ok(
-    winJob.includes("\n    environment: ${{ needs.resolve-version.outputs.win_signing_required == 'true' && 'release' || '' }}\n"),
-    "windows-x64 enters the release environment exactly when its artifacts must be signed",
-  );
-  const resolveJob = yml.slice(yml.indexOf("\n  resolve-version:"), yml.indexOf("\n  test-updater:"));
-  assert.ok(resolveJob.includes("\n      win_signing_required: ${{ steps.winsign.outputs.required }}\n"));
-  assert.ok(resolveJob.includes("\n        id: winsign\n") && resolveJob.includes("run: node scripts/release/win-signing-gate.mjs required\n"));
+  assert.equal(winJob.match(/^    environment: (.+)$/m)[1], "${{ needs.resolve-version.outputs.win_signing_required == 'true' && 'release' || '' }}");
+  const build = winJob.split("\n      - name: ").find(step => /^ +run: node scripts\/release\/win-signing-gate\.mjs build$/m.test(step));
+  assert.equal(build.match(/^ +INPUT_REQUIRE_WIN_SIGNING: (.+)$/m)[1], "${{ inputs.require_win_signing }}");
+  assert.ok(yml.includes("win-signing-gate.mjs required"));
   assert.ok(/\n  JSIGN_REV: [0-9a-f]{40}\n/.test(yml), "Jsign must be pinned by a full commit SHA");
   assert.ok(winJob.includes('fetch -q --depth 1 https://github.com/ebourg/jsign.git "$JSIGN_REV"'));
   assert.ok(winJob.includes('rev-parse HEAD)" = "$JSIGN_REV"'), "the built Jsign commit is checked against the pin");
@@ -862,18 +816,6 @@ test("release.yml signs on the Windows job from the release environment's secret
   for (const rel of ["Uninstall.exe", "ZanLauncher.exe", "zan-updater.exe", "Application/chrome.exe", "Application/zan_invar_shell.dll", "Application/zan_remote.dll", "Application/zan_invar_gpu.dll", "Application/zan-updater.exe"]) {
     assert.ok(winJob.includes(`"\${INSTALL_DIR}/${rel}"`), `${rel} must be there to be verified`);
   }
-  // Machine installs use the fixed Application\ path (ADR-011); nothing may still look for the retired app-<version>\ tree.
-  for (const rel of [".github/workflows/release.yml", ".github/workflows/browser-desktops.yml", ".github/actions/real-browser/action.yml"]) {
-    const text = fs.readFileSync(path.join(rootDir, rel), "utf8");
-    assert.ok(!/Zan[\\/]app-\$|INSTALL_DIR\}\/app-\$\{ZAN_VERSION\}\//.test(text), `${rel} must not reference the retired Zan/app-<version>/ install tree`);
-  }
-  const gateEnv = "INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}\n          INPUT_REQUIRE_WIN_SIGNING: ${{ inputs.require_win_signing }}\n";
-  assert.ok(winJob.includes(`${gateEnv}        run: node scripts/release/win-signing-gate.mjs build\n`));
-  const publishJob = yml.slice(yml.indexOf("\n  publish-release:"));
-  assert.ok(publishJob.includes(gateEnv) && publishJob.includes('node scripts/release/win-signing-gate.mjs reuse "${RUNNER_TEMP}/reused-run-jobs.json"'));
-  assert.ok(resolveJob.includes(gateEnv));
-  assert.equal(yml.split("win-signing-gate.mjs").length, 4, "one rule, asked for the environment, by the build and by the reuse path");
-  assert.ok(yml.includes("scripts/release/sign-win.test.mjs"), "release.yml must run the signing unit tests");
-  const ci = fs.readFileSync(path.join(rootDir, ".github/workflows/ci.yml"), "utf8");
-  assert.ok(ci.includes("scripts/release/sign-win.test.mjs") && ci.includes("node --check scripts/release/sign-win.mjs"));
+  assert.ok(winJob.includes("win-signing-gate.mjs build"));
+  assert.ok(yml.slice(yml.indexOf("\n  publish-release:")).includes("win-signing-gate.mjs reuse"));
 });

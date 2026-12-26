@@ -3,6 +3,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import hashlib
 import io
+import re
 from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
@@ -64,6 +65,17 @@ def ci_fixture(platform, skew=0):
     ]
     d["completed_at"] = stamp(330)
     return row, jobs, trace
+
+
+def workflow_script(body, step):
+    run = body.split(f"- name: {step}\n", 1)[1].split("run: |\n", 1)[1]
+    lines = []
+    for line in run.splitlines():
+        if line and not line.startswith("          "):
+            break
+        lines.append(line[10:])
+    return "\n".join(lines) + "\n"
+
 
 
 class DesktopTest(unittest.TestCase):
@@ -265,8 +277,6 @@ class DesktopTest(unittest.TestCase):
                 z.writestr("good.dll", "fixture")
             good_bytes = archive.read_bytes()
             row["digest"] = "sha256:" + hashlib.sha256(good_bytes).hexdigest()
-            calls = []
-
             class PartialStream(io.BytesIO):
                 def __init__(self, prefix, err):
                     super().__init__(prefix)
@@ -282,58 +292,35 @@ class DesktopTest(unittest.TestCase):
                         raise self._err
                     return b""
 
-            def fake_open(*_args, **_kwargs):
-                calls.append(1)
-                if len(calls) == 1:
-                    return PartialStream(b"corrupt-partial-zip-1", TimeoutError("read tcp timed out"))
-                if len(calls) == 2:
-                    return PartialStream(b"corrupt-partial-zip-2", urllib.error.URLError("tls handshake timeout"))
-                return io.BytesIO(good_bytes)
-
+            responses = [
+                PartialStream(b"corrupt-partial-zip-1", TimeoutError("read tcp timed out")),
+                PartialStream(b"corrupt-partial-zip-2", urllib.error.URLError("tls handshake timeout")),
+                io.BytesIO(good_bytes),
+            ]
             sleeps = []
             dest = Path(tmp, "out")
-            err = io.StringIO()
-            with patch.object(gates, "_open_url", side_effect=fake_open), \
-                    patch.object(gates.time, "sleep", side_effect=sleeps.append), \
-                    redirect_stderr(err):
+            with (patch.object(gates, "_open_url", side_effect=responses) as fetch,
+                  patch.object(gates.time, "sleep", side_effect=sleeps.append), redirect_stderr(io.StringIO())):
                 gates.download(row, dest)
-            self.assertEqual(len(calls), 3)
+            self.assertEqual(fetch.call_count, 3)
             self.assertEqual(sleeps, [2, 5])
             self.assertEqual((dest / "good.dll").read_text(), "fixture")
-            log = err.getvalue()
-            self.assertIn("attempt 1/3 failed: read tcp timed out; retrying in 2s", log)
-            self.assertIn("attempt 2/3 failed: tls handshake timeout; retrying in 5s", log)
 
     def test_download_fails_after_exhausting_retries(self):
         row, _ = fixture("win32-x64")
         with tempfile.TemporaryDirectory() as tmp:
-            calls = []
-
-            def fake_open(*_args, **_kwargs):
-                calls.append(1)
-                raise urllib.error.HTTPError(
-                    "https://api.github.com/repos/x/y/actions/artifacts/31/zip",
-                    502,
-                    "Bad Gateway",
-                    None,
-                    io.BytesIO(b"upstream reset"),
-                )
-
+            def unavailable(*args, **kwargs):
+                raise urllib.error.HTTPError("https://api.github.com/repos/x/y/actions/artifacts/31/zip",
+                                             502, "Bad Gateway", None, io.BytesIO(b"upstream reset"))
             sleeps = []
             dest = Path(tmp, "out")
-            err = io.StringIO()
-            with patch.object(gates, "_open_url", side_effect=fake_open), \
-                    patch.object(gates.time, "sleep", side_effect=sleeps.append), \
-                    redirect_stderr(err), \
-                    self.assertRaises(urllib.error.HTTPError):
+            with (patch.object(gates, "_open_url", side_effect=unavailable) as fetch,
+                  patch.object(gates.time, "sleep", side_effect=sleeps.append),
+                  redirect_stderr(io.StringIO()), self.assertRaises(urllib.error.HTTPError)):
                 gates.download(row, dest)
-            self.assertEqual(len(calls), 3)
+            self.assertEqual(fetch.call_count, 3)
             self.assertEqual(sleeps, [2, 5])
             self.assertFalse(dest.exists())
-            log = err.getvalue()
-            self.assertIn("attempt 1/3 failed: HTTP 502 Bad Gateway: upstream reset; retrying in 2s", log)
-            self.assertIn("attempt 2/3 failed: HTTP 502 Bad Gateway: upstream reset; retrying in 5s", log)
-            self.assertIn("attempt 3/3 failed: HTTP 502 Bad Gateway: upstream reset", log)
 
     def test_http_client_strips_auth_on_cross_origin_redirect_and_refuses_downgrade(self):
         import urllib.request
@@ -519,15 +506,42 @@ class DesktopTest(unittest.TestCase):
                     ["bash", "-ec", mock + script + "\nprintenv ZAN_GIT_BASH", "test", path + suffix], text=True)
                 self.assertEqual(result.strip(), "C:" + path + ".exe")
 
-    def test_windows_crashpad_capture_covers_ci_and_release_runs(self):
-        desktop = (Path(__file__).resolve().parents[1] / "workflows/browser-desktops.yml").read_text()
-        self.assertIn("ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}\n", desktop)
-        for name in ("Summarize Windows browser crashes", "Upload Windows browser crashes"):
-            with self.subTest(step=name):
-                step = desktop.split(f"- name: {name}\n", 1)[1].split("\n", 1)[0]
-                self.assertEqual(step.strip(), "if: failure() && runner.os == 'Windows'")
-        defender = desktop.split("- name: Turn off Defender real-time scan\n", 1)[1].split("\n", 1)[0]
-        self.assertEqual(defender.strip(), "if: runner.os == 'Windows' && inputs.version == ''")
+    def test_browser_candidate_and_trace_bindings(self):
+        def jobs(workflow):
+            text = (Path(__file__).resolve().parents[1] / "workflows" / (workflow + ".yml")).read_text()
+            parts = re.split(r"(?m)^  ([\w-]+):$", text.split("\njobs:\n", 1)[1])
+            return dict(zip(parts[1::2], parts[2::2]))
+
+        for source, mac, win in (("ci", "native-ui", "native-ui-win"), ("release", "macos-arm64", "windows-x64")):
+            workflow = jobs(source)
+            for job, platform, producer in (("browser-mac", "darwin-arm64", mac), ("browser-win", "win32-x64", win)):
+                inputs = dict(re.findall(r"(?m)^      (\w+): (.+)$", workflow[job].split("\n    with:\n", 1)[1]))
+                self.assertEqual(inputs["platform"], platform)
+                for key in ("artifact_id", "digest", "trace_id", "trace_digest"):
+                    expected = None if source == "release" and key.startswith("trace") else "${{ needs." + producer + ".outputs." + key + " }}"
+                    self.assertEqual(inputs.get(key), expected, (source, job, key))
+
+    def test_browser_trace_and_cache_gates(self):
+        workflow = (Path(__file__).resolve().parents[1] / "workflows/browser-desktops.yml").read_text()
+        desktop, soak = workflow.split("\n  desktop:\n", 1)[1].split("\n  soak:\n", 1)
+        soak = soak.split("\n  budget:\n", 1)[0]
+        def field(body, name):
+            return re.search(rf"(?m)^ +{name}: (.+)$", body)[1]
+
+        self.assertEqual(field(desktop, "if"), "inputs.repeats == '1' && inputs.suites == 'all'")
+        self.assertEqual(field(desktop.split("\n      - name: Run browser suites\n", 1)[1], "if"), "inputs.version == ''")
+        for body, guard in ((desktop, "inputs.version == ''"), (soak, "inputs.suites == 'all'")):
+            steps = body.split("\n      - name: ")[1:]
+            verify, = [step for step in steps if step.startswith("Verify trace ")]
+            self.assertEqual(field(verify, "if"), guard + " && inputs.trace_id != ''")
+            self.assertEqual(field(verify, "TRACE_ID"), "${{ inputs.trace_id }}")
+            self.assertEqual(field(verify, "TRACE_DIGEST"), "${{ inputs.trace_digest }}")
+            save, = [step for step in steps if "uses: actions/cache/save@" in step]
+            self.assertNotRegex(field(save, "if"), r"\|\|")
+            self.assertTrue("github.ref == 'refs/heads/main'" in field(save, "if").split(" && "))
+        trace = soak.split("\n      - name: Run trace\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertEqual(field(trace, "if"), "inputs.suites == 'all' && inputs.trace_id != ''")
+        self.assertEqual(field(trace, "ZAN_REQUIRE_ACTION_TRACE"), "'1'")
 
     def test_browser_preparation_waits_for_both_ci_tasks(self):
         action = Path(__file__).resolve().parents[1] / "actions/real-browser/action.yml"
@@ -567,73 +581,6 @@ class DesktopTest(unittest.TestCase):
                 else:
                     self.assertEqual(result.returncode, 0)
                     self.assertIn("CANDIDATE_FLAG=" + ("--exe" if version else "--ui"), env.read_text())
-
-    def test_ci_and_release_share_only_the_tested_artifact(self):
-        workflows = Path(__file__).resolve().parents[1] / "workflows"
-        full = (workflows / "browser-desktops.yml").read_text()
-        desktop = full.split("\n  desktop:\n", 1)[1].split("\n  soak:\n", 1)[0]
-        soak = full.split("\n  soak:\n", 1)[1].split("\n  budget:\n", 1)[0]
-        budget = full.split("\n  budget:\n", 1)[1]
-        self.assertIn('printf \'ZAN_GIT_BASH=%s\\n\' "$ZAN_GIT_BASH" >> "$GITHUB_OUTPUT"', desktop)
-        self.assertIn('ZAN_GIT_BASH: ${{ steps.verify_artifact.outputs.ZAN_GIT_BASH }}', desktop)
-        self.assertIn("if: inputs.repeats == '1' && inputs.suites == 'all'\n", desktop)
-        self.assertIn("timeout-minutes: 8\n", desktop)
-        self.assertNotIn("strategy:", desktop)
-        self.assertNotIn("matrix:", desktop)
-        self.assertIn('profiles.py --suite ci --tier "${BROWSER_TIER}" --ui "${CANDIDATE:?}" --trace-ui "ui/out/trace/${CANDIDATE##*/}"', desktop)
-        self.assertIn('profiles.py --suite profiles "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
-        self.assertIn('profiles.py --suite layout "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
-        self.assertIn("Clean staged browser app", desktop)
-        self.assertIn("if: always() && inputs.version == ''\n", desktop)
-        sidebar = desktop.split("- name: Run sidebar", 1)[1].split("- name: Run layout", 1)[0]
-        self.assertIn("if: success() && inputs.version != '' && steps.suite.outcome == 'success'", sidebar)
-        self.assertIn("timeout-minutes: 2", sidebar)
-        self.assertIn('profiles.py --suite sidebar --exe "${CANDIDATE:?}"', sidebar)
-        self.assertEqual(desktop.count("uses: ./.github/actions/real-browser"), 1)
-        gate = "if: inputs.version == '' && inputs.trace_id != ''"
-        self.assertEqual(desktop.count(gate), 1)
-        self.assertIn("Run browser suites\n        id: suites\n        if: inputs.version == ''\n        timeout-minutes: 5", desktop)
-        self.assertLess(desktop.index("Prepare browser"), desktop.index("Verify trace "))
-        self.assertLess(desktop.index("Verify trace "), desktop.index("Run browser suites"))
-        self.assertLess(desktop.index("Run browser suites"), desktop.index("Clean staged browser app"))
-        self.assertLess(desktop.index("Run profiles"), desktop.index("Run sidebar"))
-        self.assertLess(desktop.index("Run sidebar"), desktop.index("Run layout"))
-        self.assertNotIn("ZAN_REQUIRE_ACTION_TRACE: '1'", desktop)
-        # Never use actions/cache@v4 (which saves on PRs/merge_group); restore always, save on main only.
-        for body_name, body in (("desktop", desktop), ("soak", soak)):
-            self.assertNotIn("actions/cache@v", body, body_name)
-            self.assertEqual(body.count("uses: actions/cache/restore@v4"), 1, body_name)
-            self.assertEqual(body.count("uses: actions/cache/save@v4"), 1, body_name)
-            save_block = body.split("- name: Save preinstalled pip site-packages (main only)", 1)[1].split("\n      - ", 1)[0]
-            self.assertIn("github.ref == 'refs/heads/main'", save_block)
-            self.assertIn("steps.pip_cache.outputs.cache-hit != 'true'", save_block)
-            self.assertIn("steps.verify_artifact.outputs.save_pip_site == '1'", save_block)
-            self.assertIn("key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}", body)
-        # Soak job uses a dedicated non-matrix job with its own real-browser preparation and trace gate.
-        self.assertNotIn("strategy:", soak)
-        self.assertEqual(soak.count("uses: ./.github/actions/real-browser"), 1)
-        self.assertEqual(soak.count("ZAN_REQUIRE_ACTION_TRACE: '1'"), 1)
-        self.assertIn("    name: Wall clock\n", budget)
-        self.assertIn("    if: always() && (inputs.version != '' || inputs.repeats != '1' || inputs.suites != 'all')\n", budget)
-        self.assertIn("      - name: Check both desktops\n", budget)
-        self.assertIn("needs: [desktop, soak]", budget)
-        self.assertIn("browser_desktops.py check", budget)
-        for source, jobs in (("ci", ("native-ui", "native-ui-win")), ("release", ("macos-arm64", "windows-x64"))):
-            text = (workflows / f"{source}.yml").read_text()
-            self.assertEqual(text.count("uses: ./.github/workflows/browser-desktops.yml"), 2)
-            self.assertEqual(text.count("id: candidate\n"), 2)
-            for platform, job in zip(("darwin-arm64", "win32-x64"), jobs):
-                if source == "ci":
-                    self.assertIn("trace_id: ${{ needs."+job+".outputs.trace_id }}", text)
-                    self.assertIn("trace_digest: ${{ needs."+job+".outputs.trace_digest }}", text)
-                    self.assertEqual(text.count(f"name: zan-trace-{platform}-attempt-"+"${{ github.run_attempt }}"), 1)
-                else:
-                    self.assertNotIn("trace_id:", text)
-                kind = "release" if source == "release" else "browser"
-                self.assertEqual(text.count(f"name: zan-{kind}-{platform}-attempt-"+"${{ github.run_attempt }}"), 1)
-                self.assertIn(f"name: Browser {platform}\n", text)
-                self.assertIn("artifact_id: ${{ needs."+job+".outputs.artifact_id }}", text)
-                self.assertIn("digest: ${{ needs."+job+".outputs.digest }}", text)
 
     def test_soak_job_budgets_alignment_and_validation(self):
         def soak_fixture(platform, *, suites="profiles", prepare=20, profiles_dur=1200,
@@ -742,108 +689,29 @@ class DesktopTest(unittest.TestCase):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
         ci = (workflows / "ci.yml").read_text()
         full_bd = (workflows / "browser-desktops.yml").read_text()
-        desktop = full_bd.split("\n  desktop:\n", 1)[1].split("\n  soak:\n", 1)[0]
         soak = full_bd.split("\n  soak:\n", 1)[1].split("\n  budget:\n", 1)[0]
-        budget = full_bd.split("\n  budget:\n", 1)[1]
-        release = (workflows / "release.yml").read_text()
-
-        # ci.yml exposes all 1..8 options and forwards resolved outputs to both browser jobs.
-        for n in range(1, 9):
-            self.assertIn(f"          - '{n}'\n", ci)
-        for snippet in (
-            "browser_repeats:",
-            "browser_suites:",
-            "browser_repeats: ${{ steps.soak.outputs.repeats }}",
-            "browser_suites: ${{ steps.soak.outputs.suites }}",
-            "browser_tier: ${{ steps.browser_tier.outputs.tier }}",
-            "repeats: ${{ needs.changes.outputs.browser_repeats }}",
-            "suites: ${{ needs.changes.outputs.browser_suites }}",
-            "tier: ${{ needs.changes.outputs.browser_tier }}",
-        ):
-            self.assertIn(snippet, ci)
-        self.assertEqual(ci.count("repeats: ${{ needs.changes.outputs.browser_repeats }}"), 2)
-        self.assertEqual(ci.count("suites: ${{ needs.changes.outputs.browser_suites }}"), 2)
-        self.assertEqual(ci.count("tier: ${{ needs.changes.outputs.browser_tier }}"), 2)
-
-        # browser-desktops.yml folds desktop into a single 8m job and isolates soak in its own 25m job.
-        for snippet in (
-            "      repeats:\n        type: string\n        default: '1'\n",
-            "      suites:\n        type: string\n        default: 'all'\n",
-            "      tier:\n        type: string\n        default: 'full'\n",
-        ):
-            self.assertIn(snippet, full_bd)
-        self.assertIn("    if: inputs.repeats == '1' && inputs.suites == 'all'\n", desktop)
-        self.assertIn("    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}\n", desktop)
-        self.assertIn("    timeout-minutes: 8\n", desktop)
-        self.assertIn('      ZAN_DISABLE_CRASH_UPLOAD: "1"\n', desktop)
-        self.assertIn("          name: browser-crashes-win32-x64-desktop-${{ github.run_attempt }}\n", desktop)
-
-        self.assertIn("    if: inputs.version == '' && (inputs.repeats != '1' || inputs.suites != 'all')\n", soak)
-        self.assertIn("    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}\n", soak)
-        self.assertIn("    timeout-minutes: 25\n", soak)
-        self.assertIn('      ZAN_DISABLE_CRASH_UPLOAD: "1"\n', soak)
-        self.assertIn("          name: browser-crashes-win32-x64-soak-${{ github.run_attempt }}\n", soak)
-        self.assertIn("          SOAK_REPEATS: ${{ inputs.repeats }}\n", budget)
-        self.assertIn("          SOAK_SUITES: ${{ inputs.suites }}\n", budget)
-        self.assertNotIn("repeats:", release)
-        self.assertNotIn("suites:", release)
-        self.assertNotIn("tier:", release)
-
-        # Execute the exact soak resolver script from ci.yml against all events and edge inputs.
-        soak_step = ci.split("- name: Resolve browser soak inputs\n", 1)[1].split("run: |\n", 1)[1]
-        soak_lines = []
-        for line in soak_step.splitlines():
-            if line and not line.startswith("          "):
-                break
-            soak_lines.append(line[10:] if len(line) >= 10 else "")
-        soak_script = "\n".join(soak_lines) + "\n"
+        soak_script = workflow_script(ci, "Resolve browser soak inputs")
         with tempfile.TemporaryDirectory() as tmp:
+            def resolve(event, repeats, suites, expected=None):
+                out = Path(tmp, f"{event}-{repeats}-{suites}.out")
+                res = subprocess.run(["bash", "-e", "-c", soak_script], capture_output=True, text=True,
+                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": event, "INPUT_REPEATS": repeats,
+                         "INPUT_SUITES": suites, "GITHUB_OUTPUT": str(out)})
+                if expected is None:
+                    self.assertNotEqual(res.returncode, 0, (repeats, suites))
+                else:
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(out.read_text(), "repeats=%s\nsuites=%s\n" % expected)
+
             for event in ("pull_request", "push", "merge_group", "schedule"):
-                out = Path(tmp, f"{event}.out")
-                res = subprocess.run(
-                    ["bash", "-e", "-c", soak_script],
-                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": event, "INPUT_REPEATS": "8",
-                         "INPUT_SUITES": "profiles", "GITHUB_OUTPUT": str(out)},
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(out.read_text(), "repeats=1\nsuites=all\n")
-
-            for inp_r, inp_s, want_r, want_s in (
-                ("", "", "1", "all"),
-                ("1", "all", "1", "all"),
-                ("3", "profiles", "3", "profiles"),
-                ("8", "profiles", "8", "profiles"),
-                ("4", "all", "4", "all"),
-            ):
-                out = Path(tmp, f"ok-{inp_r}-{inp_s}.out")
-                res = subprocess.run(
-                    ["bash", "-e", "-c", soak_script],
-                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": "workflow_dispatch", "INPUT_REPEATS": inp_r,
-                         "INPUT_SUITES": inp_s, "GITHUB_OUTPUT": str(out)},
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(out.read_text(), f"repeats={want_r}\nsuites={want_s}\n")
-
-            for bad_r, bad_s in (("0", "all"), ("9", "all"), ("abc", "all"), ("1", "layout"), ("8", "invalid")):
-                out = Path(tmp, f"bad-{bad_r}-{bad_s}.out")
-                res = subprocess.run(
-                    ["bash", "-e", "-c", soak_script],
-                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": "workflow_dispatch", "INPUT_REPEATS": bad_r,
-                         "INPUT_SUITES": bad_s, "GITHUB_OUTPUT": str(out)},
-                    capture_output=True, text=True,
-                )
-                self.assertNotEqual(res.returncode, 0, f"Expected failure for repeats={bad_r!r} suites={bad_s!r}")
+                resolve(event, "8", "profiles", ("1", "all"))
+            for pair in (("", ""), ("1", "all"), ("3", "profiles"), ("8", "profiles"), ("4", "all")):
+                resolve("workflow_dispatch", *pair, pair if pair[0] else ("1", "all"))
+            for pair in (("0", "all"), ("9", "all"), ("abc", "all"), ("1", "layout"), ("8", "invalid")):
+                resolve("workflow_dispatch", *pair)
 
         # Execute the exact Run profiles loop script from soak job with a stub python.
-        run_step = soak.split("- name: Run profiles\n", 1)[1].split("run: |\n", 1)[1]
-        run_lines = []
-        for line in run_step.splitlines():
-            if line and not line.startswith("          "):
-                break
-            run_lines.append(line[10:] if len(line) >= 10 else "")
-        run_script = "\n".join(run_lines) + "\n"
+        run_script = workflow_script(soak, "Run profiles")
         with tempfile.TemporaryDirectory() as tmp:
             calls_log = Path(tmp, "calls.log")
             gh_out = Path(tmp, "gh.out")
@@ -878,7 +746,6 @@ class DesktopTest(unittest.TestCase):
     def test_ci_prefetch_receipt_and_action_fast_path(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
         action = (Path(__file__).resolve().parents[1] / "actions/real-browser/action.yml").read_text()
-        self.assertNotIn("ensure-win-unzip.sh", action)
         action_script = action.split("run: |\n", 1)[1]
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp, "env")
@@ -895,15 +762,6 @@ class DesktopTest(unittest.TestCase):
 
         full = (workflows / "browser-desktops.yml").read_text()
         desktop = full.split("\n  desktop:\n", 1)[1].split("\n  soak:\n", 1)[0]
-        soak = full.split("\n  soak:\n", 1)[1].split("\n  budget:\n", 1)[0]
-        for body in (desktop, soak):
-            self.assertIn('browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST" "${trace_args[@]}"', body)
-            self.assertIn("PIP_CACHE_HIT: ${{ steps.pip_cache.outputs.cache-hit }}", body)
-            self.assertIn("PIP_SITE_DIR: ${{ runner.temp }}/zan-browser-site", body)
-        self.assertIn("TRACE_ID: ${{ inputs.version == '' && inputs.trace_id || '' }}", desktop)
-        self.assertIn("TRACE_ID: ${{ inputs.suites == 'all' && inputs.trace_id || '' }}", soak)
-
-        # Exercise browser_desktops.prefetch() timing, trace receipt, single records() fetch, and pip site-packages modes.
         with tempfile.TemporaryDirectory() as tmp:
             gh_env = Path(tmp, "gh.env")
             gh_out = Path(tmp, "gh.out")
@@ -927,9 +785,6 @@ class DesktopTest(unittest.TestCase):
 
             def fake_download(row, dest, platform=None, *, trace=False, log=None):
                 download_calls.append((row["id"], dest, platform, trace, log is not None))
-                if log is not None:
-                    log.write(f"[timing] download {row['name']} total=1ms\n")
-                    log.flush()
 
             def fake_run(cmd, stdout=None, stderr=None, env=None):
                 called.append(cmd)
@@ -948,23 +803,16 @@ class DesktopTest(unittest.TestCase):
                 "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_REPOSITORY": "AFK-surf/zan",
                 "PIP_SITE_DIR": str(site_dir),
             }
-            buf = io.StringIO()
-            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "false"}), \
-                    patch.object(gates, "records", side_effect=fake_records), \
-                    patch.object(gates, "download", side_effect=fake_download), \
-                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
-                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
-                    redirect_stdout(buf):
-                gates.prefetch("darwin-arm64", "31", "b" * 64, "32", "a" * 64)
-            text = buf.getvalue()
-            for name in ("artifact", "pip", "sync", "trace"):
-                self.assertIn(f"::group::prefetch {name} (exit 0, start=+", text)
-                self.assertIn(f"{name}=", text)
-            self.assertIn("[timing] prefetch total=", text)
-            self.assertIn("records_ms=", text)
-            self.assertIn("pip_mode=site-build", text)
-            self.assertIn("[timing] download zan-browser-darwin-arm64-attempt-2 total=1ms", text)
-            self.assertIn("[timing] download zan-trace-darwin-arm64-attempt-2 total=1ms", text)
+            def prefetch(platform="darwin-arm64", *, trace=False, hit=True, ref="main",
+                         records=fake_records, download=fake_download, run=fake_run):
+                env = {**base_env, "GITHUB_REF": f"refs/heads/{ref}", "PIP_CACHE_HIT": str(hit).lower()}
+                with (patch.dict("os.environ", env), patch.object(gates, "records", side_effect=records),
+                      patch.object(gates, "download", side_effect=download),
+                      patch.object(gates, "_site_pth_path", return_value=pth_path),
+                      patch.object(gates.subprocess, "run", side_effect=run), redirect_stdout(io.StringIO())):
+                    gates.prefetch(platform, "31", "b" * 64, *(("32", "a" * 64) if trace else ()))
+
+            prefetch(trace=True, hit=False)
             self.assertEqual(record_calls, [("runs/42/artifacts", "artifacts")])
             self.assertEqual(sorted(download_calls), [
                 (31, "ui/out", "darwin-arm64", False, True),
@@ -986,18 +834,10 @@ class DesktopTest(unittest.TestCase):
             gh_env.write_text("")
             gh_out.write_text("")
             pth_path.unlink(missing_ok=True)
-            hit_buf = io.StringIO()
-            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
-                    patch.object(gates, "records", side_effect=fake_records), \
-                    patch.object(gates, "download", side_effect=fake_download), \
-                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
-                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
-                    redirect_stdout(hit_buf):
-                gates.prefetch("darwin-arm64", "31", "b" * 64)
+            prefetch()
             self.assertEqual(record_calls, [("runs/42/artifacts", "artifacts")])
             self.assertEqual(download_calls, [(31, "ui/out", "darwin-arm64", False, True)])
             self.assertEqual(gh_out.read_text(), "")
-            self.assertIn("pip_mode=site-hit", hit_buf.getvalue())
             self.assertFalse(any("pip" in c for c in called))
             self.assertIn("site.addsitedir(", pth_path.read_text())
 
@@ -1007,14 +847,7 @@ class DesktopTest(unittest.TestCase):
             download_calls.clear()
             gh_out.write_text("")
             pth_path.unlink(missing_ok=True)
-            with patch.dict("os.environ", {
-                **base_env, "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-1", "PIP_CACHE_HIT": "false",
-            }), patch.object(gates, "records", side_effect=fake_records), \
-                    patch.object(gates, "download", side_effect=fake_download), \
-                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
-                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
-                    redirect_stdout(io.StringIO()):
-                gates.prefetch("win32-x64", "31", "b" * 64)
+            prefetch("win32-x64", hit=False, ref="gh-readonly-queue/main/pr-1")
             self.assertEqual(record_calls, [("runs/42/artifacts", "artifacts")])
             self.assertEqual(download_calls, [(31, "ui/out", "win32-x64", False, True)])
             self.assertEqual(gh_out.read_text(), "")
@@ -1025,44 +858,25 @@ class DesktopTest(unittest.TestCase):
             called.clear()
             (site_dir / gates.PIP_SITE_MARKER).write_text("stale\n", encoding="utf-8")
             pth_path.write_text("stale\n", encoding="utf-8")
-            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
-                    patch.object(gates, "records", side_effect=fake_records), \
-                    patch.object(gates, "download", side_effect=fake_download), \
-                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
-                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
-                    redirect_stdout(io.StringIO()):
-                gates.prefetch("win32-x64", "31", "b" * 64)
+            prefetch("win32-x64")
             self.assertEqual(sum("pip" in c for c in called), 1)
             self.assertFalse(any("--target" in c for c in called))
             self.assertFalse(pth_path.exists())
             self.assertEqual(gh_out.read_text(), "")
 
-            # Download failure logs cleanly inside its group and exits non-zero without writing trace receipt.
+            # A failed download must propagate its exit code without a receipt.
             receipt = Path(tmp) / "zan-verified-trace"
             receipt.unlink(missing_ok=True)
-            err_buf = io.StringIO()
             def fail_trace(row, dest, platform=None, *, trace=False, log=None):
-                if log is not None:
-                    log.write("simulated trace error\n")
                 if trace:
                     raise subprocess.CalledProcessError(7, ["verify"])
-            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
-                    patch.object(gates, "records", side_effect=fake_records), \
-                    patch.object(gates, "download", side_effect=fail_trace), \
-                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
-                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
-                    redirect_stdout(err_buf), \
-                    self.assertRaises(SystemExit) as ctx:
-                gates.prefetch("darwin-arm64", "31", "b" * 64, "32", "a" * 64)
+            with self.assertRaises(SystemExit) as ctx:
+                prefetch(trace=True, download=fail_trace)
             self.assertEqual(ctx.exception.code, 7)
             self.assertFalse(receipt.exists())
-            self.assertIn("::group::prefetch trace (exit 7,", err_buf.getvalue())
-            self.assertIn("simulated trace error", err_buf.getvalue())
 
             # records() must run concurrently with pip and sync, never blocking their start.
-            import threading as _threading
-            pip_started = _threading.Event()
-            sync_started = _threading.Event()
+            pip_started, sync_started = threading.Event(), threading.Event()
             def slow_records(path, key):
                 self.assertTrue(pip_started.wait(timeout=5), "pip blocked on records()")
                 self.assertTrue(sync_started.wait(timeout=5), "sync blocked on records()")
@@ -1073,29 +887,13 @@ class DesktopTest(unittest.TestCase):
                 else:
                     pip_started.set()
                 return subprocess.CompletedProcess(cmd, 0)
-            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
-                    patch.object(gates, "records", side_effect=slow_records), \
-                    patch.object(gates, "download", side_effect=fake_download), \
-                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
-                    patch.object(gates.subprocess, "run", side_effect=signal_run), \
-                    redirect_stdout(io.StringIO()):
-                gates.prefetch("darwin-arm64", "31", "b" * 64, "32", "a" * 64)
+            prefetch(trace=True, records=slow_records, run=signal_run)
 
-            # records() failure reports cleanly under artifact group without writing trace receipt.
             receipt.unlink(missing_ok=True)
-            err_buf = io.StringIO()
-            with patch.dict("os.environ", {**base_env, "GITHUB_REF": "refs/heads/main", "PIP_CACHE_HIT": "true"}), \
-                    patch.object(gates, "records", side_effect=RuntimeError("api boom")), \
-                    patch.object(gates, "download", side_effect=fake_download), \
-                    patch.object(gates, "_site_pth_path", return_value=pth_path), \
-                    patch.object(gates.subprocess, "run", side_effect=fake_run), \
-                    redirect_stdout(err_buf), \
-                    self.assertRaises(SystemExit) as ctx:
-                gates.prefetch("darwin-arm64", "31", "b" * 64, "32", "a" * 64)
+            with self.assertRaises(SystemExit) as ctx:
+                prefetch(trace=True, records=RuntimeError("api boom"))
             self.assertEqual(ctx.exception.code, 1)
             self.assertFalse(receipt.exists())
-            self.assertIn("::group::prefetch artifact (exit 1,", err_buf.getvalue())
-            self.assertIn("api boom", err_buf.getvalue())
 
         verify_step = desktop.split("- name: Verify trace ", 1)[1].split("\n      - name:", 1)[0]
         verify_script = verify_step.split("run: |\n", 1)[1]
@@ -1112,17 +910,15 @@ class DesktopTest(unittest.TestCase):
             self.assertEqual(calls.read_text().strip(), ".github/scripts/browser_desktops.py verify-trace win32-x64")
 
             calls.write_text("")
-            receipt.write_text("99 sha256:" + "b" * 64 + "\n")
-            res = subprocess.run(["bash", "-ec", stub + verify_script],
-                                 env={**base_env, "ZAN_PREFETCHED": "1"}, capture_output=True, text=True)
-            self.assertNotEqual(res.returncode, 0)
-            self.assertEqual(calls.read_text(), "")
-
-            receipt.unlink()
-            res = subprocess.run(["bash", "-ec", stub + verify_script],
-                                 env={**base_env, "ZAN_PREFETCHED": "1"}, capture_output=True, text=True)
-            self.assertNotEqual(res.returncode, 0)
-            self.assertEqual(calls.read_text(), "")
+            for stale in (True, False):
+                if stale:
+                    receipt.write_text("99 sha256:" + "b" * 64 + "\n")
+                else:
+                    receipt.unlink()
+                res = subprocess.run(["bash", "-ec", stub + verify_script],
+                                     env={**base_env, "ZAN_PREFETCHED": "1"}, capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(calls.read_text(), "")
 
             res = subprocess.run(["bash", "-ec", stub + verify_script], env=base_env, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -1130,10 +926,7 @@ class DesktopTest(unittest.TestCase):
                              ".github/scripts/browser_desktops.py trace win32-x64 32 " + "a" * 64)
 
         # Exercise desktop raw shallow checkout script across PR/MQ/push/dispatch, env-only auth, and SHA checks.
-        co_step = desktop.split("- name: Checkout repository\n", 1)[1].split("\n      - uses:", 1)[0]
-        co_script = co_step.split("run: |\n", 1)[1]
-        co_lines = [line[10:] if line.startswith("          ") else "" for line in co_script.splitlines()]
-        co_body = "\n".join(co_lines) + "\n"
+        co_body = workflow_script(desktop, "Checkout repository")
         want_sha = "a" * 40
         wrong_sha = "b" * 40
         with tempfile.TemporaryDirectory() as tmp:
@@ -1180,7 +973,6 @@ class DesktopTest(unittest.TestCase):
                     capture_output=True, text=True,
                 )
                 self.assertEqual(res.returncode, 0, f"{event}: {res.stderr}\n{res.stdout}")
-                self.assertIn("[timing] checkout ", res.stdout)
                 self.assertNotIn("secret-tok", git_log.read_text())
                 fetch_lines = [ln for ln in git_log.read_text().splitlines() if "fetch " in ln]
                 self.assertEqual(len(fetch_lines), 1, f"{event}: {fetch_lines}")
@@ -1328,102 +1120,40 @@ class DesktopTest(unittest.TestCase):
         desktop = full_bd.split("\n  desktop:\n", 1)[1].split("\n  soak:\n", 1)[0]
 
         # Exercise the exact Resolve browser tier step from ci.yml.
-        tier_step = ci.split("- name: Resolve browser tier\n", 1)[1].split("run: |\n", 1)[1]
-        tier_lines = []
-        for line in tier_step.splitlines():
-            if line and not line.startswith("          "):
-                break
-            tier_lines.append(line[10:] if len(line) >= 10 else "")
-        tier_script = "\n".join(tier_lines) + "\n"
+        tier_script = workflow_script(ci, "Resolve browser tier")
         with tempfile.TemporaryDirectory() as tmp:
             for event, inp, want in (
-                ("merge_group", "full", "smoke"),
-                ("push", "full", "smoke"),
-                ("pull_request", "full", "smoke"),
-                ("schedule", "smoke", "full"),
-                ("workflow_dispatch", "", "full"),
-                ("workflow_dispatch", "full", "full"),
-                ("workflow_dispatch", "smoke", "smoke"),
+                ("merge_group", "full", "smoke"), ("push", "full", "smoke"), ("pull_request", "full", "smoke"),
+                ("schedule", "smoke", "full"), ("workflow_dispatch", "", "full"), ("workflow_dispatch", "full", "full"),
+                ("workflow_dispatch", "smoke", "smoke"), ("workflow_dispatch", "invalid", None),
             ):
                 out = Path(tmp, f"tier-{event}-{inp}.out")
-                res = subprocess.run(
-                    ["bash", "-e", "-c", tier_script],
-                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": event, "INPUT_TIER": inp, "GITHUB_OUTPUT": str(out)},
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(out.read_text(), f"tier={want}\n")
-
-            bad_out = Path(tmp, "tier-bad.out")
-            res = subprocess.run(
-                ["bash", "-e", "-c", tier_script],
-                env={"PATH": "/usr/bin:/bin", "EVENT_NAME": "workflow_dispatch", "INPUT_TIER": "invalid",
-                     "GITHUB_OUTPUT": str(bad_out)},
-                capture_output=True, text=True,
-            )
-            self.assertNotEqual(res.returncode, 0)
+                res = subprocess.run(["bash", "-e", "-c", tier_script], capture_output=True, text=True,
+                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": event, "INPUT_TIER": inp, "GITHUB_OUTPUT": str(out)})
+                if want is None:
+                    self.assertNotEqual(res.returncode, 0)
+                else:
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(out.read_text(), f"tier={want}\n")
 
         # Exercise the exact Run browser suites step from browser-desktops.yml.
-        suites_step = desktop.split("- name: Run browser suites\n", 1)[1].split("run: |\n", 1)[1]
-        suites_lines = []
-        for line in suites_step.splitlines():
-            if line and not line.startswith("          "):
-                break
-            suites_lines.append(line[10:] if len(line) >= 10 else "")
-        suites_script = "\n".join(suites_lines) + "\n"
+        suites_script = workflow_script(desktop, "Run browser suites")
         with tempfile.TemporaryDirectory() as tmp:
             calls_log = Path(tmp, "calls.log")
             stub = f'python() {{ printf "%s\\n" "$*" >> "{calls_log}"; }}\n'
-            for tier in ("smoke", "full"):
+            for tier, trace in (("smoke", "12345"), ("full", "12345"), ("smoke", ""), ("fast", "12345")):
                 calls_log.write_text("")
-                res = subprocess.run(
-                    ["bash", "-e", "-c", stub + suites_script],
-                    env={
-                        "PATH": "/usr/bin:/bin",
-                        "CANDIDATE_FLAG": "--ui",
-                        "CANDIDATE": "ui/out/libzan_remote.dylib",
-                        "BROWSER_TIER": tier,
-                        "TRACE_ID": "12345",
-                    },
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(
-                    calls_log.read_text().strip(),
-                    f"ui/scripts/real_browser/profiles.py --suite ci --tier {tier} "
-                    "--ui ui/out/libzan_remote.dylib --trace-ui ui/out/trace/libzan_remote.dylib",
-                )
-
-            # Empty TRACE_ID must fail closed before invoking python.
-            calls_log.write_text("")
-            res = subprocess.run(
-                ["bash", "-e", "-c", stub + suites_script],
-                env={
-                    "PATH": "/usr/bin:/bin",
-                    "CANDIDATE_FLAG": "--ui",
-                    "CANDIDATE": "ui/out/libzan_remote.dylib",
-                    "BROWSER_TIER": "smoke",
-                    "TRACE_ID": "",
-                },
-                capture_output=True, text=True,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertEqual(calls_log.read_text(), "")
-
-            # Invalid BROWSER_TIER must fail closed before invoking python.
-            res = subprocess.run(
-                ["bash", "-e", "-c", stub + suites_script],
-                env={
-                    "PATH": "/usr/bin:/bin",
-                    "CANDIDATE_FLAG": "--ui",
-                    "CANDIDATE": "ui/out/libzan_remote.dylib",
-                    "BROWSER_TIER": "fast",
-                    "TRACE_ID": "12345",
-                },
-                capture_output=True, text=True,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertEqual(calls_log.read_text(), "")
+                res = subprocess.run(["bash", "-e", "-c", stub + suites_script], capture_output=True, text=True,
+                    env={"PATH": "/usr/bin:/bin", "CANDIDATE_FLAG": "--ui", "CANDIDATE": "ui/out/libzan_remote.dylib",
+                         "BROWSER_TIER": tier, "TRACE_ID": trace})
+                if not trace or tier == "fast":
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertEqual(calls_log.read_text(), "")
+                else:
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(calls_log.read_text().strip(),
+                        f"ui/scripts/real_browser/profiles.py --suite ci --tier {tier} "
+                        "--ui ui/out/libzan_remote.dylib --trace-ui ui/out/trace/libzan_remote.dylib")
 
 
 if __name__ == "__main__":

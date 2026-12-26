@@ -189,23 +189,13 @@ test("default maxCrossEngineBases=3 skips the 4th cross-engine base and respects
 
 test("--rollout-percent sets rolloutPercent in both signed manifests, defaults to 100, and rejects values outside 1-100", (t) => {
   const manifests = (result) => ["manifest.json", "latest.json"].map((f) => JSON.parse(fs.readFileSync(path.join(result.tmp, f), "utf8")).rolloutPercent);
-  const byDefault = publish(t, "ok");
-  publishedLatestLast(byDefault);
-  assert.deepEqual(manifests(byDefault), [100, 100]);
-  for (const [flags, expected] of [[["--rollout-percent", "10"], 10], [["--rollout-percent=1"], 1], [["--rollout-percent", "100"], 100]]) {
+  for (const [flags, expected] of [[[], 100], [["--rollout-percent", "10"], 10], [["--rollout-percent=1"], 1], [["--rollout-percent", "100"], 100]]) {
     const staged = publish(t, "ok", flags);
     publishedLatestLast(staged);
     assert.deepEqual(manifests(staged), [expected, expected]);
   }
-  for (const badArgs of [
-    ["--rollout-percent", "0"],
-    ["--rollout-percent", "101"],
-    ["--rollout-percent", "-1"],
-    ["--rollout-percent", "1.5"],
-    ["--rollout-percent", "abc"],
-    ["--rollout-percent="],
-    ["--rollout-percent"],
-  ]) {
+  for (const badArgs of [...["0", "101", "-1", "1.5", "abc"].map(n => ["--rollout-percent", n]),
+                         ["--rollout-percent="], ["--rollout-percent"]]) {
     failedBeforeLatest(publish(t, "ok", badArgs), /Invalid rolloutPercent/);
   }
 });
@@ -281,19 +271,13 @@ test("release.yml refuses a bad rollout_percent in resolve-version, by the rule 
   assert.ok(check.index < yml.indexOf('REUSE_ID=""'), "the check is the first thing resolve-version does");
   assert.match(yml, /INPUT_ROLLOUT_PERCENT: \$\{\{ inputs\.rollout_percent \|\| '100' \}\}/);
   const workflow = new RegExp(check[1]);
-  const accepts = (raw) => {
-    try {
-      return parseRolloutPercent(raw);
-    } catch {
-      return null;
-    }
-  };
-  for (let n = -1; n <= 101; n += 1) {
-    assert.equal(workflow.test(String(n)), accepts(String(n)) !== null, `rollout_percent ${n}`);
+  for (let n = 1; n <= 100; n++) {
+    assert.ok(workflow.test(String(n)), String(n));
+    assert.equal(parseRolloutPercent(String(n)), n);
   }
-  for (const bad of ["", " ", "abc", "1.5", "1e1", "+5", "0x10", "50%", "5 0", "1000"]) {
-    assert.equal(workflow.test(bad), false, `workflow refuses ${JSON.stringify(bad)}`);
-    assert.equal(accepts(bad), null, `publisher refuses ${JSON.stringify(bad)}`);
+  for (const bad of ["-1", "0", "101", "", " ", "abc", "1.5", "1e1", "+5", "0x10", "50%", "5 0", "1000"]) {
+    assert.equal(workflow.test(bad), false, JSON.stringify(bad));
+    assert.throws(() => parseRolloutPercent(bad), /Invalid rolloutPercent/);
   }
   // Stricter than the publisher on spelling only: it never lets through what the publisher would refuse.
   for (const spelled of ["050", " 50", "50 "]) assert.equal(workflow.test(spelled), false, JSON.stringify(spelled));
@@ -444,41 +428,29 @@ function winDeltaBases(result) {
     JSON.parse(fs.readFileSync(path.join(result.tmp, filename), "utf8")).platforms["win32-x64"].deltas.map((d) => d.fromVersion));
 }
 
-test("a win32-x64 delta only per-user installs take (under 4/5 of the zip, not of Setup.exe) is published, and not for the drill", (t) => {
-  const { result, summary } = publishWithSummary(t, "win-delta-over-setup");
-  assertPublishedDeltas(result, ["0.3.8", "0.3.7", "0.3.6"]);
-  assert.deepEqual(summary.deltaOutcomes, { "darwin-arm64": allBases("published"), "win32-x64": allBases("published-not-for-drill") });
-});
-
-test("a delta over 4/5 of the archive is left out as too-large", (t) => {
-  const { result, summary } = publishWithSummary(t, "win-delta-too-large");
-  assert.deepEqual(winDeltaBases(result), [[], []]);
-  assert.deepEqual(summary.deltaOutcomes, { "darwin-arm64": allBases("published"), "win32-x64": allBases("too-large") });
-});
-
-test("a delta that could not be built is recorded as failed, apart from one left out on purpose", (t) => {
-  const { result, summary } = publishWithSummary(t, "win-delta-fail");
-  assert.match(result.stderr, /::warning::Delta generation failed for win32-x64 from 0\.3\.8: .*fixture: delta tool crashed/);
-  assert.deepEqual(winDeltaBases(result), [["0.3.7", "0.3.6"], ["0.3.7", "0.3.6"]]);
-  assert.deepEqual(summary.deltaOutcomes, {
-    "darwin-arm64": allBases("published"),
-    "win32-x64": { "0.3.8": "failed", "0.3.7": "published", "0.3.6": "published" },
-  });
-});
-
-for (const [scenario, reported] of [["win-delta-size-missing", "undefined"], ["win-delta-size-zero", "0"], ["win-delta-size-text", '"1"']]) {
-  test(`a delta whose tool output has DeltaSize ${reported} is recorded as failed, not too-large`, (t) => {
+for (const [scenario, outcome] of [
+  ["win-delta-over-setup", "published-not-for-drill"], ["win-delta-too-large", "too-large"],
+  ["legacy-win-layout", "layout-change"],
+]) {
+  test(scenario + " reports " + outcome, (t) => {
     const { result, summary } = publishWithSummary(t, scenario);
-    assert.ok(result.stderr.includes(`::warning::Delta generation failed for win32-x64 from 0.3.8: the delta tool reported DeltaSize ${reported}`), result.stderr);
-    assert.deepEqual(winDeltaBases(result), [["0.3.7", "0.3.6"], ["0.3.7", "0.3.6"]]);
-    assert.deepEqual(summary.deltaOutcomes["win32-x64"], { "0.3.8": "failed", "0.3.7": "published", "0.3.6": "published" });
+    if (outcome === "published-not-for-drill") assertPublishedDeltas(result, ["0.3.8", "0.3.7", "0.3.6"]);
+    else assert.deepEqual(winDeltaBases(result), [[], []]);
+    assert.deepEqual(summary.deltaOutcomes, { "darwin-arm64": allBases("published"), "win32-x64": allBases(outcome) });
   });
 }
 
-test("a base on another Windows install layout is recorded as layout-change", (t) => {
-  const { summary } = publishWithSummary(t, "legacy-win-layout");
-  assert.deepEqual(summary.deltaOutcomes, { "darwin-arm64": allBases("published"), "win32-x64": allBases("layout-change") });
-});
+for (const [scenario, reported] of [["win-delta-fail"], ["win-delta-size-missing", "undefined"],
+                                    ["win-delta-size-zero", "0"], ["win-delta-size-text", '"1"']]) {
+  test(scenario + " reports a failed delta and keeps the other bases", (t) => {
+    const { result, summary } = publishWithSummary(t, scenario);
+    if (reported) assert.ok(result.stderr.includes(`::warning::Delta generation failed for win32-x64 from 0.3.8: the delta tool reported DeltaSize ${reported}`), result.stderr);
+    else assert.match(result.stderr, /::warning::Delta generation failed for win32-x64 from 0\.3\.8: .*fixture: delta tool crashed/);
+    assert.deepEqual(winDeltaBases(result), [["0.3.7", "0.3.6"], ["0.3.7", "0.3.6"]]);
+    assert.deepEqual(summary.deltaOutcomes, { "darwin-arm64": allBases("published"),
+      "win32-x64": { "0.3.8": "failed", "0.3.7": "published", "0.3.6": "published" } });
+  });
+}
 
 test("wrangler is pinned to an exact version and never receives ZAN_UPDATE_SIGNING_KEY", (t) => {
   const pubSrc = fs.readFileSync(entry, "utf8");

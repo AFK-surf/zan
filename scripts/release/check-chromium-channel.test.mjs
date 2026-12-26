@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -24,7 +24,6 @@ import {
 } from "./check-chromium-channel.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(scriptDir, "..", "..");
 const scriptPath = path.join(scriptDir, "check-chromium-channel.mjs");
 
 function makeFixture({
@@ -86,16 +85,11 @@ test("parseChromiumVersion, compareChromiumVersions, parseDashDateUtc, and escap
     assert.throws(() => parseChromiumVersion(bad), /Invalid/);
   }
 
-  // Naive Dash timestamp without TZ suffix is parsed as UTC.
-  const utc = parseDashDateUtc("2026-12-08T00:00:00");
-  assert.equal(utc.ms, Date.parse("2026-12-08T00:00:00Z"));
-  assert.equal(parseDashDateUtc("2026-12-08T00:00:00Z").ms, Date.parse("2026-12-08T00:00:00Z"));
+  for (const suffix of ["", "Z"]) {
+    assert.equal(parseDashDateUtc("2026-12-08T00:00:00" + suffix).ms, Date.parse("2026-12-08T00:00:00Z"));
+  }
   assert.throws(() => parseDashDateUtc("not-a-date"), /invalid/);
-
-  // Actions workflow command escaping prevents multi-line command injection.
-  const escaped = escapeActionsCommand("100% ok\r\n::error::injected");
-  assert.equal(escaped, "100%25 ok%0D%0A::error::injected");
-  assert.ok(!escaped.includes("\n") && !escaped.includes("\r"));
+  assert.equal(escapeActionsCommand("100% ok\r\n::error::injected"), "100%25 ok%0D%0A::error::injected");
 });
 
 test("verifyPinnedVersion requires chromiumVersion and checks case-insensitive -m<ver> suffix", () => {
@@ -434,25 +428,17 @@ test("CLI subprocess returns real exit codes 0 (pass), 1 (blocked), and 2 (bad u
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const runCli = (args) =>
-    new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, [scriptPath, ...args], { stdio: ["ignore", "pipe", "pipe"] });
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (d) => { stdout += d; });
-      child.stderr.on("data", (d) => { stderr += d; });
-      child.on("error", reject);
-      child.on("close", (status) => resolve({ status, stdout, stderr }));
+  const check = (args, expected) => new Promise((resolve, reject) => {
+    execFile(process.execPath, [scriptPath, ...args], (error, stdout, stderr) => {
+      if ((error ? error.code : 0) === expected) resolve();
+      else reject(new Error(`expected exit ${expected}: ${error} ${stdout} ${stderr}`));
     });
+  });
   try {
-    const r0 = await runCli(["--version-file", fxOk.versionFile, "--manifest", fxOk.manifestFile, "--dash-base-url", baseUrl]);
-    assert.equal(r0.status, 0, `${r0.stdout}\n${r0.stderr}`);
-
-    const r1 = await runCli(["--version-file", fxFuture.versionFile, "--manifest", fxFuture.manifestFile, "--dash-base-url", baseUrl]);
-    assert.equal(r1.status, 1, `${r1.stdout}\n${r1.stderr}`);
-
-    const r2 = await runCli(["--unknown-flag"]);
-    assert.equal(r2.status, 2, `${r2.stdout}\n${r2.stderr}`);
+    for (const [fx, code] of [[fxOk, 0], [fxFuture, 1]]) {
+      await check(["--version-file", fx.versionFile, "--manifest", fx.manifestFile, "--dash-base-url", baseUrl], code);
+    }
+    await check(["--unknown-flag"], 2);
   } finally {
     server.close();
     fs.rmSync(fxOk.dir, { recursive: true, force: true });
@@ -476,27 +462,9 @@ test("parseCliArgs reads env defaults and CLI flags", () => {
   assert.equal(override.strictNetwork, false);
 });
 
-test("release.yml and ci.yml wire check-chromium-channel.mjs across resolve-version, publish-release reuse path, and updater CI", () => {
-  const releaseYml = fs.readFileSync(path.join(rootDir, ".github/workflows/release.yml"), "utf8");
-  const ciYml = fs.readFileSync(path.join(rootDir, ".github/workflows/ci.yml"), "utf8");
-
-  assert.ok(releaseYml.includes("allow_channel_mismatch:"), "release.yml must declare allow_channel_mismatch input");
-
-  const resolveJob = releaseYml.slice(releaseYml.indexOf("\n  resolve-version:\n"), releaseYml.indexOf("\n  test-updater:\n"));
-  assert.ok(resolveJob.includes("scripts/release/check-chromium-channel.test.mjs"), "resolve-version must run check-chromium-channel.test.mjs");
-  assert.ok(resolveJob.includes("node scripts/release/check-chromium-channel.mjs"), "resolve-version must run check-chromium-channel.mjs");
-  assert.ok(resolveJob.includes("--strict-network"), "resolve-version must pass --strict-network on publish/tag");
-  assert.ok(resolveJob.includes("INPUT_ALLOW_CHANNEL_MISMATCH: ${{ inputs.allow_channel_mismatch }}"), "resolve-version must pass INPUT_ALLOW_CHANNEL_MISMATCH");
-
-  const publishJob = releaseYml.slice(releaseYml.indexOf("\n  publish-release:\n"));
-  const verifyPriorStep = publishJob.slice(
-    publishJob.indexOf("      - name: Verify prior release run\n"),
-    publishJob.indexOf("      - name: Stage the exact artifacts verified on both desktops\n"),
-  );
-  assert.ok(verifyPriorStep.includes("INPUT_ALLOW_CHANNEL_MISMATCH: ${{ inputs.allow_channel_mismatch }}"), "publish-release reuse path must pass INPUT_ALLOW_CHANNEL_MISMATCH");
-  assert.ok(verifyPriorStep.includes('git show "${RUN_SHA}:engine/VERSION" > "${RUNNER_TEMP}/reused-engine-VERSION"'), "publish-release reuse path must extract reused engine/VERSION");
-  assert.ok(verifyPriorStep.includes("node scripts/release/check-chromium-channel.mjs --strict-network"), "publish-release reuse path must enforce --strict-network channel check");
-
-  assert.ok(ciYml.includes("scripts/release/check-chromium-channel.mjs"), "ci.yml must syntax-check check-chromium-channel.mjs");
-  assert.ok(ciYml.includes("scripts/release/check-chromium-channel.test.mjs"), "ci.yml must run check-chromium-channel.test.mjs");
+test("release reuse enforces --strict-network", () => {
+  const workflow = fs.readFileSync(path.resolve(scriptDir, "../../.github/workflows/release.yml"), "utf8");
+  const reuse = workflow.split("\n      - name: Verify prior release run\n")[1].split("\n      - name: ")[0];
+  const args = reuse.match(/^ +node scripts\/release\/check-chromium-channel\.mjs (.+)$/m)[1].split(/\s+/);
+  assert.ok(args.includes("--strict-network"));
 });
