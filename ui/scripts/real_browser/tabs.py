@@ -174,9 +174,10 @@ def check_tabs(browser, until):
     def row_y(label):
         return browser.desktop.row_point(browser.control(label, control_type="Button"))[1]
 
-    upper, lower = sorted((control, title), key=row_y)
-    browser.desktop.drag(browser.desktop.row_point(browser.control(lower, control_type="Button")),
-                         browser.desktop.row_point(browser.control(upper, control_type="Button"), .22))
+    rows = {label: settled_tab_row(browser, until, label, pinned=False) for label in (title, control)}
+    upper, lower = sorted((control, title), key=lambda label: browser.desktop.row_point(rows[label])[1])
+    browser.desktop.drag(browser.desktop.row_point(rows[lower]),
+                         browser.desktop.row_point(rows[upper], .22))
     until("drag changed the order of both tab rows", lambda: row_y(lower) < row_y(upper), browser.proc)
     if set(targets()) != {baseline, target}:
         raise AssertionError("Tab identities changed on drag")

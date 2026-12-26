@@ -147,7 +147,8 @@ run_expect_fail "existing-tag-mismatch" "${C1}" "${C2}" "v0.4.8" "refs/heads/mai
 # Seed baseline files on a clean branch rooted at C2 so each red/green case is tested in isolation.
 git -C "${REPO}" checkout -q -b surf-base "${C2}"
 mkdir -p "${REPO}/.github/workflows" "${REPO}/.github/scripts" "${REPO}/.github/actions/setup-linux-pion" \
-  "${REPO}/scripts/release" "${REPO}/updater/src" "${REPO}/ui" "${REPO}/installer" "${REPO}/docs"
+  "${REPO}/scripts/release" "${REPO}/updater/src" "${REPO}/ui/packages/zan_shell/src" \
+  "${REPO}/installer/ui/src" "${REPO}/site/public/changelog" "${REPO}/docs"
 printf 'name: Release Zan\n' > "${REPO}/.github/workflows/release.yml"
 printf 'console.log("publish");\n' > "${REPO}/scripts/release/publish-r2-release.mjs"
 printf 'console.log("test");\n' > "${REPO}/scripts/release/publish-r2-release.test.mjs"
@@ -155,7 +156,10 @@ printf 'export const state = 1;\n' > "${REPO}/scripts/release/r2-state.mjs"
 printf 'export const s3 = 1;\n' > "${REPO}/scripts/release/r2-s3.mjs"
 printf 'export const winPion = 1;\n' > "${REPO}/scripts/release/win-pion-build.mjs"
 printf 'fn main() {}\n' > "${REPO}/updater/src/main.pion"
+printf 'fn main() {}\n' > "${REPO}/ui/packages/zan_shell/src/main.pion"
+printf 'fn main() {}\n' > "${REPO}/installer/ui/src/main.pion"
 printf '# Changelog\n' > "${REPO}/CHANGELOG.md"
+printf '<html></html>\n' > "${REPO}/site/public/changelog/index.html"
 printf '#!/usr/bin/env bash\n' > "${REPO}/.github/scripts/verify-reuse-run-sha.sh"
 printf '#!/usr/bin/env bash\n' > "${REPO}/.github/scripts/fetch-prebuilt-pion.sh"
 printf '#!/usr/bin/env bash\n' > "${REPO}/.github/scripts/classify-ci-changes.sh"
@@ -191,12 +195,17 @@ test_surface_case fail "r2-state" "scripts/release/r2-state.mjs" $'export const 
 test_surface_case fail "r2-s3" "scripts/release/r2-s3.mjs" $'export const s3 = 2;\n'
 test_surface_case fail "win-pion-build" "scripts/release/win-pion-build.mjs" $'export const winPion = 2;\n'
 test_surface_case fail "updater" "updater/src/main.pion" $'fn main() { 1 }\n'
+test_surface_case fail "ui-packages" "ui/packages/zan_shell/src/main.pion" $'fn main() { 1 }\n'
+test_surface_case fail "installer" "installer/ui/src/main.pion" $'fn main() { 1 }\n'
 test_surface_case fail "changelog" "CHANGELOG.md" $'# Changelog\n- v0.4.9\n'
+test_surface_case fail "site-changelog" "site/public/changelog/index.html" $'<html>v0.4.9</html>\n'
 test_surface_case fail "verify-script" ".github/scripts/verify-reuse-run-sha.sh" $'#!/usr/bin/env bash\n# changed\n'
 test_surface_case fail "fetch-prebuilt-pion" ".github/scripts/fetch-prebuilt-pion.sh" $'#!/usr/bin/env bash\n# changed\n'
 test_surface_case fail "setup-linux-pion" ".github/actions/setup-linux-pion/action.yml" $'name: setup-linux-pion\n# changed\n'
 test_surface_case fail "ui-pion-rev" "ui/deps.env" $'PION_REV=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nINVAR_REV=2222222222222222222222222222222222222222\n'
 test_surface_case fail "ui-pion-rev-override-last-line" "ui/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\nPION_REV=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n'
+test_surface_case fail "ui-invar-rev" "ui/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=cccccccccccccccccccccccccccccccccccccccc\n'
+test_surface_case fail "ui-invar-rev-override-last-line" "ui/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\nINVAR_REV=dddddddddddddddddddddddddddddddddddddddd\n'
 
 # Red case: pure rename moving a file out of updater/ must be caught (--no-renames)
 git -C "${REPO}" checkout -q -B "surf-updater-rename" "${S0}"
@@ -208,7 +217,7 @@ run_expect_fail "surface-red-updater-rename" "${S0}" "${RENAME_SHA}" "v0.4.9" "r
 
 # Green cases: non-release-execution changes MUST NOT be falsely blocked
 test_surface_case pass "classify-ci" ".github/scripts/classify-ci-changes.sh" $'#!/usr/bin/env bash\n# unrelated ci change\n'
-test_surface_case pass "ui-invar-rev" "ui/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=cccccccccccccccccccccccccccccccccccccccc\n'
+test_surface_case pass "ui-deps-comment-only" "ui/deps.env" $'# comment only\nPION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\n'
 test_surface_case pass "test-mjs" "scripts/release/publish-r2-release.test.mjs" $'console.log("test2");\n'
 
 git -C "${REPO}" checkout -q main
