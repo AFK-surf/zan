@@ -30,7 +30,11 @@ void PlaceDrmInvarViewPlatform(void* native_parent_view,
     return;
   }
   const UINT dpi = ::GetDpiForWindow(parent);
-  const DrmInvarPixelRect px = DrmDipToWinPixels(bounds, dpi);
+  RECT client{};
+  const bool has_client = ::GetClientRect(parent, &client) != 0;
+  const DrmInvarPixelRect px = DrmDipToWinPixels(
+      bounds, dpi, has_client ? static_cast<int>(client.right) : 0,
+      has_client ? static_cast<int>(client.bottom) : 0);
   HWND flyout = visible ? reinterpret_cast<HWND>(
                               ::GetPropW(parent, kDrmWinFlyoutSidebarProp))
                         : nullptr;

@@ -50,6 +50,10 @@ std::optional<std::string> SerializeDrmInvarCommand(uint64_t generation,
                                                     std::string_view url,
                                                     double number);
 
+std::optional<std::string> SerializeDrmInvarCornerRadii(
+    uint64_t generation,
+    const DrmCornerRadii& radii);
+
 std::optional<std::string> SerializeDrmInvarReadCookiesForUrl(
     uint64_t generation,
     uint64_t req_id,

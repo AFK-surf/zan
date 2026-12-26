@@ -211,9 +211,20 @@ struct DrmInvarOpen {
   std::string partition;
   bool persistent = false;
   int corner_radius_dip = 0;
+  DrmCornerRadii corner_radii_dip{};
   bool initially_muted = false;
   bool report_cookies = false;
   std::vector<DrmCookieRecord> cookies;
+
+  constexpr DrmCornerRadii EffectiveCornerRadii() const {
+    if (!corner_radii_dip.IsEmpty()) {
+      return corner_radii_dip;
+    }
+    if (corner_radius_dip > 0) {
+      return DrmCornerRadii::Uniform(static_cast<float>(corner_radius_dip));
+    }
+    return DrmCornerRadii{};
+  }
 };
 
 enum class DrmInvarCommand {
@@ -269,6 +280,15 @@ class DrmInvarSurface {
                        DrmInvarCommand command,
                        std::string_view url,
                        double number) = 0;
+  // Updates per-corner visual radii (DIP, clockwise from top-left). Default
+  // forwards uniform radii (or 0 for asymmetric radii) via `kCornerRadius` so
+  // legacy fake surfaces keep working unchanged.
+  virtual void SetCornerRadii(uint64_t generation,
+                              const DrmCornerRadii& radii) {
+    const double fallback =
+        radii.IsUniform() ? static_cast<double>(radii.top_left) : 0.0;
+    Command(generation, DrmInvarCommand::kCornerRadius, {}, fallback);
+  }
   // Initial-cookie reconciliation steps, each tagged with `generation` and a
   // monotonic `req_id`. Reads are scoped to `url` (only the cookies the store
   // would send to that first page) so no other site's cookies in the same
@@ -367,6 +387,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
       dropped_partition_ = std::move(partition.name);
     }
     open.corner_radius_dip = bounds_.corner_radius_dip;
+    open.corner_radii_dip = bounds_.EffectiveCornerRadii();
     open.initially_muted = muted_;
     open.report_cookies =
         ReportsCookies() && params.storage.allow_cookie_writeback_to_profile;
@@ -415,16 +436,17 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     if (!attached() || !IsAlive() || bounds == bounds_) {
       return;
     }
-    const bool corner_changed =
-        bounds.corner_radius_dip != bounds_.corner_radius_dip;
+    const DrmCornerRadii prev_corners = bounds_.EffectiveCornerRadii();
+    const DrmCornerRadii next_corners = bounds.EffectiveCornerRadii();
+    const bool corner_changed = next_corners != prev_corners;
     bounds_ = bounds;
     if (pending_open_) {
       pending_open_->corner_radius_dip = bounds_.corner_radius_dip;
+      pending_open_->corner_radii_dip = next_corners;
     }
     surface_->Place(bounds_, visible_);
     if (corner_changed && open_sent_) {
-      surface_->Command(generation_, DrmInvarCommand::kCornerRadius, {},
-                        static_cast<double>(bounds_.corner_radius_dip));
+      surface_->SetCornerRadii(generation_, next_corners);
     }
   }
 

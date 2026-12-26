@@ -103,7 +103,7 @@ index 70eb3d5ac8ebd51ad55ac97076afc61a8798c748..168c2f07d65575e2778a686677e26d94
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b20947fc26f44706a3b4df90002a410837e7c235 100644
+index bac0151e6196b9606e0fd5ddd58e67f81aea6662..3ca9c21f9a3347c63cb28d6849c6e421a2ddd35c 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -2,8 +2,18 @@
@@ -463,7 +463,19 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b20947fc26f44706a3b4df90002a4108
  }
  
  bool BrowserView::CanActivate() const {
-@@ -4566,19 +4733,22 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
+@@ -4290,8 +4457,11 @@ void BrowserView::OnWidgetActivationChanged(views::Widget* widget,
+ 
+ void BrowserView::OnWidgetBoundsChanged(views::Widget* widget,
+                                         const gfx::Rect& new_bounds) {
+   TryNotifyWindowBoundsChanged(new_bounds);
++#if BUILDFLAG(IS_WIN)
++  zan::NotifyDrmTabBoundsChanged(browser_->GetTabStripModel());
++#endif
+ }
+ 
+ void BrowserView::OnWindowBeginUserBoundsChange() {
+   if (interactive_resize_in_progress_) {
+@@ -4566,19 +4736,22 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
    // skipped.
    // If activity indicators or a permission request chip is visible, it must be
    // in the first position in the pane traversal order to be easily accessible
@@ -489,7 +501,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b20947fc26f44706a3b4df90002a4108
      panes->push_back(horizontal_tab_strip_region_view_);
    }
    if (vertical_tab_strip_region_view_) {
-@@ -4636,8 +4806,23 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
+@@ -4636,8 +4809,23 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
        return false;
      }
    }
@@ -513,7 +525,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b20947fc26f44706a3b4df90002a4108
  }
  
  bool BrowserView::RotatePaneFocusFromView(views::View* focused_view,
-@@ -4884,8 +5069,30 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
+@@ -4884,8 +5072,30 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
                   : HTCAPTION;
      }
    }
@@ -544,7 +556,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b20947fc26f44706a3b4df90002a4108
    // otherwise within the bounds of this view, the point is considered to be
    // within the client area.
    gfx::Rect bounds_from_toolbar_top = bounds();
-@@ -4981,12 +5188,62 @@ void BrowserView::Layout(PassKey) {
+@@ -4981,12 +5191,62 @@ void BrowserView::Layout(PassKey) {
      did_first_layout_while_top_controls_are_sliding_ = false;
    }
  
@@ -608,7 +620,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b20947fc26f44706a3b4df90002a4108
    if (omnibox::IsWebUIOmniboxInBrowserViewEnabled()) {
      // When the WebUI Omnibox is embedded directly in the `BrowserView` (instead
      // of being a separate popup widget), its layout depends on the position of
-@@ -5221,11 +5478,44 @@ void BrowserView::AddedToWidget() {
+@@ -5221,11 +5481,44 @@ void BrowserView::AddedToWidget() {
    layout_views.side_panel = side_panel_;
    layout_views.top_container_separator = top_container_separator_;
    // LINT.ThenChange(//chrome/browser/ui/views/frame/layout/browser_view_layout.h:BrowserViewLayoutViews)
@@ -655,7 +667,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b20947fc26f44706a3b4df90002a4108
    EnsureFocusOrder();
  
    // At this point a ToolbarButtonProvider must have been set. It is set only
-@@ -5365,8 +5655,93 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
+@@ -5365,8 +5658,93 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
      return true;
    }
  #endif
@@ -749,7 +761,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b20947fc26f44706a3b4df90002a4108
    // Though AcceleratorManager should not send unknown |accelerator| to us, it's
    // still possible the command cannot be executed now.
    if (!FindCommandIdForAccelerator(accelerator, &command_id)) {
-@@ -5415,9 +5790,9 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
+@@ -5415,9 +5793,9 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
    if (!GetWidget() || GetWidget()->IsClosed()) {
      return;
    }
@@ -760,7 +772,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b20947fc26f44706a3b4df90002a4108
      // even if the tabstrip isn't currently visible so they're in the right
      // state when it returns.
      tab_strip_view()->UpdateLoadingAnimations(timestamp -
-@@ -5817,16 +6192,104 @@ void BrowserView::LoadAccelerators() {
+@@ -5817,16 +6195,104 @@ void BrowserView::LoadAccelerators() {
        }
      }
  #endif

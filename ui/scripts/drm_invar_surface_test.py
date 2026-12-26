@@ -257,6 +257,7 @@ struct FakeRuntime {
   std::string attached_kind;
   int next_surface_id = 7;
   int attach_ex_calls = 0;
+  int32_t last_clear_bg = -1;
   int detach_calls = 0;
   int last_detached_id = 0;
   bool fail_attach_ex = false;
@@ -294,11 +295,12 @@ FakeRuntime* g_rt = nullptr;
 
 int32_t FakeAttachEx(const char* kind,
                      uint32_t kind_len,
-                     int32_t /*clear_bg*/,
+                     int32_t clear_bg,
                      int32_t /*flags*/,
                      const ZanInvarHostVtable* host,
                      void* host_ctx) {
   ++g_rt->attach_ex_calls;
+  g_rt->last_clear_bg = clear_bg;
   g_rt->attached_kind.assign(kind, kind_len);
   g_rt->host_vtable = *host;
   g_rt->host_ctx = host_ctx;
@@ -602,6 +604,7 @@ void TestMixedVersionAndRollback() {
     RecordingDelegate del;
     CHECK(!host->Attach(parent, MakeParams(true), &del));
     CHECK(rt.attach_ex_calls == 1);
+    CHECK(rt.last_clear_bg == 1);
     CHECK(rt.platform_attach_calls == 1);
     CHECK(rt.platform_detach_calls == 1);
     CHECK(rt.detach_calls == 1);
@@ -1474,6 +1477,80 @@ void TestPrepareShowSurfaceIntegration() {
   }
 }
 
+void TestSameDipResizeAndPerCornerRadii() {
+  base::SequencedTaskRunner runner;
+  base::SequencedTaskRunner::SetCurrentForTest(&runner);
+  void* parent = reinterpret_cast<void*>(static_cast<uintptr_t>(0x5678));
+
+  FakeRuntime rt;
+  InitRuntime(rt);
+  auto host = zan::CreateZanDrmInvarContainerHost(
+      zan::DrmContainerBackend::kWebView2, 0);
+  RecordingDelegate del;
+
+  zan::DrmContainerCreateParams params = MakeParams(false);
+  params.bounds = zan::DrmContainerBounds{};
+  params.bounds.x = 248;
+  params.bounds.y = 8;
+  params.bounds.width = 1170;
+  params.bounds.height = 918;
+  params.bounds.device_scale_factor = 1.5f;
+  params.bounds.root_width_dip = 1426;
+  params.bounds.root_height_dip = 934;
+  params.bounds.client_width_px = 2139;
+  params.bounds.client_height_px = 1400;
+  params.bounds.corner_radii_dip = zan::DrmCornerRadii{0.0f, 0.0f, 6.0f, 6.0f};
+  params.bounds.corner_radius_dip = 0;
+
+  CHECK(host->Attach(parent, params, &del));
+  CHECK(rt.last_clear_bg == 1);
+  // Open payload MUST carry per-corner `cornerRadii: [0, 0, 6, 6]` and legacy `cornerRadius: 0`.
+  CHECK(!rt.pushed_jsons.empty());
+  CHECK(rt.pushed_jsons.back().find("\"cornerRadii\":[0.0,0.0,6.0,6.0]") !=
+            std::string::npos ||
+        rt.pushed_jsons.back().find("\"cornerRadii\":[0,0,6,6]") !=
+            std::string::npos);
+
+  const int places_before = rt.platform_place_calls;
+  // Same-DIP continuous resize via window-level OnWidgetBoundsChanged without
+  // extra Layout(): 1400 -> 1401 -> 1400 px @ 150% (identical DIP & root=934).
+  // Every step MUST trigger re-placement and land bottom at 1388 -> 1389 -> 1388.
+  {
+    const auto px0 = zan::DrmDipToWinPixels(params.bounds, 144);
+    CHECK(px0.y + px0.height == 1388);
+  }
+  zan::DrmContainerBounds resized = params.bounds;
+  resized.client_height_px = 1401;
+  host->SetBounds(resized);
+  CHECK(rt.platform_place_calls == places_before + 1);
+  CHECK(rt.last_place_bounds.client_height_px == 1401);
+  {
+    const auto px1 = zan::DrmDipToWinPixels(rt.last_place_bounds, 144);
+    CHECK(px1.y + px1.height == 1389);
+  }
+  zan::DrmContainerBounds reverted = resized;
+  reverted.client_height_px = 1400;
+  host->SetBounds(reverted);
+  CHECK(rt.platform_place_calls == places_before + 2);
+  CHECK(rt.last_place_bounds.client_height_px == 1400);
+  {
+    const auto px2 = zan::DrmDipToWinPixels(rt.last_place_bounds, 144);
+    CHECK(px2.y + px2.height == 1388);
+  }
+
+  // Transitioning out of split view to uniform 10 DIP sends per-corner update.
+  const size_t pushed_before = rt.pushed_jsons.size();
+  zan::DrmContainerBounds single = resized;
+  single.corner_radii_dip = zan::DrmCornerRadii::Uniform(10.0f);
+  single.corner_radius_dip = 10;
+  host->SetBounds(single);
+  CHECK(rt.pushed_jsons.size() == pushed_before + 1);
+  CHECK(rt.pushed_jsons.back().find("\"op\":\"corner\"") != std::string::npos);
+  CHECK(rt.pushed_jsons.back().find("\"radii\":[10") != std::string::npos);
+
+  host->DetachAndDestroy();
+}
+
 int main() {
   TestPolicyMath();
   TestMixedVersionAndRollback();
@@ -1483,6 +1560,7 @@ int main() {
   TestCommandForwarding();
   TestWireRejectFailsOpenInsteadOfHanging();
   TestPrepareShowSurfaceIntegration();
+  TestSameDipResizeAndPerCornerRadii();
   std::cout << "DRM_INVAR_SURFACE_PASS checks=" << g_checks << "\n";
   return 0;
 }

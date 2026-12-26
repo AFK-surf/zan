@@ -62,6 +62,13 @@
 #include "chrome/browser/ui/zan/zan_drm_webview_host.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #elif BUILDFLAG(IS_WIN)
+#include <windows.h>
+
+#include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/views/frame/contents_web_view.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
+#include "chrome/browser/ui/zan/zan_invar_split_header.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/win/hwnd_util.h"
 #endif
@@ -666,12 +673,70 @@ DrmContainerBounds ZanDrmTabHelper::GetDrmContainerBounds() {
   bounds.width = rect.width();
   bounds.height = rect.height();
 #if BUILDFLAG(IS_WIN)
-  auto* widget = views::Widget::GetWidgetForNativeWindow(
-      web_contents()->GetTopLevelNativeWindow());
+  gfx::NativeWindow top_window = web_contents()->GetTopLevelNativeWindow();
+  auto* widget = views::Widget::GetWidgetForNativeWindow(top_window);
   if (!widget) return DrmContainerBounds{};
-  const gfx::Rect client = widget->GetClientAreaBoundsInScreen();
-  bounds.x = rect.x() - client.x();
-  bounds.y = rect.y() - client.y();
+  BrowserView* browser_view =
+      BrowserView::GetBrowserViewForNativeWindow(top_window);
+  ContentsWebView* hosting_web_view = nullptr;
+  bool is_in_split = false;
+  if (browser_view) {
+    const auto visible_views = browser_view->GetAllVisibleContentsWebViews();
+    is_in_split = visible_views.size() > 1;
+    for (ContentsWebView* wv : visible_views) {
+      if (wv && wv->web_contents() == web_contents()) {
+        hosting_web_view = wv;
+        break;
+      }
+    }
+  }
+  if (hosting_web_view) {
+    const gfx::Rect dip_bounds = hosting_web_view->ConvertRectToWidget(
+        hosting_web_view->GetLocalBounds());
+    bounds.x = dip_bounds.x();
+    bounds.y = dip_bounds.y();
+    bounds.width = dip_bounds.width();
+    bounds.height = dip_bounds.height();
+  } else {
+    const gfx::Rect client = widget->GetClientAreaBoundsInScreen();
+    bounds.x = rect.x() - client.x();
+    bounds.y = rect.y() - client.y();
+  }
+  if (const views::View* root_view = widget->GetRootView()) {
+    const gfx::Rect root_bounds = root_view->GetLocalBounds();
+    bounds.root_width_dip = root_bounds.width();
+    bounds.root_height_dip = root_bounds.height();
+  }
+  if (HWND hwnd = views::HWNDForWidget(widget)) {
+    RECT client_rect{};
+    if (::GetClientRect(hwnd, &client_rect) != 0) {
+      bounds.client_width_px = static_cast<int>(client_rect.right);
+      bounds.client_height_px = static_cast<int>(client_rect.bottom);
+    }
+  }
+  const bool is_fullscreen = widget->IsFullscreen();
+  const views::View* pane_container =
+      (is_in_split && hosting_web_view) ? hosting_web_view->parent() : nullptr;
+  const bool has_split_header =
+      pane_container && SplitHeaderHeight(pane_container) > 0;
+  const float split_radius =
+      pane_container ? SplitHeaderCornerRadiusDip(pane_container) : 0.0f;
+  const DrmCornerRadii corners = ComputeDrmContainerCornersDip(
+      DrmCornerRadiusInput{
+          .is_windows = true,
+          .shell_enabled = IsShellEnabled(),
+          .is_normal_type = browser_view && browser_view->GetIsNormalType(),
+          .is_fullscreen = is_fullscreen,
+          .is_in_split = is_in_split,
+          .has_split_header = has_split_header,
+          .inset_card_radius_dip = kZanInsetCornerRadius,
+          .split_pane_radius_dip = split_radius,
+      });
+  bounds.corner_radii_dip = corners;
+  bounds.corner_radius_dip =
+      corners.IsUniform()
+          ? detail::ClampRoundToInt(static_cast<double>(corners.top_left))
+          : 0;
 #endif
   if (display::Screen* screen = display::Screen::Get()) {
     bounds.device_scale_factor =

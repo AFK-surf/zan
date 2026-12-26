@@ -92,7 +92,7 @@ bool ZanDrmInvarSurface::Create(void* native_parent_view) {
   const int32_t id = loader->attach_ex()(
       kDrmInvarSurfaceKind.data(),
       static_cast<uint32_t>(kDrmInvarSurfaceKind.size()),
-      /*clear_bg=*/0,
+      /*clear_bg=*/kDrmInvarSurfaceClearBg,
       /*flags=*/0,
       &kHost,
       this);
@@ -313,6 +313,11 @@ void ZanDrmInvarSurface::Command(uint64_t generation,
     return;
   }
   PushJson(SerializeDrmInvarCommand(generation, command, url, number));
+}
+
+void ZanDrmInvarSurface::SetCornerRadii(uint64_t generation,
+                                        const DrmCornerRadii& radii) {
+  PushJson(SerializeDrmInvarCornerRadii(generation, radii));
 }
 
 void ZanDrmInvarSurface::ReadCookiesForUrl(uint64_t generation,
