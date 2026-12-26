@@ -23,8 +23,16 @@ import { inferPrevEngineVersion } from "../../engine/scripts/build-mac-host.mjs"
 import { inferPrevWinEngineVersion, loadReleaseConfig, resourceNames } from "../../engine/scripts/gcp-win-release.mjs";
 import { resolveR2UploadAuth, uploadEngineFilesWithWrangler } from "../../engine/scripts/upload-engine-r2.mjs";
 import { detectGitHubRepoSlug, isEngineInputPath } from "./check-changelog-drift.mjs";
+import {
+  formatEngineFreeze,
+  isVersionCutFreeze,
+  parseEngineFreeze,
+  updateEngineFreezeAllowlist,
+} from "./engine-freeze.mjs";
 import { requirePionc } from "./pionc-resolve.mjs";
 import { parseRolloutPercent } from "./r2-state.mjs";
+
+export { formatEngineFreeze, isVersionCutFreeze, parseEngineFreeze, updateEngineFreezeAllowlist };
 
 export const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 export const DEFAULT_MIN_FREE_GIB = 40;
@@ -801,13 +809,9 @@ function assertSyncedWithRemoteMain(repo, run, env) {
   return headSha;
 }
 
-export function isVersionCutFreeze(currentFreeze, version) {
-  const normalized = String(currentFreeze || "").trim();
-  const expected = `Cutting Zan ${version} hosts`;
-  if (normalized === expected) return true;
-  if (!normalized.startsWith(expected)) return false;
-  return normalized.slice(expected.length).trimStart().startsWith(";");
-}
+const PRIORITY_TITLE_RE = /\[(P[01])\]/gi;
+const PRIORITY_LABEL_RE = /^(?:\[?(P[01])\]?|priority[:/-](P[01]))$/i;
+const OPEN_ISSUES_LIMIT = 200;
 
 function checkHumanGcloudAuth(run, env = process.env, { checkToken = true } = {}) {
   for (const key of FORBIDDEN_GCLOUD_ENV_VARS) {
@@ -1216,6 +1220,73 @@ async function tryReuseVerifiedSnippet({
   return { manifestPath: promotedPath, snippet, headChecks, reused: true, recoveredFromStaging: true, backfilled: missing.map((m) => m.url) };
 }
 
+export function classifyPriorityIssues(issues) {
+  const p0 = [];
+  const p1 = [];
+  for (const issue of issues || []) {
+    if (!issue || typeof issue !== "object") continue;
+    const title = String(issue.title || "");
+    const rawLabels = Array.isArray(issue.labels) ? issue.labels : [];
+    const labels = rawLabels
+      .map((l) => (typeof l === "string" ? l : String(l?.name || "")))
+      .filter(Boolean);
+    let priority = "";
+    for (const m of title.matchAll(PRIORITY_TITLE_RE)) {
+      const tag = m[1].toUpperCase();
+      if (tag === "P0") {
+        priority = "P0";
+        break;
+      }
+      if (tag === "P1") priority = "P1";
+    }
+    if (priority !== "P0") {
+      for (const label of labels) {
+        const lm = PRIORITY_LABEL_RE.exec(label.trim());
+        if (!lm) continue;
+        const tag = (lm[1] || lm[2] || "").toUpperCase();
+        if (tag === "P0") {
+          priority = "P0";
+          break;
+        }
+        if (tag === "P1") priority = "P1";
+      }
+    }
+    if (!priority) continue;
+    const item = {
+      number: issue.number,
+      priority,
+      title,
+      labels,
+      url: String(issue.url || ""),
+    };
+    if (priority === "P0") p0.push(item);
+    else p1.push(item);
+  }
+  const byNumber = (a, b) => Number(a.number || 0) - Number(b.number || 0);
+  p0.sort(byNumber);
+  p1.sort(byNumber);
+  return { p0, p1, total: p0.length + p1.length };
+}
+
+function listOpenPriorityIssues(repo, run, env = process.env, explicitSlug = "") {
+  const slug = explicitSlug || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
+  const raw = run(
+    "gh",
+    ["issue", "list", "--repo", slug, "--state", "open", "--limit", String(OPEN_ISSUES_LIMIT), "--json", "number,title,labels,url"],
+    { cwd: repo, env },
+  );
+  const parsed = JSON.parse(String(raw || "[]").trim() || "[]");
+  if (!Array.isArray(parsed)) {
+    throw new Error("Failed to list open GitHub issues: expected JSON array");
+  }
+  if (parsed.length >= OPEN_ISSUES_LIMIT) {
+    throw new Error(
+      `Open issue scan hit --limit ${OPEN_ISSUES_LIMIT} (truncated); inspect open [P0]/[P1] issues manually before cutting hosts`,
+    );
+  }
+  return classifyPriorityIssues(parsed);
+}
+
 export async function runPlan(opts, deps = {}) {
   const run = deps.run || defaultRun;
   const env = deps.env || process.env;
@@ -1226,6 +1297,7 @@ export async function runPlan(opts, deps = {}) {
   const drifts = computePlatformDrifts(repo, manifest, head, targetGnProfile);
   const { channel, blockedPlatforms, driftedPlatforms } = resolveChannel(drifts);
   const prs = classifyOpenPrs(listOpenPrs(repo, run, env, opts.githubRepo), ENGINE_INPUTS);
+  const openPriorityIssues = listOpenPriorityIssues(repo, run, env, opts.githubRepo);
   const nextVersion = bumpPatchVersion(manifest.appVersion || "0.0.0");
   const profileFlag = targetGnProfile && targetGnProfile !== "default" ? ` --gn-profile ${targetGnProfile}` : "";
 
@@ -1248,7 +1320,7 @@ export async function runPlan(opts, deps = {}) {
     command: "plan", repo, head,
     ...(targetGnProfile ? { gnProfile: targetGnProfile } : {}),
     currentAppVersion: manifest.appVersion, currentEngineVersion: manifest.engineVersion,
-    channel, blockedPlatforms, driftedPlatforms, platforms: drifts, prs, recommendedNextCommands,
+    channel, blockedPlatforms, driftedPlatforms, platforms: drifts, prs, openPriorityIssues, recommendedNextCommands,
   };
 }
 
@@ -2225,11 +2297,18 @@ export function parseCliArgs(argv) {
 
 function formatHuman(result) {
   if (result.command === "plan") {
+    const p0 = result.openPriorityIssues?.p0 || [];
+    const p1 = result.openPriorityIssues?.p1 || [];
+    const issueLines = [
+      `  Open P0/P1 issues: P0=${p0.length}, P1=${p1.length}`,
+      ...[...p0, ...p1].map((i) => `    - [${i.priority}] #${i.number}: ${i.title}${i.url ? ` (${i.url})` : ""}`),
+    ];
     return [
       `Release Plan (channel=${result.channel}, current=${result.currentAppVersion}, engine=${result.currentEngineVersion})`,
       `  darwin-arm64: ${result.platforms["darwin-arm64"].status} (${result.platforms["darwin-arm64"].drift.length} drift file(s))`,
       `  win32-x64:    ${result.platforms["win32-x64"].status} (${result.platforms["win32-x64"].drift.length} drift file(s))`,
       `  Open PRs: blocks_freeze=${result.prs.blocks_freeze.length}, release_critical=${result.prs.release_critical.length}, parallel_safe=${result.prs.parallel_safe.length}`,
+      ...issueLines,
       "  Next:", ...result.recommendedNextCommands.map((c) => `    ${c}`),
     ].join("\n");
   }

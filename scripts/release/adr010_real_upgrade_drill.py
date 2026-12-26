@@ -373,6 +373,34 @@ def validate_adr011_layout(
     }
 
 
+ZERO_UAC_SERVICE_MIN_VERSION = "0.5.29"
+UPDATE_INBOX_NAME_RE = re.compile(r"^ZanUpdateInbox-[0-9a-f]{32}$")
+
+
+def version_registers_update_service(version: str) -> bool:
+    """0.5.29+ fresh Setup and 0.5.29+ incremental machine-apply register/retain ZanUpdateService for 0-UAC updates."""
+    return compare_semver(version, ZERO_UAC_SERVICE_MIN_VERSION) >= 0
+
+
+def expect_service_after_adr011_upgrade(
+    *,
+    base_version: str,
+    target_version: str,
+    base_is_v2: bool = False,
+    full_fallback_observed: bool = False,
+) -> bool:
+    """Whether ZanUpdateService should be registered after upgrading base_version -> target_version.
+
+    - Legacy v2 handoff or full-installer fallback runs target_version Setup /S directly, so target_version >= 0.5.29 registers it.
+    - ADR-011 incremental machine-apply runs base_version's zan-updater.exe: only a 0.5.29+ base updater
+      registers/retains ZanUpdateService (e.g. 0.5.27 -> 0.5.29 runs <0.5.29 updater and leaves it absent;
+      0.5.29 -> 0.5.30+ runs 0.5.29+ updater and registers/retains it via machine_delta).
+    """
+    if base_is_v2 or full_fallback_observed:
+        return version_registers_update_service(target_version)
+    return version_registers_update_service(base_version) and version_registers_update_service(target_version)
+
+
 def validate_adr011_retirement(
     *,
     service_query_rc: int,
@@ -381,17 +409,52 @@ def validate_adr011_retirement(
     residual_inbox_dirs: list[str],
     task_query_stderr: str = "",
     residual_updater_stages: list[str] = (),
+    expect_service: bool = False,
 ) -> dict[str, Any]:
+    inbox_dirs = list(residual_inbox_dirs)
+    if expect_service:
+        service_err = (
+            f"{SERVICE_NAME} not registered (sc query rc={service_query_rc}, want 0)"
+            if service_query_rc != 0
+            else ""
+        )
+        valid_inbox_name = isinstance(update_inbox_reg_value, str) and bool(UPDATE_INBOX_NAME_RE.match(update_inbox_reg_value))
+        inbox_reg_err = (
+            f"HKLM UpdateInboxName missing or invalid (got {update_inbox_reg_value!r}, want ^ZanUpdateInbox-[0-9a-f]{{32}}$)"
+            if not valid_inbox_name
+            else ""
+        )
+        inbox_dir_err = (
+            f"ProgramData inbox dirs={inbox_dirs!r}, want exact match [{update_inbox_reg_value!r}]"
+            if valid_inbox_name and inbox_dirs != [update_inbox_reg_value]
+            else ""
+        )
+    else:
+        service_err = (
+            f"{SERVICE_NAME} still registered (sc query rc={service_query_rc}, want 1060)"
+            if service_query_rc != 1060
+            else ""
+        )
+        inbox_reg_err = (
+            f"HKLM UpdateInboxName still present: {update_inbox_reg_value!r}"
+            if update_inbox_reg_value is not None
+            else ""
+        )
+        inbox_dir_err = (
+            f"residual legacy ProgramData inbox dirs: {inbox_dirs}"
+            if inbox_dirs
+            else ""
+        )
     errors = [e for e in (
-        f"{SERVICE_NAME} still registered (sc query rc={service_query_rc}, want 1060)" if service_query_rc != 1060 else "",
+        service_err,
         f"{TASK_NAME} still registered or query failed (schtasks rc={task_query_rc}, stderr={task_query_stderr!r})" if not is_task_absent(task_query_rc, task_query_stderr) else "",
-        f"HKLM UpdateInboxName still present: {update_inbox_reg_value!r}" if update_inbox_reg_value is not None else "",
-        f"residual legacy ProgramData inbox dirs: {residual_inbox_dirs}" if residual_inbox_dirs else "",
+        inbox_reg_err,
+        inbox_dir_err,
         f"residual ProgramData/Zan/Updater stage/apply dirs: {list(residual_updater_stages)}" if residual_updater_stages else "",
     ) if e]
     return {
-        "ok": not errors, "serviceQueryRc": service_query_rc, "taskQueryRc": task_query_rc,
-        "updateInboxRegValue": update_inbox_reg_value, "residualInboxDirs": list(residual_inbox_dirs),
+        "ok": not errors, "expectService": expect_service, "serviceQueryRc": service_query_rc, "taskQueryRc": task_query_rc,
+        "updateInboxRegValue": update_inbox_reg_value, "residualInboxDirs": inbox_dirs,
         "residualUpdaterStages": list(residual_updater_stages), "errors": errors,
     }
 
@@ -401,6 +464,8 @@ def validate_windows_integration(
     expected_version: str,
     reg_state: dict[str, str | None],
     shortcuts: dict[str, str],
+    *,
+    expect_service: bool = False,
 ) -> dict[str, Any]:
     root_norm = _norm_win_path(str(install_root))
     want_launcher = f"{root_norm}\\zanlauncher.exe"
@@ -417,10 +482,18 @@ def validate_windows_integration(
     sm_zan = _norm_win_path(str(shortcuts.get("startMenuZan") or ""))
     desk_zan = _norm_win_path(str(shortcuts.get("desktopZan") or ""))
     sm_uninst = _norm_win_path(str(shortcuts.get("startMenuUninstall") or ""))
+    if expect_service:
+        inbox_err = (
+            f"HKLM UpdateInboxName must match ^ZanUpdateInbox-[0-9a-f]{{32}}$, got {inbox_val!r}"
+            if not (isinstance(inbox_val, str) and UPDATE_INBOX_NAME_RE.match(inbox_val))
+            else ""
+        )
+    else:
+        inbox_err = f"HKLM UpdateInboxName must be absent, got {inbox_val!r}" if inbox_val is not None else ""
     errors = [e for e in (
         f"HKLM DisplayVersion={disp_ver!r}, want {expected_version!r}" if disp_ver != expected_version else "",
         f"HKLM InstallLocation={inst_loc!r}, want {root_norm!r}" if inst_loc != root_norm else "",
-        f"HKLM UpdateInboxName must be absent, got {inbox_val!r}" if inbox_val is not None else "",
+        inbox_err,
         f"HKLM StartMenuInternet command={smi_cmd!r}, want {want_smi_cmd!r}" if smi_cmd != want_smi_cmd else "",
         f"HKLM ZanHTML command={html_cmd!r}, want {want_html_cmd!r}" if html_cmd != want_html_cmd else "",
         f"HKLM RegisteredApplications\\Zan={reg_app!r}, want {want_reg_app!r}" if reg_app != want_reg_app else "",
@@ -429,7 +502,7 @@ def validate_windows_integration(
         f"Start Menu Uninstall Zan.lnk target={sm_uninst!r}, want {want_uninst!r}" if sm_uninst != want_uninst else "",
         "integration target references legacy app-* directory" if any("app-" in v for v in (smi_cmd, html_cmd, sm_zan, desk_zan)) else "",
     ) if e]
-    return {"ok": not errors, "registry": reg_state, "shortcuts": shortcuts, "errors": errors}
+    return {"ok": not errors, "expectService": expect_service, "registry": reg_state, "shortcuts": shortcuts, "errors": errors}
 
 
 def validate_uninstall_zero_residue(
@@ -1411,7 +1484,7 @@ def _read_watermark_version(watermark_path: Path) -> str:
     return str(data.get("highWaterVersion", "")).strip() if isinstance(data, dict) else ""
 
 
-def _win_check_adr011_retirement(prog_data_parent: Path) -> dict[str, Any]:
+def _win_check_adr011_retirement(prog_data_parent: Path, *, expect_service: bool = False) -> dict[str, Any]:
     svc = subprocess.run(["sc.exe", "queryex", SERVICE_NAME], capture_output=True, text=True, timeout=15)
     tsk = subprocess.run(["schtasks.exe", "/Query", "/TN", TASK_NAME], capture_output=True, text=True, timeout=15)
     return validate_adr011_retirement(
@@ -1421,6 +1494,7 @@ def _win_check_adr011_retirement(prog_data_parent: Path) -> dict[str, Any]:
         update_inbox_reg_value=_win_reg_read_str(UNINSTALL_REG_PATH, "UpdateInboxName"),
         residual_inbox_dirs=_win_list_residual_inboxes(prog_data_parent),
         residual_updater_stages=_list_residual_updater_stages(prog_data_parent / "Zan" / "Updater"),
+        expect_service=expect_service,
     )
 
 
@@ -1451,10 +1525,16 @@ def _wait_for_service_removal(
     watermark_path: Path,
     pre_status_raw: str = "",
     timeout_s: float = 300.0,
+    expect_service: bool = False,
     runner=subprocess.run,
     sleep_fn=time.sleep,
 ) -> dict[str, Any]:
-    """Wait for legacy v0.5.14 ZanUpdateService to apply ADR-011 Setup, exit cleanly, and vanish from SCM (rc=1060)."""
+    """Wait for legacy v0.5.14 ZanUpdateService to apply ADR-011 Setup and exit cleanly.
+
+    When expect_service=False (< 0.5.29 targets), waits for the service to vanish from SCM (rc=1060).
+    When expect_service=True (0.5.29+ targets), Setup updates and retains ZanUpdateService in SCM,
+    so we wait for STOPPED with exit code 0 once watermark.json reaches target_version.
+    """
     status_path = install_root / "updater-status.json"
     seen_states: list[str] = []
     t0, deadline = time.monotonic(), time.monotonic() + timeout_s
@@ -1490,6 +1570,22 @@ def _wait_for_service_removal(
         _check_status_raw(read_text_tolerant(status_path), allow_unchanged=False)
         q = runner(["sc.exe", "queryex", SERVICE_NAME], capture_output=True, text=True, timeout=15)
         last_query = f"rc={q.returncode} {q.stdout.strip()} {q.stderr.strip()}"
+        if expect_service:
+            _req(q.returncode != 1060, f"{SERVICE_NAME} unexpectedly vanished from SCM during 0.5.29+ handoff: {last_query}")
+            if q.returncode == 0 and "STOPPED" in q.stdout:
+                _assert_stopped_exit_zero(q.stdout)
+                wm = _read_watermark_version(watermark_path)
+                if wm == target_version:
+                    _check_status_raw(read_text_tolerant(status_path), allow_unchanged=True)
+                    return {
+                        "scmRemoved": False,
+                        "serviceRetained": True,
+                        "seenStates": seen_states,
+                        "watermarkVersion": wm,
+                        "elapsedSeconds": round(time.monotonic() - t0, 2),
+                    }
+            sleep_fn(0.5)
+            continue
         if q.returncode == 1060:
             return _finalize_on_removed()
         if q.returncode == 0 and "STOPPED" in q.stdout:
@@ -1505,6 +1601,8 @@ def _wait_for_service_removal(
             break
         sleep_fn(0.5)
     pub = read_text_tolerant(status_path) or ""
+    if expect_service:
+        raise RuntimeError(f"v0.5.14 {SERVICE_NAME} did not reach STOPPED with watermark={target_version!r} within {timeout_s}s: {last_query}; seen={seen_states}; status={pub}")
     raise RuntimeError(f"v0.5.14 {SERVICE_NAME} did not exit and vanish from SCM within {timeout_s}s: {last_query}; seen={seen_states}; status={pub}")
 
 WAIT_OBJECT_0, WAIT_TIMEOUT, WAIT_FAILED = 0x00000000, 0x00000102, 0xFFFFFFFF
@@ -1951,6 +2049,11 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         else:
             base_layout_check = validate_adr011_layout(install_root, base_ver, _win_display_version(), require_shell_dll=True)
             _req(base_layout_check["ok"], f"Path 1: base ADR-011 layout failed: {base_layout_check['errors']}")
+            base_retire = _win_check_adr011_retirement(
+                prog_data.parent,
+                expect_service=version_registers_update_service(base_ver),
+            )
+            _req(base_retire["ok"], f"Path 1: base ADR-011 service/retirement check failed: {base_retire['errors']}")
             base_dacl = {}
             base_expected_rel = r"Application\chrome.exe"
 
@@ -2025,6 +2128,7 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
                 watermark_path=prog_data / "Updater" / "watermark.json",
                 pre_status_raw=pre_status_raw,
                 timeout_s=300.0,
+                expect_service=version_registers_update_service(target_ver),
             )
         else:
             handoff_mode = "adr011_delta_machine_apply"
@@ -2035,10 +2139,16 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
 
         adr011_layout = validate_adr011_layout(install_root, target_ver, _win_display_version(), require_shell_dll=True)
         _req(adr011_layout["ok"], f"Path 2: ADR-011 layout check failed: {adr011_layout['errors']}")
-        retirement = _win_check_adr011_retirement(prog_data.parent)
+        expect_service_p2 = expect_service_after_adr011_upgrade(
+            base_version=base_ver,
+            target_version=target_ver,
+            base_is_v2=base_is_v2,
+            full_fallback_observed=bool((handoff_detail.get("offer") or {}).get("fullFallbackObserved")),
+        )
+        retirement = _win_check_adr011_retirement(prog_data.parent, expect_service=expect_service_p2)
         _req(retirement["ok"], f"Path 2: ADR-011 service/task/inbox retirement failed: {retirement['errors']}")
         reg_state, shortcuts = _win_read_integration_state()
-        integration = validate_windows_integration(install_root, target_ver, reg_state, shortcuts)
+        integration = validate_windows_integration(install_root, target_ver, reg_state, shortcuts, expect_service=expect_service_p2)
         _req(integration["ok"], f"Path 2: Windows registry/shortcut integration failed: {integration['errors']}")
 
         installed_sigs = {
@@ -2075,7 +2185,7 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         after_app = resolve_expected_active_app(install_root, strict_current=True) or ""
         dg_chk = classify_downgrade_result(rc_dg, target_ver, after_ver, after_app, _win_display_version(), expected_app_dir="Application")
         post_dg_layout = validate_adr011_layout(install_root, target_ver, _win_display_version(), require_shell_dll=True)
-        post_dg_retire = _win_check_adr011_retirement(prog_data.parent)
+        post_dg_retire = _win_check_adr011_retirement(prog_data.parent, expect_service=expect_service_p2)
         _req(dg_chk["ok"] and post_dg_layout["ok"] and post_dg_retire["ok"], f"Path 3a: downgrade/layout/retirement check failed: {dg_chk['errors']} {post_dg_layout['errors']} {post_dg_retire['errors']}")
         img_dg, diff_p3 = launch_verify_close("Path 3a post-downgrade-refusal", r"Application\chrome.exe", baseline, strict=True)
         # Browser has exited: freeze the extension's chrome.storage.local files before the uninstall touches anything.

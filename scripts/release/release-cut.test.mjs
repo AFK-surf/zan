@@ -10,16 +10,21 @@ import { recordFor } from "../../engine/scripts/engine-build-id.mjs";
 import {
   PR_REDLINE_WORKFLOW_NAME,
   classifyOpenPrs,
+  classifyPriorityIssues,
   defaultRunAsync,
   discoverBaselines,
+  formatEngineFreeze,
+  isVersionCutFreeze,
   main,
   parseCliArgs,
+  parseEngineFreeze,
   rerunFreezeBlockedRedlines,
   runCutHosts,
   runPlan,
   runPrepare,
   runPublish,
   selectFailedRedlineRuns,
+  updateEngineFreezeAllowlist,
   verifyRemoteObjectIntegrity,
 } from "./release-cut.mjs";
 
@@ -234,6 +239,7 @@ describe("release-cut plan", () => {
             { number: 973, title: "style(sidebar): tighten padding", files: ["ui/packages/zan_shell/src/sidebar.pion"] },
           ]);
         }
+        if (cmd === "gh" && args[0] === "issue" && args[1] === "list") return "[]";
         throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
       };
 
@@ -258,6 +264,7 @@ describe("release-cut plan", () => {
 
       const run = (cmd, args) => {
         if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "issue" && args[1] === "list") return "[]";
         throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
       };
       const res = await runPlan({ repo: fx.repo }, { run });
@@ -273,6 +280,7 @@ describe("release-cut plan", () => {
     try {
       const run = (cmd, args) => {
         if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "issue" && args[1] === "list") return "[]";
         throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
       };
       const res = await runPlan({ repo: fx.repo }, { run });
@@ -3403,6 +3411,7 @@ describe("release-cut --gn-profile and --deadline-minutes", () => {
     try {
       const run = (cmd, args) => {
         if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "issue" && args[1] === "list") return "[]";
         throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
       };
 
@@ -3554,7 +3563,7 @@ describe("release-cut --gn-profile and --deadline-minutes", () => {
       // 1) plan without --gn-profile reports each platform's recorded profile with no gnProfile drift entry.
       const planRes = await runPlan(
         { repo: fx.repo },
-        { run: (cmd, args) => (cmd === "gh" && args[1] === "graphql" ? graphqlPrsResponse([]) : "") },
+        { run: (cmd, args) => (cmd === "gh" && args[1] === "graphql" ? graphqlPrsResponse([]) : cmd === "gh" && args[0] === "issue" ? "[]" : "") },
       );
       assert.equal(planRes.platforms["darwin-arm64"].gnProfile, "release");
       assert.equal(planRes.platforms["win32-x64"].gnProfile, "default");
@@ -3564,7 +3573,7 @@ describe("release-cut --gn-profile and --deadline-minutes", () => {
       // 2) plan with explicit --gn-profile default surfaces gnProfile release -> default drift on darwin-arm64.
       const downgradePlan = await runPlan(
         { repo: fx.repo, gnProfile: "default" },
-        { run: (cmd, args) => (cmd === "gh" && args[1] === "graphql" ? graphqlPrsResponse([]) : "") },
+        { run: (cmd, args) => (cmd === "gh" && args[1] === "graphql" ? graphqlPrsResponse([]) : cmd === "gh" && args[0] === "issue" ? "[]" : "") },
       );
       assert.equal(downgradePlan.platforms["darwin-arm64"].drift[0], "gnProfile release -> default");
       assert.equal(downgradePlan.platforms["darwin-arm64"].gnProfile, "default");
@@ -4544,6 +4553,110 @@ describe("release-cut 0.5.30 guardrails (freeze allow suffix, remote origin/main
       assert.equal(buildArgs[buildArgs.indexOf("--config") + 1], path.resolve(customCfgPath));
       assert.ok(cleanupArgs.includes("--cleanup"));
       assert.equal(cleanupArgs[cleanupArgs.indexOf("--config") + 1], path.resolve(customCfgPath));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("parseEngineFreeze / updateEngineFreezeAllowlist unify trailing '; allow=<nums>' syntax and preserve manual freeze reasons", () => {
+    assert.deepEqual(parseEngineFreeze(""), { raw: "", reason: "", allow: [] });
+    assert.deepEqual(parseEngineFreeze("Cutting Zan 0.5.30 hosts"), {
+      raw: "Cutting Zan 0.5.30 hosts",
+      reason: "Cutting Zan 0.5.30 hosts",
+      allow: [],
+    });
+    assert.deepEqual(parseEngineFreeze("Cutting Zan 0.5.30 hosts; ALLOW=1407, 1406, 1406"), {
+      raw: "Cutting Zan 0.5.30 hosts; ALLOW=1407, 1406, 1406",
+      reason: "Cutting Zan 0.5.30 hosts",
+      allow: ["1406", "1407"],
+    });
+    // Non-trailing prose containing allow= must NOT be parsed as allowlist.
+    assert.deepEqual(parseEngineFreeze("Manual freeze: do not allow=1406 yet"), {
+      raw: "Manual freeze: do not allow=1406 yet",
+      reason: "Manual freeze: do not allow=1406 yet",
+      allow: [],
+    });
+
+    // Adding/removing allow= PRs never clobbers a manual freeze reason.
+    const manual = "Manual hold: investigating Windows crash";
+    const withOne = updateEngineFreezeAllowlist(manual, { add: [1410] });
+    assert.equal(withOne, "Manual hold: investigating Windows crash; allow=1410");
+    const withTwo = updateEngineFreezeAllowlist(withOne, { add: ["1406", 1410] });
+    assert.equal(withTwo, "Manual hold: investigating Windows crash; allow=1406,1410");
+    const withOneLeft = updateEngineFreezeAllowlist(withTwo, { remove: [1410] });
+    assert.equal(withOneLeft, "Manual hold: investigating Windows crash; allow=1406");
+    const withNoneLeft = updateEngineFreezeAllowlist(withOneLeft, { remove: ["1406"] });
+    assert.equal(withNoneLeft, manual);
+
+    assert.equal(formatEngineFreeze("Cutting Zan 0.5.30 hosts", [1409, "1406"]), "Cutting Zan 0.5.30 hosts; allow=1406,1409");
+    assert.throws(() => formatEngineFreeze("", [1406]), /empty freeze reason/);
+    assert.throws(() => formatEngineFreeze("   ", [1406]), /empty freeze reason/);
+    assert.throws(() => updateEngineFreezeAllowlist("", { add: [1406] }), /without a base freeze reason/);
+    assert.throws(() => updateEngineFreezeAllowlist("   ", { add: [1406] }), /without a base freeze reason/);
+    assert.throws(() => updateEngineFreezeAllowlist("allow=1406", { remove: [1406] }), /without a base freeze reason/);
+    assert.throws(() => updateEngineFreezeAllowlist(manual, { add: ["not-a-pr"] }), /Invalid PR number/);
+    assert.throws(() => updateEngineFreezeAllowlist(manual, { remove: [0] }), /Invalid PR number/);
+
+    // isVersionCutFreeze matches exact version with optional trailing '; allow=...' and rejects manual notes.
+    assert.equal(isVersionCutFreeze("Cutting Zan 0.5.30 hosts", "0.5.30"), true);
+    assert.equal(isVersionCutFreeze("Cutting Zan 0.5.30 hosts; allow=1406,1407", "0.5.30"), true);
+    assert.equal(isVersionCutFreeze("Cutting Zan 0.5.30 hosts; manual hold", "0.5.30"), false);
+    assert.equal(isVersionCutFreeze("Cutting Zan 0.5.29 hosts; allow=1406", "0.5.30"), false);
+  });
+
+  it("runPlan scans open [P0]/[P1] issues via read-only gh issue list and surfaces them in JSON and human output", async () => {
+    const fx = createFixtureRepo({ driftMode: "none" });
+    try {
+      const seenIssueCmds = [];
+      const mockIssues = [
+        { number: 205, title: "[P1] Sidebar scroll jitter", labels: [], url: "https://github.com/AFK-surf/zan/issues/205" },
+        { number: 201, title: "[P0] Startup crash on Win11", labels: [{ name: "bug" }], url: "https://github.com/AFK-surf/zan/issues/201" },
+        { number: 203, title: "Updater retry fails", labels: [{ name: "P0" }], url: "https://github.com/AFK-surf/zan/issues/203" },
+        { number: 204, title: "Theme polish", labels: [{ name: "priority:P1" }], url: "https://github.com/AFK-surf/zan/issues/204" },
+        { number: 202, title: "[P2] Minor typo in docs", labels: [{ name: "docs" }], url: "https://github.com/AFK-surf/zan/issues/202" },
+      ];
+      const run = (cmd, args) => {
+        if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "issue" && args[1] === "list") {
+          seenIssueCmds.push(args);
+          return JSON.stringify(mockIssues);
+        }
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      };
+
+      const res = await runPlan({ repo: fx.repo }, { run });
+      assert.equal(seenIssueCmds.length, 1);
+      assert.ok(seenIssueCmds[0].includes("--state") && seenIssueCmds[0].includes("open"));
+      assert.equal(res.openPriorityIssues.total, 4);
+      assert.deepEqual(res.openPriorityIssues.p0.map((i) => i.number), [201, 203]);
+      assert.deepEqual(res.openPriorityIssues.p1.map((i) => i.number), [204, 205]);
+
+      const lines = [];
+      await main(["plan", "--repo", fx.repo], { run, log: (s) => lines.push(s) });
+      const text = lines.join("\n");
+      assert.match(text, /Open P0\/P1 issues: P0=2, P1=2/);
+      assert.match(text, /\[P0\] #201: \[P0\] Startup crash on Win11/);
+      assert.match(text, /\[P1\] #205: \[P1\] Sidebar scroll jitter/);
+      assert.doesNotMatch(text, /#202/);
+
+      // Direct unit check on classifyPriorityIssues
+      const classified = classifyPriorityIssues([
+        { number: 10, title: "[p0] lowercase tag", labels: [] },
+        { number: 11, title: "label wins", labels: ["P1"] },
+        { number: 12, title: "normal issue", labels: ["enhancement"] },
+      ]);
+      assert.deepEqual(classified.p0.map((i) => i.number), [10]);
+      assert.deepEqual(classified.p1.map((i) => i.number), [11]);
+      assert.equal(classified.total, 2);
+
+      // Truncation at --limit 200 fails closed (consistent with open PR pagination)
+      const fullPage = Array.from({ length: 200 }, (_, idx) => ({ number: idx + 1, title: `issue ${idx + 1}`, labels: [] }));
+      const runTruncIssues = (cmd, args) => {
+        if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") return graphqlPrsResponse([]);
+        if (cmd === "gh" && args[0] === "issue" && args[1] === "list") return JSON.stringify(fullPage);
+        throw new Error(`Unexpected: ${cmd} ${args.join(" ")}`);
+      };
+      await assert.rejects(() => runPlan({ repo: fx.repo }, { run: runTruncIssues }), /truncated/);
     } finally {
       fx.cleanup();
     }

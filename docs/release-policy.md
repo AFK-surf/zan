@@ -48,5 +48,5 @@ node scripts/release/release-cut.mjs prepare --version X.Y.Z --update-manifest
 node scripts/release/release-cut.mjs prepare --version X.Y.Z --dispatch-dry-run
 node scripts/release/release-cut.mjs publish --run-id <RUN_ID>
 # Only after owner approval of the signed dry run
-node scripts/release/release-cut.mjs publish --run-id <RUN_ID> --confirm-publish --revoke-gcloud
+node scripts/release/release-cut.mjs publish --run-id <RUN_ID> --confirm-publish
 ```

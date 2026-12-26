@@ -143,6 +143,80 @@ run_expect_pass "existing-tag-match" "${C1}" "${C2}" "v0.4.7" "refs/heads/main" 
 git -C "${REPO}" tag v0.4.8 "${C2}"
 run_expect_fail "existing-tag-mismatch" "${C1}" "${C2}" "v0.4.8" "refs/heads/main" "does not match existing tag"
 
+# 9b. Release execution surface diff guardrail between RUN_SHA and TARGET_SHA (HEAD)
+# Seed baseline files on a clean branch rooted at C2 so each red/green case is tested in isolation.
+git -C "${REPO}" checkout -q -b surf-base "${C2}"
+mkdir -p "${REPO}/.github/workflows" "${REPO}/.github/scripts" "${REPO}/.github/actions/setup-linux-pion" \
+  "${REPO}/scripts/release" "${REPO}/updater/src" "${REPO}/ui" "${REPO}/installer" "${REPO}/docs"
+printf 'name: Release Zan\n' > "${REPO}/.github/workflows/release.yml"
+printf 'console.log("publish");\n' > "${REPO}/scripts/release/publish-r2-release.mjs"
+printf 'console.log("test");\n' > "${REPO}/scripts/release/publish-r2-release.test.mjs"
+printf 'export const state = 1;\n' > "${REPO}/scripts/release/r2-state.mjs"
+printf 'export const s3 = 1;\n' > "${REPO}/scripts/release/r2-s3.mjs"
+printf 'export const winPion = 1;\n' > "${REPO}/scripts/release/win-pion-build.mjs"
+printf 'fn main() {}\n' > "${REPO}/updater/src/main.pion"
+printf '# Changelog\n' > "${REPO}/CHANGELOG.md"
+printf '#!/usr/bin/env bash\n' > "${REPO}/.github/scripts/verify-reuse-run-sha.sh"
+printf '#!/usr/bin/env bash\n' > "${REPO}/.github/scripts/fetch-prebuilt-pion.sh"
+printf '#!/usr/bin/env bash\n' > "${REPO}/.github/scripts/classify-ci-changes.sh"
+printf 'name: setup-linux-pion\n' > "${REPO}/.github/actions/setup-linux-pion/action.yml"
+printf 'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\n' > "${REPO}/ui/deps.env"
+printf 'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\n' > "${REPO}/installer/deps.env"
+git -C "${REPO}" add .
+git -C "${REPO}" commit -q -m "seed release execution surfaces"
+S0="$(git -C "${REPO}" rev-parse HEAD)"
+
+test_surface_case() {
+  local expect="$1"
+  local cname="$2"
+  local rel_path="$3"
+  local new_content="$4"
+  git -C "${REPO}" checkout -q -B "surf-${cname}" "${S0}"
+  printf '%s' "${new_content}" > "${REPO}/${rel_path}"
+  git -C "${REPO}" add "${rel_path}"
+  git -C "${REPO}" commit -q -m "mutate ${rel_path}"
+  local head_sha
+  head_sha="$(git -C "${REPO}" rev-parse HEAD)"
+  git -C "${REPO}" update-ref refs/remotes/origin/main "${head_sha}"
+  if [[ "${expect}" == "fail" ]]; then
+    run_expect_fail "surface-red-${cname}" "${S0}" "${head_sha}" "v0.4.9" "refs/heads/main" "release execution surface changed"
+  else
+    run_expect_pass "surface-green-${cname}" "${S0}" "${head_sha}" "v0.4.9" "refs/heads/main" "0.4.8" "159.0.2"
+  fi
+}
+
+# Red cases: critical release execution surfaces MUST fail-closed
+test_surface_case fail "release-yml" ".github/workflows/release.yml" $'name: Release Zan\n# changed\n'
+test_surface_case fail "publish-r2" "scripts/release/publish-r2-release.mjs" $'console.log("publish2");\n'
+test_surface_case fail "r2-state" "scripts/release/r2-state.mjs" $'export const state = 2;\n'
+test_surface_case fail "r2-s3" "scripts/release/r2-s3.mjs" $'export const s3 = 2;\n'
+test_surface_case fail "win-pion-build" "scripts/release/win-pion-build.mjs" $'export const winPion = 2;\n'
+test_surface_case fail "updater" "updater/src/main.pion" $'fn main() { 1 }\n'
+test_surface_case fail "changelog" "CHANGELOG.md" $'# Changelog\n- v0.4.9\n'
+test_surface_case fail "verify-script" ".github/scripts/verify-reuse-run-sha.sh" $'#!/usr/bin/env bash\n# changed\n'
+test_surface_case fail "fetch-prebuilt-pion" ".github/scripts/fetch-prebuilt-pion.sh" $'#!/usr/bin/env bash\n# changed\n'
+test_surface_case fail "setup-linux-pion" ".github/actions/setup-linux-pion/action.yml" $'name: setup-linux-pion\n# changed\n'
+test_surface_case fail "ui-pion-rev" "ui/deps.env" $'PION_REV=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nINVAR_REV=2222222222222222222222222222222222222222\n'
+test_surface_case fail "ui-pion-rev-override-last-line" "ui/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\nPION_REV=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n'
+test_surface_case fail "installer-pion-rev" "installer/deps.env" $'PION_REV=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nINVAR_REV=2222222222222222222222222222222222222222\n'
+
+# Red case: pure rename moving a file out of updater/ must be caught (--no-renames)
+git -C "${REPO}" checkout -q -B "surf-updater-rename" "${S0}"
+git -C "${REPO}" mv "updater/src/main.pion" "docs/moved-main.pion"
+git -C "${REPO}" commit -q -m "rename file out of updater/"
+RENAME_SHA="$(git -C "${REPO}" rev-parse HEAD)"
+git -C "${REPO}" update-ref refs/remotes/origin/main "${RENAME_SHA}"
+run_expect_fail "surface-red-updater-rename" "${S0}" "${RENAME_SHA}" "v0.4.9" "refs/heads/main" "release execution surface changed"
+
+# Green cases: non-release-execution changes MUST NOT be falsely blocked
+test_surface_case pass "classify-ci" ".github/scripts/classify-ci-changes.sh" $'#!/usr/bin/env bash\n# unrelated ci change\n'
+test_surface_case pass "ui-invar-rev" "ui/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=cccccccccccccccccccccccccccccccccccccccc\n'
+test_surface_case pass "installer-invar-rev" "installer/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=dddddddddddddddddddddddddddddddddddddddd\n'
+test_surface_case pass "test-mjs" "scripts/release/publish-r2-release.test.mjs" $'console.log("test2");\n'
+
+git -C "${REPO}" checkout -q main
+git -C "${REPO}" update-ref refs/remotes/origin/main "${C2}"
+
 # 10. Fail-closed artifact zip digest verification
 ZIP_FIXTURE="${WORK}/artifact.zip"
 printf 'fake-zip-bytes-for-digest-check\n' > "${ZIP_FIXTURE}"
