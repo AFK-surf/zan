@@ -974,6 +974,7 @@ def layout_cases(exe, lib):
         ("restart", layout.restart_case),
         ("fullscreen", layout.fullscreen_case),
         ("member", member_case),
+        ("private_right_pref_ignored", layout.private_right_pref_ignored_case),
     ):
         began = time.monotonic()
         print(f"Starting layout case: {name}", flush=True)

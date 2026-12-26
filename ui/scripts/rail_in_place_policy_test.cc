@@ -4,7 +4,6 @@
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_resize_policy.h"
-#include "chrome/browser/ui/zan/zan_top_toolbar_policy.h"
 
 int main() {
   using namespace zan;
@@ -826,22 +825,32 @@ int main() {
       false, /*host_cap=*/true, /*side_right=*/false, false));
 
   // O3/O4/O5/O7 (migrated from deleted `toolbar_preference_test.py`): when dev
-  // flag is OFF (`host_cap = false`), `setSidebarSide` is rejected, top toolbar
-  // is NOT forced visible even when stored pref is "right", `IsRailInPlaceActive`
-  // and `IsRightSideActive` are false, `shadowRoom` is 0, and `sidebarDocking`
-  // preserves legacy `docking_flyout` unchanged.
+  // flag is OFF (`sidebar_side_capable = false`), `setSidebarSide` is rejected,
+  // top toolbar is NOT forced visible even when stored pref is "right",
+  // `IsRailInPlaceActive` and `IsRightSideActive` are false, `shadowRoom` is 0,
+  // and `sidebarDocking` preserves legacy `docking_flyout` unchanged.
   static_assert(!ShouldAcceptSetSidebarSide(/*host_enabled=*/false, "left"));
   static_assert(!ShouldAcceptSetSidebarSide(/*host_enabled=*/false, "right"));
+  // O4: flag OFF (`sidebar_side_capable = false`) + stored pref "right" ->
+  // top toolbar NOT forced visible.
   static_assert(!IsEffectiveTopToolbarVisible(
-      /*pref_visible=*/false, /*invar_ui_enabled=*/true,
-      /*sidebar_right_active=*/false));
+      /*top_toolbar_pref=*/false, /*sidebar_side_capable=*/false,
+      /*sidebar_side_right=*/true));
+  // O5: flag ON (`sidebar_side_capable = true`), sidebar on left ->
+  // top toolbar NOT forced visible; sidebar on right -> forced visible.
+  static_assert(!IsEffectiveTopToolbarVisible(
+      /*top_toolbar_pref=*/false, /*sidebar_side_capable=*/true,
+      /*sidebar_side_right=*/false));
   static_assert(IsEffectiveTopToolbarVisible(
-      /*pref_visible=*/false, /*invar_ui_enabled=*/true,
-      /*sidebar_right_active=*/true));
+      /*top_toolbar_pref=*/false, /*sidebar_side_capable=*/true,
+      /*sidebar_side_right=*/true));
   static_assert(!IsRailInPlaceActive(
       /*host_enabled=*/false, true, true, false, false, true, true, true,
       true));
-  static_assert(!IsRightSideActive(/*rail_in_place_active=*/false, true));
+  static_assert(!IsRightSideActive(/*rail_in_place_active=*/false,
+                                   /*sidebar_side_right=*/true));
+  static_assert(!IsRightSideActive(/*rail_in_place_active=*/true,
+                                   /*sidebar_side_right=*/false));
   // S60/S61 + Ruling B (migrated from deleted `toolbar_preference_test.py`):
   // shadowRoom=40 & sidebarDocking=true while pinning/collapsing when active;
   // shadowRoom=0 & sidebarDocking follows legacy docking_flyout when inactive.
@@ -875,6 +884,96 @@ int main() {
   static_assert(ComputeRailInPlaceSidePanelClipStartDip(1280, true, 40) ==
                 1280);
   static_assert(ComputeRailInPlaceSidePanelClipStartDip(20, false, 40) == 0);
+
+  // Left-side default-on host gate / right-side dev-switch gate / escape switch
+  // (`--disable-zan-rail-in-place`) full 64-case truth table covering all 5
+  // release-readiness invariants:
+  //   (1) UI without bit25: inactive, railInPlaceV1=false, sidebarSideV1=false,
+  //       mount-time shadow-room hooks OFF regardless of switches.
+  //   (2) UI with bit25 + collapsed_pref=false + no dev switch: inactive
+  //       (even if stored pref says "right").
+  //   (3) UI with bit25 + collapsed_pref=true + no dev switch: left-side active,
+  //       right-side strictly OFF (even if stored pref says "right"),
+  //       railInPlaceV1=true, sidebarSideV1=false.
+  //   (4) `--disable-zan-rail-in-place`: everything OFF even if dev switch set.
+  //   (5) `--zan-rail-in-place-dev` (without disable): both left and right work.
+  for (bool invar_ui : {false, true}) {
+    for (bool dev_sw : {false, true}) {
+      for (bool disable_sw : {false, true}) {
+        const bool left_host =
+            IsRailInPlaceLeftHostEnabled(invar_ui, disable_sw);
+        const bool right_host =
+            IsRailInPlaceRightHostEnabled(invar_ui, dev_sw, disable_sw);
+        assert(left_host == (invar_ui && !disable_sw));
+        assert(right_host == (invar_ui && dev_sw && !disable_sw));
+        // Disable switch always overrides dev switch (Invariant 4).
+        if (disable_sw) {
+          assert(!left_host && !right_host);
+        }
+        // Without dev switch, right host is never enabled (Invariant 3).
+        if (!dev_sw) {
+          assert(!right_host);
+        }
+        for (bool ui_cap : {false, true}) {
+          const bool emit_rip = ShouldEmitRailInPlaceHostCap(left_host, ui_cap);
+          const bool emit_side =
+              ShouldEmitRightSideHostCap(right_host, ui_cap);
+          const bool install_hooks =
+              ShouldInstallRailInPlaceShadowRoomHooks(left_host, ui_cap);
+          assert(emit_rip == (left_host && ui_cap));
+          assert(emit_side == (right_host && ui_cap));
+          assert(install_hooks == (left_host && ui_cap));
+          // Invariant 1: UI without bit25 never emits caps or mounts hooks.
+          if (!ui_cap) {
+            assert(!emit_rip && !emit_side && !install_hooks);
+          }
+          for (bool collapsed_pref : {false, true}) {
+            for (bool right_pref : {false, true}) {
+              const bool eff_right =
+                  IsEffectiveRightSidePreferred(right_host, right_pref);
+              assert(eff_right == (right_host && right_pref));
+              const bool active = IsRailInPlaceActive(
+                  left_host, /*shell_enabled=*/invar_ui,
+                  /*is_normal_browser=*/true, /*is_member_browser=*/false,
+                  /*is_fullscreen=*/false, ui_cap,
+                  /*native_top_toolbar_active=*/true, collapsed_pref,
+                  eff_right);
+              const bool right_active = IsRightSideActive(active, eff_right);
+              // Invariant 1: no bit25 -> inactive regardless of switches/prefs.
+              if (!ui_cap) {
+                assert(!active && !right_active);
+              }
+              // Invariant 2: bit25 + pref false + no dev switch -> inactive
+              // even if stored pref is "right".
+              if (invar_ui && ui_cap && !collapsed_pref && !dev_sw &&
+                  !disable_sw) {
+                assert(!active && !right_active);
+              }
+              // Invariant 3: bit25 + pref true + no dev switch -> left active,
+              // right strictly inactive even if stored pref is "right".
+              if (invar_ui && ui_cap && collapsed_pref && !dev_sw &&
+                  !disable_sw) {
+                assert(active && !right_active);
+                assert(emit_rip && !emit_side);
+              }
+              // Invariant 4: disable switch -> completely inactive.
+              if (disable_sw) {
+                assert(!active && !right_active && !emit_rip && !emit_side &&
+                       !install_hooks);
+              }
+              // Invariant 5: dev switch (no disable) + bit25 -> left and right
+              // both work identically to post-#1428.
+              if (invar_ui && dev_sw && !disable_sw && ui_cap) {
+                assert(emit_rip && emit_side && install_hooks);
+                assert(active == (collapsed_pref || right_pref));
+                assert(right_active == right_pref);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 
   std::puts("RAIL_IN_PLACE_POLICY_OK");
   return 0;

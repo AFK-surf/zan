@@ -366,6 +366,22 @@ class DesktopInput:
         buttons = self.find(label, within=groups[0], buttons_only=True) if groups else []
         return buttons if win32gui.GetForegroundWindow() == window else []
 
+    def sidebar_on_left(self):
+        window = win32gui.GetForegroundWindow()
+        if not self._is_own_window(window):
+            return None
+        left, _, right, _ = win32gui.GetWindowRect(window)
+        if right <= left:
+            return None
+        groups = [el for root in self.foreground_roots(window)
+                  for el in root.descendants(title="Sidebar", control_type="Group") if el.is_visible()]
+        if len(groups) != 1 or win32gui.GetForegroundWindow() != window:
+            return None
+        rect = groups[0].rectangle()
+        if rect.right <= rect.left:
+            return None
+        return (rect.left + rect.right) < (left + right)
+
     def _is_own_window(self, hwnd):
         if not hwnd:
             return False

@@ -146,6 +146,7 @@ class ZanShellView : public views::View,
   int CollapsedRailWidthDip() const;
   bool HasRailInPlaceUiCap() const;
   bool IsRailInPlaceHostCapEnabled() const;
+  bool IsRightSideHostCapEnabled() const;
   bool IsRailInPlaceActive() const;
   bool IsRightSideActive() const;
   void SetLaidOutExpandedSurfaceWidthDip(int width_dip);
@@ -156,6 +157,7 @@ class ZanShellView : public views::View,
   int resting_gap_dip() const { return resting_gap_dip_; }
   void SetShadowRoomDip(int shadow_room_dip);
   int shadow_room_dip() const { return shadow_room_dip_; }
+  void EnsureShadowRoomTargeterInstalled();
 
   // views::ViewTargeterDelegate:
   bool DoesIntersectRect(const views::View* target,
@@ -312,6 +314,7 @@ class ZanShellView : public views::View,
   int laid_out_expanded_surface_width_dip_ = 0;
   int resting_gap_dip_ = 0;
   int shadow_room_dip_ = 0;
+  bool shadow_room_targeter_installed_ = false;
   base::RepeatingCallback<void(bool)> rail_transient_cb_;
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   bool last_fullscreen_ = false;

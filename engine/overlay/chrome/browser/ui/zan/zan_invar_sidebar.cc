@@ -2640,7 +2640,7 @@ bool ZanInvarSidebar::TopToolbarPreferredVisible(
 }
 
 void ZanInvarSidebar::ApplyTopToolbarPreference() {
-  const bool host_cap = shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled();
+  const bool host_cap = shell_view_ && shell_view_->IsRightSideHostCapEnabled();
   const bool side_right = IsSidebarSideRightPreferredForBrowser(browser_);
   if (browser_ &&
       ShouldCapturePrivateWindowTopToolbarPreference(
@@ -2706,7 +2706,7 @@ void ZanInvarSidebar::ApplyCollapsedIconRailPreference() {
       ParseSidebarSide(side_prefs->GetString(kSidebarSidePref)) ==
           SidebarSide::kRight;
   SetSidebarSideRightPreferredForBrowser(browser_, side_right);
-  if (shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled()) {
+  if (shell_view_ && shell_view_->IsRightSideHostCapEnabled()) {
     ApplyTopToolbarPreference();
   }
 }
@@ -3154,11 +3154,15 @@ bool ZanInvarSidebar::OnAddedToWidget() {
                << surface_id_;
     return false;
   }
+  const bool wrap_shadow_room_passthrough =
+      ShouldInstallRailInPlaceShadowRoomHooks(
+          IsRailInPlaceHostEnabled(),
+          shell_view_ && shell_view_->HasRailInPlaceUiCap());
   if (!AttachInvarNativeViewPlatform(
           host_view_, native_view,
           /*forward_browser_shortcuts=*/true,
           reinterpret_cast<uint64_t>(this),
-          /*wrap_shadow_room_passthrough=*/IsRailInPlaceDevEnabled())) {
+          wrap_shadow_room_passthrough)) {
     LOG(ERROR) << "[zan-invar] platform attach failed for sidebar surface "
                << surface_id_;
     return false;
@@ -5578,7 +5582,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       // to Left restores it.
       SetTopToolbarPreferredVisibleForBrowser(browser_, *visible);
       const bool effective = IsEffectiveTopToolbarVisible(
-          *visible, shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled(),
+          *visible, shell_view_ && shell_view_->IsRightSideHostCapEnabled(),
           IsSidebarSideRightPreferredForBrowser(browser_));
       ok = SetTopToolbarVisible(browser_, effective);
       PushSnapshot();
@@ -5700,7 +5704,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   if (method == "setSidebarSide") {
     const std::string* side = params.FindString("side");
     const bool host_enabled =
-        shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled();
+        shell_view_ && shell_view_->IsRightSideHostCapEnabled();
     if (!side || !ShouldAcceptSetSidebarSide(host_enabled, *side)) {
       Reply(reply_surface_id, req_id, false,
             base::Value(host_enabled ? "invalid_side" : "unsupported"));
@@ -11348,10 +11352,16 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("boostFloatingV1", true);
   caps.Set("spaceTipPopupV1", ZanSpaceTipWidget::IsAvailable());
   caps.Set("collapsedIconRailV1", true);
-  const bool rail_in_place_host_cap =
-      shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled();
-  caps.Set("railInPlaceV1", rail_in_place_host_cap);
-  caps.Set("sidebarSideV1", rail_in_place_host_cap);
+  const bool ui_rail_in_place_cap =
+      shell_view_ && shell_view_->HasRailInPlaceUiCap();
+  caps.Set("railInPlaceV1",
+           ShouldEmitRailInPlaceHostCap(
+               shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled(),
+               ui_rail_in_place_cap));
+  caps.Set("sidebarSideV1",
+           ShouldEmitRightSideHostCap(
+               shell_view_ && shell_view_->IsRightSideHostCapEnabled(),
+               ui_rail_in_place_cap));
   caps.Set("welcomeOverlayV1", true);
   snap.Set("hostCaps", std::move(caps));
   if (transient_dismiss_.dismiss_seq() > 0)

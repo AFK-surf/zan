@@ -87,6 +87,23 @@ class DesktopInput:
         after_window, after_frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
         return buttons if after_window == window and after_frontmost else []
 
+    def sidebar_on_left(self):
+        window, frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
+        if not window or not frontmost:
+            return None
+        groups = self.find("Sidebar", roots=[window], role="AXGroup")
+        if len(groups) != 1:
+            return None
+        try:
+            win_x, _, win_w, _ = self.bounds(window)
+            sb_x, _, sb_w, _ = self.bounds(groups[0])
+        except RuntimeError:
+            return None
+        after_window, after_frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
+        if after_window != window or not after_frontmost:
+            return None
+        return (sb_x + sb_w * .5) < (win_x + win_w * .5)
+
     def focused_address(self):
         window, frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
         if not window or not frontmost:

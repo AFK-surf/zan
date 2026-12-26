@@ -107,9 +107,6 @@ ZanShellView::ZanShellView(
       window_id_(base::NumberToString(browser->GetSessionID().id())) {
   SetID(kZanShellViewId);
   SetBackground(nullptr);
-  if (IsRailInPlaceDevEnabled()) {
-    SetEventTargeter(std::make_unique<views::ViewTargeter>(this));
-  }
   sidebar_push_slide_.SetSlideDuration(
       base::Milliseconds(kSidebarPushSlideMs));
   sidebar_push_slide_.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN);
@@ -868,29 +865,39 @@ bool ZanShellView::HasRailInPlaceUiCap() const {
 }
 
 bool ZanShellView::IsRailInPlaceHostCapEnabled() const {
+  return IsRailInPlaceHostEnabled();
+}
+
+bool ZanShellView::IsRightSideHostCapEnabled() const {
   return IsRailInPlaceDevEnabled();
 }
 
 bool ZanShellView::IsRailInPlaceActive() const {
-  // Short-circuit on the cheap command-line check first so hot paths (layout,
-  // mouse move) pay zero overhead when the dev switch is off.
-  if (!IsRailInPlaceHostCapEnabled()) {
+  // Short-circuit on the cheap host-enable and UI-capability checks first so
+  // hot paths (layout, mouse move) pay zero overhead when disabled or when the
+  // loaded UI library does not advertise bit 25.
+  if (!IsRailInPlaceHostCapEnabled() || !HasRailInPlaceUiCap()) {
     return false;
   }
+  const bool right_side_preferred = IsEffectiveRightSidePreferred(
+      IsRightSideHostCapEnabled(),
+      browser_ && IsSidebarSideRightPreferredForBrowser(browser_));
   return zan::IsRailInPlaceActive(
       /*host_enabled=*/true, IsShellEnabled(),
       browser_ && browser_->GetType() == BrowserWindowInterface::TYPE_NORMAL,
       browser_ && IsMemberBrowser(browser_),
-      GetWidget() && GetWidget()->IsFullscreen(), HasRailInPlaceUiCap(),
+      GetWidget() && GetWidget()->IsFullscreen(), /*ui_capable=*/true,
       browser_ && IsNativeTopToolbarActiveForBrowser(browser_),
       browser_ && IsCollapsedIconRailPreferredForBrowser(browser_),
-      browser_ && IsSidebarSideRightPreferredForBrowser(browser_));
+      right_side_preferred);
 }
 
 bool ZanShellView::IsRightSideActive() const {
   return zan::IsRightSideActive(
       IsRailInPlaceActive(),
-      browser_ && IsSidebarSideRightPreferredForBrowser(browser_));
+      IsEffectiveRightSidePreferred(
+          IsRightSideHostCapEnabled(),
+          browser_ && IsSidebarSideRightPreferredForBrowser(browser_)));
 }
 
 void ZanShellView::SetLaidOutExpandedSurfaceWidthDip(int width_dip) {
@@ -918,8 +925,20 @@ void ZanShellView::SetRestingGapDip(int gap_dip) {
   }
 }
 
+void ZanShellView::EnsureShadowRoomTargeterInstalled() {
+  if (shadow_room_targeter_installed_) {
+    return;
+  }
+  shadow_room_targeter_installed_ = true;
+  SetEventTargeter(std::make_unique<views::ViewTargeter>(this));
+}
+
 void ZanShellView::SetShadowRoomDip(int shadow_room_dip) {
   const int safe = shadow_room_dip > 0 ? shadow_room_dip : 0;
+  if (safe > 0 && ShouldInstallRailInPlaceShadowRoomHooks(
+                      IsRailInPlaceHostCapEnabled(), HasRailInPlaceUiCap())) {
+    EnsureShadowRoomTargeterInstalled();
+  }
   const bool changed = (shadow_room_dip_ != safe);
   shadow_room_dip_ = safe;
   SetSidebarShadowRoomPassthroughPlatform(
