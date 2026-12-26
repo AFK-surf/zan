@@ -11,28 +11,13 @@ import "ui"
 import "view"
 
 // ============================================================================
-// 1. Pane & Orthogonal Page Layout Model (Layer 2)
+// 1. Page Layout Model (Layer 2)
 // ============================================================================
-
-#derive(Eq)
-pub enum PaneId {
-  Primary
-  Secondary
-}
-
-///| Orthogonal surface kind per pane: naturally supports Left=Reader + Right=Web.
-#derive(Eq)
-pub enum PaneSurface {
-  Web
-  Reader
-  Start
-}
 
 #derive(Eq)
 pub enum PageLayout {
   Single
   Split
-  Peek
 }
 
 ///| Address bar security / mode indicator (strictly reactive).
@@ -44,41 +29,26 @@ pub enum OmniboxSecurity {
   InternalPage
 }
 
-///| Orthogonal page layout + per-pane surface state.
+///| Page layout state.
 pub struct PageLayoutState {
   pub layout : PageLayout
-  pub primary_surface : PaneSurface
-  pub secondary_surface : PaneSurface
-  pub active_pane : PaneId
-  pub split_ratio : Double
-  pub panes_swapped : Bool
 }
 
 pub fn PageLayoutState::default() -> PageLayoutState {
   PageLayoutState::{
     layout: PageLayout::Single,
-    primary_surface: PaneSurface::Web,
-    secondary_surface: PaneSurface::Web,
-    active_pane: PaneId::Primary,
-    split_ratio: proto::SPLIT_RATIO_DEFAULT,
-    panes_swapped: false,
   }
 }
 
 // ============================================================================
-// 2. Four-Layer Overlay & Dock State Model
+// 2. Overlay & Dock State Model
 // ============================================================================
 
-///| Layer 1: Docked chrome panels (persistent layout regions; Find Bar may hold focus).
+///| Layer 1: Docked chrome panels.
 pub struct DockState {
   pub sidebar_open : Bool
   pub sidebar_docking : Bool
   pub sidebar_width : Double
-  pub narrow_sidebar_open : Bool
-  pub bookmarks_open : Bool
-  pub devtools_open : Bool
-  pub find_bar_open : Bool
-  pub find_focused : Bool
 }
 
 pub fn DockState::default() -> DockState {
@@ -86,54 +56,28 @@ pub fn DockState::default() -> DockState {
     sidebar_open: true,
     sidebar_docking: false,
     sidebar_width: 0.0,
-    narrow_sidebar_open: false,
-    bookmarks_open: false,
-    devtools_open: false,
-    find_bar_open: false,
-    find_focused: false,
   }
 }
 
-///| Layer 3: Exclusive transient overlay (at most 1 + optional 1 nested).
+///| Layer 3: Exclusive transient overlay.
 #derive(Eq)
 pub enum ExclusiveKind {
   None
   OmniboxSuggest
   MruSwitcher
-  Menu
-  Drawer
-  SidebarDrawer
-  Dialog
-  Sheet
-  Popover
   TabSearch
 }
 
-///| Exclusive overlay state:
-///| - At most 1 primary + 1 optional nested overlay.
-///| - Exit animation preserves `leaving_kind` payload while `intercepts_pointer` flips false on frame 0.
-///| - Focus return target (`return_focus_id`) restored on close.
-///| - `OmniboxSuggest` keeps focus in Omnibox `Field`.
-///| - `MruSwitcher` commits on modifier key-up.
+///| Exclusive overlay state.
 pub struct ExclusiveState {
   pub active : ExclusiveKind
   pub tag : String
-  pub nested : ExclusiveKind
-  pub leaving_kind : ExclusiveKind
-  pub intercepts_pointer : Bool
-  pub return_focus_id : String
-  pub keep_omnibox_focus : Bool
 }
 
 pub fn ExclusiveState::empty() -> ExclusiveState {
   ExclusiveState::{
     active: ExclusiveKind::None,
     tag: "",
-    nested: ExclusiveKind::None,
-    leaving_kind: ExclusiveKind::None,
-    intercepts_pointer: false,
-    return_focus_id: "",
-    keep_omnibox_focus: false,
   }
 }
 
@@ -141,133 +85,24 @@ pub fn ExclusiveState::matches_tag(self : ExclusiveState, expected : String) -> 
   self.tag == "" || self.tag == expected
 }
 
-pub fn ExclusiveState::is_open(self : ExclusiveState) -> Bool {
-  !(self.active is ExclusiveKind::None)
-}
-
 pub fn ExclusiveState::open(
   self : ExclusiveState,
   kind : ExclusiveKind,
-  return_focus~ : String = "",
   tag~ : String = "",
 ) -> ExclusiveState {
+  let _ = self
   if kind is ExclusiveKind::None {
-    return self.begin_close()
+    return ExclusiveState::empty()
   }
-  let keep_omni = kind is ExclusiveKind::OmniboxSuggest
-  let prev_focus = if return_focus != "" { return_focus } else { self.return_focus_id }
   ExclusiveState::{
     active: kind,
     tag,
-    nested: ExclusiveKind::None,
-    leaving_kind: ExclusiveKind::None,
-    intercepts_pointer: true,
-    return_focus_id: prev_focus,
-    keep_omnibox_focus: keep_omni,
-  }
-}
-
-///| Begins exit animation: retains `leaving_kind` payload for visual exit while
-///| immediately releasing pointer interception on the very first frame (`intercepts_pointer = false`).
-pub fn ExclusiveState::begin_close(self : ExclusiveState) -> ExclusiveState {
-  if !(self.nested is ExclusiveKind::None) {
-    return ExclusiveState::{ ..self, nested: ExclusiveKind::None }
-  }
-  ExclusiveState::{
-    active: ExclusiveKind::None,
-    tag: "",
-    nested: ExclusiveKind::None,
-    leaving_kind: self.active,
-    intercepts_pointer: false,
-    return_focus_id: self.return_focus_id,
-    keep_omnibox_focus: false,
-  }
-}
-
-///| Semantic kind for Layer 4 Toast notifications.
-#derive(Eq)
-pub enum ToastKind {
-  Success
-  Info
-  Warning
-  Error
-}
-
-///| Layer 4: Passive notifications & non-modal surfaces.
-///| - `CaptureSheet`: non-modal actionable notification (only control region hits,
-///|   preserves copy path / reveal file / close / Esc; exits focus order while any Exclusive is open).
-///| - `PerfHud`: clickable non-modal telemetry pill.
-///| - When no `Exclusive` is active, `Esc` dismisses the topmost interactive `Passive`.
-pub struct PassiveState {
-  pub toast_visible : Bool
-  pub toast_title : String
-  pub toast_subtitle : String
-  pub toast_kind : ToastKind
-  ///| The toast's one action ("Undo"), drawn as a text button at its trailing end; "" for none.
-  pub toast_action : String
-  pub tooltip_text : String
-  pub tab_preview_id : String
-  pub capture_sheet_open : Bool
-  pub capture_sheet_revealable : Bool
-  pub capture_sheet_file_unavailable : Bool
-  pub perf_hud_open : Bool
-}
-
-pub fn PassiveState::empty() -> PassiveState {
-  PassiveState::{
-    toast_visible: false,
-    toast_title: "",
-    toast_subtitle: "",
-    toast_kind: ToastKind::Info,
-    toast_action: "",
-    tooltip_text: "",
-    tab_preview_id: "",
-    capture_sheet_open: false,
-    capture_sheet_revealable: true,
-    capture_sheet_file_unavailable: false,
-    perf_hud_open: false,
   }
 }
 
 // ============================================================================
-// 3. Omnibox Stale-Response Dropper State Machine (Astra #4)
+// 3. Reactive List Row Structs (`Eq` for keyed `View::each`)
 // ============================================================================
-
-///| Per-connection Omnibox request gate:
-///| - At most 1 query in flight at a time.
-///| - Coalesces bursts by keeping only the latest `pending_query`.
-///| - Drops stale `OmniboxResults` when `suggestions_open` is false or when the
-///|   returning query does not match `latest_desired` / `in_flight`.
-pub struct OmniboxRequestGate {
-  pub suggestions_open : Bool
-  pub in_flight : Option[String]
-  pub pending_query : Option[String]
-  pub latest_desired : String
-  pub generation : Int
-}
-
-pub fn OmniboxRequestGate::new() -> OmniboxRequestGate {
-  OmniboxRequestGate::{
-    suggestions_open: false,
-    in_flight: None,
-    pending_query: None,
-    latest_desired: "",
-    generation: 0,
-  }
-}
-
-// ============================================================================
-// 4. Reactive List Row Structs (`Eq` for keyed `View::each`)
-// ============================================================================
-
-///| Mounts a primary or secondary web/reader stage inside the ShellFrame.
-pub struct PaneSlot {
-  pub mount : (view::View, PaneId) -> Unit
-}
-
-pub fn PaneSlot::new(mount : (view::View, PaneId) -> Unit) -> PaneSlot {
-  PaneSlot::{ mount }
-}
 
 pub struct ShellFavoriteItem {
   pub id : String
@@ -507,8 +342,6 @@ pub enum ShellIntent {
   GoForward
   Reload
   StopLoading
-  Navigate(String)
-  SyncActiveUrl(PaneId, String, String)
   OmniboxEdit(String)
   OmniboxFocus
   OmniboxBlur
@@ -518,23 +351,7 @@ pub enum ShellIntent {
   ///| The pointer moved onto suggestion `idx`: select it (never commit), so the one lit row is what Enter runs.
   OmniboxHoverIndex(Int)
   OmniboxEscape
-  OmniboxClose
   ToggleSidebar
-  ToggleNarrowSidebar
-  ToggleSplitView
-  SwapSplitPanes
-  SoloActivePane
-  SetSplitRatio(Double)
-  OpenPeek(String)
-  PromotePeekToSplit
-  PeekGoBack
-  PeekGoForward
-  PeekCopyUrl
-  PeekExpandToTab
-  CloseSecondaryPane
-  ToggleReaderMode(PaneId)
-  ToggleActiveReaderMode
-  SetPaneFocus(PaneId)
   SelectFavorite(String)
   SelectTab(String)
   CloseTab(String)
@@ -555,36 +372,13 @@ pub enum ShellIntent {
   PaneDragDropped(Bool)
   ///| The sidebar's rows are covered (the Library, Create a Space): the pane stays the host's to carry.
   PaneDragRefused
-  ///| The docked sidebar's width dragged at its edge (0 = back to the default); `commit` on release.
-  SetSidebarWidth(Double, Bool)
   NewTab
   ///| The Today divider's Clear: every Today tab but the one shown closes at once, one Undo brings them back.
   ClearToday
   ///| The speaker on a tab row pressed: that tab's sound muted, or let play again.
   ToggleTabMute(String)
-  CreateFolder(String)
   ToggleFolder(String)
   SelectSpace(String)
-  ToggleDrawer
-  CloseExclusive
-  OpenMoreMenu
-  CloseMoreMenu
-  ToggleDarkTheme
-  MediaTogglePlay
-  MediaToggleMute
-  MediaJumpToTab
-  MediaDismiss
-  CaptureCopyPath
-  CaptureRevealFile
-  CaptureDismiss
-  TogglePerfHud
-  OpenDialog
-  CloseDialog
-  EscapePressed
-  ///| The toast's action button pressed.
-  ToastAction
-  ///| The pointer over the toast (true) or gone from it: its timer holds while it is over it.
-  ToastHover(Bool)
 }
 
 ///| Classifies URL security/edit state reactively.
@@ -646,13 +440,8 @@ pub fn TabDragExtGeometry::none() -> TabDragExtGeometry {
 pub struct ShellModel {
   pub url : () -> String
   pub title : () -> String
-  pub secondary_url : () -> String
-  pub secondary_title : () -> String
   pub active_url : () -> String
-  pub active_title : () -> String
   pub loading : () -> Bool
-  // whether the page of pane `PaneId` loads (each card's own loading line, the inactive pane's too)
-  pub pane_loading : (PaneId) -> Bool
   pub can_back : () -> Bool
   pub can_forward : () -> Bool
   pub omnibox_security : () -> OmniboxSecurity
@@ -661,7 +450,6 @@ pub struct ShellModel {
   pub dock : () -> DockState
   pub page : () -> PageLayoutState
   pub exclusive : () -> ExclusiveState
-  pub passive : () -> PassiveState
   pub omnibox_field : ui::Field
   pub omnibox_suggest : () -> proto::OmniSuggestState
   pub favorites : () -> Array[ShellFavoriteItem]
@@ -677,5 +465,4 @@ pub struct ShellModel {
   pub active_space_id : () -> String
   pub favicon_scope : () -> String
   pub window_translucent : () -> Bool
-  pub window_inset_override : Option[Double]
 }

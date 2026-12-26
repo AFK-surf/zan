@@ -34,12 +34,8 @@ test "Switch to tab pill visibility and on_field_edit delivery in build_omnibox_
     let model = ShellModel::{
       url: fn() { "" },
       title: fn() { "" },
-      secondary_url: fn() { "" },
-      secondary_title: fn() { "" },
       active_url: fn() { "" },
-      active_title: fn() { "" },
       loading: fn() { false },
-      pane_loading: fn(_) { false },
       can_back: fn() { false },
       can_forward: fn() { false },
       omnibox_security: fn() { OmniboxSecurity::InternalPage },
@@ -48,7 +44,6 @@ test "Switch to tab pill visibility and on_field_edit delivery in build_omnibox_
       dock: fn() { DockState::default() },
       page: fn() { PageLayoutState::default() },
       exclusive: fn() { ex },
-      passive: fn() { PassiveState::empty() },
       omnibox_field: field,
       omnibox_suggest: fn() { suggest },
       favorites: fn() { [] },
@@ -64,7 +59,6 @@ test "Switch to tab pill visibility and on_field_edit delivery in build_omnibox_
       active_space_id: fn() { "" },
       favicon_scope: fn() { "" },
       window_translucent: fn() { false },
-      window_inset_override: None,
     }
     let wrap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
     let panel_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)

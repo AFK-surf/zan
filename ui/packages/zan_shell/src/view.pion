@@ -730,12 +730,8 @@ pub fn zan_store_to_shell_model(
   shell_ui::ShellModel::{
     url: active_url_fn,
     title: active_title_fn,
-    secondary_url: fn() { "" },
-    secondary_title: fn() { "" },
     active_url: active_url_fn,
-    active_title: active_title_fn,
     loading: active_loading_fn,
-    pane_loading: fn(_p : shell_ui::PaneId) { active_loading_fn() },
     can_back: fn() { store.can_go_back.get() },
     can_forward: fn() { store.can_go_forward.get() },
     omnibox_security: fn() { classify_active_security(active_url_fn(), store.active_security_level.get(), omnibox_editing()) },
@@ -755,7 +751,6 @@ pub fn zan_store_to_shell_model(
       }
     },
     exclusive,
-    passive: fn() { shell_ui::PassiveState::empty() },
     omnibox_field,
     omnibox_suggest,
     favorites: favorites_fn,
@@ -771,7 +766,6 @@ pub fn zan_store_to_shell_model(
     active_space_id: eff_space_fn,
     favicon_scope: fn() { store.favicon_scope.get() },
     window_translucent: fn() { store.window_translucent.get() && store.composed.get().unwrap_or(true) },
-    window_inset_override: None,
   }
 }
 
@@ -894,17 +888,6 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
     shell_ui::ShellIntent::ToggleFolder(fid) => {
       let fl = store.folder_signal(fid).untracked()
       (store.invoke)("toggleFolderCollapsed", json_obj_str_bool(fid, "collapsed", !fl.collapsed))
-    }
-    shell_ui::ShellIntent::CreateFolder(name) => {
-      let trimmed = name.trim()
-      if trimmed != "" {
-        let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-        if eff_sp != "" && eff_sp != "default" {
-          (store.invoke)("createFolder", json_obj_str2("name", trimmed, "spaceId", eff_sp))
-        } else {
-          (store.invoke)("createFolder", json_obj_str("name", trimmed))
-        }
-      }
     }
     shell_ui::ShellIntent::SelectSpace(sid) => {
       // (a Space picked while one lands: that one goes where the person asked, not to the one made)
@@ -1270,64 +1253,6 @@ fn zan_unsplit_args(snap : SidebarSnapshot, tid : Int, container : String, befor
   }
   let (end, after) = zan_strip_end(snap, eff_sp, pinned)
   json_obj_unsplit_tab(tid, -1, if end >= 0 { end } else { 0 }, Some(pinned), folder, eff_sp, after~)
-}
-
-/// Flat non-glass pill button for the sidebar footer (strictly `shell_wash` / `shell_wash_hover`).
-fn sidebar_flat_footer_btn(
-  parent : view::View,
-  label : () -> String,
-  on_press : () -> Unit,
-  text_by~ : Option[() -> String] = None,
-  max_w~ : Option[Double] = None,
-  flex~ : Bool = false,
-  flex_grow~ : Double = 1.0,
-  font_size~ : Double = 12.0,
-  pad_x~ : Double = 8.0,
-) -> Unit {
-  let visible_text = match text_by {
-    Some(f) => f
-    None => label
-  }
-  let _ = headless::button(
-    parent,
-    label,
-    fn(_e) -> Unit { on_press() },
-    fn(b : view::View, btn : headless::Button) -> Unit {
-      let _ = b
-      .height(view::Live::Is(Some(26.0)))
-      .padding(view::Live::Is((pad_x, 0.0, pad_x, 0.0)))
-      .radius(view::Live::Is(8.0))
-      .clips(view::Live::Is(true))
-      .center()
-      .ground(view::Live::By(fn() {
-        let d = lg::is_dark_in(b)
-        if btn.hovered() || btn.pressed() {
-          shell_ui::shell_wash_hover(d)
-        } else {
-          shell_ui::shell_wash(d)
-        }
-      }))
-      if flex {
-        let _ = b.grow(view::Live::Is(flex_grow)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
-      } else {
-        let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      }
-      match max_w {
-        Some(mw) => {
-          let _ = b.max_width(view::Live::Is(Some(mw)))
-        }
-        None => ()
-      }
-      let _ = <ui::Text
-        in={b}
-        size={font_size}
-        weight={500}
-        lines={1}
-        color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(b))}
-        text_by=>{visible_text()}
-      />.allow_ellipsis(view::Live::Is(true))
-    },
-  )
 }
 
 fn zan_active_favorite_id(store : SidebarStore) -> String {
@@ -2672,9 +2597,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.context_menu_anchor_y.set(m.wy)
       store.select_context_menu("folder", fid)
       store.begin_popup("folder", fid, button, root, m.wx, m.wy, by_keys)
-    }),
-    on_tab_count_click: Some(fn() {
-      (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
     }),
     on_list_blank_menu: Some(fn(list : view::View, m : view::Menu) -> Unit {
       space_menu_from_header.set(false)

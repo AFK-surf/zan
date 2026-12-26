@@ -3381,8 +3381,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
         }
         shell_ui::ShellIntent::OmniboxHoverIndex(_idx) => ()
         shell_ui::ShellIntent::OmniboxEscape
-        | shell_ui::ShellIntent::OmniboxBlur
-        | shell_ui::ShellIntent::OmniboxClose => {
+        | shell_ui::ShellIntent::OmniboxBlur => {
           omni_session_key_ref.v = (false, "", "", -1, "")
           omni_last_field_text_ref.v = ""
           omni_history.clear()

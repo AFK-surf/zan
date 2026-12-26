@@ -343,27 +343,6 @@ pub fn shell_site_host_is_web(host : String) -> Bool {
   k.contains(".") || k == "localhost" || k.starts_with("localhost:") || k.starts_with("[")
 }
 
-///| Forgets every icon (tests).
-pub fn shell_site_icons_clear() -> Unit {
-  for h in fav_png.keys() {
-    ui::forget_image(fav_image_key(h))
-  }
-  fav_by_site.clear()
-  fav_order.clear()
-  fav_hash_refs.clear()
-  fav_missed.clear()
-  fav_png.clear()
-  fav_batch_from.v = -1.0
-  let all_keys : Array[String] = []
-  for k in fav_site_groups.keys() {
-    all_keys.push(k)
-  }
-  for k in all_keys {
-    fav_notify_site(k)
-    fav_prune_site_groups(k)
-  }
-}
-
 ///| The image key of a site's icon within `ns`, if the shell has one (tracked).
 pub fn shell_site_icon_scoped(ns : String, host : String) -> Option[String] {
   let k = proto::favicon_host_key(host)

@@ -27,12 +27,8 @@ fn ntp_test_model(
   ShellModel::{
     url: fn() { "" },
     title: fn() { "" },
-    secondary_url: fn() { "" },
-    secondary_title: fn() { "" },
     active_url: fn() { "" },
-    active_title: fn() { "" },
     loading: fn() { false },
-    pane_loading: fn(_p : PaneId) { false },
     can_back: fn() { false },
     can_forward: fn() { false },
     omnibox_security: fn() { OmniboxSecurity::InternalPage },
@@ -41,7 +37,6 @@ fn ntp_test_model(
     dock: fn() { DockState::default() },
     page: fn() { PageLayoutState::default() },
     exclusive: fn() { ExclusiveState::empty() },
-    passive: fn() { PassiveState::empty() },
     omnibox_field: field,
     omnibox_suggest: fn() { suggest.get() },
     favorites: fn() { empty_favs },
@@ -57,7 +52,6 @@ fn ntp_test_model(
     active_space_id: fn() { "sp-work" },
     favicon_scope: fn() { "p:NtpTest" },
     window_translucent: fn() { false },
-    window_inset_override: None,
   }
 }
 
