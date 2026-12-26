@@ -516,6 +516,9 @@ class DrmContainerHostDelegate {
   // The container took keyboard focus (a click into its page, `Focus()`), or
   // lost it to anything else.
   virtual void OnDrmContainerFocusChanged(bool focused) = 0;
+  // The container's page entered or exited HTML5 element fullscreen (used on
+  // Windows WebView2 so the host browser enters/exits tab fullscreen).
+  virtual void OnDrmContainerFullscreenChanged(bool) {}
 };
 
 class DrmContainerHost {

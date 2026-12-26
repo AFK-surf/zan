@@ -354,6 +354,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     visible_ = params.initially_visible;
     muted_ = params.initially_muted;
     focused_ = false;
+    fullscreen_ = false;
     phase_ = Phase::kActivating;
     surface_->Place(bounds_, visible_);
 
@@ -404,6 +405,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     }
     delegate_ = nullptr;
     focused_ = false;
+    fullscreen_ = false;
     phase_ = Phase::kGone;
     ClearCookieReconcile();
     DestroySurface();
@@ -438,6 +440,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     visible_ = visible;
     if (!visible_) {
       focused_ = false;
+      fullscreen_ = false;
     }
     surface_->Place(bounds_, visible_);
   }
@@ -564,6 +567,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
                  } else {
                    h.phase_ = Phase::kGone;
                    h.focused_ = false;
+                   h.fullscreen_ = false;
                    delegate->OnDrmContainerActivationFailed(gen, reason);
                  }
                });
@@ -599,6 +603,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
       }
       h.phase_ = Phase::kGone;
       h.focused_ = false;
+      h.fullscreen_ = false;
       h.ClearCookieReconcile();
       DrmContainerHostDelegate* delegate = h.delegate_;
       const uint64_t gen = h.generation_;
@@ -623,6 +628,19 @@ class DrmInvarContainerHost final : public DrmContainerHost {
       }
       h.focused_ = focused;
       h.delegate_->OnDrmContainerFocusChanged(focused);
+    });
+  }
+
+  void OnSurfaceFullscreenChanged(uint64_t generation, bool fullscreen) {
+    PostToHost(generation, [fullscreen](DrmInvarContainerHost& h) {
+      if (fullscreen && (h.phase_ != Phase::kActive || !h.visible_)) {
+        return;
+      }
+      if (h.fullscreen_ == fullscreen) {
+        return;
+      }
+      h.fullscreen_ = fullscreen;
+      h.delegate_->OnDrmContainerFullscreenChanged(fullscreen);
     });
   }
 
@@ -879,6 +897,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     }
     delegate_ = nullptr;
     focused_ = false;
+    fullscreen_ = false;
     phase_ = Phase::kGone;
     ClearCookieReconcile();
     DestroySurface();
@@ -945,6 +964,7 @@ class DrmInvarContainerHost final : public DrmContainerHost {
   bool visible_ = false;
   bool muted_ = false;
   bool focused_ = false;
+  bool fullscreen_ = false;
   Phase phase_ = Phase::kIdle;
   bool has_state_ = false;
   bool has_last_cookie_report_ = false;
