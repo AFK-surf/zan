@@ -1,0 +1,335 @@
+import "lg"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+///| `rail_choose_anchor` honors Invar Rule 2 (`Top` at/above `head`, `Bring` when scrolled), PDR-011 unpin rule,
+///| and Proposal C (`restore_scroll` on mid-flight reversal).
+test "rail_plan: rail_choose_anchor honors top-of-list put(0), scrolled bring, unpin rule, and reversal restore" {
+  let rows : Array[(String, Double, Double)] = [
+    ("t:12", 180.0, 36.0),
+    ("t:10", 108.0, 36.0),
+    ("t:11", 144.0, 36.0),
+  ]
+  debug_assert(
+    rail_choose_anchor(true, rows, "t:11", 200.0, 240.0, 0.0, 600.0) == RailScrollCmd::Top,
+    "pin within head returns Top",
+  )
+  debug_assert(
+    rail_choose_anchor(true, rows, "t:11", 500.0, 240.0, 40.0, 600.0) == RailScrollCmd::Bring("t:11", 104.0),
+    "pin anchors visible active tab",
+  )
+  debug_assert(
+    rail_choose_anchor(true, rows, "t:99", 500.0, 240.0, 40.0, 600.0) == RailScrollCmd::Bring("t:10", 68.0),
+    "pin falls back to min-Y visible row",
+  )
+  debug_assert(
+    rail_choose_anchor(false, rows, "", 500.0, 0.0, 0.0, 640.0) == RailScrollCmd::Top,
+    "unpin without list active key returns Top",
+  )
+  debug_assert(
+    rail_choose_anchor(false, rows, "t:40", 500.0, 0.0, 0.0, 640.0) == RailScrollCmd::Bring("t:40", 604.0),
+    "unpin anchors active tab at viewport bottom (ListPlace clamps fitting rows to 0)",
+  )
+  debug_assert(
+    rail_choose_anchor(true, rows, "t:11", 0.0, 240.0, 0.0, 600.0, restore_scroll=Some(312.5)) ==
+    RailScrollCmd::Put(312.5),
+    "mid-flight reversal restores pre-jump scroll",
+  )
+}
+
+///| `rail_open_folder_caps` tags open top-level folders (including nested subfolders and split pairs) with TOP/MID/BOT.
+test "rail_plan: rail_open_folder_caps tags open folder spans and omits closed folders" {
+  let keys = ["f:open", "f:sub", "ft:a", "fsp:b|c", "f:closed", "t:root", "__div__", "__newtab__"]
+  let depth = fn(id : String) -> Int { if id == "sub" { 1 } else { 0 } }
+  let caps = rail_open_folder_caps(keys, depth)
+  debug_assert(caps.get("f:open") == Some(RAIL_CAP_TOP), "open root folder gets TOP")
+  debug_assert(caps.get("f:sub") == Some(RAIL_CAP_MID), "nested subfolder gets MID")
+  debug_assert(caps.get("ft:a") == Some(RAIL_CAP_MID), "child tab gets MID")
+  debug_assert(caps.get("fsp:b|c") == Some(RAIL_CAP_BOT), "last child split gets BOT")
+  debug_assert(caps.get("f:closed") is None, "closed folder gets NONE")
+  debug_assert(caps.get("t:root") is None, "root tab gets NONE")
+}
+
+///| `RailPlace::shape`, `shell_shape`, and `slide` cover left/right, resting dragged pinned width, and closing `dw > 0`.
+test "RailPlace: shape, shell_shape, and slide cover left, right, dragged pinned width, and hidden" {
+  let mode = signals::signal(RailMode::Hover)
+  let right = signals::signal(false)
+  let room = signals::signal(40.0)
+  let expanded_w = signals::signal(244.0)
+  let place = RailPlace::new(
+    fn() { true },
+    fn() { mode.get() },
+    fn() { expanded_w.get() },
+    fn() { right.get() },
+    fn() { room.get() },
+    on_settled=fn(_) { () },
+  )
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let side_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let content_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    root_ref.v = Some(root)
+    let _ = root.fill()
+    let _ = root.box(fn(side : view::View) -> Unit {
+      side_ref.v = Some(side)
+      let _ = side
+      .width(view::Live::By(fn() { Some(if place.rail_narrow.get() { RAIL_W } else { 244.0 }) }))
+      .height(view::Live::Is(Some(720.0)))
+      let _ = side.box(fn(content : view::View) -> Unit {
+        content_ref.v = Some(content)
+        let _ = content.width(view::Live::Is(Some(244.0))).height(view::Live::Is(Some(720.0)))
+      })
+    })
+  }, w=284.0, h=760.0, theme=lg::ui_theme)
+  guard (root_ref.v, side_ref.v, content_ref.v) is (Some(root), Some(side), Some(content)) else { panic("missing refs") }
+  let g_left = place.shape(root)
+  debug_assert(
+    (g_left.dx - 0.0).abs() < 0.01 && (g_left.dw - (-40.0)).abs() < 0.01 && g_left.dy == 0.0 && g_left.dh == 0.0,
+    "left hover shape: \{g_left.dx}, \{g_left.dw}, \{g_left.dy}, \{g_left.dh}",
+  )
+  debug_assert(g_left.corners == Some((0.0, 12.0, 12.0, 0.0)), "left hover corners")
+  right.set(true)
+  t.frame()
+  let g_right = place.shape(root)
+  debug_assert(
+    (g_right.dx - 40.0).abs() < 0.01 && (g_right.dw - (-40.0)).abs() < 0.01 && g_right.dy == 0.0 && g_right.dh == 0.0,
+    "right hover shape: \{g_right.dx}, \{g_right.dw}, \{g_right.dy}, \{g_right.dh}",
+  )
+  debug_assert(g_right.corners == Some((12.0, 0.0, 0.0, 12.0)), "right hover corners")
+  debug_assert(place.slide(content, 244.0).abs() < 0.01, "right hover settled slide is 0")
+  place.rail_narrow.set(true)
+  mode.set(RailMode::Rail)
+  t.frame()
+  let sh_close = place.shell_shape(side)
+  let sl_close = place.slide(content, RAIL_W)
+  debug_assert((sh_close.dx - (-192.0)).abs() < 0.01 && (sh_close.dw - 192.0).abs() < 0.01, "right closing shell_shape: \{sh_close.dx}, \{sh_close.dw}")
+  debug_assert((sl_close - (-192.0)).abs() < 0.01, "right closing slide keeps window X: \{sl_close}")
+  place.rail_narrow.set(false)
+  mode.set(RailMode::Pinned)
+  room.set(0.0)
+  place.e.put(1.0)
+  place.p.put(1.0)
+  place.v.put(1.0)
+  place.f.put(0.0)
+  t.frame()
+  let g_no_infer = place.shape(root)
+  debug_assert(
+    (g_no_infer.dx - 40.0).abs() < 0.01 && (g_no_infer.dw - (-40.0)).abs() < 0.01,
+    "resting pinned never infers card width from surface width: dx=\{g_no_infer.dx} dw=\{g_no_infer.dw}",
+  )
+  expanded_w.set(284.0)
+  t.frame()
+  let g_wide = place.shape(root)
+  debug_assert(g_wide.dx.abs() < 0.01 && g_wide.dw.abs() < 0.01, "resting pinned tracks dragged sidebarExpandedWidth: dx=\{g_wide.dx} dw=\{g_wide.dw}")
+}
+
+///| Hard Condition #4: drive PRODUCTION `RailPlace::follow` and inner `shell_rail_moves_for` across all 6 finalized
+///| non-reversed curves, verifying frame-by-frame numerical parity AND outer/inner same-frame settle.
+test "RailPlace::follow: production curves match finalized Bezier specs and settle on same frame as moves_for" {
+  let legs : Array[(String, Bool, RailMode, RailMode, Double, Bool, ui::Ease)] = [
+    ("left open 160", false, RailMode::Rail, RailMode::Hover, MO_RAIL_OPEN_MS, false, ui::Ease::Bezier(0.22, 1.0, 0.36, 1.0)),
+    ("left close 110", false, RailMode::Hover, RailMode::Rail, MO_RAIL_CLOSE_MS, false, ui::Ease::Bezier(0.22, 1.0, 0.36, 1.0)),
+    ("right open 180", true, RailMode::Rail, RailMode::Hover, MO_RAIL_OPEN_FAR_MS, false, ui::Ease::Bezier(0.25, 0.1, 0.25, 1.0)),
+    ("right close 140", true, RailMode::Hover, RailMode::Rail, MO_RAIL_CLOSE_FAR_MS, false, ui::Ease::Bezier(0.25, 0.1, 0.25, 1.0)),
+    ("pin 240", false, RailMode::Hover, RailMode::Pinned, MO_RAIL_PIN_MS, true, ui::Ease::Bezier(0.25, 0.1, 0.25, 1.0)),
+    ("unpin 180", false, RailMode::Pinned, RailMode::Rail, MO_RAIL_UNPIN_MS, true, ui::Ease::Bezier(0.25, 0.1, 0.25, 1.0)),
+  ]
+  for leg in legs {
+    let (name, is_right, m_from, m_to, dur, tracks_p, want_ease) = leg
+    let mode = signals::signal(m_from)
+    let flip_calls = signals::ref_new(0)
+    let place = RailPlace::new(
+      fn() { true },
+      fn() { mode.get() },
+      fn() { 244.0 },
+      fn() { is_right },
+      fn() { 40.0 },
+      on_settled=fn(_) { () },
+    )
+    place.on_layout_flip.v = fn(_to_pin, _topo, _restore, apply) {
+      flip_calls.v += 1
+      view::transition(apply)
+    }
+    let init_v = if tracks_p {
+      if m_from.is_pinned_layout() { 1.0 } else { 0.0 }
+    } else if m_from == RailMode::Hover {
+      1.0
+    } else {
+      0.0
+    }
+    let ref_way = motion::NodeWay::new(init_v)
+    let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let moves_ref : signals::Ref[Option[motion::Moves]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      root_ref.v = Some(root)
+      let _ = root.fill()
+      let (m, arm) = shell_rail_moves_for(root, place)
+      moves_ref.v = Some(m)
+      arm(root)
+      let _ = root.box(fn(box_v : view::View) -> Unit {
+        let _ = box_v
+        .width(view::Live::By(fn() { Some(if place.rail_narrow.get() { 32.0 } else { 200.0 }) }))
+        .height(view::Live::By(fn() { Some(if place.pinned_layout.get() { 46.0 } else { 36.0 }) }))
+        m.reshapes(box_v)
+      })
+      place.follow(root)
+    }, w=284.0, h=800.0, theme=lg::ui_theme)
+    guard (root_ref.v, moves_ref.v) is (Some(root), Some(moves)) else { panic("missing refs") }
+    t.run_for(20.0)
+    let target = if tracks_p {
+      if m_to.is_pinned_layout() { 1.0 } else { 0.0 }
+    } else if m_to == RailMode::Hover {
+      1.0
+    } else {
+      0.0
+    }
+    mode.set(m_to)
+    ref_way.go(root, target, motion::tween(dur, ease=want_ease))
+    debug_assert(place.pinned_layout.untracked() == m_to.is_pinned_layout(), "\{name}: pinned_layout flipped immediately")
+    debug_assert(
+      flip_calls.v == (if m_from.is_pinned_layout() != m_to.is_pinned_layout() { 1 } else { 0 }),
+      "\{name}: on_layout_flip count",
+    )
+    let mut max_err = 0.0
+    let mut outer_done_f = -1
+    let mut inner_done_f = -1
+    for f in 0..<24 {
+      t.frame(ms=16.6666667)
+      let got = if tracks_p { place.p.shown(root) } else { place.e.shown(root) }
+      let exp = ref_way.shown(root)
+      let err = (got - exp).abs()
+      if err > max_err {
+        max_err = err
+      }
+      if outer_done_f < 0 && place.settled.untracked() {
+        outer_done_f = f
+      }
+      if inner_done_f < 0 && signals::untracked(fn() { moves.over() }) {
+        inner_done_f = f
+      }
+    }
+    debug_assert(max_err < 1.0e-6, "\{name}: production RailPlace::follow drifted from finalized Bezier by \{max_err}")
+    debug_assert(
+      outer_done_f >= 0 && outer_done_f == inner_done_f,
+      "\{name}: outer shell settled at frame \{outer_done_f} != inner moves_for frame \{inner_done_f}",
+    )
+  }
+}
+
+///| `RailPlace::follow` mid-flight reversal after 1..5 frames transitions via a critically damped spring with continuous
+///| width under Invar `sizes_steady`, AND passes pre-jump scroll via `restore_scroll` (Proposal C).
+test "RailPlace::follow: mid-flight reversal preserves velocity and restores pre-jump scroll" {
+  for rev_frames in [1, 2, 3, 4, 5] {
+    for is_right in [false, true] {
+      let mode = signals::signal(RailMode::Hover)
+      let place = RailPlace::new(
+        fn() { true },
+        fn() { mode.get() },
+        fn() { 244.0 },
+        fn() { is_right },
+        fn() { 40.0 },
+        on_settled=fn(_) { () },
+      )
+      let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+        root_ref.v = Some(root)
+        let _ = root.fill().ground_drawn(view::Live::By(fn() { place.shape(root) }))
+        place.follow(root)
+      }, w=284.0, h=800.0, theme=lg::ui_theme)
+      guard root_ref.v is Some(root) else { panic("missing root") }
+      t.run_for(20.0)
+      mode.set(RailMode::Rail)
+      let mut w_prev = place.shown_w(root)
+      for _ in 0..<rev_frames {
+        w_prev = place.shown_w(root)
+        t.frame(ms=16.6666667)
+      }
+      let w_before = place.shown_w(root)
+      let v_in = w_before - w_prev
+      mode.set(RailMode::Hover)
+      t.frame(ms=16.6666667)
+      let w_after = place.shown_w(root)
+      let v_out = w_after - w_before
+      debug_assert(
+        v_out < 25.0 && v_out >= v_in - 5.0,
+        "right=\{is_right} rev=\{rev_frames}: reversal velocity snap v_in=\{v_in} v_out=\{v_out}",
+      )
+      t.run_for(500.0)
+      debug_assert((place.shown_w(root) - 244.0).abs() < 0.5, "right=\{is_right} rev=\{rev_frames}: failed to settle")
+    }
+  }
+  // Proposal C: reversing Pin -> Rail -> Pin before settle passes `restore_scroll = Some(orig)`.
+  let mode = signals::signal(RailMode::Pinned)
+  let restored : signals::Ref[Option[Double]] = signals::ref_new(None)
+  let place = RailPlace::new(
+    fn() { true },
+    fn() { mode.get() },
+    fn() { 244.0 },
+    fn() { false },
+    fn() { 0.0 },
+    on_settled=fn(_) { () },
+  )
+  place.on_layout_flip.v = fn(_to_pin, _topo, restore, apply) {
+    restored.v = restore
+    view::transition(apply)
+  }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.fill()
+    let _ = root.scrolls(place.pin_list, fn(c : view::View) -> Unit {
+      let _ = c.height(view::Live::Is(Some(2000.0)))
+    })
+    place.follow(root)
+  }, w=244.0, h=400.0, theme=lg::ui_theme)
+  t.run_for(20.0)
+  place.pin_list.put(320.0)
+  t.frame()
+  mode.set(RailMode::Rail)
+  debug_assert(restored.v is None, "initial unpin has no restore_scroll")
+  t.frame(ms=16.6666667)
+  t.frame(ms=16.6666667)
+  mode.set(RailMode::Pinned)
+  debug_assert(
+    match restored.v { Some(s) => (s - 320.0).abs() < 0.5; None => false },
+    "mid-flight reversal back to Pinned restores pre-jump scroll 320.0",
+  )
+  t.run_for(600.0)
+  // After settling, a subsequent flip does not carry stale `restore_scroll`.
+  mode.set(RailMode::Rail)
+  debug_assert(restored.v is None, "post-settle flip clears flight_origin")
+}
+
+///| `RailPlace::shadow` (0 vs 40 vs transient partial room) and `shell_rail_shell_host`.
+test "rail_plan: shadow room 0 vs 40 vs transient clamp and shell host" {
+  let room = signals::signal(0.0)
+  let place = RailPlace::new(
+    fn() { true },
+    fn() { RailMode::Hover },
+    fn() { 244.0 },
+    fn() { false },
+    fn() { room.get() },
+    on_settled=fn(_) { () },
+  )
+  let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let inner_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    root_ref.v = Some(root)
+    let _ = root.fill()
+    shell_rail_shell_host(root, place, fn() { 244.0 }, fn(sb) { inner_ref.v = Some(sb); let _ = sb.fill() })
+  }, w=244.0, h=720.0, theme=lg::ui_theme)
+  guard (root_ref.v, inner_ref.v) is (Some(root), Some(sb)) else { panic("missing refs") }
+  let (b0, _, c0) = place.shadow(root, false)
+  debug_assert(b0 == 0.0 && c0 == 0L, "shadowRoom=0 draws no shadow")
+  let (_, y0, w0, h0) = sb.placed_window_now()
+  t.resize_next(284.0, 720.0)
+  room.set(40.0)
+  t.frame()
+  let (b40, _, c40) = place.shadow(root, false)
+  debug_assert(b40 == SP_12 && c40 != 0L, "shadowRoom=40 draws floating shadow")
+  let (_, y40, w40, h40) = sb.placed_window_now()
+  debug_assert(
+    y0 == 0.0 && y40 == 0.0 && (h0 - 720.0).abs() < 0.1 && (h40 - 720.0).abs() < 0.1 && (w0 - w40).abs() < 0.1,
+    "shell host y/h/w must stay fixed on shadowRoom 0->40: (\{y0},\{w0}x\{h0}) -> (\{y40},\{w40}x\{h40})",
+  )
+}

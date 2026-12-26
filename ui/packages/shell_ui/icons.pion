@@ -26,6 +26,7 @@ pub let ICON_DOWNLOAD : String = "download"
 pub let ICON_DRAWER : String = "sliders"
 pub let ICON_SETTINGS : String = "settings"
 pub let ICON_MORE : String = "more-horizontal"
+pub let ICON_EXTENSIONS : String = "puzzle"
 pub let ICON_CLOSE : String = "close"
 pub let ICON_PLUS : String = "plus"
 pub let ICON_FOLDER : String = "folder"
@@ -101,7 +102,8 @@ pub fn shell_icon_names() -> Array[String] {
     "eye", "eye-off", "face", "face-filled", "file", "file-code", "file-filled", "file-text", "folder", "folder-filled", "folder-plus", "globe",
     "globe-filled", "image", "inbox-filled", "info", "info-filled", "keyboard-filled", "layers", "layers-filled",
     "layout-grid", "link", "list", "lock", "lock-filled", "menu", "map-pin", "mic", "moon", "moon-filled", "more-horizontal",
-    "paintbrush-round", "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen", "picture-in-picture", "pin", "pin-filled", "play", "plus",
+    "paintbrush-round", "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen",
+    "picture-in-picture", "pin", "pin-filled", "play", "plus", "puzzle",
     "refresh", "search", "search-filled", "settings", "settings-filled", "shield", "shield-filled", "sidebar",
     "sidebar-filled", "sliders", "split", "sparkles-filled", "square", "star", "star-filled", "sun", "tab", "terminal",
     "trash", "undo", "video", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
