@@ -432,58 +432,60 @@ test "Sidebar capsule inline DRM card: badge toggle, focus restore, layout/libra
 
     // 2. Clicking DRM badge opens inline Info card; second click toggles it closed (kills C25).
     t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
-    t.run_for(250.0)
+    t.run_for(500.0)
     t.draw()
-    debug_assert(store.drm_card_open.untracked(), "clicking sidebar DRM badge opens card")
+    debug_assert(store.context_menu_kind.untracked() == "drmCard", "clicking sidebar DRM badge opens card")
     debug_assert(t.query(view::Role::Dialog, label="System Playback") is Some(_), "System Playback dialog mounted")
     t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
     t.run_for(250.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked(), "second click on badge closes Info card")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard", "second click on badge closes Info card")
 
-    // 3. Re-open & press Escape -> closes Info card with 0 RPCs AND restores focus to opener (kills V04).
+    // 3. Re-open & press Escape -> closes Info card with 0 drm RPCs AND restores focus to opener (kills V04).
     t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
-    t.run_for(250.0)
+    t.run_for(500.0)
     t.draw()
     let before_esc = calls.length()
     t.key(ui::key_escape)
     t.run_for(250.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked(), "Escape closes inline DRM card")
-    debug_assert(calls.length() == before_esc, "Escape on Info Card sends no RPC")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard", "Escape closes inline DRM card")
+    let mut esc_drm = false
+    for idx in before_esc..<calls.length() { if calls[idx].0.starts_with("drm") { esc_drm = true } }
+    debug_assert(!esc_drm, "Escape on Info Card sends no drm RPC")
     debug_assert(t.get(view::Role::Button, label="Using System Playback").focused, "Escape restores focus to badge opener")
 
     // 4. Top-toolbar toggle & rail toggle close an open inline card (kills V05, V06).
     t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.draw()
-    debug_assert(store.drm_card_open.untracked(), "re-opened card before top_toolbar")
+    debug_assert(store.context_menu_kind.untracked() == "drmCard", "re-opened card before top_toolbar")
     store.apply_snapshot(drm_card_sample_snap(playing_json, "", top_toolbar=true))
     t.run_for(120.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked(), "top_toolbar_visible closes inline DRM card")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard", "top_toolbar_visible closes inline DRM card")
     store.apply_snapshot(drm_card_sample_snap(playing_json, "", top_toolbar=false))
     t.run_for(120.0)
     t.draw()
     t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.draw()
     store.sidebar_rail_active.set(true)
     t.run_for(120.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked(), "sidebar_rail_active closes inline DRM card")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard", "sidebar_rail_active closes inline DRM card")
     store.sidebar_rail_active.set(false)
     t.run_for(120.0)
     t.draw()
 
     // 5. Tab switch closes open card (kills D01).
     t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.draw()
     store.apply_snapshot(drm_card_sample_snap(playing_json, "", active_tab_id=42))
     t.run_for(200.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked(), "tab switch closes DRM card")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard", "tab switch closes DRM card")
 
     // 6. Auto-open suppressed when split / top_toolbar / rail / overlay / library is active (kills V02 & P2-6).
     let prompt_a = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":33,\"backend\":\"webview2\",\"url\":\"https://cinema.example/film/2041\"}}"
@@ -492,31 +494,33 @@ test "Sidebar capsule inline DRM card: badge toggle, focus restore, layout/libra
     store.apply_snapshot(drm_card_sample_snap(prompt_a, prompt_b, active_tab_id=10))
     t.run_for(150.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked() && store.library_open.untracked(), "library_open suppresses auto-open without slamming Library")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard" && store.library_open.untracked(), "library_open suppresses auto-open without slamming Library")
     store.library_open.set(false)
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.draw()
     // Closing Library lets prompt A(10,33) auto-open once!
-    debug_assert(store.drm_card_open.untracked(), "prompt A(10,33) auto-opens once Library closes")
+    debug_assert(store.context_menu_kind.untracked() == "drmCard", "prompt A(10,33) auto-opens once Library closes")
 
     // 7. Unified outside-click closes Prompt Card cleanly WITHOUT sending drmPromptDecision (keeps prompt pending).
     let before_outside = calls.length()
     t.act(view::Role::Button, view::Action::Activate, label="Dismiss System Playback")
     t.run_for(150.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked(), "outside click closes Prompt Card non-modally")
-    debug_assert(calls.length() == before_outside, "outside click sends 0 drmPromptDecision calls")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard", "outside click closes Prompt Card non-modally")
+    let mut outside_drm = false
+    for idx in before_outside..<calls.length() { if calls[idx].0 == "drmPromptDecision" { outside_drm = true } }
+    debug_assert(!outside_drm, "outside click sends 0 drmPromptDecision calls")
     debug_assert(store.active_drm.untracked().prompt_id == 33, "prompt stays pending after outside click")
 
     // 8. Two-tab auto-open once per (tabId, promptId): A(10,33) -> B(42,55) opens B -> back to A(10,33) does NOT re-open A! (kills P1-1 / V01).
     store.apply_snapshot(drm_card_sample_snap(prompt_b, prompt_b, active_tab_id=42))
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.draw()
-    debug_assert(store.drm_card_open.untracked(), "tab B(42,55) auto-opens once")
+    debug_assert(store.context_menu_kind.untracked() == "drmCard", "tab B(42,55) auto-opens once")
     t.key(ui::key_escape)
     t.run_for(200.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked(), "Escape closes B prompt")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard", "Escape closes B prompt")
     let mut saw_b_dismiss = false
     for c in calls {
       if c.0 == "drmPromptDecision" && c.1 == "{\"promptId\":55,\"choice\":\"dismiss\"}" { saw_b_dismiss = true }
@@ -549,30 +553,30 @@ test "Sidebar capsule inline DRM card: badge toggle, focus restore, layout/libra
     store.extensions_menu_open.set(false)
     t.run_for(150.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked() && store.context_menu_kind.untracked() == "tab", "context menu open suppresses auto-open without stomping it")
+    debug_assert(store.context_menu_kind.untracked() == "tab", "context menu open suppresses auto-open without stomping it")
     store.sidebar_rail_active.set(true)
     store.context_menu_kind.set("")
     t.run_for(150.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked(), "sidebar_rail_active suppresses auto-open")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard", "sidebar_rail_active suppresses auto-open")
     store.apply_snapshot(drm_card_sample_snap(prompt_a34, "", active_tab_id=10, split_active=true))
     store.sidebar_rail_active.set(false)
     t.run_for(150.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked(), "split_active suppresses auto-open")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard", "split_active suppresses auto-open")
     store.apply_snapshot(drm_card_sample_snap(prompt_a34, "", active_tab_id=10, top_toolbar=true))
     t.run_for(150.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked(), "top_toolbar_visible suppresses auto-open")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard", "top_toolbar_visible suppresses auto-open")
     // Once all blockers clear, prompt_a34 auto-opens, then Escape closes it; re-opening via keyboard Enter moves focus INTO the Prompt Card (fixes P2-C).
     store.apply_snapshot(drm_card_sample_snap(prompt_a34, "", active_tab_id=10))
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.draw()
-    debug_assert(store.drm_card_open.untracked(), "prompt_a34 auto-opens once blockers clear")
+    debug_assert(store.context_menu_kind.untracked() == "drmCard", "prompt_a34 auto-opens once blockers clear")
     t.key(ui::key_escape)
     t.run_for(200.0)
     t.draw()
-    debug_assert(!store.drm_card_open.untracked(), "Escape closes prompt_a34")
+    debug_assert(store.context_menu_kind.untracked() != "drmCard", "Escape closes prompt_a34")
     for _ in 0..<16 {
       if t.get(view::Role::Button, label="System Playback").focused { break }
       t.key(ui::key_tab)
@@ -580,9 +584,9 @@ test "Sidebar capsule inline DRM card: badge toggle, focus restore, layout/libra
     }
     debug_assert(t.get(view::Role::Button, label="System Playback").focused, "Tab reaches System Playback badge")
     t.key(ui::key_enter)
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.draw()
-    debug_assert(store.drm_card_open.untracked(), "Enter on System Playback badge opens Prompt Card")
+    debug_assert(store.context_menu_kind.untracked() == "drmCard", "Enter on System Playback badge opens Prompt Card")
     let focused_in_prompt = t.focus_said()
     debug_assert(
       focused_in_prompt.contains("No") || focused_in_prompt.contains("This Site") || focused_in_prompt.contains("Use System Playback") || focused_in_prompt.contains("Not Now"),
@@ -599,7 +603,7 @@ test "Sidebar capsule inline DRM card: badge toggle, focus restore, layout/libra
       tn.run_for(200.0)
       tn.draw()
       tn.act(view::Role::Button, view::Action::Activate, label="System Playback")
-      tn.run_for(200.0)
+      tn.run_for(500.0)
       tn.draw()
       let dlg = tn.get(view::Role::Dialog, label="System Playback").rect
       let all_r = tn.get(view::Role::Radio, label="All Sites").rect

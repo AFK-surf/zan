@@ -167,9 +167,7 @@ fn zan_space_go_answered(sb : SidebarStore, req_id : Int64, landed : Bool) -> Un
       // in place, where a field of the sidebar's is given no keys)
       ui::in_tree_window(tree, fn() {
         // (the tab the Space shows took the keys as the window went there: asked back, for the field)
-        if sb.snapshot.untracked().focus_sidebar_capable {
-          (sb.invoke)("focusSidebar", "{}")
-        }
+        (sb.invoke)("focusSidebar", "{}")
         zan_space_menu_do(sb, sb, sid, what)
       })
     })
@@ -330,13 +328,9 @@ fn build_space_menu_rows(
       None => close
     }
     let act = zan_space_menu_act(store, action_store, target_by, close, close_to_field)
-    // (what opens a field: for another Space only on a host that gives the sidebar the keys once the window is there.
-    // A Space of another Profile is not one the host changes yet: it is once the window has gone to it)
+    // A Space of another Profile is not one the host changes yet: it is once the window has gone to it.
     let shown = fn() -> Bool { target_by() == zan_effective_space_id(store.snapshot.get()) }
-    let can_type = fn() -> Bool { shown() || store.snapshot.get().focus_sidebar_capable }
-    let can_edit = fn() -> Bool {
-      if shown() { zan_space_can_edit(store, target_by()) } else { can_type() && store.snapshot.get().update_space_capable }
-    }
+    let can_edit = fn() -> Bool { !shown() || zan_space_can_edit(store, target_by()) }
     let _ = sm.gap(CTX_ROW_GAP)
     sm.show(can_edit, at_once=true, fn(rw : view::View) -> Unit {
       sidebar_ctx_row(rw, fn() { "Rename…" }, fn() { "pen" }, act(SpaceMenuAct::Rename))
@@ -345,24 +339,14 @@ fn build_space_menu_rows(
     sm.show(can_edit, at_once=true, fn(ci : view::View) -> Unit {
       sidebar_ctx_row(ci, fn() { "Change Icon…" }, fn() { shell_ui::ICON_STAR }, act(SpaceMenuAct::Icon))
     })
-    sm.show(can_type, at_once=true, fn(nf : view::View) -> Unit {
-      sidebar_ctx_row(nf, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::Folder))
-    })
-    let live = fn(github : Bool) -> Bool {
-      let snap = store.snapshot.get()
-      can_type() && snap.live_folders_capable && snap.live_github_capable == github
-    }
-    // (a host that makes one of a feed alone has no list of kinds)
-    sm.show(fn() { live(false) }, at_once=true, fn(lf : view::View) -> Unit {
-      sidebar_ctx_row(lf, fn() { "New Live Folder…" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::LiveFolder))
-    })
-    sm.show(fn() { live(true) }, at_once=true, fn(lw : view::View) -> Unit { sidebar_ctx_opener(lw, SPACE_SUB_LIVE) })
+    sidebar_ctx_row(sm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::Folder))
+    sidebar_ctx_opener(sm, SPACE_SUB_LIVE)
     // (one Profile alone, or the last Space of its own, which every Profile keeps: nothing to set)
     sm.show(fn() {
-      store.snapshot.get().set_space_profile_capable && store.profile_ids.get().length() > 1 && zan_space_leaves_others(store, target_by())
+      store.profile_ids.get().length() > 1 && zan_space_leaves_others(store, target_by())
     }, at_once=true, fn(pw : view::View) -> Unit { sidebar_ctx_opener(pw, SPACE_SUB_PROFILE) })
     sm.show(fn() {
-      store.snapshot.get().space_into_folder_capable && zan_space_profile(store, target_by()) == zan_named_profile(store.active_profile_id.get()) && zan_spaces_beside(store, target_by()).length() > 0
+      zan_space_profile(store, target_by()) == zan_named_profile(store.active_profile_id.get()) && zan_spaces_beside(store, target_by()).length() > 0
     }, at_once=true, fn(ew : view::View) -> Unit { sidebar_ctx_opener(ew, SPACE_SUB_EXPORT) })
     // (for a Space of the Profile in use, whose engines the host tells)
     sm.show(fn() {

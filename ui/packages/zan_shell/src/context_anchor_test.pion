@@ -15,7 +15,7 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
     for target in ["Notes", "Reading"] {
       let (x,y,_,h) = t.get(view::Role::Button, label=target).rect
       t.right_click(x + 42.0,y + h/2.0)
-      t.run_for(200.0)
+      t.run_for(500.0)
       let (px,py,pw,_) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
       debug_assert(px == x + 42.0 && py == y + h/2.0 && pw == 196.0, target + " at pointer: x=\{px} y=\{py} w=\{pw}")
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=target)
@@ -26,7 +26,7 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
       guard ui::view_tree() is Some(tree) else { panic("missing menu tree") }
       debug_assert(!tree.focused_now().1, "pointer Escape returns without a ring")
       t.key(ui::key_code_f10, mods=ui::mod_shift_key)
-      t.run_for(200.0)
+      t.run_for(500.0)
       let _ = t.get(view::Role::Region, label="Sidebar Context Menu")
       t.key(ui::key_escape)
       t.run_for(200.0)
@@ -37,7 +37,7 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
     // (delete_dialog.pion); the menu deletes nothing itself and never turns into a confirmation.
     let (x,y,_,h) = t.get(view::Role::Button, label="Reading").rect
     t.right_click(x + 42.0, y + h / 2.0)
-    t.run_for(200.0)
+    t.run_for(500.0)
     calls.clear()
     t.click(view::Role::Button, label="Delete Folder Reading")
     t.run_for(200.0)
@@ -46,6 +46,7 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
     debug_assert(t.query(view::Role::Button, label="Cancel") is None && t.query(view::Role::Button, label="Delete Folder") is None, "no confirmation left in the sidebar")
     let (fx,fy,_,fh) = t.get(view::Role::Button, label="Reading").rect
     t.right_click(fx + 42.0, fy + fh / 2.0)
+    t.run_for(500.0)
     for url in ["about:blank", "chrome://newtab/", "chrome://newtab", "", "https://example.org"] {
       st.apply_snapshot(snapshot(url, saved))
       t.run_for(200.0)

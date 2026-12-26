@@ -68,12 +68,6 @@ test "Popup sidebar negotiates with the host from real tab and folder controls" 
         }
       }
     }
-    store.apply_snapshot(snapshot(""))
-    calls.clear()
-    let (x,y,_,h) = t.get(view::Role::Button,label="Reading").rect
-    t.right_click(x+14.0,y+h/2.0)
-    t.run_for(100.0)
-    debug_assert(calls.length() == 0 && t.query(view::Role::Region,label="Sidebar Context Menu") is Some(_), "old host keeps local menu")
     t.dispose()
   }
 }
@@ -479,19 +473,6 @@ test "Create New, expanded Essentials and folder saved-link menus negotiate 196p
       debug_assert(t.get(view::Role::Button, label=label).focused && tree.focused_now().1, kind + " Escape restores visible focus to " + label)
       gen += 1
     }
-    // Old host (popupV1=false): all 3 fall back to local sidebar menu with 0 popup RPCs.
-    sb_store.apply_snapshot(parse_snapshot_json(snap(false, "")))
-    for spec in [("create", "Create New"), ("favorite", "Docs"), ("fitem", "Saved Guide")] {
-      let (kind, label) = spec
-      sb_calls.clear()
-      let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
-      if kind == "create" { t.click(view::Role::Button, label=label) } else { t.right_click(bx + bw / 2.0, by + bh / 2.0) }
-      t.run_for(100.0)
-      debug_assert(sb_calls.length() == 0 && t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_),
-        kind + " falls back to local menu when popupV1=false")
-      t.key(ui::key_escape)
-      t.run_for(100.0)
-    }
     t.dispose()
   })
 }
@@ -705,16 +686,6 @@ test "Site Controls negotiates 220pt popupV1 in 80px and 164px sidebars, convert
     let closed3 = ",\"popupClosed\":{\"popupId\":\"" + m3.id + "\",\"openerToken\":\"" + m3.id + "\",\"generation\":72,\"reason\":\"outside\",\"restoreFocus\":false}"
     sb_store.apply_snapshot(parse_snapshot_json(snap(false, 2, "https://other.example/", caps + closed3)))
     t.run_for(40.0)
-
-    // 4. Old host (popupV1=false): 0 popup RPCs, falls back to local sidebar panel.
-    sb_store.apply_snapshot(parse_snapshot_json(snap(false, 1, "https://example.org/", "")))
-    t.run_for(80.0)
-    sb_calls.clear()
-    hover_and_click_site_controls(t)
-    let mut any_popup = false
-    for c in sb_calls { if c.0.starts_with("popup") { any_popup = true } }
-    debug_assert(!any_popup && sb_store.extensions_menu_open.untracked() && t.query(view::Role::Dialog, label="Site Controls") is Some(_),
-      "popupV1=false keeps 0 popup RPCs and renders local Site Controls panel")
     t.dispose()
   })
 }
@@ -949,13 +920,15 @@ test "Site Controls popupV1 R2: 240ms timeout fallback clamps narrow sidebar & a
     t_ov.click(view::Role::Button, label="Boost This Site")
     let mut ov_closes = 0
     let mut sb_closes = 0
+    let mut sb_boost_overlay = false
     for e in log {
       if e.1 == "popupClose" {
         if e.0 == "ov" { ov_closes += 1 } else { sb_closes += 1 }
       }
+      if e.0 == "sb" && e.1 == "openCommandOverlay" { sb_boost_overlay = true }
     }
-    debug_assert(ov_closes == 1 && sb_closes == 0 && sb_store.boost_open.untracked(),
-      "Boost from Site Controls popup emits 1 popupClose on ov (got \{ov_closes}), 0 on sb (got \{sb_closes}), opens boost on sb")
+    debug_assert(ov_closes == 1 && sb_closes == 0 && sb_boost_overlay,
+      "Boost from Site Controls popup emits 1 popupClose on ov (got \{ov_closes}), 0 on sb (got \{sb_closes}), opens boost overlay on sb")
     t_ov.dispose()
 
     // 3. P2-4: Switching top_toolbar_visible or collapsed icon rail closes open siteControls popup.

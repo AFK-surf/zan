@@ -56,7 +56,6 @@ test "space menu: no Export into Folder for a Profile's last Space, for a Space 
     debug_assert(!has(sim_snapshot(play_of="Other"), "Play", "s2"), "Play, the last of another Profile")
     debug_assert(!has(sim_snapshot(play_of="Other", gone="s1"), "Work", "s0"), "Work, the last of its Profile")
     debug_assert(!has(sim_snapshot(active="s2", profile="Other", play_of="Other"), "Work", "s0"), "Work, of a Profile not in use")
-    debug_assert(!has(sim_snapshot(caps=false), "Work", "s0"), "a host that cannot")
   })
 }
 

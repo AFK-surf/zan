@@ -189,7 +189,7 @@ test "Nested folders: tree order, per-level Zen indent, collapsed ancestor activ
     snap(1, false, false)
     guard t.find("Swift Refs") is Some((fx, fy)) else { panic("missing Swift Refs for context menu") }
     t.right_click(fx, fy)
-    t.draw()
+    t.run_for(500.0)
     t.act(.Button, .Activate, label="New Subfolder in Swift Refs")
     t.draw()
     debug_assert(store.new_folder_open.get() && store.new_folder_parent_id.get() == "f-root", "New Subfolder opens inline creator targeting parent")

@@ -1346,7 +1346,7 @@ let ov_kw_chrome : String = "general chrome; sidebar & toolbar; top address tool
 let ov_kw_chrome_rail : String = "keep tab icons when collapsed; tab icons; collapsed; icon rail"
 
 fn ov_chrome_rail_visible(store : SidebarStore) -> Bool {
-  store.collapsed_icon_rail_capable.get() && store.top_toolbar_preferred_visible.get()
+  store.top_toolbar_preferred_visible.get()
 }
 
 fn ov_chrome_matches(store : SidebarStore, query : String) -> Bool {
@@ -2625,13 +2625,13 @@ fn ov_update_status_label(u : UpdateStatusState) -> String {
 let ov_kw_about_update : String = "local diagnostics; preview export; diagnostics diagnostic export slow frames about software update updates check restart download version chromium changelog release notes what's new whats new"
 let ov_kw_about_onboarding : String = "onboarding welcome replay"
 
-fn ov_about_update_matches(store : SidebarStore, q : String) -> Bool {
+fn ov_about_update_matches(q : String) -> Bool {
   shell_ui::shell_settings_matches_filter(q, ov_kw_about_update) ||
-  (store.welcome_overlay_v1.get() && shell_ui::shell_settings_matches_filter(q, ov_kw_about_onboarding))
+  shell_ui::shell_settings_matches_filter(q, ov_kw_about_onboarding)
 }
 
-fn ov_about_has_match(store : SidebarStore, q : String) -> Bool {
-  shell_ui::shell_settings_about_base_matches(q) || ov_about_update_matches(store, q)
+fn ov_about_has_match(q : String) -> Bool {
+  shell_ui::shell_settings_about_base_matches(q) || ov_about_update_matches(q)
 }
 
 fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
@@ -2693,7 +2693,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
     parent,
     "Software Update",
     footnote_by,
-    fn() { ov_about_update_matches(store, q()) },
+    fn() { ov_about_update_matches(q()) },
     single_line=true,
     fn(g : view::View) -> Unit {
       shell_ui::shell_settings_row(
@@ -2876,29 +2876,23 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
         group=1,
         whole=true,
       )
-      g.show(
-        fn() { store.welcome_overlay_v1.get() },
-        at_once=true,
-        fn(slot : view::View) -> Unit {
-          shell_ui::shell_settings_rule(slot)
-          shell_ui::shell_settings_row(
-            slot,
-            "sparkles",
-            "Onboarding",
-            fn(tr : view::View) -> Unit {
-              let _ = shell_ui::shell_settings_secondary(
-                tr,
-                fn() { "Replay" },
-                fn() {
-                  (store.invoke)("openCommandOverlay", json_obj_overlay("welcome", "all"))
-                },
-                text_by=fn() { "Replay" },
-              )
+      shell_ui::shell_settings_rule(g)
+      shell_ui::shell_settings_row(
+        g,
+        "sparkles",
+        "Onboarding",
+        fn(tr : view::View) -> Unit {
+          let _ = shell_ui::shell_settings_secondary(
+            tr,
+            fn() { "Replay" },
+            fn() {
+              (store.invoke)("openCommandOverlay", json_obj_overlay("welcome", "all"))
             },
-            group=1,
-            whole=true,
+            text_by=fn() { "Replay" },
           )
         },
+        group=1,
+        whole=true,
       )
     },
   )
@@ -3669,7 +3663,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
     extra_boosts=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_boosts(v, store, q) }),
     boosts_has_match=Some(fn(q : String) -> Bool { boosts_has_match(store, q) }),
     extra_about=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_about(v, store, q) }),
-    about_has_match=Some(fn(q : String) -> Bool { ov_about_has_match(store, q) }),
+    about_has_match=Some(fn(q : String) -> Bool { ov_about_has_match(q) }),
     open_url=Some(fn(url : String) -> Unit {
       (store.invoke)("createTab", json_obj_str("url", url))
       ov_close(store)

@@ -326,9 +326,9 @@ test "Sidebar capsule (80..240pt, activeDrm-only, favicon replacement, click pas
       let by = btn.rect.1 + btn.rect.3 * 0.5
       t.press_at(bx, by)
       t.release(bx, by)
-      t.run_for(120.0)
+      t.run_for(500.0)
       t.draw()
-      debug_assert(store.drm_card_open.untracked(), "sidebar w=\{width} click on DRM badge must open System Playback card")
+      debug_assert(store.context_menu_kind.untracked() == "drmCard", "sidebar w=\{width} click on DRM badge must open System Playback card")
       t.key(ui::key_escape)
       t.run_for(120.0)
       t.draw()

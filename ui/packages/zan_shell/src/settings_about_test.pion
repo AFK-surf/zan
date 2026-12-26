@@ -641,7 +641,7 @@ test "app menu Keyboard Shortcuts reaches Settings › Shortcuts on a host that 
       let ts = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sb) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
       ts.draw()
       ts.click(view::Role::Button, label="Zan Menu")
-      ts.run_for(200.0)
+      ts.run_for(500.0)
       ts.click(view::Role::MenuItem, label="More Tools")
       ts.run_for(200.0)
       side_calls.clear()

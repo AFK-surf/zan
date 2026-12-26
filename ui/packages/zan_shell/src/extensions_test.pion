@@ -17,7 +17,7 @@ fn site_controls_open_by_pointer(t : ui::Tester) -> Unit {
   t.move_to(60.0, 300.0)
   t.run_for(250.0)
   t.click(.Button, label="Site Controls")
-  t.run_for(250.0)
+  t.run_for(500.0)
 }
 
 fn rect_inside(inner : (Double, Double, Double, Double), outer : (Double, Double, Double, Double)) -> Bool {
@@ -104,7 +104,7 @@ test "Top row and Site Controls: pinned extensions after Reload by room, two act
         lg::assert_apple_ui(t, label="site_controls_\{plat}_\{width}")
         t.key(ui::key_escape)
         t.run_for(240.0)
-        debug_assert(!store.extensions_menu_open.get() && t.query(.Dialog, label="Site Controls") is None, "Escape closes the panel")
+        debug_assert(!(store.context_menu_kind.get() == "siteControls") && t.query(.Dialog, label="Site Controls") is None, "Escape closes the panel")
 
         let pinned = extension_fixture(12, 1, lead)
         store.apply_snapshot(SidebarSnapshot::{ ..pinned, top_toolbar_visible: true })
@@ -137,7 +137,7 @@ fn extension_grid_fanout(height : Double) -> Unit {
   for count in [0, 100, 99, 100] {
     store.apply_snapshot(extension_fixture(100, count, 0))
     t.run_for(300.0)
-    debug_assert(store.extensions_menu_open.get() && t.fanout_faults().length() == 0, "hot pin updates stay within fan-out budget at height " + height.to_string())
+    debug_assert(store.context_menu_kind.get() == "siteControls" && t.fanout_faults().length() == 0, "hot pin updates stay within fan-out budget at height " + height.to_string())
   }
   t.dispose()
 }
@@ -160,16 +160,16 @@ test "Site Controls: input source, focus destinations, quick actions, extension 
         }
         debug_assert(t.get(.Button, label="Site Controls").focused, "Tab reaches Site Controls through the address field")
         t.key(ui::key_enter)
-        t.run_for(250.0)
+        t.run_for(500.0)
       } else { site_controls_open_by_pointer(t) }
-      debug_assert(store.extensions_menu_open.get(), "Site Controls opens (keys=\{keys})")
+      debug_assert(store.context_menu_kind.get() == "siteControls", "Site Controls opens (keys=\{keys})")
     }
     let closes = fn(label : String, want : String) {
       calls.clear()
       open(false)
       t.click(.Button, label=label)
       t.run_for(230.0)
-      debug_assert(calls.contains(want) && !store.extensions_menu_open.get(), label + " runs its command and puts the panel away: " + calls.join(","))
+      debug_assert(calls.contains(want) && store.context_menu_kind.get() != "siteControls", label + " runs its command and puts the panel away: " + calls.join(","))
     }
     store.apply_snapshot(extension_fixture(0,0,0))
     t.draw()
@@ -179,19 +179,17 @@ test "Site Controls: input source, focus destinations, quick actions, extension 
     debug_assert(t.get(.Button, label="Manage Extensions").focused, "with nothing installed the grid is its + tile, after the four actions")
     t.key(ui::key_enter)
     t.run_for(230.0)
-    debug_assert(calls.contains("executeCommand:{\"command\":\"openExtensions\"}") && !store.extensions_menu_open.get(), "the + tile reaches the manager")
+    debug_assert(calls.contains("executeCommand:{\"command\":\"openExtensions\"}") && !(store.context_menu_kind.get() == "siteControls"), "the + tile reaches the manager")
 
     closes("Copy URL", "copyCurrentUrl:{}")
     closes("Find in Page", "executeCommand:{\"command\":\"find\"}")
     closes("Developer Tools", "executeCommand:{\"command\":\"toggleDevTools\"}")
     closes("Site Settings", "createTab:{\"url\":\"chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.com\"}")
-    closes("Site Information: Secure", "createTab:{\"url\":\"chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.com\"}")
-    closes("Site Data and Permissions", "createTab:{\"url\":\"chrome://settings/content/all?searchSubpage=example.com\"}")
     calls.clear()
     open(false)
     t.click(.Button, label="Add Favorite")
     t.draw()
-    debug_assert(calls.contains("addFavorite:{}") && store.extensions_menu_open.get(), "the star toggles in place")
+    debug_assert(calls.contains("addFavorite:{}") && (store.context_menu_kind.get() == "siteControls"), "the star toggles in place")
     t.key(ui::key_escape)
     t.run_for(200.0)
 
@@ -211,7 +209,7 @@ test "Site Controls: input source, focus destinations, quick actions, extension 
       debug_assert(ringed == keys, "keyboard paints an in-tile outline, pointer paints none")
       t.key(ui::key_escape)
       t.run_for(200.0)
-      debug_assert(!store.extensions_menu_open.get() && t.get(.Button, label="Site Controls").focused, "Escape closes and returns to the button")
+      debug_assert(!(store.context_menu_kind.get() == "siteControls") && t.get(.Button, label="Site Controls").focused, "Escape closes and returns to the button")
       guard ui::view_tree() is Some(tree) else { panic("missing view") }
       debug_assert(tree.focused_now().1 == keys, "the button's ring follows input source")
     }
@@ -224,7 +222,7 @@ test "Site Controls: input source, focus destinations, quick actions, extension 
     }
     t.key(ui::key_code_f10, mods=ui::mod_shift_key)
     t.draw()
-    debug_assert(calls.contains("setExtensionPinned:{\"id\":\"example-2\",\"pinned\":false}") && store.extensions_menu_open.get(), "Shift+F10 on a focused tile changes its pin as a secondary press does: " + calls.join(","))
+    debug_assert(calls.contains("setExtensionPinned:{\"id\":\"example-2\",\"pinned\":false}") && (store.context_menu_kind.get() == "siteControls"), "Shift+F10 on a focused tile changes its pin as a secondary press does: " + calls.join(","))
     t.key(ui::key_escape)
     t.run_for(200.0)
     calls.clear()
@@ -238,10 +236,10 @@ test "Site Controls: input source, focus destinations, quick actions, extension 
     let tile = t.get(.Button, label="Tool 0").rect
     t.right_click(tile.0 + tile.2 / 2.0, tile.1 + tile.3 / 2.0)
     t.draw()
-    debug_assert(calls.contains("setExtensionPinned:{\"id\":\"example-0\",\"pinned\":false}") && store.extensions_menu_open.get(), "a secondary press unpins and keeps the panel open")
+    debug_assert(calls.contains("setExtensionPinned:{\"id\":\"example-0\",\"pinned\":false}") && (store.context_menu_kind.get() == "siteControls"), "a secondary press unpins and keeps the panel open")
     t.tap(2.0,560.0)
     t.run_for(200.0)
-    debug_assert(!store.extensions_menu_open.get() && t.focused() is None, "blank scrim closes without taking focus")
+    debug_assert(!(store.context_menu_kind.get() == "siteControls") && t.focused() is None, "blank scrim closes without taking focus")
     let pin = t.get(.Button, label="Launch 1").rect
     t.right_click(pin.0 + pin.2 / 2.0, pin.1 + pin.3 / 2.0)
     t.draw()
@@ -249,29 +247,29 @@ test "Site Controls: input source, focus destinations, quick actions, extension 
     open(false)
     t.click(.Button, label="Tool 0")
     t.run_for(180.0)
-    debug_assert(calls.contains("triggerExtensionAction:" + json_obj_extension_trigger("example-0",tile.0.to_int(),tile.1.to_int(),tile.2.to_int(),tile.3.to_int())) && !store.extensions_menu_open.get(), "a tile forwards its actual bounds and dismisses")
+    debug_assert(calls.contains("triggerExtensionAction:" + json_obj_extension_trigger("example-0",tile.0.to_int(),tile.1.to_int(),tile.2.to_int(),tile.3.to_int())) && !(store.context_menu_kind.get() == "siteControls"), "a tile forwards its actual bounds and dismisses")
     open(true)
     guard ui::view_tree() is Some(tree) else { panic("missing view") }
     for n in tree.said_order() {
       if n.said is Some(s) && s.label == "Create New" { tree.focus_to(Some(n.id), visible=true) |> ignore; break }
     }
     t.run_for(200.0)
-    debug_assert(!store.extensions_menu_open.get() && t.get(.Button,label="Create New").focused, "explicit focus transfer keeps the destination")
+    debug_assert(!(store.context_menu_kind.get() == "siteControls") && t.get(.Button,label="Create New").focused, "explicit focus transfer keeps the destination")
     store.apply_snapshot(extension_fixture(1,0,0))
     for backwards in [false,true] {
       open(true)
       for _ in 0..<16 {
         t.key(ui::key_tab, mods=if backwards { ui::mod_shift_key } else { 0 })
         t.draw()
-        if !store.extensions_menu_open.get() { break }
+        if !(store.context_menu_kind.get() == "siteControls") { break }
       }
-      debug_assert(!store.extensions_menu_open.get() && t.focused() is Some(_), "Tab exits to another control")
+      debug_assert(!(store.context_menu_kind.get() == "siteControls") && t.focused() is Some(_), "Tab exits to another control")
     }
     open(true)
     t.app_state(true, false)
     t.app_state(true, true)
     t.run_for(200.0)
-    debug_assert(!store.extensions_menu_open.get(), "deactivation dismisses the panel")
+    debug_assert(!(store.context_menu_kind.get() == "siteControls"), "deactivation dismisses the panel")
     t.dispose()
   })
 }
@@ -296,7 +294,7 @@ test "Site Controls: another tab or Space shown puts the panel away, and a press
       let foot = t.get(.Button, label="Site Data and Permissions").rect
       calls.clear()
       store.apply_snapshot(site_controls_tabs_snapshot(next.0, next.1))
-      debug_assert(!store.extensions_menu_open.get(), "tab \{next.0} in \{next.1} shown closes Site Controls at once")
+      debug_assert(!(store.context_menu_kind.get() == "siteControls"), "tab \{next.0} in \{next.1} shown closes Site Controls at once")
       // (inside the 100ms the panel takes to leave)
       t.run_for(30.0)
       t.button_down(x + w / 2.0, y + h / 2.0, 0)
@@ -308,7 +306,7 @@ test "Site Controls: another tab or Space shown puts the panel away, and a press
       for call in calls {
         debug_assert(!call.contains("chrome://settings"), "a press on the leaving panel opens nothing for the new page: " + call)
       }
-      debug_assert(t.query(.Dialog, label="Site Controls") is None && !store.extensions_menu_open.get(), "the panel is gone after the switch to tab \{next.0}")
+      debug_assert(t.query(.Dialog, label="Site Controls") is None && !(store.context_menu_kind.get() == "siteControls"), "the panel is gone after the switch to tab \{next.0}")
     }
     // The same tab going to another address keeps its panel, which now speaks of that address.
     store.apply_snapshot(site_controls_tabs_snapshot(1, "s0"))
@@ -317,7 +315,7 @@ test "Site Controls: another tab or Space shown puts the panel away, and a press
     let alpha = site_controls_tabs_snapshot(1, "s0")
     store.apply_snapshot(SidebarSnapshot::{ ..alpha, active_url: "https://moved.example/page" })
     t.run_for(250.0)
-    debug_assert(store.extensions_menu_open.get() && words_in(t, "moved.example", t.get(.Dialog, label="Site Controls").rect), "a navigation in the same tab keeps the panel on the new site")
+    debug_assert((store.context_menu_kind.get() == "siteControls") && words_in(t, "moved.example", t.get(.Dialog, label="Site Controls").rect), "a navigation in the same tab keeps the panel on the new site")
     calls.clear()
     t.click(.Button, label="Site Settings")
     t.run_for(200.0)
@@ -354,7 +352,7 @@ test "Site Controls: a site's settings and data are named by its origin and host
     let snap = extension_fixture(0, 0, 0)
     store.apply_snapshot(SidebarSnapshot::{ ..snap, active_url: "https://reader@example.test:8443/inbox" })
     t.run_for(250.0)
-    for row in [("Site Settings", "chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.test%3A8443"), ("Site Information: Secure", "chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.test%3A8443"), ("Site Data and Permissions", "chrome://settings/content/all?searchSubpage=example.test")] {
+    for row in [("Site Settings", "chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.test%3A8443"), ("Site Data and Permissions", "chrome://settings/content/all?searchSubpage=example.test")] {
       calls.clear()
       site_controls_open_by_pointer(t)
       let panel = t.get(.Dialog, label="Site Controls")
@@ -393,9 +391,11 @@ test "Site Controls: the foot says Internal only of the browser's own pages" {
       store.apply_snapshot(SidebarSnapshot::{ ..snap, active_url: c.0, active_security_level: c.1 })
       t.run_for(120.0)
       let panel = t.get(.Dialog, label="Site Controls")
-      let foot = t.get(.Button, label=c.2, within=panel)
-      debug_assert(words_in(t, c.3, foot.rect), c.0 + " shows " + c.3)
-      debug_assert(c.3 == "Internal" || t.query(.Button, label="Site Information: Internal", within=panel) is None, c.0 + " is not called Internal")
+      if !site_privacy_shown(store) {
+        let foot = t.get(.Button, label=c.2, within=panel)
+        debug_assert(words_in(t, c.3, foot.rect), c.0 + " shows " + c.3)
+        debug_assert(c.3 == "Internal" || t.query(.Button, label="Site Information: Internal", within=panel) is None, c.0 + " is not called Internal")
+      }
       debug_assert(t.contrast_faults().length() == 0, c.0 + " foot contrast: " + t.contrast_faults().join(" | "))
     }
     t.dispose()
@@ -419,7 +419,7 @@ test "Site Controls: live site permissions toggle/reset and PWA install/open row
         let store = SidebarStore::new(6140, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
         lg::set_dark(Some(dark))
         // (a 160pt sidebar's panel puts each row's controls under its words, whole: taller, so in a taller window)
-        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=if width < 222 { 900.0 } else { 620.0 }, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=if width < 222 { 900.0 } else { 720.0 }, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
         store.apply_snapshot(SidebarSnapshot::{ ..rich, dark_mode: dark, has_dark_mode: true })
         t.run_for(250.0)
         site_controls_open_by_pointer(t)
@@ -443,25 +443,25 @@ test "Site Controls: live site permissions toggle/reset and PWA install/open row
         calls.clear()
         t.click(.Button, label="Camera: Allow")
         t.draw()
-        debug_assert(calls.contains("setSitePermission:{\"key\":\"camera\",\"state\":\"block\"}") && store.extensions_menu_open.get(), "Camera toggle sends setSitePermission block in place: " + calls.join(","))
+        debug_assert(calls.contains("setSitePermission:{\"key\":\"camera\",\"state\":\"block\"}") && (store.context_menu_kind.get() == "siteControls"), "Camera toggle sends setSitePermission block in place: " + calls.join(","))
 
         // Toggle Notifications Blocked -> Allow (panel stays open)
         calls.clear()
         t.click(.Button, label="Notifications: Blocked")
         t.draw()
-        debug_assert(calls.contains("setSitePermission:{\"key\":\"notifications\",\"state\":\"allow\"}") && store.extensions_menu_open.get(), "Notifications toggle sends setSitePermission allow in place: " + calls.join(","))
+        debug_assert(calls.contains("setSitePermission:{\"key\":\"notifications\",\"state\":\"allow\"}") && (store.context_menu_kind.get() == "siteControls"), "Notifications toggle sends setSitePermission allow in place: " + calls.join(","))
 
         // Reset Camera -> Ask (panel stays open)
         calls.clear()
         t.click(.Button, label="Reset Camera")
         t.draw()
-        debug_assert(calls.contains("setSitePermission:{\"key\":\"camera\",\"state\":\"ask\"}") && store.extensions_menu_open.get(), "Reset Camera sends setSitePermission ask in place: " + calls.join(","))
+        debug_assert(calls.contains("setSitePermission:{\"key\":\"camera\",\"state\":\"ask\"}") && (store.context_menu_kind.get() == "siteControls"), "Reset Camera sends setSitePermission ask in place: " + calls.join(","))
 
         // Trigger Install PWA -> closes panel and sends triggerPwaAction install
         calls.clear()
         t.click(.Button, label="Install Meet Studio")
         t.run_for(230.0)
-        debug_assert(calls.contains("triggerPwaAction:{\"action\":\"install\"}") && !store.extensions_menu_open.get(), "Install PWA closes panel and sends install: " + calls.join(","))
+        debug_assert(calls.contains("triggerPwaAction:{\"action\":\"install\"}") && !(store.context_menu_kind.get() == "siteControls"), "Install PWA closes panel and sends install: " + calls.join(","))
 
         // Switch to installed PWA -> shows Open in Meet Studio and sends open
         store.apply_snapshot(SidebarSnapshot::{ ..rich, dark_mode: dark, has_dark_mode: true, active_pwa_state: "installed", active_pwa_name: "Meet Studio" })
@@ -470,7 +470,7 @@ test "Site Controls: live site permissions toggle/reset and PWA install/open row
         calls.clear()
         t.click(.Button, label="Open in Meet Studio")
         t.run_for(230.0)
-        debug_assert(calls.contains("triggerPwaAction:{\"action\":\"open\"}") && !store.extensions_menu_open.get(), "Open in PWA closes panel and sends open: " + calls.join(","))
+        debug_assert(calls.contains("triggerPwaAction:{\"action\":\"open\"}") && !(store.context_menu_kind.get() == "siteControls"), "Open in PWA closes panel and sends open: " + calls.join(","))
 
         // Fallback names when activePwaName is empty
         store.apply_snapshot(SidebarSnapshot::{ ..rich, dark_mode: dark, has_dark_mode: true, active_pwa_state: "installable", active_pwa_name: "" })
@@ -507,7 +507,7 @@ test "Site Controls: Auto PiP shows Reset only for the site's own setting, toggl
         let calls : Array[String] = []
         let store = SidebarStore::new(6150, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
         lg::set_dark(Some(dark))
-        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=if width < 222 { 900.0 } else { 620.0 }, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=if width < 222 { 900.0 } else { 720.0 }, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
         for step in [0, 1] {
           let snap = if step == 0 { following } else { blocked }
           store.apply_snapshot(SidebarSnapshot::{ ..snap, dark_mode: dark, has_dark_mode: true })
@@ -534,18 +534,53 @@ test "Site Controls: Auto PiP shows Reset only for the site's own setting, toggl
           if step == 0 {
             t.click(.Button, label="Auto PiP: Allow")
             t.draw()
-            debug_assert(calls.contains("setSitePermission:{\"key\":\"auto_pip\",\"state\":\"block\"}") && store.extensions_menu_open.get(), tag + ": Allow -> Block in place: " + calls.join(","))
+            debug_assert(calls.contains("setSitePermission:{\"key\":\"auto_pip\",\"state\":\"block\"}") && (store.context_menu_kind.get() == "siteControls"), tag + ": Allow -> Block in place: " + calls.join(","))
           } else {
             t.click(.Button, label="Reset Auto PiP")
             t.draw()
-            debug_assert(calls.contains("setSitePermission:{\"key\":\"auto_pip\",\"state\":\"ask\"}") && store.extensions_menu_open.get(), tag + ": Reset clears the site's own setting in place: " + calls.join(","))
+            debug_assert(calls.contains("setSitePermission:{\"key\":\"auto_pip\",\"state\":\"ask\"}") && (store.context_menu_kind.get() == "siteControls"), tag + ": Reset clears the site's own setting in place: " + calls.join(","))
           }
           // (put the panel away before the next snapshot reopens it)
-          store.extensions_menu_open.set(false)
+          store.close_context_menu()
           t.run_for(250.0)
         }
         t.dispose()
       }
     }
+  })
+}
+
+test "Site Controls: window blur during in-flight popupOpen does not cancel popup, blur on settled inline fallback closes it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(6149, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(extension_fixture(0, 0, 0))
+    t.draw()
+    // Open Site Controls via keyboard; while popup.opening is still in-flight (within 240ms hold),
+    // simulate Windows synchronous OnBlur from native popup widget Activate before Reply("popupOpen").
+    for _ in 0..<40 {
+      if t.query(.Button, label="Site Controls") is Some(b) && b.focused { break }
+      t.key(ui::key_tab)
+      t.draw()
+    }
+    calls.clear()
+    t.key(ui::key_enter)
+    t.run_for(50.0)
+    debug_assert(store.context_menu_kind.get() == "siteControls" && store.popup_holds_menu(), "popup request is in flight")
+    t.app_state(true, false)
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "siteControls", "blur while popup is in flight must not close siteControls")
+    let mut saw_popup_close = false
+    for c in calls { if c.starts_with("popupClose:") { saw_popup_close = true } }
+    debug_assert(!saw_popup_close, "blur while popup is in flight must not emit popupClose: " + calls.join(","))
+    // Restore focus and let popup hold expire into inline fallback; now a real blur closes the inline card.
+    t.app_state(true, true)
+    t.run_for(500.0)
+    debug_assert(store.context_menu_kind.get() == "siteControls" && !store.popup_holds_menu(), "settled on inline fallback card")
+    t.app_state(true, false)
+    t.run_for(200.0)
+    debug_assert(store.context_menu_kind.get() != "siteControls", "blur on settled inline fallback closes siteControls")
+    t.dispose()
   })
 }

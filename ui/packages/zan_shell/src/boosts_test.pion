@@ -65,642 +65,6 @@ fn boost_open_from_site_controls(t : ui::Tester) -> Unit {
   t.run_for(300.0)
 }
 
-test "Boost panel: from Site Controls, one card and its Zap, Code and Boosts beside the page, changes kept on an older host, light and dark" {
-  with_zan_test_globals(fn() {
-    for dark in [false, true] {
-      for width in [190, 240, 320] {
-        let calls : Array[(String, String)] = []
-        let store = SidebarStore::new(19602, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=720.0, platform=0, keys=0, theme=lg::ui_theme, fanout_limit=64)
-        let snap = boost_fixture("https://docs.example.com/guide", "")
-        store.apply_snapshot(SidebarSnapshot::{ ..snap, dark_mode: dark, has_dark_mode: true })
-        t.run_for(250.0)
-        let address = t.get(.Region, label="Address Bar Host").rect
-        boost_open_from_site_controls(t)
-        debug_assert(!store.extensions_menu_open.get() && store.boost_open.get(), "Boost This Site puts Site Controls away and opens the panel")
-        let panel = t.get(.Dialog, label="Boost")
-        let (px, py, pw, ph) = panel.rect
-        debug_assert(px >= 8.0 && px + pw <= width.to_double() - 8.0 && py >= address.1 + address.3 && py + ph <= 712.0, "the panel hangs under the address inside the sidebar at \{width}")
-        debug_assert(pw == (width.to_double() - 16.0).min(208.0), "a slim 208pt card, narrowed only by a narrower sidebar")
-        let check = fn(page : String) {
-          let box = t.get(.Dialog, label="Boost")
-          let parts = t.all(.Button, within=box)
-          for sw in t.all(.Switch, within=box) { parts.push(sw) }
-          for sl in t.all(.Slider, within=box) { parts.push(sl) }
-          for b in parts {
-            debug_assert(rect_inside(b.rect, box.rect) && seen_whole(t, b), b.label + " whole inside the panel on " + page + " at \{width}")
-          }
-          debug_assert(box.rect.1 + box.rect.3 <= 712.0, page + " fits the window at \{width}")
-          t.assert_shadow_clip(sigma=2.5, include_viewport=true)
-          debug_assert(t.contrast_faults().length() == 0, page + " contrast at \{width}: " + t.contrast_faults().join(" | "))
-          debug_assert(t.fanout_faults().length() == 0, page + " fan-out: " + t.fanout_faults().join(" | "))
-          lg::assert_apple_ui(t, label="boost_\{page}_\{dark}_\{width}")
-        }
-        check("card")
-        // (as Arc's card: the canvas square, the size and case pills halves of one row, the faces' card as wide as they)
-        let canvas_box = t.get(.Slider, label="Site Color").rect
-        let size_pill = t.get(.Button, label="Text Size 100%").rect
-        let case_pill = t.get(.Button, label="Text Case Aa").rect
-        let first_face = t.get(.Button, label="Original").rect
-        let last_face = t.get(.Button, label="Rounded").rect
-        debug_assert((canvas_box.2 - canvas_box.3).abs() < 0.5 && (size_pill.2 - case_pill.2).abs() < 0.5, "a square canvas and two equal pills at \{width}")
-        debug_assert(first_face.0 >= canvas_box.0 && last_face.0 + last_face.2 <= canvas_box.0 + canvas_box.2 && (case_pill.0 + case_pill.2 - (canvas_box.0 + canvas_box.2)).abs() < 0.5, "flush edges at \{width}")
-        // (a press on the canvas tints the site with the color under it; the arrows move it along)
-        let canvas = t.get(.Slider, label="Site Color").rect
-        t.tap(canvas.0 + canvas.2 * 0.5, canvas.1 + 10.0)
-        t.run_for(200.0)
-        let first = store.boosts.get()[0].color_hex
-        debug_assert(store.boosts.get().length() == 1 && first.length() == 7 && first == ov_ascii_lower(first) && store.boosts.get()[0].enabled, "a color makes the Boost at once: " + first)
-        debug_assert(boost_calls_with(calls, "saveBoost").length() == 1 && boost_calls_with(calls, "saveBoost")[0].contains("\"colorHex\":\"" + first + "\""), "and hands it to the host")
-        let (hue, _) = boost_hsv_of(first)
-        debug_assert((hue - 275.0).abs() < 12.0, "the top's middle is the ring's there, between blue and pink: \{hue}")
-        t.run_for(300.0)
-        check("card_tinted")
-        t.click(.Button, label="Smart Dark Mode")
-        t.click(.Button, label="Text Size 100%")
-        t.click(.Button, label="Mono")
-        t.click(.Button, label="Text Case Aa")
-        t.run_for(200.0)
-        let b = store.boosts.get()[0]
-        debug_assert(b.invert && b.font_size_pct == 110 && b.font_family == "mono" && b.text_case == "uppercase", "every change kept here: \{b.font_size_pct} \{b.font_family} \{b.text_case}")
-        t.click(.Button, label="Original Colors")
-        t.run_for(200.0)
-        debug_assert(store.boosts.get()[0].color_hex == "" && !store.boosts.get()[0].invert && store.boosts.get()[0].font_family == "mono", "Original Colors gives the site its colors back, keeping the type")
-        t.click(.Button, label="Zap Elements")
-        t.run_for(300.0)
-        debug_assert(store.boost_tab.get() == "main" && store.boost_zap_active.get() && boost_calls_with(calls, "startBoostZap").length() == 1, "the Zap row starts zapping in place")
-        check("zap_active")
-        t.click(.Button, label="Done Zapping")
-        t.run_for(200.0)
-        debug_assert(!store.boost_zap_active.get() && boost_calls_with(calls, "stopBoostZap").length() == 1, "a second press on Zap ends it")
-        t.click(.Button, label="Custom CSS")
-        t.run_for(300.0)
-        debug_assert(t.find_last("CSS") is Some(_) && t.find_last("Back") is Some(_), "Code view shows Arc CSS badge and Back")
-        check("code")
-        t.click(.Button, label="Back to Boost")
-        t.run_for(300.0)
-        t.click(.Button, label="Boost Menu")
-        t.run_for(200.0)
-        t.click(.Button, label="All Boosts...")
-        t.run_for(300.0)
-        check("all")
-        t.click(.Button, label="Back to Boost")
-        t.run_for(300.0)
-        debug_assert(store.boost_tab.get() == "main", "back on the card")
-        // (no redundant bottom Boost On switch on the main card)
-        debug_assert(t.query(.Switch, label="Boost docs.example.com") is None, "bottom Boost On switch removed from main card")
-        // (the panel's ground is arrow, not hand; a press there leaves it open)
-        t.move_to(px + 3.0, py + 3.0)
-        debug_assert(t.cursor() == view::Cursor::Arrow, "panel ground cursor: " + t.cursor().to_string())
-        t.tap(px + 3.0, py + 3.0)
-        t.run_for(200.0)
-        debug_assert(store.boost_open.get(), "a press on the panel's ground keeps it")
-        t.key(ui::key_escape)
-        t.run_for(250.0)
-        debug_assert(!store.boost_open.get() && t.query(.Dialog, label="Boost") is None, "Escape puts it away")
-        t.dispose()
-      }
-    }
-  })
-}
-
-test "Boost panel: Zap from the host opens it, Undo and Reset, CSS applied, every Boost, delete" {
-  with_zan_test_globals(fn() {
-    let calls : Array[(String, String)] = []
-    let store = SidebarStore::new(19603, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
-    let news = "{\"host\":\"news.example.com\",\"enabled\":false,\"invert\":true}"
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[" + boost_docs_json + "," + news + "],\"activeBoostHost\":\"docs.example.com\",\"boostZapActive\":false"))
-    t.run_for(250.0)
-    debug_assert(!store.boost_open.get(), "closed at rest")
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[" + boost_docs_json + "," + news + "],\"activeBoostHost\":\"docs.example.com\",\"boostZapActive\":true"))
-    t.run_for(300.0)
-    debug_assert(store.boost_open.get() && store.boost_tab.get() == "main" && store.boost_zap_active.get() && t.find_last("2") is Some(_), "Zap begun elsewhere opens the panel in Zap mode with live count")
-    t.click(.Button, label="Boost Menu")
-    t.run_for(120.0)
-    t.click(.Button, label="Undo Last Zap")
-    t.run_for(200.0)
-    debug_assert(store.boosts.get()[0].zapped_selectors == [".cookie-banner"] && boost_calls_with(calls, "undoBoostZap") == ["{\"host\":\"docs.example.com\"}"], "Undo takes back the last")
-    t.click(.Button, label="Boost Menu")
-    t.run_for(120.0)
-    t.click(.Button, label="Reset Zaps")
-    t.run_for(200.0)
-    debug_assert(store.boosts.get()[0].zapped_selectors.length() == 0 && boost_calls_with(calls, "resetBoostZaps").length() == 1, "Reset brings every one back")
-    t.click(.Button, label="Done Zapping")
-    t.run_for(200.0)
-    t.click(.Button, label="Custom CSS")
-    t.run_for(200.0)
-    debug_assert(t.get(.Button, label="Apply CSS").disabled, "nothing to apply while the CSS is as kept")
-    t.click(.TextField, label="Custom CSS")
-    t.type_text("a{}")
-    t.run_for(100.0)
-    t.click(.Button, label="Apply CSS")
-    t.run_for(200.0)
-    debug_assert(store.boosts.get()[0].custom_css.contains("a{}") && store.boosts.get()[0].custom_css.length() == 20, "Apply keeps the CSS: " + store.boosts.get()[0].custom_css)
-    t.click(.Button, label="Back to Boost")
-    t.run_for(200.0)
-    t.click(.Button, label="Boost Menu")
-    t.run_for(200.0)
-    t.click(.Button, label="All Boosts...")
-    t.run_for(250.0)
-    debug_assert(store.boost_tab.get() == "all" && t.query(.Switch, label="Boost news.example.com") is Some(_), "every Boost listed")
-    lg::assert_apple_ui(t, label="boost_all")
-    t.click(.Switch, label="Boost news.example.com")
-    t.click(.Button, label="Delete Boost news.example.com")
-    t.run_for(250.0)
-    debug_assert(boost_calls_with(calls, "toggleBoost") == ["{\"host\":\"news.example.com\",\"enabled\":true}"] && boost_calls_with(calls, "deleteBoost") == ["{\"host\":\"news.example.com\"}"], "another site's Boost turned on and deleted from the list")
-    t.click(.Button, label="Delete Boost docs.example.com")
-    t.run_for(250.0)
-    debug_assert(store.boosts.get().length() == 0 && store.boost_open.get(), "this site's Boost deleted, the panel stays")
-    t.click(.Button, label="Back to Boost")
-    t.run_for(250.0)
-    debug_assert(t.get(.Button, label="Reset Boost").disabled && t.find_last("Size") is Some(_) && t.find_last("Case") is Some(_), "a site without one: nothing to reset, default Size and Case pills")
-    t.dispose()
-  })
-}
-
-test "Boost from the Command Bar and on pages without one" {
-  with_zan_test_globals(fn() {
-    let calls : Array[(String, String)] = []
-    let store = SidebarStore::new(19604, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-    let bar = SidebarStore::new(19605, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=640.0, theme=lg::ui_theme)
-    store.apply_snapshot(boost_fixture("chrome://newtab/", ""))
-    bar.apply_snapshot(boost_fixture("chrome://newtab/", ""))
-    t.run_for(250.0)
-    site_controls_open_by_pointer(t)
-    debug_assert(t.query(.Button, label="Boost This Site") is None, "no way into a Boost where none applies")
-    t.key(ui::key_escape)
-    t.run_for(200.0)
-    let other = SidebarStore::new(19606, fn(_, _) { () }, fn(_, _, _, _) { () })
-    other.apply_snapshot(parse_snapshot_json("{\"windowId\":\"w2\"}"))
-    ov_execute_action_id(other, "boost_edit")
-    t.run_for(250.0)
-    debug_assert(!store.boost_open.get(), "another window's Command Bar leaves this sidebar alone")
-    ov_execute_action_id(bar, "boost_edit")
-    t.run_for(300.0)
-    debug_assert(store.boost_open.get() && t.find_last("Open a site to change its colors, type and clutter. Your Boosts are below.") is Some(_) && t.query(.Slider, label="Site Color") is None, "a calm word, no pages, on a page without a Boost")
-    debug_assert(store.status_notice.get() == "" && t.contrast_faults().length() == 0, "nothing red")
-    lg::assert_apple_ui(t, label="boost_none")
-    t.click(.Button, label="Close Boost")
-    t.run_for(250.0)
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ""))
-    bar.apply_snapshot(boost_fixture("https://docs.example.com/", ""))
-    ov_execute_action_id(bar, "boost_zap")
-    t.run_for(300.0)
-    debug_assert(store.boost_open.get() && store.boost_tab.get() == "main" && store.boost_zap_active.get() && boost_calls_with(calls, "startBoostZap").length() == 1, "Zap Elements opens the panel in Zap mode and starts")
-    let mut listed = 0
-    for a in ov_builtin_actions(bar) { if a.0.starts_with("boost_") { listed += 1 } }
-    debug_assert(listed == 3 && boost_calls_with(calls, "overlayClose").length() == 2, "three Boost actions in the Command Bar, each closing it")
-    t.dispose()
-  })
-}
-
-test "Boost panel: Site Controls, a context menu, the toolbar or another Profile put it away; a refusal undoes the change" {
-  with_zan_test_globals(fn() {
-    let calls : Array[(String, String)] = []
-    let store = SidebarStore::new(19607, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ""))
-    t.run_for(250.0)
-    boost_command(store, "zap")
-    t.run_for(300.0)
-    debug_assert(store.boost_open.get() && store.boost_zap_active.get(), "zapping")
-    let cap = t.get(.Region, label="Address Bar Host").rect
-    t.move_to(cap.0 + cap.2 / 2.0, cap.1 + cap.3 / 2.0)
-    t.run_for(250.0)
-    t.click(.Button, label="Site Controls")
-    t.run_for(250.0)
-    debug_assert(!store.boost_open.get() && !store.boost_zap_active.get() && boost_calls_with(calls, "stopBoostZap").length() == 1, "Site Controls puts the panel away and ends the Zap")
-    t.key(ui::key_escape)
-    t.run_for(200.0)
-    boost_open(store, "code")
-    t.run_for(300.0)
-    t.click(.TextField, label="Custom CSS")
-    t.type_text("b{}")
-    t.run_for(100.0)
-    boost_put(store, BoostItem::{ ..BoostItem::blank("docs.example.com"), color_hex: "#30a46c" })
-    store.apply_snapshot(SidebarSnapshot::{ ..boost_fixture("https://docs.example.com/", ""), active_profile_id: "Other" })
-    t.run_for(300.0)
-    debug_assert(!store.boost_open.get() && store.boosts.get().length() == 0, "another Profile: panel away, an older host's Boosts kept here gone")
-    boost_open(store, "code")
-    t.run_for(300.0)
-    debug_assert(t.find_last("b{}") is None, "the other Profile's draft does not follow")
-    store.context_menu_kind.set("app")
-    t.run_for(200.0)
-    debug_assert(!store.boost_open.get(), "a context menu puts it away")
-    store.close_context_menu()
-    boost_open(store, "main")
-    store.apply_snapshot(SidebarSnapshot::{ ..boost_fixture("https://docs.example.com/", ""), active_profile_id: "Other", top_toolbar_visible: true })
-    t.run_for(300.0)
-    debug_assert(!store.boost_open.get(), "its anchor moving to the toolbar puts it away")
-    let known = SidebarSnapshot::{ ..boost_fixture("https://docs.example.com/", ",\"boosts\":[],\"boostZapActive\":false"), active_profile_id: "Other" }
-    store.apply_snapshot(known)
-    boost_zap(store, true)
-    boost_put(store, BoostItem::blank("docs.example.com"))
-    store.track_invoke(950L, "startBoostZap")
-    store.handle_invoke_reply(950L, false, "\"unsupported_page\"")
-    debug_assert(!store.boost_zap_active.get() && store.boosts.get().length() == 0, "a refused call goes back to what the host last said")
-    t.dispose()
-  })
-}
-
-test "Boost panel: fifteen Boosts scroll inside the list" {
-  with_zan_test_globals(fn() {
-    let store = SidebarStore::new(19608, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=640.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
-    let many : Array[String] = []
-    for i in 0..<15 { many.push("{\"host\":\"site\{i}.example.com\",\"enabled\":\{i % 2 == 0}}") }
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[" + many.join(",") + "],\"activeBoostHost\":\"docs.example.com\""))
-    boost_open(store, "all")
-    t.run_for(300.0)
-    let box = t.get(.Dialog, label="Boost").rect
-    debug_assert(box.1 + box.3 <= 632.0, "the panel stays inside the window")
-    for sw in t.all(.Switch, within=t.get(.Dialog, label="Boost")) {
-      let (l, top, r, btm) = t.seen_bounds_of(sw)
-      if btm > top && l > -1.0e8 { debug_assert(l >= box.0 && top >= box.1 && r <= box.0 + box.2 && btm <= box.1 + box.3, sw.label + " seen only inside the panel") }
-    }
-    t.assert_shadow_clip(sigma=2.5, include_viewport=true)
-    debug_assert(t.fanout_faults().length() == 0 && t.contrast_faults().length() == 0, "fan-out and contrast")
-    lg::assert_apple_ui(t, label="boost_many")
-    boost_open(store, "code")
-    t.run_for(300.0)
-    debug_assert(t.find_last("Ctrl+Enter to apply") is Some(_), "Windows and Linux say Ctrl+Enter")
-    t.dispose()
-  })
-}
-
-test "Boost canvas: colors there and back, the arrows' steps" {
-  // (each corner the ring's hue there; the middle a near grey; the edges held)
-  for c in [(0.0, 0.0, 230.0), (1.0, 0.0, 320.0), (1.0, 1.0, 30.0), (0.0, 1.0, 130.0)] {
-    let (h, s) = boost_hsv_of(boost_canvas_hex(c.0, c.1))
-    debug_assert((h - c.2).abs() < 4.0 && s > 0.95, "the corner at \{c.0},\{c.1} is the ring's \{c.2}°: \{h}")
-  }
-  debug_assert(boost_hsv_of(boost_canvas_hex(0.5, 0.5)).1 < 0.12 && boost_canvas_hex(2.0, -1.0) == boost_canvas_hex(1.0, 0.0), "a near grey in the middle, the edges held")
-  for p in [(0.3, 0.3), (0.7, 0.2), (0.8, 0.6), (0.4, 0.75), (0.25, 0.5), (0.5, 0.12)] {
-    let back = boost_canvas_at(boost_canvas_hex(p.0, p.1))
-    debug_assert((back.0 - p.0).abs() < 0.02 && (back.1 - p.1).abs() < 0.02, "\{p.0},\{p.1} comes back where it was picked: \{back.0},\{back.1}")
-  }
-  let (blue_a, blue_d) = boost_canvas_at("#0090ff")
-  debug_assert(blue_a < 0.5 && blue_d < 0.5, "blue sits toward the ring's blue, the top left")
-  with_zan_test_globals(fn() {
-    let store = SidebarStore::new(19609, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme)
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[" + boost_docs_json + "],\"activeBoostHost\":\"docs.example.com\""))
-    boost_open(store, "main")
-    t.run_for(300.0)
-    t.click(.Slider, label="Site Color")
-    t.run_for(100.0)
-    let before = boost_canvas_at(store.boosts.get()[0].color_hex)
-    t.key(ui::key_code_right)
-    t.run_for(100.0)
-    let after = boost_canvas_at(store.boosts.get()[0].color_hex)
-    debug_assert(after.0 > before.0 + 0.02 && (after.1 - before.1).abs() < 0.03, "→ moves the handle right, on the same line: \{before.0} → \{after.0}")
-    t.dispose()
-  })
-}
-
-test "Boost card R4: sliders rest without a tint, a drag sends few and lands its last, the right edge holds, keys with modifiers pass" {
-  with_zan_test_globals(fn() {
-    let calls : Array[(String, String)] = []
-    let store = SidebarStore::new(19610, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ""))
-    boost_open(store, "main")
-    t.run_for(300.0)
-    t.click(.Button, label="Adjust Colors")
-    t.run_for(200.0)
-    debug_assert(t.get(.Slider, label="Contrast").disabled && t.get(.Slider, label="Brightness").disabled, "no tint: sliders are genuinely disabled")
-    let bright = t.get(.Slider, label="Brightness").rect
-    t.tap(bright.0 + bright.2 - 4.0, bright.1 + bright.3 / 2.0)
-    t.run_for(100.0)
-    debug_assert(store.boosts.get().length() == 0 && boost_calls_with(calls, "saveBoost").length() == 0, "no tint: brightness rests, saving nothing")
-    let c = t.get(.Slider, label="Site Color").rect
-    t.drag(c.0 + 20.0, c.1 + 30.0, c.0 + c.2 + 40.0, c.1 + 30.0, steps=40)
-    t.run_for(200.0)
-    debug_assert(t.query(.Dialog, label="Adjust Colors") is None, "dragging on canvas dismisses the Sliders popover")
-    let saves = boost_calls_with(calls, "saveBoost")
-    let last = store.boosts.get()[0].color_hex
-    debug_assert(saves.length() >= 2 && saves.length() < 30, "a 40-step drag tells the host a few times, not each step: \{saves.length()}")
-    debug_assert(saves[saves.length() - 1].contains("\"colorHex\":\"" + last + "\""), "the last color is told as it lets go")
-    debug_assert(boost_canvas_at(last).0 > 0.75, "dragged past the right edge, the handle stays on the right: " + last)
-    t.click(.Button, label="Adjust Colors")
-    t.run_for(200.0)
-    debug_assert(!t.get(.Slider, label="Contrast").disabled && !t.get(.Slider, label="Brightness").disabled, "a tint: sliders enable")
-    let bright2 = t.get(.Slider, label="Brightness").rect
-    let before_light = store.boosts.get()[0].color_lightness
-    t.tap(bright2.0 + bright2.2 - 4.0, bright2.1 + bright2.3 / 2.0)
-    t.run_for(100.0)
-    debug_assert(store.boosts.get()[0].color_lightness > before_light, "a tint: brightness wakes")
-    t.click(.Button, label="Adjust Colors")
-    t.run_for(150.0)
-    let n = boost_calls_with(calls, "saveBoost").length()
-    t.tap(c.0 + c.2 - 12.0, c.1 + 30.0)
-    t.run_for(100.0)
-    debug_assert(boost_calls_with(calls, "saveBoost").length() <= n + 1, "pressing where the color already is tells nothing new more than once")
-    let before = store.boosts.get()[0].color_hex
-    t.key(ui::key_code_left, mods=8)
-    t.run_for(100.0)
-    debug_assert(store.boosts.get()[0].color_hex == before, "⌘← is the page's, not the canvas's")
-    t.key(ui::key_code_right)
-    t.run_for(100.0)
-    debug_assert(boost_canvas_at(store.boosts.get()[0].color_hex).0 > 0.75, "→ at the right edge holds there")
-    t.dispose()
-  })
-}
-
-test "Boost card R4: back ends a Zap, the Command Bar's Zap starts in the sidebar, private windows offer none, odd colors drawn as none, a refusal keeps the draft" {
-  with_zan_test_globals(fn() {
-    let calls : Array[(String, String)] = []
-    let store = SidebarStore::new(19611, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-    let bar = SidebarStore::new(19612, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme)
-    let known = boost_fixture("https://docs.example.com/", ",\"boosts\":[" + boost_docs_json + "],\"activeBoostHost\":\"docs.example.com\",\"boostZapActive\":false")
-    store.apply_snapshot(known)
-    bar.apply_snapshot(known)
-    t.run_for(250.0)
-    ov_execute_action_id(bar, "boost_zap")
-    t.run_for(300.0)
-    debug_assert(store.boost_zap_active.get() && !bar.boost_zap_active.get() && boost_calls_with(calls, "startBoostZap").length() == 1, "the sidebar starts the Zap the Command Bar asked for")
-    t.click(.Button, label="Done Zapping")
-    t.run_for(300.0)
-    debug_assert(!store.boost_zap_active.get() && boost_calls_with(calls, "stopBoostZap").length() == 1 && store.boost_tab.get() == "main", "Done Zapping ends the Zap on the card")
-    t.click(.Button, label="Custom CSS")
-    t.run_for(300.0)
-    t.click(.TextField, label="Custom CSS")
-    t.type_text("z{}")
-    t.run_for(100.0)
-    let draft = store.boost_css.text()
-    boost_put(store, BoostItem::{ ..store.boosts.get()[0], invert: false })
-    store.track_invoke(960L, "saveBoost")
-    store.handle_invoke_reply(960L, false, "\"profile_store_unavailable\"")
-    t.run_for(100.0)
-    debug_assert(store.boost_css.text() == draft && draft.contains("z{}"), "a refusal leaves the CSS being written as it is")
-    let odd = parse_snapshot_json("{\"boosts\":[{\"host\":\"a.example.com\",\"colorHex\":\"#12GG45\"},{\"host\":\"b.example.com\",\"colorHex\":\"0090ff\"}]}").boosts
-    debug_assert(odd.length() == 2 && odd[0].color_hex == "" && odd[1].color_hex == "" && boost_hex_rgba("#12GG45") == 0L, "a color not `#rrggbb` is none")
-    store.apply_snapshot(SidebarSnapshot::{ ..known, is_off_the_record: true })
-    t.run_for(250.0)
-    debug_assert(t.find_last("Not in private windows") is Some(_) && t.query(.Slider, label="Site Color") is None, "a private window offers no Boost")
-    t.dispose()
-  })
-}
-
-test "Boost card R6: Adjust Colors popover floats without stretching card; live host controls, pills, shuffle, Site Controls" {
-  with_zan_test_globals(fn() {
-    for dark in [false, true] {
-      for h in [600.0, 640.0, 720.0] {
-        for w in [190.0, 240.0] {
-          let calls : Array[(String, String)] = []
-          let store = SidebarStore::new(19613, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-          let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=w, h=h, theme=lg::ui_theme, fanout_limit=64)
-          store.apply_snapshot(SidebarSnapshot::{ ..boost_fixture("https://docs.example.com/", ",\"boosts\":[" + boost_docs_json + "],\"activeBoostHost\":\"docs.example.com\""), dark_mode: dark, has_dark_mode: true })
-          t.run_for(250.0)
-          let address = t.get(.Region, label="Address Bar Host").rect
-          boost_open(store, "main")
-          t.run_for(300.0)
-          let closed_h = t.get(.Dialog, label="Boost").rect.3
-          for open in [false, true] {
-            if open { t.click(.Button, label="Adjust Colors"); t.run_for(300.0) }
-            let box = t.get(.Dialog, label="Boost").rect
-            debug_assert(box.1 >= address.1 + address.3 && box.1 + box.3 <= h - 7.5, "the card keeps below the address and inside the window at \{w}x\{h} dark=\{dark}, open \{open}")
-            if open {
-              debug_assert((box.3 - closed_h).abs() < 0.5, "Sliders popover floats without stretching card height at \{w}x\{h}")
-              let pop = t.get(.Dialog, label="Adjust Colors").rect
-              debug_assert((pop.2 - box.2).abs() < 0.5, "Sliders popover width matches card width at \{w}x\{h}")
-              debug_assert(pop.0 >= 7.5 && pop.0 + pop.2 <= w - 7.5 && pop.1 + pop.3 <= h - 7.5, "Sliders popover fits inside viewport at \{w}x\{h}")
-            }
-            t.assert_shadow_clip(sigma=2.5, include_viewport=true)
-            debug_assert(t.contrast_faults().length() == 0 && t.fanout_faults().length() == 0, "contrast and fan-out at \{w}x\{h} dark=\{dark} (open=\{open}): contrast=" + t.contrast_faults().join(" | ") + " fanout=" + t.fanout_faults().join(" | "))
-            lg::assert_apple_ui(t, label="boost_short_\{dark}_\{w}_\{h}_\{open}")
-          }
-          t.dispose()
-        }
-      }
-    }
-    // PR-1 host safety: every Shuffle preset uses only host-supported font_family keys.
-    let live_keys = ["", "sans", "serif", "mono", "rounded"]
-    for p in boost_shuffle_presets {
-      debug_assert(live_keys.contains(p.3), "shuffle preset font_family must be host-supported: " + p.3)
-    }
-    let calls : Array[(String, String)] = []
-    let store = SidebarStore::new(19614, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme, fanout_limit=64)
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ""))
-    boost_open(store, "main")
-    t.run_for(300.0)
-    debug_assert(t.find_last("Size") is Some(_) && t.find_last("Case") is Some(_), "default pills show Size and Case")
-    debug_assert(t.query(.Button, label="Editorial") is None, "PR-1 specimen card exposes only 5 live host fonts")
-    for want in [110, 125, 150, 75, 80] {
-      let now = if store.boosts.get().length() > 0 { store.boosts.get()[0].font_size_pct } else { 100 }
-      t.click(.Button, label="Text Size \{now}%")
-      t.run_for(50.0)
-      debug_assert(store.boosts.get()[0].font_size_pct == want && store.boosts.get()[0].enabled, "size steps to \{want} and auto-enables new Boost")
-    }
-    for want in ["uppercase", "lowercase", ""] {
-      t.click(.Button, label="Text Case " + boost_case_words(store.boosts.get()[0].text_case))
-      t.run_for(50.0)
-      debug_assert(store.boosts.get()[0].text_case == want, "case goes round: " + want)
-    }
-    for f in [("Serif", "serif"), ("Rounded", "rounded"), ("Mono", "mono"), ("Original", "")] {
-      t.click(.Button, label=f.0)
-      t.run_for(50.0)
-      debug_assert(store.boosts.get()[0].font_family == f.1, "live face picked: " + f.0)
-    }
-    // Old host writeback preserves Mono font without clearing.
-    t.click(.Button, label="Mono")
-    t.run_for(50.0)
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[{\"host\":\"docs.example.com\",\"enabled\":true,\"fontFamily\":\"mono\"}],\"activeBoostHost\":\"docs.example.com\""))
-    t.run_for(100.0)
-    debug_assert(store.boosts.get()[0].font_family == "mono", "old host snapshot preserves mono font")
-    // Sliders popover: PR-1 exposes only host-supported Contrast and Brightness.
-    t.click(.Button, label="Adjust Colors")
-    t.run_for(150.0)
-    debug_assert(t.query(.Slider, label="Contrast") is Some(_) && t.query(.Slider, label="Brightness") is Some(_) && t.query(.Slider, label="Original Saturation") is None, "PR-1 Sliders popover exposes only Contrast and Brightness")
-    t.click(.Button, label="Adjust Colors")
-    t.run_for(150.0)
-    debug_assert(t.query(.Slider, label="Brightness") is None, "a second press puts the sliders popover away")
-    // Title dropdown menu: PR-1 exposes only host-supported Shuffle, Reset all Edits, Delete, All Boosts...
-    t.click(.Button, label="Boost Menu")
-    t.run_for(150.0)
-    debug_assert(t.query(.Button, label="Rename this Boost...") is None, "PR-1 menu omits unpersisted Rename")
-    t.click(.Button, label="Shuffle")
-    t.run_for(150.0)
-    debug_assert(store.boosts.get()[0].color_hex != "" && live_keys.contains(store.boosts.get()[0].font_family) && store.boosts.get()[0].color_saturation == 100, "Shuffle applies a live host-supported preset")
-    t.click(.Button, label="Reset Boost")
-    t.run_for(100.0)
-    let b = store.boosts.get()[0]
-    debug_assert(b.is_plain() && b.enabled && b.font_size_pct == 100 && b.color_saturation == 100, "Reset clears edits while keeping enabled")
-    // Site Controls dedicated Boosts section + Manage button (forward-compatible display of host-provided name).
-    boost_close(store)
-    t.run_for(200.0)
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[{\"host\":\"docs.example.com\",\"name\":\"My Docs Boost\",\"enabled\":true}],\"activeBoostHost\":\"docs.example.com\""))
-    t.run_for(100.0)
-    site_controls_open_by_pointer(t)
-    debug_assert(t.find_last("Boosts") is Some(_) && t.find_last("My Docs Boost") is Some(_) && t.find_last("Enabled") is Some(_), "Site Controls shows dedicated Boosts section with name and Enabled")
-    t.click(.Button, label="Manage Boosts")
-    t.run_for(200.0)
-    debug_assert(!store.extensions_menu_open.get() && boost_calls_with(calls, "openCommandOverlay").length() == 1, "Manage opens Settings Boosts")
-    t.dispose()
-  })
-}
-
-test "Boost card R7: disabled Boost stays disabled on edit, no-op click skips save, Zap stops on Code/All, sub_layer dismiss & layered Escape, Zap strip 0->1->0" {
-  with_zan_test_globals(fn() {
-    let calls : Array[(String, String)] = []
-    let store = SidebarStore::new(19615, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme, fanout_limit=64)
-    let disabled_docs = "{\"host\":\"docs.example.com\",\"enabled\":false,\"fontFamily\":\"mono\",\"zappedSelectors\":[\".ad\"],\"customCss\":\"p { color: blue; }\"}"
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[" + disabled_docs + "],\"activeBoostHost\":\"docs.example.com\",\"boostZapActive\":false"))
-    t.run_for(250.0)
-    // P1-2: disabled Boost stays disabled across Shuffle, already-selected font click (no-op), and CSS Apply.
-    site_controls_open_by_pointer(t)
-    debug_assert(t.find_last("Disabled") is Some(_), "Site Controls shows Disabled")
-    t.click(.Button, label="Edit Boost")
-    t.run_for(250.0)
-    let saves_before_noop = boost_calls_with(calls, "saveBoost").length()
-    t.click(.Button, label="Mono")
-    t.run_for(100.0)
-    debug_assert(boost_calls_with(calls, "saveBoost").length() == saves_before_noop && !store.boosts.get()[0].enabled, "clicking already-selected font skips saveBoost and keeps disabled")
-    t.click(.Button, label="Boost Menu")
-    t.run_for(150.0)
-    t.click(.Button, label="Shuffle")
-    t.run_for(150.0)
-    debug_assert(!store.boosts.get()[0].enabled, "Shuffle keeps disabled Boost disabled")
-    t.click(.Button, label="Custom CSS")
-    t.run_for(200.0)
-    t.click(.TextField, label="Custom CSS")
-    t.type_text("a{}")
-    t.run_for(100.0)
-    t.click(.Button, label="Apply CSS")
-    t.run_for(150.0)
-    debug_assert(!store.boosts.get()[0].enabled, "CSS Apply keeps disabled Boost disabled")
-    t.click(.Button, label="Back to Boost")
-    t.run_for(200.0)
-    // P1-3: leaving main card for Code or All Boosts stops active Zap once; Back does not double-stop.
-    let stops0 = boost_calls_with(calls, "stopBoostZap").length()
-    t.click(.Button, label="Zap Elements")
-    t.run_for(200.0)
-    debug_assert(store.boost_zap_active.get(), "Zap started")
-    t.click(.Button, label="Custom CSS")
-    t.run_for(200.0)
-    debug_assert(!store.boost_zap_active.get() && boost_calls_with(calls, "stopBoostZap").length() == stops0 + 1, "switching to Code stops Zap once")
-    t.click(.Button, label="Back to Boost")
-    t.run_for(200.0)
-    debug_assert(boost_calls_with(calls, "stopBoostZap").length() == stops0 + 1, "Back from Code does not duplicate stopBoostZap")
-    t.click(.Button, label="Zap Elements")
-    t.run_for(200.0)
-    debug_assert(store.boost_zap_active.get(), "Zap restarted")
-    t.click(.Button, label="Boost Menu")
-    t.run_for(150.0)
-    t.click(.Button, label="All Boosts...")
-    t.run_for(200.0)
-    debug_assert(!store.boost_zap_active.get() && boost_calls_with(calls, "stopBoostZap").length() == stops0 + 2, "switching to All Boosts stops Zap once")
-    t.click(.Button, label="Back to Boost")
-    t.run_for(200.0)
-    debug_assert(boost_calls_with(calls, "stopBoostZap").length() == stops0 + 2, "Back from All Boosts does not duplicate stopBoostZap")
-    // P2-1: single sub_layer mutual exclusion, outside click dismissal, and layered Escape (preserving Zap).
-    t.click(.Button, label="Zap Elements")
-    t.run_for(200.0)
-    t.click(.Button, label="Adjust Colors")
-    t.run_for(150.0)
-    debug_assert(t.query(.Dialog, label="Adjust Colors") is Some(_) && t.query(.Menu, label="Boost Menu") is None, "sliders open")
-    t.click(.Button, label="Boost Menu")
-    t.run_for(150.0)
-    debug_assert(t.query(.Menu, label="Boost Menu") is Some(_) && t.query(.Dialog, label="Adjust Colors") is None, "menu replaces sliders mutually exclusively")
-    // Layered Escape: first Escape closes only Boost Menu, restores focus to Boost Menu button (Enter reopens), keeping panel & Zap active.
-    t.key(ui::key_escape)
-    t.run_for(150.0)
-    debug_assert(t.query(.Menu, label="Boost Menu") is None && store.boost_open.get() && store.boost_zap_active.get(), "first Escape closes menu only, panel & Zap stay")
-    debug_assert(t.get(.Button, label="Boost Menu").focused, "Escape from Boost Menu restores focus to Boost Menu trigger")
-    t.key(ui::key_code_enter)
-    t.run_for(150.0)
-    debug_assert(t.query(.Menu, label="Boost Menu") is Some(_), "Enter on restored Boost Menu trigger reopens menu")
-    t.key(ui::key_escape)
-    t.run_for(150.0)
-    // Outside click on card ground dismisses Sliders popover.
-    t.click(.Button, label="Adjust Colors")
-    t.run_for(150.0)
-    debug_assert(t.query(.Dialog, label="Adjust Colors") is Some(_), "sliders reopened")
-    let card_rect = t.get(.Dialog, label="Boost").rect
-    t.tap(card_rect.0 + 3.0, card_rect.1 + 3.0)
-    t.run_for(150.0)
-    debug_assert(t.query(.Dialog, label="Adjust Colors") is None && store.boost_open.get(), "tapping card ground dismisses sliders popover")
-    // Layered Escape on Sliders popover restores focus to Adjust Colors trigger (Enter reopens), then second Escape closes panel.
-    t.click(.Button, label="Adjust Colors")
-    t.run_for(150.0)
-    t.key(ui::key_escape)
-    t.run_for(150.0)
-    debug_assert(t.query(.Dialog, label="Adjust Colors") is None && store.boost_open.get() && store.boost_zap_active.get(), "first Escape closes sliders only, panel & Zap stay")
-    debug_assert(t.get(.Button, label="Adjust Colors").focused, "Escape from Sliders popover restores focus to Adjust Colors trigger")
-    t.key(ui::key_code_enter)
-    t.run_for(150.0)
-    debug_assert(t.query(.Dialog, label="Adjust Colors") is Some(_), "Enter on restored Adjust Colors trigger reopens sliders")
-    t.key(ui::key_escape)
-    t.run_for(150.0)
-    t.key(ui::key_escape)
-    t.run_for(200.0)
-    debug_assert(!store.boost_open.get() && !store.boost_zap_active.get(), "second Escape closes Boost panel and stops Zap")
-    // P2-2: Code view Cmd+Return / Ctrl+Enter does nothing when CSS is unchanged (both no-Boost site and existing Boost).
-    store.apply_snapshot(boost_fixture("https://fresh.example.com/", ",\"boosts\":[],\"activeBoostHost\":\"fresh.example.com\",\"boostZapActive\":false"))
-    boost_open(store, "code")
-    t.run_for(200.0)
-    let saves_no_boost = boost_calls_with(calls, "saveBoost").length()
-    t.click(.TextField, label="Custom CSS")
-    t.key(ui::key_code_enter, mods=ui::mod_cmd)
-    t.run_for(100.0)
-    debug_assert(boost_calls_with(calls, "saveBoost").length() == saves_no_boost && store.boosts.get().length() == 0, "empty Code shortcut on no-Boost site does not save")
-    let fresh_json = "{\"host\":\"fresh.example.com\",\"enabled\":true,\"customCss\":\"p { color: red; }\"}"
-    store.apply_snapshot(boost_fixture("https://fresh.example.com/", ",\"boosts\":[" + fresh_json + "],\"activeBoostHost\":\"fresh.example.com\",\"boostZapActive\":false"))
-    t.run_for(200.0)
-    let saves_clean_boost = boost_calls_with(calls, "saveBoost").length()
-    t.click(.TextField, label="Custom CSS")
-    t.key(ui::key_code_enter, mods=ui::mod_cmd)
-    t.run_for(100.0)
-    debug_assert(boost_calls_with(calls, "saveBoost").length() == saves_clean_boost, "unmodified Code shortcut on existing Boost does not save")
-    boost_close(store)
-    t.run_for(150.0)
-    // P2-3: Zap count 0 -> 1 -> 0 shows/hides Undo/Reset actions inside Boost Menu (no cramped inline strip between Zap and Code).
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[{\"host\":\"docs.example.com\",\"enabled\":true}],\"activeBoostHost\":\"docs.example.com\",\"boostZapActive\":false"))
-    boost_open(store, "main")
-    t.run_for(250.0)
-    t.click(.Button, label="Boost Menu")
-    t.run_for(120.0)
-    debug_assert(t.query(.Button, label="Undo Last Zap") is None && t.query(.Button, label="Reset Zaps") is None, "count 0: Undo/Reset menu rows absent")
-    t.key(ui::key_escape)
-    t.run_for(120.0)
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[{\"host\":\"docs.example.com\",\"enabled\":true,\"zappedSelectors\":[\".banner\"]}],\"activeBoostHost\":\"docs.example.com\",\"boostZapActive\":false"))
-    t.run_for(200.0)
-    debug_assert(t.find_last("1 element hidden") is None && t.find_last("1") is Some(_), "no inline strip between Zap and Code; count shown on Zap row")
-    t.click(.Button, label="Boost Menu")
-    t.run_for(120.0)
-    debug_assert(t.query(.Button, label="Undo Last Zap") is Some(_) && t.query(.Button, label="Reset Zaps") is Some(_), "count 1: Undo/Reset menu rows appear in Boost Menu")
-    t.click(.Button, label="Undo Last Zap")
-    t.run_for(200.0)
-    t.click(.Button, label="Boost Menu")
-    t.run_for(120.0)
-    debug_assert(t.query(.Button, label="Undo Last Zap") is None && t.query(.Button, label="Reset Zaps") is None, "count back to 0: Undo/Reset menu rows disappear")
-    t.dispose()
-    // Also verify Ctrl+Enter on Windows/Linux (platform=3) skips save when unchanged.
-    let win_calls : Array[(String, String)] = []
-    let win_store = SidebarStore::new(19616, fn(m, p) { win_calls.push((m, p)) }, fn(_, _, _, _) { () })
-    let wt = ui::Tester::tree(fn(root) { build_sidebar_view(root, win_store) }, w=260.0, h=640.0, platform=3, keys=3, theme=lg::ui_theme)
-    win_store.apply_snapshot(boost_fixture("https://fresh.example.com/", ",\"boosts\":[],\"activeBoostHost\":\"fresh.example.com\",\"boostZapActive\":false"))
-    boost_open(win_store, "code")
-    wt.run_for(200.0)
-    wt.click(.TextField, label="Custom CSS")
-    wt.key(ui::key_code_enter, mods=ui::mod_ctrl)
-    wt.run_for(100.0)
-    debug_assert(boost_calls_with(win_calls, "saveBoost").length() == 0 && win_store.boosts.get().length() == 0, "Windows/Linux Ctrl+Enter on empty Code does not save")
-    win_store.apply_snapshot(boost_fixture("https://fresh.example.com/", ",\"boosts\":[" + fresh_json + "],\"activeBoostHost\":\"fresh.example.com\",\"boostZapActive\":false"))
-    wt.run_for(200.0)
-    wt.click(.TextField, label="Custom CSS")
-    wt.key(ui::key_code_enter, mods=ui::mod_ctrl)
-    wt.run_for(100.0)
-    debug_assert(boost_calls_with(win_calls, "saveBoost").length() == 0, "Windows/Linux Ctrl+Enter on unmodified Code does not save")
-    wt.dispose()
-  })
-}
-
 fn boost_summary_fixture(revision : String, lines~ : Int = 2) -> String {
   "{\"host\":\"docs.example.com\",\"colorHex\":\"#123456\",\"customCssOmitted\":true,\"customCssLines\":\{lines},\"customCssRevision\":\"\{revision}\"}"
 }
@@ -717,14 +81,15 @@ test "Boost panel reads omitted CSS once per revision and style saves leave it o
   with_zan_test_globals(fn() {
     let calls : Array[(String, String)] = []
     let store = SidebarStore::new(19691, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
-    let snap = fn(rev : String, lines : Int) {
-      boost_fixture("https://docs.example.com/", ",\"boosts\":[" + boost_summary_fixture(rev, lines=lines) + "]")
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=284.0, h=560.0, theme=lg::ui_theme, fanout_limit=64)
+    let snap = fn(rev : String, lines : Int, open : Bool, ov_scope : String, seq : Int) {
+      let ov = if open { ",\"overlay\":{\"open\":true,\"intent\":\"boost\",\"scope\":\"" + ov_scope + "\",\"seq\":" + seq.to_string() + "}" } else { "" }
+      boost_fixture("https://docs.example.com/", ",\"boosts\":[" + boost_summary_fixture(rev, lines=lines) + "]" + ov)
     }
-    store.apply_snapshot(snap("1", 2))
+    store.apply_snapshot(snap("1", 2, false, "all", 0))
     t.draw()
     debug_assert(boost_calls_with(calls, "getBoostCss").length() == 0, "no CSS read while closed")
-    boost_open(store, "main")
+    store.apply_snapshot(snap("1", 2, true, "all", 1))
     t.run_for(250.0)
     debug_assert(boost_calls_with(calls, "getBoostCss") == ["{\"host\":\"docs.example.com\",\"profileId\":\"Default\"}"], "the editor requests this site's CSS")
     store.track_invoke(901L, "getBoostCss")
@@ -734,11 +99,11 @@ test "Boost panel reads omitted CSS once per revision and style saves leave it o
     boost_css_test_reply(store, 901L, "1", "p {}\na {}")
     t.run_for(100.0)
     debug_assert(store.boost_css.text() == "p {}\na {}", "the saved CSS fills the editor")
-    boost_close(store)
-    boost_open(store, "code")
+    store.apply_snapshot(snap("1", 2, false, "all", 1))
+    store.apply_snapshot(snap("1", 2, true, "code", 2))
     t.run_for(250.0)
     debug_assert(boost_calls_with(calls, "getBoostCss").length() == 1, "reopening uses the cached CSS")
-    store.apply_snapshot(snap("2", 3))
+    store.apply_snapshot(snap("2", 3, true, "code", 2))
     t.run_for(200.0)
     debug_assert(boost_calls_with(calls, "getBoostCss").length() == 2 && t.get(.Button, label="Apply CSS").disabled, "new line count reloads CSS and blocks Apply during the read")
     store.track_invoke(902L, "getBoostCss")
@@ -751,7 +116,7 @@ test "Boost panel reads omitted CSS once per revision and style saves leave it o
     debug_assert(saves.length() == 2 && saves[1].contains("\"customCss\":\"b {}\""), "a deliberate Apply includes the CSS")
     store.track_invoke(903L, "saveBoost")
     store.handle_invoke_reply(903L, true, "true")
-    store.apply_snapshot(snap("3", 1))
+    store.apply_snapshot(snap("3", 1, true, "code", 2))
     t.run_for(100.0)
     debug_assert(boost_calls_with(calls, "getBoostCss").length() == 3, "receiving the saved revision refreshes the cache")
     store.track_invoke(904L, "getBoostCss")
@@ -762,20 +127,18 @@ test "Boost panel reads omitted CSS once per revision and style saves leave it o
   })
 }
 
-test "Boost floating V1: hostCaps.boostFloatingV1 routes to openCommandOverlay(intent=boost), legacy host stays in sidebar with 5 fonts" {
+test "Boost floating overlay: Site Controls and Command Bar route to openCommandOverlay(intent=boost)" {
   with_zan_test_globals(fn() {
-    // 1. New host (hostCaps.boostFloatingV1 == true): Site Controls and Command Bar open right floating overlay.
     let calls : Array[(String, String)] = []
     let store = SidebarStore::new(19701, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
-    let v1_snap = boost_fixture("https://docs.example.com/guide", ",\"hostCaps\":{\"boostFloatingV1\":true}")
-    debug_assert(v1_snap.boost_floating_v1, "hostCaps.boostFloatingV1 parsed")
+    let v1_snap = boost_fixture("https://docs.example.com/guide", "")
     store.apply_snapshot(v1_snap)
     t.run_for(250.0)
     boost_open_from_site_controls(t)
-    debug_assert(!store.boost_open.get() && t.query(.Dialog, label="Boost") is None, "new host never embeds Boost card in sidebar")
+    debug_assert(t.query(.Dialog, label="Boost") is None, "never embeds Boost card in sidebar")
     debug_assert(boost_calls_with(calls, "openCommandOverlay") == ["{\"intent\":\"boost\",\"scope\":\"all\"}"], "Site Controls opens floating boost overlay: " + boost_calls_with(calls, "openCommandOverlay").join(","))
-    // Command Bar boost_edit & boost_zap on new host transition overlay in-place without racing overlayClose.
+    // Command Bar boost_edit & boost_zap transition overlay in-place without racing overlayClose.
     let ov_calls : Array[(String, String)] = []
     let bar = SidebarStore::new(19702, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
     bar.apply_snapshot(v1_snap)
@@ -786,26 +149,6 @@ test "Boost floating V1: hostCaps.boostFloatingV1 routes to openCommandOverlay(i
     debug_assert(boost_calls_with(ov_calls, "startBoostZap").length() == 1 && boost_calls_with(ov_calls, "openCommandOverlay").length() == 2, "Command Bar boost_zap starts Zap and opens floating boost overlay")
     debug_assert(boost_calls_with(ov_calls, "overlayClose").length() == 0, "Command Bar boost_zap does not emit racing overlayClose")
     t.dispose()
-
-    // 2. Legacy host (hostCaps.boostFloatingV1 == false): sidebar fallback exposes only 5 fonts, hides Rename & Saturation.
-    let old_store = SidebarStore::new(19703, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let old_t = ui::Tester::tree(fn(root) { build_sidebar_view(root, old_store) }, w=260.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
-    let old_snap = boost_fixture("https://docs.example.com/guide", "")
-    debug_assert(!old_snap.boost_floating_v1, "legacy host defaults boostFloatingV1 to false")
-    old_store.apply_snapshot(old_snap)
-    old_t.run_for(250.0)
-    boost_open_from_site_controls(old_t)
-    debug_assert(old_store.boost_open.get() && old_t.query(.Dialog, label="Boost") is Some(_), "legacy host opens sidebar fallback")
-    debug_assert(old_t.query(.Button, label="Original") is Some(_) && old_t.query(.Button, label="Rounded") is Some(_) && old_t.query(.Button, label="Editorial") is None, "legacy host exposes only 5 fonts")
-    old_t.click(.Button, label="Boost Menu")
-    old_t.run_for(150.0)
-    debug_assert(old_t.query(.Button, label="Rename this Boost...") is None, "legacy host hides Rename")
-    old_t.key(ui::key_escape)
-    old_t.run_for(150.0)
-    old_t.click(.Button, label="Adjust Colors")
-    old_t.run_for(150.0)
-    debug_assert(old_t.query(.Slider, label="Original Saturation") is None, "legacy host hides Original Saturation")
-    old_t.dispose()
   })
 }
 
@@ -930,9 +273,9 @@ test "Boost floating V1: 20 font keys match zan_boost_policy.h 1-for-1, Rename, 
   })
 }
 
-test "Boost R4 regressions: cross-site drag guard, same-host tab/space rename cancel, full Reset Zap epoch, legacy toolbar handoff, legacy JSON omit, zero dup overlay open" {
+test "Boost R4 regressions: cross-site drag guard, same-host tab/space rename cancel, full Reset Zap epoch, zero dup overlay open" {
   with_zan_test_globals(fn() {
-    // 1. P1-3 & P2-1 & P2-2: Dual-surface legacy toolbar Site Controls handoff + legacy saveBoost omits v2 fields + zero dup openCommandOverlay when floating open.
+    // 1. With floating Boost overlay open on this window, boostZapActive: true on sidebar triggers 0 duplicate openCommandOverlay calls.
     let sidebar_calls : Array[(String, String)] = []
     let overlay_calls : Array[(String, String)] = []
     let side = SidebarStore::new(19721, fn(m, p) { sidebar_calls.push((m, p)) }, fn(_, _, _, _) { () })
@@ -947,23 +290,10 @@ test "Boost R4 regressions: cross-site drag guard, same-host tab/space rename ca
       wrap.row(true)
       wrap
     }, w=1060.0, h=720.0, theme=lg::ui_theme)
-    let legacy_snap = boost_fixture("https://docs.example.com/", "")
-    side.apply_snapshot(legacy_snap)
-    overlay.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"siteControls\",\"scope\":\"all\"}"))
-    dual.run_for(250.0)
-    dual.click(.Button, label="Boost This Site")
-    dual.run_for(250.0)
-    debug_assert(boost_calls_with(overlay_calls, "overlayClose").length() > 0, "legacy toolbar Site Controls closes overlay")
-    debug_assert(!overlay.boost_open.get() && side.boost_open.get() && dual.query(.Dialog, label="Boost") is Some(_), "legacy toolbar Site Controls hands off and opens sidebar Boost dialog")
-    // P2-1: Legacy host saveBoost omits name and colorSaturation.
-    boost_put(side, BoostItem::blank("docs.example.com"))
-    let legacy_payload = boost_calls_with(sidebar_calls, "saveBoost")[0]
-    debug_assert(!legacy_payload.contains("\"name\":") && !legacy_payload.contains("\"colorSaturation\":"), "legacy host saveBoost omits v2 fields: " + legacy_payload)
-    // P2-2: With floating Boost overlay open on this window, boostZapActive: true on sidebar triggers 0 duplicate openCommandOverlay calls.
-    overlay.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"hostCaps\":{\"boostFloatingV1\":true},\"boosts\":[],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"boost\",\"scope\":\"all\"}"))
+    overlay.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"boost\",\"scope\":\"all\"}"))
     dual.run_for(200.0)
     let open_before = boost_calls_with(sidebar_calls, "openCommandOverlay").length()
-    side.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"hostCaps\":{\"boostFloatingV1\":true},\"boosts\":[],\"boostZapActive\":true"))
+    side.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[],\"boostZapActive\":true"))
     dual.run_for(250.0)
     debug_assert(boost_calls_with(sidebar_calls, "openCommandOverlay").length() == open_before, "active floating Boost overlay suppresses duplicate openCommandOverlay from sidebar")
     dual.dispose()
@@ -1091,5 +421,364 @@ test "Boost R5 P2: short-window Boost Menu scrolls to All Boosts, and concentric
     t2.run_for(180.0)
     t2.assert_ui_craft()
     t2.dispose()
+  })
+}
+
+fn boost_floating_snap(url : String, extra : String, seq~ : Int = 1) -> SidebarSnapshot {
+  boost_fixture(url, ",\"overlay\":{\"open\":true,\"seq\":" + seq.to_string() + ",\"intent\":\"boost\",\"scope\":\"all\"}" + extra)
+}
+
+test "Boost canvas: colors there and back, the arrows' steps" {
+  // (each corner the ring's hue there; the middle a near grey; the edges held)
+  for c in [(0.0, 0.0, 230.0), (1.0, 0.0, 320.0), (1.0, 1.0, 30.0), (0.0, 1.0, 130.0)] {
+    let (h, s) = boost_hsv_of(boost_canvas_hex(c.0, c.1))
+    debug_assert((h - c.2).abs() < 4.0 && s > 0.95, "the corner at \{c.0},\{c.1} is the ring's \{c.2}°: \{h}")
+  }
+  debug_assert(boost_hsv_of(boost_canvas_hex(0.5, 0.5)).1 < 0.12 && boost_canvas_hex(2.0, -1.0) == boost_canvas_hex(1.0, 0.0), "a near grey in the middle, the edges held")
+  for p in [(0.3, 0.3), (0.7, 0.2), (0.8, 0.6), (0.4, 0.75), (0.25, 0.5), (0.5, 0.12)] {
+    let back = boost_canvas_at(boost_canvas_hex(p.0, p.1))
+    debug_assert((back.0 - p.0).abs() < 0.02 && (back.1 - p.1).abs() < 0.02, "\{p.0},\{p.1} comes back where it was picked: \{back.0},\{back.1}")
+  }
+  let (blue_a, blue_d) = boost_canvas_at("#0090ff")
+  debug_assert(blue_a < 0.5 && blue_d < 0.5, "blue sits toward the ring's blue, the top left")
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19609, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=284.0, h=560.0, theme=lg::ui_theme)
+    store.apply_snapshot(boost_floating_snap("https://docs.example.com/", ",\"boosts\":[" + boost_docs_json + "],\"activeBoostHost\":\"docs.example.com\""))
+    t.run_for(300.0)
+    t.click(.Slider, label="Site Color")
+    t.run_for(100.0)
+    let before = boost_canvas_at(store.boosts.get()[0].color_hex)
+    t.key(ui::key_code_right)
+    t.run_for(100.0)
+    let after = boost_canvas_at(store.boosts.get()[0].color_hex)
+    debug_assert(after.0 > before.0 + 0.02 && (after.1 - before.1).abs() < 0.03, "→ moves the handle right, on the same line: \{before.0} → \{after.0}")
+    t.dispose()
+  })
+}
+
+test "Boost card R4: sliders rest without a tint, a drag sends few and lands its last, the right edge holds, keys with modifiers pass" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(19610, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=284.0, h=560.0, theme=lg::ui_theme, fanout_limit=64)
+    store.apply_snapshot(boost_floating_snap("https://docs.example.com/", ""))
+    t.run_for(300.0)
+    t.click(.Button, label="Adjust Colors")
+    t.run_for(200.0)
+    debug_assert(t.get(.Slider, label="Contrast").disabled && t.get(.Slider, label="Brightness").disabled, "no tint: sliders are genuinely disabled")
+    let bright = t.get(.Slider, label="Brightness").rect
+    t.tap(bright.0 + bright.2 - 4.0, bright.1 + bright.3 / 2.0)
+    t.run_for(100.0)
+    debug_assert(store.boosts.get().length() == 0 && boost_calls_with(calls, "saveBoost").length() == 0, "no tint: brightness rests, saving nothing")
+    let c = t.get(.Slider, label="Site Color").rect
+    t.drag(c.0 + 20.0, c.1 + 30.0, c.0 + c.2 + 40.0, c.1 + 30.0, steps=40)
+    t.run_for(200.0)
+    debug_assert(t.query(.Dialog, label="Adjust Colors") is None, "dragging on canvas dismisses the Sliders popover")
+    let saves = boost_calls_with(calls, "saveBoost")
+    let last = store.boosts.get()[0].color_hex
+    debug_assert(saves.length() >= 2 && saves.length() < 30, "a 40-step drag tells the host a few times, not each step: \{saves.length()}")
+    debug_assert(saves[saves.length() - 1].contains("\"colorHex\":\"" + last + "\""), "the last color is told as it lets go")
+    debug_assert(boost_canvas_at(last).0 > 0.75, "dragged past the right edge, the handle stays on the right: " + last)
+    t.click(.Button, label="Adjust Colors")
+    t.run_for(200.0)
+    debug_assert(!t.get(.Slider, label="Contrast").disabled && !t.get(.Slider, label="Brightness").disabled, "a tint: sliders enable")
+    let bright2 = t.get(.Slider, label="Brightness").rect
+    let before_light = store.boosts.get()[0].color_lightness
+    t.tap(bright2.0 + bright2.2 - 4.0, bright2.1 + bright2.3 / 2.0)
+    t.run_for(100.0)
+    debug_assert(store.boosts.get()[0].color_lightness > before_light, "a tint: brightness wakes")
+    t.click(.Button, label="Adjust Colors")
+    t.run_for(150.0)
+    let n = boost_calls_with(calls, "saveBoost").length()
+    t.tap(c.0 + c.2 - 12.0, c.1 + 30.0)
+    t.run_for(100.0)
+    debug_assert(boost_calls_with(calls, "saveBoost").length() <= n + 1, "pressing where the color already is tells nothing new more than once")
+    let before = store.boosts.get()[0].color_hex
+    t.key(ui::key_code_left, mods=8)
+    t.run_for(100.0)
+    debug_assert(store.boosts.get()[0].color_hex == before, "⌘← is the page's, not the canvas's")
+    t.key(ui::key_code_right)
+    t.run_for(100.0)
+    debug_assert(boost_canvas_at(store.boosts.get()[0].color_hex).0 > 0.75, "→ at the right edge holds there")
+    t.dispose()
+  })
+}
+
+test "Boost card R4: private windows offer none, odd colors drawn as none, a refusal keeps the draft" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(19611, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=284.0, h=560.0, theme=lg::ui_theme)
+    let known = boost_floating_snap("https://docs.example.com/", ",\"boosts\":[" + boost_docs_json + "],\"activeBoostHost\":\"docs.example.com\",\"boostZapActive\":false")
+    store.apply_snapshot(known)
+    t.run_for(250.0)
+    t.click(.Button, label="Zap Elements")
+    t.run_for(200.0)
+    debug_assert(store.boost_zap_active.get() && boost_calls_with(calls, "startBoostZap").length() == 1, "Zap Elements starts Zap")
+    t.click(.Button, label="Done Zapping")
+    t.run_for(200.0)
+    debug_assert(!store.boost_zap_active.get() && boost_calls_with(calls, "stopBoostZap").length() == 1 && store.boost_tab.get() == "main", "Done Zapping ends the Zap on the card")
+    t.click(.Button, label="Custom CSS")
+    t.run_for(250.0)
+    t.click(.TextField, label="Custom CSS")
+    t.type_text("z{}")
+    t.run_for(100.0)
+    let draft = store.boost_css.text()
+    boost_put(store, BoostItem::{ ..store.boosts.get()[0], invert: false })
+    store.track_invoke(960L, "saveBoost")
+    store.handle_invoke_reply(960L, false, "\"profile_store_unavailable\"")
+    t.run_for(100.0)
+    debug_assert(store.boost_css.text() == draft && draft.contains("z{}"), "a refusal leaves the CSS being written as it is")
+    let odd = parse_snapshot_json("{\"boosts\":[{\"host\":\"a.example.com\",\"colorHex\":\"#12GG45\"},{\"host\":\"b.example.com\",\"colorHex\":\"0090ff\"}]}").boosts
+    debug_assert(odd.length() == 2 && odd[0].color_hex == "" && odd[1].color_hex == "" && boost_hex_rgba("#12GG45") == 0L, "a color not `#rrggbb` is none")
+    store.apply_snapshot(SidebarSnapshot::{ ..known, is_off_the_record: true })
+    t.run_for(250.0)
+    debug_assert(t.find_last("Not in private windows") is Some(_) && t.query(.Slider, label="Site Color") is None, "a private window offers no Boost")
+    t.dispose()
+  })
+}
+
+test "Boost card R6: live host controls, pills, shuffle presets, and Site Controls" {
+  with_zan_test_globals(fn() {
+    let live_keys : Array[String] = []
+    for f in boost_font_faces { live_keys.push(f.0) }
+    for p in boost_shuffle_presets {
+      debug_assert(live_keys.contains(p.3), "shuffle preset font_family must be host-supported: " + p.3)
+    }
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(19614, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=284.0, h=560.0, theme=lg::ui_theme, fanout_limit=64)
+    store.apply_snapshot(boost_floating_snap("https://docs.example.com/", ""))
+    t.run_for(300.0)
+    debug_assert(t.find_last("Size") is Some(_) && t.find_last("Case") is Some(_), "default pills show Size and Case")
+    for want in [110, 125, 150, 75, 80] {
+      let now = if store.boosts.get().length() > 0 { store.boosts.get()[0].font_size_pct } else { 100 }
+      t.click(.Button, label="Text Size \{now}%")
+      t.run_for(50.0)
+      debug_assert(store.boosts.get()[0].font_size_pct == want && store.boosts.get()[0].enabled, "size steps to \{want} and auto-enables new Boost")
+    }
+    for want in ["uppercase", "lowercase", ""] {
+      t.click(.Button, label="Text Case " + boost_case_words(store.boosts.get()[0].text_case))
+      t.run_for(50.0)
+      debug_assert(store.boosts.get()[0].text_case == want, "case goes round: " + want)
+    }
+    for f in [("Serif", "serif"), ("Rounded", "rounded"), ("Mono", "mono"), ("Original", "")] {
+      t.click(.Button, label=f.0)
+      t.run_for(50.0)
+      debug_assert(store.boosts.get()[0].font_family == f.1, "live face picked: " + f.0)
+    }
+    t.click(.Button, label="Boost Menu")
+    t.run_for(150.0)
+    t.click(.Button, label="Shuffle")
+    t.run_for(150.0)
+    debug_assert(store.boosts.get()[0].color_hex != "" && live_keys.contains(store.boosts.get()[0].font_family), "Shuffle applies a live host-supported preset")
+    t.click(.Button, label="Reset Boost")
+    t.run_for(100.0)
+    let b = store.boosts.get()[0]
+    debug_assert(b.is_plain() && b.enabled && b.font_size_pct == 100 && b.color_saturation == 100, "Reset clears edits while keeping enabled")
+    t.dispose()
+
+    // Site Controls dedicated Boosts section + Manage button.
+    let sc_calls : Array[(String, String)] = []
+    let sc_store = SidebarStore::new(19617, fn(m, p) { sc_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let ts = ui::Tester::tree(fn(root) { build_sidebar_view(root, sc_store) }, w=260.0, h=760.0, theme=lg::ui_theme, fanout_limit=64)
+    sc_store.apply_snapshot(boost_fixture("https://docs.example.com/", ",\"boosts\":[{\"host\":\"docs.example.com\",\"name\":\"My Docs Boost\",\"enabled\":true}],\"activeBoostHost\":\"docs.example.com\""))
+    ts.run_for(150.0)
+    site_controls_open_by_pointer(ts)
+    debug_assert(ts.find_last("Boosts") is Some(_) && ts.find_last("My Docs Boost") is Some(_) && ts.find_last("Enabled") is Some(_), "Site Controls shows dedicated Boosts section with name and Enabled")
+    ts.click(.Button, label="Manage Boosts")
+    ts.run_for(200.0)
+    debug_assert(sc_store.context_menu_kind.get() != "siteControls" && boost_calls_with(sc_calls, "openCommandOverlay").length() == 1, "Manage opens Settings Boosts")
+    ts.dispose()
+  })
+}
+
+test "Boost card R7: disabled Boost stays disabled on edit, no-op click skips save, Zap stops on Code/All, sub_layer dismiss & layered Escape, Zap strip 0->1->0" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(19615, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=284.0, h=560.0, theme=lg::ui_theme, fanout_limit=64)
+    let disabled_docs = "{\"host\":\"docs.example.com\",\"enabled\":false,\"fontFamily\":\"mono\",\"zappedSelectors\":[\".ad\"],\"customCss\":\"p { color: blue; }\"}"
+    store.apply_snapshot(boost_floating_snap("https://docs.example.com/", ",\"boosts\":[" + disabled_docs + "],\"activeBoostHost\":\"docs.example.com\",\"boostZapActive\":false"))
+    t.run_for(250.0)
+    // Disabled Boost stays disabled across already-selected font click (no-op), Shuffle, and CSS Apply.
+    let saves_before_noop = boost_calls_with(calls, "saveBoost").length()
+    t.click(.Button, label="Mono")
+    t.run_for(100.0)
+    debug_assert(boost_calls_with(calls, "saveBoost").length() == saves_before_noop && !store.boosts.get()[0].enabled, "clicking already-selected font skips saveBoost and keeps disabled")
+    t.click(.Button, label="Boost Menu")
+    t.run_for(150.0)
+    t.click(.Button, label="Shuffle")
+    t.run_for(150.0)
+    debug_assert(!store.boosts.get()[0].enabled, "Shuffle keeps disabled Boost disabled")
+    t.click(.Button, label="Custom CSS")
+    t.run_for(200.0)
+    t.click(.TextField, label="Custom CSS")
+    t.type_text("a{}")
+    t.run_for(100.0)
+    t.click(.Button, label="Apply CSS")
+    t.run_for(150.0)
+    debug_assert(!store.boosts.get()[0].enabled, "CSS Apply keeps disabled Boost disabled")
+    t.click(.Button, label="Back to Boost")
+    t.run_for(200.0)
+    // Leaving main card for Code or All Boosts stops active Zap once; Back does not double-stop.
+    let stops0 = boost_calls_with(calls, "stopBoostZap").length()
+    t.click(.Button, label="Zap Elements")
+    t.run_for(200.0)
+    debug_assert(store.boost_zap_active.get(), "Zap started")
+    t.click(.Button, label="Custom CSS")
+    t.run_for(200.0)
+    debug_assert(!store.boost_zap_active.get() && boost_calls_with(calls, "stopBoostZap").length() == stops0 + 1, "switching to Code stops Zap once")
+    t.click(.Button, label="Back to Boost")
+    t.run_for(200.0)
+    debug_assert(boost_calls_with(calls, "stopBoostZap").length() == stops0 + 1, "Back from Code does not duplicate stopBoostZap")
+    t.click(.Button, label="Zap Elements")
+    t.run_for(200.0)
+    debug_assert(store.boost_zap_active.get(), "Zap restarted")
+    t.click(.Button, label="Boost Menu")
+    t.run_for(150.0)
+    t.click(.Button, label="All Boosts...")
+    t.run_for(200.0)
+    debug_assert(!store.boost_zap_active.get() && boost_calls_with(calls, "stopBoostZap").length() == stops0 + 2, "switching to All Boosts stops Zap once")
+    t.click(.Button, label="Back to Boost")
+    t.run_for(200.0)
+    debug_assert(boost_calls_with(calls, "stopBoostZap").length() == stops0 + 2, "Back from All Boosts does not duplicate stopBoostZap")
+    // Single sub_layer mutual exclusion and layered Escape (preserving Zap).
+    t.click(.Button, label="Zap Elements")
+    t.run_for(200.0)
+    t.click(.Button, label="Adjust Colors")
+    t.run_for(150.0)
+    debug_assert(t.query(.Dialog, label="Adjust Colors") is Some(_) && t.query(.Menu, label="Boost Menu") is None, "sliders open")
+    t.click(.Button, label="Boost Menu")
+    t.run_for(150.0)
+    debug_assert(t.query(.Menu, label="Boost Menu") is Some(_) && t.query(.Dialog, label="Adjust Colors") is None, "menu replaces sliders mutually exclusively")
+    t.key(ui::key_escape)
+    t.run_for(150.0)
+    debug_assert(t.query(.Menu, label="Boost Menu") is None && store.boost_zap_active.get(), "first Escape closes menu only, Zap stays")
+    debug_assert(t.get(.Button, label="Boost Menu").focused, "Escape from Boost Menu restores focus to Boost Menu trigger")
+    t.key(ui::key_code_enter)
+    t.run_for(150.0)
+    debug_assert(t.query(.Menu, label="Boost Menu") is Some(_), "Enter on restored Boost Menu trigger reopens menu")
+    t.key(ui::key_escape)
+    t.run_for(150.0)
+    // Code view Cmd+Return skips save when unchanged.
+    store.apply_snapshot(boost_floating_snap("https://fresh.example.com/", ",\"boosts\":[],\"activeBoostHost\":\"fresh.example.com\",\"boostZapActive\":false", seq=2))
+    store.boost_tab.set("code")
+    t.run_for(200.0)
+    let saves_no_boost = boost_calls_with(calls, "saveBoost").length()
+    t.click(.TextField, label="Custom CSS")
+    t.key(ui::key_code_enter, mods=ui::mod_cmd)
+    t.run_for(100.0)
+    debug_assert(boost_calls_with(calls, "saveBoost").length() == saves_no_boost && store.boosts.get().length() == 0, "empty Code shortcut on no-Boost site does not save")
+    let fresh_json = "{\"host\":\"fresh.example.com\",\"enabled\":true,\"customCss\":\"p { color: red; }\"}"
+    store.apply_snapshot(boost_floating_snap("https://fresh.example.com/", ",\"boosts\":[" + fresh_json + "],\"activeBoostHost\":\"fresh.example.com\",\"boostZapActive\":false", seq=3))
+    store.boost_tab.set("code")
+    t.run_for(200.0)
+    let saves_clean_boost = boost_calls_with(calls, "saveBoost").length()
+    t.click(.TextField, label="Custom CSS")
+    t.key(ui::key_code_enter, mods=ui::mod_cmd)
+    t.run_for(100.0)
+    debug_assert(boost_calls_with(calls, "saveBoost").length() == saves_clean_boost, "unmodified Code shortcut on existing Boost does not save")
+    // Zap count 0 -> 1 -> 0 shows/hides Undo/Reset inside Boost Menu.
+    store.boost_tab.set("main")
+    store.apply_snapshot(boost_floating_snap("https://docs.example.com/", ",\"boosts\":[{\"host\":\"docs.example.com\",\"enabled\":true}],\"activeBoostHost\":\"docs.example.com\",\"boostZapActive\":false", seq=4))
+    t.run_for(250.0)
+    t.click(.Button, label="Boost Menu")
+    t.run_for(120.0)
+    debug_assert(t.query(.Button, label="Undo Last Zap") is None && t.query(.Button, label="Reset Zaps") is None, "count 0: Undo/Reset menu rows absent")
+    t.key(ui::key_escape)
+    t.run_for(120.0)
+    store.apply_snapshot(boost_floating_snap("https://docs.example.com/", ",\"boosts\":[{\"host\":\"docs.example.com\",\"enabled\":true,\"zappedSelectors\":[\".banner\"]}],\"activeBoostHost\":\"docs.example.com\",\"boostZapActive\":false", seq=5))
+    t.run_for(200.0)
+    debug_assert(t.find_last("1 element hidden") is None && t.find_last("1") is Some(_), "no inline strip between Zap and Code; count shown on Zap row")
+    t.click(.Button, label="Boost Menu")
+    t.run_for(120.0)
+    debug_assert(t.query(.Button, label="Undo Last Zap") is Some(_) && t.query(.Button, label="Reset Zaps") is Some(_), "count 1: Undo/Reset menu rows appear in Boost Menu")
+    t.click(.Button, label="Undo Last Zap")
+    t.run_for(200.0)
+    t.click(.Button, label="Boost Menu")
+    t.run_for(120.0)
+    debug_assert(t.query(.Button, label="Undo Last Zap") is None && t.query(.Button, label="Reset Zaps") is None, "count back to 0: Undo/Reset menu rows disappear")
+    t.dispose()
+    // Also verify Ctrl+Enter on Windows/Linux (platform=3) skips save when unchanged.
+    let win_calls : Array[(String, String)] = []
+    let win_store = SidebarStore::new(19616, fn(m, p) { win_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let wt = ui::Tester::tree(fn(root) { build_overlay_view(root, win_store) }, w=284.0, h=560.0, platform=3, keys=3, theme=lg::ui_theme)
+    win_store.apply_snapshot(boost_floating_snap("https://fresh.example.com/", ",\"boosts\":[],\"activeBoostHost\":\"fresh.example.com\",\"boostZapActive\":false"))
+    win_store.boost_tab.set("code")
+    wt.run_for(200.0)
+    wt.click(.TextField, label="Custom CSS")
+    wt.key(ui::key_code_enter, mods=ui::mod_ctrl)
+    wt.run_for(100.0)
+    debug_assert(boost_calls_with(win_calls, "saveBoost").length() == 0 && win_store.boosts.get().length() == 0, "Windows/Linux Ctrl+Enter on empty Code does not save")
+    win_store.apply_snapshot(boost_floating_snap("https://fresh.example.com/", ",\"boosts\":[" + fresh_json + "],\"activeBoostHost\":\"fresh.example.com\",\"boostZapActive\":false", seq=2))
+    win_store.boost_tab.set("code")
+    wt.run_for(200.0)
+    wt.click(.TextField, label="Custom CSS")
+    wt.key(ui::key_code_enter, mods=ui::mod_ctrl)
+    wt.run_for(100.0)
+    debug_assert(boost_calls_with(win_calls, "saveBoost").length() == 0, "Windows/Linux Ctrl+Enter on unmodified Code does not save")
+    wt.dispose()
+  })
+}
+
+test "Boost panel: fifteen Boosts scroll inside the list" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19608, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=284.0, h=560.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+    let many : Array[String] = []
+    for i in 0..<15 { many.push("{\"host\":\"site\{i}.example.com\",\"enabled\":\{i % 2 == 0}}") }
+    store.apply_snapshot(boost_floating_snap("https://docs.example.com/", ",\"boosts\":[" + many.join(",") + "],\"activeBoostHost\":\"docs.example.com\""))
+    store.boost_tab.set("all")
+    t.run_for(300.0)
+    let box = t.get(.Dialog, label="Boost").rect
+    debug_assert(box.1 + box.3 <= 560.0, "the panel stays inside the window")
+    for sw in t.all(.Switch, within=t.get(.Dialog, label="Boost")) {
+      let (l, top, r, btm) = t.seen_bounds_of(sw)
+      if btm > top && l > -1.0e8 { debug_assert(l >= box.0 && top >= box.1 && r <= box.0 + box.2 && btm <= box.1 + box.3, sw.label + " seen only inside the panel") }
+    }
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+    debug_assert(t.fanout_faults().length() == 0 && t.contrast_faults().length() == 0, "fan-out and contrast")
+    lg::assert_apple_ui(t, label="boost_many")
+    store.boost_tab.set("code")
+    t.run_for(300.0)
+    debug_assert(t.find_last("Ctrl+Enter to apply") is Some(_), "Windows and Linux say Ctrl+Enter")
+    t.dispose()
+  })
+}
+
+test "Boost lifecycle: sidebar context menu or toolbar switch stops active Zap, and a refusal undoes the change" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(19607, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    let base = boost_fixture("https://docs.example.com/", ",\"boosts\":[],\"boostZapActive\":false")
+    store.apply_snapshot(base)
+    t.run_for(250.0)
+    // Opening a sidebar context menu stops an active Zap.
+    boost_zap(store, true)
+    t.run_for(100.0)
+    debug_assert(store.boost_zap_active.get(), "Zap active before context menu")
+    store.context_menu_kind.set("app")
+    t.run_for(200.0)
+    debug_assert(!store.boost_zap_active.get() && boost_calls_with(calls, "stopBoostZap").length() == 1, "sidebar context menu ends active Zap")
+    store.close_context_menu()
+    t.run_for(100.0)
+    // Switching top_toolbar_visible stops an active Zap.
+    boost_zap(store, true)
+    t.run_for(100.0)
+    debug_assert(store.boost_zap_active.get(), "Zap active before toolbar switch")
+    store.apply_snapshot(SidebarSnapshot::{ ..base, boost_zap_active: true, top_toolbar_visible: true })
+    t.run_for(200.0)
+    debug_assert(!store.boost_zap_active.get() && boost_calls_with(calls, "stopBoostZap").length() == 2, "top_toolbar_visible change ends active Zap")
+    // A refused startBoostZap reverts optimistic Zap and Boost changes back to the last host snapshot.
+    store.apply_snapshot(base)
+    boost_zap(store, true)
+    boost_put(store, BoostItem::blank("docs.example.com"))
+    store.track_invoke(950L, "startBoostZap")
+    store.handle_invoke_reply(950L, false, "\"unsupported_page\"")
+    debug_assert(!store.boost_zap_active.get() && store.boosts.get().length() == 0, "a refused call goes back to what the host last said")
+    t.dispose()
   })
 }

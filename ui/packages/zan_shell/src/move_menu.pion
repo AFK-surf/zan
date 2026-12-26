@@ -164,12 +164,7 @@ fn build_move_folder_rows(sub : view::View, store : SidebarStore, target_by : ()
       close()
       return
     }
-    batch_do(store, target_by, close, fn(_) { "folder" }, Some(""), fn(list) {
-      let sp = zan_effective_space_id(store.snapshot.untracked())
-      for tid in batch_ids_of(list, fn(t) { t.folder_id != "" }) {
-        (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", sp))
-      }
-    })
+    batch_do(store, target_by, close, fn(_) { "folder" }, Some(""))
   }
   build_folder_pick_list(sub, store, fn(fid) { checked.has(fid) }, fn(fid) {
     if fid == MOVE_OUT { take_out() } else { menu_move_to_folder(store, target_by, close, fid) }
@@ -187,13 +182,7 @@ fn menu_move_to_folder(store : SidebarStore, target_by : () -> String, close : (
     return
   }
   batch_run(store, target_by, close, fn(list) {
-    let snap = store.snapshot.untracked()
     let goes = fn(t : TabItem) -> Bool { sidebar_url_is_copyable(t.url) && t.folder_id != fid }
-    if !snap.tab_batch_capable {
-      let sp = zan_effective_space_id(snap)
-      for tid in batch_ids_of(list, goes) { zan_move_tab_to_folder(store, tid, fid, sp) }
-      return
-    }
     guard parse_batch_target(signals::untracked(target_by)) is Some(bt) else { return }
     let to_pin = batch_ids_of(list, fn(t) { goes(t) && !t.pinned })
     if to_pin.length() > 0 { store.pending_folder_pin_call.v = Some((fid, to_pin)) }

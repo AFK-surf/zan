@@ -15,7 +15,6 @@ fn settings_page(t : ui::Tester, name : String) -> Unit {
 
 fn with_zan_test_globals(run : () -> Unit, favicon_scopes~ : Array[String] = []) -> Unit {
   let appearance = zan_theme_override.untracked()
-  let boost_ask = zan_boost_ask.untracked()
   let boost_floating_wins = zan_boost_floating_windows.untracked()
   let boosts_page_ask = zan_settings_page_ask.untracked()
   let delete_ask = zan_delete_ask.untracked()
@@ -32,7 +31,6 @@ fn with_zan_test_globals(run : () -> Unit, favicon_scopes~ : Array[String] = [])
   test_state::isolated(run, restore=fn() {
     for ns in favicon_scopes { shell_ui::shell_site_icons_clear_scope(ns) }
     zan_theme_override.set(appearance)
-    zan_boost_ask.set(boost_ask)
     zan_boost_floating_windows.set(boost_floating_wins)
     zan_settings_page_ask.set(boosts_page_ask)
     zan_delete_ask.set(delete_ask)

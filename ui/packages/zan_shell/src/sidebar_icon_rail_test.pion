@@ -235,30 +235,18 @@ test "Settings: Keep Tab Icons When Collapsed appears only with hostCaps.collaps
       }
       let base = look_snapshot(dark, "up-to-date", "all")
 
-      // 1. Capable host but Top Address Toolbar off -> row hidden and rail keywords do not match.
+      // 1. Top Address Toolbar off -> row hidden and rail keywords do not match.
       let snap_off = base.replace(
         "\"topToolbarVisible\":false",
-        "\"topToolbarVisible\":false,\"collapsedIconRailPref\":false,\"hostCaps\":{\"collapsedIconRailV1\":true}",
+        "\"topToolbarVisible\":false,\"collapsedIconRailPref\":false",
       )
       store.apply_snapshot(parse_snapshot_json(snap_off))
       t.run_for(300.0)
       t.draw()
-      debug_assert(store.collapsed_icon_rail_capable.get(), "capability flag tracked")
       debug_assert(t.find("Keep Tab Icons When Collapsed") is None, "hidden when Top Address Toolbar is off")
       debug_assert(!ov_chrome_matches(store, "keep tab icons") && !ov_chrome_matches(store, "icon rail"), "hidden row not searchable while toolbar off")
 
-      // 2. Top Address Toolbar on but older host without capability -> row stays hidden.
-      let snap_old_host = base.replace(
-        "\"topToolbarVisible\":false",
-        "\"topToolbarVisible\":true,\"collapsedIconRailPref\":false,\"hostCaps\":{\"collapsedIconRailV1\":false}",
-      )
-      store.apply_snapshot(parse_snapshot_json(snap_old_host))
-      t.run_for(300.0)
-      t.draw()
-      debug_assert(!store.collapsed_icon_rail_capable.get(), "older host capability is false")
-      debug_assert(t.find("Keep Tab Icons When Collapsed") is None, "hidden when host lacks collapsedIconRailV1")
-
-      // 3. Capable host + Top Address Toolbar on + pref off -> row appears, defaults Off, click enables.
+      // 2. Top Address Toolbar on + pref off -> row appears, defaults Off, click enables.
       let snap_ready_off = base.replace(
         "\"topToolbarVisible\":false",
         "\"topToolbarVisible\":true,\"collapsedIconRailPref\":false,\"hostCaps\":{\"collapsedIconRailV1\":true}",
