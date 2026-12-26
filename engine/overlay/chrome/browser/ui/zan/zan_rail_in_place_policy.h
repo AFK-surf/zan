@@ -139,14 +139,25 @@ constexpr bool IsSidebarOnVisualRightEdge(bool right_side_active, bool is_rtl) {
 }
 
 // Sidebar panel page-push amount under PDR-011 (Fable P1-2):
-// on the right side, clamp sidebar push to 0 so panels like Library overlay
-// the page instead of pushing the web contents and top toolbar off-screen.
+// on the right side, clamp sidebar push to 0 so panels like Library render in
+// narrow mode inside the 244 DIP card instead of pushing the web contents and
+// top toolbar off-screen.
 constexpr int ComputeRailInPlaceSidebarPushDip(bool right_side_active,
                                                int sidebar_push_dip) {
   if (right_side_active) {
     return 0;
   }
   return sidebar_push_dip > 0 ? sidebar_push_dip : 0;
+}
+
+// Top exclusion band (in DIP from browser-view top) for the 0-DIP leading-edge
+// hover trigger (`IsPointInLeadingEdgeTrigger` / `IsLeadingEdgeExitReveal`).
+// When the sidebar is on the right side (which forces the Top Address Toolbar
+// visible), exclude the top toolbar band `[0, vts_top_dip)` so moving to the
+// Windows close button or top-right toolbar controls never misfires flyout.
+constexpr int ComputeLeadingEdgeTriggerTopExclusionDip(bool right_side_active,
+                                                       int vts_top_dip) {
+  return (right_side_active && vts_top_dip > 0) ? vts_top_dip : 0;
 }
 
 // Snapshot `sidebarPresentation` value. When `rail_in_place_active` is false,

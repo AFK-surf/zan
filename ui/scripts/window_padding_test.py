@@ -43,8 +43,18 @@ def generate(chromium):
         'RAIL_EXPANDED_SETTLED': statement(source, '      const bool zan_expanded_settled ='),
         'RAIL_RESTING_GAP': statement(source, '      const int zan_resting_gap ='),
         'RAIL_REGION_WIDTH': statement(source, '      const int zan_region_width = zan::ComputeRailInPlaceRegionWidthDip('),
+        'RAIL_REGION_X': statement(source, '      const int zan_region_x = zan::ComputeRailInPlaceRegionXDip('),
         'RAIL_PAGE_INSET': statement(source, '      const int zan_rail_inset = zan::ComputeRailInPlacePageInsetDip('),
+        'RAIL_INSET_HORIZONTAL': statement(source, '      params.InsetHorizontal(zan_rail_inset,'),
+        'RAIL_UNCLIPPED_INSET': statement(source, '        unclipped_contents_region = zan_unclipped_before_vts;', 'unclipped_contents_region.Inset('),
+        'RAIL_SIDEBAR_RIGHT': source[source.index('  const bool zan_sidebar_right ='):source.index('  const int zan_toolbar_height =')],
         'RAIL_TOOLBAR_SPAN': statement(source, '    const zan::TopToolbarSpanAdjustment top_span ='),
+        'RAIL_TOOLBAR_OUTSET': statement(source, '        top_container_layout.bounds.Outset(gfx::Outsets::TLBR('),
+        'RAIL_TOOLBAR_GROW': statement(source, '      const int toolbar_width_grow ='),
+        'MCV_RIGHT_INSETS': statement(mcv, '    const bool sidebar_right =', 'const int zan_right_inset ='),
+        'MCV_GAP_GRIP': mcv[mcv.index(';\n', mcv.index('zan_state && zan_state->sidebar_resize_gap')) + 2:
+                            mcv.index('    const int gap =', mcv.index('zan_state && zan_state->sidebar_resize_gap'))] +
+                        statement(mcv, '    const int gap_x ='),
     }
     for key, block in blocks.items():
         template = template.replace('/* ' + key + ' */', block)

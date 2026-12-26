@@ -2617,8 +2617,12 @@ void ZanInvarSidebar::ApplyInitialWindowPreferences(
   SetSidebarSideRightPreferredForBrowser(browser, side_right);
   const PrefService* prefs = TopToolbarPrefsFor(browser->GetProfile());
   if (!prefs) {
-    if (IsEffectiveTopToolbarVisible(/*top_toolbar_pref=*/false,
+    const bool initial_preferred = !IsTopToolbarHiddenForBrowser(browser);
+    if (IsEffectiveTopToolbarVisible(initial_preferred,
                                      IsRailInPlaceDevEnabled(), side_right)) {
+      if (!TopToolbarPreferredVisibleForBrowser(browser).has_value()) {
+        SetTopToolbarPreferredVisibleForBrowser(browser, initial_preferred);
+      }
       SetTopToolbarHiddenForBrowser(browser, false);
     }
     return;
@@ -2637,6 +2641,10 @@ bool ZanInvarSidebar::TopToolbarPreferredVisible(
   const PrefService* prefs =
       TopToolbarPrefsFor(browser ? browser->GetProfile() : nullptr);
   if (!prefs) {
+    if (const auto preferred = TopToolbarPreferredVisibleForBrowser(browser);
+        preferred.has_value()) {
+      return *preferred;
+    }
     return !IsTopToolbarHiddenForBrowser(browser);
   }
   // A launch switch supplies the default until this Profile makes a choice.
@@ -2646,10 +2654,18 @@ bool ZanInvarSidebar::TopToolbarPreferredVisible(
 }
 
 void ZanInvarSidebar::ApplyTopToolbarPreference() {
+  const bool host_cap = shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled();
+  const bool side_right = IsSidebarSideRightPreferredForBrowser(browser_);
+  if (browser_ && !TopToolbarPrefsFor(browser_->GetProfile()) && host_cap &&
+      side_right && !TopToolbarPreferredVisibleForBrowser(browser_).has_value()) {
+    // Capture the private/guest window's pre-force toolbar visibility before
+    // right-side placement forces it visible, so switching back to Left
+    // restores the original state on both macOS and Windows.
+    SetTopToolbarPreferredVisibleForBrowser(
+        browser_, !IsTopToolbarHiddenForBrowser(browser_));
+  }
   const bool visible = IsEffectiveTopToolbarVisible(
-      TopToolbarPreferredVisible(browser_),
-      shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled(),
-      IsSidebarSideRightPreferredForBrowser(browser_));
+      TopToolbarPreferredVisible(browser_), host_cap, side_right);
   if (attached_to_host_view_) {
     SetTopToolbarVisible(browser_, visible);
   } else {
@@ -2688,12 +2704,13 @@ void ZanInvarSidebar::BindCollapsedIconRailPreference() {
 }
 
 void ZanInvarSidebar::ApplyCollapsedIconRailPreference() {
-  PrefService* host_prefs = TopToolbarPrefsFor(browser_->GetProfile());
-  const bool enabled =
-      host_prefs && host_prefs->FindPreference(kCollapsedIconRailPref)
-          ? host_prefs->GetBoolean(kCollapsedIconRailPref)
-          : false;
-  SetCollapsedIconRailPreferredForBrowser(browser_, enabled);
+  if (PrefService* host_prefs = TopToolbarPrefsFor(browser_->GetProfile())) {
+    const bool enabled =
+        host_prefs->FindPreference(kCollapsedIconRailPref)
+            ? host_prefs->GetBoolean(kCollapsedIconRailPref)
+            : false;
+    SetCollapsedIconRailPreferredForBrowser(browser_, enabled);
+  }
   PrefService* side_prefs = SidebarSidePrefsFor(browser_->GetProfile());
   const bool side_right =
       side_prefs && side_prefs->FindPreference(kSidebarSidePref) &&
@@ -5520,8 +5537,14 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     if (PrefService* prefs = TopToolbarPrefsFor(active_browser->GetProfile())) {
       prefs->SetBoolean(kTopToolbarVisiblePref, *visible);
     } else {
-      // Private windows keep this choice only for their lifetime.
-      ok = SetTopToolbarVisible(browser_, *visible);
+      // Private windows keep this choice only for their lifetime; record the
+      // preferred state before effective right-side forcing so switching back
+      // to Left restores it.
+      SetTopToolbarPreferredVisibleForBrowser(browser_, *visible);
+      const bool effective = IsEffectiveTopToolbarVisible(
+          *visible, shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled(),
+          IsSidebarSideRightPreferredForBrowser(browser_));
+      ok = SetTopToolbarVisible(browser_, effective);
       PushSnapshot();
     }
     Reply(reply_surface_id, req_id, ok, base::Value(ok));
@@ -5647,9 +5670,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
             base::Value(host_enabled ? "invalid_side" : "unsupported"));
       return;
     }
-    if (PrefService* prefs = SidebarSidePrefsFor(browser_->GetProfile())) {
+    if (PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile())) {
       prefs->SetString(kSidebarSidePref, *side);
     } else {
+      // Private/Guest windows keep side changes local to this window without
+      // mutating the regular profile's persisted preference.
       SetSidebarSideRightPreferredForBrowser(
           browser_, ParseSidebarSide(*side) == SidebarSide::kRight);
       ApplyTopToolbarPreference();
@@ -9075,7 +9100,8 @@ void ZanInvarSidebar::FlyDownload(std::optional<gfx::Rect> library) {
     target = rect(*library);
   } else {
     const FlightRect client = rect(widget->GetClientAreaBoundsInScreen());
-    const bool at_right = base::i18n::IsRTL();
+    const bool at_right = IsSidebarOnVisualRightEdge(
+        shell_view_ && shell_view_->IsRightSideActive(), base::i18n::IsRTL());
     const FlightRect popup = DownloadDockPopup(client, at_right);
     target = DownloadDockTile(client, at_right);
     // (the link's address, still up from the click, has the same corner)
@@ -11408,6 +11434,11 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("sidebarSide",
            std::string(SidebarSideName(right_side_active ? SidebarSide::kRight
                                                          : SidebarSide::kLeft)));
+  snap.Set("sidebarSidePref",
+           std::string(SidebarSideName(
+               IsSidebarSideRightPreferredForBrowser(browser_)
+                   ? SidebarSide::kRight
+                   : SidebarSide::kLeft)));
   const int collapsed_rail_width =
       shell_view_ ? shell_view_->CollapsedRailWidthDip() : 0;
   snap.Set("collapsedIconRailPref",

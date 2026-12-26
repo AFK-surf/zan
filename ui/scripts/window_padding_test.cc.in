@@ -10,6 +10,18 @@
 #include <optional>
 
 namespace gfx {
+struct Insets {
+  int t = 0, l = 0, b = 0, r = 0;
+  static Insets TLBR(int top, int left, int bottom, int right) {
+    return {top, left, bottom, right};
+  }
+};
+struct Outsets {
+  int t = 0, l = 0, b = 0, r = 0;
+  static Outsets TLBR(int top, int left, int bottom, int right) {
+    return {top, left, bottom, right};
+  }
+};
 struct Rect {
   int l = 0, t = 0, w = 0, h = 0;
   int x() const { return l; }
@@ -19,6 +31,18 @@ struct Rect {
   void set_height(int value) { h = value; }
   int bottom() const { return t + h; }
   int right() const { return l + w; }
+  void Inset(Insets ins) {
+    l += ins.l;
+    t += ins.t;
+    w -= ins.l + ins.r;
+    h -= ins.t + ins.b;
+  }
+  void Outset(Outsets out) {
+    l -= out.l;
+    t -= out.t;
+    w += out.l + out.r;
+    h += out.t + out.b;
+  }
   bool operator==(const Rect&) const = default;
 };
 }
@@ -87,7 +111,7 @@ struct Layout {
   }
 };
 struct BrowserWindowInterface {
-  bool hidden, native, static_strip = false;
+  bool hidden, native, static_strip = false, right_active = false, right_pref = false;
   const BrowserWindowInterface* browser() const { return this; }
 };
 namespace zan {
@@ -100,6 +124,8 @@ int TopToolbarHeight(views::View* active, int fallback) {
 bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* b) { return b->hidden; }
 bool IsNativeTopToolbarActiveForBrowser(const BrowserWindowInterface* b) { return b->native; }
 bool IsWinStaticControlsStripActiveForBrowser(const BrowserWindowInterface* b) { return b->static_strip; }
+bool IsSidebarSideRightActiveForBrowser(const BrowserWindowInterface* b) { return b->right_active; }
+bool IsSidebarSideRightPreferredForBrowser(const BrowserWindowInterface* b) { return b->right_pref; }
 /* VIEWS_HIDDEN */
 }  // namespace zan
 enum class TabStripAnimations { kCollapseOnHover };
@@ -237,8 +263,16 @@ int main(int argc, char** argv) {
     h.layout.children[&h.region] = {h.region.rect};
     h.Apply(bar);
     const auto rail_region = h.layout.children.at(&h.region).bounds;
-    assert(rail_region.y() == 40);
-    // Parent layout call-site wiring (region width, page inset, toolbar span):
+    assert(rail_region.y() == 40 && rail_region.x() == 0);
+    // C10: post-pass region x on right side aligns region to trailing edge.
+    h.zan_sidebar_right = true;
+    h.layout.children[&h.region] = {h.region.rect};
+    h.Apply(bar);
+    const auto right_rail_region = h.layout.children.at(&h.region).bounds;
+    assert(right_rail_region.y() == 40 && right_rail_region.x() == 1000 - 240);
+    h.zan_sidebar_right = false;
+    // Parent layout call-site wiring (region width, page inset, toolbar span,
+    // and right-side C1..C9 + MultiContentsView C11..C14):
     enum class VerticalTabStripCollapsedState { kCollapsed, kExpanded };
     struct {
       VerticalTabStripCollapsedState vertical_tab_strip_collapsed_state;
@@ -250,7 +284,15 @@ int main(int argc, char** argv) {
     auto is_fullscreen = [](bool fs) { return fs; };
     struct VtsStub {
       bool hover = true;
+      bool right_active = false;
+      bool latched_right = false;
+      int set_right_calls = 0;
       bool is_expanded_on_hover() const { return hover; }
+      bool IsZanRightSideActive() const { return right_active; }
+      void SetZanRightSideActive(bool a) {
+        ++set_right_calls;
+        latched_right = a;
+      }
       int ZanClaimedGapForLayout(bool fs, bool settled, bool split, bool panel,
                                  bool ignore_hover = false) const {
         return (!fs && !split && !panel &&
@@ -263,6 +305,24 @@ int main(int argc, char** argv) {
       VtsStub* vertical_tab_strip_region_view;
     } views_stub{&vts_stub};
     auto views = [&]() -> ViewsStub& { return views_stub; };
+    // C1, C2, C3: zan_sidebar_right requires zan_rail_in_place and latches it.
+    {
+      vts_stub.right_active = true;
+      vts_stub.latched_right = false;
+      vts_stub.set_right_calls = 0;
+      {
+        const bool zan_rail_in_place = false;
+/* RAIL_SIDEBAR_RIGHT */
+        assert(!zan_sidebar_right && !vts_stub.latched_right &&
+               vts_stub.set_right_calls == 1);
+      }
+      {
+        const bool zan_rail_in_place = true;
+/* RAIL_SIDEBAR_RIGHT */
+        assert(zan_sidebar_right && vts_stub.latched_right &&
+               vts_stub.set_right_calls == 2);
+      }
+    }
     const bool zan_rail_in_place = true;
     const int vertical_tab_strip_width = 52;
     const int zan_claimed_gap = 0;
@@ -299,22 +359,88 @@ int main(int argc, char** argv) {
     assert(zan_region_width == 248);
 /* RAIL_PAGE_INSET */
     assert(zan_rail_inset == 52);
+    // C4, C5, C6: region x, page horizontal inset, and unclipped contents inset.
+    for (const bool zan_sidebar_right : {false, true}) {
+      struct {
+        gfx::Rect visual_client_area{10, 40, 1280, 760};
+        bool last_leading = true;
+        int last_inset = 0;
+        void InsetHorizontal(int amount, bool leading) {
+          last_inset = amount;
+          last_leading = leading;
+        }
+      } params;
+      gfx::Rect zan_unclipped_before_vts{10, 40, 1280, 760};
+      gfx::Rect unclipped_contents_region = zan_unclipped_before_vts;
+/* RAIL_REGION_X */
+/* RAIL_INSET_HORIZONTAL */
+/* RAIL_UNCLIPPED_INSET */
+      if (zan_sidebar_right) {
+        assert(zan_region_x == 10 + 1280 - 248);
+        assert(!params.last_leading && params.last_inset == 52);
+        assert(unclipped_contents_region.x() == 10 &&
+               unclipped_contents_region.width() == 1280 - 52);
+      } else {
+        assert(zan_region_x == 10);
+        assert(params.last_leading && params.last_inset == 52);
+        assert(unclipped_contents_region.x() == 10 + 52 &&
+               unclipped_contents_region.width() == 1280 - 52);
+      }
+    }
     const int collapsed_vertical_tab_strip_adjustment = 0;
     const int zan_rail_in_place_sidebar_inset = 240;
     const int zan_sidebar_push = 120;
+    // C7, C8, C9: toolbar span, container outset, and toolbar child width grow.
     {
       const bool zan_sidebar_right = false;
+      struct { gfx::Rect bounds{240, 0, 1040, 40}; } top_container_layout;
 /* RAIL_TOOLBAR_SPAN */
+/* RAIL_TOOLBAR_OUTSET */
+/* RAIL_TOOLBAR_GROW */
       assert(top_span.outset_left_dip == 240 &&
              top_span.outset_right_dip == 0 &&
              top_span.shift_left_dip == 120);
+      assert(top_container_layout.bounds.x() == 0 &&
+             top_container_layout.bounds.width() == 1280);
+      assert(toolbar_width_grow == 240);
     }
     {
       const bool zan_sidebar_right = true;
+      struct { gfx::Rect bounds{0, 0, 1040, 40}; } top_container_layout;
 /* RAIL_TOOLBAR_SPAN */
+/* RAIL_TOOLBAR_OUTSET */
+/* RAIL_TOOLBAR_GROW */
       assert(top_span.outset_left_dip == 0 &&
              top_span.outset_right_dip == 240 &&
              top_span.shift_left_dip == 0);
+      assert(top_container_layout.bounds.x() == 0 &&
+             top_container_layout.bounds.width() == 1280);
+      assert(toolbar_width_grow == 240);
+    }
+    // C11, C12, C13, C14, N21: MultiContentsView right-side claimed-gap insets
+    // & grip must read IsSidebarSideRightActiveForBrowser (not preferred).
+    for (const bool active_right : {false, true}) {
+      const bool claimed_gap_active = true;
+      BrowserWindowInterface mcv_browser{false, true, false, active_right, /*right_pref=*/true};
+      const BrowserWindowInterface* browser_view_ = &mcv_browser;
+/* MCV_RIGHT_INSETS */
+      if (active_right) {
+        assert(zan_left_inset == zan::kPageFrameInsetDip && zan_right_inset == 0);
+      } else {
+        assert(zan_left_inset == 0 && zan_right_inset == zan::kPageFrameInsetDip);
+      }
+      struct GripStub {
+        bool trailing = false;
+        void SetTrailingSide(bool t) { trailing = t; }
+      } grip_stub;
+      struct McvStateStub { GripStub* sidebar_resize_gap; } mcv_state{&grip_stub};
+      McvStateStub* zan_state = &mcv_state;
+      const gfx::Rect available_space{8, 0, 1024, 760};
+      const gfx::Rect start_rect{8, 0, 1024, 760};
+      const int gap = 8;
+/* MCV_GAP_GRIP */
+      assert(grip_stub.trailing == active_right);
+      assert(gap_x == (active_right ? available_space.right() : 0));
     }
   }
   std::puts("Native toolbar: y=40, no separators, 0 DIP extra top inset, RTL and flyout passed");

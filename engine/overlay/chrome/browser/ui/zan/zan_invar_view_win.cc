@@ -3,7 +3,9 @@
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_mount.h"
+#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
+#include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_window_backdrop.h"
@@ -38,6 +40,17 @@ namespace zan {
 namespace {
 
 constexpr UINT_PTR kZanPeekRailClickThroughSubclassId = 0x5A414E50;
+
+// Fractional-DPI right-edge flush compensation must follow the sidebar's
+// visual side (right-side LTR or left-side RTL), not raw `IsRTL()` alone.
+bool IsHostFlushToVisualRightEdge(views::NativeViewHost* host) {
+  bool right_side_active = false;
+  if (host && host->parent() && host->parent()->GetID() == kZanShellViewId) {
+    right_side_active =
+        static_cast<const ZanShellView*>(host->parent())->IsRightSideActive();
+  }
+  return IsSidebarOnVisualRightEdge(right_side_active, base::i18n::IsRTL());
+}
 
 // Click-through subclass for Chromium's own top-level `TYPE_POPUP` parent HWND
 // (not an Invar gap): without WS_EX_LAYERED, Win32's DefWindowProc returns
@@ -625,7 +638,7 @@ void PositionChildHwnd(views::NativeViewHost* host,
       if (GetClientRect(parent, &client)) {
         const auto root = screen->DIPToClientRect(parent, widget->GetRootView()->GetLocalBounds());
         px.h += client.bottom - root.height();
-        if (desired.is_rtl) {
+        if (IsHostFlushToVisualRightEdge(host)) {
           px.x += client.right - root.width();
         }
       }
@@ -1121,7 +1134,7 @@ bool PrepareHiddenFlyoutChildHwndPlatform(
     const auto root = screen->DIPToClientRect(
         parent, widget->GetRootView()->GetLocalBounds());
     px.h += client.bottom - root.height();
-    if (base::i18n::IsRTL()) {
+    if (IsHostFlushToVisualRightEdge(host)) {
       px.x += client.right - root.width();
     }
   }

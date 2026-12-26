@@ -576,8 +576,8 @@ int main() {
                                              /*right=*/false));
 
   // P1-1: Single unified predicate `IsRightSideActive` requires rail-in-place
-  // active (so fullscreen, dev-switch-off, missing UI cap, or hidden toolbar
-  // cleanly fall back to left everywhere with zero split-brain).
+  // active (so fullscreen, dev-switch-off, missing UI cap, hidden toolbar, or
+  // member browser cleanly fall back to left everywhere with zero split-brain).
   static_assert(!IsRightSideActive(
       IsRailInPlaceActive(true, true, true, false, /*is_fullscreen=*/true, true,
                           true, false, /*right=*/true),
@@ -586,15 +586,52 @@ int main() {
       IsRailInPlaceActive(/*host=*/false, true, true, false, false, true, true,
                           false, /*right=*/true),
       true));
+  // R5: missing UI cap with right-side preferred -> false.
+  static_assert(!IsRightSideActive(
+      IsRailInPlaceActive(true, true, true, false, false, /*ui_capable=*/false,
+                          true, false, /*right=*/true),
+      true));
+  // R6: native top toolbar inactive with right-side preferred -> false.
+  static_assert(!IsRightSideActive(
+      IsRailInPlaceActive(true, true, true, false, false, true,
+                          /*native_top_toolbar_active=*/false, false,
+                          /*right=*/true),
+      true));
+  // R7: member (Little Zan) window with right-side preferred -> false.
+  static_assert(!IsRightSideActive(
+      IsRailInPlaceActive(true, true, true, /*is_member_browser=*/true, false,
+                          true, true, false, /*right=*/true),
+      true));
   static_assert(IsRightSideActive(
       IsRailInPlaceActive(true, true, true, false, false, true, true,
                           /*collapsed_rail_pref=*/false, /*right=*/true),
       true));
 
-  // P1-2: Right-side Library push clamped to 0 (overlays page); left preserves.
+  // P1-2: Right-side Library push clamped to 0 (narrow Library inside 244 DIP
+  // card); left preserves push.
   static_assert(ComputeRailInPlaceSidebarPushDip(/*right=*/true, 176) == 0);
   static_assert(ComputeRailInPlaceSidebarPushDip(/*right=*/false, 176) == 176);
   static_assert(ComputeRailInPlaceSidebarPushDip(/*right=*/false, -10) == 0);
+
+  // Right-edge 0-DIP hover trigger top exclusion avoids the top toolbar band
+  // (Windows close button / macOS top-right toolbar controls).
+  static_assert(ComputeLeadingEdgeTriggerTopExclusionDip(false, 40) == 0);
+  static_assert(ComputeLeadingEdgeTriggerTopExclusionDip(true, 40) == 40);
+  static_assert(ComputeLeadingEdgeTriggerTopExclusionDip(true, 0) == 0);
+  static_assert(ComputeLeadingEdgeTriggerTopExclusionDip(true, -8) == 0);
+  assert(!IsPointInLeadingEdgeTrigger(1276, 15, 1280, 800, false,
+                                      /*is_rtl=*/true, false, false, false,
+                                      /*top_exclusion_dip=*/40));
+  assert(!IsPointInLeadingEdgeTrigger(1276, 39, 1280, 800, false,
+                                      /*is_rtl=*/true, false, false, false,
+                                      /*top_exclusion_dip=*/40));
+  assert(IsPointInLeadingEdgeTrigger(1276, 40, 1280, 800, false,
+                                     /*is_rtl=*/true, false, false, false,
+                                     /*top_exclusion_dip=*/40));
+  assert(!IsLeadingEdgeExitReveal(1282, 20, 1280, 800, false, /*is_rtl=*/true,
+                                  false, /*top_exclusion_dip=*/40));
+  assert(IsLeadingEdgeExitReveal(1282, 40, 1280, 800, false, /*is_rtl=*/true,
+                                 false, /*top_exclusion_dip=*/40));
 
   // P2-4: RTL XOR (`right_side_active != is_rtl`).
   static_assert(!IsSidebarOnVisualRightEdge(false, false));
@@ -602,10 +639,12 @@ int main() {
   static_assert(IsSidebarOnVisualRightEdge(false, true));
   static_assert(!IsSidebarOnVisualRightEdge(true, true));
 
-  // Right-side layout mirror: region x, shell x/w, handle x, resize delta,
-  // toolbar right outset, and P2-5 gap grip adjacency.
+  // Right-side layout mirror: region x (including non-zero client_x R19),
+  // shell x/w, handle x, resize delta, toolbar right outset, and P2-5 gap grip.
   static_assert(ComputeRailInPlaceRegionXDip(false, 0, 1280, 248) == 0);
   static_assert(ComputeRailInPlaceRegionXDip(true, 0, 1280, 248) == 1032);
+  static_assert(ComputeRailInPlaceRegionXDip(true, 20, 1280, 248) == 1052);
+  static_assert(ComputeRailInPlaceRegionXDip(false, 20, 1280, 248) == 20);
   static_assert(ComputeRailInPlaceRegionXDip(true, 0, 1280, 52) == 1228);
   static_assert(ComputeRailInPlaceRegionXDip(true, 0, 1280, 0) == 1280);
   {

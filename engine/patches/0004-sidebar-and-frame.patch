@@ -3425,7 +3425,7 @@ index 169aee34fb3855b3e85fc99725013a2259290e08..715da9b8a309313e1f62bb55ca725d1b
        PaintThemeCustomImage(canvas, view, browser_view, theme_choice);
    if (!painted) {
 diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
-index 6aab2644ff83c3301010734cc6d2797d8fbf671b..45b071c55d08197ca2347657110cbbfd70b28b9d 100644
+index 6aab2644ff83c3301010734cc6d2797d8fbf671b..7f98e374135f5ac46af5ca4d7678f52d00f2b771 100644
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 @@ -41,8 +41,20 @@
@@ -3472,7 +3472,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..45b071c55d08197ca2347657110cbbfd
  #include "ui/views/controls/button/label_button.h"
  #include "ui/views/controls/focus_ring.h"
  #include "ui/views/controls/resize_area.h"
-@@ -87,8 +109,434 @@
+@@ -87,8 +109,440 @@
  namespace {
  constexpr int kResizeAreaWidth = 5;
  constexpr int kCollapsedResizeAreaWidth = 2;
@@ -3752,11 +3752,14 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..45b071c55d08197ca2347657110cbbfd
 +    }
 +    const bool is_fullscreen = vts_->GetWidget()->IsFullscreen();
 +    const bool is_max_or_fs = vts_->GetWidget()->IsMaximized() || is_fullscreen;
++    const int edge_top_excl = zan::ComputeLeadingEdgeTriggerTopExclusionDip(
++        vts_->IsZanRightSideActive(), vts_->y());
 +    if (ev_type == ui::EventType::kMouseExited) {
 +      edge_hover_timer_.Stop();
 +      if (zan::IsLeadingEdgeExitReveal(pt.x(), pt.y(), browser_view_->width(),
 +                                       browser_view_->height(), btn_down,
-+                                       SidebarAtRight(), is_max_or_fs)) {
++                                       SidebarAtRight(), is_max_or_fs,
++                                       edge_top_excl)) {
 +        try_expand_cb_.Run();
 +      }
 +      return;
@@ -3765,7 +3768,8 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..45b071c55d08197ca2347657110cbbfd
 +    if (zan::IsPointInLeadingEdgeTrigger(pt.x(), pt.y(), browser_view_->width(),
 +                                         browser_view_->height(), btn_down,
 +                                         SidebarAtRight(), is_max_or_fs,
-+                                         allow_slop, is_fullscreen)) {
++                                         allow_slop, is_fullscreen,
++                                         edge_top_excl)) {
 +      if (zan::kZanLeftEdgeHoverDwellMs <= 0) {
 +        edge_hover_timer_.Stop();
 +        try_expand_cb_.Run();
@@ -3846,10 +3850,12 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..45b071c55d08197ca2347657110cbbfd
 +    }
 +    const bool is_fullscreen = vts_->GetWidget()->IsFullscreen();
 +    const bool is_max_or_fs = vts_->GetWidget()->IsMaximized() || is_fullscreen;
++    const int edge_top_excl = zan::ComputeLeadingEdgeTriggerTopExclusionDip(
++        vts_->IsZanRightSideActive(), vts_->y());
 +    if (zan::IsPointInLeadingEdgeTrigger(
 +            pt.x(), pt.y(), browser_view_->width(), browser_view_->height(),
 +            /*has_mouse_button_down=*/false, SidebarAtRight(), is_max_or_fs,
-+            /*allow_outer_slop=*/true, is_fullscreen)) {
++            /*allow_outer_slop=*/true, is_fullscreen, edge_top_excl)) {
 +      try_expand_cb_.Run();
 +    }
 +  }
