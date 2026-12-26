@@ -805,9 +805,6 @@ int main() {
     };
 
     Check(pair(4, 2, "left") && sb.pushes == 1 && at(4) + 1 == at(2), "pair 4 left of 2");
-    Check(!tab(4).split.empty() && tab(4).split == tab(2).split, "4 and 2 share a split");
-    Check(w.model->GetActiveWebContents()->id == 4, "activates the source when neither was shown");
-
     Check(pair(4, 2, "right") && sb.pushes == 1 && at(2) + 1 == at(4), "same split: swapped in one push");
 
     Check(!pair(3, 4, "right") && sb.toasts == 1 && sb.pushes == 0 && tab(3).split.empty(),

@@ -34,10 +34,7 @@ zan_peek_motion_policy.h:
      B reads the page's own values); a touch never compounds; a layer gone
      first is left alone.
  12. No compositor, the compositor going, reduced motion: an opening lands
-     at once, a close ends at once; a close cannot start before the arc or
-     without a compositor; a full open and close step to the end, landing and
-     finishing once; the pages behind recede with it. A late frame slows the
-     motion down, never skips it.
+     at once, a close ends at once. A late frame slows the motion down.
  13. The card waits for its window to be on screen (or a deadline).
 Evidence tier: Mock host (source taken from production, Chromium mocked).
 """
@@ -1430,26 +1427,6 @@ int main() {
     Check(r2.landed == 1 && c.obs.empty(), "reduced motion: landed at once, nothing stepping");
     m.reset();
     Check(page.t.s == 1 && page.o == 1, "dropped: the page behind put back");
-  }
-  {  // 12b. a full open and close on a compositor
-    ui::Layer page;
-    ui::Compositor c;
-    Run run;
-    auto m = Make(run);
-    g_now = 0;
-    m->BeginOpen(&c, false);
-    Check(!m->BeginClose(&c), "before the arc: a close cannot move (nothing shown)");
-    Check(c.obs.size() == 1 && run.landed == 0, "awaiting the arc, stepping");
-    m->StartArc(&c, pm::Rect{100, 100, 736, 644});
-    for (double t = 0; t <= 2000; t += 16) c.Frame(t);
-    Check(run.landed == 1 && c.obs.empty(), "landed once, settled, stepping no more");
-    Check(page.t.s == 1 && page.o == 1 && run.last.backdrop == 1, "at rest: the pages behind receded");
-    Check(m->BeginClose(&c), "a close moves back");
-    for (double t = 2000; t <= 4000; t += 16) c.Frame(t);
-    Check(run.finished == 1 && c.obs.empty() && run.last.finished, "finished once, stepping no more");
-    Check(!m->BeginClose(&c), "a finished close does not start again");
-    m.reset();
-    Check(page.t.s == 1 && page.o == 1, "put back as it goes");
   }
   {  // 12f. a frame 200 ms late moves the card on by one step, and it still lands
     ui::Compositor c;

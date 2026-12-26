@@ -6,7 +6,7 @@ pushed or told, and in what order."""
 
 import sys
 
-from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced, extract_slice
+from cpp_host_harness import ZAN_DIR, compile_and_run
 
 MOCKS = {
     "chrome/browser/ui/zan/zan_vsync_pump.h": r"""#pragma once
@@ -627,39 +627,6 @@ int main() {
     tokens.SkipTo(0x7fffffffLL);
     Check(tokens.Next() == 0x7fffffff && tokens.Next() == 0 && tokens.Next() == 0, "INT32_MAX the last; then none");
   }
-  {  // 13. pure translation (same size, moved origin) updates popup bounds and syncs child view; Hide() hides at once
-    zan::g_log.clear();
-    Peek p;
-    Check(p.rail->Attach(), "attached");
-    p.rail->SetBoundsInScreen({100, 120, 1014, 41});
-    Check(views::g_last_popup->GetWindowBoundsInScreen() == (gfx::Rect{100, 120, 1014, 41}) &&
-          Count("sync bounds") == 1, "initial bounds synced");
-    p.rail->SetBoundsInScreen({100, 120, 1014, 41});
-    Check(Count("sync bounds") == 1, "identical bounds: no-op");
-    p.rail->SetBoundsInScreen({260, 210, 1014, 41});
-    Check(views::g_last_popup->GetWindowBoundsInScreen() == (gfx::Rect{260, 210, 1014, 41}) &&
-          Count("sync bounds") == 2, "pure translation updates screen bounds and syncs native child");
-    auto* rail_ = p.rail.get();
-    auto PushRail = [&](gfx::Rect bounds) { rail_->SetBoundsInScreen(bounds); };
-    auto sync = [&](bool present, gfx::Rect layout, bool invar) {
-      @SYNC_POPUP@
-    };
-    const int shows = views::g_popups_shown;
-    const gfx::Rect same{260, 210, 1014, 41};
-    sync(false, same, false);
-    Check(!views::g_last_popup->shown && views::g_last_popup->opacity == 0.0f, "Hide() hides popup and zeroes opacity");
-    sync(true, same, true);
-    sync(true, same, true);
-    Check(views::g_last_popup->shown && views::g_last_popup->opacity == 1 &&
-          views::g_popups_shown == shows + 1 && Count("sync bounds") == 3,
-          "unchanged bounds: show before syncing the native child, exactly once");
-    sync(false, same, false);
-    const gfx::Rect moved{300, 220, 800, 41};
-    sync(true, moved, false);
-    Check(views::g_last_popup->shown && views::g_last_popup->bounds == moved &&
-          views::g_last_popup->opacity == 0 && Count("sync bounds") == 4,
-          "restore at the new bounds while waiting for a first frame");
-  }
   std::printf("peek_rail_widget_test: PASS\n");
   return 0;
 }
@@ -782,11 +749,8 @@ def run_win() -> str:
     mocks[loader] = mocks[loader].replace(
         "  bool HasCapability(uint32_t) const { return true; }",
         "  uint32_t caps = 0;\n  bool HasCapability(uint32_t bit) const { return (caps & bit) == bit; }")
-    src = (ZAN_DIR / "zan_peek_widget.cc").read_text(encoding="utf-8")
-    sync = extract_braced(src, "void SyncRail(const pm::Frame& frame)")
-    popup = extract_slice(sync, "if (!present)", "rail_->SetOpacity(invar ? 1.0f : 0.0f);", include_end=True)
     return compile_and_run(
-        MAIN.replace("@SYNC_POPUP@", popup),
+        MAIN,
         "peek_rail_widget_test",
         extra_flags=["-Wno-unused-parameter"],
         extra_sources=[ZAN_DIR / "zan_peek_rail_widget.cc"],

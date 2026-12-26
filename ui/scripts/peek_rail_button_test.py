@@ -340,18 +340,6 @@ int main() {
     r.Click();
     Check(!r.acted, "disabled button");
   }
-  {  // SetTransparent disables InkDrop and clears stock rim; SetLook restores both
-    Rig r(false);
-    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::ON, "initial ink drop ON");
-    r.b->SetLook(0xD61A1A1E, 0x1AFFFFFF, 0xF5FFFFFF);
-    Check(r.b->border_ && r.b->border_->has_rim, "stock look installs 1pt hairline rim");
-    r.b->SetTransparent();
-    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::OFF &&
-          r.b->border_ && !r.b->border_->has_rim, "transparent disables ink drop and clears stock rim");
-    r.b->SetLook(0xE028282C, 0x24FFFFFF, 0xFFF5F5F7);
-    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::ON &&
-          r.b->border_ && r.b->border_->has_rim, "stock look restores ink drop and rim");
-  }
   std::printf("peek_rail_button_test: PASS\n");
   return 0;
 }

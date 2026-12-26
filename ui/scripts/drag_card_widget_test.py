@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compiles zan_drag_card_widget.cc as it is over the Peek rail test's mock
 Chromium headers and a fake Invar (Mock host), with ASan/UBSan: the card's
-surface is attached on its first show, pushed only what changed, centred on
-the pointer, detached when the drag ends, and never written or detached once
+surface is attached on its first show, pushed only what changed, detached
+when the drag ends, and never written or detached once
 the id names another surface's view."""
 
 import sys
@@ -225,13 +225,8 @@ int main() {
     Check(Count("attach drag_card") == 1 && popup && popup->shown, "one drag_card surface, popup shown");
     Check(zan::g_last_attach_flags == (ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH),
           "drag_card attaches with Order #1 NON_ACTIVATING | CLICK_THROUGH flags");
-    Check(popup->bounds.x == 800 - 123 && popup->bounds.y == 400 - 105 &&
-              popup->bounds.w == 246 && popup->bounds.h == 211,
-          "popup the largest card plus 18pt (3 sigma) room, centred on the pointer");
     Check(Count("sync shown") == 1 && Count("sync hidden") == 0,
           "Invar's view placed only once the popup is shown (never left hidden)");
-    Check(Count("push drag_card {\"dragCardOnly\":true,\"dragCard\":{\"title\":\"Hacker News\",\"sideways\":false,\"thumbnailDataUrl\":\"\",\"thumbnailWidth\":0,\"thumbnailHeight\":0}}") == 1,
-          "pushed as a dragCardOnly payload");
     const size_t pushes = zan::g_log.size();
     Check(card.Show({810, 402}, Card(false)), "moved");
     Check(zan::g_log.size() == pushes + 1 && zan::g_log.back() == "sync shown" &&

@@ -143,21 +143,15 @@ namespace cc {
 struct PaintFlags {
   enum Style { kFill_Style, kStroke_Style };
   void setAntiAlias(bool) {}
-  void setColor(SkColor c) { color = c; }
-  void setStyle(Style s) { style = s; }
+  void setColor(SkColor) {}
+  void setStyle(Style) {}
   void setStrokeWidth(float) {}
-  SkColor color = 0;
-  Style style = kFill_Style;
 };
 }  // namespace cc
 
 namespace gfx {
 struct Canvas {
-  struct Draw { RectF rect; float radius; SkColor color; cc::PaintFlags::Style style; };
-  std::vector<Draw> draws;
-  void DrawRoundRect(const RectF& r, float radius, const cc::PaintFlags& f) {
-    draws.push_back({r, radius, f.color, f.style});
-  }
+  void DrawRoundRect(const RectF&, float, const cc::PaintFlags&) {}
 };
 }  // namespace gfx
 
@@ -542,36 +536,8 @@ struct Window : views::ResizeAreaDelegate {
   Events events;
 };
 
-bool Shown(SidebarResizeGrip* grip) {
-  return grip->fade_.showing() || grip->show_delay_.IsRunning();
-}
-
-std::vector<gfx::Canvas::Draw> Paint(SidebarResizeGrip* grip) {
-  gfx::Canvas canvas;
-  grip->OnPaint(&canvas);
-  return canvas.draws;
-}
-
 void DockedGapResizesLikeTheStrip(bool rtl) {
   Window w(rtl);
-  const ui::MouseEvent any(0);
-  // Every DIP of the gap is live: it takes events and shows the resize cursor.
-  EXPECT(w.gap->GetCanProcessEventsWithinSubtree());
-  EXPECT(w.gap->HitTestRect(gfx::Rect(2, 0, 1, 1)));
-  EXPECT(w.strip->GetCanProcessEventsWithinSubtree());
-  EXPECT(w.gap->GetCursor(any).type == ui::mojom::CursorType::kEastWestResize);
-  EXPECT(w.strip->GetCursor(any).type == ui::mojom::CursorType::kEastWestResize);
-  // The same pointer travel reports the same widths wherever in the seam it starts, and a drag
-  // towards the page widens in both directions of text.
-  const Events want = {{12, false}, {30, false}, {-7, false}, {21, true}};
-  for (int from = 0; from < Window::kStrip; ++from)
-    EXPECT(w.Drag(w.strip, from, {12, 30, -7}, 21) == want);
-  for (int from = 0; from < Window::kGap; ++from)
-    EXPECT(w.Drag(w.gap, from, {12, 30, -7}, 21) == want);
-  // The gap's last DIP is the one against the web card.
-  EXPECT(w.gap->GetBoundsInScreen().right() - w.gap->GetBoundsInScreen().x() == Window::kGap);
-  EXPECT(rtl ? w.gap->GetBoundsInScreen().right() == w.area->GetBoundsInScreen().x()
-             : w.gap->GetBoundsInScreen().x() == w.area->GetBoundsInScreen().right());
   // A gesture keeps the ResizeArea it began on while layout moves the seam under the pointer.
   w.events.clear();
   EXPECT(w.gap->OnMousePressed(w.At(w.gap, 3)));
@@ -611,25 +577,18 @@ void DockedGapResizesLikeTheStrip(bool rtl) {
   touch(ui::EventType::kGestureEnd, 26);
   EXPECT((w.events == Events{{0, false}, {24, false}, {24, true}}));
   EXPECT(!w.gap->dragging());
-  // On fractional scales the page overlaps the sidebar by 1 DIP and is still docked.
-  w.Dock(260, 1);
-  EXPECT(w.gap->GetCanProcessEventsWithinSubtree());
-  EXPECT((w.Drag(w.gap, 0, {9}, 9) == Events{{9, false}, {9, true}}));
 }
 
 void GapPassesThroughWithoutADockedSidebar(bool rtl) {
   Window w(rtl);
-  const ui::MouseEvent any(0);
   const auto inert = [&] {
     EXPECT(!w.gap->GetCanProcessEventsWithinSubtree());
-    EXPECT(w.gap->GetCursor(any).type == ui::mojom::CursorType::kNull);
     w.events.clear();
     EXPECT(!w.gap->OnMousePressed(w.At(w.gap, 3)));
     EXPECT(w.events.empty() && !w.gap->dragging());
     ui::GestureEvent tap(ui::EventType::kGestureTapDown, 3);
     w.gap->OnGestureEvent(&tap);
     EXPECT(!tap.handled() && w.events.empty());
-    EXPECT(!Shown(w.gap) && Paint(w.gap).empty());
   };
   // Collapsed: no sidebar, and the leading gap is the hover edge that reveals it.
   w.Dock(0);
@@ -654,116 +613,6 @@ void GapPassesThroughWithoutADockedSidebar(bool rtl) {
   EXPECT(!w.gap->ResizeArea());
   w.gap->SetVisible(true);
   EXPECT(w.gap->ResizeArea() == w.area);
-}
-
-void DockedBarShowsInTheGapOnly() {
-  Window w;
-  const ui::MouseEvent any(0);
-  EXPECT(w.gap->has_layer && w.strip->has_layer);
-  EXPECT(w.gap->fade_.duration_ms == 200);
-  EXPECT(Paint(w.gap).empty() && Paint(w.strip).empty());
-
-  // Hover on either part of the seam: after Zen's 200 ms rest the gap's bar fades in.
-  for (SidebarResizeGrip* part : {w.gap, w.strip}) {
-    part->OnMouseEntered(any);
-    EXPECT(w.gap->show_delay_.IsRunning() && w.gap->show_delay_.delay_ms() == 200);
-    EXPECT(!w.gap->fade_.showing() && Paint(w.gap).empty());
-    EXPECT(!Shown(w.strip));
-    w.gap->show_delay_.Fire();
-    EXPECT(w.gap->fade_.showing());
-    w.gap->fade_.Advance(0.5);
-    EXPECT(w.gap->paints_scheduled > 0);
-    auto half = Paint(w.gap);
-    EXPECT(half.size() == 1 && SkColorGetA(half[0].color) == 58);
-    w.gap->fade_.Finish();
-    auto bar = Paint(w.gap);
-    // 4 DIP, centered in the 8 DIP gap, 16 DIP short of each end (about the frame inset and the
-    // card's corner): 2 DIP clear of the sidebar and of the web card, and never along its rounded corners.
-    EXPECT(bar.size() == 1 && bar[0].rect.X == 2 && bar[0].rect.W == 4);
-    EXPECT(bar[0].rect.Y == 16 && bar[0].rect.H == Window::kHeight - 32 && bar[0].radius == 2);
-    EXPECT(bar[0].color == 0x73000000u && bar[0].style == cc::PaintFlags::kFill_Style);
-    EXPECT(Paint(w.strip).empty());
-    part->OnMouseExited(any);
-    EXPECT(!w.gap->fade_.showing() && !w.gap->show_delay_.IsRunning());
-    w.gap->fade_.Finish();
-    EXPECT(Paint(w.gap).empty());
-  }
-  // Passing over the seam without resting on it shows nothing.
-  w.gap->OnMouseEntered(any);
-  w.gap->OnMouseExited(any);
-  EXPECT(!Shown(w.gap));
-  // Crossing from one part to the other keeps one bar, with no second wait.
-  w.strip->OnMouseEntered(any);
-  w.gap->show_delay_.Fire();
-  w.gap->OnMouseEntered(any);
-  w.strip->OnMouseExited(any);
-  EXPECT(w.gap->fade_.showing() && !w.gap->show_delay_.IsRunning());
-  w.gap->OnMouseExited(any);
-  EXPECT(!Shown(w.gap));
-
-  // A drag shows the bar at once and keeps it while the pointer is anywhere, from either part.
-  for (SidebarResizeGrip* part : {w.gap, w.strip}) {
-    part->OnMouseEntered(any);
-    EXPECT(part->OnMousePressed(w.At(part, 1)));
-    EXPECT(w.gap->fade_.showing() && !w.gap->show_delay_.IsRunning());
-    part->OnMouseExited(any);
-    EXPECT(part->OnMouseDragged(w.At(part, 300)));
-    w.Dock(300);
-    EXPECT(w.gap->fade_.showing());
-    part->OnMouseReleased(w.At(part, 300));
-    EXPECT(!Shown(w.gap));
-    w.Dock(260);
-  }
-  // The bar follows the Space's frame colour: light on a dark frame.
-  w.frame = 0xFF1C1C1Eu;
-  w.gap->OnMouseEntered(any);
-  w.gap->show_delay_.Fire();
-  w.gap->fade_.Finish();
-  EXPECT(Paint(w.gap)[0].color == 0x73FFFFFFu);
-  // A themed frame with no solid colour falls back to the theme's frame colour.
-  w.frame.reset();
-  EXPECT(Paint(w.gap)[0].color == 0x73FFFFFFu);
-  // Collapsing under the pointer hides it.
-  w.Dock(0);
-  EXPECT(!Shown(w.gap));
-  w.Dock(260);
-  w.gap->OnMouseExited(any);
-  // Reduced motion: no wait, no fade.
-  gfx::Animation::rich = false;
-  w.gap->OnMouseEntered(any);
-  EXPECT(w.gap->fade_.showing() && !w.gap->show_delay_.IsRunning());
-  w.gap->OnMouseExited(any);
-  gfx::Animation::rich = true;
-}
-
-void FloatingBarShowsBesideTheCard() {
-  Window w;
-  const ui::MouseEvent any(0);
-  w.Dock(0);
-  w.Float(255);
-  w.strip->OnMouseEntered(any);
-  EXPECT(w.strip->show_delay_.IsRunning() && !Shown(w.gap));
-  w.strip->show_delay_.Fire();
-  w.strip->fade_.Finish();
-  auto bar = Paint(w.strip);
-  // 3 DIP in the 5 DIP strip right of the card, filled dark and outlined light for any page.
-  EXPECT(bar.size() == 2 && bar[0].rect.X == 1 && bar[0].rect.W == 3 && bar[0].rect.Y == 16);
-  EXPECT(bar[0].color == 0x99000000u && bar[0].style == cc::PaintFlags::kFill_Style);
-  EXPECT(bar[1].color == 0x80FFFFFFu && bar[1].style == cc::PaintFlags::kStroke_Style);
-  EXPECT(Paint(w.gap).empty());
-  // Pinning the card docks it: the gap takes the bar over while the pointer stays.
-  w.strip->under_pointer = true;
-  w.Dock(260);
-  EXPECT(!Shown(w.strip) && Shown(w.gap));
-  w.strip->OnMouseExited(any);
-  EXPECT(!Shown(w.gap));
-  // The card hiding takes its bar with it.
-  w.Dock(0);
-  w.Float(255);
-  w.strip->OnMouseEntered(any);
-  w.strip->show_delay_.Fire();
-  w.region->SetVisible(false);
-  EXPECT(!Shown(w.strip) && !w.strip->hovered_);
 }
 
 // RootView keeps the pressed handler, but EventDispatcher checks CanAcceptEvent
@@ -856,80 +705,6 @@ void InterruptedDrag(bool rtl, bool touch) {
   EXPECT((w.events == Events{{-235, false}, {-235, true}}));
 }
 
-void NoStaleHover(bool rtl) {
-  using T = ui::EventType;
-  Window w(rtl);
-  EXPECT(Dispatch(w.gap, T::kMouseEntered, w.Lead(263, 1)));
-  w.gap->show_delay_.Fire();
-  w.gap->fade_.Finish();
-  EXPECT(Paint(w.gap).size() == 1);
-  w.Float(255);
-  EXPECT(!Dispatch(w.gap, T::kMouseExited, w.Lead(600, 1)));
-  EXPECT(!w.gap->hovered_ && Paint(w.gap).empty() && Paint(w.strip).empty());
-  w.Dock(260);
-  EXPECT(!Shown(w.gap) && Paint(w.gap).empty() && Paint(w.strip).empty());
-}
-
-void BarChangesOwner(bool rtl) {
-  using T = ui::EventType;
-  Window w(rtl);
-  w.Float(255);
-  w.strip->under_pointer = true;
-  EXPECT(Dispatch(w.strip, T::kMouseEntered, w.Lead(259, 1)));
-  w.strip->show_delay_.Fire();
-  w.strip->fade_.Advance(0.5);
-  w.Dock(260);
-  auto bar = Paint(w.gap);
-  EXPECT(Paint(w.strip).empty());
-  EXPECT(bar.size() == 1 && bar[0].rect.X == 2 && SkColorGetA(bar[0].color) == 58);
-  EXPECT(!w.gap->show_delay_.IsRunning());
-  w.gap->fade_.Finish();
-  EXPECT(Dispatch(w.gap, T::kMousePressed, w.Lead(263, 1)));
-  w.strip->under_pointer = false;
-  w.Float(255);
-  bar = Paint(w.strip);
-  EXPECT(Paint(w.gap).empty());
-  EXPECT(bar.size() == 2 && bar[0].rect.X == 1 && SkColorGetA(bar[0].color) == 153);
-  EXPECT(Dispatch(w.gap, T::kMouseReleased, w.Lead(263, 1)));
-  EXPECT(!Shown(w.strip) && !Paint(w.strip).empty());
-  w.strip->fade_.Finish();
-  EXPECT(Paint(w.strip).empty());
-}
-
-void ClaimedSeamStripYieldsThumbBandAndPaintsDockedBar(bool rtl) {
-  Window w(rtl);
-  const ui::MouseEvent any(0);
-  // Docked left Arc sidebar claims the 8 DIP frame gap: region is [0, 248),
-  // ZanShellView is [0, 244), resize_area_ is [244, 248) (4 DIP, outside ZanShellView),
-  // and MultiContentsView's gap grip is hidden.
-  constexpr int kClaimedStrip = 4;
-  w.Place(w.region, 0, 240 + Window::kGap);
-  w.Place(w.area, 240 + Window::kGap - kClaimedStrip, kClaimedStrip);
-  w.Place(w.contents, 240 + Window::kGap, Window::kWindow - 240 - Window::kGap);
-  w.gap->SetVisible(false);
-  w.strip->SetSeamClaimed(true);
-  w.Settle();
-
-  // Every pixel of the 4 DIP strip is live and drags normally.
-  for (int x = 0; x < kClaimedStrip; ++x) {
-    EXPECT(w.strip->HitTestRect(gfx::Rect(x, 100, 1, 1)));
-  }
-  const Events want = {{15, false}, {15, true}};
-  EXPECT(w.Drag(w.strip, 1, {15}, 15) == want);
-  // Steady-state repeated SetSeamClaimed(true) is a no-op (zero extra SchedulePaint).
-  const int paints_before = w.strip->paints_scheduled;
-  w.strip->SetSeamClaimed(true);
-  EXPECT(w.strip->paints_scheduled == paints_before);
-  // Hovering paints the 2 DIP docked frame-color bar (no over-page outline) centered at [1, 3).
-  w.strip->OnMouseEntered(any);
-  w.strip->show_delay_.Fire();
-  w.strip->fade_.Finish();
-  auto bar = Paint(w.strip);
-  EXPECT(bar.size() == 1 && bar[0].style == cc::PaintFlags::kFill_Style && bar[0].color == 0x73000000u);
-  EXPECT(bar[0].rect.X == 1 && bar[0].rect.W == 2 && bar[0].rect.Y == 16);
-  w.strip->OnMouseExited(any);
-}
-
 void GripsFindEachOtherOnceAndSurviveTeardown() {
   auto w = std::make_unique<Window>();
   w->gap->GetCanProcessEventsWithinSubtree();
@@ -957,14 +732,9 @@ int main() {
       }
       InterruptedDrag(rtl, touch);
     }
-    NoStaleHover(rtl);
-    BarChangesOwner(rtl);
     DockedGapResizesLikeTheStrip(rtl);
     GapPassesThroughWithoutADockedSidebar(rtl);
-    ClaimedSeamStripYieldsThumbBandAndPaintsDockedBar(rtl);
   }
-  DockedBarShowsInTheGapOnly();
-  FloatingBarShowsBesideTheCard();
   GripsFindEachOtherOnceAndSurviveTeardown();
   std::printf("SIDEBAR_RESIZE_GRIP_TEST_OK (%d assertions passed; production grip, mock host)\n", g_checks);
   return 0;

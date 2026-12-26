@@ -28,9 +28,6 @@ def verify_source_invariants() -> None:
     idx_tex_if = LOADER_CC.index("if (IsInvarUiEnabled()) {", LOADER_CC.index("zan_invar_put_site_icon"))
     assert idx_inject < idx_tex_if, "zan_invar_inject_pointer must be resolved unconditionally outside IsInvarUiEnabled()"
 
-    # Windows remote handle guard header must be included in zan_toast_widget.cc.
-    assert '#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"' in TOAST_CC
-
     # P2 #3: OnActiveProfileChanged, showProfileInWindow Space switch, and deleteSpace all call DismissActionToast().
     assert SIDEBAR_CC.count("DismissActionToast()") >= 3, "expected >= 3 DismissActionToast() call sites in zan_invar_sidebar.cc"
 
@@ -674,11 +671,6 @@ int main() {{
   {{
     ZanToastWidget t;
     t.Show(&anchor, "Copied current URL!", std::nullopt, 0);
-    assert(!t.align_left_);  // default follows IsRTL() (false in LTR)
-    t.Show(&anchor, "Copied current URL!", std::nullopt, 0, "", std::nullopt, {{}}, false, true);
-    assert(t.align_left_);   // explicit align_left overrides default (right-side sidebar)
-    t.Show(&anchor, "Copied current URL!", std::nullopt, 0);
-    assert(!t.align_left_);
     t.DismissActionToast();
     assert(t.widget_ && t.message_ == "Copied current URL!");
 

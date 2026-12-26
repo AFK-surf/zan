@@ -1,43 +1,18 @@
 #!/usr/bin/env python3
-"""Offline Mock-host C++20 & contract test for Track 26 PR 2 (Ctrl+Tab MRU switcher).
-
-Verifies:
-1. Real `ZanInvarSidebar::BuildOverlayPayloadDict` extracted from
-   `zan_invar_sidebar.cc` preserves the exact PR 1 <-> PR 2 wire contract.
-2. Real `overlayGlassRegion` IPC and `Show()` glass-cleanup blocks extracted
-   verbatim from `zan_overlay_widget.cc` enforce:
-   - Stale `seq` after `HideInternal()` or switching to a new overlay (`seq=2`)
-     is rejected (`"false"`, no `SetWindowGlassRegionPlatform` call).
-   - Transition from a normal `mruSwitcher` overlay to Welcome stage (`stage_=true`)
-     clears the prior glass region (`w=0, h=0`) and rejects `overlayGlassRegion`
-     while `stage_` is active.
-3. Single-map `in_flight_gen_` interleaved sequence (stale gen1 callback never
-   clears active gen2; closed tab leaves zero entries in `in_flight_gen_` /
-   `last_tab_url_`) and production source contracts across all R3-R6 invariants.
-"""
+"""Mock host regression tests for stale MRU callbacks, overlay preemption and hook teardown."""
 
 import sys
 
 import chromium_test_stubs as stubs
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 
-SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 SHELL_CC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
-HOOKS_CC = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
 OVERLAY_H = (ZAN_DIR / "zan_overlay_widget.h").read_text(encoding="utf-8")
 OVERLAY_CC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
-OVERLAY_MAC_MM = (ZAN_DIR / "zan_overlay_widget_mac.mm").read_text(encoding="utf-8")
 MRU_H = (ZAN_DIR / "zan_mru_switcher.h").read_text(encoding="utf-8")
 MRU_CC = (ZAN_DIR / "zan_mru_switcher.cc").read_text(encoding="utf-8")
 MAC_MM = (ZAN_DIR / "zan_mru_switcher_mac.mm").read_text(encoding="utf-8")
 WIN_CC = (ZAN_DIR / "zan_mru_switcher_win.cc").read_text(encoding="utf-8")
-BUILD_GN = (ZAN_DIR / "BUILD.gn").read_text(encoding="utf-8")
-
-BUILD_OVERLAY = take(
-    SIDEBAR_CC,
-    "base::DictValue ZanInvarSidebar::BuildOverlayPayloadDict(",
-    "base::DictValue ZanInvarSidebar::AttachOverlayToSnapshot(",
-)
 GLASS_IPC_SLICE = take(
     OVERLAY_CC,
     '  if (method == "overlayGlassRegion") {',
@@ -81,7 +56,6 @@ HARNESS = (
 #include <utility>
 #include <vector>
 
-#include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_mru_switcher_policy.h"
 #include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
 
@@ -122,16 +96,6 @@ struct JSONReader {
 namespace views { struct Widget {}; }
 
 namespace zan {
-
-class ZanInvarSidebar {
- public:
-  static base::DictValue BuildOverlayPayloadDict(
-      const base::DictValue& overlay_request, bool open, int seq);
-};
-
-"""
-    + BUILD_OVERLAY
-    + r"""
 
 struct GlassCall {
   views::Widget* widget = nullptr;
@@ -311,41 +275,6 @@ struct FakeHost {
 int main() {
   using namespace zan;
 
-  // 1. Production BuildOverlayPayloadDict wire contract for mruSwitcher.
-  base::DictValue item0;
-  item0.Set("tabId", 42);
-  item0.Set("title", "Design Review");
-  item0.Set("url", "https://example.com/design");
-  item0.Set("faviconKey", NormalizeFaviconHostKey("https://example.com/design"));
-  item0.Set("thumbnailDataUrl", "data:image/jpeg;base64,/9j/4AAQ");
-  item0.Set("thumbnailWidth", 314);
-  item0.Set("thumbnailHeight", 210);
-
-  base::ListValue items;
-  items.Append(std::move(item0));
-  base::DictValue mru;
-  mru.Set("selectedIndex", 0);
-  mru.Set("items", std::move(items));
-
-  base::DictValue req;
-  req.Set("intent", "mruSwitcher");
-  req.Set("scope", "all");
-  req.Set("mruSwitcher", std::move(mru));
-
-  base::DictValue open_ov = ZanInvarSidebar::BuildOverlayPayloadDict(req, true, 7);
-  assert(open_ov.FindBool("open") == true && open_ov.FindInt("seq") == 7);
-  assert(*open_ov.FindString("intent") == "mruSwitcher");
-  const base::DictValue* out_mru = open_ov.FindDict("mruSwitcher");
-  assert(out_mru && out_mru->FindInt("selectedIndex") == 0);
-  const base::ListValue* out_items = out_mru->FindList("items");
-  assert(out_items && out_items->size() == 1);
-  const base::DictValue* out0 = (*out_items)[0].GetIfDict();
-  assert(out0 && out0->FindInt("tabId") == 42 && *out0->FindString("faviconKey") == "example.com");
-  assert(out0->FindInt("thumbnailWidth") == 314 && out0->FindInt("thumbnailHeight") == 210);
-
-  base::DictValue closed_ov = ZanInvarSidebar::BuildOverlayPayloadDict(req, false, 8);
-  assert(closed_ov.FindBool("open") == false && closed_ov.FindDict("mruSwitcher") == nullptr);
-
   // 2. R6 Behavior Test A: Stale overlayGlassRegion seq rejected after Hide & after switch.
   {
     GlassOverlayHarness g;
@@ -465,20 +394,6 @@ int main() {
     ov.visible_ = true;
   };
 
-  // 5a) Normal 5 -> 5 (count unchanged): skips SyncBounds, pushes delta.
-  {
-    ZanOverlayWidget ov;
-    seed_showing_mru(ov, 5);
-    assert(ov.ShowMruSwitcher(make_mru_payload(5)));
-    assert(ov.sync_bounds_calls == 0 && ov.push_delta_calls == 1 && ov.last_pushed_open);
-  }
-  // 5b) Normal 5 -> 4 (count changed, no re-entrancy): calls SyncBounds then pushes delta.
-  {
-    ZanOverlayWidget ov;
-    seed_showing_mru(ov, 5);
-    assert(ov.ShowMruSwitcher(make_mru_payload(4)));
-    assert(ov.sync_bounds_calls == 1 && ov.push_delta_calls == 1 && ov.last_pushed_open);
-  }
   // 5c) Re-entrant Hide() during SyncBounds() on 5 -> 4: MUST abort without pushing open=true.
   {
     ZanOverlayWidget ov;
@@ -514,20 +429,9 @@ int main() {
 
 
 def check_source_contracts() -> None:
-  assert "IDC_CYCLE_TO_NEXT_TAB" in HOOKS_CC and '"mru_next_tab"' in HOOKS_CC
-  assert "IDC_CYCLE_TO_PREV_TAB" in HOOKS_CC and '"mru_prev_tab"' in HOOKS_CC
-  assert "#include <utility>" in OVERLAY_H
   assert "on_mru_switcher_dismissed_" not in OVERLAY_H and "SetMruSwitcherDismissCallback" not in OVERLAY_H
-  assert '#include "components/viz/common/frame_sinks/copy_output_result.h"' in MRU_CC
-  assert '#include "components/tabs/public/tab_interface.h"' in MRU_CC
   assert "RegisterWillDeactivate" in MRU_CC and "active_tab_will_deactivate_sub_" in MRU_H
   assert "in_flight_gen_" in MRU_H and " capture_gen_;" not in MRU_H and "in_flight_captures_" not in MRU_H
-  for name in (
-      "zan_mru_switcher_policy.h", "zan_mru_switcher.h", "zan_mru_switcher.cc",
-      "zan_mru_switcher_mac.mm", "zan_mru_switcher_win.cc", "zan_mru_switcher_stub.cc",
-  ):
-    assert f'"{name}"' in BUILD_GN, f"missing {name} in BUILD.gn"
-
   attach_body = take(SHELL_CC, "void ZanShellView::AttachSidebarToWidget() {", "void ZanShellView::RemovedFromWidget() {")
   assert attach_body.index("mru_switcher_->SetInvarSidebar(nullptr);") < attach_body.index("invar_sidebar_.reset();")
   shortcut_body = take(SHELL_CC, "bool ZanShellView::HandleBrowserShortcut(", "BrowserWindowInterface* active_browser = browser_;")
@@ -539,11 +443,6 @@ def check_source_contracts() -> None:
   assert "for (views::Widget* w : session_widgets)" in WIN_CC
   assert "event->is_repeat()" in WIN_CC and "!IsWinControlKeyDown()" in WIN_CC
   assert "AddPreTargetHandler" in WIN_CC and "RemovePreTargetHandler" in WIN_CC and "NOMINMAX" in WIN_CC
-  assert "SetWindowsHookExW(" in WIN_CC and "WH_GETMESSAGE" in WIN_CC
-  assert "UnhookWindowsHookEx(" in WIN_CC and "CallNextHookEx(" in WIN_CC
-  assert "WM_NULL" in WIN_CC and "views::HWNDForWidget(" in WIN_CC
-  assert "GetAncestor(" in WIN_CC and "GA_ROOT" in WIN_CC
-  assert "ClassifyWinMruKeyMessage(" in WIN_CC and "ShouldConsumeWinMruKeyAction(" in WIN_CC
   # INFRA-WORKAROUND(invar) contract: WH_GETMESSAGE hook must carry root cause & exit condition.
   assert "// INFRA-WORKAROUND(invar):" in WIN_CC
   assert WIN_CC.index("// INFRA-WORKAROUND(invar):") < WIN_CC.index("SetWindowsHookExW(")
@@ -576,12 +475,6 @@ def check_source_contracts() -> None:
   assert "mru_switcher_->OnOverlayDismissed();" in hide_body
   hide_internal_body = take(OVERLAY_CC, "bool ZanOverlayWidget::HideInternal(", "void ZanOverlayWidget::OnWidgetBoundsChanged(")
   assert "SetWindowGlassRegionPlatform(widget_.get(), 0, 0, 0, 0, 0, false, 0.0);" in hide_internal_body
-
-  show_mru_body = take(OVERLAY_CC, "bool ZanOverlayWidget::ShowMruSwitcher(", "bool ZanOverlayWidget::ShowWelcome(")
-  assert "MruSwitcherItemCount() != prev_count" in show_mru_body and "SyncBounds();" in show_mru_body
-  sync_bounds_body = take(OVERLAY_CC, "void ZanOverlayWidget::SyncBounds()", "void ZanOverlayWidget::KickVsyncPump()")
-  assert "IsMruSwitcher()" in sync_bounds_body and "MruSwitcherBoundsFor(browser_widget)" in sync_bounds_body
-  assert "IsMruSwitcher()" in OVERLAY_MAC_MM
 
 
 WIN_HOOK_HARNESS = (

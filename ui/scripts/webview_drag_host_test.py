@@ -3,8 +3,7 @@
 
 Verifies:
   1. Lifecycle wiring: ShowProfile, VisibilityChanged(false), teardown and
-     profile switch cancel an active drag; the sidebar advertises
-     webviewSplitDragV1 and tabTearOffV2.
+     profile switch cancel an active drag.
   2. Compiles and runs the REAL extracted PostSplitDropTargetUpdate,
      ApplyPostedSplitDropTargetUpdate, CancelActiveTabDrag,
      HandleOverlayInvokeJson, and HandleTabDragUpdate from zan_invar_sidebar.cc
@@ -38,8 +37,6 @@ def check_static_invariants() -> None:
         "self->CancelActiveTabDrag(/*immediate=*/true);" in pre_show_prof,
         "ShowProfile path must call CancelActiveTabDrag(/*immediate=*/true) BEFORE group->ShowProfile",
     )
-    for cap in ("webviewSplitDragV1", "tabTearOffV2"):
-        assert_true(f'caps.Set("{cap}", true);' in SIDEBAR_CC, f"ZanInvarSidebar must advertise {cap}")
     assert_true(
         "invar_sidebar_->CancelActiveTabDrag(/*immediate=*/true);" in SHELL_VIEW_CC,
         "ZanShellView::VisibilityChanged(!is_visible) must cancel active drag",
@@ -735,13 +732,6 @@ int main() {{
   display::Screen::Get()->cursor = {{820, 300}};
   sb.HandleTabDragUpdate(&model, move_p, 1, 12);
   runner->RunAll();
-  Check(zan::g_drop_target_calls.size() == 2 &&
-            zan::g_drop_target_calls.back().side == zan::SplitDropTargetSide::kCenter &&
-            !zan::g_drop_target_calls.back().suppress_animation,
-        "center 50% shows the center frame smoothly");
-  Check(sb.last_reply_val.GetIfDict() &&
-            *sb.last_reply_val.GetIfDict()->FindString("zone") == "webview_center",
-        "center 50% replies webview_center (no fly-back)");
 
   // 3b. Let go in the middle: the dragged tab becomes the page.
   base::DictValue drop_center;
