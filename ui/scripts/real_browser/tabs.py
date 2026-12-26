@@ -34,26 +34,57 @@ def menu_item(browser, until, action):
     return until(action, settled, browser.proc)
 
 
-def settled_tab_row(browser, until, title, *, pinned):
-    previous_y = None
+def _row_bounds_signature(desktop, node):
+    return desktop.row_point(node, 0.0), desktop.row_point(node, 1.0)
+
+
+def settled_tab_rows(browser, until, titles, *, pinned, min_stable_s=0.12, clock=time.monotonic):
+    wanted = tuple(titles)
+    previous = None
+    stable_since = None
 
     def settled():
-        nonlocal previous_y
+        nonlocal previous, stable_since
+        if hasattr(browser.desktop, "focus") and not browser.desktop.focus():
+            previous = stable_since = None
+            return None
         buttons = browser.desktop.tab_buttons()
-        rows = [node for label, node in buttons if label == title]
         dividers = [node for label, node in buttons if label == "New Tab"]
-        y = None
-        if len(rows) == len(dividers) == 1:
-            row_y = browser.desktop.row_point(rows[0])[1]
-            new_tab_y = browser.desktop.row_point(dividers[0])[1]
-            if (pinned and row_y < new_tab_y) or (not pinned and row_y > new_tab_y):
-                y = row_y
-        stable = y is not None and y == previous_y
-        previous_y = y
-        return rows[0] if stable else None
+        if len(dividers) != 1:
+            previous = stable_since = None
+            return None
+        new_tab_y = browser.desktop.row_point(dividers[0])[1]
+        found = {}
+        signature = []
+        for title in wanted:
+            rows = [node for label, node in buttons if label == title]
+            if len(rows) != 1:
+                previous = stable_since = None
+                return None
+            top_pt, bot_pt = _row_bounds_signature(browser.desktop, rows[0])
+            if (pinned and bot_pt[1] >= new_tab_y) or (not pinned and top_pt[1] <= new_tab_y):
+                previous = stable_since = None
+                return None
+            found[title] = rows[0]
+            signature.append((top_pt, bot_pt))
+        sig = tuple(signature)
+        now = clock()
+        if sig == previous:
+            if stable_since is not None and now - stable_since >= min_stable_s:
+                return found
+        else:
+            previous = sig
+            stable_since = now
+        return None
 
     section = "pinned" if pinned else "unpinned"
-    return until(f"{title} settled in {section} tabs", settled, browser.proc)
+    return until(f"{', '.join(wanted)} settled in {section} tabs", settled, browser.proc)
+
+
+def settled_tab_row(browser, until, title, *, pinned, min_stable_s=0.12, clock=time.monotonic):
+    return settled_tab_rows(
+        browser, until, (title,), pinned=pinned, min_stable_s=min_stable_s, clock=clock
+    )[title]
 
 
 def choose(browser, until, action, seconds=15):
@@ -174,10 +205,14 @@ def check_tabs(browser, until):
     def row_y(label):
         return browser.desktop.row_point(browser.control(label, control_type="Button"))[1]
 
-    rows = {label: settled_tab_row(browser, until, label, pinned=False) for label in (title, control)}
+    rows = settled_tab_rows(browser, until, (title, control), pinned=False)
     upper, lower = sorted((control, title), key=lambda label: browser.desktop.row_point(rows[label])[1])
-    browser.desktop.drag(browser.desktop.row_point(rows[lower]),
-                         browser.desktop.row_point(rows[upper], .22))
+    start = browser.desktop.row_point(rows[lower])
+    end = browser.desktop.row_point(rows[upper], .15)
+    if sys.platform == "darwin":
+        browser.desktop.drag(start, end, steps=16)
+    else:
+        browser.desktop.drag(start, end)
     until("drag changed the order of both tab rows", lambda: row_y(lower) < row_y(upper), browser.proc)
     if set(targets()) != {baseline, target}:
         raise AssertionError("Tab identities changed on drag")
