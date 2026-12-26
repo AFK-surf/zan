@@ -624,6 +624,8 @@ pub fn build_zan_library(
   gone : motion::NodeWay,
   opener : signals::Ref[Option[(view::NodeId, Bool)]],
   dl_menu : DownloadMenu,
+  menu_opener : signals::Ref[Option[(view::NodeId, Bool)]],
+  menu_back : signals::Ref[Option[() -> Bool]],
 ) -> Unit {
   // (the section last shown, kept in the Profile (`zan_library_show`); each opening and each section starts its search empty)
   let shown = store.library_section
@@ -648,7 +650,8 @@ pub fn build_zan_library(
   }, at_start=true)
   // A column's menu, and its theme: the editor is the window's Space's, so another Space is gone to first and the
   // editor opened once the window shows it.
-  let space_menu = LibSpaceMenu::new()
+  let space_menu = LibSpaceMenu::new(menu_opener, menu_back)
+  slot.owns(fn() { menu_back.v = None }) |> ignore
   let space_drag = LibSpaceDrag::new()
   let theme_for = signals::ref_new("")
   let edit_theme = fn(sid : String) -> Unit {

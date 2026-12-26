@@ -111,15 +111,31 @@ pub fn zan_lib_space_move(store : SidebarStore, drag : LibSpaceDrag, ids : Array
   (store.invoke)("reorderSpaces", json_obj_reorder_spaces(seq))
 }
 
-/// The menu of one column: whose it is (none: closed) and where it hangs.
+/// The menu of one column: whose it is (none: closed) and where it hangs. `rows`: the columns' rows as they stand now, by
+/// Space and target (a tab renamed under a menu has its column's rows made anew). A sidebar menu opened from one has no
+/// `row_opener`: `row_back` gives the keys back to that row as Escape closes the menu in the sidebar.
 pub struct LibSpaceMenu {
   pub sid : signals::Signal[String]
   pub at : signals::Signal[(Double, Double, Bool, Double)]
   query : ui::Field
+  row_opener : signals::Ref[Option[(view::NodeId, Bool)]]
+  row_back : signals::Ref[Option[() -> Bool]]
+  rows : signals::Ref[Map[String, view::View]]
 }
 
-pub fn LibSpaceMenu::new() -> LibSpaceMenu {
-  LibSpaceMenu::{ sid: signals::signal(""), at: signals::signal((0.0, 0.0, false, 0.0)), query: ui::Field::new() }
+pub fn LibSpaceMenu::new(row_opener : signals::Ref[Option[(view::NodeId, Bool)]], row_back : signals::Ref[Option[() -> Bool]]) -> LibSpaceMenu {
+  LibSpaceMenu::{ sid: signals::signal(""), at: signals::signal((0.0, 0.0, false, 0.0)), query: ui::Field::new(), row_opener, row_back, rows: signals::ref_new(Map::new()) }
+}
+
+/// `row` is the one of `key` while it stands.
+fn LibSpaceMenu::has_row(self : LibSpaceMenu, key : String, row : view::View) -> Unit {
+  self.rows.v[key] = row
+  row.owns(fn() { if self.rows.v.get(key) is Some(now) && now.id() == row.id() { self.rows.v.remove(key) } }) |> ignore
+}
+
+/// Gives the keys to the row of `key`, if there is one.
+fn LibSpaceMenu::focus_row(self : LibSpaceMenu, key : String, visible : Bool) -> Bool {
+  self.rows.v.get(key) is Some(row) && row.alive() && row.ask_focus(visible~)
 }
 
 fn LibSpaceMenu::open(self : LibSpaceMenu, layer : view::View, sid : String, wx : Double, wy : Double) -> Unit {
@@ -467,19 +483,24 @@ fn zan_lib_open_ctx(
   store : SidebarStore,
   root : view::View,
   space_menu : LibSpaceMenu,
+  sid : String,
   kind : String,
   target : String,
   button : view::View,
-  wx : Double,
-  wy : Double,
+  m : view::Menu,
 ) -> Unit {
   space_menu.close()
   zan_close_inline_creators(store)
   store.extensions_menu_open.set(false)
-  store.context_menu_anchor_x.set(wx)
-  store.context_menu_anchor_y.set(wy)
+  let key = sid + ":" + target
+  let by_keys = m.by == view::MenuBy::Keys
+  space_menu.row_opener.v = None
+  space_menu.row_back.v = Some(fn() { space_menu.focus_row(key, by_keys) })
+  store.context_menu_anchor_x.set(m.wx)
+  store.context_menu_anchor_y.set(m.wy)
   store.select_context_menu(kind, target)
-  store.begin_popup(kind, target, button, root, wx, wy, false)
+  // (the column's own row, not the sidebar's of the same tab, which lies under the Library)
+  store.begin_popup(kind, target, button, root, m.wx, m.wy, by_keys, back=Some(fn() { space_menu.focus_row(key, true) }))
 }
 
 /// Activates a tab (live tab or saved folder link) in Space `sid` and closes the Library.
@@ -583,8 +604,9 @@ fn zan_lib_tab_cell(
       .ring_inset(true)
       .on_menu(fn(m : view::Menu) -> Unit {
         let kind = if is_live { "tab" } else { "fitem" }
-        zan_lib_open_ctx(store, root, space_menu, kind, t.id, b, m.wx, m.wy)
+        zan_lib_open_ctx(store, root, space_menu, sid, kind, t.id, b, m)
       })
+      space_menu.has_row(sid + ":" + t.id, b)
       if is_live {
         let reg_key = sid + ":" + t.id
         tab_drag.tabs.v[reg_key] = LibTabDropRow::{ tid: tid_int, sid, section, folder_id, v: b }
@@ -753,8 +775,9 @@ fn zan_lib_folder_row(
       .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
       .ring_inset(true)
       .on_menu(fn(m : view::Menu) -> Unit {
-        zan_lib_open_ctx(store, root, space_menu, "folder", fid, b, m.wx, m.wy)
+        zan_lib_open_ctx(store, root, space_menu, sid, "folder", fid, b, m)
       })
+      space_menu.has_row(reg_key, b)
       let _ = shell_ui::shell_folder_icon(b, col_accent, col_dark, fn(n) { turn.shown(n) }, marked=fn() { has_active_child })
       let _ = b.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
@@ -1103,7 +1126,11 @@ fn zan_lib_space_col(
       let _ = body_wrap.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
       let _ = ui::scroll_box(body_wrap, fn(sc_content : view::View) -> Unit {
         let _ = sc_content.min_height(view::Live::Is(Some(0.0)))
-        sc_content.pick(fn() { store.snapshot.get() }, at_once=true, fn(list : view::View, _snap : SidebarSnapshot) -> Unit {
+        // (made anew only as what it draws changes: any other word of the host's would take the focus off its rows)
+        sc_content.pick(fn() {
+          let snap = store.snapshot.get()
+          (snap.tabs, snap.folders, snap.spaces, snap.active_profile_id, snap.active_tab_id)
+        }, at_once=true, fn(list : view::View, _drawn) -> Unit {
           let _ = list.fill().gap(view::Live::Is(1.0)).padding(view::Live::Is((0.0, 4.0, 0.0, 4.0)))
           let col_name = store.space_signal(sid).untracked().name
           zan_lib_col_body(list, root, layer, store, col_model, col_dark, col_paper, col_accent, sid, col_name, go, menu, tab_drag)
