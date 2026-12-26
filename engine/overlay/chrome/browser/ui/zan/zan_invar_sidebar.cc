@@ -2713,6 +2713,7 @@ void ZanInvarSidebar::ApplyCollapsedIconRailPreference() {
 
 void ZanInvarSidebar::RelayoutForCollapsedRail() {
   if (shell_view_) {
+    shell_view_->OnRailInPlaceMotionEvent(RailInPlaceMotionEvent::kDisabled);
     if (views::View* parent = shell_view_->parent()) {
       parent->InvalidateLayout();
     }

@@ -3138,9 +3138,7 @@ int main() {
     r.RequestCollapse(/*collapse=*/false);
     assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kIdle);
     // 5. Unpin via RequestCollapse(true): Run(true) runs before Reset(kCollapse)
-    //    (L3), Reset(kCollapse) returns DockedWidth to 52, motion enters
-    //    kCollapsingToRail, LayoutZanSidebar reports rail + sidebarDocking=true
-    //    immediately, surface stays at 284 (shadowRoom=40) until settled.
+    //    (L3), enters kUnpinningPending (284 surface, sidebarDocking=true).
     reset_saw_collapsed.reset();
     r.RequestCollapse(/*collapse=*/true);
     r.OnCollapseStateChanged();
@@ -3148,7 +3146,7 @@ int main() {
     assert(reset_saw_collapsed.has_value() && *reset_saw_collapsed);
     assert(BrowserAnimationController::Get().motion == 0);
     assert(r.state.collapsed && r.DockedWidth() == 52);
-    assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kCollapsingToRail);
+    assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kUnpinningPending);
     r.region_w = r.docked_w + r.zan_resting_gap_dip_ +
                  zan::kRailInPlaceShadowRoomDip;
     r.Layout();
@@ -3163,6 +3161,8 @@ int main() {
     assert(r.shell.laid_out_expanded_surface_width_dip() == kExpectedExpandedW);
     assert(r.shell.trailing_seam_inset == 9);
     assert(!r.resize_area_->visible);
+    r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledDocking);
+    assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kCollapsingToRail);
     r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledRail);
     assert(r.shell.rail_motion_state == zan::RailInPlaceMotionState::kIdle);
     // 6. B.3 + P2-4 via kKeepExpanded lock:

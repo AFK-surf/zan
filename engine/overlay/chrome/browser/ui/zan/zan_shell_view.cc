@@ -934,6 +934,10 @@ void ZanShellView::EnsureShadowRoomTargeterInstalled() {
 }
 
 void ZanShellView::SetShadowRoomDip(int shadow_room_dip) {
+  if (rail_in_place_motion_state_ != RailInPlaceMotionState::kIdle &&
+      !IsRailInPlaceActive()) {
+    OnRailInPlaceMotionEvent(RailInPlaceMotionEvent::kDisabled);
+  }
   const int safe = shadow_room_dip > 0 ? shadow_room_dip : 0;
   if (safe > 0 && ShouldInstallRailInPlaceShadowRoomHooks(
                       IsRailInPlaceHostCapEnabled(), HasRailInPlaceUiCap())) {
@@ -986,15 +990,18 @@ void ZanShellView::OnRailInPlaceMotionEvent(RailInPlaceMotionEvent event) {
   const bool active = IsRailInPlaceActive();
   const RailInPlaceMotionEvent effective_event =
       active ? event : RailInPlaceMotionEvent::kDisabled;
+  const RailInPlaceMotionState prev = rail_in_place_motion_state_;
   const RailInPlaceMotionState next =
-      StepRailInPlaceMotionState(rail_in_place_motion_state_, effective_event);
-  switch (ResolveRailMotionTimerAction(next, effective_event)) {
+      StepRailInPlaceMotionState(prev, effective_event);
+  const RailMotionTimerDecision timer =
+      ResolveRailMotionTimerDecision(prev, next, effective_event);
+  switch (timer.action) {
     case RailMotionTimerAction::kStop:
       rail_pin_fallback_timer_.Stop();
       break;
     case RailMotionTimerAction::kStart:
       rail_pin_fallback_timer_.Start(
-          FROM_HERE, base::Milliseconds(kRailPinFallbackTimeoutMs), this,
+          FROM_HERE, base::Milliseconds(timer.timeout_ms), this,
           &ZanShellView::OnRailPinFallbackTimeout);
       break;
     case RailMotionTimerAction::kNone:
@@ -1014,14 +1021,7 @@ void ZanShellView::OnRailInPlaceMotionSettled(
 }
 
 void ZanShellView::OnRailPinFallbackTimeout() {
-  const RailInPlaceMotionState next = StepRailInPlaceMotionState(
-      rail_in_place_motion_state_, RailInPlaceMotionEvent::kFallbackTimeout);
-  if (rail_in_place_motion_state_ != next) {
-    rail_in_place_motion_state_ = next;
-    if (views::View* p = parent()) {
-      p->InvalidateLayout();
-    }
-  }
+  OnRailInPlaceMotionEvent(RailInPlaceMotionEvent::kFallbackTimeout);
 }
 
 int ZanShellView::GetFlyoutWindowInset() const {

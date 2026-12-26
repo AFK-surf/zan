@@ -190,26 +190,35 @@ int main() {
                                           /*collapsed=*/false, st) == kRailW);
   }
 
-  // Unpin start (collapsing to rail): snapshot is "rail" and page is 52
-  // immediately, while region stays at 240+40 until UI settles "rail".
+  // Unpin start (kUnpinningPending -> kCollapsingToRail -> kIdle):
+  // On kStartUnpin, page stays at exact expanded inset (holding 8 DIP gap)
+  // while sidebarDocking=true and surface holds 240+40 shadow room; once UI
+  // sends "docking" (after opaque frame commits), state moves to
+  // kCollapsingToRail and page switches to 52; then "rail" finishes to kIdle.
   {
     const auto st = StepRailInPlaceMotionState(
         RailInPlaceMotionState::kIdle, RailInPlaceMotionEvent::kStartUnpin);
-    assert(st == RailInPlaceMotionState::kCollapsingToRail);
+    assert(st == RailInPlaceMotionState::kUnpinningPending);
     const int rw = ComputeRailInPlaceRegionWidthDip(
         true, 52, kRailW, kPinnedW, /*collapsed=*/true, /*hover=*/false, st);
     assert(rw == kPinnedW + kRailInPlaceShadowRoomDip);
     check_active_layout(rw, kPinnedW - kHandleW + kRailInPlaceShadowRoomDip);
     assert(ComputeRailInPlacePageInsetDip(true, 150, kRailW, kPinnedW,
-                                          /*collapsed=*/true, st) == kRailW);
-    const auto settled =
-        StepRailInPlaceMotionState(st, RailInPlaceMotionEvent::kUiSettledRail);
+                                          /*collapsed=*/true, st) == kPinnedW);
+    const auto collapsing = StepRailInPlaceMotionState(
+        st, RailInPlaceMotionEvent::kUiSettledDocking);
+    assert(collapsing == RailInPlaceMotionState::kCollapsingToRail);
+    assert(ComputeRailInPlacePageInsetDip(true, 150, kRailW, kPinnedW,
+                                          /*collapsed=*/true,
+                                          collapsing) == kRailW);
+    const auto settled = StepRailInPlaceMotionState(
+        collapsing, RailInPlaceMotionEvent::kUiSettledRail);
     assert(settled == RailInPlaceMotionState::kIdle);
     assert(ComputeRailInPlaceRegionWidthDip(true, 52, kRailW, kPinnedW, true,
                                             false, settled) == kRailW);
   }
 
-  // 4. Four-value `sidebarMotionSettled` parser & state machine sequences:
+  // 4. Five-value `sidebarMotionSettled` parser & state machine sequences:
   static_assert(ParseSidebarMotionSettledPresentation("rail") ==
                 RailMotionPresentation::kRail);
   static_assert(ParseSidebarMotionSettledPresentation("floating") ==
@@ -218,9 +227,12 @@ int main() {
                 RailMotionPresentation::kPinned);
   static_assert(ParseSidebarMotionSettledPresentation("hidden") ==
                 RailMotionPresentation::kHidden);
+  static_assert(ParseSidebarMotionSettledPresentation("docking") ==
+                RailMotionPresentation::kDocking);
   static_assert(!ParseSidebarMotionSettledPresentation(""));
   static_assert(!ParseSidebarMotionSettledPresentation("wide"));
   static_assert(kRailPinFallbackTimeoutMs == 550);
+  static_assert(kRailUnpinReadyTimeoutMs == 120);
 
   // Sequence A: hover settles "floating" right around clicking Pin (P1-3),
   // and an unexpected kStartHover while kPinningPending (P2-4) MUST NOT
@@ -479,11 +491,11 @@ int main() {
   static_assert(!ShouldForwardTopToolbarUpdateStatus(false));
 
   // Sequence B: rapid reversal (pinned -> unpin -> immediate re-pin before
-  // "rail" arrives -> late "rail" arrives -> "pinned" arrives).
+  // "docking"/"rail" arrives -> late "rail" arrives -> "pinned" arrives).
   {
     auto st = StepRailInPlaceMotionState(RailInPlaceMotionState::kIdle,
                                          RailInPlaceMotionEvent::kStartUnpin);
-    assert(st == RailInPlaceMotionState::kCollapsingToRail);
+    assert(st == RailInPlaceMotionState::kUnpinningPending);
     st = StepRailInPlaceMotionState(st, RailInPlaceMotionEvent::kStartPin);
     assert(st == RailInPlaceMotionState::kPinningPending);
     // Late "rail" must NOT clear kPinningPending:
@@ -529,10 +541,10 @@ int main() {
     auto st = StepRailInPlaceMotionState(RailInPlaceMotionState::kIdle,
                                          RailInPlaceMotionEvent::kStartPin);
     st = StepRailInPlaceMotionState(st, RailInPlaceMotionEvent::kStartUnpin);
-    assert(st == RailInPlaceMotionState::kCollapsingToRail);
+    assert(st == RailInPlaceMotionState::kUnpinningPending);
     st = StepRailInPlaceMotionState(
         st, RailMotionEventFromSettled(RailMotionPresentation::kPinned));
-    assert(st == RailInPlaceMotionState::kCollapsingToRail);
+    assert(st == RailInPlaceMotionState::kUnpinningPending);
     st = StepRailInPlaceMotionState(
         st, RailMotionEventFromSettled(RailMotionPresentation::kHidden));
     assert(st == RailInPlaceMotionState::kIdle);
@@ -976,5 +988,195 @@ int main() {
   }
 
   std::puts("RAIL_IN_PLACE_POLICY_OK");
+  // Unpin handshake (`kUnpinningPending`) exact 8 DIP gap invariance, all exit
+  // paths (zero deadlock / fail-open), timer decisions, and bit25-off parity:
+  {
+    // (a) Requirement 1: 8 DIP gap invariance during `kUnpinningPending`.
+    // Mirrors `BrowserViewTabbedLayoutImpl::CalculateProposedLayout` exactly:
+    // `zan_expanded_settled` -> `zan_claimed_gap` -> `zan_expanded_inset` ->
+    // `ComputeRailInPlacePageInsetDip`. Even though Chromium immediately flips
+    // `collapsed_state` to `kCollapsed` on unpin, `kUnpinningPending` MUST
+    // produce the exact same page inset as settled pinned (zero 8 DIP jump)
+    // across normal, split-view, and side-panel layouts.
+    for (int user_w : {200, 240, 300}) {
+      for (int frame_gap : {0, 8}) {
+        const bool pinned_settled = IsRailInPlaceExpandedSettled(
+            /*rail_in_place_active=*/true, /*is_expanded=*/true,
+            /*has_chromium_motion=*/false, RailInPlaceMotionState::kIdle);
+        const bool unpin_pending_settled = IsRailInPlaceExpandedSettled(
+            /*rail_in_place_active=*/true, /*is_expanded=*/false,
+            /*has_chromium_motion=*/false,
+            RailInPlaceMotionState::kUnpinningPending);
+        assert(pinned_settled && unpin_pending_settled);
+        const int pinned_gap =
+            IsDockedGapEligibleForLayout(pinned_settled, false, false)
+                ? frame_gap
+                : 0;
+        const int unpin_gap =
+            IsDockedGapEligibleForLayout(unpin_pending_settled, false, false)
+                ? frame_gap
+                : 0;
+        assert(pinned_gap == unpin_gap);
+        const int pinned_inset = ComputeRailInPlacePageInsetDip(
+            true, 999, kRailW, user_w + pinned_gap, /*is_collapsed=*/false,
+            RailInPlaceMotionState::kIdle);
+        const int unpin_pending_inset = ComputeRailInPlacePageInsetDip(
+            true, 999, kRailW, user_w + unpin_gap, /*is_collapsed=*/true,
+            RailInPlaceMotionState::kUnpinningPending);
+        assert(unpin_pending_inset == pinned_inset);
+        assert(unpin_pending_inset == user_w + frame_gap);
+        // Once `docking` or 120ms fail-open transitions to `kCollapsingToRail`,
+        // expanded_settled flips false and page moves to collapsed inset:
+        const bool collapsing_settled = IsRailInPlaceExpandedSettled(
+            true, /*is_expanded=*/false, /*has_chromium_motion=*/false,
+            RailInPlaceMotionState::kCollapsingToRail);
+        assert(!collapsing_settled);
+        assert(ComputeRailInPlacePageInsetDip(
+                   true, 999, kRailW, user_w, /*is_collapsed=*/true,
+                   RailInPlaceMotionState::kCollapsingToRail) == kRailW);
+      }
+    }
+    // `kUnpinningPending` emits `sidebarDocking=true` and `shadowRoom=40`:
+    static_assert(IsRailInPlaceSidebarDocking(
+        true, false, RailInPlaceMotionState::kUnpinningPending));
+    static_assert(ComputeRailInPlaceShadowRoomDip(
+                      true, false, RailInPlaceMotionState::kUnpinningPending) ==
+                  kRailInPlaceShadowRoomDip);
+
+    // (b) Requirement 2: every exit path from `kUnpinningPending` leaves
+    // pending cleanly with the exact timer decision (never deadlocks):
+    auto enter_unpin = []() {
+      const auto st = StepRailInPlaceMotionState(
+          RailInPlaceMotionState::kIdle, RailInPlaceMotionEvent::kStartUnpin);
+      assert(st == RailInPlaceMotionState::kUnpinningPending);
+      const auto td = ResolveRailMotionTimerDecision(
+          RailInPlaceMotionState::kIdle, st,
+          RailInPlaceMotionEvent::kStartUnpin);
+      assert(td.action == RailMotionTimerAction::kStart &&
+             td.timeout_ms == kRailUnpinReadyTimeoutMs);
+      return st;
+    };
+
+    // Exit 1: receive `"docking"` -> `kCollapsingToRail` (550ms timer) -> `"rail"` -> `kIdle`.
+    {
+      auto st = enter_unpin();
+      const auto ev =
+          RailMotionEventFromSettled(*ParseSidebarMotionSettledPresentation("docking"));
+      const auto next = StepRailInPlaceMotionState(st, ev);
+      assert(next == RailInPlaceMotionState::kCollapsingToRail);
+      const auto td = ResolveRailMotionTimerDecision(st, next, ev);
+      assert(td.action == RailMotionTimerAction::kStart &&
+             td.timeout_ms == kRailPinFallbackTimeoutMs);
+      const auto done = StepRailInPlaceMotionState(
+          next, RailInPlaceMotionEvent::kUiSettledRail);
+      assert(done == RailInPlaceMotionState::kIdle);
+      assert(ResolveRailMotionTimerDecision(
+                 next, done, RailInPlaceMotionEvent::kUiSettledRail)
+                 .action == RailMotionTimerAction::kStop);
+    }
+
+    // Exit 2: 120ms fail-open timeout -> `kCollapsingToRail` (550ms timer) ->
+    // 550ms fallback timeout -> `kIdle` (timer stop).
+    {
+      auto st = enter_unpin();
+      const auto next = StepRailInPlaceMotionState(
+          st, RailInPlaceMotionEvent::kFallbackTimeout);
+      assert(next == RailInPlaceMotionState::kCollapsingToRail);
+      const auto td = ResolveRailMotionTimerDecision(
+          st, next, RailInPlaceMotionEvent::kFallbackTimeout);
+      assert(td.action == RailMotionTimerAction::kStart &&
+             td.timeout_ms == kRailPinFallbackTimeoutMs);
+      const auto done = StepRailInPlaceMotionState(
+          next, RailInPlaceMotionEvent::kFallbackTimeout);
+      assert(done == RailInPlaceMotionState::kIdle);
+      assert(ResolveRailMotionTimerDecision(
+                 next, done, RailInPlaceMotionEvent::kFallbackTimeout)
+                 .action == RailMotionTimerAction::kStop);
+    }
+
+    // Exit 3: mid-flight re-pin -> `kPinningPending` (550ms timer).
+    {
+      auto st = enter_unpin();
+      const auto next =
+          StepRailInPlaceMotionState(st, RailInPlaceMotionEvent::kStartPin);
+      assert(next == RailInPlaceMotionState::kPinningPending);
+      const auto td = ResolveRailMotionTimerDecision(
+          st, next, RailInPlaceMotionEvent::kStartPin);
+      assert(td.action == RailMotionTimerAction::kStart &&
+             td.timeout_ms == kRailPinFallbackTimeoutMs);
+    }
+
+    // Exit 4: mid-flight hover -> `kIdle` (stop timer).
+    {
+      auto st = enter_unpin();
+      const auto next =
+          StepRailInPlaceMotionState(st, RailInPlaceMotionEvent::kStartHover);
+      assert(next == RailInPlaceMotionState::kIdle);
+      assert(ResolveRailMotionTimerDecision(
+                 st, next, RailInPlaceMotionEvent::kStartHover)
+                 .action == RailMotionTimerAction::kStop);
+    }
+
+    // Exit 5: early `"rail"` or `"hidden"` -> `kIdle` (stop timer).
+    for (auto ev : {RailInPlaceMotionEvent::kUiSettledRail,
+                    RailInPlaceMotionEvent::kUiSettledHidden}) {
+      auto st = enter_unpin();
+      const auto next = StepRailInPlaceMotionState(st, ev);
+      assert(next == RailInPlaceMotionState::kIdle);
+      assert(ResolveRailMotionTimerDecision(st, next, ev).action ==
+             RailMotionTimerAction::kStop);
+    }
+
+    // Exit 6: fullscreen / switch side / disable rail-in-place (`kDisabled`)
+    // -> `kIdle` (stop timer).
+    {
+      auto st = enter_unpin();
+      const auto next =
+          StepRailInPlaceMotionState(st, RailInPlaceMotionEvent::kDisabled);
+      assert(next == RailInPlaceMotionState::kIdle);
+      assert(ResolveRailMotionTimerDecision(
+                 st, next, RailInPlaceMotionEvent::kDisabled)
+                 .action == RailMotionTimerAction::kStop);
+    }
+
+    // Spurious/late `"docking"` in non-unpinning states is a strict no-op,
+    // and `"floating"` during `kUnpinningPending` never resets the 120ms timer:
+    for (auto st : {RailInPlaceMotionState::kIdle,
+                    RailInPlaceMotionState::kPinningPending,
+                    RailInPlaceMotionState::kCollapsingToRail}) {
+      const auto next = StepRailInPlaceMotionState(
+          st, RailInPlaceMotionEvent::kUiSettledDocking);
+      assert(next == st);
+      const auto td = ResolveRailMotionTimerDecision(
+          st, next, RailInPlaceMotionEvent::kUiSettledDocking);
+      assert(td.action == (st == RailInPlaceMotionState::kIdle
+                               ? RailMotionTimerAction::kStop
+                               : RailMotionTimerAction::kNone));
+    }
+    {
+      auto st = enter_unpin();
+      const auto next = StepRailInPlaceMotionState(
+          st, RailInPlaceMotionEvent::kUiSettledFloating);
+      assert(next == RailInPlaceMotionState::kUnpinningPending);
+      assert(ResolveRailMotionTimerDecision(
+                 st, next, RailInPlaceMotionEvent::kUiSettledFloating)
+                 .action == RailMotionTimerAction::kNone);
+    }
+
+    // Requirement 4: UI without bit25 (`rail_in_place_active = false`) is
+    // strictly unaffected even if `kUnpinningPending` is passed.
+    static_assert(!IsRailInPlaceExpandedSettled(
+        false, /*is_expanded=*/false, false,
+        RailInPlaceMotionState::kUnpinningPending));
+    static_assert(ComputeRailInPlacePageInsetDip(
+                      false, 123, kRailW, kPinnedW, true,
+                      RailInPlaceMotionState::kUnpinningPending) == 123);
+    static_assert(!IsRailInPlaceSidebarDocking(
+        false, false, RailInPlaceMotionState::kUnpinningPending));
+    static_assert(ComputeRailInPlaceShadowRoomDip(
+                      false, false,
+                      RailInPlaceMotionState::kUnpinningPending) == 0);
+  }
+
   return 0;
 }
