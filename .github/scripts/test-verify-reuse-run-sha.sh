@@ -180,6 +180,7 @@ test_surface_case() {
   local rel_path="$3"
   local new_content="$4"
   git -C "${REPO}" checkout -q -B "surf-${cname}" "${S0}"
+  mkdir -p "$(dirname "${REPO}/${rel_path}")"
   printf '%s' "${new_content}" > "${REPO}/${rel_path}"
   git -C "${REPO}" add "${rel_path}"
   git -C "${REPO}" commit -q -m "mutate ${rel_path}"
@@ -188,6 +189,10 @@ test_surface_case() {
   git -C "${REPO}" update-ref refs/remotes/origin/main "${head_sha}"
   if [[ "${expect}" == "fail" ]]; then
     run_expect_fail "surface-red-${cname}" "${S0}" "${head_sha}" "v0.4.9" "refs/heads/main" "release execution surface changed"
+    if ! grep -qF "${rel_path}" "${WORK}/surface-red-${cname}.err"; then
+      cat "${WORK}/surface-red-${cname}.err" >&2
+      fail "surface-red-${cname}: stderr missing changed path '${rel_path}'"
+    fi
   else
     run_expect_pass "surface-green-${cname}" "${S0}" "${head_sha}" "v0.4.9" "refs/heads/main" "0.4.8" "159.0.2"
   fi
@@ -199,13 +204,69 @@ test_surface_case fail "publish-r2" "scripts/release/publish-r2-release.mjs" $'c
 test_surface_case fail "r2-state" "scripts/release/r2-state.mjs" $'export const state = 2;\n'
 test_surface_case fail "r2-s3" "scripts/release/r2-s3.mjs" $'export const s3 = 2;\n'
 test_surface_case fail "win-pion-build" "scripts/release/win-pion-build.mjs" $'export const winPion = 2;\n'
+test_surface_case fail "package-mac" "scripts/release/package-mac.mjs" $'export const pkgMac = 1;\n'
+test_surface_case fail "package-win" "scripts/release/package-win.mjs" $'export const pkgWin = 1;\n'
+test_surface_case fail "package-win-sfx" "scripts/release/package-win-sfx.mjs" $'export const pkgSfx = 1;\n'
+test_surface_case fail "sign-win" "scripts/release/sign-win.mjs" $'export const signWin = 1;\n'
+test_surface_case fail "win-signing-gate" "scripts/release/win-signing-gate.mjs" $'export const gate = 1;\n'
+test_surface_case fail "notary-mac" "scripts/release/notary-mac.mjs" $'export const notary = 1;\n'
+test_surface_case fail "provision-profile-mac" "scripts/release/provision-profile-mac.mjs" $'export const prof = 1;\n'
+test_surface_case fail "configure-afk-signing" "scripts/release/configure-afk-signing.sh" $'#!/usr/bin/env bash\n'
+test_surface_case fail "native-host-check" "scripts/release/native-host-check.mjs" $'export const host = 1;\n'
+test_surface_case fail "version-metadata" "scripts/release/version-metadata.mjs" $'export const meta = 1;\n'
+test_surface_case fail "mac-symbols" "scripts/release/mac-symbols.mjs" $'export const sym = 1;\n'
+test_surface_case fail "upload-symbols" "scripts/release/upload-symbols.mjs" $'export const up = 1;\n'
+test_surface_case fail "size-gate" "scripts/release/size-gate.mjs" $'export const size = 1;\n'
+test_surface_case fail "win-pion-env" "scripts/release/win-pion-env.ps1" $'# env\n'
+test_surface_case fail "pionc-resolve" "scripts/release/pionc-resolve.mjs" $'export const p = 1;\n'
+test_surface_case fail "zan-launcher-mac" "scripts/release/zan-launcher-mac.c" $'int main(void) { return 0; }\n'
+test_surface_case fail "entitlements-mac" "scripts/release/entitlements-mac.plist" $'<plist></plist>\n'
+test_surface_case fail "entitlements-mac-browser" "scripts/release/entitlements-mac-browser.plist" $'<plist></plist>\n'
+test_surface_case fail "entitlements-mac-test-plist" "scripts/release/entitlements-mac_test.plist" $'<plist></plist>\n'
+test_surface_case fail "assets-car" "scripts/release/Assets.car" $'BOMStore\n'
+test_surface_case fail "zan-icns" "scripts/release/zan.icns" $'icns\n'
+test_surface_case fail "zan-ico" "scripts/release/zan.ico" $'ico\n'
+test_surface_case fail "zan-icon-bundle" "scripts/release/Zan.icon/Assets/Cat.png" $'png\n'
+test_surface_case fail "zan-icon-test-png" "scripts/release/Zan.icon/foo_test.png" $'png\n'
+test_surface_case fail "win-icon-asset" "scripts/release/win-icon/CatHead.png" $'png\n'
+test_surface_case fail "generate-mac-icon" "scripts/release/generate-mac-icon.swift" $'// swift\n'
+test_surface_case fail "generate-win-icon" "scripts/release/generate-win-icon.py" $'# py\n'
+test_surface_case fail "engine-zan-gpu-api-h" "engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h" $'#pragma once\n'
+test_surface_case fail "engine-zan-remote-api-h" "engine/overlay/chrome/browser/ui/zan/zan_remote_api.h" $'#pragma once\n'
+test_surface_case fail "engine-zan-remote-win-api-h" "engine/overlay/chrome/browser/ui/zan/zan_remote_win_api.h" $'#pragma once\n'
+test_surface_case fail "engine-zan-diag-abi-h" "engine/overlay/chrome/browser/ui/zan/zan_diag_abi.h" $'#pragma once\n'
+test_surface_case fail "engine-zan-invar-abi-h" "engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h" $'#pragma once\n'
+test_surface_case fail "engine-zan-drm-webview-api-h" "engine/overlay/chrome/browser/ui/zan/zan_drm_webview_api.h" $'#pragma once\n'
+test_surface_case fail "engine-sync-engine-mjs" "engine/scripts/sync-engine.mjs" $'export const sync = 1;\n'
+test_surface_case fail "engine-build-id-mjs" "engine/scripts/engine-build-id.mjs" $'export const id = 1;\n'
+test_surface_case fail "engine-gen-args-mjs" "engine/scripts/gen-args.mjs" $'export const args = 1;\n'
 test_surface_case fail "updater" "updater/src/main.pion" $'fn main() { 1 }\n'
 test_surface_case fail "ui-packages" "ui/packages/zan_shell/src/main.pion" $'fn main() { 1 }\n'
+test_surface_case fail "ui-native-c" "ui/native/foo.c" $'int foo(void) { return 1; }\n'
+test_surface_case fail "ui-native-nested" "ui/native/nested/bar.h" $'#pragma once\n'
+test_surface_case fail "ui-native-test-dir-prod" "ui/native/foo_test.d/prod.c" $'int prod(void) { return 1; }\n'
+test_surface_case fail "build-mac-gpu" "ui/scripts/build-mac-gpu.sh" $'#!/usr/bin/env bash\n'
+test_surface_case fail "build-mac-remote" "ui/scripts/build-mac-remote.sh" $'#!/usr/bin/env bash\n'
+test_surface_case fail "build-win-gpu" "ui/scripts/build-win-gpu.py" $'# py\n'
+test_surface_case fail "build-win-remote" "ui/scripts/build-win-remote.py" $'# py\n'
+test_surface_case fail "remote-cc" "ui/scripts/remote-cc" $'#!/usr/bin/env sh\n'
+test_surface_case fail "cpp-host-harness" "ui/scripts/cpp_host_harness.py" $'# py\n'
+test_surface_case fail "win-subprocess" "ui/scripts/win_subprocess.py" $'# py\n'
+test_surface_case fail "fetch-deps" "ui/scripts/fetch-deps.sh" $'#!/usr/bin/env bash\n'
+test_surface_case fail "deps-icons" "ui/scripts/deps-icons.sh" $'#!/usr/bin/env bash\n'
+test_surface_case fail "gen-icon-pack" "ui/scripts/gen_icon_pack.py" $'# py\n'
+test_surface_case fail "icon-map" "ui/scripts/icon_map.txt" $'home\n'
+test_surface_case fail "icon-pack-invar-icons" "ui/scripts/icon_pack_invar_icons/pack.pion.in" $'// pack\n'
+test_surface_case fail "icon-pack-invar-icons-test-svg" "ui/scripts/icon_pack_invar_icons/foo_test.svg" $'<svg></svg>\n'
+test_surface_case fail "icon-pack-empty" "ui/scripts/icon_pack_empty/pack.pion.in" $'// pack\n'
+test_surface_case fail "verify-native-ui" "ui/scripts/verify-native-ui.sh" $'#!/usr/bin/env bash\n'
 test_surface_case fail "installer" "installer/ui/src/main.pion" $'fn main() { 1 }\n'
 test_surface_case fail "changelog" "CHANGELOG.md" $'# Changelog\n- v0.4.9\n'
 test_surface_case fail "site-changelog" "site/public/changelog/index.html" $'<html>v0.4.9</html>\n'
 test_surface_case fail "verify-script" ".github/scripts/verify-reuse-run-sha.sh" $'#!/usr/bin/env bash\n# changed\n'
 test_surface_case fail "fetch-prebuilt-pion" ".github/scripts/fetch-prebuilt-pion.sh" $'#!/usr/bin/env bash\n# changed\n'
+test_surface_case fail "browser-desktops" ".github/scripts/browser_desktops.py" $'# py\n'
+test_surface_case fail "ensure-win-unzip" ".github/scripts/ensure-win-unzip.sh" $'#!/usr/bin/env bash\n'
 test_surface_case fail "setup-linux-pion" ".github/actions/setup-linux-pion/action.yml" $'name: setup-linux-pion\n# changed\n'
 test_surface_case fail "setup-macos-pion" ".github/actions/setup-macos-pion/action.yml" $'name: setup-macos-pion\n# changed\n'
 test_surface_case fail "setup-win-pion" ".github/actions/setup-win-pion/action.yml" $'name: setup-win-pion\n# changed\n'
@@ -227,6 +288,18 @@ run_expect_fail "surface-red-updater-rename" "${S0}" "${RENAME_SHA}" "v0.4.9" "r
 test_surface_case pass "classify-ci" ".github/scripts/classify-ci-changes.sh" $'#!/usr/bin/env bash\n# unrelated ci change\n'
 test_surface_case pass "ui-deps-comment-only" "ui/deps.env" $'# comment only\nPION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\n'
 test_surface_case pass "test-mjs" "scripts/release/publish-r2-release.test.mjs" $'console.log("test2");\n'
+test_surface_case pass "docs-policy" "docs/release-policy.md" $'# Release Policy\n'
+test_surface_case pass "release-cut" "scripts/release/release-cut.mjs" $'export const cut = 1;\n'
+test_surface_case pass "release-cut-test" "scripts/release/release-cut.test.mjs" $'export const t = 1;\n'
+test_surface_case pass "package-win-sfx-test" "scripts/release/package-win-sfx.test.mjs" $'export const t = 1;\n'
+test_surface_case pass "mac-upgrade-drill" "scripts/release/mac_real_upgrade_drill.py" $'# drill\n'
+test_surface_case pass "test-mac-upgrade-drill" "scripts/release/test_mac_real_upgrade_drill.py" $'# test\n'
+test_surface_case pass "check-changelog-drift" "scripts/release/check-changelog-drift.mjs" $'export const d = 1;\n'
+test_surface_case pass "check-chromium-channel" "scripts/release/check-chromium-channel.mjs" $'export const c = 1;\n'
+test_surface_case pass "engine-freeze" "scripts/release/engine-freeze.mjs" $'export const f = 1;\n'
+test_surface_case pass "ui-policy-test-cc" "ui/scripts/foo_policy_test.cc" $'int main() { return 0; }\n'
+test_surface_case pass "ui-real-browser-profiles" "ui/scripts/real_browser/profiles.py" $'# profiles\n'
+test_surface_case pass "ui-pkg-unit-test" "ui/packages/zan_shell/src/foo_test.pion" $'fn test_foo() {}\n'
 
 git -C "${REPO}" checkout -q main
 git -C "${REPO}" update-ref refs/remotes/origin/main "${C2}"

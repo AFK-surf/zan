@@ -144,22 +144,18 @@ if [[ "${RUN_SHA}" != "${TARGET_SHA}" ]]; then
   BLOCKED_CHANGES=()
   while IFS= read -r -d '' changed_path; do
     [[ -n "${changed_path}" ]] || continue
-    case "${changed_path}" in
-      *.test.mjs)
+    base_name="${changed_path##*/}"
+    case "${base_name}" in
+      *.test.mjs|test_*.py|*_test.pion|*_test.py|*_test.cc|*_test.c|*_test.m|*_test.mm|*_test.cpp|*_test.h|*_test.sh|*_test.inc|*_test.cc.in)
         continue
         ;;
+    esac
+    case "${changed_path}" in
       .github/workflows/release.yml|\
-      scripts/release/publish-r2-release.mjs|\
-      scripts/release/r2-state.mjs|\
-      scripts/release/r2-s3.mjs|\
-      scripts/release/win-pion-build.mjs|\
-      updater/*|\
-      ui/packages/*|\
-      installer/*|\
-      CHANGELOG.md|\
-      site/public/changelog/*|\
       .github/scripts/verify-reuse-run-sha.sh|\
       .github/scripts/fetch-prebuilt-pion.sh|\
+      .github/scripts/browser_desktops.py|\
+      .github/scripts/ensure-win-unzip.sh|\
       .github/actions/setup-linux-pion|\
       .github/actions/setup-linux-pion/*|\
       .github/actions/setup-macos-pion|\
@@ -167,7 +163,63 @@ if [[ "${RUN_SHA}" != "${TARGET_SHA}" ]]; then
       .github/actions/setup-win-pion|\
       .github/actions/setup-win-pion/*|\
       .github/actions/setup-invar-deps|\
-      .github/actions/setup-invar-deps/*)
+      .github/actions/setup-invar-deps/*|\
+      engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h|\
+      engine/overlay/chrome/browser/ui/zan/zan_remote_api.h|\
+      engine/overlay/chrome/browser/ui/zan/zan_remote_win_api.h|\
+      engine/overlay/chrome/browser/ui/zan/zan_diag_abi.h|\
+      engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h|\
+      engine/overlay/chrome/browser/ui/zan/zan_drm_webview_api.h|\
+      engine/scripts/sync-engine.mjs|\
+      engine/scripts/engine-build-id.mjs|\
+      engine/scripts/gen-args.mjs|\
+      scripts/release/publish-r2-release.mjs|\
+      scripts/release/r2-state.mjs|\
+      scripts/release/r2-s3.mjs|\
+      scripts/release/win-pion-build.mjs|\
+      scripts/release/package-*.mjs|\
+      scripts/release/sign-win.mjs|\
+      scripts/release/win-signing-gate.mjs|\
+      scripts/release/notary-mac.mjs|\
+      scripts/release/provision-profile-mac.mjs|\
+      scripts/release/configure-afk-signing.sh|\
+      scripts/release/native-host-check.mjs|\
+      scripts/release/version-metadata.mjs|\
+      scripts/release/mac-symbols.mjs|\
+      scripts/release/upload-symbols.mjs|\
+      scripts/release/size-gate.mjs|\
+      scripts/release/win-pion-env.ps1|\
+      scripts/release/pionc-resolve.mjs|\
+      scripts/release/zan-launcher-mac.c|\
+      scripts/release/entitlements-mac*.plist|\
+      scripts/release/Assets.car|\
+      scripts/release/zan.icns|\
+      scripts/release/zan.ico|\
+      scripts/release/Zan.icon/*|\
+      scripts/release/win-icon/*|\
+      scripts/release/generate-mac-icon.swift|\
+      scripts/release/generate-win-icon.py|\
+      updater/*|\
+      ui/packages/*|\
+      ui/native/*|\
+      ui/scripts/build-mac-gpu.sh|\
+      ui/scripts/build-mac-remote.sh|\
+      ui/scripts/build-win-gpu.py|\
+      ui/scripts/build-win-remote.py|\
+      ui/scripts/remote-cc|\
+      ui/scripts/remote-cc/*|\
+      ui/scripts/cpp_host_harness.py|\
+      ui/scripts/win_subprocess.py|\
+      ui/scripts/fetch-deps.sh|\
+      ui/scripts/deps-icons.sh|\
+      ui/scripts/gen_icon_pack.py|\
+      ui/scripts/icon_map.txt|\
+      ui/scripts/icon_pack_empty/*|\
+      ui/scripts/icon_pack_invar_icons/*|\
+      ui/scripts/verify-native-ui.sh|\
+      installer/*|\
+      CHANGELOG.md|\
+      site/public/changelog/*)
         BLOCKED_CHANGES+=("${changed_path}")
         ;;
       ui/deps.env)
@@ -184,8 +236,9 @@ if [[ "${RUN_SHA}" != "${TARGET_SHA}" ]]; then
   rm -f "${DIFF_PATHS_FILE}"
   trap - EXIT
 
-  if [[ "${#BLOCKED_CHANGES[@]}" -gt 0 ]]; then
-    echo "ERROR: refusing to reuse run ${REUSE_RUN_ID} (${RUN_SHA}) from TARGET_SHA (${TARGET_SHA}): release execution surface changed between RUN_SHA and HEAD: ${BLOCKED_CHANGES[*]}" >&2
+  BLOCKED_COUNT="${BLOCKED_CHANGES[@]+${#BLOCKED_CHANGES[@]}}"
+  if [[ "${BLOCKED_COUNT:-0}" -gt 0 ]]; then
+    echo "ERROR: refusing to reuse run ${REUSE_RUN_ID} (${RUN_SHA}) from TARGET_SHA (${TARGET_SHA}): release execution surface changed between RUN_SHA and HEAD: ${BLOCKED_CHANGES[*]+"${BLOCKED_CHANGES[*]}"}" >&2
     exit 1
   fi
 fi
