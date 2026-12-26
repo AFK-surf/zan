@@ -150,6 +150,9 @@ fn build_windows_chrome_cmdline(chrome : String, user_data : String, raw : Strin
   if !has_arg_prefix(before, "--no-first-run") && !has_arg_prefix(before, "--force-first-run") {
     out.write_string(" --no-first-run")
   }
+  if !has_arg_prefix(before, "--zan-no-onboarding") && !has_arg_prefix(before, "--force-first-run") {
+    out.write_string(" --zan-no-onboarding")
+  }
   for arg in before { out.write_string(" " + quote_windows_arg(arg)) }
   if tail != "" { out.write_string(" " + tail) }
   out.to_string()

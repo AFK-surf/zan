@@ -7,7 +7,7 @@ test "the --single-argument tail reaches Chrome byte for byte" {
   debug_assert(before.length() == 2 && before[0] == "--a" && before[1] == "b c", "arguments before the marker")
   debug_assert(tail == "--single-argument https://x.test/?q=\"d e\"&f=\\\"g  ", "verbatim tail")
   let line = build_windows_chrome_cmdline("C:\\Zan\\chrome.exe", "C:\\U D", raw)
-  debug_assert(line == "C:\\Zan\\chrome.exe \"--user-data-dir=C:\\U D\" --no-first-run --a \"b c\" " + tail, line)
+  debug_assert(line == "C:\\Zan\\chrome.exe \"--user-data-dir=C:\\U D\" --no-first-run --zan-no-onboarding --a \"b c\" " + tail, line)
   let (quoted, none) = split_windows_command_line("x \"--single-argument\" y")
   debug_assert(quoted.length() == 2 && quoted[0] == "--single-argument" && none == "", "a quoted marker is an argument")
 }
@@ -22,6 +22,8 @@ test "Windows argument quoting and user data selection follow the C runtime rule
   debug_assert(extract_user_data_dir(["--", "--user-data-dir=B"], "D") == "D", "after -- is not a flag")
   let line = build_windows_chrome_cmdline("c", "U", "x --flag=T --force-first-run")
   debug_assert(line == "c --user-data-dir=U --flag=T --force-first-run", line)
+  let dedup = build_windows_chrome_cmdline("c", "U", "x --zan-no-onboarding --flag=T")
+  debug_assert(dedup == "c --user-data-dir=U --no-first-run --zan-no-onboarding --flag=T", dedup)
 }
 
 test "machine launch requests a shell refresh per user and version and retries wrapper errors" {
