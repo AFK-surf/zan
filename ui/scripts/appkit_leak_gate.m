@@ -170,7 +170,7 @@ static int env_kind(const char *name) {
   die(2, "%s=%s is not sidebar, overlay or toast", name, v);
 }
 
-static NSString *snapshot(int kind) {
+static NSString *snapshot(int kind, const char *rail_pres) {
   if (kind == TOAST) return @"{\"toastOnly\":true,\"toast\":{\"message\":\"Link copied to the clipboard\",\"pad\":8}}";
   NSMutableString *s = [NSMutableString string];
   [s appendString:@"{\"windowId\":\"gate\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":150,"
@@ -179,6 +179,12 @@ static NSString *snapshot(int kind) {
                    "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],"
                    "\"favorites\":[{\"id\":\"f1\",\"title\":\"GitHub\",\"url\":\"https://github.com\"},"
                    "{\"id\":\"f2\",\"title\":\"Linear\",\"url\":\"https://linear.app\"}],"];
+  if (rail_pres) {
+    [s appendFormat:@"\"topToolbarVisible\":true,\"sidebarPresentation\":\"%s\",\"collapsedIconRailPref\":true,"
+                     "\"collapsedIconRailWidth\":52,\"railInPlace\":true,\"sidebarExpandedWidth\":244,"
+                     "\"sidebarSide\":\"left\",\"sidebarSidePref\":\"left\",\"windowWidth\":1100,\"windowHeight\":800,"
+                     "\"hostCaps\":{\"collapsedIconRailV1\":true,\"railInPlaceV1\":true,\"sidebarSideV1\":true},", rail_pres];
+  }
   if (kind == OVERLAY) {
     [s appendString:@"\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},"];
   }
@@ -209,8 +215,30 @@ static void on_presented(int32_t sid, uint64_t ticket) {
   if (sid == presented_sid && ticket == presented_ticket) presented_done = YES;
 }
 
-// One attach, a frame with the snapshot, detach.
-static void one_round(NSWindow *win, int kind, NSString *snap) {
+static void push_and_wait_frame(int sid, const char *name, NSString *snap) {
+  const char *json = snap.UTF8String;
+  push_fn(sid, json, (uint32_t)strlen(json));
+  presented_sid = sid;
+  presented_done = NO;
+  presented_ticket = request_presented_fn(sid);
+  if (!presented_ticket) die(4, "%s could not request frame receipt", name);
+
+  // Requesting the receipt schedules the next frame. Keep the view attached
+  // until the main thread receives its matching GPU completion.
+  double deadline = CACurrentMediaTime() + 5.0;
+  while (!presented_done) {
+    if (CACurrentMediaTime() >= deadline) {
+      cancel_presented_fn(sid, presented_ticket);
+      die(4, "%s frame completion timed out", name);
+    }
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
+  }
+  presented_sid = 0;
+  presented_ticket = 0;
+}
+
+// One attach, one or more snapshots with GPU receipts, detach.
+static void one_round(NSWindow *win, int kind, NSArray<NSString *> *snaps) {
   @autoreleasepool {
     const char *name = kind_names[kind];
     int sid = attach_fn(name, (uint32_t)strlen(name), kind == SIDEBAR ? 0 : 1, &vt, "gate");
@@ -218,25 +246,9 @@ static void one_round(NSWindow *win, int kind, NSString *snap) {
     if (!box) die(4, "%s could not be attached", name);
     box.frame = win.contentView.bounds;
     [win.contentView addSubview:box];
-    const char *json = snap.UTF8String;
-    push_fn(sid, json, (uint32_t)strlen(json));
-    presented_sid = sid;
-    presented_done = NO;
-    presented_ticket = request_presented_fn(sid);
-    if (!presented_ticket) die(4, "%s could not request frame receipt", name);
-
-    // Requesting the receipt schedules the next frame. Keep the view attached
-    // until the main thread receives its matching GPU completion.
-    double deadline = CACurrentMediaTime() + 5.0;
-    while (!presented_done) {
-      if (CACurrentMediaTime() >= deadline) {
-        cancel_presented_fn(sid, presented_ticket);
-        die(4, "%s frame completion timed out", name);
-      }
-      CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
+    for (NSString *snap in snaps) {
+      push_and_wait_frame(sid, name, snap);
     }
-    presented_sid = 0;
-    presented_ticket = 0;
     [box removeFromSuperview];
     detach_fn(sid);
     // Run ready cleanup work without sleeping. Bound the drain in case sources keep firing.
@@ -267,7 +279,7 @@ static void one_round(NSWindow *win, int kind, NSString *snap) {
 
 // Three stretches of `stretch` rounds with symmetric `quiesce_sec` before stretch 1 and after every stretch:
 // each one's KB a round into `slope`; returns the smallest of them.
-static double measure(NSWindow *win, int kind, NSString *snap, int stretch, int measurement,
+static double measure(NSWindow *win, int kind, NSArray<NSString *> *snaps, NSArray<NSString *> *alt_snaps, int stretch, int measurement,
                       double quiesce_sec, double slope[STRETCHES], ZanLeakMemDiag *diag_out) {
   double least = 0;
   ZanLeakMemSnap start_snap, end_snap;
@@ -276,7 +288,7 @@ static double measure(NSWindow *win, int kind, NSString *snap, int stretch, int 
   pump(quiesce_sec);
   double before = read_mem_kb(kind, measurement, 0, &start_snap);
   for (int s = 0; s < STRETCHES; s++) {
-    for (int k = 0; k < stretch; k++) one_round(win, kind, snap);
+    for (int k = 0; k < stretch; k++) one_round(win, kind, (alt_snaps != nil && (k & 1)) ? alt_snaps : snaps);
     pump(quiesce_sec);
     double after = read_mem_kb(kind, measurement, s + 1, s == STRETCHES - 1 ? &end_snap : NULL);
     slope[s] = (after - before) / (double)stretch;
@@ -294,20 +306,22 @@ static double measure(NSWindow *win, int kind, NSString *snap, int stretch, int 
 typedef struct {
   NSWindow *__unsafe_unretained win;
   int kind;
-  NSString *__unsafe_unretained snap;
+  NSArray<NSString *> *__unsafe_unretained snaps;
+  NSArray<NSString *> *__unsafe_unretained alt_snaps;
 } MeasureCtx;
 
 static void measure_cb(void *ctx, int stretch, int measurement, double quiesce_sec,
                        double slopes[ZAN_LEAK_STRETCHES], ZanLeakMemDiag *diag_out) {
   MeasureCtx *mc = (MeasureCtx *)ctx;
-  (void)measure(mc->win, mc->kind, mc->snap, stretch, measurement, quiesce_sec, slopes, diag_out);
+  (void)measure(mc->win, mc->kind, mc->snaps, mc->alt_snaps, stretch, measurement, quiesce_sec, slopes, diag_out);
 }
 
 // One form judged on a surface whose window has had its warm rounds (delegates judgment, long confirmation,
 // and JSON/stderr formatting to `appkit_leak_judge.h`). Returns YES when the surface fails.
-static BOOL judge(NSWindow *win, int kind, NSString *snap, int stretch, double limit, int measurement,
+static BOOL judge(NSWindow *win, int kind, NSArray<NSString *> *snaps, NSArray<NSString *> *alt_snaps,
+                  int stretch, double limit, int measurement,
                   BOOL confirm_long, NSMutableString *out, NSMutableString *long_out, BOOL *ran_confirm_pass_out) {
-  MeasureCtx ctx = {win, kind, snap};
+  MeasureCtx ctx = {win, kind, snaps, alt_snaps};
   char json_storage[4096], long_json_storage[4096], msg_storage[4096];
   ZanLeakStrBuf json_buf, long_json_buf, msg_buf;
   zan_leak_buf_init(&json_buf, json_storage, sizeof(json_storage));
@@ -397,13 +411,16 @@ int main(int argc, const char **argv) {
       win.ignoresMouseEvents = YES;
       win.hasShadow = NO;
       [win orderBack:nil];
-      NSString *snap = snapshot(kind);
-      for (int k = 0; k < warm; k++) one_round(win, kind, snap);
+      NSArray<NSString *> *snaps = @[snapshot(kind, NULL)];
+      NSArray<NSString *> *alt_snaps = (kind == SIDEBAR)
+          ? @[snapshot(kind, "pinned"), snapshot(kind, "rail"), snapshot(kind, "floating")]
+          : nil;
+      for (int k = 0; k < warm; k++) one_round(win, kind, (alt_snaps != nil && (k & 1)) ? alt_snaps : snaps);
       BOOL ran_confirm_pass = NO;
-      if (judge(win, kind, snap, stretch, limit, 1, confirm_long, out, is_both ? out_long : nil, &ran_confirm_pass)) {
+      if (judge(win, kind, snaps, alt_snaps, stretch, limit, 1, confirm_long, out, is_both ? out_long : nil, &ran_confirm_pass)) {
         ok = NO;
       } else if (is_both && !ran_confirm_pass &&
-                 judge(win, kind, snap, ZAN_LEAK_LONG_STRETCH, ZAN_LEAK_LONG_LIMIT_KB, 3, NO, out_long, nil, NULL)) {
+                 judge(win, kind, snaps, alt_snaps, ZAN_LEAK_LONG_STRETCH, ZAN_LEAK_LONG_LIMIT_KB, 3, NO, out_long, nil, NULL)) {
         // (the long form on the same window, warm and settled: only for a surface the short form passed without
         // already clearing long confirmation, so one surface never has two FAIL lines or double-runs 1200 rounds)
         ok_long = NO;

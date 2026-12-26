@@ -123,3 +123,63 @@ test "Library push: while the host shows the push (the surface 416pt, the sideba
     t.dispose()
   })
 }
+
+test "Library right side: never pushes page and lays out all 4 sections within 244pt in pinned and floating" {
+  with_zan_test_globals(fn() {
+    let sections = ["Downloads", "Spaces", "Boosts", "Archived Tabs"]
+    for pres in ["pinned", "floating"] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(
+        5710,
+        fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } },
+        fn(_, _, _, _) { () },
+      )
+      let extra = ",\"hostCaps\":{\"sidebarPushV1\":true,\"collapsedIconRailV1\":true," +
+        "\"railInPlaceV1\":true,\"sidebarSideV1\":true},\"railInPlace\":true," +
+        "\"sidebarSide\":\"right\",\"sidebarSidePref\":\"right\"," +
+        "\"sidebarExpandedWidth\":244,\"sidebarWidth\":244," +
+        "\"topToolbarVisible\":true,\"sidebarPresentation\":\"\{pres}\"," +
+        "\"windowWidth\":1280,\"windowHeight\":720"
+      store.apply_snapshot(lib_snapshot(extra~))
+      let root : signals::Ref[Array[view::View]] = signals::ref_new([])
+      let t = lib_push_tester(store, 244.0, root)
+      t.draw()
+      lib_open(t)
+      debug_assert(store.library_open.get(), "\{pres}: Library opens on right side")
+      debug_assert(
+        lib_push_calls(calls).length() == 0 && store.library_push.get() == 0,
+        "\{pres}: right side must never request setSidebarPush, got " + calls.join(" "),
+      )
+      for sec in sections {
+        t.click(view::Role::Button, label=sec)
+        t.run_for(300.0)
+        t.draw()
+        let (lx, _, lw, _) = t.get(view::Role::Group, label="Library").rect
+        debug_assert(
+          lx >= -0.5 && lx + lw <= 244.5,
+          "\{pres} \{sec}: Library group exceeds 244pt surface: x=\{lx} w=\{lw}",
+        )
+        for r in t.drawn_rect_corners() {
+          let (rx, _, rw, _, rc, _) = r
+          if (rc & 0xFFL) > 0L && rw > 0.0 {
+            debug_assert(
+              rx >= -1.0 && rx + rw <= 245.0,
+              "\{pres} \{sec}: drawn rect overflows 244pt right surface: x=\{rx} w=\{rw}",
+            )
+          }
+        }
+        for g in t.drawn_glyphs() {
+          debug_assert(
+            g.0 >= -1.0 && g.0 <= 245.0,
+            "\{pres} \{sec}: glyph x=\{g.0} overflows 244pt right surface",
+          )
+        }
+      }
+      debug_assert(
+        lib_push_calls(calls).length() == 0,
+        "\{pres}: visiting all 4 sections must never call setSidebarPush",
+      )
+      t.dispose()
+    }
+  })
+}

@@ -234,9 +234,17 @@ int main(int argc, const char **argv) {
     const uint32_t expected_caps =
         ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_SITE_ICON |
         ZAN_INVAR_CAP_PRESENT_NOW | ZAN_INVAR_CAP_OMNIBOX_DELTA;
-    if ((caps_fn() & expected_caps) != expected_caps) {
+    const uint32_t got_caps = caps_fn();
+    if ((got_caps & expected_caps) != expected_caps) {
       fprintf(stderr, "FAIL: zan_invar_capabilities()=0x%x missing expected 0x%x\n",
-              caps_fn(), expected_caps);
+              got_caps, expected_caps);
+      return 3;
+    }
+    const char *rail_dev_env = getenv("ZAN_RAIL_IN_PLACE_DEV");
+    const int rail_dev_on = (rail_dev_env != NULL && strcmp(rail_dev_env, "1") == 0);
+    if (!rail_dev_on && (got_caps & ZAN_INVAR_CAP_RAIL_IN_PLACE) != 0) {
+      fprintf(stderr, "FAIL: zan_invar_capabilities()=0x%x unexpectedly advertises ZAN_INVAR_CAP_RAIL_IN_PLACE (bit 25) by default\n",
+              got_caps);
       return 3;
     }
     if (present_now(0) != 0 || present_now(999) != 0) {

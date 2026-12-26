@@ -158,6 +158,7 @@ pub fn zan_create_space_abort(store : SidebarStore) -> Unit {
 
 pub fn zan_open_create_space(store : SidebarStore) -> Unit {
   if store.is_off_the_record.untracked() || store.create_space.landing.untracked() is Some(_) { return }
+  if store.rail_in_place.untracked() && store.rail_mode.untracked() != shell_ui::RailMode::Pinned { return }
   let cs = store.create_space
   let snap = store.snapshot.untracked()
   // (a draft of this window over the Space it shows: what the theme editor's picks are kept in)

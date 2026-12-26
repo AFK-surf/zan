@@ -551,3 +551,71 @@ test "Settings rows: inline confirm and rename button pairs share 28pt visual he
     tb.dispose()
   })
 }
+
+test "Settings Sidebar Position: new UI on an old host does not show it; the right turns the toolbar's switch on and holds it, saying why; the left gives back what was chosen" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for kept in [false, true] {
+        let tag = "dark=\{dark} chosen=\{kept}"
+        let calls : Array[String] = []
+        let (t, store) = rows_open(19449, "all", calls=calls)
+        let base = look_snapshot(dark, "up-to-date", "all")
+        // (the toolbar as it is, and as the user chose it: the right never writes the choice)
+        let side = fn(right : Bool, caps : String) -> Unit {
+          store.apply_snapshot(parse_snapshot_json(base.replace("\"topToolbarVisible\":false", "\"topToolbarVisible\":\{kept || right},\"topToolbarPreferredVisible\":\{kept},\"sidebarSide\":\"\{if right { "right" } else { "left" }}\",\"hostCaps\":{\"collapsedIconRailV1\":true\{caps}}")))
+          t.run_for(400.0)
+          t.draw()
+        }
+        let own = "Top Address Toolbar: \{if kept { "Shown" } else { "Hidden" }}"
+        let why = "Required for right sidebar"
+        for caps in ["", ",\"railInPlaceV1\":true"] {
+          for right in [true, false] {
+            store.apply_snapshot(parse_snapshot_json(base.replace("\"topToolbarVisible\":false", "\"topToolbarVisible\":\{kept},\"topToolbarPreferredVisible\":\{kept},\"sidebarSide\":\"\{if right { "right" } else { "left" }}\",\"hostCaps\":{\"collapsedIconRailV1\":true\{caps}}")))
+            t.run_for(400.0)
+            t.draw()
+            debug_assert(t.find("Sidebar Position") is None && !ov_chrome_matches(store, "sidebar position"), "\{tag} \{caps}: not where the host lacks sidebarSideV1")
+            debug_assert(!t.get(view::Role::Switch, label=own).disabled && t.find(why) is None, "\{tag} \{caps}: nor does it hold the toolbar's switch")
+          }
+        }
+        side(false, ",\"railInPlaceV1\":true,\"sidebarSideV1\":true")
+        debug_assert(t.find("Sidebar Position") is Some(_) && ov_chrome_matches(store, "sidebar position"), "\{tag}: there, and found")
+        debug_assert(t.query(view::Role::Switch, label=own) is Some(_) && t.find(why) is None, "\{tag}: the toolbar's switch as chosen")
+        let (sx, sy, sw, sh) = t.get(view::Role::Radio, label="Right").rect
+        calls.clear()
+        t.tap(sx + sw / 2.0, sy + sh / 2.0)
+        debug_assert(calls.join(",") == "setSidebarSide:{\"side\":\"right\"}", "\{tag}: one call, none for the toolbar: \{calls.join(",")}")
+        side(true, ",\"railInPlaceV1\":true,\"sidebarSideV1\":true")
+        debug_assert(t.get(view::Role::Radio, label="Right").rect == (sx, sy, sw, sh), "\{tag}: what was pressed stays under the pointer")
+        let sw_on = t.get(view::Role::Switch, label="Top Address Toolbar: Shown")
+        debug_assert(sw_on.disabled && t.find(why) is Some(_), "\{tag}: on, held, and says why")
+        lg::assert_apple_ui(t, label="settings side right \{tag}")
+        calls.clear()
+        let (x, y, w, h) = sw_on.rect
+        t.tap(x + w / 2.0, y + h / 2.0)
+        debug_assert(calls.length() == 0, "\{tag}: held: \{calls.join(",")}")
+        side(false, ",\"railInPlaceV1\":true,\"sidebarSideV1\":true")
+        debug_assert(!t.get(view::Role::Switch, label=own).disabled && t.find(why) is None, "\{tag}: the left gives it back")
+        // Fullscreen fallback: effective `sidebarSide` is "left" while user's `sidebarSidePref` is "right" ->
+        // Settings still shows Right selected and keeps Top Address Toolbar locked on.
+        store.apply_snapshot(parse_snapshot_json(base.replace(
+          "\"topToolbarVisible\":false",
+          "\"topToolbarVisible\":true,\"topToolbarPreferredVisible\":\{kept},\"sidebarSide\":\"left\"," +
+          "\"sidebarSidePref\":\"right\",\"hostCaps\":{\"collapsedIconRailV1\":true,\"railInPlaceV1\":true,\"sidebarSideV1\":true}",
+        )))
+        t.run_for(400.0)
+        t.draw()
+        debug_assert(
+          !store.sidebar_side_right.get() && store.sidebar_side_pref_right.get(),
+          "\{tag}: effective left vs pref right split",
+        )
+        let sw_fs = t.get(view::Role::Switch, label="Top Address Toolbar: Shown")
+        debug_assert(sw_fs.disabled && t.find(why) is Some(_), "\{tag}: sidebarSidePref=right still holds toolbar switch")
+        debug_assert(
+          t.get(view::Role::Radio, label="Right").check == Some(view::Check::On),
+          "\{tag}: sidebarSidePref=right keeps Right selected",
+        )
+        t.dispose()
+      }
+    }
+  })
+}

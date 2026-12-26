@@ -223,11 +223,17 @@ fn build_app_menu_cards(
         fn(panel : view::View, menu : headless::Menu) -> Unit {
           let _ = panel.gap(view::Live::Is(CTX_ROW_GAP))
           let first = sidebar_menu_item(menu, panel,
-            fn() { if store.top_toolbar_preferred_visible.get() { "Hide Top Toolbar" } else { "Show Top Toolbar" } },
+            fn() {
+              if store.top_toolbar_preferred_visible.get() || store.right_holds_toolbar() {
+                "Hide Top Toolbar"
+              } else {
+                "Show Top Toolbar"
+              }
+            },
             fn() { shell_ui::ICON_GRID }, fn() {
               let next = !store.top_toolbar_preferred_visible.get()
               call("setTopToolbarVisible", json_obj_bool("visible", next))()
-            })
+            }, off_by=fn() { store.right_holds_toolbar() })
           let first_id = first.id()
           cas.sub_enter.v = Some(fn() { if panel.tree.view_of(first_id) is Some(r) { r.ask_focus(visible=true) |> ignore } })
           sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), keys_by=sub_keys(proto::shortcut_save_page(mac))) |> ignore

@@ -1523,7 +1523,7 @@ int main(int argc, char** argv) {
   zan_invar_present_now_ex_fn fn_present_now_ex = (zan_invar_present_now_ex_fn)GetProcAddress(dll, "zan_invar_present_now_ex");
   zan_invar_set_root_cloaked_fn fn_set_root_cloaked = (zan_invar_set_root_cloaked_fn)GetProcAddress(dll, "zan_invar_set_root_cloaked");
   if (!fn_init || !fn_attach || !fn_view || !fn_push || !fn_reply || !fn_insets ||
-      !fn_detach || !fn_tick) {
+      !fn_detach || !fn_tick || !fn_caps) {
     fprintf(stderr, "FAIL: missing exported zan_invar_* symbol in DLL\n");
     return 1;
   }
@@ -1532,6 +1532,18 @@ int main(int argc, char** argv) {
   if (init_rc <= 0) {
     fprintf(stderr, "FAIL: zan_invar_init returned %d\n", init_rc);
     return 1;
+  }
+  {
+    char rail_dev_buf[8] = {0};
+    const DWORD rail_dev_len =
+        GetEnvironmentVariableA("ZAN_RAIL_IN_PLACE_DEV", rail_dev_buf, (DWORD)sizeof(rail_dev_buf));
+    const int rail_dev_on = (rail_dev_len == 1u && rail_dev_buf[0] == '1');
+    const uint32_t got_caps = fn_caps();
+    if (!rail_dev_on && (got_caps & ZAN_INVAR_CAP_RAIL_IN_PLACE) != 0u) {
+      fprintf(stderr, "FAIL: zan_invar_capabilities()=0x%x unexpectedly advertises ZAN_INVAR_CAP_RAIL_IN_PLACE (bit 25) by default\n",
+              got_caps);
+      return 1;
+    }
   }
 
   ZanInvarHostVtable vt = {0};
