@@ -7,23 +7,21 @@ fn dismiss_snapshot(seq : Int) -> SidebarSnapshot {
     "\"favorites\":[{\"id\":\"fav\",\"title\":\"Favorite\",\"url\":\"https://example.com\"}]")
 }
 
-test "sidebar transient reporting waits for capability and sends only edges" {
+test "sidebar transient reporting sends only edges" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let store = SidebarStore::new(9201, fn(m, p) {
       if m == "setSidebarTransientOpen" { calls.push(p) }
     }, fn(_, _, _, _) { () })
     let t = pw_sidebar(store)
-    store.apply_snapshot(pw_snapshot(v1=false))
-    t.draw()
-    pw_open(t, store, "Zan Menu", "app")
-    debug_assert(calls.length() == 0, "older host receives nothing")
-    let snap = SidebarSnapshot::{ ..store.snapshot.untracked(), sidebar_transient_dismiss_capable:true }
+    let snap = pw_snapshot(v1=false)
     store.apply_snapshot(snap)
     t.draw()
+    store.context_menu_kind.set("app")
+    t.draw()
     store.apply_snapshot(snap)
     t.draw()
-    debug_assert(calls.length() == 1 && calls[0] == "{\"open\":true}", "late capability arms once")
+    debug_assert(calls.length() == 1 && calls[0] == "{\"open\":true}", "arms once")
     store.close_context_menu()
     t.draw()
     store.apply_snapshot(snap)
@@ -38,7 +36,7 @@ test "sidebar dismissal consumes a new sequence only and leaves native menus and
     let store = SidebarStore::new(9202, fn(_, _) { () }, fn(_, _, _, _) { () })
     store.context_menu_kind.set("app")
     store.apply_snapshot(dismiss_snapshot(7))
-    debug_assert(store.snapshot.get().sidebar_transient_dismiss_capable && store.context_menu_kind.get() == "app", "first snapshot is a baseline")
+    debug_assert(store.context_menu_kind.get() == "app", "first snapshot is a baseline")
     let mut seq = 7
     for kind in ["app", "create", "spaces", "favorite", "tab"] {
       store.context_menu_target_id.set(if kind == "tab" { "1" } else if kind == "favorite" { "fav" } else { "" })
@@ -57,13 +55,12 @@ test "sidebar dismissal consumes a new sequence only and leaves native menus and
     store.context_menu_target_id.set("1")
     store.context_menu_kind.set("tab")
     store.popup.presented.set(true)
-    store.boost_open.set(true)
     store.library_open.set(true)
     store.new_folder_open.set(true)
     store.new_space_open.set(true)
     store.apply_snapshot(dismiss_snapshot(seq + 2))
     debug_assert(store.popup.presented.get() && store.context_menu_kind.get() == "tab", "native popup still owns its menu")
-    debug_assert(store.boost_open.get() && store.library_open.get() && store.new_folder_open.get() && store.new_space_open.get(), "nonmodal panels survive")
+    debug_assert(store.library_open.get() && store.new_folder_open.get() && store.new_space_open.get(), "nonmodal panels survive")
   })
 }
 

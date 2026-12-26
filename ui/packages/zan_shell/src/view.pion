@@ -1000,54 +1000,53 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
       (store.invoke)("paneDragDropped", "{\"leaves\":" + leaves.to_string() + "}")
     shell_ui::ShellIntent::PaneDragRefused =>
       (store.invoke)("paneDragDropped", "{\"leaves\":false,\"refused\":true}")
-    shell_ui::ShellIntent::TabDragExternal(id_str, phase, geom) =>
-      if store.snapshot.untracked().webview_split_drag_capable {
-        if phase == "cancel" {
+    shell_ui::ShellIntent::TabDragExternal(id_str, phase, geom) => {
+      if phase == "cancel" {
+        store.external_drag_epoch.v += 1
+        store.external_drag_zone.v = ""
+        store.external_card_shown.set(false)
+        (store.invoke)("tabDragUpdate", json_obj_tab_drag_cancel())
+      } else {
+        let wire_phase = if phase == "prepare" {
           store.external_drag_epoch.v += 1
           store.external_drag_zone.v = ""
           store.external_card_shown.set(false)
-          (store.invoke)("tabDragUpdate", json_obj_tab_drag_cancel())
+          "prepare"
+        } else if phase == "start" {
+          store.external_drag_epoch.v += 1
+          store.external_drag_zone.v = ""
+          store.external_card_shown.set(false)
+          "move"
         } else {
-          let wire_phase = if phase == "prepare" {
+          if phase == "drop" {
             store.external_drag_epoch.v += 1
             store.external_drag_zone.v = ""
             store.external_card_shown.set(false)
-            "prepare"
-          } else if phase == "start" {
-            store.external_drag_epoch.v += 1
-            store.external_drag_zone.v = ""
-            store.external_card_shown.set(false)
-            "move"
-          } else {
-            if phase == "drop" {
-              store.external_drag_epoch.v += 1
-              store.external_drag_zone.v = ""
-              store.external_card_shown.set(false)
+          }
+          phase
+        }
+        let fav = if id_str.starts_with("fav:") { store.favorite_by_id(id_str.slice(4, id_str.length())) } else { None }
+        // (a Favorite goes as its tab, open here; else by its own id)
+        let drag_tid = match fav {
+          Some(f) => if f.tab_id >= 0 { Some(f.tab_id) } else { None }
+          None => zan_parse_int_opt(id_str)
+        }
+        if fav is Some(f) && drag_tid is None {
+          (store.invoke)("tabDragUpdate", json_obj_tab_drag_favorite(wire_phase, f.id, geom))
+        }
+        match drag_tid {
+          Some(tid) => {
+            let payload = if (wire_phase == "prepare" || wire_phase == "move") && geom.row_w > 0.0 && geom.row_h > 0.0 {
+              json_obj_tab_drag_geometry(wire_phase, tid, geom)
+            } else {
+              json_obj_tab_drag_phase(wire_phase, tid)
             }
-            phase
+            (store.invoke)("tabDragUpdate", payload)
           }
-          let fav = if id_str.starts_with("fav:") { store.favorite_by_id(id_str.slice(4, id_str.length())) } else { None }
-          // (a Favorite goes as its tab, open here; else by its own id)
-          let drag_tid = match fav {
-            Some(f) => if f.tab_id >= 0 { Some(f.tab_id) } else { None }
-            None => zan_parse_int_opt(id_str)
-          }
-          if fav is Some(f) && drag_tid is None {
-            (store.invoke)("tabDragUpdate", json_obj_tab_drag_favorite(wire_phase, f.id, geom))
-          }
-          match drag_tid {
-            Some(tid) => {
-              let payload = if (wire_phase == "prepare" || wire_phase == "move") && geom.row_w > 0.0 && geom.row_h > 0.0 {
-                json_obj_tab_drag_geometry(wire_phase, tid, geom)
-              } else {
-                json_obj_tab_drag_phase(wire_phase, tid)
-              }
-              (store.invoke)("tabDragUpdate", payload)
-            }
-            None => ()
-          }
+          None => ()
         }
       }
+    }
     _ => ()
   }
 }
@@ -1647,10 +1646,11 @@ fn sidebar_enter_menu(
       was_inside.v = true
     } else if !was_inside.v {
       // (once all that changed with it has: a menu closed as it waited is on its way out by then, its opener's the keys)
-      signals::after_flush(fn() {
+      let enter = fn() {
         if was_inside.v || !panel.alive() || !panel.tree.takes_keys(panel.id()) { return }
         if by_keys { first() |> ignore } else { panel.ask_focus(visible=false) |> ignore }
-      })
+      }
+      if let_go.v { ui::after(panel, 0.0, enter) |> ignore } else { signals::after_flush(enter) }
     } else if somewhere && store.context_menu_kind.untracked() == "app" {
       store.close_context_menu()
     }
@@ -1937,7 +1937,7 @@ fn build_sidebar_context_menu(
       let w = store.sidebar_content_w(root)
       let h = root.window_h()
       (if w > 0.0 { w } else { 240.0 }, if h > 0.0 { h } else { 800.0 })
-    }, dismiss, keys_by=fn() { store.context_menu_kind.untracked() == "app" && menu_opener.v is Some((_, true)) }, measured=Some(fn(h) { store.measure_popup_opener(h) }), held_by=fn() { store.popup_holds_menu() }, subs=Some(zan_sidebar_menu_subs(store, fn() { store.close_context_menu() }, None, fn() { store })), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
+    }, dismiss, keys_by=fn() { let k = store.context_menu_kind.untracked(); (k == "app" || k == "siteControls" || k == "drmCard") && menu_opener.v is Some((_, true)) }, measured=Some(fn(h) { store.measure_popup_opener(h) }), held_by=fn() { store.popup_holds_menu() }, subs=Some(zan_sidebar_menu_subs(store, fn() { store.close_context_menu() }, None, fn() { store })), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
     // 2-3. An Essential's menu and a folder's saved link's (shared with the host's popup: context_menu.pion)
     build_essential_menu_rows(body, store, kind_by, target_by, fn() { store.close_context_menu() })
 
@@ -2431,14 +2431,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   )
   // A private window keeps no Space theme and takes its own look (shell_ui::shell_private_window).
   zan_follow_private(root, store)
-  // Track the capability only while a menu is open, including a late first snapshot.
   root.reacts(fn() {
-    ((store.context_menu_kind.get() != "" && !store.popup.presented.get() && !store.popup.pending.get() && !store.popup.closing_open.get()) ||
-      store.extensions_menu_open.get()) && store.snapshot.get().sidebar_transient_dismiss_capable
+    (store.context_menu_kind.get() != "" && !store.popup.presented.get() && !store.popup.pending.get() && !store.popup.closing_open.get()) ||
+      store.extensions_menu_open.get()
   }, fn(open : Bool) {
-    if store.snapshot.untracked().sidebar_transient_dismiss_capable {
-      (store.invoke)("setSidebarTransientOpen", "{\"open\":" + (if open { "true" } else { "false" }) + "}")
-    }
+    (store.invoke)("setSidebarTransientOpen", "{\"open\":" + (if open { "true" } else { "false" }) + "}")
   }, at_start=false)
   // (whose Create a Space draft this surface paints: its browser window's, dropped as the surface goes)
   root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
@@ -2465,7 +2462,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     space_page: Some(fn(sid) { zan_space_page(store, sid) }),
     // (what the host lays over the sidebar or opens from it holds it still: two fingers sweep no Space under it)
     space_swipe_held: Some(fn() {
-      store.library_open.get() || store.context_menu_kind.get() != "" || store.boost_open.get() || store.extensions_menu_open.get() ||
+      store.library_open.get() || store.context_menu_kind.get() != "" || store.extensions_menu_open.get() ||
       store.drm_card_open.get() || store.space_edit.place.get() == "sidebar"
     }),
     menu_open: Some(fn() { store.context_menu_kind.get() != "" }),
@@ -2484,6 +2481,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       (store.overlay_open.get() && store.overlay_intent.get() == "drmCard")
     }),
     on_drm_badge: Some(fn(tab_id : String, button : view::View, by_keys : Bool) -> Unit {
+      menu_opener.v = Some((button.id(), by_keys))
       drm_card_toggle(root, store, drm_opener, if tab_id == "" { "active" } else { tab_id }, button, by_keys)
     }),
     tab_selection: Some(store.tab_selection),
@@ -2512,7 +2510,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         (store.invoke)("copyCurrentUrl", "{}")
       }
     }),
-    on_site_info: Some(fn(button : view::View, keys : Bool) -> Unit { site_controls_toggle(root, store, controls_opener, button, keys) }),
+    on_site_info: Some(fn(button : view::View, keys : Bool) -> Unit {
+      menu_opener.v = Some((button.id(), keys))
+      site_controls_toggle(root, store, controls_opener, button, keys)
+    }),
     on_address_bar_view: Some(fn(cap : view::View) -> Unit {
       address_cap.v = Some((cap.id(), false))
       report_address_anchor(store, cap)
@@ -2871,14 +2872,14 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
           run=Some(fn(_v, _keys) { handle_sidebar_intent(store, shell_ui::ShellIntent::NewTab) }))
       })
     }),
-    external_tab_drag=fn() { store.snapshot.untracked().webview_split_drag_capable },
+    external_tab_drag=fn() { true },
     external_tab_drag_commits=fn() {
       let z = store.external_drag_zone.v
       z == "webview_left" || z == "webview_right" || z == "webview_center" || z == "other_window" || z == "detach_new_window"
     },
     external_card_shown=fn() { store.external_card_shown.get() },
     pane_drag=fn() { store.pane_drag.get() },
-    favorites_drag=fn() { store.snapshot.get().favorites_drag_capable },
+    favorites_drag=fn() { true },
     space_tip_external=Some(shell_ui::SpaceTipExternal::{
       enabled: fn() { store.snapshot.get().space_tip_popup_capable },
       on_show: fn(name, profile, caps, rect, dark, key) {
@@ -2932,7 +2933,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   )
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
   build_drm_card_panel(root, store, drm_opener, dark_by=model.dark)
-  build_boost_panel(root, store, [address_cap, controls_opener], dark_by=model.dark)
+  boost_watch_external_zap(root, store)
   // Auto-open System Playback prompt card once per `(tab_id, prompt_id)` when the
   // sidebar address capsule owns the badge and no other sidebar surface/editor is open.
   root.reacts(fn() {
@@ -2945,7 +2946,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       || store.library_open.get()
       || store.context_menu_kind.get() != ""
       || store.extensions_menu_open.get()
-      || store.boost_open.get()
       || store.new_folder_open.get()
       || zan_create_space_on(store)
       || store.space_edit.place.get() == "sidebar"
@@ -3132,11 +3132,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         if controls_opener.v is Some((id, keys)) && root.tree.view_of(id) is Some(button) {
           button.ask_focus(visible=keys) |> ignore
         }
-        return true
-      }
-      if store.boost_open.untracked() {
-        if store.boost_css.composing() { let c = store.boost_css.caret(); store.boost_css.set(store.boost_css.text()); store.boost_css.set_selection(c, c); return true }
-        view::transition(fn() { boost_close(store) })
         return true
       }
       if store.library_open.untracked() {

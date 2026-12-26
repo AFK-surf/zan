@@ -26,7 +26,7 @@ fn pw_sidebar(store : SidebarStore, w~ : Double = 240.0) -> ui::Tester {
 fn pw_open(t : ui::Tester, store : SidebarStore, button : String, kind : String) -> Unit {
   t.click(view::Role::Button, label=button)
   t.draw()
-  t.run_for(200.0)
+  t.run_for(500.0)
   debug_assert(store.context_menu_kind.get() == kind, button + " opens its menu (got '\{store.context_menu_kind.get()}')")
 }
 
@@ -42,31 +42,6 @@ fn pw_omni_titles(store : SidebarStore, q : String) -> Array[String] {
     if it.section_title == "Commands" { out.push(it.title + "|" + it.subtitle) }
   }
   out
-}
-
-test "private window entries: an older host (no privateWindowV1) shows none, whatever it says of canOpen*" {
-  with_zan_test_globals(fn() {
-    for snap in [pw_snapshot(v1=false), pw_snapshot(v1=false, window=false, incognito=false)] {
-      debug_assert(!snap.can_open_window && !snap.can_open_incognito, "caps count only beside privateWindowV1")
-      let calls : Array[String] = []
-      let store = SidebarStore::new(9101, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
-      let t = pw_sidebar(store)
-      store.apply_snapshot(snap)
-      t.draw()
-      pw_open(t, store, "Zan Menu", "app")
-      debug_assert(t.query(view::Role::MenuItem, label="Reopen Closed Tab") is Some(_), "the app menu is open")
-      debug_assert(t.query(view::Role::MenuItem, label="New Window") is None, "older host: no New Window")
-      debug_assert(t.query(view::Role::MenuItem, label="New Private Window") is None, "older host: no New Private Window")
-      t.key(ui::key_escape)
-      t.draw()
-      pw_open(t, store, "Create New", "create")
-      debug_assert(t.query(view::Role::Button, label="New Tab") is Some(_), "Create New is open")
-      debug_assert(t.query(view::Role::Button, label="New Private Window") is None, "older host: Create New has no New Private Window")
-      let ids = pw_action_ids(store)
-      debug_assert(!ids.contains("new_window") && !ids.contains("new_incognito_window"), "older host: no window commands (\{ids.join(",")})")
-      t.dispose()
-    }
-  })
 }
 
 test "private window entries: the app menu lists both with their shortcuts and each row sends its command" {
@@ -219,11 +194,6 @@ test "private window entries: the address panel finds both by private and window
     ov_execute_action_id(store, "new_window")
     debug_assert(calls == ["executeCommand:{\"command\":\"newWindow\"}", "overlayClose:{}"], "New Window: " + calls.join(","))
     debug_assert(t.fanout_faults().length() == 0, "fan-out: " + t.fanout_faults().join("; "))
-    // An older host: neither, by any word.
-    store.apply_snapshot(pw_snapshot(v1=false, overlay="{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}"))
-    t.draw()
-    debug_assert(pw_omni_titles(store, "private").length() == 0 && pw_omni_titles(store, "incognito").length() == 0, "older host: no private window command")
-    debug_assert(!pw_omni_titles(store, "window").contains("New Window|" + wk), "older host: no New Window command")
     t.dispose()
   })
 }
@@ -275,7 +245,7 @@ test "private window entries: keys reach both rows of the app menu, and each ans
       t.key(ui::key_tab)
       t.key(ui::key_code_enter)
       t.draw()
-      t.run_for(200.0)
+      t.run_for(500.0)
       debug_assert(store.context_menu_kind.get() == "app", "the keys open the app menu")
       for _i in 0..<downs { t.key(ui::key_code_down) }
       t.draw()
@@ -522,7 +492,7 @@ test "private window look: no Pin in a private window's menus or bar, and a tab 
       let b = t.get(view::Role::Button, label=label).rect
       t.right_click(b.0 + b.2 * 0.4, b.1 + b.3 * 0.5)
       t.draw()
-      t.run_for(200.0)
+      t.run_for(500.0)
       debug_assert(t.query(view::Role::Button, label="Pin Tab") is None, label + ": no Pin Tab in a private window")
       debug_assert((t.query(view::Role::Button, label="Unpin Tab") is Some(_)) == pinned, label + ": Unpin only for a pinned tab")
       t.key(ui::key_escape)

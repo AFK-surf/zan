@@ -283,60 +283,27 @@ pub fn DownloadsState::empty() -> DownloadsState {
 
 #derive(Eq)
 pub struct SidebarSnapshot {
-  pub sidebar_transient_dismiss_capable : Bool
   pub sidebar_dismiss_seq : Int
-  pub popup_capable : Bool
-  ///| The host runs a whole batch of tab actions in one call (`batchTabs`, hostCaps.tabBatchV1): one snapshot for it.
-  pub tab_batch_capable : Bool
-  ///| The host's batches also move tabs to another Space and put two side by side (`space`, `split`: tabBatchV2).
-  pub tab_batch_v2 : Bool
-  ///| The host supports dragging a sidebar tab out over the WebView / other windows (`tabDragUpdate`: webviewSplitDragV1).
-  pub webview_split_drag_capable : Bool
-  ///| Favorites are dragged: reordered, let go among the tabs, a tab let go between them (`favoritesDragV1`).
-  pub favorites_drag_capable : Bool
   ///| Host provides lightweight click-through glass popup for Space tooltips (`spaceTipPopupV1`).
   pub space_tip_popup_capable : Bool
-  ///| The host changes a Space's name and icon (`updateSpace`, hostCaps.updateSpaceV1): what their editor waits for.
-  pub update_space_capable : Bool
   ///| The host keeps this window's pins with the Profile, and changes one's page or name (top-level `pinEditCapable`).
   pub pin_edit_capable : Bool
   ///| The host supports `renameFolder` RPC (top-level `folderRenameCapable`).
   pub folder_rename_capable : Bool
-  ///| The host moves the page aside, at its own size, for a sidebar panel wider than the sidebar (`setSidebarPush`,
-  ///| hostCaps.sidebarPushV1), and while it does says how wide the sidebar's surface is without that
+  ///| While the host moves the page aside for a wider sidebar panel, how wide the sidebar's surface is without that
   ///| (`sidebarPushDocked`, 0 otherwise).
-  pub sidebar_push_capable : Bool
   pub sidebar_push_docked : Int
-  ///| The host puts a Profile's Spaces in a new order (`reorderSpaces`, hostCaps.reorderSpacesV1).
-  pub reorder_spaces_capable : Bool
-  ///| The host gives the sidebar the keys when it asks for them (`focusSidebar`, hostCaps.focusSidebarV1): for a field
-  ///| opened there by no press in it.
-  pub focus_sidebar_capable : Bool
-  ///| The host gives the Space a window shows to another Profile (`setSpaceProfile`, hostCaps.setSpaceProfileV1).
-  pub set_space_profile_capable : Bool
-  ///| The host turns a Space into a folder of another (`moveSpaceIntoFolder`, hostCaps.moveSpaceIntoFolderV1).
-  pub space_into_folder_capable : Bool
-  ///| The host fills live folders from their feeds (`createLiveFolder`, `refreshLiveFolder`, `dismissLiveItem`,
-  ///| hostCaps.liveFoldersV1).
-  pub live_folders_capable : Bool
-  ///| It makes one of GitHub pull requests too (`createLiveFolder`'s type "github", hostCaps.liveFoldersGithubV1).
-  pub live_github_capable : Bool
   ///| The engines a Space of the Profile in use may search with (`setSpaceSearchEngine`): none on a host that has no
   ///| engine for a Space, or where a policy picks the default.
   pub search_engines : Array[SearchEngineItem]
   ///| The host opens a new window and a private one from the sidebar (`newWindow`, `newIncognitoWindow`): its
-  ///| `canOpenWindow` / `canOpenIncognito`, each counted only beside hostCaps.privateWindowV1 (an older host: neither).
+  ///| `canOpenWindow` / `canOpenIncognito`.
   pub can_open_window : Bool
   pub can_open_incognito : Bool
   ///| The host runs the Zan Menu's Layer 2 rows (hostCaps.appMenuV2): zoom, full screen, print, Delete Browsing Data,
   ///| Task Manager and Exit (`executeCommand`), says the page's zoom (`zoomPercent`) and whether its window is full
-  ///| screen (`isFullscreen`), and counts Alt+F / F10 up (`appMenuToggleSeq`). An older host: none of them.
+  ///| screen (`isFullscreen`), and counts Alt+F / F10 up (`appMenuToggleSeq`). Deferred for follow-up ActionTrace PR.
   pub app_menu_v2 : Bool
-  ///| The host provides the non-modal right-side floating Boosts overlay (`openCommandOverlay` intent `"boost"`),
-  ///| 20 font stacks, custom Boost names and `colorSaturation` (hostCaps.boostFloatingV1).
-  pub boost_floating_v1 : Bool
-  ///| The host handles the Welcome onboarding overlay (`openCommandOverlay` intent `"welcome"`, hostCaps.welcomeOverlayV1).
-  pub welcome_overlay_v1 : Bool
   pub zoom_percent : Int
   pub is_fullscreen : Bool
   pub app_menu_toggle_seq : Int
@@ -392,8 +359,7 @@ pub struct SidebarSnapshot {
   pub sidebar_width : Int
   pub sidebar_presentation : String
   pub sidebar_docking : Bool
-  ///| PDR-008 collapsed 52 DIP icon rail host capability, user preference, and effective width (0 when inactive).
-  pub collapsed_icon_rail_capable : Bool
+  ///| PDR-008 collapsed 52 DIP icon rail user preference and effective width (0 when inactive).
   pub collapsed_icon_rail_pref : Bool
   pub collapsed_icon_rail_width : Int
   ///| The Library section last shown in this Profile (`zan.library_section`): `"downloads"`, `"spaces"`, `"boosts"`
@@ -434,10 +400,10 @@ pub struct SidebarSnapshot {
 
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
-    sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, focus_sidebar_capable:false, set_space_profile_capable:false, space_into_folder_capable:false, live_folders_capable:false, live_github_capable:false, search_engines:[], popup_surface:None, popup_closed:None,
+    sidebar_dismiss_seq:0,
+    space_tip_popup_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_docked:0, search_engines:[], popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
-    app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
+    app_menu_v2: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
     host_ui_action_seq: 0, host_ui_action: "",
     window_id: "",
     active_profile_id: "",
@@ -476,7 +442,6 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_width: 240,
     sidebar_presentation: "",
     sidebar_docking: false,
-    collapsed_icon_rail_capable: false,
     collapsed_icon_rail_pref: false,
     collapsed_icon_rail_width: 0,
     library_section: "",
@@ -1485,32 +1450,15 @@ fn sj_parse_pane_drag(j : SnapJson) -> Option[shell_ui::ShellPaneDrag] {
 pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let j = SnapJson::new(raw)
   if !sj_begin_object(j) { return SnapshotPacket::Invalid }
-  let mut sidebar_transient_dismiss_capable = false
   let mut sidebar_dismiss_seq = 0
-  let mut popup_capable = false
-  let mut tab_batch_capable = false
-  let mut tab_batch_v2 = false
-  let mut webview_split_drag_capable = false
-  let mut favorites_drag_capable = false
   let mut space_tip_popup_capable = false
-  let mut update_space_capable = false
   let mut pin_edit_capable = false
   let mut folder_rename_capable = false
-  let mut sidebar_push_capable = false
   let mut sidebar_push_docked = 0
-  let mut reorder_spaces_capable = false
-  let mut focus_sidebar_capable = false
-  let mut set_space_profile_capable = false
-  let mut space_into_folder_capable = false
-  let mut live_folders_capable = false
-  let mut live_github_capable = false
   let mut search_engines : Array[SearchEngineItem] = []
-  let mut private_window_v1 = false
   let mut can_open_window = false
   let mut can_open_incognito = false
   let mut app_menu_v2 = false
-  let mut boost_floating_v1 = false
-  let mut welcome_overlay_v1 = false
   let mut zoom_percent = 100
   let mut is_fullscreen = false
   let mut app_menu_toggle_seq = 0
@@ -1540,7 +1488,6 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut active_pwa_state = "none"
   let mut active_pwa_name = ""
   let mut active_drm = shell_ui::DrmBadgeState::empty()
-  let mut site_info_v2 = false
   let mut active_site_security = SiteSecurity::none()
   let mut active_pwa_app_id = ""
   let mut active_pwa_can_uninstall = false
@@ -1563,7 +1510,6 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut sidebar_presentation = ""
   let mut sidebar_docking = false
   let mut sidebar_width = 240
-  let mut collapsed_icon_rail_capable = false
   let mut collapsed_icon_rail_pref = false
   let mut collapsed_icon_rail_width = 0
   let mut library_section = ""
@@ -1671,27 +1617,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarPushDocked") { sidebar_push_docked = sj_read_int(j, 0) }
     else if sj_key_eq(j, "hostCaps") {
       let hc = sj_host_caps(j)
-      collapsed_icon_rail_capable = hc.collapsed_icon_rail
       space_tip_popup_capable = hc.space_tip_popup
-      favorites_drag_capable = hc.favorites_drag
       app_menu_v2 = hc.app_menu_v2
-      boost_floating_v1 = hc.boost_floating_v1
-      welcome_overlay_v1 = hc.welcome_overlay_v1
-      sidebar_push_capable = hc.push
-      reorder_spaces_capable = hc.reorder
-      focus_sidebar_capable = hc.focus_sidebar
-      set_space_profile_capable = hc.set_space_profile
-      space_into_folder_capable = hc.move_space_into_folder
-      live_folders_capable = hc.live_folders
-      live_github_capable = hc.live_github
-      sidebar_transient_dismiss_capable = hc.dismiss
-      popup_capable = hc.popup
-      tab_batch_capable = hc.batch
-      tab_batch_v2 = hc.batch2
-      webview_split_drag_capable = hc.webview_split_drag
-      update_space_capable = hc.update_space
-      site_info_v2 = hc.site_info_v2
-      private_window_v1 = hc.private_window
     }
     else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
@@ -1758,26 +1685,26 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     }
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
-    sidebar_transient_dismiss_capable, sidebar_dismiss_seq,
-    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, favorites_drag_capable, space_tip_popup_capable, update_space_capable, pin_edit_capable, folder_rename_capable,
-    sidebar_push_capable, sidebar_push_docked: if sidebar_push_capable && sidebar_push_docked > 0 { sidebar_push_docked } else { 0 },
-    reorder_spaces_capable, focus_sidebar_capable, set_space_profile_capable, space_into_folder_capable, live_folders_capable, live_github_capable, search_engines,
+    sidebar_dismiss_seq,
+    space_tip_popup_capable, pin_edit_capable, folder_rename_capable,
+    sidebar_push_docked: if sidebar_push_docked > 0 { sidebar_push_docked } else { 0 },
+    search_engines,
     popup_surface, popup_closed,
-    can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
-    app_menu_v2, boost_floating_v1, welcome_overlay_v1, zoom_percent: if app_menu_v2 && zoom_percent > 0 { zoom_percent } else { 100 },
+    can_open_window, can_open_incognito,
+    app_menu_v2, zoom_percent: if app_menu_v2 && zoom_percent > 0 { zoom_percent } else { 100 },
     is_fullscreen: app_menu_v2 && is_fullscreen, app_menu_toggle_seq: if app_menu_v2 { app_menu_toggle_seq } else { 0 },
     host_ui_action_seq, host_ui_action,
     window_id, active_profile_id, active_space_id, is_off_the_record, window_translucent, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_is_placeholder, ntp_focus_seq, active_security_level,
     active_site_permissions, active_pwa_state, active_pwa_name, active_drm, can_go_back, can_go_forward,
     site_info: SiteInfo::{
-      v2: site_info_v2, security: if site_info_v2 { active_site_security } else { SiteSecurity::none() },
-      pwa_app_id: if site_info_v2 && active_pwa_state == "installed" { active_pwa_app_id } else { "" },
-      pwa_can_uninstall: site_info_v2 && active_pwa_state == "installed" && active_pwa_can_uninstall,
+      security: active_site_security,
+      pwa_app_id: if active_pwa_state == "installed" { active_pwa_app_id } else { "" },
+      pwa_can_uninstall: active_pwa_state == "installed" && active_pwa_can_uninstall,
     },
     boosts, boosts_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
-    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, default_browser_state, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_capable, collapsed_icon_rail_pref, collapsed_icon_rail_width, library_section,
+    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, default_browser_state, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_pref, collapsed_icon_rail_width, library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, trailing_seam_inset, overlay, mru_switcher, omnibox_seq, omnibox_query, omnibox_matches,
@@ -2331,10 +2258,6 @@ pub fn json_obj_unsplit_tab(tab_id : Int, before_id : Int, to_index : Int, pinne
 /// window never resets an explicit Dark/Light choice made in Settings on another window.
 pub let zan_theme_override : signals::Signal[String] = signals::signal("system")
 
-/// The Command Bar asking a window's sidebar to open its Boost panel: (window, ask number, page), process-shared because
-/// the bar and the sidebar are two surfaces with stores of their own.
-pub let zan_boost_ask : signals::Signal[(String, Int, String)] = signals::signal(("", 0, ""))
-
 /// Window IDs whose right-side floating Boost overlay (`intent == "boost"`) is currently open, process-shared so
 /// the sidebar surface never redundantly re-issues `openCommandOverlay` when Zap starts inside the floating overlay.
 pub let zan_boost_floating_windows : signals::Signal[Array[String]] = signals::signal([])
@@ -2371,12 +2294,8 @@ pub struct SidebarStore {
   pub window_translucent : signals::Signal[Bool]
   ///| The snapshot's `can_open_window` / `can_open_incognito`: where New Window and New Private Window are offered.
   pub can_open_window : signals::Signal[Bool]
-  ///| The snapshot's Zan Menu Layer 2 (`app_menu_v2`, `zoom_percent`, `is_fullscreen`, `app_menu_toggle_seq`): view.pion.
+  ///| The snapshot's Zan Menu Layer 2 (`app_menu_v2`, `zoom_percent`, `is_fullscreen`, `app_menu_toggle_seq`).
   pub app_menu_v2 : signals::Signal[Bool]
-  ///| The host supports the non-modal right-side floating Boosts overlay and full Arc Boosts 2.0 fields (hostCaps.boostFloatingV1).
-  pub boost_floating_v1 : signals::Signal[Bool]
-  ///| The host handles the Welcome onboarding overlay (`openCommandOverlay` intent `"welcome"`, hostCaps.welcomeOverlayV1).
-  pub welcome_overlay_v1 : signals::Signal[Bool]
   pub zoom_percent : signals::Signal[Int]
   pub is_fullscreen : signals::Signal[Bool]
   ///| (Alt+F / F10: the times the host asked since this surface's first snapshot, each one a toggle of the Zan Menu;
@@ -2429,7 +2348,6 @@ pub struct SidebarStore {
   pub boosts : signals::Signal[Array[BoostItem]]
   pub active_boost_host : signals::Signal[String]
   pub boost_zap_active : signals::Signal[Bool]
-  pub boost_open : signals::Signal[Bool]
   ///| The Boost panel's page: "main" (the card), "zap", "code" or "all".
   pub boost_tab : signals::Signal[String]
   ///| The Boost's CSS as it is being written (Escape asks it first whether an input method is composing).
@@ -2470,7 +2388,6 @@ pub struct SidebarStore {
   pub rename_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
   pub sidebar_rail_active : signals::Signal[Bool]
-  pub collapsed_icon_rail_capable : signals::Signal[Bool]
   pub collapsed_icon_rail_pref : signals::Signal[Bool]
   pub collapsed_icon_rail_width : signals::Signal[Int]
   pub window_width : signals::Signal[Int]
@@ -2597,8 +2514,6 @@ pub struct SidebarStore {
   pub trailing_seam_inset : signals::Signal[Int]
   /// The surface's width without what a panel pushes the page aside by, while the host does (0 otherwise).
   pub sidebar_push_docked : signals::Signal[Int]
-  /// Whether the host moves the page aside for a panel (hostCaps.sidebarPushV1).
-  pub sidebar_push_capable : signals::Signal[Bool]
   /// What the Library last asked the host to push the page aside by, and is laid out with (kept while it closes).
   pub library_push : signals::Signal[Int]
   pub last_synced_url : signals::Ref[String]
@@ -2777,7 +2692,6 @@ pub fn SidebarStore::new(
   let has_host_dark_mode = signals::signal(false)
   has_host_dark_mode.set_broadcast(true)
   zan_theme_override.set_broadcast(true)
-  zan_boost_ask.set_broadcast(true)
   zan_boost_floating_windows.set_broadcast(true)
   zan_settings_page_ask.set_broadcast(true)
   zan_delete_ask.set_broadcast(true)
@@ -2819,8 +2733,6 @@ pub fn SidebarStore::new(
     window_translucent: signals::signal(false),
     can_open_window: signals::signal(false),
     app_menu_v2: signals::signal(false),
-    boost_floating_v1: signals::signal(false),
-    welcome_overlay_v1: signals::signal(false),
     zoom_percent: signals::signal(100),
     is_fullscreen: signals::signal(false),
     app_menu_toggle_seq: signals::signal(0),
@@ -2863,7 +2775,6 @@ pub fn SidebarStore::new(
     boosts: signals::signal([]),
     active_boost_host: signals::signal(""),
     boost_zap_active: signals::signal(false),
-    boost_open: signals::signal(false),
     boost_tab: signals::signal("main"),
     boost_css: ui::Field::new(),
     boost_css_reads: signals::signal([]),
@@ -2894,7 +2805,6 @@ pub fn SidebarStore::new(
     rename_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
     sidebar_rail_active: signals::signal(false),
-    collapsed_icon_rail_capable: signals::signal(false),
     collapsed_icon_rail_pref: signals::signal(false),
     collapsed_icon_rail_width: signals::signal(0),
     window_width: signals::signal(0),
@@ -2996,7 +2906,6 @@ pub fn SidebarStore::new(
     leading_inset: signals::signal(0),
     trailing_seam_inset: signals::signal(0),
     sidebar_push_docked: signals::signal(0),
-    sidebar_push_capable: signals::signal(false),
     library_push: signals::signal(0),
     last_synced_url: signals::ref_new(""),
     url_field: ui::Field::new(),
@@ -4851,11 +4760,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   match snap.arc_progress { Some(p) => arc_import_progress(self, p); None => () }
   self.can_open_window.set(snap.can_open_window)
   self.app_menu_v2.set(snap.app_menu_v2)
-  self.boost_floating_v1.set(snap.boost_floating_v1)
-  self.welcome_overlay_v1.set(snap.welcome_overlay_v1)
-  if snap.boost_floating_v1 && self.boost_open.untracked() {
-    self.boost_open.set(false)
-  }
   self.zoom_percent.set(snap.zoom_percent)
   self.is_fullscreen.set(snap.is_fullscreen)
   self.can_open_incognito.set(snap.can_open_incognito)
@@ -4906,7 +4810,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   let is_rail = snap.sidebar_presentation == "rail"
   self.sidebar_rail_active.set(is_rail)
-  self.collapsed_icon_rail_capable.set(snap.collapsed_icon_rail_capable)
   self.collapsed_icon_rail_pref.set(snap.collapsed_icon_rail_pref)
   self.collapsed_icon_rail_width.set(if snap.collapsed_icon_rail_width > 0 { snap.collapsed_icon_rail_width } else { 0 })
   match snap.sidebar_presentation {
@@ -5075,7 +4978,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   self.trailing_seam_inset.set(if snap.trailing_seam_inset > 0 { snap.trailing_seam_inset } else { 0 })
   self.sidebar_push_docked.set(snap.sidebar_push_docked)
-  self.sidebar_push_capable.set(snap.sidebar_push_capable)
   let shown = if snap.active_url == "chrome://newtab/" || snap.active_url == "about:blank" {
     ""
   } else {

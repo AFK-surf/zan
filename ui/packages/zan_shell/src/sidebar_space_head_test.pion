@@ -492,7 +492,7 @@ test "space title menu: a secondary press on the Space's title opens that Space'
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let store = SidebarStore::new(31013, fn(m : String, p : String) {
-      if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) }
+      if m != "setFrameColor" && m != "setAddressAnchor" && m != "popupGeometry" && m != "popupOpen" && m != "popupClose" && m != "setSidebarTransientOpen" { calls.push(m + ":" + p) }
     }, fn(_, _, _, _) { () })
     store.apply_snapshot(parse_snapshot_json(sh_snapshot("", 1, 2)))
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme)
@@ -504,7 +504,7 @@ test "space title menu: a secondary press on the Space's title opens that Space'
     // 1. The title itself: its Space's menu, the card at the pointer; nothing asked of the host (no Settings).
     let (px, py) = (hx + 60.0, hy + hh / 2.0)
     t.right_click(px, py)
-    t.run_for(250.0)
+    t.run_for(500.0)
     debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == "sp-w", "the title opens its Space's menu (got '\{store.context_menu_kind.get()}' for '\{store.context_menu_target_id.get()}')")
     for row in ["Edit Theme Color…", "New Folder", "Manage Spaces…", "Delete Space"] {
       debug_assert(t.query(view::Role::Button, label=row) is Some(_), "the title's menu: row " + row)
@@ -622,7 +622,7 @@ test "space title menu: the keys on the Space's title open its menu on its first
       t.act(view::Role::Button, view::Action::Focus, label="Hide Pinned Tabs of Work")
       t.run_for(100.0)
       if menu_key { t.key(ui::key_code_context_menu) } else { t.key(ui::key_code_f10, mods=ui::mod_shift_key) }
-      t.run_for(250.0)
+      t.run_for(500.0)
       debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == "s0", "the keys open the title's menu (" + tag + ", got '\{store.context_menu_kind.get()}')")
       debug_assert(t.focused() is Some(f) && f.label == "Rename…" && tree.focused_now().1, "its first row has the keys, seen (" + tag + ")")
       // (hung from the title's middle, where the keys asked: no pointer to hang it at)

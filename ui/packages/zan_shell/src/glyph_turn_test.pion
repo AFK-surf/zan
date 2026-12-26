@@ -115,7 +115,7 @@ test "Create New's + turns to an x as its menu comes out, back as it goes, from 
       t.frame(ms=1000.0 / 60.0)
       debug_assert(gt_turn(t, "Create New") == Some(GT_EIGHTH), "\{label}: lands on an x as motion is reduced")
       t.set_reduce_motion(false)
-      for r in gt_frames(t, cn, 300.0) { debug_assert(r == GT_EIGHTH, "\{label}: nothing played again (\{r})") }
+      for r in gt_frames(t, cn, 500.0) { debug_assert(r == GT_EIGHTH, "\{label}: nothing played again (\{r})") }
       mm_idle(t, label + " + reduced mid-way")
       t.key(ui::key_escape)
       let undone = gt_frames(t, cn, 400.0)

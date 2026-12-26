@@ -17,22 +17,19 @@ fn lf_snapshot(live : String, active~ : String = "s0", github~ : Bool = false) -
 fn lf_press(t : ui::Tester, label : String) -> Unit {
   let (x, y, _w, h) = t.get(view::Role::Button, label=label).rect
   t.right_click(x + 40.0, y + h / 2.0)
-  t.run_for(300.0)
+  t.run_for(500.0)
 }
 
-test "live folder: New Live Folder… opens a field for a feed's address and tells the host; one that is no feed is said" {
+test "live folder: New Live Folder -> RSS or Atom Feed… opens a field for a feed's address and tells the host; one that is no feed is said" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let store = sim_store(calls)
-    let t = sim_tree(store)
-    // (a host without live folders has no row for them)
-    let _ = sim_open(t, store, "Work", "s0")
-    debug_assert(t.query(view::Role::Button, label="New Folder") is Some(_) && t.query(view::Role::Button, label="New Live Folder…") is None, "an older host")
-    t.key(ui::key_escape)
-    t.run_for(300.0)
+    let t = sim_tree(store, w=640.0)
     store.apply_snapshot(lf_snapshot(""))
     let _ = sim_open(t, store, "Work", "s0")
-    t.click(view::Role::Button, label="New Live Folder…")
+    t.click(view::Role::Button, label="New Live Folder")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="RSS or Atom Feed…")
     t.run_for(300.0)
     debug_assert(store.new_folder_open.get() && store.context_menu_kind.get() == "", "its field in the list")
     debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
@@ -49,7 +46,9 @@ test "live folder: New Live Folder… opens a field for a feed's address and tel
     debug_assert(store.status_notice.get() == "No RSS or Atom feed was found at that address", store.status_notice.get())
     // Escape makes none; New Folder after it is an ordinary one again.
     let _ = sim_open(t, store, "Work", "s0")
-    t.click(view::Role::Button, label="New Live Folder…")
+    t.click(view::Role::Button, label="New Live Folder")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="RSS or Atom Feed…")
     t.run_for(300.0)
     calls.clear()
     t.type_text("feed.test")
@@ -68,15 +67,17 @@ test "live folder: New Live Folder… opens a field for a feed's address and tel
   })
 }
 
-test "live folder: another Space's New Live Folder… goes to that Space first" {
+test "live folder: another Space's New Live Folder -> RSS or Atom Feed… goes to that Space first" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let store = sim_store(calls)
-    let t = sim_tree(store)
+    let t = sim_tree(store, w=640.0)
     store.apply_snapshot(lf_snapshot(""))
     let _ = sim_open(t, store, "Home", "s1")
     calls.clear()
-    t.click(view::Role::Button, label="New Live Folder…")
+    t.click(view::Role::Button, label="New Live Folder")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="RSS or Atom Feed…")
     t.run_for(300.0)
     debug_assert(calls == [sim_go("Default", "s1")] && !store.new_folder_open.get(), calls.join(","))
     sim_lands(t, store, lf_snapshot("", active="s1"))

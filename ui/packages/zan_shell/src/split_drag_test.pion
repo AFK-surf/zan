@@ -11,10 +11,10 @@ fn sd_tab(id : Int, title : String, split~ : String = "", pinned~ : Bool = false
 ///| A store over `tabs` whose host records its calls; `host_back`: the host answers each move with the snapshot it had
 ///| (so every drag starts from the same list), else the change drawn ahead stays as it was drawn.
 fn sd_store(calls : Array[String], tabs : Array[String], dark~ : Bool = false, width~ : Int = 260, active~ : Int = 1,
-    folders~ : String = "[]", host_back~ : Bool = true) -> SidebarStore {
+    folders~ : String = "[]", host_back~ : Bool = true, include_drag~ : Bool = false) -> SidebarStore {
   let me : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
   let st = SidebarStore::new(4201, fn(m, p) {
-    if m != "setFrameColor" && m != "setAddressAnchor" { calls.push("\{m}:\{p}") }
+    if m != "setFrameColor" && m != "setAddressAnchor" && (include_drag || m != "tabDragUpdate") { calls.push("\{m}:\{p}") }
     if host_back && (m == "pairSplitTabs" || m == "swapSplitPanes" || m == "unsplitTab" || m == "moveTab" || m == "moveTabToFolder" || m == "setTabPinned") {
       if me.v is Some(s) && s.split_ahead_of.v is Some(base) { s.apply_snapshot(base) }
     }
@@ -758,30 +758,12 @@ test "Split drag R6: only a move within its own list is drawn ahead; a Favorite'
   })
 }
 
-test "WebView drag_out: throttled move, no fly-back on drop, cancel on Escape/Space/dispose, zero calls on legacy host" {
+test "WebView drag_out: throttled move, no fly-back on drop, cancel on Escape/Space/dispose" {
   with_zan_test_globals(fn() {
-    // 1. Legacy host (no webviewSplitDragV1): zero tabDragUpdate calls when dragging outside sidebar.
-    let legacy_calls : Array[String] = []
-    let st_old = sd_store(legacy_calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false)
-    let t_old = ui::Tester::tree(fn(root) { build_sidebar_view(root, st_old) }, w=260.0, h=640.0, theme=lg::ui_theme)
-    t_old.run_for(120.0)
-    let (ox, oy) = sd_at(t_old, "Beta", 0.5, 0.5)
-    t_old.move_to(ox, oy)
-    t_old.press_at(ox, oy)
-    t_old.hold_move(310.0, oy)
-    t_old.run_for(20.0)
-    t_old.release(310.0, oy)
-    t_old.run_for(120.0)
-    for c in legacy_calls {
-      debug_assert(!c.starts_with("tabDragUpdate:"), "legacy host must receive 0 tabDragUpdate calls: " + c)
-    }
-    t_old.dispose()
-
-    // 2. Modern host (webviewSplitDragV1: true): move throttling (<=8ms), re-entry cancel, drop without fly-back.
+    // Move throttling (<=8ms), re-entry cancel, drop without fly-back.
     let calls : Array[String] = []
-    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false)
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false, include_drag=true)
     let base_snap = st.snapshot.untracked()
-    st.apply_snapshot(SidebarSnapshot::{ ..base_snap, webview_split_drag_capable: true })
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
     t.run_for(120.0)
     let drag_calls = fn() -> Array[String] {
@@ -877,7 +859,7 @@ test "WebView drag_out: throttled move, no fly-back on drop, cancel on Escape/Sp
     t.run_for(50.0)
 
     // 5. Sidebar dispose mid-drag outside emits cancel.
-    st.apply_snapshot(SidebarSnapshot::{ ..base_snap, webview_split_drag_capable: true })
+    st.apply_snapshot(base_snap)
     t.run_for(50.0)
     calls.clear()
     let (sx4, sy4) = sd_at(t, "Beta", 0.5, 0.5)
@@ -896,7 +878,6 @@ test "WebView drag_out: out over the page the host's card is the one copy, the s
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false)
-    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
     t.run_for(120.0)
     // (the words "Beta" drawn and seen: while held, the row's own are hidden and only its copy's can be)
@@ -941,8 +922,7 @@ test "WebView drag_out: out over the page the host's card is the one copy, the s
 test "Split drag: horizontal overhang inside sidebar still arms Split View and cancels host card" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
-    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false)
-    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false, include_drag=true)
     let t = sd_tree(st)
     // Grab Beta near its middle, then move onto Alpha's right side (horizontal shift > 8pt makes the dragged card
     // overhang the sidebar right edge so the host floating card activates while the pointer is still inside sidebar).

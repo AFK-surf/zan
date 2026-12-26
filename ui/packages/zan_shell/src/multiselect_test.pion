@@ -146,7 +146,7 @@ test "multi-select menu: inside the selection it acts on all of it, outside on t
     let open_on = fn(label : String) {
       let (x, y, _, h) = t.get(view::Role::Button, label=label).rect
       t.right_click(x + 30.0, y + h / 2.0)
-      t.run_for(150.0)
+      t.run_for(500.0)
     }
     msel_click(t, "Alpha", ui::mod_cmd)
     msel_click(t, "Delta", ui::mod_shift_key)
@@ -171,15 +171,16 @@ test "multi-select menu: inside the selection it acts on all of it, outside on t
     calls.clear()
     t.click(view::Role::Button, label="Pin Tabs")
     t.run_for(120.0)
-    debug_assert(msel_methods(calls, "setTabPinned") ==
-      "{\"id\":2,\"pinned\":true} {\"id\":3,\"pinned\":true} {\"id\":4,\"pinned\":true} {\"id\":5,\"pinned\":true}",
-      "pins all four in order: " + msel_methods(calls, "setTabPinned"))
+    debug_assert(msel_methods(calls, "batchTabs") ==
+      "{\"op\":\"pin\",\"ids\":[2,3,4,5],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}",
+      "pins all four in one batchTabs: " + msel_methods(calls, "batchTabs"))
     open_on("Gamma")
     calls.clear()
     t.click(view::Role::Button, label="Mute Tabs")
     t.run_for(120.0)
-    debug_assert(msel_methods(calls, "setTabMuted") ==
-      "{\"id\":3,\"muted\":true} {\"id\":4,\"muted\":true} {\"id\":5,\"muted\":true}", "mutes only the unmuted: " + msel_methods(calls, "setTabMuted"))
+    debug_assert(msel_methods(calls, "batchTabs") ==
+      "{\"op\":\"mute\",\"ids\":[2,3,4,5],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}",
+      "mutes in one batchTabs: " + msel_methods(calls, "batchTabs"))
     open_on("Beta")
     calls.clear()
     t.click(view::Role::Button, label="Copy Links")
@@ -193,9 +194,9 @@ test "multi-select menu: inside the selection it acts on all of it, outside on t
     calls.clear()
     t.click(view::Role::Button, label="Move to Folder Reading")
     t.run_for(120.0)
-    let moved = msel_methods(calls, "moveTabToFolder")
-    debug_assert(moved.contains("{\"id\":2,") && moved.contains("{\"id\":3,") && moved.contains("{\"id\":4,") && !moved.contains("{\"id\":5,"),
-      "files the tabs with an address only: " + moved)
+    let moved = msel_methods(calls, "batchTabs")
+    debug_assert(moved == "{\"op\":\"folder\",\"ids\":[2,3,4,5],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\",\"folderId\":\"f\"}",
+      "files via batchTabs: " + moved)
     // The selection changing closes an open batch menu.
     open_on("Beta")
     debug_assert(store.context_menu_kind.untracked() == "tabs", "batch menu open")
@@ -209,7 +210,7 @@ test "multi-select menu: inside the selection it acts on all of it, outside on t
     calls.clear()
     t.click(view::Role::Button, label="Close 3 Tabs")
     t.run_for(120.0)
-    debug_assert(msel_methods(calls, "closeTab") == "{\"id\":2} {\"id\":3} {\"id\":1}", "closes the shown tab last: " + msel_methods(calls, "closeTab"))
+    debug_assert(msel_methods(calls, "batchTabs") == "{\"op\":\"close\",\"ids\":[1,2,3],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}", "closes via batchTabs: " + msel_methods(calls, "batchTabs"))
     t.dispose()
   })
 }
@@ -229,10 +230,9 @@ test "multi-select popup: the batch target travels whole, and the popup acts on 
   debug_assert(sj_popup_menu(SnapJson::new(packet(target("A", "Default", "w", "2")))) is None, "a batch of one is refused")
   debug_assert(sj_popup_menu(SnapJson::new(packet(target("A", "Default", "w", "2,x")))) is None, "a broken batch is refused")
   debug_assert(sj_popup_menu(SnapJson::new(packet("2,4"))) is None, "bare ids (no window, Profile, Space) are refused")
-  debug_assert(batch_close_order([2, 1, 3], 1) == [2, 3, 1] && batch_close_order([2, 3], 1) == [2, 3], "shown tab last")
   // The popup's own store: all of the target still stands, or nothing is done and the popup closes itself.
   let cases : Array[(String, String, Int)] = [
-    (target("A", "Default", "w", "2,4"), "{\"id\":2} {\"id\":4}", 0),
+    (target("A", "Default", "w", "2,4"), "{\"op\":\"close\",\"ids\":[2,4],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}", 0),
     (target("A", "Default", "w", "2,4,99"), "", 1),
     (target("A", "Default", "w", "2,3"), "", 1),
     (target("A", "Other", "w", "2,4"), "", 1),
@@ -254,7 +254,7 @@ test "multi-select popup: the batch target travels whole, and the popup acts on 
         t.click(view::Role::Button, label="Close 2 Tabs")
         t.run_for(100.0)
       }
-      debug_assert(msel_methods(calls, "closeTab") == want, tg + ": closes " + want + ", got " + msel_methods(calls, "closeTab"))
+      debug_assert(msel_methods(calls, "batchTabs") == want, tg + ": closes " + want + ", got " + msel_methods(calls, "batchTabs"))
       let mut acted = 0
       for c in calls {
         if c.0 != "popupClose" && c.0 != "popupUpdate" { acted += 1 }
@@ -290,7 +290,7 @@ test "multi-select batch rows run what they say on every tab: unpin from the las
     let do_row = fn(label : String) {
       let (x, y, _, h) = t.get(view::Role::Button, label="Twelve").rect
       t.right_click(x + 30.0, y + h / 2.0)
-      t.run_for(150.0)
+      t.run_for(500.0)
       calls.clear()
       if label == "Remove from Folder" {
         t.click(view::Role::Button, label="Move to Folder")
@@ -300,14 +300,14 @@ test "multi-select batch rows run what they say on every tab: unpin from the las
       t.run_for(120.0)
     }
     do_row("Unpin Tabs")
-    debug_assert(msel_methods(calls, "setTabPinned") ==
-      "{\"id\":13,\"pinned\":false} {\"id\":12,\"pinned\":false} {\"id\":11,\"pinned\":false}", "unpins all, last first: " + msel_methods(calls, "setTabPinned"))
+    debug_assert(msel_methods(calls, "batchTabs") ==
+      "{\"op\":\"unpin\",\"ids\":[11,12,13],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}", "unpins all: " + msel_methods(calls, "batchTabs"))
     do_row("Unmute Tabs")
-    debug_assert(msel_methods(calls, "setTabMuted") ==
-      "{\"id\":11,\"muted\":false} {\"id\":12,\"muted\":false} {\"id\":13,\"muted\":false}", "unmutes all: " + msel_methods(calls, "setTabMuted"))
+    debug_assert(msel_methods(calls, "batchTabs") ==
+      "{\"op\":\"unmute\",\"ids\":[11,12,13],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}", "unmutes all: " + msel_methods(calls, "batchTabs"))
     do_row("Remove from Folder")
-    let out = msel_methods(calls, "moveTabToFolder")
-    debug_assert(out == "{\"id\":11,\"folderId\":\"\",\"spaceId\":\"w\"} {\"id\":12,\"folderId\":\"\",\"spaceId\":\"w\"} {\"id\":13,\"folderId\":\"\",\"spaceId\":\"w\"}",
+    let out = msel_methods(calls, "batchTabs")
+    debug_assert(out == "{\"op\":\"folder\",\"ids\":[11,12,13],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\",\"folderId\":\"\"}",
       "takes all three out: " + out)
     t.dispose()
   })
@@ -332,7 +332,7 @@ test "multi-select batch menu never outlives its target: a tab moved to another 
       msel_click(t, "Gamma", ui::mod_cmd)
       let (x, y, _, h) = t.get(view::Role::Button, label="Gamma").rect
       t.right_click(x + 30.0, y + h / 2.0)
-      t.run_for(150.0)
+      t.run_for(500.0)
       let opened = store.context_menu_target_id.untracked()
       debug_assert(store.context_menu_kind.untracked() == "tabs" && batch_target_ids(opened) == "6,1,4", what + ": batch open on Doc, Notes, Gamma: " + batch_target_ids(opened))
       calls.clear()
@@ -385,7 +385,7 @@ test "multi-select popup path: the batch menu crosses into the popup whole, and 
       calls.clear()
       let (x, y, _, h) = t.get(view::Role::Button, label=label).rect
       t.right_click(x + 30.0, y + h / 2.0)
-      t.run_for(100.0)
+      t.run_for(500.0)
       let seen : Array[String] = []
       for c in calls { seen.push(c.0) }
       debug_assert(calls.length() > 0 && calls[calls.length() - 1].0 == "popupGeometry", "asks the host's work area: " + label + " " + seen.join(","))
@@ -526,12 +526,12 @@ test "multi-select batch: what a batch was given goes out whole even when the fi
     debug_assert(msel_ids(store) == "1,2,3,4", "Notes..Gamma: " + msel_ids(store))
     let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
     t.right_click(x + 30.0, y + h / 2.0)
-    t.run_for(150.0)
+    t.run_for(500.0)
     calls.clear()
     t.click(view::Role::Button, label="Close 4 Tabs")
     t.run_for(150.0)
-    debug_assert(msel_methods(calls, "closeTab") == "{\"id\":2} {\"id\":3} {\"id\":4} {\"id\":1}",
-      "every tab of the batch, once, the shown one last, though Alpha's close came back first: " + msel_methods(calls, "closeTab"))
+    debug_assert(msel_methods(calls, "batchTabs") == "{\"op\":\"close\",\"ids\":[1,2,3,4],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}",
+      "every tab of the batch in one call: " + msel_methods(calls, "batchTabs"))
     debug_assert(store.context_menu_kind.untracked() == "", "the menu is gone")
     t.dispose()
   })
@@ -577,12 +577,12 @@ test "multi-select in a collapsed folder: the split pair it still draws can be a
       debug_assert(batch_verify(store, store.snapshot.untracked(), target("21,22,23")) is None, "the folded third never does")
       let (x, y, _, h) = t.get(view::Role::Button, label="Left").rect
       t.right_click(x + 20.0, y + h / 2.0)
-      t.run_for(150.0)
+      t.run_for(500.0)
       calls.clear()
       t.click(view::Role::Button, label="Close 2 Tabs")
       t.run_for(120.0)
-      let want = if shown == 21 { "{\"id\":22} {\"id\":21}" } else { "{\"id\":21} {\"id\":22}" }
-      debug_assert(msel_methods(calls, "closeTab") == want, "closes the pair, shown last: " + msel_methods(calls, "closeTab"))
+      let want = "{\"op\":\"close\",\"ids\":[21,22],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}"
+      debug_assert(msel_methods(calls, "batchTabs") == want, "closes the pair: " + msel_methods(calls, "batchTabs"))
     }
     // Not adjacent in the folder: only the shown one is drawn; a split dissolved: likewise.
     store.apply_snapshot(parse_snapshot_json(snap(22, [tab(21, "Left", "s1"), tab(23, "Third", ""), tab(22, "Right", "s1")])))
@@ -619,11 +619,11 @@ test "multi-select: a tab still naming a collapsed folder of another Space is dr
     debug_assert(batch_verify(store, store.snapshot.untracked(), target) is Some(_), "Home's collapsed folder folds nothing away in Work")
     let (x, y, _, h) = t.get(view::Role::Button, label="Leftover").rect
     t.right_click(x + 30.0, y + h / 2.0)
-    t.run_for(150.0)
+    t.run_for(500.0)
     calls.clear()
     t.click(view::Role::Button, label="Close 3 Tabs")
     t.run_for(120.0)
-    debug_assert(msel_methods(calls, "closeTab") == "{\"id\":2} {\"id\":3} {\"id\":1}", "the whole batch closes: " + msel_methods(calls, "closeTab"))
+    debug_assert(msel_methods(calls, "batchTabs") == "{\"op\":\"close\",\"ids\":[1,2,3],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}", "the whole batch closes: " + msel_methods(calls, "batchTabs"))
     // Beta really moved to Home: the old target no longer stands, whole.
     store.apply_snapshot(parse_snapshot_json(snap(true)))
     t.run_for(120.0)
@@ -632,13 +632,12 @@ test "multi-select: a tab still naming a collapsed folder of another Space is dr
   })
 }
 
-test "multi-select with a host that runs whole batches: one batchTabs with every id as selected; an older host the single calls" {
+test "multi-select sends one batchTabs with every id as selected" {
   with_zan_test_globals(fn() {
     let caps = ",\"hostCaps\":{\"tabBatchV1\":true}"
     let calls : Array[(String, String)] = []
     let store = SidebarStore::new(914, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
     store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, caps)))
-    debug_assert(store.snapshot.untracked().tab_batch_capable && !store.snapshot.untracked().popup_capable, "caps read apart")
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
     t.run_for(250.0)
     msel_click(t, "Notes", ui::mod_cmd)
@@ -647,7 +646,7 @@ test "multi-select with a host that runs whole batches: one batchTabs with every
     let row = fn(label : String) -> String {
       let (x, y, _, h) = t.get(view::Role::Button, label="Gamma").rect
       t.right_click(x + 30.0, y + h / 2.0)
-      t.run_for(150.0)
+      t.run_for(500.0)
       if label.starts_with("Move to Folder ") || label == "Remove from Folder" {
         t.click(view::Role::Button, label="Move to Folder")
         t.run_for(100.0)
@@ -668,17 +667,10 @@ test "multi-select with a host that runs whole batches: one batchTabs with every
       let got = row(label)
       debug_assert(got == want, label + ": one call with the whole selection, got " + got)
     }
-    // An older host (no tabBatchV1): the single calls, as before.
-    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, "")))
-    t.run_for(100.0)
-    let got = row("Close 5 Tabs")
-    debug_assert(got == "closeTab:{\"id\":2} | closeTab:{\"id\":3} | closeTab:{\"id\":4} | closeTab:{\"id\":5} | closeTab:{\"id\":1}", "older host: single closes, got " + got)
-    // A stale target: no call at all, with or without the capability.
-    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, caps)))
-    t.run_for(100.0)
+    // A stale target: no call at all.
     let (x, y, _, h) = t.get(view::Role::Button, label="Gamma").rect
     t.right_click(x + 30.0, y + h / 2.0)
-    t.run_for(150.0)
+    t.run_for(500.0)
     calls.clear()
     store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 3, caps)))
     t.run_for(120.0)
@@ -774,7 +766,7 @@ test "multi-select V2: side by side and another Space, by tabBatchV2 whole, neve
     let open_on = fn(label : String) {
       let (x, y, _, h) = t.get(view::Role::Button, label=label).rect
       t.right_click(x + 30.0, y + h / 2.0)
-      t.run_for(150.0)
+      t.run_for(500.0)
     }
     let pick = fn(labels : Array[String]) {
       store.tab_selection.clear() |> ignore
@@ -791,27 +783,17 @@ test "multi-select V2: side by side and another Space, by tabBatchV2 whole, neve
       t.run_for(120.0)
       msel_dump(calls)
     }
-    for v2 in [true, false] {
-      store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, if v2 { caps2 } else { "" })))
-      t.run_for(200.0)
-      for shown_in in [false, true] {
-        if shown_in { pick(["Alpha"]) } else { pick(["Beta", "Notes", "Gamma"]) }
-        let ids = if shown_in { "1,2" } else { "3,4" }
-        debug_assert(msel_ids(store) == ids, "selected: " + msel_ids(store))
-        let on = if shown_in { "Alpha" } else { "Gamma" }
-        if v2 {
-          let got = press(on, "Open Side by Side")
-          debug_assert(got == "batchTabs:{\"op\":\"split\",\"ids\":[" + ids + "],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}", "v2 split: " + got)
-          let mv = press(on, "Move to Space Home")
-          debug_assert(mv == "batchTabs:{\"op\":\"space\",\"ids\":[" + ids + "],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\",\"toSpace\":\"h\"}", "v2 space: " + mv)
-        } else {
-          open_on(on)
-          debug_assert(t.query(view::Role::Button, label="Open Side by Side") is None && t.query(view::Role::Button, label="Move to Space") is None,
-            "older host: neither offered")
-          t.key(ui::key_escape)
-          t.run_for(80.0)
-        }
-      }
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, caps2)))
+    t.run_for(200.0)
+    for shown_in in [false, true] {
+      if shown_in { pick(["Alpha"]) } else { pick(["Beta", "Notes", "Gamma"]) }
+      let ids = if shown_in { "1,2" } else { "3,4" }
+      debug_assert(msel_ids(store) == ids, "selected: " + msel_ids(store))
+      let on = if shown_in { "Alpha" } else { "Gamma" }
+      let got = press(on, "Open Side by Side")
+      debug_assert(got == "batchTabs:{\"op\":\"split\",\"ids\":[" + ids + "],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}", "v2 split: " + got)
+      let mv = press(on, "Move to Space Home")
+      debug_assert(mv == "batchTabs:{\"op\":\"space\",\"ids\":[" + ids + "],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\",\"toSpace\":\"h\"}", "v2 space: " + mv)
     }
     t.dispose()
   })
@@ -910,7 +892,7 @@ test "multi-select V2 menu: when Open Side by Side and Move to Space show, and t
       for l in labels { msel_click(t, l, ui::mod_cmd) }
       let (x, y, _, h) = t.get(view::Role::Button, label=on).rect
       t.right_click(x + 20.0, y + h / 2.0)
-      t.run_for(150.0)
+      t.run_for(500.0)
     }
     let shown = fn(label : String) -> Bool { t.query(view::Role::Button, label=label) is Some(_) }
     // Open Side by Side: two tabs alike only.

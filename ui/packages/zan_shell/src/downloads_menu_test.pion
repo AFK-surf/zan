@@ -47,7 +47,7 @@ fn dm_right(t : ui::Tester, has : String) -> (Double, Double) {
   let at = (x + w * 0.4, y + h / 2.0)
   t.move_to(at.0, at.1)
   t.right_click(at.0, at.1)
-  t.run_for(250.0)
+  t.run_for(500.0)
   at
 }
 
@@ -240,7 +240,7 @@ test "downloads menu: the Menu key opens it on its first row; Escape gives the r
     debug_assert(t.get(view::Role::Button, label=row).focused, "on the row")
     t.move_to(130.0, 40.0)
     t.key(ui::key_code_f10, mods=ui::mod_shift_key)
-    t.run_for(400.0)
+    t.run_for(500.0)
     debug_assert(dm_menu(t) && t.get(view::Role::Button, label="Open").focused, "the menu, on Open: " + t.focus_said())
     t.key(ui::key_escape)
     t.run_for(900.0)
@@ -282,7 +282,7 @@ test "downloads menu: the Library's rows have the same one, the Library staying 
         t.run_for(300.0)
         t.act(view::Role::Button, view::Action::Focus, label="Quarterly Report.pdf, 2.5 MB")
         t.key(ui::key_code_f10, mods=ui::mod_shift_key)
-        t.run_for(250.0)
+        t.run_for(500.0)
         debug_assert(t.get(view::Role::Button, label="Open").focused, label + ": by the keys, on its first row")
         t.key(ui::key_escape)
         t.run_for(250.0)

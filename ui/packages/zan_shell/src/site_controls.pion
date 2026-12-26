@@ -32,32 +32,19 @@ fn site_tile_ground(dark : Bool, hover : Double) -> Int64 {
 
 fn site_controls_toggle(root : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], button : view::View, keys : Bool) -> Unit {
   opener.v = Some((button.id(), keys))
-  if store.snapshot.untracked().popup_capable {
-    if store.context_menu_kind.untracked() == "siteControls" {
-      store.close_context_menu()
-      return
-    }
-    store.extensions_menu_open.set(false)
-    store.library_open.set(false)
-    zan_close_inline_creators(store)
-    boost_close(store)
-    let (bx, by, _, bh) = button.placed_window_now()
-    store.context_menu_anchor_x.set(bx)
-    store.context_menu_anchor_y.set(by + bh)
-    store.select_context_menu("siteControls", "siteControls")
-    store.begin_popup("siteControls", "siteControls", button, root, bx, by + bh, keys)
+  if store.context_menu_kind.untracked() == "siteControls" {
+    store.close_context_menu()
     return
   }
-  let next = !store.extensions_menu_open.untracked()
-  if next {
-    store.library_open.set(false)
-    zan_close_inline_creators(store)
-    store.close_context_menu()
-    boost_close(store)
-    store.extensions_menu_open.set(true)
-  } else {
-    view::transition(fn() { store.extensions_menu_open.set(false) })
-  }
+  store.extensions_menu_open.set(false)
+  store.library_open.set(false)
+  zan_close_inline_creators(store)
+  boost_close(store)
+  let (bx, by, _, bh) = button.placed_window_now()
+  store.context_menu_anchor_x.set(bx)
+  store.context_menu_anchor_y.set(by + bh)
+  store.select_context_menu("siteControls", "siteControls")
+  store.begin_popup("siteControls", "siteControls", button, root, bx, by + bh, keys)
 }
 
 fn site_action_tile(
@@ -524,10 +511,10 @@ fn site_security_words(url : String, level : String) -> String {
   }
 }
 
-/// The foot's word on a host with Site Info V2: its connection's state over the older level (a page whose content
+/// The foot's word: the page's connection state over the older level (a page whose content
 /// is not all secure is Not Secure, as Chromium's address field says it); else as site_security_words.
 fn site_foot_words(url : String, level : String, info : SiteInfo) -> String {
-  let state = if info.v2 { site_connection_state(info.security.state, level) } else { "" }
+  let state = site_connection_state(info.security.state, level)
   if state == "secure" { "Secure" }
   else if state == "warning" || state == "insecure" { "Not Secure" }
   else if state == "internal" { "Internal" }
@@ -696,9 +683,9 @@ fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : s
     let i = store.site.info.get()
     let url = store.active_url.get()
     let open = store.extensions_menu_open.get() || store.context_menu_kind.get() == "siteControls"
-    (open, i.v2, url, url + " " + i.security.state + " " + store.active_security_level.get())
-  }, fn(now : (Bool, Bool, String, String)) -> Unit {
-    site_data_follow(store, now.0, now.1, now.2, now.3)
+    (open, url, url + " " + i.security.state + " " + store.active_security_level.get())
+  }, fn(now : (Bool, String, String)) -> Unit {
+    site_data_follow(store, now.0, now.1, now.2)
   }, at_start=true)
   // (a confirmation whose app or site is gone while the panel stays open is let go, never to come back by itself)
   root.reacts(fn() { store.site.confirm.get() != "" && !site_confirm_shown(store) }, fn(gone : Bool) -> Unit {
@@ -863,14 +850,25 @@ fn build_site_controls_popup_card(
         }, at_start=true)
       } else {
         let entered = ui::ref_new(false)
+        let waited = ui::ref_new(false)
         card.reacts(fn() { (!held_by(), card.focus_within(), root.focus_within()) }, fn(state) {
-          if !state.0 { return }
+          if !state.0 { waited.v = true; return }
           if state.1 { entered.v = true }
           else if !entered.v {
-            if signals::untracked(keys_by) { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }
+            let enter = fn() {
+              if entered.v || !card.alive() || !card.tree.takes_keys(card.id()) { return }
+              if signals::untracked(keys_by) { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }
+            }
+            if waited.v { ui::after(card, 0.0, enter) |> ignore } else { enter() }
           } else if state.2 { close() }
           else if store.context_menu_kind.untracked() == "siteControls" { card.ask_focus(visible=false) |> ignore }
         }, at_start=true)
+        card.reacts(fn() { ui::this_window_focused() && ui::app_focused() }, fn(active) {
+          if !active && !held_by() && !store.popup.presented.untracked() &&
+              store.popup.opening.v is None && !store.popup.closing_open.untracked() {
+            close()
+          }
+        }, at_start=false)
       }
     })
   })

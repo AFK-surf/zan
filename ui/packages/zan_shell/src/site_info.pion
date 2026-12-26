@@ -27,19 +27,17 @@ pub fn SiteSecurity::none() -> SiteSecurity {
   SiteSecurity::{ state: "", summary: "", issuer: "", subject: "", valid_from_ms: 0L, valid_to_ms: 0L, has_certificate: false, is_mixed_content: false }
 }
 
-/// What a host with Site Info V2 (hostCaps.siteInfoV2) says of the page beyond the panel's first rows: its connection,
-/// and the installed app's id and whether the person may uninstall it. An older host (`v2` false) says none of it,
-/// and the panel shows only what it showed before.
+/// What the host says of the page beyond the panel's first rows: its connection,
+/// and the installed app's id and whether the person may uninstall it.
 #derive(Eq)
 pub struct SiteInfo {
-  pub v2 : Bool
   pub security : SiteSecurity
   pub pwa_app_id : String
   pub pwa_can_uninstall : Bool
 }
 
 pub fn SiteInfo::none() -> SiteInfo {
-  SiteInfo::{ v2: false, security: SiteSecurity::none(), pwa_app_id: "", pwa_can_uninstall: false }
+  SiteInfo::{ security: SiteSecurity::none(), pwa_app_id: "", pwa_can_uninstall: false }
 }
 
 let SITE_DATA_IDLE : String = "idle"
@@ -135,9 +133,9 @@ let SITE_DATA_MAX_ASKS : Int = 3
 /// site's data asked once for each opening and site, at most one ask at a time; a failed ask asked again only once the
 /// page is told anew (a navigation committed, its connection known), SITE_DATA_MAX_ASKS times at most; closed, on
 /// another site or on a page with no site data, what was asked is let go and its answer dropped.
-fn site_data_follow(store : SidebarStore, open : Bool, v2 : Bool, url : String, page : String) -> Unit {
+fn site_data_follow(store : SidebarStore, open : Bool, url : String, page : String) -> Unit {
   let st = store.site
-  let key = if open && v2 { site_data_key(url) } else { "" }
+  let key = if open { site_data_key(url) } else { "" }
   let cur = st.data.untracked()
   // (no confirmation outlives the opening or the site it was asked on)
   if !open || key != cur.key { site_confirm_drop(store) }
@@ -165,7 +163,7 @@ fn site_confirm_shown(store : SidebarStore) -> Bool {
   if c == "" { return false }
   if c.starts_with("uninstall:") { return site_pwa_uninstall_asking(store) }
   let d = store.site.data.get()
-  store.site.info.get().v2 && d.origin != "" && c == "clear:" + d.origin && site_data_key(store.active_url.get()) == d.key
+  d.origin != "" && c == "clear:" + d.origin && site_data_key(store.active_url.get()) == d.key
 }
 
 /// A confirmation let go without a word: what it was asked of is gone (the app, the site, the opening).
@@ -397,15 +395,15 @@ fn site_keys_shown(v : view::View) -> Bool {
   visible && id is Some(_)
 }
 
-/// Whether the Connection row shows: a host with Site Info V2 on a page it tells a connection of (not the browser's own).
+/// Whether the Connection row shows: on a page the host tells a connection of (not the browser's own).
 fn site_connection_shown(store : SidebarStore) -> Bool {
   let i = store.site.info.get()
-  i.v2 && i.security.state != "" && i.security.state != "internal"
+  i.security.state != "" && i.security.state != "internal"
 }
 
-/// Whether the Site Data row shows: a host with Site Info V2 on an HTTP(S) page.
+/// Whether the Site Data row shows: on an HTTP(S) page.
 fn site_data_shown(store : SidebarStore) -> Bool {
-  store.site.info.get().v2 && site_data_key(store.active_url.get()) != ""
+  site_data_key(store.active_url.get()) != ""
 }
 
 /// Whether Privacy & Security shows (and the foot, which would say the page's security again, does not).
@@ -520,7 +518,7 @@ fn site_info_room(store : SidebarStore, root_w : Double) -> Double {
 /// then hands the host the app it was asked about.
 fn site_pwa_can_uninstall(store : SidebarStore) -> Bool {
   let i = store.site.info.get()
-  i.v2 && store.active_pwa_state.get() == "installed" && i.pwa_can_uninstall && i.pwa_app_id != ""
+  store.active_pwa_state.get() == "installed" && i.pwa_can_uninstall && i.pwa_app_id != ""
 }
 
 fn site_pwa_uninstall_asking(store : SidebarStore) -> Bool {

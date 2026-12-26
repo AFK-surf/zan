@@ -175,9 +175,7 @@ test "new folder motion: asked for again while its row is still closing, it open
       t.key(ui::key_escape)
       for _ in 0..<frames { t.frame(ms=1000.0 / 60.0) }
       let mut last = nf_y(t, "Tab 1 row")
-      // (from the foot's menu: its presses are none outside the row they open)
-      t.click(view::Role::Button, label="Create New")
-      t.click(view::Role::Button, label="New Folder")
+      zan_open_new_folder(store)
       debug_assert(store.new_folder_open.untracked(), "after \{frames} frames: open")
       for i in 0..<24 {
         t.frame(ms=1000.0 / 60.0)

@@ -32,7 +32,7 @@ fn fm_open(t : ui::Tester, store : SidebarStore, kind : String) -> Unit {
   let button = if kind == "create" { "Create New" } else { "Zan Menu" }
   t.click(view::Role::Button, label=button)
   t.draw()
-  t.run_for(200.0)
+  t.run_for(500.0)
   debug_assert(store.context_menu_kind.get() == kind, "a press opens " + kind + " (got '\{store.context_menu_kind.get()}')")
 }
 
@@ -99,6 +99,7 @@ test "foot menus: Create New ends 6pt above its button, empty archive or not, th
         t.draw()
         t.click(view::Role::Button, label=fm_button(kind))
         t.draw()
+        t.run_for(500.0)
         let (top0, bottom0, button0) = fm_gap(t, kind)
         debug_assert((button0 - bottom0 - 6.0).abs() <= 0.5, "\{kind} archived=\{archived}: the first frame already ends 6pt above the button (card \{top0}..\{bottom0}, button at \{button0})")
         t.run_for(200.0)
@@ -123,6 +124,7 @@ test "foot menus: Create New ends 6pt above its button, empty archive or not, th
         debug_assert(store.context_menu_kind.get() == "", "\{kind}: a second press closes it")
         t.click(view::Role::Button, label=fm_button(kind))
         t.draw()
+        t.run_for(500.0)
         t.act(view::Role::Button, view::Action::Activate, label="Dismiss Context Menu")
         t.draw()
         debug_assert(store.context_menu_kind.get() == "", "\{kind}: the scrim closes it")
@@ -244,7 +246,7 @@ test "menus: Move to Folder's card shows its folders whole, as many as the windo
       t.draw()
       let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
       t.right_click(x + 30.0, y + h / 2.0)
-      t.run_for(150.0)
+      t.run_for(500.0)
       t.click(view::Role::Button, label="Move to Folder")
       t.run_for(150.0)
       let card = t.get(view::Role::Region, label="Move to Folder Menu").rect

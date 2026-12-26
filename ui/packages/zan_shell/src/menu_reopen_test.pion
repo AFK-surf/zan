@@ -239,7 +239,7 @@ test "consecutive right clicks: Site Controls open, a right click on a tab close
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
     t.run_for(200.0)
     si_open(t)
-    debug_assert(store.extensions_menu_open.untracked(), "Site Controls open")
+    debug_assert(store.context_menu_kind.untracked() == "siteControls", "Site Controls open")
     let panel = t.get(.Dialog, label="Site Controls").rect
     let (x, y, w, h) = t.get(view::Role::Button, label="Mail").rect
     // (a point on the row the panel does not cover)
@@ -247,8 +247,8 @@ test "consecutive right clicks: Site Controls open, a right click on a tab close
     let px = if py > panel.1 && py < panel.1 + panel.3 && x + 20.0 >= panel.0 { panel.0 - 4.0 } else { x + 20.0 }
     debug_assert(px > x && px < x + w, "a point of the row out of the panel")
     t.right_click(px, py)
-    t.run_for(300.0)
-    debug_assert(!store.extensions_menu_open.untracked(), "Site Controls closed")
+    t.run_for(500.0)
+    debug_assert(store.context_menu_kind.untracked() != "siteControls", "Site Controls closed")
     debug_assert(mr_menu(store) == "tab:1", "the tab's menu at once: " + mr_menu(store))
     t.dispose()
   })

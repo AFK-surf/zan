@@ -87,7 +87,9 @@ def check_receipts(reviewed, observed, platform=None):
 # - `overlayGlassRegion`: on macOS hosts with `overlayGlassV1`, opening/closing an overlay (Settings or MRU Switcher)
 #   updates or releases its behind-window glass region (mru_switcher_surface.pion); Windows and static fixtures do not
 #   send it.
-TRANSIENT_PLUMBING = {"setSidebarTransientOpen", "overlayGlassRegion"}
+# - `popupGeometry`: opening a sidebar menu/popover asks the host for native popup geometry before `popupOpen`
+#   (popup_client.pion); popup sizing plumbing, not a user action.
+TRANSIENT_PLUMBING = {"setSidebarTransientOpen", "overlayGlassRegion", "popupGeometry"}
 
 
 def direct_methods(rows, surface):

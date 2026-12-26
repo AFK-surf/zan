@@ -43,70 +43,15 @@ test "Settings About includes Onboarding Replay button when hostCaps.welcomeOver
   })
 }
 
-test "Settings About hides Onboarding Replay row on legacy hosts without hostCaps.welcomeOverlayV1" {
-  with_zan_test_globals(fn() {
-    let calls : Array[String] = []
-    let store = SidebarStore::new(19903, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-    t.draw()
-
-    // Legacy host snapshot omitting hostCaps entirely.
-    store.apply_snapshot(parse_snapshot_json(onboarding_snapshot(false, "settings", ov_scope="about")))
-    t.run_for(300.0)
-    t.draw()
-    debug_assert(!store.welcome_overlay_v1.untracked(), "missing hostCaps must default welcome_overlay_v1 to false")
-    debug_assert(t.find("Onboarding") is None, "legacy host without hostCaps must hide Onboarding row")
-    debug_assert(t.query(view::Role::Button, label="Replay") is None, "legacy host without hostCaps must hide Replay button")
-
-    // Snapshot with hostCaps.welcomeOverlayV1 explicitly false.
-    store.apply_snapshot(parse_snapshot_json(onboarding_snapshot(
-      false,
-      "settings",
-      ov_scope="about",
-      seq=2,
-      extra=",\"hostCaps\":{\"welcomeOverlayV1\":false}",
-    )))
-    t.run_for(300.0)
-    t.draw()
-    debug_assert(!store.welcome_overlay_v1.untracked(), "welcomeOverlayV1=false must keep welcome_overlay_v1 false")
-    debug_assert(t.find("Onboarding") is None, "welcomeOverlayV1=false must hide Onboarding row")
-    debug_assert(t.query(view::Role::Button, label="Replay") is None, "welcomeOverlayV1=false must hide Replay button")
-
-    t.dispose()
-  })
-}
-
 fn onboarding_filter_settings(t : ui::Tester, q : String) -> Unit {
   t.act(view::Role::TextField, view::Action::SetText(q), label="Filter Settings")
   t.run_for(250.0)
   t.draw()
 }
 
-test "Settings About search gates Onboarding/Replay on hostCaps.welcomeOverlayV1 without empty-state mismatch" {
+test "Settings About search matches Onboarding/Replay without empty-state mismatch" {
   with_zan_test_globals(fn() {
-    // 1. Legacy host (missing hostCaps and welcomeOverlayV1=false):
-    //    searching "Replay" / "onboarding" hides Software Update card and shows empty state.
-    for extra in ["", ",\"hostCaps\":{\"welcomeOverlayV1\":false}"] {
-      let calls : Array[String] = []
-      let store = SidebarStore::new(19904, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
-      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-      t.draw()
-      store.apply_snapshot(parse_snapshot_json(onboarding_snapshot(false, "settings", ov_scope="about", extra=extra)))
-      t.run_for(300.0)
-      t.draw()
-
-      for q in ["Replay", "onboarding"] {
-        onboarding_filter_settings(t, q)
-        debug_assert(t.find("Software Update") is None, "legacy host (`\{extra}`) query `\{q}` must not render Software Update card")
-        debug_assert(t.find("Onboarding") is None, "legacy host (`\{extra}`) query `\{q}` must not render Onboarding row")
-        debug_assert(t.query(view::Role::Button, label="Replay") is None, "legacy host (`\{extra}`) query `\{q}` must not render Replay button")
-        debug_assert(t.find("No matching settings in this section") is Some(_), "legacy host (`\{extra}`) query `\{q}` must show empty state")
-      }
-      t.dispose()
-    }
-
-    // 2. New host (welcomeOverlayV1=true):
-    //    searching "Replay" / "onboarding" renders Software Update card + Onboarding/Replay row and no empty state.
+    // Searching "Replay" / "onboarding" renders Software Update card + Onboarding/Replay row and no empty state.
     let calls : Array[String] = []
     let store = SidebarStore::new(19905, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
@@ -115,17 +60,16 @@ test "Settings About search gates Onboarding/Replay on hostCaps.welcomeOverlayV1
       false,
       "settings",
       ov_scope="about",
-      extra=",\"hostCaps\":{\"welcomeOverlayV1\":true}",
     )))
     t.run_for(300.0)
     t.draw()
 
     for q in ["Replay", "onboarding"] {
       onboarding_filter_settings(t, q)
-      debug_assert(t.find("Software Update") is Some(_), "new host query `\{q}` must render Software Update card")
-      debug_assert(t.find("Onboarding") is Some(_), "new host query `\{q}` must render Onboarding row")
-      debug_assert(t.query(view::Role::Button, label="Replay") is Some(_), "new host query `\{q}` must render Replay button")
-      debug_assert(t.find("No matching settings in this section") is None, "new host query `\{q}` must not show empty state")
+      debug_assert(t.find("Software Update") is Some(_), "query `\{q}` must render Software Update card")
+      debug_assert(t.find("Onboarding") is Some(_), "query `\{q}` must render Onboarding row")
+      debug_assert(t.query(view::Role::Button, label="Replay") is Some(_), "query `\{q}` must render Replay button")
+      debug_assert(t.find("No matching settings in this section") is None, "query `\{q}` must not show empty state")
     }
     t.dispose()
   })

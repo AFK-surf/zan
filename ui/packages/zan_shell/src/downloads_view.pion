@@ -503,7 +503,7 @@ fn zan_dl_peek(root : view::View, store : SidebarStore, menu : DownloadMenu) -> 
     // (never over a menu, the Library, Site Controls or a Boost: what the pointer or the keys opened over the sidebar)
     hc.trigger(b, disabled=fn() {
       store.downloads.get().items.length() == 0 || other_menu() || store.library_open.get() ||
-      store.extensions_menu_open.get() || store.boost_open.get()
+      store.extensions_menu_open.get()
     })
     b.reacts(fn() { store.downloads_left.get() }, at_start=false, fn(_) { hc.close() })
   }, fn() { veil.get() })

@@ -33,6 +33,7 @@ test "Free follow: normal tab ghost moves 1:1 horizontally with pointer while ke
       [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")],
       active=1,
       host_back=false,
+      include_drag=true,
     )
     // Legacy/in-sidebar drag (external disabled so ghost stays visible across horizontal motion).
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
@@ -80,8 +81,8 @@ test "Cross-boundary handover: strictly one visible copy with < 1pt rect parity,
       [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")],
       active=1,
       host_back=false,
+      include_drag=true,
     )
-    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
     t.run_for(120.0)
 
@@ -244,7 +245,6 @@ test "Free follow legacy host without cardShown fails open cleanly" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false)
-    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
     // Simulate older host: rejects "prepare" with invalid_phase (ignored silently).
     st.track_invoke(801L, "tabDragUpdate")
     st.handle_invoke_reply(801L, false, "\"invalid_phase\"")
@@ -268,8 +268,7 @@ test "Free follow legacy host without cardShown fails open cleanly" {
 test "Prewarm cancel: horizontal >= 4pt without overflow sends cancel on in-sidebar drop and Escape" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
-    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")], active=1, host_back=false)
-    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")], active=1, host_back=false, include_drag=true)
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
     t.run_for(120.0)
     let drag_calls = fn() -> Array[String] {
@@ -312,8 +311,7 @@ test "Prewarm cancel: horizontal >= 4pt without overflow sends cancel on in-side
 test "Stationary handover ack: crossing edge and stopping still hides sidebar ghost once card presents" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
-    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")], active=1, host_back=false)
-    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")], active=1, host_back=false, include_drag=true)
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
     t.run_for(120.0)
     let drag_calls = fn() -> Array[String] {

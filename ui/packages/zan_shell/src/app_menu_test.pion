@@ -66,7 +66,7 @@ test "app menu: Windows top row opens it below the button, every row reaches the
       let (label, sub, want) = row
       t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
       t.draw()
-      t.run_for(200.0)
+      t.run_for(500.0)
       debug_assert(store.context_menu_kind.get() == "app", "button opens the app menu (" + label + ")")
       if sub {
         // (More Tools opens its cascading submenu card beside the main menu: no host call, main menu stays visible)
@@ -90,7 +90,7 @@ test "app menu: Windows top row opens it below the button, every row reaches the
     // Shown below the button, inside the window, with its shortcuts; and it passes the UI gates.
     t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     let mut saw_new_tab_keys = false
     let mut menu_top = -1.0
     for w in t.drawn_words_found() {
@@ -114,7 +114,7 @@ test "app menu: Windows top row opens it below the button, every row reaches the
     store.has_host_dark_mode.set(true)
     store.dark_mode.set(true)
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(t.contrast_faults().length() == 0, "app menu dark contrast: " + t.contrast_faults().join("; "))
     lg::assert_apple_ui(t, label="app menu dark")
 
@@ -125,6 +125,7 @@ test "app menu: Windows top row opens it below the button, every row reaches the
     debug_assert(calls.contains("executeCommand:{\"command\":\"openHistory\"}"), "History by its action: " + calls.join(","))
     t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
     t.draw()
+    t.run_for(500.0)
 
     // Clicking the button again (a real pointer click), Escape, and the scrim each close it.
     t.click(view::Role::Button, label="Zan Menu")
@@ -137,6 +138,7 @@ test "app menu: Windows top row opens it below the button, every row reaches the
     debug_assert(store.context_menu_kind.get() == "", "Escape closes")
     t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
     t.draw()
+    t.run_for(500.0)
     t.act(view::Role::Button, view::Action::Activate, label="Dismiss Context Menu")
     t.draw()
     debug_assert(store.context_menu_kind.get() == "", "scrim closes")
@@ -145,7 +147,7 @@ test "app menu: Windows top row opens it below the button, every row reaches the
     t.resize(240.0, 300.0)
     t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="app menu 240x300")
     debug_assert(t.scroll_faults().length() == 0, "short window: " + t.scroll_faults().join("; "))
     // Even there the menu hangs under its button: a second click on the button closes it and runs nothing.
@@ -166,11 +168,11 @@ test "app menu: keys stay in it (arrows move along its rows, Enter runs one, Esc
     store.apply_snapshot(am_snapshot())
     t.draw()
 
-    // Arrow Down twice from the first row (New Tab -> Reopen Closed Tab -> Find in Page), Enter: the third action runs, not what lies under the menu.
+    // Arrow Down three times from the first row (New Tab -> Reopen Closed Tab -> Zoom -> Find in Page), Enter: the action runs, not what lies under the menu.
     t.key(ui::key_tab)
     t.key(ui::key_code_enter)
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.key(ui::key_code_down)
     t.key(ui::key_code_down)
     t.draw()
@@ -184,7 +186,7 @@ test "app menu: keys stay in it (arrows move along its rows, Enter runs one, Esc
     // Tab leaves the menu closed behind it: Enter after it cannot act with the menu still open.
     t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.key(ui::key_code_down)
     t.key(ui::key_tab)
     t.draw()
@@ -193,7 +195,7 @@ test "app menu: keys stay in it (arrows move along its rows, Enter runs one, Esc
     // Escape from inside closes it.
     t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.key(ui::key_code_down)
     t.key(ui::key_escape)
     t.draw()
@@ -201,7 +203,7 @@ test "app menu: keys stay in it (arrows move along its rows, Enter runs one, Esc
     // The focus is back on the button that opened it: Enter opens it again.
     t.key(ui::key_code_enter)
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(store.context_menu_kind.get() == "app", "after Escape the focus is on the menu button again (Enter reopens)")
     debug_assert(!calls.contains("toggleSidebar:{}"), "and on nothing else")
     t.key(ui::key_escape)
@@ -213,7 +215,7 @@ test "app menu: keys stay in it (arrows move along its rows, Enter runs one, Esc
     t.draw()
     t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(!store.new_folder_open.get(), "the New Folder creator closes under the menu")
     t.type_text("abc")
     t.draw()
@@ -236,13 +238,13 @@ test "app menu: opened from cold by the keyboard alone (Tab to its button, Enter
       calls.clear()
       t.key(ui::key_code_enter)
       t.draw()
-      t.run_for(200.0)
+      t.run_for(500.0)
       debug_assert(store.context_menu_kind.get() == "app", "Tab, Enter opens the app menu")
       debug_assert(!calls.contains("toggleSidebar:{}"), "Tab landed on the app menu button, not the toggle: " + calls.join(","))
       t
     }
 
-    // Down ×2, Enter: the third row (Find in Page).
+    // Down ×2, Enter: Find in Page.
     let t1 = fresh()
     t1.key(ui::key_code_down)
     t1.key(ui::key_code_down)
@@ -371,7 +373,7 @@ test "app menu: rows keep their inset, group rules run edge to edge, and keyboar
     t.key(ui::key_tab)
     t.key(ui::key_code_enter)
     t.draw()
-    t.run_for(200.0)
+    t.run_for(500.0)
     let item = fn(label : String) { t.get(view::Role::MenuItem, label=label).rect }
     let (cx, cy, cw, ch) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
     let (x, y, w, _) = item("Open a New Tab")
@@ -398,7 +400,7 @@ test "app menu: rows keep their inset, group rules run edge to edge, and keyboar
       store.has_host_dark_mode.set(true)
       store.dark_mode.set(dark)
       t.draw()
-      t.run_for(200.0)
+      t.run_for(500.0)
       for label in ["Open a New Tab", "Reopen Closed Tab"] {
         if label == "Reopen Closed Tab" { t.key(ui::key_code_down); t.draw() }
         let (fx, fy, fw, fh) = item(label)
@@ -445,10 +447,11 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
         if kind == "tab" {
           let (x,y,_,h) = t.get(view::Role::Button, label="Alpha").rect
           t.right_click(x + 4.0, y + h/2.0)
+          t.run_for(500.0)
         } else {
           t.click(view::Role::Button, label=button)
         }
-        t.run_for(200.0)
+        t.run_for(500.0)
         debug_assert(store.context_menu_kind.get() == kind, "pointer opens " + kind)
       }
       let role = if kind == "app" { view::Role::MenuItem } else { view::Role::Button }
@@ -481,13 +484,13 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
       check(false, false, "open")
       let (x,y,w,h) = row().rect
       t.move_to(x + w/2.0, y + h/2.0)
-      t.run_for(200.0)
+      t.run_for(500.0)
       check(true, false, "hover")
       t.move_to(0.0, 0.0)
-      t.run_for(200.0)
+      t.run_for(500.0)
       check(false, false, "leave")
       t.key(ui::key_code_down)
-      t.run_for(200.0)
+      t.run_for(500.0)
       check(true, true, "Down")
       t.key(ui::key_escape)
       t.draw()
@@ -498,7 +501,7 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
       debug_assert(!tree.focused_now().1, "pointer Escape returns without a ring")
       open_pointer()
       t.key(ui::key_code_up)
-      t.run_for(200.0)
+      t.run_for(500.0)
       let last = if kind == "app" { "Settings" } else if kind == "tab" { "Reopen Closed Tab" } else { "Space S11" }
       debug_assert(t.get(role, label=last, within=t.get(view::Role::Region, label="Sidebar Context Menu")).focused, "Up reaches " + last)
       calls.clear()
@@ -508,7 +511,7 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
       debug_assert(calls.contains(last_command) && store.context_menu_kind.get() == "", "Enter runs " + last)
       open_pointer()
       t.key(ui::key_tab)
-      t.run_for(200.0)
+      t.run_for(500.0)
       check(true, true, "Tab")
       calls.clear()
       t.key(ui::key_code_enter)
@@ -524,7 +527,7 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
       if kind == "tab" {
         for navigate in [false, true] {
           t.key(ui::key_code_f10, mods=ui::mod_shift_key)
-          t.run_for(200.0)
+          t.run_for(500.0)
           check(false, false, "Shift+F10")
           if navigate { t.key(ui::key_code_down); t.draw() }
           t.key(ui::key_escape)
@@ -532,13 +535,13 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
           debug_assert(store.context_menu_kind.get() == "" && t.get(view::Role::Button, label=trigger).focused, "Shift+F10 then Escape returns to Alpha")
         }
         t.key(ui::key_code_f10, mods=ui::mod_shift_key)
-        t.run_for(200.0)
+        t.run_for(500.0)
         check(false, false, "Shift+F10")
         t.key(ui::key_code_down)
       } else {
         t.key(ui::key_code_enter)
       }
-      t.run_for(200.0)
+      t.run_for(500.0)
       check(true, true, "keyboard open or first arrow")
       t.dispose()
     }
@@ -573,7 +576,7 @@ test "sidebar menus: exit destinations and the next Enter match the baseline" {
         let (path, expected_focus, expected_menu, after_enter, expected_call) = expected
         let stage = kind + " " + path
         let calls : Array[String] = []
-        let store = SidebarStore::new(5107, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+        let store = SidebarStore::new(5107, fn(m, p) { if m != "popupGeometry" && m != "popupOpen" && m != "popupClose" && m != "setSidebarTransientOpen" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
         let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
         store.apply_snapshot(sidebar_menu_test_snapshot())
         t.draw()
@@ -589,6 +592,7 @@ test "sidebar menus: exit destinations and the next Enter match the baseline" {
           if kind == "tab" {
             let (x, y, _, h) = t.get(view::Role::Button, label=trigger).rect
             t.right_click(x + 4.0, y + h/2.0)
+            t.run_for(500.0)
           } else { t.click(view::Role::Button, label=trigger) }
         } else {
           for _i in 0..<40 {
@@ -599,7 +603,7 @@ test "sidebar menus: exit destinations and the next Enter match the baseline" {
           debug_assert(focused() == trigger, "Tab reaches " + trigger)
           if kind == "tab" { t.key(ui::key_code_f10, mods=ui::mod_shift_key) } else { t.key(ui::key_enter) }
         }
-        t.run_for(200.0)
+        t.run_for(500.0)
         debug_assert(store.context_menu_kind.get() == kind, "opens " + kind)
         let node = fn(parent : view::View, label : String) -> view::View {
           for n in tree.said_order() {
@@ -638,7 +642,7 @@ test "sidebar menus: exit destinations and the next Enter match the baseline" {
         } else {
           t.key(ui::key_escape)
         }
-        t.run_for(200.0)
+        t.run_for(500.0)
         debug_assert(focused() == expected_focus, stage + ": focus should be " + expected_focus + ", got " + focused())
         debug_assert(store.context_menu_kind.get() == expected_menu, stage + ": open menu should be " + expected_menu)
         if path == "select" || path == "pointer select" {
@@ -646,7 +650,7 @@ test "sidebar menus: exit destinations and the next Enter match the baseline" {
         }
         calls.clear()
         t.key(ui::key_enter)
-        t.run_for(200.0)
+        t.run_for(500.0)
         debug_assert(store.context_menu_kind.get() == after_enter && calls.join("|") == expected_call, stage + ": Enter menu/command mismatch")
         t.dispose()
       }
@@ -746,10 +750,10 @@ test "app menu: More Tools cascades beside main menu (no back row); ← and Esca
 
     // 1. By the pointer: clicking More Tools opens the cascading submenu beside main menu with no back row.
     t.click(view::Role::Button, label="Zan Menu")
-    t.run_for(200.0)
+    t.run_for(500.0)
     calls.clear()
     t.click(view::Role::MenuItem, label="More Tools")
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(cascaded() && store.context_menu_kind.get() == "app", "pointer: More Tools cascades beside main menu")
     debug_assert(calls.length() == 0, "More Tools is the menu's own: no host call (" + calls.join(",") + ")")
     debug_assert(!focused().1, "pointer: no focus shown on submenu (" + focused().0 + ")")
@@ -760,7 +764,7 @@ test "app menu: More Tools cascades beside main menu (no back row); ← and Esca
     am_assert_rules(t, "More Tools", region="More Tools Menu")
     // First Escape closes only More Tools and focuses More Tools row; Down then reaches Settings.
     t.key(ui::key_escape)
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(main_only() && store.context_menu_kind.get() == "app", "Escape closes only More Tools submenu")
     debug_assert(focused() == ("More Tools", true), "Escape from More Tools focuses More Tools (" + focused().0 + ")")
     t.key(ui::key_code_down)
@@ -777,23 +781,23 @@ test "app menu: More Tools cascades beside main menu (no back row); ← and Esca
       t.draw()
     }
     t.key(ui::key_code_enter)
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.key(ui::key_code_up)
     t.key(ui::key_code_up)
     t.draw()
     debug_assert(focused() == ("More Tools", true), "Up, Up reaches More Tools (" + focused().0 + ")")
     t.key(ui::key_code_right)
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(cascaded() && focused() == ("Show Top Toolbar", true), "→ opens More Tools beside main menu, focus shown on its first tool (" + focused().0 + ")")
     t.key(ui::key_code_left)
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(main_only() && focused() == ("More Tools", true), "← closes submenu onto More Tools, shown (" + focused().0 + ")")
     t.key(ui::key_code_enter)
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(cascaded() && focused() == ("Show Top Toolbar", true), "Enter opens More Tools too (" + focused().0 + ")")
     t.key(ui::key_code_down)
     t.key(ui::key_escape)
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(main_only() && store.context_menu_kind.get() == "app" && focused() == ("More Tools", true), "Escape closes submenu only (" + focused().0 + ")")
     t.key(ui::key_escape)
     t.draw()
@@ -801,21 +805,21 @@ test "app menu: More Tools cascades beside main menu (no back row); ← and Esca
 
     // 3. Opened again it starts with submenu closed.
     t.key(ui::key_code_enter)
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.key(ui::key_code_up)
     t.key(ui::key_code_up)
     t.key(ui::key_code_right)
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(cascaded(), "More Tools open before closing")
     t.click(view::Role::Button, label="Zan Menu")
     t.draw()
     debug_assert(store.context_menu_kind.get() == "", "the button closes it from More Tools")
     t.click(view::Role::Button, label="Zan Menu")
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(main_only(), "opened again: submenu closed")
     // (Tab out of More Tools closes the menu)
     t.click(view::Role::MenuItem, label="More Tools")
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.key(ui::key_code_down)
     t.key(ui::key_tab)
     t.draw()
@@ -825,9 +829,9 @@ test "app menu: More Tools cascades beside main menu (no back row); ← and Esca
     store.apply_snapshot(am_snapshot_with("\"topToolbarVisible\":true,"))
     t.draw()
     t.click(view::Role::Button, label="Zan Menu")
-    t.run_for(200.0)
+    t.run_for(500.0)
     t.click(view::Role::MenuItem, label="More Tools")
-    t.run_for(200.0)
+    t.run_for(500.0)
     calls.clear()
     t.click(view::Role::MenuItem, label="Hide Top Toolbar")
     t.draw()
@@ -853,7 +857,7 @@ test "app menu: a private window's More Tools has no Bookmarks or Import, and no
           store.has_host_dark_mode.set(true)
           store.dark_mode.set(dark)
           t.draw()
-          t.run_for(200.0)
+          t.run_for(500.0)
           // (the button's dot: 6pt, in its top right corner, only while an update is ready)
           let (bx, by, bw, bh) = t.get(view::Role::Button, label="Zan Menu").rect
           let mut dots = 0
@@ -889,7 +893,7 @@ test "app menu: a private window's More Tools has no Bookmarks or Import, and no
             }
           }
           t.click(view::Role::Button, label="Zan Menu")
-          t.run_for(200.0)
+          t.run_for(500.0)
           debug_assert(store.context_menu_kind.get() == "app", tag + ": the dot takes no press from its button")
           let seq = am_rules_sequence(t)
           debug_assert(seq.starts_with(if ready { "Restart to Update / | / Open a New Tab" } else { "Open a New Tab" }), tag + ": the menu's top: " + seq)
@@ -902,7 +906,7 @@ test "app menu: a private window's More Tools has no Bookmarks or Import, and no
           menu_apple_ui(tag + " menu")
           debug_assert(t.scroll_faults().length() == 0, tag + " menu: " + t.scroll_faults().join("; "))
           t.click(view::Role::MenuItem, label="More Tools")
-          t.run_for(200.0)
+          t.run_for(500.0)
           for label in ["Bookmarks", "Import Browser Data…"] {
             debug_assert((t.query(view::Role::MenuItem, label=label) is Some(_)) == !otr, tag + ": " + label + " shown=\{!otr}")
           }
@@ -921,7 +925,7 @@ test "app menu: a private window's More Tools has no Bookmarks or Import, and no
           debug_assert(ly + lh <= cy + ch, tag + ": More Tools' last row inside the submenu card")
           if ready {
             t.key(ui::key_escape)
-            t.run_for(200.0)
+            t.run_for(500.0)
             calls.clear()
             t.click(view::Role::MenuItem, label="Restart to Update")
             t.draw()
@@ -983,7 +987,7 @@ test "app menu: cascading popup hover, aim triangle, adjacent-row close, right-e
         t.run_for(50.0)
       }
     }
-    t.run_for(200.0)
+    t.run_for(500.0)
     sync_host(false)
     let main_before = t.get(view::Role::Region, label="Sidebar Context Menu").rect
     let screen_main_x0 = cur_bounds.v.x.to_double() + main_before.0
@@ -1152,7 +1156,7 @@ test "app menu native popup: Escape closes submenu first, Tab/Shift+Tab dismiss,
         t.run_for(50.0)
       }
     }
-    t.run_for(200.0)
+    t.run_for(500.0)
     sync_host()
     let bounds_a = cur_bounds.v
 
@@ -1163,7 +1167,7 @@ test "app menu native popup: Escape closes submenu first, Tab/Shift+Tab dismiss,
     t.run_for(80.0)
     // Move onto the divider gap between Extensions and More Tools (no MenuItem pointer handler there).
     t.move_to(mx + mw * 0.5, (ey + eh + my) * 0.5)
-    t.run_for(200.0)
+    t.run_for(500.0)
     debug_assert(t.query(view::Role::Region, label="More Tools Menu") is None, "moving onto divider cancels 150ms open timer")
 
     // 2. P2-1: Hover opens More Tools, then moving keyboard focus onto More Tools and pressing Right (and Enter)
@@ -1186,7 +1190,7 @@ test "app menu native popup: Escape closes submenu first, Tab/Shift+Tab dismiss,
     }
     calls.clear()
     t.move_to(mx + mw * 0.5, my + mh * 0.5)
-    t.run_for(200.0)
+    t.run_for(500.0)
     guard first_update_bounds() is Some(first_sub_bounds) else { panic("expected first popupUpdate on More Tools open") }
     sync_host()
     debug_assert(t.query(view::Role::Region, label="More Tools Menu") is Some(_), "hover opened More Tools")
@@ -1222,7 +1226,7 @@ test "app menu native popup: Escape closes submenu first, Tab/Shift+Tab dismiss,
 
     // Re-open via hover, then press Enter on focused More Tools -> focuses Show Top Toolbar.
     t.move_to(mx + mw * 0.5 + 4.0, my + mh * 0.5)
-    t.run_for(200.0)
+    t.run_for(500.0)
     sync_host()
     debug_assert(t.query(view::Role::Region, label="More Tools Menu") is Some(_), "hover re-opened More Tools")
     debug_assert(t.get(view::Role::MenuItem, label="More Tools").focused, "focus still on More Tools: " + t.focus_said())
@@ -1277,7 +1281,7 @@ test "app menu native popup: Escape closes submenu first, Tab/Shift+Tab dismiss,
     // pressing Enter still uses press_by_now()==MenuBy::Keys and immediately moves visible focus to Show Top Toolbar.
     guard tree.focused_now().0 is Some(more_nid) && tree.view_of(more_nid) is Some(more_v) else { panic("expected More Tools focused") }
     t.move_to(mx + mw * 0.5 + 8.0, my + mh * 0.5)
-    t.run_for(200.0)
+    t.run_for(500.0)
     sync_host()
     debug_assert(t.query(view::Role::Region, label="More Tools Menu") is Some(_), "hover opened More Tools for hidden-focus Enter check")
     more_v.ask_focus(visible=false) |> ignore
@@ -1299,7 +1303,7 @@ test "app menu native popup: reused overlay root preserves Tab/Shift+Tab across 
 
     // 1. Open Omnibox on this overlay root and verify Tab / Shift+Tab cycle suggestions.
     store.apply_snapshot(parse_snapshot_json(base_prefix + "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"))
-    t.run_for(200.0)
+    t.run_for(500.0)
     let req1 = store.omnibox_req_seq.v
     store.omnibox_result_seq.set(req1)
     store.omnibox_result_query.set("")
@@ -1327,7 +1331,7 @@ test "app menu native popup: reused overlay root preserves Tab/Shift+Tab across 
     let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":12,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
     t.resize(bounds.w.to_double(), bounds.h.to_double())
     store.apply_snapshot(parse_snapshot_json(base_prefix + "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":12,\"popup\":" + packet + "}}"))
-    t.run_for(200.0)
+    t.run_for(500.0)
     calls.clear()
     t.key(ui::key_tab)
     debug_assert(calls.length() == 1 && calls[0].0 == "popupClose" && calls[0].1.contains("\"reason\":\"outside\""),
@@ -1344,7 +1348,7 @@ test "app menu native popup: reused overlay root preserves Tab/Shift+Tab across 
     t.resize(920.0, 720.0)
     t.run_for(100.0)
     store.apply_snapshot(parse_snapshot_json(base_prefix + "\"overlay\":{\"open\":true,\"seq\":14,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"))
-    t.run_for(200.0)
+    t.run_for(500.0)
     let req2 = store.omnibox_req_seq.v
     store.omnibox_result_seq.set(req2)
     store.omnibox_result_query.set("")
@@ -1376,7 +1380,7 @@ test "app menu: the update dot follows the Space's own appearance (a dark Space 
       store.has_host_dark_mode.set(true)
       store.dark_mode.set(sys_dark)
       t.draw()
-      t.run_for(200.0)
+      t.run_for(500.0)
       let space_dark = mode == "dark"
       let (bx, by, bw, _) = t.get(view::Role::Button, label="Zan Menu").rect
       let mut ink = 0L

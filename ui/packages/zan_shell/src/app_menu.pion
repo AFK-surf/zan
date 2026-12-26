@@ -198,10 +198,11 @@ fn build_app_menu_cards(
                     was_inside.v = true
                   } else if !was_inside.v {
                     // (once all that changed with it has: a menu closed as it waited is on its way out by then, its opener's the keys)
-                    signals::after_flush(fn() {
+                    let enter = fn() {
                       if was_inside.v || !panel.alive() || !panel.tree.takes_keys(panel.id()) { return }
                       if signals::untracked(keys_by) { menu.focus_first() |> ignore } else { panel.ask_focus(visible=false) |> ignore }
-                    })
+                    }
+                    if let_go.v { ui::after(panel, 0.0, enter) |> ignore } else { signals::after_flush(enter) }
                   } else if somewhere && kind_by() == "app" {
                     dismiss(false)
                   }

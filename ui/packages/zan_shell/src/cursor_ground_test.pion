@@ -85,7 +85,7 @@ test "Site Controls cursor: arrow on card ground, buttons, and outside scrim; in
     debug_assert(t.cursor() == view::Cursor::Arrow, "Site Controls card ground cursor must be Arrow, got " + t.cursor().to_string())
     t.tap(px + 2.0, py + 2.0)
     t.run_for(200.0)
-    debug_assert(store.extensions_menu_open.get() && t.query(view::Role::Dialog, label="Site Controls") is Some(_), "Clicking Site Controls card ground must not dismiss panel")
+    debug_assert(store.context_menu_kind.get() == "siteControls" && t.query(view::Role::Dialog, label="Site Controls") is Some(_), "Clicking Site Controls card ground must not dismiss panel")
 
     // 2. Action button inside Site Controls -> Arrow (native desktop control default since invar@15c627e5).
     let (bx, by, bw, bh) = t.get(view::Role::Button, label="Add Favorite", within=panel).rect
@@ -97,7 +97,7 @@ test "Site Controls cursor: arrow on card ground, buttons, and outside scrim; in
     debug_assert(t.cursor() == view::Cursor::Arrow, "Site Controls outside scrim cursor must be Arrow, got " + t.cursor().to_string())
     t.tap(10.0, 560.0)
     t.run_for(250.0)
-    debug_assert(!store.extensions_menu_open.get() && t.query(view::Role::Dialog, label="Site Controls") is None, "Clicking outside Site Controls scrim must dismiss panel")
+    debug_assert(store.context_menu_kind.get() != "siteControls" && t.query(view::Role::Dialog, label="Site Controls") is None, "Clicking outside Site Controls scrim must dismiss panel")
     t.dispose()
   })
 }
@@ -111,7 +111,7 @@ test "Sidebar Context Menu cursor: arrow on card padding, menu items, and outsid
 
     let (tx, ty, _, th) = t.get(view::Role::Button, label="Notes").rect
     t.right_click(tx + 42.0, ty + th / 2.0)
-    t.run_for(200.0)
+    t.run_for(500.0)
 
     let (cx, cy, _, _) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
     // 1. Card inner padding (8pt) -> Arrow, and clicking does not dismiss menu.

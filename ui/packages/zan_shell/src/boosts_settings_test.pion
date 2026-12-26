@@ -208,15 +208,13 @@ test "Settings Boosts: no Boosts yet; the card's All Boosts opens Settings on th
     t.dispose()
     let side : Array[(String, String)] = []
     let store = SidebarStore::new(19731, fn(m, p) { side.push((m, p)) }, fn(_, _, _, _) { () })
-    let ts = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=300.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
-    store.apply_snapshot(boost_fixture("https://docs.example.com/", bs_boosts(boost_docs_json)))
-    ts.run_for(250.0)
-    boost_open(store, "all")
+    let ts = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=300.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    store.apply_snapshot(boost_fixture("https://docs.example.com/", bs_boosts(boost_docs_json) + ",\"overlay\":{\"open\":true,\"intent\":\"boost\",\"scope\":\"boosts\",\"seq\":1}"))
     ts.run_for(300.0)
     lg::assert_apple_ui(ts, label="boost-all-manage")
     ts.click(.Button, label="Manage Boosts in Settings")
     ts.run_for(300.0)
-    debug_assert(!store.boost_open.get() && zan_settings_page_ask.get().0 == "w1" && zan_settings_page_ask.get().2 && boost_calls_with(side, "openCommandOverlay") == ["{\"intent\":\"settings\",\"scope\":\"all\"}"], "the card goes, Settings asked for on Boosts")
+    debug_assert(zan_settings_page_ask.get().0 == "w1" && zan_settings_page_ask.get().2 && boost_calls_with(side, "openCommandOverlay") == ["{\"intent\":\"settings\",\"scope\":\"all\"}"], "Settings asked for on Boosts")
     ts.dispose()
   })
 }

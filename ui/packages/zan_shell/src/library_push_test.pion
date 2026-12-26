@@ -80,7 +80,7 @@ test "Library push: never past what leaves 56pt of the page in the window; none 
     debug_assert(lib_push_calls(none).length() == 0 && tight.library_push.get() == 0, "no room, no push: " + none.join(" "))
     t2.dispose()
 
-    for case in [("wide", 440.0, true, "pinned"), ("floating", 240.0, true, "floating"), ("older host", 240.0, false, "pinned")] {
+    for case in [("wide", 440.0, true, "pinned"), ("floating", 240.0, true, "floating")] {
       let (name, w, capable, presentation) = case
       let cs : Array[String] = []
       let st = lib_push_store(5704, cs, capable=capable, presentation=presentation)
