@@ -28,10 +28,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Record job start
-        shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -156,15 +152,3 @@ jobs:
         with:
           path: ${{ runner.temp }}/zan-redline-syntax
           key: ${{ steps.syntax.outputs.cache-primary-key }}
-
-      - name: Check 60s duration target
-        if: always()
-        shell: bash
-        run: |
-          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
-            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-            echo "pr-redlines took ${ELAPSED}s"
-            if [ "$ELAPSED" -gt 60 ]; then
-              echo "::warning title=CI duration > 60s::pr-redlines took ${ELAPSED}s (target <= 60s)"
-            fi
-          fi

@@ -67,10 +67,6 @@ jobs:
       reuse_run_id: ${{ steps.ver.outputs.reuse_run_id }}
       win_signing_required: ${{ steps.winsign.outputs.required }}
     steps:
-      - name: Record job start
-        shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -171,18 +167,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/release/check-changelog-drift.mjs --fetch --strict-github --version "${{ steps.ver.outputs.version }}"
 
-      - name: Check 60s duration target
-        if: always()
-        shell: bash
-        run: |
-          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
-            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-            echo "resolve-version took ${ELAPSED}s"
-            if [ "$ELAPSED" -gt 60 ]; then
-              echo "::warning title=CI duration > 60s::resolve-version took ${ELAPSED}s (target <= 60s)"
-            fi
-          fi
-
   test-updater:
     name: Test Pion Updater & R2 Proxy
     needs: [resolve-version]
@@ -190,10 +174,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Record job start
-        shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
       - uses: actions/checkout@v4
 
       - name: Setup Linux pionc
@@ -214,18 +194,6 @@ jobs:
         if: hashFiles('site/test/r2-proxy.test.mjs') != ''
         run: node --test site/test/r2-proxy.test.mjs
 
-      - name: Check 60s duration target
-        if: always()
-        shell: bash
-        run: |
-          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
-            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-            echo "test-updater took ${ELAPSED}s"
-            if [ "$ELAPSED" -gt 60 ]; then
-              echo "::warning title=CI duration > 60s::test-updater took ${ELAPSED}s (target <= 60s)"
-            fi
-          fi
-
   native-ui-offline:
     name: Native UI Offline Tests (C++20 Sanitizers & Python)
     needs: [resolve-version]
@@ -233,10 +201,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - name: Record job start
-        shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -280,18 +244,6 @@ jobs:
           ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
         run: bash ui/scripts/verify-native-ui.sh --offline-only
 
-      - name: Check 60s duration target
-        if: always()
-        shell: bash
-        run: |
-          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
-            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-            echo "native-ui-offline took ${ELAPSED}s"
-            if [ "$ELAPSED" -gt 60 ]; then
-              echo "::warning title=CI duration > 60s::native-ui-offline took ${ELAPSED}s (target <= 60s)"
-            fi
-          fi
-
   macos-arm64:
     outputs:
       artifact_id: ${{ steps.candidate.outputs.artifact-id }}
@@ -312,11 +264,10 @@ jobs:
       ZAN_VERSION: ${{ needs.resolve-version.outputs.version }}
       ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
     steps:
-      - name: Record job start & disable Spotlight
+      - name: Disable Spotlight
         timeout-minutes: 1
         shell: bash
         run: |
-          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
           # mdutil can block for tens of seconds. Let it finish during checkout.
           (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
           touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
@@ -538,19 +489,6 @@ jobs:
           path: ${{ runner.temp }}/zan-dsyms
           retention-days: 14
 
-      - name: Check 60s duration target
-        if: always()
-        timeout-minutes: 1
-        shell: bash
-        run: |
-          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
-            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-            echo "macos-arm64 took ${ELAPSED}s"
-            if [ "$ELAPSED" -gt 60 ]; then
-              echo "::warning title=CI duration > 60s::macos-arm64 took ${ELAPSED}s (target <= 60s)"
-            fi
-          fi
-
   windows-x64:
     outputs:
       artifact_id: ${{ steps.candidate.outputs.artifact-id }}
@@ -568,10 +506,6 @@ jobs:
       ZAN_VERSION: ${{ needs.resolve-version.outputs.version }}
       ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
     steps:
-      - name: Record job start
-        shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
       - name: Configure Git LF
         shell: bash
         run: |
@@ -858,18 +792,6 @@ jobs:
           path: ${{ runner.temp }}/zan-pdbs
           retention-days: 14
 
-      - name: Check 60s duration target
-        if: always()
-        shell: bash
-        run: |
-          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
-            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-            echo "windows-x64 took ${ELAPSED}s"
-            if [ "$ELAPSED" -gt 60 ]; then
-              echo "::warning title=CI duration > 60s::windows-x64 took ${ELAPSED}s (target <= 60s)"
-            fi
-          fi
-
   browser-mac:
     name: Browser darwin-arm64
     needs: [resolve-version, macos-arm64]
@@ -922,10 +844,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Record job start
-        shell: bash
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -1376,15 +1294,3 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VER: ${{ needs.resolve-version.outputs.version }}
         run: timeout 45 gh workflow run pages.yml --ref main -f expected_version="${VER}"
-
-      - name: Check 60s duration target
-        if: always()
-        shell: bash
-        run: |
-          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
-            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-            echo "publish-release took ${ELAPSED}s"
-            if [ "$ELAPSED" -gt 60 ]; then
-              echo "::warning title=CI duration > 60s::publish-release took ${ELAPSED}s (target <= 60s)"
-            fi
-          fi
