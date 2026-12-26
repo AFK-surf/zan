@@ -1409,14 +1409,51 @@ export function isPrepPrForVersion(pr, version) {
   return titleRe.test(title);
 }
 
+const ISO_8601_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+function isValidIsoTimestamp(value) {
+  if (typeof value !== "string") return false;
+  const m = ISO_8601_TIMESTAMP_RE.exec(value);
+  if (!m) return false;
+  const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+  const hour = Number(m[4]), min = Number(m[5]), sec = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59) return false;
+  if (m[7] && (Number(m[8]) > 23 || Number(m[9]) > 59)) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day && Number.isFinite(Date.parse(value));
+}
+
+function normalizePrepPrState(pr) {
+  if (!pr || typeof pr !== "object" || typeof pr.state !== "string") return null;
+  const rawState = pr.state.trim().toUpperCase();
+  if (rawState === "OPEN") return "OPEN";
+  if (rawState === "MERGED") return "MERGED";
+  if (rawState === "CLOSED") {
+    if (pr.merged === false) return "CLOSED";
+    if (pr.merged === true) return "MERGED";
+    if (pr.merged !== undefined) return null;
+    const rawMergedAt = pr.merged_at !== undefined ? pr.merged_at : pr.mergedAt;
+    if (rawMergedAt === undefined || rawMergedAt === null) return "CLOSED";
+    if (isValidIsoTimestamp(rawMergedAt)) return "MERGED";
+    return null;
+  }
+  return null;
+}
+
 function matchPrepPrsForVersion(prs, version) {
   const candidates = [];
   for (const pr of prs || []) {
     if (!isPrepPrForVersion(pr, version)) continue;
     const number = Number(pr.number);
+    const state = normalizePrepPrState(pr);
+    if (state === null) {
+      throw new Error(
+        `Invalid state for release prep PR #${number} matching v${normalizeVersion(version)}: state=${JSON.stringify(pr.state)}`,
+      );
+    }
+    if (state === "CLOSED") continue;
     const title = String(pr.title || "");
     const headRefName = String(pr.headRefName || pr.head?.ref || "");
-    const state = String(pr.state || "").toUpperCase();
     candidates.push({ number, title, state, headRefName, url: String(pr.url || pr.html_url || "") });
   }
   candidates.sort((a, b) => a.number - b.number);
@@ -1585,6 +1622,12 @@ function resolvePrepPrNumber(repo, repoSlug, targetVersion, explicitPrepPr, run,
         `Refusing publish for v${targetVersion}: --prep-pr #${explicitPrepPr} (${JSON.stringify(pr.title || "")}, head ${JSON.stringify(pr.head.ref)}) does not match target version ${targetVersion}`,
       );
     }
+    const state = normalizePrepPrState(pr);
+    if (state !== "OPEN" && state !== "MERGED") {
+      throw new Error(
+        `Refusing publish for v${targetVersion}: --prep-pr #${explicitPrepPr} is ${state === "CLOSED" ? "closed without merge" : `in invalid state ${JSON.stringify(pr.state)}`} (must be open or merged)`,
+      );
+    }
     return Number(explicitPrepPr);
   }
   const raw = run(
@@ -1605,7 +1648,7 @@ function resolvePrepPrNumber(repo, repoSlug, targetVersion, explicitPrepPr, run,
   const matches = matchPrepPrsForVersion(parsed, targetVersion);
   if (matches.length === 0) {
     throw new Error(
-      `Refusing publish for v${targetVersion}: no release prep PR found matching v${targetVersion}; pass --prep-pr <num> explicitly`,
+      `Refusing publish for v${targetVersion}: no release prep PR found matching v${targetVersion} (only open or merged PRs are eligible); pass --prep-pr <num> explicitly`,
     );
   }
   if (matches.length > 1) {
