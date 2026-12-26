@@ -183,6 +183,7 @@ class ZanDrmTabHelper final
   void LoadUrlInChromium(const DrmUrl& url) override;
   bool DrmPageAreaHasKeyboard() override;
   void OnDrmContainerFocusChanged(bool f) override { container_focused_ = f; }
+  void OnDrmContainerFullscreenChanged(bool fullscreen) override;
   void RunDrmHostShortcut(DrmHostShortcut shortcut) override;
   void ReadProfileCookies(const DrmUrl& url,
                           std::function<void(DrmCookieList)> cb) override;
@@ -226,6 +227,7 @@ class ZanDrmTabHelper final
   DrmDisplaySnapshot snapshot_;
   DrmUrl last_container_url_;
   bool container_focused_ = false;
+  bool container_fullscreen_ = false;
   base::OneShotTimer activation_timer_;
   base::OneShotTimer eme_defer_timer_;
   base::RepeatingTimer cookie_writeback_timer_;

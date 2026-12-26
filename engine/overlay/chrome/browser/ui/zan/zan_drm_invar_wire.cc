@@ -569,7 +569,12 @@ bool DispatchDrmInvarInvoke(std::string_view method,
     if (!value) {
       return false;
     }
-    // Reserved until `DrmContainerHostDelegate` adds fullscreen forwarding.
+    // macOS WKWebView handles native fullscreen presentation itself; Windows
+    // WebView2 only expands inside its child HWND and relies on the browser
+    // window entering/exiting tab fullscreen.
+    if (host.backend() == DrmContainerBackend::kWebView2) {
+      host.OnSurfaceFullscreenChanged(*gen, *value);
+    }
     return true;
   }
 

@@ -39,10 +39,12 @@
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/visibility.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_delegate.h"
 #include "content/public/browser/zan_drm_eme_observer.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "net/cookies/canonical_cookie.h"
 #include "net/cookies/cookie_access_result.h"
+#include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
 #include "net/cookies/cookie_constants.h"
 #include "net/cookies/cookie_options.h"
 #include "net/cookies/cookie_partition_key.h"
@@ -592,6 +594,9 @@ void ZanDrmTabHelper::OnVisibilityChanged(content::Visibility visibility) {
   }
 }
 void ZanDrmTabHelper::WebContentsDestroyed() {
+  if (container_fullscreen_) {
+    OnDrmContainerFullscreenChanged(false);
+  }
   pref_registrar_.RemoveAll();
   pending_leaving_handle_.reset();
   CancelPendingEmeFailure();
@@ -746,6 +751,23 @@ bool ZanDrmTabHelper::DrmPageAreaHasKeyboard() {
   auto* view =
       web_contents() ? web_contents()->GetRenderWidgetHostView() : nullptr;
   return view && view->HasFocus();
+}
+void ZanDrmTabHelper::OnDrmContainerFullscreenChanged(bool fullscreen) {
+  container_fullscreen_ = fullscreen;
+  content::WebContents* contents = web_contents();
+  if (!contents) return;
+  content::WebContentsDelegate* delegate = contents->GetDelegate();
+  if (!delegate) return;
+  if (fullscreen) {
+    if (delegate->IsFullscreenForTabOrPending(contents)) return;
+    content::RenderFrameHost* rfh = contents->GetPrimaryMainFrame();
+    if (rfh && delegate->CanEnterFullscreenModeForTab(rfh)) {
+      delegate->EnterFullscreenModeForTab(
+          rfh, blink::mojom::FullscreenOptions{});
+    }
+  } else if (delegate->IsFullscreenForTabOrPending(contents)) {
+    delegate->ExitFullscreenModeForTab(contents);
+  }
 }
 void ZanDrmTabHelper::RunDrmHostShortcut(DrmHostShortcut shortcut) {
   ++counters_.shortcuts_run;

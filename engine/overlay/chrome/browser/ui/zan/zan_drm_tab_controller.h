@@ -351,6 +351,9 @@ class DrmTabControllerClient {
   virtual bool DrmPageAreaHasKeyboard() = 0;
   // The tab's container has the keyboard, or no longer has it.
   virtual void OnDrmContainerFocusChanged(bool focused) = 0;
+  // The container's page entered or exited HTML5 fullscreen; always reset to
+  // false when the container hides, crashes, detaches, or the tab closes.
+  virtual void OnDrmContainerFullscreenChanged(bool) {}
   // A browser shortcut typed into the container: run it as if it had been
   // typed into the browser.
   virtual void RunDrmHostShortcut(DrmHostShortcut shortcut) = 0;
@@ -777,6 +780,13 @@ class DrmTabController final : public DrmContainerHostDelegate {
       Reconcile();
     }
   }
+  void OnDrmContainerFullscreenChanged(bool fullscreen) override {
+    if (HostIsCurrent()) {
+      // One that is hidden does not hold tab fullscreen, whatever it says.
+      container_fullscreen_ = fullscreen && host_visible_;
+      Reconcile();
+    }
+  }
   // See "The Profile's cookies".
   void OnDrmCookiesChanged(std::string_view page_url,
                            DrmCookieList cookies) override {
@@ -1080,6 +1090,7 @@ class DrmTabController final : public DrmContainerHostDelegate {
     heading_ = DrmUrl{};
     focus_owed_ = false;
     container_focused_ = false;
+    container_fullscreen_ = false;
   }
 
   // Reached from inside a call the controller is making, it is the browser
@@ -1166,6 +1177,11 @@ class DrmTabController final : public DrmContainerHostDelegate {
       client_->OnDrmContainerFocusChanged(focus_told_);
       return true;
     }
+    if (fullscreen_told_ != container_fullscreen_) {
+      fullscreen_told_ = container_fullscreen_;
+      client_->OnDrmContainerFullscreenChanged(fullscreen_told_);
+      return true;
+    }
     if (!shortcuts_.empty()) {
       const DrmHostShortcut shortcut = shortcuts_.front();
       shortcuts_.erase(shortcuts_.begin());
@@ -1212,6 +1228,7 @@ class DrmTabController final : public DrmContainerHostDelegate {
       if (host_visible_ != visible) {
         host_visible_ = visible;
         container_focused_ = container_focused_ && visible;
+        container_fullscreen_ = container_fullscreen_ && visible;
         host_->SetVisible(visible);
         return true;
       }
@@ -1427,6 +1444,7 @@ class DrmTabController final : public DrmContainerHostDelegate {
   DrmUrl heading_;
   bool focus_owed_ = false;
   bool container_focused_ = false;
+  bool container_fullscreen_ = false;
   // What the user chose on a prompt and the browser was not yet asked to
   // save.
   AutoSwitchPrefOp save_auto_switch_op_ = AutoSwitchPrefOp::kNone;
@@ -1465,6 +1483,7 @@ class DrmTabController final : public DrmContainerHostDelegate {
   bool parked_ = false;
   uint64_t prompt_shown_ = 0;
   bool focus_told_ = false;
+  bool fullscreen_told_ = false;
   DrmTabDisplayState display_told_;
 
   bool reconciling_ = false;

@@ -753,6 +753,7 @@ struct RecordingDelegate final : public DrmContainerHostDelegate {
   std::vector<uint64_t> crashed;
   std::vector<DrmNavigationState> navs;
   std::vector<bool> focuses;
+  std::vector<bool> fullscreens;
   std::vector<DrmHostShortcut> shortcuts;
   std::vector<std::pair<std::string, std::vector<DrmCookieRecord>>> cookie_changes;
 
@@ -765,6 +766,9 @@ struct RecordingDelegate final : public DrmContainerHostDelegate {
   }
   void OnDrmContainerCrashed(uint64_t g) override { crashed.push_back(g); }
   void OnDrmContainerFocusChanged(bool f) override { focuses.push_back(f); }
+  void OnDrmContainerFullscreenChanged(bool fs) override {
+    fullscreens.push_back(fs);
+  }
   void OnDrmHostShortcut(DrmHostShortcut sc) override {
     shortcuts.push_back(sc);
   }
@@ -1190,6 +1194,51 @@ void TestFullFourStepCookieReconcileAndLifecycle() {
         "dispatch drmOpenTab");
   log.Drain();
   check(del.focuses.size() == 1 && del.focuses[0], "focus delivered");
+  check(del.fullscreens.size() == 1 && del.fullscreens[0],
+        "Windows WebView2 drmFullscreen=true forwarded to delegate");
+  // Duplicate true is deduplicated; false exits fullscreen.
+  check(DispatchDrmInvarInvoke("drmFullscreen", "{\"gen\":1,\"value\":true}",
+                               host),
+        "duplicate drmFullscreen=true accepted");
+  check(DispatchDrmInvarInvoke("drmFullscreen", "{\"gen\":1,\"value\":false}",
+                               host),
+        "dispatch drmFullscreen=false");
+  check(!DispatchDrmInvarInvoke("drmFullscreen", "{\"gen\":1}", host),
+        "drmFullscreen missing value rejected");
+  log.Drain();
+  check(del.fullscreens.size() == 2 && !del.fullscreens[1],
+        "duplicate drmFullscreen=true deduplicated and false delivered");
+
+  // macOS WKWebView handles native fullscreen presentation itself: wire accepts
+  // envelope cleanly without invoking OnDrmContainerFullscreenChanged.
+  {
+    WireLog mac_log;
+    RecordingDelegate mac_del;
+    DrmInvarContainerHost mac_host(
+        std::make_unique<WireFakeSurface>(&mac_log),
+        DrmContainerBackend::kWebKitFairPlay,
+        /*unsupported=*/kDrmInvarNoCookieReconcile);
+    DrmContainerCreateParams mac_p;
+    mac_p.backend = DrmContainerBackend::kWebKitFairPlay;
+    mac_p.generation = 1;
+    mac_p.initial_url = "https://tv.apple.com/";
+    mac_p.storage = ComputeDrmStoragePolicy(true, "");
+    mac_p.bounds = {0, 0, 800, 600, 2.0f, 0};
+    mac_p.initially_visible = true;
+    check(mac_host.Attach(&g_parent, mac_p, &mac_del),
+          "mac host attach for fullscreen gate test");
+    check(DispatchDrmInvarInvoke("drmActivated", "{\"gen\":1,\"ok\":true}",
+                                 mac_host),
+          "mac host activate");
+    mac_log.Drain();
+    check(DispatchDrmInvarInvoke("drmFullscreen", "{\"gen\":1,\"value\":true}",
+                                 mac_host),
+          "mac drmFullscreen envelope accepted");
+    mac_log.Drain();
+    check(mac_del.fullscreens.empty(),
+          "macOS WKWebView drmFullscreen does not forward browser tab fullscreen");
+    mac_host.DetachAndDestroy();
+  }
 
   // Windows shortcuts: valid vs blocked (AltGr, Win+W, Ctrl+Shift+F5)
   check(DispatchDrmInvarInvoke(
@@ -1230,6 +1279,13 @@ void TestFullFourStepCookieReconcileAndLifecycle() {
 
   // Hide triggers kReportCookies, then drmCookiesChanged delivers cookies with values
   host.SetVisible(false);
+  // Hidden WebView2 must ignore drmFullscreen=true.
+  check(DispatchDrmInvarInvoke("drmFullscreen", "{\"gen\":1,\"value\":true}",
+                               host),
+        "hidden drmFullscreen=true envelope accepted");
+  log.Drain();
+  check(del.fullscreens.size() == 2,
+        "hidden WebView2 drops drmFullscreen=true");
   check(log.pushed.size() == 6, "SetVisible(false) pushed reportCookies");
   auto rep_cmd = base::JSONReader::ReadDict(log.pushed[5], base::JSON_PARSE_RFC);
   check(*rep_cmd->FindString("op") == "reportCookies", "op is reportCookies");

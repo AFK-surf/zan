@@ -251,6 +251,10 @@ class FakeHost final : public DrmContainerHost {
     if (delegate_) delegate_->OnDrmContainerFocusChanged(focused);
     survived = detach_calls >= 0;
   }
+  void FireFullscreen(bool fullscreen) {
+    if (delegate_) delegate_->OnDrmContainerFullscreenChanged(fullscreen);
+    survived = detach_calls >= 0;
+  }
 
   DrmContainerCreateParams params;
   std::string address;  // Of the page it is on.
@@ -364,6 +368,12 @@ class FakeClient final : public DrmTabControllerClient {
     ++calls;
     container_focused = focused;
     Out("OnDrmContainerFocusChanged");
+  }
+  void OnDrmContainerFullscreenChanged(bool fullscreen) override {
+    ++calls;
+    container_fullscreen = fullscreen;
+    fullscreen_events.push_back(fullscreen);
+    Out("OnDrmContainerFullscreenChanged");
   }
   void ReadProfileCookies(const DrmUrl& url,
                           std::function<void(DrmCookieList)> cb) override {
@@ -521,6 +531,8 @@ class FakeClient final : public DrmTabControllerClient {
   bool tab_muted = false;
   double tab_zoom = 1.0;
   bool container_focused = false;
+  bool container_fullscreen = false;
+  std::vector<bool> fullscreen_events;
   int saved_auto = 0;
   int cleared_auto = 0;
   // The Profile answers a cookie read inside the call; a test that wants to
@@ -3701,6 +3713,89 @@ void TestWave4CRememberAndForget() {
 
 }  // namespace
 
+void TestFullscreen() {
+  // 1. Active visible container enters & exits fullscreen cleanly.
+  {
+    FakeClient client;
+    auto tab = Tab(client);
+    Go(*tab, kNetflix);
+    FakeHost* host = client.host();
+    host->FireActivated();
+    host->FireFullscreen(true);
+    check(client.container_fullscreen &&
+              client.fullscreen_events == std::vector<bool>{true},
+          "Active visible container enters tab fullscreen");
+    // Duplicate enter does not re-emit.
+    host->FireFullscreen(true);
+    check(client.fullscreen_events.size() == 1,
+          "Duplicate fullscreen=true is deduplicated");
+    host->FireFullscreen(false);
+    check(!client.container_fullscreen &&
+              client.fullscreen_events == std::vector<bool>({true, false}),
+          "Container exiting fullscreen exits tab fullscreen");
+  }
+  // 2. Hiding the tab exits tab fullscreen; hidden container cannot enter.
+  {
+    FakeClient client;
+    auto tab = Tab(client);
+    Go(*tab, kNetflix);
+    FakeHost* host = client.host();
+    host->FireActivated();
+    host->FireFullscreen(true);
+    check(client.container_fullscreen, "Entered fullscreen before hide");
+    client.tab_shown = false;
+    tab->OnTabShownChanged(false);
+    check(!client.container_fullscreen &&
+              client.fullscreen_events == std::vector<bool>({true, false}),
+          "Tab hide exits container fullscreen immediately");
+    host->FireFullscreen(true);
+    check(!client.container_fullscreen && client.fullscreen_events.size() == 2,
+          "Hidden container cannot re-enter tab fullscreen");
+  }
+  // 3. Container crash exits tab fullscreen immediately.
+  {
+    FakeClient client;
+    auto tab = Tab(client);
+    Go(*tab, kNetflix);
+    FakeHost* host = client.host();
+    host->FireActivated();
+    host->FireFullscreen(true);
+    check(client.container_fullscreen, "Entered fullscreen before crash");
+    host->FireCrashed();
+    check(!client.container_fullscreen &&
+              client.fullscreen_events == std::vector<bool>({true, false}),
+          "Container crash exits tab fullscreen");
+  }
+  // 4. Switching back to Chromium exits tab fullscreen immediately.
+  {
+    FakeClient client;
+    auto tab = Tab(client);
+    Go(*tab, kNetflix);
+    FakeHost* host = client.host();
+    host->FireActivated();
+    host->FireFullscreen(true);
+    check(client.container_fullscreen, "Entered fullscreen before switch");
+    tab->OnUserSwitchToChromium();
+    check(!client.container_fullscreen &&
+              client.fullscreen_events == std::vector<bool>({true, false}),
+          "Switching to Chromium exits tab fullscreen");
+  }
+  // 5. Detaching the tab from a window while fullscreen exits tab fullscreen cleanly.
+  {
+    FakeClient client;
+    auto tab = Tab(client);
+    Go(*tab, kNetflix);
+    FakeHost* host = client.host();
+    host->FireActivated();
+    host->FireFullscreen(true);
+    check(client.container_fullscreen, "Entered fullscreen before detach");
+    tab->OnTabDetachedFromWindow();
+    check(!client.container_fullscreen &&
+              client.fullscreen_events == std::vector<bool>({true, false}),
+          "Detaching tab while fullscreen exits tab fullscreen");
+  }
+}
+
 int main() {
   // A controller that never settles (a regression, or a mutant of this file's
   // subject) must not outlive the test: the run ends itself, failed, whether
@@ -3726,6 +3821,7 @@ int main() {
   TestTheParkedPageLoadedAgain();
   TestShortcuts();
   TestTheKeyboard();
+  TestFullscreen();
   TestWhereTheTabWasHeading();
   TestMuteBoundsAndZoom();
   TestASignInRoundTripWithNoEnd();
