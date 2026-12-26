@@ -41,7 +41,9 @@ Your day lives in a sidebar instead of a tab strip, with the tools to arrange it
   </tr>
 </table>
 
-Zan leaves some things out on purpose. It never asks you to sign in, and there is no assistant panel or chatbot inside it; add the AI tools you choose as extensions. It does not bundle closed-source CDM binaries or enable commercial VMP or hardware DRM; Chromium's Component Updater can fetch basic Widevine L3 on demand for L3 sites such as Spotify Web, while strict DRM services such as Netflix and Disney+ are not supported. It also has no built-in ad blocker, mobile app or sync.
+System Playback is on by default. On supported streaming sites, Zan can play protected video in the same tab using WKWebView with FairPlay on macOS or WebView2 with PlayReady or Widevine on Windows. Playback depends on the service, device and available system runtime. Chromium can also download Widevine L3 on demand through its Component Updater. Zan does not bundle a proprietary CDM or provide commercial VMP.
+
+Zan leaves some things out on purpose. It never asks you to sign in, and there is no assistant panel or chatbot inside it; add the AI tools you choose as extensions. It also has no built-in ad blocker, mobile app or sync.
 
 ## Two programs, one window
 
