@@ -15,6 +15,8 @@ struct PopupAttempt {
   target : String
   anchor : PopupRect
   keyboard : Bool
+  before_close : Option[() -> Bool]
+  require_space : Option[String]
   refocus : (Bool) -> Option[view::NodeId]
   mut asked_geometry : Bool
   mut area : Option[PopupRect]
@@ -180,8 +182,22 @@ fn zan_menu_toggles(store : SidebarStore, kind : String, target : String, by_key
   by_keys && store.context_menu_kind.untracked() == kind && store.context_menu_target_id.untracked() == target
 }
 
+fn PopupAttempt::space_matches(self : PopupAttempt, snap : SidebarSnapshot) -> Bool {
+  match self.require_space {
+    None => true
+    Some(opened) => {
+      if opened == "" || zan_effective_space_id(snap) != opened { return false }
+      if snap.spaces.length() == 0 { return true }
+      for sp in snap.spaces {
+        if sp.id == opened { return true }
+      }
+      false
+    }
+  }
+}
+
 fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String,
-    button : view::View, root : view::View, x : Double, y : Double, keyboard : Bool, refocus_id~ : String = target, back~ : Option[() -> Bool] = None) -> Unit {
+    button : view::View, root : view::View, x : Double, y : Double, keyboard : Bool, refocus_id~ : String = target, back~ : Option[() -> Bool] = None, before_close~ : Bool = false, require_space~ : Option[String] = None) -> Unit {
   self.cancel_popup_request()
   let snap = self.snapshot.untracked()
   if !snap.popup_capable || popup_payload(kind, target).length() > POPUP_PAYLOAD_BYTES { return }
@@ -208,7 +224,7 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
   }) |> ignore
   self.popup.set_opening(Some(PopupAttempt::{
     id:popup_id(self.popup.epoch.v), epoch:self.popup.epoch.v, root, asked_geometry:false, window:snap.window_id, profile:snap.active_profile_id,
-    kind, target, anchor, keyboard, area:None, card_height:0, submitted:false, generation:0,
+    kind, target, anchor, keyboard, before_close: if before_close { back } else { None }, require_space, area:None, card_height:0, submitted:false, generation:0,
     refocus:fn(alive) {
       if alive && refocus() { return root.tree.focused_now().0 }
       if root.alive() { root.focusable(true, keys=0).ask_focus(visible=true) |> ignore }
@@ -329,6 +345,11 @@ fn SidebarStore::receive_popup_close(self : SidebarStore, receipt : PopupCloseRe
   self.popup.set_opening(None)
   self.popup.presented.set(false)
   if receipt.failed { return }
+  // Restore focus to a hover-revealed opener (e.g. Space header `...`) before
+  // closing the menu so its focusability stays on across the close transition.
+  if receipt.restore && !self.overlay_open.untracked() && self.active_profile_id.untracked() == req.profile && req.space_matches(snap) {
+    if req.before_close is Some(f) { f() |> ignore }
+  }
   self.close_context_menu(at_once=true)
   if receipt.restore { self.restore_popup_focus(req, snap) }
 }
@@ -347,7 +368,9 @@ fn SidebarStore::restore_popup_focus(self : SidebarStore, req : PopupAttempt, sn
       alive = true
     } else if req.kind == "folder" {
       for folder in snap.folders { if folder.id == req.target { alive = true; break } }
-    } else if req.kind == "favorite" || req.kind == "fitem" || req.kind == "space" || req.kind == "app" || req.kind == "download" || req.kind == "create" || req.kind == "siteControls" {
+    } else if req.kind == "space" {
+      alive = req.space_matches(snap)
+    } else if req.kind == "favorite" || req.kind == "fitem" || req.kind == "app" || req.kind == "download" || req.kind == "create" || req.kind == "siteControls" {
       // (the Icon Rail's or sidebar's tile, Space trigger, Zan Menu, Create New, Site Controls or download it was opened from: `refocus` finds it, or the sidebar itself takes the focus)
       alive = true
     }

@@ -721,7 +721,7 @@ fn build_site_controls_popup_card(
       (x, y, (w - x - cw).max(0.0), 0.0)
     }))
     .points(view::Live::Is(false))
-    .presses(fn() { !held_by() || !unseen() })
+    .presses(fn() { !unseen() })
 
     let _ = pos.box(fn(card : view::View) -> Unit {
       let dark_by = fn() -> Bool { lg::is_dark_in(card) }

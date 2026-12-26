@@ -2483,6 +2483,8 @@ fn zan_site_data_url(url : String) -> String {
 pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // Escape returns to the live trigger, with the focus visibility of its opening input.
   let menu_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  // (no `menu_opener`: a menu opened from a row of a Library column, which is found again by what it holds)
+  let menu_back : signals::Ref[Option[() -> Bool]] = ui::ref_new(None)
   let space_menu_from_header : signals::Signal[Bool] = signals::signal(false)
   // Only a composed Windows surface clips its children to host-supplied radii.
   let card_radii = fn() -> (Double, Double) {
@@ -2674,9 +2676,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         return
       }
       if zan_open_space_menu(store, m.wx, m.wy) {
+        let opened_space_id = store.context_menu_target_id.untracked()
         menu_opener.v = Some((head.id(), by_keys))
-        store.begin_popup("space", store.context_menu_target_id.untracked(), head, root, m.wx, m.wy, by_keys,
-          back=Some(fn() { head.alive() && head.ask_focus(visible=by_keys) }))
+        store.begin_popup("space", opened_space_id, head, root, m.wx, m.wy, by_keys,
+          back=Some(fn() { head.alive() && head.ask_focus(visible=by_keys) }),
+          require_space=Some(opened_space_id))
       }
     }),
     on_space_menu: Some(fn(button : view::View, by_keys : Bool) -> Unit {
@@ -2690,9 +2694,13 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }
       let (x, y, w, h) = button.placed_window_now()
       if zan_open_space_menu(store, x + w / 2.0, y + h + 4.0) {
+        let opened_space_id = store.context_menu_target_id.untracked()
         space_menu_from_header.set(true)
         menu_opener.v = Some((button.id(), by_keys))
-        store.begin_popup("space", store.context_menu_target_id.untracked(), button, root, x + w / 2.0, y + h + 4.0, by_keys)
+        store.begin_popup("space", opened_space_id, button, root, x + w / 2.0, y + h + 4.0, by_keys,
+          back=Some(fn() { button.alive() && button.ask_focus(visible=true) }),
+          before_close=true,
+          require_space=Some(opened_space_id))
       }
     }),
     // Only keep the header / `...` button lit when the Space menu was opened from that `...` button itself.
@@ -2978,7 +2986,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }),
     cover=Some(shell_ui::ShellCover::{
       on: fn() { store.library_open.get() },
-      build: fn(slot, top_row) { build_zan_library(slot, root, store, spaced, top_row, trailing, library_gone, library_opener, dl_menu) },
+      build: fn(slot, top_row) { build_zan_library(slot, root, store, spaced, top_row, trailing, library_gone, library_opener, dl_menu, menu_opener, menu_back) },
       gone: fn(v) { library_gone.shown(v) },
     }),
   )
@@ -3009,9 +3017,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       button.ask_focus(visible=visible) |> ignore
     }
     store.close_context_menu()
-    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "create" || kind == "favorite" || kind == "fitem") &&
-        menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
-      button.ask_focus(visible=visible) |> ignore
+    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "create" || kind == "favorite" || kind == "fitem") {
+      match menu_opener.v {
+        Some((id, visible)) => if root.tree.view_of(id) is Some(button) { button.ask_focus(visible=visible) |> ignore }
+        None => if menu_back.v is Some(back) { back() |> ignore }
+      }
     }
     if escape && kind == "siteControls" &&
         controls_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
