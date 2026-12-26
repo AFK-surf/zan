@@ -456,37 +456,69 @@ void TestCapOrderingAndLifecycle() {
 }
 
 void TestAsyncHistoryCoalescingAndBoundedMemory() {
+  // Primary anti-O(N^2) defense is deterministic: 4000 historical OnCreated
+  // callbacks must coalesce into 0 immediate pushes, 1 timer start, and
+  // exactly 1 snapshot build after the coalesced flush.
+  constexpr uint32_t kHistoricalItems = 4000;
   zan::ZanDownloadTracker tracker;
   const auto t0 = std::chrono::steady_clock::now();
   int immediate_pushes = 0;
+  uint32_t coalesced_requests = 0;
+  int bad_coalesce_delays = 0;
   int toasts = 0;
   int timer_starts = 0;
+  int snapshot_builds = 0;
   bool timer_running = false;
 
-  for (uint32_t i = 1; i <= 4000; ++i) {
+  for (uint32_t i = 1; i <= kHistoricalItems; ++i) {
     auto eff = tracker.OnCreated(
         MakeItem(i, "hist_" + std::to_string(i) + ".zip",
                  zan::ZanDownloadState::kComplete, 1024, 1024,
                  static_cast<int64_t>(i) * 1000, /*can_open=*/true),
         /*is_transient=*/false, /*now_ms=*/1000);
-    if (eff.push_snapshot_now) ++immediate_pushes;
+    if (eff.push_snapshot_now) {
+      ++immediate_pushes;
+      ++snapshot_builds;
+    }
     if (!eff.toast_message.empty()) ++toasts;
-    if (eff.schedule_throttled_snapshot && !timer_running) {
-      timer_running = true;
-      ++timer_starts;
+    if (eff.schedule_throttled_snapshot) {
+      ++coalesced_requests;
+      if (eff.throttle_delay_ms != zan::kZanDownloadHistoryCoalesceMs) {
+        ++bad_coalesce_delays;
+      }
+      if (!timer_running) {
+        timer_running = true;
+        ++timer_starts;
+      }
     }
   }
   Check(immediate_pushes == 0,
         "4000 async historical OnCreated trigger 0 synchronous snapshot pushes");
+  Check(coalesced_requests == kHistoricalItems,
+        "all 4000 async historical OnCreated request coalesced snapshot");
+  Check(bad_coalesce_delays == 0,
+        "all async historical OnCreated schedule the 50ms coalesce delay");
   Check(timer_starts == 1,
         "4000 async historical OnCreated coalesce into 1 timer start");
+  Check(snapshot_builds == 0,
+        "0 snapshot builds occur before the coalesced timer fires");
+  Check(tracker.has_deferred_progress(),
+        "deferred progress flag stays set until coalesced flush");
   Check(toasts == 0, "async historical load emits 0 toasts");
-  Check(tracker.tracked_count() == 4000u,
+  Check(tracker.tracked_count() == kHistoricalItems,
         "all 4000 historical entries retained without premature eviction");
 
   // Single coalesced flush produces exact top-12 most recent items (4000..3989).
   Check(tracker.FlushDeferredProgress(1050), "coalesced flush fires once");
+  Check(!tracker.has_deferred_progress(),
+        "coalesced flush clears deferred progress flag");
+  Check(!tracker.FlushDeferredProgress(1100),
+        "second coalesced flush is a no-op");
   auto snap = tracker.Snapshot();
+  ++snapshot_builds;
+  Check(snapshot_builds == 1,
+        "4000 historical OnCreated + coalesced flush perform exactly 1 snapshot build");
+
   const auto elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - t0)
@@ -496,9 +528,31 @@ void TestAsyncHistoryCoalescingAndBoundedMemory() {
   Check(snap.items.size() == zan::kZanMaxDownloadSnapshotItems &&
             snap.items[0].id == 4000u && snap.items[11].id == 3989u,
         "coalesced snapshot preserves exact top-12 newest historical items");
-  Check(elapsed_ms < 250,
+
+  // Secondary wall-clock guardrail against accidental internal O(N^2) work
+  // inside OnCreated/Snapshot. Unoptimized (-O0) ASan/UBSan builds on
+  // contended shared CI runners legitimately spike past 250ms (e.g. 274ms in
+  // issue #1466), whereas an O(N^2) regression over 4000 items takes many
+  // seconds; keep non-sanitizer builds strict while giving sanitizer builds
+  // shared-runner headroom.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+#define ZAN_DOWNLOAD_POLICY_TEST_SANITIZED 1
+#endif
+#endif
+#if !defined(ZAN_DOWNLOAD_POLICY_TEST_SANITIZED) && \
+    (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__))
+#define ZAN_DOWNLOAD_POLICY_TEST_SANITIZED 1
+#endif
+#if defined(ZAN_DOWNLOAD_POLICY_TEST_SANITIZED)
+  constexpr int64_t kMaxElapsedMs = 2500;
+#else
+  constexpr int64_t kMaxElapsedMs = 250;
+#endif
+#undef ZAN_DOWNLOAD_POLICY_TEST_SANITIZED
+  Check(elapsed_ms < kMaxElapsedMs,
         ("4000 historical OnCreated + single coalesced snapshot stays fast (elapsed_ms=" +
-         std::to_string(elapsed_ms) + ")")
+         std::to_string(elapsed_ms) + ", limit_ms=" + std::to_string(kMaxElapsedMs) + ")")
             .c_str());
 
   // Deleting the newest 64 items from a 129-item history immediately reveals
