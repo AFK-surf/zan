@@ -521,8 +521,8 @@ class ZanInvarSplitHeader final
     bool can_back = wc && wc->GetController().CanGoBack();
     bool can_forward = wc && wc->GetController().CanGoForward();
     bool loading = wc && wc->IsLoading();
-    if (auto* drm = wc ? ZanDrmTabHelper::FromWebContents(wc) : nullptr;
-        drm && drm->snapshot().in_container) {
+    auto* drm = wc ? ZanDrmTabHelper::FromWebContents(wc) : nullptr;
+    if (drm && drm->snapshot().in_container) {
       DrmEffectiveTabFields base_fields;
       base_fields.url = url.spec();
       base_fields.title = title;
@@ -538,6 +538,9 @@ class ZanInvarSplitHeader final
       can_back = merged.can_go_back;
       can_forward = merged.can_go_forward;
       loading = merged.is_loading;
+    }
+    if (drm) {
+      snap.Set("drm", BuildDrmSnapshotDict(drm->snapshot()));
     }
     snap.Set("url", url.spec());
     snap.Set("host", url.has_port() ? url.GetHost() + ":" + url.GetPort() : url.GetHost());
@@ -635,13 +638,18 @@ class ZanInvarSplitHeader final
         restore_active_focus();
         return true;
       case SplitHeaderIntent::kForward:
-        if (const auto drm_can_forward = DrmTabCanGoForward(wc);
-            drm_can_forward.has_value()) {
-          if (*drm_can_forward) {
+        switch (ResolveSplitHeaderForwardAction(
+            DrmTabCanGoForward(wc), wc->GetController().CanGoForward())) {
+          case SplitHeaderForwardAction::kDrmContainer:
             DrmTabGoForward(wc);
-          }
-        } else if (wc->GetController().CanGoForward()) {
-          wc->GetController().GoForward();
+            break;
+          case SplitHeaderForwardAction::kChromium:
+            if (!DrmTabGoForward(wc)) {
+              wc->GetController().GoForward();
+            }
+            break;
+          case SplitHeaderForwardAction::kNone:
+            break;
         }
         restore_active_focus();
         return true;
@@ -660,13 +668,13 @@ class ZanInvarSplitHeader final
       case SplitHeaderIntent::kCopy: {
         if (IsEmptyPlaceholderTab(wc)) return false;
         const std::optional<std::string> drm_url = DrmTabVisibleUrl(wc);
-        GURL url;
-        if (drm_url) {
-          url = GURL(*drm_url);
-        } else {
-          const GURL visible = wc->GetVisibleURL();
-          url = visible.is_valid() ? visible : wc->GetLastCommittedURL();
-        }
+        const std::string visible_spec = wc->GetVisibleURL().is_valid()
+                                             ? wc->GetVisibleURL().spec()
+                                             : std::string();
+        const std::string committed_spec = wc->GetLastCommittedURL().spec();
+        const GURL url(ResolveDrmCopyUrl(
+            drm_url ? std::optional<std::string_view>(*drm_url) : std::nullopt,
+            visible_spec, committed_spec));
         if (!url.is_valid() || url.is_empty()) return false;
         ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste).WriteText(base::UTF8ToUTF16(url.spec()));
         restore_active_focus();
@@ -695,6 +703,16 @@ class ZanInvarSplitHeader final
         return sidebar_->RunTopToolbarIntent(
             *intent == SplitHeaderIntent::kAddress ? ToolbarIntent::kAddress : ToolbarIntent::kSite,
             "", anchor_, rect);
+      }
+      case SplitHeaderIntent::kDrmCard: {
+        if (!sidebar_ || !GetWidget()) return false;
+        gfx::Rect rect(r.x, r.y, r.w, r.h);
+        anchor_->SetBoundsRect(GetMirroredRect(rect));
+        rect.Offset(GetBoundsInScreen().origin() - GetWidget()->GetClientAreaBoundsInScreen().origin());
+        const std::string tab_id =
+            std::to_string(sessions::SessionTabHelper::IdForTab(wc).id());
+        return sidebar_->RunTopToolbarIntent(ToolbarIntent::kDrmCard, tab_id,
+                                             anchor_, rect);
       }
     }
   }

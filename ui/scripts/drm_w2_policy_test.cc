@@ -56,6 +56,10 @@ void TestPromptChoiceAndIdParsing() {
         DrmPromptChoice::kThisFilmOnly);
   CHECK(ParseDrmPromptChoice("thisFilmOnly") ==
         DrmPromptChoice::kThisFilmOnly);
+  CHECK(ParseDrmPromptChoice("always_for_site") ==
+        DrmPromptChoice::kAlwaysForSite);
+  CHECK(ParseDrmPromptChoice("alwaysForSite") ==
+        DrmPromptChoice::kAlwaysForSite);
   CHECK(ParseDrmPromptChoice("auto_switch") ==
         DrmPromptChoice::kAutoSwitchProtectedFilms);
   CHECK(ParseDrmPromptChoice("autoSwitchProtectedFilms") ==

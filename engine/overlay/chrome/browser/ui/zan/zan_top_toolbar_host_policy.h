@@ -64,6 +64,7 @@ enum class ToolbarIntent {
   kCopy,
   kSplit,
   kSite,
+  kDrmCard,
   kExtension,
   kExtensions,
   kAppMenu
@@ -109,6 +110,8 @@ constexpr std::optional<ToolbarIntent> TopToolbarRoute(std::string_view method,
       return kAddress;
     if (method == "openSiteControls")
       return kSite;
+    if (method == "openDrmCard")
+      return kDrmCard;
     if (method == "openExtensionsMenu")
       return kExtensions;
     if (method == "openAppMenu")

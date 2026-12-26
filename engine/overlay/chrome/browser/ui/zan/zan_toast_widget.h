@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "base/callback_list.h"
 #include "base/functional/callback.h"
@@ -47,6 +48,8 @@ class ZanToastWidget : public views::WidgetObserver {
   void Dismiss();
   void DismissActionToast();
   void DismissIfActionTab(int tab_id);
+  void DismissIfActionTabRemoved(int tab_id);
+  void DismissDrmRetryIfTabNotIn(const std::vector<int>& visible_tab_ids);
   std::optional<int> action_tab_id() const { return action_tab_id_; }
 
   // Dismisses the oldest active transient toast to free an Invar surface slot

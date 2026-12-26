@@ -24,7 +24,8 @@ constexpr uint32_t SplitHeaderGround(bool active, bool dark, bool is_private) {
 }
 
 enum class SplitHeaderIntent {
-  kActivate, kBack, kForward, kReload, kStop, kCopy, kAddress, kSite, kSplit, kClose,
+  kActivate, kBack, kForward, kReload, kStop, kCopy, kAddress, kSite, kDrmCard,
+  kSplit, kClose,
   kBeginPaneDrag, kEndPaneDrag, kCancelPaneDrag,
 };
 
@@ -54,6 +55,7 @@ constexpr std::optional<SplitHeaderIntent> SplitHeaderRoute(
       rect.x <= width && rect.w <= width - rect.x && rect.h <= kSplitHeaderHeight - rect.y) {
     if (method == "focusAddressBar") return kAddress;
     if (method == "openSiteControls") return kSite;
+    if (method == "openDrmCard") return kDrmCard;
   }
   return std::nullopt;
 }

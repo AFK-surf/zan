@@ -286,6 +286,41 @@ void TestActionToastWidthsNoTruncation() {
   Check(zan::kZanToastActionDurationMs == 3000 &&
             zan::ToastDurationMs(/*has_action=*/true) == 3000,
         "action toast duration aligned to Zen 3000ms");
+  Check(zan::kZanToastDrmRetryDurationMs == 6000 &&
+            zan::ToastDurationMsForAction(zan::kZanToastDrmRetryAction) == 6000 &&
+            zan::ToastDurationMsForAction(zan::kZanToastUndoAction) == 3000 &&
+            zan::ToastDurationMsForAction("") == 2000,
+        "drmRetry toast stays 6000ms while undo/plain stay 3000ms/2000ms");
+  Check(!zan::FormatDrmFallbackToast(/*is_crash=*/true).empty() &&
+            !zan::FormatDrmFallbackToast(/*is_crash=*/false).empty() &&
+            zan::FormatDrmFallbackToast(/*is_crash=*/true) !=
+                zan::FormatDrmFallbackToast(/*is_crash=*/false),
+        "DRM crash and activation-failure toasts have distinct copy");
+  Check(zan::EstimateToastPillWidthDip("Retry test",
+                                       zan::kZanToastDrmRetryAction) ==
+            zan::EstimateToastPillWidthDip("Retry test",
+                                           zan::kZanToastUndoAction),
+        "drmRetry pill reserves retry button width matching undo button");
+  const int w_drm_crash = zan::EstimateToastPillWidthDip(
+      zan::FormatDrmFallbackToast(/*is_crash=*/true),
+      zan::kZanToastDrmRetryAction);
+  const int w_drm_fail = zan::EstimateToastPillWidthDip(
+      zan::FormatDrmFallbackToast(/*is_crash=*/false),
+      zan::kZanToastDrmRetryAction);
+  Check(w_drm_crash < zan::kZanToastMaxWidthDip &&
+            w_drm_fail < zan::kZanToastMaxWidthDip,
+        "DRM fallback retry toast copy fits strictly below 460 DIP cap without truncation");
+  Check(zan::ShouldDismissDrmRetryToastWhenNotVisible(
+            zan::kZanToastDrmRetryAction, 42, /*tab_still_visible=*/false),
+        "drmRetry toast dismisses when failed tab is no longer visible");
+  Check(!zan::ShouldDismissDrmRetryToastWhenNotVisible(
+            zan::kZanToastDrmRetryAction, 42, /*tab_still_visible=*/true),
+        "drmRetry toast stays alive when failed split pane remains visible");
+  Check(!zan::ShouldDismissDrmRetryToastWhenNotVisible(
+            zan::kZanToastUndoAction, 42, /*tab_still_visible=*/false) &&
+            !zan::ShouldDismissDrmRetryToastWhenNotVisible(
+                "switch_tab", 42, /*tab_still_visible=*/false),
+        "non-drmRetry action toasts are not dismissed by drmRetry visibility rule");
   Check(zan::kZanToastMaxWidthDip == 460,
         "kZanToastMaxWidthDip raised to 460 for longer action toast copy");
 

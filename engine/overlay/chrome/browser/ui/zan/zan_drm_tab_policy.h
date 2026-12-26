@@ -118,6 +118,9 @@ struct DrmRoutingConfig {
   bool auto_switch_dedicated_domains = true;
   bool auto_switch_on_demand_eme = false;
   std::vector<std::string> user_allowlist;
+  // Canonical domains where protected videos switch automatically when EME
+  // fails, without switching the rest of the site on navigation commit.
+  std::vector<std::string> user_on_demand_allowlist;
   std::vector<std::string> user_denylist;
 };
 
@@ -247,6 +250,68 @@ inline std::string ComputeProtectedMediaScope(const DrmUrl& url) {
                           : "youtube:video:" + std::string(video_id);
 }
 
+// Per-video accounting key for unlisted HTTPS pages (used for re-entry,
+// taken-off, and EME-eligibility sets so same-path URLs with different video
+// query params like `/play?id=1` vs `/play?id=2` or SPA `#/watch/1` vs
+// `#/watch/2` stay isolated, while playback-position/tracking noise such as
+// `t=`, `start=`, `time=`, `trackId=`, `utm_*`, `fbclid=`, `gclid=`, and
+// `#t=90` normalize to the same key). Continuity checks (EME serial, active
+// container, activation) still use `ComputeProtectedMediaScope` (`host + path`)
+// so in-page `replaceState` query tweaks never drop EME signals or kick a tab
+// out of its container.
+inline bool IsDrmNoiseQueryParamKey(std::string_view key) {
+  return key == "t" || key == "time" || key == "start" || key == "trackId" ||
+         key == "fbclid" || key == "gclid" || key.starts_with("utm_");
+}
+
+inline std::string ComputeUnlistedDrmAccountingScope(const DrmUrl& url) {
+  if (!url.is_https()) {
+    return {};
+  }
+  std::string scope = url.host + url.path;
+  if (!url.query.empty()) {
+    std::string kept;
+    size_t pos = 0;
+    while (pos < url.query.size()) {
+      const size_t amp = url.query.find('&', pos);
+      const std::string_view pair =
+          amp == std::string_view::npos
+              ? std::string_view(url.query).substr(pos)
+              : std::string_view(url.query).substr(pos, amp - pos);
+      if (!pair.empty()) {
+        const size_t eq = pair.find('=');
+        const std::string_view key =
+            eq == std::string_view::npos ? pair : pair.substr(0, eq);
+        if (!IsDrmNoiseQueryParamKey(key)) {
+          if (!kept.empty()) {
+            kept.push_back('&');
+          }
+          kept.append(pair);
+        }
+      }
+      if (amp == std::string_view::npos) {
+        break;
+      }
+      pos = amp + 1;
+    }
+    if (!kept.empty()) {
+      scope.push_back('?');
+      scope += kept;
+    }
+  }
+  const size_t hash_pos = url.spec.find('#');
+  if (hash_pos != std::string::npos && hash_pos + 1 < url.spec.size() &&
+      url.spec[hash_pos + 1] == '/') {
+    std::string_view hash_route = std::string_view(url.spec).substr(hash_pos);
+    const size_t hash_q = hash_route.find('?');
+    if (hash_q != std::string_view::npos) {
+      hash_route = hash_route.substr(0, hash_q);
+    }
+    scope.append(hash_route);
+  }
+  return scope;
+}
+
 // What a container would hold for a URL: nothing, a whole site, or one film;
 // never an empty string. A page of an on-demand site that is not a film (its
 // home page, a search) is `kReject`, like a page of an ordinary site.
@@ -271,6 +336,68 @@ inline DrmRoute RouteDrmUrl(const DrmUrl& url, const DrmRoutingConfig& config) {
                          : std::string();
   return film.empty() ? DrmRoute{}
                       : DrmRoute{DrmRoute::Kind::kFilm, std::move(film)};
+}
+
+// Routes an unlisted HTTPS page (one not classified as dedicated or built-in
+// on-demand, and not denylisted) as a single-page film scope when EME playback
+// actually fails there. Never matches non-film pages of built-in on-demand
+// sites (e.g. YouTube home/search) because MatchDrmRule classifies them as
+// kOnDemandEmeOnly rather than kNone.
+inline DrmRoute RouteUnlistedDrmEmeUrl(const DrmUrl& url,
+                                       const DrmRoutingConfig& config) {
+  if (!config.enabled || !url.is_https() || !IsCanonicalDrmDomain(url.host) ||
+      DrmMatchingDomain(url.host, config.user_denylist)) {
+    return {};
+  }
+  if (MatchDrmRule(url, config).cls != DrmDomainClass::kNone) {
+    return {};
+  }
+  std::string scope = ComputeProtectedMediaScope(url);
+  return scope.empty() ? DrmRoute{}
+                       : DrmRoute{DrmRoute::Kind::kFilm, std::move(scope)};
+}
+
+// Canonical domain key used when remembering a per-site choice ("always for
+// this site" or "never for this site"): prefers a matched rule/list entry so
+// built-in multi-host sites keep one entry ("youtube.com"), and falls back to
+// the page's exact canonical host for unlisted HTTPS sites.
+inline std::string DrmSiteDomainForUrl(const DrmUrl& url,
+                                       const DrmRoutingConfig& config) {
+  if (DrmRule rule = MatchDrmRule(url, config); !rule.domain.empty()) {
+    return rule.domain;
+  }
+  if (auto d = DrmMatchingDomain(url.host, config.user_on_demand_allowlist)) {
+    return *d;
+  }
+  if (auto d = DrmMatchingDomain(url.host, config.user_denylist)) {
+    return *d;
+  }
+  if (url.is_https() && IsCanonicalDrmDomain(url.host)) {
+    return url.host;
+  }
+  return {};
+}
+
+// What the browser remembers for `url` under `config`:
+//   - "never": site is in `user_denylist`
+//   - "all": `auto_switch_on_demand_eme` is enabled
+//   - "site": site is in `user_on_demand_allowlist`
+//   - "": nothing remembered (or master switch off / non-HTTPS)
+inline std::string DrmRememberedState(const DrmUrl& url,
+                                      const DrmRoutingConfig& config) {
+  if (!config.enabled || !url.is_https() || !IsCanonicalDrmDomain(url.host)) {
+    return {};
+  }
+  if (DrmMatchingDomain(url.host, config.user_denylist)) {
+    return "never";
+  }
+  if (config.auto_switch_on_demand_eme) {
+    return "all";
+  }
+  if (DrmMatchingDomain(url.host, config.user_on_demand_allowlist)) {
+    return "site";
+  }
+  return {};
 }
 
 // ---------------------------------------------------------------------------

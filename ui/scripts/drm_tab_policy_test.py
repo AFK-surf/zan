@@ -528,6 +528,105 @@ void TestShortcuts() {
         "No container, no passthrough, on Linux");
 }
 
+void TestUnlistedEmeAndRememberedState() {
+  DrmRoutingConfig cfg;
+  cfg.enabled = true;
+  const DrmUrl unlisted = Url("play.example.com", "/watch/42");
+  const DrmUrl unlisted_www = Url("www.vimeo.com", "/12345");
+  const DrmUrl http_unlisted = {"http://play.example.com/watch/42", "http",
+                                "play.example.com", "/watch/42", ""};
+  const DrmUrl netflix = Url("www.netflix.com", "/watch/1");
+  const DrmUrl yt_home = Url("www.youtube.com", "/");
+  const DrmUrl yt_watch = Url("music.youtube.com", "/watch", "v=abc");
+
+  // RouteDrmUrl never matches unlisted sites; RouteUnlistedDrmEmeUrl keeps
+  // continuity scope (`host + path`), while ComputeUnlistedDrmAccountingScope
+  // isolates same-path different query params and SPA `#/...` hash routes while
+  // stripping playback-position and tracking noise (`t`, `utm_*`, `trackId`, `#t=`).
+  check(!RouteDrmUrl(unlisted, cfg), "Unlisted site is not statically routed");
+  const DrmRoute r = RouteUnlistedDrmEmeUrl(unlisted, cfg);
+  check(r.kind == DrmRoute::Kind::kFilm && r.key == "play.example.com/watch/42",
+        "Unlisted HTTPS site routes as a film scope on EME failure");
+  const DrmUrl q1 = Url("stream.example.com", "/play", "id=1");
+  const DrmUrl q1_seek = Url("stream.example.com", "/play", "id=1&t=10");
+  const DrmUrl q1_utm = Url("stream.example.com", "/play", "id=1&utm_source=x");
+  const DrmUrl q2 = Url("stream.example.com", "/play", "id=2");
+  const DrmUrl nf_a = Url("www.netflix.com", "/watch/1", "trackId=a");
+  const DrmUrl nf_b = Url("www.netflix.com", "/watch/1", "trackId=b");
+  const DrmUrl frag_seek = {"https://play.example.com/watch/42#t=90", "https",
+                            "play.example.com", "/watch/42", ""};
+  const DrmUrl spa1 = {"https://spa.example.com/#/watch/1", "https",
+                       "spa.example.com", "/", ""};
+  const DrmUrl spa1_t = {"https://spa.example.com/#/watch/1?t=3", "https",
+                         "spa.example.com", "/", ""};
+  const DrmUrl spa2 = {"https://spa.example.com/#/watch/2", "https",
+                       "spa.example.com", "/", ""};
+  check(ComputeProtectedMediaScope(q1) == ComputeProtectedMediaScope(q1_seek) &&
+            ComputeProtectedMediaScope(q1) ==
+                ComputeProtectedMediaScope(q1_utm) &&
+            ComputeProtectedMediaScope(nf_a) ==
+                ComputeProtectedMediaScope(nf_b) &&
+            ComputeProtectedMediaScope(spa1) ==
+                ComputeProtectedMediaScope(spa1_t),
+        "Continuity scope ignores query/hash noise for non-YouTube URLs");
+  check(ComputeUnlistedDrmAccountingScope(q1) ==
+            "stream.example.com/play?id=1" &&
+            ComputeUnlistedDrmAccountingScope(q2) ==
+                "stream.example.com/play?id=2" &&
+            ComputeUnlistedDrmAccountingScope(q1) !=
+                ComputeUnlistedDrmAccountingScope(q2),
+        "Unlisted accounting scope isolates same-path URLs with different query params");
+  check(ComputeUnlistedDrmAccountingScope(q1_seek) ==
+            ComputeUnlistedDrmAccountingScope(q1) &&
+            ComputeUnlistedDrmAccountingScope(q1_utm) ==
+                ComputeUnlistedDrmAccountingScope(q1) &&
+            ComputeUnlistedDrmAccountingScope(frag_seek) ==
+                "play.example.com/watch/42",
+        "Unlisted accounting scope strips timestamp and tracking noise");
+  check(ComputeUnlistedDrmAccountingScope(spa1) ==
+            ComputeUnlistedDrmAccountingScope(spa1_t) &&
+            ComputeUnlistedDrmAccountingScope(spa1) !=
+                ComputeUnlistedDrmAccountingScope(spa2),
+        "SPA hash routes (#/watch/1 vs #/watch/2) are isolated while ignoring hash query");
+  check(!RouteUnlistedDrmEmeUrl(http_unlisted, cfg),
+        "HTTP site never routes via unlisted EME");
+  check(!RouteUnlistedDrmEmeUrl(netflix, cfg),
+        "Dedicated streaming site is excluded from unlisted EME route");
+  check(!RouteUnlistedDrmEmeUrl(yt_home, cfg) &&
+            !RouteUnlistedDrmEmeUrl(yt_watch, cfg),
+        "Built-in on-demand site (home or film) is excluded from unlisted EME");
+
+  // Canonical domain key preserves multi-host rules and exact host for unlisted.
+  check(DrmSiteDomainForUrl(netflix, cfg) == "netflix.com",
+        "Dedicated site uses canonical rule domain");
+  check(DrmSiteDomainForUrl(yt_watch, cfg) == "youtube.com",
+        "Multi-host YouTube uses youtube.com");
+  check(DrmSiteDomainForUrl(unlisted_www, cfg) == "www.vimeo.com",
+        "Unlisted host keeps exact canonical host without stripping www.");
+
+  // DrmRememberedState precedence: never > all > site > empty.
+  check(DrmRememberedState(unlisted, cfg).empty(),
+        "Default remembered state is empty");
+  DrmRoutingConfig site_cfg = cfg;
+  site_cfg.user_on_demand_allowlist.push_back("play.example.com");
+  check(DrmRememberedState(unlisted, site_cfg) == "site",
+        "Per-site on-demand allowlist reports 'site'");
+  DrmRoutingConfig all_cfg = site_cfg;
+  all_cfg.auto_switch_on_demand_eme = true;
+  check(DrmRememberedState(unlisted, all_cfg) == "all",
+        "Global auto_switch_on_demand_eme takes precedence over 'site'");
+  DrmRoutingConfig deny_cfg = all_cfg;
+  deny_cfg.user_denylist.push_back("play.example.com");
+  check(DrmRememberedState(unlisted, deny_cfg) == "never",
+        "Denylist takes precedence over 'all' and 'site'");
+  check(!RouteUnlistedDrmEmeUrl(unlisted, deny_cfg),
+        "Denylisted unlisted site is refused by RouteUnlistedDrmEmeUrl");
+  DrmRoutingConfig off_cfg = deny_cfg;
+  off_cfg.enabled = false;
+  check(DrmRememberedState(unlisted, off_cfg).empty(),
+        "Master switch off clears remembered state");
+}
+
 }  // namespace
 
 int main() {
@@ -539,6 +638,7 @@ int main() {
   TestCookieSync();
   TestRoutes();
   TestShortcuts();
+  TestUnlistedEmeAndRememberedState();
   std::cout << "DRM_TAB_POLICY_PASS checks=" << g_checks << "\n";
   return 0;
 }

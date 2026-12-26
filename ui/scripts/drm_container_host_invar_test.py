@@ -1750,7 +1750,7 @@ void TestPeriodicCookieWritebackParity(DrmContainerBackend backend) {
     now_sec = 125;
     host.SetVisible(false);
     check(log.Count(report_cmd) == 4, "SetVisible(false) forces immediate reportCookies");
-    now_sec = 130;
+    now_sec = 133;
     host.PollPeriodicCookieWriteback();
     check(log.Count(report_cmd) == 4, "poll within 10s of SetVisible(false) is throttled");
     now_sec = 135;

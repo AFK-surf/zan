@@ -391,7 +391,7 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
 
   dismiss_timer_.Start(
       FROM_HERE,
-      base::Milliseconds(ToastDurationMs(!action_kind_.empty())),
+      base::Milliseconds(ToastDurationMsForAction(action_kind_)),
       base::BindOnce(&ZanToastWidget::Dismiss, base::Unretained(this)));
   return true;
 }
@@ -476,7 +476,28 @@ void ZanToastWidget::DismissActionToast() {
 }
 
 void ZanToastWidget::DismissIfActionTab(int tab_id) {
+  if (action_kind_ == kZanToastDrmRetryAction) {
+    return;
+  }
   if (ShouldDismissBackgroundTabToastOnActivate(action_tab_id_, tab_id)) {
+    Dismiss();
+  }
+}
+
+void ZanToastWidget::DismissIfActionTabRemoved(int tab_id) {
+  if (ShouldDismissBackgroundTabToastOnRemove(action_tab_id_, tab_id)) {
+    Dismiss();
+  }
+}
+
+void ZanToastWidget::DismissDrmRetryIfTabNotIn(
+    const std::vector<int>& visible_tab_ids) {
+  const bool still_visible =
+      action_tab_id_.has_value() &&
+      std::find(visible_tab_ids.begin(), visible_tab_ids.end(),
+                *action_tab_id_) != visible_tab_ids.end();
+  if (ShouldDismissDrmRetryToastWhenNotVisible(action_kind_, action_tab_id_,
+                                               still_visible)) {
     Dismiss();
   }
 }

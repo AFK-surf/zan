@@ -340,6 +340,19 @@ void ZanShellView::DismissToastIfActionTab(int tab_id) {
   }
 }
 
+void ZanShellView::DismissToastIfActionTabRemoved(int tab_id) {
+  if (toast_) {
+    toast_->DismissIfActionTabRemoved(tab_id);
+  }
+}
+
+void ZanShellView::DismissDrmRetryToastIfNotVisible(
+    const std::vector<int>& visible_tab_ids) {
+  if (toast_) {
+    toast_->DismissDrmRetryIfTabNotIn(visible_tab_ids);
+  }
+}
+
 void ZanShellView::CopyCurrentUrl(base::OnceCallback<void(bool)> done) {
   auto finish = [&done](bool ok) {
     if (done) {

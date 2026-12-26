@@ -295,6 +295,7 @@ inline constexpr std::string_view DrmFallbackReasonName(
     case DrmFallbackReason::kPolicyDisabled: return "policy-disabled";
     case DrmFallbackReason::kPlatformUnsupported: return "platform-unsupported";
     case DrmFallbackReason::kTabClosed: return "tab-closed";
+    case DrmFallbackReason::kPromptDismissed: return "prompt-dismissed";
   }
   return "none";
 }
@@ -314,6 +315,8 @@ struct DrmDisplaySnapshot {
   uint64_t prompt_id = 0;
   std::string prompt_backend = "chromium";
   std::string prompt_url;
+  bool can_reenter = false;
+  std::string remembered;
   bool operator==(const DrmDisplaySnapshot&) const = default;
 };
 inline DrmDisplaySnapshot BuildDrmDisplaySnapshot(
@@ -332,6 +335,8 @@ inline DrmDisplaySnapshot BuildDrmDisplaySnapshot(
   snap.can_go_forward = display.navigation.can_go_forward;
   snap.is_loading = display.navigation.is_loading;
   snap.is_audible = display.navigation.is_audible;
+  snap.can_reenter = display.can_reenter;
+  snap.remembered = display.remembered;
   if (prompt && prompt->prompt_id != 0) {
     snap.has_prompt = true;
     snap.prompt_id = prompt->prompt_id;
@@ -339,6 +344,49 @@ inline DrmDisplaySnapshot BuildDrmDisplaySnapshot(
     snap.prompt_url = prompt->url.spec;
   }
   return snap;
+}
+// Edge-triggered check for showing the DRM fallback toast: only fires when a
+// tab actually drops out of an active or activating container due to a crash or
+// activation failure (never on user-requested switch-back, navigation away, or
+// unrelated snapshot refreshes).
+inline constexpr bool ShouldEmitDrmFallbackToast(
+    bool was_active_or_activating,
+    bool now_active_or_activating,
+    DrmFallbackReason reason) {
+  if (!was_active_or_activating || now_active_or_activating) {
+    return false;
+  }
+  return reason == DrmFallbackReason::kContainerCrashed ||
+         reason == DrmFallbackReason::kActivationFailed;
+}
+// Resolves split-header forward action so a tab inside a container never falls
+// back to Chromium forward, while outside a container it still calls
+// `DrmTabGoForward` / Chromium forward cleanly.
+enum class SplitHeaderForwardAction {
+  kNone,
+  kDrmContainer,
+  kChromium,
+};
+inline constexpr SplitHeaderForwardAction ResolveSplitHeaderForwardAction(
+    std::optional<bool> drm_can_forward,
+    bool chromium_can_forward) {
+  if (drm_can_forward.has_value()) {
+    return *drm_can_forward ? SplitHeaderForwardAction::kDrmContainer
+                            : SplitHeaderForwardAction::kNone;
+  }
+  return chromium_can_forward ? SplitHeaderForwardAction::kChromium
+                              : SplitHeaderForwardAction::kNone;
+}
+// Shared URL resolution for copy-URL paths: prefers non-empty DRM container
+// visible URL, otherwise visible URL, otherwise last committed URL.
+inline std::string_view ResolveDrmCopyUrl(
+    std::optional<std::string_view> drm_url,
+    std::string_view visible_url,
+    std::string_view committed_url) {
+  if (drm_url.has_value() && !drm_url->empty()) {
+    return *drm_url;
+  }
+  return !visible_url.empty() ? visible_url : committed_url;
 }
 inline std::optional<bool> DrmTabSnapshotCanGoBack(
     const DrmDisplaySnapshot& snap) {

@@ -971,6 +971,70 @@ void TestProfileIdAndSnapshot() {
       BuildDrmDisplaySnapshot(disp, std::nullopt);
   check(!no_prompt.has_prompt && no_prompt.prompt_id == 0,
         "snapshot: empty prompt");
+
+  // Wave 4C fields: kPromptDismissed, can_reenter, remembered.
+  disp.last_fallback_reason = DrmFallbackReason::kPromptDismissed;
+  disp.can_reenter = true;
+  disp.remembered = "site";
+  const DrmDisplaySnapshot w4c = BuildDrmDisplaySnapshot(disp, std::nullopt);
+  check(w4c.fallback_reason == "prompt-dismissed" && w4c.can_reenter &&
+            w4c.remembered == "site",
+        "snapshot: Wave 4C fallback_reason, can_reenter, remembered");
+
+  // Edge-triggered fallback toast helper.
+  check(ShouldEmitDrmFallbackToast(true, false,
+                                   DrmFallbackReason::kContainerCrashed),
+        "fallback_toast: active->chromium crash emits");
+  check(ShouldEmitDrmFallbackToast(true, false,
+                                   DrmFallbackReason::kActivationFailed),
+        "fallback_toast: activating->chromium failure emits");
+  check(!ShouldEmitDrmFallbackToast(false, false,
+                                    DrmFallbackReason::kContainerCrashed),
+        "fallback_toast: repeated refresh in chromium does not re-emit");
+  check(!ShouldEmitDrmFallbackToast(true, true,
+                                    DrmFallbackReason::kContainerCrashed),
+        "fallback_toast: staying active does not emit");
+  check(!ShouldEmitDrmFallbackToast(true, false,
+                                    DrmFallbackReason::kUserRequested) &&
+            !ShouldEmitDrmFallbackToast(true, false,
+                                        DrmFallbackReason::kNavigatedAway) &&
+            !ShouldEmitDrmFallbackToast(true, false,
+                                        DrmFallbackReason::kPromptDismissed) &&
+            !ShouldEmitDrmFallbackToast(true, false,
+                                        DrmFallbackReason::kTabClosed) &&
+            !ShouldEmitDrmFallbackToast(true, false,
+                                        DrmFallbackReason::kPlatformUnsupported) &&
+            !ShouldEmitDrmFallbackToast(true, false,
+                                        DrmFallbackReason::kPolicyDisabled) &&
+            !ShouldEmitDrmFallbackToast(
+                true, false, DrmFallbackReason::kContainerKeptLeaving) &&
+            !ShouldEmitDrmFallbackToast(true, false, DrmFallbackReason::kNone),
+        "fallback_toast: non-error/close/policy/unsupported fallbacks never emit");
+
+  // Split-header forward & copy-URL resolution helpers (W4D P2-4).
+  check(ResolveSplitHeaderForwardAction(true, false) ==
+            SplitHeaderForwardAction::kDrmContainer,
+        "split_forward: container with forward uses container");
+  check(ResolveSplitHeaderForwardAction(false, true) ==
+            SplitHeaderForwardAction::kNone,
+        "split_forward: container without forward never falls back to Chromium");
+  check(ResolveSplitHeaderForwardAction(std::nullopt, true) ==
+            SplitHeaderForwardAction::kChromium,
+        "split_forward: non-container with Chromium forward uses Chromium");
+  check(ResolveSplitHeaderForwardAction(std::nullopt, false) ==
+            SplitHeaderForwardAction::kNone,
+        "split_forward: non-container without forward is kNone");
+
+  check(ResolveDrmCopyUrl("https://drm.example/watch", "https://vis.example/",
+                          "https://com.example/") ==
+            "https://drm.example/watch",
+        "copy_url: prefers non-empty DRM URL");
+  check(ResolveDrmCopyUrl(std::string_view(""), "https://vis.example/",
+                          "https://com.example/") == "https://vis.example/",
+        "copy_url: empty DRM URL falls back to visible URL");
+  check(ResolveDrmCopyUrl(std::nullopt, "", "https://com.example/") ==
+            "https://com.example/",
+        "copy_url: empty visible URL falls back to committed URL");
 }
 
 // ---------------------------------------------------------------------------

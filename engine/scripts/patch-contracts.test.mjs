@@ -2358,3 +2358,104 @@ RenderFrameHostImpl::CreateAutoPipReasonCallback() {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+function assertDrmWave4CContract(helperCc, sidebarCc, splitHeaderCc, toastCc) {
+  // 1. LiveDrmTabHelpers uses WeakPtr rather than raw ZanDrmTabHelper*.
+  assert.ok(
+    helperCc.includes("std::vector<base::WeakPtr<ZanDrmTabHelper>>& LiveDrmTabHelpers()"),
+    "LiveDrmTabHelpers must store base::WeakPtr<ZanDrmTabHelper>",
+  );
+  assert.ok(
+    !helperCc.includes("std::vector<ZanDrmTabHelper*>& LiveDrmTabHelpers()"),
+    "LiveDrmTabHelpers must not store raw ZanDrmTabHelper*",
+  );
+  // 1b. New on-demand allowlist pref is registered, read, and observed; OTR never writes auto-switch pref.
+  assert.ok(helperCc.includes("registry->RegisterListPref(kDrmTabOnDemandAllowlistPref);"), "on_demand_allowlist pref must be registered");
+  assert.ok(helperCc.includes("AppendCanonicalDomains(prefs, kDrmTabOnDemandAllowlistPref,"), "on_demand_allowlist pref must be read");
+  const ctorBody = after(helperCc, "ZanDrmTabHelper::ZanDrmTabHelper(").split("ZanDrmTabHelper::~ZanDrmTabHelper()")[0];
+  assert.ok(ctorBody.includes("kDrmTabOnDemandAllowlistPref") && ctorBody.includes("pref_registrar_.Add(pref, cb)"), "on_demand_allowlist pref must be observed");
+  const clearAuto = after(helperCc, "void ZanDrmTabHelper::ClearDrmAutoSwitchOnEme()").split("\n}\n")[0];
+  assert.ok(clearAuto.includes("WritableProfile(web_contents())"), "ClearDrmAutoSwitchOnEme must guard with WritableProfile");
+  // 2. BuildDrmSnapshotDict projects canReenter and remembered.
+  const buildDict = after(helperCc, "base::DictValue BuildDrmSnapshotDict(").split("\n}\n")[0];
+  assert.ok(buildDict.includes('d.Set("canReenter", snap.can_reenter);'), "canReenter missing");
+  assert.ok(buildDict.includes('d.Set("remembered", snap.remembered);'), "remembered missing");
+  // 3. RefreshSnapshot edge-triggers fallback toast via ShouldEmitDrmFallbackToast and checks WeakPtr.
+  const refresh = after(helperCc, "void ZanDrmTabHelper::RefreshSnapshot()").split("\n}\n")[0];
+  assert.ok(refresh.includes("ShouldEmitDrmFallbackToast("), "RefreshSnapshot must use ShouldEmitDrmFallbackToast");
+  assert.ok(refresh.includes("if (weak && should_toast && on_fallback_toast_)"), "RefreshSnapshot must guard fallback toast with WeakPtr");
+  // 4. Sidebar wires drmForgetChoice, kDrmCard overlay intent, drmCard hide with WeakPtr re-check,
+  //    split-aware drmRetry dismissal, and member-safe fullscreen-guarded nav-serial-bound HandleDrmFallbackToast.
+  assert.ok(sidebarCc.includes('method == "drmForgetChoice"'), "sidebar missing drmForgetChoice");
+  assert.ok(sidebarCc.includes("helper->OnUserForgetChoice();"), "sidebar must call OnUserForgetChoice");
+  assert.ok(sidebarCc.includes('intent == kDrmCard ? "drmCard"'), "sidebar must route kDrmCard to drmCard intent");
+  assert.ok(sidebarCc.includes('HideHostIntent("drmCard")'), "sidebar must hide drmCard on popup/tab cleanup");
+  assert.ok(sidebarCc.includes("DismissDrmRetryToastIfNotVisible("), "sidebar must dismiss drmRetry toast when failed tab leaves visible set");
+  assert.ok(sidebarCc.includes("DismissToastIfActionTabRemoved("), "sidebar must dismiss action toast when failed tab is removed");
+  const closePopups = after(sidebarCc, "void ZanInvarSidebar::CloseTopToolbarPopups(").split("\n}\n")[0];
+  assert.ok(closePopups.split('HideHostIntent("siteControls")')[1].includes("if (weak && shell_view_"), "CloseTopToolbarPopups must re-check weak before HideHostIntent(drmCard)");
+  const onTabChange = after(sidebarCc, "void ZanInvarSidebar::OnTabStripModelChanged(").split("void ZanInvarSidebar::OnTabChangedAt(")[0];
+  assert.ok(
+    onTabChange.split('HideHostIntent("drmCard")')[1].includes("if (!weak_self) return;"),
+    "OnTabStripModelChanged must return immediately if !weak_self after HideHostIntent(drmCard)",
+  );
+  const fbToast = after(sidebarCc, "void ZanInvarSidebar::HandleDrmFallbackToast(").split("\n}\n")[0];
+  assert.ok(fbToast.includes("IsActiveHostWindow()"), "fallback toast must require active host window");
+  assert.ok(fbToast.includes("IsFullscreen()"), "fallback toast must suppress in fullscreen");
+  assert.ok(!fbToast.includes("active != browser_"), "fallback toast must support window-group member profiles");
+  assert.ok(fbToast.includes("kZanToastDrmRetryAction"), "fallback toast must use kZanToastDrmRetryAction");
+  assert.ok(fbToast.includes("FormatDrmFallbackToast("), "fallback toast must use FormatDrmFallbackToast");
+  assert.ok(fbToast.includes("helper->GetWeakPtr()"), "fallback toast retry must capture WeakPtr");
+  assert.ok(fbToast.includes("helper->CurrentRetryScopeKey()"), "fallback toast retry must capture CurrentRetryScopeKey");
+  assert.ok(fbToast.includes("OnUserRetryFallbackToast("), "fallback toast retry must call OnUserRetryFallbackToast");
+  // 5. Split header publishes drm snapshot, handles kDrmCard using SessionTabHelper::IdForTab (never tab handle),
+  //    and routes forward via ResolveSplitHeaderForwardAction without falling back inside container.
+  assert.ok(splitHeaderCc.includes('snap.Set("drm", BuildDrmSnapshotDict(drm->snapshot()));'), "split header must publish drm snapshot");
+  const splitDrmCard = after(splitHeaderCc, "case SplitHeaderIntent::kDrmCard:").split("void ResetSampling()")[0];
+  assert.ok(splitDrmCard.includes("SessionTabHelper::IdForTab(wc).id()"), "split header kDrmCard must pass SessionTabHelper tab id");
+  assert.ok(!splitDrmCard.includes("GetHandle().raw_value()"), "split header kDrmCard must never pass TabInterface handle");
+  assert.ok(!splitDrmCard.includes("ActivateTabAt("), "split header kDrmCard must not forcibly activate inactive split pane");
+  const splitFwd = after(splitHeaderCc, "case SplitHeaderIntent::kForward:").split("case SplitHeaderIntent::kReload:")[0];
+  assert.ok(splitFwd.includes("ResolveSplitHeaderForwardAction("), "split header forward must use ResolveSplitHeaderForwardAction");
+  // 6. Toast widget uses ToastDurationMsForAction and split-safe drmRetry visibility dismissal.
+  assert.ok(toastCc.includes("ToastDurationMsForAction(action_kind_)"), "ZanToastWidget::Show must use ToastDurationMsForAction");
+  assert.ok(toastCc.includes("ShouldDismissDrmRetryToastWhenNotVisible("), "ZanToastWidget must use ShouldDismissDrmRetryToastWhenNotVisible");
+  const dismissTab = after(toastCc, "void ZanToastWidget::DismissIfActionTab(").split("\n}\n")[0];
+  assert.ok(dismissTab.includes("kZanToastDrmRetryAction"), "DismissIfActionTab must not dismiss active split drmRetry toast");
+}
+
+test("Wave 4C-1 wires DRM remember/forget, split-header card IDs, and fallback retry toasts", () => {
+  const readFile = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
+  const helperCc = readFile("engine/overlay/chrome/browser/ui/zan/zan_drm_tab_helper.cc");
+  const sidebarCc = readFile("engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc");
+  const splitHeaderCc = readFile("engine/overlay/chrome/browser/ui/zan/zan_invar_split_header.cc");
+  const toastCc = readFile("engine/overlay/chrome/browser/ui/zan/zan_toast_widget.cc");
+  assertDrmWave4CContract(helperCc, sidebarCc, splitHeaderCc, toastCc);
+
+  const baseline = [helperCc, sidebarCc, splitHeaderCc, toastCc];
+  const cases = [
+    [helperCc.replace("std::vector<base::WeakPtr<ZanDrmTabHelper>>& LiveDrmTabHelpers()", "std::vector<ZanDrmTabHelper*>& LiveDrmTabHelpers()"), sidebarCc, splitHeaderCc, toastCc],
+    [helperCc.replace("registry->RegisterListPref(kDrmTabOnDemandAllowlistPref);", ""), sidebarCc, splitHeaderCc, toastCc],
+    [helperCc.replace("kDrmTabOnDemandAllowlistPref,\n                               kDrmTabDenylistPref", "kDrmTabDenylistPref"), sidebarCc, splitHeaderCc, toastCc],
+    [helperCc.replace("void ZanDrmTabHelper::ClearDrmAutoSwitchOnEme() {\n  Profile* profile = WritableProfile(web_contents());", "void ZanDrmTabHelper::ClearDrmAutoSwitchOnEme() {\n  Profile* profile = ProfileFor(web_contents());"), sidebarCc, splitHeaderCc, toastCc],
+    [helperCc.replace('d.Set("canReenter", snap.can_reenter);', ""), sidebarCc, splitHeaderCc, toastCc],
+    [helperCc.replace("if (weak && should_toast && on_fallback_toast_)", "if (should_toast && on_fallback_toast_)"), sidebarCc, splitHeaderCc, toastCc],
+    [helperCc, sidebarCc.replace("helper->OnUserForgetChoice();", ""), splitHeaderCc, toastCc],
+    [helperCc, sidebarCc.replaceAll('HideHostIntent("drmCard")', ""), splitHeaderCc, toastCc],
+    [helperCc, sidebarCc.replace("DismissDrmRetryToastIfNotVisible(", "DismissToastIfActionTab("), splitHeaderCc, toastCc],
+    [helperCc, sidebarCc.replace("if (!source_wc || !shell_view_ || !IsActiveHostWindow()) return;", "if (!source_wc || !shell_view_) return;"), splitHeaderCc, toastCc],
+    [helperCc, sidebarCc.replace("if (!weak_self) return;\n      if (shell_view_)", "if (weak_self && shell_view_)"), splitHeaderCc, toastCc],
+    [helperCc, sidebarCc.replace("helper->CurrentRetryScopeKey()", 'std::string("")'), splitHeaderCc, toastCc],
+    [helperCc, sidebarCc.replace("OnUserRetryFallbackToast(", "OnUserRequestContainer("), splitHeaderCc, toastCc],
+    [helperCc, sidebarCc.replace("kZanToastDrmRetryAction", '""'), splitHeaderCc, toastCc],
+    [helperCc, sidebarCc, splitHeaderCc.replaceAll("SessionTabHelper::IdForTab(wc).id()", "tab->GetHandle().raw_value()"), toastCc],
+    [helperCc, sidebarCc, splitHeaderCc.replace("case SplitHeaderIntent::kDrmCard: {", "case SplitHeaderIntent::kDrmCard: { model->ActivateTabAt(idx);"), toastCc],
+    [helperCc, sidebarCc, splitHeaderCc.replace("ResolveSplitHeaderForwardAction(", "DrmTabCanGoForward("), toastCc],
+    [helperCc, sidebarCc, splitHeaderCc, toastCc.replace("ToastDurationMsForAction(action_kind_)", "ToastDurationMs(!action_kind_.empty())")],
+    [helperCc, sidebarCc, splitHeaderCc, toastCc.replace("ShouldDismissDrmRetryToastWhenNotVisible(", "false && (")],
+  ];
+  for (let i = 0; i < cases.length; i++) {
+    assert.ok(cases[i].some((v, j) => v !== baseline[j]), `w4c case ${i} was a no-op`);
+    assert.throws(() => assertDrmWave4CContract(...cases[i]), assert.AssertionError, `w4c case ${i} did not fail`);
+  }
+});

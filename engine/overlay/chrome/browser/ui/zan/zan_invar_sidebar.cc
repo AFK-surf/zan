@@ -216,22 +216,6 @@ std::string EffectiveDrmTabUrl(content::WebContents* wc) {
   return wc->GetVisibleURL().spec();
 }
 
-base::DictValue BuildDrmSnapshotDict(const DrmDisplaySnapshot& snap) {
-  base::DictValue d;
-  d.Set("activating", snap.activating);
-  d.Set("inContainer", snap.in_container);
-  d.Set("backend", snap.backend);
-  d.Set("fallbackReason", snap.fallback_reason);
-  if (snap.has_prompt) {
-    base::DictValue prompt;
-    prompt.Set("id", static_cast<double>(snap.prompt_id));
-    prompt.Set("backend", snap.prompt_backend);
-    prompt.Set("url", snap.prompt_url);
-    d.Set("prompt", std::move(prompt));
-  }
-  return d;
-}
-
 void ApplyDrmTabSnapshot(content::WebContents* wc,
                          base::DictValue& entry,
                          std::string& effective_url,
@@ -4044,8 +4028,12 @@ void ZanInvarSidebar::CloseTopToolbarPopups(views::View* anchor) {
   auto weak = weak_factory_.GetWeakPtr();
   if (extensions_bridge_)
     extensions_bridge_->CloseActivePopup(anchor);
-  if (weak && shell_view_ && shell_view_->overlay())
+  if (weak && shell_view_ && shell_view_->overlay()) {
     shell_view_->overlay()->HideHostIntent("siteControls");
+  }
+  if (weak && shell_view_ && shell_view_->overlay()) {
+    shell_view_->overlay()->HideHostIntent("drmCard");
+  }
 }
 
 #if BUILDFLAG(IS_WIN)
@@ -4176,14 +4164,19 @@ bool ZanInvarSidebar::RunTopToolbarIntent(ToolbarIntent intent,
              extensions_bridge_->TriggerAction(browser, id, anchor);
     case kAddress:
     case kSite:
+    case kDrmCard:
     case kExtensions: {
       if (!shell_view_->overlay())
         return false;
       base::DictValue request;
       request.Set("kind", "cmdk");
-      request.Set("scope", "all");
+      request.Set("scope", intent == kDrmCard
+                               ? (id.empty() ? std::string("active") : id)
+                               : std::string("all"));
       request.Set("targetWindowId", window_id_);
-      request.Set("intent", intent == kAddress ? "navigate" : "siteControls");
+      request.Set("intent", intent == kAddress ? "navigate"
+                            : intent == kDrmCard ? "drmCard"
+                                                 : "siteControls");
       if (intent == kAddress) {
         auto* wc = model->GetActiveWebContents();
         if (wc && !IsEmptyPlaceholderTab(wc))
@@ -4928,10 +4921,37 @@ void ZanInvarSidebar::OnTabStripModelChanged(
         }
       }
     }
-    if (shell_view_) {
-      const int active_tid =
-          sessions::SessionTabHelper::IdForTab(selection.new_contents).id();
-      shell_view_->DismissToastIfActionTab(active_tid);
+    if (weak_self && shell_view_) {
+      if (shell_view_->overlay()) {
+        shell_view_->overlay()->HideHostIntent("drmCard");
+      }
+      if (!weak_self) return;
+      if (shell_view_) {
+        std::vector<int> visible_tab_ids;
+        const int active_tid =
+            sessions::SessionTabHelper::IdForTab(selection.new_contents).id();
+        if (active_tid > 0) {
+          visible_tab_ids.push_back(active_tid);
+        }
+        if (tab_strip_model) {
+          const int active_idx = tab_strip_model->active_index();
+          if (active_idx != TabStripModel::kNoTab) {
+            if (const auto split = tab_strip_model->GetSplitForTab(active_idx)) {
+              for (int i = 0; i < tab_strip_model->count(); ++i) {
+                if (tab_strip_model->GetSplitForTab(i) != split) continue;
+                if (content::WebContents* wc =
+                        tab_strip_model->GetWebContentsAt(i)) {
+                  const int tid =
+                      sessions::SessionTabHelper::IdForTab(wc).id();
+                  if (tid > 0) visible_tab_ids.push_back(tid);
+                }
+              }
+            }
+          }
+        }
+        shell_view_->DismissDrmRetryToastIfNotVisible(visible_tab_ids);
+        shell_view_->DismissToastIfActionTab(active_tid);
+      }
     }
     if (surface_id_ > 0 &&
         SyncFaviconForWebContents(
@@ -4963,7 +4983,7 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       const int tid =
           sessions::SessionTabHelper::IdForTab(removed.contents).id();
       if (shell_view_) {
-        shell_view_->DismissToastIfActionTab(tid);
+        shell_view_->DismissToastIfActionTabRemoved(tid);
       }
       if (p_it != tab_placements_by_profile_.end()) {
         // A pin closed is gone from its Profile. One that goes with its window,
@@ -5174,7 +5194,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   const base::DictValue& params = parsed ? *parsed : empty_params;
 
   if (method == "drmPromptDecision" || method == "drmSwitchToChromium" ||
-      method == "drmRequestContainer") {
+      method == "drmRequestContainer" || method == "drmForgetChoice") {
     TabStripModel* active_model = active_browser->GetTabStripModel();
     content::WebContents* wc = nullptr;
     if (params.Find("tabId") != nullptr) {
@@ -5212,6 +5232,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       }
     } else if (method == "drmSwitchToChromium") {
       helper->OnUserSwitchToChromium();
+    } else if (method == "drmForgetChoice") {
+      helper->OnUserForgetChoice();
     } else {
       helper->OnUserRequestContainer();
     }
@@ -6549,8 +6571,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     const int h = params.FindInt("h").value_or(28);
     auto weak = weak_factory_.GetWeakPtr();
     const bool toolbar = params.FindBool("topToolbar").value_or(false);
-    if (toolbar && shell_view_->overlay())
+    if (toolbar && shell_view_->overlay()) {
       shell_view_->overlay()->HideHostIntent("siteControls");
+      shell_view_->overlay()->HideHostIntent("drmCard");
+    }
     if (!weak)
       return;
     views::View* anchor = toolbar ? TopToolbarPopupAnchor(browser_)
@@ -12495,13 +12519,16 @@ void ZanInvarSidebar::BindDrmTabStripCallbacks(TabStripModel* model) {
       base::BindRepeating(&ZanInvarSidebar::HandleDrmDisplayStateChanged,
                           weak_factory_.GetWeakPtr()),
       base::BindRepeating(&ZanInvarSidebar::HandleDrmHostShortcut,
+                          weak_factory_.GetWeakPtr()),
+      base::BindRepeating(&ZanInvarSidebar::HandleDrmFallbackToast,
                           weak_factory_.GetWeakPtr()));
 }
 
 void ZanInvarSidebar::ClearDrmTabStripCallbacks(TabStripModel* model) {
   if (!model) return;
   SetDrmTabStripCallbacks(model, base::RepeatingClosure(),
-                          ZanDrmTabHelper::ShortcutCallback());
+                          ZanDrmTabHelper::ShortcutCallback(),
+                          ZanDrmTabHelper::FallbackToastCallback());
 }
 
 void ZanInvarSidebar::NotifyDrmBoundsChanged() {
@@ -12574,6 +12601,48 @@ void ZanInvarSidebar::HandleDrmHostShortcut(content::WebContents* source_wc,
   }
   if (!chrome::IsCommandEnabled(target, cmd_id)) return;
   chrome::ExecuteCommand(target, cmd_id);
+}
+
+void ZanInvarSidebar::HandleDrmFallbackToast(content::WebContents* source_wc,
+                                             DrmFallbackReason reason) {
+  if (!source_wc || !shell_view_ || !IsActiveHostWindow()) return;
+  if (shell_view_->GetWidget() && shell_view_->GetWidget()->IsFullscreen()) {
+    return;
+  }
+  BrowserWindowInterface* active = GetActiveBrowser();
+  if (!active) return;
+  TabStripModel* model = active->GetTabStripModel();
+  if (!model) return;
+  const int source_idx = model->GetIndexOfWebContents(source_wc);
+  if (source_idx == TabStripModel::kNoTab) return;
+  const int active_idx = model->active_index();
+  if (source_idx != active_idx) {
+    const auto active_split =
+        active_idx != TabStripModel::kNoTab
+            ? model->GetSplitForTab(active_idx)
+            : std::nullopt;
+    const auto source_split = model->GetSplitForTab(source_idx);
+    if (!active_split.has_value() || source_split != active_split) {
+      return;
+    }
+  }
+  auto* helper = ZanDrmTabHelper::FromWebContents(source_wc);
+  if (!helper) return;
+  const std::string failed_scope = helper->CurrentRetryScopeKey();
+  if (failed_scope.empty()) return;
+  const int tab_id = sessions::SessionTabHelper::IdForTab(source_wc).id();
+  const bool is_crash = reason == DrmFallbackReason::kContainerCrashed;
+  shell_view_->ShowActionToast(
+      FormatDrmFallbackToast(is_crash), kZanToastDrmRetryAction, tab_id,
+      base::BindOnce(
+          [](base::WeakPtr<ZanDrmTabHelper> weak_helper,
+             std::string expected_scope) {
+            if (weak_helper) {
+              weak_helper->OnUserRetryFallbackToast(expected_scope);
+            }
+          },
+          helper->GetWeakPtr(), failed_scope),
+      /*notice=*/true);
 }
 
 void ZanInvarSidebar::PushHostUiAction(std::string_view action) {

@@ -41,6 +41,11 @@ int main() {
   const SplitHeaderAnchor ok{120, 4, 180, 24};
   assert(SplitHeaderRoute("focusAddressBar", 4, ok, 500) == kAddress);
   assert(SplitHeaderRoute("openSiteControls", 4, ok, 500) == kSite);
+  assert(SplitHeaderRoute("openDrmCard", 4, ok, 500) == kDrmCard);
+  assert(!SplitHeaderRoute("openDrmCard", 0, ok, 500).has_value());
+  assert(!SplitHeaderRoute("openDrmCard", 4, SplitHeaderAnchor{-1, 4, 10, 20},
+                           500)
+              .has_value());
   assert(!SplitHeaderRoute("focusAddressBar", 3, ok, 500).has_value());
   assert(!SplitHeaderRoute("focusAddressBar", 4, SplitHeaderAnchor{-1, 4, 10, 20},
                            500)

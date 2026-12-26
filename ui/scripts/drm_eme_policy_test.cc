@@ -323,6 +323,24 @@ void TestNavigationSerialResetRule() {
   EXPECT_FALSE(ShouldResetDrmEmeSerialOnNavigation(
       true, "https://www.youtube.com//watch", "https://www.youtube.com//watch",
       scope_a, scope_a_seek));
+
+  // P1-B: Non-YouTube same-document query/hash updates (e.g. ?id=1 -> ?id=1&t=10,
+  // stripping utm_source, Netflix ?trackId=a -> ?trackId=b, #/watch/1?t=3) must
+  // also preserve EME serial so in-flight player signals are never dropped.
+  zan::DrmUrl u1{"https://vid.example/play?id=1", "https", "vid.example", "/play", "id=1"};
+  zan::DrmUrl u1_t{"https://vid.example/play?id=1&t=10", "https", "vid.example", "/play", "id=1&t=10"};
+  zan::DrmUrl u1_utm{"https://vid.example/play?id=1&utm_source=x", "https", "vid.example", "/play", "id=1&utm_source=x"};
+  zan::DrmUrl nf_a{"https://www.netflix.com/watch/1?trackId=a", "https", "www.netflix.com", "/watch/1", "trackId=a"};
+  zan::DrmUrl nf_b{"https://www.netflix.com/watch/1?trackId=b", "https", "www.netflix.com", "/watch/1", "trackId=b"};
+  EXPECT_FALSE(ShouldResetDrmEmeSerialOnNavigation(
+      true, "https://vid.example//play", "https://vid.example//play",
+      zan::ComputeProtectedMediaScope(u1), zan::ComputeProtectedMediaScope(u1_t)));
+  EXPECT_FALSE(ShouldResetDrmEmeSerialOnNavigation(
+      true, "https://vid.example//play", "https://vid.example//play",
+      zan::ComputeProtectedMediaScope(u1_utm), zan::ComputeProtectedMediaScope(u1)));
+  EXPECT_FALSE(ShouldResetDrmEmeSerialOnNavigation(
+      true, "https://www.netflix.com//watch/1", "https://www.netflix.com//watch/1",
+      zan::ComputeProtectedMediaScope(nf_a), zan::ComputeProtectedMediaScope(nf_b)));
 }
 
 void TestDeferredFailureStateMachine() {

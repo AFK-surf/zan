@@ -354,7 +354,6 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     visible_ = params.initially_visible;
     muted_ = params.initially_muted;
     focused_ = false;
-    ResetCookieReportThrottle();
     phase_ = Phase::kActivating;
     surface_->Place(bounds_, visible_);
 
@@ -405,7 +404,6 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     }
     delegate_ = nullptr;
     focused_ = false;
-    ResetCookieReportThrottle();
     phase_ = Phase::kGone;
     ClearCookieReconcile();
     DestroySurface();
@@ -817,11 +815,6 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     last_cookie_report_sec_ = now_sec;
     last_cookie_report_url_.assign(url);
   }
-  void ResetCookieReportThrottle() {
-    has_last_cookie_report_ = false;
-    last_cookie_report_sec_ = 0;
-    last_cookie_report_url_.clear();
-  }
 
   void ClearCookieReconcile() {
     cookie_reconcile_.reset();
@@ -886,7 +879,6 @@ class DrmInvarContainerHost final : public DrmContainerHost {
     }
     delegate_ = nullptr;
     focused_ = false;
-    ResetCookieReportThrottle();
     phase_ = Phase::kGone;
     ClearCookieReconcile();
     DestroySurface();
