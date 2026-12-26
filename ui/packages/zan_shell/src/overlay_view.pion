@@ -2752,19 +2752,48 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
             .gap(view::Live::Is(8.0))
             .shrink(view::Live::Is(1.0))
             .min_width(view::Live::Is(Some(0.0)))
+            let show_progress = fn() -> Bool {
+              let u = store.update_status.get()
+              u.state == "downloading" && u.total_bytes > 0L && u.downloaded_bytes >= 0L
+            }
             ctrl.show(
-              fn() { store.update_status.get().state == "downloading" && store.update_status.get().total_bytes > 0L },
+              show_progress,
               at_once=true,
-              fn(pw : view::View) -> Unit {
-                let _ = pw.width(view::Live::Is(Some(88.0))).shrink(view::Live::Is(0.0))
-                let _ = lg::liquid_progress_bar_node(pw, fn() {
-                  let u = store.update_status.get()
-                  let done = if u.downloaded_bytes > u.total_bytes { u.total_bytes } else { u.downloaded_bytes }
-                  Some(if u.total_bytes > 0L { done.to_double() / u.total_bytes.to_double() } else { 0.0 })
-                }, height=4.0)
+              fn(dl_wrap : view::View) -> Unit {
+                let _ = dl_wrap
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(6.0))
+                .shrink(view::Live::Is(0.0))
+                let _ = dl_wrap.box(fn(pw : view::View) -> Unit {
+                  let _ = pw.width(view::Live::Is(Some(88.0))).shrink(view::Live::Is(0.0))
+                  let _ = lg::liquid_progress_bar_node(pw, fn() {
+                    let u = store.update_status.get()
+                    let done = if u.downloaded_bytes > u.total_bytes { u.total_bytes } else { u.downloaded_bytes }
+                    Some(if u.total_bytes > 0L { done.to_double() / u.total_bytes.to_double() } else { 0.0 })
+                  }, height=4.0)
+                })
+                // Keep a fixed-width tabular slot for "0%".."100%" so digit-count changes
+                // (9% -> 15% -> 100%) never push the progress bar horizontally.
+                let _ = dl_wrap.box(fn(pct_wrap : view::View) -> Unit {
+                  let _ = pct_wrap
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .lies_along(view::Live::Is(view::Lies::End))
+                  .min_width(view::Live::Is(Some(38.0)))
+                  .shrink(view::Live::Is(0.0))
+                  let _ = <ui::Text
+                    in={pct_wrap}
+                    size={13.0}
+                    lines={1}
+                    tabular={true}
+                    color_by=>{lg::surface_in(pct_wrap).ink_secondary}
+                    text_by=>{status_label()}
+                  />
+                })
               },
             )
-            ctrl.show(fn() { store.update_status.get().state != "ready" }, at_once=true, fn(st_wrap : view::View) -> Unit {
+            ctrl.show(fn() { store.update_status.get().state != "ready" && !show_progress() }, at_once=true, fn(st_wrap : view::View) -> Unit {
               let _ = st_wrap.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
               let _ = <ui::Text
                 in={st_wrap}
