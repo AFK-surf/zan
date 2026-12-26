@@ -2180,8 +2180,13 @@ function assertDrmEmeFailureSignalContract(
   const didFinish = squash(
     after(helperCc, "void ZanDrmTabHelper::DidFinishNavigation(").split("void ZanDrmTabHelper::DidUpdateAudioMutingState(")[0],
   );
-  inOrder(didFinish, "ComputeProtectedMediaScope(GurlToDrmUrl(handle->GetURL()))", "ShouldResetDrmEmeSerialOnNavigation(");
+  inOrder(
+    didFinish,
+    "const std::string next_media_scope = ComputeProtectedMediaScope(GurlToDrmUrl(handle->GetURL()));",
+    "ShouldResetDrmEmeSerialOnNavigation( handle->IsSameDocument(), eme_last_origin_and_path_, next_origin_and_path, eme_last_media_scope_, next_media_scope)",
+  );
   inOrder(didFinish, "ShouldResetDrmEmeSerialOnNavigation(", "CancelPendingEmeFailure();");
+  inOrder(didFinish, "CancelPendingEmeFailure();", "eme_last_media_scope_ = next_media_scope;");
   const onDetach = after(helperCc, "void ZanDrmTabHelper::OnDetachingFromWindow(").split("std::unique_ptr<DrmContainerHost>")[0];
   assert.ok(onDetach.includes("CancelPendingEmeFailure();"));
   const onSignal = after(helperCc, "void ZanDrmTabHelper::OnDrmEmeSignal(").split("void ZanDrmTabHelper::OnDeferredEmeFailureFired(")[0];
@@ -2273,6 +2278,10 @@ test("weakening EME frame eligibility, binder parity, stall gates, or helper can
     [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc.replace("OnEmePlaybackFailure(controller_->navigation_serial());", "OnEmePlaybackFailure(signal.navigation_serial);")],
     // 24: Remove ClearDrmEmeObserverHost
     [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc.replaceAll("ClearDrmEmeObserverHost(web_contents());", "")],
+    // 25: Drop eme_last_media_scope_ update after DidFinishNavigation check
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc.replace("eme_last_media_scope_ = next_media_scope;", "")],
+    // 26: Pass stale eme_last_media_scope_ as both prev and next scope
+    [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc.replace("eme_last_media_scope_, next_media_scope)", "eme_last_media_scope_, eme_last_media_scope_)")],
   ];
 
   const baseline = [observerHdr, binders, proxyH, proxyCc, metricsH, metricsCc, helperH, helperCc];

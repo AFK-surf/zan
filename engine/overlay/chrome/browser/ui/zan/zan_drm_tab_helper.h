@@ -122,6 +122,7 @@ class ZanDrmTabHelper final
   void OnUserRequestContainer() {
     if (controller_) controller_->OnUserRequestContainer();
   }
+  void NotifyRuntimeUnavailable();
   const DrmDisplaySnapshot& snapshot() const { return snapshot_; }
   base::WeakPtr<ZanDrmTabHelper> GetWeakPtr() {
     return weak_factory_.GetWeakPtr();
@@ -182,7 +183,6 @@ class ZanDrmTabHelper final
   explicit ZanDrmTabHelper(content::WebContents* contents);
   void OnPrefsChanged();
   void SyncZoomFromWebContents();
-  void NotifyRuntimeUnavailable();
   void HandleShownChanged(bool shown);
   void OnDrmEmeSignal(const DrmEmeSignal& signal);
   void OnDeferredEmeFailureFired();

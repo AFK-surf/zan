@@ -29,6 +29,7 @@ from cpp_host_harness import (
 PROBE_SRC = r"""
 // Every standard header the product headers include, before the macros: a standard library's own headers are not
 // written to survive `min`/`max` macros (libstdc++'s <functional> is not), the product code must be.
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -1650,6 +1651,122 @@ void TestReentrantCallbackTeardownWhileSurfaceAlive(DrmContainerBackend backend)
   }
 }
 
+
+void TestPeriodicCookieWritebackParity(DrmContainerBackend backend) {
+  const std::string report_cmd =
+      "command " + std::to_string(static_cast<int>(DrmInvarCommand::kReportCookies)) + "  0";
+  const uint32_t writable_mask =
+      kDrmInvarMacUnsupported & ~(kDrmInvarNoCookieReport | kDrmInvarNoHiddenLoad);
+
+  // 1. ReportsCookies() == false -> NeedsPeriodicCookieWriteback false, poll is no-op.
+  {
+    Log log;
+    Delegate d;
+    int64_t now_sec = 100;
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), backend,
+                               kDrmInvarUnsupported, [&]() { return now_sec; });
+    check(!host.NeedsPeriodicCookieWriteback(), "unattached host does not need periodic writeback");
+    check(host.Attach(&g_parent, ParamsFor(backend, 50, ProfileStorage("p")), &d), "attached");
+    check(!host.NeedsPeriodicCookieWriteback(), "no-cookie-report host does not need periodic writeback");
+    host.OnSurfaceActivated(50, true, "");
+    log.Run();
+    host.PollPeriodicCookieWriteback();
+    check(log.Count(report_cmd) == 0, "no-cookie-report poll sends nothing");
+  }
+
+  // 2. OTR / writeback-disallowed -> NeedsPeriodicCookieWriteback false, poll is no-op.
+  {
+    Log log;
+    Delegate d;
+    int64_t now_sec = 100;
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), backend,
+                               writable_mask, [&]() { return now_sec; });
+    DrmStoragePolicy otr = ComputeDrmStoragePolicy(/*is_otr=*/true, "p");
+    check(host.Attach(&g_parent, ParamsFor(backend, 51, otr), &d), "attached OTR");
+    check(!host.NeedsPeriodicCookieWriteback(), "OTR host does not need periodic writeback");
+    host.OnSurfaceActivated(51, true, "");
+    log.Run();
+    host.PollPeriodicCookieWriteback();
+    check(log.Count(report_cmd) == 0, "OTR poll sends nothing");
+  }
+
+  // 3. Writable profile + ReportsCookies() == true: throttled at 10s, resets on URL change,
+  //    not pushed back by reply within 10s, suppressed right after load report or SetVisible(false),
+  //    and stops after crash/detach.
+  {
+    Log log;
+    Delegate d;
+    int64_t now_sec = 100;
+    DrmInvarContainerHost host(std::make_unique<FakeSurface>(&log), backend,
+                               writable_mask, [&]() { return now_sec; });
+    check(host.Attach(&g_parent, ParamsFor(backend, 52, ProfileStorage("p")), &d), "attached writable");
+    check(host.NeedsPeriodicCookieWriteback(), "attached writable host needs periodic writeback");
+    // Before activation: poll is a no-op.
+    host.PollPeriodicCookieWriteback();
+    check(log.Count(report_cmd) == 0, "poll before activation sends nothing");
+
+    host.OnSurfaceActivated(52, true, "");
+    DrmNavigationState s1;
+    s1.url = "https://www.netflix.com/watch/1";
+    host.OnSurfaceNavigationState(52, s1);
+    log.Run();
+
+    // Unsolicited navigation-completion cookie report at t=100 throttles poll until t=110.
+    host.OnSurfaceCookiesChanged(52, s1.url, {Cookie("sid")});
+    log.Run();
+    check(d.cookie_reports == 1, "initial navigation cookie report delivered");
+    now_sec = 109;
+    host.PollPeriodicCookieWriteback();
+    check(log.Count(report_cmd) == 0, "poll within 10s of navigation report is throttled");
+
+    // At t=110 (+10s): poll fires.
+    now_sec = 110;
+    host.PollPeriodicCookieWriteback();
+    check(log.Count(report_cmd) == 1, "poll fires at +10s");
+
+    // Async reply arriving at t=111 must NOT push throttle window past t=120.
+    now_sec = 111;
+    host.OnSurfaceCookiesChanged(52, s1.url, {Cookie("sid")});
+    log.Run();
+    check(d.cookie_reports == 2, "polled cookie report delivered");
+    now_sec = 119;
+    host.PollPeriodicCookieWriteback();
+    check(log.Count(report_cmd) == 1, "poll at t=119 still throttled");
+    now_sec = 120;
+    host.PollPeriodicCookieWriteback();
+    check(log.Count(report_cmd) == 2, "poll fires on time at t=120 despite t=111 reply");
+
+    // Navigating to a new URL allows polling immediately without waiting 10s.
+    DrmNavigationState s2;
+    s2.url = "https://www.netflix.com/watch/2";
+    host.OnSurfaceNavigationState(52, s2);
+    log.Run();
+    now_sec = 122;
+    host.PollPeriodicCookieWriteback();
+    check(log.Count(report_cmd) == 3, "poll fires immediately after URL change");
+
+    // SetVisible(false) always forces reportCookies and refreshes throttle window.
+    host.SetVisible(true);
+    now_sec = 125;
+    host.SetVisible(false);
+    check(log.Count(report_cmd) == 4, "SetVisible(false) forces immediate reportCookies");
+    now_sec = 130;
+    host.PollPeriodicCookieWriteback();
+    check(log.Count(report_cmd) == 4, "poll within 10s of SetVisible(false) is throttled");
+    now_sec = 135;
+    host.PollPeriodicCookieWriteback();
+    check(log.Count(report_cmd) == 5, "poll fires 10s after SetVisible(false)");
+
+    // Crash/detach disables periodic writeback.
+    host.OnSurfaceFailed(52, DrmInvarFailure::kRendererExited);
+    log.Run();
+    check(!host.NeedsPeriodicCookieWriteback(), "crashed host no longer needs periodic writeback");
+    now_sec = 200;
+    host.PollPeriodicCookieWriteback();
+    check(log.Count(report_cmd) == 5, "crashed host poll sends nothing");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1669,6 +1786,7 @@ int main() {
     TestOpenReportCookiesReloadBypassAndHideReport(backend);
     TestInitialCookieReconciliation(backend);
     TestReentrantCallbackTeardownWhileSurfaceAlive(backend);
+    TestPeriodicCookieWritebackParity(backend);
   }
   std::cout << "DRM_CONTAINER_HOST_INVAR_PASS checks=" << g_checks << "\n";
   return 0;
