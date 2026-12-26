@@ -112,9 +112,6 @@ enum class DrmDomainClass {
 // `user_allowlist` and `user_denylist` hold canonical domains (see
 // `IsCanonicalDrmDomain`): whoever stores a user's entry canonicalizes it.
 struct DrmRoutingConfig {
-  // The master switch, off by default: until it is turned on no site is
-  // classified, so no tab routes, prompts, or creates a container (PDR-010).
-  bool enabled = false;
   bool auto_switch_dedicated_domains = true;
   bool auto_switch_on_demand_eme = false;
   std::vector<std::string> user_allowlist;
@@ -168,8 +165,7 @@ struct DrmRule {
 };
 
 inline DrmRule MatchDrmRule(const DrmUrl& url, const DrmRoutingConfig& config) {
-  if (!config.enabled || !url.is_https() ||
-      DrmMatchingDomain(url.host, config.user_denylist)) {
+  if (!url.is_https() || DrmMatchingDomain(url.host, config.user_denylist)) {
     return {};
   }
   if (auto d = DrmMatchingDomain(url.host, kDefaultOnDemandEmeDomains)) {
@@ -345,7 +341,7 @@ inline DrmRoute RouteDrmUrl(const DrmUrl& url, const DrmRoutingConfig& config) {
 // kOnDemandEmeOnly rather than kNone.
 inline DrmRoute RouteUnlistedDrmEmeUrl(const DrmUrl& url,
                                        const DrmRoutingConfig& config) {
-  if (!config.enabled || !url.is_https() || !IsCanonicalDrmDomain(url.host) ||
+  if (!url.is_https() || !IsCanonicalDrmDomain(url.host) ||
       DrmMatchingDomain(url.host, config.user_denylist)) {
     return {};
   }
@@ -382,10 +378,10 @@ inline std::string DrmSiteDomainForUrl(const DrmUrl& url,
 //   - "never": site is in `user_denylist`
 //   - "all": `auto_switch_on_demand_eme` is enabled
 //   - "site": site is in `user_on_demand_allowlist`
-//   - "": nothing remembered (or master switch off / non-HTTPS)
+//   - "": nothing remembered (or non-HTTPS)
 inline std::string DrmRememberedState(const DrmUrl& url,
                                       const DrmRoutingConfig& config) {
-  if (!config.enabled || !url.is_https() || !IsCanonicalDrmDomain(url.host)) {
+  if (!url.is_https() || !IsCanonicalDrmDomain(url.host)) {
     return {};
   }
   if (DrmMatchingDomain(url.host, config.user_denylist)) {

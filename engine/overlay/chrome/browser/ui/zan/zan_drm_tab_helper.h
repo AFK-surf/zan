@@ -39,7 +39,6 @@ namespace zan {
 
 struct DrmEmeSignal;
 
-inline constexpr char kDrmTabEnabledPref[] = "zan.mixed_drm_tab.enabled";
 inline constexpr char kDrmTabAutoDedicatedPref[] =
     "zan.mixed_drm_tab.auto_switch_dedicated";
 inline constexpr char kDrmTabAutoEmePref[] =
@@ -48,10 +47,8 @@ inline constexpr char kDrmTabAllowlistPref[] = "zan.mixed_drm_tab.allowlist";
 inline constexpr char kDrmTabOnDemandAllowlistPref[] =
     "zan.mixed_drm_tab.on_demand_allowlist";
 inline constexpr char kDrmTabDenylistPref[] = "zan.mixed_drm_tab.denylist";
-inline constexpr char kDrmTabSwitch[] = "zan-mixed-drm-tab";
 
 void RegisterDrmTabProfilePrefs(PrefRegistrySimple* registry);
-bool IsDrmTabEnabled(Profile* profile);
 bool IsSystemDrmAvailable();
 DrmRoutingConfig DrmRoutingConfigFromPrefs(Profile* profile);
 base::DictValue BuildDrmSnapshotDict(const DrmDisplaySnapshot& snap);
@@ -258,7 +255,7 @@ class ZanDrmTabStripObserver final : public TabStripModelObserver {
       ZanDrmTabHelper::FallbackToastCallback on_fallback_toast =
           ZanDrmTabHelper::FallbackToastCallback());
  private:
-  void AttachIfEnabled(content::WebContents* contents, bool active_in_strip);
+  void AttachHelper(content::WebContents* contents, bool active_in_strip);
   void ApplyCallbacksToHelper(ZanDrmTabHelper* helper);
   void SyncVisibleInStrip();
   raw_ptr<TabStripModel> model_ = nullptr;

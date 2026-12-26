@@ -64,12 +64,9 @@ DrmUrl Url(std::string_view host,
   return url;
 }
 
-// Routing is off until someone turns it on; the tests of what it then does
-// start from here.
+// Routing is enabled by default with zero flags.
 DrmRoutingConfig Enabled() {
-  DrmRoutingConfig config;
-  config.enabled = true;
-  return config;
+  return DrmRoutingConfig{};
 }
 
 void TestBackends() {
@@ -180,15 +177,46 @@ void TestClassification() {
             DrmDomainClass::kDedicatedStreaming,
         "The denylist covers only what it names");
 
+  // Default config (zero flags): ordinary HTTPS sites and non-HTTPS schemes
+  // are never classified; L3 audio and on-demand sites are never auto-switched
+  // as dedicated streaming sites.
   const DrmRoutingConfig untouched;
-  check(!untouched.enabled, "Routing is off by default");
-  check(ClassifyDrmDomain(Url("www.netflix.com"), untouched) ==
-                DrmDomainClass::kNone &&
-            ClassifyDrmDomain(Url("www.youtube.com", "/watch", "v=1"),
-                              untouched) == DrmDomainClass::kNone &&
-            ClassifyDrmDomain(Url("open.spotify.com", "/track/7"), untouched) ==
-                DrmDomainClass::kNone,
-        "Off, which is the default, no site is classified at all");
+  for (const char* host :
+       {"example.com", "github.com", "google.com", "wikipedia.org"}) {
+    check(MatchDrmRule(Url(host, "/"), untouched).cls ==
+                  DrmDomainClass::kNone &&
+              !RouteDrmUrl(Url(host, "/"), untouched),
+          "Default config: ordinary HTTPS site is never classified or routed");
+  }
+  {
+    DrmUrl http_netflix = Url("netflix.com", "/watch/1");
+    http_netflix.scheme = "http";
+    DrmUrl chrome_settings;
+    chrome_settings.scheme = "chrome";
+    chrome_settings.host = "settings";
+    chrome_settings.spec = "chrome://settings";
+    DrmUrl about_blank;
+    about_blank.scheme = "about";
+    about_blank.spec = "about:blank";
+    for (const DrmUrl& non_https : {http_netflix, chrome_settings, about_blank}) {
+      check(MatchDrmRule(non_https, untouched).cls == DrmDomainClass::kNone &&
+                !RouteDrmUrl(non_https, untouched),
+            "Default config: non-HTTPS URL is never classified or routed");
+    }
+  }
+  for (const char* host : {"spotify.com", "open.spotify.com", "tidal.com"}) {
+    check(ClassifyDrmDomain(Url(host, "/track/7"), untouched) ==
+              DrmDomainClass::kOnDemandEmeOnly,
+          "Default config: L3 audio site stays on-demand EME only");
+  }
+  for (const char* host : {"youtube.com", "www.youtube.com", "youtu.be"}) {
+    check(ClassifyDrmDomain(Url(host, "/watch", "v=1"), untouched) ==
+              DrmDomainClass::kOnDemandEmeOnly,
+          "Default config: YouTube stays on-demand EME only");
+  }
+  check(ClassifyDrmDomain(Url("www.netflix.com", "/watch/1"), untouched) ==
+            DrmDomainClass::kDedicatedStreaming,
+        "Default config: dedicated streaming site is classified by default");
 }
 
 void TestMediaScopes() {
@@ -479,10 +507,11 @@ void TestRoutes() {
             !RouteDrmUrl(Url("www.netflix.com"), cfg) &&
             RouteDrmUrl(Url("www.youtube.com", "/watch", "v=FILM1"), cfg) == film,
         "The denylist is asked about the address, not the film");
-  check(!RouteDrmUrl(Url("www.netflix.com"), DrmRoutingConfig{}) &&
-            !RouteDrmUrl(Url("www.youtube.com", "/watch", "v=FILM1"),
-                         DrmRoutingConfig{}),
-        "Off by default: nothing routes");
+  check(RouteDrmUrl(Url("www.netflix.com"), DrmRoutingConfig{}) ==
+                DrmRoute{Kind::kWholeSite, "netflix.com"} &&
+            !RouteDrmUrl(Url("example.com"), DrmRoutingConfig{}) &&
+            !RouteDrmUrl(Url("github.com"), DrmRoutingConfig{}),
+        "Default config routes dedicated sites and rejects ordinary sites");
 }
 
 void TestShortcuts() {
@@ -530,7 +559,6 @@ void TestShortcuts() {
 
 void TestUnlistedEmeAndRememberedState() {
   DrmRoutingConfig cfg;
-  cfg.enabled = true;
   const DrmUrl unlisted = Url("play.example.com", "/watch/42");
   const DrmUrl unlisted_www = Url("www.vimeo.com", "/12345");
   const DrmUrl http_unlisted = {"http://play.example.com/watch/42", "http",
@@ -621,10 +649,8 @@ void TestUnlistedEmeAndRememberedState() {
         "Denylist takes precedence over 'all' and 'site'");
   check(!RouteUnlistedDrmEmeUrl(unlisted, deny_cfg),
         "Denylisted unlisted site is refused by RouteUnlistedDrmEmeUrl");
-  DrmRoutingConfig off_cfg = deny_cfg;
-  off_cfg.enabled = false;
-  check(DrmRememberedState(unlisted, off_cfg).empty(),
-        "Master switch off clears remembered state");
+  check(DrmRememberedState(http_unlisted, deny_cfg).empty(),
+        "Non-HTTPS URL clears remembered state");
 }
 
 }  // namespace

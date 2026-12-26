@@ -211,7 +211,6 @@ void TestWindowDetachDoesNotPoisonStateMachine() {
   using zan::DrmUrl;
 
   DrmRoutingConfig cfg;
-  cfg.enabled = true;
   cfg.auto_switch_dedicated_domains = true;
 
   DrmTabStateMachine sm(DrmPlatform::kWindows, /*system_drm_available=*/true);
@@ -341,7 +340,6 @@ struct StubPromptClient final : zan::DrmTabControllerClient {
 void TestPromptDecisionAcceptanceReturn() {
   StubPromptClient client;
   zan::DrmRoutingConfig cfg;
-  cfg.enabled = true;
   cfg.auto_switch_dedicated_domains = false;
   cfg.auto_switch_on_demand_eme = false;
   zan::DrmTabController ctrl(&client, zan::DrmPlatform::kWindows, true, false,

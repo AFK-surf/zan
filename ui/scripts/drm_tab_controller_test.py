@@ -80,11 +80,16 @@ DrmUrl Url(std::string_view host,
   return url;
 }
 
-// Routing is off until someone turns it on; the tests of what it then does
-// start from here.
+// Routing is enabled by default with zero flags.
 DrmRoutingConfig Enabled() {
+  return DrmRoutingConfig{};
+}
+
+// Production withdrawal path: denylisting active sites via settings.
+DrmRoutingConfig DenyAllKnown() {
   DrmRoutingConfig config;
-  config.enabled = true;
+  config.user_denylist = {"netflix.com", "disneyplus.com", "youtube.com",
+                          "youtu.be"};
   return config;
 }
 
@@ -625,29 +630,76 @@ std::unique_ptr<DrmTabController> InContainer(FakeClient& client) {
 }
 
 void TestOrdinaryTabsTouchNothing() {
-  FakeClient off;
-  auto untouched = Tab(off, false, DrmRoutingConfig{});
-  for (const DrmUrl& url : {kNetflix, kFilm, kElsewhere}) {
-    Go(*untouched, url);
-    untouched->OnEmePlaybackFailure(untouched->navigation_serial());
-    untouched->OnUserRequestContainer();
-    untouched->OnTabShownChanged(false);
-    untouched->OnTabShownChanged(true);
-  }
-  untouched->OnTabClosed();
-  check(off.calls == 0 && off.hosts.empty() && !untouched->has_host(),
-        "Off by default: not one call reaches the browser or a container");
-  untouched.reset();
-  check(off.calls == 0, "...nor when the tab's controller is destroyed");
+  // Default config (zero flags): ordinary HTTPS sites, non-HTTPS schemes,
+  // L3 audio sites, and on-demand sites without an EME failure must never
+  // create a container, read/write cookies, park/mute, or intercept shortcuts.
+  const DrmRoutingConfig default_cfg;
+  DrmUrl http_netflix = Url("netflix.com", "/watch/1");
+  http_netflix.scheme = "http";
+  http_netflix.spec = "http://netflix.com/watch/1";
+  DrmUrl chrome_settings;
+  chrome_settings.scheme = "chrome";
+  chrome_settings.host = "settings";
+  chrome_settings.spec = "chrome://settings";
+  DrmUrl about_blank;
+  about_blank.scheme = "about";
+  about_blank.spec = "about:blank";
 
-  FakeClient on;
-  auto plain = Tab(on);
-  Go(*plain, kElsewhere);
-  plain->OnTabShownChanged(false);
-  plain->OnTabClosed();
-  plain.reset();
-  check(on.calls == 0 && on.hosts.empty(),
-        "Turned on: a tab on an ordinary site still touches nothing");
+  for (DrmPlatform platform : {DrmPlatform::kMacOS, DrmPlatform::kWindows}) {
+    FakeClient client;
+    auto plain = std::make_unique<DrmTabController>(
+        &client, platform, /*system_drm_available=*/true, /*is_otr=*/false,
+        "profile-a", default_cfg, /*shown=*/true);
+    for (const DrmUrl& url :
+         {kElsewhere, Url("github.com", "/AFK-surf/zan"),
+          Url("google.com", "/search", "q=zan"),
+          Url("wikipedia.org", "/wiki/Browser"), http_netflix, chrome_settings,
+          about_blank, Url("spotify.com", "/"), Url("open.spotify.com", "/track/1"),
+          Url("tidal.com", "/"), Url("youtube.com", "/"), kFilm,
+          Url("youtu.be", "/FILM")}) {
+      Go(*plain, url);
+      plain->OnTabShownChanged(false);
+      plain->OnTabShownChanged(true);
+      check(plain->state() == DrmTabState::kChromium &&
+                !ShouldInterceptHotPathForDrmTab(plain->state()),
+            "Default config: everyday/non-HTTPS/L3/on-demand page stays in Chromium");
+    }
+    plain->OnTabClosed();
+    check(client.calls == 0 && client.hosts.empty() && !plain->has_host() &&
+              client.cookie_reads.empty() && client.written.empty() &&
+              client.park_calls == 0 && client.shortcuts.empty(),
+          "Default config: zero containers, cookies, parking, or shortcuts on ordinary pages");
+    plain.reset();
+    check(client.calls == 0, "...nor when the tab's controller is destroyed");
+  }
+
+  // Linux and unavailable runtime fail open even on dedicated streaming sites.
+  for (const auto& [platform, avail] :
+       std::vector<std::pair<DrmPlatform, bool>>{
+           {DrmPlatform::kLinux, true},
+           {DrmPlatform::kMacOS, false},
+           {DrmPlatform::kWindows, false},
+       }) {
+    FakeClient client;
+    auto tab = std::make_unique<DrmTabController>(
+        &client, platform, avail, /*is_otr=*/false, "profile-a", default_cfg,
+        /*shown=*/true);
+    for (const DrmUrl& url : {kNetflix, Url("tv.apple.com", "/"), kFilm}) {
+      Go(*tab, url);
+      tab->OnEmePlaybackFailure(tab->navigation_serial());
+      tab->OnUserRequestContainer();
+      check(tab->state() == DrmTabState::kChromium &&
+                !ShouldInterceptHotPathForDrmTab(tab->state()),
+            "Linux/unavailable runtime stays in Chromium even on streaming sites");
+    }
+    tab->OnTabClosed();
+    check(client.calls == 0 && client.hosts.empty() && !tab->has_host() &&
+              client.cookie_reads.empty() && client.written.empty() &&
+              client.park_calls == 0 && client.shortcuts.empty(),
+          "Linux/unavailable runtime touches nothing on streaming sites");
+    tab.reset();
+    check(client.calls == 0, "...nor on teardown");
+  }
 }
 
 void TestActivation() {
@@ -952,7 +1004,7 @@ void TestSwitches() {
     auto tab = InContainer(client);
     FakeHost* host = client.host();
     if (which == 0) {
-      tab->OnConfigChanged(DrmRoutingConfig{});
+      tab->OnConfigChanged(DenyAllKnown());
     } else if (which == 1) {
       tab->OnRuntimeUnavailable();
     } else {
@@ -960,7 +1012,7 @@ void TestSwitches() {
     }
     check(tab->state() == DrmTabState::kChromium && !host->attached() &&
               !client.parked && !tab->display_state().in_container,
-          "The master switch, a system engine that went away, and the user "
+          "Denylisting, a system engine that went away, and the user "
           "each take the tab out at once");
   }
 }
@@ -1222,19 +1274,19 @@ void TestPrompts() {
           "...also in an incognito tab that had chosen the same itself");
   }
   {
-    // Saving "always switch" comes back with the master switch off.
+    // Saving "always switch" comes back with the site denylisted.
     FakeClient client;
     auto tab = Tab(client);
     Go(*tab, kFilm);
     tab->OnEmePlaybackFailure(tab->navigation_serial());
     client.hook_on = "PersistDrmAutoSwitchOnEme";
-    client.hook = [&] { tab->OnConfigChanged(DrmRoutingConfig{}); };
+    client.hook = [&] { tab->OnConfigChanged(DenyAllKnown()); };
     tab->OnPromptDecision(DrmPromptChoice::kAutoSwitchProtectedFilms,
                           client.prompt.prompt_id);
     check(client.saved_auto == 1 && tab->state() == DrmTabState::kChromium &&
               client.hosts.empty() && client.parks == 0 &&
               !client.prompt_shown && !tab->display_state().activating,
-          "Switched off while the choice was being saved: the prompt is "
+          "Denylisted while the choice was being saved: the prompt is "
           "hidden and nothing is created, parked, or marked as switching");
   }
   {
@@ -1291,7 +1343,7 @@ void TestLeavingLoadsTheAddress() {
     } else if (how == 2) {
       tab->OnUserSwitchToChromium();
     } else if (how == 3) {
-      tab->OnConfigChanged(DrmRoutingConfig{});
+      tab->OnConfigChanged(DenyAllKnown());
     } else {
       tab->OnRuntimeUnavailable();
     }
@@ -3165,7 +3217,7 @@ void TestInterruptedActionsSettle() {
     CheckSettled(client, *tab, false);
   }
   {
-    // The prompt is answered, and the master switch turned off, from inside
+    // The prompt is answered, and the site denylisted, from inside
     // the call that shows it.
     FakeClient client;
     auto tab = Tab(client);
@@ -3176,7 +3228,7 @@ void TestInterruptedActionsSettle() {
                             tab->state() == DrmTabState::kPromptPending
                                 ? client.prompt.prompt_id
                                 : 0);
-      tab->OnConfigChanged(DrmRoutingConfig{});
+      tab->OnConfigChanged(DenyAllKnown());
     };
     Go(*tab, kFilm);
     tab->OnEmePlaybackFailure(tab->navigation_serial());
@@ -3425,7 +3477,7 @@ void TestEveryCallOutMayComeBack() {
               break;
             case Reenter::kSwitchOff:
               client.switched_off = true;
-              tab->OnConfigChanged(DrmRoutingConfig{});
+              tab->OnConfigChanged(DenyAllKnown());
               break;
             case Reenter::kEngineGone: tab->OnRuntimeUnavailable(); break;
             case Reenter::kBackToChromium:

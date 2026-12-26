@@ -54,9 +54,7 @@ DrmUrl Url(std::string_view host,
 }
 
 DrmRoutingConfig EnabledConfig() {
-  DrmRoutingConfig cfg;
-  cfg.enabled = true;
-  return cfg;
+  return DrmRoutingConfig{};
 }
 
 const DrmUrl kNetflix = Url("www.netflix.com", "/browse");

@@ -299,7 +299,7 @@ class DrmTabStateMachine {
     prompt_scope_ = scope;
     prompt_accounting_key_ = AccountingRoute(current_url_, scope, config);
     DrmTabAction action = Simple(DrmTabActionKind::kShowPrompt);
-    action.backend = Backend(config);
+    action.backend = Backend();
     action.prompt_id = prompt_id_;
     action.target_url = current_url_;
     action.scope = scope;
@@ -413,9 +413,9 @@ class DrmTabStateMachine {
                          : DrmTabAction{};
   }
 
-  // The kill switch and every other settings change take effect at once: a
-  // tab whose page the new settings no longer route is back in Chromium when
-  // this returns.
+  // Settings changes (such as denylisting a site) take effect at once: a tab
+  // whose page the new settings no longer route is back in Chromium when this
+  // returns.
   DrmTabAction OnPolicyConfigChanged(const DrmRoutingConfig& config) {
     const Cause cause = HasContainer() ? Cause::kStay : Cause::kPromptAccepted;
     return Admit(cause, current_url_, config)
@@ -441,17 +441,16 @@ class DrmTabStateMachine {
 
   bool HasContainer() const { return ShouldInterceptHotPathForDrmTab(state_); }
 
-  DrmContainerBackend Backend(const DrmRoutingConfig& config) const {
-    return config.enabled && !closed_
-               ? SelectDrmBackend(platform_, system_drm_available_)
-               : DrmContainerBackend::kChromiumNative;
+  DrmContainerBackend Backend() const {
+    return !closed_ ? SelectDrmBackend(platform_, system_drm_available_)
+                    : DrmContainerBackend::kChromiumNative;
   }
 
   // The one gate. Every way into the container, and every way of staying in
   // it, asks here and nowhere else what the tab may be in the container for
   // at `url`: a whole site, one film, or nothing. For every cause alike:
-  //   1. the settings as they are now route `url` (the master switch, the
-  //      denylist, a system engine to use, a film on an on-demand site);
+  //   1. the settings as they are now route `url` (the denylist, a system
+  //      engine to use, a film on an on-demand site);
   //   2. the tab has not been taken off that site or film (the user switched
   //      back or declined, a crash, a failed activation, a container that
   //      kept leaving). Keyed by the route:
@@ -491,7 +490,7 @@ class DrmTabStateMachine {
         }
       }
     }
-    if (Backend(config) == DrmContainerBackend::kChromiumNative || !route ||
+    if (Backend() == DrmContainerBackend::kChromiumNative || !route ||
         (cause != Cause::kUserRequested && taken_off_.count(acct) > 0) ||
         (cause == Cause::kEmeFailed &&
          (eme_serial == 0 || eme_serial != eme_serial_))) {
@@ -508,7 +507,7 @@ class DrmTabStateMachine {
                    route == prompt_scope_ && acct == prompt_accounting_key_;
         break;
       case Cause::kStay:
-        admitted = HasContainer() && Backend(config) == active_backend_ &&
+        admitted = HasContainer() && Backend() == active_backend_ &&
                    route == active_scope_;
         break;
       case Cause::kEmeFailed:
@@ -541,7 +540,7 @@ class DrmTabStateMachine {
     HidePrompt();
     ++generation_;
     state_ = DrmTabState::kActivating;
-    active_backend_ = Backend(config);
+    active_backend_ = Backend();
     active_accounting_key_ = AccountingRoute(current_url_, scope, config);
     active_scope_ = std::move(scope);
     last_fallback_reason_ = DrmFallbackReason::kNone;
