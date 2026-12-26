@@ -1,0 +1,871 @@
+///| Mutation-hardened unit and craft tests for Wave 4C-2B ("System Playback" Card + Site Controls + Wiring):
+///| - Prompt Card (340pt, Light/Dark x Normal/OTR, all 5 `drmPromptDecision` choices, full Arrow wrap-around,
+///|   `prompt_url` host priority, `prompt_id` reset, mount-invisible & reactive auto-close, 0 contrast faults, 0Hz idle)
+///| - Info Card (280pt, Light/Dark, playing/activating/offer fallback reasons incl. user-requested, real `webkit-fairplay`
+///|   vs `webview2` vs empty-backend platform fallback, Forget keeps open, remembered row hidden outside playing,
+///|   Switch Back / Retry / Use System Playback close, split-pane `tabId` routing)
+///| - Site Controls `System Playback` row (0px when empty/old host, `in_container`/`activating` precedence over
+///|   `remembered == "never"`, `remembered=site + can_reenter` -> Use, closes panel on click, 0 contrast faults)
+///| - Sidebar capsule interactive badge wiring (inline fallback + native `popupV1` full integration: `popupGeometry` ->
+///|   `popupOpen` with 340pt width & badge anchor, `sj_popup_menu` decoding, `build_overlay_view` cross-surface RPC routing,
+///|   Escape `dismiss` + `popupClose`, unified outside-click close without deciding, two-tab A->B->A once-per-`(tabId, promptId)`
+///|   auto-open, layout/library guards, narrow 200..340pt 0pt overflow, tab switch / badge disappear / overdue popup cancel)
+///| - Overlay `intent == "drmCard"` (`scope == "active"` and `"<tabId>"`, single `overlayClose` on Escape, scope retarget,
+///|   vanished split tab auto-closes instead of hijacking active tab, `offer -> prompt` 280->340pt resize, 0 craft faults)
+
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn drm_card_store(calls : Array[(String, String)]) -> SidebarStore {
+  SidebarStore::new(1, fn(m : String, p : String) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+}
+
+fn drm_card_sample_snap(
+  active_drm_json : String,
+  tab42_drm_json : String,
+  otr~ : Bool = false,
+  active_tab_id~ : Int = 10,
+  split_active~ : Bool = false,
+  top_toolbar~ : Bool = false,
+  popup_v1~ : Bool = false,
+  extra~ : String = "",
+  omit_tab42~ : Bool = false,
+) -> SidebarSnapshot {
+  let otr_s = if otr { "true" } else { "false" }
+  let split_s = if split_active { "true" } else { "false" }
+  let tb_s = if top_toolbar { "true" } else { "false" }
+  let caps_field = if popup_v1 { ",\"hostCaps\":{\"popupV1\":true}" } else { "" }
+  let active_field = if active_drm_json != "" { ",\"activeDrm\":" + active_drm_json } else { "" }
+  let tab10_field = if active_tab_id == 10 && active_drm_json != "" { ",\"drm\":" + active_drm_json } else { "" }
+  let tab42_entry = if omit_tab42 {
+    ""
+  } else {
+    let tab42_field = if tab42_drm_json != "" { ",\"drm\":" + tab42_drm_json } else { "" }
+    ",{\"id\":42,\"title\":\"Other Cinema\",\"url\":\"https://stream.example/watch/9\",\"spaceId\":\"sp-1\",\"pinned\":false" +
+      tab42_field + "}"
+  }
+  let raw = "{\"windowId\":\"w-drm\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":\{active_tab_id},\"activeUrl\":\"https://cinema.example/film/2041\",\"isOffTheRecord\":\{otr_s},\"darkMode\":false,\"sidebarPinned\":true,\"sidebarWidth\":240,\"splitActive\":\{split_s},\"topToolbarVisible\":\{tb_s}" +
+    caps_field +
+    ",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":10,\"title\":\"Where the Light Ends\",\"url\":\"https://cinema.example/film/2041\",\"spaceId\":\"sp-1\",\"pinned\":false" +
+    tab10_field + "}" + tab42_entry + "]" + active_field + extra + "}"
+  parse_snapshot_json(raw)
+}
+
+fn drm_card_zero_hz(t : ui::Tester, label : String) -> Unit {
+  let mut unwanted = 0
+  for _ in 0..<24 {
+    if t.wanted_after().is_finite() || t.frames_paced() > 0.0 || !t.cycles().is_empty() {
+      unwanted += 1
+      t.frame(ms=16.6667)
+    }
+  }
+  debug_assert(
+    unwanted == 0 && !t.wanted_after().is_finite() && t.frames_paced() == 0.0 && t.cycles().is_empty(),
+    "\{label}: expected 0Hz idle, got unwanted=\{unwanted} wanted_after=\{t.wanted_after()} cycles=\{t.cycles().join(",")}",
+  )
+}
+
+test "Prompt Card covers Normal/OTR Light/Dark copy, all 5 drmPromptDecision choices, full Arrow wrap, prompt_url host, prompt_id reset, mount-invisible auto-close, and 0Hz idle" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for otr in [false, true] {
+        let calls : Array[(String, String)] = []
+        let closed = signals::ref_new(0)
+        let store = drm_card_store(calls)
+        // Use a distinct prompt.url host ("player.example") vs tab url ("cinema.example") to verify C17.
+        let prompt_json = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":19,\"backend\":\"webview2\",\"url\":\"https://player.example/embed/2041\"}}"
+        store.apply_snapshot(drm_card_sample_snap(prompt_json, "", otr=otr))
+        debug_assert(drm_card_width_for(store, "active") == 340, "prompt card width 340")
+
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            lg::provide_dark_by(root, fn() { Some(dark) })
+            let _ = root.box(fn(card : view::View) -> Unit {
+              let _ = card.width(DRM_PROMPT_CARD_W).radius(DRM_CARD_R).ground(sidebar_menu_ground_for(dark))
+              build_drm_card_body(card, store, fn() { "active" }, fn() { closed.v += 1 }, dark_by=fn() { dark })
+            })
+          },
+          w=360.0,
+          h=280.0,
+          theme=lg::ui_theme,
+        )
+        t.run_for(200.0)
+        t.draw()
+
+        debug_assert(t.find("This video needs System Playback") is Some(_), "prompt heading")
+        if otr {
+          debug_assert(t.find("The page will reload and you’ll need to sign in again. Extensions don’t run there.") is Some(_), "OTR subtitle")
+        } else {
+          debug_assert(t.find("The page will reload. Extensions don’t run there.") is Some(_), "normal subtitle")
+        }
+        debug_assert(t.find("You’ll be asked again next time.") is Some(_), "default none hint")
+        debug_assert(t.query(view::Role::Button, label="Not Now") is Some(_), "default secondary Not Now")
+        debug_assert(t.query(view::Role::Button, label="Use System Playback") is Some(_), "primary button")
+        debug_assert(t.contrast_faults().length() == 0, "prompt card contrast (dark=\{dark} otr=\{otr}): " + t.contrast_faults().join("; "))
+
+        // 1. Default ("none") primary -> this_film_only; secondary -> dismiss.
+        t.act(view::Role::Button, view::Action::Activate, label="Use System Playback")
+        t.draw()
+        debug_assert(calls.length() == 1 && calls[0].0 == "drmPromptDecision" && calls[0].1 == "{\"promptId\":19,\"choice\":\"this_film_only\"}", "this_film_only: \{calls[0].1}")
+        debug_assert(closed.v == 1, "primary closes card")
+
+        t.act(view::Role::Button, view::Action::Activate, label="Not Now")
+        t.draw()
+        debug_assert(calls.length() == 2 && calls[1].1 == "{\"promptId\":19,\"choice\":\"dismiss\"}", "Not Now dismiss: \{calls[1].1}")
+        debug_assert(closed.v == 2, "Not Now closes card")
+
+        // 2. Select "This Site" -> secondary morphs to "Never on This Site", hint uses prompt_url host ("player.example").
+        t.click(view::Role::Radio, label="This Site")
+        t.run_for(120.0)
+        t.draw()
+        debug_assert(t.query(view::Role::Button, label="Never on This Site") is Some(_), "site secondary morph")
+        if otr {
+          debug_assert(t.find("Remembered in this tab only, until it closes.") is Some(_), "OTR site hint")
+        } else {
+          debug_assert(t.find("Applies to protected videos on player.example.") is Some(_), "normal site hint uses prompt_url host")
+        }
+        t.act(view::Role::Button, view::Action::Activate, label="Use System Playback")
+        t.draw()
+        debug_assert(calls.length() == 3 && calls[2].1 == "{\"promptId\":19,\"choice\":\"always_for_site\"}", "always_for_site: \{calls[2].1}")
+        t.act(view::Role::Button, view::Action::Activate, label="Never on This Site")
+        t.draw()
+        debug_assert(calls.length() == 4 && calls[3].1 == "{\"promptId\":19,\"choice\":\"never_for_domain\"}", "never_for_domain: \{calls[3].1}")
+
+        // 3. Full Arrow wrap-around (kills C04, C05, C06, C07):
+        // "This Site" -> Right -> "All Sites" -> Right wraps to "No" -> Left wraps to "All Sites" -> Left -> "This Site" -> Down -> "All Sites".
+        t.act(view::Role::Radio, view::Action::Focus, label="This Site")
+        t.key(ui::key_code_right)
+        t.run_for(120.0)
+        t.draw()
+        debug_assert(t.get(view::Role::Radio, label="All Sites").check == Some(view::Check::On), "ArrowRight selects All Sites")
+        debug_assert(t.query(view::Role::Button, label="Not Now") is Some(_), "All Sites restores Not Now")
+        if !otr {
+          debug_assert(t.find("Protected videos will switch on their own.") is Some(_), "all sites hint")
+        }
+        t.key(ui::key_code_right)
+        t.draw()
+        debug_assert(t.get(view::Role::Radio, label="No").check == Some(view::Check::On), "ArrowRight wraps All Sites -> No")
+        t.key(ui::key_code_left)
+        t.draw()
+        debug_assert(t.get(view::Role::Radio, label="All Sites").check == Some(view::Check::On), "ArrowLeft wraps No -> All Sites")
+        t.key(ui::key_code_left)
+        t.draw()
+        debug_assert(t.get(view::Role::Radio, label="This Site").check == Some(view::Check::On), "ArrowLeft returns to This Site")
+        t.key(ui::key_code_down)
+        t.draw()
+        debug_assert(t.get(view::Role::Radio, label="All Sites").check == Some(view::Check::On), "ArrowDown selects All Sites")
+        t.act(view::Role::Button, view::Action::Activate, label="Use System Playback")
+        t.draw()
+        debug_assert(calls.length() == 5 && calls[4].1 == "{\"promptId\":19,\"choice\":\"auto_switch\"}", "auto_switch: \{calls[4].1}")
+
+        // 4. Fresh prompt_id resets Remember selection back to "No" ("none").
+        let prompt20_json = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":20,\"backend\":\"webview2\",\"url\":\"https://cinema.example/film/2042\"}}"
+        store.apply_snapshot(drm_card_sample_snap(prompt20_json, "", otr=otr))
+        t.run_for(120.0)
+        t.draw()
+        debug_assert(t.get(view::Role::Radio, label="No").check == Some(view::Check::On), "new prompt_id resets Remember to No")
+
+        // 5. Escape on pending prompt sends dismiss with new promptId=20.
+        drm_card_escape(store, "active", fn(_) { closed.v += 1 })
+        debug_assert(calls.length() == 6 && calls[5].1 == "{\"promptId\":20,\"choice\":\"dismiss\"}", "escape dismiss payload: \{calls[5].1}")
+
+        // 6. Badge turning invisible while open auto-closes card.
+        let prev_closed = closed.v
+        store.apply_snapshot(drm_card_sample_snap("", "", otr=otr))
+        t.run_for(120.0)
+        t.draw()
+        debug_assert(closed.v > prev_closed, "invisible badge auto-closes card")
+        drm_card_zero_hz(t, "prompt card dark=\{dark} otr=\{otr}")
+        t.dispose()
+      }
+    }
+
+    // 7. Mounting card body on an already-invisible badge auto-closes on tick 0 (kills C12).
+    let inv_calls : Array[(String, String)] = []
+    let inv_closed = signals::ref_new(0)
+    let inv_store = drm_card_store(inv_calls)
+    inv_store.apply_snapshot(drm_card_sample_snap("", ""))
+    let t_inv = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.box(fn(card : view::View) -> Unit {
+          build_drm_card_body(card, inv_store, fn() { "active" }, fn() { inv_closed.v += 1 }, dark_by=fn() { false })
+        })
+      },
+      w=320.0,
+      h=200.0,
+      theme=lg::ui_theme,
+    )
+    t_inv.run_for(32.0)
+    t_inv.draw()
+    debug_assert(inv_closed.v >= 1, "already-invisible badge auto-closes on mount")
+    t_inv.dispose()
+  })
+}
+
+test "Info Card covers playing/activating/offer states, real webkit-fairplay vs webview2 vs platform fallback, remembered guard, user-requested copy, and split-pane tabId routing" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[(String, String)] = []
+      let closed = signals::ref_new(0)
+      let store = drm_card_store(calls)
+      let playing_win = "{\"activating\":false,\"inContainer\":true,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":true,\"remembered\":\"site\"}"
+      store.apply_snapshot(drm_card_sample_snap("", playing_win))
+      debug_assert(drm_card_width_for(store, "42") == 280, "info card width 280")
+
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          lg::provide_dark_by(root, fn() { Some(dark) })
+          let _ = root.box(fn(card : view::View) -> Unit {
+            let _ = card.width(DRM_INFO_CARD_W).radius(DRM_CARD_R).ground(sidebar_menu_ground_for(dark))
+            build_drm_card_body(card, store, fn() { "42" }, fn() { closed.v += 1 }, dark_by=fn() { dark })
+          })
+        },
+        w=320.0,
+        h=240.0,
+        theme=lg::ui_theme,
+      )
+      t.run_for(200.0)
+      t.draw()
+      debug_assert(t.find("Using System Playback") is Some(_), "playing title")
+      debug_assert(t.find("Windows is playing this protected video. Extensions don’t run here.") is Some(_), "Windows OS copy")
+      debug_assert(t.find("Automatic on this site") is Some(_), "remembered site label")
+      debug_assert(t.contrast_faults().length() == 0, "info playing contrast dark=\{dark}: " + t.contrast_faults().join("; "))
+
+      // Forget emits drmForgetChoice with tabId:42 and keeps card open.
+      t.act(view::Role::Button, view::Action::Activate, label="Forget")
+      t.draw()
+      debug_assert(calls.length() == 1 && calls[0].0 == "drmForgetChoice" && calls[0].1 == "{\"tabId\":42}", "forget tabId: \{calls[0].1}")
+      debug_assert(closed.v == 0, "forget keeps card open")
+
+      // Switch Back to Normal emits drmSwitchToChromium with tabId:42 and closes.
+      t.act(view::Role::Button, view::Action::Activate, label="Switch Back to Normal")
+      t.draw()
+      debug_assert(calls.length() == 2 && calls[1].0 == "drmSwitchToChromium" && calls[1].1 == "{\"tabId\":42}", "switch back tabId: \{calls[1].1}")
+      debug_assert(closed.v == 1, "switch back closes card")
+
+      // Real host macOS backend `"webkit-fairplay"` + remembered:all shows macOS copy and "Automatic on all sites".
+      let playing_mac = "{\"activating\":false,\"inContainer\":true,\"backend\":\"webkit-fairplay\",\"fallbackReason\":\"none\",\"canReenter\":true,\"remembered\":\"all\"}"
+      store.apply_snapshot(drm_card_sample_snap("", playing_mac))
+      t.run_for(120.0)
+      t.draw()
+      debug_assert(t.find("macOS is playing this protected video. Extensions don’t run here.") is Some(_), "webkit-fairplay macOS OS copy")
+      debug_assert(t.find("Automatic on all sites") is Some(_), "remembered all label")
+
+      // Empty backend falls back to host platform OS label (kills C16).
+      let playing_empty_be = "{\"activating\":false,\"inContainer\":true,\"backend\":\"\",\"fallbackReason\":\"none\",\"canReenter\":true,\"remembered\":\"\"}"
+      store.apply_snapshot(drm_card_sample_snap("", playing_empty_be))
+      t.run_for(120.0)
+      t.draw()
+      let expect_os = if proto::keys_are_macos(ui::platform()) { "macOS" } else { "Windows" }
+      debug_assert(t.find("\{expect_os} is playing this protected video. Extensions don’t run here.") is Some(_), "empty backend falls back to \{expect_os}")
+
+      // Activating state with remembered="site" hides remembered row (kills C22) and shows "Stay in Normal Mode".
+      let act_json = "{\"activating\":true,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"site\"}"
+      store.apply_snapshot(drm_card_sample_snap("", act_json))
+      t.run_for(120.0)
+      t.draw()
+      debug_assert(t.find("Switching to System Playback") is Some(_), "activating title")
+      debug_assert(t.query(view::Role::Button, label="Forget") is None, "remembered row hidden while activating")
+      debug_assert(t.query(view::Role::Button, label="Stay in Normal Mode") is Some(_), "activating stay btn")
+      t.act(view::Role::Button, view::Action::Activate, label="Stay in Normal Mode")
+      t.draw()
+      debug_assert(calls.length() == 3 && calls[2].0 == "drmSwitchToChromium" && calls[2].1 == "{\"tabId\":42}", "activating stay RPC")
+
+      // Crash offer -> "Retry" -> drmRequestContainer.
+      let crashed_json = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"container-crashed\",\"canReenter\":true,\"remembered\":\"site\"}"
+      store.apply_snapshot(drm_card_sample_snap("", crashed_json))
+      t.run_for(120.0)
+      t.draw()
+      debug_assert(t.find("System Playback stopped") is Some(_), "crash title")
+      debug_assert(t.query(view::Role::Button, label="Forget") is None, "remembered row hidden on offer")
+      t.act(view::Role::Button, view::Action::Activate, label="Retry")
+      t.draw()
+      debug_assert(calls.length() == 4 && calls[3].0 == "drmRequestContainer" && calls[3].1 == "{\"tabId\":42}", "crash Retry RPC")
+
+      // Activation-failed offer -> "Retry".
+      let act_fail_json = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"activation-failed\",\"canReenter\":true,\"remembered\":\"\"}"
+      store.apply_snapshot(drm_card_sample_snap("", act_fail_json))
+      t.run_for(120.0)
+      t.draw()
+      debug_assert(t.find("System Playback couldn’t start") is Some(_), "activation-failed title")
+      debug_assert(t.query(view::Role::Button, label="Retry") is Some(_), "activation-failed Retry btn")
+
+      // User-requested offer -> "You’re in normal mode" + "Use System Playback" (kills C23).
+      let user_req_json = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"user-requested\",\"canReenter\":true,\"remembered\":\"\"}"
+      store.apply_snapshot(drm_card_sample_snap("", user_req_json))
+      t.run_for(120.0)
+      t.draw()
+      debug_assert(t.find("You’re in normal mode") is Some(_), "user-requested title")
+      debug_assert(t.find("Protected videos may not play here.") is Some(_), "user-requested subtitle")
+      debug_assert(t.query(view::Role::Button, label="Use System Playback") is Some(_), "user-requested Use System Playback btn")
+
+      // Prompt-dismissed offer -> "Use System Playback" -> drmRequestContainer.
+      let dismissed_json = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"prompt-dismissed\",\"canReenter\":true,\"remembered\":\"\"}"
+      store.apply_snapshot(drm_card_sample_snap("", dismissed_json))
+      t.run_for(120.0)
+      t.draw()
+      debug_assert(t.find("This video needs System Playback") is Some(_), "dismissed offer title")
+      t.act(view::Role::Button, view::Action::Activate, label="Use System Playback")
+      t.draw()
+      debug_assert(calls.length() == 5 && calls[4].0 == "drmRequestContainer" && calls[4].1 == "{\"tabId\":42}", "dismissed offer RPC")
+
+      // Escape on Info Card does NOT emit drmPromptDecision.
+      drm_card_escape(store, "42", fn(_) { closed.v += 1 })
+      debug_assert(calls.length() == 5, "escape on info card sends no drmPromptDecision")
+      drm_card_zero_hz(t, "info card dark=\{dark}")
+      t.dispose()
+    }
+  })
+}
+
+test "Site Controls System Playback row hides when empty, respects precedence, offers Use on site+reenter, and closes panel on action" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = drm_card_store(calls)
+    store.apply_snapshot(drm_card_sample_snap("", ""))
+    debug_assert(!site_drm_row_visible(store.active_drm.untracked()), "hidden on empty/old host")
+
+    let closed = signals::ref_new(0)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.width(site_panel_w).ground(sidebar_menu_ground_for(false)).padding((8.0, 8.0, 8.0, 8.0))
+        site_drm_row(root, store, fn() { closed.v += 1 }, dark_by=fn() { false })
+      },
+      w=240.0,
+      h=120.0,
+      theme=lg::ui_theme,
+    )
+    t.draw()
+    debug_assert(t.find("System Playback") is None, "0 pixels rendered when empty")
+
+    // 1. in_container=true overrides remembered="never" -> Switch Back & closes panel (kills S02, S04).
+    let playing_never = "{\"activating\":false,\"inContainer\":true,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":true,\"remembered\":\"never\"}"
+    store.apply_snapshot(drm_card_sample_snap(playing_never, ""))
+    t.draw()
+    debug_assert(t.find("Using System Playback") is Some(_), "in_container wins over never")
+    t.act(view::Role::Button, view::Action::Activate, label="Switch Back")
+    t.draw()
+    debug_assert(calls.length() == 1 && calls[0].0 == "drmSwitchToChromium", "Switch Back RPC")
+    debug_assert(closed.v == 1, "Switch Back closes Site Controls panel")
+
+    // 2. activating=true -> Stay & closes panel (kills S03, S04).
+    let act_json = "{\"activating\":true,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"never\"}"
+    store.apply_snapshot(drm_card_sample_snap(act_json, ""))
+    t.draw()
+    debug_assert(t.find("Switching to System Playback") is Some(_), "activating subtitle")
+    t.act(view::Role::Button, view::Action::Activate, label="Stay")
+    t.draw()
+    debug_assert(calls.length() == 2 && calls[1].0 == "drmSwitchToChromium", "Stay RPC")
+    debug_assert(closed.v == 2, "Stay closes Site Controls panel")
+
+    // 3. remembered="never" (not in container/activating) -> Ask Again.
+    let never_json = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"never\"}"
+    store.apply_snapshot(drm_card_sample_snap(never_json, ""))
+    t.draw()
+    debug_assert(t.find("Never asks") is Some(_), "never subtitle")
+    debug_assert(t.contrast_faults().length() == 0, "site controls DRM row contrast")
+    t.act(view::Role::Button, view::Action::Activate, label="Ask Again")
+    t.draw()
+    debug_assert(calls.length() == 3 && calls[2].0 == "drmForgetChoice", "Ask Again RPC")
+    debug_assert(closed.v == 3, "Ask Again closes Site Controls panel")
+
+    // 4. remembered="site" + can_reenter=true -> Use (kills S05).
+    let site_reenter_json = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"user-requested\",\"canReenter\":true,\"remembered\":\"site\"}"
+    store.apply_snapshot(drm_card_sample_snap(site_reenter_json, ""))
+    t.draw()
+    debug_assert(t.find("Automatic on this site") is Some(_), "site+reenter subtitle")
+    t.act(view::Role::Button, view::Action::Activate, label="Use")
+    t.draw()
+    debug_assert(calls.length() == 4 && calls[3].0 == "drmRequestContainer", "site+reenter Use RPC")
+    debug_assert(closed.v == 4, "Use closes Site Controls panel")
+
+    // 5. remembered="site" without container/reenter -> Forget.
+    let auto_site = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"site\"}"
+    store.apply_snapshot(drm_card_sample_snap(auto_site, ""))
+    t.draw()
+    debug_assert(t.find("Automatic on this site") is Some(_), "auto site subtitle")
+    t.act(view::Role::Button, view::Action::Activate, label="Forget")
+    t.draw()
+    debug_assert(calls.length() == 5 && calls[4].0 == "drmForgetChoice", "Forget RPC")
+    debug_assert(closed.v == 5, "Forget closes Site Controls panel")
+
+    // 6. prompt_id > 0 with no remembered/reenter -> informational row, no action button.
+    let prompt_only = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":7,\"backend\":\"webview2\",\"url\":\"https://cinema.example/\"}}"
+    store.apply_snapshot(drm_card_sample_snap(prompt_only, ""))
+    t.draw()
+    debug_assert(t.find("Asks when needed") is Some(_), "prompt-only subtitle")
+    debug_assert(t.query(view::Role::Button, label="Ask Again") is None && t.query(view::Role::Button, label="Use") is None, "no action button for prompt-only row")
+    t.dispose()
+  })
+}
+
+test "Sidebar capsule inline DRM card: badge toggle, focus restore, layout/library guards, two-tab A->B->A auto-open once, unified outside-click, and narrow 200..340pt zero overflow" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = drm_card_store(calls)
+    let playing_json = "{\"activating\":false,\"inContainer\":true,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":true,\"remembered\":\"site\"}"
+    store.apply_snapshot(drm_card_sample_snap(playing_json, ""))
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_sidebar_view(root, store)
+      },
+      w=260.0,
+      h=640.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(300.0)
+    t.draw()
+
+    // 1. Clicking Address Bar still triggers openCommandOverlay (no dead zone).
+    t.act(view::Role::Button, view::Action::Activate, label="Address Bar")
+    t.draw()
+    let mut saw_cmd = false
+    for c in calls { if c.0 == "openCommandOverlay" { saw_cmd = true } }
+    debug_assert(saw_cmd, "Address Bar remains clickable alongside DRM badge")
+
+    // 2. Clicking DRM badge opens inline Info card; second click toggles it closed (kills C25).
+    t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(store.drm_card_open.untracked(), "clicking sidebar DRM badge opens card")
+    debug_assert(t.query(view::Role::Dialog, label="System Playback") is Some(_), "System Playback dialog mounted")
+    t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "second click on badge closes Info card")
+
+    // 3. Re-open & press Escape -> closes Info card with 0 RPCs AND restores focus to opener (kills V04).
+    t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
+    t.run_for(250.0)
+    t.draw()
+    let before_esc = calls.length()
+    t.key(ui::key_escape)
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "Escape closes inline DRM card")
+    debug_assert(calls.length() == before_esc, "Escape on Info Card sends no RPC")
+    debug_assert(t.get(view::Role::Button, label="Using System Playback").focused, "Escape restores focus to badge opener")
+
+    // 4. Top-toolbar toggle & rail toggle close an open inline card (kills V05, V06).
+    t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(store.drm_card_open.untracked(), "re-opened card before top_toolbar")
+    store.apply_snapshot(drm_card_sample_snap(playing_json, "", top_toolbar=true))
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "top_toolbar_visible closes inline DRM card")
+    store.apply_snapshot(drm_card_sample_snap(playing_json, "", top_toolbar=false))
+    t.run_for(120.0)
+    t.draw()
+    t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
+    t.run_for(200.0)
+    t.draw()
+    store.sidebar_rail_active.set(true)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "sidebar_rail_active closes inline DRM card")
+    store.sidebar_rail_active.set(false)
+    t.run_for(120.0)
+    t.draw()
+
+    // 5. Tab switch closes open card (kills D01).
+    t.act(view::Role::Button, view::Action::Activate, label="Using System Playback")
+    t.run_for(200.0)
+    t.draw()
+    store.apply_snapshot(drm_card_sample_snap(playing_json, "", active_tab_id=42))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "tab switch closes DRM card")
+
+    // 6. Auto-open suppressed when split / top_toolbar / rail / overlay / library is active (kills V02 & P2-6).
+    let prompt_a = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":33,\"backend\":\"webview2\",\"url\":\"https://cinema.example/film/2041\"}}"
+    let prompt_b = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":55,\"backend\":\"webview2\",\"url\":\"https://stream.example/watch/9\"}}"
+    store.library_open.set(true)
+    store.apply_snapshot(drm_card_sample_snap(prompt_a, prompt_b, active_tab_id=10))
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked() && store.library_open.untracked(), "library_open suppresses auto-open without slamming Library")
+    store.library_open.set(false)
+    t.run_for(200.0)
+    t.draw()
+    // Closing Library lets prompt A(10,33) auto-open once!
+    debug_assert(store.drm_card_open.untracked(), "prompt A(10,33) auto-opens once Library closes")
+
+    // 7. Unified outside-click closes Prompt Card cleanly WITHOUT sending drmPromptDecision (keeps prompt pending).
+    let before_outside = calls.length()
+    t.act(view::Role::Button, view::Action::Activate, label="Dismiss System Playback")
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "outside click closes Prompt Card non-modally")
+    debug_assert(calls.length() == before_outside, "outside click sends 0 drmPromptDecision calls")
+    debug_assert(store.active_drm.untracked().prompt_id == 33, "prompt stays pending after outside click")
+
+    // 8. Two-tab auto-open once per (tabId, promptId): A(10,33) -> B(42,55) opens B -> back to A(10,33) does NOT re-open A! (kills P1-1 / V01).
+    store.apply_snapshot(drm_card_sample_snap(prompt_b, prompt_b, active_tab_id=42))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(store.drm_card_open.untracked(), "tab B(42,55) auto-opens once")
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "Escape closes B prompt")
+    let mut saw_b_dismiss = false
+    for c in calls {
+      if c.0 == "drmPromptDecision" && c.1 == "{\"promptId\":55,\"choice\":\"dismiss\"}" { saw_b_dismiss = true }
+    }
+    debug_assert(saw_b_dismiss, "Escape on B prompt sends dismiss")
+    // Switch back to A(10,33): must NOT re-open!
+    store.apply_snapshot(drm_card_sample_snap(prompt_a, prompt_b, active_tab_id=10))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "returning to A(10,33) after B(42,55) must NOT auto-reopen")
+    // Overlay open -> close roundtrip on A(10,33): must NOT re-open!
+    store.overlay_open.set(true)
+    t.run_for(80.0)
+    store.overlay_open.set(false)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "overlay roundtrip on A(10,33) must NOT auto-reopen")
+    // Split / overlay / rail / active sidebar panels suppress fresh prompt on tab 10 (prompt_id=34) without stomping them (fixes P2-B).
+    let prompt_a34 = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":34,\"backend\":\"webview2\",\"url\":\"https://cinema.example/film/2041\"}}"
+    store.apply_snapshot(drm_card_sample_snap(prompt_a34, "", active_tab_id=10, extra=",\"overlay\":{\"intent\":\"command\",\"open\":true,\"seq\":1}"))
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked() && store.overlay_open.untracked(), "overlay_open suppresses auto-open")
+    store.extensions_menu_open.set(true)
+    store.apply_snapshot(drm_card_sample_snap(prompt_a34, "", active_tab_id=10))
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked() && store.extensions_menu_open.untracked(), "Site Controls open suppresses auto-open without closing it")
+    store.context_menu_kind.set("tab")
+    store.extensions_menu_open.set(false)
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked() && store.context_menu_kind.untracked() == "tab", "context menu open suppresses auto-open without stomping it")
+    store.sidebar_rail_active.set(true)
+    store.context_menu_kind.set("")
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "sidebar_rail_active suppresses auto-open")
+    store.apply_snapshot(drm_card_sample_snap(prompt_a34, "", active_tab_id=10, split_active=true))
+    store.sidebar_rail_active.set(false)
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "split_active suppresses auto-open")
+    store.apply_snapshot(drm_card_sample_snap(prompt_a34, "", active_tab_id=10, top_toolbar=true))
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "top_toolbar_visible suppresses auto-open")
+    // Once all blockers clear, prompt_a34 auto-opens, then Escape closes it; re-opening via keyboard Enter moves focus INTO the Prompt Card (fixes P2-C).
+    store.apply_snapshot(drm_card_sample_snap(prompt_a34, "", active_tab_id=10))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(store.drm_card_open.untracked(), "prompt_a34 auto-opens once blockers clear")
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "Escape closes prompt_a34")
+    for _ in 0..<16 {
+      if t.get(view::Role::Button, label="System Playback").focused { break }
+      t.key(ui::key_tab)
+      t.draw()
+    }
+    debug_assert(t.get(view::Role::Button, label="System Playback").focused, "Tab reaches System Playback badge")
+    t.key(ui::key_enter)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(store.drm_card_open.untracked(), "Enter on System Playback badge opens Prompt Card")
+    let focused_in_prompt = t.focus_said()
+    debug_assert(
+      focused_in_prompt.contains("No") || focused_in_prompt.contains("This Site") || focused_in_prompt.contains("Use System Playback") || focused_in_prompt.contains("Not Now"),
+      "keyboard-opened Prompt Card moves focus inside card (not left on badge): " + focused_in_prompt,
+    )
+    t.dispose()
+
+    // 9. Narrow sidebar inline fallback (200, 240, 276, 340pt): Remember radiogroup NEVER overflows card edge (fixes P2-1).
+    for sw in [200.0, 240.0, 276.0, 340.0] {
+      let ncalls : Array[(String, String)] = []
+      let nstore = drm_card_store(ncalls)
+      nstore.apply_snapshot(drm_card_sample_snap(prompt_a, "", active_tab_id=10))
+      let tn = ui::Tester::tree(fn(r) { build_sidebar_view(r, nstore) }, w=sw, h=640.0, theme=lg::ui_theme)
+      tn.run_for(200.0)
+      tn.draw()
+      tn.act(view::Role::Button, view::Action::Activate, label="System Playback")
+      tn.run_for(200.0)
+      tn.draw()
+      let dlg = tn.get(view::Role::Dialog, label="System Playback").rect
+      let all_r = tn.get(view::Role::Radio, label="All Sites").rect
+      debug_assert(
+        all_r.0 + all_r.2 <= dlg.0 + dlg.2 - 10.0 && all_r.0 + all_r.2 <= sw + 0.5,
+        "narrow sidebar w=\{sw}: All Sites (\{all_r.0 + all_r.2}) overflows card (\{dlg.0 + dlg.2}) or sidebar",
+      )
+      tn.click(view::Role::Radio, label="All Sites")
+      tn.draw()
+      debug_assert(tn.get(view::Role::Radio, label="All Sites").check == Some(view::Check::On), "w=\{sw}: All Sites selectable")
+      tn.dispose()
+    }
+  })
+}
+
+test "Native popupV1 System Playback card: negotiation, 340pt badge-anchored popup, cross-surface RPCs, Escape dismiss, outside close, tab/badge invalidation, and overdue cancel" {
+  with_zan_test_globals(fn() {
+    let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+    let prompt_a = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":33,\"backend\":\"webview2\",\"url\":\"https://cinema.example/film/2041\"}}"
+    let prompt_b = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":55,\"backend\":\"webview2\",\"url\":\"https://stream.example/watch/9\"}}"
+    let sb_calls : Array[(String, String)] = []
+    let sb_store = SidebarStore::new(721, fn(m, p) { sb_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    sb_store.apply_snapshot(drm_card_sample_snap("", "", popup_v1=true))
+
+    let t_sb = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t_sb.run_for(120.0)
+    t_sb.draw()
+
+    // 1. Fresh prompt auto-opens via native popupV1 (kills C27, P01, P03, P05).
+    sb_calls.clear()
+    sb_store.apply_snapshot(drm_card_sample_snap(prompt_a, prompt_b, active_tab_id=10, popup_v1=true))
+    t_sb.run_for(120.0)
+    t_sb.draw()
+    debug_assert(sb_store.context_menu_kind.untracked() == "drmCard" && !sb_store.drm_card_open.untracked(), "popupV1 uses context_menu_kind=drmCard, not inline")
+    debug_assert(sb_calls.length() > 0 && sb_calls[sb_calls.length() - 1].0 == "popupGeometry", "auto-open requests popupGeometry")
+    sb_store.track_invoke(1L, "popupGeometry")
+    sb_store.handle_invoke_reply(1L, true, area)
+    t_sb.run_for(100.0)
+    let (m_open, raw_open) = sb_calls[sb_calls.length() - 1]
+    debug_assert(m_open == "popupOpen", "negotiates popupOpen: " + m_open)
+    let packet = raw_open.slice(0, raw_open.length() - 1) + ",\"windowId\":\"w-drm\",\"originSurface\":721,\"generation\":90,\"workAreaLocalDip\":" + area + "}"
+    guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("sj_popup_menu must decode kind=drmCard") }
+    debug_assert(menu.kind == "drmCard" && menu.target == "active" && menu.origin_surface == 721, "popup packet kind/target/originSurface")
+    debug_assert(menu.bounds.w == 340 + 2 * POPUP_MENU_SHADOW, "popupOpen width uses 340pt prompt card, got \{menu.bounds.w}")
+    debug_assert(menu.anchor.w > 0 && menu.anchor.h > 0, "drmCard popup anchors at badge/capsule rect, not zero-size pointer")
+    sb_store.track_invoke(2L, "popupOpen")
+    sb_store.handle_invoke_reply(2L, true, "90")
+    t_sb.run_for(100.0)
+    debug_assert(sb_store.popup.presented.untracked(), "popup marked presented")
+
+    // 2. Snapshot keeping badge visible preserves popup (kills D04); badge disappearing closes popup (kills D03).
+    sb_store.apply_snapshot(drm_card_sample_snap(prompt_a, prompt_b, active_tab_id=10, popup_v1=true))
+    debug_assert(sb_store.context_menu_kind.untracked() == "drmCard", "visible badge snapshot preserves drmCard popup")
+    sb_store.apply_snapshot(drm_card_sample_snap("", prompt_b, active_tab_id=10, popup_v1=true))
+    debug_assert(sb_store.context_menu_kind.untracked() == "", "vanished badge closes drmCard popup")
+
+    // 3. Click badge to open popup (kills C26), then switch to a tab whose badge is still visible (playing, no fresh prompt) -> tab switch closes popup (kills D02 specifically).
+    let playing_b = "{\"activating\":false,\"inContainer\":true,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":true,\"remembered\":\"\"}"
+    sb_calls.clear()
+    sb_store.apply_snapshot(drm_card_sample_snap(prompt_a, playing_b, active_tab_id=10, popup_v1=true))
+    t_sb.run_for(120.0)
+    t_sb.draw()
+    t_sb.act(view::Role::Button, view::Action::Activate, label="System Playback")
+    t_sb.run_for(100.0)
+    debug_assert(sb_store.context_menu_kind.untracked() == "drmCard", "badge click opens drmCard popup")
+    sb_store.apply_snapshot(drm_card_sample_snap(playing_b, playing_b, active_tab_id=42, popup_v1=true))
+    debug_assert(sb_store.context_menu_kind.untracked() == "", "tab switch closes previous drmCard popup even when target tab has visible badge")
+
+    // 4. Overdue popup request (>240ms with no reply) cancels opening cleanly (kills P06) and local Escape sends dismiss (kills V07).
+    sb_calls.clear()
+    let prompt_c = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":77,\"backend\":\"webview2\",\"url\":\"https://cinema.example/film/77\"}}"
+    sb_store.apply_snapshot(drm_card_sample_snap(prompt_c, "", active_tab_id=10, popup_v1=true))
+    t_sb.run_for(300.0)
+    t_sb.draw()
+    debug_assert(sb_store.popup.opening.v is None && sb_store.context_menu_kind.untracked() == "drmCard", "overdue popup cancels opening and keeps local fallback")
+    t_sb.key(ui::key_escape)
+    t_sb.run_for(150.0)
+    t_sb.draw()
+    let mut saw_ctx_esc_dismiss = false
+    for c in sb_calls {
+      if c.0 == "drmPromptDecision" && c.1 == "{\"promptId\":77,\"choice\":\"dismiss\"}" { saw_ctx_esc_dismiss = true }
+    }
+    debug_assert(saw_ctx_esc_dismiss, "context-menu local fallback Escape sends dismiss")
+    // Restore prompt_a on sb_store for the overlay popup test below.
+    sb_store.apply_snapshot(drm_card_sample_snap(prompt_a, prompt_b, active_tab_id=10, popup_v1=true))
+    t_sb.dispose()
+
+    // 5. Mount the native popup overlay (`intent == "popup"`, `own_window == true`) with sb_store registered (kills C28, C29, C30, P02, P04).
+    let ov_calls : Array[(String, String)] = []
+    let ov_store = SidebarStore::new(722, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let overlay_j = ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":90,\"popup\":" + packet + "}"
+    ov_store.apply_snapshot(drm_card_sample_snap("", "", popup_v1=true, extra=overlay_j))
+    let t_ov = ui::Tester::tree(
+      fn(root) {
+        sidebar_space_actions_by_wid[721] = SidebarSpaceActions::{
+          store: sb_store,
+          manage_spaces: fn() { () },
+          change_icon: fn(_) { () },
+        }
+        root.owns(fn() { sidebar_space_actions_by_wid.remove(721) }) |> ignore
+        build_overlay_view(root, ov_store)
+      },
+      w=menu.bounds.w.to_double(),
+      h=menu.bounds.h.to_double(),
+      theme=lg::ui_theme,
+    )
+    t_ov.run_for(200.0)
+    t_ov.draw()
+    let card_r = t_ov.get(view::Role::Dialog, label="System Playback").rect
+    debug_assert((card_r.2 - 340.0).abs() <= 0.5 && card_r.3 > 100.0, "native popup card is 340pt wide: \{card_r.2}x\{card_r.3}")
+    debug_assert(t_ov.contrast_faults().length() == 0, "native popup contrast == 0")
+    t_ov.assert_shadow_clip(sigma=2.5, include_viewport=true, label="drmCard native popup")
+
+    // Measured height triggers popupUpdate with width=340+2*shadow when height changes (kills C30, P04).
+    let mut saw_popup_update_340 = false
+    let mut saw_any_update = false
+    for c in ov_calls {
+      if c.0 == "popupUpdate" {
+        saw_any_update = true
+        if c.1.contains("\"w\":\{(340 + 2 * POPUP_MENU_SHADOW).to_string()}") { saw_popup_update_340 = true }
+      }
+    }
+    // Switching Remember to "This Site" grows the hint/card or stays measured; verify action routes to sb_store + closes popup!
+    sb_calls.clear()
+    ov_calls.clear()
+    t_ov.click(view::Role::Radio, label="This Site")
+    t_ov.run_for(120.0)
+    t_ov.draw()
+    for c in ov_calls {
+      if c.0 == "popupUpdate" {
+        saw_any_update = true
+        if c.1.contains("\"w\":\{(340 + 2 * POPUP_MENU_SHADOW).to_string()}") { saw_popup_update_340 = true }
+      }
+    }
+    if saw_any_update {
+      debug_assert(saw_popup_update_340, "popupUpdate keeps 340pt card width")
+    }
+    // Primary action routes `drmPromptDecision` to originating `sb_store` (not `ov_store`) and emits `popupClose(action)` (kills C28, C29).
+    ov_calls.clear()
+    t_ov.act(view::Role::Button, view::Action::Activate, label="Use System Playback")
+    t_ov.draw()
+    debug_assert(
+      sb_calls.length() == 1 && sb_calls[0].0 == "drmPromptDecision" && sb_calls[0].1 == "{\"promptId\":33,\"choice\":\"always_for_site\"}",
+      "popup action routes to sb_store",
+    )
+    let mut saw_ov_close_action = false
+    let mut ov_sent_drm = false
+    for c in ov_calls {
+      if c.0 == "popupClose" && c.1.contains("\"reason\":\"action\"") { saw_ov_close_action = true }
+      if c.0 == "drmPromptDecision" { ov_sent_drm = true }
+    }
+    debug_assert(saw_ov_close_action && !ov_sent_drm, "popup action emits popupClose(action) on ov_store without duplicating drmPromptDecision")
+
+    // Escape in native popup sends `drmPromptDecision(dismiss)` to sb_store + `popupClose(escape)` on ov_store (kills P02).
+    sb_calls.clear()
+    ov_calls.clear()
+    t_ov.key(ui::key_escape)
+    t_ov.run_for(120.0)
+    t_ov.draw()
+    debug_assert(
+      sb_calls.length() == 1 && sb_calls[0].0 == "drmPromptDecision" && sb_calls[0].1 == "{\"promptId\":33,\"choice\":\"dismiss\"}",
+      "popup Escape sends dismiss on sb_store",
+    )
+    let mut saw_ov_close_esc = false
+    for c in ov_calls {
+      if c.0 == "popupClose" && c.1.contains("\"reason\":\"escape\"") { saw_ov_close_esc = true }
+    }
+    debug_assert(saw_ov_close_esc, "popup Escape emits popupClose(escape)")
+
+    // Clicking outside scrim in native popup emits popupClose(outside) with 0 drmPromptDecision calls.
+    sb_calls.clear()
+    ov_calls.clear()
+    t_ov.act(view::Role::Button, view::Action::Activate, label="Dismiss System Playback")
+    t_ov.draw()
+    debug_assert(sb_calls.length() == 0, "popup outside click sends 0 drmPromptDecision calls")
+    let mut saw_ov_close_out = false
+    for c in ov_calls {
+      if c.0 == "popupClose" && c.1.contains("\"reason\":\"outside\"") { saw_ov_close_out = true }
+    }
+    debug_assert(saw_ov_close_out, "popup outside click emits popupClose(outside)")
+    t_ov.dispose()
+  })
+}
+
+test "Overlay intent=drmCard: split-pane tabId, single overlayClose on Escape, scope retarget, offer->prompt resize, vanished tab auto-close, and 0 craft faults" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = drm_card_store(calls)
+    let offer10 = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"user-requested\",\"canReenter\":true,\"remembered\":\"\"}"
+    let prompt42 = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":55,\"backend\":\"webview2\",\"url\":\"https://stream.example/watch/9\"}}"
+    store.apply_snapshot(drm_card_sample_snap(offer10, prompt42, split_active=true))
+    store.overlay_anchor.set(PopupRect::{ x: 420, y: 8, w: 22, h: 22 })
+    store.overlay_scope.set("42")
+    store.overlay_intent.set("drmCard")
+    store.overlay_open.set(true)
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_overlay_view(root, store)
+      },
+      w=900.0,
+      h=600.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(store.drm_card_open.untracked() && store.drm_card_target.untracked() == "42", "overlay sets drm_card_target=42")
+    debug_assert(t.query(view::Role::Dialog, label="System Playback") is Some(_), "overlay mounts DRM dialog")
+    debug_assert(t.find("This video needs System Playback") is Some(_), "overlay shows tab 42 prompt")
+    // 0 craft warnings (no invalid nested stacked(53)!) and omnibox field NOT focused (kills O04).
+    t.assert_ui_craft()
+    debug_assert(!store.overlay_query_field.focused(), "drmCard overlay must not steal omnibox focus")
+
+    // Scope change "42" -> "active" retargets card to tab 10 offer (280pt) (kills O02).
+    store.overlay_scope.set("active")
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(store.drm_card_target.untracked() == "active", "scope change updates drm_card_target")
+    debug_assert(t.find("You’re in normal mode") is Some(_), "retargeted card shows tab 10 offer copy")
+    let offer_w = t.get(view::Role::Dialog, label="System Playback").rect.2
+    debug_assert((offer_w - 280.0).abs() <= 0.5, "offer card width 280pt, got \{offer_w}")
+
+    // Live offer -> prompt transition resizes overlay card from 280pt -> 340pt (fixes P2-5).
+    let ov_active_j = ",\"overlay\":{\"intent\":\"drmCard\",\"open\":true,\"seq\":1,\"scope\":\"active\",\"anchor\":{\"x\":420,\"y\":8,\"w\":22,\"h\":22}}"
+    let prompt10 = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":71,\"backend\":\"webview2\",\"url\":\"https://cinema.example/film/71\"}}"
+    store.apply_snapshot(drm_card_sample_snap(prompt10, prompt42, split_active=true, extra=ov_active_j))
+    t.run_for(150.0)
+    t.draw()
+    let prompt_w = t.get(view::Role::Dialog, label="System Playback").rect.2
+    debug_assert((prompt_w - 340.0).abs() <= 0.5, "offer -> prompt resizes card to 340pt, got \{prompt_w}")
+
+    // Switch back to scope="42" and press Escape -> emits tabId:42 dismiss + EXACTLY ONE overlayClose (fixes P2-2, kills O01, O03).
+    store.overlay_scope.set("42")
+    t.run_for(120.0)
+    t.draw()
+    calls.clear()
+    t.key(proto::KEY_ESCAPE)
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "Escape closes drm_card_open in overlay")
+    let mut tab42_dismiss_n = 0
+    let mut overlay_close_n = 0
+    for c in calls {
+      if c.0 == "drmPromptDecision" && c.1 == "{\"promptId\":55,\"choice\":\"dismiss\",\"tabId\":42}" {
+        tab42_dismiss_n += 1
+      }
+      if c.0 == "overlayClose" {
+        overlay_close_n += 1
+      }
+    }
+    debug_assert(tab42_dismiss_n == 1, "overlay Escape sends exactly 1 tabId:42 dismiss, got \{tab42_dismiss_n}")
+    debug_assert(overlay_close_n == 1, "overlay Escape sends exactly 1 overlayClose, got \{overlay_close_n}")
+
+    // Re-open on scope="42", then remove tab 42 while active tab 10 has a prompt -> card MUST auto-close instead of showing tab 10's prompt (fixes P2-3).
+    let ov_tab42_j = ",\"overlay\":{\"intent\":\"drmCard\",\"open\":true,\"seq\":2,\"scope\":\"42\",\"anchor\":{\"x\":420,\"y\":8,\"w\":22,\"h\":22}}"
+    store.drm_card_open.set(true)
+    t.run_for(120.0)
+    t.draw()
+    calls.clear()
+    store.apply_snapshot(drm_card_sample_snap(prompt10, "", split_active=true, omit_tab42=true, extra=ov_tab42_j))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(!store.drm_card_open.untracked(), "vanished split target tab 42 auto-closes card instead of hijacking active tab")
+    let mut close_on_vanish = 0
+    for c in calls { if c.0 == "overlayClose" { close_on_vanish += 1 } }
+    debug_assert(close_on_vanish == 1, "vanished split target emits 1 overlayClose, got \{close_on_vanish}")
+    t.dispose()
+  })
+}

@@ -665,6 +665,8 @@ fn build_drm_activating_curtain(parent : view::View, c : DrmContainer) -> Unit {
       .radius(fn() { c.corner.get() })
       .center()
       .points(fn() { fallback_shown.get() })
+      .presses(fn() { fallback_shown.get() })
+      .on_press(fn() { () })
       .ground(bg_color)
       .alpha(fn() { veil_alpha.shown(slot) })
       .says(Some(view::said(view::Role::Status, label="Switching to System Playback")))

@@ -3194,6 +3194,17 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       store.extensions_menu_open.set(false)
       return true
     }
+    if k.mods == 0 && k.code == proto::KEY_ESCAPE && store.overlay_open.untracked() && store.overlay_intent.untracked() == "drmCard" {
+      let target = store.overlay_scope.untracked()
+      drm_card_escape(store, if target == "" { "active" } else { target }, fn(_) {
+        if store.drm_card_open.untracked() {
+          store.drm_card_open.set(false)
+        } else {
+          ov_close(store)
+        }
+      })
+      return true
+    }
     if k.code == proto::KEY_ESCAPE && k.mods == 0 && store.overlay_open.untracked() && store.overlay_intent.untracked() == "boost" {
       match boost_escape_handler.v {
         Some(h) => if h() { return true }
@@ -3754,7 +3765,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
     fn(triple : (Bool, Int, String)) -> Unit {
       let (open, _seq, _pid) = triple
       let intent = store.overlay_intent.untracked()
-      if !open || !overlay_intent_types(intent) || intent == "siteControls" || intent == "welcome" || intent == "spaceTheme" || intent == "spaceThemeDraft" || intent == "boost" {
+      if !open || !overlay_intent_types(intent) || intent == "siteControls" || intent == "drmCard" || intent == "welcome" || intent == "spaceTheme" || intent == "spaceThemeDraft" || intent == "boost" {
         return
       }
       signals::untracked(fn() -> Unit {
@@ -3792,6 +3803,33 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       if !open && signals::untracked(toolbar_panel) { ov_close(store) }
     }, at_start=false)
     let _ = layer.owns(fn() { store.extensions_menu_open.set(false) })
+  })
+  // System Playback card triggered from the Top Toolbar (`scope == "active"`)
+  // or a Split Header (`scope == "<tabId>"`), anchored to its measured badge rect.
+  let drm_panel = fn() { store.overlay_open.get() && store.overlay_intent.get() == "drmCard" }
+  root.show(drm_panel, at_once=true, fn(layer : view::View) -> Unit {
+    let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    let opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+    let _ = layer.box(fn(anchor : view::View) -> Unit {
+      opener.v = Some((anchor.id(), false))
+      let _ = anchor.over(true, edges=(Some(0.0), Some(0.0), None, None)).points(false)
+      .width(fn() { Some(store.overlay_anchor.get().w.to_double()) })
+      .height(fn() { Some(store.overlay_anchor.get().h.to_double()) })
+      .offset(fn() { let a = store.overlay_anchor.get(); (a.x.to_double(), a.y.to_double()) })
+    })
+    let drm_scope = store.overlay_scope.untracked()
+    store.drm_card_target.set(if drm_scope == "" { "active" } else { drm_scope })
+    store.drm_card_open.set(true)
+    build_drm_card_panel(layer, store, opener, dark_by=model.dark, overlay_mode=true)
+    layer.reacts(fn() { store.overlay_scope.get() }, fn(sc : String) -> Unit {
+      if signals::untracked(drm_panel) {
+        store.drm_card_target.set(if sc == "" { "active" } else { sc })
+      }
+    }, at_start=false)
+    layer.reacts(fn() { store.drm_card_open.get() }, fn(open : Bool) -> Unit {
+      if !open && signals::untracked(drm_panel) { ov_close(store) }
+    }, at_start=false)
+    let _ = layer.owns(fn() { store.drm_card_open.set(false) })
   })
 
   // 5. The Space theme editor (`intent == "spaceTheme"`), on the window's Space, beside the sidebar.

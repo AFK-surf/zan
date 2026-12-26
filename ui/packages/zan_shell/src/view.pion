@@ -2531,6 +2531,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // inherit this surface's effective theme without mutating global lg::set_dark().
   lg::provide_dark_by(root, fn() { Some((spaced.dark)()) })
   let controls_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let drm_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let address_cap : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let space_icon_view : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
   let base_hooks = shell_ui::ShellHostHooks::empty()
@@ -2540,7 +2541,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     // (what the host lays over the sidebar or opens from it holds it still: two fingers sweep no Space under it)
     space_swipe_held: Some(fn() {
       store.library_open.get() || store.context_menu_kind.get() != "" || store.boost_open.get() || store.extensions_menu_open.get() ||
-      store.space_edit.place.get() == "sidebar"
+      store.drm_card_open.get() || store.space_edit.place.get() == "sidebar"
     }),
     menu_open: Some(fn() { store.context_menu_kind.get() != "" }),
     active_drm: Some(fn() { store.active_drm.get() }),
@@ -2552,6 +2553,13 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         }
         None => shell_ui::DrmBadgeState::empty()
       }
+    }),
+    drm_card_open: Some(fn() {
+      store.drm_card_open.get() || store.context_menu_kind.get() == "drmCard" ||
+      (store.overlay_open.get() && store.overlay_intent.get() == "drmCard")
+    }),
+    on_drm_badge: Some(fn(tab_id : String, button : view::View, by_keys : Bool) -> Unit {
+      drm_card_toggle(root, store, drm_opener, if tab_id == "" { "active" } else { tab_id }, button, by_keys)
     }),
     tab_selection: Some(store.tab_selection),
     row_session: Some(fn(key) {
@@ -3001,16 +3009,48 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }),
   )
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
+  build_drm_card_panel(root, store, drm_opener, dark_by=model.dark)
   build_boost_panel(root, store, [address_cap, controls_opener], dark_by=model.dark)
-  // (the address and its Site Controls button move between the sidebar and the native toolbar: the panel goes with its anchor)
+  // Auto-open System Playback prompt card once per `(tab_id, prompt_id)` when the
+  // sidebar address capsule owns the badge and no other sidebar surface/editor is open.
+  root.reacts(fn() {
+    let drm = store.active_drm.get()
+    let tid = store.active_tab_id.get()
+    let busy = store.split_active.get()
+      || store.top_toolbar_visible.get()
+      || store.sidebar_rail_active.get()
+      || store.overlay_open.get()
+      || store.library_open.get()
+      || store.context_menu_kind.get() != ""
+      || store.extensions_menu_open.get()
+      || store.boost_open.get()
+      || store.new_folder_open.get()
+      || zan_create_space_on(store)
+      || store.space_edit.place.get() == "sidebar"
+      || store.folder_rename.at.count() > 0
+      || store.pin_rename.at.count() > 0
+    (tid, drm.prompt_id, !busy)
+  }, fn(state : (Int, Int, Bool)) -> Unit {
+    let (tid, pid, can_auto) = state
+    if pid <= 0 || !can_auto { return }
+    if store.drm_prompt_auto_shown.get(tid) == Some(pid) { return }
+    if address_cap.v is Some((aid, _)) && root.tree.view_of(aid) is Some(cap_view) {
+      store.drm_prompt_auto_shown[tid] = pid
+      drm_card_open_prompt(root, store, drm_opener, "active", cap_view)
+    }
+  }, at_start=false)
+  // (the address and its Site Controls / System Playback buttons move between the sidebar and the native toolbar)
   root.reacts(fn() { store.top_toolbar_visible.get() }, fn(_) {
     store.extensions_menu_open.set(false)
-    if store.context_menu_kind.untracked() == "siteControls" { store.close_context_menu(at_once=true) }
+    store.drm_card_open.set(false)
+    let cur = store.context_menu_kind.untracked()
+    if cur == "siteControls" || cur == "drmCard" { store.close_context_menu(at_once=true) }
   }, at_start=false)
   // (the Arc sidebar's panels, menus, selection and a drag in hand belong to the sidebar that goes: none crosses
   // between it and the Icon Rail)
   root.reacts(fn() { store.sidebar_rail_active.get() }, fn(_) {
     store.extensions_menu_open.set(false)
+    store.drm_card_open.set(false)
     store.library_open.set(false)
     zan_close_inline_creators(store)
     store.close_context_menu(at_once=true)
@@ -3035,6 +3075,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }
     if escape && kind == "siteControls" &&
         controls_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
+      button.ask_focus(visible=visible) |> ignore
+    }
+    if escape && kind == "drmCard" &&
+        drm_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
       button.ask_focus(visible=visible) |> ignore
     }
     // (a download's row may have moved on to another under its menu: only its own takes the keys back)
@@ -3143,7 +3187,20 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       let kind = store.context_menu_kind.untracked()
       if kind != "" {
         if kind == "siteControls" && site_info_escape(store, root.tree) { return true }
+        if kind == "drmCard" {
+          drm_card_escape(store, store.context_menu_target_id.untracked(), dismiss_context_menu)
+          return true
+        }
         context_menu_escape(store, kind, dismiss_context_menu)
+        return true
+      }
+      if store.drm_card_open.untracked() {
+        drm_card_escape(store, store.drm_card_target.untracked(), fn(_) {
+          view::transition(fn() { store.drm_card_open.set(false) })
+        })
+        if drm_opener.v is Some((id, keys)) && root.tree.view_of(id) is Some(button) {
+          button.ask_focus(visible=keys) |> ignore
+        }
         return true
       }
       if store.extensions_menu_open.untracked() {

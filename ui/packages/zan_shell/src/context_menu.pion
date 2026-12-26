@@ -82,7 +82,7 @@ pub fn build_context_menu_surface(
       let unseen = fn() -> Bool { !was_let.get() && !let_show() }
       sidebar_menu_unseen.provide_is(layer, unseen)
       let _ = layer.hides(unseen)
-      let dismiss_label = if signals::untracked(kind_by) == "siteControls" { "Dismiss Site Controls" } else { "Dismiss Context Menu" }
+      let dismiss_label = if signals::untracked(kind_by) == "siteControls" { "Dismiss Site Controls" } else if signals::untracked(kind_by) == "drmCard" { "Dismiss System Playback" } else { "Dismiss Context Menu" }
       let _ = layer.box(fn(scrim : view::View) -> Unit {
         let _ = scrim
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
@@ -146,6 +146,10 @@ pub fn build_context_menu_surface(
       }
       if signals::untracked(kind_by) == "siteControls" {
         build_site_controls_popup_card(layer, root, store, anchor_by, area_by, dismiss, keys_by, measured, pivot_by, own_window, action_store, popup_state, height_limit, held_by, unseen)
+        return
+      }
+      if signals::untracked(kind_by) == "drmCard" {
+        build_drm_card_popup(layer, root, store, target_id_by, anchor_by, area_by, dismiss, keys_by, measured, pivot_by, own_window, action_store, popup_state, held_by, unseen)
         return
       }
       let menu_w_by = fn() -> Double { (area_by().0 - 2.0 * shadow_pad).max(0.0).min(196.0) }

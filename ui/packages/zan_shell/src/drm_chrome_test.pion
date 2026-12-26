@@ -185,6 +185,64 @@ test "Top Toolbar DRM badge: activeDrm key, long URL frame-by-frame widths 400..
     split_t.draw()
     drm_assert_no_drm_nodes(split_t, "top toolbar hides DRM badge during split view")
     split_t.dispose()
+
+    // Prompt/offer states must NOT reserve the 98pt pill label width in mid-width windows (620..900pt),
+    // while `allow_drm_pill` toggles cleanly across its exact width threshold.
+    let prompt_st = shell_ui::TopToolbarState::{
+      ..shell_ui::TopToolbarState::empty(),
+      sidebar_visible: true,
+      drm: shell_ui::DrmBadgeState::{ ..shell_ui::DrmBadgeState::empty(), prompt_id: 7 },
+    }
+    let offer_st = shell_ui::TopToolbarState::{
+      ..shell_ui::TopToolbarState::empty(),
+      sidebar_visible: true,
+      drm: shell_ui::DrmBadgeState::{ ..shell_ui::DrmBadgeState::empty(), can_reenter: true },
+    }
+    let play_st = shell_ui::TopToolbarState::{
+      ..shell_ui::TopToolbarState::empty(),
+      sidebar_visible: true,
+      drm: shell_ui::DrmBadgeState::{ ..shell_ui::DrmBadgeState::empty(), in_container: true },
+    }
+    let act_st = shell_ui::TopToolbarState::{
+      ..shell_ui::TopToolbarState::empty(),
+      sidebar_visible: true,
+      drm: shell_ui::DrmBadgeState::{ ..shell_ui::DrmBadgeState::empty(), activating: true },
+    }
+    let l_prompt_620 = shell_ui::top_toolbar_layout(prompt_st, 620.0)
+    let l_offer_620 = shell_ui::top_toolbar_layout(offer_st, 620.0)
+    let l_act_620 = shell_ui::top_toolbar_layout(act_st, 620.0)
+    let l_play_620 = shell_ui::top_toolbar_layout(play_st, 620.0)
+    let l_prompt_700 = shell_ui::top_toolbar_layout(prompt_st, 700.0)
+    let l_play_700 = shell_ui::top_toolbar_layout(play_st, 700.0)
+    debug_assert(l_prompt_620.allow_drm_pill && l_play_620.allow_drm_pill, "620pt allows pill")
+    debug_assert(l_prompt_620.url_max_w > l_play_620.url_max_w + 30.0, "620pt prompt keeps full URL budget (prompt=\{l_prompt_620.url_max_w} play=\{l_play_620.url_max_w})")
+    debug_assert((l_act_620.url_max_w - l_play_620.url_max_w).abs() < 0.5, "620pt activating reserves pill width identically to playing (act=\{l_act_620.url_max_w} play=\{l_play_620.url_max_w})")
+    debug_assert(l_prompt_700.url_max_w > l_play_700.url_max_w + 30.0, "700pt prompt keeps full URL budget (prompt=\{l_prompt_700.url_max_w} play=\{l_play_700.url_max_w})")
+    debug_assert((l_offer_620.url_max_w - l_prompt_620.url_max_w).abs() < 0.5, "620pt offer keeps full URL budget")
+    let l_narrow = shell_ui::top_toolbar_layout(play_st, 480.0)
+    let l_wide = shell_ui::top_toolbar_layout(play_st, 560.0)
+    debug_assert(!l_narrow.allow_drm_pill && l_wide.allow_drm_pill, "top_toolbar allow_drm_pill threshold between 480pt and 560pt")
+
+    // Live render path at 620pt with a long hostname: prompt keeps full URL button width; switching prompt -> playing updates layout_c and narrows URL budget (kills T03, T04).
+    let prompt_j = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":7,\"backend\":\"webview2\",\"url\":\"https://cinema.example/\"}}"
+    let long_host_url = "\"activeUrl\":\"https://very-long-cinema-streaming-platform-subdomain-for-budget-check.example/watch/12\""
+    let mk_live = fn(drm_j : String) -> String {
+      tt_sample_snapshot(false, true, 0, 0, ",\"activeDrm\":" + drm_j).replace(
+        "\"activeUrl\":\"https://github.com/AFK-surf/zan\"",
+        long_host_url,
+      )
+    }
+    let live_sig = signals::signal(tt_must_parse(mk_live(prompt_j)))
+    let live_t = ui::Tester::tree(fn(r) { build_top_toolbar_surface(r, live_sig, fn(_, _) { () }) }, w=620.0, h=shell_ui::TOP_TOOLBAR_H, theme=lg::ui_theme)
+    live_t.run_for(120.0)
+    live_t.draw()
+    let live_prompt_w = live_t.get(view::Role::Button, label="Address Bar").rect.2
+    live_sig.set(tt_must_parse(mk_live(play_json)))
+    live_t.run_for(120.0)
+    live_t.draw()
+    let live_play_w = live_t.get(view::Role::Button, label="Address Bar").rect.2
+    debug_assert(live_prompt_w > live_play_w + 15.0, "live 620pt top toolbar prompt URL wider than playing (prompt=\{live_prompt_w} play=\{live_play_w})")
+    live_t.dispose()
   })
 }
 
@@ -257,25 +315,52 @@ test "Sidebar capsule (80..240pt, activeDrm-only, favicon replacement, click pas
       store.apply_snapshot(drm_ui_sample_snap(play_json, "", width=width))
       t.run_for(300.0)
       t.draw()
-      // Pure display badge in Wave 4C-2A: Role::Image present, 0 dead DRM Role::Buttons, stays strictly in bounds.
-      debug_assert(t.query(view::Role::Button, label="Using System Playback") is None, "sidebar w=\{width} has no dead DRM button")
-      let img = t.get(view::Role::Image, label="Using System Playback")
+      // Interactive badge in Wave 4C-2B: Role::Button present, strictly in bounds, opens System Playback card,
+      // while clicking Address Bar still opens command overlay.
+      let btn = t.get(view::Role::Button, label="Using System Playback")
       debug_assert(
-        img.rect.0 >= -0.5 && img.rect.0 + img.rect.2 <= width.to_double() + 0.5,
-        "sidebar w=\{width} DRM badge out of bounds: (\{img.rect.0},\{img.rect.1},\{img.rect.2},\{img.rect.3})",
+        btn.rect.0 >= -0.5 && btn.rect.0 + btn.rect.2 <= width.to_double() + 0.5,
+        "sidebar w=\{width} DRM badge out of bounds: (\{btn.rect.0},\{btn.rect.1},\{btn.rect.2},\{btn.rect.3})",
       )
-      // Clicking directly over the display-only badge in the capsule must openCommandOverlay (zero click dead zone).
-      let before_c = calls.length()
-      let bx = img.rect.0 + img.rect.2 * 0.5
-      let by = img.rect.1 + img.rect.3 * 0.5
+      let bx = btn.rect.0 + btn.rect.2 * 0.5
+      let by = btn.rect.1 + btn.rect.3 * 0.5
       t.press_at(bx, by)
       t.release(bx, by)
+      t.run_for(120.0)
+      t.draw()
+      debug_assert(store.drm_card_open.untracked(), "sidebar w=\{width} click on DRM badge must open System Playback card")
+      t.key(ui::key_escape)
+      t.run_for(120.0)
+      t.draw()
+      let before_c = calls.length()
+      t.act(view::Role::Button, view::Action::Activate, label="Address Bar")
       t.draw()
       debug_assert(
         calls.length() > before_c && calls[before_c].0 == "openCommandOverlay",
-        "sidebar w=\{width} click over display-only DRM badge must fire openCommandOverlay",
+        "sidebar w=\{width} Address Bar must still fire openCommandOverlay",
       )
       t.dispose()
+    }
+
+    // 1b. Sidebar capsule 210pt pill threshold: cap < 210pt suppresses pill, cap >= 210pt expands pill on activating->playing.
+    for pair in [(216, false), (240, true)] {
+      let calls_p : Array[(String, String)] = []
+      let store_p = drm_ui_store(calls_p)
+      store_p.apply_snapshot(drm_ui_sample_snap(act_json, "", width=pair.0))
+      let tp = rail_tester(store_p, pair.0.to_double())
+      tp.run_for(250.0)
+      tp.draw()
+      let cap_w = tp.get(view::Role::Region, label="Address Bar Host").rect.2
+      debug_assert(if pair.1 { cap_w >= 210.0 } else { cap_w < 210.0 }, "sidebar w=\{pair.0} cap_w=\{cap_w} threshold check")
+      store_p.apply_snapshot(drm_ui_sample_snap(play_json, "", width=pair.0))
+      tp.run_for(300.0)
+      tp.draw()
+      if pair.1 {
+        debug_assert(tp.find("System Playback") is Some(_), "sidebar w=\{pair.0} (cap=\{cap_w}>=210pt) expands System Playback pill")
+      } else {
+        debug_assert(tp.find("System Playback") is None, "sidebar w=\{pair.0} (cap=\{cap_w}<210pt) suppresses System Playback pill")
+      }
+      tp.dispose()
     }
 
     // 2. Sidebar capsule replaces the 16x16 site favicon (never renders both side-by-side) and hides badge in split view.
@@ -298,12 +383,17 @@ test "Sidebar capsule (80..240pt, activeDrm-only, favicon replacement, click pas
     }
     let fav_without_drm = count_capsule_favicons(tf, addr_r0)
     debug_assert(fav_without_drm >= 1, "baseline address capsule renders 16x16 favicon tile (got \{fav_without_drm})")
+    let base_url_x = match tf.find("cinema.example") { Some(p) => p.0; None => -1.0 }
+    debug_assert(base_url_x > 0.0, "baseline sidebar URL text present")
 
     store_f.apply_snapshot(drm_ui_sample_snap(play_json, "", width=240))
     tf.run_for(250.0)
     tf.draw()
     let addr_r1 = tf.get(view::Role::Button, label="Address Bar").rect
     debug_assert(count_capsule_favicons(tf, addr_r1) == 0, "DRM badge must replace capsule favicon (never show both)")
+    // URL text X origin must stay identical with vs without interactive DRM badge (kills F07).
+    let drm_url_x = match tf.find("cinema.example") { Some(p) => p.0; None => -1.0 }
+    debug_assert((drm_url_x - base_url_x).abs() <= 0.5, "sidebar URL text X drifted when DRM badge mounted: \{base_url_x} -> \{drm_url_x}")
 
     // Split view hides sidebar capsule DRM badge so Split Header is the single visible indicator.
     store_f.apply_snapshot(drm_ui_sample_snap(play_json, "", width=240, split=true))
@@ -391,8 +481,19 @@ test "drm container curtain: 400ms delay, 4s slow hint, 8s fallback button, reop
   ui::set_reduced_motion(Some(false))
   let c = DrmContainer::new()
   let heard = DrmHeard::{ words: [] }
+  let bg_clicks = signals::ref_new(0)
   let t = ui::Tester::tree(
     fn(root : view::View) {
+      let _ = root.fill()
+      let _ = root.box(fn(bg_slot : view::View) -> Unit {
+        let _ = bg_slot.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        let _ = headless::button(
+          bg_slot,
+          fn() { "Behind Curtain" },
+          fn(_v : view::View) -> Unit { bg_clicks.v += 1 },
+          fn(b : view::View, _st : headless::Button) -> Unit { let _ = b.fill() },
+        )
+      })
       build_drm_container_surface(root, c, fn(m, p) { heard.words.push((m, p)) })
     },
     w=800.0,
@@ -420,6 +521,26 @@ test "drm container curtain: 400ms delay, 4s slow hint, 8s fallback button, reop
   debug_assert(t.find("The first time takes a little longer.") is None, "slow hint hidden at 500ms")
   debug_assert(t.query(view::Role::Button, label="Stay in Standard Mode") is None, "fallback button hidden at 500ms")
   debug_assert(!t.cycles().is_empty(), "curtain arc paces frames while opening")
+  // Verify curtain spinning ring uses `in_box=true` pivoting around the 68x68 box center (x=400pt).
+  let mut ring_box_y = -1.0
+  for d in t.drawn() {
+    if (d.w - 68.0).abs() <= 0.5 && (d.h - 68.0).abs() <= 0.5 && !d.shapes.is_empty() {
+      ring_box_y = d.y + d.h * 0.5
+    }
+  }
+  debug_assert(ring_box_y > 0.0, "curtain 68x68 ring drawn at 500ms")
+  let mut saw_curtain_pivot = false
+  for row in t.drawn_instances() {
+    if row[5] == 11.0 && (row[33] - 400.0).abs() <= 0.5 && (row[34] - ring_box_y).abs() <= 0.5 {
+      saw_curtain_pivot = true
+    }
+  }
+  debug_assert(saw_curtain_pivot, "curtain ring must spin with in_box=true centered at (400.0,\{ring_box_y})")
+  // Before 8s (`fallback_shown == false`), curtain backdrop stays pointer-transparent so clicks pass through.
+  t.press_at(120.0, 120.0)
+  t.release(120.0, 120.0)
+  t.draw()
+  debug_assert(bg_clicks.v == 1, "curtain before 8s must pass pointer clicks through (got \{bg_clicks.v})")
 
   // At 3800ms (< 4000ms), slow hint must still be hidden.
   t.run_for(3300.0)
@@ -437,9 +558,14 @@ test "drm container curtain: 400ms delay, 4s slow hint, 8s fallback button, reop
   t.draw()
   debug_assert(t.query(view::Role::Button, label="Stay in Standard Mode") is None, "fallback button hidden at 7900ms")
 
-  // At 8200ms (>= 8000ms), "Stay in Standard Mode" button appears; verify BOTH pointer click AND keyboard Enter.
+  // At 8200ms (>= 8000ms), "Stay in Standard Mode" button appears; curtain backdrop now blocks stray clicks behind it,
+  // while BOTH pointer click AND keyboard Enter on the button emit `drmSwitchToChromium`.
   t.run_for(300.0)
   t.draw()
+  t.press_at(120.0, 120.0)
+  t.release(120.0, 120.0)
+  t.draw()
+  debug_assert(bg_clicks.v == 1, "curtain at >=8s must block pointer clicks from reaching background (got \{bg_clicks.v})")
   let fb_btn = t.get(view::Role::Button, label="Stay in Standard Mode")
   let fcx = fb_btn.rect.0 + fb_btn.rect.2 * 0.5
   let fcy = fb_btn.rect.1 + fb_btn.rect.3 * 0.5

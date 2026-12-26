@@ -197,6 +197,92 @@ let site_disc : Double = 28.0
 let site_ctl_h : Double = 24.0
 let site_row_gap : Double = 8.0
 
+/// Whether the System Playback row appears in Site Controls: hidden when the host omits `drm`
+/// or on ordinary pages with no remembered choice, so older hosts and regular sites render 0 extra pixels.
+pub fn site_drm_row_visible(drm : shell_ui::DrmBadgeState) -> Bool {
+  drm.prompt_id > 0 || drm.activating || drm.in_container || drm.can_reenter || drm.remembered != ""
+}
+
+fn site_drm_row_subtitle(drm : shell_ui::DrmBadgeState) -> String {
+  if drm.in_container {
+    "Using System Playback"
+  } else if drm.activating {
+    "Switching to System Playback"
+  } else if drm.remembered == "never" {
+    "Never asks"
+  } else if drm.remembered == "site" {
+    "Automatic on this site"
+  } else if drm.remembered == "all" {
+    "Automatic on all sites"
+  } else if drm.can_reenter {
+    "Normal mode"
+  } else {
+    "Asks when needed"
+  }
+}
+
+fn site_drm_row_action(drm : shell_ui::DrmBadgeState) -> (String, String) {
+  if drm.in_container {
+    ("Switch Back", "drmSwitchToChromium")
+  } else if drm.activating {
+    ("Stay", "drmSwitchToChromium")
+  } else if drm.remembered == "never" {
+    ("Ask Again", "drmForgetChoice")
+  } else if drm.can_reenter {
+    ("Use", "drmRequestContainer")
+  } else if drm.remembered == "site" || drm.remembered == "all" {
+    ("Forget", "drmForgetChoice")
+  } else {
+    ("", "")
+  }
+}
+
+fn site_drm_row(section : view::View, store : SidebarStore, close : () -> Unit, dark_by~ : () -> Bool) -> Unit {
+  section.show(fn() { site_drm_row_visible(store.active_drm.get()) }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.rigid()
+    let _ = slot.box(fn(row : view::View) -> Unit {
+      let _ = row.gap(4.0).min_height(site_disc + 8.0).rigid()
+      let _ = row.box(fn(main : view::View) -> Unit {
+        let _ = main.row(true).gap(site_row_gap).padding((0.0, 4.0, 0.0, 2.0)).lines_up(Some(view::Along::Middle)).rigid()
+        let _ = main.box(fn(disc : view::View) -> Unit {
+          let _ = disc.width(site_disc).height(site_disc).radius(site_disc / 2.0).rigid().center().points(false)
+          .ground(fn() { site_tile_ground(dark_by(), 0.0) })
+          let _ = shell_ui::build_drm_glyph(
+            disc,
+            size=15.0,
+            filled_by=fn() { store.active_drm.get().in_container },
+            color_by=fn() { shell_ui::shell_frame_ink(dark_by()) },
+          )
+        })
+        site_row_words(main, fn() { "System Playback" }, [(fn() { site_drm_row_subtitle(store.active_drm.get()) }, site_line_ink(dark_by))], dark_by=dark_by)
+      })
+      row.show(fn() { site_drm_row_action(store.active_drm.get()).0 != "" }, at_once=true, fn(end : view::View) -> Unit {
+        let _ = end.row(true).gap(4.0).rigid().lines_up(Some(view::Along::Middle))
+        .margin((site_disc + site_row_gap, 0.0, 0.0, 4.0))
+        let _ = headless::button(
+          end,
+          fn() { site_drm_row_action(store.active_drm.get()).0 },
+          fn(_) {
+            let (_, rpc) = site_drm_row_action(store.active_drm.untracked())
+            if rpc != "" {
+              close()
+              (store.invoke)(rpc, "{}")
+            }
+          },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+            let _ = b.height(site_ctl_h).padding((8.0, 0.0, 8.0, 0.0)).radius(site_tile_r).rigid().center()
+            .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+            .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+            shell_ui::shell_press(b, fn() { btn.pressed() })
+            let _ = <ui::Text in={b} size={11.5} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{site_drm_row_action(store.active_drm.get()).0} />
+          },
+        )
+      })
+    })
+  })
+}
+
 fn site_section_title(section : view::View, text : String, dark_by~ : () -> Bool) -> Unit {
   let _ = section.box(fn(title : view::View) -> Unit {
     let _ = title.row(true).height(16.0).margin((0.0, 0.0, 0.0, 2.0)).rigid().lines_up(Some(view::Along::Middle))
@@ -554,6 +640,7 @@ fn build_site_controls_card(
           })
           site_pwa_uninstall_confirm(pwa_slot, store, close, dark_by=dark_by)
         })
+        site_drm_row(section, store, close, dark_by=dark_by)
       }, dark_by=dark_by)
 
       site_privacy_section(body, store, close, dark_by=dark_by)

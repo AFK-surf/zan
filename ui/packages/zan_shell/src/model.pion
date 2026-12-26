@@ -2358,6 +2358,9 @@ pub struct SidebarStore {
   pub active_pwa_state : signals::Signal[String]
   pub active_pwa_name : signals::Signal[String]
   pub active_drm : signals::Signal[shell_ui::DrmBadgeState]
+  pub drm_card_open : signals::Signal[Bool]
+  pub drm_card_target : signals::Signal[String]
+  pub drm_prompt_auto_shown : Map[Int, Int]
   ///| Site Info V2: the host's word, the site's data and the panel's confirmations (site_info.pion).
   pub site : SiteInfoState
   pub active_favorite_id : signals::Signal[String]
@@ -2804,6 +2807,9 @@ pub fn SidebarStore::new(
     active_pwa_state: signals::signal("none"),
     active_pwa_name: signals::signal(""),
     active_drm: signals::signal(shell_ui::DrmBadgeState::empty()),
+    drm_card_open: signals::signal(false),
+    drm_card_target: signals::signal("active"),
+    drm_prompt_auto_shown: Map::new(),
     site: SiteInfoState::new(),
     active_favorite_id: signals::signal(""),
     active_favorite_url: signals::signal(""),
@@ -4688,6 +4694,15 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     set_field_if_changed(self.rename_profile_field, "")
   }
 
+  let mut next_active_drm = snap.active_drm
+  if next_active_drm == shell_ui::DrmBadgeState::empty() && snap.active_tab_id >= 0 {
+    for t in snap.tabs {
+      if t.id == snap.active_tab_id {
+        next_active_drm = t.drm
+        break
+      }
+    }
+  }
   let ctx_kind = self.context_menu_kind.untracked()
   if ctx_kind != "" {
     let ctx_id = self.context_menu_target_id.untracked()
@@ -4710,6 +4725,21 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       let mut listed = false
       for it in snap.downloads.items { if it.id.to_string() == ctx_id { listed = true; break } }
       listed
+    } else if ctx_kind == "drmCard" {
+      if ctx_id == "active" {
+        shell_ui::drm_badge_visible(next_active_drm)
+      } else {
+        match parse_tab_id_str(ctx_id) {
+          Some(tid) => {
+            let mut ok = false
+            for t in snap.tabs {
+              if t.id == tid && shell_ui::drm_badge_visible(t.drm) { ok = true; break }
+            }
+            ok
+          }
+          None => false
+        }
+      }
     } else {
       // (the sidebar's own menus are for no one row: the foot's Create New, the More Spaces picker and the app menu stay
       // open through every snapshot of the same Profile and Space: focus, a title, a favicon, a download's progress; a
@@ -4743,15 +4773,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.active_site_permissions.set(snap.active_site_permissions)
   self.active_pwa_state.set(snap.active_pwa_state)
   self.active_pwa_name.set(snap.active_pwa_name)
-  let mut next_active_drm = snap.active_drm
-  if next_active_drm == shell_ui::DrmBadgeState::empty() && snap.active_tab_id >= 0 {
-    for t in snap.tabs {
-      if t.id == snap.active_tab_id {
-        next_active_drm = t.drm
-        break
-      }
-    }
-  }
   self.active_drm.set(next_active_drm)
   self.site.info.set(snap.site_info)
   self.active_boost_host.set(snap.active_boost_host)
@@ -4805,7 +4826,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if snap.active_profile_id != prev_profile_id || snap.active_tab_id != prev_active_tab_id ||
       snap.active_space_id != self.active_space_id.untracked() {
     self.extensions_menu_open.set(false)
-    if self.context_menu_kind.untracked() == "siteControls" { self.close_context_menu(at_once=true) }
+    self.drm_card_open.set(false)
+    let cur_ctx = self.context_menu_kind.untracked()
+    if cur_ctx == "siteControls" || cur_ctx == "drmCard" { self.close_context_menu(at_once=true) }
     // (an older host never says a Zap ended with the page it was on)
     if !snap.boosts_known { self.boost_zap_active.set(false) }
   }
