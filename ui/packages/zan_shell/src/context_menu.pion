@@ -270,6 +270,40 @@ fn context_menu_escape(store : SidebarStore, kind : String, dismiss : (Bool) -> 
   dismiss(true)
 }
 
+///| Returns `Some("")` when `t` is already shown in `sb`'s active Space, `Some(sid)` when it belongs to another
+///| known Space that can be switched to first, or `None` when it has no resolvable Space.
+fn zan_tab_target_space(sb : SidebarStore, t : TabItem) -> Option[String] {
+  if sb.visible_tab_ids.has(t.id) {
+    Some("")
+  } else if t.space_id != "" && sb.space_ids.untracked().contains(t.space_id) {
+    Some(t.space_id)
+  } else {
+    None
+  }
+}
+
+///| Returns `Some("")` when folder `fid` is already shown in `sb`'s active Space, `Some(sid)` when it belongs to
+///| another known Space that can be switched to first, or `None` when it has no resolvable Space.
+fn zan_folder_target_space(sb : SidebarStore, fid : String) -> Option[String] {
+  if fid == "" {
+    None
+  } else if has_str_id(sb.folder_ids.untracked(), fid) {
+    Some("")
+  } else {
+    match sb.folder_signals.get(fid) {
+      Some(sig) => {
+        let fl = sig.untracked()
+        if fl.id != "" && fl.space_id != "" && sb.space_ids.untracked().contains(fl.space_id) {
+          Some(fl.space_id)
+        } else {
+          None
+        }
+      }
+      None => None
+    }
+  }
+}
+
 fn build_tab_folder_menu_body(
   body : view::View, root : view::View, store : SidebarStore,
   kind_by : () -> String, target_id_by : () -> String, close : () -> Unit, keys_by : () -> Bool,
@@ -484,10 +518,22 @@ fn build_tab_folder_menu_body(
     )
     // (a pin with no page yet has no record to name; its field is the row's: a split's half and the Icon Rail have none)
     pin_row_closing(
-      // (a pin's field leaves the Library open, which stands over the sidebar's rows)
-      fn() { close_to_row(signals::untracked(get_tab) is Some(t) && action_store().visible_tab_ids.has(t.id) && !action_store().library_open.untracked()) },
+      fn() {
+        let sb = action_store()
+        close_to_row(signals::untracked(get_tab) is Some(t) && zan_tab_target_space(sb, t) is Some(_))
+      },
       fn(t) { edits(t) && t.pinned_url != "" && !t.in_split && !action_store().sidebar_rail_active.get() },
-      "Rename…", "pen", fn(t) { pin_rename_open(action_store(), t) },
+      "Rename…", "pen", fn(t) {
+        let sb = action_store()
+        match zan_tab_target_space(sb, t) {
+          Some("") => pin_rename_open(sb, t)
+          Some(sid) => {
+            sb.library_open.set(false)
+            zan_space_menu_go(sb, sid, SpaceMenuAct::PinRename(t.id))
+          }
+          None => ()
+        }
+      },
     )
     pin_row(fn(t) { !t.discarded }, "Unload Tab", shell_ui::ICON_CLOCK, fn(t) { (store.invoke)("unloadTab", json_obj_int("id", t.id)) })
     sidebar_ctx_row(
@@ -597,18 +643,30 @@ fn build_tab_folder_menu_body(
     }
     fm.show(fn() { store.snapshot.get().folder_rename_capable && !action_store().sidebar_rail_active.get() }, at_once=true, fn(rn : view::View) -> Unit {
       sidebar_ctx_row(rn, fn() { "Rename…" }, fn() { "pen" }, fn() {
-        let fid = signals::untracked(target_id_by)
-        close_to_row(has_str_id(action_store().folder_ids.untracked(), fid))
-        if fid != "" {
-          folder_rename_open(action_store(), fid)
+        let (fid, sb) = (signals::untracked(target_id_by), action_store())
+        let target = zan_folder_target_space(sb, fid)
+        close_to_row(target is Some(_))
+        match target {
+          Some("") => folder_rename_open(sb, fid)
+          Some(sid) => {
+            sb.library_open.set(false)
+            zan_space_menu_go(sb, sid, SpaceMenuAct::FolderRename(fid))
+          }
+          None => ()
         }
       }, a11y_by=Some(fn() { "Rename " + name() }))
     })
     sidebar_ctx_row(fm, fn() { "New Subfolder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
-      let fid = signals::untracked(target_id_by)
-      close_to_row(has_str_id(action_store().folder_ids.untracked(), fid))
-      if fid != "" {
-        zan_open_new_subfolder(action_store(), fid)
+      let (fid, sb) = (signals::untracked(target_id_by), action_store())
+      let target = zan_folder_target_space(sb, fid)
+      close_to_row(target is Some(_))
+      match target {
+        Some("") => zan_open_new_subfolder(sb, fid)
+        Some(sid) => {
+          sb.library_open.set(false)
+          zan_space_menu_go(sb, sid, SpaceMenuAct::FolderNewSubfolder(fid))
+        }
+        None => ()
       }
     }, a11y_by=Some(fn() { "New Subfolder in " + name() }))
     fm.show(can_add_active, at_once=true, fn(add : view::View) {

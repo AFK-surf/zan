@@ -4514,6 +4514,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if prev_profile != "" && prev_profile != snap.active_profile_id {
     self.library_open.set(false)
     zan_space_edit_close(self)
+    pin_rename_close(self, keep=false) |> ignore
     self.new_folder_open.set(false)
     self.new_folder_landing.set(None)
     reset_field_clean(self.new_folder_field, "")
@@ -4535,6 +4536,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.close_context_menu(at_once=true)
     if prev_space != snap.active_space_id || prev_eff_space != eff_space_id || prev_profile != snap.active_profile_id {
       zan_space_edit_drop(self, "sidebar")
+      pin_rename_close(self, keep=false) |> ignore
       folder_rename_close(self, keep=false) |> ignore
       zan_new_folder_close(self, commit=false, at_once=true) |> ignore
       self.new_folder_landing.set(None)
@@ -4554,6 +4556,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let confirm_space = self.confirm_delete_space_id.untracked()
   if confirm_space != "" && (cur_spaces.length() <= 1 || !has_str_id(cur_spaces, confirm_space)) {
     self.confirm_delete_space_id.set("")
+  }
+  let renaming_pin = self.pin_rename.id.v
+  if renaming_pin >= 0 && !self.visible_tab_ids.has(renaming_pin) {
+    pin_rename_close(self, keep=false) |> ignore
   }
   let renaming_fid = self.folder_rename.id.v
   if renaming_fid != "" && !has_str_id(self.folder_ids.untracked(), renaming_fid) {

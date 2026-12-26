@@ -26,6 +26,11 @@ pub fn tab_pin_home(t : TabItem) -> String {
 }
 
 pub fn pin_rename_open(store : SidebarStore, t : TabItem) -> Unit {
+  if store.sidebar_rail_active.untracked() {
+    return
+  }
+  store.library_open.set(false)
+  zan_close_inline_creators(store)
   let r = store.pin_rename
   r.id.v = t.id
   r.was.v = tab_display_title(t)
