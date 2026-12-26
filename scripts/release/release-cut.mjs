@@ -80,7 +80,9 @@ const ALLOWED_FLAGS = {
     "--dispatch-dry-run", "--allow-channel-mismatch", "--no-rerun-blocked", "--dry-run", "--json",
   ]),
   publish: new Set([
-    "--repo", "--run-id", "--allow-channel-mismatch", "--rollout-percent", "--confirm-publish", "--revoke-gcloud", "--json",
+    "--repo", "--run-id", "--allow-channel-mismatch", "--rollout-percent",
+    "--prep-pr", "--waive-issue", "--waive-comment",
+    "--confirm-publish", "--revoke-gcloud", "--json",
   ]),
 };
 const OPEN_PRS_GRAPHQL = `query($owner: String!, $name: String!, $cursor: String) {
@@ -812,6 +814,16 @@ function assertSyncedWithRemoteMain(repo, run, env) {
 const PRIORITY_TITLE_RE = /\[(P[01])\]/gi;
 const PRIORITY_LABEL_RE = /^(?:\[?(P[01])\]?|priority[:/-](P[01]))$/i;
 const OPEN_ISSUES_LIMIT = 200;
+const RELEASE_BLOCKER_TITLE_RE = /\[P0\]|\bstop[- ]ship\b|\brelease[- ]blocker\b|(?<!non[- ])\bblocker\b/i;
+const RELEASE_BLOCKER_LABEL_RE = /^(?:\[?p0\]?|priority[:/-]p0|release[- ]blocker|stop[- ]ship)$/i;
+const RELEASE_COMMENT_BLOCKER_RE = /(?<![A-Za-z0-9])(?:stop[- ]ship|do\s+not\s+publish|release[- ]blocker)(?![A-Za-z0-9])/gi;
+const RELEASE_COMMENT_LIFT_LINE_RE =
+  /^STOP-SHIP(?:\s+IS)?\s+(?:LIFTED|CLEARED|RESOLVED)(?:\s*\(#\d+(?:\s*,\s*#\d+)*\))?\.?$/i;
+const RELEASE_BRANCH_EXACT_RE = /^release\/(?:prepare-)?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/i;
+const RELEASE_BRANCH_ANY_VER_RE = /^release\/(?:.*\/)?(?:prepare-)?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?![0-9A-Za-z.-])/i;
+const PREP_PR_SEARCH_LIMIT = 50;
+const PREP_PR_COMMENTS_PAGE_SIZE = 100;
+const PREP_PR_COMMENTS_MAX_PAGES = 20;
 
 function checkHumanGcloudAuth(run, env = process.env, { checkToken = true } = {}) {
   for (const key of FORBIDDEN_GCLOUD_ENV_VARS) {
@@ -1285,6 +1297,340 @@ function listOpenPriorityIssues(repo, run, env = process.env, explicitSlug = "")
     );
   }
   return classifyPriorityIssues(parsed);
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizePositiveDecimalId(raw, errorPrefix) {
+  let idStr = "";
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw <= 0) {
+      throw new Error(`${errorPrefix} (ID must be a positive safe integer or decimal string)`);
+    }
+    idStr = String(raw);
+  } else if (typeof raw === "bigint") {
+    if (raw <= 0n) {
+      throw new Error(`${errorPrefix} (ID must be a positive integer)`);
+    }
+    idStr = raw.toString();
+  } else {
+    idStr = String(raw ?? "").trim();
+  }
+  if (!/^[1-9]\d*$/.test(idStr)) {
+    throw new Error(`${errorPrefix} (ID must be a positive integer)`);
+  }
+  return idStr;
+}
+
+export function parseWaiverEntries(rawEntries, flagName = "--waive-issue") {
+  if (rawEntries === undefined || rawEntries === null) return [];
+  const list = Array.isArray(rawEntries) ? rawEntries : [rawEntries];
+  const seen = new Set();
+  const parsed = [];
+  for (const item of list) {
+    let rawId;
+    let reason = "";
+    if (item && typeof item === "object") {
+      rawId = item.id;
+      reason = String(item.reason ?? "").trim();
+    } else {
+      const text = String(item ?? "");
+      const eq = text.indexOf("=");
+      if (eq <= 0) {
+        throw new Error(`Invalid ${flagName} ${JSON.stringify(item)} (expected <positive-id>=<reason>)`);
+      }
+      rawId = text.slice(0, eq).trim();
+      reason = text.slice(eq + 1).trim();
+    }
+    const id = normalizePositiveDecimalId(rawId, `Invalid ${flagName} ${JSON.stringify(item)}`);
+    if (!reason || /[\r\n]/.test(reason)) {
+      throw new Error(`Invalid ${flagName} ${JSON.stringify(item)} (reason must be a non-empty single line)`);
+    }
+    if (seen.has(id)) {
+      throw new Error(`Duplicate ${flagName} entry for #${id}`);
+    }
+    seen.add(id);
+    parsed.push({ id, reason });
+  }
+  return parsed;
+}
+
+export function classifyReleaseBlockerIssues(issues) {
+  const blockers = [];
+  for (const issue of issues || []) {
+    if (!issue || typeof issue !== "object" || issue.pull_request) continue;
+    const title = String(issue.title || "");
+    const rawLabels = Array.isArray(issue.labels) ? issue.labels : [];
+    const labels = rawLabels
+      .map((l) => (typeof l === "string" ? l : String(l?.name || "")))
+      .filter(Boolean);
+    const matchedBy = [];
+    const titleMatch = RELEASE_BLOCKER_TITLE_RE.exec(title);
+    if (titleMatch) matchedBy.push(`title:${titleMatch[0]}`);
+    for (const label of labels) {
+      if (RELEASE_BLOCKER_LABEL_RE.test(label.trim())) {
+        matchedBy.push(`label:${label.trim()}`);
+      }
+    }
+    if (matchedBy.length === 0) continue;
+    blockers.push({
+      number: Number(issue.number || 0),
+      title,
+      labels,
+      url: String(issue.url || issue.html_url || ""),
+      matchedBy,
+    });
+  }
+  blockers.sort((a, b) => a.number - b.number);
+  return blockers;
+}
+
+export function isPrepPrForVersion(pr, version) {
+  if (!pr || typeof pr !== "object") return false;
+  const number = Number(pr.number || 0);
+  if (!Number.isSafeInteger(number) || number <= 0) return false;
+  const normalized = normalizeVersion(version);
+  const title = String(pr.title || "");
+  const headRefName = String(pr.headRefName || pr.head?.ref || "").trim();
+
+  const exactBranch = RELEASE_BRANCH_EXACT_RE.exec(headRefName);
+  if (exactBranch) {
+    return exactBranch[1].toLowerCase() === normalized.toLowerCase();
+  }
+  const anyReleaseBranch = RELEASE_BRANCH_ANY_VER_RE.exec(headRefName);
+  if (anyReleaseBranch && anyReleaseBranch[1].toLowerCase() !== normalized.toLowerCase()) {
+    return false;
+  }
+
+  const escaped = escapeRegExp(normalized);
+  const titleRe = new RegExp(`\\bprepare\\s+(?:zan\\s+)?v?${escaped}(?![0-9A-Za-z.-])`, "i");
+  return titleRe.test(title);
+}
+
+function matchPrepPrsForVersion(prs, version) {
+  const candidates = [];
+  for (const pr of prs || []) {
+    if (!isPrepPrForVersion(pr, version)) continue;
+    const number = Number(pr.number);
+    const title = String(pr.title || "");
+    const headRefName = String(pr.headRefName || pr.head?.ref || "");
+    const state = String(pr.state || "").toUpperCase();
+    candidates.push({ number, title, state, headRefName, url: String(pr.url || pr.html_url || "") });
+  }
+  candidates.sort((a, b) => a.number - b.number);
+  return candidates;
+}
+
+export function findPrepPrForVersion(prs, version) {
+  const matches = matchPrepPrsForVersion(prs, version);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function isStructuredStopShipLiftLine(line) {
+  const normalized = String(line || "")
+    .replace(/^[\s#>*_`~✅✔\uFE0F-]+/, "")
+    .replace(/[\s*_`~✅✔\uFE0F]+$/, "")
+    .replace(/[*_`~]+/g, "")
+    .trim();
+  return RELEASE_COMMENT_LIFT_LINE_RE.test(normalized);
+}
+
+export function classifyPrepPrBlockerComments(comments) {
+  const active = [];
+  for (const comment of comments || []) {
+    if (!comment || typeof comment !== "object") continue;
+    const body = String(comment.body || "");
+    if (!body.trim()) continue;
+    const lines = body.split(/\r?\n/);
+    const firstNonEmpty = lines.find((line) => line.trim().length > 0) || "";
+    const matchedSignals = [];
+    for (const line of lines) {
+      const lineMatches = [...line.matchAll(RELEASE_COMMENT_BLOCKER_RE)].map((m) => m[0]);
+      if (lineMatches.length === 0) continue;
+      if (isStructuredStopShipLiftLine(line)) continue;
+      matchedSignals.push(...lineMatches);
+    }
+    if (matchedSignals.length === 0) continue;
+    const id = normalizePositiveDecimalId(comment.id, `Invalid comment ID ${JSON.stringify(comment.id)}`);
+    active.push({
+      id,
+      author: String(comment.user?.login || comment.author?.login || ""),
+      excerpt: firstNonEmpty.trim().slice(0, 140),
+      url: String(comment.html_url || comment.url || ""),
+      matchedSignals,
+    });
+  }
+  active.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : BigInt(a.id) > BigInt(b.id) ? 1 : 0));
+  return active;
+}
+
+export function formatOwnerDisclosureSummary({ waivedIssues = [], waivedComments = [], prepPr = null } = {}) {
+  if (waivedIssues.length === 0 && waivedComments.length === 0) return null;
+  const lines = ["OWNER DISCLOSURE SUMMARY"];
+  for (const w of waivedIssues) {
+    lines.push(`  - issue #${w.id}: ${w.reason}${w.title ? ` (${w.title})` : ""}`);
+  }
+  for (const w of waivedComments) {
+    lines.push(`  - comment #${w.id}: ${w.reason}${prepPr ? ` (PR #${prepPr})` : ""}`);
+  }
+  return lines.join("\n");
+}
+
+export function evaluatePublishReleaseGate({
+  issues = [],
+  prepPr = null,
+  prepPrComments = [],
+  waiveIssues = [],
+  waiveComments = [],
+} = {}) {
+  const parsedIssueWaivers = parseWaiverEntries(waiveIssues, "--waive-issue");
+  const parsedCommentWaivers = parseWaiverEntries(waiveComments, "--waive-comment");
+  const openBlockerIssues = classifyReleaseBlockerIssues(issues);
+  const activeStopShipComments = classifyPrepPrBlockerComments(prepPrComments);
+
+  const issueWaiverMap = new Map(parsedIssueWaivers.map((w) => [w.id, w.reason]));
+  const commentWaiverMap = new Map(parsedCommentWaivers.map((w) => [w.id, w.reason]));
+  const issueTitleMap = new Map(openBlockerIssues.map((i) => [String(i.number), i.title]));
+
+  const unwaivedIssues = openBlockerIssues.filter((i) => !issueWaiverMap.has(String(i.number)));
+  const unwaivedComments = activeStopShipComments.filter((c) => !commentWaiverMap.has(c.id));
+  const waivedIssues = parsedIssueWaivers.map((w) => ({
+    id: w.id,
+    reason: w.reason,
+    ...(issueTitleMap.has(w.id) ? { title: issueTitleMap.get(w.id) } : {}),
+  }));
+  const waivedComments = parsedCommentWaivers.map((w) => ({
+    id: w.id,
+    reason: w.reason,
+  }));
+  const ownerDisclosureSummary = formatOwnerDisclosureSummary({ waivedIssues, waivedComments, prepPr });
+
+  return {
+    ok: unwaivedIssues.length === 0 && unwaivedComments.length === 0,
+    prepPr,
+    openBlockerIssues,
+    activeStopShipComments,
+    unwaivedIssues,
+    unwaivedComments,
+    waivedIssues,
+    waivedComments,
+    ownerDisclosureSummary,
+  };
+}
+
+function parseStrictJsonObject(raw, context) {
+  const text = String(raw ?? "").trim();
+  if (!text) {
+    throw new Error(`Failed to ${context}: empty response from GitHub API`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`Failed to ${context}: invalid JSON (${err instanceof Error ? err.message : String(err)})`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Failed to ${context}: expected JSON object`);
+  }
+  return parsed;
+}
+
+function parseStrictJsonArray(raw, context) {
+  const text = String(raw ?? "").trim();
+  if (!text) {
+    throw new Error(`Failed to ${context}: empty response from GitHub API`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`Failed to ${context}: invalid JSON (${err instanceof Error ? err.message : String(err)})`);
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Failed to ${context}: expected JSON array`);
+  }
+  return parsed;
+}
+
+function fetchOpenIssuesForReleaseGate(repo, repoSlug, run, env) {
+  const raw = run(
+    "gh",
+    ["issue", "list", "--repo", repoSlug, "--state", "open", "--limit", String(OPEN_ISSUES_LIMIT), "--json", "number,title,labels,url"],
+    { cwd: repo, env },
+  );
+  const parsed = parseStrictJsonArray(raw, "list open GitHub issues for publish gate");
+  if (parsed.length >= OPEN_ISSUES_LIMIT) {
+    throw new Error(
+      `Refusing publish: open issue scan hit --limit ${OPEN_ISSUES_LIMIT} (truncated); resolve or narrow open issues before publishing`,
+    );
+  }
+  return parsed;
+}
+
+function resolvePrepPrNumber(repo, repoSlug, targetVersion, explicitPrepPr, run, env) {
+  if (explicitPrepPr) {
+    const raw = run(
+      "gh",
+      ["api", `repos/${repoSlug}/pulls/${explicitPrepPr}`],
+      { cwd: repo, env },
+    );
+    const pr = parseStrictJsonObject(raw, `verify --prep-pr #${explicitPrepPr}`);
+    if (String(pr.number ?? "") !== explicitPrepPr || !pr.head || typeof pr.head.ref !== "string") {
+      throw new Error(`Refusing publish for v${targetVersion}: --prep-pr #${explicitPrepPr} is not a valid pull request`);
+    }
+    if (!isPrepPrForVersion(pr, targetVersion)) {
+      throw new Error(
+        `Refusing publish for v${targetVersion}: --prep-pr #${explicitPrepPr} (${JSON.stringify(pr.title || "")}, head ${JSON.stringify(pr.head.ref)}) does not match target version ${targetVersion}`,
+      );
+    }
+    return Number(explicitPrepPr);
+  }
+  const raw = run(
+    "gh",
+    [
+      "pr", "list", "--repo", repoSlug, "--state", "all",
+      "--search", targetVersion, "--limit", String(PREP_PR_SEARCH_LIMIT),
+      "--json", "number,title,state,headRefName,url",
+    ],
+    { cwd: repo, env },
+  );
+  const parsed = parseStrictJsonArray(raw, `search prep PR for v${targetVersion}`);
+  if (parsed.length >= PREP_PR_SEARCH_LIMIT) {
+    throw new Error(
+      `Refusing publish for v${targetVersion}: prep PR search hit --limit ${PREP_PR_SEARCH_LIMIT} (truncated); pass --prep-pr <num> explicitly`,
+    );
+  }
+  const matches = matchPrepPrsForVersion(parsed, targetVersion);
+  if (matches.length === 0) {
+    throw new Error(
+      `Refusing publish for v${targetVersion}: no release prep PR found matching v${targetVersion}; pass --prep-pr <num> explicitly`,
+    );
+  }
+  if (matches.length > 1) {
+    throw new Error(
+      `Refusing publish for v${targetVersion}: ambiguous release prep PRs matching v${targetVersion} (${matches.map((m) => `#${m.number}`).join(", ")}); pass --prep-pr <num> explicitly`,
+    );
+  }
+  return matches[0].number;
+}
+
+function fetchPrepPrComments(repo, repoSlug, prepPr, run, env) {
+  const all = [];
+  for (let page = 1; page <= PREP_PR_COMMENTS_MAX_PAGES; page++) {
+    const raw = run(
+      "gh",
+      ["api", `repos/${repoSlug}/issues/${prepPr}/comments?per_page=${PREP_PR_COMMENTS_PAGE_SIZE}&page=${page}`],
+      { cwd: repo, env },
+    );
+    const items = parseStrictJsonArray(raw, `list comments on prep PR #${prepPr} (page ${page})`);
+    all.push(...items);
+    if (items.length < PREP_PR_COMMENTS_PAGE_SIZE) return all;
+  }
+  throw new Error(
+    `Refusing publish: prep PR #${prepPr} comments exceeded ${PREP_PR_COMMENTS_MAX_PAGES * PREP_PR_COMMENTS_PAGE_SIZE} items (truncated)`,
+  );
 }
 
 export async function runPlan(opts, deps = {}) {
@@ -2096,6 +2442,14 @@ export async function runPublish(opts, deps = {}) {
   if (!/^\d+$/.test(runId)) throw new Error(`Invalid --run-id ${JSON.stringify(opts.runId)} (expected numeric run ID)`);
   const allowChannelMismatch = validateChannelMismatchReason(opts.allowChannelMismatch);
   const rolloutPercent = parseRolloutPercent(opts.rolloutPercent);
+  const explicitPrepPr = opts.prepPr !== undefined && opts.prepPr !== null && String(opts.prepPr).trim() !== ""
+    ? String(opts.prepPr).trim()
+    : "";
+  if (explicitPrepPr && !/^[1-9]\d*$/.test(explicitPrepPr)) {
+    throw new Error(`Invalid --prep-pr ${JSON.stringify(opts.prepPr)} (expected positive integer PR number)`);
+  }
+  const waiveIssues = parseWaiverEntries(opts.waiveIssues, "--waive-issue");
+  const waiveComments = parseWaiverEntries(opts.waiveComments, "--waive-comment");
 
   const repoSlug = opts.githubRepo || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
   const runData = JSON.parse(run("gh", ["api", `repos/${repoSlug}/actions/runs/${runId}`], { cwd: repo, env }));
@@ -2185,11 +2539,35 @@ export async function runPublish(opts, deps = {}) {
     );
   }
 
+  const openIssues = fetchOpenIssuesForReleaseGate(repo, repoSlug, run, env);
+  const prepPrNumber = resolvePrepPrNumber(repo, repoSlug, targetVersion, explicitPrepPr, run, env);
+  const prepPrComments = prepPrNumber !== null ? fetchPrepPrComments(repo, repoSlug, prepPrNumber, run, env) : [];
+  const releaseGate = evaluatePublishReleaseGate({
+    issues: openIssues,
+    prepPr: prepPrNumber,
+    prepPrComments,
+    waiveIssues,
+    waiveComments,
+  });
+  if (!releaseGate.ok) {
+    const reasons = [];
+    for (const issue of releaseGate.unwaivedIssues) {
+      reasons.push(`open blocker issue #${issue.number}: ${issue.title} (waive with --waive-issue ${issue.number}=<reason>)`);
+    }
+    for (const comment of releaseGate.unwaivedComments) {
+      reasons.push(
+        `active STOP-SHIP comment #${comment.id} on PR #${prepPrNumber}: ${comment.excerpt} (waive with --waive-comment ${comment.id}=<reason>)`,
+      );
+    }
+    throw new Error(`Refusing publish for v${targetVersion} (run ${runId}):\n  - ${reasons.join("\n  - ")}`);
+  }
+
   if (!opts.confirmPublish) {
     return {
       command: "publish", runId, attempt, repoSlug, targetVersion, headSha: runData.head_sha || null,
       verified: true, verificationScope: "metadata_only",
       confirmed: false, dispatched: false, published: false, gcloudRevoked: false, rolloutPercent, artifacts,
+      releaseGate, ownerDisclosureSummary: releaseGate.ownerDisclosureSummary,
       message: "Dry-run metadata verified (four-file sidecar verification runs inside release.yml). Re-run with --confirm-publish after owner approval.",
     };
   }
@@ -2222,6 +2600,7 @@ export async function runPublish(opts, deps = {}) {
     confirmed: true, dispatched: true, published: false,
     allowChannelMismatch: allowChannelMismatch || null, rolloutPercent,
     gcloudRevoked, revokedAccount, revokeError, artifacts,
+    releaseGate, ownerDisclosureSummary: releaseGate.ownerDisclosureSummary,
   };
 }
 
@@ -2237,6 +2616,7 @@ export function parseCliArgs(argv) {
     deadlineMinutes: null, noSpot: false, machineTypes: "", winConfig: "", skipFreeze: false, keepWinDisk: false, reuseWinDisk: "",
     externalGithubCoordination: false, dryRun: false,
     manifestDir: "", updateManifest: false, deferHost: "", allowProfileDowngrade: "", dispatchDryRun: false, noRerunBlocked: false, runId: "", allowChannelMismatch: "",
+    prepPr: "", waiveIssues: [], waiveComments: [],
     confirmPublish: false, revokeGcloud: false, json: false,
   };
   const valueFlags = new Map([
@@ -2246,7 +2626,12 @@ export function parseCliArgs(argv) {
     ["--gn-profile", "gnProfile"], ["--deadline-minutes", "deadlineMinutes"], ["--reuse-win-disk", "reuseWinDisk"],
     ["--manifest-dir", "manifestDir"], ["--defer-host", "deferHost"], ["--allow-profile-downgrade", "allowProfileDowngrade"],
     ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"], ["--rollout-percent", "rolloutPercent"],
+    ["--prep-pr", "prepPr"],
     ["--machine-types", "machineTypes"], ["--win-config", "winConfig"],
+  ]);
+  const repeatableValueFlags = new Map([
+    ["--waive-issue", "waiveIssues"],
+    ["--waive-comment", "waiveComments"],
   ]);
   const boolFlags = new Map([
     ["--allow-args-change", "allowArgsChange"],
@@ -2264,6 +2649,13 @@ export function parseCliArgs(argv) {
     if (!allowed.has(flagName)) throw new Error(`Argument ${flagName} is not allowed for subcommand "${subcommand}"`);
     if (boolFlags.has(arg)) {
       opts[boolFlags.get(arg)] = true;
+    } else if (repeatableValueFlags.has(arg)) {
+      if (i + 1 >= rest.length || rest[i + 1].startsWith("--")) {
+        throw new Error(`${arg} requires a value`);
+      }
+      opts[repeatableValueFlags.get(arg)].push(rest[++i]);
+    } else if (eq > 0 && repeatableValueFlags.has(flagName)) {
+      opts[repeatableValueFlags.get(flagName)].push(arg.slice(eq + 1));
     } else if (valueFlags.has(arg)) {
       if (i + 1 >= rest.length || rest[i + 1].startsWith("--")) {
         throw new Error(`${arg} requires a value`);
@@ -2317,6 +2709,7 @@ function formatHuman(result) {
       `Publish Check (run_id=${result.runId}, attempt=${result.attempt}, version=${result.targetVersion}, dispatched=${result.dispatched}, published=${result.published})`,
       ...result.artifacts.map((a) => `  artifact: ${a.name} (${a.sizeBytes} bytes, digest=${a.digest})`),
     ];
+    if (result.ownerDisclosureSummary) lines.push(result.ownerDisclosureSummary);
     if (result.revokeError) lines.push(`  WARNING: gcloud auth revoke failed after dispatch: ${result.revokeError}`);
     if (result.message) lines.push(`  ${result.message}`);
     return lines.join("\n");
@@ -2372,7 +2765,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--defer-host darwin-arm64|win32-x64]\n" +
         "            [--allow-profile-downgrade darwin-arm64|win32-x64] [--dispatch-dry-run] [--allow-channel-mismatch REASON]\n" +
         "            [--no-rerun-blocked] [--dry-run] [--json]\n" +
-        "  publish   --run-id ID [--allow-channel-mismatch REASON] [--rollout-percent 1-100] [--confirm-publish] [--revoke-gcloud] [--json]",
+        "  publish   --run-id ID [--allow-channel-mismatch REASON] [--rollout-percent 1-100] [--prep-pr NUM]\n" +
+        "            [--waive-issue NUM=REASON]... [--waive-comment ID=REASON]... [--confirm-publish] [--revoke-gcloud] [--json]",
     );
     return 0;
   }

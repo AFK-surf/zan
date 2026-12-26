@@ -10,14 +10,21 @@ import { recordFor } from "../../engine/scripts/engine-build-id.mjs";
 import {
   PR_REDLINE_WORKFLOW_NAME,
   classifyOpenPrs,
+  classifyPrepPrBlockerComments,
   classifyPriorityIssues,
+  classifyReleaseBlockerIssues,
   defaultRunAsync,
   discoverBaselines,
+  evaluatePublishReleaseGate,
+  findPrepPrForVersion,
   formatEngineFreeze,
+  formatOwnerDisclosureSummary,
+  isPrepPrForVersion,
   isVersionCutFreeze,
   main,
   parseCliArgs,
   parseEngineFreeze,
+  parseWaiverEntries,
   rerunFreezeBlockedRedlines,
   runCutHosts,
   runPlan,
@@ -281,7 +288,21 @@ function makePublishRunner({
   attempt = 2, artifactAttempt = 2, includeUpdaterJob = true, includePublishJob = true,
   publishConclusion = "skipped", macNotarized = true, signed = true, tagExists = false,
   version = "0.5.14", tokenExpired = false, revokeFails = false, ghCalls = [], gcloudCalls = [],
+  openIssues = [], prepPrs, prepPrComments = [], prByNumber,
+  failIssuesApi = false, failPrListApi = false, failCommentsApi = false,
 } = {}) {
+  const defaultPrepPr = {
+    number: 1339,
+    title: `chore(release): prepare Zan ${version}`,
+    state: "MERGED",
+    headRefName: `release/${version}`,
+    url: "https://github.com/AFK-surf/zan/pull/1339",
+  };
+  const effectivePrepPrs = prepPrs === undefined ? [defaultPrepPr] : prepPrs;
+  const prLookup = new Map(effectivePrepPrs.map((pr) => [String(pr.number), pr]));
+  if (prByNumber) {
+    for (const [k, v] of Object.entries(prByNumber)) prLookup.set(String(k), v);
+  }
   const macSteps = [
     "Import AFK Developer ID signing keychain", "Build and sign Zan.app", "Notarize Zan.app",
     "Staple Zan.app and build Zan.dmg", "Notarize Zan.dmg", "Staple and verify Zan.dmg",
@@ -325,6 +346,30 @@ function makePublishRunner({
           });
         }
         throw Object.assign(new Error("HTTP 404: Not Found"), { stderr: "Not Found" });
+      }
+      if (args[0] === "issue" && args[1] === "list") {
+        if (failIssuesApi) throw new Error("gh issue list HTTP 500");
+        return JSON.stringify(openIssues);
+      }
+      if (args[0] === "pr" && args[1] === "list") {
+        if (failPrListApi) throw new Error("gh pr list HTTP 502");
+        return JSON.stringify(effectivePrepPrs);
+      }
+      if (args[0] === "api" && /\/pulls\/(\d+)$/.test(args[1] || "")) {
+        const prNum = args[1].match(/\/pulls\/(\d+)$/)[1];
+        const pr = prLookup.get(prNum);
+        if (!pr) throw Object.assign(new Error("HTTP 404: Not Found"), { stderr: "Not Found" });
+        return JSON.stringify({
+          number: pr.number,
+          title: pr.title,
+          state: String(pr.state || "OPEN").toLowerCase(),
+          head: { ref: pr.headRefName || pr.head?.ref || "" },
+          html_url: pr.url || pr.html_url || "",
+        });
+      }
+      if (args[0] === "api" && /\/issues\/\d+\/comments(?:\?|$)/.test(args[1] || "")) {
+        if (failCommentsApi) throw new Error("gh api comments HTTP 503");
+        return JSON.stringify(prepPrComments);
       }
       return "";
     }
@@ -1631,6 +1676,230 @@ describe("release-cut publish and freeze parsing", () => {
       calls = 0;
       await assert.rejects(() => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, rolloutPercent: bad }, { run: countRun }), /Invalid rolloutPercent/);
       assert.equal(calls, 0);
+    }
+  });
+
+  it("blocks publish on open P0/STOP-SHIP issues and active prep-PR STOP-SHIP comments, honors waivers with OWNER DISCLOSURE SUMMARY, ignores lifted comments, and fails closed on GitHub API errors", async () => {
+    // Pure classifiers: issues
+    const classifiedIssues = classifyReleaseBlockerIssues([
+      { number: 1369, title: "[P0] Win11 crash on launch", labels: [], url: "https://github.com/AFK-surf/zan/issues/1369" },
+      { number: 1370, title: "STOP-SHIP: broken notarization", labels: [], url: "https://github.com/AFK-surf/zan/issues/1370" },
+      { number: 1371, title: "Updater regression (release-blocker)", labels: [], url: "https://github.com/AFK-surf/zan/issues/1371" },
+      { number: 1372, title: "Blocker: missing DLL in portable zip", labels: [], url: "https://github.com/AFK-surf/zan/issues/1372" },
+      { number: 1373, title: "Silent regression", labels: [{ name: "P0" }], url: "https://github.com/AFK-surf/zan/issues/1373" },
+      { number: 1374, title: "Signing issue", labels: [{ name: "release-blocker" }], url: "https://github.com/AFK-surf/zan/issues/1374" },
+      { number: 1375, title: "Hold release", labels: [{ name: "stop-ship" }], url: "https://github.com/AFK-surf/zan/issues/1375" },
+      { number: 1376, title: "[P1] Non-blocker sidebar polish", labels: [{ name: "P1" }], url: "https://github.com/AFK-surf/zan/issues/1376" },
+      { number: 1377, title: "[P0] PR mistaken as issue", labels: [{ name: "P0" }], pull_request: { url: "x" } },
+    ]);
+    assert.deepEqual(classifiedIssues.map((i) => i.number), [1369, 1370, 1371, 1372, 1373, 1374, 1375]);
+
+    // Pure classifiers: prep PR comments (exact full-line whitelist, zero free trailing text, alphanumeric token boundaries)
+    const classifiedComments = classifyPrepPrBlockerComments([
+      { id: 1001, body: "STOP-SHIP: Windows crash on startup (#1369)", user: { login: "reviewer" }, html_url: "https://github.com/AFK-surf/zan/pull/1339#issuecomment-1001" },
+      { id: 1002, body: "Do not publish 0.5.14 until notarization is verified.", user: { login: "reviewer" } },
+      { id: 1003, body: "release-blocker: updater hash mismatch", user: { login: "reviewer" } },
+      { id: 1004, body: "## STOP-SHIP LIFTED\n#1369 is fixed and verified.", user: { login: "owner" } },
+      { id: 1005, body: "STOP-SHIP Cleared", user: { login: "owner" } },
+      { id: 1006, body: "STOP-SHIP resolved (#1378).", user: { login: "owner" } },
+      { id: 1007, body: "✅ **STOP-SHIP LIFTED** (#1369).", user: { login: "owner" } },
+      { id: 1008, body: "STOP-SHIP is not lifted yet — waiting on Windows.", user: { login: "reviewer" } },
+      { id: 1009, body: "STOP-SHIP LIFTED for #1369, but do not publish until #1380 lands.", user: { login: "reviewer" } },
+      { id: 1010, body: "STOP-SHIP LIFTED for Mac\nWindows STOP-SHIP is not lifted", user: { login: "reviewer" } },
+      { id: 1011, body: "STOP-SHIP LIFTED for Mac\nSTOP-SHIP: still broken on Windows", user: { login: "reviewer" } },
+      { id: 1012, body: "STOP-SHIP until the Windows crash is fixed.", user: { login: "reviewer" } },
+      { id: 1013, body: "The STOP-SHIP on #1369 is fixed, and STOP-SHIP on #1370 is open.", user: { login: "reviewer" } },
+      { id: 1014, body: "STOP-SHIP LIFTED for Mac, but STOP-SHIP on Windows is still open", user: { login: "reviewer" } },
+      { id: 1015, body: "__STOP-SHIP__", user: { login: "reviewer" } },
+      { id: 1016, body: "__DO NOT PUBLISH__", user: { login: "reviewer" } },
+      { id: 1017, body: "__RELEASE-BLOCKER__", user: { login: "reviewer" } },
+      { id: 1018, body: "STOP-SHIP LIFTED for Mac, not for Windows", user: { login: "reviewer" } },
+      { id: 1019, body: "STOP-SHIP LIFTED for Mac, Windows pending", user: { login: "reviewer" } },
+      { id: 1020, body: "STOP-SHIP LIFTED for Mac, Windows blocked", user: { login: "reviewer" } },
+    ]);
+    assert.deepEqual(
+      classifiedComments.map((c) => c.id),
+      ["1001", "1002", "1003", "1008", "1009", "1010", "1011", "1012", "1013", "1014", "1015", "1016", "1017", "1018", "1019", "1020"],
+    );
+
+    // Pure prep-PR matcher & waiver parser (including prerelease suffix, conflicting release branch, and >MAX_SAFE_INTEGER precision)
+    assert.equal(isPrepPrForVersion({ number: 1401, title: "prepare v1.2.3-rc.1", headRefName: "release/v1.2.3-rc.1" }, "1.2.3"), false);
+    assert.equal(isPrepPrForVersion({ number: 1402, title: "prepare v1.2.3-rc.1", headRefName: "feat/custom" }, "1.2.3"), false);
+    assert.equal(isPrepPrForVersion({ number: 1403, title: "prepare v1.2.4 after v1.2.3", headRefName: "release/v1.2.4" }, "1.2.3"), false);
+    assert.equal(isPrepPrForVersion({ number: 1404, title: "prepare v1.2.4 after v1.2.3", headRefName: "feat/custom" }, "1.2.3"), false);
+    assert.equal(isPrepPrForVersion({ number: 1405, title: "chore(release): prepare Zan 1.2.3", headRefName: "release/v1.2.4" }, "1.2.3"), false);
+    assert.equal(isPrepPrForVersion({ number: 1406, title: "chore(release): prepare Zan 1.2.3", headRefName: "release/prepare-1.2.3" }, "1.2.3"), true);
+    assert.equal(findPrepPrForVersion([
+      { number: 1330, title: "chore(release): prepare Zan 0.5.1", state: "MERGED", headRefName: "release/prepare-0.5.1" },
+      { number: 1339, title: "chore(release): prepare Zan 0.5.14", state: "MERGED", headRefName: "release/0.5.14" },
+    ], "0.5.14")?.number, 1339);
+    assert.deepEqual(parseWaiverEntries(["1369=owner_ts", "1370=owner=approved"], "--waive-issue"), [
+      { id: "1369", reason: "owner_ts" },
+      { id: "1370", reason: "owner=approved" },
+    ]);
+    assert.deepEqual(
+      parseWaiverEntries(["9007199254740993=owner_ok", "9007199254740992=owner_ok2"], "--waive-comment"),
+      [
+        { id: "9007199254740993", reason: "owner_ok" },
+        { id: "9007199254740992", reason: "owner_ok2" },
+      ],
+    );
+    const bigIntBlocked = evaluatePublishReleaseGate({
+      prepPr: 1339,
+      prepPrComments: [{ id: "9007199254740993", body: "STOP-SHIP: big id check" }],
+      waiveComments: ["9007199254740992=wrong_id_must_not_round"],
+    });
+    assert.equal(bigIntBlocked.ok, false);
+    assert.deepEqual(bigIntBlocked.unwaivedComments.map((c) => c.id), ["9007199254740993"]);
+    const bigIntWaived = evaluatePublishReleaseGate({
+      prepPr: 1339,
+      prepPrComments: [{ id: "9007199254740993", body: "STOP-SHIP: big id check" }],
+      waiveComments: ["9007199254740993=owner_exact_id"],
+    });
+    assert.equal(bigIntWaived.ok, true);
+    assert.match(bigIntWaived.ownerDisclosureSummary, /comment #9007199254740993: owner_exact_id/);
+    for (const bad of ["1369", "1369=", "0=reason", "abc=reason", "1369=line1\nline2"]) {
+      assert.throws(() => parseWaiverEntries([bad], "--waive-issue"), /Invalid --waive-issue/);
+    }
+    assert.throws(() => parseWaiverEntries(["1369=a", "1369=b"], "--waive-issue"), /Duplicate --waive-issue/);
+    assert.equal(formatOwnerDisclosureSummary({ waivedIssues: [], waivedComments: [] }), null);
+    const gateEval = evaluatePublishReleaseGate({
+      issues: [{ number: 1369, title: "[P0] Crash", labels: [] }],
+      waiveIssues: [{ id: "1369", reason: "owner_ts" }],
+    });
+    assert.equal(gateEval.ok, true);
+    assert.match(gateEval.ownerDisclosureSummary, /OWNER DISCLOSURE SUMMARY[\s\S]*#1369[\s\S]*owner_ts/);
+
+    // 1. Unwaived open P0 issue blocks publish with 0 workflow dispatches
+    const openP0 = [{ number: 1369, title: "[P0] Startup crash on Win11", labels: [{ name: "P0" }], url: "https://github.com/AFK-surf/zan/issues/1369" }];
+    const ghBlocked = [];
+    await assert.rejects(
+      () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true }, { run: makePublishRunner({ openIssues: openP0, ghCalls: ghBlocked }) }),
+      /Refusing publish[\s\S]*#1369[\s\S]*--waive-issue/,
+    );
+    assert.equal(ghBlocked.some((a) => a[0] === "workflow" && a[1] === "run"), false);
+
+    // 2. --waive-issue 1369=owner_ts (and repeatable --waive-issue) allows publish via CLI main() and prints OWNER DISCLOSURE SUMMARY
+    const ghWaivedIssue = [];
+    const logsWaivedIssue = [];
+    await main(
+      ["publish", "--run-id", "999001", "--waive-issue", "1369=owner_ts", "--waive-issue=1370=owner_ts2", "--confirm-publish"],
+      {
+        run: makePublishRunner({
+          openIssues: [...openP0, { number: 1370, title: "STOP-SHIP: installer glitch", labels: [] }],
+          ghCalls: ghWaivedIssue,
+        }),
+        log: (s) => logsWaivedIssue.push(s),
+      },
+    );
+    assert.equal(ghWaivedIssue.filter((a) => a[0] === "workflow" && a[1] === "run").length, 1);
+    assert.match(logsWaivedIssue.join("\n"), /OWNER DISCLOSURE SUMMARY[\s\S]*issue #1369: owner_ts[\s\S]*issue #1370: owner_ts2/);
+
+    // 3. Active STOP-SHIP comment on prep PR blocks publish; STOP-SHIP LIFTED / Cleared do NOT false-positive
+    const ghStopComment = [];
+    await assert.rejects(
+      () => runPublish(
+        { runId: "999001", githubRepo: "AFK-surf/zan", prepPr: "1339", confirmPublish: true },
+        { run: makePublishRunner({ prepPrComments: [{ id: 55001, body: "STOP-SHIP: Win signing broken", user: { login: "qa" } }], ghCalls: ghStopComment }) },
+      ),
+      /Refusing publish[\s\S]*comment #55001[\s\S]*--waive-comment/,
+    );
+    assert.equal(ghStopComment.some((a) => a[0] === "workflow" && a[1] === "run"), false);
+
+    const ghLifted = [];
+    const resLifted = await runPublish(
+      { runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true },
+      {
+        run: makePublishRunner({
+          prepPrs: [{ number: 1339, title: "chore(release): prepare Zan 0.5.14", state: "MERGED", headRefName: "release/0.5.14" }],
+          prepPrComments: [
+            { id: 55002, body: "## STOP-SHIP LIFTED\nVerified on macOS + Windows.", user: { login: "owner" } },
+            { id: 55003, body: "STOP-SHIP Cleared\nSafe to publish.", user: { login: "owner" } },
+          ],
+          ghCalls: ghLifted,
+        }),
+      },
+    );
+    assert.equal(resLifted.dispatched, true);
+    assert.equal(resLifted.releaseGate.prepPr, 1339);
+    assert.equal(resLifted.ownerDisclosureSummary, null);
+
+    // 4. --waive-comment allows publish and prints OWNER DISCLOSURE SUMMARY
+    const ghWaivedComment = [];
+    const logsWaivedComment = [];
+    await main(
+      ["publish", "--run-id", "999001", "--prep-pr", "1339", "--waive-comment", "55001=owner_verified", "--confirm-publish"],
+      {
+        run: makePublishRunner({
+          prepPrComments: [{ id: 55001, body: "STOP-SHIP: Win signing broken", user: { login: "qa" } }],
+          ghCalls: ghWaivedComment,
+        }),
+        log: (s) => logsWaivedComment.push(s),
+      },
+    );
+    assert.equal(ghWaivedComment.filter((a) => a[0] === "workflow" && a[1] === "run").length, 1);
+    assert.match(logsWaivedComment.join("\n"), /OWNER DISCLOSURE SUMMARY[\s\S]*comment #55001: owner_verified/);
+
+    // 5. Prep PR resolution fail-closed: zero match, ambiguous multi-match, truncated search page, explicit --prep-pr non-PR / wrong version
+    const fullPagePrs = Array.from({ length: 50 }, (_, i) => ({
+      number: 1000 + i, title: `chore: unrelated ${i}`, state: "MERGED", headRefName: `chore/x-${i}`,
+    }));
+    for (const [label, runnerOpts, extraOpts, errRe] of [
+      ["zero prep PR match", { prepPrs: [] }, {}, /no release prep PR found.*--prep-pr/i],
+      [
+        "ambiguous multi-match prep PRs",
+        {
+          prepPrs: [
+            { number: 1338, title: "chore(release): prepare Zan 0.5.14", state: "CLOSED", headRefName: "release/prepare-0.5.14" },
+            { number: 1339, title: "chore(release): prepare Zan 0.5.14", state: "MERGED", headRefName: "release/0.5.14" },
+          ],
+        },
+        {},
+        /ambiguous release prep PRs.*#1338.*#1339.*--prep-pr/i,
+      ],
+      ["truncated prep PR search", { prepPrs: fullPagePrs }, {}, /truncated.*--prep-pr/i],
+      ["explicit --prep-pr non-PR (issue 404)", { prepPrs: [] }, { prepPr: "9999" }, /--prep-pr #9999.*not a valid pull request|HTTP 404/i],
+      [
+        "explicit --prep-pr wrong version",
+        { prByNumber: { 1330: { number: 1330, title: "chore(release): prepare Zan 0.5.13", state: "MERGED", headRefName: "release/0.5.13" } } },
+        { prepPr: "1330" },
+        /--prep-pr #1330.*does not match target version 0\.5\.14/i,
+      ],
+      [
+        "explicit --prep-pr prerelease suffix mismatch (1.2.3-rc.1 for 1.2.3)",
+        { version: "1.2.3", prByNumber: { 1401: { number: 1401, title: "prepare v1.2.3-rc.1", state: "MERGED", headRefName: "release/v1.2.3-rc.1" } } },
+        { prepPr: "1401" },
+        /--prep-pr #1401.*does not match target version 1\.2\.3/i,
+      ],
+      [
+        "explicit --prep-pr conflicting release branch and after-version title (1.2.4 after 1.2.3)",
+        { version: "1.2.3", prByNumber: { 1403: { number: 1403, title: "prepare v1.2.4 after v1.2.3", state: "MERGED", headRefName: "release/v1.2.4" } } },
+        { prepPr: "1403" },
+        /--prep-pr #1403.*does not match target version 1\.2\.3/i,
+      ],
+    ]) {
+      const ghPrepErr = [];
+      await assert.rejects(
+        () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, ...extraOpts }, { run: makePublishRunner({ ...runnerOpts, ghCalls: ghPrepErr }) }),
+        errRe,
+        label,
+      );
+      assert.equal(ghPrepErr.some((a) => a[0] === "workflow" && a[1] === "run"), false, label);
+    }
+
+    // 6. GitHub API failures fail closed with 0 workflow dispatches
+    for (const [label, runnerOpts, extraOpts] of [
+      ["issues API failure", { failIssuesApi: true }, {}],
+      ["prep PR list API failure", { failPrListApi: true }, {}],
+      ["prep PR comments API failure", { failCommentsApi: true }, { prepPr: "1339" }],
+    ]) {
+      const ghErr = [];
+      await assert.rejects(
+        () => runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, ...extraOpts }, { run: makePublishRunner({ ...runnerOpts, ghCalls: ghErr }) }),
+        /HTTP 50[023]/,
+        label,
+      );
+      assert.equal(ghErr.some((a) => a[0] === "workflow" && a[1] === "run"), false, label);
     }
   });
 
