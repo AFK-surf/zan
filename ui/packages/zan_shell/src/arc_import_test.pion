@@ -20,6 +20,10 @@ fn ai_calls(calls : Array[(String, String)], method : String) -> Array[String] {
   out
 }
 
+/// What a Windows host answers the empty tab's quiet look with. On a Mac it opens none of Arc's files for that look and
+/// says `hasData` alone ("Quiet NTP existence-only probe …").
+let ai_quiet_windows : String = ai_found.replace("\"platform\":\"macos\"", "\"platform\":\"windows\"")
+
 /// The host answers a call (tracked as the bridge tracks each one).
 fn ai_answer(store : SidebarStore, method : String, ok : Bool, payload : String) -> Unit {
   store.track_invoke(4242L, method)
@@ -65,7 +69,7 @@ test "Import from Arc's window: pick, the keychain, each kind as it comes over, 
       store.apply_snapshot(ai_snap(dark))
       t.run_for(300.0)
       debug_assert(ai_calls(calls, "arcImportScan") == ["{}"] && t.query(.Radio, label="System") is None, tag + ": the window in Settings' place, looking")
-      debug_assert(t.find_last("Looking for Arc’s data…") is Some(_) && t.get(.Button, label="Looking…").disabled, tag + ": looking")
+      debug_assert(t.find_last("Looking for your browsers…") is Some(_) && t.get(.Button, label="Looking…").disabled, tag + ": looking")
       ai_answer(store, "arcImportScan", true, ai_found)
       t.run_for(300.0)
       // 1. Each kind on, with what Arc holds; the window 800 by 460 in the middle.
@@ -209,7 +213,7 @@ test "Import from Arc's window: skips what has nothing to say, Arc not found, re
     ai_audit(t3, "arc-settings-row")
     t3.click(.Button, label="Import from Another Browser…")
     t3.run_for(300.0)
-    debug_assert(ai_calls(c3, "arcImportScan") == ["{}"] && t3.query(.Dialog, label="Import from Arc") is Some(_), "the row opens the window")
+    debug_assert(ai_calls(c3, "arcImportScan") == ["{}"] && t3.query(.Dialog, label="Import from another browser") is Some(_), "the row opens the window")
     // Closed (×, or Escape): back to Settings, the overlay kept.
     ai_answer(s3, "arcImportScan", true, ai_found)
     t3.run_for(300.0)
@@ -252,11 +256,11 @@ test "Import from Arc card: at the empty tab's bottom right once Arc is found; I
       let calls : Array[(String, String)] = []
       let (store, t) = ai_ntp(20700, dark, calls)
       debug_assert(ai_calls(calls, "arcImportScan") == ["{\"quiet\":true}"] && t.query(.Group, label="Import from Arc") is None, tag + ": a quiet look, nothing shown yet")
-      ai_answer(store, "arcImportScan", true, ai_found)
+      ai_answer(store, "arcImportScan", true, ai_quiet_windows)
       t.run_for(300.0)
       let card = t.get(.Group, label="Import from Arc").rect
       debug_assert((1000.0 - (card.0 + card.2) - 24.0).abs() < 1.0 && (700.0 - (card.1 + card.3) - 24.0).abs() < 1.0 && card.2 == 256.0, tag + ": 24pt in from the bottom right, 256 wide: \{card.0},\{card.1},\{card.2},\{card.3}")
-      debug_assert(t.find_last("Bring over 4 Spaces · 37 tabs and more.") is Some(_), tag + ": what Arc holds")
+      debug_assert(t.find_last("Bring over 4 Spaces · 37 tabs and more.") is Some(_), tag + ": what Arc holds, where the quiet look may read it")
       ai_audit(t, tag)
       t.click(.Button, label="Import from Arc Now")
       debug_assert(ai_calls(calls, "openCommandOverlay") == ["{\"intent\":\"settings\",\"scope\":\"import\"}"], tag + ": Import opens the window")
@@ -288,7 +292,7 @@ test "Import from Arc card: at the empty tab's bottom right once Arc is found; I
     // Imported in the window (the snapshot says it is put away): gone; a Profile switch looks again.
     let c5 : Array[(String, String)] = []
     let (s5, t5) = ai_ntp(20714, false, c5)
-    ai_answer(s5, "arcImportScan", true, ai_found)
+    ai_answer(s5, "arcImportScan", true, ai_quiet_windows)
     t5.run_for(300.0)
     s5.apply_snapshot(ai_ntp_snap(false, card=",\"arcImportCardDismissed\":true"))
     t5.run_for(300.0)
@@ -301,7 +305,7 @@ test "Import from Arc card: at the empty tab's bottom right once Arc is found; I
     for size in [(1000.0, 280.0), (290.0, 700.0), (700.0, 400.0)] {
       let c6 : Array[(String, String)] = []
       let (s6, t6) = ai_ntp(20715, false, c6, w=size.0, h=size.1)
-      ai_answer(s6, "arcImportScan", true, ai_found)
+      ai_answer(s6, "arcImportScan", true, ai_quiet_windows)
       t6.run_for(300.0)
       let shown = t6.query(.Group, label="Import from Arc") is Some(_)
       debug_assert(shown == (size.0 == 700.0), "room for the card: \{size.0}x\{size.1} (shown=\{shown})")
@@ -1719,18 +1723,18 @@ test "Import from Safari: source picker with icon, Full Disk Access guidance, bo
       // Open System Settings triggers host RPC (and Return does too).
       t.click(.Button, label="Open System Settings")
       t.run_for(100.0)
-      debug_assert(ai_calls(calls, "arcImportOpenFullDiskAccess") == ["{}"], tone + ": opens System Settings")
+      debug_assert(ai_calls(calls, "arcImportOpenFullDiskAccess") == ["{\"pane\":\"all_files\"}"], tone + ": opens System Settings FDA pane")
       ai_answer(store, "arcImportOpenFullDiskAccess", true, "{\"opened\":true}")
       t.run_for(100.0)
-      debug_assert(store.arc_import.get().step == ARC_STEP_FDA, tone + ": stays on FDA after opening settings")
+      debug_assert(store.arc_import.get().step == ARC_STEP_FDA && store.arc_import.get().access_settings_opened, tone + ": stays on FDA and flips primary action after opening settings")
 
-      // Check Again still denied -> stays on FDA.
+      // Check Again still denied -> stays on FDA with persistent Still blocked copy.
       t.click(.Button, label="Check Again")
       t.run_for(100.0)
       debug_assert(ai_calls(calls, "arcImportScan").length() == 3, tone + ": re-checks Safari")
       ai_answer(store, "arcImportScan", true, ai_safari_fda)
       t.run_for(150.0)
-      debug_assert(store.arc_import.get().step == ARC_STEP_FDA, tone + ": remains on FDA while still denied")
+      debug_assert(store.arc_import.get().step == ARC_STEP_FDA && t.find_last("Still blocked. Turn on Zan in Full Disk Access, then check again.") is Some(_), tone + ": remains on FDA with persistent blocked message")
 
       // Grant FDA -> Check Again -> transitions to category pick.
       t.click(.Button, label="Check Again")
@@ -2287,8 +2291,11 @@ test "Import Form History: Chromium 10-category pick & Firefox pick, empty/Safar
 test "Quiet NTP existence-only probe shows card without counts and Safari FDA copy covers all Safari data" {
   with_zan_test_globals(fn() {
     let mut id = 21660
-    // 1. Quiet NTP probe with hasData=true and 0 DB counts (Chrome, Firefox, Safari) shows card with clean fallback subtitle.
+    // 1. Quiet NTP probe with hasData=true and 0 DB counts (Arc, Chrome, Firefox, Safari) shows card with clean fallback subtitle.
+    // LEGACY-HOST: Safari's goes once engine-manifest.json pins a host that sends `accessStatus`: that one answers no
+    // quiet look with Safari (below).
     let quiet_cases : Array[(String, String)] = [
+      ("Import from Arc", "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"family\":\"chromium\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"hasData\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"),
       ("Import from Chrome", "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"hasData\":true,\"bookmarks\":0,\"settings\":0,\"history\":0,\"passwords\":0,\"cookies\":0,\"platform\":\"macos\",\"isDefaultBrowser\":false}"),
       ("Import from Firefox", "{\"sourceId\":\"firefox\",\"sourceName\":\"Firefox\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"profileName\":\"Default\",\"hasArcData\":false,\"hasData\":true,\"bookmarks\":0,\"history\":0,\"passwords\":0,\"cookies\":0,\"platform\":\"macos\",\"isDefaultBrowser\":false}"),
       ("Import from Safari", "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"hasData\":true,\"bookmarks\":0,\"history\":0,\"passwords\":0,\"cookies\":0,\"platform\":\"macos\",\"isDefaultBrowser\":false}"),
@@ -2308,6 +2315,16 @@ test "Quiet NTP existence-only probe shows card without counts and Safari FDA co
         ai_audit(t_ntp, "quiet-ntp-" + tone)
         t_ntp.dispose()
       }
+    }
+    // A Mac with Safari alone, Full Disk Access or not: not found, or named without data. No card, no access asked for.
+    for c in [(false, "\"arc_not_found\""), (true, "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"platform\":\"macos\",\"isDefaultBrowser\":false}")] {
+      id += 1
+      let calls : Array[(String, String)] = []
+      let (s_ntp, t_ntp) = ai_ntp(id, false, calls)
+      ai_answer(s_ntp, "arcImportScan", c.0, c.1)
+      t_ntp.run_for(300.0)
+      debug_assert(t_ntp.query(.Group, label="Import from Safari") is None && t_ntp.query(.Button, label="Open System Settings") is None && s_ntp.arc_import.get().step == 0, "Safari alone: no card: " + c.1)
+      t_ntp.dispose()
     }
     // 2. Safari FDA page copy reads "macOS protects Safari’s data." and leaks no internal codes.
     for dark in [false, true] {
@@ -2636,12 +2653,14 @@ test "Welcome onboarding Space switch returns to operable Welcome hero instead o
     t.draw()
     store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"w-ob-sw\",\"darkMode\":false,\"activeProfileId\":\"A\",\"activeSpaceId\":\"sA\",\"activeTabId\":1,\"activeUrl\":\"about:blank\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"sA\",\"name\":\"Work\",\"profileId\":\"A\"},{\"id\":\"sB\",\"name\":\"Personal\",\"profileId\":\"B\"}],\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"sA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"welcome\",\"scope\":\"all\",\"initialQuery\":\"\"}}"))
     t.run_for(1200.0)
-    let scans1 = ai_tracked_reqs(reqs, "arcImportScan")
-    debug_assert(scans1.length() == 1, "Welcome settle triggered scan")
-    store.handle_invoke_reply(scans1[0].0, true, ai_found)
-    t.run_for(200.0)
+    // Welcome must never silently probe other browsers before the user clicks Get Started.
+    debug_assert(ai_tracked_reqs(reqs, "arcImportScan").length() == 0, "Welcome settle does not probe browsers")
     t.click(.Button, label="Get Started")
     t.run_for(600.0)
+    let scans1 = ai_tracked_reqs(reqs, "arcImportScan")
+    debug_assert(scans1.length() == 1, "Get Started triggers initial import scan")
+    store.handle_invoke_reply(scans1[0].0, true, ai_found)
+    t.run_for(200.0)
     debug_assert(store.arc_import.get().step == ARC_STEP_PICK && t.query(.Button, label="Continue") is Some(_), "Welcome entered import pick step")
 
     // Switch Space to Profile B while Welcome is showing import steps: must NOT get stuck in blank step==0 state.
@@ -2778,5 +2797,254 @@ test "Import cross-profile completion exits ARC_IMPORTING cleanly and last-sourc
     t3.run_for(150.0)
     debug_assert(store3.arc_import.get().phase == ARC_FOUND && store3.arc_import.get().held.bookmarks == 19, "Profile B scan landed ARC_FOUND")
     t3.dispose()
+  })
+}
+
+///| What the host says of a browser macOS keeps from Zan (`profiles`: of Chrome's; `more`: other sources after it).
+fn ai_denied(id~ : String = "chrome", name~ : String = "Chrome", folder~ : String = "Google Chrome", more~ : String = "") -> String {
+  "{\"sourceId\":\"" + id + "\",\"sourceName\":\"" + name + "\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Default\",\"hasArcData\":false,\"bookmarks\":0,\"history\":0,\"bookmarksError\":\"bookmarks_permission_denied\",\"historyError\":\"history_permission_denied\",\"accessStatus\":\"app_data_denied\",\"accessFolderName\":\"" + folder + "\",\"platform\":\"macos\",\"sources\":[{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"family\":\"chromium\",\"hasArcData\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\"}]}" + more + "]}"
+}
+
+let ai_and_safari : String = ",{\"id\":\"safari\",\"name\":\"Safari\",\"family\":\"safari\",\"hasArcData\":false,\"keychainService\":\"\",\"profiles\":[{\"id\":\"\",\"name\":\"Default\"}]}"
+
+///| Import's window over `ai_tracked_store`: each answer goes to a request really sent.
+fn ai_tracked_modal(id : Int, dark : Bool, found : String) -> (SidebarStore, ui::Tester, Array[(Int64, String, String)]) {
+  let (store, reqs) = ai_tracked_store(id)
+  let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+  t.set_frame_period(1000.0 / 60.0)
+  t.draw()
+  store.apply_snapshot(ai_snap(dark))
+  t.run_for(300.0)
+  ai_reply(store, t, reqs, "arcImportScan", 1, true, found)
+  (store, t, reqs)
+}
+
+///| Answers the `nth` request of `method`, which must be the last one sent.
+fn ai_reply(store : SidebarStore, t : ui::Tester, reqs : Array[(Int64, String, String)], method : String, nth : Int, ok : Bool, payload : String) -> Unit {
+  let sent = ai_tracked_reqs(reqs, method)
+  debug_assert(sent.length() == nth, method + ": \{sent.length()} sent, \{nth} expected")
+  store.handle_invoke_reply(sent[nth - 1].0, ok, payload)
+  t.run_for(250.0)
+}
+
+let ai_folders_copy : String = "In Files & Folders, click (i) next to Zan and turn on Google\u{a0}Chrome."
+let ai_blocked_copy : String = "Still blocked. In Files & Folders, click (i) next to Zan and turn on Google\u{a0}Chrome. If it’s already on, quit and reopen Zan."
+
+test "Import from Chrome kept by macOS: Files & Folders guidance, the same Profile looked through again, every Profile once let in" {
+  with_zan_test_globals(fn() {
+    let denied = ai_denied(more=ai_and_safari)
+    let let_in = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"bookmarks\":33,\"history\":120,\"platform\":\"macos\",\"sources\":[{\"id\":\"chrome\",\"name\":\"Chrome\",\"family\":\"chromium\",\"hasArcData\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"},{\"id\":\"Profile 1\",\"name\":\"Work\"}]}" + ai_and_safari + "]}"
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let (store, t, reqs) = ai_tracked_modal(if dark { 21802 } else { 21801 }, dark, denied)
+      debug_assert(t.query(.Button, label="Chrome") is Some(_) && t.find_last("Default") is None, tone + ": a folder is not told as a Profile's name")
+      // Chrome comes ticked; its answer is in hand already.
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(ai_tracked_reqs(reqs, "arcImportScan").length() == 1, tone + ": not asked for twice")
+      debug_assert(t.find_last("Import from Chrome") is Some(_) && t.find_last(ai_folders_copy) is Some(_), tone + ": where the switch is")
+      debug_assert(t.find_last("Google Chrome") is Some(_), tone + ": the sketch's row, by the name System Settings has")
+      debug_assert(t.find_last("Full Disk Access") is None && t.find_last("wasn’t found here") is None, tone + ": neither Full Disk Access nor not found")
+      debug_assert(t.query(.Button, label="Choose another browser") is Some(_) && t.query(.Button, label="Skip Chrome") is None, tone + ": one way on beside it")
+      ai_audit(t, "chrome-app-data-" + tone)
+      let beside = t.rect_of("Choose another browser")
+
+      t.click(.Button, label="Open System Settings")
+      debug_assert(ai_tracked_reqs(reqs, "arcImportOpenFullDiskAccess")[0].1 == "{\"pane\":\"files_and_folders\"}", tone + ": that pane")
+      ai_reply(store, t, reqs, "arcImportOpenFullDiskAccess", 1, true, "{\"opened\":true}")
+      debug_assert(beside is Some(_) && t.rect_of("Choose another browser") == beside, tone + ": the link beside it holds still as the two trade places")
+      // Opened: Return looks again now.
+      t.enter()
+      t.run_for(100.0)
+      debug_assert(ai_tracked_reqs(reqs, "arcImportScan")[1].1 == "{\"source\":\"chrome\",\"profile\":\"Default\"}", tone + ": the same Profile")
+      for name in ["Checking…", "Open System Settings", "Choose another browser"] {
+        debug_assert(t.get(.Button, label=name).disabled, tone + ": waits for the answer: " + name)
+      }
+      ai_audit(t, "chrome-app-data-checking-" + tone)
+      ai_reply(store, t, reqs, "arcImportScan", 2, true, denied)
+      debug_assert(t.find_last(ai_blocked_copy) is Some(_) && !t.get(.Button, label="Choose another browser").disabled, tone + ": still blocked, said")
+      ai_audit(t, "chrome-app-data-blocked-" + tone)
+
+      t.click(.Button, label="Check Again")
+      ai_reply(store, t, reqs, "arcImportScan", 3, true, let_in)
+      debug_assert(store.arc_import.get().phase == ARC_FOUND && t.query(.Button, label="Import") is Some(_), tone + ": let in: what to bring over")
+      debug_assert(t.query(.Button, label="Personal") is Some(_) && t.query(.Button, label="Work") is Some(_), tone + ": both its Profiles")
+      ai_audit(t, "chrome-let-in-" + tone)
+      t.dispose()
+    }
+  })
+}
+
+test "Import access: System Settings that would not open is said, and a check by hand replaces it with what is still blocked" {
+  with_zan_test_globals(fn() {
+    let denied = ai_denied()
+    let (store, t, reqs) = ai_tracked_modal(21803, false, denied)
+    t.click(.Button, label="Open System Settings")
+    ai_reply(store, t, reqs, "arcImportOpenFullDiskAccess", 1, false, "{\"opened\":false}")
+    let failed = "Couldn’t open System Settings. Go to Privacy & Security →\u{a0}Files & Folders →\u{a0}Zan →\u{a0}Google\u{a0}Chrome."
+    debug_assert(t.find_last(failed) is Some(_) && t.query(.Button, label="Open System Settings") is Some(_), "said, and still offered")
+    ai_audit(t, "chrome-settings-failed")
+    // The person goes there alone, and checks.
+    t.click(.Button, label="Check Again")
+    t.run_for(100.0)
+    debug_assert(t.find_last(failed) is None, "the failure is over once checked")
+    ai_reply(store, t, reqs, "arcImportScan", 2, true, denied)
+    debug_assert(t.find_last(ai_blocked_copy) is Some(_) && t.find_last(failed) is None, "still blocked, not the old failure")
+    // An answer about opening it that comes after another look is not about this page any more.
+    t.click(.Button, label="Open System Settings")
+    t.run_for(50.0)
+    t.click(.Button, label="Check Again")
+    ai_reply(store, t, reqs, "arcImportScan", 3, true, denied)
+    ai_reply(store, t, reqs, "arcImportOpenFullDiskAccess", 2, false, "{\"opened\":false}")
+    debug_assert(t.find_last(ai_blocked_copy) is Some(_) && t.find_last(failed) is None, "a late answer changes nothing")
+    t.dispose()
+  })
+}
+
+test "Import in onboarding from the one browser there is, kept from Zan: Skip Chrome goes on without it" {
+  with_zan_test_globals(fn() {
+    let chrome = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"hasArcData\":false,\"bookmarks\":0,\"history\":0"
+    let cases : Array[(Int, Bool, String, String, String)] = [
+      (21804, false, "light", ai_denied(), ai_folders_copy), (21805, true, "dark", ai_denied(), ai_folders_copy),
+      (21850, false, "in use", chrome + ",\"accessStatus\":\"source_locked\",\"platform\":\"windows\"}", "Close Chrome and try again."),
+      (21851, true, "kept on Windows", chrome + ",\"accessStatus\":\"permission_denied\",\"platform\":\"windows\"}", "Zan can’t read Chrome’s data right now."),
+      // LEGACY-HOST: goes with the test at the end of this file.
+      (21852, false, "older host", chrome + ",\"cookiesError\":\"cookies_permission_denied\",\"platform\":\"macos\"}", "In System Settings →\u{a0}Privacy & Security →\u{a0}Files & Folders, click (i) next to Zan and turn on Google\u{a0}Chrome, then try again."),
+    ]
+    for c in cases {
+      let (id, dark, tone, answer, copy) = c
+      let (store, reqs) = ai_tracked_store(id)
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      t.set_frame_period(1000.0 / 60.0)
+      t.draw()
+      store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"w-ob-chrome\",\"darkMode\":\{dark},\"activeProfileId\":\"A\",\"activeSpaceId\":\"sA\",\"activeTabId\":1,\"activeUrl\":\"about:blank\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"sA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"sA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"welcome\",\"scope\":\"all\",\"initialQuery\":\"\"}}"))
+      t.run_for(1200.0)
+      t.click(.Button, label="Get Started")
+      t.run_for(600.0)
+      debug_assert(t.find_last("Looking for your browsers…") is Some(_) && t.find_last("Import from Arc") is None, tone + ": names no browser before one is found")
+      ai_reply(store, t, reqs, "arcImportScan", 1, true, answer)
+      debug_assert(t.find_last(copy) is Some(_) && t.query(.Button, label="Choose another browser") is None, tone + ": guidance, one way on")
+      // (Welcome's banner chevrons and tile shadow, outside this step, keep `ai_audit` from the whole page)
+      lg::assert_apple_ui(t, label="chrome-onboarding-access-" + tone, allow_large_overlay=true)
+      t.click(.Button, label="Skip Chrome")
+      t.run_for(200.0)
+      debug_assert(ai_tracked_reqs(reqs, "overlayClose").length() == 1, tone + ": out of onboarding")
+      t.dispose()
+    }
+  })
+}
+
+test "Import from several browsers, the last kept by macOS: Skip lands on the last word with what came over" {
+  with_zan_test_globals(fn() {
+    let both = "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"family\":\"chromium\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"bookmarks\":12,\"platform\":\"macos\",\"sources\":[{\"id\":\"arc\",\"name\":\"Arc\",\"family\":\"chromium\",\"hasArcData\":true,\"profiles\":[{\"id\":\"\",\"name\":\"\"}]},{\"id\":\"chrome\",\"name\":\"Chrome\",\"family\":\"chromium\",\"hasArcData\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\"}]}]}"
+    let (store, t, reqs) = ai_tracked_modal(21806, false, both)
+    t.click(.Button, label="Chrome")
+    t.run_for(100.0)
+    t.click(.Button, label="Continue")
+    t.run_for(200.0)
+    t.click(.Button, label="Import")
+    ai_reply(store, t, reqs, "arcImportRun", 1, true, "{\"bookmarks\":12}")
+    t.click(.Button, label="Continue")
+    ai_reply(store, t, reqs, "arcImportScan", 2, true, ai_denied())
+    debug_assert(t.find_last(ai_folders_copy) is Some(_), "the last one: guidance")
+    t.click(.Button, label="Skip Chrome")
+    t.run_for(200.0)
+    debug_assert(store.arc_import.get().step == ARC_STEP_DONE && store.arc_import.get().brought == ["arc"] && ai_tracked_reqs(reqs, "overlayClose").length() == 0, "the last word, Arc brought over")
+    t.dispose()
+  })
+}
+
+test "Import from an Arc file the person picked: looked through again and brought over from that file, not from Arc's own place" {
+  with_zan_test_globals(fn() {
+    // Arc is found in its own place (A); a file elsewhere (B) is picked instead, and kept from Zan.
+    let kept = "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"family\":\"chromium\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"pickedFile\":true,\"spacesError\":\"spaces_permission_denied\",\"platform\":\"macos\""
+    for c in [(21807, kept + ",\"accessStatus\":\"app_data_denied\",\"accessFolderName\":\"Arc\"}", "Check Again"), (21808, kept + ",\"accessStatus\":\"source_locked\"}", "Try Again")] {
+      let (store, t, reqs) = ai_tracked_modal(c.0, false, ai_found)
+      t.click(.Button, label="Choose another folder…")
+      ai_reply(store, t, reqs, "arcImportPick", 1, true, c.1)
+      t.click(.Button, label=c.2)
+      t.run_for(100.0)
+      // (`source` named makes the host go back to A)
+      debug_assert(ai_tracked_reqs(reqs, "arcImportScan")[1].1 == "{}", c.2 + ": B again: " + ai_tracked_reqs(reqs, "arcImportScan")[1].1)
+      ai_reply(store, t, reqs, "arcImportScan", 2, true, "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"family\":\"chromium\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"pickedFile\":true,\"bookmarks\":5,\"platform\":\"macos\"}")
+      debug_assert(store.arc_import.get().held.bookmarks == 5, c.2 + ": what B holds")
+      t.click(.Button, label="Import")
+      t.run_for(100.0)
+      let run = ai_tracked_reqs(reqs, "arcImportRun")
+      debug_assert(run.length() == 1 && !run[0].1.contains("\"source\""), c.2 + ": brought over from B")
+      t.dispose()
+    }
+  })
+}
+
+test "Import with nothing to show says why: in use, kept from Zan, empty, not found" {
+  with_zan_test_globals(fn() {
+    let chrome = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"hasArcData\":false,\"bookmarks\":0,\"history\":0"
+    let cases : Array[(Int, String, String, String)] = [
+      (21830, chrome + ",\"accessStatus\":\"source_locked\",\"platform\":\"windows\"}", "Close Chrome and try again.", "Try Again"),
+      (21831, chrome + ",\"accessStatus\":\"permission_denied\",\"platform\":\"windows\"}", "Zan can’t read Chrome’s data right now.", "Try Again"),
+      (21833, chrome + ",\"platform\":\"macos\"}", "There’s nothing to bring over from Chrome.", "Done"),
+    ]
+    for c in cases {
+      let (store, t, reqs) = ai_tracked_modal(c.0, false, c.1)
+      debug_assert(t.find_last(c.2) is Some(_) && t.find_last("wasn’t found here") is None, c.2)
+      debug_assert(!t.get(.Button, label=c.3).disabled && t.query(.Button, label="Try Again") is Some(_), c.2 + ": " + c.3)
+      ai_audit(t, "nothing-to-show-\{c.0}")
+      t.click(.Button, label="Try Again")
+      ai_reply(store, t, reqs, "arcImportScan", 2, true, chrome.replace("\"bookmarks\":0", "\"bookmarks\":33") + "}")
+      debug_assert(store.arc_import.get().phase == ARC_FOUND, c.2 + ": found on another look")
+      t.dispose()
+    }
+    // Gone since it was refused: not found, and no more about access.
+    let (store, t, reqs) = ai_tracked_modal(21834, false, ai_denied())
+    t.click(.Button, label="Check Again")
+    ai_reply(store, t, reqs, "arcImportScan", 2, false, "\"arc_not_found\"")
+    debug_assert(t.find_last("Chrome’s data wasn’t found here.") is Some(_) && t.find_last(ai_folders_copy) is None, "not found")
+    t.dispose()
+  })
+}
+
+test "Import from a Microsoft Store Firefox in use: closed, its Profile is looked through and brought over by its own id" {
+  with_zan_test_globals(fn() {
+    let edge = ",{\"id\":\"edge\",\"name\":\"Microsoft Edge\",\"family\":\"chromium\",\"hasArcData\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\"}]}]"
+    let firefox = fn(profile : String, more : String) -> String {
+      "{\"sourceId\":\"firefox\",\"sourceName\":\"Firefox\",\"family\":\"firefox\",\"profile\":\"" + profile + "\",\"profileName\":\"Default\",\"hasArcData\":false,\"platform\":\"windows\"" + more + ",\"sources\":[{\"id\":\"firefox\",\"name\":\"Firefox\",\"family\":\"firefox\",\"hasArcData\":false,\"profiles\":[{\"id\":\"" + profile + "\",\"name\":\"Default\"}]}" + edge + "}"
+    }
+    // (its `profiles.ini` in use, Zan knows the install and none of its Profiles)
+    let in_use = firefox("store-", ",\"accessStatus\":\"source_locked\"")
+    let (store, t, reqs) = ai_tracked_modal(21860, false, in_use)
+    t.click(.Button, label="Continue")
+    ai_reply(store, t, reqs, "arcImportScan", 2, true, in_use)
+    debug_assert(t.find_last("Close Firefox and try again.") is Some(_), "in use")
+    t.click(.Button, label="Try Again")
+    t.run_for(100.0)
+    debug_assert(ai_tracked_reqs(reqs, "arcImportScan")[2].1 == "{\"source\":\"firefox\",\"profile\":\"store-\"}", "that install again")
+    ai_reply(store, t, reqs, "arcImportScan", 3, true, firefox("store-Profile1", ",\"bookmarks\":33"))
+    let a = store.arc_import.get()
+    debug_assert(a.phase == ARC_FOUND && a.profile_id == "store-Profile1" && a.picked_profile_id != "store-", "found, by its own id: " + a.profile_id + " " + a.picked_profile_id)
+    t.click(.Button, label="Import")
+    t.run_for(100.0)
+    let run = ai_tracked_reqs(reqs, "arcImportRun")
+    debug_assert(run.length() == 1 && run[0].1.contains("\"profile\":\"store-Profile1\""), "brought over from it")
+    t.dispose()
+  })
+}
+
+// LEGACY-HOST: goes with the fallback it covers, once engine-manifest.json pins a host that sends `accessStatus`.
+test "Import from a host that sends no accessStatus: its refused reads still lead to Files & Folders" {
+  with_zan_test_globals(fn() {
+    let cases : Array[(Int, String, String, String)] = [
+      (21840, "chrome", "Chrome", "Google\u{a0}Chrome"), (21841, "brave", "Brave", "Brave\u{a0}Browser"),
+      (21842, "edge", "Microsoft Edge", "Microsoft\u{a0}Edge"), (21843, "firefox", "Firefox", "Firefox"),
+    ]
+    for c in cases {
+      let family = if c.1 == "firefox" { "firefox" } else { "chromium" }
+      // (it read `Bookmarks` and `History` as empty, and told only the cookies' refusal)
+      let (_, t, _) = ai_tracked_modal(c.0, false, "{\"sourceId\":\"" + c.1 + "\",\"sourceName\":\"" + c.2 + "\",\"family\":\"" + family + "\",\"profile\":\"Default\",\"hasArcData\":false,\"bookmarks\":0,\"history\":0,\"cookiesError\":\"cookies_permission_denied\",\"platform\":\"macos\"}")
+      debug_assert(t.find_last("In System Settings →\u{a0}Privacy & Security →\u{a0}Files & Folders, click (i) next to Zan and turn on " + c.3 + ", then try again.") is Some(_), c.1 + ": the way there, whole")
+      debug_assert(t.query(.Button, label="Try Again") is Some(_) && t.query(.Button, label="Open System Settings") is None, c.1 + ": no button that host cannot serve")
+      ai_audit(t, "legacy-host-" + c.1)
+      t.dispose()
+    }
   })
 }

@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -61,7 +64,13 @@ struct BrowserSource {
   // Verified source of Chromium's major version for the conservative IndexedDB format compatibility gate.
   // Unverified or non-Chromium sources are kNone -> version_unknown (skipped).
   IndexedDbVersionSource idb_version_source;
+  // Its app's name on macOS, which is what System Settings lists its folder under ("": the same as `name`).
+  std::string_view mac_app_name = {};
 };
+
+inline constexpr std::string_view MacAppName(const BrowserSource& source) {
+  return source.mac_app_name.empty() ? source.name : source.mac_app_name;
+}
 
 // Primary-source citations for every entry:
 // - Arc: existing zan_arc_import.cc:99-117; Firefox ChromeMigrationUtils.sys.mjs:356-368,384 &
@@ -116,24 +125,26 @@ struct BrowserSource {
 //   nsXREDirProvider.cpp:1602-1614 (macOS ~/Library/Application Support/Floorp, Windows %APPDATA%\Floorp).
 // - Safari: macOS only; Chromium M160 chrome/utility/importer/safari_importer.mm:179-183 and
 //   Mozilla SafariProfileMigrator.sys.mjs:357 (~/Library/Safari/{Bookmarks.plist,History.db}).
+// - `mac_app_name`: each app's bundle name, from its Homebrew cask (Homebrew/homebrew-cask, checked 2026-12-26).
 inline constexpr std::array<BrowserSource, 15> kBrowserSources = {{
     {"arc", "Arc", BrowserFamily::kChromium, "Arc", "User Data", WinBase::kStoreOrLocalAppData, "Arc",
      "TheBrowserCompany.Arc_", "User Data", "Arc Safe Storage", "Arc", true, false,
      IndexedDbVersionSource::kLastVersion},
     {"chrome", "Chrome", BrowserFamily::kChromium, "Google/Chrome", "", WinBase::kLocalAppData, "Google\\Chrome", "",
-     "User Data", "Chrome Safe Storage", "Chrome", false, false, IndexedDbVersionSource::kLastVersion},
+     "User Data", "Chrome Safe Storage", "Chrome", false, false, IndexedDbVersionSource::kLastVersion,
+     "Google Chrome"},
     {"chrome-beta", "Chrome Beta", BrowserFamily::kChromium, "Google/Chrome Beta", "", WinBase::kLocalAppData,
      "Google\\Chrome Beta", "", "User Data", "Chrome Safe Storage", "Chrome", false, false,
-     IndexedDbVersionSource::kLastVersion},
+     IndexedDbVersionSource::kLastVersion, "Google Chrome Beta"},
     {"chrome-canary", "Chrome Canary", BrowserFamily::kChromium, "Google/Chrome Canary", "", WinBase::kLocalAppData,
      "Google\\Chrome SxS", "", "User Data", "Chrome Safe Storage", "Chrome", false, false,
-     IndexedDbVersionSource::kLastVersion},
+     IndexedDbVersionSource::kLastVersion, "Google Chrome Canary"},
     {"edge", "Microsoft Edge", BrowserFamily::kChromium, "Microsoft Edge", "", WinBase::kLocalAppData,
      "Microsoft\\Edge", "", "User Data", "Microsoft Edge Safe Storage", "Microsoft Edge", false, false,
      IndexedDbVersionSource::kLastVersion},
     {"brave", "Brave", BrowserFamily::kChromium, "BraveSoftware/Brave-Browser", "", WinBase::kLocalAppData,
      "BraveSoftware\\Brave-Browser", "", "User Data", "Brave Safe Storage", "Brave", false, false,
-     IndexedDbVersionSource::kLastVersion},
+     IndexedDbVersionSource::kLastVersion, "Brave Browser"},
     {"vivaldi", "Vivaldi", BrowserFamily::kChromium, "Vivaldi", "", WinBase::kLocalAppData, "Vivaldi", "", "User Data",
      "Vivaldi Safe Storage", "Vivaldi", false, false, IndexedDbVersionSource::kLastVersion},
     {"opera", "Opera", BrowserFamily::kChromium, "com.operasoftware.Opera", "", WinBase::kRoamingAppData,
@@ -165,6 +176,108 @@ inline bool HasZenWorkspaces(const BrowserSource& source) {
 
 inline bool IsSafariFamily(const BrowserSource& source) {
   return source.family == BrowserFamily::kSafari;
+}
+
+// macOS System Settings -> Privacy & Security -> Files & Folders (ExtensionKit URL; macOS 13-27).
+inline constexpr char kMacFilesAndFoldersUrlPrimary[] =
+    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders";
+
+enum class BrowserAccessPane {
+  kFilesAndFolders,
+  kAllFiles,
+};
+
+// Empty string defaults to `kAllFiles` so older UI callers passing `{}` keep opening Full Disk Access for Safari.
+inline std::optional<BrowserAccessPane> ParseBrowserAccessPane(std::string_view pane) {
+  if (pane.empty() || pane == "all_files") return BrowserAccessPane::kAllFiles;
+  if (pane == "files_and_folders") return BrowserAccessPane::kFilesAndFolders;
+  return std::nullopt;
+}
+
+// How one of a source's files opened, told from the raw OS error: Chromium's FILE_ERROR_ACCESS_DENIED also covers
+// EAGAIN/EISDIR/EROFS (file_posix.cc) and ERROR_LOCK_VIOLATION (file_win.cc).
+enum class OpenDbStatus {
+  kOk,
+  kMissing,
+  kPermissionDenied,
+  kLocked,
+  kError,
+};
+
+inline OpenDbStatus ClassifyPosixFileError(int err) {
+  if (err == ENOENT) return OpenDbStatus::kMissing;
+  if (err == EPERM || err == EACCES) return OpenDbStatus::kPermissionDenied;
+  return OpenDbStatus::kError;
+}
+
+inline OpenDbStatus ClassifyWinFileError(uint32_t win_error) {
+  // ERROR_FILE_NOT_FOUND (2), ERROR_PATH_NOT_FOUND (3), ERROR_ACCESS_DENIED (5),
+  // ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33).
+  if (win_error == 2u || win_error == 3u) return OpenDbStatus::kMissing;
+  if (win_error == 32u || win_error == 33u) return OpenDbStatus::kLocked;
+  if (win_error == 5u) return OpenDbStatus::kPermissionDenied;
+  return OpenDbStatus::kError;
+}
+
+// Whether a person can lift what kept the file shut.
+inline bool IsRefused(OpenDbStatus status) {
+  return status == OpenDbStatus::kPermissionDenied || status == OpenDbStatus::kLocked;
+}
+
+enum class AccessStatus {
+  kNone,
+  kAppDataDenied,
+  kFdaRequired,
+  kSourceLocked,
+  kPermissionDenied,
+};
+
+inline constexpr std::string_view AccessStatusString(AccessStatus status) {
+  switch (status) {
+    case AccessStatus::kNone:
+      return "";
+    case AccessStatus::kAppDataDenied:
+      return "app_data_denied";
+    case AccessStatus::kFdaRequired:
+      return "fda_required";
+    case AccessStatus::kSourceLocked:
+      return "source_locked";
+    case AccessStatus::kPermissionDenied:
+      return "permission_denied";
+  }
+  return "";
+}
+
+struct ScanAccessInput {
+  bool is_macos = false;
+  bool is_safari = false;
+  bool any_positive_data = false;
+  bool any_store_opened = false;
+  bool any_permission_denied = false;
+  bool any_locked = false;
+
+  void Record(OpenDbStatus status) {
+    any_store_opened |= status == OpenDbStatus::kOk;
+    any_permission_denied |= status == OpenDbStatus::kPermissionDenied;
+    any_locked |= status == OpenDbStatus::kLocked;
+  }
+};
+
+// Single authoritative scan-level access verdict returned to the UI.
+// Partial readability keeps `kNone` so readable categories remain importable on the pick screen.
+// macOS non-Safari maps to `kAppDataDenied` only when nothing opened cleanly (matching TCC whole-app-data block);
+// if another store opened cleanly (even empty), report neutral `kPermissionDenied` instead of guessing Files & Folders.
+inline AccessStatus ClassifyScanAccess(const ScanAccessInput& in) {
+  if (in.any_positive_data) return AccessStatus::kNone;
+  if (in.any_permission_denied) {
+    if (in.is_macos) {
+      if (in.is_safari) return AccessStatus::kFdaRequired;
+      return in.any_store_opened ? AccessStatus::kPermissionDenied : AccessStatus::kAppDataDenied;
+    }
+    return AccessStatus::kPermissionDenied;
+  }
+  if (in.any_locked) return AccessStatus::kSourceLocked;
+  return AccessStatus::kNone;
 }
 
 inline constexpr std::string_view SourceFamilyName(const BrowserSource& source) {
@@ -243,6 +356,15 @@ inline std::vector<SourceProfile> MergeStoreProfiles(std::vector<SourceProfile> 
   return plain;
 }
 
+// The profile of `listed` that `id` asks for. None named: the first. The bare prefix, by which a Store install goes while
+// its list is refused: that install's first, whose own id the list now tells.
+inline const SourceProfile* FindListedProfile(const std::vector<SourceProfile>& listed, std::string_view id) {
+  for (const SourceProfile& p : listed) {
+    if (id.empty() || p.dir == id || (id == kStoreProfilePrefix && IsStoreProfile(p.dir))) return &p;
+  }
+  return nullptr;
+}
+
 // Profiles listed in Local State's `profile.info_cache`, with display names ("Default" first, then sorted by dir).
 // Falls back to a single "Default" entry when Local State is missing or lists none.
 inline std::vector<SourceProfile> ParseProfiles(const Json* local_state) {
@@ -267,6 +389,30 @@ inline std::vector<SourceProfile> ParseProfiles(const Json* local_state) {
   for (auto& [dir, name] : by_dir) {
     out.push_back(SourceProfile{dir, std::move(name)});
   }
+  return out;
+}
+
+// Where Local State cannot be read, or must not be (a stat()-only look): the folder names Chromium itself gives
+// profiles, the caller keeping those that are there. "Default" alone would lose a browser living only in "Profile 1".
+inline std::vector<SourceProfile> FolderNamedProfiles() {
+  std::vector<SourceProfile> out = {{"Default", "Default"}};
+  for (int i = 1; i <= 64; ++i) {
+    const std::string dir = "Profile " + std::to_string(i);
+    out.push_back(SourceProfile{dir, dir});
+  }
+  return out;
+}
+
+// The profiles under a Chromium User Data folder that hold data. `list_unread`: Local State is there and has not been
+// read. Profile numbers only ever grow, so the one left may be past any guess ("Profile 65"): then the browser stands
+// as one profile without a folder, until its list is read.
+template <class HasData>
+std::vector<SourceProfile> PresentProfiles(const Json* local_state, bool list_unread, HasData has_data) {
+  std::vector<SourceProfile> out;
+  for (SourceProfile& p : local_state ? ParseProfiles(local_state) : FolderNamedProfiles()) {
+    if (has_data(p.dir)) out.push_back(std::move(p));
+  }
+  if (out.empty() && list_unread) out.push_back(SourceProfile{"", "Default"});
   return out;
 }
 

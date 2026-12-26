@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "base/barrier_closure.h"
-#include "base/files/file.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/memory/ref_counted.h"
@@ -64,12 +63,11 @@ std::string CookieProfileDir(const arc::BrowserSource& source, const std::string
 }
 
 // Prefer `<profile>/Network/Cookies`; fall back to legacy `<profile>/Cookies` only when the former is absent.
-// If `<profile>/Network/Cookies` fails with EPERM/EACCES, return it so the caller reports permission denied.
+// If `<profile>/Network/Cookies` is there but does not open, return it so the caller reports why.
 base::FilePath FindCookieDbPath(const base::FilePath& profile_path) {
   const base::FilePath modern =
       profile_path.Append(FILE_PATH_LITERAL("Network")).Append(FILE_PATH_LITERAL("Cookies"));
-  base::File probe(modern, base::File::FLAG_OPEN | base::File::FLAG_READ);
-  if (probe.IsValid() || probe.error_details() == base::File::FILE_ERROR_ACCESS_DENIED) return modern;
+  if (ProbeRegularFile(modern) != OpenDbStatus::kMissing) return modern;
   return profile_path.Append(FILE_PATH_LITERAL("Cookies"));
 }
 

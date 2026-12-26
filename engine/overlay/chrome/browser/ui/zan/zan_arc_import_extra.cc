@@ -1,6 +1,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -64,6 +65,20 @@
 #include "sql/statement.h"
 #include "url/gurl.h"
 
+#if BUILDFLAG(IS_WIN)
+#include <windows.h>
+
+#include "base/win/scoped_handle.h"
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "base/files/scoped_file.h"
+#include "base/posix/eintr_wrapper.h"
+#endif
+
 namespace zan {
 
 // What a worker read off Arc's files for one category, handed to the UI thread to store.
@@ -74,8 +89,6 @@ struct ZanArcImport::Read {
 };
 
 namespace {
-
-using RowFn = base::FunctionRef<bool(sql::Statement&)>;  // false: no more rows wanted
 
 #if BUILDFLAG(IS_MAC)
 constexpr char kPlatform[] = "macos";
@@ -116,31 +129,9 @@ base::Time TimeOf(int64_t us) {
   return base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(us));
 }
 
-arc::QueryResult RunQuery(const base::FilePath& path,
-                          sql::Database::Tag tag,
-                          base::cstring_view query,
-                          std::optional<int64_t> since,
-                          RowFn row,
-                          bool copy) {
-  auto code = base::MakeRefCounted<base::RefCountedData<int>>(0);
-  sql::Database db(sql::DatabaseOptions().set_read_only(!copy).set_exclusive_locking(false).set_mmap_enabled(false),
-                   tag);
-  db.set_error_callback(base::BindRepeating(
-      [](scoped_refptr<base::RefCountedData<int>> last, int error, sql::Statement*) { last->data = error; }, code));
-  if (!db.Open(path)) return {false, 0, code->data};
-  sql::Statement s(db.GetUniqueStatement(query));
-  if (!s.is_valid()) return {false, 0, code->data};
-  if (since) s.BindInt64(0, *since);
-  size_t rows = 0;
-  while (s.Step()) {
-    ++rows;
-    if (!row(s)) return {true, rows, 0};
-  }
-  return {s.Succeeded(), rows, code->data};
-}
-
-// Reject an incomplete, oversized, or changing file set. Only the temporary copy may recover a hot journal.
-bool CopyDatabase(const base::FilePath& file, const base::FilePath& copy, size_t max_bytes = 0) {
+// Reject an incomplete, oversized, or changing file set (kLocked: one its browser holds). Only the temporary copy may
+// recover a hot journal.
+OpenDbStatus CopyDatabase(const base::FilePath& file, const base::FilePath& copy, size_t max_bytes = 0) {
   using Snapshot = std::map<base::FilePath::StringType, std::pair<int64_t, base::Time>>;
   auto inspect = [&]() -> std::optional<Snapshot> {
     Snapshot files;
@@ -158,20 +149,17 @@ bool CopyDatabase(const base::FilePath& file, const base::FilePath& copy, size_t
     return files;
   };
   const auto before = inspect();
-  if (!before) return false;
+  if (!before) return OpenDbStatus::kError;
   for (const auto& [suffix, stamp] : *before) {
-    const base::FilePath target(copy.value() + suffix);
-    if (!base::CopyFile(base::FilePath(file.value() + suffix), target) || base::GetFileSize(target) != stamp.first)
-      return false;
+    const base::FilePath from(file.value() + suffix), target(copy.value() + suffix);
+    if (!base::CopyFile(from, target) || base::GetFileSize(target) != stamp.first) {
+      return ProbeRegularFile(from) == OpenDbStatus::kLocked ? OpenDbStatus::kLocked : OpenDbStatus::kError;
+    }
 #if BUILDFLAG(IS_POSIX)
-    if (!base::SetPosixFilePermissions(target, 0600)) return false;  // (in a 0700 folder already)
+    if (!base::SetPosixFilePermissions(target, 0600)) return OpenDbStatus::kError;  // (in a 0700 folder already)
 #endif
   }
-  return before == inspect();
-}
-
-bool Query(const base::FilePath& file, base::cstring_view query, int64_t since, RowFn row) {
-  return QueryArc(file, "History", query, since, row);
+  return before == inspect() ? OpenDbStatus::kOk : OpenDbStatus::kError;
 }
 
 // The extensions of one Arc profile, a `__MSG_` name read from the extension's own manifest and default locale.
@@ -273,7 +261,11 @@ std::unique_ptr<ZanArcImport::Read> ReadHistory(const arc::BrowserSource* source
             }
             return {true, seen, 0};
           });
-      if (st != OpenDbStatus::kOk) {
+      if (st == OpenDbStatus::kMissing) {
+        continue;
+      } else if (st == OpenDbStatus::kPermissionDenied) {
+        read->error = "history_permission_denied";
+      } else if (st != OpenDbStatus::kOk) {
         read->error = "history_read_failed";
       } else {
         for (arc::Visit& v : profile_visits) visits.push_back(std::move(v));
@@ -441,7 +433,93 @@ bool HasAnyChromiumDataFile(const base::FilePath& user_data, const std::vector<s
   return false;
 }
 
+#if BUILDFLAG(IS_WIN)
+using ScopedOsFile = base::win::ScopedHandle;
+#else
+using ScopedOsFile = base::ScopedFD;
+#endif
+
+// Kept for the look being made, if any.
+OpenDbStatus Noted(OpenDbStatus status) {
+  if (ScanReads* reads = ScanReads::Current()) reads->access.Record(status);
+  return status;
+}
+
+OpenDbStatus LastFileError() {
+#if BUILDFLAG(IS_WIN)
+  return arc::ClassifyWinFileError(::GetLastError());
+#else
+  return arc::ClassifyPosixFileError(errno);
+#endif
+}
+
+// Opens a regular file (no link in its last component, at most `max_bytes` when not 0), checked on the open handle.
+OpenDbStatus OpenRegularFile(const base::FilePath& path, size_t max_bytes, ScopedOsFile& file) {
+#if BUILDFLAG(IS_WIN)
+  const HANDLE handle = ::CreateFileW(
+      path.value().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  // (a folder opens too, to be told below from a file it was refused)
+  if (handle == INVALID_HANDLE_VALUE) return LastFileError();
+  file.Set(handle);
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!::GetFileInformationByHandle(file.get(), &info) ||
+      (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+    return OpenDbStatus::kError;
+  }
+  const uint64_t size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+#else
+  // (O_NONBLOCK: a pipe left under the file's name does not hold the look up)
+  const int fd = HANDLE_EINTR(::open(path.value().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+  if (fd < 0) return LastFileError();
+  file.reset(fd);
+  struct stat st {};
+  if (::fstat(file.get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return OpenDbStatus::kError;
+  const uint64_t size = static_cast<uint64_t>(st.st_size);
+#endif
+  return max_bytes > 0 && size > max_bytes ? OpenDbStatus::kError : OpenDbStatus::kOk;
+}
+
+constinit thread_local ScanReads* g_scan_reads = nullptr;
+
 }  // namespace
+
+ScanReads::ScanReads() : current_(&g_scan_reads, this) {}
+
+ScanReads::~ScanReads() = default;
+
+ScanReads* ScanReads::Current() {
+  return g_scan_reads;
+}
+
+OpenDbStatus ProbeRegularFile(const base::FilePath& path) {
+  ScopedOsFile file;
+  return Noted(OpenRegularFile(path, /*max_bytes=*/0, file));
+}
+
+OpenDbStatus ReadFileBytesExact(const base::FilePath& path, size_t max_bytes, std::string& out) {
+  out.clear();
+  ScopedOsFile file;
+  if (const OpenDbStatus st = OpenRegularFile(path, max_bytes, file); st != OpenDbStatus::kOk) return Noted(st);
+  std::string text;
+  std::array<char, 65536> buf;
+  while (true) {
+#if BUILDFLAG(IS_WIN)
+    DWORD got = 0;
+    // (where another program's byte-range lock shows: the open itself passes it)
+    if (!::ReadFile(file.get(), buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr)) return Noted(LastFileError());
+#else
+    const ssize_t got = HANDLE_EINTR(::read(file.get(), buf.data(), buf.size()));
+    if (got < 0) return Noted(LastFileError());
+#endif
+    if (got == 0) break;
+    const size_t n = static_cast<size_t>(got);
+    if (max_bytes > 0 && n > max_bytes - text.size()) return OpenDbStatus::kError;  // (grown since it was opened)
+    text.append(buf.data(), n);
+  }
+  out = std::move(text);
+  return Noted(OpenDbStatus::kOk);
+}
 
 OpenDbStatus OpenArcDatabase(const base::FilePath& file,
                              sql::Database::Tag tag,
@@ -453,18 +531,10 @@ OpenDbStatus OpenArcDatabase(const base::FilePath& file,
         file.DirName().DirName().DirName()}) {
     if (!path.empty() && base::IsLink(path)) return OpenDbStatus::kError;
   }
-  base::File probe(file, base::File::FLAG_OPEN | base::File::FLAG_READ);
-  if (!probe.IsValid()) {
-    if (probe.error_details() == base::File::FILE_ERROR_NOT_FOUND) return OpenDbStatus::kMissing;
-    if (probe.error_details() == base::File::FILE_ERROR_ACCESS_DENIED) return OpenDbStatus::kPermissionDenied;
-    return OpenDbStatus::kError;
+  {
+    ScopedOsFile probe;  // (closed again before SQLite opens it)
+    if (const OpenDbStatus st = Noted(OpenRegularFile(file, max_bytes, probe)); st != OpenDbStatus::kOk) return st;
   }
-  base::File::Info info;
-  if (!probe.GetInfo(&info) || info.is_directory || info.size < 0 ||
-      (max_bytes > 0 && static_cast<size_t>(info.size) > max_bytes)) {
-    return OpenDbStatus::kError;
-  }
-  probe.Close();
 
   auto run_on = [&](const base::FilePath& path, bool copy) -> arc::QueryResult {
     auto code = base::MakeRefCounted<base::RefCountedData<int>>(0);
@@ -480,37 +550,23 @@ OpenDbStatus OpenArcDatabase(const base::FilePath& file,
 
   base::ScopedTempDir dir;
   base::FilePath copy;
+  bool busy = false;
+  OpenDbStatus copied = OpenDbStatus::kError;
   const bool ok = arc::ReadWithFallback(
-      [&](bool retry) { return run_on(retry ? copy : file, retry); },
+      [&](bool retry) {
+        const arc::QueryResult result = run_on(retry ? copy : file, retry);
+        if (!retry) busy = result.Busy();
+        return result;
+      },
       [&] {
         if (!dir.CreateUniqueTempDir()) return false;
         copy = dir.GetPath().Append(FILE_PATH_LITERAL("db"));
-        return CopyDatabase(file, copy, max_bytes);
+        copied = CopyDatabase(file, copy, max_bytes);
+        return copied == OpenDbStatus::kOk;
       });
-  return ok ? OpenDbStatus::kOk : OpenDbStatus::kError;
-}
-
-bool QueryArc(const base::FilePath& file,
-              sql::Database::Tag tag,
-              base::cstring_view query,
-              std::optional<int64_t> since,
-              RowFn row) {
-  // Nothing reached through a link: the file, its journals, its profile folder or User Data.
-  for (const base::FilePath& path : {file, base::FilePath(file.value() + FILE_PATH_LITERAL("-journal")),
-                                     base::FilePath(file.value() + FILE_PATH_LITERAL("-wal")), file.DirName(),
-                                     file.DirName().DirName()}) {
-    if (base::IsLink(path)) return false;
-  }
-  if (!base::PathExists(file)) return false;
-  base::ScopedTempDir dir;  // (deleted with the copy as this returns)
-  base::FilePath copy;
-  return arc::ReadWithFallback(
-      [&](bool retry) { return RunQuery(retry ? copy : file, tag, query, since, row, retry); },
-      [&] {
-        if (!dir.CreateUniqueTempDir()) return false;
-        copy = dir.GetPath().Append(FILE_PATH_LITERAL("db"));
-        return CopyDatabase(file, copy);
-      });
+  if (ok) return OpenDbStatus::kOk;
+  const bool locked = copied == OpenDbStatus::kLocked || (busy && copied != OpenDbStatus::kOk);
+  return locked ? Noted(OpenDbStatus::kLocked) : OpenDbStatus::kError;
 }
 
 base::FilePath SourceUserDataDir(const arc::BrowserSource& source, const base::FilePath& root) {
@@ -610,16 +666,24 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
       source.has_arc_proprietary && profile_dir.empty() ? ArcProfiles(user_data)
                                                         : std::vector<std::string>{profile_dir};
   int64_t history = 0;
-  bool complete = true;
+  OpenDbStatus failed = OpenDbStatus::kOk;
   std::vector<arc::Extension> found;
   if (!quiet) {
+    const int64_t since = NowUs() - arc::kHistoryDays * arc::kDayUs;
     for (const std::string& dir : profiles) {
       const base::FilePath profile = SourceProfilePath(user_data, dir);
-      complete &= Query(profile.Append(FILE_PATH_LITERAL("History")), kHistoryCountSql,
-                        NowUs() - arc::kHistoryDays * arc::kDayUs, [&history](sql::Statement& s) {
-                          history += std::max<int64_t>(s.ColumnInt64(0), 0);
-                          return true;
-                        });
+      int64_t count = 0;
+      const OpenDbStatus st = OpenArcDatabase(
+          profile.Append(FILE_PATH_LITERAL("History")), "History", /*max_bytes=*/0,
+          [&](sql::Database& db) -> arc::QueryResult {
+            sql::Statement s(db.GetUniqueStatement(kHistoryCountSql));
+            if (!s.is_valid()) return {false, 0, 0};
+            s.BindInt64(0, since);
+            count = s.Step() ? std::max<int64_t>(s.ColumnInt64(0), 0) : 0;
+            return {s.Succeeded(), 0, 0};
+          });
+      if (st == OpenDbStatus::kOk) history += count;
+      else if (st != OpenDbStatus::kMissing && failed != OpenDbStatus::kPermissionDenied) failed = st;
       AddProfileExtensions(profile, found, ext_profiles_out);
     }
   }
@@ -628,13 +692,18 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     extensions.Append(base::DictValue().Set("id", e.id).Set("name", e.name));
   }
   base::DictValue result;
-  if (!complete) result.Set("historyError", "history_read_failed");
+  if (history == 0 && failed != OpenDbStatus::kOk) {
+    result.Set("historyError",
+               failed == OpenDbStatus::kPermissionDenied ? "history_permission_denied" : "history_read_failed");
+  }
   // This preview counts source rows before URL normalization and destination filtering.
   result.Set("historyEstimated", true);
   result.Set("history", static_cast<int>(std::min<int64_t>(history, arc::kMaxHistory)));
-  const int passwords = quiet ? 0 : CountArcPasswords(user_data, profiles);  // (no key is asked for)
-  result.Set("passwords", passwords);
-  result.Set("passwordsAvailable", passwords > 0 && std::string_view(kPlatform) != "other");
+  const PasswordScanSummary passwords =
+      quiet ? PasswordScanSummary{} : CountArcPasswords(user_data, profiles);  // (no key is asked for)
+  result.Set("passwords", passwords.count);
+  result.Set("passwordsAvailable", passwords.count > 0 && std::string_view(kPlatform) != "other");
+  if (!passwords.error.empty()) result.Set("passwordsError", passwords.error);
   const AddressScanSummary addresses = CountArcAddresses(source, user_data, profile_dir, quiet);
   result.Set("addresses", addresses.count);
   if (!addresses.error.empty()) result.Set("addressesError", addresses.error);
@@ -670,6 +739,12 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   result.Set("platform", kPlatform);
   result.Set("isDefaultBrowser", ProbeDefaultBrowserBlocking() == DefaultBrowserProbeResult::kIsDefault);
   return result;
+}
+
+base::DictValue UnreadExtras() {
+  return base::DictValue()
+      .Set("platform", kPlatform)
+      .Set("isDefaultBrowser", ProbeDefaultBrowserBlocking() == DefaultBrowserProbeResult::kIsDefault);
 }
 
 std::optional<base::ListValue> ZanArcImport::Progress(const std::string& profile_id) const {

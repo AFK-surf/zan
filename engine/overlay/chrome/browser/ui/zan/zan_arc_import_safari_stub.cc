@@ -38,7 +38,7 @@ std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadSafariLocalStorage(const
   return read;
 }
 
-bool OpenSafariFullDiskAccessSettings() {
+bool OpenBrowserAccessSettings(arc::BrowserAccessPane) {
   return false;
 }
 

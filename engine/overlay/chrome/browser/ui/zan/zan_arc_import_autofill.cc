@@ -148,6 +148,7 @@ arc::FormHistoryStatus MapFormHistoryOpenStatus(OpenDbStatus st) {
       return arc::FormHistoryStatus::kMissing;
     case OpenDbStatus::kPermissionDenied:
       return arc::FormHistoryStatus::kPermissionDenied;
+    case OpenDbStatus::kLocked:
     case OpenDbStatus::kError:
       return arc::FormHistoryStatus::kReadFailed;
   }
@@ -171,6 +172,7 @@ arc::WebDataStatus MapOpenStatus(OpenDbStatus st) {
       return arc::WebDataStatus::kMissing;
     case OpenDbStatus::kPermissionDenied:
       return arc::WebDataStatus::kPermissionDenied;
+    case OpenDbStatus::kLocked:
     case OpenDbStatus::kError:
       return arc::WebDataStatus::kReadFailed;
   }

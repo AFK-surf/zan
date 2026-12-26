@@ -59,6 +59,8 @@ struct ZanArcImport::Scan {
   std::string bookmarks_error;
   std::string search_engines_error;
   bool full_disk_access_required = false;
+  arc::AccessStatus access_status = arc::AccessStatus::kNone;
+  bool picked_file = false;  // `root` is a folder the person picked
   std::vector<arc::Pref> prefs;
   base::DictValue extras;  // history, extensions and platform capabilities
   std::map<std::string, base::FilePath> ext_profiles;
@@ -109,9 +111,17 @@ std::optional<arc::Json> DecodeArcJson(std::string_view text) {
   return Decode(text);
 }
 
-std::optional<arc::Json> ReadArcJson(const base::FilePath& path) {
+JsonReadResult ReadArcJsonWithStatus(const base::FilePath& path) {
   std::string text;
-  return base::ReadFileToStringWithMaxSize(path, &text, arc::kMaxSourceBytes) ? Decode(text) : std::nullopt;
+  const OpenDbStatus st = ReadFileBytesExact(path, arc::kMaxSourceBytes, text);
+  if (st != OpenDbStatus::kOk) return {std::nullopt, st};
+  std::optional<arc::Json> parsed = Decode(text);
+  const OpenDbStatus status = parsed ? OpenDbStatus::kOk : OpenDbStatus::kError;
+  return {std::move(parsed), status};
+}
+
+std::optional<arc::Json> ReadArcJson(const base::FilePath& path) {
+  return ReadArcJsonWithStatus(path).json;
 }
 
 namespace {
@@ -179,18 +189,30 @@ bool ProfileHasData(const base::FilePath& profile_path) {
   return false;
 }
 
-std::vector<arc::SourceProfile> ExistingProfiles(const arc::BrowserSource& source, const base::FilePath& user_data) {
+// `metadata_only`: only stat()/lstat(), so Local State (and its display names) stays unread.
+std::vector<arc::SourceProfile> ExistingProfiles(const arc::BrowserSource& source,
+                                                 const base::FilePath& user_data,
+                                                 bool metadata_only) {
   if (base::IsLink(user_data) || !base::DirectoryExists(user_data)) return {};
   const base::FilePath local_state = user_data.Append(FILE_PATH_LITERAL("Local State"));
-  const std::optional<arc::Json> state = base::IsLink(local_state) ? std::nullopt : ReadArcJson(local_state);
-  std::vector<arc::SourceProfile> out;
-  for (arc::SourceProfile& p : arc::ParseProfiles(state ? &*state : nullptr)) {
-    if (ProfileHasData(user_data.AppendASCII(p.dir))) out.push_back(std::move(p));
-  }
+  const bool listed = !base::IsLink(local_state) && base::PathExists(local_state);
+  JsonReadResult state;
+  if (listed && !metadata_only) state = ReadArcJsonWithStatus(local_state);
+  std::vector<arc::SourceProfile> out =
+      arc::PresentProfiles(state.json ? &*state.json : nullptr, listed && (metadata_only || arc::IsRefused(state.status)),
+                           [&](const std::string& dir) { return ProfileHasData(user_data.AppendASCII(dir)); });
   if (out.empty() && source.allow_root_profile && ProfileHasData(user_data)) {
     out.push_back(arc::SourceProfile{"", "Default"});
   }
   return out;
+}
+
+constexpr bool IsMacPlatform() {
+#if BUILDFLAG(IS_MAC)
+  return true;
+#else
+  return false;
+#endif
 }
 
 struct DetectedSource {
@@ -198,43 +220,40 @@ struct DetectedSource {
   std::vector<arc::SourceProfile> profiles;
 };
 
+// The profiles of `s` that hold data; none: it is not here. `metadata_only`: none of its files is opened, and a browser
+// whose profiles only a file of its own tells is one profile without a folder.
+std::vector<arc::SourceProfile> FindProfiles(const arc::BrowserSource& s, bool metadata_only) {
+  const base::FilePath root = ResolveSourceRoot(s);
+  if (root.empty() || base::IsLink(root)) return {};
+  if (s.has_arc_proprietary) {
+    const base::FilePath sidebar = root.Append(FILE_PATH_LITERAL("StorableSidebar.json"));
+    if (base::IsLink(sidebar) || !base::PathExists(sidebar)) return {};
+    return {arc::SourceProfile{"", ""}};
+  }
+  if (arc::IsFirefoxFamily(s)) {
+    if (metadata_only) {
+      if (!base::PathExists(root.Append(FILE_PATH_LITERAL("profiles.ini")))) return {};
+      return {arc::SourceProfile{"", "Default"}};
+    }
+    return arc::MergeStoreProfiles(ExistingFirefoxProfiles(root), ExistingFirefoxProfiles(ResolveSourceRoot(s, true)));
+  }
+  if (arc::IsSafariFamily(s)) {
+    if (!SafariDirExists(root)) return {};
+    return {arc::SourceProfile{"", "Default"}};
+  }
+  return ExistingProfiles(s, SourceUserDataDir(s, root), metadata_only);
+}
+
 // `first_only`: quiet NTP card probe stops at the first browser whose data directory exists without touching the rest.
-std::vector<DetectedSource> DetectSources(bool first_only) {
+std::vector<DetectedSource> DetectSources(bool first_only, bool metadata_only) {
   std::vector<DetectedSource> out;
   for (const arc::BrowserSource& s : arc::kBrowserSources) {
-    const base::FilePath root = ResolveSourceRoot(s);
-    if (root.empty() || base::IsLink(root)) continue;
-    if (s.has_arc_proprietary) {
-      const base::FilePath sidebar = root.Append(FILE_PATH_LITERAL("StorableSidebar.json"));
-      if (!base::IsLink(sidebar) && base::PathExists(sidebar)) {
-        out.push_back(DetectedSource{&s, {arc::SourceProfile{"", ""}}});
-        if (first_only) break;
-      }
-      continue;
-    }
-    if (arc::IsFirefoxFamily(s)) {
-      std::vector<arc::SourceProfile> profiles =
-          arc::MergeStoreProfiles(ExistingFirefoxProfiles(root), ExistingFirefoxProfiles(ResolveSourceRoot(s, true)));
-      if (!profiles.empty()) {
-        out.push_back(DetectedSource{&s, std::move(profiles)});
-        if (first_only) break;
-      }
-      continue;
-    }
-    if (arc::IsSafariFamily(s)) {
-      if (SafariDirExists(root)) {
-        out.push_back(DetectedSource{&s, {arc::SourceProfile{"", "Default"}}});
-        if (first_only) break;
-      }
-      continue;
-    }
-    const base::FilePath user_data = SourceUserDataDir(s, root);
-    if (base::IsLink(user_data) || !base::DirectoryExists(user_data)) continue;
-    std::vector<arc::SourceProfile> profiles = ExistingProfiles(s, user_data);
-    if (!profiles.empty()) {
-      out.push_back(DetectedSource{&s, std::move(profiles)});
-      if (first_only) break;
-    }
+    // (that Safari's folder is there says nothing of any data in it, and stat() alone tells no more: no card)
+    if (first_only && metadata_only && arc::IsSafariFamily(s)) continue;
+    std::vector<arc::SourceProfile> profiles = FindProfiles(s, metadata_only);
+    if (profiles.empty()) continue;
+    out.push_back(DetectedSource{&s, std::move(profiles)});
+    if (first_only) break;
   }
   return out;
 }
@@ -272,6 +291,24 @@ std::vector<arc::Pref> ReadSafePrefs(const base::FilePath& profile_path) {
   return prefs;
 }
 
+// (Safari goes by `SafariNeedsFullDiskAccess` instead)
+arc::AccessStatus AccessVerdict(const ZanArcImport::Scan& scan, arc::ScanAccessInput access) {
+  base::DictValue found = scan.extras.Clone();
+  scan.assets.Count(found);
+  access.is_macos = IsMacPlatform();
+  access.any_positive_data = !scan.plan.spaces.empty() || scan.plan.pinned > 0 || !scan.plan.favorites.empty() ||
+                             !scan.plan.archived.empty() || scan.plan.today > 0 || !scan.bookmarks.empty() ||
+                             !scan.prefs.empty();
+  for (const auto [key, value] : found) {
+    access.any_positive_data |= (value.is_int() && value.GetInt() > 0) ||
+                                (value.is_list() && !value.GetList().empty()) ||
+                                (value.is_bool() && value.GetBool() && key.ends_with("Available"));
+    // (folders are listed, not opened by the functions that keep count)
+    access.any_permission_denied |= value.is_string() && value.GetString().ends_with("_permission_denied");
+  }
+  return arc::ClassifyScanAccess(access);
+}
+
 // Blocking: reads `source`'s files (`source == nullptr`: auto-detect installed Chromium-family browsers).
 std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
                                              base::FilePath custom_root,
@@ -280,31 +317,44 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
                                              bool quiet,
                                              bool extras,
                                              arc::Kinds kinds) {
+  ScanReads reads;
   base::ListValue detected_list;
   std::string profile_name;
   if (detect_sources && custom_root.empty()) {
-    const std::vector<DetectedSource> detected = DetectSources(quiet);
-    if (!quiet) detected_list = EncodeDetectedSources(detected);
-    if (!source) {
-      if (detected.empty()) return nullptr;
-      source = detected.front().source.get();
-      if (!detected.front().profiles.empty()) {
-        profile_dir = detected.front().profiles.front().dir;
-        profile_name = detected.front().profiles.front().name;
+    // macOS guards each app's data on its own: only the browser looked at has its files opened, the others are listed by
+    // stat() alone. Windows has no such guard, and names every browser's profiles at once.
+    std::vector<DetectedSource> detected = DetectSources(quiet, IsMacPlatform());
+    auto it = source ? std::ranges::find(detected, source, [](const DetectedSource& d) { return d.source.get(); })
+                     : detected.begin();
+    reads.access = {};  // (what the others' files answered says nothing of this one)
+    // (on Windows only a browser whose list was refused is looked at again, for `reads` to have the reason)
+    while (!quiet && it != detected.end() && !it->source->has_arc_proprietary &&
+           (IsMacPlatform() || it->profiles.front().dir.empty())) {
+      std::vector<arc::SourceProfile> named = FindProfiles(*it->source, /*metadata_only=*/false);
+      if (!named.empty()) {
+        it->profiles = std::move(named);
+        break;
       }
-    } else if (!source->has_arc_proprietary) {
-      for (const DetectedSource& d : detected) {
-        if (d.source == source) {
-          for (const arc::SourceProfile& p : d.profiles) {
-            if (p.dir == profile_dir) profile_name = p.name;
-          }
-          if (profile_dir.empty() && !d.profiles.empty()) {
-            profile_dir = d.profiles.front().dir;
-            profile_name = d.profiles.front().name;
-          }
-        }
-      }
+      it = detected.erase(it);  // (its folder outlived its profiles)
+      if (source) it = detected.end();
+      reads.access = {};
     }
+    if (!source) {
+      if (it == detected.end()) return nullptr;
+      source = it->source.get();
+      profile_dir.clear();
+    }
+    if (it != detected.end() && !source->has_arc_proprietary) {
+      std::vector<arc::SourceProfile>& profiles = it->profiles;
+      if (profile_dir.empty()) profile_dir = profiles.front().dir;
+      auto chosen = std::ranges::find(profiles, profile_dir, &arc::SourceProfile::dir);
+      if (chosen == profiles.end() && source->family == arc::BrowserFamily::kChromium) {
+        // (a folder Local State does not list, asked for by name: listed too, so the answer names a listed profile)
+        chosen = profiles.insert(profiles.end(), arc::SourceProfile{profile_dir, profile_dir});
+      }
+      if (chosen != profiles.end()) profile_name = chosen->name;
+    }
+    if (!quiet) detected_list = EncodeDetectedSources(detected);
   }
   if (!source) source = &arc::DefaultSource();
   base::FilePath root = custom_root.empty() ? ResolveSourceRoot(*source) : custom_root;
@@ -313,13 +363,40 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
   auto scan = std::make_unique<ZanArcImport::Scan>();
   scan->source = source;
   scan->root = root;
+  scan->picked_file = !custom_root.empty();
   scan->detected_sources = std::move(detected_list);
+  const base::FilePath sidebar_path = root.Append(FILE_PATH_LITERAL("StorableSidebar.json"));
+
+  if (quiet && IsMacPlatform()) {
+    // The new tab's card asks only which browser is here. Nobody has asked for an import yet, so no guarded file is
+    // opened (macOS could ask about it, or refuse for good): the card names the browser and no numbers.
+    if (source->has_arc_proprietary && (base::IsLink(sidebar_path) || !base::PathExists(sidebar_path))) return nullptr;
+    scan->profile_dir = profile_dir;
+    scan->profile_name = profile_name;
+    if (extras) {
+      scan->extras = UnreadExtras();
+      if (!arc::IsSafariFamily(*source)) scan->extras.Set("hasData", true);
+    }
+    return scan;
+  }
+
+  // Refused at the file all the rest hangs on: nothing more of the source is tried, and the answer says why.
+  auto refused = [&](OpenDbStatus status, std::string& error, std::string kind) {
+    error = std::move(kind) + (status == OpenDbStatus::kPermissionDenied ? "_permission_denied" : "_read_failed");
+    if (extras) scan->extras = UnreadExtras();
+    reads.access.Record(status);
+    scan->access_status = AccessVerdict(*scan, reads.access);
+    return std::move(scan);
+  };
 
   if (source->has_arc_proprietary) {
-    std::optional<arc::Json> sidebar = ReadArcJson(root.Append(FILE_PATH_LITERAL("StorableSidebar.json")));
-    if (!sidebar) return nullptr;
-    scan->plan = arc::ParseSidebar(*sidebar);
-    scan->assets = arc::assets::Read(root, *sidebar, kinds, Decode);
+    const JsonReadResult sidebar = ReadArcJsonWithStatus(sidebar_path);
+    if (!sidebar.json) {
+      if (quiet || !arc::IsRefused(sidebar.status)) return nullptr;
+      return refused(sidebar.status, scan->spaces_error, "spaces");
+    }
+    scan->plan = arc::ParseSidebar(*sidebar.json);
+    scan->assets = arc::assets::Read(root, *sidebar.json, kinds, Decode);
     if (auto archive = ReadArcJson(root.Append(FILE_PATH_LITERAL("StorableArchiveItems.json")))) {
       arc::AddArchive(*archive, scan->plan);
     }
@@ -340,6 +417,7 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
     }
     scan->prefs = ReadSafePrefs(user_data.Append(FILE_PATH_LITERAL("Default")));
     if (extras) scan->extras = ReadArcExtras(*source, root, "", quiet, &scan->ext_profiles);
+    if (!quiet) scan->access_status = AccessVerdict(*scan, reads.access);
     return scan;
   }
 
@@ -350,21 +428,21 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
       ff_profiles =
           arc::MergeStoreProfiles(std::move(ff_profiles), ExistingFirefoxProfiles(ResolveSourceRoot(*source, true)));
     }
-    if (profile_dir.empty() && !ff_profiles.empty()) {
-      profile_dir = ff_profiles.front().dir;
-      profile_name = ff_profiles.front().name;
+    if (const arc::SourceProfile* listed = arc::FindListedProfile(ff_profiles, profile_dir)) {
+      profile_dir = listed->dir;
+      profile_name = listed->name;
     }
     if (custom_root.empty() && arc::IsStoreProfile(profile_dir)) {
       root = ResolveSourceRoot(*source, true);
       if (root.empty() || base::IsLink(root)) return nullptr;
       scan->root = root;
     }
-    const base::FilePath profile_path = ResolveFirefoxProfileDir(root, profile_dir);
-    if (profile_path.empty()) return nullptr;
-    if (profile_name.empty()) {
-      for (const arc::SourceProfile& p : ff_profiles) {
-        if (p.dir == profile_dir) profile_name = p.name;
-      }
+    if (ResolveFirefoxProfileDir(root, profile_dir).empty()) {
+      const OpenDbStatus status = FirefoxProfileListStatus(root);  // (of the install this profile is in)
+      if (quiet || !arc::IsRefused(status)) return nullptr;
+      scan->profile_dir = profile_dir;
+      scan->profile_name = "Default";
+      return refused(status, scan->bookmarks_error, "bookmarks");
     }
     scan->profile_dir = profile_dir;
     scan->profile_name = profile_name.empty() ? (profile_dir.empty() ? "Default" : profile_dir) : profile_name;
@@ -380,6 +458,7 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
       }
     }
     if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir, quiet);
+    if (!quiet) scan->access_status = AccessVerdict(*scan, reads.access);
     return scan;
   }
 
@@ -396,18 +475,26 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
     const int hist_count = scan->extras.FindInt("history").value_or(0);
     scan->full_disk_access_required =
         arc::SafariNeedsFullDiskAccess(bm.permission_denied, hist_denied, scan->bookmarks.size(), hist_count);
+    if (scan->full_disk_access_required) scan->access_status = arc::AccessStatus::kFdaRequired;
     return scan;
   }
 
   // Non-Arc Chromium browser: read only the chosen profile (Opera may also store profile files directly in root).
-  if (profile_dir.empty() && !source->allow_root_profile) profile_dir = "Default";
+  if (profile_dir.empty() && !source->allow_root_profile) {
+    if (!quiet && (reads.access.any_permission_denied || reads.access.any_locked)) {  // (Local State, by `FindProfiles`)
+      scan->profile_name = "Default";
+      return refused(reads.access.any_permission_denied ? OpenDbStatus::kPermissionDenied : OpenDbStatus::kLocked,
+                     scan->bookmarks_error, "bookmarks");
+    }
+    profile_dir = "Default";
+  }
   if (!profile_dir.empty() && !arc::IsSafeProfileDir(profile_dir)) return nullptr;
   const base::FilePath user_data = SourceUserDataDir(*source, root);
   const base::FilePath profile_path = SourceProfilePath(user_data, profile_dir);
   if (base::IsLink(user_data) || base::IsLink(profile_path) || !base::DirectoryExists(profile_path)) return nullptr;
   scan->profile_dir = profile_dir;
   if (profile_name.empty()) {
-    for (const arc::SourceProfile& p : ExistingProfiles(*source, user_data)) {
+    for (const arc::SourceProfile& p : ExistingProfiles(*source, user_data, /*metadata_only=*/false)) {
       if (p.dir == profile_dir) profile_name = p.name;
     }
   }
@@ -415,13 +502,20 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
   std::set<std::string> seen;
   const base::FilePath bm_file = profile_path.Append(FILE_PATH_LITERAL("Bookmarks"));
   if (!base::IsLink(bm_file)) {
-    if (auto marks = ReadArcJson(bm_file)) arc::AddBookmarks(*marks, seen, scan->bookmarks);
+    const JsonReadResult marks = ReadArcJsonWithStatus(bm_file);
+    if (marks.json) {
+      arc::AddBookmarks(*marks.json, seen, scan->bookmarks);
+    } else if (!quiet && marks.status != OpenDbStatus::kMissing) {
+      scan->bookmarks_error = marks.status == OpenDbStatus::kPermissionDenied ? "bookmarks_permission_denied"
+                                                                              : "bookmarks_read_failed";
+    }
   }
   scan->prefs = ReadSafePrefs(profile_path);
   if (kinds.search_engines && !quiet) {
     scan->search_engines_error = ReadChromiumSearchEngines(*source, root, profile_dir, scan->assets.engines);
   }
   if (extras) scan->extras = ReadArcExtras(*source, root, profile_dir, quiet, &scan->ext_profiles);
+  if (!quiet) scan->access_status = AccessVerdict(*scan, reads.access);
   return scan;
 }
 
@@ -515,6 +609,13 @@ void Answer(ZanArcImport::ReplyCallback reply, std::unique_ptr<ZanArcImport::Sca
   if (!scan->spaces_error.empty()) counts.Set("spacesError", scan->spaces_error);
   if (!scan->search_engines_error.empty()) counts.Set("searchEnginesError", scan->search_engines_error);
   if (scan->full_disk_access_required) counts.Set("fullDiskAccessRequired", true);
+  if (const std::string_view access = arc::AccessStatusString(scan->access_status); !access.empty()) {
+    counts.Set("accessStatus", access);
+    if (scan->access_status == arc::AccessStatus::kAppDataDenied) {
+      counts.Set("accessFolderName", arc::MacAppName(*scan->source));
+    }
+  }
+  if (scan->picked_file) counts.Set("pickedFile", true);
   if (!scan->detected_sources.empty()) counts.Set("sources", std::move(scan->detected_sources));
   scan->assets.Count(counts);
   std::move(reply).Run(true, base::Value(std::move(counts)));
@@ -719,7 +820,14 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
   } else if (method == "arcImportExtensions") {
     QueueExtensions(params, profile, std::move(reply));
   } else if (method == "arcImportOpenFullDiskAccess") {
-    const bool opened = OpenSafariFullDiskAccessSettings();
+    const std::string* req_pane = params.FindString("pane");
+    const std::optional<arc::BrowserAccessPane> pane =
+        arc::ParseBrowserAccessPane(req_pane ? std::string_view(*req_pane) : std::string_view());
+    if (!pane) {
+      std::move(reply).Run(false, base::Value("invalid_pane"));
+      return;
+    }
+    const bool opened = OpenBrowserAccessSettings(*pane);
     std::move(reply).Run(opened, base::Value(base::DictValue().Set("opened", opened)));
   } else if (method == "arcImportDismiss") {
     store->WriteProfile(profile_id, base::DictValue().Set(kCardDismissed, true), reinterpret_cast<uintptr_t>(this),
@@ -778,6 +886,11 @@ void ZanArcImport::Run(arc::Kinds kinds, std::string profile_id,
   ZanSharedStore* store = ZanSharedStore::GetInstance();
   if (!scan || !profile || profile->ShutdownStarted() || !store) {
     std::move(reply).Run(false, base::Value(scan ? "profile_not_ready" : "arc_not_found"));
+    return;
+  }
+  if (scan->source->has_arc_proprietary && !scan->spaces_error.empty()) {
+    // (its sidebar would not open: told as a word, not a receipt, and nothing more of Arc is read either)
+    std::move(reply).Run(false, base::Value(scan->spaces_error));
     return;
   }
   run_root_ = scan->root;

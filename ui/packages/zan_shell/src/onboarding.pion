@@ -385,6 +385,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
       let out : Array[String] = []
       for src in a.sources { if out.length() < ob_from_most { out.push(src.id) } }
       if a.source_id != "" && !out.contains(a.source_id) { out.push(a.source_id) }
+      if out.length() == 0 { out.push("") } // (none found yet: a globe in the tile)
       out
     }
     // (the `nth` of those: how big it is drawn, where its middle is from the tile's corner, and how much it shows.
@@ -558,8 +559,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
         Some(w) => { let _ = page.at_moment(page.cause_at() + 300.0, fn() { w.release() }); wave.v = None }
         None => ()
       }
-      // The other browsers are looked for now, so Next has them.
-      arc_import_open(store)
+      // Do not probe other browsers' protected data on Welcome before the user clicks Get Started.
       if signals::untracked(staged) {
         stage_at(ob_hero_w, ob_hero_h)
         glass_at()

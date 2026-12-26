@@ -2,10 +2,15 @@
 
 #include "chrome/browser/ui/zan/zan_arc_import_firefox_policy.h"
 
+#include <algorithm>
 #include <cassert>
+#include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -294,6 +299,150 @@ void TestWinStoreFirefox() {
   // A prefixed id that would no longer be a safe profile dir is dropped rather than truncated.
   const auto long_id = MergeStoreProfiles({}, {SourceProfile{std::string(60, 'P'), "long"}});
   assert(long_id.empty());
+
+  // A Store install whose list is refused goes by the bare prefix. Its list read, the same choice is its first profile
+  // with data ("Profile0" is there and empty, so not listed), never one of the install beside it.
+  const auto shut = MergeStoreProfiles(Listed(plain_ini), {SourceProfile{"", "Default"}});
+  assert(shut.size() == 2 && shut[1].dir == "store-" && FindListedProfile(shut, "store-") == &shut[1]);
+  const auto open = MergeStoreProfiles(Listed(plain_ini), {SourceProfile{"Profile1", "work"}});
+  assert(FindListedProfile(open, "store-")->dir == "store-Profile1");
+  assert(FindListedProfile(both, "store-Profile1") == &both[2] && FindListedProfile(both, "Profile0") == &both[0]);
+  assert(FindListedProfile(both, "") == &both[0] && FindListedProfile(both, "Profile7") == nullptr);
+  assert(FindListedProfile(plain_only, "store-") == nullptr && FindListedProfile({}, "") == nullptr);
+}
+
+void TestFolderNamedProfiles() {
+  // Without Local State a browser living only in "Profile 1" (its "Default" deleted) must still be found.
+  const std::vector<SourceProfile> all = FolderNamedProfiles();
+  assert(all.front().dir == "Default");
+  assert(std::any_of(all.begin(), all.end(), [](const SourceProfile& p) { return p.dir == "Profile 1"; }));
+  for (const SourceProfile& p : all) assert(IsSafeProfileDir(p.dir) && !p.name.empty());
+}
+
+void TestPresentProfiles() {
+  Json info;
+  info.type = Json::Type::kDict;
+  Json work = info;
+  work.keys = {"name"};
+  work.items = {Str("Work")};
+  Json cache = info, profile = info, state = info;
+  cache.keys = {"Default", "Profile 65"};
+  cache.items = {info, work};
+  profile.keys = {"info_cache"};
+  profile.items = {cache};
+  state.keys = {"profile"};
+  state.items = {profile};
+  // Chrome after 64 profiles came and went: only "Profile 65" is left on disk.
+  const auto only_65 = [](const std::string& dir) { return dir == "Profile 65"; };
+  // Its list unread, the browser is still there, its profile not yet known by any folder.
+  const std::vector<SourceProfile> unread = PresentProfiles(nullptr, true, only_65);
+  assert(unread.size() == 1 && unread[0].dir.empty() && !unread[0].name.empty());
+  // Its list read, the profile is found by its real folder and name.
+  const std::vector<SourceProfile> read = PresentProfiles(&state, false, only_65);
+  assert(read.size() == 1 && read[0].dir == "Profile 65" && read[0].name == "Work");
+  // No list at all, or one read that names nothing with data: the browser is not here.
+  assert(PresentProfiles(nullptr, false, only_65).empty());
+  assert(PresentProfiles(&state, false, [](const std::string&) { return false; }).empty());
+  // A folder the guesses do reach needs no stand-in.
+  const std::vector<SourceProfile> guessed =
+      PresentProfiles(nullptr, true, [](const std::string& dir) { return dir == "Profile 1"; });
+  assert(guessed.size() == 1 && guessed[0].dir == "Profile 1");
+}
+
+void TestAccessPolicy() {
+  // Pane parsing: empty defaults to Safari FDA for legacy UI compatibility; unknown panes rejected.
+  assert(ParseBrowserAccessPane("") == BrowserAccessPane::kAllFiles);
+  assert(ParseBrowserAccessPane("all_files") == BrowserAccessPane::kAllFiles);
+  assert(ParseBrowserAccessPane("files_and_folders") == BrowserAccessPane::kFilesAndFolders);
+  assert(!ParseBrowserAccessPane("other").has_value());
+  assert(std::string_view(kMacFilesAndFoldersUrlPrimary) ==
+         "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders");
+
+  // POSIX raw errno classification (does not merge EAGAIN/EISDIR/EROFS into permission denied).
+  assert(ClassifyPosixFileError(ENOENT) == OpenDbStatus::kMissing);
+  assert(ClassifyPosixFileError(EPERM) == OpenDbStatus::kPermissionDenied);
+  assert(ClassifyPosixFileError(EACCES) == OpenDbStatus::kPermissionDenied);
+  assert(ClassifyPosixFileError(EAGAIN) == OpenDbStatus::kError);
+  assert(ClassifyPosixFileError(EISDIR) == OpenDbStatus::kError);
+  assert(ClassifyPosixFileError(EROFS) == OpenDbStatus::kError);
+  assert(ClassifyPosixFileError(ELOOP) == OpenDbStatus::kError);
+
+  // Windows raw error classification (keeps sharing/lock violations distinct from ACL denial).
+  assert(ClassifyWinFileError(2u) == OpenDbStatus::kMissing);
+  assert(ClassifyWinFileError(3u) == OpenDbStatus::kMissing);
+  assert(ClassifyWinFileError(5u) == OpenDbStatus::kPermissionDenied);
+  assert(ClassifyWinFileError(32u) == OpenDbStatus::kLocked);
+  assert(ClassifyWinFileError(33u) == OpenDbStatus::kLocked);
+  assert(ClassifyWinFileError(87u) == OpenDbStatus::kError);
+
+  // Scan access verdict across macOS Chrome/Safari and Windows/other platforms.
+  assert(AccessStatusString(ClassifyScanAccess({.is_macos = true, .any_permission_denied = true})) ==
+         "app_data_denied");
+  assert(AccessStatusString(ClassifyScanAccess(
+             {.is_macos = true, .is_safari = true, .any_permission_denied = true})) == "fda_required");
+  // Partial readability wins so readable items remain importable.
+  assert(AccessStatusString(ClassifyScanAccess(
+             {.is_macos = true, .any_positive_data = true, .any_permission_denied = true})) == "");
+  assert(AccessStatusString(ClassifyScanAccess(
+             {.is_macos = true, .is_safari = true, .any_positive_data = true, .any_permission_denied = true})) == "");
+  // Non-Safari macOS where another store opened cleanly (even empty) reports neutral permission_denied,
+  // avoiding a false whole-source Files & Folders blame.
+  assert(AccessStatusString(ClassifyScanAccess(
+             {.is_macos = true, .any_store_opened = true, .any_permission_denied = true})) == "permission_denied");
+  // Safari keeps fda_required even when another store returned 0 rows (matching SafariNeedsFullDiskAccess).
+  assert(AccessStatusString(ClassifyScanAccess(
+             {.is_macos = true, .is_safari = true, .any_store_opened = true, .any_permission_denied = true})) ==
+         "fda_required");
+  // Off macOS: lock vs ACL permission denied vs truly empty.
+  assert(AccessStatusString(ClassifyScanAccess({.any_locked = true})) == "source_locked");
+  assert(AccessStatusString(ClassifyScanAccess({.any_permission_denied = true})) == "permission_denied");
+  assert(AccessStatusString(ClassifyScanAccess({.any_permission_denied = true, .any_locked = true})) ==
+         "permission_denied");
+  assert(AccessStatusString(ClassifyScanAccess({.is_macos = true, .any_store_opened = true})) == "");
+  assert(AccessStatusString(ClassifyScanAccess({})) == "");
+}
+
+// The verdict on a look, from what each of its files answered as it was opened.
+std::string_view VerdictOn(bool is_macos, std::initializer_list<OpenDbStatus> answers) {
+  ScanAccessInput access;
+  access.is_macos = is_macos;
+  for (const OpenDbStatus answer : answers) access.Record(answer);
+  return AccessStatusString(ClassifyScanAccess(access));
+}
+
+void TestRecordedAccess() {
+  using enum OpenDbStatus;
+  // macOS keeps a whole app's folder shut: every file there is refused, files that are not there say nothing.
+  assert(VerdictOn(true, {kPermissionDenied, kMissing, kPermissionDenied}) == "app_data_denied");
+  // One that opened, or could not be made sense of, before or after the refused one.
+  assert(VerdictOn(true, {kOk, kPermissionDenied}) == "permission_denied");
+  assert(VerdictOn(true, {kPermissionDenied, kOk}) == "permission_denied");
+  assert(VerdictOn(true, {kPermissionDenied, kError}) == "app_data_denied");
+  // Windows: a running browser holds only some of its files, whichever of them that is.
+  assert(VerdictOn(false, {kOk, kLocked, kMissing}) == "source_locked");
+  assert(VerdictOn(false, {kLocked, kOk}) == "source_locked");
+  assert(VerdictOn(false, {kLocked, kPermissionDenied}) == "permission_denied");
+  // Nothing in the way: an empty browser is empty.
+  assert(VerdictOn(true, {kOk, kMissing, kError}) == "");
+  assert(VerdictOn(false, {}) == "");
+  assert(IsRefused(kPermissionDenied) && IsRefused(kLocked));
+  assert(!IsRefused(kOk) && !IsRefused(kMissing) && !IsRefused(kError));
+}
+
+void TestMacAppName() {
+  // System Settings lists an app's folder by the app's own name, which is not always the short one Zan shows.
+  const std::pair<std::string_view, std::string_view> own[] = {
+      {"chrome", "Google Chrome"},
+      {"chrome-beta", "Google Chrome Beta"},
+      {"chrome-canary", "Google Chrome Canary"},
+      {"brave", "Brave Browser"},
+  };
+  for (const auto& [id, name] : own) assert(MacAppName(*FindSource(id)) == name);
+  for (const BrowserSource& s : kBrowserSources) {
+    if (std::none_of(std::begin(own), std::end(own), [&](const auto& o) { return o.first == s.id; })) {
+      assert(MacAppName(s) == s.name);
+    }
+  }
 }
 
 }  // namespace
@@ -303,6 +452,11 @@ int main() {
   TestParseProfiles();
   TestFilterSelectionForSource();
   TestWinStoreFirefox();
+  TestFolderNamedProfiles();
+  TestPresentProfiles();
+  TestAccessPolicy();
+  TestRecordedAccess();
+  TestMacAppName();
   std::cout << "import_sources_policy_test: ok\n";
   return 0;
 }

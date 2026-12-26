@@ -259,6 +259,10 @@ void TestRead() {
   test(full, true, full, true, 0);
   test(aborted, true, full, false, 0);
   test({false, 0, 11}, true, full, false, 0);  // corrupt
+  // Held by the source browser (its extended codes with it), apart from every other failure.
+  for (int code : {5, 6, 261, 262}) assert((QueryResult{false, 0, code}.Busy()));
+  for (int code : {0, 9, 11, 264, 520}) assert((!QueryResult{false, 0, code}.Busy()));
+  assert(!full.Busy());
   for (int code : {5, 6, 261, 262}) {
     test({false, 0, code}, true, full, true, 1);
     test({false, 0, code}, false, full, false, 1);
