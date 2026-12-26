@@ -261,6 +261,8 @@ struct DrmTabDisplayState {
   DrmContainerBackend backend = DrmContainerBackend::kChromiumNative;
   DrmNavigationState navigation;
   DrmFallbackReason last_fallback_reason = DrmFallbackReason::kNone;
+  bool can_reenter = false;
+  std::string remembered;
 
   bool operator==(const DrmTabDisplayState&) const = default;
 };
@@ -387,6 +389,10 @@ class DrmTabControllerClient {
   // not call the controller.
   virtual void PersistDrmAutoSwitchOnEme() = 0;
   virtual void PersistDrmDenylistDomain(std::string_view domain) = 0;
+  virtual void PersistDrmOnDemandAllowlistDomain(std::string_view) {}
+  virtual void RemoveDrmDenylistDomain(std::string_view) {}
+  virtual void RemoveDrmOnDemandAllowlistDomain(std::string_view) {}
+  virtual void ClearDrmAutoSwitchOnEme() {}
 
   // --- Browser UI (Pion + Invar, through the snapshot) --------------------
   virtual void ShowDrmPrompt(const DrmPromptRequest& request) = 0;
@@ -412,6 +418,7 @@ class DrmTabController final : public DrmContainerHostDelegate {
         is_otr_(is_otr),
         profile_id_(profile_id),
         storage_(ComputeDrmStoragePolicy(is_otr, profile_id)),
+        base_config_(config),
         config_(std::move(config)),
         shown_(shown),
         alive_(std::make_shared<bool>(true)) {}
@@ -548,32 +555,94 @@ class DrmTabController final : public DrmContainerHostDelegate {
   void OnUserSwitchToChromium() { Apply(machine_.OnUserSwitchToChromium()); }
   // Asking for the container takes back the "never for this site" an
   // incognito tab chose, which is in no settings the user could edit: for
-  // the site the tab is on only, and whether or not a container then
-  // starts (on a page of the site that is no film none does, and the
-  // site's films are asked about again). What the Profile's settings
-  // refuse is taken back there.
+  // the site the tab is on, whether or not a container then starts.
+  // Profile-level denylist entries stay enforced until explicitly cleared via
+  // `OnUserForgetChoice()`.
   void OnUserRequestContainer() {
-    std::erase_if(otr_denylist_, [this](const std::string& domain) {
-      if (!DrmHostMatchesDomain(machine_.current_url().host, domain)) {
-        return false;
+    if (is_otr_) {
+      const std::string& host = machine_.current_url().host;
+      if (std::erase_if(otr_denylist_, [&host](const std::string& domain) {
+            return DrmHostMatchesDomain(host, domain);
+          }) > 0) {
+        config_ = base_config_;
+        ApplyOtrOverlays();
       }
-      auto& denied = config_.user_denylist;
-      if (const auto it = std::find(denied.begin(), denied.end(), domain);
-          it != denied.end()) {
-        denied.erase(it);
-      }
-      return true;
-    });
+    }
     Apply(machine_.OnUserRequestContainer(config_));
+  }
+
+  // Scope key for the fallback retry toast: identifies the site or film the
+  // user can re-enter on the current page. Empty when the current page is not
+  // eligible to re-enter. Survives the controller's own post-crash Chromium
+  // reload and same-video timestamp/tracking `replaceState` updates, while
+  // rejecting clicks after navigating away to another video or site.
+  std::string CurrentRetryScopeKey() const {
+    if (!display_.can_reenter) {
+      return {};
+    }
+    if (const DrmRoute route = RouteDrmUrl(machine_.current_url(), config_)) {
+      return route.key;
+    }
+    return ComputeUnlistedDrmAccountingScope(machine_.current_url());
+  }
+
+  bool OnUserRetryFallbackToast(std::string_view expected_scope) {
+    if (expected_scope.empty() || !display_.can_reenter ||
+        CurrentRetryScopeKey() != expected_scope) {
+      return false;
+    }
+    OnUserRequestContainer();
+    return true;
+  }
+
+  // Forgets whatever choice is currently remembered for the tab's page:
+  //   - "never": removes matching domains from denylist and clears `taken_off_`
+  //     for the current route so the page can prompt or re-enter again.
+  //   - "site": removes matching domains from `user_on_demand_allowlist`.
+  //   - "all": clears `auto_switch_on_demand_eme` and any matching site entry
+  //     so one click returns `remembered` to empty.
+  // Never writes to Profile prefs in an OTR tab.
+  void OnUserForgetChoice() {
+    const std::string remembered =
+        DrmRememberedState(machine_.current_url(), config_);
+    if (remembered.empty()) {
+      return;
+    }
+    const std::string& host = machine_.current_url().host;
+    if (remembered == "never") {
+      RemoveMatchingDomains(config_.user_denylist, host,
+                            is_otr_ ? &otr_suppressed_denylist_ : nullptr,
+                            is_otr_ ? nullptr : &remove_denylist_,
+                            is_otr_ ? &otr_denylist_ : &save_denylist_);
+      machine_.ClearTakenOffForCurrentUrl(config_);
+    } else if (remembered == "site") {
+      RemoveMatchingDomains(
+          config_.user_on_demand_allowlist, host,
+          is_otr_ ? &otr_suppressed_on_demand_allowlist_ : nullptr,
+          is_otr_ ? nullptr : &remove_on_demand_allowlist_,
+          is_otr_ ? &otr_on_demand_allowlist_ : &save_on_demand_allowlist_);
+    } else if (remembered == "all") {
+      config_.auto_switch_on_demand_eme = false;
+      if (is_otr_) {
+        otr_auto_switch_override_ = false;
+      } else {
+        save_auto_switch_op_ = AutoSwitchPrefOp::kSetFalse;
+      }
+      RemoveMatchingDomains(
+          config_.user_on_demand_allowlist, host,
+          is_otr_ ? &otr_suppressed_on_demand_allowlist_ : nullptr,
+          is_otr_ ? nullptr : &remove_on_demand_allowlist_,
+          is_otr_ ? &otr_on_demand_allowlist_ : &save_on_demand_allowlist_);
+    }
+    SyncDisplayMetadata();
+    Reconcile();
   }
 
   // The master switch and every other settings change.
   void OnConfigChanged(DrmRoutingConfig config) {
+    base_config_ = config;
     config_ = std::move(config);
-    // What an incognito tab chose is in no settings that come back.
-    config_.auto_switch_on_demand_eme |= otr_auto_switch_;
-    config_.user_denylist.insert(config_.user_denylist.end(),
-                                 otr_denylist_.begin(), otr_denylist_.end());
+    ApplyOtrOverlays();
     Apply(machine_.OnPolicyConfigChanged(config_));
   }
   void OnRuntimeUnavailable() { Apply(machine_.OnRuntimeUnavailable()); }
@@ -661,6 +730,7 @@ class DrmTabController final : public DrmContainerHostDelegate {
     }
     display_.in_container = true;
     display_.activating = false;
+    SyncDisplayMetadata();
     focus_owed_ = shown_ && client_->DrmPageAreaHasKeyboard();
     Reconcile();
   }
@@ -846,8 +916,71 @@ class DrmTabController final : public DrmContainerHostDelegate {
     return kept;
   }
 
+  enum class AutoSwitchPrefOp { kNone, kSetTrue, kSetFalse };
+
+  static void AppendUnique(std::vector<std::string>& list,
+                           const std::string& value) {
+    if (std::find(list.begin(), list.end(), value) == list.end()) {
+      list.push_back(value);
+    }
+  }
+  static bool EraseValue(std::vector<std::string>& list,
+                         const std::string& value) {
+    return std::erase(list, value) > 0;
+  }
+  static void ApplyOtrListOverlay(
+      std::vector<std::string>& target,
+      const std::vector<std::string>& added,
+      const std::vector<std::string>& suppressed) {
+    std::erase_if(target, [&suppressed](const std::string& d) {
+      return std::find(suppressed.begin(), suppressed.end(), d) !=
+             suppressed.end();
+    });
+    for (const std::string& d : added) {
+      AppendUnique(target, d);
+    }
+  }
+  static void RemoveMatchingDomains(
+      std::vector<std::string>& active_list,
+      std::string_view host,
+      std::vector<std::string>* otr_suppressed,
+      std::vector<std::string>* save_remove_list,
+      std::vector<std::string>* companion_add_list) {
+    std::vector<std::string> matched;
+    for (const std::string& d : active_list) {
+      if (DrmHostMatchesDomain(host, d)) {
+        AppendUnique(matched, d);
+      }
+    }
+    if (companion_add_list) {
+      for (const std::string& d : *companion_add_list) {
+        if (DrmHostMatchesDomain(host, d)) {
+          AppendUnique(matched, d);
+        }
+      }
+    }
+    for (const std::string& d : matched) {
+      EraseValue(active_list, d);
+      if (companion_add_list) {
+        EraseValue(*companion_add_list, d);
+      }
+      if (otr_suppressed) {
+        AppendUnique(*otr_suppressed, d);
+      }
+      if (save_remove_list) {
+        AppendUnique(*save_remove_list, d);
+      }
+    }
+  }
+
+  void SyncDisplayMetadata() {
+    display_.can_reenter = machine_.CanReenter(config_);
+    display_.remembered = DrmRememberedState(machine_.current_url(), config_);
+  }
+
   void Apply(const DrmTabAction& action) {
     Take(action);
+    SyncDisplayMetadata();
     Reconcile();
   }
 
@@ -856,12 +989,43 @@ class DrmTabController final : public DrmContainerHostDelegate {
   void Take(const DrmTabAction& action) {
     if (action.persist_auto_switch_eme) {
       config_.auto_switch_on_demand_eme = true;
-      (is_otr_ ? otr_auto_switch_ : save_auto_switch_) = true;
+      if (is_otr_) {
+        otr_auto_switch_override_ = true;
+      } else {
+        save_auto_switch_op_ = AutoSwitchPrefOp::kSetTrue;
+      }
+    }
+    if (!action.add_to_on_demand_allowlist_domain.empty()) {
+      const std::string& d = action.add_to_on_demand_allowlist_domain;
+      AppendUnique(config_.user_on_demand_allowlist, d);
+      const bool had_denied = EraseValue(config_.user_denylist, d);
+      if (is_otr_) {
+        AppendUnique(otr_on_demand_allowlist_, d);
+        EraseValue(otr_suppressed_on_demand_allowlist_, d);
+        EraseValue(otr_denylist_, d);
+        if (had_denied) AppendUnique(otr_suppressed_denylist_, d);
+      } else {
+        AppendUnique(save_on_demand_allowlist_, d);
+        EraseValue(remove_on_demand_allowlist_, d);
+        EraseValue(save_denylist_, d);
+        if (had_denied) AppendUnique(remove_denylist_, d);
+      }
     }
     if (!action.add_to_denylist_domain.empty()) {
-      config_.user_denylist.push_back(action.add_to_denylist_domain);
-      (is_otr_ ? otr_denylist_ : save_denylist_)
-          .push_back(action.add_to_denylist_domain);
+      const std::string& d = action.add_to_denylist_domain;
+      AppendUnique(config_.user_denylist, d);
+      const bool had_allowed = EraseValue(config_.user_on_demand_allowlist, d);
+      if (is_otr_) {
+        AppendUnique(otr_denylist_, d);
+        EraseValue(otr_suppressed_denylist_, d);
+        EraseValue(otr_on_demand_allowlist_, d);
+        if (had_allowed) AppendUnique(otr_suppressed_on_demand_allowlist_, d);
+      } else {
+        AppendUnique(save_denylist_, d);
+        EraseValue(remove_denylist_, d);
+        EraseValue(save_on_demand_allowlist_, d);
+        if (had_allowed) AppendUnique(remove_on_demand_allowlist_, d);
+      }
     }
     switch (action.kind) {
       case DrmTabActionKind::kNone:
@@ -872,6 +1036,9 @@ class DrmTabController final : public DrmContainerHostDelegate {
         return;
       case DrmTabActionKind::kHidePrompt:
         prompt_ = DrmPromptRequest{};
+        if (action.fallback_reason != DrmFallbackReason::kNone) {
+          display_.last_fallback_reason = action.fallback_reason;
+        }
         return;
       case DrmTabActionKind::kActivateContainer:
         ForgetContainer();
@@ -1067,15 +1234,38 @@ class DrmTabController final : public DrmContainerHostDelegate {
   // Asks the browser to save one choice that is not saved yet, if there is
   // one.
   bool SaveAChoice() {
-    if (save_auto_switch_) {
-      save_auto_switch_ = false;
+    if (save_auto_switch_op_ == AutoSwitchPrefOp::kSetTrue) {
+      save_auto_switch_op_ = AutoSwitchPrefOp::kNone;
       client_->PersistDrmAutoSwitchOnEme();
+      return true;
+    }
+    if (save_auto_switch_op_ == AutoSwitchPrefOp::kSetFalse) {
+      save_auto_switch_op_ = AutoSwitchPrefOp::kNone;
+      client_->ClearDrmAutoSwitchOnEme();
       return true;
     }
     if (!save_denylist_.empty()) {
       const std::string domain = std::move(save_denylist_.back());
       save_denylist_.pop_back();
       client_->PersistDrmDenylistDomain(domain);
+      return true;
+    }
+    if (!remove_denylist_.empty()) {
+      const std::string domain = std::move(remove_denylist_.back());
+      remove_denylist_.pop_back();
+      client_->RemoveDrmDenylistDomain(domain);
+      return true;
+    }
+    if (!save_on_demand_allowlist_.empty()) {
+      const std::string domain = std::move(save_on_demand_allowlist_.back());
+      save_on_demand_allowlist_.pop_back();
+      client_->PersistDrmOnDemandAllowlistDomain(domain);
+      return true;
+    }
+    if (!remove_on_demand_allowlist_.empty()) {
+      const std::string domain = std::move(remove_on_demand_allowlist_.back());
+      remove_on_demand_allowlist_.pop_back();
+      client_->RemoveDrmOnDemandAllowlistDomain(domain);
       return true;
     }
     return false;
@@ -1185,12 +1375,27 @@ class DrmTabController final : public DrmContainerHostDelegate {
     client->DeleteDrmContainerHostSoon(std::move(host));
   }
 
+  void ApplyOtrOverlays() {
+    if (!is_otr_) {
+      return;
+    }
+    if (otr_auto_switch_override_.has_value()) {
+      config_.auto_switch_on_demand_eme = *otr_auto_switch_override_;
+    }
+    ApplyOtrListOverlay(config_.user_denylist, otr_denylist_,
+                        otr_suppressed_denylist_);
+    ApplyOtrListOverlay(config_.user_on_demand_allowlist,
+                        otr_on_demand_allowlist_,
+                        otr_suppressed_on_demand_allowlist_);
+  }
+
   // See `DrmTabControllerClient` for who keeps it alive.
   RAW_PTR_EXCLUSION DrmTabControllerClient* const client_;
   DrmTabStateMachine machine_;
   const bool is_otr_;
   const std::string profile_id_;
   const DrmStoragePolicy storage_;
+  DrmRoutingConfig base_config_;
   DrmRoutingConfig config_;
 
   // --- What the tab should be ---------------------------------------------
@@ -1224,11 +1429,17 @@ class DrmTabController final : public DrmContainerHostDelegate {
   bool container_focused_ = false;
   // What the user chose on a prompt and the browser was not yet asked to
   // save.
-  bool save_auto_switch_ = false;
+  AutoSwitchPrefOp save_auto_switch_op_ = AutoSwitchPrefOp::kNone;
   std::vector<std::string> save_denylist_;
+  std::vector<std::string> remove_denylist_;
+  std::vector<std::string> save_on_demand_allowlist_;
+  std::vector<std::string> remove_on_demand_allowlist_;
   // An incognito tab's, kept here for as long as the tab.
-  bool otr_auto_switch_ = false;
+  std::optional<bool> otr_auto_switch_override_;
   std::vector<std::string> otr_denylist_;
+  std::vector<std::string> otr_suppressed_denylist_;
+  std::vector<std::string> otr_on_demand_allowlist_;
+  std::vector<std::string> otr_suppressed_on_demand_allowlist_;
   // What containers' reports changed and the Profile was not yet given.
   DrmUrl write_url_;
   DrmCookieChanges owed_;

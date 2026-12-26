@@ -173,6 +173,28 @@ class ZanInvarLoader {
 """
 
 HARNESS_CC = r"""
+// Include standard headers before simulating Windows min/max macros: libstdc++
+// headers (<functional>, <cmath>, etc.) use unqualified std::max internally.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
 // Simulate Windows SDK min/max macros to ensure production headers never break.
 #define min(a, b) (((a) < (b)) ? (a) : (b))
 #define max(a, b) (((a) > (b)) ? (a) : (b))

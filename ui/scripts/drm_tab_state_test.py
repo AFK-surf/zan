@@ -1455,6 +1455,210 @@ void TestHostContractCompiles() {
         "Bounds are empty by default, square by default, and compare the radius");
 }
 
+void TestUnlistedEmeAndWave4C() {
+  const DrmRoutingConfig cfg = Enabled();
+  const DrmUrl movie = Url("stream.example.com", "/movie/1");
+  const DrmUrl other = Url("stream.example.com", "/other");
+
+  // Unlisted HTTPS site stays in Chromium on commit and cannot re-enter before EME.
+  DrmTabStateMachine tab(DrmPlatform::kWindows, true);
+  check(tab.OnChromiumNavigationCommitted(movie, DrmNavigationSource::kBrowser, cfg)
+            .kind == DrmTabActionKind::kNone,
+        "Unlisted HTTPS site never auto-switches on commit");
+  check(!tab.CanReenter(cfg),
+        "Unlisted HTTPS site has CanReenter=false before EME failure");
+  check(tab.OnUserRequestContainer(cfg).kind == DrmTabActionKind::kNone,
+        "Manual request on unlisted site without EME failure is a no-op");
+
+  // EME failure prompts on unlisted HTTPS site; dismiss records kPromptDismissed + CanReenter.
+  const DrmTabAction prompt = tab.OnEmePlaybackFailure(tab.navigation_serial(), cfg);
+  check(prompt.kind == DrmTabActionKind::kShowPrompt &&
+            prompt.scope.kind == DrmRoute::Kind::kFilm &&
+            prompt.scope.key == "stream.example.com/movie/1",
+        "EME failure on unlisted HTTPS site shows a film-scoped prompt");
+  check(!tab.CanReenter(cfg), "CanReenter is false while prompt is pending");
+  const DrmTabAction dismissed = tab.OnPromptDecision(
+      DrmPromptChoice::kDismissForSession, prompt.prompt_id, cfg);
+  check(dismissed.kind == DrmTabActionKind::kHidePrompt &&
+            dismissed.fallback_reason == DrmFallbackReason::kPromptDismissed &&
+            tab.last_fallback_reason() == DrmFallbackReason::kPromptDismissed,
+        "Dismissing prompt records kPromptDismissed");
+  check(tab.CanReenter(cfg),
+        "After dismissing prompt on unlisted EME film, CanReenter is true");
+
+  // User manually enters container on unlisted film, stays on same path, leaves on other path.
+  const DrmTabAction enter = tab.OnUserRequestContainer(cfg);
+  check(enter.kind == DrmTabActionKind::kActivateContainer &&
+            tab.OnContainerActivated(enter.generation),
+        "User can manually enter container on EME-eligible unlisted page");
+  check(!tab.CanReenter(cfg), "CanReenter is false while in container");
+  const DrmUrl movie_seek = Url("stream.example.com", "/movie/1", "t=90");
+  const DrmUrl movie_hash_seek = {"https://stream.example.com/movie/1#t=90",
+                                  "https", "stream.example.com", "/movie/1", ""};
+  check(tab.OnContainerNavigationCommitted(enter.generation, movie_seek, cfg)
+            .kind == DrmTabActionKind::kNone,
+        "Same unlisted film with ?t=90 seek query stays in container");
+  check(tab.OnContainerNavigationCommitted(enter.generation, movie_hash_seek, cfg)
+            .kind == DrmTabActionKind::kNone,
+        "Same unlisted film with #t=90 timestamp fragment stays in container");
+  check(tab.OnContainerNavigationCommitted(enter.generation, other, cfg).kind ==
+            DrmTabActionKind::kLeaveContainer,
+        "Navigating to another path on unlisted site leaves container");
+  check(!tab.CanReenter(cfg),
+        "Different path without EME failure has CanReenter=false");
+
+  // P1-1 + P1-B: Unlisted same-path different query params are isolated in
+  // accounting (zero intrusion & independent prompts), while in-film query
+  // seek/tracking updates (`?id=1 -> ?id=1&t=10`) preserve pending prompts,
+  // activation, active container, and CanReenter continuity.
+  {
+    DrmTabStateMachine qtab(DrmPlatform::kWindows, true);
+    const DrmUrl play1 = Url("stream.example.com", "/play", "id=1");
+    const DrmUrl play1_seek = Url("stream.example.com", "/play", "id=1&t=10");
+    const DrmUrl play2 = Url("stream.example.com", "/play", "id=2");
+    qtab.OnChromiumNavigationCommitted(play1, DrmNavigationSource::kBrowser, cfg);
+    const DrmTabAction p1 =
+        qtab.OnEmePlaybackFailure(qtab.navigation_serial(), cfg);
+    check(p1.kind == DrmTabActionKind::kShowPrompt,
+          "P1-1: /play?id=1 EME failure prompts");
+    check(qtab.OnChromiumNavigationCommitted(play1_seek,
+                                             DrmNavigationSource::kPage, cfg)
+              .kind == DrmTabActionKind::kNone &&
+              qtab.state() == DrmTabState::kPromptPending,
+          "P1-B: replaceState ?id=1 -> ?id=1&t=10 keeps pending prompt");
+    qtab.OnPromptDecision(DrmPromptChoice::kDismissForSession, p1.prompt_id, cfg);
+    check(qtab.CanReenter(cfg), "P1-1: /play?id=1 can re-enter after dismiss");
+    qtab.OnChromiumNavigationCommitted(play2, DrmNavigationSource::kBrowser, cfg);
+    check(!qtab.CanReenter(cfg),
+          "P1-1: /play?id=2 has CanReenter=false before its own EME failure");
+    const DrmTabAction p2 =
+        qtab.OnEmePlaybackFailure(qtab.navigation_serial(), cfg);
+    check(p2.kind == DrmTabActionKind::kShowPrompt,
+          "P1-1: /play?id=2 EME failure still prompts independently");
+    // Navigating from pending prompt on id=2 back to id=1 hides id=2's prompt.
+    check(qtab.OnChromiumNavigationCommitted(play1, DrmNavigationSource::kBrowser,
+                                             cfg)
+              .kind == DrmTabActionKind::kHidePrompt,
+          "P1-1: navigating from pending prompt ?id=2 to ?id=1 hides prompt");
+    // Activating and in-container continuity across ?id=1 -> ?id=1&t=10.
+    DrmRoutingConfig auto_cfg = cfg;
+    auto_cfg.auto_switch_on_demand_eme = true;
+    DrmTabStateMachine ctab(DrmPlatform::kWindows, true);
+    ctab.OnChromiumNavigationCommitted(play1, DrmNavigationSource::kBrowser,
+                                       auto_cfg);
+    const DrmTabAction act =
+        ctab.OnEmePlaybackFailure(ctab.navigation_serial(), auto_cfg);
+    check(act.kind == DrmTabActionKind::kActivateContainer,
+          "P1-B: auto-switch activates ?id=1");
+    const DrmTabAction act_seek = ctab.OnChromiumNavigationCommitted(
+        play1_seek, DrmNavigationSource::kPage, auto_cfg);
+    check(act_seek.kind == DrmTabActionKind::kActivateContainer &&
+              ctab.state() == DrmTabState::kActivating,
+          "P1-B: replaceState ?id=1&t=10 while activating stays activating");
+    check(ctab.OnContainerActivated(act_seek.generation),
+          "P1-B: activation succeeds after seek replaceState");
+    check(ctab.OnContainerNavigationCommitted(act_seek.generation, play1,
+                                              auto_cfg)
+              .kind == DrmTabActionKind::kNone &&
+              ctab.state() == DrmTabState::kSystemContainer,
+          "P1-B: container query seek stays in container");
+  }
+
+  // N2: Forgetting "never" on a listed kOnDemand site (YouTube) with NO EME
+  // failure must NOT set CanReenter (only kWholeSite dedicated domains get
+  // immediate re-entry without EME failure).
+  {
+    DrmTabStateMachine yt_never(DrmPlatform::kWindows, true);
+    DrmRoutingConfig denied_yt = cfg;
+    denied_yt.user_denylist.push_back("youtube.com");
+    const DrmUrl yt_v = Url("www.youtube.com", "/watch", "v=NOEME");
+    yt_never.OnChromiumNavigationCommitted(yt_v, DrmNavigationSource::kBrowser,
+                                           denied_yt);
+    yt_never.ClearTakenOffForCurrentUrl(cfg);
+    check(!yt_never.CanReenter(cfg),
+          "N2: forgetting 'never' on YouTube without EME failure keeps CanReenter=false");
+  }
+
+  // H3: Stale navigation_serial EME failure must never mark current page re-enterable.
+  {
+    DrmTabStateMachine stale(DrmPlatform::kWindows, true);
+    const DrmUrl p1 = Url("stream.example.com", "/v1");
+    const DrmUrl p2 = Url("stream.example.com", "/v2");
+    stale.OnChromiumNavigationCommitted(p1, DrmNavigationSource::kBrowser, cfg);
+    const uint64_t old_serial = stale.navigation_serial();
+    stale.OnChromiumNavigationCommitted(p2, DrmNavigationSource::kBrowser, cfg);
+    check(stale.OnEmePlaybackFailure(old_serial, cfg).kind ==
+              DrmTabActionKind::kNone,
+          "H3: stale serial EME failure is ignored");
+    check(!stale.CanReenter(cfg),
+          "H3: stale serial EME failure does not set CanReenter on new page");
+  }
+
+  // P2-4: Dedicated streaming site blocked by prefs denylist becomes immediately
+  // re-enterable when "never" is forgotten (no reload dead-end).
+  {
+    DrmTabStateMachine ded(DrmPlatform::kWindows, true);
+    DrmRoutingConfig denied_nf = cfg;
+    denied_nf.user_denylist.push_back("netflix.com");
+    const DrmUrl nf = Url("www.netflix.com", "/watch/1");
+    ded.OnChromiumNavigationCommitted(nf, DrmNavigationSource::kBrowser,
+                                      denied_nf);
+    check(ded.state() == DrmTabState::kChromium && !ded.CanReenter(denied_nf),
+          "P2-4: denylisted Netflix stays in Chromium with CanReenter=false");
+    ded.ClearTakenOffForCurrentUrl(cfg);
+    check(ded.CanReenter(cfg),
+          "P2-4: forgetting prefs denylist on Netflix makes CanReenter=true immediately");
+    check(ded.OnUserRequestContainer(cfg).kind ==
+              DrmTabActionKind::kActivateContainer,
+          "P2-4: user can enter container right after forgetting Netflix never");
+  }
+
+  // kAlwaysForSite returns canonical domain and auto-switches future EME failures on that site.
+  DrmTabStateMachine site_tab(DrmPlatform::kWindows, true);
+  const DrmUrl yt1 = Url("www.youtube.com", "/watch", "v=ONE");
+  const DrmUrl yt2 = Url("music.youtube.com", "/watch", "v=TWO");
+  const DrmUrl yt_home = Url("www.youtube.com", "/");
+  site_tab.OnChromiumNavigationCommitted(yt1, DrmNavigationSource::kBrowser, cfg);
+  const DrmTabAction p_yt =
+      site_tab.OnEmePlaybackFailure(site_tab.navigation_serial(), cfg);
+  const DrmTabAction always_site = site_tab.OnPromptDecision(
+      DrmPromptChoice::kAlwaysForSite, p_yt.prompt_id, cfg);
+  check(always_site.kind == DrmTabActionKind::kActivateContainer &&
+            always_site.add_to_on_demand_allowlist_domain == "youtube.com" &&
+            !always_site.persist_auto_switch_eme,
+        "kAlwaysForSite activates and records canonical youtube.com");
+  DrmRoutingConfig site_cfg = cfg;
+  site_cfg.user_on_demand_allowlist.push_back("youtube.com");
+  site_tab.OnChromiumNavigationCommitted(yt_home, DrmNavigationSource::kBrowser,
+                                         site_cfg);
+  check(site_tab.state() == DrmTabState::kChromium,
+        "user_on_demand_allowlist never auto-switches YouTube home page");
+  site_tab.OnChromiumNavigationCommitted(yt2, DrmNavigationSource::kBrowser,
+                                         site_cfg);
+  check(site_tab.OnEmePlaybackFailure(site_tab.navigation_serial(), site_cfg)
+            .kind == DrmTabActionKind::kActivateContainer,
+        "user_on_demand_allowlist auto-switches on EME failure across subdomains");
+
+  // kNeverForDomain on unlisted site records exact host; ClearTakenOffForCurrentUrl restores re-entry.
+  DrmTabStateMachine deny_tab(DrmPlatform::kWindows, true);
+  deny_tab.OnChromiumNavigationCommitted(movie, DrmNavigationSource::kBrowser, cfg);
+  const DrmTabAction p_unlisted =
+      deny_tab.OnEmePlaybackFailure(deny_tab.navigation_serial(), cfg);
+  const DrmTabAction never = deny_tab.OnPromptDecision(
+      DrmPromptChoice::kNeverForDomain, p_unlisted.prompt_id, cfg);
+  check(never.add_to_denylist_domain == "stream.example.com" &&
+            never.fallback_reason == DrmFallbackReason::kPromptDismissed,
+        "kNeverForDomain on unlisted site records exact host and kPromptDismissed");
+  DrmRoutingConfig denied_cfg = cfg;
+  denied_cfg.user_denylist.push_back("stream.example.com");
+  check(!deny_tab.CanReenter(denied_cfg),
+        "Denylisted site cannot re-enter while denylisted");
+  deny_tab.ClearTakenOffForCurrentUrl(cfg);
+  check(deny_tab.OnEmePlaybackFailure(deny_tab.navigation_serial(), cfg).kind ==
+            DrmTabActionKind::kShowPrompt,
+        "ClearTakenOffForCurrentUrl restores prompting after forgetting never");
+}
+
 }  // namespace
 
 int main() {
@@ -1479,6 +1683,7 @@ int main() {
   TestParkedPageCannotTakeTheContainer();
   TestPromptDoesNotFollowTheTabToAnotherHost();
   TestHostContractCompiles();
+  TestUnlistedEmeAndWave4C();
   std::cout << "DRM_TAB_STATE_PASS checks=" << g_checks << "\n";
   return 0;
 }

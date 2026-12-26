@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "base/callback_list.h"
 #include "base/functional/callback.h"
@@ -100,6 +101,9 @@ class ZanShellView : public views::View,
                        bool notice = false);
   void DismissActionToast();
   void DismissToastIfActionTab(int tab_id);
+  void DismissToastIfActionTabRemoved(int tab_id);
+  void DismissDrmRetryToastIfNotVisible(
+      const std::vector<int>& visible_tab_ids);
   void CopyCurrentUrl(base::OnceCallback<void(bool)> done);
   PopupSurface FlyoutTextureSurface() const;
   bool IsOverlayShowing() const;

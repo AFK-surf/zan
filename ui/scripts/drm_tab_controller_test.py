@@ -409,6 +409,26 @@ class FakeClient final : public DrmTabControllerClient {
     check(saved_domains.back() == domain,
           "What a call was given is still what it was given when it returns");
   }
+  void PersistDrmOnDemandAllowlistDomain(std::string_view domain) override {
+    ++calls;
+    saved_on_demand_domains.push_back(std::string(domain));
+    Out("PersistDrmOnDemandAllowlistDomain");
+  }
+  void RemoveDrmDenylistDomain(std::string_view domain) override {
+    ++calls;
+    removed_denylist_domains.push_back(std::string(domain));
+    Out("RemoveDrmDenylistDomain");
+  }
+  void RemoveDrmOnDemandAllowlistDomain(std::string_view domain) override {
+    ++calls;
+    removed_on_demand_domains.push_back(std::string(domain));
+    Out("RemoveDrmOnDemandAllowlistDomain");
+  }
+  void ClearDrmAutoSwitchOnEme() override {
+    ++calls;
+    ++cleared_auto;
+    Out("ClearDrmAutoSwitchOnEme");
+  }
   void RunDrmHostShortcut(DrmHostShortcut shortcut) override {
     ++calls;
     shortcuts.push_back(shortcut);
@@ -502,6 +522,7 @@ class FakeClient final : public DrmTabControllerClient {
   double tab_zoom = 1.0;
   bool container_focused = false;
   int saved_auto = 0;
+  int cleared_auto = 0;
   // The Profile answers a cookie read inside the call; a test that wants to
   // answer later, or not at all, turns this off and calls `DeliverCookies`.
   bool answer_at_once = true;
@@ -514,6 +535,9 @@ class FakeClient final : public DrmTabControllerClient {
   std::vector<DrmCookieList> deleted;
   bool hosts_report_cookies = true;
   std::vector<std::string> saved_domains;
+  std::vector<std::string> saved_on_demand_domains;
+  std::vector<std::string> removed_denylist_domains;
+  std::vector<std::string> removed_on_demand_domains;
   std::vector<DrmHostShortcut> shortcuts;
   DrmUrl tab_at;
   std::vector<DrmUrl> loaded;
@@ -3450,6 +3474,231 @@ void TestEveryCallOutMayComeBack() {
   }
 }
 
+void TestWave4CRememberAndForget() {
+  const DrmUrl unlisted = Url("stream.example.com", "/watch/7");
+  // 1. Profile + OTR: kAlwaysForSite persists only in Profile, sets remembered="site",
+  //    and OnUserForgetChoice clears it cleanly.
+  for (const bool is_otr : {false, true}) {
+    FakeClient client;
+    auto tab = Tab(client, is_otr);
+    Go(*tab, kFilm);
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    check(client.prompt_shown && !tab->display_state().can_reenter &&
+              tab->display_state().remembered.empty(),
+          "Wave 4C: prompt state has can_reenter=false and empty remembered");
+    check(tab->OnPromptDecision(DrmPromptChoice::kAlwaysForSite,
+                                client.prompt.prompt_id),
+          "Wave 4C: kAlwaysForSite accepted");
+    check(tab->display_state().remembered == "site",
+          "Wave 4C: kAlwaysForSite updates remembered to 'site'");
+    check(client.saved_on_demand_domains.size() == (is_otr ? 0u : 1u) &&
+              (is_otr || client.saved_on_demand_domains.front() == "youtube.com"),
+          "Wave 4C: kAlwaysForSite persists youtube.com in Profile only");
+    if (is_otr) {
+      tab->OnConfigChanged(Enabled());
+      check(tab->display_state().remembered == "site",
+            "Wave 4C: OTR 'site' choice survives OnConfigChanged");
+    }
+    tab->OnUserForgetChoice();
+    check(tab->display_state().remembered.empty(),
+          "Wave 4C: OnUserForgetChoice clears 'site'");
+    check(client.removed_on_demand_domains.size() == (is_otr ? 0u : 1u),
+          "Wave 4C: OnUserForgetChoice removes on-demand allowlist in Profile only");
+    if (is_otr) {
+      DrmRoutingConfig cfg_with_site = Enabled();
+      cfg_with_site.user_on_demand_allowlist.push_back("youtube.com");
+      tab->OnConfigChanged(cfg_with_site);
+      check(tab->display_state().remembered.empty(),
+            "Wave 4C: OTR forgotten 'site' stays suppressed across OnConfigChanged");
+    }
+  }
+
+  // 2. Forget "never" restores can_reenter and removes denylist in Profile; zero writes in OTR.
+  for (const bool is_otr : {false, true}) {
+    FakeClient client;
+    auto tab = Tab(client, is_otr);
+    Go(*tab, unlisted);
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    check(client.prompt_shown, "Wave 4C: unlisted HTTPS EME failure shows prompt");
+    tab->OnPromptDecision(DrmPromptChoice::kNeverForDomain,
+                          client.prompt.prompt_id);
+    check(tab->display_state().remembered == "never" &&
+              !tab->display_state().can_reenter &&
+              tab->display_state().last_fallback_reason ==
+                  DrmFallbackReason::kPromptDismissed,
+          "Wave 4C: kNeverForDomain sets remembered='never', can_reenter=false, kPromptDismissed");
+    check(client.saved_domains.size() == (is_otr ? 0u : 1u) &&
+              (is_otr || client.saved_domains.front() == "stream.example.com"),
+          "Wave 4C: unlisted kNeverForDomain persists exact host in Profile only");
+    tab->OnUserForgetChoice();
+    check(tab->display_state().remembered.empty() &&
+              tab->display_state().can_reenter,
+          "Wave 4C: forgetting 'never' clears remembered and restores can_reenter");
+    check(client.removed_denylist_domains.size() == (is_otr ? 0u : 1u),
+          "Wave 4C: forgetting 'never' removes denylist in Profile only");
+  }
+
+  // 3. Forget "all" clears auto_switch_on_demand_eme (Profile writes pref; OTR stays local).
+  for (const bool is_otr : {false, true}) {
+    FakeClient client;
+    auto tab = Tab(client, is_otr);
+    Go(*tab, kFilm);
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    tab->OnPromptDecision(DrmPromptChoice::kAutoSwitchProtectedFilms,
+                          client.prompt.prompt_id);
+    check(tab->display_state().remembered == "all",
+          "Wave 4C: auto_switch reports remembered='all'");
+    tab->OnUserForgetChoice();
+    check(tab->display_state().remembered.empty(),
+          "Wave 4C: forgetting 'all' clears remembered");
+    check(client.cleared_auto == (is_otr ? 0 : 1),
+          "Wave 4C: forgetting 'all' calls ClearDrmAutoSwitchOnEme in Profile only");
+  }
+
+  // 4. H12/H13: OTR forgetting Profile-level 'never' or 'all' survives
+  //    subsequent OnConfigChanged(profile_cfg) without writing Profile prefs.
+  {
+    FakeClient client;
+    DrmRoutingConfig base_cfg = Enabled();
+    base_cfg.user_denylist.push_back("stream.example.com");
+    auto tab = Tab(client, /*is_otr=*/true, base_cfg);
+    Go(*tab, unlisted);
+    check(tab->display_state().remembered == "never",
+          "H12: OTR tab inherits Profile denylist 'never'");
+    tab->OnUserForgetChoice();
+    check(tab->display_state().remembered.empty() &&
+              client.removed_denylist_domains.empty(),
+          "H12: OTR forget suppresses denylist locally without Profile write");
+    tab->OnConfigChanged(base_cfg);
+    check(tab->display_state().remembered.empty(),
+          "H12: Profile config reload does not resurrect OTR-forgotten 'never'");
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    check(client.prompt_shown,
+          "H12: OTR tab can still prompt after config reload");
+  }
+  {
+    FakeClient client;
+    DrmRoutingConfig base_cfg = Enabled();
+    base_cfg.auto_switch_on_demand_eme = true;
+    auto tab = Tab(client, /*is_otr=*/true, base_cfg);
+    Go(*tab, kFilm);
+    check(tab->display_state().remembered == "all",
+          "H13: OTR tab inherits Profile 'all'");
+    tab->OnUserForgetChoice();
+    check(tab->display_state().remembered.empty() && client.cleared_auto == 0,
+          "H13: OTR forget overrides 'all' locally without Profile write");
+    tab->OnConfigChanged(base_cfg);
+    check(tab->display_state().remembered.empty(),
+          "H13: Profile config reload does not resurrect OTR-forgotten 'all'");
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    check(client.prompt_shown && !tab->has_host(),
+          "H13: OTR tab prompts instead of auto-switching after config reload");
+  }
+
+  // 5. P2-4: Dedicated streaming site (Netflix) blocked by Profile denylist
+  //    becomes immediately re-enterable on OnUserForgetChoice without reload.
+  {
+    FakeClient client;
+    DrmRoutingConfig base_cfg = Enabled();
+    base_cfg.user_denylist.push_back("netflix.com");
+    auto tab = Tab(client, /*is_otr=*/false, base_cfg);
+    Go(*tab, kNetflix);
+    check(tab->state() == DrmTabState::kChromium &&
+              tab->display_state().remembered == "never" &&
+              !tab->display_state().can_reenter,
+          "P2-4: denylisted Netflix starts in Chromium with can_reenter=false");
+    tab->OnUserForgetChoice();
+    check(tab->display_state().remembered.empty() &&
+              tab->display_state().can_reenter,
+          "P2-4: forgetting Netflix never makes can_reenter=true immediately");
+    tab->OnUserRequestContainer();
+    check(tab->state() == DrmTabState::kActivating && tab->has_host(),
+          "P2-4: OnUserRequestContainer activates Netflix immediately");
+  }
+
+  // 6. H18: Forgetting "all" when a site is also in user_on_demand_allowlist
+  //    clears BOTH global auto-switch AND the matching site entry so remembered
+  //    returns immediately to empty.
+  {
+    FakeClient client;
+    DrmRoutingConfig both_cfg = Enabled();
+    both_cfg.auto_switch_on_demand_eme = true;
+    both_cfg.user_on_demand_allowlist.push_back("youtube.com");
+    auto tab = Tab(client, /*is_otr=*/false, both_cfg);
+    Go(*tab, kFilm);
+    check(tab->display_state().remembered == "all",
+          "H18: global + site allowlist reports remembered='all'");
+    tab->OnUserForgetChoice();
+    check(tab->display_state().remembered.empty() &&
+              client.cleared_auto == 1 &&
+              client.removed_on_demand_domains.size() == 1 &&
+              client.removed_on_demand_domains.front() ==
+                  "youtube.com",
+          "H18: forgetting 'all' clears both global auto-switch and per-site entry");
+  }
+
+  // 7. P1-A: Fallback retry toast binds to CurrentRetryScopeKey(), surviving
+  //    post-crash Chromium reload (Case T) and same-film replaceState seek
+  //    (Case U), while rejecting clicks after navigating to another film
+  //    (Case V) or empty scope.
+  {
+    // Case T: Container crashes -> controller reloads Chromium (bumping serial)
+    // -> Retry still activates the same film.
+    FakeClient client;
+    auto tab = Tab(client);
+    Go(*tab, kFilm);
+    tab->OnEmePlaybackFailure(tab->navigation_serial());
+    tab->OnPromptDecision(DrmPromptChoice::kThisFilmOnly,
+                          client.prompt.prompt_id);
+    client.DeliverCookies(0, {});
+    client.host()->FireActivated();
+    check(tab->state() == DrmTabState::kSystemContainer,
+          "P1-A Case T: film is active in container");
+    client.host()->FireCrashed();
+    const std::string crash_scope = tab->CurrentRetryScopeKey();
+    check(!crash_scope.empty() && tab->display_state().can_reenter &&
+              !client.loaded.empty(),
+          "P1-A Case T: crash produces non-empty retry scope and reloads Chromium");
+    // Simulate Chromium committing the controller's own post-crash reload.
+    tab->OnChromiumNavigationCommitted(client.loaded.back(),
+                                       DrmNavigationSource::kLeavingLoad);
+    check(tab->OnUserRetryFallbackToast(crash_scope) &&
+              tab->state() == DrmTabState::kActivating && tab->has_host(),
+          "P1-A Case T: Retry succeeds after post-crash Chromium reload");
+    check(!tab->OnUserRetryFallbackToast(""),
+          "P1-A: empty expected_scope is always rejected");
+
+    // Case U: Activation fails -> page replaceState adds &t=10s -> Retry still works.
+    FakeClient u_client;
+    auto utab = Tab(u_client);
+    const DrmUrl play1 = Url("stream.example.com", "/play", "id=1");
+    const DrmUrl play1_seek = Url("stream.example.com", "/play", "id=1&t=10");
+    const DrmUrl play2 = Url("stream.example.com", "/play", "id=2");
+    Go(*utab, play1);
+    utab->OnEmePlaybackFailure(utab->navigation_serial());
+    utab->OnPromptDecision(DrmPromptChoice::kThisFilmOnly,
+                           u_client.prompt.prompt_id);
+    u_client.DeliverCookies(0, {});
+    u_client.host()->FireActivationFailed("timeout");
+    const std::string fail_scope = utab->CurrentRetryScopeKey();
+    check(fail_scope == "stream.example.com/play?id=1",
+          "P1-A Case U: activation failure captures unlisted retry scope");
+    utab->OnChromiumNavigationCommitted(play1_seek, DrmNavigationSource::kPage);
+    check(utab->OnUserRetryFallbackToast(fail_scope) &&
+              utab->state() == DrmTabState::kActivating && utab->has_host(),
+          "P1-A Case U: Retry succeeds after same-film replaceState ?id=1&t=10");
+
+    // Case V: Activation fails on play1 -> user navigates to play2 -> stale Retry is a no-op.
+    u_client.DeliverCookies(1, {});
+    u_client.host()->FireActivationFailed("timeout-2");
+    const std::string stale_scope = utab->CurrentRetryScopeKey();
+    Go(*utab, play2);
+    check(!utab->OnUserRetryFallbackToast(stale_scope) &&
+              utab->state() == DrmTabState::kChromium && !utab->has_host(),
+          "P1-A Case V: stale Retry after navigating to another film is ignored");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3495,6 +3744,7 @@ int main() {
   TestEachActivationStartsClean();
   TestInterruptedActionsSettle();
   TestEveryCallOutMayComeBack();
+  TestWave4CRememberAndForget();
   std::cout << "DRM_TAB_CONTROLLER_PASS checks=" << g_checks << "\n";
   return 0;
 }

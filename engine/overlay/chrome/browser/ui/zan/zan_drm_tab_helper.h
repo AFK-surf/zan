@@ -14,6 +14,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/timer/timer.h"
+#include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_drm_eme_policy.h"
@@ -44,6 +45,8 @@ inline constexpr char kDrmTabAutoDedicatedPref[] =
 inline constexpr char kDrmTabAutoEmePref[] =
     "zan.mixed_drm_tab.auto_switch_on_eme";
 inline constexpr char kDrmTabAllowlistPref[] = "zan.mixed_drm_tab.allowlist";
+inline constexpr char kDrmTabOnDemandAllowlistPref[] =
+    "zan.mixed_drm_tab.on_demand_allowlist";
 inline constexpr char kDrmTabDenylistPref[] = "zan.mixed_drm_tab.denylist";
 inline constexpr char kDrmTabSwitch[] = "zan-mixed-drm-tab";
 
@@ -51,6 +54,7 @@ void RegisterDrmTabProfilePrefs(PrefRegistrySimple* registry);
 bool IsDrmTabEnabled(Profile* profile);
 bool IsSystemDrmAvailable();
 DrmRoutingConfig DrmRoutingConfigFromPrefs(Profile* profile);
+base::DictValue BuildDrmSnapshotDict(const DrmDisplaySnapshot& snap);
 #if BUILDFLAG(IS_MAC)
 void* DrmMacNativeViewHandle(gfx::NativeView view);
 #endif
@@ -122,6 +126,15 @@ class ZanDrmTabHelper final
   void OnUserRequestContainer() {
     if (controller_) controller_->OnUserRequestContainer();
   }
+  std::string CurrentRetryScopeKey() const {
+    return controller_ ? controller_->CurrentRetryScopeKey() : std::string();
+  }
+  bool OnUserRetryFallbackToast(std::string_view expected_scope) {
+    return controller_ && controller_->OnUserRetryFallbackToast(expected_scope);
+  }
+  void OnUserForgetChoice() {
+    if (controller_) controller_->OnUserForgetChoice();
+  }
   void NotifyRuntimeUnavailable();
   const DrmDisplaySnapshot& snapshot() const { return snapshot_; }
   base::WeakPtr<ZanDrmTabHelper> GetWeakPtr() {
@@ -139,6 +152,11 @@ class ZanDrmTabHelper final
       base::RepeatingCallback<void(content::WebContents*, DrmHostShortcut)>;
   void SetShortcutHandler(ShortcutCallback h) {
     on_shortcut_ = std::move(h);
+  }
+  using FallbackToastCallback =
+      base::RepeatingCallback<void(content::WebContents*, DrmFallbackReason)>;
+  void SetFallbackToastHandler(FallbackToastCallback h) {
+    on_fallback_toast_ = std::move(h);
   }
 
   // content::WebContentsObserver:
@@ -174,6 +192,10 @@ class ZanDrmTabHelper final
   int64_t NowUnixSec() override;
   void PersistDrmAutoSwitchOnEme() override;
   void PersistDrmDenylistDomain(std::string_view domain) override;
+  void PersistDrmOnDemandAllowlistDomain(std::string_view domain) override;
+  void RemoveDrmDenylistDomain(std::string_view domain) override;
+  void RemoveDrmOnDemandAllowlistDomain(std::string_view domain) override;
+  void ClearDrmAutoSwitchOnEme() override;
   void ShowDrmPrompt(const DrmPromptRequest& request) override;
   void HideDrmPrompt() override;
   void OnDrmDisplayStateChanged() override;
@@ -209,6 +231,7 @@ class ZanDrmTabHelper final
   base::RepeatingTimer cookie_writeback_timer_;
   base::RepeatingClosure on_display_changed_;
   ShortcutCallback on_shortcut_;
+  FallbackToastCallback on_fallback_toast_;
   std::unique_ptr<DrmTabController> controller_;
   base::WeakPtrFactory<ZanDrmTabHelper> weak_factory_{this};
   WEB_CONTENTS_USER_DATA_KEY_DECL();
@@ -227,8 +250,11 @@ class ZanDrmTabStripObserver final : public TabStripModelObserver {
       const TabStripSelectionChange& selection) override;
   void OnSplitTabChanged(const SplitTabChange& change) override;
   void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
-  void SetCallbacks(base::RepeatingClosure on_display_changed,
-                    ZanDrmTabHelper::ShortcutCallback on_shortcut);
+  void SetCallbacks(
+      base::RepeatingClosure on_display_changed,
+      ZanDrmTabHelper::ShortcutCallback on_shortcut,
+      ZanDrmTabHelper::FallbackToastCallback on_fallback_toast =
+          ZanDrmTabHelper::FallbackToastCallback());
  private:
   void AttachIfEnabled(content::WebContents* contents, bool active_in_strip);
   void ApplyCallbacksToHelper(ZanDrmTabHelper* helper);
@@ -236,13 +262,16 @@ class ZanDrmTabStripObserver final : public TabStripModelObserver {
   raw_ptr<TabStripModel> model_ = nullptr;
   base::RepeatingClosure on_display_changed_;
   ZanDrmTabHelper::ShortcutCallback on_shortcut_;
+  ZanDrmTabHelper::FallbackToastCallback on_fallback_toast_;
   std::vector<base::WeakPtr<ZanDrmTabHelper>> visible_helpers_;
 };
 
 void SetDrmTabStripCallbacks(
     TabStripModel* model,
     base::RepeatingClosure on_display_changed,
-    ZanDrmTabHelper::ShortcutCallback on_shortcut);
+    ZanDrmTabHelper::ShortcutCallback on_shortcut,
+    ZanDrmTabHelper::FallbackToastCallback on_fallback_toast =
+        ZanDrmTabHelper::FallbackToastCallback());
 
 }  // namespace zan
 

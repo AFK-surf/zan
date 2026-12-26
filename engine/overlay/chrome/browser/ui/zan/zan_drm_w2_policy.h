@@ -50,6 +50,9 @@ inline std::optional<DrmPromptChoice> ParseDrmPromptChoice(
   if (raw == "this_film_only" || raw == "thisFilmOnly") {
     return DrmPromptChoice::kThisFilmOnly;
   }
+  if (raw == "always_for_site" || raw == "alwaysForSite") {
+    return DrmPromptChoice::kAlwaysForSite;
+  }
   if (raw == "auto_switch" || raw == "autoSwitchProtectedFilms") {
     return DrmPromptChoice::kAutoSwitchProtectedFilms;
   }

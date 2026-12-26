@@ -89,6 +89,8 @@ int main() {
   constexpr auto id = "abcdefghijklmnopabcdefghijklmnop";
   assert(route("focusAddressBar", 4, box) == kAddress);
   assert(route("openSiteControls", 4, box) == kSite);
+  assert(route("openDrmCard", 4, box) == kDrmCard);
+  assert(!route("openDrmCard"));
   assert(route("openExtensionsMenu", 4, box) == kExtensions);
   assert(route("openAppMenu", 4, box) == kAppMenu);
   assert(route("activateExtension", 5, box, id) == kExtension);

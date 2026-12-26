@@ -79,17 +79,16 @@ DrmTabStripObservers() {
       observers;
   return *observers;
 }
-std::vector<ZanDrmTabHelper*>& LiveDrmTabHelpers() {
-  static base::NoDestructor<std::vector<ZanDrmTabHelper*>> helpers;
+std::vector<base::WeakPtr<ZanDrmTabHelper>>& LiveDrmTabHelpers() {
+  static base::NoDestructor<std::vector<base::WeakPtr<ZanDrmTabHelper>>> helpers;
   return *helpers;
 }
 void BroadcastRuntimeUnavailable() {
-  std::vector<base::WeakPtr<ZanDrmTabHelper>> targets;
   auto& live = LiveDrmTabHelpers();
-  targets.reserve(live.size());
-  for (ZanDrmTabHelper* helper : live) {
-    if (helper) targets.push_back(helper->GetWeakPtr());
-  }
+  std::erase_if(live, [](const base::WeakPtr<ZanDrmTabHelper>& p) {
+    return !p;
+  });
+  const std::vector<base::WeakPtr<ZanDrmTabHelper>> targets = live;
   for (const auto& weak : targets) {
     if (weak) weak->NotifyRuntimeUnavailable();
   }
@@ -218,6 +217,32 @@ void AppendCanonicalDomains(const PrefService* prefs,
       out.push_back(item.GetString());
   }
 }
+void AddPrefDomain(PrefService* prefs,
+                   const char* pref_name,
+                   std::string_view domain) {
+  if (!prefs || !prefs->FindPreference(pref_name) ||
+      !IsCanonicalDrmDomain(domain)) {
+    return;
+  }
+  ScopedListPrefUpdate update(prefs, pref_name);
+  const std::string entry(domain);
+  for (const base::Value& existing : *update) {
+    if (existing.is_string() && existing.GetString() == entry) return;
+  }
+  update->Append(entry);
+}
+void RemovePrefDomain(PrefService* prefs,
+                      const char* pref_name,
+                      std::string_view domain) {
+  if (!prefs || !prefs->FindPreference(pref_name) ||
+      !IsCanonicalDrmDomain(domain)) {
+    return;
+  }
+  ScopedListPrefUpdate update(prefs, pref_name);
+  update->EraseIf([domain](const base::Value& item) {
+    return item.is_string() && item.GetString() == domain;
+  });
+}
 
 class DrmNavigationThrottle final : public content::NavigationThrottle {
  public:
@@ -261,6 +286,7 @@ void RegisterDrmTabProfilePrefs(PrefRegistrySimple* registry) {
   registry->RegisterBooleanPref(kDrmTabAutoDedicatedPref, true);
   registry->RegisterBooleanPref(kDrmTabAutoEmePref, false);
   registry->RegisterListPref(kDrmTabAllowlistPref);
+  registry->RegisterListPref(kDrmTabOnDemandAllowlistPref);
   registry->RegisterListPref(kDrmTabDenylistPref);
 }
 bool IsDrmTabEnabled(Profile* profile) {
@@ -297,8 +323,29 @@ DrmRoutingConfig DrmRoutingConfigFromPrefs(Profile* profile) {
   if (prefs->FindPreference(kDrmTabAutoEmePref))
     cfg.auto_switch_on_demand_eme = prefs->GetBoolean(kDrmTabAutoEmePref);
   AppendCanonicalDomains(prefs, kDrmTabAllowlistPref, cfg.user_allowlist);
+  AppendCanonicalDomains(prefs, kDrmTabOnDemandAllowlistPref,
+                         cfg.user_on_demand_allowlist);
   AppendCanonicalDomains(prefs, kDrmTabDenylistPref, cfg.user_denylist);
   return cfg;
+}
+base::DictValue BuildDrmSnapshotDict(const DrmDisplaySnapshot& snap) {
+  base::DictValue d;
+  d.Set("activating", snap.activating);
+  d.Set("inContainer", snap.in_container);
+  d.Set("backend", snap.backend);
+  d.Set("fallbackReason", snap.fallback_reason);
+  d.Set("canReenter", snap.can_reenter);
+  if (!snap.remembered.empty()) {
+    d.Set("remembered", snap.remembered);
+  }
+  if (snap.has_prompt) {
+    base::DictValue prompt;
+    prompt.Set("id", static_cast<double>(snap.prompt_id));
+    prompt.Set("backend", snap.prompt_backend);
+    prompt.Set("url", snap.prompt_url);
+    d.Set("prompt", std::move(prompt));
+  }
+  return d;
 }
 const DrmTabCounters& GetDrmTabCounters() { return GlobalCounters(); }
 WEB_CONTENTS_USER_DATA_KEY_IMPL(ZanDrmTabHelper);
@@ -318,7 +365,7 @@ ZanDrmTabHelper::ZanDrmTabHelper(content::WebContents* contents)
           GurlToDrmUrl(contents->GetLastCommittedURL()))) {
   ++GlobalCounters().helpers_created;
   ++GlobalCounters().helpers_alive;
-  LiveDrmTabHelpers().push_back(this);
+  LiveDrmTabHelpers().push_back(weak_factory_.GetWeakPtr());
   Profile* profile = ProfileFor(contents);
   const bool is_otr = !profile || profile->IsOffTheRecord();
   const std::string raw_key =
@@ -345,6 +392,7 @@ ZanDrmTabHelper::ZanDrmTabHelper(content::WebContents* contents)
                                     base::Unretained(this));
       for (const char* pref : {kDrmTabEnabledPref, kDrmTabAutoDedicatedPref,
                                kDrmTabAutoEmePref, kDrmTabAllowlistPref,
+                               kDrmTabOnDemandAllowlistPref,
                                kDrmTabDenylistPref}) {
         if (prefs->FindPreference(pref)) pref_registrar_.Add(pref, cb);
       }
@@ -360,7 +408,10 @@ ZanDrmTabHelper::~ZanDrmTabHelper() {
   activation_timer_.Stop();
   cookie_writeback_timer_.Stop();
   controller_.reset();
-  std::erase(LiveDrmTabHelpers(), this);
+  std::erase_if(LiveDrmTabHelpers(),
+                [this](const base::WeakPtr<ZanDrmTabHelper>& p) {
+                  return !p || p.get() == this;
+                });
   if (GlobalCounters().helpers_alive > 0) --GlobalCounters().helpers_alive;
 }
 void ZanDrmTabHelper::SyncZoomFromWebContents() {
@@ -772,12 +823,35 @@ void ZanDrmTabHelper::PersistDrmDenylistDomain(std::string_view domain) {
   if (!IsCanonicalDrmDomain(domain)) return;
   Profile* profile = WritableProfile(web_contents());
   PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
-  if (!prefs || !prefs->FindPreference(kDrmTabDenylistPref)) return;
-  ScopedListPrefUpdate update(prefs, kDrmTabDenylistPref);
-  const std::string entry(domain);
-  for (const base::Value& existing : *update)
-    if (existing.is_string() && existing.GetString() == entry) return;
-  update->Append(entry);
+  RemovePrefDomain(prefs, kDrmTabOnDemandAllowlistPref, domain);
+  AddPrefDomain(prefs, kDrmTabDenylistPref, domain);
+}
+void ZanDrmTabHelper::PersistDrmOnDemandAllowlistDomain(
+    std::string_view domain) {
+  if (!IsCanonicalDrmDomain(domain)) return;
+  Profile* profile = WritableProfile(web_contents());
+  PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+  RemovePrefDomain(prefs, kDrmTabDenylistPref, domain);
+  AddPrefDomain(prefs, kDrmTabOnDemandAllowlistPref, domain);
+}
+void ZanDrmTabHelper::RemoveDrmDenylistDomain(std::string_view domain) {
+  if (!IsCanonicalDrmDomain(domain)) return;
+  Profile* profile = WritableProfile(web_contents());
+  PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+  RemovePrefDomain(prefs, kDrmTabDenylistPref, domain);
+}
+void ZanDrmTabHelper::RemoveDrmOnDemandAllowlistDomain(
+    std::string_view domain) {
+  if (!IsCanonicalDrmDomain(domain)) return;
+  Profile* profile = WritableProfile(web_contents());
+  PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+  RemovePrefDomain(prefs, kDrmTabOnDemandAllowlistPref, domain);
+}
+void ZanDrmTabHelper::ClearDrmAutoSwitchOnEme() {
+  Profile* profile = WritableProfile(web_contents());
+  PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+  if (prefs && prefs->FindPreference(kDrmTabAutoEmePref))
+    prefs->SetBoolean(kDrmTabAutoEmePref, false);
 }
 void ZanDrmTabHelper::ShowDrmPrompt(const DrmPromptRequest& request) {
   ++counters_.prompts_shown;
@@ -806,8 +880,12 @@ void ZanDrmTabHelper::OnPeriodicCookieWritebackTick() {
 }
 void ZanDrmTabHelper::RefreshSnapshot() {
   if (!controller_) return;
-  snapshot_ =
-      BuildDrmDisplaySnapshot(controller_->display_state(), active_prompt_);
+  const bool was_active_or_activating =
+      snapshot_.in_container || snapshot_.activating;
+  const DrmTabDisplayState& display = controller_->display_state();
+  snapshot_ = BuildDrmDisplaySnapshot(display, active_prompt_);
+  const bool now_active_or_activating =
+      snapshot_.in_container || snapshot_.activating;
   if (snapshot_.in_container && controller_->NeedsPeriodicCookieWriteback()) {
     if (!cookie_writeback_timer_.IsRunning()) {
       cookie_writeback_timer_.Start(
@@ -817,7 +895,15 @@ void ZanDrmTabHelper::RefreshSnapshot() {
   } else {
     cookie_writeback_timer_.Stop();
   }
+  const bool should_toast = ShouldEmitDrmFallbackToast(
+      was_active_or_activating, now_active_or_activating,
+      display.last_fallback_reason);
+  const DrmFallbackReason toast_reason = display.last_fallback_reason;
+  auto weak = weak_factory_.GetWeakPtr();
   if (on_display_changed_) on_display_changed_.Run();
+  if (weak && should_toast && on_fallback_toast_) {
+    on_fallback_toast_.Run(web_contents(), toast_reason);
+  }
 }
 void MaybeAddDrmNavigationThrottle(
     content::NavigationThrottleRegistry& registry) {
@@ -920,12 +1006,15 @@ void ZanDrmTabStripObserver::ApplyCallbacksToHelper(ZanDrmTabHelper* helper) {
   if (!helper) return;
   helper->SetDisplayStateChangedCallback(on_display_changed_);
   helper->SetShortcutHandler(on_shortcut_);
+  helper->SetFallbackToastHandler(on_fallback_toast_);
 }
 void ZanDrmTabStripObserver::SetCallbacks(
     base::RepeatingClosure on_display_changed,
-    ZanDrmTabHelper::ShortcutCallback on_shortcut) {
+    ZanDrmTabHelper::ShortcutCallback on_shortcut,
+    ZanDrmTabHelper::FallbackToastCallback on_fallback_toast) {
   on_display_changed_ = std::move(on_display_changed);
   on_shortcut_ = std::move(on_shortcut);
+  on_fallback_toast_ = std::move(on_fallback_toast);
   if (!model_) return;
   for (int i = 0; i < model_->count(); ++i) {
     if (auto* wc = model_->GetWebContentsAt(i)) {
@@ -936,16 +1025,19 @@ void ZanDrmTabStripObserver::SetCallbacks(
 void SetDrmTabStripCallbacks(
     TabStripModel* model,
     base::RepeatingClosure on_display_changed,
-    ZanDrmTabHelper::ShortcutCallback on_shortcut) {
+    ZanDrmTabHelper::ShortcutCallback on_shortcut,
+    ZanDrmTabHelper::FallbackToastCallback on_fallback_toast) {
   if (!model) return;
-  const bool has_callbacks =
-      static_cast<bool>(on_display_changed) || static_cast<bool>(on_shortcut);
+  const bool has_callbacks = static_cast<bool>(on_display_changed) ||
+                             static_cast<bool>(on_shortcut) ||
+                             static_cast<bool>(on_fallback_toast);
   if (has_callbacks) EnsureDrmTabStripObserver(model);
   auto& observers = DrmTabStripObservers();
   auto it = observers.find(model);
   if (it != observers.end() && it->second) {
     it->second->SetCallbacks(std::move(on_display_changed),
-                             std::move(on_shortcut));
+                             std::move(on_shortcut),
+                             std::move(on_fallback_toast));
   }
 }
 void ZanDrmTabStripObserver::AttachIfEnabled(content::WebContents* contents,
@@ -1015,6 +1107,7 @@ void ZanDrmTabStripObserver::OnTabStripModelChanged(
     if (auto* h = old_wc ? ZanDrmTabHelper::FromWebContents(old_wc) : nullptr) {
       h->SetDisplayStateChangedCallback(base::RepeatingClosure());
       h->SetShortcutHandler(ZanDrmTabHelper::ShortcutCallback());
+      h->SetFallbackToastHandler(ZanDrmTabHelper::FallbackToastCallback());
     }
   } else if (type == TabStripModelChange::kRemoved) {
     for (const auto& r : change.GetRemove()->contents) {
@@ -1023,6 +1116,7 @@ void ZanDrmTabStripObserver::OnTabStripModelChanged(
                                : nullptr) {
         h->SetDisplayStateChangedCallback(base::RepeatingClosure());
         h->SetShortcutHandler(ZanDrmTabHelper::ShortcutCallback());
+        h->SetFallbackToastHandler(ZanDrmTabHelper::FallbackToastCallback());
         if (r.remove_reason == TabRemovedReason::kInsertedIntoOtherTabStrip ||
             r.remove_reason == TabRemovedReason::kInsertedIntoSidePanel) {
           h->OnDetachingFromWindow();

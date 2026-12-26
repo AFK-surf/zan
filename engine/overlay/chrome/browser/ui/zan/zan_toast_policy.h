@@ -20,12 +20,17 @@ inline constexpr int kZanToastMinWidthDip = 140;
 inline constexpr int kZanToastMaxWidthDip = 460;
 inline constexpr int kZanToastDurationMs = 2000;
 inline constexpr int kZanToastActionDurationMs = 3000;
+inline constexpr int kZanToastDrmRetryDurationMs = 6000;
 // The action of a toast that says how to undo what was done: its trailing check
 // is an Undo button.
 inline constexpr char kZanToastUndoAction[] = "undo";
+// Action for a Mixed DRM Tab failure/crash toast: its trailing control is a
+// Retry button that calls `OnUserRequestContainer()`.
+inline constexpr char kZanToastDrmRetryAction[] = "drmRetry";
 // Its width, where the check and the other actions' buttons are 28 DIP
 // (`TOAST_UNDO_W` in toast_view.pion).
 inline constexpr int kZanToastUndoButtonWidthDip = 54;
+inline constexpr int kZanToastDrmRetryButtonWidthDip = 54;
 inline constexpr std::string_view kZanBackgroundTabToastMessage =
     "New background tab opened!";
 
@@ -143,8 +148,12 @@ inline ToastColors ComputeToastColors(std::optional<uint32_t> space_frame_argb) 
 // avoiding Chromium Views text measurement on the host side.
 inline int EstimateToastPillWidthDip(std::string_view message,
                                      std::string_view action_kind = {}) {
-  int text_w =
-      action_kind == kZanToastUndoAction ? kZanToastUndoButtonWidthDip - 28 : 0;
+  int text_w = 0;
+  if (action_kind == kZanToastUndoAction) {
+    text_w = kZanToastUndoButtonWidthDip - 28;
+  } else if (action_kind == kZanToastDrmRetryAction) {
+    text_w = kZanToastDrmRetryButtonWidthDip - 28;
+  }
   for (size_t i = 0; i < message.size();) {
     const unsigned char c = static_cast<unsigned char>(message[i]);
     if (c < 0x80u) {
@@ -463,11 +472,31 @@ inline int ToastDurationMs(bool has_action) {
   return has_action ? kZanToastActionDurationMs : kZanToastDurationMs;
 }
 
+inline int ToastDurationMsForAction(std::string_view action_kind) {
+  if (action_kind == kZanToastDrmRetryAction) {
+    return kZanToastDrmRetryDurationMs;
+  }
+  return ToastDurationMs(!action_kind.empty());
+}
+
+inline std::string FormatDrmFallbackToast(bool is_crash) {
+  return is_crash ? "System Playback stopped. Using standard mode."
+                  : "System Playback failed. Using standard mode.";
+}
+
 inline bool ShouldDismissBackgroundTabToastOnActivate(
     std::optional<int> toast_tab_id,
     int newly_active_tab_id) {
   return toast_tab_id.has_value() && newly_active_tab_id > 0 &&
          *toast_tab_id == newly_active_tab_id;
+}
+
+inline bool ShouldDismissDrmRetryToastWhenNotVisible(
+    std::string_view action_kind,
+    std::optional<int> toast_tab_id,
+    bool tab_still_visible) {
+  return action_kind == kZanToastDrmRetryAction &&
+         toast_tab_id.has_value() && *toast_tab_id > 0 && !tab_still_visible;
 }
 
 inline bool ShouldDismissBackgroundTabToastOnRemove(

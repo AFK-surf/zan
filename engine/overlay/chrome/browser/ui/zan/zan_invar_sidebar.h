@@ -77,6 +77,7 @@ enum class ToolbarIntent;
 class ZanArcImport;
 class ZanBoostManager;
 class ZanDownloadObserver;
+enum class DrmFallbackReason;
 enum class DrmHostShortcut;
 class ZanDownloadFlightWidget;
 class ZanDragCardWidget;
@@ -1108,6 +1109,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void HandleDrmDisplayStateChanged();
   void HandleDrmHostShortcut(content::WebContents* source_wc,
                              DrmHostShortcut shortcut);
+  void HandleDrmFallbackToast(content::WebContents* source_wc,
+                              DrmFallbackReason reason);
   base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{this};
 };
 

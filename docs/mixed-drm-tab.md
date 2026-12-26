@@ -32,12 +32,13 @@ macOS and Windows are equal first-class platforms: both implement the same `DrmC
 1. **Dedicated streaming sites (`kDedicatedStreaming`)** switch as a whole site.  
    Default set: `netflix.com`, `disneyplus.com`, `primevideo.com`, `tv.apple.com`, `max.com`, `hbomax.com`, `hulu.com`, `paramountplus.com`, `peacocktv.com`.
    - Settings: the master switch (`enabled`), `auto_switch_dedicated_domains`, a user allowlist, and a user denylist that wins over every list.
-2. **On-demand sites (`kOnDemandEmeOnly`)** stay in Chromium, with extensions, and switch one film at a time.
+2. **On-demand sites (`kOnDemandEmeOnly`) and unlisted HTTPS pages** stay in Chromium, with extensions, and switch one film/page at a time.
    - `youtube.com` (all subdomains) and `youtu.be`: never a whole-site switch, not even through the user allowlist.
    - `spotify.com` and `tidal.com`: Chromium's own L3 already plays them (PDR-009), so they are not in the dedicated set; a user may allowlist them.
-   - Only an actual EME playback failure on a film opens a lightweight **Pion + Invar** prompt: **This video only**, **Auto-switch protected videos**, **Dismiss**, **Never for this site**.
-   - A page of such a site that is not a film (the home page, a search) routes nowhere, like a page of any ordinary site.
-   - The container then holds that film only (`ComputeProtectedMediaScope`): seeking keeps it, the home page or another video returns the tab to Chromium.
+   - Unlisted HTTPS pages (neither dedicated nor denylisted) also stay in Chromium on normal browsing (zero intrusion), and become eligible for a single-page film scope (`host + path + query`, plus SPA `#/...` hash route if present) only after a real EME playback failure.
+   - Only an actual EME playback failure opens a lightweight **Pion + Invar** prompt with five choices: **This video only** (`this_film_only`), **Always on this site** (`always_for_site`, persisted in `zan.mixed_drm_tab.on_demand_allowlist`), **Always for all sites** (`auto_switch`, persisted in `zan.mixed_drm_tab.auto_switch_on_eme` and covering both built-in on-demand and unlisted HTTPS EME failures), **Not now / Dismiss** (`dismiss`), and **Never on this site** (`never_for_domain`, persisted in `zan.mixed_drm_tab.denylist`). Any remembered choice (`site`, `all`, or `never`) can be cleared via `drmForgetChoice` (in Incognito/OTR, forgetting is tab-local only and never writes Profile prefs).
+   - A page of a built-in on-demand site that is not a film (YouTube home, search) routes nowhere, like an ordinary site without EME failure.
+   - The container then holds that film/page scope only (`ComputeProtectedMediaScope`): seeking inside the film keeps it, navigating to another video or page returns the tab to Chromium.
 
 ## 4. Single-Tab State Machine
 

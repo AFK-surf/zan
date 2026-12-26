@@ -417,6 +417,8 @@ class ZanToastWidget {{
   void Dismiss();
   void DismissActionToast();
   void DismissIfActionTab(int tab_id);
+  void DismissIfActionTabRemoved(int tab_id);
+  void DismissDrmRetryIfTabNotIn(const std::vector<int>& visible_tab_ids);
   void OnWidgetDestroying(views::Widget* widget);
   void Click() {{ OnInvokeJsonThunk(this, 1, "toastAction", 11, "{{}}", 2); }}
   ~ZanToastWidget() {{ Dismiss(); }}

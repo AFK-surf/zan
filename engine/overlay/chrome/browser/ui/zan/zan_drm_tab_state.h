@@ -59,6 +59,7 @@ inline constexpr int kDrmContainerLeftByItselfLimit = 3;
 
 enum class DrmPromptChoice {
   kThisFilmOnly,
+  kAlwaysForSite,
   kAutoSwitchProtectedFilms,
   kDismissForSession,
   kNeverForDomain,
@@ -76,6 +77,7 @@ enum class DrmFallbackReason {
   kPolicyDisabled,
   kPlatformUnsupported,
   kTabClosed,
+  kPromptDismissed,
 };
 
 enum class DrmTabActionKind {
@@ -105,10 +107,12 @@ struct DrmTabAction {
   bool load_in_chromium = false;
   bool persist_auto_switch_eme = false;
   // The list entry the tab was asked about ("youtube.com", which is each of
-  // its hosts), not the host it was on. The caller puts it on the denylist
-  // it holds in memory before returning to the event loop (persisting may
-  // follow later).
+  // its hosts), not the host it was on (or the exact canonical host for an
+  // unlisted HTTPS site). The caller puts it on the denylist or on-demand
+  // allowlist it holds in memory before returning to the event loop
+  // (persisting may follow later).
   std::string add_to_denylist_domain;
+  std::string add_to_on_demand_allowlist_domain;
 };
 
 // Who navigated Chromium's page. While a container shows, that page is parked
@@ -149,6 +153,46 @@ class DrmTabStateMachine {
   bool StaysInContainer(const DrmUrl& url,
                         const DrmRoutingConfig& config) const {
     return static_cast<bool>(Admit(Cause::kStay, url, config));
+  }
+
+  // Whether the user can re-enter the system container on the current page
+  // right now (e.g. after switching back, dismissing a prompt, a container
+  // failure/crash, or forgetting "never" on a page where EME already failed).
+  // Always false on an untouched Chromium page (including normal YouTube videos
+  // with no EME failure) so everyday browsing shows zero badge and makes zero
+  // display-change callbacks.
+  bool CanReenter(const DrmRoutingConfig& config) const {
+    if (state_ != DrmTabState::kChromium) {
+      return false;
+    }
+    const DrmRoute route = Admit(Cause::kUserRequested, current_url_, config);
+    if (!route) {
+      return false;
+    }
+    const DrmRoute acct = AccountingRoute(current_url_, route, config);
+    return taken_off_.count(acct) > 0 ||
+           eme_eligible_scopes_.count(acct) > 0 ||
+           reenter_eligible_scopes_.count(acct) > 0;
+  }
+
+  // Clears `taken_off_` for the route matching `current_url_` (called when the
+  // user explicitly forgets a "never" choice so the site can prompt/re-enter).
+  // For dedicated whole-site routes that were previously blocked via prefs
+  // (never entered `taken_off_`), marks the route re-enterable so the user can
+  // immediately switch into System Playback without reloading.
+  void ClearTakenOffForCurrentUrl(const DrmRoutingConfig& config) {
+    if (const DrmRoute route = RouteDrmUrl(current_url_, config)) {
+      taken_off_.erase(route);
+      left_by_itself_.erase(route);
+      if (route.kind == DrmRoute::Kind::kWholeSite) {
+        reenter_eligible_scopes_.insert(route);
+      }
+    }
+    if (const DrmRoute unlisted = RouteUnlistedDrmEmeUrl(current_url_, config)) {
+      const DrmRoute acct = AccountingRoute(current_url_, unlisted, config);
+      taken_off_.erase(acct);
+      left_by_itself_.erase(acct);
+    }
   }
 
   // Chromium's own page committed a main-frame navigation (same-document
@@ -211,12 +255,14 @@ class DrmTabStateMachine {
     const bool stays = StaysInContainer(url, config);
     current_url_ = url;
     if (stays) {
+      active_accounting_key_ = AccountingRoute(url, active_scope_, config);
       return DrmTabAction{};
     }
-    if (++left_by_itself_[active_scope_] < kDrmContainerLeftByItselfLimit) {
+    if (++left_by_itself_[active_accounting_key_] <
+        kDrmContainerLeftByItselfLimit) {
       return Leave(DrmFallbackReason::kNavigatedAway, true);
     }
-    taken_off_.insert(active_scope_);
+    taken_off_.insert(active_accounting_key_);
     return Leave(DrmFallbackReason::kContainerKeptLeaving, true);
   }
 
@@ -228,17 +274,30 @@ class DrmTabStateMachine {
     if (state_ != DrmTabState::kChromium) {
       return DrmTabAction{};
     }
+    if (navigation_serial != 0 && navigation_serial == eme_serial_ &&
+        current_url_.is_https() && IsCanonicalDrmDomain(current_url_.host)) {
+      if (const DrmRoute route = RouteDrmUrl(current_url_, config)) {
+        eme_eligible_scopes_.insert(route);
+      } else if (std::string unlisted_acct =
+                     ComputeUnlistedDrmAccountingScope(current_url_);
+                 !unlisted_acct.empty()) {
+        eme_eligible_scopes_.insert(
+            DrmRoute{DrmRoute::Kind::kFilm, std::move(unlisted_acct)});
+      }
+    }
     const DrmRoute scope =
         Admit(Cause::kEmeFailed, current_url_, config, navigation_serial);
     if (!scope) {
       return DrmTabAction{};
     }
-    if (config.auto_switch_on_demand_eme) {
+    if (config.auto_switch_on_demand_eme ||
+        DrmMatchingDomain(current_url_.host, config.user_on_demand_allowlist)) {
       return BeginActivation(scope, config);
     }
     state_ = DrmTabState::kPromptPending;
     prompt_id_ = ++last_prompt_id_;
     prompt_scope_ = scope;
+    prompt_accounting_key_ = AccountingRoute(current_url_, scope, config);
     DrmTabAction action = Simple(DrmTabActionKind::kShowPrompt);
     action.backend = Backend(config);
     action.prompt_id = prompt_id_;
@@ -253,26 +312,33 @@ class DrmTabStateMachine {
     if (state_ != DrmTabState::kPromptPending || prompt_id != prompt_id_) {
       return DrmTabAction{};
     }
-    const DrmRoute asked = prompt_scope_;
+    const DrmRoute asked_acct = prompt_accounting_key_;
     const DrmRoute scope = Admit(Cause::kPromptAccepted, current_url_, config);
     DrmTabAction action = HidePrompt();
     switch (choice) {
       case DrmPromptChoice::kThisFilmOnly:
+      case DrmPromptChoice::kAlwaysForSite:
       case DrmPromptChoice::kAutoSwitchProtectedFilms:
         if (!scope) {
           return action;
         }
-        left_by_itself_.erase(scope);
+        left_by_itself_.erase(AccountingRoute(current_url_, scope, config));
         action = BeginActivation(scope, config);
         action.persist_auto_switch_eme =
             choice == DrmPromptChoice::kAutoSwitchProtectedFilms;
+        if (choice == DrmPromptChoice::kAlwaysForSite) {
+          action.add_to_on_demand_allowlist_domain =
+              DrmSiteDomainForUrl(current_url_, config);
+        }
         return action;
       case DrmPromptChoice::kNeverForDomain:
         action.add_to_denylist_domain =
-            MatchDrmRule(current_url_, config).domain;
+            DrmSiteDomainForUrl(current_url_, config);
         [[fallthrough]];
       case DrmPromptChoice::kDismissForSession:
-        taken_off_.insert(asked);
+        taken_off_.insert(asked_acct);
+        last_fallback_reason_ = DrmFallbackReason::kPromptDismissed;
+        action.fallback_reason = DrmFallbackReason::kPromptDismissed;
         return action;
     }
     return action;
@@ -306,7 +372,7 @@ class DrmTabStateMachine {
 
   DrmTabAction OnUserSwitchToChromium() {
     if (state_ == DrmTabState::kPromptPending) {
-      taken_off_.insert(prompt_scope_);
+      taken_off_.insert(prompt_accounting_key_);
       return HidePrompt();
     }
     return HasContainer() ? TakeOff(DrmFallbackReason::kUserRequested)
@@ -320,8 +386,9 @@ class DrmTabStateMachine {
     if (HasContainer() || !scope) {
       return DrmTabAction{};
     }
-    taken_off_.erase(scope);
-    left_by_itself_.erase(scope);
+    const DrmRoute acct = AccountingRoute(current_url_, scope, config);
+    taken_off_.erase(acct);
+    left_by_itself_.erase(acct);
     return BeginActivation(scope, config);
   }
 
@@ -392,13 +459,40 @@ class DrmTabStateMachine {
   //      user's explicit request puts it back;
   //   3. a playback failure comes from the document Chromium is showing.
   // Only then does what the cause itself needs count.
+  DrmRoute AccountingRoute(const DrmUrl& url,
+                           const DrmRoute& route,
+                           const DrmRoutingConfig& config) const {
+    if (RouteDrmUrl(url, config)) {
+      return route;
+    }
+    std::string unlisted = ComputeUnlistedDrmAccountingScope(url);
+    return unlisted.empty() ? route
+                            : DrmRoute{DrmRoute::Kind::kFilm, std::move(unlisted)};
+  }
+
   DrmRoute Admit(Cause cause,
                  const DrmUrl& url,
                  const DrmRoutingConfig& config,
                  uint64_t eme_serial = 0) const {
-    const DrmRoute route = RouteDrmUrl(url, config);
+    DrmRoute route = RouteDrmUrl(url, config);
+    DrmRoute acct = route;
+    if (!route && cause != Cause::kSiteCommitted) {
+      if (DrmRoute unlisted = RouteUnlistedDrmEmeUrl(url, config)) {
+        const DrmRoute unlisted_acct = AccountingRoute(url, unlisted, config);
+        if (cause == Cause::kEmeFailed ||
+            eme_eligible_scopes_.count(unlisted_acct) > 0 ||
+            (cause == Cause::kUserRequested &&
+             taken_off_.count(unlisted_acct) > 0) ||
+            (cause == Cause::kStay && unlisted == active_scope_) ||
+            (cause == Cause::kPromptAccepted && unlisted == prompt_scope_ &&
+             unlisted_acct == prompt_accounting_key_)) {
+          route = std::move(unlisted);
+          acct = unlisted_acct;
+        }
+      }
+    }
     if (Backend(config) == DrmContainerBackend::kChromiumNative || !route ||
-        (cause != Cause::kUserRequested && taken_off_.count(route) > 0) ||
+        (cause != Cause::kUserRequested && taken_off_.count(acct) > 0) ||
         (cause == Cause::kEmeFailed &&
          (eme_serial == 0 || eme_serial != eme_serial_))) {
       return {};
@@ -411,7 +505,7 @@ class DrmTabStateMachine {
         break;
       case Cause::kPromptAccepted:
         admitted = state_ == DrmTabState::kPromptPending &&
-                   route == prompt_scope_;
+                   route == prompt_scope_ && acct == prompt_accounting_key_;
         break;
       case Cause::kStay:
         admitted = HasContainer() && Backend(config) == active_backend_ &&
@@ -434,6 +528,7 @@ class DrmTabStateMachine {
   DrmTabAction HidePrompt() {
     prompt_id_ = 0;
     prompt_scope_ = {};
+    prompt_accounting_key_ = {};
     if (state_ != DrmTabState::kPromptPending) {
       return DrmTabAction{};
     }
@@ -447,6 +542,7 @@ class DrmTabStateMachine {
     ++generation_;
     state_ = DrmTabState::kActivating;
     active_backend_ = Backend(config);
+    active_accounting_key_ = AccountingRoute(current_url_, scope, config);
     active_scope_ = std::move(scope);
     last_fallback_reason_ = DrmFallbackReason::kNone;
     DrmTabAction action = Simple(DrmTabActionKind::kActivateContainer);
@@ -467,6 +563,7 @@ class DrmTabStateMachine {
     state_ = DrmTabState::kChromium;
     active_backend_ = DrmContainerBackend::kChromiumNative;
     active_scope_ = {};
+    active_accounting_key_ = {};
     last_fallback_reason_ = reason;
     DrmTabAction action = Simple(DrmTabActionKind::kLeaveContainer);
     action.target_url = current_url_;
@@ -477,7 +574,7 @@ class DrmTabStateMachine {
 
   // Chromium's page is where the tab is until the container has had one.
   DrmTabAction TakeOff(DrmFallbackReason reason) {
-    taken_off_.insert(active_scope_);
+    taken_off_.insert(active_accounting_key_);
     return Leave(reason, state_ == DrmTabState::kSystemContainer);
   }
 
@@ -504,8 +601,17 @@ class DrmTabStateMachine {
   DrmUrl current_url_;
   // What the container the tab has is for; `kReject` without one.
   DrmRoute active_scope_;
+  DrmRoute active_accounting_key_;
   DrmRoute prompt_scope_;
+  DrmRoute prompt_accounting_key_;
   std::set<DrmRoute> taken_off_;
+  // Unlisted HTTPS film scopes where EME playback actually failed in this tab,
+  // enabling prompt acceptance, stay, and manual re-entry without widening
+  // `kSiteCommitted` or non-EME pages.
+  std::set<DrmRoute> eme_eligible_scopes_;
+  // Dedicated whole-site routes whose "never" denylist was explicitly forgotten
+  // on the current tab so the user can immediately re-enter without reloading.
+  std::set<DrmRoute> reenter_eligible_scopes_;
   // How many times in a row the tab's container for a site or film left it
   // by its own page's navigation; see `kDrmContainerLeftByItselfLimit`.
   std::map<DrmRoute, int> left_by_itself_;
