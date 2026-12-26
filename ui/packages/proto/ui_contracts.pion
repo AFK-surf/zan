@@ -11,6 +11,10 @@ pub let SETTINGS_SIDEBAR_W_MAX : Double = 480.0
 /// view, fullscreen, or right/rail sidebars).
 pub let SNAP_KEY_TRAILING_SEAM_INSET : String = "trailingSeamInset"
 pub let SNAP_KEY_LEADING_SEAM_INSET : String = "leadingSeamInset"
+/// Snapshot JSON key carrying how many extra DIPs the host widens a floating in-place sidebar surface
+/// horizontally on its page-facing side only (top, bottom, and the window-facing side are 0; surface y
+/// and height stay unchanged; PDR-011; 0 when unexpanded).
+pub let SNAP_KEY_SHADOW_ROOM : String = "shadowRoom"
 
 pub let SPLIT_RATIO_DEFAULT : Double = 0.5
 pub let TAB_DROP_TODAY : String = "today"

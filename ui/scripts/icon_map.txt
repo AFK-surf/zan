@@ -71,6 +71,7 @@ picture-in-picture  IconPictureInPicture          outlined
 pin                 IconPin                       outlined
 plus                IconPlusLarge                 outlined
 printer             IconPrinter                   outlined
+puzzle              IconPuzzle                    outlined
 refresh             IconArrowRotateClockwise      outlined
 search              IconMagnifyingGlass           outlined
 settings            IconSettingsGear1             outlined
