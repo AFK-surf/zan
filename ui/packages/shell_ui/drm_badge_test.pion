@@ -96,7 +96,7 @@ test "drm_badge lifecycle: 0px empty, smooth 220ms pill, reduced_motion 0 cycles
     let want_accent = lg::surface_for(dark).accent | 0xFFL
     let mut prompt_dot_nodes = 0
     for d in t.drawn() {
-      if d.ground == want_accent && d.w <= 8.0 && d.h <= 8.0 && d.w >= 4.0 {
+      if d.ground == want_accent && d.w <= 10.0 && d.h <= 10.0 && d.w >= 4.0 {
         prompt_dot_nodes += 1
       }
     }
@@ -181,7 +181,7 @@ test "drm_badge lifecycle: 0px empty, smooth 220ms pill, reduced_motion 0 cycles
     debug_assert(offer_line_nodes == 1, "offer must draw outlined glyph (dark=\{dark}, got \{offer_line_nodes})")
     let mut offer_dot_nodes = 0
     for d in t.drawn() {
-      if d.ground == want_accent && d.w <= 8.0 && d.h <= 8.0 && d.w >= 4.0 {
+      if d.ground == want_accent && d.w <= 10.0 && d.h <= 10.0 && d.w >= 4.0 {
         offer_dot_nodes += 1
       }
     }

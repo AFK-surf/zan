@@ -1,0 +1,775 @@
+///| Mixed DRM Tab ("System Playback") floating card (`zan_shell/src/drm_card.pion`).
+///| Single-layer native card anchored to the System Playback badge across all four chrome locations:
+///| - Sidebar / Collapsed Icon Rail: native `popupV1` window (`build_drm_card_popup`) with inline fallback (`build_drm_card_panel`).
+///| - Top Toolbar / Split Header: overlay host (`intent == "drmCard"`, `scope == "active"` or `"<tabId>"`).
+///|
+///| Two modes from one reactive state (`DrmBadgeState`):
+///| - Prompt card (340pt wide): when `prompt_id > 0` (3-segment Remember radiogroup + dynamic hint + Secondary/Primary actions).
+///| - Info card (280pt wide): when `prompt_id <= 0` (`"playing"`, `"activating"`, or `"offer"` after fallback/dismiss).
+
+import "headless"
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+pub let DRM_PROMPT_CARD_W : Double = 340.0
+pub let DRM_INFO_CARD_W : Double = 280.0
+pub let DRM_CARD_R : Double = 12.0
+let DRM_CARD_PAD : Double = 14.0
+
+///| Resolves `(drm_state, tab_url, optional_tab_id)` for a card target (`"active"` or `"<tabId>"`).
+pub fn drm_card_resolve(store : SidebarStore, target : String) -> (shell_ui::DrmBadgeState, String, Option[Int]) {
+  if target == "" || target == "active" {
+    return (store.active_drm.get(), store.active_url.get(), None)
+  }
+  match parse_tab_id_str(target) {
+    Some(tid) =>
+      match store.tab_signals.get(tid) {
+        Some(sig) => {
+          let t = sig.get()
+          (t.drm, t.url, Some(tid))
+        }
+        None => (shell_ui::DrmBadgeState::empty(), "", Some(tid))
+      }
+    None => (store.active_drm.get(), store.active_url.get(), None)
+  }
+}
+
+fn drm_card_base_w_live(store : SidebarStore, target : String) -> Double {
+  let (drm, _, _) = drm_card_resolve(store, target)
+  if drm.prompt_id > 0 { DRM_PROMPT_CARD_W } else { DRM_INFO_CARD_W }
+}
+
+pub fn drm_card_width_for(store : SidebarStore, target : String) -> Int {
+  signals::untracked(fn() { drm_card_base_w_live(store, target) }).to_int()
+}
+
+fn drm_card_host_label(drm : shell_ui::DrmBadgeState, tab_url : String) -> String {
+  let raw = if drm.prompt_url != "" { drm.prompt_url } else { tab_url }
+  match zan_site_of(raw) {
+    Some((_, host, _)) if host != "" => host
+    _ => "this site"
+  }
+}
+
+fn drm_card_os_label(drm : shell_ui::DrmBadgeState) -> String {
+  if drm.backend == "webkit-fairplay" || drm.backend == "wkwebview" {
+    "macOS"
+  } else if drm.backend == "webview2" {
+    "Windows"
+  } else if proto::keys_are_macos(ui::platform()) {
+    "macOS"
+  } else {
+    "Windows"
+  }
+}
+
+fn drm_json_tab_only(tab_id : Option[Int]) -> String {
+  match tab_id {
+    Some(tid) => "{\"tabId\":" + tid.to_string() + "}"
+    None => "{}"
+  }
+}
+
+fn drm_json_prompt_decision(prompt_id : Int, choice : String, tab_id : Option[Int]) -> String {
+  let sb = StringBuilder()
+  jw_field(sb, "promptId", prompt_id)
+  jw_field(sb, "choice", choice)
+  if tab_id is Some(tid) {
+    jw_field(sb, "tabId", tid)
+  }
+  jw_end(sb)
+}
+
+fn drm_card_panel_width(root : view::View, store : SidebarStore, target : String, own_window : Bool, held : Bool) -> Double {
+  let base_w = drm_card_base_w_live(store, target)
+  if own_window || held {
+    return base_w
+  }
+  let avail = store.sidebar_content_w(root) - 16.0
+  if avail > 0.0 && avail < base_w { avail.max(200.0) } else { base_w }
+}
+
+///| Toggles the System Playback card from a sidebar / rail badge trigger.
+fn drm_card_toggle(
+  root : view::View,
+  store : SidebarStore,
+  opener : signals::Ref[Option[(view::NodeId, Bool)]],
+  target : String,
+  button : view::View,
+  keys : Bool,
+) -> Unit {
+  let eff_target = if target == "" { "active" } else { target }
+  let (drm, _, _) = signals::untracked(fn() { drm_card_resolve(store, eff_target) })
+  if !shell_ui::drm_badge_visible(drm) {
+    return
+  }
+  opener.v = Some((button.id(), keys))
+  if store.snapshot.untracked().popup_capable {
+    if store.context_menu_kind.untracked() == "drmCard" && store.context_menu_target_id.untracked() == eff_target {
+      store.close_context_menu()
+      return
+    }
+    store.extensions_menu_open.set(false)
+    store.drm_card_open.set(false)
+    store.library_open.set(false)
+    zan_close_inline_creators(store)
+    boost_close(store)
+    let (bx, by, _, bh) = button.placed_window_now()
+    store.context_menu_anchor_x.set(bx)
+    store.context_menu_anchor_y.set(by + bh)
+    store.select_context_menu("drmCard", eff_target)
+    store.begin_popup("drmCard", eff_target, button, root, bx, by + bh, keys)
+    return
+  }
+  let is_same = store.drm_card_open.untracked() && store.drm_card_target.untracked() == eff_target
+  if is_same {
+    view::transition(fn() { store.drm_card_open.set(false) })
+  } else {
+    store.extensions_menu_open.set(false)
+    store.library_open.set(false)
+    zan_close_inline_creators(store)
+    store.close_context_menu()
+    boost_close(store)
+    store.drm_card_target.set(eff_target)
+    store.drm_card_open.set(true)
+  }
+}
+
+///| Auto-opens the Prompt Card non-modally without stealing keyboard focus.
+fn drm_card_open_prompt(
+  root : view::View,
+  store : SidebarStore,
+  opener : signals::Ref[Option[(view::NodeId, Bool)]],
+  target : String,
+  anchor_view : view::View,
+) -> Unit {
+  let eff_target = if target == "" { "active" } else { target }
+  opener.v = Some((anchor_view.id(), false))
+  if store.snapshot.untracked().popup_capable {
+    if store.context_menu_kind.untracked() == "drmCard" && store.context_menu_target_id.untracked() == eff_target {
+      return
+    }
+    store.extensions_menu_open.set(false)
+    store.drm_card_open.set(false)
+    store.library_open.set(false)
+    zan_close_inline_creators(store)
+    boost_close(store)
+    let (bx, by, _, bh) = anchor_view.placed_window_now()
+    store.context_menu_anchor_x.set(bx)
+    store.context_menu_anchor_y.set(by + bh)
+    store.select_context_menu("drmCard", eff_target)
+    store.begin_popup("drmCard", eff_target, anchor_view, root, bx, by + bh, false)
+    return
+  }
+  store.extensions_menu_open.set(false)
+  store.library_open.set(false)
+  zan_close_inline_creators(store)
+  store.close_context_menu()
+  boost_close(store)
+  store.drm_card_target.set(eff_target)
+  store.drm_card_open.set(true)
+}
+
+///| Escape handler for System Playback card: sends `dismiss` when a prompt is pending, then closes.
+pub fn drm_card_escape(store : SidebarStore, target : String, dismiss : (Bool) -> Unit) -> Unit {
+  let (drm, _, tab_id) = signals::untracked(fn() { drm_card_resolve(store, target) })
+  if drm.prompt_id > 0 {
+    (store.invoke)("drmPromptDecision", drm_json_prompt_decision(drm.prompt_id, "dismiss", tab_id))
+  }
+  dismiss(true)
+}
+
+fn drm_card_secondary_btn(
+  parent : view::View,
+  label : () -> String,
+  run : () -> Unit,
+  dark_by~ : () -> Bool,
+  grow~ : Bool = true,
+) -> view::View {
+  headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b
+      .height(32.0)
+      .padding((10.0, 0.0, 10.0, 0.0))
+      .radius(8.0)
+      .center()
+      .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })
+      .ring_inset(true)
+      .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+    if grow {
+      let _ = b.grow(1.0)
+    } else {
+      let _ = b.rigid()
+    }
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    let _ = <ui::Text
+      in={b}
+      size={13.0}
+      weight={500}
+      lines={1}
+      color_by=>{shell_ui::shell_frame_ink(dark_by())}
+      text_by=>{label()}
+    />
+  })
+}
+
+fn drm_card_primary_btn(
+  parent : view::View,
+  label : () -> String,
+  run : () -> Unit,
+  dark_by~ : () -> Bool,
+  grow~ : Bool = true,
+) -> view::View {
+  headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b
+      .height(32.0)
+      .padding((12.0, 0.0, 12.0, 0.0))
+      .radius(8.0)
+      .center()
+      .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })
+      .ring_inset(true)
+      .ground(fn() {
+        let d = dark_by()
+        let base = if d { 0xF0F1F3FFL } else { 0x1C1E21FFL }
+        let hover = if d { 0xFFFFFFFFL } else { 0x33363BFFL }
+        shell_ui::shell_mix(base, hover, hover_t())
+      })
+    if grow {
+      let _ = b.grow(1.0)
+    } else {
+      let _ = b.rigid()
+    }
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    let _ = <ui::Text
+      in={b}
+      size={13.0}
+      weight={500}
+      lines={1}
+      color_by=>{if dark_by() { 0x16171AFFL } else { 0xFFFFFFFFL }}
+      text_by=>{label()}
+    />
+  })
+}
+
+fn drm_info_copy(drm : shell_ui::DrmBadgeState) -> (String, String) {
+  let vis = shell_ui::drm_badge_visual(drm)
+  if vis == "playing" {
+    ("Using System Playback", drm_card_os_label(drm) + " is playing this protected video. Extensions don’t run here.")
+  } else if vis == "activating" {
+    ("Switching to System Playback", "The first time takes a little longer.")
+  } else if drm.fallback_reason == "container-crashed" {
+    ("System Playback stopped", "You’re back in normal mode. It won’t retry on its own.")
+  } else if drm.fallback_reason == "activation-failed" {
+    ("System Playback couldn’t start", "You’re back in normal mode. It won’t retry on its own.")
+  } else if drm.fallback_reason == "prompt-dismissed" {
+    ("This video needs System Playback", "The page will reload.")
+  } else {
+    ("You’re in normal mode", "Protected videos may not play here.")
+  }
+}
+
+///| Builds the body of the System Playback card (Prompt or Info mode) inside `parent`.
+pub fn build_drm_card_body(
+  parent : view::View,
+  store : SidebarStore,
+  target_by : () -> String,
+  close : () -> Unit,
+  dark_by~ : () -> Bool,
+  narrow_by~ : () -> Bool = fn() { false },
+) -> Unit {
+  let resolved = fn() { drm_card_resolve(store, target_by()) }
+  let drm_by = fn() { resolved().0 }
+  let is_prompt = fn() { drm_by().prompt_id > 0 }
+  let remember_sel : signals::Signal[String] = signals::signal("none")
+
+  parent.reacts(fn() { (target_by(), drm_by().prompt_id) }, fn(_) {
+    remember_sel.set("none")
+  }, at_start=false)
+
+  // Auto-dismiss if the tab's DRM badge becomes hidden while the card is open (including if raced on mount).
+  if !shell_ui::drm_badge_visible(signals::untracked(drm_by)) {
+    ui::after(parent, 0.0, fn() {
+      if !shell_ui::drm_badge_visible(signals::untracked(drm_by)) { close() }
+    }) |> ignore
+  }
+  parent.reacts(fn() { shell_ui::drm_badge_visible(drm_by()) }, fn(vis : Bool) {
+    if !vis { close() }
+  }, at_start=false)
+
+  let _ = parent.padding((DRM_CARD_PAD, DRM_CARD_PAD, DRM_CARD_PAD, DRM_CARD_PAD)).rigid()
+
+  // 1. Prompt Card Mode (`prompt_id > 0`).
+  parent.show(is_prompt, at_once=true, fn(pv : view::View) -> Unit {
+    let _ = pv.rigid()
+    let _ = <ui::Text
+      in={pv}
+      size={13.0}
+      weight={600}
+      lines={2}
+      wrap
+      color_by=>{shell_ui::shell_frame_ink(dark_by())}
+      text={"This video needs System Playback"}
+    />
+    let _ = pv.box(fn(sub : view::View) -> Unit {
+      let _ = sub.margin((0.0, 3.0, 0.0, 0.0)).rigid()
+      let _ = <ui::Text
+        in={sub}
+        size={12.0}
+        lines={3}
+        wrap
+        color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())}
+        text_by=>{
+          if store.is_off_the_record.get() {
+            "The page will reload and you’ll need to sign in again. Extensions don’t run there."
+          } else {
+            "The page will reload. Extensions don’t run there."
+          }
+        }
+      />
+    })
+
+    // Hairline divider + "Remember" 3-segment radiogroup.
+    let _ = pv.box(fn(sep : view::View) -> Unit {
+      let _ = sep.height(1.0).margin((0.0, 12.0, 0.0, 12.0)).rigid().ground(fn() { zan_menu_divider(dark_by()) })
+    })
+    let seg_keys : Array[(String, String)] = [("none", "No"), ("site", "This Site"), ("all", "All Sites")]
+    let seg_views : signals::Ref[Array[Option[view::NodeId]]] = signals::ref_new([None, None, None])
+    let _ = pv.box(fn(rem_row : view::View) -> Unit {
+      let _ = rem_row
+        .row(fn() { !narrow_by() })
+        .gap(fn() { if narrow_by() { 6.0 } else { 8.0 } })
+        .rigid()
+        .lines_up(fn() { if narrow_by() { Some(view::Along::Start) } else { Some(view::Along::Middle) } })
+      let _ = <ui::Text
+        in={rem_row}
+        size={12.0}
+        weight={500}
+        lines={1}
+        color_by=>{shell_ui::shell_frame_ink(dark_by())}
+        text={"Remember"}
+      />
+      rem_row.show(fn() { !narrow_by() }, at_once=true, fn(sp : view::View) -> Unit {
+        let _ = sp.grow(1.0).basis(0.0).min_width(0.0)
+      })
+      let _ = rem_row.box(fn(seg : view::View) -> Unit {
+        let _ = seg
+          .row(true)
+          .padding((2.0, 2.0, 2.0, 2.0))
+          .radius(8.0)
+          .rigid()
+          .ground(fn() { shell_ui::shell_wash(dark_by()) })
+          .says(Some(view::said(view::Role::RadioGroup, label="Remember")))
+        for idx, pair in seg_keys {
+          let (opt_val, lbl) = pair
+          let rb = seg.box(fn(b : view::View) -> Unit {
+            let active = fn() { remember_sel.get() == opt_val }
+            let hover_t = shell_ui::shell_fade(b, fn() { !active() && (b.pointed() || b.pressed()) })
+            let _ = b
+              .height(22.0)
+              .padding((8.0, 0.0, 8.0, 0.0))
+              .radius(8.0)
+              .rigid()
+              .center()
+              .presses(true)
+              .focusable(true)
+              .cursor(view::Cursor::Hand)
+              .on_press(fn() { remember_sel.set(opt_val) })
+              .tab_stop(fn() { active() })
+              .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })
+              .ring_inset(true)
+              .ground(fn() {
+                let d = dark_by()
+                if active() {
+                  if d { 0x3A3A3EFFL } else { 0xFFFFFFFFL }
+                } else {
+                  lg::alpha(shell_ui::shell_wash_hover(d), hover_t())
+                }
+              })
+              .shadow(fn() {
+                if active() {
+                  (1.5, 0.5, 0x00000029L)
+                } else {
+                  (0.0, 0.0, 0L)
+                }
+              })
+              .says(fn() {
+                Some(view::said(view::Role::Radio, label=lbl, check=if active() { view::Check::On } else { view::Check::Off }, selected=active()))
+              })
+            let _ = <ui::Text
+              in={b}
+              size={11.5}
+              weight={500}
+              lines={1}
+              color_by=>{
+                let d = dark_by()
+                if active() { shell_ui::shell_frame_ink(d) } else { shell_ui::shell_frame_ink_secondary(d) }
+              }
+              text={lbl}
+            />
+          })
+          seg_views.v[idx] = Some(rb.id())
+          let cur_idx = idx
+          let _ = rb.on_focused_key(fn(k : view::Key) -> Bool {
+            if k.mods != 0 { return false }
+            let step = if k.code == ui::key_code_right || k.code == ui::key_code_down {
+              1
+            } else if k.code == ui::key_code_left || k.code == ui::key_code_up {
+              2
+            } else {
+              0
+            }
+            if step == 0 { return false }
+            let next_idx = (cur_idx + step) % 3
+            remember_sel.set(seg_keys[next_idx].0)
+            if seg_views.v[next_idx] is Some(nid) && rb.tree.view_of(nid) is Some(nv) {
+              nv.ask_focus(visible=true) |> ignore
+            }
+            true
+          })
+        }
+      })
+    })
+
+    // Dynamic remember hint.
+    let _ = pv.box(fn(hint_wrap : view::View) -> Unit {
+      let _ = hint_wrap.margin((0.0, 6.0, 0.0, 0.0)).min_height(18.0).rigid()
+      let _ = <ui::Text
+        in={hint_wrap}
+        size={12.0}
+        lines={2}
+        wrap
+        color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())}
+        text_by=>{
+          let sel = remember_sel.get()
+          let (drm, tab_url, _) = resolved()
+          if sel == "none" {
+            "You’ll be asked again next time."
+          } else if store.is_off_the_record.get() {
+            "Remembered in this tab only, until it closes."
+          } else if sel == "site" {
+            "Applies to protected videos on " + drm_card_host_label(drm, tab_url) + "."
+          } else {
+            "Protected videos will switch on their own."
+          }
+        }
+      />
+    })
+
+    // Prompt action buttons.
+    let _ = pv.box(fn(acts : view::View) -> Unit {
+      let _ = acts.row(true).gap(8.0).margin((0.0, 12.0, 0.0, 0.0)).rigid()
+      let _ = drm_card_secondary_btn(acts, fn() {
+        if remember_sel.get() == "site" { "Never on This Site" } else { "Not Now" }
+      }, fn() {
+        let sel = remember_sel.untracked()
+        let (drm, _, tab_id) = signals::untracked(resolved)
+        if drm.prompt_id > 0 {
+          let choice = if sel == "site" { "never_for_domain" } else { "dismiss" }
+          (store.invoke)("drmPromptDecision", drm_json_prompt_decision(drm.prompt_id, choice, tab_id))
+        }
+        close()
+      }, dark_by=dark_by)
+      let _ = drm_card_primary_btn(acts, fn() { "Use System Playback" }, fn() {
+        let sel = remember_sel.untracked()
+        let (drm, _, tab_id) = signals::untracked(resolved)
+        if drm.prompt_id > 0 {
+          let choice = if sel == "site" { "always_for_site" } else if sel == "all" { "auto_switch" } else { "this_film_only" }
+          (store.invoke)("drmPromptDecision", drm_json_prompt_decision(drm.prompt_id, choice, tab_id))
+        }
+        close()
+      }, dark_by=dark_by)
+    })
+  })
+
+  // 2. Info Card Mode (`prompt_id <= 0`: playing / activating / offer).
+  parent.show(fn() { !is_prompt() && shell_ui::drm_badge_visible(drm_by()) }, at_once=true, fn(iv : view::View) -> Unit {
+    let _ = iv.rigid()
+    let _ = <ui::Text
+      in={iv}
+      size={13.0}
+      weight={600}
+      lines={2}
+      wrap
+      color_by=>{shell_ui::shell_frame_ink(dark_by())}
+      text_by=>{drm_info_copy(drm_by()).0}
+    />
+    let _ = iv.box(fn(sub : view::View) -> Unit {
+      let _ = sub.margin((0.0, 3.0, 0.0, 0.0)).rigid()
+      let _ = <ui::Text
+        in={sub}
+        size={12.0}
+        lines={3}
+        wrap
+        color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())}
+        text_by=>{drm_info_copy(drm_by()).1}
+      />
+    })
+
+    // Remembered row while playing ("Automatic on this site" / "Automatic on all sites" + "Forget").
+    let has_mem = fn() {
+      let d = drm_by()
+      shell_ui::drm_badge_visual(d) == "playing" && (d.remembered == "site" || d.remembered == "all")
+    }
+    iv.show(has_mem, at_once=true, fn(mem_slot : view::View) -> Unit {
+      let _ = mem_slot.rigid()
+      let _ = mem_slot.box(fn(sep : view::View) -> Unit {
+        let _ = sep.height(1.0).margin((0.0, 12.0, 0.0, 12.0)).rigid().ground(fn() { zan_menu_divider(dark_by()) })
+      })
+      let _ = mem_slot.box(fn(mrow : view::View) -> Unit {
+        let _ = mrow.row(true).gap(8.0).rigid().lines_up(Some(view::Along::Middle))
+        let _ = mrow.box(fn(mlbl : view::View) -> Unit {
+          let _ = mlbl.grow(1.0).basis(0.0).min_width(0.0)
+          let _ = <ui::Text
+            in={mlbl}
+            size={12.0}
+            lines={1}
+            color_by=>{shell_ui::shell_frame_ink(dark_by())}
+            text_by=>{
+              if drm_by().remembered == "all" { "Automatic on all sites" } else { "Automatic on this site" }
+            }
+          />.allow_ellipsis(true)
+        })
+        let _ = site_ctl_pill(mrow, fn() { "Forget" }, fn() { "Forget" }, fn(_) {
+          let (_, _, tab_id) = signals::untracked(resolved)
+          (store.invoke)("drmForgetChoice", drm_json_tab_only(tab_id))
+        }, dark_by=dark_by)
+      })
+    })
+
+    // Single primary or secondary action button matching visual state.
+    let _ = iv.box(fn(acts : view::View) -> Unit {
+      let _ = acts.row(true).margin((0.0, 12.0, 0.0, 0.0)).rigid()
+      acts.show(fn() { shell_ui::drm_badge_visual(drm_by()) == "offer" }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.grow(1.0).basis(0.0).min_width(0.0).row(true)
+        let _ = drm_card_primary_btn(slot, fn() {
+          let r = drm_by().fallback_reason
+          if r == "container-crashed" || r == "activation-failed" { "Retry" } else { "Use System Playback" }
+        }, fn() {
+          let (_, _, tab_id) = signals::untracked(resolved)
+          (store.invoke)("drmRequestContainer", drm_json_tab_only(tab_id))
+          close()
+        }, dark_by=dark_by)
+      })
+      acts.show(fn() {
+        let v = shell_ui::drm_badge_visual(drm_by())
+        v == "playing" || v == "activating"
+      }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.grow(1.0).basis(0.0).min_width(0.0).row(true)
+        let _ = drm_card_secondary_btn(slot, fn() {
+          if shell_ui::drm_badge_visual(drm_by()) == "activating" {
+            "Stay in Normal Mode"
+          } else {
+            "Switch Back to Normal"
+          }
+        }, fn() {
+          let (_, _, tab_id) = signals::untracked(resolved)
+          (store.invoke)("drmSwitchToChromium", drm_json_tab_only(tab_id))
+          close()
+        }, dark_by=dark_by)
+      })
+    })
+  })
+}
+
+///| Inline fallback / overlay panel for the System Playback card (`build_site_controls_panel` mirror).
+fn build_drm_card_panel(
+  root : view::View,
+  store : SidebarStore,
+  opener : signals::Ref[Option[(view::NodeId, Bool)]],
+  dark_by~ : () -> Bool,
+  overlay_mode~ : Bool = false,
+) -> Unit {
+  let close = shell_ui::shell_menu_closes(fn() { store.drm_card_open.set(false) })
+  shell_ui::shell_menu_show(root, fn() { store.drm_card_open.get() }, fn(layer) {
+    let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .presses(fn() { store.drm_card_open.get() })
+    if !overlay_mode {
+      let _ = layer.stacked(53)
+    }
+  }, fn(layer) {
+    let (id, keys) = match opener.v { Some(pair) => pair; None => return }
+    let target_by = fn() { store.drm_card_target.get() }
+    let is_prompt_now = fn() {
+      let (d, _, _) = signals::untracked(fn() { drm_card_resolve(store, signals::untracked(target_by)) })
+      d.prompt_id > 0
+    }
+    // Unified non-modal dismissal across all 4 surfaces (matches native popupV1 window blur):
+    // clicking outside closes the card without deciding, keeping the prompt accent dot on the badge.
+    let _ = layer.box(fn(outside) {
+      let _ = outside.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .ground(0x00000001L)
+        .says(Some(view::said(.Button, label="Dismiss System Playback")))
+        .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+        .on_press(fn() { close() })
+        .on_menu(fn(m : view::Menu) -> Unit {
+          close()
+          outside.menu_behind(m)
+        })
+    })
+    let _ = layer.box(fn(card) {
+      let card_w = fn() -> Double {
+        let base_w = drm_card_base_w_live(store, target_by())
+        if overlay_mode {
+          let ww = root.window_w() - 16.0
+          if ww > 0.0 && ww < base_w { ww.max(200.0) } else { base_w }
+        } else {
+          drm_card_panel_width(root, store, target_by(), false, false)
+        }
+      }
+      let _ = card.beside(id, side=.Bottom, along=.Start, offset=6.0, padding=8.0)
+        .width(fn() { Some(card_w()) })
+        .radius(DRM_CARD_R).rigid()
+        .says(Some(view::said(.Dialog, label="System Playback")))
+        .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+        .on_press(fn() { () })
+        .ground(fn() { sidebar_menu_ground_for(dark_by()) })
+        .edge(fn() { (0.5, shell_ui::shell_popover_edge_color(dark_by())) })
+        .shadow(fn() { shell_ui::shell_popover_shadow(dark_by(), room=8.0) })
+        .shadow_outside(true)
+      let _ = card.box(fn(words : view::View) -> Unit {
+        shell_ui::shell_menu_reveal(card, body=words, fn() { (0.0, 0.0) }, ready_by=fn() { card.laid_size_told() is Some(_) })
+        build_drm_card_body(words, store, target_by, close, dark_by=dark_by, narrow_by=fn() { card_w() < 276.0 })
+      })
+      let first = fn() -> Bool {
+        if card.tree.first_focusable_in(card.id()) is Some(fid) && card.tree.view_of(fid) is Some(button) {
+          return button.ask_focus(visible=true)
+        }
+        false
+      }
+      let _ = card.on_focused_key(fn(k) {
+        card.focused() && k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_tab) && first()
+      })
+      let entered = ui::ref_new(false)
+      card.focusable(true, keys=0).tab_stop(fn() { card.focused() }) |> ignore
+      if keys || !is_prompt_now() {
+        card.reacts(fn() { (card.focus_within(), root.focus_within()) }, fn(state) {
+          if state.0 { entered.v = true }
+          else if !entered.v {
+            if keys { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }
+          } else if state.1 { close() }
+          else if store.drm_card_open.untracked() { card.ask_focus(visible=false) |> ignore }
+        }, at_start=true)
+        if !is_prompt_now() {
+          card.reacts(fn() { ui::this_window_focused() && ui::app_focused() }, fn(active) {
+            if !active { close() }
+          }, at_start=false)
+        }
+      }
+    })
+  })
+}
+
+///| Native `popupV1` window surface for the System Playback card (`build_site_controls_popup_card` mirror).
+fn build_drm_card_popup(
+  layer : view::View,
+  root : view::View,
+  store : SidebarStore,
+  target_by : () -> String,
+  anchor_by : () -> (Double, Double),
+  area_by : () -> (Double, Double),
+  dismiss : (Bool) -> Unit,
+  keys_by : () -> Bool,
+  measured : Option[(Int) -> Unit],
+  pivot_by : Option[() -> (Double, Double)],
+  own_window : Bool,
+  action_store : () -> SidebarStore,
+  popup_state : Option[() -> Option[PopupMenuState]],
+  held_by : () -> Bool,
+  unseen : () -> Bool,
+) -> Unit {
+  let card_store = if own_window { action_store() } else { store }
+  let shadow_pad = if own_window { POPUP_MENU_SHADOW_D } else { 8.0 }
+  let card_w = fn() -> Double {
+    drm_card_panel_width(root, card_store, target_by(), own_window, held_by())
+  }
+  let close = fn() -> Unit { dismiss(false) }
+  let _ = layer.box(fn(pos : view::View) -> Unit {
+    let _ = pos
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+      .margin(view::Live::By(fn() {
+        let (w, h) = area_by()
+        let cw = card_w()
+        if own_window { return (shadow_pad, shadow_pad, (w - shadow_pad - cw).max(shadow_pad), 0.0) }
+        let menu_h = match pos.laid_size_told() { Some(size) => size.1, None => 0.0 }
+        let x = anchor_by().0.min(w - cw - shadow_pad).max(shadow_pad)
+        let y = anchor_by().1.min(h - menu_h - shadow_pad).max(shadow_pad)
+        (x, y, (w - x - cw).max(0.0), 0.0)
+      }))
+      .points(view::Live::Is(false))
+      .presses(fn() { !held_by() || !unseen() })
+
+    let _ = pos.box(fn(card : view::View) -> Unit {
+      let dark_by = fn() -> Bool { lg::is_dark_in(card) }
+      let _ = card
+        .width(fn() { Some(card_w()) })
+        .radius(DRM_CARD_R).rigid()
+        .says(Some(view::said(.Dialog, label="System Playback")))
+        .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+        .on_press(fn() { () })
+        .ground(fn() { sidebar_menu_ground_for(dark_by()) })
+        .edge(fn() { (0.5, shell_ui::shell_popover_edge_color(dark_by())) })
+        .shadow(fn() { shell_ui::shell_popover_shadow(dark_by(), room=shadow_pad) })
+        .shadow_outside(true)
+
+      let card_h = fn() -> Double { match card.laid_size_told() { Some(size) => size.1, None => 0.0 } }
+      if measured is Some(report) {
+        card.reacts(fn() {
+          let bounds = match popup_state {
+            Some(cur_fn) => match cur_fn() { Some(m) => Some(m.bounds); None => None }
+            None => None
+          }
+          (card.laid_size_told(), bounds)
+        }, fn(state) {
+          if state.0 is Some((_, h)) && h > 0.0 {
+            report(h.ceil().to_int())
+          }
+        }, at_start=true)
+      }
+      let _ = card.box(fn(words : view::View) -> Unit {
+        shell_ui::shell_menu_reveal(card, body=words, fn() {
+          match pivot_by { Some(f) => f(); None => (0.0, 0.0) }
+        }, ready_by=fn() { card_h() > 0.0 && !held_by() })
+        build_drm_card_body(words, card_store, target_by, close, dark_by=dark_by, narrow_by=fn() { card_w() < 276.0 })
+      })
+      let is_prompt_now = fn() {
+        let (d, _, _) = signals::untracked(fn() { drm_card_resolve(card_store, signals::untracked(target_by)) })
+        d.prompt_id > 0
+      }
+      let first = fn() -> Bool {
+        if card.tree.first_focusable_in(card.id()) is Some(fid) && card.tree.view_of(fid) is Some(button) {
+          return button.ask_focus(visible=true)
+        }
+        false
+      }
+      let _ = card.on_focused_key(fn(k) {
+        card.focused() && k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_tab) && first()
+      })
+      card.focusable(true, keys=0).tab_stop(fn() { card.focused() }) |> ignore
+      if own_window {
+        card.reacts(fn() { card.focus_within() }, fn(within) {
+          let by_keys = signals::untracked(keys_by)
+          if !within && (by_keys || !is_prompt_now()) {
+            if by_keys { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }
+          }
+        }, at_start=true)
+      } else {
+        let entered = ui::ref_new(false)
+        card.reacts(fn() { (!held_by(), card.focus_within(), root.focus_within()) }, fn(state) {
+          if !state.0 { return }
+          let by_keys = signals::untracked(keys_by)
+          if !by_keys && is_prompt_now() { return }
+          if state.1 { entered.v = true }
+          else if !entered.v {
+            if by_keys { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }
+          } else if state.2 { close() }
+          else if store.context_menu_kind.untracked() == "drmCard" { card.ask_focus(visible=false) |> ignore }
+        }, at_start=true)
+      }
+    })
+  })
+}

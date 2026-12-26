@@ -247,10 +247,12 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   let right_btns = 1 + (if show_copy { 1 } else { 0 }) + (if show_split { 1 } else { 0 }) + (if show_more { 1 } else { 0 }) + visible_ext_count
   let avail_mid = dmath::max(0.0, inner - (left_n + right_btns).to_double() * btn_w - gap_l - spacer_min - drm_w)
   let url_budget = if avail_mid >= TOP_TOOLBAR_URL_MIN_W + TOP_TOOLBAR_DRAG_RESERVE_W + 48.0 { avail_mid - TOP_TOOLBAR_DRAG_RESERVE_W } else { avail_mid }
+  let drm_vis = drm_badge_visual(s.drm)
+  let drm_may_expand = drm_vis == "activating" || drm_vis == "playing"
   let allow_drm_pill = show_drm_badge && avail_mid >= TOP_TOOLBAR_URL_MIN_W + DRM_BADGE_PILL_LABEL_W + 40.0
-  // When the 2.4s DRM pill is allowed to expand, reserve its label width in the static URL budget so the spacer
-  // absorbs the pill's smooth 220ms width transition without squeezing or re-ellipsizing the URL text mid-motion.
-  let eff_url_budget = if allow_drm_pill { dmath::min(url_budget, avail_mid - DRM_BADGE_PILL_LABEL_W) } else { url_budget }
+  // Reserve the 2.4s pill label width only while the badge can actually expand (`activating` or `playing`),
+  // so `prompt` and `offer` states keep the full URL budget while the spacer absorbs activating->playing motion.
+  let eff_url_budget = if allow_drm_pill && drm_may_expand { dmath::min(url_budget, avail_mid - DRM_BADGE_PILL_LABEL_W) } else { url_budget }
   let url_max_w = if !show_addr { 0.0 } else { dmath::clamp(eff_url_budget, url_min_w, TOP_TOOLBAR_URL_MAX_W) }
   TopToolbarLayout::{
     lead, trail, btn_w, gap_l, spacer_min, url_min_w, show_addr,
@@ -739,7 +741,7 @@ pub fn build_top_toolbar(
   let favicon_scope_s = signals::signal(s0.favicon_scope)
   let exts_s = signals::signal(s0.extensions)
   let drm_s = signals::signal(s0.drm)
-  let layout_inputs_s = signals::signal((s0.sidebar_visible, s0.leading_caption_inset, s0.trailing_caption_inset, s0.leading_seam_inset, s0.extensions.length(), s0.split_active || s0.split_count > 1, drm_badge_visible(s0.drm)))
+  let layout_inputs_s = signals::signal((s0.sidebar_visible, s0.leading_caption_inset, s0.trailing_caption_inset, s0.leading_seam_inset, s0.extensions.length(), s0.split_active || s0.split_count > 1, drm_badge_visual(s0.drm)))
 
   root.reacts(fn() { state.get() }, fn(s : TopToolbarState) -> Unit {
     th.sync(s)
@@ -762,7 +764,7 @@ pub fn build_top_toolbar(
     if favicon_scope_s.untracked() != s.favicon_scope { favicon_scope_s.set(s.favicon_scope) }
     if exts_s.untracked() != s.extensions { exts_s.set(s.extensions) }
     if drm_s.untracked() != s.drm { drm_s.set(s.drm) }
-    let li = (s.sidebar_visible, s.leading_caption_inset, s.trailing_caption_inset, s.leading_seam_inset, s.extensions.length(), s.split_active || s.split_count > 1, drm_badge_visible(s.drm))
+    let li = (s.sidebar_visible, s.leading_caption_inset, s.trailing_caption_inset, s.leading_seam_inset, s.extensions.length(), s.split_active || s.split_count > 1, drm_badge_visual(s.drm))
     if layout_inputs_s.untracked() != li { layout_inputs_s.set(li) }
   }, at_start=false)
 
@@ -771,11 +773,13 @@ pub fn build_top_toolbar(
   build_top_toolbar_ground(root, stops_s, paper_s, th.dark, paper_noise_s, grain_alpha_s, frame_geom_s, translucent=fn() { translucent_s.get() })
 
   let layout_c = signals::computed(fn(_prev) -> TopToolbarLayout {
-    let (sb_vis, lead, trail, seam, ext_len, in_split, has_drm) = layout_inputs_s.get()
-    let probe_drm = if has_drm {
-      DrmBadgeState::{ ..DrmBadgeState::empty(), in_container: true }
-    } else {
-      DrmBadgeState::empty()
+    let (sb_vis, lead, trail, seam, ext_len, in_split, drm_vis) = layout_inputs_s.get()
+    let probe_drm = match drm_vis {
+      "activating" => DrmBadgeState::{ ..DrmBadgeState::empty(), activating: true }
+      "playing" => DrmBadgeState::{ ..DrmBadgeState::empty(), in_container: true }
+      "prompt" => DrmBadgeState::{ ..DrmBadgeState::empty(), prompt_id: 1 }
+      "offer" => DrmBadgeState::{ ..DrmBadgeState::empty(), can_reenter: true }
+      _ => DrmBadgeState::empty()
     }
     let probe = TopToolbarState::{
       ..TopToolbarState::empty(),

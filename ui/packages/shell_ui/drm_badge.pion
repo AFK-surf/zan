@@ -154,6 +154,27 @@ pub fn drm_arc_ring_shapes(size : Double, stroke_24~ : Double = 1.75) -> Array[p
   [paint::shape_of([(pts, false)], stroke=0x01010100L, width=stroke_w)]
 }
 
+///| Renders the standalone rounded-screen-with-play-triangle System Playback glyph
+///| (`line` when inactive/prompting/activating, `fill` when playing inside the DRM container).
+pub fn build_drm_glyph(
+  parent : view::View,
+  size~ : Double = 16.0,
+  filled_by~ : () -> Bool = fn() { false },
+  color_by~ : () -> Int64,
+) -> view::View {
+  parent.box(fn(node : view::View) -> Unit {
+    let _ = node
+    .width(size)
+    .height(size)
+    .rigid()
+    .points(false)
+    .shapes(fn() {
+      if filled_by() { drm_glyph_fill_shapes(size) } else { drm_glyph_line_shapes(size) }
+    })
+    .tint(color_by)
+  })
+}
+
 ///| Builds the chrome identity badge for Standard (sidebar / top toolbar, 26pt),
 ///| Compact (split header, 22pt matching Site Controls), or RailMini (icon rail tile bottom-left, 14pt).
 ///| When `on_press` is `None` (always for `RailMini`, and for display-only surfaces), mounts a non-interactive
@@ -310,6 +331,8 @@ pub fn build_drm_badge(
       }
 
       // Screen + Play glyph (outlined for prompt/activating/offer, solid even-odd filled for playing).
+      // The prompt accent dot + halo is hung directly on the icon glyph (`reaches_past`), matching
+      // Invar's native `Ctx::corner_exempt` icon-adornment rule with standard rounded boxes.
       let _ = gl.box(fn(g : view::View) -> Unit {
         let act_way = motion::NodeWay::new(if signals::untracked(fn() { vis_c.get() == "activating" }) { 0.68 } else { 1.0 })
         g.reacts(fn() { vis_c.get() == "activating" }, fn(act : Bool) -> Unit {
@@ -329,6 +352,21 @@ pub fn build_drm_badge(
           }
         })
         .tint(ink_by)
+
+        g.show(fn() { vis_c.get() == "prompt" }, at_once=true, fn(dot : view::View) -> Unit {
+          let inset = (box_sz - glyph_sz) * 0.5
+          let d_top = (if is_rail { -1.0 } else { 1.5 }) - inset
+          let d_right = (if is_rail { -1.0 } else { 0.5 }) - inset
+          let outer = dot_sz + halo_w * 2.0
+          let _ = dot
+          .over_at((None, Some(d_top), Some(d_right), None))
+          .width(outer)
+          .height(outer)
+          .radius(outer * 0.5)
+          .points(false)
+          .ground(fn() { lg::surface_for(dark_by()).accent | 0xFFL })
+          .edge(fn() { (halo_w, halo_by()) })
+        })
       })
 
       // Rotating 90-degree arc ring: mounted ONLY while activating so idle states stay strictly 0Hz.
@@ -355,34 +393,11 @@ pub fn build_drm_badge(
           ui::cycle_spin(ring, DRM_RING_PERIOD_MS, in_box=true)
         })
       })
-
-      // Accent dot with matching surface halo when a prompt is waiting.
-      gl.show(fn() { vis_c.get() == "prompt" }, at_once=true, fn(dot : view::View) -> Unit {
-        let d_top = if is_rail { -1.0 } else { 1.5 }
-        let d_right = if is_rail { -1.0 } else { 0.5 }
-        let outer = dot_sz + halo_w * 2.0
-        let _ = dot
-        .over_at((None, Some(d_top), Some(d_right), None))
-        .width(outer)
-        .height(outer)
-        .radius(outer * 0.5)
-        .center()
-        .points(false)
-        .ground(halo_by)
-        let _ = dot.box(fn(core : view::View) -> Unit {
-          let _ = core
-          .width(dot_sz)
-          .height(dot_sz)
-          .radius(dot_sz * 0.5)
-          .points(false)
-          .ground(fn() { lg::surface_for(dark_by()).accent | 0xFFL })
-        })
-      })
     })
 
     // Smoothly expanding "System Playback" word pill (220ms width + opacity transition, 2.4s hold).
     if can_say {
-      b.show(fn() { allow_pill_by() && (saying.get() || say_way.shown(b) > 0.01) }, at_once=true, fn(wd : view::View) -> Unit {
+      b.show(fn() { (saying.get() || say_way.shown(b) > 0.01) && allow_pill_by() }, at_once=true, fn(wd : view::View) -> Unit {
         let _ = wd
         .width(fn() { Some(DRM_BADGE_PILL_LABEL_W * say_way.shown(b)) })
         .rigid()

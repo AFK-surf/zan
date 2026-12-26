@@ -202,11 +202,11 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
   let snap = self.snapshot.untracked()
   if !snap.popup_capable || popup_payload(kind, target).length() > POPUP_PAYLOAD_BYTES { return }
   let (bx, by, bw, bh) = button.placed_window_now()
-  let anchor = if kind == "create" || kind == "siteControls" || (keyboard && kind != "app") {
+  let anchor = if kind == "create" || kind == "siteControls" || kind == "drmCard" || (keyboard && kind != "app") {
     PopupRect::{x:bx.to_int(), y:by.to_int(), w:bw.ceil().to_int(), h:bh.ceil().to_int()}
   } else { PopupRect::{x:x.to_int(), y:y.to_int(), w:0, h:0} }
-  // (a batch menu gives the focus back to the row it was opened from; the app, create and siteControls menus return to their button)
-  let refocus = if kind == "app" || kind == "create" || kind == "siteControls" {
+  // (a batch menu gives the focus back to the row it was opened from; the app, create, siteControls and drmCard menus return to their button)
+  let refocus = if kind == "app" || kind == "create" || kind == "siteControls" || kind == "drmCard" {
     fn() { button.alive() && button.ask_focus(visible=true) }
   } else if back is Some(f) {
     f
@@ -219,7 +219,7 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
   ui::after(root, POPUP_HOLD_MS, fn() {
     if self.popup.opening.v is Some(req) && req.epoch == epoch && !self.popup.presented.untracked() {
       self.popup.overdue.set(true)
-      if req.kind == "siteControls" { self.cancel_popup_request() }
+      if req.kind == "siteControls" || req.kind == "drmCard" { self.cancel_popup_request() }
     }
   }) |> ignore
   self.popup.set_opening(Some(PopupAttempt::{
@@ -255,7 +255,7 @@ fn SidebarStore::measure_popup_opener(self : SidebarStore, height : Int) -> Unit
 }
 
 fn SidebarStore::submit_popup_if_ready(self : SidebarStore, req : PopupAttempt) -> Unit {
-  let card_w = if req.kind == "app" { APP_MENU_CARD_W } else if req.kind == "siteControls" { site_panel_w.to_int() } else { 196 }
+  let card_w = if req.kind == "app" { APP_MENU_CARD_W } else if req.kind == "siteControls" { site_panel_w.to_int() } else if req.kind == "drmCard" { drm_card_width_for(self, req.target) } else { 196 }
   let shadow = if req.kind == "app" { APP_MENU_SHADOW } else { POPUP_MENU_SHADOW }
   guard !req.submitted && self.context_menu_kind.untracked() == req.kind &&
       self.context_menu_target_id.untracked() == req.target && req.area is Some(area) &&
@@ -370,7 +370,7 @@ fn SidebarStore::restore_popup_focus(self : SidebarStore, req : PopupAttempt, sn
       for folder in snap.folders { if folder.id == req.target { alive = true; break } }
     } else if req.kind == "space" {
       alive = req.space_matches(snap)
-    } else if req.kind == "favorite" || req.kind == "fitem" || req.kind == "app" || req.kind == "download" || req.kind == "create" || req.kind == "siteControls" {
+    } else if req.kind == "favorite" || req.kind == "fitem" || req.kind == "app" || req.kind == "download" || req.kind == "create" || req.kind == "siteControls" || req.kind == "drmCard" {
       // (the Icon Rail's or sidebar's tile, Space trigger, Zan Menu, Create New, Site Controls or download it was opened from: `refocus` finds it, or the sidebar itself takes the focus)
       alive = true
     }
@@ -494,7 +494,7 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
     }),
     measured=Some(fn(h) {
       guard store.popup.surface.untracked() is Some(m) && m.kind != "app" && !menu_has_cards(m.kind) else { return }
-      let card_w = if m.kind == "siteControls" { site_panel_w.to_int() } else { 196 }
+      let card_w = if m.kind == "siteControls" { site_panel_w.to_int() } else if m.kind == "drmCard" { drm_card_width_for(action_store(), m.target) } else { 196 }
       guard popup_placement(m.area, m.anchor, card_w, h, POPUP_MENU_SHADOW, prefer_above=m.kind == "create") is Some(bounds) else { return }
       if m.bounds != bounds && store.popup.sent_bounds.v != Some(bounds) {
         store.popup.sent_bounds.v = Some(bounds)
@@ -512,6 +512,12 @@ fn SidebarStore::popup_key(self : SidebarStore, k : view::Key) -> Bool {
         Some((_, h)) => if h() { return true }
         None => ()
       }
+    }
+    if menu.kind == "drmCard" {
+      drm_card_escape(zan_popup_origin_store(self, menu.origin_surface), menu.target, fn(_) {
+        (self.invoke)("popupClose", menu.message("escape", None))
+      })
+      return true
     }
     context_menu_escape(self, menu.kind, fn(_) {
       (self.invoke)("popupClose", menu.message("escape", None))
