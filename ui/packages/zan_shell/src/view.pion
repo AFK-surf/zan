@@ -2907,6 +2907,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       },
     }),
     rail=Some(shell_ui::ShellRail::{
+      place: None,
       on: fn() { store.sidebar_rail_active.get() },
       expand: fn() { (store.invoke)("toggleSidebar", "{}") },
       app_menu: if proto::keys_are_macos(ui::platform()) {

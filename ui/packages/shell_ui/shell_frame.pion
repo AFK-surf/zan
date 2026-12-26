@@ -602,6 +602,7 @@ struct TabDrag {
   ///| the room left of the rows that still takes their presses (the window edge, Fitts): docked SP_8, drawer 0
   edge : Double
   trailing_seam : () -> Double
+  card_w : Option[() -> Double]
   ///| A held tab row is drawn as a lifted copy over the whole sidebar (`ghost_*`), outside the tab list's scroll
   ///| clip, so it stays seen over the Favorites grid and past the list's ends; the row itself leaves its gap.
   ghost_on : signals::Signal[Bool]
@@ -751,9 +752,10 @@ fn fav_order(ids : Array[String], aim : (String, Bool, String)) -> Array[String]
   out
 }
 
-///| How many columns `n` tiles take in `v`'s window (followed).
+///| How many columns `n` tiles take in `v`'s window (followed). Under in-place rail, always uses the host's card width
+///| (`sidebarExpandedWidth`) rather than the surface width (`52pt` at rest or `card_w + shadowRoom` while floating).
 fn TabDrag::fav_cols(self : TabDrag, v : view::View, n : Int) -> Int {
-  let ww = v.window_w()
+  let ww = match self.card_w { Some(f) => f(); None => v.window_w() }
   shell_essentials_cols(n, (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - SP_12 - (self.trailing_seam)())
 }
 
@@ -1153,6 +1155,7 @@ fn tab_split_motion_spec(ms : Double) -> motion::Spec {
 fn TabDrag::new(
   edge : Double,
   trailing_seam~ : () -> Double = fn() { SP_0 },
+  card_w~ : Option[() -> Double] = None,
   external_enabled~ : () -> Bool = fn() { false },
   external_commits~ : () -> Bool = fn() { false },
   external_card_shown~ : () -> Bool = fn() { false },
@@ -1209,6 +1212,7 @@ fn TabDrag::new(
     divider: view::ref_new(None),
     edge,
     trailing_seam,
+    card_w,
     ghost_on: signals::signal(false),
     ghost_seq: view::ref_new(0),
     ghost_at: view::ref_new((0.0, 0.0, 0.0, 0.0)),
@@ -3380,7 +3384,12 @@ fn tab_title_url(model : ShellModel, id : String) -> (String, String) {
 ///| Zen's label end (Firefox's `textoverflow` masks: a tab's `--tab-label-mask-size` 2em, the URL bar's 3ch): `box`
 ///| (clipping, never cut: a cut box's words end in an ellipsis) fades its last `soft` points out only while `words` run
 ///| past it.
-fn shell_fade_overflow(box : view::View, words : view::View, soft~ : Double = SP_24) -> Unit {
+fn shell_fade_overflow(
+  box : view::View,
+  words : view::View,
+  soft~ : Double = SP_24,
+  soft_by~ : Option[() -> Double] = None,
+) -> Unit {
   // (one line at its own width, cut by `box`: never wrapped nor shrunk to an ellipsis, not even as a row's last
   // resort, which a least said within its holder rules out)
   let _ = words.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(SP_0)), within=true)
@@ -3389,7 +3398,8 @@ fn shell_fade_overflow(box : view::View, words : view::View, soft~ : Double = SP
       (Some((ww, _)), Some((bw, _))) => ww > bw + 0.5
       _ => false
     }
-    (SP_0, SP_0, if over { soft } else { SP_0 }, SP_0)
+    let w = match soft_by { Some(f) => f(); None => soft }
+    (SP_0, SP_0, if over { w } else { SP_0 }, SP_0)
   }))
 }
 
@@ -3588,6 +3598,7 @@ fn build_tab_row_by(
   list_scroll~ : Option[(view::Scroll, signals::Ref[Option[view::View]], signals::Ref[Bool])] = None,
   active_keyed~ : Option[signals::Keyed[String]] = None,
   tips~ : Option[SidebarTips] = None,
+  rail_at~ : Option[(RailPlace, motion::Moves)] = None,
 ) -> Unit {
   let item_untracked = fn() -> ShellTabItem { signals::untracked(item_by) }
   let row_id_c = signals::computed(fn(_prev) -> String { item_by().id })
@@ -3643,10 +3654,19 @@ fn build_tab_row_by(
     // its menu is using it as the Escape destination.
     let close_id : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
     let show_close = fn() -> Bool {
-      if homing() || renaming_c.get() { return false }
-      if closable.get() { return true }
-      guard close_id.v is Some(id) && slot.tree.view_of(id) is Some(control) else { return false }
-      control.focus_shown() || (hooks is Some(h) && h.context_holds_button is Some(holds) && holds(id))
+      if homing() || renaming_c.get() || !rail_row_ends_ok(rail_at) {
+        return false
+      }
+      if closable.get() {
+        return true
+      }
+      match close_id.v {
+        Some(id) => match slot.tree.view_of(id) {
+          Some(control) => control.focus_shown() || (hooks is Some(h) && h.context_holds_button is Some(holds) && holds(id))
+          None => false
+        }
+        None => false
+      }
     }
     let close_arm = CloseArmLatch::new()
     slot.reacts(fn() { slot.pointed() || slot.pointed_in() }, fn(on : Bool) -> Unit {
@@ -3779,7 +3799,7 @@ fn build_tab_row_by(
     let _ = slot
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
+    .height(rail_live(rail_at, Some(SHELL_ROW_SLOT_H), Some(RAIL_PITCH)))
     // (Zen's `--zen-active-tab-scale`: the row sinks to 0.985 while pressed, never while its X or speaker is)
     shell_press(slot, fn() { pressed.get() && !held() }, sink=MO_ROW_PRESS_SINK)
     let _ = slot
@@ -3889,11 +3909,15 @@ fn build_tab_row_by(
       if bound_id.v != "" {
         dr.washes.set(bound_id.v, wash)
       }
+      shell_rail_wash_box(
+        wash, rail_at,
+        (Some(lead), Some(SP_2), Some(SP_0), Some(SP_2)),
+        rail_icon_lead(RAIL_FACE), RAIL_FACE, SP_2,
+        (Some(lead), Some(SP_2), Some(SP_8), Some(SP_2)),
+        SHELL_ROW_R, SP_8,
+      )
       let _ = wash
-      .over(view::Live::Is(true), edges=(Some(lead), Some(SP_2), Some(SP_0), Some(SP_2)))
       .margin(view::Live::By(fn() { let (li, ri, _) = split_insets(); (li, SP_0, ri, SP_0) }))
-      .points(view::Live::Is(false))
-      .radius(view::Live::Is(SHELL_ROW_R))
       .ground(view::Live::By(fn() {
         let k = act_t()
         let h = hover_t()
@@ -3967,14 +3991,15 @@ fn build_tab_row_by(
         .grow(view::Live::Is(1.0))
         .basis(view::Live::Is(Some(0.0)))
         .min_width(view::Live::Is(Some(0.0)))
-        .min_height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
+        .min_height(rail_live(rail_at, Some(SHELL_ROW_SLOT_H), Some(RAIL_PITCH)))
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .margin(view::Live::By(fn() { let (li, ri, _) = split_insets(); (li, SP_0, ri, SP_0) }))
         .padding(view::Live::By(fn() {
           let (_, _, t) = split_insets()
           let pl = 9.5 + (SP_6 - 9.5) * t
-          let pr = SP_8 + (SP_6 - SP_8) * t
+          let base_r = match rail_at { Some((at, _)) if !at.pinned_layout.get() => SP_16; _ => SP_8 }
+          let pr = base_r + (SP_6 - SP_8) * t
           (lead + pl, SP_0, pr, SP_0)
         }))
         .gap(view::Live::By(fn() {
@@ -4023,6 +4048,9 @@ fn build_tab_row_by(
           )
         }
         let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
+          if rail_at is Some((_, m)) {
+            m.moves_with(tile_wrap)
+          }
           let _ = tile_wrap
           .rigid()
           .alpha(view::Live::By(fn() { if row_discarded_c.get() { 0.55 } else { 1.0 } }))
@@ -4032,6 +4060,11 @@ fn build_tab_row_by(
             let u = site()
             u.starts_with("https://") || u.starts_with("http://")
           })
+          if rail_at is Some((at, _)) {
+            tile_wrap.show(fn() { row_audio_c.get() && !at.settled_pinned.get() }, at_once=true, fn(ab : view::View) -> Unit {
+              shell_rail_audio_badge(ab, model.dark, fn() { item_by().muted }, alpha=Some(fn() { rail_unpin_fade(at, ab) }))
+            })
+          }
         })
         let _ = btn_v.box(fn(tw : view::View) -> Unit {
           // While hovered the title's room ends at the close button's leading edge (the press area and the
@@ -4046,8 +4079,10 @@ fn build_tab_row_by(
             // Icon-to-title spacing is 10pt normally. The audio button adds 22pt (6 + 24 + 2 - 10).
             // (a wandered pin's slash moves both on)
             let away = home_url_c.get() != ""
-            (if row_audio_c.get() { if away { 26.0 } else { 22.0 } } else if away { 3.0 } else { SP_0 }, SP_0, close_room, SP_0)
+            let inline_audio = row_audio_c.get() && (match rail_at { Some((at, _)) => at.pinned_layout.get(); None => true })
+            (if inline_audio { if away { 26.0 } else { 22.0 } } else if away { 3.0 } else { SP_0 }, SP_0, close_room, SP_0)
           }))
+          shell_rail_title_fade(tw, rail_at, moves=false)
           tw.show(fn() { home_url_c.get() != "" && !homing() }, fn(slash : view::View) -> Unit {
             let _ = slash
             .over(view::Live::Is(true), edges=(Some(-6.0), Some(4.5), None, None))
@@ -4073,6 +4108,7 @@ fn build_tab_row_by(
             />
           })
           let _ = tw.box(fn(fw : view::View) -> Unit {
+            if rail_at is Some((_, m)) { m.moves_with(fw) }
             let _ = fw
             .alpha(view::Live::By(fn() { if renaming_c.get() { 0.0 } else { 1.0 } }))
             .offset(view::Live::By(fn() { (SP_0, if home_url_c.get() == "" { SP_0 } else { 0.0 - SHELL_PIN_HOME_RISE * homing_t() }) }))
@@ -4144,13 +4180,23 @@ fn build_tab_row_by(
       if !row_audio_c.get() {
         return false
       }
+      if rail_at is Some((at, _)) && !at.pinned_layout.get() && at.settled.get() {
+        return false
+      }
       let tid = row_id_c.get()
       !renaming_c.get() && !dr.held_keyed.has(tid) && !tab_split_previewed(dr, tid)
-    }, fn(au_wrap : view::View) -> Unit {
+    }, at_once=rail_at is Some(_), fn(au_wrap : view::View) -> Unit {
       let audio_x = lead + 9.5 + SP_16 + SP_6
       let _ = au_wrap
       .offset(view::Live::By(fn() { (if home_url_c.get() != "" { SP_4 } else { SP_0 }, SP_0) }))
       .over(view::Live::Is(true), edges=(Some(audio_x), Some((SHELL_ROW_SLOT_H - SP_24) / 2.0), None, None))
+      if rail_at is Some((at, m)) {
+        m.moves_with(au_wrap)
+        let _ = au_wrap
+        .alpha(view::Live::By(fn() { rail_pin_chrome_fade(at, au_wrap) }))
+        .presses(view::Live::By(fn() { at.pinned_layout.get() }))
+        .in_use(view::Live::By(fn() { at.pinned_layout.get() }))
+      }
       let _ = headless::button(
         au_wrap,
         fn() { (if item_by().muted { "Unmute " } else { "Mute " }) + tab_title() },
@@ -4208,7 +4254,12 @@ fn build_tab_row_by(
       // (a press that comes too soon to close is the row's, by the keys held with it)
       let close_mods : signals::Ref[() -> Int] = ui::ref_new(fn() { ui::mods_held() })
       let _ = close_wrap
-      .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_0), Some(SP_0)))
+      .over_at(match rail_at {
+        Some((at, _)) => view::Live::By(fn() {
+          (None, Some(SP_0), Some(if at.pinned_layout.get() { SP_0 } else { SP_8 }), Some(SP_0))
+        })
+        None => view::Live::Is((None, Some(SP_0), Some(SP_0), Some(SP_0)))
+      })
       .center()
       let _ = headless::button(
         close_wrap,
@@ -4259,7 +4310,10 @@ fn build_tab_row_by(
           // its middle 18pt in from the wash's end.
           let _ = cb
           .width(view::Live::Is(Some(SP_32)))
-          .height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
+          .height(match rail_at {
+            Some((at, _)) => view::Live::By(fn() { Some(if at.pinned_layout.get() { SHELL_ROW_SLOT_H } else { RAIL_PITCH }) })
+            None => view::Live::Is(Some(SHELL_ROW_SLOT_H))
+          })
           .padding(view::Live::Is((SP_0, SP_0, SP_4, SP_0)))
           .center()
           let _ = cb.box(fn(face : view::View) -> Unit {
@@ -4703,6 +4757,8 @@ fn build_split_tab_half(
   merge_ground~ : (Int64) -> Int64 = fn(g) { g },
   base_rect_by~ : Option[() -> (Double, Double, Double, Double)] = None,
   tips~ : Option[SidebarTips] = None,
+  rail_at~ : Option[(RailPlace, motion::Moves)] = None,
+  is_left~ : Bool = true,
 ) -> Unit {
   let item_untracked = fn() -> ShellTabItem { signals::untracked(item_by) }
   let id_c = signals::computed(fn(_prev) -> String { item_by().id })
@@ -4788,26 +4844,23 @@ fn build_split_tab_half(
       tab_close_rows.v = keep
     })
     let show_close = fn() -> Bool {
+      if !rail_row_ends_ok(rail_at) { return false }
+      let want = if closable.get() {
+        true
+      } else {
+        match close_id.v {
+          Some(id) => match half.tree.view_of(id) {
+            Some(control) => control.focus_shown() || (hooks is Some(h) && h.context_holds_button is Some(holds) && holds(id))
+            None => false
+          }
+          None => false
+        }
+      }
+      if !want { return false }
       let (_, _, hw, _) = half.laid_window_now()
-      if hw > 0.0 && hw < SHELL_SPLIT_CLOSE_MIN_W {
-        return false
-      }
-      if closable.get() {
-        return true
-      }
-      guard close_id.v is Some(id) && half.tree.view_of(id) is Some(control) else { return false }
-      control.focus_shown() || (hooks is Some(h) && h.context_holds_button is Some(holds) && holds(id))
+      !(hw > 0.0 && hw < SHELL_SPLIT_CLOSE_MIN_W)
     }
-    let _ = half
-    .grow(view::Live::Is(1.0))
-    .basis(view::Live::Is(Some(0.0)))
-    .min_width(view::Live::Is(Some(0.0)))
-    .height(view::Live::By(fn() { Some(height_by()) }))
-    .row(view::Live::Is(true))
-    .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .radius(view::Live::Is(SHELL_SPLIT_SLOT_R))
-    .clips(view::Live::Is(true))
-    .ground(view::Live::By(fn() {
+    let half_ground = fn() -> Int64 {
       let d = model.dark()
       let own = if !group_active() {
         0x00000000L
@@ -4820,14 +4873,37 @@ fn build_split_tab_half(
       }
       let ground = merge_ground(if in_selection() { lg::over(shell_selection_tint(model), own) } else { own })
       lg::alpha(ground, 1.0 - leave_t())
-    }))
-    .edge(view::Live::By(fn() {
-      if in_selection() {
-        (1.0, shell_selection_ring(model))
-      } else {
-        (0.0, 0x00000000L)
-      }
-    }))
+    }
+    let half_edge = fn() -> (Double, Int64) {
+      if in_selection() { (1.0, shell_selection_ring(model)) } else { (0.0, 0x00000000L) }
+    }
+    let _ = half
+    .grow(rail_live(rail_at, 1.0, 0.0))
+    .basis(rail_live(rail_at, Some(0.0), None))
+    .min_width(view::Live::Is(Some(0.0)))
+    .height(view::Live::By(fn() { Some(height_by()) }))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .radius(rail_live(rail_at, SHELL_SPLIT_SLOT_R, SP_0))
+    .clips(view::Live::Is(true))
+    if rail_at is Some((_, m)) {
+      m.reshapes(half)
+      let pad = SHELL_SPLIT_GROUP_PAD
+      let _ = half.box(fn(hw : view::View) -> Unit {
+        shell_rail_wash_box(
+          hw, rail_at,
+          (Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)),
+          rail_icon_lead(SP_40) + pad, SP_40 - 2.0 * pad, SP_0,
+          (Some(SP_8 + pad), Some(SP_0), Some(SP_8 + pad), Some(SP_0)),
+          SHELL_SPLIT_SLOT_R, SP_8,
+          v_edges=Some(fn() { if is_left { (pad, SP_2) } else { (SP_2, pad) } }),
+        )
+        let _ = hw.ground(view::Live::By(half_ground)).edge(view::Live::By(half_edge))
+      })
+    } else {
+      let _ = half.ground(view::Live::By(half_ground)).edge(view::Live::By(half_edge))
+    }
+    let _ = half
     .alpha(view::Live::By(fn() { if held() { 0.0 } else { 1.0 - (1.0 - SHELL_SPLIT_LEAVING_ALPHA) * leave_t() } }))
     .takes_unseen(view::Live::By(held))
     .offset(view::Live::By(fn() {
@@ -4903,9 +4979,12 @@ fn build_split_tab_half(
         .height(view::Live::By(fn() { Some(height_by()) }))
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .padding(view::Live::Is((SP_6, SP_0, SP_6, SP_0)))
-        .gap(view::Live::Is(SP_6))
+        .padding(rail_live(rail_at, (SP_6, SP_0, SP_6, SP_0), (RAIL_ICON_X, SP_0, SP_20, SP_0)))
+        .gap(rail_live(rail_at, SP_6, SP_10))
         let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
+          if rail_at is Some((_, m)) {
+            m.moves_with(tile_wrap)
+          }
           let _ = tile_wrap
           .rigid()
           .alpha(view::Live::By(fn() { if discarded_c.get() { 0.55 } else { 1.0 } }))
@@ -4913,6 +4992,15 @@ fn build_split_tab_half(
             let u = url_c.get()
             u.starts_with("https://") || u.starts_with("http://")
           })
+          if rail_at is Some((at, _)) {
+            let half_audio_c = shell_audio_shown(tile_wrap, fn() {
+              let it = item_by()
+              (it.id, it.playing_audio, it.muted, it.discarded)
+            })
+            tile_wrap.show(fn() { half_audio_c.get() && !at.settled_pinned.get() }, at_once=true, fn(ab : view::View) -> Unit {
+              shell_rail_audio_badge(ab, model.dark, fn() { item_by().muted }, alpha=Some(fn() { rail_unpin_fade(at, ab) }))
+            })
+          }
         })
         let _ = btn_v.box(fn(tw : view::View) -> Unit {
           let _ = tw
@@ -4924,6 +5012,7 @@ fn build_split_tab_half(
             let close_room = if show_close() { SHELL_SPLIT_CLOSE_ROOM } else { SP_0 }
             (SP_0, SP_0, close_room, SP_0)
           }))
+          shell_rail_title_fade(tw, rail_at)
           let _ = tw.box(fn(fw : view::View) -> Unit {
             let _ = fw
             .grow(view::Live::Is(1.0))
@@ -4942,7 +5031,12 @@ fn build_split_tab_half(
               color_by=>{shell_tab_title_ink(model.dark(), shell_space_uses_sidebar_paper(model), is_active(), btn.hovered() || btn.pressed(), unloaded_c.get() || discarded_c.get())}
               text_by=>{tab_title()}
             />
-            shell_fade_overflow(fw, words, soft=1.5 * TX_BODY)
+            shell_fade_overflow(fw, words, soft=1.5 * TX_BODY, soft_by=Some(fn() {
+              match rail_at {
+                Some((at, _)) if !at.pinned_layout.get() => 2.0 * TX_BODY
+                _ => 1.5 * TX_BODY
+              }
+            }))
           })
         })
       },
@@ -4968,7 +5062,11 @@ fn build_split_tab_half(
       let armed_at_down : signals::Ref[Bool] = ui::ref_new(true)
       let close_mods : signals::Ref[() -> Int] = ui::ref_new(fn() { ui::mods_held() })
       let _ = close_wrap
-      .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_2), Some(SP_0)))
+      .over_at(rail_live(
+        rail_at,
+        (None, Some(SP_0), Some(SP_2), Some(SP_0)),
+        (None, Some(SP_0), Some(SP_12), Some(SP_0)),
+      ))
       .center()
       let _ = headless::button(
         close_wrap,
@@ -5064,6 +5162,9 @@ fn build_split_tab_row_by(
   list_scroll~ : Option[(view::Scroll, signals::Ref[Option[view::View]], signals::Ref[Bool])] = None,
   active_keyed~ : Option[signals::Keyed[String]] = None,
   tips~ : Option[SidebarTips] = None,
+  rail_at~ : Option[(RailPlace, motion::Moves)] = None,
+  in_cap~ : () -> Bool = fn() { false },
+  sidebar_paper~ : () -> Bool = fn() { false },
 ) -> Unit {
   let left_untracked = fn() -> ShellTabItem { signals::untracked(left_by) }
   let right_untracked = fn() -> ShellTabItem { signals::untracked(right_by) }
@@ -5187,7 +5288,12 @@ fn build_split_tab_row_by(
     let _ = slot
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
+    .height(match rail_at {
+      Some((at, _)) => view::Live::By(fn() {
+        Some(if at.pinned_layout.get() { SHELL_ROW_SLOT_H } else { rail_split_row_h(in_cap()) })
+      })
+      None => view::Live::Is(Some(SHELL_ROW_SLOT_H))
+    })
     match list_scroll {
       Some((sc, vp_ref, list_built)) => {
         let cancel_bring : signals::Ref[() -> Unit] = view::ref_new(fn() { () })
@@ -5254,7 +5360,12 @@ fn build_split_tab_row_by(
       let m = pair_merge_k()
       if m >= 0.999 { SHELL_SPLIT_GROUP_PAD } else { SHELL_SPLIT_GROUP_PAD * m }
     }
-    let half_h_by = fn() -> Double { SHELL_ROW_H - 2.0 * card_pad() }
+    let half_h_by = fn() -> Double {
+      match rail_at {
+        Some((at, _)) if !at.pinned_layout.get() => RAIL_PITCH
+        _ => SHELL_ROW_H - 2.0 * card_pad()
+      }
+    }
     let _ = slot.box(fn(card : view::View) -> Unit {
       let base_half_rect = fn(is_left : Bool) -> (Double, Double, Double, Double) {
         let (cx, cy, cw, ch) = card.laid_window_now()
@@ -5314,28 +5425,35 @@ fn build_split_tab_row_by(
       .grow(view::Live::Is(1.0))
       .basis(view::Live::Is(Some(0.0)))
       .min_width(view::Live::Is(Some(0.0)))
-      .height(view::Live::Is(Some(SHELL_ROW_H)))
-      .margin(view::Live::Is((lead, SP_2, SP_0, SP_2)))
-      .padding(view::Live::By(fn() {
-        let p = card_pad()
-        (p, p, p, p)
+      .height(rail_live(rail_at, Some(SHELL_ROW_H), Some(2.0 * RAIL_PITCH)))
+      .margin(rail_live_by(rail_at, (lead, SP_2, SP_0, SP_2), fn(at) {
+        if at.pinned_layout.get() { (lead, SP_2, SP_0, SP_2) }
+        else { let p = if in_cap() { SP_0 } else { RAIL_CAP_PAD }; (SP_0, p, SP_0, p) }
       }))
-      .radius(view::Live::Is(SHELL_SPLIT_GROUP_R))
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .ground(view::Live::By(fn() {
+      .padding(view::Live::By(fn() {
+        if rail_at is Some((at, _)) && !at.pinned_layout.get() { (SP_0, SP_0, SP_0, SP_0) }
+        else { let p = card_pad(); (p, p, p, p) }
+      }))
+      .radius(rail_live(rail_at, SHELL_SPLIT_GROUP_R, SHELL_SPLIT_SLOT_R))
+      .row(rail_live(rail_at, true, false))
+      .lines_up(rail_live(rail_at, Some(view::Along::Middle), None))
+      let card_ground = fn() -> Int64 {
         let m = pair_merge_k()
         let k = group_act_t()
         let h = group_hover_t()
-        if (k <= 0.0 && h <= 0.0) || m <= 0.0001 {
+        let d = model.dark()
+        let rail_rest = match rail_at {
+          Some((at, _)) => lg::alpha(sidebar_control_wash(d, sidebar_paper()), 1.0 - at.p.shown(card))
+          None => 0x00000000L
+        }
+        if rail_rest == 0x00000000L && ((k <= 0.0 && h <= 0.0) || m <= 0.0001) {
           return 0x00000000L
         }
-        let d = model.dark()
-        let rest = lg::alpha(shell_wash_hover(d), h)
+        let rest = lg::over(rail_rest, lg::alpha(shell_wash_hover(d), h))
         let base = if k <= 0.0 { rest } else { shell_mix_rgba(rest, shell_tab_selected(model), k) }
         if m >= 0.999 { base } else { lg::alpha(base, m) }
-      }))
-      .edge(view::Live::By(fn() {
+      }
+      let card_edge = fn() -> (Double, Int64) {
         let m = pair_merge_k()
         let k = group_act_t()
         if k <= 0.0 || m <= 0.0001 {
@@ -5344,8 +5462,8 @@ fn build_split_tab_row_by(
           let (w, c) = shell_tab_selected_edge(model.dark())
           (w, lg::alpha(c, k * m))
         }
-      }))
-      .shadow(view::Live::By(fn() {
+      }
+      let card_shadow = fn() -> (Double, Double, Int64) {
         let m = pair_merge_k()
         let k = group_act_t()
         if k <= 0.0 || m <= 0.0001 {
@@ -5354,8 +5472,21 @@ fn build_split_tab_row_by(
           let (blur, dy, c) = shell_row_lift(model.dark())
           (blur, dy, lg::alpha(c, k * m))
         }
-      }))
-      .shadow_outside(view::Live::Is(true))
+      }
+      let paint_card = fn(v : view::View) -> Unit {
+        let _ = v.ground(view::Live::By(card_ground)).edge(view::Live::By(card_edge))
+        .shadow(view::Live::By(card_shadow)).shadow_outside(view::Live::Is(true))
+      }
+      if rail_at is Some(_) {
+        let _ = card.box(fn(cw : view::View) -> Unit {
+          shell_rail_wash_box(
+            cw, rail_at, (Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)),
+            rail_icon_lead(SP_40), SP_40, SP_0, (Some(SP_8), Some(SP_0), Some(SP_8), Some(SP_0)),
+            SHELL_SPLIT_GROUP_R, SHELL_SPLIT_GROUP_R,
+          )
+          paint_card(cw)
+        })
+      } else { paint_card(card) }
       build_split_tab_half(
         card,
         left_by,
@@ -5370,17 +5501,20 @@ fn build_split_tab_row_by(
         merge_ground=half_merge_ground(true),
         base_rect_by=Some(fn() { base_half_rect(true) }),
         tips~,
+        rail_at~,
+        is_left=true,
       )
       // Centered 1pt x 16pt divider between the two halves when inactive; transparent 1pt breathing gap when active.
       let _ = card.box(fn(sep : view::View) -> Unit {
-        let _ = sep
-        .rigid()
-        .width(view::Live::Is(Some(1.0)))
-        .height(view::Live::Is(Some(SHELL_SPLIT_DIVIDER_H)))
-        .points(view::Live::Is(false))
+        let _ = sep.rigid().width(view::Live::Is(Some(1.0))).height(view::Live::Is(Some(SHELL_SPLIT_DIVIDER_H))).points(view::Live::Is(false))
         .ground(view::Live::By(fn() {
-          if group_active() { 0x00000000L } else { lg::alpha(shell_frame_divider(model.dark()), pair_merge_k()) }
+          if group_active() { return 0x00000000L }
+          let k = match rail_at { Some((at, _)) => rail_pin_chrome_fade(at, sep); None => 1.0 }
+          if k <= 0.0 { 0x00000000L } else { lg::alpha(shell_frame_divider(model.dark()), pair_merge_k() * k) }
         }))
+        if rail_at is Some((at, _)) {
+          let _ = sep.over(view::Live::By(fn() { !at.pinned_layout.get() })).hides(view::Live::By(fn() { !at.pinned_layout.get() }))
+        }
       })
       build_split_tab_half(
         card,
@@ -5396,6 +5530,8 @@ fn build_split_tab_row_by(
         merge_ground=half_merge_ground(false),
         base_rect_by=Some(fn() { base_half_rect(false) }),
         tips~,
+        rail_at~,
+        is_left=false,
       )
     })
   })
@@ -5840,6 +5976,7 @@ fn sidebar_plain_row(
   gap~ : Double = SP_10,
   sinks~ : Bool = false,
   renaming~ : () -> Bool = fn() { false },
+  rail_at~ : Option[(RailPlace, motion::Moves)] = None,
 ) -> Unit {
   let _ = headless::button(
     parent,
@@ -5852,17 +5989,27 @@ fn sidebar_plain_row(
       let _ = fh
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .min_height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
-      .padding(view::Live::By(fn() { (edge + icon_in(), SP_0, SP_8, SP_0) }))
-      .gap(view::Live::Is(gap))
+      .min_height(rail_live(rail_at, Some(SHELL_ROW_SLOT_H), Some(RAIL_PITCH)))
+      .padding(view::Live::By(fn() {
+        if rail_at is Some((at, _)) && !at.pinned_layout.get() {
+          (rail_icon_lead(icon), SP_0, SP_16, SP_0)
+        } else {
+          (edge + icon_in(), SP_0, SP_8, SP_0)
+        }
+      }))
+      .gap(rail_live(rail_at, gap, RAIL_TITLE_X - rail_icon_lead(icon) - icon))
       if sinks {
         shell_press(fh, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
       }
       let _ = fh.box(fn(wash : view::View) -> Unit {
+        shell_rail_wash_box(
+          wash, rail_at,
+          (Some(edge), Some(SP_2), Some(SP_0), Some(SP_2)),
+          rail_icon_lead(RAIL_FACE), RAIL_FACE, SP_2,
+          (Some(edge), Some(SP_2), Some(SP_8), Some(SP_2)),
+          SHELL_ROW_R, SP_8,
+        )
         let _ = wash
-        .over(view::Live::Is(true), edges=(Some(edge), Some(SP_2), Some(SP_0), Some(SP_2)))
-        .points(view::Live::Is(false))
-        .radius(view::Live::Is(SHELL_ROW_R))
         .ground(view::Live::By(fn() {
           let d = model.dark()
           let hover_w = lg::over(lg::alpha(shell_wash_hover(d), hover_t()), lg::alpha(shell_wash_strong(d), strong_t()))
@@ -5882,11 +6029,15 @@ fn sidebar_plain_row(
         None => ()
       }
       let _ = fh.box(fn(lead : view::View) -> Unit {
+        if rail_at is Some((_, m)) {
+          m.moves_with(lead)
+        }
         let _ = lead.width(view::Live::Is(Some(icon))).height(view::Live::Is(Some(icon))).shrink(view::Live::Is(0.0)).center()
         leading(lead)
       })
       let _ = fh.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).cut()
+        shell_rail_title_fade(tw, rail_at)
         // (Zen's New Tab keeps `--zen-tabs-dimmed-text-color`, 70% of the ink; a folder's name is the ink)
         let _ = <ui::Text
           in={tw}
@@ -6274,6 +6425,7 @@ fn build_sidebar_contents(
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
   trailing_seam~ : () -> Double = fn() { SP_0 },
+  trailing_inset~ : () -> Double = fn() { SHELL_DOCKED_TRAILING_INSET },
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_trailing_reserved~ : Option[() -> Double] = None,
   hovered~ : () -> Bool = fn() { false },
@@ -6291,12 +6443,14 @@ fn build_sidebar_contents(
   swipe~ : Option[ShellSpaceSwipe] = None,
   body_veil~ : Option[() -> (Double, Double)] = None,
   window_id~ : () -> String = fn() { "" },
+  rail_place~ : Option[(RailPlace, view::View)] = None,
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
   let dr = TabDrag::new(
     edge,
     trailing_seam=trailing_seam,
+    card_w=match rail_place { Some((at, _)) => Some(at.width); None => None },
     external_enabled=external_tab_drag,
     external_commits=external_tab_drag_commits,
     external_card_shown=external_card_shown,
@@ -6355,6 +6509,19 @@ fn build_sidebar_contents(
   // (all of it above the foot's bar, given up while something the host lays over it covers it (the Library): no
   // press, no keyboard focus, nothing read out, none of it lit by the pointer under the cover)
   let outer = sb
+  let list_scroll = match tabs_scroll {
+    Some(sc) => sc
+    None => view::Scroll::new()
+  }
+  let rail_arm : signals::Ref[(view::View) -> Unit] = ui::ref_new(fn(_) { () })
+  let rail_at : Option[(RailPlace, motion::Moves)] = match rail_place {
+    Some((at, _)) => {
+      let (m, arm) = shell_rail_moves_for(outer, at)
+      rail_arm.v = arm
+      Some((at, m))
+    }
+    None => None
+  }
   let sidebar_tips = sidebar_tips_new()
   let space_tips = space_tips_new()
   sidebar_tips.on_open.v = fn() { space_tips.group.dismiss() }
@@ -6421,6 +6588,9 @@ fn build_sidebar_contents(
     space_tips.held = fn() { false }
     sidebar_tips.entries.clear()
     space_tips.anchors.v = []
+    if rail_at is Some((at, _)) {
+      at.on_layout_flip.v = fn(_to_pin, _topo, _restore, apply) { apply() }
+    }
   })
   let sb = outer.box(fn(body : view::View) -> Unit {
     let _ = body.fill().gap(view::Live::Is(SP_0))
@@ -6469,15 +6639,57 @@ fn build_sidebar_contents(
   // 2. Essentials (Zen's `.zen-essentials-container`): the columns Zen's grid takes (`shell_essentials_cols`), each
   //    tile 46pt tall with 8pt corners, 8pt apart (Zen's 4pt gap and each tile's 2pt margin: here 4pt round each).
   // (none in a private window: Arc's Incognito keeps no Favorites)
-  sb.show(fn() { model.favorites().length() > 0 && !shell_private_on() }, fn(fav_outer : view::View) -> Unit {
+  let list_area = match rail_at {
+    None => sb
+    Some((at, m)) =>
+      sb.box(fn(la : view::View) -> Unit {
+        let _ = la.fill().gap(view::Live::Is(SP_0)).min_height(view::Live::Is(Some(0.0)))
+        .margin(view::Live::By(fn() {
+          let (lp, tp) = shell_rail_pads(at, trailing_inset())
+          (SP_0 - lp, if at.pinned_layout.get() || shell_private_on() { SP_4 } else { RAIL_TOP }, SP_0 - tp, SP_0)
+        }))
+        .padding(view::Live::By(fn() { let (lp, tp) = shell_rail_pads(at, trailing_inset()); (lp, SP_0, tp, SP_0) }))
+        .clips(view::Live::By(fn() { !at.settled_pinned.get() }))
+        .bounds_input(view::Live::By(fn() { !at.pinned_layout.get() }))
+        m.reshapes(la)
+      })
+  }
+  let fav_has_below = fn() -> Bool {
+    model.folders().length() > 0 || sidebar_pinned_tabs(model).length() > 0 || (model.today_tab_ids)().length() > 0 || !shell_private_on()
+  }
+  let fav_outer_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  list_area.show(fn() { model.favorites().length() > 0 && !shell_private_on() }, fn(fav_outer : view::View) -> Unit {
+    fav_outer_ref.v = Some(fav_outer)
+    let _ = fav_outer.owns(fn() {
+      if fav_outer_ref.v is Some(cur) && cur.same(fav_outer) {
+        fav_outer_ref.v = None
+      }
+    })
     let fav_sc = view::Scroll::new()
+    if rail_at is Some((at, m)) {
+      let _ = fav_outer
+      .over(view::Live::By(fn() { !at.pinned_layout.get() }), edges=(Some(SP_0), Some(SP_0), Some(SP_0), None))
+      .stacked(view::Live::By(fn() { if at.pinned_layout.get() { 0 } else { 2 } }))
+      .wheel_passes()
+      .offset(view::Live::By(fn() {
+        if at.pinned_layout.get() { (SP_0, SP_0) } else { (SP_0, list_scroll.past_drawn_now() - list_scroll.drawn_now()) }
+      }))
+      m.reshapes(fav_outer)
+    }
     let _ = fav_outer
     .rigid()
     .margin(view::Live::By(fn() {
+      let (hl, hr) = match rail_at {
+        Some((at, _)) => if !at.pinned_layout.get() { return (SP_0, SP_0, SP_0, SP_0) } else { shell_rail_hh_pads(at) }
+        None => (SP_0, SP_0)
+      }
       let inset = if windows_flyout() { 3.0 } else { SP_0 }
-      (inset - SP_4, if windows_flyout() { 3.0 } else { SP_4 }, SP_0 - SP_4, SP_0)
+      (inset - SP_4 + hl, if windows_flyout() { 3.0 } else { SP_4 }, SP_0 - SP_4 + hr, SP_0)
     }))
     .max_height(view::Live::By(fn() {
+      if rail_at is Some((at, _)) && !at.pinned_layout.get() {
+        return None
+      }
       let wh = sb.window_h()
       if wh > 0.0 && dr.fav_cols(fav_outer, model.favorites().length()) == 1 {
         Some(dmath::max(FAV_ROW_H * 2.0, (wh - 280.0) * 0.55))
@@ -6485,11 +6697,14 @@ fn build_sidebar_contents(
         None
       }
     }))
-    let _ = fav_outer.scrolls(fav_sc, fn(fav_grid : view::View) -> Unit {
+    let fav_vp = fav_outer.scrolls(fav_sc, fn(fav_grid : view::View) -> Unit {
     dr.favs.v = Some(fav_grid)
     let drop_t = shell_fade(fav_grid, fn() { dr.id.get() != "" && dr.fav_joins.get() }, duration_ms=MO_KEY_MS)
     let order_c = signals::computed(fn(_prev) -> Array[String] { fav_order(fav_ids(model.favorites()), dr.fav_aim.get()) })
-    let cols_c = signals::computed(fn(_prev) -> Int { dr.fav_cols(fav_grid, order_c.get().length()) })
+    let cols_c = signals::computed(fn(_prev) -> Int {
+      if rail_at is Some((at, _)) && !at.pinned_layout.get() { return 1 }
+      dr.fav_cols(fav_grid, order_c.get().length())
+    })
     // (the tiles a drag moves glide to their new places from where they were drawn, their columns' middles apart, laid
     // out there once; the held one goes by its copy)
     let glides : Map[String, (Double, Double) -> Unit] = Map::new()
@@ -6511,9 +6726,12 @@ fn build_sidebar_contents(
         }
       }
     })
-    let _ = fav_grid
-    .row(view::Live::Is(true))
-    .wraps(view::Live::Is(Some(SP_0)))
+    let _ = match rail_at {
+      None => fav_grid.row(view::Live::Is(true)).wraps(view::Live::Is(Some(SP_0)))
+      Some((at, _)) => fav_grid
+        .row(view::Live::By(fn() { at.pinned_layout.get() }))
+        .wraps(view::Live::By(fn() { if at.pinned_layout.get() { Some(SP_0) } else { None } }))
+    }
     // (its one Favorite held out of it: the room to bring it back to)
     .min_height(view::Live::By(fn() { if order_c.get().length() == 0 { Some(FAV_ROW_H) } else { None } }))
     .radius(view::Live::Is(SP_8 + SP_4))
@@ -6546,7 +6764,10 @@ fn build_sidebar_contents(
         let off_y = motion::NodeWay::new(0.0)
         let _ = row
         .width_share(view::Live::By(fn() { 1.0 / cols_c.get().to_double() }))
-        .padding(view::Live::Is((SP_4, SP_4, SP_4, SP_4)))
+        .padding(match rail_at {
+          Some((at, _)) => view::Live::By(fn() { if at.pinned_layout.get() { (SP_4, SP_4, SP_4, SP_4) } else { (SP_0, SP_0, SP_0, SP_0) } })
+          None => view::Live::Is((SP_4, SP_4, SP_4, SP_4))
+        })
         if fid == "" {
           let _ = row.height(view::Live::Is(Some(FAV_ROW_H)))
           return
@@ -6575,7 +6796,21 @@ fn build_sidebar_contents(
             let hover_t = shell_fade_asym(tile, fn() { btn.hovered() || btn.pressed() })
             // The open one is Zen's `essentials-favicon-bg` tile: the site's own color glowing 2pt round a plate.
             let act_t = shell_tab_active_fade(tile, fn() { fav_sig.get().active })
-            let _ = tile.fill().height(view::Live::Is(Some(FAV_TILE_H))).center()
+            match rail_at {
+              None => { let _ = tile.fill().height(view::Live::Is(Some(FAV_TILE_H))).center() }
+              Some((at, _)) => {
+                let _ = tile
+                .fill()
+                .height(view::Live::By(fn() { Some(if at.pinned_layout.get() { FAV_TILE_H } else { RAIL_PITCH }) }))
+                .row(view::Live::By(fn() { !at.pinned_layout.get() }))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .lies_along(view::Live::By(fn() { if at.pinned_layout.get() { view::Lies::Middle } else { view::Lies::Start } }))
+                .padding(view::Live::By(fn() {
+                  if at.pinned_layout.get() { (SP_0, SP_0, SP_0, SP_0) } else { (RAIL_ICON_X, SP_0, SP_8, SP_0) }
+                }))
+                .gap(view::Live::By(fn() { if at.pinned_layout.get() { SP_0 } else { SP_10 } }))
+              }
+            }
             dr.fav_tiles.set(key, tile)
             if sorts {
               tab_drag_gesture(tile, dr, model, emit, fn() { key }, fn(mx : Double, my : Double) -> Unit {
@@ -6613,14 +6848,22 @@ fn build_sidebar_contents(
               offset=SP_6,
             )
             let _ = tile.box(fn(wash : view::View) -> Unit {
+              shell_rail_wash_box(
+                wash, rail_at,
+                (Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)),
+                rail_icon_lead(RAIL_FACE), RAIL_FACE, SP_2,
+                (Some(SP_8), Some(SP_2), Some(SP_8), Some(SP_2)),
+                SP_8, SP_8,
+              )
               let _ = wash
-              .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
-              .radius(view::Live::Is(SP_8))
-              .points(view::Live::Is(false))
               .ground(view::Live::By(fn() {
                 let d = model.dark()
                 let h = hover_t()
-                let rest = shell_mix_rgba(sidebar_control_wash(d, sidebar_paper()), if d { 0xFFFFFF33L } else { 0x0000001AL }, h)
+                let rest_base = match rail_at {
+                  Some((at, _)) => lg::alpha(sidebar_control_wash(d, sidebar_paper()), rail_pin_chrome_fade(at, wash))
+                  None => sidebar_control_wash(d, sidebar_paper())
+                }
+                let rest = shell_mix_rgba(rest_base, if d { 0xFFFFFF33L } else { 0x0000001AL }, h)
                 let a = act_t()
                 if a <= 0.0 {
                   rest
@@ -6632,7 +6875,12 @@ fn build_sidebar_contents(
                     shell_mix(0xFFFFFFFFL, glow, 0.05)
                   }
                   let sel_alpha = if d { 0.24 - 0.04 * h } else { 0.95 - 0.05 * h }
-                  shell_mix_rgba(rest, lg::alpha(sel_base, sel_alpha), a)
+                  let pin_sel = lg::alpha(sel_base, sel_alpha)
+                  let sel = match rail_at {
+                    Some((at, _)) => shell_mix_rgba(shell_tab_selected(model), pin_sel, rail_pin_chrome_fade(at, wash))
+                    None => pin_sel
+                  }
+                  shell_mix_rgba(rest, sel, a)
                 }
               }))
               .edge(view::Live::By(fn() {
@@ -6642,12 +6890,33 @@ fn build_sidebar_contents(
                 } else {
                   let d = model.dark()
                   let glow = shell_essential_glow(fav_model, fav_sig.get())
-                  (1.0, lg::alpha(glow, (if d { 0.34 } else { 0.22 }) * a))
+                  let pin_e = (1.0, lg::alpha(glow, (if d { 0.34 } else { 0.22 }) * a))
+                  match rail_at {
+                    Some((at, _)) => {
+                      let k = rail_pin_chrome_fade(at, wash)
+                      let (rw, rc_c) = shell_tab_selected_edge(d)
+                      (rw + (pin_e.0 - rw) * k, shell_mix_rgba(lg::alpha(rc_c, a), pin_e.1, k))
+                    }
+                    None => pin_e
+                  }
                 }
               }))
               .shadow(view::Live::By(fn() {
                 let a = act_t()
-                if a <= 0.0 { (0.0, 0.0, 0x00000000L) } else { (1.5, 1.0, lg::alpha(if model.dark() { 0x00000058L } else { 0x00000024L }, a)) }
+                if a <= 0.0 {
+                  (0.0, 0.0, 0x00000000L)
+                } else {
+                  let d = model.dark()
+                  let pin_c = lg::alpha(if d { 0x00000058L } else { 0x00000024L }, a)
+                  match rail_at {
+                    Some((at, _)) => {
+                      let k = rail_pin_chrome_fade(at, wash)
+                      let (rb, ry, rc_c) = shell_row_lift(d)
+                      (rb + (1.5 - rb) * k, ry + (1.0 - ry) * k, shell_mix_rgba(lg::alpha(rc_c, a), pin_c, k))
+                    }
+                    None => (1.5, 1.0, pin_c)
+                  }
+                }
               }))
               .shadow_outside(view::Live::Is(true))
             })
@@ -6667,11 +6936,14 @@ fn build_sidebar_contents(
               }
             })
             let _ = tile.box(fn(icon_wrap : view::View) -> Unit {
+              if rail_at is Some((_, m)) { m.moves_with(icon_wrap) }
               let _ = icon_wrap
               .width(view::Live::Is(Some(SP_16)))
               .height(view::Live::Is(Some(SP_16)))
               .center()
-              .alpha(view::Live::By(fn() { if fav_sig.get().discarded { 0.55 } else { 1.0 } }))
+              if rail_at is None {
+                let _ = icon_wrap.alpha(view::Live::By(fn() { if fav_sig.get().discarded { 0.55 } else { 1.0 } }))
+              }
               icon_wrap.pick(
                 fn() {
                   shell_favicon_needs_skeleton(
@@ -6681,6 +6953,9 @@ fn build_sidebar_contents(
                   )
                 },
                 fn(slot : view::View, is_loading : Bool) -> Unit {
+                  if rail_at is Some(_) {
+                    let _ = slot.alpha(view::Live::By(fn() { if fav_sig.get().discarded { 0.55 } else { 1.0 } }))
+                  }
                   if is_loading {
                     shell_favicon_skeleton(slot, model, SP_16)
                   } else {
@@ -6697,6 +6972,28 @@ fn build_sidebar_contents(
                 },
                 at_once=true,
               )
+              if rail_at is Some((at, _)) {
+                // Ride `icon_wrap`'s FLIP offset so the fading title stays 10pt right of its own icon and clears
+                // before neighbouring grid rows converge (`p: 0..0.25`).
+                let _ = icon_wrap.box(fn(ft : view::View) -> Unit {
+                  let _ = ft
+                  .over_at(view::Live::Is((Some(RAIL_TITLE_X - RAIL_ICON_X), Some(SP_6 - 10.0), None, None)))
+                  .width(view::Live::By(fn() { Some(dmath::max(SP_0, (at.width)() - RAIL_TITLE_X - SP_8)) }))
+                  .height(view::Live::Is(Some(SP_24)))
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .clips(view::Live::Is(true))
+                  .points(view::Live::Is(false))
+                  .alpha(view::Live::By(fn() { rail_reveal_e(at, ft) * rail_unpin_fade(at, ft) }))
+                  .hides(view::Live::By(fn() { at.settled_pinned.get() }))
+                  let _ = <ui::Text in={ft} size={TX_ROW} weight={TX_ROW_WEIGHT} lines={1}
+                    color_by=>{
+                      let f = fav_sig.get()
+                      shell_tab_title_ink(model.dark(), sidebar_paper(), f.active, btn.hovered() || btn.pressed(), f.discarded)
+                    }
+                    text_by=>{fav_sig.get().title} />.allow_ellipsis(view::Live::Is(true))
+                })
+              }
             })
             // Compact bottom-right audio/muted badge for live Essentials tabs, kept through a pause as a row's speaker.
             let tile_audio_c = shell_audio_shown(tile, fn() { let f = fav_sig.get(); (f.tab_id, f.audible, f.muted, f.discarded) })
@@ -6704,27 +7001,14 @@ fn build_sidebar_contents(
               fn() { tile_audio_c.get() },
               at_once=true,
               fn(ab : view::View) -> Unit {
-                let _ = ab
-                .over_at(view::Live::Is((None, None, Some(3.0), Some(3.0))))
-                .width(view::Live::Is(Some(14.0)))
-                .height(view::Live::Is(Some(14.0)))
-                .radius(view::Live::Is(7.0))
-                .center()
-                .points(view::Live::Is(false))
-                .ground(view::Live::By(fn() { if model.dark() { 0x2C2C32FFL } else { 0xFFFFFFFFL } }))
-                .edge(view::Live::By(fn() {
-                  (lg::hairline_w, if model.dark() { 0xFFFFFF30L } else { 0x0000001CL })
-                }))
-                ab.pick(
-                  fn() { fav_sig.get().muted },
-                  fn(slot : view::View, is_muted : Bool) -> Unit {
-                    let _ = shell_icon(
-                      slot,
-                      if is_muted { ICON_VOLUME_MUTE_FILLED } else { ICON_VOLUME_FILLED },
-                      size=IC_XS,
-                      color_by=fn() { if model.dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL } },
-                    )
-                  },
+                if rail_at is Some((_, m)) { m.moves_with(ab) }
+                shell_rail_audio_badge(
+                  ab, model.dark, fn() { fav_sig.get().muted },
+                  over_at=Some(rail_live(
+                    rail_at,
+                    (None, None, Some(3.0), Some(3.0)),
+                    (Some(RAIL_ICON_X + SP_8), Some((RAIL_PITCH - SP_16) / 2.0 + SP_8), None, None),
+                  )),
                 )
               },
             )
@@ -6733,8 +7017,27 @@ fn build_sidebar_contents(
       },
       at_once=true,
     )
+    if rail_at is Some((at, m)) {
+      fav_list.show(fn() { !at.settled_pinned.get() && fav_has_below() }, at_once=true, fn(band : view::View) -> Unit {
+        let _ = band.over(view::Live::By(fn() { at.pinned_layout.get() }), edges=(Some(SP_0), None, Some(SP_0), Some(SP_0)))
+        .width_share(view::Live::Is(1.0)).height(view::Live::Is(Some(RAIL_SEP_H))).rigid()
+        .lines_up(view::Live::Is(Some(view::Along::Middle))).row(view::Live::Is(true)).points(view::Live::Is(false))
+        .alpha(view::Live::By(fn() { rail_cap_fade(at, band) }))
+        let _ = band.box(fn(line : view::View) -> Unit {
+          let _ = line.grow(view::Live::By(fn() { if at.rail_narrow.get() { 0.0 } else { 1.0 } }))
+          .width(view::Live::By(fn() { if at.rail_narrow.get() { Some(SP_20) } else { None } }))
+          .height(view::Live::Is(Some(1.0))).lays_out_alone()
+          .margin(view::Live::By(fn() { if at.rail_narrow.get() { (rail_icon_lead(SP_20), SP_0, SP_0, SP_0) } else { (SP_16, SP_0, SP_16, SP_0) } }))
+          .ground(view::Live::By(fn() { if model.dark() { 0xFFFFFF1AL } else { 0x0000001AL } }))
+          m.reshapes(line)
+        })
+      })
+    }
     })
     }, slop=ui::touch_slop(), fill=false, fades=true)
+    if rail_at is Some((_, m)) {
+      m.reshapes(fav_vp)
+    }
   })
 
   // 2b. The Space's name over its pinned tabs (Zen's `.zen-current-workspace-indicator`, Arc's Space title): 44pt, 17pt
@@ -6757,7 +7060,7 @@ fn build_sidebar_contents(
     SP_4 + (if n == 0 { 1 } else { (n + cols - 1) / cols }).to_double() * FAV_ROW_H
   })
   let lag = motion::NodeWay::new(0.0)
-  let foot = sb.box(fn(p : view::View) -> Unit { let _ = p.fill().gap(SP_0) })
+  let foot = list_area.box(fn(p : view::View) -> Unit { let _ = p.fill().gap(SP_0) })
   let _ = foot.clips(view::Live::By(fn() { lag.shown(foot) > 0.0 }), down=true)
   let grid_was = view::ref_new((SP_0, false))
   foot.reacts(fn() { (grid_h.get(), dr.fav_aim.get().0 != "") }, fn(now : (Double, Bool)) -> Unit {
@@ -6792,6 +7095,19 @@ fn build_sidebar_contents(
   }
   // (a private window has no Space: no name over its tabs, its Private mark in the divider below: Arc's Incognito)
   page.show(fn() { !shell_private_on() }, at_once=true, fn(hs : view::View) -> Unit {
+    if rail_at is Some((at, m)) {
+      let _ = hs
+      .over(view::Live::By(fn() { !at.pinned_layout.get() }), edges=(Some(edge), Some(SP_0), Some(SP_2), None))
+      // Park the hidden Space header at its Pinned vertical slot (directly below the Pinned Favorites grid) so it
+      // fades in/out in place without crossing Favorites or scrolled tab rows.
+      .margin(view::Live::By(fn() {
+        (SP_0, if at.pinned_layout.get() { SP_0 } else { grid_h.get() }, SP_0, SP_0)
+      }))
+      .alpha(view::Live::By(fn() { rail_ramp(at.p.shown(hs), 0.92, 1.0) }))
+      .presses(view::Live::By(fn() { at.pinned_layout.get() }))
+      .in_use(view::Live::By(fn() { at.pinned_layout.get() }))
+      .hides(view::Live::By(fn() { !at.pinned_layout.get() && at.settled.get() }))
+    }
     let rename_on = fn() -> Bool {
       hooks is Some(h) && h.space_header_rename is Some(rn) && (rn.on)()
     }
@@ -6886,10 +7202,17 @@ fn build_sidebar_contents(
       let dimmed = fn() { sidebar_dimmed_ink(model.dark(), sidebar_paper()) }
       let _ = row.box(fn(wash : view::View) -> Unit {
         let _ = wash
-        .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_4), Some(SP_0), Some(SP_4)))
+        .over_at(match rail_at {
+          Some((at, _)) => view::Live::By(fn() {
+            let (hl, hr) = shell_rail_hh_pads(at)
+            (Some(hl), Some(SP_4), Some(hr), Some(SP_4))
+          })
+          None => view::Live::Is((Some(SP_0), Some(SP_4), Some(SP_0), Some(SP_4)))
+        })
         .points(view::Live::Is(false))
         .radius(view::Live::Is(SHELL_ROW_R))
         .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
+        if rail_at is Some((_, m)) { m.reshapes(wash) }
         shell_focus_ring(wash, head_focused, SHELL_ROW_R)
       })
       let _ = headless::button(
@@ -6912,7 +7235,10 @@ fn build_sidebar_contents(
           .height(view::Live::Is(Some(44.0)))
           .rigid()
           .gap(view::Live::Is(SPACE_HEAD_GAP))
-          .padding(view::Live::By(fn() { (if windows_flyout() { SP_12 } else { 9.0 }, SP_0, SP_8, SP_0) }))
+          .padding(view::Live::By(fn() {
+            let (hl, hr) = match rail_at { Some((at, _)) => shell_rail_hh_pads(at); None => (SP_0, SP_0) }
+            ((if windows_flyout() { SP_12 } else { 9.0 }) + hl, SP_0, SP_8 + hr, SP_0)
+          }))
           // While the trailing `...` button occupies the right end (including its fade-out), exclude its rect from the
           // fold button so a tap or touch on the fading `...` never falls through to fold pinned tabs.
           .takes(fn(w : Double, ht : Double, _at : Double) -> Array[(Double, Double, Double, Double)] {
@@ -6925,6 +7251,7 @@ fn build_sidebar_contents(
           // (one 16pt square in the favicons' column: the Space's icon, and over it the chevron that takes its place,
           // each shrinking a little as it fades out and growing back as it fades in, about the square's middle)
           let _ = h.box(fn(sq : view::View) -> Unit {
+            if rail_at is Some((_, m)) { m.moves_with(sq) }
             if hooks is Some(hk) && hk.on_space_icon_view is Some(cb) { cb(sq) }
             let _ = sq.width(view::Live::Is(Some(IC_MD))).height(view::Live::Is(Some(IC_MD))).rigid().points(view::Live::Is(false))
             let _ = sq.box(fn(mark : view::View) -> Unit {
@@ -6949,6 +7276,7 @@ fn build_sidebar_contents(
             })
           })
           let _ = h.box(fn(tw : view::View) -> Unit {
+            if rail_at is Some((_, m)) { m.moves_with(tw) }
             let _ = tw
             .grow(view::Live::Is(1.0))
             .basis(view::Live::Is(Some(SP_0)))
@@ -7022,10 +7350,6 @@ fn build_sidebar_contents(
   })
 
   // 3. Scrollable folders + Today tabs.
-  let list_scroll = match tabs_scroll {
-    Some(sc) => sc
-    None => view::Scroll::new()
-  }
   let list_vp : signals::Ref[Option[view::View]] = ui::ref_new(None)
   let list_built : signals::Ref[Bool] = ui::ref_new(false)
   let in_sight = Some((list_scroll, list_vp, list_built))
@@ -7044,11 +7368,55 @@ fn build_sidebar_contents(
       let s = trailing_seam()
       if s > SP_0 { s + sb_inset } else { SP_0 }
     }
+    let scroll_left_bleed = fn() -> Double { match rail_at { Some((at, _)) if !at.pinned_layout.get() => shell_rail_pads(at, trailing_inset()).0; _ => edge } }
+    let scroll_right_bleed = fn() -> Double { match rail_at { Some((at, _)) if !at.pinned_layout.get() => shell_rail_pads(at, trailing_inset()).1; _ => SP_2 + scroll_extra() } }
+    let row_left_pad = fn() -> Double { match rail_at { Some((at, _)) => shell_rail_hh_pads(at).0; None => SP_0 } }
+    let row_right_pad = fn() -> Double { match rail_at { Some((at, _)) if !at.pinned_layout.get() => SP_0; Some((at, _)) => scroll_right_bleed() + shell_rail_hh_pads(at).1; None => scroll_right_bleed() } }
     let _ = scroll_host
     .fill()
     .lays_out_alone()
-    .margin(view::Live::By(fn() { (SP_0 - edge, SP_0, SP_0 - SP_2 - scroll_extra(), SP_0) }))
+    .margin(view::Live::By(fn() { (SP_0 - scroll_left_bleed(), SP_0, SP_0 - scroll_right_bleed(), SP_0) }))
     .says(view::Live::Is(Some(view::said(view::Role::Group, label="Tabs"))))
+    if rail_at is Some((at, _)) {
+      let has_favs = fn() -> Bool { model.favorites().length() > 0 && !shell_private_on() }
+      let hs_clip_pad = fn() -> Double {
+        if !shell_private_on() && at.p.shown(scroll_host) > 0.92 { SP_32 + SP_4 } else { SP_0 }
+      }
+      let fav_clip_top = fn() -> Double {
+        if at.settled_pinned.get() { return SP_0 }
+        let p_now = at.p.shown(scroll_host)
+        let pad = if at.pinned_layout.get() { SP_0 } else { hs_clip_pad() }
+        if at.pinned_layout.get() {
+          if shell_private_on() { return SP_0 }
+          let n_favs = model.favorites().length()
+          let rail_h = if n_favs > 0 {
+            n_favs.to_double() * RAIL_PITCH + (if fav_has_below() { RAIL_SEP_H } else { SP_0 })
+          } else {
+            SP_0
+          }
+          let _ = scroll_host.laid_size_told()
+          let rail_top_y = RAIL_TOP + rail_h
+          let pin_top_y = scroll_host.laid_window_now().1
+          return (rail_top_y - pin_top_y) * (1.0 - p_now)
+        }
+        if !has_favs() { return pad }
+        guard fav_outer_ref.v is Some(fv) && fv.alive() else { return pad }
+        let _ = fv.laid_size_told()
+        let g = fv.tree.ground_drawn_of(fv.id())
+        let sc = list_scroll.drawn_now() - list_scroll.past_drawn_now()
+        let fv_h = fv.laid_size().1
+        let pin_h = dmath::max(SP_0, grid_h.get() - SP_4)
+        let from_g = fv_h + g.dy + g.dh - sc
+        let from_p = (fv_h - sc) * (1.0 - p_now) + pin_h * p_now
+        dmath::max(SP_0, dmath::max(from_g, from_p)) + pad
+      }
+      let _ = scroll_host
+      .clips(view::Live::By(fn() { !at.settled_pinned.get() && (has_favs() || !shell_private_on()) }))
+      .ground_drawn(view::Live::By(fn() {
+        let cut = fav_clip_top()
+        view::GroundShape::{ dx: SP_0, dy: cut, dw: SP_0, dh: 0.0 - cut, corners: None }
+      }))
+    }
     if hooks is Some(h) && h.on_list_blank_menu is Some(open) {
       // (none over a tab in hand or still landing)
       scroll_host.on_menu(fn(m : view::Menu) -> Unit {
@@ -7090,7 +7458,10 @@ fn build_sidebar_contents(
       fn() -> Int64 { lg::alpha(lg::surface_for((model.dark)()).ink, a) }
     }
     let sb_bar = view::ScrollBar::{
-      drawn: sb_bar_base.drawn,
+      drawn: match rail_at {
+        Some((at, _)) => fn() { (sb_bar_base.drawn)() && (at.pinned_layout.get() || !(at.right)() || at.ends_free.get()) }
+        None => sb_bar_base.drawn
+      },
       ink: sb_ink(0.26),
       ink_held: sb_ink(0.45),
       ease: sb_bar_base.ease,
@@ -7292,6 +7663,24 @@ fn build_sidebar_contents(
       if prev is Some(old) && old.kept != kept { folding = true }
       SidebarRows::{ raw, keys, pins, previous, shut, kept, folding }
     }, same=fn(a, b) { a.raw == b.raw && a.keys == b.keys && a.shut == b.shut })
+    let folder_cap_top : signals::Keyed[String] = signals::keyed()
+    let folder_cap_mid : signals::Keyed[String] = signals::keyed()
+    let folder_cap_bot : signals::Keyed[String] = signals::keyed()
+    if rail_at is Some(_) {
+      scroll_host.reacts(fn() { rows.get().raw }, fn(raw : Array[String]) -> Unit {
+        let caps = rail_open_folder_caps(raw, fn(fid) { shell_folder_depth(model.folder_by_id, fid) })
+        let (tops, mids, bots) : (Array[String], Array[String], Array[String]) = ([], [], [])
+        for k in raw {
+          match caps.get(k) {
+            Some(v) if v == RAIL_CAP_TOP => tops.push(k)
+            Some(v) if v == RAIL_CAP_MID => mids.push(k)
+            Some(v) if v == RAIL_CAP_BOT => bots.push(k)
+            _ => ()
+          }
+        }
+        folder_cap_top.set(tops); folder_cap_mid.set(mids); folder_cap_bot.set(bots)
+      }, at_start=true)
+    }
     // (what a folder holds: its open tabs, its saved links, its subfolders, its pairs)
     list_place.set_curtain(fn(k) {
       rows.get().folding && { let s = sidebar_row_shape(k); s == 1 || s == 2 || s == 3 || s == 7 }
@@ -7535,6 +7924,28 @@ fn build_sidebar_contents(
       let _ = row_host
       .offset(view::Live::By(fn() { (SP_0, row_drag_shift.shown(row_host)) }))
       .presses(view::Live::By(fn() { !(dr.cancel_returning.get() && row_drag_shift.shown(row_host).abs() > 1.0) }))
+      let folder_cap_of = fn() -> Int {
+        if rail_at is None { return RAIL_CAP_NONE }
+        let k = key_by()
+        if folder_cap_top.has(k) { RAIL_CAP_TOP } else if folder_cap_mid.has(k) { RAIL_CAP_MID } else if folder_cap_bot.has(k) { RAIL_CAP_BOT } else { RAIL_CAP_NONE }
+      }
+      if rail_at is Some((at, _)) {
+        row_host.show(fn() { folder_cap_of() != RAIL_CAP_NONE && !at.settled_pinned.get() }, at_once=true, fn(cap : view::View) -> Unit {
+          shell_rail_wash_box(
+            cap, rail_at, (Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)),
+            rail_icon_lead(SP_40), SP_40, SP_0, (Some(SP_8), Some(SP_0), Some(SP_8), Some(SP_0)),
+            RAIL_CAP_R, RAIL_CAP_R, rail_only=true,
+            v_edges=Some(fn() { let c = folder_cap_of(); (if (c & RAIL_CAP_TOP) != 0 { RAIL_CAP_PAD } else { SP_0 }, if (c & RAIL_CAP_BOT) != 0 { RAIL_CAP_PAD } else { SP_0 }) }),
+          )
+          let _ = cap.corners(view::Live::By(fn() {
+            let c = folder_cap_of()
+            let t = if (c & RAIL_CAP_TOP) != 0 { RAIL_CAP_R } else { SP_0 }
+            let b = if (c & RAIL_CAP_BOT) != 0 { RAIL_CAP_R } else { SP_0 }
+            Some((t, t, b, b))
+          })).alpha(view::Live::By(fn() { rail_cap_fade(at, cap) })).ground(view::Live::By(fn() { sidebar_control_wash(model.dark(), sidebar_paper()) }))
+        })
+      }
+      let rail_cap_pb = fn() -> Double { if rail_at is Some((at, _)) && !at.pinned_layout.get() && (folder_cap_of() & RAIL_CAP_BOT) != 0 { RAIL_CAP_PAD } else { SP_0 } }
       let shape = sidebar_row_shape(signals::untracked(key_by))
       if shape == 0 || shape == 1 || shape == 2 {
         let prefix_len = if shape == 0 { 2 } else { 3 }
@@ -7567,7 +7978,7 @@ fn build_sidebar_contents(
         )
         let item_by = fn() -> ShellTabItem { item_memo.get() }
         if shape == 0 {
-          let _ = row_host.padding(view::Live::By(fn() { (SP_0, SP_0, SP_2 + scroll_extra(), SP_0) }))
+          let _ = row_host.padding(view::Live::By(fn() { (row_left_pad(), SP_0, row_right_pad(), rail_cap_pb()) }))
         } else {
           let target_indent = fn() -> Double {
             let fid = item_memo.get().folder_id
@@ -7589,10 +8000,17 @@ fn build_sidebar_contents(
             at_start=false,
           )
           let _ = row_host.padding(view::Live::By(fn() {
-            (tab_indent_way.shown(row_host), SP_0, SP_2 + scroll_extra(), SP_0)
+            let ind = match rail_at {
+              Some((at, _)) if !at.pinned_layout.get() => SP_0
+              _ => tab_indent_way.shown(row_host)
+            }
+            (ind + row_left_pad(), SP_0, row_right_pad(), rail_cap_pb())
           }))
         }
-        build_tab_row_by(row_host, item_by, row_model, emit, hooks, dr, indent=SP_0, list_scroll=in_sight, active_keyed=active_keyed_opt, tips=Some(sidebar_tips))
+        build_tab_row_by(
+          row_host, item_by, row_model, emit, hooks, dr,
+          indent=SP_0, list_scroll=in_sight, active_keyed=active_keyed_opt, tips=Some(sidebar_tips), rail_at~,
+        )
       } else if shape == 6 || shape == 7 {
         let prefix_len = if shape == 6 { 3 } else { 4 }
         let empty_tab = fn(raw_id : String) -> ShellTabItem {
@@ -7644,7 +8062,7 @@ fn build_sidebar_contents(
           same=same_tab_item,
         )
         if shape == 6 {
-          let _ = row_host.padding(view::Live::By(fn() { (SP_0, SP_0, SP_2 + scroll_extra(), SP_0) }))
+          let _ = row_host.padding(view::Live::By(fn() { (row_left_pad(), SP_0, row_right_pad(), rail_cap_pb()) }))
         } else {
           let target_indent = fn() -> Double {
             let fid = left_memo.get().folder_id
@@ -7666,7 +8084,11 @@ fn build_sidebar_contents(
             at_start=false,
           )
           let _ = row_host.padding(view::Live::By(fn() {
-            (split_indent_way.shown(row_host), SP_0, SP_2 + scroll_extra(), SP_0)
+            let ind = match rail_at {
+              Some((at, _)) if !at.pinned_layout.get() => SP_0
+              _ => split_indent_way.shown(row_host)
+            }
+            (ind + row_left_pad(), SP_0, row_right_pad(), rail_cap_pb())
           }))
         }
         build_split_tab_row_by(
@@ -7681,6 +8103,9 @@ fn build_sidebar_contents(
           list_scroll=in_sight,
           active_keyed=active_keyed_opt,
           tips=Some(sidebar_tips),
+          rail_at~,
+          in_cap=fn() { folder_cap_of() != RAIL_CAP_NONE },
+          sidebar_paper~,
         )
       } else if shape == 3 {
         let folder_memo = signals::computed_by(
@@ -7696,8 +8121,16 @@ fn build_sidebar_contents(
         )
         let folder_id_c = signals::computed(fn(_prev) -> String { folder_memo.get().id })
         let _ = row_host.padding(view::Live::By(fn() {
-          let d = shell_folder_depth(model.folder_by_id, folder_id_c.get())
-          (d.to_double() * SHELL_FOLDER_INDENT, SP_0, SP_2 + scroll_extra(), SP_0)
+          let ind = match rail_at {
+            Some((at, _)) if !at.pinned_layout.get() => SP_0
+            _ => shell_folder_depth(model.folder_by_id, folder_id_c.get()).to_double() * SHELL_FOLDER_INDENT
+          }
+          let pt = if rail_at is Some((at, _)) && !at.pinned_layout.get() && (folder_cap_of() & RAIL_CAP_TOP) != 0 {
+            RAIL_CAP_PAD
+          } else {
+            SP_0
+          }
+          (ind + row_left_pad(), pt, row_right_pad(), SP_0)
         }))
         let is_collapsed = fn() -> Bool { folder_memo.get().collapsed }
         let bound_fid : signals::Ref[String] = ui::ref_new("")
@@ -7794,6 +8227,7 @@ fn build_sidebar_contents(
           icon_in=fn() { SP_2 },
           gap=SP_4,
           renaming=fn() { folder_row is Some(fr) && (fr.renaming)(folder_id_c.get()) },
+          rail_at~,
         )
         if folder_row is Some(fr) {
           row_host.show(fn() { (fr.renaming)(folder_id_c.get()) }, at_once=true, fn(at : view::View) -> Unit {
@@ -7861,7 +8295,7 @@ fn build_sidebar_contents(
           }
         })
       } else if shape == 4 {
-        let _ = row_host.padding(view::Live::By(fn() { (SP_0, SP_0, SP_2 + scroll_extra(), SP_0) }))
+        let _ = row_host.padding(view::Live::By(fn() { (row_left_pad(), SP_0, row_right_pad(), SP_0) }))
         // The Pinned / Unpinned separator (Zen's `.pinned-tabs-container-separator`): 22pt, a 1pt hairline 15pt in
         // from the window edge. While the sidebar is hovered and a tab below can be cleared, `Clear` takes its end and
         // the hairline stops 8pt before it (never under it).
@@ -7879,20 +8313,51 @@ fn build_sidebar_contents(
           .rigid()
           .row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .height(view::Live::By(fn() { Some(if shell_private_on() { SHELL_PRIVATE_ROW_H } else { 22.0 }) }))
+          .height(view::Live::By(fn() {
+            if shell_private_on() {
+              Some(SHELL_PRIVATE_ROW_H)
+            } else {
+              match rail_at {
+                Some((at, _)) if !at.pinned_layout.get() => Some(if has_pinned() { RAIL_SEP_H } else { SP_0 })
+                _ => Some(22.0)
+              }
+            }
+          }))
           .lays_out_alone()
           divider.show(shell_private_on, at_once=true, fn(mark : view::View) -> Unit {
             let _ = mark.rigid().margin((14.0, 3.0, SP_0, SP_0))
+            if rail_at is Some((at, m)) {
+              let _ = mark.alpha(view::Live::By(fn() { rail_reveal_e(at, mark) }))
+              m.moves_with(mark)
+            }
             shell_private_chip(mark)
           })
           let clear_c = signals::computed(fn(_prev) -> Bool {
-            hovered() && dr.id.get() == "" && sidebar_today_clearable(model)
+            let allowed = match rail_at { Some((at, _)) => at.pinned_layout.get(); None => true }
+            allowed && hovered() && dr.id.get() == "" && sidebar_today_clearable(model)
           })
           let _ = divider.box(fn(line : view::View) -> Unit {
-            let _ = line
-            .fill()
+            let narrow = fn() -> Bool {
+              match rail_at {
+                Some((at, _)) => !at.pinned_layout.get() && at.rail_narrow.get()
+                None => false
+              }
+            }
+            let _ = match rail_at {
+              None => line.fill()
+              Some(_) => line
+                .grow(view::Live::By(fn() { if narrow() { 0.0 } else { 1.0 } }))
+                .width(view::Live::By(fn() { if narrow() { Some(SP_20) } else { None } }))
+                .lays_out_alone()
+            }
             .height(view::Live::Is(Some(1.0)))
-            .margin(view::Live::By(fn() { (15.0, SP_0, if clear_c.get() { 56.0 } else { 3.0 }, SP_0) }))
+            .margin(view::Live::By(fn() {
+              if rail_at is Some((at, _)) && !at.pinned_layout.get() {
+                if at.rail_narrow.get() { (rail_icon_lead(SP_20), SP_0, SP_0, SP_0) } else { (SP_16, SP_0, SP_8, SP_0) }
+              } else {
+                (15.0, SP_0, if clear_c.get() { 56.0 } else { 3.0 }, SP_0)
+              }
+            }))
             .ground(view::Live::By(fn() {
               if shell_private_on() || !has_pinned() && !clear_c.get() && dr.id.get() == "" {
                 0x00000000L
@@ -7902,11 +8367,12 @@ fn build_sidebar_contents(
                 0x0000001AL
               }
             }))
+            if rail_at is Some((_, m)) { m.reshapes(line) }
           })
           build_today_clear(divider, model, emit, fn() { clear_c.get() }, tips=Some(sidebar_tips))
         })
       } else {
-        let _ = row_host.padding(view::Live::By(fn() { (SP_0, SP_0, SP_2 + scroll_extra(), SP_0) }))
+        let _ = row_host.padding(view::Live::By(fn() { (row_left_pad(), SP_0, row_right_pad(), SP_0) }))
         // Zen's New Tab (`#tabs-newtab-button`, at the top of the unpinned tabs): raised primary card when the Space
         // has no tabs at all, reverting to the quiet secondary row as soon as any tab exists.
         let empty_space_c = signals::computed(fn(_prev) -> Bool {
@@ -7938,6 +8404,7 @@ fn build_sidebar_contents(
           icon_in=fn() { if windows_flyout() { 13.0 } else { SP_10 } },
           gap=9.0,
           sinks=true,
+          rail_at~,
         )
       }
       }
@@ -7947,6 +8414,18 @@ fn build_sidebar_contents(
       let row_model = ShellModel::{ ..model, favicon_scope: fn() { ns } }
       let make_sidebar_row = make_sidebar_row_for(row_model)
       let _ = list_scope.box(fn(vp : view::View) -> Unit {
+        let head_fn : Option[(view::View) -> Unit] = match rail_at {
+          Some((at, _)) => Some(fn(h : view::View) -> Unit {
+            let _ = h.rigid().points(view::Live::Is(false)).height(view::Live::By(fn() {
+              let n = model.favorites().length()
+              if at.pinned_layout.get() || shell_private_on() || n <= 0 {
+                return Some(SP_0)
+              }
+              Some(n.to_double() * RAIL_PITCH + (if fav_has_below() { RAIL_SEP_H } else { SP_0 }))
+            }))
+          })
+          None => None
+        }
         let _ = vp
         .scrolls_reused(
           list_scroll,
@@ -7968,12 +8447,24 @@ fn build_sidebar_contents(
         shape=sidebar_row_shape,
         reuses=sidebar_row_reuses,
         est=SHELL_ROW_SLOT_H,
-        // Accurate divider height estimate so resizing scroll_host on 0 <-> 9 seam flips never jumps 18pt when __div__ is offscreen.
-        est_of=fn(k) { if k == "__div__" { Some(if shell_private_on() { SHELL_PRIVATE_ROW_H } else { 22.0 }) } else { None } },
+        est_by?=match rail_at { Some((at, _)) => Some(fn() { if at.pinned_layout.get() { SHELL_ROW_SLOT_H } else { RAIL_PITCH } }); None => None },
+        // Accurate unmounted divider/split estimate so jumps across unmounted rows stay smooth.
+        est_of=fn(k) {
+          if k == "__div__" {
+            if shell_private_on() { Some(SHELL_PRIVATE_ROW_H) }
+            else if rail_at is Some((at, _)) && !at.pinned_layout.get() { Some(if has_pinned() { RAIL_SEP_H } else { SP_0 }) }
+            else { Some(22.0) }
+          } else if rail_at is Some((at, _)) && !at.pinned_layout.get() {
+            let s = sidebar_row_shape(k)
+            if s == 6 || s == 7 { Some(rail_split_row_h(s == 7)) } else { None }
+          } else { None }
+        },
+        heights_version?=match rail_at { Some((at, _)) => Some(fn() { at.heights_ver.get() }); None => None },
         gap=SP_0,
         slop=ui::touch_slop(),
         bar=sb_bar,
         place=list_place,
+        head?=head_fn,
         // (a list at its top stays there as the New Folder row comes: with no folder yet it is the list's first, which
         // else is there at once, over what the list holds in its place)
         follows_top=fn() { rows.get().keys.contains("__newfolder__") },
@@ -7986,6 +8477,56 @@ fn build_sidebar_contents(
         end_room=fn() { SP_6 },
       )
       .fill()
+      if rail_at is Some((at, m)) {
+        m.reshapes(vp); (rail_arm.v)(vp)
+        at.on_layout_flip.v = fn(want_pin : Bool, topo_flip : Bool, restore_scroll : Option[Double], apply : () -> Unit) -> Unit {
+          if !topo_flip { view::transition(apply); return }
+          let (_, vp_top, _, vp_h) = if want_pin { scroll_host.placed_window_now() } else { list_area.placed_window_now() }
+          // Unpinned chrome delta (kept until upstream Invar `ListPlace::bring_in_view` lands).
+          let unpin_shrink = if want_pin { SP_0 } else {
+            (if shell_private_on() { SP_0 } else { RAIL_TOP - SP_4 }) + (RAIL_FOOT_PAD - SP_6) + (RAIL_PITCH - SP_32) +
+              (if shell_private_on() { SP_0 } else { RAIL_PITCH })
+          }
+          let vp_bot = dmath::max(vp_top + RAIL_PITCH, vp_top + vp_h - unpin_shrink)
+          let vis_rows : Array[(String, Double, Double)] = []
+          if want_pin {
+            for rk in dr.key_hosts.keys() {
+              if dr.key_hosts.get(rk) is Some(rv) && rv.alive() && !rv.leaving_now() {
+                let (_, ry, _, rh) = rv.placed_window_now()
+                if rh > 0.0 && ry + rh > vp_top && ry < vp_bot { vis_rows.push((stable_key(rk), ry, rh)) }
+              }
+            }
+          }
+          let aid = signals::untracked(model.active_tab_id)
+          let rs = signals::untracked(fn() { rows.get() })
+          let mut active_key = ""
+          let mut active_row_h = RAIL_PITCH
+          if aid != "" {
+            for i in 0..<rs.raw.length() {
+              if key_contains_tab(rs.raw[i], aid) {
+                active_key = rs.keys[i]
+                let s = sidebar_row_shape(rs.keys[i])
+                if s == 6 || s == 7 { active_row_h = rail_split_row_h(s == 7) }
+                break
+              }
+            }
+          }
+          let head_h = match fav_outer_ref.v { Some(fv) if fv.alive() => fv.laid_size().1; _ => SP_0 }
+          let cmd = rail_choose_anchor(
+            want_pin, vis_rows, active_key, signals::untracked(fn() { list_scroll.drawn_now() }),
+            head_h, vp_top, vp_bot, active_row_h~, restore_scroll~,
+          )
+          view::transition(fn() {
+            apply()
+            at.heights_ver.set(at.heights_ver.untracked() + 1)
+            match cmd {
+              RailScrollCmd::Top => list_scroll.put(0.0)
+              RailScrollCmd::Bring(k, off) => list_place.bring(k, offset=0.0 - off, glide=false)
+              RailScrollCmd::Put(pos) => list_scroll.put(pos)
+            }
+          })
+        }
+      }
       })
     })
     outer.reacts(fn() { list_scroll.drawn(outer.tree) }, fn(_ : Double) -> Unit {
@@ -7993,7 +8534,9 @@ fn build_sidebar_contents(
     }, at_start=false)
     // (the way back to its foot, over its foot's middle, while the list runs on under it: never over a tab in hand or
     // still landing, nor where the sidebar has given way under what the host lifts over its foot: `body_veil`)
-    build_sidebar_to_foot(scroll_host, model, list_scroll, list_place, fn() { dr.id.get() == "" && dr.landing.get() == "" && !veiled() }, trailing_pad=scroll_extra, tips=Some(sidebar_tips))
+    build_sidebar_to_foot(scroll_host, model, list_scroll, list_place, fn() {
+      dr.id.get() == "" && dr.landing.get() == "" && !veiled() && (match rail_at { Some((at, _)) => at.pinned_layout.get(); None => true })
+    }, trailing_pad=scroll_extra, tips=Some(sidebar_tips), keep_laid=rail_at is Some(_))
     // (what comes after this is made by a change, not with the list)
     list_built.v = true
   })
@@ -8011,7 +8554,15 @@ fn build_sidebar_contents(
   // 5. Space bar: optional host leading pill(s), the Spaces' icons in the center (the active one in its color), and
   //    trailing search/action icon(s) on the right — one clean 40pt row.
   let on_icon_menu = match hooks { Some(h) => h.on_space_icon_menu; None => None }
-  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, trailing_seam=trailing_seam, swipe~, covered~, space_tips=Some(space_tips), space_tip_external=space_tip_external, on_icon_menu~, reorder=match hooks { Some(h) => h.space_reorder; None => None })
+  let on_space_menu = match hooks { Some(h) => h.on_space_menu; None => None }
+  build_space_carousel_bar(
+    outer, model, emit,
+    leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, trailing_seam=trailing_seam,
+    trailing_inset=trailing_inset,
+    swipe~, covered~, space_tips=Some(space_tips), space_tip_external=space_tip_external,
+    on_icon_menu~, reorder=match hooks { Some(h) => h.space_reorder; None => None },
+    rail_at~, on_space_menu~, sidebar_paper~,
+  )
 
   // 5b. Sidebar hover tooltips (Direction C, opaque Space-adaptive cards), outside scroll clip and below drag ghost.
   sidebar_tips.layer(outer, model, trailing_seam=trailing_seam)
@@ -8034,6 +8585,7 @@ fn build_sidebar_to_foot(
   free : () -> Bool,
   trailing_pad~ : () -> Double = fn() { SP_0 },
   tips~ : Option[SidebarTips] = None,
+  keep_laid~ : Bool = false,
 ) -> Unit {
   let wanted = fn() -> Bool { free() && scroll.goes() && !scroll.at_foot_now() && !scroll.glides_to_foot() }
   let way = motion::NodeWay::new(if signals::untracked(wanted) { 1.0 } else { 0.0 })
@@ -8048,7 +8600,14 @@ fn build_sidebar_to_foot(
     .row(view::Live::Is(true))
     .center()
     .points(view::Live::Is(false))
-    .laid_nowhere(view::Live::By(fn() { gone.get() }))
+    if keep_laid {
+      let _ = lane
+      .hides(view::Live::By(fn() { gone.get() }))
+      .in_use(view::Live::By(fn() { !gone.get() }))
+      .presses(view::Live::By(fn() { !gone.get() }))
+    } else {
+      let _ = lane.laid_nowhere(view::Live::By(fn() { gone.get() }))
+    }
     lane.reacts(wanted, fn(on : Bool) -> Unit {
       turns.v = turns.v + 1
       if on {
@@ -8198,12 +8757,16 @@ fn build_space_carousel_bar(
   leading_slot~ : Option[(view::View) -> Unit] = None,
   trailing_slot~ : Option[(view::View) -> Unit] = None,
   trailing_seam~ : () -> Double = fn() { SP_0 },
+  trailing_inset~ : () -> Double = fn() { SHELL_DOCKED_TRAILING_INSET },
   swipe~ : Option[ShellSpaceSwipe] = None,
   covered~ : () -> Bool = fn() { false },
   space_tips~ : Option[SpaceTips] = None,
   space_tip_external~ : Option[SpaceTipExternal] = None,
   on_icon_menu~ : Option[(String, view::View, view::Menu, Bool) -> Unit] = None,
   reorder~ : Option[ShellSpaceReorder] = None,
+  rail_at~ : Option[(RailPlace, motion::Moves)] = None,
+  on_space_menu~ : Option[(view::View, Bool) -> Unit] = None,
+  sidebar_paper~ : () -> Bool = fn() { false },
 ) -> Unit {
   let tips = match space_tips { Some(t) => t; None => space_tips_new() }
   // (under a cover only the leading button stays: the Spaces and the trailing buttons go with the sidebar)
@@ -8211,46 +8774,108 @@ fn build_space_carousel_bar(
     let shown = shell_fade(v, fn() { !covered() }, duration_ms=SHELL_FOOT_GIVE_UP_MS)
     let _ = v.presses(view::Live::By(fn() { !covered() })).in_use(view::Live::By(fn() { !covered() })).hides(view::Live::By(covered)).alpha(view::Live::By(shown))
   }
+  let rail_foot_extra = RAIL_FOOT_PAD - SP_6
+  let sp_right_room = SP_40 + SP_8
+  if rail_at is Some((at, _)) {
+    let pin_l = fn() -> Bool { at.pinned_layout.get() }
+    sb.show(fn() { !at.settled_pinned.get() && !shell_private_on() }, at_once=true, fn(sp_row : view::View) -> Unit {
+      let _ = sp_row.over(view::Live::By(pin_l), edges=(Some(SP_0), None, Some(SP_0), Some(rail_foot_extra + RAIL_PITCH)))
+      .rigid().height(view::Live::Is(Some(RAIL_PITCH)))
+      .margin(view::Live::By(fn() { let (lp, tp) = shell_rail_pads(at, trailing_inset()); (SP_0 - lp, SP_0, SP_0 - tp, SP_0) }))
+      .presses(view::Live::By(fn() { !pin_l() && !covered() })).in_use(view::Live::By(fn() { !pin_l() && !covered() }))
+      .hides(view::Live::By(covered)).alpha(view::Live::By(fn() { if covered() { 0.0 } else { rail_unpin_fade(at, sp_row) } }))
+      let _ = headless::button(sp_row, fn() { shell_space_name(model) }, fn(_e) -> Unit { if on_space_menu is Some(open) { open(sp_row, false) } }, fn(b : view::View, btn : headless::Button) -> Unit {
+        let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+        let _ = b.fill().row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((RAIL_ICON_X, SP_0, sp_right_room, SP_0))).gap(view::Live::Is(SP_10))
+        let _ = b.box(fn(wash : view::View) -> Unit {
+          shell_rail_wash_box(wash, rail_at, (Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)),
+            rail_icon_lead(RAIL_FACE), RAIL_FACE, SP_2, (Some(SP_8), Some(SP_2), Some(sp_right_room), Some(SP_2)), SP_8, SP_8, rail_only=true)
+          let _ = wash.ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
+        })
+        let _ = b.box(fn(ic : view::View) -> Unit {
+          let _ = ic.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
+          shell_space_head_mark(ic, fn() { shell_space_icon(model) }, color_by=fn() { sidebar_dimmed_ink(model.dark(), sidebar_paper()) })
+        })
+        let _ = b.box(fn(tw : view::View) -> Unit {
+          let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).cut()
+          shell_rail_title_fade(tw, rail_at, moves=false)
+          let _ = <ui::Text in={tw} size={TX_ROW} weight={TX_ROW_WEIGHT} lines={1}
+            color_by=>{shell_tab_title_ink(model.dark(), sidebar_paper(), false, false, false)} text_by=>{shell_space_name(model)} />.allow_ellipsis(view::Live::Is(true))
+        })
+      })
+    })
+  }
+  let bar_gap = fn() -> Double {
+    let ww = match rail_at { Some((at, _)) => (at.width)(); None => sb.window_w() }
+    if ww > 0.0 && ww < 104.0 { SP_2 } else { SP_4 }
+  }
   let _ = sb.box(fn(bar : view::View) -> Unit {
-    let _ = bar
-    .row(view::Live::Is(true))
-    .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .height(view::Live::Is(Some(SP_32)))
-    .margin(view::Live::Is((SP_0 - SP_2, SP_0, SP_0, SP_0)))
-    .gap(view::Live::By(fn() {
-      let ww = sb.window_w()
-      if ww > 0.0 && ww < 104.0 { SP_2 } else { SP_4 }
+    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(rail_live(rail_at, Some(SP_32), Some(RAIL_PITCH)))
+    .margin(rail_live_by(rail_at, (SP_0 - SP_2, SP_0, SP_0, SP_0), fn(at) {
+      if at.pinned_layout.get() { (SP_0 - SP_2, SP_0, SP_0, SP_0) }
+      else { let (lp, tp) = shell_rail_pads(at, trailing_inset()); (SP_0 - lp, SP_0, SP_0 - tp, rail_foot_extra) }
     }))
+    .gap(view::Live::By(fn() { if rail_at is Some((at, _)) && !at.pinned_layout.get() { SP_0 } else { bar_gap() } }))
     .rigid()
-    match leading_slot {
-      Some(cb) => cb(bar)
-      None => ()
+    if rail_at is Some((at, _)) {
+      let _ = bar.padding(view::Live::By(fn() {
+        if !at.pinned_layout.get() && covered() { (rail_icon_lead(RAIL_FACE), SP_0, SP_8, SP_0) }
+        else { let (hl, hr) = shell_rail_hh_pads(at); (hl, SP_0, hr, SP_0) }
+      }))
     }
-    // (the strip between the host's buttons, as wide as the bar's layout leaves it: every Space's icon, centered when
-    // all fit, horizontally scrollable beyond. Never a width worked out from the window's and what the buttons are
-    // thought to take: that kept the room of a button the foot no longer had, and drew dots where the icons fit)
+    if leading_slot is Some(cb) { cb(bar) }
     let strip = bar.by_room(fn(spaces : view::View, given : view::Room) -> Unit {
-      let _ = spaces
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = spaces.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
       space_bar(spaces, model, emit, tips~, strip_w=fn() { given.width() }, swipe~, on_icon_menu~, reorder~)
     })
-    let _ = strip
-    .grow(view::Live::Is(1.0))
-    .shrink(view::Live::Is(1.0))
-    .basis(view::Live::Is(Some(SP_0)))
-    .min_width(view::Live::Is(Some(SP_0)))
-    .height(view::Live::Is(Some(SP_32 + SP_4)))
-    .margin(view::Live::Is((SP_0, SP_0, SP_0, SP_0 - SP_4)))
-    gives_up(strip)
+    let strip_pin_edges : signals::Ref[(Double, Double)] = ui::ref_new((SP_0, SP_0))
+    let _ = strip.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0)))
+    .min_width(view::Live::Is(Some(SP_0))).height(view::Live::Is(Some(SP_32 + SP_4)))
+    .margin(rail_live_by(rail_at, (SP_0, SP_0, SP_0, SP_0 - SP_4), fn(at) {
+      if at.pinned_layout.get() { (SP_0, SP_0, SP_0, SP_0 - SP_4) }
+      else { let (sl, sr) = strip_pin_edges.v; (sl, SP_0, sr, SP_0 - SP_4) }
+    }))
+    match rail_at {
+      None => gives_up(strip)
+      Some((at, m)) => {
+        let pin_l = fn() -> Bool { at.pinned_layout.get() }
+        let _ = strip.on_layout(fn(_, _, _, _) {
+          if signals::untracked(pin_l) {
+            let (sx, _, sw, _) = strip.placed_window_now()
+            let (bx, _, bw, _) = bar.placed_window_now()
+            if bw > 0.0 {
+              let (lp, tp) = signals::untracked(fn() { shell_rail_pads(at, trailing_inset()) })
+              strip_pin_edges.v = ((sx - bx) + (lp - SP_2), (bx + bw - (sx + sw)) + tp)
+            }
+          }
+        })
+        let _ = strip.over(view::Live::By(fn() { !pin_l() }), edges=(Some(SP_0), Some(SP_0), Some(SP_0), None))
+        .clips(view::Live::By(fn() { !pin_l() })).alpha(view::Live::By(fn() { if covered() { 0.0 } else { rail_pin_chrome_fade(at, strip) } }))
+        .presses(view::Live::By(fn() { pin_l() && !covered() })).in_use(view::Live::By(fn() { pin_l() && !covered() }))
+        .hides(view::Live::By(fn() { (!pin_l() && at.settled.get()) || covered() }))
+        m.moves_with(strip)
+      }
+    }
     let _ = bar.box(fn(right : view::View) -> Unit {
       let _ = right.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_0)).rigid()
-      gives_up(right)
-      match trailing_slot {
-        Some(cb) => cb(right)
-        None => ()
+      match rail_at {
+        None => gives_up(right)
+        Some((at, m)) => {
+          let pin_l = fn() -> Bool { at.pinned_layout.get() }
+          let free_t = shell_fade(right, fn() { at.ends_free.get() || !(at.right)() })
+          let vis_plus = fn() -> Double { if covered() { 0.0 } else if pin_l() { 1.0 } else { rail_reveal_e(at, right) * dmath::max(free_t(), at.p.shown(right)) } }
+          let live_plus = signals::computed(fn(_prev) -> Bool {
+            if covered() { false } else if pin_l() { true }
+            else { vis_plus() > 0.0 && (match (at.mode)() { RailMode::Rail | RailMode::Hidden => false; RailMode::Hover => at.ends_free.get() || !(at.right)(); _ => true }) }
+          })
+          let _ = right.over(view::Live::By(fn() { !pin_l() && !shell_private_on() }), edges=(None, None, Some(SP_6), Some(SP_2 + RAIL_PITCH)))
+          .alpha(view::Live::By(vis_plus)).presses(view::Live::By(fn() { live_plus.get() })).in_use(view::Live::By(fn() { live_plus.get() })).hides(view::Live::By(fn() { !live_plus.get() }))
+          m.moves_with(right)
+        }
       }
+      if trailing_slot is Some(cb) { cb(right) }
     })
   })
   tips.layer(sb, model, view::Side::Top, trailing_seam=trailing_seam, external_tip=space_tip_external)
@@ -8701,7 +9326,17 @@ pub fn build_embedded_sidebar(
     Some(r) => r.on
     None => fn() { false }
   }
-  let windows_flyout = fn() { ui::platform() == 3 && !(model.dock)().sidebar_open && !rail_active() }
+  // (PDR-011: one card from the rail to the pinned sidebar, its edge the root's drawn ground)
+  let place = match rail { Some(r) => r.place; None => None }
+  let in_place = fn() { match place { Some(at) => (at.on)(); None => false } }
+  let from_page = fn() { match place { Some(at) => (at.on)() && (at.right)(); None => false } }
+  let rail_floats = fn() {
+    match place {
+      Some(at) => (at.on)() && ((at.mode)() == RailMode::Hover || (at.mode)() == RailMode::HiddenHover)
+      None => false
+    }
+  }
+  let windows_flyout = fn() { !in_place() && ui::platform() == 3 && !(model.dock)().sidebar_open && !rail_active() }
   let toolbar_height = fn() { if windows_flyout() { 36.0 } else { SHELL_TOP_ROW_H } }
   let frame_built : signals::Ref[Bool] = ui::ref_new(false)
   let eff_leading_inset = fn() -> Double {
@@ -8755,11 +9390,24 @@ pub fn build_embedded_sidebar(
   // page underneath never bleeds through.
   let surface_translucent = fn() -> Bool {
     let d = (model.dock)()
-    (model.window_translucent)() && (d.sidebar_open || rail_active()) && !d.sidebar_docking
+    (model.window_translucent)() && (d.sidebar_open || rail_active()) && !d.sidebar_docking && !rail_floats()
   }
   let _ = root.ground(view::Live::By(fn() {
     if surface_translucent() { 0x00000000L } else { frame_stops()[0] }
   })).fill()
+  if place is Some(at) {
+    at.follow(root)
+    let _ = root
+    .ground_drawn(view::Live::By(fn() {
+      if in_place() {
+        at.shape(root)
+      } else {
+        view::GroundShape::{ dx: 0.0, dy: 0.0, dw: 0.0, dh: 0.0, corners: None }
+      }
+    }))
+    .shadow(view::Live::By(fn() { if in_place() { at.shadow(root, (model.dark)()) } else { (0.0, 0.0, 0L) } }))
+    .shadow_outside(view::Live::By(in_place))
+  }
   build_space_theme_ground(
     root,
     model,
@@ -8824,16 +9472,34 @@ pub fn build_embedded_sidebar(
     None => ()
   }
 
-  let build_arc = fn(host : view::View) -> Unit {
-    let tabs_scroll = view::Scroll::new()
+  let build_arc = fn(host : view::View, rp : Option[(RailPlace, view::View)]) -> Unit {
+    let under_toolbar = rp is Some(_)
+    let tabs_scroll = match rp { Some((at, _)) => at.pin_list; None => view::Scroll::new() }
     let _ = host.box(fn(sb : view::View) -> Unit {
       // (8pt from the window edge to every row, as Zen's 6pt toolbox padding and 2pt tab margin; on the page side 2pt
       // and what the host gives as `trailing_seam`, which the docked sidebar sets so the rows end 8pt from the card
       // too; Zen's 6pt foot. Sections touch, each carrying Zen's own rhythm.)
       let _ = sb
       .fill()
-      .margin(view::Live::By(fn() { (SP_0, SP_0, eff_trailing_seam(), SP_0) }))
-      .padding(view::Live::By(fn() { (SP_8, eff_top_inset(), eff_trailing_inset(), SP_6) }))
+      .margin(match rp {
+        None => view::Live::By(fn() { (SP_0, SP_0, eff_trailing_seam(), SP_0) })
+        Some((at, _)) => view::Live::By(fn() {
+          let s = eff_trailing_seam()
+          if !at.pinned_layout.get() { return (SP_0, SP_0, if from_page() { SP_0 } else { s }, SP_0) }
+          if from_page() {
+            (if (at.mode)() == RailMode::HiddenHover { SP_0 } else { s }, SP_0, SP_0, SP_0)
+          } else {
+            (SP_0, SP_0, s, SP_0)
+          }
+        })
+      })
+      .padding(match rp {
+        None => view::Live::By(fn() { (SP_8, eff_top_inset(), eff_trailing_inset(), SP_6) })
+        Some((at, _)) => view::Live::By(fn() {
+          let (a, b) = shell_rail_pads(at, eff_trailing_inset())
+          (a, eff_top_inset(), b, SP_6)
+        })
+      })
       .gap(view::Live::Is(SP_0))
       .min_height(view::Live::Is(Some(0.0)))
       .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="Sidebar"))))
@@ -8842,6 +9508,8 @@ pub fn build_embedded_sidebar(
       let sb_hovered = signals::computed(fn(_prev) -> Bool { sb.pointed() || sb.pointed_in() })
 
       // Top row: macOS traffic-light clearance + flat nav controls + draggable spacer.
+      // (none under a spanning toolbar: its toggle and navigation live there, PDR-011)
+      if !under_toolbar {
       // Below the single-row width threshold, action buttons smoothly glide onto a second row
       // (same View nodes interpolated via `wrap_way`, zero unmount/remount or frame jumps).
       let _ = sb.box(fn(top : view::View) -> Unit {
@@ -9100,6 +9768,7 @@ pub fn build_embedded_sidebar(
           None => ()
         }
       })
+      }
 
       let _ = sb.box(fn(tabs : view::View) -> Unit {
         let _ = tabs.fill().gap(view::Live::Is(SP_0)).min_height(view::Live::Is(Some(0.0)))
@@ -9119,6 +9788,7 @@ pub fn build_embedded_sidebar(
           bar_leading_slot=bar_leading_slot,
           bar_trailing_slot=bar_trailing_slot,
           trailing_seam=eff_trailing_seam,
+          trailing_inset=eff_trailing_inset,
           hovered=fn() { sb_hovered.get() && !covered() && !sidebar_taken_over(hooks) },
           sidebar_paper=sidebar_paper,
           windows_flyout=windows_flyout,
@@ -9126,12 +9796,26 @@ pub fn build_embedded_sidebar(
           cover_gone=match cover { Some(c) => Some(c.gone); None => None },
           body_veil=body_veil,
           window_id=window_id,
+          rail_place=rp,
           // (the cover reaches out over the sidebar's own edges, from its top row down to its foot)
           cover_slot=match cover {
             Some(c) => Some(fn(outer : view::View) -> Unit {
               let _ = outer.box(fn(slot : view::View) -> Unit {
-                let _ = slot.over_at(view::Live::By(fn() { (Some(SP_0 - SP_8), Some(SP_0 - (toolbar_height() + lights_pad() + SP_4)), Some(SP_0 - eff_trailing_inset()), Some(SP_0 - SP_6)) }))
-                (c.build)(slot, fn() { (lights_pad(), toolbar_height()) })
+                if rp is Some((at, _)) {
+                  let _ = slot.over_at(view::Live::By(fn() {
+                    let pin = at.pinned_layout.get()
+                    let (l, r) = if !pin { (SP_8, SP_8) } else { shell_rail_pads(at, eff_trailing_inset()) }
+                    let top_off = if !pin { if shell_private_on() { SP_4 } else { RAIL_TOP } } else { eff_top_inset() + SP_4 }
+                    (Some(SP_0 - l), Some(SP_0 - top_off), Some(SP_0 - r), Some(SP_0 - (if !pin { RAIL_FOOT_PAD } else { SP_6 })))
+                  }))
+                  (c.build)(slot, fn() { (SP_0, SHELL_TOP_ROW_H) })
+                } else {
+                  let _ = slot.over_at(view::Live::By(fn() {
+                    (Some(SP_0 - SP_8), Some(SP_0 - (toolbar_height() + lights_pad() + SP_4)),
+                      Some(SP_0 - eff_trailing_inset()), Some(SP_0 - SP_6))
+                  }))
+                  (c.build)(slot, fn() { (lights_pad(), toolbar_height()) })
+                }
               })
             })
             None => None
@@ -9155,22 +9839,16 @@ pub fn build_embedded_sidebar(
     })
   }
   match rail {
-    None => build_arc(root)
-    // The Icon Rail style: the rail or the Arc sidebar, one at a time, laid out by `root` as the sidebar alone is.
-    Some(r) => root.pick(r.on, fn(slot : view::View, on : Bool) -> Unit {
-      if on {
-        build_icon_rail(
-          slot,
-          model,
-          emit,
-          hooks,
-          r,
-          eff_top_inset,
-          sidebar_paper,
-          on_drag_rect,
-        )
-      } else {
-        build_arc(slot)
+    None => build_arc(root, None)
+    Some(r) => root.pick(in_place, fn(host : view::View, grows : Bool) -> Unit {
+      match r.place {
+        Some(at) if grows => {
+          shell_rail_shell_host(host, at, at.width, fn(sb_wrap) { build_arc(sb_wrap, Some((at, sb_wrap))) })
+        }
+        _ => host.pick(r.on, fn(slot : view::View, on : Bool) -> Unit {
+          if on { build_icon_rail(slot, model, emit, hooks, r, eff_top_inset, sidebar_paper, on_drag_rect) }
+          else { build_arc(slot, None) }
+        }, at_once=true, contents=true)
       }
     }, at_once=true, contents=true)
   }

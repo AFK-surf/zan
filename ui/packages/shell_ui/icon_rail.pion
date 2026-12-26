@@ -32,6 +32,7 @@ pub struct ShellRail {
   pub on : () -> Bool
   pub expand : () -> Unit
   pub app_menu : Option[(view::View) -> Unit]
+  pub place : Option[RailPlace]
 }
 
 ///| A run of the rail's tabs drawn as one: a folder's tile (`folder` its id), a tab alone, or the two tabs of a Split
