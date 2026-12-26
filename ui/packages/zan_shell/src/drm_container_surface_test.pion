@@ -192,8 +192,27 @@ test "drm container: an open superseded while its cookies are written never show
   drm_container_command(c, "{\"op\":\"corner\",\"gen\":1,\"value\":20}")
   drm_container_command(c, "{\"op\":\"zoom\",\"gen\":2,\"value\":1.25}")
   t.frame()
-  debug_assert(c.corner.get() == 0.0, "the corner of the open shown, an older open's ignored")
+  debug_assert(c.corners.get() == (0.0, 0.0, 0.0, 0.0), "the corner of the open shown, an older open's ignored")
+  // Per-corner radii (Split View with SplitHeader: top square, bottom 6 DIP) and uniform fallback.
+  drm_container_command(c, "{\"op\":\"corner\",\"gen\":2,\"value\":0,\"radii\":[0,0,6,6]}")
+  t.frame()
+  debug_assert(c.corners.get() == (0.0, 0.0, 6.0, 6.0), "per-corner split radii applied clockwise from top-left")
+  drm_container_command(c, "{\"op\":\"corner\",\"gen\":2,\"value\":10}")
+  t.frame()
+  debug_assert(c.corners.get() == (10.0, 10.0, 10.0, 10.0), "legacy scalar corner command remains backward compatible")
   debug_assert(drm_heard_count(heard, "drmFailed") == 0, "nothing failed")
+  t.dispose()
+}
+
+test "drm container: open honors per-corner cornerRadii and falls back to legacy cornerRadius" {
+  let c = DrmContainer::new()
+  let (t, _heard) = drm_test_tree(c)
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":1,\"url\":\"https://a.example/\",\"partition\":\"p\",\"cornerRadius\":0,\"cornerRadii\":[0,0,6,6]}")
+  t.frame()
+  debug_assert(c.corners.get() == (0.0, 0.0, 6.0, 6.0), "open cornerRadii sets per-corner radii")
+  drm_container_command(c, "{\"op\":\"open\",\"gen\":2,\"url\":\"https://b.example/\",\"partition\":\"p\",\"cornerRadius\":10}")
+  t.frame()
+  debug_assert(c.corners.get() == (10.0, 10.0, 10.0, 10.0), "open without cornerRadii falls back to legacy cornerRadius")
   t.dispose()
 }
 

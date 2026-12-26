@@ -18,6 +18,7 @@ bool UpdateSplitHeaderState(views::View* container, content::WebContents* wc,
 int SplitHeaderHeight(const views::View* container);
 views::View* SplitHeaderView(const views::View* container);
 void SetSplitHeaderRoundedCorners(views::View* container, const gfx::RoundedCornersF& top_radii);
+float SplitHeaderCornerRadiusDip(const views::View* container);
 void UpdateSplitHeadersForBrowser(BrowserWindowInterface* browser,
                                   base::WeakPtr<ZanInvarSidebar> sidebar,
                                   bool dark_mode, bool is_private);

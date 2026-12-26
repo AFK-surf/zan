@@ -13,6 +13,35 @@ namespace zan {
 
 inline constexpr std::string_view kDrmInvarSurfaceKind = "drm_container";
 
+// Transparent background (`clear_bg = 1`) for the Windows `drm_container`
+// child HWND so the 4 rounded corners outside WebView2's anti-aliased DComp
+// clip (`IDCompositionRectangleClip`) show `Chrome_WidgetWin_1`'s rounded
+// frame and card shadow cleanly instead of opaque corner triangles.
+// Non-Windows platforms (macOS uses its own remote WKWebView container under
+// `WebContentsViewCocoa`, already rounded-clipped by `CALayer`) keep 0.
+inline constexpr int32_t DrmInvarSurfaceClearBg(bool is_windows) {
+  return is_windows ? 1 : 0;
+}
+
+inline constexpr int32_t kDrmInvarSurfaceClearBg =
+    DrmInvarSurfaceClearBg(/*is_windows=*/true);
+
+// Default Split View pane corner radius (DIP), matching Chromium M159's
+// `MultiContentsView::kSplitViewContentRoundedCorners` (`6` DIP) when no
+// live split header has pushed its radius yet.
+inline constexpr int kDrmSplitViewFallbackCornerRadiusDip = 6;
+
+struct DrmCornerRadiusInput {
+  bool is_windows = false;
+  bool shell_enabled = false;
+  bool is_normal_type = false;
+  bool is_fullscreen = false;
+  bool is_in_split = false;
+  bool has_split_header = false;
+  float inset_card_radius_dip = 0.0f;
+  float split_pane_radius_dip = 0.0f;
+};
+
 // Window property registered on the top-level browser HWND for the auto-hidden
 // flyout sidebar (shared contract with `zan_invar_view_win.cc:kFlyoutProperty`).
 inline constexpr wchar_t kDrmWinFlyoutSidebarProp[] = L"Zan.FlyoutSidebar";
@@ -81,13 +110,59 @@ inline int EdgeExtentToPixels(int origin_dip,
 
 }  // namespace detail
 
+// Computes the per-corner visual radii (DIP, clockwise from top-left) for the
+// `drm_container` surface:
+//   - Non-Windows (macOS): (0, 0, 0, 0) — `WebContentsViewCocoa` already clips
+//     its child subviews via CoreAnimation's continuous-corner `CALayer`.
+//   - Windows fullscreen: (0, 0, 0, 0) — square edge-to-edge playback.
+//   - Windows Split View: live `MultiContentsView` split pane radius (fallback
+//     `kDrmSplitViewFallbackCornerRadiusDip` = 6 DIP). When `has_split_header`
+//     is true, the split header owns the top corners so web corners are
+//     `(0, 0, r, r)` (matching `0014-mac-continuous-corners.patch:81-94`);
+//     otherwise `(r, r, r, r)`.
+//   - Windows normal single-pane with Zan shell: uniform visual inset card
+//     radius (`kZanInsetCornerRadius` = 10 DIP — NOT the Aura `-4` DIP hardware
+//     clip margin, because the child HWND sits above `ZanCornerMaskView`).
+//   - Otherwise (non-normal popup/app window or shell disabled): (0, 0, 0, 0).
+inline DrmCornerRadii ComputeDrmContainerCornersDip(
+    const DrmCornerRadiusInput& in) {
+  if (!in.is_windows || in.is_fullscreen) {
+    return DrmCornerRadii{};
+  }
+  if (in.is_in_split) {
+    const float r = (std::isfinite(in.split_pane_radius_dip) &&
+                     in.split_pane_radius_dip > 0.0f)
+                        ? in.split_pane_radius_dip
+                        : static_cast<float>(
+                              kDrmSplitViewFallbackCornerRadiusDip);
+    return in.has_split_header ? DrmCornerRadii{0.0f, 0.0f, r, r}
+                               : DrmCornerRadii::Uniform(r);
+  }
+  if (in.shell_enabled && in.is_normal_type &&
+      std::isfinite(in.inset_card_radius_dip) &&
+      in.inset_card_radius_dip > 0.0f) {
+    return DrmCornerRadii::Uniform(in.inset_card_radius_dip);
+  }
+  return DrmCornerRadii{};
+}
+
 // Converts top-left DIP bounds to physical pixels for Win32 `SetWindowPos`
 // using edge-based rounding (`right = round((x + w) * scale)`) so fractional
 // DPI does not drift right/bottom edges by 1px. Uses live window `dpi` when
 // non-zero; otherwise falls back to `bounds.device_scale_factor` (or 1.0 if
-// non-finite or non-positive). Negative sizes clamp to 0.
+// non-finite or non-positive). When `bounds.root_{width,height}_dip` and the
+// native Win32 client rect (`client_{w,h}_px`, falling back to
+// `bounds.client_{width,height}_px`) are provided, any edge that sits against
+// the outer trailing/bottom frame inset (margin in `[0, 16]` DIP) is computed
+// directly as `client_px - round(margin_dip * scale)` so fractional DPIs
+// (including 175% where `round(root_dip * scale) - client_px` can be 2 px)
+// match Chromium's exact pixel gutter with zero overshoot while leaving
+// internal dividers (split pane, right sidebar) untouched. Negative sizes clamp
+// to 0.
 inline DrmInvarPixelRect DrmDipToWinPixels(const DrmContainerBounds& bounds,
-                                           uint32_t dpi) {
+                                           uint32_t dpi,
+                                           int client_w_px = 0,
+                                           int client_h_px = 0) {
   const double scale =
       dpi != 0 ? (static_cast<double>(dpi) / 96.0)
                : ((std::isfinite(bounds.device_scale_factor) &&
@@ -98,13 +173,59 @@ inline DrmInvarPixelRect DrmDipToWinPixels(const DrmContainerBounds& bounds,
   const double top_d = static_cast<double>(bounds.y) * scale;
   const int left = detail::ClampRoundToInt(left_d);
   const int top = detail::ClampRoundToInt(top_d);
+  int width = detail::EdgeExtentToPixels(bounds.x, left_d, left, bounds.width,
+                                         scale);
+  int height = detail::EdgeExtentToPixels(bounds.y, top_d, top, bounds.height,
+                                          scale);
+  const int eff_client_w_px =
+      client_w_px > 0 ? client_w_px : bounds.client_width_px;
+  const int eff_client_h_px =
+      client_h_px > 0 ? client_h_px : bounds.client_height_px;
+  constexpr int kMaxFrameInsetMarginDip = 16;
+  if (bounds.root_width_dip > 0 && eff_client_w_px > 0 && width > 0) {
+    const int64_t right_margin_dip =
+        static_cast<int64_t>(bounds.root_width_dip) -
+        (static_cast<int64_t>(bounds.x) + static_cast<int64_t>(bounds.width));
+    if (right_margin_dip >= 0 && right_margin_dip <= kMaxFrameInsetMarginDip) {
+      const int right_margin_px = detail::ClampRoundToInt(
+          static_cast<double>(right_margin_dip) * scale);
+      const int64_t target_right =
+          static_cast<int64_t>(eff_client_w_px) - right_margin_px;
+      const int64_t adjusted = target_right - static_cast<int64_t>(left);
+      width = adjusted > 0
+                  ? (adjusted > INT_MAX ? INT_MAX : static_cast<int>(adjusted))
+                  : 0;
+    }
+    if (left >= 0 && left < eff_client_w_px &&
+        static_cast<int64_t>(left) + width > eff_client_w_px) {
+      width = eff_client_w_px - left;
+    }
+  }
+  if (bounds.root_height_dip > 0 && eff_client_h_px > 0 && height > 0) {
+    const int64_t bottom_margin_dip =
+        static_cast<int64_t>(bounds.root_height_dip) -
+        (static_cast<int64_t>(bounds.y) + static_cast<int64_t>(bounds.height));
+    if (bottom_margin_dip >= 0 &&
+        bottom_margin_dip <= kMaxFrameInsetMarginDip) {
+      const int bottom_margin_px = detail::ClampRoundToInt(
+          static_cast<double>(bottom_margin_dip) * scale);
+      const int64_t target_bottom =
+          static_cast<int64_t>(eff_client_h_px) - bottom_margin_px;
+      const int64_t adjusted = target_bottom - static_cast<int64_t>(top);
+      height = adjusted > 0
+                   ? (adjusted > INT_MAX ? INT_MAX : static_cast<int>(adjusted))
+                   : 0;
+    }
+    if (top >= 0 && top < eff_client_h_px &&
+        static_cast<int64_t>(top) + height > eff_client_h_px) {
+      height = eff_client_h_px - top;
+    }
+  }
   return DrmInvarPixelRect{
       .x = left,
       .y = top,
-      .width = detail::EdgeExtentToPixels(bounds.x, left_d, left, bounds.width,
-                                          scale),
-      .height = detail::EdgeExtentToPixels(bounds.y, top_d, top, bounds.height,
-                                           scale),
+      .width = width,
+      .height = height,
   };
 }
 
@@ -179,7 +300,12 @@ struct DrmPrepareShowAction {
 inline constexpr bool DrmBoundsEqual(const DrmContainerBounds& a,
                                      const DrmContainerBounds& b) {
   return a.x == b.x && a.y == b.y && a.width == b.width &&
-         a.height == b.height && a.device_scale_factor == b.device_scale_factor;
+         a.height == b.height &&
+         a.device_scale_factor == b.device_scale_factor &&
+         a.root_width_dip == b.root_width_dip &&
+         a.root_height_dip == b.root_height_dip &&
+         a.client_width_px == b.client_width_px &&
+         a.client_height_px == b.client_height_px;
 }
 
 // Pure C++20 state machine governing Windows `mb_embed_prepare_show`

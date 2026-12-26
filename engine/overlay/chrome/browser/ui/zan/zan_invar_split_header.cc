@@ -156,6 +156,7 @@ class ZanInvarSplitHeader final
 #endif
     Push();
   }
+  float top_corner_radius_dip() const { return top_radii_.upper_left(); }
 
   void Sync() {
     if (!mounted() || !GetWidget()) return;
@@ -910,6 +911,11 @@ int SplitHeaderHeight(const views::View* c) {
 views::View* SplitHeaderView(const views::View* c) { return const_cast<ZanInvarSplitHeader*>(FindConst(c)); }
 void SetSplitHeaderRoundedCorners(views::View* c, const gfx::RoundedCornersF& r) {
   if (auto* h = Find(c)) h->SetTopCorners(r);
+}
+float SplitHeaderCornerRadiusDip(const views::View* c) {
+  const auto* h = FindConst(c);
+  return (h && h->mounted() && h->GetVisible()) ? h->top_corner_radius_dip()
+                                                : 0.0f;
 }
 void UpdateSplitHeadersForBrowser(BrowserWindowInterface* browser, base::WeakPtr<ZanInvarSidebar> sidebar,
                                   bool dark_mode, bool is_private) {

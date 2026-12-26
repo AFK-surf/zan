@@ -55,6 +55,8 @@ class ZanDrmInvarSurface final : public DrmInvarSurface {
                DrmInvarCommand command,
                std::string_view url,
                double number) override;
+  void SetCornerRadii(uint64_t generation,
+                      const DrmCornerRadii& radii) override;
   void ReadCookiesForUrl(uint64_t generation,
                          uint64_t req_id,
                          std::string_view partition,

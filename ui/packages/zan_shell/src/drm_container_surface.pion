@@ -121,9 +121,10 @@ struct DrmContainer {
   /// Where the open that is on stands: `drm_opening`, `drm_active` or `drm_ended`.
   mut phase : Int
   mut view : Option[ui::NativeView]
-  /// How round the shown view's corners are, in DIP, its page's zoom (1 as it is), and whether the app muted it:
-  /// kept for the open that is on, so anything asked for while its cookies are written is there as its view is made.
-  corner : signals::Signal[Double]
+  /// How round the shown view's corners are, in DIP (clockwise from top-left: tl, tr, br, bl), its page's zoom
+  /// (1 as it is), and whether the app muted it: kept for the open that is on, so anything asked for while its
+  /// cookies are written is there as its view is made.
+  corners : signals::Signal[(Double, Double, Double, Double)]
   audible : signals::Signal[Bool]
   /// Reactive opening state, generation key, target URL & optional page backdrop color driving the anti-white-flash
   /// activating curtain (hidden 0..400ms, opaque >=400ms, slow hint >=4s, fallback button >=8s, unmounted on open/close).
@@ -152,7 +153,7 @@ fn DrmContainer::new() -> DrmContainer {
     live: 0,
     phase: drm_ended,
     view: None,
-    corner: signals::signal(0.0),
+    corners: signals::signal((0.0, 0.0, 0.0, 0.0)),
     audible: signals::signal(false),
     opening: signals::signal(false),
     open_gen: signals::signal(0),
@@ -496,8 +497,7 @@ fn DrmContainer::mount(self : DrmContainer, at : view::View, open : DrmOpen) -> 
     return
   }
   ui::native(at, nv, corners=fn() {
-    let r = self.corner.get()
-    (r, r, r, r)
+    self.corners.get()
   }).fill()
   if self.zoom != 1.0 {
     nv.set_scale(self.zoom)
@@ -662,7 +662,10 @@ fn build_drm_activating_curtain(parent : view::View, c : DrmContainer) -> Unit {
     slot.show(fn() { veil_shown.get() }, at_once=true, fn(curtain : view::View) -> Unit {
       let _ = curtain
       .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-      .radius(fn() { c.corner.get() })
+      .corners(fn() {
+        let (tl, tr, br, bl) = c.corners.get()
+        if tl > 0.0 || tr > 0.0 || br > 0.0 || bl > 0.0 { Some((tl, tr, br, bl)) } else { None }
+      })
       .center()
       .points(fn() { fallback_shown.get() })
       .presses(fn() { fallback_shown.get() })
@@ -774,6 +777,35 @@ fn drm_number(v : json::JsonValue, key : String) -> Double {
     Some(json::JsonValue::JInt(n)) => n.to_double()
     Some(json::JsonValue::JFloat(d)) => d
     _ => 0.0
+  }
+}
+
+fn drm_json_double(v : json::JsonValue) -> Double {
+  match v {
+    json::JsonValue::JInt(n) => n.to_double()
+    json::JsonValue::JFloat(d) => d
+    _ => 0.0
+  }
+}
+
+fn drm_clamp_corner(r : Double) -> Double {
+  if r > 0.0 { r } else { 0.0 }
+}
+
+/// Reads per-corner radii `[tl, tr, br, bl]` when `array_key` is present as a 4-element array,
+/// falling back to the legacy uniform scalar `scalar_key` for mixed-version host compatibility.
+fn drm_corners_of(root : json::JsonValue, array_key : String, scalar_key : String) -> (Double, Double, Double, Double) {
+  match json::obj_get(root, array_key) {
+    Some(json::JsonValue::JArr(items)) if items.length() == 4 => (
+      drm_clamp_corner(drm_json_double(items[0])),
+      drm_clamp_corner(drm_json_double(items[1])),
+      drm_clamp_corner(drm_json_double(items[2])),
+      drm_clamp_corner(drm_json_double(items[3])),
+    )
+    _ => {
+      let r = drm_clamp_corner(drm_number(root, scalar_key))
+      (r, r, r, r)
+    }
   }
 }
 
@@ -1029,7 +1061,7 @@ fn DrmContainer::open(self : DrmContainer, root : json::JsonValue) -> Unit {
   self.zoom = 1.0
   self.muted = jv_bool(root, "initiallyMuted", false)
   self.audible.set(false)
-  self.corner.set(drm_number(root, "cornerRadius"))
+  self.corners.set(drm_corners_of(root, "cornerRadii", "cornerRadius"))
   let open = DrmOpen::{
     gen,
     url: jv_str(root, "url", ""),
@@ -1133,7 +1165,7 @@ fn drm_container_command(c : DrmContainer, raw : String) -> Unit {
     return
   }
   if op == "corner" {
-    c.corner.set(drm_number(root, "value"))
+    c.corners.set(drm_corners_of(root, "radii", "value"))
     return
   }
   if op == "zoom" {

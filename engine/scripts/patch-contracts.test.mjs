@@ -871,7 +871,17 @@ test("removing GpuDataManager::IsGpuCompositingDisabled or OnGpuInfoUpdate fallb
 // DRM partition, command routing, EME frame eligibility, and Wave 4C-1 fallback/remember contracts (sole automated guard).
 function assertMixedDrmTabHooksContract(prefs, view, cmds) {
   assert.ok(prefs.includes("zan::RegisterDrmTabProfilePrefs(registry);"));
-  hasAll(view, ["zan::EnsureDrmTabStripObserver(", "zan::NotifyDrmTabBoundsChanged("]);
+  hasAll(view, ["zan::EnsureDrmTabStripObserver("]);
+  inOrder(
+    after(view, "void BrowserView::OnWidgetBoundsChanged(").split("void BrowserView::OnWindowBeginUserBoundsChange(")[0],
+    "TryNotifyWindowBoundsChanged(new_bounds);",
+    "#if BUILDFLAG(IS_WIN)",
+    "zan::NotifyDrmTabBoundsChanged(browser_->GetTabStripModel());",
+  );
+  inOrder(
+    after(view, "GetFrameView()->UpdateMinimumSize();"),
+    "zan::NotifyDrmTabBoundsChanged(browser_->GetTabStripModel());",
+  );
   const reloadGuard =
     "if (zan::DrmTabReload(new_tab, bypass_cache)) {\n" +
     "      if (tab == active_tab && !new_tab->FocusLocationBarByDefault()) {\n" +
@@ -916,7 +926,8 @@ test("Mixed DRM Tab hooks wire prefs, BrowserView, and commands", () => {
   assertMutationsFail(assertMixedDrmTabHooksContract, base, [
     [0, "zan::RegisterDrmTabProfilePrefs(registry);", ""],
     [1, "zan::EnsureDrmTabStripObserver(", "EnsureDrmTabStripObserverDisabled("],
-    [1, "zan::NotifyDrmTabBoundsChanged(", "NotifyDrmTabBoundsChangedDisabled("],
+    [1, "zan::NotifyDrmTabBoundsChanged(", "NotifyDrmTabBoundsChangedDisabled(", { nth: 0 }],
+    [1, "zan::NotifyDrmTabBoundsChanged(", "NotifyDrmTabBoundsChangedDisabled(", { nth: 1 }],
     [2, "zan::DrmTabFocusPage(new_tab);", ""],
     [2, "if (zan::DrmTabCanGoBack(web_contents).value_or(false))", "if (false)", { nth: 0 }],
     [2, "if (zan::DrmTabCanGoBack(web_contents).value_or(false))", "if (false)", { nth: 1 }],

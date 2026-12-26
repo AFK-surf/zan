@@ -298,12 +298,29 @@ bool ParseCookieList(const base::ListValue& list,
   return true;
 }
 
+bool IsValidCornerRadii(const DrmCornerRadii& radii) {
+  return std::isfinite(radii.top_left) && radii.top_left >= 0.0f &&
+         std::isfinite(radii.top_right) && radii.top_right >= 0.0f &&
+         std::isfinite(radii.bottom_right) && radii.bottom_right >= 0.0f &&
+         std::isfinite(radii.bottom_left) && radii.bottom_left >= 0.0f;
+}
+
+base::ListValue EncodeCornerRadii(const DrmCornerRadii& radii) {
+  base::ListValue list;
+  list.Append(static_cast<double>(radii.top_left));
+  list.Append(static_cast<double>(radii.top_right));
+  list.Append(static_cast<double>(radii.bottom_right));
+  list.Append(static_cast<double>(radii.bottom_left));
+  return list;
+}
+
 }  // namespace
 
 std::optional<std::string> SerializeDrmInvarOpen(const DrmInvarOpen& open) {
+  const DrmCornerRadii corners = open.EffectiveCornerRadii();
   if (!IsValidWireId(open.generation) || open.url.empty() ||
       open.partition.empty() || open.corner_radius_dip < 0 ||
-      !AreValidOutboundCookies(open.cookies)) {
+      !IsValidCornerRadii(corners) || !AreValidOutboundCookies(open.cookies)) {
     return std::nullopt;
   }
   base::DictValue root;
@@ -312,7 +329,10 @@ std::optional<std::string> SerializeDrmInvarOpen(const DrmInvarOpen& open) {
   root.Set("url", open.url);
   root.Set("partition", open.partition);
   root.Set("persistent", open.persistent);
-  root.Set("cornerRadius", open.corner_radius_dip);
+  const int legacy_corner =
+      corners.IsUniform() ? static_cast<int>(std::lround(corners.top_left)) : 0;
+  root.Set("cornerRadius", legacy_corner);
+  root.Set("cornerRadii", EncodeCornerRadii(corners));
   root.Set("initiallyMuted", open.initially_muted);
   root.Set("reportCookies", open.report_cookies);
   base::ListValue cookies;
@@ -406,6 +426,22 @@ std::optional<std::string> SerializeDrmInvarCommand(uint64_t generation,
       }
       break;
   }
+  return base::WriteJson(root);
+}
+
+std::optional<std::string> SerializeDrmInvarCornerRadii(
+    uint64_t generation,
+    const DrmCornerRadii& radii) {
+  if (!IsValidWireId(generation) || !IsValidCornerRadii(radii)) {
+    return std::nullopt;
+  }
+  base::DictValue root;
+  root.Set("op", "corner");
+  root.Set("gen", static_cast<int>(generation));
+  const double legacy_corner =
+      radii.IsUniform() ? static_cast<double>(radii.top_left) : 0.0;
+  root.Set("value", legacy_corner);
+  root.Set("radii", EncodeCornerRadii(radii));
   return base::WriteJson(root);
 }
 

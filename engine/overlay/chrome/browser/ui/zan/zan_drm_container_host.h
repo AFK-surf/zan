@@ -62,6 +62,27 @@ namespace zan {
 // Free of Chromium headers and of bare std::min/std::max, so it compiles in
 // offline C++20 tests and in Chromium's `zan` source_set alike.
 
+// Per-corner radii (DIP), clockwise from top-left: (tl, tr, br, bl).
+struct DrmCornerRadii {
+  float top_left = 0.0f;
+  float top_right = 0.0f;
+  float bottom_right = 0.0f;
+  float bottom_left = 0.0f;
+
+  static constexpr DrmCornerRadii Uniform(float r) {
+    return DrmCornerRadii{r, r, r, r};
+  }
+  constexpr bool IsEmpty() const {
+    return top_left <= 0.0f && top_right <= 0.0f && bottom_right <= 0.0f &&
+           bottom_left <= 0.0f;
+  }
+  constexpr bool IsUniform() const {
+    return top_left == top_right && top_left == bottom_right &&
+           top_left == bottom_left;
+  }
+  constexpr bool operator==(const DrmCornerRadii&) const = default;
+};
+
 // Where the container sits, in DIP, relative to the top-left corner of the
 // content area of the `native_parent_view` given to `Attach`, y growing
 // downward on every platform. `device_scale_factor` is for an implementation
@@ -73,11 +94,32 @@ struct DrmContainerBounds {
   int width = 0;
   int height = 0;
   float device_scale_factor = 1.0f;
-  // Radius of the four corners of the page area, for an implementation whose
-  // native view is not clipped by its parent. 0: square corners, or the
-  // parent already clips.
+  // Legacy uniform corner radius (DIP) for backward compatibility with older
+  // UI libraries and macOS hosts. When `corner_radii_dip` is non-empty,
+  // `EffectiveCornerRadii()` prefers `corner_radii_dip`.
   int corner_radius_dip = 0;
+  // Top-level widget RootView dimensions in DIP (0 if unavailable). Used on
+  // Windows to align trailing/bottom edges to `GetClientRect` when the native
+  // client area ends between integral Views DIPs at fractional DPI.
+  int root_width_dip = 0;
+  int root_height_dip = 0;
+  // Native Win32 client area dimensions in physical pixels (0 if unavailable).
+  // Included in equality so same-DIP continuous resizes (e.g. 1400 -> 1401 px
+  // at 150% DPI where RootView stays 934 DIP) always trigger re-placement.
+  int client_width_px = 0;
+  int client_height_px = 0;
+  // Per-corner visual radii (DIP), clockwise from top-left (tl, tr, br, bl).
+  DrmCornerRadii corner_radii_dip{};
 
+  constexpr DrmCornerRadii EffectiveCornerRadii() const {
+    if (!corner_radii_dip.IsEmpty()) {
+      return corner_radii_dip;
+    }
+    if (corner_radius_dip > 0) {
+      return DrmCornerRadii::Uniform(static_cast<float>(corner_radius_dip));
+    }
+    return DrmCornerRadii{};
+  }
   constexpr bool IsEmpty() const { return width <= 0 || height <= 0; }
   constexpr bool operator==(const DrmContainerBounds&) const = default;
 };
