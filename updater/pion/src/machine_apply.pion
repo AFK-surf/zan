@@ -155,7 +155,7 @@ fn machine_apply_file(
   with_update_lock(w, lock, fn() -> Result[Int, String] {
     win_result(win_ops::verify_path_security(lock, false, win_ops::AdminAclPolicy::AdminOnly))?
     machine_apply_locked(w, cfg, envelope, file, delta)
-  }, busy=Some(4))
+  }, busy=Some(4), inherit_acl=true)
 }
 
 fn machine_apply_command(w : World, args : argp::Matches, trust : UpdaterTrust) -> Result[Int, String] {

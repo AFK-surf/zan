@@ -24,9 +24,16 @@ fn initialize_updater_lock(w : World, file : fs::File, publish_pid : Bool) -> Re
   Ok(true)
 }
 
-pub fn try_updater_lock(w : World, path : String, publish_pid : Bool = false) -> Result[Option[fs::File], String] {
-  fs_result(fs_ops::mkdir_p(path_dir(path), mode=448))? // 0700
-  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, nonblock: true, mode: 384 } // 0600
+pub fn try_updater_lock(
+  w : World, path : String, publish_pid : Bool = false, inherit_acl : Bool = false,
+) -> Result[Option[fs::File], String] {
+  // Windows machine-level admin directories (e.g. ProgramData\Zan\Updater) are
+  // protected by an AdminOnly DACL; passing a 0077-clear mode on Windows would
+  // replace inheritance with a per-user TokenUser DACL and fail win_ops checks.
+  let dir_mode = if inherit_acl && os::is_windows() { 493 } else { 448 } // 0755 vs 0700
+  let file_mode = if inherit_acl && os::is_windows() { 420 } else { 384 } // 0644 vs 0600
+  fs_result(fs_ops::mkdir_p(path_dir(path), mode=dir_mode))?
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, nonblock: true, mode: file_mode }
   let file = io_result(fs::open(w, path, opts))?
   match initialize_updater_lock(w, file, publish_pid) {
     Ok(true) => Ok(Some(file))
@@ -71,9 +78,10 @@ pub fn updater_lock_owner(w : World, path : String) -> Result[Option[Int], Strin
 // causes the caller to delete the directory now referenced by pending.json.
 fn with_update_lock[T](
   w : World, path : String, action : () -> Result[T, String], retries : Int = 0, busy : Option[T] = None,
+  inherit_acl : Bool = false,
 ) -> Result[T, String] {
   for attempt in 0..<(retries + 1) {
-    if try_updater_lock(w, path)? is Some(lock) {
+    if try_updater_lock(w, path, inherit_acl=inherit_acl)? is Some(lock) {
       let result = action()
       let _ = fs::close(w, lock)
       return result

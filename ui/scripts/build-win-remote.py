@@ -85,9 +85,7 @@ def render_remote_pion_toml(shell_toml: str, *, trace: bool = False) -> str:
     trace_flag = '"-DZAN_TEST_ACTION_TRACE", ' if trace else ""
     lines.extend([
         "", "[link.windows]", 'c_sources = ["../../native/zan_remote_win.cpp"]',
-        "# INFRA-WORKAROUND(pion): suppress COFF TimeDateStamp for deterministic cstub .obj hashing until pion injects it.",
-        f'cc_flags = [{trace_flag}"-std=c++17", "-O2", "-mno-incremental-linker-compatible", '
-        '"-I../../../engine/overlay", '
+        f'cc_flags = [{trace_flag}"-std=c++17", "-O2", "-I../../../engine/overlay", '
         '"-I../../../engine/overlay/chrome/browser/ui/zan", '
         '"-I../../deps/invar/packages/host_remote/native", "-I../../native"]',
     ])
