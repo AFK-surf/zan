@@ -864,7 +864,14 @@ bool ZanShellView::IsRailInPlaceActive() const {
       browser_ && IsMemberBrowser(browser_),
       GetWidget() && GetWidget()->IsFullscreen(), HasRailInPlaceUiCap(),
       browser_ && IsNativeTopToolbarActiveForBrowser(browser_),
-      browser_ && IsCollapsedIconRailPreferredForBrowser(browser_));
+      browser_ && IsCollapsedIconRailPreferredForBrowser(browser_),
+      browser_ && IsSidebarSideRightPreferredForBrowser(browser_));
+}
+
+bool ZanShellView::IsRightSideActive() const {
+  return zan::IsRightSideActive(
+      IsRailInPlaceActive(),
+      browser_ && IsSidebarSideRightPreferredForBrowser(browser_));
 }
 
 void ZanShellView::SetLaidOutExpandedSurfaceWidthDip(int width_dip) {

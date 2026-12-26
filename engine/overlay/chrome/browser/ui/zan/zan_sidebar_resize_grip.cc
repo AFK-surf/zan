@@ -64,6 +64,14 @@ void SidebarResizeGrip::SetSeamClaimed(bool claimed) {
   EngagementChanged();
 }
 
+void SidebarResizeGrip::SetTrailingSide(bool trailing_side) {
+  if (trailing_side_ == trailing_side) {
+    return;
+  }
+  trailing_side_ = trailing_side;
+  RefreshAfterLayout();
+}
+
 bool SidebarResizeGrip::GetCanProcessEventsWithinSubtree() const {
   // Both CanAcceptEvent and View::OnEvent check this for the pressed
   // handler, even after layout moves the gap away from the sidebar.
@@ -263,7 +271,8 @@ SidebarResizeGrip* SidebarResizeGrip::DockedPeer() {
   const gfx::Rect gap =
       (role_ == Role::kGap ? this : peer)->GetBoundsInScreen();
   return IsSidebarResizeGapDocked(strip.x(), strip.right(), gap.x(),
-                                  gap.right(), base::i18n::IsRTL())
+                                  gap.right(),
+                                  trailing_side_ != base::i18n::IsRTL())
              ? peer
              : nullptr;
 }

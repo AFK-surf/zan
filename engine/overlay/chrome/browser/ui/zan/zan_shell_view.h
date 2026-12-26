@@ -141,6 +141,7 @@ class ZanShellView : public views::View,
   bool HasRailInPlaceUiCap() const;
   bool IsRailInPlaceHostCapEnabled() const;
   bool IsRailInPlaceActive() const;
+  bool IsRightSideActive() const;
   void SetLaidOutExpandedSurfaceWidthDip(int width_dip);
   int laid_out_expanded_surface_width_dip() const {
     return laid_out_expanded_surface_width_dip_;

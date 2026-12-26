@@ -15,14 +15,19 @@ key = re.search(r'constexpr char kTopToolbarVisiblePref\[\] = "[^"]+";', SRC)
 HARNESS = r"""
 #include "zan_crash_config.h"
 #include "zan_little_zan_policy.h"
+#include "zan_rail_in_place_policy.h"
 #include "zan_window_close_policy.h"
 """ + STD_INCLUDES + r"""#include <fstream>
 using std::string;
+using zan::IsEffectiveTopToolbarVisible;
 using zan::IsValidWindowCloseTabPolicyString;
 using zan::kCrashReportingEnabledPref;
 using zan::kLittleZanExternalLinks;
+using zan::kSidebarSidePref;
 using zan::kWindowCloseTabPolicyPref;
+using zan::ParseSidebarSide;
 using zan::ParseWindowCloseTabPolicy;
+using zan::SidebarSide;
 using zan::WindowCloseTabPolicy;
 using zan::WindowCloseTabPolicyToString;
 namespace base { struct Value { template<class T> explicit Value(T) {} }; }
@@ -99,6 +104,7 @@ struct Profile {
   PrefService pref;
   bool regular = true;
   bool IsRegularProfile() { return regular; }
+  Profile* GetOriginalProfile() { return this; }
   PrefService* GetPrefs() { return &pref; }
 };
 struct PrefChangeRegistrar {
@@ -123,6 +129,9 @@ struct Browser {
 bool IsTopToolbarHiddenForBrowser(Browser* b) { return !b->visible; }
 void SetTopToolbarHiddenForBrowser(Browser* b, bool hidden) { b->applied.push_back(!hidden); b->visible = !hidden; }
 bool SetTopToolbarVisible(Browser* b, bool visible) { b->applied.push_back(visible); b->visible = visible; return true; }
+bool IsRailInPlaceDevEnabled() { return false; }
+void SetSidebarSideRightPreferredForBrowser(Browser*, bool) {}
+bool IsSidebarSideRightPreferredForBrowser(Browser*) { return false; }
 struct Snapshot : std::map<string, bool> {
   std::map<string, string> str_values;
   void Set(const char* key, bool value) { (*this)[key] = value; }
@@ -156,6 +165,10 @@ PROFILE_PREFS
 class ZanInvarSidebar {
  public:
   explicit ZanInvarSidebar(Browser* b) : browser_(b), active_browser(b) {}
+  struct ShellViewStub {
+    bool IsRailInPlaceHostCapEnabled() const { return false; }
+  };
+  ShellViewStub* shell_view_ = nullptr;
   Browser *browser_, *active_browser;
   PrefChangeRegistrar toolbar_pref_;
   PrefChangeRegistrar member_toolbar_pref_;
@@ -372,8 +385,9 @@ fields = "\n".join(
     re.search(rf'^  snap\.Set\("{field}",[^;]+;', SRC, re.M).group()
     for field in toolbar_fields
 )
-helper = re.search(r"PrefService\* TopToolbarPrefsFor\(Profile\* profile\) \{.*?\n}", SRC, re.S).group()
-code = (HARNESS.replace("PROFILE_PREFS", helper).replace("TOOLBAR_FIELDS", fields).replace("START_BINDING", start).replace("SWITCH_BINDING", switch)
+helper = re.search(r"PrefService\* TopToolbarPrefsFor\(Profile\* profile\) \{.*?\n\}", SRC, re.S).group()
+side_helper = re.search(r"PrefService\* SidebarSidePrefsFor\(Profile\* profile\) \{.*?\n\}", SRC, re.S).group()
+code = (HARNESS.replace("PROFILE_PREFS", helper + "\n" + side_helper).replace("TOOLBAR_FIELDS", fields).replace("START_BINDING", start).replace("SWITCH_BINDING", switch)
         .replace("KEY", key.group()).replace("RPC", rpc).replace("BINDING", "\n".join(methods)))
 with TemporaryDirectory() as directory:
     work = Path(directory)

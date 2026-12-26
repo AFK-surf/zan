@@ -173,7 +173,10 @@ D WindowCapabilities(BrowserWindowInterface* browser_,
                      int host_ui_action_seq_ = 0,
                      std::string host_ui_action_ = {}) {
   auto GetActiveBrowser = [current] { return current; };
-  const struct { bool IsRailInPlaceHostCapEnabled() const { return false; } }* shell_view_ = nullptr;
+  const struct {
+    bool IsRailInPlaceHostCapEnabled() const { return false; }
+    bool IsRightSideActive() const { return false; }
+  }* shell_view_ = nullptr;
   D snap, caps;
 """
     + take(SIDEBAR_SRC, '  caps.Set("privateWindowV1"', '  snap.Set("windowId"')

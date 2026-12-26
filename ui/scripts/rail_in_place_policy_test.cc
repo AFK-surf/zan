@@ -3,6 +3,7 @@
 
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
+#include "chrome/browser/ui/zan/zan_sidebar_resize_policy.h"
 
 int main() {
   using namespace zan;
@@ -46,7 +47,8 @@ int main() {
       // Inactive (including rail_pref OFF, UI cap missing, or fullscreen):
       // toolbar does NOT span pinned sidebar, sidebar starts at y=0,
       // legacy 44/80 exclusion stays, and "hidden" is never emitted.
-      const auto span = ComputeTopToolbarSpanAdjustment(active, 0, kPinnedW, 0);
+      const auto span =
+          ComputeTopToolbarSpanAdjustment(active, false, 0, kPinnedW, 0);
       assert(span.outset_left_dip == 0 && span.shift_left_dip == 0);
       assert(ComputeRailInPlaceSidebarTopDip(active, 0, kToolbarH, 0) == 0);
       assert(RailInPlaceTopExclusionDip(active, /*is_mac=*/true) == 44);
@@ -61,12 +63,12 @@ int main() {
       // Active: toolbar spans full window even when sidebar is pinned (240pt)
       // or when a sidebar panel pushes the page aside (sidebar_push_dip=300).
       const auto pinned_span =
-          ComputeTopToolbarSpanAdjustment(active, 0, kPinnedW, 0);
+          ComputeTopToolbarSpanAdjustment(active, false, 0, kPinnedW, 0);
       assert((kWindowWidth - kPinnedW) + pinned_span.outset_left_dip ==
              kWindowWidth);
-      assert(pinned_span.shift_left_dip == 0);
+      assert(pinned_span.outset_right_dip == 0 && pinned_span.shift_left_dip == 0);
       const auto push_span =
-          ComputeTopToolbarSpanAdjustment(active, 0, kPinnedW, 300);
+          ComputeTopToolbarSpanAdjustment(active, false, 0, kPinnedW, 300);
       assert(push_span.outset_left_dip == kPinnedW);
       assert(push_span.shift_left_dip == 300);
       assert(ComputeRailInPlaceSidebarTopDip(active, 0, kToolbarH, 0) ==
@@ -118,8 +120,8 @@ int main() {
         /*window_inset=*/0);
     assert(!legacy_hidden.visible);
     const SidebarShellLayout active_layout = ComputeRailInPlaceShellLayout(
-        /*rail_in_place_active=*/true, region_w, kRegionH, kHandleW,
-        /*is_member=*/false, legacy_hidden);
+        /*rail_in_place_active=*/true, /*right_side_active=*/false, region_w,
+        kRegionH, kHandleW, /*is_member=*/false, legacy_hidden);
     assert(active_layout.visible);
     assert(active_layout.x == 0);
     assert(active_layout.y == 0);
@@ -134,7 +136,7 @@ int main() {
         250, kRegionH, /*top_y_dip=*/0, kHandleW, kPinnedW, 6, false, true,
         false, false, 12, 12, 4);
     const SidebarShellLayout inactive_out = ComputeRailInPlaceShellLayout(
-        false, 250, kRegionH, kHandleW, false, legacy_hover);
+        false, false, 250, kRegionH, kHandleW, false, legacy_hover);
     assert(inactive_out.visible == legacy_hover.visible &&
            inactive_out.x == legacy_hover.x &&
            inactive_out.y == legacy_hover.y &&
@@ -152,7 +154,7 @@ int main() {
         RailInPlaceMotionState::kIdle);
     assert(rw == kRailW);
     const SidebarShellLayout rail_layout = ComputeRailInPlaceShellLayout(
-        true, rw, kRegionH, /*handle_w=*/0, false, SidebarShellLayout{});
+        true, false, rw, kRegionH, /*handle_w=*/0, false, SidebarShellLayout{});
     assert(rail_layout.visible && rail_layout.x == 0 && rail_layout.y == 0 &&
            rail_layout.w == kRailW && rail_layout.h == kRegionH);
   }
@@ -340,7 +342,7 @@ int main() {
         assert(ComputeRailInPlaceTrailingSeamInsetDip(
                    true, /*default=*/13, kBaseHandle, resting_gap) ==
                expected_seam);
-        return ComputeRailInPlaceShellLayout(true, rw, kH, hw, false,
+        return ComputeRailInPlaceShellLayout(true, false, rw, kH, hw, false,
                                              SidebarShellLayout{});
       };
 
@@ -544,6 +546,91 @@ int main() {
   assert(ComputeRailInPlacePageInsetDip(
              false, /*default=*/150, kRailW, kPinnedW, false,
              RailInPlaceMotionState::kPinningPending) == 150);
+
+  // PR 2b: Right-side sidebar placement, dev-switch gating, unified predicate
+  // (Fable P1-1), right-side push clamp (P1-2), RTL XOR (P2-4), and resize gap
+  // grip mirroring (P2-5).
+  static_assert(IsSidebarSideName("left"));
+  static_assert(IsSidebarSideName("right"));
+  static_assert(!IsSidebarSideName("top"));
+  static_assert(ParseSidebarSide("right") == SidebarSide::kRight);
+  static_assert(ParseSidebarSide("left") == SidebarSide::kLeft);
+  static_assert(ParseSidebarSide("") == SidebarSide::kLeft);
+  static_assert(SidebarSideName(SidebarSide::kLeft) == "left");
+  static_assert(SidebarSideName(SidebarSide::kRight) == "right");
+
+  // Dev-switch gating (Fable P2-2): inactive users never accept setSidebarSide,
+  // never force top toolbar visible, and never activate right-side.
+  static_assert(!ShouldAcceptSetSidebarSide(/*host_enabled=*/false, "right"));
+  static_assert(!ShouldAcceptSetSidebarSide(/*host_enabled=*/false, "left"));
+  static_assert(ShouldAcceptSetSidebarSide(/*host_enabled=*/true, "right"));
+  static_assert(ShouldAcceptSetSidebarSide(/*host_enabled=*/true, "left"));
+  static_assert(!ShouldAcceptSetSidebarSide(/*host_enabled=*/true, "invalid"));
+  static_assert(!IsEffectiveTopToolbarVisible(/*pref=*/false, /*cap=*/false,
+                                              /*right=*/true));
+  static_assert(IsEffectiveTopToolbarVisible(/*pref=*/false, /*cap=*/true,
+                                             /*right=*/true));
+  static_assert(!IsEffectiveTopToolbarVisible(/*pref=*/false, /*cap=*/true,
+                                              /*right=*/false));
+  static_assert(IsEffectiveTopToolbarVisible(/*pref=*/true, /*cap=*/false,
+                                             /*right=*/false));
+
+  // P1-1: Single unified predicate `IsRightSideActive` requires rail-in-place
+  // active (so fullscreen, dev-switch-off, missing UI cap, or hidden toolbar
+  // cleanly fall back to left everywhere with zero split-brain).
+  static_assert(!IsRightSideActive(
+      IsRailInPlaceActive(true, true, true, false, /*is_fullscreen=*/true, true,
+                          true, false, /*right=*/true),
+      true));
+  static_assert(!IsRightSideActive(
+      IsRailInPlaceActive(/*host=*/false, true, true, false, false, true, true,
+                          false, /*right=*/true),
+      true));
+  static_assert(IsRightSideActive(
+      IsRailInPlaceActive(true, true, true, false, false, true, true,
+                          /*collapsed_rail_pref=*/false, /*right=*/true),
+      true));
+
+  // P1-2: Right-side Library push clamped to 0 (overlays page); left preserves.
+  static_assert(ComputeRailInPlaceSidebarPushDip(/*right=*/true, 176) == 0);
+  static_assert(ComputeRailInPlaceSidebarPushDip(/*right=*/false, 176) == 176);
+  static_assert(ComputeRailInPlaceSidebarPushDip(/*right=*/false, -10) == 0);
+
+  // P2-4: RTL XOR (`right_side_active != is_rtl`).
+  static_assert(!IsSidebarOnVisualRightEdge(false, false));
+  static_assert(IsSidebarOnVisualRightEdge(true, false));
+  static_assert(IsSidebarOnVisualRightEdge(false, true));
+  static_assert(!IsSidebarOnVisualRightEdge(true, true));
+
+  // Right-side layout mirror: region x, shell x/w, handle x, resize delta,
+  // toolbar right outset, and P2-5 gap grip adjacency.
+  static_assert(ComputeRailInPlaceRegionXDip(false, 0, 1280, 248) == 0);
+  static_assert(ComputeRailInPlaceRegionXDip(true, 0, 1280, 248) == 1032);
+  static_assert(ComputeRailInPlaceRegionXDip(true, 0, 1280, 52) == 1228);
+  static_assert(ComputeRailInPlaceRegionXDip(true, 0, 1280, 0) == 1280);
+  {
+    const auto right_shell = ComputeRailInPlaceShellLayout(
+        true, /*right=*/true, 248, 720, 4, false, SidebarShellLayout{});
+    assert(right_shell.visible && right_shell.x == 4 && right_shell.y == 0 &&
+           right_shell.w == 244 && right_shell.h == 720);
+    assert(ComputeRailInPlaceResizeAreaXDip(true, right_shell.x,
+                                            right_shell.w) == 0);
+    assert(ComputeRailInPlaceResizeAreaXDip(false, 0, 244) == 244);
+    assert(ComputeSidebarResizeTargetWidthDip(false, 240, 60) == 300);
+    assert(ComputeSidebarResizeTargetWidthDip(true, 240, -60) == 300);
+    assert(ComputeSidebarResizeTargetWidthDip(true, 240, 40) == 200);
+    const auto right_span =
+        ComputeTopToolbarSpanAdjustment(true, /*right=*/true, 0, 248, 0);
+    assert(right_span.outset_left_dip == 0 &&
+           right_span.outset_right_dip == 248 &&
+           right_span.shift_left_dip == 0);
+    // P2-5: right-side LTR (`trailing_side != is_rtl` == true): gap at
+    // [1024,1032) touches strip at [1032,1036).
+    assert(IsSidebarResizeGapDocked(1032, 1036, 1024, 1032,
+                                    IsSidebarOnVisualRightEdge(true, false)));
+    assert(!IsSidebarResizeGapDocked(1032, 1036, 0, 8,
+                                     IsSidebarOnVisualRightEdge(true, false)));
+  }
 
   std::puts("RAIL_IN_PLACE_POLICY_OK");
   return 0;

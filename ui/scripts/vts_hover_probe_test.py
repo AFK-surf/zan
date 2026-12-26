@@ -192,6 +192,7 @@ struct Vts {
   Widget* GetWidget() { return &w; }
   int ZanCollapsedWidthDip() const { return collapsed_w; }
   bool IsZanRailInPlaceActive() const { return false; }
+  bool IsZanRightSideActive() const { return false; }
   int y() const { return y_pos; }
   int height() const { return h_pos; }
   gfx::Rect GetBoundsInScreen() const { return gfx::Rect{100, 0, 240, 800}; }
@@ -2941,9 +2942,11 @@ struct ZanShellView {
   bool docking_flyout_active() const { return docking_flyout; }
   bool collapsed_rail_active() const { return collapsed_rail_active_; }
   bool rail_in_place = false;
+  bool right_side = false;
   zan::RailInPlaceMotionState rail_motion_state =
       zan::RailInPlaceMotionState::kIdle;
   bool IsRailInPlaceActive() const { return rail_in_place; }
+  bool IsRightSideActive() const { return rail_in_place && right_side; }
   zan::RailInPlaceMotionState rail_in_place_motion_state() const {
     return rail_motion_state;
   }
@@ -2986,6 +2989,7 @@ struct ZanShellView {
   void SetFlyoutCornerRadii(int, int) {}
   int laid_out_expanded_surface_w = 0;
   int resting_gap_dip_ = 0;
+  int set_resting_gap_calls = 0;
   void SetLaidOutExpandedSurfaceWidthDip(int w) {
     laid_out_expanded_surface_w = w;
   }
@@ -2993,6 +2997,7 @@ struct ZanShellView {
     return laid_out_expanded_surface_w;
   }
   void SetRestingGapDip(int g) {
+    ++set_resting_gap_calls;
     if (resting_gap_dip_ != g) {
       resting_gap_dip_ = g;
       laid_out_expanded_surface_w = 0;
@@ -3025,7 +3030,18 @@ struct ZanShellView {
   void CancelFlyoutPassiveFocusRelease() { ++cancel_focus_release_calls; }
   void ReleaseFlyoutPassiveFocus() { ++release_focus_calls; }
 };
+constexpr int kZanSidebarResizeStripGripViewId = 9991;
+struct SidebarResizeGrip {
+  bool trailing_side = false;
+  void SetTrailingSide(bool t) { trailing_side = t; }
+};
 }  // namespace zan
+namespace views {
+template <typename T>
+T* AsViewClass(void* p) {
+  return static_cast<T*>(p);
+}
+}  // namespace views
 
 """ + curve_state + r"""
 constexpr int kZanFlyoutCurveStateKey = 7;
@@ -3039,6 +3055,7 @@ struct HiddenView {
   bool visible = false;
   void SetBoundsRect(gfx::Rect r) { rect = r; }
   void SetVisible(bool v) { visible = v; }
+  void* GetViewByID(int) { return nullptr; }
 };
 
 struct StateController {
@@ -3166,6 +3183,7 @@ class VerticalTabStripRegionView : public views::View {
   }
   int ZanCollapsedWidthDip() const { return collapsed_w; }
   bool IsZanRailInPlaceActive() const { return shell.IsRailInPlaceActive(); }
+  bool IsZanRightSideActive() const { return shell.IsRightSideActive(); }
   views::View* parent() { return nullptr; }
 
   void* shadow_frame() { return nullptr; }
@@ -3973,8 +3991,12 @@ int main() {
     });
     assert(!r.state.collapsed && r.region_w == 240);
     assert(!r.shell.flyout_active && !r.shell.collapsed_rail_active_);
-    // G8: inactive path must not call SetRestingGapDip.
-    assert(r.shell.resting_gap_dip() == 0);
+    // G8: inactive path must not call SetRestingGapDip even when resting gap
+    // changes (kills mutation removing `if (rail_in_place)` guard).
+    r.zan_resting_gap_dip_ = 8;
+    r.Layout();
+    assert(r.shell.set_resting_gap_calls == 0 && r.shell.resting_gap_dip() == 0);
+    r.zan_resting_gap_dip_ = 0;
     // Collapse back to 52 DIP, hover reveal, then retract to 52 DIP:
     scene.ToggleSidebar(/*collapse=*/true);
     scene.Play(60.0);
@@ -4209,6 +4231,50 @@ int main() {
     r.region_w = r.docked_w + r.zan_resting_gap_dip_;
     r.Layout();
     assert(r.shell.visible && r.shell.flyout_active && !r.shell.collapsed_rail_active_);
+
+    // 8. Right-side rail-in-place mirror: settled pinned places the 4 DIP
+    //    resize handle on the inner-left edge [0, 4) and the 244 DIP shell
+    //    surface on [4, 248); idle hover card keeps the same 244 DIP width at
+    //    x=4 with handle at [0, 4); collapsing animation & resting rail hide
+    //    the handle, and resting rail keeps 48 DIP at x=0.
+    r.empty_tab = false;
+    r.docked_w = 240;
+    r.shell.right_side = true;
+    r.RequestCollapse(/*collapse=*/false);
+    r.OnCollapseStateChanged();
+    r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledPinned);
+    r.region_w = r.docked_w + r.zan_resting_gap_dip_;  // 248
+    r.zan_claimed_gap_dip_ = r.zan_resting_gap_dip_;   // 8
+    r.Layout();
+    assert(r.shell.visible && r.shell.rect.x() == 4 && r.shell.rect.width() == 244);
+    assert(r.resize_area_->visible && r.resize_area_->rect.x() == 0 &&
+           r.resize_area_->rect.width() == 4);
+    assert(r.shell.trailing_seam_inset == 9);
+    // Hover card on right: surface still 244 DIP at x=4, handle at [0, 4).
+    r.RequestCollapse(/*collapse=*/true);
+    r.OnCollapseStateChanged();
+    r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledRail);
+    r.AnimateExpandOnHover(/*expand=*/true);
+    r.region_w = r.docked_w + r.zan_resting_gap_dip_;
+    r.zan_claimed_gap_dip_ = 0;
+    r.Layout();
+    assert(r.shell.visible && r.shell.rect.x() == 4 && r.shell.rect.width() == 244);
+    assert(r.resize_area_->visible && r.resize_area_->rect.x() == 0 &&
+           r.resize_area_->rect.width() == 4);
+    assert(r.shell.trailing_seam_inset == 9);
+    // Collapsing animation on right: handle hidden, surface stays 244 at x=4.
+    r.AnimateExpandOnHover(/*expand=*/false);
+    r.Layout();
+    assert(r.shell.visible && r.shell.rect.x() == 4 && r.shell.rect.width() == 244);
+    assert(!r.resize_area_->visible);
+    // Resting rail on right: 48 DIP at x=0, handle hidden.
+    r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledRail);
+    r.region_w = 48;
+    r.Layout();
+    assert(r.shell.visible && r.shell.rect.x() == 0 && r.shell.rect.width() == 48);
+    assert(!r.resize_area_->visible);
+    assert(r.shell.trailing_seam_inset == 9);
+    r.shell.right_side = false;
   }
   return 0;
 }
