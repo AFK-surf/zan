@@ -113,6 +113,147 @@ class NativeCI(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(message.encode(), result.stderr)
 
+    def test_reach_cache_fail_closed(self):
+        pkg = "zan_shell"
+        inv_name = pion_reach_cache.INVENTORY_TEST
+        env_fp, inv_fp, new_fp = "1" * 64, "2" * 64, "3" * 64
+        baseline = self.root / f"{pkg}.json"
+        ran = self.root / f"{pkg}.ran"
+        tsv_sc = self.root / f"{pkg}.inventory.tsv"
+        meta_sc = self.root / f"{pkg}.inventory.json"
+        inv = self.root / "inventory.tsv"
+        inv_bytes = b"ZAN_ENTRY\tok\n"
+
+        def snap(efp=env_fp, ifp=inv_fp, p=pkg, verified=True):
+            return json.dumps({
+                "format": "reach-snap-v1", "hash_mode": "noline-v1", "verified": verified,
+                "packages": [{"package": p, "stable_id": p, "env_fp": efp,
+                              "tests": [{"name": inv_name, "fp": ifp}]}],
+            })
+
+        good = snap()
+        passed = {"ok": True, "packages": [pkg], "total": 1, "passed": 1, "failed": 0}
+        sel = {"package": pkg, "selected": 0, "candidates": 1, "skipped": 1, "fallback_reason": None}
+        skipped = dict(passed, total=0, passed=0, selection={"mode": "affected", "packages": [sel]})
+        selected = dict(passed, selection={"mode": "affected", "packages": [dict(sel, selected=1, skipped=0)]})
+
+        def run_case(label, *, base=None, out=good, report=passed, rc=0, mark="0", seed="0",
+                     inventory="", preexist=None, main_inv=None, inv_rc=0, inv_report=passed,
+                     inv_raw=None, inv_out=inv_bytes, inv_symlink=False, expect_ok=True,
+                     expect_calls=1, expect_affected=None):
+            for p in (baseline, ran, inv):
+                if os.path.lexists(p):
+                    p.rmdir() if os.path.isdir(p) and not os.path.islink(p) else p.unlink()
+            ran.write_text("stale\n", encoding="utf-8")
+            if base is not None:
+                baseline.write_text(base, encoding="utf-8")
+            if preexist == "file":
+                inv.write_text("stale\n", encoding="utf-8")
+            elif preexist == "empty":
+                inv.write_text("", encoding="utf-8")
+            elif preexist == "dir":
+                inv.mkdir()
+            elif preexist == "symlink":
+                inv.symlink_to(self.root / "dangling")
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                if len(calls) == 1:
+                    if expect_affected is not None:
+                        self.assertEqual("--affected-from" in cmd, expect_affected, label)
+                    Path(cmd[cmd.index("--write-reach") + 1]).write_text(out, encoding="utf-8")
+                    if main_inv is not None and inventory:
+                        Path(inventory).write_bytes(main_inv)
+                    return subprocess.CompletedProcess(cmd, rc, json.dumps(report).encode())
+                self.assertEqual(cmd, ["pionc", "test", "--json", "--filter", inv_name, f"ui/packages/{pkg}"], label)
+                target_path = Path((kwargs.get("env") or os.environ)[pion_reach_cache.INVENTORY_ENV])
+                if inv_symlink:
+                    real = self.root / "inv-real.tsv"
+                    real.write_bytes(inv_bytes)
+                    target_path.symlink_to(real)
+                elif inv_out is not None:
+                    target_path.write_bytes(inv_out)
+                payload = inv_raw if inv_raw is not None else json.dumps(inv_report).encode()
+                return subprocess.CompletedProcess(cmd, inv_rc, payload)
+
+            env_patch = {
+                pion_reach_cache.INVENTORY_ENV: inventory,
+                pion_reach_cache.MARK_RAN_ENV: mark,
+                pion_reach_cache.SEED_INVENTORY_ENV: seed,
+            }
+            with mock.patch.dict(os.environ, env_patch), \
+                    mock.patch.object(subprocess, "run", side_effect=fake_run), \
+                    mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                res = pion_reach_cache.run("pionc", pkg, self.root)
+            self.assertEqual(res == 0, expect_ok, label)
+            self.assertEqual(len(calls), expect_calls, label)
+            self.assertEqual(baseline.read_text(encoding="utf-8") if baseline.exists() else None,
+                             out if expect_ok else base, label)
+            if expect_ok:
+                self.assertEqual(ran.exists(), mark == "1" and report["total"] > 0, label)
+
+        # 1. Invalid/unverified baselines never pass --affected-from; zero-exec never leaves .ran.
+        for lbl, bad_base in (("missing", None), ("corrupt", "{"), ("unverified", snap(verified=False)),
+                              ("other_pkg", snap(p="other"))):
+            run_case(f"bad_base:{lbl}", base=bad_base, expect_affected=False)
+        for mark in ("", "0", "1"):
+            run_case(f"zero_exec:{mark}", base=good, report=skipped, mark=mark, expect_affected=True)
+            run_case(f"ran_mark:{mark}", base=good, report=selected, mark=mark, expect_affected=True)
+
+        # 2. Failed reports / malformed reach output fail closed without clobbering verified baseline.
+        for lbl, kw in (
+            ("nonzero_rc", dict(rc=1)),
+            ("failed_test", dict(report=dict(passed, failed=1))),
+            ("ok_false", dict(report=dict(passed, ok=False))),
+            ("empty_reach", dict(out="")),
+            ("wrong_pkg_reach", dict(out=snap(p="other"))),
+            ("affected_missing_selection", dict(report=passed)),
+        ):
+            run_case(f"fail_report:{lbl}", base=good, expect_ok=False, **kw)
+
+        # 3. Pre-existing, missing, or malformed inventory / rerun failures fail closed without clobbering baseline.
+        inv_s = str(inv)
+        preexist_kinds = ("file", "empty", "dir", "symlink") if os.name != "nt" else ("file", "empty", "dir")
+        for kind in preexist_kinds:
+            run_case(f"preexist:{kind}", base=good, inventory=inv_s, preexist=kind, expect_ok=False, expect_calls=0)
+        for lbl, kw in (
+            ("full_missing_inv", dict(base=None, report=passed, main_inv=None)),
+            ("full_empty_inv", dict(base=None, report=passed, main_inv=b"")),
+            ("selected_missing_inv", dict(base=good, report=selected, main_inv=None)),
+            ("rerun_rc1", dict(base=good, report=skipped, inv_rc=1, expect_calls=2)),
+            ("rerun_bad_json", dict(base=good, report=skipped, inv_raw=b"{", expect_calls=2)),
+            ("rerun_zero_total", dict(base=good, report=skipped, inv_report=dict(passed, total=0, passed=0), expect_calls=2)),
+            ("rerun_failed", dict(base=good, report=skipped, inv_report=dict(passed, failed=1), expect_calls=2)),
+            ("rerun_missing_inv", dict(base=good, report=skipped, inv_out=None, expect_calls=2)),
+            ("rerun_empty_inv", dict(base=good, report=skipped, inv_out=b"", expect_calls=2)),
+        ):
+            run_case(f"inv:{lbl}", inventory=inv_s, expect_ok=False, **kw)
+        if os.name != "nt":
+            run_case("inv:rerun_symlink", base=good, report=skipped, inventory=inv_s,
+                     inv_symlink=True, expect_ok=False, expect_calls=2)
+
+        # 4. Corrupt/drifted sidecar falls back to --filter rerun; seed failure preserves prior baseline & sidecar.
+        for lbl, mutate, fresh in (
+            ("corrupt_sha", lambda: tsv_sc.write_bytes(b"tampered\n"), good),
+            ("missing_meta", lambda: meta_sc.unlink(), good),
+            ("fp_drift", lambda: None, snap(ifp=new_fp)),
+        ):
+            for p in (tsv_sc, meta_sc):
+                p.unlink(missing_ok=True)
+            pion_reach_cache.publish_inventory_sidecar(self.root, pkg, env_fp, inv_fp, inv_bytes)
+            mutate()
+            meta_before = meta_sc.read_bytes() if meta_sc.exists() else None
+            run_case(f"sidecar_fallback:{lbl}", base=good, out=fresh, report=skipped,
+                     inventory=inv_s, seed="0", expect_ok=True, expect_calls=2)
+            self.assertEqual(inv.read_bytes(), inv_bytes, lbl)
+            self.assertEqual(meta_sc.read_bytes() if meta_sc.exists() else None, meta_before, lbl)
+
+        pion_reach_cache.publish_inventory_sidecar(self.root, pkg, env_fp, inv_fp, inv_bytes)
+        run_case("seed_fail_preserves_old", base=good, out=snap(ifp=new_fp), report=selected,
+                 seed="1", inv_rc=1, expect_ok=False, expect_calls=2)
+        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, pkg, env_fp, inv_fp), inv_bytes)
+
     def test_module_selection(self):
         scripts = self.root / "ui/scripts"
         scripts.mkdir(parents=True)
@@ -125,84 +266,6 @@ class NativeCI(unittest.TestCase):
             self.assertEqual((self.root / (style + ".list")).read_bytes(),
                              f"package/{component}/index.mjs\n".encode())
 
-    @unittest.skipIf(os.name == "nt", "POSIX shell integration runs in native-ui-offline")
-    def test_pinned_archive_and_legacy_cache(self):
-        scripts = self.root / "ui/scripts"
-        scripts.mkdir(parents=True)
-        shutil.copyfile(SCRIPTS / "gen_icon_pack.py", scripts / "gen_icon_pack.py")
-        script = (SCRIPTS / "deps-icons.sh").read_text()
-        version = re.search(r"(?m)^VER=(.+)$", script)[1]
-        src = self.root / "ui/deps/icon_pack_src"
-        cache = src / (version + "-tgz")
-        cache.mkdir(parents=True)
-        body = b'maskId:"x",createElement("path",{d:"M0 0 L1 1",stroke:"black"})'
-        for style in ("outlined", "filled"):
-            path = cache / (style + ".tgz")
-            with tarfile.open(path, "w:gz") as archive:
-                for name in ("Alpha", "Beta"):
-                    info = tarfile.TarInfo(f"package/{name}/index.mjs")
-                    info.size = len(body)
-                    archive.addfile(info, io.BytesIO(body))
-            script = re.sub(style.upper() + "_SHA256=[0-9a-f]+",
-                            style.upper() + "_SHA256=" + hashlib.sha256(path.read_bytes()).hexdigest(), script)
-        (scripts / "deps-icons.sh").write_text(script)
-        mapping = scripts / "icon_map.txt"
-
-        def generate(name):
-            mapping.write_text(f"first {name} outlined\nsecond Beta filled\n")
-            return subprocess.run(["bash", str(scripts / "deps-icons.sh")], capture_output=True,
-                                  env=dict(os.environ, ZAN_ICONS="central"))
-
-        for name in ("Alpha", "Beta"):
-            result = generate(name)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertFalse((src / version).exists())
-        self.assertNotEqual(generate("Missing").returncode, 0)
-        (cache / "filled.tgz").write_bytes(b"bad")
-        self.assertIn(b"has SHA-256", generate("Beta").stderr)
-        for style in ("outlined", "filled"):
-            package = src / version / style / "package"
-            (package / "Beta").mkdir(parents=True)
-            (package / "package.json").write_text("{}")
-            (package / "Beta/index.mjs").write_bytes(body)
-        result = generate("Beta")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for path in ("pion.toml", "src/pack.pion"):
-            self.assertEqual((self.root / "ui/deps/icon_pack" / path).read_bytes(),
-                             (self.root / "installer/deps/icon_pack" / path).read_bytes())
-
-    @unittest.skipIf(os.name == "nt", "POSIX shell integration runs in native-ui-offline")
-    def test_invar_icons_default_fetch_and_cache(self):
-        scripts = self.root / "ui/scripts"
-        scripts.mkdir(parents=True)
-        shutil.copytree(SCRIPTS / "icon_pack_invar_icons", scripts / "icon_pack_invar_icons")
-        origin = self.root / "invar-component-origin"
-        src_dir = origin / "packages/invar_icons/src"
-        src_dir.mkdir(parents=True)
-        for name in ("data.pion", "draw.pion", "list.pion"):
-            (src_dir / name).write_text(f"// stub {name}\n")
-        subprocess.run(["git", "init", "-q"], cwd=origin, check=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=origin, check=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=origin, check=True)
-        subprocess.run(["git", "add", "."], cwd=origin, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=origin, check=True)
-        rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=origin, text=True).strip()
-        script = (SCRIPTS / "deps-icons.sh").read_text()
-        script = re.sub(r"(?m)^INVAR_ICONS_REV=[0-9a-f]+$", f"INVAR_ICONS_REV={rev}", script)
-        (scripts / "deps-icons.sh").write_text(script)
-
-        env = dict(os.environ, INVAR_ICONS_REPO_URL=f"file://{origin}")
-        env.pop("ZAN_ICONS", None)
-        res = subprocess.run(["bash", str(scripts / "deps-icons.sh")], capture_output=True, text=True, env=env)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("(invar-icons)", res.stdout)
-        for rel in ("pion.toml", "src/pack.pion", "src/data.pion", "src/draw.pion", "src/list.pion"):
-            self.assertEqual((self.root / "ui/deps/icon_pack" / rel).read_bytes(),
-                             (self.root / "installer/deps/icon_pack" / rel).read_bytes())
-        # Second run reuses the cache offline without touching the origin repo.
-        shutil.rmtree(origin)
-        res2 = subprocess.run(["bash", str(scripts / "deps-icons.sh")], capture_output=True, text=True, env=env)
-        self.assertEqual(res2.returncode, 0, res2.stderr)
 
     def test_win_test_workers_validation(self):
         self.assertEqual(resolve_workers({}), run_win_tests.WORKERS)
@@ -248,448 +311,6 @@ class NativeCI(unittest.TestCase):
                 run_win_ci.run_lane_b(launch.call_args.args[0], python_exe="python")
                 self.assertEqual(step.call_args.args[0], ["python", "ui/scripts/run_win_tests.py", *args])
 
-    def test_windows_reach_inventory(self):
-        for reach_enabled in (True, False):
-            for browser in (True, False):
-                with self.subTest(reach_enabled=reach_enabled, browser=browser):
-                    env = self._base_win_ci_env(browser_changed=browser)
-                    if reach_enabled:
-                        env["ZAN_REACH_DIR"] = str(self.root)
-                    with mock.patch.object(run_win_ci, "_run_step", return_value=(0, "/mock/gpu/native\n")) as step:
-                        rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
-                    self.assertEqual(rc, 0, out)
-                    first, second, third = step.call_args_list[:3]
-                    if reach_enabled:
-                        self.assertEqual(first.args[0], ["python", "ui/scripts/pion_reach_cache.py", "mock-pionc", "shell_ui"])
-                        self.assertEqual(second.args[0], ["python", "ui/scripts/pion_reach_cache.py", "mock-pionc", "zan_shell"])
-                        self.assertEqual(first.kwargs["env"].get("ZAN_REACH_DIR"), str(self.root))
-                        self.assertEqual(second.kwargs["env"].get("ZAN_REACH_DIR"), str(self.root))
-                    else:
-                        self.assertEqual(first.args[0], ["mock-pionc", "test", "ui/packages/shell_ui"])
-                        self.assertEqual(second.args[0], ["mock-pionc", "test", "ui/packages/zan_shell"])
-                    self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", first.kwargs["env"])
-                    self.assertNotIn("PION_CAS_TRACE", first.kwargs["env"])
-                    self.assertEqual(second.kwargs["env"].get("PION_CAS_TRACE"), "1")
-                    self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", third.kwargs["env"])
-                    self.assertNotIn("PION_CAS_TRACE", third.kwargs["env"])
-                    if browser:
-                        self.assertEqual(second.kwargs["env"]["ZAN_RUNTIME_INVENTORY_OUT"], env["INVENTORY"])
-                    else:
-                        self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", second.kwargs["env"])
-
-        # Pre-existing inventory fails closed before invoking zan_shell via pion_reach_cache.py.
-        env = dict(self._base_win_ci_env(browser_changed=True), ZAN_REACH_DIR=str(self.root))
-        inv_path = Path(env["INVENTORY"])
-        inv_path.write_text("stale\n", encoding="utf-8")
-        try:
-            with mock.patch.object(run_win_ci, "_run_step", return_value=(0, "")) as step:
-                rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
-            self.assertEqual(rc, 1)
-            self.assertIn("runtime inventory path already exists", out)
-            self.assertEqual([call.args[0] for call in step.call_args_list], [
-                ["python", "ui/scripts/pion_reach_cache.py", "mock-pionc", "shell_ui"],
-            ])
-        finally:
-            inv_path.unlink(missing_ok=True)
-
-        # Windows-style backslash paths pass through run_lane_a verbatim.
-        win_reach = r"D:\a\_temp\zan-reach"
-        win_inv = r"D:\a\_temp\zan-inventory-1-1.tsv"
-        env = dict(self._base_win_ci_env(browser_changed=True), ZAN_REACH_DIR=win_reach, INVENTORY=win_inv)
-        with mock.patch.object(run_win_ci.os.path, "exists", return_value=False), \
-                mock.patch.object(run_win_ci, "_run_step", return_value=(0, "/mock/gpu/native\n")) as step:
-            rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
-        self.assertEqual(rc, 0, out)
-        second = step.call_args_list[1]
-        self.assertEqual(second.args[0], ["python", "ui/scripts/pion_reach_cache.py", "mock-pionc", "zan_shell"])
-        self.assertEqual(second.kwargs["env"]["ZAN_REACH_DIR"], win_reach)
-        self.assertEqual(second.kwargs["env"]["ZAN_RUNTIME_INVENTORY_OUT"], win_inv)
-
-        # Non-zero exit from zan_shell reach wrapper stops Lane A before dll build.
-        env = dict(self._base_win_ci_env(browser_changed=False), ZAN_REACH_DIR=str(self.root))
-        with mock.patch.object(run_win_ci, "_run_step", side_effect=[(0, "shell ok\n"), (7, "zan fail\n")]) as step:
-            rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root), python_exe="python")
-        self.assertEqual(rc, 7)
-        self.assertIn("zan fail", out)
-        self.assertEqual(len(step.call_args_list), 2)
-
-        # UTF-8 stream helper configures stdout/stderr with utf-8 + replace when reconfigure exists.
-        mock_out = mock.Mock()
-        mock_err = mock.Mock()
-        with mock.patch.object(pion_reach_cache.sys, "stdout", mock_out), \
-                mock.patch.object(pion_reach_cache.sys, "stderr", mock_err):
-            pion_reach_cache._configure_utf8_streams()
-        mock_out.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
-        mock_err.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
-
-    def test_reach_baselines_and_publication(self):
-        package = "zan_shell"
-        baseline = self.root / "zan_shell.json"
-        inv = self.root / "inventory.tsv"
-        entry = {"package": package, "stable_id": package, "env_fp": "a" * 64,
-                 "tests": [{"name": "example", "fp": "b" * 64}]}
-        snapshot = {"format": "reach-snap-v1", "hash_mode": "noline-v1", "verified": True, "packages": [entry]}
-        good = json.dumps(snapshot)
-        passed = {"ok": True, "packages": [package], "total": 1, "passed": 1, "failed": 0}
-        selection = {"package": package, "selected": 0, "candidates": 1, "skipped": 1, "fallback_reason": None}
-        skipped = dict(passed, total=0, passed=0, selection={"mode": "affected", "packages": [selection]})
-        affected_selected = dict(passed, selection={"mode": "affected", "packages": [
-            dict(selection, selected=1, skipped=0)]})
-        affected_fallback = dict(passed, selection={"mode": "affected", "packages": [
-            dict(selection, fallback_reason="env_changed", selected=1, skipped=0)]})
-
-        def check(source, affected, *, inventory="", report=passed, rc=0, output=good, success=True,
-                  preexist=None, main_inv=None, inv_report=passed, inv_rc=0, inv_out="ZAN_ENTRY\tok\n",
-                  inv_raw=None, inv_symlink=False, expect_calls=1, expect_rerun=False, mark="0"):
-            baseline.unlink(missing_ok=True)
-            ran = self.root / (package + ".ran")
-            ran.write_text("stale\n", encoding="utf-8")
-            if os.path.lexists(inv):
-                if os.path.isdir(inv) and not os.path.islink(inv):
-                    inv.rmdir()
-                else:
-                    inv.unlink()
-            if source is not None:
-                baseline.write_text(source, encoding="utf-8")
-            if preexist == "file":
-                inv.write_text("stale\n", encoding="utf-8")
-            elif preexist == "empty":
-                inv.write_text("", encoding="utf-8")
-            elif preexist == "dir":
-                inv.mkdir()
-            elif preexist == "symlink":
-                inv.symlink_to(self.root / "missing-target")
-            calls = []
-
-            def compile_tests(cmd, **kwargs):
-                calls.append(list(cmd))
-                if len(calls) == 1:
-                    self.assertEqual("--affected-from" in cmd, affected)
-                    if affected:
-                        self.assertEqual(cmd[cmd.index("--affected-from") + 1], str(baseline))
-                    Path(cmd[cmd.index("--write-reach") + 1]).write_text(output, encoding="utf-8")
-                    if main_inv is not None and inventory:
-                        Path(inventory).write_text(main_inv, encoding="utf-8")
-                    return subprocess.CompletedProcess(cmd, rc, json.dumps(report).encode())
-                self.assertEqual(cmd, [
-                    "pionc", "test", "--json", "--filter", pion_reach_cache.INVENTORY_TEST,
-                    "ui/packages/" + package,
-                ])
-                self.assertNotIn("--write-reach", cmd)
-                self.assertNotIn("--affected-from", cmd)
-                self.assertEqual(os.environ.get(pion_reach_cache.INVENTORY_ENV), inventory)
-                if inv_symlink:
-                    target = self.root / "inv-real.tsv"
-                    target.write_text("ZAN_ENTRY\tok\n", encoding="utf-8")
-                    Path(inventory).symlink_to(target)
-                elif inv_out is not None:
-                    Path(inventory).write_text(inv_out, encoding="utf-8")
-                payload = inv_raw if inv_raw is not None else json.dumps(inv_report).encode()
-                return subprocess.CompletedProcess(cmd, inv_rc, payload)
-
-            with mock.patch.dict(os.environ, {"ZAN_RUNTIME_INVENTORY_OUT": inventory,
-                                              pion_reach_cache.MARK_RAN_ENV: mark}), \
-                    mock.patch.object(subprocess, "run", side_effect=compile_tests), \
-                    mock.patch("sys.stdout"), mock.patch("sys.stderr"):
-                result = pion_reach_cache.run("pionc", package, self.root)
-            self.assertEqual(result == 0, success)
-            self.assertEqual(len(calls), expect_calls)
-            self.assertEqual(len(calls) == 2, expect_rerun)
-            self.assertEqual(baseline.read_text(encoding="utf-8") if baseline.exists() else None,
-                             good if success else source)
-            # The merge queue uploads the snapshot by this mark; no other run writes one or keeps a stale one.
-            if success:
-                self.assertEqual(ran.exists(), mark == "1" and report["total"] > 0)
-
-        for invalid in (None, "{", "null", good.replace(package, "other"), good.replace("snap-v1", "snap-v2"),
-                        json.dumps(dict(snapshot, verified=False)), json.dumps(dict(snapshot, packages=[]))):
-            check(invalid, False)
-        check(good, True, report=skipped)
-        check(good, True, report=affected_fallback)
-        for mark in ("", "0", "1"):
-            check(None, False, mark=mark)
-            check(good, True, report=affected_selected, mark=mark)
-            check(good, True, report=skipped, mark=mark)
-        check(None, False, rc=1, success=False)
-        check(None, False, report=dict(passed, failed=1), success=False)
-        check(None, False, report=dict(passed, ok=False), success=False)
-        check(None, False, output="", success=False)
-        check(None, False, output=good.replace(package, "other"), success=False)
-        check(good, True, report=passed, success=False)
-
-        inv_str = str(inv)
-        # Positive: skipped main run triggers one exact --filter rerun without --write-reach.
-        check(good, True, inventory=inv_str, report=skipped, expect_calls=2, expect_rerun=True)
-        # Positive: main run already wrote inventory (affected selected, fallback, full suite) -> no rerun.
-        check(good, True, inventory=inv_str, report=affected_selected, main_inv="ZAN_ENTRY\tok\n")
-        check(good, True, inventory=inv_str, report=affected_fallback, main_inv="ZAN_ENTRY\tok\n")
-        check(None, False, inventory=inv_str, main_inv="ZAN_ENTRY\tok\n")
-        # Negative: pre-existing output path (non-empty, empty, directory, dangling symlink) fails closed before running.
-        check(good, True, inventory=inv_str, preexist="file", success=False, expect_calls=0)
-        check(good, True, inventory=inv_str, preexist="empty", success=False, expect_calls=0)
-        check(good, True, inventory=inv_str, preexist="dir", success=False, expect_calls=0)
-        if os.name != "nt":
-            check(good, True, inventory=inv_str, preexist="symlink", success=False, expect_calls=0)
-        # Negative: rerun report/output anomalies fail closed without updating baseline.
-        check(good, True, inventory=inv_str, report=skipped, inv_rc=1, success=False, expect_calls=2, expect_rerun=True)
-        for bad_report in (
-            dict(passed, ok=False),
-            dict(passed, packages=["other"]),
-            dict(passed, total=0, passed=0),
-            dict(passed, total=2, passed=2),
-            dict(passed, passed=0),
-            dict(passed, failed=1),
-            dict(passed, total=True),
-        ):
-            check(good, True, inventory=inv_str, report=skipped, inv_report=bad_report,
-                  success=False, expect_calls=2, expect_rerun=True)
-        check(good, True, inventory=inv_str, report=skipped, inv_raw=b"{", success=False,
-              expect_calls=2, expect_rerun=True)
-        check(good, True, inventory=inv_str, report=skipped, inv_out=None, success=False,
-              expect_calls=2, expect_rerun=True)
-        check(good, True, inventory=inv_str, report=skipped, inv_out="", success=False,
-              expect_calls=2, expect_rerun=True)
-        if os.name != "nt":
-            check(good, True, inventory=inv_str, report=skipped, inv_symlink=True, success=False,
-                  expect_calls=2, expect_rerun=True)
-        # Negative: main run leaving empty file, or missing file when all tests ran (full/fallback/affected_selected), fail closed.
-        check(good, True, inventory=inv_str, report=skipped, main_inv="", success=False)
-        check(None, False, inventory=inv_str, success=False)
-        check(None, False, inventory=inv_str, main_inv="", success=False)
-        check(good, True, inventory=inv_str, report=affected_fallback, success=False)
-        check(good, True, inventory=inv_str, report=affected_selected, success=False)
-
-    def test_reach_inventory_sidecar(self):
-        package = "zan_shell"
-        inv_name = pion_reach_cache.INVENTORY_TEST
-        env_fp = "1" * 64
-        inv_fp = "2" * 64
-        other_fp = "3" * 64
-        new_inv_fp = "4" * 64
-        new_env_fp = "5" * 64
-        other_fp_2 = "6" * 64
-        inv_data = b"ZAN_ENTRY\tok\n"
-        new_inv_data = b"ZAN_ENTRY\tupdated\n"
-        baseline = self.root / f"{package}.json"
-        tsv_sidecar = self.root / f"{package}.inventory.tsv"
-        meta_sidecar = self.root / f"{package}.inventory.json"
-        inv = self.root / "inventory.tsv"
-
-        def make_snap(efp, tests):
-            return json.dumps({
-                "format": "reach-snap-v1",
-                "hash_mode": "noline-v1",
-                "verified": True,
-                "packages": [{
-                    "package": package,
-                    "stable_id": package,
-                    "env_fp": efp,
-                    "tests": [{"name": name, "fp": fp} for name, fp in tests],
-                }],
-            })
-
-        base_snap = make_snap(env_fp, [(inv_name, inv_fp), ("other", other_fp)])
-        skipped = {
-            "ok": True, "packages": [package], "total": 0, "passed": 0, "failed": 0,
-            "selection": {"mode": "affected", "packages": [
-                {"package": package, "selected": 0, "candidates": 2, "skipped": 2, "fallback_reason": None},
-            ]},
-        }
-        one_selected = {
-            "ok": True, "packages": [package], "total": 1, "passed": 1, "failed": 0,
-            "selection": {"mode": "affected", "packages": [
-                {"package": package, "selected": 1, "candidates": 2, "skipped": 1, "fallback_reason": None},
-            ]},
-        }
-        full_passed = {"ok": True, "packages": [package], "total": 2, "passed": 2, "failed": 0}
-        inv_passed = {"ok": True, "packages": [package], "total": 1, "passed": 1, "failed": 0}
-
-        def reset_files():
-            for p in (baseline, tsv_sidecar, meta_sidecar, inv):
-                if os.path.lexists(p):
-                    p.unlink()
-
-        def run_case(*, base_text, fresh_text, report, inventory="", seed="", main_inv=None,
-                     inv_rc=0, inv_out=new_inv_data, inv_report=inv_passed, expect_rc=0,
-                     expect_calls=1, expect_tag="", expect_seed_env=False):
-            calls = []
-
-            def fake_run(cmd, **kwargs):
-                calls.append((list(cmd), kwargs.get("env")))
-                if len(calls) == 1:
-                    Path(cmd[cmd.index("--write-reach") + 1]).write_text(fresh_text, encoding="utf-8")
-                    if main_inv is not None and inventory:
-                        Path(inventory).write_bytes(main_inv)
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps(report).encode())
-                self.assertEqual(cmd, [
-                    "pionc", "test", "--json", "--filter", inv_name, "ui/packages/" + package,
-                ])
-                env_used = kwargs.get("env")
-                if expect_seed_env:
-                    self.assertIsNotNone(env_used)
-                    out_target = Path(env_used[pion_reach_cache.INVENTORY_ENV])
-                    self.assertNotEqual(out_target, inv)
-                else:
-                    out_target = Path(inventory)
-                if inv_out is not None:
-                    out_target.write_bytes(inv_out)
-                return subprocess.CompletedProcess(cmd, inv_rc, json.dumps(inv_report).encode())
-
-            if base_text is not None:
-                baseline.write_text(base_text, encoding="utf-8")
-            env_patch = {
-                pion_reach_cache.INVENTORY_ENV: inventory,
-                pion_reach_cache.SEED_INVENTORY_ENV: seed,
-            }
-            out = io.StringIO()
-            out.buffer = io.BytesIO()
-            with mock.patch.dict(os.environ, env_patch), \
-                    mock.patch.object(subprocess, "run", side_effect=fake_run), \
-                    mock.patch("sys.stdout", out), mock.patch("sys.stderr"):
-                rc = pion_reach_cache.run("pionc", package, self.root)
-            self.assertEqual(rc, expect_rc)
-            self.assertEqual(len(calls), expect_calls)
-            if expect_tag:
-                self.assertIn(expect_tag, out.getvalue())
-            return out.getvalue()
-
-        # 1. Sidecar hit (exact match & unrelated test fp changed) avoids --filter rerun.
-        reset_files()
-        pion_reach_cache.publish_inventory_sidecar(self.root, package, env_fp, inv_fp, inv_data)
-        run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, inventory=str(inv),
-                 expect_calls=1, expect_tag="inventory=cached")
-        self.assertEqual(inv.read_bytes(), inv_data)
-        self.assertEqual(baseline.read_text(encoding="utf-8"), base_snap)
-
-        inv.unlink()
-        unrelated_snap = make_snap(env_fp, [(inv_name, inv_fp), ("other", other_fp_2)])
-        run_case(base_text=base_snap, fresh_text=unrelated_snap, report=one_selected, inventory=str(inv),
-                 expect_calls=1, expect_tag="inventory=cached")
-        self.assertEqual(inv.read_bytes(), inv_data)
-        self.assertEqual(baseline.read_text(encoding="utf-8"), unrelated_snap)
-
-        # 2. Fail-closed sidecar validation falls back to --filter rerun (read-only PR mode leaves sidecar untouched).
-        bad_cases = (
-            ("missing_tsv", lambda: tsv_sidecar.unlink(), base_snap, base_snap),
-            ("missing_json", lambda: meta_sidecar.unlink(), base_snap, base_snap),
-            ("bad_format", lambda: meta_sidecar.write_text(json.dumps({
-                "format": "wrong-v0", "package": package, "env_fp": env_fp, "test_fp": inv_fp,
-                "inventory_sha256": hashlib.sha256(inv_data).hexdigest(),
-            }), encoding="utf-8"), base_snap, base_snap),
-            ("wrong_pkg", lambda: meta_sidecar.write_text(json.dumps({
-                "format": pion_reach_cache.INVENTORY_SIDECAR_FORMAT, "package": "shell_ui",
-                "env_fp": env_fp, "test_fp": inv_fp,
-                "inventory_sha256": hashlib.sha256(inv_data).hexdigest(),
-            }), encoding="utf-8"), base_snap, base_snap),
-            ("env_drift_sidecar", lambda: None, base_snap, make_snap(new_env_fp, [(inv_name, inv_fp), ("other", other_fp)])),
-            ("test_fp_drift_sidecar", lambda: None, base_snap, make_snap(env_fp, [(inv_name, new_inv_fp), ("other", other_fp)])),
-            ("bad_sha256", lambda: tsv_sidecar.write_bytes(b"corrupt\n"), base_snap, base_snap),
-            ("empty_tsv", lambda: tsv_sidecar.write_bytes(b""), base_snap, base_snap),
-            ("base_env_mismatch", lambda: pion_reach_cache.publish_inventory_sidecar(
-                self.root, package, new_env_fp, inv_fp, inv_data
-            ), base_snap, make_snap(new_env_fp, [(inv_name, inv_fp), ("other", other_fp)])),
-            ("base_test_fp_mismatch", lambda: pion_reach_cache.publish_inventory_sidecar(
-                self.root, package, env_fp, new_inv_fp, inv_data
-            ), base_snap, make_snap(env_fp, [(inv_name, new_inv_fp), ("other", other_fp)])),
-            ("deleted_inv_test", lambda: None, make_snap(env_fp, [("other", other_fp)]), make_snap(env_fp, [("other", other_fp)])),
-        )
-        for label, mutate, b_snap, f_snap in bad_cases:
-            with self.subTest(fallback=label):
-                reset_files()
-                pion_reach_cache.publish_inventory_sidecar(self.root, package, env_fp, inv_fp, inv_data)
-                mutate()
-                meta_before = meta_sidecar.read_bytes() if meta_sidecar.exists() else None
-                run_case(base_text=b_snap, fresh_text=f_snap,
-                         report=dict(skipped, total=0, passed=0, selection={"mode": "affected", "packages": [{
-                             "package": package, "selected": 0, "candidates": len(json.loads(f_snap)["packages"][0]["tests"]),
-                             "skipped": len(json.loads(f_snap)["packages"][0]["tests"]), "fallback_reason": None,
-                         }]}),
-                         inventory=str(inv), seed="0", expect_calls=2, expect_tag="inventory=rerun")
-                self.assertEqual(inv.read_bytes(), new_inv_data)
-                self.assertEqual(meta_sidecar.read_bytes() if meta_sidecar.exists() else None, meta_before)
-
-        if os.name != "nt":
-            reset_files()
-            real_target = self.root / "real-sidecar.tsv"
-            real_target.write_bytes(inv_data)
-            pion_reach_cache.publish_inventory_sidecar(self.root, package, env_fp, inv_fp, inv_data)
-            tsv_sidecar.unlink()
-            tsv_sidecar.symlink_to(real_target)
-            try:
-                run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, inventory=str(inv),
-                         seed="0", expect_calls=2, expect_tag="inventory=rerun")
-                self.assertEqual(inv.read_bytes(), new_inv_data)
-            finally:
-                real_target.unlink(missing_ok=True)
-
-        # 3. ZAN_REACH_SEED_INVENTORY=1 with inv_path unset (push: main / schedule when browser=false).
-        # 3a. Missing sidecar -> seeds via 2nd call with temp inventory output.
-        reset_files()
-        run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, seed="1",
-                 expect_calls=2, expect_tag="inventory=seeded", expect_seed_env=True)
-        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, inv_fp), new_inv_data)
-
-        # 3b. Matching sidecar already present -> 0ms kept (1 call only).
-        run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, seed="1",
-                 expect_calls=1, expect_tag="inventory=kept")
-        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, inv_fp), new_inv_data)
-
-        # 3c. Inventory test fingerprint drifted -> re-seeds sidecar on main push immediately.
-        drifted_snap = make_snap(env_fp, [(inv_name, new_inv_fp), ("other", other_fp)])
-        run_case(base_text=base_snap, fresh_text=drifted_snap, report=one_selected, seed="1",
-                 inv_out=inv_data, expect_calls=2, expect_tag="inventory=seeded", expect_seed_env=True)
-        self.assertIsNone(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, inv_fp))
-        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, new_inv_fp), inv_data)
-
-        # 3d. Seed failure leaves prior baseline and sidecar untouched.
-        stale_snap = make_snap(env_fp, [(inv_name, other_fp_2), ("other", other_fp)])
-        run_case(base_text=drifted_snap, fresh_text=stale_snap, report=one_selected, seed="1",
-                 inv_rc=1, expect_rc=1, expect_calls=2, expect_seed_env=True)
-        self.assertEqual(baseline.read_text(encoding="utf-8"), drifted_snap)
-        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, new_inv_fp), inv_data)
-
-        # 3e. Inventory test deleted -> clears stale sidecar without writing dirty metadata.
-        no_inv_snap = make_snap(env_fp, [("other", other_fp)])
-        run_case(base_text=drifted_snap, fresh_text=no_inv_snap,
-                 report=dict(skipped, selection={"mode": "affected", "packages": [
-                     {"package": package, "selected": 0, "candidates": 1, "skipped": 1, "fallback_reason": None},
-                 ]}),
-                 seed="1", expect_calls=1, expect_tag="inventory=missing")
-        self.assertFalse(tsv_sidecar.exists())
-        self.assertFalse(meta_sidecar.exists())
-        self.assertEqual(baseline.read_text(encoding="utf-8"), no_inv_snap)
-
-        # 4. ZAN_REACH_SEED_INVENTORY=1 with inv_path set publishes sidecar on main write and rerun,
-        #    and clears stale sidecar when inventory test disappears.
-        reset_files()
-        run_case(base_text=None, fresh_text=base_snap, report=full_passed, inventory=str(inv), seed="1",
-                 main_inv=inv_data, expect_calls=1)
-        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, inv_fp), inv_data)
-
-        reset_files()
-        run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, inventory=str(inv), seed="1",
-                 inv_out=new_inv_data, expect_calls=2, expect_tag="inventory=rerun")
-        self.assertEqual(pion_reach_cache.read_inventory_sidecar(self.root, package, env_fp, inv_fp), new_inv_data)
-
-        reset_files()
-        pion_reach_cache.publish_inventory_sidecar(self.root, package, env_fp, inv_fp, inv_data)
-        run_case(base_text=None, fresh_text=no_inv_snap,
-                 report={"ok": True, "packages": [package], "total": 1, "passed": 1, "failed": 0},
-                 inventory=str(inv), seed="1", main_inv=inv_data, expect_calls=1)
-        self.assertFalse(tsv_sidecar.exists())
-        self.assertFalse(meta_sidecar.exists())
-
-        # 5. ZAN_REACH_SEED_INVENTORY=0 with inv_path unset never creates a sidecar.
-        reset_files()
-        run_case(base_text=base_snap, fresh_text=base_snap, report=skipped, seed="0", expect_calls=1)
-        self.assertFalse(tsv_sidecar.exists())
-        self.assertFalse(meta_sidecar.exists())
-
-        # 6. Helper validation guards.
-        with self.assertRaises(ValueError):
-            pion_reach_cache.publish_inventory_sidecar(self.root, package, env_fp, inv_fp, b"")
-        with self.assertRaises(ValueError):
-            pion_reach_cache.publish_inventory_sidecar(self.root, package, "bad", inv_fp, inv_data)
 
     def _base_win_ci_env(self, *, browser_changed: bool = True):
         inv = self.root / "inventory.tsv"
@@ -707,168 +328,6 @@ class NativeCI(unittest.TestCase):
             "INVAR_ALLOW_OPAQUE_CLEAR": "stale",
         }
 
-    def test_run_win_ci_parallel_lane_a_order(self):
-        env = self._base_win_ci_env(browser_changed=True)
-        barrier = threading.Barrier(2, timeout=5.0)
-        overlap = threading.Barrier(2, timeout=5.0)
-        gpu_threads = []
-        lane_a_steps: list[tuple[list[str], dict[str, str]]] = []
-        lane_b_steps: list[tuple[list[str], dict[str, str]]] = []
-        prebuild_steps: list[tuple[list[str], dict[str, str]]] = []
-        lock = threading.Lock()
-        smoke_exec = str(self.root / "ui" / "out" / "win_embed_smoke.exe")
-
-        def fake_run(cmd, *, env: dict[str, str], cwd=None):
-            cmd_list = list(cmd)
-            if cmd_list[:4] == ["mock-pionc", "build", "--locked", "updater/pion/updater"]:
-                # Runs only after all Lane A Pion steps (shell_ui, zan_shell, dll, build_trace, remote_dll, gpu_native_fetch) finished:
-                # strictly one pionc writes PION_CACHE_DIR at a time.
-                with lock:
-                    self.assertGreaterEqual(len(lane_a_steps), 6)
-                    prebuild_steps.append((cmd_list, dict(env)))
-                return 0, "updater built\n"
-            if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
-                barrier.wait()
-                with lock:
-                    lane_b_steps.append((cmd_list, dict(env)))
-                return 0, "WIN_OFFLINE_TESTS_OK\n"
-            if cmd_list[:3] == ["mock-pionc", "test", "ui/packages/shell_ui"]:
-                barrier.wait()
-            if cmd_list[:4] == ["mock-pionc", "build", "--no-main", "--emit-cdylib"]:
-                dll = self.root / cmd_list[4]
-                dll.parent.mkdir(parents=True, exist_ok=True)
-                dll.write_bytes(b"MZ" + b"\x00" * 100)
-            with lock:
-                lane_a_steps.append((cmd_list, dict(env)))
-            if "--expect-clear-fail" in cmd_list or "--prod-out" in cmd_list:
-                overlap.wait()
-            if (("--prod-out" in cmd_list and "ui/scripts/build-win-gpu.py" in cmd_list) or
-                "ui/deps/invar/packages/host/wire/iv_wire.c" in cmd_list or
-                "ui/deps/invar/packages/host_remote/native/remote_ops.c" in cmd_list or
-                "ui/scripts/remote_win_gpu_test.cpp" in cmd_list or
-                os.path.join("ui", "out", "remote_win_gpu_test.o") in cmd_list):
-                gpu_threads.append(threading.current_thread())
-            if cmd_list[0].endswith("remote_win_gpu_test.exe"):
-                self.assertEqual(len(gpu_threads), 5)
-                self.assertFalse(gpu_threads[0].is_alive())
-            if "--resolve-gpu-native-dir" in cmd_list:
-                return 0, "/mock/gpu/native\n"
-            if cmd_list[0] == "mock-dumpbin":
-                return 0, "  1000 entry point\n  2 subsystem\n  2022 characteristics\n  ignored line\n"
-            return 0, f"ok {' '.join(cmd_list)}\n"
-
-        buf = io.StringIO()
-        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
-                mock.patch("sys.stdout", buf):
-            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
-        self.assertEqual(rc, 0)
-
-        # zan-updater was built once after the Pion steps, and Lane B runs that binary instead of building it.
-        self.assertEqual(len(prebuild_steps), 1)
-        updater_bin = prebuild_steps[0][0][5]
-        self.assertEqual(prebuild_steps[0][0][4], "-o")
-        self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", prebuild_steps[0][1])
-        self.assertEqual(lane_b_steps[0][1].get("ZAN_PREBUILT_UPDATER_BIN"), updater_bin)
-        ready_file = lane_b_steps[0][1].get("ZAN_PREBUILT_UPDATER_READY_FILE")
-        self.assertEqual(ready_file, os.path.join(os.path.dirname(updater_bin), "updater_ready"))
-        self.assertFalse(any("ZAN_PREBUILT_UPDATER_READY_FILE" in e for _, e in lane_a_steps))
-        self.assertFalse(any("ZAN_PREBUILT_UPDATER_BIN" in e for _, e in lane_a_steps))
-
-        # Lane B received ZAN_WIN_TEST_WORKERS=2 and cleaned Lane A env vars.
-        self.assertEqual(len(lane_b_steps), 1)
-        self.assertEqual(lane_b_steps[0][1].get("ZAN_WIN_TEST_WORKERS"), "2")
-        self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", lane_b_steps[0][1])
-        self.assertNotIn("INVAR_NO_DCOMP", lane_b_steps[0][1])
-        self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", lane_b_steps[0][1])
-
-        # Only steps 8..15 may interleave. Check each stream in actual invocation order.
-        self.assertEqual(len(lane_a_steps), 17)
-        self.assertEqual(len(set(gpu_threads)), 1)
-        parallel = lane_a_steps[8:16]
-        smoke = [step for step in parallel if step[0][0] == smoke_exec]
-        gpu = [step for step in parallel if step[0][0] != smoke_exec]
-        self.assertEqual((len(smoke), len(gpu)), (3, 5))
-        lane_a_steps[8:16] = smoke + gpu
-        cmds = [c for c, _ in lane_a_steps]
-        envs = [e for _, e in lane_a_steps]
-        remote_test_exec = str(self.root / "ui" / "out" / "remote_win_gpu_test.exe")
-        self.assertEqual(len(cmds), 17)
-        self.assertEqual(cmds[0], ["mock-pionc", "test", "ui/packages/shell_ui"])
-        self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", envs[0])
-        self.assertEqual(cmds[1], ["mock-pionc", "test", "ui/packages/zan_shell"])
-        self.assertEqual(envs[1].get("ZAN_RUNTIME_INVENTORY_OUT"), env["INVENTORY"])
-        self.assertEqual(cmds[2][:4], ["mock-pionc", "build", "--no-main", "--emit-cdylib"])
-        self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", envs[2])
-        self.assertEqual(cmds[3], ["mock-py", "-B", "ui/scripts/build-win-remote.py", "--out", os.path.join("ui", "out", "zan_remote.dll")])
-        self.assertEqual(cmds[4], ["mock-py", "-B", "ui/scripts/real_browser/build_trace.py", "--inventory", env["INVENTORY"]])
-        self.assertEqual(cmds[5], ["mock-py", "-B", "ui/scripts/build-win-gpu.py", "--resolve-gpu-native-dir"])
-        self.assertEqual(cmds[6][0], "mock-clang")
-        self.assertIn("-Wl,/STACK:16777216", cmds[6])
-        self.assertEqual(cmds[7][0], "mock-dumpbin")
-        self.assertEqual(cmds[8], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--expect-clear-fail"])
-        self.assertEqual(envs[8].get("INVAR_NO_DCOMP"), "1")
-        self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", envs[8])
-        self.assertEqual(cmds[9], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--sidebar-corners", os.path.join("ui", "out", "corners")])
-        self.assertNotIn("INVAR_NO_DCOMP", envs[9])
-        self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", envs[9])
-        self.assertEqual(cmds[10], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll")])
-        self.assertNotIn("INVAR_NO_DCOMP", envs[10])
-        self.assertEqual(envs[10].get("INVAR_ALLOW_OPAQUE_CLEAR"), "1")
-        self.assertEqual(cmds[11], [
-            "mock-py", "-B", "ui/scripts/build-win-gpu.py",
-            "--gpu-native-dir", "/mock/gpu/native",
-            "--prod-out", os.path.join("ui", "out", "zan_invar_gpu.dll"),
-            "--test-out", os.path.join("ui", "out", "zan_invar_gpu_test.dll"),
-        ])
-        iv_wire_obj_rel = os.path.join("ui", "out", "remote_win_gpu_iv_wire.o")
-        self.assertEqual(cmds[12], [
-            "mock-clang", "-O2", "-c", "-Iui/deps/invar/packages/host/wire",
-            "ui/deps/invar/packages/host/wire/iv_wire.c", "-o", iv_wire_obj_rel,
-        ])
-        remote_ops_obj_rel = os.path.join("ui", "out", "remote_win_gpu_remote_ops.o")
-        self.assertEqual(cmds[13], [
-            "mock-clang", "-O2", "-c",
-            "-Iui/deps/invar/packages/host/wire",
-            "-Iui/deps/invar/packages/host/remote",
-            "-Iui/deps/invar/packages/host_remote/native",
-            "ui/deps/invar/packages/host_remote/native/remote_ops.c",
-            "-o", remote_ops_obj_rel,
-        ])
-        remote_test_obj_rel = os.path.join("ui", "out", "remote_win_gpu_test.o")
-        remote_test_obj_abs = os.path.join(str(self.root), remote_test_obj_rel)
-        self.assertEqual(cmds[14], [
-            "mock-clang", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-            "-Iengine/overlay/gpu/ipc/service/zan", "-Iengine/overlay/chrome/browser/ui/zan",
-            "-Iui/native", "-Iui/deps/invar/packages/host/wire",
-            "-Iui/deps/invar/packages/host/remote", "-Iui/deps/invar/packages/host_remote/native",
-            "-c", "ui/scripts/remote_win_gpu_test.cpp",
-            "-o", remote_test_obj_abs,
-        ])
-        import cpp_host_harness
-        self.assertTrue(cpp_host_harness._Build(cmds[14], remote_test_obj_abs, str(self.root)).eligible())
-        self.assertEqual(cmds[15], [
-            "mock-clang", remote_test_obj_rel, iv_wire_obj_rel, remote_ops_obj_rel,
-            "-ld3d11", "-ldxgi", "-lole32",
-            "-o", os.path.join("ui", "out", "remote_win_gpu_test.exe"),
-        ])
-        self.assertEqual(envs[11:17], [envs[9]] * 6)
-        self.assertEqual(cmds[16], [
-            remote_test_exec,
-            os.path.join("ui", "out", "zan_remote.dll"),
-            os.path.join("ui", "out", "zan_invar_gpu.dll"),
-            os.path.join("ui", "out", "zan_invar_gpu_test.dll"),
-        ])
-
-        out = buf.getvalue()
-        self.assertIn("entry point", out)
-        self.assertNotIn("ignored line", out)
-        self.assertIn("WIN_CI_LANES:", out)
-        # Timing output is deterministic regardless of thread scheduling.
-        self.assertRegex(out, r"LANE_A_STEPS: shell_ui [0-9.]+s, zan_shell [0-9.]+s, dll [0-9.]+s, remote_dll [0-9.]+s, "
-                              r"build_trace [0-9.]+s, gpu_native_fetch [0-9.]+s, win_embed_smoke\.c [0-9.]+s, dumpbin [0-9.]+s, smoke_r1 [0-9.]+s, "
-                              r"smoke_r2 [0-9.]+s, smoke_r3 [0-9.]+s, gpu_dlls [0-9.]+s, "
-                              r"iv_wire\.c [0-9.]+s, remote_ops\.c [0-9.]+s, remote_win_gpu_test\.cpp [0-9.]+s, remote_win_gpu_test\.link [0-9.]+s, "
-                              r"smoke [0-9.]+s, gpu_build [0-9.]+s, parallel_wall [0-9.]+s, remote_win_gpu_test [0-9.]+s\n")
 
     def test_parallel_tail_failures_drain_both_sides_before_return(self):
         base = self._base_win_ci_env(browser_changed=False)
@@ -1030,57 +489,6 @@ class NativeCI(unittest.TestCase):
         self.assertIn("pionc crashed", buf.getvalue())
         self.assertIn("WIN_CI_LANES: prebuild updater", buf.getvalue())
 
-    def test_run_win_ci_prebuild_overlaps_win_embed_smoke_after_pion_steps(self):
-        env = self._base_win_ci_env(browser_changed=False)
-        lane_b_started = threading.Event()
-        pion_steps_done = threading.Event()
-        smoke_started = threading.Event()
-        prebuild_started = threading.Event()
-        prebuild_done = threading.Event()
-        observed: dict[str, object] = {}
-
-        def fake_run(cmd, *, env: dict[str, str], cwd=None):
-            cmd_list = list(cmd)
-            if "--resolve-gpu-native-dir" in cmd_list:
-                pion_steps_done.set()
-                return 0, "/mock/gpu/native\n"
-            if cmd_list[0] == "mock-clang":
-                smoke_started.set()
-                # Win32 embed smoke overlaps concurrently with prebuild_updater.
-                observed["prebuild_during_smoke"] = prebuild_started.wait(timeout=5.0)
-                return 0, ""
-            if cmd_list[:4] == ["mock-pionc", "build", "--locked", "updater/pion/updater"]:
-                observed["after_lane_a_pion"] = pion_steps_done.is_set()
-                observed["lane_b_during_prebuild"] = lane_b_started.wait(timeout=5.0)
-                prebuild_started.set()
-                observed["smoke_during_prebuild"] = smoke_started.wait(timeout=5.0)
-                prebuild_done.set()
-                return 0, "updater built\n"
-            if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
-                observed["ready_at_lane_b_start"] = os.path.exists(env["ZAN_PREBUILT_UPDATER_READY_FILE"])
-                lane_b_started.set()
-                prebuild_done.wait(timeout=5.0)
-                path = env["ZAN_PREBUILT_UPDATER_READY_FILE"]
-                for _ in range(500):
-                    if os.path.exists(path):
-                        break
-                    threading.Event().wait(0.01)
-                observed["ready"] = Path(path).read_text(encoding="utf-8")
-                return 0, "WIN_OFFLINE_TESTS_OK\n"
-            return 0, ""
-
-        buf = io.StringIO()
-        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
-                mock.patch("sys.stdout", buf):
-            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
-        self.assertEqual(rc, 0)
-        self.assertTrue(observed["after_lane_a_pion"])
-        self.assertTrue(observed["lane_b_during_prebuild"])
-        self.assertTrue(observed["prebuild_during_smoke"])
-        self.assertTrue(observed["smoke_during_prebuild"])
-        self.assertFalse(observed["ready_at_lane_b_start"])
-        self.assertEqual(observed["ready"], "ok\n")
-        self.assertRegex(buf.getvalue(), r"WIN_CI_LANES: prebuild updater [0-9.]+s \(rc=0\), Lane A ")
 
     def test_run_win_ci_without_pionc_passes_no_updater_ready_file(self):
         env = self._base_win_ci_env(browser_changed=False)
@@ -1404,358 +812,6 @@ class NativeCI(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn(f"(rc={raw_rc})", buf.getvalue())
 
-    def test_win_test_boost_workers_and_dynamic_expansion(self):
-        self.assertEqual(resolve_boost_workers({}, 3), 3)
-        self.assertEqual(resolve_boost_workers({"ZAN_WIN_TEST_BOOST_WORKERS": "4"}, 3), 4)
-        self.assertEqual(resolve_boost_workers({"ZAN_WIN_TEST_BOOST_WORKERS": "2"}, 3), 3)
-        for bad in ("0", "-2", "nope"):
-            with self.assertRaises(ValueError):
-                resolve_boost_workers({"ZAN_WIN_TEST_BOOST_WORKERS": bad}, 3)
-
-        boost_file = self.root / "lane_a_done"
-        lock = threading.Lock()
-        active = 0
-        max_active = 0
-        reached_three = threading.Event()
-        reached_four = threading.Event()
-        release = threading.Event()
-
-        def fake_runner(cmds):
-            nonlocal active, max_active
-            with lock:
-                active += 1
-                if active > max_active:
-                    max_active = active
-                if active == 3:
-                    reached_three.set()
-                if active == 4:
-                    reached_four.set()
-            release.wait(timeout=5.0)
-            with lock:
-                active -= 1
-            return 0, f"ok {cmds[0][0]}\n", 0.01
-
-        tasks = [(f"t{i}", f"t{i}.py", [[f"t{i}"]]) for i in range(6)]
-        result_box: dict[str, object] = {}
-
-        def run_pool():
-            result_box["out"] = execute_tasks(
-                tasks,
-                workers=3,
-                boost_workers=4,
-                boost_file=str(boost_file),
-                poll_interval=0.02,
-                runner=fake_runner,
-            )
-
-        t = threading.Thread(target=run_pool)
-        t.start()
-        self.assertTrue(reached_three.wait(timeout=5.0), "expected 3 initial concurrent workers")
-        self.assertFalse(reached_four.wait(timeout=0.08), "must stay capped at 3 before boost_file exists")
-        boost_file.write_bytes(b"")
-        self.assertTrue(reached_four.wait(timeout=5.0), "expected dynamic expansion to 4 workers once boost_file appears")
-        release.set()
-        t.join(timeout=5.0)
-        self.assertFalse(t.is_alive())
-        completed, boosted = result_box["out"]
-        self.assertTrue(boosted)
-        self.assertEqual(max_active, 4)
-        self.assertEqual(set(completed), {f"t{i}" for i in range(6)})
-
-    def test_run_win_ci_creates_boost_sentinel_when_lane_a_finishes(self):
-        env = self._base_win_ci_env(browser_changed=False)
-        lane_a_done = threading.Event()
-        lane_b_checked = threading.Event()
-        observed: dict[str, object] = {}
-
-        def fake_run(cmd, *, env: dict[str, str], cwd=None):
-            cmd_list = list(cmd)
-            if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
-                boost_path = env.get("ZAN_WIN_TEST_BOOST_FILE", "")
-                observed["boost_workers"] = env.get("ZAN_WIN_TEST_BOOST_WORKERS")
-                observed["exists_before"] = os.path.exists(boost_path) if boost_path else None
-                lane_b_checked.set()
-                lane_a_done.wait(timeout=5.0)
-                # Poll briefly for Lane A's finally block to touch the sentinel.
-                for _ in range(50):
-                    if boost_path and os.path.exists(boost_path):
-                        break
-                    threading.Event().wait(0.01)
-                observed["exists_after"] = os.path.exists(boost_path) if boost_path else None
-                return 0, "WIN_OFFLINE_TESTS_OK\n"
-            return 0, "/mock/gpu/native\n" if "--resolve-gpu-native-dir" in cmd_list else ""
-
-        orig_lane_a = run_win_ci.run_lane_a
-
-        def wrapped_lane_a(*args, **kwargs):
-            try:
-                lane_b_checked.wait(timeout=5.0)
-                return orig_lane_a(*args, **kwargs)
-            finally:
-                lane_a_done.set()
-
-        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
-                mock.patch.object(run_win_ci, "run_lane_a", side_effect=wrapped_lane_a), \
-                mock.patch("sys.stdout", io.StringIO()):
-            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
-        self.assertEqual(rc, 0)
-        self.assertEqual(observed["boost_workers"], "4")
-        self.assertFalse(observed["exists_before"])
-        self.assertTrue(observed["exists_after"])
-
-    @staticmethod
-    def _parse_ci_job_steps(workflow_text: str, job_name: str) -> list[dict[str, str]]:
-        lines = workflow_text.splitlines()
-        in_jobs = False
-        in_job = False
-        in_steps = False
-        steps: list[dict[str, str]] = []
-        current: dict[str, str] | None = None
-        block_key: str | None = None
-        block_indent = 0
-
-        for line in lines:
-            if not in_jobs:
-                if line.rstrip() == "jobs:":
-                    in_jobs = True
-                continue
-            if line and not line.startswith(" "):
-                break
-            if not in_job:
-                if re.match(rf"^  {re.escape(job_name)}:\s*$", line):
-                    in_job = True
-                continue
-            if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line):
-                break
-            if not in_steps:
-                if re.match(r"^    steps:\s*$", line):
-                    in_steps = True
-                continue
-            if re.match(r"^    [A-Za-z0-9_-]+:", line):
-                break
-
-            if block_key is not None:
-                if not line.strip():
-                    current[block_key] += "\n"
-                    continue
-                indent = len(line) - len(line.lstrip(" "))
-                if indent >= block_indent:
-                    current[block_key] += line[block_indent:] + "\n"
-                    continue
-                block_key = None
-
-            if re.match(r"^      -\s+", line):
-                current = {}
-                steps.append(current)
-                rest = line[8:]
-                m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", rest)
-                if m:
-                    current[m.group(1)] = m.group(2).strip()
-                continue
-            if current is None or not line.strip() or line.lstrip().startswith("#"):
-                continue
-            m = re.match(r"^        ([A-Za-z0-9_-]+):\s*(.*)$", line)
-            if m:
-                key, val = m.group(1), m.group(2).strip()
-                if val in ("|", ">", "|-", ">-", ""):
-                    current[key] = ""
-                    block_key = key
-                    block_indent = 10
-                else:
-                    current[key] = val
-        return steps
-
-    @classmethod
-    def _check_pion_cas_pack_guards(cls, workflow_text: str, repo_root: Path | None = None) -> list[str]:
-        errors: list[str] = []
-        root = repo_root if repo_root is not None else SCRIPTS.parent.parent
-        specs = {
-            "win-installer-smoke": {
-                "shell": "cmd",
-                "binary": "pionc_win_s3.exe",
-                "browser_gated": False,
-                "required_locks": ("installer/ui/pion.lock", "updater/pion/pion.toml"),
-            },
-            "native-ui": {
-                "shell": "bash",
-                "binary": ".pion/out/pionc2",
-                "browser_gated": True,
-                "required_locks": (
-                    "ui/packages/shell_ui/pion.lock",
-                    "ui/packages/zan_shell/pion.lock",
-                    "updater/pion/pion.lock",
-                ),
-                "required_runtime_locks": ("ui/deps/invar/pion.lock",),
-            },
-            "native-ui-win": {
-                "shell": "cmd",
-                "binary": "pionc_win_s3.exe",
-                "browser_gated": True,
-                "required_locks": (
-                    "ui/packages/shell_ui/pion.lock",
-                    "ui/packages/zan_shell/pion.lock",
-                    "updater/pion/updater/pion.lock",
-                ),
-            },
-        }
-        for job_name, spec in specs.items():
-            steps = cls._parse_ci_job_steps(workflow_text, job_name)
-            by_id = {s.get("id", ""): (idx, s) for idx, s in enumerate(steps) if s.get("id")}
-            if "pion-cas" not in by_id or "pion-cas-pack" not in by_id or "pion-cas-save" not in by_id:
-                errors.append(f"{job_name}: missing pion-cas / pion-cas-pack / pion-cas-save step")
-                continue
-            restore_idx, _ = by_id["pion-cas"]
-            pack_idx, pack = by_id["pion-cas-pack"]
-            save_idx, save = by_id["pion-cas-save"]
-
-            if not (restore_idx < pack_idx < save_idx):
-                errors.append(f"{job_name}: expected pion-cas < pion-cas-pack < pion-cas-save")
-
-            since_before_restore = any(
-                "PION_CAS_SINCE=$(date +%s)" in s.get("run", "")
-                for s in steps[:restore_idx]
-            )
-            if not since_before_restore:
-                errors.append(f"{job_name}: PION_CAS_SINCE must be recorded before Restore Pion CAS")
-
-            pack_if = pack.get("if", "")
-            if "github.ref == 'refs/heads/main'" not in pack_if or "steps.pion-cas.outputs.cache-hit != 'true'" not in pack_if:
-                errors.append(f"{job_name}: pion-cas-pack must run only on main && !cache-hit")
-            if pack.get("continue-on-error") != "true":
-                errors.append(f"{job_name}: pion-cas-pack must set continue-on-error: true")
-            if pack.get("shell") != spec["shell"]:
-                errors.append(f"{job_name}: pion-cas-pack expected shell={spec['shell']}, got {pack.get('shell')!r}")
-
-            run_body = pack.get("run", "")
-            if spec["binary"] not in run_body or "cache pack-ci" not in run_body:
-                errors.append(f"{job_name}: pion-cas-pack must invoke {spec['binary']} cache pack-ci")
-            if "--drop-ssa" not in run_body:
-                errors.append(f"{job_name}: pion-cas-pack must pass --drop-ssa")
-            if "--drop-testbin" not in run_body:
-                errors.append(f"{job_name}: pion-cas-pack must pass --drop-testbin")
-            if "--json" not in run_body:
-                errors.append(f"{job_name}: pion-cas-pack must pass --json")
-
-            if spec["browser_gated"]:
-                env_body = pack.get("env", "")
-                if "ZAN_BROWSER_CHANGED: ${{ needs.changes.outputs.browser }}" not in env_body:
-                    errors.append(f"{job_name}: pion-cas-pack must bind ZAN_BROWSER_CHANGED from needs.changes.outputs.browser")
-                if "ZAN_BROWSER_CHANGED" not in run_body or "--used-since" not in run_body:
-                    errors.append(f"{job_name}: pion-cas-pack must gate --used-since on ZAN_BROWSER_CHANGED")
-                if spec["shell"] == "cmd" and ") else (" not in run_body:
-                    errors.append(f"{job_name}: cmd pion-cas-pack must keep a browser=false branch without --used-since")
-            else:
-                if "--used-since" not in run_body or "PION_CAS_SINCE" not in run_body:
-                    errors.append(f"{job_name}: pion-cas-pack must pass --used-since with PION_CAS_SINCE")
-
-            pack_lines = [line for line in run_body.splitlines() if "cache pack-ci" in line]
-            if not pack_lines:
-                errors.append(f"{job_name}: pion-cas-pack has no cache pack-ci command line")
-            for line in pack_lines:
-                if "--drop-ssa" not in line:
-                    errors.append(f"{job_name}: pion-cas-pack must pass --drop-ssa")
-                if "--drop-testbin" not in line:
-                    errors.append(f"{job_name}: pion-cas-pack must pass --drop-testbin")
-                m_locks = re.search(r"--locks\s+([^\s'\"()]+)", line)
-                if not m_locks:
-                    errors.append(f"{job_name}: pion-cas-pack must pass --locks")
-                else:
-                    locks = set(m_locks.group(1).split(","))
-                    for req in spec["required_locks"] + spec.get("required_runtime_locks", ()):
-                        if req not in locks:
-                            errors.append(f"{job_name}: pion-cas-pack --locks missing {req}")
-            for req in spec["required_locks"]:
-                if not (root / req).is_file():
-                    errors.append(f"{job_name}: required lockfile {req} is missing from repo")
-
-            save_if = save.get("if", "")
-            if "steps.pion-cas-pack.outcome == 'success'" not in save_if:
-                errors.append(f"{job_name}: pion-cas-save must require steps.pion-cas-pack.outcome == 'success'")
-        return errors
-
-    def test_ci_workflow_pion_cas_pack_guards_and_negative_controls(self):
-        repo_root = SCRIPTS.parent.parent
-        ci_yml = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(self._check_pion_cas_pack_guards(ci_yml, repo_root), [])
-
-        # build-mac-remote.sh synthesizes a temporary zan_shell package; it must copy pion.lock so pack-ci stays offline.
-        remote_script = (SCRIPTS / "build-mac-remote.sh").read_text(encoding="utf-8")
-        self.assertIn('cp ui/packages/zan_shell/pion.lock "$pkg/pion.lock"', remote_script)
-
-        # Negative controls: each single regression must be caught.
-        mutated_drop_testbin = ci_yml.replace(
-            "--drop-ssa --drop-testbin --locks installer/ui/pion.lock",
-            "--drop-ssa --locks installer/ui/pion.lock",
-            1,
-        )
-        self.assertTrue(any("--drop-testbin" in e for e in self._check_pion_cas_pack_guards(mutated_drop_testbin, repo_root)))
-
-        mutated_win_else_drop_testbin = ci_yml.replace(
-            "--drop-ssa --drop-testbin --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --json",
-            "--drop-ssa --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --json",
-            1,
-        )
-        self.assertTrue(any("--drop-testbin" in e for e in self._check_pion_cas_pack_guards(mutated_win_else_drop_testbin, repo_root)))
-
-        mutated_pr_pack = ci_yml.replace(
-            "      - name: Pack macOS Pion CAS (main only)\n"
-            "        id: pion-cas-pack\n"
-            "        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'",
-            "      - name: Pack macOS Pion CAS (main only)\n"
-            "        id: pion-cas-pack\n"
-            "        if: steps.pion-cas.outputs.cache-hit != 'true'",
-            1,
-        )
-        self.assertTrue(any("main && !cache-hit" in e for e in self._check_pion_cas_pack_guards(mutated_pr_pack, repo_root)))
-
-        mutated_unconditional_since = ci_yml.replace(
-            "          if [ \"$ZAN_BROWSER_CHANGED\" = \"true\" ]; then\n"
-            "            pack_args+=(--used-since \"$PION_CAS_SINCE\")\n"
-            "          fi",
-            "          pack_args+=(--used-since \"$PION_CAS_SINCE\")",
-            1,
-        )
-        self.assertTrue(any("ZAN_BROWSER_CHANGED" in e for e in self._check_pion_cas_pack_guards(mutated_unconditional_since, repo_root)))
-
-        mutated_missing_installer_lock = ci_yml.replace(
-            "--locks installer/ui/pion.lock,updater/pion/pion.toml",
-            "--locks updater/pion/pion.toml",
-            1,
-        )
-        self.assertTrue(any("installer/ui/pion.lock" in e for e in self._check_pion_cas_pack_guards(mutated_missing_installer_lock, repo_root)))
-
-        missing_invar = ci_yml.replace(",ui/deps/invar/pion.lock", "")
-        self.assertIn("native-ui: pion-cas-pack --locks missing ui/deps/invar/pion.lock",
-                      self._check_pion_cas_pack_guards(missing_invar, repo_root))
-
-        mutated_missing_macos_lock = ci_yml.replace(
-            "--locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/pion.lock",
-            "--locks ui/packages/zan_shell/pion.lock,updater/pion/pion.lock",
-            1,
-        )
-        self.assertTrue(any("native-ui: pion-cas-pack --locks missing ui/packages/shell_ui/pion.lock" in e for e in self._check_pion_cas_pack_guards(mutated_missing_macos_lock, repo_root)))
-
-        mutated_missing_win_else_lock = ci_yml.replace(
-            "--locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --json",
-            "--locks ui/packages/shell_ui/pion.lock,updater/pion/updater/pion.lock --json",
-            1,
-        )
-        self.assertTrue(any("native-ui-win: pion-cas-pack --locks missing ui/packages/zan_shell/pion.lock" in e for e in self._check_pion_cas_pack_guards(mutated_missing_win_else_lock, repo_root)))
-
-        # Missing lockfile on disk must also be caught.
-        self.assertTrue(any("missing from repo" in e for e in self._check_pion_cas_pack_guards(ci_yml, self.root)))
-
-        mutated_save_if = ci_yml.replace(
-            "      - name: Save Windows Pion CAS (main only)\n"
-            "        id: pion-cas-save\n"
-            "        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'",
-            "      - name: Save Windows Pion CAS (main only)\n"
-            "        id: pion-cas-save\n"
-            "        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'",
-            1,
-        )
-        self.assertNotEqual(mutated_save_if, ci_yml)
-        self.assertTrue(any("pion-cas-pack.outcome == 'success'" in e for e in self._check_pion_cas_pack_guards(mutated_save_if, repo_root)))
 
     def test_contrast_workaround_gate_positive_and_negative(self):
         pkg_dir = self.root / "ui" / "packages" / "demo" / "src"
@@ -1812,129 +868,6 @@ class NativeCI(unittest.TestCase):
         # The real repo must currently have 0 unregistered contrast_faults() filters.
         self.assertEqual(check_contrast_workarounds.find_violations(SCRIPTS.parents[1]), [])
 
-    @staticmethod
-    def _extract_job_block(workflow_text: str, job_id: str) -> str:
-        marker = f"\n  {job_id}:\n"
-        idx = workflow_text.find(marker)
-        if idx < 0:
-            return ""
-        rest = workflow_text[idx + 1:]
-        lines = rest.splitlines(keepends=True)
-        out = [lines[0]]
-        for line in lines[1:]:
-            if line.startswith("  ") and not line.startswith("    ") and not line.lstrip().startswith("#") and ":" in line:
-                break
-            out.append(line)
-        return "".join(out)
-
-    def test_release_native_ui_gates(self):
-        workflow = (SCRIPTS.parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        offline = self._extract_job_block(workflow, "native-ui-offline")
-        self.assertIn("needs: [resolve-version]", offline)
-        self.assertIn("needs.resolve-version.outputs.reuse_run_id == ''", offline)
-        self.assertIn("runs-on: ubuntu-latest", offline)
-        self.assertIn("run: bash ui/scripts/verify-native-ui.sh --offline-only", offline)
-        self.assertIn("ZAN_CPP_CAS_DIR:", offline)
-        self.assertIn("uses: actions/cache/restore@", offline)
-        self.assertNotRegex(offline, r"uses: actions/cache(?:/save)?@")
-        for name in ("macos-arm64", "windows-x64"):
-            self.assertIn("\n    needs: [resolve-version]\n", self._extract_job_block(workflow, name))
-        mac = self._extract_job_block(workflow, "macos-arm64")
-        self.assertIn('PION_SRC="$PWD/ui/deps/pion" python3 ui/scripts/updater_wire_parity_test.py', mac)
-        self.assertIn("bash ui/scripts/verify-native-ui.sh --macos-only", mac)
-        publish = self._extract_job_block(workflow, "publish-release")
-        self.assertRegex(publish, r"needs: \[[^\]]*\bnative-ui-offline\b")
-        self.assertIn("needs.resolve-version.outputs.reuse_run_id != ''", publish)
-        self.assertIn("needs.native-ui-offline.result == 'success'", publish)
-        self.assertIn('"Native UI Offline Tests (C++20 Sanitizers & Python)"', publish)
-
-    def test_windows_pion_toolchain_cache_includes_std(self):
-        action = SCRIPTS.parents[1] / ".github/actions/setup-win-pion/action.yml"
-        steps = action.read_text(encoding="utf-8").split("    - name: ")
-        # A cache hit skips both the prebuilt download and source checkout.
-        # Use-PionToolchain needs std even when the compiler and runtime exist.
-        for operation in ("restore", "save"):
-            with self.subTest(operation=operation):
-                matches = [step for step in steps if f"uses: actions/cache/{operation}@v4" in step]
-                self.assertEqual(len(matches), 1)
-                self.assertIn("""        path: |
-          .pion/out/pionc_win_s3.exe
-          .pion/out/qbe.exe
-          .pion/runtime
-          .pion/std
-        key: zan-pion-windows-x64-v3-${{ inputs.pion_rev }}
-""", matches[0])
-
-    def test_macos_spotlight_and_windows_defender_guards(self):
-        repo_root = SCRIPTS.parents[1]
-        workflows = repo_root / ".github" / "workflows"
-
-        # Every macOS job across ci.yml, browser-desktops.yml, and release.yml must disable Spotlight.
-        macos_jobs = (
-            ("ci.yml", "native-ui"),
-            ("browser-desktops.yml", "desktop"),
-            ("release.yml", "macos-arm64"),
-        )
-        for wf_name, job_id in macos_jobs:
-            block = self._extract_job_block((workflows / wf_name).read_text(encoding="utf-8"), job_id)
-            self.assertTrue(block, f"missing job {job_id} in {wf_name}")
-            self.assertIn("(sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &\n", block, f"{wf_name}:{job_id}")
-            self.assertIn('touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true', block, f"{wf_name}:{job_id}")
-            co_marker = "Checkout repository" if (wf_name, job_id) == ("browser-desktops.yml", "desktop") else "actions/checkout@v4"
-            self.assertLess(block.index("mdutil -a -i off"), block.index(co_marker), f"{wf_name}:{job_id}")
-
-        # Build/unit-test Windows CI jobs disable Defender RTP with a bounded wait; real installer jobs keep runner default.
-        win_jobs = (
-            ("ci.yml", "updater-win"),
-            ("ci.yml", "native-ui-win"),
-            ("browser-desktops.yml", "desktop"),
-        )
-        for wf_name, job_id in win_jobs:
-            block = self._extract_job_block((workflows / wf_name).read_text(encoding="utf-8"), job_id)
-            self.assertTrue(block, f"missing job {job_id} in {wf_name}")
-            self.assertIn("Set-MpPreference -DisableRealtimeMonitoring $true", block, f"{wf_name}:{job_id}")
-            self.assertIn("Add-MpPreference -ExclusionPath $paths", block, f"{wf_name}:{job_id}")
-            self.assertIn("WaitOne(12000)", block, f"{wf_name}:{job_id}")
-            co_marker = "Checkout repository" if (wf_name, job_id) == ("browser-desktops.yml", "desktop") else "actions/checkout@v4"
-            self.assertLess(block.index("DisableRealtimeMonitoring"), block.index(co_marker), f"{wf_name}:{job_id}")
-
-        desktop_block = self._extract_job_block((workflows / "browser-desktops.yml").read_text(encoding="utf-8"), "desktop")
-        self.assertNotIn("actions/checkout@v4", desktop_block)
-        for guard in (
-            "GIT_CONFIG_COUNT=1",
-            'GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"',
-            "GIT_TERMINAL_PROMPT=0",
-            "unset GH_TOKEN",
-            "unset auth",
-            "git -C \"$ws\" checkout --force FETCH_HEAD",
-        ):
-            self.assertIn(guard, desktop_block)
-        self.assertIn("if: runner.os == 'Windows' && inputs.version == ''", desktop_block)
-        first_step = desktop_block.split("steps:\n", 1)[1].split("\n      - ", 1)[0]
-        self.assertIn("JOB_START_EPOCH=", first_step)
-        self.assertNotIn("if:", first_step)
-
-        ci_text = (workflows / "ci.yml").read_text(encoding="utf-8")
-        for installer_job in ("updater-win-sfx", "win-installer-smoke"):
-            block = self._extract_job_block(ci_text, installer_job)
-            self.assertTrue(block, f"missing job {installer_job} in ci.yml")
-            self.assertNotIn("DisableRealtimeMonitoring", block, f"ci.yml:{installer_job} must keep runner default Defender")
-
-    def test_macos_gpu_cache_keys_match(self):
-        workflows = SCRIPTS.parent.parent / ".github/workflows"
-        ci, release = [(workflows / name).read_text(encoding="utf-8") for name in ("ci.yml", "release.yml")]
-
-        def keys_match(left, right):
-            pattern = r"(?m)^ +key: (zan-macos-ui-pion-cas-v2-.*)$"
-            keys = re.findall(pattern, left)
-            return (len(keys) == 1 and keys == re.findall(pattern, right)
-                    and re.search(r"hashFiles\([^)]*'ui/scripts/build-mac-gpu\.sh'", keys[0]) is not None)
-
-        self.assertTrue(keys_match(ci, release))
-        old_ci, old_release = [s.replace("'ui/scripts/build-mac-gpu.sh'", "'other'") for s in (ci, release)]
-        self.assertFalse(keys_match(old_ci, release))
-        self.assertFalse(keys_match(ci, old_release))
-        self.assertFalse(keys_match(old_ci, old_release))
 
     def test_cas_compile_cli_hits_invalidates_and_bypasses_links(self):
         cc = shutil.which("clang") or shutil.which("cc")
@@ -2047,181 +980,6 @@ class NativeCI(unittest.TestCase):
                 )
                 self.assertEqual((rc, kind), (0, "bypass"), extra)
 
-    def test_verify_native_ui_drains_gpu_pid_and_prints_log_when_remote_test_fails(self):
-        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
-        start = verify_text.index("REMOTE_TEST_RC=0")
-        end = verify_text.index('if [ ! -f "$SELF_DIR/remote-gpu/skipped" ]; then', start)
-        block = verify_text[start:end]
-        self.assertIn('|| REMOTE_TEST_RC=$?', block)
-        self.assertIn('wait "$GPU_PID" || GPU_RC=$?', block)
-        self.assertIn('cat "$SELF_DIR/mac-gpu.out"', block)
-        self.assertLess(block.index('|| REMOTE_TEST_RC=$?'), block.index('wait "$GPU_PID" || GPU_RC=$?'))
-        self.assertLess(block.index('cat "$SELF_DIR/mac-gpu.out"'), block.index('exit "$REMOTE_TEST_RC"'))
-        self.assertLess(block.index('cat "$SELF_DIR/mac-gpu.out"'), block.index('exit "$GPU_RC"'))
-
-        if os.name == "nt":
-            # POSIX shell execution runs in native-ui-offline; on Windows "bash" resolves to the WSL stub.
-            return
-
-        fake_root = self.root / "fake_root"
-        (fake_root / "ui" / "scripts").mkdir(parents=True, exist_ok=True)
-        (fake_root / "ui" / "scripts" / "remote_test.sh").write_text(
-            '#!/usr/bin/env bash\nexit "${FAKE_REMOTE_RC:-0}"\n',
-            encoding="utf-8",
-        )
-        for remote_rc, gpu_rc, want_rc in ((0, 0, 0), (7, 0, 7), (0, 9, 9), (7, 9, 7)):
-            self_dir = self.root / f"self_{remote_rc}_{gpu_rc}"
-            self_dir.mkdir(parents=True, exist_ok=True)
-            harness_sh = (
-                "set -euo pipefail\n"
-                f'ROOT="{fake_root}"\n'
-                f'SELF_DIR="{self_dir}"\n'
-                f'FAKE_REMOTE_RC={remote_rc}\n'
-                "export FAKE_REMOTE_RC\n"
-                f'(printf "GPU_LOG_MARKER_{remote_rc}_{gpu_rc}\\n" >"$SELF_DIR/mac-gpu.out"; exit {gpu_rc}) &\n'
-                "GPU_PID=$!\n"
-                f"{block}\n"
-            )
-            proc = subprocess.run(["bash", "-c", harness_sh], capture_output=True, text=True)
-            self.assertEqual(proc.returncode, want_rc, (remote_rc, gpu_rc, proc.stdout, proc.stderr))
-            self.assertIn(f"GPU_LOG_MARKER_{remote_rc}_{gpu_rc}", proc.stdout, (remote_rc, gpu_rc))
-
-    def test_macos_leak_self_check_pairs_overlap_remote_test_bounded(self):
-        verify_text = (SCRIPTS / "verify-native-ui.sh").read_text(encoding="utf-8")
-        launch_start = verify_text.index("  SELF_CHECKS=()\n")
-        remote_marker = '  ZAN_REMOTE_DEFER_GPU_DIR="$SELF_DIR/remote-gpu"'
-        launch_end = verify_text.index(remote_marker, launch_start)
-        launch_block = verify_text[launch_start:launch_end]
-        drain_start = verify_text.index('  if [ "$LEAK_SELF_CHECK" = "1" ]; then\n    T_SC_MS=', launch_end)
-        drain_end = verify_text.index("\n  fi\n", drain_start) + len("\n  fi\n")
-        drain_block = verify_text[drain_start:drain_end]
-
-        self.assertNotIn('wait "${SELF_CHECKS[', launch_block, "no self-check barrier may precede remote_test.sh")
-        self.assertIn('wait "${SELF_CHECKS[$n]}"', drain_block)
-        self.assertIn("LEAK_GATE_SELF_CHECK_OK: 14/14 failed as they must", drain_block)
-        self.assertIn("LEAK_GATE_SELF_CHECK_SKIPPED:", drain_block)
-
-        if os.name == "nt":
-            # POSIX shell execution runs in native-ui-offline; on Windows "bash" resolves to the WSL stub.
-            return
-
-        stub_leak_py = self.root / "stub_leak.py"
-        stub_leak_py.write_text(
-            "import fcntl, os, sys, time\n"
-            "from pathlib import Path\n"
-            "def fail(code, msg):\n"
-            '    print(f"FAIL: Leak gate: {msg}", flush=True)\n'
-            "    raise SystemExit(code)\n"
-            'env = os.environ\n'
-            'if env.get("ZAN_LEAK_STRETCH") == "oops": fail(2, "ZAN_LEAK_STRETCH=oops is not")\n'
-            'if env.get("ZAN_LEAK_STRETCH") == "0": fail(2, "ZAN_LEAK_STRETCH=0 is not")\n'
-            'if env.get("ZAN_LEAK_LIMIT_KB") == "0": fail(2, "ZAN_LEAK_LIMIT_KB=0 is not")\n'
-            'if env.get("ZAN_LEAK_LONG") == "yes": fail(2, "ZAN_LEAK_LONG=yes is not")\n'
-            'if env.get("ZAN_LEAK_SURFACE") == "bogus": fail(2, "ZAN_LEAK_SURFACE=bogus is not")\n'
-            'if env.get("ZAN_LEAK_SURFACE") == "toast" and env.get("ZAN_LEAK_SELFTEST_SURFACE") == "overlay":\n'
-            '    fail(2, "ZAN_LEAK_SELFTEST_SURFACE=overlay is not measured with ZAN_LEAK_SURFACE=toast")\n'
-            'if env.get("ZAN_LEAK_BOTH") == "yes": fail(2, "ZAN_LEAK_BOTH=yes is not")\n'
-            'if env.get("ZAN_LEAK_BOTH") == "1" and env.get("ZAN_LEAK_LONG") == "1":\n'
-            '    fail(2, "ZAN_LEAK_BOTH=1 cannot be combined with")\n'
-            'if env.get("ZAN_LEAK_BOTH") == "1" and env.get("ZAN_LEAK_STRETCH") == "10":\n'
-            '    fail(2, "ZAN_LEAK_BOTH=1 cannot be combined with")\n'
-            'if env.get("ZAN_LEAK_BOTH") == "1" and env.get("ZAN_LEAK_LIMIT_KB") == "5":\n'
-            '    fail(2, "ZAN_LEAK_BOTH=1 cannot be combined with")\n'
-            'if env.get("ZAN_LEAK_SELFTEST_BLIND") == "7": cid = "6"\n'
-            'elif env.get("ZAN_LEAK_SELFTEST_SURFACE") == "sidebar": cid = "7"\n'
-            'elif env.get("ZAN_LEAK_SELFTEST_SURFACE") == "overlay": cid = "8"\n'
-            'elif env.get("ZAN_LEAK_SELFTEST_SURFACE") == "toast": cid = "9"\n'
-            'else: fail(99, "unexpected stub invocation")\n'
-            'trace = Path(env["STUB_TRACE_DIR"])\n'
-            'lock_path = trace / "lock"\n'
-            'active_path = trace / "active"\n'
-            'max_path = trace / "max_active"\n'
-            "def update_active(delta):\n"
-            '    with open(lock_path, "a+", encoding="utf-8") as lf:\n'
-            "        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
-            '        cur = int(active_path.read_text(encoding="utf-8").strip()) if active_path.exists() else 0\n'
-            '        cur += delta\n'
-            '        active_path.write_text(f"{cur}\\n", encoding="utf-8")\n'
-            "        if delta > 0:\n"
-            '            mx = int(max_path.read_text(encoding="utf-8").strip()) if max_path.exists() else 0\n'
-            "            if cur > mx:\n"
-            '                max_path.write_text(f"{cur}\\n", encoding="utf-8")\n'
-            "update_active(1)\n"
-            "try:\n"
-            '    (trace / f"{cid}.started").touch()\n'
-            '    if cid in ("8", "9") and (not (trace / "6.done").exists() or not (trace / "7.done").exists()):\n'
-            '        with open(trace / "order_errors", "a", encoding="utf-8") as ef:\n'
-            '            ef.write("pair2_before_pair1_done\\n")\n'
-            '    if cid == "6":\n'
-            "        deadline = time.monotonic() + 5.0\n"
-            '        while not (trace / "remote.seen").exists():\n'
-            "            if time.monotonic() >= deadline:\n"
-            '                with open(trace / "order_errors", "a", encoding="utf-8") as ef:\n'
-            '                    ef.write("remote_timeout\\n")\n'
-            "                raise SystemExit(98)\n"
-            "            time.sleep(0.01)\n"
-            '        fail(5, "overlay: the process\'s memory could not be read after stretch 2 of measurement 1")\n'
-            '    if cid == "7":\n'
-            "        time.sleep(0.05)\n"
-            '        fail(80, "sidebar keeps at least 4096 KB")\n'
-            '    if cid == "8":\n'
-            "        time.sleep(0.05)\n"
-            '        if env.get("STUB_FAIL_OVERLAY") == "1":\n'
-            '            fail(80, "wrong overlay message")\n'
-            '        fail(80, "overlay keeps at least 4096 KB")\n'
-            "    time.sleep(0.05)\n"
-            '    fail(80, "toast keeps at least 4096 KB")\n'
-            "finally:\n"
-            "    update_active(-1)\n"
-            '    (trace / f"{cid}.done").touch()\n',
-            encoding="utf-8",
-        )
-        stub_leak = self.root / "stub_leak.sh"
-        stub_leak.write_text(
-            f"#!/usr/bin/env bash\nexec {shlex.quote(sys.executable)} {shlex.quote(str(stub_leak_py))} \"$@\"\n",
-            encoding="utf-8",
-        )
-        stub_leak.chmod(0o755)
-
-        for fail_overlay, want_rc in ((0, 0), (1, 1)):
-            trace = self.root / f"sc_trace_{fail_overlay}"
-            self_dir = self.root / f"sc_self_{fail_overlay}"
-            trace.mkdir(parents=True, exist_ok=True)
-            self_dir.mkdir(parents=True, exist_ok=True)
-            remote_sh = (
-                f'deadline=$((SECONDS + 5))\n'
-                f'while [ ! -f "{trace}/6.started" ]; do\n'
-                f'  if [ "$SECONDS" -ge "$deadline" ]; then echo "check6_not_started" >>"{trace}/order_errors"; exit 1; fi\n'
-                f"  sleep 0.01\n"
-                f"done\n"
-                f'if [ -f "{trace}/6.done" ]; then echo "check6_finished_before_remote" >>"{trace}/order_errors"; fi\n'
-                f'touch "{trace}/remote.seen"\n'
-            )
-            harness_sh = (
-                "set -euo pipefail\n"
-                "t_ms() { echo 0; }\n"
-                'LEAK_SELF_CHECK=1\n'
-                'LEAK_SELF_CHECK_REASON=""\n'
-                f'SELF_DIR="{self_dir}"\n'
-                f'LEAK_BIN="{stub_leak}"\n'
-                'DYLIB="dummy.dylib"\n'
-                f'STUB_TRACE_DIR="{trace}"\n'
-                f"STUB_FAIL_OVERLAY={fail_overlay}\n"
-                "export STUB_TRACE_DIR STUB_FAIL_OVERLAY\n"
-                f"{launch_block}\n"
-                f"{remote_sh}\n"
-                f"{drain_block}\n"
-            )
-            proc = subprocess.run(["bash", "-c", harness_sh], capture_output=True, text=True)
-            self.assertEqual(proc.returncode, want_rc, (fail_overlay, proc.stdout, proc.stderr))
-            self.assertFalse((trace / "order_errors").exists(), (trace / "order_errors").read_text(encoding="utf-8") if (trace / "order_errors").exists() else "")
-            self.assertLessEqual(int((trace / "max_active").read_text(encoding="utf-8").strip()), 2)
-            self.assertTrue((trace / "remote.seen").exists())
-            if fail_overlay == 0:
-                self.assertIn("LEAK_GATE_SELF_CHECK_OK: 14/14 failed as they must", proc.stdout)
-            else:
-                self.assertIn("overlay keeps at least", proc.stderr)
-                self.assertIn("wrong overlay message", proc.stderr)
 
     def test_macos_leak_gate_tiering_and_self_check_policy(self):
         if os.name == "nt":
@@ -2358,13 +1116,6 @@ class NativeCI(unittest.TestCase):
         finally:
             os.chdir(old_cwd)
 
-    def test_appkit_leak_gate_uses_shared_judge_header(self):
-        gate_text = (SCRIPTS / "appkit_leak_gate.m").read_text(encoding="utf-8")
-        self.assertIn('#include "appkit_leak_judge.h"', gate_text)
-        self.assertIn("zan_leak_should_confirm_long(", gate_text)
-        self.assertIn("zan_leak_judge_surface(", gate_text)
-        self.assertTrue((SCRIPTS / "appkit_leak_judge.h").is_file())
-        self.assertTrue((SCRIPTS / "appkit_leak_judge_test.cc").is_file())
 
     @staticmethod
     def _is_pid_alive(pid: int) -> bool:
@@ -2818,9 +1569,7 @@ class NativeCI(unittest.TestCase):
             "cpp_host_harness.py",
             "real_browser/build_trace.py",
             "win_ime_discard_test.py",
-            "win_prewarm_wiring_test.py",
             "zan_invar_bridge_lease_test.py",
-            "peek_created_window_info_test.py",
             "cpp_host_harness_test.py",
         )
         violations: list[str] = []

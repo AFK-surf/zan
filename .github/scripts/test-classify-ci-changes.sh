@@ -260,8 +260,7 @@ check_group ui-win-narrow pr "ui browser ui_win_pr" \
   ui/native/zan_gpu_win_api.h ui/native/zan_remote_win.cpp ui/native/zan_remote_win_api.h \
   ui/scripts/build-win-gpu.py ui/scripts/build-win-remote.py
 check_group ui-win-offline pr "ui ui_win_pr" \
-  ui/scripts/compact_header_policy_test.py ui/scripts/context_menu_hooks_test.py \
-  ui/scripts/context_menu_hooks_test.cc.in ui/scripts/little_zan_backdrop_test.py
+  ui/scripts/compact_header_policy_test.py ui/scripts/little_zan_backdrop_test.py
 check_group ui-win-overlay pr "linux ui ui_win_pr" \
   engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc engine/overlay/chrome/browser/ui/zan/zan_window_backdrop_win.cc \
   engine/overlay/chrome/browser/ui/zan/zan_win_layout_policy.h engine/patches/0005-windows-compact-header.patch

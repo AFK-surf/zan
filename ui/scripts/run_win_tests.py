@@ -66,7 +66,6 @@ RUN_FIRST = (
     "compact_header_policy_test.py",
     "store_io_test.py",
     "vts_hover_probe_test.py",
-    "v036_engine_batch_test.py",
     "win_texture_embed_test.cc",
     "little_zan_host_test.py",
     "inset_corner_masks_test.py",
