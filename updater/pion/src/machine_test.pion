@@ -426,3 +426,46 @@ test "Windows machine_check stages 0.5.16 delta from committed 0.5.15 while runn
     "status keeps running 0.5.14 and offers delta 0.5.16")
   must_ok(io_result(fs::remove_all(w, dir)))
 }
+
+test "updater ACL modes preserve per-user owner-only protection and inherit Windows admin DACLs" (w : World) {
+  let tmp = mk_tmp(w, "acl-modes")
+  let user_lock = path_join(tmp, "user/apply.lock")
+  let lock = match must_ok(try_updater_lock(w, user_lock)) { Some(f) => f, None => panic("user lock") }
+  let _ = fs::close(w, lock)
+  must_ok(io_result(fs::check_owner_only(w, user_lock)))
+
+  let user_exe = path_join(tmp, "user-ui.exe")
+  must_ok(setup_executable(w, user_exe, fn(out : fs::File) -> Result[Unit, String] {
+    io_result(fs::write_str(w, out, "ui"))
+  }))
+  must_ok(io_result(fs::check_owner_only(w, user_exe)))
+  let _ = fs::remove_all(w, tmp)
+
+  if !os::is_windows() { return }
+  let program_data = must_ok(win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData)))
+  let dir = path_join(program_data, "Zan-Acl-Test-" + must_ok(io_result(rand::random_hex(w, 12))))
+  let data = path_join(dir, "Updater")
+  let root = path_join(dir, "Zan")
+  for d in [dir, data, root] { must_ok(win_result(win_ops::ensure_admin_only_dir(d))) }
+
+  let machine_lock = path_join(data, "apply.lock")
+  let mlock = match must_ok(try_updater_lock(w, machine_lock, inherit_acl=true)) {
+    Some(f) => f
+    None => panic("machine lock")
+  }
+  must_ok(win_result(win_ops::verify_path_security(machine_lock, false, win_ops::AdminAclPolicy::AdminOnly)))
+  let _ = fs::close(w, mlock)
+  must_ok(machine_write_mark(w, path_join(data, "watermark.json"), Watermark::{
+    ..empty_machine_watermark(), high_water_version: "0.5.30",
+  }))
+  must_ok(win_result(win_ops::verify_path_security(path_join(data, "watermark.json"), false, win_ops::AdminAclPolicy::AdminOnly)))
+  must_ok(win_result(win_ops::verify_admin_only_dir(data)))
+
+  let machine_exe = path_join(root, "Uninstall.exe")
+  must_ok(setup_executable(w, machine_exe, fn(out : fs::File) -> Result[Unit, String] {
+    io_result(fs::write_str(w, out, "stub"))
+  }, mode=493))
+  must_ok(win_result(win_ops::verify_path_security(machine_exe, false, win_ops::AdminAclPolicy::NonAdminReadExec)))
+  must_ok(win_result(win_ops::verify_admin_only_dir(root)))
+  let _ = fs::remove_all(w, dir)
+}

@@ -173,6 +173,51 @@ function Remove-IfExists([string]$p) {
   }
 }
 
+# Only for disposable standard-user directories created by this test script.
+# Per-user 0600/0700 files/dirs carry protected owner-only DACLs (TokenUser +
+# SYSTEM, without Administrators), so removing them as runneradmin after
+# NetUserDel can fail with Access Denied unless ownership/ACL is taken top-down
+# without following reparse points.
+function Remove-StdUserDirIfExists([string]$p) {
+  if (-not (Test-Path -LiteralPath $p)) { return }
+  try {
+    Remove-IfExists $p
+  } catch {
+    $isAccessDenied = ($_.Exception -is [System.UnauthorizedAccessException]) -or
+      ($_.Exception.InnerException -is [System.UnauthorizedAccessException]) -or
+      ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::PermissionDenied)
+    if (-not $isAccessDenied) { throw }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      $queue = [System.Collections.Generic.Queue[string]]::new()
+      $queue.Enqueue($p)
+      while ($queue.Count -gt 0) {
+        $cur = $queue.Dequeue()
+        $curItem = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+        if ($null -eq $curItem) { continue }
+        if ($curItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $takeownOut = & takeown /F $cur /A 2>&1
+        if ($LASTEXITCODE -ne 0) {
+          throw "Remove-StdUserDirIfExists: takeown failed (exit $LASTEXITCODE) on '${cur}': $($takeownOut -join ' ')"
+        }
+        $icaclsOut = & icacls $cur /grant "*S-1-5-32-544:F" /C /Q /L 2>&1
+        if ($LASTEXITCODE -ne 0) {
+          throw "Remove-StdUserDirIfExists: icacls failed (exit $LASTEXITCODE) on '${cur}': $($icaclsOut -join ' ')"
+        }
+        if ($curItem.PSIsContainer) {
+          foreach ($child in (Get-ChildItem -LiteralPath $cur -Force -ErrorAction SilentlyContinue)) {
+            $queue.Enqueue($child.FullName)
+          }
+        }
+      }
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+    Remove-IfExists $p
+  }
+}
+
 # Starts one build in the background with its own log; Wait-Builds collects it.
 function Start-Build([string]$name, [string]$exe, [string[]]$argv, [string]$dir) {
   $cmd = (Get-Command $exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
@@ -1201,8 +1246,8 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
     Remove-Item -Path $e2ePinKey -Recurse -Force -ErrorAction SilentlyContinue
   }
   Remove-IfExists $coldDir
-  Remove-IfExists "C:\Users\$stdUser\AppData\Local\ZanColdStartStd"
-  Remove-IfExists "C:\Users\$stdUser\AppData\Local\ZanColdStartStdUac"
+  Remove-StdUserDirIfExists "C:\Users\$stdUser\AppData\Local\ZanColdStartStd"
+  Remove-StdUserDirIfExists "C:\Users\$stdUser\AppData\Local\ZanColdStartStdUac"
   Write-Host "PASS T18a: standard user applied 0.4.6 -> 0.4.7 with 0 UAC via ZanUpdateService, and fell back to UAC when service disabled"
 
   # Reset cleanly to 0.4.6 with ZanUpdateService enabled for T18.

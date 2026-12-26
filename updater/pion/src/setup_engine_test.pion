@@ -385,6 +385,11 @@ test "Setup engine migrates ADR-010 app-0.5.14 layout to fixed Application, roll
   debug_assert(fs::lstat(w, pointer).is_err(), "current.json removed after commit")
   debug_assert(fs::lstat(w, pub_status).is_err(), "updater-status.json removed after commit")
   debug_assert(fs::lstat(w, legacy_app).is_err(), "idle app-0.5.14 cleaned up")
+  if !os::is_windows() {
+    let uninst = path_join(root, SFX_UNINSTALLER)
+    debug_assert((must_ok(io_result(fs::lstat(w, uninst))).mode & 511) == 448, "POSIX machine uninstaller stays 0700")
+    must_ok(io_result(fs::check_owner_only(w, uninst)))
+  }
   let resolved = must_ok(resolve_active_app_dir(w, root, true))
   debug_assert(resolved.is_machine && resolved.active == "Application", "launcher resolves fixed Application")
 

@@ -1,8 +1,10 @@
 ///| Trust boundaries for the full Windows machine installer.
 import "crypto"
 import "fs"
+import "ioerr"
 import "os"
 import "proc"
+import "rand"
 import "win_ops"
 
 let MAX_MACHINE_SETUP : Int64 = 536870912L
@@ -221,10 +223,25 @@ fn machine_load_mark(w : World, path : String) -> Result[Watermark, String] {
   }
 }
 
+fn machine_create_temp(w : World, dir : String, prefix : String) -> Result[fs::File, String] {
+  // Inherit the parent AdminOnly DACL on Windows instead of fs::create_temp's 0600
+  // protected owner-only DACL (TokenUser), while keeping 0600 on POSIX.
+  let mode = if os::is_windows() { 420 } else { 384 }
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create_new: true, nofollow: true, mode }
+  for _ in 0..<16 {
+    let candidate = path_join(dir, prefix + io_result(rand::random_hex(w, 12))? + ".tmp")
+    match fs::open(w, candidate, opts) {
+      Ok(file) => return Ok(file)
+      Err(e) => if !ioerr::is_already_exists(e) { return Err(e.message) }
+    }
+  }
+  Err("machine_create_temp: too many name collisions in " + dir)
+}
+
 fn machine_write_mark(w : World, path : String, mark : Watermark) -> Result[Unit, String] {
   let data = machine_watermark_json(mark)
   if data.length() + 1 > 65536 { return Err("machine watermark too large") }
-  let temp = io_result(fs::create_temp(w, path_dir(path), "watermark-*.tmp"))?
+  let temp = machine_create_temp(w, path_dir(path), "watermark-")?
   let written = io_result(fs::write_str(w, temp, data + "\n"))
   let synced = io_result(fs::sync(w, temp))
   let closed = io_result(fs::close(w, temp))

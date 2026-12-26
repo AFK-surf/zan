@@ -36,11 +36,11 @@ fn setup_directory(w : World, dir : fs::Dir) -> Result[fs::Dir, String] {
 }
 
 fn setup_executable(
-  w : World, path : String, write : (fs::File) -> Result[Unit, String],
+  w : World, path : String, write : (fs::File) -> Result[Unit, String], mode : Int = 448,
 ) -> Result[Unit, String] {
   if !setup_root_exists(w, path_dir(path))? { return Err("missing output directory") }
   let dir = setup_directory(w, io_result(fs::open_dir(w, path_dir(path)))?)?
-  let result = setup_output(w, dir, path_base(path), 448, write)
+  let result = setup_output(w, dir, path_base(path), mode, write)
   let _ = fs::dir_close(w, dir)
   result
 }
@@ -170,7 +170,7 @@ fn setup_extract_payload(
 }
 
 fn setup_uninstaller(
-  w : World, file : fs_ops::File, t : SfxTrailer, stage : String, dst : String,
+  w : World, file : fs_ops::File, t : SfxTrailer, stage : String, dst : String, machine : Bool = false,
 ) -> Result[Unit, String] {
   if authenticode_signed(file_at(file), file.size_at_open())? {
     let src = path_join(stage, SFX_UNINSTALLER)
@@ -183,6 +183,9 @@ fn setup_uninstaller(
     return io_result(fs::remove_file(w, src))
   }
   check_sfx_stub(file, t)?
+  // Windows machine installs write Uninstall.exe into Program Files\Zan; inherit
+  // its NonAdminReadExec DACL on Windows instead of forcing an owner-only DACL.
+  let mode = if machine && os::is_windows() { 493 } else { 448 }
   setup_executable(w, dst, fn(out : fs::File) -> Result[Unit, String] {
     let mut pos = 0L
     while pos < t.ui_offset {
@@ -191,5 +194,5 @@ fn setup_uninstaller(
       pos += data.length().to_int64()
     }
     Ok(())
-  })
+  }, mode=mode)
 }

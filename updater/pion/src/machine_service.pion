@@ -318,7 +318,7 @@ fn service_run(w : World, trust : UpdaterTrust) -> Result[Int, String] {
       idle_wait_ms: machine_idle_wait(trust),
     }
     service_inbox(w, cfg)
-  }, retries=200, busy=Some(4))
+  }, retries=200, busy=Some(4), inherit_acl=true)
 }
 
 fn machine_service_command(w : World, trust : UpdaterTrust, tick : Bool) -> Result[Int, String] {
