@@ -230,8 +230,58 @@ class DesktopInput:
             except Exception as error:
                 if not _is_invalid_window_handle(error):
                     raise
+            require_remote = getattr(self, "_require_remote", False)
+            check_remote_with_local = bool(
+                allow_remote
+                and handles
+                and (top_hwnd in remote_seen or (require_remote and not _has_window_owner(top_hwnd)))
+            )
+            remote_added = []
+            if allow_remote and (not handles or check_remote_with_local):
+                is_chrome = False
+                try:
+                    is_chrome = win32gui.GetClassName(top_hwnd) == "Chrome_WidgetWin_1"
+                except Exception as error:
+                    if not _is_invalid_window_handle(error):
+                        raise
+                if is_chrome:
+                    deadline = miss_until.get(top_hwnd)
+                    if top_hwnd in remote_seen or deadline is None or clock() >= deadline or check_remote_with_local:
+                        wrapper = _wrap_hwnd(top_hwnd)
+                        if wrapper is not None:
+                            try:
+                                surfaces = wrapper.descendants(class_name=REMOTE_SURFACE_CLASS)
+                            except (COMError, KeyError, ElementNotFoundError):
+                                if top_hwnd in remote_seen:
+                                    continue
+                                if not handles:
+                                    miss_until[top_hwnd] = clock() + REMOTE_MISS_BACKOFF_S
+                                surfaces = []
+                            if surfaces:
+                                for surface in surfaces:
+                                    rid = _remote_surface_runtime_id(surface)
+                                    if rid is not None:
+                                        if rid in seen_remote_rids:
+                                            continue
+                                        seen_remote_rids.add(rid)
+                                    remote_added.append(surface)
+                            elif top_hwnd not in remote_seen and not handles:
+                                miss_until[top_hwnd] = clock() + REMOTE_MISS_BACKOFF_S
+
+            if remote_added:
+                remote_seen.add(top_hwnd)
+                miss_until.pop(top_hwnd, None)
+                hwnd_entries = [(top_hwnd, surface) for surface in remote_added]
+                # Allow coexisting local Invar child surfaces (e.g. drm_container) alongside remote chrome.
+                for handle in handles:
+                    root = _wrap_hwnd(handle)
+                    if root is not None:
+                        hwnd_entries.append((top_hwnd, root))
+                entries_by_hwnd[top_hwnd] = hwnd_entries
+                continue
+
             if handles:
-                if getattr(self, "_require_remote", False) and not _has_window_owner(top_hwnd):
+                if require_remote and not _has_window_owner(top_hwnd):
                     raise RuntimeError(
                         f"Silent fallback to legacy local Invar host detected "
                         f"(top_hwnd={top_hwnd:#x}, child_hwnd={handles[0]:#x}) under --win-remote-mode enable"
@@ -246,45 +296,6 @@ class DesktopInput:
                 if hwnd_entries:
                     entries_by_hwnd[top_hwnd] = hwnd_entries
                 continue
-
-            if not allow_remote:
-                continue
-            try:
-                if win32gui.GetClassName(top_hwnd) != "Chrome_WidgetWin_1":
-                    continue
-            except Exception as error:
-                if _is_invalid_window_handle(error):
-                    continue
-                raise
-            deadline = miss_until.get(top_hwnd)
-            if top_hwnd not in remote_seen and deadline is not None and clock() < deadline:
-                continue
-            wrapper = _wrap_hwnd(top_hwnd)
-            if wrapper is None:
-                continue
-            try:
-                surfaces = wrapper.descendants(class_name=REMOTE_SURFACE_CLASS)
-            except (COMError, KeyError, ElementNotFoundError):
-                if top_hwnd not in remote_seen:
-                    miss_until[top_hwnd] = clock() + REMOTE_MISS_BACKOFF_S
-                continue
-            if not surfaces:
-                if top_hwnd not in remote_seen:
-                    miss_until[top_hwnd] = clock() + REMOTE_MISS_BACKOFF_S
-                continue
-            added = []
-            for surface in surfaces:
-                rid = _remote_surface_runtime_id(surface)
-                if rid is not None:
-                    if rid in seen_remote_rids:
-                        continue
-                    seen_remote_rids.add(rid)
-                added.append(surface)
-            if not added:
-                continue
-            remote_seen.add(top_hwnd)
-            miss_until.pop(top_hwnd, None)
-            entries_by_hwnd[top_hwnd] = [(top_hwnd, surface) for surface in added]
 
         for top_hwnd in top_windows:
             entries.extend(entries_by_hwnd.get(top_hwnd, ()))
