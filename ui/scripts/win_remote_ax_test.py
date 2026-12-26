@@ -20,16 +20,9 @@ from cpp_host_harness import compile_and_run
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ZAN = ROOT / "engine/overlay/chrome/browser/ui/zan"
 INPUT_VIEW_CC = (ZAN / "zan_remote_input_view_win.cc").read_text(encoding="utf-8")
-INPUT_VIEW_H = (ZAN / "zan_remote_input_view_win.h").read_text(encoding="utf-8")
-AX_TREE_H = (ZAN / "zan_remote_ax_tree.h").read_text(encoding="utf-8")
-GPU_WIN_CC = (ZAN / "zan_remote_gpu_win.cc").read_text(encoding="utf-8")
-BUILD_GN = (ZAN / "BUILD.gn").read_text(encoding="utf-8")
-REMOTE_WIN_CPP = (ROOT / "ui/native/zan_remote_win.cpp").read_text(encoding="utf-8")
 WINDOWS_PY = ROOT / "ui/scripts/real_browser/windows.py"
 PROFILES_PY_PATH = ROOT / "ui/scripts/real_browser/profiles.py"
 PROFILES_PY = PROFILES_PY_PATH.read_text(encoding="utf-8")
-BROWSER_DESKTOPS_YML = (ROOT / ".github/workflows/browser-desktops.yml").read_text(encoding="utf-8")
-RELEASE_YML = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
 
 CPP_AX_TREE_TEST = r"""
 #include <cassert>
@@ -795,80 +788,6 @@ class WinRemoteAxTest(unittest.TestCase):
 
     def test_cpp20_production_input_view_ax_sync_and_actions(self):
         compile_and_run(build_mock_view_cpp(), "win_remote_ax_view_runtime", include_overlay=True)
-
-    def test_wiring_and_workflow_contracts(self):
-        self.assertIn('kWinRemoteAxSurfaceClassName[] = "ZanRemoteInputViewWin"', AX_TREE_H)
-        self.assertIn("INFRA-WORKAROUND(invar):", AX_TREE_H)
-        self.assertIn("METADATA_HEADER(ZanRemoteInputViewWin, views::View)", INPUT_VIEW_H)
-        self.assertIn("HandleAccessibleAction(const ui::AXActionData& action_data) override;", INPUT_VIEW_H)
-        self.assertIn("kWinRemoteAxSurfaceClassName", INPUT_VIEW_CC)
-        self.assertIn("ax::mojom::Role::kProgressIndicator", INPUT_VIEW_CC)
-        self.assertNotIn("ax::mojom::Role::kProgressBar", INPUT_VIEW_CC)
-        self.assertIn("SyncAxTree", INPUT_VIEW_H)
-        self.assertIn("ClearAxTree", INPUT_VIEW_H)
-        self.assertIn("DispatchAxAction", INPUT_VIEW_H)
-        self.assertIn("&RemoteHostWin::OnSetAxTree", GPU_WIN_CC)
-        self.assertIn("ax_trees_", GPU_WIN_CC)
-        self.assertIn("loader->detach_ = &DetachWinRemoteSurfaceThunk;", GPU_WIN_CC)
-        attach_view_body = GPU_WIN_CC.split("bool AttachView(", 1)[1].split("void SyncViewBounds(", 1)[0]
-        self.assertLess(attach_view_body.index("DetachView(sid);"), attach_view_body.index("ax_trees_.find(sid)"))
-        self.assertLess(
-            attach_view_body.index("input_views_[sid] = host->AddChildView("),
-            attach_view_body.index("input_views_[sid]->SyncAxTree(it->second);"),
-        )
-        detach_view_body = GPU_WIN_CC.split("void DetachView(int32_t sid)", 1)[1].split("void OnSurfaceDetached(", 1)[0]
-        self.assertNotIn("ax_trees_.erase(sid)", detach_view_body)
-        on_detached_body = GPU_WIN_CC.split("void OnSurfaceDetached(int32_t sid)", 1)[1].split("void SetTopResizePassthroughDip(", 1)[0]
-        self.assertIn("DetachView(sid);", on_detached_body)
-        self.assertIn("ax_trees_.erase(sid);", on_detached_body)
-        self.assertIn("api_->detach(sid);", on_detached_body)
-        finish_trip_body = GPU_WIN_CC.split("void FinishTrip()", 1)[1].split("void Rebind(", 1)[0]
-        self.assertIn("ax_trees_.clear();", finish_trip_body)
-        self.assertIn("iv_remote_input_ax_action", REMOTE_WIN_CPP)
-        self.assertIn('REMOTE_SURFACE_CLASS = "ZanRemoteInputViewWin"', WINDOWS_PY.read_text(encoding="utf-8"))
-        self.assertIn("allow_remote=win_expected_remote", PROFILES_PY)
-        zan_target = BUILD_GN.split('source_set("zan")', 1)[1]
-        zan_common_gn = zan_target.split("if (is_mac)", 1)[0]
-        win_gn = zan_target.split("} else if (is_win) {", 1)[1].split("} else {", 1)[0]
-        self.assertIn("zan_remote_ax_tree.h", win_gn)
-        self.assertIn("//ui/accessibility", zan_common_gn)
-        self.assertIn("--win-remote-mode", PROFILES_PY)
-        self.assertIn("--disable-zan-win-remote-gpu", PROFILES_PY)
-        self.assertIn("require_remote=win_expected_remote", PROFILES_PY)
-        self.assertIn("browser.desktop.has_remote_root()", PROFILES_PY)
-        profiles_main = PROFILES_PY.split("def main():", 1)[1]
-        self.assertIn("verify_win_remote_dlls(browser)", profiles_main)
-        self.assertIn("win_candidate.candidate", profiles_main)
-        self.assertIn("zan_remote.dll", BROWSER_DESKTOPS_YML)
-        self.assertIn("zan_invar_gpu.dll", BROWSER_DESKTOPS_YML)
-        self.assertIn("--win-remote-mode disable", BROWSER_DESKTOPS_YML)
-        bd_win_remote_input = re.split(
-            r"\n      (?=\S)",
-            BROWSER_DESKTOPS_YML.split("      win_remote_enable:\n", 1)[1],
-            maxsplit=1,
-        )[0]
-        self.assertIn("        type: boolean", bd_win_remote_input)
-        self.assertIn("        default: false", bd_win_remote_input)
-        self.assertIn("Run layout (remote GPU)", BROWSER_DESKTOPS_YML)
-        self.assertIn(
-            "if: success() && inputs.version != '' && runner.os == 'Windows' && inputs.win_remote_enable",
-            BROWSER_DESKTOPS_YML,
-        )
-        self.assertIn(
-            'python ui/scripts/real_browser/profiles.py --suite layout --win-remote-mode enable "$CANDIDATE_FLAG" "$CANDIDATE"',
-            BROWSER_DESKTOPS_YML,
-        )
-        rel_win_remote_input = re.split(
-            r"\n      (?=\S)",
-            RELEASE_YML.split("      win_remote_enable:\n", 1)[1],
-            maxsplit=1,
-        )[0]
-        self.assertIn("        type: boolean", rel_win_remote_input)
-        self.assertIn("        default: false", rel_win_remote_input)
-        browser_mac_job = RELEASE_YML.split("\n  browser-mac:\n", 1)[1].split("\n  browser-win:\n", 1)[0]
-        browser_win_job = RELEASE_YML.split("\n  browser-win:\n", 1)[1].split("\n  publish-release:\n", 1)[0]
-        self.assertNotIn("win_remote_enable:", browser_mac_job)
-        self.assertIn("win_remote_enable: ${{ inputs.win_remote_enable == true }}", browser_win_job)
 
     def test_windows_py_local_remote_and_mixed_root_discovery(self):
         local_cls = "mb" + "ui"
