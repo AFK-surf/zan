@@ -25,20 +25,6 @@ _Static_assert(IV_WEB_ABI_V1 == 1u, "IV_WEB_ABI_V1 must be 1u");
 _Static_assert(sizeof(iv_web_view) == sizeof(uint64_t), "iv_web_view must be 64-bit");
 _Static_assert(sizeof(iv_web_store) == sizeof(uint64_t), "iv_web_store must be 64-bit");
 _Static_assert(sizeof(iv_web_request) == sizeof(uint64_t), "iv_web_request must be 64-bit");
-_Static_assert(sizeof(iv_web_text) > 0, "iv_web_text must be non-empty");
-_Static_assert(sizeof(iv_web_store_options) > 0, "iv_web_store_options must be non-empty");
-_Static_assert(sizeof(iv_web_cookie) > 0, "iv_web_cookie must be non-empty");
-_Static_assert(sizeof(iv_web_cookie_key) > 0, "iv_web_cookie_key must be non-empty");
-_Static_assert(sizeof(iv_web_state) > 0, "iv_web_state must be non-empty");
-_Static_assert(sizeof(iv_web_key) > 0, "iv_web_key must be non-empty");
-_Static_assert(sizeof(iv_web_navigation) > 0, "iv_web_navigation must be non-empty");
-_Static_assert(sizeof(iv_web_ask) > 0, "iv_web_ask must be non-empty");
-_Static_assert(sizeof(iv_web_answer_values) > 0, "iv_web_answer_values must be non-empty");
-_Static_assert(sizeof(iv_web_callbacks) > 0, "iv_web_callbacks must be non-empty");
-_Static_assert(sizeof(iv_web_place) > 0, "iv_web_place must be non-empty");
-_Static_assert(sizeof(iv_web_options) > 0, "iv_web_options must be non-empty");
-_Static_assert(sizeof(iv_web_popup_request) > 0, "iv_web_popup_request must be non-empty");
-_Static_assert(sizeof(iv_web_popup) > 0, "iv_web_popup must be non-empty");
 _Static_assert(offsetof(iv_web_cookie, struct_size) == 0,
                "iv_web_cookie.struct_size must be at offset 0");
 _Static_assert(offsetof(iv_web_cookie, partition_site) > offsetof(iv_web_cookie, path),

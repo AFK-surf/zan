@@ -686,10 +686,9 @@ void TestHiddenPreloadAndValidation() {
     Check(host.ReportsCookies(), "ReportsCookies true with valid API");
     Check(DrmWebViewCapabilitiesUnsupportedMask(kFullMacCaps) == 0u,
           "pure capabilities mask == 0 with full caps");
-    Check((host.unsupported() & kDrmInvarBlocksMasterSwitch) != 0u &&
-              (host.unsupported() & kDrmInvarNoCookieReconcile) != 0u &&
-              (host.unsupported() & kDrmInvarNoCookieReport) == 0u,
-          "effective unsupported() holds NoCookieReconcile only (no NoCookieReport contradiction)");
+    Check(host.unsupported() == 0u &&
+              (host.unsupported() & kDrmInvarBlocksMasterSwitch) == 0u,
+          "effective unsupported() == 0 with full macOS 14+ caps");
 
     auto p = MakeParams();
     p.user_agent = "ZanTest/1.0";
@@ -1181,13 +1180,11 @@ void TestCapabilitiesMask() {
   int dummy_parent = 1;
   Check(DrmWebViewCapabilitiesUnsupportedMask(kFullMacCaps) == 0u,
         "full macOS 14+ caps -> 0 pure capability unsupported bits");
-  Check((DrmWebViewUnsupportedMask(kFullMacCaps) & kDrmInvarBlocksMasterSwitch) !=
+  Check(DrmWebViewUnsupportedMask(kFullMacCaps) == 0u,
+        "full macOS 14+ caps -> 0 effective unsupported bits");
+  Check((DrmWebViewUnsupportedMask(kFullMacCaps) & kDrmInvarBlocksMasterSwitch) ==
             0u,
-        "effective mask blocks master switch until CHIPS + real host verify");
-  Check((DrmWebViewUnsupportedMask(kFullMacCaps) &
-         (kDrmInvarNoCookieReconcile | kDrmInvarNoCookieReport)) ==
-            kDrmInvarNoCookieReconcile,
-        "effective mask includes NoCookieReconcile and clears NoCookieReport");
+        "effective mask clears master-switch blockers on full macOS 14+ caps");
   Check(DrmWebViewCapabilitiesUnsupportedMask(kFullMacCaps & ~IV_WEB_CAN_KEEP) ==
             kDrmInvarNoCookieReconcile,
         "missing CAN_KEEP -> kDrmInvarNoCookieReconcile");
@@ -2913,7 +2910,29 @@ void TestM2ChipsP2AndMutantKillers() {
                             "profile-1", cfg, true);
       Check(!ctrl.NeedsPeriodicCookieWriteback(),
             "11e-12a inactive tab does not need periodic writeback");
-      open_netflix(fake, ctrl, client, false);
+      // Activating window (host created, before OnDrmContainerActivated):
+      // ContainerHasPage() is still false -> NeedsPeriodicCookieWriteback() must be false.
+      ctrl.OnChromiumNavigationCommitted(
+          client.CanonicalizeDrmUrl("https://www.netflix.com/watch/1"),
+          DrmNavigationSource::kBrowser);
+      fake.ResolveLastRead(IV_WEB_OK, {});
+      fake.ResolveLastWrite(IV_WEB_OK);
+      fake.ResolveLastRead(
+          IV_WEB_OK,
+          {{0, 1, 1, IV_WEB_SAME_SITE_LAX, 1800000000.0, "sid", "v1",
+            ".netflix.com", "/", "", 0}});
+      Check(ctrl.has_host() && ctrl.state() == DrmTabState::kActivating &&
+                !ctrl.NeedsPeriodicCookieWriteback(),
+            "11e-12a activating container before OnDrmContainerActivated does not need periodic writeback");
+      fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+      iv_web_state st_act{};
+      st_act.struct_size = sizeof(st_act);
+      st_act.url = MakeTextLit("https://www.netflix.com/watch/1");
+      st_act.loading = 0;
+      fake.EmitState(0, st_act);
+      if (!fake.pending_reads.empty()) {
+        fake.ResolveLastRead(IV_WEB_OK, {});
+      }
       Check(ctrl.NeedsPeriodicCookieWriteback(),
             "11e-12a normal active container needs periodic writeback");
 

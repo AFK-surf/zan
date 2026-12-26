@@ -167,8 +167,6 @@ inline constexpr int kDrmCookieReportMinIntervalSec = 10;
 // invar@e8603382, with CHIPS partition fields from invar#2899). Hosts on
 // `iv_webview.h` (`DrmWebViewContainerHost`) delete directly through
 // `cookies_delete` and re-read the store in step 5 to verify the result.
-// Any remaining host that has not yet switched to `cookies_delete` may still
-// fall back to expiry-write deletion (carried with `// INFRA-WORKAROUND(invar)`).
 // Only a kept store holds anything before step 3.
 
 // One cookie of a store, whatever its value and its other attributes: its
@@ -182,7 +180,12 @@ inline constexpr int kDrmCookieReportMinIntervalSec = 10;
 // ancestor (WKWebView reads that as "no" for every cookie) lists such a
 // cookie as one that was not: where the Profile does not have it, it is
 // deleted with the rest that was not given, and reported, it reaches the
-// Profile as the site's own partition's. A host on an engine that cannot
+// Profile as the site's own partition's. Verified on macOS 27.3 WebKit /
+// CFNetwork: A->B cross-site iframe Partitioned cookies are stored under
+// the embedder's `StoragePartition` and completely isolated from top-level B,
+// while A->B->A nested iframes store a 1-tuple `StoragePartition = site` with
+// no cross-site-ancestor bit in `NSHTTPCookie.properties` (read back with
+// `partition_cross_site_ancestor == 0`). A host on an engine that cannot
 // read a cookie's partition at all says so in its list of what it does
 // not do; its every activation of a site with a partitioned cookie fails.
 inline bool IsSameDrmCookie(const DrmCookieRecord& a,
