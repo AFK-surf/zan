@@ -5189,7 +5189,3 @@ pub fn SidebarStore::submit_url_text(self : SidebarStore, raw : String) -> Unit 
   self.last_synced_url.v = raw
   (self.invoke)("navigate", json_obj_str("url", raw))
 }
-
-pub fn SidebarStore::submit_url(self : SidebarStore) -> Unit {
-  self.submit_url_text(self.url_field.text())
-}

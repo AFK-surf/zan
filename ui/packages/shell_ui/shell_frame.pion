@@ -39,26 +39,16 @@ pub let SHELL_TRAFFIC_LIGHT_INSET : Double = 80.0 // SP_80
 ///| `pion/cmd/app` to plug in live top strips, bottom docks, context menus, and badges.
 pub struct ShellHostHooks {
   pub on_address_bar_view : Option[(view::View) -> Unit]
-  pub on_omnibox_panel_view : Option[(view::View) -> Unit]
-  pub top_strip : Option[(view::View) -> Unit]
-  pub bottom_dock : Option[(view::View) -> Unit]
-  pub sidebar_filter_slot : Option[(view::View) -> Unit]
-  pub sidebar_folder_create_slot : Option[(view::View) -> Unit]
-  ///| Non-pressable state marks inside the Address Bar's own press box, after the host text (e.g. a page zoom
-  ///| that is not 100%): they show a state without taking any of the field's width away from its target.
-  pub address_inline_slot : Option[(view::View) -> Unit]
   ///| The address field's last action, on every page: it opens the host's site controls from the button given it
   ///| (`true` when the keys asked), and stays lit and in the field while `site_info_open` holds.
   pub on_site_info : Option[(view::View, Bool) -> Unit]
   pub site_info_open : Option[() -> Bool]
   ///| Copy URL in the sidebar's address field (shown while the sidebar is hovered, on a page with an address).
   pub on_copy_url : Option[() -> Unit]
-  pub on_nav_history : Option[(Int, Double) -> Unit]
   pub on_tab_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
   pub context_holds_button : Option[(view::NodeId) -> Bool]
   ///| A Favorite's menu asked for: its id, its tile view, the menu trigger event, and whether the keys asked (not a right click).
   pub on_favorite_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
-  pub on_tab_hover : Option[(String, Double, Bool) -> Unit]
   pub on_folder_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
   ///| The Space header row asked for its menu, by a secondary press or the keys on it (`Menu::by`): opens the host's
   ///| Space menu where it was asked.
@@ -85,21 +75,6 @@ pub struct ShellHostHooks {
   pub on_space_icon_menu : Option[(String, view::View, view::Menu, Bool) -> Unit]
   ///| The Spaces' icons in the foot dragged into another order. Without it they stay where they are.
   pub space_reorder : Option[ShellSpaceReorder]
-  pub on_tab_count_click : Option[() -> Unit]
-  pub hide_demo_export_pdf : Bool
-  pub peek_can_back : Option[() -> Bool]
-  pub peek_can_forward : Option[() -> Bool]
-  pub tab_search : Option[TabSearchProps]
-  pub body_overlays : Option[(view::View) -> Unit]
-  ///| Whether the page in a pane is loading (drawn as the load line along that card's top edge). Without it, the
-  ///| active pane's card shows `ShellModel::loading`.
-  pub pane_loading : Option[(PaneId) -> Bool]
-  ///| A download the page started, shown at the foot of the sidebar while it runs (and a moment after), pressing
-  ///| it opens Downloads.
-  pub downloads_activity : Option[() -> ShellDownloadActivity]
-  pub on_downloads_activity : Option[() -> Unit]
-  ///| Called with `true` when interactive sidebar/split divider drag starts and `false` on release.
-  pub on_interactive_resize : Option[(Bool) -> Unit]
   pub row_session : Option[(String) -> String]
   ///| Current session id to (stable row id, pinned, away from the recorded URL).
   pub tab_row_info : Option[(String) -> (String, Bool, Bool)]
@@ -168,35 +143,15 @@ pub struct ShellSpaceHeaderRename {
   pub below : Option[(view::View) -> Unit]
 }
 
-///| What the sidebar's download row shows.
-pub struct ShellDownloadActivity {
-  pub visible : Bool
-  ///| the file running (or the last one), and how many more run with it
-  pub name : String
-  pub more : Int
-  ///| 0...1, or below 0 while the size is not known (an indeterminate band)
-  pub progress : Double
-  pub done : Bool
-  pub failed : Bool
-}
-
 pub fn ShellHostHooks::empty() -> ShellHostHooks {
   ShellHostHooks::{
     on_address_bar_view: None,
-    on_omnibox_panel_view: None,
-    top_strip: None,
-    bottom_dock: None,
-    sidebar_filter_slot: None,
-    sidebar_folder_create_slot: None,
-    address_inline_slot: None,
     on_site_info: None,
     site_info_open: None,
     on_copy_url: None,
-    on_nav_history: None,
     on_tab_context: None,
     context_holds_button: None,
     on_favorite_context: None,
-    on_tab_hover: None,
     on_folder_context: None,
     on_space_header_menu: None,
     on_space_menu: None,
@@ -207,16 +162,6 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_list_blank_menu: None,
     on_space_icon_menu: None,
     space_reorder: None,
-    on_tab_count_click: None,
-    hide_demo_export_pdf: false,
-    peek_can_back: None,
-    peek_can_forward: None,
-    tab_search: None,
-    body_overlays: None,
-    downloads_activity: None,
-    on_downloads_activity: None,
-    on_interactive_resize: None,
-    pane_loading: None,
     row_session: None,
     tab_row_info: None,
     pinned_row: None,
@@ -343,16 +288,14 @@ pub fn shell_traffic_light_row_pad(leading_inset : Double, native_top : Double, 
   (caption_h - SHELL_TOP_ROW_H) / 2.0
 }
 
-///| Computes dynamic macOS traffic-light clearance (supports deterministic test/shot override).
+///| Computes dynamic macOS traffic-light clearance.
 ///| Always 0 on Windows and Linux, where window controls sit at the top-right instead.
 pub fn shell_traffic_light_inset(model : ShellModel) -> Double {
+  let _ = model
   if shell_platform_owns_window_keys() {
     return 0.0
   }
-  match model.window_inset_override {
-    Some(px) => if px > 0.0 { px } else { 0.0 }
-    None => if ui::window_inset_now() { SHELL_TRAFFIC_LIGHT_INSET } else { 0.0 }
-  }
+  if ui::window_inset_now() { SHELL_TRAFFIC_LIGHT_INSET } else { 0.0 }
 }
 
 ///| The active Space's icon ("" for none).
@@ -541,12 +484,6 @@ pub fn shell_middle_press() -> Bool {
   }
   false
 }
-
-///| The tab hover preview's dwell, shared by every tab row: what is pending (its owner and how to call it off), whose
-///| card is open, and when the last one closed (a card opened again within MO_TIP_WARM_MS opens at once).
-let tab_hover_pending : signals::Ref[(String, () -> Unit)] = signals::ref_new(("", fn() { }))
-let tab_hover_owner : signals::Ref[String] = signals::ref_new("")
-let tab_hover_gone_at : signals::Ref[Double] = signals::ref_new(-1.0e9)
 
 ///| One tab drag in the sidebar (Arc's way of organizing it): the held tab follows the pointer 1:1, lifted (scale
 ///| 1.02 and the selected row's shadow); a 2pt accent line shows where it lands between rows, a folder or the
@@ -2612,15 +2549,6 @@ fn tab_drop_pairs_with(model : ShellModel, id : String) -> Bool {
   }
 }
 
-///| Calls off a pending preview open (any row's, or only `owner`'s when given).
-fn tab_hover_call_off(owner~ : String = "") -> Unit {
-  let (who, stop) = tab_hover_pending.v
-  if who != "" && (owner == "" || owner == who) {
-    stop()
-    tab_hover_pending.v = ("", fn() { })
-  }
-}
-
 ///| Brings `row` into the sidebar list's sight at once (8pt clear of the edge) when it is out of it: a tab made active
 ///| from the keyboard (Ctrl+Tab, Cmd+1...9, the command bar) never leaves its highlight scrolled away. Nothing while the
 ///| person holds or flings the list; nothing for a row already in sight (a click).
@@ -3248,7 +3176,6 @@ fn tab_drag_gesture(
         Down =>
         if !dr.cancelled.v {
           dr.start.v = down_at.v
-          tab_hover_call_off()
           signals::start_batch()
           dr.ghost_from_tile.v = fav_of_key(id) != ""
           lifted()
@@ -3348,7 +3275,6 @@ fn tab_drag_pane(
         return
       }
       let (title, url) = signals::untracked(fn() { tab_title_url(model, told.id) })
-      tab_hover_call_off()
       signals::start_batch()
       dr.pane.v = true
       dr.cancelled.v = false
@@ -3722,8 +3648,6 @@ fn build_tab_row_by(
       guard close_id.v is Some(id) && slot.tree.view_of(id) is Some(control) else { return false }
       control.focus_shown() || (hooks is Some(h) && h.context_holds_button is Some(holds) && holds(id))
     }
-    let on_hover_change : signals::Ref[(Bool) -> Unit] = ui::ref_new(fn(_on : Bool) -> Unit { () })
-    let pointed_started : signals::Ref[Bool] = ui::ref_new(false)
     let close_arm = CloseArmLatch::new()
     slot.reacts(fn() { slot.pointed() || slot.pointed_in() }, fn(on : Bool) -> Unit {
       closable.set(on)
@@ -3731,11 +3655,6 @@ fn build_tab_row_by(
         close_arm.arm_after_paint(slot, close_id)
       } else {
         close_arm.disarm()
-      }
-      if pointed_started.v {
-        (on_hover_change.v)(on)
-      } else {
-        pointed_started.v = true
       }
     })
     // Selected wash and lift cross-fade with front-loaded onset over MO_TAB_ACTIVATE_MS so rapid tab switching
@@ -3879,67 +3798,6 @@ fn build_tab_row_by(
         (SP_0, hy * k)
       }
     }))
-    // The hover preview waits TAB_PREVIEW_DELAY_MS of rest on the row before it opens (reaching for a tab to click it,
-    // or crossing the list, never pops a card over the page); once one is open, or within MO_TIP_WARM_MS of one
-    // closing, the next opens at once. Leaving the row, or pressing it, closes it at once.
-    let hover_cb : Option[(String, Double, Bool) -> Unit] = match hooks {
-      Some(h) => h.on_tab_hover
-      None => None
-    }
-    let preview_close = fn() -> Unit {
-      let id = item_untracked().id
-      tab_hover_call_off(owner=id)
-      if tab_hover_owner.v == id {
-        tab_hover_owner.v = ""
-        tab_hover_gone_at.v = slot.cause_at()
-        match hover_cb {
-          Some(cb) => {
-            let (_, sy, _, _) = slot.placed_window_now()
-            cb(id, sy, false)
-          }
-          None => ()
-        }
-      }
-    }
-    match hover_cb {
-      Some(cb) => {
-        let open_now = fn() -> Unit {
-          let id = item_untracked().id
-          tab_hover_owner.v = id
-          let (_, sy, _, _) = slot.placed_window_now()
-          cb(id, sy, true)
-        }
-        on_hover_change.v = fn(entered : Bool) -> Unit {
-          if entered {
-            tab_hover_call_off()
-            let since = slot.cause_at() - tab_hover_gone_at.v
-            let warm = tab_hover_owner.v != "" || (since >= 0.0 && since < MO_TIP_WARM_MS)
-            if warm {
-              open_now()
-            } else {
-              let stop = slot.at_moment(slot.cause_at() + TAB_PREVIEW_DELAY_MS, fn() {
-                tab_hover_pending.v = ("", fn() { })
-                if slot.pointed() || slot.pointed_in() {
-                  open_now()
-                }
-              })
-              tab_hover_pending.v = (item_untracked().id, stop)
-            }
-          } else {
-            preview_close()
-          }
-        }
-        let _ = slot.owns(fn() {
-          let id = item_untracked().id
-          tab_hover_call_off(owner=id)
-          if tab_hover_owner.v == id {
-            tab_hover_owner.v = ""
-            tab_hover_gone_at.v = -1.0e9
-          }
-        })
-      }
-      None => ()
-    }
     // A switch from the keyboard to a row out of sight brings it into sight (after the switch is laid out); so does a
     // row made active after the list is built (Cmd+T adding a new tab at the foot of a long list). Rows built with
     // the list keep the list where it was kept.
@@ -4094,17 +3952,13 @@ fn build_tab_row_by(
       slot,
       tab_title,
       fn(_e) -> Unit {
-        preview_close()
         shell_row_pressed(model, emit, hooks, dr, item_untracked().id, (row_mods.v)())
       },
       fn(btn_v : view::View, btn : headless::Button) -> Unit {
         row_mods.v = shell_row_press_mods(btn_v)
-        // (a press lifts to the row wash and closes any hover preview at once)
+        // (a press lifts to the row wash)
         btn_v.reacts(fn() { btn.pressed() }, fn(p : Bool) -> Unit {
           pressed.set(p)
-          if p {
-            preview_close()
-          }
         }, at_start=false)
         // The keyboard ring goes round the visible row (the slot), concentric with its SP_8 corner.
         shell_focus_ring(slot, fn() { btn.focus_shown() }, SP_8)
@@ -4149,7 +4003,6 @@ fn build_tab_row_by(
               }
             },
             lifted=fn() {
-              preview_close()
               // (a drag moves the one tab held: a selection left standing would say the others go with it)
               shell_selection_end(hooks)
               let (_, _, _, sh) = slot.laid_window_now()
@@ -4271,7 +4124,6 @@ fn build_tab_row_by(
           at,
           fn() { "Back to Pinned URL: " + tab_title() },
           fn(_e) -> Unit {
-            preview_close()
             (p.go_home)(item_untracked().id)
           },
           fn(b : view::View, btn : headless::Button) -> Unit {
@@ -4303,7 +4155,6 @@ fn build_tab_row_by(
         au_wrap,
         fn() { (if item_by().muted { "Unmute " } else { "Mute " }) + tab_title() },
         fn(_e) -> Unit {
-          preview_close()
           emit(ShellIntent::ToggleTabMute(item_untracked().id))
         },
         fn(ab : view::View, btn : headless::Button) -> Unit {
@@ -4365,7 +4216,6 @@ fn build_tab_row_by(
         fn(_e) -> Unit {
           if !armed_at_down.v {
             armed_at_down.v = true
-            preview_close()
             shell_row_pressed(model, emit, hooks, dr, item_untracked().id, (close_mods.v)())
             return
           }
@@ -6276,13 +6126,6 @@ fn build_address_capsule(
             shell_fade_overflow(tw, words)
           })
         })
-        match hooks {
-          Some(h) => match h.address_inline_slot {
-            Some(cb) => cb(btn_v)
-            None => ()
-          }
-          None => ()
-        }
       },
     )
     cap.show(fn() { revealed() || controls_open() || cap.focus_within() }, fn(acts : view::View) -> Unit {
@@ -6623,21 +6466,6 @@ fn build_sidebar_contents(
     }
   }
 
-  // Optional inline Tab Filter & Folder Creator slots (mounted when provided by production host)
-  match hooks {
-    Some(h) => {
-      match h.sidebar_filter_slot {
-        Some(cb) => cb(sb)
-        None => ()
-      }
-      match h.sidebar_folder_create_slot {
-        Some(cb) => cb(sb)
-        None => ()
-      }
-    }
-    None => ()
-  }
-
   // 2. Essentials (Zen's `.zen-essentials-container`): the columns Zen's grid takes (`shell_essentials_cols`), each
   //    tile 46pt tall with 8pt corners, 8pt apart (Zen's 4pt gap and each tile's 2pt margin: here 4pt round each).
   // (none in a private window: Arc's Incognito keeps no Favorites)
@@ -6823,37 +6651,6 @@ fn build_sidebar_contents(
               }))
               .shadow_outside(view::Live::Is(true))
             })
-            // Arc-style floating top-right Peek indicator badge when a Peek sheet is open over this active Favorite.
-            tile.show(
-              fn() { fav_sig.get().active && (model.page().layout is PageLayout::Peek) },
-              leave=MO_POP_OUT_MS,
-              fn(badge : view::View) -> Unit {
-                let rev = shell_popover_reveal(badge, true)
-                rev.grows(badge, ox=0.5, oy=0.5)
-                let _ = badge
-                .over_at(view::Live::Is((None, Some(0.0 - SP_4), Some(0.0 - SP_4), None)))
-                .width(view::Live::Is(Some(SP_16 + SP_2)))
-                .height(view::Live::Is(Some(SP_16 + SP_2)))
-                .radius(view::Live::Is(SP_6))
-                .padding(view::Live::Is((SP_2, SP_2, SP_2, SP_2)))
-                .center()
-                .points(view::Live::Is(false))
-                .ground(view::Live::By(fn() { if model.dark() { 0x3E3E46FFL } else { 0xFFFFFFFFL } }))
-                .edge(view::Live::By(fn() {
-                  (lg::hairline_w, if model.dark() { 0xFFFFFF38L } else { 0x00000014L })
-                }))
-                .shadow(view::Live::By(fn() {
-                  if model.dark() { (1.5, 1.0, 0x00000058L) } else { (1.5, 1.0, 0x00000022L) }
-                }))
-                .shadow_outside(view::Live::Is(true))
-                let _ = badge.box(fn(inner : view::View) -> Unit {
-                  let _ = inner
-                  .fill()
-                  .radius(view::Live::Is(SP_4))
-                  .ground(view::Live::By(fn() { if model.dark() { 0x7A7A82FFL } else { 0xE5E5EAFFL } }))
-                })
-              },
-            )
             let _ = tile
             .on_menu(fn(m : view::Menu) -> Unit {
               match hooks {
@@ -8636,15 +8433,9 @@ pub fn build_omnibox_palette(
             deep=!anchored,
             dark_by=model.dark,
             outer=fn(glass : view::View) -> Unit {
+              let _ = hooks
               omni_panel_ref.v = Some(glass)
               omni_wrap_ref.v = Some(glass)
-              match hooks {
-                Some(h) => match h.on_omnibox_panel_view {
-                  Some(cb) => cb(glass)
-                  None => ()
-                }
-                None => ()
-              }
               let _ = glass
               .points(view::Live::Is(true))
               .says(view::Live::Is(Some(view::said(view::Role::Region, label="Omnibox Suggestions"))))

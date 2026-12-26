@@ -270,17 +270,6 @@ pub fn shell_frame_divider(dark : Bool) -> Int64 {
   if dark { 0xFFFFFF29L } else { 0x00000024L }
 }
 
-///| Arc-style soft luminous Space-accent border ring for the active Favorite tile.
-pub fn shell_favorite_active_ring(accent : Int64, dark : Bool) -> Int64 {
-  let clean = (accent & 0xFFFFFF00L) | 0xFFL
-  let tinted = if dark {
-    shell_mix(clean, 0x8CC8FFFFL, 0.30)
-  } else {
-    shell_mix(clean, 0x6EB6FFFFL, 0.28)
-  }
-  lg::alpha(tinted, if dark { 0.72 } else { 0.82 })
-}
-
 ///| How many Essentials a row holds: Zen's grid (`repeat(auto-fit, minmax(max(23.7%, 50px), 1fr))`, with the tracks
 ///| its `data-hack-type` sets for 2, 4, 5, 6 and 9 tiles) for `n` tiles in `w` (the sidebar less its 6pt sides);
 ///| tracks left empty fold away, so fewer tiles than fit share the row.
@@ -469,11 +458,6 @@ pub fn shell_site_monogram(host : String) -> String {
 ///| Corner radius of a tile of edge `size` (a quarter of the edge, snapped to the spacing scale).
 pub fn shell_tile_radius(size : Double) -> Double {
   if size <= SP_16 { SP_4 } else if size <= SP_24 { SP_6 } else if size <= SP_32 { SP_8 } else { SP_12 }
-}
-
-///| Glyph size drawn inside a tile of edge `size`.
-pub fn shell_tile_glyph(size : Double) -> Double {
-  if size <= SP_20 { IC_SM } else if size <= SP_32 { IC_MD } else { IC_LG }
 }
 
 ///| Monogram letter size inside a tile of edge `size`.
@@ -789,8 +773,6 @@ pub let MO_PRESS_SINK : Double = 0.03
 pub let MO_ROW_PRESS_SINK : Double = 0.015
 ///| How long after a hover card closes the next one still opens at once (no fade: "instant after the first").
 pub let MO_TIP_WARM_MS : Double = 400.0
-///| How long the pointer rests on a tab row before its hover preview opens (the first one; warm ones open at once).
-pub let TAB_PREVIEW_DELAY_MS : Double = 500.0
 ///| Anchored popovers, menus (the More menu, bookmarks overflow, context menus), toasts and the capture sheet.
 pub let MO_POP_MS : Double = 125.0
 pub let MO_POP_OUT_MS : Double = 90.0
@@ -1043,11 +1025,6 @@ pub fn ShellReveal::grows(self : ShellReveal, n : view::View, ox~ : Double = 0.5
   let _ = n
   .alpha(view::Live::By(fn() { self.shown_on(n) }))
   .scale(view::Live::By(fn() { self.scale_on(n) }), about=view::Pivot::At(ox, oy))
-}
-
-///| Grows `n` about `(ox, oy)` without fading it (the fade is on an ancestor that also holds the scrim).
-pub fn ShellReveal::grows_only(self : ShellReveal, n : view::View, ox~ : Double = 0.5, oy~ : Double = 0.5) -> Unit {
-  let _ = n.scale(view::Live::By(fn() { self.scale_on(n) }), about=view::Pivot::At(ox, oy))
 }
 
 ///| The presence every modal dialog uses: crisp ease-out scale 0.98 -> 1 over MO_KEY_MS (100ms) with
@@ -1378,41 +1355,6 @@ pub fn shell_popover_shadow(dark : Bool, room~ : Double = 100.0) -> (Double, Dou
   (target_sigma * t, target_dy * t, clamped_a.to_int64())
 }
 
-///| Unified hairline border and room-aware soft shadow for floating popovers, menus, and pickers.
-pub fn shell_popover_rim(
-  v : view::View,
-  rests : () -> (Double, Double),
-  dark_by? : () -> Bool,
-  enters? : () -> (Double, Double, Double),
-) -> view::View {
-  let eff_dark = match dark_by {
-    Some(f) => f
-    None => fn() { lg::is_dark_in(v) }
-  }
-  v
-  .edge(view::Live::By(fn() { (0.5, shell_popover_edge_color(eff_dark())) }))
-  .shadow(view::Live::By(fn() {
-    let room = match v.laid_size_told() {
-      Some((w, h)) => {
-        let (x, y) = rests()
-        let (ww, wh) = (v.window_w(), v.window_h())
-        let rest = shell_window_room(x, y, w, h, ww, wh)
-        match enters {
-          Some(f) => {
-            let (dx, dy, s) = f()
-            let drawn = shell_window_room(x + dx + (1.0 - s) * w / 2.0, y + dy + (1.0 - s) * h / 2.0, w * s, h * s, ww, wh)
-            dmath::min(rest, drawn)
-          }
-          None => rest
-        }
-      }
-      None => 0.0
-    }
-    shell_popover_shadow(eff_dark(), room=room)
-  }))
-  .shadow_outside(view::Live::Is(true))
-}
-
 ///| Unified shadow for large centered floating dialogs/palettes (`shell_float_rim`, Arc Import).
 ///| At full room: (sigma=12.0, dy=4.0, light=0x00000026 / dark=0x0000008C).
 ///| When `room` constrains `sigma < SP_12`, `dy` scales proportionally with `sigma / SP_12` and alpha softens
@@ -1512,11 +1454,6 @@ pub fn shell_float_rim(
 ///| Crisp 1pt border for grouped content cards sitting inside popovers/panels so white cards stay sharp.
 pub fn shell_card_rim(v : view::View) -> view::View {
   v.edge(view::Live::By(fn() { (1.0, if lg::is_dark_in(v) { 0xFFFFFF22L } else { 0x00000020L }) }))
-}
-
-///| Crisp 1pt hairline divider ink across menus, popovers, and grouped cards.
-pub fn shell_divider_color_for(dark : Bool) -> Int64 {
-  if dark { 0xFFFFFF22L } else { 0x0000001CL }
 }
 
 ///| Edge-to-edge full-bleed 1pt divider (zero horizontal gap at either end).
@@ -1677,13 +1614,6 @@ pub fn shell_follow(
     let p = way.shown(v)
     if p >= 1.0 { value() } else { from.v + (to.v - from.v) * p }
   }
-}
-
-/// Animate a layout height when a toolbar row wraps or unwraps.
-pub fn shell_animated_height(node : view::View, target : () -> Double) -> () -> Double {
-  let height = motion::NodeWay::new(signals::untracked(target))
-  node.reacts(target, fn(h) { shell_go(height, node, h, MO_KEY_MS) }, at_start=false)
-  fn() { height.shown(node) }
 }
 
 ///| A box's ground as a linear gradient from `from` to `to` (RRGGBBAA) at `angle` degrees (CSS's: 90 left to right,
