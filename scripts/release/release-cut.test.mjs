@@ -2385,6 +2385,13 @@ describe("release-cut cut-hosts", () => {
       assert.equal(a[a.indexOf("--reuse-disk") + 1], "zan-win-rel-0-5-14-1700000901-boot");
       assert.match(reuse.result.artifacts["win32-x64"].keptDisk.destroy, / --reuse-disk zan-win-rel-0-5-14-1700000901-boot$/);
 
+      // Custom --win-config with --keep-win-disk also propagates --config into keptDisk.destroy.
+      const customWinCfgPath = path.join(fx.tmp, "custom-keep-win.json");
+      fs.copyFileSync(path.join(fx.repo, "engine", "gcp", "win-release.json"), customWinCfgPath);
+      const keptWithCfg = await cut({ opts: { keepWinDisk: true, winConfig: customWinCfgPath }, now: 1700000906, disks: ["zan-win-rel-0-5-14-1700000906-boot"] });
+      assert.equal(keptWithCfg.error, undefined);
+      assert.ok(keptWithCfg.result.artifacts["win32-x64"].keptDisk.destroy.includes(` --config ${path.resolve(customWinCfgPath)}`));
+
       const alone = await cut({ opts: { reuseWinDisk: "zan-win-x-boot" }, now: 1700000905, disks: [] });
       assert.match(alone.error.message, /Refusing --reuse-win-disk without --keep-win-disk/);
       assert.equal(alone.seen.winArgs.length, 0);
@@ -4455,5 +4462,90 @@ describe("release-cut 0.5.30 guardrails (freeze allow suffix, remote origin/main
     assert.equal(res.revokedAccount, "operator@example.com");
     assert.equal(dispatched.length, 1);
     assert.deepEqual(revoked, ["operator@example.com"]);
+  });
+
+  it("cut-hosts parses and forwards --no-spot, --machine-types, and --win-config to gcp-win-release.mjs (including cleanup)", async () => {
+    const parsed = parseCliArgs([
+      "cut-hosts", "--version", "0.5.30", "--platform", "win32-x64",
+      "--no-spot", "--machine-types", "c2d-highcpu-56,c2d-highcpu-32", "--win-config", "/tmp/custom-win.json",
+    ]);
+    assert.equal(parsed.opts.noSpot, true);
+    assert.equal(parsed.opts.machineTypes, "c2d-highcpu-56,c2d-highcpu-32");
+    assert.equal(parsed.opts.winConfig, "/tmp/custom-win.json");
+
+    const fx = createFixtureRepo({ driftMode: "win-only" });
+    try {
+      const customCfgPath = path.join(fx.tmp, "custom-win-release.json");
+      const baseCfg = JSON.parse(fs.readFileSync(path.join(fx.repo, "engine", "gcp", "win-release.json"), "utf8"));
+      baseCfg.zone = "us-central1-a";
+      fs.writeFileSync(customCfgPath, JSON.stringify(baseCfg, null, 2));
+
+      const seenWinCalls = [];
+      const mockRun = (cmd, args, opts) => {
+        if (cmd === "git") {
+          if (args.includes("ls-remote")) return `${fx.headSha}\trefs/heads/main\n`;
+          return execFileSync(cmd, args, { encoding: "utf8", ...opts, env: { ...process.env, ...opts?.env, PATH: process.env.PATH } });
+        }
+        if (cmd === "gcloud" && args[0] === "config" && args[1] === "list") {
+          return JSON.stringify({ core: { account: "dev@example.com" }, auth: {} });
+        }
+        if (cmd === "gcloud" && args[0] === "auth" && args[1] === "list") {
+          return JSON.stringify([{ account: "dev@example.com", status: "ACTIVE" }]);
+        }
+        if (cmd === "gcloud" && args[0] === "auth" && args[1] === "print-access-token") {
+          return "ya29.test-access-token\n";
+        }
+        if (cmd === "gh") return JSON.stringify({ data: { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [] } } } });
+        return "";
+      };
+      const mockRunAsync = async (cmd, args) => {
+        if (String(args[0] || "").endsWith("gcp-win-release.mjs")) {
+          seenWinCalls.push(args);
+          if (!args.includes("--cleanup")) throw new Error("simulated gcp failure");
+          return "";
+        }
+        return "";
+      };
+
+      await assert.rejects(
+        () =>
+          runCutHosts(
+            {
+              repo: fx.repo,
+              version: "0.5.30",
+              platform: "win32-x64",
+              outDir: path.join(fx.tmp, "out"),
+              noSpot: true,
+              machineTypes: "c2d-highcpu-56,c2d-highcpu-32",
+              winConfig: customCfgPath,
+              skipFreeze: true,
+              allowOpenEnginePrs: "unit-test",
+              externalGithubCoordination: true,
+            },
+            {
+              run: mockRun,
+              runAsync: mockRunAsync,
+              getFreeBytes: () => 200 * 1024 ** 3,
+              env: { ...process.env, CLOUDFLARE_ACCOUNT_ID: "acct", ZAN_ENGINE_CF_API_TOKEN: "tok", PIONC: "/bin/sh" },
+              isExecutable: () => true,
+              fetchImpl: async (url) =>
+                String(url).includes("darwin-arm64")
+                  ? { status: 200, ok: true, headers: new Map([["content-length", "1000"]]) }
+                  : { status: 404, ok: false, headers: new Map() },
+            },
+          ),
+        /simulated gcp failure/,
+      );
+
+      assert.equal(seenWinCalls.length, 2, "expected build call + cleanup call");
+      const [buildArgs, cleanupArgs] = seenWinCalls;
+      assert.ok(buildArgs.includes("--no-spot"));
+      assert.equal(buildArgs[buildArgs.indexOf("--machine-types") + 1], "c2d-highcpu-56,c2d-highcpu-32");
+      assert.equal(buildArgs[buildArgs.indexOf("--config") + 1], path.resolve(customCfgPath));
+      assert.ok(cleanupArgs.includes("--cleanup"));
+      assert.equal(cleanupArgs[cleanupArgs.indexOf("--config") + 1], path.resolve(customCfgPath));
+    } finally {
+      fx.cleanup();
+    }
   });
 });

@@ -410,7 +410,12 @@ test("runWinRelease exits poll loop immediately when Spot VM returns NOT_FOUND a
         createInstanceArgs = args;
         return "";
       }
-      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") {
+        if (args.includes("--zone=us-central1-c")) return "READY\n";
+        const err = new Error("not found");
+        err.stderr = "ERROR: (gcloud.compute.disks.describe) The resource was not found";
+        throw err;
+      }
       if (args[0] === "compute" && args[1] === "instances" && args[2] === "describe") {
         describeCalls++;
         const err = new Error("Command failed");
@@ -490,7 +495,12 @@ test("--keep-disk-on-failure preserves boot disk on failure (while deleting VM, 
       if (args[0] === "compute" && args[1] === "routers" && (args[2] === "describe" || args[3] === "describe")) {
         throw new Error("not found");
       }
-      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") {
+        if (args.includes("--zone=us-central1-c")) return "READY\n";
+        const err = new Error("not found");
+        err.stderr = "ERROR: (gcloud.compute.disks.describe) The resource was not found";
+        throw err;
+      }
       if (args[0] === "storage" && args[1] === "ls") return "gs://bucket/RESULT.json\n";
       if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/RESULT.json")) {
         fs.writeFileSync(
@@ -564,7 +574,12 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     if (cmd === "unzip") return execFileSync(cmd, args, runOpts);
     if (cmd === "gcloud") {
       okGcloudCalls.push(args);
-      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") {
+        if (args.includes("--zone=us-central1-c")) return "READY\n";
+        const err = new Error("not found");
+        err.stderr = "ERROR: (gcloud.compute.disks.describe) The resource was not found";
+        throw err;
+      }
       if (args[0] === "storage" && args[1] === "ls") return "gs://bucket/RESULT.json\n";
       if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/RESULT.json")) {
         fs.writeFileSync(
@@ -680,7 +695,12 @@ test("--reuse-disk skips disks create, attaches reused disk to Spot VM, and --cl
     if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
     if (cmd === "gcloud") {
       gcloudCalls.push(args);
-      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") {
+        if (args.includes("--zone=us-central1-c")) return "READY\n";
+        const err = new Error("not found");
+        err.stderr = "ERROR: (gcloud.compute.disks.describe) The resource was not found";
+        throw err;
+      }
       if (args[0] === "compute" && args[1] === "instances" && args[2] === "describe") {
         const err = new Error("not found");
         err.stderr = "NOT_FOUND";
@@ -811,7 +831,12 @@ test("--reuse-disk without --keep-disk-on-failure preserves disk on describe/sto
           if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
           if (cmd === "gcloud") {
             stockCalls.push(args);
-            if (args[1] === "disks" && args[2] === "describe") return "READY\n";
+            if (args[1] === "disks" && args[2] === "describe") {
+              if (args.includes("--zone=us-central1-c")) return "READY\n";
+              const err = new Error("not found");
+              err.stderr = "ERROR: (gcloud.compute.disks.describe) The resource was not found";
+              throw err;
+            }
             if (args[1] === "instances" && args[2] === "create") throw new Error("ZONE_RESOURCE_POOL_EXHAUSTED");
             return "";
           }
@@ -1127,7 +1152,12 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
       return `${"a".repeat(64)}\n`;
     }
     if (cmd === "gcloud") {
-      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[0] === "compute" && args[1] === "disks" && args[2] === "describe") {
+        if (args.includes("--zone=us-central1-c")) return "READY\n";
+        const err = new Error("not found");
+        err.stderr = "ERROR: (gcloud.compute.disks.describe) The resource was not found";
+        throw err;
+      }
       if (args[0] === "storage" && args[1] === "ls") return "gs://bucket/ok\n";
       if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/RESULT.json")) {
         fs.writeFileSync(
@@ -1606,4 +1636,341 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
   assert.equal(snapFailRes.snippet.sha256, sampleSha);
   assert.equal(events.includes("disks:delete"), false, "boot disk must be preserved when snapshot creation fails");
   assert.ok(failLogs.join("\n").includes("zan-win-cold-snapfail-1-boot"), "logs must include preserved boot disk name");
+});
+
+test("cross-zone retry deletes disk in exhausted zone, succeeds in fallback zone, preserves raw gcloud errors, and keeps fallback zone on --keep-disk", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-zone-retry-"));
+  const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD^{commit}"], { encoding: "utf8" }).trim();
+  const sampleZip = path.join(tmp, "sample-host.zip");
+  const sampleDir = path.join(tmp, "sample-tree");
+  fs.mkdirSync(sampleDir, { recursive: true });
+  for (const name of ["chrome.exe", "chrome.dll", "chrome_elf.dll", "icudtl.dat", "resources.pak", "snapshot_blob.bin"]) {
+    fs.writeFileSync(path.join(sampleDir, name), `dummy-${name}`);
+  }
+  const chromiumVersion = fs.readFileSync(path.join(repoDir, "engine", "VERSION"), "utf8").trim();
+  fs.writeFileSync(path.join(sampleDir, `${chromiumVersion}.manifest`), "<assembly/>");
+  execFileSync("zip", ["-q", "-r", sampleZip, "."], { cwd: sampleDir });
+  const sampleBytes = fs.statSync(sampleZip).size;
+  const sampleSha = execFileSync("shasum", ["-a", "256", sampleZip], { encoding: "utf8" }).trim().split(/\s+/)[0];
+
+  // 1) --zones and config fallbackZones reject cross-region zones.
+  assert.throws(
+    () => parseReleaseArgs(["--zones", "us-east1-b"], { repoDir }),
+    /Invalid --zones: us-east1-b/,
+  );
+  const badCfgPath = path.join(tmp, "bad-fallback-zones.json");
+  const baseCfg = JSON.parse(fs.readFileSync(path.join(repoDir, "engine", "gcp", "win-release.json"), "utf8"));
+  fs.writeFileSync(badCfgPath, JSON.stringify({ ...baseCfg, fallbackZones: ["us-east1-b"] }, null, 2));
+  assert.throws(
+    () => loadReleaseConfig(repoDir, badCfgPath),
+    /Invalid "fallbackZones"/,
+  );
+
+  // 2) Zone 1 (us-central1-c) stockout on all machine types -> deletes disk in us-central1-c -> succeeds in us-central1-a -> cleans up in us-central1-a.
+  const opts = parseReleaseArgs(
+    [
+      "--ref", "HEAD", "--run-id", "zone-retry-ok", "--out-dir", path.join(tmp, "out-ok"),
+      "--zones", "us-central1-c,us-central1-a", "--machine-types", "c2d-highcpu-56,c2d-highcpu-32",
+    ],
+    { repoDir },
+  );
+  const zoneEvents = [];
+  const makeRun = ({ failAllZones = false, runId = opts.runId } = {}) => (cmd, args, runOpts) => {
+    if (cmd === "git" && args.includes("--porcelain")) return "";
+    if (cmd === "git" && (args.includes("ls-tree") || args.includes("show"))) return execFileSync(cmd, args, runOpts);
+    if (cmd === "git" && args.includes("rev-parse")) {
+      if (args.includes("HEAD^{commit}")) return `${headSha}\n`;
+      return execFileSync(cmd, args, runOpts);
+    }
+    if (cmd === "git" && args.includes("archive")) {
+      fs.writeFileSync(args[args.indexOf("-o") + 1], "fake-tar-gz");
+      return "";
+    }
+    if (cmd === "bash" && args[0] === "-n") return execFileSync(cmd, args, runOpts);
+    if (cmd === "unzip") return execFileSync(cmd, args, runOpts);
+    if (path.basename(String(cmd)) === "pionc") return "";
+    if (cmd.endsWith("zan-release-tool")) return `${"b".repeat(64)}\n`;
+    if (cmd === "gcloud") {
+      const zArg = args.find((a) => a.startsWith("--zone=")) || "";
+      if (args[1] === "disks" && args[2] === "create") {
+        zoneEvents.push(`disks:create:${zArg}`);
+        return "";
+      }
+      if (args[1] === "disks" && args[2] === "describe") return "READY\n";
+      if (args[1] === "disks" && args[2] === "delete") {
+        zoneEvents.push(`disks:delete:${zArg}`);
+        return "";
+      }
+      if (args[1] === "instances" && args[2] === "create") {
+        const mArg = args.find((a) => a.startsWith("--machine-type=")) || "";
+        zoneEvents.push(`instances:create:${zArg}:${mArg}`);
+        if (failAllZones || zArg === "--zone=us-central1-c") {
+          const err = new Error("Command failed");
+          err.stderr = "ERROR: (gcloud.compute.instances.create) Could not fetch resource: ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS (state:STOCKOUT)";
+          throw err;
+        }
+        return "";
+      }
+      if (args[1] === "instances" && args[2] === "delete") {
+        zoneEvents.push(`instances:delete:${zArg}`);
+        return "";
+      }
+      if (args[0] === "storage" && args[1] === "ls") return "gs://bucket/RESULT.json\n";
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/RESULT.json")) {
+        fs.writeFileSync(
+          args[3],
+          JSON.stringify({ runId, ok: true, hostSha256: sampleSha, hostBytes: sampleBytes }),
+        );
+        return "";
+      }
+      if (args[0] === "storage" && args[1] === "cp" && args[2].endsWith("/host.zip")) {
+        fs.copyFileSync(sampleZip, args[3]);
+        return "";
+      }
+      return "";
+    }
+    return "";
+  };
+
+  const res = await runWinRelease(opts, { run: makeRun(), log: () => {}, sleep: () => {}, env: testPioncEnv });
+  assert.equal(res.snippet.sha256, sampleSha);
+  assert.deepEqual(zoneEvents, [
+    "disks:create:--zone=us-central1-c",
+    "instances:create:--zone=us-central1-c:--machine-type=c2d-highcpu-56",
+    "instances:create:--zone=us-central1-c:--machine-type=c2d-highcpu-32",
+    "disks:delete:--zone=us-central1-c",
+    "disks:create:--zone=us-central1-a",
+    "instances:create:--zone=us-central1-a:--machine-type=c2d-highcpu-56",
+    "instances:delete:--zone=us-central1-a",
+    "disks:delete:--zone=us-central1-a",
+  ]);
+
+  // 3) --keep-disk succeeding in fallback zone records the actual zone in gcloud delete command without forcing --zones in reuse command,
+  //    and --reuse-disk without --zones auto-locates the disk in fallback zone us-central1-a (and errors on 0 or >1 matches).
+  zoneEvents.length = 0;
+  const keepLogs = [];
+  const keepOpts = parseReleaseArgs(
+    [
+      "--ref", "HEAD", "--run-id", "zone-retry-keep", "--out-dir", path.join(tmp, "out-keep"),
+      "--machine-types", "c2d-highcpu-56", "--keep-disk",
+    ],
+    { repoDir },
+  );
+  await runWinRelease(keepOpts, { run: makeRun({ runId: "zone-retry-keep" }), log: (m) => keepLogs.push(m), sleep: () => {}, env: testPioncEnv });
+  const keepLogText = keepLogs.join("\n");
+  assert.match(keepLogText, /reuse: node engine\/scripts\/gcp-win-release\.mjs .*--reuse-disk zan-win-zone-retry-keep-boot/);
+  assert.equal(keepLogText.includes("--zones us-central1-a"), false, "reuse command should not force --zones when --reuse-disk auto-probes candidate zones");
+  assert.match(keepLogText, /gcloud: gcloud compute disks delete zan-win-zone-retry-keep-boot --zone=us-central1-a/);
+
+  const reuseEvents = [];
+  const makeReuseRun = ({ presentZones, runId }) => (cmd, args, runOpts) => {
+    if (cmd === "gcloud" && args[1] === "disks" && args[2] === "describe") {
+      const zArg = args.find((a) => a.startsWith("--zone=")) || "";
+      const z = zArg.replace("--zone=", "");
+      reuseEvents.push(`disks:describe:${z}`);
+      if (presentZones.includes(z)) return "READY\n";
+      const err = new Error("not found");
+      err.stderr = `ERROR: (gcloud.compute.disks.describe) The resource '${args[3]}' was not found`;
+      throw err;
+    }
+    if (cmd === "gcloud" && args[1] === "instances" && args[2] === "create") {
+      const zArg = args.find((a) => a.startsWith("--zone=")) || "";
+      reuseEvents.push(`instances:create:${zArg}`);
+      return "";
+    }
+    return makeRun({ runId })(cmd, args, runOpts);
+  };
+  const reuseOkOpts = parseReleaseArgs(
+    [
+      "--ref", "HEAD", "--run-id", "reuse-fallback-ok", "--out-dir", path.join(tmp, "out-reuse-ok"),
+      "--reuse-disk", "zan-win-zone-retry-keep-boot",
+    ],
+    { repoDir },
+  );
+  const reuseRes = await runWinRelease(reuseOkOpts, {
+    run: makeReuseRun({ presentZones: ["us-central1-a"], runId: "reuse-fallback-ok" }),
+    log: () => {},
+    sleep: () => {},
+    env: testPioncEnv,
+  });
+  assert.equal(reuseRes.snippet.sha256, sampleSha);
+  assert.ok(reuseEvents.includes("instances:create:--zone=us-central1-a"), "reused disk must boot VM in auto-discovered fallback zone");
+
+  const reuseZeroOpts = parseReleaseArgs(
+    [
+      "--ref", "HEAD", "--run-id", "reuse-fallback-zero", "--out-dir", path.join(tmp, "out-reuse-zero"),
+      "--reuse-disk", "zan-win-missing-boot",
+    ],
+    { repoDir },
+  );
+  await assert.rejects(
+    () => runWinRelease(reuseZeroOpts, {
+      run: makeReuseRun({ presentZones: [], runId: "reuse-fallback-zero" }),
+      log: () => {},
+      sleep: () => {},
+      env: testPioncEnv,
+    }),
+    /Reused boot disk zan-win-missing-boot not found in any candidate zone/,
+  );
+
+  const reuseMultiOpts = parseReleaseArgs(
+    [
+      "--ref", "HEAD", "--run-id", "reuse-fallback-multi", "--out-dir", path.join(tmp, "out-reuse-multi"),
+      "--reuse-disk", "zan-win-dup-boot",
+    ],
+    { repoDir },
+  );
+  await assert.rejects(
+    () => runWinRelease(reuseMultiOpts, {
+      run: makeReuseRun({ presentZones: ["us-central1-c", "us-central1-a"], runId: "reuse-fallback-multi" }),
+      log: () => {},
+      sleep: () => {},
+      env: testPioncEnv,
+    }),
+    /found in multiple candidate zones \(us-central1-c, us-central1-a\)/,
+  );
+
+  // 4) Non-stockout error (realistic 2-line PERMISSION_DENIED) preserves second-line reason and fails fast after zone 1 without creating disk in zone 2.
+  zoneEvents.length = 0;
+  const permOpts = parseReleaseArgs(
+    [
+      "--ref", "HEAD", "--run-id", "zone-perm-fail", "--out-dir", path.join(tmp, "out-perm"),
+      "--zones", "us-central1-c,us-central1-a", "--machine-types", "c2d-highcpu-56,c2d-highcpu-32",
+    ],
+    { repoDir },
+  );
+  await assert.rejects(
+    () =>
+      runWinRelease(permOpts, {
+        run: (cmd, args, runOpts) => {
+          if (cmd === "gcloud" && args[1] === "instances" && args[2] === "create") {
+            const zArg = args.find((a) => a.startsWith("--zone=")) || "";
+            const mArg = args.find((a) => a.startsWith("--machine-type=")) || "";
+            zoneEvents.push(`instances:create:${zArg}:${mArg}`);
+            const err = new Error("Command failed: gcloud compute instances create ... --metadata=zan-tar-sha=deadbeef503cafe");
+            err.stderr =
+              "ERROR: (gcloud.compute.instances.create) Could not fetch resource:\n" +
+              " - Required 'compute.instances.create' permission for 'projects/afk-internal/zones/us-central1-c/instances/zan-win-zone-perm-fail'";
+            throw err;
+          }
+          return makeRun({ runId: "zone-perm-fail" })(cmd, args, runOpts);
+        },
+        log: () => {},
+        sleep: () => {},
+        env: testPioncEnv,
+      }),
+    (err) => {
+      assert.match(err.message, /non-retryable/);
+      assert.match(err.message, /Required 'compute\.instances\.create' permission/);
+      return true;
+    },
+  );
+  assert.deepEqual(zoneEvents, [
+    "disks:create:--zone=us-central1-c",
+    "instances:create:--zone=us-central1-c:--machine-type=c2d-highcpu-56",
+    "instances:create:--zone=us-central1-c:--machine-type=c2d-highcpu-32",
+    "instances:delete:--zone=us-central1-c",
+    "disks:delete:--zone=us-central1-c",
+  ]);
+
+  // 4b) Large machine type quota exceeded still falls back to smaller machine type in the SAME zone and succeeds.
+  zoneEvents.length = 0;
+  const quotaFallbackOpts = parseReleaseArgs(
+    [
+      "--ref", "HEAD", "--run-id", "quota-same-zone", "--out-dir", path.join(tmp, "out-quota-ok"),
+      "--zones", "us-central1-c,us-central1-a", "--machine-types", "c2d-highcpu-56,c2d-highcpu-32",
+    ],
+    { repoDir },
+  );
+  const quotaRes = await runWinRelease(quotaFallbackOpts, {
+    run: (cmd, args, runOpts) => {
+      if (cmd === "gcloud" && args[1] === "instances" && args[2] === "create") {
+        const zArg = args.find((a) => a.startsWith("--zone=")) || "";
+        const mArg = args.find((a) => a.startsWith("--machine-type=")) || "";
+        zoneEvents.push(`instances:create:${zArg}:${mArg}`);
+        if (mArg === "--machine-type=c2d-highcpu-56") {
+          const err = new Error("Command failed");
+          err.stderr =
+            "ERROR: (gcloud.compute.instances.create) Could not fetch resource:\n" +
+            " - Quota 'C2D_CPUS' exceeded.  Limit: 48.0 in region us-central1.";
+          throw err;
+        }
+        return "";
+      }
+      return makeRun({ runId: "quota-same-zone" })(cmd, args, runOpts);
+    },
+    log: () => {},
+    sleep: () => {},
+    env: testPioncEnv,
+  });
+  assert.equal(quotaRes.snippet.sha256, sampleSha);
+  assert.deepEqual(zoneEvents, [
+    "disks:create:--zone=us-central1-c",
+    "instances:create:--zone=us-central1-c:--machine-type=c2d-highcpu-56",
+    "instances:create:--zone=us-central1-c:--machine-type=c2d-highcpu-32",
+    "instances:delete:--zone=us-central1-c",
+    "disks:delete:--zone=us-central1-c",
+  ]);
+
+  // 5) Standalone --cleanup scans all candidate zones to delete VM and disk.
+  const cleanupOpts = parseReleaseArgs(
+    ["--cleanup", "--run-id", "zone-cleanup-all", "--out-dir", path.join(tmp, "out-cleanup")],
+    { repoDir },
+  );
+  const cleanupDeletes = [];
+  await runWinRelease(cleanupOpts, {
+    run: (cmd, args) => {
+      if (cmd === "gcloud" && args[0] === "compute" && args[2] === "delete") {
+        const zArg = args.find((a) => a.startsWith("--zone=")) || "";
+        cleanupDeletes.push(`${args[1]}:${zArg}`);
+      }
+      return "";
+    },
+    log: () => {},
+    sleep: () => {},
+  });
+  assert.deepEqual(cleanupDeletes, [
+    "instances:--zone=us-central1-c",
+    "disks:--zone=us-central1-c",
+    "instances:--zone=us-central1-a",
+    "disks:--zone=us-central1-a",
+    "instances:--zone=us-central1-b",
+    "disks:--zone=us-central1-b",
+    "instances:--zone=us-central1-f",
+    "disks:--zone=us-central1-f",
+  ]);
+
+  // 6) All zones fail with leading 350-char WARNING -> thrown Error & logs preserve trailing real gcloud ERROR per zone/machine type.
+  const warnPrefix = `WARNING: ${"w".repeat(350)} deprecation notice`;
+  const failLogs = [];
+  const failOpts = parseReleaseArgs(
+    [
+      "--ref", "HEAD", "--run-id", "zone-retry-fail", "--out-dir", path.join(tmp, "out-fail"),
+      "--zones", "us-central1-c,us-central1-a", "--machine-types", "c2d-highcpu-56", "--no-spot",
+    ],
+    { repoDir },
+  );
+  await assert.rejects(
+    () =>
+      runWinRelease(failOpts, {
+        run: (cmd, args, runOpts) => {
+          if (cmd === "gcloud" && args[1] === "instances" && args[2] === "create") {
+            const err = new Error("Command failed");
+            err.stderr = `${warnPrefix}\nERROR: (gcloud.compute.instances.create) Could not fetch resource: ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS (state:STOCKOUT)`;
+            throw err;
+          }
+          return makeRun({ failAllZones: true, runId: "zone-retry-fail" })(cmd, args, runOpts);
+        },
+        log: (m) => failLogs.push(m),
+        sleep: () => {},
+        env: testPioncEnv,
+      }),
+    (err) => {
+      assert.match(err.message, /Failed to create Standard VM zan-win-zone-retry-fail in us-central1-c,us-central1-a/);
+      assert.match(err.message, /us-central1-c\/c2d-highcpu-56:.*ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS/);
+      assert.match(err.message, /us-central1-a\/c2d-highcpu-56:.*ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS/);
+      return true;
+    },
+  );
+  assert.match(failLogs.join("\n"), /ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS/);
 });
