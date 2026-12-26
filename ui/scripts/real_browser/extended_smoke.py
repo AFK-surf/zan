@@ -223,18 +223,131 @@ def theme(b, wait, base, *, restart=False):
     wait("theme editor closed", lambda: not b.desktop.find("Color 2"), b.proc)
 
 
+_DRM_FAILURE_TOASTS = (
+    "System Playback failed. Using standard mode.",
+    "System Playback stopped. Using standard mode.",
+)
+_DRM_FATAL_LOG_MARKERS = ("could not be made", "0x80004005", "told -1")
+_DRM_LOG_AUDIT_NEEDLES = ("view ", "webview2", "slow open_ms")
+_DRM_LOG_DIAG_NEEDLES = ("view ", "webview2", "slow open_ms", "could not be made", "0x80004005", "told ", "drm", "fail", "error")
+
+
+def _read_drm_log_lines(stderr_path):
+    if stderr_path is None or not stderr_path.is_file():
+        return []
+    return stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+
+def _print_drm_log_lines(stderr_path, needles, prefix, limit=80):
+    lines = _read_drm_log_lines(stderr_path)
+    matched = [ln for ln in lines if any(n in ln.lower() for n in needles)]
+    print(f"[{prefix}] total_lines={len(lines)} matched={len(matched)}", flush=True)
+    for ln in matched[:limit]:
+        print(f"[{prefix}] {ln}", flush=True)
+    return lines
+
+
+def _find_drm_failure_toast(b):
+    for msg in _DRM_FAILURE_TOASTS:
+        if b.desktop.find(msg):
+            return msg
+    return None
+
+
+def _assert_no_drm_failure_toast(b):
+    msg = _find_drm_failure_toast(b)
+    if msg is not None:
+        raise AssertionError(f"System Playback degraded: {msg}")
+
+
+def system_playback(b, wait, base):
+    # Navigating to a default dedicated streaming domain (kDefaultDedicatedStreamingDomains)
+    # must enter and hold System Playback without degrading or stalling on the switching curtain.
+    # Use /robots.txt on the same real HTTPS host so Azure software-GPU runners finish
+    # NavigationCompleted well within kDrmActivationTimeoutSec instead of timing out on homepage media.
+    stderr_path = getattr(b, "stderr_path", None)
+    target = b.cdp("Target.createTarget", url="https://www.netflix.com/robots.txt")["targetId"]
+    retried = False
+
+    class _ColdStartRetry(Exception):
+        pass
+
+    def active_badge():
+        msg = _find_drm_failure_toast(b)
+        if msg is not None:
+            log_text = "\n".join(_read_drm_log_lines(stderr_path)).lower()
+            fatal = [m for m in _DRM_FATAL_LOG_MARKERS if m in log_text]
+            if fatal:
+                raise AssertionError(f"System Playback fatal degradation ({msg}): matched {fatal}")
+            if sys.platform == "win32" and "web view made" not in log_text:
+                raise AssertionError(
+                    f"System Playback degraded ({msg}) without 'web view made' in browser log"
+                )
+            if sys.platform == "win32" and not retried and "web view made" in log_text:
+                raise _ColdStartRetry(msg)
+            raise AssertionError(f"System Playback degraded: {msg}")
+        badges = tabs.find_control(b.desktop, "Using System Playback", "Button")
+        if len(badges) == 1 and not b.desktop.find("Switching to System Playback"):
+            return badges[0]
+        return None
+
+    try:
+        try:
+            wait("System Playback active", active_badge, b.proc, seconds=30)
+        except _ColdStartRetry as retry_exc:
+            retried = True
+            print(f"[system_playback] cold-start timeout after web view made ({retry_exc}); retrying once", flush=True)
+            _print_drm_log_lines(stderr_path, _DRM_LOG_AUDIT_NEEDLES, "drm-cold-retry")
+            b.click("Retry", control_type="Button", invoke=True)
+            wait("degraded toast dismissed after Retry",
+                 lambda: _find_drm_failure_toast(b) is None, b.proc, seconds=10)
+            wait("System Playback active (warm retry)", active_badge, b.proc, seconds=30)
+
+        if sys.platform == "win32":
+            wait("Windows WebView2 activation log (web view made + told 1)",
+                 lambda: (txt := "\n".join(_read_drm_log_lines(stderr_path)).lower())
+                 and "web view made" in txt and "told 1" in txt,
+                 b.proc, seconds=5)
+            log_text = "\n".join(_read_drm_log_lines(stderr_path)).lower()
+            for marker in ("could not be made", "0x80004005"):
+                if marker in log_text:
+                    raise AssertionError(f"System Playback log contains forbidden error marker: {marker}")
+        _print_drm_log_lines(stderr_path, _DRM_LOG_AUDIT_NEEDLES, "drm-audit")
+
+        b.click("Using System Playback", control_type="Button", invoke=True)
+        tabs.menu_item(b, wait, "Switch Back to Normal")
+        _assert_no_drm_failure_toast(b)
+        b.click("Switch Back to Normal", control_type="Button", invoke=True)
+
+        def exited_system_playback():
+            _assert_no_drm_failure_toast(b)
+            return (not tabs.find_control(b.desktop, "Using System Playback", "Button")
+                    and not b.desktop.find("Switching to System Playback"))
+
+        wait("exited System Playback cleanly", exited_system_playback, b.proc)
+        session = attach(b, target)
+        wait("page visible in Chromium after switch back",
+             lambda: evaluate(b, session, "!document.hidden"), b.proc)
+        b.cdp("Target.closeTarget", targetId=target)
+        wait("streaming tab closed", lambda: all(t["targetId"] != target for t in targets(b)), b.proc)
+    except Exception:
+        _print_drm_log_lines(stderr_path, _DRM_LOG_DIAG_NEEDLES, "drm-diag")
+        raise
+
+
 def run(exe, lib, launch, wait, seed_compact_spaces):
     failed = []
     start = time.monotonic()
     with search_provider() as (base, _, _):
-        for case in (split, tearoff, mru, undo, peek, little_zan, downloads, theme):
+        for case in (split, tearoff, mru, undo, peek, little_zan, downloads, theme, system_playback):
             name = case.__name__
             print(f"::group::Extended {name}", flush=True)
             try:
                 with scratch("zan-extended-") as profile:
                     if case is theme:
                         seed_compact_spaces(profile)
-                    with launch(exe, profile, lib, title="Origin") as b:
+                    launch_kwargs = {"stderr_path": profile / "browser-stderr.log"} if case is system_playback else {}
+                    with launch(exe, profile, lib, title="Origin", **launch_kwargs) as b:
                         try:
                             case(b, wait, base)
                         except Exception:

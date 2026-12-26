@@ -1,6 +1,6 @@
 """Exercise Settings on the candidate browser in an isolated user-data directory."""
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -713,7 +713,7 @@ def case_delete_space(browser, new_spaces):
 
 @contextmanager
 def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=None, title="Profile smoke",
-           dedicated_pgid=False, verify_residuals=False):
+           dedicated_pgid=False, verify_residuals=False, stderr_path=None):
     global _last_launch_closed_at
     t_enter = time.monotonic()
     gap_ms = None if _last_launch_closed_at is None else (t_enter - _last_launch_closed_at) * 1000
@@ -751,7 +751,13 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
         env["ZAN_TEST_ACTION_TRACE_FILE"] = str(profile / "native-actions.tsv")
     use_new_session = bool(dedicated_pgid and sys.platform != "win32")
     t_popen = time.monotonic()
-    with subprocess.Popen([*args, layout.probe_url(title)], env=env, start_new_session=use_new_session) as proc:
+    with ExitStack() as stack:
+        stdio = {}
+        if stderr_path is not None:
+            log_fh = stack.enter_context(open(stderr_path, "ab"))
+            stdio = {"stdout": log_fh, "stderr": subprocess.STDOUT}
+        proc = stack.enter_context(subprocess.Popen(
+            [*args, layout.probe_url(title)], env=env, start_new_session=use_new_session, **stdio))
         ws = None
         browser = None
         handler = None
@@ -790,6 +796,7 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
                 )
             t_desktop = time.monotonic()
             browser = Browser(proc, profile, ws, desktop, title)
+            browser.stderr_path = stderr_path
             browser.cdp("Target.setDiscoverTargets", discover=True)
             browser.discover_targets = True
             version = browser.cdp("Browser.getVersion")["product"].split("/")[-1]
