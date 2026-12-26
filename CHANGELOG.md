@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-26
+
+### Fixed
+- **macOS sidebar tab drag reorder (#1470, #1461)**: Upgrades Invar to `c21cd659` to fix sidebar tab drag-to-reorder occasionally stalling or timing out on macOS after closing a tab.
+
+### Engine
+- Reuses the `0.6.0` `darwin-arm64` and `win32-x64` hosts at `6dde02da` on Chromium Stable `159.0.8154.113` (`0.6.0-m159.0.8154.113`), paired with Pion `669aa931` and Invar `c21cd659` (UI-only release; no host rebuild).
+
 ## [0.6.0] - 2026-12-26
 
 ### Added & Improved
