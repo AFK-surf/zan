@@ -20,15 +20,17 @@ test("versionRci: FILEVERSION from the numeric core, strings from the whole vers
   }
 });
 
-test("the checked-in resources: the release icon, a 0.0.0 version, and every input beside the .rc", () => {
-  assert.ok(fs.readFileSync(path.join(resDir, "zan.ico")).equals(fs.readFileSync(path.join(scriptDir, "zan.ico"))),
-    "updater/pion/res/zan.ico must stay byte-identical to scripts/release/zan.ico");
+test("the checked-in resources: SSOT release icon, a 0.0.0 version, and valid .rc inputs", () => {
+  assert.equal(fs.existsSync(path.join(resDir, "zan.ico")), false,
+    "updater/pion/res/zan.ico duplicate must stay deleted (SSOT is scripts/release/zan.ico)");
+  assert.equal(fs.existsSync(path.join(scriptDir, "zan.ico")), true,
+    "scripts/release/zan.ico SSOT must exist");
   const defines = (text) => text.split("\n").filter((line) => line.startsWith("#define"));
   assert.deepEqual(defines(fs.readFileSync(path.join(resDir, "zan_version.rci"), "utf8")), defines(versionRci("0.0.0")));
-  // pionc's cache key covers only the files in the .rc's own directory.
   const rc = fs.readFileSync(path.join(resDir, "launcher.rc"), "utf8");
   const inputs = [...rc.matchAll(/^(?:#include|\d+\s+ICON)\s+"([^"]+)"/gm)].map((m) => m[1]);
-  assert.deepEqual(inputs, ["zan_version.rci", "zan.ico"]);
+  assert.deepEqual(inputs, ["zan_version.rci", "../../../scripts/release/zan.ico"]);
+  assert.equal(path.resolve(resDir, inputs[1]), path.join(scriptDir, "zan.ico"));
   const toml = fs.readFileSync(path.join(resDir, "..", "launcher", "pion.toml"), "utf8");
   assert.match(toml, /^rc_sources = \["\.\.\/res\/launcher\.rc"\]$/m);
 });
@@ -46,6 +48,7 @@ test("buildWinPionExe builds a copy with the version written in, replaces the ou
         const pkgDir = args[2];
         calls.push({ file, args, existing: fs.existsSync(out),
           rci: fs.readFileSync(path.join(pkgDir, "..", "res", "zan_version.rci"), "utf8"),
+          ico: fs.existsSync(path.resolve(pkgDir, "..", "res", "../../../scripts/release/zan.ico")),
           manifest: fs.existsSync(path.join(pkgDir, "pion.toml")) });
         fs.writeFileSync(args[4], "built");
       },
@@ -56,7 +59,7 @@ test("buildWinPionExe builds a copy with the version written in, replaces the ou
     assert.deepEqual([call.args[0], call.args[1], path.basename(call.args[2]), call.args[3], call.args[4]],
       ["build", "--locked", "launcher", "-o", out]);
     assert.ok(!call.args[2].startsWith(path.dirname(resDir)), "the build runs outside the checkout");
-    assert.ok(call.manifest && !call.existing, "a full package copy, and no output for pionc to refuse");
+    assert.ok(call.manifest && call.ico && !call.existing, "a full package copy with SSOT icon, and no output for pionc to refuse");
     assert.equal(call.rci, versionRci("4.5.6-rc.2"));
     assert.ok(!fs.existsSync(path.dirname(path.dirname(call.args[2]))), "the copy is removed");
     assert.equal(fs.readFileSync(out, "utf8"), "built");

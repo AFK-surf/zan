@@ -508,7 +508,7 @@ test("Windows packaging links the Zan icon + version resource into every shipped
   const res = path.join(scriptDir, "..", "..", "updater", "pion", "res");
   for (const [rc, description, filename] of [["launcher.rc", "Zan", "ZanLauncher.exe"], ["updater.rc", "Zan Updater", "zan-updater.exe"], ["setup.rc", "Zan Setup", "Zan-Setup.exe"]]) {
     const text = fs.readFileSync(path.join(res, rc), "utf8");
-    for (const line of [`"FileDescription", "${description}"`, `"OriginalFilename", "${filename}"`, 'ICON "zan.ico"']) {
+    for (const line of [`"FileDescription", "${description}"`, `"OriginalFilename", "${filename}"`, 'ICON "../../../scripts/release/zan.ico"']) {
       assert.ok(text.includes(line), `${rc}: ${line}`);
     }
   }
@@ -1065,21 +1065,6 @@ test("zan-launcher-mac.c never injects the retired --zan-shell-dir, injects --no
       fs.rmSync(tmpApp, { recursive: true, force: true });
     }
   }
-});
-
-test("R01 SSOT: installer/deps.env pins match ui/deps.env", () => {
-  const parsePins = (rel) => {
-    const out = {};
-    for (const line of fs.readFileSync(path.join(rootDir, rel), "utf8").split(/\r?\n/)) {
-      const m = line.match(/^(PION_REV|INVAR_REV)=(.+)$/);
-      if (m) out[m[1]] = m[2].trim();
-    }
-    return out;
-  };
-  const uiPins = parsePins("ui/deps.env");
-  const instPins = parsePins("installer/deps.env");
-  assert.ok(uiPins.PION_REV && uiPins.INVAR_REV, "ui/deps.env must define PION_REV and INVAR_REV");
-  assert.deepEqual(instPins, uiPins, "installer/deps.env must stay in lockstep with ui/deps.env");
 });
 
 test("R02 anti-cheat: e2e-real-engine enforces post-discovery +1 new-tab attribution, window binding, complete telemetry, late-child residuals without PID-reuse false positives, strict version, and per-run manifest invalidation", async () => {

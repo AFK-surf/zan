@@ -129,13 +129,11 @@ function inspectRgbaPngTopLeft(pngBuf) {
   return { width, height, topLeftAlpha: raw[4] };
 }
 
-test("Windows .ico assets stay byte-identical across all 3 copies with 7 transparent RGBA PNG sizes", () => {
+test("Windows .ico assets stay byte-identical across release SSOT and engine overlay with 7 transparent RGBA PNG sizes", () => {
   const repoRoot = path.join(scriptDir, "../..");
   const releaseIco = fs.readFileSync(path.join(repoRoot, "scripts/release/zan.ico"));
-  const updaterIco = fs.readFileSync(path.join(repoRoot, "updater/pion/res/zan.ico"));
   const engineIco = fs.readFileSync(path.join(repoRoot, "engine/overlay/chrome/app/theme/chromium/win/chromium.ico"));
 
-  assert.equal(updaterIco.equals(releaseIco), true, "updater/pion/res/zan.ico must be byte-identical to scripts/release/zan.ico");
   assert.equal(engineIco.equals(releaseIco), true, "engine chromium.ico overlay must be byte-identical to scripts/release/zan.ico");
 
   assert.ok(releaseIco.length >= 6, "zan.ico too short for ICONDIR header");

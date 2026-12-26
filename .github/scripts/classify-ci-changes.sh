@@ -143,9 +143,11 @@ while :; do
     docs/*|site/*|scripts/site/*|*.md|LICENSE|.gitignore|.github/workflows/pages.yml)
       continue
       ;;
-    ui/deps.env|installer/deps.env)
+    ui/deps.env)
       # Both updater parity steps also read the Pion pin from ui/deps.env.
-      if [[ "${p}" == ui/deps.env ]]; then updater=true; updater_win=true; updater_mac=true; fi
+      updater=true
+      updater_win=true
+      updater_mac=true
       installer=true
       ui=true
       browser=true
@@ -238,7 +240,7 @@ while :; do
       ;;
   esac
   case "${p}" in
-    ui/deps.env|installer/deps.env|\
+    ui/deps.env|\
     ui/packages/*/pion.toml|ui/packages/*/pion.lock|\
     ui/scripts/run_win_*|ui/scripts/*pion_reach*|ui/scripts/win_*|ui/scripts/*_win_*|ui/scripts/*_win.*|\
     ui/scripts/build-win-*|\
@@ -254,7 +256,7 @@ while :; do
       ;;
   esac
   case "${p}" in
-    ui/deps.env|installer/deps.env|\
+    ui/deps.env|\
     ui/packages/*/pion.toml|ui/packages/*/pion.lock|\
     ui/scripts/popup_pointer_test.*|ui/scripts/build-mac-*)
       # Dependency pin bumps, UI manifests/locks, and macOS harness/build paths: run native-ui on pull requests too

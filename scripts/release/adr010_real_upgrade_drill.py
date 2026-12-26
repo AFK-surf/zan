@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Windows real-package in-place upgrade drill (ADR-011 & legacy ADR-010, zero GCP cost, stdlib only).
+"""Windows real-package in-place upgrade drill (ADR-011, zero GCP cost, stdlib only).
 
-Exercises real R2 Certum-signed installers and Ed25519-signed release feeds on Windows.
-Auto-detects target layout from live latest.json (`winInstallLayout`):
+Exercises real R2 Certum-signed installers and Ed25519-signed release feeds on Windows
+for `winInstallLayout == "machine-application-v1"` (e.g. 0.5.14 -> 0.5.15+ handoff or 0.5.15+ -> next):
 
-ADR-011 mode (`winInstallLayout == "machine-application-v1"`, e.g. 0.5.14 -> 0.5.15 or 0.5.15 -> 0.5.16):
-  Path 1: base signed install (0.5.14 v2 or 0.5.15 fixed Application\\) + full profile baseline
+  Path 1: base signed install (0.5.14 v2 or 0.5.15+ fixed Application\\) + full profile baseline
           (Preferences.zan, HTTP/JS Cookies, localStorage, IndexedDB, Bookmarks, History, Login Data,
           MV3 extension chrome.storage.local + real HKCU NativeMessaging echo round-trip)
   Path 2: real upgrade to fixed Application\\chrome.exe: 0.5.14 no-UAC ZanUpdateService handoff, or for an
@@ -14,11 +13,6 @@ ADR-011 mode (`winInstallLayout == "machine-application-v1"`, e.g. 0.5.14 -> 0.5
           registry/shortcuts, watermark, zero stage/old residue, stable chrome.exe path, extension +
           NativeMessaging + full profile persistence, 0 .dmp
   Path 3: real older Setup /S downgrade refusal (rc=17) + silent Uninstall.exe /S zero-residue check
-
-Legacy ADR-010 mode (`machine-versioned-v2`, e.g. 0.5.11 -> 0.5.12 -> 0.5.13):
-  Path 1a/1b: legacy v1 -> ProgramData handoff -> --layout-v2 migration
-  Path 2:     live side-by-side no-UAC delta update via ZanUpdateService
-  Path 3a/3b: corrupt current.json fallback + older Setup /S downgrade refusal (rc=17)
 """
 from __future__ import annotations
 
@@ -54,7 +48,7 @@ START_MENU_INTERNET_REG_PATH = r"SOFTWARE\Clients\StartMenuInternet\Zan"
 ZAN_HTML_REG_PATH = r"SOFTWARE\Classes\ZanHTML"
 REGISTERED_APPS_REG_PATH = r"SOFTWARE\RegisteredApplications"
 SERVICE_NAME, TASK_NAME = "ZanUpdateService", "ZanUpdateTaskMachine"
-DOWNGRADE_CONFLICT_EXIT, LAUNCHER_SPAWN_FAILED_EXIT, MACHINE_BUSY_EXIT = 17, 127, 3
+DOWNGRADE_CONFLICT_EXIT, MACHINE_BUSY_EXIT = 17, 3
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 EXPECTED_IU_RIGHTS = frozenset({"CC", "LC", "LO", "RP"})
 ROOT_BINARIES = ("ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe")
@@ -278,19 +272,6 @@ def _check_root_integrity(install_root: Path) -> list[str]:
         errs.append("residual .zan-staging marker present")
     return errs
 
-def validate_v1_layout(install_root: Path, expected_version: str, display_version: str, *, forbid_current_json: bool = False) -> dict[str, Any]:
-    mf = install_root / ".zan-installed"
-    bver = _read_bundle_version(install_root / "Application" / "zan-version.json")
-    marker = parse_machine_marker(mf.read_text(encoding="utf-8")) if mf.is_file() else {}
-    errors = _check_root_integrity(install_root) + [e for e in (
-        f"missing {install_root / 'Application' / 'chrome.exe'}" if not (install_root / "Application" / "chrome.exe").is_file() else "",
-        f"Application/zan-version.json={bver!r}, want {expected_version!r}" if bver != expected_version else "",
-        f".zan-installed={marker!r}, want {LAYOUT_V1} zan={expected_version!r}" if marker.get("layout") != LAYOUT_V1 or marker.get("version") != expected_version else "",
-        "unexpected current.json in v1 layout" if forbid_current_json and (install_root / "current.json").exists() else "",
-        f"HKLM DisplayVersion={display_version!r}, want {expected_version!r}" if display_version != expected_version else "",
-    ) if e]
-    return {"ok": not errors, "layout": marker.get("layout", ""), "bundleVersion": bver, "displayVersion": display_version, "errors": errors}
-
 def validate_v2_layout(install_root: Path, expected_version: str, display_version: str, *, require_shell_dll: bool = False) -> dict[str, Any]:
     expected_app = f"app-{expected_version}"
     app_dir = install_root / expected_app
@@ -342,8 +323,8 @@ def validate_adr011_layout(
     require_shell_dll: bool = True,
     allowed_busy_legacy_apps: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    base = validate_v1_layout(install_root, expected_version, display_version, forbid_current_json=True)
     mf = install_root / ".zan-installed"
+    bver = _read_bundle_version(install_root / "Application" / "zan-version.json")
     marker = parse_machine_marker(mf.read_text(encoding="utf-8")) if mf.is_file() else {}
     entries = sorted(p.name for p in install_root.iterdir()) if install_root.is_dir() else []
     residual_temp = [n for n in entries if n.lower().startswith(("application.old", "application.staging", ".staging-", ".trash-"))]
@@ -357,7 +338,12 @@ def validate_adr011_layout(
     stale_owned = [n for n in tracked_legacy if n.lower() not in legacy_lower]
     shell_dll = install_root / "Application" / "zan_invar_shell.dll"
     resolved = resolve_expected_active_app(install_root, strict_current=True)
-    errors = list(base["errors"]) + [e for e in (
+    errors = _check_root_integrity(install_root) + [e for e in (
+        f"missing {install_root / 'Application' / 'chrome.exe'}" if not (install_root / "Application" / "chrome.exe").is_file() else "",
+        f"Application/zan-version.json={bver!r}, want {expected_version!r}" if bver != expected_version else "",
+        f".zan-installed={marker!r}, want {LAYOUT_V1} zan={expected_version!r}" if marker.get("layout") != LAYOUT_V1 or marker.get("version") != expected_version else "",
+        "unexpected current.json in v1 layout" if (install_root / "current.json").exists() else "",
+        f"HKLM DisplayVersion={display_version!r}, want {expected_version!r}" if display_version != expected_version else "",
         f"missing {shell_dll}" if require_shell_dll and (not shell_dll.is_file() or shell_dll.is_symlink()) else "",
         f"residual temporary directories: {residual_temp}" if residual_temp else "",
         f"residual legacy app-* directories: {unexpected_legacy}" if unexpected_legacy else "",
@@ -367,7 +353,7 @@ def validate_adr011_layout(
     ) if e]
     return {
         "ok": not errors, "layout": marker.get("layout", ""), "marker": marker,
-        "bundleVersion": base["bundleVersion"], "displayVersion": display_version,
+        "bundleVersion": bver, "displayVersion": display_version,
         "legacyAppDirs": legacy_dirs, "residualTempDirs": residual_temp,
         "resolvedActiveApp": resolved, "errors": errors,
     }
@@ -1005,16 +991,6 @@ def parse_updater_status(raw: str) -> dict[str, Any]:
         raise ValueError("updater-status.json must be a JSON object")
     return data
 
-def evaluate_updater_status(status: dict[str, Any], base_version: str, target_version: str, *, allow_full_fallback: bool = False) -> dict[str, Any]:
-    state, cur, avail, layer = str(status.get("state", "")), str(status.get("currentVersion", "")).strip(), str(status.get("availableVersion", "")).strip(), str(status.get("layer", "")).strip()
-    errors = [e for e in (
-        f"state={state!r}, want 'staged_app'" if state != "staged_app" else "",
-        f"currentVersion={cur!r}, want {base_version!r}" if cur != base_version else "",
-        f"availableVersion={avail!r}, want {target_version!r}" if avail != target_version else "",
-        f"layer={layer!r}, want 'delta' (allow_full_fallback={allow_full_fallback})" if layer != "delta" and not (allow_full_fallback and layer == "full") else "",
-    ) if e]
-    return {"ok": not errors, "layer": layer, "fullFallbackObserved": layer == "full", "errors": errors}
-
 def classify_downgrade_result(
     exit_code: int,
     before_version: str,
@@ -1170,7 +1146,6 @@ def compare_persistence_snapshots(baseline: dict[str, Any], actual: dict[str, An
 
 def build_report(
     *,
-    legacy_version: str,
     base_version: str,
     target_version: str,
     package_source_url: str,
@@ -1179,20 +1154,20 @@ def build_report(
     path3: dict[str, Any],
     preflight: dict[str, Any] | None = None,
     error: str = "",
-    target_layout: str = WIN_LAYOUT_VERSIONED_V2,
+    target_layout: str = WIN_LAYOUT_APP_V1,
     summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     paths = (path1, path2, path3)
     passed, persisted = sum(p.get("passed") is True for p in paths), sum(p.get("persistencePassed") is True for p in paths)
-    path_map = (
-        {"path1_base_install_and_baseline": path1, "path2_adr011_upgrade_handoff": path2, "path3_downgrade_refusal_and_uninstall": path3}
-        if target_layout == WIN_LAYOUT_APP_V1
-        else {"path1_v1_to_v2_handoff": path1, "path2_live_no_uac_update": path2, "path3_recovery_and_downgrade": path3}
-    )
+    path_map = {
+        "path1_base_install_and_baseline": path1,
+        "path2_adr011_upgrade_handoff": path2,
+        "path3_downgrade_refusal_and_uninstall": path3,
+    }
     return {
         "schemaVersion": 1, "timestampUtc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "platform": sys.platform, "targetLayout": target_layout,
-        "versions": {"legacy": legacy_version, "base": base_version, "target": target_version},
+        "versions": {"base": base_version, "target": target_version},
         "packageSourceUrl": package_source_url, "serviceFeedUrls": SERVICE_FEED_URLS, "preflight": preflight or {},
         "overallPassed": passed == 3 and persisted == 3 and not error, "pathsPassed": f"{passed}/3", "persistenceVerified": f"{persisted}/3", "error": error,
         "summary": dict(summary or {}), "paths": path_map,
@@ -1893,8 +1868,8 @@ def _write_report(out_path: Path, report: dict[str, Any]) -> None:
 
 def run_drill(args: argparse.Namespace) -> dict[str, Any]:
     if sys.platform != "win32":
-        raise RuntimeError("ADR-010 real-package drill must run on Windows")
-    legacy_ver, base_ver, target_ver = validate_version(args.legacy_version), validate_version(args.base_version), validate_version(args.target_version)
+        raise RuntimeError("ADR-011 real-package drill must run on Windows")
+    base_ver, target_ver = validate_version(args.base_version), validate_version(args.target_version)
     feed_base, out_path = validate_feed_base_url(args.feed_base_url), Path(args.report_out)
     ownership_marker = Path(args.ownership_marker) if args.ownership_marker else None
     nmh_key_file = Path(args.nmh_key_file) if args.nmh_key_file else None
@@ -1922,7 +1897,7 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
 
     def _build_final(primary_err: str, cleanup_err: str) -> dict[str, Any]:
         return build_report(
-            legacy_version=legacy_ver, base_version=base_ver, target_version=target_ver,
+            base_version=base_ver, target_version=target_ver,
             package_source_url=feed_base, path1=path1, path2=path2, path3=path3,
             preflight=preflight, error=f"{primary_err}; {cleanup_err}".strip("; "),
             target_layout=target_layout, summary=summary,
@@ -2211,134 +2186,11 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         flush()
 
     def _body() -> None:
-        nonlocal live_session, owned_install, path1, path2, path3
-        if target_layout == WIN_LAYOUT_APP_V1:
-            _body_adr011()
-            return
-        # ---- Legacy ADR-010 PATH 1: v1 install -> 1a ProgramData compat handoff -> 1b --layout-v2 migration ----
-        legacy_exe, base_exe = work_dir / f"Zan-Setup-{legacy_ver}-win32-x64.exe", work_dir / f"Zan-Setup-{base_ver}-win32-x64.exe"
-        legacy_dl = {**_download_file(setup_download_url(feed_base, legacy_ver), legacy_exe), "authenticode": _win_verify_authenticode(legacy_exe)}
-        base_dl = {**_download_file(setup_download_url(feed_base, base_ver), base_exe), "authenticode": _win_verify_authenticode(base_exe)}
-
-        owned_install = True
-        if ownership_marker is not None:
-            ownership_marker.parent.mkdir(parents=True, exist_ok=True)
-            ownership_marker.write_text(f"nonce={nonce}\n", encoding="utf-8")
-
-        _req((rc := _run_setup_silent(legacy_exe)) == 0, f"Path 1: legacy {legacy_ver} Setup /S failed rc={rc}")
-        _req((v1_legacy := validate_v1_layout(install_root, legacy_ver, _win_display_version(), forbid_current_json=True))["ok"], f"Path 1: v1 layout failed: {v1_legacy['errors']}")
-
-        seed_profile_files(profile, server.seed_url, bookmark_name)
-        live_session = (sess1 := _launch_via_launcher(install_root, profile, "about:blank"))
-        _req(Path(sess1.image).resolve() == (install_root / "Application" / "chrome.exe").resolve(), f"Path 1: legacy image={sess1.image!r}")
-        sess1.cdp.navigate_and_eval(server.seed_url, "window.__drillSeed()")
-        baseline = _verify_browser_persistence(sess1, server, profile, bookmark_name)
-        baseline.pop("chromeImagePath", None)  # legacy ADR-010 moves Application\ -> app-<ver>\ by design
-        live_session = None
-        _req(baseline["httpCookie"] == server.http_cookie_val and baseline["jsCookie"] == server.js_cookie_val and baseline["localStorage"] == server.ls_val
-             and baseline["indexedDb"] == server.idb_val and baseline["preferencesZanSeed"] == DEFAULT_ZAN_PREFS
-             and baseline["bookmarkPresent"] and baseline["historyPresent"] and not baseline["crashDumps"], f"Path 1: baseline persistence failed: {baseline}")
-
-        created_prog_dirs.extend(d for d in (prog_data, prog_data / "Updater") if _win_ensure_admin_only_dir(d, exist_ok=True))
-        compat_stage = prog_data / "Updater" / f"stage-{nonce}"
-        _win_ensure_admin_only_dir(compat_stage, exist_ok=False)
-        compat_exe = compat_stage / "Zan-Setup.exe"
-        shutil.copy2(base_exe, compat_exe)
-        try:
-            _req((rc := _run_setup_silent(compat_exe)) == 0, f"Path 1a: ProgramData compat /S failed rc={rc}")
-            _req((v1_handoff := validate_v1_layout(install_root, base_ver, _win_display_version(), forbid_current_json=True))["ok"], f"Path 1a: v1 compat check failed: {v1_handoff['errors']}")
-            img1a, diff_p1a = launch_verify_close("Path 1a", r"Application\chrome.exe", baseline, strict=False)
-            _req((rc := _run_setup_silent(compat_exe, ("--layout-v2",))) == 0, f"Path 1b: --layout-v2 failed rc={rc}")
-        finally:
-            shutil.rmtree(compat_stage, ignore_errors=True)
-
-        _req((v2_base := validate_v2_layout(install_root, base_ver, _win_display_version(), require_shell_dll=True))["ok"], f"Path 1b: v2 layout failed: {v2_base['errors']}")
-        _req(subprocess.run(["sc.exe", "query", SERVICE_NAME], capture_output=True).returncode == 0 and subprocess.run(["schtasks.exe", "/Query", "/TN", TASK_NAME], capture_output=True).returncode == 0, "Path 1b: ZanUpdateService or ZanUpdateTaskMachine missing")
-        img1b, diff_p1b = launch_verify_close("Path 1b", rf"app-{base_ver}\chrome.exe", baseline, strict=True)
-        path1 = {
-            "passed": True, "persistencePassed": True, "legacyDownload": legacy_dl, "baseDownload": base_dl,
-            "v1LegacyLayout": v1_legacy, "legacyBrowserImage": sess1.image,
-            "path1aCompatHandoff": {"v1Layout": v1_handoff, "browserImage": img1a, "persistenceDiff": diff_p1a},
-            "path1bV2Migration": {"v2Layout": v2_base, "browserImage": img1b, "persistenceDiff": diff_p1b},
-        }
-        flush()
-
-        # ---- PATH 2: Live side-by-side no-UAC delta update via ZanUpdateService (base -> target) ----
-        live_session = (sess2 := _launch_via_launcher(install_root, profile, "about:blank", strict_current=True))
-        _req(Path(sess2.image).resolve() == (install_root / f"app-{base_ver}" / "chrome.exe").resolve(), f"Path 2: live base image={sess2.image!r}")
-        _req((dacl_check := validate_service_dacl(subprocess.run(["sc.exe", "sdshow", SERVICE_NAME], capture_output=True, text=True, check=True).stdout))["ok"], f"Path 2: service DACL failed: {dacl_check['errors']}")
-        status_path = install_root / "updater-status.json"
-        pre_status_raw = read_text_tolerant(status_path) or ""
-        trigger_info = _trigger_service_no_uac()
-        seen_states, final_status, t0, deadline = [], {}, time.monotonic(), time.monotonic() + 300.0
-        while time.monotonic() < deadline:
-            if (raw := read_text_tolerant(status_path)) and raw != pre_status_raw:
-                try:
-                    st = parse_updater_status(raw)
-                    sn = str(st.get("state", ""))
-                    if sn and (not seen_states or seen_states[-1] != sn):
-                        seen_states.append(sn)
-                    _req(sn != "error", f"Path 2: ZanUpdateService error status: {st}")
-                    if sn == "staged_app":
-                        final_status = st
-                        break
-                except ValueError:
-                    pass
-            time.sleep(1.0)
-        _req(bool(final_status), f"Path 2: timed out waiting for staged_app {target_ver}; seen={seen_states}")
-        _req((status_eval := evaluate_updater_status(final_status, base_ver, target_ver, allow_full_fallback=args.allow_full_fallback))["ok"], f"Path 2: updater-status check failed: {status_eval['errors']}")
-        svc_done, svc_dl = {}, time.monotonic() + 60.0
-        while time.monotonic() < svc_dl:
-            if (svc_done := _query_service_ex())["stateName"] == "STOPPED":
-                break
-            time.sleep(0.5)
-        _req(svc_done.get("stateName") == "STOPPED" and svc_done.get("win32ExitCode") == 0 and svc_done.get("serviceExitCode") == 0, f"Path 2: ZanUpdateService did not stop cleanly: {svc_done}")
-        live_ver = sess2.cdp.call("Browser.getVersion").get("product", "")
-        _req(not list(profile.rglob("*.dmp")), "Path 2: crash dump during live update")
-        v2_target = validate_v2_layout(install_root, target_ver, _win_display_version(), require_shell_dll=True)
-        _req(v2_target["ok"] and (install_root / f"app-{base_ver}" / "chrome.exe").is_file(), f"Path 2: target/side-by-side check failed: {v2_target['errors']}")
-        _graceful_close_browser(sess2, profile)
-        live_session = None
-        img3, diff_p2 = launch_verify_close("Path 2", rf"app-{target_ver}\chrome.exe", baseline, strict=True)
-        path2 = {
-            "passed": True, "persistencePassed": True, "serviceDacl": dacl_check, "trigger": trigger_info,
-            "serviceExit": svc_done, "seenStates": seen_states, "updaterStatus": final_status,
-            "layer": status_eval["layer"], "fullFallbackObserved": status_eval["fullFallbackObserved"],
-            "updateElapsedSeconds": round(time.monotonic() - t0, 2), "liveBrowserProductDuringUpdate": live_ver,
-            "v2TargetLayout": v2_target, "postRestartBrowserImage": img3, "persistenceDiff": diff_p2,
-        }
-        flush()
-
-        # ---- PATH 3: (a) Fallback recovery on corrupt current.json + (b) Downgrade refusal ----
-        current_path = install_root / "current.json"
-        saved_current, broken_ver = current_path.read_text(encoding="utf-8"), f"0.5.99-drill.{nonce[:8]}"
-        broken_dir = install_root / f"app-{broken_ver}"
-        broken_dir.mkdir(exist_ok=False)
-        try:
-            current_path.write_text(json.dumps({"version": broken_ver, "appDir": broken_dir.name, "updatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}), encoding="utf-8")
-            strict_res = subprocess.run([str(install_root / "ZanLauncher.exe"), f"--user-data-dir={profile}"], env={**os.environ, "ZAN_LAUNCHER_STRICT_CURRENT": "1", "ZAN_DISABLE_CRASH_UPLOAD": "1"}, timeout=15, capture_output=True, text=True)
-            _req(strict_res.returncode == LAUNCHER_SPAWN_FAILED_EXIT, f"Path 3a: strict launcher exited {strict_res.returncode}, want {LAUNCHER_SPAWN_FAILED_EXIT}")
-            expected_fb = resolve_expected_active_app(install_root, strict_current=False)
-            img_fb, diff_fb = launch_verify_close("Path 3a fallback", rf"app-{target_ver}\chrome.exe", baseline, strict=False)
-        finally:
-            current_path.write_text(saved_current, encoding="utf-8")
-            shutil.rmtree(broken_dir, ignore_errors=True)
-
-        _req((v2_restored := validate_v2_layout(install_root, target_ver, _win_display_version(), require_shell_dll=True))["ok"], f"Path 3a: post-restore layout failed: {v2_restored['errors']}")
-        img_rest, diff_rest = launch_verify_close("Path 3a restore", rf"app-{target_ver}\chrome.exe", baseline, strict=True)
-
-        rc_dg = _run_setup_silent(base_exe)
-        after_ptr = parse_current_pointer(current_path.read_text(encoding="utf-8"))
-        dg_chk = classify_downgrade_result(rc_dg, target_ver, after_ptr["version"], after_ptr["appDir"], _win_display_version())
-        v2_post_dg = validate_v2_layout(install_root, target_ver, _win_display_version(), require_shell_dll=True)
-        _req(dg_chk["ok"] and v2_post_dg["ok"], f"Path 3b: downgrade/layout check failed: {dg_chk['errors']} {v2_post_dg['errors']}")
-        img_dg, diff_p3 = launch_verify_close("Path 3b post-refusal", rf"app-{target_ver}\chrome.exe", baseline, strict=True)
-        path3 = {
-            "passed": True, "persistencePassed": True,
-            "fallbackRecovery": {"strictRefusedExitCode": strict_res.returncode, "expectedFallbackApp": expected_fb, "fallbackBrowserImage": img_fb, "fallbackPersistenceDiff": diff_fb, "restoredLayout": v2_restored, "restoredStrictBrowserImage": img_rest, "restoredPersistenceDiff": diff_rest},
-            "downgradeRefusal": {**dg_chk, "postRefusalLayout": v2_post_dg, "postRefusalStrictBrowserImage": img_dg, "persistenceDiff": diff_p3},
-        }
-        flush()
+        _req(
+            target_layout == WIN_LAYOUT_APP_V1,
+            f"Unsupported retired target winInstallLayout={target_layout!r}; expected {WIN_LAYOUT_APP_V1!r}",
+        )
+        _body_adr011()
 
     return run_with_cleanup(out_path, _body, _do_cleanup, _build_final)
 
@@ -2386,8 +2238,8 @@ def _extract_report_out_from_argv(argv: list[str] | None) -> Path:
     return Path("adr010-real-upgrade-report.json")
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Windows real-package in-place upgrade drill (ADR-011 / ADR-010)")
-    for name, default in (("--legacy-version", "0.5.11"), ("--base-version", "0.5.15"), ("--target-version", "0.5.16"), ("--feed-base-url", "https://zan.bz/r"), ("--report-out", "adr010-real-upgrade-report.json"), ("--ownership-marker", ""), ("--nmh-key-file", "")):
+    ap = argparse.ArgumentParser(description="Windows real-package in-place upgrade drill (ADR-011)")
+    for name, default in (("--base-version", "0.5.15"), ("--target-version", "0.5.16"), ("--feed-base-url", "https://zan.bz/r"), ("--report-out", "adr010-real-upgrade-report.json"), ("--ownership-marker", ""), ("--nmh-key-file", "")):
         ap.add_argument(name, default=default)
     ap.add_argument("--allow-full-fallback", action="store_true")
     return ap.parse_args(argv)
@@ -2406,7 +2258,7 @@ def main(argv: list[str] | None = None) -> int:
         if not getattr(exc, "_report_written", False):
             empty = {"passed": False, "persistencePassed": False}
             _write_report(out_path, build_report(
-                legacy_version=getattr(args, "legacy_version", ""), base_version=getattr(args, "base_version", ""),
+                base_version=getattr(args, "base_version", ""),
                 target_version=getattr(args, "target_version", ""), package_source_url=getattr(args, "feed_base_url", ""),
                 path1=empty, path2=empty, path3=empty, error=f"{type(exc).__name__}: {exc}",
             ))

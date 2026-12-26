@@ -2015,7 +2015,7 @@ def pe_identity(path: Path) -> dict:
 
 def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path, tmp: Path) -> int:
     """Pion launchers carry the current Zan icon and VERSIONINFO Go's winres writes, and stay valid once signed."""
-    ico = (PION_PKG_DIR / "res/zan.ico").read_bytes()
+    ico = (ROOT / "scripts/release/zan.ico").read_bytes()
     count = struct.unpack_from("<H", ico, 4)[0]
     images = sorted(hashlib.sha256(ico[o:o + n]).hexdigest() for n, o in (struct.unpack_from("<II", ico, 6 + 16 * i + 8)
                                                                           for i in range(count)))
@@ -2024,7 +2024,7 @@ def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path
     version = "1.2.3-rc.1"
     expected = ORACLE.value("go-launcher-identity")
     assert expected["strings"]["FileVersion"] == version, expected["strings"]
-    # The recorded Go oracle captured an earlier zan.ico; compare VERSIONINFO against Go and RT_ICON/RT_GROUP_ICON against live res/zan.ico.
+    # The recorded Go oracle captured an earlier zan.ico; compare VERSIONINFO against Go and RT_ICON/RT_GROUP_ICON against live scripts/release/zan.ico.
     expected = {**expected, "icons": images, "group": group}
     released = pe_identity(release_launcher)
     assert released == expected, ("Pion and Go launcher identity", released["strings"], expected["strings"])

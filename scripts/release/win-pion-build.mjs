@@ -31,8 +31,10 @@ export function buildWinPionExe({ pkg, out, version, pionc = process.env.PIONC |
   const target = path.resolve(out);
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-pion-"));
   try {
-    const copy = path.join(work, "pion");
+    const copy = path.join(work, "updater", "pion");
     fs.cpSync(pionDir, copy, { recursive: true });
+    fs.mkdirSync(path.join(work, "scripts", "release"), { recursive: true });
+    fs.copyFileSync(path.join(scriptDir, "zan.ico"), path.join(work, "scripts", "release", "zan.ico"));
     fs.writeFileSync(path.join(copy, "res", "zan_version.rci"), rci);
     // pionc creates the output exclusively when a package links resources.
     fs.rmSync(target, { force: true });

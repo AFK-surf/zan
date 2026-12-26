@@ -83,7 +83,6 @@ test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus expanded EXTRA_SENSITIVE_P
   }
   const expectedExtra = [
     "ui/deps.env",
-    "installer/deps.env",
     ".github/workflows",
     "scripts/release",
     "ui/scripts/real_browser",
@@ -99,7 +98,6 @@ test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus expanded EXTRA_SENSITIVE_P
   }
   assert.equal(isSensitivePath("engine/overlay/chrome/browser/ui/zan/foo.cc"), true);
   assert.equal(isSensitivePath("ui/deps.env"), true);
-  assert.equal(isSensitivePath("installer/deps.env"), true);
   assert.equal(isSensitivePath(".github/workflows/pr-redlines.yml"), true);
   assert.equal(isSensitivePath("scripts/release/package-mac.mjs"), true);
   assert.equal(isSensitivePath("ui/scripts/real_browser/run.py"), true);
@@ -1026,7 +1024,7 @@ test("13. comment APPROVE requires auditable Review seat and ISO-8601 UTC Verdic
     const { fetchImpl } = createRouterFetch({
       [`${api}/commits/${COMMIT_1}/pulls?per_page=100`]: [{ number: 1304, state: "open" }],
       [`${api}/pulls/1304`]: { number: 1304, head: { sha: PR_HEAD_A }, changed_files: 1 },
-      [`${api}/pulls/1304/files?per_page=100`]: [{ filename: "installer/deps.env" }],
+      [`${api}/pulls/1304/files?per_page=100`]: [{ filename: "ui/deps.env" }],
       [`${api}/issues/1304/comments?per_page=100`]: [
         { id: 4, user: { login: "reviewer" }, created_at: "2026-12-24T02:06:00Z", body: `APPROVE ${PR_HEAD_A}` },
       ],
@@ -1041,7 +1039,7 @@ test("13. comment APPROVE requires auditable Review seat and ISO-8601 UTC Verdic
       githubRepo: "AFK-surf/zan",
       token: "test-token",
       requireVerdictMetadata: false,
-      gitImpl: createFakeGit({ diffFiles: ["installer/deps.env"], commits: [COMMIT_1] }),
+      gitImpl: createFakeGit({ diffFiles: ["ui/deps.env"], commits: [COMMIT_1] }),
       fetchImpl,
       sleepImpl: NOOP_SLEEP,
     });

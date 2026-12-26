@@ -366,7 +366,7 @@ export function compileMacLauncher({ launcherSrc, launcherOut, dsymDir = "", run
   }
 }
 
-// installer/ui on the shell's pinned Invar (installer/deps.env and ui/deps.env name one revision), as release.yml's
+// installer/ui on the shell's pinned Invar (ui/deps.env), as release.yml's
 // Windows job links it, with the icon pack fetch-deps.sh writes to installer/deps/icon_pack.
 function buildSetupUi(out) {
   const invar = path.join(rootDir, "installer", "deps", "invar");

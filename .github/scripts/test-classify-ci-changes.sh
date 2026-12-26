@@ -227,15 +227,11 @@ assert_case "pr-release-drill-py" pull_request "${BASE_SHA}" "" "${HEAD}" true t
 HEAD="$(commit_paths scripts/release/zan.ico)"
 assert_case "push-main-zan-ico" push "" "${BASE_SHA}" "${HEAD}" true true false false
 
-# 3. Both dep pins -> installer + ui + browser. ui/deps.env also pins both updater parity toolchains.
+# 3. ui/deps.env -> installer + ui + browser, and both updater parity toolchains.
 HEAD="$(commit_paths ui/deps.env)"
 assert_case "pr-ui-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true true true true true true
 assert_case "push-main-ui-deps-env" push "" "${BASE_SHA}" "${HEAD}" true true true true true true true true true
 assert_case "merge-group-ui-deps-env" merge_group "${BASE_SHA}" "" "${HEAD}" true true true true true true true true true
-
-HEAD="$(commit_paths installer/deps.env)"
-assert_case "pr-installer-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true false true auto true false
-assert_case "push-main-installer-deps-env" push "" "${BASE_SHA}" "${HEAD}" false true true true false true auto true false
 
 # 3b. the icon pack scripts -> installer + ui + browser, and the Linux updater (packaging.test.mjs runs them)
 HEAD="$(commit_paths ui/scripts/icon_map.txt ui/scripts/icon_pack_empty/pack.pion.in)"
@@ -617,8 +613,6 @@ HEAD="$(commit_paths ui/scripts/deps-icons.sh)"
 assert_case "pr-updater-mac-off-deps-icons" pull_request "${BASE_SHA}" "" "${HEAD}" linux true true true false false false
 HEAD="$(commit_paths scripts/release/adr010_real_upgrade_drill.py)"
 assert_case "pr-updater-mac-off-release-script" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false false false false
-HEAD="$(commit_paths installer/deps.env)"
-assert_case "pr-updater-mac-off-installer-deps" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true false true false true false
 EMPTY_TREE="$(git -C "${REPO}" rev-parse "${BASE_SHA}^{tree}")"
 EMPTY_HEAD="$(git -C "${REPO}" commit-tree "${EMPTY_TREE}" -p "${BASE_SHA}" -m "empty commit")"
 assert_case "pr-updater-mac-empty-diff" pull_request "${BASE_SHA}" "" "${EMPTY_HEAD}" false false false false false false true
@@ -2425,7 +2419,7 @@ main_case "${CI_HEAD}" "cooldown-150:nodrift"
 main_case "$(commit_paths .github/workflows/ci.yml ui/native/zan_remote_win.cpp)" "cooldown-300:win:5h-win-only"
 main_case "$(commit_paths .github/workflows/ci.yml ui/native/zan_remote.m)" "cooldown-300:mac:5h-mac-drift"
 main_case "${CI_HEAD}" "cooldown-300:nodrift"
-for input in ui/deps.env installer/deps.env updater/pion/pion.toml updater/pion/pion.lock; do
+for input in ui/deps.env updater/pion/pion.toml updater/pion/pion.lock; do
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "${input}"
 done
 for input in engine/VERSION engine-manifest.json engine/patches/manifest.json \

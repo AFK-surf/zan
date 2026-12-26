@@ -20,7 +20,7 @@ GROUP_WRITERS = {
     "ui_win": {"Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"},
     "patch_cold": {"Patch Manifest Cold Check"},
 }
-INPUTS = ("ui/deps.env", "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock")
+INPUTS = ("ui/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock")
 REACH_INPUTS = ("ui/packages/shell_ui/pion.lock", "ui/packages/zan_shell/pion.lock")
 PATCH_COLD_INPUTS = (
     "engine/VERSION",
@@ -50,7 +50,7 @@ GROUP_COOLDOWNS = {
 # each group's own inputs, so unrelated or other-OS commits do not invalidate every cache on main.
 UPDATER_PATHS = ("updater/",)
 UI_BASE_PATHS = ("ui/deps.env", "ui/packages/", "ui/native/", "ui/scripts/", "engine/overlay/",
-                 "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock")
+                 "updater/pion/pion.toml", "updater/pion/pion.lock")
 WIN_ONLY_EXCLUDES = (
     ":(exclude,glob)ui/native/*_win.*",
     ":(exclude,glob)ui/native/*_win_*",
