@@ -16,7 +16,6 @@ import { ENGINE_INPUTS } from "./engine-build-id.mjs";
 
 export const EXTRA_SENSITIVE_PATHS = [
   "ui/deps.env",
-  "installer/deps.env",
   ".github/workflows",
   "scripts/release",
   "ui/scripts/real_browser",

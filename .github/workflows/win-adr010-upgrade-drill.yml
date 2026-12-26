@@ -3,10 +3,6 @@ name: Windows Real Upgrade Drill (ADR-011 / ADR-010)
 on:
   workflow_dispatch:
     inputs:
-      legacy_version:
-        description: Legacy v1 release version (used only for ADR-010 v2 target drills)
-        type: string
-        default: '0.5.11'
       base_version:
         description: Base release version to upgrade from (0.5.14 ADR-010 v2 handoff, or 0.5.15+ ADR-011 fixed Application\ real zdelta machine-apply)
         type: string
@@ -63,7 +59,6 @@ jobs:
       - name: Run ADR-010 real-package upgrade drill
         shell: pwsh
         env:
-          LEGACY_VERSION: ${{ inputs.legacy_version }}
           BASE_VERSION: ${{ inputs.base_version }}
           TARGET_VERSION: ${{ inputs.target_version }}
           FEED_BASE_URL: ${{ inputs.feed_base_url }}
@@ -74,7 +69,6 @@ jobs:
           $marker = Join-Path $env:RUNNER_TEMP "zan-adr010-owned.marker"
           $nmhKeyFile = Join-Path $env:RUNNER_TEMP "zan-drill-nmh-key.txt"
           python -X utf8 scripts/release/adr010_real_upgrade_drill.py `
-            --legacy-version "$env:LEGACY_VERSION" `
             --base-version "$env:BASE_VERSION" `
             --target-version "$env:TARGET_VERSION" `
             --feed-base-url "$env:FEED_BASE_URL" `

@@ -15,10 +15,10 @@ Because the host and UI shell communicate across a versioned C ABI (`ZAN_INVAR_A
 | Path | Browser process | GPU replay |
 |---|---|---|
 | macOS | `libzan_remote.dylib` | `libzan_invar_gpu.dylib` (Metal) |
-| Windows default and fallback | `zan_invar_shell.dll` | Local D3D11 rendering |
-| Windows opt-in | `zan_remote.dll` | `zan_invar_gpu.dll` (D3D11) |
+| Windows default ([ADR-012](decisions.md#adr-012--windows-split-remote-ui-host--d3d11-gpu-replay)) | `zan_remote.dll` | `zan_invar_gpu.dll` (D3D11) |
+| Windows fallback (`--disable-zan-win-remote-gpu` / software) | `zan_invar_shell.dll` | Local D3D11 rendering |
 
-The split paths encode UI frames in the browser and replay them in Chromium's GPU process. Windows split replay requires `--zan-win-remote-gpu`, both DLLs and a usable adapter. With device reports, v2 negotiates shaders, layers, mesh, and 3D pipelines (still off by default). Keep the Windows view fallback until the [ADR-012](decisions.md#adr-012--windows-split-remote-ui-host--d3d11-gpu-replay) exit criteria and owner review are complete.
+The split paths encode UI frames in the browser and replay them in Chromium's GPU process. Under [ADR-012](decisions.md#adr-012--windows-split-remote-ui-host--d3d11-gpu-replay) Phase C Step 1, Windows split replay is enabled by default when both DLLs are bundled and GPU compositing is available, negotiating shaders, layers, mesh, and 3D pipelines via device reports, while automatically falling back to `zan_invar_shell.dll` (`zan_invar_view_win.cc`, ADR-007) when `--disable-zan-win-remote-gpu` or `--disable-gpu` is set, either split DLL is missing, or GPU compositing/device-loss fallback triggers.
 
 ```mermaid
 flowchart LR
@@ -26,7 +26,7 @@ flowchart LR
   Bridge <-->|"C ABI"| Shell["Pion + Invar"]
   Shell -->|"Encoded frames"| GPU["GPU process replay"]
   GPU -->|"Device reports"| Shell
-  Shell -->|"Windows default"| Local["Local D3D11"]
+  Shell -->|"Windows fallback"| Local["Local D3D11"]
 ```
 
 ### Runtime Invariants (`engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h`)

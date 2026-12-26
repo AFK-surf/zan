@@ -161,7 +161,6 @@ printf '#!/usr/bin/env bash\n' > "${REPO}/.github/scripts/fetch-prebuilt-pion.sh
 printf '#!/usr/bin/env bash\n' > "${REPO}/.github/scripts/classify-ci-changes.sh"
 printf 'name: setup-linux-pion\n' > "${REPO}/.github/actions/setup-linux-pion/action.yml"
 printf 'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\n' > "${REPO}/ui/deps.env"
-printf 'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\n' > "${REPO}/installer/deps.env"
 git -C "${REPO}" add .
 git -C "${REPO}" commit -q -m "seed release execution surfaces"
 S0="$(git -C "${REPO}" rev-parse HEAD)"
@@ -198,7 +197,6 @@ test_surface_case fail "fetch-prebuilt-pion" ".github/scripts/fetch-prebuilt-pio
 test_surface_case fail "setup-linux-pion" ".github/actions/setup-linux-pion/action.yml" $'name: setup-linux-pion\n# changed\n'
 test_surface_case fail "ui-pion-rev" "ui/deps.env" $'PION_REV=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nINVAR_REV=2222222222222222222222222222222222222222\n'
 test_surface_case fail "ui-pion-rev-override-last-line" "ui/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\nPION_REV=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n'
-test_surface_case fail "installer-pion-rev" "installer/deps.env" $'PION_REV=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nINVAR_REV=2222222222222222222222222222222222222222\n'
 
 # Red case: pure rename moving a file out of updater/ must be caught (--no-renames)
 git -C "${REPO}" checkout -q -B "surf-updater-rename" "${S0}"
@@ -211,7 +209,6 @@ run_expect_fail "surface-red-updater-rename" "${S0}" "${RENAME_SHA}" "v0.4.9" "r
 # Green cases: non-release-execution changes MUST NOT be falsely blocked
 test_surface_case pass "classify-ci" ".github/scripts/classify-ci-changes.sh" $'#!/usr/bin/env bash\n# unrelated ci change\n'
 test_surface_case pass "ui-invar-rev" "ui/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=cccccccccccccccccccccccccccccccccccccccc\n'
-test_surface_case pass "installer-invar-rev" "installer/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=dddddddddddddddddddddddddddddddddddddddd\n'
 test_surface_case pass "test-mjs" "scripts/release/publish-r2-release.test.mjs" $'console.log("test2");\n'
 
 git -C "${REPO}" checkout -q main

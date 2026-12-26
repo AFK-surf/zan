@@ -132,22 +132,6 @@ class TestLayoutServiceAndFallback(unittest.TestCase):
         for name in drill.ROOT_BINARIES:
             (root / name).write_bytes(b"MZ")
 
-    def test_v1_layout_validation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self._write_app(root, "Application", "0.5.11")
-            self._write_root_bins(root)
-            (root / ".zan-installed").write_text("zan=0.5.11\r\nlayout=machine-application-v1\r\n", encoding="utf-8")
-            self.assertTrue(drill.validate_v1_layout(root, "0.5.11", "0.5.11", forbid_current_json=True)["ok"])
-            (root / "current.json").write_text("{}", encoding="utf-8")
-            self.assertFalse(drill.validate_v1_layout(root, "0.5.11", "0.5.11", forbid_current_json=True)["ok"])
-            (root / "current.json").unlink()
-            (root / ".zan-staging").write_text("zan=0.5.12\r\n", encoding="utf-8")
-            self.assertFalse(drill.validate_v1_layout(root, "0.5.11", "0.5.11", forbid_current_json=True)["ok"])
-            (root / ".zan-staging").unlink()
-            (root / "zan-updater.exe").unlink()
-            self.assertFalse(drill.validate_v1_layout(root, "0.5.11", "0.5.11", forbid_current_json=True)["ok"])
-
     def test_v2_layout_strict_checks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -211,21 +195,6 @@ class TestLayoutServiceAndFallback(unittest.TestCase):
 
         q = drill.parse_sc_queryex("STATE : 1  STOPPED\nWIN32_EXIT_CODE : 0  (0x0)\nSERVICE_EXIT_CODE : 0  (0x0)\n")
         self.assertEqual((q["stateName"], q["win32ExitCode"], q["serviceExitCode"]), ("STOPPED", 0, 0))
-
-    def test_updater_status_delta_vs_full_fallback(self) -> None:
-        delta_st = {"state": "staged_app", "currentVersion": "0.5.12", "availableVersion": "0.5.13", "layer": "delta"}
-        full_st = {"state": "staged_app", "currentVersion": "0.5.12", "availableVersion": "0.5.13", "layer": "full"}
-        wrong_cur = {"state": "staged_app", "currentVersion": "0.5.11", "availableVersion": "0.5.13", "layer": "delta"}
-        missing_cur = {"state": "staged_app", "availableVersion": "0.5.13", "layer": "delta"}
-        empty_cur = {"state": "staged_app", "currentVersion": "", "availableVersion": "0.5.13", "layer": "delta"}
-        self.assertTrue(drill.evaluate_updater_status(delta_st, "0.5.12", "0.5.13")["ok"])
-        res_full_def = drill.evaluate_updater_status(full_st, "0.5.12", "0.5.13", allow_full_fallback=False)
-        self.assertFalse(res_full_def["ok"])
-        self.assertTrue(res_full_def["fullFallbackObserved"])
-        self.assertTrue(drill.evaluate_updater_status(full_st, "0.5.12", "0.5.13", allow_full_fallback=True)["ok"])
-        self.assertFalse(drill.evaluate_updater_status(wrong_cur, "0.5.12", "0.5.13")["ok"])
-        self.assertFalse(drill.evaluate_updater_status(missing_cur, "0.5.12", "0.5.13")["ok"])
-        self.assertFalse(drill.evaluate_updater_status(empty_cur, "0.5.12", "0.5.13")["ok"])
 
     def test_downgrade_classification(self) -> None:
         ok = drill.classify_downgrade_result(17, "0.5.13", "0.5.13", "app-0.5.13", "0.5.13")
@@ -506,20 +475,17 @@ class TestPersistenceAndReport(unittest.TestCase):
 
     def test_report_schema_and_ws_roundtrip(self) -> None:
         ok_path = {"passed": True, "persistencePassed": True}
-        rep = drill.build_report(
-            legacy_version="0.5.11", base_version="0.5.12", target_version="0.5.13",
-            package_source_url="https://zan.bz/r", path1=ok_path, path2=ok_path, path3=ok_path,
-        )
-        self.assertTrue(rep["overallPassed"])
-        self.assertEqual(rep["packageSourceUrl"], "https://zan.bz/r")
-        self.assertEqual(rep["serviceFeedUrls"], list(drill.ALLOWED_FEED_BASE_URLS))
         adr011_rep = drill.build_report(
-            legacy_version="0.5.11", base_version="0.5.14", target_version="0.5.15",
+            base_version="0.5.14", target_version="0.5.15",
             package_source_url="https://zan.bz/r", path1=ok_path, path2=ok_path, path3=ok_path,
             target_layout=drill.WIN_LAYOUT_APP_V1,
         )
         self.assertTrue(adr011_rep["overallPassed"])
+        self.assertEqual(adr011_rep["packageSourceUrl"], "https://zan.bz/r")
+        self.assertEqual(adr011_rep["serviceFeedUrls"], list(drill.ALLOWED_FEED_BASE_URLS))
         self.assertEqual(adr011_rep["targetLayout"], drill.WIN_LAYOUT_APP_V1)
+        self.assertEqual(adr011_rep["versions"], {"base": "0.5.14", "target": "0.5.15"})
+        self.assertIn("path1_base_install_and_baseline", adr011_rep["paths"])
         self.assertIn("path2_adr011_upgrade_handoff", adr011_rep["paths"])
         self.assertIn("path3_downgrade_refusal_and_uninstall", adr011_rep["paths"])
         for size in (12, 300, 70000):
@@ -686,7 +652,7 @@ class TestPersistenceAndReport(unittest.TestCase):
                     lambda: None,
                     lambda: (_ for _ in ()).throw(RuntimeError("uninstall failed")),
                     lambda perr, cerr: drill.build_report(
-                        legacy_version="0.5.11", base_version="0.5.12", target_version="0.5.13",
+                        base_version="0.5.15", target_version="0.5.16",
                         package_source_url="https://zan.bz/r", path1=ok_path, path2=ok_path, path3=ok_path,
                         error=f"{perr}; {cerr}".strip("; "),
                     ),
@@ -701,7 +667,7 @@ class TestPersistenceAndReport(unittest.TestCase):
             rep = json.loads(out.read_text(encoding="utf-8"))
             self.assertFalse(rep["overallPassed"])
             self.assertIn("uninstall failed", rep["error"])
-            self.assertTrue(rep["paths"]["path1_v1_to_v2_handoff"]["passed"])
+            self.assertTrue(rep["paths"]["path1_base_install_and_baseline"]["passed"])
 
             bad_out = Path(tmp) / "bad_args.json"
             with self.assertRaises(SystemExit):
@@ -1196,7 +1162,7 @@ class TestAdr011DeltaAndExtension(unittest.TestCase):
 
     def test_report_carries_summary(self) -> None:
         ok_path = {"passed": True, "persistencePassed": True}
-        rep = drill.build_report(legacy_version="0.5.11", base_version="0.5.15", target_version="0.5.16", package_source_url="https://zan.bz/r",
+        rep = drill.build_report(base_version="0.5.15", target_version="0.5.16", package_source_url="https://zan.bz/r",
                                  path1=ok_path, path2=ok_path, path3=ok_path, target_layout=drill.WIN_LAYOUT_APP_V1,
                                  summary={"layer": "delta", "busyRefusalExitCode": 3})
         self.assertEqual(rep["summary"], {"layer": "delta", "busyRefusalExitCode": 3})

@@ -6,7 +6,6 @@ margin while preserving an anti-aliasing cushion centered in a square frame to
 maximize Windows taskbar occupancy, scales to a 1024x1024 master, and writes a
 7-size 32-bit RGBA PNG-in-ICO byte-identically to:
   - scripts/release/zan.ico
-  - updater/pion/res/zan.ico
   - engine/overlay/chrome/app/theme/chromium/win/chromium.ico
 
 Usage:
@@ -33,7 +32,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_PNG = REPO_ROOT / "scripts/release/win-icon/CatHead.png"
 OUTPUT_PATHS = (
     REPO_ROOT / "scripts/release/zan.ico",
-    REPO_ROOT / "updater/pion/res/zan.ico",
     REPO_ROOT / "engine/overlay/chrome/app/theme/chromium/win/chromium.ico",
 )
 

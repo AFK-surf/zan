@@ -160,7 +160,7 @@ if [[ "${RUN_SHA}" != "${TARGET_SHA}" ]]; then
       .github/actions/setup-linux-pion/*)
         BLOCKED_CHANGES+=("${changed_path}")
         ;;
-      ui/deps.env|installer/deps.env)
+      ui/deps.env)
         old_pion_rev="$(extract_pion_rev "${RUN_SHA}" "${changed_path}")"
         new_pion_rev="$(extract_pion_rev "${TARGET_SHA}" "${changed_path}")"
         if [[ "${old_pion_rev}" != "${new_pion_rev}" ]]; then

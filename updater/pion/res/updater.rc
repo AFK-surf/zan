@@ -1,8 +1,7 @@
-// zan-updater.exe identity, as Go's winres writes it. Pion hashes only the
-// files beside this one, so its icon and version file must stay here.
+// zan-updater.exe identity, as Go's winres writes it.
 #include "zan_version.rci"
 
-1 ICON "zan.ico"
+1 ICON "../../../scripts/release/zan.ico"
 
 1 VERSIONINFO
 FILEVERSION ZAN_VERSION_BIN
