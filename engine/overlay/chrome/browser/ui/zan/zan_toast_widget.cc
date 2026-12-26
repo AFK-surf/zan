@@ -244,10 +244,12 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
                           std::string action_kind,
                           std::optional<int> action_tab_id,
                           base::OnceClosure on_action,
-                          bool notice) {
+                          bool notice,
+                          std::optional<bool> align_left) {
   if (!anchor_widget || anchor_widget->IsClosed() || message.empty()) {
     return false;
   }
+  align_left_ = align_left.value_or(base::i18n::IsRTL());
   const gfx::Rect initial_anchor = anchor_widget->GetClientAreaBoundsInScreen();
   if (initial_anchor.width() <= 0 || initial_anchor.height() <= 0) {
     Dismiss();
@@ -524,7 +526,7 @@ bool ZanToastWidget::Reposition() {
   const ToastBounds b = ComputeToastBoundsInScreen(
       anchor.x(), anchor.y(), anchor.width(), anchor.height(),
       EstimateToastPillWidthDip(message_, action_kind_), top_inset_dip_,
-      base::i18n::IsRTL());
+      align_left_);
   if (b.widget_w <= 0 || b.widget_h <= 0) {
     return false;
   }

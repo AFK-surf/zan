@@ -291,10 +291,12 @@ inline bool IsLeadingEdgeExitReveal(int x_dip,
                                     int view_height_dip,
                                     bool has_mouse_button_down,
                                     bool is_rtl,
-                                    bool is_maximized_or_fullscreen) {
+                                    bool is_maximized_or_fullscreen,
+                                    int top_exclusion_dip = 0) {
+  const int min_y = top_exclusion_dip > 0 ? top_exclusion_dip : 0;
   if (has_mouse_button_down || is_maximized_or_fullscreen ||
       view_width_dip <= 0 || view_height_dip <= 0 ||
-      y_dip < 0 || y_dip >= view_height_dip) {
+      y_dip < min_y || y_dip >= view_height_dip) {
     return false;
   }
   // Zen `_getCrossedEdge()` checks ["top", "bottom", "left", "right"] in order,
@@ -645,9 +647,11 @@ inline bool IsPointInLeadingEdgeTrigger(int x_dip,
                                         bool is_rtl,
                                         bool is_maximized_or_fullscreen = true,
                                         bool allow_outer_slop = false,
-                                        bool is_fullscreen = false) {
+                                        bool is_fullscreen = false,
+                                        int top_exclusion_dip = 0) {
+  const int min_y = top_exclusion_dip > 0 ? top_exclusion_dip : 0;
   if (has_mouse_button_down || view_width_dip <= 0 || view_height_dip <= 0 ||
-      y_dip < 0 || y_dip >= view_height_dip) {
+      y_dip < min_y || y_dip >= view_height_dip) {
     return false;
   }
   const int trigger_w =

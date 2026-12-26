@@ -40,6 +40,14 @@ class ScopedBypassShortcutIntercept {
 void SetTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser,
                                    bool hidden);
 bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser);
+// Per-window preferred top toolbar visibility for non-regular (Incognito/Guest)
+// windows so temporary forced-visible states (e.g. right-side sidebar) can
+// restore the window's original choice without a persisted Profile pref.
+void SetTopToolbarPreferredVisibleForBrowser(
+    const BrowserWindowInterface* browser,
+    bool visible);
+std::optional<bool> TopToolbarPreferredVisibleForBrowser(
+    const BrowserWindowInterface* browser);
 // Only a successfully attached native surface replaces the Views controls.
 void SetNativeTopToolbar(const BrowserWindowInterface* browser, bool active);
 bool IsNativeTopToolbarActiveForBrowser(const BrowserWindowInterface* browser);

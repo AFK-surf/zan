@@ -10,6 +10,8 @@ from chromium_test_stubs import STD_INCLUDES
 
 SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text()
 rpc = extract_slice(SRC, '  if (method == "setPref")', '  if (method == "setSidebarWidth")')
+set_side_rpc = extract_slice(SRC, '  if (method == "setSidebarSide")', '  if (method == "sidebarMotionSettled")')
+side_fields = extract_slice(SRC, '  const bool right_side_active =', '  const int collapsed_rail_width =')
 key = re.search(r'constexpr char kTopToolbarVisiblePref\[\] = "[^"]+";', SRC)
 
 HARNESS = r"""
@@ -21,13 +23,16 @@ HARNESS = r"""
 using std::string;
 using zan::IsEffectiveTopToolbarVisible;
 using zan::IsValidWindowCloseTabPolicyString;
+using zan::kCollapsedIconRailPref;
 using zan::kCrashReportingEnabledPref;
 using zan::kLittleZanExternalLinks;
 using zan::kSidebarSidePref;
 using zan::kWindowCloseTabPolicyPref;
 using zan::ParseSidebarSide;
 using zan::ParseWindowCloseTabPolicy;
+using zan::ShouldAcceptSetSidebarSide;
 using zan::SidebarSide;
+using zan::SidebarSideName;
 using zan::WindowCloseTabPolicy;
 using zan::WindowCloseTabPolicyToString;
 namespace base { struct Value { template<class T> explicit Value(T) {} }; }
@@ -39,6 +44,8 @@ struct PrefService {
   std::optional<bool> value;
   bool little_zan = false;
   bool crash_reporting = true;
+  bool collapsed_rail = false;
+  string sidebar_side = "left";
   string window_close_policy = "keep_all";
   std::map<void*, std::map<string, std::function<void()>>> observers;
   explicit PrefService(string path) : path(path) {
@@ -47,7 +54,9 @@ struct PrefService {
   }
   const void* FindPreference(const char* key) const {
     if (string(key) == kWindowCloseTabPolicyPref ||
-        string(key) == kCrashReportingEnabledPref) {
+        string(key) == kCrashReportingEnabledPref ||
+        string(key) == kCollapsedIconRailPref ||
+        string(key) == kSidebarSidePref) {
       return this;
     }
     return nullptr;
@@ -56,15 +65,21 @@ struct PrefService {
   bool GetBoolean(const char* key) const {
     if (string(key) == kLittleZanExternalLinks) return little_zan;
     if (string(key) == "zan.crash_reporting_enabled") return crash_reporting;
+    if (string(key) == kCollapsedIconRailPref) return collapsed_rail;
     return value.value_or(false);
   }
   string GetString(const char* key) const {
     if (string(key) == kWindowCloseTabPolicyPref) return window_close_policy;
+    if (string(key) == kSidebarSidePref) return sidebar_side;
     return "";
   }
   void SetString(const char* key, const string& val) {
-    assert(string(key) == kWindowCloseTabPolicyPref);
-    window_close_policy = val;
+    if (string(key) == kSidebarSidePref) {
+      sidebar_side = val;
+    } else {
+      assert(string(key) == kWindowCloseTabPolicyPref);
+      window_close_policy = val;
+    }
     for (auto& [id, callbacks] : observers) {
       auto it = callbacks.find(key);
       if (it != callbacks.end()) it->second();
@@ -103,8 +118,9 @@ void SyncCrashReportingFromLocalState() { ++crash_reporting_synced; }
 struct Profile {
   PrefService pref;
   bool regular = true;
+  Profile* original = nullptr;
   bool IsRegularProfile() { return regular; }
-  Profile* GetOriginalProfile() { return this; }
+  Profile* GetOriginalProfile() { return original ? original : this; }
   PrefService* GetPrefs() { return &pref; }
 };
 struct PrefChangeRegistrar {
@@ -122,16 +138,23 @@ struct Browser {
   bool showing_member = false;
   bool visible = !launch_hidden;
   bool fullscreen = false;
+  std::optional<bool> preferred_visible;
+  bool side_right = false;
+  bool collapsed_rail = false;
   bool IsToolbarVisible() const { return visible && !fullscreen && !showing_member; }
   Profile* GetProfile() { return profile; }
   Profile* VisibleAddressOwner() { return IsToolbarVisible() ? profile : nullptr; }
 };
 bool IsTopToolbarHiddenForBrowser(Browser* b) { return !b->visible; }
 void SetTopToolbarHiddenForBrowser(Browser* b, bool hidden) { b->applied.push_back(!hidden); b->visible = !hidden; }
+void SetTopToolbarPreferredVisibleForBrowser(Browser* b, bool visible) { b->preferred_visible = visible; }
+std::optional<bool> TopToolbarPreferredVisibleForBrowser(Browser* b) { return b ? b->preferred_visible : std::nullopt; }
 bool SetTopToolbarVisible(Browser* b, bool visible) { b->applied.push_back(visible); b->visible = visible; return true; }
-bool IsRailInPlaceDevEnabled() { return false; }
-void SetSidebarSideRightPreferredForBrowser(Browser*, bool) {}
-bool IsSidebarSideRightPreferredForBrowser(Browser*) { return false; }
+bool g_rail_in_place_dev = false;
+bool IsRailInPlaceDevEnabled() { return g_rail_in_place_dev; }
+void SetCollapsedIconRailPreferredForBrowser(Browser* b, bool enabled) { b->collapsed_rail = enabled; }
+void SetSidebarSideRightPreferredForBrowser(Browser* b, bool right) { b->side_right = right; }
+bool IsSidebarSideRightPreferredForBrowser(Browser* b) { return b && b->side_right; }
 struct Snapshot : std::map<string, bool> {
   std::map<string, string> str_values;
   void Set(const char* key, bool value) { (*this)[key] = value; }
@@ -144,7 +167,7 @@ struct Params {
   std::optional<string> str_value;
   const string* FindString(const char* k) const {
     if (string(k) == "key") return &pref_key;
-    if (string(k) == "value") return str_value ? &*str_value : nullptr;
+    if (string(k) == "value" || string(k) == "side") return str_value ? &*str_value : nullptr;
     return nullptr;
   }
   std::optional<bool> FindBool(const char*) const { return value; }
@@ -166,7 +189,10 @@ class ZanInvarSidebar {
  public:
   explicit ZanInvarSidebar(Browser* b) : browser_(b), active_browser(b) {}
   struct ShellViewStub {
-    bool IsRailInPlaceHostCapEnabled() const { return false; }
+    bool host_cap = false;
+    bool right_active = false;
+    bool IsRailInPlaceHostCapEnabled() const { return host_cap; }
+    bool IsRightSideActive() const { return right_active; }
   };
   ShellViewStub* shell_view_ = nullptr;
   Browser *browser_, *active_browser;
@@ -183,6 +209,7 @@ class ZanInvarSidebar {
     auto* prefs = TopToolbarPrefsFor(GetActiveBrowser()->GetProfile());
     auto* local_state = g_browser_process ? g_browser_process->local_state() : nullptr;
     TOOLBAR_FIELDS
+    SIDE_FIELDS
     return snap;
   }
   void PushSnapshot() { ++pushes; delivered = BuildSnapshot(); }
@@ -209,6 +236,14 @@ class ZanInvarSidebar {
     int reply_surface_id = 0, req_id = 1;
     RPC
   }
+  void SetSide(string side) {
+    string method = "setSidebarSide";
+    Params params{false, "", std::move(side)};
+    int reply_surface_id = 0, req_id = 1;
+    SET_SIDE_RPC
+  }
+  void RelayoutForCollapsedRail() {}
+  void ApplyCollapsedIconRailPreference();
 };
 BINDING
 
@@ -357,6 +392,59 @@ int main(int argc, char** argv) {
     private_sidebar.expect_reply_ok = true;
     private_sidebar.SetStringPref(kWindowCloseTabPolicyPref, "keep_all");
     assert(first.delivered.str_values.at("windowCloseTabPolicy") == "keep_all");
+    // P1-1, P2-1 (N12, N13), P2-3 (collapsed rail preserved), P2-4 (N15):
+    // Unseeded Incognito/Guest window (NO hand-seeded preferred_visible):
+    {
+      Profile parent_regular{PrefService{""}};
+      parent_regular.regular = true;
+      parent_regular.pref.sidebar_side = "left";
+      Profile incognito{PrefService{""}, /*regular=*/false, &parent_regular};
+      Browser gw(&incognito);
+      gw.visible = false;
+      gw.collapsed_rail = true;  // local per-window collapsed rail choice
+      assert(!gw.preferred_visible.has_value());
+      ZanInvarSidebar::ShellViewStub cap_shell{.host_cap = true, .right_active = false};
+      ZanInvarSidebar gs(&gw);
+      gs.shell_view_ = &cap_shell;
+      gs.attached_to_host_view_ = true;
+
+      // N13: Incognito setSidebarSide("right") updates this window only and
+      // does NOT mutate the regular parent profile's zan.sidebar_side.
+      gs.SetSide("right");
+      assert(gw.side_right && parent_regular.pref.sidebar_side == "left");
+      // P1-1 (unseeded): switching right forces toolbar visible, and switching
+      // back to left WITHOUT any manual setTopToolbarVisible call restores
+      // hidden (must have captured pre-force visibility before forcing visible).
+      assert(gw.visible);
+      // N12: sidebarSidePref reports user choice ("right") even when active
+      // side is "left" (e.g. fullscreen).
+      auto snap_fs = gs.BuildSnapshot();
+      assert(snap_fs.str_values.at("sidebarSide") == "left" &&
+             snap_fs.str_values.at("sidebarSidePref") == "right");
+      gs.SetSide("left");
+      assert(!gw.side_right && !gw.visible);
+      // N14: explicit setTopToolbarVisible(true) updates the per-window choice
+      // so right -> left keeps the toolbar visible (not stale false from above).
+      gs.Set(true);
+      assert(gw.visible);
+      gs.SetSide("right");
+      assert(gw.visible);
+      gs.SetSide("left");
+      assert(gw.visible);
+      // P2-4 (N15): manually hiding top toolbar while on right still keeps it
+      // forced visible, then switching to left restores hidden.
+      gs.SetSide("right");
+      assert(gw.visible);
+      gs.Set(false);
+      assert(gw.visible);
+      gs.SetSide("left");
+      assert(!gw.side_right && !gw.visible);
+      // P2-3 second half: re-applying prefs (e.g. main profile side change or
+      // sidebar re-mount) must NOT reset Incognito's local collapsed_rail.
+      parent_regular.pref.collapsed_rail = false;
+      gs.ApplyCollapsedIconRailPreference();
+      assert(gw.collapsed_rail);
+    }
     // Shell failure uses only the existing per-window fallback.
     SetTopToolbarVisible(&other, true);
     assert(!b.pref.GetBoolean("zan.top_toolbar_visible"));
@@ -367,7 +455,7 @@ def method(name):
     return re.search(r"(?:void|bool) ZanInvarSidebar::" + name + r"\([^)]*\)(?: const)? \{.*?\n}\n", SRC, re.S).group()
 
 
-methods = [method(name) for name in ("BindTopToolbarPreference", "TopToolbarPreferredVisible", "ApplyTopToolbarPreference", "OnTopToolbarPreferenceChanged")]
+methods = [method(name) for name in ("BindTopToolbarPreference", "TopToolbarPreferredVisible", "ApplyTopToolbarPreference", "OnTopToolbarPreferenceChanged", "ApplyCollapsedIconRailPreference")]
 
 # Exercise the actual regular-window startup and Profile switch bindings.
 def bind_call(begin, end):
@@ -387,8 +475,8 @@ fields = "\n".join(
 )
 helper = re.search(r"PrefService\* TopToolbarPrefsFor\(Profile\* profile\) \{.*?\n\}", SRC, re.S).group()
 side_helper = re.search(r"PrefService\* SidebarSidePrefsFor\(Profile\* profile\) \{.*?\n\}", SRC, re.S).group()
-code = (HARNESS.replace("PROFILE_PREFS", helper + "\n" + side_helper).replace("TOOLBAR_FIELDS", fields).replace("START_BINDING", start).replace("SWITCH_BINDING", switch)
-        .replace("KEY", key.group()).replace("RPC", rpc).replace("BINDING", "\n".join(methods)))
+code = (HARNESS.replace("PROFILE_PREFS", helper + "\n" + side_helper).replace("TOOLBAR_FIELDS", fields).replace("SIDE_FIELDS", side_fields).replace("START_BINDING", start).replace("SWITCH_BINDING", switch)
+        .replace("KEY", key.group()).replace("SET_SIDE_RPC", set_side_rpc).replace("RPC", rpc).replace("BINDING", "\n".join(methods)))
 with TemporaryDirectory() as directory:
     work = Path(directory)
     src = work / "toolbar.cc"

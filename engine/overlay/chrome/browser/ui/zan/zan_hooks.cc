@@ -44,6 +44,11 @@ std::map<const BrowserWindowInterface*, bool>& ToolbarHiddenMap() {
   return *map;
 }
 
+std::map<const BrowserWindowInterface*, bool>& ToolbarPreferredVisibleMap() {
+  static base::NoDestructor<std::map<const BrowserWindowInterface*, bool>> map;
+  return *map;
+}
+
 std::map<const BrowserWindowInterface*, int>& DockedSidebarClaimedGapMap() {
   static base::NoDestructor<std::map<const BrowserWindowInterface*, int>> map;
   return *map;
@@ -291,6 +296,27 @@ bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser) {
   return IsTopToolbarHiddenByDefault();
 }
 
+void SetTopToolbarPreferredVisibleForBrowser(
+    const BrowserWindowInterface* browser,
+    bool visible) {
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+    return;
+  }
+  ToolbarPreferredVisibleMap()[browser] = visible;
+}
+
+std::optional<bool> TopToolbarPreferredVisibleForBrowser(
+    const BrowserWindowInterface* browser) {
+  if (!browser) {
+    return std::nullopt;
+  }
+  auto it = ToolbarPreferredVisibleMap().find(browser);
+  if (it != ToolbarPreferredVisibleMap().end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
+
 bool IsNativeTopToolbarActiveForBrowser(const BrowserWindowInterface* browser) {
   return NativeTopToolbars().contains(browser);
 }
@@ -406,6 +432,7 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   SidebarSideRightPreferred().erase(browser);
   SidebarSideRightActive().erase(browser);
   ToolbarHiddenMap().erase(browser);
+  ToolbarPreferredVisibleMap().erase(browser);
   DockedSidebarClaimedGapMap().erase(browser);
   DropTargetVisibleQueryMap().erase(browser);
   MemberHostMap().erase(browser);

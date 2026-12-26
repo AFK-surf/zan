@@ -321,9 +321,11 @@ bool ZanShellView::ShowActionToast(const std::string& message,
   }
   std::optional<int> tab_id =
       action_kind.empty() ? std::nullopt : std::optional<int>(action_tab_id);
+  const bool toast_on_left =
+      zan::IsSidebarOnVisualRightEdge(IsRightSideActive(), base::i18n::IsRTL());
   return toast_->Show(anchor, message, GetFrameColorForBrowser(browser_),
                       adjacent_toolbar_height_, action_kind, tab_id,
-                      std::move(on_action), notice);
+                      std::move(on_action), notice, toast_on_left);
 }
 
 void ZanShellView::DismissActionToast() {

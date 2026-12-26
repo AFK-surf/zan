@@ -186,13 +186,14 @@ struct Vts {
   Widget w;
   ShellCardView card;
   bool has_card = true;
+  bool right_side = false;
   int collapsed_w = 0;
   int y_pos = 40;
   int h_pos = 760;
   Widget* GetWidget() { return &w; }
   int ZanCollapsedWidthDip() const { return collapsed_w; }
   bool IsZanRailInPlaceActive() const { return false; }
-  bool IsZanRightSideActive() const { return false; }
+  bool IsZanRightSideActive() const { return right_side; }
   int y() const { return y_pos; }
   int height() const { return h_pos; }
   gfx::Rect GetBoundsInScreen() const { return gfx::Rect{100, 0, 240, 800}; }
@@ -570,6 +571,41 @@ int main() {
 #endif
   assert(h.expand_calls == before_rtl + 2 && h.expanded);
   base::i18n::g_is_rtl = false;
+
+  // 6b. Right-side LTR leading-edge trigger (C15) + top toolbar band exclusion:
+  //     with collapsed_w == 0 and vts.y_pos == 40, left edge never reveals,
+  //     top-right toolbar band [0, 40) never reveals (protects Windows close
+  //     button / macOS top-right controls), and right edge at y >= 40 reveals.
+  h.v.right_side = true;
+  h.v.collapsed_w = 0;
+  h.v.y_pos = 40;
+  h.expanded = false;
+  h.s.collapsed = true;
+  h.s.expand_on_hover = true;
+  const int before_right = h.expand_calls;
+  const int rx = BUILDFLAG(IS_MAC) ? 0 : 100;
+  h.OnEvent({{rx + 1, 300}, 0});
+  assert(h.expand_calls == before_right && !h.expanded);
+  h.OnEvent({{rx + 996, 15}, 0});
+  h.OnEvent({{rx + 996, 39}, 0});
+  h.OnEvent({{rx + 1002, 20}, 0, ui::EventType::kMouseExited});
+  assert(h.expand_calls == before_right && !h.expanded);
+  h.OnEvent({{rx + 996, 40}, 0});
+  assert(h.expand_calls == before_right + 1 && h.expanded);
+  h.expanded = false;
+  h.OnEvent({{rx + 1002, 40}, 0, ui::EventType::kMouseExited});
+  assert(h.expand_calls == before_right + 2 && h.expanded);
+  // N7: dwell re-check (`TriggerFlyoutIfStillInEdge`) also honors the top
+  // toolbar exclusion band on right-side.
+  h.expanded = false;
+  display::Screen::Get()->p = {100 + 996, 15};
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == before_right + 2 && !h.expanded);
+  display::Screen::Get()->p = {100 + 996, 40};
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == before_right + 3 && h.expanded);
+  h.v.right_side = false;
+  h.expanded = false;
 
   // 7. PDR-008 collapsed 52 DIP rail hover trigger (Cocoa & Aura):
   //    - Top exclusion (macOS 44 DIP / Windows 80 DIP below toolbar y=40) never arms dwell.
@@ -1729,6 +1765,9 @@ inline void SetWinRemoteTopResizePassthroughDip(int32_t, int) {}
 inline void SetWinRemotePopupShortcutTarget(int32_t, base::RepeatingCallback<void*()>) {}
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
 namespace {
+bool IsHostFlushToVisualRightEdge(views::NativeViewHost*) {
+  return base::i18n::IsRTL();
+}
 ''' + rgn_part + '\n' + pos_part + '\n' + detach_part + r'''
 }  // namespace zan
 
@@ -2729,6 +2768,31 @@ def run_toggle_sidebar_probe(td: pathlib.Path, hover: str) -> None:
 
     layout_block = upto(apply_src, "void VerticalTabStripRegionView::LayoutZanSidebar(int allocated_width) {\n",
                         "\n}\n\ngfx::Size VerticalTabStripRegionView::GetMinimumSize() const {", False)
+    is_right_active_block = upto(
+        apply_src,
+        "bool VerticalTabStripRegionView::IsZanRightSideActive() const {",
+        "\nvoid VerticalTabStripRegionView::SetZanRightSideActive(",
+    )
+    sidebar_push_block = upto(
+        apply_src,
+        "int VerticalTabStripRegionView::ZanSidebarPushForLayout(",
+        "\nvoid VerticalTabStripRegionView::SetZanClaimedGapDip(",
+    )
+    legacy_handle_x_stmt = upto(
+        apply_src,
+        "    const int handle_x =\n",
+        "\n    resize_area_->SetBoundsRect(gfx::Rect(handle_x,",
+    )
+    floating_drag_target_stmt = upto(
+        apply_src,
+        "      const int target = zan::ComputeSidebarResizeTargetWidthDip(",
+        "\n      int requested =",
+    )
+    docked_drag_target_stmt = upto(
+        apply_src,
+        "  const int proposed_width = zan::ComputeSidebarResizeTargetWidthDip(",
+        "\n  if (done_resizing)",
+    )
 
     layout_block = layout_block.replace("    if (floating_geometry || (state_controller_->IsCollapsed() && collapsed_w == 0)) {\n      shadow_frame_->SetBoundsRect(zan_shell->bounds());\n      zan_shell->UpdateFlyoutShadowClip(shadow_frame());\n    }", "")
     s1 = apply_src.index("struct ZanFlyoutCurveState")
@@ -2753,6 +2817,7 @@ def run_toggle_sidebar_probe(td: pathlib.Path, hover: str) -> None:
     probe = prelude + stubs.STD_INCLUDES + r"""#include <array>
 #include <cmath>
 #include <cstddef>
+#include "chrome/browser/ui/zan/zan_sidebar_push_policy.h"
 
 struct ProbeLogSink {
   template <class T>
@@ -2983,9 +3048,11 @@ struct ZanShellView {
   void SetTrailingSeamInsetDip(int v) { trailing_seam_inset = v; }
   // (no panel pushes the page in these probes: sidebar_push_test replays that)
   int push_docked = 0;
+  int requested_push_dip = 0;
   bool push_active = false;
   void SetSidebarPushLaidOut(int v) { push_docked = v; }
   bool sidebar_push_active() const { return push_active; }
+  int sidebar_push_shown_dip() const { return requested_push_dip; }
   void SetFlyoutCornerRadii(int, int) {}
   int laid_out_expanded_surface_w = 0;
   int resting_gap_dip_ = 0;
@@ -3053,9 +3120,12 @@ namespace {
 struct HiddenView {
   gfx::Rect rect;
   bool visible = false;
+  zan::SidebarResizeGrip grip;
   void SetBoundsRect(gfx::Rect r) { rect = r; }
   void SetVisible(bool v) { visible = v; }
-  void* GetViewByID(int) { return nullptr; }
+  void* GetViewByID(int id) {
+    return id == zan::kZanSidebarResizeStripGripViewId ? &grip : nullptr;
+  }
 };
 
 struct StateController {
@@ -3183,7 +3253,22 @@ class VerticalTabStripRegionView : public views::View {
   }
   int ZanCollapsedWidthDip() const { return collapsed_w; }
   bool IsZanRailInPlaceActive() const { return shell.IsRailInPlaceActive(); }
-  bool IsZanRightSideActive() const { return shell.IsRightSideActive(); }
+  bool IsZanRightSideActive() const;
+  int ZanSidebarPushForLayout(int client_width, int strip_width, bool docked) const;
+  int LegacyHandleXDip(int handle_w) const {
+""" + legacy_handle_x_stmt + r"""
+    return handle_x;
+  }
+  int FloatingResizeTargetDip(int origin_val, int resize_amount) const {
+    const std::optional<int> origin = origin_val;
+""" + floating_drag_target_stmt + r"""
+    return target;
+  }
+  int DockedResizeTargetDip(int start_val, int resize_amount) const {
+    const std::optional<int> starting_width_on_resize_ = start_val;
+""" + docked_drag_target_stmt + r"""
+    return proposed_width;
+  }
   views::View* parent() { return nullptr; }
 
   void* shadow_frame() { return nullptr; }
@@ -3210,9 +3295,13 @@ class VerticalTabStripRegionView : public views::View {
   void ResetExpandOnHoverTimers() {}
   bool IsAnimatingSize() const { return BrowserAnimationController::Get().motion != 0; }
   Browser* browser_view() { return &browser; }
+  const Browser* browser_view() const { return &browser; }
   Widget* GetWidget() { return &widget; }
   FocusManager* GetFocusManager() { return &focus_manager; }
   bool Contains(const views::View* view) const { return view != nullptr; }
+  const zan::ZanShellView* GetViewByID(int id) const {
+    return id == zan::kZanShellViewId ? &shell : nullptr;
+  }
   zan::ZanShellView* GetViewByID(int id) {
     return id == zan::kZanShellViewId ? &shell : nullptr;
   }
@@ -3282,6 +3371,8 @@ class VerticalTabStripRegionView : public views::View {
   int& window_cap = browser.window_cap;
 };
 
+""" + is_right_active_block + r"""
+""" + sidebar_push_block + r"""
 """ + transient_open_block + r"""
 """ + request_collapse_head + r"""
   StartDockedMotion(collapse);
@@ -4249,7 +4340,16 @@ int main() {
     assert(r.shell.visible && r.shell.rect.x() == 4 && r.shell.rect.width() == 244);
     assert(r.resize_area_->visible && r.resize_area_->rect.x() == 0 &&
            r.resize_area_->rect.width() == 4);
+    assert(r.resize_area_->grip.trailing_side);
     assert(r.shell.trailing_seam_inset == 9);
+    // C16, C20, C21, C22, C23: right-side wiring on IsZanRightSideActive,
+    // legacy Layout() handle_x, ZanSidebarPushForLayout clamp, and resize drag.
+    assert(r.IsZanRightSideActive());
+    assert(r.LegacyHandleXDip(5) == 0);
+    r.shell.requested_push_dip = 176;
+    assert(r.ZanSidebarPushForLayout(1280, 248, true) == 0);
+    assert(r.FloatingResizeTargetDip(240, -60) == 300);
+    assert(r.DockedResizeTargetDip(240, -60) == 300);
     // Hover card on right: surface still 244 DIP at x=4, handle at [0, 4).
     r.RequestCollapse(/*collapse=*/true);
     r.OnCollapseStateChanged();
@@ -4261,7 +4361,16 @@ int main() {
     assert(r.shell.visible && r.shell.rect.x() == 4 && r.shell.rect.width() == 244);
     assert(r.resize_area_->visible && r.resize_area_->rect.x() == 0 &&
            r.resize_area_->rect.width() == 4);
+    assert(r.resize_area_->grip.trailing_side);
     assert(r.shell.trailing_seam_inset == 9);
+    // C16, C20, C21, C22, C23: right-side wiring on IsZanRightSideActive,
+    // legacy Layout() handle_x, ZanSidebarPushForLayout clamp, and resize drag.
+    assert(r.IsZanRightSideActive());
+    assert(r.LegacyHandleXDip(5) == 0);
+    r.shell.requested_push_dip = 176;
+    assert(r.ZanSidebarPushForLayout(1280, 248, true) == 0);
+    assert(r.FloatingResizeTargetDip(240, -60) == 300);
+    assert(r.DockedResizeTargetDip(240, -60) == 300);
     // Collapsing animation on right: handle hidden, surface stays 244 at x=4.
     r.AnimateExpandOnHover(/*expand=*/false);
     r.Layout();
@@ -4275,6 +4384,12 @@ int main() {
     assert(!r.resize_area_->visible);
     assert(r.shell.trailing_seam_inset == 9);
     r.shell.right_side = false;
+    assert(!r.IsZanRightSideActive());
+    assert(r.LegacyHandleXDip(5) == r.region_w - 5);
+    assert(r.ZanSidebarPushForLayout(1280, 248, true) > 0);
+    assert(r.FloatingResizeTargetDip(240, 60) == 300);
+    assert(r.DockedResizeTargetDip(240, 60) == 300);
+    r.shell.requested_push_dip = 0;
   }
   return 0;
 }
@@ -4497,6 +4612,9 @@ struct WinFlyoutPresentProbeState {
 };
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
 namespace {
+bool IsHostFlushToVisualRightEdge(views::NativeViewHost*) {
+  return base::i18n::IsRTL();
+}
 ''' + rgn_part + '\n' + pos_part + sync_decl + detach + r'''
 
 struct ZanWinVsyncPump {

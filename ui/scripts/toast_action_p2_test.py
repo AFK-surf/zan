@@ -217,6 +217,9 @@ struct Widget {{
 }}  // namespace views
 
 namespace base {{
+namespace i18n {{
+inline bool IsRTL() {{ return false; }}
+}}  // namespace i18n
 struct OnceClosure {{
   std::function<void()> fn;
   OnceClosure() = default;
@@ -392,6 +395,7 @@ class ZanToastWidget {{
   base::OnceClosure on_action_;
   bool notice_ = false;
   uint64_t show_generation_ = 0;
+  bool align_left_ = false;
   OneShotTimer dismiss_timer_;
   base::CallbackListSubscription remote_fallback_sub_;
   base::WeakPtrFactory<ZanToastWidget> weak_factory_{{this}};
@@ -408,7 +412,8 @@ class ZanToastWidget {{
             std::string action_kind = std::string(),
             std::optional<int> action_tab_id = std::nullopt,
             base::OnceClosure on_action = base::OnceClosure(),
-            bool notice = false);
+            bool notice = false,
+            std::optional<bool> align_left = std::nullopt);
   void Dismiss();
   void DismissActionToast();
   void DismissIfActionTab(int tab_id);
@@ -667,6 +672,11 @@ int main() {{
   {{
     ZanToastWidget t;
     t.Show(&anchor, "Copied current URL!", std::nullopt, 0);
+    assert(!t.align_left_);  // default follows IsRTL() (false in LTR)
+    t.Show(&anchor, "Copied current URL!", std::nullopt, 0, "", std::nullopt, {{}}, false, true);
+    assert(t.align_left_);   // explicit align_left overrides default (right-side sidebar)
+    t.Show(&anchor, "Copied current URL!", std::nullopt, 0);
+    assert(!t.align_left_);
     t.DismissActionToast();
     assert(t.widget_ && t.message_ == "Copied current URL!");
 

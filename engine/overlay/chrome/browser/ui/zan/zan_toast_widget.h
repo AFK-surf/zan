@@ -42,7 +42,8 @@ class ZanToastWidget : public views::WidgetObserver {
             std::string action_kind = std::string(),
             std::optional<int> action_tab_id = std::nullopt,
             base::OnceClosure on_action = base::OnceClosure(),
-            bool notice = false);
+            bool notice = false,
+            std::optional<bool> align_left = std::nullopt);
   void Dismiss();
   void DismissActionToast();
   void DismissIfActionTab(int tab_id);
@@ -100,6 +101,7 @@ class ZanToastWidget : public views::WidgetObserver {
   base::OnceClosure on_action_;
   // It tells of something that did not go through: an info mark, not a check.
   bool notice_ = false;
+  bool align_left_ = false;
   uint64_t show_generation_ = 0;
   base::OneShotTimer dismiss_timer_;
   base::WeakPtrFactory<ZanToastWidget> weak_factory_{this};
