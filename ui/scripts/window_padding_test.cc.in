@@ -284,11 +284,17 @@ int main(int argc, char** argv) {
     auto is_fullscreen = [](bool fs) { return fs; };
     struct VtsStub {
       bool hover = true;
+      bool rail_active = false;
       bool right_active = false;
       bool latched_right = false;
+      int shadow_room = 0;
       int set_right_calls = 0;
+      gfx::Rect vts_bounds{0, 40, 288, 760};
       bool is_expanded_on_hover() const { return hover; }
+      bool IsZanRailInPlaceActive() const { return rail_active; }
       bool IsZanRightSideActive() const { return right_active; }
+      int ZanShadowRoomDip() const { return shadow_room; }
+      gfx::Rect bounds() const { return vts_bounds; }
       void SetZanRightSideActive(bool a) {
         ++set_right_calls;
         latched_right = a;
@@ -305,6 +311,34 @@ int main(int argc, char** argv) {
       VtsStub* vertical_tab_strip_region_view;
     } views_stub{&vts_stub};
     auto views = [&]() -> ViewsStub& { return views_stub; };
+    // S42 / S42b: host ShadowFrameView suppressed iff rail-in-place active.
+    {
+      const double vertical_tabs_bottom_corner_amount = 1.0;
+      const bool floating = true;
+      for (const bool active : {false, true}) {
+        vts_stub.rail_active = active;
+        bool drew_host_shadow = false;
+/* SHADOW_FRAME_GUARD */
+          drew_host_shadow = true;
+        }
+        assert(drew_host_shadow == !active);
+      }
+      vts_stub.rail_active = false;
+    }
+    // P2-8: Side Panel clip start follows visible card edge (288 - 40 = 248)
+    // on left-side hover with shadowRoom, and stays at bounds().right() on right.
+    {
+      int side_panel_start = 0;
+      vts_stub.right_active = false;
+      vts_stub.shadow_room = zan::kRailInPlaceShadowRoomDip;
+/* SIDE_PANEL_CLIP */
+      assert(side_panel_start == 248);
+      vts_stub.right_active = true;
+/* SIDE_PANEL_CLIP */
+      assert(side_panel_start == 288);
+      vts_stub.right_active = false;
+      vts_stub.shadow_room = 0;
+    }
     // C1, C2, C3: zan_sidebar_right requires zan_rail_in_place and latches it.
     {
       vts_stub.right_active = true;
@@ -355,8 +389,22 @@ int main(int argc, char** argv) {
       horizontal_layout.vertical_tab_strip_collapsed_state = prev_state;
     }
 /* RAIL_REGION_WIDTH */
-    // Expanded region width includes zan_resting_gap (240 + 8 = 248).
-    assert(zan_region_width == 248);
+    // Expanded region width during kPinningPending includes zan_resting_gap
+    // plus 40 DIP shadow room (240 + 8 + 40 = 288).
+    assert(zan_region_width == 288);
+    {
+      auto prev_state = horizontal_layout.vertical_tab_strip_collapsed_state;
+      const bool prev_hover = vts_stub.hover;
+      horizontal_layout.vertical_tab_strip_collapsed_state =
+          VerticalTabStripCollapsedState::kExpanded;
+      vts_stub.hover = false;
+      const auto zan_rail_motion = zan::RailInPlaceMotionState::kIdle;
+/* RAIL_REGION_WIDTH */
+      // Settled pinned drops shadow room back to 0 (240 + 8 = 248).
+      assert(zan_region_width == 248);
+      vts_stub.hover = prev_hover;
+      horizontal_layout.vertical_tab_strip_collapsed_state = prev_state;
+    }
 /* RAIL_PAGE_INSET */
     assert(zan_rail_inset == 52);
     // C4, C5, C6: region x, page horizontal inset, and unclipped contents inset.
@@ -376,7 +424,8 @@ int main(int argc, char** argv) {
 /* RAIL_INSET_HORIZONTAL */
 /* RAIL_UNCLIPPED_INSET */
       if (zan_sidebar_right) {
-        assert(zan_region_x == 10 + 1280 - 248);
+        assert(zan_region_x ==
+               10 + 1280 - (248 + zan::kRailInPlaceShadowRoomDip));
         assert(!params.last_leading && params.last_inset == 52);
         assert(unclipped_contents_region.x() == 10 &&
                unclipped_contents_region.width() == 1280 - 52);
@@ -438,9 +487,11 @@ int main(int argc, char** argv) {
       const gfx::Rect available_space{8, 0, 1024, 760};
       const gfx::Rect start_rect{8, 0, 1024, 760};
       const int gap = 8;
+      {
 /* MCV_GAP_GRIP */
-      assert(grip_stub.trailing == active_right);
-      assert(gap_x == (active_right ? available_space.right() : 0));
+        assert(grip_stub.trailing == active_right);
+        assert(gap_x == (active_right ? available_space.right() : 0));
+      }
     }
   }
   std::puts("Native toolbar: y=40, no separators, 0 DIP extra top inset, RTL and flyout passed");

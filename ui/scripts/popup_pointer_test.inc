@@ -2,6 +2,7 @@
 #import <objc/runtime.h>
 #include <cassert>
 #include "chrome/browser/ui/zan/zan_popup.h"
+#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 
 namespace content {
 struct NativeEventProcessorObserver {

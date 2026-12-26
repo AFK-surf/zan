@@ -63,6 +63,7 @@
 #include "ui/base/clipboard/clipboard.h"
 #include "ui/base/clipboard/clipboard_buffer.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
+#include "ui/views/view_targeter.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/compositor/layer.h"
 #include "ui/events/event.h"
@@ -106,6 +107,9 @@ ZanShellView::ZanShellView(
       window_id_(base::NumberToString(browser->GetSessionID().id())) {
   SetID(kZanShellViewId);
   SetBackground(nullptr);
+  if (IsRailInPlaceDevEnabled()) {
+    SetEventTargeter(std::make_unique<views::ViewTargeter>(this));
+  }
   sidebar_push_slide_.SetSlideDuration(
       base::Milliseconds(kSidebarPushSlideMs));
   sidebar_push_slide_.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN);
@@ -914,6 +918,51 @@ void ZanShellView::SetRestingGapDip(int gap_dip) {
   }
 }
 
+void ZanShellView::SetShadowRoomDip(int shadow_room_dip) {
+  const int safe = shadow_room_dip > 0 ? shadow_room_dip : 0;
+  const bool changed = (shadow_room_dip_ != safe);
+  shadow_room_dip_ = safe;
+  SetSidebarShadowRoomPassthroughPlatform(
+      invar_host_, shadow_room_dip_,
+      IsSidebarOnVisualRightEdge(IsRightSideActive(), base::i18n::IsRTL()));
+  if (changed && invar_sidebar_) {
+    invar_sidebar_->PushSnapshot();
+  }
+}
+
+bool ZanShellView::DoesIntersectRect(const views::View* target,
+                                     const gfx::Rect& rect) const {
+  if (!views::ViewTargeterDelegate::DoesIntersectRect(target, rect)) {
+    return false;
+  }
+  if (shadow_room_dip_ <= 0) {
+    return true;
+  }
+  const bool visual_right =
+      IsSidebarOnVisualRightEdge(IsRightSideActive(), base::i18n::IsRTL());
+  if (!DoesRectIntersectRailInPlaceCardBand(
+          rect.x(), rect.width(), width(), visual_right, shadow_room_dip_)) {
+    return false;
+  }
+#if BUILDFLAG(IS_WIN)
+  if (invar_host_ && invar_host_->GetVisible() &&
+      !invar_host_->children().empty()) {
+    for (const views::View* child : invar_host_->children()) {
+      if (!child->GetVisible()) {
+        continue;
+      }
+      const gfx::Rect child_rect =
+          views::View::ConvertRectToTarget(this, child, rect);
+      if (child->HitTestRect(child_rect)) {
+        return true;
+      }
+    }
+    return false;
+  }
+#endif
+  return true;
+}
+
 void ZanShellView::OnRailInPlaceMotionEvent(RailInPlaceMotionEvent event) {
   const bool active = IsRailInPlaceActive();
   const RailInPlaceMotionEvent effective_event =
@@ -1177,8 +1226,13 @@ void ZanShellView::OnEvent(const ui::Event& event) {
 #else
   views::View::ConvertPointFromScreen(this, &pt);
 #endif
+  const HorizontalSpan card_span = TrimRailInPlaceShadowRoom(
+      0, width(),
+      IsSidebarOnVisualRightEdge(IsRightSideActive(), base::i18n::IsRTL()),
+      shadow_room_dip_);
   if (ShouldDismissSidebarTransientOnOutsidePointer(
-          sidebar_press_monitor_ != nullptr, pt.x(), pt.y(), width(), height())) {
+          sidebar_press_monitor_ != nullptr, pt.x() - card_span.x, pt.y(),
+          card_span.width, height())) {
     DismissSidebarTransientPopovers();
   }
 }

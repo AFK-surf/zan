@@ -17,10 +17,15 @@ bool CanFocusPopupWindowPlatform(views::Widget* /*widget*/) {
   return false;
 }
 
+void SetSidebarShadowRoomPassthroughPlatform(views::NativeViewHost* /*host*/,
+                                             int /*shadow_room_dip*/,
+                                             bool /*visual_right_side*/) {}
+
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
                                    void* /*native_view*/,
                                    bool /*forward_browser_shortcuts*/,
-                                   uint64_t /*vsync_surface_key*/) {
+                                   uint64_t /*vsync_surface_key*/,
+                                   bool /*wrap_shadow_room_passthrough*/) {
   return false;
 }
 

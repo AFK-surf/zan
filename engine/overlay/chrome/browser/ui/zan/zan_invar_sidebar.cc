@@ -2602,11 +2602,13 @@ void ZanInvarSidebar::ApplyInitialWindowPreferences(
   const PrefService* prefs = TopToolbarPrefsFor(browser->GetProfile());
   if (!prefs) {
     const bool initial_preferred = !IsTopToolbarHiddenForBrowser(browser);
-    if (IsEffectiveTopToolbarVisible(initial_preferred,
-                                     IsRailInPlaceDevEnabled(), side_right)) {
-      if (!TopToolbarPreferredVisibleForBrowser(browser).has_value()) {
-        SetTopToolbarPreferredVisibleForBrowser(browser, initial_preferred);
-      }
+    const bool host_cap = IsRailInPlaceDevEnabled();
+    if (ShouldCapturePrivateWindowTopToolbarPreference(
+            /*has_profile_prefs=*/false, host_cap, side_right,
+            TopToolbarPreferredVisibleForBrowser(browser).has_value())) {
+      SetTopToolbarPreferredVisibleForBrowser(browser, initial_preferred);
+    }
+    if (IsEffectiveTopToolbarVisible(initial_preferred, host_cap, side_right)) {
       SetTopToolbarHiddenForBrowser(browser, false);
     }
     return;
@@ -2640,8 +2642,11 @@ bool ZanInvarSidebar::TopToolbarPreferredVisible(
 void ZanInvarSidebar::ApplyTopToolbarPreference() {
   const bool host_cap = shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled();
   const bool side_right = IsSidebarSideRightPreferredForBrowser(browser_);
-  if (browser_ && !TopToolbarPrefsFor(browser_->GetProfile()) && host_cap &&
-      side_right && !TopToolbarPreferredVisibleForBrowser(browser_).has_value()) {
+  if (browser_ &&
+      ShouldCapturePrivateWindowTopToolbarPreference(
+          TopToolbarPrefsFor(browser_->GetProfile()) != nullptr, host_cap,
+          side_right,
+          TopToolbarPreferredVisibleForBrowser(browser_).has_value())) {
     // Capture the private/guest window's pre-force toolbar visibility before
     // right-side placement forces it visible, so switching back to Left
     // restores the original state on both macOS and Windows.
@@ -3149,9 +3154,11 @@ bool ZanInvarSidebar::OnAddedToWidget() {
                << surface_id_;
     return false;
   }
-  if (!AttachInvarNativeViewPlatform(host_view_, native_view,
-                                     /*forward_browser_shortcuts=*/true,
-                                     reinterpret_cast<uint64_t>(this))) {
+  if (!AttachInvarNativeViewPlatform(
+          host_view_, native_view,
+          /*forward_browser_shortcuts=*/true,
+          reinterpret_cast<uint64_t>(this),
+          /*wrap_shadow_room_passthrough=*/IsRailInPlaceDevEnabled())) {
     LOG(ERROR) << "[zan-invar] platform attach failed for sidebar surface "
                << surface_id_;
     return false;
@@ -11434,6 +11441,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     if (rail_in_place) {
       snap.Set("railInPlace", true);
       snap.Set("spansWindow", true);
+      // Horizontal-only page-facing shadow margin (`y`, height, top, bottom,
+      // and window-edge side unchanged; right side shifts surface origin toward
+      // the webpage by `shadowRoom`).
+      snap.Set("shadowRoom", shell_view_->shadow_room_dip());
     }
     const bool is_collapsed =
         state_controller_ && state_controller_->IsCollapsed();
@@ -11446,7 +11457,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         rail_in_place, is_collapsed, shell_view_->flyout_layout_active(),
         collapsed_rail);
     snap.Set("sidebarPresentation", std::string(presentation));
-    if (shell_view_->docking_flyout_active()) {
+    if (IsRailInPlaceSidebarDocking(rail_in_place,
+                                    shell_view_->docking_flyout_active(),
+                                    shell_view_->rail_in_place_motion_state())) {
       snap.Set("sidebarDocking", true);
     }
     gfx::Point sidebar_origin;
