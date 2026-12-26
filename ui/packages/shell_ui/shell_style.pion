@@ -770,6 +770,11 @@ pub fn shell_url_parts(url : String) -> (String, String) {
 ///| Durations (ms). Literals: package lets in other files read these only inside functions.
 ///| Keyboard-initiated, high-frequency (address palette, command bar, tab switch, focus washes): <= 120.
 pub let MO_KEY_MS : Double = 100.0
+///| Active-tab card selection cross-fade: front-loaded frame-0 onset + crisp ease-out so the newly active row
+///| lights up on the commit frame (<= 16.7ms) and overtakes the previous row within 1 frame (< 33ms @ 60Hz)
+///| while retaining a smooth multi-frame tail rather than a harsh snap.
+pub let MO_TAB_ACTIVATE_MS : Double = 75.0
+pub let MO_TAB_ACTIVATE_ONSET : Double = 0.25
 ///| The one hover / focus wash speed across the shell (sidebar rows, icon buttons, rows, chips): <= 160.
 pub let MO_HOVER_MS : Double = 120.0
 ///| Asymmetric hover timings (emil-design-eng): crisp 75ms enter, silky 120ms release.
@@ -870,6 +875,7 @@ pub fn shell_fade(
   ease? : (Double) -> Double,
   instant_on~ : () -> Bool = fn() -> Bool { false },
   instant_off~ : () -> Bool = fn() -> Bool { false },
+  onset_on~ : Double = 0.0,
 ) -> () -> Double {
   let e = match ease {
     Some(f) => f
@@ -881,6 +887,9 @@ pub fn shell_fade(
       if signals::untracked(instant_on) {
         way.put(1.0)
       } else {
+        if onset_on > 0.0 && way.shown(v) < onset_on {
+          way.put(onset_on)
+        }
         shell_go(way, v, 1.0, duration_ms, ease=e)
       }
     } else if signals::untracked(instant_off) {
@@ -890,6 +899,23 @@ pub fn shell_fade(
     }
   }, at_start=false)
   fn() -> Double { way.shown(v) }
+}
+
+///| Active-tab selection highlight fade: front-loaded onset on frame 0 + strong ease-out over `MO_TAB_ACTIVATE_MS`
+///| so rapid tab switching highlights the new row immediately while keeping a smooth cross-fade tail.
+pub fn shell_tab_active_fade(
+  v : view::View,
+  active : () -> Bool,
+  instant_on~ : () -> Bool = fn() -> Bool { false },
+) -> () -> Double {
+  shell_fade(
+    v,
+    active,
+    duration_ms=MO_TAB_ACTIVATE_MS,
+    ease=shell_ease_out(),
+    instant_on=instant_on,
+    onset_on=MO_TAB_ACTIVATE_ONSET,
+  )
 }
 
 ///| An enter / exit presence for a view mounted by `show(..., leave=exit_ms)`: 0 -> 1 over `enter_ms` when

@@ -1,0 +1,189 @@
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+fn active_highlight_test_tab(id : String, folder_id~ : String = "") -> ShellTabItem {
+  ShellTabItem::{
+    id: id,
+    title: "Tab " + id,
+    url: "https://example.test/" + id,
+    folder_id: folder_id,
+    space_id: "sp-work",
+    pinned: folder_id != "",
+    favorite: false,
+    active: false,
+    playing_audio: false,
+    muted: false,
+    loading: false,
+    split_id: "",
+    unloaded: false,
+    discarded: false,
+  }
+}
+
+///| Highest alpha (0..255) among painted rects whose vertical center lies inside `row_rect`
+///| and whose RGB matches the light-mode selected tab card (`>= 240` per channel).
+fn row_selected_wash_alpha(
+  rects : Array[(Double, Double, Double, Double, Int64)],
+  row_rect : (Double, Double, Double, Double),
+) -> Int {
+  let (_, ry, _, rh) = row_rect
+  let top = ry
+  let bot = ry + rh
+  let mut best = 0
+  for rect in rects {
+    let (_, y, w, h, rgba) = rect
+    let cy = y + h * 0.5
+    if cy >= top && cy <= bot && w >= 120.0 && h >= 28.0 && h <= rh + 2.0 {
+      let r = ((rgba >> 24) & 0xFFL).to_int()
+      let g = ((rgba >> 16) & 0xFFL).to_int()
+      let b = ((rgba >> 8) & 0xFFL).to_int()
+      let a = (rgba & 0xFFL).to_int()
+      if r >= 240 && g >= 240 && b >= 240 && a > best {
+        best = a
+      }
+    }
+  }
+  best
+}
+
+test "100-tab active highlight onset, dominance (< 33ms @ 60Hz), and O(1) tab_by_id fanout" {
+  let field = ui::Field::new()
+  let suggest = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
+  let active_id = signals::signal("tab-1")
+  let tab_ids : Array[String] = []
+  let tab_map : Map[String, ShellTabItem] = Map::new()
+  for i in 1..<101 {
+    let id = "tab-\{i}"
+    tab_ids.push(id)
+    tab_map[id] = active_highlight_test_tab(id)
+  }
+  let tab_by_id_calls : signals::Ref[Int] = signals::ref_new(0)
+  let base = ntp_test_model(field, suggest)
+  let model = ShellModel::{
+    ..base,
+    dark: fn() { false },
+    active_tab_id: fn() { active_id.get() },
+    today_tab_ids: fn() { tab_ids },
+    tab_by_id: fn(id : String) {
+      tab_by_id_calls.v += 1
+      tab_map.get(id)
+    },
+    tabs: fn() {
+      let out : Array[ShellTabItem] = []
+      for id in tab_ids {
+        if tab_map.get(id) is Some(t) { out.push(t) }
+      }
+      out
+    },
+  }
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      build_embedded_sidebar(root, model, fn(_i) { () })
+    },
+    w=240.0,
+    h=720.0,
+    scale=1.0,
+    fanout_limit=64,
+  )
+  t.draw()
+  let r1 = t.get(view::Role::Button, label="Tab tab-1").rect
+  let r2 = t.get(view::Role::Button, label="Tab tab-2").rect
+  let a1_init = row_selected_wash_alpha(t.drawn_rects(), r1)
+  let a2_init = row_selected_wash_alpha(t.drawn_rects(), r2)
+  debug_assert(a1_init == 242, "initial active tab-1 wash must sit at resting 0xF2 (242), got \{a1_init}")
+  debug_assert(a2_init == 0, "initial inactive tab-2 wash must be clear, got \{a2_init}")
+
+  // Switch active tab from tab-1 -> tab-2 and sample every 16.67ms (60Hz) frame.
+  tab_by_id_calls.v = 0
+  active_id.set("tab-2")
+  t.draw()
+  let calls_after_switch = tab_by_id_calls.v
+  // O(1) guard: switching between top-level Today tabs must not rebuild the 100-tab key list.
+  debug_assert(calls_after_switch <= 2, "expected O(1) tab_by_id calls on 100-tab switch, got \{calls_after_switch}")
+
+  let f0_rects = t.drawn_rects()
+  let f0_new = row_selected_wash_alpha(f0_rects, r2)
+  let f0_old = row_selected_wash_alpha(f0_rects, r1)
+  // Frame 0 (0ms): front-loaded onset is immediately visible (>= 48) without a harsh full-alpha snap (< 242).
+  debug_assert(f0_new >= 48 && f0_new < 242, "frame-0 active highlight must onset smoothly (got new=\{f0_new}, old=\{f0_old})")
+
+  // Frame 1 (16.67ms, < 33ms @ 60Hz): new row must decisively surpass old row.
+  t.frame(ms=16.67)
+  let f1_rects = t.drawn_rects()
+  let f1_new = row_selected_wash_alpha(f1_rects, r2)
+  let f1_old = row_selected_wash_alpha(f1_rects, r1)
+  debug_assert(f1_new > f0_new, "frame-1 highlight must advance monotonically (f0=\{f0_new}, f1=\{f1_new})")
+  debug_assert(f1_new > f1_old, "new row must surpass old row by frame 1 (16.67ms < 33ms): new=\{f1_new}, old=\{f1_old}")
+
+  // Frame 2 (33.34ms): near-settled.
+  t.frame(ms=16.67)
+  let f2_rects = t.drawn_rects()
+  let f2_new = row_selected_wash_alpha(f2_rects, r2)
+  debug_assert(f2_new >= 215, "frame-2 highlight must be near-settled >= 215 (got \{f2_new})")
+
+  // Frame 5 (83.35ms > MO_TAB_ACTIVATE_MS): exact resting colors preserved.
+  t.frame(ms=50.01)
+  let f5_rects = t.drawn_rects()
+  let f5_new = row_selected_wash_alpha(f5_rects, r2)
+  let f5_old = row_selected_wash_alpha(f5_rects, r1)
+  debug_assert(f5_new == 242 && f5_old == 0, "settled resting wash must remain 242/0 (got \{f5_new}/\{f5_old})")
+
+  // Rapid mid-flight reversal: switch back to tab-1, advance 1 frame, then back to tab-2 without backward jump.
+  active_id.set("tab-1")
+  t.draw()
+  t.frame(ms=16.67)
+  let mid_t1 = row_selected_wash_alpha(t.drawn_rects(), r1)
+  debug_assert(mid_t1 >= 150, "mid-flight tab-1 must already be high (got \{mid_t1})")
+  active_id.set("tab-2")
+  t.draw()
+  let rev_t2 = row_selected_wash_alpha(t.drawn_rects(), r2)
+  debug_assert(rev_t2 >= 48, "reversed tab-2 must immediately stay above onset (got \{rev_t2})")
+  t.frame(ms=80.0)
+  debug_assert(row_selected_wash_alpha(t.drawn_rects(), r2) == 242, "reversed tab-2 settles cleanly")
+  t.dispose()
+}
+
+test "active_child O(1) fast path still reveals and hides collapsed-folder active tab" {
+  let field = ui::Field::new()
+  let suggest = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
+  let active_id = signals::signal("tab-1")
+  let folder = ShellFolderItem::{ id: "fld-1", name: "Folder", collapsed: true, parent_id: "" }
+  let folder_tab = active_highlight_test_tab("ftab-1", folder_id="fld-1")
+  let today_tab = active_highlight_test_tab("tab-1")
+  let tab_map : Map[String, ShellTabItem] = Map::new()
+  tab_map["tab-1"] = today_tab
+  tab_map["ftab-1"] = folder_tab
+  let base = ntp_test_model(field, suggest)
+  let model = ShellModel::{
+    ..base,
+    active_tab_id: fn() { active_id.get() },
+    folders: fn() { [folder] },
+    folder_by_id: fn(fid : String) { if fid == "fld-1" { Some(folder) } else { None } },
+    folder_tabs: fn(fid : String) { if fid == "fld-1" { [folder_tab] } else { [] } },
+    today_tab_ids: fn() { ["tab-1"] },
+    tab_by_id: fn(id : String) { tab_map.get(id) },
+    tabs: fn() { [folder_tab, today_tab] },
+  }
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      build_embedded_sidebar(root, model, fn(_i) { () })
+    },
+    w=240.0,
+    h=720.0,
+    scale=1.0,
+    fanout_limit=64,
+  )
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Tab ftab-1") is None, "collapsed folder tab hidden while Today tab is active")
+
+  active_id.set("ftab-1")
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Tab ftab-1") is Some(_), "activating collapsed folder tab reveals its row")
+
+  active_id.set("tab-1")
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Tab ftab-1") is None, "switching back to Today tab hides collapsed folder row")
+  t.dispose()
+}

@@ -3728,12 +3728,12 @@ fn build_tab_row_by(
         pointed_started.v = true
       }
     })
-    // Selected wash and lift cross-fade over MO_KEY_MS (tab switches are often Cmd+1...9 / Ctrl+Tab); the page
-    // itself switches at once. A row built selected, or promoted when the active tab closes, is selected at once.
-    let act_t = shell_fade(
+    // Selected wash and lift cross-fade with front-loaded onset over MO_TAB_ACTIVATE_MS so rapid tab switching
+    // (Cmd+1...9 / Ctrl+Tab) lights the new row on frame 0 and overtakes the previous row within 1 frame (< 33ms @ 60Hz).
+    // A row built selected, or promoted when the active tab closes, is selected at once.
+    let act_t = shell_tab_active_fade(
       slot,
       is_active,
-      duration_ms=MO_KEY_MS,
       instant_on=fn() {
         match hooks {
           Some(h) => match h.active_tab_snap_id {
@@ -5305,10 +5305,9 @@ fn build_split_tab_row_by(
       tab_pair_unbind(dr, slot, bound_left.v)
       tab_pair_unbind(dr, slot, bound_right.v)
     })
-    let group_act_t = shell_fade(
+    let group_act_t = shell_tab_active_fade(
       slot,
       group_active,
-      duration_ms=MO_KEY_MS,
       instant_on=fn() {
         match hooks {
           Some(h) => match h.active_tab_snap_id {
@@ -6669,7 +6668,7 @@ fn build_sidebar_contents(
           fn(tile : view::View, btn : headless::Button) -> Unit {
             let hover_t = shell_fade_asym(tile, fn() { btn.hovered() || btn.pressed() })
             // The open one is Zen's `essentials-favicon-bg` tile: the site's own color glowing 2pt round a plate.
-            let act_t = shell_fade(tile, fn() { fav_sig.get().active }, duration_ms=MO_KEY_MS)
+            let act_t = shell_tab_active_fade(tile, fn() { fav_sig.get().active })
             let _ = tile.fill().height(view::Live::Is(Some(FAV_TILE_H))).center()
             dr.fav_tiles.set(key, tile)
             if sorts {
@@ -7237,11 +7236,13 @@ fn build_sidebar_contents(
     // Single unified virtualized key sequence over Folders, expanded Folder tabs, Pinned tabs,
     // Divider, New Tab button, and Today tabs so ANY combination of 100+ Pinned/Folder/Today
     // rows stays strictly viewport-bounded (`O(viewport_h / 40pt)` attached rows, zero `View::each`).
+    // Only folder tabs can affect collapsed-folder visibility in `sidebar_list_keys_of`; returning ("", "") for
+    // top-level Today/Pinned tabs keeps `rows` strictly O(1) (zero 100-tab key-list rebuild) on active-tab switches.
     let active_child = signals::computed(fn(_) -> (String, String) {
       let id = model.active_tab_id()
       match model.tab_by_id(id) {
-        Some(tab) => (tab.folder_id, id)
-        None => ("", "")
+        Some(tab) if tab.folder_id != "" => (tab.folder_id, id)
+        _ => ("", "")
       }
     })
     let folder_row = match hooks { Some(h) => h.folder_row; None => None }
@@ -7447,7 +7448,7 @@ fn build_sidebar_contents(
             None => false
           }
           if !visible_now {
-            for key in signals::untracked(sidebar_list_keys) {
+            for key in signals::untracked(fn() { rows.get().raw }) {
               if key_contains_tab(key, aid) {
                 list_place.bring(stable_key(key), offset=0.0 - SP_8)
                 break
