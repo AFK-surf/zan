@@ -262,7 +262,9 @@ bool IsSystemDrmAvailable() {
       loader && loader->is_loaded(), IsWinDrmLoaderCapsReady(loader));
 #elif BUILDFLAG(IS_MAC)
   if (!IsMacRemoteLoadAttempted()) return true;
-  return HasMacRemoteWebViewApi();
+  const ZanWebViewApi* api = GetMacRemoteWebViewApi();
+  return api != nullptr && api->capabilities != nullptr &&
+         (api->capabilities() & IV_WEB_CAN_SHOW) != 0;
 #else
   return false;
 #endif

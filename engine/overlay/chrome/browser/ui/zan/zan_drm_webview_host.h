@@ -49,11 +49,13 @@ inline constexpr uint32_t DrmWebViewCapabilitiesUnsupportedMask(uint64_t caps) {
 }
 
 // Effective master-switch unsupported mask for `DrmWebViewContainerHost`.
-// Keeps `kDrmInvarNoCookieReconcile` until Slice M3 verifies real macOS window
-// cookie round-trip and FairPlay playback on `sf-00`.
+// Slice M3 verified real macOS window lifecycle, Normal/OTR cookie round-trip,
+// CHIPS partitioning, SetMuted, and FairPlay/HLS playback on Real Chromium
+// 159.0.8154.113; master-switch readiness is now determined purely by runtime
+// `iv_web_capabilities()` (0 on full macOS 14+ caps; missing CAN_SHOW /
+// CAN_KEEP / CAN_MUTE / KEYS_BEFORE_PAGE still blocks the master switch).
 inline constexpr uint32_t DrmWebViewUnsupportedMask(uint64_t caps) {
-  return DrmWebViewCapabilitiesUnsupportedMask(caps) |
-         kDrmInvarNoCookieReconcile;
+  return DrmWebViewCapabilitiesUnsupportedMask(caps);
 }
 
 namespace detail {
