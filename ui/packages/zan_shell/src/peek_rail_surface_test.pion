@@ -24,48 +24,22 @@ test "Peek rail wire JSON decodes the host's button states, pill side, theme and
   })
 }
 
-test "Peek header wire JSON decodes mode, navigation flags, URL parts, split toggle, barHeight, width, and lease" {
+test "Peek rail wire JSON decodes Arc rail payload, lease, and 34pt defaults (ignoring retired header fields)" {
   with_zan_test_signal_checks(fn() {
-    let raw = "{\"peekRailOnly\":true,\"peekRail\":{\"lease\":42,\"mode\":\"header\",\"dark\":true,\"accent\":4288217855,\"url\":\"https://en.wikipedia.org/wiki/Website\",\"host\":\"en.wikipedia.org\",\"path\":\"/wiki/Website\",\"loading\":true,\"back\":8,\"forward\":1,\"reload\":2,\"expand\":4,\"split\":0,\"close\":3,\"showSplit\":false,\"confirming\":true,\"label\":\"Confirm\",\"pillGap\":6.5,\"pillLabel\":48.0,\"pillWords\":46.5,\"barHeight\":41,\"width\":1014}}"
-    match peek_rail_root(raw) {
+    let rail_raw = "{\"peekRailOnly\":true,\"peekRail\":{\"lease\":7,\"mode\":\"rail\",\"buttonSize\":34,\"left\":12,\"top\":12,\"gap\":10,\"shown\":3,\"close\":1,\"expand\":0,\"split\":8,\"confirming\":false,\"dark\":true,\"accent\":4288217855}}"
+    match peek_rail_root(rail_raw) {
       Some(root) => {
-        if peek_rail_lease(root) != 42 {
-          panic("header payload must preserve lease 42")
+        if peek_rail_lease(root) != 7 {
+          panic("Arc rail payload must preserve lease 7")
         }
         let s = peek_rail_from_root(root)
-        if s.mode != "header" || !s.dark || s.accent != 4288217855L ||
-          s.url != "https://en.wikipedia.org/wiki/Website" || s.host != "en.wikipedia.org" || s.path != "/wiki/Website" ||
-          !s.loading || s.back != shell_ui::PEEK_OFF || s.forward != shell_ui::PEEK_HOVER || s.reload != shell_ui::PEEK_PRESS ||
-          s.expand != shell_ui::PEEK_FOCUS || s.split != 0 || s.close != (shell_ui::PEEK_HOVER | shell_ui::PEEK_PRESS) ||
-          s.show_split || !s.confirming || s.label != "Confirm" || s.pill_gap != 6.5 || s.pill_label != 48.0 ||
-          s.pill_words != 46.5 || s.bar_height != 41.0 || s.width != 1014.0 {
-          panic("peek header JSON fields mismatch")
-        }
-      }
-      None => panic("header payload must parse via peek_rail_root")
-    }
-
-    // Defaults: omitted showSplit defaults to true, non-positive barHeight falls back to 41.0, width defaults to 0.0.
-    let defaults_raw = "{\"peekRailOnly\":true,\"peekRail\":{\"mode\":\"header\",\"barHeight\":0,\"width\":-50}}"
-    match parse_peek_rail_json(defaults_raw) {
-      Some(s) =>
-        if s.mode != "header" || !s.show_split || s.bar_height != shell_ui::PEEK_HEADER_HEIGHT || s.width != 0.0 ||
-          s.loading || s.url != "" || s.host != "" || s.path != "" {
-          panic("peek header defaults mismatch")
-        }
-      None => panic("defaults header payload must decode")
-    }
-
-    // Arc floating rail payload (`mode: "rail"`, confirming=false): explicit buttonSize=34, defaults buttonSize=34
-    // when omitted, while legacy `mode: ""` without buttonSize retains 32pt compatibility.
-    let rail_raw = "{\"peekRailOnly\":true,\"peekRail\":{\"lease\":7,\"mode\":\"rail\",\"buttonSize\":34,\"left\":12,\"top\":12,\"gap\":10,\"shown\":3,\"close\":1,\"expand\":0,\"split\":8,\"confirming\":false,\"dark\":true,\"accent\":4288217855}}"
-    match parse_peek_rail_json(rail_raw) {
-      Some(s) =>
-        if s.mode != "rail" || s.button_size != 34.0 || s.inset_left != 12.0 || s.inset_top != 12.0 ||
+        if s.button_size != 34.0 || s.inset_left != 12.0 || s.inset_top != 12.0 ||
           s.spacing != 10.0 || s.shown != 3 || s.close != shell_ui::PEEK_HOVER || s.split != shell_ui::PEEK_OFF ||
-          s.confirming || !s.dark || s.pill_gap != 0.0 || s.pill_label != 0.0 || s.pill_words != 0.0 {
+          s.confirming || !s.dark || s.accent != 4288217855L ||
+          s.pill_gap != 0.0 || s.pill_label != 0.0 || s.pill_words != 0.0 {
           panic("Arc rail wire JSON fields mismatch")
         }
+      }
       None => panic("Arc rail payload must decode")
     }
     match parse_peek_rail_json("{\"peekRailOnly\":true,\"peekRail\":{\"mode\":\"rail\"}}") {
@@ -77,10 +51,26 @@ test "Peek header wire JSON decodes mode, navigation flags, URL parts, split tog
     }
     match parse_peek_rail_json("{\"peekRailOnly\":true,\"peekRail\":{\"shown\":3}}") {
       Some(s) =>
-        if s.mode != "" || s.button_size != 32.0 {
-          panic("legacy empty mode without buttonSize must keep 32pt compatibility")
+        if s.button_size != 34.0 || s.inset_left != 12.0 || s.inset_top != 12.0 || s.spacing != 10.0 {
+          panic("minimal rail payload defaults must resolve to 34pt buttonSize, 12pt room, 10pt gap")
         }
-      None => panic("legacy empty mode payload must decode")
+      None => panic("minimal rail payload must decode")
+    }
+    // Retired header keys in wire JSON are ignored cleanly while rail fields and lease remain intact.
+    let retired_raw = "{\"peekRailOnly\":true,\"peekRail\":{\"lease\":42,\"mode\":\"header\",\"dark\":true,\"url\":\"https://example.com/a\",\"host\":\"example.com\",\"path\":\"/a\",\"loading\":true,\"back\":8,\"forward\":1,\"reload\":2,\"expand\":4,\"split\":0,\"close\":3,\"showSplit\":false,\"barHeight\":41,\"width\":1014}}"
+    match peek_rail_root(retired_raw) {
+      Some(root) => {
+        if peek_rail_lease(root) != 42 {
+          panic("payload with retired header fields must preserve lease 42")
+        }
+        let s = peek_rail_from_root(root)
+        if !s.dark || s.expand != shell_ui::PEEK_FOCUS || s.split != 0 ||
+          s.close != (shell_ui::PEEK_HOVER | shell_ui::PEEK_PRESS) ||
+          s.button_size != 34.0 || s.inset_left != 12.0 || s.inset_top != 12.0 || s.spacing != 10.0 {
+          panic("retired header keys must be ignored without corrupting rail fields")
+        }
+      }
+      None => panic("payload with retired header keys must still decode")
     }
   })
 }

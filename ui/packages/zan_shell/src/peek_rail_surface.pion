@@ -45,36 +45,11 @@ pub fn peek_rail_lease(root : json::JsonValue) -> Int {
 pub fn peek_rail_from_root(root : json::JsonValue) -> shell_ui::PeekRailState {
   let empty = shell_ui::PeekRailState::empty()
   match json::obj_get(root, "peekRail") {
-    Some(m) if m is json::JsonValue::JObj(_) => {
-      let mode = jv_str(m, "mode", empty.mode)
-      let default_btn = if mode == "rail" {
-        shell_ui::PEEK_RAIL_BUTTON
-      } else {
-        shell_ui::PEEK_RAIL_LEGACY_BUTTON
-      }
-      let default_inset = if mode == "rail" {
-        shell_ui::PEEK_RAIL_ROOM
-      } else {
-        empty.inset_left
-      }
-      let default_gap = if mode == "rail" {
-        shell_ui::PEEK_RAIL_GAP
-      } else {
-        empty.spacing
-      }
+    Some(m) if m is json::JsonValue::JObj(_) =>
       shell_ui::PeekRailState::{
-        mode,
         close: jv_int(m, "close", 0),
         expand: jv_int(m, "expand", 0),
         split: jv_int(m, "split", 0),
-        back: jv_int(m, "back", 0),
-        forward: jv_int(m, "forward", 0),
-        reload: jv_int(m, "reload", 0),
-        url: jv_str(m, "url", empty.url),
-        host: jv_str(m, "host", empty.host),
-        path: jv_str(m, "path", empty.path),
-        loading: jv_bool(m, "loading", false),
-        show_split: jv_bool(m, "showSplit", empty.show_split),
         confirming: jv_bool(m, "confirming", false),
         dark: jv_bool(m, "dark", false),
         accent: jv_int64(m, "accent", empty.accent),
@@ -82,16 +57,12 @@ pub fn peek_rail_from_root(root : json::JsonValue) -> shell_ui::PeekRailState {
         pill_gap: jv_double(m, "pillGap"),
         pill_label: jv_double(m, "pillLabel"),
         pill_words: jv_double(m, "pillWords"),
-        bar_height: jv_pos_double_or(m, "barHeight", empty.bar_height),
-        width: jv_double(m, "width"),
-        button_size: jv_pos_double_or(m, "buttonSize", default_btn),
-        // An older host says nothing of where the buttons go: the legacy rail's place for all three.
-        inset_left: jv_double_or(m, "left", default_inset),
-        inset_top: jv_double_or(m, "top", default_inset),
-        spacing: jv_double_or(m, "gap", default_gap),
+        button_size: jv_pos_double_or(m, "buttonSize", shell_ui::PEEK_RAIL_BUTTON),
+        inset_left: jv_double_or(m, "left", shell_ui::PEEK_RAIL_ROOM),
+        inset_top: jv_double_or(m, "top", shell_ui::PEEK_RAIL_ROOM),
+        spacing: jv_double_or(m, "gap", shell_ui::PEEK_RAIL_GAP),
         shown: clamp_shown(jv_int(m, "shown", empty.shown)),
       }
-    }
     _ => empty
   }
 }
