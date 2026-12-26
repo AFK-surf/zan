@@ -81,67 +81,77 @@ export const BUILD_FIELDS = [
 ];
 export const RECORD_FIELDS = ["schemaVersion", "source", "artifactSha256", ...BUILD_FIELDS];
 
+function stripSentryToken(sourceEnv = process.env) {
+  const clean = { ...sourceEnv };
+  if (!clean.PATH && process.env.PATH) clean.PATH = process.env.PATH;
+  delete clean.SENTRY_AUTH_TOKEN;
+  return clean;
+}
+
 function git(repo, args, opts = {}) {
+  const env = stripSentryToken(opts.env || process.env);
   return execFileSync("git", ["-C", repo, ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 64 * 1024 * 1024,
     ...opts,
+    env,
   });
 }
 
-function tryGit(repo, args) {
+function tryGit(repo, args, opts = {}) {
   try {
-    return git(repo, args).trim();
+    return git(repo, args, opts).trim();
   } catch {
     return null;
   }
 }
 
-export function hasCommit(repo, rev) {
-  return tryGit(repo, ["cat-file", "-e", `${rev}^{commit}`]) !== null;
+export function hasCommit(repo, rev, { env } = {}) {
+  return tryGit(repo, ["cat-file", "-e", `${rev}^{commit}`], { env }) !== null;
 }
 
-export function ensureCommit(repo, rev, { fetch = false, remote = "origin" } = {}) {
-  if (hasCommit(repo, rev)) return;
+export function ensureCommit(repo, rev, { fetch = false, remote = "origin", env } = {}) {
+  if (hasCommit(repo, rev, { env })) return;
   if (fetch) {
-    tryGit(repo, ["fetch", "--no-tags", "--depth=1", remote, rev]);
-    if (hasCommit(repo, rev)) return;
+    tryGit(repo, ["fetch", "--no-tags", "--depth=1", remote, rev], { env });
+    if (hasCommit(repo, rev, { env })) return;
   }
   throw new Error(
     `commit ${rev} is not in ${repo}${fetch ? ` and could not be fetched from ${remote}` : " (pass --fetch to fetch it)"}`,
   );
 }
 
-function blobAt(repo, commit, file) {
-  return tryGit(repo, ["rev-parse", "--verify", "--quiet", `${commit}:${file}`]);
+function blobAt(repo, commit, file, opts = {}) {
+  return tryGit(repo, ["rev-parse", "--verify", "--quiet", `${commit}:${file}`], opts);
 }
 
-export function showAt(repo, commit, file) {
-  return git(repo, ["show", `${commit}:${file}`]);
+export function showAt(repo, commit, file, { env } = {}) {
+  return git(repo, ["show", `${commit}:${file}`], { env });
 }
 
-export function describeBuild(repo, rev, platform, { gnProfile = "default", schemaVersion = SCHEMA_VERSION } = {}) {
+export function describeBuild(repo, rev, platform, { gnProfile = "default", schemaVersion = SCHEMA_VERSION, env } = {}) {
   if (!GN_PLATFORM[platform]) throw new Error(`unknown platform ${platform} (expected ${PLATFORMS.join(" or ")})`);
   if (!GN_PROFILES.includes(gnProfile)) throw new Error(`GN profile ${gnProfile} is not one of ${GN_PROFILES.join(", ")}`);
   const algo = DIGESTS[schemaVersion];
   if (!algo) throw new Error(`unknown schemaVersion ${schemaVersion}`);
-  const zanCommit = git(repo, ["rev-parse", "--verify", `${rev}^{commit}`]).trim();
-  const zanTree = git(repo, ["rev-parse", `${zanCommit}^{tree}`]).trim();
-  const overlayTree = blobAt(repo, zanCommit, "engine/overlay");
+  const gitOpts = { env };
+  const zanCommit = git(repo, ["rev-parse", "--verify", `${rev}^{commit}`], gitOpts).trim();
+  const zanTree = git(repo, ["rev-parse", `${zanCommit}^{tree}`], gitOpts).trim();
+  const overlayTree = blobAt(repo, zanCommit, "engine/overlay", gitOpts);
   if (!overlayTree) throw new Error(`engine/overlay is missing at ${zanCommit}`);
   const patchHash = crypto.createHash("sha256");
   for (const file of algo.patchInputs) {
-    patchHash.update(`${file} ${blobAt(repo, zanCommit, file) ?? "absent"}\n`);
+    patchHash.update(`${file} ${blobAt(repo, zanCommit, file, gitOpts) ?? "absent"}\n`);
   }
   const profile = profileFiles(gnProfile, GN_PLATFORM[platform]).map((f) => `engine/gn/${f}`);
-  if (profile.length && !blobAt(repo, zanCommit, profile[0])) throw new Error(`GN profile ${gnProfile} is missing at ${zanCommit}`);
+  if (profile.length && !blobAt(repo, zanCommit, profile[0], gitOpts)) throw new Error(`GN profile ${gnProfile} is missing at ${zanCommit}`);
   const gnArgs = mergeArgs(
-    showAt(repo, zanCommit, "engine/gn/common.gn"),
-    showAt(repo, zanCommit, `engine/gn/${GN_PLATFORM[platform]}.gn`),
-    profile.filter((f) => blobAt(repo, zanCommit, f)).map((f) => showAt(repo, zanCommit, f)),
+    showAt(repo, zanCommit, "engine/gn/common.gn", gitOpts),
+    showAt(repo, zanCommit, `engine/gn/${GN_PLATFORM[platform]}.gn`, gitOpts),
+    profile.filter((f) => blobAt(repo, zanCommit, f, gitOpts)).map((f) => showAt(repo, zanCommit, f, gitOpts)),
   );
-  const manifest = JSON.parse(showAt(repo, zanCommit, "engine-manifest.json"));
+  const manifest = JSON.parse(showAt(repo, zanCommit, "engine-manifest.json", gitOpts));
   if (!/^[0-9a-f]{40}$/.test(manifest.chromiumCommit || "")) {
     throw new Error(`engine-manifest.json at ${zanCommit} has no chromiumCommit`);
   }
@@ -195,7 +205,7 @@ export function computeEngineKey(repoDir, ref = "HEAD", platform = "darwin-arm64
 // Every reason the record of `platform`'s artifact in `manifest` cannot be trusted as written: its shape, its binding
 // to the artifact, platform and Chromium pin, an allowed profile and digest version, and every git-derived field.
 // Returns [] for a sound record. The CLI and the tests both go through here.
-export function checkRecord(repo, manifest, platform) {
+export function checkRecord(repo, manifest, platform, { env } = {}) {
   const artifact = manifest.artifacts?.[platform];
   const record = artifact?.build;
   const problems = [];
@@ -218,7 +228,7 @@ export function checkRecord(repo, manifest, platform) {
   want("chromiumCommit", record.chromiumCommit === manifest.chromiumCommit, `recorded ${record.chromiumCommit}, manifest pins ${manifest.chromiumCommit}`);
   want("gnProfile", GN_PROFILES.includes(record.gnProfile), `${record.gnProfile} is not one of ${GN_PROFILES.join(", ")}`);
   if (problems.length) return problems;
-  const actual = describeBuild(repo, record.zanCommit, platform, { gnProfile: record.gnProfile, schemaVersion: record.schemaVersion });
+  const actual = describeBuild(repo, record.zanCommit, platform, { gnProfile: record.gnProfile, schemaVersion: record.schemaVersion, env });
   for (const k of BUILD_FIELDS) want(k, actual[k] === record[k], `recorded ${record[k]}, git says ${actual[k]}`);
   return problems;
 }
@@ -256,8 +266,8 @@ export function checkRebinding(base, head, platform) {
 }
 
 // Engine input files of `platform` that differ between the commit a host was built from and `head`.
-export function engineDrift(repo, fromCommit, head = "HEAD", platform = "win32-x64", gnProfile = "default") {
-  const out = git(repo, ["diff", "--no-renames", "--name-only", "-z", fromCommit, head, "--", ...engineInputs(platform, gnProfile)]);
+export function engineDrift(repo, fromCommit, head = "HEAD", platform = "win32-x64", gnProfile = "default", { env } = {}) {
+  const out = git(repo, ["diff", "--no-renames", "--name-only", "-z", fromCommit, head, "--", ...engineInputs(platform, gnProfile)], { env });
   return out.split("\0").filter(Boolean).sort();
 }
 

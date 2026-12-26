@@ -19,7 +19,7 @@ import {
   ensureCommit,
   showAt,
 } from "../../engine/scripts/engine-build-id.mjs";
-import { inferPrevEngineVersion } from "../../engine/scripts/build-mac-host.mjs";
+import { inferPrevEngineVersion, validateSentrySymbolEnv } from "../../engine/scripts/build-mac-host.mjs";
 import { inferPrevWinEngineVersion, loadReleaseConfig, resourceNames } from "../../engine/scripts/gcp-win-release.mjs";
 import { resolveR2UploadAuth, uploadEngineFilesWithWrangler } from "../../engine/scripts/upload-engine-r2.mjs";
 import { detectGitHubRepoSlug, isEngineInputPath } from "./check-changelog-drift.mjs";
@@ -72,7 +72,7 @@ const ALLOWED_FLAGS = {
   "cut-hosts": new Set([
     "--repo", "--version", "--platform", "--out-dir", "--prev-mac", "--prev-win", "--baseline-dir",
     "--min-free-gib", "--allow-open-engine-prs", "--allow-args-change", "--gn-profile", "--deadline-minutes",
-    "--no-spot", "--machine-types", "--win-config",
+    "--no-spot", "--machine-types", "--win-config", "--upload-symbols", "--no-upload-symbols",
     "--skip-freeze", "--external-github-coordination", "--keep-win-disk", "--reuse-win-disk", "--dry-run", "--json",
   ]),
   prepare: new Set([
@@ -302,6 +302,28 @@ function normalizeDeadlineMinutes(raw) {
   return Number(str);
 }
 
+function normalizeUploadSymbols(opts) {
+  const { uploadSymbols, noUploadSymbols } = opts || {};
+  if (uploadSymbols !== undefined && typeof uploadSymbols !== "boolean") {
+    throw new Error(`Invalid uploadSymbols ${JSON.stringify(uploadSymbols)} (expected boolean)`);
+  }
+  if (noUploadSymbols !== undefined && typeof noUploadSymbols !== "boolean") {
+    throw new Error(`Invalid noUploadSymbols ${JSON.stringify(noUploadSymbols)} (expected boolean)`);
+  }
+  if (uploadSymbols !== undefined && noUploadSymbols !== undefined) {
+    throw new Error("Cannot specify both --upload-symbols and --no-upload-symbols");
+  }
+  if (uploadSymbols !== undefined) return uploadSymbols;
+  if (noUploadSymbols === true) return false;
+  return undefined;
+}
+
+export function stripSentryToken(sourceEnv = process.env) {
+  const clean = { ...sourceEnv };
+  delete clean.SENTRY_AUTH_TOKEN;
+  return clean;
+}
+
 function normalizePreparePlatformFlag(raw, flagName) {
   if (raw === undefined || raw === null || raw === "") return "";
   const clean = typeof raw === "string" ? raw.trim() : "";
@@ -397,8 +419,9 @@ export function classifyOpenPrs(prs, engineInputs = ENGINE_INPUTS) {
   return buckets;
 }
 
-export function computePlatformDrifts(repo, manifest, head = "HEAD", targetGnProfile = null) {
-  const headPin = JSON.parse(showAt(repo, head, "engine-manifest.json")).chromiumCommit;
+export function computePlatformDrifts(repo, manifest, head = "HEAD", targetGnProfile = null, { env } = {}) {
+  const cleanEnv = stripSentryToken(env || process.env);
+  const headPin = JSON.parse(showAt(repo, head, "engine-manifest.json", { env: cleanEnv })).chromiumCommit;
   const results = {};
   for (const platform of PLATFORMS) {
     const build = manifest?.artifacts?.[platform]?.build;
@@ -409,11 +432,11 @@ export function computePlatformDrifts(repo, manifest, head = "HEAD", targetGnPro
       };
       continue;
     }
-    ensureCommit(repo, build.zanCommit, { fetch: false });
-    const problems = checkRecord(repo, manifest, platform);
+    ensureCommit(repo, build.zanCommit, { fetch: false, env: cleanEnv });
+    const problems = checkRecord(repo, manifest, platform, { env: cleanEnv });
     const currentProfile = build.gnProfile || "default";
     const effectiveProfile = targetGnProfile || currentProfile;
-    const drift = engineDrift(repo, build.zanCommit, head, platform, effectiveProfile);
+    const drift = engineDrift(repo, build.zanCommit, head, platform, effectiveProfile, { env: cleanEnv });
     if (headPin && build.chromiumCommit && headPin !== build.chromiumCommit) {
       drift.unshift(`Chromium pin ${build.chromiumCommit} -> ${headPin}`);
     }
@@ -640,7 +663,8 @@ async function verifyArtifactHead200(r2BaseUrl, artifact, fetchImpl) {
 async function uploadReleaseArtifactsToR2({
   repo, r2BaseUrl, files, run, runAsync, env, fetchImpl = fetch, existsSync = fs.existsSync, statSync = fs.statSync,
 }) {
-  const r2Auth = resolveR2UploadAuth({ env, existsSync });
+  const cleanEnv = stripSentryToken(env);
+  const r2Auth = resolveR2UploadAuth({ env: cleanEnv, existsSync });
   if (!r2Auth) {
     throw new Error(
       "Missing R2 upload credentials: set CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN (or CLOUDFLARE_API_TOKEN), or install wrangler in PATH.",
@@ -649,13 +673,13 @@ async function uploadReleaseArtifactsToR2({
   if (r2Auth.method === "api") {
     const uploadArgs = [path.join(repo, "engine", "scripts", "upload-engine-r2.mjs"), "--r2-base-url", r2BaseUrl];
     for (const { localPath, r2Key } of files) uploadArgs.push("--file", `${localPath}:${r2Key}`);
-    if (runAsync) await runAsync(process.execPath, uploadArgs, { cwd: repo, env, captureOutput: false });
-    else run(process.execPath, uploadArgs, { cwd: repo, env });
+    if (runAsync) await runAsync(process.execPath, uploadArgs, { cwd: repo, env: cleanEnv, captureOutput: false });
+    else run(process.execPath, uploadArgs, { cwd: repo, env: cleanEnv });
     return "api";
   }
   await uploadEngineFilesWithWrangler(
     { files, wranglerBin: r2Auth.wranglerBin, allowOverwrite: false, bucket: r2Auth.bucket, r2BaseUrl },
-    { run, fetchImpl, env, statSync, verify: false, log: () => {} },
+    { run, fetchImpl, env: cleanEnv, statSync, verify: false, log: () => {} },
   );
   return "wrangler";
 }
@@ -831,7 +855,7 @@ function checkHumanGcloudAuth(run, env = process.env, { checkToken = true } = {}
       throw new Error(`Refusing gcloud credential override env var ${key} (human gcloud auth login only; no IAM/WIF/impersonation/tokens)`);
     }
   }
-  const gcloudEnv = { ...env };
+  const gcloudEnv = stripSentryToken(env);
   for (const key of FORBIDDEN_GCLOUD_ENV_VARS) delete gcloudEnv[key];
 
   let cfg = {};
@@ -894,10 +918,11 @@ function keptWinDisks(keepWinDisk, gcpConfig, outDir, reuseWinDisk = "") {
 }
 
 async function auditZeroGcpResources(project, runAsync, env, keptDisks = []) {
+  const cleanEnv = stripSentryToken(env);
   const remaining = {};
   for (const kind of ["instances", "disks", "routers"]) {
     const out = String(
-      (await runAsync("gcloud", ["compute", kind, "list", `--project=${project}`, "--filter=name~^zan-", "--format=value(name)"], { env })) || "",
+      (await runAsync("gcloud", ["compute", kind, "list", `--project=${project}`, "--filter=name~^zan-", "--format=value(name)"], { env: cleanEnv })) || "",
     ).trim();
     remaining[kind] = out ? out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
   }
@@ -964,7 +989,8 @@ function computeNextVersionSuggestion(requestedVersion, manifestAppVersion) {
   return compareSemverDesc(fromRequested, fromManifest) <= 0 ? fromRequested : fromManifest;
 }
 
-function findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform, targetGnProfile = "default") {
+function findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform, targetGnProfile = "default", { env } = {}) {
+  const cleanEnv = stripSentryToken(env || process.env);
   const eligible = [];
   for (const { filePath, staged } of listCandidateSnippets(outDir, version, platform)) {
     let snippet;
@@ -974,8 +1000,8 @@ function findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engi
     if ((snippet?.build?.gnProfile || "default") !== targetGnProfile) continue;
     const candidate = structuredClone(baseManifest);
     candidate.artifacts = { ...(candidate.artifacts || {}), [platform]: snippet };
-    if (checkRecord(repo, candidate, platform).length > 0) continue;
-    if (engineDrift(repo, snippet.build.zanCommit, "HEAD", platform, snippet.build.gnProfile || "default").length > 0) continue;
+    if (checkRecord(repo, candidate, platform, { env: cleanEnv }).length > 0) continue;
+    if (engineDrift(repo, snippet.build.zanCommit, "HEAD", platform, snippet.build.gnProfile || "default", { env: cleanEnv }).length > 0) continue;
 
     const objects = [
       { url: snippet.url, sha256: snippet.sha256, size: snippet.size },
@@ -1081,7 +1107,7 @@ async function probePlatformCandidateKeys(r2BaseUrl, platform, keysToProbe, cand
 }
 
 async function checkPreBuildR2Conflicts({
-  repo, manifest, version, engineVersion, outDir, r2BaseUrl, platformsToCut, prevPaths, targetGnProfileFor = () => "default", dryRun, fetchImpl, verifiedSha256Cache,
+  repo, manifest, version, engineVersion, outDir, r2BaseUrl, platformsToCut, prevPaths, targetGnProfileFor = () => "default", dryRun, fetchImpl, verifiedSha256Cache, env,
 }) {
   const plannedRemoteKeys = [];
   const existingRemoteKeys = [];
@@ -1098,7 +1124,7 @@ async function checkPreBuildR2Conflicts({
       if (!plannedRemoteKeys.includes(key)) plannedRemoteKeys.push(key);
     }
 
-    const candidates = findEligibleCandidateSnippets(repo, manifest, outDir, version, engineVersion, platform, targetGnProfileFor(platform));
+    const candidates = findEligibleCandidateSnippets(repo, manifest, outDir, version, engineVersion, platform, targetGnProfileFor(platform), { env });
     const keysToProbe = [...plannedKeys];
     for (const cand of candidates) {
       for (const obj of cand.objects) {
@@ -1158,7 +1184,7 @@ async function tryReuseVerifiedSnippet({
   repo, baseManifest, platform, version, engineVersion, outDir, r2BaseUrl, targetGnProfile = "default", winConfig = "", fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache = null, deferUpload = false, keptDisks = [],
 }) {
   const promotedPath = path.join(outDir, `${version}-${platform}.manifest.json`);
-  const candidates = findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform, targetGnProfile);
+  const candidates = findEligibleCandidateSnippets(repo, baseManifest, outDir, version, engineVersion, platform, targetGnProfile, { env });
   if (candidates.length === 0) return null;
 
   const keysToProbe = [];
@@ -1678,12 +1704,12 @@ function fetchPrepPrComments(repo, repoSlug, prepPr, run, env) {
 
 export async function runPlan(opts, deps = {}) {
   const run = deps.run || defaultRun;
-  const env = deps.env || process.env;
+  const env = stripSentryToken(deps.env || process.env);
   const repo = path.resolve(opts.repo || defaultRepoDir());
   const head = opts.head || "HEAD";
   const targetGnProfile = opts.gnProfile !== undefined ? normalizeGnProfile(opts.gnProfile) : null;
   const manifest = readJsonFile(path.join(repo, "engine-manifest.json"));
-  const drifts = computePlatformDrifts(repo, manifest, head, targetGnProfile);
+  const drifts = computePlatformDrifts(repo, manifest, head, targetGnProfile, { env });
   const { channel, blockedPlatforms, driftedPlatforms } = resolveChannel(drifts);
   const prs = classifyOpenPrs(listOpenPrs(repo, run, env, opts.githubRepo), ENGINE_INPUTS);
   const openPriorityIssues = listOpenPriorityIssues(repo, run, env, opts.githubRepo);
@@ -1719,6 +1745,7 @@ export async function runCutHosts(opts, deps = {}) {
   const fetchImpl = deps.fetchImpl || fetch;
   const getFreeBytes = deps.getFreeBytes || defaultGetFreeBytes;
   const env = deps.env || process.env;
+  const cleanEnv = stripSentryToken(env);
   const homeDir = deps.homeDir || os.homedir();
   const nowSec = deps.nowSec || (() => Math.floor(Date.now() / 1000));
   const existsSync = deps.existsSync || fs.existsSync;
@@ -1727,6 +1754,7 @@ export async function runCutHosts(opts, deps = {}) {
   const version = normalizeVersion(opts.version);
   const targetPlatform = normalizeCutPlatform(opts.platform);
   const requestedGnProfile = opts.gnProfile === undefined ? null : normalizeGnProfile(opts.gnProfile);
+  const explicitUploadSymbols = normalizeUploadSymbols(opts);
   const deadlineMinutes = normalizeDeadlineMinutes(opts.deadlineMinutes);
   if (opts.reuseWinDisk && !opts.keepWinDisk) {
     throw new Error("Refusing --reuse-win-disk without --keep-win-disk: a reused disk is only ever kept, and deleted by hand with --cleanup.");
@@ -1747,9 +1775,9 @@ export async function runCutHosts(opts, deps = {}) {
     throw new Error(`Invalid --min-free-gib ${opts.minFreeGib}: must be >= ${DEFAULT_MIN_FREE_GIB} GiB`);
   }
 
-  const dirty = String(run("git", ["-C", repo, "status", "--porcelain"], { env }) || "").trim();
+  const dirty = String(run("git", ["-C", repo, "status", "--porcelain"], { env: cleanEnv }) || "").trim();
   if (dirty) throw new Error(`Refusing cut-hosts on dirty repository:\n${dirty}`);
-  const headSha = assertSyncedWithRemoteMain(repo, run, env);
+  const headSha = assertSyncedWithRemoteMain(repo, run, cleanEnv);
 
   const freeGib = getFreeBytes(outDir) / 1024 ** 3;
   if (freeGib < minFreeGib) {
@@ -1759,9 +1787,11 @@ export async function runCutHosts(opts, deps = {}) {
   const manifest = readJsonFile(path.join(repo, "engine-manifest.json"));
   const chromiumVersion = fs.readFileSync(path.join(repo, "engine", "VERSION"), "utf8").trim();
   const engineVersion = `${version}-m${chromiumVersion}`;
-  const r2BaseUrl = (env.ZAN_ENGINE_R2_BASE_URL || manifest.r2BaseUrl || DEFAULT_R2_BASE_URL).trim().replace(/\/+$/, "");
-  const drifts = computePlatformDrifts(repo, manifest, "HEAD", requestedGnProfile);
+  const r2BaseUrl = (cleanEnv.ZAN_ENGINE_R2_BASE_URL || manifest.r2BaseUrl || DEFAULT_R2_BASE_URL).trim().replace(/\/+$/, "");
+  const drifts = computePlatformDrifts(repo, manifest, "HEAD", requestedGnProfile, { env: cleanEnv });
   const effectiveGnProfile = (platform) => requestedGnProfile ?? (manifest.artifacts?.[platform]?.build?.gnProfile || "default");
+  const shouldUploadSymbols = (platform) =>
+    explicitUploadSymbols !== undefined ? explicitUploadSymbols : effectiveGnProfile(platform) === "release";
   const { channel, blockedPlatforms } = resolveChannel(drifts);
   if (channel === "Blocked") {
     throw new Error(`Refusing cut-hosts: engine-manifest.json has invalid/unrecorded build record(s) for ${blockedPlatforms.join(", ")}`);
@@ -1786,8 +1816,11 @@ export async function runCutHosts(opts, deps = {}) {
     };
   }
 
+  const macUploadSymbols = needMac && shouldUploadSymbols("darwin-arm64");
+  const winUploadSymbols = needWin && shouldUploadSymbols("win32-x64");
+
   if (!externalGithubCoordination) {
-    const prs = classifyOpenPrs(listOpenPrs(repo, run, env, opts.githubRepo), ENGINE_INPUTS);
+    const prs = classifyOpenPrs(listOpenPrs(repo, run, cleanEnv, opts.githubRepo), ENGINE_INPUTS);
     if (prs.blocks_freeze.length > 0 && !String(opts.allowOpenEnginePrs || "").trim()) {
       const list = prs.blocks_freeze.map((p) => `#${p.number} (${p.title})`).join(", ");
       throw new Error(`Refusing cut-hosts with ${prs.blocks_freeze.length} untriaged ENGINE_INPUTS PR(s): ${list}. Pass --allow-open-engine-prs <reason> to override.`);
@@ -1795,19 +1828,19 @@ export async function runCutHosts(opts, deps = {}) {
   }
 
   let gcloudAccount = null;
-  let gcloudEnv = env;
+  let gcloudEnv = cleanEnv;
   const winConfigPath = opts.winConfig ? path.resolve(opts.winConfig) : "";
   if (needWin) {
     const winCfg = loadReleaseConfig(repo, winConfigPath);
     if (effectiveGnProfile("win32-x64") === "release" && !String(winCfg.releaseSnapshot || "").trim()) {
       throw new Error(`Refusing cut-hosts for win32-x64 with --gn-profile release: ${winConfigPath || "engine/gcp/win-release.json"} "releaseSnapshot" is unset (release 档需要先用 gcp-win-release.mjs 烘 release 暖快照).`);
     }
-    const auth = checkHumanGcloudAuth(run, env);
+    const auth = checkHumanGcloudAuth(run, cleanEnv);
     gcloudAccount = auth.account;
     gcloudEnv = auth.gcloudEnv;
   }
 
-  const r2Auth = resolveR2UploadAuth({ env, existsSync });
+  const r2Auth = resolveR2UploadAuth({ env: cleanEnv, existsSync });
   if (!r2Auth) {
     throw new Error(
       "Missing R2 upload credentials: set CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN (or CLOUDFLARE_API_TOKEN), or install wrangler in PATH.",
@@ -1816,11 +1849,16 @@ export async function runCutHosts(opts, deps = {}) {
 
   const pionToolchain = requirePionc({
     repoDir: repo,
-    env,
+    env: cleanEnv,
     homeDir,
     ...(deps.isExecutable ? { isExecutable: deps.isExecutable } : {}),
   });
-  const toolEnv = { ...env, PIONC: pionToolchain.pionc, ...pionToolchain.envOverrides };
+  const toolEnv = { ...cleanEnv, PIONC: pionToolchain.pionc, ...pionToolchain.envOverrides };
+  const macBuildEnv = macUploadSymbols ? { ...toolEnv, SENTRY_AUTH_TOKEN: env.SENTRY_AUTH_TOKEN } : toolEnv;
+
+  if (!opts.dryRun && (macUploadSymbols || winUploadSymbols)) {
+    validateSentrySymbolEnv(env);
+  }
 
   const baselines = discoverBaselines(baselineDir, { excludeEngineVersion: engineVersion });
   const prevMac = opts.prevMac ? path.resolve(expandHome(opts.prevMac, homeDir)) : baselines["darwin-arm64"][0]?.path || "";
@@ -1847,6 +1885,7 @@ export async function runCutHosts(opts, deps = {}) {
     dryRun: Boolean(opts.dryRun),
     fetchImpl,
     verifiedSha256Cache,
+    env: cleanEnv,
   });
 
   if (opts.dryRun) {
@@ -1855,6 +1894,8 @@ export async function runCutHosts(opts, deps = {}) {
       freeGib: Number(freeGib.toFixed(1)), gcloudAccount, freezeValue: opts.skipFreeze ? null : freezeValue,
       externalGithubCoordination, r2UploadMethod: r2Auth.method,
       pionc: pionToolchain.pionc, pioncSource: pionToolchain.source,
+      uploadSymbols: { "darwin-arm64": macUploadSymbols, "win32-x64": winUploadSymbols },
+      sentryEnvReady: Boolean((env.SENTRY_AUTH_TOKEN || "").trim() && (env.SENTRY_ORG || "").trim() && (env.SENTRY_PROJECT || "").trim()),
       baselines, selectedPrev: { "darwin-arm64": prevMac || null, "win32-x64": prevWin || null },
       plannedRemoteKeys: preflight.plannedRemoteKeys,
       existingRemoteKeys: preflight.existingRemoteKeys,
@@ -1877,7 +1918,7 @@ export async function runCutHosts(opts, deps = {}) {
   }
 
   fs.mkdirSync(outDir, { recursive: true });
-  const repoSlug = opts.githubRepo || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
+  const repoSlug = opts.githubRepo || detectGitHubRepoSlug(repo, cleanEnv) || "AFK-surf/zan";
   let freezeSet = false;
   const outputs = {};
 
@@ -1893,7 +1934,7 @@ export async function runCutHosts(opts, deps = {}) {
 
   const uploadAndPromoteMac = async (staged) => {
     if (staged.recoveredFromStaging) {
-      await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: staged.files, run, runAsync, env, fetchImpl, existsSync, statSync });
+      await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: staged.files, run, runAsync, env: cleanEnv, fetchImpl, existsSync, statSync });
       const headChecks = [...staged.headChecks];
       for (const obj of staged.missing) {
         headChecks.push(await verifyRemoteObjectIntegrity(r2BaseUrl, obj, fetchImpl, verifiedSha256Cache));
@@ -1911,7 +1952,7 @@ export async function runCutHosts(opts, deps = {}) {
     }
     const { snippet: macSnippet, files: macFiles } = staged;
     assertSnippetCommit("darwin-arm64", macSnippet);
-    await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: macFiles, run, runAsync, env, fetchImpl, existsSync, statSync });
+    await uploadReleaseArtifactsToR2({ repo, r2BaseUrl, files: macFiles, run, runAsync, env: cleanEnv, fetchImpl, existsSync, statSync });
     const headChecks = await verifyArtifactHead200(r2BaseUrl, macSnippet, fetchImpl);
     atomicWriteJson(macManifestPath, macSnippet);
     outputs["darwin-arm64"] = { manifestPath: macManifestPath, snippet: macSnippet, headChecks, reused: false };
@@ -1922,7 +1963,7 @@ export async function runCutHosts(opts, deps = {}) {
     const macGnProfile = effectiveGnProfile("darwin-arm64");
     const reused = await tryReuseVerifiedSnippet({
       repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir,
-      r2BaseUrl, targetGnProfile: macGnProfile, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache, deferUpload,
+      r2BaseUrl, targetGnProfile: macGnProfile, fetchImpl, run, runAsync, env: cleanEnv, gcloudEnv, existsSync, statSync, verifiedSha256Cache, deferUpload,
     });
     if (reused) {
       if (reused.deferred) return reused;
@@ -1940,9 +1981,10 @@ export async function runCutHosts(opts, deps = {}) {
         "--expect-commit", headSha,
         ...(macGnProfile !== "default" ? ["--gn-profile", macGnProfile] : []),
         ...(opts.allowArgsChange ? ["--allow-args-change"] : []),
+        ...(macUploadSymbols ? ["--upload-symbols"] : []),
         ...(prevMac ? ["--prev-tarball", prevMac] : []),
       ],
-      { cwd: repo, env: toolEnv, captureOutput: false, logPrefix: "[mac]", logStream: deps.logStream },
+      { cwd: repo, env: macBuildEnv, captureOutput: false, logPrefix: "[mac]", logStream: deps.logStream },
     );
     const macSnippet = readJsonFile(stagedMacManifest);
     assertSnippetCommit("darwin-arm64", macSnippet);
@@ -1969,7 +2011,7 @@ export async function runCutHosts(opts, deps = {}) {
     try {
       reused = await tryReuseVerifiedSnippet({
         repo, baseManifest: manifest, platform: "win32-x64", version, engineVersion, outDir,
-        r2BaseUrl, targetGnProfile: winGnProfile, winConfig: winConfigPath, fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
+        r2BaseUrl, targetGnProfile: winGnProfile, winConfig: winConfigPath, fetchImpl, run, runAsync, env: cleanEnv, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
         keptDisks: stagedRunDisks(),
       });
     } catch (err) {
@@ -1986,7 +2028,8 @@ export async function runCutHosts(opts, deps = {}) {
     const winStage = path.join(outDir, ".staging", `win-${runId}`);
     fs.mkdirSync(winStage, { recursive: true });
     const ownDisk = opts.keepWinDisk ? [opts.reuseWinDisk || resourceNames(gcpConfig, runId).bootDisk] : [];
-    const winEnv = { ...gcloudEnv, PIONC: pionToolchain.pionc, ...pionToolchain.envOverrides, ZAN_ENGINE_R2_BASE_URL: r2BaseUrl };
+    const winCleanEnv = { ...gcloudEnv, PIONC: pionToolchain.pionc, ...pionToolchain.envOverrides, ZAN_ENGINE_R2_BASE_URL: r2BaseUrl };
+    const winBuildEnv = winUploadSymbols ? { ...winCleanEnv, SENTRY_AUTH_TOKEN: env.SENTRY_AUTH_TOKEN } : winCleanEnv;
     try {
       await runAsync(
         process.execPath,
@@ -2000,9 +2043,10 @@ export async function runCutHosts(opts, deps = {}) {
           ...(deadlineMinutes !== null ? ["--deadline-minutes", String(deadlineMinutes)] : []),
           ...(opts.keepWinDisk ? ["--keep-disk"] : []),
           ...(opts.reuseWinDisk ? ["--reuse-disk", opts.reuseWinDisk] : []),
+          ...(winUploadSymbols ? ["--upload-symbols"] : []),
           ...(prevWin ? ["--prev-zip", prevWin] : []),
         ],
-        { cwd: repo, env: winEnv, captureOutput: false, logPrefix: "[win]", logStream: deps.logStream },
+        { cwd: repo, env: winBuildEnv, captureOutput: false, logPrefix: "[win]", logStream: deps.logStream },
       );
       const winSnippet = readJsonFile(path.join(winStage, "win32-x64.manifest.json"));
       assertSnippetCommit("win32-x64", winSnippet);
@@ -2028,7 +2072,7 @@ export async function runCutHosts(opts, deps = {}) {
               "--cleanup", "--run-id", runId, "--out-dir", winStage,
               ...(winConfigPath ? ["--config", winConfigPath] : []),
             ],
-            { cwd: repo, env: winEnv, captureOutput: false, logPrefix: "[win]", logStream: deps.logStream },
+            { cwd: repo, env: winCleanEnv, captureOutput: false, logPrefix: "[win]", logStream: deps.logStream },
           );
         } catch (cErr) { cleanupError = cErr.message; }
       }
@@ -2043,16 +2087,16 @@ export async function runCutHosts(opts, deps = {}) {
   const executeCut = async () => {
     if (!opts.skipFreeze) {
       try {
-        createRepoVariable(repoSlug, "ZAN_ENGINE_FREEZE", freezeValue, run, repo, env);
+        createRepoVariable(repoSlug, "ZAN_ENGINE_FREEZE", freezeValue, run, repo, cleanEnv);
       } catch (err) {
         if (!/409|already exists/i.test(`${err.stderr || ""}\n${err.message || ""}`)) throw err;
-        const holder = readCurrentFreeze(repo, run, env);
+        const holder = readCurrentFreeze(repo, run, cleanEnv);
         if (!isVersionCutFreeze(holder, version)) {
           throw new Error(`Refusing cut-hosts: ZAN_ENGINE_FREEZE is already held by "${holder || "(unknown)"}" (cannot overwrite for Zan ${version})`);
         }
       }
       freezeSet = true;
-      const postFreezeHeadSha = assertSyncedWithRemoteMain(repo, run, env);
+      const postFreezeHeadSha = assertSyncedWithRemoteMain(repo, run, cleanEnv);
       if (postFreezeHeadSha.toLowerCase() !== headSha.toLowerCase()) {
         throw new Error(`Repository HEAD changed after freeze (${headSha.slice(0, 12)} -> ${postFreezeHeadSha.slice(0, 12)}); refusing cut-hosts`);
       }
@@ -2143,7 +2187,7 @@ export async function runCutHosts(opts, deps = {}) {
       } else {
         const reusedMac = await tryReuseVerifiedSnippet({
           repo, baseManifest: manifest, platform: "darwin-arm64", version, engineVersion, outDir,
-          r2BaseUrl, targetGnProfile: effectiveGnProfile("darwin-arm64"), fetchImpl, run, runAsync, env, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
+          r2BaseUrl, targetGnProfile: effectiveGnProfile("darwin-arm64"), fetchImpl, run, runAsync, env: cleanEnv, gcloudEnv, existsSync, statSync, verifiedSha256Cache,
         });
         if (!reusedMac) {
           throw new Error(
@@ -2164,19 +2208,21 @@ export async function runCutHosts(opts, deps = {}) {
       isPidAlive: deps.isPidAlive,
     });
   } else {
-    ({ lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, lockValue, executeCut));
+    ({ lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, cleanEnv, lockValue, executeCut));
   }
 
   return {
     command: "cut-hosts", version, engineVersion, platform: targetPlatform, channel: "Full-Host", dryRun: false,
     freeGib: Number(freeGib.toFixed(1)), gcloudAccount, freezeSet, lockReleaseError,
-    externalGithubCoordination, r2UploadMethod: r2Auth.method, baselines, artifacts: outputs,
+    externalGithubCoordination, r2UploadMethod: r2Auth.method,
+    uploadSymbols: { "darwin-arm64": macUploadSymbols, "win32-x64": winUploadSymbols },
+    baselines, artifacts: outputs,
   };
 }
 
 export async function runPrepare(opts, deps = {}) {
   const run = deps.run || defaultRun;
-  const env = deps.env || process.env;
+  const env = stripSentryToken(deps.env || process.env);
   const homeDir = deps.homeDir || os.homedir();
 
   const version = normalizeVersion(opts.version);
@@ -2194,7 +2240,7 @@ export async function runPrepare(opts, deps = {}) {
   const repo = path.resolve(opts.repo || defaultRepoDir());
   const manifestPath = path.join(repo, "engine-manifest.json");
   const manifestDir = path.resolve(expandHome(opts.manifestDir || path.join(repo, "dist", "engine-host"), homeDir));
-  const gitBaseManifest = JSON.parse(showAt(repo, "HEAD", "engine-manifest.json"));
+  const gitBaseManifest = JSON.parse(showAt(repo, "HEAD", "engine-manifest.json", { env }));
   const workManifest = readJsonFile(manifestPath);
   const chromiumVersion = fs.readFileSync(path.join(repo, "engine", "VERSION"), "utf8").trim();
 
@@ -2271,12 +2317,14 @@ export async function runPrepare(opts, deps = {}) {
       candidateManifest.engineVersion = `${version}-m${chromiumVersion}`;
     }
 
+    const gitExecEnv = !env.PATH && process.env.PATH ? { ...env, PATH: process.env.PATH } : env;
     const resolveRefSha = (ref) => {
       try {
         return String(
           execFileSync("git", ["-C", repo, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], {
             encoding: "utf8",
             stdio: ["ignore", "pipe", "ignore"],
+            env: gitExecEnv,
           }) || "",
         ).trim();
       } catch {
@@ -2288,6 +2336,7 @@ export async function runPrepare(opts, deps = {}) {
         execFileSync("git", ["-C", repo, "merge-base", "--is-ancestor", ancestorRef, descendantRef], {
           encoding: "utf8",
           stdio: ["ignore", "ignore", "ignore"],
+          env: gitExecEnv,
         });
         return true;
       } catch {
@@ -2310,15 +2359,15 @@ export async function runPrepare(opts, deps = {}) {
       );
     }
     for (const platform of PLATFORMS) {
-      const recProblems = checkRecord(repo, candidateManifest, platform);
+      const recProblems = checkRecord(repo, candidateManifest, platform, { env });
       const rebindProblems = checkRebinding(gitBaseManifest, candidateManifest, platform);
       for (const p of [...recProblems, ...rebindProblems]) allProblems.push(`${platform}.${p.field}: ${p.detail}`);
       if (recProblems.length === 0) {
         const build = candidateManifest.artifacts[platform].build;
         const gnProfile = build.gnProfile || "default";
-        const drift = engineDrift(repo, build.zanCommit, "HEAD", platform, gnProfile);
+        const drift = engineDrift(repo, build.zanCommit, "HEAD", platform, gnProfile, { env });
         const originDrift = originMainRefAvailable
-          ? engineDrift(repo, build.zanCommit, remoteMainSha, platform, gnProfile)
+          ? engineDrift(repo, build.zanCommit, remoteMainSha, platform, gnProfile, { env })
           : [];
         if (platform === deferHost) {
           deferredHosts.push({
@@ -2479,7 +2528,7 @@ export async function runPublish(opts, deps = {}) {
     throw new Error("`publish` does not accept --dry-run (omit --confirm-publish for read-only verification)");
   }
   const run = deps.run || defaultRun;
-  const env = deps.env || process.env;
+  const env = stripSentryToken(deps.env || process.env);
   const repo = path.resolve(opts.repo || defaultRepoDir());
   const runId = String(opts.runId || "").trim();
   if (!/^\d+$/.test(runId)) throw new Error(`Invalid --run-id ${JSON.stringify(opts.runId)} (expected numeric run ID)`);
@@ -2656,6 +2705,7 @@ export function parseCliArgs(argv) {
   const opts = {
     repo: "", head: "HEAD", version: "", platform: undefined, outDir: "", prevMac: "", prevWin: "", baselineDir: "",
     minFreeGib: DEFAULT_MIN_FREE_GIB, allowOpenEnginePrs: "", allowArgsChange: false, gnProfile: undefined,
+    uploadSymbols: undefined,
     deadlineMinutes: null, noSpot: false, machineTypes: "", winConfig: "", skipFreeze: false, keepWinDisk: false, reuseWinDisk: "",
     externalGithubCoordination: false, dryRun: false,
     manifestDir: "", updateManifest: false, deferHost: "", allowProfileDowngrade: "", dispatchDryRun: false, noRerunBlocked: false, runId: "", allowChannelMismatch: "",
@@ -2685,12 +2735,19 @@ export function parseCliArgs(argv) {
     ["--revoke-gcloud", "revokeGcloud"], ["--json", "json"],
   ]);
 
+  let sawUploadSymbols = false;
+  let sawNoUploadSymbols = false;
+
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
     const eq = arg.indexOf("=");
     const flagName = eq > 0 ? arg.slice(0, eq) : arg;
     if (!allowed.has(flagName)) throw new Error(`Argument ${flagName} is not allowed for subcommand "${subcommand}"`);
-    if (boolFlags.has(arg)) {
+    if (arg === "--upload-symbols") {
+      sawUploadSymbols = true;
+    } else if (arg === "--no-upload-symbols") {
+      sawNoUploadSymbols = true;
+    } else if (boolFlags.has(arg)) {
       opts[boolFlags.get(arg)] = true;
     } else if (repeatableValueFlags.has(arg)) {
       if (i + 1 >= rest.length || rest[i + 1].startsWith("--")) {
@@ -2724,6 +2781,11 @@ export function parseCliArgs(argv) {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
+  if (sawUploadSymbols && sawNoUploadSymbols) {
+    throw new Error("Cannot specify both --upload-symbols and --no-upload-symbols");
+  }
+  if (sawUploadSymbols) opts.uploadSymbols = true;
+  else if (sawNoUploadSymbols) opts.uploadSymbols = false;
   if (subcommand === "cut-hosts" && opts.platform === undefined) {
     opts.platform = "all";
   }
@@ -2802,8 +2864,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         "  plan      [--repo PATH] [--head REV] [--gn-profile default|release] [--json]\n" +
         "  cut-hosts --version X.Y.Z [--platform all|darwin-arm64|win32-x64] [--out-dir DIR] [--prev-mac PATH] [--prev-win PATH]\n" +
         "            [--baseline-dir DIR] [--min-free-gib 40] [--allow-open-engine-prs REASON] [--allow-args-change]\n" +
-        "            [--gn-profile default|release] [--deadline-minutes N] [--no-spot] [--machine-types LIST]\n" +
-        "            [--win-config PATH] [--skip-freeze]\n" +
+        "            [--gn-profile default|release] [--upload-symbols | --no-upload-symbols] [--deadline-minutes N]\n" +
+        "            [--no-spot] [--machine-types LIST] [--win-config PATH] [--skip-freeze]\n" +
         "            [--external-github-coordination] [--keep-win-disk [--reuse-win-disk DISK]] [--dry-run] [--json]\n" +
         "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--defer-host darwin-arm64|win32-x64]\n" +
         "            [--allow-profile-downgrade darwin-arm64|win32-x64] [--dispatch-dry-run] [--allow-channel-mismatch REASON]\n" +

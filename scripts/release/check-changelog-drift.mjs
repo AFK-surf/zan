@@ -52,17 +52,27 @@ function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function git(repo, args) {
+function stripSentryToken(sourceEnv = process.env) {
+  const clean = { ...sourceEnv };
+  if (!clean.PATH && process.env.PATH) clean.PATH = process.env.PATH;
+  delete clean.SENTRY_AUTH_TOKEN;
+  return clean;
+}
+
+function git(repo, args, opts = {}) {
+  const env = stripSentryToken(opts.env || process.env);
   return execFileSync("git", ["-C", repo, ...args], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 64 * 1024 * 1024,
+    ...opts,
+    env,
   });
 }
 
-function tryGit(repo, args) {
+function tryGit(repo, args, opts = {}) {
   try {
-    return git(repo, args).trim();
+    return git(repo, args, opts).trim();
   } catch {
     return null;
   }
@@ -132,7 +142,7 @@ export function parseGitHubRepoSlug(remoteUrl) {
 export function detectGitHubRepoSlug(repo, env = process.env) {
   const fromEnv = parseGitHubRepoSlug(env.GITHUB_REPOSITORY || "");
   if (fromEnv) return fromEnv;
-  const originUrl = tryGit(repo, ["remote", "get-url", "origin"]);
+  const originUrl = tryGit(repo, ["remote", "get-url", "origin"], { env });
   return parseGitHubRepoSlug(originUrl || "");
 }
 
