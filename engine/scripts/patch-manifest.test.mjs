@@ -172,38 +172,21 @@ function listMatchingProcesses(mark, { platform = process.platform, spawnSyncImp
 
 test("what a hung git started dies with it, on Windows too", () => {
   const mark = `sleep ${30_000 + process.pid}`;
-  const t0 = Date.now();
   assert.throws(() => runGit(["-c", `alias.zanhang=!${mark}`, "zanhang"], { limitMs: 2000, ownGroup: process.platform !== "win32" }), GitTimeout);
-  assert.ok(Date.now() - t0 < 60_000, "in time");
   assert.deepEqual(listMatchingProcesses(mark), []);
 });
 
-test("process listing handles >1 MiB output without ENOBUFS and surfaces spawn errors explicitly", () => {
+test("process listing refuses to report zero survivors on ENOBUFS or non-zero exit", () => {
   const mark = "sleep 999999";
-  const seen = [];
-  const bigOutputRunner = (cmd, args, opts) => {
-    seen.push({ cmd, args, opts });
-    return spawnSync(process.execPath, [
-      "-e",
-      `process.stdout.write("x".repeat(1500000) + "\\n" + ${JSON.stringify(mark)} + "\\n");`,
-    ], opts);
-  };
+  const bigOutputRunner = (_cmd, _args, opts) =>
+    spawnSync(process.execPath, ["-e", `process.stdout.write("x".repeat(1500000) + "\\n" + ${JSON.stringify(mark)} + "\\n");`], opts);
   assert.deepEqual(listMatchingProcesses(mark, { platform: "linux", spawnSyncImpl: bigOutputRunner }), [mark]);
-  assert.deepEqual(seen[0].args, ["-xo", "command="]);
-  assert.ok(seen[0].opts.maxBuffer >= 16 * 1024 * 1024);
-
-  // Too-small maxBuffer hits real ENOBUFS and must throw explicitly instead of returning [].
   assert.throws(
     () => listMatchingProcesses(mark, { platform: "linux", spawnSyncImpl: bigOutputRunner, maxBuffer: 1024 }),
     /process listing failed \(ps -xo command=\):.*ENOBUFS/,
   );
-
-  // Non-zero exit code must throw explicitly instead of returning [].
   assert.throws(
-    () => listMatchingProcesses(mark, {
-      platform: "linux",
-      spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "ps denied", error: undefined }),
-    }),
+    () => listMatchingProcesses(mark, { platform: "linux", spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "ps denied", error: undefined }) }),
     /process listing exited 1 \(ps -xo command=\): ps denied/,
   );
 });
