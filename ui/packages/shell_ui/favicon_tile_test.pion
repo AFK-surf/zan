@@ -436,6 +436,7 @@ test "favicon SWR: shell_favicon_needs_skeleton and icon_rail keep cached icons 
       on: fn() { true },
       expand: fn() { () },
       app_menu: None,
+      place: None,
     }
     let t = ui::Tester::tree(fn(root : view::View) -> Unit {
       build_icon_rail(root, model, fn(_) { () }, None, rail, fn() { 0.0 }, fn() { false }, None)
