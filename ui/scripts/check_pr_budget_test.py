@@ -535,6 +535,9 @@ def test_widevine_rule_4a() -> None:
         stub_cxx = repo / "stub-cxx"
         stub_cxx.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo clang; exit 0; fi\nexit 0\n', encoding="utf-8")
         stub_cxx.chmod(0o755)
+        (repo / "ui/scripts/sample_stub_test.py").write_text("line1 = 1\nline2 = 2\nline3 = 3\n", encoding="utf-8")
+        (repo / "ui/scripts/chromium_test_stubs.py").write_text("stub1 = 1\nstub2 = 2\n", encoding="utf-8")
+        (repo / "ui/scripts/updater_wire_parity_test.py").write_text("wire1 = 1\n", encoding="utf-8")
 
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
         subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
@@ -624,6 +627,51 @@ def test_widevine_rule_4a() -> None:
             res = run_budget() if label == "bundle_widevine_cdm=true" else run_widevine()
             assert res.returncode != 0, f"expected rule 4a to reject {label}, but got rc=0"
             assert want_err in res.stderr, f"expected {want_err!r} in stderr for {label}, got: {res.stderr!r}"
+
+        # Rule 2a stub test ratchet: shrink-only on ui/scripts/*_test.{py,cc.in,inc} and chromium_test_stubs.py,
+        # exempting transitional ui/scripts/drm_*_test.py.
+        # Negative 1: net line growth on an existing *_test.py must fail.
+        reset_repo()
+        (repo / "ui/scripts/sample_stub_test.py").write_text("line1 = 1\nline2 = 2\nline3 = 3\nline4 = 4\n", encoding="utf-8")
+        res = run_budget()
+        assert res.returncode != 0, "expected stub ratchet to reject net growth on sample_stub_test.py"
+        assert "ERROR: stub test ratchet violated" in res.stderr, res.stderr
+
+        # Negative 2: net line growth on chromium_test_stubs.py must fail.
+        reset_repo()
+        (repo / "ui/scripts/chromium_test_stubs.py").write_text("stub1 = 1\nstub2 = 2\nstub3 = 3\n", encoding="utf-8")
+        res = run_budget()
+        assert res.returncode != 0, "expected stub ratchet to reject net growth on chromium_test_stubs.py"
+        assert "ERROR: stub test ratchet violated" in res.stderr, res.stderr
+
+        # Negative 3: adding a new *_test.py file must fail.
+        reset_repo()
+        (repo / "ui/scripts/new_stub_test.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "ui/scripts/new_stub_test.py"], cwd=repo, check=True)
+        res = run_budget()
+        assert res.returncode != 0, "expected stub ratchet to reject new_stub_test.py"
+        assert "ERROR: stub test ratchet violated" in res.stderr, res.stderr
+
+        # Negative 4: adding a non-ASCII *_test.py must fail (git diff -z avoids path quoting bypass).
+        reset_repo()
+        (repo / "ui/scripts/测试_stub_test.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "ui/scripts/测试_stub_test.py"], cwd=repo, check=True)
+        res = run_budget()
+        assert res.returncode != 0, "expected stub ratchet to reject non-ASCII 测试_stub_test.py"
+        assert "ERROR: stub test ratchet violated" in res.stderr, res.stderr
+
+        # Positive 1: net shrinkage on sample_stub_test.py + exempted drm_*_test.py & updater_wire_parity_test.py must pass.
+        reset_repo()
+        (repo / "ui/scripts/sample_stub_test.py").write_text("line1 = 1\nline2 = 2\n", encoding="utf-8")
+        (repo / "ui/scripts/drm_transition_test.py").write_text("drm_ok = True\n", encoding="utf-8")
+        (repo / "ui/scripts/updater_wire_parity_test.py").write_text("wire1 = 1\nwire2 = 2\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "add", "ui/scripts/sample_stub_test.py", "ui/scripts/drm_transition_test.py", "ui/scripts/updater_wire_parity_test.py"],
+            cwd=repo,
+            check=True,
+        )
+        res = run_budget()
+        assert res.returncode == 0, f"expected stub ratchet to allow shrinkage + exempted tests, got rc={res.returncode}\n{res.stderr}"
 
 
 if __name__ == "__main__":

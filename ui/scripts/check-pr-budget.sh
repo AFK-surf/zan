@@ -75,6 +75,60 @@ if [ "$BASE_OK" -eq 1 ]; then
     fi
   fi
 
+  # 2a. Stub test ratchet (shrink-only): direct children ui/scripts/*_test.py, *_test.cc.in,
+  #     *_test.inc, and chromium_test_stubs.py may never net-grow lines or add new files.
+  #     Exemptions:
+  #       - ui/scripts/drm_*_test.py (transitional allowlist for in-flight DRM PRs)
+  #       - ui/scripts/check_pr_budget_test.py (this gate's own self-test)
+  #       - ui/scripts/updater_wire_parity_test.py (cross-language ABI contract test)
+  RATCHET_VIOLATIONS="$(
+    python3 - "$ROOT" "$BASE_REF" <<'PYTHON'
+import re
+import subprocess
+import sys
+
+root, base_ref = sys.argv[1], sys.argv[2]
+pattern = re.compile(r"^ui/scripts/(?:[^/]+_test\.(?:py|cc\.in|inc)|chromium_test_stubs\.py)$")
+exempt = re.compile(r"^ui/scripts/(?:drm_[^/]+_test\.py|check_pr_budget_test\.py|updater_wire_parity_test\.py)$")
+
+def run_git_z(*args: str) -> list[str]:
+    raw = subprocess.check_output(["git", "-C", root, *args])
+    return [tok.decode("utf-8", "surrogateescape") for tok in raw.split(b"\0") if tok]
+
+violations: list[str] = []
+added_files = set()
+name_status_tokens = run_git_z("diff", "-z", "--name-status", "--no-renames", "--diff-filter=A", base_ref, "--", "ui/scripts")
+for idx in range(0, len(name_status_tokens) - 1, 2):
+    if name_status_tokens[idx] == "A":
+        added_files.add(name_status_tokens[idx + 1])
+
+for rec in run_git_z("diff", "-z", "--numstat", "--no-renames", base_ref, "--", "ui/scripts"):
+    parts = rec.split("\t", 2)
+    if len(parts) != 3:
+        continue
+    add_s, del_s, path = parts
+    if not pattern.match(path) or exempt.match(path):
+        continue
+    if path in added_files:
+        violations.append(f"  {path}: new stub/script test file is forbidden (extract pure policy header + *_policy_test.cc)")
+        continue
+    if add_s == "-" or del_s == "-":
+        continue
+    added, deleted = int(add_s), int(del_s)
+    net = added - deleted
+    if net > 0:
+        violations.append(f"  {path}: net +{net} lines (+{added}/-{deleted}); shrink-only ratchet forbids net growth")
+
+if violations:
+    print("\n".join(violations))
+PYTHON
+  )"
+  if [ -n "$RATCHET_VIOLATIONS" ]; then
+    echo "ERROR: stub test ratchet violated (ui/scripts/*_test.py, *_test.cc.in, *_test.inc, chromium_test_stubs.py are shrink-only):" >&2
+    echo "$RATCHET_VIOLATIONS" >&2
+    exit 1
+  fi
+
   # 2c. Engine freeze gate during release cut windows: when ZAN_ENGINE_FREEZE is non-empty (repo var),
   #     block any PR or merge-group batch touching ENGINE_INPUTS (from engine/scripts/engine-build-id.mjs)
   #     on non-push events. After the release PR merges, prepare --dispatch-dry-run clears its matching freeze.

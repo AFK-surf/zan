@@ -42,9 +42,26 @@ int main() {
   static_assert(!zan::ShouldBypassMainMenuThrottleInPostKeyEquivalent(0));
   static_assert(!zan::ShouldBypassMainMenuThrottleInPostKeyEquivalent(-1));
 
+  // Policy unit checks: default-dismiss everything except overlay-retargeting commands.
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(zan::kZanIdcFind));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(zan::kZanIdcFindNext));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(zan::kZanIdcFindPrevious));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcCloseTab));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcReload));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcPrint));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(kIdcFocusSearch));
+  static_assert(zan::ShouldDismissOverlayBeforeBrowserCommand(0));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(zan::kZanIdcNewTab));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(zan::kZanIdcFocusToolbar));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(zan::kZanIdcFocusLocation));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(zan::kZanIdcOptions));
+  static_assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(zan::kZanIdcTabSearch));
+
   // Runtime checks for coverage under ASan/UBSan.
   assert(zan::ShouldBypassMainMenuThrottleInPostKeyEquivalent(
       zan::kZanIdcFocusLocation));
   assert(!zan::ShouldBypassMainMenuThrottleInPostKeyEquivalent(kIdcReload));
+  assert(zan::ShouldDismissOverlayBeforeBrowserCommand(zan::kZanIdcFind));
+  assert(!zan::ShouldDismissOverlayBeforeBrowserCommand(zan::kZanIdcFocusLocation));
   return 0;
 }
