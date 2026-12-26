@@ -326,12 +326,11 @@ struct QueryResult {
   bool complete;
   size_t rows;
   int code;
+  bool Busy() const { return !complete && ((code & 0xff) == 5 || (code & 0xff) == 6); }  // SQLITE_BUSY / _LOCKED
   bool Retry() const {
-    const int primary = code & 0xff;
     // SQLITE_BUSY / SQLITE_LOCKED, or a read-only open that cannot recover, lock or roll back Arc's live journal
     // (SQLITE_READONLY_RECOVERY / _CANTLOCK / _ROLLBACK / _CANTINIT).
-    return !complete && rows == 0 &&
-           (primary == 5 || primary == 6 || code == 264 || code == 520 || code == 776 || code == 1288);
+    return !complete && rows == 0 && (Busy() || code == 264 || code == 520 || code == 776 || code == 1288);
   }
 };
 

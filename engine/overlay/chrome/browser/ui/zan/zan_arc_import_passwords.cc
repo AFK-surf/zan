@@ -178,20 +178,27 @@ bool ReadLogins(const base::FilePath& user_data,
   std::vector<arc::Login> rows;
   for (const std::string& dir : profiles) {
     const base::FilePath file = SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("Login Data"));
-    if (!base::PathExists(file)) continue;  // (a profile that never saved one)
-    complete &= QueryArc(file, "Passwords", kLoginQuery, std::nullopt, [&rows](sql::Statement& s) {
-      arc::Login l{.url = s.ColumnString(0),
-                   .realm = {},
-                   .action = s.ColumnString(1),
-                   .user_element = s.ColumnString(2),
-                   .user = s.ColumnString(3),
-                   .password_element = s.ColumnString(4),
-                   .blob = s.ColumnBlobAsString(5),
-                   .created = s.ColumnInt64(6),
-                   .used = s.ColumnInt64(7)};
-      if (arc::LoginRowOk(l.url, l.blob) && CanonicalizeLogin(l)) rows.push_back(std::move(l));
-      return rows.size() < arc::kMaxLoginRowsRead;
+    const OpenDbStatus st = OpenArcDatabase(file, "Passwords", /*max_bytes=*/0, [&](sql::Database& db) -> arc::QueryResult {
+      sql::Statement s(db.GetUniqueStatement(kLoginQuery));
+      if (!s.is_valid()) return {false, 0, 0};
+      size_t n = 0;
+      while (s.Step()) {
+        ++n;
+        arc::Login l{.url = s.ColumnString(0),
+                     .realm = {},
+                     .action = s.ColumnString(1),
+                     .user_element = s.ColumnString(2),
+                     .user = s.ColumnString(3),
+                     .password_element = s.ColumnString(4),
+                     .blob = s.ColumnBlobAsString(5),
+                     .created = s.ColumnInt64(6),
+                     .used = s.ColumnInt64(7)};
+        if (arc::LoginRowOk(l.url, l.blob) && CanonicalizeLogin(l)) rows.push_back(std::move(l));
+        if (rows.size() >= arc::kMaxLoginRowsRead) return {true, n, 0};
+      }
+      return {s.Succeeded(), n, 0};
     });
+    if (st != OpenDbStatus::kOk && st != OpenDbStatus::kMissing) complete = false;
   }
   out = arc::KeepNewest(std::move(rows), base::Time::Now().ToDeltaSinceWindowsEpoch().InMicroseconds());
   return complete;
@@ -365,16 +372,25 @@ std::unique_ptr<ZanArcImport::Logins> ReadArcLoginsWithKey(const arc::BrowserSou
   return read;
 }
 
-int CountArcPasswords(const base::FilePath& user_data, const std::vector<std::string>& profiles) {
-  int64_t count = 0;
+PasswordScanSummary CountArcPasswords(const base::FilePath& user_data,
+                                      const std::vector<std::string>& profiles) {
+  int64_t total = 0;
+  OpenDbStatus failed = OpenDbStatus::kOk;
   for (const std::string& dir : profiles) {
-    QueryArc(SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("Login Data")), "Passwords", kLoginCountQuery,
-             std::nullopt, [&count](sql::Statement& s) {
-               count += std::max<int64_t>(s.ColumnInt64(0), 0);
-               return true;
-             });
+    const base::FilePath file = SourceProfilePath(user_data, dir).Append(FILE_PATH_LITERAL("Login Data"));
+    int64_t count = 0;
+    const OpenDbStatus st =
+        OpenArcDatabase(file, "Passwords", /*max_bytes=*/0, [&](sql::Database& db) -> arc::QueryResult {
+          sql::Statement s(db.GetUniqueStatement(kLoginCountQuery));
+          if (!s.is_valid()) return {false, 0, 0};
+          count = s.Step() ? std::max<int64_t>(s.ColumnInt64(0), 0) : 0;
+          return {s.Succeeded(), 0, 0};
+        });
+    if (st == OpenDbStatus::kOk) total += count;
+    else if (st != OpenDbStatus::kMissing && failed != OpenDbStatus::kPermissionDenied) failed = st;
   }
-  return static_cast<int>(std::min<int64_t>(count, arc::kMaxPasswords));
+  if (total > 0 || failed == OpenDbStatus::kOk) return {static_cast<int>(std::min<int64_t>(total, arc::kMaxPasswords)), ""};
+  return {0, failed == OpenDbStatus::kPermissionDenied ? "passwords_permission_denied" : "passwords_read_failed"};
 }
 
 void ZanArcImport::Secrets() {

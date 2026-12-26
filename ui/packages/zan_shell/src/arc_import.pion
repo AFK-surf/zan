@@ -123,6 +123,15 @@ pub struct ArcImport {
   pub form_history_error : String
   pub search_engines_error : String
   pub fda_required : Bool
+  pub access_status : String
+  ///| What System Settings calls the source's folder ("" where no switch there would help).
+  pub access_folder : String
+  ///| Arc's data comes from a file the person picked, which the host keeps until a source is asked for by name.
+  pub picked_file : Bool
+  pub access_settings_opened : Bool
+  pub access_settings_open_failed : Bool
+  pub access_recheck_pending : Bool
+  pub access_rechecked_blocked : Bool
   pub ext_data_available : Bool
   pub ext_data_error : String
   pub ext_data_idb_error : String
@@ -187,6 +196,7 @@ pub fn arc_import_idle() -> ArcImport {
     local_storage_entries: 0, local_storage_skipped: 0, local_storage_error: "", local_storage_limit_reached: false,
     local_storage_legacy: false, indexed_db_available: false, indexed_db_skipped: 0, indexed_db_non_default_skipped: 0, indexed_db_error: "",
     indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", site_permissions_error: "", spaces_error: "", addresses_existing: 0, addresses_error: "", form_history_skipped: 0, form_history_error: "", search_engines_error: "", fda_required: false,
+    access_status: "", access_folder: "", picked_file: false, access_settings_opened: false, access_settings_open_failed: false, access_recheck_pending: false, access_rechecked_blocked: false,
     ext_data_available: false, ext_data_error: "", ext_data_idb_error: "", ext_replied: false, ext_pending_count: 0,
     ext_queued: 0, ext_data_imported: 0, ext_data_skipped_installed: 0, ext_data_skipped_existing: 0,
     ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false,
@@ -388,6 +398,67 @@ fn arc_has_category_reason_copy(code : String) -> Bool {
   code.starts_with("indexed_db_") || code.starts_with("local_storage_") || code.starts_with("cookies_") ||
     code.starts_with("bookmarks_") || code.starts_with("history_") || code.starts_with("passwords_") ||
     code.starts_with("site_permissions_") || code.starts_with("spaces_") || code.starts_with("addresses_") || code.starts_with("form_history_") || code.starts_with("search_engines_") || code == "search_not_ready" || code.starts_with("open_tabs_")
+}
+
+fn arc_has_any_scan_error(a : ArcImport) -> Bool {
+  a.bookmarks_error != "" || a.history_error != "" || a.pw_error != "" || a.cookies_error != "" ||
+  a.local_storage_error != "" || a.indexed_db_error != "" || a.site_permissions_error != "" ||
+  a.spaces_error != "" || a.addresses_error != "" || a.form_history_error != "" ||
+  a.search_engines_error != "" || a.open_tabs_error != "" || a.ext_data_error != ""
+}
+
+// LEGACY-HOST: a host without `accessStatus` names no folder either. Goes with the fallback in `arc_import_reply` once
+// engine-manifest.json pins a host that sends it.
+fn arc_legacy_folder_name(source_id : String, source_name : String) -> String {
+  if source_id == "chrome" { "Google Chrome" }
+  else if source_id == "chrome-beta" { "Google Chrome Beta" }
+  else if source_id == "chrome-canary" { "Google Chrome Canary" }
+  else if source_id == "brave" { "Brave Browser" }
+  else { source_name }
+}
+
+fn arc_is_access_step_status(status : String) -> Bool {
+  status == "app_data_denied" || status == "fda_required"
+}
+
+fn arc_access_pane(status : String) -> String {
+  if status == "app_data_denied" { "files_and_folders" } else { "all_files" }
+}
+
+fn arc_open_access_settings(store : SidebarStore, a : ArcImport) -> Unit {
+  let pane = arc_access_pane(a.access_status)
+  store.arc_import.set(ArcImport::{ ..a, access_settings_open_failed: false })
+  (store.invoke)("arcImportOpenFullDiskAccess", "{\"pane\":\"" + pane + "\"}")
+}
+
+///| The source in hand looked through once more, the same Profile (or the same picked file) of it.
+fn arc_rescan(store : SidebarStore, a : ArcImport) -> Unit {
+  if a.phase == ARC_SCANNING { return }
+  // (a source named makes the host let go of the picked file)
+  let (source, profile) = if a.picked_file { ("", "") } else { (a.source_id, a.profile_id) }
+  arc_set(store, ArcImport::{
+    ..a, phase: ARC_SCANNING, error: "", scan_req_source: source, scan_req_profile: profile,
+    pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
+  }, "arcImportScan", if a.picked_file { "{}" } else { json::to_string(ArcScanParams::{ source, profile }) })
+}
+
+///| Looked through, nothing kept from Zan, and nothing in it.
+fn arc_found_empty(a : ArcImport) -> Bool {
+  a.phase == ARC_MISSING && a.access_status == "" && !arc_has_any_scan_error(a) && a.error == "nothing to import"
+}
+
+fn arc_recheck_access(store : SidebarStore) -> Unit {
+  arc_rescan(store, ArcImport::{ ..store.arc_import.get(), access_recheck_pending: true, access_settings_open_failed: false })
+}
+
+///| The source in hand passed by: out, where none waits after it and none was brought over; else on.
+fn arc_leaves(a : ArcImport) -> Bool {
+  a.queue.length() == 0 && a.brought.length() == 0
+}
+
+fn arc_skip(store : SidebarStore, close : () -> Unit) -> Unit {
+  let a = store.arc_import.get()
+  if arc_leaves(a) { close() } else { arc_after_source(store, a, skipped=true) }
 }
 
 fn arc_passwords_reason(code : String) -> String {
@@ -735,6 +806,16 @@ fn arc_set(store : SidebarStore, a : ArcImport, method : String, params : String
   (store.invoke)(method, params)
 }
 
+///| Named for no browser yet: the first look finds out which there are (`source_id` "" until its answer).
+fn arc_discovering() -> ArcImport {
+  ArcImport::{ ..arc_import_idle(), step: ARC_STEP_PICK, phase: ARC_SCANNING, source_id: "", source_name: "" }
+}
+
+///| An answer that names no browser is about Arc, as before.
+fn arc_named(a : ArcImport) -> ArcImport {
+  if a.source_id != "" { a } else { ArcImport::{ ..a, source_id: "arc", source_name: "Arc" } }
+}
+
 ///| The window's way in: a fresh look at Arc's data (or the import still under way for this Profile).
 pub fn arc_import_open(store : SidebarStore) -> Unit {
   let a = store.arc_import.get()
@@ -747,11 +828,11 @@ pub fn arc_import_open(store : SidebarStore) -> Unit {
     if store.arc_host_busy_req.v != 0 {
       // Previous session's request is still in flight on the host: wait for its reply before scanning.
       store.arc_import.set(ArcImport::{
-        ..arc_import_idle(), step: ARC_STEP_PICK, phase: ARC_SCANNING,
+        ..arc_discovering(),
         pending_scan_queued: true, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
       })
     } else {
-      arc_set(store, ArcImport::{ ..arc_import_idle(), step: ARC_STEP_PICK, phase: ARC_SCANNING }, "arcImportScan", "{}")
+      arc_set(store, arc_discovering(), "arcImportScan", "{}")
     }
   }
 }
@@ -856,7 +937,7 @@ fn arc_begin_source(store : SidebarStore, a : ArcImport, src : ImportSource, que
   for p in src.profiles { if p.id == prof_id { prof_name = p.name } }
   if src.id == a.source_id && prof_id == a.profile_id && a.phase == ARC_FOUND {
     store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_PICK, queue, pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false })
-  } else if src.id == a.source_id && a.fda_required {
+  } else if src.id == a.source_id && prof_id == a.profile_id && (a.fda_required || arc_is_access_step_status(a.access_status)) {
     store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_FDA, queue, pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false })
   } else if a.phase == ARC_SCANNING || store.arc_host_busy_req.v != 0 {
     // Another request is already in flight on the host: record the latest target and fire it
@@ -864,7 +945,9 @@ fn arc_begin_source(store : SidebarStore, a : ArcImport, src : ImportSource, que
     let same_in_flight = a.phase == ARC_SCANNING && a.active_req_tok != 0 && a.scan_req_source == src.id && a.scan_req_profile == prof_id
     store.arc_off.set(["openTabs"])
     store.arc_import.set(ArcImport::{
-      ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "", fda_required: false, queue, extensions: [],
+      ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "", fda_required: false,
+      access_status: "", access_settings_opened: false, access_settings_open_failed: false, access_recheck_pending: false, access_rechecked_blocked: false,
+      queue, extensions: [],
       source_id: src.id, source_name: src.name, source_family: src.family, profile_id: prof_id, profile_name: prof_name,
       picked_profile_id: prof_id, has_arc_data: src.has_arc_data, keychain_service: src.keychain_service,
       pending_scan_queued: !same_in_flight,
@@ -875,7 +958,9 @@ fn arc_begin_source(store : SidebarStore, a : ArcImport, src : ImportSource, que
   } else {
     store.arc_off.set(["openTabs"])
     arc_set(store, ArcImport::{
-      ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "", fda_required: false, queue, extensions: [],
+      ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "", fda_required: false,
+      access_status: "", access_settings_opened: false, access_settings_open_failed: false, access_recheck_pending: false, access_rechecked_blocked: false,
+      queue, extensions: [],
       source_id: src.id, source_name: src.name, source_family: src.family, profile_id: prof_id, profile_name: prof_name,
       picked_profile_id: prof_id, has_arc_data: src.has_arc_data, keychain_service: src.keychain_service,
       scan_req_source: src.id, scan_req_profile: prof_id,
@@ -896,7 +981,7 @@ fn arc_flush_pending_scan(store : SidebarStore, cur : ArcImport, sources : Array
     pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
   }
   if target_src == "" {
-    arc_set(store, ArcImport::{ ..cleared, phase: ARC_SCANNING }, "arcImportScan", if quiet { "{\"quiet\":true}" } else { "{}" })
+    arc_set(store, if quiet { ArcImport::{ ..cleared, phase: ARC_SCANNING } } else { ArcImport::{ ..arc_discovering(), step: cur.step } }, "arcImportScan", if quiet { "{\"quiet\":true}" } else { "{}" })
     return true
   }
   match arc_find_source(sources, target_src) {
@@ -963,20 +1048,21 @@ pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
   } else if a.step == ARC_STEP_PICK {
     if a.phase == ARC_FOUND && arc_any_on(store, a) {
       if arc_asks_keychain(store, a) { store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_KEYCHAIN }) } else { arc_run(store, false) }
-    } else if a.phase == ARC_MISSING && a.has_arc_data { arc_import_pick(store) }
+    } else if a.phase == ARC_MISSING && a.has_arc_data && a.access_status == "" && !arc_has_any_scan_error(a) { arc_import_pick(store) }
+    else if !a.has_arc_data && arc_found_empty(a) { arc_skip(store, close) }
     else if a.phase == ARC_MISSING {
-      // (another browser's data not found: looked for again, where it was)
-      arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "", scan_req_source: a.source_id, scan_req_profile: a.profile_id, pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false }, "arcImportScan", json::to_string(ArcScanParams::{ source: a.source_id, profile: a.profile_id }))
+      // (another browser's data missing, locked, or blocked: looked for again, where it was)
+      arc_rescan(store, a)
     }
     else if a.phase == ARC_IDLE {
       if a.queue.length() > 0 || a.plan.length() > 0 {
-        arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "", scan_req_source: a.source_id, scan_req_profile: a.profile_id, pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false }, "arcImportScan", json::to_string(ArcScanParams::{ source: a.source_id, profile: a.profile_id }))
+        arc_rescan(store, a)
       } else {
         arc_import_open(store)
       }
     }
   } else if a.step == ARC_STEP_FDA {
-    (store.invoke)("arcImportOpenFullDiskAccess", "{}")
+    if a.access_settings_opened { arc_recheck_access(store) } else { arc_open_access_settings(store, a) }
   } else if a.step == ARC_STEP_KEYCHAIN {
     arc_run(store, false)
   } else if a.step == ARC_STEP_IMPORT && a.phase == ARC_DONE && arc_outcome(store, a) == 2 {
@@ -1007,14 +1093,29 @@ pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
 
 ///| The host's answer to `arcImportScan` / `arcImportPick` / `arcImportRun` / `arcImportExtensions` / `setDefaultBrowser`.
 pub fn arc_import_reply(store : SidebarStore, method : String, origin_profile : String, origin_req_tok : Int, ok : Bool, payload : String) -> Unit {
-  let cur = store.arc_import.get()
+  let cur = arc_named(store.arc_import.get())
   let is_single_flight = method != "arcImportDismiss" && method != "arcImportOpenFullDiskAccess"
   let releases_host = is_single_flight && store.arc_host_busy_req.v != 0 &&
     (origin_req_tok == 0 || origin_req_tok == store.arc_host_busy_req.v)
   if releases_host {
     store.arc_host_busy_req.v = 0
   }
-  if method == "arcImportDismiss" || method == "arcImportOpenFullDiskAccess" || cur.phase == ARC_HIDDEN {
+  if method == "arcImportDismiss" || cur.phase == ARC_HIDDEN {
+    return
+  }
+  if method == "arcImportOpenFullDiskAccess" {
+    // (told late, after another Profile or browser came up: not about the one in hand)
+    let late = (origin_profile != "" && origin_profile != store.active_profile_id.untracked()) ||
+      (origin_req_tok != 0 && origin_req_tok != store.arc_import_req_seq.v)
+    if cur.step == ARC_STEP_FDA && !late {
+      let v = json::parse(payload).unwrap_or(json::JsonValue::JNull)
+      let opened = ok && json::as_bool(json::obj_get(v, "opened").unwrap_or(json::JsonValue::JNull)).unwrap_or(ok)
+      store.arc_import.set(ArcImport::{
+        ..cur,
+        access_settings_opened: opened,
+        access_settings_open_failed: !opened,
+      })
+    }
     return
   }
   let stale_profile = origin_profile != "" && origin_profile != store.active_profile_id.untracked()
@@ -1212,7 +1313,8 @@ pub fn arc_import_reply(store : SidebarStore, method : String, origin_profile : 
     }
     if expected_prof != "" {
       match resp_prof_opt {
-        Some(p) => if p != expected_prof { return }
+        // (a Microsoft Store Firefox goes by "store-" until its list of profiles opens: the answer names the real one)
+        Some(p) => if p != expected_prof && !(expected_prof == "store-" && p.starts_with(expected_prof)) { return }
         None => ()
       }
     }
@@ -1231,23 +1333,51 @@ pub fn arc_import_reply(store : SidebarStore, method : String, origin_profile : 
     let keychain_service = if said("keychainService") != "" { said("keychainService") }
       else if source_family == "firefox" || source_family == "safari" { "" }
       else if source_id == "arc" { "Arc Safe Storage" } else { source_name + " Safe Storage" }
-    let fda_required = json::as_bool(json::obj_get(v, "fullDiskAccessRequired").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
-    let ask_source = method == "arcImportScan" && cur.step == ARC_STEP_PICK && cur.picked_source_id == "" &&
-      arc_has_multiple_choices(sources)
-    let picked_source_id = if ask_source { source_id } else { cur.picked_source_id }
-    let picked_profile_id = if ask_source { profile_id } else { cur.picked_profile_id }
-    let next_step = if ask_source { ARC_STEP_SOURCE }
-      else if cur.step != 0 && fda_required { ARC_STEP_FDA }
-      else if cur.step == ARC_STEP_FDA && !fda_required { ARC_STEP_PICK }
-      else { cur.step }
     let bm_err = said("bookmarksError")
     let hist_err = said("historyError")
+    let pw_err = said("passwordsError")
+    let ck_err = said("cookiesError")
+    let ls_err = said("localStorageError")
+    let idb_err = said("indexedDbError")
     let sp_err = said("spacesError")
+    let site_perms_err = said("sitePermissionsError")
     let addr_err = said("addressesError")
     let fh_err = said("formHistoryError")
     let se_err = said("searchEnginesError")
+    let ot_err = said("openTabsError")
     let ext_data_avail = json::as_bool(json::obj_get(v, "extensionDataAvailable").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
     let ext_data_err = said("extensionDataError")
+    let legacy_fda = json::as_bool(json::obj_get(v, "fullDiskAccessRequired").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let raw_access = said("accessStatus")
+    // LEGACY-HOST: a host without `accessStatus` is read by its `*Error` codes, and by `fullDiskAccessRequired` for
+    // Safari. Both go once engine-manifest.json pins a host that sends it.
+    let mut any_denied = false
+    for e in [bm_err, hist_err, pw_err, ck_err, ls_err, idb_err, site_perms_err, sp_err, addr_err, fh_err, se_err, ot_err, ext_data_err] {
+      if e.ends_with("_permission_denied") { any_denied = true }
+    }
+    let access_status = if !ok { "" }
+      else if raw_access != "" { raw_access }
+      else if legacy_fda { "fda_required" }
+      else if !found && any_denied { "permission_denied" }
+      else { "" }
+    let access_folder = if said("accessFolderName") != "" { said("accessFolderName") }
+      else if raw_access == "" && access_status == "permission_denied" && said("platform") == "macos" { arc_legacy_folder_name(source_id, source_name) }
+      else { "" }
+    let picked_file = method == "arcImportPick" || (cur.picked_file && cur.scan_req_source == "") ||
+      json::as_bool(json::obj_get(v, "pickedFile").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let fda_required = access_status == "fda_required"
+    let ask_source = method == "arcImportScan" && cur.step == ARC_STEP_PICK && cur.picked_source_id == "" &&
+      arc_has_multiple_choices(sources)
+    let next_step = if ask_source { ARC_STEP_SOURCE }
+      else if cur.step != 0 && arc_is_access_step_status(access_status) { ARC_STEP_FDA }
+      else if cur.step == ARC_STEP_FDA && !arc_is_access_step_status(access_status) { ARC_STEP_PICK }
+      else { cur.step }
+    let picked_source_id = if ask_source { source_id } else { cur.picked_source_id }
+    let picked_profile_id = if ask_source || cur.picked_profile_id == "store-" { profile_id } else { cur.picked_profile_id }
+    let same_src_access = next_step == ARC_STEP_FDA && cur.source_id == source_id
+    let access_settings_opened = same_src_access && cur.access_settings_opened
+    let access_settings_open_failed = same_src_access && cur.access_settings_open_failed
+    let access_rechecked_blocked = same_src_access && (cur.access_recheck_pending || cur.access_rechecked_blocked)
     store.arc_off.set(["openTabs"])
     store.arc_ext_off.set([])
     store.arc_import.set(ArcImport::{
@@ -1257,15 +1387,17 @@ pub fn arc_import_reply(store : SidebarStore, method : String, origin_profile : 
       extensions: exts, platform: said("platform"),
       is_default: json::as_bool(json::obj_get(v, "isDefaultBrowser").unwrap_or(json::JsonValue::JNull)).unwrap_or(false),
       source_id, source_name, source_family, profile_id, profile_name, has_arc_data, keychain_service,
-      cookies_error: said("cookiesError"), local_storage_available: ls_available, local_storage_error: said("localStorageError"),
-      indexed_db_available: idb_available, indexed_db_error: said("indexedDbError"),
-      bookmarks_error: bm_err, history_error: hist_err, pw_error: said("passwordsError"),
-      site_permissions_error: said("sitePermissionsError"), spaces_error: sp_err,
-      addresses_existing: 0, addresses_error: addr_err, form_history_skipped: 0, form_history_error: fh_err, search_engines_error: se_err, fda_required,
+      cookies_error: ck_err, local_storage_available: ls_available, local_storage_error: ls_err,
+      indexed_db_available: idb_available, indexed_db_error: idb_err,
+      bookmarks_error: bm_err, history_error: hist_err, pw_error: pw_err,
+      site_permissions_error: site_perms_err, spaces_error: sp_err,
+      addresses_existing: 0, addresses_error: addr_err, form_history_skipped: 0, form_history_error: fh_err, search_engines_error: se_err,
+      fda_required, access_status, access_folder, picked_file, access_settings_opened, access_settings_open_failed,
+      access_recheck_pending: false, access_rechecked_blocked,
       ext_data_available: ext_data_avail, ext_data_error: ext_data_err, ext_data_idb_error: "",
       ext_replied: false, ext_pending_count: 0, ext_queued: 0, ext_data_imported: 0, ext_data_skipped_installed: 0,
       ext_data_skipped_existing: 0, ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false,
-      open_tabs_available: ot_available, open_tabs_error: said("openTabsError"), open_tabs_truncated: 0,
+      open_tabs_available: ot_available, open_tabs_error: ot_err, open_tabs_truncated: 0,
       sources, picked_source_id, picked_profile_id,
       active_req_tok: 0, scan_req_source: "", scan_req_profile: "", pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
     })
@@ -1486,7 +1618,8 @@ fn arc_button(p : view::View, label : () -> String, press : () -> Unit, main~ : 
     }))
     if w > 0.0 { let _ = b.width(w).shrink(0.0) } else { let _ = b.fill() }
     let ink = fn(s : lg::SurfacePalette) -> Int64 {
-      if disabled() { s.ink_tertiary } else if main { if lg::is_dark_in(b) { 0x1C1C1EFFL } else { 0xFFFFFFFFL } } else { s.ink_secondary }
+      // (dark: the glass under a pale button that waits comes out as light as the tertiary ink itself)
+      if disabled() { if on_glass && main && lg::is_dark_in(b) { 0x1C1C1E99L } else { s.ink_tertiary } } else if main { if lg::is_dark_in(b) { 0x1C1C1EFFL } else { 0xFFFFFFFFL } } else { s.ink_secondary }
     }
     arc_text(b, 14.0, label, ink, weight=600)
     // (the step's way on takes the focus as it comes to be pressed, unless one of the step's own has it: Return
@@ -1507,12 +1640,13 @@ fn arc_button(p : view::View, label : () -> String, press : () -> Unit, main~ : 
   })
 }
 
-///| A quiet link under the buttons.
-fn arc_link(p : view::View, label : () -> String, press : () -> Unit) -> Unit {
-  let _ = headless::button(p, label, fn(_) { press() }, fn(b : view::View, btn : headless::Button) -> Unit {
+///| A quiet link under the buttons (`min_w`: as wide as the longest of its words, so what stands beside it holds still).
+fn arc_link(p : view::View, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, min_w~ : Double = 0.0) -> Unit {
+  let _ = headless::button(p, label, fn(_) { press() }, disabled=disabled, fn(b : view::View, btn : headless::Button) -> Unit {
     let _ = b.padding((6.0, 3.0, 6.0, 3.0)).radius(6.0)
     .focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent)) }))
-    arc_text(b, 12.5, label, fn(s) { if btn.hovered() { s.ink } else { s.ink_secondary } }, weight=500)
+    if min_w > 0.0 { let _ = b.min_width(min_w).center() }
+    arc_text(b, 12.5, label, fn(s) { if disabled() { s.ink_tertiary } else if btn.hovered() { s.ink } else { s.ink_secondary } }, weight=500)
   })
 }
 
@@ -1677,6 +1811,34 @@ fn arc_keychain_sketch(c : view::View, service : () -> String) -> Unit {
   })
 }
 
+///| macOS System Settings > Privacy & Security > Files & Folders > Zan detail sheet with the source browser toggled on.
+fn arc_app_data_sketch(c : view::View, source_id : () -> String, folder : () -> String) -> Unit {
+  let _ = c.padding((16.0, 16.0, 16.0, 16.0)).gap(8.0)
+  arc_text(c, 10.5, fn() { "Files & Folders" }, fn(s) { s.ink_secondary }, weight=500)
+  arc_text(c, 13.0, fn() { "Zan" }, fn(s) { s.ink }, weight=600)
+  arc_text(c, 10.5, fn() { "Access to Protected Folders" }, fn(s) { s.ink_secondary }, weight=500)
+  let _ = c.box(fn(row : view::View) -> Unit {
+    let _ = row.row(true).lines_up(Some(view::Along::Middle)).gap(8.0).padding((10.0, 10.0, 10.0, 10.0)).radius(10.0)
+    .ground(view::Live::By(fn() { lg::surface_in(row).card_secondary }))
+    .edge(view::Live::By(fn() { (1.5, lg::alpha(lg::surface_in(row).accent, 0.55)) }))
+    let _ = row.box(fn(ic : view::View) -> Unit {
+      let _ = ic.width(20.0).height(20.0).center().shrink(0.0).points(false)
+      source_icon_view(ic, source_id, 20.0, fallback_size=14.0, fallback_ink=fn(s) { s.ink_secondary })
+    })
+    let _ = row.box(fn(lbl : view::View) -> Unit {
+      let _ = lbl.fill()
+      arc_text(lbl, 12.0, folder, fn(s) { s.ink }, weight=600)
+    })
+    let _ = row.box(fn(sw : view::View) -> Unit {
+      let _ = sw.width(30.0).height(18.0).radius(9.0).row(true).lines_up(Some(view::Along::Middle)).padding((14.0, 2.0, 2.0, 2.0))
+      .ground(view::Live::By(fn() { lg::surface_in(sw).accent }))
+      let _ = sw.box(fn(knob : view::View) -> Unit {
+        let _ = knob.width(14.0).height(14.0).radius(7.0).ground(view::Live::By(fn() { 0xFFFFFFFFL }))
+      })
+    })
+  })
+}
+
 ///| macOS System Settings > Privacy & Security > Full Disk Access sketch with Zan toggled on.
 fn arc_fda_sketch(c : view::View) -> Unit {
   let _ = c.padding((18.0, 16.0, 18.0, 16.0)).gap(10.0)
@@ -1764,7 +1926,13 @@ fn arc_art_side(art : view::View, store : SidebarStore, aw : () -> Double, h : (
       arc_keychain_sketch(c, fn() { st().keychain_service })
     })
   })
-  art.show(fn() { step() == ARC_STEP_FDA }, at_once=true, fn(p : view::View) -> Unit {
+  art.show(fn() { step() == ARC_STEP_FDA && st().access_status == "app_data_denied" }, at_once=true, fn(p : view::View) -> Unit {
+    let _ = p.over(true).points(false)
+    arc_float(p, fn() { cx() - 132.0 }, fn() { cy() - 72.0 }, 264.0, 144.0, 14.0, aw, h, fn(c : view::View) -> Unit {
+      arc_app_data_sketch(c, fn() { st().source_id }, fn() { st().access_folder })
+    })
+  })
+  art.show(fn() { step() == ARC_STEP_FDA && st().access_status != "app_data_denied" }, at_once=true, fn(p : view::View) -> Unit {
     let _ = p.over(true).points(false)
     arc_float(p, fn() { cx() - 132.0 }, fn() { cy() - 94.0 }, 264.0, 188.0, 14.0, aw, h, arc_fda_sketch)
   })
@@ -1831,7 +1999,7 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
     let busy = fn() { st().phase == ARC_IMPORTING }
     let dlg_label = fn() {
       let a = st()
-      if a.step == ARC_STEP_SOURCE { "Import from another browser" } else { "Import from " + a.source_name }
+      if a.step == ARC_STEP_SOURCE { "Import from another browser" } else { arc_from_title(a) }
     }
     let _ = headless::dialog(body, dlg_label, open, fn() { if !signals::untracked(busy) { close_now() } }, fn(dlg : view::View, _d : headless::Dialog) -> Unit {
       rev.grows(dlg)
@@ -1856,6 +2024,12 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
   })
 }
 
+let arc_choose_line : String = "Choose the browsers to bring your data from. Your files stay untouched."
+
+fn arc_from_title(a : ArcImport) -> String {
+  if a.source_id == "" { "Import from another browser" } else { "Import from " + a.source_name }
+}
+
 ///| The steps (each shown only when it has something to say).
 ///| `edge`: how much room there is between the steps and the window's right edge; their lists run out through it, so
 /// a list's scroll bar stands at the window's edge and not in among the rows.
@@ -1865,8 +2039,9 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
   let next = fn() { arc_import_next(store, close) }
   // 0. Choose browser and profile (skipped when only one browser with one profile is detected).
   arc_page(left, fn() { step() == ARC_STEP_SOURCE }, fn() { "Import from another browser" },
-    fn() { "Choose the browsers to bring your data from. Your files stay untouched." }, fn(b : view::View) -> Unit {
+    fn() { arc_choose_line }, fn(b : view::View) -> Unit {
     let sources = signals::untracked(fn() { st().sources })
+    let is_mac = signals::untracked(fn() { st().platform }) == "macos"
     // Isolate per-pill selection reads via Keyed so clicking a browser/profile does not fan out on `store.arc_import`.
     let picked_s : signals::Keyed[String] = signals::keyed()
     picked_s.set(signals::untracked(fn() { arc_picked_sources(st()) }))
@@ -1876,6 +2051,8 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
         let s = sources[i]
         let under = if s.has_arc_data { "All profiles" }
           else if s.profiles.length() > 1 { arc_plural(s.profiles.length(), "profile") }
+          // (macOS lists a browser by its folder until it is looked through: that is no name to show)
+          else if is_mac && (s.profiles.length() == 0 || s.profiles[0].name == "Default" || s.profiles[0].name == s.profiles[0].id) { "" }
           else if s.profiles.length() == 1 && s.profiles[0].name != "" { s.profiles[0].name }
           else { "Default" }
         // (any number of them: each ticked one gets its own steps, in the order listed)
@@ -1897,35 +2074,67 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     arc_button(f, fn() { if skips && none() { "Skip" } else { "Continue" } }, fn() { if skips && none() { close() } else { next() } }, keeps=Some(left), disabled=fn() { !skips && none() })
   })
   // 1. What to bring over.
-  arc_page(left, fn() { step() == ARC_STEP_PICK }, fn() { "Import from " + st().source_name }, fn() {
+  arc_page(left, fn() { step() == ARC_STEP_PICK }, fn() { arc_from_title(st()) }, fn() {
     let a = st()
     let src = a.source_name
     if a.phase == ARC_MISSING {
-      if a.has_arc_data { "Arc’s data wasn’t found here. Choose its StorableSidebar.json, in Arc’s User Data folder." }
+      if a.access_status == "source_locked" { "Close " + src + " and try again." }
+      else if a.access_status == "permission_denied" {
+        if a.access_folder != "" {
+          "In System Settings →\u{a0}Privacy & Security →\u{a0}Files & Folders, click (i) next to Zan and turn on " + a.access_folder.replace(" ", "\u{a0}") + ", then try again."
+        } else {
+          "Zan can’t read " + src + "’s data right now."
+        }
+      } else if arc_has_any_scan_error(a) { "Zan couldn’t read some " + src + " data." }
+      else if a.error == "nothing to import" && !a.has_arc_data { "There’s nothing to bring over from " + src + "." }
+      else if a.has_arc_data { "Arc’s data wasn’t found here. Choose its StorableSidebar.json, in Arc’s User Data folder." }
       else { src + "’s data wasn’t found here." }
-    } else if a.phase == ARC_IDLE && a.error != "" { src + "’s data could not be read (" + a.error + ")." }
+    } else if a.phase == ARC_IDLE && a.error != "" {
+      if arc_has_category_reason_copy(a.error) { "Zan can’t read " + src + "’s data right now." }
+      else { src + "’s data could not be read (" + a.error + ")." }
+    }
+    else if a.source_id == "" { arc_choose_line }
     else { "Pick what to bring over. Your files in " + src + " stay untouched." }
   }, key=fn() { st().source_id }, fn(b : view::View) -> Unit {
-    // Which of its profiles (where it has several): chosen here, in the source's own step; another is looked through anew.
-    for s in signals::untracked(fn() { st().sources }) {
-      if s.profiles.length() > 1 && !s.has_arc_data {
-        b.show(fn() { st().source_id == s.id }, at_once=true, fn(sec : view::View) -> Unit {
-          let _ = sec.padding((0.0, 0.0, 0.0, 14.0)).gap(6.0).shrink(0.0)
-          arc_text(sec, 12.0, fn() { "Profile" }, fn(p) { p.ink_secondary }, weight=500)
-          let _ = sec.grid(fn() { s.profiles.length() }, min_col_w=96.0, gap=8.0, max_cols=3, fn(cell : view::View, j : Int) -> Unit {
-            let prof = s.profiles[j]
-            arc_choice_pill(cell, "", prof.name, fn() { "" }, fn() { st().profile_id == prof.id }, fn() {
-              let a = store.arc_import.get()
-              if a.profile_id != prof.id && a.phase != ARC_IMPORTING { arc_begin_source(store, a, s, a.queue, profile=prof.id) }
-            }, h=40.0)
-          })
-        })
+    // Which of its profiles (reactive so newly unlocked multi-profile sources rebuild the picker automatically).
+    let active_profs = fn() -> Array[ImportSourceProfile] {
+      let a = st()
+      if a.has_arc_data { return [] }
+      match arc_find_source(a.sources, a.source_id) {
+        Some(s) => if s.profiles.length() > 1 { s.profiles } else { [] }
+        None => []
       }
     }
+    b.show(fn() { active_profs().length() > 1 }, at_once=true, fn(sec : view::View) -> Unit {
+      let _ = sec.padding((0.0, 0.0, 0.0, 14.0)).gap(6.0).shrink(0.0)
+      arc_text(sec, 12.0, fn() { "Profile" }, fn(p) { p.ink_secondary }, weight=500)
+      let _ = sec.grid(fn() { active_profs().length() }, min_col_w=96.0, gap=8.0, max_cols=3, fn(cell : view::View, j : Int) -> Unit {
+        let prof_at = fn() -> ImportSourceProfile {
+          let ps = active_profs()
+          if j < ps.length() { ps[j] } else { ImportSourceProfile::{ id: "", name: "" } }
+        }
+        let _ = headless::toggle(cell, headless::ToggleKind::Button, fn() { prof_at().name }, fn() { st().profile_id == prof_at().id }, fn(_) {
+          let a = store.arc_import.get()
+          let p = prof_at()
+          if p.id != "" && a.profile_id != p.id && a.phase != ARC_IMPORTING {
+            match arc_find_source(a.sources, a.source_id) {
+              Some(s) => arc_begin_source(store, a, s, a.queue, profile=p.id)
+              None => ()
+            }
+          }
+        }, fn(p : view::View, tg : headless::Toggle) -> Unit {
+          let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
+          arc_pill_look(p, fn() { st().profile_id == prof_at().id }, fn() { tg.hovered() }, 40.0, fn(i : view::View) -> Unit {
+            arc_two_lines(i, fn() { prof_at().name }, fn() { "" }, fn(s) { s.ink_secondary }, fn() { false })
+            arc_radio(i, fn() { st().profile_id == prof_at().id })
+          }, down=fn() { tg.pressed() })
+        })
+      })
+    })
     b.show(fn() { st().phase == ARC_SCANNING }, at_once=true, fn(r : view::View) -> Unit {
       let _ = r.row(true).gap(8.0).lines_up(Some(view::Along::Middle))
       arc_spinner(r)
-      arc_text(r, 13.0, fn() { "Looking for " + st().source_name + "’s data…" }, fn(s) { s.ink_secondary })
+      arc_text(r, 13.0, fn() { let a = st(); if a.source_id == "" { "Looking for your browsers…" } else { "Looking for " + a.source_name + "’s data…" } }, fn(s) { s.ink_secondary })
     })
     b.show(fn() { st().phase == ARC_FOUND }, at_once=true, fn(g0 : view::View) -> Unit {
       let _ = g0.fill()
@@ -1976,18 +2185,30 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
   }, fn(f : view::View) -> Unit {
     arc_button(f, fn() {
       let a = st()
-      if a.phase == ARC_MISSING && a.has_arc_data { "Choose StorableSidebar.json…" } else if a.phase == ARC_MISSING || a.phase == ARC_IDLE { "Try Again" }
+      if a.phase == ARC_MISSING && a.has_arc_data && a.access_status == "" && !arc_has_any_scan_error(a) { "Choose StorableSidebar.json…" }
+      else if !a.has_arc_data && arc_found_empty(a) {
+        if arc_leaves(a) { "Done" } else { "Skip " + a.source_name }
+      }
+      else if a.phase == ARC_MISSING || a.phase == ARC_IDLE { "Try Again" }
       else if a.phase == ARC_SCANNING { "Looking…" } else if arc_asks_keychain(store, a) { "Continue" } else { "Import" }
     }, next, keeps=Some(left), disabled=fn() { st().phase == ARC_SCANNING || (st().phase == ARC_FOUND && !arc_any_on(store, st())) })
   })
-  // (more ticked sources wait their turn: this one can be passed by. So can the last of them where nothing was found
-  // of it: on to what the others brought, or out, where none brought anything)
-  left.show(fn() { step() == ARC_STEP_PICK && st().phase != ARC_SCANNING && (st().queue.length() > 0 || (st().phase != ARC_FOUND && st().plan.length() > 0)) }, at_once=true, fn(l : view::View) -> Unit {
+  // Empty non-Arc profile: primary button advances, Try Again stays available below as a quiet link.
+  left.show(fn() {
+    let a = st()
+    a.step == ARC_STEP_PICK && !a.has_arc_data && arc_found_empty(a)
+  }, at_once=true, fn(l : view::View) -> Unit {
     let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
-    arc_link(l, fn() { "Skip " + st().source_name }, fn() {
-      let a = store.arc_import.get()
-      if a.queue.length() == 0 && a.brought.length() == 0 { close() } else { arc_after_source(store, a, skipped=true) }
-    })
+    arc_link(l, fn() { "Try Again" }, fn() { arc_rescan(store, store.arc_import.get()) })
+  })
+  // (more ticked sources wait their turn: this one can be passed by. So can the last of them where nothing was found
+  // of it: on to what the others brought, or out, where none brought anything. First run has no other way out)
+  left.show(fn() {
+    let a = st()
+    a.step == ARC_STEP_PICK && a.phase != ARC_SCANNING && (a.has_arc_data || !arc_found_empty(a)) && (a.queue.length() > 0 || (a.phase != ARC_FOUND && (a.plan.length() > 0 || arc_on_glass.v)))
+  }, at_once=true, fn(l : view::View) -> Unit {
+    let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
+    arc_link(l, fn() { "Skip " + st().source_name }, fn() { arc_skip(store, close) })
   })
   left.show(fn() { step() == ARC_STEP_PICK && st().phase == ARC_FOUND && st().queue.length() == 0 && (st().has_arc_data || arc_has_multiple_choices(st().sources)) }, at_once=true, fn(l : view::View) -> Unit {
     let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
@@ -2011,26 +2232,63 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     arc_button(f, fn() { arc_keychain_copy(store, st()).2 }, fn() { arc_run(store, true) }, main=false, w=150.0)
     arc_button(f, fn() { "Continue" }, next, keeps=Some(left))
   })
-  // 2b. macOS Full Disk Access guidance for Safari (reuses the Keychain page's layout skeleton).
+  // 2b. macOS System Settings guidance: Files & Folders for non-Safari App Data, Full Disk Access for Safari.
+  // Uses a single full-width primary button (fits 324pt onboarding glass) that flips to Check Again after opening Settings.
   arc_page(left, fn() { step() == ARC_STEP_FDA }, fn() {
-    "Let Zan read Safari data"
+    let a = st()
+    if a.access_status == "app_data_denied" { "Import from " + a.source_name } else { "Let Zan read Safari data" }
   }, fn() {
-    "macOS protects Safari’s data. Turn on Zan in Full Disk Access. If macOS asks, reopen Zan and import again."
-  }, fn(_b) { () }, fn(f : view::View) -> Unit {
-    arc_button(f, fn() { if st().phase == ARC_SCANNING { "Checking…" } else { "Check Again" } }, fn() {
-      let a = store.arc_import.get()
-      if a.phase != ARC_SCANNING {
-        arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "", scan_req_source: a.source_id, scan_req_profile: "", pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false }, "arcImportScan",
-          json::to_string(ArcScanParams::{ source: a.source_id, profile: "" }))
+    let a = st()
+    if a.access_status == "app_data_denied" {
+      // (its name kept on one line; an arrow with what it leads to)
+      let folder = a.access_folder.replace(" ", "\u{a0}")
+      if a.access_settings_open_failed {
+        "Couldn’t open System Settings. Go to Privacy & Security →\u{a0}Files & Folders →\u{a0}Zan →\u{a0}" + folder + "."
+      } else if a.access_rechecked_blocked {
+        "Still blocked. In Files & Folders, click (i) next to Zan and turn on " + folder + ". If it’s already on, quit and reopen Zan."
+      } else {
+        "In Files & Folders, click (i) next to Zan and turn on " + folder + "."
       }
-    }, main=false, w=130.0, disabled=fn() { st().phase == ARC_SCANNING })
-    arc_button(f, fn() { "Open System Settings" }, next, keeps=Some(left))
+    } else if a.access_settings_open_failed {
+      "Couldn’t open System Settings. Go to Privacy & Security →\u{a0}Full Disk Access and turn on Zan."
+    } else if a.access_rechecked_blocked {
+      "Still blocked. Turn on Zan in Full Disk Access, then check again."
+    } else {
+      "macOS protects Safari’s data. Turn on Zan in Full Disk Access. If macOS asks, reopen Zan and import again."
+    }
+  }, fn(_b) { () }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() {
+      let a = st()
+      if a.access_settings_opened {
+        if a.phase == ARC_SCANNING { "Checking…" } else { "Check Again" }
+      } else {
+        "Open System Settings"
+      }
+    }, next, keeps=Some(left), disabled=fn() { st().phase == ARC_SCANNING })
   })
-  left.show(fn() { step() == ARC_STEP_FDA && arc_has_multiple_choices(st().sources) }, at_once=true, fn(l : view::View) -> Unit {
-    let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
-    arc_link(l, fn() { "Choose another browser" }, fn() {
+  left.show(fn() { step() == ARC_STEP_FDA }, at_once=true, fn(l : view::View) -> Unit {
+    let _ = l.row(true).gap(14.0).padding((0.0, 8.0, 0.0, 0.0)).center()
+    // (a check under way: each stays in its place, and waits for the answer)
+    let checking = fn() { st().phase == ARC_SCANNING }
+    arc_link(l, fn() {
+      let a = st()
+      if a.access_settings_opened { "Open System Settings" }
+      else if a.phase == ARC_SCANNING { "Checking…" }
+      else { "Check Again" }
+    }, fn() {
       let a = store.arc_import.get()
-      store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: a.source_id, picked_profile_id: "", picked_sources: [a.source_id], queue: [], plan: [], brought: [], passed: [] })
+      if a.access_settings_opened { arc_open_access_settings(store, a) } else { arc_recheck_access(store) }
+    }, disabled=checking, min_w=148.0)
+    // (one way on beside it, never both: with three links the row outgrows the page at a longer browser's name)
+    let skips = fn() { let a = st(); arc_on_glass.v || a.queue.length() > 0 || a.plan.length() > 1 }
+    l.show(skips, at_once=true, fn(s : view::View) -> Unit {
+      arc_link(s, fn() { "Skip " + st().source_name }, fn() { arc_skip(store, close) }, disabled=checking)
+    })
+    l.show(fn() { !skips() && arc_has_multiple_choices(st().sources) }, at_once=true, fn(c : view::View) -> Unit {
+      arc_link(c, fn() { "Choose another browser" }, fn() {
+        let a = store.arc_import.get()
+        store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: a.source_id, picked_profile_id: "", picked_sources: [a.source_id], queue: [], plan: [], brought: [], passed: [] })
+      }, disabled=checking)
     })
   })
   // 3. Each kind as it comes over.

@@ -6,8 +6,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "base/auto_reset.h"
 #include "base/files/file_path.h"
 #include "base/functional/function_ref.h"
 #include "base/strings/cstring_view.h"
@@ -26,28 +28,48 @@ namespace zan {
 std::optional<arc::Json> DecodeArcJson(std::string_view text);
 std::optional<arc::Json> ReadArcJson(const base::FilePath& path);
 
-enum class OpenDbStatus {
-  kOk,
-  kMissing,
-  kPermissionDenied,
-  kError,
+using arc::OpenDbStatus;
+
+struct JsonReadResult {
+  std::optional<arc::Json> json;
+  OpenDbStatus status = OpenDbStatus::kMissing;
 };
 
+// One look at a browser, while it lasts: all of it runs on one thread, so what each file answered is noted here by the
+// functions that open them (ProbeRegularFile, ReadFileBytesExact, OpenArcDatabase), and no reader has to hand it up.
+class ScanReads {
+ public:
+  ScanReads();
+  ScanReads(const ScanReads&) = delete;
+  ScanReads& operator=(const ScanReads&) = delete;
+  ~ScanReads();
+
+  static ScanReads* Current();  // null outside a look
+
+  arc::ScanAccessInput access;
+  // Each `profiles.ini` read so far: many readers resolve a Firefox profile, and one look opens the file once.
+  std::map<base::FilePath, std::pair<OpenDbStatus, std::string>> profile_lists;
+
+ private:
+  const base::AutoReset<ScanReads*> current_;
+};
+
+// Whether a regular file is there and opens. A pipe or a folder under its name is kError, and is not waited for.
+OpenDbStatus ProbeRegularFile(const base::FilePath& path);
+
+// Reads a regular file (no symlink or reparse point; `max_bytes` at most, 0: any size) from the one handle it was
+// checked on.
+OpenDbStatus ReadFileBytesExact(const base::FilePath& path, size_t max_bytes, std::string& out);
+
+// Same as ReadArcJson, but preserves whether open failed due to missing vs EPERM/EACCES vs Windows lock vs error.
+JsonReadResult ReadArcJsonWithStatus(const base::FilePath& path);
+
 // Blocking: opens one of the source browser's SQLite files read-only (no symlinks, size-capped), falling back to a
-// private 0600 copy (including -journal/-wal) when locked. Distinguishes missing vs EPERM/EACCES vs other errors.
+// private 0600 copy (including -journal/-wal) when locked (kLocked: nor could it be copied).
 OpenDbStatus OpenArcDatabase(const base::FilePath& file,
                              sql::Database::Tag tag,
                              size_t max_bytes,
                              base::FunctionRef<arc::QueryResult(sql::Database&)> fn);
-
-// Blocking: the rows of one of Arc's SQLite files (History, Login Data), opened read-only, or a private copy (0600,
-// deleted as this returns) when Arc holds it locked. `since`, if any, binds the query's one parameter; `row` answers
-// false when no more rows are wanted. False unless every row wanted was read.
-bool QueryArc(const base::FilePath& file,
-              sql::Database::Tag tag,
-              base::cstring_view query,
-              std::optional<int64_t> since,
-              base::FunctionRef<bool(sql::Statement&)> row);
 
 // Directory holding Local State and profile folders for `source` under `root`.
 base::FilePath SourceUserDataDir(const arc::BrowserSource& source, const base::FilePath& root);
@@ -67,6 +89,10 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                               bool quiet = false,
                               std::map<std::string, base::FilePath>* ext_profiles_out = nullptr,
                               bool safari_bookmarks_denied = false);
+
+// What the answer to every look says, here for one that reads nothing of the source: the platform, and whether Zan is
+// the default browser.
+base::DictValue UnreadExtras();
 
 }  // namespace zan
 
