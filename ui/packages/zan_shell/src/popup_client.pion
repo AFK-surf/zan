@@ -89,6 +89,8 @@ struct ParsedHostCaps {
   favorites_drag : Bool
   space_tip_popup : Bool
   collapsed_icon_rail : Bool
+  rail_in_place : Bool
+  sidebar_side : Bool
 }
 
 fn ParsedHostCaps::none() -> ParsedHostCaps {
@@ -96,13 +98,15 @@ fn ParsedHostCaps::none() -> ParsedHostCaps {
     popup: false, batch: false, batch2: false, webview_split_drag: false, update_space: false,
     site_info_v2: false, private_window: false, dismiss: false, push: false, reorder: false, focus_sidebar: false, set_space_profile: false, move_space_into_folder: false, live_folders: false, live_github: false,
     app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, favorites_drag: false,
-    space_tip_popup: false, collapsed_icon_rail: false,
+    space_tip_popup: false, collapsed_icon_rail: false, rail_in_place: false, sidebar_side: false,
   }
 }
 
 fn sj_host_caps(j : SnapJson) -> ParsedHostCaps {
   if !sj_begin_object(j) { return ParsedHostCaps::none() }
   let mut collapsed_icon_rail = false
+  let mut rail_in_place = false
+  let mut sidebar_side = false
   let mut space_tip_popup = false
   let mut favorites_drag = false
   let mut app_menu_v2 = false
@@ -145,12 +149,14 @@ fn sj_host_caps(j : SnapJson) -> ParsedHostCaps {
     else if sj_key_eq(j, "favoritesDragV1") { favorites_drag = sj_read_bool(j, false) }
     else if sj_key_eq(j, "spaceTipPopupV1") { space_tip_popup = sj_read_bool(j, false) }
     else if sj_key_eq(j, "collapsedIconRailV1") { collapsed_icon_rail = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "railInPlaceV1") { rail_in_place = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "sidebarSideV1") { sidebar_side = sj_read_bool(j, false) }
     else { sj_skip(j) }
   }
   ParsedHostCaps::{
     popup, batch, batch2, webview_split_drag, update_space, site_info_v2, private_window, dismiss,
     push, reorder, focus_sidebar, set_space_profile, move_space_into_folder, live_folders, live_github, app_menu_v2, boost_floating_v1, welcome_overlay_v1, favorites_drag,
-    space_tip_popup, collapsed_icon_rail,
+    space_tip_popup, collapsed_icon_rail, rail_in_place, sidebar_side,
   }
 }
 

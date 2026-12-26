@@ -162,7 +162,7 @@ let zan_media_in : motion::Spec = motion::tween(260.0, ease=.Out)
 
 let zan_media_out : motion::Spec = motion::tween(150.0, ease=.Leave)
 
-fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
+fn build_media_bar(sb : view::View, store : SidebarStore, rail_place~ : Option[shell_ui::RailPlace] = None) -> Unit {
   // `held`: the tab on the bar, so it stays put. `bar_muted`: the tab muted from the bar, kept there muted until it is
   // let play, stepped from, shown, closed, unmuted elsewhere, or the profile changes.
   // `lapsed`: the tab whose grace ran out, quiet all of it, let go till it plays again.
@@ -277,16 +277,25 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
     }
     let title = fn() -> String { tab_display_title(cur().tab) }
     let dark = fn() -> Bool { lg::is_dark_in(bar) }
+    let in_rail_row = fn() -> Bool { rail_place is Some(at) && (at.on)() && !at.pinned_layout.get() }
+    let e_of = fn() -> Double { match rail_place { Some(at) if (at.on)() => at.e.shown(bar); _ => 1.0 } }
+    let p_of = fn() -> Double { match rail_place { Some(at) if (at.on)() => at.p.shown(bar); _ => 1.0 } }
     let _ = bar
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .margin(view::Live::Is((0.0, 4.0, 0.0, 4.0)))
-    .padding(view::Live::Is((0.0, 0.0, 4.0, 0.0)))
-    .gap(view::Live::Is(2.0))
-    .radius(view::Live::Is(12.0))
+    .margin(view::Live::By(fn() { if in_rail_row() { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 4.0, 0.0, 4.0) } }))
+    .padding(view::Live::By(fn() { if in_rail_row() { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 0.0, 4.0, 0.0) } }))
+    .gap(view::Live::By(fn() { if in_rail_row() { 0.0 } else { 2.0 } }))
+    .radius(view::Live::By(fn() { if in_rail_row() { shell_ui::SP_8 } else { 12.0 } }))
     .rigid()
-    .ground(view::Live::By(fn() { shell_ui::shell_wash(dark()) }))
+    .ground(view::Live::By(fn() {
+      let g = shell_ui::shell_wash(dark())
+      if rail_place is Some(_) { lg::alpha(g, p_of()) } else { g }
+    }))
     .says(view::Live::Is(Some(view::said(view::Role::Group, label="Now Playing"))))
+    if rail_place is Some(at) && at.moves.v is Some(m) {
+      m.reshapes(bar)
+    }
     // The tab: its icon, where and how it plays, its title; a press brings it forward. It fills the card's height
     // from its leading edge (its corners the card's), its icon 12pt in, out of the corner's reach.
     let _ = headless::button(
@@ -301,22 +310,66 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
         .shrink(view::Live::Is(1.0))
         .basis(view::Live::Is(Some(0.0)))
         .min_width(view::Live::Is(Some(0.0)))
-        .height(view::Live::Is(Some(44.0)))
-        .padding(view::Live::Is((12.0, 0.0, 6.0, 0.0)))
-        .gap(view::Live::Is(8.0))
-        .radius(view::Live::Is(12.0))
+        .height(view::Live::By(fn() { Some(if in_rail_row() { shell_ui::RAIL_PITCH } else { 44.0 }) }))
+        .padding(view::Live::By(fn() {
+          if in_rail_row() {
+            (shell_ui::rail_icon_lead(shell_ui::SP_24) - shell_ui::SP_8, 0.0, shell_ui::SP_8, 0.0)
+          } else {
+            (12.0, 0.0, 6.0, 0.0)
+          }
+        }))
+        .gap(view::Live::By(fn() { if in_rail_row() { 6.0 } else { 8.0 } }))
+        .radius(view::Live::By(fn() { if in_rail_row() { shell_ui::SP_8 } else { 12.0 } }))
         .ground(view::Live::By(fn() {
           if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(dark()) } else { 0L }
         }))
         shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 12.0)
-        let _ = shell_ui::shell_favicon_tile(
-          b,
-          fn() { cur().tab.url },
-          size=shell_ui::SP_24,
-          scope_by=fn() { store.favicon_scope.get() },
-          alone=false,
-          dark_by=dark,
-        )
+        let art_icon = fn(at_v : view::View) -> Unit {
+          let _ = shell_ui::shell_favicon_tile(
+            at_v,
+            fn() { cur().tab.url },
+            size=shell_ui::SP_24,
+            scope_by=fn() { store.favicon_scope.get() },
+            alone=false,
+            dark_by=dark,
+          )
+        }
+        if rail_place is Some(at) {
+          let _ = b.box(fn(art_wrap : view::View) -> Unit {
+            let _ = art_wrap
+            .width(view::Live::Is(Some(shell_ui::SP_24)))
+            .height(view::Live::Is(Some(shell_ui::SP_24)))
+            .rigid()
+            .center()
+            if at.moves.v is Some(m) {
+              m.moves_with(art_wrap)
+            }
+            let _ = art_wrap.box(fn(art : view::View) -> Unit {
+              let _ = art
+              .width(view::Live::Is(Some(shell_ui::SP_24)))
+              .height(view::Live::Is(Some(shell_ui::SP_24)))
+              .rigid()
+              .center()
+              .scale(view::Live::By(fn() {
+                let s0 = shell_ui::SP_16 / shell_ui::SP_24
+                s0 + (1.0 - s0) * p_of()
+              }), about=view::Pivot::At(0.5, 0.5))
+              art_icon(art)
+            })
+            art_wrap.show(fn() { !at.settled_pinned.get() }, at_once=true, fn(ab : view::View) -> Unit {
+              shell_ui::shell_rail_audio_badge(
+                ab,
+                dark,
+                fn() { cur().tab.muted },
+                alpha=Some(fn() { if (at.on)() { shell_ui::rail_unpin_fade(at, ab) } else { 0.0 } }),
+                left=12.0,
+                top=12.0,
+              )
+            })
+          })
+        } else {
+          art_icon(b)
+        }
         let _ = b.box(fn(words : view::View) -> Unit {
           let _ = words
           .grow(view::Live::Is(1.0))
@@ -324,69 +377,126 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
           .basis(view::Live::Is(Some(0.0)))
           .min_width(view::Live::Is(Some(0.0)))
           .gap(view::Live::Is(1.0))
-          let _ = <ui::Text
-            in={words}
-            size={11.0}
-            lines={1}
-            color_by=>{shell_ui::shell_frame_ink_secondary(dark())}
-            text_by=>{ let p = cur(); zan_media_caption(p.tab, zan_media_space_name(store, p.tab)) }
-          />.allow_ellipsis(view::Live::Is(true))
-          let _ = <ui::Text
-            in={words}
-            size={12.0}
-            weight={500}
-            lines={1}
-            color_by=>{shell_ui::shell_frame_ink(dark())}
-            text_by=>{title()}
-          />.allow_ellipsis(view::Live::Is(true))
+          let build_caption = fn(at_v : view::View) -> Unit {
+            let _ = <ui::Text
+              in={at_v}
+              size={11.0}
+              lines={1}
+              color_by=>{shell_ui::shell_frame_ink_secondary(dark())}
+              text_by=>{ let p = cur(); zan_media_caption(p.tab, zan_media_space_name(store, p.tab)) }
+            />.allow_ellipsis(view::Live::Is(true))
+          }
+          let build_title = fn(at_v : view::View) -> Unit {
+            let _ = <ui::Text
+              in={at_v}
+              size={12.0}
+              weight={500}
+              lines={1}
+              color_by=>{
+                if rail_place is Some(_) {
+                  shell_ui::shell_mix_rgba(
+                    shell_ui::shell_tab_title_ink(dark(), false, false, false, false),
+                    shell_ui::shell_frame_ink(dark()),
+                    p_of(),
+                  )
+                } else {
+                  shell_ui::shell_frame_ink(dark())
+                }
+              }
+              text_by=>{title()}
+            />.allow_ellipsis(view::Live::Is(true))
+          }
+          if rail_place is Some(at) {
+            let _ = words
+            .alpha(view::Live::By(fn() { if (at.on)() { shell_ui::rail_reveal_e(at, words) } else { 1.0 } }))
+            .presses(view::Live::By(fn() { !(at.on)() || at.pinned_layout.get() || at.open.get() }))
+            let _ = words.box(fn(cap_box : view::View) -> Unit {
+              let _ = cap_box
+              .over(view::Live::By(in_rail_row), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+              .alpha(view::Live::By(fn() { if (at.on)() { shell_ui::rail_pin_chrome_fade(at, cap_box) } else { 1.0 } }))
+              .hides(view::Live::By(fn() { in_rail_row() && at.settled.get() }))
+              .points(view::Live::Is(false))
+              if at.moves.v is Some(m) { m.moves_with(cap_box) }
+              build_caption(cap_box)
+            })
+            let _ = words.box(fn(title_box : view::View) -> Unit {
+              let _ = title_box.rigid()
+              if at.moves.v is Some(m) { m.moves_with(title_box) }
+              build_title(title_box)
+            })
+          } else {
+            build_caption(words)
+            build_title(words)
+          }
         })
       },
     )
-    // More than one tab playing: which of them this is, and a press moves to the next.
-    bar.show(fn() { cur().count > 1 }, at_once=true, fn(slot : view::View) -> Unit {
-      let _ = slot.rigid()
+    // Trailing action group (Next Playing Tab + Mute): one flex row in Pinned, one trailing overlay fading in/out
+    // together during rail transitions so Next and Mute keep natural flex spacing regardless of counter width.
+    let show_next = match rail_place {
+      Some(_) => fn() -> Bool { cur().count > 1 }
+      None => fn() -> Bool { !in_rail_row() && cur().count > 1 }
+    }
+    let _ = bar.box(fn(actions : view::View) -> Unit {
+      let _ = actions
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(2.0))
+      .rigid()
+      if rail_place is Some(at) {
+        let _ = actions
+        .over(view::Live::By(in_rail_row), edges=(None, Some(4.0), Some(4.0), None))
+        .alpha(view::Live::By(fn() { if (at.on)() { shell_ui::rail_pin_chrome_fade(at, actions) } else { 1.0 } }))
+        .hides(view::Live::By(fn() { in_rail_row() && at.settled.get() }))
+        .presses(view::Live::By(fn() { !in_rail_row() }))
+        .in_use(view::Live::By(fn() { !in_rail_row() }))
+        if at.moves.v is Some(m) { m.moves_with(actions) }
+      }
+      actions.show(show_next, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.rigid()
+        zan_media_btn(
+          slot,
+          fn() { "Next Playing Tab, \{cur().index + 1} of \{cur().count}" },
+          fn() {
+            let p = cur()
+            let c = zan_media_candidates(store.snapshot.get().tabs, store.active_tab_id.get(), bar_muted.untracked())
+            if c.length() > 1 {
+              let next = c[(p.index + 1) % c.length()].id
+              bar_muted.set(-1)
+              held.set(next)
+            }
+          },
+          fn(b : view::View) -> Unit {
+            let _ = <ui::Text
+              in={b}
+              size={11.0}
+              weight={500}
+              lines={1}
+              color_by=>{shell_ui::shell_frame_ink_secondary(dark())}
+              text_by=>{ let p = cur(); "\{p.index + 1}/\{p.count}" }
+            />
+          },
+          wide=true,
+        )
+      })
       zan_media_btn(
-        slot,
-        fn() { "Next Playing Tab, \{cur().index + 1} of \{cur().count}" },
+        actions,
+        fn() { if cur().tab.muted { "Unmute Now Playing" } else { "Mute Now Playing" } },
         fn() {
-          let p = cur()
-          let c = zan_media_candidates(store.snapshot.get().tabs, store.active_tab_id.get(), bar_muted.untracked())
-          if c.length() > 1 {
-            let next = c[(p.index + 1) % c.length()].id
-            bar_muted.set(-1)
-            held.set(next)
-          }
+          let t = cur().tab
+          // Let play again: `bar_muted` holds until the host says unmuted, so the bar keeps its tab meanwhile.
+          if !t.muted { bar_muted.set(t.id) }
+          (store.invoke)("setTabMuted", json_obj_int_bool(t.id, "muted", !t.muted))
         },
         fn(b : view::View) -> Unit {
-          let _ = <ui::Text
-            in={b}
-            size={11.0}
-            weight={500}
-            lines={1}
-            color_by=>{shell_ui::shell_frame_ink_secondary(dark())}
-            text_by=>{ let p = cur(); "\{p.index + 1}/\{p.count}" }
-          />
+          let _ = shell_ui::shell_icon_by(
+            b,
+            fn() { if cur().tab.muted { shell_ui::ICON_VOLUME_MUTE_FILLED } else { shell_ui::ICON_VOLUME_FILLED } },
+            size=shell_ui::IC_MD,
+            color_by=fn() { shell_ui::shell_frame_ink(dark()) },
+          )
         },
-        wide=true,
       )
     })
-    zan_media_btn(
-      bar,
-      fn() { if cur().tab.muted { "Unmute Now Playing" } else { "Mute Now Playing" } },
-      fn() {
-        let t = cur().tab
-        // Let play again: `bar_muted` holds until the host says unmuted, so the bar keeps its tab meanwhile.
-        if !t.muted { bar_muted.set(t.id) }
-        (store.invoke)("setTabMuted", json_obj_int_bool(t.id, "muted", !t.muted))
-      },
-      fn(b : view::View) -> Unit {
-        let _ = shell_ui::shell_icon_by(
-          b,
-          fn() { if cur().tab.muted { shell_ui::ICON_VOLUME_MUTE_FILLED } else { shell_ui::ICON_VOLUME_FILLED } },
-          size=shell_ui::IC_MD,
-          color_by=fn() { shell_ui::shell_frame_ink(dark()) },
-        )
-      },
-    )
   })
 }

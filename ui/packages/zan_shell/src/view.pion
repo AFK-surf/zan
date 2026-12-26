@@ -1307,12 +1307,14 @@ pub fn zan_run_host_ui_action(store : SidebarStore, action : String) -> Unit {
 }
 
 fn zan_open_new_folder(store : SidebarStore, live~ : Bool = false) -> Unit {
+  if store.rail_in_place.untracked() && store.rail_mode.untracked() != shell_ui::RailMode::Pinned { return }
   store.library_open.set(false)
   new_folder_open_row(store, "", live~)
 }
 
 ///| Opens the inline folder placeholder targeting `parent_fid` as the new subfolder's parent.
 fn zan_open_new_subfolder(store : SidebarStore, parent_fid : String) -> Unit {
+  if store.rail_in_place.untracked() && store.rail_mode.untracked() != shell_ui::RailMode::Pinned { return }
   store.library_open.set(false)
   if parent_fid != "" && store.folder_signal(parent_fid).untracked().collapsed {
     (store.invoke)("toggleFolderCollapsed", json_obj_str_bool(parent_fid, "collapsed", false))
@@ -1931,7 +1933,15 @@ fn build_sidebar_context_menu(
   library_opener : signals::Ref[Option[(view::NodeId, Bool)]],
 ) -> Unit {
   build_context_menu_surface(root, store,
-    fn() { if store.popup.presented.get() { "" } else { store.context_menu_kind.get() } }, fn() { store.context_menu_target_id.get() },
+    fn() {
+      if store.popup.presented.get() { return "" }
+      let k = store.context_menu_kind.get()
+      if k != "" && !store.popup_holds_menu() && store.rail_in_place.get() && !zan_is_sidebar_menu_kind(k) {
+        let m = store.rail_mode.get()
+        if m == shell_ui::RailMode::Rail || m == shell_ui::RailMode::Hidden { return "" }
+      }
+      k
+    }, fn() { store.context_menu_target_id.get() },
     fn() { (store.context_menu_anchor_x.get(), store.context_menu_anchor_y.get()) },
     fn() {
       let w = store.sidebar_content_w(root)
@@ -2085,7 +2095,7 @@ fn zan_active_space_tint(store : SidebarStore) -> Option[Int64] {
   None
 }
 
-fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
+fn build_sidebar_footer(sb : view::View, store : SidebarStore, rail_place~ : Option[shell_ui::RailPlace] = None) -> Unit {
   zan_bind_update_restart_timeout(sb, store)
   // Arc-style compact Update Ready pill in the sidebar footer when a staged
   // incremental update is ready to apply on restart.
@@ -2171,7 +2181,7 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
   })
 
   // What plays in the background, right above the foot.
-  build_media_bar(sb, store)
+  build_media_bar(sb, store, rail_place~)
 }
 
 /// A ready update's quiet mark on the `...` button.
@@ -2260,6 +2270,7 @@ fn zan_foot_btn(
   toggles_by~ : Option[() -> Int] = None,
   popup_root~ : Option[view::View] = None,
   width_by? : () -> Double,
+  rail_row~ : Option[(shell_ui::RailPlace, () -> Bool, () -> Int64)] = None,
 ) -> Unit {
   let press = fn(v : view::View, by_keys : Bool) -> Unit {
       if run is Some(act) {
@@ -2307,15 +2318,35 @@ fn zan_foot_btn(
       }
       // (lit while held, but not as the way out of what it holds: an arrow back is plain till the pointer is on it)
       let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || store.context_menu_kind.get() == kind || (held() && held_icon is None) })
+      let base_w = fn() -> Double { match width_by { Some(f) => f(); None => side } }
+      match rail_row {
+        Some((at, full_row, _)) => {
+          if at.moves.v is Some(m) { m.reshapes(b) }
+          let _ = b
+          .width(view::Live::By(fn() { if full_row() { None } else { Some(base_w()) } }))
+          .grow(view::Live::By(fn() { if full_row() { 1.0 } else { 0.0 } }))
+          .basis(view::Live::By(fn() { if full_row() { Some(0.0) } else { None } }))
+          .shrink(view::Live::By(fn() { if full_row() { 1.0 } else { 0.0 } }))
+          .height(view::Live::Is(Some(side)))
+          .row(view::Live::By(full_row))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::By(fn() { if full_row() { view::Lies::Start } else { view::Lies::Middle } }))
+          .padding(view::Live::By(fn() { if full_row() { (shell_ui::RAIL_ICON_X, 0.0, 8.0, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } }))
+          .gap(view::Live::By(fn() { if full_row() { shell_ui::SP_10 } else { 0.0 } }))
+        }
+        None => {
+          let _ = b
+          .width(match width_by {
+            Some(f) => view::Live::By(fn() { Some(f()) })
+            None => view::Live::Is(Some(side))
+          })
+          .height(view::Live::Is(Some(side)))
+          .rigid()
+          .center()
+        }
+      }
       let _ = b
-      .width(match width_by {
-        Some(f) => view::Live::By(fn() { Some(f()) })
-        None => view::Live::Is(Some(side))
-      })
-      .height(view::Live::Is(Some(side)))
       .radius(view::Live::Is(radius))
-      .rigid()
-      .center()
       .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) }))
       shell_ui::shell_press(b, fn() { btn.pressed() })
       shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, radius, dark_by=dark_by)
@@ -2326,6 +2357,20 @@ fn zan_foot_btn(
       }, weight=weight)
       // (Arc's Create New: its `+` turns to an `x` while its menu is out, and back)
       if turns { shell_ui::shell_turns_open(glyph, fn() { store.context_menu_kind.get() == kind }) }
+      if rail_row is Some((at, _, title_color)) {
+        b.show(fn() { !at.settled_pinned.get() && !held() }, at_once=true, fn(lbl : view::View) -> Unit {
+          if at.moves.v is Some(m) { m.moves_with(lbl) }
+          let _ = lbl
+          .over(view::Live::By(fn() { at.pinned_layout.get() }), edges=(Some(shell_ui::RAIL_TITLE_X), Some(0.0), None, None))
+          .height(view::Live::Is(Some(side)))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .alpha(view::Live::By(fn() { shell_ui::rail_reveal_e(at, lbl) * shell_ui::rail_unpin_fade(at, lbl) }))
+          .points(view::Live::Is(false))
+          let _ = <ui::Text in={lbl} size={shell_ui::TX_ROW} weight={shell_ui::TX_ROW_WEIGHT} lines={1}
+            color_by=>{title_color()} text={label} />.allow_ellipsis(view::Live::Is(true))
+        })
+      }
       match adorn { Some(f) => f(b), None => () }
     },
   )
@@ -2404,6 +2449,13 @@ fn zan_site_data_url(url : String) -> String {
   }
 }
 
+///| Context menu kinds owned by the sidebar surface (never top-toolbar popups such as `"app"` or `"siteControls"`).
+fn zan_is_sidebar_menu_kind(kind : String) -> Bool {
+  kind == "tab" || kind == "tabs" || kind == "favorite" || kind == "fitem" ||
+  kind == "folder" || kind == "space" || kind == "spaces" || kind == "create" ||
+  kind == "download"
+}
+
 /// Mounts the Zan embedded sidebar directly via vendored `shell_ui::build_embedded_sidebar`.
 pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // Escape returns to the live trigger, with the focus visibility of its opening input.
@@ -2420,7 +2472,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     if top > 0.0 || bottom > 0.0 { Some((top, top, bottom, bottom)) } else { None }
   }).clips(fn() {
     let (top, bottom) = card_radii()
-    top > 0.0 || bottom > 0.0
+    top > 0.0 || bottom > 0.0 || store.rail_in_place.get()
+  }).bounds_input(fn() {
+    store.rail_in_place.get()
   })
   let model = zan_store_to_shell_model(
     store,
@@ -2432,13 +2486,75 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // A private window keeps no Space theme and takes its own look (shell_ui::shell_private_window).
   zan_follow_private(root, store)
   // Track the capability only while a menu is open, including a late first snapshot.
+  // In rail-in-place mode, report only sidebar-owned menus/panels/creators (Library, sidebar context menus, inline
+  // creators, Boost) so the host widens a resting 52pt rail surface to `floating` and holds it open; top-toolbar
+  // popups (`"app"` / Zan Menu, `"siteControls"`, Extensions) never widen the sidebar.
+  let sidebar_transient_wanted = fn() -> Bool {
+    let kind = store.context_menu_kind.get()
+    let pinned = store.rail_mode.get() == shell_ui::RailMode::Pinned
+    let sidebar_inline = (pinned && (store.new_folder_open.get() || store.new_space_open.get() ||
+      store.space_edit.place.get() == "sidebar")) || store.boost_open.get()
+    store.library_open.get() || zan_is_sidebar_menu_kind(kind) || sidebar_inline
+  }
   root.reacts(fn() {
-    ((store.context_menu_kind.get() != "" && !store.popup.presented.get() && !store.popup.pending.get() && !store.popup.closing_open.get()) ||
-      store.extensions_menu_open.get()) && store.snapshot.get().sidebar_transient_dismiss_capable
+    let in_place = store.rail_in_place.get()
+    if in_place { return sidebar_transient_wanted() }
+    let kind = store.context_menu_kind.get()
+    let local_menu = kind != "" &&
+      !store.popup.presented.get() && !store.popup.pending.get() && !store.popup.closing_open.get()
+    (local_menu || store.extensions_menu_open.get()) && store.snapshot.get().sidebar_transient_dismiss_capable
   }, fn(open : Bool) {
-    if store.snapshot.untracked().sidebar_transient_dismiss_capable {
+    if store.snapshot.untracked().sidebar_transient_dismiss_capable || store.rail_in_place.untracked() {
       (store.invoke)("setSidebarTransientOpen", "{\"open\":" + (if open { "true" } else { "false" }) + "}")
     }
+  }, at_start=false)
+  let rail_card_w = fn() -> Double { store.rail_card_w() }
+  let rail_place : Option[shell_ui::RailPlace] = Some(shell_ui::RailPlace::new(
+    fn() { store.rail_in_place.get() },
+    fn() { store.rail_mode.get() },
+    rail_card_w,
+    fn() { store.sidebar_side_right.get() },
+    fn() { store.shadow_room() },
+    on_settled=fn(m) {
+      let pres = match m {
+        shell_ui::RailMode::Rail => "rail"
+        shell_ui::RailMode::Hover | shell_ui::RailMode::HiddenHover => "floating"
+        shell_ui::RailMode::Pinned => "pinned"
+        shell_ui::RailMode::Hidden => "hidden"
+      }
+      (store.invoke)("sidebarMotionSettled", json_obj_str("presentation", pres))
+    },
+  ))
+  // Shared 1000ms fallback timer (above the host's 550ms settle fallback):
+  // - If the host rejects widening a resting Rail/Hidden surface for a transient open, reset Library/menu/creators.
+  // - If the 52pt narrow-surface guard (`guard_waiting`) stays blocked past 1000ms, fail-open via `guard_bypass`
+  //   so layout flips and `sidebarMotionSettled` always fires.
+  let transient_wait_stop : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
+  let cancel_transient_wait = fn() -> Unit { (transient_wait_stop.v)(); transient_wait_stop.v = fn() { () } }
+  root.owns(cancel_transient_wait) |> ignore
+  root.reacts(fn() {
+    if !store.rail_in_place.get() { return false }
+    let m = store.rail_mode.get()
+    let transient_stuck = (m == shell_ui::RailMode::Rail || m == shell_ui::RailMode::Hidden) && sidebar_transient_wanted()
+    let guard_stuck = match rail_place { Some(at) => at.guard_waiting.get(); None => false }
+    transient_stuck || guard_stuck
+  }, fn(waiting : Bool) -> Unit {
+    cancel_transient_wait()
+    if !waiting { return }
+    transient_wait_stop.v = ui::after(root, 1000.0, later=true, fn() {
+      transient_wait_stop.v = fn() { () }
+      if !store.rail_in_place.untracked() { return }
+      if rail_place is Some(at) && at.guard_waiting.untracked() {
+        at.guard_bypass.set(true)
+      }
+      let m = store.rail_mode.untracked()
+      if (m == shell_ui::RailMode::Rail || m == shell_ui::RailMode::Hidden) && signals::untracked(sidebar_transient_wanted) {
+        store.library_open.set(false)
+        if zan_is_sidebar_menu_kind(store.context_menu_kind.untracked()) { store.close_context_menu(at_once=true) }
+        zan_close_inline_creators(store)
+        boost_close(store)
+      }
+    })
   }, at_start=false)
   // (whose Create a Space draft this surface paints: its browser window's, dropped as the surface goes)
   root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
@@ -2749,23 +2865,46 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   }
   // (the recent downloads lifted over the sidebar while the pointer rests on the foot's Library: downloads_view.pion; in
   // the Space's own appearance, as the foot it lies over)
-  // (the sidebar's place in the window and the window's size, while it is pinned: its ground runs on across the window)
+  // (the sidebar's place in the window and the window's size, while it is pinned, or grows in place:
+  // its ground runs on across the window)
   let sidebar_frame = fn() -> (Double, Double, Double, Double) {
-    if !store.sidebar_pinned.get() && !store.sidebar_rail_active.get() {
+    if !store.sidebar_pinned.get() && !store.sidebar_rail_active.get() && !store.rail_in_place.get() {
       return (0.0, 0.0, 0.0, 0.0)
     }
     let ww = store.window_width.get()
     let wh = store.window_height.get()
     if ww > 0 && wh > 0 {
-      (store.sidebar_origin_x.get().to_double(), store.sidebar_origin_y.get().to_double(), ww.to_double(), wh.to_double())
+      let mut ox = store.sidebar_origin_x.get().to_double()
+      if store.rail_in_place.get() && store.sidebar_side_right.get() {
+        let _ = root.laid_size_told()
+        let sw = root.laid_size().0
+        // On the right edge the host keeps the surface flush with the window's right edge (`x + sw == ww`)
+        // across 52pt rail, narrow 86pt/148pt cards, and `shadowRoom` 0 <-> 40; deriving `ox = ww - sw` keeps
+        // the whole-window gradient pinned across all snapshot/resize arrival orders with no width heuristic.
+        if sw > 0.0 { ox = ww.to_double() - sw }
+      }
+      (ox, store.sidebar_origin_y.get().to_double(), ww.to_double(), wh.to_double())
     } else {
       (0.0, 0.0, 0.0, 0.0)
     }
   }
   // (and what a panel pushes the page aside by: the sidebar keeps its docked width under the panel)
   let trailing_seam = fn() -> Double { store.effective_trailing_seam() + store.push_extra(root) }
+  let sidebar_edges = fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+    if store.rail_in_place.get() {
+      let (l, r) = if store.sidebar_side_right.get() { (None, Some(trailing_seam())) } else { (Some(0.0), None) }
+      return (l, Some(0.0), r, Some(0.0))
+    }
+    (Some(0.0), Some(0.0), Some(trailing_seam()), Some(0.0))
+  }
+  let sidebar_overlay_w = fn() -> Option[Double] {
+    if store.rail_in_place.get() { Some(dmath::max(0.0, rail_card_w() - trailing_seam())) } else { None }
+  }
   let dl_body = root.box(fn(b : view::View) -> Unit {
-    let _ = b.over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(trailing_seam()), Some(0.0)) })).points(view::Live::Is(false)).stacked(view::Live::Is(48))
+    let _ = b.over_at(view::Live::By(sidebar_edges))
+      .width(view::Live::By(sidebar_overlay_w))
+      .points(view::Live::Is(false))
+      .stacked(view::Live::Is(48))
   })
   let dl_menu = zan_download_menu(root, store, menu_opener)
   let (dl_peek, dl_veil) = zan_dl_peek(dl_body, store, dl_menu)
@@ -2774,12 +2913,61 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let library_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let library_gone = motion::NodeWay::new(0.0)
   let trailing = fn() {
-    if store.sidebar_pinned.get() {
+    if store.sidebar_pinned.get() || store.rail_in_place.get() {
       shell_ui::SHELL_DOCKED_TRAILING_INSET
     } else {
       shell_ui::SHELL_FLYOUT_TRAILING_INSET
     }
   }
+  // Unpin docking handshake (PDR-011): once `sidebarDocking=true` arrives while unpinning (`!sidebarPinned`),
+  // let tick N draw and submit the opaque card (`after_drawn_frame`), then emit
+  // `sidebarMotionSettled({presentation: "docking"})` on tick N+1 (`on_before_frame`) once per unpin.
+  let dock_wid = ui::current_window_id()
+  let dock_gen = signals::ref_new(0)
+  let dock_hook = signals::ref_new(-1)
+  let cancel_dock_handshake = fn() -> Unit {
+    dock_gen.v += 1
+    if dock_hook.v >= 0 {
+      ui::remove_before_frame(dock_hook.v)
+      dock_hook.v = -1
+    }
+  }
+  let _ = root.owns(cancel_dock_handshake)
+  root.reacts(
+    fn() { store.rail_in_place.get() && store.sidebar_docking.get() && !store.sidebar_pinned.get() },
+    fn(unpin_docking : Bool) -> Unit {
+      cancel_dock_handshake()
+      if !unpin_docking {
+        return
+      }
+      let mine = dock_gen.v
+      ui::after_drawn_frame(fn() {
+        if dock_gen.v != mine || ui::current_window_id() != dock_wid {
+          return
+        }
+        let my_hook = signals::ref_new(-1)
+        my_hook.v = ui::on_before_frame(fn() {
+          if ui::current_window_id() != dock_wid {
+            return
+          }
+          let h = my_hook.v
+          if h >= 0 {
+            ui::remove_before_frame(h)
+            if dock_hook.v == h {
+              dock_hook.v = -1
+            }
+          }
+          if dock_gen.v == mine {
+            dock_gen.v += 1
+            (store.invoke)("sidebarMotionSettled", json_obj_str("presentation", "docking"))
+          }
+        })
+        dock_hook.v = my_hook.v
+        hostapi::request_frame_for(dock_wid)
+      })
+    },
+    at_start=false,
+  )
   shell_ui::build_embedded_sidebar(
     root,
     model,
@@ -2800,7 +2988,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       extension_toolbar(top, store, dark_by=model.dark)
     }),
     top_trailing_reserved=Some(fn() { extension_toolbar_reserved(store, store.sidebar_content_w(root)) }),
-    footer_slot=Some(fn(sb : view::View) -> Unit { build_sidebar_footer(sb, store) }),
+    footer_slot=Some(fn(sb : view::View) -> Unit {
+      let rp = if store.rail_in_place.untracked() { rail_place } else { None }
+      build_sidebar_footer(sb, store, rail_place=rp)
+    }),
     // Zen's foot: the Library at its start, the `+` (Create New) at its end, every Space between them.
     // Zen's `...` app menu at the very start of the top row, where the system gives the window no
     // menu bar of its own (Windows, Linux): macOS keeps its menu bar and traffic lights there.
@@ -2829,6 +3020,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     // carries the progress)
     bar_leading_slot=Some(fn(bar : view::View) -> Unit {
       let foot_btn_w = fn() -> Double {
+        if store.rail_in_place.get() { return 32.0 }
         let cw = store.sidebar_content_w(root)
         if cw > 0.0 && cw < 104.0 { 24.0 } else { 32.0 }
       }
@@ -2836,7 +3028,17 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
         held_icon=Some(shell_ui::ICON_BACK),
         width_by=foot_btn_w,
-        adorn=Some(fn(b) { zan_dl_foot_progress(b, store); zan_held_dot(b, store, spaced.dark); zan_dl_foot_catches(b, store); dl_peek(b) }))
+        rail_row=match rail_place {
+          Some(at) if store.rail_in_place.untracked() => Some((
+            at,
+            fn() { !at.pinned_layout.get() && !store.library_open.get() },
+            fn() { shell_ui::shell_tab_title_ink(spaced.dark(), shell_ui::shell_space_uses_sidebar_paper(model), false, false, false) },
+          ))
+          _ => None
+        },
+        adorn=Some(fn(b) {
+          zan_dl_foot_progress(b, store); zan_held_dot(b, store, spaced.dark); zan_dl_foot_catches(b, store); dl_peek(b)
+        }))
       // (beside it while the Library is open, as Arc's second foot button: what leads on from the section shown, its
       // glyph alone. It comes once the foot's Spaces have gone under the Library, never while they still fade: the
       // room it takes in the foot is theirs, and they would be seen laid out again by what is left as they go. As
@@ -2856,9 +3058,14 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     bar_trailing_slot=Some(fn(right : view::View) -> Unit {
       // Mirror the leading button's 6pt clearance without moving the Space dots.
       let _ = right.margin(fn() {
-        if store.sidebar_pinned.get() { (0.0, 0.0, 0.0, 0.0) } else { (2.0, 0.0, -2.0, 0.0) }
+        if store.sidebar_pinned.get() || (store.rail_in_place.get() && store.rail_mode.get() != shell_ui::RailMode::HiddenHover) {
+          (0.0, 0.0, 0.0, 0.0)
+        } else {
+          (2.0, 0.0, -2.0, 0.0)
+        }
       })
       let foot_btn_w = fn() -> Double {
+        if store.rail_in_place.get() { return 32.0 }
         let cw = store.sidebar_content_w(root)
         if cw > 0.0 && cw < 104.0 { 24.0 } else { 32.0 }
       }
@@ -2907,7 +3114,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       },
     }),
     rail=Some(shell_ui::ShellRail::{
-      place: None,
       on: fn() { store.sidebar_rail_active.get() },
       expand: fn() { (store.invoke)("toggleSidebar", "{}") },
       app_menu: if proto::keys_are_macos(ui::platform()) {
@@ -2920,13 +3126,14 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
             adorn=Some(fn(b) { zan_update_dot(b, store, spaced.dark) }))
         })
       },
+      place: rail_place,
     }),
     window_frame=Some(sidebar_frame),
     on_frame_theme=Some(fn(payload : String) -> Unit {
       (store.invoke)("setFrameColor", payload)
     }),
     cover=Some(shell_ui::ShellCover::{
-      on: fn() { store.library_open.get() },
+      on: fn() { zan_library_shown(store) },
       build: fn(slot, top_row) { build_zan_library(slot, root, store, spaced, top_row, trailing, library_gone, library_opener, dl_menu, menu_opener, menu_back) },
       gone: fn(v) { library_gone.shown(v) },
     }),
@@ -2970,8 +3177,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     if cur == "siteControls" || cur == "drmCard" { store.close_context_menu(at_once=true) }
   }, at_start=false)
   // (the Arc sidebar's panels, menus, selection and a drag in hand belong to the sidebar that goes: none crosses
-  // between it and the Icon Rail)
+  // between it and the PDR-008 Icon Rail; in-place Rail <-> Hover keeps the same surface so menus and Library survive,
+  // while leaving Pinned or collapsing to Hidden drops selection, active drags, and inline creators)
   root.reacts(fn() { store.sidebar_rail_active.get() }, fn(_) {
+    if store.rail_in_place.untracked() { return }
     store.extensions_menu_open.set(false)
     store.drm_card_open.set(false)
     store.library_open.set(false)
@@ -2981,6 +3190,46 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     store.tab_selection.clear() |> ignore
     shell_ui::shell_tab_drag_cancel() |> ignore
   }, at_start=false)
+  let prev_rail_mode : signals::Ref[shell_ui::RailMode] = ui::ref_new(signals::untracked(fn() { store.rail_mode.get() }))
+  root.reacts(fn() { (store.rail_in_place.get(), store.rail_mode.get()) }, fn(st : (Bool, shell_ui::RailMode)) -> Unit {
+    let (in_place, mode) = st
+    let prev = prev_rail_mode.v
+    prev_rail_mode.v = mode
+    if !in_place || prev == mode { return }
+    let left_pinned = prev == shell_ui::RailMode::Pinned && mode != shell_ui::RailMode::Pinned
+    if left_pinned || mode == shell_ui::RailMode::Hidden {
+      zan_close_inline_creators(store)
+      boost_close(store)
+      store.tab_selection.clear() |> ignore
+      shell_ui::shell_tab_drag_cancel() |> ignore
+      if zan_is_sidebar_menu_kind(store.context_menu_kind.untracked()) { store.close_context_menu(at_once=true) }
+      if left_pinned { store.library_open.set(false) }
+    }
+  }, at_start=false)
+  if !proto::keys_are_macos(ui::platform()) {
+    root.reacts(fn() { store.app_menu_toggle_seq.get() }, fn(_n : Int) -> Unit {
+      if !store.rail_in_place.untracked() { return }
+      if store.context_menu_kind.untracked() == "app" { store.close_context_menu(); return }
+      store.extensions_menu_open.set(false)
+      zan_close_inline_creators(store)
+      store.library_open.set(false)
+      let (ax, ay, px, kb) = match store.app_menu_anchor.v {
+        Some(a) => {
+          let lx = (a.x - store.sidebar_origin_x.untracked()).to_double()
+          let ly = (a.y - store.sidebar_origin_y.untracked()).to_double() + a.h.to_double() + 4.0
+          (lx + a.w.to_double() / 2.0, ly, lx, false)
+        }
+        None => {
+          let x = if store.sidebar_side_right.untracked() { store.sidebar_content_w(root) - 20.0 } else { 20.0 }
+          (x, 4.0, x - 14.0, true)
+        }
+      }
+      store.context_menu_anchor_x.set(ax)
+      store.context_menu_anchor_y.set(ay)
+      store.select_context_menu("app", "app")
+      store.begin_popup("app", "app", root, root, px, ay, kb)
+    }, at_start=false)
+  }
   let dismiss_context_menu = fn(escape : Bool) -> Unit {
     let kind = store.context_menu_kind.untracked()
     // Restore focus to a hover-revealed opener (e.g. Space header `...`) before
@@ -3009,7 +3258,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   }
   // Sidebar Space icon picker popover (opened from Space menu "Change Icon…"), anchored below the Space header icon.
   let icon_picker_layer = root.box(fn(b : view::View) -> Unit {
-    let _ = b.over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(trailing_seam()), Some(0.0)) })).points(view::Live::Is(false)).stacked(view::Live::Is(49))
+    let _ = b.over_at(view::Live::By(sidebar_edges))
+      .width(view::Live::By(sidebar_overlay_w))
+      .points(view::Live::Is(false))
+      .stacked(view::Live::Is(49))
   })
   let icon_picker_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let se = store.space_edit
@@ -3076,6 +3328,61 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     store.sidebar_tree.v = None
   }) |> ignore
   build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener)
+  if rail_place is Some(at) {
+    // Declare ONLY the card rectangle as the embedded surface's hit region so clicks in the horizontal `shadowRoom`
+    // band pass through to the webpage on Windows native child-window fallback as well as macOS (PDR-011).
+    let last_hit_rects : signals::Ref[Array[(Double, Double, Double, Double)]] = ui::ref_new([])
+    let hit_rects_now = fn() -> Array[(Double, Double, Double, Double)] {
+      if !store.rail_in_place.get() {
+        return []
+      }
+      let _ = root.laid_size_told()
+      let (sw, sh) = root.laid_size()
+      if sw <= 0.0 || sh <= 0.0 {
+        return []
+      }
+      let g = at.shape(root)
+      let x0 = dmath::max(0.0, g.dx)
+      let x1 = dmath::min(sw, g.dx + sw + g.dw)
+      let cw = x1 - x0
+      if cw <= 0.5 {
+        return [(0.0, 0.0, 0.0, 0.0)]
+      }
+      if store.shadow_room() <= 0.0 && x0 <= 0.5 && cw >= sw - 0.5 {
+        return []
+      }
+      [(x0, 0.0, cw, sh)]
+    }
+    let sync_hit_rects = fn(next : Array[(Double, Double, Double, Double)]) -> Unit {
+      if next == last_hit_rects.v {
+        return
+      }
+      last_hit_rects.v = next
+      ui::window_set_hit_rects(store.surface_id, next)
+    }
+    root.reacts(hit_rects_now, sync_hit_rects, at_start=true)
+    let _ = root.owns(fn() {
+      if last_hit_rects.v.length() > 0 {
+        last_hit_rects.v = []
+        ui::window_set_hit_rects(store.surface_id, [])
+      }
+    })
+    // (the card's own hairline, drawn on its edge as it grows)
+    root.show(at.on, at_once=true, contents=true, fn(rim_host : view::View) -> Unit { let _ = rim_host.box(fn(rim : view::View) -> Unit {
+      let _ = rim.over(true).points(false).ground_drawn(fn() {
+        // (its line shows on the page's side alone: the other three lie a point past the root's own cut)
+        let g = at.shape(rim)
+        let out = if (at.right)() { 0.0 } else { 1.0 }
+        view::GroundShape::{ ..g, dx: g.dx - out, dy: g.dy - 1.0, dw: g.dw + 1.0, dh: g.dh + 2.0 }
+      }).edge(fn() {
+        let t = at.f.shown(rim)
+        if t <= 0.0 { (0.0, 0L) } else { (1.0, lg::alpha(if (spaced.dark)() { 0xFFFFFF24L } else { 0x00000014L }, t)) }
+      })
+      at.e.drives(rim, view::WayAxis::OwnWidth)
+      at.e.drives(rim, view::WayAxis::OwnLeft)
+      at.v.drives(rim, view::WayAxis::OwnLeft)
+    }) })
+  }
   // Draw above the rows without changing their clipping or hit targets. On
   // macOS the host rounds its own layer and sends no radii to the sidebar.
   let rim_radii = fn() -> (Double, Double) {
@@ -3083,7 +3390,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     else if store.composed.get().unwrap_or(false) { store.flyout_radii.get() }
     else { (ZAN_FLYOUT_CARD_R, ZAN_FLYOUT_CARD_R) }
   }
-  let _ = root.box(fn(rim : view::View) -> Unit {
+  root.show(fn() { !store.rail_in_place.get() }, at_once=true, contents=true, fn(rim_host : view::View) -> Unit {
+    let _ = rim_host.box(fn(rim : view::View) -> Unit {
     let _ = rim.over(true).points(false).corners(fn() {
       let (top, bottom) = rim_radii()
       if top > 0.0 || bottom > 0.0 { Some((top, top, bottom, bottom)) } else { None }
@@ -3094,7 +3402,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       else if (spaced.dark)() { (1.0, 0xFFFFFF4DL) }
       else { (1.0, 0xFFFFFF73L) }
     })
-  })
+  }) })
   // A batch menu is for the selection it was opened on: when that changes (a click, a tab gone), it closes.
   root.reacts(fn() { store.tab_selection.ids().join(",") }, fn(now : String) -> Unit {
     if store.context_menu_kind.untracked() == "tabs" && batch_target_ids(store.context_menu_target_id.untracked()) != now {

@@ -57,7 +57,9 @@ pub fn zan_lib_rail_w(sidebar_w : Double) -> Double {
 /// far as the window leaves ZAN_LIB_PAGE_PEEK of the page in it. None where the host cannot move the page aside, for
 /// a floating sidebar (it lies over the page already) or the Icon Rail.
 pub fn zan_lib_push_want(store : SidebarStore, root : view::View, sec~ : String = "") -> Int {
-  if !store.sidebar_push_capable.get() || !store.sidebar_pinned.get() || store.sidebar_rail_active.get() { return 0 }
+  if !store.sidebar_push_capable.get() || !store.sidebar_pinned.get() || store.sidebar_rail_active.get() || store.sidebar_side_right.get() {
+    return 0
+  }
   let base = store.sidebar_content_w(root)
   if base <= 0.0 { return 0 }
   // (the Spaces: a column each, whole, where the window has room for them)
@@ -73,7 +75,8 @@ pub fn zan_lib_push_want(store : SidebarStore, root : view::View, sec~ : String 
 
 /// The Library's own width: the docked sidebar's and what it asked the page to be moved aside by.
 pub fn zan_lib_w(store : SidebarStore, v : view::View) -> Double {
-  store.sidebar_content_w(v) + store.library_push.get().to_double()
+  let push = if store.sidebar_side_right.get() { 0.0 } else { store.library_push.get().to_double() }
+  store.sidebar_content_w(v) + push
 }
 
 /// Section `sec` (the first, for an unknown one).
@@ -176,6 +179,16 @@ pub fn zan_library_open(store : SidebarStore) -> Unit {
   zan_close_inline_creators(store)
   boost_close(store)
   view::transition(fn() { store.library_open.set(true) })
+}
+
+/// Whether the Library panel should be rendered now: in rail-in-place mode, wait until the host widens the surface
+/// from resting `Rail` / `Hidden` to `floating` / `pinned` (triggered via `setSidebarTransientOpen(true)`) so the
+/// Library is never painted clipped into a 52pt surface.
+pub fn zan_library_shown(store : SidebarStore) -> Bool {
+  if !store.library_open.get() { return false }
+  if !store.rail_in_place.get() { return true }
+  let m = store.rail_mode.get()
+  m != shell_ui::RailMode::Rail && m != shell_ui::RailMode::Hidden
 }
 
 /// Closes the Library, the focus back on the button that opened it (shown as the keys left it).
@@ -630,7 +643,7 @@ pub fn build_zan_library(
   // (the section last shown, kept in the Profile (`zan_library_show`); each opening and each section starts its search empty)
   let shown = store.library_section
   let ff = ui::Field::new()
-  let open = fn() { store.library_open.get() }
+  let open = fn() { zan_library_shown(store) }
   boost_watch_css_search(slot, store, fn() {
     if open() && shown.get() == "boosts" { ff.text() } else { "" }
   })
@@ -642,7 +655,11 @@ pub fn build_zan_library(
   let asked = signals::ref_new(0)
   slot.reacts(fn() { if open() { zan_lib_push_want(store, root, sec=shown.get()) } else { -1 } }, fn(want : Int) -> Unit {
     let extra = if want > 0 { want } else { 0 }
-    if want >= 0 { store.library_push.set(extra) }
+    if want >= 0 {
+      store.library_push.set(extra)
+    } else if store.sidebar_side_right.untracked() && store.library_push.untracked() != 0 {
+      store.library_push.set(0)
+    }
     if extra != asked.v && store.sidebar_push_capable.untracked() {
       asked.v = extra
       (store.invoke)("setSidebarPush", json_obj_int("extra", extra))
@@ -709,7 +726,10 @@ pub fn build_zan_library(
     let moves = fn() { !ui::reduced_motion() }
     let _ = lv
     // (out over what the page was moved aside by, past the docked sidebar's own end)
-    .over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(0.0 - store.library_push.get().to_double()), Some(0.0)) }))
+    .over_at(view::Live::By(fn() {
+      let push = if store.sidebar_side_right.get() { 0.0 } else { store.library_push.get().to_double() }
+      (Some(0.0), Some(0.0), Some(0.0 - push), Some(0.0))
+    }))
     .row(view::Live::Is(true))
     .padding(view::Live::By(fn() { (0.0, 0.0, trailing(), 0.0) }))
     .cursor(view::Live::Is(Some(view::Cursor::Arrow)))

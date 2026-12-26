@@ -23,6 +23,7 @@ export const EXTRA_SENSITIVE_PATHS = [
   "updater",
   "installer",
   "ui/native",
+  "ui/packages/zan_shell/src/zan_invar_bridge.c",
   "engine/scripts/verify-engine-pr-approval.mjs",
 ];
 export const SENSITIVE_PATHS = [...new Set([...ENGINE_INPUTS, ...EXTRA_SENSITIVE_PATHS])];

@@ -340,6 +340,8 @@ pub struct SidebarSnapshot {
   pub zoom_percent : Int
   pub is_fullscreen : Bool
   pub app_menu_toggle_seq : Int
+  ///| Window-client-DIP anchor rect of the top toolbar's `…` button when it triggered `appMenuToggleSeq` (`appMenuAnchor`).
+  pub app_menu_anchor : Option[PopupRect]
   ///| The macOS menu bar asking for a sidebar panel (`hostUiAction`, counted up in `hostUiActionSeq`); an older host: none.
   pub host_ui_action_seq : Int
   pub host_ui_action : String
@@ -396,6 +398,14 @@ pub struct SidebarSnapshot {
   pub collapsed_icon_rail_capable : Bool
   pub collapsed_icon_rail_pref : Bool
   pub collapsed_icon_rail_width : Int
+  ///| Whether the host lets the rail grow in place (PDR-011), whether this window is in that mode now, how wide its
+  ///| card grows, and the side it stands at.
+  pub rail_in_place_capable : Bool
+  pub rail_in_place : Bool
+  pub sidebar_expanded_width : Int
+  pub sidebar_side_capable : Bool
+  pub sidebar_side_right : Bool
+  pub sidebar_side_pref_right : Bool
   ///| The Library section last shown in this Profile (`zan.library_section`): `"downloads"`, `"spaces"`, `"boosts"`
   ///| or `"archive"`; `""` from a private window or an older host that says nothing (the section shown stays).
   pub library_section : String
@@ -407,6 +417,9 @@ pub struct SidebarSnapshot {
   pub leading_inset : Int
   ///| Extra DIPs the docked sidebar surface extends past the row area into the card seam (0 on older engines or flyout).
   pub trailing_seam_inset : Int
+  ///| Extra horizontal DIP width the host adds on the page's side alone for a floating in-place card's cast shadow
+  ///| (`shadowRoom`, PDR-011; surface y and height stay unchanged; top, bottom, and the side away from the page are 0).
+  pub shadow_room_inset : Int
   pub overlay : OverlayState
   ///| The recent-tabs switcher's tabs while `overlay` is open as it (else empty).
   pub mru_switcher : shell_ui::MruSwitcherState
@@ -437,7 +450,8 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
     popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, favorites_drag_capable:false, space_tip_popup_capable:false, update_space_capable:false, pin_edit_capable:false, folder_rename_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, reorder_spaces_capable:false, focus_sidebar_capable:false, set_space_profile_capable:false, space_into_folder_capable:false, live_folders_capable:false, live_github_capable:false, search_engines:[], popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
-    app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, zoom_percent: 100, is_fullscreen: false, app_menu_toggle_seq: 0,
+    app_menu_v2: false, boost_floating_v1: false, welcome_overlay_v1: false, zoom_percent: 100, is_fullscreen: false,
+    app_menu_toggle_seq: 0, app_menu_anchor: None,
     host_ui_action_seq: 0, host_ui_action: "",
     window_id: "",
     active_profile_id: "",
@@ -479,6 +493,12 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     collapsed_icon_rail_capable: false,
     collapsed_icon_rail_pref: false,
     collapsed_icon_rail_width: 0,
+    rail_in_place_capable: false,
+    rail_in_place: false,
+    sidebar_expanded_width: 0,
+    sidebar_side_capable: false,
+    sidebar_side_right: false,
+    sidebar_side_pref_right: false,
     library_section: "",
     window_width: 0,
     window_height: 0,
@@ -487,6 +507,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     top_inset: 0,
     leading_inset: 0,
     trailing_seam_inset: 0,
+    shadow_room_inset: 0,
     overlay: OverlayState::closed(),
     mru_switcher: shell_ui::MruSwitcherState::empty(),
     omnibox_seq: 0,
@@ -1514,6 +1535,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut zoom_percent = 100
   let mut is_fullscreen = false
   let mut app_menu_toggle_seq = 0
+  let mut app_menu_anchor : Option[PopupRect] = None
   let mut host_ui_action_seq = 0
   let mut host_ui_action = ""
   let mut popup_closed = None
@@ -1566,6 +1588,12 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut collapsed_icon_rail_capable = false
   let mut collapsed_icon_rail_pref = false
   let mut collapsed_icon_rail_width = 0
+  let mut rail_in_place_capable = false
+  let mut rail_in_place = false
+  let mut sidebar_expanded_width = 0
+  let mut sidebar_side_capable = false
+  let mut sidebar_side_right = false
+  let mut sidebar_side_pref_right : Option[Bool] = None
   let mut library_section = ""
   let mut window_width = 0
   let mut window_height = 0
@@ -1574,6 +1602,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut top_inset = 0
   let mut leading_inset = 0
   let mut trailing_seam_inset = 0
+  let mut shadow_room_inset = 0
   let mut overlay = OverlayState::closed()
   let mut mru_switcher = shell_ui::MruSwitcherState::empty()
   let mut omnibox_seq = 0
@@ -1618,6 +1647,10 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "zoomPercent") { zoom_percent = sj_read_int(j, 100) }
     else if sj_key_eq(j, "isFullscreen") { is_fullscreen = sj_read_bool(j, false) }
     else if sj_key_eq(j, "appMenuToggleSeq") { app_menu_toggle_seq = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "appMenuAnchor") {
+      let r = sj_popup_rect(j)
+      app_menu_anchor = if r.w > 0 && r.h > 0 { Some(r) } else { None }
+    }
     else if sj_key_eq(j, "hostUiActionSeq") { host_ui_action_seq = sj_read_int(j, 0) }
     else if sj_key_eq(j, "hostUiAction") { host_ui_action = sj_read_str(j, "") }
     else if sj_key_eq(j, "activeSecurityLevel") { active_security_level = sj_read_str(j, "") }
@@ -1651,6 +1684,12 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
     else if sj_key_eq(j, "collapsedIconRailPref") { collapsed_icon_rail_pref = sj_read_bool(j, false) }
     else if sj_key_eq(j, "collapsedIconRailWidth") { collapsed_icon_rail_width = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "railInPlace") { rail_in_place = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "sidebarExpandedWidth") { sidebar_expanded_width = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "sidebarSide") { sidebar_side_right = sj_read_str(j, "") == "right" }
+    else if sj_key_eq(j, "sidebarSidePref") {
+      sidebar_side_pref_right = Some(sj_read_str(j, "") == "right")
+    }
     else if sj_key_eq(j, "librarySection") { library_section = library_section_of(sj_read_str(j, "")) }
     else if sj_key_eq(j, "windowWidth") { window_width = sj_read_int(j, 0) }
     else if sj_key_eq(j, "windowHeight") { window_height = sj_read_int(j, 0) }
@@ -1659,6 +1698,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "topInset") { top_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, "leadingInset") { leading_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, proto::SNAP_KEY_TRAILING_SEAM_INSET) { trailing_seam_inset = sj_read_int(j, 0) }
+    else if sj_key_eq(j, proto::SNAP_KEY_SHADOW_ROOM) { shadow_room_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, "overlay") {
       let (ov, menu, mru) = sj_parse_overlay(j)
       overlay = ov
@@ -1672,6 +1712,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "hostCaps") {
       let hc = sj_host_caps(j)
       collapsed_icon_rail_capable = hc.collapsed_icon_rail
+      rail_in_place_capable = hc.rail_in_place
+      sidebar_side_capable = hc.sidebar_side
       space_tip_popup_capable = hc.space_tip_popup
       favorites_drag_capable = hc.favorites_drag
       app_menu_v2 = hc.app_menu_v2
@@ -1765,7 +1807,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     popup_surface, popup_closed,
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
     app_menu_v2, boost_floating_v1, welcome_overlay_v1, zoom_percent: if app_menu_v2 && zoom_percent > 0 { zoom_percent } else { 100 },
-    is_fullscreen: app_menu_v2 && is_fullscreen, app_menu_toggle_seq: if app_menu_v2 { app_menu_toggle_seq } else { 0 },
+    is_fullscreen: app_menu_v2 && is_fullscreen,
+    app_menu_toggle_seq: if app_menu_v2 { app_menu_toggle_seq } else { 0 },
+    app_menu_anchor: if app_menu_v2 { app_menu_anchor } else { None },
     host_ui_action_seq, host_ui_action,
     window_id, active_profile_id, active_space_id, is_off_the_record, window_translucent, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_is_placeholder, ntp_focus_seq, active_security_level,
@@ -1777,10 +1821,17 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     },
     boosts, boosts_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
-    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, default_browser_state, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_capable, collapsed_icon_rail_pref, collapsed_icon_rail_width, library_section,
+    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links,
+    crash_reporting_enabled, window_close_tab_policy, default_browser_state,
+    auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking,
+    collapsed_icon_rail_capable, collapsed_icon_rail_pref, collapsed_icon_rail_width,
+    rail_in_place_capable, rail_in_place, sidebar_expanded_width,
+    sidebar_side_capable, sidebar_side_right,
+    sidebar_side_pref_right: sidebar_side_pref_right.unwrap_or(sidebar_side_right),
+    library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
-    top_inset, leading_inset, trailing_seam_inset, overlay, mru_switcher, omnibox_seq, omnibox_query, omnibox_matches,
+    top_inset, leading_inset, trailing_seam_inset, shadow_room_inset, overlay, mru_switcher, omnibox_seq, omnibox_query, omnibox_matches,
     extensions, update_status, downloads, profiles, spaces, favorites, folders,
     archived_total_count: if has_archived_total { archived_total } else { archived_tabs.length() },
     archived_tabs, tabs, arc_card, arc_progress, shortcuts,
@@ -2382,6 +2433,7 @@ pub struct SidebarStore {
   ///| (Alt+F / F10: the times the host asked since this surface's first snapshot, each one a toggle of the Zan Menu;
   ///| an ask counted before it, by a surface made anew, is never replayed)
   pub app_menu_toggle_seq : signals::Signal[Int]
+  pub app_menu_anchor : signals::Ref[Option[PopupRect]]
   last_app_menu_toggle_seq : signals::Ref[Int]
   ///| (the macOS menu bar's asks since this surface's first snapshot: (count, ask); view.pion runs each)
   pub host_ui_action : signals::Signal[(Int, String)]
@@ -2473,6 +2525,11 @@ pub struct SidebarStore {
   pub collapsed_icon_rail_capable : signals::Signal[Bool]
   pub collapsed_icon_rail_pref : signals::Signal[Bool]
   pub collapsed_icon_rail_width : signals::Signal[Int]
+  pub rail_in_place : signals::Signal[Bool]
+  pub sidebar_expanded_width : signals::Signal[Int]
+  pub sidebar_side_right : signals::Signal[Bool]
+  pub sidebar_side_pref_right : signals::Signal[Bool]
+  pub rail_mode : signals::Signal[shell_ui::RailMode]
   pub window_width : signals::Signal[Int]
   pub window_height : signals::Signal[Int]
   pub sidebar_origin_x : signals::Signal[Int]
@@ -2595,6 +2652,7 @@ pub struct SidebarStore {
   pub top_inset : signals::Signal[Int]
   pub leading_inset : signals::Signal[Int]
   pub trailing_seam_inset : signals::Signal[Int]
+  pub shadow_room_inset : signals::Signal[Int]
   /// The surface's width without what a panel pushes the page aside by, while the host does (0 otherwise).
   pub sidebar_push_docked : signals::Signal[Int]
   /// Whether the host moves the page aside for a panel (hostCaps.sidebarPushV1).
@@ -2824,6 +2882,7 @@ pub fn SidebarStore::new(
     zoom_percent: signals::signal(100),
     is_fullscreen: signals::signal(false),
     app_menu_toggle_seq: signals::signal(0),
+    app_menu_anchor: signals::ref_new(None),
     last_app_menu_toggle_seq: signals::ref_new(0),
     host_ui_action: signals::signal((0, "")),
     last_host_ui_action_seq: signals::ref_new(0),
@@ -2897,6 +2956,11 @@ pub fn SidebarStore::new(
     collapsed_icon_rail_capable: signals::signal(false),
     collapsed_icon_rail_pref: signals::signal(false),
     collapsed_icon_rail_width: signals::signal(0),
+    rail_in_place: signals::signal(false),
+    sidebar_expanded_width: signals::signal(0),
+    sidebar_side_right: signals::signal(false),
+    sidebar_side_pref_right: signals::signal(false),
+    rail_mode: signals::signal(shell_ui::RailMode::Pinned),
     window_width: signals::signal(0),
     window_height: signals::signal(0),
     sidebar_origin_x: signals::signal(0),
@@ -2995,6 +3059,7 @@ pub fn SidebarStore::new(
     top_inset: signals::signal(0),
     leading_inset: signals::signal(0),
     trailing_seam_inset: signals::signal(0),
+    shadow_room_inset: signals::signal(0),
     sidebar_push_docked: signals::signal(0),
     sidebar_push_capable: signals::signal(false),
     library_push: signals::signal(0),
@@ -4080,6 +4145,11 @@ fn SidebarStore::put_spaces_back(self : SidebarStore, told : Array[SpaceItem]) -
   self.draw_spaces(told)
 }
 
+/// The sidebar at the right always has the toolbar with it (PDR-011); what was chosen for the toolbar is kept for the left.
+fn SidebarStore::right_holds_toolbar(self : SidebarStore) -> Bool {
+  self.sidebar_side_pref_right.get()
+}
+
 pub fn SidebarStore::apply_snapshot(self : SidebarStore, told : SidebarSnapshot) -> Unit {
   let prev = self.snapshot.untracked()
   let mut snap = told
@@ -4267,6 +4337,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   if snap.app_menu_toggle_seq != self.last_app_menu_toggle_seq.v {
     if had_snapshot && snap.app_menu_toggle_seq > self.last_app_menu_toggle_seq.v {
+      self.app_menu_anchor.v = snap.app_menu_anchor
       self.app_menu_toggle_seq.set(self.app_menu_toggle_seq.untracked() + 1)
     }
     self.last_app_menu_toggle_seq.v = snap.app_menu_toggle_seq
@@ -4908,6 +4979,20 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.sidebar_rail_active.set(is_rail)
   self.collapsed_icon_rail_capable.set(snap.collapsed_icon_rail_capable)
   self.collapsed_icon_rail_pref.set(snap.collapsed_icon_rail_pref)
+  // (PDR-011: the host is the sole source of truth for whether this window is in rail-in-place mode via explicit
+  // `railInPlace: true`; `hostCaps.sidebarSideV1` independently gates Settings' Sidebar Position and right-side layout)
+  let right = snap.sidebar_side_capable && snap.sidebar_side_right
+  let right_pref = snap.sidebar_side_capable && snap.sidebar_side_pref_right
+  self.rail_in_place.set(snap.rail_in_place_capable && snap.rail_in_place)
+  if snap.sidebar_expanded_width > 0 { self.sidebar_expanded_width.set(snap.sidebar_expanded_width) }
+  self.sidebar_side_right.set(right)
+  self.sidebar_side_pref_right.set(right_pref)
+  self.rail_mode.set(match snap.sidebar_presentation {
+    "rail" => shell_ui::RailMode::Rail
+    "floating" => if snap.collapsed_icon_rail_pref { shell_ui::RailMode::Hover } else { shell_ui::RailMode::HiddenHover }
+    "hidden" => shell_ui::RailMode::Hidden
+    _ => shell_ui::RailMode::Pinned
+  })
   self.collapsed_icon_rail_width.set(if snap.collapsed_icon_rail_width > 0 { snap.collapsed_icon_rail_width } else { 0 })
   match snap.sidebar_presentation {
     "pinned" => self.sidebar_pinned.set(true)
@@ -5074,6 +5159,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.leading_inset.set(snap.leading_inset)
   }
   self.trailing_seam_inset.set(if snap.trailing_seam_inset > 0 { snap.trailing_seam_inset } else { 0 })
+  self.shadow_room_inset.set(if snap.shadow_room_inset > 0 { snap.shadow_room_inset } else { 0 })
   self.sidebar_push_docked.set(snap.sidebar_push_docked)
   self.sidebar_push_capable.set(snap.sidebar_push_capable)
   let shown = if snap.active_url == "chrome://newtab/" || snap.active_url == "about:blank" {
@@ -5157,12 +5243,18 @@ pub let SIDEBAR_SEAM_REACH : Int = 7
 /// trailing edge; 0 when floating or on hosts that do not claim the gap. Everything except the scrollbar treats
 /// sidebar width as `window_w() - effective_trailing_seam()`.
 pub fn SidebarStore::effective_trailing_seam(self : SidebarStore) -> Double {
-  if self.sidebar_pinned.get() {
+  if self.sidebar_pinned.get() || self.rail_in_place.get() {
     let v = self.trailing_seam_inset.get() - SIDEBAR_SEAM_REACH
     if v > 0 { v.to_double() } else { 0.0 }
   } else {
     0.0
   }
+}
+
+/// Extra horizontal surface width (DIP) the host adds on the page's side alone for a floating in-place card's cast
+/// shadow (`shadowRoom`, PDR-011): surface y and height stay unchanged, and top, bottom, and window-edge sides are 0.
+pub fn SidebarStore::shadow_room(self : SidebarStore) -> Double {
+  if self.rail_in_place.get() { self.shadow_room_inset.get().to_double() } else { 0.0 }
 }
 
 /// How much wider than the docked sidebar the surface is now: what a panel (the Library) pushes the page aside by,
@@ -5175,11 +5267,22 @@ pub fn SidebarStore::push_extra(self : SidebarStore, v : view::View) -> Double {
   if extra > 0.0 { extra } else { 0.0 }
 }
 
+/// Under `railInPlace`, the card's expanded surface width in DIP (single source of truth for `sidebar_content_w`,
+/// `RailPlace::width`, and overlay geometry; never inferred from surface width).
+pub fn SidebarStore::rail_card_w(self : SidebarStore) -> Double {
+  let ew = self.sidebar_expanded_width.get()
+  if ew > 0 { ew.to_double() } else { let sw = self.sidebar_width.get(); if sw >= 160 { sw.to_double() } else { 244.0 } }
+}
+
 /// Effective sidebar content width excluding the claimed trailing card seam and what a panel pushes the page aside
 /// by. Every sidebar-surface layout breakpoint and overlay width calculation must
 /// read through this helper instead of raw `window_w()`.
+/// Under `railInPlace`, card width always comes from `rail_card_w()` (never inferred from surface width).
 pub fn SidebarStore::sidebar_content_w(self : SidebarStore, v : view::View) -> Double {
-  v.window_w() - self.effective_trailing_seam() - self.push_extra(v)
+  if self.rail_in_place.get() {
+    return self.rail_card_w() - self.effective_trailing_seam() - self.push_extra(v)
+  }
+  v.window_w() - self.effective_trailing_seam() - self.push_extra(v) - self.shadow_room()
 }
 
 pub fn SidebarStore::submit_url_text(self : SidebarStore, raw : String) -> Unit {

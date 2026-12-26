@@ -47,6 +47,16 @@
 #define ZAN_INVAR_CAP_PREPARE_SHOW (1u << 24)
 #endif
 
+#ifndef ZAN_INVAR_CAP_RAIL_IN_PLACE
+#define ZAN_INVAR_CAP_RAIL_IN_PLACE (1u << 25)
+#endif
+
+// UI release gate for PDR-011 in-place collapsed icon rail (`ZAN_INVAR_CAP_RAIL_IN_PLACE`, bit 25).
+// MUST remain 0 until the project owner and UI reviewer have approved real-window captures on macOS and Windows and
+// PDR-011 has moved from Proposed to Accepted; flipping this constant to 1 is a dedicated one-line
+// release PR after that approval. Intentionally not wrapped in `#ifndef` so `-D` build flags cannot bypass it.
+enum { ZAN_RAIL_IN_PLACE_RELEASED = 0 };
+
 #ifdef ZAN_TEST_ACTION_TRACE
 #include <stdio.h>
 #endif
@@ -938,8 +948,30 @@ ZAN_INVAR_EXPORT int32_t zan_invar_needs_frame(void) {
 
 #endif
 
+static int zan_rail_in_place_dev_override_enabled(void) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+  const char* env = getenv("ZAN_RAIL_IN_PLACE_DEV");
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+  return env != NULL && strcmp(env, "1") == 0;
+}
+
+static int zan_rail_in_place_cap_enabled(void) {
+  return ZAN_RAIL_IN_PLACE_RELEASED || zan_rail_in_place_dev_override_enabled();
+}
+
 ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
-  return ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP |
+  uint32_t caps =
+         ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP |
          ZAN_INVAR_CAP_SITE_ICON | ZAN_INVAR_CAP_PEEK_RAIL |
          ZAN_INVAR_CAP_PEEK_HEADER | ZAN_INVAR_CAP_PEEK_ARC_RAIL |
          ZAN_INVAR_CAP_OMNIBOX_DELTA |
@@ -960,6 +992,10 @@ ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
 #endif
 #endif
       ;
+  if (zan_rail_in_place_cap_enabled()) {
+    caps |= ZAN_INVAR_CAP_RAIL_IN_PLACE;
+  }
+  return caps;
 }
 
 ZAN_INVAR_EXPORT void zan_invar_put_site_icon(const char* key_utf8,
