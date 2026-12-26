@@ -359,13 +359,38 @@ function makePublishRunner({
         const prNum = args[1].match(/\/pulls\/(\d+)$/)[1];
         const pr = prLookup.get(prNum);
         if (!pr) throw Object.assign(new Error("HTTP 404: Not Found"), { stderr: "Not Found" });
-        return JSON.stringify({
+        const hasState = Object.prototype.hasOwnProperty.call(pr, "state");
+        const isStringState = typeof pr.state === "string";
+        const upperState = isStringState ? pr.state.toUpperCase() : "";
+        const payload = {
           number: pr.number,
           title: pr.title,
-          state: String(pr.state || "OPEN").toLowerCase(),
           head: { ref: pr.headRefName || pr.head?.ref || "" },
           html_url: pr.url || pr.html_url || "",
-        });
+        };
+        if (hasState) {
+          payload.state = upperState === "MERGED" ? "closed" : (isStringState ? pr.state.toLowerCase() : pr.state);
+        }
+        const hasMerged = Object.prototype.hasOwnProperty.call(pr, "merged");
+        const hasMergedAt = Object.prototype.hasOwnProperty.call(pr, "merged_at");
+        const hasCamelMergedAt = Object.prototype.hasOwnProperty.call(pr, "mergedAt");
+        if (hasMerged) {
+          payload.merged = pr.merged;
+        } else if (upperState === "MERGED") {
+          payload.merged = true;
+        } else if (!hasMergedAt && !hasCamelMergedAt && (upperState === "CLOSED" || upperState === "OPEN")) {
+          payload.merged = false;
+        }
+        if (hasMergedAt) {
+          payload.merged_at = pr.merged_at;
+        } else if (hasCamelMergedAt) {
+          payload.mergedAt = pr.mergedAt;
+        } else if (payload.merged === true) {
+          payload.merged_at = "2026-12-26T22:00:00Z";
+        } else if (upperState === "CLOSED" || upperState === "OPEN") {
+          payload.merged_at = null;
+        }
+        return JSON.stringify(payload);
       }
       if (args[0] === "api" && /\/issues\/\d+\/comments(?:\?|$)/.test(args[1] || "")) {
         if (failCommentsApi) throw new Error("gh api comments HTTP 503");
@@ -1733,6 +1758,22 @@ describe("release-cut publish and freeze parsing", () => {
       { number: 1330, title: "chore(release): prepare Zan 0.5.1", state: "MERGED", headRefName: "release/prepare-0.5.1" },
       { number: 1339, title: "chore(release): prepare Zan 0.5.14", state: "MERGED", headRefName: "release/0.5.14" },
     ], "0.5.14")?.number, 1339);
+    // Closed unmerged prep PRs are ignored; 1 CLOSED + 1 MERGED/OPEN resolves uniquely, 1 CLOSED alone is null, 1 OPEN + 1 MERGED is ambiguous (null)
+    assert.equal(findPrepPrForVersion([
+      { number: 1471, title: "chore(release): prepare Zan 0.6.1", state: "CLOSED", headRefName: "release/0.6.1" },
+      { number: 1480, title: "chore(release): prepare Zan 0.6.1", state: "MERGED", headRefName: "release/0.6.1" },
+    ], "0.6.1")?.number, 1480);
+    assert.equal(findPrepPrForVersion([
+      { number: 1471, title: "chore(release): prepare Zan 0.6.1", state: "CLOSED", headRefName: "release/0.6.1" },
+      { number: 1481, title: "chore(release): prepare Zan 0.6.1", state: "OPEN", headRefName: "release/0.6.1" },
+    ], "0.6.1")?.number, 1481);
+    assert.equal(findPrepPrForVersion([
+      { number: 1471, title: "chore(release): prepare Zan 0.6.1", state: "CLOSED", headRefName: "release/0.6.1" },
+    ], "0.6.1"), null);
+    assert.equal(findPrepPrForVersion([
+      { number: 1480, title: "chore(release): prepare Zan 0.6.1", state: "MERGED", headRefName: "release/0.6.1" },
+      { number: 1481, title: "chore(release): prepare Zan 0.6.1", state: "OPEN", headRefName: "release/0.6.1" },
+    ], "0.6.1"), null);
     assert.deepEqual(parseWaiverEntries(["1369=owner_ts", "1370=owner=approved"], "--waive-issue"), [
       { id: "1369", reason: "owner_ts" },
       { id: "1370", reason: "owner=approved" },
@@ -1840,17 +1881,82 @@ describe("release-cut publish and freeze parsing", () => {
     assert.equal(ghWaivedComment.filter((a) => a[0] === "workflow" && a[1] === "run").length, 1);
     assert.match(logsWaivedComment.join("\n"), /OWNER DISCLOSURE SUMMARY[\s\S]*comment #55001: owner_verified/);
 
-    // 5. Prep PR resolution fail-closed: zero match, ambiguous multi-match, truncated search page, explicit --prep-pr non-PR / wrong version
+    // 5. Prep PR resolution: closed unmerged PRs ignored in auto-search & rejected on explicit --prep-pr; REST merged PR (state:"closed", merged:true) accepted
+    const ghClosedAndMerged = [];
+    const resClosedAndMerged = await runPublish(
+      { runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true },
+      {
+        run: makePublishRunner({
+          version: "0.6.1",
+          prepPrs: [
+            { number: 1471, title: "chore(release): prepare Zan 0.6.1", state: "CLOSED", headRefName: "release/0.6.1" },
+            { number: 1480, title: "chore(release): prepare Zan 0.6.1", state: "MERGED", headRefName: "release/0.6.1" },
+          ],
+          ghCalls: ghClosedAndMerged,
+        }),
+      },
+    );
+    assert.equal(resClosedAndMerged.dispatched, true);
+    assert.equal(resClosedAndMerged.releaseGate.prepPr, 1480);
+
+    const ghExplicitMerged = [];
+    const resExplicitMerged = await runPublish(
+      { runId: "999001", githubRepo: "AFK-surf/zan", prepPr: "1480", confirmPublish: true },
+      {
+        run: makePublishRunner({
+          version: "0.6.1",
+          prByNumber: {
+            1480: {
+              number: 1480,
+              title: "chore(release): prepare Zan 0.6.1",
+              state: "closed",
+              merged: true,
+              merged_at: "2026-12-26T22:00:00Z",
+              headRefName: "release/0.6.1",
+            },
+          },
+          ghCalls: ghExplicitMerged,
+        }),
+      },
+    );
+    assert.equal(resExplicitMerged.dispatched, true);
+    assert.equal(resExplicitMerged.releaseGate.prepPr, 1480);
+    assert.equal(ghExplicitMerged.filter((a) => a[0] === "workflow" && a[1] === "run").length, 1);
+
+    for (const [tsLabel, tsPr] of [
+      ["leap-year ISO timestamp", { number: 1482, title: "chore(release): prepare Zan 0.6.1", state: "closed", merged_at: "2024-02-29T12:00:00Z", headRefName: "release/0.6.1" }],
+      ["timezone-offset ISO timestamp", { number: 1483, title: "chore(release): prepare Zan 0.6.1", state: "closed", mergedAt: "2026-12-26T22:00:00+08:00", headRefName: "release/0.6.1" }],
+    ]) {
+      const ghTs = [];
+      const resTs = await runPublish(
+        { runId: "999001", githubRepo: "AFK-surf/zan", prepPr: String(tsPr.number), confirmPublish: true },
+        { run: makePublishRunner({ version: "0.6.1", prByNumber: { [tsPr.number]: tsPr }, ghCalls: ghTs }) },
+      );
+      assert.equal(resTs.dispatched, true, tsLabel);
+      assert.equal(resTs.releaseGate.prepPr, tsPr.number, tsLabel);
+    }
+
     const fullPagePrs = Array.from({ length: 50 }, (_, i) => ({
       number: 1000 + i, title: `chore: unrelated ${i}`, state: "MERGED", headRefName: `chore/x-${i}`,
     }));
     for (const [label, runnerOpts, extraOpts, errRe] of [
       ["zero prep PR match", { prepPrs: [] }, {}, /no release prep PR found.*--prep-pr/i],
       [
-        "ambiguous multi-match prep PRs",
+        "only closed unmerged prep PR exists",
+        {
+          version: "0.6.1",
+          prepPrs: [
+            { number: 1471, title: "chore(release): prepare Zan 0.6.1", state: "CLOSED", headRefName: "release/0.6.1" },
+          ],
+        },
+        {},
+        /no release prep PR found.*--prep-pr/i,
+      ],
+      [
+        "ambiguous multi-match prep PRs (OPEN + MERGED)",
         {
           prepPrs: [
-            { number: 1338, title: "chore(release): prepare Zan 0.5.14", state: "CLOSED", headRefName: "release/prepare-0.5.14" },
+            { number: 1338, title: "chore(release): prepare Zan 0.5.14", state: "OPEN", headRefName: "release/prepare-0.5.14" },
             { number: 1339, title: "chore(release): prepare Zan 0.5.14", state: "MERGED", headRefName: "release/0.5.14" },
           ],
         },
@@ -1859,6 +1965,165 @@ describe("release-cut publish and freeze parsing", () => {
       ],
       ["truncated prep PR search", { prepPrs: fullPagePrs }, {}, /truncated.*--prep-pr/i],
       ["explicit --prep-pr non-PR (issue 404)", { prepPrs: [] }, { prepPr: "9999" }, /--prep-pr #9999.*not a valid pull request|HTTP 404/i],
+      [
+        "explicit --prep-pr closed without merge",
+        {
+          version: "0.6.1",
+          prByNumber: {
+            1471: {
+              number: 1471,
+              title: "chore(release): prepare Zan 0.6.1",
+              state: "closed",
+              merged: false,
+              merged_at: null,
+              headRefName: "release/0.6.1",
+            },
+          },
+        },
+        { prepPr: "1471" },
+        /--prep-pr #1471.*closed without merge/i,
+      ],
+      [
+        "auto-search non-string state ([\"open\"]) fails closed",
+        {
+          version: "0.6.1",
+          prepPrs: [
+            { number: 1471, title: "chore(release): prepare Zan 0.6.1", state: ["open"], headRefName: "release/0.6.1" },
+          ],
+        },
+        {},
+        /Invalid state for release prep PR #1471/i,
+      ],
+      [
+        "explicit --prep-pr non-string state ([\"open\"]) fails closed",
+        {
+          version: "0.6.1",
+          prByNumber: {
+            1471: {
+              number: 1471,
+              title: "chore(release): prepare Zan 0.6.1",
+              state: ["open"],
+              headRefName: "release/0.6.1",
+            },
+          },
+        },
+        { prepPr: "1471" },
+        /--prep-pr #1471.*invalid state/i,
+      ],
+      [
+        "explicit --prep-pr closed with merged:false overrides valid merged_at",
+        {
+          version: "0.6.1",
+          prByNumber: {
+            1471: {
+              number: 1471,
+              title: "chore(release): prepare Zan 0.6.1",
+              state: "closed",
+              merged: false,
+              merged_at: "2026-12-26T22:00:00Z",
+              headRefName: "release/0.6.1",
+            },
+          },
+        },
+        { prepPr: "1471" },
+        /--prep-pr #1471.*closed without merge/i,
+      ],
+      [
+        "explicit --prep-pr closed with merged:false and bogus merged_at rejected",
+        {
+          version: "0.6.1",
+          prByNumber: {
+            1471: {
+              number: 1471,
+              title: "chore(release): prepare Zan 0.6.1",
+              state: "closed",
+              merged: false,
+              merged_at: "bogus",
+              headRefName: "release/0.6.1",
+            },
+          },
+        },
+        { prepPr: "1471" },
+        /--prep-pr #1471.*closed without merge/i,
+      ],
+      [
+        "explicit --prep-pr closed with undefined merged and bogus merged_at fails closed",
+        {
+          version: "0.6.1",
+          prByNumber: {
+            1471: {
+              number: 1471,
+              title: "chore(release): prepare Zan 0.6.1",
+              state: "closed",
+              merged_at: "bogus",
+              headRefName: "release/0.6.1",
+            },
+          },
+        },
+        { prepPr: "1471" },
+        /--prep-pr #1471.*invalid state/i,
+      ],
+      [
+        "explicit --prep-pr closed with non-leap-year 2026-02-29 merged_at fails closed",
+        {
+          version: "0.6.1",
+          prByNumber: {
+            1471: {
+              number: 1471,
+              title: "chore(release): prepare Zan 0.6.1",
+              state: "closed",
+              merged_at: "2026-02-29T12:00:00Z",
+              headRefName: "release/0.6.1",
+            },
+          },
+        },
+        { prepPr: "1471" },
+        /--prep-pr #1471.*invalid state/i,
+      ],
+      [
+        "explicit --prep-pr closed with non-leap-year 2026-02-29 mergedAt fails closed",
+        {
+          version: "0.6.1",
+          prByNumber: {
+            1471: {
+              number: 1471,
+              title: "chore(release): prepare Zan 0.6.1",
+              state: "closed",
+              mergedAt: "2026-02-29T12:00:00Z",
+              headRefName: "release/0.6.1",
+            },
+          },
+        },
+        { prepPr: "1471" },
+        /--prep-pr #1471.*invalid state/i,
+      ],
+      [
+        "auto-search missing state coexisting with MERGED fails closed",
+        {
+          version: "0.6.1",
+          prepPrs: [
+            { number: 1471, title: "chore(release): prepare Zan 0.6.1", headRefName: "release/0.6.1" },
+            { number: 1480, title: "chore(release): prepare Zan 0.6.1", state: "MERGED", headRefName: "release/0.6.1" },
+          ],
+        },
+        {},
+        /Invalid state for release prep PR #1471/i,
+      ],
+      [
+        "explicit --prep-pr missing state fails closed",
+        {
+          version: "0.6.1",
+          prByNumber: {
+            1471: {
+              number: 1471,
+              title: "chore(release): prepare Zan 0.6.1",
+              headRefName: "release/0.6.1",
+            },
+          },
+        },
+        { prepPr: "1471" },
+        /--prep-pr #1471.*invalid state/i,
+      ],
       [
         "explicit --prep-pr wrong version",
         { prByNumber: { 1330: { number: 1330, title: "chore(release): prepare Zan 0.5.13", state: "MERGED", headRefName: "release/0.5.13" } } },
