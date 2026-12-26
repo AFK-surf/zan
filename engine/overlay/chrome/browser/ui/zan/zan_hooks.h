@@ -49,6 +49,16 @@ void SetCollapsedIconRailPreferredForBrowser(
     bool enabled);
 bool IsCollapsedIconRailPreferredForBrowser(
     const BrowserWindowInterface* browser);
+void SetSidebarSideRightPreferredForBrowser(
+    const BrowserWindowInterface* browser,
+    bool right);
+bool IsSidebarSideRightPreferredForBrowser(
+    const BrowserWindowInterface* browser);
+void SetSidebarSideRightActiveForBrowser(
+    const BrowserWindowInterface* browser,
+    bool active);
+bool IsSidebarSideRightActiveForBrowser(
+    const BrowserWindowInterface* browser);
 void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser);
 
 // Frame gap (DIP) transferred from MultiContentsView's leading inset to

@@ -54,6 +54,8 @@ class SidebarResizeGrip : public views::View,
   // the strip (`[1, 3)`).
   void SetSeamClaimed(bool claimed);
   bool seam_claimed() const { return seam_claimed_; }
+  void SetTrailingSide(bool trailing_side);
+  bool trailing_side() const { return trailing_side_; }
 
   // views::View:
   bool GetCanProcessEventsWithinSubtree() const override;
@@ -118,6 +120,7 @@ class SidebarResizeGrip : public views::View,
   bool hovered_ = false;
   bool docked_ = false;
   bool seam_claimed_ = false;
+  bool trailing_side_ = false;
   bool shown_ = false;
   base::OneShotTimer show_delay_;
   base::OneShotTimer after_layout_;

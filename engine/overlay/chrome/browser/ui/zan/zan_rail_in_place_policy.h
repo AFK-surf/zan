@@ -22,6 +22,47 @@ namespace zan {
 // UI's 1000 ms guard if a `sidebarMotionSettled` message is dropped.
 inline constexpr int kRailPinFallbackTimeoutMs = 550;
 
+// Profile pref for sidebar side (`PDR-011`): `"left"` (default) or `"right"`.
+enum class SidebarSide {
+  kLeft,
+  kRight,
+};
+
+inline constexpr char kSidebarSidePref[] = "zan.sidebar_side";
+inline constexpr std::string_view kSidebarSideLeft = "left";
+inline constexpr std::string_view kSidebarSideRight = "right";
+
+constexpr bool IsSidebarSideName(std::string_view name) {
+  return name == kSidebarSideLeft || name == kSidebarSideRight;
+}
+
+constexpr SidebarSide ParseSidebarSide(std::string_view name) {
+  return name == kSidebarSideRight ? SidebarSide::kRight : SidebarSide::kLeft;
+}
+
+constexpr std::string_view SidebarSideName(SidebarSide side) {
+  return side == SidebarSide::kRight ? kSidebarSideRight : kSidebarSideLeft;
+}
+
+// Effective Top Address Toolbar visibility (`PDR-011`): when right-side
+// placement is capable (`--zan-rail-in-place-dev` in PR 2b) and stored pref is
+// `"right"`, the native Top Address Toolbar is forced visible without
+// overwriting the user's stored `zan.top_toolbar_visible` preference so
+// switching back to Left restores their original choice.
+constexpr bool IsEffectiveTopToolbarVisible(bool top_toolbar_pref,
+                                            bool sidebar_side_capable,
+                                            bool sidebar_side_right) {
+  return top_toolbar_pref || (sidebar_side_capable && sidebar_side_right);
+}
+
+// Whether a `setSidebarSide` RPC should persist `side_name` to prefs:
+// strictly gated by host capability (dev switch in PR 2b) and valid side name
+// so inactive users never persist `"right"` ahead of launch (Fable P2-2).
+constexpr bool ShouldAcceptSetSidebarSide(bool host_enabled,
+                                          std::string_view side_name) {
+  return host_enabled && IsSidebarSideName(side_name);
+}
+
 // Four `sidebarPresentation` values reported by UI in `sidebarMotionSettled`.
 enum class RailMotionPresentation {
   kRail,
@@ -59,12 +100,12 @@ enum class RailInPlaceMotionEvent {
   kDisabled,
 };
 
-// Activation hard rule (PR 1, left-side only; PR 2 adds right-side):
+// Activation hard rule (`PDR-011`):
 // active ONLY when host rail-in-place is enabled (dev switch in PR 1/2), shell
-// is enabled, browser is a normal non-member non-fullscreen window (matching
-// PDR-008 and `UseNativeTopToolbar`), UI advertises
-// `ZAN_INVAR_CAP_RAIL_IN_PLACE`, the native Top Address Toolbar is active, and
-// the collapsed icon rail pref is ON.
+// is enabled, browser is a normal non-member non-fullscreen window, UI
+// advertises `ZAN_INVAR_CAP_RAIL_IN_PLACE`, the native Top Address Toolbar is
+// active, and EITHER the collapsed icon rail pref is ON OR the sidebar is
+// placed on the right edge (`sidebar_side_right_preferred`).
 constexpr bool IsRailInPlaceActive(bool host_enabled,
                                    bool shell_enabled,
                                    bool is_normal_browser,
@@ -72,10 +113,40 @@ constexpr bool IsRailInPlaceActive(bool host_enabled,
                                    bool is_fullscreen,
                                    bool ui_capable,
                                    bool native_top_toolbar_active,
-                                   bool collapsed_icon_rail_pref) {
+                                   bool collapsed_icon_rail_pref,
+                                   bool sidebar_side_right_preferred = false) {
   return host_enabled && shell_enabled && is_normal_browser &&
          !is_member_browser && !is_fullscreen && ui_capable &&
-         native_top_toolbar_active && collapsed_icon_rail_pref;
+         native_top_toolbar_active &&
+         (collapsed_icon_rail_pref || sidebar_side_right_preferred);
+}
+
+// Single unified predicate for right-side sidebar placement (Fable P1-1):
+// used consistently across layout, hover trigger, keep-alive zone, handle
+// position, drag delta, resize gap grip, and snapshot `sidebarSide`.
+// In fullscreen (or before UI cap / toolbar is ready), `rail_in_place_active`
+// is false so right-side cleanly falls back to left with zero split-brain.
+constexpr bool IsRightSideActive(bool rail_in_place_active,
+                                 bool sidebar_side_right_preferred) {
+  return rail_in_place_active && sidebar_side_right_preferred;
+}
+
+// Visual trailing edge check combining right-side placement and UI RTL via XOR
+// (Fable P2-4): in LTR, right-side puts sidebar on the visual right; in RTL,
+// default leading side is already visual right so right-side mirrors to left.
+constexpr bool IsSidebarOnVisualRightEdge(bool right_side_active, bool is_rtl) {
+  return right_side_active != is_rtl;
+}
+
+// Sidebar panel page-push amount under PDR-011 (Fable P1-2):
+// on the right side, clamp sidebar push to 0 so panels like Library overlay
+// the page instead of pushing the web contents and top toolbar off-screen.
+constexpr int ComputeRailInPlaceSidebarPushDip(bool right_side_active,
+                                               int sidebar_push_dip) {
+  if (right_side_active) {
+    return 0;
+  }
+  return sidebar_push_dip > 0 ? sidebar_push_dip : 0;
 }
 
 // Snapshot `sidebarPresentation` value. When `rail_in_place_active` is false,
@@ -366,26 +437,47 @@ constexpr int ComputeRailInPlaceSidebarTopDip(bool rail_in_place_active,
   return client_top_dip;
 }
 
+// Horizontal region origin for `VerticalTabStripRegionView`:
+// on the left side, starts at `client_x_dip`; on the right side, aligns its
+// trailing edge to `client_x_dip + client_width_dip`.
+constexpr int ComputeRailInPlaceRegionXDip(bool right_side_active,
+                                           int client_x_dip,
+                                           int client_width_dip,
+                                           int region_width_dip) {
+  if (!right_side_active) {
+    return client_x_dip;
+  }
+  const int safe_w = region_width_dip > 0 ? region_width_dip : 0;
+  return client_x_dip + client_width_dip - safe_w;
+}
+
 // Full-window top toolbar span adjustment. When rail-in-place is active, the
-// top toolbar spans the full browser window width even when the sidebar is
-// pinned or when a sidebar panel pushes the page aside (`sidebar_push_dip`).
+// top toolbar spans the full browser window width regardless of whether the
+// sidebar is on the left or right, pinned, or pushing the page aside.
 struct TopToolbarSpanAdjustment {
   int outset_left_dip = 0;   // Added to top_container width and leading edge.
+  int outset_right_dip = 0;  // Added to top_container width on trailing edge.
   int shift_left_dip = 0;    // Shifts top_container left without adding width.
 };
 
 constexpr TopToolbarSpanAdjustment ComputeTopToolbarSpanAdjustment(
     bool rail_in_place_active,
+    bool right_side_active,
     int legacy_collapsed_adjustment_dip,
     int sidebar_reserved_inset_dip,
     int sidebar_push_dip) {
   if (!rail_in_place_active) {
     return {legacy_collapsed_adjustment_dip > 0 ? legacy_collapsed_adjustment_dip
                                                 : 0,
-            0};
+            0, 0};
   }
-  return {sidebar_reserved_inset_dip > 0 ? sidebar_reserved_inset_dip : 0,
-          sidebar_push_dip > 0 ? sidebar_push_dip : 0};
+  const int safe_inset =
+      sidebar_reserved_inset_dip > 0 ? sidebar_reserved_inset_dip : 0;
+  const int safe_push = sidebar_push_dip > 0 ? sidebar_push_dip : 0;
+  if (right_side_active) {
+    return {0, safe_inset, 0};
+  }
+  return {safe_inset, 0, safe_push};
 }
 
 // Region width (DIP) for `VerticalTabStripRegionView`:
@@ -413,11 +505,11 @@ constexpr int ComputeRailInPlaceRegionWidthDip(
 
 // In-place `ZanShellView` surface layout inside `VerticalTabStripRegionView`:
 // - Inactive: returns `legacy_layout` unchanged.
-// - Active: always places the surface at x=0, y=0, full available width and
-//   height (never slides off-screen to negative x, never hides via the legacy
-//   `is_flying_out && window_inset <= 0` DOM-fullscreen guard).
+// - Active: places the surface at x=0 (left side) or x=handle_width (right
+//   side), y=0, width = region_width - handle_width, full region height.
 constexpr SidebarShellLayout ComputeRailInPlaceShellLayout(
     bool rail_in_place_active,
+    bool right_side_active,
     int region_width_dip,
     int region_height_dip,
     int handle_width_dip,
@@ -434,7 +526,27 @@ constexpr SidebarShellLayout ComputeRailInPlaceShellLayout(
   if (avail_w <= 0) {
     return SidebarShellLayout{};
   }
-  return SidebarShellLayout{true, 0, 0, avail_w, region_height_dip};
+  const int shell_x = right_side_active ? safe_handle : 0;
+  return SidebarShellLayout{true, shell_x, 0, avail_w, region_height_dip};
+}
+
+// Resize handle x-coordinate inside `VerticalTabStripRegionView`:
+// on the left side it sits at the trailing edge of `zan_shell` (`x = shell_x +
+// shell_w`); on the right side it sits at the leading/page-facing edge (`x = 0`).
+constexpr int ComputeRailInPlaceResizeAreaXDip(bool right_side_active,
+                                               int shell_x_dip,
+                                               int shell_w_dip) {
+  return right_side_active ? 0 : (shell_x_dip + shell_w_dip);
+}
+
+// Target sidebar width (DIP) during a resize drag or keyboard resize:
+// on the left side, positive `resize_amount_dip` widens; on the right side,
+// negative `resize_amount_dip` (dragging left toward the page) widens.
+constexpr int ComputeSidebarResizeTargetWidthDip(bool right_side_active,
+                                                 int origin_width_dip,
+                                                 int resize_amount_dip) {
+  return origin_width_dip +
+         (right_side_active ? -resize_amount_dip : resize_amount_dip);
 }
 
 // Horizontal inset applied to web contents:

@@ -290,6 +290,19 @@ PrefService* TopToolbarPrefsFor(Profile* profile) {
   return profile && profile->IsRegularProfile() ? profile->GetPrefs() : nullptr;
 }
 
+// Incognito windows follow their parent regular profile's `zan.sidebar_side`
+// preference (Fable P2-3); Guest/System profiles stay on the default left side.
+PrefService* SidebarSidePrefsFor(Profile* profile) {
+  if (!profile) {
+    return nullptr;
+  }
+  if (Profile* original = profile->GetOriginalProfile();
+      original && original->IsRegularProfile()) {
+    return original->GetPrefs();
+  }
+  return nullptr;
+}
+
 struct ResolvedNav {
   GURL url;
   ui::PageTransition transition = ui::PAGE_TRANSITION_TYPED;
@@ -2596,13 +2609,26 @@ void ZanInvarSidebar::ApplyInitialWindowPreferences(
   if (!browser) {
     return;
   }
+  const PrefService* side_prefs = SidebarSidePrefsFor(browser->GetProfile());
+  const bool side_right =
+      side_prefs && side_prefs->FindPreference(kSidebarSidePref) &&
+      ParseSidebarSide(side_prefs->GetString(kSidebarSidePref)) ==
+          SidebarSide::kRight;
+  SetSidebarSideRightPreferredForBrowser(browser, side_right);
   const PrefService* prefs = TopToolbarPrefsFor(browser->GetProfile());
   if (!prefs) {
+    if (IsEffectiveTopToolbarVisible(/*top_toolbar_pref=*/false,
+                                     IsRailInPlaceDevEnabled(), side_right)) {
+      SetTopToolbarHiddenForBrowser(browser, false);
+    }
     return;
   }
-  const bool toolbar_visible = prefs->GetUserPrefValue(kTopToolbarVisiblePref)
-                                   ? prefs->GetBoolean(kTopToolbarVisiblePref)
-                                   : !IsTopToolbarHiddenByDefault();
+  const bool preferred_toolbar_visible =
+      prefs->GetUserPrefValue(kTopToolbarVisiblePref)
+          ? prefs->GetBoolean(kTopToolbarVisiblePref)
+          : !IsTopToolbarHiddenByDefault();
+  const bool toolbar_visible = IsEffectiveTopToolbarVisible(
+      preferred_toolbar_visible, IsRailInPlaceDevEnabled(), side_right);
   SetTopToolbarHiddenForBrowser(browser, !toolbar_visible);
 }
 
@@ -2620,7 +2646,10 @@ bool ZanInvarSidebar::TopToolbarPreferredVisible(
 }
 
 void ZanInvarSidebar::ApplyTopToolbarPreference() {
-  const bool visible = TopToolbarPreferredVisible(browser_);
+  const bool visible = IsEffectiveTopToolbarVisible(
+      TopToolbarPreferredVisible(browser_),
+      shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled(),
+      IsSidebarSideRightPreferredForBrowser(browser_));
   if (attached_to_host_view_) {
     SetTopToolbarVisible(browser_, visible);
   } else {
@@ -2636,13 +2665,24 @@ void ZanInvarSidebar::OnTopToolbarPreferenceChanged() {
 
 void ZanInvarSidebar::BindCollapsedIconRailPreference() {
   PrefService* host_prefs = TopToolbarPrefsFor(browser_->GetProfile());
-  if (host_prefs && !collapsed_rail_pref_.prefs()) {
-    collapsed_rail_pref_.Init(host_prefs);
-    collapsed_rail_pref_.Add(
-        kCollapsedIconRailPref,
-        base::BindRepeating(
-            &ZanInvarSidebar::OnCollapsedIconRailPreferenceChanged,
-            weak_factory_.GetWeakPtr()));
+  PrefService* side_prefs = SidebarSidePrefsFor(browser_->GetProfile());
+  PrefService* observe_prefs = host_prefs ? host_prefs : side_prefs;
+  if (observe_prefs && !collapsed_rail_pref_.prefs()) {
+    collapsed_rail_pref_.Init(observe_prefs);
+    if (host_prefs) {
+      collapsed_rail_pref_.Add(
+          kCollapsedIconRailPref,
+          base::BindRepeating(
+              &ZanInvarSidebar::OnCollapsedIconRailPreferenceChanged,
+              weak_factory_.GetWeakPtr()));
+    }
+    if (side_prefs) {
+      collapsed_rail_pref_.Add(
+          kSidebarSidePref,
+          base::BindRepeating(
+              &ZanInvarSidebar::OnCollapsedIconRailPreferenceChanged,
+              weak_factory_.GetWeakPtr()));
+    }
   }
   ApplyCollapsedIconRailPreference();
 }
@@ -2654,6 +2694,15 @@ void ZanInvarSidebar::ApplyCollapsedIconRailPreference() {
           ? host_prefs->GetBoolean(kCollapsedIconRailPref)
           : false;
   SetCollapsedIconRailPreferredForBrowser(browser_, enabled);
+  PrefService* side_prefs = SidebarSidePrefsFor(browser_->GetProfile());
+  const bool side_right =
+      side_prefs && side_prefs->FindPreference(kSidebarSidePref) &&
+      ParseSidebarSide(side_prefs->GetString(kSidebarSidePref)) ==
+          SidebarSide::kRight;
+  SetSidebarSideRightPreferredForBrowser(browser_, side_right);
+  if (shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled()) {
+    ApplyTopToolbarPreference();
+  }
 }
 
 void ZanInvarSidebar::RelayoutForCollapsedRail() {
@@ -5586,6 +5635,28 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       PushSnapshot();
     }
     Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (method == "setSidebarSide") {
+    const std::string* side = params.FindString("side");
+    const bool host_enabled =
+        shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled();
+    if (!side || !ShouldAcceptSetSidebarSide(host_enabled, *side)) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value(host_enabled ? "invalid_side" : "unsupported"));
+      return;
+    }
+    if (PrefService* prefs = SidebarSidePrefsFor(browser_->GetProfile())) {
+      prefs->SetString(kSidebarSidePref, *side);
+    } else {
+      SetSidebarSideRightPreferredForBrowser(
+          browser_, ParseSidebarSide(*side) == SidebarSide::kRight);
+      ApplyTopToolbarPreference();
+      RelayoutForCollapsedRail();
+      PushSnapshot();
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(*side));
     return;
   }
 
@@ -11213,8 +11284,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("boostFloatingV1", true);
   caps.Set("spaceTipPopupV1", ZanSpaceTipWidget::IsAvailable());
   caps.Set("collapsedIconRailV1", true);
-  caps.Set("railInPlaceV1",
-           shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled());
+  const bool rail_in_place_host_cap =
+      shell_view_ && shell_view_->IsRailInPlaceHostCapEnabled();
+  caps.Set("railInPlaceV1", rail_in_place_host_cap);
+  caps.Set("sidebarSideV1", rail_in_place_host_cap);
   caps.Set("welcomeOverlayV1", true);
   snap.Set("hostCaps", std::move(caps));
   if (transient_dismiss_.dismiss_seq() > 0)
@@ -11330,6 +11403,11 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     }
   }
   snap.Set("sidebarMode", std::string(kSidebarModeArc));
+  const bool right_side_active =
+      shell_view_ && shell_view_->IsRightSideActive();
+  snap.Set("sidebarSide",
+           std::string(SidebarSideName(right_side_active ? SidebarSide::kRight
+                                                         : SidebarSide::kLeft)));
   const int collapsed_rail_width =
       shell_view_ ? shell_view_->CollapsedRailWidthDip() : 0;
   snap.Set("collapsedIconRailPref",

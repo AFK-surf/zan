@@ -259,6 +259,14 @@ auto& CollapsedIconRailPreferred() {
   static base::NoDestructor<std::set<const BrowserWindowInterface*>> enabled;
   return *enabled;
 }
+auto& SidebarSideRightPreferred() {
+  static base::NoDestructor<std::set<const BrowserWindowInterface*>> right;
+  return *right;
+}
+auto& SidebarSideRightActive() {
+  static base::NoDestructor<std::set<const BrowserWindowInterface*>> active;
+  return *active;
+}
 }  // namespace
 
 void SetNativeTopToolbar(const BrowserWindowInterface* browser, bool active) {
@@ -310,6 +318,42 @@ bool IsCollapsedIconRailPreferredForBrowser(
   return browser && CollapsedIconRailPreferred().contains(browser);
 }
 
+void SetSidebarSideRightPreferredForBrowser(
+    const BrowserWindowInterface* browser,
+    bool right) {
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+    return;
+  }
+  if (right) {
+    SidebarSideRightPreferred().insert(browser);
+  } else {
+    SidebarSideRightPreferred().erase(browser);
+  }
+}
+
+bool IsSidebarSideRightPreferredForBrowser(
+    const BrowserWindowInterface* browser) {
+  return browser && SidebarSideRightPreferred().contains(browser);
+}
+
+void SetSidebarSideRightActiveForBrowser(
+    const BrowserWindowInterface* browser,
+    bool active) {
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+    return;
+  }
+  if (active) {
+    SidebarSideRightActive().insert(browser);
+  } else {
+    SidebarSideRightActive().erase(browser);
+  }
+}
+
+bool IsSidebarSideRightActiveForBrowser(
+    const BrowserWindowInterface* browser) {
+  return browser && SidebarSideRightActive().contains(browser);
+}
+
 void SetDockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser,
                                           int gap_dip) {
   if (!browser) {
@@ -359,6 +403,8 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   }
   NativeTopToolbars().erase(browser);
   CollapsedIconRailPreferred().erase(browser);
+  SidebarSideRightPreferred().erase(browser);
+  SidebarSideRightActive().erase(browser);
   ToolbarHiddenMap().erase(browser);
   DockedSidebarClaimedGapMap().erase(browser);
   DropTargetVisibleQueryMap().erase(browser);
