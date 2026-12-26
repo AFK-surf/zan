@@ -150,7 +150,8 @@ pub fn parse_top_toolbar_json_preserving(
       Some(shell_ui::TopToolbarState::{
         active_tab_id, url, host: jv_str(m, "host", ""), path: jv_str(m, "path", ""), title: jv_str(m, "title", ""),
         can_go_back: jv_bool(m, "canGoBack", false), can_go_forward: jv_bool(m, "canGoForward", false),
-        loading: jv_bool(m, "loading", false), is_secure, sidebar_visible: jv_bool(m, "sidebarVisible", true),
+        loading: jv_bool(m, "loading", false), is_secure,
+        spans_window: jv_bool(m, "spansWindow", false), sidebar_visible: jv_bool(m, "sidebarVisible", true),
         dark, is_mac, leading_caption_inset: lead, trailing_caption_inset: trail, leading_seam_inset: lead_seam,
         space_theme, frame_resolved, frame_bg, paper_noise: jv_bool(m, "paperNoise", true), is_paper,
         is_private: jv_bool(m, "isPrivate", jv_bool(m, "isOffTheRecord", false)),
@@ -162,6 +163,7 @@ pub fn parse_top_toolbar_json_preserving(
         split_active: jv_bool(m, "splitActive", split_count > 1),
         split_count: if split_count < 0 { 0 } else { split_count },
         drm,
+        update_ready: match json::obj_get(m, "updateStatus") { Some(u) => jv_str(u, "state", "") == "ready"; None => false },
       })
     }
     _ => None
@@ -201,6 +203,7 @@ pub fn build_top_toolbar_surface(
       shell_ui::TopToolbarIntent::OpenDrmCard(x, y, w, h) => invoke("openDrmCard", tt_rect_json(x, y, w, h))
       shell_ui::TopToolbarIntent::ActivateExtension(id, x, y, w, h) => invoke("activateExtension", tt_ext_json(id, x, y, w, h))
       shell_ui::TopToolbarIntent::OpenExtensionsMenu(x, y, w, h) => invoke("openExtensionsMenu", tt_rect_json(x, y, w, h))
+      shell_ui::TopToolbarIntent::OpenAppMenu(x, y, w, h) => invoke("openAppMenu", tt_rect_json(x, y, w, h))
     }
   }, on_drag_rects=on_drag_rects)
 }

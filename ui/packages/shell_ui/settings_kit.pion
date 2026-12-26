@@ -229,12 +229,19 @@ pub fn sk_segmented(
 ///| A switch: lg's toggle at the desktop size (38 by 22, an 18pt round thumb, no lens), the accent as its on color. Off,
 ///| in Light, the white thumb on its pale track carries no outline: its shadow alone lifts it (an owner's choice over a
 ///| 3:1 ring, which read too heavy); on, the on color tells it apart, and Dark's off track does.
-pub fn sk_switch(parent : view::View, on : () -> Bool, turn : (Bool) -> Unit, label : () -> String) -> view::View {
+pub fn sk_switch(
+  parent : view::View,
+  on : () -> Bool,
+  turn : (Bool) -> Unit,
+  label : () -> String,
+  disabled~ : () -> Bool = fn() { false },
+) -> view::View {
   lg::liquid_toggle_node(
     parent,
     on,
     turn,
     label,
+    disabled~,
     width=SP_32 + SP_6,
     height=SP_20 + SP_2,
     thumb_width=SP_20 - SP_2,

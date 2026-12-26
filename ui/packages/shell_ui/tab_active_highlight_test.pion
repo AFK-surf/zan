@@ -254,7 +254,7 @@ test "split tabs, essentials, and icon rail expose a11y Tab role and selected st
 
   let rail_t = ui::Tester::tree(
     fn(root : view::View) {
-      let rail = ShellRail::{ on: fn() { true }, expand: fn() { () }, app_menu: None }
+      let rail = ShellRail::{ on: fn() { true }, expand: fn() { () }, app_menu: None, place: None }
       build_icon_rail(root, model, fn(_i) { () }, None, rail, fn() { 0.0 }, fn() { false }, None)
     },
     w=56.0,
