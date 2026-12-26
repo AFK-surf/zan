@@ -100,6 +100,7 @@ test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus EXTRA_SENSITIVE_PATHS with
   const expectedExtra = [
     "ui/deps.env",
     ".github/workflows",
+    ".github/actions",
     "scripts/release",
     "ui/scripts/real_browser",
     "updater",
@@ -116,6 +117,7 @@ test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus EXTRA_SENSITIVE_PATHS with
     ["engine/overlay/chrome/browser/ui/zan/foo.cc", true],
     ["ui/deps.env", true],
     [".github/workflows/pr-redlines.yml", true],
+    [".github/actions/setup-macos-pion/action.yml", true],
     ["scripts/release/package-mac.mjs", true],
     ["ui/scripts/real_browser/run.py", true],
     ["updater/pion/src/machine_service.pion", true],
@@ -131,6 +133,21 @@ test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus EXTRA_SENSITIVE_PATHS with
   ]) {
     assert.equal(isSensitivePath(p), expected, p);
   }
+});
+
+test("modifying only .github/actions/*/action.yml triggers independent review approval gate", async () => {
+  const { promise } = runCheck({
+    pr: 1460,
+    file: ".github/actions/setup-macos-pion/action.yml",
+    comments: [],
+    reviews: [],
+  });
+  const result = await promise;
+  assert.equal(result.ok, false);
+  assert.equal(result.skipped, false);
+  assert.deepEqual(result.sensitiveFiles, [".github/actions/setup-macos-pion/action.yml"]);
+  assert.equal(result.failures.length, 1);
+  assert.match(result.failures[0].reason, /missing required.*APPROVE/i);
 });
 
 test("non-sensitive changes pass with zero network calls", async () => {

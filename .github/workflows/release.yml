@@ -14,10 +14,6 @@ on:
         description: "Publish release artifacts to R2 & create/verify Git tag v<version>"
         type: boolean
         default: false
-      create_github_release:
-        description: "Also create/upload a GitHub Release (default false: GitHub tags only, binaries on R2)"
-        type: boolean
-        default: false
       reuse_run_id:
         description: "Optional prior Release Zan run ID whose signed macOS and packaged Windows artifacts to reuse for R2 publish (dispatch from --ref main; tag is placed on the reused run's SHA—avoid workflow edits between dry-run and publish)"
         type: string
@@ -207,10 +203,13 @@ jobs:
         with:
           node-version: 24
 
-      - name: Checkout pinned Invar and Pion std
-        env:
-          ZAN_ICONS: invar
-        run: bash ui/scripts/fetch-deps.sh
+      - name: Setup pinned Invar and Pion std
+        uses: ./.github/actions/setup-invar-deps
+        with:
+          cache_version: v1
+          include_icons: 'false'
+          zan_icons: invar
+          save_cache: 'false'
 
       - name: Ensure the clang sanitizer runtime
         run: |
@@ -304,46 +303,21 @@ jobs:
           restore-keys: |
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
 
-      - name: Restore Pion toolchain cache (macOS arm64)
-        id: pion-cache
-        timeout-minutes: 3
-        uses: actions/cache@v4
-        with:
-          path: |
-            .pion/out/pionc2
-            .pion/out/qbe
-            .pion/out/libpionrt.a
-            .pion/out/libpionrt_simd.a
-          key: zan-pion-simd-macos-arm64-${{ steps.deps.outputs.pion_rev }}
-
-      - name: Install pinned macOS Pion toolchain
-        if: steps.pion-cache.outputs.cache-hit != 'true'
+      - name: Setup macOS Pion toolchain
         timeout-minutes: 10
-        env:
-          PION_REV: ${{ steps.deps.outputs.pion_rev }}
-        run: |
-          set -euo pipefail
-          if bash .github/scripts/fetch-prebuilt-pion.sh darwin-arm64; then
-            exit 0
-          fi
-          echo "::warning::macOS Pion package unavailable or invalid, bootstrapping from source"
-          git clone --filter=blob:none https://github.com/AFK-surf/pion.git .pion
-          git -C .pion checkout "$PION_REV"
-          OUT_DIR="$PWD/.pion/out"
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          mkdir -p "$OUT_DIR"
-          export PION_QBE="$OUT_DIR/qbe"
-          export PION_RT_LIB="$OUT_DIR/libpionrt.a"
-          sh .pion/scripts/build-qbe.sh "$PION_QBE"
-          # Match the prebuilt runtime so a bootstrap on a newer Mac can still link the pinned host's UI.
-          MACOSX_DEPLOYMENT_TARGET=12.0 sh .pion/scripts/build-runtime.sh --out-dir "$OUT_DIR" --cli
-          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/pionc-seed.ssa"
-          "$PION_QBE" -t arm64_apple --obj -o "$TMP_DIR/pionc0.o" "$TMP_DIR/pionc-seed.ssa"
-          cc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$TMP_DIR/pionc0"
-          PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$TMP_DIR/pionc0" build -o "$OUT_DIR/pionc1" .pion/compiler/src/core .pion/compiler/src/cli
-          PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$TMP_DIR/pionc1" build -o "$OUT_DIR/pionc2" .pion/compiler/src/core .pion/compiler/src/cli
-          rm -f "$OUT_DIR/pionc0" "$OUT_DIR/pionc1" "$OUT_DIR/libpionrt_cli.a"
+        uses: ./.github/actions/setup-macos-pion
+        with:
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          save_cache: 'false'
+
+      - name: Setup pinned Invar, Pion std, and icon pack source
+        timeout-minutes: 5
+        uses: ./.github/actions/setup-invar-deps
+        with:
+          invar_rev: ${{ steps.deps.outputs.invar_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          cache_version: v2
+          save_cache: 'false'
 
       - name: Build the pinned macOS UI and GPU libraries
         timeout-minutes: 10
@@ -356,7 +330,6 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x "$PIONC" "$PION_QBE"
-          bash ui/scripts/fetch-deps.sh
           # A release draws invar-icons (the shell's and the update window's), never the empty invar pack (ZAN_ICONS=invar)
           for pack in ui/deps/icon_pack installer/deps/icon_pack; do
             grep -q '"invar-icons"' "$pack/src/pack.pion" || { echo "$pack is not invar-icons" >&2; exit 1; }
@@ -559,17 +532,23 @@ jobs:
           pion_rev: ${{ steps.deps.outputs.pion_rev }}
           save_cache: 'false'
 
-      - name: Fetch pinned Invar & build zan_invar_shell.dll
+      - name: Setup pinned Invar, Pion std, icon pack, and WebView2
+        uses: ./.github/actions/setup-invar-deps
+        with:
+          invar_rev: ${{ steps.deps.outputs.invar_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          cache_version: v3
+          fetch_webview2: 'true'
+          save_cache: 'false'
+
+      - name: Verify release icon packs use invar-icons
         shell: bash
         run: |
           set -euo pipefail
-          . .github/scripts/ensure-win-unzip.sh
-          bash ui/scripts/fetch-deps.sh
           # A release draws invar-icons (the shell's and the Setup's), never the empty invar pack (ZAN_ICONS=invar)
           for pack in ui/deps/icon_pack installer/deps/icon_pack; do
             grep -q '"invar-icons"' "$pack/src/pack.pion" || { echo "$pack is not invar-icons" >&2; exit 1; }
           done
-          (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
 
       - name: Compile zan_invar_shell.dll
         shell: cmd
@@ -1167,31 +1146,6 @@ jobs:
                 exit 1
               fi
             fi
-          fi
-
-      - name: Create or update GitHub Release (opt-in)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_github_release == true }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.resolve-version.outputs.tag }}
-          VER: ${{ needs.resolve-version.outputs.version }}
-          ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
-        run: |
-          set -euo pipefail
-          ENGINE_VER="$(git show "${ARTIFACT_SHA}:engine-manifest.json" | node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync(0,'utf8')).engineVersion)")"
-          NOTES=$(printf '## Zan %s\n\n- **macOS (Apple Silicon)**: `Zan-%s-darwin-arm64.dmg` (drag to Applications; AFK Developer ID signed & notarized)\n- **Windows (x64 One-Click Installer)**: `Zan-Setup-%s-win32-x64.exe` (installs to Program Files for all users after a UAC prompt, Start Menu & Desktop shortcuts)\n- **Windows (x64 Portable)**: `Zan-%s-win32-x64.zip`\n- **Chromium Host**: `%s`\n- **Commit**: `%s`\n' "$VER" "$VER" "$VER" "$VER" "$ENGINE_VER" "$ARTIFACT_SHA")
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-          else
-            PRE_ARGS=()
-            if [[ "$TAG" == *-* ]]; then
-              PRE_ARGS=(--prerelease)
-            fi
-            gh release create "$TAG" release-assets/* \
-              --target "$ARTIFACT_SHA" \
-              --title "Zan ${VER}" \
-              --notes "$NOTES" \
-              "${PRE_ARGS[@]}"
           fi
 
       - name: Publish R2 release artifacts, .zdelta patches & signed latest.json

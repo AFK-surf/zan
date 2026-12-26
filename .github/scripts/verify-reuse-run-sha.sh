@@ -161,7 +161,13 @@ if [[ "${RUN_SHA}" != "${TARGET_SHA}" ]]; then
       .github/scripts/verify-reuse-run-sha.sh|\
       .github/scripts/fetch-prebuilt-pion.sh|\
       .github/actions/setup-linux-pion|\
-      .github/actions/setup-linux-pion/*)
+      .github/actions/setup-linux-pion/*|\
+      .github/actions/setup-macos-pion|\
+      .github/actions/setup-macos-pion/*|\
+      .github/actions/setup-win-pion|\
+      .github/actions/setup-win-pion/*|\
+      .github/actions/setup-invar-deps|\
+      .github/actions/setup-invar-deps/*)
         BLOCKED_CHANGES+=("${changed_path}")
         ;;
       ui/deps.env)

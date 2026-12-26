@@ -146,7 +146,9 @@ run_expect_fail "existing-tag-mismatch" "${C1}" "${C2}" "v0.4.8" "refs/heads/mai
 # 9b. Release execution surface diff guardrail between RUN_SHA and TARGET_SHA (HEAD)
 # Seed baseline files on a clean branch rooted at C2 so each red/green case is tested in isolation.
 git -C "${REPO}" checkout -q -b surf-base "${C2}"
-mkdir -p "${REPO}/.github/workflows" "${REPO}/.github/scripts" "${REPO}/.github/actions/setup-linux-pion" \
+mkdir -p "${REPO}/.github/workflows" "${REPO}/.github/scripts" \
+  "${REPO}/.github/actions/setup-linux-pion" "${REPO}/.github/actions/setup-macos-pion" \
+  "${REPO}/.github/actions/setup-win-pion" "${REPO}/.github/actions/setup-invar-deps" \
   "${REPO}/scripts/release" "${REPO}/updater/src" "${REPO}/ui/packages/zan_shell/src" \
   "${REPO}/installer/ui/src" "${REPO}/site/public/changelog" "${REPO}/docs"
 printf 'name: Release Zan\n' > "${REPO}/.github/workflows/release.yml"
@@ -164,6 +166,9 @@ printf '#!/usr/bin/env bash\n' > "${REPO}/.github/scripts/verify-reuse-run-sha.s
 printf '#!/usr/bin/env bash\n' > "${REPO}/.github/scripts/fetch-prebuilt-pion.sh"
 printf '#!/usr/bin/env bash\n' > "${REPO}/.github/scripts/classify-ci-changes.sh"
 printf 'name: setup-linux-pion\n' > "${REPO}/.github/actions/setup-linux-pion/action.yml"
+printf 'name: setup-macos-pion\n' > "${REPO}/.github/actions/setup-macos-pion/action.yml"
+printf 'name: setup-win-pion\n' > "${REPO}/.github/actions/setup-win-pion/action.yml"
+printf 'name: setup-invar-deps\n' > "${REPO}/.github/actions/setup-invar-deps/action.yml"
 printf 'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\n' > "${REPO}/ui/deps.env"
 git -C "${REPO}" add .
 git -C "${REPO}" commit -q -m "seed release execution surfaces"
@@ -202,6 +207,9 @@ test_surface_case fail "site-changelog" "site/public/changelog/index.html" $'<ht
 test_surface_case fail "verify-script" ".github/scripts/verify-reuse-run-sha.sh" $'#!/usr/bin/env bash\n# changed\n'
 test_surface_case fail "fetch-prebuilt-pion" ".github/scripts/fetch-prebuilt-pion.sh" $'#!/usr/bin/env bash\n# changed\n'
 test_surface_case fail "setup-linux-pion" ".github/actions/setup-linux-pion/action.yml" $'name: setup-linux-pion\n# changed\n'
+test_surface_case fail "setup-macos-pion" ".github/actions/setup-macos-pion/action.yml" $'name: setup-macos-pion\n# changed\n'
+test_surface_case fail "setup-win-pion" ".github/actions/setup-win-pion/action.yml" $'name: setup-win-pion\n# changed\n'
+test_surface_case fail "setup-invar-deps" ".github/actions/setup-invar-deps/action.yml" $'name: setup-invar-deps\n# changed\n'
 test_surface_case fail "ui-pion-rev" "ui/deps.env" $'PION_REV=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nINVAR_REV=2222222222222222222222222222222222222222\n'
 test_surface_case fail "ui-pion-rev-override-last-line" "ui/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\nPION_REV=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n'
 test_surface_case fail "ui-invar-rev" "ui/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=cccccccccccccccccccccccccccccccccccccccc\n'
@@ -278,7 +286,7 @@ for gate, actual, expected in (
     ("fresh build", condition.endswith(f"({success})) " + "}}"), True),
     ("publish opt-in", re.findall(r"(?m)^        default: (.+)$", publish_input), ["false"]),
     ("dispatch ref", re.findall(r'(?m)^ +WORKFLOW_REF="([^"]+)"', steps), ["${GITHUB_REF}"]),
-    ("release provenance", re.findall(r"(?m)^ +ARTIFACT_SHA: (.+)$", steps), ["${{ steps.reuse.outputs.artifact_sha || github.sha }}"] * 3),
+    ("release provenance", re.findall(r"(?m)^ +ARTIFACT_SHA: (.+)$", steps), ["${{ steps.reuse.outputs.artifact_sha || github.sha }}"] * 2),
 ):
     if actual != expected:
         sys.exit(f"release.yml {gate}: expected {expected}, got {actual}")

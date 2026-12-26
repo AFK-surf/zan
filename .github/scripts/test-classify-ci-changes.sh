@@ -745,10 +745,47 @@ if "ready_for_review" in types or not {"opened", "synchronize", "reopened"} <= t
 if "  workflow_dispatch:\n" not in text or "  schedule:\n    - cron: '17 */4 * * *'\n    - cron: '47 */4 * * *'\n" not in text:
     sys.exit("ci.yml missing workflow_dispatch or four-hour schedules")
 if re.search(r"setup-go|\bgo (?:build|test|vet|run)\b", text): sys.exit("ci.yml must not use Go")
-for name, src in (("ci.yml", text), ("pr-redlines.yml", redlines), ("setup-win-pion", read(".github/actions/setup-win-pion/action.yml"))):
-    if re.search(r"actions/cache@v", src): sys.exit(f"{name} must not use actions/cache@v")
-    for guard in re.findall(r"(?m)^ +if: (.+)\n +uses: actions/cache/save@", src):
-        if "github.ref == 'refs/heads/main'" not in guard: sys.exit(f"{name} cache save not gated on main: {guard}")
+def check_cache_saves(name, src):
+    if re.search(r"actions/cache@v", src):
+        return f"{name} must not use actions/cache@v"
+    lines = src.splitlines()
+    for idx, line in enumerate(lines):
+        m = re.match(r"^( +)(?:-\s+)?uses:\s*actions/cache/save@", line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        start = idx
+        if not line.lstrip().startswith("- "):
+            for j in range(idx - 1, -1, -1):
+                if re.match(rf"^ {{{max(0, indent - 2)}}}-\s+", lines[j]):
+                    start = j
+                    break
+        end = len(lines)
+        for j in range(idx + 1, len(lines)):
+            if re.match(rf"^ {{{max(0, indent - 2)}}}-\s+", lines[j]) or (lines[j].strip() and len(lines[j]) - len(lines[j].lstrip()) < max(0, indent - 2)):
+                end = j
+                break
+        step_block = "\n".join(lines[start:end])
+        if_m = re.search(r"(?m)^ +if:\s*(.+)$", step_block)
+        if not if_m:
+            return f"{name} cache save step at line {idx + 1} has no if: guard"
+        if "github.ref == 'refs/heads/main'" not in if_m.group(1):
+            return f"{name} cache save not gated on main: {if_m.group(1)}"
+    return None
+
+if not check_cache_saves("synthetic-unconditional", "    steps:\n      - name: Save\n        uses: actions/cache/save@v4\n"):
+    sys.exit("check_cache_saves failed to reject unconditional actions/cache/save@v4")
+
+for name, src in (
+    ("ci.yml", text),
+    ("pr-redlines.yml", redlines),
+    ("setup-win-pion", read(".github/actions/setup-win-pion/action.yml")),
+    ("setup-macos-pion", read(".github/actions/setup-macos-pion/action.yml")),
+    ("setup-invar-deps", read(".github/actions/setup-invar-deps/action.yml")),
+):
+    err = check_cache_saves(name, src)
+    if err:
+        sys.exit(err)
 jobs = {m.group(1): m.group("body") for m in re.finditer(
     r"(?m)^  ([a-zA-Z0-9_-]+):\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text.split("\njobs:\n", 1)[1])}
 for need in ("changes", "patch-cold-check", "integration-required", "prune-caches"):
