@@ -18,30 +18,7 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   }
   let sub = args[1]
   let n = args.length()
-  if sub == "semver-cmp" && n == 4 {
-    Ok(compare_semver(args[2], args[3])?.to_string() + "\n")
-  } else if sub == "validate-version" && n == 3 {
-    validate_installer_version(args[2])?
-    Ok("OK\n")
-  } else if sub == "manifest-marshal" && n == 3 {
-    let m = parse_manifest(read_text(w, args[2])?)?
-    validate_schema(m)?
-    Ok(marshal_manifest(m))
-  } else if sub == "manifest-canonical" && n == 3 {
-    canonical_signing_payload(parse_manifest(read_text(w, args[2])?)?)
-  } else if sub == "manifest-validate" && n == 3 {
-    validate_schema(parse_manifest(read_text(w, args[2])?)?)?
-    Ok("OK\n")
-  } else if sub == "manifest-policy" && n == 9 {
-    let m = parse_manifest(read_text(w, args[2])?)?
-    let now_s = match parse_go_atoi(args[3]) { Some(v) => v, None => return Err("invalid now_secs") }
-    let wm = Watermark::{
-      high_water_version: args[4],
-      high_water_published_at: args[5],
-      revoked_key_ids: if args[6].length() == 0 { [] } else { args[6].split(",") },
-    }
-    Ok("OK|" + check_manifest_policy(m, wm, now_s, args[7] == "1", args[8] == "1")?.join(",") + "\n")
-  } else if sub == "verify-envelope" && n == 8 {
+  if sub == "verify-envelope" && n == 8 {
     let now_s = match parse_go_atoi(args[3]) {
       Some(v) => v
       None => return Err("invalid now_secs")
@@ -54,9 +31,6 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     let verified = verify_update_envelope(read_text(w, args[2])?, production_update_keys()?, wm, now_s, args[7] == "1")?
     let role = if verified.root { "root" } else { "release" }
     Ok("OK|" + verified.manifest.version + "|" + verified.key_id + "|" + role + "|" + verified.revoked_key_ids.join(",") + "\n")
-  } else if sub == "sign-envelope" && n == 5 {
-    let manifest = parse_manifest(read_text(w, args[2])?)?
-    Ok(marshal_envelope(sign_update_with_base64_key(manifest, args[3], read_text(w, args[4])?)?))
   } else if sub == "build-delta" && n == 8 {
     Ok(build_release_delta(w, args[2], args[3], args[4], args[5], args[6], args[7])?.to_tree + "\n")
   } else if sub == "apply-delta" && n == 6 {
@@ -77,9 +51,6 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     }
     pack_bundle_archive(w, args[3], args[4], format)?
     Ok("")
-  } else if sub == "win-cmdline" && n == 5 {
-    let (before, _) = split_windows_command_line(args[4])
-    Ok(build_windows_chrome_cmdline(args[2], args[3], args[4]) + "\n" + extract_user_data_dir(before, "DEFAULT") + "\n")
   } else if sub == "legacy-cleanup" && n == 7 {
     // The cleanup itself with real registry and shortcuts, minus the
     // standard-user and Program Files gates the launcher applies first.
@@ -132,35 +103,6 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
         outcome
       }
     }
-  } else if sub == "envelope-roundtrip" && n == 3 {
-    Ok(marshal_envelope(parse_envelope(read_text(w, args[2])?)?))
-  } else if sub == "state-roundtrip" && n == 4 {
-    let raw = read_text(w, args[3])?
-    match args[2] {
-      "client" => Ok(marshal_client_state(parse_client_state(raw)?))
-      "status" => Ok(marshal_update_status(parse_update_status(raw)?))
-      "pending" => Ok(marshal_pending_app_update(parse_pending_app_update(raw)?))
-      "bundle" => Ok(marshal_bundle_version(parse_bundle_version(raw)?))
-      "current" => Ok(marshal_windows_current_pointer(parse_windows_current_pointer(raw)?))
-      _ => Err("unknown state kind: " + args[2])
-    }
-  } else if sub == "state-normalize" && n == 4 {
-    Ok(normalize_update_state(args[2]) + "|" + normalize_update_layer(args[3]) + "\n")
-  } else if sub == "setup-args" && n >= 3 {
-    let argv : Array[String] = []
-    for i in 3..<n { argv.push(args[i]) }
-    let o = setup_args(argv, args[2])
-    let fields : Array[json::JsonField] = []
-    jf_b_opt(fields, "Silent", o.silent)
-    jf_b_opt(fields, "InstallPipe", o.install_pipe)
-    jf_b_opt(fields, "Uninstall", o.uninstall)
-    jf_b_opt(fields, "NoLaunch", o.no_launch)
-    jf_b_opt(fields, "NoDesktop", o.no_desktop)
-    jf_b_opt(fields, "DefaultBrowser", o.default_browser)
-    jf_b_opt(fields, "Elevated", o.elevated)
-    jf_s(fields, "InstallDir", o.install_dir)
-    jf_s(fields, "UninstDir", o.uninst_dir)
-    Ok(json::stringify(json::JsonValue::JObj(fields)))
   } else if sub == "setup-owned" && n == 3 {
     let fields : Array[json::JsonField] = []
     if setup_user_owned(w, args[2])? is Some(owned) {
@@ -170,11 +112,6 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
       jf_s_opt(fields, "active", setup_active_stage(w, args[2], owned)?.unwrap_or(""))
     }
     Ok(json::stringify(json::JsonValue::JObj(fields)))
-  } else if sub == "resolve-app" && n == 4 {
-    let r = resolve_active_app_dir(w, args[2], args[3] == "1")?
-    Ok("OK|" + r.dir + "|" + r.active + "|" + (if r.is_machine { "1" } else { "0" }) + "\n")
-  } else if sub == "resolve-updater" && n == 5 {
-    Ok(resolve_updater_exe(w, args[2], args[3], args[4] == "1") + "\n")
   } else {
     Err("unknown or invalid arguments for subcommand: " + sub)
   }
