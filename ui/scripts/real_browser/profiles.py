@@ -1650,7 +1650,7 @@ def meets_min_engine_version(version: str, min_version: tuple[int, ...] = (0, 4,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=not TRACE.enabled)
-    parser.add_argument("--suite", choices=("profiles", "sidebar", "layout", "ci"),
+    parser.add_argument("--suite", choices=("profiles", "sidebar", "layout", "ci", "extended_smoke"),
                         help="Run a single suite (or ci for all CI suites on one staged browser).")
     parser.add_argument("--tier", choices=("smoke", "full"), default="full",
                         help="CI suite tier (smoke or full; only valid with --suite ci).")
@@ -1719,6 +1719,9 @@ def main():
             verify_win_remote_dlls(browser)
         if args.suite == "ci":
             run_ci_suites(browser, override, trace_lib, tier=args.tier)
+        elif args.suite == "extended_smoke":
+            import extended_smoke
+            extended_smoke.run(browser, override, launch, until, seed_compact_spaces)
         elif args.suite == "layout":
             start = time.monotonic()
             layout_cases(browser, override)

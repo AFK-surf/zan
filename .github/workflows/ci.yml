@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      extended_smoke:
+        description: 'Run extended real-browser checks on desktop jobs (one repeat, all suites)'
+        type: boolean
+        default: false
       browser_repeats:
         description: 'Repeat count per browser suite (1-8; soak gate uses 8)'
         required: false
