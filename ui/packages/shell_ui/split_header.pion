@@ -56,6 +56,7 @@ pub struct SplitHeaderState {
   ///| The host drags the pane by the header's grip (`paneDragV1`; an older host does not, and no grip is drawn).
   pub pane_drag : Bool
   pub page_bg : Option[Int64]
+  pub drm : DrmBadgeState
 }
 
 pub fn SplitHeaderState::empty() -> SplitHeaderState {
@@ -64,6 +65,7 @@ pub fn SplitHeaderState::empty() -> SplitHeaderState {
     can_go_back: false, can_go_forward: false, loading: false, is_secure: true,
     active: true, dark: false, is_private: false, corner_radius: SPLIT_HEADER_DEFAULT_R, pane_drag: false,
     page_bg: None,
+    drm: DrmBadgeState::empty(),
   }
 }
 
@@ -71,6 +73,7 @@ pub enum SplitHeaderIntent {
   ActivatePane; GoBack; GoForward; Reload; StopLoading; CopyUrl
   FocusAddressBar(Double, Double, Double, Double)
   OpenSiteControls(Double, Double, Double, Double)
+  OpenDrmCard(Double, Double, Double, Double)
   ToggleSplitView; ClosePane
   ///| The pane is lifted by its grip, held where the pointer went down (header terms). The host follows the pointer
   ///| itself from there; it is only told how the drag ends.
@@ -84,6 +87,7 @@ pub struct SplitHeaderLayout {
   pub show_split_toggle : Bool
   pub show_copy_icon : Bool
   pub show_grip : Bool
+  pub allow_drm_pill : Bool
 }
 
 pub fn split_header_layout(active : Bool, width : Double, grip~ : Bool = false) -> SplitHeaderLayout {
@@ -97,6 +101,7 @@ pub fn split_header_layout(active : Bool, width : Double, grip~ : Bool = false) 
     show_split_toggle: active && w >= 210.0,
     show_copy_icon: w >= 180.0,
     show_grip,
+    allow_drm_pill: if active { w >= 440.0 } else { w >= 360.0 },
   }
 }
 
@@ -397,7 +402,7 @@ pub fn build_split_header(
     })
 
     let _ = bar.box(fn(mid : view::View) {
-      let _ = mid.grow(1.0).shrink(1.0).min_width(0.0).height(bar_h).row(true).lines_up(Some(view::Along::Middle)).gap(0.0).padding((SP_6, SP_0, SP_6, SP_0))
+      let _ = mid.grow(1.0).shrink(1.0).min_width(0.0).height(bar_h).row(true).lines_up(Some(view::Along::Middle)).gap(0.0).padding((SP_6, SP_0, SP_6, SP_0)).clips(true)
       let add_spacer = fn() {
         let _ = mid.box(fn(sp : view::View) {
           let _ = sp.grow(1.0).min_width(0.0).height(bar_h)
@@ -433,6 +438,29 @@ pub fn build_split_header(
             else { let ink = split_header_icon_ink(s); if copy_disabled() { lg::alpha(ink, 0.36) } else { ink } }
           })
         })
+      })
+
+      mid.show(fn() { drm_badge_visible(state.get().drm) }, at_once=true, fn(drm_slot : view::View) {
+        let _ = drm_slot.row(true).rigid().lines_up(Some(view::Along::Middle))
+        let _ = build_drm_badge(
+          drm_slot,
+          fn() { state.get().drm },
+          Some(fn(v : view::View, _by_keys : Bool) {
+            let (x, y, w, h) = v.placed_window_now()
+            emit(SplitHeaderIntent::OpenDrmCard(x, y, w, h))
+          }),
+          dark_by=dark_by,
+          ink_by=fn() {
+            let s = state.get()
+            if s.active { split_header_primary_ink(s) } else { split_header_icon_ink(s) }
+          },
+          halo_by=fn() { split_header_bg(state.get()) },
+          hover_wash_by=fn() { split_header_btn_wash(state.get(), 1.0) },
+          say_wash_by=fn() { split_header_btn_wash(state.get(), 0.7) },
+          variant=DrmBadgeVariant::Compact,
+          tab_key_by=fn() { state.get().tab_id },
+          allow_pill_by=fn() { layout_c.get().allow_drm_pill },
+        )
       })
 
       let _ = headless::button(mid, fn() { "Address Bar" }, fn(v : view::View) {

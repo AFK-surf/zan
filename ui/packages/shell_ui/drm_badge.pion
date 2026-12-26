@@ -1,0 +1,433 @@
+///| Mixed DRM Tab ("System Playback") chrome identity badge (`shell_ui/drm_badge.pion`).
+///| Shared across the four chrome locations: Sidebar address capsule, Top Toolbar,
+///| Split Header, and Collapsed Icon Rail.
+///|
+///| Five visual states from one wire struct `DrmBadgeState`:
+///| - `""`           : ordinary page / older host / remembered "never" -> 0 pixels mounted.
+///| - `"prompt"`     : outlined glyph + 6pt accent dot with paper halo.
+///| - `"activating"` : 0.68x glyph + rotating 90-deg arc ring (150ms fade-in delay, 0.9s/turn).
+///| - `"playing"`    : solid even-odd filled glyph; expands "System Playback" pill for 2.4s on transition.
+///| - `"offer"`      : outlined glyph (can re-enter after fallback/dismiss).
+
+import "dmath"
+import "headless"
+import "lg"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+pub let DRM_BADGE_WORD_HOLD_MS : Double = 2400.0
+pub let DRM_BADGE_PILL_LABEL_W : Double = 98.0
+let DRM_RING_PERIOD_MS : Double = 900.0
+let DRM_RING_DELAY_MS : Double = 150.0
+pub let DRM_WORD_ANIM_MS : Double = 220.0
+let DRM_HALF_PI : Double = 1.5707963267948966
+
+#derive(Eq)
+pub struct DrmBadgeState {
+  pub activating : Bool
+  pub in_container : Bool
+  pub backend : String
+  pub fallback_reason : String
+  pub can_reenter : Bool
+  pub remembered : String
+  pub prompt_id : Int
+  pub prompt_backend : String
+  pub prompt_url : String
+}
+
+pub fn DrmBadgeState::empty() -> DrmBadgeState {
+  DrmBadgeState::{
+    activating: false,
+    in_container: false,
+    backend: "",
+    fallback_reason: "none",
+    can_reenter: false,
+    remembered: "",
+    prompt_id: 0,
+    prompt_backend: "",
+    prompt_url: "",
+  }
+}
+
+///| Derives the badge's visual state: `""` (hidden / 0 pixels), `"prompt"`, `"activating"`, `"playing"`, or `"offer"`.
+pub fn drm_badge_visual(s : DrmBadgeState) -> String {
+  if s.prompt_id > 0 {
+    "prompt"
+  } else if s.activating {
+    "activating"
+  } else if s.in_container {
+    "playing"
+  } else if s.can_reenter && s.remembered != "never" {
+    "offer"
+  } else {
+    ""
+  }
+}
+
+pub fn drm_badge_visible(s : DrmBadgeState) -> Bool {
+  drm_badge_visual(s) != ""
+}
+
+pub fn drm_badge_label(s : DrmBadgeState) -> String {
+  let vis = drm_badge_visual(s)
+  if vis == "playing" {
+    "Using System Playback"
+  } else if vis == "activating" {
+    "Switching to System Playback"
+  } else {
+    "System Playback"
+  }
+}
+
+#derive(Eq)
+pub enum DrmBadgeVariant {
+  Standard
+  Compact
+  RailMini
+}
+
+fn drm_rrect_outline(x : Double, y : Double, w : Double, h : Double, r : Double, scale : Double) -> Array[Double] {
+  let rr = dmath::min(r, dmath::min(w * 0.5, h * 0.5))
+  let pts : Array[Double] = []
+  let steps = 6
+  let corners = [
+    (x + w - rr, y + rr, -DRM_HALF_PI, 0.0),
+    (x + w - rr, y + h - rr, 0.0, DRM_HALF_PI),
+    (x + rr, y + h - rr, DRM_HALF_PI, DRM_HALF_PI * 2.0),
+    (x + rr, y + rr, DRM_HALF_PI * 2.0, DRM_HALF_PI * 3.0),
+  ]
+  for corner in corners {
+    let (cx, cy, a0, a1) = corner
+    for i in 0..<(steps + 1) {
+      let t = i.to_double() / steps.to_double()
+      let a = a0 + (a1 - a0) * t
+      pts.push((cx + rr * dmath::cos(a)) * scale)
+      pts.push((cy + rr * dmath::sin(a)) * scale)
+    }
+  }
+  pts
+}
+
+fn drm_scale_pts(raw : Array[Double], scale : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  for p in raw {
+    out.push(p * scale)
+  }
+  out
+}
+
+///| Outlined screen + play glyph (`#sp-line` on a 24x24 viewBox), rendered in `0x01010100L` for `.tint(...)`.
+pub fn drm_glyph_line_shapes(size : Double) -> Array[paint::Shape] {
+  let scale = size / 24.0
+  let frame = drm_rrect_outline(2.9, 4.4, 18.2, 15.2, 3.6, scale)
+  let tri = drm_scale_pts([10.0, 9.25, 15.18, 12.0, 10.0, 14.75], scale)
+  let stroke_w = ui::dmax(1.0, 1.75 * scale)
+  [
+    paint::shape_of([(frame, true)], stroke=0x01010100L, width=stroke_w),
+    paint::shape_of([(tri, true)], fill=0x01010100L),
+  ]
+}
+
+///| Solid even-odd filled screen minus play cutout (`#sp-fill` on a 24x24 viewBox), tintable.
+pub fn drm_glyph_fill_shapes(size : Double) -> Array[paint::Shape] {
+  let scale = size / 24.0
+  let outer = drm_rrect_outline(2.0, 3.5, 20.0, 17.0, 4.5, scale)
+  let cutout = drm_scale_pts([9.6, 8.9, 16.1, 12.0, 9.6, 15.1], scale)
+  [paint::shape_of([(outer, true), (cutout, true)], fill=0x01010100L, even_odd=true)]
+}
+
+///| Rotating 90-degree arc ring on a 24x24 viewBox (`M12 1.5 a10.5 10.5 0 0 1 10.5 10.5`), tintable.
+pub fn drm_arc_ring_shapes(size : Double, stroke_24~ : Double = 1.75) -> Array[paint::Shape] {
+  let scale = size / 24.0
+  let pts : Array[Double] = []
+  let steps = 16
+  for i in 0..<(steps + 1) {
+    let t = i.to_double() / steps.to_double()
+    let a = -DRM_HALF_PI + DRM_HALF_PI * t
+    pts.push((12.0 + 10.5 * dmath::cos(a)) * scale)
+    pts.push((12.0 + 10.5 * dmath::sin(a)) * scale)
+  }
+  let stroke_w = ui::dmax(1.0, stroke_24 * scale)
+  [paint::shape_of([(pts, false)], stroke=0x01010100L, width=stroke_w)]
+}
+
+///| Builds the chrome identity badge for Standard (sidebar / top toolbar, 26pt),
+///| Compact (split header, 22pt matching Site Controls), or RailMini (icon rail tile bottom-left, 14pt).
+///| When `on_press` is `None` (always for `RailMini`, and for display-only surfaces), mounts a non-interactive
+///| `points(false)` view with zero focus stop so clicks pass through to the host tile/bar.
+pub fn build_drm_badge(
+  parent : view::View,
+  drm_by : () -> DrmBadgeState,
+  on_press : Option[(view::View, Bool) -> Unit],
+  dark_by~ : () -> Bool,
+  ink_by~ : () -> Int64,
+  halo_by~ : () -> Int64,
+  hover_wash_by~ : () -> Int64,
+  say_wash_by~ : () -> Int64 = fn() { shell_wash(dark_by()) },
+  open_by~ : () -> Bool = fn() { false },
+  variant~ : DrmBadgeVariant = DrmBadgeVariant::Standard,
+  tab_key_by~ : () -> String = fn() { "" },
+  allow_pill_by~ : () -> Bool = fn() { true },
+  on_saying~ : Option[(Bool) -> Unit] = None,
+) -> Unit {
+  let (box_sz, glyph_sz, ring_sz, ring_sw, dot_sz, halo_w, corner_r, can_say) = match variant {
+    DrmBadgeVariant::Standard => (26.0, 17.0, 22.0, 1.75, 6.0, 1.5, SP_8, true)
+    DrmBadgeVariant::Compact => (22.0, 14.0, 18.0, 1.75, 5.5, 1.5, SP_6, true)
+    DrmBadgeVariant::RailMini => (14.0, 10.0, 14.0, 3.0, 5.0, 1.0, 7.0, false)
+  }
+  let is_rail = variant is DrmBadgeVariant::RailMini
+  let interactive = !is_rail && on_press is Some(_)
+  let vis_c = signals::computed(fn(_prev) -> String { drm_badge_visual(drm_by()) })
+  let saying = signals::signal(false)
+  let say_seq : signals::Ref[Int] = signals::ref_new(0)
+  let prev_vis : signals::Ref[String] = signals::ref_new(signals::untracked(fn() { vis_c.get() }))
+  let prev_key : signals::Ref[String] = signals::ref_new(signals::untracked(tab_key_by))
+  let switch_guard_key : signals::Ref[String] = signals::ref_new("")
+  let switch_guard_seq : signals::Ref[Int] = signals::ref_new(0)
+  let parent_disposed : signals::Ref[Bool] = signals::ref_new(false)
+  let _ = parent.owns(fn() { parent_disposed.v = true })
+  let arm_switch_guard = fn(key : String) -> Unit {
+    switch_guard_key.v = key
+    switch_guard_seq.v += 1
+    let gseq = switch_guard_seq.v
+    let _ = ui::after(parent, 16.0, fn() {
+      if !parent_disposed.v && switch_guard_seq.v == gseq {
+        switch_guard_key.v = ""
+      }
+    })
+  }
+  let set_saying = fn(v : Bool) -> Unit {
+    if saying.untracked() != v {
+      saying.set(v)
+      match on_saying {
+        Some(cb) => cb(v)
+        None => ()
+      }
+    }
+  }
+  parent.reacts(fn() { (vis_c.get(), tab_key_by()) }, fn(pair : (String, String)) -> Unit {
+    let (cur, key) = pair
+    if cur == "" {
+      if key != prev_key.v {
+        arm_switch_guard(key)
+      }
+      prev_vis.v = ""
+      prev_key.v = key
+      say_seq.v += 1
+      set_saying(false)
+    }
+  }, at_start=false)
+
+  let build_body = fn(
+    b : view::View,
+    disposed : signals::Ref[Bool],
+    hover_t : () -> Double,
+    pressed_by : () -> Bool,
+    focus_shown_by : () -> Bool,
+  ) -> Unit {
+    let _ = b.owns(fn() {
+      disposed.v = true
+      set_saying(false)
+    })
+    // Epistemic silence: only trigger the 2.4s "System Playback" word pill on a live transition into "playing"
+    // on the same tab (`cur_key == was_key` and not within the same frame as a tab switch) when width allows it.
+    b.reacts(fn() { (vis_c.get(), tab_key_by(), allow_pill_by()) }, fn(triple : (String, String, Bool)) -> Unit {
+      let (cur, cur_key, allow_pill) = triple
+      let was = prev_vis.v
+      let was_key = prev_key.v
+      prev_vis.v = cur
+      prev_key.v = cur_key
+      if cur_key != was_key {
+        arm_switch_guard(cur_key)
+        say_seq.v += 1
+        set_saying(false)
+        return
+      }
+      if !can_say || !allow_pill {
+        say_seq.v += 1
+        set_saying(false)
+        return
+      }
+      if cur == "playing" && was != "playing" && switch_guard_key.v != cur_key {
+        say_seq.v += 1
+        let seq = say_seq.v
+        set_saying(true)
+        let _ = ui::after(b, DRM_BADGE_WORD_HOLD_MS, fn() {
+          if !disposed.v && say_seq.v == seq {
+            set_saying(false)
+          }
+        })
+      } else if cur != "playing" {
+        say_seq.v += 1
+        set_saying(false)
+      }
+    }, at_start=true)
+
+    let say_way = motion::NodeWay::new(0.0)
+    if can_say {
+      b.reacts(fn() { saying.get() && allow_pill_by() }, fn(on : Bool) -> Unit {
+        shell_go(say_way, b, if on { 1.0 } else { 0.0 }, DRM_WORD_ANIM_MS)
+      }, at_start=false)
+    }
+
+    let _ = b
+    .height(box_sz)
+    .min_width(box_sz)
+    .rigid()
+    .row(true)
+    .lines_up(Some(view::Along::Middle))
+    .radius(corner_r)
+    .ground(fn() {
+      if is_rail {
+        if dark_by() { 0x2C2C32FFL } else { 0xFFFFFFFFL }
+      } else if open_by() {
+        hover_wash_by()
+      } else if can_say && say_way.shown(b) > 0.01 {
+        shell_mix_rgba(lg::alpha(hover_wash_by(), hover_t()), say_wash_by(), say_way.shown(b))
+      } else {
+        lg::alpha(hover_wash_by(), hover_t())
+      }
+    })
+    .edge(fn() {
+      if is_rail {
+        (lg::hairline_w, if dark_by() { 0xFFFFFF33L } else { 0x00000024L })
+      } else {
+        (0.0, 0L)
+      }
+    })
+    if interactive {
+      shell_focus_ring(b, focus_shown_by, corner_r, dark_by=dark_by)
+    }
+
+    // Glyph container (fixed square, press-scaled 0.94x when interactive).
+    let _ = b.box(fn(gl : view::View) -> Unit {
+      let _ = gl.width(box_sz).height(box_sz).rigid().center().points(false)
+      if interactive {
+        shell_press(gl, pressed_by, sink=0.06)
+      }
+
+      // Screen + Play glyph (outlined for prompt/activating/offer, solid even-odd filled for playing).
+      let _ = gl.box(fn(g : view::View) -> Unit {
+        let act_way = motion::NodeWay::new(if signals::untracked(fn() { vis_c.get() == "activating" }) { 0.68 } else { 1.0 })
+        g.reacts(fn() { vis_c.get() == "activating" }, fn(act : Bool) -> Unit {
+          shell_go(act_way, g, if act { 0.68 } else { 1.0 }, 200.0)
+        }, at_start=false)
+        let _ = g
+        .width(glyph_sz)
+        .height(glyph_sz)
+        .rigid()
+        .points(false)
+        .scale(fn() { act_way.shown(g) }, about=view::Pivot::At(0.5, 0.5))
+        .shapes(fn() {
+          if vis_c.get() == "playing" {
+            drm_glyph_fill_shapes(glyph_sz)
+          } else {
+            drm_glyph_line_shapes(glyph_sz)
+          }
+        })
+        .tint(ink_by)
+      })
+
+      // Rotating 90-degree arc ring: mounted ONLY while activating so idle states stay strictly 0Hz.
+      // `ui::cycle_spin` honors `ui::reduced_motion()` natively via its default `held=true`.
+      gl.show(fn() { vis_c.get() == "activating" }, at_once=true, fn(ring_slot : view::View) -> Unit {
+        let _ = ring_slot.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).center().points(false)
+        let _ = ring_slot.box(fn(ring : view::View) -> Unit {
+          let ring_alpha = motion::NodeWay::new(0.0)
+          let ring_disposed = signals::ref_new(false)
+          let _ = ring.owns(fn() { ring_disposed.v = true })
+          let _ = ui::after(ring, DRM_RING_DELAY_MS, fn() {
+            if !ring_disposed.v {
+              shell_go(ring_alpha, ring, 1.0, 200.0)
+            }
+          })
+          let _ = ring
+          .width(ring_sz)
+          .height(ring_sz)
+          .rigid()
+          .points(false)
+          .alpha(fn() { ring_alpha.shown(ring) })
+          .shapes(drm_arc_ring_shapes(ring_sz, stroke_24=ring_sw))
+          .tint(ink_by)
+          ui::cycle_spin(ring, DRM_RING_PERIOD_MS, in_box=true)
+        })
+      })
+
+      // Accent dot with matching surface halo when a prompt is waiting.
+      gl.show(fn() { vis_c.get() == "prompt" }, at_once=true, fn(dot : view::View) -> Unit {
+        let d_top = if is_rail { -1.0 } else { 1.5 }
+        let d_right = if is_rail { -1.0 } else { 0.5 }
+        let outer = dot_sz + halo_w * 2.0
+        let _ = dot
+        .over_at((None, Some(d_top), Some(d_right), None))
+        .width(outer)
+        .height(outer)
+        .radius(outer * 0.5)
+        .center()
+        .points(false)
+        .ground(halo_by)
+        let _ = dot.box(fn(core : view::View) -> Unit {
+          let _ = core
+          .width(dot_sz)
+          .height(dot_sz)
+          .radius(dot_sz * 0.5)
+          .points(false)
+          .ground(fn() { lg::surface_for(dark_by()).accent | 0xFFL })
+        })
+      })
+    })
+
+    // Smoothly expanding "System Playback" word pill (220ms width + opacity transition, 2.4s hold).
+    if can_say {
+      b.show(fn() { allow_pill_by() && (saying.get() || say_way.shown(b) > 0.01) }, at_once=true, fn(wd : view::View) -> Unit {
+        let _ = wd
+        .width(fn() { Some(DRM_BADGE_PILL_LABEL_W * say_way.shown(b)) })
+        .rigid()
+        .row(true)
+        .lines_up(Some(view::Along::Middle))
+        .clips(true)
+        .points(false)
+        .alpha(fn() { say_way.shown(b) })
+        let _ = wd.box(fn(inner : view::View) -> Unit {
+          let _ = inner.width(DRM_BADGE_PILL_LABEL_W).rigid().row(true).lines_up(Some(view::Along::Middle)).padding((0.0, 0.0, 8.0, 0.0)).points(false)
+          let _ = <ui::Text in={inner} size={12.0} weight={500} lines={1} color_by=>{ink_by()} text="System Playback" />
+        })
+      })
+    }
+  }
+
+  parent.show(fn() { vis_c.get() != "" }, at_once=true, fn(host : view::View) -> Unit {
+    let _ = host.row(true).rigid().lines_up(Some(view::Along::Middle))
+    let disposed : signals::Ref[Bool] = signals::ref_new(false)
+    if interactive {
+      match on_press {
+        Some(press_cb) => {
+          let button = headless::button(
+            host,
+            fn() { drm_badge_label(drm_by()) },
+            fn(v : view::View) -> Unit { press_cb(v, false) },
+            fn(b : view::View, btn : headless::Button) -> Unit {
+              let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+              build_body(b, disposed, hover_t, fn() { btn.pressed() }, fn() { btn.focus_shown() })
+            },
+          )
+          button.focusable(true, keys=0).on_focused_key(fn(k) {
+            if k.mods != 0 || (k.code != ui::key_enter && k.code != ui::key_space) { return false }
+            press_cb(button, true)
+            true
+          }) |> ignore
+        }
+        None => ()
+      }
+    } else {
+      let _ = host.points(false)
+      let _ = host.box(fn(b : view::View) -> Unit {
+        let _ = b.points(false).says(fn() { Some(view::said(view::Role::Image, label=drm_badge_label(drm_by()))) })
+        build_body(b, disposed, fn() { 0.0 }, fn() { false }, fn() { false })
+      })
+    }
+  })
+}

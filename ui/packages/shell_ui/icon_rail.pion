@@ -232,6 +232,7 @@ fn rail_tile(
   paired~ : () -> Bool = fn() { false },
   letter_by? : () -> String,
   ground_by? : () -> Int64,
+  drm_by? : () -> DrmBadgeState,
 ) -> Unit {
   let _ = headless::button(
     parent,
@@ -327,6 +328,21 @@ fn rail_tile(
           )
         }, at_once=true)
       })
+      if drm_by is Some(get_drm) {
+        tile.show(fn() { drm_badge_visible(get_drm()) }, at_once=true, fn(db : view::View) -> Unit {
+          let _ = db.over_at((Some(SP_2), None, None, Some(SP_2))).points(false)
+          let _ = build_drm_badge(
+            db,
+            get_drm,
+            None,
+            dark_by=model.dark,
+            ink_by=fn() { if model.dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL } },
+            halo_by=fn() { if model.dark() { 0x2C2C32FFL } else { 0xFFFFFFFFL } },
+            hover_wash_by=fn() { shell_wash_hover(model.dark()) },
+            variant=DrmBadgeVariant::RailMini,
+          )
+        })
+      }
     },
   )
 }
@@ -360,6 +376,13 @@ fn rail_tab_tile(
     },
     ns,
     paired~,
+    drm_by?=match hooks {
+      Some(h) => match h.tab_drm {
+        Some(f) => Some(fn() { f(id) })
+        None => None
+      }
+      None => None
+    },
   )
 }
 

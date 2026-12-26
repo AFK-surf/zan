@@ -10,9 +10,12 @@
 // The words back are sent as the view tells them, which may be within the adapter's own push: the adapter posts them
 // to its event loop before they reach a delegate.
 
+import "headless"
 import "hostapi"
 import "json"
+import "motion"
 import "proto"
+import "shell_ui"
 import "signals"
 import "ui"
 import "view"
@@ -122,6 +125,12 @@ struct DrmContainer {
   /// kept for the open that is on, so anything asked for while its cookies are written is there as its view is made.
   corner : signals::Signal[Double]
   audible : signals::Signal[Bool]
+  /// Reactive opening state, generation key, target URL & optional page backdrop color driving the anti-white-flash
+  /// activating curtain (hidden 0..400ms, opaque >=400ms, slow hint >=4s, fallback button >=8s, unmounted on open/close).
+  opening : signals::Signal[Bool]
+  open_gen : signals::Signal[Int]
+  open_url : signals::Signal[String]
+  open_bg : signals::Signal[Int64]
   mut zoom : Double
   mut muted : Bool
   /// Exact `BrowserCookieId`s cached from `browser_cookies_for_url` reads, so a follow-up `deleteCookies` hands Invar
@@ -145,6 +154,10 @@ fn DrmContainer::new() -> DrmContainer {
     view: None,
     corner: signals::signal(0.0),
     audible: signals::signal(false),
+    opening: signals::signal(false),
+    open_gen: signals::signal(0),
+    open_url: signals::signal(""),
+    open_bg: signals::signal(0x0D1322FFL),
     zoom: 1.0,
     muted: false,
     cookie_ids: Map::new(),
@@ -191,6 +204,8 @@ fn DrmContainer::activated_word(self : DrmContainer, gen : Int, ok : Bool, reaso
     return
   }
   self.phase = if ok { drm_active } else { drm_ended }
+  self.opening.set(false)
+  self.open_gen.set(0)
   (self.invoke)("drmActivated", json::to_string(DrmActivatedWord::{ gen, ok, reason }))
 }
 
@@ -532,6 +547,188 @@ fn DrmContainer::mount(self : DrmContainer, at : view::View, open : DrmOpen) -> 
   )
 }
 
+let DRM_CURTAIN_DELAY_MS : Double = 400.0
+let DRM_CURTAIN_SLOW_MS : Double = 4000.0
+let DRM_CURTAIN_FALLBACK_MS : Double = 8000.0
+let DRM_CURTAIN_FADE_MS : Double = 240.0
+let DRM_CURTAIN_RING_MS : Double = 1100.0
+let DRM_CURTAIN_DEFAULT_BG : Int64 = 0x0D1322FFL
+
+fn drm_curtain_monogram(raw_url : String) -> String {
+  let (host, _) = shell_ui::shell_url_parts(raw_url.trim())
+  let src = if host.starts_with("www.") && host.length() > 4 {
+    host.slice(4, host.length())
+  } else {
+    host
+  }
+  if src.length() == 0 {
+    return "S"
+  }
+  let m = shell_ui::shell_site_monogram(src)
+  if m != "" && m != "·" { m } else { "S" }
+}
+
+fn drm_curtain_pick_ink(cands : Array[Int64], bg : Int64) -> Int64 {
+  let mut best_c = cands[0]
+  let mut best_r = -1.0
+  for c in cands {
+    let r = ui::contrast_ratio(c, bg)
+    if r >= 4.65 {
+      return c
+    }
+    if r > best_r {
+      best_c = c
+      best_r = r
+    }
+  }
+  best_c
+}
+
+fn build_drm_activating_curtain(parent : view::View, c : DrmContainer) -> Unit {
+  // Keyed by active `open_gen` so a new `open` replacing an in-flight activation always resets the 400ms/4s/8s timers.
+  parent.pick(fn() { if c.opening.get() { c.open_gen.get() } else { 0 } }, at_once=true, fn(slot : view::View, gen : Int) -> Unit {
+    if gen == 0 {
+      return
+    }
+    let veil_shown = signals::signal(false)
+    let slow_shown = signals::signal(false)
+    let fallback_shown = signals::signal(false)
+    let _ = slot.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(fn() { fallback_shown.get() })
+    let veil_alpha = motion::NodeWay::new(0.0)
+    let disposed = signals::ref_new(false)
+    let _ = slot.owns(fn() { disposed.v = true })
+    let _ = ui::after(slot, DRM_CURTAIN_DELAY_MS, fn() {
+      if !disposed.v {
+        veil_shown.set(true)
+        shell_ui::shell_go(veil_alpha, slot, 1.0, DRM_CURTAIN_FADE_MS)
+      }
+    })
+    let _ = ui::after(slot, DRM_CURTAIN_SLOW_MS, fn() {
+      if !disposed.v {
+        slow_shown.set(true)
+      }
+    })
+    let _ = ui::after(slot, DRM_CURTAIN_FALLBACK_MS, fn() {
+      if !disposed.v {
+        fallback_shown.set(true)
+      }
+    })
+
+    let bg_color = fn() -> Int64 { c.open_bg.get() }
+    let bg_is_dark = fn() -> Bool {
+      let bg = bg_color() | 0xFFL
+      ui::contrast_ratio(0xFFFFFFFFL, bg) >= ui::contrast_ratio(0x000000FFL, bg)
+    }
+    let ink_primary = fn() -> Int64 {
+      let bg = bg_color() | 0xFFL
+      if bg_is_dark() {
+        drm_curtain_pick_ink([0xE8ECF5FFL, 0xFFFFFFFFL], bg)
+      } else {
+        drm_curtain_pick_ink([0x16181DFFL, 0x000000FFL], bg)
+      }
+    }
+    let ink_secondary = fn() -> Int64 {
+      let bg = bg_color() | 0xFFL
+      if bg_is_dark() {
+        drm_curtain_pick_ink([0xA9B3C9FFL, 0xE8ECF5FFL, 0xFFFFFFFFL], bg)
+      } else {
+        drm_curtain_pick_ink([0x525866FFL, 0x16181DFFL, 0x000000FFL], bg)
+      }
+    }
+    let btn_fill = fn(hot : Bool) -> Int64 {
+      let bg = bg_color() | 0xFFL
+      let ink = ink_primary()
+      let dark = bg_is_dark()
+      let pref = if dark {
+        if hot { 0xFFFFFF26L } else { 0xFFFFFF18L }
+      } else if hot {
+        0x00000018L
+      } else {
+        0x0000000EL
+      }
+      if ui::contrast_ratio(ink, lg::over(bg, pref)) >= 4.65 {
+        return pref
+      }
+      if dark {
+        if hot { 0x00000038L } else { 0x00000024L }
+      } else if hot {
+        0xFFFFFF44L
+      } else {
+        0xFFFFFF2CL
+      }
+    }
+    let fav_bg = fn() -> Int64 { if bg_is_dark() { 0x2A3B69FFL } else { 0xDCE3F2FFL } }
+
+    slot.show(fn() { veil_shown.get() }, at_once=true, fn(curtain : view::View) -> Unit {
+      let _ = curtain
+      .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .radius(fn() { c.corner.get() })
+      .center()
+      .points(fn() { fallback_shown.get() })
+      .ground(bg_color)
+      .alpha(fn() { veil_alpha.shown(slot) })
+      .says(Some(view::said(view::Role::Status, label="Switching to System Playback")))
+
+      let _ = curtain.box(fn(col : view::View) -> Unit {
+        let _ = col.rigid().lines_up(Some(view::Along::Middle)).points(fn() { fallback_shown.get() })
+        let _ = col.box(fn(disc : view::View) -> Unit {
+          // 68pt box with 10.5/24 arc radius -> ~30pt ring radius around 32pt site monogram.
+          let _ = disc.width(68.0).height(68.0).margin((0.0, 0.0, 0.0, 14.0)).rigid().center().points(false)
+          let _ = disc.box(fn(fav : view::View) -> Unit {
+            let _ = fav.width(32.0).height(32.0).radius(8.0).rigid().center().points(false).ground(fav_bg)
+            let _ = <ui::Text in={fav} size={17.0} weight={600} lines={1} color_by=>{ink_primary()} text_by=>{drm_curtain_monogram(c.open_url.get())} />
+          })
+          let _ = disc.box(fn(ring : view::View) -> Unit {
+            let _ = ring
+            .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+            .width(68.0)
+            .height(68.0)
+            .points(false)
+            .shapes(shell_ui::drm_arc_ring_shapes(68.0, stroke_24=0.75))
+            .tint(ink_primary)
+            ui::cycle_spin(ring, DRM_CURTAIN_RING_MS, in_box=true)
+          })
+        })
+        let _ = <ui::Text in={col} size={15.0} weight={500} lines={1} color_by=>{ink_primary()} text="Switching to System Playback" />
+        col.show(fn() { slow_shown.get() }, at_once=true, fn(slow : view::View) -> Unit {
+          let slow_alpha = motion::NodeWay::new(0.0)
+          shell_ui::shell_go(slow_alpha, slow, 1.0, 300.0)
+          let _ = slow.height(20.0).margin((0.0, 4.0, 0.0, 0.0)).rigid().center().points(false)
+          .alpha(fn() { slow_alpha.shown(slow) })
+          let _ = <ui::Text in={slow} size={13.0} weight={400} lines={1} color_by=>{ink_secondary()} text="The first time takes a little longer." />
+        })
+        col.show(fn() { fallback_shown.get() }, at_once=true, fn(fb : view::View) -> Unit {
+          let fb_alpha = motion::NodeWay::new(0.0)
+          shell_ui::shell_go(fb_alpha, fb, 1.0, 240.0)
+          let _ = fb.margin((0.0, 14.0, 0.0, 0.0)).rigid().center().alpha(fn() { fb_alpha.shown(fb) })
+          let switch_payload = fn() -> String { "{\"gen\":\{gen}}" }
+          let btn = headless::button(
+            fb,
+            fn() { "Stay in Standard Mode" },
+            fn(_v : view::View) -> Unit { (c.invoke)("drmSwitchToChromium", switch_payload()) },
+            fn(b : view::View, st : headless::Button) -> Unit {
+              let _ = b
+              .height(30.0)
+              .padding((12.0, 0.0, 12.0, 0.0))
+              .rigid()
+              .center()
+              .radius(8.0)
+              .ground(fn() { btn_fill(st.hovered() || st.pressed()) })
+              .edge(fn() { (1.0, if bg_is_dark() { 0xFFFFFF2EL } else { 0x00000022L }) })
+              let _ = <ui::Text in={b} size={13.0} weight={500} lines={1} color_by=>{ink_primary()} text="Stay in Standard Mode" />
+            },
+          )
+          btn.focusable(true, keys=0).on_focused_key(fn(k) {
+            if k.mods != 0 || (k.code != ui::key_enter && k.code != ui::key_space) { return false }
+            (c.invoke)("drmSwitchToChromium", switch_payload())
+            true
+          }) |> ignore
+        })
+      })
+    })
+  })
+}
+
 /// Mounts the `kind = "drm_container"` surface: empty until an open is shown, then that open's view alone.
 /// Registers a per-window key handler to forward whitelisted browser chrome shortcuts to the host.
 fn build_drm_container_surface(root : view::View, c : DrmContainer, invoke : (String, String) -> Unit) -> Unit {
@@ -567,6 +764,7 @@ fn build_drm_container_surface(root : view::View, c : DrmContainer, invoke : (St
       None => ()
     }
   })
+  build_drm_activating_curtain(root, c)
 }
 
 fn drm_number(v : json::JsonValue, key : String) -> Double {
@@ -659,6 +857,8 @@ fn DrmContainer::close(self : DrmContainer) -> Unit {
   self.phase = drm_ended
   self.view = None
   self.audible.set(false)
+  self.opening.set(false)
+  self.open_gen.set(0)
   self.opens.clear()
   self.cookie_ids.clear()
   self.shown.set(0)
@@ -835,6 +1035,16 @@ fn DrmContainer::open(self : DrmContainer, root : json::JsonValue) -> Unit {
     persistent: jv_bool(root, "persistent", false),
     report_cookies: jv_bool(root, "reportCookies", false),
   }
+  let open_bg = match json::obj_get(root, "bg") {
+    Some(json::JsonValue::JStr(hex)) => proto::space_theme_parse_hex(hex).unwrap_or(DRM_CURTAIN_DEFAULT_BG)
+    Some(json::JsonValue::JInt(n)) if n >= 0L && n <= 0xFFFFFFL => (n << 8) | 0xFFL
+    Some(json::JsonValue::JInt(n)) if n > 0xFFFFFFL => n | 0xFFL
+    _ => DRM_CURTAIN_DEFAULT_BG
+  }
+  self.open_url.set(open.url)
+  self.open_bg.set(open_bg)
+  self.open_gen.set(gen)
+  self.opening.set(true)
   if open.partition == "" {
     // (the default partition is every other view's too: a container never shares its cookies with them)
     self.activated_word(gen, false, "no_partition")

@@ -71,6 +71,7 @@ pub struct TopToolbarState {
   pub extensions : Array[TopToolbarExtension]
   pub split_active : Bool
   pub split_count : Int
+  pub drm : DrmBadgeState
 }
 
 pub fn TopToolbarState::empty() -> TopToolbarState {
@@ -83,6 +84,7 @@ pub fn TopToolbarState::empty() -> TopToolbarState {
     paper_noise: true, is_paper: true, is_private: false, window_translucent: false,
     window_w: 0.0, window_h: 0.0, origin_x: 0.0, origin_y: 0.0,
     favicon_scope: "", extensions: [], split_active: false, split_count: 0,
+    drm: DrmBadgeState::empty(),
   }
 }
 
@@ -96,6 +98,7 @@ pub enum TopToolbarIntent {
   CopyUrl
   ToggleSplitView
   OpenSiteControls(Double, Double, Double, Double)
+  OpenDrmCard(Double, Double, Double, Double)
   ActivateExtension(String, Double, Double, Double, Double)
   OpenExtensionsMenu(Double, Double, Double, Double)
 }
@@ -117,6 +120,8 @@ pub struct TopToolbarLayout {
   pub visible_ext_count : Int
   pub overflow_ext_count : Int
   pub url_max_w : Double
+  pub show_drm_badge : Bool
+  pub allow_drm_pill : Bool
 }
 
 pub fn top_toolbar_tab_key(s : TopToolbarState) -> String {
@@ -213,12 +218,16 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   let btn_w = if compact { TOP_TOOLBAR_BTN_FACE } else { TOP_TOOLBAR_BTN_W }
   let mut gap_l = if compact { 2.0 } else { SP_6 }
   let spacer_min = if compact { 0.0 } else { SP_8 }
+  let in_split = s.split_active || s.split_count > 1
+  let has_drm = !in_split && drm_badge_visible(s.drm)
+  let drm_w = if has_drm { 26.0 } else { 0.0 }
   let core_btns_w = (left_n + 1).to_double() * btn_w
-  let avail_for_addr = inner - core_btns_w - gap_l - spacer_min
+  let avail_for_addr = inner - core_btns_w - gap_l - spacer_min - drm_w
   let show_addr = avail_for_addr >= 24.0
+  let show_drm_badge = has_drm && show_addr
   if !show_addr { gap_l = 0.0 }
   let url_min_w = if !show_addr { 0.0 } else { dmath::clamp(avail_for_addr, 24.0, 40.0) }
-  let mut rem = inner - core_btns_w - gap_l - spacer_min - TOP_TOOLBAR_URL_MIN_W
+  let mut rem = inner - core_btns_w - gap_l - spacer_min - drm_w - TOP_TOOLBAR_URL_MIN_W
   let ext_total = s.extensions.length()
   let mut show_more = false
   if ext_total > 0 && rem >= btn_w { show_more = true; rem -= btn_w }
@@ -236,13 +245,18 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   }
   let show_copy_word = show_copy && rem >= 80.0
   let right_btns = 1 + (if show_copy { 1 } else { 0 }) + (if show_split { 1 } else { 0 }) + (if show_more { 1 } else { 0 }) + visible_ext_count
-  let avail_mid = dmath::max(0.0, inner - (left_n + right_btns).to_double() * btn_w - gap_l - spacer_min)
+  let avail_mid = dmath::max(0.0, inner - (left_n + right_btns).to_double() * btn_w - gap_l - spacer_min - drm_w)
   let url_budget = if avail_mid >= TOP_TOOLBAR_URL_MIN_W + TOP_TOOLBAR_DRAG_RESERVE_W + 48.0 { avail_mid - TOP_TOOLBAR_DRAG_RESERVE_W } else { avail_mid }
-  let url_max_w = if !show_addr { 0.0 } else { dmath::clamp(url_budget, url_min_w, TOP_TOOLBAR_URL_MAX_W) }
+  let allow_drm_pill = show_drm_badge && avail_mid >= TOP_TOOLBAR_URL_MIN_W + DRM_BADGE_PILL_LABEL_W + 40.0
+  // When the 2.4s DRM pill is allowed to expand, reserve its label width in the static URL budget so the spacer
+  // absorbs the pill's smooth 220ms width transition without squeezing or re-ellipsizing the URL text mid-motion.
+  let eff_url_budget = if allow_drm_pill { dmath::min(url_budget, avail_mid - DRM_BADGE_PILL_LABEL_W) } else { url_budget }
+  let url_max_w = if !show_addr { 0.0 } else { dmath::clamp(eff_url_budget, url_min_w, TOP_TOOLBAR_URL_MAX_W) }
   TopToolbarLayout::{
     lead, trail, btn_w, gap_l, spacer_min, url_min_w, show_addr,
     show_sidebar_toggle, show_copy, show_copy_word, show_split, show_more,
     visible_ext_count, overflow_ext_count: ext_total - visible_ext_count, url_max_w,
+    show_drm_badge, allow_drm_pill,
   }
 }
 
@@ -724,7 +738,8 @@ pub fn build_top_toolbar(
   let split_s = signals::signal((s0.split_active || s0.split_count > 1, s0.split_count))
   let favicon_scope_s = signals::signal(s0.favicon_scope)
   let exts_s = signals::signal(s0.extensions)
-  let layout_inputs_s = signals::signal((s0.sidebar_visible, s0.leading_caption_inset, s0.trailing_caption_inset, s0.leading_seam_inset, s0.extensions.length()))
+  let drm_s = signals::signal(s0.drm)
+  let layout_inputs_s = signals::signal((s0.sidebar_visible, s0.leading_caption_inset, s0.trailing_caption_inset, s0.leading_seam_inset, s0.extensions.length(), s0.split_active || s0.split_count > 1, drm_badge_visible(s0.drm)))
 
   root.reacts(fn() { state.get() }, fn(s : TopToolbarState) -> Unit {
     th.sync(s)
@@ -746,7 +761,8 @@ pub fn build_top_toolbar(
     let sp = (s.split_active || s.split_count > 1, s.split_count); if split_s.untracked() != sp { split_s.set(sp) }
     if favicon_scope_s.untracked() != s.favicon_scope { favicon_scope_s.set(s.favicon_scope) }
     if exts_s.untracked() != s.extensions { exts_s.set(s.extensions) }
-    let li = (s.sidebar_visible, s.leading_caption_inset, s.trailing_caption_inset, s.leading_seam_inset, s.extensions.length())
+    if drm_s.untracked() != s.drm { drm_s.set(s.drm) }
+    let li = (s.sidebar_visible, s.leading_caption_inset, s.trailing_caption_inset, s.leading_seam_inset, s.extensions.length(), s.split_active || s.split_count > 1, drm_badge_visible(s.drm))
     if layout_inputs_s.untracked() != li { layout_inputs_s.set(li) }
   }, at_start=false)
 
@@ -755,11 +771,18 @@ pub fn build_top_toolbar(
   build_top_toolbar_ground(root, stops_s, paper_s, th.dark, paper_noise_s, grain_alpha_s, frame_geom_s, translucent=fn() { translucent_s.get() })
 
   let layout_c = signals::computed(fn(_prev) -> TopToolbarLayout {
-    let (sb_vis, lead, trail, seam, ext_len) = layout_inputs_s.get()
+    let (sb_vis, lead, trail, seam, ext_len, in_split, has_drm) = layout_inputs_s.get()
+    let probe_drm = if has_drm {
+      DrmBadgeState::{ ..DrmBadgeState::empty(), in_container: true }
+    } else {
+      DrmBadgeState::empty()
+    }
     let probe = TopToolbarState::{
       ..TopToolbarState::empty(),
       sidebar_visible: sb_vis, leading_caption_inset: lead, trailing_caption_inset: trail,
       leading_seam_inset: seam,
+      split_active: in_split,
+      drm: probe_drm,
       extensions: if ext_len == 0 { [] } else { exts_s.untracked() },
     }
     top_toolbar_layout(probe, root.window_w())
@@ -817,6 +840,31 @@ pub fn build_top_toolbar(
 
     bar.show(fn() { layout_c.get().show_addr }, at_once=true, fn(slot : view::View) -> Unit {
       let _ = slot.height(TOP_TOOLBAR_H).shrink(1.0).min_width(0.0).row(true).lines_up(Some(view::Along::Middle)).moves_window(false)
+      slot.show(fn() { layout_c.get().show_drm_badge }, at_once=true, fn(drm_slot : view::View) -> Unit {
+        let _ = drm_slot.row(true).rigid().lines_up(Some(view::Along::Middle)).moves_window(false)
+        let _ = build_drm_badge(
+          drm_slot,
+          fn() { drm_s.get() },
+          Some(fn(v : view::View, _by_keys : Bool) -> Unit {
+            let (x, y, w, h) = v.placed_window_now()
+            emit(TopToolbarIntent::OpenDrmCard(x, y, w, h))
+          }),
+          dark_by=fn() { th.bg_dark.get() },
+          ink_by=fn() { th.primary_ink.get() },
+          halo_by=fn() { stops_s.get()[0] },
+          hover_wash_by=fn() {
+            let wash = if th.is_private.get() { SHELL_PRIVATE_HOVER } else { shell_wash_hover(th.bg_dark.get()) }
+            top_toolbar_face(th, wash)
+          },
+          say_wash_by=fn() {
+            let wash = if th.is_private.get() { SHELL_PRIVATE_HOVER } else { shell_wash(th.bg_dark.get()) }
+            top_toolbar_face(th, wash)
+          },
+          variant=DrmBadgeVariant::Standard,
+          tab_key_by=fn() { tab_key_s.get() },
+          allow_pill_by=fn() { layout_c.get().allow_drm_pill },
+        )
+      })
       build_top_toolbar_address(slot, th, url_disp_s, insecure_s, url_min_w_c, url_max_w_c, addr_ref, emit)
     })
 

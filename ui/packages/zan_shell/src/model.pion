@@ -28,6 +28,7 @@ pub struct TabItem {
   pub discarded : Bool
   pub pinned_url : String
   pub essential_id : String
+  pub drm : shell_ui::DrmBadgeState
 }
 
 #derive(Eq)
@@ -360,6 +361,7 @@ pub struct SidebarSnapshot {
   pub active_site_permissions : Array[SitePermissionItem]
   pub active_pwa_state : String
   pub active_pwa_name : String
+  pub active_drm : shell_ui::DrmBadgeState
   ///| What a host with Site Info V2 says of the page's connection and installed app (site_info.pion).
   pub site_info : SiteInfo
   ///| The person's Boosts and the page's host for one (`""`: a page no Boost applies to); `boosts_known` once a host
@@ -453,6 +455,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     active_site_permissions: [],
     active_pwa_state: "none",
     active_pwa_name: "",
+    active_drm: shell_ui::DrmBadgeState::empty(),
     site_info: SiteInfo::none(),
     boosts: [],
     boosts_known: false,
@@ -522,6 +525,7 @@ pub fn TabItem::empty(id : Int) -> TabItem {
     discarded: false,
     pinned_url: "",
     essential_id: "",
+    drm: shell_ui::DrmBadgeState::empty(),
   }
 }
 
@@ -1067,6 +1071,99 @@ fn sj_parse_archived_tabs(j : SnapJson) -> Array[ArchivedTabItem] {
   out
 }
 
+fn drm_badge_state_normalize(
+  activating : Bool,
+  in_container : Bool,
+  backend : String,
+  fallback_reason : String,
+  can_reenter : Bool,
+  remembered : String,
+  prompt_id : Int,
+  prompt_backend : String,
+  prompt_url : String,
+) -> shell_ui::DrmBadgeState {
+  shell_ui::DrmBadgeState::{
+    activating,
+    in_container,
+    backend,
+    fallback_reason: if fallback_reason == "" { "none" } else { fallback_reason },
+    can_reenter,
+    remembered,
+    prompt_id: if prompt_id > 0 { prompt_id } else { 0 },
+    prompt_backend,
+    prompt_url,
+  }
+}
+
+/// Decodes a `drm` / `activeDrm` JSON object from a `JsonValue` (shared by Top Toolbar & Split Header).
+/// Missing or malformed objects return `DrmBadgeState::empty()` so older hosts render 0 pixels.
+pub fn parse_drm_state_json_val(v : json::JsonValue) -> shell_ui::DrmBadgeState {
+  guard v is json::JsonValue::JObj(_) else { return shell_ui::DrmBadgeState::empty() }
+  let (prompt_id, prompt_backend, prompt_url) = match json::obj_get(v, "prompt") {
+    Some(p) if p is json::JsonValue::JObj(_) => (
+      jv_int(p, "id", 0),
+      jv_str(p, "backend", ""),
+      jv_str(p, "url", ""),
+    )
+    _ => (0, "", "")
+  }
+  drm_badge_state_normalize(
+    jv_bool(v, "activating", false),
+    jv_bool(v, "inContainer", false),
+    jv_str(v, "backend", ""),
+    jv_str(v, "fallbackReason", "none"),
+    jv_bool(v, "canReenter", false),
+    jv_str(v, "remembered", ""),
+    prompt_id,
+    prompt_backend,
+    prompt_url,
+  )
+}
+
+fn sj_parse_drm_state(j : SnapJson) -> shell_ui::DrmBadgeState {
+  if !sj_begin_object(j) { return shell_ui::DrmBadgeState::empty() }
+  let r = j.r
+  let mut activating = false
+  let mut in_container = false
+  let mut backend = ""
+  let mut fallback_reason = "none"
+  let mut can_reenter = false
+  let mut remembered = ""
+  let mut prompt_id = 0
+  let mut prompt_backend = ""
+  let mut prompt_url = ""
+  while sj_next_key(j) {
+    if r.key_is("activating") { activating = sj_read_bool(j, false) }
+    else if r.key_is("inContainer") { in_container = sj_read_bool(j, false) }
+    else if r.key_is("backend") { backend = sj_read_str(j, "") }
+    else if r.key_is("fallbackReason") { fallback_reason = sj_read_str(j, "none") }
+    else if r.key_is("canReenter") { can_reenter = sj_read_bool(j, false) }
+    else if r.key_is("remembered") { remembered = sj_read_str(j, "") }
+    else if r.key_is("prompt") {
+      if sj_begin_object(j) {
+        while sj_next_key(j) {
+          if r.key_is("id") { prompt_id = sj_read_int(j, 0) }
+          else if r.key_is("backend") { prompt_backend = sj_read_str(j, "") }
+          else if r.key_is("url") { prompt_url = sj_read_str(j, "") }
+          else { sj_skip(j) }
+        }
+      }
+    }
+    else { sj_skip(j) }
+  }
+  drm_badge_state_normalize(
+    activating,
+    in_container,
+    backend,
+    fallback_reason,
+    can_reenter,
+    remembered,
+    prompt_id,
+    prompt_backend,
+    prompt_url,
+  )
+}
+
 fn sj_parse_tabs(j : SnapJson) -> Array[TabItem] {
   let out : Array[TabItem] = []
   if !sj_begin_array(j) { return out }
@@ -1088,6 +1185,7 @@ fn sj_parse_tabs(j : SnapJson) -> Array[TabItem] {
       let mut row_key = 0
       let mut pinned_url = ""
       let mut essential_id = ""
+      let mut drm = shell_ui::DrmBadgeState::empty()
       while sj_next_key(j) {
         if r.key_is("id") { id = sj_read_int(j, -1) }
         else if r.key_is("title") { title = sj_read_str(j, "") }
@@ -1104,9 +1202,10 @@ fn sj_parse_tabs(j : SnapJson) -> Array[TabItem] {
         else if r.key_is("rowKey") { row_key = sj_read_int(j, 0) }
         else if r.key_is("pinnedUrl") { pinned_url = sj_read_str(j, "") }
         else if r.key_is("essentialId") { essential_id = sj_read_str(j, "") }
+        else if r.key_is("drm") { drm = sj_parse_drm_state(j) }
         else { sj_skip(j) }
       }
-      out.push(TabItem::{ row_key, id, title, url, space_id, folder_id, pinned, in_split, split_id, loading, audible, muted, discarded, pinned_url, essential_id })
+      out.push(TabItem::{ row_key, id, title, url, space_id, folder_id, pinned, in_split, split_id, loading, audible, muted, discarded, pinned_url, essential_id, drm })
     }
   }
   out
@@ -1440,6 +1539,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut active_site_permissions : Array[SitePermissionItem] = []
   let mut active_pwa_state = "none"
   let mut active_pwa_name = ""
+  let mut active_drm = shell_ui::DrmBadgeState::empty()
   let mut site_info_v2 = false
   let mut active_site_security = SiteSecurity::none()
   let mut active_pwa_app_id = ""
@@ -1527,6 +1627,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       active_pwa_state = if raw == "installable" || raw == "installed" { raw } else { "none" }
     }
     else if sj_key_eq(j, "activePwaName") { active_pwa_name = sj_read_str(j, "") }
+    else if sj_key_eq(j, "activeDrm") { active_drm = sj_parse_drm_state(j) }
     else if sj_key_eq(j, "activeSiteSecurity") { active_site_security = sj_parse_site_security(j) }
     else if sj_key_eq(j, "activePwaAppId") { active_pwa_app_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "activePwaCanUninstall") { active_pwa_can_uninstall = sj_read_bool(j, false) }
@@ -1668,7 +1769,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     host_ui_action_seq, host_ui_action,
     window_id, active_profile_id, active_space_id, is_off_the_record, window_translucent, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_is_placeholder, ntp_focus_seq, active_security_level,
-    active_site_permissions, active_pwa_state, active_pwa_name, can_go_back, can_go_forward,
+    active_site_permissions, active_pwa_state, active_pwa_name, active_drm, can_go_back, can_go_forward,
     site_info: SiteInfo::{
       v2: site_info_v2, security: if site_info_v2 { active_site_security } else { SiteSecurity::none() },
       pwa_app_id: if site_info_v2 && active_pwa_state == "installed" { active_pwa_app_id } else { "" },
@@ -2256,6 +2357,7 @@ pub struct SidebarStore {
   pub active_site_permissions : signals::Signal[Array[SitePermissionItem]]
   pub active_pwa_state : signals::Signal[String]
   pub active_pwa_name : signals::Signal[String]
+  pub active_drm : signals::Signal[shell_ui::DrmBadgeState]
   ///| Site Info V2: the host's word, the site's data and the panel's confirmations (site_info.pion).
   pub site : SiteInfoState
   pub active_favorite_id : signals::Signal[String]
@@ -2701,6 +2803,7 @@ pub fn SidebarStore::new(
     active_site_permissions: signals::signal([]),
     active_pwa_state: signals::signal("none"),
     active_pwa_name: signals::signal(""),
+    active_drm: signals::signal(shell_ui::DrmBadgeState::empty()),
     site: SiteInfoState::new(),
     active_favorite_id: signals::signal(""),
     active_favorite_url: signals::signal(""),
@@ -4640,6 +4743,16 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.active_site_permissions.set(snap.active_site_permissions)
   self.active_pwa_state.set(snap.active_pwa_state)
   self.active_pwa_name.set(snap.active_pwa_name)
+  let mut next_active_drm = snap.active_drm
+  if next_active_drm == shell_ui::DrmBadgeState::empty() && snap.active_tab_id >= 0 {
+    for t in snap.tabs {
+      if t.id == snap.active_tab_id {
+        next_active_drm = t.drm
+        break
+      }
+    }
+  }
+  self.active_drm.set(next_active_drm)
   self.site.info.set(snap.site_info)
   self.active_boost_host.set(snap.active_boost_host)
   if snap.active_profile_id != self.active_profile_id.untracked() || snap.is_off_the_record != self.is_off_the_record.untracked() {
