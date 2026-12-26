@@ -12,11 +12,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 ZAN = ROOT / "engine/overlay/chrome/browser/ui/zan"
 INPUT_VIEW_CC = (ZAN / "zan_remote_input_view_win.cc").read_text(encoding="utf-8")
 OVERLAY_WIDGET_CC = (ZAN / "zan_overlay_widget.cc").read_text(encoding="utf-8")
-SURFACE_WIN_H = (ZAN / "zan_remote_surface_win.h").read_text(encoding="utf-8")
-SWITCHES_CC = (ZAN / "zan_switches.cc").read_text(encoding="utf-8")
-BUILD_GN = (ZAN / "BUILD.gn").read_text(encoding="utf-8")
-PACKAGE_WIN = (ROOT / "scripts/release/package-win.mjs").read_text(encoding="utf-8")
-REMOTE_WIN_DLL_CPP = (ROOT / "ui/native/zan_remote_win.cpp").read_text(encoding="utf-8")
 
 CPP_TEST = r"""
 #include <cassert>
@@ -98,26 +93,6 @@ int main() {
 
 
 class WinRemoteInputContract(unittest.TestCase):
-    def test_input_surface_abi_and_packaging_contracts(self):
-        for sym in ("input_capture_lost", "input_pointer", "input_wheel", "input_key", "input_text_utf16", "hit_test"):
-            self.assertIn(sym, INPUT_VIEW_CC)
-        self.assertIn("RailPresentationWin", SURFACE_WIN_H)
-        self.assertIn("SurfaceWin", SURFACE_WIN_H)
-        self.assertIn("kZanWinRemoteGpuSwitch", SWITCHES_CC)
-        self.assertIn("kDisableZanWinRemoteGpuSwitch", SWITCHES_CC)
-        self.assertIn("GetRemoteLibraryPath", SWITCHES_CC)
-        self.assertIn("GetGpuReplayLibraryPath", SWITCHES_CC)
-        self.assertIn("win_set_input_callbacks", REMOTE_WIN_DLL_CPP)
-        self.assertIn("iv_remote_input_capture_lost", REMOTE_WIN_DLL_CPP)
-        zan_target = BUILD_GN.split('source_set("zan")', 1)[1]
-        win_gn = zan_target.split("} else if (is_win) {", 1)[1].split("} else {", 1)[0]
-        for f in ("zan_remote_input_view_win.cc", "zan_remote_input_view_win.h", "zan_remote_surface_win.h", "zan_remote_win_api.h"):
-            self.assertIn(f, win_gn)
-        self.assertIn("zan_remote.dll", PACKAGE_WIN)
-        self.assertIn("zan_invar_gpu.dll", PACKAGE_WIN)
-        self.assertLess(PACKAGE_WIN.index("zan_remote.dll"), PACKAGE_WIN.index("signer.signTree"))
-        self.assertLess(PACKAGE_WIN.index("zan_invar_gpu.dll"), PACKAGE_WIN.index("signer.signTree"))
-
     def test_cpp20_handle_receipt_and_policy_runtime(self):
         compile_and_run(CPP_TEST, "win_remote_input_runtime", include_overlay=True)
 

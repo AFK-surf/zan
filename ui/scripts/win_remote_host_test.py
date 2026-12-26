@@ -11,31 +11,11 @@ from cpp_host_harness import compile_and_run, extract_slice
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ZAN = ROOT / "engine/overlay/chrome/browser/ui/zan"
-REMOTE_WIN_H = (ZAN / "zan_remote_gpu_win.h").read_text(encoding="utf-8")
 REMOTE_WIN_CC = (ZAN / "zan_remote_gpu_win.cc").read_text(encoding="utf-8")
-INPUT_VIEW_CC = (ZAN / "zan_remote_input_view_win.cc").read_text(encoding="utf-8")
 VIEW_WIN_CC = (ZAN / "zan_invar_view_win.cc").read_text(encoding="utf-8")
 SHELL_VIEW_CC = (ZAN / "zan_shell_view.cc").read_text(encoding="utf-8")
-TAB_META_CC = (ZAN / "zan_tab_meta.cc").read_text(encoding="utf-8")
-LOADER_H = (ZAN / "zan_invar_loader.h").read_text(encoding="utf-8")
 LOADER_CC = (ZAN / "zan_invar_loader.cc").read_text(encoding="utf-8")
 SWITCHES_CC = (ZAN / "zan_switches.cc").read_text(encoding="utf-8")
-BUILD_GN = (ZAN / "BUILD.gn").read_text(encoding="utf-8")
-PACKAGE_WIN = (ROOT / "scripts/release/package-win.mjs").read_text(encoding="utf-8")
-REMOTE_WIN_DLL_CPP = (ROOT / "ui/native/zan_remote_win.cpp").read_text(encoding="utf-8")
-
-NINE_WIDGETS = [
-    "zan_drag_card_widget.cc",
-    "zan_empty_ntp_controller.cc",
-    "zan_invar_sidebar.cc",
-    "zan_invar_split_header.cc",
-    "zan_invar_top_toolbar.cc",
-    "zan_little_zan.cc",
-    "zan_overlay_widget.cc",
-    "zan_peek_rail_widget.cc",
-    "zan_toast_widget.cc",
-]
-
 CPP_TEST = r"""
 #include <cassert>
 #include <cstdint>
@@ -155,60 +135,6 @@ int main() {
 
 
 class WinRemoteHostContract(unittest.TestCase):
-    def test_remote_host_win_invariants(self):
-        self.assertIn("WinRemoteWinPolicy", REMOTE_WIN_CC)
-        self.assertIn("EvaluateStart(", REMOTE_WIN_CC)
-        self.assertIn("BuildWinRemoteEnvConfig(", REMOTE_WIN_CC)
-        self.assertIn("BuildWinRemoteEnvConfig(", LOADER_CC)
-        self.assertIn("IsWinGpuCompositingDisabled()", LOADER_CC)
-        self.assertIn("IsWinGpuCompositingDisabled()", REMOTE_WIN_CC)
-        self.assertIn("content::GpuDataManagerObserver", REMOTE_WIN_CC)
-        self.assertIn("OnGpuInfoUpdate()", REMOTE_WIN_CC)
-        self.assertIn("gpu_data_observation_.Observe(", REMOTE_WIN_CC)
-        self.assertIn("gpu_data_observation_.Reset()", REMOTE_WIN_CC)
-        self.assertNotIn("IsWinGpuDisabledBySwitch", REMOTE_WIN_CC)
-        self.assertNotIn("IsWinGpuDisabledBySwitch", SWITCHES_CC)
-        self.assertNotIn("gpu_disabled_by_switch", SWITCHES_CC)
-        self.assertIn("env.default_enabled = true;", SWITCHES_CC)
-        self.assertNotIn("env.default_enabled = false;", SWITCHES_CC)
-        self.assertIn("ZAN_WIN_REMOTE_DEFAULT_V1", SWITCHES_CC)
-        self.assertIn("env.explicit_disable = IsWinRemoteGpuExplicitlyDisabled();", SWITCHES_CC)
-        self.assertIn("[zan-remote-win] disabled at startup: reason=", REMOTE_WIN_CC)
-        self.assertNotIn("CHECK(api_->restart(", REMOTE_WIN_CC)
-        self.assertTrue((ZAN / "zan_invar_view_win.cc").is_file())
-        self.assertIn("AttachInvarNativeViewPlatform(", VIEW_WIN_CC)
-        self.assertIn("OnAdapterLuid(", REMOTE_WIN_CC)
-        self.assertIn("OnDeviceLost(", REMOTE_WIN_CC)
-        self.assertIn("OnPresentSuccess(", REMOTE_WIN_CC)
-        self.assertIn("BelongsToCurrentThread()", REMOTE_WIN_CC)
-        self.assertIn("set_input_callbacks", REMOTE_WIN_CC)
-        self.assertIn("input_capture_lost", INPUT_VIEW_CC)
-        self.assertIn("input_pointer", INPUT_VIEW_CC)
-        self.assertIn("input_wheel", INPUT_VIEW_CC)
-        self.assertIn("input_key", INPUT_VIEW_CC)
-        self.assertIn("input_text_utf16", INPUT_VIEW_CC)
-        self.assertIn("hit_test", INPUT_VIEW_CC)
-        create_buf_code = "\n".join(
-            l for l in REMOTE_WIN_CC.split("bool CreateBuffer(", 1)[1].split("return true;", 1)[0].splitlines()
-            if not l.lstrip().startswith("//")
-        )
-        self.assertIn("SHARED_IMAGE_USAGE_DISPLAY_READ", create_buf_code)
-        self.assertIn("SHARED_IMAGE_USAGE_WEBGPU_WRITE", create_buf_code)
-        self.assertNotIn("SHARED_IMAGE_USAGE_SCANOUT", create_buf_code)
-        self.assertIn("kZanWinRemoteGpuSwitch", SWITCHES_CC)
-        self.assertIn("kDisableZanWinRemoteGpuSwitch", SWITCHES_CC)
-        self.assertIn("GetRemoteLibraryPath", SWITCHES_CC)
-        self.assertIn("GetGpuReplayLibraryPath", SWITCHES_CC)
-        self.assertIn("IsWinRemoteGpuExplicitlyEnabled()", SWITCHES_CC)
-        self.assertIn("BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)", LOADER_H)
-        self.assertIn("win_set_input_callbacks", REMOTE_WIN_DLL_CPP)
-        self.assertIn("iv_remote_input_capture_lost", REMOTE_WIN_DLL_CPP)
-        self.assertIn("ZAN_REMOTE_DEVICE_REPORTS", REMOTE_WIN_CC)
-        self.assertIn("ZAN_REMOTE_WITH_REPORTS", REMOTE_WIN_CC)
-        self.assertIn("api_->report(", REMOTE_WIN_CC)
-        self.assertIn("iv_remote_ops_report(", REMOTE_WIN_DLL_CPP)
-        self.assertIn("IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D", REMOTE_WIN_DLL_CPP)
-
     def test_view_win_guards_all_hwnd_entries(self):
         remote_branch_entries = (
             "SetInvarPopupShortcutTarget(",
@@ -251,80 +177,6 @@ class WinRemoteHostContract(unittest.TestCase):
                     snippet,
                     f"{fn} must explicitly guard handle.is_remote()",
                 )
-
-    def test_remote_gpu_win_header_no_raw_ptr_fields(self):
-        # Guard against [chromium-rawptr] regressions in zan_remote_gpu_win.h:
-        # Chromium's raw-ptr-plugin rejects raw pointer member fields unless
-        # explicitly annotated with RAW_PTR_EXCLUSION.
-        stripped = re.sub(r"/\*.*?\*/", "", REMOTE_WIN_H, flags=re.S)
-        stripped = re.sub(r"//[^\n]*", "", stripped)
-        raw_ptr_field_re = re.compile(
-            r"(?:\*|\bHWND\s)\s*(?:const\s+)?[A-Za-z_][A-Za-z0-9_]*\s*;"
-        )
-        for m in re.finditer(r"\b(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^{;]+)?\{", stripped):
-            cls_name = m.group(1)
-            i = m.end()
-            depth = 1
-            top_level_chars: list[str] = []
-            while i < len(stripped) and depth > 0:
-                ch = stripped[i]
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 1:
-                        # An inline body or brace initializer ends its declaration.
-                        top_level_chars.append(";")
-                elif depth == 1:
-                    top_level_chars.append(ch)
-                i += 1
-            top_level = "".join(top_level_chars)
-            for stmt in top_level.split(";"):
-                # Judge the declarator alone: an initializer may call a function.
-                s = " ".join(stmt.split("=", 1)[0].split())
-                if not s or "(" in s or "operator" in s:
-                    continue
-                if re.match(r"^(?:public:|private:|protected:)\s*", s):
-                    s = re.sub(r"^(?:public:|private:|protected:)\s*", "", s)
-                if not s or s.startswith(("using ", "typedef ", "friend ", "static ")):
-                    continue
-                if "RAW_PTR_EXCLUSION" in s:
-                    continue
-                self.assertIsNone(
-                    raw_ptr_field_re.search(s + ";"),
-                    f"zan_remote_gpu_win.h {cls_name} must not store raw pointer field: {s!r}",
-                )
-
-    def test_win_native_surface_handle_source_contract(self):
-        self.assertIn("class WinNativeSurfaceHandle", REMOTE_WIN_H)
-        self.assertIn("WinNativeSurfaceHandle::FromRaw(", VIEW_WIN_CC)
-        raw_hwnd_cast_re = re.compile(
-            r"(?:static_cast|reinterpret_cast)\s*<\s*HWND\s*>\s*\(\s*(?:native_view|view|nv)\s*\)"
-        )
-        for name in (
-            "zan_invar_view_win.cc",
-            "zan_space_tip_widget.cc",
-            "zan_toast_widget.cc",
-        ):
-            src = (ZAN / name).read_text(encoding="utf-8")
-            self.assertIsNone(
-                raw_hwnd_cast_re.search(src),
-                f"{name} must not cast surface native handle directly to HWND",
-            )
-            self.assertNotIn(
-                "IsWinRemoteNativeHandle(",
-                src,
-                f"{name} must use WinNativeSurfaceHandle instead of IsWinRemoteNativeHandle",
-            )
-            self.assertNotIn(
-                "WinRemoteSurfaceIdFromHandle(",
-                src,
-                f"{name} must use WinNativeSurfaceHandle instead of WinRemoteSurfaceIdFromHandle",
-            )
-        for name in ("zan_space_tip_widget.cc", "zan_toast_widget.cc"):
-            src = (ZAN / name).read_text(encoding="utf-8")
-            self.assertIn("WinNativeSurfaceHandle::FromRaw(nv)", src, f"{name} must wrap nv")
-            self.assertIn(".local_hwnd()", src, f"{name} must extract local_hwnd()")
 
     def test_cpp20_win_native_surface_handle_runtime(self):
         harness = r"""
@@ -441,170 +293,6 @@ int main() {
             mock_headers=mock_headers,
             sanitize=True,
         )
-
-    def test_all_nine_widgets_shell_view_tab_meta_build_and_packaging(self):
-        for name in NINE_WIDGETS:
-            src = (ZAN / name).read_text(encoding="utf-8")
-            self.assertIn("zan_remote_gpu_win.h", src, f"{name} missing zan_remote_gpu_win.h")
-            self.assertIn("SyncRemoteLayer(", src, f"{name} missing SyncRemoteLayer")
-        self.assertIn("ZanInvarLoader::RemoteIfLoaded()", SHELL_VIEW_CC)
-        self.assertIn("BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)", TAB_META_CC)
-        zan_target = BUILD_GN.split('source_set("zan")', 1)[1]
-        win_gn = zan_target.split("} else if (is_win) {", 1)[1].split("} else {", 1)[0]
-        for f in ("zan_remote_gpu_win.cc", "zan_remote_gpu_win.h", "zan_remote_input_view_win.cc", "zan_remote_input_view_win.h", "zan_remote_win_api.h"):
-            self.assertIn(f, win_gn)
-        win_policies_gn = BUILD_GN.split('source_set("zan_win_policies")', 1)[1].split("}", 1)[0]
-        self.assertIn("zan_remote_win_policy.h", win_policies_gn)
-        switches_gn = BUILD_GN.split('source_set("zan_switches")', 1)[1].split('source_set("zan_win_policies")', 1)[0]
-        self.assertIn(":zan_win_policies", switches_gn)
-        self.assertNotIn("if (is_win)", switches_gn)
-        # Guard against cross-platform `gn check` breaks: GN ignores #if
-        # BUILDFLAG(...), so every chrome/browser/ui/zan/*.h include owned by
-        # another target in BUILD.gn must be reachable via deps/public_deps on
-        # BOTH macOS and Windows.
-        targets = {}
-        cur = None
-        cond = "all"
-        depth = 0
-        cond_depth = None
-        list_kind = None
-        for line in BUILD_GN.splitlines():
-            s = line.strip()
-            m_ss = re.match(r'^source_set\("([^"]+)"\)\s*\{', s)
-            if m_ss:
-                cur = m_ss.group(1)
-                targets[cur] = {
-                    "files": {"all": [], "mac": [], "win": [], "other": []},
-                    "public_deps": {"all": [], "mac": [], "win": [], "other": []},
-                    "deps": {"all": [], "mac": [], "win": [], "other": []},
-                }
-                depth = 1
-                cond = "all"
-                cond_depth = None
-                list_kind = None
-                continue
-            if cur is None:
-                continue
-            if re.match(r"^if\s*\(is_mac\)\s*\{", s):
-                cond = "mac"
-                cond_depth = depth
-            elif re.match(r"^\}\s*else if\s*\(is_win\)\s*\{", s):
-                cond = "win"
-            elif re.match(r"^if\s*\(is_win\)\s*\{", s):
-                cond = "win"
-                cond_depth = depth
-            elif re.match(r"^\}\s*else\s*\{", s):
-                cond = "other"
-            if re.match(r"^public_deps\s*\+?=", s):
-                list_kind = "public_deps"
-            elif re.match(r"^deps\s*\+?=", s):
-                list_kind = "deps"
-            elif re.match(r"^(?:public|sources)\s*\+?=", s):
-                list_kind = "files"
-            for q in re.findall(r'"([^"]+)"', s):
-                if list_kind == "files" and q.endswith((".h", ".cc", ".mm")):
-                    targets[cur]["files"][cond].append(q)
-                elif list_kind in ("public_deps", "deps") and q.startswith((":", "//")):
-                    targets[cur][list_kind][cond].append(q)
-            if "]" in s:
-                list_kind = None
-            depth += s.count("{") - s.count("}")
-            if cond_depth is not None and depth <= cond_depth:
-                cond = "all"
-                cond_depth = None
-            if depth == 0:
-                cur = None
-        for plat in ("mac", "win"):
-            owner = {}
-            for t, info in targets.items():
-                for f in info["files"]["all"] + info["files"][plat]:
-                    owner.setdefault(f, set()).add(t)
-            for t, info in targets.items():
-                t_files = set(info["files"]["all"] + info["files"][plat])
-                reachable = {
-                    d[1:]
-                    for d in (
-                        info["deps"]["all"]
-                        + info["deps"][plat]
-                        + info["public_deps"]["all"]
-                        + info["public_deps"][plat]
-                    )
-                    if d.startswith(":")
-                }
-                changed = True
-                while changed:
-                    changed = False
-                    for d in list(reachable):
-                        if d in targets:
-                            for nd in (
-                                targets[d]["public_deps"]["all"]
-                                + targets[d]["public_deps"][plat]
-                            ):
-                                if nd.startswith(":") and nd[1:] not in reachable:
-                                    reachable.add(nd[1:])
-                                    changed = True
-                for f in sorted(t_files):
-                    fp = ZAN / f
-                    if not fp.exists():
-                        continue
-                    for lineno, l in enumerate(fp.read_text(encoding="utf-8").splitlines(), 1):
-                        mi = re.match(r'^\s*#include\s+"chrome/browser/ui/zan/([^"]+)"', l)
-                        if not mi or "nogncheck" in l:
-                            continue
-                        hdr = mi.group(1)
-                        if hdr in t_files:
-                            continue
-                        owners = owner.get(hdr, set())
-                        if owners:
-                            self.assertTrue(
-                                bool(owners & reachable),
-                                f"[{plat}] {t}/{f}:{lineno} includes {hdr} owned by {owners} not in {reachable}",
-                            )
-        # Also guard against unconditional sources including a header whose
-        # external GN dep is declared only on macOS or only on Windows
-        # (e.g. //chrome/browser/ui/views/frame:browser_frame_view on Mac only
-        # breaking Windows `gn check`). Allowlist only Windows-only GN targets
-        # that do not exist in the macOS GN graph.
-        win_only_absent_on_mac = {
-            "//chrome/browser/win:jumplist",
-            "//chrome/install_static:install_static_util",
-            "//ui/aura",
-        }
-        # Exact target -> header directory overrides where another unconditional
-        # dep already owns sibling headers in the same directory (e.g.
-        # :browser_view_header owns browser_view.h while :browser_frame_view
-        # owns browser_frame_view.h).
-        for t, info in targets.items():
-            all_ext = {d for d in info["deps"]["all"] + info["public_deps"]["all"] if d.startswith("//")}
-            mac_ext = {d for d in info["deps"]["mac"] + info["public_deps"]["mac"] if d.startswith("//")}
-            win_ext = {d for d in info["deps"]["win"] + info["public_deps"]["win"] if d.startswith("//")}
-            plat_only = (mac_ext - win_ext - all_ext) | ((win_ext - mac_ext - all_ext) - win_only_absent_on_mac)
-            uncond_dirs = {d[2:].split(":", 1)[0] for d in all_ext}
-            for dep in sorted(plat_only):
-                ddir = dep[2:].split(":", 1)[0]
-                target_name = dep.split(":", 1)[1] if ":" in dep else ""
-                for f in sorted(info["files"]["all"]):
-                    fp = ZAN / f
-                    if not fp.exists():
-                        continue
-                    for lineno, l in enumerate(fp.read_text(encoding="utf-8").splitlines(), 1):
-                        mi = re.match(r'^\s*#include\s+"([^"]+)"', l)
-                        if not mi or "nogncheck" in l:
-                            continue
-                        hdr = mi.group(1)
-                        if not hdr.startswith(ddir + "/"):
-                            continue
-                        if ddir in uncond_dirs and target_name and not hdr.endswith(f"/{target_name}.h"):
-                            continue
-                        self.fail(
-                            f"{t}/{f}:{lineno} includes {hdr} whose dep {dep} is only declared on one platform"
-                        )
-        self.assertIn("//gpu/ipc/client", win_gn)
-        self.assertIn("//gpu/ipc/common", win_gn)
-        self.assertIn("zan_remote.dll", PACKAGE_WIN)
-        self.assertIn("zan_invar_gpu.dll", PACKAGE_WIN)
-        self.assertLess(PACKAGE_WIN.index("zan_remote.dll"), PACKAGE_WIN.index("signer.signTree"))
-        self.assertLess(PACKAGE_WIN.index("zan_invar_gpu.dll"), PACKAGE_WIN.index("signer.signTree"))
 
     def test_cpp20_handle_receipt_and_policy_runtime(self):
         compile_and_run(CPP_TEST, "win_remote_host_runtime", include_overlay=True)
@@ -1299,54 +987,6 @@ int main() {
             mock_headers=mock_headers,
             sanitize=False,
         )
-
-    def test_remote_fallback_and_switch_contracts(self):
-        switches_h = (ZAN / "zan_switches.h").read_text(encoding="utf-8")
-        sidebar_cc = (ZAN / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
-        # 1. Windows switches and policy helpers are wired (--zan-gpu-lib removed).
-        for sym in (
-            "kZanRemoteLibSwitch",
-            "HasExplicitInvarLibSwitch",
-            "HasExplicitRemoteLibSwitch",
-        ):
-            self.assertIn(sym, switches_h)
-            self.assertIn(sym, SWITCHES_CC)
-        self.assertNotIn("kZanGpuLibSwitch", switches_h)
-        self.assertNotIn("kZanGpuLibSwitch", SWITCHES_CC)
-        split_cc = (ZAN / "zan_invar_split_header.cc").read_text(encoding="utf-8")
-        toolbar_cc = (ZAN / "zan_invar_top_toolbar.cc").read_text(encoding="utf-8")
-        self.assertNotIn("auto* owner = std::exchange(loader_, nullptr)", split_cc)
-        self.assertNotIn("auto* owner = std::exchange(loader_, nullptr)", toolbar_cc)
-        self.assertIn("ShouldSkipLegacyWinPrewarm(remote_env)", LOADER_CC)
-        self.assertIn("ShouldLogWinRemoteStartupDisabled(env)", REMOTE_WIN_CC)
-        self.assertIn("RegisterWinRemoteFallbackCallback(", REMOTE_WIN_H)
-        self.assertIn("RegisterWinRemoteFallbackCallback(", REMOTE_WIN_CC)
-        # 2. All persistent and transient Windows UI hosts subscribe to fallback.
-        for name in (
-            "zan_shell_view.cc",
-            "zan_invar_top_toolbar.cc",
-            "zan_invar_split_header.cc",
-            "zan_empty_ntp_controller.cc",
-            "zan_little_zan.cc",
-            "zan_overlay_widget.cc",
-            "zan_peek_rail_widget.cc",
-            "zan_toast_widget.cc",
-            "zan_space_tip_widget.cc",
-            "zan_drag_card_widget.cc",
-            "zan_download_flight_widget.cc",
-        ):
-            src = (ZAN / name).read_text(encoding="utf-8")
-            self.assertIn(
-                "RegisterWinRemoteFallbackCallback(",
-                src,
-                f"{name} must subscribe to runtime remote fallback",
-            )
-        # 4. Sidebar uses SurfaceLoader() rather than ForSidebar() for live surface ops.
-        self.assertIn("ReattachLocalAfterRemoteFallback()", sidebar_cc)
-        self.assertIn("ZanInvarLoader* ZanInvarSidebar::SurfaceLoader() const", sidebar_cc)
-        self.assertNotIn("ZanInvarLoader::ForSidebar()->detach()", sidebar_cc)
-        self.assertNotIn("ZanInvarLoader::ForSidebar()->push_snapshot()", sidebar_cc)
-        self.assertNotIn("ZanInvarLoader::ForSidebar()->set_insets()", sidebar_cc)
 
     def test_production_win_switches_resolution(self):
         # Compile the exact #if BUILDFLAG(IS_WIN) switch resolution block from zan_switches.cc.

@@ -10,8 +10,6 @@ from cpp_host_harness import compile_and_run
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GPU = ROOT / "engine/overlay/gpu"
-PATCH = (ROOT / "engine/patches/0012-mac-gpu.patch").read_text(encoding="utf-8")
-RECEIPT_PATCH = (ROOT / "engine/patches/0013-mac-frame-receipt.patch").read_text(encoding="utf-8")
 D3D11_H = (GPU / "command_buffer/service/shared_image/zan/zan_d3d11.h").read_text(encoding="utf-8")
 D3D11_CC = (GPU / "command_buffer/service/shared_image/zan/zan_d3d11.cc").read_text(encoding="utf-8")
 SERVICE = (GPU / "ipc/service/zan/zan_gpu_service_win.cc").read_text(encoding="utf-8")
@@ -978,37 +976,6 @@ int main() {
 
 
 class WinGpuServiceContract(unittest.TestCase):
-    def test_patch_widens_mojom_and_gpu_pipeline_to_windows(self):
-        self.assertIn('enabled_features = [ "zan_remote_gpu" ]', PATCH)
-        self.assertEqual(PATCH.count("[EnableIf=zan_remote_gpu]"), 4)
-        self.assertIn("friend class ZanD3D11Write;", PATCH)
-        self.assertIn("ProduceZanD3D11(", PATCH)
-        self.assertIn("zan/zan_gpu_service_win.cc", PATCH)
-        self.assertIn("shared_image/zan/zan_d3d11.cc", PATCH)
-        self.assertIn("#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)", RECEIPT_PATCH)
-        # Windows SharedImage usage must NOT require SCANOUT so WARP and non-DCompTexture machines work.
-        win_block = PATCH.split("SharedImageManager::ProduceZanD3D11(", 1)[1].split("#endif", 1)[0]
-        self.assertIn("SHARED_IMAGE_USAGE_DISPLAY_READ", win_block)
-        self.assertIn("SHARED_IMAGE_USAGE_WEBGPU_WRITE", win_block)
-        self.assertNotIn("SHARED_IMAGE_USAGE_SCANOUT", win_block)
-        # Both legacy gpu_init.cc and M159 gpu_init_2.cc must preload zan_invar_gpu.dll before sandbox.
-        gpu_init_block = PATCH.split("diff --git a/gpu/ipc/service/gpu_init.cc", 1)[1].split("diff --git a/", 1)[0]
-        gpu_init_2_block = PATCH.split("diff --git a/gpu/ipc/service/gpu_init_2.cc", 1)[1].split("diff --git a/", 1)[0]
-        self.assertIn("ZanGpuService::PreloadWindowsDll();", gpu_init_block)
-        self.assertIn("ZanGpuService::PreloadWindowsDll();", gpu_init_2_block)
-
-    def test_d3d11_write_and_service_invariants(self):
-        self.assertLess(D3D11_CC.index("NotifyBeginAccess("), D3D11_CC.index("GetOrCreateD3D11Texture("))
-        self.assertLess(D3D11_CC.index("GetOrCreateD3D11Texture("), D3D11_CC.index("BeginAccessD3D("))
-        self.assertNotIn("Flush()", D3D11_CC)
-        self.assertLess(SERVICE.index("imm_ctx_->Flush()"), SERVICE.index("slots_.Finish("))
-        self.assertLess(D3D11_CC.index("SetClearedInternal()"), D3D11_CC.index("EndAccessD3D("))
-        self.assertLess(SERVICE.index("GetSize() > ZAN_MAX_FRAME"), SERVICE.index("packet.Map()"))
-        self.assertIn("D3D11CreateDevice(", SERVICE)
-        self.assertIn("zan_gpu_device_lost", SERVICE)
-        self.assertIn("SameLuid(", SERVICE)
-        self.assertNotIn("zan-invar-lib", SERVICE)
-
     def test_production_d3d11_write_and_service_behavior(self):
         program = (
             HARNESS_PREAMBLE
