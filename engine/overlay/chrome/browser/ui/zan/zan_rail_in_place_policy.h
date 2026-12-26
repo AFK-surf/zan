@@ -20,6 +20,10 @@ namespace zan {
 // over the 400 ms worst-case reversal while still failing open well ahead of
 // UI's 1000 ms guard if a `sidebarMotionSettled` message is dropped.
 inline constexpr int kRailPinFallbackTimeoutMs = 550;
+// Short fail-open timeout (ms) while holding the webpage at the expanded inset
+// during `kUnpinningPending` waiting for UI's `sidebarMotionSettled("docking")`
+// after the first opaque card frame commits.
+inline constexpr int kRailUnpinReadyTimeoutMs = 120;
 
 // Extra horizontal surface margin (DIP) reserved ONLY on the page-facing side
 // for the floating/animating card's drop shadow: `y`, height, top, bottom, and
@@ -70,12 +74,15 @@ constexpr bool ShouldAcceptSetSidebarSide(bool host_enabled,
   return host_enabled && IsSidebarSideName(side_name);
 }
 
-// Four `sidebarPresentation` values reported by UI in `sidebarMotionSettled`.
+// Five `sidebarPresentation` values reported by UI in `sidebarMotionSettled`
+// (four resting presentations plus `"docking"` once the first opaque unpin
+// frame has committed to the compositor layer).
 enum class RailMotionPresentation {
   kRail,
   kFloating,
   kPinned,
   kHidden,
+  kDocking,
 };
 
 // Unified in-place motion state machine (single UI clock; Chromium sidebar
@@ -84,13 +91,19 @@ enum class RailMotionPresentation {
 // - kPinningPending: pin started; surface is at full card width (x=0), snapshot
 //   reports `pinned`, page stays at collapsed inset until UI reports `pinned`
 //   or the fail-open fallback fires.
-// - kCollapsingToRail: unpin or hover-exit started; snapshot immediately
-//   reports `rail` and page switches immediately to collapsed inset, while the
-//   surface stays at full card width (x=0) until UI reports `rail`/`hidden` or
-//   the fail-open fallback fires, then shrinks back to 52 DIP.
+// - kUnpinningPending: unpin started; snapshot reports `rail` with
+//   `sidebarDocking=true` and surface expands by `shadowRoom` (+40 DIP), while
+//   page stays at the exact settled expanded inset (including the 8 DIP resting
+//   gap) until UI reports `docking` or the 120 ms fail-open timeout fires,
+//   preventing frame-1 transparent bleed.
+// - kCollapsingToRail: unpin handshake completed (or hover-exit started);
+//   snapshot reports `rail` and page is at collapsed inset, while the surface
+//   stays at full card width + `shadowRoom` until UI reports `rail`/`hidden` or
+//   the 550 ms fail-open fallback fires, then shrinks back to 52 DIP.
 enum class RailInPlaceMotionState {
   kIdle,
   kPinningPending,
+  kUnpinningPending,
   kCollapsingToRail,
 };
 
@@ -103,6 +116,7 @@ enum class RailInPlaceMotionEvent {
   kUiSettledFloating,
   kUiSettledPinned,
   kUiSettledHidden,
+  kUiSettledDocking,
   kFallbackTimeout,
   kDisabled,
 };
@@ -255,6 +269,9 @@ ParseSidebarMotionSettledPresentation(std::string_view presentation) {
   if (presentation == "hidden") {
     return RailMotionPresentation::kHidden;
   }
+  if (presentation == "docking") {
+    return RailMotionPresentation::kDocking;
+  }
   return std::nullopt;
 }
 
@@ -269,26 +286,33 @@ constexpr RailInPlaceMotionEvent RailMotionEventFromSettled(
       return RailInPlaceMotionEvent::kUiSettledPinned;
     case RailMotionPresentation::kHidden:
       return RailInPlaceMotionEvent::kUiSettledHidden;
+    case RailMotionPresentation::kDocking:
+      return RailInPlaceMotionEvent::kUiSettledDocking;
   }
   return RailInPlaceMotionEvent::kUiSettledRail;
 }
 
 // Pure state transition for in-place pin / unpin / hover timing:
 // - `kStartPin` enters `kPinningPending` (page holds 52 DIP until `pinned` or
-//   fallback). Even on rapid unpin -> re-pin before `rail` arrives, this holds
-//   52 DIP on frame 1.
-// - `kStartUnpin` / `kEndHover` enters `kCollapsingToRail` (surface stays at
-//   full card width while UI animates back to 52 DIP; page is already at 52).
-// - `kStartHover` cancels any pending collapse (`kCollapsingToRail -> kIdle`)
-//   but preserves `kPinningPending` so a hover event cannot prematurely resize
-//   web contents while a pin is awaiting settle.
+//   550 ms fallback). Even on rapid unpin -> re-pin before `rail` arrives, this
+//   holds 52 DIP on frame 1.
+// - `kStartUnpin` enters `kUnpinningPending` (surface expands by `shadowRoom`
+//   while page holds the exact settled expanded inset until `docking` or 120 ms
+//   fail-open hands off to `kCollapsingToRail`).
+// - `kEndHover` enters `kCollapsingToRail` directly (surface stays at full card
+//   width + `shadowRoom` while UI animates back to 52 DIP; page is already 52).
+// - `kStartHover` cancels any pending unpin/collapse (`kUnpinningPending` or
+//   `kCollapsingToRail -> kIdle`) while preserving `kPinningPending` so a hover
+//   event cannot prematurely resize web contents while a pin is awaiting settle.
+// - `kUiSettledDocking` ONLY hands off `kUnpinningPending -> kCollapsingToRail`
+//   (ignored in every other state so late `docking` never breaks a pin).
 // - `kUiSettledPinned` ONLY completes `kPinningPending -> kIdle`.
-// - `kUiSettledFloating` NEVER completes `kPinningPending` or
-//   `kCollapsingToRail` (settling a hover right around clicking Pin cannot
-//   prematurely resize the web page).
-// - `kUiSettledRail` / `kUiSettledHidden` ONLY completes
+// - `kUiSettledFloating` NEVER completes any pending state (settling a hover
+//   right around clicking Pin/Unpin cannot prematurely resize the web page).
+// - `kUiSettledRail` / `kUiSettledHidden` completes `kUnpinningPending` and
 //   `kCollapsingToRail -> kIdle` (late `rail` never breaks `kPinningPending`).
-// - `kFallbackTimeout` fail-opens either pending state back to `kIdle`.
+// - `kFallbackTimeout` fail-opens `kUnpinningPending -> kCollapsingToRail` (arm
+//   550 ms collapse timer) and `kPinningPending` / `kCollapsingToRail -> kIdle`.
 constexpr bool ShouldStartRailMotionFallbackTimer(
     RailInPlaceMotionEvent event) {
   return event == RailInPlaceMotionEvent::kStartPin ||
@@ -301,6 +325,34 @@ enum class RailMotionTimerAction {
   kStart,
   kStop,
 };
+
+struct RailMotionTimerDecision {
+  RailMotionTimerAction action = RailMotionTimerAction::kNone;
+  int timeout_ms = 0;
+};
+
+constexpr RailMotionTimerDecision ResolveRailMotionTimerDecision(
+    RailInPlaceMotionState prev_state,
+    RailInPlaceMotionState next_state,
+    RailInPlaceMotionEvent effective_event) {
+  if (next_state == RailInPlaceMotionState::kIdle) {
+    return {RailMotionTimerAction::kStop, 0};
+  }
+  if (next_state == RailInPlaceMotionState::kUnpinningPending &&
+      effective_event == RailInPlaceMotionEvent::kStartUnpin) {
+    return {RailMotionTimerAction::kStart, kRailUnpinReadyTimeoutMs};
+  }
+  if (next_state == RailInPlaceMotionState::kPinningPending &&
+      effective_event == RailInPlaceMotionEvent::kStartPin) {
+    return {RailMotionTimerAction::kStart, kRailPinFallbackTimeoutMs};
+  }
+  if (next_state == RailInPlaceMotionState::kCollapsingToRail &&
+      (effective_event == RailInPlaceMotionEvent::kEndHover ||
+       prev_state == RailInPlaceMotionState::kUnpinningPending)) {
+    return {RailMotionTimerAction::kStart, kRailPinFallbackTimeoutMs};
+  }
+  return {RailMotionTimerAction::kNone, 0};
+}
 
 constexpr RailMotionTimerAction ResolveRailMotionTimerAction(
     RailInPlaceMotionState next_state,
@@ -373,15 +425,27 @@ constexpr bool IsDockedGapEligibleForLayout(bool is_expanded_settled,
 }
 
 // Whether the docked expanded sidebar is settled for claiming the 8 DIP frame
-// gap from MultiContentsView. Under rail-in-place, must stay false while
-// `kPinningPending` so the webpage does not shift left by 8 DIP before UI
-// settles and moves the page to the pinned inset.
+// gap from MultiContentsView. Under rail-in-place:
+// - Must stay false while `kPinningPending` so the webpage does not shift left
+//   by 8 DIP before UI settles and moves the page to the pinned inset.
+// - Must stay true while `kUnpinningPending` (even though Chromium's
+//   `collapsed_state` has already flipped to `kCollapsed`) so `zan_claimed_gap`
+//   stays identical to the settled pinned state and the webpage holds its exact
+//   248 DIP inset with zero 8 DIP jump until `docking` or the 120 ms fail-open
+//   transitions to `kCollapsingToRail`.
 constexpr bool IsRailInPlaceExpandedSettled(
     bool rail_in_place_active,
     bool is_expanded,
     bool has_chromium_motion,
     RailInPlaceMotionState motion_state) {
-  if (!is_expanded || has_chromium_motion) {
+  if (has_chromium_motion) {
+    return false;
+  }
+  if (rail_in_place_active &&
+      motion_state == RailInPlaceMotionState::kUnpinningPending) {
+    return true;
+  }
+  if (!is_expanded) {
     return false;
   }
   return !rail_in_place_active || motion_state == RailInPlaceMotionState::kIdle;
@@ -463,6 +527,7 @@ constexpr RailInPlaceMotionState StepRailInPlaceMotionState(
     case RailInPlaceMotionEvent::kStartPin:
       return RailInPlaceMotionState::kPinningPending;
     case RailInPlaceMotionEvent::kStartUnpin:
+      return RailInPlaceMotionState::kUnpinningPending;
     case RailInPlaceMotionEvent::kEndHover:
       return RailInPlaceMotionState::kCollapsingToRail;
     case RailInPlaceMotionEvent::kStartHover:
@@ -470,15 +535,23 @@ constexpr RailInPlaceMotionState StepRailInPlaceMotionState(
                  ? current
                  : RailInPlaceMotionState::kIdle;
     case RailInPlaceMotionEvent::kDisabled:
-    case RailInPlaceMotionEvent::kFallbackTimeout:
       return RailInPlaceMotionState::kIdle;
+    case RailInPlaceMotionEvent::kFallbackTimeout:
+      return current == RailInPlaceMotionState::kUnpinningPending
+                 ? RailInPlaceMotionState::kCollapsingToRail
+                 : RailInPlaceMotionState::kIdle;
     case RailInPlaceMotionEvent::kUiSettledPinned:
       return current == RailInPlaceMotionState::kPinningPending
                  ? RailInPlaceMotionState::kIdle
                  : current;
+    case RailInPlaceMotionEvent::kUiSettledDocking:
+      return current == RailInPlaceMotionState::kUnpinningPending
+                 ? RailInPlaceMotionState::kCollapsingToRail
+                 : current;
     case RailInPlaceMotionEvent::kUiSettledRail:
     case RailInPlaceMotionEvent::kUiSettledHidden:
-      return current == RailInPlaceMotionState::kCollapsingToRail
+      return (current == RailInPlaceMotionState::kCollapsingToRail ||
+              current == RailInPlaceMotionState::kUnpinningPending)
                  ? RailInPlaceMotionState::kIdle
                  : current;
     case RailInPlaceMotionEvent::kUiSettledFloating:
@@ -764,9 +837,10 @@ constexpr int ComputeSidebarResizeTargetWidthDip(bool right_side_active,
 
 // Horizontal inset applied to web contents:
 // - Inactive: unchanged from main.
-// - Active: holds collapsed inset (52 DIP) while collapsed, hovering, unpinning,
-//   or `kPinningPending`; switches once to expanded inset when pinned and
-//   settled (`!is_collapsed && motion_state == kIdle`).
+// - Active: holds expanded inset while settled pinned (`!is_collapsed &&
+//   kIdle`) AND while `kUnpinningPending` (waiting for UI's opaque `docking`
+//   frame or 120 ms fail-open); holds collapsed inset (52 DIP) while
+//   collapsed, hovering, `kCollapsingToRail`, or `kPinningPending`.
 constexpr int ComputeRailInPlacePageInsetDip(
     bool rail_in_place_active,
     int default_page_inset_dip,
@@ -776,6 +850,9 @@ constexpr int ComputeRailInPlacePageInsetDip(
     RailInPlaceMotionState motion_state) {
   if (!rail_in_place_active) {
     return default_page_inset_dip;
+  }
+  if (motion_state == RailInPlaceMotionState::kUnpinningPending) {
+    return expanded_inset_dip;
   }
   if (is_collapsed || motion_state == RailInPlaceMotionState::kPinningPending) {
     return collapsed_inset_dip;
