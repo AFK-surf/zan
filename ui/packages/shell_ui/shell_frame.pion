@@ -8269,6 +8269,7 @@ fn build_sidebar_to_foot(
     .alpha(view::Live::By(shown))
     .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 0.85 + 0.15 * shown() } }), about=view::Pivot::At(0.5, 0.5))
     .offset(view::Live::By(fn() { (SP_0, if ui::reduced_motion() { SP_0 } else { SP_6 * (1.0 - shown()) }) }))
+    .presses(view::Live::By(wanted))
     // (disabled while not wanted: on its way out it takes no press, Enter nor Space, nor the keyboard's focus)
     let _ = headless::button(lane, fn() { "Scroll to Bottom" }, fn(_e) -> Unit { place.to_end(glide=true) }, disabled=fn() { !wanted() }, fn(b : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
