@@ -1155,6 +1155,170 @@ class DesktopTest(unittest.TestCase):
                         f"ui/scripts/real_browser/profiles.py --suite ci --tier {tier} "
                         "--ui ui/out/libzan_remote.dylib --trace-ui ui/out/trace/libzan_remote.dylib")
 
+    def test_verify_artifact_prefetch_empty_trace_args_bash32_safe(self):
+        def strip_shell_comments(script):
+            out = []
+            for line in script.splitlines():
+                in_single = False
+                in_double = False
+                escaped = False
+                cut = len(line)
+                for idx, ch in enumerate(line):
+                    if escaped:
+                        escaped = False
+                        continue
+                    if ch == "\\" and not in_single:
+                        escaped = True
+                        continue
+                    if ch == "'" and not in_double:
+                        in_single = not in_single
+                    elif ch == '"' and not in_single:
+                        in_double = not in_double
+                    elif ch == "#" and not in_single and not in_double:
+                        if idx == 0 or line[idx - 1] in " \t":
+                            cut = idx
+                            break
+                out.append(line[:cut])
+            return "\n".join(out)
+
+        def assert_bash32_guarded_array(script, name, ctx):
+            code = strip_shell_comments(script)
+            guarded = r'(?<!")' + re.escape(f'${{{name}[@]+"${{{name}[@]}}"}}') + r'(?!")'
+            self.assertGreaterEqual(
+                len(re.findall(guarded, code)),
+                1,
+                f"{ctx}: expected Bash 3.2 guarded ${{{name}[@]+\"${{{name}[@]}}\"}}",
+            )
+            remainder = re.sub(guarded, "", code)
+            self.assertNotRegex(
+                remainder,
+                rf"\$\{{{name}\[@\]",
+                f"{ctx}: unguarded ${{{name}[@]}} fails on macOS Bash 3.2 under set -u or breaks word splitting",
+            )
+
+        workflow = (Path(__file__).resolve().parents[1] / "workflows/browser-desktops.yml").read_text()
+        desktop, soak = workflow.split("\n  desktop:\n", 1)[1].split("\n  soak:\n", 1)
+        soak = soak.split("\n  budget:\n", 1)[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Checkout repository `targets` loop in desktop job.
+            checkout_script = workflow_script(desktop, "Checkout repository")
+            assert_bash32_guarded_array(checkout_script, "targets", "desktop/Checkout repository")
+
+            for_lines = [
+                line.strip()
+                for line in strip_shell_comments(checkout_script).splitlines()
+                if re.search(r"\bfor\s+tgt\s+in\b", line)
+            ]
+            self.assertEqual(len(for_lines), 1, f"expected 1 targets loop, got {for_lines}")
+            loop_header = for_lines[0]
+            loop_out = Path(tmp, "targets_loop.bin")
+            for label, init_expr, want_items in (
+                ("empty", "targets=()", []),
+                ("with_spaces", 'targets=("first with space" "second with space")', [b"first with space", b"second with space"]),
+            ):
+                with self.subTest(site="checkout_targets_loop", case=label):
+                    loop_out.write_bytes(b"")
+                    snippet = (
+                        "set -euo pipefail\n"
+                        f"{init_expr}\n"
+                        f"{loop_header}\n"
+                        f'  printf "%s\\0" "$tgt" >> "{loop_out}"\n'
+                        "done\n"
+                    )
+                    res = subprocess.run(["bash", "-e", "-c", snippet], capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    raw = loop_out.read_bytes()
+                    got = raw.split(b"\0")[:-1] if raw else []
+                    self.assertEqual(got, want_items)
+
+            # Full Checkout repository step with space-containing GITHUB_REF.
+            fetch_log = Path(tmp, "git_fetch.bin")
+            sha = "0123456789abcdef0123456789abcdef01234567"
+            git_stub = (
+                "git() {\n"
+                '  local args=("$@")\n'
+                '  local i=0\n'
+                '  while (( i < ${#args[@]} )); do\n'
+                '    case "${args[$i]}" in\n'
+                '      -C|-c) i=$((i + 2)) ;;\n'
+                '      *) break ;;\n'
+                '    esac\n'
+                '  done\n'
+                '  case "${args[$i]:-}" in\n'
+                '    remote) return 0 ;;\n'
+                '    fetch) printf "%s\\0" "${args[${#args[@]}-1]}" >> "' + str(fetch_log) + '" ;;\n'
+                '    rev-parse) printf "%s\\n" "' + sha + '" ;;\n'
+                '  esac\n'
+                "}\n"
+            )
+            fetch_log.write_bytes(b"")
+            res = subprocess.run(
+                ["bash", "-e", "-c", git_stub + checkout_script],
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "GITHUB_WORKSPACE": tmp,
+                    "GITHUB_SHA": sha,
+                    "GITHUB_REF": "refs/pull/42 with space/merge",
+                    "ZAN_CO_EVENT": "pull_request",
+                    "GITHUB_REPOSITORY": "AFK-surf/zan",
+                    "GH_TOKEN": "tok",
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                fetch_log.read_bytes().split(b"\0")[:-1],
+                [b"+refs/pull/42 with space/merge:refs/remotes/origin/ci-head"],
+            )
+
+            # 2) Verify artifact `trace_args` in both desktop and soak jobs.
+            step_name = "Verify artifact ${{ inputs.artifact_id }} sha256:${{ inputs.digest }}"
+            argv_file = Path(tmp, "argv.bin")
+            py_stub = f'python() {{ printf "%s\\0" "$@" > "{argv_file}"; }}\n'
+            for job_name, body in (("desktop", desktop), ("soak", soak)):
+                script = workflow_script(body, step_name)
+                assert_bash32_guarded_array(script, "trace_args", f"{job_name}/Verify artifact")
+
+                for trace_id, trace_digest, want_tail in (
+                    ("", "", []),
+                    ("32", "cafebabe", ["32", "cafebabe"]),
+                    ("32 with space", "digest with space", ["32 with space", "digest with space"]),
+                ):
+                    with self.subTest(job=job_name, trace_id=trace_id):
+                        argv_file.write_bytes(b"")
+                        res = subprocess.run(
+                            ["bash", "-e", "-c", py_stub + script],
+                            capture_output=True,
+                            text=True,
+                            env={
+                                "PATH": "/usr/bin:/bin",
+                                "RUNNER_OS": "macOS",
+                                "ZAN_VERSION": "",
+                                "SUITES": "profiles" if not trace_id else "all",
+                                "PLATFORM": "darwin-arm64",
+                                "ART_ID": "31",
+                                "DIGEST": "deadbeef",
+                                "TRACE_ID": trace_id,
+                                "TRACE_DIGEST": trace_digest,
+                            },
+                        )
+                        self.assertEqual(res.returncode, 0, res.stderr)
+                        got = argv_file.read_bytes().split(b"\0")[:-1]
+                        want = [
+                            s.encode()
+                            for s in (
+                                ".github/scripts/browser_desktops.py",
+                                "prefetch",
+                                "darwin-arm64",
+                                "31",
+                                "deadbeef",
+                                *want_tail,
+                            )
+                        ]
+                        self.assertEqual(got, want)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

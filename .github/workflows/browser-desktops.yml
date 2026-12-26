@@ -102,7 +102,7 @@ jobs:
           fetched=""
           last_err=""
           for attempt in 1 2 3; do
-            for tgt in "${targets[@]}"; do
+            for tgt in ${targets[@]+"${targets[@]}"}; do
               if GIT_CONFIG_COUNT=1 \
                  GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
                  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
@@ -185,7 +185,7 @@ jobs:
             if [[ -n "$TRACE_ID" ]]; then
               trace_args=("$TRACE_ID" "$TRACE_DIGEST")
             fi
-            python .github/scripts/browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST" "${trace_args[@]}"
+            python .github/scripts/browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST" ${trace_args[@]+"${trace_args[@]}"}
           fi
       - name: Save preinstalled pip site-packages (main only)
         if: inputs.version == '' && github.ref == 'refs/heads/main' && steps.pip_cache.outputs.cache-hit != 'true' && steps.verify_artifact.outputs.save_pip_site == '1'
@@ -404,7 +404,7 @@ jobs:
           if [[ -n "$TRACE_ID" ]]; then
             trace_args=("$TRACE_ID" "$TRACE_DIGEST")
           fi
-          python .github/scripts/browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST" "${trace_args[@]}"
+          python .github/scripts/browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST" ${trace_args[@]+"${trace_args[@]}"}
       - name: Save preinstalled pip site-packages (main only)
         if: github.ref == 'refs/heads/main' && steps.pip_cache.outputs.cache-hit != 'true' && steps.verify_artifact.outputs.save_pip_site == '1'
         uses: actions/cache/save@v4
