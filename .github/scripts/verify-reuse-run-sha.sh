@@ -121,16 +121,17 @@ fi
 # Fail-closed check: refuse reusing artifacts from RUN_SHA if critical release execution
 # surfaces changed between RUN_SHA and TARGET_SHA (HEAD).
 if [[ "${RUN_SHA}" != "${TARGET_SHA}" ]]; then
-  extract_pion_rev() {
+  extract_env_var() {
     local rev="$1"
     local file="$2"
+    local key="$3"
     local content
     if ! content="$(git -C "${REPO_DIR}" show "${rev}:${file}" 2>/dev/null)"; then
       printf ''
       return 0
     fi
-    # Match shell `source` semantics: last non-comment PION_REV= assignment wins.
-    printf '%s\n' "${content}" | awk '/^[[:space:]]*PION_REV=/{line=$0; sub(/^[[:space:]]*PION_REV=/, "", line); gsub(/[[:space:]\r]/, "", line); val=line} END{printf "%s", val}'
+    # Match shell `source` semantics: last non-comment KEY= assignment wins.
+    printf '%s\n' "${content}" | awk -v key="${key}" '$0 ~ "^[[:space:]]*" key "=" {line=$0; sub("^[[:space:]]*" key "=", "", line); gsub(/[[:space:]\r]/, "", line); val=line} END{printf "%s", val}'
   }
 
   DIFF_PATHS_FILE="$(mktemp)"
@@ -153,7 +154,10 @@ if [[ "${RUN_SHA}" != "${TARGET_SHA}" ]]; then
       scripts/release/r2-s3.mjs|\
       scripts/release/win-pion-build.mjs|\
       updater/*|\
+      ui/packages/*|\
+      installer/*|\
       CHANGELOG.md|\
+      site/public/changelog/*|\
       .github/scripts/verify-reuse-run-sha.sh|\
       .github/scripts/fetch-prebuilt-pion.sh|\
       .github/actions/setup-linux-pion|\
@@ -161,11 +165,13 @@ if [[ "${RUN_SHA}" != "${TARGET_SHA}" ]]; then
         BLOCKED_CHANGES+=("${changed_path}")
         ;;
       ui/deps.env)
-        old_pion_rev="$(extract_pion_rev "${RUN_SHA}" "${changed_path}")"
-        new_pion_rev="$(extract_pion_rev "${TARGET_SHA}" "${changed_path}")"
-        if [[ "${old_pion_rev}" != "${new_pion_rev}" ]]; then
-          BLOCKED_CHANGES+=("${changed_path}:PION_REV(${old_pion_rev:-missing}->${new_pion_rev:-missing})")
-        fi
+        for dep_key in PION_REV INVAR_REV; do
+          old_dep_rev="$(extract_env_var "${RUN_SHA}" "${changed_path}" "${dep_key}")"
+          new_dep_rev="$(extract_env_var "${TARGET_SHA}" "${changed_path}" "${dep_key}")"
+          if [[ "${old_dep_rev}" != "${new_dep_rev}" ]]; then
+            BLOCKED_CHANGES+=("${changed_path}:${dep_key}(${old_dep_rev:-missing}->${new_dep_rev:-missing})")
+          fi
+        done
         ;;
     esac
   done < "${DIFF_PATHS_FILE}"
