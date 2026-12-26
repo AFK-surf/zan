@@ -24,14 +24,24 @@ pub let RAIL_PITCH : Double = 36.0
 pub let RAIL_FACE : Double = 32.0
 ///| The icons' column: the pinned rows' own (8pt edge, 9.5pt lead), so pinning moves an ordinary row only up or down.
 pub let RAIL_ICON_X : Double = 17.5
-pub let RAIL_TITLE_X : Double = 43.5
+pub let RAIL_ICON_CENTER : Double = RAIL_ICON_X + SP_16 / 2.0
+pub let RAIL_TITLE_X : Double = RAIL_ICON_X + SP_16 + SP_10
 pub let RAIL_TOP : Double = 12.0
 pub let RAIL_SEP_H : Double = 12.0
 ///| A capsule's rim round its tiles: 4pt on all four sides (2 here and 2 in each tile's own band).
 pub let RAIL_CAP_PAD : Double = 2.0
 pub let RAIL_CAP_R : Double = 12.0
 pub let RAIL_FOOT_PAD : Double = 12.0
-pub let RAIL_FOOT_DROP : Double = 8.0
+
+pub fn rail_icon_lead(w : Double) -> Double { RAIL_ICON_CENTER - w / 2.0 }
+pub fn rail_split_row_h(in_cap : Bool) -> Double { 2.0 * RAIL_PITCH + (if in_cap { SP_0 } else { 2.0 * RAIL_CAP_PAD }) }
+pub fn shell_rail_pads(at : RailPlace, trailing : Double) -> (Double, Double) { if (at.right)() { (trailing, SP_8) } else { (SP_8, trailing) } }
+pub fn shell_rail_hh_pads(at : RailPlace) -> (Double, Double) {
+  if (at.mode)() == RailMode::HiddenHover {
+    let d = SHELL_FLYOUT_TRAILING_INSET - SHELL_DOCKED_TRAILING_INSET
+    if (at.right)() { (d, SP_0) } else { (SP_0, d) }
+  } else { (SP_0, SP_0) }
+}
 
 pub let MO_RAIL_OPEN_MS : Double = 160.0
 pub let MO_RAIL_CLOSE_MS : Double = 110.0
@@ -40,15 +50,19 @@ pub let MO_RAIL_OPEN_FAR_MS : Double = 180.0
 pub let MO_RAIL_CLOSE_FAR_MS : Double = 140.0
 pub let MO_RAIL_PIN_MS : Double = 240.0
 pub let MO_RAIL_UNPIN_MS : Double = 180.0
+///| Fail-open timeout for a narrow surface that never widens to match the requested expanded mode.
+pub let RAIL_GUARD_FAIL_OPEN_MS : Double = 1000.0
 
 pub let RAIL_CAP_NONE : Int = 0
 pub let RAIL_CAP_TOP : Int = 1
 pub let RAIL_CAP_MID : Int = 2
 pub let RAIL_CAP_BOT : Int = 4
 
-pub fn rail_ramp(t : Double, from : Double, to : Double) -> Double {
-  dmath::clamp((t - from) / (to - from), 0.0, 1.0)
-}
+pub fn rail_ramp(t : Double, from : Double, to : Double) -> Double { dmath::clamp((t - from) / (to - from), 0.0, 1.0) }
+pub fn rail_reveal_e(at : RailPlace, n : view::View) -> Double { rail_ramp(at.e.shown(n), 0.1, 0.7) }
+pub fn rail_unpin_fade(at : RailPlace, n : view::View) -> Double { 1.0 - rail_ramp(at.p.shown(n), 0.0, 0.25) }
+pub fn rail_pin_chrome_fade(at : RailPlace, n : view::View) -> Double { rail_ramp(at.p.shown(n), 0.5, 1.0) }
+pub fn rail_cap_fade(at : RailPlace, n : view::View) -> Double { 1.0 - rail_ramp(at.p.shown(n), 0.0, 0.6) }
 
 ///| Where the sidebar is: the resting rail, its hover card, pinned beside the page, or away.
 #derive(Eq)
@@ -124,11 +138,13 @@ pub fn rail_motion_spec(
 ///| Scroll action issued atomically inside `view::transition`:
 ///| - `Top`: `Scroll::put(0.0)` to reveal `head`
 ///| - `Bring(key, off)`: `ListPlace::bring(key, offset=off, glide=false)` when anchoring below `head`
+///| - `BringInView(key)`: `ListPlace::bring_in_view(key, prefer_top=true, glide=false)` on unpin
 ///| - `Put(pos)`: `Scroll::put(pos)` to restore pre-jump scroll on mid-flight reversal (Proposal C)
 #derive(Eq)
 pub enum RailScrollCmd {
   Top
   Bring(String, Double)
+  BringInView(String)
   Put(Double)
 }
 
@@ -140,7 +156,6 @@ pub fn rail_choose_anchor(
   head_h : Double,
   vp_top : Double,
   vp_bot : Double,
-  active_row_h~ : Double = RAIL_PITCH,
   restore_scroll~ : Option[Double] = None,
 ) -> RailScrollCmd {
   if restore_scroll is Some(saved) {
@@ -174,9 +189,7 @@ pub fn rail_choose_anchor(
     if active_key == "" {
       return RailScrollCmd::Top
     }
-    // `ListPlace::bring` computes `clamp(actual_item_top - off, 0, max_scroll)` after layout:
-    // if `active_key` fits within `[0, vp_h]` it automatically lands at `0`, otherwise at the viewport bottom.
-    RailScrollCmd::Bring(active_key, dmath::max(0.0, (vp_bot - vp_top) - active_row_h))
+    RailScrollCmd::BringInView(active_key)
   }
 }
 
@@ -250,12 +263,11 @@ pub struct RailPlace {
   ///| Active `motion::Moves` instance installed by `build_sidebar_contents` (shared by `zan_shell` Now Playing).
   pub moves : signals::Ref[Option[motion::Moves]]
   pub on_settled : (RailMode) -> Unit
-  ///| The single sidebar list's `Scroll`.
   pub pin_list : view::Scroll
-  ///| Cached open-folder capsule slice roles for the current list keys.
-  pub folder_caps : signals::Ref[Map[String, Int]]
   ///| Bumped once per layout topology flip so `scrolls_reused` refreshes measured row heights (allocated only with `RailPlace`).
   pub heights_ver : signals::Signal[Int]
+  pub guard_waiting : signals::Signal[Bool]
+  pub guard_bypass : signals::Signal[Bool]
   ///| Hook installed by the single-tree sidebar so a topology flip runs one `view::transition` together with
   ///| `heights_version` + scroll anchor (or mid-flight reversal `restore_scroll`).
   pub on_layout_flip : signals::Ref[(Bool, Bool, Option[Double], () -> Unit) -> Unit]
@@ -279,6 +291,8 @@ pub fn RailPlace::new(
   let hidden = signals::signal(now == RailMode::Hidden)
   let open = signals::signal(now == RailMode::Hover)
   let ends_free = signals::signal(now != RailMode::Rail && now != RailMode::Hidden)
+  let guard_waiting = signals::signal(false)
+  let guard_bypass = signals::signal(false)
   // Low-frequency subtree mode broadcasts (flip once on user mode change, never per animation frame).
   pinned_layout.set_broadcast(true)
   rail_narrow.set_broadcast(true)
@@ -287,6 +301,8 @@ pub fn RailPlace::new(
   hidden.set_broadcast(true)
   open.set_broadcast(true)
   ends_free.set_broadcast(true)
+  guard_waiting.set_broadcast(true)
+  guard_bypass.set_broadcast(true)
   RailPlace::{
     on,
     mode,
@@ -308,8 +324,9 @@ pub fn RailPlace::new(
     inner_phase: signals::signal((0, now, false, false)),
     moves: signals::ref_new(None),
     pin_list: view::Scroll::new(),
-    folder_caps: signals::ref_new(Map::new()),
     heights_ver: signals::signal(0),
+    guard_waiting,
+    guard_bypass,
     on_layout_flip: signals::ref_new(fn(_to_pin, _topo, _restore, apply) { view::transition(apply) }),
   }
 }
@@ -319,12 +336,10 @@ pub fn RailPlace::shown_w(self : RailPlace, n : view::View) -> Double {
   RAIL_W + ((self.width)() - RAIL_W) * self.e.shown(n)
 }
 
-///| The sidebar root's ground as drawn: the card, anchored to the window edge so surface width changes
-///| (`shadowRoom` 0 <-> 40) never shift the card in window coordinates regardless of snapshot/resize arrival order.
-pub fn RailPlace::shape(self : RailPlace, n : view::View) -> view::GroundShape {
+fn RailPlace::shape_in(self : RailPlace, n : view::View, clamp_w : Bool) -> view::GroundShape {
   let _ = n.laid_size_told()
   let w = n.laid_size().0
-  let cw = dmath::min(w, self.shown_w(n))
+  let cw = if clamp_w { dmath::min(w, self.shown_w(n)) } else { self.shown_w(n) }
   let away = (1.0 - self.v.shown(n)) * ((self.width)() + (self.room)())
   let mir = (self.right)()
   let r = SP_12 * self.f.shown(n)
@@ -338,27 +353,8 @@ pub fn RailPlace::shape(self : RailPlace, n : view::View) -> view::GroundShape {
   }
 }
 
-///| The outer clipping shell's drawn shape relative to its own layout box (`side.width = 52pt <-> expandedWidth`).
-///| Combined with `clips(true)` + `bounds_input(true)`, `Rail <-> Hover` switches layout width once and animates only
-///| `ground_drawn` (`laid == 0` on every animated frame) while resting 52pt blocks outside hits naturally.
-pub fn RailPlace::shell_shape(self : RailPlace, side : view::View) -> view::GroundShape {
-  let _ = side.laid_size_told()
-  let sw = side.laid_size().0
-  let room = (self.room)()
-  let full_w = (self.width)()
-  let cw = self.shown_w(side)
-  let away = (1.0 - self.v.shown(side)) * (full_w + room)
-  let mir = (self.right)()
-  let r = SP_12 * self.f.shown(side)
-  let corners = Some(if mir { (r, 0.0, 0.0, r) } else { (0.0, r, r, 0.0) })
-  view::GroundShape::{
-    dx: if mir { sw - cw + away } else { 0.0 - away },
-    dy: 0.0,
-    dw: cw - sw,
-    dh: 0.0,
-    corners,
-  }
-}
+pub fn RailPlace::shape(self : RailPlace, n : view::View) -> view::GroundShape { self.shape_in(n, true) }
+pub fn RailPlace::shell_shape(self : RailPlace, side : view::View) -> view::GroundShape { self.shape_in(side, false) }
 
 ///| Horizontal compositor offset of the fixed-width inner content inside `side`: slides off screen on `Hidden`, and on
 ///| the right edge carries the entire icon column with the card's moving left edge (`~192pt` glide with zero per-row
@@ -408,27 +404,47 @@ pub fn RailPlace::follow(self : RailPlace, root : view::View) -> Unit {
   let was = signals::ref_new(signals::untracked(self.mode))
   let was_on = signals::ref_new(signals::untracked(self.on))
   let flight_origin : signals::Ref[Option[(RailMode, Double)]] = signals::ref_new(None)
-  // Do not flip layout out of a narrow resting surface (`Rail`/`Hidden` on a 52pt surface) until the host's
-  // resize has laid out `root` at card width: keeps same-frame, split-frame (`pre_layout`), and resize-first
-  // arrival orders free of frame-1 jumps on both left and right sides.
-  let eff_mode = fn() -> RailMode {
+  let guard_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let guard_gen : signals::Ref[Int] = signals::ref_new(0)
+  let guard_target : signals::Ref[Option[RailMode]] = signals::ref_new(None)
+  let cancel_guard_timer = fn() -> Unit {
+    (guard_cancel.v)()
+    guard_cancel.v = fn() { () }
+    guard_gen.v += 1
+    guard_target.v = None
+  }
+  let _ = root.owns(cancel_guard_timer)
+  let eff_state = fn() -> (Bool, RailMode, RailMode, Bool, Bool) {
     let on = (self.on)()
     let m = (self.mode)()
-    if !on || m == RailMode::Rail || m == RailMode::Hidden {
-      return m
-    }
-    let sw = match root.laid_size_told() {
-      Some((w, _)) => w
-      None => root.laid_size().0
-    }
-    if sw > 0.0 && sw < (self.width)() - 1.0 {
-      was.v
-    } else {
-      m
-    }
+    let bypass = self.guard_bypass.get()
+    if !on || m == RailMode::Rail || m == RailMode::Hidden { return (on, m, m, false, bypass) }
+    let sw = match root.laid_size_told() { Some((w, _)) => w; None => root.laid_size().0 }
+    let too_narrow = sw > 0.0 && sw < (self.width)() - 1.0
+    if too_narrow && !bypass { (on, was.v, m, true, false) } else { (on, m, m, false, bypass && !too_narrow) }
   }
-  root.reacts(fn() { ((self.on)(), eff_mode()) }, fn(now : (Bool, RailMode)) -> Unit {
-    let (on, m) = now
+  root.reacts(eff_state, fn(now : (Bool, RailMode, RailMode, Bool, Bool)) -> Unit {
+    let (on, m, raw_m, blocked, clear_bypass) = now
+    if self.guard_waiting.untracked() != blocked { self.guard_waiting.set(blocked) }
+    if clear_bypass { self.guard_bypass.set(false) }
+    if blocked {
+      if guard_target.v != Some(raw_m) {
+        cancel_guard_timer()
+        let g = guard_gen.v
+        guard_target.v = Some(raw_m)
+        guard_cancel.v = root.at_moment(root.cause_at() + RAIL_GUARD_FAIL_OPEN_MS, fn() {
+          if guard_gen.v != g { return }
+          guard_cancel.v = fn() { () }
+          guard_target.v = None
+          if self.guard_waiting.untracked() {
+            self.guard_bypass.set(true)
+          }
+        })
+      }
+      return
+    }
+    if guard_target.v is Some(_) { cancel_guard_timer() }
+    if m == was.v && on == was_on.v { return }
     let from = was.v
     let jumps = !on || !was_on.v
     was.v = m
@@ -463,24 +479,30 @@ pub fn RailPlace::follow(self : RailPlace, root : view::View) -> Unit {
         (self.on_settled)(m)
       }
     }
-    let snap_inner = fn() -> Unit {
+    let snap_inner = fn(run_flip : Bool) -> Unit {
+      let topo_flip = self.pinned_layout.untracked() != want_pin
       let next_seq = self.inner_phase.untracked().0 + 1
-      view::transition(fn() {
-        if self.pinned_layout.untracked() != want_pin {
+      let apply = fn() -> Unit {
+        if topo_flip {
           self.pinned_layout.set(want_pin)
         }
         if self.rail_narrow.untracked() != want_narrow {
           self.rail_narrow.set(want_narrow)
         }
         self.inner_phase.set((next_seq, m, false, true))
-      })
+      }
+      if run_flip && topo_flip {
+        (self.on_layout_flip.v)(want_pin, true, None, apply)
+      } else {
+        view::transition(apply)
+      }
     }
     if jumps || ui::reduced_motion() {
       self.e.put(e)
       self.p.put(p)
       self.v.put(v)
       self.f.put(f)
-      snap_inner()
+      snap_inner(!jumps && on)
       settle()
       return
     }
@@ -510,7 +532,7 @@ pub fn RailPlace::follow(self : RailPlace, root : view::View) -> Unit {
     if self.v.value_at(at_ms) <= 0.0 {
       self.e.put(e)
       self.p.put(p)
-      snap_inner()
+      snap_inner(true)
     } else {
       let topo_flip = self.pinned_layout.untracked() != want_pin
       let narrow_flip = self.rail_narrow.untracked() != want_narrow
@@ -585,20 +607,22 @@ pub fn shell_rail_audio_badge(
   parent : view::View,
   dark : () -> Bool,
   muted : () -> Bool,
-  alpha : () -> Double,
+  alpha~ : Option[() -> Double] = None,
+  over_at~ : Option[view::Live[(Option[Double], Option[Double], Option[Double], Option[Double])]] = None,
   left~ : Double = SP_8,
   top~ : Double = SP_8,
+  at_once~ : Bool = true,
 ) -> Unit {
   let _ = parent
-  .over_at(view::Live::Is((Some(left), Some(top), None, None)))
+  .over_at(over_at.unwrap_or(view::Live::Is((Some(left), Some(top), None, None))))
   .width(view::Live::Is(Some(14.0)))
   .height(view::Live::Is(Some(14.0)))
   .radius(view::Live::Is(7.0))
   .center()
   .points(view::Live::Is(false))
-  .alpha(view::Live::By(alpha))
   .ground(view::Live::By(fn() { if dark() { 0x2C2C32FFL } else { 0xFFFFFFFFL } }))
   .edge(view::Live::By(fn() { (lg::hairline_w, if dark() { 0xFFFFFF30L } else { 0x0000001CL }) }))
+  if alpha is Some(a) { let _ = parent.alpha(view::Live::By(a)) }
   parent.pick(muted, fn(ms : view::View, is_muted : Bool) -> Unit {
     let _ = shell_icon(
       ms,
@@ -606,7 +630,7 @@ pub fn shell_rail_audio_badge(
       size=IC_XS,
       color_by=fn() { if dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL } },
     )
-  }, at_once=true)
+  }, at_once~)
 }
 
 ///| Returns `Live::Is(pinned_val)` when `rail_at` is `None` (literal mainline path), or a layout-switched `Live::By`.
@@ -677,15 +701,17 @@ pub fn shell_rail_wash_box(
   }
 }
 
-///| Attaches `moves_with` and the hover-reveal alpha fade to a row's title container when `rail_at` is active.
-pub fn shell_rail_title_fade(
-  tw : view::View,
-  rail_at : Option[(RailPlace, motion::Moves)],
-) -> Unit {
+///| Attaches optional `moves_with` and the hover-reveal alpha fade to a row's title container when `rail_at` is active.
+pub fn shell_rail_title_fade(tw : view::View, rail_at : Option[(RailPlace, motion::Moves)], moves~ : Bool = true) -> Unit {
   if rail_at is Some((at, m)) {
-    m.moves_with(tw)
-    let _ = tw.alpha(view::Live::By(fn() { rail_ramp(at.e.shown(tw), 0.1, 0.7) })).points(view::Live::Is(false))
+    if moves { m.moves_with(tw) }
+    let _ = tw.alpha(view::Live::By(fn() { rail_reveal_e(at, tw) })).points(view::Live::Is(false))
   }
+}
+
+///| Whether a row's trailing close action is unlocked in the current rail state.
+pub fn rail_row_ends_ok(rail_at : Option[(RailPlace, motion::Moves)]) -> Bool {
+  match rail_at { Some((at, _)) if !at.pinned_layout.get() => at.open.get() && at.ends_free.get(); _ => true }
 }
 
 ///| Outer clipping shell (`52pt <-> expandedWidth`) + fixed-width sliding inner container for the single-tree rail.
