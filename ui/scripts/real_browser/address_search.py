@@ -308,19 +308,35 @@ def check_search(browser, until, provider):
                 ).get("result", {}).get("value") is True,
                 browser.proc,
             )
+            from tabs import settled_tab_rows
+            settled_tab_rows(browser, until, (title, "TabFocusTarget"), pinned=False)
             browser.click(title, control_type="Button")
             until("switched back to search result via sidebar click", page_has_focus, browser.proc)
+            settled_tab_rows(browser, until, (title, "TabFocusTarget"), pinned=False)
             browser.click("TabFocusTarget", control_type="Button")
-            until(
-                "input_tab focused after sidebar tab click",
-                lambda: browser.cdp(
-                    "Runtime.evaluate",
-                    session=input_session,
-                    expression="document.hasFocus()",
-                    returnByValue=True,
-                ).get("result", {}).get("value") is True,
-                browser.proc,
-            )
+            try:
+                until(
+                    "input_tab focused after sidebar tab click",
+                    lambda: browser.cdp(
+                        "Runtime.evaluate",
+                        session=input_session,
+                        expression="document.hasFocus()",
+                        returnByValue=True,
+                    ).get("result", {}).get("value") is True,
+                    browser.proc,
+                )
+            except RuntimeError:
+                try:
+                    diag = browser.cdp(
+                        "Runtime.evaluate",
+                        session=input_session,
+                        expression="({vis: document.visibilityState, focus: document.hasFocus(), active: document.activeElement && document.activeElement.id})",
+                        returnByValue=True,
+                    ).get("result", {}).get("value")
+                except Exception as diag_err:
+                    diag = repr(diag_err)
+                print(f"[address_search] input_tab focus timeout diag={diag}", flush=True)
+                raise
             _type_page_text(browser, "zanfocus")
             until(
                 "typed text entered page input immediately after sidebar tab switch",

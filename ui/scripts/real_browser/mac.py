@@ -204,7 +204,7 @@ class DesktopInput:
         self.mouse(position, Q.kCGMouseButtonRight,
                    Q.kCGEventMouseMoved, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp)
 
-    def drag(self, start, end, *, steps=8):
+    def drag(self, start, end, *, steps=8, sleep=time.sleep):
         self.require_own_point(start)
         self.require_own_point(end)
         def send(kind, pos):
@@ -212,11 +212,13 @@ class DesktopInput:
             Q.CGEventPost(Q.kCGHIDEventTap, event)
         began = frame_intervals.boundary()
         send(Q.kCGEventMouseMoved, start)
+        sleep(.025)
         send(Q.kCGEventLeftMouseDown, start)
         try:
             for i in range(1, steps + 1):
-                time.sleep(.025)
+                sleep(.025)
                 send(Q.kCGEventLeftMouseDragged, tuple(a + (b - a) * i / steps for a, b in zip(start, end)))
+            sleep(.025)
         finally:
             send(Q.kCGEventLeftMouseUp, end)
         return began

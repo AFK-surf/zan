@@ -93,8 +93,22 @@ def send_click(user32, point, button, last, clock=time.monotonic, sleep=time.sle
         physical = "right" if button == "left" else "left"
     if not user32.SetCursorPos(x, y):
         raise RuntimeError("SetCursorPos failed")
-    if user32.SendInput(2, mouse_inputs(MOUSE_FLAGS[physical]), sizeof(INPUT)) != 2:
+    sleep(0.015)
+    down_flag, up_flag = MOUSE_FLAGS[physical]
+    if user32.SendInput(1, mouse_inputs((down_flag,)), sizeof(INPUT)) != 1:
         raise RuntimeError("SendInput did not inject the click")
+    released = False
+    try:
+        sleep(0.015)
+        if user32.SendInput(1, mouse_inputs((up_flag,)), sizeof(INPUT)) != 1:
+            raise RuntimeError("SendInput did not inject the click")
+        released = True
+    finally:
+        if not released:
+            try:
+                user32.SendInput(1, mouse_inputs((up_flag,)), sizeof(INPUT))
+            except Exception:
+                pass
     return clock(), button, x, y
 
 
