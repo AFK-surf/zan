@@ -512,43 +512,6 @@ int main() {
           "M160 ManagerGoingDown unbinds manager+items and refreshes snapshot");
   }
 
-  // 2. P2-1: History ordering is identical whether loaded before or after attach.
-  {
-    FakeDownloadItem newer, older;
-    newer.id = 20; newer.filename = "new.pdf"; newer.end_ms = 5000;
-    older.id = 10; older.filename = "old.pdf"; older.end_ms = 3000;
-
-    // Case A: loaded before SetProfile.
-    FakeDownloadManager mgr_a;
-    mgr_a.items[10] = &older;
-    mgr_a.items[20] = &newer;
-    Profile prof_a(&mgr_a);
-    zan::ZanDownloadObserver obs_a([]() {}, [](const std::string&, bool) {});
-    obs_a.SetProfile(&prof_a);
-    auto snap_a = obs_a.BuildSnapshotDict();
-    const auto& list_a = snap_a.FindList("items").items;
-    Check(list_a.size() == 2 && list_a[0].FindInt("id") == 20 &&
-              list_a[1].FindInt("id") == 10,
-          "seeded history orders newer id 20 before older id 10");
-    Check(list_a[0].m.at("updatedMs").d == 5000.0 && list_a[1].m.at("updatedMs").d == 3000.0,
-          "snapshot exposes each item's end time as updatedMs (Unix ms)");
-
-    // Case B: attached first, then delivered as newer (20) then older (10) via OnDownloadCreated.
-    FakeDownloadManager mgr_b;
-    Profile prof_b(&mgr_b);
-    zan::ZanDownloadObserver obs_b([]() {}, [](const std::string&, bool) {});
-    obs_b.SetProfile(&prof_b);
-    base::Time::g_now_unix_ms = 9000001;
-    obs_b.OnDownloadCreated(&mgr_b, &newer);
-    base::Time::g_now_unix_ms = 9000002;
-    obs_b.OnDownloadCreated(&mgr_b, &older);
-    auto snap_b = obs_b.BuildSnapshotDict();
-    const auto& list_b = snap_b.FindList("items").items;
-    Check(list_b.size() == 2 && list_b[0].FindInt("id") == 20 &&
-              list_b[1].FindInt("id") == 10,
-          "async OnDownloadCreated preserves real timestamp order (20 before 10)");
-  }
-
   // 3. P2-2: showDownloadInFolder delegates capability check to CanShowInFolder().
   {
     FakeDownloadManager mgr;

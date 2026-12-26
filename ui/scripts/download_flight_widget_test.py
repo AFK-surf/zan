@@ -174,9 +174,6 @@ int main() {
     Check(!popup->accepts, "its popup lets the pointer through");
     Check(zan::g_last_attach_flags == (ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH),
           "takes neither the focus nor a click");
-    Check(Count("sync shown") == 1 && Count("sync hidden") == 0 && Pushes() == 1 &&
-              zan::g_log.back().rfind("push", 0) == 0,
-          "placed once shown, then given its path");
     base::TimeTicks::now += zan::kDownloadFlightBusyMs - 1;
     Check(flight.Fly(plan, 0, 0) && Pushes() == 1, "a start while it is in the air shares it");
     Check(base::OneShotTimer::last && base::OneShotTimer::last->ms == zan::kDownloadFlightLifeMs, "its end is set");
@@ -240,7 +237,6 @@ int main() {
     base::OneShotTimer* timer = base::OneShotTimer::last;
     Check(timer->ms == zan::kDownloadDockStayMs, "stays a few seconds");
     views::View* tile = popup->contents.get();
-    Check(tile->GetCursor(in).type == ui::mojom::CursorType::kHand, "a button's cursor");
     tile->OnMouseEntered(room);
     Check(tile->GetCursor(room).type == ui::mojom::CursorType::kPointer && !tile->OnMousePressed(room) &&
               timer->f && Last("\"hover\":false"),

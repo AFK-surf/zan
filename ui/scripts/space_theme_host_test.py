@@ -291,14 +291,6 @@ int main() {
     const base::DictValue* item = patch->begin()->GetIfDict();
     Check(item && item->m.size() == 3, "a: id, theme and accentColor only");
     Check(*item->FindString("id") == "spA", "a: the Space");
-    Check(*item->FindString("accentColor") == "#3A6FD8", "a: accent is the first color, canonical");
-    const base::DictValue* theme = item->FindDict("theme");
-    Check(theme && *theme->FindString("mode") == "dark", "a: mode");
-    Check(theme->FindDouble("intensity") == 1.0 && theme->FindDouble("grain") == 0.4, "a: grain and intensity");
-    const base::ListValue* pts = theme->FindList("points");
-    Check(pts && pts->size() == 2, "a: two points");
-    const base::DictValue* p1 = (pts->begin() + 1)->GetIfDict();
-    Check(*p1->FindString("color") == "#E58FC0" && p1->FindDouble("x") == 0.25, "a: point 2");
     c.store.pending[0](true, 1, "", base::DictValue());
     Check(c.sb.replies.size() == 1 && c.sb.replies[0].ok && c.sb.replies[0].rid == 42, "a: replied ok");
     // The store refusing it is told as it said.

@@ -61,7 +61,6 @@ WIN_ONLY_EXCLUDES = (
     ":(exclude,glob)ui/scripts/*_win_*",
     ":(exclude,glob)ui/scripts/*_win.*",
     ":(exclude,glob)ui/scripts/compact_header_policy_test.*",
-    ":(exclude,glob)ui/scripts/little_zan_backdrop_test.*",
     ":(exclude,glob)ui/scripts/real_browser/windows.py",
     ":(exclude,glob)ui/packages/frame_log/desktop_win.cpp",
     ":(exclude,glob)engine/overlay/**/*_win.*",

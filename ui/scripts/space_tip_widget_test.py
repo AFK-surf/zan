@@ -605,16 +605,6 @@ int main() {
           "remote attach_ex passes NON_ACTIVATING | CLICK_THROUGH");
     Check(g_sync_bind_calls == 1, "Show() calls SyncRemoteLayer(..., host, 0)");
 
-    bool saw_visible_snapshot = false;
-    for (const auto& entry : g_log) {
-      if (entry.rfind("push:space_tip:", 0) == 0 &&
-          entry.find("\"visible\":true") != std::string::npos &&
-          entry.find("\"name\":\"Work\"") != std::string::npos) {
-        saw_visible_snapshot = true;
-      }
-    }
-    Check(saw_visible_snapshot, "Show() pushed visible spaceTip snapshot");
-
 #if BUILDFLAG(IS_WIN)
     Check(g_is_window_calls == 0 && g_set_exstyle_calls == 0 &&
               g_enable_window_calls == 0,

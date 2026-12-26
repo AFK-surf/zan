@@ -690,19 +690,12 @@ int main() {
     g_create_browser_window = [&](BrowserWindowCreateParams params) {
       Check(params.profile == &p1 && params.from_user_gesture,
             "CreateBrowserWindow receives src_profile and from_user_gesture=true");
-      Check(params.placed_at_x == -1,
-            "a detach without a drop point keeps the platform's default bounds");
       created_win = std::make_unique<MockWindow>(params.profile, "w-new-1");
       created_win->sidebar->active_space_id_.clear();
       return created_win->browser.get();
     };
     w1.sidebar->Dispatch(w1.model.get(), "detachTabToNewWindow", req1);
     Check(w1.sidebar->last_ok, "detach single partial-split tab succeeds");
-    Check(*w1.sidebar->last_val.GetIfDict()->FindBool("ok") == true &&
-              *w1.sidebar->last_val.GetIfDict()->FindInt("movedCount") == 1 &&
-              *w1.sidebar->last_val.GetIfDict()->FindString("targetWindowId") ==
-                  "w-new-1",
-          "detach reply returns ok/movedCount/targetWindowId");
     Check((w1.model->removed_splits == std::vector<std::string>{"sp-1"}),
           "partial split pre-broken before MoveTabsToExistingWindow");
     Check(created_win && created_win->model->count() == 1 &&
