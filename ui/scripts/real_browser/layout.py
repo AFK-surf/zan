@@ -6,6 +6,7 @@ from urllib.parse import quote
 
 from tabs import find_control
 from userdata import read
+import window_actions
 
 TOOLBAR = "Top Address Toolbar: "
 HOVER = "Expand Sidebar on Hover: "
@@ -249,3 +250,50 @@ def fullscreen_case(start, profile, until):
             except Exception as detail:
                 print(f"Could not inspect fullscreen controls: {detail}", flush=True)
             raise
+
+
+def private_right_pref_ignored_case(start, profile, until):
+    """Without `--zan-rail-in-place-dev`, a stored `sidebar_side=\"right\"` pref
+    must NOT force the top toolbar visible or place the sidebar on the right in
+    a newly opened Private/Incognito window."""
+    prefs_dir = profile / "Default"
+    prefs_dir.mkdir(parents=True, exist_ok=True)
+    (prefs_dir / "Preferences").write_text(
+        json.dumps({"zan": {"top_toolbar_visible": False, "sidebar_side": "right"}}),
+        encoding="utf-8",
+    )
+    with start(title="Private right-pref probe") as browser:
+        def pages():
+            targets = browser.cdp("Target.getTargets")["targetInfos"]
+            return {t["targetId"] for t in targets if t["type"] == "page"}
+
+        def window_id(target):
+            return browser.cdp("Browser.getWindowForTarget", targetId=target)["windowId"]
+
+        original = probe_target(browser)
+        before = pages()
+        window_actions.new_window(browser.desktop, private=True)
+        private_target, = until(
+            "private window page target",
+            lambda: pages() - before,
+            browser.proc,
+        )
+        if window_id(private_target) == window_id(original):
+            raise AssertionError("Expected private window to open in a separate browser window")
+
+        def private_left_and_toolbar_hidden():
+            if browser.desktop.native_address_visible():
+                return None
+            return True if browser.desktop.sidebar_on_left() is True else None
+
+        wait_stable(
+            browser,
+            until,
+            "private window keeps top toolbar hidden and sidebar on left",
+            private_left_and_toolbar_hidden,
+            settle=.25,
+        )
+        browser.check("private window ignores stored right-side pref when dev switch is off")
+        browser.cdp("Target.closeTarget", targetId=private_target)
+        until("private window closed", lambda: pages() == before, browser.proc)
+        browser.cdp("Target.activateTarget", targetId=original)

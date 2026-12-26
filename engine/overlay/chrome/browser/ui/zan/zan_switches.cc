@@ -5,6 +5,7 @@
 #include "base/debug/alias.h"
 #include "base/path_service.h"
 #include "build/build_config.h"
+#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #if BUILDFLAG(IS_WIN)
 #include "base/files/file_util.h"
 #endif
@@ -49,9 +50,17 @@ bool IsWinRemoteGpuExplicitlyDisabled() {
   return cmd->HasSwitch(kDisableZanWinRemoteGpuSwitch);
 }
 
+bool IsRailInPlaceHostEnabled() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return IsRailInPlaceLeftHostEnabled(
+      IsInvarUiEnabled(), cmd->HasSwitch(kDisableZanRailInPlaceSwitch));
+}
+
 bool IsRailInPlaceDevEnabled() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
-  return IsInvarUiEnabled() && cmd->HasSwitch(kZanRailInPlaceDevSwitch);
+  return IsRailInPlaceRightHostEnabled(
+      IsInvarUiEnabled(), cmd->HasSwitch(kZanRailInPlaceDevSwitch),
+      cmd->HasSwitch(kDisableZanRailInPlaceSwitch));
 }
 
 #if !BUILDFLAG(IS_MAC)

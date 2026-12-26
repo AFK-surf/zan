@@ -107,12 +107,60 @@ enum class RailInPlaceMotionEvent {
   kDisabled,
 };
 
+// Host gate for left-side rail-in-place: ready by default whenever Invar UI is
+// enabled unless explicitly disabled via `--disable-zan-rail-in-place`.
+constexpr bool IsRailInPlaceLeftHostEnabled(bool invar_ui_enabled,
+                                            bool disable_switch) {
+  return invar_ui_enabled && !disable_switch;
+}
+
+// Host gate for right-side sidebar placement: strictly requires
+// `--zan-rail-in-place-dev` and is also turned off by
+// `--disable-zan-rail-in-place`.
+constexpr bool IsRailInPlaceRightHostEnabled(bool invar_ui_enabled,
+                                             bool dev_switch,
+                                             bool disable_switch) {
+  return invar_ui_enabled && dev_switch && !disable_switch;
+}
+
+// Effective right-side preference: a stored `zan.sidebar_side="right"` pref is
+// ignored unless the right-side host gate (`--zan-rail-in-place-dev`) is on.
+constexpr bool IsEffectiveRightSidePreferred(
+    bool right_host_enabled,
+    bool sidebar_side_right_preferred) {
+  return right_host_enabled && sidebar_side_right_preferred;
+}
+
+// Whether snapshot `hostCaps.railInPlaceV1` is advertised: gated on BOTH the
+// left host gate and UI declaring `ZAN_INVAR_CAP_RAIL_IN_PLACE` (bit25), so
+// UIs without bit25 see the exact same snapshot keys as mainline.
+constexpr bool ShouldEmitRailInPlaceHostCap(bool left_host_enabled,
+                                            bool ui_capable) {
+  return left_host_enabled && ui_capable;
+}
+
+// Whether snapshot `hostCaps.sidebarSideV1` is advertised: requires the
+// right-side host gate (`--zan-rail-in-place-dev`) AND UI bit25.
+constexpr bool ShouldEmitRightSideHostCap(bool right_host_enabled,
+                                          bool ui_capable) {
+  return right_host_enabled && ui_capable;
+}
+
+// Whether mount-time shadow-room hooks (macOS `ZanSidebarPassthroughBoxView`)
+// should be installed: only when left-side host is enabled AND UI declares
+// bit25, so UIs without bit25 keep the exact mainline view hierarchy.
+constexpr bool ShouldInstallRailInPlaceShadowRoomHooks(bool left_host_enabled,
+                                                       bool ui_capable) {
+  return left_host_enabled && ui_capable;
+}
+
 // Activation hard rule (`PDR-011`):
-// active ONLY when host rail-in-place is enabled (dev switch in PR 1/2), shell
-// is enabled, browser is a normal non-member non-fullscreen window, UI
-// advertises `ZAN_INVAR_CAP_RAIL_IN_PLACE`, the native Top Address Toolbar is
-// active, and EITHER the collapsed icon rail pref is ON OR the sidebar is
-// placed on the right edge (`sidebar_side_right_preferred`).
+// active ONLY when host rail-in-place is enabled (default-on for left unless
+// `--disable-zan-rail-in-place`), shell is enabled, browser is a normal
+// non-member non-fullscreen window, UI advertises
+// `ZAN_INVAR_CAP_RAIL_IN_PLACE`, the native Top Address Toolbar is active, and
+// EITHER the collapsed icon rail pref is ON OR effective right-side placement
+// (`IsEffectiveRightSidePreferred`) is active.
 constexpr bool IsRailInPlaceActive(bool host_enabled,
                                    bool shell_enabled,
                                    bool is_normal_browser,

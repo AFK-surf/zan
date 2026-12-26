@@ -62,7 +62,10 @@ source_set("zan_switches") {
     "zan_frame_spacing.h",
     "zan_fullscreen_sidebar.h",
     "zan_overlay_command_policy.h",
+    "zan_rail_in_place_policy.h",
+    "zan_sidebar_mode_policy.h",
     "zan_switches.h",
+    "zan_win_layout_policy.h",
     "zan_window_close_policy.h",
     "zan_window_min_size_policy.h",
   ]
@@ -93,8 +96,6 @@ source_set("zan_hooks") {
     "zan_frame_drag_policy.h",
     "zan_hooks.h",
     "zan_pinned_tab_policy.h",
-    "zan_rail_in_place_policy.h",
-    "zan_sidebar_mode_policy.h",
     "zan_sidebar_push_policy.h",
     "zan_site_controls_policy.h",
     "zan_space_shortcut_policy.h",
@@ -103,7 +104,6 @@ source_set("zan_hooks") {
     "zan_split_drag_policy.h",
     "zan_tab_undo_policy.h",
     "zan_translate_bubble_policy.h",
-    "zan_win_layout_policy.h",
     "zan_window_backdrop.h",
     "zan_window_backdrop_policy.h",
   ]
