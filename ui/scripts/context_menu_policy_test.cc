@@ -494,6 +494,45 @@ void TestWarmPoolStateMachine() {
         "park slot 505");
   Check(pool.ReclaimOne(&evicted) && evicted == 505 && !pool.has_slot(),
         "ReclaimOne destroys warm slot under pressure");
+
+  // Loader-bound warm slot: switching between Remote GPU and legacy loaders
+  // evicts the incompatible warm surface and misses cleanly.
+  constexpr uintptr_t kRemoteLoader = 0xAA01;
+  constexpr uintptr_t kLegacyLoader = 0xBB02;
+  Check(pool.TryPark(606, 0x1000, true, false, true, 10000, &evicted,
+                     kRemoteLoader) == Park::kParked &&
+            pool.loader_key() == kRemoteLoader,
+        "park remote-owned Level 0");
+  Check(pool.TryAcquire(0x1000, true, &slot, kRemoteLoader) ==
+                Acq::kReuseSameParent &&
+            slot == 606 && !pool.has_slot(),
+        "same parent + same remote loader reuses warm slot");
+  Check(pool.TryPark(606, 0x1000, true, false, true, 11000, &evicted,
+                     kRemoteLoader) == Park::kParked,
+        "re-park remote-owned Level 0");
+  Check(!pool.ReclaimForLoader(kLegacyLoader, &evicted) && pool.has_slot() &&
+            evicted == 0,
+        "ReclaimForLoader ignores slot owned by a different loader");
+  Check(pool.TryAcquire(0x1000, true, &slot, kLegacyLoader) ==
+                Acq::kEvictLoaderMismatchAndMiss &&
+            slot == 606 && !pool.has_slot(),
+        "loader mismatch on same parent evicts warm slot and misses");
+  Check(pool.TryPark(707, 0x1000, true, false, true, 12000, &evicted,
+                     kRemoteLoader) == Park::kParked,
+        "park remote-owned Level 0 for loader-scoped reclaim");
+  Check(pool.ReclaimForLoader(kRemoteLoader, &evicted) && evicted == 707 &&
+            !pool.has_slot() && pool.loader_key() == 0,
+        "ReclaimForLoader reclaims matching remote slot");
+
+  // Remote loader skips legacy VSync pump and synchronous present_now path.
+  Check(!zan::ShouldUsePageMenuLegacyVsyncPump(/*is_remote_loader=*/true),
+        "remote loader does not use legacy VSync pump");
+  Check(zan::ShouldUsePageMenuLegacyVsyncPump(/*is_remote_loader=*/false),
+        "legacy loader keeps VSync pump");
+  Check(!zan::ShouldUsePageMenuLegacyPresent(/*is_remote_loader=*/true),
+        "remote loader uses PrepareRemoteLayer instead of legacy present_now");
+  Check(zan::ShouldUsePageMenuLegacyPresent(/*is_remote_loader=*/false),
+        "legacy loader keeps synchronous present_now");
 }
 
 void TestPresentNowAndStaleInvoke() {

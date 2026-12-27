@@ -10,6 +10,10 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/values.h"
+#include "build/build_config.h"
+#if BUILDFLAG(IS_WIN)
+#include "base/callback_list.h"
+#endif
 #include "content/public/browser/web_contents_observer.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
@@ -27,6 +31,7 @@ class NativeViewHost;
 
 namespace zan {
 
+class ZanInvarLoader;
 enum class PageMenuKey;
 
 // The web page's context menu drawn by Pion + Invar (`kind = "context_menu"`;
@@ -93,9 +98,13 @@ class ZanContextMenuWidget : public views::WidgetObserver,
                             uint32_t params_len);
   static void DestroyLevel(std::unique_ptr<Level> level,
                            views::WidgetObserver* observer = nullptr);
-  static void PushEmptySnapshot(int32_t surface_id);
+  static void HideLevelForRetire(Level& level);
+  static void PushEmptySnapshot(ZanInvarLoader* loader, int32_t surface_id);
 
   void HandleInvoke(const std::string& method, const std::string& params_json);
+#if BUILDFLAG(IS_WIN)
+  void OnWinRemoteFallback();
+#endif
   std::unique_ptr<Node> BuildNode(ui::MenuModel* model,
                                   base::ListValue* out,
                                   size_t depth);
@@ -145,6 +154,9 @@ class ZanContextMenuWidget : public views::WidgetObserver,
   std::vector<std::unique_ptr<Level>> levels_;
   std::vector<std::unique_ptr<Level>> retired_;
   std::unique_ptr<views::Widget::PaintAsActiveLock> paint_as_active_lock_;
+#if BUILDFLAG(IS_WIN)
+  base::CallbackListSubscription remote_fallback_sub_;
+#endif
   base::WeakPtrFactory<ZanContextMenuWidget> weak_factory_{this};
 };
 
