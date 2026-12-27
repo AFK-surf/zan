@@ -432,7 +432,7 @@ def check_source_contracts() -> None:
   assert "on_mru_switcher_dismissed_" not in OVERLAY_H and "SetMruSwitcherDismissCallback" not in OVERLAY_H
   assert "RegisterWillDeactivate" in MRU_CC and "active_tab_will_deactivate_sub_" in MRU_H
   assert "in_flight_gen_" in MRU_H and " capture_gen_;" not in MRU_H and "in_flight_captures_" not in MRU_H
-  attach_body = take(SHELL_CC, "void ZanShellView::AttachSidebarToWidget() {", "void ZanShellView::RemovedFromWidget() {")
+  attach_body = take(SHELL_CC, "void ZanShellView::EnterFallbackMode() {", "void ZanShellView::SetToolbarHeightInset(")
   assert attach_body.index("mru_switcher_->SetInvarSidebar(nullptr);") < attach_body.index("invar_sidebar_.reset();")
   shortcut_body = take(SHELL_CC, "bool ZanShellView::HandleBrowserShortcut(", "BrowserWindowInterface* active_browser = browser_;")
   assert "return invar_sidebar_ && mru_switcher_ &&" in shortcut_body

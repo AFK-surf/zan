@@ -55,7 +55,7 @@ struct View {
   Widget* widget = nullptr;
   bool zan_shell = false, hover = true, rtl = false;
   View* parent() const { return owner; }
-  View* GetViewByID(int) { return zan_shell ? this : nullptr; }
+  View* GetViewByID(int) { return zan_shell ? this : nullptr; } bool ReplacesNativeTabs() const { return zan_shell; }
   Widget* GetWidget() const { return widget; }
   bool is_expanded_on_hover() const { return hover; }
   gfx::Rect GetLocalBounds() const { return {0, 0, rect.w, rect.h}; }

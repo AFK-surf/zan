@@ -349,6 +349,13 @@ tasks.append((
     [[sys.executable, layout_test_script]],
     True,
 ))
+win_gpu_fallback_probe_test = f"{root}/ui/scripts/real_browser/win_gpu_fallback_probe_test.py"
+tasks.append((
+    "win_gpu_fallback_probe_test",
+    win_gpu_fallback_probe_test,
+    [[sys.executable, win_gpu_fallback_probe_test]],
+    True,
+))
 
 def start_order(item):
     base = os.path.basename(item[1])

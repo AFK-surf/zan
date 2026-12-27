@@ -42,7 +42,7 @@ struct Region {
   Region* GetWidget() { return this; }
   bool ShouldPaintAsActive() const { return true; }
   bool initialized = true;
-  Region* GetViewByID(int) { return window.shell ? this : nullptr; }
+  Region* GetViewByID(int) { return window.shell ? this : nullptr; } bool ReplacesNativeTabs() const { return window.shell; }
   const Region* GetTabStripView() const { return initialized ? this : nullptr; }
   const Region& GetPreferredSize() const { return *this; }
   int uncollapsed_width() const { return 300; }

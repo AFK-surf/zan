@@ -913,7 +913,11 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   void OnGpuInfoUpdate() override {
     ui_->PostTask(FROM_HERE, base::BindOnce([] {
       auto& host = Get();
-      if (!host.policy_.is_fallen_back() && IsWinGpuCompositingDisabled()) {
+      if (host.policy_.is_fallen_back()) return;
+      auto* gpu = content::GpuDataManager::GetInstance();
+      const bool uses_swiftshader = gpu && gpu->GetGPUInfo().UsesSwiftShader();
+      if (ShouldTripWinRemoteOnGpuInfoUpdate(IsWinGpuCompositingDisabled(),
+                                             uses_swiftshader)) {
         host.ApplyDecision(host.policy_.TripPermanentFailure(
             WinRemoteFallbackReason::kGpuCompositingUnavailable));
       }
