@@ -291,3 +291,43 @@ test "secret_redaction_and_json_guard" {
   let leaky = ok_or_fail(json::parse("{\"access_token\":\"secret-123\"}"), "parse leaky")
   assert(json_contains_secret_keys(leaky), "must detect access_token")
 }
+
+test "strict_history_jsonl_incremental_and_outbox_validation" {
+  // Complete LF multi-line + CRLF + blank lines + unknown field passthrough
+  let l1 = "{\"url\":\"https://a.example\",\"title\":\"A\",\"visited_at_ms\":100,\"visit_id\":\"v1\",\"mobile_tag\":\"ios\"}\n"
+  let l2 = "\r\n   \n{\"url\":\"https://b.example\",\"visited_at_ms\":200,\"visit_id\":\"v2\"}\r\n"
+  let no_lf_tail = "{\"url\":\"https://c.example\",\"title\":\"C\",\"visited_at_ms\":300,\"visit_id\":\"v3\"}"
+  let chunk = (l1 + l2 + no_lf_tail).to_bytes()
+  let (visits, cur) = ok_or_fail(parse_strict_jsonl_visits_incremental(chunk, 10L), "strict visits inc")
+  let expected_cur = 10L + (l1 + l2).to_bytes().length().to_int64()
+  assert(visits.length() == 2 && cur == expected_cur, "LF-only cursor must stop before non-LF trailing line")
+  assert(visits[0].visit_id == "v1" && visits[0].extra.length() == 1 && visits[1].visit_id == "v2", "values + extra")
+
+  // Truncated non-LF tail does not advance cursor beyond previous LF
+  let trunc_chunk = (l1 + "{\"url\":\"https://cut").to_bytes()
+  let (v_trunc, cur_trunc) = ok_or_fail(parse_strict_jsonl_visits_incremental(trunc_chunk, 0L), "trunc tail")
+  assert(v_trunc.length() == 1 && cur_trunc == l1.to_bytes().length().to_int64(), "cursor stops at last LF")
+
+  // Strict visit rejections (missing/empty url, missing visit_id, missing/wrong visited_at_ms, wrong title type, bad JSON)
+  assert(parse_strict_jsonl_visits_incremental("{\"visit_id\":\"v1\",\"visited_at_ms\":100}\n".to_bytes(), 0L).is_err(), "missing url")
+  assert(parse_strict_jsonl_visits_incremental("{\"url\":\"\",\"visit_id\":\"v1\",\"visited_at_ms\":100}\n".to_bytes(), 0L).is_err(), "empty url")
+  assert(parse_strict_jsonl_visits_incremental("{\"url\":\"https://a.example\",\"visited_at_ms\":100}\n".to_bytes(), 0L).is_err(), "missing visit_id")
+  assert(parse_strict_jsonl_visits_incremental("{\"url\":\"https://a.example\",\"visit_id\":\"v1\"}\n".to_bytes(), 0L).is_err(), "missing visited_at_ms")
+  assert(parse_strict_jsonl_visits_incremental("{\"url\":\"https://a.example\",\"visit_id\":\"v1\",\"visited_at_ms\":\"100\"}\n".to_bytes(), 0L).is_err(), "string visited_at_ms")
+  assert(parse_strict_jsonl_visits_incremental("{\"url\":\"https://a.example\",\"visit_id\":\"v1\",\"visited_at_ms\":100,\"title\":123}\n".to_bytes(), 0L).is_err(), "non-string title")
+  assert(parse_strict_jsonl_visits_incremental("{not json}\n".to_bytes(), 0L).is_err(), "bad JSON visit")
+
+  // Strict deletes incremental + rejections
+  let d1 = "{\"url\":\"https://a.example\",\"deleted_at_ms\":500}\r\n\n"
+  let d_tail = "{\"url\":\"https://b.example\",\"deleted_at_ms\":600}"
+  let (dels, dcur) = ok_or_fail(parse_strict_jsonl_deletes_incremental((d1 + d_tail).to_bytes(), 5L), "strict dels inc")
+  assert(dels.length() == 1 && dcur == 5L + d1.to_bytes().length().to_int64(), "deletes LF-only cursor")
+  assert(parse_strict_jsonl_deletes_incremental("{}\n".to_bytes(), 0L).is_err(), "empty delete obj")
+  assert(parse_strict_jsonl_deletes_incremental("{\"url\":\"https://a.example\",\"deleted_at_ms\":null}\n".to_bytes(), 0L).is_err(), "null deleted_at_ms")
+  assert(parse_strict_jsonl_deletes_incremental("{broken\n".to_bytes(), 0L).is_err(), "bad JSON delete")
+
+  // Shared validate_outbox_history_raw
+  assert(validate_outbox_history_raw("{\"history_visits\":[{\"url\":\"https://a.example\",\"title\":\"A\",\"visited_at_ms\":1,\"visit_id\":\"v1\"}],\"history_deletes\":[{\"url\":\"https://a.example\",\"deleted_at_ms\":2}]}").is_ok(), "valid outbox")
+  assert(validate_outbox_history_raw("{\"history_deletes\":[{}]}").is_err(), "bad outbox delete")
+  assert(validate_outbox_history_raw("{\"history_visits\":[{\"url\":\"https://a.example\",\"title\":123,\"visited_at_ms\":1,\"visit_id\":\"v1\"}]}").is_err(), "bad outbox title")
+}
