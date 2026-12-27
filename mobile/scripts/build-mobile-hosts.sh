@@ -35,6 +35,291 @@ cleanup() {
 }
 trap cleanup EXIT
 
+ensure_tmp_root() {
+  if [ -z "$TMP_ROOT" ]; then
+    TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/zan-mobile-build.XXXXXX")"
+  fi
+}
+
+run_oauth_stage_py() {
+  python3 - "$@" <<'PY'
+import json
+import pathlib
+import re
+import shutil
+import sys
+import tempfile
+
+GOOGLE_SUFFIX = ".apps.googleusercontent.com"
+REVERSED_PREFIX = "com.googleusercontent.apps."
+RFC3986_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
+CLIENT_PREFIX_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
+
+
+def validate_google_client_id(val: str, label: str) -> str:
+    if not val:
+        raise ValueError(f"{label} must be non-empty")
+    if not val.isascii() or any(ord(c) < 0x21 or ord(c) > 0x7E for c in val):
+        raise ValueError(f"{label} contains whitespace, non-ASCII, or control characters")
+    if '"' in val or "'" in val or "\\" in val or "_" in val:
+        raise ValueError(f"{label} contains forbidden quotes, backslashes, or underscore placeholders")
+    if not val.endswith(GOOGLE_SUFFIX):
+        raise ValueError(f"{label} must end with {GOOGLE_SUFFIX}")
+    prefix = val[: -len(GOOGLE_SUFFIX)]
+    if not prefix or ".." in prefix or not CLIENT_PREFIX_RE.fullmatch(prefix):
+        raise ValueError(f"{label} has invalid Google OAuth client ID prefix: {prefix!r}")
+    return prefix
+
+
+def resolve_oauth_values(ios_cid: str, ios_scheme: str, android_cid: str) -> tuple[str, str, str]:
+    effective_ios_scheme = ""
+    if ios_cid:
+        prefix = validate_google_client_id(ios_cid, "ZAN_IOS_OAUTH_CLIENT_ID")
+        derived = REVERSED_PREFIX + prefix
+        if not RFC3986_SCHEME_RE.fullmatch(derived):
+            raise ValueError(f"derived iOS reversed scheme is not valid RFC 3986: {derived!r}")
+        if ios_scheme:
+            if not RFC3986_SCHEME_RE.fullmatch(ios_scheme):
+                raise ValueError(f"ZAN_IOS_OAUTH_REVERSED_SCHEME is not valid RFC 3986: {ios_scheme!r}")
+            if ios_scheme != derived:
+                raise ValueError(
+                    f"ZAN_IOS_OAUTH_REVERSED_SCHEME ({ios_scheme!r}) does not match "
+                    f"ZAN_IOS_OAUTH_CLIENT_ID ({ios_cid!r}); expected {derived!r}"
+                )
+        effective_ios_scheme = derived
+    elif ios_scheme:
+        if not RFC3986_SCHEME_RE.fullmatch(ios_scheme):
+            raise ValueError(f"ZAN_IOS_OAUTH_REVERSED_SCHEME is not valid RFC 3986: {ios_scheme!r}")
+        effective_ios_scheme = ios_scheme
+
+    if android_cid:
+        validate_google_client_id(android_cid, "ZAN_ANDROID_OAUTH_CLIENT_ID")
+
+    return ios_cid, effective_ios_scheme, android_cid
+
+
+def rewrite_host_entry_toml(toml_text: str, host_entry_dir: pathlib.Path) -> str:
+    out_lines: list[str] = []
+    in_deps = False
+    path_pat = re.compile(r'(\bpath\s*=\s*")([^"]+)(")')
+    for line in toml_text.splitlines(keepends=True):
+        stripped = line.split("#", 1)[0].strip()
+        if stripped.startswith("["):
+            in_deps = stripped == "[dependencies]"
+        elif in_deps:
+            def _repl(m: re.Match[str]) -> str:
+                rel = m.group(2)
+                p = pathlib.Path(rel)
+                if p.is_absolute():
+                    return m.group(0)
+                abs_path = (host_entry_dir / p).resolve()
+                return f'{m.group(1)}{abs_path.as_posix()}{m.group(3)}'
+
+            line = path_pat.sub(_repl, line)
+        out_lines.append(line)
+    return "".join(out_lines)
+
+
+def render_oauth_config_pion(ios_cid: str, ios_scheme: str, android_cid: str) -> str:
+    return (
+        "///| Build-time public OAuth client identifiers (never secrets).\n"
+        "///| Generated in an isolated staged copy by `mobile/scripts/build-mobile-hosts.sh`.\n"
+        f"pub fn build_ios_oauth_client_id() -> String {{ {json.dumps(ios_cid)} }}\n\n"
+        f"pub fn build_ios_oauth_reversed_scheme() -> String {{ {json.dumps(ios_scheme)} }}\n\n"
+        f"pub fn build_android_oauth_client_id() -> String {{ {json.dumps(android_cid)} }}\n"
+    )
+
+
+def stage_host_entry(
+    host_entry_dir: pathlib.Path,
+    dest_dir: pathlib.Path,
+    ios_cid: str,
+    ios_scheme: str,
+    android_cid: str,
+) -> tuple[str, str, str]:
+    r_ios_cid, r_ios_scheme, r_android_cid = resolve_oauth_values(ios_cid, ios_scheme, android_cid)
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(host_entry_dir / "src", dest_dir / "src")
+        shutil.copyfile(host_entry_dir / "pion.lock", dest_dir / "pion.lock")
+        orig_toml = (host_entry_dir / "pion.toml").read_text(encoding="utf-8")
+        (dest_dir / "pion.toml").write_text(
+            rewrite_host_entry_toml(orig_toml, host_entry_dir),
+            encoding="utf-8",
+        )
+        (dest_dir / "src" / "oauth_config.pion").write_text(
+            render_oauth_config_pion(r_ios_cid, r_ios_scheme, r_android_cid),
+            encoding="utf-8",
+        )
+    except Exception:
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        raise
+    return r_ios_cid, r_ios_scheme, r_android_cid
+
+
+def run_self_test(host_entry_dir: pathlib.Path) -> None:
+    # 1. Auto-derive reversed scheme from valid iOS client ID
+    cid, scheme, acid = resolve_oauth_values("12345-abc.apps.googleusercontent.com", "", "")
+    assert cid == "12345-abc.apps.googleusercontent.com", f"unexpected ios_cid: {cid!r}"
+    assert scheme == "com.googleusercontent.apps.12345-abc", f"unexpected derived scheme: {scheme!r}"
+    assert acid == "", f"unexpected android_cid: {acid!r}"
+
+    # 2. Mismatched iOS client ID & reversed scheme rejected (fail-closed)
+    try:
+        resolve_oauth_values(
+            "12345-abc.apps.googleusercontent.com",
+            "com.googleusercontent.apps.99999-wrong",
+            "",
+        )
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("ERROR: mismatched ZAN_IOS_OAUTH_CLIENT_ID and ZAN_IOS_OAUTH_REVERSED_SCHEME was not rejected")
+
+    # 3. Malformed client IDs (newline, quotes, underscore placeholder) rejected for both platforms
+    bad_ids = [
+        "12345-abc.apps.googleusercontent.com\n",
+        '12345-"abc".apps.googleusercontent.com',
+        "ZAN_IOS_OAUTH_CLIENT_PREFIX.apps.googleusercontent.com",
+        "not-a-google-id",
+    ]
+    for bad in bad_ids:
+        for args in ((bad, "", ""), ("", "", bad)):
+            try:
+                resolve_oauth_values(*args)
+            except ValueError:
+                pass
+            else:
+                raise SystemExit(f"ERROR: malformed client ID {bad!r} was not rejected for {args!r}")
+
+    # 4. Isolated staging in TemporaryDirectory: exact literals, rewritten path deps, untouched lock & repo
+    orig_toml_bytes = (host_entry_dir / "pion.toml").read_bytes()
+    orig_lock_bytes = (host_entry_dir / "pion.lock").read_bytes()
+    orig_oauth_bytes = (host_entry_dir / "src" / "oauth_config.pion").read_bytes()
+
+    with tempfile.TemporaryDirectory(prefix="zan-oauth-stage-selftest-") as td:
+        staged = pathlib.Path(td) / "host_entry"
+        stage_host_entry(
+            host_entry_dir,
+            staged,
+            "12345-abc.apps.googleusercontent.com",
+            "",
+            "67890-xyz.apps.googleusercontent.com",
+        )
+        oauth_text = (staged / "src" / "oauth_config.pion").read_text(encoding="utf-8")
+        assert 'pub fn build_ios_oauth_client_id() -> String { "12345-abc.apps.googleusercontent.com" }' in oauth_text, oauth_text
+        assert 'pub fn build_ios_oauth_reversed_scheme() -> String { "com.googleusercontent.apps.12345-abc" }' in oauth_text, oauth_text
+        assert 'pub fn build_android_oauth_client_id() -> String { "67890-xyz.apps.googleusercontent.com" }' in oauth_text, oauth_text
+
+        staged_toml = (staged / "pion.toml").read_text(encoding="utf-8")
+        expected_worker = (host_entry_dir / "../../packages/mobile_worker").resolve().as_posix()
+        expected_app = (host_entry_dir / "../../packages/zan_mobile_app").resolve().as_posix()
+        assert f'path = "{expected_worker}"' in staged_toml, staged_toml
+        assert f'path = "{expected_app}"' in staged_toml, staged_toml
+        assert "../../packages/" not in staged_toml, staged_toml
+        assert 'git = "https://github.com/AFK-surf/invar.git"' in staged_toml, staged_toml
+        assert (staged / "pion.lock").read_bytes() == orig_lock_bytes, "staged pion.lock bytes drifted"
+
+    assert (host_entry_dir / "pion.toml").read_bytes() == orig_toml_bytes, "repo host_entry/pion.toml was mutated"
+    assert (host_entry_dir / "pion.lock").read_bytes() == orig_lock_bytes, "repo host_entry/pion.lock was mutated"
+    assert (host_entry_dir / "src" / "oauth_config.pion").read_bytes() == orig_oauth_bytes, "repo oauth_config.pion was mutated"
+    print("OK: OAuth build-time config validation & isolated host_entry staging self-tests passed")
+
+
+cmd = sys.argv[1]
+try:
+    if cmd == "resolve-ios-scheme":
+        _, scheme, _ = resolve_oauth_values(sys.argv[2], sys.argv[3], sys.argv[4])
+        print(scheme)
+    elif cmd == "stage":
+        stage_host_entry(
+            pathlib.Path(sys.argv[2]),
+            pathlib.Path(sys.argv[3]),
+            sys.argv[4],
+            sys.argv[5],
+            sys.argv[6],
+        )
+    elif cmd == "self-test":
+        run_self_test(pathlib.Path(sys.argv[2]))
+    else:
+        raise SystemExit(f"ERROR: unknown oauth stage command: {cmd}")
+except ValueError as exc:
+    raise SystemExit(f"ERROR: {exc}")
+PY
+}
+
+prepare_host_entry_dir() {
+  [ -n "$TMP_ROOT" ] || { echo "ERROR: TMP_ROOT must be initialized in parent shell before prepare_host_entry_dir" >&2; return 1; }
+  if [ -n "${ZAN_IOS_OAUTH_CLIENT_ID:-}" ] || [ -n "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" ] || [ -n "${ZAN_ANDROID_OAUTH_CLIENT_ID:-}" ]; then
+    local staged_dir="$TMP_ROOT/host_entry"
+    run_oauth_stage_py stage \
+      "$HOST_ENTRY_DIR" \
+      "$staged_dir" \
+      "${ZAN_IOS_OAUTH_CLIENT_ID:-}" \
+      "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" \
+      "${ZAN_ANDROID_OAUTH_CLIENT_ID:-}" || return $?
+    echo "$staged_dir"
+  else
+    echo "$HOST_ENTRY_DIR"
+  fi
+}
+
+test_prepare_host_entry_dir_fail_closed() {
+  local probe_dir
+  probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/zan-oauth-stage-probe.XXXXXX")"
+  local fake_entry="$probe_dir/fake_host_entry"
+  local tmp_record="$probe_dir/tmp_root.txt"
+  local marker="$probe_dir/after_marker"
+  mkdir -p "$fake_entry/src/oauth_config.pion"
+  cp "$HOST_ENTRY_DIR/pion.toml" "$fake_entry/pion.toml"
+  cp "$HOST_ENTRY_DIR/pion.lock" "$fake_entry/pion.lock"
+
+  local sub_rc=0
+  local sub_out=""
+  set +e
+  sub_out="$(
+    set -euo pipefail
+    TMP_ROOT=""
+    TMP_INVAR=""
+    trap cleanup EXIT
+    ensure_tmp_root
+    printf '%s\n' "$TMP_ROOT" > "$tmp_record"
+    HOST_ENTRY_DIR="$fake_entry"
+    ZAN_IOS_OAUTH_CLIENT_ID="12345-abc.apps.googleusercontent.com"
+    ZAN_IOS_OAUTH_REVERSED_SCHEME=""
+    ZAN_ANDROID_OAUTH_CLIENT_ID=""
+    build_entry_dir="$(prepare_host_entry_dir 2>/dev/null)"
+    printf '%s\n' "$build_entry_dir"
+    touch "$marker"
+  )"
+  sub_rc=$?
+  set -e
+
+  local recorded_tmp=""
+  if [ -f "$tmp_record" ]; then
+    recorded_tmp="$(cat "$tmp_record")"
+  fi
+
+  local fail_msg=""
+  if [ "$sub_rc" -eq 0 ]; then
+    fail_msg="prepare_host_entry_dir unexpectedly succeeded on oauth_config.pion write failure"
+  elif [ -n "$sub_out" ]; then
+    fail_msg="prepare_host_entry_dir emitted non-empty stdout on failure: '$sub_out'"
+  elif [ -e "$marker" ]; then
+    fail_msg="command substitution failure did not abort subsequent steps"
+  elif [ -z "$recorded_tmp" ] || [ -e "$recorded_tmp" ]; then
+    fail_msg="cleanup trap did not remove TMP_ROOT ('$recorded_tmp')"
+  fi
+  rm -rf "$probe_dir"
+  if [ -n "$fail_msg" ]; then
+    echo "ERROR: $fail_msg" >&2
+    exit 1
+  fi
+  echo "OK: prepare_host_entry_dir fail-closed & TMP_ROOT cleanup regression check passed"
+}
+
 usage() {
   cat <<'EOF'
 Usage: build-mobile-hosts.sh [--check-only] [--ios-sim] [--android-apk] [--out-dir <dir>]
@@ -136,6 +421,12 @@ run_check_only() {
   if [ -n "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" ]; then
     validate_rfc3986_scheme "$ZAN_IOS_OAUTH_REVERSED_SCHEME"
   fi
+  run_oauth_stage_py resolve-ios-scheme \
+    "${ZAN_IOS_OAUTH_CLIENT_ID:-}" \
+    "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" \
+    "${ZAN_ANDROID_OAUTH_CLIENT_ID:-}" >/dev/null
+  run_oauth_stage_py self-test "$HOST_ENTRY_DIR"
+  test_prepare_host_entry_dir_fail_closed
   validate_android_app_id "${ZAN_ANDROID_APP_ID:-surf.afk.zan}"
 
   python3 - "$MOBILE_DIR" "$PION_REV" "$INVAR_REV" "$INVAR_UI_REV" <<'PY'
@@ -389,7 +680,7 @@ PY
       echo "ERROR: external pionc ($pionc_bin) does not match PION_REV=${PION_REV}: $ver_line" >&2
       exit 1
     fi
-    echo "[check-only] external pionc version verified: git_rev=${PION_REV} (note: host_entry builds outside mobile/pion.lock)"
+    echo "[check-only] external pionc version verified: git_rev=${PION_REV} (host_entry locked by mobile/packaging/host_entry/pion.lock)"
   else
     echo "[check-only] external pionc not on PATH; skipped compiler git_rev check (set PIONC to verify)"
   fi
@@ -482,17 +773,25 @@ build_ios_sim() {
   rm -rf "$app_dir"
   mkdir -p "$app_dir"
 
+  ensure_tmp_root
+  local effective_ios_scheme build_entry_dir
+  effective_ios_scheme="$(run_oauth_stage_py resolve-ios-scheme \
+    "${ZAN_IOS_OAUTH_CLIENT_ID:-}" \
+    "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" \
+    "${ZAN_ANDROID_OAUTH_CLIENT_ID:-}")"
+  build_entry_dir="$(prepare_host_entry_dir)"
+
   echo "[ios-sim] SDK: $(xcrun --sdk iphonesimulator --show-sdk-path) ($(xcrun --sdk iphonesimulator --show-sdk-version))"
   echo "[ios-sim] compiling zan_mobile_host_entry for ios_sim_arm64..."
-  "$PIONC" build --release --target ios_sim_arm64 "$HOST_ENTRY_DIR" -o "$bin_path"
+  "$PIONC" build --release --locked --target ios_sim_arm64 "$build_entry_dir" -o "$bin_path"
 
   cp "$PKG_DIR/ios/Info.plist" "$app_dir/Info.plist"
   if [ "$bundle_id" != "surf.afk.zan" ]; then
     plutil -replace CFBundleIdentifier -string "$bundle_id" "$app_dir/Info.plist"
   fi
-  if [ -n "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" ]; then
-    validate_rfc3986_scheme "$ZAN_IOS_OAUTH_REVERSED_SCHEME"
-    python3 - "$app_dir/Info.plist" "$ZAN_IOS_OAUTH_REVERSED_SCHEME" <<'PY'
+  if [ -n "$effective_ios_scheme" ]; then
+    validate_rfc3986_scheme "$effective_ios_scheme"
+    python3 - "$app_dir/Info.plist" "$effective_ios_scheme" <<'PY'
 import pathlib, plistlib, sys
 p = pathlib.Path(sys.argv[1])
 scheme = sys.argv[2]
@@ -626,15 +925,17 @@ PY
   fi
   [ -d "$invar_dir/android/app/src/main/java/dev/invar" ] || { echo "ERROR: invar android host sources missing at $invar_dir" >&2; exit 1; }
 
-  TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/zan-mobile-build.XXXXXX")"
+  ensure_tmp_root
+  local build_entry_dir
+  build_entry_dir="$(prepare_host_entry_dir)"
   local stage_jni="$TMP_ROOT/jniLibs"
   local gradle_build="$TMP_ROOT/gradle-build"
   mkdir -p "$stage_jni/arm64-v8a" "$gradle_build"
 
   echo "[android-apk] gradle: $gradle_bin, ndk: $(basename "$ndk_dir"), build-tools: $(basename "$bt_dir")"
   echo "[android-apk] compiling libinvar_android.so (android_arm64, --entry-symbol invar_main)..."
-  "$PIONC" build --release --target android_arm64 --entry-symbol invar_main \
-    --emit-cdylib "$stage_jni/arm64-v8a/libinvar_android.so" "$HOST_ENTRY_DIR"
+  "$PIONC" build --release --locked --target android_arm64 --entry-symbol invar_main \
+    --emit-cdylib "$stage_jni/arm64-v8a/libinvar_android.so" "$build_entry_dir"
 
   echo "[android-apk] running Gradle assembleDebug (isolated build & cache dirs)..."
   ZAN_ANDROID_APP_ID="$app_id" "$gradle_bin" --no-daemon \

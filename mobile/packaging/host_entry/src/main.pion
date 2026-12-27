@@ -23,7 +23,13 @@ pub fn main(w : World) -> Int {
     state.set_auth_entropy_provider(fn() { mobile_worker::generate_auth_entropy(w) })
     let data_dir = hostapi::data_root()
     let platform_id = hostapi::platform()
-    let ctrl = mobile_worker::create_host_sync_controller(w, platform_id)
+    let ctrl = mobile_worker::create_host_sync_controller(
+      w,
+      platform_id,
+      default_ios_client_id=build_ios_oauth_client_id(),
+      default_ios_reversed_scheme=build_ios_oauth_reversed_scheme(),
+      default_android_client_id=build_android_oauth_client_id(),
+    )
     let sync_epoch_atom = ctrl.epoch_atom
     state.attach_sync_controller(ctrl)
     zan_mobile_app::app_root_with_state(root, state)

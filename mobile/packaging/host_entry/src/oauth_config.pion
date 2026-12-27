@@ -1,0 +1,9 @@
+///| Build-time public OAuth client identifiers (never secrets).
+///| Overridden in an isolated staged copy by `mobile/scripts/build-mobile-hosts.sh` when
+///| `ZAN_IOS_OAUTH_CLIENT_ID` / `ZAN_IOS_OAUTH_REVERSED_SCHEME` / `ZAN_ANDROID_OAUTH_CLIENT_ID`
+///| are passed at build time; runtime `os::environ` overrides take precedence in dev/simulators.
+pub fn build_ios_oauth_client_id() -> String { "" }
+
+pub fn build_ios_oauth_reversed_scheme() -> String { "" }
+
+pub fn build_android_oauth_client_id() -> String { "" }

@@ -243,21 +243,22 @@ SEARCH_ENGINE_PATTERNS = (
     "search.yahoo.com/search",
 )
 
-LOG_FATAL_PATTERNS = [
-    ("FATAL EXCEPTION", re.compile(r"FATAL EXCEPTION", re.IGNORECASE)),
-    ("ANR", re.compile(r"\bANR in\b")),
-    ("WebView profile isolation refused", re.compile(r"cannot keep the browser'?s data apart", re.IGNORECASE)),
-    ("BrowserProfiles REFUSED", re.compile(r"BrowserProfiles[^\n]*REFUSED|REFUSED[^\n]*BrowserProfiles", re.IGNORECASE)),
-    (
-        "page_error",
-        re.compile(
-            r'(?:"page_error"|\bpage_error\b)\s*[:=]\s*(?!\s*(?:$|""|\'\'|none\b|null\b|ok\b|false\b|0\b|"\s*"|\'\s*\'))(?:"[^"]+"|\'[^\']+\'|\S+)',
-            re.IGNORECASE,
+def build_log_fatal_patterns(app_id="surf.afk.zan"):
+    return [
+        ("FATAL EXCEPTION", re.compile(r"FATAL EXCEPTION", re.IGNORECASE)),
+        ("ANR", re.compile(r"\bANR in\s+" + re.escape(app_id) + r"(?![A-Za-z0-9_.-])")),
+        ("WebView profile isolation refused", re.compile(r"cannot keep the browser'?s data apart", re.IGNORECASE)),
+        ("BrowserProfiles REFUSED", re.compile(r"BrowserProfiles[^\n]*REFUSED|REFUSED[^\n]*BrowserProfiles", re.IGNORECASE)),
+        (
+            "page_error",
+            re.compile(
+                r'(?:"page_error"|\bpage_error\b)\s*[:=]\s*(?!\s*(?:$|""|\'\'|none\b|null\b|ok\b|false\b|0\b|"\s*"|\'\s*\'))(?:"[^"]+"|\'[^\']+\'|\S+)',
+                re.IGNORECASE,
+            ),
         ),
-    ),
-    ("native crash signal", re.compile(r"\b(?:Fatal signal (?:6|11)|SIGSEGV|SIGABRT|EXC_BAD_ACCESS|NSInternalInconsistencyException)\b")),
-    ("runtime panic", re.compile(r"\bpanic:\s+\S")),
-]
+        ("native crash signal", re.compile(r"\b(?:Fatal signal (?:6|11)|SIGSEGV|SIGABRT|EXC_BAD_ACCESS|NSInternalInconsistencyException)\b")),
+        ("runtime panic", re.compile(r"\bpanic:\s+\S")),
+    ]
 
 
 def parse_webview_version(dumpsys_text):
@@ -313,6 +314,7 @@ def verify_artifacts(
     forbidden_substrings,
     platform,
     webview_version=None,
+    app_id="surf.afk.zan",
 ):
     """Return list of failure strings (empty list means PASS)."""
     errors = []
@@ -436,11 +438,12 @@ def verify_artifacts(
             errors.append(f"log file missing at {log_path}")
         else:
             non_ws_lines = 0
+            fatal_patterns = build_log_fatal_patterns(app_id)
             with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                 for lineno, line in enumerate(f, 1):
                     if line.strip():
                         non_ws_lines += 1
-                    for label, regex in LOG_FATAL_PATTERNS:
+                    for label, regex in fatal_patterns:
                         if regex.search(line):
                             snippet = line.strip()[:220]
                             errors.append(f"log fatal pattern [{label}] at line {lineno}: {snippet}")
@@ -569,18 +572,20 @@ def run_self_test():
             with open(log_p, "w", encoding="utf-8") as f:
                 f.write(log_text)
 
-        # 0. Positive cases: valid state + benign page_error=0 / empty / null log lines + WebView 133 boundary
+        # 0. Positive cases: valid state + benign page_error=0 / empty / null / unrelated-app ANR log lines + WebView 133 boundary
         benign_log = (
             "I/ZanMobile: started\n"
             "I/ZanMobile: page_error = 0\n"
             'I/ZanMobile: {"page_error": "", "status": "ok"}\n'
             'I/ZanMobile: {"page_error": null}\n'
+            "E/ActivityManager: ANR in com.google.android.gms (com.google.android.gms/.chimera.GmsIntentOperationService)\n"
+            "E/ActivityManager: ANR in surf.afk.zan.other (surf.afk.zan.other/.MainActivity)\n"
             "I/Chromium: page committed\n"
         )
         write_case(make_valid_state(), benign_log)
         errs = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="133.0.6943.137")
-        assert not errs, f"Positive case (WebView 133 boundary + benign page_error=0) failed: {errs}"
-        print("[self-test] PASS positive: valid 2 normal tabs + 0 incognito + benign page_error=0/null + WebView 133")
+        assert not errs, f"Positive case (WebView 133 boundary + benign page_error=0 + GMS ANR) failed: {errs}"
+        print("[self-test] PASS positive: valid 2 normal tabs + 0 incognito + benign page_error=0/null + unrelated GMS ANR allowed + WebView 133")
 
         # WebView dumpsys parser: Current trusted, Preferred-only rejected, 132/133 boundary
         pkg, ver, maj = parse_webview_version(
@@ -730,7 +735,7 @@ elif cmd == "verify-request":
         sys.exit(1)
     print(f"PASS: {msg}")
 elif cmd == "verify":
-    # verify <platform> <state_json> <log_file> <webview_ver_or_empty> <exp_url::title> ... --forbid <sub1> ...
+    # verify <platform> <state_json> <log_file> <webview_ver_or_empty> <exp_url::title> ... [--app-id <id>] --forbid <sub1> ...
     platform = sys.argv[2]
     state_json = sys.argv[3]
     log_file = sys.argv[4]
@@ -738,17 +743,28 @@ elif cmd == "verify":
     rest = sys.argv[6:]
     expected = []
     forbidden = []
+    app_id = "surf.afk.zan"
     in_forbid = False
-    for tok in rest:
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
         if tok == "--forbid":
             in_forbid = True
+            i += 1
+            continue
+        if tok == "--app-id":
+            if i + 1 >= len(rest):
+                raise SystemExit("ERROR: verify --app-id requires a value")
+            app_id = rest[i + 1]
+            i += 2
             continue
         if in_forbid:
             forbidden.append(tok)
         else:
             u, t = tok.split("::", 1)
             expected.append((u, t))
-    errs = verify_artifacts(state_json, log_file, expected, forbidden, platform, webview_version=wv or None)
+        i += 1
+    errs = verify_artifacts(state_json, log_file, expected, forbidden, platform, webview_version=wv or None, app_id=app_id)
     if errs:
         sys.stderr.write("FAIL: mechanical smoke assertions failed:\n")
         for e in errs:
@@ -1112,6 +1128,7 @@ run_android_smoke() {
 
   # 10. Mechanical assertions on cold-killed state + logcat + WebView version
   run_py_engine verify android "$state_file" "$log_file" "$wv_ver" \
+    --app-id "$ANDROID_APP_ID" \
     "${url_a}::${PAGE_A_TITLE}" \
     "${url_b}::${PAGE_B_TITLE}" \
     --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
@@ -1141,6 +1158,7 @@ run_android_smoke() {
     exit 1
   fi
   run_py_engine verify android "$relaunch_state" "$relaunch_log" "$wv_ver" \
+    --app-id "$ANDROID_APP_ID" \
     "${url_a}::${PAGE_A_TITLE}" \
     "${url_b}::${PAGE_B_TITLE}" \
     --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
@@ -1360,6 +1378,7 @@ if m:
 
   # Mechanical assertions
   run_py_engine verify ios "$state_file" "$log_file" "" \
+    --app-id "$IOS_BUNDLE_ID" \
     "${url_a}::${PAGE_A_TITLE}" \
     "${url_b}::${PAGE_B_TITLE}" \
     --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
@@ -1401,6 +1420,7 @@ if m:
   fi
   cp "$found_state" "$relaunch_state"
   run_py_engine verify ios "$relaunch_state" "$relaunch_log" "" \
+    --app-id "$IOS_BUNDLE_ID" \
     "${url_a}::${PAGE_A_TITLE}" \
     "${url_b}::${PAGE_B_TITLE}" \
     --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
