@@ -1,0 +1,73 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_SYNC_BRIDGE_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_SYNC_BRIDGE_H_
+
+#include <string_view>
+#include <vector>
+
+#include "base/files/file_path.h"
+#include "base/time/time.h"
+#include "base/values.h"
+#include "chrome/browser/ui/zan/zan_sync_policy.h"
+
+namespace zan {
+
+// All `*Blocking` helpers below perform disk I/O or subprocess execution and
+// MUST be called only on a ThreadPool task runner with `base::MayBlock()`.
+
+// Reads OAuth client configuration (`googleOAuthClientId` and
+// `googleOAuthClientSecret`) from `<bundle>/zan-version.json`. Never logs any
+// secret values.
+SyncOAuthConfig ReadSyncOAuthConfigBlocking(const base::FilePath& exe_dir);
+
+// Pure local read of
+// `<UserData>/sync/profiles/<profile>/{status.json,inbox.json}` without
+// spawning `zan-sync`. Invalid `profile_id` fails closed with an error state.
+// Note: Chromium profile directory names like `"Profile 1"` must be mapped to a
+// valid lowercase `[a-z0-9._-]` slug by Step 3b before calling these helpers.
+SyncStatusInfo ReadSyncStatusBlocking(const base::FilePath& user_data_dir,
+                                      const base::FilePath& exe_dir,
+                                      std::string_view profile_id,
+                                      bool enabled);
+
+// Pure local read of `<UserData>/sync/profiles/<profile>/inbox.json`
+// (`other_devices[]` and `synced_scopes[]`). Invalid `profile_id` returns empty.
+SyncInboxInfo ReadSyncInboxBlocking(const base::FilePath& user_data_dir,
+                                    std::string_view profile_id);
+
+// Atomically writes `outbox_json` (temp file + atomic rename) to
+// `<UserData>/sync/profiles/<profile>/outbox.json`. Fails closed on invalid
+// `profile_id`, invalid/overly-deep JSON, or payloads containing secret field
+// names (`access_token`, `refresh_token`, `client_secret`, `id_token`,
+// `authorization`).
+bool WriteSyncOutboxBlocking(const base::FilePath& user_data_dir,
+                             std::string_view profile_id,
+                             std::string_view outbox_json);
+
+// Runs sibling `zan-sync` (`Contents/MacOS/zan-sync` on macOS, `zan-sync.exe`
+// on Windows) with bounded timeout (`login` 180s, `sync` 120s,
+// `logout`/`delete-remote`/`status` 30s when `timeout` is non-positive), then
+// reloads `<UserData>/sync/profiles/<profile>/{status.json,inbox.json}`.
+// When `subcommand == "sync"` and `scopes_csv` is empty (all categories off),
+// skips spawning `zan-sync` and returns the current local status directly.
+// OAuth credentials are passed exclusively via child process environment
+// variables (`ZAN_SYNC_GOOGLE_CLIENT_ID`, `ZAN_SYNC_GOOGLE_CLIENT_SECRET`),
+// never on the command line.
+SyncStatusInfo RunSyncCommandBlocking(
+    std::string_view subcommand,
+    const base::FilePath& user_data_dir,
+    const base::FilePath& exe_dir,
+    std::string_view profile_id,
+    std::string_view scopes_csv,
+    bool confirm,
+    base::TimeDelta timeout = base::TimeDelta(),
+    bool enabled = true);
+
+// Serializes `SyncStatusInfo` into the snapshot / RPC dict format.
+base::DictValue SyncStatusToDict(const SyncStatusInfo& info);
+
+// Serializes `OtherDeviceInfo` entries into the snapshot / RPC list format.
+base::ListValue OtherDevicesToList(const std::vector<OtherDeviceInfo>& devices);
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_SYNC_BRIDGE_H_
