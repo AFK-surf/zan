@@ -352,6 +352,8 @@ jobs:
           ZAN_CRASH_CONFIG_ENABLED: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && '1' || '' }}
           ZAN_SENTRY_MINIDUMP_URL_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_SENTRY_MINIDUMP_URL || '' }}
           ZAN_GOOGLE_API_KEY_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_API_KEY || '' }}
+          ZAN_GOOGLE_OAUTH_CLIENT_ID_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_OAUTH_CLIENT_ID || '' }}
+          ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
           ZAN_DSYM_OUT_DIR: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && format('{0}/zan-dsyms', runner.temp) || '' }}
           ZAN_MAC_STAGE: ${{ runner.temp }}/zan-mac-stage
           # package-mac.mjs builds zan-updater and the release tool with the pinned pionc and std.
@@ -374,12 +376,14 @@ jobs:
             export ZAN_SENTRY_MINIDUMP_URL="${ZAN_SENTRY_MINIDUMP_URL_SECRET}"
             export ZAN_CRASH_ENVIRONMENT="release"
           fi
-          # A release candidate must ship the crash upload URL and the Google API key: package-mac.mjs fails without either
-          # (ZAN_REQUIRE_RELEASE_CONFIG), before it builds and again on the zan-version.json it wrote.
-          unset ZAN_GOOGLE_API_KEY ZAN_REQUIRE_RELEASE_CONFIG
+          # A release candidate must ship the crash upload URL, Google API key, and Desktop OAuth client credentials:
+          # package-mac.mjs fails without any of them (ZAN_REQUIRE_RELEASE_CONFIG), before it builds and again on the zan-version.json it wrote.
+          unset ZAN_GOOGLE_API_KEY ZAN_GOOGLE_OAUTH_CLIENT_ID ZAN_GOOGLE_OAUTH_CLIENT_SECRET ZAN_REQUIRE_RELEASE_CONFIG
           if [[ "${ZAN_CRASH_CONFIG_ENABLED:-}" == "1" ]]; then
             export ZAN_REQUIRE_RELEASE_CONFIG=1
             export ZAN_GOOGLE_API_KEY="${ZAN_GOOGLE_API_KEY_SECRET}"
+            export ZAN_GOOGLE_OAUTH_CLIENT_ID="${ZAN_GOOGLE_OAUTH_CLIENT_ID_SECRET}"
+            export ZAN_GOOGLE_OAUTH_CLIENT_SECRET="${ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET}"
           fi
           DSYM_ARGS=()
           if [[ -n "${ZAN_DSYM_OUT_DIR:-}" ]]; then
@@ -619,10 +623,20 @@ jobs:
           ZAN_CRASH_CONFIG_ENABLED: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && '1' || '' }}
           ZAN_SENTRY_MINIDUMP_URL_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_SENTRY_MINIDUMP_URL || '' }}
           ZAN_GOOGLE_API_KEY_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_API_KEY || '' }}
+          ZAN_GOOGLE_OAUTH_CLIENT_ID_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_OAUTH_CLIENT_ID || '' }}
+          ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
           ZAN_JSIGN_JAR: ${{ runner.temp }}\jsign\jsign.jar
           WIN_SIGNING: ${{ steps.winsign.outputs.enabled }}
         run: |
           $ErrorActionPreference = "Stop"
+          # Capture OAuth secrets into locals and scrub Env: before Use-PionToolchain runs
+          # `cmd.exe /c vcvars64.bat >nul && set`, so the toolchain probe never sees them.
+          $oauthClientId = $env:ZAN_GOOGLE_OAUTH_CLIENT_ID_SECRET
+          $oauthClientSecret = $env:ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET
+          Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_ID_SECRET -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_ID -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_SECRET -ErrorAction SilentlyContinue
           # package-win-sfx.mjs builds the Setup stub and the packer with pionc: this step's own MSVC, clang
           # and Pion environment, as the cmd step above sets it. package-win.mjs takes the Certum credentials
           # out of its environment before it starts pionc or the packer.
@@ -635,23 +649,30 @@ jobs:
             $env:ZAN_SENTRY_MINIDUMP_URL = $env:ZAN_SENTRY_MINIDUMP_URL_SECRET
             $env:ZAN_CRASH_ENVIRONMENT = "release"
           }
-          # A release candidate must ship the crash upload URL and the Google API key: package-win.mjs fails without either
-          # (ZAN_REQUIRE_RELEASE_CONFIG), before it builds and again on the zan-version.json it wrote.
+          # A release candidate must ship the crash upload URL, Google API key, and Desktop OAuth client credentials:
+          # package-win.mjs fails without any of them (ZAN_REQUIRE_RELEASE_CONFIG), before it builds and again on the zan-version.json it wrote.
           Remove-Item Env:ZAN_GOOGLE_API_KEY -ErrorAction SilentlyContinue
           Remove-Item Env:ZAN_REQUIRE_RELEASE_CONFIG -ErrorAction SilentlyContinue
           if ($env:ZAN_CRASH_CONFIG_ENABLED -eq "1") {
             $env:ZAN_REQUIRE_RELEASE_CONFIG = "1"
             $env:ZAN_GOOGLE_API_KEY = $env:ZAN_GOOGLE_API_KEY_SECRET
+            $env:ZAN_GOOGLE_OAUTH_CLIENT_ID = $oauthClientId
+            $env:ZAN_GOOGLE_OAUTH_CLIENT_SECRET = $oauthClientSecret
           }
-          node scripts/release/package-win.mjs `
-            --version $env:ZAN_VERSION `
-            --out-dir dist/win32-x64 `
-            --remote-lib ui/out/zan_remote.dll `
-            --invar-gpu-lib ui/out/zan_invar_gpu.dll `
-            --sfx-ui ui/out/zan-setup-ui.exe `
-            --skip-build `
-            $signing
-          if ($LASTEXITCODE -ne 0) { throw "package-win.mjs failed ($LASTEXITCODE)" }
+          try {
+            node scripts/release/package-win.mjs `
+              --version $env:ZAN_VERSION `
+              --out-dir dist/win32-x64 `
+              --remote-lib ui/out/zan_remote.dll `
+              --invar-gpu-lib ui/out/zan_invar_gpu.dll `
+              --sfx-ui ui/out/zan-setup-ui.exe `
+              --skip-build `
+              $signing
+            if ($LASTEXITCODE -ne 0) { throw "package-win.mjs failed ($LASTEXITCODE)" }
+          } finally {
+            Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_ID -ErrorAction SilentlyContinue
+            Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_SECRET -ErrorAction SilentlyContinue
+          }
 
       - name: Smoke test Windows Setup.exe PF64 silent install
         shell: pwsh
@@ -1023,7 +1044,7 @@ jobs:
           )
 
       # These may be packages an earlier run built (reuse_run_id): what they carry is read from inside them.
-      - name: Verify the packaged crash upload URL and Google API key
+      - name: Verify the packaged release config (crash upload URL, Google API key, OAuth client)
         env:
           VER: ${{ needs.resolve-version.outputs.version }}
         run: |

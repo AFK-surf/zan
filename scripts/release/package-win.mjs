@@ -30,7 +30,8 @@ import { packWinSfx } from "./package-win-sfx.mjs";
 import { createWinSigner, CREDENTIAL_ENV_KEYS } from "./sign-win.mjs";
 import { buildPionTool, buildWinPionExe } from "./win-pion-build.mjs";
 import { assertReleaseVersionMetadata, buildZanVersionMetadata, validateCrashUploadUrl,
-  validateReleaseCrashUploadUrl, validateGoogleApiKey } from "./version-metadata.mjs";
+  validateReleaseCrashUploadUrl, validateGoogleApiKey, validateGoogleOAuthClientId,
+  validateGoogleOAuthClientSecret } from "./version-metadata.mjs";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -65,17 +66,30 @@ const sfxUiPath = sfxUiArg
 const skipBuild = args.includes("--skip-build");
 const skipInstaller = args.includes("--skip-installer");
 let crashUploadUrl = "";
-// From the environment only, so the key is never on a command line.
+// From the environment only, so keys and OAuth credentials are never on a command line.
 let googleApiKey = "";
+let googleOAuthClientId = "";
+let googleOAuthClientSecret = "";
 try {
   crashUploadUrl = validateCrashUploadUrl(readFlag("--crash-upload-url", process.env.ZAN_SENTRY_MINIDUMP_URL || ""));
   googleApiKey = validateGoogleApiKey(process.env.ZAN_GOOGLE_API_KEY || "");
+  googleOAuthClientId = validateGoogleOAuthClientId(process.env.ZAN_GOOGLE_OAUTH_CLIENT_ID || "");
+  googleOAuthClientSecret = validateGoogleOAuthClientSecret(process.env.ZAN_GOOGLE_OAUTH_CLIENT_SECRET || "");
   if (process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1" && !crashUploadUrl) {
     throw new Error("a release candidate needs the crash upload URL (secret ZAN_SENTRY_MINIDUMP_URL)");
   }
   if (process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1") validateReleaseCrashUploadUrl(crashUploadUrl);
   if (process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1" && !googleApiKey) {
     throw new Error("a release candidate needs the Google API key (secret ZAN_GOOGLE_API_KEY)");
+  }
+  if (process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1" && !googleOAuthClientId) {
+    throw new Error("a release candidate needs the Google OAuth client ID (secret ZAN_GOOGLE_OAUTH_CLIENT_ID)");
+  }
+  if (process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1" && !googleOAuthClientSecret) {
+    throw new Error("a release candidate needs the Google OAuth client secret (secret ZAN_GOOGLE_OAUTH_CLIENT_SECRET)");
+  }
+  if (Boolean(googleOAuthClientId) !== Boolean(googleOAuthClientSecret)) {
+    throw new Error("Google OAuth config requires both ZAN_GOOGLE_OAUTH_CLIENT_ID and ZAN_GOOGLE_OAUTH_CLIENT_SECRET");
   }
 } catch (err) {
   console.error(`ERROR: ${err.message}`);
@@ -84,9 +98,13 @@ try {
 const crashEnvironment = readFlag("--crash-environment", process.env.ZAN_CRASH_ENVIRONMENT || "");
 // A release candidate (release.yml sets this for signed dry runs, releases and tags) must ship the key.
 const requireReleaseConfig = process.env.ZAN_REQUIRE_RELEASE_CONFIG === "1";
-// Nothing this script starts (pionc, signing, notarization) needs either.
+// Nothing this script starts (pionc, signing, notarization) needs any of these.
 delete process.env.ZAN_GOOGLE_API_KEY;
 delete process.env.ZAN_GOOGLE_API_KEY_SECRET;
+delete process.env.ZAN_GOOGLE_OAUTH_CLIENT_ID;
+delete process.env.ZAN_GOOGLE_OAUTH_CLIENT_ID_SECRET;
+delete process.env.ZAN_GOOGLE_OAUTH_CLIENT_SECRET;
+delete process.env.ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET;
 delete process.env.ZAN_SENTRY_MINIDUMP_URL;
 delete process.env.ZAN_SENTRY_MINIDUMP_URL_SECRET;
 delete process.env.ZAN_REQUIRE_RELEASE_CONFIG;
@@ -255,10 +273,12 @@ try {
     crashUploadUrl,
     crashEnvironment,
     googleApiKey,
+    googleOAuthClientId,
+    googleOAuthClientSecret,
   });
   const versionMetaPath = path.join(payloadDir, "zan-version.json");
   fs.writeFileSync(versionMetaPath, `${JSON.stringify(versionMeta, null, 2)}\n`);
-  if (requireReleaseConfig) console.log(assertReleaseVersionMetadata(fs.readFileSync(versionMetaPath, "utf8"), { crashUploadUrl, googleApiKey }));
+  if (requireReleaseConfig) console.log(assertReleaseVersionMetadata(fs.readFileSync(versionMetaPath, "utf8"), { crashUploadUrl, googleApiKey, googleOAuthClientId, googleOAuthClientSecret }));
   // P1-6: Embed stable zan.ico so Windows shortcuts & ProgID icons survive app-* version rotation.
   const zanIcoSrc = path.join(scriptDir, "zan.ico");
   if (fs.existsSync(zanIcoSrc)) {
