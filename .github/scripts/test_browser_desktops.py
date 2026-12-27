@@ -1102,14 +1102,23 @@ class DesktopTest(unittest.TestCase):
         # Exercise the exact Resolve browser tier step from ci.yml.
         tier_script = workflow_script(ci, "Resolve browser tier")
         with tempfile.TemporaryDirectory() as tmp:
-            for event, inp, want in (
-                ("merge_group", "full", "smoke"), ("push", "full", "smoke"), ("pull_request", "full", "smoke"),
-                ("schedule", "smoke", "full"), ("workflow_dispatch", "", "full"), ("workflow_dispatch", "full", "full"),
-                ("workflow_dispatch", "smoke", "smoke"), ("workflow_dispatch", "invalid", None),
+            for event, inp, bfull, want in (
+                ("merge_group", "full", "false", "smoke"),
+                ("merge_group", "smoke", "true", "full"),
+                ("pull_request", "full", "false", "smoke"),
+                ("pull_request", "full", "true", "smoke"),
+                ("push", "full", "false", "smoke"),
+                ("push", "full", "true", "smoke"),
+                ("schedule", "smoke", "false", "full"),
+                ("workflow_dispatch", "", "false", "full"),
+                ("workflow_dispatch", "full", "false", "full"),
+                ("workflow_dispatch", "smoke", "true", "smoke"),
+                ("workflow_dispatch", "invalid", "false", None),
             ):
-                out = Path(tmp, f"tier-{event}-{inp}.out")
+                out = Path(tmp, f"tier-{event}-{inp}-{bfull}.out")
                 res = subprocess.run(["bash", "-e", "-c", tier_script], capture_output=True, text=True,
-                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": event, "INPUT_TIER": inp, "GITHUB_OUTPUT": str(out)})
+                    env={"PATH": "/usr/bin:/bin", "EVENT_NAME": event, "INPUT_TIER": inp,
+                         "BROWSER_FULL": bfull, "GITHUB_OUTPUT": str(out)})
                 if want is None:
                     self.assertNotEqual(res.returncode, 0)
                 else:
