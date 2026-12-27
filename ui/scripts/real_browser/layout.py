@@ -27,17 +27,52 @@ def probe_url(title):
     return "data:text/html," + quote(f"<title>{title}</title>", safe="")
 
 
-def probe_target(browser, targets=None):
-    if targets is None:
-        targets = browser.cdp("Target.getTargets")["targetInfos"]
-    title = browser.launch_title
+def _match_probe_target(targets, title, expected_url):
     pages = [t for t in targets if t["type"] == "page" and t["title"] == title]
     if len(pages) != 1:
         raise AssertionError(f"Expected one launch page for {title!r}, found {len(pages)}")
     page, = pages
-    if page["url"] != probe_url(title):
+    if page["url"] != expected_url:
         raise AssertionError(f"Wrong launch URL for {title!r}: {page['url']}")
     return page["targetId"]
+
+
+def probe_target(browser, targets=None, timeout=5.0, *, clock=time.monotonic, sleep=time.sleep):
+    title = browser.launch_title
+    expected_url = probe_url(title)
+    if targets is not None:
+        return _match_probe_target(targets, title, expected_url)
+
+    proc = getattr(browser, "proc", None)
+
+    def check_alive():
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"Browser exited ({proc.returncode}) waiting for launch page {title!r}"
+            )
+
+    deadline = clock() + timeout
+    step = 0.025
+    while True:
+        check_alive()
+        current = browser.cdp("Target.getTargets")["targetInfos"]
+        check_alive()
+        pages = [t for t in current if t["type"] == "page" and t["title"] == title]
+        if len(pages) > 1:
+            raise AssertionError(f"Expected one launch page for {title!r}, found {len(pages)}")
+        if len(pages) == 1:
+            page, = pages
+            if page["url"] != expected_url:
+                raise AssertionError(f"Wrong launch URL for {title!r}: {page['url']}")
+            return page["targetId"]
+        now = clock()
+        if now >= deadline:
+            raise AssertionError(f"Expected one launch page for {title!r}, found 0")
+        sleep(min(step, deadline - now))
+        step = min(step * 1.5, 0.1)
+        check_alive()
+        if clock() >= deadline:
+            raise AssertionError(f"Expected one launch page for {title!r}, found 0")
 
 
 def viewport(browser, expected=None):

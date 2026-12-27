@@ -343,6 +343,13 @@ tasks.append((
     [[sys.executable, crash_upload_script, "--self-test"]],
     True,
 ))
+layout_test_script = f"{root}/ui/scripts/real_browser/layout_test.py"
+tasks.append((
+    "real_browser_layout_test",
+    layout_test_script,
+    [[sys.executable, layout_test_script]],
+    True,
+))
 
 def start_order(item):
     base = os.path.basename(item[1])
