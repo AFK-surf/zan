@@ -24,6 +24,9 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   }
   let sub = args[1]
   let cfg = parse_cli_flags(w, args, 2)?
+  if cfg.expected_email.is_some() && sub != "delete-remote" {
+    return Err("--expected-email is only valid with delete-remote")
+  }
   if sub == "status" {
     run_status(w, cfg)
   } else if sub == "login" {

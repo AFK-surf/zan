@@ -33,6 +33,7 @@ class MockGoogleState:
         self.hit_429_count = 0
         self.patch_500_hits = 0
         self.about_email = "lin@example.com"
+        self.about_override_email = None
         self.force_401 = False
         self.force_429_retry_after = None
         self.force_429_exact_name = None
@@ -253,7 +254,9 @@ def make_handler(state: MockGoogleState):
                 if not email:
                     self._send_json(401, {"error": {"code": 401}})
                     return
-                self._send_json(200, {"user": {"emailAddress": email, "displayName": "Lin"}})
+                with state.lock:
+                    about_em = state.about_override_email or email
+                self._send_json(200, {"user": {"emailAddress": about_em, "displayName": "Lin"}})
                 return
 
             if parsed.path == "/drive/v3/files":
@@ -454,6 +457,13 @@ def run_all_tests(bin_path):
 
             for bad_p in ("../evil", "", "Work", "con", "nul.txt"):
                 assert run_cli(bin_path, ["status", "--data-dir", dir_no_cfg, "--profile", bad_p]).returncode != 0
+
+            # Reject --expected-email on non-delete-remote subcommands or with empty/malformed values
+            r_bad_sub = run_cli(bin_path, ["status", "--data-dir", dir_no_cfg, "--expected-email", "lin@example.com"])
+            assert r_bad_sub.returncode != 0 and "expected-email" in r_bad_sub.stderr, r_bad_sub.stderr
+            for bad_em in ("   ", "bad-email", "a@@b"):
+                r_bad_em = run_cli(bin_path, ["delete-remote", "--confirm", "--data-dir", dir_no_cfg, "--expected-email", bad_em])
+                assert r_bad_em.returncode != 0 and "expected-email" in r_bad_em.stderr, (bad_em, r_bad_em.stderr)
 
             dir_bad = os.path.join(tmp, "bad_state")
             kr_bad = os.path.join(tmp, "kr_bad")
@@ -806,6 +816,56 @@ def run_all_tests(bin_path):
             r = run_cli(bin_path, common_sync + ["--profile", "work", "--data-dir", dir_multi, "--keyring-file", kr_multi], env=sync_env)
             assert r.returncode == 0 and json.load(open(os.path.join(pdir(dir_multi, "work"), "state.json")))["device_id"] == "pending-dev-b"
             assert not os.path.exists(os.path.join(pdir(dir_multi, "work"), "state.json.pending"))
+
+            # Real TOCTOU race for delete-remote --expected-email:
+            # 1) state.json is A (lin@example.com) + stale status.json is A synced, state.json.pending points to B (other@example.com),
+            #    keyring has B, B has Drive files -> delete-remote --confirm --expected-email LIN@example.com MUST fail with 0 LIST,
+            #    0 DELETE, preserve B's files, and update status.json to error (no longer A's synced).
+            state.add_file("v1/devices/other-toctou/meta.json", b'{"schema_version":1}', email="other@example.com")
+            json.dump({"device_id": "dev-a-old", "account_email": "lin@example.com", "file_ids": {}, "history_cursors": {}, "history_cursor_fids": {}, "last_sync_ms": 0, "content_hashes": {}, "next_retry_ms": 0}, open(os.path.join(pdir(dir_multi, "work"), "state.json"), "w"))
+            json.dump({"state": "synced", "message": "Synced", "account_email": "lin@example.com", "last_sync_ms": 1000, "next_retry_ms": 0}, open(os.path.join(pdir(dir_multi, "work"), "status.json"), "w"))
+            json.dump({"device_id": "dev-b-pending", "account_email": "other@example.com", "file_ids": {}, "history_cursors": {}, "history_cursor_fids": {}, "last_sync_ms": 0, "content_hashes": {}, "next_retry_ms": 0}, open(os.path.join(pdir(dir_multi, "work"), "state.json.pending"), "w"))
+            before_lists = sum(1 for m, p in state.drive_requests if m == "GET" and "/files" in p)
+            before_deletes = sum(1 for m, _ in state.drive_requests if m == "DELETE")
+            r = run_cli(
+                bin_path,
+                ["delete-remote", "--confirm", "--expected-email", "LIN@example.com", "--profile", "work", "--data-dir", dir_multi, "--keyring-file", kr_multi, "--api-base", f"{base_url}/drive/v3"],
+                env=sync_env,
+            )
+            after_lists = sum(1 for m, p in state.drive_requests if m == "GET" and "/files" in p)
+            after_deletes = sum(1 for m, _ in state.drive_requests if m == "DELETE")
+            assert r.returncode != 0 and "Account changed" in r.stderr, (r.returncode, r.stderr)
+            assert after_lists == before_lists and after_deletes == before_deletes and len(other_files) > 0, "TOCTOU delete-remote must issue 0 LISTs & 0 DELETEs and preserve B's files"
+            st_after = json.load(open(os.path.join(pdir(dir_multi, "work"), "status.json")))
+            assert st_after["state"] == "error" and st_after["account_email"] == "other@example.com" and "Account changed" in st_after["message"], st_after
+
+            # 2) Local state.account_email matches --expected-email, but live /about returns a different email -> fail closed with 0 LIST, 0 DELETE, status.json = error
+            json.dump({"state": "synced", "message": "Synced", "account_email": "other@example.com", "last_sync_ms": 1000, "next_retry_ms": 0}, open(os.path.join(pdir(dir_multi, "work"), "status.json"), "w"))
+            with state.lock:
+                state.about_override_email = "switched@example.com"
+            before_lists2 = sum(1 for m, p in state.drive_requests if m == "GET" and "/files" in p)
+            before_deletes2 = sum(1 for m, _ in state.drive_requests if m == "DELETE")
+            r = run_cli(
+                bin_path,
+                ["delete-remote", "--confirm", "--expected-email", "other@example.com", "--profile", "work", "--data-dir", dir_multi, "--keyring-file", kr_multi, "--api-base", f"{base_url}/drive/v3"],
+                env=sync_env,
+            )
+            with state.lock:
+                state.about_override_email = None
+            after_lists2 = sum(1 for m, p in state.drive_requests if m == "GET" and "/files" in p)
+            after_deletes2 = sum(1 for m, _ in state.drive_requests if m == "DELETE")
+            assert r.returncode != 0 and "Account changed" in r.stderr, (r.returncode, r.stderr)
+            assert after_lists2 == before_lists2 and after_deletes2 == before_deletes2 and len(other_files) > 0, "Live /about mismatch must issue 0 LISTs & 0 DELETEs"
+            st_after2 = json.load(open(os.path.join(pdir(dir_multi, "work"), "status.json")))
+            assert st_after2["state"] == "error" and "Account changed" in st_after2["message"], st_after2
+
+            # Matching --expected-email (other@example.com) deletes B's Drive files cleanly!
+            r = run_cli(
+                bin_path,
+                ["delete-remote", "--confirm", "--expected-email", "  OTHER@example.com ", "--profile", "work", "--data-dir", dir_multi, "--keyring-file", kr_multi, "--api-base", f"{base_url}/drive/v3"],
+                env=sync_env,
+            )
+            assert r.returncode == 0 and len(other_files) == 0, (r.returncode, r.stderr, other_files)
 
             # Verify sibling `personal` profile still belongs to lin@example.com and syncs cleanly after `work` switched
             with state.lock:

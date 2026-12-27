@@ -28,4 +28,7 @@ test "parse_cli_flags_and_scopes" {
     }
   }
   assert(scopes.tabs && scopes.history && !scopes.spaces && !scopes.bookmarks && !scopes.extensions, "scope filter")
+  assert(validate_expected_email("  Lin@Example.com \n") == Ok("Lin@Example.com"), "trim valid expected email")
+  assert(validate_expected_email("").is_err() && validate_expected_email("   ").is_err(), "reject blank expected email")
+  assert(validate_expected_email("not-an-email").is_err() && validate_expected_email("@a.com").is_err() && validate_expected_email("a@").is_err() && validate_expected_email("a@@b").is_err() && validate_expected_email("a@b@c.com").is_err() && validate_expected_email("a b@c.com").is_err(), "reject malformed expected email")
 }
