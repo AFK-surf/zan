@@ -21,6 +21,7 @@ pub let SETTINGS_TAB_GENERAL : Int = 0
 pub let SETTINGS_TAB_PROFILES : Int = 1
 pub let SETTINGS_TAB_SPACES : Int = 2
 pub let SETTINGS_TAB_BOOSTS : Int = 3
+pub let SETTINGS_TAB_SYNC : Int = 4
 pub let SETTINGS_TAB_SHORTCUTS : Int = 6
 pub let SETTINGS_TAB_ABOUT : Int = 7
 ///| The Settings dialog's outer corner radius (pt), shared with the host's native glass/acrylic region.
@@ -140,9 +141,9 @@ struct SpCategory {
   name : String
 }
 
-///| The pages, Profiles, Spaces and Boosts among them where the panel is given one (`extra_profiles`, `extra_spaces`,
-///| `extra_boosts`).
-fn sp_categories(profiles : Bool, spaces : Bool, boosts : Bool) -> Array[SpCategory] {
+///| The pages, Profiles, Spaces, Boosts and Sync among them where the panel is given one (`extra_profiles`, `extra_spaces`,
+///| `extra_boosts`, `extra_sync`).
+fn sp_categories(profiles : Bool, spaces : Bool, boosts : Bool, sync : Bool) -> Array[SpCategory] {
   let cats = [SpCategory::{ idx: SETTINGS_TAB_GENERAL, group: 0, icon: "settings", name: "General" }]
   if profiles {
     cats.push(SpCategory::{ idx: SETTINGS_TAB_PROFILES, group: 0, icon: ICON_PROFILE, name: "Profiles" })
@@ -152,6 +153,9 @@ fn sp_categories(profiles : Bool, spaces : Bool, boosts : Bool) -> Array[SpCateg
   }
   if boosts {
     cats.push(SpCategory::{ idx: SETTINGS_TAB_BOOSTS, group: 0, icon: "palette", name: "Boosts" })
+  }
+  if sync {
+    cats.push(SpCategory::{ idx: SETTINGS_TAB_SYNC, group: 0, icon: "cloud", name: "Sync" })
   }
   cats.push(SpCategory::{ idx: SETTINGS_TAB_SHORTCUTS, group: 2, icon: "command", name: "Shortcuts" })
   cats.push(SpCategory::{ idx: SETTINGS_TAB_ABOUT, group: 0, icon: "info", name: "About" })
@@ -548,6 +552,7 @@ fn sp_nav_item(
   has_match : (Int, String) -> Bool,
   pick : (Int) -> Unit,
   material : () -> SettingsMaterial,
+  disabled_by~ : () -> Bool = fn() { false },
 ) -> Unit {
   let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
   let dimmed = fn() -> Bool {
@@ -558,6 +563,7 @@ fn sp_nav_item(
     parent,
     fn() { cat.name },
     fn(_v : view::View) -> Unit { pick(cat.idx) },
+    disabled=disabled_by,
     fn(b : view::View, btn : headless::Button) -> Unit {
       // (the selected face is not this row's: one face slides between the rows, drawn by the list)
       let hov_t = sk_face(b, fn() { btn.hovered() && !is_act() }, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
@@ -601,12 +607,14 @@ fn sp_sliding_face(
   list : view::View,
   at : () -> Double,
   across~ : Bool = false,
-  cells~ : Int = 3,
+  cells_by~ : () -> Int = fn() -> Int { 3 },
   instant~ : () -> Bool = fn() -> Bool { false },
 ) -> Unit {
   let slide = sk_follow(list, at, ms=SK_SLIDE_MS, instant=instant)
-  let n = cells.max(1).to_double()
-  let cell_w = fn() { ((list.laid_size_told().unwrap_or((0.0, 0.0)).0) - SP_2 * (n - 1.0)) / n }
+  let cell_w = fn() {
+    let n = cells_by().max(1).to_double()
+    ((list.laid_size_told().unwrap_or((0.0, 0.0)).0) - SP_2 * (n - 1.0)) / n
+  }
   let _ = list.box(fn(face : view::View) -> Unit {
     let _ = face
     .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), if across { None } else { Some(SP_0) }, None))
@@ -629,38 +637,46 @@ fn sp_strip_item(
   has_match : (Int, String) -> Bool,
   pick : (Int) -> Unit,
   material : () -> SettingsMaterial,
+  disabled_by~ : () -> Bool = fn() { false },
 ) -> Unit {
   let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
   let dimmed = fn() -> Bool {
     let qq = q()
     qq.trim() != "" && !has_match(cat.idx, qq) && !is_act()
   }
-  let _ = parent.box(fn(cell : view::View) -> Unit {
-    let _ = cell.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
-    let _ = headless::button(
-      cell,
-      fn() { cat.name },
-      fn(_v : view::View) -> Unit { pick(cat.idx) },
-      fn(b : view::View, btn : headless::Button) -> Unit {
-        // (as the sidebar's rows: the selected face slides under them, drawn by the strip; hover is half its wash)
-        let hov_t = sk_face(b, fn() { btn.hovered() && !is_act() }, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
-        let _ = b
-        .height(view::Live::Is(Some(SP_32)))
-        .padding(view::Live::Is((SP_4, SP_0, SP_4, SP_0)))
-        .radius(view::Live::Is(SHELL_ROW_R))
-        .center()
-        .cut()
-        .focus_ring(view::Live::By(fn() {
-          let t = ui::tree_theme()
-          Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
-        }))
-        .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(lg::is_dark_in(b)), 0.5 * hov_t()) }))
-        let _ = <ui::Text in={b} size={TX_BODY} lines={1} color_by=>{if dimmed() { settings_nav_dimmed_ink(material(), lg::is_dark_in(b)) } else { lg::surface_in(b).ink }} text={cat.name} />.allow_ellipsis(
-          view::Live::Is(true),
-        )
-      },
-    )
-  })
+  let _ = headless::button(
+    parent,
+    fn() { cat.name },
+    fn(_v : view::View) -> Unit { pick(cat.idx) },
+    disabled=disabled_by,
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let hov_t = sk_face(b, fn() { btn.hovered() && !is_act() }, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
+      let _ = b
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .height(view::Live::Is(Some(SP_32)))
+      .padding(view::Live::Is((SP_4, SP_0, SP_4, SP_0)))
+      .radius(view::Live::Is(SHELL_ROW_R))
+      .center()
+      .cut()
+      .focus_ring(view::Live::By(fn() {
+        let t = ui::tree_theme()
+        Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
+      }))
+      .ground(view::Live::By(fn() {
+        if is_act() {
+          sp_selected_face(lg::is_dark_in(b))
+        } else {
+          lg::alpha(shell_wash_hover(lg::is_dark_in(b)), 0.5 * hov_t())
+        }
+      }))
+      .shadow(view::Live::By(fn() { if is_act() { shell_row_lift(lg::is_dark_in(b)) } else { (0.0, 0.0, 0x00000000L) } }))
+      .shadow_outside(view::Live::Is(true))
+      let _ = <ui::Text in={b} size={TX_BODY} weight={500} lines={1} color_by=>{if dimmed() { settings_nav_dimmed_ink(material(), lg::is_dark_in(b)) } else { lg::surface_in(b).ink }} text={cat.name} />.allow_ellipsis(
+        view::Live::Is(true),
+      )
+    },
+  )
 }
 
 fn sp_filter_bar(parent : view::View, ff : ui::Field, material : () -> SettingsMaterial) -> Unit {
@@ -875,6 +891,9 @@ pub fn build_settings_panel(
   spaces_has_match~ : Option[(String) -> Bool] = None,
   extra_boosts~ : Option[(view::View, () -> String) -> Unit] = None,
   boosts_has_match~ : Option[(String) -> Bool] = None,
+  extra_sync~ : Option[(view::View, () -> String) -> Unit] = None,
+  sync_has_match~ : Option[(String) -> Bool] = None,
+  sync_shown~ : () -> Bool = fn() { true },
   extra_about~ : Option[(view::View, () -> String) -> Unit] = None,
   about_has_match~ : Option[(String) -> Bool] = None,
   open_url~ : Option[(String) -> Unit] = None,
@@ -907,13 +926,21 @@ pub fn build_settings_panel(
     }
   }
   let is_narrow = fn() -> Bool { live_win_w() < sp_narrow_breakpoint }
-  let cats = sp_categories(extra_profiles is Some(_), extra_spaces is Some(_), extra_boosts is Some(_))
+  let sync_visible = fn() -> Bool { extra_sync is Some(_) && sync_shown() }
+  let cats_all = sp_categories(extra_profiles is Some(_), extra_spaces is Some(_), extra_boosts is Some(_), extra_sync is Some(_))
+  let cats_now = fn() -> Array[SpCategory] { sp_categories(extra_profiles is Some(_), extra_spaces is Some(_), extra_boosts is Some(_), sync_visible()) }
   let given = [
     (SETTINGS_TAB_PROFILES, "profiles", profiles_has_match),
     (SETTINGS_TAB_SPACES, "spaces", spaces_has_match),
     (SETTINGS_TAB_BOOSTS, "boosts", boosts_has_match),
+    (SETTINGS_TAB_SYNC, "sync", sync_has_match),
   ]
-  let has_match = fn(tab : Int, q : String) -> Bool { sp_tab_has_match(tab, q, general_has_match, about_has_match, given) }
+  let has_match = fn(tab : Int, q : String) -> Bool {
+    if tab == SETTINGS_TAB_SYNC && !sync_visible() {
+      return false
+    }
+    sp_tab_has_match(tab, q, general_has_match, about_has_match, given)
+  }
   let filter_query = fn() -> String {
     match props.filter_field {
       Some(f) => f.text()
@@ -948,6 +975,9 @@ pub fn build_settings_panel(
   let ever_opened = signals::signal(signals::untracked(props.open))
   let was_closed_for_slide : signals::Ref[Bool] = ui::ref_new(false)
   let pick = fn(idx : Int) -> Unit {
+    if idx == SETTINGS_TAB_SYNC && !signals::untracked(sync_visible) {
+      return
+    }
     clear_pre_filter()
     was_closed_for_slide.v = false
     if props.active_tab.untracked() != idx {
@@ -1059,13 +1089,15 @@ pub fn build_settings_panel(
         }
         return
       }
+      let safe_tab = fn(tab : Int) -> Int { if tab == SETTINGS_TAB_SYNC && !sync_visible() { SETTINGS_TAB_GENERAL } else { tab } }
       let cur = props.active_tab.untracked()
       if qq == "" {
         match pre_filter_tab.v {
           Some(prev) => {
             pre_filter_tab.v = None
-            if prev != cur && pre_filter_seq.v == open_seq() {
-              props.active_tab.set(prev)
+            let dst = safe_tab(prev)
+            if dst != cur && pre_filter_seq.v == open_seq() {
+              props.active_tab.set(dst)
             }
           }
           None => ()
@@ -1094,7 +1126,7 @@ pub fn build_settings_panel(
         return
       }
       let mut found_tab : Option[Int] = None
-      for c in cats {
+      for c in cats_now() {
         if has_match(c.idx, qq) {
           found_tab = Some(c.idx)
           break
@@ -1104,7 +1136,10 @@ pub fn build_settings_panel(
         Some(target) => props.active_tab.set(target)
         None =>
           match pre_filter_tab.v {
-            Some(orig) => if cur != orig { props.active_tab.set(orig) }
+            Some(orig) => {
+              let dst = safe_tab(orig)
+              if cur != dst { props.active_tab.set(dst) }
+            }
             None => ()
           }
       }
@@ -1274,19 +1309,59 @@ pub fn build_settings_panel(
                 None => ()
               }
               nav.show(fn() { !is_narrow() }, at_once=true, fn(grp : view::View) -> Unit {
-                let _ = grp.gap(view::Live::Is(SP_4))
-                // One selected face for the list, sliding to the page shown (from a pick, or the search taking you to
-                // the page that has the match): the sidebar's selected-tab wash and lift.
-                sp_sliding_face(grp, fn() { sp_cat_pos(cats, props.active_tab.get()).to_double() }, instant=slide_instant)
-                for c in cats {
-                  sp_nav_item(grp, c, props, filter_query, has_match, pick, material)
+                let cats_no_sync = sp_categories(extra_profiles is Some(_), extra_spaces is Some(_), extra_boosts is Some(_), false)
+                let sync_idx = sp_cat_pos(cats_all, SETTINGS_TAB_SYNC)
+                let sync_t = sk_follow(grp, fn() { if sync_visible() { 1.0 } else { 0.0 } }, ms=150.0, instant=slide_instant)
+                // One selected face for the list, sliding to the page shown and shifting in lockstep with Sync reveal.
+                sp_sliding_face(
+                  grp,
+                  fn() {
+                    let tab = props.active_tab.get()
+                    if tab == SETTINGS_TAB_SYNC {
+                      sync_idx.to_double()
+                    } else {
+                      let b = sp_cat_pos(cats_no_sync, tab)
+                      if b >= sync_idx { b.to_double() + sync_t() } else { b.to_double() }
+                    }
+                  },
+                  instant=fn() {
+                    let st = sync_t()
+                    slide_instant() || (st > 0.001 && st < 0.999)
+                  },
+                )
+                for idx_c, c in cats_all {
+                  let is_last = idx_c + 1 == cats_all.length()
+                  if c.idx == SETTINGS_TAB_SYNC {
+                    grp.show(fn() { sync_t() > 0.001 }, at_once=true, fn(slot : view::View) -> Unit {
+                      let _ = slot
+                      .height(view::Live::By(fn() { Some(sync_t() * SP_32) }))
+                      .margin(view::Live::By(fn() { (SP_0, SP_0, SP_0, sync_t() * SP_4) }))
+                      .alpha(view::Live::By(fn() { sync_t() }))
+                      .points(view::Live::By(sync_visible))
+                      .clips(view::Live::Is(true))
+                      sp_nav_item(slot, c, props, filter_query, has_match, pick, material, disabled_by=fn() { !sync_visible() })
+                    })
+                  } else if is_last {
+                    sp_nav_item(grp, c, props, filter_query, has_match, pick, material)
+                  } else {
+                    let _ = grp.box(fn(row_wrap : view::View) -> Unit {
+                      let _ = row_wrap.margin(view::Live::Is((SP_0, SP_0, SP_0, SP_4)))
+                      sp_nav_item(row_wrap, c, props, filter_query, has_match, pick, material)
+                    })
+                  }
                 }
               })
               nav.show(is_narrow, at_once=true, fn(line : view::View) -> Unit {
                 let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_2))
-                sp_sliding_face(line, fn() { sp_cat_pos(cats, props.active_tab.get()).to_double() }, across=true, cells=cats.length(), instant=slide_instant)
-                for c in cats {
-                  sp_strip_item(line, c, props, filter_query, has_match, pick, material)
+                for c in cats_all {
+                  if c.idx == SETTINGS_TAB_SYNC {
+                    line.show(sync_visible, at_once=true, fn(slot : view::View) -> Unit {
+                      let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+                      sp_strip_item(slot, c, props, filter_query, has_match, pick, material)
+                    })
+                  } else {
+                    sp_strip_item(line, c, props, filter_query, has_match, pick, material)
+                  }
                 }
               })
             })
@@ -1304,7 +1379,8 @@ pub fn build_settings_panel(
               let page_seen = ui::ref_new(picks.v)
               let last_tab = ui::ref_new(props.active_tab.untracked())
               pane.reacts(fn() { props.active_tab.get() }, fn(tab : Int) -> Unit {
-                let from = sp_cat_pos(cats, last_tab.v)
+                let cur_cats = cats_now()
+                let from = sp_cat_pos(cur_cats, last_tab.v)
                 last_tab.v = tab
                 // (each page from its top: a list scrolled down is not where the next page starts)
                 pane_scroll.put(0.0)
@@ -1313,10 +1389,20 @@ pub fn build_settings_panel(
                   return
                 }
                 page_seen.v = picks.v
-                page_dir.v = if sp_cat_pos(cats, tab) > from { 1.0 } else { -1.0 }
+                page_dir.v = if sp_cat_pos(cur_cats, tab) > from { 1.0 } else { -1.0 }
                 page_way.put(0.0)
                 shell_go(page_way, pane, 1.0, SK_PAGE_MS, ease=shell_ease_out())
               }, at_start=false)
+              pane.reacts(sync_visible, fn(vis : Bool) -> Unit {
+                if !vis {
+                  if pre_filter_tab.v is Some(SETTINGS_TAB_SYNC) {
+                    pre_filter_tab.v = Some(SETTINGS_TAB_GENERAL)
+                  }
+                  if props.active_tab.untracked() == SETTINGS_TAB_SYNC {
+                    props.active_tab.set(SETTINGS_TAB_GENERAL)
+                  }
+                }
+              }, at_start=true)
 
               let _ = pane.box(fn(hdr : view::View) -> Unit {
                 let _ = hdr
@@ -1326,7 +1412,7 @@ pub fn build_settings_panel(
                 .margin(view::Live::Is((SP_0, SP_8, SP_0, SP_0)))
                 // (the close button as far from the pane's side as from its top: the 8pt margin and the band's 8pt)
                 .padding(view::Live::Is((SP_20, SP_0, SP_16, SP_0)))
-                let _ = shell_panel_header(hdr, fn() { sp_category(cats, props.active_tab.get()).name }, "Close Settings", close_now, trailing=fn(tr : view::View) -> Unit {
+                let _ = shell_panel_header(hdr, fn() { sp_category(cats_now(), props.active_tab.get()).name }, "Close Settings", close_now, trailing=fn(tr : view::View) -> Unit {
                   match shortcuts {
                     Some(h) => sp_shortcuts_reset(tr, fn() { props.active_tab.get() == SETTINGS_TAB_SHORTCUTS }, h)
                     None => ()
@@ -1370,6 +1456,14 @@ pub fn build_settings_panel(
                     None => ()
                   }
                 }
+                match extra_sync {
+                  Some(cb) =>
+                    pg.show(fn() { props.active_tab.get() == SETTINGS_TAB_SYNC && sync_visible() }, at_once=true, fn(v : view::View) -> Unit {
+                      let _ = v.gap(view::Live::Is(SP_24))
+                      cb(v, filter_query)
+                    })
+                  None => ()
+                }
                 tab_view(SETTINGS_TAB_SHORTCUTS, fn(v) { sp_build_shortcuts(v, filter_query, shortcuts) })
                 tab_view(SETTINGS_TAB_ABOUT, fn(v) {
                   sp_build_about(v, filter_query, extra_about=extra_about, open_url=open_url)
@@ -1394,7 +1488,7 @@ pub fn build_settings_panel(
                         let qq = filter_query().trim()
                         let cur = props.active_tab.get()
                         let mut any = false
-                        for c in cats {
+                        for c in cats_now() {
                           if c.idx != cur && has_match(c.idx, qq) {
                             any = true
                           }
@@ -1404,9 +1498,13 @@ pub fn build_settings_panel(
                     />
                     let _ = emp.box(fn(acts : view::View) -> Unit {
                       let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_6)).padding(view::Live::Is((SP_0, SP_6, SP_0, SP_0)))
-                      for c in cats {
+                      for c in cats_all {
                         acts.show(
-                          fn() { c.idx != props.active_tab.get() && has_match(c.idx, filter_query().trim()) },
+                          fn() {
+                            (c.idx != SETTINGS_TAB_SYNC || sync_visible()) &&
+                            c.idx != props.active_tab.get() &&
+                            has_match(c.idx, filter_query().trim())
+                          },
                           at_once=true,
                           fn(slot : view::View) -> Unit {
                             let _ = sk_button(slot, fn() { "Found in " + c.name }, fn() { pick(c.idx) }, text_by=fn() { c.name })

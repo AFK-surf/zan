@@ -1,0 +1,646 @@
+// Unit and UI tests for optional Google Drive sync (`PDR-012`):
+//   - Mixed-version safety (`!sync_supported`)
+//   - Snapshot JSON parsing & URL/favicon filtering
+//   - Relative time formatting & host-message isolation
+//   - Settings → About (`Early Access` toggle, `Sync settings`, paused footnote)
+//   - Settings → Sync (all states, Google G button, waiting states, 3-card layout, delete confirm dialog)
+//   - Library → Other Devices (signed-in-only visibility, empty state, >1h relative time, 8-tab collapse, keyboard nav)
+//   - Light/Dark `contrast_faults == 0`, narrow 480pt/560pt layout, and `assert_shadow_clip`
+
+fn sync_test_snapshot_json(
+  dark~ : Bool = false,
+  include_sync~ : Bool = true,
+  configured~ : Bool = true,
+  feature_enabled_json~ : String = "\"featureEnabled\":true,",
+  enabled~ : Bool = true,
+  state~ : String = "synced",
+  message~ : String = "",
+  email~ : String = "lin@example.com",
+  last_sync_ms~ : Int64 = 0L,
+  scopes_json~ : String = "{\"tabs\":true,\"history\":true,\"spaces\":true,\"bookmarks\":true,\"extensions\":false}",
+  include_scopes~ : Bool = true,
+  other_devices_json~ : String = "[]",
+  ov_open~ : Bool = true,
+  ov_scope~ : String = "sync",
+  seq~ : Int = 1,
+  profile_id~ : String = "Default",
+) -> String {
+  let scopes_part = if include_scopes { ",\"scopes\":" + scopes_json } else { "" }
+  let sync_part = if include_sync {
+    ",\"syncStatus\":{\"configured\":\{configured},\{feature_enabled_json}\"enabled\":\{enabled},\"state\":\"\{state}\",\"message\":\"\{message}\",\"accountEmail\":\"\{email}\",\"lastSyncMs\":\{last_sync_ms},\"nextRetryMs\":0,\"deviceId\":\"dev-self\",\"pendingChanges\":false,\"syncedScopes\":[\"tabs\"]\{scopes_part}}" +
+    ",\"otherDevices\":" + other_devices_json
+  } else {
+    ""
+  }
+  "{\"windowId\":\"w-sync\",\"darkMode\":\{dark},\"activeProfileId\":\"\{profile_id}\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/\",\"sidebarWidth\":240,\"windowWidth\":1280,\"windowHeight\":800,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Work\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"\{profile_id}\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"spaceId\":\"sp-a\"}]" +
+  sync_part +
+  ",\"overlay\":{\"open\":\{ov_open},\"seq\":\{seq},\"intent\":\"settings\",\"scope\":\"\{ov_scope}\",\"initialQuery\":\"\"}}"
+}
+
+fn sync_sample_devices_json() -> String {
+  let now = ui::tester_wall.to_int64()
+  let two_hr_ago = now - 7200000L
+  let recent = now - 300000L
+  "[" +
+  "{\"deviceId\":\"dev-mac\",\"deviceName\":\"Studio Mac\",\"platform\":\"macos\",\"updatedAtMs\":\{recent},\"tabs\":[" +
+  "{\"title\":\"Zan Design Docs\",\"url\":\"https://docs.example.com/zan\",\"spaceId\":\"sp-1\",\"faviconUrl\":\"https://docs.example.com/favicon.ico\",\"updatedAtMs\":\{recent},\"pinned\":false,\"lastActiveMs\":\{recent}}," +
+  "{\"title\":\"Bad File Tab\",\"url\":\"file:///etc/passwd\",\"spaceId\":\"sp-1\",\"faviconUrl\":\"javascript:alert(1)\",\"updatedAtMs\":\{recent},\"pinned\":false,\"lastActiveMs\":\{recent}}" +
+  "]}," +
+  "{\"deviceId\":\"dev-win\",\"deviceName\":\"Desk PC\",\"platform\":\"windows\",\"updatedAtMs\":\{two_hr_ago},\"tabs\":[" +
+  "{\"title\":\"Release Notes\",\"url\":\"http://notes.example.com/release\",\"spaceId\":\"sp-2\",\"faviconUrl\":\"ftp://bad.example/x.ico\",\"updatedAtMs\":\{two_hr_ago},\"pinned\":true,\"lastActiveMs\":\{two_hr_ago}}" +
+  "]}," +
+  "{\"deviceId\":\"dev-ios\",\"deviceName\":\"Lin Phone\",\"platform\":\"ios\",\"updatedAtMs\":\{recent},\"tabs\":[" +
+  "{\"title\":\"Reading List\",\"url\":\"https://read.example.com/a\",\"spaceId\":\"sp-3\",\"faviconUrl\":\"\",\"updatedAtMs\":\{recent},\"pinned\":false,\"lastActiveMs\":\{recent}}" +
+  "]}," +
+  "{\"deviceId\":\"dev-and\",\"deviceName\":\"Pixel\",\"platform\":\"android\",\"updatedAtMs\":\{recent},\"tabs\":[" +
+  "{\"title\":\"Maps\",\"url\":\"https://maps.example.com/\",\"spaceId\":\"sp-4\",\"faviconUrl\":\"\",\"updatedAtMs\":\{recent},\"pinned\":false,\"lastActiveMs\":\{recent}}" +
+  "]}," +
+  "{\"deviceId\":\"dev-unk\",\"deviceName\":\"Lab Box\",\"platform\":\"plan9\",\"updatedAtMs\":\{recent},\"tabs\":[" +
+  "{\"title\":\"Lab\",\"url\":\"https://lab.example.com/\",\"spaceId\":\"sp-5\",\"faviconUrl\":\"\",\"updatedAtMs\":\{recent},\"pinned\":false,\"lastActiveMs\":\{recent}}" +
+  "]}" +
+  "]"
+}
+
+fn sync_many_tabs_device_json(count : Int) -> String {
+  let now = ui::tester_wall.to_int64()
+  let sb = StringBuilder()
+  sb.write_string("[{\"deviceId\":\"dev-big\",\"deviceName\":\"Workstation\",\"platform\":\"macos\",\"updatedAtMs\":\{now - 120000L},\"tabs\":[")
+  let mut i = 0
+  while i < count {
+    if i > 0 { sb.write_string(",") }
+    // Ascending lastActiveMs in JSON to verify sorting puts highest lastActiveMs first.
+    let ts = now - (count - i).to_int64() * 60000L
+    sb.write_string("{\"title\":\"Tab #\{i + 1}\",\"url\":\"https://tab\{i + 1}.example.com/page\",\"spaceId\":\"sp-1\",\"faviconUrl\":\"\",\"updatedAtMs\":\{ts},\"pinned\":false,\"lastActiveMs\":\{ts}}")
+    i += 1
+  }
+  sb.write_string("]}]")
+  sb.to_string()
+}
+
+fn sync_assert_no_jargon(t : ui::Tester, context : String) -> Unit {
+  let mut buf = ""
+  for item in t.words() {
+    buf = buf + " " + item.0
+  }
+  let lo = ov_ascii_lower(buf)
+  let forbidden = [
+    "appdatafolder",
+    "drive.appdata",
+    "etag",
+    "pkce",
+    "refresh_token",
+    "webdav",
+    "json",
+    "end-to-end encrypted",
+  ]
+  for w in forbidden {
+    debug_assert(!lo.contains(w), "\{context}: forbidden jargon '\{w}' found in visible UI strings: \{buf}")
+  }
+}
+
+test "Sync snapshot decoding, relative times, and host-message isolation" {
+  // 1. All 5 states + unknown state folding to error + missing scopes -> false + featureEnabled parsing
+  for st in ["signed_out", "syncing", "synced", "paused_reauth", "error"] {
+    let snap = parse_snapshot_json(sync_test_snapshot_json(state=st, include_scopes=false))
+    debug_assert(snap.sync_supported, "syncStatus present => sync_supported=true")
+    debug_assert(snap.sync_status.feature_enabled, "featureEnabled=true must decode true")
+    debug_assert(snap.sync_status.state == st, "state \{st} must round-trip")
+    debug_assert(!snap.sync_status.scopes.tabs && !snap.sync_status.scopes.history && !snap.sync_status.scopes.spaces && !snap.sync_status.scopes.bookmarks && !snap.sync_status.scopes.extensions, "missing scopes must default all false")
+  }
+  let unk = parse_snapshot_json(sync_test_snapshot_json(state="alien_state"))
+  debug_assert(unk.sync_status.state == "error", "unknown state must fold to error")
+
+  // featureEnabled missing / false / wrong-type -> false
+  let fe_missing = parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json=""))
+  debug_assert(!fe_missing.sync_status.feature_enabled, "missing featureEnabled must default false")
+  let fe_false = parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,"))
+  debug_assert(!fe_false.sync_status.feature_enabled, "featureEnabled=false must decode false")
+  let fe_bad = parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":\"yes\","))
+  debug_assert(!fe_bad.sync_status.feature_enabled, "wrong-type featureEnabled must fall back to false")
+
+  // 2. Relative time formatting (P0-3 & P1-3)
+  let now = ui::tester_wall
+  let now_i = now.to_int64()
+  debug_assert(sync_format_synced_ago(0L, now) == "Synced just now", "0 => just now")
+  debug_assert(sync_format_synced_ago(now_i - 30000L, now) == "Synced just now", "30s => just now")
+  debug_assert(sync_format_synced_ago(now_i - 5L * 60000L, now) == "Synced 5 min ago", "5m => 5 min ago")
+  debug_assert(sync_format_synced_ago(now_i - 2L * 3600000L, now) == "Synced 2 hr ago", "2h => 2 hr ago")
+  debug_assert(sync_format_synced_ago(now_i - 30L * 3600000L, now) == "Synced yesterday", "30h => yesterday")
+  // 2026-12-24T12:00:00Z = 1798113600000ms
+  debug_assert(sync_format_month_day(1798113600000L) == "Dec 24", "Dec 24 formatting: " + sync_format_month_day(1798113600000L))
+  debug_assert(sync_format_device_ago(now_i - 1800000L, now) == "", "<1h device timestamp hidden")
+  debug_assert(sync_format_device_ago(now_i - 2L * 3600000L, now) == "2 hr ago", "2h device timestamp")
+  debug_assert(sync_format_device_ago(now_i - 30L * 3600000L, now) == "Yesterday", "yesterday device timestamp")
+
+  // 3. Host raw message NEVER surfaces in UI summary (P0-3)
+  let leaked = parse_snapshot_json(sync_test_snapshot_json(
+    state="error",
+    message="Couldn't read local sync data. PKCE appDataFolder ETag S3",
+  )).sync_status
+  debug_assert(sync_status_summary(leaked, now_ms=now) == "Couldn't sync just now. Zan will try again.", "raw host message must never leak")
+  let reauth = parse_snapshot_json(sync_test_snapshot_json(state="paused_reauth", message="refresh_token expired")).sync_status
+  debug_assert(sync_status_summary(reauth, now_ms=now) == "Sign in again to keep syncing.", "reauth copy fixed")
+  debug_assert(sync_status_summary(reauth, now_ms=now, reauth_waiting=true) == "Waiting for Google…", "reauth waiting copy")
+
+  // 4. URL validation parity with ShouldSyncUrl
+  debug_assert(sync_is_http_url("https://example.com/a") && sync_is_http_url("http://example.com:8080/b"), "valid http/https")
+  for bad_url in [
+    "", "https://", "https://?q", "https://#frag", "https://user:pass@host/",
+    "https://:443/", "https://example.com/with space", " https://example.com/",
+    "https://example.com/\n", "file:///etc/passwd", "javascript:alert(1)",
+  ] {
+    debug_assert(!sync_is_http_url(bad_url), "invalid URL must be rejected: \{bad_url}")
+  }
+
+  // 5. otherDevices platforms & URL/favicon filtering
+  let dev_snap = parse_snapshot_json(sync_test_snapshot_json(other_devices_json=sync_sample_devices_json()))
+  debug_assert(dev_snap.other_devices.length() == 5, "all 5 platforms preserved")
+  debug_assert(dev_snap.other_devices[0].tabs.length() == 1, "file:// tab filtered")
+  debug_assert(dev_snap.other_devices[1].tabs[0].favicon_url == "", "ftp:// favicon cleared")
+  debug_assert(dev_snap.other_devices[4].platform == "plan9", "unknown platform preserved in model")
+}
+
+test "Mixed-version safety (!sync_supported): Settings hides Sync & About toggle, Library hides Other Devices" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19101, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(include_sync=false, ov_scope="all")))
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(!store.sync_supported.untracked(), "old host snapshot must set sync_supported=false")
+    debug_assert(t.query(view::Role::Button, label="Sync") is None, "old host must hide Sync tab in Settings")
+    t.dispose()
+
+    let old_about = SidebarStore::new(19103, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let oat = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, old_about, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    oat.draw()
+    old_about.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(include_sync=false, ov_scope="about")))
+    oat.run_for(300.0)
+    oat.draw()
+    debug_assert(oat.query(view::Role::Switch, label="Sync with Google Drive") is None, "old host must hide Early Access sync switch in About")
+    oat.dispose()
+
+    let lib_store = SidebarStore::new(19102, fn(m, p) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    lib_store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(include_sync=false, ov_open=false)))
+    let lt = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, lib_store) }, w=320.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    lt.draw()
+    lt.click(view::Role::Button, label="Library")
+    lt.run_for(400.0)
+    lt.draw()
+    debug_assert(lt.query(view::Role::Button, label="Other Devices") is None, "old host must hide Other Devices in Library")
+    lt.dispose()
+  })
+}
+
+test "About Early Access toggle (featureEnabled): OFF hides Sync, ON adds Sync settings link, paused footnote, search-clear OFF fallback" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19105, fn(m, p) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+
+    // 1. Default OFF (signed out): Early Access group + Sync with Google Drive OFF, no Sync settings row, Sync tab hidden
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="", enabled=false, state="signed_out", email="", ov_scope="about", seq=1)))
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Sync") is None, "featureEnabled=false must hide Sync tab")
+    debug_assert(ov_about_has_match(store, "sync"), "searching 'sync' while OFF must match About")
+    let _ = t.scroll_all_to_end()
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(t.rect_of("Early Access") is Some(_), "About group title must be Early Access")
+    debug_assert(t.rect_of("Adds Sync to Settings and Other Devices to Library.") is Some(_), "default About footnote")
+    debug_assert(t.query(view::Role::Button, label="Sync settings") is None, "Sync settings link hidden when OFF")
+    let sw = t.get(view::Role::Switch, label="Sync with Google Drive")
+    debug_assert(sw.check == Some(view::Check::Off), "About switch must default unchecked")
+    sync_assert_no_jargon(t, "about_sync_off")
+    debug_assert(t.contrast_faults().length() == 0, "About Sync OFF contrast_faults == 0")
+    t.click(view::Role::Switch, label="Sync with Google Drive")
+    debug_assert(calls.contains("syncSetFeatureEnabled:{\"enabled\":true}"), "toggling About switch ON invokes syncSetFeatureEnabled(true)")
+    calls.clear()
+
+    // 2. P2-3: Signed in while About switch is OFF -> paused footnote
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,", enabled=true, state="synced", email="lin@example.com", ov_scope="about", seq=1)))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.rect_of("Sync is paused on this device. Turn it back on to manage your account.") is Some(_), "paused footnote when signed in & OFF")
+
+    // 3. Turn ON -> Sync tab + Sync settings press row appear; clicking Sync settings jumps to Sync page
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":true,", ov_scope="about", seq=1)))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Sync") is Some(_), "featureEnabled=true must show Sync tab")
+    debug_assert(t.query(view::Role::Button, label="Sync settings") is Some(_), "ON must show Sync settings link in About")
+    t.click(view::Role::Button, label="Sync settings")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Sync Now") is Some(_), "clicking Sync settings must navigate to Sync page")
+
+    // 4. P1 regression: same open_seq, on Sync page -> search "sync" -> flip OFF -> Clear -> lands on General (never blank)
+    t.click(view::Role::TextField, label="Filter Settings")
+    t.type_text("sync")
+    t.run_for(150.0)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,", ov_scope="about", seq=1)))
+    t.run_for(250.0)
+    t.draw()
+    t.click(view::Role::Button, label="Clear")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Sync") is None, "Sync tab stays hidden after Clear")
+    debug_assert(t.rect_of("Appearance") is Some(_), "clearing search after Sync turned OFF must land on General")
+    t.dispose()
+  })
+}
+
+test "Settings → Sync interactions: unconfigured, signed_out, waiting, failed, synced, syncing, paused_reauth, error, scopes, Sign Out, and Delete confirm" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19110, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+
+    // 1. Unconfigured
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=false, enabled=false, state="signed_out", email="")))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.rect_of("Google sign-in is unavailable in this version.") is Some(_), "unconfigured message visible")
+    debug_assert(t.query(view::Role::Button, label="Sign in with Google") is None, "unconfigured hides sign-in button")
+
+    // 2. Signed out (official Google G button + shortened copy)
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=false, state="signed_out", email="")))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.rect_of("Sync across your devices") is Some(_), "signed-out title")
+    debug_assert(t.rect_of("Tabs, history, Spaces, and bookmarks stay in step, stored in your own Google Drive.") is Some(_), "signed-out subtitle")
+    debug_assert(t.rect_of(SYNC_PRIVACY_NOTE) is Some(_), "signed-out privacy footnote")
+    sync_assert_no_jargon(t, "sync_signed_out")
+    t.click(view::Role::Button, label="Sign in with Google")
+    debug_assert(calls.contains("syncSignIn:{}"), "Sign in with Google invokes syncSignIn")
+    calls.clear()
+
+    // 3. P0-1: Sign-in waiting state (state="syncing", email="") stays on signed-out card with Waiting…
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=false, state="syncing", email="")))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.rect_of("Sync across your devices") is Some(_), "waiting state stays on signed-out card")
+    debug_assert(t.rect_of("Finish signing in with Google in your browser.") is Some(_), "waiting subtitle")
+    debug_assert(t.query(view::Role::Button, label="Waiting…") is Some(_), "waiting shows disabled Waiting… button")
+    debug_assert(t.query(view::Role::Button, label="Sign Out") is None, "waiting must NOT render fake signed-in page")
+
+    // 4. P0-1: Sign-in failed/cancelled (enabled=false, state="error") returns to signed-out card with calm copy
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=false, state="error", email="lin@example.com")))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.rect_of("Sign-in wasn't completed. Try again when you're ready.") is Some(_), "failed sign-in copy")
+    debug_assert(t.query(view::Role::Button, label="Sign in with Google") is Some(_), "failed sign-in retains Sign in with Google button")
+    debug_assert(t.query(view::Role::Button, label="Sign Out") is None, "failed sign-in hides Sign Out")
+
+    // 5. Signed in & synced (relative time, 3-card layout, Sync Now, 5 toggles, Sign Out, Delete…)
+    let two_min_ago = ui::tester_wall.to_int64() - 120000L
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="synced", email="lin@example.com", last_sync_ms=two_min_ago)))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.rect_of("lin@example.com") is Some(_), "account email shown")
+    debug_assert(t.rect_of("Synced 2 min ago") is Some(_), "relative synced time shown")
+    debug_assert(t.rect_of(SYNC_PRIVACY_NOTE) is None, "privacy note removed from signed-in page")
+    sync_assert_no_jargon(t, "sync_synced")
+    t.click(view::Role::Button, label="Sync Now")
+    debug_assert(calls.contains("syncNow:{}"), "Sync Now invokes syncNow")
+    t.click(view::Role::Switch, label="Open tabs")
+    debug_assert(calls.contains("syncSetScope:{\"scope\":\"tabs\",\"enabled\":false}"), "toggling Open tabs invokes syncSetScope")
+    t.click(view::Role::Switch, label="Extension list")
+    debug_assert(calls.contains("syncSetScope:{\"scope\":\"extensions\",\"enabled\":true}"), "toggling Extension list invokes syncSetScope")
+
+    // 6. Signed-in syncing keeps constant "Sync Now" button label (disabled)
+    calls.clear()
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="syncing", email="lin@example.com")))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.rect_of("Syncing…") is Some(_), "syncing status line")
+    debug_assert(t.query(view::Role::Button, label="Sync Now") is Some(_), "Sync Now label stays constant while syncing")
+
+    // 7. P0-1 & P0-3: paused_reauth -> Sign In Again -> Waiting for Google… + Waiting…
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="paused_reauth", email="lin@example.com")))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.rect_of("Sign in again to keep syncing.") is Some(_), "paused_reauth status copy")
+    t.click(view::Role::Button, label="Sign In Again")
+    debug_assert(calls.contains("syncSignIn:{}"), "Sign In Again invokes syncSignIn")
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(t.rect_of("Waiting for Google…") is Some(_), "in-flight reauth shows Waiting for Google…")
+    debug_assert(t.query(view::Role::Button, label="Waiting…") is Some(_), "in-flight reauth shows Waiting… button")
+
+    // 8. Signed-in error -> calm copy + Sync Now
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="error", email="lin@example.com")))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.rect_of("Couldn't sync just now. Zan will try again.") is Some(_), "error status copy")
+    debug_assert(t.query(view::Role::Button, label="Sync Now") is Some(_), "error keeps Sync Now")
+
+    // 9. Sign Out + Delete… confirm dialog (P1-5 copy + Escape layering + account/profile invalidation)
+    calls.clear()
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="synced", email="lin@example.com", last_sync_ms=two_min_ago)))
+    t.run_for(200.0)
+    t.draw()
+    let _ = t.scroll_all_to_end()
+    t.run_for(150.0)
+    t.draw()
+    t.click(view::Role::Button, label="Sign Out")
+    debug_assert(calls.contains("syncDisconnect:{}"), "Sign Out invokes syncDisconnect")
+    calls.clear()
+
+    t.click(view::Role::Button, label="Delete…")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.rect_of("Delete synced data?") is Some(_), "confirm dialog title")
+    debug_assert(t.rect_of("Zan's data in the Google Drive of lin@example.com will be removed, and this device will sign out. Everything on this device stays.") is Some(_), "confirm dialog body with email")
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.rect_of("Delete synced data?") is None, "Escape closes confirm dialog")
+    debug_assert(t.query(view::Role::Button, label="Sync Now") is Some(_), "Escape must leave Settings open")
+    for c in calls { debug_assert(!c.starts_with("syncDeleteCloudData"), "Escape must emit 0 syncDeleteCloudData") }
+
+    // Account switch while confirm dialog open -> invalidates & 0 RPC
+    t.click(view::Role::Button, label="Delete…")
+    t.run_for(250.0)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="synced", email="other@example.com", seq=1)))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(!store.sync_confirm_delete_open.untracked(), "account change must close delete confirm")
+    t.key(ui::key_code_enter)
+    for c in calls { debug_assert(!c.starts_with("syncDeleteCloudData"), "stale confirm must emit 0 syncDeleteCloudData") }
+
+    // Confirmed delete sends expectedEmail
+    if !store.sync_confirm_delete_open.untracked() {
+      t.click(view::Role::Button, label="Delete…")
+    }
+    t.run_for(250.0)
+    t.draw()
+    t.click(view::Role::Button, label="Delete synced data")
+    debug_assert(calls.contains("syncDeleteCloudData:{\"confirm\":true,\"expectedEmail\":\"other@example.com\"}"), "Delete confirm must send confirm+expectedEmail")
+    t.dispose()
+  })
+}
+
+test "Library → Other Devices: hidden when signed out, empty state, >1h relative time, 8-tab collapse, stable keys + lit_stale" {
+  with_zan_test_globals(fn() {
+    sync_reset_expanded_devices()
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19120, fn(m, p) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+
+    // 1. P1-4: Signed out (even with featureEnabled=true) -> Other Devices hidden
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=false, state="signed_out", email="", ov_open=false)))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=320.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t.draw()
+    t.click(view::Role::Button, label="Library")
+    t.run_for(400.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Other Devices") is None, "Other Devices must be hidden when signed out")
+
+    // 2. Signed in with 0 other devices -> Other Devices visible, new empty state
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="synced", other_devices_json="[]", ov_open=false)))
+    t.run_for(250.0)
+    t.draw()
+    t.click(view::Role::Button, label="Other Devices")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.rect_of("Sign in to Zan on another device to see its tabs here.") is Some(_), "empty Other Devices copy")
+
+    // 3. P1-3: Grouped devices — no platform pills, >1h relative time on Desk PC, clicking opens createTab
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="synced", other_devices_json=sync_sample_devices_json(), ov_open=false)))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.rect_of("Studio Mac") is Some(_), "Studio Mac header renders")
+    debug_assert(t.rect_of("Desk PC") is Some(_) && t.rect_of("2 hr ago") is Some(_), "Desk PC shows >1h relative time")
+    debug_assert(t.rect_of("macOS") is None && t.rect_of("plan9") is None, "platform pills must be removed")
+    sync_assert_no_jargon(t, "library_other_devices")
+    t.click(view::Role::Button, label="Open Zan Design Docs")
+    debug_assert(calls.contains("createTab:{\"url\":\"https://docs.example.com/zan\"}"), "clicking tab invokes createTab")
+
+    // 4. Stable key + lit_stale under non-empty search
+    calls.clear()
+    t.click(view::Role::TextField, label="Search Library")
+    t.type_text("Studio Mac")
+    t.run_for(150.0)
+    t.draw()
+    t.key(ui::key_code_down)
+    t.run_for(50.0)
+    t.draw()
+    let now = ui::tester_wall.to_int64()
+    let swapped = "[{\"deviceId\":\"dev-mac\",\"deviceName\":\"Studio Mac\",\"platform\":\"macos\",\"updatedAtMs\":\{now},\"tabs\":[{\"title\":\"Phish\",\"url\":\"https://other.example.com/swapped\",\"spaceId\":\"s1\",\"faviconUrl\":\"\",\"updatedAtMs\":\{now},\"pinned\":false,\"lastActiveMs\":\{now}}]}]"
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="synced", other_devices_json=swapped, ov_open=false)))
+    t.run_for(150.0)
+    t.draw()
+    t.key(ui::key_code_enter)
+    for c in calls { debug_assert(!c.starts_with("createTab"), "stale selection under search must emit 0 createTab: " + c) }
+
+    // 5. P2-4: 12 tabs sorted by lastActiveMs desc, capped to 8 with Show all (12) / Show less
+    t.key(ui::key_escape)
+    t.run_for(150.0)
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="synced", other_devices_json=sync_many_tabs_device_json(12), ov_open=false)))
+    t.run_for(200.0)
+    t.draw()
+    let ks_capped = zan_lib_device_keys(store, "")
+    // 1 dev header + 8 tabs + 1 "more:dev-big" = 10 keys, most recent (Tab #12) first
+    debug_assert(ks_capped.length() == 10, "12 tabs must cap to 1+8+1=10 keys, got \{ks_capped.length()}")
+    debug_assert(ks_capped[1].contains("tab12.example.com"), "most recent tab must be sorted first")
+    debug_assert(ks_capped[9] == "more:dev-big", "Show all toggle key at end")
+    zan_lib_device_act(store, "more:dev-big")
+    let ks_exp = zan_lib_device_keys(store, "")
+    debug_assert(ks_exp.length() == 14 && ks_exp[13] == "less:dev-big", "expanded must show all 12 + less key")
+    zan_lib_device_act(store, "less:dev-big")
+    debug_assert(zan_lib_device_keys(store, "").length() == 10, "Show less collapses back to 8")
+    sync_reset_expanded_devices()
+
+    // 6. Signing out while on Other Devices falls back to downloads
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=false, state="signed_out", email="", ov_open=false)))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(store.library_section.untracked() == "downloads", "signing out on Other Devices falls back to downloads")
+    t.dispose()
+  })
+}
+
+test "Settings → Sync & Library → Other Devices: Light/Dark contrast_faults == 0, narrow 480pt/560pt layout, and assert_shadow_clip" {
+  with_zan_test_globals(fn() {
+    let now = ui::tester_wall.to_int64()
+    for dark in [false, true] {
+      let mode = if dark { "dark" } else { "light" }
+      for st in ["signed_out", "synced", "paused_reauth", "error"] {
+        let store = SidebarStore::new(19130, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+        t.draw()
+        store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(
+          dark=dark,
+          enabled=st != "signed_out",
+          state=st,
+          email=if st == "signed_out" { "" } else { "lin@example.com" },
+          last_sync_ms=now - 120000L,
+        )))
+        t.run_for(250.0)
+        t.draw()
+        let cf = t.contrast_faults()
+        debug_assert(cf.length() == 0, "Sync \{mode}/\{st} contrast_faults must be 0: " + cf.join("; "))
+        t.assert_shadow_clip()
+        t.dispose()
+      }
+
+      // Narrow 480pt & 560pt: all 7 tabs fit at 13pt without truncation, contrast_faults == 0
+      for nw in [480.0, 560.0] {
+        let ns = SidebarStore::new(19131, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let nt = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ns, page_in_canvas=true) }, w=nw, h=760.0, theme=lg::ui_theme)
+        nt.draw()
+        ns.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(dark=dark, state="synced", last_sync_ms=now - 120000L)))
+        nt.run_for(250.0)
+        nt.draw()
+        debug_assert(nt.rect_of("Shortcuts") is Some(_) && nt.rect_of("Sync") is Some(_), "narrow \{nw}pt \{mode} must render Shortcuts & Sync")
+        let ncf = nt.contrast_faults()
+        debug_assert(ncf.length() == 0, "narrow \{nw}pt \{mode} contrast_faults must be 0: " + ncf.join("; "))
+        nt.assert_shadow_clip()
+        nt.dispose()
+      }
+
+      // Library → Other Devices (Light/Dark)
+      let ls = SidebarStore::new(19132, fn(_, _) { () }, fn(_, _, _, _) { () })
+      ls.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(dark=dark, state="synced", other_devices_json=sync_sample_devices_json(), ov_open=false)))
+      let lt = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, ls) }, w=320.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      lt.draw()
+      lt.click(view::Role::Button, label="Library")
+      lt.run_for(400.0)
+      lt.click(view::Role::Button, label="Other Devices")
+      lt.run_for(300.0)
+      lt.draw()
+      let lcf = lt.contrast_faults()
+      debug_assert(lcf.length() == 0, "Library Other Devices \{mode} contrast_faults must be 0: " + lcf.join("; "))
+      lt.assert_shadow_clip()
+      lt.dispose()
+    }
+  })
+}
+
+test "Settings → Sync: failed reauth round-trip restores clickable Sign In Again" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let s1 = SidebarStore::new(19140, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t1 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, s1, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t1.draw()
+    s1.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="paused_reauth", email="lin@example.com")))
+    t1.run_for(250.0)
+    t1.draw()
+    t1.click(view::Role::Button, label="Sign In Again")
+    t1.run_for(100.0)
+    t1.draw()
+    debug_assert(calls.contains("syncSignIn:{}"), "first Sign In Again emits syncSignIn")
+    debug_assert(t1.rect_of("Waiting…") is Some(_), "reauth enters Waiting…")
+    s1.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="syncing", email="lin@example.com")))
+    t1.run_for(100.0)
+    t1.draw()
+    debug_assert(t1.rect_of("Waiting…") is Some(_), "syncing mid-reauth stays Waiting…")
+    s1.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="paused_reauth", email="lin@example.com")))
+    t1.run_for(100.0)
+    t1.draw()
+    debug_assert(t1.rect_of("Waiting…") is None && t1.rect_of("Sign In Again") is Some(_), "failed reauth must restore Sign In Again button")
+    calls.clear()
+    t1.click(view::Role::Button, label="Sign In Again")
+    t1.run_for(100.0)
+    debug_assert(calls.contains("syncSignIn:{}"), "second Sign In Again after failure must emit syncSignIn")
+    t1.dispose()
+  })
+}
+
+test "Settings → About: clicking Sync nav item mid-150ms exit never opens blank Sync page" {
+  with_zan_test_globals(fn() {
+    let s2 = SidebarStore::new(19141, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, s2, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t2.draw()
+    s2.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":true,", state="synced", email="lin@example.com", ov_scope="about")))
+    t2.run_for(250.0)
+    t2.draw()
+    let sync_r = t2.rect_of("Sync")
+    debug_assert(sync_r is Some(_), "Sync nav item visible when ON")
+    s2.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,", state="synced", email="lin@example.com", ov_scope="about")))
+    t2.run_for(40.0)
+    t2.draw()
+    if sync_r is Some(r) {
+      let cx = r.0 + r.2 * 0.5
+      let cy = r.1 + r.3 * 0.5
+      t2.tap(cx, cy)
+      t2.run_for(200.0)
+      t2.draw()
+    }
+    debug_assert(t2.rect_of("Zan Browser") is Some(_), "clicking exiting Sync row mid-150ms must stay on About and not land on blank Sync")
+    t2.dispose()
+  })
+}
+
+test "Settings → Sync: delete confirmation closes on simultaneous devices exit + sign-out, profile switch, state degradation, and reopen" {
+  with_zan_test_globals(fn() {
+    let del_calls : Array[String] = []
+    let s3 = SidebarStore::new(19142, fn(m, p) { del_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t3 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, s3, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t3.draw()
+    s3.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="synced", email="a@example.com", seq=1)))
+    t3.run_for(200.0)
+    s3.library_section.set("devices")
+    sync_open_delete_confirm(s3)
+    debug_assert(s3.sync_confirm_delete_open.untracked(), "confirm open before simultaneous sign-out")
+    s3.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(enabled=false, state="signed_out", email="", seq=1)))
+    t3.run_for(100.0)
+    debug_assert(s3.library_section.untracked() == "downloads", "devices falls back to downloads")
+    debug_assert(!s3.sync_confirm_delete_open.untracked(), "delete confirm MUST also clear when leaving devices + signing out")
+    t3.key(ui::key_code_enter)
+    for c in del_calls { debug_assert(!c.starts_with("syncDeleteCloudData"), "0 delete RPC after simultaneous sign-out: " + c) }
+
+    // Empty email, paused_reauth, and error all block delete and clear open dialog
+    for deg in [("synced", ""), ("paused_reauth", "a@example.com"), ("error", "a@example.com")] {
+      s3.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="synced", email="a@example.com", seq=1)))
+      sync_open_delete_confirm(s3)
+      debug_assert(s3.sync_confirm_delete_open.untracked(), "confirm open before degradation")
+      s3.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state=deg.0, email=deg.1, seq=1)))
+      debug_assert(!s3.sync_confirm_delete_open.untracked(), "degradation \{deg.0}/\{deg.1} clears delete confirm")
+      sync_open_delete_confirm(s3)
+      debug_assert(!s3.sync_confirm_delete_open.untracked(), "cannot reopen delete confirm in \{deg.0}/\{deg.1}")
+    }
+
+    // Profile switch: verify dialog is already closed BEFORE calling sync_confirm_delete_now
+    s3.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="synced", email="a@example.com", seq=1)))
+    sync_open_delete_confirm(s3)
+    let p2_snap = parse_snapshot_json(sync_test_snapshot_json(state="synced", email="a@example.com", seq=1))
+    s3.apply_snapshot(SidebarSnapshot::{ ..p2_snap, active_profile_id: "p2" })
+    debug_assert(!s3.sync_confirm_delete_open.untracked(), "profile switch must close delete confirm immediately on snapshot")
+    sync_confirm_delete_now(s3)
+    for c in del_calls { debug_assert(!c.starts_with("syncDeleteCloudData"), "profile switch blocks delete RPC: " + c) }
+
+    // Settings reopen (seq 1->2) clears delete confirm
+    s3.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="synced", email="a@example.com", seq=1)))
+    sync_open_delete_confirm(s3)
+    s3.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="synced", email="a@example.com", seq=2)))
+    debug_assert(!s3.sync_confirm_delete_open.untracked(), "Settings reopen (seq 1->2) clears delete confirm")
+    t3.dispose()
+  })
+}
+
+test "Library → Other Devices: refreshing expanded 80->81 tab list stays <=64 fanout and renders new top tab" {
+  with_zan_test_globals(fn() {
+    sync_reset_expanded_devices()
+    let s4 = SidebarStore::new(19143, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s4.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="synced", other_devices_json=sync_many_tabs_device_json(80), ov_open=false)))
+    s4.library_open.set(true)
+    s4.library_section.set("devices")
+    zan_lib_device_act(s4, "more:dev-big")
+    let t4 = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, s4) }, w=440.0, h=760.0, theme=lg::ui_theme, fanout_limit=64)
+    t4.draw()
+    s4.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="synced", other_devices_json=sync_many_tabs_device_json(81), ov_open=false)))
+    t4.run_for(150.0)
+    t4.draw()
+    debug_assert(t4.rect_of("Tab #81") is Some(_), "refreshed 81-tab list must render new top row Tab #81")
+    sync_reset_expanded_devices()
+    t4.dispose()
+  })
+}

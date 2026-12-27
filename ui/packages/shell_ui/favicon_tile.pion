@@ -452,6 +452,7 @@ pub fn shell_favicon_tile(
   size~ : Double = SP_16,
   letter_by? : () -> String,
   ground_by? : () -> Int64,
+  letter_ink_by? : () -> Int64,
   letter_size? : Double,
   awaits_icon~ : () -> Bool = fn() { false },
   awaits_cached~ : Bool = false,
@@ -600,7 +601,16 @@ pub fn shell_favicon_tile(
         in={t}
         size={letter_pt}
         weight={600}
-        color_by=>{if pending() { shell_frame_ink_tertiary(eff_dark()) } else { 0xFFFFFFFFL }}
+        color_by=>{
+          if pending() {
+            shell_frame_ink_tertiary(eff_dark())
+          } else {
+            match letter_ink_by {
+              Some(f) => f()
+              None => 0xFFFFFFFFL
+            }
+          }
+        }
         text_by=>{letter()}
       />
     })
