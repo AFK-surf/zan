@@ -332,6 +332,7 @@ pub fn space_tip_card(
   room : () -> Double,
   dark : () -> Bool,
   ground_by~ : Option[() -> Int64] = None,
+  secondary_ink_by~ : Option[() -> Int64] = None,
   on_card~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   let has_caps = fn() -> Bool { caps().length() > 0 }
@@ -339,6 +340,10 @@ pub fn space_tip_card(
   let card_ground = match ground_by {
     Some(g) => g
     None => fn() { space_tip_ground(dark()) }
+  }
+  let sec_ink = match secondary_ink_by {
+    Some(f) => f
+    None => fn() { lg::surface_for(dark()).ink_secondary }
   }
   let _ = b.box(fn(card : view::View) -> Unit {
     let _ = card
@@ -390,7 +395,7 @@ pub fn space_tip_card(
           .edge(view::Live::By(fn() { space_tip_cap_rim(dark()) }))
           .shadow(view::Live::By(fn() { space_tip_cap_side(dark()) }))
           .shadow_outside(view::Live::Is(true))
-          let _ = <ui::Text in={slot} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface_for(dark()).ink_secondary} text_by=>{cap.get().1} />
+          let _ = <ui::Text in={slot} size={TX_FOOTNOTE} weight={500} color_by=>{sec_ink()} text_by=>{cap.get().1} />
         },
       )
     })
@@ -407,11 +412,11 @@ pub fn space_tip_card(
       .ground(view::Live::By(fn() { shell_wash(dark()) }))
       // (the glyph's line between its own and the medium name's beside it, the glyph half a point down: centred on
       // the name's capitals, not on its line)
-      let _ = shell_icon(pill, ICON_PROFILE, size=IC_SM, color_by=fn() { lg::surface_for(dark()).ink_secondary }, weight=icons::IconWeight::Medium)
+      let _ = shell_icon(pill, ICON_PROFILE, size=IC_SM, color_by=sec_ink, weight=icons::IconWeight::Medium)
       .offset(view::Live::Is((0.0, 0.5)))
       let _ = pill.box(fn(pw : view::View) -> Unit {
         let _ = pw.max_width(view::Live::Is(Some(space_tip_profile_w))).clips(view::Live::Is(true)).points(view::Live::Is(false))
-        let _ = <ui::Text in={pw} size={TX_FOOTNOTE} weight={500} lines={1} color_by=>{lg::surface_for(dark()).ink_secondary} text_by=>{profile()} />.allow_ellipsis(true)
+        let _ = <ui::Text in={pw} size={TX_FOOTNOTE} weight={500} lines={1} color_by=>{sec_ink()} text_by=>{profile()} />.allow_ellipsis(true)
       })
     })
   })

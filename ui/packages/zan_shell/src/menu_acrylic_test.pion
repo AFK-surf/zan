@@ -82,35 +82,48 @@ fn ma_close(a : (Double, Double, Double, Double, Double), b : (Double, Double, D
   (ax - bx).abs() < 0.01 && (ay - by).abs() < 0.01 && (aw - bw).abs() < 0.01 && (ah - bh).abs() < 0.01 && (ar - br).abs() < 0.01
 }
 
-test "Windows menu acrylic: every ink reads at 4.5:1 at rest whatever page lies under the tint, and lit never worse than the glass it replaces" {
-  for dark in [false, true] {
-    let tint = zan_menu_acrylic_tint(dark)
-    // (the Liquid Glass card's worst ground, which its shortcuts' ink is worked out against: zan_menu_key_ink)
-    let glass_worst = if dark { 0x6E5862FFL } else { 0xDFDCD8FFL }
-    let hues : Array[Option[Int64]] = [None]
-    for i in 1..<zan_space_preset_order.length() {
-      let (accent, _) = zan_space_preset_at(i)
-      hues.push(Some((accent & 0xFFFFFF00L) | 0xFFL))
-    }
-    // (pure black and white: the farthest a page under the menu can be from its tint)
-    for under in [0x000000FFL, 0xFFFFFFFFL, 0x7F7F7FFFL, 0x0A84FFFFL, 0xFF453AFFL, 0x30D158FFL] {
-      let rest = lg::over(under, tint)
-      for hue in hues {
-        let wash = zan_menu_row_ground(hue, dark, 1.0)
-        let lit = lg::over(rest, wash)
-        let label = "dark=\{dark} under=\{under} hue=\{match hue { Some(c) => c; None => -1L }}"
-        let ink = lg::surface_for(dark).ink
-        debug_assert(ui::contrast_ratio(ink, rest) >= 4.5 && ui::contrast_ratio(ink, lit) >= 4.5, label + " words")
-        debug_assert(ui::contrast_ratio(zan_menu_off_ink(dark), rest) >= 4.5, label + " a row that takes no press")
-        for ink in [zan_menu_key_ink(hue, dark), zan_menu_danger_ink(dark), zan_menu_mark_ink(hue, dark)] {
-          debug_assert(ui::contrast_ratio(ink, rest) >= 4.5, label + " ink \{ink} at rest \{ui::contrast_ratio(ink, rest)}")
-          let glass = ui::contrast_ratio(ink, lg::over(glass_worst, wash))
-          let lit_min = if glass < 4.5 { glass } else { 4.5 }
-          debug_assert(ui::contrast_ratio(ink, lit) >= lit_min, label + " ink \{ink} lit \{ui::contrast_ratio(ink, lit)} under the glass's \{lit_min}")
+test "Windows menu acrylic: every ink reads at 4.5:1 at rest and lit whatever page lies under the tint" {
+  with_zan_test_globals(fn() {
+    let t = ui::Tester::tree(fn(_) { () }, w=1.0, h=1.0, platform=3, keys=3, theme=lg::ui_theme)
+    for dark in [false, true] {
+      let tint = zan_menu_acrylic_tint(dark)
+      // Stay translucent like Win11 native system menus (never regress to near-opaque slabs).
+      let alpha = tint & 0xFFL
+      debug_assert(alpha <= 0xCCL, "dark=\{dark}: menu acrylic alpha \{alpha} must stay <= 0xCC (80%)")
+      let hues : Array[Option[Int64]] = [None]
+      for i in 1..<zan_space_preset_order.length() {
+        let (accent, _) = zan_space_preset_at(i)
+        hues.push(Some((accent & 0xFFFFFF00L) | 0xFFL))
+      }
+      // (pure black and white: the farthest a page under the menu can be from its tint)
+      for under in [0x000000FFL, 0xFFFFFFFFL, 0x7F7F7FFFL, 0x0A84FFFFL, 0xFF453AFFL, 0x30D158FFL] {
+        let rest = lg::over(under, tint)
+        for hue in hues {
+          let wash = zan_menu_row_ground(hue, dark, 1.0)
+          let lit = lg::over(rest, wash)
+          let label = "dark=\{dark} under=\{under} hue=\{match hue { Some(c) => c; None => -1L }}"
+          let ink = lg::surface_for(dark).ink
+          debug_assert(ui::contrast_ratio(ink, rest) >= 4.5 && ui::contrast_ratio(ink, lit) >= 4.5, label + " words")
+          debug_assert(ui::contrast_ratio(zan_menu_off_ink(dark), rest) >= 4.5, label + " a row that takes no press")
+          for ink in [zan_menu_key_ink(hue, dark), zan_menu_danger_ink(dark), zan_menu_mark_ink(hue, dark)] {
+            debug_assert(ui::contrast_ratio(ink, rest) >= 4.5, label + " ink \{ink} at rest \{ui::contrast_ratio(ink, rest)}")
+            debug_assert(ui::contrast_ratio(ink, lit) >= 4.5, label + " ink \{ink} lit \{ui::contrast_ratio(ink, lit)} < 4.5")
+          }
         }
       }
     }
-  }
+    t.dispose()
+
+    // macOS menu inks and zero-tint Liquid Glass must stay completely unchanged.
+    let tm = ui::Tester::tree(fn(_) { () }, w=1.0, h=1.0, platform=0, keys=0, theme=lg::ui_theme)
+    for dark in [false, true] {
+      debug_assert(zan_menu_backdrop_tint(dark) == 0L, "macOS dark=\{dark}: zero-tint Liquid Glass")
+      debug_assert(zan_menu_off_ink(dark) == lg::surface_for(dark).ink_secondary, "macOS dark=\{dark}: off ink unchanged")
+      debug_assert(zan_menu_danger_ink(dark) == (if dark { 0xFF9A92FFL } else { 0xB91C1CFFL }), "macOS dark=\{dark}: danger ink unchanged")
+      debug_assert(zan_menu_key_ink(None, dark) == (if dark { 0xC7C7CCFFL } else { lg::surface_for(false).ink_secondary }), "macOS dark=\{dark}: key ink unchanged")
+    }
+    tm.dispose()
+  })
 }
 
 test "Windows page menu: acrylic under the card alone, following it as it unfolds, grows and hides; solid where refused" {

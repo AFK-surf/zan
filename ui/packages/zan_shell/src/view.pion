@@ -1413,13 +1413,19 @@ fn zan_menu_hue_on(hue : Int64, dark : Bool) -> Int64 {
   if dark { shell_ui::shell_mix(hue, 0xFFFFFFFFL, 0.25) } else { hue }
 }
 
-/// A lit row's ground over the glass card: clear at rest so the Liquid Glass backdrop shows through, and a soft
+/// Whether the current UI surface runs on Windows (`platform == 3`, native Win11 Acrylic).
+fn zan_menu_is_win() -> Bool { ui::platform() == 3 }
+
+/// A lit row's ground over the glass/acrylic card: clear at rest so the backdrop shows through, and a soft
 /// translucent wash while hovered or focused (Space tint when colored, neutral ink wash on Paper).
+/// On Windows dark translucent acrylic, aligns with Fluent 2 `SubtleFillColorSecondary` (6% neutral / 14% Space)
+/// so hovered rows over bright white pages keep every ink >= 4.5:1; macOS and other platforms stay unchanged.
 fn zan_menu_row_ground(hue : Option[Int64], dark : Bool, lit : Double) -> Int64 {
   if lit <= 0.001 { return 0L }
+  let win_dark = dark && zan_menu_is_win()
   match hue {
-    Some(h) => lg::alpha(zan_menu_hue_on(h, dark), (if dark { 0.26 } else { 0.18 }) * lit)
-    None => lg::alpha(lg::surface_for(dark).ink, (if dark { 0.12 } else { 0.09 }) * lit)
+    Some(h) => lg::alpha(zan_menu_hue_on(h, dark), (if win_dark { 0.14 } else if dark { 0.26 } else { 0.18 }) * lit)
+    None => lg::alpha(lg::surface_for(dark).ink, (if win_dark { 0.06 } else if dark { 0.12 } else { 0.09 }) * lit)
   }
 }
 
@@ -1439,10 +1445,18 @@ fn zan_menu_divider(dark : Bool) -> Int64 {
 }
 
 /// A shortcut's words in the Space color, taken toward the ink until they read (4.5:1) on the row at rest and lit;
-/// the secondary ink where the Space has no color.
+/// the secondary ink where the Space has no color. Windows (`zan_menu_is_win`) tightens neutral ink and includes
+/// the worst-case translucent acrylic ground (rest and hovered) so contrast holds >= 4.5:1 over pure black/white
+/// while keeping macOS and other platforms bit-for-bit unchanged.
 fn zan_menu_key_ink(hue : Option[Int64], dark : Bool) -> Int64 {
+  let win = zan_menu_is_win()
   match hue {
-    None => if dark { 0xC7C7CCFFL } else { lg::surface_for(false).ink_secondary }
+    None =>
+      if win {
+        if dark { 0xE0E0E5FFL } else { 0x48484DFFL }
+      } else {
+        if dark { 0xC7C7CCFFL } else { lg::surface_for(false).ink_secondary }
+      }
     Some(h) => {
       let start = zan_menu_hue_on(h, dark)
       let toward = if dark { 0xFFFFFFFFL } else { 0x000000FFL }
@@ -1451,10 +1465,13 @@ fn zan_menu_key_ink(hue : Option[Int64], dark : Bool) -> Int64 {
       let rest = lg::over(base, zan_menu_row_ground(hue, dark, 0.0))
       let lit = lg::over(base, zan_menu_row_ground(hue, dark, 1.0))
       let lit_glass = lg::over(glass_worst, zan_menu_row_ground(hue, dark, 1.0))
+      let acrylic_worst = lg::over(if dark { 0xFFFFFFFFL } else { 0x000000FFL }, zan_menu_acrylic_tint(dark))
+      let lit_acrylic = lg::over(acrylic_worst, zan_menu_row_ground(hue, dark, 1.0))
       let mut k = 0
       while k <= 20 {
         let c = shell_ui::shell_mix(start, toward, k.to_double() * 0.05)
-        if ui::contrast_ratio(c, rest) >= 4.6 && ui::contrast_ratio(c, lit) >= 4.6 && ui::contrast_ratio(c, glass_worst) >= 4.6 && ui::contrast_ratio(c, lit_glass) >= 4.6 { return c }
+        let ok_base = ui::contrast_ratio(c, rest) >= 4.6 && ui::contrast_ratio(c, lit) >= 4.6 && ui::contrast_ratio(c, glass_worst) >= 4.6 && ui::contrast_ratio(c, lit_glass) >= 4.6
+        if ok_base && (!win || (ui::contrast_ratio(c, acrylic_worst) >= 4.6 && ui::contrast_ratio(c, lit_acrylic) >= 4.6)) { return c }
         k += 1
       }
       toward
@@ -1462,10 +1479,15 @@ fn zan_menu_key_ink(hue : Option[Int64], dark : Bool) -> Int64 {
   }
 }
 
-/// A row's words and glyph while it takes no press (Zoom and Print on the empty tab): the secondary ink, which still
-/// reads (4.5:1) on the menu's ground, so the row says what it is and that it waits for a page.
+/// A row's words and glyph while it takes no press (Zoom and Print on the empty tab, and disabled page-menu rows):
+/// tightened neutral ink on Windows so both rest rows and disabled shortcut keycaps hold >= 4.5:1 on translucent
+/// acrylic over pure black or pure white; macOS and other platforms keep `surface_for(dark).ink_secondary`.
 fn zan_menu_off_ink(dark : Bool) -> Int64 {
-  lg::surface_for(dark).ink_secondary
+  if zan_menu_is_win() {
+    if dark { 0xC8C8CEFFL } else { 0x4C4C52FFL }
+  } else {
+    lg::surface_for(dark).ink_secondary
+  }
 }
 
 fn sidebar_ctx_divider(parent : view::View) -> Unit {
@@ -1493,9 +1515,13 @@ fn zan_menu_glass_veil(dark : Bool) -> Int64 {
 /// How a row of the sidebar's menus looks: `lit` while a pointer is on it or it is pressed (or,
 /// in a keyboard menu, the keys are on it).
 /// The ink of a menu row that destroys something: the danger red, deep enough in light and light enough in dark to
-/// read at 4.5:1 on every menu ground (the Library's glass over colored cards included).
+/// read at >= 4.5:1 on every menu ground (Windows tightened for translucent acrylic rest + hover; others unchanged).
 fn zan_menu_danger_ink(dark : Bool) -> Int64 {
-  if dark { 0xFF9A92FFL } else { 0xB91C1CFFL }
+  if zan_menu_is_win() {
+    if dark { 0xFFD4CCFFL } else { 0x850B0BFFL }
+  } else {
+    if dark { 0xFF9A92FFL } else { 0xB91C1CFFL }
+  }
 }
 
 /// The start of every row, the Zoom row's too: its glyph in a 15pt cell and its words after it, which take what is left
