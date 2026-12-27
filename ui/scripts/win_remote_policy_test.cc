@@ -1,3 +1,4 @@
+#include "remote_frame_placement_test.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -1064,6 +1065,18 @@ int TestWinRemoteEncodeRetryState() {
 }  // namespace
 
 int main() {
+  CheckRemoteFramePlacement();
+  // Split view, rapid reversal, and switching sides while a draw is pending.
+  zan::RemoteFramePlacement frame;
+  assert(frame.InstallFullFrame(275, 780, 235) == 0);
+  frame.align_right = true;
+  assert(frame.OriginX(235) == -40);
+  assert(frame.OriginX(52) == -223);
+  assert(frame.OriginX(275) == 0);
+  assert(frame.InstallFullFrame(235, 780, 275) == 40);
+  frame.align_right = false;
+  assert(frame.OriginX(275) == 0);
+
   if (TestSubmissionsMetalAsync() != 0)
     return 1;
   if (TestSubmissionsD3D11Sync() != 0)

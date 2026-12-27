@@ -1,8 +1,20 @@
+#include "remote_frame_placement_test.h"
 #include <cassert>
 
 #include "chrome/browser/ui/zan/zan_remote_mac_policy.h"
 
 int main() {
+  CheckRemoteFramePlacement();
+  // The old rail, a late hover draw at pin, then a fresh pinned frame.
+  zan::RemoteFramePlacement frame;
+  frame.align_right = true;
+  assert(frame.InstallFullFrame(52, 780, 52) == 0);
+  assert(frame.OriginX(284) == 232);
+  assert(frame.InstallFullFrame(284, 780, 244) == -40);
+  assert(frame.OriginX(244) == -40);
+  assert(frame.InstallFullFrame(244, 780, 244) == 0);
+  assert(frame.OriginX(284) == 40);
+
   using Policy = zan::MacRemoteGpuHealthPolicy;
   using Reason = zan::MacRemoteRejectReason;
   using zan::EvaluateMacRemoteStart;

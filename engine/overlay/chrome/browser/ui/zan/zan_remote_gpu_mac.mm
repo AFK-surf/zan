@@ -328,7 +328,14 @@ struct Surface final : public ui::CompositorObserver {
            binding.generation == key.generation;
   }
 
+  zan::RemoteFramePlacement placement;
+
+  void InstallFrameBounds() {
+    placement.Install(frame_target, frame_layout, layout, layer);
+  }
+
   void Clear() {
+    placement.width = placement.height = 0;
     surround = {};
     layer.ClearTexture();
   }
@@ -564,10 +571,13 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     }
   }
 
-  void Sync(int id, views::NativeViewHost* host, int radius) {
+  void Sync(int id, views::NativeViewHost* host, int radius,
+            bool align_right = false) {
     if (health_.is_tripped() || !api_ || id <= 0)
       return;
     auto& s = surfaces_[id];
+    s.placement.Sync<gfx::Rect>(align_right, host ? host->size().width() : 0,
+                                s.layer);
     const bool warm_unpark = ConfigureSurface(s, host, radius);
     if (warm_unpark) {
       if (auto canceled = std::exchange(s.parked_cancel, std::nullopt))
@@ -1275,7 +1285,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
             buffer->token);
         res.synchronization_type =
             viz::TransferableResource::SynchronizationType::kGpuCommandsCompleted;
-        s.layer.SetBounds(s.frame_target);
+        s.InstallFrameBounds();
         const bool watched = s.watch && s.watch->ticket();
         s.layer.SetTransferableResource(
             res, base::BindOnce(&RemoteHost::Release, base::Unretained(this),
@@ -1463,6 +1473,19 @@ void SyncRemoteLayer(ZanInvarLoader* owner,
                      int radius) {
   if (owner && owner == ZanInvarLoader::RemoteIfLoaded())
     RemoteHost::Get().Sync(id, host, radius);
+}
+
+void SyncRemoteSidebarLayer(ZanInvarLoader* owner,
+                            int id,
+                            views::NativeViewHost* host,
+                            int radius,
+                            bool align_right) {
+  if (owner && owner == ZanInvarLoader::RemoteIfLoaded()) {
+    // Clip retained frames before a negative origin can cover web content.
+    if (host && host->layer())
+      host->layer()->SetMasksToBounds(true);
+    RemoteHost::Get().Sync(id, host, radius, align_right);
+  }
 }
 
 void ParkRemoteLayer(ZanInvarLoader* owner, int id) {

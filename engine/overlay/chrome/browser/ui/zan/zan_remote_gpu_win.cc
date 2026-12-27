@@ -400,9 +400,12 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       }
     }
   }
-  void Sync(int id, views::NativeViewHost* host, int radius) {
+  void Sync(int id, views::NativeViewHost* host, int radius,
+            bool align_right = false) {
     if (policy_.is_fallen_back() || !api_ || id <= 0) return;
     auto& s = surfaces_[id];
+    s.placement.Sync<gfx::Rect>(align_right, host ? host->size().width() : 0,
+                                s.layer);
     if (ConfigureSurface(s, host, radius)) {
       if (auto canceled = std::exchange(s.parked_cancel, std::nullopt)) api_->retire(*canceled, 1);
       else api_->invalidate(id);
@@ -1124,7 +1127,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
             buffer->image, viz::TransferableResource::ResourceSource::kUI, buffer->token);
         res.synchronization_type =
             viz::TransferableResource::SynchronizationType::kGpuCommandsCompleted;
-        s.layer.SetBounds(s.frame_target);
+        s.InstallFrameBounds();
         const bool watched = s.watch && s.watch->ticket();
         s.layer.SetTransferableResource(
             res, base::BindOnce(&RemoteHostWin::Release, base::Unretained(this),
@@ -1266,6 +1269,19 @@ void PrepareRemoteLayer(ZanInvarLoader* owner, int id, views::NativeViewHost* ho
 }
 void SyncRemoteLayer(ZanInvarLoader* owner, int id, views::NativeViewHost* host, int radius) {
   if (owner && owner == ZanInvarLoader::RemoteIfLoaded()) RemoteHostWin::Get().Sync(id, host, radius);
+}
+
+void SyncRemoteSidebarLayer(ZanInvarLoader* owner,
+                            int id,
+                            views::NativeViewHost* host,
+                            int radius,
+                            bool align_right) {
+  if (owner && owner == ZanInvarLoader::RemoteIfLoaded()) {
+    // Clip retained frames before a negative origin can cover web content.
+    if (host && host->layer())
+      host->layer()->SetMasksToBounds(true);
+    RemoteHostWin::Get().Sync(id, host, radius, align_right);
+  }
 }
 void ParkRemoteLayer(ZanInvarLoader* owner, int id) {
   if (owner && owner == ZanInvarLoader::RemoteIfLoaded() && id > 0) RemoteHostWin::Get().Park(id);

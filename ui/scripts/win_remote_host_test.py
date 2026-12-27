@@ -423,7 +423,6 @@ struct FakeWatch {
 };
 
 struct FakeLayer {
-  void SetBounds(gfx::Rect) {}
   void SetTransferableResource(viz::TransferableResource, auto, gfx::Size) {}
   void SchedulePaint(gfx::Rect) {}
 };
@@ -452,6 +451,7 @@ struct SurfaceWin {
   }
   void ArmPreShowCloakUncloak() { ++cloak_arm_calls; }
   void ResetWatch() {}
+  void InstallFrameBounds() {}
   void Shade(uint8_t) {}
 };
 
@@ -3462,7 +3462,6 @@ struct FakeLayer {
   FakeParent* parent() { return parent_ptr; }
   bool IsVisible() const { return layer_visible; }
   float device_scale_factor() const { return scale; }
-  void SetBounds(gfx::Rect) {}
   void SetTransferableResource(viz::TransferableResource, auto, gfx::Size) { ++resource_sets; }
   void SchedulePaint(gfx::Rect) {}
 };
@@ -3521,6 +3520,7 @@ struct SurfaceWin {
   bool NeedsBind() const { return dirty || resizing; }
   void Clear() {}
   void ResetWatch() {}
+  void InstallFrameBounds() {}
   void Shade(uint8_t) {}
 """
             + cloak_methods

@@ -313,7 +313,14 @@ struct SurfaceWin final : public ui::CompositorObserver {
     return !unbinding && binding.epoch == key.epoch &&
            binding.generation == key.generation;
   }
+  zan::RemoteFramePlacement placement;
+
+  void InstallFrameBounds() {
+    placement.Install(frame_target, frame_layout, layout, layer);
+  }
+
   void Clear() {
+    placement.width = placement.height = 0;
     surround = {};
     layer.ClearTexture();
   }
