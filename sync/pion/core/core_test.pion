@@ -516,6 +516,18 @@ test "consecutive_failures_status_and_state_codec_and_cap" {
   assert(next_consecutive_failures(-5) == 1, "negative -> 1")
   assert(next_consecutive_failures(MAX_CONSECUTIVE_FAILURES) == MAX_CONSECUTIVE_FAILURES, "capped at MAX_CONSECUTIVE_FAILURES")
   assert(next_consecutive_failures(MAX_CONSECUTIVE_FAILURES - 1) == MAX_CONSECUTIVE_FAILURES, "reaches cap cleanly")
+
+  // last_error_offline default, backwards-compatible absence, round-trip, and strict type check
+  assert(!def_st.last_error_offline, "default status last_error_offline == false")
+  assert(!st_missing.last_error_offline, "absent status last_error_offline defaults to false")
+  let st_off = SyncStatus::{ ..def_st, state: SyncState::Error, message: status_message_error(), last_error_offline: true }
+  let st_off_json = stringify_status(st_off)
+  assert(st_off_json.contains("\"last_error_offline\":true"), "status json includes last_error_offline:true")
+  let st_off_rt = ok_or_fail(parse_status(st_off_json), "status roundtrip last_error_offline=true")
+  assert(st_off_rt.last_error_offline, "status roundtrip preserves last_error_offline=true")
+  assert(parse_status("{\"last_error_offline\":\"true\"}").is_err(), "status string last_error_offline must fail")
+  assert(parse_status("{\"last_error_offline\":null}").is_err(), "status null last_error_offline must fail")
+  assert(parse_status("{\"last_error_offline\":1}").is_err(), "status int last_error_offline must fail")
 }
 
 test "parse_lww_entry_rejects_blank_id_and_handles_updated_at_ms" {

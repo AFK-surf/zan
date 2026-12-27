@@ -385,6 +385,7 @@ pub fn write_error_preserving_status(
   doc : zan_sync_core::SyncStateDoc,
   email : Option[String],
   msg : String,
+  last_error_offline : Bool = false,
 ) -> Unit {
   if read_optional_text(w, sync_path(cfg, "status.json")) is Ok(Some(raw)) {
     if zan_sync_core::parse_status(raw) is Ok(prev) {
@@ -392,7 +393,7 @@ pub fn write_error_preserving_status(
       if prev.next_retry_ms > 0L && clock_now_ms(w) < prev.next_retry_ms { return }
     }
   }
-  let _ = write_status(w, cfg, doc, zan_sync_core::SyncState::Error, msg, email, 0L)
+  let _ = write_status(w, cfg, doc, zan_sync_core::SyncState::Error, msg, email, 0L, last_error_offline=last_error_offline)
 }
 
 pub fn check_retry_window(
@@ -424,6 +425,7 @@ pub fn write_status(
   message : String,
   email : Option[String],
   next_retry_ms : Int64,
+  last_error_offline : Bool = false,
 ) -> Result[zan_sync_core::SyncStatus, String] {
   let st = zan_sync_core::SyncStatus::{
     state,
@@ -434,6 +436,7 @@ pub fn write_status(
     device_id: doc.device_id,
     pending_changes: false,
     consecutive_failures: doc.consecutive_failures,
+    last_error_offline,
   }
   let jval = zan_sync_core::status_to_json(st)
   if zan_sync_core::json_contains_secret_keys(jval) {
@@ -485,7 +488,7 @@ pub enum DalRequestErr {
 
 pub enum OAuthFormErr {
   Offline(String)
-  Other(String)
+  Other(Int, String)
 }
 
 pub fn is_offline_fetch_error(e : fetch::FetchError) -> Bool {
@@ -533,7 +536,7 @@ pub fn execute_dal_request(w : World, spec : seep_webdav::HttpRequestSpec) -> Re
 pub fn post_oauth_form(w : World, target_url : String, form_body : String) -> Result[(Int, String), OAuthFormErr] {
   let is_lb = match zan_sync_core::validate_endpoint_url(target_url) {
     Ok(v) => v
-    Err(e) => return Err(OAuthFormErr::Other(e))
+    Err(e) => return Err(OAuthFormErr::Other(0, e))
   }
   let req = fetch::minimal("POST", target_url)
   configure_req(req, is_lb)
@@ -542,7 +545,7 @@ pub fn post_oauth_form(w : World, target_url : String, form_body : String) -> Re
   match fetch::send(w, req) {
     Ok(resp) =>
     if resp.status >= 300 && resp.status < 400 {
-      Err(OAuthFormErr::Other("redirect refused"))
+      Err(OAuthFormErr::Other(resp.status, "redirect refused (HTTP " + resp.status.to_string() + ")"))
     } else {
       Ok((resp.status, fetch::text(resp)))
     }
@@ -550,7 +553,7 @@ pub fn post_oauth_form(w : World, target_url : String, form_body : String) -> Re
     if is_offline_fetch_error(e) {
       Err(OAuthFormErr::Offline("token request failed: " + e.to_string()))
     } else {
-      Err(OAuthFormErr::Other("token request failed: " + e.to_string()))
+      Err(OAuthFormErr::Other(0, "token request failed: " + e.to_string()))
     }
   }
 }

@@ -56,6 +56,7 @@ pub struct SyncStatus {
   pub device_id : String
   pub pending_changes : Bool
   pub consecutive_failures : Int
+  pub last_error_offline : Bool
 }
 
 pub fn status_message_signed_out() -> String { "Sync is off" }
@@ -79,6 +80,7 @@ pub fn default_sync_status(device_id : String) -> SyncStatus {
   SyncStatus::{
     state: SyncState::SignedOut, message: status_message_signed_out(), account_email: None,
     last_sync_ms: 0L, next_retry_ms: 0L, device_id, pending_changes: false, consecutive_failures: 0,
+    last_error_offline: false,
   }
 }
 
@@ -91,6 +93,7 @@ pub fn status_to_json(st : SyncStatus) -> json::JsonValue {
   jf_s(f, "device_id", st.device_id)
   jf_b(f, "pending_changes", st.pending_changes)
   jf_i(f, "consecutive_failures", st.consecutive_failures.to_int64())
+  jf_b(f, "last_error_offline", st.last_error_offline)
   if st.account_email is Some(email) && email.length() > 0 { jf_s(f, "account_email", email) }
   json::JsonValue::JObj(f)
 }
@@ -109,6 +112,7 @@ pub fn parse_status(raw : String) -> Result[SyncStatus, String] {
     device_id: opt_str(f, "device_id", "status.json")?.unwrap_or(""),
     pending_changes: opt_bool(f, "pending_changes", "status.json")?.unwrap_or(false),
     consecutive_failures: parse_non_neg_int_count(f, "consecutive_failures", "status.json")?,
+    last_error_offline: opt_bool(f, "last_error_offline", "status.json")?.unwrap_or(false),
   })
 }
 
