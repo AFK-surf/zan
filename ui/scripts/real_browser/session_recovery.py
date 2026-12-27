@@ -159,6 +159,8 @@ def native_launch(exe, profile, lib, *extra):
 
     # A URL or automation switch on the second launch bypasses product recovery.
     args = [exe, "--user-data-dir=" + str(profile)]
+    if sys.platform == "win32":
+        args.extend(["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"])
     if lib and sys.platform not in ("darwin", "win32"):
         args.append("--zan-invar-lib=" + str(lib))
     with subprocess.Popen([*args, *extra], env=environment(profile)) as proc:
@@ -177,7 +179,11 @@ def native_launch(exe, profile, lib, *extra):
 
         try:
             handler = verify_handler(proc.pid, profile)
-            yield proc, DesktopInput(proc.pid)
+            if sys.platform == "win32":
+                desktop = DesktopInput(proc.pid, allow_remote=True, require_remote=True)
+            else:
+                desktop = DesktopInput(proc.pid)
+            yield proc, desktop
             failed = False
         finally:
             settle(failed, end, lambda: wind_down(handler, profile), dumps)
