@@ -255,7 +255,7 @@ mkdir -p "$GATE_TMP"
 # preserving deterministic output order (shell gates first, then auto-discovered tests).
 ROOT="$ROOT" CXX="$CXX_BIN" GATE_DIR="$GATE_DIR" TMPDIR="$GATE_TMP" \
 PR_BUDGET_BASE="$PR_BUDGET_BASE" SANITIZE_FLAGS_STR="${SANITIZE_FLAGS[*]:-}" python3 - <<'PY'
-import glob, os, re, subprocess, sys, time
+import glob, json, os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 root = os.environ["ROOT"]
@@ -410,6 +410,19 @@ cas = cas_summary(cas_stats_dir)
 if failed:
     print(f"CPP20_OFFLINE_TESTS_FAILED ({cas}; slowest: {slowest})")
     sys.exit(1)
+# This drift check runs in the POSIX offline gate only. Normalize CRLF for
+# manual Windows runs. Never update the golden in CI.
+fixture = "ui/scripts/fixtures/rail_in_place_sequences.json"
+rail_test = os.path.join(gate_dir, "rail_in_place_policy_test")
+generated = subprocess.check_output([rail_test, "--dump-fixture"], timeout=30)
+generated = generated.replace(b"\r\n", b"\n")
+json.loads(generated)  # Reject malformed output even if the fixture was just regenerated.
+with open(os.path.join(root, fixture), "rb") as expected:
+    if generated != expected.read().replace(b"\r\n", b"\n"):
+        sys.exit(f"Rail policy fixture drift. Review and regenerate from the repo root: "
+                 f"clang++ -std=c++20 -Iengine/overlay ui/scripts/rail_in_place_policy_test.cc "
+                 f"-o rail_test && ./rail_test --dump-fixture > {fixture}")
+print("RAIL_SEQUENCE_FIXTURE_OK")
 if os.environ.get(CAS_DIR_ENV) and os.environ.get(CAS_PRUNE_ENV) == "1":
     removed_m, removed_b, kept = cas_prune_unused(os.environ[CAS_DIR_ENV], cas_stats_dir)
     cas += f" pruned={removed_m}/{removed_b} kept={kept / 1048576:.1f}MB"
