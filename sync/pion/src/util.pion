@@ -1,0 +1,474 @@
+///| Cross-platform fs/atomic-write, sync.lock, CLI config/keyring, and safe HTTP transport over `std/fetch`.
+
+import "crypto"
+import "dal"
+import "fetch"
+import "fs"
+import "ioerr"
+import "json"
+import "keyring"
+import "os"
+import "proc"
+import "rand"
+import "seep_webdav"
+import "zan_sync_core"
+
+pub fn path_sep() -> String {
+  if os::os_name() == "windows" { "\\" } else { "/" }
+}
+
+pub fn path_join(a : String, b : String) -> String {
+  if a.length() == 0 { return b }
+  if b.length() == 0 { return a }
+  let c = a.code_unit_at(a.length() - 1)
+  if c == 47 || c == 92 { a + b } else { a + path_sep() + b }
+}
+
+pub fn path_parent(path : String) -> String {
+  let mut end = path.length()
+  while end > 1 && (path.code_unit_at(end - 1) == 47 || path.code_unit_at(end - 1) == 92) {
+    end = end - 1
+  }
+  let mut i = end - 1
+  while i >= 0 {
+    let c = path.code_unit_at(i)
+    if c == 47 || c == 92 {
+      if i == 0 { return path.slice(0, 1) }
+      if i == 2 && path.code_unit_at(1) == 58 { return path.slice(0, 3) }
+      return path.slice(0, i)
+    }
+    i = i - 1
+  }
+  ""
+}
+
+pub fn ensure_dir_all(w : World, dir : String) -> Result[Unit, String] {
+  if dir.length() == 0 { return Ok(()) }
+  if fs::stat(w, dir) is Ok(m) {
+    return if m.kind is fs::FileKind::Dir { Ok(()) } else { Err("not a directory: " + dir) }
+  }
+  let parent = path_parent(dir)
+  if parent.length() > 0 && parent != dir { ensure_dir_all(w, parent)? }
+  match fs::create_dir(w, dir) {
+    Ok(_) => Ok(())
+    Err(e) => if e.kind is ioerr::ErrorKind::AlreadyExists { Ok(()) } else { Err("mkdir " + dir + ": " + e.message) }
+  }
+}
+
+pub fn read_optional_text(w : World, path : String) -> Result[Option[String], String] {
+  match fs::read_to_string(w, path) {
+    Ok(s) => Ok(Some(s))
+    Err(e) => if ioerr::is_not_found(e) { Ok(None) } else { Err("read " + path + ": " + e.message) }
+  }
+}
+
+pub fn remove_optional_file(w : World, path : String) -> Result[Unit, String] {
+  match fs::remove_file(w, path) {
+    Ok(_) => Ok(())
+    Err(e) => if ioerr::is_not_found(e) { Ok(()) } else { Err("remove " + path + ": " + e.message) }
+  }
+}
+
+pub fn emails_equal_ci(a : String, b : String) -> Bool {
+  zan_sync_core::ascii_lower(a) == zan_sync_core::ascii_lower(b)
+}
+
+pub fn atomic_write_text(w : World, path : String, content : String) -> Result[Unit, String] {
+  let parent = path_parent(path)
+  if parent.length() > 0 { ensure_dir_all(w, parent)? }
+  let suffix = match rand::random_hex(w, 6) {
+    Ok(h) => h
+    Err(_) => os::pid(w).to_string()
+  }
+  let tmp = path + ".tmp." + suffix
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, create_new: true, mode: 384 }
+  let f = match fs::open(w, tmp, opts) {
+    Ok(file) => file
+    Err(e) => return Err("create " + tmp + ": " + e.message)
+  }
+  let wrote = match fs::write_str(w, f, content) {
+    Ok(_) => fs::sync(w, f)
+    Err(e) => Err(e)
+  }
+  let closed = fs::close(w, f)
+  if wrote is Err(e) { let _ = fs::remove_file(w, tmp); return Err("write " + tmp + ": " + e.message) }
+  if closed is Err(e) { let _ = fs::remove_file(w, tmp); return Err("close " + tmp + ": " + e.message) }
+  match fs::rename(w, tmp, path) {
+    Ok(_) => Ok(())
+    Err(e) => { let _ = fs::remove_file(w, tmp); Err("rename " + tmp + ": " + e.message) }
+  }
+}
+
+///| Acquire kernel-enforced exclusive lock on `<data_dir>/sync/sync.lock` for the duration of `body`.
+pub fn with_sync_lock[T](w : World, cfg : SyncCliConfig, body : () -> Result[T, String]) -> Result[T, String] {
+  if cfg.data_dir.length() == 0 { return Err("missing required --data-dir") }
+  let lock_path = sync_path(cfg, "sync.lock")
+  ensure_dir_all(w, path_parent(lock_path))?
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, nonblock: true, mode: 384 }
+  let file = match fs::open(w, lock_path, opts) {
+    Ok(f) => f
+    Err(e) => return Err("open sync.lock: " + e.message)
+  }
+  match fs::try_lock(w, file) {
+    Ok(true) => ()
+    Ok(false) => { let _ = fs::close(w, file); return Err("another zan-sync operation is already in progress") }
+    Err(e) => { let _ = fs::close(w, file); return Err("lock sync.lock: " + e.message) }
+  }
+  let res = body()
+  let _ = fs::close(w, file)
+  res
+}
+
+///| Launch the OS default URL handler with `keep_tree_on_close = true` so we can poll
+///| for immediate non-zero launcher exits without killing the browser when closing the handle.
+pub fn open_browser_url(w : World, target_url : String) -> Result[proc::Child, String] {
+  let plat = os::os_name()
+  let argv = if plat == "macos" {
+    ["/usr/bin/open", target_url]
+  } else if plat == "windows" {
+    let sys_root = env_get(w, "SystemRoot").unwrap_or("C:\\Windows")
+    [path_join(sys_root, "System32\\rundll32.exe"), "url.dll,FileProtocolHandler", target_url]
+  } else {
+    ["xdg-open", target_url]
+  }
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), keep_tree_on_close: true }
+  match proc::start(w, argv, opts) {
+    Ok(ch) => Ok(ch)
+    Err(e) => Err("launch browser: " + e.message)
+  }
+}
+
+pub struct SyncCliConfig {
+  pub mut data_dir : String
+  pub mut profile : String
+  pub backend : String
+  pub mut client_id : String
+  pub mut client_secret : String
+  pub mut auth_url : String
+  pub mut token_url : String
+  pub mut api_base : String
+  pub mut upload_base : String
+  pub mut no_browser : Bool
+  pub mut keyring_file : String
+  pub mut enabled_scopes : zan_sync_core::SyncScopes
+  pub mut confirm : Bool
+  pub mut once : Bool
+}
+
+pub fn default_cli_config() -> SyncCliConfig {
+  SyncCliConfig::{
+    data_dir: "",
+    profile: "default",
+    backend: "gdrive",
+    client_id: "",
+    client_secret: "",
+    auth_url: zan_sync_core::GOOGLE_AUTH_URL,
+    token_url: zan_sync_core::GOOGLE_TOKEN_URL,
+    api_base: "https://www.googleapis.com/drive/v3",
+    upload_base: "https://www.googleapis.com/upload/drive/v3",
+    no_browser: false,
+    keyring_file: "",
+    enabled_scopes: zan_sync_core::default_scopes(),
+    confirm: false,
+    once: true,
+  }
+}
+
+fn cfg_override(cur : String, def : String, fields : Array[json::JsonField], key : String) -> String {
+  if cur == def {
+    match zan_sync_core::j_get_str(fields, key) {
+      Some(u) if u.length() > 0 => u
+      _ => cur
+    }
+  } else { cur }
+}
+
+pub fn parse_cli_flags(w : World, args : Array[String], start_idx : Int) -> Result[SyncCliConfig, String] {
+  let d = default_cli_config()
+  let cfg = default_cli_config()
+  cfg.once = false
+  let mut cfg_path = ""
+  let mut i = start_idx
+  let n = args.length()
+  while i < n {
+    let f = args[i]
+    if f == "--data-dir" && i + 1 < n { cfg.data_dir = args[i + 1]; i = i + 2 }
+    else if f == "--profile" && i + 1 < n { cfg.profile = args[i + 1]; i = i + 2 }
+    else if f == "--config" && i + 1 < n { cfg_path = args[i + 1]; i = i + 2 }
+    else if f == "--auth-url" && i + 1 < n { cfg.auth_url = args[i + 1]; i = i + 2 }
+    else if f == "--token-url" && i + 1 < n { cfg.token_url = args[i + 1]; i = i + 2 }
+    else if f == "--api-base" && i + 1 < n { cfg.api_base = args[i + 1]; i = i + 2 }
+    else if f == "--upload-base" && i + 1 < n { cfg.upload_base = args[i + 1]; i = i + 2 }
+    else if f == "--keyring-file" && i + 1 < n { cfg.keyring_file = args[i + 1]; i = i + 2 }
+    else if f == "--enabled-scopes" && i + 1 < n { cfg.enabled_scopes = zan_sync_core::parse_scopes(args[i + 1])?; i = i + 2 }
+    else if f == "--no-browser" { cfg.no_browser = true; i = i + 1 }
+    else if f == "--confirm" { cfg.confirm = true; i = i + 1 }
+    else if f == "--once" { cfg.once = true; i = i + 1 }
+    else { return Err("unknown or incomplete flag: " + f) }
+  }
+  cfg.profile = zan_sync_core::validate_profile_id(cfg.profile)?
+  cfg.client_id = env_get(w, "ZAN_SYNC_GOOGLE_CLIENT_ID").unwrap_or("")
+  cfg.client_secret = env_get(w, "ZAN_SYNC_GOOGLE_CLIENT_SECRET").unwrap_or("")
+  if cfg_path.length() > 0 {
+    let raw = match read_optional_text(w, cfg_path)? {
+      Some(s) => s
+      None => return Err("config file not found: " + cfg_path)
+    }
+    let fields = zan_sync_core::parse_obj(raw, "config")?
+    cfg.client_id = cfg_override(cfg.client_id, "", fields, "client_id")
+    cfg.client_secret = cfg_override(cfg.client_secret, "", fields, "client_secret")
+    cfg.auth_url = cfg_override(cfg.auth_url, d.auth_url, fields, "auth_url")
+    cfg.token_url = cfg_override(cfg.token_url, d.token_url, fields, "token_url")
+    cfg.api_base = cfg_override(cfg.api_base, d.api_base, fields, "api_base")
+    cfg.upload_base = cfg_override(cfg.upload_base, d.upload_base, fields, "upload_base")
+  }
+  Ok(cfg)
+}
+
+pub fn keyring_service(cfg : SyncCliConfig) -> String {
+  "com.zan.sync." + cfg.backend
+}
+
+pub fn normalize_data_dir_key(raw_path : String) -> String {
+  let mut end = raw_path.length()
+  while end > 1 && (raw_path.code_unit_at(end - 1) == 47 || raw_path.code_unit_at(end - 1) == 92) {
+    end = end - 1
+  }
+  raw_path.slice(0, end)
+}
+
+///| Scope keyring account by both `--profile` and a 16-hex SHA-256 digest of the canonical `--data-dir`
+///| so distinct data directories never collide in the OS keyring. Fails closed if canonicalize fails.
+pub fn keyring_account(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  let canon = match fs::canonicalize(w, cfg.data_dir) {
+    Ok(c) => c
+    Err(e) => return Err("canonicalize data-dir failed: " + e.message)
+  }
+  let norm = normalize_data_dir_key(canon)
+  let h = crypto::sha256_hex(norm.to_bytes())
+  Ok(cfg.profile + "@" + h.slice(0, 16))
+}
+
+pub fn open_keyring(cfg : SyncCliConfig) -> keyring::Keyring {
+  if cfg.keyring_file.length() > 0 { keyring::Keyring::file(cfg.keyring_file) } else { keyring::Keyring::system() }
+}
+
+pub fn read_keyring_tokens(w : World, cfg : SyncCliConfig) -> Result[Option[String], String] {
+  let acct = keyring_account(w, cfg)?
+  match open_keyring(cfg).get_string(keyring_service(cfg), acct) {
+    Ok(v) => Ok(v)
+    Err(e) => Err("keyring read failed: " + e.message())
+  }
+}
+
+pub fn save_keyring_tokens(w : World, cfg : SyncCliConfig, tokens : zan_sync_core::OAuthTokens) -> Result[Unit, String] {
+  let acct = keyring_account(w, cfg)?
+  if cfg.keyring_file.length() > 0 {
+    let parent = path_parent(cfg.keyring_file)
+    if parent.length() > 0 { ensure_dir_all(w, parent)? }
+  }
+  match open_keyring(cfg).set_string(keyring_service(cfg), acct, zan_sync_core::stringify_stored_tokens(tokens)) {
+    Ok(_) => Ok(())
+    Err(e) => Err("keyring save failed: " + e.message())
+  }
+}
+
+pub fn delete_keyring_checked(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  let acct = keyring_account(w, cfg)?
+  match open_keyring(cfg).delete(keyring_service(cfg), acct) {
+    Ok(_) => Ok(())
+    Err(keyring::KeyringError::NotFound) => Ok(())
+    Err(e) => Err("keyring delete failed: " + e.message())
+  }
+}
+
+///| Reconcile an interrupted A->B account switch recorded in `state.json.pending`.
+///| Must be called under `sync.lock` before loading `state.json`.
+pub fn reconcile_pending_switch(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  let pending_path = sync_path(cfg, "state.json.pending")
+  let raw = match read_optional_text(w, pending_path)? {
+    Some(s) => s
+    None => return Ok(())
+  }
+  let pending = zan_sync_core::parse_sync_state_doc(raw)?
+  let kr_email = match read_keyring_tokens(w, cfg)? {
+    Some(tok_raw) =>
+    match zan_sync_core::parse_stored_tokens(tok_raw) {
+      Ok(t) => t.account_email
+      Err(_) => None
+    }
+    None => None
+  }
+  match (pending.account_email, kr_email) {
+    (Some(pe), Some(ke)) if emails_equal_ci(pe, ke) => {
+      remove_optional_file(w, sync_path(cfg, "inbox.json"))?
+      match fs::rename(w, pending_path, sync_path(cfg, "state.json")) {
+        Ok(_) => Ok(())
+        Err(e) => Err("commit pending state.json: " + e.message)
+      }
+    }
+    _ => remove_optional_file(w, pending_path)
+  }
+}
+
+pub fn sync_path(cfg : SyncCliConfig, name : String) -> String {
+  path_join(path_join(path_join(path_join(cfg.data_dir, "sync"), "profiles"), cfg.profile), name)
+}
+
+pub fn write_error_preserving_status(
+  w : World,
+  cfg : SyncCliConfig,
+  doc : zan_sync_core::SyncStateDoc,
+  email : Option[String],
+  msg : String,
+) -> Unit {
+  if read_optional_text(w, sync_path(cfg, "status.json")) is Ok(Some(raw)) {
+    if zan_sync_core::parse_status(raw) is Ok(prev) {
+      if prev.state is zan_sync_core::SyncState::PausedReauth { return }
+      if prev.next_retry_ms > 0L && clock_now_ms(w) < prev.next_retry_ms { return }
+    }
+  }
+  let _ = write_status(w, cfg, doc, zan_sync_core::SyncState::Error, msg, email, 0L)
+}
+
+pub fn check_retry_window(
+  w : World,
+  cfg : SyncCliConfig,
+  st : zan_sync_core::SyncStateDoc,
+  email : Option[String],
+) -> Result[Unit, String] {
+  if st.next_retry_ms > 0L && clock_now_ms(w) < st.next_retry_ms {
+    let _ = write_status(
+      w,
+      cfg,
+      st,
+      zan_sync_core::SyncState::Error,
+      zan_sync_core::status_message_rate_limited(),
+      email,
+      st.next_retry_ms,
+    )
+    return Err("sync paused until retry window opens")
+  }
+  Ok(())
+}
+
+pub fn write_status(
+  w : World,
+  cfg : SyncCliConfig,
+  doc : zan_sync_core::SyncStateDoc,
+  state : zan_sync_core::SyncState,
+  message : String,
+  email : Option[String],
+  next_retry_ms : Int64,
+) -> Result[zan_sync_core::SyncStatus, String] {
+  let st = zan_sync_core::SyncStatus::{
+    state,
+    message,
+    account_email: email,
+    last_sync_ms: doc.last_sync_ms,
+    next_retry_ms,
+    device_id: doc.device_id,
+    pending_changes: false,
+  }
+  let jval = zan_sync_core::status_to_json(st)
+  if zan_sync_core::json_contains_secret_keys(jval) {
+    return Err("refusing to write status.json with secret fields")
+  }
+  atomic_write_text(w, sync_path(cfg, "status.json"), json::stringify(jval) + "\n")?
+  Ok(st)
+}
+
+pub fn load_or_init_state(w : World, cfg : SyncCliConfig, gen_id : Bool) -> Result[zan_sync_core::SyncStateDoc, String] {
+  let base = match read_optional_text(w, sync_path(cfg, "state.json"))? {
+    Some(raw) => zan_sync_core::parse_sync_state_doc(raw)?
+    None => zan_sync_core::empty_sync_state_doc("")
+  }
+  if base.device_id.length() > 0 || !gen_id { return Ok(base) }
+  let id = match rand::random_hex(w, 16) {
+    Ok(h) => h
+    Err(e) => return Err("device_id CSPRNG: " + e.message)
+  }
+  Ok(zan_sync_core::SyncStateDoc::{ ..base, device_id: id })
+}
+
+pub fn save_state_file(w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc) -> Result[Unit, String] {
+  let jval = zan_sync_core::sync_state_doc_to_json(st)
+  if zan_sync_core::json_contains_secret_keys(jval) {
+    return Err("refusing to write state.json with secret fields")
+  }
+  atomic_write_text(w, sync_path(cfg, "state.json"), json::stringify(jval) + "\n")
+}
+
+fn configure_req(req : fetch::Request, is_loopback : Bool) -> Unit {
+  let tp = dal::TimeoutPolicy::default()
+  req.connect_timeout_ms = tp.connect_ms.to_int()
+  req.read_timeout_ms = tp.request_ms.to_int()
+  fetch::no_redirects(req)
+  if is_loopback {
+    fetch::allow_http(req)
+    fetch::no_proxy(req)
+  } else {
+    fetch::use_system_proxy(req)
+  }
+  let _ = fetch::set_header(req, "Accept-Encoding", "identity")
+}
+
+pub fn execute_dal_request(w : World, spec : seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, dal::DalError] {
+  let is_lb = match zan_sync_core::validate_endpoint_url(spec.url) {
+    Ok(v) => v
+    Err(e) => return Err(dal::DalError::InvalidConfig(e))
+  }
+  let req = fetch::minimal(spec.method, spec.url)
+  configure_req(req, is_lb)
+  for h in spec.headers {
+    let lk = zan_sync_core::ascii_lower(h.name)
+    if lk == "host" || lk == "content-length" { continue }
+    if fetch::set_header(req, h.name, h.value) is Err(e) {
+      return Err(dal::DalError::InvalidConfig(e.to_string()))
+    }
+  }
+  if spec.body.length() > 0 { fetch::set_body(req, spec.body) }
+  let resp = match fetch::send(w, req) {
+    Ok(r) => r
+    Err(e) =>
+    return Err(if fetch::is_timeout(e) { dal::DalError::Timeout(e.to_string()) } else { dal::DalError::ServerError(503, None, e.to_string()) })
+  }
+  if resp.status >= 300 && resp.status < 400 {
+    return Err(dal::DalError::RedirectBlocked("HTTP redirect refused"))
+  }
+  let hdrs : Array[seep_webdav::HttpHeader] = []
+  for i = 0; i < fetch::headers_len(resp.headers); i = i + 1 {
+    hdrs.push(seep_webdav::HttpHeader::new(fetch::headers_name_at(resp.headers, i), fetch::headers_value_at(resp.headers, i)))
+  }
+  Ok(seep_webdav::HttpResponseView::{ status: resp.status, headers: hdrs, body: resp.body })
+}
+
+pub fn post_oauth_form(w : World, target_url : String, form_body : String) -> Result[(Int, String), String] {
+  let is_lb = zan_sync_core::validate_endpoint_url(target_url)?
+  let req = fetch::minimal("POST", target_url)
+  configure_req(req, is_lb)
+  let _ = fetch::set_header(req, "Content-Type", "application/x-www-form-urlencoded")
+  fetch::set_body_string(req, form_body)
+  match fetch::send(w, req) {
+    Ok(resp) => if resp.status >= 300 && resp.status < 400 { Err("redirect refused") } else { Ok((resp.status, fetch::text(resp))) }
+    Err(e) => Err("token request failed: " + e.to_string())
+  }
+}
+
+///| Best-effort lookup of signed-in Google email via Drive v3 `/about` (`drive.appdata` scope).
+pub fn fetch_drive_about_email(w : World, api_base : String, access_token : String) -> Option[String] {
+  let mut end = api_base.length()
+  while end > 0 && api_base.code_unit_at(end - 1) == 47 { end = end - 1 }
+  let url = api_base.slice(0, end) + "/about?fields=user(emailAddress,displayName)"
+  let is_lb = match zan_sync_core::validate_endpoint_url(url) { Ok(v) => v, Err(_) => return None }
+  let req = fetch::minimal("GET", url)
+  configure_req(req, is_lb)
+  if fetch::set_bearer(req, access_token) is Err(_) { return None }
+  let resp = match fetch::send(w, req) { Ok(r) if r.status == 200 => r, _ => return None }
+  let fields = match zan_sync_core::parse_obj(fetch::text(resp), "about") { Ok(f) => f, Err(_) => return None }
+  match zan_sync_core::j_get(fields, "user") {
+    Some(json::JsonValue::JObj(uf)) =>
+    match zan_sync_core::j_get_str(uf, "emailAddress") { Some(e) if e.length() > 0 => Some(e), _ => None }
+    _ => None
+  }
+}

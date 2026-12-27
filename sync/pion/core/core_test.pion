@@ -230,6 +230,59 @@ test "duplicate_gdrive_file_id_resolution_and_inbox_roundtrip" {
   }
   let rt = ok_or_fail(parse_inbox_doc(json::stringify(inbox_doc_to_json(inbox))), "parse inbox")
   assert(rt.synced_scopes.length() == 2 && rt.synced_scopes[0] == "tabs", "synced_scopes roundtrip")
+
+  // Strict parse_inbox_doc rejections (top-level & nested required fields)
+  let ok_sp = "{\"updated_at_ms\":0,\"spaces\":[],\"favorites\":[],\"folders\":[],\"pinnedTabs\":[],\"archivedTabs\":[],\"boosts\":[]}"
+  let ok_bm = "{\"updated_at_ms\":0,\"bookmarks\":[]}"
+  let ok_ex = "{\"updated_at_ms\":0,\"extensions\":[]}"
+  assert(parse_inbox_doc("{}").is_err(), "empty object must fail parse_inbox_doc")
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":null,\"history_deletes\":[],\"spaces\":" + ok_sp + ",\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "null history_visits must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":[],\"history_deletes\":[],\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "missing spaces must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[123],\"other_devices\":[],\"history_visits\":[],\"history_deletes\":[],\"spaces\":" + ok_sp + ",\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "non-string synced_scopes element must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":[{}],\"history_deletes\":[],\"spaces\":" + ok_sp + ",\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "empty history_visit object must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":[],\"history_deletes\":[{}],\"spaces\":" + ok_sp + ",\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "empty history_delete object must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[{\"device_id\":\"d\",\"device_name\":\"n\",\"platform\":\"macos\",\"updated_at_ms\":1,\"tabs\":false}],\"history_visits\":[],\"history_deletes\":[],\"spaces\":" + ok_sp + ",\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "other_devices[0].tabs:false must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":[],\"history_deletes\":[],\"spaces\":" + ok_sp + ",\"bookmarks\":{\"updated_at_ms\":0,\"bookmarks\":null},\"extensions\":" + ok_ex + "}").is_err(),
+    "bookmarks.bookmarks:null must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":[],\"history_deletes\":[],\"spaces\":{\"updated_at_ms\":1},\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "spaces missing inner arrays must fail",
+  )
+
+  // Profile ID validation (lowercase-only, no leading/trailing dot or Windows reserved names)
+  assert(ok_or_fail(validate_profile_id("default"), "default") == "default", "valid default")
+  assert(ok_or_fail(validate_profile_id("work_1-a.b"), "work") == "work_1-a.b", "valid profile")
+  assert(validate_profile_id("").is_err() && validate_profile_id(".").is_err() && validate_profile_id("..").is_err(), "reject empty/dot")
+  assert(validate_profile_id("Work").is_err() && validate_profile_id(".hidden").is_err() && validate_profile_id("trail.").is_err() && validate_profile_id("a..b").is_err(), "reject uppercase/dots")
+  assert(validate_profile_id("con").is_err() && validate_profile_id("nul.txt").is_err() && validate_profile_id("com1").is_err() && validate_profile_id("lpt9.bak").is_err(), "reject win reserved")
+  assert(validate_profile_id("../etc").is_err() && validate_profile_id("a/b").is_err() && validate_profile_id("a\\b").is_err(), "reject slash")
+  assert(validate_profile_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err(), "reject >64 chars")
+  let st = SyncStateDoc::{ ..empty_sync_state_doc("dev-1"), account_email: Some("lin@example.com") }
+  let st_rt = ok_or_fail(parse_sync_state_doc(json::stringify(sync_state_doc_to_json(st))), "state rt")
+  assert(st_rt.account_email == Some("lin@example.com"), "account_email roundtrip")
+  let st_none_s = json::stringify(sync_state_doc_to_json(empty_sync_state_doc("dev-1")))
+  assert(!st_none_s.contains("account_email"), "None account_email omitted")
+  assert(check_jsonl_size_limit(64, 64).is_ok() && check_jsonl_size_limit(65, 64).is_err(), "jsonl size limit")
 }
 
 test "secret_redaction_and_json_guard" {

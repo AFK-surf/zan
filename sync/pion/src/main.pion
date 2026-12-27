@@ -1,0 +1,51 @@
+///| Standalone `zan-sync` CLI for Google Drive `appDataFolder` sync.
+
+import "os"
+import "zan_sync_core"
+
+///| Strictly read-only status inspection (reads status.json first; falls back to state.json only if missing).
+fn run_status(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  if cfg.data_dir.length() == 0 {
+    return Err("missing required --data-dir")
+  }
+  let st = match read_optional_text(w, sync_path(cfg, "status.json"))? {
+    Some(raw) => zan_sync_core::parse_status(raw)?
+    None => {
+      let st_doc = load_or_init_state(w, cfg, false)?
+      zan_sync_core::default_sync_status(st_doc.device_id)
+    }
+  }
+  Ok(zan_sync_core::stringify_status(st) + "\n")
+}
+
+fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
+  if args.length() < 2 {
+    return Err("usage: zan-sync <status|login|logout|sync|delete-remote> --data-dir <dir> [options]")
+  }
+  let sub = args[1]
+  let cfg = parse_cli_flags(w, args, 2)?
+  if sub == "status" {
+    run_status(w, cfg)
+  } else if sub == "login" {
+    run_login(w, cfg)
+  } else if sub == "logout" {
+    run_logout(w, cfg)
+  } else if sub == "sync" || sub == "delete-remote" {
+    Err("sync commands land in follow-up PR")
+  } else {
+    Err("unknown subcommand: " + sub)
+  }
+}
+
+pub fn main(w : World) -> Int {
+  match dispatch(w, world_args(w)) {
+    Ok(out) => {
+      let _ = os::stdout_write_str(w, out)
+      0
+    }
+    Err(e) => {
+      let _ = os::stderr_write_str(w, e + "\n")
+      1
+    }
+  }
+}

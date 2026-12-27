@@ -1,0 +1,31 @@
+///| Unit tests for zan-sync CLI helpers (flag parsing, keyring slot naming, path helpers).
+
+import "zan_sync_core"
+
+test "keyring_service_is_scoped_by_backend" {
+  let cfg = default_cli_config()
+  assert(keyring_service(cfg) == "com.zan.sync.gdrive", "backend-scoped keyring service")
+  assert(cfg.profile == "default", "default profile")
+  let n1 = normalize_data_dir_key("/tmp/zan-a/")
+  let n2 = normalize_data_dir_key("/tmp/zan-a")
+  assert(n1 == n2 && n1 == "/tmp/zan-a", "trailing-slash normalization")
+  let n3 = normalize_data_dir_key("/tmp/Zan-A")
+  assert(n1 != n3, "preserves filesystem case from canonicalize")
+}
+
+test "path_helpers_cross_platform" {
+  assert(path_parent("/tmp/zan/sync/status.json") == "/tmp/zan/sync", "unix parent")
+  assert(path_parent("C:\\Users\\lin\\Zan\\status.json") == "C:\\Users\\lin\\Zan", "windows parent")
+  assert(path_join("/tmp/zan", "sync") == "/tmp/zan" + path_sep() + "sync", "path_join")
+}
+
+test "parse_cli_flags_and_scopes" {
+  let scopes = match zan_sync_core::parse_scopes("tabs,history") {
+    Ok(s) => s
+    Err(_) => {
+      assert(false, "parse_scopes failed")
+      zan_sync_core::default_scopes()
+    }
+  }
+  assert(scopes.tabs && scopes.history && !scopes.spaces && !scopes.bookmarks && !scopes.extensions, "scope filter")
+}
