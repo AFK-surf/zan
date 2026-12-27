@@ -3,6 +3,7 @@
 import "hostapi"
 import "mobile_audit"
 import "mobile_core"
+import "mobile_tokens"
 import "signals"
 import "ui"
 
@@ -15,6 +16,15 @@ fn assert_all_views_closed(t : ui::Tester, label : String) -> Unit {
   }
   debug_assert(opens == closes, "\{label}: opens=\{opens} != closes=\{closes}")
   debug_assert(t.native_nodes().length() == 0, "\{label}: native_nodes remaining")
+}
+
+fn drops_since(t : ui::Tester, start : Int, partition : String) -> Int {
+  let drops = t.browser_drops()
+  let mut count = 0
+  for i in start..<drops.length() {
+    if drops[i] == partition { count += 1 }
+  }
+  count
 }
 
 fn make_tester(state : MobileAppState, android~ : Bool = false, dark~ : Bool = false) -> ui::Tester {
@@ -186,4 +196,429 @@ test "walking skeleton passes mobile_audit::assert_mobile_native and assert_idle
       t.dispose()
     }
   }
+}
+
+test "invalid explicit URL never leaks to search, preserves committed page, and shows local error" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  // Before any tab exists, explicit invalid URL opens no tab and records local validation error.
+  debug_assert(state.submit_input("https://中文.example/") == "", "non-ASCII explicit URL rejected")
+  t.frame()
+  debug_assert(state.active_tab_id() is None, "no tab opened on invalid explicit URL")
+  debug_assert(state.input_error() != "", "local input error shown")
+
+  // Open a real committed page, then submit invalid explicit URLs: page stays intact, zero search requests.
+  let tab = state.open_url("https://example.com/safe", title="Safe")
+  t.frame()
+  debug_assert(state.input_error() == "", "open_url clears prior input error")
+  let nv = match state.browser_for(tab.id) { Some(v) => v; None => panic("expected live browser") }
+
+  for bad in ["https://中文.example/", "https://999.1.2.3/", "http://256.0.0.1/secret"] {
+    debug_assert(state.submit_input(bad) == "", "must reject: " + bad)
+    t.frame()
+    debug_assert(state.input_error() != "", "error shown for: " + bad)
+    debug_assert(nv.page_at().0 == "https://example.com/safe", "committed page preserved for: " + bad)
+  }
+
+  // Subsequent valid navigation clears the input error.
+  debug_assert(state.submit_input("example.com/next") == "https://example.com/next", "valid submit succeeds")
+  t.frame()
+  debug_assert(state.input_error() == "", "valid submit clears input error")
+  debug_assert(nv.page_at().0 == "https://example.com/next", "navigated to valid URL")
+
+  t.dispose()
+  assert_all_views_closed(t, "invalid-explicit-url")
+}
+
+test "live tab async LoadFailed shows tab-scoped retry strip, retries on tap, and auto-dismisses on success" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  let t1 = state.open_url("https://example.com/one", title="One")
+  let t2 = state.open_url("https://example.com/two", title="Two")
+  state.select_tab(t1.id)
+  t.frame()
+  let nv1 = match state.browser_for(t1.id) { Some(v) => v; None => panic("t1 view") }
+
+  // Async LoadFailed on live tab t1 keeps committed URL and shows retry strip.
+  t.browser_fails(nv1.id(), "Connection lost", kind=hostapi::BrowserErrorKind::LoadFailed, url="https://example.com/retry-target")
+  t.frame()
+  debug_assert(state.error_for(t1.id) == "Connection lost", "t1 error recorded")
+  debug_assert(state.error_for(t2.id) == "", "t2 unaffected")
+  debug_assert(nv1.page_at().0 == "https://example.com/one", "committed page preserved")
+  mobile_audit::assert_mobile_native(t, label="live-load-failed-retry-strip", android=false)
+
+  // Switching to t2 hides the retry strip (no cross-tab leakage); switching back restores it.
+  state.select_tab(t2.id)
+  t.frame()
+  debug_assert(state.active_banner_key() == "", "t2 has no error banner")
+  state.select_tab(t1.id)
+  t.frame()
+  debug_assert(state.active_banner_key() == t1.id, "t1 error banner restored on switch back")
+
+  // Tapping Retry re-submits the failed URL and auto-dismisses the strip on load success.
+  let said = t.drive("timeout 3000\ntap Retry\nwait 200", max=12000)
+  debug_assert(said.contains("DRIVE PASS"), said.join("\n"))
+  t.frame()
+  debug_assert(nv1.page_at().0 == "https://example.com/retry-target", "retry loaded failed URL")
+  debug_assert(state.error_for(t1.id) == "", "error cleared on load success")
+  debug_assert(state.active_banner_key() == "", "retry strip auto-dismissed")
+
+  t.dispose()
+  assert_all_views_closed(t, "live-load-failed-retry")
+}
+
+test "passive page_at() title updates do not extend archive clock, while explicit user submit does" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  let bg = state.open_url("https://example.com/bg", title="BG")
+  let fg = state.open_url("https://example.com/fg", title="FG")
+  let bg_nv = match state.browser_for(bg.id) { Some(v) => v; None => panic("bg view") }
+  t.frame()
+
+  // Background page passively updates title 1ms before 24h deadline: must NOT refresh last_active_ms.
+  now.v = 1000L + 86400000L - 1L
+  t.browser_page(bg_nv.id(), title="BG (99 unread)")
+  t.frame()
+  debug_assert(state.run_auto_archive().length() == 0, "kept 1ms before 24h")
+
+  // Active user submit on fg refreshes fg's last_active_ms, while bg archives at exact 24h.
+  let _ = state.submit_input("example.com/fg-active")
+  t.frame()
+  now.v = 1000L + 86400000L
+  let archived = state.run_auto_archive()
+  t.frame()
+  debug_assert(archived.length() == 1 && archived[0] == bg.id, "bg archived at 24h despite passive title update")
+  debug_assert(state.browser_for(bg.id) is None && state.browser_for(fg.id) is Some(_), "fg kept alive by user submit")
+
+  t.dispose()
+  assert_all_views_closed(t, "passive-nav-archive-clock")
+}
+
+test "parameterized lifecycle matrix: normal/incognito x create_fail/LoadFailed/RendererExited(rebuilt+unrebuilt) x switch/close/dispose" {
+  for incognito in [false, true] {
+    for fault in ["create_fail", "load_failed", "renderer_exited", "renderer_exited_unrebuilt"] {
+      for end_action in ["switch", "close", "dispose"] {
+        let cell = (if incognito { "incog" } else { "normal" }) + "/" + fault + "/" + end_action
+        let now = signals::ref_new(1000L)
+        let state = MobileAppState::new(clock=fn() { now.v })
+        let t = make_tester(state)
+
+        let anchor = state.open_url("https://example.com/anchor", title="Anchor", incognito=false)
+        t.frame()
+        let snap_before_incog = state.snapshot_json()
+        let d0 = t.browser_drops().length()
+
+        let target = if fault == "create_fail" {
+          state.open_url("file:///etc/blocked", title="Blocked", incognito=incognito)
+        } else {
+          state.open_url("https://example.com/live", title="Live", incognito=incognito)
+        }
+        t.frame()
+        let part = if incognito { "zan-incognito-" + target.id } else { "zan-default" }
+
+        if fault == "create_fail" {
+          debug_assert(state.browser_for(target.id) is None, cell + ": no slot on create_fail")
+          debug_assert(state.error_for(target.id) != "", cell + ": target error recorded")
+          debug_assert(state.error_for(anchor.id) == "", cell + ": anchor error isolated")
+          if incognito {
+            debug_assert(drops_since(t, d0, part) == 1, cell + ": failed incognito dropped exactly once immediately")
+            debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated")
+          }
+        } else if fault == "load_failed" {
+          let nv = match state.browser_for(target.id) { Some(v) => v; None => panic(cell + ": expected view") }
+          debug_assert(t.browser_persistent(nv.id()) == !incognito, cell + ": persistent contract")
+          debug_assert(t.browser_partition(nv.id()) == Some(part), cell + ": partition contract")
+          let d1 = t.browser_drops().length()
+          t.browser_fails(nv.id(), "err-" + target.id, kind=hostapi::BrowserErrorKind::LoadFailed, url="https://example.com/fail")
+          t.frame()
+          debug_assert(state.error_for(target.id) == "err-" + target.id, cell + ": load_failed recorded")
+          debug_assert(state.error_for(anchor.id) == "", cell + ": anchor unaffected by load_failed")
+          if incognito {
+            debug_assert(drops_since(t, d1, part) == 0, cell + ": live incognito partition kept on LoadFailed")
+            debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated")
+          }
+        } else {
+          let nv = match state.browser_for(target.id) { Some(v) => v; None => panic(cell + ": expected view") }
+          let old_id = nv.id()
+          debug_assert(t.browser_persistent(old_id) == !incognito, cell + ": persistent before crash")
+          debug_assert(t.browser_partition(old_id) == Some(part), cell + ": partition before crash")
+          let d1 = t.browser_drops().length()
+          t.browser_fails(old_id, "crash-" + target.id, kind=hostapi::BrowserErrorKind::RendererExited, url="https://example.com/live")
+          t.frame()
+          debug_assert(state.error_for(target.id) == "crash-" + target.id, cell + ": crash recorded")
+          debug_assert(state.error_for(anchor.id) == "", cell + ": anchor unaffected by crash")
+          if incognito {
+            debug_assert(drops_since(t, d1, part) == 0, cell + ": crash alone must not drop incognito partition")
+          }
+
+          if fault == "renderer_exited" {
+            let d2 = t.browser_drops().length()
+            let _ = state.submit_input("example.com/rebuilt")
+            t.frame()
+            let nv2 = match state.browser_for(target.id) { Some(v) => v; None => panic(cell + ": expected rebuilt view") }
+            debug_assert(nv2.id() != old_id, cell + ": rebuilt instance ID must change")
+            debug_assert(t.view_stands(nv2) is Some(_) && nv2.page_at().0 == "https://example.com/rebuilt", cell + ": rebuilt view stands")
+            debug_assert(t.browser_persistent(nv2.id()) == !incognito, cell + ": persistent preserved after rebuild")
+            debug_assert(t.browser_partition(nv2.id()) == Some(part), cell + ": partition preserved after rebuild")
+            debug_assert(state.error_for(target.id) == "", cell + ": error cleared after rebuild")
+            if incognito {
+              debug_assert(drops_since(t, d2, part) == 0, cell + ": live incognito partition MUST NOT drop on RendererExited rebuild")
+              debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated after rebuild")
+            }
+          }
+        }
+
+        let d_end = t.browser_drops().length()
+        if end_action == "switch" {
+          state.select_tab(anchor.id)
+          t.frame()
+          debug_assert(state.active_tab_id() == Some(anchor.id), cell + ": switched to anchor")
+          debug_assert(state.error_for(anchor.id) == "", cell + ": no error leak after switch")
+          if incognito {
+            debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated after switch")
+            debug_assert(drops_since(t, d_end, part) == 0, cell + ": switching away must not drop incognito partition")
+          }
+          let d_disp = t.browser_drops().length()
+          t.dispose()
+          if incognito { debug_assert(drops_since(t, d_disp, part) == 1, cell + ": incognito partition dropped on dispose") }
+        } else if end_action == "close" {
+          let outcome = state.swipe_right(target.id)
+          t.frame()
+          if incognito {
+            debug_assert(outcome == mobile_core::SwipeRightOutcome::ClosedIncognito(target.id), cell + ": closed incognito")
+            debug_assert(drops_since(t, d_end, part) == 1, cell + ": incognito partition dropped on close")
+            debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated on close")
+          } else {
+            debug_assert(outcome == mobile_core::SwipeRightOutcome::Archived(target.id), cell + ": archived normal")
+            debug_assert(state.browser_for(target.id) is None, cell + ": normal slot closed")
+            debug_assert(drops_since(t, d_end, "zan-default") == 0, cell + ": default partition never dropped")
+          }
+          t.dispose()
+        } else {
+          t.dispose()
+          if incognito {
+            debug_assert(drops_since(t, d_end, part) == 1, cell + ": incognito partition dropped on dispose")
+            debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated on dispose")
+          } else {
+            debug_assert(drops_since(t, d_end, "zan-default") == 0, cell + ": default partition never dropped on dispose")
+          }
+        }
+        assert_all_views_closed(t, cell)
+      }
+    }
+  }
+}
+
+test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, keyboard-open, and 844x390 landscape" {
+  let portrait_cases = [
+    ("390x844", 390.0, 844.0, 59.0, 34.0),
+    ("402x874", 402.0, 874.0, 62.0, 34.0),
+  ]
+  for c in portrait_cases {
+    let (tag, w, h, safe_top, safe_bottom) = c
+    let now = signals::ref_new(1000L)
+    let state = MobileAppState::new(clock=fn() { now.v })
+    let t = ui::Tester::tree(
+      fn(root) {
+        mobile_tokens::provide_safe_area(root, safe_top, safe_bottom)
+        app_root_with_state(root, state, dark=fn() { false })
+      },
+      w~, h~, platform=1, words_over_held=false,
+    )
+    t.frame()
+    mobile_audit::assert_mobile_native(t, label=tag + "-safe-area-home", android=false)
+
+    let (x, y, rw, rh) = match t.rect_of("Search or enter website") {
+      Some(r) => r
+      None => panic(tag + ": SearchField rect missing")
+    }
+    let min_y = safe_top + mobile_tokens::bar_h
+    let max_y = h - safe_bottom - mobile_tokens::tab_h
+    debug_assert(rw >= 200.0, "\{tag}: SearchField input width too small: \{rw}")
+    debug_assert(rh > 0.0, "\{tag}: SearchField input height collapsed: \{rh}")
+    debug_assert(x >= 0.0 && x + rw <= w, "\{tag}: SearchField horizontally out of bounds: x=\{x} w=\{rw}")
+    debug_assert(y >= min_y, "\{tag}: SearchField buried under NavBar/safe_top: y=\{y} < \{min_y}")
+    debug_assert(y + rh <= max_y, "\{tag}: SearchField overlaps bottom tab bar: bottom=\{y + rh} > \{max_y}")
+
+    let cx = x + rw / 2.0
+    let cy = y + rh / 2.0
+    let mut found_capsule = false
+    for r in t.drawn_rects() {
+      let (rx, ry, rrw, rrh, _) = r
+      if cx >= rx && cx <= rx + rrw && cy >= ry && cy <= ry + rrh && rrw >= 200.0 && rrh >= 40.0 && rrh <= 64.0 && ry >= min_y && ry + rrh <= max_y {
+        found_capsule = true
+      }
+    }
+    debug_assert(found_capsule, "\{tag}: visible SearchField capsule (w>=200, h>=40) missing inside safe area")
+
+    let said = t.drive("timeout 3000\ntap Search or enter website\ntype zan.bz\nenter\nwait 200", max=12000)
+    debug_assert(said.contains("DRIVE PASS"), tag + ": " + said.join("\n"))
+    let tab_id = match state.active_tab_id() { Some(id) => id; None => panic(tag + ": expected active tab") }
+    let nv = match state.browser_for(tab_id) { Some(v) => v; None => panic(tag + ": expected browser") }
+    debug_assert(nv.page_at().0 == "https://zan.bz", tag + ": navigated to zan.bz")
+    let resting_vy1 = match t.view_stands(nv) {
+      Some((vx0, vy0, vx1, vy1, shown)) => {
+        let vw = vx1 - vx0
+        let vh = vy1 - vy0
+        debug_assert(shown, "\{tag}: browser must be shown")
+        debug_assert(vw >= 200.0 && vh >= 200.0, "\{tag}: browser rect too small: \{vw}x\{vh}")
+        debug_assert(vy0 >= y + rh, "\{tag}: browser overlaps SearchField: vy0=\{vy0} < \{y + rh}")
+        debug_assert(vy1 <= max_y, "\{tag}: browser extends behind tab bar: vy1=\{vy1} > \{max_y}")
+        debug_assert(max_y - vy1 <= 32.0, "\{tag}: double bottom gap regression: gap=\{max_y - vy1} > 32")
+        vy1
+      }
+      None => panic(tag + ": browser view not standing")
+    }
+
+    // Keyboard open hides floating tab bar; browser bottom must reclaim that space (no leftover 84pt white band).
+    t.set_ime_inset(260.0)
+    t.frame()
+    match t.view_stands(nv) {
+      Some((_, _, _, k_vy1, _)) => {
+        debug_assert(k_vy1 > resting_vy1 + 30.0, "\{tag}: keyboard open must reclaim hidden tab bar space: k_vy1=\{k_vy1} vs resting=\{resting_vy1}")
+        debug_assert(h - k_vy1 <= 48.0, "\{tag}: excessive bottom whitespace while keyboard open: \{h - k_vy1}")
+      }
+      None => panic(tag + ": browser missing while keyboard open")
+    }
+    t.set_ime_inset(0.0)
+    t.frame()
+
+    t.dispose()
+    assert_all_views_closed(t, tag + "-home-searchfield")
+  }
+
+  // Short landscape (844x390 with side safe insets): SearchField and browser both remain visible and non-overlapping.
+  let now_l = signals::ref_new(1000L)
+  let state_l = MobileAppState::new(clock=fn() { now_l.v })
+  let tl = ui::Tester::tree(
+    fn(root) {
+      mobile_tokens::provide_safe_area(root, 0.0, 21.0, left=59.0, right=59.0)
+      app_root_with_state(root, state_l, dark=fn() { false })
+    },
+    w=844.0, h=390.0, platform=1, words_over_held=false,
+  )
+  tl.frame()
+  let (lx, ly, lrw, lrh) = match tl.rect_of("Search or enter website") {
+    Some(r) => r
+    None => panic("844x390: SearchField rect missing")
+  }
+  debug_assert(lrw >= 200.0 && lrh > 0.0, "844x390: SearchField collapsed: \{lrw}x\{lrh}")
+  debug_assert(lx >= 59.0 && lx + lrw <= 844.0 - 59.0, "844x390: SearchField outside horizontal safe area")
+  debug_assert(ly >= mobile_tokens::bar_h, "844x390: SearchField under NavBar: ly=\{ly}")
+  let _ = state_l.open_url("https://zan.bz", title="Zan")
+  tl.frame()
+  let l_nv = match state_l.active_tab_id() {
+    Some(id) => match state_l.browser_for(id) { Some(v) => v; None => panic("844x390: missing browser") }
+    None => panic("844x390: missing tab")
+  }
+  match tl.view_stands(l_nv) {
+    Some((vx0, vy0, vx1, vy1, shown)) => {
+      debug_assert(shown && vx1 - vx0 >= 400.0 && vy1 - vy0 >= 80.0, "844x390: browser rect invalid")
+      debug_assert(vy0 >= ly + lrh && vy1 <= 390.0, "844x390: browser bounds invalid")
+    }
+    None => panic("844x390: browser not standing")
+  }
+  tl.dispose()
+  assert_all_views_closed(tl, "844x390-landscape")
+}
+
+test "crashed tab with back history closes on first swipe_right, consecutive incognito rebuild failures preserve partition, and slotless error offers Retry" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  // Normal tab with can_go_back=true that crashes must archive on first swipe_right (never stuck in GoBack).
+  let n1 = state.open_url("https://example.com/a", title="A")
+  t.frame()
+  let n1_nv = match state.browser_for(n1.id) { Some(v) => v; None => panic("n1 view") }
+  t.browser_follows(n1_nv.id(), "https://example.com/b")
+  t.frame()
+  debug_assert(match state.tab_by_id(n1.id) { Some(x) => x.can_go_back; None => false }, "n1 has back history")
+  t.browser_fails(n1_nv.id(), "crashed", kind=hostapi::BrowserErrorKind::RendererExited)
+  t.frame()
+  debug_assert(state.swipe_right(n1.id) == mobile_core::SwipeRightOutcome::Archived(n1.id), "crashed normal tab with back history must archive on first swipe")
+
+  // Incognito tab with back history crashes -> consecutive failed rebuilds keep partition -> swipe_right closes & drops partition.
+  let p1 = state.open_url("https://private.example.com/a", title="PA", incognito=true)
+  t.frame()
+  let p1_nv = match state.browser_for(p1.id) { Some(v) => v; None => panic("p1 view") }
+  let part = "zan-incognito-" + p1.id
+  t.browser_follows(p1_nv.id(), "https://private.example.com/b")
+  t.frame()
+  let d0 = t.browser_drops().length()
+  t.browser_fails(p1_nv.id(), "crashed", kind=hostapi::BrowserErrorKind::RendererExited, url="file:///etc/fail1")
+  t.frame()
+  // Rebuild #1 fails -> slot is now None, but partition MUST remain alive (tracked in incog_partitions).
+  let _ = state.retry_tab(p1.id)
+  t.frame()
+  debug_assert(state.browser_for(p1.id) is None && state.error_for(p1.id) != "", "rebuild #1 failed without slot")
+  debug_assert(drops_since(t, d0, part) == 0, "rebuild #1 failure must not drop live incognito partition")
+  // Slotless error stage shows a tappable Retry button (and no duplicate top banner).
+  debug_assert(state.active_banner_key() == "", "no duplicate top banner when slotless")
+  debug_assert(t.rect_of("Retry") is Some(_), "slotless error view must expose Retry button")
+  // Rebuild #2 (via Retry tap) also fails -> partition STILL must not drop prematurely.
+  let retry_said = t.drive("timeout 3000\ntap Retry\nwait 200", max=12000)
+  debug_assert(retry_said.contains("DRIVE PASS"), "slotless Retry tap: " + retry_said.join("\n"))
+  debug_assert(drops_since(t, d0, part) == 0, "consecutive rebuild #2 failure must not drop incognito partition")
+  // First swipe_right closes incognito tab and drops its partition exactly once.
+  let d1 = t.browser_drops().length()
+  debug_assert(state.swipe_right(p1.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(p1.id), "crashed incognito tab closes on swipe_right")
+  debug_assert(drops_since(t, d1, part) == 1, "closing incognito tab drops partition exactly once")
+
+  t.dispose()
+  assert_all_views_closed(t, "crashed-back-and-consecutive-rebuild")
+}
+
+test "pre-commit async LoadFailed rebuilds on retry/submit, retry_tab refreshes archive clock, and active-tab changes clear input_error" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  // Pre-commit async LoadFailed (before first page commit): next submit/retry must rebuild a fresh NativeView.
+  let pre = state.open_url("https://example.com/pre", title="Pre")
+  let pre_nv = match state.browser_for(pre.id) { Some(v) => v; None => panic("pre view") }
+  let pre_old_id = pre_nv.id()
+  debug_assert(pre_nv.page_at().0 == "", "pre-commit view has empty committed URL before frame")
+  state.set_tab_error(pre.id, "async refused", retry_url="https://example.com/pre")
+  let _ = state.retry_tab(pre.id)
+  t.frame()
+  let pre_nv2 = match state.browser_for(pre.id) { Some(v) => v; None => panic("pre rebuilt view") }
+  debug_assert(pre_nv2.id() != pre_old_id, "pre-commit LoadFailed must rebuild NativeView instead of reusing broken handle")
+  debug_assert(pre_nv2.page_at().0 == "https://example.com/pre", "rebuilt pre-commit view loaded")
+
+  // retry_tab refreshes last_active_ms so tab survives original 24h archive deadline.
+  now.v = 50000000L
+  t.browser_fails(pre_nv2.id(), "offline", kind=hostapi::BrowserErrorKind::LoadFailed, url="https://example.com/pre")
+  t.frame()
+  let _ = state.retry_tab(pre.id)
+  t.frame()
+  now.v = 1000L + 86400000L
+  debug_assert(state.run_auto_archive().length() == 0, "retry_tab refreshed archive clock")
+
+  // Active-tab changes (swipe_right, run_auto_archive, undo_archive) clear stale input_error.
+  let t2 = state.open_url("https://example.com/second", title="Second")
+  t.frame()
+  debug_assert(state.submit_input("https://中文.example/") == "", "invalid URL sets input_error")
+  debug_assert(state.input_error() != "", "input_error active before swipe")
+  let _ = state.swipe_right(t2.id)
+  debug_assert(state.input_error() == "", "swipe_right changing active tab clears input_error")
+
+  debug_assert(state.submit_input("https://999.1.2.3/") == "", "invalid IP sets input_error")
+  debug_assert(state.input_error() != "", "input_error active before undo_archive")
+  debug_assert(state.undo_archive(t2.id), "undo_archive restores t2")
+  debug_assert(state.input_error() == "", "undo_archive clears input_error")
+
+  debug_assert(state.submit_input("https://中文.example/") == "", "invalid URL sets input_error")
+  now.v = 1000L + 86400000L + 86400000L + 10000L
+  let _ = state.run_auto_archive()
+  debug_assert(state.input_error() == "", "run_auto_archive changing active tab clears input_error")
+
+  t.dispose()
+  assert_all_views_closed(t, "pre-commit-and-input-error-clear")
 }

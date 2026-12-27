@@ -40,15 +40,17 @@ test "resolve_input classifies URLs, ports, IPv6, and search queries strictly" {
     _ => panic("empty must be search")
   }
 
-  // Malformed URLs, emails, port boundaries (0, 65536), and non-http(s) schemes fall back to search.
+  // IPv4 0/255 boundaries, trailing dot, and valid IPv6-embedded IPv4 are valid URLs.
+  debug_assert(resolve_input("https://255.255.255.255/") == OmniboxTarget::Url("https://255.255.255.255/"), "ipv4 max octet 255")
+  debug_assert(resolve_input("http://0.0.0.0:8080/ok") == OmniboxTarget::Url("http://0.0.0.0:8080/ok"), "ipv4 min octet 0")
+  debug_assert(resolve_input("http://127.0.0.1.:8080/") == OmniboxTarget::Url("http://127.0.0.1.:8080/"), "ipv4 with single trailing dot")
+  debug_assert(resolve_input("http://[::ffff:192.168.1.1]/ok") == OmniboxTarget::Url("http://[::ffff:192.168.1.1]/ok"), "ipv6 embedded ipv4 valid")
+  debug_assert(resolve_input("255.255.255.255") == OmniboxTarget::Url("http://255.255.255.255"), "bare ipv4 255")
+
+  // Malformed non-http(s) inputs, emails, port boundaries (0, 65536), and non-http(s) schemes fall back to search.
   let must_search = [
     "a@b.com",
-    "https://",
-    "https://example.com:abc",
-    "https://example.com:99999",
-    "https://[1:2]/",
-    "https://[::1::2]/",
-    "https://example.com/a\\b",
+    "256.1.2.3",
     "example.com:0/x",
     "example.com:65536/x",
     "localhost:notaport",
@@ -60,6 +62,35 @@ test "resolve_input classifies URLs, ports, IPv6, and search queries strictly" {
     match resolve_input(bad) {
       OmniboxTarget::Search(_, q) => debug_assert(q == bad, "expected search for: " + bad)
       _ => panic("must fall back to search: " + bad)
+    }
+  }
+
+  // Explicit http(s) URLs with invalid/non-ASCII hosts, pseudo-IPs, leading-zero IPv4, or out-of-range IPv4 must NEVER leak to search.
+  let must_reject_explicit = [
+    "https://",
+    "http://",
+    "https://999.1.2.3/",
+    "https://256.1.2.3/",
+    "http://1.2.3.256:8080/admin",
+    "https://999.1.2.3./",
+    "http://1.2.3.4.5/",
+    "http://1.2/",
+    "http://127.0.0.1../",
+    "http://192.168.001.1/",
+    "http://[::ffff:192.168.001.1]/",
+    "https://中文.example/",
+    "http://内网.corp/secret?token=1",
+    "https://example.com:abc",
+    "https://example.com:99999",
+    "https://[1:2]/",
+    "https://[::1::2]/",
+    "https://example.com/a\\b",
+    "https://intranet/secret doc",
+  ]
+  for bad in must_reject_explicit {
+    match resolve_input(bad) {
+      OmniboxTarget::InvalidUrl(msg) => debug_assert(msg != "", "expected non-empty error for: " + bad)
+      _ => panic("explicit invalid URL must not navigate or leak to search: " + bad)
     }
   }
 }
