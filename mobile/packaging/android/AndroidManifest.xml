@@ -42,6 +42,18 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name="surf.afk.zan.PlayAuthActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection|colorMode|touchscreen|mcc|mnc" />
+
+        <provider
+            android:name="surf.afk.zan.PlayAuthInitProvider"
+            android:authorities="${applicationId}.playauth-init"
+            android:exported="false" />
+
         <provider
             android:name="dev.invar.Shares$Files"
             android:authorities="${applicationId}.shared"

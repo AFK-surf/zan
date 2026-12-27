@@ -52,6 +52,7 @@ android {
     sourceSets {
         getByName("main") {
             manifest.srcFile("AndroidManifest.xml")
+            java.directories.add("src/main/java")
             if (!invarAndroidDir.isNullOrBlank()) {
                 java.directories.add("$invarAndroidDir/app/src/main/java")
                 java.directories.add("$invarAndroidDir/jzlib/src")

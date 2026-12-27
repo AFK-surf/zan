@@ -143,6 +143,9 @@ def stage_host_entry(
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
         shutil.copytree(host_entry_dir / "src", dest_dir / "src")
+        native_dir = host_entry_dir / "native"
+        if native_dir.is_dir():
+            shutil.copytree(native_dir, dest_dir / "native")
         shutil.copyfile(host_entry_dir / "pion.lock", dest_dir / "pion.lock")
         orig_toml = (host_entry_dir / "pion.toml").read_text(encoding="utf-8")
         (dest_dir / "pion.toml").write_text(
@@ -214,13 +217,21 @@ def run_self_test(host_entry_dir: pathlib.Path) -> None:
         assert 'pub fn build_android_oauth_client_id() -> String { "67890-xyz.apps.googleusercontent.com" }' in oauth_text, oauth_text
 
         staged_toml = (staged / "pion.toml").read_text(encoding="utf-8")
+        expected_core = (host_entry_dir / "../../packages/mobile_core").resolve().as_posix()
         expected_worker = (host_entry_dir / "../../packages/mobile_worker").resolve().as_posix()
         expected_app = (host_entry_dir / "../../packages/zan_mobile_app").resolve().as_posix()
+        assert f'path = "{expected_core}"' in staged_toml, staged_toml
         assert f'path = "{expected_worker}"' in staged_toml, staged_toml
         assert f'path = "{expected_app}"' in staged_toml, staged_toml
         assert "../../packages/" not in staged_toml, staged_toml
         assert 'git = "https://github.com/AFK-surf/invar.git"' in staged_toml, staged_toml
         assert (staged / "pion.lock").read_bytes() == orig_lock_bytes, "staged pion.lock bytes drifted"
+        if (host_entry_dir / "native").is_dir():
+            for src_file in (host_entry_dir / "native").iterdir():
+                if src_file.is_file():
+                    staged_native = staged / "native" / src_file.name
+                    assert staged_native.is_file(), f"staged native file missing: {src_file.name}"
+                    assert staged_native.read_bytes() == src_file.read_bytes(), f"staged native bytes drifted: {src_file.name}"
 
     assert (host_entry_dir / "pion.toml").read_bytes() == orig_toml_bytes, "repo host_entry/pion.toml was mutated"
     assert (host_entry_dir / "pion.lock").read_bytes() == orig_lock_bytes, "repo host_entry/pion.lock was mutated"
@@ -485,7 +496,7 @@ if (
     raise SystemExit(
         f"ERROR: host_entry/pion.toml 'thread' must be exactly '{{ std = true }}', got '{{{thread_raw}}}'"
     )
-for dep_name in ("mobile_worker", "zan_mobile_app"):
+for dep_name in ("mobile_core", "mobile_worker", "zan_mobile_app"):
     pair = host_deps.get(dep_name)
     if not pair:
         raise SystemExit(f"ERROR: host_entry/pion.toml missing dependency '{dep_name}'")
@@ -634,6 +645,19 @@ for req_cfg in ("orientation", "screenSize", "smallestScreenSize", "screenLayout
     if req_cfg not in cfg_changes:
         raise SystemExit(f"ERROR: MainActivity configChanges missing {req_cfg}")
 
+play_act = activities.get("surf.afk.zan.PlayAuthActivity")
+if play_act is None:
+    raise SystemExit("ERROR: AndroidManifest.xml missing surf.afk.zan.PlayAuthActivity")
+if play_act.attrib.get(f"{ns}exported") != "false":
+    raise SystemExit('ERROR: PlayAuthActivity must explicitly set android:exported="false"')
+
+providers = {el.attrib.get(f"{ns}name", ""): el for el in app.findall("provider")}
+play_init = providers.get("surf.afk.zan.PlayAuthInitProvider")
+if play_init is None:
+    raise SystemExit("ERROR: AndroidManifest.xml missing surf.afk.zan.PlayAuthInitProvider")
+if play_init.attrib.get(f"{ns}exported") != "false":
+    raise SystemExit('ERROR: PlayAuthInitProvider must explicitly set android:exported="false"')
+
 manifest_text = manifest_path.read_text(encoding="utf-8")
 if "com.googleusercontent.apps." in manifest_text:
     raise SystemExit("ERROR: AndroidManifest.xml must not register custom URL schemes for Android Google OAuth")
@@ -669,6 +693,31 @@ PY
   if command -v plutil >/dev/null 2>&1; then
     plutil -lint "$PKG_DIR/ios/Info.plist"
     plutil -lint "$PKG_DIR/ios/ExportOptions.plist"
+  fi
+
+  local javac_bin="" java_bin=""
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+    javac_bin="$JAVA_HOME/bin/javac"
+    java_bin="$JAVA_HOME/bin/java"
+  elif [ -x "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home/bin/javac" ]; then
+    javac_bin="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home/bin/javac"
+    java_bin="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home/bin/java"
+  elif command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then
+    javac_bin="$(command -v javac)"
+    java_bin="$(command -v java)"
+  fi
+  if [ -n "$javac_bin" ] && "$javac_bin" -version >/dev/null 2>&1; then
+    ensure_tmp_root
+    local jtest_tmp="$TMP_ROOT/playauth-jtest"
+    rm -rf "$jtest_tmp"
+    mkdir -p "$jtest_tmp"
+    "$javac_bin" -d "$jtest_tmp" \
+      "$PKG_DIR/android/src/main/java/surf/afk/zan/PlayAuthState.java" \
+      "$PKG_DIR/android/test/surf/afk/zan/PlayAuthStateTest.java"
+    "$java_bin" -cp "$jtest_tmp" surf.afk.zan.PlayAuthStateTest
+    rm -rf "$jtest_tmp"
+  else
+    echo "[check-only] javac/java not available; skipped PlayAuthStateTest (install JDK 17+ to run Android Java unit tests)"
   fi
 
   local pionc_bin
@@ -970,7 +1019,10 @@ PY
     "Lkotlin/jvm/internal/Intrinsics;" \
     "Lkotlinx/coroutines/CoroutineScope;" \
     "Landroidx/webkit/WebViewCompat;" \
-    "Lcom/google/android/gms/auth/api/identity/AuthorizationClient;"; do
+    "Lcom/google/android/gms/auth/api/identity/AuthorizationClient;" \
+    "Lsurf/afk/zan/PlayAuthBridge;" \
+    "Lsurf/afk/zan/PlayAuthActivity;" \
+    "Lsurf/afk/zan/PlayAuthInitProvider;"; do
     if ! grep -Fq "$req_class" "$dex_file"; then
       echo "ERROR: built APK DEX is missing required runtime class $req_class" >&2
       exit 1
