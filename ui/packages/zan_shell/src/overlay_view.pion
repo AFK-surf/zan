@@ -2630,8 +2630,8 @@ fn ov_about_update_matches(q : String) -> Bool {
   shell_ui::shell_settings_matches_filter(q, ov_kw_about_onboarding)
 }
 
-fn ov_about_has_match(q : String) -> Bool {
-  shell_ui::shell_settings_about_base_matches(q) || ov_about_update_matches(q)
+fn ov_about_has_match(store : SidebarStore, q : String) -> Bool {
+  shell_ui::shell_settings_about_base_matches(q) || ov_about_update_matches(q) || ov_about_sync_matches(store, q)
 }
 
 fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
@@ -2896,6 +2896,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
       )
     },
   )
+  build_zan_about_sync_group(parent, store, q)
 }
 
 fn ov_omni_cat_id(cat : proto::OmniSuggestCategory) -> Int {
@@ -3524,7 +3525,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
   // 4. Zan Tahoe Settings panel (`intent == "settings"`).
   let settings_tab = signals::signal(
     if store.overlay_intent.untracked() == "settings" {
-      match ov_settings_scope_tab(store.overlay_scope.untracked(), store.is_off_the_record.untracked()) {
+      match ov_settings_scope_tab(store.overlay_scope.untracked(), store.is_off_the_record.untracked(), sync_ui_visible_untracked(store)) {
         Some(t) => t
         None => shell_ui::SETTINGS_TAB_GENERAL
       }
@@ -3553,6 +3554,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
           last_import_open_seq.v = -1
           reset_field_clean(settings_filter, "")
           boosts_reset(store)
+          sync_invalidate_delete_confirm(store)
           // (Import from Arc's window goes with it; an import under way goes on, found again on the way back in)
           if store.arc_import.untracked().step != 0 { arc_import_invalidate(store) }
         })
@@ -3570,12 +3572,12 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
           } else if store.arc_import.untracked().step != 0 { arc_import_invalidate(store) }
           let asked = settings_page_ask_take(store)
           let (echo_pid, echo_page) = page_ask_echo.v
-          let scoped = ov_settings_scope_tab(store.overlay_scope.untracked(), store.is_off_the_record.untracked())
+          let scoped = ov_settings_scope_tab(store.overlay_scope.untracked(), store.is_off_the_record.untracked(), sync_ui_visible_untracked(store))
           let want_tab = if scoped is Some(t) {
             t
-          } else if asked >= 0 {
+          } else if asked >= 0 && (asked != shell_ui::SETTINGS_TAB_SYNC || sync_ui_visible_untracked(store)) {
             asked
-          } else if echo_pid != "" && echo_pid == pid {
+          } else if echo_pid != "" && echo_pid == pid && (echo_page != shell_ui::SETTINGS_TAB_SYNC || sync_ui_visible_untracked(store)) {
             echo_page
           } else {
             shell_ui::SETTINGS_TAB_GENERAL
@@ -3596,7 +3598,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
   root.reacts(fn() { zan_settings_page_ask.get() }, fn(_) {
     if !ov_is_settings(store) { return }
     let page = settings_page_ask_take(store)
-    if page < 0 { return }
+    if page < 0 || (page == shell_ui::SETTINGS_TAB_SYNC && !sync_ui_visible_untracked(store)) { return }
     reset_field_clean(settings_filter, "")
     if page == shell_ui::SETTINGS_TAB_BOOSTS { boosts_edit(store, "") }
     page_ask_echo.v = (store.active_profile_id.untracked(), page)
@@ -3615,6 +3617,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
         if moved { store.status_notice.set("") }
         if moved && tab != page_ask_echo.v.1 { page_ask_echo.v = ("", -1) }
         if tab != shell_ui::SETTINGS_TAB_BOOSTS { store.boost_confirm_host.set("") }
+        if tab != shell_ui::SETTINGS_TAB_SYNC { sync_invalidate_delete_confirm(store) }
         // (a rename, a delete asked or a Space's editor is its own page's, and goes with it)
         if moved { ov_clear_settings_submodes(store) }
         if tab == shell_ui::SETTINGS_TAB_PROFILES && (is_otr || !shell_ui::shell_settings_matches_filter(q, ov_kw_profiles)) {
@@ -3662,8 +3665,11 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
     spaces_has_match=Some(fn(q : String) -> Bool { shell_ui::shell_settings_matches_filter(q, ov_kw_spaces) }),
     extra_boosts=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_boosts(v, store, q) }),
     boosts_has_match=Some(fn(q : String) -> Bool { boosts_has_match(store, q) }),
+    extra_sync=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_sync(v, store, q) }),
+    sync_has_match=Some(fn(q : String) -> Bool { ov_sync_has_match(q) }),
+    sync_shown=fn() { sync_ui_visible(store) },
     extra_about=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_about(v, store, q) }),
-    about_has_match=Some(fn(q : String) -> Bool { ov_about_has_match(q) }),
+    about_has_match=Some(fn(q : String) -> Bool { ov_about_has_match(store, q) }),
     open_url=Some(fn(url : String) -> Unit {
       (store.invoke)("createTab", json_obj_str("url", url))
       ov_close(store)
@@ -3699,6 +3705,11 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       })
     }),
     on_escape=Some(fn() -> Bool {
+      // 0. If the Sync cloud-delete confirm dialog is open over Settings, Escape closes only the confirm dialog.
+      if store.sync_confirm_delete_open.untracked() {
+        sync_close_delete_confirm(store)
+        return true
+      }
       // 1. Respect active CJK IME composition in any Settings inline text field first.
       let cancel_ime = fn(f : ui::Field) -> Bool {
         if f.composing() {
@@ -3856,6 +3867,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
   })
   // 7. A Space's or a folder's deletion asked again (delete_dialog.pion), where the Command Bar would be.
   build_zan_delete_dialog(root, store, model.dark)
+  // 7b. Sync cloud data deletion confirmation dialog (sync_ui.pion), mounted over Settings.
+  build_zan_sync_delete_dialog(root, store, model.dark)
   // 8. Import from Arc's window, in Settings' place (over it, its keys first).
   // (asked for by itself, scope "import", it closes the overlay; opened from Settings, it goes back there)
   build_arc_import_modal(root, store, fn() { ov_is_settings(store) && store.arc_import.get().step != 0 }, model.dark, fn() {
@@ -3889,11 +3902,12 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
 /// The Settings page a host's `scope` opens on its first frame (the Zan Menu's and the macOS menu bar's direct rows):
 /// None for `all` and any other, which open where a page ask or General says. A private window keeps no Profiles
 /// page of its own: General instead.
-fn ov_settings_scope_tab(asked : String, off_the_record : Bool) -> Option[Int] {
+fn ov_settings_scope_tab(asked : String, off_the_record : Bool, sync_supported : Bool) -> Option[Int] {
   if asked == "about" { Some(shell_ui::SETTINGS_TAB_ABOUT) }
   else if asked == "shortcuts" { Some(shell_ui::SETTINGS_TAB_SHORTCUTS) }
   else if asked == "spaces" { Some(shell_ui::SETTINGS_TAB_SPACES) }
   else if asked == "boosts" { Some(shell_ui::SETTINGS_TAB_BOOSTS) }
+  else if asked == "sync" { Some(if sync_supported { shell_ui::SETTINGS_TAB_SYNC } else { shell_ui::SETTINGS_TAB_GENERAL }) }
   else if asked == "profiles" { Some(if off_the_record { shell_ui::SETTINGS_TAB_GENERAL } else { shell_ui::SETTINGS_TAB_PROFILES }) }
   else if asked == "general" { Some(shell_ui::SETTINGS_TAB_GENERAL) }
   else { None }

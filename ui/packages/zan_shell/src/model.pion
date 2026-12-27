@@ -381,6 +381,9 @@ pub struct SidebarSnapshot {
   pub omnibox_matches : Array[OmniMatchItem]
   pub extensions : Array[ExtensionItem]
   pub update_status : UpdateStatusState
+  pub sync_supported : Bool
+  pub sync_status : SyncStatusState
+  pub other_devices : Array[OtherDeviceItem]
   pub downloads : DownloadsState
   pub profiles : Array[ProfileItem]
   pub spaces : Array[SpaceItem]
@@ -459,6 +462,9 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     omnibox_matches: [],
     extensions: [],
     update_status: UpdateStatusState::empty(),
+    sync_supported: false,
+    sync_status: SyncStatusState::empty(),
+    other_devices: [],
     downloads: DownloadsState::empty(),
     profiles: [],
     spaces: [],
@@ -1527,6 +1533,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut omnibox_matches : Array[OmniMatchItem] = []
   let mut extensions : Array[ExtensionItem] = []
   let mut update_status = UpdateStatusState::empty()
+  let mut sync_supported = false
+  let mut sync_status = SyncStatusState::empty()
+  let mut other_devices : Array[OtherDeviceItem] = []
   let mut downloads = DownloadsState::empty()
   let mut profiles : Array[ProfileItem] = []
   let mut spaces : Array[SpaceItem] = []
@@ -1637,6 +1646,12 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     }
     else if sj_key_eq(j, "extensions") { extensions = sj_parse_extensions(j) }
     else if sj_key_eq(j, "updateStatus") { update_status = sj_parse_update_status(j) }
+    else if sj_key_eq(j, "syncStatus") {
+      let (sup, st) = sj_parse_sync_status(j)
+      sync_supported = sup
+      sync_status = st
+    }
+    else if sj_key_eq(j, "otherDevices") { other_devices = sj_parse_other_devices(j) }
     else if sj_key_eq(j, "downloads") { downloads = sj_parse_downloads(j) }
     else if sj_key_eq(j, "profiles") { profiles = sj_parse_profiles(j) }
     else if sj_key_eq(j, "searchEngines") { search_engines = sj_parse_search_engines(j) }
@@ -1708,7 +1723,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, trailing_seam_inset, overlay, mru_switcher, omnibox_seq, omnibox_query, omnibox_matches,
-    extensions, update_status, downloads, profiles, spaces, favorites, folders,
+    extensions, update_status, sync_supported, sync_status, other_devices, downloads, profiles, spaces, favorites, folders,
     archived_total_count: if has_archived_total { archived_total } else { archived_tabs.length() },
     archived_tabs, tabs, arc_card, arc_progress, shortcuts,
   })
@@ -2421,6 +2436,14 @@ pub struct SidebarStore {
   pub update_restarting_started_ms : signals::Ref[Double]
   pub update_restarting_epoch : signals::Signal[Int]
   pub update_action_notice : signals::Signal[String]
+  pub sync_supported : signals::Signal[Bool]
+  pub sync_status : signals::Signal[SyncStatusState]
+  pub other_devices : signals::Signal[Array[OtherDeviceItem]]
+  pub other_device_tabs : signals::Ref[Map[String, OtherDeviceTabItem]]
+  pub other_device_tab_signals : Map[String, signals::Signal[Option[OtherDeviceTabItem]]]
+  pub sync_confirm_delete_open : signals::Signal[Bool]
+  pub sync_confirm_delete_target : signals::Ref[(String, String, Int)]
+  pub sync_session_gen : signals::Ref[Int]
   pub downloads : signals::Signal[DownloadsState]
   ///| How many times a download's menu led away from the sidebar (downloads_menu.pion): the preview goes as it does.
   pub downloads_left : signals::Signal[Int]
@@ -2524,7 +2547,7 @@ pub struct SidebarStore {
 
 ///| A snapshot's `librarySection` as a section the Library shows (`IsLibrarySectionName`), `""` for any other.
 pub fn library_section_of(name : String) -> String {
-  if name == "downloads" || name == "spaces" || name == "boosts" || name == "archive" { name } else { "" }
+  if name == "downloads" || name == "spaces" || name == "boosts" || name == "archive" || name == "devices" { name } else { "" }
 }
 
 ///| Surfaces currently displaying a modal overlay (`newTab` / `navigate` / `command` / `settings` / `spaceTheme`),
@@ -2835,6 +2858,14 @@ pub fn SidebarStore::new(
     update_restarting_started_ms: signals::ref_new(-1.0),
     update_restarting_epoch: signals::signal(0),
     update_action_notice: signals::signal(""),
+    sync_supported: signals::signal(false),
+    sync_status: signals::signal(SyncStatusState::empty()),
+    other_devices: signals::signal([]),
+    other_device_tabs: signals::ref_new(Map::new()),
+    other_device_tab_signals: Map::new(),
+    sync_confirm_delete_open: signals::signal(false),
+    sync_confirm_delete_target: signals::ref_new(("", "", -1)),
+    sync_session_gen: signals::ref_new(0),
     downloads: signals::signal(DownloadsState::empty()),
     downloads_left: signals::signal(0),
     last_overlay_seq: signals::ref_new(-1),
@@ -4808,6 +4839,29 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if self.downloads.untracked() != snap.downloads {
     self.downloads.set(snap.downloads)
   }
+  let prev_sync_email = self.sync_status.untracked().account_email
+  let prev_sync_profile = self.snapshot.untracked().active_profile_id
+  if self.sync_supported.untracked() != snap.sync_supported {
+    self.sync_supported.set(snap.sync_supported)
+  }
+  if self.sync_status.untracked() != snap.sync_status {
+    self.sync_status.set(snap.sync_status)
+  }
+  if self.other_devices.untracked() != snap.other_devices {
+    let next_idx = sync_build_device_tab_index(snap.other_devices)
+    self.other_device_tabs.v = next_idx
+    sync_reconcile_device_tab_signals(self, next_idx)
+    self.other_devices.set(snap.other_devices)
+  }
+  if !sync_snap_ui_visible(snap) {
+    sync_invalidate_delete_confirm(self)
+  }
+  if !sync_snap_other_devices_visible(snap) && self.library_section.untracked() == "devices" {
+    self.library_section.set("downloads")
+  }
+  if !sync_can_delete_cloud(snap.sync_status) || snap.sync_status.account_email != prev_sync_email || snap.active_profile_id != prev_sync_profile {
+    sync_invalidate_delete_confirm(self)
+  }
   let is_rail = snap.sidebar_presentation == "rail"
   self.sidebar_rail_active.set(is_rail)
   self.collapsed_icon_rail_pref.set(snap.collapsed_icon_rail_pref)
@@ -4819,7 +4873,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   self.sidebar_docking.set(snap.sidebar_docking)
   // (the section the Profile last showed, taken while the Library is shut: the one it shows is never changed under it)
-  if snap.library_section != "" && !self.library_open.untracked() && self.library_section.untracked() != snap.library_section {
+  if snap.library_section != "" && (snap.library_section != "devices" || sync_snap_other_devices_visible(snap)) && !self.library_open.untracked() && self.library_section.untracked() != snap.library_section {
     self.library_section.set(snap.library_section)
   }
   if snap.window_width > 0 && snap.window_height > 0 {
@@ -4845,6 +4899,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     // simultaneous overlay.seq changes) and overlay session open/reopen/close boundaries,
     // while leaving passive same-Profile same-tab refreshes untouched.
     zan_discard_surface_ime(self.surface_id)
+    sync_invalidate_delete_confirm(self)
   }
   self.overlay_open.set(snap.overlay.open)
   self.mru_switcher.set(snap.mru_switcher)
