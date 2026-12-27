@@ -58,6 +58,16 @@ typedef struct {
   void (*set_hit_rects)(void* context, int id, const double* rects, int count);
   void (*set_ax_tree)(void* context, int id, const uint8_t* bytes, size_t length);
   void (*request_drag)(void* context, int id);
+  // Appended for Windows behind-window popup backdrop (guarded via `struct_size`):
+  int (*set_backdrop_rect)(void* context,
+                           int id,
+                           int side,
+                           double x,
+                           double y,
+                           double w,
+                           double h,
+                           double radius);
+  int (*set_backdrop_opacity)(void* context, int id, double opacity);
 } ZanRemoteWinInputCallbacks;
 
 typedef struct {

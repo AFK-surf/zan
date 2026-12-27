@@ -29,6 +29,7 @@ struct ZanRemoteSurface {
   uint64_t instance_id;
   double layout_w, layout_h, scale;
   int overlay;
+  int clear_bg;
   ZanRemoteRegion region, high_water_region;
 };
 
@@ -46,6 +47,9 @@ ZanRemoteWinPacket g_submit = nullptr;
 uint32_t g_allowed = 0;
 bool g_in_tick = false;
 std::vector<DeferredInvoke> g_pending;
+void* g_backdrop_ctx = nullptr;
+int (*g_set_backdrop_rect)(void*, int, int, double, double, double, double, double) = nullptr;
+int (*g_set_backdrop_opacity)(void*, int, double) = nullptr;
 
 int card_axis(double lo, double hi, double limit, double scale, int* origin, int* size) {
   if (!(lo < limit && hi > 0 && limit <= 0x1p24) || !isfinite(hi)) return 0;
@@ -134,6 +138,7 @@ int win_attach_ex(const char* kind, uint32_t len, int clear, int flags,
     g_surfaces[sid].active = 1;
     g_surfaces[sid].instance_id = ++g_next_instance_id;
     g_surfaces[sid].overlay = (len == 7 && memcmp(kind, "overlay", 7) == 0);
+    g_surfaces[sid].clear_bg = (clear == 1) ? 1 : 0;
   }
   return sid;
 }
@@ -230,8 +235,15 @@ uint64_t win_presented(ZanRemoteLease k) {
 }
 
 int win_set_input_callbacks(const ZanRemoteWinInputCallbacks* cb) {
-  if (!cb) return iv_remote_set_input_callbacks(nullptr) == IV_OK ? 1 : 0;
-  if (cb->struct_size < sizeof(ZanRemoteWinInputCallbacks) ||
+  if (!cb) {
+    g_backdrop_ctx = nullptr;
+    g_set_backdrop_rect = nullptr;
+    g_set_backdrop_opacity = nullptr;
+    return iv_remote_set_input_callbacks(nullptr) == IV_OK ? 1 : 0;
+  }
+  constexpr size_t kBaseInputCallbacksSize =
+      offsetof(ZanRemoteWinInputCallbacks, request_drag) + sizeof(cb->request_drag);
+  if (cb->struct_size < kBaseInputCallbacksSize ||
       cb->abi_version != ZAN_REMOTE_WIN_INPUT_ABI_V1) {
     return 0;
   }
@@ -240,7 +252,21 @@ int win_set_input_callbacks(const ZanRemoteWinInputCallbacks* cb) {
       cb->set_cursor, cb->set_ime, cb->set_clipboard, cb->set_hit_rects,
       cb->set_ax_tree, cb->request_drag,
   };
-  return iv_remote_set_input_callbacks(&raw) == IV_OK ? 1 : 0;
+  if (iv_remote_set_input_callbacks(&raw) != IV_OK) {
+    return 0;
+  }
+  g_backdrop_ctx = cb->context;
+  g_set_backdrop_rect =
+      cb->struct_size >= offsetof(ZanRemoteWinInputCallbacks, set_backdrop_rect) +
+                             sizeof(cb->set_backdrop_rect)
+          ? cb->set_backdrop_rect
+          : nullptr;
+  g_set_backdrop_opacity =
+      cb->struct_size >= offsetof(ZanRemoteWinInputCallbacks, set_backdrop_opacity) +
+                             sizeof(cb->set_backdrop_opacity)
+          ? cb->set_backdrop_opacity
+          : nullptr;
+  return 1;
 }
 
 std::string wide_to_utf8(const wchar_t* wide, size_t len) {
@@ -401,11 +427,29 @@ void zan_remote_card(int wid, double x, double y, double w, double h, int alpha,
   box.region = r;
 }
 
-// The behind-window menu backdrop is macOS's (zan_remote.m). Here the host lays none, so the menu card stays solid,
-// as it did before remote_host.pion asked.
-int zan_remote_set_backdrop_rect(int, int, double, double, double, double, double) { return 0; }
+int zan_remote_set_backdrop_rect(int wid, int side, double x, double y, double w, double h, double radius) {
+  if (wid <= 0 || wid >= ZAN_MAX_SURFACES || !g_surfaces[wid].active || side < 0 ||
+      !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(radius)) {
+    return 0;
+  }
+  if (!g_set_backdrop_rect) return 0;
+  if (!(w > 0.0 && h > 0.0)) {
+    return g_set_backdrop_rect(g_backdrop_ctx, wid, side, 0.0, 0.0, 0.0, 0.0, 0.0);
+  }
+  if (!g_surfaces[wid].clear_bg) return 0;
+  return g_set_backdrop_rect(g_backdrop_ctx, wid, side, x, y, w, h, radius);
+}
+
+// Windows 11 HostBackdropBrush is a neutral blurred backdrop tinted by Pion's own acrylic wash.
 int zan_remote_set_backdrop_appearance(int, int) { return 0; }
-int zan_remote_set_backdrop_opacity(int, double) { return 0; }
+
+int zan_remote_set_backdrop_opacity(int wid, double opacity) {
+  if (wid <= 0 || wid >= ZAN_MAX_SURFACES || !g_surfaces[wid].active ||
+      !isfinite(opacity) || !g_set_backdrop_opacity) {
+    return 0;
+  }
+  return g_set_backdrop_opacity(g_backdrop_ctx, wid, opacity);
+}
 
 void* mb_embed_view(int32_t sid) { return iv_remote_view(sid); }
 
