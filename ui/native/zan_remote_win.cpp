@@ -6,11 +6,14 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <atomic>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "iv_remote.h"
@@ -302,6 +305,155 @@ std::string resolve_webview_data_folder_utf8() {
   return base + "\\Zan\\WebView2Drm";
 }
 
+void webview_log_cb(void*, iv_web_text line) {
+  if (line.utf8 && line.length > 0) {
+    fprintf(stderr, "[zan-drm-webview] %.*s\n", static_cast<int>(line.length), line.utf8);
+    fflush(stderr);
+  }
+}
+
+struct WebViewLogWrap {
+  iv_web_callbacks orig = {};
+  bool logged_loaded = false;
+};
+
+std::unordered_map<iv_web_view, std::unique_ptr<WebViewLogWrap>> g_webview_wraps;
+
+void webview_cb_state(void* context, iv_web_view view, const iv_web_state* state) {
+  auto* wrap = static_cast<WebViewLogWrap*>(context);
+  if (!wrap) return;
+  const iv_web_callbacks orig = wrap->orig;
+  if (state) {
+    if (state->error != 0) {
+      fprintf(stderr, "[zan-drm-webview] state view=%llu error=%d err_text=%.*s\n",
+              static_cast<unsigned long long>(view), state->error,
+              state->error_text.utf8 ? static_cast<int>(state->error_text.length) : 0,
+              state->error_text.utf8 ? state->error_text.utf8 : "");
+      fflush(stderr);
+    } else if (!state->loading && state->progress >= 1.0 && !wrap->logged_loaded) {
+      wrap->logged_loaded = true;
+      fprintf(stderr, "[zan-drm-webview] loaded view=%llu error=%d\n",
+              static_cast<unsigned long long>(view), state->error);
+      fflush(stderr);
+    }
+  }
+  if (orig.state) orig.state(orig.context, view, state);
+}
+
+void webview_cb_opened(void* context, iv_web_view view, int32_t error, iv_web_text why) {
+  auto* wrap = static_cast<WebViewLogWrap*>(context);
+  if (!wrap) return;
+  const iv_web_callbacks orig = wrap->orig;
+  fprintf(stderr, "[zan-drm-webview] opened view=%llu error=%d why=%.*s\n",
+          static_cast<unsigned long long>(view), error,
+          why.utf8 ? static_cast<int>(why.length) : 0, why.utf8 ? why.utf8 : "");
+  fflush(stderr);
+  if (orig.opened) orig.opened(orig.context, view, error, why);
+}
+
+int32_t webview_cb_key(void* context, iv_web_view view, const iv_web_key* key) {
+  auto* wrap = static_cast<WebViewLogWrap*>(context);
+  if (!wrap) return 0;
+  const iv_web_callbacks orig = wrap->orig;
+  return orig.key ? orig.key(orig.context, view, key) : 0;
+}
+
+int32_t webview_cb_navigate(void* context, iv_web_view view, const iv_web_navigation* nav) {
+  auto* wrap = static_cast<WebViewLogWrap*>(context);
+  if (!wrap) return 0;
+  const iv_web_callbacks orig = wrap->orig;
+  return orig.navigate ? orig.navigate(orig.context, view, nav) : 0;
+}
+
+void webview_cb_new_window(void* context, iv_web_view view, const iv_web_navigation* nav) {
+  auto* wrap = static_cast<WebViewLogWrap*>(context);
+  if (!wrap) return;
+  const iv_web_callbacks orig = wrap->orig;
+  if (orig.new_window) orig.new_window(orig.context, view, nav);
+}
+
+void webview_cb_leave_focus(void* context, iv_web_view view, int32_t direction) {
+  auto* wrap = static_cast<WebViewLogWrap*>(context);
+  if (!wrap) return;
+  const iv_web_callbacks orig = wrap->orig;
+  if (orig.leave_focus) orig.leave_focus(orig.context, view, direction);
+}
+
+void webview_cb_ask(void* context, iv_web_view view, const iv_web_ask* ask) {
+  auto* wrap = static_cast<WebViewLogWrap*>(context);
+  if (!wrap) return;
+  const iv_web_callbacks orig = wrap->orig;
+  if (orig.ask) orig.ask(orig.context, view, ask);
+}
+
+void webview_cb_ask_gone(void* context, iv_web_view view, uint64_t id) {
+  auto* wrap = static_cast<WebViewLogWrap*>(context);
+  if (!wrap) return;
+  const iv_web_callbacks orig = wrap->orig;
+  if (orig.ask_gone) orig.ask_gone(orig.context, view, id);
+}
+
+int32_t webview_cb_popup(void* context, iv_web_view opener,
+                         const struct iv_web_popup_request* request,
+                         struct iv_web_popup* popup) {
+  auto* wrap = static_cast<WebViewLogWrap*>(context);
+  if (!wrap) return 0;
+  const iv_web_callbacks orig = wrap->orig;
+  return orig.popup ? orig.popup(orig.context, opener, request, popup) : 0;
+}
+
+void webview_cb_close_asked(void* context, iv_web_view view) {
+  auto* wrap = static_cast<WebViewLogWrap*>(context);
+  if (!wrap) return;
+  const iv_web_callbacks orig = wrap->orig;
+  if (orig.close_asked) orig.close_asked(orig.context, view);
+}
+
+iv_web_result win_web_create(const iv_web_options* options, iv_web_view* out) {
+  if (!options) return iv_web_create(options, out);
+  iv_web_options copy = {};
+  const size_t copy_n = options->struct_size < sizeof(copy) ? options->struct_size : sizeof(copy);
+  memcpy(&copy, options, copy_n);
+  copy.struct_size = sizeof(copy);
+
+  auto wrap = std::make_unique<WebViewLogWrap>();
+  iv_web_callbacks wrapped_cb = {};
+  wrapped_cb.struct_size = sizeof(wrapped_cb);
+  wrapped_cb.abi_version = IV_WEB_ABI_V1;
+  wrapped_cb.context = wrap.get();
+  wrapped_cb.state = webview_cb_state;
+  wrapped_cb.opened = webview_cb_opened;
+  if (options->callbacks) {
+    const size_t cb_n = options->callbacks->struct_size < sizeof(wrap->orig)
+                            ? options->callbacks->struct_size
+                            : sizeof(wrap->orig);
+    memcpy(&wrap->orig, options->callbacks, cb_n);
+    if (wrap->orig.key) wrapped_cb.key = webview_cb_key;
+    if (wrap->orig.navigate) wrapped_cb.navigate = webview_cb_navigate;
+    if (wrap->orig.new_window) wrapped_cb.new_window = webview_cb_new_window;
+    if (wrap->orig.leave_focus) wrapped_cb.leave_focus = webview_cb_leave_focus;
+    if (wrap->orig.ask) wrapped_cb.ask = webview_cb_ask;
+    if (wrap->orig.ask_gone) wrapped_cb.ask_gone = webview_cb_ask_gone;
+    if (wrap->orig.popup) wrapped_cb.popup = webview_cb_popup;
+    if (wrap->orig.close_asked) wrapped_cb.close_asked = webview_cb_close_asked;
+  }
+  copy.callbacks = &wrapped_cb;
+
+  iv_web_view local_view = 0;
+  iv_web_view* view_ptr = out ? out : &local_view;
+  const iv_web_result res = iv_web_create(&copy, view_ptr);
+  if (res == IV_WEB_OK && *view_ptr != 0) {
+    g_webview_wraps[*view_ptr] = std::move(wrap);
+  }
+  return res;
+}
+
+iv_web_result win_web_destroy(iv_web_view view) {
+  const iv_web_result res = iv_web_destroy(view);
+  g_webview_wraps.erase(view);
+  return res;
+}
+
 // UI-thread-only lazy initializer for Invar's standalone WebView2 ABI.
 // Guards against reentrancy / concurrent calls and verifies UI thread affinity;
 // leaves `inited` unset if `iv_web_init()` fails (the browser host latches the
@@ -329,7 +481,13 @@ const ZanWebViewApi* win_webview_api(void) {
       cfg.abi_version = IV_WEB_ABI_V1;
       cfg.data_folder = {data_dir.data(), data_dir.size()};
       if (!engine_dir.empty()) cfg.engine_folder = {engine_dir.data(), engine_dir.size()};
-      if (iv_web_init(&cfg) != IV_WEB_OK) return nullptr;
+      cfg.log = webview_log_cb;
+      const iv_web_result init_res = iv_web_init(&cfg);
+      if (init_res != IV_WEB_OK) {
+        fprintf(stderr, "[zan-drm-webview] init failed res=%d\n", static_cast<int>(init_res));
+        fflush(stderr);
+        return nullptr;
+      }
       ui_thread_id = cur_tid;
       inited.store(1, std::memory_order_release);
     } else if (ui_thread_id != 0 && cur_tid != ui_thread_id) {
@@ -348,8 +506,8 @@ const ZanWebViewApi* win_webview_api(void) {
       iv_web_cookies_delete,
       iv_web_store_clear,
       iv_web_cancel,
-      iv_web_create,
-      iv_web_destroy,
+      win_web_create,
+      win_web_destroy,
       iv_web_set_place,
       iv_web_set_visible,
       iv_web_set_parent,
