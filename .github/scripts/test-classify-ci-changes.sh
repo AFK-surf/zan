@@ -182,7 +182,9 @@ updater-mac-platform-test  | mg        | updater installer ui updater_mac       
 updater-client-no-ui       | push      | updater installer                                | updater/pion/src/machine_client.pion
 updater-res                | push      | updater installer                                | updater/pion/res/updater.rc
 installer-no-ui            | pr        | updater installer                                | installer/ui/src/main.pion
-sync-pion                  | pr,push   | updater                                          | sync/pion/src/main.pion sync/pion/core/src/merge.pion
+sync-pion                  | pr,push   | updater mobile                                   | sync/pion/src/main.pion sync/pion/core/src/merge.pion
+sync-pion-core-only        | pr,push,mg| updater mobile                                   | sync/pion/core/src/schema.pion
+sync-pion-cli-only         | pr,push,mg| updater                                          | sync/pion/cli/src/main.pion
 release-native-host-check  | pr,push   | linux ui browser                                 | scripts/release/native-host-check.mjs
 win-pion-build             | push      | updater installer                                | scripts/release/win-pion-build.mjs
 release-drill-py           | pr        | updater installer                                | scripts/release/adr010_real_upgrade_drill.py

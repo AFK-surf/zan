@@ -198,6 +198,12 @@ while :; do
       updater_win=true
       installer=true
       ;;
+    sync/pion/core/*)
+      # mobile/packages/mobile_core consumes sync/pion/core via local path dependency.
+      updater=true
+      updater_win=true
+      mobile=true
+      ;;
     sync/*)
       updater=true
       updater_win=true
