@@ -330,20 +330,40 @@ inline InsetCardEdges SnapCardToDevicePixels(const InsetRect& card_in_piece,
       static_cast<float>(right / s), static_cast<float>(bottom / s)};
 }
 
+// Maximum DIPs Chromium's `GetVerticalTabStripContentOverlap()` overlaps
+// MultiContentsView onto the vertical tab strip's trailing edge under
+// fractional Windows/Linux display scaling (e.g. 125%, 150%, 175%) to prevent
+// subpixel seams.
+inline constexpr int kZanCardSideShadowMaxOverlapDip = 1;
+
 // The card's shadow in a strip that lies against the card's side outside
 // MultiContentsView (the sidebar's resize strip while the docked sidebar claims
 // the frame gap). `strip` is the strip's own local rect and `card` the card as
-// painted, in the strip's coordinates. The piece spans the strip's width beside
-// the card, one shadow reach past the card's top and bottom. A strip the card
-// does not touch (the sidebar floating over the page, or a frame gap between
-// them, which carries the card's own left strip) has no piece.
+// painted, in the strip's coordinates. The piece spans the uncovered part of
+// the strip beside the card (trimming any 1 DIP fractional-DPI overlap), one
+// shadow reach past the card's top and bottom. A strip the card does not touch
+// (the sidebar floating over the page, or a frame gap between them, which
+// carries the card's own left strip) has no piece.
 inline CornerMaskTileSpec ComputeCardSideShadowPiece(const InsetRect& strip,
                                                      const InsetRect& card,
                                                      float radius,
                                                      bool is_rtl) {
   CornerMaskTileSpec spec;
-  if (strip.empty() || card.empty() || radius <= 0.0f ||
-      (card.x != strip.right() && card.right() != strip.x)) {
+  if (strip.empty() || card.empty() || radius <= 0.0f) {
+    return spec;
+  }
+  const int right_overlap = strip.right() - card.x;
+  const int left_overlap = card.right() - strip.x;
+  const bool touches_right =
+      right_overlap >= 0 && right_overlap <= kZanCardSideShadowMaxOverlapDip;
+  const bool touches_left =
+      left_overlap >= 0 && left_overlap <= kZanCardSideShadowMaxOverlapDip;
+  if (touches_right == touches_left) {
+    return spec;
+  }
+  const int piece_left = touches_left ? card.right() : strip.x;
+  const int piece_right = touches_right ? card.x : strip.right();
+  if (piece_right <= piece_left) {
     return spec;
   }
   const int top = std::max(strip.y, card.y - kZanCardShadowReach);
@@ -351,11 +371,13 @@ inline CornerMaskTileSpec ComputeCardSideShadowPiece(const InsetRect& strip,
   if (bottom <= top) {
     return spec;
   }
+  const int piece_w = piece_right - piece_left;
   spec.visible = true;
-  spec.bounds_in_host = InsetRect{strip.x, top, strip.w, bottom - top};
+  spec.bounds_in_host = MirrorInsetRectInHost(
+      strip, InsetRect{piece_left, top, piece_w, bottom - top}, is_rtl);
   // A piece stores the card in logical coordinates and mirrors it to paint.
   spec.container_in_tile = MirrorContainerInTileForPaint(
-      strip.w, InsetRect{card.x - strip.x, card.y - top, card.w, card.h},
+      piece_w, InsetRect{card.x - piece_left, card.y - top, card.w, card.h},
       is_rtl);
   spec.radius = (std::min)(
       radius,
