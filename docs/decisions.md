@@ -279,7 +279,7 @@ Rules:
   - **Required before a host claims `railInPlaceV1` (not in the first UI change)**: no jump of the ground in a translucent window, the default on macOS and on Windows 11 22H2 and later. *Cause*: at rest the rail shows the desktop's blur under the Space's tint (about 39% by default), and `surface_translucent` in `shell_frame.pion` turns the whole card opaque in the frame a hover starts, so that no page shows through it; the rail's own `52 DIP` jumps with it. A pin and an unpin have the same turn while the page still lies under the moving card. *Do*: over the rail's own column, which has no page under it, the opaque ground fades in as the card rises and out as it goes back; over the page the card is opaque from its first frame to its last, a pin's and an unpin's included, and fades to the window's own ground only once the page has given way. *Accept* in real windows, an ordinary macOS one and Windows 11 22H2 or later, at both sides and in light and dark: frame by frame through hover in and out, pin, unpin and a turn halfway, no step in the column's ground and no page through the card. Mock host cannot draw the system's blur and is no evidence here.
   - Right-to-left rows are not part of this: the sidebar has none today, and they are a change of their own.
   - Scroll to Bottom is not in the rail. It stays in the pinned sidebar.
-- **Acceptance**: Accepted by Peng Xiao on 2026-12-27.
+- **Acceptance**: Only the owner's explicit decision moves this entry to `Accepted`.
 
 ## PDR-012 — Optional Google Drive sync (`drive.appdata`) with pluggable minimal `zan-sync` core
 
