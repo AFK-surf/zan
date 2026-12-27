@@ -158,6 +158,87 @@ pub fn history_delete_to_json(d : HistoryDelete) -> json::JsonValue {
   json::JsonValue::JObj(f)
 }
 
+///| Strict history visit parser (SSOT for desktop CLI and mobile Worker):
+///| requires non-empty string `url`, string `visit_id`, integer `visited_at_ms`,
+///| and string `title` (when present), while preserving extra unknown fields.
+pub fn parse_strict_history_visit_value(jval : json::JsonValue) -> Result[HistoryVisit, String] {
+  let f = as_obj(jval, "history visit")?
+  match j_get(f, "url") {
+    Some(json::JsonValue::JStr(u)) if u.length() > 0 => ()
+    _ => return Err("history visit missing non-empty string 'url'")
+  }
+  match j_get(f, "visit_id") {
+    Some(json::JsonValue::JStr(_)) => ()
+    _ => return Err("history visit missing string 'visit_id'")
+  }
+  match j_get(f, "visited_at_ms") {
+    Some(json::JsonValue::JInt(_)) => ()
+    _ => return Err("history visit missing integer 'visited_at_ms'")
+  }
+  match j_get(f, "title") {
+    None | Some(json::JsonValue::JStr(_)) => ()
+    Some(_) => return Err("history visit field 'title' must be a string")
+  }
+  parse_history_visit_value(jval)
+}
+
+pub fn parse_strict_history_visit(line : String) -> Result[HistoryVisit, String] {
+  parse_strict_history_visit_value(json::parse(line)?)
+}
+
+///| Strict history delete parser (SSOT for desktop CLI and mobile Worker):
+///| requires non-empty string `url` and integer `deleted_at_ms`, preserving unknown fields.
+pub fn parse_strict_history_delete_value(jval : json::JsonValue) -> Result[HistoryDelete, String] {
+  let f = as_obj(jval, "history delete")?
+  match j_get(f, "url") {
+    Some(json::JsonValue::JStr(u)) if u.length() > 0 => ()
+    _ => return Err("history delete missing non-empty string 'url'")
+  }
+  match j_get(f, "deleted_at_ms") {
+    Some(json::JsonValue::JInt(_)) => ()
+    _ => return Err("history delete missing integer 'deleted_at_ms'")
+  }
+  parse_history_delete_value(jval)
+}
+
+pub fn parse_strict_history_delete(line : String) -> Result[HistoryDelete, String] {
+  parse_strict_history_delete_value(json::parse(line)?)
+}
+
+///| Incremental strict JSONL visit parser: advances cursor ONLY at `\n` boundaries
+///| (never committing a non-LF trailing line) and rejects missing/mistyped fields or bad JSON.
+pub fn parse_strict_jsonl_visits_incremental(chunk : Bytes, cursor : Int64) -> Result[(Array[HistoryVisit], Int64), String] {
+  let (lines, next_cur) = parse_jsonl_incremental(chunk, cursor)
+  let out : Array[HistoryVisit] = []
+  for ln in lines { out.push(parse_strict_history_visit(ln)?) }
+  Ok((out, next_cur))
+}
+
+///| Incremental strict JSONL delete parser: advances cursor ONLY at `\n` boundaries
+///| and rejects missing/mistyped fields or bad JSON.
+pub fn parse_strict_jsonl_deletes_incremental(chunk : Bytes, cursor : Int64) -> Result[(Array[HistoryDelete], Int64), String] {
+  let (lines, next_cur) = parse_jsonl_incremental(chunk, cursor)
+  let out : Array[HistoryDelete] = []
+  for ln in lines { out.push(parse_strict_history_delete(ln)?) }
+  Ok((out, next_cur))
+}
+
+///| Strictly validate `history_visits` and `history_deletes` arrays inside raw `outbox.json`.
+pub fn validate_outbox_history_raw(oraw : String) -> Result[Unit, String] {
+  let f = parse_obj(oraw, "outbox.json")?
+  match j_get(f, "history_visits") {
+    None => ()
+    Some(json::JsonValue::JArr(items)) => { for it in items { let _ = parse_strict_history_visit_value(it)? } }
+    Some(_) => return Err("outbox.json field 'history_visits' must be an array")
+  }
+  match j_get(f, "history_deletes") {
+    None => ()
+    Some(json::JsonValue::JArr(items)) => { for it in items { let _ = parse_strict_history_delete_value(it)? } }
+    Some(_) => return Err("outbox.json field 'history_deletes' must be an array")
+  }
+  Ok(())
+}
+
 pub struct LwwEntry { pub id : String; pub updated_at_ms : Int64; pub deleted_at_ms : Option[Int64]; pub raw_fields : Array[json::JsonField] }
 
 pub fn parse_lww_entry_value(jval : json::JsonValue, strip_ext_secrets : Bool = false) -> Result[LwwEntry, String] {

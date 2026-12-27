@@ -61,67 +61,6 @@ fn is_hour_bucket_rel_path(rel : String) -> Bool {
   is_ascii_digit(rel.code_unit_at(19)) && is_ascii_digit(rel.code_unit_at(20))
 }
 
-///| Strict JSONL visit parser: requires non-empty `url` (String), `visit_id` (String),
-///| `visited_at_ms` (Int64), and string `title` (when present), preserving extra unknown fields.
-fn parse_strict_visit_value(jval : json::JsonValue) -> Result[zan_sync_core::HistoryVisit, String] {
-  let f = zan_sync_core::as_obj(jval, "history visit")?
-  match zan_sync_core::j_get(f, "url") {
-    Some(json::JsonValue::JStr(u)) if u.length() > 0 => ()
-    _ => return Err("history visit missing non-empty string 'url'")
-  }
-  match zan_sync_core::j_get(f, "visit_id") {
-    Some(json::JsonValue::JStr(_)) => ()
-    _ => return Err("history visit missing string 'visit_id'")
-  }
-  match zan_sync_core::j_get(f, "visited_at_ms") {
-    Some(json::JsonValue::JInt(_)) => ()
-    _ => return Err("history visit missing integer 'visited_at_ms'")
-  }
-  match zan_sync_core::j_get(f, "title") {
-    None | Some(json::JsonValue::JStr(_)) => ()
-    Some(_) => return Err("history visit field 'title' must be a string")
-  }
-  zan_sync_core::parse_history_visit_value(jval)
-}
-
-fn parse_strict_visit_line(line : String) -> Result[zan_sync_core::HistoryVisit, String] {
-  parse_strict_visit_value(json::parse(line)?)
-}
-
-///| Strict JSONL delete parser: requires non-empty `url` (String) and `deleted_at_ms` (Int64)
-///| while preserving extra unknown fields.
-fn parse_strict_delete_value(jval : json::JsonValue) -> Result[zan_sync_core::HistoryDelete, String] {
-  let f = zan_sync_core::as_obj(jval, "history delete")?
-  match zan_sync_core::j_get(f, "url") {
-    Some(json::JsonValue::JStr(u)) if u.length() > 0 => ()
-    _ => return Err("history delete missing non-empty string 'url'")
-  }
-  match zan_sync_core::j_get(f, "deleted_at_ms") {
-    Some(json::JsonValue::JInt(_)) => ()
-    _ => return Err("history delete missing integer 'deleted_at_ms'")
-  }
-  zan_sync_core::parse_history_delete_value(jval)
-}
-
-fn parse_strict_delete_line(line : String) -> Result[zan_sync_core::HistoryDelete, String] {
-  parse_strict_delete_value(json::parse(line)?)
-}
-
-fn validate_outbox_history_raw(oraw : String) -> Result[Unit, String] {
-  let f = zan_sync_core::parse_obj(oraw, "outbox.json")?
-  match zan_sync_core::j_get(f, "history_visits") {
-    None => ()
-    Some(json::JsonValue::JArr(items)) => { for it in items { let _ = parse_strict_visit_value(it)? } }
-    Some(_) => return Err("outbox.json field 'history_visits' must be an array")
-  }
-  match zan_sync_core::j_get(f, "history_deletes") {
-    None => ()
-    Some(json::JsonValue::JArr(items)) => { for it in items { let _ = parse_strict_delete_value(it)? } }
-    Some(_) => return Err("outbox.json field 'history_deletes' must be an array")
-  }
-  Ok(())
-}
-
 fn call_drive[T](
   s : SyncSession,
   build : (dal::GdriveConfig) -> Result[seep_webdav::HttpRequestSpec, dal::DalError],
@@ -418,7 +357,7 @@ fn merge_duplicate_jsonl(
   if is_deletes {
     let seen : Map[String, Bool] = Map::new()
     for ln in win_lines {
-      match parse_strict_delete_line(ln) {
+      match zan_sync_core::parse_strict_history_delete(ln) {
         Ok(d) => seen.set(zan_sync_core::history_delete_key(d), true)
         Err(e) => return Err(DriveCallErr::Other("corrupt winner " + path + ": " + e))
       }
@@ -427,7 +366,7 @@ fn merge_duplicate_jsonl(
     for oe in obs_entries {
       let (olns, _, _) = read_jsonl_lines_chunked(sess, oe.file_id, 0L, true, false, zan_sync_core::MAX_JSONL_BYTES, true)?
       for ln in olns {
-        match parse_strict_delete_line(ln) {
+        match zan_sync_core::parse_strict_history_delete(ln) {
           Ok(d) => {
             let k = zan_sync_core::history_delete_key(d)
             if !(seen.get(k) is Some(true)) {
@@ -454,7 +393,7 @@ fn merge_duplicate_jsonl(
   }
   let seen : Map[String, Bool] = Map::new()
   for ln in win_lines {
-    match parse_strict_visit_line(ln) {
+    match zan_sync_core::parse_strict_history_visit(ln) {
       Ok(v) => seen.set(zan_sync_core::history_visit_key(v), true)
       Err(e) => return Err(DriveCallErr::Other("corrupt winner " + path + ": " + e))
     }
@@ -463,7 +402,7 @@ fn merge_duplicate_jsonl(
   for oe in obs_entries {
     let (olns, _, _) = read_jsonl_lines_chunked(sess, oe.file_id, 0L, true, false, zan_sync_core::MAX_JSONL_BYTES, true)?
     for ln in olns {
-      match parse_strict_visit_line(ln) {
+      match zan_sync_core::parse_strict_history_visit(ln) {
         Ok(v) => {
           let k = zan_sync_core::history_visit_key(v)
           if !(seen.get(k) is Some(true)) {
@@ -735,7 +674,7 @@ fn read_history_buckets(
       Err(e) => return Err(fail_drive(sess.w, sess.cfg, st, sess.tokens.account_email, e))
     }
     for ln in lns {
-      match parse_strict_visit_line(ln) {
+      match zan_sync_core::parse_strict_history_visit(ln) {
         Ok(v) => visits.push(v)
         Err(e) => return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "invalid remote " + p + ": " + e))
       }
@@ -812,7 +751,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let parsed_outbox : Option[zan_sync_core::OutboxDoc] = match read_optional_text(w, sync_path(cfg, "outbox.json")) {
     Ok(Some(oraw)) => {
       if sc.history {
-        if validate_outbox_history_raw(oraw) is Err(e) {
+        if zan_sync_core::validate_outbox_history_raw(oraw) is Err(e) {
           return Err(fail_local(w, cfg, st, sess.tokens.account_email, "invalid outbox.json: " + e))
         }
       }
@@ -910,7 +849,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       }
       let (lns, _, _) = try_drive(sess, st, read_jsonl_lines_chunked(sess, entry.file_id, 0L, true, false, zan_sync_core::MAX_JSONL_BYTES, true))?
       for ln in lns {
-        match parse_strict_delete_line(ln) {
+        match zan_sync_core::parse_strict_history_delete(ln) {
           Ok(d) => all_deletes.push(d)
           Err(e) => return Err(fail_local(w, cfg, st, sess.tokens.account_email, "invalid remote " + p + ": " + e))
         }
