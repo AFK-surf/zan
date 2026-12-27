@@ -1424,7 +1424,7 @@ fn arc_choice_pill(g : view::View, icon : String, label : String, under : () -> 
         // (the browser's own icon, large, at the row's left; its name in the middle; the mark at the right)
         let _ = i.box(fn(m : view::View) -> Unit {
           let _ = m.width(32.0).height(32.0).center().shrink(0.0).points(false)
-          source_icon_view(m, fn() { source_id }, 32.0)
+          import_source_mark(m, fn() { source_id }, 32.0, 32.0 * 0.6, fn(s) { s.ink_secondary })
         })
       } else if icon != "" {
         let _ = shell_ui::shell_icon(i, icon, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(i).ink })
@@ -1551,36 +1551,15 @@ fn arc_page(left : view::View, when : () -> Bool, title : () -> String, line : (
   })
 }
 
-// The pictures on the right: a soft wash in the Space's way, and what the step is about drawn over it.
-
-fn arc_disc(cx : Double, cy : Double, r : Double) -> (Array[Double], Bool) {
-  let pts : Array[Double] = []
-  for i in 0..<48 {
-    let a = i.to_double() / 48.0 * 2.0 * 3.141592653589793
-    pts.push(cx + r * dmath::cos(a))
-    pts.push(cy + r * dmath::sin(a))
-  }
-  (pts, true)
-}
-
-///| Zan's mark (`site/public/favicon.svg`): a rounded square with a Z, `k` times 44pt across, about (cx, cy).
-fn arc_zan_mark(cx : Double, cy : Double, k : Double, ink : Int64) -> Array[paint::Line] {
-  let pi = 3.141592653589793
-  let sq : Array[(Double, Double)] = []
-  for c in [(11.0, -11.0, -0.5), (11.0, 11.0, 0.0), (-11.0, 11.0, 0.5), (-11.0, -11.0, 1.0)] {
-    for p in paint::arc(cx + c.0 * k, cy + c.1 * k, 11.0 * k, from=c.2 * pi, sweep=pi / 2.0) { sq.push(p) }
-  }
-  sq.push(sq[0])
-  [paint::line(sq, width=1.8 * k, color=ink),
-   paint::line([(cx - 8.25 * k, cy - 7.6 * k), (cx + 8.25 * k, cy - 7.6 * k), (cx - 8.25 * k, cy + 7.6 * k), (cx + 8.25 * k, cy + 7.6 * k)], width=2.2 * k, color=ink)]
-}
-
 let arc_card_w : Double = 256.0
 let arc_art_h : Double = 112.0
 let arc_card_h : Double = 236.0
 
-///| The card's art in one ink (faint lines mixed into the ground: an alpha line beads where its pieces meet): a grid, a
-///| dashed centre line, guide circles, chevrons, and Zan's mark, 44pt across as Arc's.
+// What the step is about, drawn: the empty tab's card's blueprint, and the cards that stand on the window's picture
+// (import_art.pion).
+
+///| The blueprint's lines in one ink (faint lines mixed into the ground: an alpha line beads where its pieces meet): a
+///| grid, a dashed centre line, guide circles and chevrons.
 fn arc_art(ink : Int64, ground : Int64) -> Array[paint::Line] {
   let pi = 3.141592653589793
   let faint = fn(t : Double) { shell_ui::shell_mix(ground, ink, t) }
@@ -1590,55 +1569,23 @@ fn arc_art(ink : Int64, ground : Int64) -> Array[paint::Line] {
   for i in 0..<32 { out.push(paint::line([(i.to_double() * 8.0, 56.0), (i.to_double() * 8.0 + 4.0, 56.0)], width=0.75, color=faint(0.3))) }
   for cx in [60.0, 174.0] { out.push(paint::line(paint::arc(cx, 56.0, 36.0, from=0.0, sweep=2.0 * pi), width=0.75, color=faint(0.16))) }
   for x in [105.0, 114.0, 123.0] { out.push(paint::line([(x, 48.0), (x + 6.0, 56.0), (x, 64.0)], width=1.5, color=faint((x - 93.0) / 30.0))) }
-  for l in arc_zan_mark(174.0, 56.0, 1.0, ink) { out.push(l) }
   out
 }
 
-///| The blueprint (source browser's mark, then Zan's): the card's top, and the window's first picture.
+///| The blueprint: the source browser's mark, then Zan's icon, as large.
 fn arc_blueprint_for(p : view::View, source_id : () -> String) -> Unit {
   let _ = p.height(arc_art_h).width(arc_card_w).lines(fn() { arc_art(lg::surface_in(p).ink_secondary, lg::surface_in(p).card) })
   let _ = p.box(fn(m : view::View) -> Unit {
     let _ = m.over(true, edges=(Some(38.0), Some(34.0), None, None)).width(44.0).height(44.0).center().points(false)
-    source_icon_view(m, source_id, 44.0, fallback_size=28.0, fallback_ink=fn(s) { s.ink_secondary })
+    import_source_mark(m, source_id, 44.0, 28.0, fn(s) { s.ink_secondary })
+  })
+  let _ = p.box(fn(m : view::View) -> Unit {
+    let _ = m.over(true, edges=(Some(152.0), Some(34.0), None, None)).points(false)
+    let _ = zan_logo_view(m, 44.0)
   })
 }
 
-///| The wash: soft discs blurred into each other, light or dark as the window is.
-fn arc_wash(art : view::View, step : () -> Int) -> Unit {
-  let _ = art.box(fn(w : view::View) -> Unit {
-    let _ = w.over(true).points(false).blur(36.0).shapes(fn() {
-      let s = lg::surface_in(w)
-      let d = lg::is_dark_in(w)
-      let warm = step() == ARC_STEP_IMPORT
-      let blush = step() == ARC_STEP_DONE
-      let tone = fn(c : Int64, t : Double) -> Int64 { shell_ui::shell_mix(s.card, c, if d { t * 0.45 } else { t }) }
-      let c1 = if warm { 0xF6C98AFFL } else if blush { 0xE9B7A6FFL } else { 0xB9CDE0FFL }
-      let c2 = if warm { 0x9DBDEBFFL } else if blush { 0xD98F7AFFL } else { 0x8FAFCFFFL }
-      let c3 = if blush { 0xF4DCD2FFL } else { 0xDCE6EFFFL }
-      [paint::shape_of([arc_disc(330.0, 70.0, 120.0)], fill=tone(c1, 0.9)), paint::shape_of([arc_disc(400.0, 330.0, 150.0)], fill=tone(c2, 0.8)),
-       paint::shape_of([arc_disc(250.0, 250.0, 110.0)], fill=tone(c3, 0.9))]
-    })
-  })
-}
-
-///| A disc floating on the wash with an icon in it (the things that come over).
-fn arc_bubble(art : view::View, x_by : () -> Double, y_by : () -> Double, r : Double, icon : String, aw : () -> Double, ah : () -> Double) -> Unit {
-  let _ = art.box(fn(b : view::View) -> Unit {
-    let _ = b.over_at(fn() { (Some(x_by() - r), Some(y_by() - r), None, None) }).width(2.0 * r).height(2.0 * r).radius(r).center().points(false)
-    .ground(view::Live::By(fn() { lg::surface_in(b).card }))
-    .edge(view::Live::By(fn() { (1.0, lg::surface_in(b).separator) }))
-    .shadow(view::Live::By(fn() {
-      let bx = x_by() - r
-      let by = y_by() - r
-      let d = 2.0 * r
-      let room = bx.min(aw() - bx - d).min(by.min(ah() - by - d))
-      shell_ui::shell_popover_shadow(lg::is_dark_in(b), room=room)
-    }))
-    let _ = shell_ui::shell_icon(b, icon, size=r * 0.8, color_by=fn() { lg::surface_in(b).accent })
-  })
-}
-
-///| A card floating on the wash (the step's picture is drawn in it).
+///| A card standing on the window's picture (the step's own is drawn in it).
 fn arc_float(art : view::View, x_by : () -> Double, y_by : () -> Double, w : Double, h : Double, r : Double, aw : () -> Double, ah : () -> Double, body : (view::View) -> Unit) -> Unit {
   let _ = art.box(fn(c : view::View) -> Unit {
     let _ = c.over_at(fn() { (Some(x_by()), Some(y_by()), None, None) }).width(w).height(h).radius(r).clips(true)
@@ -1727,17 +1674,11 @@ fn arc_toolbar_sketch(c : view::View) -> Unit {
   }
 }
 
-///| The right half: the wash, then the step's picture (`aw` wide, `h` high).
+///| The window's right side: the picture (`aw` wide, `h` high), and on it, for a step that asks something, what it asks.
 fn arc_art_side(art : view::View, store : SidebarStore, aw : () -> Double, h : () -> Double) -> Unit {
   let st = fn() { store.arc_import.get() }
   let step = fn() { st().step }
-  arc_wash(art, step)
-  // (the wash thins into the window's ground towards the left: no line between the halves)
-  let _ = art.box(fn(f : view::View) -> Unit {
-    let _ = f.over(true, edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(160.0).points(false)
-    .gradient(view::Live::By(fn() { let c = lg::surface_in(f).card; Some(paint::linear_gradient(from=c, to=c & 0xFFFFFF00L, angle=90.0)) }))
-  })
-  let cx = fn() { 40.0 + (aw() - 40.0) / 2.0 }
+  let cx = fn() { aw() / 2.0 }
   let cy = fn() { h() * 0.5 }
   let active_source_id = fn() -> String {
     let a = st()
@@ -1747,17 +1688,10 @@ fn arc_art_side(art : view::View, store : SidebarStore, aw : () -> Double, h : (
       a.source_id
     }
   }
-  art.show(fn() { step() == ARC_STEP_SOURCE || step() == ARC_STEP_PICK }, at_once=true, fn(p : view::View) -> Unit {
-    let _ = p.over(true).points(false)
-    for b in [(-84.0, -116.0, 24.0, shell_ui::ICON_LOCK), (60.0, -138.0, 30.0, shell_ui::ICON_BOOKMARK), (116.0, -84.0, 20.0, shell_ui::ICON_CLOCK),
-        (-104.0, 108.0, 22.0, shell_ui::ICON_STAR), (70.0, 126.0, 28.0, shell_ui::ICON_FOLDER)] {
-      let (ox, oy, br, ic) = b
-      arc_bubble(p, fn() { cx() + ox }, fn() { cy() + oy }, br, ic, aw, h)
-    }
-    arc_float(p, fn() { cx() - arc_card_w / 2.0 }, fn() { cy() - arc_art_h / 2.0 }, arc_card_w, arc_art_h, 16.0, aw, h, fn(c : view::View) -> Unit {
-      arc_blueprint_for(c, active_source_id)
-    })
-  })
+  import_dusk(art, aw, h, active_source_id,
+    fn() { step() == ARC_STEP_SOURCE || step() == ARC_STEP_PICK || step() == ARC_STEP_IMPORT || step() == ARC_STEP_DONE },
+    fn() { step() == ARC_STEP_IMPORT && st().phase == ARC_IMPORTING && !ui::reduced_motion() },
+    fn() { step() == ARC_STEP_DONE || (step() == ARC_STEP_IMPORT && st().phase == ARC_DONE) })
   art.show(fn() { step() == ARC_STEP_KEYCHAIN }, at_once=true, fn(p : view::View) -> Unit {
     let _ = p.over(true).points(false)
     arc_float(p, fn() { cx() - 132.0 }, fn() { cy() - 94.0 }, 264.0, 188.0, 14.0, aw, h, fn(c : view::View) -> Unit {
@@ -1768,48 +1702,13 @@ fn arc_art_side(art : view::View, store : SidebarStore, aw : () -> Double, h : (
     let _ = p.over(true).points(false)
     arc_float(p, fn() { cx() - 132.0 }, fn() { cy() - 94.0 }, 264.0, 188.0, 14.0, aw, h, arc_fda_sketch)
   })
-  art.show(fn() { step() == ARC_STEP_IMPORT }, at_once=true, fn(p : view::View) -> Unit {
-    let _ = p.over(true).points(false)
-    let _ = p.box(fn(m : view::View) -> Unit {
-      let _ = m.over_at(fn() { (Some(cx() - 32.0), Some(cy() + 24.0), None, None) }).width(64.0).height(64.0).center().points(false)
-      source_icon_view(m, fn() { st().source_id }, 64.0, fallback_size=40.0, fallback_ink=fn(s) { s.ink_secondary })
-    })
-    for i in 0..<4 {
-      let _ = p.box(fn(d : view::View) -> Unit {
-        let _ = d.over_at(fn() { (Some(cx() - 4.0), Some(cy() - 40.0 - i.to_double() * 30.0), None, None) }).width(8.0).height(8.0).radius(4.0)
-        .ground(view::Live::By(fn() { if lg::is_dark_in(d) { lg::alpha(lg::surface_in(d).ink, 0.6) } else { lg::surface_in(d).card } }))
-        .alpha(view::Live::By(fn() {
-          let busy = st().phase == ARC_IMPORTING && !ui::reduced_motion()
-          let t = if busy { d.cycle(1400.0) } else { 0.0 }
-          let k = (i.to_double() / 4.0 + t) - (i.to_double() / 4.0 + t).floor()
-          if busy { 0.35 + 0.65 * k } else { 1.0 - i.to_double() * 0.18 }
-        }))
-      })
-    }
-  })
   art.show(fn() { step() == ARC_STEP_EXTENSIONS }, at_once=true, fn(p : view::View) -> Unit {
     let _ = p.over(true).points(false)
     arc_float(p, fn() { cx() - 132.0 }, fn() { cy() - 72.0 }, 264.0, 144.0, 16.0, aw, h, arc_toolbar_sketch)
   })
-  art.show(fn() { step() == ARC_STEP_DONE }, at_once=true, fn(p : view::View) -> Unit {
-    let _ = p.over(true).points(false)
-    for gx in [-124.0, 124.0] {
-      let _ = p.box(fn(g : view::View) -> Unit {
-        let _ = g.over_at(fn() { (Some(cx() + gx - 40.0), Some(cy() - 40.0), None, None) }).width(80.0).height(80.0).radius(20.0)
-        .ground(view::Live::By(fn() { lg::alpha(lg::surface_in(g).card, 0.45) }))
-      })
-    }
-    arc_float(p, fn() { cx() - 64.0 }, fn() { cy() - 64.0 }, 128.0, 128.0, 30.0, aw, h, fn(c : view::View) -> Unit {
-      let _ = c.lines(fn() { arc_zan_mark(64.0, 64.0, 1.7, lg::surface_in(c).ink) })
-    })
-    let _ = p.box(fn(d : view::View) -> Unit {
-      let _ = d.over_at(fn() { (Some(cx() - 3.0), Some(cy() + 84.0), None, None) }).width(6.0).height(6.0).radius(3.0)
-      .ground(view::Live::By(fn() { lg::surface_in(d).ink_secondary }))
-    })
-  })
 }
 
-///| The window: in the middle of its own (Settings' place), 800 by 460 at most, the left for the step, the right its
+///| The window: in the middle of its own (Settings' place), 800 by 500 at most, the left for the step, the right its
 ///| picture; ×, Escape or the scrim close it, Return goes on.
 pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : () -> Bool, dark : () -> Bool, close : () -> Unit) -> Unit {
   let st = fn() { store.arc_import.get() }
@@ -1824,7 +1723,7 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
     })
     let body = wrap.box(fn(b : view::View) -> Unit { let _ = b.over(true).center() })
     let w = fn() { (root.window_w() - 48.0).min(800.0) }
-    let h = fn() { (root.window_h() - 48.0).min(460.0) }
+    let h = fn() { (root.window_h() - 48.0).min(500.0) }
     let wide = fn() { w() >= 720.0 }
     let lw = fn() { if wide() { (w() * 0.6).floor() } else { w() } }
     // (while it writes, the scrim and Escape close nothing, and there is no ×: no slip taken for a cancel)
@@ -1838,8 +1737,8 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
       let _ = dlg.width(view::Live::By(fn() { Some(w()) })).height(view::Live::By(fn() { Some(h()) }))
       let card = lg::surface_card_node(dlg, fn(c : view::View) -> Unit {
         c.show(wide, at_once=true, fn(art : view::View) -> Unit {
-          let _ = art.over_at(fn() { (Some(lw() - 40.0), Some(0.0), Some(0.0), Some(0.0)) }).points(false)
-          arc_art_side(art, store, fn() { w() - lw() + 40.0 }, h)
+          let _ = art.over_at(fn() { (Some(lw()), Some(dusk_inset), Some(dusk_inset), Some(dusk_inset)) }).radius(dusk_radius).clips(true).points(false)
+          arc_art_side(art, store, fn() { w() - lw() - dusk_inset }, fn() { h() - 2.0 * dusk_inset })
         })
         let _ = c.box(fn(left : view::View) -> Unit {
           let _ = left.width(view::Live::By(fn() { Some(lw()) })).height(view::Live::By(fn() { Some(h()) })).min_height(0.0).shrink(0.0).padding((36.0, 44.0, 36.0, 26.0))
@@ -1847,7 +1746,10 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
           arc_steps(left, store, close_now)
         })
         c.show(fn() { !busy() }, at_once=true, fn(x : view::View) -> Unit {
-          let _ = x.over(true, edges=(None, Some(20.0), Some(20.0), None))
+          // (over the picture it is on the night sky, whichever way the window is)
+          lg::provide_dark_by(x, fn() { Some(wide() || dark()) })
+          let _ = x.over(true, edges=(None, Some(20.0), Some(20.0), None)).radius(shell_ui::SP_8)
+          .ground(fn() { if wide() { 0xFFFFFF1FL } else { 0L } })
           let _ = shell_ui::sk_icon_button(x, fn() { "Close " + dlg_label() }, "", shell_ui::ICON_CLOSE, close_now)
         })
       }, radius=20.0, pad=0.0, elevated=true, label=dlg_label)

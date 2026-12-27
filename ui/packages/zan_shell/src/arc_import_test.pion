@@ -68,9 +68,9 @@ test "Import from Arc's window: pick, the keychain, each kind as it comes over, 
       debug_assert(t.find_last("Looking for Arc’s data…") is Some(_) && t.get(.Button, label="Looking…").disabled, tag + ": looking")
       ai_answer(store, "arcImportScan", true, ai_found)
       t.run_for(300.0)
-      // 1. Each kind on, with what Arc holds; the window 800 by 460 in the middle.
+      // 1. Each kind on, with what Arc holds; the window 800 by 500 in the middle.
       let card = t.get(.Dialog, label="Import from Arc").rect
-      debug_assert((card.2 - 800.0).abs() < 1.0 && (card.3 - 460.0).abs() < 1.0 && (card.0 - 150.0).abs() < 1.0, tag + ": 800 by 460, centred: \{card.0},\{card.1},\{card.2},\{card.3}")
+      debug_assert((card.2 - 800.0).abs() < 1.0 && (card.3 - 500.0).abs() < 1.0 && (card.0 - 150.0).abs() < 1.0, tag + ": 800 by 500, centred: \{card.0},\{card.1},\{card.2},\{card.3}")
       for k in ai_kinds { debug_assert(t.get(.Checkbox, label=k).check == Some(view::Check::On), tag + ": " + k + " on") }
       debug_assert(t.find_last("4 Spaces · 37 tabs") is Some(_) && t.find_last("1,240") is Some(_) && t.find_last("20 tabs · 7 settings") is Some(_), tag + ": what Arc holds")
       ai_audit(t, tag + "-pick")
@@ -392,7 +392,7 @@ test "Arc Import at 768x720 and resized from 1100x720 to 768x720 keeps all illus
       ("extensions", ARC_STEP_EXTENSIONS),
       ("done", ARC_STEP_DONE),
     ]
-    // 1. Opened directly at 768x720 (card 720x460, art pane 328x460: tightest wide layout, clock bubble 8pt / cards 12pt from right clip).
+    // 1. Opened directly at 768x720 (card 720x500, its picture 280x484: the narrowest it is shown, its cards 8pt from either side).
     for dark in [false, true] {
       let tone = if dark { "dark" } else { "light" }
       let (store, t) = ai_modal(20830 + (if dark { 1 } else { 0 }), dark, [], w=768.0, h=720.0)
@@ -404,7 +404,7 @@ test "Arc Import at 768x720 and resized from 1100x720 to 768x720 keeps all illus
       }
       t.dispose()
     }
-    // 2. Opened wide at 1100x720, then resized down to 768x720: art pane, bubbles, and float cards track reactively with zero shadow clip.
+    // 2. Opened wide at 1100x720, then resized down to 768x720: the picture and its cards track reactively with zero shadow clip.
     for dark in [false, true] {
       let tone = if dark { "dark" } else { "light" }
       let (store, t) = ai_modal(20835 + (if dark { 1 } else { 0 }), dark, [], w=1100.0, h=720.0)
@@ -1008,6 +1008,94 @@ test "Import Firefox family: source picker, multi-profile, Bookmarks/History onl
     t_otr.run_for(250.0)
     debug_assert(t_otr.query(.Dialog, label="Import from Firefox") is None && !arc_import_matches(s_otr, "firefox") && !arc_import_matches(s_otr, "zen"), "private window hides Firefox/Zen import")
     t_otr.dispose()
+  })
+}
+
+test "Import picture: Zan's icon drawn, still at rest and under reduced motion, its way running only while data comes over" {
+  with_zan_test_globals(fn() {
+    let saved = ui::reduced_motion_override()
+    ui::set_reduced_motion(Some(false))
+    for dark in [false, true] {
+      let tag = "import-picture-" + (if dark { "dark" } else { "light" })
+      let (store, t) = ai_modal(21900 + (if dark { 1 } else { 0 }), dark, [])
+      let go = fn(step : Int, phase : Int) {
+        store.arc_import.set(ArcImport::{ ..store.arc_import.get(), step, phase })
+        t.run_for(1500.0)
+      }
+      debug_assert(ui::has_image(zan_logo_key), tag + ": Zan's icon registered")
+      for at in [("source", ARC_STEP_SOURCE, ARC_FOUND), ("pick", ARC_STEP_PICK, ARC_FOUND)] {
+        go(at.1, at.2)
+        ifg_assert_strict_zero_hz(t, tag + "-" + at.0)
+      }
+      go(ARC_STEP_IMPORT, ARC_IMPORTING)
+      debug_assert(t.wanted_after().is_finite(), tag + ": the way runs while importing")
+      ai_audit(t, tag + "-importing")
+      // Over: the marks go to the cat on this page, extensions to ask about or not, and then all is still.
+      store.arc_import.set(ArcImport::{ ..store.arc_import.get(), phase: ARC_DONE })
+      t.run_for(200.0)
+      debug_assert(t.wanted_after().is_finite(), tag + ": the marks go over once the import is done")
+      t.run_for(1300.0)
+      ifg_assert_strict_zero_hz(t, tag + "-imported")
+      go(ARC_STEP_DONE, ARC_DONE)
+      ifg_assert_strict_zero_hz(t, tag + "-done")
+      ai_audit(t, tag + "-done")
+      t.dispose()
+    }
+    ui::set_reduced_motion(Some(true))
+    let (store, t) = ai_modal(21902, false, [])
+    store.arc_import.set(ArcImport::{ ..store.arc_import.get(), step: ARC_STEP_IMPORT, phase: ARC_IMPORTING })
+    t.run_for(1500.0)
+    ifg_assert_strict_zero_hz(t, "import-picture-reduced")
+    t.dispose()
+    ui::set_reduced_motion(saved)
+  })
+}
+
+test "Import picture: the marks going over keep apart, and clear of the browser's mark and the cat" {
+  let away = fn(a : (Double, Double), b : (Double, Double)) { dmath::sqrt((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)) }
+  let n = dusk_tokens.length()
+  debug_assert(away(dusk_token_at(0, 0.0), dusk_ring_at(0)) < 0.01 && away(dusk_token_at(n - 1, 1.0), dusk_slot_at(n - 1)) < 0.01, "from the browser to its place")
+  for step in 0..=200 {
+    let t = step.to_double() / 200.0
+    for i in 0..<n {
+      let p = dusk_token_at(i, t)
+      // (15 the token's radius; 26 the browser's; the cat's tile 96 to 204 by 300 to 408, its corners 24)
+      let near = (p.0.max(120.0).min(180.0), p.1.max(324.0).min(384.0))
+      debug_assert(away(p, (232.0, 100.0)) > 41.0 && away(p, near) > 24.0 + 15.0, "token \{i} at \{t}: over the browser's mark or the cat, \{p.0},\{p.1}")
+      for j in 0..<i { debug_assert(away(p, dusk_token_at(j, t)) > 34.0, "tokens \{i} and \{j} at \{t}: \{away(p, dusk_token_at(j, t))} apart") }
+    }
+  }
+}
+
+test "Import picture: whole in a low window, and × legible across the width that drops it" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tag = "import-picture-" + (if dark { "dark" } else { "light" })
+      let (_, t) = ai_modal(21910 + (if dark { 1 } else { 0 }), dark, [], w=768.0, h=420.0)
+      ai_audit(t, tag + "-low")
+      // No mark comes under ×, at the browser or going over.
+      let card = t.get(.Dialog, label="Import from Arc").rect
+      let x = t.get(.Button, label="Close Import from Arc").rect
+      let aw = card.2 - (card.2 * 0.6).floor() - dusk_inset
+      let k = dusk_scale(aw, card.3 - 2.0 * dusk_inset)
+      for i in 0..<dusk_tokens.length() {
+        for step in 0..=50 {
+          let at = dusk_token_at(i, step.to_double() / 50.0)
+          let cx = card.0 + card.2 - dusk_inset - aw / 2.0 + (at.0 - dusk_w / 2.0) * k
+          let cy = card.1 + card.3 - dusk_inset - (dusk_h - at.1) * k
+          // (to the middle of its rounded corner)
+          let dx = cx - cx.max(x.0 + shell_ui::SP_8).min(x.0 + x.2 - shell_ui::SP_8)
+          let dy = cy - cy.max(x.1 + shell_ui::SP_8).min(x.1 + x.3 - shell_ui::SP_8)
+          debug_assert(dmath::sqrt(dx * dx + dy * dy) > shell_ui::SP_8 + 15.0 * k, tag + "-low: mark \{i} at \{cx},\{cy} under × at \{x.0},\{x.1},\{x.2},\{x.3}")
+        }
+      }
+      for w in [760.0, 700.0, 768.0] {
+        t.resize(w, 720.0)
+        t.run_for(300.0)
+        ai_audit(t, tag + "-\{w}")
+      }
+      t.dispose()
+    }
   })
 }
 

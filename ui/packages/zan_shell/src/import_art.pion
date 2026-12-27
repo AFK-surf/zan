@@ -1,0 +1,254 @@
+///| The importer's picture, set into the window's right side: dusk, the browser it brings from up in the sky with what it
+///| holds round it, and Zan's cat at the horizon, looking up at it. The site's own picture (`.arc-sky` in
+///| site/public/index.html), its measures kept, for whichever browser is in hand.
+
+import "dmath"
+import "lg"
+import "paint"
+import "shell_ui"
+import "ui"
+import "view"
+
+///| How far the card stands in from the window's edges, and its corners: concentric with the window's 20.
+let dusk_inset : Double = 8.0
+let dusk_radius : Double = 12.0
+
+///| The scene is laid out 320 by 460 and drawn as large as the card has room for, standing on its foot.
+let dusk_w : Double = 320.0
+let dusk_h : Double = 460.0
+
+///| Where the ground starts, up from the scene's foot.
+let dusk_shore : Double = 46.0
+
+///| The pale ink of what is drawn on the sky, and the warm one of the tokens.
+let dusk_pale : Int64 = 0xFCF5C1FFL
+let dusk_warm : Int64 = 0xFCE8B9FFL
+let dusk_ink : Int64 = 0x1B1119FFL
+
+///| What the browser holds, clockwise from the top of its ring.
+let dusk_tokens : Array[String] = [shell_ui::ICON_LAYERS, shell_ui::ICON_BOOKMARK, shell_ui::ICON_CLOCK, shell_ui::ICON_LOCK, shell_ui::ICON_STAR, shell_ui::ICON_ARCHIVE, shell_ui::ICON_ZAP]
+
+let dusk_turn : Double = 6.283185307179586
+
+fn dusk_scale(aw : Double, h : Double) -> Double {
+  // (304: the ring's right token stays whole where the card is at its narrowest)
+  (h / dusk_h).min(aw / 304.0)
+}
+
+fn dusk_round(cx : Double, cy : Double, r : Double, deg : Double) -> (Double, Double) {
+  let a = deg / 360.0 * dusk_turn
+  (cx + r * dmath::cos(a), cy + r * dmath::sin(a))
+}
+
+///| Token `i`'s place at the browser, and the one kept for it round the cat.
+fn dusk_ring_at(i : Int) -> (Double, Double) {
+  dusk_round(232.0, 100.0, 54.0, -90.0 + i.to_double() * 360.0 / dusk_tokens.length().to_double())
+}
+
+fn dusk_slot_at(i : Int) -> (Double, Double) {
+  dusk_round(150.0, 352.0, 86.0, 342.0 - i.to_double() * 25.0)
+}
+
+///| A point `u` of the way along a cubic.
+fn dusk_cubic(a : (Double, Double), b : (Double, Double), c : (Double, Double), d : (Double, Double), u : Double) -> (Double, Double) {
+  let v = 1.0 - u
+  let on = fn(p : Double, q : Double, r : Double, s : Double) { v * v * v * p + 3.0 * v * v * u * q + 3.0 * v * u * u * r + u * u * u * s }
+  (on(a.0, b.0, c.0, d.0), on(a.1, b.1, c.1, d.1))
+}
+
+///| Each token's way over: when it goes (the ring's lowest first), and the two points its cubic bends by. They fan out,
+///| each going down its own side: no two come within 34pt of each other (they are 30pt across), and none crosses the
+///| browser's mark, the cat's tile or the window's ×.
+let dusk_ways : Array[(Double, (Double, Double), (Double, Double))] = [
+  (6.0, (329.0, 91.0), (289.0, 257.0)),
+  (4.0, (282.0, 137.0), (263.0, 161.0)),
+  (2.0, (246.0, 179.0), (241.0, 183.0)),
+  (0.0, (246.0, 160.0), (205.0, 203.0)),
+  (1.0, (153.0, 226.0), (134.0, 248.0)),
+  (3.0, (85.0, 242.0), (86.0, 281.0)),
+  (5.0, (31.0, 249.0), (32.0, 301.0)),
+]
+
+///| Where token `i` is, `t` of the way through everything going over: at the browser at 0, in its place at 1.
+fn dusk_token_at(i : Int, t : Double) -> (Double, Double) {
+  let (turn, b, c) = dusk_ways[i]
+  let u = (t * (1.0 + 0.05 * 6.0) - turn * 0.05).max(0.0).min(1.0)
+  dusk_cubic(dusk_ring_at(i), b, c, dusk_slot_at(i), u * u * (3.0 - 2.0 * u))
+}
+
+fn dusk_disc(cx : Double, cy : Double, r : Double) -> (Array[Double], Bool) {
+  let pts : Array[Double] = []
+  for i in 0..<48 {
+    let p = dusk_round(cx, cy, r, i.to_double() * 7.5)
+    pts.push(p.0)
+    pts.push(p.1)
+  }
+  (pts, true)
+}
+
+fn dusk_dot(at : (Double, Double), r : Double, color : Int64) -> paint::Rect {
+  paint::rect(at.0 - r, at.1 - r, 2.0 * r, 2.0 * r, color~, corners=(r, r, r, r))
+}
+
+///| A ring in dashes, spread to come round evenly.
+fn dusk_dashes(out : Array[paint::Line], at : (Double, Double), r : Double, dash : Double, gap : Double, width : Double, color : Int64) -> Unit {
+  let n = (dusk_turn * r / (dash + gap)).round()
+  for i in 0..<n.to_int() {
+    out.push(paint::arc_line(at.0, at.1, r, from=i.to_double() / n * dusk_turn, sweep=dash / r, width~, color~))
+  }
+}
+
+fn dusk_stars() -> Array[paint::Shape] {
+  let ink = lg::alpha(dusk_pale, 0.7)
+  let out : Array[paint::Shape] = []
+  for s in [(28.0, 40.0, 1.1), (74.0, 22.0, 0.8), (118.0, 58.0, 1.3), (160.0, 30.0, 0.9), (182.0, 96.0, 0.7), (304.0, 170.0, 0.8), (54.0, 118.0, 0.9),
+      (146.0, 150.0, 0.6), (278.0, 212.0, 0.7), (24.0, 196.0, 0.8), (196.0, 186.0, 0.6), (92.0, 236.0, 0.6), (300.0, 262.0, 0.7)] {
+    out.push(paint::shape_of([dusk_disc(s.0, s.1, s.2)], fill=ink))
+  }
+  for s in [(58.0, 78.0, 0.9), (132.0, 196.0, 0.6), (286.0, 312.0, 0.7), (40.0, 288.0, 0.55)] {
+    let pts : Array[Double] = []
+    for p in [(0.0, -6.0), (1.1, -1.1), (6.0, 0.0), (1.1, 1.1), (0.0, 6.0), (-1.1, 1.1), (-6.0, 0.0), (-1.1, -1.1)] {
+      pts.push(s.0 + p.0 * s.2)
+      pts.push(s.1 + p.1 * s.2)
+    }
+    out.push(paint::shape_of([(pts, true)], fill=ink))
+  }
+  out
+}
+
+///| The way from the browser down to the cat, a dot every 6: `t` of a step further along it. The dots come up out of
+///| nothing at its head and go at its foot, so none is seen to start or stop.
+fn dusk_way(t : Double) -> Array[paint::Rect] {
+  let at = fn(u : Double) { dusk_cubic((232.0, 158.0), (241.0, 222.0), (241.0, 282.0), (227.0, 312.0), u) }
+  let out : Array[paint::Rect] = []
+  // (measured by short pieces, so the dots stand evenly along the bend)
+  let mut last = at(0.0)
+  let mut gone = 0.0
+  let mut next = t * 6.0
+  for i in 1..=160 {
+    let u = i.to_double() / 160.0
+    let p = at(u)
+    gone = gone + dmath::sqrt((p.0 - last.0) * (p.0 - last.0) + (p.1 - last.1) * (p.1 - last.1))
+    last = p
+    if gone >= next {
+      next = next + 6.0
+      let seen = (u * 12.0).min((1.0 - u) * 12.0).min(1.0)
+      out.push(dusk_dot(p, 0.85, lg::alpha(dusk_pale, 0.6 * seen)))
+    }
+  }
+  out
+}
+
+///| The sky and the ground under it, over all of `art` (`aw` by `h`).
+fn dusk_sky(art : view::View, aw : () -> Double, h : () -> Double) -> Unit {
+  let k = fn() { dusk_scale(aw(), h()) }
+  let shore = fn() { h() - dusk_shore * k() }
+  // (solid under the gradients: night above, and the sky's last colour down to where the shore starts, whatever the card's height)
+  let _ = art.ground(0x1D0A4FFFL)
+  let _ = art.box(fn(b : view::View) -> Unit {
+    let _ = b.over_at(fn() { (Some(0.0), Some(0.9 * h()), Some(0.0), Some(0.0)) }).points(false).ground(0xFFB877FFL)
+  })
+  // (each band runs a point under the next one's top: no seam where the edge falls between two pixels)
+  let sky = [(0.0, 0x1D0A4FFFL), (0.34, 0x3D1793FFL), (0.6, 0x8B3AA6FFL), (0.78, 0xE5737AFFL), (0.9, 0xFFB877FFL)]
+  for i in 0..<4 {
+    let (from, top) = sky[i]
+    let (to, foot) = sky[i + 1]
+    let _ = art.box(fn(b : view::View) -> Unit {
+      let _ = b.over_at(fn() { (Some(0.0), Some(from * h()), Some(0.0), Some((1.0 - to) * h() - 1.0)) }).points(false)
+      .gradient(Some(paint::linear_gradient(from=top, to=foot)))
+    })
+  }
+  let _ = art.box(fn(glow : view::View) -> Unit {
+    let _ = glow.over(true).points(false).blur(48.0)
+    .shapes(fn() { [paint::shape_of([dusk_disc(aw() / 2.0 - 10.0 * k(), shore(), 104.0 * k())], fill=0xFFE0A6E6L)] })
+  })
+  let _ = art.box(fn(ground : view::View) -> Unit {
+    let _ = ground.over_at(fn() { (Some(0.0), Some(shore()), Some(0.0), Some(0.0)) }).points(false)
+    .gradient(Some(paint::linear_gradient(from=0xFFCF8FFFL, to=0xFFE3B0FFL)))
+    .lines(fn() { [paint::line([(0.0, 0.5), (aw(), 0.5)], width=1.0, color=0xFFF4D6CCL)] })
+  })
+}
+
+///| The scene's own 320 by 460, scaled into `art`.
+fn dusk_stage(art : view::View, aw : () -> Double, h : () -> Double, body : (view::View) -> Unit) -> Unit {
+  let _ = art.box(fn(s : view::View) -> Unit {
+    let k = fn() { dusk_scale(aw(), h()) }
+    let _ = s.over_at(fn() { (Some((aw() - dusk_w * k()) / 2.0), Some(h() - dusk_h * k()), None, None) }).width(dusk_w).height(dusk_h).points(false)
+    .scale(fn() { k() }, about=view::Pivot::At(0.0, 0.0))
+    body(s)
+  })
+}
+
+///| A soft round light or shade about (cx, cy), nothing in its middle.
+fn dusk_soft(s : view::View, cx : Double, cy : Double, w : Double, h : Double, blur : Double, ink : Int64) -> Unit {
+  let _ = s.box(fn(b : view::View) -> Unit {
+    let _ = b.over(true, edges=(Some(cx - w / 2.0), Some(cy - h / 2.0), None, None)).width(w).height(h).radius(w.min(h) / 2.0).points(false)
+    .shadow((blur, 0.0, ink))
+  })
+}
+
+///| The browser's own icon in the middle of `p`, `size` across. Arc's tile lets the ground through and Dia's is black: on
+///| a dark ground both are lost, so those two stand on a white one, a rim wider than they are.
+fn import_source_mark(p : view::View, source_id : () -> String, size : Double, fallback_size : Double, fallback_ink : (lg::SurfacePalette) -> Int64) -> Unit {
+  p.show(fn() { source_id() == "arc" || source_id() == "dia" }, at_once=true, fn(plate : view::View) -> Unit {
+    let body = fn() { source_icon_body(source_id()) }
+    let _ = plate.over_at(fn() {
+      let (span, down) = body()
+      let out = (1.0 - span) / 2.0 * size - 1.0
+      (Some(out), Some(out + down * size), Some(out), Some(out - down * size))
+    }).radius(fn() { body().0 * size * 0.225 + 1.0 }).points(false).ground(0xFFFFFFFFL)
+  })
+  source_icon_view(p, source_id, size, fallback_size~, fallback_ink~)
+}
+
+///| Dusk, in `art` (`aw` by `h`). `told`: the browser and the cat are in it; else the sky alone, for a card to stand on.
+///| `flows`: the way between them runs; `home`: what the browser held has come to the cat.
+fn import_dusk(art : view::View, aw : () -> Double, h : () -> Double, source_id : () -> String, told : () -> Bool, flows : () -> Bool, home : () -> Bool) -> Unit {
+  dusk_sky(art, aw, h)
+  dusk_stage(art, aw, h, fn(s) {
+    let _ = s.shapes(dusk_stars())
+  })
+  art.show(told, at_once=true, fn(scene : view::View) -> Unit {
+    let _ = scene.over(true).points(false)
+    dusk_stage(scene, aw, h, fn(s) {
+      let came = shell_ui::sk_follow(s, fn() { if home() { 1.0 } else { 0.0 } }, ms=900.0, instant=fn() { !home() })
+      dusk_soft(s, 232.0, 100.0, 48.0, 48.0, 20.0, lg::alpha(dusk_pale, 0.5))
+      let _ = s.box(fn(marks : view::View) -> Unit {
+        let _ = marks.over(true).points(false).lines(fn() {
+          let out : Array[paint::Line] = [
+            paint::arc_line(150.0, 352.0, 86.0, from=342.0 / 360.0 * dusk_turn, sweep=-150.0 / 360.0 * dusk_turn, width=1.0, color=lg::alpha(dusk_warm, if home() { 0.5 } else { 0.24 })),
+          ]
+          dusk_dashes(out, (232.0, 100.0), 54.0, 1.0, 5.0, 1.0, lg::alpha(dusk_pale, 0.4))
+          out
+        })
+      })
+      // (the places kept at the cat, gone as they are taken)
+      let _ = s.box(fn(slots : view::View) -> Unit {
+        let kept : Array[paint::Line] = []
+        for i in 0..<dusk_tokens.length() { dusk_dashes(kept, dusk_slot_at(i), 15.0, 2.5, 3.2, 1.25, lg::alpha(dusk_warm, 0.6)) }
+        let _ = slots.over(true).points(false).lines(kept).alpha(fn() { 1.0 - came() })
+      })
+      let _ = s.box(fn(way : view::View) -> Unit {
+        let _ = way.over(true).points(false).rects(fn() { dusk_way(if flows() { way.cycle(300.0) } else { 0.0 }) })
+      })
+      // (under the browser and the cat: what goes over passes behind them)
+      for i in 0..<dusk_tokens.length() {
+        let _ = s.box(fn(tok : view::View) -> Unit {
+          let _ = tok.over(true, edges=(Some(-15.0), Some(-15.0), None, None)).width(30.0).height(30.0).radius(15.0).center().points(false)
+          .ground(dusk_warm)
+          .offset(fn() { dusk_token_at(i, came()) })
+          let _ = shell_ui::shell_icon(tok, dusk_tokens[i], size=16.0, color_by=fn() { dusk_ink })
+        })
+      }
+      let _ = s.box(fn(from : view::View) -> Unit {
+        let _ = from.over(true, edges=(Some(206.0), Some(74.0), None, None)).width(52.0).height(52.0).center().points(false)
+        import_source_mark(from, source_id, 52.0, 36.0, fn(_) { dusk_pale })
+      })
+      dusk_soft(s, 150.0, 415.0, 92.0, 4.0, 5.0, 0x7A2A3C99L)
+      let _ = s.box(fn(cat : view::View) -> Unit {
+        let _ = cat.over(true, edges=(Some(96.0), Some(300.0), None, None)).points(false)
+        let _ = zan_logo_view(cat, 108.0).shadow((8.0, 6.0, 0x1B111980L))
+      })
+    })
+  })
+}
