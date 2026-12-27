@@ -55,7 +55,6 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
-#include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "ui/views/win/hwnd_util.h"
 #endif
 
@@ -1789,9 +1788,7 @@ void ZanOverlayWidget::EnsureWidget() {
   invar_surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1,
                                        /*clear_bg=*/1, &GetInvarVtable(),
                                        this);
-  while (invar_surface_id_ <= 0 &&
-         (ReclaimHiddenFor(loader) ||
-          (loader == ZanInvarLoader::Get() && ZanToastWidget::ReclaimOneToast()))) {
+  while (invar_surface_id_ <= 0 && ReclaimHiddenFor(loader)) {
     invar_surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1,
                                          /*clear_bg=*/1, &GetInvarVtable(),
                                          this);
@@ -1843,8 +1840,6 @@ void ZanOverlayWidget::EnsureWidget() {
   remote_cloak_fallback_timer_.Stop();
   InstallParentFocusSubclass();
 #if BUILDFLAG(IS_WIN)
-  ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
-                                          widget_.get());
   if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
     remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
         base::BindRepeating(&ZanOverlayWidget::OnWinRemoteFallback,
@@ -1897,7 +1892,6 @@ void ZanOverlayWidget::DestroyWidget() {
   }
 #if BUILDFLAG(IS_WIN)
   remote_fallback_sub_ = {};
-  ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
   UninstallParentFocusSubclass();
   widget_observations_.RemoveAllObservations();
@@ -1978,13 +1972,7 @@ void ZanOverlayWidget::SyncBounds() {
   KickVsyncPump();
 }
 
-void ZanOverlayWidget::KickVsyncPump() {
-#if BUILDFLAG(IS_WIN)
-  if (widget_ && IsShowing()) {
-    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
-  }
-#endif
-}
+void ZanOverlayWidget::KickVsyncPump() {}
 
 void ZanOverlayWidget::ApplyWindowCorners() {
 #if BUILDFLAG(IS_WIN)
@@ -2329,7 +2317,6 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
     }
 #if BUILDFLAG(IS_WIN)
     remote_fallback_sub_ = {};
-    ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
     UninstallParentFocusSubclass();
     widget_observations_.RemoveObservation(widget);

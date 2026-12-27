@@ -2,10 +2,6 @@
 
 #include "build/build_config.h"
 
-#if BUILDFLAG(IS_WIN)
-#include <windows.h>
-#endif
-
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -359,15 +355,6 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
       return false;
     }
     invar_attached_ = true;
-#if BUILDFLAG(IS_WIN)
-    const auto handle = WinNativeSurfaceHandle::FromRaw(nv);
-    if (HWND child = handle.local_hwnd(); child && ::IsWindow(child)) {
-      const LONG_PTR ex = ::GetWindowLongPtrW(child, GWL_EXSTYLE);
-      ::SetWindowLongPtrW(child, GWL_EXSTYLE,
-                          ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
-      ::EnableWindow(child, FALSE);
-    }
-#endif
   }
 
   if (!Reposition()) {

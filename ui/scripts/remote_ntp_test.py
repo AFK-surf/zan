@@ -118,34 +118,34 @@ int main() {
   ZanInvarSidebar sidebar;
   auto& page = sidebar.shell.page;
   remote.view = &remote;
-  page.SyncMount();
-  assert(!page.OwnsView());
+  // Non-remote loader is never mounted on macOS/Windows (ADR-017).
   legacy.supports = true;
   page.SyncMount();
+  assert(!page.OwnsView() && !remote.layers);
+
+  all = true;
+  page.SyncMount();
   int old = page.reply_id_;
-  assert(old >= (1 << 29) && old < (1 << 30) && !remote.layers);
+  assert(page.OwnsView() && remote.layers == 1);
+  assert(old >= (1 << 29) && old < (1 << 30));
   sidebar.Reply(old, 1, true, "a");
-  assert(legacy.replies == 1 && !remote.replies);
+  assert(remote.replies == 1 && !legacy.replies);
   sidebar.Reply(OverlayAddress::ForInstance(1), 1, true, "overlay");
-  assert(sidebar.shell.overlay_replies == 1 && !remote.replies && legacy.replies == 1);
+  assert(sidebar.shell.overlay_replies == 1 && remote.replies == 1);
   sidebar.Reply(1, 1, true, "b");
-  assert(remote.replies == 1);
+  assert(remote.replies == 2);
   page.host_->drawn = false;
   page.SyncMount();
-  assert(!page.OwnsView() && legacy.detaches == 1 && !remote.detaches && !remote.layers);
+  assert(!page.OwnsView() && remote.detaches == 1 && !remote.layers);
   page.host_->drawn = true;
   page.SyncMount();
   sidebar.Reply(old, 2, true, "late");
-  assert(page.reply_id_ != old && legacy.replies == 1 && remote.replies == 1);
-  page.Unmount();
-  all = true;
-  page.SyncMount();
-  assert(page.OwnsView() && remote.layers == 1);
+  assert(page.reply_id_ != old && remote.replies == 2);
   sidebar.Reply(page.reply_id_, 3, true, "c");
-  assert(remote.replies == 2);
+  assert(remote.replies == 3);
   page.host_->visible = false;
   page.SyncMount();
-  assert(!remote.layers && remote.detaches == 1);
+  assert(!remote.layers && remote.detaches == 2);
 }
 '''
 compile_and_run(probe, "remote_ntp", unsafe_buffer_usage=True)

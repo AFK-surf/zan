@@ -83,7 +83,7 @@ python3 ui/scripts/real_browser/multiselect.py --exe "/path/to/Zan.app" --ui ui/
 ```
 
 ```powershell
-python ui/scripts/real_browser/multiselect.py --exe "C:\Program Files\Zan\Application\chrome.exe" --ui ui/out/zan_invar_shell.dll
+python ui/scripts/real_browser/multiselect.py --exe "C:\Program Files\Zan\Application\chrome.exe" --ui ui/out/zan_remote.dll
 ```
 
 The probe opens five local pages in a fresh profile. In sidebar order it

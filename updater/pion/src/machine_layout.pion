@@ -69,7 +69,7 @@ fn machine_inspect_apps(
     let dir = path_join(root, name)
     inspect(dir, true)?
     if machine_version_dir(normalized) {
-      for file in ["chrome.exe", "zan-version.json", "chrome.dll", "zan_invar_shell.dll", "ZanLauncher.exe", "zan-updater.exe", "zan-setup-ui.exe"] {
+      for file in ["chrome.exe", "zan-version.json", "chrome.dll", "zan_remote.dll", "zan_invar_gpu.dll", "zan_invar_shell.dll", "ZanLauncher.exe", "zan-updater.exe", "zan-setup-ui.exe"] {
         inspect(path_join(dir, file), false)?
       }
     }

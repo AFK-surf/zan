@@ -6,9 +6,9 @@
 
 namespace zan {
 
-// Single source of truth for ADR-012 Windows remote GPU lifecycle, adapter LUID
-// verification, IV_DEVICE_LOST recovery, and automatic circuit-breaker fallback
-// to the legacy ADR-007 path (`zan_invar_view_win.cc`).
+// Single source of truth for ADR-012/ADR-017 Windows remote GPU lifecycle,
+// adapter LUID verification, IV_DEVICE_LOST recovery, and automatic
+// circuit-breaker fail-open to native Chromium chrome.
 // Pure C++20 header with zero Chromium dependencies.
 
 enum class WinRemoteFallbackReason {
@@ -44,22 +44,13 @@ inline constexpr const char* WinRemoteFallbackReasonName(
 
 struct WinRemoteEnvConfig {
   bool shell_enabled = true;
-  bool explicit_enable = false;
-  bool explicit_disable = false;
-  bool default_enabled = false;
-  bool local_lib_override = false;
   bool gpu_compositing_available = false;
   bool dlls_available = true;
 };
 
-// Explicit disable always takes precedence over explicit enable.
 inline constexpr WinRemoteFallbackReason EvaluateWinRemoteGate(
     const WinRemoteEnvConfig& env) {
-  if (!env.shell_enabled || env.explicit_disable)
-    return WinRemoteFallbackReason::kDisabledBySwitch;
-  if (env.local_lib_override && !env.explicit_enable)
-    return WinRemoteFallbackReason::kDisabledBySwitch;
-  if (!env.explicit_enable && !env.default_enabled)
+  if (!env.shell_enabled)
     return WinRemoteFallbackReason::kDisabledBySwitch;
   if (!env.gpu_compositing_available)
     return WinRemoteFallbackReason::kGpuCompositingUnavailable;
@@ -68,20 +59,9 @@ inline constexpr WinRemoteFallbackReason EvaluateWinRemoteGate(
   return WinRemoteFallbackReason::kNone;
 }
 
-// Single source of truth for whether early Windows startup should skip
-// prewarming the legacy `zan_invar_shell.dll`. Callers pass
-// `!IsWinGpuCompositingDisabled()` into `env.gpu_compositing_available`.
-inline constexpr bool ShouldSkipLegacyWinPrewarm(
-    const WinRemoteEnvConfig& env) {
-  return EvaluateWinRemoteGate(env) == WinRemoteFallbackReason::kNone;
-}
-
-// Log startup fallback only when shell is enabled and remote was requested
-// (explicitly or by default) without an explicit disable switch.
 inline constexpr bool ShouldLogWinRemoteStartupDisabled(
     const WinRemoteEnvConfig& env) {
-  return env.shell_enabled && (env.explicit_enable || env.default_enabled) &&
-         !env.explicit_disable;
+  return env.shell_enabled;
 }
 
 struct WinAdapterLuid {
@@ -95,12 +75,12 @@ struct WinAdapterLuid {
 enum class WinRemoteAction {
   kUseRemote = 0,
   kRebuildRemote,
-  kFallbackToLegacy,
+  kDisableRemote,
   kIgnore,
 };
 
 struct WinRemoteDecision {
-  WinRemoteAction action = WinRemoteAction::kFallbackToLegacy;
+  WinRemoteAction action = WinRemoteAction::kDisableRemote;
   uint64_t epoch = 0;
   WinRemoteFallbackReason reason = WinRemoteFallbackReason::kNone;
 
@@ -152,7 +132,7 @@ struct WinRemoteEncodeRetryState {
 
 struct WinRemotePolicyConfig {
   // Number of IV_DEVICE_LOST events within `loss_window_ms` that trips the
-  // circuit breaker and falls back to ADR-007 (`zan_invar_view_win.cc`).
+  // circuit breaker and fails open to native Chromium chrome.
   // With default 3: losses 1 and 2 recover at epoch + 1; loss 3 trips fallback.
   uint32_t max_losses_before_fallback = 3;
   // Sliding window duration (ms) for counting recent IV_DEVICE_LOST events.
@@ -179,24 +159,24 @@ class WinRemoteWinPolicy {
   WinRemoteDecision EvaluateStart(const WinRemoteEnvConfig& env,
                                   WinAdapterLuid adapter_luid) {
     if (fallen_back_) {
-      return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+      return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
     }
     const WinRemoteFallbackReason gate = EvaluateWinRemoteGate(env);
     if (gate != WinRemoteFallbackReason::kNone) {
       if (active_)
         AdvanceEpochForExitLocked();
       TripFallbackLocked(gate);
-      return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+      return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
     }
     if (!adapter_luid.IsValid()) {
       if (active_)
         AdvanceEpochForExitLocked();
       TripFallbackLocked(WinRemoteFallbackReason::kInvalidAdapterLuid);
-      return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+      return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
     }
     if (active_ && bound_luid_.IsValid() && bound_luid_ != adapter_luid) {
       if (!AdvanceEpochForContinueLocked()) {
-        return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+        return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
       }
       bound_luid_ = adapter_luid;
       consecutive_presents_ = 0;
@@ -215,7 +195,7 @@ class WinRemoteWinPolicy {
   // frames are never submitted cross-adapter; an invalid LUID trips fallback.
   WinRemoteDecision OnAdapterLuid(WinAdapterLuid luid) {
     if (fallen_back_) {
-      return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+      return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
     }
     if (!active_) {
       return {WinRemoteAction::kIgnore, epoch_, WinRemoteFallbackReason::kNone};
@@ -223,14 +203,14 @@ class WinRemoteWinPolicy {
     if (!luid.IsValid()) {
       AdvanceEpochForExitLocked();
       TripFallbackLocked(WinRemoteFallbackReason::kInvalidAdapterLuid);
-      return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+      return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
     }
     if (bound_luid_ == luid) {
       return {WinRemoteAction::kUseRemote, epoch_,
               WinRemoteFallbackReason::kNone};
     }
     if (!AdvanceEpochForContinueLocked()) {
-      return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+      return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
     }
     bound_luid_ = luid;
     consecutive_presents_ = 0;
@@ -242,17 +222,17 @@ class WinRemoteWinPolicy {
   // Ignored with zero state mutation until EvaluateStart() activates remote
   // mode. Advances `epoch` so any lease from the lost device is invalidated.
   // Recovers with `kRebuildRemote` while recent losses remain below threshold;
-  // otherwise trips permanent fallback to ADR-007.
+  // otherwise trips permanent fail-open to native Chromium chrome.
   WinRemoteDecision OnDeviceLost(int64_t now_ms) {
     if (fallen_back_) {
-      return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+      return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
     }
     if (!active_) {
       return {WinRemoteAction::kIgnore, epoch_, WinRemoteFallbackReason::kNone};
     }
     consecutive_presents_ = 0;
     if (!AdvanceEpochForContinueLocked()) {
-      return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+      return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
     }
     if (!has_max_loss_ts_ || now_ms > max_loss_ts_ms_) {
       max_loss_ts_ms_ = now_ms;
@@ -263,7 +243,7 @@ class WinRemoteWinPolicy {
     if (config_.max_losses_before_fallback == 0 ||
         loss_timestamps_ms_.size() >= config_.max_losses_before_fallback) {
       TripFallbackLocked(WinRemoteFallbackReason::kDeviceLostBudgetExceeded);
-      return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+      return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
     }
     if (total_recoveries_ < UINT32_MAX)
       ++total_recoveries_;
@@ -298,7 +278,7 @@ class WinRemoteWinPolicy {
 
   WinRemoteDecision TripPermanentFailure(WinRemoteFallbackReason reason) {
     if (fallen_back_) {
-      return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+      return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
     }
     AdvanceEpochForExitLocked();
     const WinRemoteFallbackReason effective =
@@ -306,7 +286,7 @@ class WinRemoteWinPolicy {
             ? WinRemoteFallbackReason::kPermanentHostFailure
             : reason;
     TripFallbackLocked(effective);
-    return {WinRemoteAction::kFallbackToLegacy, epoch_, fallback_reason_};
+    return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
   }
 
   uint64_t epoch() const { return epoch_; }

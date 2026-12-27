@@ -55,7 +55,6 @@
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #if BUILDFLAG(IS_WIN)
-#include "chrome/browser/ui/zan/zan_invar_texture_view_win.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "ui/views/win/hwnd_util.h"
 #endif
@@ -131,34 +130,17 @@ ZanShellView::ZanShellView(
 
   invar_host_ = AddChildView(std::make_unique<views::NativeViewHost>());
 #if BUILDFLAG(IS_WIN)
-  auto* sidebar_loader = ZanInvarLoader::ForSidebar();
-  const bool use_remote_sidebar =
-      sidebar_loader == ZanInvarLoader::RemoteIfLoaded();
-  if (use_remote_sidebar) {
+  if (ZanInvarLoader::ForSidebar() == ZanInvarLoader::RemoteIfLoaded()) {
     win_remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
         base::BindRepeating(&ZanShellView::OnWinRemoteFallback,
                             weak_factory_.GetWeakPtr()));
-  } else {
-    EnsureWinTextureView();
   }
 #endif
   auto anchor = std::make_unique<views::View>();
   anchor->SetCanProcessEventsWithinSubtree(false);
   anchor->SetBounds(0, 0, 28, 28);
   extension_popup_anchor_ = AddChildView(std::move(anchor));
-#if BUILDFLAG(IS_WIN)
-  if (ZanInvarLoader::ForSidebar()->ShouldDeferStartupInit()) {
-    deferred_invar_init_pending_ = true;
-    ZanInvarSidebar::ApplyInitialWindowPreferences(browser_);
-    ZanInvarLoader::ForSidebar()->WaitForPrewarmThenRun(
-        base::BindOnce(&ZanShellView::CompleteDeferredInvarInit,
-                       weak_factory_.GetWeakPtr()));
-  } else {
-    InitInvarSidebar();
-  }
-#else
   InitInvarSidebar();
-#endif
 }
 
 void ZanShellView::InitInvarSidebar() {
@@ -203,13 +185,6 @@ void ZanShellView::InitInvarSidebar() {
           base::Unretained(this)),
       base::BindRepeating(
           [](base::WeakPtr<ZanShellView> self, bool mounted) {
-#if BUILDFLAG(IS_WIN)
-            // Switch before the first native page frame and switch back
-            // on detach, even when the sidebar receives no new layout.
-            if (self) {
-              self->SyncWinFlyoutTextureHost();
-            }
-#endif
             if (mounted && self && self->invar_sidebar_) {
               self->invar_sidebar_->PushSnapshotToEmptyNtp();
             }
@@ -219,42 +194,6 @@ void ZanShellView::InitInvarSidebar() {
     empty_ntp_->BindMultiContentsView(multi_contents_view_);
   }
 }
-
-#if BUILDFLAG(IS_WIN)
-void ZanShellView::CompleteDeferredInvarInit() {
-  if (!deferred_invar_init_pending_) {
-    return;
-  }
-  deferred_invar_init_pending_ = false;
-  InitInvarSidebar();
-  if (GetWidget()) {
-    AttachSidebarToWidget();
-    if (invar_sidebar_) {
-      invar_sidebar_->SetFlyoutCornerRadii(flyout_top_corner_radius_dip_,
-                                           flyout_bottom_corner_radius_dip_);
-      SyncInsets();
-      invar_sidebar_->OnHostBoundsChanged();
-      ScheduleThemeBoundsNotification();
-    }
-    SyncWinFlyoutTextureHost();
-    RefreshTopToolbar(browser_);
-    if (pending_auto_welcome_) {
-      pending_auto_welcome_ = false;
-      if (overlay_ && invar_sidebar_) {
-        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-            FROM_HERE, base::BindOnce(&ZanShellView::ShowWelcome,
-                                      weak_factory_.GetWeakPtr(),
-                                      /*mark_seen=*/true));
-      } else {
-        ClearPreWelcomeUnseen();
-      }
-    }
-  } else {
-    pending_auto_welcome_ = false;
-    ClearPreWelcomeUnseen();
-  }
-}
-#endif
 
 ZanShellView::~ZanShellView() {
   content_window_drag_.reset();
@@ -274,9 +213,6 @@ ZanShellView::~ZanShellView() {
   }
   invar_sidebar_.reset();
   extension_popup_anchor_ = nullptr;
-#if BUILDFLAG(IS_WIN)
-  invar_texture_view_ = nullptr;
-#endif
   invar_host_ = nullptr;
   if (shortcut_token_ != 0 && browser_) {
     UnregisterShortcutHandler(browser_, shortcut_token_);
@@ -450,28 +386,12 @@ void ZanShellView::OnCopyCurrentUrlVerified(std::u16string expected,
 bool ZanShellView::ShowCommandOverlay(const std::string& intent,
                                       const std::string& scope,
                                       const std::string& initial_query) {
-#if BUILDFLAG(IS_WIN)
-  if (deferred_invar_init_pending_) {
-    CompleteDeferredInvarInit();
-  }
-#endif
   if (intent == "welcome") {
     return overlay_ && overlay_->ShowWelcome();
   }
   if (intent == "settings" || intent == "command")
     ZanInvarLoader::Get()->MarkAction(intent == "settings" ? 6 : 7);
   return overlay_ && overlay_->ShowFromHost(intent, scope, initial_query);
-}
-
-PopupSurface ZanShellView::FlyoutTextureSurface() const {
-#if BUILDFLAG(IS_WIN)
-  if (IsUsingTextureHost() && invar_texture_view_ &&
-      invar_texture_view_->is_attached()) {
-    return {invar_texture_view_->surface_id(),
-            invar_texture_view_->surface_epoch()};
-  }
-#endif
-  return {};
 }
 
 bool ZanShellView::IsOverlayShowing() const {
@@ -507,198 +427,28 @@ void ZanShellView::NotifyOverlaySnapshotUpdated(
 }
 
 #if BUILDFLAG(IS_WIN)
-void ZanShellView::EnsureWinTextureView() {
-  if (invar_texture_view_ || !IsInvarUiEnabled()) {
-    return;
-  }
-  invar_texture_view_ =
-      AddChildView(std::make_unique<ZanInvarTextureViewWin>("sidebar"));
-  invar_texture_view_->SetVisible(false);
-  invar_texture_view_->SetInteractive(true);
-  invar_texture_view_->SetInvokeJsonCallback(base::BindRepeating(
-      &ZanShellView::OnWinFlyoutTextureInvokeJson, weak_factory_.GetWeakPtr()));
-  invar_texture_view_->SetDragRectsCallback(base::BindRepeating(
-      &ZanShellView::OnWinFlyoutTextureDragRects, weak_factory_.GetWeakPtr()));
-  invar_texture_view_->SetUnhandledKeyCallback(base::BindRepeating(
-      [](base::WeakPtr<ZanShellView> self, uint32_t key,
-         uint32_t mods) -> bool {
-        return self ? self->OnWinFlyoutTextureUnhandledKey(key, mods) : false;
-      },
-      weak_factory_.GetWeakPtr()));
-  invar_texture_view_->SetHaltedCallback(base::BindRepeating(
-      &ZanShellView::OnWinFlyoutTextureHalted, weak_factory_.GetWeakPtr()));
-  invar_texture_view_->SetFrameStateCallback(base::BindRepeating(
-      &ZanShellView::OnWinFlyoutTextureFrameStateChanged,
-      weak_factory_.GetWeakPtr()));
-}
-
 void ZanShellView::OnWinRemoteFallback() {
   win_remote_fallback_sub_ = {};
-  if (IsInvarUiEnabled()) {
-    EnsureWinTextureView();
-    if (invar_texture_view_) {
-      invar_texture_view_->SetBoundsRect(GetContentsBounds());
-      if (GetWidget()) {
-        invar_texture_view_->SetBlurCallback(base::BindRepeating(
-            &ZanShellView::DismissSidebarInlinePopovers,
-            weak_factory_.GetWeakPtr()));
-      }
-    }
-  }
-  if (invar_sidebar_) {
-    if (!invar_sidebar_->ReattachLocalAfterRemoteFallback()) {
-      if (overlay_) {
-        overlay_->SetInvarSidebar(nullptr);
-      }
-      if (mru_switcher_) {
-        mru_switcher_->SetInvarSidebar(nullptr);
-      }
-      invar_sidebar_.reset();
-      if (shortcut_token_ != 0 && browser_) {
-        UnregisterShortcutHandler(browser_, shortcut_token_);
-        shortcut_token_ = 0;
-      }
-      if (toast_handler_token_ != 0 && browser_) {
-        UnregisterToastHandler(browser_, toast_handler_token_);
-        toast_handler_token_ = 0;
-      }
-      needs_fallback_toolbar_ = true;
-      SetTopToolbarVisible(browser_, true);
-      return;
-    }
-    SyncInsets();
-    SyncWinFlyoutTextureHost();
-    invar_sidebar_->OnHostBoundsChanged();
-    invar_sidebar_->PushSnapshot();
-  }
-  RefreshTopToolbar(browser_);
-}
-
-bool ZanShellView::IsEmptyNtpShowingLegacyHwnd() const {
-  return empty_ntp_ && empty_ntp_->IsShowingLegacyHwnd();
-}
-
-void ZanShellView::OnSidebarSnapshotEncoded(const std::string& encoded_json) {
-  if (invar_texture_view_) {
-    invar_texture_view_->PushSnapshot(encoded_json);
-  }
-}
-
-void ZanShellView::OnSidebarTransientSnapshotEncoded(
-    const std::string& encoded_json) {
-  if (invar_texture_view_) {
-    invar_texture_view_->PushTransientSnapshot(encoded_json);
-  }
-}
-
-void ZanShellView::OnWinFlyoutTextureHalted() {
-  win_flyout_texture_fallback_ = true;
-  auto weak = weak_factory_.GetWeakPtr();
+  ClearPreWelcomeUnseen();
   if (overlay_) {
-    overlay_->DismissPopup();
+    overlay_->SetInvarSidebar(nullptr);
   }
-  if (!weak) {
-    return;
+  if (mru_switcher_) {
+    mru_switcher_->SetInvarSidebar(nullptr);
   }
-  if (invar_texture_view_) {
-    invar_texture_view_->Detach();
+  empty_ntp_.reset();
+  invar_sidebar_.reset();
+  if (shortcut_token_ != 0 && browser_) {
+    UnregisterShortcutHandler(browser_, shortcut_token_);
+    shortcut_token_ = 0;
   }
-  SyncWinFlyoutTextureHost();
-}
-
-void ZanShellView::OnWinFlyoutTextureFrameStateChanged() {
-  SyncWinFlyoutTextureHost();
-}
-
-void ZanShellView::OnWinFlyoutTextureInvokeJson(uint64_t req_id,
-                                                int32_t surface_id,
-                                                const std::string& method,
-                                                const std::string& params_json) {
-  if (invar_sidebar_) {
-    invar_sidebar_->HandleTextureInvokeJson(req_id, surface_id, method,
-                                            params_json);
+  if (toast_handler_token_ != 0 && browser_) {
+    UnregisterToastHandler(browser_, toast_handler_token_);
+    toast_handler_token_ = 0;
   }
-}
-
-void ZanShellView::OnWinFlyoutTextureDragRects(const ZanInvarRect* rects,
-                                               uint32_t count) {
-  if (invar_sidebar_) {
-    invar_sidebar_->HandleTextureSetDragRects(rects, count);
-  }
-}
-
-bool ZanShellView::OnWinFlyoutTextureUnhandledKey(uint32_t key_code,
-                                                  uint32_t mods) {
-  return invar_sidebar_ && invar_sidebar_->HandleUnhandledKey(key_code, mods);
-}
-
-void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {
-  if (!invar_texture_view_ ||
-      ZanInvarLoader::ForSidebar() == ZanInvarLoader::RemoteIfLoaded()) {
-    return;
-  }
-  const PopupSurface prev_surface =
-      invar_sidebar_ ? invar_sidebar_->CurrentPopupOrigin().surface
-                     : PopupSurface{};
-  const gfx::Rect content_bounds = GetContentsBounds();
-  auto compute_plan = [&]() {
-    return ResolveFlyoutTexturePresentation(
-        IsInvarUiEnabled(), flyout_layout_active_,
-        !content_bounds.IsEmpty(), invar_texture_view_->is_attached(),
-        win_flyout_texture_fallback_, flyout_top_corner_radius_dip_,
-        flyout_bottom_corner_radius_dip_, kZanFlyoutMinCornerRadiusDip,
-        invar_texture_view_->has_committed_frame(),
-        invar_texture_view_->is_recovering(), IsEmptyNtpShowingLegacyHwnd(),
-        /*allow_docked_texture=*/true,
-        ZanInvarLoader::Get()->HasTextureTextInputSupport(),
-        docking_flyout_active_);
-  };
-  FlyoutTexturePresentationPlan plan = compute_plan();
-  if (plan.should_attach_texture && invar_sidebar_ && GetWidget()) {
-    invar_texture_view_->SetBoundsRect(content_bounds);
-    if (!invar_texture_view_->AttachIfSupported()) {
-      win_flyout_texture_fallback_ = true;
-      invar_texture_view_->Detach();
-    }
-    plan = compute_plan();
-  }
-  invar_texture_view_->SetCornerRadii(plan.card_top_radius_dip,
-                                      plan.card_bottom_radius_dip);
-  const bool next_texture_active =
-      plan.show_texture_view && !plan.show_legacy_host;
-  const PopupSurface next_texture_surface =
-      (next_texture_active && invar_texture_view_->is_attached())
-          ? PopupSurface{invar_texture_view_->surface_id(),
-                         invar_texture_view_->surface_epoch()}
-          : PopupSurface{};
-  const PopupSurface next_surface =
-      invar_sidebar_
-          ? ResolveActivePopupSurface(next_texture_active, next_texture_surface,
-                                      invar_sidebar_->LegacyPopupSurface())
-          : PopupSurface{};
-  if (overlay_ && invar_sidebar_ &&
-      ShouldDismissPopupOnSurfaceChange(prev_surface, next_surface)) {
-    auto weak = weak_factory_.GetWeakPtr();
-    overlay_->DismissPopup();
-    if (!weak) {
-      return;
-    }
-  }
-  win_flyout_texture_active_ = next_texture_active;
-  if (invar_texture_view_->GetVisible() != plan.show_texture_view) {
-    invar_texture_view_->SetVisible(plan.show_texture_view);
-  }
-  if (invar_host_ && invar_host_->GetVisible() != plan.show_legacy_host) {
-    invar_host_->SetVisible(plan.show_legacy_host);
-    if (invar_sidebar_) {
-      invar_sidebar_->OnHostBoundsChanged();
-    }
-  }
-  if (shadow) {
-    shadow->SetShadowCornerRadii(gfx::RoundedCornersF(
-        plan.shadow_top_radius_dip, plan.shadow_top_radius_dip,
-        plan.shadow_bottom_radius_dip, plan.shadow_bottom_radius_dip));
-  }
+  needs_fallback_toolbar_ = true;
+  SetTopToolbarVisible(browser_, true);
+  RefreshTopToolbar(browser_);
 }
 #endif
 
@@ -825,9 +575,6 @@ void ZanShellView::SetDockingFlyoutActive(bool active,
       SetFlyoutCornerRadii(0, 0, shadow);
       UpdateFlyoutShadowClip(shadow);
     }
-#if BUILDFLAG(IS_WIN)
-    SyncWinFlyoutTextureHost(shadow);
-#endif
     // Publish before sizing the native child so the sidebar keeps an opaque
     // backdrop while docking_flyout slides over the page and restores
     // translucency as soon as the dock settles.
@@ -1071,9 +818,6 @@ void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
     } else if (active) {
       SetFlyoutCornerRadii(0, 0, shadow);
     }
-#if BUILDFLAG(IS_WIN)
-    SyncWinFlyoutTextureHost(shadow);
-#endif
     // Publish the card state in this layout pass before sizing its native child.
     if (invar_sidebar_) {
       invar_sidebar_->HideDownloadDock();
@@ -1099,9 +843,6 @@ void ZanShellView::SetFlyoutCornerRadii(int top_radius_dip,
 #endif
   if (flyout_top_corner_radius_dip_ == radii.top &&
       flyout_bottom_corner_radius_dip_ == radii.bottom) {
-#if BUILDFLAG(IS_WIN)
-    SyncWinFlyoutTextureHost(shadow);
-#endif
     return;
   }
   flyout_top_corner_radius_dip_ = radii.top;
@@ -1109,9 +850,6 @@ void ZanShellView::SetFlyoutCornerRadii(int top_radius_dip,
   if (invar_sidebar_) {
     invar_sidebar_->SetFlyoutCornerRadii(radii.top, radii.bottom);
   }
-#if BUILDFLAG(IS_WIN)
-  SyncWinFlyoutTextureHost(shadow);
-#endif
 }
 
 bool ZanShellView::IsPointInDraggableRegion(
@@ -1146,12 +884,6 @@ void ZanShellView::Layout(PassKey) {
   if (invar_host_) {
     invar_host_->SetBoundsRect(GetContentsBounds());
   }
-#if BUILDFLAG(IS_WIN)
-  if (invar_texture_view_) {
-    invar_texture_view_->SetBoundsRect(GetContentsBounds());
-    SyncWinFlyoutTextureHost();
-  }
-#endif
   if (invar_sidebar_) {
     invar_sidebar_->OnHostBoundsChanged();
   }
@@ -1340,11 +1072,6 @@ void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
   if (active && !welcome_considered_) {
     welcome_considered_ = true;
     if (ShouldAutoShowOnboardingNow()) {
-#if BUILDFLAG(IS_WIN)
-      if (deferred_invar_init_pending_) {
-        pending_auto_welcome_ = true;
-      } else
-#endif
       if (overlay_) {
         base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
             FROM_HERE, base::BindOnce(&ZanShellView::ShowWelcome,
@@ -1374,10 +1101,6 @@ void ZanShellView::ResetSidebarObservation() {
   sidebar_transient_open_ = false;
   sidebar_press_monitor_.reset();
   widget_observation_.Reset();
-#if BUILDFLAG(IS_WIN)
-  if (invar_texture_view_)
-    invar_texture_view_->SetBlurCallback({});
-#endif
 }
 
 void ZanShellView::OnWidgetShowStateChanged(views::Widget*) {
@@ -1425,13 +1148,6 @@ void ZanShellView::VisibilityChanged(views::View* /*starting_from*/,
 void ZanShellView::AddedToWidget() {
   views::View::AddedToWidget();
   widget_observation_.Observe(GetWidget());
-#if BUILDFLAG(IS_WIN)
-  if (invar_texture_view_) {
-    invar_texture_view_->SetBlurCallback(base::BindRepeating(
-        &ZanShellView::DismissSidebarInlinePopovers,
-        weak_factory_.GetWeakPtr()));
-  }
-#endif
   content_window_drag_ = CreateContentWindowDragController(
       this, browser_, GetWidget(), multi_contents_view_);
   root_view_observation_.Reset();
@@ -1444,8 +1160,8 @@ void ZanShellView::AddedToWidget() {
 #if BUILDFLAG(IS_WIN)
   // Hide the empty browser window before its initial show when cold-start
   // onboarding will play, so the browser only appears after onboarding ends.
-  // Bounded by kPreWelcomeUnseenLimit so missed activation, stalled prewarm,
-  // or secondary restored windows fail open and never stay invisible.
+  // Bounded by kPreWelcomeUnseenLimit so missed activation or secondary
+  // restored windows fail open and never stay invisible.
   if (!welcome_considered_ && ShouldAutoShowOnboardingNow()) {
     if (views::Widget* target = PreWelcomeTargetWidget();
         target && !target->IsVisible() && !target->IsFullscreen()) {
@@ -1456,7 +1172,6 @@ void ZanShellView::AddedToWidget() {
           &ZanShellView::ClearPreWelcomeUnseen);
     }
   }
-  SyncWinFlyoutTextureHost();
 #endif
 }
 
@@ -1508,16 +1223,6 @@ void ZanShellView::RemovedFromWidget() {
   has_sidebar_origin_ = false;
   heartbeat_.reset();
   content_window_drag_.reset();
-#if BUILDFLAG(IS_WIN)
-  win_flyout_texture_active_ = false;
-  if (invar_texture_view_) {
-    invar_texture_view_->Detach();
-    invar_texture_view_->SetVisible(false);
-  }
-  if (invar_host_) {
-    invar_host_->SetVisible(true);
-  }
-#endif
   if (toast_) {
     toast_->Dismiss();
   }
@@ -1567,22 +1272,12 @@ void ZanShellView::SyncInsets() {
   if (invar_sidebar_) {
     invar_sidebar_->SetInsets(/*top_inset=*/0, leading);
   }
-#if BUILDFLAG(IS_WIN)
-  if (invar_texture_view_) {
-    invar_texture_view_->SetInsets(/*top_inset=*/0, leading);
-  }
-#endif
 }
 
 bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   if (!browser_) {
     return false;
   }
-#if BUILDFLAG(IS_WIN)
-  if (deferred_invar_init_pending_) {
-    CompleteDeferredInvarInit();
-  }
-#endif
   if (const int space = SpaceIndexFromShortcutAction(action); space >= 0) {
     return invar_sidebar_ && invar_sidebar_->HandleSelectSpaceShortcut(space);
   }
@@ -1674,22 +1369,6 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
         overlay_->Hide();
       }
       invar_sidebar_->ToggleAppMenuFromShortcut();
-#if BUILDFLAG(IS_WIN)
-      // (a sidebar drawn through the texture host takes the keys there)
-      if (IsUsingTextureHost() && invar_texture_view_) {
-        // A Route D member is a WS_CHILD of this window that may hold the
-        // Win32 keyboard focus: hand it back to this window's HWND first,
-        // with the same native focus helper the legacy sidebar child uses,
-        // so the texture view's Views focus has the keys behind it.
-        auto* mgr = ZanWindowGroupManager::GetInstance();
-        ZanWindowGroup* group = mgr ? mgr->GetGroupForHost(browser_) : nullptr;
-        if (group && group->GetActiveMemberWidget() && GetWidget()) {
-          FocusInvarNativeViewPlatform(
-              nullptr, views::HWNDForWidget(GetWidget()->GetTopLevelWidget()));
-        }
-        invar_texture_view_->RequestFocus();
-      }
-#endif
     }
     return true;
   }
@@ -1747,19 +1426,13 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
 bool ZanShellView::ShouldKeepFlyoutOpenForFocus(
     const views::View* focused_view) const {
 #if BUILDFLAG(IS_WIN)
-  const bool is_texture =
-      invar_texture_view_ && focused_view == invar_texture_view_;
-  const bool is_remote = !is_texture && IsWinRemoteInputView(focused_view);
-  const bool is_win_invar = is_texture || is_remote;
+  const bool is_remote = IsWinRemoteInputView(focused_view);
   const bool has_active_text =
-      (is_texture &&
-       (invar_texture_view_->GetTextInputType() != ui::TEXT_INPUT_TYPE_NONE ||
-        invar_texture_view_->HasCompositionText())) ||
-      (is_remote && WinRemoteInputViewHasActiveTextInput(focused_view));
+      is_remote && WinRemoteInputViewHasActiveTextInput(focused_view);
   const bool transient_open =
       HasOpenSidebarTransientPopover() || (overlay_ && overlay_->IsShowing());
   return ShouldKeepFlyoutOpenForFocusedView(/*region_contains_focus=*/true,
-                                            is_win_invar, has_active_text,
+                                            is_remote, has_active_text,
                                             transient_open);
 #else
   (void)focused_view;
@@ -1810,13 +1483,8 @@ void ZanShellView::ReleaseFlyoutPassiveFocus() {
   views::FocusManager* focus = GetFocusManager();
   const views::View* focused = focus ? focus->GetFocusedView() : nullptr;
   const bool focused_invar =
-      (invar_texture_view_ && invar_texture_view_->HasFocus()) ||
-      (focused && IsWinRemoteInputView(focused) && Contains(focused));
-  const views::View* target =
-      (invar_texture_view_ && invar_texture_view_->HasFocus())
-          ? static_cast<const views::View*>(invar_texture_view_)
-          : focused;
-  if (!focused_invar || ShouldKeepFlyoutOpenForFocus(target)) {
+      focused && IsWinRemoteInputView(focused) && Contains(focused);
+  if (!focused_invar || ShouldKeepFlyoutOpenForFocus(focused)) {
     return;
   }
   const uint64_t generation = ++flyout_focus_release_gen_;
@@ -1838,14 +1506,9 @@ void ZanShellView::CompleteReleaseFlyoutPassiveFocus(uint64_t generation) {
   views::FocusManager* focus = GetFocusManager();
   const views::View* focused = focus ? focus->GetFocusedView() : nullptr;
   const bool focused_invar =
-      (invar_texture_view_ && invar_texture_view_->HasFocus()) ||
-      (focused && IsWinRemoteInputView(focused) && Contains(focused));
-  const views::View* target =
-      (invar_texture_view_ && invar_texture_view_->HasFocus())
-          ? static_cast<const views::View*>(invar_texture_view_)
-          : focused;
+      focused && IsWinRemoteInputView(focused) && Contains(focused);
   if (pinned_windowed || !GetWidget() || GetWidget()->IsClosed() ||
-      !focused_invar || ShouldKeepFlyoutOpenForFocus(target)) {
+      !focused_invar || ShouldKeepFlyoutOpenForFocus(focused)) {
     return;
   }
   if (!focus) {

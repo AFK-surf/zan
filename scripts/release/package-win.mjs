@@ -4,7 +4,7 @@
  *
  * Downloads the pinned win32-x64 Chromium host from engine-manifest.json (SHA-256 verified,
  * staged on the same volume as .engine/ to avoid cross-drive renameSync failures on Windows),
- * places `zan_invar_shell.dll` and, when included, the remote UI and GPU replay DLLs beside `chrome.exe`, writes
+ * places `zan_remote.dll` and `zan_invar_gpu.dll` beside `chrome.exe`, writes
  * windowless Launch Zan.vbs & zan.cmd launchers with dedicated `%LOCALAPPDATA%\Zan\User Data`,
  * produces `Zan-<version>-win32-x64.zip`, and builds `Zan-Setup-<version>-win32-x64.exe`
  * (the per-machine ZANSFX02 native GPU installer).
@@ -15,8 +15,8 @@
  *
  * Usage:
  *   node scripts/release/package-win.mjs [--version X.Y.Z] [--out-dir dist/win32-x64]
- *     [--invar-lib ui/out/zan_invar_shell.dll] [--sfx-ui <exe>]
- *     [--remote-lib <path>] [--invar-gpu-lib <path>]
+ *     [--remote-lib ui/out/zan_remote.dll] [--invar-gpu-lib ui/out/zan_invar_gpu.dll]
+ *     [--sfx-ui <exe>]
  *     [--skip-build] [--skip-installer] [--require-signing | --skip-signing]
  */
 import crypto from "node:crypto";
@@ -52,10 +52,6 @@ if (!SEMVER_RE.test(rawVersion)) {
 }
 const version = rawVersion;
 const outDir = path.resolve(rootDir, readFlag("--out-dir", "dist/win32-x64"));
-const invarLibPath = path.resolve(
-  rootDir,
-  readFlag("--invar-lib", process.env.ZAN_INVAR_LIB || "ui/out/zan_invar_shell.dll"),
-);
 const remoteLibArg = readFlag("--remote-lib", process.env.ZAN_REMOTE_LIB || "");
 const invarGpuLibArg = readFlag("--invar-gpu-lib", process.env.ZAN_INVAR_GPU_LIB || "");
 const remoteLibPath = path.resolve(rootDir, remoteLibArg || "ui/out/zan_remote.dll");
@@ -177,38 +173,29 @@ async function ensureWinHostCache() {
   return cacheDir;
 }
 
-// 1. Build Pion + Invar native GPU UI DLL unless --skip-build
+// 1. Build Pion + Invar Windows Remote GPU UI DLLs unless --skip-build
 if (!skipBuild) {
   if (process.platform !== "win32") {
     throw new Error(
-      `Cannot build Windows x64 zan_invar_shell.dll on ${process.platform}; pass --skip-build --invar-lib <path/to/zan_invar_shell.dll>.`,
+      `Cannot build Windows x64 Remote GPU DLLs on ${process.platform}; pass --skip-build --remote-lib <path/to/zan_remote.dll> --invar-gpu-lib <path/to/zan_invar_gpu.dll>.`,
     );
   }
-  console.log(`Building native GPU UI DLL (${invarLibPath}) ...`);
-  fs.mkdirSync(path.dirname(invarLibPath), { recursive: true });
-  const pionc = process.env.PIONC || "pionc";
+  fs.mkdirSync(path.dirname(remoteLibPath), { recursive: true });
+  fs.mkdirSync(path.dirname(invarGpuLibPath), { recursive: true });
   // `{ std = true }` dependencies resolve in `$PION_SRC/std`: the std/ fetch-deps.sh pins in ui/deps/pion unless set
   // (as verify-native-ui.sh does).
   const env = { ...process.env };
   if (!env.PION_SRC && fs.existsSync(path.join(rootDir, "ui/deps/pion/std/os/pion.toml"))) {
     env.PION_SRC = path.join(rootDir, "ui/deps/pion");
   }
-  run(pionc, ["build", "--no-main", "--emit-cdylib", invarLibPath, "ui/packages/zan_shell"], { cwd: rootDir, env });
   const py = process.env.PYTHON || "python";
   console.log(`Building Windows remote UI DLL (${remoteLibPath}) ...`);
   run(py, [path.join(rootDir, "ui/scripts/build-win-remote.py"), "--out", remoteLibPath], { cwd: rootDir, env });
   console.log(`Building Windows D3D11 replay DLL (${invarGpuLibPath}) ...`);
   run(py, [path.join(rootDir, "ui/scripts/build-win-gpu.py"), "--out", invarGpuLibPath], { cwd: rootDir, env });
 }
-assertNativeInvarLib(invarLibPath, "win32");
-const includeRemoteDlls =
-  !skipBuild ||
-  Boolean(remoteLibArg || invarGpuLibArg) ||
-  (fs.existsSync(remoteLibPath) && fs.existsSync(invarGpuLibPath));
-if (includeRemoteDlls) {
-  assertNativeInvarLib(remoteLibPath, "win32");
-  assertNativeInvarLib(invarGpuLibPath, "win32");
-}
+assertNativeInvarLib(remoteLibPath, "win32");
+assertNativeInvarLib(invarGpuLibPath, "win32");
 
 if (!skipInstaller) {
   if (!fs.existsSync(sfxUiPath)) {
@@ -256,11 +243,9 @@ try {
   console.log("Staging Windows payload ...");
   copyTree(chromeRoot, payloadDir);
   fs.rmSync(path.join(payloadDir, "zan-shell"), { recursive: true, force: true });
-  fs.copyFileSync(invarLibPath, path.join(payloadDir, "zan_invar_shell.dll"));
-  if (includeRemoteDlls) {
-    fs.copyFileSync(remoteLibPath, path.join(payloadDir, "zan_remote.dll"));
-    fs.copyFileSync(invarGpuLibPath, path.join(payloadDir, "zan_invar_gpu.dll"));
-  }
+  fs.rmSync(path.join(payloadDir, "zan_invar_shell.dll"), { force: true });
+  fs.copyFileSync(remoteLibPath, path.join(payloadDir, "zan_remote.dll"));
+  fs.copyFileSync(invarGpuLibPath, path.join(payloadDir, "zan_invar_gpu.dll"));
   const versionMeta = buildZanVersionMetadata({
     version,
     engineVersion: resolvedEngineVersion,

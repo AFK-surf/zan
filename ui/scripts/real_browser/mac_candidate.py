@@ -8,25 +8,20 @@ import subprocess
 import sys
 import tempfile
 
-# The last pinned 0.5.3 engine predates the remote API. Drop with the AppKit fixture.
-LOCAL_PIN = "a8ba3cba20c5ccdc6aa45d55867239086ca11ee8d05ae574da564d4937c9ce6d"
 LOCAL = "libzan_invar_shell.dylib"
 REMOTE = "libzan_remote.dylib"
 GPU = "libzan_invar_gpu.dylib"
 
 
 def libraries():
-    manifest = json.loads(Path("engine-manifest.json").read_text())
-    return (LOCAL,) if manifest["artifacts"]["darwin-arm64"]["sha256"] == LOCAL_PIN else (REMOTE, GPU)
+    return (REMOTE, GPU)
 
 
 def packaged(exe):
     siblings = exe.parents[1]
     remote = siblings / "Frameworks" / REMOTE
     legacy = siblings / "Resources" / LOCAL
-    if legacy.is_file() and not remote.exists() and libraries() == (LOCAL,):
-        return legacy
-    if legacy.exists() or not (remote.parent / GPU).is_file():
+    if legacy.exists() or not remote.is_file() or not (remote.parent / GPU).is_file():
         raise RuntimeError("Expected only the remote and GPU libraries in the macOS bundle")
     return remote
 
@@ -71,8 +66,6 @@ def install_libraries(copy, lib):
 def swap_libraries(browser_exe, lib):
     if sys.platform != "darwin" or lib is None:
         return lib
-    if lib.name == LOCAL and libraries() == (LOCAL,):
-        return lib
     if lib.name != REMOTE:
         raise RuntimeError("Expected a remote macOS UI candidate")
     app = browser_exe.parents[2]
@@ -91,9 +84,6 @@ def swap_libraries(browser_exe, lib):
 @contextmanager
 def candidate(exe, lib):
     if sys.platform != "darwin" or lib is None:
-        yield exe, lib
-        return
-    if lib.name == LOCAL and libraries() == (LOCAL,):
         yield exe, lib
         return
     if lib.name != REMOTE:

@@ -220,7 +220,7 @@ test("the PE scan tells signed from unsigned files and leaves everything else ou
 test("signing a tree signs only the unsigned files in one Jsign run, then verifies every PE file including the vendor-signed ones", () =>
   withTmp(async (tmp) => {
     const chromeExe = writePe(path.join(tmp, "chrome.exe"));
-    const shellDll = writePe(path.join(tmp, "zan_invar_shell.dll"));
+    const shellDll = writePe(path.join(tmp, "zan_remote.dll"));
     const vendorDll = writePe(path.join(tmp, "d3dcompiler_47.dll"), { signed: true });
     const vendorBytes = fs.readFileSync(vendorDll);
     const tools = fakeTools();
@@ -547,7 +547,7 @@ test("package-win.mjs signs the payload before hashing and packing it, and Setup
   const zip = at("const zipPromise");
   assert.ok(lastPayloadWrite < signTree, "the payload is complete before it is signed");
   assert.ok(signTree < treeHash && signTree < zip, "tree hash and zip are made from the signed payload");
-  assert.ok(at("createWinSigner({") < at("assertNativeInvarLib(invarLibPath"), "signing is refused before anything is built");
+  assert.ok(at("createWinSigner({") < at("assertNativeInvarLib(remoteLibPath"), "signing is refused before anything is built");
   // The ZANSFX02 installer goes through the same signer, in this process: packWinSfx signs what it packs and
   // the installer, and nothing it starts is handed the credentials.
   const packSfx = at('await packWinSfx({ src: payloadDir, version, outPath: exeOut, uiExe: sfxUiPath, scope: "machine", signer, packerExe: releaseTool });');
@@ -556,7 +556,7 @@ test("package-win.mjs signs the payload before hashing and packing it, and Setup
 
   const dropCredentials = at("for (const key of CREDENTIAL_ENV_KEYS) {\n  delete process.env[key];\n}");
   assert.ok(at("createWinSigner({") < dropCredentials, "the signer reads the credentials before they are dropped");
-  for (const child of ["function run(", "function runAsync(", "assertNativeInvarLib(invarLibPath", "ensureWinHostCache()", "buildWinPionExe({", "buildPionTool({", "packWinSfx({"]) {
+  for (const child of ["function run(", "function runAsync(", "assertNativeInvarLib(remoteLibPath", "ensureWinHostCache()", "buildWinPionExe({", "buildPionTool({", "packWinSfx({"]) {
     assert.ok(dropCredentials < at(child), `the credentials leave the environment before ${child}`);
   }
   assert.ok(!src.includes("credentialEnv"), "no child process is ever handed the credentials back");
@@ -813,7 +813,7 @@ test("release.yml signs on the Windows job from the release environment's secret
   assert.ok(winJob.includes(`\n    name: ${WINDOWS_JOB}\n`), "win-signing-gate.mjs looks the Windows job up by this name");
   assert.ok(winJob.includes(`\n      - name: ${SIGNATURE_CHECK_STEP}\n        if: steps.winsign.outputs.enabled == '1'\n`));
   assert.ok(winJob.includes("node scripts/release/sign-win.mjs --verify"), "the installed files are checked with the packaging script's own policy");
-  for (const rel of ["Uninstall.exe", "ZanLauncher.exe", "zan-updater.exe", "Application/chrome.exe", "Application/zan_invar_shell.dll", "Application/zan_remote.dll", "Application/zan_invar_gpu.dll", "Application/zan-updater.exe"]) {
+  for (const rel of ["Uninstall.exe", "ZanLauncher.exe", "zan-updater.exe", "Application/chrome.exe", "Application/zan_remote.dll", "Application/zan_invar_gpu.dll", "Application/zan-updater.exe"]) {
     assert.ok(winJob.includes(`"\${INSTALL_DIR}/${rel}"`), `${rel} must be there to be verified`);
   }
   assert.ok(winJob.includes("win-signing-gate.mjs build"));

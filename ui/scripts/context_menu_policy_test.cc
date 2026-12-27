@@ -523,21 +523,9 @@ void TestWarmPoolStateMachine() {
   Check(pool.ReclaimForLoader(kRemoteLoader, &evicted) && evicted == 707 &&
             !pool.has_slot() && pool.loader_key() == 0,
         "ReclaimForLoader reclaims matching remote slot");
-
-  // Remote loader skips legacy VSync pump and synchronous present_now path.
-  Check(!zan::ShouldUsePageMenuLegacyVsyncPump(/*is_remote_loader=*/true),
-        "remote loader does not use legacy VSync pump");
-  Check(zan::ShouldUsePageMenuLegacyVsyncPump(/*is_remote_loader=*/false),
-        "legacy loader keeps VSync pump");
-  Check(!zan::ShouldUsePageMenuLegacyPresent(/*is_remote_loader=*/true),
-        "remote loader uses PrepareRemoteLayer instead of legacy present_now");
-  Check(zan::ShouldUsePageMenuLegacyPresent(/*is_remote_loader=*/false),
-        "legacy loader keeps synchronous present_now");
 }
 
 void TestPresentNowAndStaleInvoke() {
-  using Dec = zan::PageMenuPresentDecision;
-
   // Stale callback safety after close/park (owner cleared -> zero UAF).
   Check(!zan::PageMenuShouldDispatchInvoke(/*has_active_owner=*/false,
                                            /*owner_open=*/true),
@@ -548,69 +536,6 @@ void TestPresentNowAndStaleInvoke() {
   Check(zan::PageMenuShouldDispatchInvoke(/*has_active_owner=*/true,
                                           /*owner_open=*/true),
         "active open owner dispatches invoke");
-
-  // Synchronous present_now decisions & fail-open fallback.
-  zan::PageMenuPresentInput in;
-  in.loader_ready = true;
-  in.has_present_now = true;
-  in.surface_id = 7;
-  in.in_present_now = false;
-  in.widget_open = true;
-  in.bounds_changed = true;
-  Check(zan::DecidePageMenuPresent(in) == Dec::kPresentNow,
-        "ready surface uses synchronous present_now");
-  Check(!zan::PageMenuNeedsKickAfterPresent(Dec::kPresentNow, true),
-        "successful present_now needs no VSync kick");
-  Check(zan::PageMenuNeedsKickAfterPresent(Dec::kPresentNow, false),
-        "present_now returning 0 fails open to KickAll");
-
-  // Reentrancy guard inside present_now defers instead of re-entering.
-  in.in_present_now = true;
-  Check(zan::DecidePageMenuPresent(in) == Dec::kDeferAfterPresentNow,
-        "reentrant pageMenuMeasured during present_now defers");
-  Check(!zan::PageMenuNeedsKickAfterPresent(Dec::kDeferAfterPresentNow, false),
-        "deferred measure lets outer Show handle present/kick");
-  in.in_present_now = false;
-
-  // Missing present_now symbol or invalid surface falls back to KickAll.
-  in.has_present_now = false;
-  Check(zan::DecidePageMenuPresent(in) == Dec::kFallbackKick,
-        "missing present_now falls back to KickAll");
-  Check(zan::PageMenuNeedsKickAfterPresent(Dec::kFallbackKick, false),
-        "fallback decision triggers KickAll");
-  in.has_present_now = true;
-  in.surface_id = 0;
-  Check(zan::DecidePageMenuPresent(in) == Dec::kFallbackKick,
-        "non-positive surface_id falls back to KickAll");
-
-  // Closed menu or unchanged bounds skips present_now.
-  in.surface_id = 7;
-  in.bounds_changed = false;
-  Check(zan::DecidePageMenuPresent(in) == Dec::kSkip,
-        "unchanged bounds skips present_now");
-  in.bounds_changed = true;
-  in.widget_open = false;
-  Check(zan::DecidePageMenuPresent(in) == Dec::kSkip,
-        "closed menu skips present_now");
-
-  // Second present_now after synchronous pageMenuMeasured must fail open to
-  // KickAll() if the second present fails, even if the first succeeded.
-  Check(!zan::PageMenuPresentedAfterMeasure(/*first_presented=*/true,
-                                            /*needs_second=*/true,
-                                            /*second_presented=*/false),
-        "failed second present_now after measure fails open to KickAll");
-  Check(zan::PageMenuPresentedAfterMeasure(/*first_presented=*/true,
-                                           /*needs_second=*/true,
-                                           /*second_presented=*/true),
-        "succeeded second present_now needs no KickAll");
-  Check(zan::PageMenuPresentedAfterMeasure(/*first_presented=*/true,
-                                           /*needs_second=*/false,
-                                           /*second_presented=*/false),
-        "no second present needed preserves first success");
-  Check(!zan::PageMenuPresentedAfterMeasure(/*first_presented=*/false,
-                                            /*needs_second=*/false,
-                                            /*second_presented=*/false),
-        "no second present needed preserves first failure");
 
   // Process-wide monotonic epoch prevents cross-menu epoch collisions on warm
   // surface reuse and wraps safely from INT_MAX back to 1.
@@ -626,41 +551,6 @@ void TestPresentNowAndStaleInvoke() {
   int neg_counter = -5;
   Check(zan::NextPageMenuEpoch(neg_counter) == 1 && neg_counter == 1,
         "non-positive epoch counter resets to 1");
-
-  // Windows 0-VBlank atomic reveal policy: requires BOTH clear_visual and
-  // present_now_ex AND a guaranteed-clean visual (fresh Level 0 or cleared on
-  // warm park). Never skips ScopedMenuCloak when visual_is_clean is false or
-  // either symbol is absent (0.4.12 backward compatibility).
-  Check(zan::ShouldUsePageMenuZeroVblank({
-            .visual_is_clean = true,
-            .has_clear_visual = true,
-            .has_present_now_ex = true,
-        }),
-        "0-VBlank enabled when visual is clean and both symbols exported");
-  Check(!zan::ShouldUsePageMenuZeroVblank({
-            .visual_is_clean = false,
-            .has_clear_visual = true,
-            .has_present_now_ex = true,
-        }),
-        "0-VBlank disabled when visual was not cleared (never skip cloak)");
-  Check(!zan::ShouldUsePageMenuZeroVblank({
-            .visual_is_clean = true,
-            .has_clear_visual = false,
-            .has_present_now_ex = true,
-        }),
-        "0-VBlank disabled when clear_visual symbol is missing");
-  Check(!zan::ShouldUsePageMenuZeroVblank({
-            .visual_is_clean = true,
-            .has_clear_visual = true,
-            .has_present_now_ex = false,
-        }),
-        "0-VBlank disabled when present_now_ex symbol is missing");
-  Check(!zan::ShouldUsePageMenuZeroVblank({
-            .visual_is_clean = true,
-            .has_clear_visual = false,
-            .has_present_now_ex = false,
-        }),
-        "0-VBlank disabled on legacy 0.4.12 UI DLL");
 }
 
 void TestMeasuredBoundsPolicy() {

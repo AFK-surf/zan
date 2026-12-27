@@ -232,12 +232,17 @@
     "zan_host_handler.h",
     "zan_page_bridge.cc",
     "zan_page_bridge.h",
+    "zan_invar_texture_view_win.cc",
+    "zan_invar_texture_view_win.h",
     "zan_shell_data_source.cc",
     "zan_shell_data_source.h",
     "zan_shell_tag.cc",
     "zan_shell_tag.h",
     "zan_shell_ui.cc",
-    "zan_shell_ui.h"
+    "zan_shell_ui.h",
+    "zan_vsync_pump.cc",
+    "zan_vsync_pump.h",
+    "zan_vsync_pump_policy.h"
   ],
   "contracts": [
     {
@@ -313,15 +318,12 @@
     },
     {
       "id": "viz-shared-context-reentrancy",
-      "sideEffect": "Prevent M159 FATAL CHECK(!is_gpu_compositing_disabled_) crash and duplicate DisableGpuCompositing() calls when EstablishGpuChannelSync() synchronously re-enters OnEstablishedGpuChannel() during software compositing fallback, and skip SharedMainThreadRasterContextProvider() in ZanInvarTextureViewWin when hardware acceleration is disabled.",
+      "sideEffect": "Prevent M159 FATAL CHECK(!is_gpu_compositing_disabled_) crash and duplicate DisableGpuCompositing() calls when EstablishGpuChannelSync() synchronously re-enters OnEstablishedGpuChannel() during software compositing fallback.",
       "guardSymbol": "is_gpu_compositing_disabled_",
       "writes": {
         "engine/patches/0001-startup-and-crash.patch": [
           "content/browser/compositor/viz_process_transport_factory.cc",
           "content/browser/compositor/viz_process_transport_factory.h"
-        ],
-        "engine/overlay": [
-          "chrome/browser/ui/zan/zan_invar_texture_view_win.cc"
         ]
       },
       "positiveTestIds": [
@@ -329,7 +331,7 @@
         "ui/scripts/viz_reentrancy_test.py"
       ],
       "negativeTestIds": [
-        "engine/scripts/patch-contracts.test.mjs#removing VizProcessTransportFactory re-entrancy or BindContextProvider hardware-accel guards fails the contract"
+        "engine/scripts/patch-contracts.test.mjs#removing VizProcessTransportFactory re-entrancy guards fails the contract"
       ]
     },
     {

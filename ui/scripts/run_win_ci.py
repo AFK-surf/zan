@@ -87,9 +87,9 @@ def run_lane_a(
     python_exe: str = sys.executable,
     on_pion_done: Callable[[], None] | None = None,
 ) -> tuple[int, str, float]:
-    """Serial Pion steps (single PION_CACHE_DIR writer), then GPU builds alongside Win32 smoke, ending with one
+    """Serial Pion steps (single PION_CACHE_DIR writer), then GPU builds and WARP E2E, ending with one
     LANE_A_STEPS line that says how long each step it ran took. Invokes `on_pion_done` once all Pion steps finish
-    so `prebuild_updater` can overlap with the non-Pion Win32 embed smoke tail."""
+    so `prebuild_updater` can overlap with the non-Pion GPU build and WARP test tail."""
     timings: list[str] = []
     rc, out, secs = _run_lane_a(base_env, timings, cwd=cwd, python_exe=python_exe, on_pion_done=on_pion_done)
     if timings:
@@ -110,16 +110,11 @@ def _run_lane_a(
     pionc = base_env["PIONC"]
     cc = base_env["CC"]
     dumpbin = base_env.get("ZAN_WIN_DUMPBIN") or "dumpbin"
-    cdb_path = base_env.get("ZAN_WIN_CDB_PATH") or DEFAULT_CDB_PATH
     browser_changed = base_env.get("ZAN_BROWSER_CHANGED", "").strip().lower() == "true"
 
     work_root = cwd or os.getcwd()
     out_dir = os.path.join(work_root, "ui", "out")
     os.makedirs(out_dir, exist_ok=True)
-    dll_rel = os.path.join("ui", "out", "zan_invar_shell.dll")
-    dll_abs = os.path.join(work_root, dll_rel)
-    smoke_rel = os.path.join("ui", "out", "win_embed_smoke.exe")
-    corners_rel = os.path.join("ui", "out", "corners")
 
     clean_env = _clean_env(
         base_env,
@@ -161,21 +156,9 @@ def _run_lane_a(
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
 
-    # 3. Build zan_invar_shell.dll and report size
-    rc, out = _timed_step(
-        timings, "dll",
-        [pionc, "build", "--no-main", "--emit-cdylib", dll_rel, "ui/packages/zan_shell"],
-        env=clean_env,
-        cwd=cwd,
-    )
-    chunks.append(out)
-    if rc != 0:
-        return rc, "".join(chunks), time.monotonic() - started
-    if os.path.isfile(dll_abs):
-        chunks.append(f"{dll_rel}: {os.path.getsize(dll_abs)} bytes\n")
-
-    # 4. Build Windows windowless remote UI producer DLL (writes PION_CACHE_DIR; must finish before build_trace & on_pion_done)
+    # 3. Build Windows windowless remote UI producer DLL (writes PION_CACHE_DIR; must finish before build_trace & on_pion_done)
     remote_dll_rel = os.path.join("ui", "out", "zan_remote.dll")
+    remote_dll_abs = os.path.join(work_root, remote_dll_rel)
     rc, out = _timed_step(
         timings, "remote_dll",
         [python_exe, "-B", "ui/scripts/build-win-remote.py", "--out", remote_dll_rel],
@@ -185,8 +168,10 @@ def _run_lane_a(
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
+    if os.path.isfile(remote_dll_abs):
+        chunks.append(f"{remote_dll_rel}: {os.path.getsize(remote_dll_abs)} bytes\n")
 
-    # 4b. Build trace DLL when browser cases are due (after both zan_invar_shell.dll and zan_remote.dll exist)
+    # 3b. Build trace DLL when browser cases are due (after zan_remote.dll exists)
     if browser_changed:
         rc, out = _timed_step(
             timings, "build_trace",
@@ -198,7 +183,7 @@ def _run_lane_a(
         if rc != 0:
             return rc, "".join(chunks), time.monotonic() - started
 
-    # 4c. Resolve pion-native gpu/native once via `pionc fetch --locked --json` before releasing PION_CACHE_DIR.
+    # 3c. Resolve pion-native gpu/native once via `pionc fetch --locked --json` before releasing PION_CACHE_DIR.
     rc, out = _timed_step(
         timings, "gpu_native_fetch",
         [python_exe, "-B", "ui/scripts/build-win-gpu.py", "--resolve-gpu-native-dir"],
@@ -213,42 +198,12 @@ def _run_lane_a(
         chunks.append("gpu_native_fetch returned empty path\n")
         return 1, "".join(chunks), time.monotonic() - started
 
-    # All PION_CACHE_DIR writers in Lane A are now done; release prebuild_updater to overlap with win_embed_smoke.
+    # All PION_CACHE_DIR writers in Lane A are now done; release prebuild_updater to overlap with GPU builds.
     if on_pion_done is not None:
         on_pion_done()
 
-    # 5. Compile win_embed_smoke.exe with exact original flags (reuse ZAN_CPP_CAS_DIR when configured)
-    smoke_cmd = [
-        cc,
-        "-O2",
-        "-Iengine/overlay/chrome/browser/ui/zan",
-        "ui/scripts/win_embed_smoke.c",
-        "-lgdi32",
-        "-luser32",
-        "-lole32",
-        "-loleaut32",
-        "-luuid",
-        "-Wl,/STACK:16777216",
-        "-o",
-        smoke_rel,
-    ]
-    if base_env.get(CAS_DIR_ENV) and os.environ.get(CAS_DIR_ENV) == base_env.get(CAS_DIR_ENV):
-        smoke_started = time.monotonic()
-        rc, out, _ = cas_build(
-            smoke_cmd,
-            os.path.join(work_root, smoke_rel),
-            work=cwd,
-            run=lambda cmd: _run_step(cmd, env=clean_env, cwd=cwd),
-        )
-        timings.append(f"win_embed_smoke.c {time.monotonic() - smoke_started:.1f}s")
-    else:
-        rc, out = _timed_step(timings, "win_embed_smoke.c", smoke_cmd, env=clean_env, cwd=cwd)
-    chunks.append(out)
-    if rc != 0:
-        return rc, "".join(chunks), time.monotonic() - started
-
-    # 6. Inspect DLL headers
-    rc, out = _timed_step(timings, "dumpbin", [dumpbin, "/headers", dll_rel], env=clean_env, cwd=cwd)
+    # 4. Inspect remote DLL headers
+    rc, out = _timed_step(timings, "dumpbin", [dumpbin, "/headers", remote_dll_rel], env=clean_env, cwd=cwd)
     filtered = _filter_dumpbin_headers(out)
     if filtered:
         chunks.append(filtered)
@@ -257,44 +212,9 @@ def _run_lane_a(
             chunks.append(out)
         return rc, "".join(chunks), time.monotonic() - started
 
-    # Only compile during smoke. WARP loads all three DLLs and must run alone.
     gpu_dll_rel = os.path.join("ui", "out", "zan_invar_gpu.dll")
     gpu_test_dll_rel = os.path.join("ui", "out", "zan_invar_gpu_test.dll")
     remote_test_rel = os.path.join("ui", "out", "remote_win_gpu_test.exe")
-
-    def run_smoke(chunks: list[str], timings: list[str]) -> int:
-        smoke_exec = os.path.join(work_root, smoke_rel)
-        env_r1 = _clean_env(clean_env, set_vars={"INVAR_NO_DCOMP": "1"}, unset_vars=("INVAR_ALLOW_OPAQUE_CLEAR",))
-        rc, out = _timed_step(timings, "smoke_r1", [smoke_exec, dll_rel, "--expect-clear-fail"], env=env_r1, cwd=cwd)
-        chunks.append(out)
-        if rc != 0:
-            return rc
-
-        env_r2 = _clean_env(clean_env, unset_vars=("INVAR_NO_DCOMP", "INVAR_ALLOW_OPAQUE_CLEAR"))
-        rc, out = _timed_step(timings, "smoke_r2", [smoke_exec, dll_rel, "--sidebar-corners", corners_rel], env=env_r2, cwd=cwd)
-        chunks.append(out)
-        if rc != 0:
-            return rc
-
-        env_r3 = _clean_env(clean_env, set_vars={"INVAR_ALLOW_OPAQUE_CLEAR": "1"}, unset_vars=("INVAR_NO_DCOMP",))
-        rc, out = _timed_step(timings, "smoke_r3", [smoke_exec, dll_rel], env=env_r3, cwd=cwd)
-        chunks.append(out)
-        if rc != 0:
-            chunks.append(f"win_embed_smoke failed with RC={rc}\n")
-            if os.path.isfile(cdb_path):
-                try:
-                    _, cdb_out = _timed_step(
-                        timings, "cdb",
-                        [cdb_path, "-g", "-c", "r; .exr -1; kp; q", smoke_exec, dll_rel],
-                        env=env_r3,
-                        cwd=cwd,
-                    )
-                    if cdb_out:
-                        chunks.append(cdb_out)
-                except Exception:
-                    # A diagnostic launch failure must not replace the smoke exit code.
-                    chunks.append(traceback.format_exc())
-        return rc
 
     def build_gpu(chunks: list[str], timings: list[str]) -> int:
         rc, out = _timed_step(
@@ -409,23 +329,13 @@ def _run_lane_a(
             code = 1
         return code, "".join(output), steps, time.monotonic() - begin
 
-    parallel_start = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
-        build = worker.submit(capture, build_gpu)
-        smoke_rc, smoke_out, smoke_steps, smoke_secs = capture(run_smoke)
-        gpu_rc, gpu_out, gpu_steps, gpu_secs = build.result()
-    parallel_secs = time.monotonic() - parallel_start
-    chunks.append(smoke_out)
-    if smoke_out and not smoke_out.endswith("\n"):
-        chunks.append("\n")
+    gpu_rc, gpu_out, gpu_steps, gpu_secs = capture(build_gpu)
     chunks.append(gpu_out)
-    timings.extend(smoke_steps)
     timings.extend(gpu_steps)
-    timings.extend((f"smoke {smoke_secs:.1f}s", f"gpu_build {gpu_secs:.1f}s", f"parallel_wall {parallel_secs:.1f}s"))
-    # Preserve the original failure priority even when the compiler finishes first.
-    if smoke_rc or gpu_rc:
-        chunks.append(f"\nsmoke rc={smoke_rc}, gpu_build rc={gpu_rc}\n")
-        return smoke_rc or gpu_rc, "".join(chunks), time.monotonic() - started
+    timings.append(f"gpu_build {gpu_secs:.1f}s")
+    if gpu_rc:
+        chunks.append(f"\ngpu_build rc={gpu_rc}\n")
+        return gpu_rc, "".join(chunks), time.monotonic() - started
 
     # Cross-DLL WARP E2E + IV_DEVICE_LOST + COM refcount gate.
     remote_test_exec = os.path.join(work_root, remote_test_rel)
@@ -598,7 +508,7 @@ def run_win_ci(
 
     if prebuild["started"]:
         _print_block(f"=== Prebuild zan-updater (rc={rc_u}, {secs_u:.1f}s) ===", out_u)
-    _print_block(f"=== Lane A: Pion tests, zan_invar_shell.dll & Win32 embed smoke (rc={rc_a}, {secs_a:.1f}s) ===", out_a)
+    _print_block(f"=== Lane A: Pion tests, Remote GPU DLLs & WARP E2E (rc={rc_a}, {secs_a:.1f}s) ===", out_a)
     _print_block(f"=== Lane B: Offline C++20 & Python tests (rc={rc_b}, {secs_b:.1f}s) ===", out_b)
     print(
         f"WIN_CI_LANES: prebuild updater {secs_u:.1f}s (rc={rc_u}), Lane A {secs_a:.1f}s (rc={rc_a}), "

@@ -603,9 +603,10 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       y += origin.y();
     }
     const double scale = self->ResolveSurfaceScale(id, host, hwnd);
+    const bool software =
+        (w > 0.0 && h > 0.0) ? self->IsBackdropSoftwareRenderer() : false;
     return self->backdrop_.SetBackdropRect(
-               id, hwnd, side, {x, y, w, h, radius}, scale,
-               self->IsBackdropSoftwareRenderer())
+               id, hwnd, side, {x, y, w, h, radius}, scale, software)
                ? 1
                : 0;
   }
@@ -713,7 +714,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     if (!policy_.is_fallen_back()) Schedule(0);
   }
   void ApplyDecision(WinRemoteDecision decision) {
-    if (decision.action == WinRemoteAction::kFallbackToLegacy) {
+    if (decision.action == WinRemoteAction::kDisableRemote) {
       TripFallback(decision.reason);
       return;
     }
@@ -730,7 +731,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     ResetGpu();
     if (api_ && !api_->restart(epoch)) {
       LOG(ERROR) << "[zan-remote-win] restart failed at epoch=" << epoch
-                 << "; falling back to legacy host";
+                 << "; disabling remote host and failing open to native chrome";
       policy_.TripPermanentFailure(WinRemoteFallbackReason::kPermanentHostFailure);
       TripFallback(WinRemoteFallbackReason::kPermanentHostFailure);
       return;

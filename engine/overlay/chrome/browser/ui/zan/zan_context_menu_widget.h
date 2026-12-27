@@ -121,10 +121,8 @@ class ZanContextMenuWidget : public views::WidgetObserver,
   void CloseModelsFrom(size_t level);
   bool PlaceLevel(size_t level);
   bool PlaceFrom(size_t level);  // Places levels from `level`, pushes all.
-  bool TryPresentNow(size_t level, bool no_dwm_flush = false);
   void PushAll();
   void Push(size_t level);
-  void KickAll();
   void StartWatchingInput();
   void StopWatchingInput();
   bool AnyLevelActive() const;
@@ -145,9 +143,6 @@ class ZanContextMenuWidget : public views::WidgetObserver,
   int epoch_ = 0;
   bool shown_ = false;
   bool open_ = false;
-  bool in_present_now_ = false;
-  bool needs_present_after_measure_ = false;
-  std::optional<size_t> pending_place_level_;
   // Models MenuWillShow() ran on, root first, until their MenuWillClose().
   std::vector<base::WeakPtr<ui::MenuModel>> shown_models_;
   std::optional<bool> dark_mode_;

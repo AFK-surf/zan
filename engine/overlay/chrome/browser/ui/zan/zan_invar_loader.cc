@@ -13,33 +13,22 @@
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
 
-#include "base/files/file_util.h"
-#include "base/functional/bind.h"
-#include "base/task/sequenced_task_runner.h"
-#include "base/task/thread_pool.h"
 #include "base/threading/platform_thread.h"
 #include "chrome/browser/ui/zan/zan_remote_win_policy.h"
-#include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 #include "chrome/browser/ui/zan/zan_win_prewarm_policy.h"
 #include "content/public/browser/gpu_data_manager.h"
-#include "gpu/config/gpu_info.h"
 #elif !BUILDFLAG(IS_MAC)
 #include <dlfcn.h>
 #endif
 
 namespace zan {
 
-#if !BUILDFLAG(IS_MAC)
+#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
 namespace {
 
 template <typename Fn>
 bool ResolveOptionalSymbol(void* lib, const char* name, Fn* out) {
-#if BUILDFLAG(IS_WIN)
-  void* sym =
-      reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name));
-#else
   void* sym = dlsym(lib, name);
-#endif
   if (!sym) {
     *out = nullptr;
     return false;
@@ -134,14 +123,8 @@ void ZanInvarLoader::StartWinPrewarmIfEligible() {
   const WinRemoteEnvConfig remote_env =
       BuildWinRemoteEnvConfig(remote_dll, gpu_dll,
                               !IsWinGpuCompositingDisabled());
-  // Resolve the DLL path on the main thread before spawning the worker so the
-  // worker never reads CommandLine::switches_ concurrently with Chromium's
-  // CreateFeatureList() mutations. When Windows remote GPU is eligible, prewarm
-  // `zan_remote.dll` instead of legacy `zan_invar_shell.dll`.
-  const base::FilePath lib_path = ShouldSkipLegacyWinPrewarm(remote_env)
-                                      ? remote_dll
-                                      : GetInvarLibraryPath();
-  if (lib_path.empty()) {
+  if (EvaluateWinRemoteGate(remote_env) != WinRemoteFallbackReason::kNone ||
+      remote_dll.empty()) {
     return;
   }
   base::AutoLock lock(prewarm_lock_);
@@ -149,17 +132,10 @@ void ZanInvarLoader::StartWinPrewarmIfEligible() {
       prewarm_cancel_requested_) {
     return;
   }
-  HANDLE done_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  if (!done_event) {
-    return;
-  }
-  prewarm_done_event_ = static_cast<void*>(done_event);
   prewarm_started_.store(true, std::memory_order_release);
-  auto delegate = std::make_unique<WinPrewarmThreadDelegate>(this, lib_path);
+  auto delegate = std::make_unique<WinPrewarmThreadDelegate>(this, remote_dll);
   base::PlatformThreadHandle handle;
   if (!base::PlatformThread::Create(0, delegate.get(), &handle)) {
-    prewarm_finished_.store(true, std::memory_order_release);
-    ::SetEvent(done_event);
     return;
   }
   prewarm_thread_handle_ = handle;
@@ -167,153 +143,41 @@ void ZanInvarLoader::StartWinPrewarmIfEligible() {
 }
 
 void ZanInvarLoader::RunWinPrewarmWorker(const base::FilePath& lib_path) {
-  base::PlatformThread::SetName("ZanInvarPrewarm");
-  auto finish = [this]() {
-    prewarm_finished_.store(true, std::memory_order_release);
-    HANDLE done_event = nullptr;
-    {
-      base::AutoLock lock(prewarm_lock_);
-      done_event = static_cast<HANDLE>(prewarm_done_event_);
-    }
-    if (done_event) {
-      ::SetEvent(done_event);
-    }
-  };
+  base::PlatformThread::SetName("ZanRemotePrewarm");
   bool early_cancelled = false;
   {
     base::AutoLock lock(prewarm_lock_);
     early_cancelled = prewarm_cancel_requested_;
   }
   if (early_cancelled) {
-    finish();
     return;
   }
-  // Intentionally keep the module loaded for process lifetime, matching
-  // EnsureLoaded() so no DLL unload races can occur before ExitProcess.
-  HMODULE mod = ::LoadLibraryW(lib_path.value().c_str());
-  if (!mod) {
-    finish();
-    return;
-  }
-  zan_invar_warm_embed_sync_fn warm_sync_fn = nullptr;
-  zan_invar_warm_embed_status_fn warm_status_fn = nullptr;
-  zan_invar_warm_embed_discard_fn warm_discard_fn = nullptr;
-  ResolveOptionalSymbol(static_cast<void*>(mod), "zan_invar_warm_embed_sync",
-                        &warm_sync_fn);
-  ResolveOptionalSymbol(static_cast<void*>(mod), "zan_invar_warm_embed_status",
-                        &warm_status_fn);
-  ResolveOptionalSymbol(static_cast<void*>(mod), "zan_invar_warm_embed_discard",
-                        &warm_discard_fn);
-  bool cancelled = false;
-  {
-    base::AutoLock lock(prewarm_lock_);
-    prewarm_module_ = static_cast<void*>(mod);
-    prewarm_status_fn_ = warm_status_fn;
-    prewarm_discard_fn_ = warm_discard_fn;
-    cancelled = prewarm_cancel_requested_;
-  }
-  if (!cancelled && warm_sync_fn) {
-    warm_sync_fn();
-  }
-  finish();
+  // Intentionally keep the remote module mapped for process lifetime so no DLL
+  // unload races can occur before ExitProcess.
+  (void)::LoadLibraryW(lib_path.value().c_str());
 }
 
 void ZanInvarLoader::ShutdownWinPrewarm() {
   base::PlatformThreadHandle thread_handle;
   std::unique_ptr<WinPrewarmThreadDelegate> delegate;
-  zan_invar_warm_embed_discard_fn discard_fn = nullptr;
   {
     base::AutoLock lock(prewarm_lock_);
     prewarm_cancel_requested_ = true;
-    discard_fn = prewarm_discard_fn_;
     thread_handle = prewarm_thread_handle_;
     prewarm_thread_handle_ = base::PlatformThreadHandle();
     delegate = std::move(prewarm_thread_delegate_);
-  }
-  if (discard_fn) {
-    discard_fn();
   }
   if (!thread_handle.is_null()) {
     base::PlatformThread::Join(thread_handle);
   }
   delegate.reset();
-  zan_invar_warm_embed_discard_fn late_discard_fn = nullptr;
-  {
-    base::AutoLock lock(prewarm_lock_);
-    if (!discard_fn) {
-      late_discard_fn = prewarm_discard_fn_;
-    }
-  }
-  if (late_discard_fn) {
-    late_discard_fn();
-  }
-}
-
-bool ZanInvarLoader::ShouldDeferStartupInit() const {
-  // Coordinates deferred initial sidebar creation with the loader-owned
-  // background prewarm. Direct EnsureLoaded() callers (e.g. restored split
-  // headers) synchronize safely inside mb_render_init() when needed.
-  const bool in_flight = prewarm_started_.load(std::memory_order_acquire) &&
-                         !prewarm_finished_.load(std::memory_order_acquire);
-  if (loaded_ || attempted_ || !in_flight) {
-    return false;
-  }
-  zan_invar_warm_embed_status_fn status_fn = nullptr;
-  {
-    base::AutoLock lock(prewarm_lock_);
-    status_fn = prewarm_status_fn_;
-  }
-  const int32_t status = status_fn ? status_fn() : kWinWarmStatusIdle;
-  return DecideWinDeferredSidebarInit(
-             loaded_ || attempted_, in_flight, status_fn != nullptr, status) ==
-         WinDeferredInitDecision::kDeferUntilPrewarmReady;
-}
-
-void ZanInvarLoader::WaitForPrewarmThenRun(base::OnceClosure callback) {
-  prewarm_callbacks_.push_back(std::move(callback));
-  if (prewarm_wait_posted_) {
-    return;
-  }
-  prewarm_wait_posted_ = true;
-  HANDLE done_event = nullptr;
-  if (!prewarm_finished_.load(std::memory_order_acquire)) {
-    base::AutoLock lock(prewarm_lock_);
-    done_event = static_cast<HANDLE>(prewarm_done_event_);
-  }
-  if (!done_event) {
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, base::BindOnce(&ZanInvarLoader::OnPrewarmWaitComplete,
-                                  base::Unretained(this)));
-    return;
-  }
-  base::ThreadPool::PostTaskAndReply(
-      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
-      base::BindOnce(
-          [](uintptr_t raw_event) {
-            ::WaitForSingleObject(reinterpret_cast<HANDLE>(raw_event),
-                                  INFINITE);
-          },
-          reinterpret_cast<uintptr_t>(done_event)),
-      base::BindOnce(&ZanInvarLoader::OnPrewarmWaitComplete,
-                     base::Unretained(this)));
-}
-
-void ZanInvarLoader::OnPrewarmWaitComplete() {
-  prewarm_wait_posted_ = false;
-  std::vector<base::OnceClosure> callbacks;
-  callbacks.swap(prewarm_callbacks_);
-  for (auto& cb : callbacks) {
-    if (cb) {
-      std::move(cb).Run();
-    }
-  }
 }
 #endif
 
 bool ZanInvarLoader::EnsureLoaded() {
-#if BUILDFLAG(IS_MAC)
-  // ForSurface initializes the remote API. Get() only owns diagnostics and
-  // must never attempt a local attachment, including for native page menus.
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+  // ForSurface initializes the remote GPU API on macOS and Windows. Get() only
+  // owns diagnostics and must never load a local shell library.
   return loaded_;
 #else
   if (attempted_) {
@@ -327,15 +191,6 @@ bool ZanInvarLoader::EnsureLoaded() {
     return false;
   }
 
-#if BUILDFLAG(IS_WIN)
-  HMODULE mod = LoadLibraryW(lib_path.value().c_str());
-  if (!mod) {
-    LOG(ERROR) << "[zan-invar] LoadLibraryW failed for " << lib_path.AsUTF8Unsafe()
-               << " (err=" << GetLastError() << ")";
-    return false;
-  }
-  lib_handle_ = static_cast<void*>(mod);
-#else
   void* handle = dlopen(lib_path.value().c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!handle) {
     const char* err = dlerror();
@@ -344,7 +199,6 @@ bool ZanInvarLoader::EnsureLoaded() {
     return false;
   }
   lib_handle_ = handle;
-#endif
 
   const bool symbols_ok =
       ResolveSymbol(lib_handle_, "zan_invar_init", &init_) &&
@@ -356,38 +210,9 @@ bool ZanInvarLoader::EnsureLoaded() {
       ResolveSymbol(lib_handle_, "zan_invar_detach", &detach_) &&
       ResolveSymbol(lib_handle_, "zan_invar_tick", &tick_);
   if (!symbols_ok) {
-    // Intentionally never dlclose/FreeLibrary.
+    // Intentionally never dlclose.
     return false;
   }
-
-#if BUILDFLAG(IS_WIN)
-  if (IsInvarUiEnabled()) {
-    ResolveOptionalSymbol(lib_handle_, "zan_invar_set_preferred_adapter_luid",
-                          &set_preferred_adapter_luid_);
-    if (set_preferred_adapter_luid_) {
-      LuidSnapshot snap;
-      if (auto* gpu = content::GpuDataManager::GetInstance();
-          gpu && gpu->HardwareAccelerationEnabled()) {
-        const gpu::GPUInfo info = gpu->GetGPUInfo();
-        snap.hardware_enabled = true;
-        snap.uses_swiftshader = info.UsesSwiftShader();
-        snap.low = static_cast<uint32_t>(info.active_gpu().luid.LowPart);
-        snap.high = static_cast<int32_t>(info.active_gpu().luid.HighPart);
-      }
-      uint32_t pref_low = 0u;
-      int32_t pref_high = 0;
-      if (preferred_luid_gate_.ShouldApply(snap, &pref_low, &pref_high)) {
-        // Startup-only adapter selection: must run BEFORE `zan_invar_init`
-        // (`mb_embed_start` / `mb_render_init`) so Invar creates its initial
-        // D3D11 device on Chromium's active hardware adapter on hybrid-GPU
-        // Windows systems. Runtime cross-adapter switches while Invar still
-        // holds a live D3D11 device are rejected by `zan_invar_attach_texture`
-        // and fall back safely to the legacy HWND.
-        set_preferred_adapter_luid_(pref_low, pref_high);
-      }
-    }
-  }
-#endif
 
   const int32_t init_rc = init_(ZAN_INVAR_ABI_VERSION);
   if (init_rc <= 0) {

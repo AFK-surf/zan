@@ -661,82 +661,10 @@ class PageMenuWarmPoolState {
   int64_t parked_at_ms_ = 0;
 };
 
-inline constexpr bool ShouldUsePageMenuLegacyVsyncPump(bool is_remote_loader) {
-  return !is_remote_loader;
-}
-
-inline constexpr bool ShouldUsePageMenuLegacyPresent(bool is_remote_loader) {
-  return !is_remote_loader;
-}
-
 // Stale invokes from a closed or parked surface are silently dropped.
 inline bool PageMenuShouldDispatchInvoke(bool has_active_owner,
                                          bool owner_open) {
   return has_active_owner && owner_open;
-}
-
-struct PageMenuPresentInput {
-  bool loader_ready = false;
-  bool has_present_now = false;
-  int32_t surface_id = -1;
-  bool in_present_now = false;
-  bool widget_open = false;
-  bool bounds_changed = true;
-};
-
-enum class PageMenuPresentDecision {
-  kPresentNow,
-  kDeferAfterPresentNow,
-  kFallbackKick,
-  kSkip,
-};
-
-inline PageMenuPresentDecision DecidePageMenuPresent(
-    const PageMenuPresentInput& in) {
-  if (!in.widget_open || !in.bounds_changed) {
-    return PageMenuPresentDecision::kSkip;
-  }
-  if (in.in_present_now) {
-    return PageMenuPresentDecision::kDeferAfterPresentNow;
-  }
-  if (!in.loader_ready || !in.has_present_now || in.surface_id <= 0) {
-    return PageMenuPresentDecision::kFallbackKick;
-  }
-  return PageMenuPresentDecision::kPresentNow;
-}
-
-// Fail-open: whenever synchronous present_now is unavailable or returns 0,
-// fall back to kicking the VSync pump so the menu never stalls invisible.
-inline bool PageMenuNeedsKickAfterPresent(PageMenuPresentDecision decision,
-                                          bool present_succeeded) {
-  return decision == PageMenuPresentDecision::kFallbackKick ||
-         (decision == PageMenuPresentDecision::kPresentNow &&
-          !present_succeeded);
-}
-
-// When a synchronous pageMenuMeasured during the first present_now() resized
-// the window, the final present status is solely the second present_now()'s
-// outcome: if the second present fails, we must fail-open to KickAll() rather
-// than trusting the stale first frame.
-inline bool PageMenuPresentedAfterMeasure(bool first_presented,
-                                          bool needs_second,
-                                          bool second_presented) {
-  return needs_second ? second_presented : first_presented;
-}
-
-// Pure decision policy for 0-VBlank atomic context-menu reveal:
-// Only skip root cloak (`set_root_cloaked`) and pass
-// `ZAN_INVAR_PRESENT_NO_DWM_FLUSH` when the visual is guaranteed empty (fresh
-// Level 0 or cleared via `clear_visual` on warm park) AND both `clear_visual`
-// and `present_now_ex` are exported.
-struct PageMenuZeroVblankInput {
-  bool visual_is_clean = false;
-  bool has_clear_visual = false;
-  bool has_present_now_ex = false;
-};
-
-inline bool ShouldUsePageMenuZeroVblank(const PageMenuZeroVblankInput& in) {
-  return in.visual_is_clean && in.has_clear_visual && in.has_present_now_ex;
 }
 
 // Monotonically increasing positive epoch shared across menu instances so a

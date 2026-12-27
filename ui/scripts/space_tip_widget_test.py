@@ -730,35 +730,6 @@ int main() {
   }
 
 #if BUILDFLAG(IS_WIN)
-  // 7. Windows local HWND branch configures WS_EX_TRANSPARENT | WS_EX_NOACTIVATE.
-  {
-    ZanInvarLoader::use_remote = false;
-    ZanInvarLoader::Get()->caps = ZAN_INVAR_CAP_SPACE_TIP;
-    g_is_window_calls = 0;
-    g_set_exstyle_calls = 0;
-    g_enable_window_calls = 0;
-    g_last_exstyle = 0;
-    g_log.clear();
-
-    views::Widget anchor;
-    ZanSpaceTipWidget tip;
-    Check(tip.Show(&anchor, gfx::Rect(10, 200, 32, 32),
-                   gfx::Rect(0, 0, 1440, 900), "Local", "", {}, false, 260,
-                   true, "space-local"),
-          "Windows local HWND Show() succeeds");
-    Check(g_is_window_calls == 1 && g_set_exstyle_calls == 1 &&
-              g_enable_window_calls == 1,
-          "Windows local HWND calls IsWindow, SetWindowLongPtrW, EnableWindow");
-    Check((g_last_exstyle & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) ==
-              (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE),
-          "Windows local HWND sets WS_EX_TRANSPARENT | WS_EX_NOACTIVATE");
-    tip.Destroy();
-    Check(g_slots.empty(), "Windows local Destroy() detached surface");
-    ZanInvarLoader::use_remote = true;
-  }
-#endif
-
-#if BUILDFLAG(IS_WIN)
   std::printf("SPACE_TIP_WIDGET_TEST_WIN_OK\n");
 #else
   std::printf("SPACE_TIP_WIDGET_TEST_MAC_OK\n");

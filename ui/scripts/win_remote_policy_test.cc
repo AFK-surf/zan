@@ -458,31 +458,17 @@ int TestWinRemotePolicy() {
   using zan::WinRemotePolicyConfig;
   using zan::WinRemoteWinPolicy;
 
-  // 1. Feature switch & environment gate.
+  // 1. Environment gate (ADR-017: remote-only; only --disable-zan-shell,
+  //    unavailable GPU compositing, or missing DLLs disable remote UI).
   {
     WinRemoteEnvConfig env;
     env.shell_enabled = false;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     CHECK(EvaluateWinRemoteGate(env) ==
           WinRemoteFallbackReason::kDisabledBySwitch);
 
-    // Explicit disable overrides explicit enable and default_enabled.
-    env.shell_enabled = true;
-    env.explicit_disable = true;
-    env.default_enabled = true;
-    CHECK(EvaluateWinRemoteGate(env) ==
-          WinRemoteFallbackReason::kDisabledBySwitch);
-
-    // Neither explicit_enable nor default_enabled -> disabled.
-    env.explicit_disable = false;
-    env.explicit_enable = false;
-    env.default_enabled = false;
-    CHECK(EvaluateWinRemoteGate(env) ==
-          WinRemoteFallbackReason::kDisabledBySwitch);
-
     // GPU compositing unavailable -> kGpuCompositingUnavailable.
-    env.explicit_enable = true;
+    env.shell_enabled = true;
     env.gpu_compositing_available = false;
     CHECK(EvaluateWinRemoteGate(env) ==
           WinRemoteFallbackReason::kGpuCompositingUnavailable);
@@ -497,56 +483,45 @@ int TestWinRemotePolicy() {
     CHECK(EvaluateWinRemoteGate(env) == WinRemoteFallbackReason::kNone);
   }
 
-  // 1a. ADR-012 Phase C Step 1 default-on matrix (default_enabled = true,
-  //     explicit_enable = false): activates remote when DLLs + GPU + LUID are
-  //     valid, and falls back cleanly on --disable-zan-win-remote-gpu,
-  //     --zan-invar-lib override, missing DLLs, or unavailable GPU compositing.
+  // 1a. ADR-017 remote-only gate matrix: activates remote when shell, GPU
+  //     compositing, DLLs, and adapter LUID are valid, and fails open cleanly
+  //     (kDisableRemote) on --disable-zan-shell, missing DLLs, or no GPU.
   {
     const WinAdapterLuid valid_luid{0x2468u, 0};
 
-    WinRemoteEnvConfig default_on;
-    default_on.default_enabled = true;
-    default_on.gpu_compositing_available = true;
-    default_on.dlls_available = true;
+    WinRemoteEnvConfig remote_ok;
+    remote_ok.gpu_compositing_available = true;
+    remote_ok.dlls_available = true;
     WinRemoteWinPolicy p_ok;
-    const WinRemoteDecision d_ok = p_ok.EvaluateStart(default_on, valid_luid);
+    const WinRemoteDecision d_ok = p_ok.EvaluateStart(remote_ok, valid_luid);
     CHECK(d_ok.action == WinRemoteAction::kUseRemote);
     CHECK(d_ok.reason == WinRemoteFallbackReason::kNone);
     CHECK(p_ok.is_active() && !p_ok.is_fallen_back());
 
-    WinRemoteEnvConfig escaped = default_on;
-    escaped.explicit_disable = true;
-    WinRemoteWinPolicy p_escaped;
-    const WinRemoteDecision d_escaped =
-        p_escaped.EvaluateStart(escaped, valid_luid);
-    CHECK(d_escaped.action == WinRemoteAction::kFallbackToLegacy);
-    CHECK(d_escaped.reason == WinRemoteFallbackReason::kDisabledBySwitch);
-    CHECK(p_escaped.is_fallen_back() && !p_escaped.is_active());
+    WinRemoteEnvConfig shell_off = remote_ok;
+    shell_off.shell_enabled = false;
+    WinRemoteWinPolicy p_shell_off;
+    const WinRemoteDecision d_shell_off =
+        p_shell_off.EvaluateStart(shell_off, valid_luid);
+    CHECK(d_shell_off.action == WinRemoteAction::kDisableRemote);
+    CHECK(d_shell_off.reason == WinRemoteFallbackReason::kDisabledBySwitch);
+    CHECK(p_shell_off.is_fallen_back() && !p_shell_off.is_active());
 
-    WinRemoteEnvConfig local_override = default_on;
-    local_override.local_lib_override = true;
-    WinRemoteWinPolicy p_override;
-    const WinRemoteDecision d_override =
-        p_override.EvaluateStart(local_override, valid_luid);
-    CHECK(d_override.action == WinRemoteAction::kFallbackToLegacy);
-    CHECK(d_override.reason == WinRemoteFallbackReason::kDisabledBySwitch);
-    CHECK(p_override.is_fallen_back() && !p_override.is_active());
-
-    WinRemoteEnvConfig no_dlls = default_on;
+    WinRemoteEnvConfig no_dlls = remote_ok;
     no_dlls.dlls_available = false;
     WinRemoteWinPolicy p_no_dlls;
     const WinRemoteDecision d_no_dlls =
         p_no_dlls.EvaluateStart(no_dlls, valid_luid);
-    CHECK(d_no_dlls.action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(d_no_dlls.action == WinRemoteAction::kDisableRemote);
     CHECK(d_no_dlls.reason == WinRemoteFallbackReason::kMissingDlls);
     CHECK(p_no_dlls.is_fallen_back() && !p_no_dlls.is_active());
 
-    WinRemoteEnvConfig no_gpu = default_on;
+    WinRemoteEnvConfig no_gpu = remote_ok;
     no_gpu.gpu_compositing_available = false;
     WinRemoteWinPolicy p_no_gpu;
     const WinRemoteDecision d_no_gpu =
         p_no_gpu.EvaluateStart(no_gpu, valid_luid);
-    CHECK(d_no_gpu.action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(d_no_gpu.action == WinRemoteAction::kDisableRemote);
     CHECK(d_no_gpu.reason == WinRemoteFallbackReason::kGpuCompositingUnavailable);
     CHECK(p_no_gpu.is_fallen_back() && !p_no_gpu.is_active());
   }
@@ -578,7 +553,6 @@ int TestWinRemotePolicy() {
 
     // Normal EvaluateStart still activates cleanly at epoch 1.
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     const WinRemoteDecision started = policy.EvaluateStart(env, luid);
     CHECK(started.action == WinRemoteAction::kUseRemote);
@@ -590,11 +564,11 @@ int TestWinRemotePolicy() {
     CHECK(policy.OnAdapterLuid(WinAdapterLuid{9u, 0}).action ==
           WinRemoteAction::kIgnore);
     WinRemoteEnvConfig disabled_env;
-    disabled_env.explicit_disable = true;
+    disabled_env.shell_enabled = false;
     disabled_env.gpu_compositing_available = true;
     const WinRemoteDecision rejected =
         policy.EvaluateStart(disabled_env, WinAdapterLuid{9u, 0});
-    CHECK(rejected.action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(rejected.action == WinRemoteAction::kDisableRemote);
     CHECK(rejected.reason == WinRemoteFallbackReason::kDisabledBySwitch);
     CHECK(policy.is_fallen_back());
   }
@@ -603,12 +577,11 @@ int TestWinRemotePolicy() {
   {
     WinRemoteWinPolicy policy;
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     const WinAdapterLuid zero_luid{0u, 0};
     CHECK(!zero_luid.IsValid());
     const WinRemoteDecision d = policy.EvaluateStart(env, zero_luid);
-    CHECK(d.action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(d.action == WinRemoteAction::kDisableRemote);
     CHECK(d.reason == WinRemoteFallbackReason::kInvalidAdapterLuid);
     CHECK(policy.is_fallen_back());
     CHECK(!policy.is_active());
@@ -617,11 +590,10 @@ int TestWinRemotePolicy() {
   }
 
   // 3. LUID matching, adapter switch -> rebuild at epoch + 1 (not a device loss),
-  //    and subsequent invalid LUID -> fallback.
+  //    and subsequent invalid LUID -> disable remote.
   {
     WinRemoteWinPolicy policy;
     WinRemoteEnvConfig env;
-    env.default_enabled = true;
     env.gpu_compositing_available = true;
     const WinAdapterLuid luid_a{0x1234u, 0};
     const WinAdapterLuid luid_b{0x5678u, 1};
@@ -646,16 +618,16 @@ int TestWinRemotePolicy() {
     CHECK(policy.recent_loss_count() == 0u);
     CHECK(policy.total_recoveries() == 0u);
 
-    // Invalid LUID after active -> fallback with epoch advance.
+    // Invalid LUID after active -> disable remote with epoch advance.
     const WinRemoteDecision d3 = policy.OnAdapterLuid(WinAdapterLuid{0u, 0});
-    CHECK(d3.action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(d3.action == WinRemoteAction::kDisableRemote);
     CHECK(d3.epoch == 3u);
     CHECK(d3.reason == WinRemoteFallbackReason::kInvalidAdapterLuid);
     CHECK(policy.is_fallen_back());
   }
 
   // 4. IV_DEVICE_LOST: strict epoch + 1, recovery below threshold, automatic
-  //    circuit-breaker fallback to ADR-007 at threshold (sticky).
+  //    circuit-breaker disable remote at threshold (sticky).
   {
     WinRemotePolicyConfig cfg;
     cfg.max_losses_before_fallback = 3;
@@ -665,7 +637,6 @@ int TestWinRemotePolicy() {
     WinRemoteWinPolicy policy(cfg);
 
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     const WinAdapterLuid luid{0xABCDu, 0};
     CHECK(policy.EvaluateStart(env, luid).action == WinRemoteAction::kUseRemote);
@@ -683,9 +654,9 @@ int TestWinRemotePolicy() {
     CHECK(policy.recent_loss_count() == 2u);
     CHECK(policy.total_recoveries() == 2u);
 
-    // 3rd loss within 60s window trips circuit breaker -> ADR-007 fallback.
+    // 3rd loss within 60s window trips circuit breaker -> kDisableRemote.
     const WinRemoteDecision l3 = policy.OnDeviceLost(40'000);
-    CHECK(l3.action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(l3.action == WinRemoteAction::kDisableRemote);
     CHECK(l3.epoch == 4u);
     CHECK(l3.reason == WinRemoteFallbackReason::kDeviceLostBudgetExceeded);
     CHECK(policy.is_fallen_back());
@@ -693,28 +664,24 @@ int TestWinRemotePolicy() {
     CHECK(std::string(WinRemoteFallbackReasonName(l3.reason)) ==
           "device_lost_budget_exceeded");
 
-    // Sticky fallback: later calls cannot re-enter remote mode.
+    // Sticky disable: later calls cannot re-enter remote mode.
     CHECK(policy.EvaluateStart(env, luid).action ==
-          WinRemoteAction::kFallbackToLegacy);
+          WinRemoteAction::kDisableRemote);
     CHECK(policy.OnAdapterLuid(luid).action ==
-          WinRemoteAction::kFallbackToLegacy);
+          WinRemoteAction::kDisableRemote);
     CHECK(policy.OnDeviceLost(200'000).action ==
-          WinRemoteAction::kFallbackToLegacy);
+          WinRemoteAction::kDisableRemote);
     CHECK(!policy.OnPresentSuccess());
   }
 
   // 5. Sliding window expiry, exact boundary, out-of-order timestamps,
   //    INT64_MIN->0 unsigned diff, and loss_window_ms <= 0 lifetime mode.
   {
-    // Out-of-order 60000 -> 0 -> 60001 with 60000ms window:
-    // At 0, `60000 - 0 >= 60000` so the stale out-of-order `0` is pruned
-    // immediately (count stays 1); at 60001, both 60000 and 60001 remain (2).
     WinRemotePolicyConfig cfg;
     cfg.max_losses_before_fallback = 3;
     cfg.loss_window_ms = 60'000;
     WinRemoteWinPolicy policy(cfg);
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     CHECK(policy.EvaluateStart(env, WinAdapterLuid{1u, 0}).action ==
           WinRemoteAction::kUseRemote);
@@ -729,15 +696,11 @@ int TestWinRemotePolicy() {
     CHECK(policy.recent_loss_count() == 2u);
   }
   {
-    // Out-of-order 60000 -> 60001 -> 0 with 60000ms window:
-    // The late-arriving expired `0` MUST NOT be counted as a 3rd in-window
-    // loss and falsely trip fallback (epoch still advances to 4, count stays 2).
     WinRemotePolicyConfig cfg;
     cfg.max_losses_before_fallback = 3;
     cfg.loss_window_ms = 60'000;
     WinRemoteWinPolicy policy(cfg);
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     CHECK(policy.EvaluateStart(env, WinAdapterLuid{1u, 0}).action ==
           WinRemoteAction::kUseRemote);
@@ -753,14 +716,11 @@ int TestWinRemotePolicy() {
     CHECK(!policy.is_fallen_back());
   }
   {
-    // INT64_MIN -> 0 with 60000ms window: unsigned subtraction avoids signed
-    // overflow and prunes INT64_MIN cleanly.
     WinRemotePolicyConfig cfg;
     cfg.max_losses_before_fallback = 3;
     cfg.loss_window_ms = 60'000;
     WinRemoteWinPolicy policy(cfg);
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     CHECK(policy.EvaluateStart(env, WinAdapterLuid{1u, 0}).action ==
           WinRemoteAction::kUseRemote);
@@ -771,33 +731,28 @@ int TestWinRemotePolicy() {
     CHECK(policy.recent_loss_count() == 1u);
   }
   {
-    // Exact `== loss_window_ms` (60000 ms) boundary prunes the entry at 1000.
     WinRemotePolicyConfig cfg;
     cfg.max_losses_before_fallback = 3;
     cfg.loss_window_ms = 60'000;
     WinRemoteWinPolicy policy(cfg);
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     CHECK(policy.EvaluateStart(env, WinAdapterLuid{1u, 0}).action ==
           WinRemoteAction::kUseRemote);
 
     CHECK(policy.OnDeviceLost(1'000).action == WinRemoteAction::kRebuildRemote);
     CHECK(policy.OnDeviceLost(2'000).action == WinRemoteAction::kRebuildRemote);
-    // 61000 - 1000 == 60000 (exact boundary) -> 1000 pruned, 2000 kept.
     const WinRemoteDecision d = policy.OnDeviceLost(61'000);
     CHECK(d.action == WinRemoteAction::kRebuildRemote);
     CHECK(d.epoch == 4u);
     CHECK(policy.recent_loss_count() == 2u);
   }
   {
-    // loss_window_ms <= 0 means lifetime counting (never expires).
     WinRemotePolicyConfig cfg;
     cfg.max_losses_before_fallback = 3;
     cfg.loss_window_ms = 0;
     WinRemoteWinPolicy policy(cfg);
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     CHECK(policy.EvaluateStart(env, WinAdapterLuid{1u, 0}).action ==
           WinRemoteAction::kUseRemote);
@@ -806,37 +761,33 @@ int TestWinRemotePolicy() {
     CHECK(policy.OnDeviceLost(10'000'000).action ==
           WinRemoteAction::kRebuildRemote);
     const WinRemoteDecision d3 = policy.OnDeviceLost(99'000'000);
-    CHECK(d3.action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(d3.action == WinRemoteAction::kDisableRemote);
     CHECK(d3.reason == WinRemoteFallbackReason::kDeviceLostBudgetExceeded);
   }
   {
-    // Active-state second EvaluateStart with disabled gate advances epoch.
     WinRemoteWinPolicy policy;
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     CHECK(policy.EvaluateStart(env, WinAdapterLuid{1u, 0}).epoch == 1u);
-    env.explicit_disable = true;
+    env.shell_enabled = false;
     const WinRemoteDecision exit_d =
         policy.EvaluateStart(env, WinAdapterLuid{1u, 0});
-    CHECK(exit_d.action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(exit_d.action == WinRemoteAction::kDisableRemote);
     CHECK(exit_d.reason == WinRemoteFallbackReason::kDisabledBySwitch);
     CHECK(exit_d.epoch == 2u);
   }
   {
-    // initial_epoch = UINT64_MAX: must NEVER wrap to 0; trips fallback cleanly.
     WinRemotePolicyConfig cfg;
     cfg.initial_epoch = UINT64_MAX;
     WinRemoteWinPolicy policy(cfg);
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     const WinRemoteDecision start =
         policy.EvaluateStart(env, WinAdapterLuid{1u, 0});
     CHECK(start.action == WinRemoteAction::kUseRemote);
     CHECK(start.epoch == UINT64_MAX);
     const WinRemoteDecision lost = policy.OnDeviceLost(1'000);
-    CHECK(lost.action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(lost.action == WinRemoteAction::kDisableRemote);
     CHECK(lost.epoch == UINT64_MAX);
     CHECK(lost.reason == WinRemoteFallbackReason::kPermanentHostFailure);
     CHECK(policy.is_fallen_back());
@@ -851,7 +802,6 @@ int TestWinRemotePolicy() {
     cfg.stable_duration_ms_to_reset = 0;
     WinRemoteWinPolicy policy(cfg);
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     CHECK(policy.EvaluateStart(env, WinAdapterLuid{42u, 0}).action ==
           WinRemoteAction::kUseRemote);
@@ -864,12 +814,10 @@ int TestWinRemotePolicy() {
       CHECK(!policy.OnPresentSuccess());
       CHECK(policy.recent_loss_count() == 2u);
     }
-    // 5th consecutive present resets the loss budget!
     CHECK(policy.OnPresentSuccess());
     CHECK(policy.recent_loss_count() == 0u);
     CHECK(policy.consecutive_presents() == 5u);
 
-    // Subsequent 2 losses within the same 60s window now recover cleanly.
     CHECK(policy.OnDeviceLost(3'000).action == WinRemoteAction::kRebuildRemote);
     CHECK(policy.consecutive_presents() == 0u);
     CHECK(policy.OnDeviceLost(4'000).action == WinRemoteAction::kRebuildRemote);
@@ -880,7 +828,6 @@ int TestWinRemotePolicy() {
   // Sixty good frames between crashes must not erase the prior loss.
   {
     WinRemoteEnvConfig env;
-    env.explicit_enable = true;
     env.gpu_compositing_available = true;
     WinRemoteWinPolicy burst;
     CHECK(burst.EvaluateStart(env, {42u, 0}).action == WinRemoteAction::kUseRemote);
@@ -889,7 +836,7 @@ int TestWinRemotePolicy() {
       for (int i = 1; i <= 60; ++i)
         CHECK(!burst.OnPresentSuccess(loss + i * 16));
     }
-    CHECK(burst.OnDeviceLost(5000).action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(burst.OnDeviceLost(5000).action == WinRemoteAction::kDisableRemote);
 
     WinRemoteWinPolicy stable;
     CHECK(stable.EvaluateStart(env, {42u, 0}).action == WinRemoteAction::kUseRemote);
@@ -906,12 +853,12 @@ int TestWinRemotePolicy() {
     CHECK(stable.OnPresentSuccess(62'029));
   }
 
-  // 7. Explicit permanent host failure trips fallback cleanly.
+  // 7. Explicit permanent host failure trips disable cleanly.
   {
     WinRemoteWinPolicy policy;
     const WinRemoteDecision d =
         policy.TripPermanentFailure(WinRemoteFallbackReason::kPermanentHostFailure);
-    CHECK(d.action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(d.action == WinRemoteAction::kDisableRemote);
     CHECK(d.epoch == 2u);
     CHECK(d.reason == WinRemoteFallbackReason::kPermanentHostFailure);
     CHECK(policy.is_fallen_back());
@@ -922,27 +869,16 @@ int TestWinRemotePolicy() {
 
 int TestWinRemotePrewarmAndLocalLibOverrideMatrix() {
   using namespace zan;
-  // Exhaustive 2^7 = 128-state truth table for EvaluateWinRemoteGate,
-  // ShouldSkipLegacyWinPrewarm, and ShouldLogWinRemoteStartupDisabled.
-  for (int mask = 0; mask < 128; ++mask) {
+  // Exhaustive 2^3 = 8-state truth table for EvaluateWinRemoteGate and
+  // ShouldLogWinRemoteStartupDisabled under ADR-017 remote-only mode.
+  for (int mask = 0; mask < 8; ++mask) {
     WinRemoteEnvConfig env;
     env.shell_enabled = (mask & 1) != 0;
-    env.explicit_enable = (mask & 2) != 0;
-    env.explicit_disable = (mask & 4) != 0;
-    env.default_enabled = (mask & 8) != 0;
-    env.local_lib_override = (mask & 16) != 0;
-    env.gpu_compositing_available = (mask & 32) != 0;
-    env.dlls_available = (mask & 64) != 0;
+    env.gpu_compositing_available = (mask & 2) != 0;
+    env.dlls_available = (mask & 4) != 0;
 
-    // 1. EvaluateWinRemoteGate precedence:
-    //    shell/disable > local_lib_override (unless explicit_enable) >
-    //    enable/default > gpu_compositing_available > dlls.
     WinRemoteFallbackReason expected_gate = WinRemoteFallbackReason::kNone;
-    if (!env.shell_enabled || env.explicit_disable) {
-      expected_gate = WinRemoteFallbackReason::kDisabledBySwitch;
-    } else if (env.local_lib_override && !env.explicit_enable) {
-      expected_gate = WinRemoteFallbackReason::kDisabledBySwitch;
-    } else if (!env.explicit_enable && !env.default_enabled) {
+    if (!env.shell_enabled) {
       expected_gate = WinRemoteFallbackReason::kDisabledBySwitch;
     } else if (!env.gpu_compositing_available) {
       expected_gate = WinRemoteFallbackReason::kGpuCompositingUnavailable;
@@ -950,80 +886,19 @@ int TestWinRemotePrewarmAndLocalLibOverrideMatrix() {
       expected_gate = WinRemoteFallbackReason::kMissingDlls;
     }
     CHECK(EvaluateWinRemoteGate(env) == expected_gate);
-
-    // 2. ShouldSkipLegacyWinPrewarm delegates directly to EvaluateWinRemoteGate.
-    const bool expected_skip = (expected_gate == WinRemoteFallbackReason::kNone);
-    CHECK(ShouldSkipLegacyWinPrewarm(env) == expected_skip);
-
-    // 3. ShouldLogWinRemoteStartupDisabled must NEVER log when !shell_enabled
-    //    or explicit_disable is set.
-    const bool expected_log = env.shell_enabled &&
-                              (env.explicit_enable || env.default_enabled) &&
-                              !env.explicit_disable;
-    CHECK(ShouldLogWinRemoteStartupDisabled(env) == expected_log);
-    if (!env.shell_enabled) {
-      CHECK(!ShouldLogWinRemoteStartupDisabled(env));
-    }
+    CHECK(ShouldLogWinRemoteStartupDisabled(env) == env.shell_enabled);
   }
 
-  // Spot-check key scenarios explicitly:
-  // (a) default_enabled=true + --zan-invar-lib (local_lib_override=true) without
-  //     --zan-win-remote-gpu must fall back to local and NOT skip prewarm.
+  // GPU compositing unavailable fails open to kDisableRemote.
   {
     WinRemoteEnvConfig env;
-    env.default_enabled = true;
-    env.local_lib_override = true;
-    env.gpu_compositing_available = true;
-    env.dlls_available = true;
-    CHECK(EvaluateWinRemoteGate(env) ==
-          WinRemoteFallbackReason::kDisabledBySwitch);
-    CHECK(!ShouldSkipLegacyWinPrewarm(env));
-  }
-  // (b) default_enabled=true + --zan-invar-lib + --zan-win-remote-gpu
-  //     (explicit_enable=true) uses remote and skips legacy prewarm.
-  {
-    WinRemoteEnvConfig env;
-    env.default_enabled = true;
-    env.local_lib_override = true;
-    env.explicit_enable = true;
-    env.gpu_compositing_available = true;
-    env.dlls_available = true;
-    CHECK(EvaluateWinRemoteGate(env) == WinRemoteFallbackReason::kNone);
-    CHECK(ShouldSkipLegacyWinPrewarm(env));
-  }
-  // (c) default_enabled=true + missing remote DLLs -> must NOT skip legacy prewarm.
-  {
-    WinRemoteEnvConfig env;
-    env.default_enabled = true;
-    env.gpu_compositing_available = true;
-    env.dlls_available = false;
-    CHECK(!ShouldSkipLegacyWinPrewarm(env));
-  }
-  // (d) --disable-zan-shell + default_enabled=true -> no startup log, no skip.
-  {
-    WinRemoteEnvConfig env;
-    env.shell_enabled = false;
-    env.default_enabled = true;
-    env.gpu_compositing_available = true;
-    env.dlls_available = true;
-    CHECK(EvaluateWinRemoteGate(env) ==
-          WinRemoteFallbackReason::kDisabledBySwitch);
-    CHECK(!ShouldSkipLegacyWinPrewarm(env));
-    CHECK(!ShouldLogWinRemoteStartupDisabled(env));
-  }
-  // (e) GPU compositing unavailable (switch, blocklist, or prefs) -> both
-  //     prewarm and EvaluateStart select legacy host with kGpuCompositingUnavailable.
-  {
-    WinRemoteEnvConfig env;
-    env.default_enabled = true;
     env.gpu_compositing_available = false;
     env.dlls_available = true;
     CHECK(EvaluateWinRemoteGate(env) ==
           WinRemoteFallbackReason::kGpuCompositingUnavailable);
-    CHECK(!ShouldSkipLegacyWinPrewarm(env));
     WinRemoteWinPolicy policy;
     const WinRemoteDecision d = policy.EvaluateStart(env, WinAdapterLuid{1u, 0});
-    CHECK(d.action == WinRemoteAction::kFallbackToLegacy);
+    CHECK(d.action == WinRemoteAction::kDisableRemote);
     CHECK(d.reason == WinRemoteFallbackReason::kGpuCompositingUnavailable);
     CHECK(policy.is_fallen_back());
   }

@@ -329,84 +329,53 @@ class NativeCI(unittest.TestCase):
         }
 
 
-    def test_parallel_tail_failures_drain_both_sides_before_return(self):
+    def test_gpu_build_failure_blocks_warp(self):
         base = self._base_win_ci_env(browser_changed=False)
-        parent = threading.current_thread()
-        for smoke_rc, gpu_rc in ((23, 0), (0, 37), (23, 37), (None, 0), (0, None), (None, None)):
-            with self.subTest(smoke=smoke_rc, gpu=gpu_rc):
-                barrier = threading.Barrier(2, timeout=5.0)
-                smoke, gpu, warp = [], [], []
+        for gpu_rc in (37, None):
+            with self.subTest(gpu=gpu_rc):
+                gpu, warp = [], []
 
                 def fake_run(cmd, *, env, cwd):
-                    if cmd[0].endswith("win_embed_smoke.exe"):
-                        smoke.append(threading.current_thread())
-                        steps, code, name = smoke, smoke_rc, "smoke"
-                    elif (("--prod-out" in cmd and "ui/scripts/build-win-gpu.py" in cmd) or
+                    if (("--prod-out" in cmd and "ui/scripts/build-win-gpu.py" in cmd) or
                           "ui/deps/invar/packages/host/wire/iv_wire.c" in cmd or
                           "ui/deps/invar/packages/host_remote/native/remote_ops.c" in cmd or
                           "ui/scripts/remote_win_gpu_test.cpp" in cmd or
                           os.path.join("ui", "out", "remote_win_gpu_test.o") in cmd):
-                        gpu.append(threading.current_thread())
-                        steps, code, name = gpu, gpu_rc, "gpu"
-                    else:
-                        if "--resolve-gpu-native-dir" in cmd:
-                            return 0, "/mock/gpu/native\n"
-                        if cmd[0].endswith("remote_win_gpu_test.exe"):
-                            warp.append(cmd)
-                        return 0, ""
-                    if len(steps) == 1:
-                        barrier.wait()
-                    if len(steps) == 2:
-                        if code is None:
-                            raise OSError(name + " launch failed")
-                        return code, name + " second\n"
-                    return 0, name + str(len(steps)) + "\n"
+                        gpu.append(cmd)
+                        if len(gpu) == 2:
+                            if gpu_rc is None:
+                                raise OSError("gpu launch failed")
+                            return gpu_rc, "gpu second\n"
+                        return 0, f"gpu{len(gpu)}\n"
+                    if "--resolve-gpu-native-dir" in cmd:
+                        return 0, "/mock/gpu/native\n"
+                    if cmd[0].endswith("remote_win_gpu_test.exe"):
+                        warp.append(cmd)
+                    return 0, ""
 
                 with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run):
                     rc, out, _ = run_win_ci.run_lane_a(base, cwd=str(self.root))
                 self.assertEqual(warp, [])
-                self.assertEqual(smoke, [parent] * (3 if smoke_rc == 0 else 2))
-                self.assertEqual(len(gpu), 5 if gpu_rc == 0 else 2)
-                self.assertNotIn(parent, gpu)
-                self.assertFalse(any(thread.is_alive() for thread in gpu))
-                for name, code in (("smoke", smoke_rc), ("gpu", gpu_rc)):
-                    self.assertIn(name + "1\n", out)
-                    self.assertIn(name + (" launch failed" if code is None else " second\n"), out)
-                    if code == 0:
-                        self.assertIn(name + "3\n", out)
-                        if name == "gpu":
-                            self.assertIn("gpu4\n", out)
-                            self.assertIn("gpu5\n", out)
-                expected_smoke = 1 if smoke_rc is None else smoke_rc
+                self.assertEqual(len(gpu), 2)
                 expected_gpu = 1 if gpu_rc is None else gpu_rc
-                self.assertEqual(rc, expected_smoke or expected_gpu)
-                self.assertIn(f"smoke rc={expected_smoke}, gpu_build rc={expected_gpu}", out)
-                self.assertIn("parallel_wall", out)
+                self.assertEqual(rc, expected_gpu)
+                self.assertIn(f"gpu_build rc={expected_gpu}", out)
 
-    def test_parallel_tail_keeps_output_on_cdb_or_warp_launch_error(self):
+    def test_warp_launch_error_keeps_output(self):
         base = self._base_win_ci_env()
-        for cdb in (True, False):
-            with self.subTest(cdb=cdb):
-                def fake_run(cmd, *, env, cwd):
-                    if cmd[0] == base["ZAN_WIN_CDB_PATH"]:
-                        raise OSError("cdb unavailable")
-                    if cmd[0].endswith("remote_win_gpu_test.exe"):
-                        raise OSError("WARP unavailable")
-                    if cdb and cmd[0].endswith("win_embed_smoke.exe") and len(cmd) == 2:
-                        return 42, "smoke crash\n"
-                    return 0, f"ok {cmd[-1]}\n"
 
-                with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run):
-                    rc, out, _ = run_win_ci.run_lane_a(base, cwd=str(self.root))
-                self.assertEqual(rc, 42 if cdb else 1)
-                self.assertIn("ok --expect-clear-fail", out)
-                self.assertIn("zan_invar_gpu_test.dll", out)
-                self.assertIn("cdb unavailable" if cdb else "WARP unavailable", out)
-                if cdb:
-                    self.assertIn("smoke crash", out)
-                    self.assertNotIn("WARP unavailable", out)
+        def fake_run(cmd, *, env, cwd):
+            if cmd[0].endswith("remote_win_gpu_test.exe"):
+                raise OSError("WARP unavailable")
+            return 0, "/mock/gpu/native\n" if "--resolve-gpu-native-dir" in cmd else f"ok {cmd[-1]}\n"
 
-    def test_gpu_test_cas_failure_preserves_smoke_and_blocks_warp(self):
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run):
+            rc, out, _ = run_win_ci.run_lane_a(base, cwd=str(self.root))
+        self.assertEqual(rc, 1)
+        self.assertIn("zan_invar_gpu_test.dll", out)
+        self.assertIn("WARP unavailable", out)
+
+    def test_gpu_test_cas_failure_blocks_warp(self):
         env = dict(self._base_win_ci_env(), ZAN_CPP_CAS_DIR=str(self.root / "cas"), CXX="mock-cxx")
 
         def fake_cas(cmd, out, *, work, run):
@@ -419,10 +388,9 @@ class NativeCI(unittest.TestCase):
                 mock.patch.object(run_win_ci, "_run_step", return_value=(0, "ok\n")) as step:
             rc, out, _ = run_win_ci.run_lane_a(env, cwd=str(self.root))
         self.assertEqual(rc, 54)
-        self.assertEqual(cas.call_count, 2)
+        self.assertEqual(cas.call_count, 1)
         self.assertIn("remote_win_gpu_test.cpp cas=fail", out)
         self.assertIn("compile failed", out)
-        self.assertIn("smoke_r3", out)
         self.assertFalse(any(c.args[0][0].endswith("remote_win_gpu_test.exe") for c in step.call_args_list))
 
     def test_run_win_ci_browser_false_skips_inventory_and_trace(self):
@@ -737,34 +705,6 @@ class NativeCI(unittest.TestCase):
                 mock.patch("sys.stdout", io.StringIO()):
             rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
         self.assertEqual(rc, 7)
-
-    def test_run_win_ci_smoke_r3_failure_runs_cdb_fallback(self):
-        env = self._base_win_ci_env(browser_changed=False)
-        smoke_exec = str(self.root / "ui" / "out" / "win_embed_smoke.exe")
-        cdb_calls: list[list[str]] = []
-
-        def fake_run(cmd, *, env: dict[str, str], cwd=None):
-            cmd_list = list(cmd)
-            if cmd_list == [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll")]:
-                return 42, "smoke crash\n"
-            if cmd_list[0] == env["ZAN_WIN_CDB_PATH"]:
-                cdb_calls.append(cmd_list)
-                return 0, "CDB_STACK_TRACE\n"
-            return 0, "/mock/gpu/native\n" if "--resolve-gpu-native-dir" in cmd_list else ""
-
-        buf = io.StringIO()
-        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
-                mock.patch("sys.stdout", buf):
-            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
-        self.assertEqual(rc, 42)
-        self.assertEqual(len(cdb_calls), 1)
-        self.assertEqual(
-            cdb_calls[0],
-            [env["ZAN_WIN_CDB_PATH"], "-g", "-c", "r; .exr -1; kp; q", smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll")],
-        )
-        out = buf.getvalue()
-        self.assertIn("win_embed_smoke failed with RC=42", out)
-        self.assertIn("CDB_STACK_TRACE", out)
 
     def test_run_win_ci_reconfigures_cp1252_stdout_for_utf8_output(self):
         env = self._base_win_ci_env(browser_changed=False)

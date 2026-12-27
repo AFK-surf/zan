@@ -23,9 +23,6 @@ on:
       signed_windows:
         type: boolean
         default: false
-      win_remote_enable:
-        type: boolean
-        default: false
       repeats:
         type: string
         default: '1'
@@ -216,7 +213,6 @@ jobs:
         run: |
           node scripts/release/sign-win.mjs --verify "dist/win32-x64/Zan-Setup-${ZAN_VERSION}-win32-x64.exe" \
             "C:/Program Files/Zan" "C:/Program Files/Zan/Application/chrome.exe" \
-            "C:/Program Files/Zan/Application/zan_invar_shell.dll" \
             "C:/Program Files/Zan/Application/zan_remote.dll" \
             "C:/Program Files/Zan/Application/zan_invar_gpu.dll"
 
@@ -305,18 +301,6 @@ jobs:
         timeout-minutes: 2
         shell: bash
         run: python ui/scripts/real_browser/profiles.py --suite layout "$CANDIDATE_FLAG" "$CANDIDATE"
-
-      - name: Run layout (legacy fallback)
-        if: success() && inputs.version != '' && runner.os == 'Windows'
-        timeout-minutes: 2
-        shell: bash
-        run: python ui/scripts/real_browser/profiles.py --suite layout --win-remote-mode disable "$CANDIDATE_FLAG" "$CANDIDATE"
-
-      - name: Run layout (remote GPU)
-        if: success() && inputs.version != '' && runner.os == 'Windows' && inputs.win_remote_enable
-        timeout-minutes: 2
-        shell: bash
-        run: python ui/scripts/real_browser/profiles.py --suite layout --win-remote-mode enable "$CANDIDATE_FLAG" "$CANDIDATE"
 
       - name: Summarize Windows browser crashes
         if: failure() && runner.os == 'Windows'

@@ -20,8 +20,6 @@
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #elif BUILDFLAG(IS_WIN)
-#include <windows.h>
-
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #endif
 #include "ui/views/controls/native/native_view_host.h"
@@ -255,15 +253,6 @@ bool ZanSpaceTipWidget::Show(views::Widget* anchor_widget,
       return false;
     }
     invar_attached_ = true;
-#if BUILDFLAG(IS_WIN)
-    const auto handle = WinNativeSurfaceHandle::FromRaw(nv);
-    if (HWND child = handle.local_hwnd(); child && ::IsWindow(child)) {
-      const LONG_PTR ex = ::GetWindowLongPtrW(child, GWL_EXSTYLE);
-      ::SetWindowLongPtrW(child, GWL_EXSTYLE,
-                          ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
-      ::EnableWindow(child, FALSE);
-    }
-#endif
   }
 
   const gfx::Rect bounds(place.popup_screen.x, place.popup_screen.y,

@@ -30,24 +30,15 @@ bool IsInvarUiEnabled() {
   base::debug::Alias(kRemoteHost);
 #elif BUILDFLAG(IS_WIN)
   static constexpr char kWinRemoteDefault[] = "ZAN_WIN_REMOTE_DEFAULT_V1";
+  static constexpr char kWinRemoteOnly[] = "ZAN_WIN_REMOTE_ONLY_V1";
   base::debug::Alias(kWinRemoteDefault);
+  base::debug::Alias(kWinRemoteOnly);
 #endif
   return IsShellEnabled();
 }
 
 bool IsTopToolbarHiddenByDefault() {
   return IsShellEnabled();
-}
-
-bool IsWinRemoteGpuExplicitlyEnabled() {
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-  return IsInvarUiEnabled() && cmd->HasSwitch(kZanWinRemoteGpuSwitch) &&
-         !cmd->HasSwitch(kDisableZanWinRemoteGpuSwitch);
-}
-
-bool IsWinRemoteGpuExplicitlyDisabled() {
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-  return cmd->HasSwitch(kDisableZanWinRemoteGpuSwitch);
 }
 
 bool IsRailInPlaceHostEnabled() {
@@ -63,7 +54,7 @@ bool IsRailInPlaceDevEnabled() {
       cmd->HasSwitch(kDisableZanRailInPlaceSwitch));
 }
 
-#if !BUILDFLAG(IS_MAC)
+#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
 base::FilePath GetInvarLibraryPath() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
   if (cmd->HasSwitch(kZanInvarLibSwitch)) {
@@ -74,20 +65,11 @@ base::FilePath GetInvarLibraryPath() {
   if (!base::PathService::Get(base::DIR_EXE, &exe_dir)) {
     return base::FilePath();
   }
-#if BUILDFLAG(IS_WIN)
-  return exe_dir.AppendASCII("zan_invar_shell.dll");
-#else
   return exe_dir.AppendASCII("libzan_invar_shell.so");
-#endif
 }
 #endif
 
 #if BUILDFLAG(IS_WIN)
-bool HasExplicitInvarLibSwitch() {
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-  return cmd && cmd->HasSwitch(kZanInvarLibSwitch);
-}
-
 bool HasExplicitRemoteLibSwitch() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
   return cmd && cmd->HasSwitch(kZanRemoteLibSwitch);
@@ -98,12 +80,6 @@ WinRemoteEnvConfig BuildWinRemoteEnvConfig(const base::FilePath& remote_dll,
                                            bool gpu_compositing_available) {
   WinRemoteEnvConfig env;
   env.shell_enabled = IsShellEnabled();
-  env.explicit_enable = IsWinRemoteGpuExplicitlyEnabled();
-  env.explicit_disable = IsWinRemoteGpuExplicitlyDisabled();
-  env.default_enabled = true;
-  env.local_lib_override = HasExplicitInvarLibSwitch() &&
-                           !env.explicit_enable &&
-                           !HasExplicitRemoteLibSwitch();
   env.gpu_compositing_available = gpu_compositing_available;
   env.dlls_available = !remote_dll.empty() && !gpu_dll.empty() &&
                        base::PathExists(remote_dll) &&

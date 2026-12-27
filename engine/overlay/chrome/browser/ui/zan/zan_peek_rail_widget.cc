@@ -24,9 +24,6 @@
 #elif BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #endif
-#if BUILDFLAG(IS_WIN)
-#include "chrome/browser/ui/zan/zan_vsync_pump.h"
-#endif
 
 namespace zan {
 
@@ -177,8 +174,6 @@ bool ZanPeekRailWidget::Attach() {
   // Shown at once (nothing drawn in it yet): a hidden popup may never present
   // a frame, and so never tell one.
 #if BUILDFLAG(IS_WIN)
-  ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
-                                          widget_.get());
   if (IsRemoteRail(owner_)) {
     remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
         base::BindRepeating(&ZanPeekRailWidget::OnWinRemoteFallback,
@@ -239,9 +234,6 @@ void ZanPeekRailWidget::SetBoundsInScreen(const gfx::Rect& bounds) {
   }
 #endif
   SyncInvarNativeViewBoundsPlatform(host_, ViewOfId());
-#if BUILDFLAG(IS_WIN)
-  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
-#endif
 }
 
 void ZanPeekRailWidget::SetOpacity(float opacity) {
@@ -302,11 +294,6 @@ void ZanPeekRailWidget::Push(base::DictValue state, bool shown) {
       Receipts()[ticket] = weak_factory_.GetWeakPtr();
     }
   }
-#if BUILDFLAG(IS_WIN)
-  if (changed) {
-    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
-  }
-#endif
 }
 
 void ZanPeekRailWidget::Cancel() {
@@ -329,9 +316,6 @@ void ZanPeekRailWidget::Cancel() {
 void ZanPeekRailWidget::EndLease() {
 #if BUILDFLAG(IS_WIN)
   remote_fallback_sub_ = {};
-  if (surface_id_ > 0) {
-    ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
-  }
 #endif
   Cancel();
   if (const int32_t token = lease_.token()) {

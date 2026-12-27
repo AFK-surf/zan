@@ -289,9 +289,13 @@ def validate_v2_layout(install_root: Path, expected_version: str, display_versio
     mp = install_root / ".zan-installed"
     marker = parse_machine_marker(mp.read_text(encoding="utf-8")) if mp.is_file() else {}
     residual = sorted(p.name for p in install_root.iterdir() if p.name.lower().startswith(".staging-")) if install_root.is_dir() else []
+    has_ui_dlls = (
+        ((app_dir / "zan_remote.dll").is_file() and (app_dir / "zan_invar_gpu.dll").is_file())
+        or (app_dir / "zan_invar_shell.dll").is_file()
+    )
     errors = _check_root_integrity(install_root) + [e for e in (
         f"missing {app_dir / 'chrome.exe'}" if not (app_dir / "chrome.exe").is_file() else "",
-        f"missing {app_dir / 'zan_invar_shell.dll'}" if require_shell_dll and not (app_dir / "zan_invar_shell.dll").is_file() else "",
+        f"missing UI DLLs in {app_dir}" if require_shell_dll and not has_ui_dlls else "",
         f"{expected_app}/zan-version.json={bver!r}, want {expected_version!r}" if bver != expected_version else "",
         ptr_err,
         f".zan-installed mismatch: {marker!r}, want {LAYOUT_V2}/{expected_version}/{expected_app}" if marker.get("layout") != LAYOUT_V2 or marker.get("version") != expected_version or marker.get("app") != expected_app or expected_app not in marker.get("owned", []) else "",
@@ -336,7 +340,13 @@ def validate_adr011_layout(
     legacy_lower = {n.lower() for n in legacy_dirs}
     missing_tracked = [n for n in legacy_dirs if n.lower() in allowed_lower and n.lower() not in tracked_lower]
     stale_owned = [n for n in tracked_legacy if n.lower() not in legacy_lower]
-    shell_dll = install_root / "Application" / "zan_invar_shell.dll"
+    remote_dll = install_root / "Application" / "zan_remote.dll"
+    gpu_dll = install_root / "Application" / "zan_invar_gpu.dll"
+    legacy_dll = install_root / "Application" / "zan_invar_shell.dll"
+    has_ui_dlls = (
+        (remote_dll.is_file() and not remote_dll.is_symlink() and gpu_dll.is_file() and not gpu_dll.is_symlink())
+        or (legacy_dll.is_file() and not legacy_dll.is_symlink())
+    )
     resolved = resolve_expected_active_app(install_root, strict_current=True)
     errors = _check_root_integrity(install_root) + [e for e in (
         f"missing {install_root / 'Application' / 'chrome.exe'}" if not (install_root / "Application" / "chrome.exe").is_file() else "",
@@ -344,7 +354,7 @@ def validate_adr011_layout(
         f".zan-installed={marker!r}, want {LAYOUT_V1} zan={expected_version!r}" if marker.get("layout") != LAYOUT_V1 or marker.get("version") != expected_version else "",
         "unexpected current.json in v1 layout" if (install_root / "current.json").exists() else "",
         f"HKLM DisplayVersion={display_version!r}, want {expected_version!r}" if display_version != expected_version else "",
-        f"missing {shell_dll}" if require_shell_dll and (not shell_dll.is_file() or shell_dll.is_symlink()) else "",
+        f"missing Windows UI DLLs in {install_root / 'Application'}" if require_shell_dll and not has_ui_dlls else "",
         f"residual temporary directories: {residual_temp}" if residual_temp else "",
         f"residual legacy app-* directories: {unexpected_legacy}" if unexpected_legacy else "",
         f"busy legacy app-* missing from .zan-installed owned=: {missing_tracked}" if missing_tracked else "",

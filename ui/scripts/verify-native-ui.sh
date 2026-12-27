@@ -180,9 +180,8 @@ if [ "${1:-}" = "--fast" ]; then
 fi
 
 GATE_DIR=""
-TMP_BIN=""
 LEAK_BIN=""
-trap 'rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN"' EXIT
+trap 'rm -rf "$GATE_DIR" "$LEAK_BIN"' EXIT
 
 if [ "$STEPS" != macos ]; then
 # 1. Verify zero Glass::liquid, `liquid_toggle_node` only in settings_kit's `sk_switch` (lens=false: no glass lens),
@@ -501,9 +500,8 @@ if [ "$(uname -s)" != Darwin ]; then
   ZAN_BUILD_TRACE=0 run_pion_tests
 else
   mkdir -p "$ROOT/ui/out"
-  DYLIB="$ROOT/ui/out/libzan_invar_shell.dylib"
+  DYLIB="$ROOT/ui/out/libzan_remote.dylib"
   GPU="$ROOT/ui/out/libzan_invar_gpu.dylib"
-  TMP_BIN="$(mktemp -t zan_appkit_smoke.XXXXXX)"
   LEAK_BIN="$(mktemp -t zan_appkit_leak_gate.XXXXXX)"
   SELF_DIR="$(mktemp -d -t zan_leak_self_check.XXXXXX)"
   # Drain all background jobs before removing scratch dirs, even on early failure.
@@ -530,7 +528,7 @@ else
   }
   trap 'stop_zan_shell_early; exit 143' TERM
   trap 'stop_zan_shell_early; exit 130' INT
-  trap 'stop_zan_shell_early; wait 2>/dev/null || true; cleanup_cas_clone; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
+  trap 'stop_zan_shell_early; wait 2>/dev/null || true; cleanup_cas_clone; rm -rf "$GATE_DIR" "$LEAK_BIN" "$SELF_DIR"' EXIT
 
   # On macOS CI (--macos-only skips step 1b), auto-discover and run all arc_import_*_test.cc harnesses
   # (including real Chrome v10+v11 CommonCrypto+sqlite3, Safari CoreFoundation, and header-compat suites)
@@ -651,17 +649,8 @@ PY
   ) >"$SELF_DIR/mac-gpu.out" 2>&1 &
   GPU_PID=$!
 
-  # The two AppKit harnesses and all 7 remote_test.sh harnesses only dlopen dylibs at run time,
-  # so compile/link them alongside the cdylib builds (caching object compiles only).
-  (
-    set -euo pipefail
-    cd "$ROOT"
-    python3 -B ui/scripts/cpp_host_harness.py --cas-compile -o "$SELF_DIR/appkit_smoke.o" -- \
-      clang -fobjc-arc -O2 -Iengine/overlay/chrome/browser/ui/zan \
-      -c ui/scripts/appkit_smoke.m -o "$SELF_DIR/appkit_smoke.o"
-    clang -fobjc-arc -O2 "$SELF_DIR/appkit_smoke.o" -framework Cocoa -o "$TMP_BIN"
-  ) &
-  SMOKE_CC=$!
+  # The leak-gate harness and all 7 remote_test.sh harnesses only dlopen dylibs at run time,
+  # so compile/link them alongside the remote and GPU dylib builds (caching object compiles only).
   (
     set -euo pipefail
     cd "$ROOT"
@@ -675,21 +664,12 @@ PY
     >"$SELF_DIR/remote-build.out" 2>&1 &
   REMOTE_BUILD_PID=$!
 
-  # Keep Pion builds strictly serial so PION_CACHE_DIR has a single writer. Emit zan_invar_shell.dylib first (matching
-  # Windows dll -> remote_dll) so shared Pion dependencies are warm in pion-cas before build-mac-remote.sh runs.
-  T_CDYLIB_MS="$(t_ms)"
-  CDYLIB_RC=0
-  (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell) || CDYLIB_RC=$?
+  # Keep Pion builds strictly serial so PION_CACHE_DIR has a single writer.
   T_REMOTE_BUILD_MS="$(t_ms)"
-  echo "[timing] emit_cdylib: $(( T_REMOTE_BUILD_MS - T_CDYLIB_MS ))ms (rc=$CDYLIB_RC)"
   REMOTE_RC=0
-  if [ "$CDYLIB_RC" = 0 ]; then
-    PIONC="$PIONC" bash "$ROOT/ui/scripts/build-mac-remote.sh" || REMOTE_RC=$?
-  fi
+  PIONC="$PIONC" bash "$ROOT/ui/scripts/build-mac-remote.sh" || REMOTE_RC=$?
   T_CC_WAIT_MS="$(t_ms)"
   echo "[timing] build_mac_remote: $(( T_CC_WAIT_MS - T_REMOTE_BUILD_MS ))ms (rc=$REMOTE_RC)"
-  SMOKE_CC_RC=0
-  wait "$SMOKE_CC" || SMOKE_CC_RC=$?
   LEAK_CC_RC=0
   wait "$LEAK_CC" || LEAK_CC_RC=$?
   REMOTE_BUILD_RC=0
@@ -698,8 +678,8 @@ PY
   if [ "$REMOTE_BUILD_RC" != 0 ]; then
     cat "$SELF_DIR/remote-build.out" 2>/dev/null || true
   fi
-  if [ "$REMOTE_RC" != 0 ] || [ "$CDYLIB_RC" != 0 ] || [ "$SMOKE_CC_RC" != 0 ] || [ "$LEAK_CC_RC" != 0 ] || [ "$REMOTE_BUILD_RC" != 0 ]; then
-    echo "ERROR: build failed (remote exit $REMOTE_RC, cdylib exit $CDYLIB_RC, appkit_smoke.m exit $SMOKE_CC_RC, appkit_leak_gate.m exit $LEAK_CC_RC, remote_test --build-only exit $REMOTE_BUILD_RC)" >&2
+  if [ "$REMOTE_RC" != 0 ] || [ "$LEAK_CC_RC" != 0 ] || [ "$REMOTE_BUILD_RC" != 0 ]; then
+    echo "ERROR: build failed (remote exit $REMOTE_RC, appkit_leak_gate.m exit $LEAK_CC_RC, remote_test --build-only exit $REMOTE_BUILD_RC)" >&2
     exit 1
   fi
 
@@ -761,12 +741,10 @@ PY
     fi
   fi
 
-  # Overlap Pion tests, appkit_smoke (mostly waiting in pump()), and the 14 leak-gate self-checks,
+  # Overlap Pion tests and the 14 leak-gate self-checks,
   # then drain every background job before entering the formal leak measurement below.
   run_pion_tests >"$SELF_DIR/pion-tests.out" 2>&1 &
   PION_TEST_PID=$!
-  "$TMP_BIN" "$DYLIB" >"$SELF_DIR/appkit-smoke.out" 2>&1 &
-  SMOKE_PID=$!
 
   #    First that the gate can fail, in a few rounds each: a setting that is not valid, a memory reading that fails
   #    (named by surface and stretch), and memory kept on one surface, which must fail that surface and no other.
@@ -939,17 +917,8 @@ PY
     echo "LEAK_GATE_SELF_CHECK_SKIPPED: $LEAK_SELF_CHECK_REASON"
   fi
 
-  # Drain appkit_smoke, Pion tests and the arc_import tests completely before formal leak measurements (0 background
+  # Drain Pion tests and the arc_import tests completely before formal leak measurements (0 background
   # jobs allowed).
-  T_SMOKE_MS="$(t_ms)"
-  SMOKE_RC=0
-  wait "$SMOKE_PID" || SMOKE_RC=$?
-  echo "[timing] appkit_smoke_tail: $(( $(t_ms) - T_SMOKE_MS ))ms (rc=$SMOKE_RC)"
-  cat "$SELF_DIR/appkit-smoke.out" 2>/dev/null || true
-  if [ "$SMOKE_RC" != 0 ]; then
-    echo "ERROR: appkit_smoke failed (exit $SMOKE_RC)" >&2
-    exit "$SMOKE_RC"
-  fi
   T_PION_MS="$(t_ms)"
   PION_TEST_RC=0
   wait "$PION_TEST_PID" || PION_TEST_RC=$?

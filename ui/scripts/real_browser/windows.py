@@ -283,8 +283,8 @@ class DesktopInput:
             if handles:
                 if require_remote and not _has_window_owner(top_hwnd):
                     raise RuntimeError(
-                        f"Silent fallback to legacy local Invar host detected "
-                        f"(top_hwnd={top_hwnd:#x}, child_hwnd={handles[0]:#x}) under --win-remote-mode enable"
+                        f"Unexpected legacy local Invar host detected "
+                        f"(top_hwnd={top_hwnd:#x}, child_hwnd={handles[0]:#x})"
                     )
                 miss_until.pop(top_hwnd, None)
                 remote_seen.discard(top_hwnd)

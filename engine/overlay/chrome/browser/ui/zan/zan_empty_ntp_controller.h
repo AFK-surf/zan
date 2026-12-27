@@ -24,10 +24,6 @@ namespace zan {
 
 class ZanInvarLoader;
 
-#if BUILDFLAG(IS_WIN)
-class ZanInvarTextureViewWin;
-#endif
-
 // Host controller for the persistent right-view centered `kind == "ntp"` Invar
 // empty-state search surface. Lazy-mounts into MultiContentsView's
 // `kZanEmptyNtpHostViewId` NativeViewHost ONLY while empty state is visible,
@@ -58,9 +54,6 @@ class ZanEmptyNtpController : public views::ViewObserver {
              const std::string& payload);
 #endif
   bool IsShowing() const;
-#if BUILDFLAG(IS_WIN)
-  bool IsShowingLegacyHwnd() const;
-#endif
   bool FocusFromShortcut();
   void PushSnapshot(const base::DictValue& base_snapshot);
 
@@ -105,19 +98,8 @@ class ZanEmptyNtpController : public views::ViewObserver {
   std::string last_pushed_;
 #if BUILDFLAG(IS_WIN)
   void OnWinRemoteFallback();
-  void SyncLegacyHwndObstruction(bool active);
-  bool AttachTexture();
-  void RemoveTexture(bool host_is_deleting);
-  void OnTextureHalted();
-  void OnTextureFrameChanged();
-  raw_ptr<ZanInvarTextureViewWin> texture_view_ = nullptr;
   base::CallbackListSubscription remote_fallback_sub_;
-  bool texture_fallback_ = false;
-  uintptr_t legacy_obstruction_browser_key_ = 0;
   bool pending_initial_focus_ = false;
-  bool remounting_after_fallback_ = false;
-  bool fallback_had_focus_ = false;
-  bool preparing_reveal_ = false;
 #endif
   base::WeakPtrFactory<ZanEmptyNtpController> weak_factory_{this};
   base::WeakPtrFactory<ZanEmptyNtpController> alive_weak_{this};

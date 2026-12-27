@@ -730,10 +730,6 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
             "--window-size=1000,640"]
     if sys.platform == "win32":
         args.extend(["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"])
-        if _WIN_REMOTE_MODE == "enable":
-            args.append("--zan-win-remote-gpu")
-        elif _WIN_REMOTE_MODE == "disable":
-            args.append("--disable-zan-win-remote-gpu")
     else:
         args.append("--use-mock-keychain")
     if extension:
@@ -781,12 +777,11 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
             else:
                 host_default_remote = win_candidate.host_defaults_remote(exe)
                 win_expected_remote = expected_win_remote_host(
-                    _WIN_REMOTE_MODE, host_default_remote, local_lib_override=lib is not None
+                    "default", host_default_remote, local_lib_override=lib is not None
                 )
                 print(
-                    f"[win-host] mode={_WIN_REMOTE_MODE} "
-                    f"host_default={'remote' if host_default_remote else 'legacy'} "
-                    f"expected={'remote' if win_expected_remote else 'legacy'}",
+                    f"[win-host] host_default={'remote' if host_default_remote else 'missing-marker'} "
+                    f"expected={'remote' if win_expected_remote else 'none'}",
                     flush=True,
                 )
                 desktop = DesktopInput(
@@ -812,14 +807,12 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
                         and not browser.desktop.has_remote_root()
                         and "Timed out waiting for" in str(exc)):
                     raise RuntimeError(
-                        "Remote GPU UI host did not expose any ZanRemoteInputViewWin UIA root "
-                        f"under --win-remote-mode {_WIN_REMOTE_MODE} ({exc})"
+                        f"Remote GPU UI host did not expose any ZanRemoteInputViewWin UIA root ({exc})"
                     ) from exc
                 raise
             if sys.platform == "win32" and win_expected_remote and not browser.desktop.has_remote_root():
                 raise RuntimeError(
-                    "Remote GPU UI host did not expose any ZanRemoteInputViewWin UIA root "
-                    f"under --win-remote-mode {_WIN_REMOTE_MODE}"
+                    "Remote GPU UI host did not expose any ZanRemoteInputViewWin UIA root"
                 )
             t_ctrl = time.monotonic()
             # Ensure the newly launched window owns foreground focus before
@@ -1618,28 +1611,21 @@ def run_ci_suites(browser, override, trace_lib=None, *, tier="full"):
         raise RuntimeError(f"CI tier={tier} executed 0 cases (phases={phases!r})")
 
 
-_WIN_REMOTE_DLLS = ("zan_invar_shell.dll", "zan_remote.dll", "zan_invar_gpu.dll")
+_WIN_REMOTE_DLLS = ("zan_remote.dll", "zan_invar_gpu.dll")
 
 
-def expected_win_remote_host(mode, host_default_remote, *, local_lib_override=False):
-    if mode == "enable":
-        return True
-    if mode == "disable":
-        return False
+def expected_win_remote_host(mode="default", host_default_remote=True, *, local_lib_override=False):
+    _ = mode
     return bool(host_default_remote and not local_lib_override)
 
 
-def require_win_default_remote_host(manifest, exe, mode):
-    """A packaged host from 0.5.26 on must itself default to the remote UI host: without the marker it would run the
-    legacy host and the suites would pass on the wrong one."""
-    if (
-        mode == "default"
-        and win_candidate.libraries(manifest)[0] == win_candidate.REMOTE
-        and not win_candidate.host_defaults_remote(exe)
-    ):
+def require_win_default_remote_host(manifest, exe, mode="default"):
+    """Windows hosts must advertise default remote GPU UI support (ADR-017)."""
+    _ = mode
+    if not win_candidate.host_defaults_remote(exe):
         version = json.loads(Path(manifest).read_text(encoding="utf-8"))["engineVersion"]
         raise RuntimeError(
-            f"Manifest {version} expects default Windows remote host, but {exe} lacks "
+            f"Manifest {version} expects Windows remote host, but {exe} lacks "
             f"{win_candidate.WIN_REMOTE_DEFAULT_MARKER.decode('ascii')}"
         )
 
@@ -1672,12 +1658,7 @@ def main():
     parser.add_argument("--trace-ui", type=Path,
                         help="Action-trace UI library for the final phase of --suite ci.")
     parser.add_argument("--manifest", type=Path, default=Path("engine-manifest.json"))
-    parser.add_argument("--win-remote-mode", choices=("default", "enable", "disable"),
-                        default="default",
-                        help="Windows remote GPU UI switch mode (default passes no remote switch).")
     args = parser.parse_args()
-    global _WIN_REMOTE_MODE
-    _WIN_REMOTE_MODE = args.win_remote_mode
     manifest = json.loads(args.manifest.read_text())
     version = manifest["engineVersion"]
     if not meets_min_engine_version(version):
@@ -1706,7 +1687,7 @@ def main():
             raise RuntimeError("--tier smoke requires --suite ci")
     packaged_lib = (mac_candidate.packaged(exe) if sys.platform == "darwin" and not lib
                     else win_candidate.packaged(exe, args.manifest) if sys.platform == "win32" and not lib
-                    else exe.with_name("zan_invar_shell.dll"))
+                    else None)
     binary = (lib or packaged_lib).read_bytes()
     if (b"ZAN_TEST_ACTION_TRACE_FILE" in binary) != TRACE.enabled or (TRACE.enabled and not lib):
         raise RuntimeError("Expected instrumentation only on the dedicated test library")
@@ -1717,16 +1698,16 @@ def main():
           flush=True)
     t_stage = time.monotonic()
     if sys.platform == "win32" and lib is None:
-        require_win_default_remote_host(args.manifest, exe, _WIN_REMOTE_MODE)
+        require_win_default_remote_host(args.manifest, exe)
     candidate_ctx = (
-        (lambda e, l: win_candidate.candidate(e, l, explicit_remote=(_WIN_REMOTE_MODE == "enable")))
+        win_candidate.candidate
         if sys.platform == "win32"
         else mac_candidate.candidate
     )
     with candidate_ctx(exe, lib) as (browser, override):
         print(f"[timing] stage_candidate ms={(time.monotonic() - t_stage) * 1000:.0f}", flush=True)
         if sys.platform == "win32" and expected_win_remote_host(
-            _WIN_REMOTE_MODE, win_candidate.host_defaults_remote(browser),
+            "default", win_candidate.host_defaults_remote(browser),
             local_lib_override=override is not None,
         ):
             verify_win_remote_dlls(browser)

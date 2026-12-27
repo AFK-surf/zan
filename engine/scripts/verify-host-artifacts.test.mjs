@@ -52,7 +52,8 @@ test("core binaries, same role and profile, and unregistered large binaries are 
     assert.equal(compare(inv(win, core.filter(f => f !== file)), baseline).passed, false);
   }
   const full = { ...baseline, role: "full" };
-  assert.match(compare(full, full).errors.join("\n"), /zan_invar_shell.dll/);
+  assert.match(compare(full, full).errors.join("\n"), /zan_remote.dll/);
+  assert.match(compare(full, full).errors.join("\n"), /zan_invar_gpu.dll/);
   for (const diff of [{ role: "full" }, { platform: "darwin-arm64" }, { profile: "release" }]) {
     assert.throws(() => compare(baseline, { ...baseline, ...diff }), /mismatch/);
   }

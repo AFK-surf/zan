@@ -22,7 +22,6 @@
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
-#include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
 #include "third_party/skia/include/core/SkBitmap.h"
@@ -44,7 +43,6 @@
 #include <windows.h>
 
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
-#include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "ui/views/win/hwnd_util.h"
 #endif
 
@@ -148,7 +146,6 @@ struct ZanContextMenuWidget::Level {
   raw_ptr<views::NativeViewHost> host = nullptr;
   int32_t surface_id = -1;
   bool attached = false;
-  bool visual_cleared = true;
   double w = 0;  // Window size wanted, shadow room included.
   double h = 0;
   PageMenuPoint pivot;  // Fractions of the visible card, excluding the shadow.
@@ -239,17 +236,10 @@ class ZanContextMenuWidget::WarmMenuPool final : public views::WidgetObserver {
 #if BUILDFLAG(IS_WIN)
     if (lv->is_remote) {
       ParkRemoteLayer(lv->loader, lv->surface_id);
-    } else if (ShouldUsePageMenuLegacyVsyncPump(lv->is_remote)) {
-      ZanWinVsyncPump::Get()->UnregisterSurface(lv->key());
     }
 #endif
     lv->widget->Hide();
     PushEmptySnapshot(lv->loader, lv->surface_id);
-    lv->visual_cleared =
-        (!lv->is_remote && lv->surface_id > 0 && lv->loader &&
-         lv->loader->is_loaded() && lv->loader->clear_visual())
-            ? (lv->loader->clear_visual()(lv->surface_id) != 0)
-            : false;
     lv->w = 0;
     lv->h = 0;
     lv->lit_row = -1;
@@ -456,11 +446,6 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
     root->lit_row = -1;
     root->row = PageMenuRect();
     root->widget->AddObserver(this);
-#if BUILDFLAG(IS_WIN)
-    if (ShouldUsePageMenuLegacyVsyncPump(root->is_remote)) {
-      ZanWinVsyncPump::Get()->RegisterSurface(root->key(), root->widget.get());
-    }
-#endif
   } else {
     const gfx::Rect pre_bounds = EstimateInitialRootBounds();
     root = CreateLevel(0, pre_bounds);
@@ -502,8 +487,6 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
 
   const int show_epoch = epoch_;
   base::WeakPtr<ZanContextMenuWidget> weak_self = weak_factory_.GetWeakPtr();
-  needs_present_after_measure_ = false;
-  pending_place_level_.reset();
 
   // Push the new snapshot before sizing/syncing so any synchronous WM_SIZE on
   // a reused warm window never lays out the parked empty state. Size the
@@ -544,72 +527,15 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
     paint_as_active_lock_ = top->LockPaintAsActive();
   }
 
-  if (!ShouldUsePageMenuLegacyPresent(levels_[0]->is_remote)) {
 #if BUILDFLAG(IS_WIN)
+  if (levels_[0]->is_remote) {
     PrepareRemoteLayer(levels_[0]->loader, levels_[0]->surface_id,
                        levels_[0]->host, 0);
     if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
       return true;
     }
+  }
 #endif
-    levels_[0]->widget->ShowInactive();
-    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-      return true;
-    }
-    levels_[0]->widget->LayoutRootViewIfNecessary();
-    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-      return true;
-    }
-    if (void* nv = levels_[0]->native_view(); nv && levels_[0]->attached) {
-      SyncInvarNativeViewBoundsPlatform(levels_[0]->host, nv);
-    }
-    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-      return true;
-    }
-#if BUILDFLAG(IS_WIN)
-    SyncRemoteLayer(levels_[0]->loader, levels_[0]->surface_id,
-                    levels_[0]->host, 0);
-#endif
-    return true;
-  }
-
-  ZanInvarLoader* root_loader = levels_[0]->loader;
-  const bool use_zero_vblank = ShouldUsePageMenuZeroVblank({
-      .visual_is_clean = levels_[0]->visual_cleared,
-      .has_clear_visual = root_loader && root_loader->clear_visual() != nullptr,
-      .has_present_now_ex =
-          root_loader && root_loader->present_now_ex() != nullptr,
-  });
-  levels_[0]->visual_cleared = false;
-  std::optional<ScopedInvarRootCloak> cloak;
-  if (!use_zero_vblank && root_loader && levels_[0]->surface_id > 0) {
-    cloak.emplace(root_loader->set_root_cloaked(), levels_[0]->surface_id);
-  }
-  bool presented = TryPresentNow(0, /*no_dwm_flush=*/use_zero_vblank);
-  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-    return true;
-  }
-  if (pending_place_level_) {
-    const size_t pl = *pending_place_level_;
-    pending_place_level_.reset();
-    const bool bounds_changed = pl < levels_.size() ? PlaceFrom(pl) : false;
-    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-      return true;
-    }
-    if (bounds_changed) {
-      needs_present_after_measure_ = true;
-    }
-  }
-  if (needs_present_after_measure_) {
-    needs_present_after_measure_ = false;
-    presented = PageMenuPresentedAfterMeasure(
-        presented, /*needs_second=*/true,
-        TryPresentNow(0, /*no_dwm_flush=*/use_zero_vblank));
-    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-      return true;
-    }
-    pending_place_level_.reset();
-  }
   levels_[0]->widget->ShowInactive();
   if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
     return true;
@@ -624,20 +550,12 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
   if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
     return true;
   }
-  if (!presented && root_loader && !root_loader->present_now_ex()) {
-    // Legacy DLL fallback without present_now_ex(SYNC_PARENT): present once
-    // ShowInactive() + SyncInvarNativeViewBoundsPlatform sized the child.
-    presented = TryPresentNow(0, /*no_dwm_flush=*/false);
-    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-      return true;
-    }
+#if BUILDFLAG(IS_WIN)
+  if (levels_[0]->is_remote) {
+    SyncRemoteLayer(levels_[0]->loader, levels_[0]->surface_id,
+                    levels_[0]->host, 0);
   }
-  if (cloak) {
-    cloak->Release();
-  }
-  if (!presented) {
-    KickAll();
-  }
+#endif
   return true;
 }
 
@@ -734,51 +652,8 @@ void ZanContextMenuWidget::HandleInvoke(const std::string& method,
     }
     levels_[level]->w = w;
     levels_[level]->h = h;
-    // INFRA-WORKAROUND(invar): defer PlaceFrom() while TryPresentNow() is on
-    // the stack because pageMenuMeasured is emitted inside drawFrame(); retire
-    // once Invar exposes a pre-present measure-only pass.
-    if (in_present_now_) {
-      if (!pending_place_level_ || level < *pending_place_level_) {
-        pending_place_level_ = level;
-      }
-      return;
-    }
-    base::WeakPtr<ZanContextMenuWidget> weak_self = weak_factory_.GetWeakPtr();
-    const int measured_epoch = epoch_;
-    const bool bounds_changed = PlaceFrom(level);
-    if (!weak_self || !IsOpen() || epoch_ != measured_epoch ||
-        level >= levels_.size()) {
-      return;
-    }
-    if (bounds_changed &&
-        ShouldUsePageMenuLegacyPresent(levels_[level]->is_remote)) {
-      bool presented = TryPresentNow(level);
-      if (!weak_self || !IsOpen() || epoch_ != measured_epoch) {
-        return;
-      }
-      if (pending_place_level_) {
-        const size_t pl = *pending_place_level_;
-        pending_place_level_.reset();
-        const bool follow_changed =
-            pl < levels_.size() ? PlaceFrom(pl) : false;
-        if (!weak_self || !IsOpen() || epoch_ != measured_epoch) {
-          return;
-        }
-        if (follow_changed && pl < levels_.size()) {
-          presented = PageMenuPresentedAfterMeasure(
-              presented, /*needs_second=*/true, TryPresentNow(pl));
-          if (!weak_self || !IsOpen() || epoch_ != measured_epoch) {
-            return;
-          }
-          pending_place_level_.reset();
-        }
-      }
-      if (presented) {
-        return;
-      }
-    }
+    PlaceFrom(level);
   }
-  KickAll();
 }
 
 std::unique_ptr<ZanContextMenuWidget::Node> ZanContextMenuWidget::BuildNode(
@@ -1033,8 +908,7 @@ std::unique_ptr<ZanContextMenuWidget::Level> ZanContextMenuWidget::CreateLevel(
   lv->surface_id = attach();
   while (lv->surface_id <= 0 &&
          (WarmMenuPool::Get().ReclaimFor(loader) ||
-          ZanOverlayWidget::ReclaimHiddenFor(loader) ||
-          (!lv->is_remote && ZanToastWidget::ReclaimOneToast()))) {
+          ZanOverlayWidget::ReclaimHiddenFor(loader))) {
     lv->surface_id = attach();
   }
   void* nv = lv->native_view();
@@ -1045,11 +919,6 @@ std::unique_ptr<ZanContextMenuWidget::Level> ZanContextMenuWidget::CreateLevel(
     return nullptr;
   }
   lv->attached = true;
-#if BUILDFLAG(IS_WIN)
-  if (ShouldUsePageMenuLegacyVsyncPump(lv->is_remote)) {
-    ZanWinVsyncPump::Get()->RegisterSurface(lv->key(), lv->widget.get());
-  }
-#endif
   lv->widget->AddObserver(this);
   return lv;
 }
@@ -1060,8 +929,6 @@ void ZanContextMenuWidget::HideLevelForRetire(Level& lv) {
 #if BUILDFLAG(IS_WIN)
   if (lv.is_remote && lv.surface_id > 0) {
     ParkRemoteLayer(lv.loader, lv.surface_id);
-  } else if (ShouldUsePageMenuLegacyVsyncPump(lv.is_remote)) {
-    ZanWinVsyncPump::Get()->UnregisterSurface(lv.key());
   }
 #endif
   if (lv.widget) {
@@ -1076,11 +943,6 @@ void ZanContextMenuWidget::DestroyLevel(std::unique_ptr<Level> lv,
     return;
   }
   lv->owner.reset();
-#if BUILDFLAG(IS_WIN)
-  if (ShouldUsePageMenuLegacyVsyncPump(lv->is_remote)) {
-    ZanWinVsyncPump::Get()->UnregisterSurface(lv->key());
-  }
-#endif
   if (lv->widget && observer) {
     lv->widget->RemoveObserver(observer);
   }
@@ -1290,53 +1152,6 @@ bool ZanContextMenuWidget::PlaceLevel(size_t k) {
   return bounds_changed || pivot_changed;
 }
 
-bool ZanContextMenuWidget::TryPresentNow(size_t k, bool no_dwm_flush) {
-  if (k >= levels_.size() ||
-      !ShouldUsePageMenuLegacyPresent(levels_[k]->is_remote)) {
-    return false;
-  }
-  ZanInvarLoader* loader = levels_[k]->loader;
-  if (!loader) {
-    return false;
-  }
-  const int32_t surface_id = levels_[k]->surface_id;
-  const bool use_ex = loader->present_now_ex() != nullptr;
-  const PageMenuPresentDecision decision = DecidePageMenuPresent({
-      .loader_ready = loader->is_loaded(),
-      .has_present_now = use_ex || loader->present_now() != nullptr,
-      .surface_id = surface_id,
-      .in_present_now = in_present_now_,
-      .widget_open = IsOpen(),
-      .bounds_changed = true,
-  });
-  if (decision != PageMenuPresentDecision::kPresentNow) {
-    return false;
-  }
-  struct ScopedPresentGuard {
-    base::WeakPtr<ZanContextMenuWidget> weak;
-    bool prev = false;
-    ScopedPresentGuard(base::WeakPtr<ZanContextMenuWidget> w)
-        : weak(std::move(w)), prev(weak->in_present_now_) {
-      weak->in_present_now_ = true;
-    }
-    ~ScopedPresentGuard() {
-      if (weak) {
-        weak->in_present_now_ = prev;
-      }
-    }
-  };
-  base::WeakPtr<ZanContextMenuWidget> weak_self = weak_factory_.GetWeakPtr();
-  ScopedPresentGuard guard(weak_self);
-  const uint32_t present_flags =
-      ZAN_INVAR_PRESENT_SYNC_PARENT |
-      (no_dwm_flush ? ZAN_INVAR_PRESENT_NO_DWM_FLUSH : 0u);
-  const bool presented =
-      use_ex ? (loader->present_now_ex()(surface_id, present_flags) != 0)
-             : (loader->present_now()(surface_id) != 0);
-  return weak_self && IsOpen() &&
-         !PageMenuNeedsKickAfterPresent(decision, presented);
-}
-
 void ZanContextMenuWidget::Push(size_t k) {
   if (k >= levels_.size()) {
     return;
@@ -1389,17 +1204,6 @@ void ZanContextMenuWidget::PushAll() {
   }
 }
 
-void ZanContextMenuWidget::KickAll() {
-#if BUILDFLAG(IS_WIN)
-  for (const auto& lv : levels_) {
-    if (ShouldUsePageMenuLegacyVsyncPump(lv->is_remote) && lv->widget &&
-        lv->widget->IsVisible()) {
-      ZanWinVsyncPump::Get()->Kick(lv->key());
-    }
-  }
-#endif
-}
-
 #if BUILDFLAG(IS_WIN)
 void ZanContextMenuWidget::OnWinRemoteFallback() {
   remote_fallback_sub_ = {};
@@ -1432,8 +1236,6 @@ void ZanContextMenuWidget::Close(std::optional<std::vector<int>> activate_path,
   remote_fallback_sub_ = {};
 #endif
   open_ = false;
-  needs_present_after_measure_ = false;
-  pending_place_level_.reset();
   Target target;
   size_t row = 0;
   if (const Node* node =
@@ -1601,7 +1403,6 @@ void ZanContextMenuWidget::HandleKey(PageMenuKey key, int event_flags) {
     path_ = std::move(path);
     SyncOpenLevels();
     PushAll();
-    KickAll();
   }
 }
 

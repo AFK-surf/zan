@@ -97,11 +97,9 @@ if [[ -n "$build_only_dir" ]]; then
 fi
 
 lib="$PWD/ui/out/libzan_remote.dylib"
-# Run the 6 read-only nm/otool/strings dumps in parallel; fail closed if any exits non-zero.
+# Run the 5 read-only nm/otool/strings dumps in parallel; fail closed if any exits non-zero.
 dump_pids=()
 nm "$lib" >"$tmp/names" &
-dump_pids+=("$!")
-nm ui/out/libzan_invar_shell.dylib >"$tmp/local" &
 dump_pids+=("$!")
 otool -L "$lib" >"$tmp/links" &
 dump_pids+=("$!")
@@ -127,14 +125,7 @@ if grep -E 'MTL[A-Z]|CAMetalLayer|Metal(Kit)?\.framework|newCommandQueue|command
 else
   [[ $? == 1 ]] || exit 1
 fi
-# The runtime seeds its hash table on load. No graphics initializers.
-for f in local names; do
-  awk '/_OBJC_CLASS_\$_/ && NF == 3 {print $3}' "$tmp/$f" | sort -u >"$tmp/$f.classes"
-  test -s "$tmp/$f.classes"
-done
-comm -12 "$tmp/names.classes" "$tmp/local.classes" >"$tmp/conflicts"
-test ! -s "$tmp/conflicts" || { cat "$tmp/conflicts"; exit 1; }
-echo "Remote: no Metal imports, selectors or duplicate Objective-C classes"
+echo "Remote: no Metal imports or selectors"
 
 if [[ -n "${ZAN_REMOTE_HARNESS_DIR:-}" ]]; then
   for bin in host invoke card reentry bar present hidden_drag gpu abi_parity; do
@@ -189,7 +180,6 @@ if [[ $rc == 77 && ${GITHUB_ACTIONS:-} == true ]]; then
   exit 0
 fi
 test "$rc" == 0
-"$tmp/bar" "$lib" sidebar
 if [ -n "${ZAN_REMOTE_DEFER_GPU_DIR:-}" ]; then
   mkdir -p "$ZAN_REMOTE_DEFER_GPU_DIR"
   rm -f "$ZAN_REMOTE_DEFER_GPU_DIR/skipped"

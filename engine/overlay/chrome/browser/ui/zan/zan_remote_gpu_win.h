@@ -145,9 +145,10 @@ bool IsWinRemoteSurfaceVisible(views::NativeViewHost* host, int32_t sid);
 bool IsWinRemoteInputView(const views::View* view);
 bool WinRemoteInputViewHasActiveTextInput(const views::View* view);
 
-// Subscribes to runtime circuit-breaker fallback notifications when the remote
-// host transitions to the legacy local DLL (`FinishTrip`). Safe to unregister
-// or destroy other subscribers from inside the callback.
+// Subscribes to runtime circuit-breaker notifications when the remote host
+// disables itself (`FinishTrip`) and surfaces fail open to native Chromium
+// chrome. Safe to unregister or destroy other subscribers from inside the
+// callback.
 base::CallbackListSubscription RegisterWinRemoteFallbackCallback(
     base::RepeatingClosure callback);
 

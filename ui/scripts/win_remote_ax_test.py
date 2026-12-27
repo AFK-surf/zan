@@ -941,7 +941,7 @@ class WinRemoteAxTest(unittest.TestCase):
         d = mod.DesktopInput(4242, require_remote=True)
         with self.assertRaisesRegex(
             RuntimeError,
-            r"Silent fallback to legacy local Invar host detected \(top_hwnd=0x64, child_hwnd=0x65\) under --win-remote-mode enable",
+            r"Unexpected legacy local Invar host detected \(top_hwnd=0x64, child_hwnd=0x65\)",
         ):
             d.roots()
 
@@ -1021,7 +1021,6 @@ class WinRemoteAxTest(unittest.TestCase):
             exe = app_dir / "chrome.exe"
             exe.write_bytes(b"fake-exe")
             payloads = {
-                "zan_invar_shell.dll": b"shell-dll-bytes",
                 "zan_remote.dll": b"remote-dll-bytes",
                 "zan_invar_gpu.dll": b"gpu-dll-bytes",
             }
@@ -1036,7 +1035,7 @@ class WinRemoteAxTest(unittest.TestCase):
                 self.assertEqual(digests[name], want)
                 self.assertIn(f"{name}={want}", out.getvalue())
 
-            for missing_name in ("zan_remote.dll", "zan_invar_gpu.dll", "zan_invar_shell.dll"):
+            for missing_name in ("zan_remote.dll", "zan_invar_gpu.dll"):
                 target = app_dir / missing_name
                 saved_bytes = target.read_bytes()
                 target.unlink()
@@ -1046,9 +1045,6 @@ class WinRemoteAxTest(unittest.TestCase):
                 finally:
                     target.write_bytes(saved_bytes)
 
-            # Verify expected_win_remote_host() host-mode assertion matrix and win_candidate helpers.
-            self.assertTrue(profiles_mod.expected_win_remote_host("enable", False))
-            self.assertFalse(profiles_mod.expected_win_remote_host("disable", True))
             self.assertTrue(profiles_mod.expected_win_remote_host("default", True, local_lib_override=False))
             self.assertFalse(profiles_mod.expected_win_remote_host("default", True, local_lib_override=True))
             self.assertFalse(profiles_mod.expected_win_remote_host("default", False, local_lib_override=False))
@@ -1058,69 +1054,50 @@ class WinRemoteAxTest(unittest.TestCase):
             (app_dir / "chrome.dll").write_bytes(b"prefix ZAN_WIN_REMOTE_DEFAULT_V1 suffix")
             self.assertTrue(win_cand.host_defaults_remote(exe))
 
-            m25 = app_dir / "manifest-25.json"
-            m25.write_text('{"engineVersion":"0.5.25-m159.0.8154.113"}', encoding="utf-8")
-            self.assertEqual(win_cand.libraries(m25), ("zan_invar_shell.dll",))
             m26 = app_dir / "manifest-26.json"
-            m26.write_text('{"engineVersion":"0.5.26-m159.0.8154.113"}', encoding="utf-8")
-            self.assertEqual(win_cand.libraries(m26), ("zan_remote.dll", "zan_invar_gpu.dll", "zan_invar_shell.dll"))
+            m26.write_text('{"engineVersion":"0.6.1-m159.0.8154.113"}', encoding="utf-8")
+            self.assertEqual(win_cand.libraries(m26), ("zan_remote.dll", "zan_invar_gpu.dll"))
 
-            # A packaged host (no --ui) from 0.5.26 on must carry the marker in default mode; an explicit mode, an
-            # earlier manifest, or a host with the marker passes.
             (app_dir / "chrome.dll").write_bytes(b"host-dll-no-marker")
-            with self.assertRaisesRegex(RuntimeError, "Manifest 0.5.26-m159.0.8154.113 expects default Windows remote host"):
-                profiles_mod.require_win_default_remote_host(m26, exe, "default")
-            profiles_mod.require_win_default_remote_host(m26, exe, "enable")
-            profiles_mod.require_win_default_remote_host(m26, exe, "disable")
-            profiles_mod.require_win_default_remote_host(m25, exe, "default")
+            with self.assertRaisesRegex(RuntimeError, "Manifest 0.6.1-m159.0.8154.113 expects Windows remote host"):
+                profiles_mod.require_win_default_remote_host(m26, exe)
             (app_dir / "chrome.dll").write_bytes(b"prefix ZAN_WIN_REMOTE_DEFAULT_V1 suffix")
-            profiles_mod.require_win_default_remote_host(m26, exe, "default")
+            profiles_mod.require_win_default_remote_host(m26, exe)
 
-            # N3 guard: staging remote DLLs onto a host WITHOUT ZAN_WIN_REMOTE_DEFAULT_V1
-            # must fail loud in default mode, while explicit_remote=True (or a host WITH the
-            # marker) succeeds.
             from unittest import mock
             cand_dir = app_dir / "cand"
             cand_dir.mkdir()
             (cand_dir / "zan_remote.dll").write_bytes(b"new-remote-bytes")
             (cand_dir / "zan_invar_gpu.dll").write_bytes(b"new-gpu-bytes")
-            (cand_dir / "zan_invar_shell.dll").write_bytes(b"new-shell-bytes")
             host_dir = app_dir / "host_no_marker"
             host_dir.mkdir()
             host_exe = host_dir / "chrome.exe"
             host_exe.write_bytes(b"host-exe")
             (host_dir / "chrome.dll").write_bytes(b"host-dll-no-marker")
-            (host_dir / "zan_invar_shell.dll").write_bytes(b"old-shell")
+            (host_dir / "zan_invar_shell.dll").write_bytes(b"stale-shell")
             (host_dir / "zan_remote.dll").write_bytes(b"old-remote")
             (host_dir / "zan_invar_gpu.dll").write_bytes(b"old-gpu")
-            with mock.patch.object(win_cand.sys, "platform", "win32"), \
-                    mock.patch.object(win_cand, "libraries", return_value=(win_cand.REMOTE, win_cand.GPU, win_cand.LOCAL)):
+            with mock.patch.object(win_cand.sys, "platform", "win32"):
                 with self.assertRaisesRegex(RuntimeError, "ZAN_WIN_REMOTE_DEFAULT_V1"):
                     with win_cand.candidate(host_exe, cand_dir / "zan_remote.dll", explicit_remote=False):
                         pass
-                with win_cand.candidate(host_exe, cand_dir / "zan_remote.dll", explicit_remote=True) as (b_exp, ov_exp):
-                    self.assertIsNone(ov_exp)
-                    self.assertEqual(b_exp.with_name("zan_remote.dll").read_bytes(), b"new-remote-bytes")
                 (host_dir / "chrome.dll").write_bytes(b"host-dll ZAN_WIN_REMOTE_DEFAULT_V1 end")
                 with win_cand.candidate(host_exe, cand_dir / "zan_remote.dll", explicit_remote=False) as (b_ok, ov_ok):
                     self.assertIsNone(ov_ok)
                     self.assertEqual(b_ok.with_name("zan_remote.dll").read_bytes(), b"new-remote-bytes")
-                # A raw host archive carries no UI library: the staged candidate must hold all three an installed
-                # Zan has, or the suites stop before the first launch.
+                    self.assertFalse(b_ok.with_name("zan_invar_shell.dll").exists())
                 bare_dir = app_dir / "host_bare"
                 bare_dir.mkdir()
                 (bare_dir / "chrome.exe").write_bytes(b"host-exe")
                 (bare_dir / "chrome.dll").write_bytes(b"host-dll ZAN_WIN_REMOTE_DEFAULT_V1 end")
                 with win_cand.candidate(bare_dir / "chrome.exe", cand_dir / "zan_remote.dll") as (b_bare, _):
                     profiles_mod.verify_win_remote_dlls(b_bare)
-                    self.assertEqual(b_bare.with_name("zan_invar_shell.dll").read_bytes(), b"new-shell-bytes")
-                (cand_dir / "zan_invar_shell.dll").unlink()
+                (cand_dir / "zan_invar_gpu.dll").unlink()
                 with self.assertRaisesRegex(RuntimeError, "Missing Windows candidate library"):
                     with win_cand.candidate(bare_dir / "chrome.exe", cand_dir / "zan_remote.dll"):
                         pass
-                (cand_dir / "zan_invar_shell.dll").write_bytes(b"new-shell-bytes")
+                (cand_dir / "zan_invar_gpu.dll").write_bytes(b"new-gpu-bytes")
 
-            # P2: install_libraries retries transient PermissionError on os.replace.
             real_replace = win_cand.os.replace
             attempts = {"n": 0}
             def flaky_replace(src, dst):
@@ -1133,6 +1110,7 @@ class WinRemoteAxTest(unittest.TestCase):
                 win_cand.install_libraries(host_dir, cand_dir / "zan_remote.dll")
             self.assertGreaterEqual(attempts["n"], 3)
             self.assertEqual((host_dir / "zan_remote.dll").read_bytes(), b"new-remote-bytes")
+            self.assertFalse((host_dir / "zan_invar_shell.dll").exists())
 
 
 if __name__ == "__main__":
