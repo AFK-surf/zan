@@ -275,8 +275,48 @@ pub fn extensions_doc_to_json(d : ExtensionsDoc) -> json::JsonValue {
 }
 pub fn stringify_extensions_doc(d : ExtensionsDoc) -> String { json::stringify(extensions_doc_to_json(d)) }
 
+pub let MAX_JSONL_BYTES : Int = 33554432
+
+pub fn check_jsonl_size_limit(len : Int, limit : Int = MAX_JSONL_BYTES) -> Result[Unit, String] {
+  if len > limit {
+    Err("JSONL payload exceeds maximum size limit (" + len.to_string() + " > " + limit.to_string() + " bytes)")
+  } else {
+    Ok(())
+  }
+}
+
+fn is_win_reserved_name(s : String) -> Bool {
+  let dot = s.index_of(".")
+  let stem = if dot >= 0 { s.slice(0, dot) } else { s }
+  stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+  stem == "com1" || stem == "com2" || stem == "com3" || stem == "com4" || stem == "com5" ||
+  stem == "com6" || stem == "com7" || stem == "com8" || stem == "com9" ||
+  stem == "lpt1" || stem == "lpt2" || stem == "lpt3" || stem == "lpt4" || stem == "lpt5" ||
+  stem == "lpt6" || stem == "lpt7" || stem == "lpt8" || stem == "lpt9"
+}
+
+pub fn validate_profile_id(profile : String) -> Result[String, String] {
+  let n = profile.length()
+  if n == 0 || n > 64 { return Err("invalid profile id: must be 1..64 lowercase ASCII characters") }
+  let bytes = profile.to_bytes()
+  if bytes.length() != n { return Err("invalid profile id: must be lowercase ASCII [a-z0-9._-]") }
+  if bytes[0] == b'.' || bytes[n - 1] == b'.' || profile.contains("..") {
+    return Err("invalid profile id: leading/trailing '.' and '..' are not allowed")
+  }
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45
+    if !ok { return Err("invalid profile id: only lowercase ASCII [a-z0-9._-] allowed") }
+  }
+  if is_win_reserved_name(profile) {
+    return Err("invalid profile id: reserved device name is not allowed")
+  }
+  Ok(profile)
+}
+
 pub struct SyncStateDoc {
   pub device_id : String
+  pub account_email : Option[String]
   pub file_ids : Map[String, String]
   pub history_cursors : Map[String, Int64]
   pub history_cursor_fids : Map[String, String]
@@ -287,7 +327,7 @@ pub struct SyncStateDoc {
 
 pub fn empty_sync_state_doc(device_id : String) -> SyncStateDoc {
   SyncStateDoc::{
-    device_id, file_ids: Map::new(), history_cursors: Map::new(),
+    device_id, account_email: None, file_ids: Map::new(), history_cursors: Map::new(),
     history_cursor_fids: Map::new(), last_sync_ms: 0L, content_hashes: Map::new(), next_retry_ms: 0L,
   }
 }
@@ -315,8 +355,13 @@ pub fn parse_sync_state_doc(raw : String) -> Result[SyncStateDoc, String] {
   if j_get(f, "history_cursors") is Some(json::JsonValue::JObj(m)) {
     for e in m { if e.value is json::JsonValue::JInt(v) { history_cursors.set(e.key, v) } }
   }
+  let account_email = match j_get_str(f, "account_email") {
+    Some(e) if e.length() > 0 => Some(e)
+    _ => None
+  }
   Ok(SyncStateDoc::{
     device_id: j_get_str(f, "device_id").unwrap_or(""),
+    account_email,
     file_ids: parse_str_map(f, "file_ids"),
     history_cursors,
     history_cursor_fids: parse_str_map(f, "history_cursor_fids"),
@@ -347,6 +392,7 @@ fn i64_map_json(m : Map[String, Int64]) -> json::JsonValue {
 pub fn sync_state_doc_to_json(st : SyncStateDoc) -> json::JsonValue {
   let f : Array[json::JsonField] = []
   jf_s(f, "device_id", st.device_id)
+  if st.account_email is Some(e) && e.length() > 0 { jf_s(f, "account_email", e) }
   jf_v(f, "file_ids", str_map_json(st.file_ids))
   jf_v(f, "history_cursors", i64_map_json(st.history_cursors))
   jf_v(f, "history_cursor_fids", str_map_json(st.history_cursor_fids))
@@ -417,27 +463,128 @@ pub struct InboxDoc {
   pub extensions : ExtensionsDoc
 }
 
+fn req_str_ctx(fields : Array[json::JsonField], key : String, ctx : String) -> Result[String, String] {
+  match j_get(fields, key) {
+    Some(json::JsonValue::JStr(s)) => Ok(s)
+    Some(_) => Err(ctx + " field '" + key + "' must be a string")
+    None => Err(ctx + " missing required field '" + key + "'")
+  }
+}
+
+fn req_i64_ctx(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Int64, String] {
+  match j_get(fields, key) {
+    Some(json::JsonValue::JInt(v)) => Ok(v)
+    Some(_) => Err(ctx + " field '" + key + "' must be an integer")
+    None => Err(ctx + " missing required field '" + key + "'")
+  }
+}
+
+fn req_arr_ctx(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Array[json::JsonValue], String] {
+  match j_get(fields, key) {
+    Some(json::JsonValue::JArr(items)) => Ok(items)
+    Some(_) => Err(ctx + " field '" + key + "' must be an array")
+    None => Err(ctx + " missing required field '" + key + "'")
+  }
+}
+
+fn req_obj_val(fields : Array[json::JsonField], key : String) -> Result[json::JsonValue, String] {
+  match j_get(fields, key) {
+    Some(json::JsonValue::JObj(v)) => Ok(json::JsonValue::JObj(v))
+    Some(_) => Err("inbox.json field '" + key + "' must be an object")
+    None => Err("inbox.json missing required field '" + key + "'")
+  }
+}
+
+fn parse_inbox_tab(jval : json::JsonValue) -> Result[TabRecord, String] {
+  let f = as_obj(jval, "inbox tab")?
+  let _ = req_str_ctx(f, "title", "inbox tab")?
+  let _ = req_str_ctx(f, "url", "inbox tab")?
+  let _ = req_i64_ctx(f, "updated_at_ms", "inbox tab")?
+  parse_tab_record_value(jval)
+}
+
+fn parse_inbox_other_device(jval : json::JsonValue) -> Result[OtherDeviceTabs, String] {
+  let f = as_obj(jval, "inbox other_device")?
+  let device_id = req_str_ctx(f, "device_id", "inbox other_device")?
+  let device_name = req_str_ctx(f, "device_name", "inbox other_device")?
+  let platform = req_str_ctx(f, "platform", "inbox other_device")?
+  let updated_at_ms = req_i64_ctx(f, "updated_at_ms", "inbox other_device")?
+  let tabs : Array[TabRecord] = []
+  for it in req_arr_ctx(f, "tabs", "inbox other_device")? { tabs.push(parse_inbox_tab(it)?) }
+  Ok(OtherDeviceTabs::{
+    device_id,
+    device_name,
+    platform,
+    updated_at_ms,
+    tabs,
+    extra: j_collect_extra(f, ["device_id", "device_name", "platform", "updated_at_ms", "tabs"]),
+  })
+}
+
+fn parse_inbox_visit(jval : json::JsonValue) -> Result[HistoryVisit, String] {
+  let f = as_obj(jval, "inbox history_visit")?
+  let _ = req_str_ctx(f, "url", "inbox history_visit")?
+  let _ = req_str_ctx(f, "title", "inbox history_visit")?
+  let _ = req_i64_ctx(f, "visited_at_ms", "inbox history_visit")?
+  let _ = req_str_ctx(f, "visit_id", "inbox history_visit")?
+  parse_history_visit_value(jval)
+}
+
+fn parse_inbox_delete(jval : json::JsonValue) -> Result[HistoryDelete, String] {
+  let f = as_obj(jval, "inbox history_delete")?
+  let _ = req_str_ctx(f, "url", "inbox history_delete")?
+  let _ = req_i64_ctx(f, "deleted_at_ms", "inbox history_delete")?
+  parse_history_delete_value(jval)
+}
+
+fn parse_inbox_spaces(jval : json::JsonValue) -> Result[SpacesDoc, String] {
+  let f = as_obj(jval, "inbox spaces")?
+  let _ = req_i64_ctx(f, "updated_at_ms", "inbox spaces")?
+  for k in ["spaces", "favorites", "folders", "pinnedTabs", "archivedTabs", "boosts"] {
+    let _ = req_arr_ctx(f, k, "inbox spaces")?
+  }
+  parse_spaces_doc_value(jval)
+}
+
+fn parse_inbox_bookmarks(jval : json::JsonValue) -> Result[BookmarksDoc, String] {
+  let f = as_obj(jval, "inbox bookmarks")?
+  let _ = req_i64_ctx(f, "updated_at_ms", "inbox bookmarks")?
+  let _ = req_arr_ctx(f, "bookmarks", "inbox bookmarks")?
+  parse_bookmarks_doc_value(jval)
+}
+
+fn parse_inbox_extensions(jval : json::JsonValue) -> Result[ExtensionsDoc, String] {
+  let f = as_obj(jval, "inbox extensions")?
+  let _ = req_i64_ctx(f, "updated_at_ms", "inbox extensions")?
+  let _ = req_arr_ctx(f, "extensions", "inbox extensions")?
+  parse_extensions_doc_value(jval)
+}
+
 pub fn parse_inbox_doc(raw : String) -> Result[InboxDoc, String] {
   let f = parse_obj(raw, "inbox.json")?
+  let updated_at_ms = req_i64_ctx(f, "updated_at_ms", "inbox.json")?
   let synced_scopes : Array[String] = []
-  if j_get_arr(f, "synced_scopes") is Some(items) {
-    for it in items { if it is json::JsonValue::JStr(s) { synced_scopes.push(s) } }
+  for it in req_arr_ctx(f, "synced_scopes", "inbox.json")? {
+    match it {
+      json::JsonValue::JStr(s) => synced_scopes.push(s)
+      _ => return Err("inbox.json field 'synced_scopes' must contain strings")
+    }
   }
   let other_devices : Array[OtherDeviceTabs] = []
-  if j_get_arr(f, "other_devices") is Some(items) { for it in items { other_devices.push(parse_other_device_tabs_value(it)?) } }
+  for it in req_arr_ctx(f, "other_devices", "inbox.json")? { other_devices.push(parse_inbox_other_device(it)?) }
   let history_visits : Array[HistoryVisit] = []
-  if j_get_arr(f, "history_visits") is Some(items) { for it in items { history_visits.push(parse_history_visit_value(it)?) } }
+  for it in req_arr_ctx(f, "history_visits", "inbox.json")? { history_visits.push(parse_inbox_visit(it)?) }
   let history_deletes : Array[HistoryDelete] = []
-  if j_get_arr(f, "history_deletes") is Some(items) { for it in items { history_deletes.push(parse_history_delete_value(it)?) } }
+  for it in req_arr_ctx(f, "history_deletes", "inbox.json")? { history_deletes.push(parse_inbox_delete(it)?) }
   Ok(InboxDoc::{
-    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
+    updated_at_ms,
     synced_scopes,
     other_devices,
     history_visits,
     history_deletes,
-    spaces: match j_get(f, "spaces") { Some(v) => parse_spaces_doc_value(v)?, None => empty_spaces_doc() },
-    bookmarks: match j_get(f, "bookmarks") { Some(v) => parse_bookmarks_doc_value(v)?, None => empty_bookmarks_doc() },
-    extensions: match j_get(f, "extensions") { Some(v) => parse_extensions_doc_value(v)?, None => empty_extensions_doc() },
+    spaces: parse_inbox_spaces(req_obj_val(f, "spaces")?)?,
+    bookmarks: parse_inbox_bookmarks(req_obj_val(f, "bookmarks")?)?,
+    extensions: parse_inbox_extensions(req_obj_val(f, "extensions")?)?,
   })
 }
 
