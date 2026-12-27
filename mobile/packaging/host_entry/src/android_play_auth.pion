@@ -1,0 +1,105 @@
+///| Native JNI bridge wrapper for Android Google Play Services `AuthorizationClient`.
+///| On iOS/macOS/Linux builds, links against `native/zan_android_play_auth_stub.c`.
+
+import "ui"
+
+extern "C" fn c_play_auth_start(
+  request_id : Int,
+  scopes_ptr : Ptr,
+  scopes_len : Int64,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "zan_play_auth_start"
+extern "C" fn c_play_auth_cancel() -> Unit = "zan_play_auth_cancel"
+extern "C" fn c_play_auth_shutdown() -> Unit = "zan_play_auth_shutdown"
+extern "C" fn c_play_auth_wait_next(out_rid : Ptr, out_kind : Ptr) -> Int = "zan_play_auth_wait_next"
+extern "C" fn c_play_auth_read_field(field_id : Int, buf : Ptr, cap : Int) -> Int = "zan_play_auth_read_field"
+extern "C" fn c_play_auth_release_current() -> Unit = "zan_play_auth_release_current"
+
+let PLAY_AUTH_KIND_DIRECT_AUTHORIZED : Int = 1
+let PLAY_AUTH_KIND_RESOLUTION_REQUIRED : Int = 2
+let PLAY_AUTH_KIND_RESOLUTION_COMPLETED : Int = 3
+let PLAY_AUTH_KIND_FAILED : Int = 4
+
+pub enum PlayAuthEv {
+  DirectAuthorized(Int, String, String, String)
+  ResolutionRequired(Int)
+  ResolutionCompleted(Int, String, String, String)
+  Failed(Int, String)
+}
+
+fn join_scopes_newline(scopes : Array[String]) -> String {
+  let mut out = ""
+  for s in scopes {
+    if s == "" { continue }
+    if out == "" { out = s } else { out = out + "\n" + s }
+  }
+  out
+}
+
+pub fn split_scopes_newline(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  if raw == "" { return out }
+  for part in raw.split("\n") {
+    let s = part.to_string()
+    if s != "" { out.push(s) }
+  }
+  out
+}
+
+fn read_play_auth_field(field_id : Int) -> String {
+  let len = unsafe { c_play_auth_read_field(field_id, ptr_null(), 0) }
+  if len <= 0 { return "" }
+  let buf : FixedArray[Byte] = FixedArray::make(len + 1, b'\x00')
+  let _ = unsafe { c_play_auth_read_field(field_id, array_data_ptr(buf), len + 1) }
+  unsafe { cstr_to_str(array_data_ptr(buf)) }
+}
+
+pub fn start_android_play_auth(rid : Int, scopes : Array[String]) -> Result[Unit, String] {
+  let joined = join_scopes_newline(scopes)
+  if joined == "" { return Err("missing_scopes") }
+  let err_buf : FixedArray[Byte] = FixedArray::make(512, b'\x00')
+  let err_len = unsafe {
+    c_play_auth_start(rid, str_data_ptr(joined), joined.length().to_int64(), array_data_ptr(err_buf), 512)
+  }
+  if err_len == 0 {
+    Ok(())
+  } else {
+    let msg = unsafe { cstr_to_str(array_data_ptr(err_buf)) }
+    if msg == "" { Err("android_play_auth_start_failed") } else { Err(msg) }
+  }
+}
+
+pub fn cancel_android_play_auth() -> Unit {
+  unsafe { c_play_auth_cancel() }
+}
+
+pub fn shutdown_android_play_auth() -> Unit {
+  unsafe { c_play_auth_shutdown() }
+}
+
+pub fn run_android_play_auth_worker(ctx : ui::WorkerCtx[Unit, PlayAuthEv]) -> Unit {
+  let rid_out : FixedArray[Int] = FixedArray::make(1, 0)
+  let kind_out : FixedArray[Int] = FixedArray::make(1, 0)
+  while (unsafe { c_play_auth_wait_next(array_data_ptr(rid_out), array_data_ptr(kind_out)) }) != 0 {
+    let rid = rid_out[0]
+    let kind = kind_out[0]
+    let token = read_play_auth_field(0)
+    let scopes_raw = read_play_auth_field(1)
+    let account_key = read_play_auth_field(2)
+    let host_error = read_play_auth_field(3)
+    unsafe { c_play_auth_release_current() }
+    let ev = if kind == PLAY_AUTH_KIND_DIRECT_AUTHORIZED {
+      PlayAuthEv::DirectAuthorized(rid, token, scopes_raw, account_key)
+    } else if kind == PLAY_AUTH_KIND_RESOLUTION_REQUIRED {
+      PlayAuthEv::ResolutionRequired(rid)
+    } else if kind == PLAY_AUTH_KIND_RESOLUTION_COMPLETED {
+      PlayAuthEv::ResolutionCompleted(rid, token, scopes_raw, account_key)
+    } else if kind == PLAY_AUTH_KIND_FAILED {
+      PlayAuthEv::Failed(rid, if host_error == "" { "play_auth_failed" } else { host_error })
+    } else {
+      PlayAuthEv::Failed(rid, "unknown_play_auth_event")
+    }
+    ctx.emit(ev)
+  }
+}
