@@ -1,6 +1,7 @@
 #include "chrome/browser/ui/zan/zan_inset_corner_masks.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -28,6 +29,7 @@
 #include "ui/gfx/canvas.h"
 #include "ui/gfx/geometry/mask_filter_info.h"
 #include "ui/gfx/geometry/rrect_f.h"
+#include "ui/gfx/geometry/transform.h"
 #include "ui/gfx/geometry/vector2d_f.h"
 #include "ui/gfx/scoped_canvas.h"
 #include "ui/views/accessibility/view_accessibility.h"
@@ -142,6 +144,14 @@ class ZanCornerMaskView : public views::View {
   // shown, none of which need move the tile itself.
   void set_on_card_changed(base::RepeatingClosure on_card_changed) {
     on_card_changed_ = std::move(on_card_changed);
+  }
+
+  // The Split View pane this piece is the shadow of (only ever compared).
+  void set_split_pane(const views::View* pane) {
+    split_pane_ = reinterpret_cast<uintptr_t>(pane);
+  }
+  bool IsShadowOf(const views::View* pane) const {
+    return pane && split_pane_ == reinterpret_cast<uintptr_t>(pane);
   }
 
   const InsetRect& container_in_tile() const { return container_in_tile_; }
@@ -326,6 +336,7 @@ class ZanCornerMaskView : public views::View {
 
   const bool fills_frame_;
   const bool fades_out_;
+  uintptr_t split_pane_ = 0;
   bool content_hidden_ = false;
   bool preview_suppressed_ = false;
   bool curtain_suppressed_ = false;
@@ -508,6 +519,31 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
 BEGIN_METADATA(ZanCardSideShadowView)
 END_METADATA
 
+void SetSplitPaneShadowHidden(const views::View* pane, bool hidden) {
+  if (!pane || !pane->parent()) {
+    return;
+  }
+  for (views::View* child : pane->parent()->children()) {
+    auto* piece = views::AsViewClass<ZanCornerMaskView>(child);
+    if (piece && piece->IsShadowOf(pane)) {
+      piece->SetPreviewSuppressed(hidden);
+    }
+  }
+}
+
+void SetSplitPaneShadowTransform(const views::View* pane,
+                                 const gfx::Transform& transform) {
+  if (!pane || !pane->parent()) {
+    return;
+  }
+  for (views::View* child : pane->parent()->children()) {
+    auto* piece = views::AsViewClass<ZanCornerMaskView>(child);
+    if (piece && piece->IsShadowOf(pane) && piece->layer()) {
+      piece->layer()->SetTransform(transform);
+    }
+  }
+}
+
 void SetCardSideShadowOpacity(views::View* shadow, float opacity) {
   if (auto* view = views::AsViewClass<ZanCardSideShadowView>(shadow)) {
     view->SetShadowOpacity(opacity);
@@ -525,13 +561,18 @@ ZanInsetCornerMasks::ZanInsetCornerMasks() = default;
 ZanInsetCornerMasks::~ZanInsetCornerMasks() = default;
 
 void ZanInsetCornerMasks::AttachToHost(views::View* host,
-                                       bool masks_corners) {
+                                       bool masks_corners,
+                                       bool is_split_pane) {
   if (!host) {
     return;
   }
   for (size_t i = 0; i < kPieceCount; ++i) {
     pieces_[i] = host->AddChildView(std::make_unique<ZanCornerMaskView>(
         /*fills_frame=*/masks_corners && i < kCornerCount));
+  }
+  is_split_pane_ = is_split_pane;
+  if (is_split_pane) {
+    return;
   }
   pieces_[static_cast<size_t>(InsetCorner::kTopLeft)]->SetID(
       kZanInsetTopLeftTileViewId);
@@ -598,6 +639,9 @@ void ZanInsetCornerMasks::SyncFromAppliedLayout(
     ZanCornerMaskView* piece = pieces_[i];
     if (!piece) {
       continue;
+    }
+    if (is_split_pane_) {
+      piece->set_split_pane(active_container);
     }
     const views::ChildLayout* piece_layout = layout.GetLayoutFor(piece);
     if (!enabled || !container_layout || !container_layout->visible ||

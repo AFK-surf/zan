@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_COMPACT_CURTAIN_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_COMPACT_CURTAIN_H_
 
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -43,6 +44,8 @@ class ZanCompactCurtain : public views::ViewObserver {
   void SetHostDeps(ZanInsetCornerMasks* corner_masks,
                    views::View* split_divider,
                    SetContainerCornersCallback set_container_corners_cb);
+  // The two Split View panes' shadows, hidden while the bar cuts the panes.
+  void SetSplitShadows(std::array<ZanInsetCornerMasks*, 2> split_shadows);
   void SetTargets(const std::vector<Target>& targets,
                   bool is_in_split,
                   bool draw_card_shadow,
@@ -95,6 +98,7 @@ class ZanCompactCurtain : public views::ViewObserver {
   void ApplySlot(Slot* slot);
   void TearDownSlot(Slot* slot, bool restore_corners);
   void TearDownAll(bool restore_corners);
+  void SuppressSplitShadows(bool suppressed);
   void ApplySplitDivider();
   void ResetSplitDivider();
   void SyncShadow(const gfx::Rect* active_visible_card_in_host, int active_cut_dip);
@@ -104,6 +108,7 @@ class ZanCompactCurtain : public views::ViewObserver {
   raw_ptr<views::View> host_ = nullptr;
   raw_ptr<views::View> shadow_view_ = nullptr;
   raw_ptr<ZanInsetCornerMasks> corner_masks_ = nullptr;
+  std::array<raw_ptr<ZanInsetCornerMasks>, 2> split_shadows_{};
   raw_ptr<views::View> split_divider_ = nullptr;
   SetContainerCornersCallback set_container_corners_cb_;
   std::map<views::View*, int> observed_views_;

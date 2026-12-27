@@ -88,9 +88,9 @@ struct CornerMaskTileSpec {
 };
 
 // Single-pane non-fullscreen windows with a solid frame backdrop draw the card
-// shadow around the web card, on every platform. Split View already renders
-// Chromium's anti-aliased ContentsContainerOutline with 5 DIP inner padding +
-// mini-toolbar.
+// shadow around the web card, on every platform. In Split View these pieces are
+// off: each pane has its own (ZanInsetCornerMasks's `is_split_pane`), on the
+// same terms as a single one.
 inline constexpr bool ShouldUseInsetCardShadow(bool shell_enabled,
                                                bool is_normal_type,
                                                bool is_fullscreen,

@@ -7,6 +7,7 @@
 #include "cc/paint/draw_looper.h"
 #include "cc/paint/paint_canvas.h"
 #include "cc/paint/paint_flags.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_masks.h"
 #include "third_party/skia/include/core/SkClipOp.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "third_party/skia/include/core/SkPoint.h"
@@ -155,6 +156,8 @@ bool ZanPaneDrag::Start() {
   shadow_ = std::make_unique<CardShadow>(held_.view->size(), corner_radius_);
   layer->Add(shadow_->layer());
   layer->StackAtBottom(shadow_->layer());
+  // (in hand it has this one; the still shadow stays with the frame)
+  SetSplitPaneShadowHidden(held_.view, true);
 
   views_.AddObservation(held_.view);
   views_.AddObservation(sibling_.view);
@@ -316,6 +319,7 @@ void ZanPaneDrag::Draw() {
     gfx::Transform slid;
     slid.Translate(to.x, to.y);
     sibling_.view->layer()->SetTransform(slid);
+    SetSplitPaneShadowTransform(sibling_.view, slid);
   }
 }
 
@@ -349,6 +353,8 @@ void ZanPaneDrag::TearDown() {
   keys_.reset();
   shadow_.reset();
   one_surface_.reset();
+  SetSplitPaneShadowHidden(held_.view, false);
+  SetSplitPaneShadowTransform(sibling_.view, gfx::Transform());
   GiveLayerBack(held_);
   GiveLayerBack(sibling_);
   if (compositor_) {

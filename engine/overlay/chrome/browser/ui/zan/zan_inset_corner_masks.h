@@ -18,12 +18,17 @@
 #include "ui/views/view.h"
 #include "ui/views/view_observer.h"
 
+namespace gfx {
+class Transform;
+}
+
 namespace zan {
 
 class ZanCornerMaskView;
 
-// Manages the 8 LAYER_TEXTURED pieces drawn around the single active web pane
-// of MultiContentsView (above the pane on Aura, below ContentsContainerView on
+// Manages the 8 LAYER_TEXTURED pieces drawn around one web card of
+// MultiContentsView: the single active pane, or (one instance each) either pane
+// of a Split View (above the pane on Aura, below ContentsContainerView on
 // macOS so CoreAnimation clips the shadow cleanly): 4 corner tiles and
 // 4 gutter strips between them. All 8 carry the card shadow; on Aura the corner
 // tiles also paint the frame colour outside the card's rounded corner. They are
@@ -50,7 +55,12 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   // continuous corners clip the shadow directly.
   // `masks_corners`: the corner tiles also repaint the frame outside the
   // card's rounded corner (Aura); otherwise every piece is shadow alone.
-  void AttachToHost(views::View* host, bool masks_corners);
+  // `is_split_pane`: one of the two that draw a Split View pane's shadow. Always
+  // shadow alone and below contents_container_views_ (so a pane covers what its
+  // neighbour casts), and never what the sidebar's side shadow follows.
+  void AttachToHost(views::View* host,
+                    bool masks_corners,
+                    bool is_split_pane = false);
 
   void SetEmptyViews(views::View* empty_canvas, views::View* empty_ntp_host);
 
@@ -108,9 +118,16 @@ class ZanInsetCornerMasks : public views::ViewObserver {
       empty_canvas_observation_{this};
   base::ScopedObservation<views::View, views::ViewObserver>
       empty_ntp_observation_{this};
+  bool is_split_pane_ = false;
   // Corners first (InsetCorner order), then edges (InsetEdge order).
   std::array<raw_ptr<ZanCornerMaskView>, kPieceCount> pieces_{};
 };
+
+// The shadow beside a Split View pane (`pane`, a child of MultiContentsView)
+// while the pane itself is moved by its layer: hidden, or moved along.
+void SetSplitPaneShadowHidden(const views::View* pane, bool hidden);
+void SetSplitPaneShadowTransform(const views::View* pane,
+                                 const gfx::Transform& transform);
 
 // Adds the card's shadow to `strip`, a view that lies against the card's side
 // outside MultiContentsView (the sidebar's resize strip beside the card while
