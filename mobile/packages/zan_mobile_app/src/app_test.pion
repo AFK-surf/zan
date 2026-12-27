@@ -1,0 +1,189 @@
+///| Pure `ui::Tester` end-to-end smoke, lifecycle, partition-drop, and `mobile_audit` tests for Zan Mobile.
+
+import "hostapi"
+import "mobile_audit"
+import "mobile_core"
+import "signals"
+import "ui"
+
+fn assert_all_views_closed(t : ui::Tester, label : String) -> Unit {
+  let mut opens = 0
+  let mut closes = 0
+  for ev in t.views() {
+    if ev.starts_with("open ") { opens += 1 }
+    if ev.starts_with("close ") { closes += 1 }
+  }
+  debug_assert(opens == closes, "\{label}: opens=\{opens} != closes=\{closes}")
+  debug_assert(t.native_nodes().length() == 0, "\{label}: native_nodes remaining")
+}
+
+fn make_tester(state : MobileAppState, android~ : Bool = false, dark~ : Bool = false) -> ui::Tester {
+  let dark_sig = signals::signal(dark)
+  let t = ui::Tester::tree(
+    fn(root) { app_root_with_state(root, state, dark=fn() { dark_sig.get() }) },
+    w=390.0, h=844.0, platform=if android { 2 } else { 1 }, words_over_held=false,
+  )
+  t.frame()
+  t
+}
+
+test "typing in SearchField drives real NativeView::browser, page_at() sync, and RendererExited recovery" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  let said = t.drive("timeout 3000\ntap Search or enter website\ntype zan mobile\nenter\nwait 200", max=12000)
+  debug_assert(said.contains("DRIVE PASS"), said.join("\n"))
+
+  let tab_id = match state.active_tab_id() { Some(id) => id; None => panic("expected active tab") }
+  let nv = match state.browser_for(tab_id) { Some(v) => v; None => panic("expected NativeView::browser") }
+  debug_assert(t.view_stands(nv) is Some(_), "NativeView::browser must stand")
+  debug_assert(t.browser_partition(nv.id()) == Some("zan-default"), "normal partition")
+  debug_assert(t.browser_persistent(nv.id()), "normal browser must be persistent")
+  debug_assert(nv.page_at().0 == "https://www.google.com/search?q=zan%20mobile", "committed search URL")
+
+  now.v = 2000L
+  t.browser_follows(nv.id(), "https://example.com/article")
+  t.browser_page(nv.id(), title="Article")
+  t.frame()
+  let tab = match state.tab_by_id(tab_id) { Some(x) => x; None => panic("tab missing") }
+  debug_assert(tab.url == "https://example.com/article" && tab.title == "Article" && tab.can_go_back, "page_at synced")
+
+  // Provisional LoadFailed keeps committed URL and records tab-scoped error.
+  t.browser_fails(nv.id(), "offline", kind=hostapi::BrowserErrorKind::LoadFailed, url="https://example.com/down")
+  t.frame()
+  debug_assert(state.error_for(tab_id) == "offline", "tab-scoped error recorded")
+  let tab_after_fail = match state.tab_by_id(tab_id) { Some(x) => x; None => panic("tab missing") }
+  debug_assert(tab_after_fail.url == "https://example.com/article", "committed URL preserved on LoadFailed")
+
+  // RendererExited marks slot dead so next submit rebuilds a fresh NativeView::browser.
+  let old_id = nv.id()
+  t.browser_fails(old_id, "crashed", kind=hostapi::BrowserErrorKind::RendererExited, url="https://example.com/article")
+  t.frame()
+  let _ = state.submit_input("example.com/after-crash")
+  t.frame()
+  let nv2 = match state.browser_for(tab_id) { Some(v) => v; None => panic("expected rebuilt browser") }
+  debug_assert(nv2.id() != old_id, "RendererExited must rebuild a new NativeView")
+  debug_assert(t.view_stands(nv2) is Some(_) && nv2.page_at().0 == "https://example.com/after-crash", "rebuilt browser loaded")
+
+  t.dispose()
+  debug_assert(t.view_stands(nv2) is None, "browser closed on dispose")
+  assert_all_views_closed(t, "search-and-renderer-exited")
+}
+
+test "incognito isolation: fields, per-tab errors, and browser_drop_partition on close and dispose" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  // Normal tab with failed initial load (no slot) must NOT inherit background incognito errors.
+  let normal_bad = state.open_url("file:///etc/passwd", title="NormalBad")
+  t.frame()
+  debug_assert(state.browser_for(normal_bad.id) is None, "dead normal slot not cached")
+
+  // Unsubmitted incognito typing cleared on leaving incognito and on open_url(incognito=false).
+  state.set_incognito(true)
+  t.frame()
+  state.active_search_field().set("secret draft")
+  state.set_incognito(false)
+  t.frame()
+  debug_assert(state.normal_search_field.text() == "" && state.incognito_search_field.v.text() == "", "draft cleared")
+
+  // Open two incognito tabs (one valid, one failed with no slot).
+  let p1 = state.open_url("https://private.example.com/1", title="P1", incognito=true)
+  let p2 = state.open_url("https://private.example.com/2", title="P2", incognito=true)
+  let p_bad = state.open_url("file:///etc/shadow", title="PBad", incognito=true)
+  t.frame()
+  let p1_nv = match state.browser_for(p1.id) { Some(v) => v; None => panic("p1 view") }
+  debug_assert(!t.browser_persistent(p1_nv.id()), "incognito non-persistent")
+  debug_assert(t.browser_partition(p1_nv.id()) == Some("zan-incognito-" + p1.id), "isolated partition")
+  debug_assert(t.browser_drops().contains("zan-incognito-" + p_bad.id), "failed incognito partition dropped immediately")
+
+  // Switching back to normal mode must NOT drop still-open incognito partitions, and background incognito error must not leak to normal tab.
+  state.select_tab(normal_bad.id)
+  t.frame()
+  debug_assert(!t.browser_drops().contains("zan-incognito-" + p1.id), "switching mode keeps live incognito partition")
+  t.browser_fails(p1_nv.id(), "failed https://private.example.com/secret-token", kind=hostapi::BrowserErrorKind::LoadFailed)
+  t.frame()
+  debug_assert(!state.error_for(normal_bad.id).contains("secret-token"), "normal tab error isolated from background incognito")
+  debug_assert(state.error_for(p1.id).contains("secret-token"), "incognito error kept on p1 only")
+
+  // Closing p2 via swipe_right drops p2's partition; open_url(incognito=false) clears incognito field.
+  state.set_incognito(true)
+  state.active_search_field().set("another secret")
+  let _ = state.open_url("https://example.com/norm", title="Norm", incognito=false)
+  debug_assert(state.incognito_search_field.v.text() == "", "open_url(incognito=false) clears incognito field")
+
+  debug_assert(state.swipe_right(p2.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(p2.id), "swipe closes p2")
+  debug_assert(t.browser_drops().contains("zan-incognito-" + p2.id), "swipe close drops p2 partition")
+
+  // dispose() drops remaining live incognito partition p1 and closes all views.
+  t.dispose()
+  debug_assert(t.browser_drops().contains("zan-incognito-" + p1.id), "dispose drops remaining incognito partition")
+  assert_all_views_closed(t, "incognito-full-isolation")
+}
+
+test "invalid initial URL recovers cleanly and Archive Stale respects real clock and swipe/undo lifecycle" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  let tab = state.open_url("file:///etc/passwd", title="Bad")
+  t.frame()
+  debug_assert(state.browser_for(tab.id) is None && state.error_for(tab.id) != "", "invalid URL refused")
+
+  let _ = state.submit_input("example.com/recovered")
+  t.frame()
+  let nv = match state.browser_for(tab.id) { Some(v) => v; None => panic("expected recovered browser") }
+  debug_assert(t.view_stands(nv) is Some(_) && nv.page_at().0 == "https://example.com/recovered", "recovered browser stands")
+
+  let priv_tab = state.open_url("https://private.example.com", title="Private", incognito=true)
+  t.frame()
+  debug_assert(state.run_auto_archive().length() == 0, "fresh tab not archived")
+
+  now.v = 1000L + 86400000L
+  let archived = state.run_auto_archive()
+  t.frame()
+  debug_assert(archived.length() == 1 && archived[0] == tab.id, "stale normal tab archived at 86400000ms")
+  debug_assert(state.browser_for(tab.id) is None && state.browser_for(priv_tab.id) is Some(_), "normal closed, incognito kept")
+
+  debug_assert(state.undo_archive(tab.id), "undo_archive restores tab")
+  t.frame()
+  let restored_nv = match state.browser_for(tab.id) { Some(v) => v; None => panic("restored view missing") }
+  debug_assert(t.view_stands(restored_nv) is Some(_), "restored view stands")
+
+  debug_assert(state.swipe_right(tab.id) == mobile_core::SwipeRightOutcome::Archived(tab.id), "swipe archives root tab")
+  debug_assert(state.browser_for(tab.id) is None, "swiped tab closed")
+
+  state.set_incognito(true)
+  state.active_search_field().set("last incog query")
+  debug_assert(state.swipe_right(priv_tab.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(priv_tab.id), "close last incog")
+  debug_assert(state.incognito_search_field.v.text() == "", "closing last incognito tab clears incognito field")
+
+  t.dispose()
+  assert_all_views_closed(t, "recovery-and-archive")
+}
+
+test "walking skeleton passes mobile_audit::assert_mobile_native and assert_idle_quiet on iOS and Android" {
+  for android in [false, true] {
+    for dark in [false, true] {
+      let now = signals::ref_new(1000L)
+      let state = MobileAppState::new(clock=fn() { now.v })
+      let t = make_tester(state, android~, dark~)
+      let tag = (if android { "android" } else { "ios" }) + "-" + (if dark { "dark" } else { "light" })
+      mobile_audit::assert_mobile_native(t, label=tag + "-search", android~)
+      mobile_audit::assert_idle_quiet(t, label=tag + "-search-idle")
+
+      state.shell_tab.set(1)
+      let _ = mobile_audit::walk_on(t, 45)
+      mobile_audit::assert_mobile_native(t, label=tag + "-tabs", android~)
+      mobile_audit::assert_idle_quiet(t, label=tag + "-tabs-idle")
+
+      state.shell_tab.set(2)
+      let _ = mobile_audit::walk_on(t, 45)
+      mobile_audit::assert_mobile_native(t, label=tag + "-settings", android~)
+      mobile_audit::assert_idle_quiet(t, label=tag + "-settings-idle")
+      t.dispose()
+    }
+  }
+}

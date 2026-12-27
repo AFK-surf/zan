@@ -1,0 +1,97 @@
+///| Unit tests for mobile tab list, incognito isolation, auto-archive, undo, swipe-right, and snapshot persistence.
+
+test "default settings match product defaults" {
+  let s = MobileSettings::default()
+  debug_assert(s.open_to == OpenTo::Search, "default open_to is Search")
+  debug_assert(s.search_engine == SearchEngine::Google, "default engine is Google")
+  debug_assert(s.archive_after == ArchiveAfter::Hours24, "default archive_after is 24h")
+}
+
+test "normal and incognito tabs stay isolated and incognito never mutates normal snapshot" {
+  let tm = TabManager::new()
+  let a = tm.open_tab("https://example.com/a", "A", 1000L)
+  let _ = tm.open_tab("https://example.com/b", "B", 1500L)
+  debug_assert(tm.select_tab(a.id, 1800L), "select A")
+  let snap_before = tm.snapshot_json()
+
+  let p1 = tm.open_tab("https://secret.example.com/notes", "Secret", 2000L, incognito=true)
+  debug_assert(p1.incognito && tm.incognito_mode, "incognito active")
+  debug_assert(tm.incognito_tabs.length() == 1 && tm.tabs.length() == 2, "separate lists")
+  let snap_during = tm.snapshot_json()
+  debug_assert(snap_during == snap_before, "incognito open must not alter normal snapshot: " + snap_during)
+
+  let _ = tm.swipe_right(p1.id, 2500L)
+  tm.set_incognito_mode(false)
+  debug_assert(tm.active_tab_id == Some(a.id), "leaving incognito restores previously active normal tab A")
+  let snap_after = tm.snapshot_json()
+  debug_assert(snap_after == snap_before, "incognito lifecycle leaves snapshot byte-identical")
+
+  let restored = match TabManager::from_snapshot_json(snap_after) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored.tabs.length() == 2 && restored.active_tab_id == Some(a.id), "normal tabs & active restored")
+  debug_assert(restored.incognito_tabs.length() == 0 && !restored.incognito_mode, "no incognito restored")
+}
+
+test "auto_archive deterministically archives stale normal tabs and undo_archive restores them" {
+  let tm = TabManager::new()
+  let t1 = tm.open_tab("https://example.com/old", "Old", 1000L)
+  let t2 = tm.open_tab("https://example.com/fresh", "Fresh", 80000000L)
+  let _ = tm.open_tab("https://private.example.com", "Private", 1000L, incognito=true)
+
+  let archived_ids = tm.auto_archive(86401000L)
+  debug_assert(archived_ids.length() == 1 && archived_ids[0] == t1.id, "only stale normal tab archived")
+  debug_assert(tm.tabs.length() == 1 && tm.tabs[0].id == t2.id, "fresh tab kept")
+  debug_assert(tm.archived_tabs.length() == 1 && tm.archived_tabs[0].archived_at_ms == Some(86401000L), "archived timestamp recorded")
+  debug_assert(tm.incognito_tabs.length() == 1, "incognito not auto-archived into archive list")
+
+  debug_assert(tm.undo_archive(t1.id, 86402000L), "undo_archive succeeds")
+  debug_assert(tm.archived_tabs.length() == 0 && tm.tabs.length() == 2, "tab restored to active list")
+  debug_assert(tm.active_tab_id == Some(t1.id), "restored tab becomes active")
+
+  tm.settings = MobileSettings::{ ..tm.settings, archive_after: ArchiveAfter::Never }
+  debug_assert(tm.auto_archive(999999999999L).length() == 0, "Never archives nothing")
+}
+
+test "swipe_right goes back when history exists, otherwise archives normal or closes incognito" {
+  let tm = TabManager::new()
+  let t1 = tm.open_tab("https://example.com/a", "A", 1000L)
+  debug_assert(tm.update_tab_nav(t1.id, "https://example.com/b", "B", true, 2000L), "nav updated")
+  debug_assert(tm.swipe_right(t1.id, 3000L) == SwipeRightOutcome::GoBack, "goes back when can_go_back")
+
+  debug_assert(tm.update_tab_nav(t1.id, "https://example.com/a", "A", false, 4000L), "back to root")
+  debug_assert(tm.swipe_right(t1.id, 5000L) == SwipeRightOutcome::Archived(t1.id), "archives normal tab at root")
+  debug_assert(tm.tabs.length() == 0 && tm.archived_tabs.length() == 1, "moved to archived")
+
+  let p1 = tm.open_tab("https://private.example.com", "P", 6000L, incognito=true)
+  debug_assert(tm.swipe_right(p1.id, 7000L) == SwipeRightOutcome::ClosedIncognito(p1.id), "closes incognito at root")
+  debug_assert(tm.incognito_tabs.length() == 0 && tm.archived_tabs.length() == 1, "incognito not archived")
+}
+
+test "from_snapshot_json deduplicates IDs, drops incognito/empty entries, and clamps next_id" {
+  let raw = "{\"tabs\":[{\"id\":\"tab-5\",\"url\":\"https://example.com/a\",\"title\":\"A\",\"last_active_ms\":100},{\"id\":\"tab-5\",\"url\":\"https://example.com/dup\",\"title\":\"Dup\",\"last_active_ms\":101},{\"id\":\"\",\"url\":\"https://example.com/empty\",\"title\":\"Empty\",\"last_active_ms\":102},{\"id\":\"tab-7\",\"url\":\"https://secret.example.com\",\"title\":\"Incog\",\"incognito\":true,\"last_active_ms\":103}],\"archived_tabs\":[{\"id\":\"tab-5\",\"url\":\"https://example.com/dup-arch\",\"title\":\"DupArch\",\"last_active_ms\":40},{\"id\":\"tab-9\",\"url\":\"https://example.com/b\",\"title\":\"B\",\"last_active_ms\":50,\"archived_at_ms\":90}],\"active_tab_id\":\"tab-999\",\"next_id\":2}"
+  let restored = match TabManager::from_snapshot_json(raw) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored.tabs.length() == 1 && restored.tabs[0].id == "tab-5", "deduped and rejected empty/incognito")
+  debug_assert(restored.archived_tabs.length() == 1 && restored.archived_tabs[0].id == "tab-9", "cross-list duplicate rejected")
+  debug_assert(restored.active_tab_id == Some("tab-5"), "dangling active_tab_id falls back to last normal tab")
+  let fresh = restored.open_tab("https://example.com/c", "C", 200L)
+  debug_assert(fresh.id == "tab-10", "next_id advances past max seen tab-9, got: " + fresh.id)
+}
+
+test "from_snapshot_json rejects incog- prefixed IDs so incognito nav never writes into normal snapshot" {
+  let raw = "{\"tabs\":[{\"id\":\"incog-1\",\"url\":\"https://example.com/poison\",\"title\":\"Poison\",\"last_active_ms\":100},{\"id\":\"tab-1\",\"url\":\"https://example.com/ok\",\"title\":\"Ok\",\"last_active_ms\":200}],\"archived_tabs\":[{\"id\":\"incog-2\",\"url\":\"https://example.com/p2\",\"title\":\"P2\",\"last_active_ms\":50}]}"
+  let restored = match TabManager::from_snapshot_json(raw) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored.tabs.length() == 1 && restored.tabs[0].id == "tab-1", "incog-1 dropped from normal tabs")
+  debug_assert(restored.archived_tabs.length() == 0, "incog-2 dropped from archived tabs")
+  let snap_before = restored.snapshot_json()
+  let p = restored.open_tab("https://secret.example.com/1", "Secret 1", 300L, incognito=true)
+  debug_assert(restored.update_tab_nav(p.id, "https://secret.example.com/2", "Secret 2", true, 400L), "incognito nav")
+  debug_assert(restored.snapshot_json() == snap_before, "normal snapshot byte-identical after incognito nav")
+}
