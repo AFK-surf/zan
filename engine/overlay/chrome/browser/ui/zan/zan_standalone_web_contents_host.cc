@@ -1,11 +1,13 @@
 #include "chrome/browser/ui/zan/zan_standalone_web_contents_host.h"
 
+#include <string>
 #include <utility>
 
 #include "base/auto_reset.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
+#include "base/logging.h"
 #include "base/memory/weak_ptr.h"
 #include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/content_settings/page_specific_content_settings_delegate.h"
@@ -28,6 +30,7 @@
 #include "components/zoom/zoom_controller.h"
 #include "content/public/browser/download_item_utils.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
@@ -198,8 +201,60 @@ void ZanStandaloneWebContentsHost::DetachForPromoteOrDestroy(bool for_promote) {
   }
 }
 
+namespace {
+
+// The opt-in navigation log (zan_standalone_nav_log_policy.h): off unless
+// --vmodule=zan_standalone_web_contents_host=1, and then local only.
+StandaloneNavLogHistory NavLogHistoryOf(content::WebContents* contents) {
+  auto& controller = contents->GetController();
+  auto* entry = controller.GetLastCommittedEntry();
+  return {.entry_id = entry ? entry->GetUniqueID() : 0,
+          .entry_index = controller.GetLastCommittedEntryIndex(),
+          .pending_index = controller.GetPendingEntryIndex(),
+          .entry_count = controller.GetEntryCount(),
+          .can_go_back = controller.CanGoBack(),
+          .can_go_forward = controller.CanGoForward()};
+}
+
+void LogPrimaryMainFrameNavigation(content::NavigationHandle* handle,
+                                   bool finished) {
+  if (!VLOG_IS_ON(1) || !handle || !handle->IsInPrimaryMainFrame() ||
+      !handle->GetWebContents()) {
+    return;
+  }
+  const GURL& url = handle->GetURL();
+  const std::string logged_url =
+      StandaloneNavLogUrl(url.scheme(), url.host(), url.port(), url.path());
+  const ui::PageTransition transition = handle->GetPageTransition();
+  VLOG(1) << FormatStandaloneNavLog(
+      {.finished = finished,
+       .navigation_id = handle->GetNavigationId(),
+       .url = logged_url,
+       .transition = ui::PageTransitionGetCoreTransitionString(transition),
+       .same_document = handle->IsSameDocument(),
+       .renderer_initiated = handle->IsRendererInitiated(),
+       .user_gesture = handle->HasUserGesture(),
+       .forward_back = (transition & ui::PAGE_TRANSITION_FORWARD_BACK) != 0,
+       .client_redirect =
+           (transition & ui::PAGE_TRANSITION_CLIENT_REDIRECT) != 0,
+       .committed = finished && handle->HasCommitted(),
+       .history = NavLogHistoryOf(handle->GetWebContents())});
+}
+
+}  // namespace
+
+void ZanStandaloneWebContentsHost::LogHistoryRequest(
+    StandaloneHistorySource source,
+    int step) {
+  if (VLOG_IS_ON(1) && web_contents_) {
+    VLOG(1) << FormatStandaloneHistoryLog(source, step,
+                                          NavLogHistoryOf(web_contents_.get()));
+  }
+}
+
 void ZanStandaloneWebContentsHost::DidStartNavigation(
     content::NavigationHandle* navigation_handle) {
+  LogPrimaryMainFrameNavigation(navigation_handle, /*finished=*/false);
   if (navigation_handle &&
       ShouldInvalidateStandaloneDownloadAutoCloseOnNavigation(
           navigation_handle->IsInPrimaryMainFrame(),
@@ -213,6 +268,7 @@ void ZanStandaloneWebContentsHost::DidStartNavigation(
 
 void ZanStandaloneWebContentsHost::DidFinishNavigation(
     content::NavigationHandle* navigation_handle) {
+  LogPrimaryMainFrameNavigation(navigation_handle, /*finished=*/true);
   if (!navigation_handle || !navigation_handle->IsInPrimaryMainFrame() ||
       navigation_handle->IsSameDocument()) {
     return;

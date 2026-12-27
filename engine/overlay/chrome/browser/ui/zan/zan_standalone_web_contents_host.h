@@ -11,6 +11,7 @@
 #include "base/observer_list.h"
 #include "base/scoped_multi_source_observation.h"
 #include "base/scoped_observation.h"
+#include "chrome/browser/ui/zan/zan_standalone_nav_log_policy.h"
 #include "components/download/public/common/download_item.h"
 #include "components/web_modal/web_contents_modal_dialog_host.h"
 #include "components/web_modal/web_contents_modal_dialog_manager_delegate.h"
@@ -99,6 +100,10 @@ class ZanStandaloneWebContentsHost final
       bool user_gesture,
       const std::optional<url::Origin>& initiating_origin,
       content::WeakDocumentPtr initiator_document);
+
+  // Notes, in the opt-in navigation log, a history step the window is about to
+  // take on its own behalf, so that a step nothing here asked for stands out.
+  void LogHistoryRequest(StandaloneHistorySource source, int step);
 
   // content::WebContentsObserver:
   void DidStartNavigation(

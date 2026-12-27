@@ -1471,7 +1471,8 @@ class LittleZan final : public views::WidgetDelegate,
         ok = true;
       }
     } else if (method == "goBack" || method == "goForward") {
-      ok = GoHistory(method == "goBack" ? -1 : 1);
+      ok = GoHistory(method == "goBack" ? -1 : 1,
+                     StandaloneHistorySource::kBarClick);
     } else if (method == "close") {
       ok = true;
     } else if (LittleZanWindowActFor(method, false) !=
@@ -1556,7 +1557,8 @@ class LittleZan final : public views::WidgetDelegate,
   }
 
   // One step back (-1) or forward (1) in the page's history; false at its end.
-  bool GoHistory(int step) {
+  bool GoHistory(int step, StandaloneHistorySource source) {
+    standalone_host_.LogHistoryRequest(source, step);
     if (!contents_ || widget_->IsClosed() || before_unload_) {
       return false;
     }
@@ -1739,10 +1741,10 @@ class LittleZan final : public views::WidgetDelegate,
         OpenUrlEditFromShortcut();
         return true;
       case StandaloneShortcutAction::kBack:
-        GoHistory(-1);
+        GoHistory(-1, StandaloneHistorySource::kShortcut);
         return true;
       case StandaloneShortcutAction::kForward:
-        GoHistory(1);
+        GoHistory(1, StandaloneHistorySource::kShortcut);
         return true;
       case StandaloneShortcutAction::kReload:
         ReloadPage(false);
