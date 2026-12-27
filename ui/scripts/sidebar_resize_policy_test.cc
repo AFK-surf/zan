@@ -145,6 +145,13 @@ int main() {
   Expect(ComputeSidebarResizeBar(3, 700, true).empty(),
          "claimed 3 DIP strip too thin for 2 DIP bar");
 
+  // Default-width snap distance: disabled in Zan shell so dragging from the
+  // 240 DIP default responds on step 1 instead of stalling for 15 DIP (#1372).
+  Expect(SidebarDefaultWidthSnapDistanceDip(/*shell_enabled=*/true, 15) == 0,
+         "Zan shell disables 15 DIP default-width snap dead-zone");
+  Expect(SidebarDefaultWidthSnapDistanceDip(/*shell_enabled=*/false, 15) == 15,
+         "non-Zan shell preserves upstream default-width snap distance");
+
   std::printf("SIDEBAR_RESIZE_POLICY_TEST_OK (%d assertions passed, weakest contrast %.2f at #%06X)\n",
               g_checks, weakest, weakest_rgb);
   return 0;

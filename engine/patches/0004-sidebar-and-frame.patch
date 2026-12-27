@@ -3450,7 +3450,7 @@ index 169aee34fb3855b3e85fc99725013a2259290e08..715da9b8a309313e1f62bb55ca725d1b
        PaintThemeCustomImage(canvas, view, browser_view, theme_choice);
    if (!painted) {
 diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
-index 6aab2644ff83c3301010734cc6d2797d8fbf671b..e39b697a2f038415bd0843ada84be4edaa841f5e 100644
+index 6aab2644ff83c3301010734cc6d2797d8fbf671b..6cf0967dff937134c7321990892f97f62f875464 100644
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 @@ -41,8 +41,20 @@
@@ -4738,7 +4738,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..e39b697a2f038415bd0843ada84be4ed
    // and client as well as when we transition between web contents area
    // underneath the expanded on hover overlay to outside it.
  #if BUILDFLAG(IS_WIN)
-@@ -732,28 +1807,62 @@ gfx::Point VerticalTabStripRegionView::GetLinkDropArrowPosition(
+@@ -732,31 +1807,72 @@ gfx::Point VerticalTabStripRegionView::GetLinkDropArrowPosition(
  }
  
  void VerticalTabStripRegionView::OnResize(int resize_amount,
@@ -4760,7 +4760,11 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..e39b697a2f038415bd0843ada84be4ed
 +          IsZanRightSideActive(), *origin, resize_amount);
 +      int requested = std::clamp(target,
 +          zan::kZanSidebarUncollapsedMinWidthDip, tabs::kVerticalTabStripUncollapsedMaxWidth);
-+      if (std::abs(requested - tabs::kVerticalTabStripDefaultUncollapsedWidth) < kSnapDistance)
++      const int floating_snap_dip = zan::SidebarDefaultWidthSnapDistanceDip(
++          zan::IsShellEnabled(), kSnapDistance);
++      if (floating_snap_dip > 0 &&
++          std::abs(requested - tabs::kVerticalTabStripDefaultUncollapsedWidth) <
++              floating_snap_dip)
 +        requested = tabs::kVerticalTabStripDefaultUncollapsedWidth;
 +      target_collapse_state_.uncollapsed_width = requested;
 +    }
@@ -4803,9 +4807,18 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..e39b697a2f038415bd0843ada84be4ed
 -        std::clamp(proposed_width, tabs::kVerticalTabStripUncollapsedMinWidth,
 +        std::clamp(proposed_width, min_uncollapsed_width,
                     tabs::kVerticalTabStripUncollapsedMaxWidth);
-     if (std::abs(new_state.uncollapsed_width -
-                  tabs::kVerticalTabStripDefaultUncollapsedWidth) <
-         kSnapDistance) {
+-    if (std::abs(new_state.uncollapsed_width -
+-                 tabs::kVerticalTabStripDefaultUncollapsedWidth) <
+-        kSnapDistance) {
++    const int default_snap_dip = zan::SidebarDefaultWidthSnapDistanceDip(
++        zan::IsShellEnabled(), kSnapDistance);
++    if (default_snap_dip > 0 &&
++        std::abs(new_state.uncollapsed_width -
++                 tabs::kVerticalTabStripDefaultUncollapsedWidth) <
++            default_snap_dip) {
+       new_state.uncollapsed_width =
+           tabs::kVerticalTabStripDefaultUncollapsedWidth;
+     }
 @@ -806,24 +1915,146 @@ bool VerticalTabStripRegionView::IsCollapsing() {
               ->GetCurrentMotion(TabStripAnimations::kVerticalTabStrip) ==
           TabStripAnimations::kCollapse;
