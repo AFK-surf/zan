@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-27
+
+### Added & Improved
+- **Real file previews in Downloads (#1503)**: The Downloads popover and Library now render real content thumbnails for system-supported images, videos, and PDFs (QuickLook on macOS, Windows Shell previews with a crash-guard blocklist on Windows), falling back cleanly to file-type icons when previewing is unavailable.
+- **Hover-flyout Split View drag & smoother sidebar (#1470, #1478, #1487, #1493, #1498, #1499, #1507)**: Dragging a tab out of a collapsed hover-flyout sidebar to the page edge to open Split View keeps tracking the pointer cleanly even after the flyout closes on both macOS and Windows. Fixed macOS sidebar drag-reorder after closing a tab (#1470, bumping `invar` to `c21cd659`), removed the 15 DIP resize snap dead-zone for smoother sidebar width dragging (#1478), anchored the right sidebar while pinning on macOS and Windows (#1487), aligned Split View tab inner corners concentrically with their cards (#1498), and kept pinned tab titles synced with the live page title (#1499).
+- **Windows Remote GPU UI, Acrylic popups, VSync stability & accessibility (#1465, #1492, #1497, #1500, #1501, #1506, #1514, #1531)**: Completed the unified Remote GPU UI cleanup on macOS and Windows (~14.9k legacy lines removed) and fixed a main-thread VSync observer self-reentrancy hang during `BeginMainFrame` on both macOS and Windows (#1531, #1532). Improved Windows System Playback rounded corners and fractional-DPI edge seams, restored docked page-card shadows at fractional DPI, enabled native rounded Acrylic backdrops for supported Windows 11 popups with automatic solid fallback, and exposed tab selection state (`SelectionItem.IsSelected`) for Windows accessibility tools.
+- **macOS cold-start links, import polish & DMG refresh (#1463, #1464, #1481, #1484)**: Improved cold-start external link handling and Dock reopen on macOS (#1463), clarified required macOS privacy permissions when browser import is blocked (#1464), refreshed the import window artwork with a dusk card and Zan icon (#1484), and gave the macOS installer DMG its own branded window layout (#1481).
+- **Extensions in standalone windows & Windows updater focus (#1482, #1489)**: Expanded extension query support (`tabs.query` / `windows.getAll`) for Little Zan and Peek windows (#1489), and raised the Windows "Updating Zan" progress window above normal desktop windows (#1482, takes effect for subsequent updates initiated from 0.6.1+).
+- **Refreshed Invar icon set (#1525)**: Upgraded all 185 desktop and installer UI/Space icons to the latest `invar-ui` icon set, replacing proxy aliases for `handshake`, `suitcase`, `books`, and `school` with native icons.
+
+### Engine
+- Rebuilt `darwin-arm64` (`ada95594`) and `win32-x64` (`ada95594`, incl. `#1522`, `#1531`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.1-m159.0.8154.113`, release profile, with macOS dSYM and Windows PDB symbol uploads). Delta from `0.6.0`: macOS `86.6 MiB` (`90,827,011 B`, 54.1% of full), Windows `62.7 MiB` (`65,794,846 B`, 29.9% of full).
+
 ## [0.6.0] - 2026-12-26
 
 ### Added & Improved
