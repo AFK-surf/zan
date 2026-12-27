@@ -67,11 +67,11 @@ pub let SHELL_ROW_SLOT_H : Double = 40.0
 ///| field, Essentials, folders. Invar draws a corner smooth 1.25 of its radius out (superellipse 1.5), so its 12 (the
 ///| ladder's block corner) is the drawn match for Zen's.
 pub let SHELL_ROW_R : Double = 12.0
-///| Split-tab group outer corner radius (`SHELL_ROW_R`), inner padding (3pt), and inner half-slot radius
-///| (matches the `lg` theme ladder minimum `[28, 20, 12]` and Zen's `--tab-border-radius`).
+///| Split-tab group outer corner radius (`SHELL_ROW_R`), inner padding (3pt), and the half-slot radius concentric with
+///| it (12 - 3 = 9), so the gap between card and half keeps one width round the corner.
 pub let SHELL_SPLIT_GROUP_R : Double = SHELL_ROW_R
 pub let SHELL_SPLIT_GROUP_PAD : Double = 3.0
-pub let SHELL_SPLIT_SLOT_R : Double = SHELL_ROW_R
+pub let SHELL_SPLIT_SLOT_R : Double = SHELL_SPLIT_GROUP_R - SHELL_SPLIT_GROUP_PAD
 ///| Centered vertical hairline height between two halves of an inactive split-tab row.
 pub let SHELL_SPLIT_DIVIDER_H : Double = 16.0
 ///| Minimum half-slot width to reveal the compact close button on hover (matches Zen's `min-width: 70px`).
@@ -1683,6 +1683,15 @@ pub fn shell_link_concentric(node : view::View, outer_r : Double, inset : Double
     } else {
       None
     }
+  })
+}
+
+///| `shell_link_concentric` for an inset that moves (a card's padding opening as a pair merges).
+pub fn shell_link_concentric_by(node : view::View, outer_r : Double, inset_by : () -> Double) -> Unit {
+  let _ = node.radius(view::Live::By(fn() { paint::concentric(outer_r, inset_by()) }))
+  ui::tree_corners_linked(node, fn() {
+    let inset = inset_by()
+    Some(FixedArray::make(4, paint::CornerOf::Follow(paint::CornerOf::Own(outer_r), inset, paint::concentric(outer_r, inset))))
   })
 }
 

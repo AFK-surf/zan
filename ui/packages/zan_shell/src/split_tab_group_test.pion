@@ -295,3 +295,32 @@ test "Split tab group shell_middle_press closes the pointed half (left vs right)
     t.dispose()
   })
 }
+
+///| The corner radius of the box painted at this rect, if one is.
+fn stg_box(t : ui::Tester, x : Double, y : Double, w : Double, h : Double) -> Option[Double] {
+  for d in t.drawn() {
+    if (d.x - x).abs() < 0.5 && (d.y - y).abs() < 0.5 && (d.w - w).abs() < 0.5 && (d.h - h).abs() < 0.5 && d.radius > 0.0 && (d.ground & 0xFFL) != 0L {
+      return Some(d.radius)
+    }
+  }
+  None
+}
+
+test "Split tab group: the lit half's corner is concentric with its card, either side, light and dark" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for active in [1, 2] {
+        let st = sd_store([], [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Other")], active~, dark~)
+        let t = sd_tree(st)
+        let (lx, ly, lw, lh) = t.get(view::Role::Tab, label="Left").rect
+        let (rx, ry, rw, rh) = t.get(view::Role::Tab, label="Right").rect
+        let pad = shell_ui::SHELL_SPLIT_GROUP_PAD
+        let card = stg_box(t, lx - pad, ly - pad, rx + rw - lx + 2.0 * pad, lh + 2.0 * pad)
+        let half = if active == 1 { stg_box(t, lx, ly, lw, lh) } else { stg_box(t, rx, ry, rw, rh) }
+        guard (card, half) is (Some(outer), Some(inner)) else { panic("dark=\{dark} active=\{active}: card or lit half not drawn") }
+        debug_assert((outer - inner - pad).abs() < 0.01, "dark=\{dark} active=\{active}: card \{outer} - pad \{pad} != half \{inner}")
+        t.dispose()
+      }
+    }
+  })
+}
