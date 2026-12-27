@@ -552,8 +552,14 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   const ZanRemoteWinApi* remote = remote_v1_fn();
   const ZanGpuApi2* gpu_api2 = gpu_v2_fn();
   CHECK(remote && remote->struct_size == sizeof(ZanRemoteWinApi) && remote->report &&
-        remote->capabilities &&
+        remote->capabilities && remote->webview_api &&
         (remote->capabilities() & ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL) != 0u);
+  const ZanWebViewApi* wv_api = remote->webview_api();
+  CHECK(wv_api && wv_api->struct_size == sizeof(ZanWebViewApi) &&
+        wv_api->abi_version == ZAN_WEBVIEW_API_V1 && wv_api->capabilities &&
+        wv_api->store_open && wv_api->store_close && wv_api->cookies_for_url &&
+        wv_api->cookies_set && wv_api->cookies_delete && wv_api->create &&
+        wv_api->destroy && wv_api->set_place && wv_api->set_visible);
   CHECK(gpu_api2 && gpu_api2->struct_size == sizeof(ZanGpuApi2) && gpu_api2->take_report);
 
   // Start producer with ZAN_REMOTE_DEVICE_REPORTS -> MUST negotiate level 7 (IV_WIRE_V2).

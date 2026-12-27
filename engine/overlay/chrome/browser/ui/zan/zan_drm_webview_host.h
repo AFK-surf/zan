@@ -15,6 +15,7 @@
 #include "chrome/browser/ui/zan/zan_drm_container_host.h"
 #include "chrome/browser/ui/zan/zan_drm_container_host_invar.h"
 #include "chrome/browser/ui/zan/zan_drm_container_partition.h"
+#include "chrome/browser/ui/zan/zan_drm_invar_surface_policy.h"
 #include "chrome/browser/ui/zan/zan_drm_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_drm_webview_api.h"
 
@@ -69,10 +70,14 @@ inline bool HasValidDrmWebViewApi(const ZanWebViewApi* api) {
          api->focus;
 }
 
-inline bool IsMacDrmWebViewRuntimeReady(const ZanWebViewApi* api) {
+inline bool IsDrmWebViewRuntimeReady(const ZanWebViewApi* api) {
   return HasValidDrmWebViewApi(api) &&
          (DrmWebViewUnsupportedMask(api->capabilities()) &
           kDrmInvarBlocksRuntimeReady) == 0u;
+}
+
+inline bool IsMacDrmWebViewRuntimeReady(const ZanWebViewApi* api) {
+  return IsDrmWebViewRuntimeReady(api);
 }
 
 namespace detail {
@@ -159,6 +164,13 @@ inline constexpr DrmHostShortcut ClassifyWebViewDrmKey(
   return DrmHostShortcut::kNone;
 }
 
+// Z-order placement directive returned by `OrderResolver` for `iv_web_set_order`.
+struct DrmWebViewOrderTarget {
+  bool apply = false;
+  ZAN_DRM_RAW_PTR_EXCLUSION void* sibling = nullptr;
+  int32_t above = 1;  // +1: above sibling (or top if null); -1: below sibling
+};
+
 // Pure C++20 `DrmContainerHost` backed by Invar's standalone C web view ABI v1.
 // Ownership: `api_` and `parent_` are borrowed raw pointers; caller must keep
 // both alive until `DetachAndDestroy()` returns (detach before destroying parent).
@@ -169,16 +181,20 @@ inline constexpr DrmHostShortcut ClassifyWebViewDrmKey(
 class DrmWebViewContainerHost final : public DrmContainerHost {
  public:
   using PartitionSiteNormalizer = std::function<std::string(std::string_view)>;
+  using OrderResolver =
+      std::function<DrmWebViewOrderTarget(void* parent, void* self_view, bool visible)>;
 
   explicit DrmWebViewContainerHost(
       const ZanWebViewApi* api,
       DrmContainerBackend backend = DrmContainerBackend::kWebKitFairPlay,
       std::function<int64_t()> now_sec_fn = {},
-      PartitionSiteNormalizer partition_site_normalizer = {})
+      PartitionSiteNormalizer partition_site_normalizer = {},
+      OrderResolver order_resolver = {})
       : api_(api),
         backend_(backend),
         now_sec_fn_(std::move(now_sec_fn)),
-        partition_site_normalizer_(std::move(partition_site_normalizer)) {}
+        partition_site_normalizer_(std::move(partition_site_normalizer)),
+        order_resolver_(std::move(order_resolver)) {}
 
   DrmWebViewContainerHost(const DrmWebViewContainerHost&) = delete;
   DrmWebViewContainerHost& operator=(const DrmWebViewContainerHost&) = delete;
@@ -233,6 +249,7 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
     visible_ = params.initially_visible;
     muted_ = params.initially_muted;
     focused_ = false;
+    fullscreen_ = false;
     phase_ = Phase::kActivating;
 
     if (params.storage.allow_cookie_sync_from_profile) {
@@ -259,6 +276,7 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
     parent_ = nullptr;
     phase_ = Phase::kGone;
     focused_ = false;
+    fullscreen_ = false;
     ClearCookieReconcile();
     writeback_url_.clear();
     writeback_inflight_host_.clear();
@@ -289,6 +307,7 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
     if (view_ != 0) {
       const iv_web_place place = ToIvPlace(bounds_);
       api_->set_place(view_, &place);
+      if (visible_) ApplyOrderIfNeeded();
     }
   }
 
@@ -303,7 +322,10 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
       focused_ = false;
       pending_focus_ = false;
     }
-    if (view_ != 0) api_->set_visible(view_, visible_ ? 1 : 0);
+    if (view_ != 0) {
+      api_->set_visible(view_, visible_ ? 1 : 0);
+      ApplyOrderIfNeeded();
+    }
   }
 
   void SetMuted(bool muted) override {
@@ -355,6 +377,7 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
     }
     parent_ = new_parent;
     bounds_ = bounds;
+    if (view_ != 0) ApplyOrderIfNeeded();
     return true;
   }
 
@@ -457,18 +480,50 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
     }
   }
 
-  static iv_web_place ToIvPlace(const DrmContainerBounds& b) {
+  void ApplyOrderIfNeeded() {
+    if (!order_resolver_ || !api_ || !api_->set_order || view_ == 0 || !parent_) {
+      return;
+    }
+    void* self_view = api_->native_view ? api_->native_view(view_) : nullptr;
+    const DrmWebViewOrderTarget target =
+        order_resolver_(parent_, self_view, visible_);
+    if (!target.apply) return;
+    api_->set_order(view_, target.sibling, target.above);
+  }
+
+  iv_web_place ToIvPlace(const DrmContainerBounds& b) const {
     iv_web_place p{};
     p.struct_size = sizeof(p);
-    const bool scale_ok = std::isfinite(b.device_scale_factor) && b.device_scale_factor > 0.0f;
+    const bool scale_ok =
+        std::isfinite(b.device_scale_factor) && b.device_scale_factor > 0.0f;
     p.scale_known = scale_ok ? 1u : 0u;
-    p.x = static_cast<double>(b.x);
-    p.y = static_cast<double>(b.y);
-    p.width = b.width > 0 ? static_cast<double>(b.width) : 0.0;
-    p.height = b.height > 0 ? static_cast<double>(b.height) : 0.0;
-    p.scale = scale_ok ? static_cast<double>(b.device_scale_factor) : 0.0;
-    const double r = b.corner_radius_dip > 0 ? static_cast<double>(b.corner_radius_dip) : 0.0;
-    p.radii[0] = p.radii[1] = p.radii[2] = p.radii[3] = r;
+    const double scale =
+        scale_ok ? static_cast<double>(b.device_scale_factor) : 0.0;
+    p.scale = scale;
+    if (backend_ == DrmContainerBackend::kWebView2 && scale_ok) {
+      // Match `win_webview.cpp:apply_place` (`llround(dip * scale)`): snap
+      // trailing/bottom edges to exact Win32 physical client pixels via
+      // `DrmDipToWinPixels`, then divide by `scale` so `llround` round-trips
+      // to the exact integer pixel rect at fractional DPIs (125%/150%/175%).
+      const DrmInvarPixelRect px = DrmDipToWinPixels(b, /*dpi=*/0);
+      p.x = static_cast<double>(px.x) / scale;
+      p.y = static_cast<double>(px.y) / scale;
+      p.width = static_cast<double>(px.width) / scale;
+      p.height = static_cast<double>(px.height) / scale;
+    } else {
+      p.x = static_cast<double>(b.x);
+      p.y = static_cast<double>(b.y);
+      p.width = b.width > 0 ? static_cast<double>(b.width) : 0.0;
+      p.height = b.height > 0 ? static_cast<double>(b.height) : 0.0;
+    }
+    const DrmCornerRadii corners = b.EffectiveCornerRadii();
+    auto safe_radius = [](float r) -> double {
+      return (std::isfinite(r) && r > 0.0f) ? static_cast<double>(r) : 0.0;
+    };
+    p.radii[0] = safe_radius(corners.top_left);
+    p.radii[1] = safe_radius(corners.top_right);
+    p.radii[2] = safe_radius(corners.bottom_right);
+    p.radii[3] = safe_radius(corners.bottom_left);
     return p;
   }
 
@@ -584,12 +639,15 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
     opts.url = ToIvText(initial_url_);
     opts.muted = (muted_ && (caps_ & IV_WEB_CAN_MUTE) != 0) ? 1 : 0;
     opts.background_playback = 1;
+    opts.soft_corners =
+        (backend_ == DrmContainerBackend::kWebView2 && (caps_ & IV_WEB_CAN_ROUND_SOFT) != 0) ? 1 : 0;
     opts.user_agent = ToIvText(user_agent_);
     opts.callbacks = &callbacks_;
 
     iv_web_view view = 0;
     if (api_->create(&opts, &view) != IV_WEB_OK || view == 0) return false;
     view_ = view;
+    ApplyOrderIfNeeded();
     if (pending_zoom_) {
       const double z = *pending_zoom_;
       pending_zoom_.reset();
@@ -946,6 +1004,12 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
     const bool new_focused = st->focused != 0;
     const bool focus_event =
         (st->changed & IV_WEB_CHANGED_FOCUS) != 0 || (new_focused != focused_);
+    const bool new_fullscreen =
+        ((caps_ & IV_WEB_CAN_FULLSCREEN) != 0) && (st->fullscreen != 0);
+    const bool fullscreen_event =
+        backend_ == DrmContainerBackend::kWebView2 &&
+        ((st->changed & IV_WEB_CHANGED_FULLSCREEN) != 0 ||
+         new_fullscreen != fullscreen_);
 
     if (nav_changed) {
       has_state_ = true;
@@ -967,6 +1031,12 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
         delegate_->OnDrmContainerFocusChanged(false);
         if (!attached() || !IsAlive() || view_ != view) return;
       }
+    }
+    if (fullscreen_event && phase_ == Phase::kActive &&
+        new_fullscreen != fullscreen_) {
+      fullscreen_ = new_fullscreen;
+      delegate_->OnDrmContainerFullscreenChanged(fullscreen_);
+      if (!attached() || !IsAlive() || view_ != view) return;
     }
     if (load_finished && phase_ == Phase::kActive &&
         storage_.allow_cookie_writeback_to_profile && !state_.url.empty()) {
@@ -993,6 +1063,7 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
   DrmContainerBackend backend_ = DrmContainerBackend::kWebKitFairPlay;
   std::function<int64_t()> now_sec_fn_;
   PartitionSiteNormalizer partition_site_normalizer_;
+  OrderResolver order_resolver_;
   ZAN_DRM_RAW_PTR_EXCLUSION DrmContainerHostDelegate* delegate_ = nullptr;
   ZAN_DRM_RAW_PTR_EXCLUSION void* parent_ = nullptr;
 
@@ -1027,6 +1098,7 @@ class DrmWebViewContainerHost final : public DrmContainerHost {
   bool visible_ = false;
   bool muted_ = false;
   bool focused_ = false;
+  bool fullscreen_ = false;
   bool pending_focus_ = false;
   bool has_state_ = false;
   Phase phase_ = Phase::kIdle;

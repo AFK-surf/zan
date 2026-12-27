@@ -9,10 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <atomic>
 #include <string>
 #include <vector>
 
 #include "iv_remote.h"
+#include "iv_webview.h"
 #include "zan_remote_win_api.h"
 
 #define ZAN_REMOTE
@@ -241,6 +243,107 @@ int win_set_input_callbacks(const ZanRemoteWinInputCallbacks* cb) {
   return iv_remote_set_input_callbacks(&raw) == IV_OK ? 1 : 0;
 }
 
+std::string wide_to_utf8(const wchar_t* wide, size_t len) {
+  if (!wide || len == 0) return {};
+  const int needed =
+      ::WideCharToMultiByte(CP_UTF8, 0, wide, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
+  if (needed <= 0) return {};
+  std::string out(static_cast<size_t>(needed), '\0');
+  ::WideCharToMultiByte(CP_UTF8, 0, wide, static_cast<int>(len), &out[0], needed, nullptr, nullptr);
+  return out;
+}
+
+std::string env_var_utf8(const wchar_t* name) {
+  const DWORD needed = ::GetEnvironmentVariableW(name, nullptr, 0);
+  if (needed <= 1) return {};
+  std::wstring buf(static_cast<size_t>(needed), L'\0');
+  const DWORD got = ::GetEnvironmentVariableW(name, &buf[0], needed);
+  if (got == 0 || got >= needed) return {};
+  return wide_to_utf8(buf.data(), static_cast<size_t>(got));
+}
+
+std::string resolve_webview_data_folder_utf8() {
+  std::string explicit_dir = env_var_utf8(L"ZAN_DRM_WEBVIEW_DATA_DIR");
+  if (!explicit_dir.empty()) return explicit_dir;
+  std::string base = env_var_utf8(L"LOCALAPPDATA");
+  if (base.empty()) {
+    wchar_t tmp[MAX_PATH + 1] = {};
+    const DWORD len = ::GetTempPathW(MAX_PATH, tmp);
+    if (len > 0 && len <= MAX_PATH) base = wide_to_utf8(tmp, static_cast<size_t>(len));
+  }
+  while (!base.empty() && (base.back() == '\\' || base.back() == '/')) base.pop_back();
+  if (base.empty()) return {};
+  return base + "\\Zan\\WebView2Drm";
+}
+
+// UI-thread-only lazy initializer for Invar's standalone WebView2 ABI.
+// Guards against reentrancy / concurrent calls and verifies UI thread affinity;
+// leaves `inited` unset if `iv_web_init()` fails (the browser host latches the
+// failure policy on its side).
+const ZanWebViewApi* win_webview_api(void) {
+  static std::atomic<bool> in_progress{false};
+  static std::atomic<int> inited{0};
+  static DWORD ui_thread_id = 0;
+
+  const DWORD cur_tid = ::GetCurrentThreadId();
+  if (inited.load(std::memory_order_acquire) != 0) {
+    if (ui_thread_id != 0 && cur_tid != ui_thread_id) return nullptr;
+  } else {
+    if (in_progress.exchange(true, std::memory_order_acq_rel)) return nullptr;
+    struct Guard {
+      std::atomic<bool>& flag;
+      ~Guard() { flag.store(false, std::memory_order_release); }
+    } guard{in_progress};
+    if (inited.load(std::memory_order_acquire) == 0) {
+      const std::string data_dir = resolve_webview_data_folder_utf8();
+      if (data_dir.empty()) return nullptr;
+      const std::string engine_dir = env_var_utf8(L"INVAR_WEBVIEW2_DIR");
+      iv_web_config cfg = {};
+      cfg.struct_size = sizeof(cfg);
+      cfg.abi_version = IV_WEB_ABI_V1;
+      cfg.data_folder = {data_dir.data(), data_dir.size()};
+      if (!engine_dir.empty()) cfg.engine_folder = {engine_dir.data(), engine_dir.size()};
+      if (iv_web_init(&cfg) != IV_WEB_OK) return nullptr;
+      ui_thread_id = cur_tid;
+      inited.store(1, std::memory_order_release);
+    } else if (ui_thread_id != 0 && cur_tid != ui_thread_id) {
+      return nullptr;
+    }
+  }
+  static const ZanWebViewApi api = {
+      sizeof(ZanWebViewApi),
+      ZAN_WEBVIEW_API_V1,
+      iv_web_capabilities,
+      iv_web_ask_kinds,
+      iv_web_store_open,
+      iv_web_store_close,
+      iv_web_cookies_for_url,
+      iv_web_cookies_set,
+      iv_web_cookies_delete,
+      iv_web_store_clear,
+      iv_web_cancel,
+      iv_web_create,
+      iv_web_destroy,
+      iv_web_set_place,
+      iv_web_set_visible,
+      iv_web_set_parent,
+      iv_web_set_order,
+      iv_web_native_view,
+      iv_web_parent_moved,
+      iv_web_load,
+      iv_web_go,
+      iv_web_reload,
+      iv_web_stop,
+      iv_web_set_zoom,
+      iv_web_set_muted,
+      iv_web_set_background_playback,
+      iv_web_focus,
+      iv_web_exit_fullscreen,
+      iv_web_answer,
+  };
+  return &api;
+}
+
 }  // namespace
 
 extern "C" {
@@ -325,7 +428,7 @@ __declspec(dllexport) const ZanRemoteWinApi* zan_remote_v1(void) {
       iv_remote_input_pointer, iv_remote_input_wheel, iv_remote_input_focus,
       iv_remote_input_key, iv_remote_input_text_utf16, iv_remote_hit_test,
       win_set_input_callbacks, iv_remote_input_capture_lost, win_report,
-      zan_invar_capabilities, iv_remote_input_ax_action,
+      zan_invar_capabilities, iv_remote_input_ax_action, win_webview_api,
   };
   return &api;
 }

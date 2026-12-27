@@ -26,6 +26,7 @@
 #include "chrome/browser/ui/zan/zan_drm_tab_controller.h"
 #include "chrome/browser/ui/zan/zan_drm_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_drm_webview_api.h"
+#include "chrome/browser/ui/zan/zan_remote_win_api.h"
 
 // Simulate <windows.h> without NOMINMAX after standard/existing headers so
 // libstdc++ (<algorithm>, <chrono>, etc.) is unaffected while verifying
@@ -141,6 +142,7 @@ struct FakeWebViewApi {
     int32_t muted = 0;
     int32_t background_playback = 0;
     int32_t accept_drops = 0;
+    int32_t soft_corners = 0;
     uint32_t asks = 0;
     uint32_t engine_ui = 0;
     std::string url;
@@ -189,6 +191,12 @@ struct FakeWebViewApi {
   int focus_calls = 0;
   std::vector<iv_web_place> place_calls;
   std::vector<std::pair<void*, iv_web_place>> reparent_calls;
+  struct OrderCall {
+    iv_web_view view = 0;
+    void* sibling = nullptr;
+    int32_t above = 0;
+  };
+  std::vector<OrderCall> order_calls;
 
   ZanWebViewApi api{};
   FakeWebViewApi* prev_current = nullptr;
@@ -406,6 +414,7 @@ struct FakeWebViewApi {
     v.muted = opts->muted;
     v.background_playback = opts->background_playback;
     v.accept_drops = opts->accept_drops;
+    v.soft_corners = opts->soft_corners;
     v.asks = opts->asks;
     v.engine_ui = opts->engine_ui;
     v.url = CopyText(opts->url);
@@ -455,7 +464,9 @@ struct FakeWebViewApi {
     return IV_WEB_OK;
   }
 
-  static iv_web_result SetOrder(iv_web_view, void*, int32_t) {
+  static iv_web_result SetOrder(iv_web_view view, void* sibling, int32_t above) {
+    current->call_log.push_back("set_order");
+    current->order_calls.push_back({view, sibling, above});
     return IV_WEB_OK;
   }
   static void* NativeView(iv_web_view) { return nullptr; }
@@ -594,6 +605,7 @@ struct RecordingDelegate final : public DrmContainerHostDelegate {
   std::vector<DrmHostShortcut> shortcuts;
   std::vector<std::pair<std::string, std::vector<DrmCookieRecord>>> cookies;
   std::vector<bool> focus_events;
+  std::vector<bool> fullscreen_events;
 
   std::function<void()> on_activated;
   std::function<void()> on_failed;
@@ -602,6 +614,7 @@ struct RecordingDelegate final : public DrmContainerHostDelegate {
   std::function<void()> on_shortcut;
   std::function<void()> on_cookies;
   std::function<void()> on_focus;
+  std::function<void()> on_fullscreen;
 
   void OnDrmContainerActivated(uint64_t generation) override {
     activated.push_back(generation);
@@ -632,6 +645,10 @@ struct RecordingDelegate final : public DrmContainerHostDelegate {
   void OnDrmContainerFocusChanged(bool focused) override {
     focus_events.push_back(focused);
     if (on_focus) on_focus();
+  }
+  void OnDrmContainerFullscreenChanged(bool fullscreen) override {
+    fullscreen_events.push_back(fullscreen);
+    if (on_fullscreen) on_fullscreen();
   }
 };
 
@@ -3070,6 +3087,338 @@ void TestM2ChipsP2AndMutantKillers() {
   }
 }
 
+void TestWindowsRemoteWebView2Parity() {
+  // 1. Platform-neutral IsDrmWebViewRuntimeReady gates Windows WebView2 caps.
+  {
+    FakeWebViewApi fake;
+    fake.caps = IV_WEB_CAN_SHOW | IV_WEB_CAN_KEEP | IV_WEB_CAN_MUTE |
+                IV_WEB_CAN_HEAR | IV_WEB_CAN_ROUND | IV_WEB_CAN_ROUND_SOFT |
+                IV_WEB_CAN_FULLSCREEN | IV_WEB_KEYS_BEFORE_PAGE;
+    Check(IsDrmWebViewRuntimeReady(&fake.api),
+          "win-wv2: full caps ready");
+    Check(IsMacDrmWebViewRuntimeReady(&fake.api),
+          "win-wv2: IsMacDrmWebViewRuntimeReady alias agrees");
+    Check(!IsDrmWebViewRuntimeReady(nullptr),
+          "win-wv2: nullptr not ready");
+    fake.caps = 0;  // Simulates missing WebView2 Runtime (`runtime_present() == false`).
+    Check(!IsDrmWebViewRuntimeReady(&fake.api),
+          "win-wv2: zero caps (missing WebView2 Runtime) fails open");
+    fake.caps = IV_WEB_CAN_SHOW | IV_WEB_CAN_MUTE | IV_WEB_KEYS_BEFORE_PAGE;
+    Check(!IsDrmWebViewRuntimeReady(&fake.api),
+          "win-wv2: missing IV_WEB_CAN_KEEP blocks readiness");
+    fake.caps = IV_WEB_CAN_SHOW | IV_WEB_CAN_KEEP | IV_WEB_KEYS_BEFORE_PAGE;
+    Check(!IsDrmWebViewRuntimeReady(&fake.api),
+          "win-wv2: missing IV_WEB_CAN_MUTE blocks readiness");
+    fake.caps = IV_WEB_CAN_SHOW | IV_WEB_CAN_KEEP | IV_WEB_CAN_MUTE;
+    Check(!IsDrmWebViewRuntimeReady(&fake.api),
+          "win-wv2: missing IV_WEB_KEYS_BEFORE_PAGE blocks readiness");
+  }
+
+  // 2. Per-corner radii[4], non-finite clamping, and soft_corners on WebView2.
+  {
+    FakeWebViewApi fake;
+    fake.caps = IV_WEB_CAN_SHOW | IV_WEB_CAN_KEEP | IV_WEB_CAN_MUTE |
+                IV_WEB_CAN_HEAR | IV_WEB_CAN_ROUND | IV_WEB_CAN_ROUND_SOFT |
+                IV_WEB_CAN_FULLSCREEN | IV_WEB_KEYS_BEFORE_PAGE;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api, DrmContainerBackend::kWebView2);
+    int parent_token = 1;
+    DrmContainerCreateParams p = MakeParams(DrmContainerBackend::kWebView2, false);
+    p.bounds.x = 12;
+    p.bounds.y = 24;
+    p.bounds.width = 800;
+    p.bounds.height = 600;
+    p.bounds.device_scale_factor = 1.5f;
+    p.bounds.corner_radii_dip = {0.0f, 0.0f, 6.0f, 6.0f};  // Split View bottom corners.
+    p.bounds.corner_radius_dip = 0;
+    Check(host.Attach(&parent_token, p, &del), "win-wv2: attach with split radii");
+    Check(fake.views.size() == 1, "win-wv2: view created");
+    Check(fake.views[0].soft_corners == 1,
+          "win-wv2: soft_corners enabled when IV_WEB_CAN_ROUND_SOFT present");
+    Check(fake.views[0].place.radii[0] == 0.0 &&
+              fake.views[0].place.radii[1] == 0.0 &&
+              fake.views[0].place.radii[2] == 6.0 &&
+              fake.views[0].place.radii[3] == 6.0,
+          "win-wv2: split per-corner radii forwarded to iv_web_place");
+
+    // Non-finite / negative corner radii clamp safely to 0.0.
+    DrmContainerBounds bad_radii = p.bounds;
+    bad_radii.corner_radii_dip = {
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(), -3.0f, 10.0f};
+    host.SetBounds(bad_radii);
+    Check(!fake.place_calls.empty(), "win-wv2: set_place called");
+    const iv_web_place& last_p = fake.place_calls.back();
+    Check(last_p.radii[0] == 0.0 && last_p.radii[1] == 0.0 &&
+              last_p.radii[2] == 0.0 && last_p.radii[3] == 10.0,
+          "win-wv2: non-finite/negative radii clamped to 0");
+
+    // Legacy uniform corner_radius_dip fallback when corner_radii_dip is empty.
+    DrmContainerBounds legacy = p.bounds;
+    legacy.corner_radii_dip = {};
+    legacy.corner_radius_dip = 10;
+    host.SetBounds(legacy);
+    const iv_web_place& leg_p = fake.place_calls.back();
+    Check(leg_p.radii[0] == 10.0 && leg_p.radii[1] == 10.0 &&
+              leg_p.radii[2] == 10.0 && leg_p.radii[3] == 10.0,
+          "win-wv2: legacy uniform corner_radius_dip still supported");
+
+    // 3. HTML5 fullscreen enter/exit forwarding on WebView2.
+    fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+    Check(del.activated.size() == 1, "win-wv2: activated");
+
+    iv_web_state fs_on{};
+    fs_on.struct_size = sizeof(fs_on);
+    fs_on.changed = IV_WEB_CHANGED_FULLSCREEN;
+    fs_on.fullscreen = 1;
+    fake.EmitState(0, fs_on);
+    Check(del.fullscreen_events.size() == 1 && del.fullscreen_events[0],
+          "win-wv2: fullscreen enter forwarded to delegate");
+
+    // Duplicate fullscreen=1 is ignored.
+    fake.EmitState(0, fs_on);
+    Check(del.fullscreen_events.size() == 1,
+          "win-wv2: duplicate fullscreen=1 suppressed");
+
+    iv_web_state fs_off{};
+    fs_off.struct_size = sizeof(fs_off);
+    fs_off.changed = IV_WEB_CHANGED_FULLSCREEN;
+    fs_off.fullscreen = 0;
+    fake.EmitState(0, fs_off);
+    Check(del.fullscreen_events.size() == 2 && !del.fullscreen_events[1],
+          "win-wv2: fullscreen exit forwarded to delegate");
+    host.DetachAndDestroy();
+  }
+
+  // 4. soft_corners stays 0 and fullscreen is NOT forwarded on macOS WKWebView.
+  {
+    FakeWebViewApi fake;
+    fake.caps = kFullMacCaps | IV_WEB_CAN_ROUND_SOFT | IV_WEB_CAN_FULLSCREEN;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api, DrmContainerBackend::kWebKitFairPlay);
+    int parent_token = 1;
+    Check(host.Attach(&parent_token,
+                      MakeParams(DrmContainerBackend::kWebKitFairPlay, false),
+                      &del),
+          "mac-wk: attach");
+    Check(fake.views[0].soft_corners == 0,
+          "mac-wk: soft_corners stays 0 on macOS");
+    fake.EmitOpened(0, IV_WEB_ERROR_NONE);
+    iv_web_state fs_on{};
+    fs_on.struct_size = sizeof(fs_on);
+    fs_on.changed = IV_WEB_CHANGED_FULLSCREEN;
+    fs_on.fullscreen = 1;
+    fake.EmitState(0, fs_on);
+    Check(del.fullscreen_events.empty(),
+          "mac-wk: WKWebView fullscreen stays native, not forwarded");
+    host.DetachAndDestroy();
+  }
+
+  // 5. ZanRemoteWinApi struct_size mixed-version gating for webview_api.
+  {
+    static FakeWebViewApi* s_fake = nullptr;
+    FakeWebViewApi fake;
+    s_fake = &fake;
+    auto getter = []() -> const ZanWebViewApi* { return &s_fake->api; };
+
+    ZanRemoteWinApi old_dll{};
+    old_dll.struct_size = offsetof(ZanRemoteWinApi, webview_api);
+    old_dll.webview_api = getter;
+    const bool old_has_slot =
+        old_dll.struct_size >=
+            offsetof(ZanRemoteWinApi, webview_api) + sizeof(old_dll.webview_api) &&
+        old_dll.webview_api != nullptr;
+    Check(!old_has_slot,
+          "win-remote-abi: old DLL without webview_api slot fails closed");
+
+    ZanRemoteWinApi new_dll{};
+    new_dll.struct_size = sizeof(ZanRemoteWinApi);
+    new_dll.webview_api = getter;
+    const bool new_has_slot =
+        new_dll.struct_size >=
+            offsetof(ZanRemoteWinApi, webview_api) + sizeof(new_dll.webview_api) &&
+        new_dll.webview_api != nullptr;
+    Check(new_has_slot && new_dll.webview_api() == &fake.api,
+          "win-remote-abi: new DLL with webview_api slot exposes ZanWebViewApi");
+    s_fake = nullptr;
+  }
+
+  // 6. #1465 fractional-DPI bottom-edge parity with win_webview.cpp:1197-1200.
+  {
+    auto win_webview_bottom_px = [](const iv_web_place& pl) -> int {
+      const double s = pl.scale_known ? pl.scale : 1.0;
+      const int vy = static_cast<int>(std::llround(pl.y * s));
+      const int vh = static_cast<int>(std::llround(pl.height * s));
+      return vy + vh;
+    };
+    auto win_webview_right_px = [](const iv_web_place& pl) -> int {
+      const double s = pl.scale_known ? pl.scale : 1.0;
+      const int vx = static_cast<int>(std::llround(pl.x * s));
+      const int vw = static_cast<int>(std::llround(pl.width * s));
+      return vx + vw;
+    };
+
+    FakeWebViewApi fake;
+    fake.caps = IV_WEB_CAN_SHOW | IV_WEB_CAN_KEEP | IV_WEB_CAN_MUTE |
+                IV_WEB_CAN_HEAR | IV_WEB_CAN_ROUND | IV_WEB_CAN_ROUND_SOFT |
+                IV_WEB_CAN_FULLSCREEN | IV_WEB_KEYS_BEFORE_PAGE;
+    RecordingDelegate del;
+    DrmWebViewContainerHost host(&fake.api, DrmContainerBackend::kWebView2);
+    int parent_token = 1;
+
+    // 150% DPI: y=8, height=918, root=934 (8 DIP bottom gutter = 12 px).
+    // client_height_px 1400 -> 1401 -> 1400 MUST yield bottom 1388 -> 1389 -> 1388.
+    DrmContainerCreateParams p = MakeParams(DrmContainerBackend::kWebView2, false);
+    p.bounds.x = 240;
+    p.bounds.y = 8;
+    p.bounds.width = 960;
+    p.bounds.height = 918;
+    p.bounds.device_scale_factor = 1.5f;
+    p.bounds.root_width_dip = 1208;
+    p.bounds.root_height_dip = 934;
+    p.bounds.client_width_px = 1812;
+    p.bounds.client_height_px = 1400;
+    Check(host.Attach(&parent_token, p, &del), "win-dpi-150: attach");
+    Check(win_webview_bottom_px(fake.views[0].place) == 1388,
+          "win-dpi-150: initial create bottom == 1388 at client_h=1400");
+
+    DrmContainerBounds b1401 = p.bounds;
+    b1401.client_height_px = 1401;
+    host.SetBounds(b1401);
+    Check(!fake.place_calls.empty() &&
+              win_webview_bottom_px(fake.place_calls.back()) == 1389,
+          "win-dpi-150: SetBounds bottom == 1389 at client_h=1401");
+
+    host.SetBounds(p.bounds);
+    Check(win_webview_bottom_px(fake.place_calls.back()) == 1388,
+          "win-dpi-150: SetBounds bottom == 1388 after 1401->1400");
+
+    // 125% DPI: root_w=1000, root_h=800, 8 DIP trailing/bottom inset = 10 px,
+    // client_px = (1249, 999) -> right=1239, bottom=989 without overshoot.
+    DrmContainerBounds b125{};
+    b125.x = 200;
+    b125.y = 8;
+    b125.width = 792;
+    b125.height = 784;
+    b125.device_scale_factor = 1.25f;
+    b125.root_width_dip = 1000;
+    b125.root_height_dip = 800;
+    b125.client_width_px = 1249;
+    b125.client_height_px = 999;
+    host.SetBounds(b125);
+    Check(win_webview_right_px(fake.place_calls.back()) == 1239 &&
+              win_webview_bottom_px(fake.place_calls.back()) == 989,
+          "win-dpi-125: SetBounds snaps trailing/bottom edges to 1239x989");
+
+    // 175% DPI: root_w=1000, root_h=800, 8 DIP trailing/bottom inset = 14 px,
+    // client_px = (1748, 1398) (2px smaller than round(1000*1.75)=1750) -> 1734x1384.
+    DrmContainerBounds b175{};
+    b175.x = 200;
+    b175.y = 8;
+    b175.width = 792;
+    b175.height = 784;
+    b175.device_scale_factor = 1.75f;
+    b175.root_width_dip = 1000;
+    b175.root_height_dip = 800;
+    b175.client_width_px = 1748;
+    b175.client_height_px = 1398;
+    host.SetBounds(b175);
+    Check(win_webview_right_px(fake.place_calls.back()) == 1734 &&
+              win_webview_bottom_px(fake.place_calls.back()) == 1384,
+          "win-dpi-175: SetBounds snaps trailing/bottom edges to 1734x1384");
+
+    // Reparent also uses the same exact physical-pixel placement.
+    int parent_token2 = 2;
+    Check(host.Reparent(&parent_token2, b175), "win-dpi-175: reparent");
+    Check(!fake.reparent_calls.empty() &&
+              win_webview_right_px(fake.reparent_calls.back().second) == 1734 &&
+              win_webview_bottom_px(fake.reparent_calls.back().second) == 1384,
+          "win-dpi-175: Reparent preserves 1734x1384 edge snap");
+    host.DetachAndDestroy();
+  }
+
+  // 7. Windows flyout sidebar Z-order protection (`iv_web_set_order`).
+  {
+    FakeWebViewApi fake;
+    fake.caps = IV_WEB_CAN_SHOW | IV_WEB_CAN_KEEP | IV_WEB_CAN_MUTE |
+                IV_WEB_CAN_HEAR | IV_WEB_CAN_ROUND | IV_WEB_CAN_ROUND_SOFT |
+                IV_WEB_CAN_FULLSCREEN | IV_WEB_KEYS_BEFORE_PAGE;
+    RecordingDelegate del;
+    int parent1 = 10, parent2 = 20;
+    int flyout1 = 101, flyout2 = 202;
+    bool flyout1_visible = true;
+    bool flyout2_visible = true;
+
+    DrmWebViewContainerHost::OrderResolver resolver =
+        [&](void* parent, void* self_view,
+            bool visible) -> DrmWebViewOrderTarget {
+      void* flyout = (parent == &parent1) ? &flyout1
+                     : (parent == &parent2) ? &flyout2
+                                            : nullptr;
+      const bool flyout_vis =
+          (parent == &parent1) ? flyout1_visible : flyout2_visible;
+      const DrmWinPlaceDecision d = ComputeDrmWinPlaceDecision(
+          visible, flyout != nullptr, flyout != self_view, flyout != nullptr,
+          flyout != nullptr, flyout_vis);
+      if (d.no_zorder) return {};
+      return DrmWebViewOrderTarget{
+          .apply = true,
+          .sibling = d.insert_after_flyout ? flyout : nullptr,
+          .above = d.insert_after_flyout ? -1 : 1,
+      };
+    };
+
+    DrmWebViewContainerHost host(&fake.api, DrmContainerBackend::kWebView2, {},
+                                 {}, resolver);
+
+    // 7a. Created visible while flyout1 is open -> immediately ordered below flyout1.
+    DrmContainerCreateParams p = MakeParams(DrmContainerBackend::kWebView2, false);
+    p.initially_visible = true;
+    Check(host.Attach(&parent1, p, &del), "win-zorder: attach visible");
+    Check(fake.order_calls.size() == 1 &&
+              fake.order_calls.back().sibling == &flyout1 &&
+              fake.order_calls.back().above == -1,
+          "win-zorder: CreateView places container below open flyout");
+
+    // 7b. Hiding does NOT touch Z-order (`no_zorder == true`).
+    host.SetVisible(false);
+    Check(fake.order_calls.size() == 1,
+          "win-zorder: SetVisible(false) skips set_order");
+
+    // 7c. SetBounds while hidden does NOT touch Z-order.
+    DrmContainerBounds resized = p.bounds;
+    resized.width += 10;
+    host.SetBounds(resized);
+    Check(fake.order_calls.size() == 1,
+          "win-zorder: SetBounds while hidden skips set_order");
+
+    // 7d. Showing while flyout1 is hidden -> promoted to top (`above = +1`, null sibling).
+    flyout1_visible = false;
+    host.SetVisible(true);
+    Check(fake.order_calls.size() == 2 &&
+              fake.order_calls.back().sibling == nullptr &&
+              fake.order_calls.back().above == 1,
+          "win-zorder: SetVisible(true) without visible flyout promotes to top");
+
+    // 7e. SetBounds while visible with flyout1 re-opened -> placed below flyout1.
+    flyout1_visible = true;
+    resized.width += 10;
+    host.SetBounds(resized);
+    Check(fake.order_calls.size() == 3 &&
+              fake.order_calls.back().sibling == &flyout1 &&
+              fake.order_calls.back().above == -1,
+          "win-zorder: SetBounds while visible respects reopened flyout");
+
+    // 7f. Reparent into parent2 with open flyout2 -> placed below flyout2.
+    Check(host.Reparent(&parent2, resized), "win-zorder: reparent to parent2");
+    Check(fake.order_calls.size() == 4 &&
+              fake.order_calls.back().sibling == &flyout2 &&
+              fake.order_calls.back().above == -1,
+          "win-zorder: Reparent places container below new parent's flyout");
+    host.DetachAndDestroy();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3084,6 +3433,7 @@ int main() {
   TestEndToEndWithRealController();
   TestEdgeCasesAndMutantKillers();
   TestM2ChipsP2AndMutantKillers();
+  TestWindowsRemoteWebView2Parity();
   std::cout << "PASS: drm_webview_host_test (" << g_checks << " checks)\n";
   return 0;
 }

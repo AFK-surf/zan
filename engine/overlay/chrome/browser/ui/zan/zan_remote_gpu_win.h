@@ -7,6 +7,7 @@
 #include "base/functional/callback_forward.h"
 
 struct HWND__;
+struct ZanWebViewApi;
 
 namespace views {
 class NativeViewHost;
@@ -149,6 +150,9 @@ bool WinRemoteInputViewHasActiveTextInput(const views::View* view);
 // or destroy other subscribers from inside the callback.
 base::CallbackListSubscription RegisterWinRemoteFallbackCallback(
     base::RepeatingClosure callback);
+
+bool IsWinRemoteLoadAttempted();
+const ZanWebViewApi* GetWinRemoteWebViewApi();
 
 }  // namespace zan
 
