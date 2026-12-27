@@ -548,6 +548,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void FlyDownload(std::optional<gfx::Rect> library);
   void SyncBoostManager();
   void OnBoostsChanged();
+  void SyncSyncCoordinatorSubscription();
+  void OnSyncCoordinatorChanged();
   void RecordTabForSpaceIfValid(const std::string& profile_id,
                                 const std::string& space_id,
                                 content::WebContents* wc);
@@ -1074,6 +1076,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   PrefChangeRegistrar local_state_pref_;
   uint64_t backdrop_callback_token_ = 0;
   base::CallbackListSubscription shared_store_subscription_;
+  base::CallbackListSubscription sync_coordinator_subscription_;
   base::CallbackListSubscription window_group_subscription_;
   base::CallbackListSubscription collapse_subscription_;
   base::OneShotTimer snapshot_coalesce_timer_;

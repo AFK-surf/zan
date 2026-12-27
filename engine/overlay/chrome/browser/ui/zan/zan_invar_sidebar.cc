@@ -117,6 +117,7 @@
 #include "chrome/browser/ui/zan/zan_space_search.h"
 #include "chrome/browser/ui/zan/zan_space_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_sync_coordinator.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
@@ -1062,6 +1063,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   collapse_subscription_ = {};
   window_group_subscription_ = {};
   shared_store_subscription_ = {};
+  sync_coordinator_subscription_ = {};
   DetachSurface();
 }
 
@@ -2575,6 +2577,13 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
     const base::DictValue* own = state.FindDict("profile");
     cached_arc_card_dismissed_ =
         own && own->FindBool("arcImportCardDismissed").value_or(false);
+    if (BrowserWindowInterface* active = GetActiveBrowser()) {
+      if (ZanSyncCoordinator* sync =
+              ZanSyncCoordinator::ForProfile(active->GetProfile())) {
+        sync->OnProfileStoreDictLoaded(
+            own, profile_status == "ok" || profile_status == "not_found");
+      }
+    }
     if (const base::DictValue* prof = state.FindDict("profile")) {
       if (const base::ListValue* favs = prof->FindList("favorites")) {
         cached_favorites_ = favs->Clone();
@@ -3297,6 +3306,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   SyncExtensionsBridge();
   SyncDownloadObserver();
   SyncBoostManager();
+  SyncSyncCoordinatorSubscription();
   BindTopToolbarPreference(active_profile);
   PushSnapshot();
 }
@@ -3513,6 +3523,7 @@ bool ZanInvarSidebar::Init() {
   SyncExtensionsBridge();
   SyncDownloadObserver();
   SyncBoostManager();
+  SyncSyncCoordinatorSubscription();
   RefreshUpdateStatusAsync();
   RefreshDefaultBrowserStatusAsync();
   startup_update_refresh_timer_.Start(
@@ -3584,6 +3595,7 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   SyncExtensionsBridge();
   SyncDownloadObserver();
   SyncBoostManager();
+  SyncSyncCoordinatorSubscription();
   PushSnapshot();
   return true;
 }
@@ -4633,6 +4645,16 @@ void ZanInvarSidebar::OnTabStripModelChanged(
   if (shell_view_ && shell_view_->overlay())
     shell_view_->overlay()->RefreshPopupMouseAccess();
   const std::string active_pid = GetActiveProfileId();
+  if (change.type() == TabStripModelChange::kInserted ||
+      change.type() == TabStripModelChange::kRemoved ||
+      change.type() == TabStripModelChange::kReplaced) {
+    if (BrowserWindowInterface* active = GetActiveBrowser()) {
+      if (ZanSyncCoordinator* sync =
+              ZanSyncCoordinator::ForProfile(active->GetProfile())) {
+        sync->OnBrowseTabChanged();
+      }
+    }
+  }
   auto weak_self = weak_factory_.GetWeakPtr();
   const std::string favicon_scope = GetFaviconScopeKey();
   bool favicon_pushed = false;
@@ -5610,6 +5632,14 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile());
     if (prefs) {
       prefs->SetString(kLibrarySectionPref, *name);
+    }
+    if (*name == "devices") {
+      if (BrowserWindowInterface* active = GetActiveBrowser()) {
+        if (ZanSyncCoordinator* sync =
+                ZanSyncCoordinator::ForProfile(active->GetProfile())) {
+          sync->OnOtherDevicesOpened();
+        }
+      }
     }
     const bool kept = prefs != nullptr;
     Reply(reply_surface_id, req_id, kept, base::Value(kept));
@@ -6594,6 +6624,73 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         base::BindOnce(&ZanInvarSidebar::OnUpdaterRelaunchLaunched,
                        weak_factory_.GetWeakPtr(), reply_surface_id,
                        mount_gen_, req_id));
+    return;
+  }
+
+  if (method == "syncSetFeatureEnabled") {
+    ZanSyncCoordinator* sync =
+        active_browser
+            ? ZanSyncCoordinator::ForProfile(active_browser->GetProfile())
+            : nullptr;
+    const std::optional<bool> on = params.FindBool("enabled");
+    if (!sync || !on.has_value()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_request"));
+      return;
+    }
+    sync->SetFeatureEnabled(
+        *on, base::BindOnce(&ZanInvarSidebar::ReplyForMount,
+                            weak_factory_.GetWeakPtr(), reply_surface_id,
+                            mount_gen_, req_id));
+    return;
+  }
+
+  if (method == "syncSetScope") {
+    ZanSyncCoordinator* sync =
+        active_browser
+            ? ZanSyncCoordinator::ForProfile(active_browser->GetProfile())
+            : nullptr;
+    const std::string* scope = params.FindString("scope");
+    const std::optional<bool> on = params.FindBool("enabled");
+    if (!sync || !scope || !on.has_value()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_scope"));
+      return;
+    }
+    sync->SetScope(*scope, *on,
+                   base::BindOnce(&ZanInvarSidebar::ReplyForMount,
+                                  weak_factory_.GetWeakPtr(), reply_surface_id,
+                                  mount_gen_, req_id));
+    return;
+  }
+
+  if (method == "syncSignIn" || method == "syncNow" ||
+      method == "syncDisconnect" || method == "syncDeleteCloudData") {
+    ZanSyncCoordinator* sync =
+        active_browser
+            ? ZanSyncCoordinator::ForProfile(active_browser->GetProfile())
+            : nullptr;
+    if (!sync) {
+      Reply(reply_surface_id, req_id, false, base::Value("sync_unavailable"));
+      return;
+    }
+    std::string sub = "sync";
+    bool confirm = false;
+    std::string expected_email;
+    if (method == "syncSignIn") {
+      sub = "login";
+    } else if (method == "syncDisconnect") {
+      sub = "logout";
+    } else if (method == "syncDeleteCloudData") {
+      sub = "delete-remote";
+      confirm = params.FindBool("confirm").value_or(false);
+      if (const std::string* email = params.FindString("expectedEmail")) {
+        expected_email = *email;
+      }
+    }
+    sync->RunRpc(
+        std::move(sub), confirm, std::move(expected_email),
+        base::BindOnce(&ZanInvarSidebar::ReplyForMount,
+                       weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_,
+                       req_id));
     return;
   }
 
@@ -8749,6 +8846,22 @@ void ZanInvarSidebar::OnUpdaterRelaunchLaunched(int32_t reply_surface_id,
   }
   zan::ArmUpdateRestartPreserve();
   chrome::ExecuteCommand(target, IDC_EXIT);
+}
+
+void ZanInvarSidebar::SyncSyncCoordinatorSubscription() {
+  sync_coordinator_subscription_ = {};
+  BrowserWindowInterface* active = GetActiveBrowser();
+  if (!active) return;
+  if (ZanSyncCoordinator* sync =
+          ZanSyncCoordinator::ForProfile(active->GetProfile())) {
+    sync_coordinator_subscription_ = sync->RegisterChangeCallback(
+        base::BindRepeating(&ZanInvarSidebar::OnSyncCoordinatorChanged,
+                            weak_factory_.GetWeakPtr()));
+  }
+}
+
+void ZanInvarSidebar::OnSyncCoordinatorChanged() {
+  PushSnapshot();
 }
 
 void ZanInvarSidebar::HandleSetDragRects(const ZanInvarRect* rects,
@@ -11388,6 +11501,13 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     snap.Set("omnibox", std::move(omni));
   }
   snap.Set("updateStatus", UpdateStatusToDict(cached_update_status_));
+  if (BrowserWindowInterface* active = GetActiveBrowser()) {
+    if (ZanSyncCoordinator* sync =
+            ZanSyncCoordinator::ForProfile(active->GetProfile())) {
+      snap.Set("syncStatus", sync->StatusToDict());
+      snap.Set("otherDevices", sync->OtherDevicesList());
+    }
+  }
 
   base::ListValue profiles_out;
   if (ProfileManager* pm =

@@ -1,0 +1,827 @@
+#include "chrome/browser/ui/zan/zan_sync_coordinator.h"
+
+#include <utility>
+
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/task/thread_pool.h"
+#include "base/time/time.h"
+#include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_sync_bridge.h"
+#include "chrome/browser/ui/zan/zan_updater_bridge.h"
+#include "content/public/browser/network_service_instance.h"
+
+namespace zan {
+
+namespace {
+
+const void* const kZanSyncCoordinatorKey = &kZanSyncCoordinatorKey;
+
+int64_t NowEpochMs() {
+  return base::Time::Now().InMillisecondsSinceUnixEpoch();
+}
+
+bool HasSyncableProfileKeys(const base::DictValue* data) {
+  if (!data) return false;
+  for (const char* key :
+       {"favorites", "folders", "pinnedTabs", "archivedTabs", "boosts"}) {
+    if (data->contains(key)) return true;
+  }
+  return false;
+}
+
+void NormalizeSettledStatus(SyncStatusInfo& status, bool enabled) {
+  if (status.state == "syncing") {
+    status.state = enabled ? "error" : "signed_out";
+    if (status.message.empty() || status.message == "Syncing...") {
+      status.message = enabled ? "Sync was interrupted. Try again." : "";
+    }
+  }
+}
+
+}  // namespace
+
+ZanSyncCoordinator::SyncRunResult::SyncRunResult() = default;
+ZanSyncCoordinator::SyncRunResult::SyncRunResult(SyncRunResult&&) = default;
+ZanSyncCoordinator::SyncRunResult&
+ZanSyncCoordinator::SyncRunResult::operator=(SyncRunResult&&) = default;
+ZanSyncCoordinator::SyncRunResult::~SyncRunResult() = default;
+
+ZanSyncCoordinator::PendingPrefWrite::PendingPrefWrite() = default;
+ZanSyncCoordinator::PendingPrefWrite::PendingPrefWrite(PendingPrefWrite&&) =
+    default;
+ZanSyncCoordinator::PendingPrefWrite&
+ZanSyncCoordinator::PendingPrefWrite::operator=(PendingPrefWrite&&) = default;
+ZanSyncCoordinator::PendingPrefWrite::~PendingPrefWrite() = default;
+
+// static
+ZanSyncCoordinator* ZanSyncCoordinator::ForProfile(Profile* profile) {
+  if (!profile || profile->ShutdownStarted() ||
+      !ShouldSyncBrowserContext(profile->IsOffTheRecord(),
+                                profile->IsGuestSession(),
+                                profile->IsSystemProfile())) {
+    return nullptr;
+  }
+  Profile* original = profile->GetOriginalProfile();
+  if (!original || original->ShutdownStarted()) return nullptr;
+  auto* existing = static_cast<ZanSyncCoordinator*>(
+      original->GetUserData(kZanSyncCoordinatorKey));
+  if (existing) return existing->shutting_down_ ? nullptr : existing;
+  auto created = std::make_unique<ZanSyncCoordinator>(original);
+  auto* raw = created.get();
+  original->SetUserData(kZanSyncCoordinatorKey, std::move(created));
+  return raw;
+}
+
+ZanSyncCoordinator::ZanSyncCoordinator(Profile* profile)
+    : profile_(profile),
+      profile_id_(profile->GetPath().BaseName().AsUTF8Unsafe()) {
+  prefs_.profile_id = profile_id_;
+  profile_observation_.Observe(profile);
+  if (network::NetworkConnectionTracker* net_tracker =
+          content::GetNetworkConnectionTracker()) {
+    network_observation_.Observe(net_tracker);
+    auto type = net::NetworkChangeNotifier::CONNECTION_UNKNOWN;
+    if (net_tracker->GetConnectionType(
+            &type, base::BindOnce(&ZanSyncCoordinator::OnConnectionChanged,
+                                  weak_factory_.GetWeakPtr()))) {
+      offline_ = type == net::NetworkChangeNotifier::CONNECTION_NONE;
+      scheduler_.OnOnlineChanged(!offline_, NowEpochMs());
+    }
+  }
+  if (auto* store = ZanSharedStore::GetInstance()) {
+    shared_store_subscription_ = store->RegisterChangeCallback(
+        base::BindRepeating(&ZanSyncCoordinator::OnSharedStoreChanged,
+                            weak_factory_.GetWeakPtr()));
+  }
+}
+
+ZanSyncCoordinator::~ZanSyncCoordinator() {
+  shutting_down_ = true;
+  timer_.Stop();
+  if (active_pref_write_done_) {
+    std::move(active_pref_write_done_).Run(false, "sync_unavailable");
+  }
+  auto pending_writes = std::move(pref_write_queue_);
+  pref_write_queue_.clear();
+  for (auto& entry : pending_writes) {
+    if (entry.done) std::move(entry.done).Run(false, "sync_unavailable");
+  }
+  if (active_op_cb_) {
+    std::move(active_op_cb_).Run(false, base::Value("sync_unavailable"));
+  }
+  in_flight_ = false;
+  active_op_is_logout_ = false;
+  shared_store_subscription_ = {};
+  network_observation_.Reset();
+  profile_observation_.Reset();
+}
+
+base::CallbackListSubscription ZanSyncCoordinator::RegisterChangeCallback(
+    base::RepeatingClosure callback) {
+  return change_callbacks_.Add(std::move(callback));
+}
+
+SyncPrefs ZanSyncCoordinator::EffectivePrefs() const {
+  SyncPrefs eff = prefs_;
+  eff.feature_enabled = prefs_.feature_enabled && !runtime_feature_halted_;
+  eff.enabled = prefs_.enabled && !runtime_enabled_halted_;
+  return eff;
+}
+
+bool ZanSyncCoordinator::IsFeatureActive() const {
+  return prefs_.feature_enabled && !runtime_feature_halted_;
+}
+
+void ZanSyncCoordinator::EnqueuePrefWrite(
+    base::OnceCallback<void(SyncPrefs&)> mutate,
+    base::OnceCallback<void(bool ok, std::string error)> done,
+    std::optional<uint64_t> expected_session_gen) {
+  PendingPrefWrite entry;
+  entry.expected_session_gen = expected_session_gen;
+  entry.mutate = std::move(mutate);
+  entry.done = std::move(done);
+  pref_write_queue_.push_back(std::move(entry));
+  PumpPrefWriteQueue();
+}
+
+void ZanSyncCoordinator::PumpPrefWriteQueue() {
+  if (shutting_down_ || pref_write_in_flight_ || pref_write_queue_.empty()) {
+    return;
+  }
+  PendingPrefWrite entry = std::move(pref_write_queue_.front());
+  pref_write_queue_.pop_front();
+  if (entry.expected_session_gen.has_value() &&
+      (*entry.expected_session_gen != session_gen_ || !IsFeatureActive())) {
+    if (entry.done) {
+      std::move(entry.done).Run(false, IsFeatureActive()
+                                           ? "sync_session_changed"
+                                           : "sync_feature_disabled");
+    }
+    PumpPrefWriteQueue();
+    return;
+  }
+  auto* store = ZanSharedStore::GetInstance();
+  if (!store || !ZanSharedStore::IsSafeProfileId(profile_id_)) {
+    if (entry.done) std::move(entry.done).Run(false, "sync_store_unavailable");
+    PumpPrefWriteQueue();
+    return;
+  }
+  SyncPrefs candidate = prefs_;
+  candidate.profile_id = profile_id_;
+  if (entry.mutate) std::move(entry.mutate).Run(candidate);
+  pref_write_in_flight_ = true;
+  active_pref_write_done_ = std::move(entry.done);
+  base::DictValue patch;
+  patch.Set("syncPrefs", SyncPrefsToDict(candidate));
+  store->WriteProfile(
+      profile_id_, std::move(patch), kSyncStoreOriginId,
+      base::BindOnce(&ZanSyncCoordinator::OnPrefWriteDone,
+                     weak_factory_.GetWeakPtr(), std::move(candidate),
+                     entry.expected_session_gen));
+}
+
+void ZanSyncCoordinator::OnPrefWriteDone(
+    SyncPrefs candidate,
+    std::optional<uint64_t> expected_session_gen,
+    bool ok,
+    uint64_t /*version*/,
+    std::string error,
+    base::DictValue /*applied_patch*/) {
+  pref_write_in_flight_ = false;
+  auto done = std::move(active_pref_write_done_);
+  if (shutting_down_) {
+    if (done) std::move(done).Run(false, "sync_unavailable");
+    return;
+  }
+  const bool stale =
+      expected_session_gen.has_value() &&
+      (*expected_session_gen != session_gen_ || !IsFeatureActive());
+  if (ok && !stale) {
+    prefs_ = std::move(candidate);
+    status_.enabled = EffectivePrefs().enabled;
+  }
+  if (done) std::move(done).Run(ok && !stale, std::move(error));
+  NotifyChanged();
+  PumpPrefWriteQueue();
+}
+
+void ZanSyncCoordinator::OnProfileWillBeDestroyed(Profile* /*profile*/) {
+  shutting_down_ = true;
+  timer_.Stop();
+  FlushOnShutdownIfDirty();
+  const bool pending_feature_off =
+      runtime_feature_halted_ &&
+      (prefs_.feature_enabled || pref_write_in_flight_ ||
+       !pref_write_queue_.empty());
+  const bool pending_enabled_off =
+      runtime_enabled_halted_ &&
+      (prefs_.enabled || pref_write_in_flight_ || !pref_write_queue_.empty());
+  if (pending_feature_off || pending_enabled_off) {
+    if (auto* store = ZanSharedStore::GetInstance();
+        store && ZanSharedStore::IsSafeProfileId(profile_id_)) {
+      SyncPrefs final_prefs = prefs_;
+      final_prefs.profile_id = profile_id_;
+      if (runtime_feature_halted_) final_prefs.feature_enabled = false;
+      if (runtime_enabled_halted_) final_prefs.enabled = false;
+      base::DictValue patch;
+      patch.Set("syncPrefs", SyncPrefsToDict(final_prefs));
+      store->WriteProfile(profile_id_, std::move(patch), kSyncStoreOriginId,
+                          base::DoNothing());
+    }
+  }
+  if (active_pref_write_done_) {
+    std::move(active_pref_write_done_).Run(false, "sync_unavailable");
+  }
+  auto pending_writes = std::move(pref_write_queue_);
+  pref_write_queue_.clear();
+  for (auto& entry : pending_writes) {
+    if (entry.done) std::move(entry.done).Run(false, "sync_unavailable");
+  }
+  if (active_op_cb_) {
+    std::move(active_op_cb_).Run(false, base::Value("sync_unavailable"));
+  }
+  in_flight_ = false;
+  active_op_is_logout_ = false;
+  weak_factory_.InvalidateWeakPtrs();
+  shared_store_subscription_ = {};
+  network_observation_.Reset();
+  profile_observation_.Reset();
+  profile_ = nullptr;
+}
+
+void ZanSyncCoordinator::OnConnectionChanged(
+    net::NetworkChangeNotifier::ConnectionType type) {
+  if (shutting_down_) return;
+  offline_ = type == net::NetworkChangeNotifier::CONNECTION_NONE;
+  scheduler_.OnOnlineChanged(!offline_, NowEpochMs());
+  const SyncPrefs eff = EffectivePrefs();
+  if (!offline_ && eff.feature_enabled && eff.enabled &&
+      scheduler_.is_signed_in()) {
+    ArmTimer();
+  } else if (offline_) {
+    timer_.Stop();
+  }
+}
+
+void ZanSyncCoordinator::OnProfileStoreDictLoaded(
+    const base::DictValue* profile_dict,
+    bool readable) {
+  // Sole ownership invariant: hydrate `prefs_` once on first readable load.
+  if (shutting_down_ || !readable || prefs_loaded_) return;
+  prefs_ = SyncPrefsFromProfileDict(profile_dict, profile_id_);
+  prefs_loaded_ = true;
+  status_.enabled = EffectivePrefs().enabled;
+  if (!IsFeatureActive()) return;
+  RefreshLocalStateAsync();
+}
+
+base::DictValue ZanSyncCoordinator::StatusToDict() const {
+  const SyncPrefs eff = EffectivePrefs();
+  SyncStatusInfo view = status_;
+  view.enabled = eff.enabled;
+  if (in_flight_ && (IsFeatureActive() || active_op_is_logout_)) {
+    view.state = "syncing";
+    view.message = "Syncing...";
+  }
+  return SyncStatusToDict(view, eff);
+}
+
+base::ListValue ZanSyncCoordinator::OtherDevicesList() const {
+  if (!IsFeatureActive()) return base::ListValue();
+  return OtherDevicesToList(other_devices_);
+}
+
+void ZanSyncCoordinator::SetFeatureEnabled(bool enabled, RpcCallback callback) {
+  if (shutting_down_) {
+    std::move(callback).Run(false, base::Value("sync_unavailable"));
+    return;
+  }
+  if (!prefs_loaded_) {
+    std::move(callback).Run(false, base::Value("sync_prefs_not_loaded"));
+    return;
+  }
+  if (enabled && IsFeatureActive()) {
+    std::move(callback).Run(true, base::Value(true));
+    return;
+  }
+  const uint64_t intent = ++feature_intent_seq_;
+  if (!enabled) {
+    runtime_feature_halted_ = true;
+    ++session_gen_;
+    ++local_read_seq_;
+    local_state_loaded_ = false;
+    other_devices_.clear();
+    timer_.Stop();
+    scheduler_.SignOut();
+    NotifyChanged();
+  }
+  EnqueuePrefWrite(
+      base::BindOnce([](bool on, SyncPrefs& c) { c.feature_enabled = on; },
+                     enabled),
+      base::BindOnce(
+          [](base::WeakPtr<ZanSyncCoordinator> self, bool want_on,
+             uint64_t intent_seq, RpcCallback cb, bool ok, std::string error) {
+            if (!self || self->shutting_down_) {
+              std::move(cb).Run(false, base::Value("sync_unavailable"));
+              return;
+            }
+            if (!ok) {
+              std::move(cb).Run(
+                  false,
+                  base::Value(error.empty() ? "sync_persist_failed" : error));
+              return;
+            }
+            if (want_on && intent_seq == self->feature_intent_seq_) {
+              self->runtime_feature_halted_ = false;
+              self->local_state_loaded_ = false;
+              if (!self->in_flight_) self->RefreshLocalStateAsync();
+            }
+            std::move(cb).Run(true, base::Value(true));
+          },
+          weak_factory_.GetWeakPtr(), enabled, intent, std::move(callback)));
+}
+
+void ZanSyncCoordinator::SetScope(std::string_view scope,
+                                  bool enabled,
+                                  RpcCallback callback) {
+  if (shutting_down_) {
+    std::move(callback).Run(false, base::Value("sync_unavailable"));
+    return;
+  }
+  if (!prefs_loaded_) {
+    std::move(callback).Run(false, base::Value("sync_prefs_not_loaded"));
+    return;
+  }
+  if (!IsFeatureActive()) {
+    std::move(callback).Run(false, base::Value("sync_feature_disabled"));
+    return;
+  }
+  if (scope != "tabs" && scope != "history" && scope != "spaces" &&
+      scope != "bookmarks" && scope != "extensions") {
+    std::move(callback).Run(false, base::Value("invalid_scope"));
+    return;
+  }
+  std::string scope_name(scope);
+  EnqueuePrefWrite(
+      base::BindOnce(
+          [](std::string sc, bool on, SyncPrefs& c) {
+            if (sc == "tabs") c.tabs = on;
+            else if (sc == "history") c.history = on;
+            else if (sc == "spaces") c.spaces = on;
+            else if (sc == "bookmarks") c.bookmarks = on;
+            else if (sc == "extensions") c.extensions = on;
+          },
+          std::move(scope_name), enabled),
+      base::BindOnce(
+          [](base::WeakPtr<ZanSyncCoordinator> self, bool on, RpcCallback cb,
+             bool ok, std::string error) {
+            if (!self || self->shutting_down_) {
+              std::move(cb).Run(false, base::Value("sync_unavailable"));
+              return;
+            }
+            if (!ok) {
+              std::move(cb).Run(
+                  false,
+                  base::Value(error.empty() ? "sync_persist_failed" : error));
+              return;
+            }
+            if (on && self->IsFeatureActive() &&
+                self->EffectivePrefs().enabled &&
+                self->scheduler_.is_signed_in()) {
+              self->scheduler_.MarkDirty(SyncDirtyKind::kStructural,
+                                         NowEpochMs());
+              self->ArmTimer();
+            }
+            std::move(cb).Run(true, base::Value(true));
+          },
+          weak_factory_.GetWeakPtr(), enabled, std::move(callback)));
+}
+
+void ZanSyncCoordinator::OnBrowseTabChanged() {
+  const SyncPrefs eff = EffectivePrefs();
+  if (shutting_down_ || !eff.feature_enabled || !eff.enabled || !eff.tabs ||
+      !scheduler_.is_signed_in()) {
+    return;
+  }
+  scheduler_.MarkDirty(SyncDirtyKind::kBrowse, NowEpochMs());
+  ArmTimer();
+}
+
+void ZanSyncCoordinator::OnOtherDevicesOpened() {
+  const SyncPrefs eff = EffectivePrefs();
+  if (shutting_down_ || !eff.feature_enabled || !eff.enabled ||
+      !scheduler_.is_signed_in() || offline_) {
+    return;
+  }
+  if (scheduler_.OnOtherDevicesOpened(NowEpochMs()).has_value()) {
+    ArmTimer();
+  }
+}
+
+void ZanSyncCoordinator::RunRpc(std::string subcommand,
+                                bool confirm,
+                                std::string expected_email,
+                                RpcCallback callback) {
+  if (shutting_down_) {
+    std::move(callback).Run(false, base::Value("sync_unavailable"));
+    return;
+  }
+  if (!prefs_loaded_) {
+    std::move(callback).Run(false, base::Value("sync_prefs_not_loaded"));
+    return;
+  }
+  if (in_flight_) {
+    std::move(callback).Run(false, base::Value("sync_busy"));
+    return;
+  }
+  const SyncPrefs eff = EffectivePrefs();
+  if (subcommand != "logout" && !eff.feature_enabled) {
+    std::move(callback).Run(false, base::Value("sync_feature_disabled"));
+    return;
+  }
+  if (subcommand == "sync" && !eff.enabled) {
+    std::move(callback).Run(false, base::Value("sync_not_enabled"));
+    return;
+  }
+  if (subcommand == "delete-remote") {
+    const std::string valid_email = ValidateExpectedSyncEmail(expected_email);
+    if (!confirm || valid_email.empty() || status_.account_email.empty() ||
+        !SyncEmailsEqualIgnoreCase(valid_email, status_.account_email)) {
+      std::move(callback).Run(false,
+                              base::Value("delete_confirmation_mismatch"));
+      return;
+    }
+    expected_email = valid_email;
+  }
+  if (subcommand == "sync") {
+    if (!local_state_loaded_ || !scheduler_.is_signed_in()) {
+      if (!local_state_loaded_) RefreshLocalStateAsync();
+      std::move(callback).Run(false, base::Value("sync_not_ready"));
+      return;
+    }
+    if (offline_) {
+      std::move(callback).Run(false, base::Value("sync_offline"));
+      return;
+    }
+  }
+  StartOperation(std::move(subcommand), confirm, std::move(expected_email),
+                 std::move(callback));
+}
+
+void ZanSyncCoordinator::RefreshLocalStateAsync() {
+  if (shutting_down_ || in_flight_ || profile_id_.empty() ||
+      !IsFeatureActive()) {
+    return;
+  }
+  const uint64_t seq = ++local_read_seq_;
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE,
+      {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
+       base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+      base::BindOnce(
+          [](base::FilePath udd, base::FilePath ed, std::string pid, bool en) {
+            SyncRunResult res;
+            res.status = ReadSyncStatusBlocking(udd, ed, pid, en);
+            res.inbox = ReadSyncInboxBlocking(udd, pid);
+            return res;
+          },
+          GetZanUserDataDir(), GetZanExecutableDir(), profile_id_,
+          EffectivePrefs().enabled),
+      base::BindOnce(&ZanSyncCoordinator::OnLocalStateLoaded,
+                     weak_factory_.GetWeakPtr(), seq));
+}
+
+void ZanSyncCoordinator::OnLocalStateLoaded(uint64_t seq,
+                                            SyncRunResult result) {
+  if (shutting_down_ || seq != local_read_seq_ || in_flight_ ||
+      !IsFeatureActive()) {
+    return;
+  }
+  const SyncPrefs eff = EffectivePrefs();
+  local_state_loaded_ = true;
+  status_ = std::move(result.status);
+  NormalizeSettledStatus(status_, eff.enabled);
+  status_.enabled = eff.enabled;
+  other_devices_ = std::move(result.inbox.other_devices);
+  const int64_t now_ms = NowEpochMs();
+  if (eff.enabled && status_.state != "signed_out") {
+    if (status_.state == "paused_reauth") {
+      scheduler_.OnSessionActivated(now_ms, /*schedule_startup_pull=*/false);
+      scheduler_.OnAuthExpired();
+    } else if (!scheduler_.is_signed_in()) {
+      scheduler_.OnSessionActivated(now_ms, /*schedule_startup_pull=*/true);
+      ArmTimer();
+    }
+  }
+  NotifyChanged();
+}
+
+void ZanSyncCoordinator::ArmTimer() {
+  timer_.Stop();
+  const SyncPrefs eff = EffectivePrefs();
+  if (shutting_down_ || in_flight_ || !eff.feature_enabled || !eff.enabled) {
+    return;
+  }
+  const int64_t now_ms = NowEpochMs();
+  const std::optional<int64_t> due = scheduler_.NextDueMs(now_ms);
+  if (!due.has_value()) return;
+  const int64_t delay_ms = *due > now_ms ? (*due - now_ms) : 0;
+  timer_.Start(FROM_HERE, base::Milliseconds(delay_ms),
+               base::BindOnce(&ZanSyncCoordinator::OnTimerFired,
+                              weak_factory_.GetWeakPtr()));
+}
+
+void ZanSyncCoordinator::OnTimerFired() {
+  const SyncPrefs eff = EffectivePrefs();
+  if (shutting_down_ || in_flight_ || !eff.feature_enabled || !eff.enabled ||
+      offline_ || !scheduler_.is_signed_in()) {
+    return;
+  }
+  const int64_t now_ms = NowEpochMs();
+  if (!scheduler_.PollDue(now_ms).has_value()) {
+    ArmTimer();
+    return;
+  }
+  if (ComputeEnabledScopesCsv(eff).empty()) return;
+  StartOperation("sync", false, std::string(), RpcCallback());
+}
+
+void ZanSyncCoordinator::StartOperation(std::string subcommand,
+                                        bool confirm,
+                                        std::string expected_email,
+                                        RpcCallback callback) {
+  uint64_t sync_epoch = 0;
+  if (subcommand == "sync") {
+    sync_epoch = scheduler_.OnSyncStarted();
+    if (sync_epoch == 0) {
+      if (callback) std::move(callback).Run(false, base::Value("sync_not_ready"));
+      return;
+    }
+  }
+  in_flight_ = true;
+  active_op_is_logout_ =
+      (subcommand == "logout" || subcommand == "delete-remote");
+  active_op_cb_ = std::move(callback);
+  ++local_read_seq_;
+  timer_.Stop();
+  const uint64_t op_gen = session_gen_;
+  NotifyChanged();
+
+  const SyncPrefs eff = EffectivePrefs();
+  const std::string scopes_csv = ComputeEnabledScopesCsv(eff);
+  const bool enabled = (subcommand == "login") ? true : eff.enabled;
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE,
+      {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+      base::BindOnce(
+          [](std::string sub, base::FilePath udd, base::FilePath ed,
+             std::string pid, std::string scopes, bool conf, bool en,
+             std::string exp_email) {
+            SyncRunResult res;
+            res.status = RunSyncCommandBlocking(
+                sub, udd, ed, pid, scopes, conf, base::TimeDelta(), en,
+                exp_email);
+            if (sub != "logout" && sub != "delete-remote") {
+              res.inbox = ReadSyncInboxBlocking(udd, pid);
+            }
+            return res;
+          },
+          subcommand, GetZanUserDataDir(), GetZanExecutableDir(), profile_id_,
+          scopes_csv, confirm, enabled, std::move(expected_email)),
+      base::BindOnce(&ZanSyncCoordinator::OnOperationFinished,
+                     weak_factory_.GetWeakPtr(), op_gen, sync_epoch,
+                     subcommand));
+}
+
+void ZanSyncCoordinator::FinishOperation(bool ok,
+                                         std::optional<base::Value> payload) {
+  ++local_read_seq_;
+  in_flight_ = false;
+  active_op_is_logout_ = false;
+  RpcCallback cb = std::move(active_op_cb_);
+  if (!shutting_down_) {
+    if (IsFeatureActive() && !local_state_loaded_) RefreshLocalStateAsync();
+    ArmTimer();
+    NotifyChanged();
+  }
+  if (cb) {
+    base::Value result =
+        payload.has_value() ? std::move(*payload) : base::Value(StatusToDict());
+    std::move(cb).Run(ok, result);
+  }
+}
+
+void ZanSyncCoordinator::OnOperationFinished(uint64_t op_gen,
+                                             uint64_t sync_epoch,
+                                             std::string subcommand,
+                                             SyncRunResult result) {
+  if (shutting_down_) {
+    FinishOperation(false, base::Value("sync_unavailable"));
+    return;
+  }
+  const int64_t now_ms = NowEpochMs();
+
+  if (subcommand == "logout" || subcommand == "delete-remote") {
+    if (result.status.state == "signed_out") {
+      runtime_enabled_halted_ = true;
+      ++session_gen_;
+      scheduler_.SignOut();
+      other_devices_.clear();
+      status_ = std::move(result.status);
+      status_.enabled = false;
+      status_.consecutive_failures = 0;
+      NotifyChanged();
+      EnqueuePrefWrite(
+          base::BindOnce([](SyncPrefs& c) { c.enabled = false; }),
+          base::BindOnce(
+              [](base::WeakPtr<ZanSyncCoordinator> self, bool ok,
+                 std::string err) {
+                if (!self || self->shutting_down_) return;
+                if (!ok) {
+                  self->FinishOperation(
+                      false,
+                      base::Value(err.empty() ? "sync_persist_failed" : err));
+                  return;
+                }
+                self->FinishOperation(true);
+              },
+              weak_factory_.GetWeakPtr()));
+      return;
+    }
+    if (op_gen != session_gen_) {
+      FinishOperation(false, base::Value("sync_session_changed"));
+      return;
+    }
+    if (result.status.state == "paused_reauth") {
+      scheduler_.OnAuthExpired();
+    }
+    status_ = std::move(result.status);
+    NormalizeSettledStatus(status_, EffectivePrefs().enabled);
+    status_.enabled = EffectivePrefs().enabled;
+    status_.consecutive_failures =
+        offline_ ? 0 : scheduler_.consecutive_failures();
+    FinishOperation(true);
+    return;
+  }
+
+  // `login` / `sync`: reject cross-session or post-disable late completions.
+  if (op_gen != session_gen_ || !IsFeatureActive()) {
+    FinishOperation(false, base::Value(IsFeatureActive()
+                                           ? "sync_session_changed"
+                                           : "sync_feature_disabled"));
+    return;
+  }
+
+  local_state_loaded_ = true;
+  if (subcommand == "login") {
+    if (result.status.state != "signed_out" && result.status.state != "error" &&
+        result.status.state != "paused_reauth") {
+      EnqueuePrefWrite(
+          base::BindOnce([](SyncPrefs& c) {
+            c.enabled = true;
+            if (ComputeEnabledScopesCsv(c).empty()) {
+              c.tabs = true;
+              c.history = true;
+              c.spaces = true;
+              c.bookmarks = true;
+            }
+          }),
+          base::BindOnce(
+              [](base::WeakPtr<ZanSyncCoordinator> self, uint64_t expected_gen,
+                 SyncRunResult res, bool ok, std::string err) {
+                if (!self || self->shutting_down_) return;
+                if (expected_gen != self->session_gen_ ||
+                    !self->IsFeatureActive()) {
+                  self->FinishOperation(
+                      false, base::Value(self->IsFeatureActive()
+                                             ? "sync_session_changed"
+                                             : "sync_feature_disabled"));
+                  return;
+                }
+                if (!ok) {
+                  self->runtime_enabled_halted_ = true;
+                  self->FinishOperation(
+                      false,
+                      base::Value(err.empty() ? "sync_persist_failed" : err));
+                  return;
+                }
+                self->runtime_enabled_halted_ = false;
+                self->status_ = std::move(res.status);
+                NormalizeSettledStatus(self->status_, true);
+                self->status_.enabled = true;
+                self->status_.consecutive_failures = 0;
+                self->other_devices_ = std::move(res.inbox.other_devices);
+                self->scheduler_.OnSessionActivated(
+                    NowEpochMs(), /*schedule_startup_pull=*/true);
+                self->FinishOperation(true);
+              },
+              weak_factory_.GetWeakPtr(), op_gen, std::move(result)),
+          op_gen);
+      return;
+    }
+  } else if (subcommand == "sync") {
+    if (result.status.state == "synced") {
+      (void)scheduler_.OnSyncSuccess(sync_epoch, now_ms);
+      other_devices_ = std::move(result.inbox.other_devices);
+    } else if (result.status.state == "paused_reauth") {
+      (void)scheduler_.OnSyncFailure(sync_epoch, now_ms, /*auth_expired=*/true,
+                                     /*offline=*/false);
+    } else if (result.status.state == "signed_out") {
+      runtime_enabled_halted_ = true;
+      ++session_gen_;
+      scheduler_.SignOut();
+      other_devices_.clear();
+      status_ = std::move(result.status);
+      status_.enabled = false;
+      status_.consecutive_failures = 0;
+      NotifyChanged();
+      EnqueuePrefWrite(
+          base::BindOnce([](SyncPrefs& c) { c.enabled = false; }),
+          base::BindOnce(
+              [](base::WeakPtr<ZanSyncCoordinator> self, bool ok,
+                 std::string err) {
+                if (!self || self->shutting_down_) return;
+                if (!ok) {
+                  self->FinishOperation(
+                      false,
+                      base::Value(err.empty() ? "sync_persist_failed" : err));
+                  return;
+                }
+                self->FinishOperation(true);
+              },
+              weak_factory_.GetWeakPtr()));
+      return;
+    } else {
+      // `online_` is driven by NetworkConnectionTracker; per-request offline
+      // classification awaits a structured status.json field in Step 2h.
+      (void)scheduler_.OnSyncFailure(sync_epoch, now_ms, /*auth_expired=*/false,
+                                     /*offline=*/false);
+    }
+  }
+
+  status_ = std::move(result.status);
+  NormalizeSettledStatus(status_, EffectivePrefs().enabled);
+  status_.enabled = EffectivePrefs().enabled;
+  status_.consecutive_failures =
+      offline_ ? 0 : scheduler_.consecutive_failures();
+  FinishOperation(true);
+}
+
+void ZanSyncCoordinator::OnSharedStoreChanged(uintptr_t origin_id,
+                                              const base::DictValue& payload) {
+  const SyncPrefs eff = EffectivePrefs();
+  if (shutting_down_ || origin_id == kSyncStoreOriginId ||
+      !eff.feature_enabled || !eff.enabled || !eff.spaces ||
+      !scheduler_.is_signed_in()) {
+    return;
+  }
+  const std::string* scope = payload.FindString("scope");
+  if (!scope) return;
+  bool relevant = false;
+  if (*scope == "profile") {
+    const std::string* changed_pid = payload.FindString("profileId");
+    if (changed_pid && *changed_pid == profile_id_ &&
+        HasSyncableProfileKeys(payload.FindDict("data"))) {
+      relevant = true;
+    }
+  } else if (*scope == "global") {
+    const base::DictValue* data = payload.FindDict("data");
+    if (data && data->contains("spaces")) relevant = true;
+  } else if (*scope == "deleteSpace" || *scope == "spaceProfile" ||
+             *scope == "spaceIntoFolder" || *scope == "spaceOutOfFolder") {
+    relevant = true;
+  }
+  if (!relevant) return;
+  scheduler_.MarkDirty(SyncDirtyKind::kStructural, NowEpochMs());
+  ArmTimer();
+}
+
+void ZanSyncCoordinator::FlushOnShutdownIfDirty() {
+  const SyncPrefs eff = EffectivePrefs();
+  if (in_flight_ || !eff.feature_enabled || !eff.enabled || offline_ ||
+      !scheduler_.ShouldFlushOnShutdown()) {
+    return;
+  }
+  const std::string scopes_csv = ComputeEnabledScopesCsv(eff);
+  if (profile_id_.empty() || scopes_csv.empty()) return;
+  base::ThreadPool::PostTask(
+      FROM_HERE,
+      {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+      base::BindOnce(
+          [](base::FilePath udd, base::FilePath ed, std::string pid,
+             std::string scopes) {
+            (void)RunSyncCommandBlocking(
+                "sync", udd, ed, pid, scopes, false,
+                base::Milliseconds(kSyncShutdownFlushTimeoutMs), true);
+          },
+          GetZanUserDataDir(), GetZanExecutableDir(), profile_id_, scopes_csv));
+}
+
+void ZanSyncCoordinator::NotifyChanged() {
+  if (!shutting_down_) change_callbacks_.Notify();
+}
+
+}  // namespace zan

@@ -392,6 +392,8 @@ source_set("zan") {
     "zan_space_tip_widget.h",
     "zan_sync_bridge.cc",
     "zan_sync_bridge.h",
+    "zan_sync_coordinator.cc",
+    "zan_sync_coordinator.h",
     "zan_sync_policy.h",
     "zan_sync_scheduler.h",
     "zan_updater_bridge.cc",
