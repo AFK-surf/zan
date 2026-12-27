@@ -2,15 +2,20 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_INVAR_SPLIT_HEADER_H_
 
 #include "chrome/browser/ui/zan/zan_pane_drag_policy.h"
+#include "base/functional/callback_forward.h"
 #include "base/memory/weak_ptr.h"
+#include "third_party/skia/include/core/SkColor.h"
+
+#include <memory>
 
 class BrowserWindowInterface;
 namespace content { class WebContents; }
-namespace gfx { class RoundedCornersF; }
+namespace gfx { class Rect; class RoundedCornersF; }
 namespace views { class View; }
 
 namespace zan {
 class ZanInvarSidebar;
+enum class SplitHeaderIntent;
 
 void InstallSplitHeader(views::View* container, BrowserWindowInterface* browser);
 bool UpdateSplitHeaderState(views::View* container, content::WebContents* wc,
@@ -24,5 +29,30 @@ void UpdateSplitHeadersForBrowser(BrowserWindowInterface* browser,
                                   bool dark_mode, bool is_private);
 // The sidebar's answer to a pane carried over it.
 void AnswerPaneDrag(BrowserWindowInterface* browser, pane_drag::Answer answer);
+
+// Whether CreatePeekHeader's can be drawn: a page would have no buttons in Peek
+// without it (no GPU host for the UI, say).
+bool CanDrawPeekHeader();
+// The same header on top of the Peek card. `takes` sees every button first:
+// true and nothing more is done, else the header does it to its page.
+std::unique_ptr<views::View> CreatePeekHeader(
+    BrowserWindowInterface* browser,
+    base::RepeatingCallback<bool(SplitHeaderIntent)> takes);
+// `header` made by CreatePeekHeader. Its height: 0 where it cannot be drawn.
+int UpdatePeekHeader(views::View* header, content::WebContents* wc,
+                     bool can_split);
+void SetPeekHeaderCorners(views::View* header, float radius);
+// Not at rest its card is moving, by a transform or a layer's opacity.
+void SetPeekHeaderAtRest(views::View* header, bool at_rest);
+// Aside a view lies in its place: one drawn above every view stays out of it.
+void SetPeekHeaderAside(views::View* header, bool aside);
+// Whether it is drawn in the views' own layers, so a view may lie over it.
+bool PeekHeaderTakesViews(const views::View* header);
+bool PeekHeaderPresented(const views::View* header);
+SkColor PeekHeaderGround(const views::View* header);
+
+// Where `wc`'s pane of the Split View is, header included; empty when none.
+gfx::Rect SplitPaneBoundsInScreen(BrowserWindowInterface* browser,
+                                  const content::WebContents* wc);
 }  // namespace zan
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_INVAR_SPLIT_HEADER_H_

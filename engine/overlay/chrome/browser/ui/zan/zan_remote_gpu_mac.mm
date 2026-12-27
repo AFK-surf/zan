@@ -474,6 +474,11 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     return it != surfaces_.end() && !it->second.NeedsBind() && it->second.watch &&
            it->second.watch->presented();
   }
+  // The width of what is on the layer now.
+  int Width(int id) const {
+    auto it = surfaces_.find(id);
+    return it == surfaces_.end() ? 0 : it->second.layer.bounds().width();
+  }
 
   void Park(int id) {
     if (health_.is_tripped() || !api_ || id <= 0)
@@ -1457,7 +1462,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
                                 ZAN_INVAR_CAP_FOLDER_DELETE_ASK |
                                 ZAN_INVAR_CAP_DOWNLOAD_FLIGHT |
                                 ZAN_INVAR_CAP_DOWNLOAD_HOLD |
-                                ZAN_INVAR_CAP_RAIL_IN_PLACE);
+                                ZAN_INVAR_CAP_RAIL_IN_PLACE |
+                                ZAN_INVAR_CAP_PEEK_BAR);
       loader->loaded_ = true;
     }
   }
@@ -1513,6 +1519,11 @@ void WatchRemotePresentation(ZanInvarLoader* owner,
 bool RemoteLayerPresented(ZanInvarLoader* owner, int id) {
   return owner && owner == ZanInvarLoader::RemoteIfLoaded() &&
          RemoteHost::Get().Presented(id);
+}
+int RemoteLayerWidth(ZanInvarLoader* owner, int id) {
+  return owner && owner == ZanInvarLoader::RemoteIfLoaded()
+             ? RemoteHost::Get().Width(id)
+             : 0;
 }
 
 }  // namespace zan

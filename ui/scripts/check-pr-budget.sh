@@ -258,7 +258,7 @@ PID_MANIFEST=$!
     # only the few pure modules outside that naming pattern are listed. A listed file that disappears fails loud.
     ZAN_DIR="$ROOT/engine/overlay/chrome/browser/ui/zan"
     inputs=("$ZAN_DIR"/zan_*_policy.h)
-    for extra in zan_profile_gate.cc zan_peek_motion_policy.cc zan_peek_rail_lease.h zan_invar_mount.h; do
+    for extra in zan_profile_gate.cc zan_peek_motion_policy.cc zan_invar_mount.h; do
       if [ ! -f "$ZAN_DIR/$extra" ]; then
         echo "ERROR: unsafe-buffer check input $ZAN_DIR/$extra is missing; update check-pr-budget.sh." >&2
         exit 1

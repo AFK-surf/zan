@@ -14,6 +14,7 @@
 #include "base/scoped_multi_source_observation.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/common/page_zoom.h"
@@ -49,6 +50,7 @@ class ZanPeekRootView;
 class ZanPeekTabArming;
 class ZanStandaloneWebContentsHost;
 class ZanToastWidget;
+enum class SplitHeaderIntent;
 
 // Peek: previews a link in a large rounded floating card above the current
 // page without creating a tab.
@@ -56,8 +58,8 @@ class ZanToastWidget;
 // The card is a frameless translucent `views::Widget` parented to the browser
 // window that covers the content area (click beside the card to dismiss), the
 // pages behind it see-through and a little smaller meanwhile (ZanPeekBackdrop):
-// a headerless 12 DIP rounded card containing a real views::WebView, with
-// floating circular action buttons outside its top-right edge.
+// a 12 DIP rounded card with the header of a Split View pane (as Peek has it)
+// over a real views::WebView.
 // The WebContents is
 // created in the browser window's Profile, so it shares cookies, storage,
 // logins and profile-wide extension content scripts with normal tabs. It is
@@ -214,6 +216,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   struct Opening;
   struct Closing;
   class Afterglow;
+  void AdoptContents(std::unique_ptr<content::WebContents> contents);
   void EndMotionsBeforeOpen(bool shown);
   // An Open succeeded (`was_shown`: the Peek shown already, taken to another
   // page): a new open generation, shown and focused, opening if it is new.
@@ -235,6 +238,8 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // close ends at once, the widget not hidden.
   enum class CloseKind { kMoving, kAtOnce, kTornDown };
   bool CloseInternal(CloseKind kind);
+  // A button of the header; false: it is the header's to do, to the page.
+  bool OnHeaderButton(SplitHeaderIntent intent);
   // Open as Tab / Split View from the header buttons: as the other promotions,
   // then the new tab pulses or drops in.
   void PromoteFromButton(bool split);
@@ -268,7 +273,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   bool HasActiveStandaloneModalDialog() const;
   void OnStandaloneModalBlockedChanged(bool blocked);
   void CloseIfFocusMovedToBrowser(uint64_t generation);
-  // Esc: closes Peek immediately.
+  // Esc: leaves the address being edited, else closes Peek immediately.
   void OnEscape();
   void CopyCurrentUrl();
   void OnCopyCurrentUrlVerified(uint64_t contents_generation,
@@ -278,7 +283,11 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void ReloadPage(bool bypass_cache);
   void GoHistory(int step);
   void ZoomPage(content::PageZoom zoom);
-  // Another document in the page's main frame: cancels in-flight button gestures.
+  // Goes where the address typed leads (a search among them); false when
+  // nowhere Peek may.
+  bool NavigateTyped(const std::u16string& text);
+  bool MayCopyUrl() const;
+  // Another document in the page's main frame.
   void OnPrimaryPageChanged();
   // A JavaScript dialog of the Peek page closed: give Peek its focus back, as
   // the dialog hands activation to the browser window, which would otherwise
@@ -286,6 +295,8 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void OnPageDialogClosed();
   bool CanPromoteToSplit() const;
   void UpdateControls();
+  // No header can be drawn any more: the page goes on as a tab.
+  void PromoteWithoutHeader();
   void DeletePending();
   void NotifyStateChanged();
 
@@ -303,6 +314,9 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   raw_ptr<views::WebView> web_view_ = nullptr;
   raw_ptr<views::Widget> browser_widget_ = nullptr;
   std::unique_ptr<views::Widget::PaintAsActiveLock> paint_as_active_lock_;
+#if BUILDFLAG(IS_WIN)
+  base::CallbackListSubscription remote_fallback_sub_;
+#endif
 
   // Widgets / WebContents queued for deletion after the current call stack.
   std::vector<std::unique_ptr<views::Widget>> pending_widgets_;

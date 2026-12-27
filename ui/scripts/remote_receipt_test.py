@@ -10,7 +10,6 @@ MOCK = r"""
 #define VLOG(x) if (false) std::clog
 #include <vector>
 #include "chrome/browser/ui/zan/zan_remote_receipt.h"
-#include "chrome/browser/ui/zan/zan_peek_rail_policy.h"
 #define FROM_HERE 0
 #define CHECK assert
 template<class T> using raw_ptr = T*;
@@ -146,12 +145,10 @@ int main() {
   ui::LayerWithExternalTexture layer{&c};
   Lease k{1, 2, 3, 1, 2};
   auto image = std::make_shared<int>(5);
-  PeekRailMode mode;
-  mode.OnAttached();
+  bool shown = false;  // what its owner makes of it
   RailPresentation* current = nullptr;
   auto sync = [&] {
-    mode.SetRemotePresented(current && current->presented());
-    mode.Sync(true);
+    shown = current && current->presented();
   };
   {
     RailPresentation w(&api, 1, sync, []{});
@@ -175,12 +172,12 @@ int main() {
     c.Tell(13);
     assert(!retired && !presented);
     c.Tell(12);
-    assert(retired == 1 && presented == 1 && !w.waiting() && !mode.transparent());
+    assert(retired == 1 && presented == 1 && !w.waiting() && !shown);
     base::SingleThreadTaskRunner::Drain();
-    assert(mode.transparent());
+    assert(shown);
     w.Reset();
     base::SingleThreadTaskRunner::Drain();
-    assert(!mode.transparent() && due == 2);
+    assert(!shown && due == 2);
     k.epoch++;
     begin();
     submit(20);
@@ -218,7 +215,7 @@ int main() {
     assert(retired == 2 && presented == 2);
     w.Reset();
     base::SingleThreadTaskRunner::Drain();
-    assert(!mode.transparent());
+    assert(!shown);
     begin();
     submit(28);
     assert(w.DeferRelease(k));

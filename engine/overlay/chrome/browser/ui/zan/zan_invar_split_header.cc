@@ -105,7 +105,76 @@ class ZanInvarSplitHeader final
     std::erase(LiveHeaders(), this);
   }
 
+  // The UI library that draws the header, as Peek has it too; null for none.
+  static ZanInvarLoader* LoaderThatDraws(bool on_peek) {
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+    ZanInvarLoader* const loader = ZanInvarLoader::ForSurface(kKind);
+#else
+    ZanInvarLoader* const loader = ZanInvarLoader::Get();
+#endif
+    return loader->EnsureLoaded() && loader->attach_ex() &&
+                   UseNativeSplitHeader(loader->capabilities(), IsShellEnabled(), true) &&
+                   (!on_peek || (loader->capabilities() & ZAN_INVAR_CAP_PEEK_BAR))
+               ? loader
+               : nullptr;
+  }
+
   bool mounted() const { return surface_ > 0; }
+  const content::WebContents* page() const { return web_contents_.get(); }
+  SkColor ground() const {
+    return sampled_bg_ ? (0xFF000000u | *sampled_bg_)
+                       : SplitHeaderGround(is_active_, dark_mode_, is_private_);
+  }
+  // Whether the header is drawn by the browser's own compositor, and so moves
+  // with its pane's layer; else it is a native child above every layer.
+  bool composited() const {
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+    return loader_ && loader_ == ZanInvarLoader::RemoteIfLoaded();
+#else
+    return false;
+#endif
+  }
+
+  // Whether it was drawn: its first frame is on its layer, seen with the next
+  // one of the window (never known for a native child).
+  bool presented() const {
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+    return mounted() && (!composited() || RemoteLayerWidth(loader_, surface_) > 0);
+#else
+    return mounted();
+#endif
+  }
+
+  // On the Peek card (CreatePeekHeader).
+  void BecomePeek(base::RepeatingCallback<bool(SplitHeaderIntent)> takes) {
+    takes_ = std::move(takes);
+    SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+    layer()->SetMasksToBounds(true);
+    for (const ZanInvarSplitHeader* h : LiveHeaders()) {
+      if (h != this && h->browser() == browser()) {
+        sidebar_ = h->sidebar_;
+        dark_mode_ = h->dark_mode_;
+        is_private_ = h->is_private_;
+        break;
+      }
+    }
+  }
+  bool on_peek() const { return !takes_.is_null(); }
+  void UpdatePeek(content::WebContents* wc, bool can_split) {
+    can_split_ = can_split;
+    UpdateState(wc, /*is_in_split=*/true, /*is_active=*/true);
+  }
+  void SetAtRest(bool at_rest) {
+    if (at_rest_ == at_rest) return;
+    at_rest_ = at_rest;
+    SetCarried(!at_rest_ || aside_);
+    // (a native view is placed through its ancestors' transforms)
+    if (at_rest) host_->InvalidateLayout();
+  }
+  void SetAside(bool aside) {
+    aside_ = aside;
+    SetCarried(!at_rest_ || aside_);
+  }
   BrowserWindowInterface* browser() const { return browser_.get(); }
 
   bool UpdateState(content::WebContents* wc, bool is_in_split, bool is_active) {
@@ -147,6 +216,12 @@ class ZanInvarSplitHeader final
     top_radii_ = top_radii;
     stand_in_->layer()->SetRoundedCornerRadius(top_radii);
     if (!mounted()) return;
+    if (on_peek() && composited()) {
+      // (cut here, with the card)
+      layer()->SetRoundedCornerRadius(top_radii_);
+      Push();
+      return;
+    }
     host_->SetNativeViewCornerRadii(top_radii_);
 #if BUILDFLAG(IS_MAC)
     if (host_->layer()) host_->layer()->SetRoundedCornerRadius(top_radii_);
@@ -208,7 +283,10 @@ class ZanInvarSplitHeader final
     }
   }
   void DidChangeThemeColor() override { ScheduleSample(kSplitHeaderThemeSampleMs); }
-  void OnBackgroundColorChanged() override { ScheduleSample(kSplitHeaderThemeSampleMs); }
+  void OnBackgroundColorChanged() override {
+    if (GuessGround()) Push();
+    ScheduleSample(kSplitHeaderThemeSampleMs);
+  }
   void DidChangeVerticalScrollDirection(viz::VerticalScrollDirection) override {
     ScheduleSample(kSplitHeaderScrollSettleMs);
   }
@@ -277,16 +355,6 @@ class ZanInvarSplitHeader final
   }
 
  private:
-  // Whether the header is drawn by the browser's own compositor, and so moves
-  // with its pane's layer; else it is a native child above every layer.
-  bool composited() const {
-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-    return loader_ && loader_ == ZanInvarLoader::RemoteIfLoaded();
-#else
-    return false;
-#endif
-  }
-
   ZanInvarSplitHeader* Sibling() const {
     for (ZanInvarSplitHeader* h : LiveHeaders()) {
       if (h != this && h->browser() == browser() && h->mounted() &&
@@ -403,14 +471,8 @@ class ZanInvarSplitHeader final
   uint64_t Key() const { return reinterpret_cast<uint64_t>(this); }
 
   bool Mount() {
-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-    loader_ = ZanInvarLoader::ForSurface(kKind);
-#else
-    loader_ = ZanInvarLoader::Get();
-#endif
-    if (!loader_->EnsureLoaded() || !loader_->attach_ex() ||
-        !UseNativeSplitHeader(loader_->capabilities(), IsShellEnabled(), true))
-      return false;
+    loader_ = LoaderThatDraws(on_peek());
+    if (!loader_) return false;
     static constexpr ZanInvarHostVtable kHost = {sizeof(ZanInvarHostVtable), 0, &Invoke, nullptr, nullptr};
     const auto attach = [&] {
       return loader_->attach_ex()(kKind, sizeof(kKind) - 1, /*clear_bg=*/1, 0, &kHost, this);
@@ -439,7 +501,8 @@ class ZanInvarSplitHeader final
     }
 #endif
     SetTopCorners(top_radii_);
-    stand_in_->SetVisible(!composited());
+    // (Peek's card shows before the header's first frame)
+    stand_in_->SetVisible(!composited() || on_peek());
     return true;
   }
 
@@ -473,9 +536,10 @@ class ZanInvarSplitHeader final
 #endif
 
   void Push() {
-    if (!mounted() || !browser_ || !GetWidget()) return;
-    base::DictValue snap;
     content::WebContents* wc = web_contents_.get();
+    // (first with the page's color, bound after the mount: else drawn without, it fades to it)
+    if (!mounted() || !browser_ || !GetWidget() || web_contents() != wc) return;
+    base::DictValue snap;
     GURL url = (wc && !IsEmptyPlaceholderTab(wc)) ? wc->GetVisibleURL() : GURL();
     std::string title = wc ? base::UTF16ToUTF8(wc->GetTitle()) : std::string();
     bool can_back = wc && wc->GetController().CanGoBack();
@@ -499,7 +563,7 @@ class ZanInvarSplitHeader final
       can_forward = merged.can_go_forward;
       loading = merged.is_loading;
     }
-    if (drm) {
+    if (drm && !on_peek()) {  // (its card is the sidebar's, for a tab)
       snap.Set("drm", BuildDrmSnapshotDict(drm->snapshot()));
     }
     snap.Set("url", url.spec());
@@ -512,7 +576,11 @@ class ZanInvarSplitHeader final
     snap.Set("active", is_active_);
     snap.Set("darkMode", dark_mode_);
     snap.Set("isPrivate", is_private_);
-    snap.Set("paneDragV1", true);
+    snap.Set("paneDragV1", !on_peek());
+    if (on_peek()) {
+      snap.Set("peek", true);
+      snap.Set("canSplit", can_split_);
+    }
     snap.Set("cornerRadius", static_cast<double>(
         top_radii_.upper_left() > 0.0f ? top_radii_.upper_left() : 8.0f));
     if (sampled_bg_.has_value()) {
@@ -525,11 +593,8 @@ class ZanInvarSplitHeader final
           snap.Set("tabId", static_cast<int>(tab->GetHandle().raw_value()));
       }
     }
-    const SkColor stand_in_color = sampled_bg_.has_value()
-        ? (0xFF000000u | *sampled_bg_)
-        : SplitHeaderGround(is_active_, dark_mode_, is_private_);
     stand_in_->layer()->AsSolidColor()->SetColor(
-        SkColor4f::FromColor(stand_in_color));
+        SkColor4f::FromColor(ground()));
     auto json = base::WriteJson(snap);
     if (!json || *json == last_) return;
     last_ = *json;
@@ -569,16 +634,18 @@ class ZanInvarSplitHeader final
     auto* model = browser_ ? browser_->GetTabStripModel() : nullptr;
     content::WebContents* wc = web_contents_.get();
     if (!model || !wc || !IsDrawn() || !args) return false;
+    // (Peek's page is in no tab)
     const int idx = model->GetIndexOfWebContents(wc);
-    if (idx == TabStripModel::kNoTab) return false;
+    if (idx == TabStripModel::kNoTab && !on_peek()) return false;
     const SplitHeaderAnchor r{args->FindInt("x").value_or(-1), args->FindInt("y").value_or(-1),
                               args->FindInt("w").value_or(-1), args->FindInt("h").value_or(-1)};
     const auto intent = SplitHeaderRoute(method, args->size(), r, width());
     if (!intent) return false;
+    if (on_peek() && takes_.Run(*intent)) return true;  // (this may be gone)
     auto weak = weak_.GetWeakPtr();
     auto restore_active_focus = [&] {
 #if BUILDFLAG(IS_WIN)
-      if (weak && sidebar_) {
+      if (weak && sidebar_ && !on_peek()) {
         sidebar_->RestoreWinFocusAfterChromeAction();
       }
 #endif
@@ -646,6 +713,8 @@ class ZanInvarSplitHeader final
       case SplitHeaderIntent::kEndPaneDrag:
       case SplitHeaderIntent::kCancelPaneDrag:
         return true;  // (over already: above)
+      case SplitHeaderIntent::kOpenAsTab:
+        return false;  // (Peek's: above)
       case SplitHeaderIntent::kSplit:
         if (!sidebar_) return false;
         if (model->active_index() != idx) model->ActivateTabAt(idx);
@@ -686,11 +755,22 @@ class ZanInvarSplitHeader final
     DetachRwhObserver();
     CancelSampling();
     sampled_bg_.reset();
+    GuessGround();
     Observe(wc);
     RebindRwhObserver();
     if (wc && mounted() && GetVisible()) {
       ScheduleSample(kSplitHeaderThemeSampleMs);
     }
+  }
+
+  // Peek opens with a page never drawn: what the page says of its background,
+  // till a picture of it can be sampled.
+  bool GuessGround() {
+    if (!on_peek() || !web_contents_ || (sampled_bg_ && !guessed_)) return false;
+    const std::optional<SkColor> color = web_contents_->GetBackgroundColor();
+    guessed_ = color && SkColorGetA(*color) == SK_AlphaOPAQUE;
+    if (guessed_) sampled_bg_ = *color & 0xFFFFFFu;
+    return guessed_;
   }
 
   void DetachRwhObserver() {
@@ -799,6 +879,7 @@ class ZanInvarSplitHeader final
             std::span<const uint32_t>(pixels.data(), count));
         if (color.has_value() && ShouldAcceptSampledColor(sampled_bg_, *color)) {
           sampled_bg_ = *color;
+          guessed_ = false;
           Push();
         }
       }
@@ -827,12 +908,18 @@ class ZanInvarSplitHeader final
   base::TimeTicks last_sample_time_;
   base::OneShotTimer sample_timer_;
   std::optional<uint32_t> sampled_bg_;
+  bool guessed_ = false;  // `sampled_bg_`, by GuessGround()
   gfx::Size last_layout_size_;
   gfx::RoundedCornersF top_radii_;
   // The pane drag this header's grip began, and whether its pane is part of one.
   std::unique_ptr<ZanPaneDrag> drag_;
   bool carried_ = false;
   int drag_tab_id_ = -1;
+  // On the Peek card: what sees its buttons first, and what it is drawn as.
+  base::RepeatingCallback<bool(SplitHeaderIntent)> takes_;
+  bool can_split_ = true;
+  bool at_rest_ = true;
+  bool aside_ = false;
   std::string last_;
   base::WeakPtrFactory<ZanInvarSplitHeader> weak_{this};
 };
@@ -848,6 +935,15 @@ const ZanInvarSplitHeader* FindConst(const views::View* c) {
   return nullptr;
 }
 ZanInvarSplitHeader* Find(views::View* c) { return const_cast<ZanInvarSplitHeader*>(FindConst(c)); }
+
+const ZanInvarSplitHeader* PaneHeader(BrowserWindowInterface* browser, const content::WebContents* wc) {
+  for (const ZanInvarSplitHeader* h : LiveHeaders()) {
+    if (wc && h->page() == wc && h->browser() == browser && !h->on_peek() && h->parent()) return h;
+  }
+  return nullptr;
+}
+const ZanInvarSplitHeader* AsPeek(const views::View* v) { return static_cast<const ZanInvarSplitHeader*>(v); }
+ZanInvarSplitHeader* AsPeek(views::View* v) { return static_cast<ZanInvarSplitHeader*>(v); }
 
 }  // namespace
 
@@ -884,6 +980,31 @@ void AnswerPaneDrag(BrowserWindowInterface* browser, pane_drag::Answer answer) {
     // (activating a tab may change the headers: stop at the one that answers)
     if (h->browser() == browser && h->AnswerPaneDrag(answer)) return;
   }
+}
+
+bool CanDrawPeekHeader() { return ZanInvarSplitHeader::LoaderThatDraws(/*on_peek=*/true); }
+std::unique_ptr<views::View> CreatePeekHeader(
+    BrowserWindowInterface* browser, base::RepeatingCallback<bool(SplitHeaderIntent)> takes) {
+  auto header = std::make_unique<ZanInvarSplitHeader>(browser);
+  header->BecomePeek(std::move(takes));
+  return header;
+}
+int UpdatePeekHeader(views::View* header, content::WebContents* wc, bool can_split) {
+  AsPeek(header)->UpdatePeek(wc, can_split);
+  return AsPeek(header)->mounted() ? kSplitHeaderHeight : 0;
+}
+void SetPeekHeaderCorners(views::View* header, float radius) {
+  AsPeek(header)->SetTopCorners(gfx::RoundedCornersF(radius, radius, 0, 0));
+}
+void SetPeekHeaderAtRest(views::View* header, bool at_rest) { AsPeek(header)->SetAtRest(at_rest); }
+void SetPeekHeaderAside(views::View* header, bool aside) { AsPeek(header)->SetAside(aside); }
+bool PeekHeaderTakesViews(const views::View* header) { return AsPeek(header)->composited(); }
+bool PeekHeaderPresented(const views::View* header) { return AsPeek(header)->presented(); }
+SkColor PeekHeaderGround(const views::View* header) { return AsPeek(header)->ground(); }
+
+gfx::Rect SplitPaneBoundsInScreen(BrowserWindowInterface* browser, const content::WebContents* wc) {
+  const ZanInvarSplitHeader* h = PaneHeader(browser, wc);
+  return h && h->mounted() && h->GetVisible() ? h->parent()->GetBoundsInScreen() : gfx::Rect();
 }
 
 }  // namespace zan

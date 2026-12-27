@@ -25,6 +25,7 @@ int main() {
   assert(SplitHeaderRoute("copyUrl", 0, empty, 500) == kCopy);
   assert(SplitHeaderRoute("toggleSplitView", 0, empty, 500) == kSplit);
   assert(SplitHeaderRoute("closePane", 0, empty, 500) == kClose);
+  assert(SplitHeaderRoute("openAsTab", 0, empty, 500) == kOpenAsTab);
   assert(!SplitHeaderRoute("unknown", 0, empty, 500).has_value());
   assert(!SplitHeaderRoute("closePane", 1, empty, 500).has_value());
 
@@ -56,5 +57,17 @@ int main() {
   assert(!SplitHeaderRoute("focusAddressBar", 4, SplitHeaderAnchor{10, 10, 20, 25},
                            500)
               .has_value());
+
+  // Peek's address field: centered, clear of the buttons, or none at all.
+  for (int width = 0; width <= 2000; ++width) {
+    const PeekField f = PlacePeekField(width);
+    if (f.w == 0) {
+      assert(width < 272);
+      continue;
+    }
+    assert(f.x >= 96 && f.x + f.w <= width - 96 && f.w >= 80 && f.w <= 560);
+    assert(f.x - (width - f.x - f.w) <= 0 && f.x - (width - f.x - f.w) >= -1);
+    assert(f.y >= 0 && f.y + f.h < kSplitHeaderHeight);
+  }
   return 0;
 }

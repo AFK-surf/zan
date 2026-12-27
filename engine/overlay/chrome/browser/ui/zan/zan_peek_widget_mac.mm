@@ -6,6 +6,7 @@
 #import "ui/base/cocoa/default_command_dispatcher_delegate.h"
 #include "ui/events/event_constants.h"
 #include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/native_ui_types.h"
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/widget/widget.h"
@@ -78,6 +79,10 @@
              ui::Accelerator(code, mods)))) {
       return ui::PerformKeyEquivalentResult::kHandled;
     }
+    if (code == ui::VKEY_ESCAPE) {
+      // The input method's: a key down here, never the browser window's Stop.
+      return ui::PerformKeyEquivalentResult::kPassToMainMenu;
+    }
   }
   return [super prePerformKeyEquivalent:event window:window];
 }
@@ -100,6 +105,37 @@ void InstallPeekMacCommands(views::Widget* widget) {
   mac_window.ignoresMouseEvents = NO;
   static ZanPeekCommands* commands = [[ZanPeekCommands alloc] init];
   [mac_window setCommandDispatcherDelegate:commands];
+}
+
+// INFRA-WORKAROUND(invar): a remote surface takes the mouse in all of its native
+// view; goes once a surface can leave a part of itself to the views under it.
+// The header's native view lies over all of the window's views, and would take
+// the mouse from the address field drawn on top of it. A plain view above it
+// takes nothing: the event goes on to the window's own view, which knows its
+// views.
+void ShieldPeekField(views::Widget* widget, const gfx::Rect& field) {
+  static NSString* const kShield = @"ZanPeekFieldShield";
+  NSView* content =
+      widget ? widget->GetNativeWindow().GetNativeNSWindow().contentView : nil;
+  NSView* shield = nil;
+  for (NSView* view in content.subviews) {
+    if ([view.identifier isEqualToString:kShield]) {
+      shield = view;
+    }
+  }
+  if (field.IsEmpty() || !content) {
+    [shield removeFromSuperview];
+    return;
+  }
+  if (!shield) {
+    shield = [[NSView alloc] initWithFrame:NSZeroRect];
+    shield.identifier = kShield;
+  }
+  shield.frame = NSMakeRect(
+      field.x(),
+      content.flipped ? field.y() : NSHeight(content.bounds) - field.bottom(),
+      field.width(), field.height());
+  [content addSubview:shield positioned:NSWindowAbove relativeTo:nil];
 }
 
 }  // namespace zan
