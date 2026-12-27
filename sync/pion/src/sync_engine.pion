@@ -920,11 +920,26 @@ pub fn run_delete_remote(w : World, cfg : SyncCliConfig) -> Result[String, Strin
   with_sync_lock(w, cfg, fn() { run_delete_remote_locked(w, cfg) })
 }
 
+fn fail_account_changed(w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc) -> String {
+  let msg = "Account changed — please confirm deleting cloud data again"
+  let now = clock_now_ms(w)
+  let retry = if st.next_retry_ms > now { st.next_retry_ms } else { 0L }
+  let email = match st.account_email {
+    Some(e) if e.length() > 0 => Some(e)
+    _ => None
+  }
+  let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Error, msg, email, retry)
+  msg
+}
+
 fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   if !cfg.confirm { return Err("delete-remote requires --confirm") }
   let _ = zan_sync_core::validate_endpoint_url(cfg.api_base)?
   reconcile_pending_switch(w, cfg)?
   let mut st = load_or_init_state(w, cfg, false)?
+  if cfg.expected_email is Some(exp) && st.account_email is Some(se) && !emails_equal_ci(se, exp) {
+    return Err(fail_account_changed(w, cfg, st))
+  }
   check_retry_window(w, cfg, st, st.account_email)?
   let raw_tok = match read_keyring_tokens(w, cfg) {
     Ok(Some(s)) => s
@@ -944,6 +959,15 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
   let inbox_exists = stat_file_exists(w, inbox_path)?
   let sess = SyncSession::{ w, cfg, tokens, refreshed_once: refreshed, retry: dal::RetryPolicy::default() }
   st = verify_account_binding(sess, st, inbox_exists)?
+  if cfg.expected_email is Some(exp) {
+    let live_email = try_drive(sess, st, fetch_about_email_via_drive(sess))?
+    if live_email.length() == 0 || !emails_equal_ci(live_email, exp) {
+      return Err(fail_account_changed(w, cfg, st))
+    }
+    if st.account_email is Some(se) && !emails_equal_ci(se, exp) {
+      return Err(fail_account_changed(w, cfg, st))
+    }
+  }
 
   let listed = try_drive(sess, st, list_all(sess, "v1"))?
   for it in listed {
