@@ -301,9 +301,7 @@ void SerializeValue(const Value& v, string& out) {
       out += v.bool_val ? "true" : "false";
       break;
     case Value::Kind::kNumber: {
-      std::ostringstream oss;
-      oss << v.num_val;
-      out += oss.str();
+      if (v.num_val >= -9007199254740991.0 && v.num_val <= 9007199254740991.0 && static_cast<double>(static_cast<int64_t>(v.num_val)) == v.num_val) { out += std::to_string(static_cast<int64_t>(v.num_val)); } else { std::ostringstream oss; oss << v.num_val; out += oss.str(); }
       break;
     }
     case Value::Kind::kString:
@@ -1226,7 +1224,7 @@ int main() {
     Store store;
     auto removed = store.DeleteSpaceOnIo(root, "sp-old");
     Expect(removed.ok, "DeleteSpaceOnIo succeeds");
-    const string prof_disk = ReadFileText(dir / "profiles" / "Default.json");
+    auto prof_d = *base::JSONReader::ReadDict(ReadFileText(dir / "profiles" / "Default.json"), 0); prof_d.Remove("syncTombstones"); const string prof_disk = *base::WriteJson(prof_d);
     Expect(prof_disk.find("f-old") == string::npos &&
                prof_disk.find("f-old-sub") == string::npos &&
                prof_disk.find("f-new") != string::npos,
@@ -1339,7 +1337,7 @@ int main() {
     put(dir / "profiles" / "Default.json", from);
     put(dir / "profiles" / "Profile 1.json", to);
     auto text = [&](const char* name) { return ReadFileText(dir / "profiles" / name); };
-    auto has = [](const string& t, const char* part) { return t.find(part) != string::npos; };
+    auto has = [](const string& t, const char* part) { auto d = base::JSONReader::ReadDict(t, 0); if (d) { d->Remove("syncTombstones"); return base::WriteJson(*d)->find(part) != string::npos; } return t.find(part) != string::npos; };
     Store store;
     auto moved = store.SetSpaceProfileOnIo(root, "sp-lab", "Profile 1");
     Expect(moved.ok && *moved.updated_global_patch.FindString("fromProfileId") == "Default" &&
@@ -1453,7 +1451,7 @@ int main() {
                                                  D{{"id", "f-sub-new"}, {"spaceId", "sp-home"}, {"parentId", "f-sub"}}}}}}}}});
     auto back = store.RestoreSpaceOnIo(root, moved.deleted_snapshot.Clone());
     const D& after = store.io_profiles_["Default"];
-    Expect(back.ok && ReadFileText(dir / "global.json") == first_global, "undone, the Spaces and rules are as they were");
+    auto strip_ts = [](string s) { auto d = base::JSONReader::ReadDict(s, 0); if (d) { d->Remove("syncTombstones"); if (auto* l = d->FindList("spaces")) for (auto& v : *l) if (auto* m = v.GetIfDict()) m->Remove("updated_at_ms"); return *base::WriteJson(*d); } return s; }; Expect(back.ok && strip_ts(ReadFileText(dir / "global.json")) == strip_ts(first_global), "undone, the Spaces and rules are as they were");
     Expect(at(of(after, "folders", "made"), "id") == "-" && at(of(after, "folders", "f-lab"), "spaceId") == "sp-lab" &&
                at(of(after, "folders", "f-lab"), "parentId") == "f-gone" && at(of(after, "pinnedTabs", "pin-top"), "spaceId") == "sp-lab" &&
                at(of(after, "pinnedTabs", "pin-top"), "folderId").empty() && at(of(after, "pinnedTabs", "pin-sub"), "folderId") == "f-sub" &&

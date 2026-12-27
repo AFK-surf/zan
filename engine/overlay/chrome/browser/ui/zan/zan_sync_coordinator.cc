@@ -112,6 +112,9 @@ ZanSyncCoordinator::ZanSyncCoordinator(Profile* profile)
 
 ZanSyncCoordinator::~ZanSyncCoordinator() {
   shutting_down_ = true;
+  if (active_op_cancel_) {
+    active_op_cancel_->store(true, std::memory_order_release);
+  }
   timer_.Stop();
   if (active_pref_write_done_) {
     std::move(active_pref_write_done_).Run(false, "sync_unavailable");
@@ -728,6 +731,9 @@ void ZanSyncCoordinator::OnOutboxStoreRead(
     if (const base::ListValue* spaces = global->FindList("spaces")) {
       input.spaces = spaces->Clone();
     }
+    if (const base::DictValue* gt = global->FindDict("syncTombstones")) {
+      input.global_tombstones = gt->Clone();
+    }
   }
   if (const base::DictValue* own = state.FindDict("profile")) {
     if (const base::ListValue* v = own->FindList("favorites")) {
@@ -744,6 +750,9 @@ void ZanSyncCoordinator::OnOutboxStoreRead(
     }
     if (const base::ListValue* v = own->FindList("boosts")) {
       input.boosts = v->Clone();
+    }
+    if (const base::DictValue* pt = own->FindDict("syncTombstones")) {
+      input.profile_tombstones = pt->Clone();
     }
   }
   std::string outbox = BuildSyncOutboxJson(input);

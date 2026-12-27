@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -926,6 +927,29 @@ inline int TimeoutSecondsForSyncCommand(std::string_view subcommand) {
   if (subcommand == "login") return 180;
   if (subcommand == "sync") return 120;
   return 30;
+}
+
+// ASCII whitespace trim + lowercase (does not trim control chars like `\x01`).
+inline std::string NormalizeSyncBoostHost(std::string_view s) {
+  std::string out(sync_policy_detail::TrimAsciiWhitespace(s));
+  for (char& c : out) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  return out;
+}
+
+// Shared effective order: keep explicit values iff all present & strictly increasing; else 0..n-1.
+inline std::vector<int64_t> ComputeSyncEffectiveOrderIndices(
+    const std::vector<std::optional<int64_t>>& explicit_orders) {
+  bool inc = true;
+  int64_t prev = 0;
+  for (size_t i = 0; i < explicit_orders.size(); ++i) {
+    if (!explicit_orders[i] || (i > 0 && *explicit_orders[i] <= prev)) { inc = false; break; }
+    prev = *explicit_orders[i];
+  }
+  std::vector<int64_t> out;
+  out.reserve(explicit_orders.size());
+  for (size_t i = 0; i < explicit_orders.size(); ++i)
+    out.push_back(inc ? *explicit_orders[i] : static_cast<int64_t>(i));
+  return out;
 }
 
 }  // namespace zan
