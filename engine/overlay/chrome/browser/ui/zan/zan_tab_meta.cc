@@ -301,6 +301,67 @@ bool PushPreEncodedFaviconPngIfChanged(const std::string& scope,
   return true;
 }
 
+bool PushEphemeralSiteIconPngIfChanged(const std::string& scope,
+                                       const std::string& raw_key,
+                                       std::span<const uint8_t> png_bytes,
+                                       bool overwrite_existing) {
+  const std::string cache_key = MakeScopedFaviconKey(scope, raw_key);
+  if (cache_key.empty() || png_bytes.size() < 8u ||
+      png_bytes.size() > kMaxFaviconPushPngBytes) {
+    return false;
+  }
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+  ZanInvarLoader* remote = ZanInvarLoader::RemoteIfLoaded();
+#else
+  ZanInvarLoader* remote = nullptr;
+#endif
+  if ((!loader->is_loaded() || !loader->put_site_icon()) &&
+      (!remote || !remote->put_site_icon())) {
+    return false;
+  }
+  auto& cache = GetFaviconPushCache();
+  const std::string hash_hex = ComputeFaviconHash64Hex(png_bytes);
+  if (!cache.pushed.RecordAndShouldPush(cache_key, hash_hex, overwrite_existing,
+                                        /*pixel_area=*/0u)) {
+    return false;
+  }
+  for (auto* target : {loader, remote}) {
+    if (!target || !target->is_loaded() || !target->put_site_icon()) {
+      continue;
+    }
+    target->put_site_icon()(cache_key.data(),
+                            static_cast<uint32_t>(cache_key.size()),
+                            hash_hex.data(),
+                            static_cast<uint32_t>(hash_hex.size()),
+                            png_bytes.data(),
+                            static_cast<uint32_t>(png_bytes.size()));
+  }
+  return true;
+}
+
+void EraseSiteIcon(const std::string& scope, const std::string& raw_key) {
+  const std::string cache_key = MakeScopedFaviconKey(scope, raw_key);
+  if (cache_key.empty()) {
+    return;
+  }
+  GetFaviconPushCache().pushed.Erase(cache_key);
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+  ZanInvarLoader* remote = ZanInvarLoader::RemoteIfLoaded();
+#else
+  ZanInvarLoader* remote = nullptr;
+#endif
+  for (auto* target : {loader, remote}) {
+    if (!target || !target->is_loaded() || !target->put_site_icon()) {
+      continue;
+    }
+    target->put_site_icon()(cache_key.data(),
+                            static_cast<uint32_t>(cache_key.size()), "", 0u,
+                            nullptr, 0u);
+  }
+}
+
 bool SyncFaviconForWebContents(content::WebContents* wc, const std::string& scope, base::OnceClosure on_async_pushed) {
   if (!wc) return false;
   auto* driver = favicon::ContentFaviconDriver::FromWebContents(wc);

@@ -478,7 +478,7 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
     let send = fn(method : String) { let id = it().id; if id > 0L { (store.invoke)(method, "{\"id\":\{id}}") } }
     // (a held one's buttons: beside its reason at the width the Library opens to; in less, over it as the row is lit)
     let narrow = fn() { size() == 0 }
-    zan_lib_row(host, store, key_by, lit, fn() { it().filename + ", " + line() }, act, fn(b) { zan_dl_tile(b, it, size=ZAN_LIB_TILE) }, fn() { it().filename }, line,
+    zan_lib_row(host, store, key_by, lit, fn() { it().filename + ", " + line() }, act, fn(b) { zan_dl_tile(b, it, size=ZAN_LIB_TILE, scope_by=fn() { store.favicon_scope.get() }, window_id_by=fn() { store.snapshot.get().window_id }) }, fn() { it().filename }, line,
       h=ZAN_LIB_DL_ROW_H, acts_w=fn() { (zan_dl_acts_w(it()) - 8.0).max(0.0) }, by_name=true, aside_w=fn() { if it().held() { zan_dl_hold_w(it(), narrow()) } else { 0.0 } }, aside_rests=fn() { size() == 2 }, tips=tips,
       acts=fn(a) {
         a.pick(fn() { if it().hold == "" { it().state } else { "" } }, at_once=true, fn(acts : view::View, state : String) -> Unit {

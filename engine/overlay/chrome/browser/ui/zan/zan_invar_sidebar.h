@@ -77,6 +77,7 @@ enum class ToolbarIntent;
 class ZanArcImport;
 class ZanBoostManager;
 class ZanDownloadObserver;
+class ZanDownloadThumbnailer;
 enum class DrmFallbackReason;
 enum class DrmHostShortcut;
 class ZanDownloadFlightWidget;
@@ -1062,6 +1063,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::unique_ptr<ZanOmniboxSession> omnibox_session_;
   std::unique_ptr<ZanExtensionsBridge> extensions_bridge_;
   std::unique_ptr<ZanDownloadObserver> download_observer_;
+  std::unique_ptr<ZanDownloadThumbnailer> download_thumbnailer_;
   std::unique_ptr<ZanBoostManager> boost_manager_;
   std::unique_ptr<ZanArcImport> arc_import_;
   bool suppress_background_tab_toast_ = false;

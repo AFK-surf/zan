@@ -41,6 +41,11 @@ bool PushPreEncodedFaviconPngIfChanged(const std::string& scope,
                                        std::span<const uint8_t> png_bytes,
                                        bool overwrite_existing = false,
                                        bool persist_to_disk = false);
+bool PushEphemeralSiteIconPngIfChanged(const std::string& scope,
+                                       const std::string& raw_key,
+                                       std::span<const uint8_t> png_bytes,
+                                       bool overwrite_existing = true);
+void EraseSiteIcon(const std::string& scope, const std::string& raw_key);
 bool SyncFaviconForWebContents(
     content::WebContents* wc,
     const std::string& scope,

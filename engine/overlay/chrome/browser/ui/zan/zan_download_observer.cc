@@ -86,13 +86,17 @@ ZanDownloadItemView BuildItemView(download::DownloadItem* item, int64_t updated_
   }
   view.id = item->GetId();
   view.filename = SanitizeDownloadFilename(name_path.AsUTF8Unsafe(), kZanDownloadSnapshotMaxFilenameChars);
+  base::FilePath disk_path = item->GetTargetFilePath();
+  if (disk_path.empty()) disk_path = item->GetFullPath();
+  view.full_path = disk_path.AsUTF8Unsafe();
   view.url = item->GetURL().spec();
   view.state = MapDownloadState(item->GetState());
   view.received_bytes = item->GetReceivedBytes();
   view.total_bytes = item->GetTotalBytes();
   view.percent = ComputeDownloadItemPercent(view.state, view.received_bytes, view.total_bytes);
+  view.file_externally_removed = item->GetFileExternallyRemoved();
   view.can_open = (view.state == ZanDownloadState::kComplete &&
-                   !item->GetFileExternallyRemoved() && item->CanOpenDownload());
+                   !view.file_externally_removed && item->CanOpenDownload());
   view.is_paused = item->IsPaused();
   view.hold = DownloadHold(HoldFactsOf(item));
   if (!view.hold.empty()) {
@@ -143,8 +147,9 @@ void ZanDownloadObserver::Reset() {
   tracker_.Reset();
 }
 
-base::DictValue ZanDownloadObserver::BuildSnapshotDict() const {
-  const ZanDownloadsSnapshot snap = tracker_.Snapshot();
+base::DictValue ZanDownloadObserver::BuildSnapshotDict(
+    std::vector<ZanDownloadItemView>* items_out) const {
+  ZanDownloadsSnapshot snap = tracker_.Snapshot();
   base::DictValue out;
   out.Set("activeCount", snap.active_count);
   out.Set("aggregatePercent", snap.aggregate_percent);
@@ -169,6 +174,7 @@ base::DictValue ZanDownloadObserver::BuildSnapshotDict() const {
     items_list.Append(std::move(entry));
   }
   out.Set("items", std::move(items_list));
+  if (items_out) *items_out = std::move(snap.items);
   return out;
 }
 
