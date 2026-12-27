@@ -279,22 +279,38 @@ pub fn load_or_create_device_id(w : World, data_dir : String, prefix : String) -
   Ok(fresh)
 }
 
-///| Builds a platform-separated `MobileAuthSyncController` with zero disk IO (reads `os::environ` only).
-///| Always starts with `device_id = ""` until `persist_worker` delivers a persisted ID via
-///| `PersistEv::LoadedDeviceId`, preventing premature sync under a drifting ephemeral ID.
-pub fn create_host_sync_controller(
-  w : World,
+///| Pure resolution of a platform-separated `MobileAuthSyncController` from environment variables
+///| and build-time defaults. Runtime `os::environ` overrides always take precedence; when runtime
+///| `ZAN_IOS_OAUTH_CLIENT_ID` overrides a build-time client ID without an explicit runtime
+///| `ZAN_IOS_OAUTH_REVERSED_SCHEME`, the reversed scheme is derived from the runtime client ID
+///| instead of reusing a stale build-time scheme.
+pub fn resolve_host_sync_controller(
+  vars : Array[(String, String)],
   platform_id : Int,
+  default_ios_client_id~ : String = "",
+  default_ios_reversed_scheme~ : String = "",
+  default_android_client_id~ : String = "",
 ) -> zan_mobile_app::MobileAuthSyncController {
-  let vars = os::environ(w)
+  let def_ios_cid = zan_sync_core::trim_ws(default_ios_client_id)
+  let def_ios_scheme = zan_sync_core::trim_ws(default_ios_reversed_scheme)
+  let def_android_cid = zan_sync_core::trim_ws(default_android_client_id)
   let (platform, cfg) = if platform_id == 2 {
-    let cid = env_lookup(vars, "ZAN_ANDROID_OAUTH_CLIENT_ID")
+    let env_cid = env_lookup(vars, "ZAN_ANDROID_OAUTH_CLIENT_ID")
+    let cid = if env_cid != "" { env_cid } else { def_android_cid }
     (mobile_core::Platform::Android, mobile_core::MobileAuthConfig::android_play(cid))
   } else {
-    let cid = env_lookup(vars, "ZAN_IOS_OAUTH_CLIENT_ID")
-    let scheme_env = env_lookup(vars, "ZAN_IOS_OAUTH_REVERSED_SCHEME")
-    let scheme = if scheme_env != "" {
-      scheme_env
+    let env_cid = env_lookup(vars, "ZAN_IOS_OAUTH_CLIENT_ID")
+    let env_scheme = env_lookup(vars, "ZAN_IOS_OAUTH_REVERSED_SCHEME")
+    let cid = if env_cid != "" { env_cid } else { def_ios_cid }
+    let scheme = if env_scheme != "" {
+      env_scheme
+    } else if env_cid != "" {
+      match mobile_core::derive_ios_reversed_scheme(cid) {
+        Ok(s) => s
+        Err(_) => ""
+      }
+    } else if def_ios_scheme != "" {
+      def_ios_scheme
     } else {
       match mobile_core::derive_ios_reversed_scheme(cid) {
         Ok(s) => s
@@ -304,6 +320,25 @@ pub fn create_host_sync_controller(
     (mobile_core::Platform::IOS, mobile_core::MobileAuthConfig::ios(cid, scheme))
   }
   zan_mobile_app::MobileAuthSyncController::new(cfg, "", platform)
+}
+
+///| Builds a platform-separated `MobileAuthSyncController` with zero disk IO (reads `os::environ` only).
+///| Always starts with `device_id = ""` until `persist_worker` delivers a persisted ID via
+///| `PersistEv::LoadedDeviceId`, preventing premature sync under a drifting ephemeral ID.
+pub fn create_host_sync_controller(
+  w : World,
+  platform_id : Int,
+  default_ios_client_id~ : String = "",
+  default_ios_reversed_scheme~ : String = "",
+  default_android_client_id~ : String = "",
+) -> zan_mobile_app::MobileAuthSyncController {
+  resolve_host_sync_controller(
+    os::environ(w),
+    platform_id,
+    default_ios_client_id=default_ios_client_id,
+    default_ios_reversed_scheme=default_ios_reversed_scheme,
+    default_android_client_id=default_android_client_id,
+  )
 }
 
 ///| Generates OS CSPRNG `(state, pkce_verifier_entropy)` for iOS `ASWebAuthenticationSession` PKCE sign-in.

@@ -1194,3 +1194,82 @@ test "11. disabling Sync cancels queued RunSync and ExchangingCode with 0 HTTP, 
 
   cleanup_tmp_dir(w, dir)
 }
+
+test "12. resolve_host_sync_controller OAuth env vs build-time default precedence matrix (iOS & Android)" {
+  let empty_vars : Array[(String, String)] = []
+
+  // Cell 1: iOS empty env + empty build -> unconfigured
+  let ios_c1 = resolve_host_sync_controller(empty_vars, 1)
+  debug_assert(!ios_c1.is_auth_configured(), "cell 1: iOS empty env + empty build must be unconfigured")
+
+  // Cell 2: iOS empty env + build CID (empty build scheme) -> derives scheme & configured
+  let build_ios_cid = "12345-build.apps.googleusercontent.com"
+  let ios_c2 = resolve_host_sync_controller(empty_vars, 1, default_ios_client_id=build_ios_cid)
+  debug_assert(ios_c2.is_auth_configured(), "cell 2: iOS build CID with empty build scheme must auto-derive and configure")
+  debug_assert(ios_c2.oauth.config.client_id == build_ios_cid, "cell 2: iOS client_id matches build default")
+  debug_assert(
+    ios_c2.oauth.config.redirect_uri == "com.googleusercontent.apps.12345-build:/oauth2redirect",
+    "cell 2: iOS redirect_uri derived from build CID",
+  )
+
+  // Cell 3: iOS empty env + build CID + mismatched build scheme -> fail-closed unconfigured
+  let ios_c3 = resolve_host_sync_controller(
+    empty_vars,
+    1,
+    default_ios_client_id=build_ios_cid,
+    default_ios_reversed_scheme="com.googleusercontent.apps.99999-mismatch",
+  )
+  debug_assert(!ios_c3.is_auth_configured(), "cell 3: iOS mismatched build scheme must fail closed")
+
+  // Cell 4: iOS env CID overrides build CID (even with stale build scheme) -> derives scheme from env CID
+  let env_ios_cid = "77777-env.apps.googleusercontent.com"
+  let ios_c4 = resolve_host_sync_controller(
+    [("ZAN_IOS_OAUTH_CLIENT_ID", env_ios_cid)],
+    1,
+    default_ios_client_id=build_ios_cid,
+    default_ios_reversed_scheme="com.googleusercontent.apps.12345-build",
+  )
+  debug_assert(ios_c4.is_auth_configured(), "cell 4: iOS env CID override must ignore stale build scheme and derive matching scheme")
+  debug_assert(ios_c4.oauth.config.client_id == env_ios_cid, "cell 4: iOS client_id uses env override")
+  debug_assert(
+    ios_c4.oauth.config.redirect_uri == "com.googleusercontent.apps.77777-env:/oauth2redirect",
+    "cell 4: iOS redirect_uri derived from env CID, not stale build scheme",
+  )
+
+  // Cell 5: iOS env CID + matching env scheme -> configured
+  let ios_c5 = resolve_host_sync_controller(
+    [
+      ("ZAN_IOS_OAUTH_CLIENT_ID", env_ios_cid),
+      ("ZAN_IOS_OAUTH_REVERSED_SCHEME", "com.googleusercontent.apps.77777-env"),
+    ],
+    1,
+    default_ios_client_id=build_ios_cid,
+    default_ios_reversed_scheme="com.googleusercontent.apps.12345-build",
+  )
+  debug_assert(ios_c5.is_auth_configured(), "cell 5: iOS env CID + matching env scheme must be configured")
+  debug_assert(ios_c5.oauth.config.client_id == env_ios_cid, "cell 5: iOS client_id uses env value")
+  debug_assert(
+    ios_c5.oauth.config.redirect_uri == "com.googleusercontent.apps.77777-env:/oauth2redirect",
+    "cell 5: iOS redirect_uri uses matching env scheme",
+  )
+
+  // Cell 6: Android empty env + empty build -> unconfigured
+  let and_c6 = resolve_host_sync_controller(empty_vars, 2)
+  debug_assert(!and_c6.is_auth_configured(), "cell 6: Android empty env + empty build must be unconfigured")
+
+  // Cell 7: Android empty env + build CID -> configured with build value
+  let build_and_cid = "12345-android-build.apps.googleusercontent.com"
+  let and_c7 = resolve_host_sync_controller(empty_vars, 2, default_android_client_id=build_and_cid)
+  debug_assert(and_c7.is_auth_configured(), "cell 7: Android build CID must be configured")
+  debug_assert(and_c7.oauth.config.client_id == build_and_cid, "cell 7: Android client_id matches build default")
+
+  // Cell 8: Android env CID overrides build CID -> configured with env value
+  let env_and_cid = "77777-android-env.apps.googleusercontent.com"
+  let and_c8 = resolve_host_sync_controller(
+    [("ZAN_ANDROID_OAUTH_CLIENT_ID", env_and_cid)],
+    2,
+    default_android_client_id=build_and_cid,
+  )
+  debug_assert(and_c8.is_auth_configured(), "cell 8: Android env CID override must be configured")
+  debug_assert(and_c8.oauth.config.client_id == env_and_cid, "cell 8: Android client_id uses env override")
+}
