@@ -470,3 +470,73 @@ test "strict_schema_rejects_mistyped_known_fields_while_preserving_absent_and_nu
   assert(append_jsonl_visits("{\"url\":\"https://a\",\"visited_at_ms\":10}\n".to_bytes(), [v_ok]).is_err(), "missing visit_id LF visit line must error")
   assert(append_jsonl_visits("{\"url\":\"https://a\",\"visit_id\":\"v1\",\"visited_at_ms\":\"10\"}\n".to_bytes(), [v_ok]).is_err(), "mistyped LF visit line must error")
 }
+
+test "consecutive_failures_status_and_state_codec_and_cap" {
+  let def_st = default_sync_status("dev-1")
+  assert(def_st.consecutive_failures == 0, "default status consecutive_failures == 0")
+  let def_doc = empty_sync_state_doc("dev-1")
+  assert(def_doc.consecutive_failures == 0, "default state consecutive_failures == 0")
+
+  // Backwards-compatible default 0 when field is absent
+  let st_missing = ok_or_fail(parse_status("{\"state\":\"synced\",\"message\":\"Synced\"}"), "status missing consecutive_failures")
+  assert(st_missing.consecutive_failures == 0, "absent status consecutive_failures defaults to 0")
+  let doc_missing = ok_or_fail(parse_sync_state_doc("{\"device_id\":\"dev-1\"}"), "state missing consecutive_failures")
+  assert(doc_missing.consecutive_failures == 0, "absent state consecutive_failures defaults to 0")
+
+  // Round-trip non-zero values
+  let st_two = SyncStatus::{ ..def_st, state: SyncState::Error, message: status_message_error(), consecutive_failures: 2 }
+  let st_two_json = stringify_status(st_two)
+  assert(st_two_json.contains("\"consecutive_failures\":2"), "status json includes consecutive_failures")
+  let st_two_rt = ok_or_fail(parse_status(st_two_json), "status roundtrip 2")
+  assert(st_two_rt.consecutive_failures == 2, "status roundtrip preserves 2")
+
+  let st_reauth = SyncStatus::{ ..def_st, state: SyncState::PausedReauth, message: status_message_paused_reauth(), consecutive_failures: 2 }
+  let st_reauth_rt = ok_or_fail(parse_status(stringify_status(st_reauth)), "paused_reauth roundtrip")
+  assert(st_reauth_rt.state == SyncState::PausedReauth && st_reauth_rt.consecutive_failures == 2, "paused_reauth preserves state and count")
+
+  let doc_two = SyncStateDoc::{ ..def_doc, consecutive_failures: 2 }
+  let doc_two_json = json::stringify(sync_state_doc_to_json(doc_two))
+  assert(doc_two_json.contains("\"consecutive_failures\":2"), "state json includes consecutive_failures")
+  let doc_two_rt = ok_or_fail(parse_sync_state_doc(doc_two_json), "state roundtrip 2")
+  assert(doc_two_rt.consecutive_failures == 2, "state roundtrip preserves 2")
+
+  // Strict rejection of negative, mistyped, or null consecutive_failures
+  assert(parse_status("{\"consecutive_failures\":-1}").is_err(), "status negative consecutive_failures must fail")
+  assert(parse_status("{\"consecutive_failures\":\"2\"}").is_err(), "status string consecutive_failures must fail")
+  assert(parse_status("{\"consecutive_failures\":null}").is_err(), "status null consecutive_failures must fail")
+  assert(parse_status("{\"consecutive_failures\":true}").is_err(), "status bool consecutive_failures must fail")
+  assert(parse_sync_state_doc("{\"consecutive_failures\":-1}").is_err(), "state negative consecutive_failures must fail")
+  assert(parse_sync_state_doc("{\"consecutive_failures\":\"2\"}").is_err(), "state string consecutive_failures must fail")
+  assert(parse_sync_state_doc("{\"consecutive_failures\":null}").is_err(), "state null consecutive_failures must fail")
+  assert(parse_sync_state_doc("{\"consecutive_failures\":false}").is_err(), "state bool consecutive_failures must fail")
+
+  // Increment helper and cap
+  assert(next_consecutive_failures(0) == 1, "0 -> 1")
+  assert(next_consecutive_failures(1) == 2, "1 -> 2")
+  assert(next_consecutive_failures(-5) == 1, "negative -> 1")
+  assert(next_consecutive_failures(MAX_CONSECUTIVE_FAILURES) == MAX_CONSECUTIVE_FAILURES, "capped at MAX_CONSECUTIVE_FAILURES")
+  assert(next_consecutive_failures(MAX_CONSECUTIVE_FAILURES - 1) == MAX_CONSECUTIVE_FAILURES, "reaches cap cleanly")
+}
+
+test "parse_lww_entry_rejects_blank_id_and_handles_updated_at_ms" {
+  // Reject whitespace-only ids across all LWW collections
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"   \",\"updated_at_ms\":10}]}").is_err(), "whitespace-only id must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"\\t\\n\",\"updated_at_ms\":10}]}").is_err(), "tab/newline-only id must fail")
+  assert(parse_bookmarks_doc("{\"bookmarks\":[{\"id\":\" \",\"updated_at_ms\":10}]}").is_err(), "bookmark blank id must fail")
+  assert(parse_extensions_doc("{\"extensions\":[{\"id\":\"\\t\",\"updated_at_ms\":10}]}").is_err(), "extension blank id must fail")
+
+  // Legacy entries missing updated_at_ms default to 0L for upgrade self-healing
+  let sp_legacy = ok_or_fail(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"name\":\"Legacy\"}]}"), "legacy space missing updated_at_ms")
+  assert(sp_legacy.spaces.length() == 1 && sp_legacy.spaces[0].updated_at_ms == 0L, "missing space updated_at_ms defaults to 0L")
+  let bm_legacy = ok_or_fail(parse_bookmarks_doc("{\"bookmarks\":[{\"id\":\"bm1\",\"url\":\"https://zan.bz\"}]}"), "legacy bookmark missing updated_at_ms")
+  assert(bm_legacy.bookmarks.length() == 1 && bm_legacy.bookmarks[0].updated_at_ms == 0L, "missing bookmark updated_at_ms defaults to 0L")
+  let ex_legacy = ok_or_fail(parse_extensions_doc("{\"extensions\":[{\"id\":\"ext1\",\"enabled\":true}]}"), "legacy extension missing updated_at_ms")
+  assert(ex_legacy.extensions.length() == 1 && ex_legacy.extensions[0].updated_at_ms == 0L, "missing extension updated_at_ms defaults to 0L")
+
+  // Explicit null or mistyped updated_at_ms still rejected
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":null}]}").is_err(), "null updated_at_ms must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":\"10\"}]}").is_err(), "string updated_at_ms must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":true}]}").is_err(), "bool updated_at_ms must fail")
+  assert(parse_bookmarks_doc("{\"bookmarks\":[{\"id\":\"bm1\",\"updated_at_ms\":null}]}").is_err(), "bookmark null updated_at_ms must fail")
+  assert(parse_extensions_doc("{\"extensions\":[{\"id\":\"ext1\",\"updated_at_ms\":false}]}").is_err(), "extension bool updated_at_ms must fail")
+}

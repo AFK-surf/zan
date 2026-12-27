@@ -244,9 +244,10 @@ pub struct LwwEntry { pub id : String; pub updated_at_ms : Int64; pub deleted_at
 pub fn parse_lww_entry_value(jval : json::JsonValue, strip_ext_secrets : Bool = false) -> Result[LwwEntry, String] {
   let fields = as_obj(jval, "LWW entry")?
   let id = match opt_str(fields, "id", "LWW entry")? {
-    Some(s) if s.length() > 0 => s
+    Some(s) if trim_ws(s).length() > 0 => s
     _ => return Err("LWW entry missing id")
   }
+  let updated_at_ms = opt_i64(fields, "updated_at_ms", "LWW entry")?.unwrap_or(0L)
   let kept : Array[json::JsonField] = []
   for f in fields {
     if strip_ext_secrets {
@@ -259,7 +260,7 @@ pub fn parse_lww_entry_value(jval : json::JsonValue, strip_ext_secrets : Bool = 
   }
   Ok(LwwEntry::{
     id,
-    updated_at_ms: opt_i64(fields, "updated_at_ms", "LWW entry")?.unwrap_or(0L),
+    updated_at_ms,
     deleted_at_ms: opt_null_i64(fields, "deleted_at_ms", "LWW entry")?,
     raw_fields: kept,
   })
@@ -497,12 +498,14 @@ pub struct SyncStateDoc {
   pub last_sync_ms : Int64
   pub content_hashes : Map[String, String]
   pub next_retry_ms : Int64
+  pub consecutive_failures : Int
 }
 
 pub fn empty_sync_state_doc(device_id : String) -> SyncStateDoc {
   SyncStateDoc::{
     device_id, account_email: None, file_ids: Map::new(), history_cursors: Map::new(),
     history_cursor_fids: Map::new(), last_sync_ms: 0L, content_hashes: Map::new(), next_retry_ms: 0L,
+    consecutive_failures: 0,
   }
 }
 
@@ -566,6 +569,7 @@ pub fn parse_sync_state_doc(raw : String) -> Result[SyncStateDoc, String] {
     last_sync_ms: opt_i64(f, "last_sync_ms", "state.json")?.unwrap_or(0L),
     content_hashes: parse_str_map_strict(f, "content_hashes", "state.json")?,
     next_retry_ms: opt_i64(f, "next_retry_ms", "state.json")?.unwrap_or(0L),
+    consecutive_failures: parse_non_neg_int_count(f, "consecutive_failures", "state.json")?,
   })
 }
 
@@ -597,6 +601,7 @@ pub fn sync_state_doc_to_json(st : SyncStateDoc) -> json::JsonValue {
   jf_i(f, "last_sync_ms", st.last_sync_ms)
   jf_v(f, "content_hashes", str_map_json(st.content_hashes))
   jf_i(f, "next_retry_ms", st.next_retry_ms)
+  jf_i(f, "consecutive_failures", st.consecutive_failures.to_int64())
   json::JsonValue::JObj(f)
 }
 

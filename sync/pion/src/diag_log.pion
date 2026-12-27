@@ -1,0 +1,137 @@
+///| Best-effort redacted rolling diagnostic log (`<profile_sync_dir>/sync.log`).
+///| Strictly structured tokens and numeric metrics only: never records OAuth tokens,
+///| client secrets, cookies, emails, URLs, page titles, HTTP bodies, or raw error text.
+
+import "fs"
+import "proc"
+
+pub let SYNC_LOG_MAX_BYTES : Int64 = 262144L
+
+pub enum DiagOutcome {
+  Ok
+  Reauth
+  RateLimited
+  Offline
+  Error
+  Skipped
+}
+
+pub fn DiagOutcome::as_str(self : DiagOutcome) -> String {
+  match self {
+    Ok => "ok"
+    Reauth => "reauth"
+    RateLimited => "rate_limited"
+    Offline => "offline"
+    Error => "error"
+    Skipped => "skipped"
+  }
+}
+
+fn sanitize_diag_token(raw : String) -> String {
+  let bytes = raw.to_bytes()
+  if bytes.length() == 0 { return "unknown" }
+  let sb = StringBuilder::with_capacity(bytes.length())
+  let limit = if bytes.length() > 32 { 32 } else { bytes.length() }
+  for i = 0; i < limit; i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+    if ok { sb.write_byte(b.to_byte()) } else { sb.write_byte(b'_') }
+  }
+  let out = sb.to_string()
+  if out.length() == 0 { "unknown" } else { out }
+}
+
+pub fn format_diag_log_line(
+  ts_ms : Int64,
+  cmd : String,
+  stage : String,
+  outcome : DiagOutcome,
+  http : Int,
+  count : Int,
+  dur_ms : Int64,
+  failures : Int,
+) -> String {
+  let safe_ts = if ts_ms < 0L { 0L } else { ts_ms }
+  let safe_http = if http < 0 || http > 999 { 0 } else { http }
+  let safe_count = if count < 0 { 0 } else { count }
+  let safe_dur = if dur_ms < 0L { 0L } else { dur_ms }
+  let safe_fail = if failures < 0 { 0 } else { failures }
+  safe_ts.to_string() +
+  " cmd=" + sanitize_diag_token(cmd) +
+  " stage=" + sanitize_diag_token(stage) +
+  " outcome=" + outcome.as_str() +
+  " http=" + safe_http.to_string() +
+  " count=" + safe_count.to_string() +
+  " dur_ms=" + safe_dur.to_string() +
+  " failures=" + safe_fail.to_string()
+}
+
+pub fn elapsed_dur_ms(w : World, start_mono_ms : Int64) -> Int64 {
+  let d = proc::monotonic_ms(w) - start_mono_ms
+  if d < 0L { 0L } else { d }
+}
+
+fn is_safe_regular_log_meta(meta : fs::Metadata) -> Bool {
+  if !(meta.kind is fs::FileKind::File) { return false }
+  if !fs::is_windows() && (meta.mode & 63) != 0 { return false }
+  true
+}
+
+///| Best-effort append with single-backup atomic size rotation (`sync.log` -> `sync.log.1`) and `0600` mode.
+///| Guards against non-regular files (FIFOs/symlinks/dirs), loose POSIX modes (`& 0o077 != 0`),
+///| `lstat` errors, and rotation failures without ever blocking or interfering with the main sync flow.
+pub fn append_diag_log_at(w : World, log_path : String, max_bytes : Int64, line : String) -> Unit {
+  if log_path.length() == 0 || max_bytes <= 0L { return }
+  let parent = path_parent(log_path)
+  if parent.length() > 0 {
+    if ensure_dir_all(w, parent) is Err(_) { return }
+  }
+  let payload = line + "\n"
+  let add_len = payload.to_bytes().length().to_int64()
+  match fs::try_lstat(w, log_path) {
+    Err(_) => return
+    Ok(None) => ()
+    Ok(Some(meta)) => {
+      if !is_safe_regular_log_meta(meta) { return }
+      if meta.size > 0L && (meta.size >= max_bytes || meta.size + add_len > max_bytes) {
+        let backup = log_path + ".1"
+        match fs::try_lstat(w, backup) {
+          Err(_) => return
+          Ok(None) => ()
+          Ok(Some(bmeta)) => if !(bmeta.kind is fs::FileKind::File) { return }
+        }
+        // Atomic replace without pre-deleting backup; abort append if rotation fails.
+        if fs::rename(w, log_path, backup) is Err(_) { return }
+      }
+    }
+  }
+  let opts = fs::OpenOptions::{ ..fs::open_options(), append: true, create: true, nofollow: true, nonblock: true, mode: 384 }
+  let f = match fs::open(w, log_path, opts) {
+    Ok(file) => file
+    Err(_) => return
+  }
+  let safe_to_write = match fs::file_metadata(w, f) {
+    Ok(fmeta) => is_safe_regular_log_meta(fmeta) && (fmeta.size == 0L || (fmeta.size < max_bytes && fmeta.size + add_len <= max_bytes))
+    Err(_) => false
+  }
+  if safe_to_write {
+    let _ = fs::write_str(w, f, payload)
+  }
+  let _ = fs::close(w, f)
+}
+
+pub fn log_sync_event(
+  w : World,
+  cfg : SyncCliConfig,
+  cmd : String,
+  stage : String,
+  outcome : DiagOutcome,
+  http : Int = 0,
+  count : Int = 0,
+  dur_ms : Int64 = 0L,
+  failures : Int = 0,
+) -> Unit {
+  if cfg.data_dir.length() == 0 { return }
+  let line = format_diag_log_line(clock_now_ms(w), cmd, stage, outcome, http, count, dur_ms, failures)
+  append_diag_log_at(w, sync_path(cfg, "sync.log"), SYNC_LOG_MAX_BYTES, line)
+}

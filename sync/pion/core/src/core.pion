@@ -33,6 +33,20 @@ pub fn parse_sync_state(s : String) -> Result[SyncState, String] {
   }
 }
 
+pub let MAX_CONSECUTIVE_FAILURES : Int = 1000000
+
+pub fn next_consecutive_failures(cur : Int) -> Int {
+  if cur < 0 { 1 } else if cur >= MAX_CONSECUTIVE_FAILURES { MAX_CONSECUTIVE_FAILURES } else { cur + 1 }
+}
+
+pub fn parse_non_neg_int_count(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Int, String] {
+  match opt_i64(fields, key, ctx)? {
+    None => Ok(0)
+    Some(v) if v < 0L || v > 2147483647L => Err(ctx + " field '" + key + "' must be a non-negative integer")
+    Some(v) => Ok(v.to_int())
+  }
+}
+
 pub struct SyncStatus {
   pub state : SyncState
   pub message : String
@@ -41,6 +55,7 @@ pub struct SyncStatus {
   pub next_retry_ms : Int64
   pub device_id : String
   pub pending_changes : Bool
+  pub consecutive_failures : Int
 }
 
 pub fn status_message_signed_out() -> String { "Sync is off" }
@@ -63,7 +78,7 @@ pub fn all_user_status_messages() -> Array[String] {
 pub fn default_sync_status(device_id : String) -> SyncStatus {
   SyncStatus::{
     state: SyncState::SignedOut, message: status_message_signed_out(), account_email: None,
-    last_sync_ms: 0L, next_retry_ms: 0L, device_id, pending_changes: false,
+    last_sync_ms: 0L, next_retry_ms: 0L, device_id, pending_changes: false, consecutive_failures: 0,
   }
 }
 
@@ -75,6 +90,7 @@ pub fn status_to_json(st : SyncStatus) -> json::JsonValue {
   jf_i(f, "next_retry_ms", st.next_retry_ms)
   jf_s(f, "device_id", st.device_id)
   jf_b(f, "pending_changes", st.pending_changes)
+  jf_i(f, "consecutive_failures", st.consecutive_failures.to_int64())
   if st.account_email is Some(email) && email.length() > 0 { jf_s(f, "account_email", email) }
   json::JsonValue::JObj(f)
 }
@@ -92,6 +108,7 @@ pub fn parse_status(raw : String) -> Result[SyncStatus, String] {
     next_retry_ms: opt_i64(f, "next_retry_ms", "status.json")?.unwrap_or(0L),
     device_id: opt_str(f, "device_id", "status.json")?.unwrap_or(""),
     pending_changes: opt_bool(f, "pending_changes", "status.json")?.unwrap_or(false),
+    consecutive_failures: parse_non_neg_int_count(f, "consecutive_failures", "status.json")?,
   })
 }
 
