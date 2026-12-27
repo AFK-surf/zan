@@ -19,7 +19,56 @@
 #include <cstdlib>
 
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
+
+// Deterministic clock hook for curve verification (default: real media time).
+static bool g_fake_clock = false;
+static CFTimeInterval g_fake_now = 1000.0;
+static CFTimeInterval TestMediaTime() {
+  return g_fake_clock ? g_fake_now : CACurrentMediaTime();
+}
+
+#define CACurrentMediaTime() TestMediaTime()
 #include "chrome/browser/ui/zan/zan_little_zan_present_mac.mm"
+#undef CACurrentMediaTime
+
+@interface ZanLittleMotion (TestStep)
+- (void)step;
+@end
+
+@interface DisplayLinkProbe : NSObject
+@property(nonatomic) int ticks;
+@end
+@implementation DisplayLinkProbe
+- (void)onTick {
+  ++_ticks;
+}
+@end
+
+// Independent analytic reference curves (not sharing LittleZanZoomAt /
+// LittleZanShrinkProgress with policy.h) so regressions that swap damping for
+// linear interpolation are caught directly.
+static double ExpectedZoomProgress(double t_ms) {
+  const double u = 8.0 * std::clamp(t_ms / 240.0, 0.0, 1.0);
+  return (1.0 - (1.0 + u) * std::exp(-u)) / (1.0 - 9.0 * std::exp(-8.0));
+}
+static double ExpectedZoomOpacity(double t_ms) {
+  const double fade = std::clamp(t_ms / 85.0, 0.0, 1.0);
+  return std::max(1.0 - (1.0 - fade) * (1.0 - fade), 0.02);
+}
+static double ExpectedShrinkProgress(double t_ms) {
+  const double x = std::clamp(t_ms / 180.0, 0.0, 1.0);
+  // Solve cubic-bezier(0, 0, 0.58, 1) for y(x).
+  const auto bezier = [](double a, double b, double s) {
+    return 3.0 * (1.0 - s) * (1.0 - s) * s * a + 3.0 * (1.0 - s) * s * s * b +
+           s * s * s;
+  };
+  double lo = 0.0, hi = 1.0;
+  for (int i = 0; i < 40; ++i) {
+    const double mid = 0.5 * (lo + hi);
+    (bezier(0.0, 0.58, mid) < x ? lo : hi) = mid;
+  }
+  return bezier(0.0, 1.0, 0.5 * (lo + hi));
+}
 
 // A test process is not let to the front of other apps. The front is a matter
 // between this app's own windows: the app counts as the active one. (An app
@@ -143,7 +192,7 @@ static void Shot(NSString* dir, NSRect area, int index) {
                          @"-x", @"-R", rect,
                          [dir stringByAppendingFormat:@"/zoom-%02d.png", index]
                        ]];
-  (void)task;
+  [task waitUntilExit];
 }
 
 int main(int argc, char** argv) {
@@ -204,9 +253,16 @@ int main(int argc, char** argv) {
     ZanLittleMotion* motion = MotionOf(little);
     motion.link = link;
     motion.slow = slow;
-    const CFTimeInterval began = CACurrentMediaTime();
+    g_fake_now = 1000.0;
+    g_fake_clock = true;
     [motion zoom:little];
+    // Cancel the real-time `end` fallback during fake-clock stepping so slow
+    // `--shots` captures or host pauses cannot jump the animation to rest.
+    [NSObject cancelPreviousPerformRequestsWithTarget:motion
+                                             selector:@selector(end)
+                                               object:nil];
     if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+      g_fake_clock = false;
       // The person's setting (and a CI desktop's): the window opens in place.
       Check(!motion.zooming && std::abs(DrawnOf(little).scale - 1) < 1e-6 &&
                 little.alphaValue == 1,
@@ -214,36 +270,59 @@ int main(int argc, char** argv) {
       printf("SKIP zoom: Reduce Motion is on\n");
     } else {
       Check(motion.zooming, "the zoom runs");
+      const double zoom_points_ms[] = {0, 20, 40, 80, 120, 180, 240, 260};
+      const int n_points =
+          shots ? 11 : static_cast<int>(sizeof(zoom_points_ms) / sizeof(double));
       double last_scale = 0;
-      for (int i = 0; i <= 10; ++i) {
-        if (i) {
-          Spin(zan::kLittleZanZoomMs / 1000 / 10 * slow);
+      for (int i = 0; i < n_points; ++i) {
+        const double t_ms =
+            shots ? (zan::kLittleZanZoomMs * i / 10.0) : zoom_points_ms[i];
+        g_fake_now = 1000.0 + (t_ms * slow) / 1000.0;
+        if (i > 0) {
+          [motion step];
         }
         if (shots) {
           Shot(shots, NSInsetRect(NSUnionRect(frame, NSMakeRect(link.x, link.y, 1, 1)), -60, -60), i);
         }
         const Drawn drawn = DrawnOf(little);
-        // (a busy machine samples late: the policy is asked at the time it is)
-        const double ms = (CACurrentMediaTime() - began) * 1000 / slow;
-        const auto want = zan::LittleZanZoomAt(ms, link.x, link.y, NSMidX(frame),
-                                               NSMidY(frame));
-        printf("zoom %3.0f ms: scale %.3f (policy %.3f) middle %.0f,%.0f (policy "
+        const double alpha = little.alphaValue;
+        const double p = ExpectedZoomProgress(t_ms);
+        const double want_scale =
+            t_ms >= 240.0 ? 1.0 : std::lerp(0.22, 1.0, p);
+        const double want_cx =
+            t_ms >= 240.0 ? NSMidX(frame) : std::lerp(link.x, NSMidX(frame), p);
+        const double want_cy =
+            t_ms >= 240.0 ? NSMidY(frame) : std::lerp(link.y, NSMidY(frame), p);
+        const double want_alpha =
+            t_ms >= 240.0 ? 1.0 : ExpectedZoomOpacity(t_ms);
+        printf("zoom %3.0f ms: scale %.3f (ref %.3f) middle %.0f,%.0f (ref "
                "%.0f,%.0f) opacity %.2f\n",
-               ms, drawn.scale, want.scale, drawn.mid_x, drawn.mid_y, want.cx,
-               want.cy, little.alphaValue);
-        // Within what a late frame or two of the curve's steepest part move it.
-        Check(std::abs(drawn.scale - want.scale) < 0.25 &&
-                  std::abs(drawn.mid_x - want.cx) < 0.25 * std::abs(NSMidX(frame) - link.x) + 2 &&
-                  std::abs(drawn.mid_y - want.cy) < 0.25 * std::abs(NSMidY(frame) - link.y) + 2,
-              "follows the policy's curve");
+               t_ms, drawn.scale, want_scale, drawn.mid_x, drawn.mid_y, want_cx,
+               want_cy, alpha);
+        Check(std::abs(drawn.scale - want_scale) < 0.005 &&
+                  std::abs(drawn.mid_x - want_cx) < 1.5 &&
+                  std::abs(drawn.mid_y - want_cy) < 1.5 &&
+                  std::abs(alpha - want_alpha) < 0.02,
+              "follows the critically damped zoom curve");
         if (i == 0) {
-          Check(std::abs(drawn.scale - zan::kLittleZanZoomStartScale) < 0.08,
-                "starts small");
-          Check(std::abs(drawn.mid_x - link.x) < 60 && std::abs(drawn.mid_y - link.y) < 60,
+          Check(std::abs(drawn.scale - 0.22) < 0.005, "starts small");
+          Check(std::abs(drawn.mid_x - link.x) < 1.5 &&
+                    std::abs(drawn.mid_y - link.y) < 1.5,
                 "starts at the link");
+        } else if (t_ms < 240.0) {
+          Check(motion.zooming, "still zooming before 240 ms");
+          Check(drawn.scale > last_scale + 0.001, "strictly grows");
         }
-        Check(drawn.scale + 0.02 >= last_scale && drawn.scale <= 1.001, "only grows");
-        Check(little.alphaValue > 0, "never unseen");
+        if (std::abs(t_ms - 40.0) < 1e-6) {
+          // Critically damped curve at 40 ms (~0.521) is well ahead of linear
+          // (0.22 + 0.78 * 40 / 240 = 0.350).
+          const double linear_scale = 0.22 + (1.0 - 0.22) * (40.0 / 240.0);
+          Check(drawn.scale > linear_scale + 0.12,
+                "zoom curve is critically damped, not linear");
+        }
+        Check(drawn.scale + 1e-4 >= last_scale && drawn.scale <= 1.001,
+              "only grows");
+        Check(alpha > 0, "never unseen");
         // The window itself is what moves: its corners and its shadow are its
         // own all the way, and nothing is left to put back.
         Check(little.opaque == opaque && little.hasShadow == shadow &&
@@ -252,7 +331,13 @@ int main(int argc, char** argv) {
               "the window stays as it was made while it moves");
         last_scale = drawn.scale;
       }
-      Spin(0.2 * slow);
+      if (shots) {
+        // Advance past 240 ms so floating-point rounding at slow=10
+        // (1002.4 - 1000.0 -> 239.99999999999773 ms) still settles cleanly.
+        g_fake_now = 1000.0 + (260.0 * slow) / 1000.0;
+        [motion step];
+      }
+      g_fake_clock = false;
       const Drawn rest = DrawnOf(little);
       Check(!motion.zooming && std::abs(rest.scale - 1) < 1e-6 &&
                 std::abs(rest.mid_x - NSMidX(frame)) < 0.01 &&
@@ -264,63 +349,239 @@ int main(int argc, char** argv) {
 
     // 1b. As Chromium shows it: the window is held at alphaValue 0 until its
     // first frame, and the zoom waits for that. Then it shrinks back into the
-    // link when it closes.
+    // link when it closes. Driven on the deterministic clock first, followed by
+    // a real-clock async CADisplayLink start/finish smoke check.
     if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
       NSWindow* held = MakeWindow(asked, true);
+      const NSRect held_frame = held.frame;
       ZanLittleMotion* held_motion = MotionOf(held);
       held.alphaValue = 0;
       [held makeKeyAndOrderFront:nil];
       zan::PresentLittleZanWindow(held, /*from_outside=*/false);
-      Spin(0.3);
+      Spin(0.05);
       Check(!held_motion.zooming && held.alphaValue == 0,
             "no zoom while the window is not seen");
+      const NSPoint held_link = held_motion.link;
       // NativeWidgetNSWindowBridge, as the first frame arrives.
+      g_fake_now = 2000.0;
+      g_fake_clock = true;
       held.alphaValue = 1;
       [NSNotificationCenter.defaultCenter
           postNotificationName:NSWindowDidChangeOcclusionStateNotification
                         object:held];
-      Check(held_motion.zooming && DrawnOf(held).scale < 0.5,
-            "the zoom starts as the window is seen");
-      Spin(zan::kLittleZanZoomMs / 1000 + 0.2);
-      Check(!held_motion.zooming && std::abs(DrawnOf(held).scale - 1) < 1e-6 &&
+      [NSObject cancelPreviousPerformRequestsWithTarget:held_motion
+                                               selector:@selector(end)
+                                                 object:nil];
+      const Drawn held_start = DrawnOf(held);
+      Check(held_motion.zooming &&
+                std::abs(held_start.scale - 0.22) < 0.005 &&
+                std::abs(held_start.mid_x - held_link.x) < 1.5 &&
+                std::abs(held_start.mid_y - held_link.y) < 1.5,
+            "the zoom starts small at the link as the window is seen");
+      for (double t_ms : {40.0, 120.0, 240.0, 260.0}) {
+        g_fake_now = 2000.0 + t_ms / 1000.0;
+        [held_motion step];
+        const Drawn d = DrawnOf(held);
+        const double p = ExpectedZoomProgress(t_ms);
+        const double want_s = t_ms >= 240.0 ? 1.0 : std::lerp(0.22, 1.0, p);
+        const double want_x =
+            t_ms >= 240.0 ? NSMidX(held_frame)
+                          : std::lerp(held_link.x, NSMidX(held_frame), p);
+        const double want_y =
+            t_ms >= 240.0 ? NSMidY(held_frame)
+                          : std::lerp(held_link.y, NSMidY(held_frame), p);
+        Check(std::abs(d.scale - want_s) < 0.005 &&
+                  std::abs(d.mid_x - want_x) < 1.5 &&
+                  std::abs(d.mid_y - want_y) < 1.5,
+              "held zoom follows curve from link to frame");
+      }
+      const Drawn held_end = DrawnOf(held);
+      Check(!held_motion.zooming && std::abs(held_end.scale - 1) < 1e-6 &&
+                std::abs(held_end.mid_x - NSMidX(held_frame)) < 0.01 &&
+                std::abs(held_end.mid_y - NSMidY(held_frame)) < 0.01 &&
                 held.alphaValue == 1 && held.hasShadow,
-            "the zoom ends with the window as it was made");
+            "the zoom ends with the window centered on its frame");
 
-      const NSRect held_frame = held.frame;
-      // (slowed ten times so a busy machine still samples the curve)
-      held_motion.slow = 10;
+      // Deterministic shrink curve back into `held_link`.
+      g_fake_now = 3000.0;
       __block bool done = false;
       Check(zan::DismissLittleZanWindow(held, ^{
               done = true;
             }),
             "closing shrinks");
+      [NSObject cancelPreviousPerformRequestsWithTarget:held_motion
+                                               selector:@selector(end)
+                                                 object:nil];
       Check(!zan::DismissLittleZanWindow(held, ^{
             }),
             "once");
       Check(held.ignoresMouseEvents && held.hasShadow,
             "a shrinking window takes no clicks and keeps its shadow");
-      double last_scale = 2;
-      for (int i = 1; i <= 6; ++i) {
-        Spin(zan::kLittleZanShrinkMs / 1000 / 5 * 10);
+      double last_scale = 2.0;
+      for (double t_ms : {0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0, 200.0}) {
+        g_fake_now = 3000.0 + t_ms / 1000.0;
+        if (t_ms > 0.0) {
+          [held_motion step];
+        }
         const Drawn drawn = DrawnOf(held);
-        printf("shrink %d: scale %.3f middle %.0f,%.0f opacity %.2f\n", i,
-               drawn.scale, drawn.mid_x, drawn.mid_y, held.alphaValue);
-        Check(drawn.scale <= last_scale + 0.02, "only shrinks");
-        if (i == 1) {
-          Check(drawn.scale > zan::kLittleZanZoomStartScale + 0.1,
+        const double alpha = held.alphaValue;
+        const double p = ExpectedShrinkProgress(t_ms);
+        const double want_scale = std::lerp(1.0, 0.22, p);
+        const double want_cx = std::lerp(NSMidX(held_frame), held_link.x, p);
+        const double want_cy = std::lerp(NSMidY(held_frame), held_link.y, p);
+        const double want_alpha = 1.0 - p;
+        printf("shrink %3.0f ms: scale %.3f (ref %.3f) middle %.0f,%.0f (ref "
+               "%.0f,%.0f) opacity %.2f\n",
+               t_ms, drawn.scale, want_scale, drawn.mid_x, drawn.mid_y, want_cx,
+               want_cy, alpha);
+        Check(std::abs(drawn.scale - want_scale) < 0.005 &&
+                  std::abs(drawn.mid_x - want_cx) < 1.5 &&
+                  std::abs(drawn.mid_y - want_cy) < 1.5 &&
+                  std::abs(alpha - want_alpha) < 0.02,
+              "shrink follows the ease-out curve");
+        if (t_ms == 0.0) {
+          Check(std::abs(drawn.scale - 1.0) < 0.005 && !done,
                 "starts at full size");
+        } else if (t_ms <= 180.0) {
+          Check(drawn.scale < last_scale - 0.001, "strictly shrinks");
+          if (t_ms < 180.0) {
+            Check(!done, "does not finish shrink early");
+          }
         }
         last_scale = drawn.scale;
       }
+      g_fake_clock = false;
       const Drawn gone = DrawnOf(held);
-      const NSPoint mouse = held_motion.link;
-      Check(std::abs(gone.scale - zan::kLittleZanZoomStartScale) < 0.02 &&
-                std::abs(gone.mid_x - mouse.x) < 4 &&
-                std::abs(gone.mid_y - mouse.y) < 4 && held.alphaValue < 0.01 &&
+      Check(std::abs(gone.scale - 0.22) < 0.005 &&
+                std::abs(gone.mid_x - held_link.x) < 1.5 &&
+                std::abs(gone.mid_y - held_link.y) < 1.5 &&
+                held.alphaValue < 0.01 &&
                 NSEqualRects(held.frame, held_frame),
             "ends small and gone at the link, and stays so");
       Check(done, "then it is told to close");
       [held close];
+
+      // Real CADisplayLink callback verification (proves the display link
+      // actually advances intermediate frames rather than relying only on the
+      // delayed `end` fallback, and stops/releases once complete).
+      {
+        bool display_link_ticks = false;
+        if (@available(macOS 14.0, *)) {
+          NSWindow* probe_win = MakeWindow(asked, true);
+          [probe_win makeKeyAndOrderFront:nil];
+          DisplayLinkProbe* probe = [[DisplayLinkProbe alloc] init];
+          CADisplayLink* probe_link =
+              [probe_win displayLinkWithTarget:probe selector:@selector(onTick)];
+          [probe_link addToRunLoop:NSRunLoop.mainRunLoop
+                           forMode:NSRunLoopCommonModes];
+          const CFTimeInterval probe_guard = CACurrentMediaTime() + 2.0;
+          while (probe.ticks == 0 && CACurrentMediaTime() < probe_guard) {
+            Spin(0.02);
+          }
+          [probe_link invalidate];
+          display_link_ticks = probe.ticks > 0;
+          [probe_win close];
+        }
+        if (!display_link_ticks) {
+          printf("SKIP displaylink: CADisplayLink did not tick on this display\n");
+        } else {
+          __weak ZanLittleMotion* weak_dl_motion = nil;
+          @autoreleasepool {
+            NSWindow* dl_win = MakeWindow(asked, true);
+            const NSRect dl_frame = dl_win.frame;
+            [dl_win makeKeyAndOrderFront:nil];
+            ZanLittleMotion* dl_motion = MotionOf(dl_win);
+            weak_dl_motion = dl_motion;
+            dl_motion.link = link;
+            // Cancel the real-time `end` fallback so only a real CADisplayLink
+            // callback can advance the window to t = 80 ms, even across long
+            // host pauses.
+            dl_motion.slow = 10;
+            g_fake_now = 4000.0;
+            g_fake_clock = true;
+            [dl_motion zoom:dl_win];
+            [NSObject cancelPreviousPerformRequestsWithTarget:dl_motion
+                                                     selector:@selector(end)
+                                                       object:nil];
+            Check(dl_motion.zooming &&
+                      std::abs(DrawnOf(dl_win).scale - 0.22) < 0.005,
+                  "displaylink check starts at initial scale");
+            const double target_p = ExpectedZoomProgress(80.0);
+            const double target_scale = std::lerp(0.22, 1.0, target_p);
+            const double target_cx = std::lerp(link.x, NSMidX(dl_frame), target_p);
+            const double target_cy = std::lerp(link.y, NSMidY(dl_frame), target_p);
+            g_fake_now = 4000.0 + (80.0 * 10.0) / 1000.0;
+            // Do not call [dl_motion step]; pump NSRunLoop so the real
+            // CADisplayLink callback advances the window to t = 80 ms.
+            const CFTimeInterval mid_guard = CACurrentMediaTime() + 2.0;
+            while (std::abs(DrawnOf(dl_win).scale - target_scale) >= 0.005 &&
+                   CACurrentMediaTime() < mid_guard) {
+              Spin(0.02);
+            }
+            const Drawn dl_mid = DrawnOf(dl_win);
+            Check(dl_motion.zooming &&
+                      std::abs(dl_mid.scale - target_scale) < 0.005 &&
+                      std::abs(dl_mid.mid_x - target_cx) < 1.5 &&
+                      std::abs(dl_mid.mid_y - target_cy) < 1.5,
+                  "real CADisplayLink advances window to intermediate frame");
+            // Advance fake clock past 240 ms and let CADisplayLink settle it.
+            g_fake_now = 4000.0 + (260.0 * 10.0) / 1000.0;
+            const CFTimeInterval end_guard = CACurrentMediaTime() + 5.0;
+            while (dl_motion.zooming && CACurrentMediaTime() < end_guard) {
+              Spin(0.02);
+            }
+            g_fake_clock = false;
+            Check(!dl_motion.zooming &&
+                      std::abs(DrawnOf(dl_win).scale - 1.0) < 1e-6,
+                  "real CADisplayLink settles zoom at rest");
+            [dl_win orderOut:nil];
+            [dl_win close];
+          }
+          Spin(0.05);
+          Check(weak_dl_motion == nil,
+                "CADisplayLink is invalidated and motion releases after completion");
+        }
+      }
+
+      // Real-clock async CADisplayLink / runloop start-to-finish smoke check
+      // (zero wall-clock curve or initial-frame thresholds; generous 10 s
+      // safety guard only prevents infinite hang if completion is dropped).
+      NSWindow* async_win = MakeWindow(asked, true);
+      const NSRect async_frame = async_win.frame;
+      [async_win makeKeyAndOrderFront:nil];
+      ZanLittleMotion* async_motion = MotionOf(async_win);
+      async_motion.link = link;
+      [async_motion zoom:async_win];
+      const CFTimeInterval async_zoom_guard = CACurrentMediaTime() + 10.0;
+      while (async_motion.zooming && CACurrentMediaTime() < async_zoom_guard) {
+        Spin(0.02);
+      }
+      Check(!async_motion.zooming,
+            "async zoom finished within safety guard (frame source or fallback active)");
+      const Drawn async_rest = DrawnOf(async_win);
+      Check(std::abs(async_rest.scale - 1) < 1e-6 &&
+                std::abs(async_rest.mid_x - NSMidX(async_frame)) < 0.01 &&
+                std::abs(async_rest.mid_y - NSMidY(async_frame)) < 0.01 &&
+                async_win.alphaValue == 1,
+            "async zoom completes and rests on its frame");
+      __block bool async_done = false;
+      Check(zan::DismissLittleZanWindow(async_win, ^{
+              async_done = true;
+            }),
+            "async dismiss starts shrink");
+      const CFTimeInterval async_shrink_guard = CACurrentMediaTime() + 10.0;
+      while (!async_done && CACurrentMediaTime() < async_shrink_guard) {
+        Spin(0.02);
+      }
+      Check(async_done,
+            "async shrink invoked done callback within safety guard");
+      const Drawn async_gone = DrawnOf(async_win);
+      Check(std::abs(async_gone.scale - 0.22) < 0.02 &&
+                std::abs(async_gone.mid_x - link.x) < 4 &&
+                std::abs(async_gone.mid_y - link.y) < 4 &&
+                async_win.alphaValue < 0.01,
+            "async shrink completes at the link");
+      [async_win close];
     }
 
     // 2. The front.
