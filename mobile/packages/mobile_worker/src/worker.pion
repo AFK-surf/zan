@@ -121,6 +121,7 @@ pub fn handle_persist_cmd(w : World, data_dir : String, cmd : zan_mobile_app::Pe
   match cmd {
     LoadState(gen) => emit(zan_mobile_app::PersistEv::LoadedState(gen, read_optional_text(w, mobile_state_path(data_dir))))
     SaveState(raw) => emit(zan_mobile_app::PersistEv::SavedState(atomic_write_text(w, mobile_state_path(data_dir), raw)))
+    LoadDeviceId(prefix) => emit(zan_mobile_app::PersistEv::LoadedDeviceId(load_or_create_device_id(w, data_dir, prefix)))
     LoadPendingPins(cg, ep, gen, fk, acc) => emit(zan_mobile_app::PersistEv::LoadedPendingPins(cg, ep, gen, acc, match pending_pins_path(data_dir, fk) { Ok(p) => read_optional_text(w, p); Err(e) => Err(e) }))
     SavePendingPins(cg, ep, fk, raw) => emit(zan_mobile_app::PersistEv::SavedPins(cg, ep, match pending_pins_path(data_dir, fk) { Ok(p) => atomic_write_text(w, p, raw); Err(e) => Err(e) }))
     MergePendingPins(cg, ep, fk, acc, dev, delta) => emit(zan_mobile_app::PersistEv::SavedPins(cg, ep, merge_save_pins_file(w, data_dir, fk, acc, dev, delta)))
@@ -244,4 +245,76 @@ pub fn attach_worker_pairs(
   pw.bind_in(root, fn(ev : zan_mobile_app::PersistEv) { state.handle_persist_event(ev) }, close_on_unmount=true)
   state.attach_persist_worker(pw)
   (pctx, attach_sync_worker_pair(root, state))
+}
+
+fn env_lookup(vars : Array[(String, String)], key : String) -> String {
+  for pair in vars {
+    if pair.0 == key { return zan_sync_core::trim_ws(pair.1) }
+  }
+  ""
+}
+
+fn make_random_device_id(w : World, prefix : String) -> String {
+  let clean_prefix = if prefix == "android-" { "android-" } else { "ios-" }
+  clean_prefix + match rand::random_hex(w, 8) { Ok(h) => h; Err(_) => os::pid(w).to_string() }
+}
+
+///| Runs on the background `persist_worker` thread: ensures `data_dir` exists, reuses an existing
+///| valid `mobile_device_id.txt`, or atomically creates and persists one. Returns `Err` when
+///| `data_dir` is empty or on any disk IO failure instead of fabricating an unpersisted drifting ID.
+pub fn load_or_create_device_id(w : World, data_dir : String, prefix : String) -> Result[String, String] {
+  if data_dir == "" { return Err("data_dir is empty; persistent device_id unavailable") }
+  ensure_dir_all(w, data_dir)?
+  let p = path_join(data_dir, "mobile_device_id.txt")
+  match read_optional_text(w, p) {
+    Ok(Some(raw)) => {
+      let clean = zan_sync_core::trim_ws(raw)
+      if mobile_core::validate_mobile_device_id(clean).is_ok() { return Ok(clean) }
+    }
+    Ok(None) => ()
+    Err(e) => return Err(e)
+  }
+  let fresh = make_random_device_id(w, prefix)
+  atomic_write_text(w, p, fresh)?
+  Ok(fresh)
+}
+
+///| Builds a platform-separated `MobileAuthSyncController` with zero disk IO (reads `os::environ` only).
+///| Always starts with `device_id = ""` until `persist_worker` delivers a persisted ID via
+///| `PersistEv::LoadedDeviceId`, preventing premature sync under a drifting ephemeral ID.
+pub fn create_host_sync_controller(
+  w : World,
+  platform_id : Int,
+) -> zan_mobile_app::MobileAuthSyncController {
+  let vars = os::environ(w)
+  let (platform, cfg) = if platform_id == 2 {
+    let cid = env_lookup(vars, "ZAN_ANDROID_OAUTH_CLIENT_ID")
+    (mobile_core::Platform::Android, mobile_core::MobileAuthConfig::android_play(cid))
+  } else {
+    let cid = env_lookup(vars, "ZAN_IOS_OAUTH_CLIENT_ID")
+    let scheme_env = env_lookup(vars, "ZAN_IOS_OAUTH_REVERSED_SCHEME")
+    let scheme = if scheme_env != "" {
+      scheme_env
+    } else {
+      match mobile_core::derive_ios_reversed_scheme(cid) {
+        Ok(s) => s
+        Err(_) => ""
+      }
+    }
+    (mobile_core::Platform::IOS, mobile_core::MobileAuthConfig::ios(cid, scheme))
+  }
+  zan_mobile_app::MobileAuthSyncController::new(cfg, "", platform)
+}
+
+///| Generates OS CSPRNG `(state, pkce_verifier_entropy)` for iOS `ASWebAuthenticationSession` PKCE sign-in.
+pub fn generate_auth_entropy(w : World) -> Result[(String, Bytes), String] {
+  let state = match rand::random_hex(w, 16) {
+    Ok(s) => s
+    Err(e) => return Err("failed to generate OAuth state: " + e.message)
+  }
+  let verifier = match rand::random_bytes(w, 32) {
+    Ok(b) => b
+    Err(e) => return Err("failed to generate PKCE verifier: " + e.message)
+  }
+  Ok((state, verifier))
 }

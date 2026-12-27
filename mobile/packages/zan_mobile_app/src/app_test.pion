@@ -981,6 +981,7 @@ test "sync scheduler wiring: 3s structural vs 20s browse debounce, incognito zer
   let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
   ctrl.attach_worker(sw)
   state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
   let t = make_tester(state)
 
   // Signed out: banner is Hidden, mutations never schedule sync.
@@ -1095,6 +1096,7 @@ test "sync scheduler wiring: visibility flush, stale triggers, backoff banner (>
   let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
   ctrl.attach_worker(sw)
   state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
   let t = make_tester(state)
 
   let ep = ctrl.activate_session("tok-2", Some("bob@example.com"), now_ms=now.v)
@@ -1182,6 +1184,7 @@ test "sync scheduler wiring: concurrent manual request_sync keeps in_flight unti
   let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
   ctrl.attach_worker(sw)
   state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
   let t = make_tester(state)
 
   let ep = ctrl.activate_session("tok-c", Some("carol@example.com"), now_ms=now.v)
@@ -1231,6 +1234,7 @@ test "sync scheduler wiring: P1 success between failures resets count, P2#1 conc
   let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
   ctrl.attach_worker(sw)
   state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
   state.attach_persist_worker(pw)
   let t = make_tester(state)
 
@@ -1287,4 +1291,373 @@ test "sync scheduler wiring: P1 success between failures resets count, P2#1 conc
 
   t.dispose()
   debug_assert(count_closed_run_syncs(sctx) == 0, "zero unexpected extra RunSync commands")
+}
+
+test "browse page has zero persistent sync banner normally and renders single-line recovery banner on NeedsReauth and ConsecutiveFailures(2)" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  state.set_auth_entropy_provider(fn() { Ok(("state-abc-123", Bytes::new(32))) })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-ui-1", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  // Signed out: 0 sync banner nodes on browse page.
+  debug_assert(t.rect_of("Sign In") is None && t.rect_of("Retry Sync") is None, "signed out has 0 sync banner buttons")
+  debug_assert(t.rect_of("Sign in again to resume syncing.") is None && t.rect_of("Could not update right now. Tap to retry.") is None, "signed out has 0 sync banner copy")
+
+  // Signed in + synced: still 0 sync banner nodes.
+  let ep = ctrl.activate_session("tok-ui-1", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "initial sync")
+  let r0 = recv_run_sync(sctx, "initial")
+  now.v = 2000L
+  state.handle_sync_event(make_sync_done_ev(ep, r0.sync_seq, now.v))
+  t.frame()
+  debug_assert(t.rect_of("Sign In") is None && t.rect_of("Retry Sync") is None, "synced has 0 persistent sync banner")
+
+  // 1st failure: still 0 sync banner nodes.
+  now.v = 3000L
+  debug_assert(state.request_sync(), "sync #1")
+  let r1 = recv_run_sync(sctx, "fail #1")
+  now.v = 4000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r1.sync_seq, mobile_core::SyncFailureKind::TransportError("net1")))
+  t.frame()
+  debug_assert(t.rect_of("Retry Sync") is None, "1st failure keeps browse page clean")
+
+  // 2nd consecutive failure: single-line recovery banner appears and tapping Retry Sync dispatches RunSync.
+  now.v = 35000L
+  debug_assert(state.request_sync(), "sync #2")
+  let r2 = recv_run_sync(sctx, "fail #2")
+  now.v = 36000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r2.sync_seq, mobile_core::SyncFailureKind::TransportError("net2")))
+  t.frame()
+  debug_assert(t.rect_of("Could not update right now. Tap to retry.") is Some(_), "2nd failure shows recovery copy")
+  debug_assert(t.rect_of("Retry Sync") is Some(_), "2nd failure shows Retry Sync button")
+  mobile_audit::assert_mobile_native(t, label="browse-sync-retry-banner", android=false)
+
+  let retry_said = t.drive("timeout 3000\ntap Retry Sync\nwait 100", max=12000)
+  debug_assert(retry_said.contains("DRIVE PASS"), retry_said.join("\n"))
+  let r_retry = recv_run_sync(sctx, "banner Retry Sync tap")
+
+  // AuthExpired: NeedsReauth banner appears and tapping Sign in again starts iOS PKCE sign-in.
+  now.v = 37000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r_retry.sync_seq, mobile_core::SyncFailureKind::AuthExpired))
+  t.frame()
+  debug_assert(t.rect_of("Sign in again to resume syncing.") is Some(_), "AuthExpired shows reauth copy")
+  debug_assert(t.rect_of("Sign In") is Some(_), "AuthExpired shows Sign In button")
+  mobile_audit::assert_mobile_native(t, label="browse-sync-reauth-banner", android=false)
+
+  let reauth_said = t.drive("timeout 3000\ntap Sign In\nwait 100", max=12000)
+  debug_assert(reauth_said.contains("DRIVE PASS"), reauth_said.join("\n"))
+  // In headless mock host where hostapi::web_auth_start returns None, begin_ios_sign_in rolls oauth back to Idle and shows visible feedback in the reauth banner.
+  debug_assert(ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "web_auth_start None rolls oauth back to Idle")
+  debug_assert(state.sync_auth_notice() == "Unable to start sign-in session. Please try again.", "web_auth_start None surfaces clear feedback")
+  debug_assert(t.rect_of("Unable to start sign-in session. Please try again.") is Some(_), "reauth banner visibly renders web_auth_start failure feedback")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no unexpected RunSync")
+}
+
+test "settings hides Sync inside About behind default-off toggle, gates runtime when off, and runs unconfigured/Android/sign-out/toggle-off lifecycle" {
+  // 1. Default OFF: top-level Settings hides Sync completely; runtime entry points are silently blocked with 0 RunSync & 0 wakes.
+  let now0 = signals::ref_new(1000L)
+  let uncfg_state = MobileAppState::new(clock=fn() { now0.v })
+  let uncfg_ctrl = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::ios("", ""), "ios-dev-empty", mobile_core::Platform::IOS)
+  let (sw0, sctx0) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  uncfg_ctrl.attach_worker(sw0)
+  uncfg_state.attach_sync_controller(uncfg_ctrl)
+  uncfg_state.shell_tab.set(2)
+  let t0 = make_tester(uncfg_state)
+
+  debug_assert(!uncfg_state.sync_feature_enabled(), "sync feature defaults to OFF")
+  debug_assert(t0.rect_of("Sync") is None && t0.rect_of("Sign in with Google") is None, "top-level Settings must not expose Sync")
+  debug_assert(t0.rect_of("About") is Some(_), "top-level Settings exposes About")
+  debug_assert(uncfg_state.next_sync_wake_delay_ms() is None && !uncfg_state.needs_sync_ticker(), "disabled sync arms 0 timers")
+  debug_assert(!uncfg_state.request_sync() && !uncfg_state.tick_sync_scheduler(), "disabled sync blocks request_sync/tick")
+  debug_assert(uncfg_state.start_sign_in() is Err(_), "disabled sync blocks start_sign_in")
+  mobile_audit::assert_idle_quiet(t0, label="settings-default-off-idle-quiet")
+  mobile_audit::assert_mobile_native(t0, label="settings-top-level-no-sync", android=false)
+
+  // Open About -> Sync toggle is OFF, so Sign in with Google is still hidden.
+  let open_about0 = t0.drive("timeout 3000\ntap About\nwait 100", max=12000)
+  debug_assert(open_about0.contains("DRIVE PASS"), open_about0.join("\n"))
+  debug_assert(t0.rect_of("Sync") is Some(_), "About page exposes Sync toggle")
+  debug_assert(t0.rect_of("Sign in with Google") is None, "About page hides Sign in with Google while toggle is OFF")
+  mobile_audit::assert_mobile_native(t0, label="about-sync-off", android=false)
+
+  // Turn Sync toggle ON -> unconfigured OAuth Client ID shows clear hint and sends 0 network/auth requests.
+  t0.click(view::Role::Switch)
+  t0.frame()
+  debug_assert(uncfg_state.sync_feature_enabled(), "tapping Sync toggle in About enables sync feature")
+  debug_assert(t0.rect_of("Sign in with Google") is Some(_), "enabling Sync reveals Sign in with Google")
+  let tap_uncfg = t0.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
+  debug_assert(tap_uncfg.contains("DRIVE PASS"), tap_uncfg.join("\n"))
+  debug_assert(uncfg_state.sync_auth_notice().contains("not configured"), "clear unconfigured hint shown")
+  debug_assert(t0.rect_of("Google Sign-In is not configured for this build.") is Some(_), "hint rendered in About")
+  debug_assert(uncfg_ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "unconfigured never leaves Idle")
+  mobile_audit::assert_mobile_native(t0, label="about-sync-unconfigured", android=false)
+  t0.dispose()
+  debug_assert(count_closed_run_syncs(sctx0) == 0, "0 sync cmds when unconfigured")
+
+  // 2. Configured Android Play Auth inside About:
+  //    (a) Without host bridge wired: fail-closed -> stays Idle, clear notice, 0 RunSync.
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let ctrl = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client-id"), "android-dev-ui-1", mobile_core::Platform::Android)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.shell_tab.set(2)
+  let t = make_tester(state, android=true)
+
+  debug_assert(t.rect_of("Sync") is None && t.rect_of("Sign in with Google") is None, "Android top-level Settings hides Sync")
+  let open_about = t.drive("timeout 3000\ntap About\nwait 100", max=12000)
+  debug_assert(open_about.contains("DRIVE PASS"), open_about.join("\n"))
+  t.click(view::Role::Switch)
+  t.frame()
+  debug_assert(state.sync_feature_enabled(), "Android About Sync toggle enabled")
+
+  let unwired_tap = t.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
+  debug_assert(unwired_tap.contains("DRIVE PASS"), unwired_tap.join("\n"))
+  debug_assert(ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "unwired Android host bridge must stay Idle (never stuck in AwaitingCallback)")
+  debug_assert(state.sync_auth_notice().contains("host bridge is not wired"), "clear unwired Android host bridge notice")
+
+  //    (b) With host bridge wired: assert exact (rid, client_id, scopes) and cover Cancelled, host_error, and DirectAuthorized.
+  let seen_rid = signals::ref_new(0)
+  let seen_cid = signals::ref_new("")
+  let seen_scopes : Array[String] = []
+  state.set_android_play_auth_starter(fn(rid, cid, scopes) {
+    seen_rid.v = rid
+    seen_cid.v = cid
+    seen_scopes.clear()
+    for sc in scopes { seen_scopes.push(sc) }
+    Ok(())
+  })
+
+  let cancel_tap = t.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
+  debug_assert(cancel_tap.contains("DRIVE PASS"), cancel_tap.join("\n"))
+  debug_assert(seen_rid.v > 0 && seen_cid.v == "android-client-id" && seen_scopes.length() == 1 && seen_scopes[0] == "https://www.googleapis.com/auth/drive.appdata", "Android bridge received exact (rid, client_id, scopes)")
+  let dec_cancel = state.complete_android_play_result(seen_rid.v, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="cancelled")
+  debug_assert(dec_cancel == mobile_core::AuthCallbackDecision::Cancelled && ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "Android Cancelled returns to Idle")
+
+  let err_tap = t.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
+  debug_assert(err_tap.contains("DRIVE PASS"), err_tap.join("\n"))
+  let dec_err = state.complete_android_play_result(seen_rid.v, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="play_services_unavailable")
+  debug_assert(dec_err is mobile_core::AuthCallbackDecision::Rejected(_, _), "Android host_error rejected cleanly")
+
+  let sign_in_tap = t.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
+  debug_assert(sign_in_tap.contains("DRIVE PASS"), sign_in_tap.join("\n"))
+  let rid = match ctrl.oauth.active_request_id() { Some(id) => id; None => panic("expected Android Play auth request") }
+  debug_assert(rid == seen_rid.v && !ctrl.has_active_ios_web_auth(), "Android uses Play Auth starter, never generic WebAuth")
+
+  let dec = state.complete_android_play_result(
+    rid,
+    mobile_core::AndroidPlayResult::DirectAuthorized("play-tok-1", ["https://www.googleapis.com/auth/drive.appdata"]),
+    account_key=Some("android@example.com"),
+  )
+  debug_assert(dec is mobile_core::AuthCallbackDecision::AuthorizedDirectly(_, _), "Android Play auth succeeded")
+  t.frame()
+  debug_assert(t.rect_of("Sync now") is Some(_) && t.rect_of("Sign out") is Some(_), "signed in shows Sync now and Sign out")
+  mobile_audit::assert_mobile_native(t, label="about-sync-signed-in-android", android=true)
+
+  let sync_now_tap = t.drive("timeout 3000\ntap Sync now\nwait 100", max=12000)
+  debug_assert(sync_now_tap.contains("DRIVE PASS"), sync_now_tap.join("\n"))
+  let r_manual = recv_run_sync(sctx, "About Sync now")
+  now.v = 2000L
+  state.handle_sync_event(make_sync_done_ev(ctrl.session_epoch(), r_manual.sync_seq, now.v))
+  t.frame()
+
+  // Toggle Sync back OFF while signed in -> hides Sync controls immediately, stops timers, blocks further syncs, and stays idle-quiet.
+  t.click(view::Role::Switch)
+  t.frame()
+  debug_assert(!state.sync_feature_enabled(), "Sync toggle turned back OFF")
+  debug_assert(t.rect_of("Sync now") is None && t.rect_of("Sign out") is None, "toggling OFF hides Sync actions")
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "toggling OFF hides banner")
+  debug_assert(state.next_sync_wake_delay_ms() is None && !state.needs_sync_ticker(), "toggling OFF cancels timers")
+  debug_assert(!state.request_sync() && !state.tick_sync_scheduler(), "toggling OFF blocks sync dispatch")
+  // Let the Switch thumb spring animation settle, then assert 0 frames over 1000ms at rest.
+  t.frame(ms=500.0)
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="about-sync-toggled-off-idle-quiet")
+
+  // Re-enable and Sign out cleanly.
+  state.set_sync_feature_enabled(true)
+  t.frame()
+  let sign_out_tap = t.drive("timeout 3000\ntap Sign out\nwait 100", max=12000)
+  debug_assert(sign_out_tap.contains("DRIVE PASS"), sign_out_tap.join("\n"))
+  debug_assert(!ctrl.is_signed_in(), "Sign out cleared session")
+  debug_assert(t.rect_of("Sign in with Google") is Some(_), "signed out restores Sign in with Google")
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "0 unexpected RunSync after sign out")
+}
+
+test "app_root_with_state exact-due sync wake has zero 1Hz idle wakes, fires once at 3s debounce, validates SSOT iOS scheme mismatch, and forwards app_visible" {
+  // SSOT iOS scheme mismatch rejected by is_auth_configured().
+  let bad_cfg = mobile_core::MobileAuthConfig::ios("ios-client-a.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client-b")
+  let bad_ctrl = MobileAuthSyncController::new(bad_cfg, "ios-dev-mismatch", mobile_core::Platform::IOS)
+  debug_assert(!bad_ctrl.is_auth_configured(), "mismatched iOS reversed scheme must be rejected by SSOT validator")
+
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-timer-1", mobile_core::Platform::IOS)
+  debug_assert(ctrl.is_auth_configured(), "matching iOS reversed scheme accepted")
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  let t = make_tester(state)
+
+  // Default OFF: even if a session exists, 0 wakes, 0 banner, 0 dispatch on visibility/tick/request.
+  let ep = ctrl.activate_session("tok-timer-1", Some("timer@example.com"), now_ms=now.v)
+  debug_assert(state.next_sync_wake_delay_ms() is None && !state.needs_sync_ticker(), "default OFF has 0 timers even with session")
+  state.on_app_visibility_change(false)
+  state.on_network_online_change(true)
+  state.on_other_devices_opened()
+  debug_assert(!state.request_sync() && !state.tick_sync_scheduler(), "default OFF blocks all sync triggers")
+  mobile_audit::assert_idle_quiet(t, label="sync-default-off-idle-quiet")
+
+  // Enable Sync feature in About settings.
+  state.set_sync_feature_enabled(true)
+  t.frame()
+  debug_assert(state.request_sync(), "initial sync")
+  let r0 = recv_run_sync(sctx, "timer initial sync")
+  now.v = 2000L
+  state.handle_sync_event(make_sync_done_ev(ep, r0.sync_seq, now.v))
+  t.frame()
+
+  // Signed-in & synced idle (next poll 60s away): ZERO 1Hz wakes over 1000ms!
+  debug_assert(state.next_sync_wake_delay_ms() == Some(60000.0), "next wake scheduled for exact 60s poll")
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="sync-signed-in-idle-zero-1hz")
+
+  // Pin edit sets 3000ms structural debounce (due at 5000ms): exact single-shot wake fires at +3000ms!
+  let _ = match state.pin_url_to_space("https://example.com/timer-pin", "TimerPin", "space-1") { Ok(id) => id; Err(e) => panic(e) }
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() == Some(3000.0), "pin edit arms exact 3000ms single-shot wake")
+  now.v += 2000L
+  t.frame(ms=2000.0)
+  debug_assert(!ctrl.scheduler.is_in_flight(), "must not fire before 3000ms deadline")
+  now.v += 1000L
+  t.frame(ms=1000.0)
+  let r_timer = recv_run_sync(sctx, "exact 3s single-shot wake drove structural sync")
+  now.v += 500L
+  state.handle_sync_event(make_sync_done_ev(ep, r_timer.sync_seq, now.v))
+  t.frame()
+
+  // Window visibility false with dirty browse edit flushes automatically via ui::app_visible hook.
+  let _ = state.open_url("https://example.com/vis-bg", title="VisBG", incognito=false)
+  t.frame()
+  now.v += 1000L
+  t.set_window_state(0, false, false)
+  t.frame()
+  let r_bg = recv_run_sync(sctx, "app_visible=false background flush")
+  now.v += 500L
+  state.handle_sync_event(make_sync_done_ev(ep, r_bg.sync_seq, now.v))
+  t.frame()
+
+  // Returning to foreground after > 30s triggers foreground resume sync automatically.
+  now.v += 35000L
+  t.set_window_state(0, true, true)
+  t.frame()
+  let r_fg = recv_run_sync(sctx, "app_visible=true foreground resume")
+  now.v += 500L
+  state.handle_sync_event(make_sync_done_ev(ep, r_fg.sync_seq, now.v))
+  t.frame()
+
+  // Turning Sync OFF stops all timers & blocks future wakes cleanly.
+  state.set_sync_feature_enabled(false)
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() is None, "turning Sync OFF cancels wake")
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="sync-disabled-again-idle-quiet")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "0 unexpected extra RunSync")
+}
+
+test "sync wake draws zero idle frames while unready and dispatches once when ready" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl = MobileAuthSyncController::new(cfg, "", mobile_core::Platform::IOS)
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  state.attach_persist_worker(pw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let _ = ctrl.activate_session("tok-spin", Some("spin@example.com"), now_ms=now.v)
+  let t = make_tester(state)
+
+  // Make scheduler overdue while device_id is empty and sync worker is missing.
+  now.v = 100000L
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() is None, "empty device_id + no worker must not arm timer")
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="empty-devid-no-worker-zero-spin")
+
+  // Attach worker while device_id is still empty -> still zero timer wakes.
+  state.attach_sync_worker(sw)
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() is None, "empty device_id with worker still arms 0 timers")
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="empty-devid-zero-spin")
+
+  // Enter Failed state while device_id arrives -> still zero timer wakes.
+  debug_assert(state.request_persisted_load(), "enter Loading")
+  state.handle_persist_event(PersistEv::LoadedState(1, Err("disk corrupt")))
+  state.handle_persist_event(PersistEv::LoadedDeviceId(Ok("ios-dev-spin")))
+  t.frame()
+  debug_assert(state.state_load_phase() == StateLoadPhase::Failed && state.next_sync_wake_delay_ms() is None, "Failed phase arms 0 timers")
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="failed-phase-zero-spin")
+
+  // Recover to Ready -> overdue scheduler fires exactly one RunSync.
+  debug_assert(state.request_persisted_load(), "retry Loading")
+  state.handle_persist_event(PersistEv::LoadedState(2, Ok(None)))
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() is Some(_), "ready + overdue arms single wake")
+  t.frame(ms=100.0)
+  let _ = recv_run_sync(sctx, "ready after Failed+LoadedDeviceId+attach_sync_worker")
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "0 extra RunSync")
+}
+
+test "toggling sync feature during startup load preserves persisted preferences" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state.attach_persist_worker(pw)
+  let t = make_tester(state)
+
+  debug_assert(state.request_persisted_load(), "enter Loading")
+  state.set_sync_feature_enabled(true)
+  let disk_snap = "{\"tabs\":[],\"archived_tabs\":[],\"active_tab_id\":null,\"settings\":{\"open_to\":\"search\",\"search_engine\":\"duckduckgo\",\"archive_after\":\"never\",\"sync_feature_enabled\":false},\"next_id\":1}"
+  state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(disk_snap))))
+  t.frame()
+  debug_assert(state.sync_feature_enabled(), "startup toggle replayed sync_feature_enabled=true")
+  debug_assert(state.manager.v.settings.archive_after == mobile_core::ArchiveAfter::Never, "preserved disk archive_after=never")
+  debug_assert(state.manager.v.settings.search_engine == mobile_core::SearchEngine::DuckDuckGo, "preserved disk search_engine=duckduckgo")
+  t.dispose()
+}
+
+test "narrow 320pt browse sync recovery banner stays single-line" {
+  let now_n = signals::ref_new(1000L)
+  let st_n = MobileAppState::new(clock=fn() { now_n.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl_n = MobileAuthSyncController::new(cfg, "ios-dev-narrow", mobile_core::Platform::IOS)
+  let (sw_n, _sctx_n) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  st_n.attach_sync_controller(ctrl_n)
+  st_n.attach_sync_worker(sw_n)
+  st_n.set_sync_feature_enabled(true)
+  let ep_n = ctrl_n.activate_session("tok-n", Some("narrow@example.com"), now_ms=now_n.v)
+  let tn = ui::Tester::tree(fn(root) { app_root_with_state(root, st_n, dark=fn() { false }) }, w=320.0, h=640.0, platform=1, words_over_held=false)
+  tn.frame()
+  debug_assert(st_n.request_sync(), "narrow fail 1")
+  st_n.handle_sync_event(SyncEv::SyncFailed(ep_n, 1, mobile_core::SyncFailureKind::TransportError("e1")))
+  now_n.v = 40000L
+  debug_assert(st_n.request_sync(), "narrow fail 2")
+  st_n.handle_sync_event(SyncEv::SyncFailed(ep_n, 2, mobile_core::SyncFailureKind::TransportError("e2")))
+  tn.frame()
+  match tn.rect_of("Could not update right now. Tap to retry.") {
+    Some((_, _, _, rh)) => debug_assert(rh <= 24.0, "320pt sync banner must stay single-line, got height=\{rh}")
+    None => panic("320pt sync banner footnote missing")
+  }
+  tn.dispose()
 }

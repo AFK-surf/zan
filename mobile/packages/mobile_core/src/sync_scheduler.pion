@@ -368,6 +368,22 @@ pub fn SyncScheduler::on_sync_failure(self : SyncScheduler, now_ms : Int64, auth
   self.promote_in_flight_dirty()
 }
 
+///| Releases `in_flight` when an in-flight sync is cancelled (e.g. Sync feature toggled off),
+///| merging any `in_flight_dirty` and `dirty_while_in_flight` back into `dirty_kind` (Structural > Browse).
+pub fn SyncScheduler::on_sync_cancelled(self : SyncScheduler) -> Unit {
+  if !self.in_flight { return }
+  self.in_flight = false
+  if self.in_flight_dirty is Some(kind) {
+    self.dirty_kind = Some(merge_dirty_kind(self.dirty_kind, kind))
+    if self.in_flight_dirty_due_ms is Some(due) {
+      self.dirty_due_ms = Some(min_due(self.dirty_due_ms, due))
+    }
+    self.in_flight_dirty = None
+    self.in_flight_dirty_due_ms = None
+  }
+  self.promote_in_flight_dirty()
+}
+
 ///| Immediately enters `PausedReauth` and halts all automatic scheduling until `on_session_activated`.
 pub fn SyncScheduler::on_auth_expired(self : SyncScheduler) -> Unit {
   if !self.signed_in { return }

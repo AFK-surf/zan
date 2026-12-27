@@ -8,6 +8,7 @@ import "mobile_ui"
 import "signals"
 import "ui"
 import "view"
+import "zan_sync_core"
 
 struct BrowserSlot {
   tab_id : String
@@ -45,6 +46,7 @@ enum StartupOp {
   UndoArchive(String, Int64)
   SelectTab(String, Int64)
   UpdateSettings(mobile_core::MobileSettings)
+  SetSyncFeatureEnabled(Bool)
 }
 
 ///| Reactive state container for the Zan Mobile walking skeleton.
@@ -70,6 +72,10 @@ pub struct MobileAppState {
   priv pins_load_gen : signals::Ref[Int]
   priv last_state_persist_error : signals::Ref[String]
   priv last_pins_persist_error : signals::Ref[String]
+  priv sync_auth_notice : signals::Ref[String]
+  priv about_open : signals::Signal[Bool]
+  priv auth_entropy : signals::Ref[() -> Result[(String, Bytes), String]]
+  priv android_play_auth_starter : signals::Ref[(Int, String, Array[String]) -> Result[Unit, String]]
 }
 
 pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_int64() }) -> MobileAppState {
@@ -95,6 +101,10 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     pins_load_gen: signals::ref_new(0),
     last_state_persist_error: signals::ref_new(""),
     last_pins_persist_error: signals::ref_new(""),
+    sync_auth_notice: signals::ref_new(""),
+    about_open: signals::signal(false),
+    auth_entropy: signals::ref_new(fn() { Err("auth entropy provider not configured") }),
+    android_play_auth_starter: signals::ref_new(fn(_rid, _cid, _scopes) { Err("Android Google Sign-In host bridge is not wired in this build yet.") }),
   }
 }
 
@@ -545,6 +555,49 @@ pub fn MobileAppState::last_persist_error(self : MobileAppState) -> String {
 pub fn MobileAppState::sync_controller(self : MobileAppState) -> Option[MobileAuthSyncController] { self.sync_ctrl.v }
 pub fn MobileAppState::ctrl_gen(self : MobileAppState) -> Int { self.ctrl_gen.v }
 
+pub fn MobileAppState::sync_feature_enabled(self : MobileAppState) -> Bool {
+  let _ = self.rev.get()
+  self.manager.v.settings.sync_feature_enabled
+}
+
+pub fn MobileAppState::set_sync_feature_enabled(self : MobileAppState, enabled : Bool) -> Unit {
+  if self.manager.v.settings.sync_feature_enabled == enabled { return }
+  if !enabled {
+    self.sync_auth_notice.v = ""
+    if self.sync_ctrl.v is Some(ctrl) {
+      ctrl.pause_for_feature_disable()
+      if self.pins_load_phase.v is PinsLoadPhase::Ready(_) && ctrl.is_signed_in() {
+        self.pins_load_phase.v = PinsLoadPhase::Ready(ctrl.session_epoch())
+      } else if self.pins_load_phase.v is PinsLoadPhase::Loading(_, _) {
+        self.pins_load_phase.v = PinsLoadPhase::Idle
+      }
+    } else if self.pins_load_phase.v is PinsLoadPhase::Loading(_, _) {
+      self.pins_load_phase.v = PinsLoadPhase::Idle
+    }
+  }
+  self.manager.v.settings = mobile_core::MobileSettings::{ ..self.manager.v.settings, sync_feature_enabled: enabled }
+  if enabled && self.sync_ctrl.v is Some(ctrl) {
+    if mobile_core::validate_mobile_device_id(ctrl.store.device_id).is_err() {
+      let _ = self.request_device_id_load()
+    } else if ctrl.is_signed_in() && self.pins_load_phase.v == PinsLoadPhase::Idle {
+      let _ = self.request_pending_pins_load()
+    }
+  }
+  if self.is_buffering_startup() {
+    self.startup_ops.push(StartupOp::SetSyncFeatureEnabled(enabled))
+  } else {
+    self.persist_normal_state()
+  }
+  self.bump()
+}
+
+fn MobileAppState::can_dispatch_sync_now(self : MobileAppState) -> Bool {
+  self.manager.v.settings.sync_feature_enabled && !self.is_buffering_startup() && match self.sync_ctrl.v {
+    Some(c) => c.can_dispatch_sync()
+    None => false
+  }
+}
+
 pub fn MobileAppState::sync_ui_state(self : MobileAppState) -> mobile_core::SyncUiState {
   let _ = self.rev.get()
   match self.sync_ctrl.v { Some(c) => c.store.ui_state; None => mobile_core::SyncUiState::SignedOut }
@@ -552,16 +605,163 @@ pub fn MobileAppState::sync_ui_state(self : MobileAppState) -> mobile_core::Sync
 
 pub fn MobileAppState::sync_banner_kind(self : MobileAppState) -> mobile_core::SyncBannerKind {
   let _ = self.rev.get()
+  if !self.manager.v.settings.sync_feature_enabled { return mobile_core::SyncBannerKind::Hidden }
   match self.sync_ctrl.v { Some(c) => c.scheduler.banner_kind(); None => mobile_core::SyncBannerKind::Hidden }
 }
 
+pub fn MobileAppState::set_auth_entropy_provider(self : MobileAppState, provider : () -> Result[(String, Bytes), String]) -> Unit {
+  self.auth_entropy.v = provider
+}
+
+pub fn MobileAppState::set_android_play_auth_starter(
+  self : MobileAppState,
+  starter : (Int, String, Array[String]) -> Result[Unit, String],
+) -> Unit {
+  self.android_play_auth_starter.v = starter
+}
+
+pub fn MobileAppState::sync_auth_notice(self : MobileAppState) -> String {
+  let _ = self.rev.get()
+  self.sync_auth_notice.v
+}
+
+pub fn MobileAppState::has_active_ios_web_auth(self : MobileAppState) -> Bool {
+  if !self.manager.v.settings.sync_feature_enabled { return false }
+  match self.sync_ctrl.v { Some(c) => c.has_active_ios_web_auth(); None => false }
+}
+
+pub fn MobileAppState::next_sync_wake_delay_ms(self : MobileAppState) -> Option[Double] {
+  if !self.manager.v.settings.sync_feature_enabled { return None }
+  let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return None }
+  if ctrl.has_active_ios_web_auth() { return Some(500.0) }
+  if !self.can_dispatch_sync_now() { return None }
+  match ctrl.scheduler.next_due_ms() {
+    Some(due_ms) => {
+      let delta = (due_ms - self.now()).to_double()
+      Some(if delta < 50.0 { 50.0 } else { delta })
+    }
+    None => None
+  }
+}
+
+pub fn MobileAppState::needs_sync_ticker(self : MobileAppState) -> Bool {
+  self.next_sync_wake_delay_ms().is_some()
+}
+
+fn MobileAppState::sync_wake_key(self : MobileAppState) -> String {
+  let _ = self.rev.get()
+  if !self.manager.v.settings.sync_feature_enabled { return "" }
+  let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return "" }
+  if ctrl.has_active_ios_web_auth() { return "webauth" }
+  if !self.can_dispatch_sync_now() { return "" }
+  match ctrl.scheduler.next_due_ms() {
+    Some(due) => "due:" + due.to_string()
+    None => ""
+  }
+}
+
+pub fn MobileAppState::poll_ios_web_auth(self : MobileAppState) -> Option[mobile_core::AuthCallbackDecision] {
+  if !self.manager.v.settings.sync_feature_enabled { return None }
+  let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return None }
+  let dec = ctrl.poll_ios_web_auth(self.now())
+  if dec.is_some() { self.bump() }
+  dec
+}
+
+pub fn MobileAppState::start_sign_in(self : MobileAppState) -> Result[Int, String] {
+  if !self.manager.v.settings.sync_feature_enabled {
+    return Err("Sync is disabled in About settings.")
+  }
+  let ctrl = match self.sync_ctrl.v {
+    Some(c) => c
+    None => {
+      let msg = "Google Sign-In is not configured for this build."
+      self.sync_auth_notice.v = msg
+      self.bump()
+      return Err(msg)
+    }
+  }
+  if !ctrl.is_auth_configured() {
+    let msg = "Google Sign-In is not configured for this build."
+    self.sync_auth_notice.v = msg
+    self.bump()
+    return Err(msg)
+  }
+  let res = match ctrl.oauth.config.transport {
+    mobile_core::MobileAuthTransport::IosWebAuth => {
+      match (self.auth_entropy.v)() {
+        Ok((oauth_state, verifier_entropy)) => {
+          match ctrl.begin_ios_sign_in(oauth_state, verifier_entropy, self.now()) {
+            Ok((rid, _)) => Ok(rid)
+            Err(e) => Err(e)
+          }
+        }
+        Err(e) => Err(e)
+      }
+    }
+    mobile_core::MobileAuthTransport::AndroidPlayAuth => {
+      match ctrl.begin_android_sign_in(self.now()) {
+        Ok(rid) => {
+          match (self.android_play_auth_starter.v)(rid, ctrl.oauth.config.client_id, [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]) {
+            Ok(_) => Ok(rid)
+            Err(msg) => {
+              ctrl.cancel_active_auth()
+              Err(msg)
+            }
+          }
+        }
+        Err(e) => Err(e)
+      }
+    }
+  }
+  match res {
+    Ok(rid) => {
+      self.sync_auth_notice.v = ""
+      self.bump()
+      Ok(rid)
+    }
+    Err(msg) => {
+      self.sync_auth_notice.v = msg
+      self.bump()
+      Err(msg)
+    }
+  }
+}
+
+pub fn MobileAppState::trigger_sync_recovery(self : MobileAppState) -> Bool {
+  match self.sync_banner_kind() {
+    mobile_core::SyncBannerKind::NeedsReauth => self.start_sign_in().is_ok()
+    mobile_core::SyncBannerKind::ConsecutiveFailures(_) => self.request_sync()
+    mobile_core::SyncBannerKind::Hidden => false
+  }
+}
+
+fn MobileAppState::sync_banner_key(self : MobileAppState) -> String {
+  match self.sync_banner_kind() {
+    mobile_core::SyncBannerKind::Hidden => ""
+    mobile_core::SyncBannerKind::NeedsReauth => "reauth"
+    mobile_core::SyncBannerKind::ConsecutiveFailures(_) => "retry"
+  }
+}
+
+fn MobileAppState::sync_settings_mode(self : MobileAppState) -> String {
+  let _ = self.rev.get()
+  match self.sync_ctrl.v {
+    Some(c) if c.is_signed_in() => "signed_in"
+    Some(c) if c.store.ui_state == mobile_core::SyncUiState::PausedReauth => "reauth"
+    _ => "signed_out"
+  }
+}
+
 fn MobileAppState::mark_sync_dirty(self : MobileAppState, kind : mobile_core::SyncDirtyKind) -> Unit {
+  if !self.manager.v.settings.sync_feature_enabled { return }
   if self.sync_ctrl.v is Some(ctrl) {
     ctrl.scheduler.mark_dirty(kind, self.now())
   }
 }
 
 pub fn MobileAppState::on_app_visibility_change(self : MobileAppState, visible : Bool) -> Unit {
+  if !self.manager.v.settings.sync_feature_enabled { return }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
   if ctrl.scheduler.on_visibility_change(visible, self.now()).is_some() {
     let _ = self.request_sync()
@@ -569,6 +769,7 @@ pub fn MobileAppState::on_app_visibility_change(self : MobileAppState, visible :
 }
 
 pub fn MobileAppState::on_network_online_change(self : MobileAppState, online : Bool) -> Unit {
+  if !self.manager.v.settings.sync_feature_enabled { return }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
   if ctrl.scheduler.on_online_change(online, self.now()).is_some() {
     let _ = self.request_sync()
@@ -576,6 +777,7 @@ pub fn MobileAppState::on_network_online_change(self : MobileAppState, online : 
 }
 
 pub fn MobileAppState::on_other_devices_opened(self : MobileAppState) -> Unit {
+  if !self.manager.v.settings.sync_feature_enabled { return }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
   if ctrl.scheduler.on_other_devices_opened(self.now()).is_some() {
     let _ = self.request_sync()
@@ -583,7 +785,7 @@ pub fn MobileAppState::on_other_devices_opened(self : MobileAppState) -> Unit {
 }
 
 pub fn MobileAppState::tick_sync_scheduler(self : MobileAppState) -> Bool {
-  if self.is_buffering_startup() { return false }
+  if !self.can_dispatch_sync_now() { return false }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return false }
   if ctrl.scheduler.poll_due(self.now()).is_some() {
     return self.request_sync()
@@ -593,6 +795,13 @@ pub fn MobileAppState::tick_sync_scheduler(self : MobileAppState) -> Bool {
 
 pub fn MobileAppState::attach_persist_worker(self : MobileAppState, w : ui::Worker[PersistCmd, PersistEv]) -> Unit {
   self.persist_worker.v = Some(w)
+}
+
+pub fn MobileAppState::attach_sync_worker(self : MobileAppState, w : ui::Worker[SyncCmd, SyncEv]) -> Unit {
+  if self.sync_ctrl.v is Some(c) {
+    c.attach_worker(w)
+    self.bump()
+  }
 }
 
 pub fn MobileAppState::attach_sync_controller(self : MobileAppState, ctrl : MobileAuthSyncController) -> Unit {
@@ -641,6 +850,15 @@ pub fn MobileAppState::request_persisted_load(self : MobileAppState) -> Bool {
   }
   self.bump()
   true
+}
+
+pub fn MobileAppState::request_device_id_load(self : MobileAppState) -> Bool {
+  let w = match self.persist_worker.v { Some(x) => x; None => return false }
+  let prefix = match self.sync_ctrl.v {
+    Some(c) if c.platform == mobile_core::Platform::Android => "android-"
+    _ => "ios-"
+  }
+  w.send(PersistCmd::LoadDeviceId(prefix))
 }
 
 pub fn MobileAppState::request_pending_pins_load(self : MobileAppState) -> Bool {
@@ -743,6 +961,9 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
                   let _ = self.manager.v.select_tab(tid, ts)
                 }
                 UpdateSettings(st) => { self.manager.v.settings = st }
+                SetSyncFeatureEnabled(en) => {
+                  self.manager.v.settings = mobile_core::MobileSettings::{ ..self.manager.v.settings, sync_feature_enabled: en }
+                }
               }
             }
             if was_incog { self.manager.v.set_incognito_mode(true) }
@@ -755,6 +976,18 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
     }
     SavedState(Ok(_)) => if self.last_state_persist_error.v != "" { self.last_state_persist_error.v = ""; self.bump() }
     SavedState(Err(e)) => { self.last_state_persist_error.v = e; self.bump() }
+    LoadedDeviceId(Ok(id)) => {
+      if self.sync_ctrl.v is Some(ctrl) && ctrl.set_device_id(id) {
+        if ctrl.is_signed_in() && self.pins_load_phase.v == PinsLoadPhase::Idle {
+          let _ = self.request_pending_pins_load()
+        }
+        self.bump()
+      }
+    }
+    LoadedDeviceId(Err(e)) => {
+      self.last_state_persist_error.v = e
+      self.bump()
+    }
     LoadedPendingPins(cg, ep, gen, expected_acc, res) => {
       if cg != self.ctrl_gen.v || self.pins_load_phase.v != PinsLoadPhase::Loading(ep, gen) { return }
       let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
@@ -803,6 +1036,7 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
   match ctrl.apply_event(ev, self.now()) {
     Ignored => return
     SessionActivated => {
+      self.sync_auth_notice.v = ""
       self.pins_load_phase.v = PinsLoadPhase::Idle
       let _ = self.request_pending_pins_load()
     }
@@ -820,7 +1054,7 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
 pub fn MobileAppState::pin_url_to_space(self : MobileAppState, url : String, title : String, space_id : String) -> Result[String, String] {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return Err("sync controller not attached") }
   let id = ctrl.store.pin_url_to_space(url, title, space_id, self.now())?
-  ctrl.scheduler.mark_dirty(mobile_core::SyncDirtyKind::Structural, self.now())
+  self.mark_sync_dirty(mobile_core::SyncDirtyKind::Structural)
   self.persist_pending_pins_mutation()
   self.bump()
   Ok(id)
@@ -829,15 +1063,20 @@ pub fn MobileAppState::pin_url_to_space(self : MobileAppState, url : String, tit
 pub fn MobileAppState::unpin_synced_pin(self : MobileAppState, pin_id : String) -> Result[String, String] {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return Err("sync controller not attached") }
   let id = ctrl.store.unpin_from_space(pin_id, self.now())?
-  ctrl.scheduler.mark_dirty(mobile_core::SyncDirtyKind::Structural, self.now())
+  self.mark_sync_dirty(mobile_core::SyncDirtyKind::Structural)
   self.persist_pending_pins_mutation()
   self.bump()
   Ok(id)
 }
 
 pub fn MobileAppState::request_sync(self : MobileAppState) -> Bool {
-  if self.is_buffering_startup() { return false }
+  if !self.manager.v.settings.sync_feature_enabled || self.is_buffering_startup() { return false }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return false }
+  if mobile_core::validate_mobile_device_id(ctrl.store.device_id).is_err() {
+    let _ = self.request_device_id_load()
+    return false
+  }
+  if !ctrl.can_dispatch_sync() { return false }
   let ok = ctrl.request_sync(self.manager.v.tabs, self.now())
   self.bump()
   ok
@@ -853,6 +1092,7 @@ pub fn MobileAppState::complete_android_play_result(
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return mobile_core::AuthCallbackDecision::IgnoredStale("no_sync_controller") }
   let dec = ctrl.complete_android_play_result(rid, play_result, account_key~, host_error~, now_ms=self.now())
   if dec is mobile_core::AuthCallbackDecision::AuthorizedDirectly(_, _) {
+    self.sync_auth_notice.v = ""
     self.pins_load_phase.v = PinsLoadPhase::Idle
     let _ = self.request_pending_pins_load()
   }
@@ -863,6 +1103,7 @@ pub fn MobileAppState::complete_android_play_result(
 pub fn MobileAppState::sign_out_sync(self : MobileAppState) -> Unit {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
   let old_info = ctrl.sign_out()
+  self.sync_auth_notice.v = ""
   self.pins_load_phase.v = PinsLoadPhase::Idle
   if old_info is Some((ep, fk, acc, dev)) {
     if self.persist_worker.v is Some(w) && !w.send(PersistCmd::ClearPendingPins(self.ctrl_gen.v, ep, fk, acc, dev)) {
@@ -872,10 +1113,68 @@ pub fn MobileAppState::sign_out_sync(self : MobileAppState) -> Unit {
   self.bump()
 }
 
+#render_thread
+fn schedule_sync_wake(
+  root : view::View,
+  state : MobileAppState,
+  cancel_ref : signals::Ref[() -> Unit],
+  delay_ms : Double,
+) -> Unit {
+  let prev = cancel_ref.v
+  cancel_ref.v = fn() { }
+  prev()
+  if !root.alive() { return }
+  let due = root.cause_at() + delay_ms
+  cancel_ref.v = root.at_moment_active(due, fn() {
+    cancel_ref.v = fn() { }
+    if !root.alive() { return }
+    if state.has_active_ios_web_auth() {
+      let _ = state.poll_ios_web_auth()
+    }
+    let _ = state.tick_sync_scheduler()
+    if !root.alive() { return }
+    if signals::untracked(fn() { state.has_active_ios_web_auth() }) {
+      schedule_sync_wake(root, state, cancel_ref, 500.0)
+    } else if signals::untracked(fn() {
+      match state.sync_ctrl.v {
+        Some(c) if state.can_dispatch_sync_now() => match c.scheduler.next_due_ms() {
+          Some(due_ms) if due_ms > state.now() => {
+            let delta = (due_ms - state.now()).to_double()
+            Some(if delta < 50.0 { 50.0 } else { delta })
+          }
+          _ => None
+        }
+        _ => None
+      }
+    }) is Some(next_ms) {
+      schedule_sync_wake(root, state, cancel_ref, next_ms)
+    }
+  }, later=true)
+}
+
 ///| Builds the Zan Mobile walking skeleton UI rooted at `root`.
 #render_thread
 pub fn app_root_with_state(root : view::View, state : MobileAppState, dark~ : () -> Bool = ui::system_dark) -> Unit {
-  let _ = root.owns(fn() { state.dispose() })
+  let wake_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
+  let stop_sync_wake = fn() {
+    let stop = wake_cancel.v
+    wake_cancel.v = fn() { }
+    stop()
+  }
+  let _ = root.owns(fn() {
+    stop_sync_wake()
+    state.dispose()
+  })
+  root.reacts(fn() { state.sync_wake_key() }, fn(key) {
+    if key == "" {
+      stop_sync_wake()
+    } else if signals::untracked(fn() { state.next_sync_wake_delay_ms() }) is Some(delay_ms) {
+      schedule_sync_wake(root, state, wake_cancel, delay_ms)
+    } else {
+      stop_sync_wake()
+    }
+  }, at_start=true)
+  root.reacts(ui::app_visible, fn(visible) { state.on_app_visibility_change(visible) }, at_start=false)
   mobile_tokens::provide_preset(root, fn() { mobile_tokens::MobilePreset::default().with_tab_bar(.Floating, labels=true).with_dark(dark()) })
   root.reacts(dark, hostapi::set_dark)
   let tabs = [
@@ -925,6 +1224,30 @@ fn browse_page(v : view::View, state : MobileAppState) -> Unit {
               let _ = mobile_ui::Footnote(msg, text=fn() { state.error_for(key) })
             })
             let _ = mobile_ui::Button(bar, label=fn() { "Retry" }, kind=.Secondary, size=.S, on_press=fn() { let _ = state.retry_tab(key) })
+          },
+        )
+        col.switch_by(
+          fn() { state.sync_banner_key() },
+          fn(bar, key) {
+            let _ = bar.shrink(view::Live::Is(0.0))
+            if key == "" { return }
+            let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).align_items(view::Along::Middle)
+            let _ = bar.box(fn(msg) {
+              let _ = msg.grow(view::Live::Is(1.0))
+              let _ = mobile_ui::Footnote(
+                msg,
+                text=fn() {
+                  if key == "reauth" && state.sync_auth_notice() != "" {
+                    state.sync_auth_notice()
+                  } else {
+                    state.sync_banner_kind().message()
+                  }
+                },
+                lines=mobile_ui::Lines::One,
+              )
+            })
+            let action_label = if key == "reauth" { "Sign In" } else { "Retry Sync" }
+            let _ = mobile_ui::Button(bar, label=fn() { action_label }, kind=.Secondary, size=.S, on_press=fn() { let _ = state.trigger_sync_recovery() })
           },
         )
         let _ = col.box(fn(stage) {
@@ -988,12 +1311,62 @@ fn tabs_page(v : view::View, state : MobileAppState) -> Unit {
 
 #render_thread
 fn settings_page(v : view::View, state : MobileAppState) -> Unit {
-  let _ = mobile_ui::NavPage(
-    v, title=fn() { "Settings" }, mode=.Inline,
-    children=fn(page) {
-      let _ = mobile_ui::ValueRow(page, title=fn() { "Search Engine" }, value=fn() { let _ = state.rev.get(); state.manager.v.settings.search_engine.label() })
-      let _ = mobile_ui::ValueRow(page, title=fn() { "Auto-Archive" }, value=fn() { let _ = state.rev.get(); state.manager.v.settings.archive_after.key() })
-      let _ = mobile_ui::ValueRow(page, title=fn() { "Sync" }, value=fn() { state.sync_ui_state().message() })
+  v.switch_by(
+    fn() { if state.about_open.get() { 1 } else { 0 } },
+    fn(host, sub) {
+      let _ = host.fill()
+      if sub == 0 {
+        let _ = mobile_ui::NavPage(
+          host, title=fn() { "Settings" }, mode=.Inline,
+          children=fn(page) {
+            let _ = mobile_ui::ValueRow(page, title=fn() { "Search Engine" }, value=fn() { let _ = state.rev.get(); state.manager.v.settings.search_engine.label() })
+            let _ = mobile_ui::ValueRow(page, title=fn() { "Auto-Archive" }, value=fn() { let _ = state.rev.get(); state.manager.v.settings.archive_after.key() })
+            let _ = mobile_ui::ListRow(page, title=fn() { "About" }, subtitle=fn() { "Version & experimental features" }, on_press=fn() { state.about_open.set(true) })
+          },
+        )
+        return
+      }
+      let _ = mobile_ui::NavPage(
+        host, title=fn() { "About" }, mode=.Inline,
+        children=fn(page) {
+          let _ = page.box(fn(nav) {
+            let _ = nav.row(view::Live::Is(true)).padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_4)))
+            let _ = mobile_ui::Button(nav, label=fn() { "Back" }, kind=.Secondary, size=.S, on_press=fn() { state.about_open.set(false) })
+          })
+          let _ = mobile_ui::ValueRow(page, title=fn() { "Version" }, value=fn() { "Zan Mobile" })
+          let _ = mobile_ui::ToggleRow(page, title=fn() { "Sync" }, on=fn() { state.sync_feature_enabled() }, on_change=fn(on) { state.set_sync_feature_enabled(on) })
+          page.switch_by(
+            fn() { if state.sync_feature_enabled() { 1 } else { 0 } },
+            fn(sec, enabled) {
+              if enabled == 0 { return }
+              let _ = mobile_ui::ValueRow(sec, title=fn() { "Sync Status" }, value=fn() { state.sync_ui_state().message() })
+              sec.switch_by(
+                fn() { state.sync_settings_mode() },
+                fn(actions, mode) {
+                  let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_12)).padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_8)))
+                  if mode == "signed_in" {
+                    let _ = mobile_ui::Button(actions, label=fn() { "Sync now" }, size=.M, on_press=fn() { let _ = state.request_sync() })
+                    let _ = mobile_ui::Button(actions, label=fn() { "Sign out" }, kind=.Secondary, size=.M, on_press=fn() { state.sign_out_sync() })
+                  } else if mode == "reauth" {
+                    let _ = mobile_ui::Button(actions, label=fn() { "Sign In" }, size=.M, on_press=fn() { let _ = state.start_sign_in() })
+                    let _ = mobile_ui::Button(actions, label=fn() { "Sign out" }, kind=.Secondary, size=.M, on_press=fn() { state.sign_out_sync() })
+                  } else {
+                    let _ = mobile_ui::Button(actions, label=fn() { "Sign in with Google" }, size=.M, on_press=fn() { let _ = state.start_sign_in() })
+                  }
+                },
+              )
+              sec.switch_by(
+                fn() { if state.sync_auth_notice() != "" { 1 } else { 0 } },
+                fn(notice, shown) {
+                  if shown == 0 { return }
+                  let _ = notice.padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_4, mobile_tokens::sp_16, mobile_tokens::sp_8)))
+                  let _ = mobile_ui::Footnote(notice, text=fn() { state.sync_auth_notice() })
+                },
+              )
+            },
+          )
+        },
+      )
     },
   )
 }

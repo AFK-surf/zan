@@ -531,7 +531,7 @@ fn remote_entry_settles_pending(remote : zan_sync_core::LwwEntry, pend : zan_syn
 }
 
 pub struct MobileSyncStore {
-  pub device_id : String
+  pub mut device_id : String
   pub mut ui_state : SyncUiState
   pub mut view : DesktopSyncView
   priv mut remote_spaces : Map[String, zan_sync_core::SpacesDoc]

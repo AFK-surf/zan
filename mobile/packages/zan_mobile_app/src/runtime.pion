@@ -28,6 +28,7 @@ pub fn pending_pins_file_key(account_key : String, device_id : String) -> String
 pub enum PersistCmd {
   LoadState(Int)
   SaveState(String)
+  LoadDeviceId(String)
   LoadPendingPins(Int, Int, Int, String, String)
   SavePendingPins(Int, Int, String, String)
   MergePendingPins(Int, Int, String, String, String, String)
@@ -37,6 +38,7 @@ pub enum PersistCmd {
 pub enum PersistEv {
   LoadedState(Int, Result[Option[String], String])
   SavedState(Result[Unit, String])
+  LoadedDeviceId(Result[String, String])
   LoadedPendingPins(Int, Int, Int, String, Result[Option[String], String])
   SavedPins(Int, Int, Result[Unit, String])
   ClearedPins(Int, Int, Result[Unit, String])
@@ -265,6 +267,39 @@ pub fn MobileAuthSyncController::session_epoch(self : MobileAuthSyncController) 
 pub fn MobileAuthSyncController::persistent_account_key(self : MobileAuthSyncController) -> Option[String] { self.persistent_account_key }
 pub fn MobileAuthSyncController::last_history_count(self : MobileAuthSyncController) -> Int { self.last_history_count }
 pub fn MobileAuthSyncController::is_signed_in(self : MobileAuthSyncController) -> Bool { self.access_token.is_some() }
+pub fn MobileAuthSyncController::has_active_ios_web_auth(self : MobileAuthSyncController) -> Bool { self.ios_web_auth.is_some() }
+
+pub fn MobileAuthSyncController::can_dispatch_sync(self : MobileAuthSyncController) -> Bool {
+  self.access_token.is_some() && self.sync_worker.is_some() && mobile_core::validate_mobile_device_id(self.store.device_id).is_ok()
+}
+
+pub fn MobileAuthSyncController::cancel_active_auth(self : MobileAuthSyncController) -> Unit {
+  self.ios_web_auth = None
+  self.oauth.cancel_pending()
+}
+
+///| Pauses sync when the feature toggle is turned off: cancels any active auth/token exchange,
+///| advances `session_epoch` + `epoch_atom` so all queued worker commands abort with 0 HTTP calls,
+///| releases scheduler `in_flight` (preserving dirty edits), and keeps session token & local store intact.
+pub fn MobileAuthSyncController::pause_for_feature_disable(self : MobileAuthSyncController) -> Unit {
+  self.cancel_active_auth()
+  let _ = self.advance_epoch()
+  self.scheduler.on_sync_cancelled()
+}
+
+pub fn MobileAuthSyncController::is_auth_configured(self : MobileAuthSyncController) -> Bool {
+  mobile_core::validate_mobile_auth_config(self.oauth.config).is_ok()
+}
+
+pub fn MobileAuthSyncController::set_device_id(self : MobileAuthSyncController, id : String) -> Bool {
+  match mobile_core::validate_mobile_device_id(zan_sync_core::trim_ws(id)) {
+    Ok(clean) => {
+      self.store.device_id = clean
+      true
+    }
+    Err(_) => false
+  }
+}
 
 pub fn MobileAuthSyncController::pins_file_key(self : MobileAuthSyncController) -> Option[String] {
   match self.persistent_account_key {
@@ -306,11 +341,23 @@ pub fn MobileAuthSyncController::activate_session(self : MobileAuthSyncControlle
   ep
 }
 
-pub fn MobileAuthSyncController::begin_ios_sign_in(self : MobileAuthSyncController, state : String, verifier_entropy : Bytes, now_ms : Int64) -> Result[(Int, String), String] {
+pub fn MobileAuthSyncController::begin_ios_sign_in(self : MobileAuthSyncController, state : String, verifier_entropy : Bytes, now_ms : Int64, allow_headless~ : Bool = false) -> Result[(Int, String), String] {
   let (rid, auth_url) = self.oauth.start_ios_web_auth(state, verifier_entropy, now_ms)?
   let scheme = mobile_core::derive_ios_reversed_scheme(self.oauth.config.client_id)?
-  self.ios_web_auth = hostapi::web_auth_start(auth_url, scheme=scheme)
-  Ok((rid, auth_url))
+  match hostapi::web_auth_start(auth_url, scheme=scheme) {
+    Some(handle) => {
+      self.ios_web_auth = Some(handle)
+      Ok((rid, auth_url))
+    }
+    None => {
+      if allow_headless {
+        self.ios_web_auth = None
+        return Ok((rid, auth_url))
+      }
+      self.cancel_active_auth()
+      Err("Unable to start sign-in session. Please try again.")
+    }
+  }
 }
 
 pub fn MobileAuthSyncController::handle_ios_callback(self : MobileAuthSyncController, input : mobile_core::AuthCallbackInput, now_ms : Int64) -> mobile_core::AuthCallbackDecision {
