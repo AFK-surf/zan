@@ -24,7 +24,7 @@ fn pd_setup(calls : Array[String]) -> (SidebarStore, ui::Tester) {
 
 ///| Whether `label`'s half of its pair's row is drawn as about to go: its words half there, a dashed frame round them.
 fn pd_leaving(t : ui::Tester, label : String) -> Bool {
-  let (x, y, w, h) = t.get(view::Role::Button, label~).rect
+  let (x, y, w, h) = (match t.query(view::Role::Tab, label~) { Some(n) => n; None => t.get(view::Role::Button, label~) }).rect
   let inside = fn(d : view::Drawn) -> Bool { d.x >= x - 1.0 && d.y >= y - 1.0 && d.x + d.w <= x + w + 1.0 && d.y + d.h <= y + h + 1.0 }
   let mut faint = false
   let mut dashed = false
@@ -51,7 +51,7 @@ test "Pane drag: let go between rows it leaves its pair for there, told before t
     debug_assert(calls.length() == 0, "nothing told while it is held: " + calls.join(","))
     debug_assert(shell_ui::shell_tab_drag_active(), "held in the sidebar")
     // (its pair's own row stays as it was, both halves pressable)
-    let left = t.get(view::Role::Button, label="Left").rect
+    let left = t.get(view::Role::Tab, label="Left").rect
     debug_assert(left.2 > 20.0, "the pair's row stays")
     pd_tell(st, 2, "drop", dx, dy)
     t.run_for(450.0)

@@ -67,6 +67,11 @@ def check_tree(lines, reviewed):
 def check_debt(current, previous):
     for key, (status, methods) in current.items():
         if status.startswith(("gap:", "exempt:")) and previous.get(key) != (status, methods):
+            state, control, ordinal, action = key
+            migrated = (state, "Button/" + control[4:], ordinal, action) if control.startswith("Tab/") else None
+            if (status == "gap:historical" and migrated is not None and migrated not in current
+                    and previous.get(migrated) == (status, methods)):
+                continue
             raise ValueError(f"New or changed runtime debt: {key} [{methods}]")
 
 

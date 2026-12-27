@@ -10,7 +10,7 @@ fn mvm_open(n : Int, calls : Array[String]) -> (SidebarStore, ui::Tester) {
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=640.0, h=700.0, theme=lg::ui_theme, fanout_limit=64)
   store.apply_snapshot(fm_snapshot(folders=n))
   t.draw()
-  let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
+  let (x, y, _, h) = t.get(view::Role::Tab, label="Beta").rect
   t.right_click(x + 30.0, y + h / 2.0)
   t.run_for(500.0)
   (store, t)

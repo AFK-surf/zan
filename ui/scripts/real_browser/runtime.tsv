@@ -4,7 +4,7 @@ case_rename	settings-rename-secondary	Button/Save Rename Profile BrowserProfile	
 case_switch	settings-profiles	Button/Switch to Profile RenamedProfile	0	activate	showProfileInWindow
 gap:historical	app-menu	Button/1Password	0	activate	triggerExtensionAction
 gap:historical	app-menu	Button/Address Bar	0	activate	openCommandOverlay
-gap:historical	app-menu	Button/Alpha	0	activate	activateTab
+gap:historical	app-menu	Tab/Alpha	0	activate	activateTab
 gap:historical	app-menu	Button/New Tab	0	activate	openCommandOverlay
 gap:historical	app-menu	Button/Reload	0	activate	executeCommand
 gap:historical	app-menu	Button/Space Work	0	activate	showProfileInWindow
@@ -28,14 +28,14 @@ gap:historical	settings-profiles	Button/Close Settings	0	activate	overlayClose
 gap:historical	settings-rename-secondary	Button/Close Settings	0	activate	overlayClose
 gap:historical	sidebar	Button/1Password	0	activate	triggerExtensionAction
 case_sidebar_address	sidebar	Button/Address Bar	0	activate	openCommandOverlay
-gap:historical	sidebar	Button/Alpha	0	activate	activateTab
+gap:historical	sidebar	Tab/Alpha	0	activate	activateTab
 gap:historical	sidebar	Button/New Tab	0	activate	openCommandOverlay
 case_sidebar_reload	sidebar	Button/Reload	0	activate	executeCommand
 gap:historical	sidebar	Button/Space Work	0	activate	showProfileInWindow
 gap:historical	sidebar	Button/Toggle Sidebar	0	activate	toggleSidebar
 gap:historical	site-controls	Button/Add Favorite	0	activate	addFavorite
 gap:historical	site-controls	Button/Address Bar	0	activate	openCommandOverlay
-gap:historical	site-controls	Button/Alpha	0	activate	activateTab
+gap:historical	site-controls	Tab/Alpha	0	activate	activateTab
 gap:historical	site-controls	Button/Copy Current URL	0	activate	copyCurrentUrl
 gap:historical	site-controls	Button/Copy URL	0	activate	copyCurrentUrl
 gap:historical	site-controls	Button/Developer Tools	0	activate	executeCommand
@@ -63,7 +63,7 @@ gap:historical	tab-menu	Button/1Password	0	activate	triggerExtensionAction
 gap:historical	tab-menu	Button/Add Split View	0	activate	toggleSplit
 gap:historical	tab-menu	Button/Add to Favorites	0	activate	addFavorite
 gap:historical	tab-menu	Button/Address Bar	0	activate	openCommandOverlay
-gap:historical	tab-menu	Button/Alpha	0	activate	activateTab
+gap:historical	tab-menu	Tab/Alpha	0	activate	activateTab
 gap:historical	tab-menu	Button/Archive Tab	0	activate	archiveTab
 gap:historical	tab-menu	Button/Close Tab	0	activate	closeTab
 gap:historical	tab-menu	Button/Copy URL	0	activate	copyText
@@ -80,44 +80,44 @@ gap:historical	tab-menu	Button/Toggle Sidebar	0	activate	toggleSidebar
 gap:historical	toast	Button/Switch to tab	0	activate	toastAction
 gap:historical	virtual-bottom	Button/Address Bar	0	activate	openCommandOverlay
 gap:historical	virtual-bottom	Button/Reload	0	activate	executeCommand
-gap:historical	virtual-bottom	Button/Row 49	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 50	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 51	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 52	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 53	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 54	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 55	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 56	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 57	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 58	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 59	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 60	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 61	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 62	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 63	0	activate	activateTab
-gap:historical	virtual-bottom	Button/Row 64	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 49	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 50	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 51	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 52	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 53	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 54	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 55	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 56	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 57	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 58	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 59	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 60	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 61	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 62	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 63	0	activate	activateTab
+gap:historical	virtual-bottom	Tab/Row 64	0	activate	activateTab
 gap:historical	virtual-bottom	Button/Space Work	0	activate	showProfileInWindow
 gap:historical	virtual-bottom	Button/Toggle Sidebar	0	activate	toggleSidebar
 gap:historical	virtual-top	Button/Address Bar	0	activate	openCommandOverlay
 gap:historical	virtual-top	Button/New Tab	0	activate	openCommandOverlay
 gap:historical	virtual-top	Button/Reload	0	activate	executeCommand
-gap:historical	virtual-top	Button/Row 1	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 10	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 11	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 12	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 13	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 14	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 15	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 16	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 2	0	activate	activateTab
-case_drag_before	virtual-top	Button/Row 2	0	drag-before:Row 1	moveTab
-gap:historical	virtual-top	Button/Row 3	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 4	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 5	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 6	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 7	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 8	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 9	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 1	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 10	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 11	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 12	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 13	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 14	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 15	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 16	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 2	0	activate	activateTab
+case_drag_before	virtual-top	Tab/Row 2	0	drag-before:Row 1	moveTab
+gap:historical	virtual-top	Tab/Row 3	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 4	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 5	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 6	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 7	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 8	0	activate	activateTab
+gap:historical	virtual-top	Tab/Row 9	0	activate	activateTab
 gap:historical	virtual-top	Button/Space Work	0	activate	showProfileInWindow
 gap:historical	virtual-top	Button/Toggle Sidebar	0	activate	toggleSidebar
 local	app-menu	Button/Create New	0	activate	-
@@ -175,7 +175,7 @@ local	settings-rename-secondary	Button/Spaces	0	activate	-
 local	settings-rename-secondary	TextField/Filter Settings	0	activate	-
 local	settings-rename-secondary	TextField/New Profile Name	0	activate	-
 local	settings-rename-secondary	TextField/Rename Profile	0	activate	-
-local	sidebar	Button/Alpha	0	context-menu	-
+local	sidebar	Tab/Alpha	0	context-menu	-
 local	sidebar	Button/Create New	0	activate	-
 local	sidebar	Button/Hide Pinned Tabs of Work	0	activate	-
 local	sidebar	Button/Library	0	activate	-

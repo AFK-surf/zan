@@ -26,7 +26,7 @@ fn mm_drawn(t : ui::Tester, dark : Bool) -> Option[(Double, Double, Double, Doub
 
 fn mm_open(t : ui::Tester, kind : String) -> Unit {
   if kind == "tab" {
-    let (x, y, _, h) = t.get(view::Role::Button, label="Alpha").rect
+    let (x, y, _, h) = t.get(view::Role::Tab, label="Alpha").rect
     t.right_click(x + 4.0, y + h / 2.0)
   } else {
     t.click(view::Role::Button, label=if kind == "create" { "Create New" } else { "Zan Menu" })
@@ -113,7 +113,7 @@ test "menus unfold from what opened them, fold back into it, take no press on th
         t.frame(ms=1000.0 / 60.0)
         debug_assert(mm_drawn(t, dark) is Some(_), "\{label}: still on its way out")
         calls.clear()
-        t.click(view::Role::Button, label="Beta")
+        t.click(view::Role::Tab, label="Beta")
         t.draw()
         let mut activated = false
         for c in calls { if c.starts_with("activateTab") { activated = true } }

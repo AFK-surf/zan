@@ -38,7 +38,7 @@ test "New Folder placeholder inserts at exact final slot (root-end and subfolder
     let nf_rect = t.get(view::Role::TextField, label="New Folder Name").rect
     debug_assert(nf_rect.2 >= 140.0 && nf_rect.3 >= 14.0, "nf_rect must have real size: x=\{nf_rect.0}, y=\{nf_rect.1}, w=\{nf_rect.2}, h=\{nf_rect.3}")
     let beta_rect = t.get(view::Role::Button, label="Beta").rect
-    let pin_rect = t.get(view::Role::Button, label="PinTab").rect
+    let pin_rect = t.get(view::Role::Tab, label="PinTab").rect
     debug_assert(nf_rect.1 > beta_rect.1 && nf_rect.1 < pin_rect.1, "top-level placeholder sits between last root folder and pinned tabs: nf=\{nf_rect.1}, beta=\{beta_rect.1}, pin=\{pin_rect.1}")
     debug_assert(t.contrast_faults().length() == 0, "light contrast clean while creating top-level folder")
 
@@ -54,7 +54,7 @@ test "New Folder placeholder inserts at exact final slot (root-end and subfolder
     zan_open_new_folder(store)
     t.draw()
     t.type_text("Draft")
-    let today_rect = t.get(view::Role::Button, label="TodayTab").rect
+    let today_rect = t.get(view::Role::Tab, label="TodayTab").rect
     t.tap(today_rect.0 + 40.0, today_rect.1 + 16.0)
     t.run_for(120.0)
     debug_assert(!store.new_folder_open.get() && calls.contains("createFolder:{\"name\":\"Draft\",\"spaceId\":\"sp-work\"}"), "outside click commits non-empty new folder: " + calls.join(","))
@@ -78,7 +78,7 @@ test "New Folder placeholder inserts at exact final slot (root-end and subfolder
     let sub_rect = t.get(view::Role::TextField, label="New Folder Name").rect
     let alpha_rect = t.get(view::Role::Button, label="Alpha").rect
     let child_rect = t.get(view::Role::Button, label="Child").rect
-    let ftab_rect = t.get(view::Role::Button, label="FolderTab").rect
+    let ftab_rect = t.get(view::Role::Tab, label="FolderTab").rect
     debug_assert(sub_rect.1 > child_rect.1 && sub_rect.1 < ftab_rect.1, "subfolder placeholder lands after Child and before FolderTab: sub=\{sub_rect.1}, child=\{child_rect.1}, ftab=\{ftab_rect.1}")
     debug_assert(sub_rect.0 > alpha_rect.0 + 10.0, "subfolder placeholder is indented under Alpha: sub_x=\{sub_rect.0}, alpha_x=\{alpha_rect.0}")
 
@@ -154,7 +154,7 @@ test "Rename Folder: context menu entry, inline edit commit/cancel/IME/outside-c
     folder_rename_open(store, "f-alpha")
     t.draw()
     t.type_text("Renamed")
-    let today_rect = t.get(view::Role::Button, label="TodayTab").rect
+    let today_rect = t.get(view::Role::Tab, label="TodayTab").rect
     t.tap(today_rect.0 + 40.0, today_rect.1 + 16.0)
     t.run_for(150.0)
     debug_assert(!store.folder_rename.at.has("f-alpha") && calls.contains("renameFolder:{\"id\":\"f-alpha\",\"name\":\"Renamed\"}"), "outside click commits renameFolder: " + calls.join(","))

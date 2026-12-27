@@ -362,7 +362,7 @@ test "private window look: Arc's Incognito sidebar at 180, 240 and 280pt, always
         guard t.query(view::Role::Button, label="New Tab", within=t.get(view::Role::Group, label="Tabs")) is Some(nt) else { abort(label + ": no New Tab row") }
         debug_assert(nt.rect.1 > cy + ch, label + ": New Tab under the chip")
         // Hovered: Clear at the row's end, on the chip's line, clear of it; a hovered tab shows its close.
-        guard t.query(view::Role::Button, label="Beta") is Some(beta) else { abort(label + ": no Beta row") }
+        guard t.query(view::Role::Tab, label="Beta") is Some(beta) else { abort(label + ": no Beta row") }
         t.move_to(beta.rect.0 + beta.rect.2 / 2.0, beta.rect.1 + beta.rect.3 / 2.0)
         t.draw()
         t.run_for(300.0)
@@ -481,7 +481,7 @@ test "private window look: no Pin in a private window's menus or bar, and a tab 
     for found in t.drawn_words_found() { words.push(found.3) }
     debug_assert(!words.contains("Old Folder"), "no folder in a private window (\{words.join("|")})")
     guard t.query(view::Role::Text, label="Private Window") is Some(chip) else { abort("no Private chip") }
-    guard t.query(view::Role::Button, label="Beta") is Some(beta) else { abort("the pinned tab is gone: \{words.join("|")}") }
+    guard t.query(view::Role::Tab, label="Beta") is Some(beta) else { abort("the pinned tab is gone: \{words.join("|")}") }
     let rows = t.all(view::Role::Button, label="New Tab")
     let mut nt_y = 1.0e9
     for r in rows { if r.rect.1 < nt_y { nt_y = r.rect.1 } }
@@ -489,7 +489,7 @@ test "private window look: no Pin in a private window's menus or bar, and a tab 
     // Its menu offers Unpin (it is pinned), an unpinned tab's offers no Pin.
     for c in [("Beta", true), ("Alpha", false)] {
       let (label, pinned) = c
-      let b = t.get(view::Role::Button, label=label).rect
+      let b = (match t.query(view::Role::Tab, label=label) { Some(n) => n; None => t.get(view::Role::Button, label=label) }).rect
       t.right_click(b.0 + b.2 * 0.4, b.1 + b.3 * 0.5)
       t.draw()
       t.run_for(500.0)

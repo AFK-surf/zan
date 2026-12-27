@@ -75,10 +75,10 @@ test "the Space's title shows its icon (Layers for none), a chevron in its place
       let (rest_shape, _) = sh_square(t)
       debug_assert(rest_shape > 0x80L, "a Space with no icon shows the Spaces' Layers at rest (alpha \{rest_shape})")
       let name_rest = sh_name_x(t)
-      let (tx, _, _, _) = t.get(view::Role::Button, label="Today 1").rect
+      let (tx, _, _, _) = t.get(view::Role::Tab, label="Today 1").rect
       let mut title_x = 1.0e9
       let mut fav_x = 1.0e9
-      let (_, ty, _, th) = t.get(view::Role::Button, label="Today 1").rect
+      let (_, ty, _, th) = t.get(view::Role::Tab, label="Today 1").rect
       for g in t.drawn_glyphs() {
         let (x, y, _) = g
         if y >= ty && y <= ty + th && x > tx + 30.0 && x < title_x { title_x = x }
@@ -143,10 +143,10 @@ test "the Space's title shows its icon (Layers for none), a chevron in its place
     debug_assert((sh_name_x(t) - name0).abs() < 0.01, "the name stays put")
     t.click(view::Role::Button, label="Hide Pinned Tabs of Work")
     t.run_for(300.0)
-    debug_assert(t.query(view::Role::Button, label="Pin 0") is None && t.query(view::Role::Button, label="Today 1") is Some(_), "the pinned tabs fold away")
+    debug_assert(t.query(view::Role::Tab, label="Pin 0") is None && t.query(view::Role::Tab, label="Today 1") is Some(_), "the pinned tabs fold away")
     t.click(view::Role::Button, label="Show Pinned Tabs of Work")
     t.run_for(300.0)
-    debug_assert(t.query(view::Role::Button, label="Pin 0") is Some(_), "and back")
+    debug_assert(t.query(view::Role::Tab, label="Pin 0") is Some(_), "and back")
     t.move_to(120.0, 560.0)
     t.run_for(300.0)
     let (s2, g2) = sh_square(t)
@@ -172,12 +172,12 @@ test "Scroll to Bottom floats over the list's foot while more of it lies below, 
       debug_assert(by + bh <= lib.1 - 8.0, "clear of the foot bar (button foot \{by + bh}, foot bar \{lib.1})")
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=if dark { "to-foot-dark" } else { "to-foot-light" })
       debug_assert(t.contrast_faults().length() == 0, "Scroll to Bottom contrast_faults == 0 (dark \{dark})")
-      debug_assert(t.query(view::Role::Button, label="Today 39") is None, "the list's last tab is out of sight")
+      debug_assert(t.query(view::Role::Tab, label="Today 39") is None, "the list's last tab is out of sight")
 
       // 2. Pressed: the list goes to its foot (its last tab in sight) and the button goes, laid out nowhere.
       t.click(view::Role::Button, label="Scroll to Bottom")
       t.run_for(900.0)
-      debug_assert(t.query(view::Role::Button, label="Today 39") is Some(_), "the list's last tab comes into sight")
+      debug_assert(t.query(view::Role::Tab, label="Today 39") is Some(_), "the list's last tab comes into sight")
       debug_assert(t.query(view::Role::Button, label="Scroll to Bottom") is None, "the button goes at the foot")
       let mut faint = true
       for s in t.drawn_shadows() {
@@ -189,7 +189,7 @@ test "Scroll to Bottom floats over the list's foot while more of it lies below, 
       debug_assert(faint, "nothing of it is drawn at the foot")
 
       // 3. Scrolled back up by the wheel: it comes again.
-      let (lx, ly, _, _) = t.get(view::Role::Button, label="Today 30").rect
+      let (lx, ly, _, _) = t.get(view::Role::Tab, label="Today 30").rect
       t.wheel(lx + 60.0, ly + 10.0, -400.0)
       t.run_for(600.0)
       debug_assert(t.query(view::Role::Button, label="Scroll to Bottom") is Some(_), "it comes back once the list is off its foot")
@@ -241,7 +241,7 @@ test "Scroll to Bottom takes no press, key or focus on its way out, and a quick 
     debug_assert(t.query(view::Role::Button, label="Scroll to Bottom") is None, "gone at the foot")
 
     // 2. Back up: it comes again without taking the keyboard's focus.
-    let (lx, ly, _, _) = t.get(view::Role::Button, label="Today 30").rect
+    let (lx, ly, _, _) = t.get(view::Role::Tab, label="Today 30").rect
     t.wheel(lx + 60.0, ly + 10.0, -400.0)
     t.run_for(600.0)
     debug_assert(t.query(view::Role::Button, label="Scroll to Bottom", disabled=false) is Some(_), "back off the foot")
@@ -270,7 +270,7 @@ test "the Space's title folds nothing pinned without moving the list, and a Spac
     store.apply_snapshot(parse_snapshot_json(sh_snapshot("", 0, 40)))
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme)
     t.run_for(300.0)
-    let (lx, ly, _, _) = t.get(view::Role::Button, label="Today 3").rect
+    let (lx, ly, _, _) = t.get(view::Role::Tab, label="Today 3").rect
     t.wheel(lx + 60.0, ly + 10.0, 300.0)
     t.run_for(600.0)
     let off = t.list_offset()
@@ -334,7 +334,7 @@ test "the Space header's trailing ... button hides at rest, reveals on hover, op
       t.run_for(300.0)
       debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == "sp-w", "clicking ... opens the Space menu")
       debug_assert(t.query(view::Role::Button, label="Hide Pinned Tabs of Work") is Some(_), "clicking ... does not fold pinned tabs")
-      debug_assert(t.query(view::Role::Button, label="Pin 0") is Some(_), "pinned tabs stay visible")
+      debug_assert(t.query(view::Role::Tab, label="Pin 0") is Some(_), "pinned tabs stay visible")
       let (_, py, _, _) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
       debug_assert(py >= my + mh, "Space menu anchors below the ... button (py \{py}, button foot \{my + mh})")
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=if dark { "space-more-menu-dark" } else { "space-more-menu-light" })
@@ -407,7 +407,7 @@ test "the Space header's ... button supports keyboard focus, Escape focus restor
     t.host_says_finger(Some(false))
     t.run_for(50.0)
     debug_assert(store.context_menu_kind.get() == "", "touch during fade-out does not open Space menu")
-    debug_assert(t.query(view::Role::Button, label="Hide Pinned Tabs of Work") is Some(_) && t.query(view::Role::Button, label="Pin 0") is Some(_), "touch during fade-out does not fall through to fold pinned tabs")
+    debug_assert(t.query(view::Role::Button, label="Hide Pinned Tabs of Work") is Some(_) && t.query(view::Role::Tab, label="Pin 0") is Some(_), "touch during fade-out does not fall through to fold pinned tabs")
     t.move_to(120.0, 480.0)
     t.host_says_finger(None)
     t.run_for(300.0)

@@ -368,14 +368,14 @@ def case_folders(browser):
         raise RuntimeError("Distinct native folders share an ID")
     browser.click("Add Active Tab to Folder FolderToExercise", control_type="Button")
     browser.click("Close Settings", control_type="Button")
-    browser.control("Profile smoke", control_type="Button")
+    browser.control("Profile smoke", control_type="TabItem")
 
     def disclosure(stage, collapsed, visible):
         def changed():
             record = folders(browser).get("FolderToExercise", {})
             return (record.get("id") == retained["FolderToExercise"] and record.get("collapsed") is collapsed
                     and len(find_control(browser.desktop, "FolderToExercise", "Button")) == 1
-                    and len(find_control(browser.desktop, "Profile smoke", "Button")) == int(visible))
+                    and len(find_control(browser.desktop, "Profile smoke", "TabItem")) == int(visible))
         until(stage, changed, browser.proc)
         browser.check(stage)
 
@@ -392,7 +392,7 @@ def case_folders(browser):
     if browser.cdp("Browser.getWindowForTarget", targetId=other)["windowId"] != window:
         raise AssertionError("Folder fixture opened in another window")
     browser.cdp("Target.activateTarget", targetId=other)
-    browser.control("Outside folder", control_type="Button")
+    browser.control("Outside folder", control_type="TabItem")
     session = browser.cdp("Target.attachToTarget", targetId=other, flatten=True)["sessionId"]
     def active():
         result = browser.cdp("Runtime.evaluate", session=session, returnByValue=True,
@@ -1287,13 +1287,18 @@ def case_drag_before(browser):
         raise
 
     def row_if_ready(label, fraction=.5):
-        matches = browser.desktop.sidebar_buttons(label)
+        matches = browser.desktop.sidebar_tabs(label)
         if len(matches) > 1:
             raise RuntimeError(f"Ambiguous visible native control: {label}")
         return browser.desktop.row_point(matches[0], fraction) if matches else None
 
     def row(label, fraction=.5):
-        return browser.desktop.row_point(browser.control(label, sidebar=True), fraction)
+        def unique():
+            matches = browser.desktop.sidebar_tabs(label)
+            if len(matches) > 1:
+                raise RuntimeError(f"Ambiguous visible native control: {label}")
+            return matches[0] if matches else None
+        return browser.desktop.row_point(until(label, unique, browser.proc), fraction)
 
     previous = None
 
@@ -1314,7 +1319,7 @@ def case_drag_before(browser):
     except Exception:
         dump_diagnostics()
         raise
-    with TRACE.input(browser, "case_drag_before", "virtual-top", "Button", "Row 2", until,
+    with TRACE.input(browser, "case_drag_before", "virtual-top", "Tab", "Row 2", until,
                      action="drag-before:Row 1"):
         if sys.platform == "darwin":
             began = browser.desktop.drag(start, end, steps=20)

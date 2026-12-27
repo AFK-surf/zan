@@ -64,6 +64,12 @@ def _find_buttons(browser, label):
     return browser.desktop.find(label, control_type="Button")
 
 
+def _find_tabs(browser, label):
+    if sys.platform == "darwin":
+        return browser.desktop.find(label, role="AXRadioButton")
+    return browser.desktop.find(label, control_type="TabItem")
+
+
 def _press_control(browser, control, *, resolve=None):
     if sys.platform == "win32":
         from win_uia import invoke_control
@@ -73,7 +79,7 @@ def _press_control(browser, control, *, resolve=None):
 
 
 def press(browser, label, *, control_type="Button"):
-    if sys.platform == "win32":
+    if sys.platform == "win32" and control_type != "TabItem":
         from win_uia import invoke_control
         invoke_control(lambda: browser.control(label, control_type=control_type))
     else:
@@ -114,7 +120,7 @@ def dismiss_settings(browser, until):
 
 def save(browser, until, url):
     target = browser.cdp("Target.createTarget", url=url)["targetId"]
-    browser.control(TITLE, control_type="Button")
+    browser.control(TITLE, control_type="TabItem")
     url = pages(browser)[target]
     browser.settings()
     browser.fill("Filter Settings", "Favorites")
@@ -132,7 +138,7 @@ def save(browser, until, url):
     dismiss_settings(browser, until)
     browser.cdp("Target.closeTarget", targetId=target)
     until("only the Essentials tile retains the closed title",
-          lambda: target not in pages(browser) and len(_find_buttons(browser, TITLE)) == 1, browser.proc)
+          lambda: target not in pages(browser) and len(_find_tabs(browser, TITLE)) == 1, browser.proc)
     browser.check("favorite saved to Default")
     return favorite
 
@@ -144,7 +150,7 @@ def reopen_and_remove(browser, favorite, until):
     before = pages(browser)
     if favorite["url"] in before.values():
         raise AssertionError("Fixture URL already open before tile activation")
-    press(browser, TITLE)
+    press(browser, TITLE, control_type="TabItem")
     def opened():
         current = pages(browser)
         fresh = current.keys() - before.keys()

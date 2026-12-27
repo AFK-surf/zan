@@ -243,6 +243,49 @@ void TestShouldRequestHostFocusOnRemoteAxFocus() {
                                                RemoteAxRole::kTextField));
 }
 
+void TestSidebarTabSelectedFlagPreservesVirtualNodes() {
+  zan::RemoteAxTree tree;
+  const std::string sep(1, '\x1f');
+  auto tab_line = [&](int32_t id, const char* flags, const char* label) {
+    return "N" + sep + std::to_string(id) + sep + "Tab" + sep + flags + sep +
+           "8" + sep + std::to_string(id * 40) + sep + "200" + sep + "36" + sep +
+           label + sep + sep + sep + sep + sep + sep + "af" + sep +
+           std::to_string(id) + sep;
+  };
+  const std::string initial =
+      "T" + sep + "1" + sep + "0\n" +
+      "N" + sep + "0" + sep + "Group" + sep + sep + "0" + sep + "0" + sep +
+      "240" + sep + "600" + sep + "Sidebar" + sep + sep + sep + sep + sep +
+      sep + sep + "0" + sep + "10,20,30\n" +
+      tab_line(10, "s", "Tab One") + "\n" +
+      tab_line(20, "", "Tab Two") + "\n" +
+      tab_line(30, "", "Tab Three") + "\n";
+  assert(tree.ApplyWireUpdate(initial));
+  assert(zan::MapRemoteAxRole(tree.Find(10)->role) == zan::RemoteAxRole::kTab);
+  assert(tree.Find(10)->HasFlag('s'));
+  assert(!tree.Find(20)->HasFlag('s'));
+  assert(!tree.Find(30)->HasFlag('s'));
+
+  // Switching active tab 10 -> 20 flips `'s'` in place: `Tab` is a selectable
+  // role so `has_selected_attr_` stays true and virtual nodes are updated in
+  // place with zero removals and zero inserts.
+  const std::string switched =
+      "T" + sep + "0" + sep + "0\n" +
+      tab_line(10, "", "Tab One") + "\n" +
+      tab_line(20, "s", "Tab Two") + "\n";
+  assert(tree.ApplyWireUpdate(switched));
+  assert(!tree.Find(10)->HasFlag('s'));
+  assert(tree.Find(20)->HasFlag('s'));
+  assert(!tree.Find(30)->HasFlag('s'));
+
+  const std::vector<FakeNode> prev = {{10, 1}, {20, 1}, {30, 1}};
+  const auto stats = ApplyDiffPlan(prev, {true, true, true}, {10, 20, 30}, 2);
+  assert(stats.removals == 0 && stats.moves == 0 && stats.inserts == 0);
+  assert(stats.children[0].generation == 1);
+  assert(stats.children[1].generation == 1);
+  assert(stats.children[2].generation == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -254,5 +297,6 @@ int main() {
   TestEmptyAndMixedEdits();
   TestAllPermutationsOfSizeFive();
   TestShouldRequestHostFocusOnRemoteAxFocus();
+  TestSidebarTabSelectedFlagPreservesVirtualNodes();
   return 0;
 }

@@ -13,7 +13,7 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=360.0, h=840.0, theme=lg::ui_theme)
     t.run_for(200.0)
     for target in ["Notes", "Reading"] {
-      let (x,y,_,h) = t.get(view::Role::Button, label=target).rect
+      let (x,y,_,h) = (match t.query(view::Role::Tab, label=target) { Some(n) => n; None => t.get(view::Role::Button, label=target) }).rect
       t.right_click(x + 42.0,y + h/2.0)
       t.run_for(500.0)
       let (px,py,pw,_) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
@@ -22,7 +22,7 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
       debug_assert(t.contrast_faults().length() == 0, "context menu text contrast")
       t.key(ui::key_escape)
       t.run_for(200.0)
-      debug_assert(t.get(view::Role::Button, label=target).focused, "Escape returns focus to " + target)
+      debug_assert((match t.query(view::Role::Tab, label=target) { Some(n) => n; None => t.get(view::Role::Button, label=target) }).focused, "Escape returns focus to " + target)
       guard ui::view_tree() is Some(tree) else { panic("missing menu tree") }
       debug_assert(!tree.focused_now().1, "pointer Escape returns without a ring")
       t.key(ui::key_code_f10, mods=ui::mod_shift_key)
@@ -30,7 +30,7 @@ test "Folder and tab menus follow the target and restore focus on Escape" {
       let _ = t.get(view::Role::Region, label="Sidebar Context Menu")
       t.key(ui::key_escape)
       t.run_for(200.0)
-      debug_assert(t.get(view::Role::Button, label=target).focused && tree.focused_now().1, "keyboard Escape restores visible focus to " + target)
+      debug_assert((match t.query(view::Role::Tab, label=target) { Some(n) => n; None => t.get(view::Role::Button, label=target) }).focused && tree.focused_now().1, "keyboard Escape restores visible focus to " + target)
 
     }
     // Delete Folder, on a folder that holds saved links: one press closes the menu and asks the window's dialog
@@ -172,7 +172,7 @@ test "Nested tab buttons regain visible keyboard focus after Escape" {
     st.apply_snapshot(parse_snapshot_json("{\"activeTabId\":2,\"activeProfileId\":\"Default\",\"tabs\":[{\"id\":1,\"title\":\"Music\",\"url\":\"https://music.example/\",\"audible\":true},{\"id\":2,\"title\":\"Active\",\"url\":\"https://active.example/\"}]}"))
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=360.0, h=840.0, theme=lg::ui_theme)
     t.run_for(200.0)
-    let (x,y,w,h) = t.get(view::Role::Button, label="Music").rect
+    let (x,y,w,h) = t.get(view::Role::Tab, label="Music").rect
     t.move_to(x + w/2.0, y + h/2.0)
     t.run_for(200.0)
     guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }

@@ -54,7 +54,7 @@ test "Create a Space takes the sidebar over, picks an icon, a Profile and a them
     t.run_for(300.0)
     debug_assert(t.query(view::Role::Region, label="Create a Space") is Some(_), "the view is up")
     // (under it the address and the tabs are kept but neither read out nor pressed; the foot stays)
-    debug_assert(t.query(view::Role::Button, label="Address Bar") is None && t.query(view::Role::Button, label="Alpha") is None, "tabs hidden")
+    debug_assert(t.query(view::Role::Button, label="Address Bar") is None && t.query(view::Role::Tab, label="Alpha") is None, "tabs hidden")
     debug_assert(t.query(view::Role::Button, label="Create New") is Some(_), "the foot stays")
     debug_assert(t.get(view::Role::Button, label="Create Space").disabled, "Create Space waits for a name")
     lg::assert_apple_ui(t, label="zan-create-space-light")
@@ -137,7 +137,7 @@ test "Create a Space lands the new Space: the window moves to it halfway, and th
     store.handle_invoke_reply(csx_create_rid.v, true, "\"sp-new\"")
     t.run_for(200.0)
     debug_assert(!store.new_space_open.get() && store.create_space.landing.get() is Some(_) && zan_create_space_on(store), "it lands")
-    debug_assert(t.query(view::Role::Button, label="Alpha") is None && csx_last(calls, "showProfileInWindow") == "", "tabs still under it")
+    debug_assert(t.query(view::Role::Tab, label="Alpha") is None && csx_last(calls, "showProfileInWindow") == "", "tabs still under it")
     t.run_for(600.0)
     debug_assert(csx_last(calls, "showProfileInWindow") == "{\"id\":\"Default\",\"spaceId\":\"sp-new\"}", "the window moves to it halfway")
     // (just past its end, the view going: the form it faded out never comes back on the way out)
@@ -149,7 +149,7 @@ test "Create a Space lands the new Space: the window moves to it halfway, and th
     debug_assert(store.create_space.landing.get() is None && !zan_create_space_on(store), "the view lets the sidebar go")
     debug_assert(shell_ui::space_theme_draft_of("w-cs") is None && csx_last(calls, "closeSpaceThemeDraft") == "{}", "the draft and its editor go")
     t.run_for(300.0)
-    debug_assert(t.query(view::Role::Button, label="Alpha") is Some(_), "the tabs come back")
+    debug_assert(t.query(view::Role::Tab, label="Alpha") is Some(_), "the tabs come back")
     // Opened again at once: the form is whole (no fade of the landing left on it).
     zan_open_create_space(store)
     t.run_for(400.0)
@@ -215,7 +215,7 @@ test "Create a Space: Cancel and Escape drop the draft, a failure keeps the form
     }
     debug_assert(shell_ui::space_theme_draft_on("sp-work") is None, "another window's draft is not painted here")
     shell_ui::space_theme_draft_put("w-other", None)
-    debug_assert(t.query(view::Role::Button, label="Alpha") is Some(_), "the tabs are back")
+    debug_assert(t.query(view::Role::Tab, label="Alpha") is Some(_), "the tabs are back")
     // A refused createSpace keeps the form and says why, inside the view.
     zan_open_create_space(store)
     t.run_for(300.0)

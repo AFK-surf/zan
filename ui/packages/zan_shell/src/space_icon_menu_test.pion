@@ -660,7 +660,7 @@ test "space icon menu: a secondary press on an icon while a menu is up opens the
     // A tab's menu in the sidebar's own card: its scrim closes it and hands the press to the icon under it.
     let store = sim_store([])
     let t = sim_tree(store)
-    let (rx, ry, rw, rh) = t.get(view::Role::Button, label="Alpha").rect
+    let (rx, ry, rw, rh) = t.get(view::Role::Tab, label="Alpha").rect
     t.right_click(rx + rw / 2.0, ry + rh / 2.0)
     t.run_for(250.0)
     debug_assert(store.context_menu_kind.get() == "tab", "a tab's menu open (\{store.context_menu_kind.get()})")
@@ -728,7 +728,7 @@ test "space icon menu: no Space's tip opens beside a menu opened from the sideba
       if of_icon {
         let _ = sim_open(t, store, "Home", "s1")
       } else {
-        let (rx, ry, rw, rh) = t.get(view::Role::Button, label="Alpha").rect
+        let (rx, ry, rw, rh) = t.get(view::Role::Tab, label="Alpha").rect
         t.right_click(rx + rw / 2.0, ry + rh / 2.0)
         t.run_for(250.0)
         debug_assert(store.context_menu_kind.get() != "" && store.context_menu_kind.get() != "space", "\{tag}: open (\{store.context_menu_kind.get()})")

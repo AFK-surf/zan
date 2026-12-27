@@ -283,7 +283,7 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
     )
     t_dr.draw()
     t_dr.run_for(250.0)
-    let (tx, ty, tw, th) = t_dr.get(view::Role::Button, label="Second Tab").rect
+    let (tx, ty, tw, th) = t_dr.get(view::Role::Tab, label="Second Tab").rect
     let dcx = tx + tw * 0.4
     let dcy = ty + th * 0.5
     t_dr.move_to(dcx, dcy)

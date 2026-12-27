@@ -92,7 +92,7 @@ test "space menu: a row's own secondary press never opens the Space's menu; the 
     t.draw()
     for item in [("Alpha", "tab"), ("Reading", "folder"), ("New Tab", "")] {
       let (row, kind) = item
-      let (x, y, _, h) = t.get(view::Role::Button, label=row).rect
+      let (x, y, _, h) = (match t.query(view::Role::Tab, label=row) { Some(n) => n; None => t.get(view::Role::Button, label=row) }).rect
       t.right_click(x + 30.0, y + h / 2.0)
       t.run_for(250.0)
       debug_assert(store.context_menu_kind.get() == kind, row + " opens '\{kind}' (got '\{store.context_menu_kind.get()}')")
@@ -117,7 +117,7 @@ test "space menu: never while a tab is dragged" {
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
     t.draw()
     let (bx, by) = smx_blank(t)
-    let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
+    let (x, y, _, h) = t.get(view::Role::Tab, label="Beta").rect
     t.move_to(x + 40.0, y + h / 2.0)
     t.press_at(x + 40.0, y + h / 2.0)
     t.hold_move(x + 40.0, y + h / 2.0 + 30.0)

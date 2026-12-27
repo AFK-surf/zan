@@ -40,10 +40,10 @@ test "Multi-surface sidebar: X click routes to own surface and survives second s
     t.set_window_beside_size(wid2, 240.0, 720.0)
     t.run_for(200.0)
 
-    let beta = t.get(view::Role::Button, label="Beta Row").rect
+    let beta = t.get(view::Role::Tab, label="Beta Row").rect
     let bx = beta.0 + beta.2 - 14.0
     let by = beta.1 + beta.3 * 0.5
-    let split_l = t.get(view::Role::Button, label="Split Left").rect
+    let split_l = t.get(view::Role::Tab, label="Split Left").rect
     let slx = split_l.0 + split_l.2 - 10.0
     let sly = split_l.1 + split_l.3 * 0.5
 
@@ -136,7 +136,7 @@ test "Tab close X: idle single-frame hover, consecutive close under stationary c
 
     // 1) Normal row: move_to draws the single hover frame (on-demand idle); clicking immediately
     //    WITHOUT an extra t.frame(ms=16.0) must close Beta Row.
-    let beta = t.get(view::Role::Button, label="Beta Row").rect
+    let beta = t.get(view::Role::Tab, label="Beta Row").rect
     let bx = beta.0 + beta.2 - 14.0
     let by = beta.1 + beta.3 * 0.5
     calls.clear()
@@ -176,7 +176,7 @@ test "Tab close X: idle single-frame hover, consecutive close under stationary c
     debug_assert(calls.contains("closeTab:{\"id\":3}"), "consecutive close under stationary cursor (0 move_to, 0 extra frames) must close Gamma Row, got " + calls.join(","))
 
     // 3) Split row: move_to draws the single hover frame; clicking immediately WITHOUT extra t.frame closes Split Left.
-    let split_l = t.get(view::Role::Button, label="Split Left").rect
+    let split_l = t.get(view::Role::Tab, label="Split Left").rect
     let slx = split_l.0 + split_l.2 - 10.0
     let sly = split_l.1 + split_l.3 * 0.5
     calls.clear()
@@ -186,7 +186,7 @@ test "Tab close X: idle single-frame hover, consecutive close under stationary c
     debug_assert(calls.contains("closeTab:{\"id\":101}"), "split row: idle 1-frame hover click must close Split Left, got " + calls.join(","))
 
     // 4) 0ms-dwell guard: clicking an unhovered row's trailing edge without a prior paint frame activates instead of closing.
-    let delta = t.get(view::Role::Button, label="Delta Row").rect
+    let delta = t.get(view::Role::Tab, label="Delta Row").rect
     let dx = delta.0 + delta.2 - 14.0
     let dy = delta.1 + delta.3 * 0.5
     calls.clear()

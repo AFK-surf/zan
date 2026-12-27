@@ -48,7 +48,7 @@ test "Sidebar scrollbar seam: claimed 9pt seam places thumb at [card-7, card-4],
       debug_assert(find_vertical_scrollbar_thumb(t_legacy) is None, "\{tone} legacy x=219 must not wake scrollbar (near=base+2=14)")
       t_legacy.move_to(223.0, 360.0)
       t_legacy.run_for(250.0)
-      let (lrx, _, lrw, _) = t_legacy.get(view::Role::Button, label="Reference Notes 5").rect
+      let (lrx, _, lrw, _) = t_legacy.get(view::Role::Tab, label="Reference Notes 5").rect
       let legacy_row_right = lrx + lrw
       debug_assert((legacy_row_right - 233.0).abs() < 0.5, "\{tone} legacy row right expected 233.0, got \{legacy_row_right}")
       let (lt_x, _, lt_w, _) = match find_vertical_scrollbar_thumb(t_legacy) {
@@ -73,7 +73,7 @@ test "Sidebar scrollbar seam: claimed 9pt seam places thumb at [card-7, card-4],
       debug_assert(find_vertical_scrollbar_thumb(t_seam) is None, "\{tone} seam x=232 must not wake scrollbar (near boundary x=234)")
       t_seam.move_to(238.0, 360.0)
       t_seam.run_for(250.0)
-      let (srx, _, srw, _) = t_seam.get(view::Role::Button, label="Reference Notes 5").rect
+      let (srx, _, srw, _) = t_seam.get(view::Role::Tab, label="Reference Notes 5").rect
       let seam_row_right = srx + srw
       debug_assert((seam_row_right - 240.0).abs() < 0.1 && (seam_row_right - legacy_row_right - SIDEBAR_SEAM_REACH.to_double()).abs() < 0.1, "\{tone} seam row must end 8pt from the card at 248 (240, legacy \{legacy_row_right} + 7), got \{seam_row_right}")
       let (st_x, _, st_w, _) = match find_vertical_scrollbar_thumb(t_seam) {
@@ -108,7 +108,7 @@ fn build_n_tab_sidebar_json(n : Int, active_id : Int, trailing_seam : Int, prese
 
 fn count_mounted_tab_rows(t : ui::Tester) -> Int {
   let mut n = 0
-  for item in t.all(view::Role::Button) {
+  for item in t.all(view::Role::Tab) {
     if item.label.starts_with("Reference Notes ") { n = n + 1 }
   }
   n
@@ -128,7 +128,7 @@ test "Sidebar scrollbar seam: 0 <-> 9 flip preserves scroll offset, selection, k
       step = step + 1
     }
     t.run_for(500.0)
-    let row_before = t.get(view::Role::Button, label="Reference Notes 25")
+    let row_before = t.get(view::Role::Tab, label="Reference Notes 25")
     let y_before = row_before.rect.1
     let mounted_before = count_mounted_tab_rows(t)
     debug_assert(mounted_before > 0 && mounted_before <= 30, "virtualized row count must stay viewport-bounded before flip, got \{mounted_before}")
@@ -148,7 +148,7 @@ test "Sidebar scrollbar seam: 0 <-> 9 flip preserves scroll offset, selection, k
       tabs_pressed = tabs_pressed + 1
     }
     t.run_for(800.0)
-    let row_settled = t.get(view::Role::Button, label="Reference Notes 25")
+    let row_settled = t.get(view::Role::Tab, label="Reference Notes 25")
     let y_settled = row_settled.rect.1
     let vp_y_settled = t.get(view::Role::Group, label="Tabs").rect.1
     let focused_label = match t.focused() { Some(n) => n.label, None => "<none>" }
@@ -158,14 +158,14 @@ test "Sidebar scrollbar seam: 0 <-> 9 flip preserves scroll offset, selection, k
     }
     debug_assert(focused_before is Some(_), "a tab row should hold keyboard focus before seam flip")
     t.run_for(16.0)
-    let y_check = t.get(view::Role::Button, label="Reference Notes 25").rect.1
+    let y_check = t.get(view::Role::Tab, label="Reference Notes 25").rect.1
     debug_assert((y_check - y_settled).abs() < 0.1, "list still moving before flip: y_before=\{y_before} y_settled=\{y_settled} y_check=\{y_check} focused=\{focused_label}")
 
     // Flip 0 -> 9 (resize surface 235 -> 244, as on exiting split view / drop target).
     store.apply_snapshot(parse_snapshot_json(build_n_tab_sidebar_json(60, 25, 9)))
     t.resize(244.0, 760.0)
     t.run_for(16.0)
-    let row_claimed = t.get(view::Role::Button, label="Reference Notes 25")
+    let row_claimed = t.get(view::Role::Tab, label="Reference Notes 25")
     let vp_y_claimed = t.get(view::Role::Group, label="Tabs").rect.1
     let mounted_claimed = count_mounted_tab_rows(t)
     let focused_claimed = match t.focused() { Some(n) => Some(n.id), None => None }
@@ -179,7 +179,7 @@ test "Sidebar scrollbar seam: 0 <-> 9 flip preserves scroll offset, selection, k
     store.apply_snapshot(parse_snapshot_json(build_n_tab_sidebar_json(60, 25, 0)))
     t.resize(235.0, 760.0)
     t.run_for(16.0)
-    let row_back = t.get(view::Role::Button, label="Reference Notes 25")
+    let row_back = t.get(view::Role::Tab, label="Reference Notes 25")
     let mounted_back = count_mounted_tab_rows(t)
     let focused_back = match t.focused() { Some(n) => Some(n.id), None => None }
     debug_assert(row_back.id == row_settled.id, "9->0 flip must not rebuild row nodes")
@@ -301,7 +301,7 @@ test "Sidebar scrollbar seam: nested folders, folder child rows, split rows, New
     let t0 = ui::Tester::tree(fn(root) { build_sidebar_view(root, s0) }, w=235.0, h=760.0, theme=lg::ui_theme)
     t0.run_for(250.0)
     for label in labels {
-      let r0 = t0.get(view::Role::Button, label=label).rect
+      let r0 = (match t0.query(view::Role::Tab, label=label) { Some(n) => n; None => t0.get(view::Role::Button, label=label) }).rect
       rights0.push(r0.0 + r0.2)
     }
     t0.dispose()
@@ -313,7 +313,7 @@ test "Sidebar scrollbar seam: nested folders, folder child rows, split rows, New
     let mut i = 0
     while i < labels.length() {
       let label = labels[i]
-      let r9 = t9.get(view::Role::Button, label=label).rect
+      let r9 = (match t9.query(view::Role::Tab, label=label) { Some(n) => n; None => t9.get(view::Role::Button, label=label) }).rect
       let right0 = rights0[i]
       let right9 = r9.0 + r9.2
       debug_assert((right9 - right0 - SIDEBAR_SEAM_REACH.to_double()).abs() < 0.2, "row '\{label}' must reach 7pt into the seam: seamless=\{right0} seam9=\{right9}")

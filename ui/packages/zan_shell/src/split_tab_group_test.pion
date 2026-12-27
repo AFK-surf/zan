@@ -34,12 +34,12 @@ test "Split tab group merges same splitId into one horizontal two-slot row, isol
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
     t.run_for(200.0)
 
-    let (a1x, a1y, a1w, a1h) = t.get(view::Role::Button, label="Alpha Left").rect
-    let (a2x, a2y, a2w, a2h) = t.get(view::Role::Button, label="Alpha Right").rect
-    let (b1x, b1y, b1w, b1h) = t.get(view::Role::Button, label="Beta Left").rect
-    let (b2x, b2y, b2w, b2h) = t.get(view::Role::Button, label="Beta Right").rect
-    let (_, sy, _, _) = t.get(view::Role::Button, label="Solo Split").rect
-    let (_, ly, _, _) = t.get(view::Role::Button, label="Legacy Split").rect
+    let (a1x, a1y, a1w, a1h) = t.get(view::Role::Tab, label="Alpha Left").rect
+    let (a2x, a2y, a2w, a2h) = t.get(view::Role::Tab, label="Alpha Right").rect
+    let (b1x, b1y, b1w, b1h) = t.get(view::Role::Tab, label="Beta Left").rect
+    let (b2x, b2y, b2w, b2h) = t.get(view::Role::Tab, label="Beta Right").rect
+    let (_, sy, _, _) = t.get(view::Role::Tab, label="Solo Split").rect
+    let (_, ly, _, _) = t.get(view::Role::Tab, label="Legacy Split").rect
 
     // Alpha pair shares one horizontal row with non-overlapping left/right boxes.
     debug_assert((a1y - a2y).abs() < 1.0, "Alpha Left and Alpha Right must share one row Y")
@@ -76,8 +76,8 @@ test "Split tab group interactions: click activates each half, right-click opens
     debug_assert(t.query(view::Role::Button, label="Close Right Pane") is None, "Close Right Pane must not exist while unhovered")
 
     // Clicking right half activates tab 202; clicking left half activates tab 201.
-    let (rx, ry, rw, rh) = t.get(view::Role::Button, label="Right Pane").rect
-    t.click(view::Role::Button, label="Right Pane")
+    let (rx, ry, rw, rh) = t.get(view::Role::Tab, label="Right Pane").rect
+    t.click(view::Role::Tab, label="Right Pane")
     t.draw()
     let mut saw_202 = false
     for c in calls {
@@ -85,8 +85,8 @@ test "Split tab group interactions: click activates each half, right-click opens
     }
     debug_assert(saw_202, "clicking right half must invoke activateTab 202")
 
-    let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Left Pane").rect
-    t.click(view::Role::Button, label="Left Pane")
+    let (lx, ly, lw, lh) = t.get(view::Role::Tab, label="Left Pane").rect
+    t.click(view::Role::Tab, label="Left Pane")
     t.draw()
     let mut saw_201 = false
     for c in calls {
@@ -172,8 +172,8 @@ test "Split tab group craft & contrast gates pass in Light, Dark, Narrow 200pt, 
       debug_assert(cf.length() == 0, label + ": contrast_faults == 0, got: " + cf.join("; "))
       debug_assert(t.fanout_faults().length() == 0, label + ": fanout <= 64")
       if active_id == 301 {
-        let (fx1, fy1, fw1, _) = t.get(view::Role::Button, label="Folder Split L").rect
-        let (fx2, fy2, _, _) = t.get(view::Role::Button, label="Folder Split R").rect
+        let (fx1, fy1, fw1, _) = t.get(view::Role::Tab, label="Folder Split L").rect
+        let (fx2, fy2, _, _) = t.get(view::Role::Tab, label="Folder Split R").rect
         debug_assert((fy1 - fy2).abs() < 1.0 && fx1 + fw1 <= fx2 + 0.5, "collapsed folder shows active split pair side-by-side")
       }
       t.dispose()
@@ -209,8 +209,8 @@ test "Split tab group drag preserves split contiguity before and after pair swap
           t.run_for(180.0)
         }
         let left = if rev { 2 } else { 1 }
-        let (x, y, w, h) = t.get(view::Role::Button, label="Page4").rect
-        let (u, v, j, k) = t.get(view::Role::Button, label="Page\{left}").rect
+        let (x, y, w, h) = t.get(view::Role::Tab, label="Page4").rect
+        let (u, v, j, k) = t.get(view::Role::Tab, label="Page\{left}").rect
         for bottom in [false, true] {
           calls.clear()
           let end_ratio = if bottom { 0.85 } else { 0.15 }
@@ -244,7 +244,7 @@ test "Split tab group hovered close button passes Apple UI, contrast=0, and fano
         let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=width, h=600.0, theme=lg::ui_theme, fanout_limit=64)
         t.run_for(200.0)
         lg::assert_apple_ui(t, label="split-close-rest")
-        let (x, y, w, h) = t.get(view::Role::Button, label="Left").rect
+        let (x, y, w, h) = t.get(view::Role::Tab, label="Left").rect
         t.move_to(x + w * 0.4, y + h * 0.5)
         t.run_for(100.0)
         let (u, v, j, k) = t.get(view::Role::Button, label="Close Left").rect
@@ -270,7 +270,7 @@ test "Split tab group shell_middle_press closes the pointed half (left vs right)
     t.run_for(200.0)
 
     // Middle press on right half closes tab 2 (not tab 1).
-    let (rx, ry, rw, rh) = t.get(view::Role::Button, label="Right").rect
+    let (rx, ry, rw, rh) = t.get(view::Role::Tab, label="Right").rect
     t.move_to(rx + rw * 0.4, ry + rh * 0.5)
     t.run_for(100.0)
     calls.clear()
@@ -278,7 +278,7 @@ test "Split tab group shell_middle_press closes the pointed half (left vs right)
     debug_assert(calls.contains("closeTab:{\"id\":2}") && !calls.contains("closeTab:{\"id\":1}"), "right half middle press closes tab 2: " + calls.join(","))
 
     // Middle press on left half closes tab 1 (not tab 2).
-    let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Left").rect
+    let (lx, ly, lw, lh) = t.get(view::Role::Tab, label="Left").rect
     t.move_to(lx + lw * 0.4, ly + lh * 0.5)
     t.run_for(100.0)
     calls.clear()

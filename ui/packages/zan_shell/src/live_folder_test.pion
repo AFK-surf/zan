@@ -15,7 +15,7 @@ fn lf_snapshot(live : String, active~ : String = "s0", github~ : Bool = false) -
 }
 
 fn lf_press(t : ui::Tester, label : String) -> Unit {
-  let (x, y, _w, h) = t.get(view::Role::Button, label=label).rect
+  let (x, y, _w, h) = (match t.query(view::Role::Tab, label=label) { Some(n) => n; None => t.get(view::Role::Button, label=label) }).rect
   t.right_click(x + 40.0, y + h / 2.0)
   t.run_for(500.0)
 }

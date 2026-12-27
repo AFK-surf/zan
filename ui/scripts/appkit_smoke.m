@@ -126,6 +126,24 @@ static id ax_find_button(id root, NSString *title) {
   return nil;
 }
 
+static id ax_find_tab(id root, NSString *title) {
+  if (!root) return nil;
+  NSString *role = [root respondsToSelector:@selector(accessibilityRole)] ? [root accessibilityRole] : nil;
+  NSString *lbl = [root respondsToSelector:@selector(accessibilityLabel)] ? [root accessibilityLabel] : nil;
+  NSString *ttl = [root respondsToSelector:@selector(accessibilityTitle)] ? [root accessibilityTitle] : nil;
+  if ([role isEqualToString:NSAccessibilityRadioButtonRole] &&
+      ([lbl isEqualToString:title] || [ttl isEqualToString:title])) {
+    return root;
+  }
+  if ([root respondsToSelector:@selector(accessibilityChildren)]) {
+    for (id ch in ([root accessibilityChildren] ?: @[])) {
+      id found = ax_find_tab(ch, title);
+      if (found) return found;
+    }
+  }
+  return nil;
+}
+
 static void on_drag_rects(void *ctx, const ZanInvarRect *r, uint32_t n) {
   if (n > 0 && r) {
     if (ctx && strcmp((const char *)ctx, "winA") == 0) g_drag_seen_a = 1;
@@ -929,8 +947,8 @@ int main(int argc, const char **argv) {
       return 41;
     }
     // Drag Today Tab 3 before Today Tab 1 via real NSEvents -> moveTab {"id":3,"beforeId":1}!
-    id tab3R4 = ax_find_button(vR4, @"Tab 3");
-    id tab1R4 = ax_find_button(vR4, @"Tab 1");
+    id tab3R4 = ax_find_tab(vR4, @"Tab 3");
+    id tab1R4 = ax_find_tab(vR4, @"Tab 1");
     if (!tab3R4 || !tab1R4) {
       fprintf(stderr, "FAIL: Gate 13 — missing Tab 3 or Tab 1 for drag reorder\n");
       return 42;
@@ -983,10 +1001,10 @@ int main(int argc, const char **argv) {
     __block id ft1 = nil;
     BOOL fldReady = pump_until(^BOOL {
       (void)[vR4 accessibilityChildren];
-      id sA = ax_find_button(vR4, @"Saved A");
-      id sB = ax_find_button(vR4, @"Saved B");
-      ft3 = ax_find_button(vR4, @"Tab 3");
-      ft1 = ax_find_button(vR4, @"Tab 1");
+      id sA = ax_find_tab(vR4, @"Saved A");
+      id sB = ax_find_tab(vR4, @"Saved B");
+      ft3 = ax_find_tab(vR4, @"Tab 3");
+      ft1 = ax_find_tab(vR4, @"Tab 1");
       return sA != nil && sB != nil && ft3 != nil && ft1 != nil &&
              !NSIsEmptyRect([ft3 accessibilityFrame]) && !NSIsEmptyRect([ft1 accessibilityFrame]);
     }, 5.0);
@@ -1023,8 +1041,8 @@ int main(int argc, const char **argv) {
               g_move_tab_count - fMoveBefore);
       return 45;
     }
-    id savedB = ax_find_button(vR4, @"Saved B");
-    id savedA = ax_find_button(vR4, @"Saved A");
+    id savedB = ax_find_tab(vR4, @"Saved B");
+    id savedA = ax_find_tab(vR4, @"Saved A");
     if (!savedB || !savedA) {
       fprintf(stderr, "FAIL: Gate 13 — missing Saved A/B folder items\n");
       return 46;
@@ -1141,7 +1159,7 @@ int main(int argc, const char **argv) {
       __block id ft3Live = nil;
       pump_until(^BOOL {
         (void)[vR4 accessibilityChildren];
-        ft3Live = ax_find_button(vR4, @"Tab 3");
+        ft3Live = ax_find_tab(vR4, @"Tab 3");
         return ft3Live != nil && !NSIsEmptyRect([ft3Live accessibilityFrame]);
       }, 5.0);
       if (!ft3Live) {

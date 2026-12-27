@@ -366,6 +366,15 @@ class DesktopInput:
         buttons = self.find(label, within=groups[0], buttons_only=True) if groups else []
         return buttons if win32gui.GetForegroundWindow() == window else []
 
+    def sidebar_tabs(self, label):
+        window = win32gui.GetForegroundWindow()
+        groups = [el for root in self.foreground_roots(window)
+                  for el in root.descendants(title="Sidebar", control_type="Group") if el.is_visible()]
+        if len(groups) > 1:
+            raise RuntimeError("Ambiguous sidebar in foreground window")
+        tabs = self.find(label, within=groups[0], control_type="TabItem") if groups else []
+        return tabs if win32gui.GetForegroundWindow() == window else []
+
     def sidebar_on_left(self):
         window = win32gui.GetForegroundWindow()
         if not self._is_own_window(window):
@@ -715,7 +724,8 @@ class DesktopInput:
         for attempt in range(3):
             try:
                 return [(el.window_text(), el) for group in self.find("Tabs")
-                        for el in group.descendants(control_type="Button")
+                        for ct in ("TabItem", "Button")
+                        for el in group.descendants(control_type=ct)
                         if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
             except (COMError, KeyError) as error:
                 if not _is_transient_uia_error(error) or attempt == 2:

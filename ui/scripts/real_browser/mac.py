@@ -87,6 +87,17 @@ class DesktopInput:
         after_window, after_frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
         return buttons if after_window == window and after_frontmost else []
 
+    def sidebar_tabs(self, label):
+        window, frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
+        if not window or not frontmost:
+            return []
+        groups = self.find("Sidebar", roots=[window], role="AXGroup")
+        if len(groups) > 1:
+            raise RuntimeError("Ambiguous sidebar in focused window")
+        tabs = self.find(label, roots=groups, role="AXRadioButton")
+        after_window, after_frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
+        return tabs if after_window == window and after_frontmost else []
+
     def sidebar_on_left(self):
         window, frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
         if not window or not frontmost:
@@ -169,10 +180,10 @@ class DesktopInput:
                 if role == "AXWindow"]
 
     def tab_buttons(self):
-        # A window caption may repeat the active tab title. Only count sidebar buttons.
+        # A window caption may repeat the active tab title. Only count sidebar tab/button rows.
         return [(desc or title or "", node)
                 for node, role, (desc, title) in self.walk(self.find("Tabs"), ("AXDescription", "AXTitle"))
-                if role == "AXButton"]
+                if role in ("AXButton", "AXRadioButton")]
 
     @staticmethod
     def field_value(node):

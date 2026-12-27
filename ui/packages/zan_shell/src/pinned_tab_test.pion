@@ -26,7 +26,7 @@ test "Pinned tab context menu dispatches resetPinnedTab, unloadTab, force closeT
 
     let open_menu = fn(label : String) -> Unit {
       calls.clear()
-      let r = t.get(view::Role::Button, label=label).rect
+      let r = (match t.query(view::Role::Tab, label=label) { Some(n) => n; None => t.get(view::Role::Button, label=label) }).rect
       t.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
       t.run_for(500.0)
     }
@@ -204,7 +204,7 @@ test "A pinned tab's menu replaces its page and names it in its row, where the h
       store.apply_snapshot(snap)
       t.run_for(300.0)
       calls.clear()
-      let r = t.get(view::Role::Button, label=row).rect
+      let r = (match t.query(view::Role::Tab, label=row) { Some(n) => n; None => t.get(view::Role::Button, label=row) }).rect
       t.right_click(r.0 + r.2 * 0.6, r.1 + r.3 * 0.5)
       t.run_for(300.0)
     }
@@ -245,7 +245,7 @@ test "A pinned tab's menu replaces its page and names it in its row, where the h
     debug_assert(name("Mail", fn() { t.key(ui::key_escape) }) == "", "Escape leaves it")
     debug_assert(name("", enter) == "renamePinnedTab:{\"id\":2,\"name\":\"\"}", "an empty one gives the title back")
     debug_assert(name("Thread", enter) == "", "the same: nothing to say")
-    let docs = t.get(view::Role::Button, label="Docs").rect
+    let docs = t.get(view::Role::Tab, label="Docs").rect
     debug_assert(name("Mail", fn() { t.tap(docs.0 + 80.0, docs.1 + 18.0) }) == "renamePinnedTab:{\"id\":2,\"name\":\"Mail\"}", "a click elsewhere keeps it")
     pin_gates(t, "after rename")
     t.dispose()

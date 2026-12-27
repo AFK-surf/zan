@@ -445,7 +445,7 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
       let button = "Zan Menu"
       let open_pointer = fn() {
         if kind == "tab" {
-          let (x,y,_,h) = t.get(view::Role::Button, label="Alpha").rect
+          let (x,y,_,h) = t.get(view::Role::Tab, label="Alpha").rect
           t.right_click(x + 4.0, y + h/2.0)
           t.run_for(500.0)
         } else {
@@ -476,10 +476,10 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
       // Baseline local-menu case: the initiating control already has focus.
       let opener = if kind == "tab" { "Alpha" } else { button }
       for _ in 0..<64 {
-        if t.get(view::Role::Button, label=opener).focused { break }
+        if (match t.query(view::Role::Tab, label=opener) { Some(n) => n; None => t.get(view::Role::Button, label=opener) }).focused { break }
         t.key(ui::key_tab)
       }
-      debug_assert(t.get(view::Role::Button, label=opener).focused, "sidebar owns focus before pointer menu")
+      debug_assert((match t.query(view::Role::Tab, label=opener) { Some(n) => n; None => t.get(view::Role::Button, label=opener) }).focused, "sidebar owns focus before pointer menu")
       open_pointer()
       check(false, false, "open")
       let (x,y,w,h) = row().rect
@@ -496,7 +496,7 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
       t.draw()
       debug_assert(store.context_menu_kind.get() == "", "Escape closes " + kind)
       let trigger = if kind == "tab" { "Alpha" } else { button }
-      debug_assert(t.get(view::Role::Button, label=trigger).focused, "pointer Escape returns to " + trigger)
+      debug_assert((match t.query(view::Role::Tab, label=trigger) { Some(n) => n; None => t.get(view::Role::Button, label=trigger) }).focused, "pointer Escape returns to " + trigger)
       guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
       debug_assert(!tree.focused_now().1, "pointer Escape returns without a ring")
       open_pointer()
@@ -519,11 +519,11 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
       let want = if kind == "app" { "openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}" } else if kind == "tab" { "createTab:{}" } else { "showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s0\"}" }
       debug_assert(calls.contains(want) && store.context_menu_kind.get() == "", "Enter runs " + first + ": " + calls.join(","))
       for _i in 0..<40 {
-        if t.get(view::Role::Button, label=trigger).focused { break }
+        if (match t.query(view::Role::Tab, label=trigger) { Some(n) => n; None => t.get(view::Role::Button, label=trigger) }).focused { break }
         t.key(ui::key_tab)
         t.draw()
       }
-      debug_assert(t.get(view::Role::Button, label=trigger).focused, "Tab reaches " + trigger)
+      debug_assert((match t.query(view::Role::Tab, label=trigger) { Some(n) => n; None => t.get(view::Role::Button, label=trigger) }).focused, "Tab reaches " + trigger)
       if kind == "tab" {
         for navigate in [false, true] {
           t.key(ui::key_code_f10, mods=ui::mod_shift_key)
@@ -532,7 +532,7 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
           if navigate { t.key(ui::key_code_down); t.draw() }
           t.key(ui::key_escape)
           t.draw()
-          debug_assert(store.context_menu_kind.get() == "" && t.get(view::Role::Button, label=trigger).focused, "Shift+F10 then Escape returns to Alpha")
+          debug_assert(store.context_menu_kind.get() == "" && (match t.query(view::Role::Tab, label=trigger) { Some(n) => n; None => t.get(view::Role::Button, label=trigger) }).focused, "Shift+F10 then Escape returns to Alpha")
         }
         t.key(ui::key_code_f10, mods=ui::mod_shift_key)
         t.run_for(500.0)
@@ -590,7 +590,7 @@ test "sidebar menus: exit destinations and the next Enter match the baseline" {
         // Drive the actual keyboard opener, including Tab -> Enter on the app-menu button.
         if path.starts_with("pointer") {
           if kind == "tab" {
-            let (x, y, _, h) = t.get(view::Role::Button, label=trigger).rect
+            let (x, y, _, h) = (match t.query(view::Role::Tab, label=trigger) { Some(n) => n; None => t.get(view::Role::Button, label=trigger) }).rect
             t.right_click(x + 4.0, y + h/2.0)
             t.run_for(500.0)
           } else { t.click(view::Role::Button, label=trigger) }

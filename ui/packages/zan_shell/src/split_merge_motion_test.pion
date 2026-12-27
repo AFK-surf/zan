@@ -55,7 +55,7 @@ test "Split merge motion: hover shortens target and dragged tab smoothly with 0 
       host_back=false,
     )
     let t = sd_tree(st)
-    let (ax0, ay0, aw0, _) = t.get(view::Role::Button, label="Alpha Long Tab Title").rect
+    let (ax0, ay0, aw0, _) = t.get(view::Role::Tab, label="Alpha Long Tab Title").rect
     let (sx, sy) = sd_at(t, "Gamma Long Title", 0.4, 0.5)
     let (ex, ey) = sd_at(t, "Alpha Long Tab Title", 0.8, 0.5)
 
@@ -76,7 +76,7 @@ test "Split merge motion: hover shortens target and dragged tab smoothly with 0 
       debug_assert(!sm_has_accent_preview(t), "frame \{i}: must never draw accent stroke or tint preview")
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "frame \{i}: words_over must be 0, got: " + wof.join("; "))
-      let (_, _, tw, _) = t.get(view::Role::Button, label="Alpha Long Tab Title").rect
+      let (_, _, tw, _) = t.get(view::Role::Tab, label="Alpha Long Tab Title").rect
       let step = (tw - prev_tw).abs()
       if step > max_tw_step {
         max_tw_step = step
@@ -94,7 +94,7 @@ test "Split merge motion: hover shortens target and dragged tab smoothly with 0 
       prev_tw = tw
     }
 
-    let (ax1, _, aw1, _) = t.get(view::Role::Button, label="Alpha Long Tab Title").rect
+    let (ax1, _, aw1, _) = t.get(view::Role::Tab, label="Alpha Long Tab Title").rect
     debug_assert(aw1 < aw0 * 0.65 && aw1 > aw0 * 0.40, "target row shortened to ~half width: \{aw0} -> \{aw1}")
     debug_assert((ax1 - ax0).abs() < 2.0, "target stays on left when pointer on right: \{ax0} -> \{ax1}")
     debug_assert(saw_mid_target_w, "target row width must transition smoothly through intermediate values")
@@ -129,7 +129,7 @@ test "Split merge motion: left-right switch and pull-out cancel are continuous a
       host_back=false,
     )
     let t = sd_tree(st)
-    let (ax0, _, aw0, _) = t.get(view::Role::Button, label="Alpha").rect
+    let (ax0, _, aw0, _) = t.get(view::Role::Tab, label="Alpha").rect
     let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
     let (rx, ry) = sd_at(t, "Alpha", 0.8, 0.5)
     let (lx, ly) = sd_at(t, "Alpha", 0.2, 0.5)
@@ -139,7 +139,7 @@ test "Split merge motion: left-right switch and pull-out cancel are continuous a
     // Enter right half -> target Alpha on left.
     t.hold_move(rx, ry)
     t.run_for(SD_DWELL_MS + 220.0)
-    let (ax_left, _, aw_half, _) = t.get(view::Role::Button, label="Alpha").rect
+    let (ax_left, _, aw_half, _) = t.get(view::Role::Tab, label="Alpha").rect
     debug_assert(aw_half < aw0 * 0.65, "target shortened on right hover: \{aw0} -> \{aw_half}")
 
     // Switch to left half -> target Alpha smoothly slides to right half.
@@ -154,7 +154,7 @@ test "Split merge motion: left-right switch and pull-out cancel are continuous a
       debug_assert(!sm_has_accent_preview(t), "switch frame \{i}: no accent preview")
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "switch frame \{i}: words_over == 0: " + wof.join("; "))
-      let (cur_x, _, _, _) = t.get(view::Role::Button, label="Alpha").rect
+      let (cur_x, _, _, _) = t.get(view::Role::Tab, label="Alpha").rect
       let step = (cur_x - prev_x).abs()
       if step > 0.1 {
         sum_step += step
@@ -175,14 +175,14 @@ test "Split merge motion: left-right switch and pull-out cancel are continuous a
     // Pull out below target row (cancel split merge) -> target smoothly expands back to full width.
     let (ox, oy) = sd_at(t, "Beta", 0.5, 0.9)
     t.hold_move(ox, oy)
-    let mut prev_w = t.get(view::Role::Button, label="Alpha").rect.2
+    let mut prev_w = t.get(view::Role::Tab, label="Alpha").rect.2
     let mut max_w_step = 0.0
     let mut expand_frames = 0
     for i in 0..<30 {
       t.run_for(dt120)
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "pull-out frame \{i}: words_over == 0: " + wof.join("; "))
-      let cur_w = t.get(view::Role::Button, label="Alpha").rect.2
+      let cur_w = t.get(view::Role::Tab, label="Alpha").rect.2
       let step = (cur_w - prev_w).abs()
       if step > 0.1 {
         expand_frames += 1
@@ -222,7 +222,7 @@ test "Split merge motion: release tightens both halves with < 1pt commit jump an
     t.hold_move(ex, ey)
     t.run_for(SD_DWELL_MS + 220.0)
 
-    let (a_pre_x, a_pre_y, a_pre_w, a_pre_h) = t.get(view::Role::Button, label="Alpha").rect
+    let (a_pre_x, a_pre_y, a_pre_w, a_pre_h) = t.get(view::Role::Tab, label="Alpha").rect
     let a_pre_mid_y = a_pre_y + a_pre_h / 2.0
     let g_pre = sm_find_ghost_rect(t, "Gamma")
     debug_assert(g_pre is Some(_), "ghost visible before release")
@@ -237,8 +237,8 @@ test "Split merge motion: release tightens both halves with < 1pt commit jump an
     t.draw()
     debug_assert(calls == ["pairSplitTabs:{\"sourceId\":3,\"targetId\":1,\"side\":\"right\"}"], calls.join(","))
 
-    let (a_c_x, a_c_y, _, a_c_h) = t.get(view::Role::Button, label="Alpha").rect
-    let (g_c_x, g_c_y, g_c_w, g_c_h) = t.get(view::Role::Button, label="Gamma").rect
+    let (a_c_x, a_c_y, _, a_c_h) = t.get(view::Role::Tab, label="Alpha").rect
+    let (g_c_x, g_c_y, g_c_w, g_c_h) = t.get(view::Role::Tab, label="Gamma").rect
     // Commit-frame vertical center and horizontal position must jump < 1pt!
     debug_assert(((a_c_y + a_c_h / 2.0) - a_pre_mid_y).abs() < 1.0, "Alpha mid_y commit jump < 1pt: pre=(\{a_pre_x},\{a_pre_y},\{a_pre_w},\{a_pre_h}) commit=(\{a_c_x},\{a_c_y},\{a_c_h})")
     debug_assert(((g_c_y + g_c_h / 2.0) - g_pre_mid_y).abs() < 1.0, "Gamma mid_y commit jump < 1pt")
@@ -254,8 +254,8 @@ test "Split merge motion: release tightens both halves with < 1pt commit jump an
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "release frame \{i}: words_over == 0: " + wof.join("; "))
     }
-    let (a_end_x, a_end_y, a_end_w, a_end_h) = t.get(view::Role::Button, label="Alpha").rect
-    let (g_end_x, g_end_y, g_end_w, g_end_h) = t.get(view::Role::Button, label="Gamma").rect
+    let (a_end_x, a_end_y, a_end_w, a_end_h) = t.get(view::Role::Tab, label="Alpha").rect
+    let (g_end_x, g_end_y, g_end_w, g_end_h) = t.get(view::Role::Tab, label="Gamma").rect
     debug_assert((a_end_h - 30.0).abs() < 0.5, "Alpha tightened to final split half height 30pt: \{a_end_h}")
     debug_assert((g_end_h - 30.0).abs() < 0.5, "Gamma tightened to final split half height 30pt: \{g_end_h}")
 
@@ -268,8 +268,8 @@ test "Split merge motion: release tightens both halves with < 1pt commit jump an
       host_back=false,
     )
     let ref_t = sd_tree(ref_st)
-    let (ra_x, ra_y, ra_w, ra_h) = ref_t.get(view::Role::Button, label="Alpha").rect
-    let (rg_x, rg_y, rg_w, rg_h) = ref_t.get(view::Role::Button, label="Gamma").rect
+    let (ra_x, ra_y, ra_w, ra_h) = ref_t.get(view::Role::Tab, label="Alpha").rect
+    let (rg_x, rg_y, rg_w, rg_h) = ref_t.get(view::Role::Tab, label="Gamma").rect
     debug_assert((a_end_x - ra_x).abs() < 0.5 && (a_end_y - ra_y).abs() < 0.5 && (a_end_w - ra_w).abs() < 0.5 && (a_end_h - ra_h).abs() < 0.5,
       "Alpha end rect matches resting split row: (\{a_end_x},\{a_end_y},\{a_end_w},\{a_end_h}) vs (\{ra_x},\{ra_y},\{ra_w},\{ra_h})")
     debug_assert((g_end_x - rg_x).abs() < 0.5 && (g_end_y - rg_y).abs() < 0.5 && (g_end_w - rg_w).abs() < 0.5 && (g_end_h - rg_h).abs() < 0.5,
@@ -290,8 +290,8 @@ test "Split merge motion: half swap trades sides smoothly with 0 accent preview,
       host_back=false,
     )
     let t = sd_tree(st)
-    let (lx0, _, _, _) = t.get(view::Role::Button, label="Left").rect
-    let (rx0, _, _, _) = t.get(view::Role::Button, label="Right").rect
+    let (lx0, _, _, _) = t.get(view::Role::Tab, label="Left").rect
+    let (rx0, _, _, _) = t.get(view::Role::Tab, label="Right").rect
     let (sx, sy) = sd_at(t, "Left", 0.4, 0.5)
     let (ex, ey) = sd_at(t, "Right", 0.6, 0.5)
 
@@ -306,20 +306,20 @@ test "Split merge motion: half swap trades sides smoothly with 0 accent preview,
       debug_assert(!sm_has_accent_preview(t), "swap frame \{i}: must never draw accent stroke/tint")
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "swap frame \{i}: words_over == 0: " + wof.join("; "))
-      let (cur_rx, _, _, _) = t.get(view::Role::Button, label="Right").rect
+      let (cur_rx, _, _, _) = t.get(view::Role::Tab, label="Right").rect
       if cur_rx < rx0 - 15.0 && cur_rx > lx0 + 15.0 {
         saw_mid = true
       }
     }
-    let (r_pre_x, _, _, _) = t.get(view::Role::Button, label="Right").rect
+    let (r_pre_x, _, _, _) = t.get(view::Role::Tab, label="Right").rect
     debug_assert(saw_mid, "partner Right must slide smoothly across toward Left's slot")
     debug_assert((r_pre_x - lx0).abs() < 2.0, "partner Right settled into Left's slot: \{r_pre_x} vs \{lx0}")
 
     t.release(ex, ey)
     t.draw()
     debug_assert(calls == ["swapSplitPanes:{\"id\":1}"], calls.join(","))
-    let (r_c_x, _, _, _) = t.get(view::Role::Button, label="Right").rect
-    let (l_c_x, _, _, _) = t.get(view::Role::Button, label="Left").rect
+    let (r_c_x, _, _, _) = t.get(view::Role::Tab, label="Right").rect
+    let (l_c_x, _, _, _) = t.get(view::Role::Tab, label="Left").rect
     debug_assert((r_c_x - r_pre_x).abs() < 1.0, "Right commit jump < 1pt: \{r_pre_x} -> \{r_c_x}")
     debug_assert((l_c_x - rx0).abs() < 1.5, "Left landed in Right's slot with < 1.5pt jump: \{l_c_x} vs \{rx0}")
     t.run_for(250.0)
@@ -339,7 +339,7 @@ test "Split merge motion: reduced motion snaps hover, switch, pull-out, release,
       host_back=false,
     )
     let t = sd_tree(st)
-    let (_, _, aw0, _) = t.get(view::Role::Button, label="Alpha").rect
+    let (_, _, aw0, _) = t.get(view::Role::Tab, label="Alpha").rect
     let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
     let (ex, ey) = sd_at(t, "Alpha", 0.8, 0.5)
 
@@ -347,18 +347,18 @@ test "Split merge motion: reduced motion snaps hover, switch, pull-out, release,
     t.press_at(sx, sy)
     t.hold_move(ex, ey)
     t.draw()
-    let (_, _, aw_lingering, _) = t.get(view::Role::Button, label="Alpha").rect
+    let (_, _, aw_lingering, _) = t.get(view::Role::Tab, label="Alpha").rect
     debug_assert((aw_lingering - aw0).abs() < 0.5, "no pair preview before the linger: \{aw0} -> \{aw_lingering}")
     // (lingered on its middle: the preview arms, at once under reduced motion)
     t.run_for(SD_DWELL_MS)
-    let (_, _, aw_now, _) = t.get(view::Role::Button, label="Alpha").rect
+    let (_, _, aw_now, _) = t.get(view::Role::Tab, label="Alpha").rect
     debug_assert(aw_now < aw0 * 0.65, "reduced motion snaps target to half width immediately: \{aw0} -> \{aw_now}")
     debug_assert(!sm_has_accent_preview(t), "reduced motion: no accent preview")
     debug_assert(t.words_over_faults().length() == 0, "reduced motion hover: words_over == 0")
 
     t.release(ex, ey)
     t.draw()
-    let (_, _, _, a_h) = t.get(view::Role::Button, label="Alpha").rect
+    let (_, _, _, a_h) = t.get(view::Role::Tab, label="Alpha").rect
     debug_assert((a_h - 30.0).abs() < 0.5, "reduced motion release snaps to 30pt split half immediately: \{a_h}")
     debug_assert(t.words_over_faults().length() == 0, "reduced motion release: words_over == 0")
     ui::set_reduced_motion(None)
@@ -376,9 +376,9 @@ test "Split merge motion: hover shows half background on both inactive target an
       host_back=false,
     )
     let t = sd_tree(st)
-    let (_, ay0, _, ah0) = t.get(view::Role::Button, label="Alpha").rect
-    let (_, by0, _, bh0) = t.get(view::Role::Button, label="Beta").rect
-    let (_, gy0, _, gh0) = t.get(view::Role::Button, label="Gamma").rect
+    let (_, ay0, _, ah0) = t.get(view::Role::Tab, label="Alpha").rect
+    let (_, by0, _, bh0) = t.get(view::Role::Tab, label="Beta").rect
+    let (_, gy0, _, gh0) = t.get(view::Role::Tab, label="Gamma").rect
     let a_mid0 = ay0 + ah0 / 2.0
     let b_mid0 = by0 + bh0 / 2.0
     let g_mid0 = gy0 + gh0 / 2.0
@@ -392,7 +392,7 @@ test "Split merge motion: hover shows half background on both inactive target an
     t.run_for(SD_DWELL_MS + 220.0)
 
     // Verify inactive target Beta (left half) shows the neutral half background wash while shortened.
-    let (bx_h, by_h, bw_h, _) = t.get(view::Role::Button, label="Beta").rect
+    let (bx_h, by_h, bw_h, _) = t.get(view::Role::Tab, label="Beta").rect
     let mut target_has_bg = false
     let hover_rgb = shell_ui::shell_wash_hover(false) & 0xFFFFFF00L
     for d in t.drawn() {
@@ -405,8 +405,8 @@ test "Split merge motion: hover shows half background on both inactive target an
     debug_assert(target_has_bg, "inactive target half must display hover half background during split preview")
 
     // The preview already lays the rows out as the pairing will: Alpha's place closed, Beta up in row 0, Gamma in row 1.
-    let (_, b_p_y, _, b_p_h) = t.get(view::Role::Button, label="Beta").rect
-    let (_, g_p_y, _, g_p_h) = t.get(view::Role::Button, label="Gamma").rect
+    let (_, b_p_y, _, b_p_h) = t.get(view::Role::Tab, label="Beta").rect
+    let (_, g_p_y, _, g_p_h) = t.get(view::Role::Tab, label="Gamma").rect
     debug_assert((b_p_y + b_p_h / 2.0 - a_mid0).abs() < 1.0, "preview: Beta up in row 0: \{a_mid0} vs \{b_p_y + b_p_h / 2.0}")
     debug_assert((g_p_y + g_p_h / 2.0 - b_mid0).abs() < 1.0, "preview: Gamma up in row 1, no room left: \{b_mid0} vs \{g_p_y + g_p_h / 2.0}")
     // Release top-to-bottom drag -> Frame 0 moves no row: each stays where the preview drew it.
@@ -414,9 +414,9 @@ test "Split merge motion: hover shows half background on both inactive target an
     t.draw()
     let wof0 = t.words_over_faults()
     debug_assert(wof0.length() == 0, "Frame-0 top-down release must have 0 words_over: " + wof0.join("; "))
-    let (_, b_c_y, _, b_c_h) = t.get(view::Role::Button, label="Beta").rect
-    let (_, a_c_y, _, a_c_h) = t.get(view::Role::Button, label="Alpha").rect
-    let (_, g_c_y, _, g_c_h) = t.get(view::Role::Button, label="Gamma").rect
+    let (_, b_c_y, _, b_c_h) = t.get(view::Role::Tab, label="Beta").rect
+    let (_, a_c_y, _, a_c_h) = t.get(view::Role::Tab, label="Alpha").rect
+    let (_, g_c_y, _, g_c_h) = t.get(view::Role::Tab, label="Gamma").rect
     let b_c_mid = b_c_y + b_c_h / 2.0
     let a_c_mid = a_c_y + a_c_h / 2.0
     let g_c_mid = g_c_y + g_c_h / 2.0
@@ -433,7 +433,7 @@ test "Split merge motion: hover shows half background on both inactive target an
       t.run_for(dt120)
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "top-down release frame \{i}: words_over == 0: " + wof.join("; "))
-      let (_, cy, _, ch) = t.get(view::Role::Button, label="Beta").rect
+      let (_, cy, _, ch) = t.get(view::Role::Tab, label="Beta").rect
       let cur_mid = cy + ch / 2.0
       let step = (cur_mid - prev_mid).abs()
       if step > max_step {
@@ -508,10 +508,10 @@ test "Split merge motion: top-down release with async host snapshot confirmation
     )
     let t = sd_tree(st)
     t.set_frame_period(1000.0 / 60.0)
-    let (_, ay0, _, ah0) = t.get(view::Role::Button, label="Alpha").rect
-    let (_, by0, _, bh0) = t.get(view::Role::Button, label="Beta").rect
-    let (_, gy0, _, gh0) = t.get(view::Role::Button, label="Gamma").rect
-    let (_, dy0, _, dh0) = t.get(view::Role::Button, label="Delta").rect
+    let (_, ay0, _, ah0) = t.get(view::Role::Tab, label="Alpha").rect
+    let (_, by0, _, bh0) = t.get(view::Role::Tab, label="Beta").rect
+    let (_, gy0, _, gh0) = t.get(view::Role::Tab, label="Gamma").rect
+    let (_, dy0, _, dh0) = t.get(view::Role::Tab, label="Delta").rect
     let a_mid0 = ay0 + ah0 / 2.0
     let b_mid0 = by0 + bh0 / 2.0
     let g_mid0 = gy0 + gh0 / 2.0
@@ -530,7 +530,7 @@ test "Split merge motion: top-down release with async host snapshot confirmation
     t.run_for(SD_DWELL_MS + 250.0)
     // (the preview already closed Alpha's place: every row starts where it is drawn now)
     let mid_of = fn(label : String) -> Double {
-      let (_, y, _, h) = t.get(view::Role::Button, label~).rect
+      let (_, y, _, h) = t.get(view::Role::Tab, label~).rect
       y + h / 2.0
     }
     let b_pre = mid_of("Beta")
@@ -568,9 +568,9 @@ test "Split merge motion: top-down release with async host snapshot confirmation
       }
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "async-confirm frame \{i}: words_over == 0: " + wof.join("; "))
-      let (_, by, _, bh) = t.get(view::Role::Button, label="Beta").rect
-      let (_, gy, _, gh) = t.get(view::Role::Button, label="Gamma").rect
-      let (_, dy, _, dh) = t.get(view::Role::Button, label="Delta").rect
+      let (_, by, _, bh) = t.get(view::Role::Tab, label="Beta").rect
+      let (_, gy, _, gh) = t.get(view::Role::Tab, label="Gamma").rect
+      let (_, dy, _, dh) = t.get(view::Role::Tab, label="Delta").rect
       let bm = by + bh / 2.0
       let gm = gy + gh / 2.0
       let dm = dy + dh / 2.0

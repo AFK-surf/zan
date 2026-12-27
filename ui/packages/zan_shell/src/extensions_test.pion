@@ -54,11 +54,11 @@ test "Top row and Site Controls: pinned extensions after Reload by room, two act
         store.apply_snapshot(extension_fixture(12, 0, lead))
         t.run_for(250.0)
         let address = t.get(.Region, label="Address Bar Host").rect
-        let tab = t.get(.Button, label="Alpha").rect
+        let tab = t.get(.Tab, label="Alpha").rect
         for n in 0..<13 {
           store.apply_snapshot(extension_fixture(12, n, lead))
           t.run_for(120.0)
-          debug_assert(t.get(.Region, label="Address Bar Host").rect == address && t.get(.Button, label="Alpha").rect == tab, "pinning moves neither the address field nor the tabs: \{width}/\{n}")
+          debug_assert(t.get(.Region, label="Address Bar Host").rect == address && t.get(.Tab, label="Alpha").rect == tab, "pinning moves neither the address field nor the tabs: \{width}/\{n}")
           let reload = t.get(.Button, label="Reload").rect
           for i in 0..<12 {
             guard t.query(.Button, label="Launch " + i.to_string()) is Some(node) else {
@@ -87,7 +87,7 @@ test "Top row and Site Controls: pinned extensions after Reload by room, two act
         let panel = t.get(.Dialog, label="Site Controls")
         debug_assert(panel.rect.1 >= trigger.1 + trigger.3 && panel.rect.0 >= 8.0 && panel.rect.0 + panel.rect.2 <= width.to_double() - 8.0 && panel.rect.1 + panel.rect.3 <= 572.0, "panel hangs under its button inside the window's shadow margins at \{width}")
         debug_assert(panel.rect.2 == (if width >= 236 { 220.0 } else { width.to_double() - 16.0 }), "Zen's 220pt panel, narrowed only by a narrower sidebar")
-        debug_assert(t.get(.Region, label="Address Bar Host").rect == address && t.get(.Button, label="Alpha").rect == tab, "opening leaves address and tab geometry fixed")
+        debug_assert(t.get(.Region, label="Address Bar Host").rect == address && t.get(.Tab, label="Alpha").rect == tab, "opening leaves address and tab geometry fixed")
         let tiles : Array[(Double, Double, Double, Double)] = []
         for label in ["Add Favorite", "Copy URL", "Find in Page", "Developer Tools"] { tiles.push(t.get(.Button, label=label, within=panel).rect) }
         for i in 0..<4 {

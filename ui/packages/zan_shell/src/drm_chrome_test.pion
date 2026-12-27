@@ -415,7 +415,7 @@ test "Sidebar capsule (80..240pt, activeDrm-only, favicon replacement, click pas
     rt.draw()
     debug_assert(rt.query(view::Role::Button, label="Using System Playback") is None, "icon rail mounts 0 DRM buttons")
     let badge_img = rt.get(view::Role::Image, label="Using System Playback")
-    let tile = rt.get(view::Role::Button, label="Today 1")
+    let tile = rt.get(view::Role::Tab, label="Today 1")
     // Click center, bottom-left (directly over the 14x14 badge!), and top-right of the 36x36 tile.
     let pts = [
       (tile.rect.0 + tile.rect.2 * 0.5, tile.rect.1 + tile.rect.3 * 0.5),

@@ -98,7 +98,7 @@ test "PDR-008 macOS 52 DIP rail: 44 DIP Expand header, 36x36 tiles, zero drag st
       let exp = t.get(view::Role::Button, label="Expand Sidebar").rect
       debug_assert(exp.1 >= 0.0 && exp.1 + exp.3 <= 44.1, "macOS Expand fits in 44 DIP top exclusion: y=\{exp.1} h=\{exp.3}")
       debug_assert(t.query(view::Role::Button, label="Zan Menu") is None, "macOS rail has no Zan Menu button")
-      let fav = t.get(view::Role::Button, label="Docs").rect
+      let fav = t.get(view::Role::Tab, label="Docs").rect
       debug_assert(fav.1 >= 44.0, "macOS first tile starts at or below 44 DIP exclusion: y=\{fav.1}")
       debug_assert((fav.0 - 8.0).abs() < 0.2 && (fav.2 - 36.0).abs() < 0.2 && (fav.3 - 36.0).abs() < 0.2, "36x36 tile centered in 52 DIP rail: (\{fav.0}, \{fav.1}, \{fav.2}, \{fav.3})")
       debug_assert(t.query(view::Role::Group, label="Split View") is Some(_), "Split View stacked card renders")
@@ -125,7 +125,7 @@ test "PDR-008 Windows 52 DIP rail: 80 DIP Expand + Zan Menu header, Alt+F/F10 to
     t.run_for(250.0)
     let exp = t.get(view::Role::Button, label="Expand Sidebar").rect
     let menu = t.get(view::Role::Button, label="Zan Menu").rect
-    let fav = t.get(view::Role::Button, label="Docs").rect
+    let fav = t.get(view::Role::Tab, label="Docs").rect
     debug_assert(exp.1 >= 0.0 && exp.1 + exp.3 <= menu.1 + 0.1, "Expand sits above Zan Menu")
     debug_assert(menu.1 + menu.3 <= 80.1, "Windows Zan Menu fits inside 80 DIP top exclusion: y=\{menu.1} h=\{menu.3}")
     debug_assert(fav.1 >= 80.0, "Windows first tile starts at or below 80 DIP exclusion: y=\{fav.1}")
