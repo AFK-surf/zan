@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "chrome/browser/ui/zan/zan_remote_win_policy.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "gpu/ipc/service/zan/zan_submissions.h"
 
 namespace {
@@ -937,6 +938,33 @@ int TestWinRemoteEncodeRetryState() {
   return 0;
 }
 
+int TestWinGpuInfoUpdateAndFallbackNativeTabsPolicy() {
+  using namespace zan;
+  // Exhaustive 2x2 truth table for OnGpuInfoUpdate() immediate fallback:
+  // both disabled GPU compositing and SwiftShader must trip immediately.
+  for (int mask = 0; mask < 4; ++mask) {
+    const bool compositing_disabled = (mask & 1) != 0;
+    const bool uses_swiftshader = (mask & 2) != 0;
+    CHECK(ShouldTripWinRemoteOnGpuInfoUpdate(compositing_disabled,
+                                             uses_swiftshader) ==
+          (compositing_disabled || uses_swiftshader));
+  }
+
+  // Exhaustive 2^4 = 16-state truth table for VerticalTabStripRegionView
+  // replacing Chromium's native vertical tab strip.
+  for (int mask = 0; mask < 16; ++mask) {
+    const bool is_member = (mask & 1) != 0;
+    const bool has_shell = (mask & 2) != 0;
+    const bool has_sidebar = (mask & 4) != 0;
+    const bool needs_fallback = (mask & 8) != 0;
+    const bool expected =
+        is_member || (has_shell && has_sidebar && !needs_fallback);
+    CHECK(ShouldZanShellReplaceNativeTabs(is_member, has_shell, has_sidebar,
+                                          needs_fallback) == expected);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -961,6 +989,8 @@ int main() {
   if (TestWinRemotePrewarmAndLocalLibOverrideMatrix() != 0)
     return 1;
   if (TestWinRemoteEncodeRetryState() != 0)
+    return 1;
+  if (TestWinGpuInfoUpdateAndFallbackNativeTabsPolicy() != 0)
     return 1;
   std::printf("win_remote_policy_test: OK (%d checks passed)\n", g_checks);
   return 0;

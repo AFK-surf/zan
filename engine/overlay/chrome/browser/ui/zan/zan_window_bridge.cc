@@ -156,6 +156,7 @@ bool SetTopToolbarVisible(BrowserWindowInterface* browser, bool visible) {
     ncv->InvalidateLayout();
   }
   bv->GetWidget()->LayoutRootViewIfNecessary();
+  bv->UpdateLoadingAnimations(bv->IsVisible() && !bv->IsMinimized());
   return true;
 }
 

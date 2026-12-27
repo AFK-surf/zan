@@ -193,7 +193,7 @@ struct Vts {
   int h_pos = 760;
   gfx::Rect bounds_in_screen{100, 0, 240, 800};
   Widget* GetWidget() { return &w; }
-  int ZanCollapsedWidthDip() const { return collapsed_w; }
+  int ZanCollapsedWidthDip() const { return collapsed_w; } bool replaces_native_tabs_ = true; bool ReplacesNativeTabs() const { return replaces_native_tabs_; }
   bool IsZanRailInPlaceActive() const { return false; }
   bool IsZanRightSideActive() const { return right_side; }
   int y() const { return y_pos; }
@@ -1386,7 +1386,7 @@ class VerticalTabStripRegionView : public views::View {
         controller.motion == TabStripAnimations::kExpand ? std::floor(w) : std::ceil(w));
     return std::min(preferred, browser.window_cap);
   }
-  int ZanCollapsedWidthDip() const { return collapsed_w; }
+  int ZanCollapsedWidthDip() const { return collapsed_w; } bool replaces_native_tabs_ = true; bool ReplacesNativeTabs() const { return replaces_native_tabs_; }
   bool IsZanRailInPlaceActive() const { return shell.IsRailInPlaceActive(); }
   bool IsZanRightSideActive() const;
   int ZanSidebarPushForLayout(int client_width, int strip_width, bool docked) const;
@@ -2446,12 +2446,7 @@ int main() {
     r.OnZanRailTransientOpenChanged(/*open=*/false);
     assert(!r.is_expanded_on_hover_);
     r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledRail);
-    //    (b) P2-4 (Checklist #7) + L2:
-    //        - collapsed + Library open (lock held) -> Pin (`RequestCollapse(false)`)
-    //          releases `rail_transient_expand_lock_` immediately (kills L2).
-    //        - pinned + Library open -> Unpin (`RequestCollapse(true)`) acquires
-    //          lock immediately so Library stays open as a floating card;
-    //          disabling rail-in-place (e.g. fullscreen) releases lock on layout.
+    //    (b) Pin/Unpin transient lock handoff and fullscreen release.
     r.OnZanRailTransientOpenChanged(/*open=*/true);
     assert(r.rail_transient_expand_lock_ && r.is_expanded_on_hover_);
     r.RequestCollapse(/*collapse=*/false);
@@ -2463,6 +2458,11 @@ int main() {
     r.shell.rail_in_place = false;  // simulates entering fullscreen
     r.Layout();
     assert(!r.rail_transient_expand_lock_);
+    //    (f) Fallback (ReplacesNativeTabs() == false) hides shell and resets bounds to gfx::Rect().
+    r.replaces_native_tabs_ = false; r.Layout();
+    assert(!r.shell.visible && r.shell.rect.width() == gfx::Rect().width() &&
+           !r.shell.flyout_active && !r.shell.docking_flyout && !r.shell.collapsed_rail_active_);
+    r.replaces_native_tabs_ = true;
     r.OnZanRailTransientOpenChanged(/*open=*/false);
     r.shell.rail_in_place = true;
     r.shell.OnRailInPlaceMotionEvent(zan::RailInPlaceMotionEvent::kUiSettledRail);

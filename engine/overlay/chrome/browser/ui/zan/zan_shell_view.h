@@ -163,6 +163,7 @@ class ZanShellView : public views::View,
                             int bottom_radius_dip,
                             ShadowFrameView* shadow);
   void BindEmptyNtpHost(views::View* multi_contents_view);
+  bool ReplacesNativeTabs() const;
   std::optional<int> ResizeSidebarToWidth(int width);
   // A sidebar panel asks for `extra_dip` more than the docked sidebar's width
   // (0: no more): the page slides aside by as much without being resized
@@ -205,6 +206,7 @@ class ZanShellView : public views::View,
  private:
   void InitInvarSidebar();
   void AttachSidebarToWidget();
+  void EnterFallbackMode();
   void ResetSidebarObservation();
   void OnEvent(const ui::Event& event) override;
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;

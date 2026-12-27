@@ -1118,6 +1118,22 @@ inline constexpr bool OverlayInvokeCommitsNavigation(std::string_view method) {
          method == "activateTab" || method == "restoreArchivedTab";
 }
 
+// Whether VerticalTabStripRegionView should suppress Chromium's native vertical
+// tab strip subviews in favor of Zan's GPU sidebar. Member browsers always
+// suppress their own native tabs inside the host viewport; normal windows
+// suppress native tabs only while ZanShellView holds an active Invar sidebar
+// and has not fallen back to native chrome.
+inline constexpr bool ShouldZanShellReplaceNativeTabs(
+    bool is_member_browser,
+    bool has_shell_view,
+    bool has_active_sidebar,
+    bool needs_fallback_toolbar) {
+  if (is_member_browser) {
+    return true;
+  }
+  return has_shell_view && has_active_sidebar && !needs_fallback_toolbar;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_WIN_LAYOUT_POLICY_H_

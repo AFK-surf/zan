@@ -150,21 +150,10 @@ void ZanShellView::InitInvarSidebar() {
   invar_sidebar_ = std::make_unique<ZanInvarSidebar>(
       this, browser_, state_controller_, invar_host_, window_id_);
   if (!invar_sidebar_->Init()) {
-    invar_sidebar_.reset();
-    // Release shortcut interception so Cmd+L / Cmd+T fall through to
-    // Chromium's native commands when the native GPU library is unavailable.
-    if (shortcut_token_ != 0 && browser_) {
-      UnregisterShortcutHandler(browser_, shortcut_token_);
-      shortcut_token_ = 0;
-    }
-    if (toast_handler_token_ != 0 && browser_) {
-      UnregisterToastHandler(browser_, toast_handler_token_);
-      toast_handler_token_ = 0;
-    }
-    // Fail open so the user always retains a usable address bar. Retry in
-    // AddedToWidget() in case BrowserView has not registered its toolbar hook.
-    needs_fallback_toolbar_ = true;
-    SetTopToolbarVisible(browser_, true);
+    // Release shortcut interception and fail open so the user retains native
+    // tabs and a usable address bar. Retried in AttachSidebarToWidget() once
+    // BrowserView has attached its Widget.
+    EnterFallbackMode();
     return;
   }
   if (overlay_) {
@@ -426,9 +415,16 @@ void ZanShellView::NotifyOverlaySnapshotUpdated(
   }
 }
 
+bool ZanShellView::ReplacesNativeTabs() const {
+  return ShouldZanShellReplaceNativeTabs(
+      /*is_member_browser=*/false, /*has_shell_view=*/true,
+      invar_sidebar_ != nullptr, needs_fallback_toolbar_);
+}
+
+void ZanShellView::EnterFallbackMode() {
 #if BUILDFLAG(IS_WIN)
-void ZanShellView::OnWinRemoteFallback() {
   win_remote_fallback_sub_ = {};
+#endif
   ClearPreWelcomeUnseen();
   if (overlay_) {
     overlay_->SetInvarSidebar(nullptr);
@@ -447,8 +443,18 @@ void ZanShellView::OnWinRemoteFallback() {
     toast_handler_token_ = 0;
   }
   needs_fallback_toolbar_ = true;
+  SetVisible(false);
+  SetBoundsRect(gfx::Rect());
+  if (views::View* p = parent()) {
+    p->InvalidateLayout();
+  }
   SetTopToolbarVisible(browser_, true);
   RefreshTopToolbar(browser_);
+}
+
+#if BUILDFLAG(IS_WIN)
+void ZanShellView::OnWinRemoteFallback() {
+  EnterFallbackMode();
 }
 #endif
 
@@ -1162,7 +1168,8 @@ void ZanShellView::AddedToWidget() {
   // onboarding will play, so the browser only appears after onboarding ends.
   // Bounded by kPreWelcomeUnseenLimit so missed activation or secondary
   // restored windows fail open and never stay invisible.
-  if (!welcome_considered_ && ShouldAutoShowOnboardingNow()) {
+  if (!needs_fallback_toolbar_ && !welcome_considered_ &&
+      ShouldAutoShowOnboardingNow()) {
     if (views::Widget* target = PreWelcomeTargetWidget();
         target && !target->IsVisible() && !target->IsFullscreen()) {
       SetWindowUnseenPlatform(target, true);
@@ -1179,28 +1186,12 @@ void ZanShellView::AttachSidebarToWidget() {
   if (!heartbeat_ && GetWidget()) {
     heartbeat_ = HeartbeatWindow::Observe(GetWidget());
   }
-  if (invar_sidebar_) {
-    if (!invar_sidebar_->OnAddedToWidget()) {
-      if (overlay_) {
-        overlay_->SetInvarSidebar(nullptr);
-      }
-      if (mru_switcher_) {
-        mru_switcher_->SetInvarSidebar(nullptr);
-      }
-      invar_sidebar_.reset();
-      if (shortcut_token_ != 0 && browser_) {
-        UnregisterShortcutHandler(browser_, shortcut_token_);
-        shortcut_token_ = 0;
-      }
-      if (toast_handler_token_ != 0 && browser_) {
-        UnregisterToastHandler(browser_, toast_handler_token_);
-        toast_handler_token_ = 0;
-      }
-      needs_fallback_toolbar_ = true;
-    }
+  if (invar_sidebar_ && !invar_sidebar_->OnAddedToWidget()) {
+    EnterFallbackMode();
+    return;
   }
   if (needs_fallback_toolbar_) {
-    SetTopToolbarVisible(browser_, true);
+    EnterFallbackMode();
   }
 }
 

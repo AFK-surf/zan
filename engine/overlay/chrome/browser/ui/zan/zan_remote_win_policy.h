@@ -64,6 +64,14 @@ inline constexpr bool ShouldLogWinRemoteStartupDisabled(
   return env.shell_enabled;
 }
 
+// Whether GpuDataManagerObserver::OnGpuInfoUpdate() must immediately trip
+// permanent fallback instead of waiting for the next Tick().
+inline constexpr bool ShouldTripWinRemoteOnGpuInfoUpdate(
+    bool gpu_compositing_disabled,
+    bool uses_swiftshader) {
+  return gpu_compositing_disabled || uses_swiftshader;
+}
+
 struct WinAdapterLuid {
   uint32_t low = 0;
   int32_t high = 0;

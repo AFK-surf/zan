@@ -1090,12 +1090,9 @@ int main() {
         )
 
     def test_production_runtime_trip_fallback_remount(self):
-        # Verify production FinishTrip(), ResetGpu(), and ZanShellView::OnWinRemoteFallback()
-        # under ASan/UBSan: ReleaseAllBackdrops runs first, remote layers/input views/AX/IME
-        # are torn down, mid-notification window destruction causes zero UAF, and surviving
-        # windows fail open cleanly to Chromium's native top toolbar.
-        on_fb_start = SHELL_VIEW_CC.index("void ZanShellView::OnWinRemoteFallback() {")
-        on_fb_end = SHELL_VIEW_CC.index("\n}\n", on_fb_start) + 2
+        # Verify production FinishTrip(), ResetGpu(), EnterFallbackMode(), and OnWinRemoteFallback().
+        on_fb_start = SHELL_VIEW_CC.index("void ZanShellView::EnterFallbackMode() {")
+        on_fb_end = SHELL_VIEW_CC.index("\n#endif\n", SHELL_VIEW_CC.index("void ZanShellView::OnWinRemoteFallback() {", on_fb_start)) + 8
         on_fb_src = SHELL_VIEW_CC[on_fb_start:on_fb_end]
 
         finish_start = REMOTE_WIN_CC.index("  void FinishTrip() {")
@@ -1121,6 +1118,9 @@ int main() {
 #include <vector>
 
 #define LOG(sev) std::cerr
+#define BUILDFLAG(X) 1
+namespace gfx { struct Rect { int w = 0, h = 0; }; }
+namespace views { struct View { int invalidates = 0; void InvalidateLayout() { ++invalidates; } }; }
 
 namespace base {
 struct CallbackListSubscription {
@@ -1232,12 +1232,16 @@ struct ZanShellView {
   int shortcut_token_ = 1;
   int toast_handler_token_ = 2;
   bool needs_fallback_toolbar_ = false;
+  bool visible_ = true;
+  gfx::Rect bounds_{240, 800};
+  views::View parent_view_;
   int clear_unseen_calls = 0;
 
-  void ClearPreWelcomeUnseen() {
-    ++clear_unseen_calls;
-    g_notify_order.push_back("shell_fallback");
-  }
+  void SetVisible(bool v) { visible_ = v; }
+  void SetBoundsRect(gfx::Rect r) { bounds_ = r; }
+  views::View* parent() { return &parent_view_; }
+  void ClearPreWelcomeUnseen() { ++clear_unseen_calls; g_notify_order.push_back("shell_fallback"); }
+  void EnterFallbackMode();
   void OnWinRemoteFallback();
 };
 """
@@ -1349,9 +1353,10 @@ int main() {
   assert(cc::g_frame_observer_clears == 1);
   assert(detached_sids.size() == 3);
   assert(win_a->needs_fallback_toolbar_ && !win_a->invar_sidebar_ && !win_a->empty_ntp_);
+  assert(!win_a->visible_ && win_a->bounds_.w == 0 && win_a->parent_view_.invalidates == 1);
   assert(win_a->overlay_->sidebar_cleared && win_a->mru_switcher_->sidebar_cleared);
   assert(win_a->clear_unseen_calls == 1 && win_b->clear_unseen_calls == 1);
-  assert(win_b->needs_fallback_toolbar_ && !win_b->invar_sidebar_);
+  assert(win_b->needs_fallback_toolbar_ && !win_b->invar_sidebar_ && !win_b->visible_ && win_b->bounds_.w == 0);
   assert(win_c == nullptr);
   assert(g_set_top_toolbar_visible_calls == 2 && g_refresh_toolbar_calls == 2);
   assert(g_unregister_shortcut_calls == 2 && g_unregister_toast_calls == 2);
@@ -3535,33 +3540,26 @@ int main() {
     assert(h.finish_trip_calls == 0);
   }
 
-  // 6. F1 red-first: valid provider_ is ALREADY held (idle window, zero Tick()
-  //    scheduled), then Chromium asynchronously flips IsGpuCompositingDisabled()
-  //    to true (e.g. output surface failure / second-window fatal channel error)
-  //    and notifies GpuDataManagerObserver::OnGpuInfoUpdate() -> immediately
-  //    trips kGpuCompositingUnavailable -> FinishTrip() exactly once.
-  {
+  // 6. OnGpuInfoUpdate() immediately trips on compositing_disabled or SwiftShader (zero Tick()).
+  for (bool swiftshader_case : {false, true}) {
     RemoteHostWin h;
     Arm(h);
     assert(static_cast<bool>(h.provider_));
-    content::GpuDataManager::compositing_disabled = true;
+    content::GpuDataManager::compositing_disabled = !swiftshader_case;
+    content::GpuDataManager::GetInstance()->info.swiftshader = swiftshader_case;
     h.OnGpuInfoUpdate();
     assert(h.ui_s.tasks.size() == 1);
     h.ui_s.Drain();
-    assert(h.policy_.is_fallen_back());
+    assert(h.policy_.is_fallen_back() && h.finish_trip_calls == 1 && h.gpu_obs_resets == 1);
     assert(h.policy_.fallback_reason() == WinRemoteFallbackReason::kGpuCompositingUnavailable);
-    assert(h.finish_trip_calls == 1 && h.gpu_obs_resets == 1);
-    // Second OnGpuInfoUpdate() after fallback is a no-op.
     h.OnGpuInfoUpdate();
     h.ui_s.Drain();
     assert(h.finish_trip_calls == 1);
     content::GpuDataManager::compositing_disabled = false;
+    content::GpuDataManager::GetInstance()->info.swiftshader = false;
   }
 
-  // 7. F1 Tick() safety net: valid provider_ is ALREADY held, and
-  //    SetGpuCompositingDisabled() ran before gpu_feature_info_.IsInitialized()
-  //    (so NotifyGpuInfoUpdate() was not sent) -> next Tick() catches
-  //    !QueryWinGpuState().compositing_available -> kGpuCompositingUnavailable.
+  // 7. Tick() safety net when SetGpuCompositingDisabled() runs without OnGpuInfoUpdate().
   {
     RemoteHostWin h;
     Arm(h);
