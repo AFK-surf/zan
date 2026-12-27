@@ -117,6 +117,14 @@ inline constexpr bool ShouldUseInsetCornerMask(bool shell_enabled,
          is_aura_platform && !is_translucent;
 }
 
+// Whether a ZanCornerMaskView paints the window frame outside the card's
+// rounded corner (opaque Aura corner tiles) vs. drawing the card shadow alone
+// (edge strips, Split View shadows, macOS, or translucent frames).
+inline constexpr bool ShouldCornerMaskFillFrame(bool fills_frame,
+                                                bool is_translucent) noexcept {
+  return fills_frame && !is_translucent;
+}
+
 // The card's corners are concentric with the window's: the window radius
 // less the gutter between the window edge and the card, never below the
 // fixed inset radius.

@@ -426,6 +426,47 @@ ZanFrameBackdropView::ZanFrameBackdropView() {
   GetViewAccessibility().SetIsInvisible(true);
 }
 
+ZanFrameBackdropView::~ZanFrameBackdropView() = default;
+
+void ZanFrameBackdropView::AddedToWidget() {
+  SyncParentObservation();
+  SchedulePaintIfGeometryChanged();
+}
+
+void ZanFrameBackdropView::RemovedFromWidget() {
+  parent_observation_.Reset();
+}
+
+void ZanFrameBackdropView::ViewHierarchyChanged(
+    const views::ViewHierarchyChangedDetails& details) {
+  if (details.child == this) {
+    SyncParentObservation();
+  }
+}
+
+void ZanFrameBackdropView::OnViewBoundsChanged(views::View* observed_view) {
+  if (parent_observation_.IsObservingSource(observed_view)) {
+    SchedulePaintIfGeometryChanged();
+  }
+}
+
+void ZanFrameBackdropView::OnViewIsDeleting(views::View* observed_view) {
+  if (parent_observation_.IsObservingSource(observed_view)) {
+    parent_observation_.Reset();
+  }
+}
+
+void ZanFrameBackdropView::SyncParentObservation() {
+  views::View* current_parent = parent();
+  if (parent_observation_.GetSource() == current_parent) {
+    return;
+  }
+  parent_observation_.Reset();
+  if (current_parent) {
+    parent_observation_.Observe(current_parent);
+  }
+}
+
 void ZanFrameBackdropView::SetTheme(const FrameThemeSpec& spec) {
   if (theme_ == spec) {
     return;
@@ -470,8 +511,13 @@ void ZanFrameBackdropView::SchedulePaintIfGeometryChanged() {
   gfx::Point origin;
   gfx::Size win_size;
   GetViewWindowCoordinates(this, &origin, &win_size);
-  if (!has_painted_ || origin != last_paint_origin_ ||
-      win_size != last_paint_window_size_) {
+  const FrameThemePaintGeometry current{
+      origin.x(), origin.y(), win_size.width(), win_size.height()};
+  const FrameThemePaintGeometry last{
+      last_paint_origin_.x(), last_paint_origin_.y(),
+      last_paint_window_size_.width(), last_paint_window_size_.height()};
+  if (ShouldRepaintTexturedFrameSurface(GetVisible(), theme_.IsTextured(),
+                                        has_painted_, current, last)) {
     SchedulePaint();
   }
 }

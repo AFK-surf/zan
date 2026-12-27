@@ -1,4 +1,5 @@
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 
 #include <cassert>
 #include <cmath>
@@ -413,6 +414,130 @@ int main() {
                 opaque_paper, 0.9, 0.05, /*is_windows=*/true) ==
                 zan::EvaluateFrameThemeGradientArgb(opaque_paper, 0.9, 0.05),
             "Explicitly opaque theme does not apply translucent fallback");
+    }
+
+    // Origin-only parent shift (Library zan_sidebar_push: 0 -> 174 DIP,
+    // MultiContentsView keeps its size while x shifts 255 -> 429).
+    {
+      constexpr int kWinW = 1440;
+      constexpr int kWinH = 932;
+      constexpr int kDockedSidebarW = 255;
+      constexpr int kLibraryPushDip = 174;
+      constexpr int kPushedHostX = kDockedSidebarW + kLibraryPushDip;  // 429
+      constexpr int kBlTileLocalY = kWinH - 20;  // 912
+
+      const zan::FrameThemePaintGeometry tl_push0 =
+          zan::ComputeFrameThemePaintGeometry(kDockedSidebarW, 0, 0, 0, kWinW,
+                                              kWinH);
+      const zan::FrameThemePaintGeometry tl_push174 =
+          zan::ComputeFrameThemePaintGeometry(kPushedHostX, 0, 0, 0, kWinW,
+                                              kWinH);
+      const zan::FrameThemePaintGeometry bl_push0 =
+          zan::ComputeFrameThemePaintGeometry(kDockedSidebarW, 0, 0,
+                                              kBlTileLocalY, kWinW, kWinH);
+      const zan::FrameThemePaintGeometry bl_push174 =
+          zan::ComputeFrameThemePaintGeometry(kPushedHostX, 0, 0,
+                                              kBlTileLocalY, kWinW, kWinH);
+
+      Check(tl_push0.origin_x == 255 && tl_push0.origin_y == 0 &&
+                tl_push174.origin_x == 429 && tl_push174.origin_y == 0,
+            "TL corner tile window origin shifts by +174 DIP on Library push");
+      Check(bl_push0.origin_x == 255 && bl_push0.origin_y == 912 &&
+                bl_push174.origin_x == 429 && bl_push174.origin_y == 912,
+            "BL corner tile window origin shifts by +174 DIP on Library push");
+
+      // Push 0 -> 174 and 174 -> 0 must trigger repaint on opaque Aura corner
+      // masks and textured frame backdrop; settled state must not repaint.
+      Check(zan::ShouldCornerMaskFillFrame(/*fills_frame=*/true,
+                                           /*is_translucent=*/false),
+            "Opaque Aura corner mask fills frame outside rounded corner");
+      Check(zan::ShouldRepaintTexturedFrameSurface(
+                /*visible=*/true, /*paints_textured_frame=*/true,
+                /*has_painted=*/true, tl_push174, tl_push0),
+            "TL corner tile repaints when host shifts push=0 -> push=174");
+      Check(zan::ShouldRepaintTexturedFrameSurface(
+                /*visible=*/true, /*paints_textured_frame=*/true,
+                /*has_painted=*/true, bl_push174, bl_push0),
+            "BL corner tile repaints when host shifts push=0 -> push=174");
+      Check(zan::ShouldRepaintTexturedFrameSurface(
+                /*visible=*/true, /*paints_textured_frame=*/true,
+                /*has_painted=*/true, tl_push0, tl_push174),
+            "TL corner tile repaints when host returns push=174 -> push=0");
+      Check(!zan::ShouldRepaintTexturedFrameSurface(
+                /*visible=*/true, /*paints_textured_frame=*/true,
+                /*has_painted=*/true, tl_push174, tl_push174),
+            "Settled TL corner tile at push=174 does not repaint redundantly");
+
+      // First paint and window resize also trigger repaint.
+      Check(zan::ShouldRepaintTexturedFrameSurface(
+                /*visible=*/true, /*paints_textured_frame=*/true,
+                /*has_painted=*/false, tl_push0, tl_push0),
+            "Unpainted textured surface paints on first geometry check");
+      const zan::FrameThemePaintGeometry tl_resized =
+          zan::ComputeFrameThemePaintGeometry(kPushedHostX, 0, 0, 0, 1600,
+                                              kWinH);
+      Check(zan::ShouldRepaintTexturedFrameSurface(
+                /*visible=*/true, /*paints_textured_frame=*/true,
+                /*has_painted=*/true, tl_resized, tl_push174),
+            "Window width resize at fixed origin triggers textured repaint");
+
+      // Must-fail counterexamples: shadow-only pieces (macOS/split/edge strip),
+      // translucent corner masks, hidden views, and solid non-textured themes.
+      Check(!zan::ShouldCornerMaskFillFrame(/*fills_frame=*/false,
+                                            /*is_translucent=*/false),
+            "Shadow-only corner piece never fills frame");
+      Check(!zan::ShouldCornerMaskFillFrame(/*fills_frame=*/true,
+                                            /*is_translucent=*/true),
+            "Translucent corner mask skips opaque frame fill");
+      Check(!zan::ShouldRepaintTexturedFrameSurface(
+                /*visible=*/false, /*paints_textured_frame=*/true,
+                /*has_painted=*/false, tl_push174, tl_push0),
+            "Hidden surface never schedules repaint");
+      Check(!zan::ShouldRepaintTexturedFrameSurface(
+                /*visible=*/true,
+                zan::ShouldCornerMaskFillFrame(false, false) &&
+                    opaque_paper.IsTextured(),
+                /*has_painted=*/false, tl_push174, tl_push0),
+            "Shadow-only piece does not schedule textured repaint on push");
+      Check(!zan::ShouldRepaintTexturedFrameSurface(
+                /*visible=*/true,
+                zan::ShouldCornerMaskFillFrame(true, true) &&
+                    translucent_paper.IsTextured(),
+                /*has_painted=*/false, tl_push174, tl_push0),
+            "Translucent corner mask does not schedule textured repaint on push");
+      Check(!zan::ShouldRepaintTexturedFrameSurface(
+                /*visible=*/true, solid.IsTextured(),
+                /*has_painted=*/false, tl_push174, tl_push0),
+            "Solid non-textured theme does not schedule textured repaint");
+
+      // Direct Paper gradient seam check at push=174 (x=429 vs sidebar x=428):
+      // stale origin (x=255) drifts visibly (>3 RGB), whereas repainted origin
+      // (x=429) matches adjacent sidebar frame at x=428 within <=1 RGB.
+      const uint32_t sidebar_edge_tl = zan::EvaluateFrameThemeGradientArgb(
+          opaque_paper, 428.0 / kWinW, 8.0 / kWinH);
+      const uint32_t stale_tl = zan::EvaluateFrameThemeGradientArgb(
+          opaque_paper, static_cast<double>(tl_push0.origin_x) / kWinW,
+          8.0 / kWinH);
+      const uint32_t repainted_tl = zan::EvaluateFrameThemeGradientArgb(
+          opaque_paper, static_cast<double>(tl_push174.origin_x) / kWinW,
+          8.0 / kWinH);
+      Check(MaxRgbDiff(stale_tl, sidebar_edge_tl) >= 3,
+            "Stale push=0 TL texture visibly mismatches pushed sidebar seam");
+      Check(MaxRgbDiff(repainted_tl, sidebar_edge_tl) <= 1,
+            "Repainted push=174 TL texture matches adjacent sidebar seam");
+
+      const uint32_t sidebar_edge_bl = zan::EvaluateFrameThemeGradientArgb(
+          opaque_paper, 428.0 / kWinW, static_cast<double>(kWinH - 8) / kWinH);
+      const uint32_t stale_bl = zan::EvaluateFrameThemeGradientArgb(
+          opaque_paper, static_cast<double>(bl_push0.origin_x) / kWinW,
+          static_cast<double>(kWinH - 8) / kWinH);
+      const uint32_t repainted_bl = zan::EvaluateFrameThemeGradientArgb(
+          opaque_paper, static_cast<double>(bl_push174.origin_x) / kWinW,
+          static_cast<double>(kWinH - 8) / kWinH);
+      Check(MaxRgbDiff(stale_bl, sidebar_edge_bl) >= 3,
+            "Stale push=0 BL texture visibly mismatches pushed sidebar seam");
+      Check(MaxRgbDiff(repainted_bl, sidebar_edge_bl) <= 1,
+            "Repainted push=174 BL texture matches adjacent sidebar seam");
     }
   }
 

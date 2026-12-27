@@ -113,6 +113,46 @@ inline constexpr FrameThemeSpec MakeSolidFrameTheme(uint32_t argb) noexcept {
   return FrameThemeSpec{argb, {argb, 0u, 0u}, 1, false, false, 0.0, false, 1.0, 0.0};
 }
 
+// Window-space geometry captured when a textured frame surface paints.
+// Comparing current vs. last-painted geometry catches both window resizes and
+// origin-only parent shifts (e.g. `zan_sidebar_push > 0` moving
+// MultiContentsView right without changing its size).
+struct FrameThemePaintGeometry {
+  int origin_x = 0;
+  int origin_y = 0;
+  int window_w = 0;
+  int window_h = 0;
+
+  constexpr bool operator==(const FrameThemePaintGeometry&) const = default;
+};
+
+inline constexpr FrameThemePaintGeometry ComputeFrameThemePaintGeometry(
+    int host_origin_x,
+    int host_origin_y,
+    int child_local_x,
+    int child_local_y,
+    int window_w,
+    int window_h) noexcept {
+  return FrameThemePaintGeometry{
+      host_origin_x + child_local_x,
+      host_origin_y + child_local_y,
+      window_w,
+      window_h,
+  };
+}
+
+inline constexpr bool ShouldRepaintTexturedFrameSurface(
+    bool visible,
+    bool paints_textured_frame,
+    bool has_painted,
+    const FrameThemePaintGeometry& current,
+    const FrameThemePaintGeometry& last_painted) noexcept {
+  if (!visible || !paints_textured_frame) {
+    return false;
+  }
+  return !has_painted || current != last_painted;
+}
+
 // The theme a surface reports with `setFrameColor`: its ground color, then up
 // to kMaxFrameThemeStops gradient stops as 0xRRGGBB (none: the ground alone).
 inline FrameThemeSpec MakeFrameThemeSpec(int r,

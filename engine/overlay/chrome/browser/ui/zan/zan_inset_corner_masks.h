@@ -103,6 +103,7 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   void Detach();
 
   // views::ViewObserver:
+  void OnViewBoundsChanged(views::View* observed_view) override;
   void OnViewVisibilityChanged(views::View* observed_view,
                                views::View* starting_view,
                                bool visible) override;
@@ -112,6 +113,8 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   void RefreshContentHidden();
   void SetContentHidden(bool hidden);
 
+  base::ScopedObservation<views::View, views::ViewObserver>
+      host_observation_{this};
   base::ScopedObservation<views::View, views::ViewObserver>
       web_view_observation_{this};
   base::ScopedObservation<views::View, views::ViewObserver>

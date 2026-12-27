@@ -183,14 +183,23 @@ class ZanCornerMaskView : public views::View {
   const std::optional<FrameThemeSpec>& theme() const { return theme_; }
 
   void SchedulePaintIfTextured() {
-    if (!GetVisible() || !theme_.has_value() || !theme_->IsTextured()) {
+    const bool paints_textured =
+        theme_.has_value() &&
+        ShouldCornerMaskFillFrame(fills_frame_, theme_->IsTranslucent()) &&
+        theme_->IsTextured();
+    if (!GetVisible() || !paints_textured) {
       return;
     }
     gfx::Point origin;
     gfx::Size win_size;
     GetViewWindowCoordinates(this, &origin, &win_size);
-    if (!has_painted_theme_ || origin != last_paint_origin_ ||
-        win_size != last_paint_window_size_) {
+    const FrameThemePaintGeometry current{
+        origin.x(), origin.y(), win_size.width(), win_size.height()};
+    const FrameThemePaintGeometry last{
+        last_paint_origin_.x(), last_paint_origin_.y(),
+        last_paint_window_size_.width(), last_paint_window_size_.height()};
+    if (ShouldRepaintTexturedFrameSurface(GetVisible(), paints_textured,
+                                          has_painted_theme_, current, last)) {
       SchedulePaint();
     }
   }
@@ -252,7 +261,7 @@ class ZanCornerMaskView : public views::View {
 #else
     sk_canvas->clipRRect(card, SkClipOp::kDifference, /*do_anti_alias=*/true);
 #endif
-    if (fills_frame_ && !is_translucent) {
+    if (ShouldCornerMaskFillFrame(fills_frame_, is_translucent)) {
       if (theme_.has_value() && theme_->IsTextured()) {
         gfx::Point origin;
         gfx::Size win_size;
@@ -566,6 +575,8 @@ void ZanInsetCornerMasks::AttachToHost(views::View* host,
   if (!host) {
     return;
   }
+  host_observation_.Reset();
+  host_observation_.Observe(host);
   for (size_t i = 0; i < kPieceCount; ++i) {
     pieces_[i] = host->AddChildView(std::make_unique<ZanCornerMaskView>(
         /*fills_frame=*/masks_corners && i < kCornerCount));
@@ -681,6 +692,12 @@ void ZanInsetCornerMasks::SchedulePaintIfTextured() {
   }
 }
 
+void ZanInsetCornerMasks::OnViewBoundsChanged(views::View* observed_view) {
+  if (host_observation_.IsObservingSource(observed_view)) {
+    SchedulePaintIfTextured();
+  }
+}
+
 void ZanInsetCornerMasks::OnViewVisibilityChanged(
     views::View* /*observed_view*/,
     views::View* /*starting_view*/,
@@ -689,6 +706,9 @@ void ZanInsetCornerMasks::OnViewVisibilityChanged(
 }
 
 void ZanInsetCornerMasks::OnViewIsDeleting(views::View* observed_view) {
+  if (host_observation_.IsObservingSource(observed_view)) {
+    host_observation_.Reset();
+  }
   if (web_view_observation_.GetSource() == observed_view) {
     web_view_observation_.Reset();
   }
@@ -736,6 +756,7 @@ void ZanInsetCornerMasks::SetCurtainSuppressed(bool suppressed) {
 }
 
 void ZanInsetCornerMasks::Detach() {
+  host_observation_.Reset();
   web_view_observation_.Reset();
   empty_canvas_observation_.Reset();
   empty_ntp_observation_.Reset();
