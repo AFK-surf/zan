@@ -248,7 +248,7 @@ fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
         write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
         return Err(e)
       }
-      if remove_optional_file(w, inbox_path) is Err(e) {
+      if isolate_previous_account_files(w, cfg, state_doc.account_email, state_doc.device_id) is Err(e) {
         // Keep state.json.pending so the next locked operation reconciles the committed switch.
         write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
         return Err(e)
@@ -281,17 +281,24 @@ fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
 pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   with_sync_lock(w, cfg, fn() {
     delete_keyring_checked(w, cfg)?
-    remove_optional_file(w, sync_path(cfg, "state.json.pending"))?
-    match load_or_init_state(w, cfg, false) {
-      Ok(state_doc) => {
-        let st = write_status(w, cfg, state_doc, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)?
-        Ok(zan_sync_core::stringify_status(st) + "\n")
-      }
-      Err(e) => {
-        let _ = write_status(w, cfg, zan_sync_core::empty_sync_state_doc(""), zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)
-        Err("signed out, but state.json is corrupt: " + e)
-      }
+    let pending_err = match remove_optional_file(w, sync_path(cfg, "state.json.pending")) {
+      Ok(_) => None
+      Err(e) => Some(e)
     }
+    let state_res = load_or_init_state(w, cfg, false)
+    let st_doc = match state_res {
+      Ok(d) => d
+      Err(_) => zan_sync_core::empty_sync_state_doc("")
+    }
+    let st_write = write_status(w, cfg, st_doc, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)
+    if pending_err is Some(pe) {
+      return Err("signed out, but failed to clean state.json.pending: " + pe)
+    }
+    if state_res is Err(se) {
+      return Err("signed out, but state.json is corrupt: " + se)
+    }
+    let st = st_write?
+    Ok(zan_sync_core::stringify_status(st) + "\n")
   })
 }
 

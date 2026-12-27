@@ -30,8 +30,10 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     run_login(w, cfg)
   } else if sub == "logout" {
     run_logout(w, cfg)
-  } else if sub == "sync" || sub == "delete-remote" {
-    Err("sync commands land in follow-up PR")
+  } else if sub == "sync" {
+    run_sync(w, cfg)
+  } else if sub == "delete-remote" {
+    run_delete_remote(w, cfg)
   } else {
     Err("unknown subcommand: " + sub)
   }

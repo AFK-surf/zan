@@ -282,6 +282,42 @@ pub fn delete_keyring_checked(w : World, cfg : SyncCliConfig) -> Result[Unit, St
   }
 }
 
+pub fn stat_file_exists(w : World, path : String) -> Result[Bool, String] {
+  match fs::stat(w, path) {
+    Ok(_) => Ok(true)
+    Err(e) if ioerr::is_not_found(e) => Ok(false)
+    Err(e) => Err("stat " + path + ": " + e.message)
+  }
+}
+
+///| Park previous account's `outbox.json` (preserving user data without leaking pending batches
+///| to the new account) and delete derived `inbox.json` before renaming `state.json.pending`.
+pub fn isolate_previous_account_files(
+  w : World,
+  cfg : SyncCliConfig,
+  prev_email : Option[String],
+  prev_device_id : String,
+) -> Result[Unit, String] {
+  let outbox_path = sync_path(cfg, "outbox.json")
+  if stat_file_exists(w, outbox_path)? {
+    let key_src = match prev_email {
+      Some(e) if e.length() > 0 => zan_sync_core::ascii_lower(e)
+      _ => prev_device_id
+    }
+    let h12 = crypto::sha256_hex(key_src.to_bytes()).slice(0, 12)
+    let mut parked = sync_path(cfg, "outbox.parked." + h12 + ".json")
+    let mut seq = 1
+    while stat_file_exists(w, parked)? {
+      parked = sync_path(cfg, "outbox.parked." + h12 + "." + seq.to_string() + ".json")
+      seq = seq + 1
+    }
+    if fs::rename(w, outbox_path, parked) is Err(e) {
+      return Err("park previous outbox.json: " + e.message)
+    }
+  }
+  remove_optional_file(w, sync_path(cfg, "inbox.json"))
+}
+
 ///| Reconcile an interrupted A->B account switch recorded in `state.json.pending`.
 ///| Must be called under `sync.lock` before loading `state.json`.
 pub fn reconcile_pending_switch(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
@@ -301,7 +337,15 @@ pub fn reconcile_pending_switch(w : World, cfg : SyncCliConfig) -> Result[Unit, 
   }
   match (pending.account_email, kr_email) {
     (Some(pe), Some(ke)) if emails_equal_ci(pe, ke) => {
-      remove_optional_file(w, sync_path(cfg, "inbox.json"))?
+      let (prev_email, prev_dev) = match read_optional_text(w, sync_path(cfg, "state.json"))? {
+        Some(sraw) =>
+        match zan_sync_core::parse_sync_state_doc(sraw) {
+          Ok(prev_st) => (prev_st.account_email, prev_st.device_id)
+          Err(_) => (None, "")
+        }
+        None => (None, "")
+      }
+      isolate_previous_account_files(w, cfg, prev_email, prev_dev)?
       match fs::rename(w, pending_path, sync_path(cfg, "state.json")) {
         Ok(_) => Ok(())
         Err(e) => Err("commit pending state.json: " + e.message)

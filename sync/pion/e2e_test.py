@@ -1,0 +1,886 @@
+#!/usr/bin/env python3
+"""End-to-end tests for `zan-sync` against a real loopback HTTP mock OAuth2 + Google Drive v3 server."""
+
+import argparse
+import base64
+import glob
+import hashlib
+import http.server
+import json
+import os
+import re
+import socketserver
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+
+class MockGoogleState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        # Per-account Drive file stores: email -> {file_id -> {id, name, content, modifiedTime, version}}
+        self.files_by_account = {}
+        self.next_id = 1
+        self.token_to_email = {}  # access_token -> email
+        self.refresh_to_email = {}  # refresh_token -> email
+        self.token_requests = []
+        self.range_requests = []  # (email, file_id, name, range_header)
+        self.drive_requests = []  # (method, path)
+        self.about_requests = 0
+        self.hit_429_count = 0
+        self.patch_500_hits = 0
+        self.about_email = "lin@example.com"
+        self.force_401 = False
+        self.force_429_retry_after = None
+        self.force_429_exact_name = None
+        self.force_about_429_retry_after = None
+        self.force_patch_500_name = None
+        self.max_chunk_bytes = None
+        self.token_expires_in = 3600
+
+    def account_files(self, email=None):
+        em = email or self.about_email
+        return self.files_by_account.setdefault(em, {})
+
+    def add_file(self, name, content_bytes, modified_time="2026-12-27T01:00:00.000Z", file_id=None, version="1", email=None):
+        with self.lock:
+            store = self.account_files(email)
+            fid = file_id or f"file_{self.next_id}"
+            self.next_id += 1
+            store[fid] = {
+                "id": fid,
+                "name": name,
+                "content": content_bytes,
+                "modifiedTime": modified_time,
+                "version": version,
+            }
+            return fid
+
+
+class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_handler(state: MockGoogleState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code, payload, extra_headers=None):
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _auth_email(self):
+            auth = self.headers.get("Authorization", "")
+            with state.lock:
+                if state.force_401 or not auth.startswith("Bearer "):
+                    return None
+                return state.token_to_email.get(auth[len("Bearer "):])
+
+        def _check_rate_limit(self, target_name=None):
+            with state.lock:
+                ra = state.force_429_retry_after
+                exact = state.force_429_exact_name
+                if ra is not None and (exact is None or target_name == exact):
+                    state.hit_429_count += 1
+                    hit = True
+                else:
+                    hit = False
+            if hit:
+                self._send_json(
+                    429,
+                    {"error": {"code": 429, "message": "Rate limit exceeded"}},
+                    extra_headers={"Retry-After": str(ra)},
+                )
+                return True
+            return False
+
+        def do_POST(self):
+            parsed = urllib.parse.urlparse(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else b""
+
+            if parsed.path == "/oauth2/token":
+                params = urllib.parse.parse_qs(body.decode("utf-8"))
+                flat = {k: v[0] for k, v in params.items()}
+                with state.lock:
+                    state.token_requests.append(flat)
+                if not flat.get("client_secret"):
+                    self._send_json(400, {"error": "invalid_request", "error_description": "client_secret is missing"})
+                    return
+                grant = flat.get("grant_type")
+                if grant == "authorization_code":
+                    if not flat.get("code") or not flat.get("code_verifier"):
+                        self._send_json(400, {"error": "invalid_request"})
+                        return
+                    access = f"acc_{len(state.token_requests)}"
+                    refresh = f"ref_{len(state.token_requests)}"
+                    with state.lock:
+                        em = state.about_email
+                        state.token_to_email[access] = em
+                        state.refresh_to_email[refresh] = em
+                        exp = state.token_expires_in
+                    self._send_json(200, {
+                        "access_token": access,
+                        "refresh_token": refresh,
+                        "expires_in": exp,
+                        "token_type": "Bearer",
+                    })
+                    return
+                if grant == "refresh_token":
+                    rt = flat.get("refresh_token", "")
+                    with state.lock:
+                        if state.force_401 or rt not in state.refresh_to_email:
+                            self._send_json(401, {"error": "invalid_grant"})
+                            return
+                        new_access = f"acc_refreshed_{len(state.token_requests)}"
+                        state.token_to_email[new_access] = state.refresh_to_email[rt]
+                        exp = state.token_expires_in
+                    self._send_json(200, {
+                        "access_token": new_access,
+                        "expires_in": exp,
+                        "token_type": "Bearer",
+                    })
+                    return
+                self._send_json(400, {"error": "unsupported_grant_type"})
+                return
+
+            if parsed.path == "/upload/drive/v3/files":
+                with state.lock:
+                    state.drive_requests.append(("POST", self.path))
+                if self._check_rate_limit():
+                    return
+                email = self._auth_email()
+                if not email:
+                    self._send_json(401, {"error": {"code": 401, "message": "Invalid Credentials"}})
+                    return
+                ctype = self.headers.get("Content-Type", "")
+                m = re.search(r"boundary=([^\s;]+)", ctype)
+                if not m:
+                    self._send_json(400, {"error": "missing boundary"})
+                    return
+                boundary = ("--" + m.group(1)).encode("utf-8")
+                parts = body.split(boundary)
+                meta_part = parts[1].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
+                data_part = parts[2].split(b"\r\n\r\n", 1)[1]
+                if data_part.endswith(b"\r\n"):
+                    data_part = data_part[:-2]
+                meta = json.loads(meta_part.decode("utf-8"))
+                name = meta["name"]
+                now_iso = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+                fid = state.add_file(name, data_part, modified_time=now_iso, email=email)
+                self._send_json(200, {
+                    "id": fid,
+                    "name": name,
+                    "size": str(len(data_part)),
+                    "version": "1",
+                    "modifiedTime": now_iso,
+                })
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+        def do_PATCH(self):
+            parsed = urllib.parse.urlparse(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else b""
+            if parsed.path.startswith("/upload/drive/v3/files/"):
+                fid = parsed.path[len("/upload/drive/v3/files/"):]
+                with state.lock:
+                    state.drive_requests.append(("PATCH", self.path))
+                email = self._auth_email()
+                if not email:
+                    self._send_json(401, {"error": {"code": 401, "message": "Invalid Credentials"}})
+                    return
+                with state.lock:
+                    store = state.account_files(email)
+                    tname = store[fid]["name"] if fid in store else None
+                    fail500 = state.force_patch_500_name
+                if self._check_rate_limit(tname):
+                    return
+                if fail500 and tname == fail500:
+                    with state.lock:
+                        state.patch_500_hits += 1
+                    self._send_json(403, {"error": {"code": 403, "message": "simulated write failure"}})
+                    return
+                with state.lock:
+                    store = state.account_files(email)
+                    if fid not in store:
+                        self._send_json(404, {"error": {"code": 404}})
+                        return
+                    rec = store[fid]
+                    rec["content"] = body
+                    rec["version"] = str(int(rec["version"]) + 1)
+                    rec["modifiedTime"] = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+                    out = {
+                        "id": fid,
+                        "name": rec["name"],
+                        "size": str(len(body)),
+                        "version": rec["version"],
+                        "modifiedTime": rec["modifiedTime"],
+                    }
+                self._send_json(200, out)
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if parsed.path == "/drive/v3/about":
+                with state.lock:
+                    state.about_requests += 1
+                    about_429 = state.force_about_429_retry_after
+                if about_429 is not None:
+                    self._send_json(
+                        429,
+                        {"error": {"code": 429, "message": "about rate limited"}},
+                        extra_headers={"Retry-After": str(about_429)},
+                    )
+                    return
+                email = self._auth_email()
+                if not email:
+                    self._send_json(401, {"error": {"code": 401}})
+                    return
+                self._send_json(200, {"user": {"emailAddress": email, "displayName": "Lin"}})
+                return
+
+            if parsed.path == "/drive/v3/files":
+                with state.lock:
+                    state.drive_requests.append(("GET", self.path))
+                if self._check_rate_limit():
+                    return
+                email = self._auth_email()
+                if not email:
+                    self._send_json(401, {"error": {"code": 401}})
+                    return
+                q = qs.get("q", [""])[0]
+                m_name = re.search(r"name='([^']+)'", q)
+                with state.lock:
+                    items = []
+                    for rec in state.account_files(email).values():
+                        if m_name and rec["name"] != m_name.group(1):
+                            continue
+                        items.append({
+                            "id": rec["id"],
+                            "name": rec["name"],
+                            "size": str(len(rec["content"])),
+                            "version": rec["version"],
+                            "modifiedTime": rec["modifiedTime"],
+                        })
+                items.sort(key=lambda x: (x["name"], x["id"]))
+                self._send_json(200, {"files": items})
+                return
+
+            if parsed.path.startswith("/drive/v3/files/"):
+                fid = parsed.path[len("/drive/v3/files/"):]
+                with state.lock:
+                    state.drive_requests.append(("GET", self.path))
+                email = self._auth_email()
+                if not email:
+                    self._send_json(401, {"error": {"code": 401}})
+                    return
+                with state.lock:
+                    rec = state.account_files(email).get(fid)
+                    data = rec["content"] if rec else None
+                    tname = rec["name"] if rec else None
+                    max_chunk = state.max_chunk_bytes
+                if self._check_rate_limit(tname):
+                    return
+                if data is None:
+                    self._send_json(404, {"error": {"code": 404}})
+                    return
+                rng = self.headers.get("Range")
+                if rng:
+                    with state.lock:
+                        state.range_requests.append((email, fid, tname, rng))
+                    m = re.match(r"bytes=(\d+)-(\d*)", rng)
+                    if not m:
+                        self.send_response(416)
+                        self.end_headers()
+                        return
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else len(data) - 1
+                    if start >= len(data):
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{len(data)}")
+                        self.end_headers()
+                        return
+                    end = min(end, len(data) - 1)
+                    if max_chunk is not None and (end - start + 1) > max_chunk:
+                        end = start + max_chunk - 1
+                    chunk = data[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+        def do_DELETE(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path.startswith("/drive/v3/files/"):
+                with state.lock:
+                    state.drive_requests.append(("DELETE", self.path))
+                if self._check_rate_limit():
+                    return
+                email = self._auth_email()
+                if not email:
+                    self._send_json(401, {"error": {"code": 401}})
+                    return
+                fid = parsed.path[len("/drive/v3/files/"):]
+                with state.lock:
+                    state.account_files(email).pop(fid, None)
+                self.send_response(204)
+                self.end_headers()
+                return
+            self._send_json(404, {"error": "not found"})
+
+    return Handler
+
+
+def pdir(data_dir, profile="default"):
+    return os.path.join(data_dir, "sync", "profiles", profile)
+
+
+def run_cli(bin_path, args, env=None, timeout=15):
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    return subprocess.run([bin_path] + args, env=merged_env, capture_output=True, text=True, timeout=timeout)
+
+
+def assert_no_secrets_on_disk(data_dir, profile="default"):
+    sdir = pdir(data_dir, profile)
+    for fname in ("status.json", "state.json", "inbox.json"):
+        p = os.path.join(sdir, fname)
+        if os.path.exists(p):
+            text = open(p, "r", encoding="utf-8").read()
+            for forbidden in ("access_token", "refresh_token", "client_secret", "acc_", "ref_"):
+                assert forbidden not in text, f"Found forbidden token {forbidden!r} in {p}: {text}"
+
+
+def do_login(bin_path, base_url, data_dir, keyring_dir, profile="default", bad_state=False):
+    env = os.environ.copy()
+    env["ZAN_SYNC_GOOGLE_CLIENT_ID"] = "test-client-id"
+    env["ZAN_SYNC_GOOGLE_CLIENT_SECRET"] = "test-client-secret"
+    proc = subprocess.Popen(
+        [
+            bin_path, "login",
+            "--data-dir", data_dir,
+            "--profile", profile,
+            "--auth-url", f"{base_url}/oauth2/auth",
+            "--token-url", f"{base_url}/oauth2/token",
+            "--api-base", f"{base_url}/drive/v3",
+            "--upload-base", f"{base_url}/upload/drive/v3",
+            "--no-browser",
+            "--keyring-file", keyring_dir,
+        ],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    auth_url = None
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        line = line.strip()
+        if line.startswith("AUTH_URL="):
+            auth_url = line[len("AUTH_URL="):]
+            break
+    assert auth_url, f"Did not receive AUTH_URL from login (stderr={proc.stderr.read()})"
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url).query)
+    redirect_uri = qs["redirect_uri"][0]
+    code_challenge = qs["code_challenge"][0]
+    state_val = "wrong-state" if bad_state else qs["state"][0]
+    cb_url = f"{redirect_uri}?code=test-auth-code&state={urllib.parse.quote(state_val)}"
+    try:
+        with urllib.request.urlopen(cb_url, timeout=5) as resp:
+            cb_status, cb_body = resp.status, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        cb_status, cb_body = e.code, e.read().decode("utf-8")
+    out, err = proc.communicate(timeout=10)
+    return proc.returncode, cb_status, cb_body, out, err, code_challenge
+
+
+def run_all_tests(bin_path):
+    state = MockGoogleState()
+    server = ThreadedHTTPServer(("127.0.0.1", 0), make_handler(state))
+    port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    sync_env = {"ZAN_SYNC_GOOGLE_CLIENT_ID": "test-client-id", "ZAN_SYNC_GOOGLE_CLIENT_SECRET": "test-client-secret"}
+    common_sync = [
+        "sync", "--once",
+        "--token-url", f"{base_url}/oauth2/token",
+        "--api-base", f"{base_url}/drive/v3",
+        "--upload-base", f"{base_url}/upload/drive/v3",
+    ]
+    lin_files = state.account_files("lin@example.com")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="zan-sync-e2e-") as tmp:
+            # 1) Missing client_secret, invalid profile ids, PKCE S256 check, /about email, read-only status, logout
+            dir_no_cfg = os.path.join(tmp, "no_cfg")
+            kr_no_cfg = os.path.join(tmp, "kr_no_cfg")
+            res = run_cli(
+                bin_path,
+                ["login", "--data-dir", dir_no_cfg, "--no-browser", "--keyring-file", kr_no_cfg],
+                env={"ZAN_SYNC_GOOGLE_CLIENT_ID": "", "ZAN_SYNC_GOOGLE_CLIENT_SECRET": ""},
+            )
+            assert res.returncode != 0
+            assert json.load(open(os.path.join(pdir(dir_no_cfg), "status.json")))["state"] == "error"
+
+            for bad_p in ("../evil", "", "Work", "con", "nul.txt"):
+                assert run_cli(bin_path, ["status", "--data-dir", dir_no_cfg, "--profile", bad_p]).returncode != 0
+
+            dir_bad = os.path.join(tmp, "bad_state")
+            kr_bad = os.path.join(tmp, "kr_bad")
+            rc, cb_status, _, _, _, _ = do_login(bin_path, base_url, dir_bad, kr_bad, bad_state=True)
+            assert rc != 0 and cb_status == 400
+
+            dir_a = os.path.join(tmp, "dev_a")
+            kr_a = os.path.join(tmp, "kr_a")
+            rc, cb_status, cb_body, _, err, challenge = do_login(bin_path, base_url, dir_a, kr_a)
+            assert rc == 0 and cb_status == 200, f"Login failed: rc={rc}, cb={cb_status}, err={err}"
+            assert "Finishing sign-in" in cb_body
+            tok_req = state.token_requests[-1]
+            assert tok_req["client_secret"] == "test-client-secret"
+            expected_chal = base64.urlsafe_b64encode(hashlib.sha256(tok_req["code_verifier"].encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+            assert expected_chal == challenge
+            assert state.about_requests >= 1
+            assert json.load(open(os.path.join(pdir(dir_a), "status.json")))["account_email"] == "lin@example.com"
+            assert_no_secrets_on_disk(dir_a)
+
+            dir_ro = os.path.join(tmp, "ro_status")
+            st_res = run_cli(bin_path, ["status", "--data-dir", dir_ro])
+            assert st_res.returncode == 0 and json.loads(st_res.stdout)["state"] == "signed_out"
+            assert not os.path.exists(os.path.join(pdir(dir_ro), "status.json"))
+
+            dir_lo = os.path.join(tmp, "logout_test")
+            kr_lo = os.path.join(tmp, "kr_lo")
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_lo, kr_lo)
+            assert rc == 0, err
+            lo_res = run_cli(bin_path, ["logout", "--data-dir", dir_lo, "--keyring-file", kr_lo])
+            assert lo_res.returncode == 0 and json.loads(lo_res.stdout)["state"] == "signed_out"
+            before_drive = len(state.drive_requests)
+            after_lo = run_cli(bin_path, common_sync + ["--data-dir", dir_lo, "--keyring-file", kr_lo], env=sync_env)
+            assert after_lo.returncode == 0 and json.loads(after_lo.stdout)["state"] == "signed_out"
+            assert len(state.drive_requests) == before_drive
+            print("[PASS] 1. PKCE S256 login, /about email, read-only status, logout -> 0 Drive calls")
+
+            # 2) A/B two-device sync + LWW unknown preservation + bookmark tombstone
+            dir_b = os.path.join(tmp, "dev_b")
+            kr_b = os.path.join(tmp, "kr_b")
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_b, kr_b)
+            assert rc == 0, err
+
+            outbox_a = {
+                "meta": {"schema_version": 1, "device_name": "MacBook", "platform": "macos", "app_version": "0.6.2", "updated_at_ms": 1700000000000},
+                "tabs": {"platform": "macos", "updated_at_ms": 1700000000000, "tabs": [{"title": "Zan", "url": "https://zan.bz", "space_id": "sp1", "favicon_url": "https://zan.bz/f.ico", "updated_at_ms": 1700000000000, "pinned": True, "split_hint": "left"}]},
+                "history_visits": [
+                    {"url": "https://keep.example", "title": "Keep", "visited_at_ms": 1700000001000, "visit_id": "va1"},
+                    {"url": "https://del1.example", "title": "Del1", "visited_at_ms": 1700000002000, "visit_id": "va2"},
+                ],
+                "history_deletes": [{"url": "https://del1.example", "deleted_at_ms": 1700000003000}],
+                "spaces": {"updated_at_ms": 1000, "desktop_top": 1, "spaces": [{"id": "sp1", "name": "Work-A", "updated_at_ms": 1000, "desktop_boost": "v1"}]},
+                "bookmarks": {"updated_at_ms": 1000, "bookmarks": [{"id": "bm1", "url": "https://zan.bz", "updated_at_ms": 1000}]},
+                "extensions": {"updated_at_ms": 1000, "extensions": [{"id": "ext1", "enabled": True, "updated_at_ms": 1000}]},
+            }
+            json.dump(outbox_a, open(os.path.join(pdir(dir_a), "outbox.json"), "w"))
+
+            outbox_b = {
+                "meta": {"schema_version": 1, "device_name": "Windows PC", "platform": "windows", "app_version": "0.6.2", "updated_at_ms": 1700000005000},
+                "tabs": {"platform": "windows", "updated_at_ms": 1700000005000, "tabs": [{"title": "Docs", "url": "https://docs.example", "updated_at_ms": 1700000005000}]},
+                "spaces": {"updated_at_ms": 2000, "mobile_top": 2, "spaces": [{"id": "sp1", "name": "Work-B", "updated_at_ms": 2000, "win_acrylic": True}]},
+                "bookmarks": {"updated_at_ms": 2000, "bookmarks": [{"id": "bm1", "url": "https://zan.bz", "updated_at_ms": 2000, "deleted_at_ms": 2000}]},
+                "extensions": {"updated_at_ms": 2000, "extensions": [{"id": "ext1", "enabled": False, "updated_at_ms": 2000}]},
+            }
+            json.dump(outbox_b, open(os.path.join(pdir(dir_b), "outbox.json"), "w"))
+
+            for d, kr in ((dir_a, kr_a), (dir_b, kr_b), (dir_a, kr_a)):
+                r = run_cli(bin_path, common_sync + ["--data-dir", d, "--keyring-file", kr], env=sync_env)
+                assert r.returncode == 0, f"Sync failed: {r.stderr}\n{r.stdout}"
+                assert_no_secrets_on_disk(d)
+
+            inbox_a = json.load(open(os.path.join(pdir(dir_a), "inbox.json")))
+            assert inbox_a["other_devices"][0]["platform"] == "windows"
+            sp1 = inbox_a["spaces"]["spaces"][0]
+            assert sp1["name"] == "Work-B" and sp1["win_acrylic"] is True and sp1["desktop_boost"] == "v1"
+            assert inbox_a["spaces"]["desktop_top"] == 1 and inbox_a["spaces"]["mobile_top"] == 2
+            bm1 = inbox_a["bookmarks"]["bookmarks"][0]
+            assert bm1["id"] == "bm1" and bm1.get("deleted_at_ms") == 2000
+            print("[PASS] 2. A/B sync + same-ID LWW unknown preservation + bookmark tombstone")
+
+            # 3) Append-only byte-prefix preservation, multi-chunk 206, same-visit_id correction on swap/shrink,
+            #    and unknown nested path `history/archive/part.jsonl` untouched
+            dev_a_id = json.load(open(os.path.join(pdir(dir_a), "state.json")))["device_id"]
+            hist_before = [r["content"] for r in lin_files.values() if r["name"].startswith(f"v1/devices/{dev_a_id}/history/")][0]
+            dels_before = [r["content"] for r in lin_files.values() if r["name"] == f"v1/devices/{dev_a_id}/deletes.jsonl"][0]
+
+            # Add unknown nested path (including a duplicate!) under dev_a -> must NEVER be deleted or modified
+            unk_path = f"v1/devices/{dev_a_id}/history/archive/part.jsonl"
+            unk1 = state.add_file(unk_path, b"unknown-1\n", file_id="unk_1", email="lin@example.com")
+            unk2 = state.add_file(unk_path, b"unknown-2\n", file_id="unk_2", email="lin@example.com")
+
+            outbox_a_batch2 = {
+                "meta": outbox_a["meta"],
+                "tabs": outbox_a["tabs"],
+                "history_visits": [
+                    {"url": "https://early.example", "title": "EarlyInSameHour", "visited_at_ms": 1700000000500, "visit_id": "va3"},
+                    {"url": "https://del2.example", "title": "Del2", "visited_at_ms": 1700000004000, "visit_id": "va4"},
+                ],
+                "history_deletes": [{"url": "https://del2.example", "deleted_at_ms": 1700000005000}],
+            }
+            json.dump(outbox_a_batch2, open(os.path.join(pdir(dir_a), "outbox.json"), "w"))
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_a, "--keyring-file", kr_a], env=sync_env)
+            assert r.returncode == 0, r.stderr
+            hist_after = [r["content"] for r in lin_files.values() if r["name"].startswith(f"v1/devices/{dev_a_id}/history/") and "archive" not in r["name"]][0]
+            dels_after = [r["content"] for r in lin_files.values() if r["name"] == f"v1/devices/{dev_a_id}/deletes.jsonl"][0]
+            assert hist_after.startswith(hist_before) and len(hist_after) > len(hist_before), "history byte prefix must be preserved"
+            assert dels_after.startswith(dels_before) and len(dels_after) > len(dels_before), "deletes byte prefix must be preserved"
+            assert unk1 in lin_files and unk2 in lin_files, "Unknown nested history/archive/part.jsonl must never be deleted"
+
+            # Force 40-byte 206 chunks so a single JSONL line spans multiple HTTP 206 responses
+            state.range_requests.clear()
+            with state.lock:
+                state.max_chunk_bytes = 40
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+            with state.lock:
+                state.max_chunk_bytes = None
+            assert r.returncode == 0, f"Chunked 206 sync failed: {r.stderr}"
+            assert len(state.range_requests) >= 2
+            vids_b = {v["visit_id"] for v in json.load(open(os.path.join(pdir(dir_b), "inbox.json")))["history_visits"]}
+            assert vids_b == {"va1", "va3"}, vids_b
+
+            # Same-length file_id swap with corrected title for EXISTING visit_id `va1` -> full rebuild replaces stale title!
+            for fid, rec in list(lin_files.items()):
+                if rec["name"].startswith(f"v1/devices/{dev_a_id}/history/") and "archive" not in rec["name"]:
+                    hname = rec["name"]
+                    orig_len = len(rec["content"])
+                    del lin_files[fid]
+                    base_title = "CorrectedSwap"
+                    line_swap = (json.dumps({"url": "https://keep.example", "title": base_title, "visited_at_ms": 1700000001000, "visit_id": "va1"}) + "\n").encode("utf-8")
+                    if orig_len > len(line_swap):
+                        base_title = base_title + ("X" * (orig_len - len(line_swap)))
+                        line_swap = (json.dumps({"url": "https://keep.example", "title": base_title, "visited_at_ms": 1700000001000, "visit_id": "va1"}) + "\n").encode("utf-8")
+                    state.add_file(hname, line_swap, file_id="file_hist_same_len_swap", email="lin@example.com")
+                    break
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+            assert r.returncode == 0, r.stderr
+            va1_after_swap = [v for v in json.load(open(os.path.join(pdir(dir_b), "inbox.json")))["history_visits"] if v["visit_id"] == "va1"][0]
+            assert va1_after_swap["title"].startswith("CorrectedSwap"), f"Full rebuild must replace stale va1 title: {va1_after_swap}"
+
+            # Same file_id shortened with corrected title -> full rebuild replaces stale title!
+            short_line = (json.dumps({"url": "https://keep.example", "title": "CorrectedShrink", "visited_at_ms": 1700000001000, "visit_id": "va1"}) + "\n").encode("utf-8")
+            lin_files["file_hist_same_len_swap"]["content"] = short_line
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+            assert r.returncode == 0, r.stderr
+            va1_after_shr = [v for v in json.load(open(os.path.join(pdir(dir_b), "inbox.json")))["history_visits"] if v["visit_id"] == "va1"][0]
+            assert va1_after_shr["title"] == "CorrectedShrink", va1_after_shr
+            print("[PASS] 3. Prefix preservation, chunked 206, full-rebuild corrected visit_id on swap/shrink, unknown path untouched")
+
+            # 4) Corrupt inbox.json fails closed; cursor timestamp mismatch forces re-read from 0; --enabled-scopes
+            inbox_b_path = os.path.join(pdir(dir_b), "inbox.json")
+            good_inbox_b = open(inbox_b_path).read()
+            for bad_body in ("{}", '{"updated_at_ms":1,"synced_scopes":[],"other_devices":[],"history_visits":null,"history_deletes":[],"spaces":{},"bookmarks":{},"extensions":{}}'):
+                open(inbox_b_path, "w").write(bad_body)
+                r = run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+                assert r.returncode != 0 and open(inbox_b_path).read() == bad_body
+
+            stale_inbox = json.loads(good_inbox_b)
+            stale_inbox["updated_at_ms"] = 12345
+            stale_inbox["history_visits"] = []
+            json.dump(stale_inbox, open(inbox_b_path, "w"))
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+            assert r.returncode == 0, r.stderr
+            assert any(v["visit_id"] == "va1" for v in json.load(open(inbox_b_path))["history_visits"])
+
+            r = run_cli(bin_path, common_sync + ["--enabled-scopes", "tabs", "--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+            assert r.returncode == 0, r.stderr
+            inbox_scoped = json.load(open(inbox_b_path))
+            assert inbox_scoped["synced_scopes"] == ["tabs"] and len(inbox_scoped["spaces"]["spaces"]) == 1
+            print("[PASS] 4. Strict inbox.json validation, timestamp-mismatch reset, and --enabled-scopes preservation")
+
+            # 5) Version-bound tabs.json, duplicate deletes.jsonl write-failure preservation & merge, non-LF EOF tail
+            tabs_name = f"v1/devices/{dev_a_id}/tabs.json"
+            tabs_fid = [fid for fid, rec in lin_files.items() if rec["name"] == tabs_name][0]
+            lin_files[tabs_fid]["version"] = "999"
+            lin_files[tabs_fid]["content"] = b'{"platform":"macos","updated_at_ms":1,"tabs":[]}'
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_a, "--keyring-file", kr_a], env=sync_env)
+            assert r.returncode == 0, r.stderr
+            assert json.loads(lin_files[tabs_fid]["content"].decode("utf-8"))["tabs"][0]["url"] == "https://zan.bz"
+
+            # Duplicate deletes.jsonl: if winner PATCH fails, assert failed PATCH hit AND both copies' bytes unchanged!
+            dels_name = f"v1/devices/{dev_a_id}/deletes.jsonl"
+            dels_win_before = [rec["content"] for rec in lin_files.values() if rec["name"] == dels_name][0]
+            unique_del = (json.dumps({"url": "https://shr.example", "deleted_at_ms": 1700000099000}) + "\n").encode("utf-8")
+            dup_del_fid = state.add_file(dels_name, unique_del, modified_time="2020-01-01T00:00:00.000Z", file_id="dup_del_old", email="lin@example.com")
+            with state.lock:
+                state.patch_500_hits = 0
+                state.force_patch_500_name = dels_name
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_a, "--keyring-file", kr_a], env=sync_env)
+            with state.lock:
+                state.force_patch_500_name = None
+            assert r.returncode != 0 and state.patch_500_hits >= 1, "Expected simulated PATCH failure to be hit"
+            assert dup_del_fid in lin_files and lin_files[dup_del_fid]["content"] == unique_del
+            assert [rec["content"] for fid, rec in lin_files.items() if rec["name"] == dels_name and fid != dup_del_fid][0] == dels_win_before
+
+            # Bad outbox history_deletes:[{}] and non-string visit title:123 must fail BEFORE any Drive mutation
+            # (0 POST/PATCH/DELETE calls, both duplicate deletes.jsonl file_ids & bytes untouched)
+            dels_win_fid = [fid for fid, rec in lin_files.items() if rec["name"] == dels_name and fid != dup_del_fid][0]
+            saved_outbox_a = open(os.path.join(pdir(dir_a), "outbox.json")).read()
+            for bad_ob in ({"history_deletes": [{}]}, {"history_visits": [{"url": "https://x.example", "title": 123, "visited_at_ms": 1700000001000, "visit_id": "badt"}]}):
+                json.dump(bad_ob, open(os.path.join(pdir(dir_a), "outbox.json"), "w"))
+                muts_before = sum(1 for m, _ in state.drive_requests if m in ("POST", "PATCH", "DELETE"))
+                r = run_cli(bin_path, common_sync + ["--data-dir", dir_a, "--keyring-file", kr_a], env=sync_env)
+                muts_after = sum(1 for m, _ in state.drive_requests if m in ("POST", "PATCH", "DELETE"))
+                assert r.returncode != 0 and muts_after == muts_before, f"Bad outbox {bad_ob} must fail with 0 Drive mutations"
+                assert dup_del_fid in lin_files and lin_files[dup_del_fid]["content"] == unique_del
+                assert dels_win_fid in lin_files and lin_files[dels_win_fid]["content"] == dels_win_before
+            open(os.path.join(pdir(dir_a), "outbox.json"), "w").write(saved_outbox_a)
+
+            # Now allow merge to succeed -> unique tombstone merged and obsolete copy deleted
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_a, "--keyring-file", kr_a], env=sync_env)
+            assert r.returncode == 0 and dup_del_fid not in lin_files
+            dels_winner = [rec for rec in lin_files.values() if rec["name"] == dels_name][0]
+            assert b"https://shr.example" in dels_winner["content"]
+
+            # Non-LF valid tail takes effect; truncated tail fails preserving previous inbox.json
+            dels_winner["content"] += json.dumps({"url": "https://nolf.example", "deleted_at_ms": 1700000099500}).encode("utf-8")
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+            assert r.returncode == 0 and any(d["url"] == "https://nolf.example" for d in json.load(open(inbox_b_path))["history_deletes"])
+            saved_inbox_b = open(inbox_b_path).read()
+            dels_winner["content"] += b'\n{"url":"https://broken'
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+            assert r.returncode != 0 and open(inbox_b_path).read() == saved_inbox_b
+            dels_winner["content"] = unique_del
+            print("[PASS] 5. Version-bound tabs.json, duplicate merge failure preservation & success, non-LF EOF tail")
+
+            # 6) Targeted 429 on dev_a/spaces.json: assert 429 hit, next_retry_ms matches status.json,
+            #    fixed-future next_retry_ms blocks BOTH sync AND delete-remote with 0 Drive calls
+            lin_files["file_hist_same_len_swap"]["content"] += (json.dumps({"url": "https://staged.example", "title": "Staged", "visited_at_ms": 1700000012000, "visit_id": "va_staged"}) + "\n").encode("utf-8")
+            prev_state_b = json.load(open(os.path.join(pdir(dir_b), "state.json")))
+            prev_inbox_b_raw = open(inbox_b_path).read()
+            state.range_requests.clear()
+            before_ms = int(time.time() * 1000)
+            with state.lock:
+                state.hit_429_count = 0
+                state.force_429_retry_after = 120
+                state.force_429_exact_name = f"v1/devices/{dev_a_id}/spaces.json"
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+            assert r.returncode != 0 and state.hit_429_count >= 1
+            assert any(nm and nm.startswith(f"v1/devices/{dev_a_id}/history/") for _, _, nm, _ in state.range_requests)
+            cur_state_b = json.load(open(os.path.join(pdir(dir_b), "state.json")))
+            cur_status_b = json.load(open(os.path.join(pdir(dir_b), "status.json")))
+            assert cur_state_b["history_cursors"] == prev_state_b["history_cursors"]
+            assert cur_state_b["history_cursor_fids"] == prev_state_b["history_cursor_fids"]
+            assert cur_state_b["next_retry_ms"] == cur_status_b["next_retry_ms"] > before_ms
+            assert open(inbox_b_path).read() == prev_inbox_b_raw
+
+            with state.lock:
+                state.force_429_retry_after = None
+                state.force_429_exact_name = None
+            cur_state_b["next_retry_ms"] = 4102444800000
+            json.dump(cur_state_b, open(os.path.join(pdir(dir_b), "state.json"), "w"))
+            before_drive = len(state.drive_requests)
+            assert run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env).returncode != 0
+            assert run_cli(bin_path, ["delete-remote", "--confirm", "--data-dir", dir_b, "--keyring-file", kr_b, "--api-base", f"{base_url}/drive/v3"], env=sync_env).returncode != 0
+            assert len(state.drive_requests) == before_drive, "Both sync and delete-remote must make 0 Drive calls during backoff"
+
+            cur_state_b["next_retry_ms"] = 0
+            json.dump(cur_state_b, open(os.path.join(pdir(dir_b), "state.json"), "w"))
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+            assert r.returncode == 0 and any(v["visit_id"] == "va_staged" for v in json.load(open(inbox_b_path))["history_visits"])
+
+            # Remote history bucket deleted by another device -> local sync drops vanished visits & cursor
+            vanished_key = lin_files["file_hist_same_len_swap"]["name"]
+            del lin_files["file_hist_same_len_swap"]
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+            assert r.returncode == 0, r.stderr
+            assert len(json.load(open(inbox_b_path))["history_visits"]) == 0, "Vanished bucket visits must be dropped"
+            assert vanished_key not in json.load(open(os.path.join(pdir(dir_b), "state.json")))["history_cursors"]
+
+            # /about returning 429 + Retry-After when keyring token lacks email persists backoff window
+            dir_ab429 = os.path.join(tmp, "about_429")
+            kr_ab429 = os.path.join(tmp, "kr_ab429")
+            with state.lock:
+                state.force_about_429_retry_after = 90
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_ab429, kr_ab429)
+            assert rc == 0, err  # login /about is best-effort on fresh profile
+            t0 = int(time.time() * 1000)
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_ab429, "--keyring-file", kr_ab429], env=sync_env)
+            with state.lock:
+                state.force_about_429_retry_after = None
+            assert r.returncode != 0
+            ab_st = json.load(open(os.path.join(pdir(dir_ab429), "state.json")))
+            ab_su = json.load(open(os.path.join(pdir(dir_ab429), "status.json")))
+            assert ab_st["next_retry_ms"] == ab_su["next_retry_ms"] > t0, (ab_st, ab_su)
+            print("[PASS] 6. Targeted 429, vanished-bucket cleanup, /about 429 backoff, and fixed-future gate")
+
+            # 7) Dual-profile login isolation, outbox parking on A->B switch, pending-switch reconciliation,
+            #    cross-account delete-remote blocked with 0 DELETE calls, and delete-remote -> re-login -> sync!
+            dir_multi = os.path.join(tmp, "multi_profile")
+            kr_multi = os.path.join(tmp, "kr_multi")
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_multi, kr_multi, profile="work")
+            assert rc == 0, err
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_multi, kr_multi, profile="personal")
+            assert rc == 0, err
+            # Put A-tagged outbox in `work` BEFORE switching `work` to other@example.com
+            json.dump({"tabs": {"platform": "macos", "updated_at_ms": 999, "tabs": [{"title": "A_PRIVATE_MARKER", "url": "https://private-a.example", "updated_at_ms": 999}]}}, open(os.path.join(pdir(dir_multi, "work"), "outbox.json"), "w"))
+            work_dev_id = json.load(open(os.path.join(pdir(dir_multi, "work"), "state.json")))["device_id"]
+
+            # Switch `work` to other@example.com -> parks outbox.json, rotates device_id, never uploads A_PRIVATE_MARKER to B!
+            with state.lock:
+                state.about_email = "other@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_multi, kr_multi, profile="work")
+            assert rc == 0, err
+            new_work_state = json.load(open(os.path.join(pdir(dir_multi, "work"), "state.json")))
+            assert new_work_state["device_id"] != work_dev_id and new_work_state["account_email"] == "other@example.com"
+            assert not os.path.exists(os.path.join(pdir(dir_multi, "work"), "outbox.json"))
+            assert len(glob.glob(os.path.join(pdir(dir_multi, "work"), "outbox.parked.*.json"))) == 1
+            r = run_cli(bin_path, common_sync + ["--profile", "work", "--data-dir", dir_multi, "--keyring-file", kr_multi], env=sync_env)
+            assert r.returncode == 0, r.stderr
+            other_files = state.account_files("other@example.com")
+            assert all(b"A_PRIVATE_MARKER" not in rec["content"] for rec in other_files.values()), "A's outbox must NOT leak to B"
+
+            # Cross-account mismatch on delete-remote: restore lin@example.com state.json while keyring has other@example.com -> 0 DELETE calls!
+            state.add_file("v1/devices/other-dev/meta.json", b'{"schema_version":1}', email="other@example.com")
+            work_state_saved = open(os.path.join(pdir(dir_multi, "work"), "state.json")).read()
+            mismatched = json.loads(work_state_saved)
+            mismatched["account_email"] = "lin@example.com"
+            json.dump(mismatched, open(os.path.join(pdir(dir_multi, "work"), "state.json"), "w"))
+            before_deletes = sum(1 for m, _ in state.drive_requests if m == "DELETE")
+            r = run_cli(bin_path, ["delete-remote", "--confirm", "--profile", "work", "--data-dir", dir_multi, "--keyring-file", kr_multi, "--api-base", f"{base_url}/drive/v3"], env=sync_env)
+            after_deletes = sum(1 for m, _ in state.drive_requests if m == "DELETE")
+            assert r.returncode != 0 and after_deletes == before_deletes and len(other_files) > 0, "Cross-account delete-remote must fail with 0 DELETE calls"
+            open(os.path.join(pdir(dir_multi, "work"), "state.json"), "w").write(work_state_saved)
+
+            # Distinct --data-dir sharing same --keyring-file must NOT collide
+            dir_iso2 = os.path.join(tmp, "multi_profile_other_dir")
+            before_drive = len(state.drive_requests)
+            r = run_cli(bin_path, common_sync + ["--profile", "work", "--data-dir", dir_iso2, "--keyring-file", kr_multi], env=sync_env)
+            assert r.returncode == 0 and json.loads(r.stdout)["state"] == "signed_out" and len(state.drive_requests) == before_drive
+
+            # Unknown-identity legacy sync data refuses login
+            dir_unk = os.path.join(tmp, "unknown_id_legacy")
+            kr_unk = os.path.join(tmp, "kr_unk")
+            os.makedirs(pdir(dir_unk), exist_ok=True)
+            json.dump({"device_id": "legacy-dev", "file_ids": {}, "history_cursors": {}, "history_cursor_fids": {}, "last_sync_ms": 1000, "content_hashes": {}, "next_retry_ms": 0}, open(os.path.join(pdir(dir_unk), "state.json"), "w"))
+            assert do_login(bin_path, base_url, dir_unk, kr_unk)[0] != 0
+
+            # Reconcile interrupted switch (parks tagged outbox & deletes stale inbox) + uncommitted pending discard
+            pending_state = {"device_id": "pending-dev-b", "account_email": "other@example.com", "file_ids": {}, "history_cursors": {}, "history_cursor_fids": {}, "last_sync_ms": 0, "content_hashes": {}, "next_retry_ms": 0}
+            json.dump(pending_state, open(os.path.join(pdir(dir_multi, "work"), "state.json.pending"), "w"))
+            json.dump({"tabs": {"platform": "macos", "updated_at_ms": 1, "tabs": [{"title": "PENDING_PARK_MARKER", "url": "https://p.example", "updated_at_ms": 1}]}}, open(os.path.join(pdir(dir_multi, "work"), "outbox.json"), "w"))
+            open(os.path.join(pdir(dir_multi, "work"), "inbox.json"), "w").write("{}")
+            r = run_cli(bin_path, common_sync + ["--profile", "work", "--data-dir", dir_multi, "--keyring-file", kr_multi], env=sync_env)
+            assert r.returncode == 0 and json.load(open(os.path.join(pdir(dir_multi, "work"), "state.json")))["device_id"] == "pending-dev-b"
+            assert not os.path.exists(os.path.join(pdir(dir_multi, "work"), "outbox.json"))
+            assert len(glob.glob(os.path.join(pdir(dir_multi, "work"), "outbox.parked.*.json"))) == 2
+            assert all(b"PENDING_PARK_MARKER" not in rec["content"] for rec in other_files.values())
+
+            uncommitted = {"device_id": "aborted-dev-c", "account_email": "third@example.com", "file_ids": {}, "history_cursors": {}, "history_cursor_fids": {}, "last_sync_ms": 0, "content_hashes": {}, "next_retry_ms": 0}
+            json.dump(uncommitted, open(os.path.join(pdir(dir_multi, "work"), "state.json.pending"), "w"))
+            r = run_cli(bin_path, common_sync + ["--profile", "work", "--data-dir", dir_multi, "--keyring-file", kr_multi], env=sync_env)
+            assert r.returncode == 0 and json.load(open(os.path.join(pdir(dir_multi, "work"), "state.json")))["device_id"] == "pending-dev-b"
+            assert not os.path.exists(os.path.join(pdir(dir_multi, "work"), "state.json.pending"))
+
+            # Verify sibling `personal` profile still belongs to lin@example.com and syncs cleanly after `work` switched
+            with state.lock:
+                state.about_email = "lin@example.com"
+            r = run_cli(bin_path, common_sync + ["--profile", "personal", "--data-dir", dir_multi, "--keyring-file", kr_multi], env=sync_env)
+            assert r.returncode == 0, r.stderr
+            pers_out = json.loads(r.stdout)
+            assert pers_out["state"] == "synced" and pers_out["account_email"] == "lin@example.com", pers_out
+            assert json.load(open(os.path.join(pdir(dir_multi, "personal"), "state.json")))["account_email"] == "lin@example.com"
+
+            # Auto-refresh + 401 -> paused_reauth
+            with state.lock:
+                state.token_to_email.clear()
+            before_tok = len(state.token_requests)
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_a, "--keyring-file", kr_a], env=sync_env)
+            assert r.returncode == 0 and len(state.token_requests) > before_tok and state.token_requests[-1]["grant_type"] == "refresh_token"
+            with state.lock:
+                state.force_401 = True
+            assert run_cli(bin_path, common_sync + ["--data-dir", dir_a, "--keyring-file", kr_a], env=sync_env).returncode != 0
+            assert json.load(open(os.path.join(pdir(dir_a), "status.json")))["state"] == "paused_reauth"
+            with state.lock:
+                state.force_401 = False
+
+            # Unconditional missing-creds delete-remote failure on fresh dir
+            assert run_cli(bin_path, ["delete-remote", "--confirm", "--data-dir", os.path.join(tmp, "fresh_del"), "--keyring-file", os.path.join(tmp, "kr_empty"), "--api-base", f"{base_url}/drive/v3"], env=sync_env).returncode != 0
+
+            # Real delete-remote --confirm removes derived inbox.json, keeps outbox.json + account_email,
+            # then: (a) same-account re-login works even if inbox.json deletion had failed; (b) different-account login parks A's outbox.json!
+            r = run_cli(
+                bin_path,
+                ["delete-remote", "--confirm", "--data-dir", dir_b, "--keyring-file", kr_b, "--token-url", f"{base_url}/oauth2/token", "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3"],
+                env=sync_env,
+            )
+            assert r.returncode == 0, r.stderr
+            assert len(lin_files) == 0
+            assert os.path.exists(os.path.join(pdir(dir_b), "outbox.json"))
+            assert not os.path.exists(os.path.join(pdir(dir_b), "inbox.json")), "delete-remote must remove derived inbox.json"
+            assert json.load(open(os.path.join(pdir(dir_b), "status.json")))["state"] == "signed_out"
+            assert json.load(open(os.path.join(pdir(dir_b), "state.json")))["account_email"] == "lin@example.com"
+
+            # (a) Simulate lingering inbox.json after delete-remote -> same account A still re-logs in & syncs cleanly!
+            open(os.path.join(pdir(dir_b), "inbox.json"), "w").write("{}")
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_b, kr_b)
+            assert rc == 0, f"Same-account re-login with lingering inbox failed: {err}"
+            os.remove(os.path.join(pdir(dir_b), "inbox.json"))
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_b, "--keyring-file", kr_b], env=sync_env)
+            assert r.returncode == 0, f"Sync after delete-remote + re-login failed: {r.stderr}"
+
+            # (b) After delete-remote, logging in as DIFFERENT account B parks A's retained outbox.json (never leaks to B)
+            r = run_cli(
+                bin_path,
+                ["delete-remote", "--confirm", "--data-dir", dir_b, "--keyring-file", kr_b, "--token-url", f"{base_url}/oauth2/token", "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3"],
+                env=sync_env,
+            )
+            assert r.returncode == 0 and os.path.exists(os.path.join(pdir(dir_b), "outbox.json"))
+            with state.lock:
+                state.about_email = "other@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_b, kr_b)
+            assert rc == 0, f"Different-account login after delete-remote failed: {err}"
+            assert not os.path.exists(os.path.join(pdir(dir_b), "outbox.json")), "A's outbox must be parked when B logs in after delete-remote"
+            assert len(glob.glob(os.path.join(pdir(dir_b), "outbox.parked.*.json"))) == 1
+            print("[PASS] 7. Dual-profile/outbox parking, 0-DELETE guard, pending recovery, delete-remote + same/other re-login")
+
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bin", required=True, help="Path to zan-sync binary")
+    args = parser.parse_args()
+    run_all_tests(args.bin)
+    print("ALL E2E TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()
