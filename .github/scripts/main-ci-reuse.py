@@ -19,6 +19,7 @@ GROUP_WRITERS = {
     "ui_offline": {"Native UI Offline Tests (C++20 Sanitizers & Python)"},
     "ui_win": {"Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"},
     "patch_cold": {"Patch Manifest Cold Check"},
+    "mobile": {"Mobile Workspace (Pion+Invar Fast Check)"},
 }
 INPUTS = ("ui/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock")
 REACH_INPUTS = ("ui/packages/shell_ui/pion.lock", "ui/packages/zan_shell/pion.lock")
@@ -37,6 +38,7 @@ GROUP_PUSH_INPUTS = {
     "ui_mac": (*REACH_INPUTS, *ICON_PACK_PATHS, "installer/ui/"),
     "ui_win": (*REACH_INPUTS, *ICON_PACK_PATHS),
     "patch_cold": PATCH_COLD_INPUTS,
+    "mobile": ("mobile/deps.env", "mobile/pion.toml", "mobile/pion.lock"),
 }
 # Active main pushes refresh drifted UI caches on a per-OS cooldown (idle periods cost 0).
 # Pin changes in INPUTS and GROUP_PUSH_INPUTS always bypass cooldowns and refresh immediately.
@@ -105,6 +107,7 @@ GROUP_PATHS = {
     "ui_win": (*UI_BASE_PATHS, *MAC_ONLY_EXCLUDES, *LINUX_ONLY_EXCLUDES),
     "ui_mac": (*UI_BASE_PATHS, *WIN_ONLY_EXCLUDES, *LINUX_ONLY_EXCLUDES),
     "patch_cold": PATCH_COLD_INPUTS,
+    "mobile": ("mobile/",),
 }
 MAX_RUNS = 30
 
