@@ -393,6 +393,7 @@ jobs:
             "$PIONC" check --locked --json sync/pion
             "$PIONC" test --locked --json sync/pion
             "$PIONC" build --locked sync/pion -o "$RUNNER_TEMP/zan-sync"
+            python3 sync/pion/e2e_test.py --bin "$RUNNER_TEMP/zan-sync"
 
             # Both tests build Pion binaries. Keep them behind the locked checks and protocol tests.
             export CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}"
@@ -609,6 +610,8 @@ jobs:
           & $env:PIONC test --locked --json sync/pion
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $env:PIONC build --locked sync/pion -o "$env:RUNNER_TEMP\zan-sync.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & python -X utf8 sync/pion/e2e_test.py --bin "$env:RUNNER_TEMP\zan-sync.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Keeps only the git checkouts updater/pion locks and what this run used, then main saves it.
