@@ -4807,7 +4807,6 @@ fn build_split_tab_half(
     .height(view::Live::By(fn() { Some(height_by()) }))
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .radius(view::Live::Is(SHELL_SPLIT_SLOT_R))
     .clips(view::Live::Is(true))
     .ground(view::Live::By(fn() {
       let d = model.dark()
@@ -4855,6 +4854,8 @@ fn build_split_tab_half(
       })
       .tint(fn() { shell_frame_ink(model.dark()) })
     }, leave=MO_HOVER_MS)
+    // (concentric with the card at every frame of a merge: a whole row's corner until the card's padding opens)
+    shell_link_concentric_by(half, SHELL_SPLIT_GROUP_R, fn() { (SHELL_ROW_H - height_by()) / 2.0 })
     let half_mods : signals::Ref[() -> Int] = ui::ref_new(fn() { ui::mods_held() })
     let half_btn = headless::button(
       half,
@@ -5613,6 +5614,14 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
         stop_fallback()
       }
     }, at_start=false)
+    // (a half's corner is its card's less the card's padding; let go, it lands with the corner of the place it lands in)
+    shell_link_concentric_by(g, SHELL_ROW_R, fn() {
+      let own = if is_half { SHELL_SPLIT_GROUP_PAD } else { SP_0 }
+      match to_now() {
+        Some((_, _, _, h, _, _)) => mix(own, if h < SHELL_ROW_H - 0.5 { SHELL_SPLIT_GROUP_PAD } else { SP_0 })
+        None => own
+      }
+    })
     let land_fade = fn() -> Double { if !active && land_to.get() is Some(_) { land.shown(g) } else { 0.0 } }
     let _ = g
     .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
@@ -5649,7 +5658,6 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
         None => (pl_now, SP_0, pr_now, SP_0)
       }
     }))
-    .radius(view::Live::Is(if is_half { SHELL_SPLIT_SLOT_R } else { SHELL_ROW_R }))
     .ground(view::Live::By(fn() {
       let d = model.dark()
       let lt = land_fade()
