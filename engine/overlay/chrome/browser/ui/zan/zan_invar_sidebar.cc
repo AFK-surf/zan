@@ -13424,7 +13424,9 @@ void ZanInvarSidebar::ExecuteTabDragUpdate(TabStripModel* model,
       host_w ? host_w->GetTopLevelWidget() : (host_bv ? host_bv->GetWidget() : nullptr);
   const gfx::Rect client_rect =
       browser_widget ? browser_widget->GetClientAreaBoundsInScreen() : gfx::Rect();
-  const gfx::Rect sidebar_rect = active_view ? active_view->GetBoundsInScreen() : gfx::Rect();
+  const gfx::Rect sidebar_rect =
+      active_view && active_view->IsDrawn() ? active_view->GetBoundsInScreen()
+                                            : gfx::Rect();
   gfx::Rect webview_rect =
       (host_bv && host_bv->contents_container())
           ? host_bv->contents_container()->GetBoundsInScreen()
