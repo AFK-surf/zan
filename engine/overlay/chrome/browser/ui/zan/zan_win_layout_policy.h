@@ -582,6 +582,27 @@ inline constexpr int ComputeDockedSidebarHandleWidthDip(
   return default_handle_width_dip > 0 ? default_handle_width_dip : 0;
 }
 
+// Effective horizontal overlap (DIP) between the docked vertical tab strip and
+// MultiContentsView. Upstream Chromium returns 1 DIP on fractional Windows/Linux
+// scaling (`GetVerticalTabStripContentOverlap()`) beside a zero-gutter web pane.
+// When Zan's docked sidebar claims the 8 DIP frame gap (`claimed_gap_dip > 0`),
+// MultiContentsView has 0 DIP inset on that side and `resize_area_` sits above
+// MultiContentsView in Z-order painting an opaque frame background + the 4 DIP
+// `ZanCardSideShadowView` (`kZanInsetPieceGrid`): overlapping by 1 DIP causes
+// `resize_area_` to paint over the card's leading 1 DIP (1-2 physical px) and
+// trims `ZanCardSideShadowView` off the 4-DIP pixel grid, opening a 1-2 px
+// unshadowed seam at 125% / 150%-even / 175% DPI. Returning 0 when the gap is
+// claimed keeps `resize_area_` (`[W-4, W)`) and `MultiContentsView` (`[W, ...)`)
+// flush on the exact same snapped pixel boundary at every scale and width.
+inline constexpr int ComputeDockedSidebarContentOverlapDip(
+    int upstream_overlap_dip,
+    int claimed_gap_dip) {
+  if (claimed_gap_dip > 0) {
+    return 0;
+  }
+  return upstream_overlap_dip > 0 ? upstream_overlap_dip : 0;
+}
+
 // How many DIPs the docked sidebar Invar surface extends past the row area
 // when the gap is claimed (`claimed_gap + (default_handle - claimed_handle)`,
 // e.g. 8 + (5 - 4) = 9 DIP); 0 otherwise.

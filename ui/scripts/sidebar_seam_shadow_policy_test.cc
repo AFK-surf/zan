@@ -227,6 +227,80 @@ void TestCardSideShadowFractionalDpiOverlap() {
         "positive gap between strip and card still produces no side piece");
 }
 
+void TestClaimedGapZeroOverlapPixelGridSeam() {
+  // Exhaustive device-pixel alignment check across integer and fractional
+  // Windows display scales and all mod-4 sidebar widths (odd & even).
+  // Models:
+  //   - ui::Layer origin snapping: ToRoundedPoint(dip * s) = floor(dip * s + 0.5)
+  //   - Skia non-AA SolidBackground fill of resize_area_ [W-4, W):
+  //       pixel column i (center i+0.5) is painted iff i+0.5 < W * s
+  //       => exclusive right px = ceil(W * s - 0.5)
+  //   - ZanCardSideShadowView layer at [W-4, W-4+piece_w), clipped at
+  //     SnapCardToDevicePixels(card_rect, s).left.
+  auto round_half_up = [](double v) -> int {
+    return static_cast<int>(std::floor(v + 0.5));
+  };
+  auto skia_non_aa_right = [](double right_px) -> int {
+    return static_cast<int>(std::ceil(right_px - 0.5));
+  };
+
+  constexpr std::array<double, 7> kScales = {1.0,  1.25, 1.5, 1.75,
+                                             2.0,  2.25, 2.5};
+  const int claimed_gap = zan::ComputeDockedSidebarClaimedGapDip(
+      /*zan_inset=*/true, /*is_member=*/false, /*is_expanded_settled=*/true,
+      /*is_in_split=*/false, /*has_side_panel=*/false,
+      /*drop_target_visible=*/false);
+  Check(claimed_gap == zan::kPageFrameInsetDip,
+        "docked settled single-pane claims the 8 DIP frame gap");
+  const int handle_w = zan::ComputeDockedSidebarHandleWidthDip(5, claimed_gap);
+  Check(handle_w == zan::kZanInsetPieceGrid,
+        "claimed-seam resize_area_ width matches 4-DIP pixel grid");
+
+  for (double s : kScales) {
+    const int upstream_overlap = (s != std::floor(s)) ? 1 : 0;
+    const int effective_overlap = zan::ComputeDockedSidebarContentOverlapDip(
+        upstream_overlap, claimed_gap);
+    Check(effective_overlap == 0,
+          "claimed gap suppresses upstream 1-DIP fractional-DPI overlap");
+
+    for (int sidebar_w = 360; sidebar_w < 376; ++sidebar_w) {
+      const int region_w = sidebar_w + claimed_gap;
+      const int strip_x = region_w - handle_w;
+      const int card_x = region_w - effective_overlap;
+      const zan::InsetRect strip{0, 0, handle_w, 800};
+      const zan::InsetRect card_in_strip{card_x - strip_x, 8, 600, 784};
+
+      const auto piece = zan::ComputeCardSideShadowPiece(
+          strip, card_in_strip, 10.0f, /*is_rtl=*/false);
+      Check(piece.visible &&
+                piece.bounds_in_host == (zan::InsetRect{0, 0, 4, 800}) &&
+                piece.container_in_tile == (zan::InsetRect{4, 8, 600, 784}),
+            "zero overlap keeps full 4-DIP side shadow piece on pixel grid");
+
+      const int card_left_px = round_half_up(card_x * s);
+      const int shadow_left_px = round_half_up(strip_x * s);
+      const int shadow_layer_w_px =
+          static_cast<int>(std::ceil(piece.bounds_in_host.w * s - 1e-9));
+      const auto edges = zan::SnapCardToDevicePixels(piece.container_in_tile,
+                                                     static_cast<float>(s));
+      const int clip_left_px = round_half_up(edges.left * s);
+      const int shadow_right_px =
+          shadow_left_px + std::min(shadow_layer_w_px, clip_left_px);
+      const int resize_bg_right_px = skia_non_aa_right(region_w * s);
+
+      Check(shadow_right_px == card_left_px,
+            "side shadow ends flush at card_left_px with 0 px gap and 0 px bleed");
+      Check(resize_bg_right_px <= card_left_px,
+            "opaque resize_area_ background never paints over card_left_px");
+    }
+  }
+
+  // Verify unclaimed states (Split View / Side Panel / collapsed) preserve
+  // upstream fractional-DPI overlap untouched.
+  Check(zan::ComputeDockedSidebarContentOverlapDip(1, 0) == 1,
+        "unclaimed gap keeps upstream 1-DIP overlap");
+}
+
 }  // namespace
 
 int main() {
@@ -234,6 +308,7 @@ int main() {
   TestDockingFlyoutCornerRadiiAndShadow();
   TestCardSideShadowFadeStops();
   TestCardSideShadowFractionalDpiOverlap();
+  TestClaimedGapZeroOverlapPixelGridSeam();
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);
     return 1;
