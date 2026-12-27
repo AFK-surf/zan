@@ -93,6 +93,11 @@ test("buildPionTool builds the package in place, after making room for the outpu
     buildPionTool({ out: tool, run: (cmd, args) => calls.push(args) });
     assert.deepEqual(calls.at(-1), ["build", "--locked", "--release", pionDir, "-o", tool]);
     assert.ok(fs.existsSync(path.join(tmp, "a", "b")));
+    const syncPkgDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "sync", "pion");
+    const syncOut = path.join(tmp, "sync", "zan-sync");
+    buildPionTool({ pkgDir: syncPkgDir, out: syncOut, pionc: "pionc-sync", run: (cmd, args, opts) => calls.push([cmd, args, opts]) });
+    assert.deepEqual(calls.at(-1), ["pionc-sync", ["build", "--locked", syncPkgDir, "-o", syncOut], { stdio: "inherit" }]);
+    assert.ok(fs.existsSync(path.join(tmp, "sync")));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

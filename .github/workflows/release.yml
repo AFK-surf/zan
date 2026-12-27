@@ -295,7 +295,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/pion-cas
-          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/icon_pack_invar_icons/**', 'ui/scripts/build-mac-gpu.sh') }}
+          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'sync/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/icon_pack_invar_icons/**', 'ui/scripts/build-mac-gpu.sh') }}
           restore-keys: |
             zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
 
@@ -356,7 +356,7 @@ jobs:
           ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
           ZAN_DSYM_OUT_DIR: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && format('{0}/zan-dsyms', runner.temp) || '' }}
           ZAN_MAC_STAGE: ${{ runner.temp }}/zan-mac-stage
-          # package-mac.mjs builds zan-updater and the release tool with the pinned pionc and std.
+          # package-mac.mjs builds zan-updater, zan-sync, and the release tool with the pinned pionc and std.
           PIONC: ${{ github.workspace }}/.pion/out/pionc2
           PION_QBE: ${{ github.workspace }}/.pion/out/qbe
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
@@ -522,7 +522,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\pion-cas
-          key: zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/icon_pack_invar_icons/**') }}
+          key: zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'sync/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/icon_pack_invar_icons/**') }}
           restore-keys: |
             zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
 
@@ -688,7 +688,7 @@ jobs:
           $p = Start-Process -FilePath $setup -ArgumentList "/S" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "Setup.exe failed with exit code $($p.ExitCode)" }
           # Machine installs use the fixed Application\ path (ADR-011); current.json is absent.
-          foreach ($rel in @("Application\chrome.exe", "Application\zan_remote.dll", "Application\zan_invar_gpu.dll", "Application\zan-version.json", "Application\zan-updater.exe", "ZanLauncher.exe", "zan-updater.exe", ".zan-installed", "Uninstall.exe")) {
+          foreach ($rel in @("Application\chrome.exe", "Application\zan_remote.dll", "Application\zan_invar_gpu.dll", "Application\zan-version.json", "Application\zan-updater.exe", "Application\zan-sync.exe", "ZanLauncher.exe", "zan-updater.exe", ".zan-installed", "Uninstall.exe")) {
             $full = Join-Path $installDir $rel
             if (-not (Test-Path $full)) { throw "Missing expected installed file: $full" }
           }
@@ -723,7 +723,8 @@ jobs:
             "${INSTALL_DIR}/Application/chrome.dll" \
             "${INSTALL_DIR}/Application/zan_remote.dll" \
             "${INSTALL_DIR}/Application/zan_invar_gpu.dll" \
-            "${INSTALL_DIR}/Application/zan-updater.exe"
+            "${INSTALL_DIR}/Application/zan-updater.exe" \
+            "${INSTALL_DIR}/Application/zan-sync.exe"
 
       - name: Verify silent PF64 uninstall
         shell: pwsh

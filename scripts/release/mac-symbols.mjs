@@ -19,6 +19,7 @@ export const MAC_SYMBOLS_NOT_FROM_PACKAGING = [
   [/^Contents\/MacOS\/Chromium$/, "Chromium host binary: symbols come from the host build"],
   // Compiled by pionc, which writes no debug info, so there is nothing a dSYM could hold.
   [/^Contents\/MacOS\/zan-updater$/, "Pion program: built without debug info"],
+  [/^Contents\/MacOS\/zan-sync$/, "Pion program: built without debug info"],
   [/^Contents\/MacOS\/zan-setup-ui$/, "Pion program: built without debug info"],
 ];
 

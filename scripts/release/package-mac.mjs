@@ -819,10 +819,14 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   compileMacLauncher({ launcherSrc, launcherOut, dsymDir });
 
   const updaterOut = path.join(appPath, "Contents", "MacOS", "zan-updater");
+  const syncOut = path.join(appPath, "Contents", "MacOS", "zan-sync");
   const setupUiOut = path.join(appPath, "Contents", "MacOS", "zan-setup-ui");
   console.log("Compiling arm64 zan-updater ...");
   buildPionTool({ pkg: "updater", out: updaterOut });
   fs.chmodSync(updaterOut, 0o755);
+  console.log("Compiling arm64 zan-sync ...");
+  buildPionTool({ pkgDir: path.join(rootDir, "sync", "pion"), out: syncOut });
+  fs.chmodSync(syncOut, 0o755);
   // The release tool hashes the stapled bundle below.
   buildPionTool({ out: releaseToolPath });
   // The "Updating Zan" window zan-updater relaunch shows while it applies an update: the Setup's own interface.
@@ -975,6 +979,8 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   if (fs.existsSync(updaterOut)) {
     codesignTarget(updaterOut, { withJitEntitlements: false, hardenedRuntime: true });
   }
+  // Sign zan-sync with the same AFK TeamID + Hardened Runtime (no JIT entitlements).
+  codesignTarget(syncOut, { withJitEntitlements: false, hardenedRuntime: true });
   // The update window it starts, signed the same way (the apply counts it as its own, never as Zan running).
   if (fs.existsSync(setupUiOut)) {
     codesignTarget(setupUiOut, { withJitEntitlements: false, hardenedRuntime: true });

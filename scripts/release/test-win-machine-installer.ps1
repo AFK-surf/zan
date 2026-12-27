@@ -366,6 +366,7 @@ int wmain(int argc, wchar_t **argv) {
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item $chromeBin (Join-Path $stage "chrome.exe")
     Copy-Item $chromeBin (Join-Path $stage "chrome_crashpad_handler.exe")
+    Copy-Item $chromeBin (Join-Path $stage "zan-sync.exe")
     Copy-Item $lBin (Join-Path $stage "ZanLauncher.exe")
     Copy-Item $uBin (Join-Path $stage "zan-updater.exe")
     Copy-Item (Join-Path $repoRoot "scripts\release\zan.ico") (Join-Path $stage "zan.ico")
@@ -840,8 +841,8 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   $rc = Invoke-Setup $e2eSetups["0.4.6"] "/S"
   Assert-Eq $rc 0 "T12: install 0.4.6 e2e bundle"
 
-  # T7: Running Application\chrome.exe or standalone chrome_crashpad_handler.exe blocks upgrade and uninstall with rc=3 without damaging 0.4.6.
-  foreach ($busyExeName in @("chrome.exe", "chrome_crashpad_handler.exe")) {
+  # T7: Running Application\chrome.exe, standalone chrome_crashpad_handler.exe, or zan-sync.exe blocks repair/upgrade/uninstall with rc=3 without damaging 0.4.6 or ZanUpdateService.
+  foreach ($busyExeName in @("chrome.exe", "chrome_crashpad_handler.exe", "zan-sync.exe")) {
     $appBusy = Join-Path $installDir "Application\$busyExeName"
     $heldProc = Start-Process -FilePath $appBusy -ArgumentList "--hold-lock" -PassThru -NoNewWindow
     Start-Sleep -Milliseconds 400
@@ -852,11 +853,15 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
     $busy = Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -Wait -PassThru -NoNewWindow
     Assert-Eq $busy.ExitCode 3 "T7 ($busyExeName): running process blocks uninstall"
     Assert-True (Test-Path (Join-Path $installDir "Application\chrome.exe")) "T7 ($busyExeName): Application tree intact"
+    Assert-True ($null -ne (Get-Service ZanUpdateService -ErrorAction SilentlyContinue)) "T7 ($busyExeName): ZanUpdateService preserved"
     Stop-Process -Id $heldProc.Id -Force
     $heldProc.WaitForExit(5000) | Out-Null
     $heldProc = $null
   }
-  Write-Host "PASS T7: busy chrome.exe and standalone chrome_crashpad_handler.exe blocked upgrade/uninstall (rc=3) and 0.4.6 preserved"
+  Assert-Eq (Invoke-Setup $e2eSetups["0.4.6"] "/S") 0 "T7: same-version repair succeeds after busy process exits"
+  Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.6" "T7: 0.4.6 intact after post-exit repair"
+  Assert-True ($null -ne (Get-Service ZanUpdateService -ErrorAction SilentlyContinue)) "T7: ZanUpdateService present after post-exit repair"
+  Write-Host "PASS T7: busy chrome.exe, chrome_crashpad_handler.exe, and zan-sync.exe blocked repair/upgrade/uninstall (rc=3) with 0.4.6 and service preserved, then retry succeeded"
 
   $rootUpdater = Join-Path $installDir "zan-updater.exe"
   $rootLauncher = Join-Path $installDir "ZanLauncher.exe"

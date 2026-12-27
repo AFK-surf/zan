@@ -393,3 +393,20 @@ test "Windows retries transient busy file, app idle and mutex locks" (w : World)
   proc::child_close(w, xholder)
   let _ = fs::remove_all(w, root)
 }
+
+test "Windows machine_delta_guard covers Application/zan-sync.exe" (w : World) {
+  if !os::is_windows() { return }
+  let parent = must_ok(win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData)))
+  let tmp = path_join(parent, "Zan-Sync-Guard-" + must_ok(io_result(rand::random_hex(w, 12))))
+  let root = path_join(tmp, "Zan")
+  let app = path_join(root, MACHINE_APP_DIR_NAME)
+  for dir in [tmp, root, app] { must_ok(win_result(win_ops::ensure_admin_only_dir(dir))) }
+  debug_assert(must_ok(machine_delta_guard(w, root)) == 0, "missing Application/zan-sync.exe allowed")
+  let sync_bin = path_join(app, "zan-sync.exe")
+  write_fake(w, sync_bin, "sync-helper")
+  debug_assert(must_ok(machine_delta_guard(w, root)) == 0, "safe Application/zan-sync.exe ACL passes")
+  let icacls = must_ok(machine_system_tool("icacls.exe"))
+  let _ = must_ok(run_updater_tool(w, [icacls, sync_bin, "/grant", "*S-1-5-32-545:(M)", "/Q"]))
+  debug_assert(must_ok(machine_delta_guard(w, root)) == 13, "unsafe Application/zan-sync.exe ACL returns rc=13")
+  let _ = fs::remove_all(w, tmp)
+}
