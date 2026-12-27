@@ -39,6 +39,7 @@
 #include "chrome/browser/ui/zan/zan_remote_backdrop_win.h"
 #include "chrome/browser/ui/zan/zan_remote_input_view_win.h"
 #include "chrome/browser/ui/zan/zan_remote_surface_win.h"
+#include "chrome/browser/ui/zan/zan_remote_vsync_policy.h"
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
 #include "chrome/browser/ui/zan/zan_remote_win_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
@@ -166,7 +167,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   ~RemoteHostWin() override {
     backdrop_.Shutdown();
     gpu_data_observation_.Reset();
-    DetachVsync();
+    DetachVsync(/*force=*/true);
   }
 
   const ZanRemoteWinApi* Start() {
@@ -686,31 +687,37 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
         if (auto* c = s.layer.GetCompositor(); c && c->IsVisible()) return c;
     return nullptr;
   }
-  void DetachVsync() {
-    if (!vsync_compositor_) return;
+  void DetachVsync(bool force = false) {
+    ui::Compositor* const current = vsync_compositor_;
+    if (!vsync_step_.OnDetach(current, force)) return;
     vsync_compositor_->RemoveAnimationObserver(this);
     vsync_compositor_ = nullptr;
   }
   void ScheduleVsync(ui::Compositor* compositor) {
     if (policy_.is_fallen_back() || retry_pending_) return;
-    if (compositor && compositor->IsVisible()) {
-      if (vsync_compositor_ != compositor) {
-        DetachVsync();
-        vsync_compositor_ = compositor;
-        vsync_compositor_->AddAnimationObserver(this);
-      }
-    } else {
-      DetachVsync();
+    ui::Compositor* const current = vsync_compositor_;
+    const auto action = vsync_step_.OnSchedule(
+        current, compositor, compositor && compositor->IsVisible());
+    if (action.detach_current) {
+      vsync_compositor_->RemoveAnimationObserver(this);
+      vsync_compositor_ = nullptr;
+    }
+    if (action.attach_target) {
+      vsync_compositor_ = compositor;
+      vsync_compositor_->AddAnimationObserver(this);
     }
     Schedule(kVsyncFallbackMs);
   }
   void OnAnimationStep(base::TimeTicks) override {
-    DetachVsync();
+    ui::Compositor* const current = vsync_compositor_;
+    if (!vsync_step_.BeginStep(current)) return;
     if (!retry_pending_) Tick();
+    ui::Compositor* const after = vsync_compositor_;
+    if (vsync_step_.EndStep(after)) DetachVsync(/*force=*/true);
   }
   void OnCompositingShuttingDown(ui::Compositor* compositor) override {
     if (compositor != vsync_compositor_) return;
-    DetachVsync();
+    DetachVsync(/*force=*/true);
     if (!policy_.is_fallen_back()) Schedule(0);
   }
   void ApplyDecision(WinRemoteDecision decision) {
@@ -736,14 +743,14 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       TripFallback(WinRemoteFallbackReason::kPermanentHostFailure);
       return;
     }
-    DetachVsync();
+    DetachVsync(/*force=*/true);
     retry_pending_ = true;
     timer_.Start(FROM_HERE, base::Milliseconds(kRetryBackoffMs), this, &RemoteHostWin::Tick);
   }
   void TripFallback(WinRemoteFallbackReason reason) {
     LOG(ERROR) << "[zan-remote-win] circuit breaker tripped: reason=" << WinRemoteFallbackReasonName(reason);
     timer_.Stop();
-    DetachVsync();
+    DetachVsync(/*force=*/true);
     if (in_tick_) {
       deferred_trip_reset_ = true;
       return;
@@ -919,7 +926,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   }
   void ResetGpu() {
     timer_.Stop();
-    DetachVsync();
+    DetachVsync(/*force=*/true);
     skipped_.clear();
     deferred_rebuild_epoch_.reset();
     in_tick_ = pacing_settling_ = wake_pending_ = wake_immediate_ = connecting_ = false;
@@ -1356,6 +1363,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
                           content::GpuDataManagerObserver>
       gpu_data_observation_{this};
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
+  RemoteVsyncStepPolicy vsync_step_;
   base::OneShotTimer timer_;
 };
 

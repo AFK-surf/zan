@@ -23,6 +23,7 @@
 #include "chrome/browser/ui/zan/zan_remote_mac_policy.h"
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #include "chrome/browser/ui/zan/zan_remote_receipt.h"
+#include "chrome/browser/ui/zan/zan_remote_vsync_policy.h"
 #include "components/viz/common/gpu/context_lost_observer.h"
 #include "components/viz/common/gpu/raster_context_provider.h"
 #include "components/viz/common/quads/compositor_frame.h"
@@ -389,7 +390,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   RemoteHost() { set_check_active_duration(false); }
-  ~RemoteHost() override { DetachVsync(); }
+  ~RemoteHost() override { DetachVsync(/*force=*/true); }
 
   const ZanRemoteApi* Start() {
     auto path = base::apple::OuterBundlePath().AppendASCII(
@@ -657,8 +658,9 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     return nullptr;
   }
 
-  void DetachVsync() {
-    if (!vsync_compositor_)
+  void DetachVsync(bool force = false) {
+    ui::Compositor* const current = vsync_compositor_;
+    if (!vsync_step_.OnDetach(current, force))
       return;
     vsync_compositor_->RemoveAnimationObserver(this);
     vsync_compositor_ = nullptr;
@@ -667,28 +669,35 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   void ScheduleVsync(ui::Compositor* compositor) {
     if (health_.is_tripped() || retry_pending_)
       return;
-    if (compositor && compositor->IsVisible()) {
-      if (vsync_compositor_ != compositor) {
-        DetachVsync();
-        vsync_compositor_ = compositor;
-        vsync_compositor_->AddAnimationObserver(this);
-      }
-    } else {
-      DetachVsync();
+    ui::Compositor* const current = vsync_compositor_;
+    const auto action = vsync_step_.OnSchedule(
+        current, compositor, compositor && compositor->IsVisible());
+    if (action.detach_current) {
+      vsync_compositor_->RemoveAnimationObserver(this);
+      vsync_compositor_ = nullptr;
+    }
+    if (action.attach_target) {
+      vsync_compositor_ = compositor;
+      vsync_compositor_->AddAnimationObserver(this);
     }
     Schedule(kVsyncFallbackMs);
   }
 
   void OnAnimationStep(base::TimeTicks) override {
-    DetachVsync();
+    ui::Compositor* const current = vsync_compositor_;
+    if (!vsync_step_.BeginStep(current))
+      return;
     if (!retry_pending_)
       Tick();
+    ui::Compositor* const after = vsync_compositor_;
+    if (vsync_step_.EndStep(after))
+      DetachVsync(/*force=*/true);
   }
 
   void OnCompositingShuttingDown(ui::Compositor* compositor) override {
     if (compositor != vsync_compositor_)
       return;
-    DetachVsync();
+    DetachVsync(/*force=*/true);
     if (!health_.is_tripped())
       Schedule(0);
   }
@@ -699,7 +708,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       return;
     }
     // Replace any pending immediate wake. Only this timer may end backoff.
-    DetachVsync();
+    DetachVsync(/*force=*/true);
     retry_pending_ = true;
     retry_backoff_ms_ = decision.backoff_ms;
     ArmRetry();
@@ -715,7 +724,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
                << MacRemoteRejectReasonName(reason)
                << " consecutive_failures=" << health_.consecutive_failures();
     timer_.Stop();
-    DetachVsync();
+    DetachVsync(/*force=*/true);
     // Clearing a watch can call into the remote runtime. Let tick unwind first.
     if (in_tick_) {
       deferred_trip_reset_ = true;
@@ -904,7 +913,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   void ResetGpu() {
     ++epoch_;
     timer_.Stop();
-    DetachVsync();
+    DetachVsync(/*force=*/true);
     skipped_.clear();
     in_tick_ = false;
     pacing_settling_ = false;
@@ -1384,6 +1393,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool deferred_trip_reset_ = false;
   MacRemoteGpuHealthPolicy health_;
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
+  RemoteVsyncStepPolicy vsync_step_;
   base::OneShotTimer timer_;
 };
 bool g_mac_remote_load_attempted = false;
