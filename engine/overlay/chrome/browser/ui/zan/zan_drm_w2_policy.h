@@ -138,13 +138,15 @@ inline bool IsWinDrmInvarCandidateAvailable(bool has_loader,
 struct DrmPinnedPageSource {
   std::string_view url;
   std::string_view title;
+  bool has_container_title = false;
 };
 
 // Resolves the page URL and title fed into `PinnedRowTitle` for a pinned tab.
 // Outside a DRM container, Chromium's URL/title are returned untouched so
 // normal pinned tabs are bit-for-bit unchanged; inside a container, non-empty
 // container URL/title take precedence while leaving user custom pin names to
-// `PinnedRowTitle`.
+// `PinnedRowTitle` and flagging `has_container_title` so an empty container
+// title never mistakes Chromium's parked title for a live page title.
 inline DrmPinnedPageSource ResolveDrmPinnedPageSource(
     bool in_container,
     std::string_view container_url,
@@ -152,11 +154,21 @@ inline DrmPinnedPageSource ResolveDrmPinnedPageSource(
     std::string_view chromium_url,
     std::string_view chromium_title) {
   if (!in_container) {
-    return {chromium_url, chromium_title};
+    return {chromium_url, chromium_title, false};
   }
+  auto has_non_space = [](std::string_view s) noexcept {
+    for (char ch : s) {
+      if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+        return true;
+      }
+    }
+    return false;
+  };
+  const bool has_title = has_non_space(container_title);
   return {
       container_url.empty() ? chromium_url : container_url,
-      container_title.empty() ? chromium_title : container_title,
+      has_title ? container_title : chromium_title,
+      has_title,
   };
 }
 

@@ -107,12 +107,231 @@ int main() {
     assert(merged(true, "a", "", "a") == "!");    // out of its folder
   }
 
-  // What the row is called: its name, the pin at home, the page away from it.
-  assert(PinnedRowTitle("Mail", "Inbox", "Thread", false) == "Mail");
-  assert(PinnedRowTitle("Mail", "Inbox", "Inbox", true) == "Mail");
-  assert(PinnedRowTitle("", "Inbox", "(3) Inbox", true) == "Inbox");
-  assert(PinnedRowTitle("", "Inbox", "Thread", false) == "Thread");
-  assert(PinnedRowTitle("", "", "Loading", true) == "Loading");
+  // What the row is called (Arc / Zen semantics):
+  // 1. Custom `name` always wins (at home, wandered away, asleep/held back).
+  // 2. Live titled page at pin shows live `page_title` (including unread counts
+  //    and overriding stale URL-fallback records such as `youtube.com`).
+  // 3. Asleep / held-back / waking-before-<title> at pin keeps `pinned_title`.
+  // 4. Wandered away shows `page_title`.
+  assert(PinnedRowTitle("Mail", "Inbox", "Thread", false, true) == "Mail");
+  assert(PinnedRowTitle("Mail", "Inbox", "(3) Inbox", true, true) == "Mail");
+  assert(PinnedRowTitle("Mail", "Inbox", "https://mail.test/", true, false) ==
+         "Mail");
+  assert(PinnedRowTitle("", "Inbox", "(3) Inbox", true, true) == "(3) Inbox");
+  assert(PinnedRowTitle("", "youtube.com", "YouTube", true, true) == "YouTube");
+  assert(PinnedRowTitle("", "Inbox", "mail.test", true, false) == "Inbox");
+  assert(PinnedRowTitle("", "Inbox", "https://mail.test/", true) == "Inbox");
+  assert(PinnedRowTitle("", "Inbox", "", true, true) == "Inbox");
+  assert(PinnedRowTitle("", "Inbox", "Thread", false, true) == "Thread");
+  assert(PinnedRowTitle("", "Inbox", "mail.test/thread", false, false) ==
+         "mail.test/thread");
+  assert(PinnedRowTitle("", "", "youtube.com", true, false) == "youtube.com");
+
+  // Saved fallback title eligibility (`ResolvePinnedSavedTitle`):
+  // rejects asleep, loading, error/non-normal, off-URL, and untitled pages.
+  {
+    const PinnedSavedTitleInput ok{
+        .is_asleep = false,
+        .is_loading = false,
+        .is_normal_page = true,
+        .pinned_url = "https://www.youtube.com/",
+        .committed_url = "https://www.youtube.com/",
+        .document_title = "  YouTube  ",
+    };
+    assert(ResolvePinnedSavedTitle(ok) == "YouTube");
+
+    auto asleep = ok;
+    asleep.is_asleep = true;
+    assert(ResolvePinnedSavedTitle(asleep).empty());
+
+    auto loading = ok;
+    loading.is_loading = true;
+    assert(ResolvePinnedSavedTitle(loading).empty());
+
+    auto err_page = ok;
+    err_page.is_normal_page = false;
+    assert(ResolvePinnedSavedTitle(err_page).empty());
+
+    auto away = ok;
+    away.committed_url = "https://www.youtube.com/watch?v=1";
+    assert(ResolvePinnedSavedTitle(away).empty());
+
+    auto no_doc_title = ok;
+    no_doc_title.document_title = "";
+    assert(ResolvePinnedSavedTitle(no_doc_title).empty());
+
+    auto blank_title = ok;
+    blank_title.document_title = " \t\r\n ";
+    assert(ResolvePinnedSavedTitle(blank_title).empty());
+  }
+
+  // Multi-window convergence, in-flight dedup, failure retry & legacy repair:
+  {
+    // Empty candidate, already matching stored record, or identical write in flight -> no write.
+    assert(!ShouldWritePinnedSavedTitle("", "", "", ""));
+    assert(!ShouldWritePinnedSavedTitle("", "", "YouTube", ""));
+    assert(!ShouldWritePinnedSavedTitle("", "", "YouTube", "YouTube"));
+    assert(!ShouldWritePinnedSavedTitle("Old", "", "YouTube", "YouTube"));
+    assert(!ShouldWritePinnedSavedTitle("", "YouTube", "youtube.com", "YouTube"));
+
+    // Missing stored title or stale legacy URL fallback (`youtube.com`) -> write.
+    assert(ShouldWritePinnedSavedTitle("", "", "", "YouTube"));
+    assert(ShouldWritePinnedSavedTitle("YouTube", "", "", "YouTube"));
+    assert(ShouldWritePinnedSavedTitle("", "", "youtube.com", "YouTube"));
+    assert(ShouldWritePinnedSavedTitle("", "", "x.com/home", "Home / X"));
+
+    // Write failure recovery: once pending clears on `!ok`, `last_synced_title`
+    // was never advanced, so a subsequent event retries healing `youtube.com`.
+    assert(ShouldWritePinnedSavedTitle("", "", "youtube.com", "YouTube"));
+
+    // Window's own title changed -> write (even if an older title is in flight).
+    assert(ShouldWritePinnedSavedTitle("YouTube", "", "YouTube", "(1) YouTube"));
+    assert(ShouldWritePinnedSavedTitle("YouTube", "(1) YouTube", "YouTube",
+                                       "(2) YouTube"));
+    assert(ShouldWritePinnedSavedTitle("Sign in", "", "Sign in", "Dashboard"));
+
+    // Two-window convergence: W2 already confirmed "YouTube", W1 updates store to
+    // "(1) YouTube". On W2's SharedStore re-sync, W2's candidate equals its own
+    // last_synced_title -> W2 must NOT write back (zero ping-pong).
+    assert(!ShouldWritePinnedSavedTitle("YouTube", "", "(1) YouTube", "YouTube"));
+  }
+
+  // Atomic SharedStore merge guard (`ShouldApplyPinnedTitlePatch`) and
+  // `PinWriteTracker` state machine (keyed by stable `pin_id`):
+  {
+    assert(ShouldApplyPinnedTitlePatch("", "https://b.test/"));  // explicit Replace
+    assert(ShouldApplyPinnedTitlePatch("https://a.test/", "https://a.test/"));
+    assert(!ShouldApplyPinnedTitlePatch("https://a.test/", "https://b.test/"));
+    assert(!ShouldApplyPinnedTitlePatch("https://a.test/", ""));
+
+    // Replace while target page B is still loading ("Loading...") clears old
+    // page A's title rather than persisting a transient loading title.
+    assert(ResolvePinnedSavedTitle({
+               .is_asleep = false,
+               .is_loading = true,
+               .is_normal_page = true,
+               .pinned_url = "https://b.test/",
+               .committed_url = "https://b.test/",
+               .document_title = "Loading...",
+           })
+               .empty());
+
+    // 1. Initial `insert` failure recovery (both titled and untitled):
+    //    must signal cached phantom removal and clear `creating`/`pending`
+    //    without triggering a tight retry loop on broken disk.
+    {
+      PinWriteTracker t;
+      t.BeginCreate(/*gen=*/1, "");
+      assert(t.creating && t.pending_title.empty());
+      const PinCreateFinish fail_untitled =
+          t.FinishCreate(/*gen=*/1, /*ok=*/false, /*inserted=*/false, "", false);
+      assert(fail_untitled.remove_cached_pin && !fail_untitled.schedule_resync &&
+             !t.creating && t.pending_title.empty());
+
+      t.BeginCreate(/*gen=*/2, "YouTube");
+      t.resync_after_create = true;
+      const PinCreateFinish fail_titled = t.FinishCreate(
+          /*gen=*/2, /*ok=*/false, /*inserted=*/false, "YouTube", false);
+      assert(fail_titled.remove_cached_pin && !fail_titled.schedule_resync &&
+             !t.creating && t.pending_title.empty() &&
+             t.confirmed_title.empty());
+      // Next real event retries cleanly.
+      assert(ShouldWritePinnedSavedTitle(t.confirmed_title, t.pending_title, "",
+                                         "YouTube"));
+
+      // Successful insert after disk recovery with mid-flight resync request.
+      t.BeginCreate(/*gen=*/3, "");
+      t.resync_after_create = true;
+      const PinCreateFinish ok_ins =
+          t.FinishCreate(/*gen=*/3, /*ok=*/true, /*inserted=*/true, "", false);
+      assert(!ok_ins.remove_cached_pin && !ok_ins.reconcile_existing &&
+             ok_ins.schedule_resync && !t.creating);
+    }
+
+    // 2. Concurrent cross-window create collision (`insert` skipped on disk):
+    //    reconciles local cache to disk's existing record and resyncs.
+    {
+      PinWriteTracker t;
+      t.BeginCreate(/*gen=*/10, "A1");
+      const PinCreateFinish skipped = t.FinishCreate(
+          /*gen=*/10, /*ok=*/true, /*inserted=*/false, "A1",
+          /*existing_matches_initial=*/false);
+      assert(!skipped.remove_cached_pin && skipped.reconcile_existing &&
+             skipped.schedule_resync && !t.creating &&
+             t.confirmed_title.empty() && t.pending_title.empty());
+
+      // When existing disk record already has identical url & title, confirm it.
+      t.BeginCreate(/*gen=*/11, "A1");
+      const PinCreateFinish skipped_same = t.FinishCreate(
+          /*gen=*/11, /*ok=*/true, /*inserted=*/false, "A1",
+          /*existing_matches_initial=*/true);
+      assert(skipped_same.reconcile_existing && skipped_same.schedule_resync &&
+             t.confirmed_title == "A1" && t.pending_title.empty());
+    }
+
+    // 3. Sequential overlapping auto-title writes (B then C) — all 4 outcomes:
+    //    `cached_pins_` is only updated when `adopt_title_in_cache` is true, so
+    //    consecutive failures never roll back to unconfirmed title B.
+    {
+      // 3a. B fails, C fails -> confirmed stays empty, B retries cleanly.
+      PinWriteTracker t;
+      t.BeginTitleWrite(/*gen=*/1, "B");
+      t.BeginTitleWrite(/*gen=*/2, "C");
+      const auto r1 = t.FinishTitleWrite(1, false, false, true, "B");
+      assert(!r1.adopt_title_in_cache && !r1.reconcile_from_disk &&
+             t.pending_title == "C" && t.confirmed_title.empty());
+      const auto r2 = t.FinishTitleWrite(2, false, false, true, "C");
+      assert(!r2.adopt_title_in_cache && !r2.reconcile_from_disk &&
+             t.pending_title.empty() && t.confirmed_title.empty());
+      assert(ShouldWritePinnedSavedTitle(t.confirmed_title, t.pending_title,
+                                         "youtube.com", "B"));
+
+      // 3b. B succeeds, C fails -> cache adopts B, confirmed becomes B, C retries.
+      t.BeginTitleWrite(/*gen=*/3, "B");
+      t.BeginTitleWrite(/*gen=*/4, "C");
+      const auto r3 = t.FinishTitleWrite(3, true, true, true, "B");
+      assert(r3.adopt_title_in_cache && t.confirmed_title == "B" &&
+             t.pending_title == "C");
+      const auto r4 = t.FinishTitleWrite(4, false, false, true, "C");
+      assert(!r4.adopt_title_in_cache && t.confirmed_title == "B" &&
+             t.pending_title.empty());
+      assert(ShouldWritePinnedSavedTitle(t.confirmed_title, t.pending_title,
+                                         "B", "C"));
+
+      // 3c. B fails, C succeeds -> cache adopts C, confirmed becomes C.
+      t.BeginTitleWrite(/*gen=*/5, "B");
+      t.BeginTitleWrite(/*gen=*/6, "C");
+      const auto r5 = t.FinishTitleWrite(5, false, false, true, "B");
+      assert(!r5.adopt_title_in_cache && t.pending_title == "C");
+      const auto r6 = t.FinishTitleWrite(6, true, true, true, "C");
+      assert(r6.adopt_title_in_cache && t.confirmed_title == "C" &&
+             t.pending_title.empty());
+    }
+
+    // 4. Replace races:
+    //    4a. Pre-Replace auto-title (gen < reset_gen) is ignored even if the
+    //        user replaced A -> X -> A before its callback arrived.
+    //    4b. Cross-window Replace causes disk to drop stale title (`!title_landed`):
+    //        signals `reconcile_from_disk` and clears pending.
+    {
+      PinWriteTracker t;
+      t.BeginTitleWrite(/*gen=*/1, "A2");
+      t.BeginReplace(/*gen=*/2, "B1");
+      const auto stale = t.FinishTitleWrite(1, true, true, true, "A2");
+      assert(!stale.adopt_title_in_cache && !stale.reconcile_from_disk &&
+             t.pending_title == "B1" && t.confirmed_title.empty());
+      t.FinishReplace(/*gen=*/2, /*ok=*/true, "B1");
+      assert(t.confirmed_title == "B1" && t.pending_title.empty());
+
+      PinWriteTracker peer;
+      peer.BeginTitleWrite(/*gen=*/5, "A2");
+      const auto dropped = peer.FinishTitleWrite(
+          /*gen=*/5, /*ok=*/true, /*title_landed=*/false,
+          /*same_url_now=*/true, "A2");
+      assert(!dropped.adopt_title_in_cache && dropped.reconcile_from_disk &&
+             peer.pending_title.empty() && peer.confirmed_title.empty());
+    }
+  }
   assert(!ResetOnPinnedWake(PinnedCloseTrigger::kSidebarRowClose, true, true));
   assert(!ResetOnPinnedWake(PinnedCloseTrigger::kSidebarRowClose, false, false));
 

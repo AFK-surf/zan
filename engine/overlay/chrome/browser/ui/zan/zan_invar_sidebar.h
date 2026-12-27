@@ -773,12 +773,15 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // window has no tab for is told as an unloaded row, and gets its tab when
   // the row is first acted on.
   const base::DictValue* FindPin(const std::string& pin_id) const;
+  base::DictValue* FindCachedPinMutable(const std::string& profile_id,
+                                        const std::string& pin_id);
   std::set<std::string> HeldPins(TabStripModel* model) const;
   void SchedulePinSync();
   void SyncPins();
   void WritePin(const std::string& pin_id,
                 base::DictValue fields,
-                ZanSharedStore::WriteCallback done);
+                ZanSharedStore::WriteCallback done,
+                const std::string& expected_title_url = std::string());
   void ForgetPin(const std::string& profile_id, const std::string& pin_id);
   void RevivePin(const std::string& profile_id, const std::string& pin_id);
   int OpenHeldBackPin(BrowserWindowInterface* browser, int row_id);
@@ -1029,6 +1032,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // The tab each such row became, for what is still asked of the row.
   std::map<int, int> opened_pin_rows_;
   bool pin_sync_scheduled_ = false;
+  uint64_t next_pin_write_gen_ = 0;
+  base::flat_map<std::pair<std::string, std::string>, zan::PinWriteTracker>
+      pin_sync_state_;
   base::DictValue cached_tab_meta_by_url_;
   // Live session tab placements keyed by (profile_id -> (tab_id -> placement))
   // so switching Profiles in the same window never drops live tab assignments

@@ -271,33 +271,69 @@ void TestPinnedRowCustomTitlePreservedInContainer() {
       "https://netflix.com/browse", "Chromium Browse");
   CHECK(normal.url == "https://netflix.com/browse");
   CHECK(normal.title == "Chromium Browse");
+  CHECK(!normal.has_container_title);
 
   const auto at_pin = zan::ResolveDrmPinnedPageSource(
       true, "https://www.netflix.com/browse", "Home - Netflix",
       "https://www.netflix.com/parked", "Parked");
   CHECK(at_pin.url == "https://www.netflix.com/browse");
   CHECK(at_pin.title == "Home - Netflix");
+  CHECK(at_pin.has_container_title);
   CHECK(zan::PinnedRowTitle("My Cinema", "Netflix", at_pin.title,
-                            at_pin.url == "https://www.netflix.com/browse") ==
-        "My Cinema");
+                            at_pin.url == "https://www.netflix.com/browse",
+                            at_pin.has_container_title) == "My Cinema");
   CHECK(zan::PinnedRowTitle("", "Netflix", at_pin.title,
-                            at_pin.url == "https://www.netflix.com/browse") ==
-        "Netflix");
+                            at_pin.url == "https://www.netflix.com/browse",
+                            at_pin.has_container_title) == "Home - Netflix");
+
+  // Full merge -> pinned-row chain when DRM container is at the pinned URL but
+  // has not reported a title yet: MergeDrmTabDisplayFields keeps Chromium's
+  // "Parked" title on the snapshot, yet ResolveDrmPinnedPageSource reads raw
+  // `ds.title` (`""`) so `has_container_title` stays false and PinnedRowTitle
+  // falls back to saved `"Netflix"` rather than displaying `"Parked"`.
+  {
+    zan::DrmEffectiveTabFields chromium;
+    chromium.url = "https://www.netflix.com/parked";
+    chromium.title = "Parked";
+    zan::DrmDisplaySnapshot ds;
+    ds.in_container = true;
+    ds.url = "https://www.netflix.com/browse";
+    ds.title = "";
+    const auto merged = zan::MergeDrmTabDisplayFields(chromium, ds, false);
+    CHECK(merged.url == "https://www.netflix.com/browse");
+    CHECK(merged.title == "Parked");
+    const auto src = zan::ResolveDrmPinnedPageSource(
+        ds.in_container, ds.url, ds.title, chromium.url, chromium.title);
+    CHECK(src.url == "https://www.netflix.com/browse");
+    CHECK(src.title == "Parked");
+    CHECK(!src.has_container_title);
+    CHECK(zan::PinnedRowTitle("", "Netflix", src.title,
+                              src.url == "https://www.netflix.com/browse",
+                              src.has_container_title) == "Netflix");
+    // Whitespace-only container title also falls back to saved pin title.
+    const auto blank_src = zan::ResolveDrmPinnedPageSource(
+        true, ds.url, "  \t ", chromium.url, chromium.title);
+    CHECK(!blank_src.has_container_title);
+    CHECK(zan::PinnedRowTitle("", "Netflix", blank_src.title, true,
+                              blank_src.has_container_title) == "Netflix");
+  }
 
   const auto away = zan::ResolveDrmPinnedPageSource(
       true, "https://www.netflix.com/watch/42", "Episode 1 - Netflix",
       "https://www.netflix.com/browse", "Parked");
+  CHECK(away.has_container_title);
   CHECK(zan::PinnedRowTitle("", "Netflix", away.title,
-                            away.url == "https://www.netflix.com/browse") ==
-        "Episode 1 - Netflix");
+                            away.url == "https://www.netflix.com/browse",
+                            away.has_container_title) == "Episode 1 - Netflix");
   CHECK(zan::PinnedRowTitle("My Cinema", "Netflix", away.title,
-                            away.url == "https://www.netflix.com/browse") ==
-        "My Cinema");
+                            away.url == "https://www.netflix.com/browse",
+                            away.has_container_title) == "My Cinema");
 
   const auto empty_fallback = zan::ResolveDrmPinnedPageSource(
       true, "", "", "https://www.netflix.com/browse", "Fallback Title");
   CHECK(empty_fallback.url == "https://www.netflix.com/browse");
   CHECK(empty_fallback.title == "Fallback Title");
+  CHECK(!empty_fallback.has_container_title);
 }
 
 struct StubPromptClient final : zan::DrmTabControllerClient {

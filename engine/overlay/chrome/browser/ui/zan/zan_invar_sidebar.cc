@@ -152,11 +152,13 @@
 #include "components/zoom/zoom_controller.h"
 #include "components/zoom/zoom_observer.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "content/public/common/page_type.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "third_party/skia/include/core/SkBitmap.h"
@@ -561,6 +563,29 @@ content::WebContents* AddAsleepTab(BrowserWindowInterface* browser,
 bool IsTabAsleep(content::WebContents* wc) {
   return IsTabDiscarded(wc) ||
          (wc->GetController().NeedsReload() && !wc->IsCrashed());
+}
+
+bool IsNormalCommittedPage(content::WebContents* wc) {
+  if (!wc) {
+    return false;
+  }
+  content::NavigationEntry* entry = wc->GetController().GetLastCommittedEntry();
+  return entry && entry->GetPageType() == content::PAGE_TYPE_NORMAL;
+}
+
+// Explicit document `<title>` from the last committed normal navigation,
+// trimmed of ASCII whitespace, or empty when the page has not set `<title>`
+// (unlike `WebContents::GetTitle()`, never falls back to a formatted URL).
+std::string ExplicitCommittedPageTitle(content::WebContents* wc) {
+  if (!IsNormalCommittedPage(wc)) {
+    return std::string();
+  }
+  content::NavigationEntry* entry = wc->GetController().GetLastCommittedEntry();
+  if (entry->GetTitle().empty()) {
+    return std::string();
+  }
+  const std::string utf8 = base::UTF16ToUTF8(entry->GetTitle());
+  return std::string(TrimPinnedTabUrl(utf8));
 }
 
 // Finds any live TYPE_NORMAL browser belonging to `profile` (for safe async
@@ -1406,6 +1431,7 @@ void ZanInvarSidebar::RefreshSharedStoreState() {
     cached_folders_.clear();
     cached_archived_tabs_.clear();
     cached_pins_.clear();
+    pin_sync_state_.clear();
     cached_tab_meta_by_url_.clear();
     cached_favorites_profile_id_.clear();
     folders_loaded_for_profile_ = false;
@@ -1440,6 +1466,22 @@ const base::DictValue* ZanInvarSidebar::FindPin(
   return nullptr;
 }
 
+base::DictValue* ZanInvarSidebar::FindCachedPinMutable(
+    const std::string& profile_id,
+    const std::string& pin_id) {
+  if (pin_id.empty() || cached_favorites_profile_id_ != profile_id) {
+    return nullptr;
+  }
+  for (base::Value& item : cached_pins_) {
+    base::DictValue* pin = item.GetIfDict();
+    const std::string* id = pin ? pin->FindString("id") : nullptr;
+    if (id && *id == pin_id) {
+      return pin;
+    }
+  }
+  return nullptr;
+}
+
 std::set<std::string> ZanInvarSidebar::HeldPins(TabStripModel* model) const {
   std::set<std::string> held;
   const auto profile = tab_placements_by_profile_.find(GetActiveProfileId());
@@ -1466,24 +1508,44 @@ void ZanInvarSidebar::SchedulePinSync() {
 
 void ZanInvarSidebar::WritePin(const std::string& pin_id,
                                base::DictValue fields,
-                               ZanSharedStore::WriteCallback done) {
+                               ZanSharedStore::WriteCallback done,
+                               const std::string& expected_title_url) {
   if (!FindPin(pin_id)) {
     return;
   }
-  // (this window's own copy, ahead of the store's answer)
+  // Auto-title sync (`expected_title_url` set) commits `title` to `cached_pins_`
+  // only after the store confirms it, avoiding optimistic rollback drift across
+  // overlapping write failures; sibling fields and explicit edits merge at once.
   for (base::Value& item : cached_pins_) {
     if (*item.GetDict().FindString("id") == pin_id) {
-      item.GetDict().Merge(fields.Clone());
+      if (expected_title_url.empty()) {
+        item.GetDict().Merge(fields.Clone());
+      } else {
+        base::DictValue non_title = fields.Clone();
+        non_title.Remove("title");
+        if (!non_title.empty()) {
+          item.GetDict().Merge(std::move(non_title));
+        }
+      }
+    }
+  }
+  base::DictValue patch =
+      MakeCollectionItemPatch("pinnedTabs", pin_id, std::move(fields));
+  if (!expected_title_url.empty()) {
+    if (auto* ops = patch.FindDict("__ops")) {
+      if (auto* op = ops->FindDict("pinnedTabs")) {
+        op->Set("expectedTitleUrl", expected_title_url);
+      }
     }
   }
   ZanSharedStore::GetInstance()->WriteProfile(
-      GetActiveProfileId(),
-      MakeCollectionItemPatch("pinnedTabs", pin_id, std::move(fields)),
+      GetActiveProfileId(), std::move(patch),
       reinterpret_cast<uintptr_t>(this), std::move(done));
 }
 
 void ZanInvarSidebar::ForgetPin(const std::string& profile_id,
                                 const std::string& pin_id) {
+  pin_sync_state_.erase({profile_id, pin_id});
   if (const base::DictValue* pin = FindPin(pin_id)) {
     ForgottenPins()[{profile_id, pin_id}] = pin->Clone();
     cached_pins_.EraseIf([&](const base::Value& item) {
@@ -1535,17 +1597,25 @@ void ZanInvarSidebar::SyncPins() {
   std::set<std::string> held = HeldPins(model);
   std::set<std::string> seen;
   base::ListValue made;
+  struct MadePinEntry {
+    std::string pin_id;
+    std::string url;
+    std::string title;
+    uint64_t gen;
+  };
+  std::vector<MadePinEntry> made_entries;
   std::vector<base::WeakPtr<content::WebContents>> let_go;
   for (int i = 0; i < model->count(); ++i) {
     content::WebContents* wc = model->GetWebContentsAt(i);
-    TabPlacement* pl = FindTabPlacement(
-        pid, sessions::SessionTabHelper::IdForTab(wc).id());
+    const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
+    TabPlacement* pl = FindTabPlacement(pid, tab_id);
     if (!pl || IsEmptyPlaceholderTab(wc)) {
       continue;
     }
     if (!model->IsTabPinned(i) || !pl->essential_id.empty()) {
       ForgetPin(pid, std::exchange(pl->pin_id, std::string()));
     } else if (ForgottenPins().contains({pid, pl->pin_id})) {
+      pin_sync_state_.erase({pid, pl->pin_id});
       pl->pin_id.clear();
       let_go.push_back(wc->GetWeakPtr());
     } else if (!pl->pinned_url.empty()) {
@@ -1566,17 +1636,44 @@ void ZanInvarSidebar::SyncPins() {
           }
         }
       }
-      const std::string title = base::UTF16ToUTF8(wc->GetTitle());
-      const bool titled = !title.empty() && !wc->ShouldShowLoadingUI() &&
-                          wc->GetLastCommittedURL().spec() == pl->pinned_url;
+      if (!pl->pin_id.empty()) {
+        if (auto sync_it = pin_sync_state_.find({pid, pl->pin_id});
+            sync_it != pin_sync_state_.end() && sync_it->second.creating) {
+          sync_it->second.resync_after_create = true;
+          seen.insert(pl->pin_id);
+          held.insert(pl->pin_id);
+          SaveTabPlacement(browser, wc,
+                           {pl->space_id, pl->folder_id, pl->pinned_url,
+                            pl->essential_id, pl->pin_id, pl->reset_from_url});
+          continue;
+        }
+      }
+      const std::string doc_title = ExplicitCommittedPageTitle(wc);
+      const std::string committed_url = wc->GetLastCommittedURL().spec();
+      const bool asleep = IsTabAsleep(wc);
+      const bool loading = wc->ShouldShowLoadingUI();
+      const bool normal_page = IsNormalCommittedPage(wc);
+      const auto resolve_title = [&]() {
+        return ResolvePinnedSavedTitle({
+            .is_asleep = asleep,
+            .is_loading = loading,
+            .is_normal_page = normal_page,
+            .pinned_url = pl->pinned_url,
+            .committed_url = committed_url,
+            .document_title = doc_title,
+        });
+      };
       const base::DictValue* pin = FindPin(pl->pin_id);
       if (!pin) {
         // By page and Space, so windows opened together make one pin of it.
         if (pl->pin_id.empty()) {
           pl->pin_id = "pin-" + FavoriteIdForUrl(pl->space_id + " " +
                                                  pl->pinned_url);
+          const auto existing_sync = pin_sync_state_.find({pid, pl->pin_id});
           if (FindPin(pl->pin_id) ||
-              ForgottenPins().contains({pid, pl->pin_id})) {
+              ForgottenPins().contains({pid, pl->pin_id}) ||
+              (existing_sync != pin_sync_state_.end() &&
+               existing_sync->second.creating)) {
             pl->pin_id = base::Uuid::GenerateRandomV4().AsLowercaseString();
           }
         }
@@ -1585,9 +1682,14 @@ void ZanInvarSidebar::SyncPins() {
         fresh.Set("url", pl->pinned_url);
         fresh.Set("spaceId", pl->space_id);
         fresh.Set("folderId", pl->folder_id);
-        if (titled) {
-          fresh.Set("title", title);
+        const std::string saved_title(resolve_title());
+        if (!saved_title.empty()) {
+          fresh.Set("title", saved_title);
         }
+        const uint64_t create_gen = ++next_pin_write_gen_;
+        pin_sync_state_[{pid, pl->pin_id}].BeginCreate(create_gen, saved_title);
+        made_entries.push_back(
+            {pl->pin_id, pl->pinned_url, saved_title, create_gen});
         cached_pins_.Append(fresh.Clone());
         made.Append(std::move(fresh));
       } else {
@@ -1606,13 +1708,110 @@ void ZanInvarSidebar::SyncPins() {
         merge("spaceId", pl->pin_space, pl->space_id);
         merge("folderId", pl->pin_folder, pl->folder_id);
         if (const std::string* url = pin->FindString("url")) {
-          pl->pinned_url = *url;
+          if (*url != pl->pinned_url) {
+            pl->pinned_url = *url;
+            pin_sync_state_.erase({pid, pl->pin_id});
+          }
         }
-        if (titled && !pin->FindString("title")) {
-          fields.Set("title", title);
+        const std::string_view saved_title = resolve_title();
+        const std::string* existing_title = pin->FindString("title");
+        const std::string_view stored_title =
+            existing_title ? std::string_view(*existing_title)
+                           : std::string_view();
+        const auto tracker_it = pin_sync_state_.find({pid, pl->pin_id});
+        const std::string_view confirmed_title =
+            tracker_it != pin_sync_state_.end()
+                ? std::string_view(tracker_it->second.confirmed_title)
+                : std::string_view();
+        const std::string_view pending_title =
+            tracker_it != pin_sync_state_.end()
+                ? std::string_view(tracker_it->second.pending_title)
+                : std::string_view();
+        const bool write_title = ShouldWritePinnedSavedTitle(
+            confirmed_title, pending_title, stored_title, saved_title);
+        std::string expected_title_url;
+        std::string written_title;
+        uint64_t title_write_gen = 0;
+        if (write_title) {
+          written_title = std::string(saved_title);
+          expected_title_url = pl->pinned_url;
+          title_write_gen = ++next_pin_write_gen_;
+          pin_sync_state_[{pid, pl->pin_id}].BeginTitleWrite(title_write_gen,
+                                                             written_title);
+          fields.Set("title", written_title);
+        } else if (!saved_title.empty() && saved_title == stored_title) {
+          pin_sync_state_[{pid, pl->pin_id}].NoteObservedSyncedTitle(
+              saved_title);
         }
         if (!fields.empty()) {
-          WritePin(pl->pin_id, std::move(fields), base::DoNothing());
+          ZanSharedStore::WriteCallback done = base::DoNothing();
+          if (write_title) {
+            done = base::BindOnce(
+                [](base::WeakPtr<ZanInvarSidebar> self, std::string profile_id,
+                   std::string pin_id, std::string expected_url,
+                   std::string title, uint64_t gen, bool ok, uint64_t /*ver*/,
+                   std::string /*err*/, base::DictValue applied) {
+                  if (!self) {
+                    return;
+                  }
+                  const base::DictValue* disk_pin = nullptr;
+                  if (ok) {
+                    if (const base::ListValue* pins =
+                            applied.FindList("pinnedTabs")) {
+                      for (const base::Value& item : *pins) {
+                        const base::DictValue* dict = item.GetIfDict();
+                        const std::string* id =
+                            dict ? dict->FindString("id") : nullptr;
+                        if (id && *id == pin_id) {
+                          disk_pin = dict;
+                          break;
+                        }
+                      }
+                    }
+                  }
+                  const std::string* disk_url =
+                      disk_pin ? disk_pin->FindString("url") : nullptr;
+                  const std::string* disk_title =
+                      disk_pin ? disk_pin->FindString("title") : nullptr;
+                  const bool title_landed =
+                      ok && disk_url && *disk_url == expected_url &&
+                      disk_title && *disk_title == title;
+                  base::DictValue* cached_pin =
+                      self->FindCachedPinMutable(profile_id, pin_id);
+                  const std::string* cached_url =
+                      cached_pin ? cached_pin->FindString("url") : nullptr;
+                  const bool same_url_now =
+                      cached_url && *cached_url == expected_url;
+                  auto it = self->pin_sync_state_.find({profile_id, pin_id});
+                  if (it == self->pin_sync_state_.end()) {
+                    return;
+                  }
+                  const PinTitleWriteFinish res = it->second.FinishTitleWrite(
+                      gen, ok, title_landed, same_url_now, title);
+                  if (res.adopt_title_in_cache && cached_pin) {
+                    cached_pin->Set("title", title);
+                  } else if (res.reconcile_from_disk && cached_pin &&
+                             disk_pin) {
+                    if (disk_url) {
+                      cached_pin->Set("url", *disk_url);
+                    }
+                    if (disk_title) {
+                      cached_pin->Set("title", *disk_title);
+                    } else {
+                      cached_pin->Remove("title");
+                    }
+                    if (!disk_url || *disk_url != expected_url) {
+                      self->pin_sync_state_.erase(it);
+                      self->SchedulePinSync();
+                    }
+                    self->ScheduleCoalescedSnapshot();
+                  }
+                },
+                weak_factory_.GetWeakPtr(), pid, pl->pin_id, expected_title_url,
+                written_title, title_write_gen);
+          }
+          WritePin(pl->pin_id, std::move(fields), std::move(done),
+                   expected_title_url);
         }
       }
       seen.insert(pl->pin_id);
@@ -1625,14 +1824,120 @@ void ZanInvarSidebar::SyncPins() {
   }
   if (!made.empty()) {
     base::DictValue op;
-    op.Set("upsert", std::move(made));
+    op.Set("insert", std::move(made));
     base::DictValue ops;
     ops.Set("pinnedTabs", std::move(op));
     base::DictValue patch;
     patch.Set("__ops", std::move(ops));
     ZanSharedStore::GetInstance()->WriteProfile(
         pid, std::move(patch), reinterpret_cast<uintptr_t>(this),
-        base::DoNothing());
+        base::BindOnce(
+            [](base::WeakPtr<ZanInvarSidebar> self, std::string profile_id,
+               std::vector<MadePinEntry> entries, bool ok, uint64_t /*ver*/,
+               std::string /*err*/, base::DictValue applied) {
+              if (!self) {
+                return;
+              }
+              std::set<std::string> inserted_ids;
+              if (ok) {
+                if (const base::ListValue* ins =
+                        applied.FindList("__inserted_pinnedTabs")) {
+                  for (const base::Value& v : *ins) {
+                    if (const std::string* s = v.GetIfString()) {
+                      inserted_ids.insert(*s);
+                    }
+                  }
+                }
+              }
+              auto find_in_list = [&](const char* key, const std::string& id)
+                  -> const base::DictValue* {
+                const base::ListValue* list = applied.FindList(key);
+                if (!list) {
+                  return nullptr;
+                }
+                for (const base::Value& v : *list) {
+                  const base::DictValue* d = v.GetIfDict();
+                  const std::string* cur = d ? d->FindString("id") : nullptr;
+                  if (cur && *cur == id) {
+                    return d;
+                  }
+                }
+                return nullptr;
+              };
+              bool need_resync = false;
+              bool need_snapshot = false;
+              for (const MadePinEntry& entry : entries) {
+                auto it =
+                    self->pin_sync_state_.find({profile_id, entry.pin_id});
+                if (it == self->pin_sync_state_.end()) {
+                  continue;
+                }
+                const bool inserted =
+                    ok && inserted_ids.contains(entry.pin_id);
+                const base::DictValue* disk_pin = nullptr;
+                if (ok) {
+                  disk_pin =
+                      find_in_list("__existing_pinnedTabs", entry.pin_id);
+                  if (!disk_pin) {
+                    disk_pin = find_in_list("pinnedTabs", entry.pin_id);
+                  }
+                }
+                const std::string* disk_url =
+                    disk_pin ? disk_pin->FindString("url") : nullptr;
+                const std::string* disk_title =
+                    disk_pin ? disk_pin->FindString("title") : nullptr;
+                const bool existing_matches_initial =
+                    disk_url && *disk_url == entry.url &&
+                    ((entry.title.empty() &&
+                      (!disk_title || disk_title->empty())) ||
+                     (!entry.title.empty() && disk_title &&
+                      *disk_title == entry.title));
+                const PinCreateFinish res = it->second.FinishCreate(
+                    entry.gen, ok, inserted, entry.title,
+                    existing_matches_initial);
+                if (res.remove_cached_pin) {
+                  if (self->cached_favorites_profile_id_ == profile_id) {
+                    self->cached_pins_.EraseIf([&](const base::Value& item) {
+                      const base::DictValue* d = item.GetIfDict();
+                      const std::string* id =
+                          d ? d->FindString("id") : nullptr;
+                      return id && *id == entry.pin_id;
+                    });
+                  }
+                  if (it->second.title_gen == entry.gen) {
+                    self->pin_sync_state_.erase(it);
+                  }
+                } else if (inserted && disk_pin &&
+                           self->cached_favorites_profile_id_ == profile_id &&
+                           !self->FindCachedPinMutable(profile_id,
+                                                       entry.pin_id) &&
+                           !ForgottenPins().contains(
+                               {profile_id, entry.pin_id})) {
+                  self->cached_pins_.Append(disk_pin->Clone());
+                } else if (res.reconcile_existing && disk_pin &&
+                           self->cached_favorites_profile_id_ == profile_id &&
+                           !ForgottenPins().contains(
+                               {profile_id, entry.pin_id})) {
+                  if (base::DictValue* cached = self->FindCachedPinMutable(
+                          profile_id, entry.pin_id)) {
+                    *cached = disk_pin->Clone();
+                  } else {
+                    self->cached_pins_.Append(disk_pin->Clone());
+                  }
+                  need_snapshot = true;
+                }
+                if (res.schedule_resync) {
+                  need_resync = true;
+                }
+              }
+              if (need_resync) {
+                self->SchedulePinSync();
+              }
+              if (need_snapshot) {
+                self->ScheduleCoalescedSnapshot();
+              }
+            },
+            weak_factory_.GetWeakPtr(), pid, std::move(made_entries)));
   }
   // Closed or unpinned in another window: a page open here stays, unpinned.
   auto self = weak_factory_.GetWeakPtr();
@@ -1663,13 +1968,55 @@ void ZanInvarSidebar::KeepPinCurrent(tabs::TabInterface* tab) {
   if (!observed_model_ || !tab->IsPinned()) {
     return;
   }
-  const auto* placement = FindTabPlacement(
-      GetActiveProfileId(),
-      sessions::SessionTabHelper::IdForTab(tab->GetContents()).id());
+  content::WebContents* wc = tab->GetContents();
+  if (!wc) {
+    return;
+  }
+  const std::string pid = GetActiveProfileId();
+  const auto* placement =
+      FindTabPlacement(pid, sessions::SessionTabHelper::IdForTab(wc).id());
   if (!placement || placement->pinned_url.empty()) {
     SyncPinnedUrlForTab(observed_model_, observed_model_->GetIndexOfTab(tab));
-  } else if (const auto* pin = FindPin(placement->pin_id);
-             pin && !pin->FindString("title")) {
+    return;
+  }
+  if (!placement->pin_id.empty()) {
+    if (auto sync_it = pin_sync_state_.find({pid, placement->pin_id});
+        sync_it != pin_sync_state_.end() && sync_it->second.creating) {
+      sync_it->second.resync_after_create = true;
+      return;
+    }
+  }
+  if (const auto* pin = FindPin(placement->pin_id)) {
+    const std::string* existing = pin->FindString("title");
+    const std::string_view stored =
+        existing ? std::string_view(*existing) : std::string_view();
+    const std::string doc_title = ExplicitCommittedPageTitle(wc);
+    const std::string committed_url = wc->GetLastCommittedURL().spec();
+    const std::string_view candidate = ResolvePinnedSavedTitle({
+        .is_asleep = IsTabAsleep(wc),
+        .is_loading = wc->ShouldShowLoadingUI(),
+        .is_normal_page = IsNormalCommittedPage(wc),
+        .pinned_url = placement->pinned_url,
+        .committed_url = committed_url,
+        .document_title = doc_title,
+    });
+    const auto tracker_it = pin_sync_state_.find({pid, placement->pin_id});
+    const std::string_view confirmed =
+        tracker_it != pin_sync_state_.end()
+            ? std::string_view(tracker_it->second.confirmed_title)
+            : std::string_view();
+    const std::string_view pending =
+        tracker_it != pin_sync_state_.end()
+            ? std::string_view(tracker_it->second.pending_title)
+            : std::string_view();
+    if (ShouldWritePinnedSavedTitle(confirmed, pending, stored, candidate)) {
+      SchedulePinSync();
+    }
+  } else if (placement->essential_id.empty() &&
+             cached_favorites_profile_id_ == pid &&
+             folders_loaded_for_profile_) {
+    // Initial pin creation may have failed on a transient disk error; retry on
+    // the next real tab event now that no create is in flight.
     SchedulePinSync();
   }
 }
@@ -1679,7 +2026,8 @@ void ZanInvarSidebar::TellPinnedRow(const std::string& profile_id,
                                     content::WebContents* wc,
                                     bool active,
                                     base::DictValue& entry) const {
-  if (!active && IsTabAsleep(wc)) {
+  const bool asleep = IsTabAsleep(wc);
+  if (!active && asleep) {
     entry.Set("discarded", true);
   }
   const auto profile = tab_placements_by_profile_.find(profile_id);
@@ -1691,18 +2039,19 @@ void ZanInvarSidebar::TellPinnedRow(const std::string& profile_id,
     return;
   }
   const TabPlacement& placement = it->second;
-  const base::DictValue* drm = entry.FindDict("drm");
+  const auto* drm_helper = wc ? ZanDrmTabHelper::FromWebContents(wc) : nullptr;
   const bool in_drm_container =
-      drm && drm->FindBool("inContainer").value_or(false);
-  const std::string* entry_url =
-      in_drm_container ? entry.FindString("url") : nullptr;
-  const std::string* entry_title =
-      in_drm_container ? entry.FindString("title") : nullptr;
+      drm_helper && drm_helper->snapshot().in_container;
+  const std::string_view drm_url =
+      in_drm_container ? std::string_view(drm_helper->snapshot().url)
+                       : std::string_view();
+  const std::string_view drm_title =
+      in_drm_container ? std::string_view(drm_helper->snapshot().title)
+                       : std::string_view();
   const std::string wc_url = wc->GetVisibleURL().spec();
   const std::string wc_title = base::UTF16ToUTF8(wc->GetTitle());
   const DrmPinnedPageSource page_src = ResolveDrmPinnedPageSource(
-      in_drm_container, entry_url ? *entry_url : std::string_view(),
-      entry_title ? *entry_title : std::string_view(), wc_url, wc_title);
+      in_drm_container, drm_url, drm_title, wc_url, wc_title);
   const std::string url(page_src.url);
   // (asleep and to wake at its pin, the row already is the pin's)
   const bool to_pin = placement.reset_from_url == url;
@@ -1712,10 +2061,17 @@ void ZanInvarSidebar::TellPinnedRow(const std::string& profile_id,
   if (const base::DictValue* pin = FindPin(placement.pin_id)) {
     const std::string* name = pin->FindString("name");
     const std::string* title = pin->FindString("title");
+    const bool has_live_page_title =
+        !asleep && !to_pin &&
+        (in_drm_container
+             ? page_src.has_container_title
+             : (!ExplicitCommittedPageTitle(wc).empty() &&
+                wc->GetLastCommittedURL().spec() == placement.pinned_url));
     entry.Set("title", std::string(PinnedRowTitle(
                            name ? *name : std::string_view(),
                            title ? *title : std::string_view(), page_src.title,
-                           to_pin || url == placement.pinned_url)));
+                           to_pin || url == placement.pinned_url,
+                           has_live_page_title)));
     if (const int row = PinRowId(profile_id, placement.pin_id);
         held_back_rows_.contains(row)) {
       entry.Set("rowKey", row);
@@ -2033,6 +2389,11 @@ void ZanInvarSidebar::HandlePinEdit(TabStripModel* model,
     Reply(reply_surface_id, req_id, false, base::Value("tab_not_pinned"));
     return;
   }
+  const std::string active_pid = GetActiveProfileId();
+  const std::string pin_id = placement->pin_id;
+  bool replaced_pin = false;
+  std::string replaced_title;
+  uint64_t replace_write_gen = 0;
   base::DictValue fields;
   if (method == "renamePinnedTab") {
     // (an empty name gives the row back its page's title)
@@ -2053,18 +2414,41 @@ void ZanInvarSidebar::HandlePinEdit(TabStripModel* model,
       Reply(reply_surface_id, req_id, false, base::Value("nothing_to_replace"));
       return;
     }
+    const std::string doc_title = ExplicitCommittedPageTitle(wc);
+    const std::string committed_url = wc->GetLastCommittedURL().spec();
+    replaced_title = std::string(ResolvePinnedSavedTitle({
+        .is_asleep = IsTabAsleep(wc),
+        .is_loading = wc->ShouldShowLoadingUI(),
+        .is_normal_page = IsNormalCommittedPage(wc),
+        .pinned_url = url,
+        .committed_url = committed_url,
+        .document_title = doc_title,
+    }));
     placement->pinned_url = url;
+    replace_write_gen = ++next_pin_write_gen_;
+    pin_sync_state_[{active_pid, pin_id}].BeginReplace(replace_write_gen,
+                                                       replaced_title);
+    replaced_pin = true;
     fields.Set("url", url);
-    fields.Set("title", base::UTF16ToUTF8(wc->GetTitle()));
+    fields.Set("title", replaced_title);
     SaveSessionTab(wc);
   }
-  WritePin(placement->pin_id, std::move(fields),
+  WritePin(pin_id, std::move(fields),
            base::BindOnce(
                [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid,
-                  uint64_t gen, uint64_t rid, bool ok, uint64_t /*ver*/,
+                  uint64_t gen, uint64_t rid, std::string profile_id,
+                  std::string pid_pin, bool replaced, std::string title,
+                  uint64_t title_gen, bool ok, uint64_t /*ver*/,
                   std::string err, base::DictValue /*applied*/) {
                  if (!self) {
                    return;
+                 }
+                 if (replaced) {
+                   if (auto it =
+                           self->pin_sync_state_.find({profile_id, pid_pin});
+                       it != self->pin_sync_state_.end()) {
+                     it->second.FinishReplace(title_gen, ok, title);
+                   }
                  }
                  if (!ok) {
                    self->RefreshSharedStoreState();  // Back to what is kept.
@@ -2073,8 +2457,9 @@ void ZanInvarSidebar::HandlePinEdit(TabStripModel* model,
                                      ok ? base::Value(true)
                                         : base::Value(std::move(err)));
                },
-               weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_,
-               req_id));
+               weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id,
+               active_pid, pin_id, replaced_pin, std::move(replaced_title),
+               replace_write_gen));
   PushSnapshot();
 }
 
@@ -2226,6 +2611,24 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
       cached_archived_tabs_.clear();
       cached_pins_.clear();
       cached_tab_meta_by_url_.clear();
+    }
+    {
+      std::set<std::string> live_pin_ids;
+      for (const base::Value& item : cached_pins_) {
+        const base::DictValue* pin = item.GetIfDict();
+        if (const std::string* id = pin ? pin->FindString("id") : nullptr;
+            id && !id->empty()) {
+          live_pin_ids.insert(*id);
+        }
+      }
+      for (auto it = pin_sync_state_.begin(); it != pin_sync_state_.end();) {
+        if (it->first.first == profile_id && !it->second.creating &&
+            !live_pin_ids.contains(it->first.second)) {
+          it = pin_sync_state_.erase(it);
+        } else {
+          ++it;
+        }
+      }
     }
     BrowserWindowInterface* shown = GetActiveBrowser();
     if (auto* live =
@@ -11992,6 +12395,9 @@ void ZanInvarSidebar::SyncPinnedUrlForTab(TabStripModel* model, int index) {
                                         !it->second.reset_from_url.empty())) {
     it->second.pinned_url.clear();
     it->second.reset_from_url.clear();
+    if (!it->second.pin_id.empty()) {
+      pin_sync_state_.erase({pid, it->second.pin_id});
+    }
     SaveSessionTab(wc);
   }
 }
