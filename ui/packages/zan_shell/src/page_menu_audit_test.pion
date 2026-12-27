@@ -299,3 +299,40 @@ test "page menu audit: valid slot and invalid ancestors" {
  let bad=pm_parse("{\"epoch\":2,\"level\":1,\"path\":[0,0],\"items\":[{\"type\":\"submenu\",\"label\":\"Z\",\"id\":1,\"enabled\":false,\"items\":[{\"type\":\"command\",\"id\":4,\"label\":\"ok\"}]}]}")
  pm_check(bad.items.length()==0,"disabled parent")
 }
+
+test "page menu audit: Windows acrylic disabled, secondary, hover, and keycap contrast >= 4.5:1; macOS unchanged" {
+  with_zan_test_globals(fn() {
+    let tw = ui::Tester::tree(fn(_) { () }, w=1.0, h=1.0, platform=3, keys=3, theme=lg::ui_theme)
+    for dark in [false, true] {
+      let tint = zan_menu_acrylic_tint(dark)
+      let pri = zan_menu_ink(dark)
+      let sec = page_menu_secondary_ink(dark)
+      let off = page_menu_disabled_ink(dark)
+      let hover = page_menu_row_ground(dark, 1.0)
+      let cap_on_ground = if dark { 0x3A3A40D8L } else { 0xFAFAFCEDL }
+      let cap_off_ground = if dark { 0xFFFFFF0CL } else { 0x00000007L }
+      for under in [0x000000FFL, 0xFFFFFFFFL] {
+        let rest = lg::over(under, tint)
+        let lit = lg::over(rest, hover)
+        let cap_on_lit = lg::over(lit, cap_on_ground)
+        let cap_off_rest = lg::over(rest, cap_off_ground)
+        let tag = "dark=\{dark} under=\{under}"
+        debug_assert(ui::contrast_ratio(pri, rest) >= 4.5 && ui::contrast_ratio(pri, lit) >= 4.5, tag + " primary")
+        debug_assert(ui::contrast_ratio(sec, rest) >= 4.5 && ui::contrast_ratio(sec, lit) >= 4.5, tag + " secondary/chevron")
+        debug_assert(ui::contrast_ratio(sec, cap_on_lit) >= 4.5, tag + " enabled keycap 2-layer")
+        debug_assert(ui::contrast_ratio(off, rest) >= 4.5, tag + " disabled text")
+        debug_assert(ui::contrast_ratio(off, cap_off_rest) >= 4.5, tag + " disabled keycap 2-layer")
+      }
+    }
+    tw.dispose()
+
+    // macOS page menu inks and hover wash stay bit-for-bit unchanged.
+    let tm = ui::Tester::tree(fn(_) { () }, w=1.0, h=1.0, platform=0, keys=0, theme=lg::ui_theme)
+    for dark in [false, true] {
+      debug_assert(page_menu_disabled_ink(dark) == lg::alpha(lg::surface_for(dark).ink, if dark { 0.36 } else { 0.38 }), "macOS disabled unchanged")
+      debug_assert(page_menu_secondary_ink(dark) == (if dark { 0xD1D1D6FFL } else { 0x48484DFFL }), "macOS secondary unchanged")
+      debug_assert(page_menu_row_ground(dark, 1.0) == lg::alpha(lg::surface_for(dark).ink, if dark { 0.12 } else { 0.09 }), "macOS hover unchanged")
+    }
+    tm.dispose()
+  })
+}

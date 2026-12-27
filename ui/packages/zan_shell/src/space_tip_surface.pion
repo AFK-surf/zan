@@ -112,6 +112,17 @@ pub fn space_tip_surface_ground(backed : Bool, dark : Bool) -> Int64 {
   }
 }
 
+///| Secondary ink for Space tooltip keycaps and Profile pill: tightened on Windows backed acrylic so
+///| two-layer composites (`acrylic_tint` + `shell_wash` / `shell_wash_strong`) keep >= 4.5:1 contrast
+///| over pure black (light) and pure white (dark), while leaving macOS and solid tooltips unchanged.
+pub fn space_tip_surface_secondary_ink(backed : Bool, dark : Bool) -> Int64 {
+  if backed && ui::platform() == 3 {
+    if dark { 0xEBEBEFFFL } else { 0x2C2C30FFL }
+  } else {
+    lg::surface_for(dark).ink_secondary
+  }
+}
+
 ///| How long the tip takes to come in, and how soon after one closed the next stands at once
 ///| (`headless::TooltipGroup`'s own warm-up: from one Space's icon to the next, no fade between).
 let space_tip_in_ms : Double = 150.0
@@ -213,6 +224,7 @@ pub fn build_space_tip_surface(
           room,
           dark,
           ground_by=Some(fn() { space_tip_surface_ground(backed.get(), dark()) }),
+          secondary_ink_by=Some(fn() { space_tip_surface_secondary_ink(backed.get(), dark()) }),
           on_card=Some(fn(card : view::View) -> Unit {
             if uses_native_backdrop {
               zan_menu_follow_backdrop(

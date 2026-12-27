@@ -604,6 +604,31 @@ fn page_menu_icon_cell(
   })
 }
 
+fn page_menu_row_ground(dark : Bool, t : Double) -> Int64 {
+  if t <= 0.001 { return 0L }
+  if zan_menu_is_win() {
+    zan_menu_row_ground(None, dark, t)
+  } else {
+    lg::alpha(lg::surface_for(dark).ink, (if dark { 0.12 } else { 0.09 }) * t)
+  }
+}
+
+fn page_menu_disabled_ink(dark : Bool) -> Int64 {
+  if zan_menu_is_win() {
+    zan_menu_off_ink(dark)
+  } else {
+    lg::alpha(lg::surface_for(dark).ink, if dark { 0.36 } else { 0.38 })
+  }
+}
+
+fn page_menu_secondary_ink(dark : Bool) -> Int64 {
+  if zan_menu_is_win() {
+    zan_menu_key_ink(None, dark)
+  } else {
+    if dark { 0xD1D1D6FFL } else { 0x48484DFFL }
+  }
+}
+
 /// One row, compact system-style (24pt tall, 8pt concentric corner inside the 12pt glass card). The
 /// icon, the accelerator and the chevron keep their width; the words take what is left and are cut short.
 fn page_menu_row(
@@ -635,28 +660,19 @@ fn page_menu_row(
     .padding((CTX_ROW_PAD_X, 0.0, CTX_ROW_PAD_X, 0.0))
     .gap(CTX_ROW_ICON_GAP)
     .rigid()
-    .ground(view::Live::By(fn() {
-      let t = hover_t()
-      if t <= 0.001 { return 0L }
-      let d = dark()
-      lg::alpha(lg::surface_for(d).ink, (if d { 0.12 } else { 0.09 }) * t)
-    }))
+    .ground(view::Live::By(fn() { page_menu_row_ground(dark(), hover_t()) }))
     shell_ui::shell_link_concentric(b, CTX_CARD_R, PAGE_MENU_PAD)
     let role = if it.kind == Submenu { view::Role::MenuItem } else { view::Role::Button }
     let _ = b.says(Some(view::said(role, label=it.label, disabled=!it.enabled)))
     if takes {
       let _ = b.on_pointer_moved(on_moved).on_press(on_press)
     }
-    let disabled_ink = fn() -> Int64 {
-      let d = dark()
-      lg::alpha(lg::surface_for(d).ink, if d { 0.36 } else { 0.38 })
-    }
+    let disabled_ink = fn() -> Int64 { page_menu_disabled_ink(dark()) }
     let ink = fn() -> Int64 {
       if it.enabled { zan_menu_ink(dark()) } else { disabled_ink() }
     }
     let ink2 = fn() -> Int64 {
-      let d = dark()
-      if it.enabled { if d { 0xD1D1D6FFL } else { 0x48484DFFL } } else { disabled_ink() }
+      if it.enabled { page_menu_secondary_ink(dark()) } else { disabled_ink() }
     }
     if icons {
       let icon = if (it.kind == Check || it.kind == Radio) && it.checked { shell_ui::ICON_CHECK } else { it.icon }

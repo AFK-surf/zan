@@ -208,7 +208,7 @@ pub fn build_context_menu_surface(
           .on_press(fn() -> Unit { () })
           .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
           if cascade is Some((cas, _, _)) { cas.main_card(card) }
-          // (in the host's popup, a window of its own: on Windows the system's acrylic, elsewhere opaque; menu_card_surface.pion)
+          // (in the host's popup, a window of its own: on Windows the system's acrylic, on macOS native Liquid Glass, elsewhere opaque; menu_card_surface.pion)
           zan_menu_card_surface(card, fn() { lg::is_dark_in(card) }, own_window~, shadow_room=shadow_pad)
           // (one reader of the Space for every row: their washes, dividers and shortcuts take its color)
           zan_menu_hue_ctx.provide_by(card, fn() { zan_menu_hue(store) })

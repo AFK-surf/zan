@@ -108,17 +108,33 @@ test "space_tip surface: Windows Acrylic tint and opaque fallback when host refu
 
     sig.set(st_parse(st_tip_json(dark=false)))
     t.run_for(250.0)
-    debug_assert(st_card_ground(t) == 0xF9F9F9EDL, "Windows light acrylic tint, got \{st_card_ground(t)}")
+    debug_assert(st_card_ground(t) == zan_menu_acrylic_tint(false), "Windows light acrylic tint, got \{st_card_ground(t)}")
 
     sig.set(st_parse(st_tip_json(dark=true, key="sp-win-dark")))
     t.run_for(250.0)
-    debug_assert(st_card_ground(t) == 0x1F1F1FE6L, "Windows dark acrylic tint, got \{st_card_ground(t)}")
+    debug_assert(st_card_ground(t) == zan_menu_acrylic_tint(true), "Windows dark acrylic tint, got \{st_card_ground(t)}")
 
     // Host refuses backdrop -> falls back to opaque space_tip_ground.
     allow.v = false
     sig.set(st_parse(st_tip_json(dark=false, key="sp-win-refused")))
     t.run_for(250.0)
     debug_assert(st_card_ground(t) == shell_ui::space_tip_ground(false), "refused backdrop falls back to opaque light ground")
+
+    // Two-layer composite contrast: Name, keycap (over shell_wash_strong), and Profile pill (over shell_wash)
+    // must all hold >= 4.5:1 on Windows backed acrylic over both pure black and pure white.
+    for dark in [false, true] {
+      let tint = space_tip_surface_ground(true, dark)
+      let name_ink = lg::surface_for(dark).ink
+      let sec_ink = space_tip_surface_secondary_ink(true, dark)
+      for under in [0x000000FFL, 0xFFFFFFFFL] {
+        let card_bg = lg::over(under, tint)
+        let cap_bg = lg::over(card_bg, shell_ui::shell_wash_strong(dark))
+        let pill_bg = lg::over(card_bg, shell_ui::shell_wash(dark))
+        debug_assert(ui::contrast_ratio(name_ink, card_bg) >= 4.5, "dark=\{dark} under=\{under}: name contrast \{ui::contrast_ratio(name_ink, card_bg)}")
+        debug_assert(ui::contrast_ratio(sec_ink, cap_bg) >= 4.5, "dark=\{dark} under=\{under}: keycap 2-layer contrast \{ui::contrast_ratio(sec_ink, cap_bg)}")
+        debug_assert(ui::contrast_ratio(sec_ink, pill_bg) >= 4.5, "dark=\{dark} under=\{under}: profile pill 2-layer contrast \{ui::contrast_ratio(sec_ink, pill_bg)}")
+      }
+    }
 
     t.dispose()
   })
@@ -203,7 +219,7 @@ test "space_tip surface: Windows fades the card on its solid ground, the acrylic
     t.frame(ms=8.0)
     debug_assert(laid.v == 0 && st_card_alpha(t) <= 0.08, "25ms in: \{laid.v} acrylic, card \{st_card_alpha(t)}")
     t.run_for(250.0)
-    debug_assert(laid.v == 1 && st_card_alpha(t) == 1.0 && st_card_ground(t) == 0xF9F9F9EDL, "there: \{laid.v} acrylic, card \{st_card_alpha(t)}")
+    debug_assert(laid.v == 1 && st_card_alpha(t) == 1.0 && st_card_ground(t) == zan_menu_acrylic_tint(false), "there: \{laid.v} acrylic, card \{st_card_alpha(t)}")
     t.dispose()
   })
 }

@@ -15,11 +15,12 @@ import "signals"
 import "ui"
 import "view"
 
-/// The tint over the acrylic under a Windows menu card (Windows 11's own menus: a near-white or near-black wash over
-/// the blurred page). Only as clear as keeps every ink of the menus (the secondary words, a Space's shortcuts, the
-/// danger red, lit or at rest) at 4.5:1 whatever the page under it is: over black (light) or white (dark).
+/// The tint over the acrylic under a Windows menu card (Windows 11 Fluent 2 `AcrylicBackgroundFillColorDefault`:
+/// 78.4% light `#FCFCFC` / 80.0% dark `#1C1C1E` wash over the blurred page). Transparent enough for colorful page
+/// backdrop to show through like native Win11 system menus while keeping every menu ink (primary, secondary,
+/// Space shortcuts, disabled rows, danger red) at >= 4.5:1 both at rest and hovered over pure black or pure white.
 fn zan_menu_acrylic_tint(dark : Bool) -> Int64 {
-  if dark { 0x1F1F1FE6L } else { 0xF9F9F9EDL }
+  if dark { 0x1C1C1ECCL } else { 0xFCFCFCC8L }
 }
 
 /// The tint over the system glass under a macOS menu card: zero tint in both light and dark modes so the
