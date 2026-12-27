@@ -288,6 +288,17 @@ class SyncScheduler {
     return true;
   }
 
+  // Cancels an in-flight sync (e.g. scope disabled before the worker ran)
+  // without mutating failure counters or backoff; restores in-flight dirty
+  // flags so remaining enabled scopes still flush.
+  bool CancelInFlightSync(uint64_t epoch) {
+    if (!in_flight_ || epoch == 0 || epoch != in_flight_epoch_) return false;
+    in_flight_ = false;
+    in_flight_epoch_ = 0;
+    RestoreAllInFlightDirty();
+    return true;
+  }
+
   // Enters `paused_reauth` and preserves pending dirty changes so edits made
   // before or during reauth are not lost once re-authenticated.
   void OnAuthExpired() {

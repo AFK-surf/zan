@@ -394,6 +394,8 @@ source_set("zan") {
     "zan_sync_bridge.h",
     "zan_sync_coordinator.cc",
     "zan_sync_coordinator.h",
+    "zan_sync_data.cc",
+    "zan_sync_data.h",
     "zan_sync_policy.h",
     "zan_sync_scheduler.h",
     "zan_updater_bridge.cc",

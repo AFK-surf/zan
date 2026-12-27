@@ -43,6 +43,7 @@ struct SyncStatusInfo {
   int64_t last_sync_ms = 0;
   int64_t next_retry_ms = 0;
   int consecutive_failures = 0;
+  bool last_error_offline = false;
   std::string device_id;
   bool pending_changes = false;
   std::vector<std::string> synced_scopes;
@@ -785,6 +786,12 @@ inline SyncStatusInfo ParseSyncStatusJson(std::string_view json,
       int64_t cf = 0;
       if (!sync_policy_detail::ParseNonNegInt64OrSkip(sc, &cf, 1)) return false;
       info.consecutive_failures = cf > 1000000 ? 1000000 : static_cast<int>(cf);
+      return true;
+    }
+    if (key == "last_error_offline") {
+      bool b = false;
+      if (!sc.ParseBool(&b)) return false;
+      info.last_error_offline = b;
       return true;
     }
     if (key == "pending_changes") {

@@ -387,6 +387,45 @@ void TestStatusJsonParsing() {
     Check(st.consecutive_failures == 0, "mistyped consecutive_failures defaults to 0");
   }
 
+  // last_error_offline: missing defaults to false, bool parsed, explicit
+  // null or wrong type strictly rejected (fail-closed).
+  {
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(
+        R"({"state":"error","message":"Network down"})", true, true);
+    Check(st.state == "error" && !st.last_error_offline,
+          "missing last_error_offline defaults to false");
+  }
+  {
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(
+        R"({"state":"error","last_error_offline":true,"message":"Offline"})",
+        true, true);
+    Check(st.state == "error" && st.last_error_offline &&
+              st.message == "Offline",
+          "last_error_offline=true parsed");
+  }
+  {
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(
+        R"({"state":"error","last_error_offline":false,"message":"Server 500"})",
+        true, true);
+    Check(st.state == "error" && !st.last_error_offline &&
+              st.message == "Server 500",
+          "last_error_offline=false parsed");
+  }
+  for (const char* bad_json : {
+           R"({"state":"error","last_error_offline":null,"message":"x"})",
+           R"({"state":"error","last_error_offline":"true","message":"x"})",
+           R"({"state":"error","last_error_offline":1,"message":"x"})",
+           R"({"state":"error","last_error_offline":[],"message":"x"})",
+           R"({"state":"error","last_error_offline":{},"message":"x"})",
+       }) {
+    const zan::SyncStatusInfo st =
+        zan::ParseSyncStatusJson(bad_json, true, true);
+    Check(st.state == "error" && !st.last_error_offline &&
+              st.message ==
+                  "Sync status could not be read — will try again later.",
+          "mistyped or null last_error_offline strictly rejected");
+  }
+
   // Lone high and lone low UTF-16 surrogates are replaced with U+FFFD.
   {
     const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(

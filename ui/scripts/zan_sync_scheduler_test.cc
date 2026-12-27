@@ -299,6 +299,27 @@ void TestBackoffOfflineReauthAndEpochGuard() {
           "backward clock jump triggers immediate stale pull on Other Devices");
   }
 
+  // CancelInFlightSync: clears in_flight_ and restores dirty edits without
+  // mutating failure counters or backoff; rejects wrong/zero epochs.
+  {
+    zan::SyncScheduler cs;
+    cs.OnSessionActivated(100000, /*schedule_startup_pull=*/false);
+    cs.MarkDirty(zan::SyncDirtyKind::kStructural, 100000);
+    const uint64_t ep = cs.OnSyncStarted();
+    Check(ep != 0 && cs.is_in_flight(), "CancelInFlightSync: sync started");
+    Check(!cs.CancelInFlightSync(0), "CancelInFlightSync rejects epoch 0");
+    Check(!cs.CancelInFlightSync(ep + 1),
+          "CancelInFlightSync rejects mismatched epoch");
+    Check(cs.is_in_flight(), "still in_flight after rejected cancel");
+    Check(cs.CancelInFlightSync(ep), "CancelInFlightSync accepts active epoch");
+    Check(!cs.is_in_flight() && cs.consecutive_failures() == 0,
+          "CancelInFlightSync clears in_flight without incrementing failures");
+    Check(cs.ShouldFlushOnShutdown(),
+          "CancelInFlightSync restores in-flight dirty edits");
+    Check(cs.OnSyncStarted() != 0,
+          "new sync can start cleanly after CancelInFlightSync");
+  }
+
   // Re-login resets failures & resumes.
   s.OnSessionActivated(910000);
   Check(!s.is_paused_reauth() && s.consecutive_failures() == 0,
