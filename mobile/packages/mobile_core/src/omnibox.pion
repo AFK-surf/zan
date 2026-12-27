@@ -67,8 +67,19 @@ pub fn SearchEngine::search_url(self : SearchEngine, query : String) -> String {
 }
 
 #derive(Eq)
-pub enum OmniboxTarget { Url(String); Search(String, String) }
-pub fn OmniboxTarget::url(self : OmniboxTarget) -> String { match self { Url(u) => u; Search(u, _) => u } }
+pub enum OmniboxTarget {
+  Url(String)
+  Search(String, String)
+  InvalidUrl(String)
+}
+
+pub fn OmniboxTarget::url(self : OmniboxTarget) -> String {
+  match self {
+    Url(u) => u
+    Search(u, _) => u
+    InvalidUrl(_) => ""
+  }
+}
 
 fn omni_has_forbidden_url_char(s : String) -> Bool {
   for i in 0..<s.length() {
@@ -101,6 +112,7 @@ fn omni_is_ipv4(host : String) -> Bool {
   if parts.length() != 4 { return false }
   for p in parts {
     if p.length() == 0 || p.length() > 3 { return false }
+    if p.length() > 1 && p.code_unit_at(0).to_int() == 0x30 { return false }
     for i in 0..<p.length() { let c = p.code_unit_at(i).to_int(); if c < 0x30 || c > 0x39 { return false } }
     match p.to_int() { Some(n) if n >= 0 && n <= 255 => (); _ => return false }
   }
@@ -162,11 +174,29 @@ fn omni_is_domain(host : String) -> Bool {
   true
 }
 
+fn omni_is_all_digits(s : String) -> Bool {
+  if s.length() == 0 { return false }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i).to_int()
+    if c < 0x30 || c > 0x39 { return false }
+  }
+  true
+}
+
+fn omni_is_all_numeric_multi_label(host : String) -> Bool {
+  let parts = host.split(".")
+  if parts.length() < 2 { return false }
+  for p in parts { if !omni_is_all_digits(p) { return false } }
+  true
+}
+
 fn omni_valid_explicit_host(raw_host : String) -> Bool {
   if raw_host == "" || raw_host.starts_with(".") { return false }
-  if omni_is_ipv4(raw_host) || omni_is_ipv6_bracket(raw_host) { return true }
+  if omni_is_ipv6_bracket(raw_host) { return true }
   let host = if raw_host.ends_with(".") { raw_host.slice(0, raw_host.length() - 1) } else { raw_host }
   if host == "" || host.length() > 253 || host.ends_with(".") { return false }
+  if omni_is_ipv4(host) { return true }
+  if omni_is_all_numeric_multi_label(host) { return false }
   for l in host.split(".") { if !omni_is_dns_label(l) { return false } }
   true
 }
@@ -192,15 +222,17 @@ fn omni_split_host_port(s : String) -> Option[(String, Option[Int])] {
 
 pub fn resolve_input(input : String, engine~ : SearchEngine = SearchEngine::Google) -> OmniboxTarget {
   let trimmed = input.trim()
-  if trimmed == "" || omni_has_forbidden_url_char(trimmed) { return OmniboxTarget::Search(engine.search_url(trimmed), trimmed) }
+  if trimmed == "" { return OmniboxTarget::Search(engine.search_url(trimmed), trimmed) }
   let lower = omni_to_lower(trimmed)
   if lower.starts_with("https://") || lower.starts_with("http://") {
+    if omni_has_forbidden_url_char(trimmed) { return OmniboxTarget::InvalidUrl("Enter a valid web address.") }
     let rest = if lower.starts_with("https://") { lower.slice(8, lower.length()) } else { lower.slice(7, lower.length()) }
     return match omni_split_host_port(rest) {
       Some((host, _)) if omni_valid_explicit_host(host) => OmniboxTarget::Url(trimmed)
-      _ => OmniboxTarget::Search(engine.search_url(trimmed), trimmed)
+      _ => OmniboxTarget::InvalidUrl("Enter a valid web address.")
     }
   }
+  if omni_has_forbidden_url_char(trimmed) { return OmniboxTarget::Search(engine.search_url(trimmed), trimmed) }
   match omni_split_host_port(lower) {
     Some((host, _)) => {
       if host == "localhost" || omni_is_ipv4(host) || omni_is_ipv6_bracket(host) { return OmniboxTarget::Url("http://" + trimmed) }

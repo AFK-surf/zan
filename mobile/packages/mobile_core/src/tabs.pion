@@ -175,10 +175,33 @@ pub fn TabManager::select_tab(self : TabManager, id : String, now_ms : Int64) ->
   false
 }
 
-pub fn TabManager::update_tab_nav(self : TabManager, id : String, url : String, title : String, can_go_back : Bool, now_ms : Int64) -> Bool {
+///| Updates passive page metadata (URL/title/back state) without refreshing `last_active_ms`.
+pub fn TabManager::update_tab_nav(self : TabManager, id : String, url : String, title : String, can_go_back : Bool) -> Bool {
   for list in [self.tabs, self.incognito_tabs] {
     if tabs_find_idx(list, id) is Some(i) {
-      list[i] = MobileTab::{ ..list[i], url, title, can_go_back, last_active_ms: now_ms }
+      list[i] = MobileTab::{ ..list[i], url, title, can_go_back }
+      return true
+    }
+  }
+  false
+}
+
+///| Refreshes `last_active_ms` on an explicit user action (such as submitting navigation or retrying).
+pub fn TabManager::touch_tab(self : TabManager, id : String, now_ms : Int64) -> Bool {
+  for list in [self.tabs, self.incognito_tabs] {
+    if tabs_find_idx(list, id) is Some(i) {
+      list[i] = MobileTab::{ ..list[i], last_active_ms: now_ms }
+      return true
+    }
+  }
+  false
+}
+
+///| Clears `can_go_back` (e.g. when a tab's backing renderer exits or has no live slot) without altering URL, title, or `last_active_ms`.
+pub fn TabManager::clear_can_go_back(self : TabManager, id : String) -> Bool {
+  for list in [self.tabs, self.incognito_tabs] {
+    if tabs_find_idx(list, id) is Some(i) {
+      if list[i].can_go_back { list[i] = MobileTab::{ ..list[i], can_go_back: false } }
       return true
     }
   }

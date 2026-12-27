@@ -57,10 +57,10 @@ test "auto_archive deterministically archives stale normal tabs and undo_archive
 test "swipe_right goes back when history exists, otherwise archives normal or closes incognito" {
   let tm = TabManager::new()
   let t1 = tm.open_tab("https://example.com/a", "A", 1000L)
-  debug_assert(tm.update_tab_nav(t1.id, "https://example.com/b", "B", true, 2000L), "nav updated")
+  debug_assert(tm.update_tab_nav(t1.id, "https://example.com/b", "B", true), "nav updated")
   debug_assert(tm.swipe_right(t1.id, 3000L) == SwipeRightOutcome::GoBack, "goes back when can_go_back")
 
-  debug_assert(tm.update_tab_nav(t1.id, "https://example.com/a", "A", false, 4000L), "back to root")
+  debug_assert(tm.update_tab_nav(t1.id, "https://example.com/a", "A", false), "back to root")
   debug_assert(tm.swipe_right(t1.id, 5000L) == SwipeRightOutcome::Archived(t1.id), "archives normal tab at root")
   debug_assert(tm.tabs.length() == 0 && tm.archived_tabs.length() == 1, "moved to archived")
 
@@ -92,6 +92,42 @@ test "from_snapshot_json rejects incog- prefixed IDs so incognito nav never writ
   debug_assert(restored.archived_tabs.length() == 0, "incog-2 dropped from archived tabs")
   let snap_before = restored.snapshot_json()
   let p = restored.open_tab("https://secret.example.com/1", "Secret 1", 300L, incognito=true)
-  debug_assert(restored.update_tab_nav(p.id, "https://secret.example.com/2", "Secret 2", true, 400L), "incognito nav")
+  debug_assert(restored.update_tab_nav(p.id, "https://secret.example.com/2", "Secret 2", true), "incognito nav")
   debug_assert(restored.snapshot_json() == snap_before, "normal snapshot byte-identical after incognito nav")
+}
+
+test "passive nav updates do not refresh archive clock, 24h boundary is exact, and restored selection behaves consistently" {
+  let tm = TabManager::new()
+  let t1 = tm.open_tab("https://example.com/1", "One", 1000L)
+  let t2 = tm.open_tab("https://example.com/2", "Two", 2000L)
+  debug_assert(tm.select_tab(t1.id, 3000L), "select t1 at 3000ms")
+
+  // Passive title/URL update on background tab t2 does NOT extend its last_active_ms (2000L).
+  debug_assert(tm.update_tab_nav(t2.id, "https://example.com/2#ping", "Two (1 unread)", false), "passive nav update")
+  debug_assert(tm.tabs[1].last_active_ms == 2000L, "passive update must preserve last_active_ms")
+
+  // 1ms before 24h boundary for t2: nothing archived.
+  debug_assert(tm.auto_archive(2000L + 86400000L - 1L).length() == 0, "kept 1ms before 24h")
+  // Snapshot & restore before boundary preserves selected tab and last_active_ms identically.
+  let restored = match TabManager::from_snapshot_json(tm.snapshot_json()) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored.active_tab_id == Some(t1.id), "restored active tab is t1")
+  debug_assert(restored.auto_archive(2000L + 86400000L - 1L).length() == 0, "restored kept 1ms before 24h")
+
+  // At exact 24h for t2 (still 1000ms before 24h for t1): only t2 archived; active tab remains t1.
+  let arch1 = restored.auto_archive(2000L + 86400000L)
+  debug_assert(arch1.length() == 1 && arch1[0] == t2.id, "t2 archived at exact 24h despite passive title updates")
+  debug_assert(restored.active_tab_id == Some(t1.id), "active tab t1 remains selected")
+
+  // Explicit user touch_tab refreshes t1's last_active_ms so it survives 3000L + 86400000L.
+  debug_assert(restored.touch_tab(t1.id, 50000000L), "explicit touch refreshes t1")
+  debug_assert(restored.update_tab_nav(t1.id, "https://example.com/1b", "One B", true), "set can_go_back")
+  debug_assert(restored.clear_can_go_back(t1.id), "clear_can_go_back succeeds")
+  debug_assert(!restored.tabs[0].can_go_back && restored.tabs[0].url == "https://example.com/1b" && restored.tabs[0].title == "One B" && restored.tabs[0].last_active_ms == 50000000L, "clear_can_go_back preserves url/title/last_active_ms")
+  debug_assert(restored.auto_archive(3000L + 86400000L).length() == 0, "touched t1 survives original 24h deadline")
+  let arch2 = restored.auto_archive(50000000L + 86400000L)
+  debug_assert(arch2.length() == 1 && arch2[0] == t1.id, "touched t1 archives at new 24h deadline")
+  debug_assert(restored.active_tab_id == None, "no active tab after all archived")
 }

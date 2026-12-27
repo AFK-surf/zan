@@ -13,8 +13,15 @@ struct BrowserSlot {
   tab_id : String
   view : ui::NativeView
   persistent : Bool
+  committed : signals::Ref[Bool]
   dead : signals::Ref[Bool]
   stop : () -> Unit
+}
+
+struct TabError {
+  tab_id : String
+  message : String
+  retry_url : String
 }
 
 ///| Reactive state container for the Zan Mobile walking skeleton.
@@ -27,7 +34,9 @@ pub struct MobileAppState {
   priv incog_field_gen : signals::Signal[Int]
   priv clock : () -> Int64
   priv slots : Array[BrowserSlot]
-  priv tab_errors : Array[(String, String)]
+  priv incog_partitions : Array[String]
+  priv tab_errors : Array[TabError]
+  priv input_error_msg : signals::Ref[String]
 }
 
 pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_int64() }) -> MobileAppState {
@@ -40,7 +49,9 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     incog_field_gen: signals::signal(1),
     clock,
     slots: [],
+    incog_partitions: [],
     tab_errors: [],
+    input_error_msg: signals::ref_new(""),
   }
 }
 
@@ -53,41 +64,80 @@ fn MobileAppState::find_slot(self : MobileAppState, id : String) -> Option[Brows
   None
 }
 
-fn MobileAppState::set_tab_error(self : MobileAppState, id : String, err : String) -> Unit {
-  let kept : Array[(String, String)] = []
-  let mut changed = false
-  let mut found = false
-  for pair in self.tab_errors {
-    if pair.0 == id {
-      found = true
-      if err == "" { changed = true } else {
-        if pair.1 != err { changed = true }
-        kept.push((id, err))
-      }
-    } else {
-      kept.push(pair)
-    }
-  }
-  if !found && err != "" { kept.push((id, err)); changed = true }
-  if changed {
-    self.tab_errors.clear()
-    for p in kept { self.tab_errors.push(p) }
+fn MobileAppState::set_input_error(self : MobileAppState, msg : String) -> Unit {
+  if self.input_error_msg.v != msg {
+    self.input_error_msg.v = msg
     self.bump()
   }
 }
 
+pub fn MobileAppState::input_error(self : MobileAppState) -> String {
+  let _ = self.rev.get()
+  self.input_error_msg.v
+}
+
+fn MobileAppState::set_tab_error(self : MobileAppState, id : String, err : String, retry_url~ : String = "") -> Unit {
+  let kept : Array[TabError] = []
+  let mut changed = false
+  let mut found = false
+  for entry in self.tab_errors {
+    if entry.tab_id == id {
+      found = true
+      if err == "" {
+        changed = true
+      } else {
+        if entry.message != err || entry.retry_url != retry_url { changed = true }
+        kept.push(TabError::{ tab_id: id, message: err, retry_url })
+      }
+    } else {
+      kept.push(entry)
+    }
+  }
+  if !found && err != "" {
+    kept.push(TabError::{ tab_id: id, message: err, retry_url })
+    changed = true
+  }
+  if changed {
+    self.tab_errors.clear()
+    for e in kept { self.tab_errors.push(e) }
+    self.bump()
+  }
+}
+
+fn MobileAppState::tab_error_msg(self : MobileAppState, id : String) -> String {
+  for entry in self.tab_errors { if entry.tab_id == id { return entry.message } }
+  ""
+}
+
 pub fn MobileAppState::error_for(self : MobileAppState, id : String) -> String {
   let _ = self.rev.get()
-  for pair in self.tab_errors { if pair.0 == id { return pair.1 } }
+  self.tab_error_msg(id)
+}
+
+fn MobileAppState::retry_url_for(self : MobileAppState, id : String) -> String {
+  for entry in self.tab_errors { if entry.tab_id == id { return entry.retry_url } }
   ""
+}
+
+fn MobileAppState::slot_reusable(self : MobileAppState, slot : BrowserSlot) -> Bool {
+  if !slot.view.here() || slot.dead.v { return false }
+  if !slot.committed.v && slot.view.page_at().0 == "" && self.tab_error_msg(slot.tab_id) != "" {
+    return false
+  }
+  true
+}
+
+fn MobileAppState::forget_incog_partition(self : MobileAppState, id : String) -> Unit {
+  let kept : Array[String] = []
+  for tid in self.incog_partitions { if tid != id { kept.push(tid) } }
+  self.incog_partitions.clear()
+  for tid in kept { self.incog_partitions.push(tid) }
 }
 
 fn MobileAppState::close_slot(self : MobileAppState, id : String, drop_incognito~ : Bool = false) -> Unit {
   let kept : Array[BrowserSlot] = []
-  let mut was_incog = false
   for s in self.slots {
     if s.tab_id == id {
-      if !s.persistent { was_incog = true }
       (s.stop)()
       s.view.close()
     } else {
@@ -97,7 +147,10 @@ fn MobileAppState::close_slot(self : MobileAppState, id : String, drop_incognito
   self.slots.clear()
   for s in kept { self.slots.push(s) }
   self.set_tab_error(id, "")
-  if drop_incognito || was_incog { ui::browser_drop_partition(app_incog_partition(id)) }
+  if drop_incognito {
+    self.forget_incog_partition(id)
+    ui::browser_drop_partition(app_incog_partition(id))
+  }
 }
 
 fn MobileAppState::clear_incognito_field(self : MobileAppState) -> Unit {
@@ -108,18 +161,22 @@ fn MobileAppState::clear_incognito_field(self : MobileAppState) -> Unit {
 }
 
 fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : String, incognito : Bool) -> Option[ui::NativeView] {
+  let had_partition = self.incog_partitions.contains(tab_id)
   self.close_slot(tab_id)
   let persistent = !incognito
   let partition = if incognito { app_incog_partition(tab_id) } else { "zan-default" }
   let nv = ui::NativeView::browser(url, partition=partition, persistent=persistent)
   let init_err = nv.page_error()
   if !nv.here() || init_err != "" {
-    self.set_tab_error(tab_id, if init_err != "" { init_err } else { "Could not open page." })
+    self.set_tab_error(tab_id, if init_err != "" { init_err } else { "Could not open page." }, retry_url=url)
     nv.close()
-    if incognito { ui::browser_drop_partition(partition) }
+    if incognito && !had_partition { ui::browser_drop_partition(partition) }
+    let _ = self.manager.v.clear_can_go_back(tab_id)
     return None
   }
+  if incognito && !had_partition { self.incog_partitions.push(tab_id) }
   self.set_tab_error(tab_id, "")
+  let committed = signals::ref_new(false)
   let dead = signals::ref_new(false)
   let last_u = signals::ref_new("")
   let last_t = signals::ref_new("")
@@ -127,25 +184,31 @@ fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : Str
   let stop = signals::effect(fn() {
     let (u, back, _fwd, _loading, title) = nv.page_at()
     let err = nv.page_error()
+    let err_url = nv.page_error_url()
     let kind = nv.page_error_kind()
-    if kind == hostapi::BrowserErrorKind::RendererExited { dead.v = true }
-    if err != "" {
-      self.set_tab_error(tab_id, err)
-      return
-    }
     if u != "" {
-      self.set_tab_error(tab_id, "")
+      committed.v = true
       let next_t = if title != "" { title } else { u }
       if u != last_u.v || next_t != last_t.v || back != last_b.v {
         last_u.v = u
         last_t.v = next_t
         last_b.v = back
-        let _ = self.manager.v.update_tab_nav(tab_id, u, next_t, back, self.now())
+        let _ = self.manager.v.update_tab_nav(tab_id, u, next_t, back)
         self.bump()
       }
     }
+    if kind == hostapi::BrowserErrorKind::RendererExited {
+      dead.v = true
+      let _ = self.manager.v.clear_can_go_back(tab_id)
+    }
+    if err != "" {
+      let retry = if err_url != "" { err_url } else if u != "" { u } else { url }
+      self.set_tab_error(tab_id, err, retry_url=retry)
+    } else if u != "" {
+      self.set_tab_error(tab_id, "")
+    }
   })
-  self.slots.push(BrowserSlot::{ tab_id, view: nv, persistent, dead, stop })
+  self.slots.push(BrowserSlot::{ tab_id, view: nv, persistent, committed, dead, stop })
   Some(nv)
 }
 
@@ -160,6 +223,13 @@ pub fn MobileAppState::dispose(self : MobileAppState) -> Unit {
     }
   }
   self.slots.clear()
+  for tid in self.incog_partitions {
+    if !dropped.contains(tid) {
+      dropped.push(tid)
+      ui::browser_drop_partition(app_incog_partition(tid))
+    }
+  }
+  self.incog_partitions.clear()
   for t in self.manager.v.incognito_tabs {
     if !dropped.contains(t.id) {
       dropped.push(t.id)
@@ -168,6 +238,7 @@ pub fn MobileAppState::dispose(self : MobileAppState) -> Unit {
   }
   self.manager.v.incognito_tabs.clear()
   self.tab_errors.clear()
+  self.input_error_msg.v = ""
   self.clear_incognito_field()
 }
 
@@ -198,8 +269,28 @@ fn MobileAppState::active_stage_key(self : MobileAppState) -> String {
   }
 }
 
+fn MobileAppState::active_banner_key(self : MobileAppState) -> String {
+  let _ = self.rev.get()
+  if self.input_error_msg.v != "" { return "input" }
+  match self.manager.v.active_tab_id {
+    Some(id) if self.find_slot(id) is Some(_) => {
+      for entry in self.tab_errors { if entry.tab_id == id && entry.message != "" { return id } }
+      ""
+    }
+    _ => ""
+  }
+}
+
+fn MobileAppState::find_any_tab(self : MobileAppState, id : String) -> Option[mobile_core::MobileTab] {
+  for list in [self.manager.v.tabs, self.manager.v.incognito_tabs] {
+    for t in list { if t.id == id { return Some(t) } }
+  }
+  None
+}
+
 pub fn MobileAppState::open_url(self : MobileAppState, url : String, title~ : String = "", incognito? : Bool) -> mobile_core::MobileTab {
   let was_incog = self.manager.v.incognito_mode
+  self.set_input_error("")
   let label = if title == "" { url } else { title }
   let tab = self.manager.v.open_tab(url, label, self.now(), incognito?=incognito)
   if was_incog && !tab.incognito { self.clear_incognito_field() }
@@ -213,19 +304,46 @@ pub fn MobileAppState::submit_input(self : MobileAppState, raw : String) -> Stri
   let trimmed = raw.trim()
   if trimmed == "" { return "" }
   let target = mobile_core::resolve_input(trimmed, engine=self.manager.v.settings.search_engine)
-  let url = target.url()
+  let url = match target {
+    Url(u) => u
+    Search(u, _) => u
+    InvalidUrl(msg) => {
+      self.set_input_error(msg)
+      return ""
+    }
+  }
+  self.set_input_error("")
   match self.manager.v.active_tab() {
-    Some(tab) => match self.find_slot(tab.id) {
-      Some(slot) if slot.view.here() && !slot.dead.v => { slot.view.load(url); self.shell_tab.set(0); self.bump(); url }
-      _ => { let _ = self.attach_slot(tab.id, url, tab.incognito); self.shell_tab.set(0); self.bump(); url }
+    Some(tab) => {
+      let _ = self.manager.v.touch_tab(tab.id, self.now())
+      match self.find_slot(tab.id) {
+        Some(slot) if self.slot_reusable(slot) => { slot.view.load(url); self.shell_tab.set(0); self.bump(); url }
+        _ => { let _ = self.attach_slot(tab.id, url, tab.incognito); self.shell_tab.set(0); self.bump(); url }
+      }
     }
     None => { let _ = self.open_url(url, title=trimmed); url }
   }
 }
 
+pub fn MobileAppState::retry_tab(self : MobileAppState, id : String) -> String {
+  let tab = match self.find_any_tab(id) { Some(t) => t; None => return "" }
+  self.set_input_error("")
+  let _ = self.manager.v.touch_tab(tab.id, self.now())
+  let saved = self.retry_url_for(tab.id)
+  let url = if saved != "" { saved } else { tab.url }
+  match self.find_slot(tab.id) {
+    Some(slot) if self.slot_reusable(slot) => slot.view.load(url)
+    _ => { let _ = self.attach_slot(tab.id, url, tab.incognito) }
+  }
+  self.shell_tab.set(0)
+  self.bump()
+  url
+}
+
 pub fn MobileAppState::select_tab(self : MobileAppState, id : String) -> Unit {
   let was_incog = self.manager.v.incognito_mode
   if self.manager.v.select_tab(id, self.now()) {
+    self.set_input_error("")
     if was_incog && !self.manager.v.incognito_mode { self.clear_incognito_field() }
     self.shell_tab.set(0)
     self.bump()
@@ -234,19 +352,27 @@ pub fn MobileAppState::select_tab(self : MobileAppState, id : String) -> Unit {
 
 pub fn MobileAppState::set_incognito(self : MobileAppState, on : Bool) -> Unit {
   let was_incog = self.manager.v.incognito_mode
+  self.set_input_error("")
   self.manager.v.set_incognito_mode(on)
   if was_incog && !on { self.clear_incognito_field() }
   self.bump()
 }
 
 pub fn MobileAppState::archive_tab(self : MobileAppState, id : String) -> Bool {
-  if self.manager.v.archive_tab(id, self.now()) { self.close_slot(id); self.bump(); return true }
+  let prev_active = self.manager.v.active_tab_id
+  if self.manager.v.archive_tab(id, self.now()) {
+    self.close_slot(id)
+    if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
+    self.bump()
+    return true
+  }
   false
 }
 
 pub fn MobileAppState::undo_archive(self : MobileAppState, id : String) -> Bool {
   let was_incog = self.manager.v.incognito_mode
   if self.manager.v.undo_archive(id, self.now()) {
+    self.set_input_error("")
     if was_incog { self.clear_incognito_field() }
     match self.manager.v.active_tab() {
       Some(tab) if self.find_slot(tab.id) is None => { let _ = self.attach_slot(tab.id, tab.url, false) }
@@ -260,12 +386,23 @@ pub fn MobileAppState::undo_archive(self : MobileAppState, id : String) -> Bool 
 }
 
 pub fn MobileAppState::swipe_right(self : MobileAppState, id : String) -> mobile_core::SwipeRightOutcome {
+  let can_back_live = match self.find_slot(id) {
+    Some(slot) => slot.view.here() && !slot.dead.v
+    None => false
+  }
+  if !can_back_live { let _ = self.manager.v.clear_can_go_back(id) }
+  let prev_active = self.manager.v.active_tab_id
   let outcome = self.manager.v.swipe_right(id, self.now())
   match outcome {
     GoBack => match self.find_slot(id) { Some(slot) => slot.view.go_back(); None => () }
-    Archived(tid) => { self.close_slot(tid); self.bump() }
+    Archived(tid) => {
+      self.close_slot(tid)
+      if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
+      self.bump()
+    }
     ClosedIncognito(tid) => {
       self.close_slot(tid, drop_incognito=true)
+      if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
       if self.manager.v.incognito_tabs.length() == 0 { self.clear_incognito_field() }
       self.bump()
     }
@@ -275,8 +412,10 @@ pub fn MobileAppState::swipe_right(self : MobileAppState, id : String) -> mobile
 }
 
 pub fn MobileAppState::run_auto_archive(self : MobileAppState) -> Array[String] {
+  let prev_active = self.manager.v.active_tab_id
   let archived = self.manager.v.auto_archive(self.now())
   for id in archived { self.close_slot(id) }
+  if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
   if archived.length() > 0 { self.bump() }
   archived
 }
@@ -306,16 +445,38 @@ fn browse_page(v : view::View, state : MobileAppState) -> Unit {
     v, title=fn() { if state.is_incognito() { "Private" } else { "Zan" } }, mode=.Inline, scrolls=false,
     children=fn(page) {
       let _ = page.box(fn(col) {
-        let _ = col.fill().gap(view::Live::Is(mobile_tokens::sp_12)).padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_8)))
+        let _ = col.fill().gap(view::Live::Is(mobile_tokens::sp_12)).padding(view::Live::By(fn() {
+          let top = mobile_ui::nav_bar_room(col, mode=.Inline) + mobile_tokens::sp_8
+          let bottom = mobile_tokens::foot_of(col)
+          (mobile_tokens::safe_left(col) + mobile_tokens::sp_16, top, mobile_tokens::safe_right(col) + mobile_tokens::sp_16, bottom)
+        }))
         col.switch_by(
           fn() { if state.is_incognito() { state.incog_field_gen.get() } else { 0 } },
           fn(bar, gen) {
+            let _ = bar.shrink(view::Live::Is(0.0))
             let field = if gen == 0 { state.normal_search_field } else { state.incognito_search_field.v }
             let _ = mobile_ui::SearchField(bar, field=field, placeholder=fn() { if gen == 0 { "Search or enter website" } else { "Private search or website" } }, on_submit=fn(raw) { let _ = state.submit_input(raw) })
           },
         )
+        col.switch_by(
+          fn() { state.active_banner_key() },
+          fn(bar, key) {
+            let _ = bar.shrink(view::Live::Is(0.0))
+            if key == "" { return }
+            if key == "input" {
+              let _ = mobile_ui::Footnote(bar, text=fn() { state.input_error() })
+              return
+            }
+            let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).align_items(view::Along::Middle)
+            let _ = bar.box(fn(msg) {
+              let _ = msg.grow(view::Live::Is(1.0))
+              let _ = mobile_ui::Footnote(msg, text=fn() { state.error_for(key) })
+            })
+            let _ = mobile_ui::Button(bar, label=fn() { "Retry" }, kind=.Secondary, size=.S, on_press=fn() { let _ = state.retry_tab(key) })
+          },
+        )
         let _ = col.box(fn(stage) {
-          let _ = stage.grow(view::Live::Is(1.0)).fill()
+          let _ = stage.fill()
           stage.switch_by(fn() { state.active_stage_key() }, fn(pane, key) {
             let _ = pane.fill()
             if key == "" {
@@ -328,11 +489,12 @@ fn browse_page(v : view::View, state : MobileAppState) -> Unit {
             match state.browser_for(id) {
               Some(nv) => { let _ = ui::native(pane, nv, kept=true).fill() }
               None => {
-                let _ = pane.center()
+                let _ = pane.center().gap(view::Live::Is(mobile_tokens::sp_12))
                 let _ = mobile_ui::Footnote(pane, text=fn() {
                   let e = state.error_for(id)
                   if e != "" { e } else { "Could not open page." }
                 })
+                let _ = mobile_ui::Button(pane, label=fn() { "Retry" }, kind=.Secondary, size=.S, on_press=fn() { let _ = state.retry_tab(id) })
               }
             }
           })
