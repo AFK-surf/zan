@@ -40,6 +40,8 @@ DISABLED_IMES=()
 PREV_SHOW_IME_HARD_KB=""
 LOCK_DIR=""
 CREATED_IOS_UDID=""
+IOS_ACTIVE_UDID=""
+IOS_LOG_START_TS=""
 TMP_WORK=""
 PICKED_EMU_PORT=""
 
@@ -138,6 +140,19 @@ cleanup() {
     fi
   fi
 
+  if [ "$rc" -ne 0 ] && [ "$can_touch_android" -eq 1 ] && [ -n "$OUT_DIR" ] && [ -d "$OUT_DIR" ]; then
+    echo "[cleanup] rc=$rc: capturing Android failure diagnostics into $OUT_DIR..." >&2
+    if [ ! -f "$OUT_DIR/android-failure-logcat.log" ]; then
+      run_with_timeout 15 adb -s "$ANDROID_ACTIVE_SERIAL" logcat -d > "$OUT_DIR/android-failure-logcat.log" 2>/dev/null || true
+    fi
+    if [ ! -f "$OUT_DIR/android-failure-screen.png" ]; then
+      run_with_timeout 15 adb -s "$ANDROID_ACTIVE_SERIAL" exec-out screencap -p > "$OUT_DIR/android-failure-screen.png" 2>/dev/null || true
+    fi
+    if [ ! -f "$OUT_DIR/mobile_state.failure.json" ]; then
+      android_pull_state_json "$ANDROID_ACTIVE_SERIAL" "$ANDROID_APP_ID" "$OUT_DIR/mobile_state.failure.json" 2>/dev/null || true
+    fi
+  fi
+
   if [ "$can_touch_android" -eq 1 ]; then
     if [ "$WROTE_WEBVIEW_CMDLINE" -eq 1 ]; then
       if [ "$HAD_PREV_WEBVIEW_CMDLINE" -eq 1 ]; then
@@ -194,6 +209,34 @@ cleanup() {
     rmdir "$LOCK_DIR" >/dev/null 2>&1 || true
   fi
 
+  if [ "$rc" -ne 0 ] && [ -n "$IOS_ACTIVE_UDID" ] && [ -n "$OUT_DIR" ] && [ -d "$OUT_DIR" ]; then
+    echo "[cleanup] rc=$rc: capturing iOS failure diagnostics into $OUT_DIR..." >&2
+    if [ ! -f "$OUT_DIR/ios-failure-screen.png" ]; then
+      run_with_timeout 15 xcrun simctl io "$IOS_ACTIVE_UDID" screenshot "$OUT_DIR/ios-failure-screen.png" >/dev/null 2>&1 || true
+    fi
+    if [ ! -f "$OUT_DIR/ios-failure.log" ]; then
+      if [ -n "$IOS_LOG_START_TS" ]; then
+        run_with_timeout 20 xcrun simctl spawn "$IOS_ACTIVE_UDID" log show --style compact --start "$IOS_LOG_START_TS" \
+          --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+          > "$OUT_DIR/ios-failure.log" 2>/dev/null || true
+      else
+        run_with_timeout 20 xcrun simctl spawn "$IOS_ACTIVE_UDID" log show --style compact --last 5m \
+          --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+          > "$OUT_DIR/ios-failure.log" 2>/dev/null || true
+      fi
+    fi
+    if [ ! -f "$OUT_DIR/mobile_state.failure.json" ]; then
+      local fail_ios_data_dir fail_ios_state
+      fail_ios_data_dir="$(run_with_timeout 10 xcrun simctl get_app_container "$IOS_ACTIVE_UDID" "$IOS_BUNDLE_ID" data 2>/dev/null || true)"
+      if [ -n "$fail_ios_data_dir" ]; then
+        fail_ios_state="$(find "$fail_ios_data_dir" -name mobile_state.json 2>/dev/null | head -n 1 || true)"
+        if [ -n "$fail_ios_state" ] && [ -s "$fail_ios_state" ]; then
+          cp "$fail_ios_state" "$OUT_DIR/mobile_state.failure.json" 2>/dev/null || true
+        fi
+      fi
+    fi
+  fi
+
   if [ -n "$CREATED_IOS_UDID" ]; then
     echo "[cleanup] shutting down and deleting ephemeral iOS simulator $CREATED_IOS_UDID..."
     run_with_timeout 30 xcrun simctl shutdown "$CREATED_IOS_UDID" >/dev/null 2>&1 || true
@@ -224,6 +267,7 @@ run_py_engine_exec() {
   exec python3 - "$@" <<'PY'
 import http.server
 import json
+import math
 import os
 import re
 import socketserver
@@ -604,13 +648,16 @@ def wait_for_request_log(
     timeout_sec=15.0,
     poll_ms=250.0,
     pid_check_cmd=None,
+    start_mono=None,
 ):
     """Bounded poll of smoke-server.log for a fresh HTTP 200 GET after pre_lines.
 
-    relaunch_first_200_ms is measured monotonically from entry into wait-request
-    (after the platform launch command returns), excluding launch-command overhead.
+    relaunch_first_200_ms is measured monotonically from start_mono (when provided,
+    captured right before the platform launch command) or from entry into wait-request.
+    The timeout budget is always measured from entry into wait-request.
     """
     start = mono_now()
+    metric_start = float(start_mono) if start_mono is not None else start
     deadline = start + max(0.0, float(timeout_sec))
     poll_sec = max(0.01, float(poll_ms) / 1000.0)
     pid_miss_count = 0
@@ -626,7 +673,7 @@ def wait_for_request_log(
             )
             if ok:
                 hit_mono = matched_mono if matched_mono is not None else now
-                elapsed_ms = max(0, int(round((hit_mono - start) * 1000)))
+                elapsed_ms = max(0, int(round((hit_mono - metric_start) * 1000)))
                 return True, f"relaunch_first_200_ms={elapsed_ms} ({msg})"
             if now >= deadline:
                 elapsed_ms = max(0, int(round((now - start) * 1000)))
@@ -699,7 +746,7 @@ def run_wait_request_cli(argv):
             2,
             "",
             "ERROR: wait-request requires <req_log_path> <pre_lines> <expected_path> "
-            "[--timeout <sec>] [--poll-ms <ms>] [--pid-check <cmd...>]",
+            "[--start-mono <sec>] [--timeout <sec>] [--poll-ms <ms>] [--pid-check <cmd...>]",
         )
     req_log_path = argv[0]
     try:
@@ -709,13 +756,24 @@ def run_wait_request_cli(argv):
     if pre_lines < 0:
         return 2, "", f"ERROR: wait-request pre_lines must be >= 0, got {pre_lines}"
     expected_path = argv[2]
+    start_mono = None
     timeout_sec = 15.0
     poll_ms = 250.0
     pid_check_cmd = None
     i = 3
     while i < len(argv):
         tok = argv[i]
-        if tok == "--timeout":
+        if tok == "--start-mono":
+            if i + 1 >= len(argv):
+                return 2, "", "ERROR: wait-request --start-mono requires a value"
+            try:
+                start_mono = float(argv[i + 1])
+            except ValueError:
+                return 2, "", f"ERROR: wait-request --start-mono must be numeric, got {argv[i + 1]!r}"
+            if not math.isfinite(start_mono) or start_mono < 0:
+                return 2, "", f"ERROR: wait-request --start-mono must be finite and >= 0, got {start_mono}"
+            i += 2
+        elif tok == "--timeout":
             if i + 1 >= len(argv):
                 return 2, "", "ERROR: wait-request --timeout requires a value"
             try:
@@ -750,6 +808,7 @@ def run_wait_request_cli(argv):
         timeout_sec=timeout_sec,
         poll_ms=poll_ms,
         pid_check_cmd=pid_check_cmd,
+        start_mono=start_mono,
     )
     if not ok:
         return 1, "", f"FAIL: {msg}"
@@ -1072,12 +1131,32 @@ def run_self_test():
         assert "timed out after " in err_8i, f"8i post-deadline 200 should fail with timeout: {err_8i!r}"
         print(f"[self-test] PASS negative (wait-request-8i-post-deadline-mono-rejected): rejected -> {err_8i.splitlines()[0]}")
 
+        # 8j. --start-mono captured 2.5s before a 200 line that arrived prior to wait-request entry reports ~2500ms (not 0)
+        wait_8j_p = os.path.join(td, "wait-8j-start-mono.log")
+        t_8j_now = mono_now()
+        t_8j_launch = max(0.0, t_8j_now - 2.6)
+        t_8j_hit = t_8j_launch + 2.5
+        with open(wait_8j_p, "w", encoding="utf-8") as f:
+            f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
+            f.write(f'[mono={t_8j_hit:.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+        rc_8j, out_8j, err_8j = run_wait_request_cli(
+            [wait_8j_p, "1", "/page-b", "--start-mono", f"{t_8j_launch:.6f}", "--timeout", "5", "--poll-ms", "50"]
+        )
+        assert rc_8j == 0, f"wait-request 8j --start-mono unexpectedly failed (rc={rc_8j}): {err_8j}"
+        m_8j_ms = re.search(r"relaunch_first_200_ms=(\d+)", out_8j)
+        assert m_8j_ms and 2490 <= int(m_8j_ms.group(1)) <= 2510, (
+            f"8j relaunch_first_200_ms expected ~2500ms, got: {out_8j!r}"
+        )
+        print(f"[self-test] PASS positive (wait-request-8j-start-mono-e2e-ms): {out_8j}")
+
     print("[self-test] ALL ASSERTION ENGINE SELF-TESTS PASSED")
 
 
 cmd = sys.argv[1]
 if cmd == "self-test":
     run_self_test()
+elif cmd == "mono-now":
+    print(f"{mono_now():.6f}")
 elif cmd == "serve":
     tls_cert = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else None
     tls_key = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else None
@@ -1456,9 +1535,16 @@ run_android_smoke() {
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-01-launch.png"
 
   # 6. Open Page A in normal tab 1
+  local pre_page_a_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_page_a_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
   echo "[android] opening Page A: $url_a"
   android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_a"
-  sleep 4
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_a_lines" "/page-a" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID"
+  sleep 1
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02-page-a.png"
 
   # 7. Switch to Tabs -> tap New Tab -> open Page B in normal tab 2
@@ -1468,8 +1554,15 @@ run_android_smoke() {
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-03-tabs.png"
   run_with_timeout 15 adb -s "$serial" shell input tap "$new_tab_x" "$new_tab_y"
   sleep 2
+  local pre_page_b_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_page_b_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
   android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_b"
-  sleep 4
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_b_lines" "/page-b" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID"
+  sleep 1
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-04-page-b.png"
 
   # 8. Switch to Tabs -> enable Private Mode -> switch to Search -> open Incognito page
@@ -1485,10 +1578,12 @@ run_android_smoke() {
   run_with_timeout 15 adb -s "$serial" shell input tap "$tab_search_x" "$tab_bar_y"
   sleep 1.2
   android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_incog"
-  sleep 4
-  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-05-incognito.png"
   # Mechanically prove /incognito actually loaded with HTTP 200 before testing zero-leak!
-  run_py_engine verify-request "$OUT_DIR/smoke-server.log" "$pre_incog_lines" "/incognito"
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_incog_lines" "/incognito" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID"
+  sleep 1
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-05-incognito.png"
 
   # 9. Cold kill app and extract mobile_state.json + logcat
   echo "[android] cold-killing $ANDROID_APP_ID..."
@@ -1521,6 +1616,8 @@ run_android_smoke() {
   fi
   echo "[android] cold-relaunching $ANDROID_APP_ID..."
   run_with_timeout 15 adb -s "$serial" logcat -c
+  local launch_start_mono
+  launch_start_mono="$(run_py_engine mono-now)"
   run_with_timeout 20 adb -s "$serial" shell am start -W -n "${ANDROID_APP_ID}/dev.invar.MainActivity" >/dev/null
 
   local relaunch_pid relaunch_log="$OUT_DIR/android-relaunch-logcat.log"
@@ -1532,6 +1629,7 @@ run_android_smoke() {
     exit 1
   fi
   if ! run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_relaunch_lines" "/page-b" \
+    --start-mono "$launch_start_mono" \
     --timeout 15 --poll-ms 250 \
     --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID"; then
     run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-06-after-relaunch.png" 2>/dev/null || true
@@ -1669,6 +1767,8 @@ run_ios_smoke() {
     sleep 2
   fi
 
+  IOS_ACTIVE_UDID="$udid"
+
   start_smoke_server "127.0.0.1"
   local base_url="http://127.0.0.1:${SMOKE_PORT}"
   local url_a="${base_url}/page-a"
@@ -1682,10 +1782,13 @@ run_ios_smoke() {
 
   local start_ts
   start_ts="$(date -u '+%Y-%m-%d %H:%M:%S+0000')"
+  IOS_LOG_START_TS="$start_ts"
 
   # Launch app
   echo "[ios] launching $IOS_BUNDLE_ID on $udid..."
-  run_with_timeout 30 xcrun simctl launch "$udid" "$IOS_BUNDLE_ID" >/dev/null
+  local launch_out launch_pid
+  launch_out="$(run_with_timeout 30 xcrun simctl launch "$udid" "$IOS_BUNDLE_ID")"
+  launch_pid="$(printf '%s\n' "$launch_out" | awk '{print $NF}')"
   sleep 3
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-01-launch.png" >/dev/null
 
@@ -1710,9 +1813,16 @@ if m:
   local new_tab_x=$(( ios_w * 18 / 100 )) new_tab_y=$(( ios_h * 238 / 1000 ))
 
   # Open Page A
+  local pre_page_a_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_page_a_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
   echo "[ios] opening Page A: $url_a"
   ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$search_y" "$url_a" 0
-  sleep 4
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_a_lines" "/page-a" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check ps -p "$launch_pid"
+  sleep 1
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02-page-a.png" >/dev/null
 
   # Switch to Tabs -> New Tab -> Page B
@@ -1722,8 +1832,15 @@ if m:
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-03-tabs.png" >/dev/null
   run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$new_tab_x" -y "$new_tab_y" >/dev/null
   sleep 2
+  local pre_page_b_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_page_b_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
   ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$search_y" "$url_b" "$clear_x"
-  sleep 4
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_b_lines" "/page-b" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check ps -p "$launch_pid"
+  sleep 1
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-04-page-b.png" >/dev/null
 
   # Switch to Tabs -> Private Mode -> Search -> Incognito page
@@ -1739,10 +1856,12 @@ if m:
   run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tab_search_x" -y "$tab_bar_y" >/dev/null
   sleep 1.2
   ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$search_y" "$url_incog" 0
-  sleep 4
-  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-05-incognito.png" >/dev/null
   # Mechanically prove /incognito actually loaded with HTTP 200 before testing zero-leak!
-  run_py_engine verify-request "$OUT_DIR/smoke-server.log" "$pre_incog_lines" "/incognito"
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_incog_lines" "/incognito" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check ps -p "$launch_pid"
+  sleep 1
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-05-incognito.png" >/dev/null
 
   # Cold kill
   echo "[ios] cold-killing $IOS_BUNDLE_ID..."
@@ -1784,7 +1903,10 @@ if m:
   fi
   local relaunch_ts
   relaunch_ts="$(date -u '+%Y-%m-%d %H:%M:%S+0000')"
+  IOS_LOG_START_TS="$relaunch_ts"
   echo "[ios] cold-relaunching $IOS_BUNDLE_ID..."
+  local launch_start_mono
+  launch_start_mono="$(run_py_engine mono-now)"
   local relaunch_out
   relaunch_out="$(run_with_timeout 30 xcrun simctl launch "$udid" "$IOS_BUNDLE_ID")"
   echo "[ios] relaunched: $relaunch_out"
@@ -1800,6 +1922,7 @@ if m:
     exit 1
   fi
   if ! run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_relaunch_lines" "/page-b" \
+    --start-mono "$launch_start_mono" \
     --timeout 15 --poll-ms 250 \
     --pid-check ps -p "$relaunch_pid"; then
     run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-06-after-relaunch.png" >/dev/null 2>&1 || true
@@ -1968,6 +2091,66 @@ MOCKADB
   fi
   rm -rf "$td"
   echo "[self-test] PASS shell (webview-cmdline-partial-write-restore): cleanup restored exact original bytes after partial write failure"
+
+  # 3. Verify cleanup captures failure diagnostics on rc != 0 without overwriting existing screenshots or clearing OUT_DIR
+  local diag_td
+  diag_td="$(mktemp -d "${TMPDIR:-/tmp}/zan-sim-smoke-diag-test.XXXXXX")"
+  local diag_bin="$diag_td/bin"
+  local diag_out="$diag_td/out"
+  mkdir -p "$diag_bin" "$diag_out"
+  ln -s "$(command -v python3)" "$diag_bin/python3"
+  ln -s "$(command -v head)" "$diag_bin/head"
+  ln -s "$(command -v tr)" "$diag_bin/tr"
+  ln -s "$(command -v grep)" "$diag_bin/grep"
+  printf 'EXISTING_PNG_BYTES' > "$diag_out/android-02-page-a.png"
+  cat > "$diag_bin/adb" <<'MOCKADB_DIAG'
+#!/bin/bash
+set -euo pipefail
+if [ "${1:-}" = "-s" ]; then shift 2; fi
+case "${1:-}" in
+  logcat)
+    printf 'E/ZanMobile: simulated failure logcat\n'
+    ;;
+  exec-out)
+    printf 'FAKE_PNG_FAILURE_FRAME'
+    ;;
+  shell)
+    shift
+    case "$*" in
+      *"find . -name mobile_state.json"*)
+        printf './files/mobile_state.json\n'
+        ;;
+      *"cat ./files/mobile_state.json"*)
+        printf '{"tabs":[]}\n'
+        ;;
+    esac
+    ;;
+esac
+MOCKADB_DIAG
+  chmod +x "$diag_bin/adb"
+
+  local diag_rc=0
+  (
+    PATH="$diag_bin"
+    OUT_DIR="$diag_out"
+    ANDROID_ACTIVE_SERIAL="emulator-5596"
+    ANDROID_APP_ID="surf.afk.zan"
+    STARTED_EMU_PID=""
+    trap cleanup EXIT
+    exit 1
+  ) 2>/dev/null || diag_rc=$?
+
+  if [ "$diag_rc" -eq 0 ] || \
+     [ ! -s "$diag_out/android-failure-logcat.log" ] || \
+     [ ! -s "$diag_out/android-failure-screen.png" ] || \
+     [ ! -s "$diag_out/mobile_state.failure.json" ] || \
+     [ "$(cat "$diag_out/android-02-page-a.png")" != "EXISTING_PNG_BYTES" ]; then
+    rm -rf "$diag_td"
+    echo "ERROR: cleanup failure-diagnostic capture did not preserve existing files or capture diagnostics" >&2
+    exit 1
+  fi
+  rm -rf "$diag_td"
+  echo "[self-test] PASS shell (failure-diagnostics-preserve-outdir): cleanup captured logcat/screen/state without clobbering existing screenshots"
 }
 
 case "$MODE" in
