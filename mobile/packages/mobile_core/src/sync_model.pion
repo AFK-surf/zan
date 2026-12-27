@@ -787,6 +787,7 @@ pub fn MobileSyncStore::pin_url_to_space(self : MobileSyncStore, url : String, t
 pub fn MobileSyncStore::unpin_from_space(self : MobileSyncStore, pin_id : String, now_ms : Int64) -> Result[String, String] {
   let _ = validate_mobile_device_id(self.device_id)?
   if zan_sync_core::trim_ws(pin_id) == "" { return Err("missing pin_id") }
+  if now_ms <= 0L { return Err("unpin timestamp must be a positive integer") }
   let fields : Array[json::JsonField] = []
   zan_sync_core::jf_s(fields, "id", pin_id)
   zan_sync_core::jf_i(fields, "updated_at_ms", now_ms)

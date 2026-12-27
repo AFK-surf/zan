@@ -55,6 +55,13 @@ pub fn OpenTo::key(self : OpenTo) -> String { match self { Search => "search"; S
 
 pub fn OpenTo::from_key(k : String) -> OpenTo { match k { "spaces" => OpenTo::Spaces; _ => OpenTo::Search } }
 
+#derive(Eq)
+pub enum StartupSurface {
+  Search
+  ActiveTab(String)
+  Spaces
+}
+
 pub struct MobileSettings {
   pub open_to : OpenTo
   pub search_engine : SearchEngine
@@ -133,6 +140,23 @@ fn tabs_int(obj : json::JsonValue, key : String) -> Option[Int64] {
 
 fn tabs_valid_id(list : Array[MobileTab], cand : Option[String]) -> Option[String] {
   match cand { Some(id) if tabs_find_idx(list, id) is Some(_) => Some(id); _ => tabs_last_id(list) }
+}
+
+///| Pure cold-launch startup router: honors `OpenTo::Spaces` directly, otherwise restores
+///| the valid active normal (non-incognito) tab or falls back to `StartupSurface::Search`.
+pub fn TabManager::initial_startup_surface(self : TabManager) -> StartupSurface {
+  match self.settings.open_to {
+    OpenTo::Spaces => StartupSurface::Spaces
+    OpenTo::Search =>
+    match self.active_normal_tab_id {
+      Some(id) =>
+      match tabs_find_idx(self.tabs, id) {
+        Some(i) if !self.tabs[i].incognito => StartupSurface::ActiveTab(id)
+        _ => StartupSurface::Search
+      }
+      None => StartupSurface::Search
+    }
+  }
 }
 
 pub fn TabManager::visible_tabs(self : TabManager) -> Array[MobileTab] {

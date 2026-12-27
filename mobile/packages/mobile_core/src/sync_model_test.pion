@@ -306,3 +306,47 @@ test "mobile tabs.json roundtrip through desktop zan_sync_core::parse_tabs_doc p
     )
   }
 }
+
+fn make_store_with_remote_and_pending_pin() -> (MobileSyncStore, String) {
+  let store = MobileSyncStore::signed_out(device_id="ios-01")
+  let remote_spaces = expect_ok(
+    zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":4000,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"updated_at_ms\":4000}],\"pinnedTabs\":[{\"id\":\"pin-remote\",\"title\":\"Spec\",\"url\":\"https://zan.bz/spec\",\"space_id\":\"sp-work\",\"updated_at_ms\":4000}]}"),
+    "parse remote spaces",
+  )
+  let _ = store.load_remote_snapshot(SyncUiState::Synced(4000L), [("mac-01", remote_spaces)], [], synced_at_ms=4000L, sync_seq=1)
+  let local_pin_id = expect_ok(store.pin_url_to_space("https://zan.bz/local", "Local", "sp-work", 4500L), "seed local pending pin")
+  (store, local_pin_id)
+}
+
+test "unpin_from_space rejects now_ms == 0L without mutating local_pending_pins or view" {
+  let (store, local_pin_id) = make_store_with_remote_and_pending_pin()
+  let pending_before = store.encode_pending_pins_json()
+  let count_before = store.pending_pin_count()
+  debug_assert(count_before == 1 && store.view.spaces.length() == 1 && store.view.spaces[0].pinned_tabs.length() == 2, "precondition: remote + local pins visible")
+
+  debug_assert(store.unpin_from_space("pin-remote", 0L).is_err(), "unpin remote pin with now_ms == 0L must return Err")
+  debug_assert(store.unpin_from_space(local_pin_id, 0L).is_err(), "unpin local pin with now_ms == 0L must return Err")
+  debug_assert(store.pending_pin_count() == count_before, "pending pin count unchanged")
+  debug_assert(store.encode_pending_pins_json() == pending_before, "local_pending_pins byte-identical")
+  debug_assert(store.view.spaces.length() == 1 && store.view.spaces[0].pinned_tabs.length() == 2, "projected view unchanged")
+}
+
+test "unpin_from_space rejects negative now_ms without mutating local_pending_pins or view" {
+  let (store, local_pin_id) = make_store_with_remote_and_pending_pin()
+  let pending_before = store.encode_pending_pins_json()
+  let count_before = store.pending_pin_count()
+  debug_assert(count_before == 1 && store.view.spaces.length() == 1 && store.view.spaces[0].pinned_tabs.length() == 2, "precondition: remote + local pins visible")
+
+  debug_assert(store.unpin_from_space("pin-remote", -1L).is_err(), "unpin remote pin with now_ms == -1L must return Err")
+  debug_assert(store.unpin_from_space(local_pin_id, -1L).is_err(), "unpin local pin with now_ms == -1L must return Err")
+  debug_assert(store.pending_pin_count() == count_before, "pending pin count unchanged")
+  debug_assert(store.encode_pending_pins_json() == pending_before, "local_pending_pins byte-identical")
+  debug_assert(store.view.spaces.length() == 1 && store.view.spaces[0].pinned_tabs.length() == 2, "projected view unchanged")
+
+  // Positive timestamp succeeds, projects removal, and round-trips through strict zan_sync_core schema.
+  let ok_id = expect_ok(store.unpin_from_space("pin-remote", 5000L), "positive now_ms unpin succeeds")
+  debug_assert(ok_id == "pin-remote" && store.pending_pin_count() == 2, "tombstone queued")
+  debug_assert(store.view.spaces[0].pinned_tabs.length() == 1 && store.view.spaces[0].pinned_tabs[0].id == local_pin_id, "remote pin tombstoned from view")
+  let parsed_pending = expect_ok(zan_sync_core::parse_spaces_doc(store.encode_pending_pins_json()), "pending pins JSON passes strict LWW tombstone schema")
+  debug_assert(parsed_pending.pinned_tabs.length() == 2, "both pending entries round-trip cleanly")
+}
