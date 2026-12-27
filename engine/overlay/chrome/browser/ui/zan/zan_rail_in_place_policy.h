@@ -193,11 +193,13 @@ constexpr bool IsRailInPlaceActive(bool host_enabled,
 // Single unified predicate for right-side sidebar placement (Fable P1-1):
 // used consistently across layout, hover trigger, keep-alive zone, handle
 // position, drag delta, resize gap grip, and snapshot `sidebarSide`.
-// In fullscreen (or before UI cap / toolbar is ready), `rail_in_place_active`
-// is false so right-side cleanly falls back to left with zero split-brain.
+// Browser fullscreen has no native toolbar or resting rail. Only its
+// floating card can keep the chosen edge, without enabling rail motion.
 constexpr bool IsRightSideActive(bool rail_in_place_active,
-                                 bool sidebar_side_right_preferred) {
-  return rail_in_place_active && sidebar_side_right_preferred;
+                                 bool sidebar_side_right_preferred,
+                                 bool fullscreen_flyout = false) {
+  return sidebar_side_right_preferred &&
+         (rail_in_place_active || fullscreen_flyout);
 }
 
 // Visual trailing edge check combining right-side placement and UI RTL via XOR
@@ -785,7 +787,7 @@ constexpr int ComputeRailInPlaceRegionWidthDip(
 }
 
 // In-place `ZanShellView` surface layout inside `VerticalTabStripRegionView`:
-// - Inactive: returns `legacy_layout` unchanged.
+// - Inactive: mirror the fullscreen flyout only for right-side placement.
 // - Active: places the surface at x=0 (left side) or x=handle_width (right
 //   side), y=0, width = region_width - handle_width, full region height.
 constexpr SidebarShellLayout ComputeRailInPlaceShellLayout(
@@ -797,6 +799,9 @@ constexpr SidebarShellLayout ComputeRailInPlaceShellLayout(
     bool is_member,
     SidebarShellLayout legacy_layout) {
   if (!rail_in_place_active) {
+    // Mirror the entire sliding card, including the part outside the window.
+    if (right_side_active && legacy_layout.visible)
+      legacy_layout.x = region_width_dip - legacy_layout.x - legacy_layout.w;
     return legacy_layout;
   }
   if (is_member || region_width_dip <= 0 || region_height_dip <= 0) {

@@ -849,9 +849,50 @@ int main(int argc, char** argv) {
   static_assert(IsEffectiveTopToolbarVisible(/*pref=*/true, /*cap=*/false,
                                              /*right=*/false));
 
-  // P1-1: Single unified predicate `IsRightSideActive` requires rail-in-place
-  // active (so fullscreen, dev-switch-off, missing UI cap, hidden toolbar, or
-  // member browser cleanly fall back to left everywhere with zero split-brain).
+  // During fullscreen collapse, trim the handle before mirroring the card.
+  for (int width : {5, 52, 240}) {
+    constexpr int handle = 5;
+    auto sliding = ComputeSidebarShellLayout(
+        width, 800, 0, 0, 240, 6, false, false, true, false, 0, 0);
+    const int seam = ComputeSlidingSidebarSeamDip(
+        ComputeDockedSidebarTrailingSeamDip(handle, 0), 1.0, 0, sliding.x);
+    sliding.w += seam - handle;
+    sliding.visible &= sliding.x + sliding.w > 0;
+    const auto right = ComputeRailInPlaceShellLayout(
+        false, true, width, 800, handle, false, sliding);
+    assert(right.visible == (width > handle));
+    if (right.visible)
+      assert(right.x == 5 && right.w == 235);
+  }
+
+  // Only a browser fullscreen flyout may retain the edge without a toolbar.
+  for (bool right : {false, true}) {
+    for (bool rtl : {false, true}) {
+      const bool edge = IsRightSideActive(false, right, true);
+      assert(edge == right && IsRightSideActive(true, right) == edge);
+      assert(!IsRightSideActive(false, right, false));
+      const bool visual_right = IsSidebarOnVisualRightEdge(edge, rtl);
+      for (int x : {0, 1279}) {
+        assert(IsPointInLeadingEdgeTrigger(x, 400, 1280, 800, false,
+                                           visual_right, true, false, true) ==
+               ((x == 1279) == (right != rtl)));
+      }
+      for (int width : {0, 6, 52, 135, 254}) {
+        const auto left = ComputeSidebarShellLayout(
+            width, 800, 0, 5, 240, 6, false, true, true, false, 12, 12, 8);
+        const auto card = ComputeRailInPlaceShellLayout(
+            false, edge, width, 800, 5, false, left);
+        assert(card.visible == left.visible && card.w == left.w &&
+               card.y == left.y && card.h == left.h);
+        if (card.visible) {
+          assert(card.x == (right ? 5 : left.x));
+          const int region = ComputeRailInPlaceRegionXDip(edge, 0, 1280, width);
+          assert(region == (right ? 1280 - width : 0));
+        }
+      }
+    }
+  }
+  // Hidden fullscreen and unavailable windowed hosts fall back to left.
   static_assert(!IsRightSideActive(
       IsRailInPlaceActive(true, true, true, false, /*is_fullscreen=*/true, true,
                           true, false, /*right=*/true),

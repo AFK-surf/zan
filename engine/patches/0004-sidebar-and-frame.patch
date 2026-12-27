@@ -878,7 +878,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..3ca9c21f9a3347c63cb28d6849c6e421
    // sent to the ExclusiveAccessManager for press-and-hold fullscreen exit.
    // This is only needed on macOS due to AppKit fullscreen transitions leaving
 diff --git a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
-index 87b2cca2a37cf11275148f49e8cde0125aaeb566..99f276f01a27bc1633046f7a154402946e4a9aa6 100644
+index 87b2cca2a37cf11275148f49e8cde0125aaeb566..94d3c26f07bf7720a5a3184d14e494dc1179c7dc 100644
 --- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
 @@ -4,8 +4,9 @@
@@ -1328,8 +1328,8 @@ index 87b2cca2a37cf11275148f49e8cde0125aaeb566..99f276f01a27bc1633046f7a15440294
 +  const bool zan_rail_in_place =
 +      zan::IsShellEnabled() && views().vertical_tab_strip_region_view &&
 +      views().vertical_tab_strip_region_view->IsZanRailInPlaceActive();
-+  const bool zan_sidebar_right =
-+      zan_rail_in_place &&
++  const bool zan_sidebar_right = views().vertical_tab_strip_region_view &&
++      (zan_rail_in_place || is_fullscreen(layout_data_->window_state)) &&
 +      views().vertical_tab_strip_region_view->IsZanRightSideActive();
 +  if (views().vertical_tab_strip_region_view) {
 +    views().vertical_tab_strip_region_view->SetZanRightSideActive(
@@ -3450,7 +3450,7 @@ index 169aee34fb3855b3e85fc99725013a2259290e08..715da9b8a309313e1f62bb55ca725d1b
        PaintThemeCustomImage(canvas, view, browser_view, theme_choice);
    if (!painted) {
 diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
-index 6aab2644ff83c3301010734cc6d2797d8fbf671b..6cf0967dff937134c7321990892f97f62f875464 100644
+index 6aab2644ff83c3301010734cc6d2797d8fbf671b..99179745f6a4985012cf4eccb2969a0ad8b05cf3 100644
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 @@ -41,8 +41,20 @@
@@ -4494,7 +4494,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..6cf0967dff937134c7321990892f97f6
 +                             zan::RailInPlaceMotionState::kIdle;
 +    const int legacy_flyout_inset =
 +        floating_geometry ? zan_shell->GetFlyoutWindowInset() : 0;
-+    const zan::SidebarShellLayout legacy_shell_layout =
++    zan::SidebarShellLayout legacy_shell_layout =
 +        zan::ComputeSidebarShellLayout(
 +            bounds().width(), bounds().height(),
 +            flying_out ? 0 : zan_shell->reserved_top_caption_height(),
@@ -4502,28 +4502,28 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..6cf0967dff937134c7321990892f97f6
 +            target_width, 6,
 +            is_member, flying_out, IsAnimatingSize(), docking_flyout, 0, 0,
 +            legacy_flyout_inset);
++    int trailing_seam = zan::ComputeDockedSidebarTrailingSeamDip(
++        base_handle_width, sliding ? zan_resting_gap_dip_
++                                   : (seam_claimed ? zan_claimed_gap_dip_ : 0));
++    if (sliding && !rail_in_place) {
++      if (legacy_shell_layout.visible && !zan_slide_from_x_) {
++        zan_slide_from_x_ = legacy_shell_layout.x;
++      }
++      trailing_seam = zan::ComputeSlidingSidebarSeamDip(
++          trailing_seam, zan_dock_progress_,
++          zan_slide_from_x_.value_or(legacy_shell_layout.x), legacy_shell_layout.x);
++      legacy_shell_layout.w += trailing_seam - handle_width;
++      legacy_shell_layout.visible &=
++          legacy_shell_layout.x + legacy_shell_layout.w > 0;
++    } else {
++      zan_slide_from_x_.reset();
++    }
 +    const int in_place_handle_width = zan::ComputeRailInPlaceHandleWidthDip(
 +        rail_in_place, resting_collapsed_rail, rail_in_place_animating,
 +        handle_width, kResizeAreaWidth, zan_resting_gap_dip_);
 +    zan::SidebarShellLayout shell_layout = zan::ComputeRailInPlaceShellLayout(
 +        rail_in_place, sidebar_right, bounds().width(), bounds().height(),
 +        in_place_handle_width, is_member, legacy_shell_layout);
-+    int trailing_seam = zan::ComputeDockedSidebarTrailingSeamDip(
-+        base_handle_width, sliding ? zan_resting_gap_dip_
-+                                   : (seam_claimed ? zan_claimed_gap_dip_ : 0));
-+    if (sliding) {
-+      if (shell_layout.visible && !zan_slide_from_x_) {
-+        zan_slide_from_x_ = shell_layout.x;
-+      }
-+      trailing_seam = zan::ComputeSlidingSidebarSeamDip(
-+          trailing_seam, zan_dock_progress_,
-+          zan_slide_from_x_.value_or(shell_layout.x), shell_layout.x);
-+      // Shown until its own trailing edge is out, not the handle's.
-+      shell_layout.w += trailing_seam - handle_width;
-+      shell_layout.visible &= shell_layout.x + shell_layout.w > 0;
-+    } else {
-+      zan_slide_from_x_.reset();
-+    }
 +    if (!shell_layout.visible) {
 +      zan_shell->SetTrailingSeamInsetDip(
 +          zan::ComputeRailInPlaceTrailingSeamInsetDip(
@@ -4607,13 +4607,13 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..6cf0967dff937134c7321990892f97f6
 +      resize_area_->SetVisible(false);
 +    } else if (is_expanded_on_hover_) {
 +      resize_area_->SetBoundsRect(gfx::Rect(
-+          shell_layout.x + shell_layout.w,
++          sidebar_right ? 0 : shell_layout.x + shell_layout.w,
 +          shell_layout.y, kResizeAreaWidth, shell_layout.h));
 +      resize_area_->SetVisible(ShouldShowResizeArea());
 +    } else if (docking_changed) {
 +      const int docked_handle_w = zan::ComputeDockedSidebarHandleWidthDip(
 +          resize_area_width_, zan_claimed_gap_dip_);
-+      resize_area_->SetBoundsRect(gfx::Rect(bounds().width() - docked_handle_w,
++      resize_area_->SetBoundsRect(gfx::Rect(sidebar_right ? 0 : bounds().width() - docked_handle_w,
 +                                            0, docked_handle_w,
 +                                            bounds().height()));
 +      resize_area_->SetVisible(ShouldShowResizeArea());

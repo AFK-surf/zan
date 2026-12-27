@@ -36,6 +36,7 @@
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_heartbeat.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_view.h"
+#include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -893,11 +894,16 @@ bool ZanShellView::IsRailInPlaceActive() const {
 }
 
 bool ZanShellView::IsRightSideActive() const {
-  return zan::IsRightSideActive(
-      IsRailInPlaceActive(),
-      IsEffectiveRightSidePreferred(
-          IsRightSideHostCapEnabled(),
-          browser_ && IsSidebarSideRightPreferredForBrowser(browser_)));
+  const bool right = IsEffectiveRightSidePreferred(
+      IsRightSideHostCapEnabled(),
+      browser_ && IsSidebarSideRightPreferredForBrowser(browser_));
+  if (!right)
+    return false;
+  const bool fullscreen_flyout =
+      GetWidget() && GetWidget()->IsFullscreen() &&
+      IsRailInPlaceHostCapEnabled() && HasRailInPlaceUiCap() &&
+      CanFloatSidebarInFullscreen(browser_);
+  return zan::IsRightSideActive(IsRailInPlaceActive(), right, fullscreen_flyout);
 }
 
 void ZanShellView::SetLaidOutExpandedSurfaceWidthDip(int width_dip) {
@@ -1044,7 +1050,8 @@ void ZanShellView::UpdateFlyoutShadowClip(ShadowFrameView* shadow) const {
       const gfx::Rect card = shadow->layer()->bounds();
       clip = decoration->bounds();
       // (the page side is the left one when the sidebar is at the right)
-      const bool at_right = base::i18n::IsRTL();
+      const bool at_right =
+          IsSidebarOnVisualRightEdge(IsRightSideActive(), base::i18n::IsRTL());
       const int left = at_right ? clip.x() : card.x() - inset;
       const int right = at_right ? card.right() + inset : clip.right();
       clip.Intersect(gfx::Rect(left, card.y() - inset, right - left,
