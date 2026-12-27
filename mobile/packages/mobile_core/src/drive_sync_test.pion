@@ -1,0 +1,445 @@
+///| Comprehensive R4 regression tests for `mobile_core` Drive sync engine:
+///| P0 per-collection & pending-pin strict validation + pre-flight 0-write guarantee,
+///| P1 #1 tabs.json full field typing, P1 #2 DAL Content-Length 200 / disjoint 200+416 resets / 206 Range counts / deletes vanish / meta 404,
+///| P1 #3 32 MiB write-side pre-flight, P1 #4 strict ordered sync_seq + Bool return + atomic settlement,
+///| lost-response PATCH retry idempotency, and structured parse_tabs_doc incognito zero-leak.
+
+import "dal"
+import "json"
+import "seep_webdav"
+import "zan_sync_core"
+
+fn must_ok[T](r : Result[T, String]) -> T { match r { Ok(v) => v; Err(e) => panic("unexpected Err: " + e) } }
+fn must_sync(r : Result[DriveSyncOutput, SyncFailureKind]) -> DriveSyncOutput { match r { Ok(v) => v; Err(e) => panic("unexpected SyncErr: " + SyncUiState::from_failure(e).message()) } }
+fn must_some[T](o : Option[T], msg : String) -> T { match o { Some(v) => v; None => panic("unexpected None: " + msg) } }
+
+struct FakeDriveEntry {
+  mut file_id : String
+  path : String
+  mut body : String
+}
+
+struct MockDriveServer {
+  entries : Map[String, FakeDriveEntry]
+  mut next_fid : Int
+  mut patch_count : Int
+  mut create_count : Int
+  mut max_chunk_bytes : Int
+  mut force_status : Int
+  mut force_range_status : Int
+  mut force_range_bad_cl : Bool
+  mut force_416_on_second_range : Bool
+  mut force_infinite_pages : Bool
+  mut fail_patch_after_write : Bool
+  mut force_404_fid : String
+  range_starts : Array[Int]
+}
+
+fn MockDriveServer::new() -> MockDriveServer {
+  MockDriveServer::{
+    entries: Map::new(), next_fid: 1, patch_count: 0, create_count: 0, max_chunk_bytes: 0,
+    force_status: 0, force_range_status: 0, force_range_bad_cl: false, force_416_on_second_range: false,
+    force_infinite_pages: false, fail_patch_after_write: false, force_404_fid: "", range_starts: [],
+  }
+}
+
+fn MockDriveServer::seed(self : MockDriveServer, path : String, body : String) -> String {
+  let fid = "fid-" + self.next_fid.to_string()
+  self.next_fid += 1
+  self.entries.set(path, FakeDriveEntry::{ file_id: fid, path, body })
+  fid
+}
+
+fn MockDriveServer::find_by_id(self : MockDriveServer, fid : String) -> Option[FakeDriveEntry] {
+  for p in self.entries.keys() {
+    if self.entries.get(p) is Some(e) && e.file_id == fid { return Some(e) }
+  }
+  None
+}
+
+fn MockDriveServer::handle(self : MockDriveServer, spec : seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String] {
+  if self.force_status > 0 {
+    return Ok(seep_webdav::HttpResponseView::{ status: self.force_status, headers: [], body: "{\"error\":\"forced\"}".to_bytes() })
+  }
+  if spec.method == "GET" && spec.url.contains("/files?") {
+    if self.force_infinite_pages {
+      let page = json::stringify(json::JsonValue::JObj([
+        json::field("files", json::JsonValue::JArr([])),
+        json::field("nextPageToken", json::JsonValue::JStr("tok-" + self.next_fid.to_string())),
+      ]))
+      self.next_fid += 1
+      return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: page.to_bytes() })
+    }
+    let files : Array[json::JsonValue] = []
+    for p in self.entries.keys() {
+      if self.entries.get(p) is Some(e) {
+        files.push(json::JsonValue::JObj([
+          json::field("id", json::JsonValue::JStr(e.file_id)),
+          json::field("name", json::JsonValue::JStr(e.path)),
+          json::field("size", json::JsonValue::JStr(e.body.to_bytes().length().to_string())),
+          json::field("version", json::JsonValue::JStr("1")),
+        ]))
+      }
+    }
+    return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: json::stringify(json::JsonValue::JObj([json::field("files", json::JsonValue::JArr(files))])).to_bytes() })
+  }
+  if spec.method == "GET" && spec.url.contains("alt=media") {
+    let idx = spec.url.index_of("/files/")
+    let rest = spec.url.slice(idx + 7, spec.url.length())
+    let q = rest.index_of("?")
+    let fid = if q >= 0 { rest.slice(0, q) } else { rest }
+    if self.force_404_fid != "" && fid == self.force_404_fid {
+      return Ok(seep_webdav::HttpResponseView::{ status: 404, headers: [], body: Bytes::new(0) })
+    }
+    let entry = match self.find_by_id(fid) {
+      Some(e) => e
+      None => return Ok(seep_webdav::HttpResponseView::{ status: 404, headers: [], body: Bytes::new(0) })
+    }
+    let full = entry.body.to_bytes()
+    let mut start = 0
+    let mut has_range = false
+    for h in spec.headers {
+      if zan_sync_core::ascii_lower(h.name) == "range" && h.value.starts_with("bytes=") {
+        has_range = true
+        let tail = h.value.slice(6, h.value.length())
+        let dash = tail.index_of("-")
+        if dash > 0 { if tail.slice(0, dash).to_int() is Some(v) { start = v } }
+      }
+    }
+    if has_range { self.range_starts.push(start) }
+    if has_range && self.force_range_status == 200 {
+      self.force_range_status = 0
+      let hdrs = if self.force_range_bad_cl {
+        self.force_range_bad_cl = false
+        [seep_webdav::HttpHeader::new("Content-Length", (full.length() + 50).to_string())]
+      } else { [seep_webdav::HttpHeader::new("Content-Length", full.length().to_string())] }
+      return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: hdrs, body: full })
+    }
+    if has_range && self.force_416_on_second_range && self.range_starts.length() == 2 {
+      self.force_416_on_second_range = false
+      return Ok(seep_webdav::HttpResponseView::{ status: 416, headers: [], body: Bytes::new(0) })
+    }
+    if has_range && self.force_range_status == 416 {
+      self.force_range_status = 0
+      return Ok(seep_webdav::HttpResponseView::{ status: 416, headers: [], body: Bytes::new(0) })
+    }
+    if has_range && start >= full.length() {
+      return Ok(seep_webdav::HttpResponseView::{ status: 416, headers: [], body: Bytes::new(0) })
+    }
+    let mut end = full.length()
+    if has_range && self.max_chunk_bytes > 0 && end - start > self.max_chunk_bytes { end = start + self.max_chunk_bytes }
+    let slice = Bytes::new(end - start)
+    for i in start..<end { slice[i - start] = full[i] }
+    if has_range {
+      let cr = "bytes " + start.to_string() + "-" + (end - 1).to_string() + "/" + full.length().to_string()
+      return Ok(seep_webdav::HttpResponseView::{ status: 206, headers: [seep_webdav::HttpHeader::new("Content-Range", cr)], body: slice })
+    }
+    return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [seep_webdav::HttpHeader::new("Content-Length", slice.length().to_string())], body: slice })
+  }
+  if spec.method == "POST" && spec.url.contains("uploadType=multipart") {
+    self.create_count += 1
+    let raw = spec.body.to_string()
+    let n_idx = raw.index_of("\"name\":\"")
+    let after_n = raw.slice(n_idx + 8, raw.length())
+    let path = after_n.slice(0, after_n.index_of("\""))
+    let marker = "application/octet-stream\r\n\r\n"
+    let b_idx = raw.index_of(marker)
+    let after_b = raw.slice(b_idx + marker.length(), raw.length())
+    let payload = after_b.slice(0, after_b.index_of("\r\n--"))
+    let fid = self.seed(path, payload)
+    let resp = json::stringify(json::JsonValue::JObj([json::field("id", json::JsonValue::JStr(fid)), json::field("version", json::JsonValue::JStr("1"))]))
+    return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: resp.to_bytes() })
+  }
+  if spec.method == "PATCH" && spec.url.contains("/files/") {
+    self.patch_count += 1
+    let idx = spec.url.index_of("/files/")
+    let rest = spec.url.slice(idx + 7, spec.url.length())
+    let q = rest.index_of("?")
+    let fid = if q >= 0 { rest.slice(0, q) } else { rest }
+    if self.find_by_id(fid) is Some(e) {
+      e.body = spec.body.to_string()
+      if self.fail_patch_after_write {
+        self.fail_patch_after_write = false
+        return Err("connection reset after server persisted PATCH")
+      }
+      let resp = json::stringify(json::JsonValue::JObj([json::field("id", json::JsonValue::JStr(fid)), json::field("version", json::JsonValue::JStr("2"))]))
+      return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: resp.to_bytes() })
+    }
+    return Ok(seep_webdav::HttpResponseView::{ status: 404, headers: [], body: Bytes::new(0) })
+  }
+  Err("unexpected request: " + spec.method + " " + spec.url)
+}
+
+fn test_cfg() -> dal::GdriveConfig {
+  dal::GdriveConfig::{ access_token: "test-tok", api_base: "http://127.0.0.1:9/drive/v3", upload_base: "http://127.0.0.1:9/upload/drive/v3" }
+}
+
+test "P1 #4 + LWW: strict ordered sync_seq, clock rollback acceptance, atomic uploaded_pin_sigs, canonical signature, and unpin" {
+  let store = MobileSyncStore::signed_out(device_id="a")
+  let desk_z = must_ok(zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"updated_at_ms\":4000}],\"favorites\":[],\"pinnedTabs\":[{\"id\":\"pin-tie\",\"title\":\"Desktop Z Wins\",\"url\":\"https://zan.bz/tie\",\"space_id\":\"sp-1\",\"updated_at_ms\":5000}]}"))
+  let mob_a = must_ok(zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":5000,\"spaces\":[],\"favorites\":[],\"pinnedTabs\":[{\"id\":\"pin-tie\",\"title\":\"Mobile A Loses\",\"url\":\"https://zan.bz/tie\",\"space_id\":\"sp-1\",\"updated_at_ms\":5000}]}"))
+  debug_assert(store.load_remote_snapshot(SyncUiState::Synced(5000L), [("z", desk_z), ("a", mob_a)], [], synced_at_ms=5000L, sync_seq=2), "seq=2 accepted")
+  debug_assert(store.view.spaces[0].pinned_tabs[0].title == "Desktop Z Wins", "real device_id z > a tie-break")
+
+  // Canonical signature is invariant under raw_fields permutation.
+  let e1 = zan_sync_core::LwwEntry::{ id: "p1", updated_at_ms: 100L, deleted_at_ms: None, raw_fields: [json::field("a", json::JsonValue::JStr("1")), json::field("b", json::JsonValue::JStr("2"))] }
+  let e2 = zan_sync_core::LwwEntry::{ id: "p1", updated_at_ms: 100L, deleted_at_ms: None, raw_fields: [json::field("b", json::JsonValue::JStr("2")), json::field("a", json::JsonValue::JStr("1"))] }
+  debug_assert(lww_entry_signature(e1) == lww_entry_signature(e2), "canonical signature ignores field order")
+
+  // Once in ordered mode (last_sync_seq=2), sync_seq=0 AND sync_seq=2 are rejected (returns false, zero side effects)!
+  let empty_doc = must_ok(zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":9999,\"spaces\":[],\"favorites\":[],\"pinnedTabs\":[]}"))
+  debug_assert(!store.load_remote_snapshot(SyncUiState::Synced(9999L), [("z", empty_doc)], [], synced_at_ms=9999L, sync_seq=0), "sync_seq=0 rejected in ordered mode")
+  debug_assert(!store.load_remote_snapshot(SyncUiState::Synced(9999L), [("z", empty_doc)], [], synced_at_ms=9999L, sync_seq=2), "sync_seq=2 rejected as duplicate")
+  debug_assert(store.view.spaces.length() == 1, "rejected snapshots had zero side effects")
+
+  // Same-ms edit settlement + stale sync_seq WITH valid uploaded_pin_sigs MUST NOT settle pending!
+  let pid = must_ok(store.pin_url_to_space("https://zan.bz/e", "V1", "sp-1", 6000L))
+  let v1_sig = lww_entry_signature(store.pending_pins()[0])
+  let _ = must_ok(store.pin_url_to_space("https://zan.bz/e", "V2", "sp-1", 6000L))
+  let v2_sig = lww_entry_signature(store.pending_pins()[0])
+  store.mark_local_pins_uploaded([(pid, v1_sig)])
+  debug_assert(store.pending_pin_count() == 1, "V1 ack must not drop V2")
+  debug_assert(!store.load_remote_snapshot(SyncUiState::Synced(6000L), [("z", desk_z), ("a", mob_a)], [], uploaded_pin_sigs=[(pid, v2_sig)], synced_at_ms=6000L, sync_seq=2), "stale seq=2 rejected even with valid uploaded_pin_sigs")
+  debug_assert(store.pending_pin_count() == 1, "rejected stale seq=2 MUST NOT settle pending pins")
+  debug_assert(store.load_remote_snapshot(SyncUiState::Synced(4000L), [("z", desk_z), ("a", mob_a)], [], uploaded_pin_sigs=[(pid, v2_sig)], synced_at_ms=4000L, sync_seq=3), "seq=3 accepted even with clock rollback 4000 < 5000")
+  debug_assert(store.pending_pin_count() == 0, "atomic uploaded_pin_sigs settled V2")
+
+  // Unpin tombstone + remote self tombstone settlement.
+  let _ = must_ok(store.unpin_from_space(pid, 7000L))
+  debug_assert(store.pending_pins()[0].deleted_at_ms == Some(7000L), "unpin records tombstone")
+  let rem_tomb = must_ok(zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":8000,\"spaces\":[],\"favorites\":[],\"pinnedTabs\":[{\"id\":\"" + pid + "\",\"updated_at_ms\":10,\"deleted_at_ms\":8000}]}"))
+  debug_assert(store.load_remote_snapshot(SyncUiState::Synced(8000L), [("z", desk_z), ("a", rem_tomb)], [], synced_at_ms=8000L, sync_seq=4), "seq=4 accepted")
+  debug_assert(store.pending_pin_count() == 0, "remote tombstone settles local pending")
+}
+
+test "P0 #1: cold-start merge preserves top-level unknown, pin A + extra, tombstone C, same-ms V2 win, and lost-response PATCH retry" {
+  let srv = MockDriveServer::new()
+  let _ = srv.seed("v1/devices/mac-z/spaces.json", "{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"updated_at_ms\":4000}],\"favorites\":[],\"pinnedTabs\":[]}")
+  let _ = srv.seed(
+    "v1/devices/ios-a/spaces.json",
+    "{\"updated_at_ms\":4000,\"future_top\":true,\"spaces\":[],\"favorites\":[],\"pinnedTabs\":[{\"id\":\"pin-a\",\"title\":\"V1\",\"url\":\"https://zan.bz/a\",\"space_id\":\"sp-work\",\"updated_at_ms\":3000,\"extra_a\":\"keep\"},{\"id\":\"pin-c\",\"updated_at_ms\":3100,\"deleted_at_ms\":3500}]}",
+  )
+
+  let pin_b = pin_to_space("pin-b", "https://zan.bz/b", "Pin B", "sp-work", 6000L)
+  let pin_a_v2 = pin_to_space("pin-a", "https://zan.bz/a", "V2", "sp-work", 3000L)
+  let input = DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [pin_b, pin_a_v2], history_cursors: Map::new(), now_ms: 6500L }
+
+  // Round 1: PATCH writes to server then drops response -> client gets Err & does NOT settle pending!
+  srv.fail_patch_after_write = true
+  debug_assert(run_drive_sync_cycle(input, fn(req) { srv.handle(req) }).is_err(), "lost-response PATCH returns Err")
+
+  // Round 2: Retry with original pending pins converges idempotently to exact 3 entries and settles both!
+  let out2 = must_sync(run_drive_sync_cycle(input, fn(req) { srv.handle(req) }))
+  debug_assert(out2.uploaded_pin_sigs.length() == 2, "both pending pins settled on retry")
+  let uploaded_raw = must_some(srv.entries.get("v1/devices/ios-a/spaces.json"), "self spaces.json").body
+  debug_assert(uploaded_raw.contains("\"future_top\":true"), "top-level unknown field preserved")
+  let parsed = must_ok(zan_sync_core::parse_spaces_doc(uploaded_raw))
+  let mut saw_a = false
+  let mut saw_b = false
+  let mut saw_c = false
+  for p in parsed.pinned_tabs {
+    if p.id == "pin-a" {
+      saw_a = true
+      debug_assert(zan_sync_core::j_get_str(p.raw_fields, "title") == Some("V2"), "same-ms local V2 overwrote remote self V1")
+      debug_assert(zan_sync_core::j_get_str(p.raw_fields, "extra_a") == Some("keep"), "pin-a unknown field carried forward")
+    } else if p.id == "pin-b" {
+      saw_b = true
+    } else if p.id == "pin-c" {
+      saw_c = true
+      debug_assert(p.deleted_at_ms == Some(3500L), "pin-c tombstone deleted_at_ms == Some(3500L) preserved")
+    }
+  }
+  debug_assert(saw_a && saw_b && saw_c && parsed.pinned_tabs.length() == 3, "all 3 entries preserved idempotently")
+}
+
+test "P0 + P1 #1 + P1 #3: strict pending_pins restore/upload validation, tabs.json field typing, and 32 MiB pre-flight (0 writes)" {
+  // 1. restore_pending_pins_json & restore_pending_pins_envelope reject url:7 without mutating existing pending (exact pin.id preserved)!
+  let store = MobileSyncStore::signed_out(device_id="ios-a")
+  let orig_pid = must_ok(store.pin_url_to_space("https://zan.bz/good", "Good", "sp-1", 1000L))
+  let bad_pins_json = "{\"updated_at_ms\":2000,\"pinnedTabs\":[{\"id\":\"p-bad\",\"url\":7,\"space_id\":\"sp-1\",\"updated_at_ms\":2000}]}"
+  debug_assert(store.restore_pending_pins_json(bad_pins_json).is_err(), "restore_pending_pins_json rejects url:7")
+  debug_assert(store.pending_pin_count() == 1 && store.pending_pins()[0].id == orig_pid, "failed restore_pending_pins_json preserves original pin.id")
+  let bad_env = "{\"account_key\":\"a@example.com\",\"device_id\":\"ios-a\",\"spaces_doc\":" + bad_pins_json + "}"
+  debug_assert(store.restore_pending_pins_envelope(bad_env, "a@example.com").is_err(), "restore_pending_pins_envelope rejects url:7")
+  debug_assert(store.pending_pin_count() == 1 && store.pending_pins()[0].id == orig_pid, "failed restore_pending_pins_envelope preserves original pin.id")
+
+  // 2. Direct mistyped pending_pins AND mismatched deleted_at_ms (missing in raw_fields) -> Err, 0 POST, 0 PATCH, remote valid pin untouched!
+  let srv = MockDriveServer::new()
+  let orig_self = "{\"updated_at_ms\":4000,\"spaces\":[],\"favorites\":[],\"pinnedTabs\":[{\"id\":\"p\",\"title\":\"Valid\",\"url\":\"https://zan.bz/p\",\"space_id\":\"sp-1\",\"updated_at_ms\":4000}]}"
+  let _ = srv.seed("v1/devices/ios-a/spaces.json", orig_self)
+  let bad_entry = zan_sync_core::LwwEntry::{
+    id: "p-bad", updated_at_ms: 5000L, deleted_at_ms: None,
+    raw_fields: [json::field("id", json::JsonValue::JStr("p-bad")), json::field("url", json::JsonValue::JInt(7L)), json::field("space_id", json::JsonValue::JStr("sp-1")), json::field("updated_at_ms", json::JsonValue::JInt(5000L))],
+  }
+  let bad_in = DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [bad_entry], history_cursors: Map::new(), now_ms: 5000L }
+  debug_assert(run_drive_sync_cycle(bad_in, fn(req) { srv.handle(req) }).is_err(), "mistyped pending_pins rejected")
+  debug_assert(srv.create_count == 0 && srv.patch_count == 0, "0 POST and 0 PATCH on mistyped pending_pins")
+  // P0: deleted_at_ms: Some(20L) but raw_fields lacks deleted_at_ms -> MUST fail with 0 writes!
+  let missing_del_entry = zan_sync_core::LwwEntry::{
+    id: "p-tomb-bad", updated_at_ms: 5000L, deleted_at_ms: Some(20L),
+    raw_fields: [json::field("id", json::JsonValue::JStr("p-tomb-bad")), json::field("url", json::JsonValue::JStr("https://zan.bz/x")), json::field("space_id", json::JsonValue::JStr("sp-1")), json::field("updated_at_ms", json::JsonValue::JInt(5000L))],
+  }
+  let bad_tomb_in = DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [missing_del_entry], history_cursors: Map::new(), now_ms: 5000L }
+  debug_assert(run_drive_sync_cycle(bad_tomb_in, fn(req) { srv.handle(req) }).is_err(), "deleted_at_ms missing in raw_fields rejected")
+  debug_assert(srv.create_count == 0 && srv.patch_count == 0, "0 POST and 0 PATCH on mismatched deleted_at_ms")
+  debug_assert(must_some(srv.entries.get("v1/devices/ios-a/spaces.json"), "self").body == orig_self, "remote valid pin untouched")
+
+  // Top-level "pinnedTabs":{} in remote self spaces.json -> rejected with 0 PATCH!
+  let _ = srv.seed("v1/devices/ios-a/spaces.json", "{\"updated_at_ms\":4000,\"pinnedTabs\":{}}")
+  let clean_in = DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 6000L }
+  debug_assert(run_drive_sync_cycle(clean_in, fn(req) { srv.handle(req) }).is_err(), "top-level pinnedTabs:{} rejected")
+  debug_assert(srv.patch_count == 0, "0 PATCH on pinnedTabs:{}")
+  let _ = srv.seed("v1/devices/ios-a/spaces.json", orig_self)
+
+  // 3. P1 #1/#3: tabs.json non-null fields reject explicit null + wrong types; unknown extra fields like id:42 pass & preserved!
+  for bad_tabs in [
+    "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":null}]}",
+    "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"title\":null}]}",
+    "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"updated_at_ms\":null}]}",
+    "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"pinned\":null}]}",
+    "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"updated_at_ms\":\"bad\"}]}",
+    "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"pinned\":\"false\"}]}",
+    "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"title\":7}]}",
+  ] {
+    let _ = srv.seed("v1/devices/mac-z/tabs.json", bad_tabs)
+    debug_assert(run_drive_sync_cycle(clean_in, fn(req) { srv.handle(req) }).is_err(), "mistyped or null remote tabs.json rejected")
+    debug_assert(srv.create_count == 0 && srv.patch_count == 0, "0 writes on mistyped remote tabs.json")
+  }
+  let _ = srv.seed("v1/devices/mac-z/tabs.json", "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://zan.bz/x\",\"title\":\"ExtraTab\",\"id\":42,\"folder_id\":99,\"pinned\":true}]}")
+
+  // 4. P1 #2: max_upload_bytes > 32 MiB rejected; tabs.json <= limit while merged spaces.json > limit rejected BEFORE first upload (0 POST / 0 PATCH)!
+  debug_assert(run_drive_sync_cycle(clean_in, fn(req) { srv.handle(req) }, max_upload_bytes=33554433L).is_err(), ">32 MiB max_upload_bytes rejected")
+  debug_assert(srv.create_count == 0 && srv.patch_count == 0, "0 writes on >32 MiB max_upload_bytes")
+  let valid_tomb = zan_sync_core::LwwEntry::{
+    id: "p-tomb-ok", updated_at_ms: 5500L, deleted_at_ms: Some(5500L),
+    raw_fields: [json::field("id", json::JsonValue::JStr("p-tomb-ok")), json::field("updated_at_ms", json::JsonValue::JInt(5500L)), json::field("deleted_at_ms", json::JsonValue::JInt(5500L))],
+  }
+  let tomb_in = DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [valid_tomb], history_cursors: Map::new(), now_ms: 6000L }
+  // tabs.json (~50 bytes) <= 120 bytes, merged spaces.json (>180 bytes) > 120 bytes -> MUST fail BEFORE uploading tabs.json!
+  debug_assert(run_drive_sync_cycle(tomb_in, fn(req) { srv.handle(req) }, max_upload_bytes=120L).is_err(), "second doc (spaces.json) size overflow rejected before first upload")
+  debug_assert(srv.create_count == 0 && srv.patch_count == 0, "0 POST and 0 PATCH when spaces.json exceeds limit")
+
+  // With default 32 MiB limit, valid tombstone + extra-field tabs.json succeeds and re-parsed tombstone preserves deleted_at_ms!
+  let out_ok = must_sync(run_drive_sync_cycle(tomb_in, fn(req) { srv.handle(req) }))
+  debug_assert(out_ok.other_devices.length() == 1 && out_ok.other_devices[0].tabs.length() == 1, "tabs.json with extra id:42 synced")
+  let reparsed = must_ok(zan_sync_core::parse_spaces_doc(must_some(srv.entries.get("v1/devices/ios-a/spaces.json"), "self").body))
+  let mut saw_tomb = false
+  for p in reparsed.pinned_tabs { if p.id == "p-tomb-ok" && p.deleted_at_ms == Some(5500L) { saw_tomb = true } }
+  debug_assert(saw_tomb, "valid uploaded tombstone re-parsed with deleted_at_ms == Some(5500L)")
+}
+
+test "P1 #2: DAL Content-Length 200 guard, disjoint 200/416 resets, 206 Range counts, deletes vanish, and meta.json 404 skip" {
+  let srv = MockDriveServer::new()
+  srv.max_chunk_bytes = 64
+  let hpath = "v1/devices/mac-z/history/2026-12-27T10.jsonl"
+  let dpath = "v1/devices/mac-z/deletes.jsonl"
+  let mfid = srv.seed("v1/devices/mac-z/meta.json", "{\"device_name\":\"Mac\"}")
+  srv.force_404_fid = mfid // exact 404 on meta.json MUST skip cleanly!
+  let l1 = "{\"url\":\"https://zan.bz/1\",\"title\":\"One\",\"visited_at_ms\":1000,\"visit_id\":\"v1\"}\n"
+  let l2 = "{\"url\":\"https://zan.bz/2\",\"title\":\"Two\",\"visited_at_ms\":2000,\"visit_id\":\"v2\"}\n"
+  let _ = srv.seed(hpath, l1 + l2)
+  let _ = srv.seed(dpath, "{\"url\":\"https://zan.bz/1\",\"deleted_at_ms\":1500}\n")
+
+  let store = MobileSyncStore::signed_out(device_id="ios-a")
+  let out1 = must_sync(run_drive_sync_cycle(DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 5000L }, fn(req) { srv.handle(req) }))
+  let _ = store.load_remote_snapshot(SyncUiState::Synced(5000L), out1.remote_spaces, out1.other_devices, history_visit_buckets=out1.history_visit_buckets, history_delete_buckets=out1.history_delete_buckets, active_history_paths=Some(out1.active_history_paths), synced_at_ms=5000L, sync_seq=1)
+  debug_assert(store.view.recent_history.length() == 1 && store.view.recent_history[0].visit_id == "v2", "round 1: meta 404 skipped, v1 hidden by deletes.jsonl")
+
+  // Multi-chunk 206 Range append: verify >= 2 Range requests and advancing start offsets!
+  let l3 = "{\"url\":\"https://zan.bz/3\",\"title\":\"Three\",\"visited_at_ms\":3000,\"visit_id\":\"v3\"}\n"
+  let l4 = "{\"url\":\"https://zan.bz/4\",\"title\":\"Four\",\"visited_at_ms\":4000,\"visit_id\":\"v4\"}\n"
+  must_some(srv.entries.get(hpath), "hpath 2").body = l1 + l2 + l3 + l4
+  srv.range_starts.clear()
+  let out2 = must_sync(run_drive_sync_cycle(DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: out1.history_cursors, now_ms: 6000L }, fn(req) { srv.handle(req) }))
+  debug_assert(srv.range_starts.length() >= 2 && srv.range_starts[1] == srv.range_starts[0] + 64, "multi-chunk 206 issued >=2 advancing Range requests")
+  let _ = store.load_remote_snapshot(SyncUiState::Synced(6000L), out2.remote_spaces, out2.other_devices, history_visit_buckets=out2.history_visit_buckets, history_delete_buckets=out2.history_delete_buckets, active_history_paths=Some(out2.active_history_paths), synced_at_ms=6000L, sync_seq=2)
+  debug_assert(store.view.recent_history.length() == 3, "v2+v3+v4 visible")
+
+  // Range returning HTTP 200 with bad Content-Length (> actual body) -> DAL rejects with Err, old bucket untouched!
+  let l_disjoint_200 = "{\"url\":\"https://zan.bz/d200-long-replacement-body-exceeding-prev-bytes-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"title\":\"Disjoint200\",\"visited_at_ms\":7000,\"visit_id\":\"v_d200\"}\n"
+  must_some(srv.entries.get(hpath), "hpath bad200").body = l_disjoint_200 + l_disjoint_200
+  srv.force_range_status = 200
+  srv.force_range_bad_cl = true
+  debug_assert(run_drive_sync_cycle(DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: out2.history_cursors, now_ms: 6500L }, fn(req) { srv.handle(req) }).is_err(), "HTTP 200 bad Content-Length rejected by DAL")
+  debug_assert(store.view.recent_history.length() == 3, "old bucket preserved after failed 200")
+
+  // Range returning HTTP 200 with valid Content-Length and DISJOINT visit ID -> old IDs purged, only v_d200 remains!
+  srv.force_range_status = 200
+  let out3 = must_sync(run_drive_sync_cycle(DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: out2.history_cursors, now_ms: 7000L }, fn(req) { srv.handle(req) }))
+  let _ = store.load_remote_snapshot(SyncUiState::Synced(7000L), out3.remote_spaces, out3.other_devices, history_visit_buckets=out3.history_visit_buckets, history_delete_buckets=out3.history_delete_buckets, active_history_paths=Some(out3.active_history_paths), synced_at_ms=7000L, sync_seq=3)
+  debug_assert(store.view.recent_history.length() == 1 && store.view.recent_history[0].visit_id == "v_d200", "HTTP 200 disjoint reset purged old IDs")
+
+  // Range returning HTTP 416 with DISJOINT visit ID -> old v_d200 purged, only v_d416 remains!
+  let l_disjoint_416 = "{\"url\":\"https://zan.bz/1\",\"title\":\"Disjoint416-Long-Payload-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"visited_at_ms\":1000,\"visit_id\":\"v_d416\"}\n"
+  must_some(srv.entries.get(hpath), "hpath 416").body = l_disjoint_416 + l_disjoint_416
+  srv.force_range_status = 416
+  let out4 = must_sync(run_drive_sync_cycle(DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: out3.history_cursors, now_ms: 8000L }, fn(req) { srv.handle(req) }))
+  let _ = store.load_remote_snapshot(SyncUiState::Synced(8000L), out4.remote_spaces, out4.other_devices, history_visit_buckets=out4.history_visit_buckets, history_delete_buckets=out4.history_delete_buckets, active_history_paths=Some(out4.active_history_paths), synced_at_ms=8000L, sync_seq=4)
+  debug_assert(store.view.recent_history.length() == 0, "v_d416 (url=/1 @1000ms) is currently hidden by deletes.jsonl (@1500ms)")
+
+  // Remove deletes.jsonl -> delete bucket pruned and hidden visit v_d416 reappears!
+  let _ = srv.entries.remove(dpath)
+  let out5 = must_sync(run_drive_sync_cycle(DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: out4.history_cursors, now_ms: 9000L }, fn(req) { srv.handle(req) }))
+  let _ = store.load_remote_snapshot(SyncUiState::Synced(9000L), out5.remote_spaces, out5.other_devices, history_visit_buckets=out5.history_visit_buckets, history_delete_buckets=out5.history_delete_buckets, active_history_paths=Some(out5.active_history_paths), synced_at_ms=9000L, sync_seq=5)
+  debug_assert(store.view.recent_history.length() == 1 && store.view.recent_history[0].visit_id == "v_d416", "vanished deletes.jsonl restored previously hidden visit")
+
+  // First 206 non-EOF chunk followed by HTTP 416 on second chunk -> resets to 0 and rebuilds cleanly!
+  let l_mid1 = "{\"url\":\"https://zan.bz/m1\",\"title\":\"MidChunkOne-Padding-0123456789abcdef\",\"visited_at_ms\":9100,\"visit_id\":\"v_m1\"}\n"
+  let l_mid2 = "{\"url\":\"https://zan.bz/m2\",\"title\":\"MidChunkTwo-Padding-0123456789abcdef\",\"visited_at_ms\":9200,\"visit_id\":\"v_m2\"}\n"
+  must_some(srv.entries.get(hpath), "hpath mid416").body = l_disjoint_416 + l_disjoint_416 + l_mid1 + l_mid2
+  srv.range_starts.clear()
+  srv.force_416_on_second_range = true
+  let out5b = must_sync(run_drive_sync_cycle(DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: out5.history_cursors, now_ms: 9500L }, fn(req) { srv.handle(req) }))
+  let _ = store.load_remote_snapshot(SyncUiState::Synced(9500L), out5b.remote_spaces, out5b.other_devices, history_visit_buckets=out5b.history_visit_buckets, history_delete_buckets=out5b.history_delete_buckets, active_history_paths=Some(out5b.active_history_paths), synced_at_ms=9500L, sync_seq=6)
+  debug_assert(store.view.recent_history.length() == 3, "mid-stream 206->416 reset cleanly rebuilt v_d416+v_m1+v_m2")
+
+  // Longer replacement file with swapped file_id -> file_id change alone triggers reset and purges old bucket!
+  let l_swap_long = "{\"url\":\"https://zan.bz/swap-long-replacement-exceeding-all-previous-bytes-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"title\":\"SwappedLong\",\"visited_at_ms\":9600,\"visit_id\":\"v_swap\"}\n"
+  let swap_body = l_swap_long + l_swap_long + l_swap_long + l_swap_long
+  debug_assert(swap_body.to_bytes().length() > must_some(srv.entries.get(hpath), "prev").body.to_bytes().length(), "swapped file strictly longer")
+  let _ = srv.seed(hpath, swap_body)
+  let out6 = must_sync(run_drive_sync_cycle(DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: out5b.history_cursors, now_ms: 9700L }, fn(req) { srv.handle(req) }))
+  let _ = store.load_remote_snapshot(SyncUiState::Synced(9700L), out6.remote_spaces, out6.other_devices, history_visit_buckets=out6.history_visit_buckets, history_delete_buckets=out6.history_delete_buckets, active_history_paths=Some(out6.active_history_paths), synced_at_ms=9700L, sync_seq=7)
+  debug_assert(store.view.recent_history.length() == 1 && store.view.recent_history[0].visit_id == "v_swap", "longer file_id swap purged old bucket")
+
+  // Remote history visit file vanishes -> visit bucket pruned from MobileSyncStore!
+  let _ = srv.entries.remove(hpath)
+  let out7 = must_sync(run_drive_sync_cycle(DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: out6.history_cursors, now_ms: 9800L }, fn(req) { srv.handle(req) }))
+  let _ = store.load_remote_snapshot(SyncUiState::Synced(9800L), out7.remote_spaces, out7.other_devices, history_visit_buckets=out7.history_visit_buckets, history_delete_buckets=out7.history_delete_buckets, active_history_paths=Some(out7.active_history_paths), synced_at_ms=9800L, sync_seq=8)
+  debug_assert(store.view.recent_history.length() == 0, "vanished history visit bucket pruned")
+}
+
+test "HTTP 401/429 mapping, 100-page safety limit, should_cancel 0 writes, and structured parse_tabs_doc incognito zero-leak" {
+  let srv = MockDriveServer::new()
+  let normal_tab = MobileTab::{ id: "t1", url: "https://zan.bz/open", title: "Open", incognito: false, last_active_ms: 1000L, archived_at_ms: None, space_id: None, can_go_back: false }
+  let incog_tab = MobileTab::{ id: "t2", url: "https://secret.example/private", title: "Private", incognito: true, last_active_ms: 1000L, archived_at_ms: None, space_id: None, can_go_back: false }
+  let archived_tab = MobileTab::{ id: "t3", url: "https://archived.example/old", title: "Old", incognito: false, last_active_ms: 1000L, archived_at_ms: Some(900L), space_id: None, can_go_back: false }
+  let base_in = DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [normal_tab, incog_tab, archived_tab], pending_pins: [], history_cursors: Map::new(), now_ms: 10000L }
+
+  srv.force_status = 401
+  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }) is Err(SyncFailureKind::AuthExpired), "HTTP 401 -> AuthExpired")
+  srv.force_status = 429
+  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }) is Err(SyncFailureKind::RateLimited), "HTTP 429 -> RateLimited")
+  srv.force_status = 0
+
+  srv.force_infinite_pages = true
+  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }).is_err(), "100-page safety limit fails explicitly")
+  srv.force_infinite_pages = false
+
+  let cancel_after_list = [0]
+  let res_cancel = run_drive_sync_cycle(base_in, fn(req) { cancel_after_list[0] += 1; srv.handle(req) }, should_cancel=fn() { cancel_after_list[0] >= 1 })
+  debug_assert(res_cancel.is_err() && srv.create_count == 0 && srv.patch_count == 0, "should_cancel aborts with 0 Drive writes")
+
+  let _ = must_sync(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }))
+  let tabs_doc = must_ok(zan_sync_core::parse_tabs_doc(must_some(srv.entries.get("v1/devices/ios-a/tabs.json"), "self tabs.json").body))
+  debug_assert(tabs_doc.tabs.length() == 1 && tabs_doc.tabs[0].url == "https://zan.bz/open", "structured parse_tabs_doc confirms only normal non-archived tab uploaded")
+}
+
+test "strict #1528 history JSONL rejects bad lines without advancing cursor and commits only at newline" {
+  let good = "{\"url\":\"https://zan.bz/a\",\"title\":\"A\",\"visited_at_ms\":1000,\"visit_id\":\"v1\"}\n"
+  let partial = "{\"url\":\"https://zan.bz/b\",\"title\":\"B\",\"visited_at_ms\":2000,\"visit_id\":\"v2\"}"
+  let (visits, cur) = must_ok(decode_history_jsonl_appendable((good + partial).to_bytes(), 0L))
+  debug_assert(visits.length() == 1 && cur == good.to_bytes().length().to_int64(), "cursor commits only at newline")
+  debug_assert(decode_history_jsonl_appendable((good + "{\"url\":\"https://x\",\"title\":123,\"visited_at_ms\":2000,\"visit_id\":\"v2\"}\n").to_bytes(), 0L).is_err(), "bad line rejected")
+  debug_assert(must_ok(decode_history_deletes_jsonl_appendable("{\"url\":\"https://x\",\"deleted_at_ms\":3000}\n".to_bytes(), 0L)).0.length() == 1, "valid delete parsed")
+}
