@@ -165,12 +165,75 @@ void TestCardSideShadowFadeStops() {
   }
 }
 
+void TestCardSideShadowFractionalDpiOverlap() {
+  const zan::InsetRect strip{0, 0, 4, 800};
+
+  // Integer DPI (overlap = 0): exact 4 DIP strip preserved.
+  const auto exact_ltr = zan::ComputeCardSideShadowPiece(
+      strip, zan::InsetRect{4, 8, 1028, 784}, 10.0f, /*is_rtl=*/false);
+  Check(exact_ltr.visible &&
+            exact_ltr.bounds_in_host == (zan::InsetRect{0, 0, 4, 800}) &&
+            exact_ltr.container_in_tile == (zan::InsetRect{4, 8, 1028, 784}),
+        "integer DPI LTR left sidebar keeps full 4 DIP side shadow piece");
+
+  // Windows fractional DPI (125%/150%/175%): GetVerticalTabStripContentOverlap()
+  // overlaps MultiContentsView by 1 DIP onto resize_area_ (card.x == 3).
+  const auto frac_ltr_left = zan::ComputeCardSideShadowPiece(
+      strip, zan::InsetRect{3, 8, 1029, 784}, 10.0f, /*is_rtl=*/false);
+  Check(frac_ltr_left.visible &&
+            frac_ltr_left.bounds_in_host == (zan::InsetRect{0, 0, 3, 800}) &&
+            frac_ltr_left.container_in_tile == (zan::InsetRect{3, 8, 1029, 784}),
+        "fractional DPI LTR left sidebar trims side shadow to 3 DIP flush with card");
+
+  // Fractional DPI right-side docked sidebar: card.right() == strip.x + 1 == 1.
+  const auto frac_ltr_right = zan::ComputeCardSideShadowPiece(
+      strip, zan::InsetRect{-1028, 8, 1029, 784}, 10.0f, /*is_rtl=*/false);
+  Check(frac_ltr_right.visible &&
+            frac_ltr_right.bounds_in_host == (zan::InsetRect{1, 0, 3, 800}) &&
+            frac_ltr_right.container_in_tile ==
+                (zan::InsetRect{-1029, 8, 1029, 784}),
+        "fractional DPI LTR right sidebar trims side shadow to [1,4) flush with card");
+
+  // Fractional DPI RTL left sidebar (visually right of card): logical bounds
+  // mirror inside strip to physical [1,4) and paint card flush at right()==0.
+  const auto frac_rtl = zan::ComputeCardSideShadowPiece(
+      strip, zan::InsetRect{-1028, 8, 1029, 784}, 10.0f, /*is_rtl=*/true);
+  Check(frac_rtl.visible &&
+            frac_rtl.bounds_in_host == (zan::InsetRect{0, 0, 3, 800}) &&
+            zan::MirrorInsetRectInHost(strip, frac_rtl.bounds_in_host, true) ==
+                (zan::InsetRect{1, 0, 3, 800}) &&
+            zan::MirrorContainerInTileForPaint(
+                frac_rtl.bounds_in_host.w, frac_rtl.container_in_tile, true) ==
+                (zan::InsetRect{-1029, 8, 1029, 784}),
+        "fractional DPI RTL mirrors piece bounds and painted card flush at seam");
+
+  // Deeper overlap (> 1 DIP) or floating sidebar must still produce no piece.
+  Check(!zan::ComputeCardSideShadowPiece(
+             strip, zan::InsetRect{2, 8, 1030, 784}, 10.0f, false)
+             .visible,
+        "2 DIP overlap is rejected (not a fractional-DPI seam)");
+  Check(!zan::ComputeCardSideShadowPiece(
+             strip, zan::InsetRect{-1027, 8, 1029, 784}, 10.0f, false)
+             .visible,
+        "2 DIP right-sidebar overlap is rejected");
+  Check(!zan::ComputeCardSideShadowPiece(
+             zan::InsetRect{0, 0, 1, 800}, zan::InsetRect{0, 8, 100, 784}, 10.0f,
+             false)
+             .visible,
+        "1 DIP strip fully covered by 1 DIP overlap produces no empty piece");
+  Check(!zan::ComputeCardSideShadowPiece(
+             strip, zan::InsetRect{5, 8, 1027, 784}, 10.0f, false)
+             .visible,
+        "positive gap between strip and card still produces no side piece");
+}
+
 }  // namespace
 
 int main() {
   TestResizeAreaTransparencyAndVisibility();
   TestDockingFlyoutCornerRadiiAndShadow();
   TestCardSideShadowFadeStops();
+  TestCardSideShadowFractionalDpiOverlap();
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);
     return 1;
