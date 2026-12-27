@@ -81,6 +81,7 @@ jobs:
       ui_win: ${{ steps.filter.outputs.ui_win }}
       ui_win_pr: ${{ steps.filter.outputs.ui_win_pr }}
       browser: ${{ steps.filter.outputs.browser }}
+      browser_full: ${{ steps.filter.outputs.browser_full }}
       leak_long: ${{ steps.filter.outputs.leak_long }}
       patch_cold: ${{ steps.filter.outputs.patch_cold }}
       mobile: ${{ steps.filter.outputs.mobile }}
@@ -216,10 +217,18 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TIER: ${{ inputs.browser_tier }}
+          BROWSER_FULL: ${{ steps.filter.outputs.browser_full }}
         run: |
           set -euo pipefail
           case "${EVENT_NAME}" in
-            merge_group|push|pull_request)
+            merge_group)
+              if [[ "${BROWSER_FULL:-false}" == "true" ]]; then
+                tier=full
+              else
+                tier=smoke
+              fi
+              ;;
+            pull_request|push)
               tier=smoke
               ;;
             schedule)
