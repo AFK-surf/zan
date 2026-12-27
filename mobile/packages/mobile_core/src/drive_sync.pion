@@ -235,7 +235,6 @@ pub fn run_drive_sync_cycle(
       if resp.status == 404 { continue }
       let res = match dal::parse_gdrive_read_response(resp, None, DRIVE_MAX_FILE_BYTES) { Ok(v) => v; Err(err) => return Err(map_dal_error(err)) }
       let raw = res.data.to_string()
-      if validate_device_meta_json_strict(raw) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
       let meta = match zan_sync_core::parse_device_meta(raw) { Ok(m) => m; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
       if meta.device_name != "" { device_names.set(dev_id, meta.device_name) }
     }
@@ -257,15 +256,14 @@ pub fn run_drive_sync_cycle(
       check_cancelled(should_cancel)?
       let res = read_drive_file_full(input.config, entry.file_id, exec)?
       let raw = res.data.to_string()
-      if validate_spaces_doc_json_strict(raw) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
       let doc = match zan_sync_core::parse_spaces_doc(raw) { Ok(d) => d; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+      if validate_spaces_doc_lww_invariants(doc) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
       if dev_id == input.self_device_id { remote_self_spaces = Some(doc) }
       remote_spaces.push((dev_id, doc))
     } else if rel == "tabs.json" && dev_id != input.self_device_id {
       check_cancelled(should_cancel)?
       let res = read_drive_file_full(input.config, entry.file_id, exec)?
       let raw = res.data.to_string()
-      if validate_tabs_doc_json_strict(raw) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
       let tdoc = match zan_sync_core::parse_tabs_doc(raw) { Ok(d) => d; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
       other_devices.push(zan_sync_core::OtherDeviceTabs::{ device_id: dev_id, device_name: device_names.get(dev_id).unwrap_or(dev_id), platform: tdoc.platform, updated_at_ms: tdoc.updated_at_ms, tabs: tdoc.tabs, extra: tdoc.extra })
     } else if rel == "deletes.jsonl" || is_hour_bucket_rel_path(rel) {
@@ -294,7 +292,7 @@ pub fn run_drive_sync_cycle(
 
   // Pre-flight BOTH final output documents (strict schema + secret guard + 32 MiB limit) BEFORE any Drive write.
   let self_tabs_wire = zan_sync_core::stringify_tabs_doc(build_mobile_device_tabs(input.normal_tabs, input.platform, input.now_ms))
-  if validate_tabs_doc_json_strict(self_tabs_wire) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound tabs.json: " + msg)) }
+  if zan_sync_core::parse_tabs_doc(self_tabs_wire) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound tabs.json: " + msg)) }
   if validate_outbound_sync_payload(self_tabs_wire) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
   if check_drive_upload_size_limit(self_tabs_wire, max_bytes=max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
 
@@ -306,7 +304,10 @@ pub fn run_drive_sync_cycle(
     // so same-ms local edits win over stale remote self while carrying forward unknown fields.
     let merged_self = zan_sync_core::merge_spaces_docs([(input.self_device_id, base_self), (input.self_device_id, delta)])
     let merged_wire = zan_sync_core::stringify_spaces_doc(merged_self)
-    if validate_spaces_doc_json_strict(merged_wire) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound spaces.json: " + msg)) }
+    match zan_sync_core::parse_spaces_doc(merged_wire) {
+      Ok(parsed_out) => if validate_spaces_doc_lww_invariants(parsed_out) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound spaces.json: " + msg)) }
+      Err(msg) => return Err(SyncFailureKind::TransportError("invalid outbound spaces.json: " + msg))
+    }
     if validate_outbound_sync_payload(merged_wire) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
     if check_drive_upload_size_limit(merged_wire, max_bytes=max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
     merged_self_opt = Some((merged_self, merged_wire))

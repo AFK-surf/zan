@@ -486,167 +486,41 @@ pub fn lww_entry_signature(e : zan_sync_core::LwwEntry) -> String {
   e.id + "|" + e.updated_at_ms.to_string() + "|" + del + "|" + json::stringify(json::JsonValue::JObj(sorted))
 }
 
-fn check_opt_str(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Unit, String] {
-  match zan_sync_core::j_get(fields, key) {
-    None | Some(json::JsonValue::JNull) | Some(json::JsonValue::JStr(_)) => Ok(())
-    _ => Err(ctx + " '" + key + "' must be string")
-  }
-}
-
-fn check_opt_int(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Unit, String] {
-  match zan_sync_core::j_get(fields, key) {
-    None | Some(json::JsonValue::JNull) | Some(json::JsonValue::JInt(_)) => Ok(())
-    _ => Err(ctx + " '" + key + "' must be integer")
-  }
-}
-
-fn check_opt_bool(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Unit, String] {
-  match zan_sync_core::j_get(fields, key) {
-    None | Some(json::JsonValue::JNull) | Some(json::JsonValue::JBool(_)) => Ok(())
-    _ => Err(ctx + " '" + key + "' must be boolean")
-  }
-}
-
-fn check_non_null_str(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Unit, String] {
-  match zan_sync_core::j_get(fields, key) {
-    None | Some(json::JsonValue::JStr(_)) => Ok(())
-    _ => Err(ctx + " '" + key + "' must be non-null string")
-  }
-}
-
-fn check_non_null_int(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Unit, String] {
-  match zan_sync_core::j_get(fields, key) {
-    None | Some(json::JsonValue::JInt(_)) => Ok(())
-    _ => Err(ctx + " '" + key + "' must be non-null integer")
-  }
-}
-
-fn check_non_null_bool(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Unit, String] {
-  match zan_sync_core::j_get(fields, key) {
-    None | Some(json::JsonValue::JBool(_)) => Ok(())
-    _ => Err(ctx + " '" + key + "' must be non-null boolean")
-  }
-}
-
-fn validate_lww_array_strict(arr : Array[json::JsonValue], list_name : String) -> Result[Unit, String] {
-  for item in arr {
-    let fields = match item { json::JsonValue::JObj(f) => f; _ => return Err(list_name + " entry must be object") }
-    match zan_sync_core::j_get(fields, "id") {
-      Some(json::JsonValue::JStr(s)) if zan_sync_core::trim_ws(s) != "" => ()
-      _ => return Err(list_name + " entry missing non-empty string 'id'")
-    }
-    match zan_sync_core::j_get(fields, "updated_at_ms") {
-      Some(json::JsonValue::JInt(_)) => ()
-      _ => return Err(list_name + " entry missing integer 'updated_at_ms'")
-    }
-    let is_tombstone = match zan_sync_core::j_get(fields, "deleted_at_ms") {
-      None | Some(json::JsonValue::JNull) => false
-      Some(json::JsonValue::JInt(_)) => true
-      _ => return Err(list_name + " entry 'deleted_at_ms' must be integer or null")
-    }
-    // Strictly aligned with `sync/pion/core/src/schema.pion` *_KNOWN field lists (unknown/extra fields left unconstrained).
-    if list_name == "pinnedTabs" {
-      if !is_tombstone {
-        match zan_sync_core::j_get(fields, "url") { Some(json::JsonValue::JStr(s)) if zan_sync_core::trim_ws(s) != "" => (); _ => return Err("pinnedTabs live entry missing non-empty string 'url'") }
-        match zan_sync_core::j_get(fields, "space_id") { Some(json::JsonValue::JStr(s)) if zan_sync_core::trim_ws(s) != "" => (); _ => return Err("pinnedTabs live entry missing non-empty string 'space_id'") }
-      } else {
-        check_opt_str(fields, "url", list_name)?; check_opt_str(fields, "space_id", list_name)?
+///| Enforces mobile LWW invariants stricter than `zan_sync_core::parse_lww_entry_value`:
+///| non-blank trimmed `id` and explicit integer `updated_at_ms` across all 6 `SpacesDoc` collections.
+pub fn validate_spaces_doc_lww_invariants(doc : zan_sync_core::SpacesDoc) -> Result[Unit, String] {
+  for list in [doc.spaces, doc.favorites, doc.folders, doc.pinned_tabs, doc.archived_tabs, doc.boosts] {
+    for e in list {
+      if zan_sync_core::trim_ws(e.id) == "" { return Err("LWW entry has blank id") }
+      match zan_sync_core::j_get_unique(e.raw_fields, "updated_at_ms", "LWW entry")? {
+        Some(json::JsonValue::JInt(_)) => ()
+        _ => return Err("LWW entry missing explicit integer 'updated_at_ms'")
       }
-      check_opt_str(fields, "title", list_name)?; check_opt_str(fields, "folder_id", list_name)?; check_opt_str(fields, "favicon_url", list_name)?; check_opt_int(fields, "order", list_name)?
-    } else if list_name == "spaces" {
-      for k in ["name", "icon", "color"] { check_opt_str(fields, k, list_name)? }
-      match zan_sync_core::j_get(fields, "theme") {
-        None | Some(json::JsonValue::JNull) | Some(json::JsonValue::JStr(_)) | Some(json::JsonValue::JObj(_)) => ()
-        _ => return Err("spaces 'theme' must be string or object")
-      }
-      check_opt_int(fields, "order", list_name)?
-    } else if list_name == "favorites" {
-      for k in ["url", "title", "favicon_url", "space_id"] { check_opt_str(fields, k, list_name)? }
-      check_opt_int(fields, "order", list_name)?
-    } else if list_name == "folders" {
-      for k in ["title", "space_id", "parent_id"] { check_opt_str(fields, k, list_name)? }
-      check_opt_int(fields, "order", list_name)?; check_opt_bool(fields, "collapsed", list_name)?
-    } else if list_name == "archivedTabs" {
-      for k in ["url", "title", "space_id"] { check_opt_str(fields, k, list_name)? }
-      check_opt_int(fields, "archived_at_ms", list_name)?
-    } else if list_name == "boosts" {
-      for k in ["name", "domain", "css", "js"] { check_opt_str(fields, k, list_name)? }
-      check_opt_bool(fields, "enabled", list_name)?
-    }
-  }
-  Ok(())
-}
-
-///| Fail-closed structural validator for `spaces.json` (preserves unknown top-level & entry fields).
-pub fn validate_spaces_doc_json_strict(raw : String) -> Result[Unit, String] {
-  let fields = zan_sync_core::parse_obj(raw, "spaces.json")?
-  if zan_sync_core::j_get(fields, "updated_at_ms") is Some(v) && !(v is json::JsonValue::JInt(_)) {
-    return Err("spaces.json 'updated_at_ms' must be integer")
-  }
-  for key in ["spaces", "favorites", "folders", "pinnedTabs", "archivedTabs", "boosts"] {
-    if zan_sync_core::j_get(fields, key) is Some(v) {
-      match v { json::JsonValue::JArr(arr) => validate_lww_array_strict(arr, key)?; _ => return Err("spaces.json '" + key + "' must be array") }
     }
   }
   Ok(())
 }
 
 ///| Validates pending `LwwEntry` list: requires exact `(id, updated_at_ms, deleted_at_ms)` presence & equality
-///| in `raw_fields`, plus serialized `pinnedTabs` schema check before restore or upload.
+///| in `raw_fields`, plus `zan_sync_core::parse_spaces_doc` schema validation before restore or upload.
 pub fn validate_pending_pin_entries(pins : Array[zan_sync_core::LwwEntry]) -> Result[Unit, String] {
   for p in pins {
     if zan_sync_core::trim_ws(p.id) == "" { return Err("pending pin has empty id") }
-    match zan_sync_core::j_get(p.raw_fields, "id") {
+    match zan_sync_core::j_get_unique(p.raw_fields, "id", "pending pin")? {
       Some(json::JsonValue::JStr(s)) if s == p.id => ()
       _ => return Err("pending pin raw_fields missing or mismatched 'id'")
     }
-    match zan_sync_core::j_get(p.raw_fields, "updated_at_ms") {
+    match zan_sync_core::j_get_unique(p.raw_fields, "updated_at_ms", "pending pin")? {
       Some(json::JsonValue::JInt(n)) if n == p.updated_at_ms => ()
       _ => return Err("pending pin raw_fields missing or mismatched 'updated_at_ms'")
     }
-    match (p.deleted_at_ms, zan_sync_core::j_get(p.raw_fields, "deleted_at_ms")) {
+    match (p.deleted_at_ms, zan_sync_core::j_get_unique(p.raw_fields, "deleted_at_ms", "pending pin")?) {
       (Some(d), Some(json::JsonValue::JInt(n))) if d == n => ()
       (None, None) | (None, Some(json::JsonValue::JNull)) => ()
       _ => return Err("pending pin raw_fields missing or mismatched 'deleted_at_ms'")
     }
   }
-  validate_spaces_doc_json_strict(zan_sync_core::stringify_spaces_doc(build_mobile_spaces_delta(pins, 0L)))
-}
-
-///| Fail-closed structural validator for `tabs.json` strictly aligned with `schema.pion::TabRecord` known fields.
-pub fn validate_tabs_doc_json_strict(raw : String) -> Result[Unit, String] {
-  let fields = zan_sync_core::parse_obj(raw, "tabs.json")?
-  if zan_sync_core::j_get(fields, "updated_at_ms") is Some(v) && !(v is json::JsonValue::JInt(_)) { return Err("tabs.json 'updated_at_ms' must be integer") }
-  if zan_sync_core::j_get(fields, "platform") is Some(v) && !(v is json::JsonValue::JStr(_)) { return Err("tabs.json 'platform' must be string") }
-  if zan_sync_core::j_get(fields, "tabs") is Some(v) {
-    match v {
-      json::JsonValue::JArr(arr) => {
-        for item in arr {
-          let tf = match item { json::JsonValue::JObj(f) => f; _ => return Err("tabs.json item must be object") }
-          check_non_null_str(tf, "url", "tabs.json item")?
-          check_non_null_str(tf, "title", "tabs.json item")?
-          check_non_null_int(tf, "updated_at_ms", "tabs.json item")?
-          check_non_null_bool(tf, "pinned", "tabs.json item")?
-          check_opt_str(tf, "space_id", "tabs.json item")?
-          check_opt_str(tf, "favicon_url", "tabs.json item")?
-          check_opt_int(tf, "last_active_ms", "tabs.json item")?
-        }
-      }
-      _ => return Err("tabs.json 'tabs' must be array")
-    }
-  }
-  Ok(())
-}
-
-///| Fail-closed structural validator for `meta.json` (preserves unknown fields).
-pub fn validate_device_meta_json_strict(raw : String) -> Result[Unit, String] {
-  let fields = zan_sync_core::parse_obj(raw, "meta.json")?
-  for sk in ["device_id", "device_name", "platform", "app_version"] {
-    if zan_sync_core::j_get(fields, sk) is Some(v) && !(v is json::JsonValue::JStr(_)) { return Err("meta.json '" + sk + "' must be string") }
-  }
-  for ik in ["schema_version", "updated_at_ms"] {
-    if zan_sync_core::j_get(fields, ik) is Some(v) && !(v is json::JsonValue::JInt(_)) { return Err("meta.json '" + ik + "' must be integer") }
-  }
+  let _ = zan_sync_core::parse_spaces_doc(zan_sync_core::stringify_spaces_doc(build_mobile_spaces_delta(pins, 0L)))?
   Ok(())
 }
 
@@ -939,8 +813,8 @@ pub fn MobileSyncStore::encode_pending_pins_envelope(self : MobileSyncStore, acc
 pub fn MobileSyncStore::restore_pending_pins_json(self : MobileSyncStore, raw : String) -> Result[Int, String] {
   let _ = validate_mobile_device_id(self.device_id)?
   if zan_sync_core::trim_ws(raw) == "" { return Ok(0) }
-  validate_spaces_doc_json_strict(raw)?
   let doc = zan_sync_core::parse_spaces_doc(raw)?
+  validate_spaces_doc_lww_invariants(doc)?
   validate_pending_pin_entries(doc.pinned_tabs)?
   self.local_pending_pins = doc.pinned_tabs
   self.advance_seq_past_pins(self.local_pending_pins)
@@ -971,8 +845,8 @@ pub fn MobileSyncStore::merge_pending_pins_envelope(self : MobileSyncStore, raw 
   if acc != expected_account_key || dev != self.device_id { return Err("pending pins account/device mismatch") }
   let sdoc_val = match zan_sync_core::j_get(fields, "spaces_doc") { Some(v) => v; None => return Err("missing spaces_doc") }
   let sdoc_raw = json::stringify(sdoc_val)
-  validate_spaces_doc_json_strict(sdoc_raw)?
   let doc = zan_sync_core::parse_spaces_doc(sdoc_raw)?
+  validate_spaces_doc_lww_invariants(doc)?
   validate_pending_pin_entries(doc.pinned_tabs)?
   let mem_doc = zan_sync_core::SpacesDoc::{ ..zan_sync_core::empty_spaces_doc(), pinned_tabs: self.local_pending_pins }
   let merged = zan_sync_core::merge_spaces_docs([(self.device_id, doc), (self.device_id, mem_doc)])
