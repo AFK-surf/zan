@@ -1,8 +1,10 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_SYNC_COORDINATOR_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_SYNC_COORDINATOR_H_
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,6 +20,7 @@
 #include "base/values.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_observer.h"
+#include "chrome/browser/ui/zan/zan_sync_data.h"
 #include "chrome/browser/ui/zan/zan_sync_policy.h"
 #include "chrome/browser/ui/zan/zan_sync_scheduler.h"
 #include "net/base/network_change_notifier.h"
@@ -83,6 +86,9 @@ class ZanSyncCoordinator
     SyncRunResult(SyncRunResult&&);
     SyncRunResult& operator=(SyncRunResult&&);
     ~SyncRunResult();
+    bool cancelled = false;
+    bool outbox_written = false;
+    uint64_t built_dirty_seq = 0;
     SyncStatusInfo status;
     SyncInboxInfo inbox;
   };
@@ -92,6 +98,7 @@ class ZanSyncCoordinator
     PendingPrefWrite(PendingPrefWrite&&);
     PendingPrefWrite& operator=(PendingPrefWrite&&);
     ~PendingPrefWrite();
+    bool is_scope_off = false;
     std::optional<uint64_t> expected_session_gen;
     base::OnceCallback<void(SyncPrefs&)> mutate;
     base::OnceCallback<void(bool ok, std::string error)> done;
@@ -102,14 +109,17 @@ class ZanSyncCoordinator
   void EnqueuePrefWrite(
       base::OnceCallback<void(SyncPrefs&)> mutate,
       base::OnceCallback<void(bool ok, std::string error)> done = {},
-      std::optional<uint64_t> expected_session_gen = std::nullopt);
+      std::optional<uint64_t> expected_session_gen = std::nullopt,
+      bool is_scope_off = false);
   void PumpPrefWriteQueue();
   void OnPrefWriteDone(SyncPrefs candidate,
                        std::optional<uint64_t> expected_session_gen,
+                       bool is_scope_off,
                        bool ok,
                        uint64_t version,
                        std::string error,
                        base::DictValue applied_patch);
+  void OnScopeOffWriteSettled();
 
   void RefreshLocalStateAsync();
   void OnLocalStateLoaded(uint64_t seq, SyncRunResult result);
@@ -119,6 +129,18 @@ class ZanSyncCoordinator
                       bool confirm,
                       std::string expected_email,
                       RpcCallback callback);
+  void OnOutboxStoreRead(uint64_t op_gen,
+                         uint64_t sync_epoch,
+                         uint64_t snap_seq,
+                         std::vector<SyncOpenTabInput> open_tabs,
+                         base::DictValue state);
+  void LaunchOperationTask(uint64_t op_gen,
+                           uint64_t sync_epoch,
+                           std::string subcommand,
+                           bool confirm,
+                           std::string expected_email,
+                           std::string outbox_json,
+                           uint64_t built_dirty_seq);
   void OnOperationFinished(uint64_t op_gen,
                            uint64_t sync_epoch,
                            std::string subcommand,
@@ -138,13 +160,19 @@ class ZanSyncCoordinator
   bool offline_ = false;
   bool in_flight_ = false;
   bool active_op_is_logout_ = false;
+  bool active_op_is_sync_ = false;
   bool pref_write_in_flight_ = false;
   bool runtime_feature_halted_ = false;
   bool runtime_enabled_halted_ = false;
   uint64_t local_read_seq_ = 0;
   uint64_t feature_intent_seq_ = 0;
   uint64_t session_gen_ = 0;
+  uint64_t dirty_seq_ = 1;
+  uint64_t outbox_built_dirty_seq_ = 0;
+  size_t pending_scope_off_writes_ = 0;
 
+  std::shared_ptr<std::atomic<bool>> active_op_cancel_;
+  std::string active_op_scopes_csv_;
   RpcCallback active_op_cb_;
   base::OnceCallback<void(bool ok, std::string error)> active_pref_write_done_;
   SyncPrefs prefs_;  // Confirmed-persisted prefs only.
