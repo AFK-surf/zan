@@ -136,7 +136,7 @@ test "sidebar Light & Dark at 240x800 reuse Farview shell_ui, pass Apple UI gate
       calls.contains("showProfileInWindow:{\"id\":\"Profile 1\",\"spaceId\":\"sp-pers\"}"),
       "space switch dispatches showProfileInWindow",
     )
-    t.click(view::Role::Button, label="Docs")
+    t.click(view::Role::Tab, label="Docs")
     debug_assert(
       calls.contains("selectFavorite:{\"id\":\"fav-1\"}"),
       "favorite click dispatches selectFavorite",
@@ -563,7 +563,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     t_short.run_for(400.0)
 
     // 3. Clicking an Essential tile dispatches selectFavorite with its ID!
-    t_short.click(view::Role::Button, label="Fav 1")
+    t_short.click(view::Role::Tab, label="Fav 1")
     debug_assert(short_calls.contains("selectFavorite:{\"id\":\"fav-1\"}"), "favorite click must dispatch selectFavorite(fav-1)")
     debug_assert(!short_calls.contains("createTab:{\"url\":\"https://f1.example\"}"), "open favorite must not duplicate via createTab")
     t_short.dispose()
@@ -1416,8 +1416,8 @@ test "PR #63 R4 Astra probes: same-group tab reorder RPC+render, 6-8 Space AX bu
       "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":3,\"tabs\":[{\"id\":3,\"title\":\"Tab 3\",\"url\":\"https://example.test/3\"},{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://example.test/1\"},{\"id\":2,\"title\":\"Tab 2\",\"url\":\"https://example.test/2\"}]}",
     ))
     tro.draw()
-    let (_, y3, _, _) = tro.get(view::Role::Button, label="Tab 3").rect
-    let (_, y1, _, _) = tro.get(view::Role::Button, label="Tab 1").rect
+    let (_, y3, _, _) = tro.get(view::Role::Tab, label="Tab 3").rect
+    let (_, y1, _, _) = tro.get(view::Role::Tab, label="Tab 1").rect
     debug_assert(y3 < y1, "After host pushes reordered snapshot [3,1,2], Tab 3 renders above Tab 1")
 
     // 1b. Folders are container-membership drop zones only:
@@ -1621,7 +1621,7 @@ test "sidebar presentation changes the painted row on the first draw" {
         store.apply_snapshot(parse_snapshot_json("{\"activeTabId\":1,\"tabs\":[{\"id\":1,\"title\":\"Selected\",\"url\":\"https://example.com\"}],\"sidebarWidth\":\{occupied},\"sidebarPresentation\":\"\{presentation}\"}"))
         t.resize(child.to_double(), 640.0)
         t.draw()
-        let row = t.get(view::Role::Button, label="Selected").rect
+        let row = t.get(view::Role::Tab, label="Selected").rect
         let mut painted = 0.0
         for rect in t.drawn_rects() {
           let (x, y, w, h, _) = rect
@@ -1979,7 +1979,7 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     ))
     let ttab = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, tab_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
     ttab.run_for(250.0)
-    let beta = ttab.get(view::Role::Button, label="Beta Docs").rect
+    let beta = ttab.get(view::Role::Tab, label="Beta Docs").rect
     let close_x = beta.0 + beta.2 - 14.0
     let close_y = beta.1 + beta.3 * 0.5
     // Move directly from outside sidebar to Beta Docs' trailing edge & click with 0ms hover dwell (0 painted frames)!
@@ -2008,7 +2008,7 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     ))
     let tone = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, one_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
     tone.run_for(250.0)
-    let obeta = tone.get(view::Role::Button, label="Beta Docs").rect
+    let obeta = tone.get(view::Role::Tab, label="Beta Docs").rect
     let ox = obeta.0 + obeta.2 - 14.0
     let oy = obeta.1 + obeta.3 * 0.5
     tone.move_to(ox, oy)
@@ -2029,7 +2029,7 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     ))
     let tnf = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, nf_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
     tnf.run_for(250.0)
-    let g = tnf.get(view::Role::Button, label="Gamma").rect
+    let g = tnf.get(view::Role::Tab, label="Gamma").rect
     let gx = g.0 + g.2 - 14.0
     let gy = g.1 + g.3 * 0.5
     tnf.set_frame_times([])
@@ -2041,7 +2041,7 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     tnf.run_for(200.0)
     debug_assert(nf_calls.contains("activateTab:{\"id\":3}") && !nf_calls.contains("closeTab:{\"id\":3}"), "hover, +1ms with no frame, click: selects, got " + nf_calls.join(","))
     nf_calls.clear()
-    let b2 = tnf.get(view::Role::Button, label="Beta Docs").rect
+    let b2 = tnf.get(view::Role::Tab, label="Beta Docs").rect
     let bx = b2.0 + b2.2 - 14.0
     let by = b2.1 + b2.3 * 0.5
     tnf.move_to(bx, by)
@@ -2075,7 +2075,7 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     let tidle = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, idle_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
     tidle.run_for(250.0)
     let cj_rows : Array[(Double, Double, Double, Double)] = []
-    for n in tidle.all(view::Role::Button) {
+    for n in tidle.all(view::Role::Tab) {
       if n.label == "CatsJuice" { cj_rows.push(n.rect) }
     }
     debug_assert(cj_rows.length() == 2, "expected 2 CatsJuice rows, got \{cj_rows.length()}")
@@ -2152,7 +2152,7 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
     ))
     let ttab = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, tab_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
     ttab.run_for(250.0)
-    let beta = ttab.get(view::Role::Button, label="Beta Docs").rect
+    let beta = ttab.get(view::Role::Tab, label="Beta Docs").rect
     let close_x = beta.0 + beta.2 - 14.0
     let close_y = beta.1 + beta.3 * 0.5
     ttab.move_to(close_x, close_y)
@@ -2174,7 +2174,7 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
     ))
     let thold = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, hold_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
     thold.run_for(250.0)
-    let hbeta = thold.get(view::Role::Button, label="Beta Docs").rect
+    let hbeta = thold.get(view::Role::Tab, label="Beta Docs").rect
     let hcx = hbeta.0 + hbeta.2 - 14.0
     let hcy = hbeta.1 + hbeta.3 * 0.5
     thold.set_frame_times([])
@@ -3507,7 +3507,7 @@ test "100-tab virtualized sidebar passes scroll_each_limit=50, fanout_limit=64, 
       t.run_for(250.0)
       t.draw()
       debug_assert(
-        t.query(view::Role::Button, label="Tab " + aid.to_string()) is Some(_),
+        t.query(view::Role::Tab, label="Tab " + aid.to_string()) is Some(_),
         "off-screen active tab " + aid.to_string() + " scrolled into sight and mounted",
       )
       lg::assert_apple_ui(t, label="zan-sidebar-100tab-seq-" + aid.to_string())
@@ -3573,8 +3573,8 @@ test "100-tab virtualized sidebar passes scroll_each_limit=50, fanout_limit=64, 
     )
     td.draw()
     td.run_for(250.0)
-    let r2 = td.get(view::Role::Button, label="Tab 1002").rect
-    let r5 = td.get(view::Role::Button, label="Tab 1005").rect
+    let r2 = td.get(view::Role::Tab, label="Tab 1002").rect
+    let r5 = td.get(view::Role::Tab, label="Tab 1005").rect
     let r2x = r2.0 + r2.2 * 0.4
     let r2y = r2.1 + r2.3 * 0.5
     let r5y = r5.1 + r5.3 * 0.5
@@ -3600,7 +3600,7 @@ test "100-tab virtualized sidebar passes scroll_each_limit=50, fanout_limit=64, 
     debug_assert(!shell_ui::shell_tab_drag_active(), "deleting dragged source tab must auto-cancel drag state")
 
     // Hold close button on row 3 while switching Profile + cross-Space/Profile switch under fanout_limit=64:
-    let r3 = td.get(view::Role::Button, label="Tab 1003").rect
+    let r3 = td.get(view::Role::Tab, label="Tab 1003").rect
     let c3x = r3.0 + r3.2 - 14.0
     let c3y = r3.1 + r3.3 * 0.5
     td.move_to(c3x, c3y)
@@ -3680,7 +3680,7 @@ test "100-tab virtualized sidebar passes scroll_each_limit=50, fanout_limit=64, 
     )
     tsp.draw()
     tsp.run_for(250.0)
-    let sr2 = tsp.get(view::Role::Button, label="STab 2002").rect
+    let sr2 = tsp.get(view::Role::Tab, label="STab 2002").rect
     let srx = sr2.0 + sr2.2 * 0.4
     let sry = sr2.1 + sr2.3 * 0.5
     tsp.move_to(srx, sry)
@@ -4009,8 +4009,8 @@ test "orphaned-Space & cross-Profile Today tabs drag-reorder cleanly while Space
     t.run_for(250.0)
 
     // Drag deleted-Space tab #2 before tab #4 -> emits moveTab({"id":2,"beforeId":4}).
-    let r2 = t.get(view::Role::Button, label="Deleted Space Tab").rect
-    let r4 = t.get(view::Role::Button, label="Tab Four").rect
+    let r2 = t.get(view::Role::Tab, label="Deleted Space Tab").rect
+    let r4 = t.get(view::Role::Tab, label="Tab Four").rect
     let x2 = r2.0 + r2.2 * 0.4
     let y2 = r2.1 + r2.3 * 0.5
     let y4_top = r4.1 + 4.0
@@ -4031,8 +4031,8 @@ test "orphaned-Space & cross-Profile Today tabs drag-reorder cleanly while Space
 
     // Drag cross-Profile-Space orphan tab #3 before tab #1 -> emits moveTab({"id":3,"beforeId":1}).
     invokes.clear()
-    let r1 = t.get(view::Role::Button, label="Tab One").rect
-    let r3 = t.get(view::Role::Button, label="Cross Profile Orphan").rect
+    let r1 = t.get(view::Role::Tab, label="Tab One").rect
+    let r3 = t.get(view::Role::Tab, label="Cross Profile Orphan").rect
     let x3 = r3.0 + r3.2 * 0.4
     let y3 = r3.1 + r3.3 * 0.5
     let y1_top = r1.1 + 4.0
@@ -4291,8 +4291,8 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
     t.draw()
 
     // 1. Deleted-Space orphan tab (#2 with spaceId="sp-deleted") stays draggable in Space A Today list!
-    let r2 = t.get(view::Role::Button, label="Orphan Tab").rect
-    let r4 = t.get(view::Role::Button, label="Target Tab").rect
+    let r2 = t.get(view::Role::Tab, label="Orphan Tab").rect
+    let r4 = t.get(view::Role::Tab, label="Target Tab").rect
     t.move_to(r2.0 + r2.2 * 0.4, r2.1 + r2.3 * 0.5)
     t.press_at(r2.0 + r2.2 * 0.4, r2.1 + r2.3 * 0.5)
     t.hold_move(r4.0 + r4.2 * 0.4, r4.1 + 4.0)
@@ -4305,7 +4305,7 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
 
     // 2. Right-clicking tab #2 opens Zen floating context menu with 0 contrast faults in Light & Dark!
     calls.clear()
-    let r2b = t.get(view::Role::Button, label="Orphan Tab").rect
+    let r2b = t.get(view::Role::Tab, label="Orphan Tab").rect
     t.right_click(r2b.0 + r2b.2 * 0.4, r2b.1 + r2b.3 * 0.5)
     t.draw()
     t.run_for(500.0)
@@ -4337,7 +4337,7 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
     // Mute/Pin/Split/Duplicate/Archive/Close/Reopen all dispatch exact RPCs:
     let open_tab2_menu = fn() -> Unit {
       calls.clear()
-      let b = t.get(view::Role::Button, label="Orphan Tab").rect
+      let b = t.get(view::Role::Tab, label="Orphan Tab").rect
       t.right_click(b.0 + b.2 * 0.4, b.1 + b.3 * 0.5)
       t.draw()
       t.run_for(500.0)
@@ -4383,7 +4383,7 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
     debug_assert(calls.contains("executeCommand:{\"command\":\"restoreTab\"}"), "Reopen Closed Tab dispatches restoreTab: " + calls.join(","))
 
     // 3. Blank tab (#3 chrome://newtab/) hides Copy URL & Add to Favorites:
-    let r3 = t.get(view::Role::Button, label="Blank Tab").rect
+    let r3 = t.get(view::Role::Tab, label="Blank Tab").rect
     t.right_click(r3.0 + r3.2 * 0.4, r3.1 + r3.3 * 0.5)
     t.draw()
     t.run_for(500.0)
@@ -4397,7 +4397,7 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
 
     // 4. Right-clicking numeric-ID Favorite tile ("99") opens favorite menu (never confused with Tab ID):
     calls.clear()
-    let rf = t.get(view::Role::Button, label="Fav Site").rect
+    let rf = t.get(view::Role::Tab, label="Fav Site").rect
     t.right_click(rf.0 + rf.2 * 0.5, rf.1 + rf.3 * 0.5)
     t.draw()
     t.run_for(500.0)
@@ -4414,7 +4414,7 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
 
     // 5. Right-clicking unloaded saved folder bookmark ("Saved Guide") opens fitem menu:
     calls.clear()
-    let rfi = t.get(view::Role::Button, label="Saved Guide").rect
+    let rfi = t.get(view::Role::Tab, label="Saved Guide").rect
     t.right_click(rfi.0 + rfi.2 * 0.4, rfi.1 + rfi.3 * 0.5)
     t.draw()
     t.run_for(500.0)
@@ -4472,7 +4472,7 @@ test "PR #121 R2 Astra probes: backdrop click-catch, moved-Space & implicit-Spac
 
     // 1. Backdrop click catch: clicking (2,2) or over Favorite F4 closes menu with 0 underlying RPCs.
     let open_a1 = fn() -> Unit {
-      let r = t.get(view::Role::Button, label="A1").rect
+      let r = t.get(view::Role::Tab, label="A1").rect
       t.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
       t.draw()
       t.run_for(500.0)
@@ -4486,7 +4486,7 @@ test "PR #121 R2 Astra probes: backdrop click-catch, moved-Space & implicit-Spac
     debug_assert(calls.length() == 0, "backdrop click at (2,2) leaks 0 RPCs: " + calls.join(","))
 
     open_a1()
-    let rf4 = t.get(view::Role::Button, label="F4").rect
+    let rf4 = t.get(view::Role::Tab, label="F4").rect
     calls.clear()
     t.tap(rf4.0 + rf4.2 * 0.5, rf4.1 + rf4.3 * 0.5)
     t.draw()
@@ -4506,14 +4506,14 @@ test "PR #121 R2 Astra probes: backdrop click-catch, moved-Space & implicit-Spac
     debug_assert(store.context_menu_kind.get() == "", "2nd Escape closes main context menu")
 
     // 3. Blank / New Tab pages hide Move to Folder (host rejects invalid_url).
-    let r_blank = t.get(view::Role::Button, label="Blank").rect
+    let r_blank = t.get(view::Role::Tab, label="Blank").rect
     t.right_click(r_blank.0 + r_blank.2 * 0.4, r_blank.1 + r_blank.3 * 0.5)
     t.draw()
     debug_assert(store.context_menu_kind.get() == "tab", "Blank tab opens menu")
     debug_assert(t.find("Move to Folder") is None, "about:blank must hide Move to Folder")
     store.close_context_menu()
     t.draw()
-    let r_ntp = t.get(view::Role::Button, label="NewTab").rect
+    let r_ntp = t.get(view::Role::Tab, label="NewTab").rect
     t.right_click(r_ntp.0 + r_ntp.2 * 0.4, r_ntp.1 + r_ntp.3 * 0.5)
     t.draw()
     debug_assert(t.find("Move to Folder") is None, "chrome://newtab/ must hide Move to Folder")
@@ -4541,8 +4541,8 @@ test "PR #121 R2 Astra probes: backdrop click-catch, moved-Space & implicit-Spac
     store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", tabs_base, folders1)))
     t.draw()
     calls.clear()
-    let r_orph = t.get(view::Role::Button, label="CrossProfOrphan").rect
-    let r_a5 = t.get(view::Role::Button, label="A5").rect
+    let r_orph = t.get(view::Role::Tab, label="CrossProfOrphan").rect
+    let r_a5 = t.get(view::Role::Tab, label="A5").rect
     t.drag(r_orph.0 + r_orph.2 * 0.4, r_orph.1 + r_orph.3 * 0.5, r_a5.0 + r_a5.2 * 0.4, r_a5.1 + r_a5.3 * 0.85, steps=12)
     t.draw()
     let mut saw_orphan_move = false
@@ -5491,7 +5491,7 @@ test "Zen 1.25.1b parity: 3x2 Essentials, 14pt folder indent, 2em title fade, ho
     // 1. Six Essentials lay out as Zen's grid does: two rows of three, 8pt apart, inside the sidebar, none overlapping.
     let tiles : Array[(Double, Double, Double, Double)] = []
     for l in ["GitHub", "Linear", "Figma", "Calendar", "Slack", "Mail"] {
-      tiles.push(t.get(view::Role::Button, label=l).rect)
+      tiles.push(t.get(view::Role::Tab, label=l).rect)
     }
     for k in 0..<6 {
       let (x, y, w, h) = tiles[k]
@@ -6717,7 +6717,7 @@ test "Arc Blank Page host view: exact about:blank boundary, mounts the canvas on
       t.run_for(250.0)
       debug_assert(probe_m.dark() == dark && lg::is_dark() == !dark, "per-store darkMode sync without global (dark=\{dark})")
       debug_assert(t.query(view::Role::Region, label="New Tab") is Some(_), "blank tab mounts the canvas")
-      debug_assert(t.query(view::Role::TextField) is None && t.query(view::Role::Button, label="Alpha") is None, "no field, no rows")
+      debug_assert(t.query(view::Role::TextField) is None && t.query(view::Role::Tab, label="Alpha") is None, "no field, no rows")
       debug_assert(t.contrast_faults().length() == 0, "contrast (dark=\{dark})")
     }
     lg::set_dark(None)
@@ -6801,24 +6801,24 @@ test "Sidebar Pinned & Folder virtualization: 80 folders + 80 folder tabs + 80 p
         if t.query(view::Role::Button, label="FTab \{i}") is Some(_) { n += 1 }
       }
       for ci in 0..<20 {
-        if t.query(view::Role::Button, label="Saved BM \{ci}") is Some(_) { n += 1 }
+        if t.query(view::Role::Tab, label="Saved BM \{ci}") is Some(_) { n += 1 }
       }
       for fi in 1..<80 {
         if t.query(view::Role::Button, label="Folder \{fi}") is Some(_) { n += 1 }
       }
       for i in 101..<181 {
-        if t.query(view::Role::Button, label="PTab \{i}") is Some(_) { n += 1 }
+        if t.query(view::Role::Tab, label="PTab \{i}") is Some(_) { n += 1 }
       }
       for i in 201..<281 {
-        if t.query(view::Role::Button, label="TTab \{i}") is Some(_) { n += 1 }
+        if t.query(view::Role::Tab, label="TTab \{i}") is Some(_) { n += 1 }
       }
       n
     }
     let mounted_top = count_mounted_rows()
     debug_assert(mounted_top > 5 && mounted_top <= 45, "320-row sidebar must mount <= 45 rows at h=800pt, got \{mounted_top}")
     debug_assert(t.query(view::Role::Button, label="Alpha Folder") is Some(_), "top folder mounted")
-    debug_assert(t.query(view::Role::Button, label="Saved BM 0") is Some(_), "first folder child mounted")
-    debug_assert(t.query(view::Role::Button, label="TTab 280") is None, "far offscreen Today tab NOT mounted")
+    debug_assert(t.query(view::Role::Tab, label="Saved BM 0") is Some(_), "first folder child mounted")
+    debug_assert(t.query(view::Role::Tab, label="TTab 280") is None, "far offscreen Today tab NOT mounted")
 
     // 2. Verify O(1) folder rename & tab mutation fanout <= 64.
     store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Renamed", false, 1)))
@@ -6842,20 +6842,20 @@ test "Sidebar Pinned & Folder virtualization: 80 folders + 80 folder tabs + 80 p
     t.run_for(120.0)
     let mounted_mid = count_mounted_rows()
     debug_assert(mounted_mid > 5 && mounted_mid <= 45, "after bring(PTab 150), mounted rows stay <= 45, got \{mounted_mid}")
-    debug_assert(t.query(view::Role::Button, label="PTab 150") is Some(_), "bring scrolled PTab 150 into view")
-    debug_assert(t.query(view::Role::Button, label="Saved BM 0") is None && t.query(view::Role::Button, label="FTab 1") is None, "top folder rows recycled offscreen")
+    debug_assert(t.query(view::Role::Tab, label="PTab 150") is Some(_), "bring scrolled PTab 150 into view")
+    debug_assert(t.query(view::Role::Tab, label="Saved BM 0") is None && t.query(view::Role::Tab, label="FTab 1") is None, "top folder rows recycled offscreen")
     debug_assert(t.fanout_faults().length() == 0, "offscreen bring fanout <= 64")
 
     // 4b. Activate a previously-visited & now-parked folder child tab (FTab 58) AND verify offscreen folder rename stays <= 64 fanout
     //     even after saved bookmark slots (shape 2) are populated and parked across 800pt/2160pt/800pt transitions!
     store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Renamed", false, 59)))
     t.run_for(250.0)
-    debug_assert(t.query(view::Role::Button, label="FTab 58") is Some(_), "FTab 58 visible near FTab 59 before scrolling away")
+    debug_assert(t.query(view::Role::Tab, label="FTab 58") is Some(_), "FTab 58 visible near FTab 59 before scrolling away")
     store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Renamed", false, 150)))
     t.run_for(250.0)
     store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Renamed", false, 275)))
     t.run_for(250.0)
-    debug_assert(t.query(view::Role::Button, label="FTab 58") is None, "FTab 58 parked offscreen while viewing Today 275")
+    debug_assert(t.query(view::Role::Tab, label="FTab 58") is None, "FTab 58 parked offscreen while viewing Today 275")
     // Rename offscreen folder f:sub:0 across 3 laps (including after 2160pt->800pt resize) -> per-item bookmark signals keep fanout << 64!
     t.resize(240.0, 2160.0)
     t.run_for(120.0)
@@ -6868,7 +6868,7 @@ test "Sidebar Pinned & Folder virtualization: 80 folders + 80 folder tabs + 80 p
     debug_assert(t.fanout_faults().length() == 0, "offscreen folder rename after bookmark parking & resize stays <= 64 fanout")
     store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Renamed", false, 58)))
     t.run_for(250.0)
-    debug_assert(t.query(view::Role::Button, label="FTab 58") is Some(_), "reactivating parked folder child FTab 58 must bring it back into view")
+    debug_assert(t.query(view::Role::Tab, label="FTab 58") is Some(_), "reactivating parked folder child FTab 58 must bring it back into view")
 
     // 4c. Unknown folder_by_id returns None without allocating placeholder signals, and prefix folder "a" before "a:b" never shadows "fitem:a:b:x0".
     let sigs_before = store.folder_signals.length()
@@ -6878,16 +6878,16 @@ test "Sidebar Pinned & Folder virtualization: 80 folders + 80 folder tabs + 80 p
     // 5. Fold Pinned area via Space header -> all folders & pinned tabs disappear while Today tabs stay bounded & reachable!
     t.click(view::Role::Button, label="Hide Pinned Tabs of Work")
     t.run_for(250.0)
-    debug_assert(t.query(view::Role::Button, label="PTab 150") is None && t.query(view::Role::Button, label="Alpha Renamed") is None, "folded pinned hides folders & pinned")
+    debug_assert(t.query(view::Role::Tab, label="PTab 150") is None && t.query(view::Role::Button, label="Alpha Renamed") is None, "folded pinned hides folders & pinned")
     debug_assert(t.query(view::Role::Button, label="New Tab") is Some(_), "New Tab visible after folding pinned")
-    debug_assert(t.query(view::Role::Button, label="TTab 201") is Some(_), "first Today tab visible after folding pinned")
+    debug_assert(t.query(view::Role::Tab, label="TTab 201") is Some(_), "first Today tab visible after folding pinned")
     let mounted_folded = count_mounted_rows()
     debug_assert(mounted_folded > 5 && mounted_folded <= 45, "folded Today list stays <= 45 mounted rows, got \{mounted_folded}")
 
     // 6. Drag Today tab 202 before Today tab 201 (and drag onto bottom when divider scrolled off-screen).
     calls.clear()
-    let (x202, y202, w202, h202) = t.get(view::Role::Button, label="TTab 202").rect
-    let (x201, y201, w201, _) = t.get(view::Role::Button, label="TTab 201").rect
+    let (x202, y202, w202, h202) = t.get(view::Role::Tab, label="TTab 202").rect
+    let (x201, y201, w201, _) = t.get(view::Role::Tab, label="TTab 201").rect
     t.drag(x202 + w202 * 0.4, y202 + h202 * 0.5, x201 + w201 * 0.4, y201 + 4.0, steps=12)
     t.draw()
     debug_assert(calls.contains("moveTab:{\"id\":202,\"beforeId\":201}"), "virtualized Today drag reorder works: " + calls.join(","))
@@ -6900,8 +6900,8 @@ test "Sidebar Pinned & Folder virtualization: 80 folders + 80 folder tabs + 80 p
     store.apply_snapshot(parse_snapshot_json(drag_f_snap))
     t.run_for(200.0)
     calls.clear()
-    let (xp, yp, wp, hp) = t.get(view::Role::Button, label="Pin Drag").rect
-    let (xc, yc, wc, hc) = t.get(view::Role::Button, label="Child 2").rect
+    let (xp, yp, wp, hp) = t.get(view::Role::Tab, label="Pin Drag").rect
+    let (xc, yc, wc, hc) = t.get(view::Role::Tab, label="Child 2").rect
     t.drag(xp + wp * 0.4, yp + hp * 0.5, xc + wc * 0.4, yc + hc * 0.5, steps=12)
     t.draw()
     debug_assert(calls.contains("moveTabToFolder:{\"id\":101,\"folderId\":\"f:sub:0\",\"spaceId\":\"sp-a\"}"), "dropping Pinned tab onto expanded folder child row lands in folder: " + calls.join(","))
@@ -6933,13 +6933,13 @@ test "Sidebar Pinned & Folder virtualization: 80 folders + 80 folder tabs + 80 p
     )
     let t_pfx = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, prefix_store) }, w=240.0, h=600.0, theme=lg::ui_theme)
     t_pfx.run_for(120.0)
-    debug_assert(t_pfx.query(view::Role::Button, label="FirstSaved") is Some(_) && t_pfx.query(view::Role::Button, label="SecondSaved") is Some(_), "both colliding-colon bookmarks render independently")
+    debug_assert(t_pfx.query(view::Role::Tab, label="FirstSaved") is Some(_) && t_pfx.query(view::Role::Tab, label="SecondSaved") is Some(_), "both colliding-colon bookmarks render independently")
     let prefix_collapsed_a = "{\"windowId\":\"w-pfx\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"faviconScope\":\"p:Default\",\"darkMode\":false,\"activeTabId\":1,\"activeUrl\":\"https://t1.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"a\",\"name\":\"A\",\"spaceId\":\"sp-a\",\"collapsed\":true,\"items\":[{\"id\":\"b:x0\",\"title\":\"FirstSaved\",\"url\":\"https://first.example/\"}]},{\"id\":\"a:b\",\"name\":\"AB\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[{\"id\":\"x0\",\"title\":\"SecondSaved\",\"url\":\"https://second.example/\"}]}],\"tabs\":[{\"id\":1,\"title\":\"Live1\",\"url\":\"https://t1.example/\",\"spaceId\":\"sp-a\"}]}"
     prefix_store.apply_snapshot(parse_snapshot_json(prefix_collapsed_a))
     t_pfx.run_for(120.0)
-    debug_assert(t_pfx.query(view::Role::Button, label="FirstSaved") is None && t_pfx.query(view::Role::Button, label="SecondSaved") is Some(_), "collapsing folder 'a' hides FirstSaved while keeping SecondSaved")
+    debug_assert(t_pfx.query(view::Role::Tab, label="FirstSaved") is None && t_pfx.query(view::Role::Tab, label="SecondSaved") is Some(_), "collapsing folder 'a' hides FirstSaved while keeping SecondSaved")
     pfx_calls.clear()
-    t_pfx.click(view::Role::Button, label="SecondSaved")
+    t_pfx.click(view::Role::Tab, label="SecondSaved")
     t_pfx.draw()
     debug_assert(pfx_calls.contains("createTab:{\"url\":\"https://second.example/\",\"pinned\":true,\"folderId\":\"a:b\",\"spaceId\":\"sp-a\"}"), "clicking SecondSaved opens second.example/ in place: " + pfx_calls.join(","))
     t_pfx.dispose()
@@ -7691,7 +7691,7 @@ test "default sidebar Paper material with Essentials, Pinned, Split View pair, a
       lg::assert_apple_ui(t, label=if dark { "paper-split-dark" } else { "paper-split-light" })
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=if dark { "paper-split-shadow-dark" } else { "paper-split-shadow-light" })
       // Hovering over the sidebar and split tab row stays contrast-clean.
-      let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Docs Guide").rect
+      let (lx, ly, lw, lh) = t.get(view::Role::Tab, label="Docs Guide").rect
       t.move_to(lx + lw * 0.5, ly + lh * 0.5)
       t.run_for(250.0)
       debug_assert(t.contrast_faults().length() == 0, "paper split hover contrast_faults == 0")
@@ -7740,19 +7740,19 @@ test "Essentials 12-tile cross-Space live tabs, states, context menu, and Apple 
       t.run_for(250.0)
       // 1. Cap at 12 Essentials (e1..e12 mounted, e13 excluded) in 4 columns x 3 rows.
       debug_assert(store.favorite_ids.untracked().length() == 12, "Essentials capped at 12")
-      debug_assert(t.query(view::Role::Button, label="Design") is Some(_), "12th Essential renders")
-      debug_assert(t.query(view::Role::Button, label="Overflow") is None, "13th Essential is excluded")
+      debug_assert(t.query(view::Role::Tab, label="Design") is Some(_), "12th Essential renders")
+      debug_assert(t.query(view::Role::Tab, label="Overflow") is None, "13th Essential is excluded")
       // 2. Essential-bound tabs never duplicate in per-Space Pinned or Today lists.
-      debug_assert(t.query(view::Role::Button, label="Mail Inbox") is None, "Essential-bound tab hidden from Space list")
-      debug_assert(t.query(view::Role::Button, label="Space Pinned") is Some(_), "Normal pinned tab stays visible")
-      debug_assert(t.query(view::Role::Button, label="Today Tab") is Some(_), "Normal today tab stays visible")
+      debug_assert(t.query(view::Role::Tab, label="Mail Inbox") is None, "Essential-bound tab hidden from Space list")
+      debug_assert(t.query(view::Role::Tab, label="Space Pinned") is Some(_), "Normal pinned tab stays visible")
+      debug_assert(t.query(view::Role::Tab, label="Today Tab") is Some(_), "Normal today tab stays visible")
       // 3. Apple UI, contrast, and fanout gates pass in both Light and Dark.
       lg::assert_apple_ui(t, label=if dark { "essentials-12-dark" } else { "essentials-12-light" })
       debug_assert(t.contrast_faults().length() == 0, "Essentials 12 contrast_faults == 0")
       debug_assert(t.fanout_faults().length() == 0, "Essentials 12 fanout_faults == 0")
       // 4. Right-click on audible bound Essential ("Music") exposes Unload/Reset/Mute/Split/Remove.
       if !dark {
-        let (mx, my, mw, mh) = t.get(view::Role::Button, label="Music").rect
+        let (mx, my, mw, mh) = t.get(view::Role::Tab, label="Music").rect
         t.right_click(mx + mw * 0.5, my + mh * 0.5)
         t.run_for(250.0)
         debug_assert(t.query(view::Role::Button, label="Unload Tab") is Some(_), "live Essential menu shows Unload Tab")
@@ -7763,26 +7763,26 @@ test "Essentials 12-tile cross-Space live tabs, states, context menu, and Apple 
         t.act(view::Role::Button, view::Action::Activate, label="Unload Tab")
         debug_assert(calls.contains("unloadFavorite:{\"id\":\"e2\"}"), "Unload Tab dispatches unloadFavorite")
         // Right-click on discarded Essential ("Docs"): hides Unload Tab, shows Reset Favorite.
-        let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Docs").rect
+        let (dx, dy, dw, dh) = t.get(view::Role::Tab, label="Docs").rect
         t.right_click(dx + dw * 0.5, dy + dh * 0.5)
         t.run_for(250.0)
         debug_assert(t.query(view::Role::Button, label="Unload Tab") is None, "discarded Essential hides Unload Tab")
         t.act(view::Role::Button, view::Action::Activate, label="Reset Favorite")
         debug_assert(calls.contains("resetFavorite:{\"id\":\"e4\"}"), "Reset Favorite dispatches resetFavorite")
         // Right-click on muted Essential ("Video"): shows Unmute and dispatches toggleFavoriteMute.
-        let (vx, vy, vw, vh) = t.get(view::Role::Button, label="Video").rect
+        let (vx, vy, vw, vh) = t.get(view::Role::Tab, label="Video").rect
         t.right_click(vx + vw * 0.5, vy + vh * 0.5)
         t.run_for(250.0)
         t.act(view::Role::Button, view::Action::Activate, label="Unmute")
         debug_assert(calls.contains("toggleFavoriteMute:{\"id\":\"e3\"}"), "Unmute dispatches toggleFavoriteMute")
         // Right-click on unbound Essential ("Chat"): Split View dispatches splitFavorite.
-        let (cx, cy, cw, ch) = t.get(view::Role::Button, label="Chat").rect
+        let (cx, cy, cw, ch) = t.get(view::Role::Tab, label="Chat").rect
         t.right_click(cx + cw * 0.5, cy + ch * 0.5)
         t.run_for(250.0)
         t.act(view::Role::Button, view::Action::Activate, label="Split View")
         debug_assert(calls.contains("splitFavorite:{\"id\":\"e6\"}"), "Split View dispatches splitFavorite")
         // 5. At 12 Essentials, right-clicking a normal tab hides "Add to Favorites".
-        let (tx, ty, tw, th) = t.get(view::Role::Button, label="Today Tab").rect
+        let (tx, ty, tw, th) = t.get(view::Role::Tab, label="Today Tab").rect
         t.right_click(tx + tw * 0.5, ty + th * 0.5)
         t.run_for(250.0)
         debug_assert(t.query(view::Role::Button, label="Add to Favorites") is None, "12 Essentials hides Add to Favorites")
@@ -7808,7 +7808,7 @@ test "Essentials 12-tile cross-Space live tabs, states, context menu, and Apple 
         ))
         t.run_for(250.0)
         debug_assert(store.active_favorite_id.untracked() == "e9", "9th Essential active_favorite_id stays synced after in-site navigation")
-        let (tx2, ty2, tw2, th2) = t.get(view::Role::Button, label="Today Tab").rect
+        let (tx2, ty2, tw2, th2) = t.get(view::Role::Tab, label="Today Tab").rect
         t.right_click(tx2 + tw2 * 0.5, ty2 + th2 * 0.5)
         t.run_for(250.0)
         t.act(view::Role::Button, view::Action::Activate, label="Add to Favorites")
@@ -7854,26 +7854,26 @@ test "selectFavorite gracefully falls back on legacy host unknown_method without
     t.run_for(250.0)
 
     // 1. New host ok=true: no fallback activateTab/createTab.
-    t.click(view::Role::Button, label="ClosedFav")
+    t.click(view::Role::Tab, label="ClosedFav")
     store.handle_invoke_reply(last_sf_rid.v, true, "true")
     debug_assert(calls.length() == 1 && calls[0] == "selectFavorite:{\"id\":\"f-closed\"}", "ok=true must not trigger fallback: " + calls.join(","))
     debug_assert(store.status_notice.get() == "", "ok=true clears status notice")
 
     // 2a. Legacy host unknown_method with no open tab -> falls back to createTab(url) silently.
-    t.click(view::Role::Button, label="ClosedFav")
+    t.click(view::Role::Tab, label="ClosedFav")
     store.handle_invoke_reply(last_sf_rid.v, false, "\"unknown_method\"")
     debug_assert(calls.contains("createTab:{\"url\":\"https://closed.example.com/\"}"), "unknown_method without open tab falls back to createTab: " + calls.join(","))
     debug_assert(store.status_notice.get() == "", "unknown_method fallback must not show error notice")
 
     // 2b. Legacy host unknown_method with already-open tab -> falls back to activateTab(id) silently.
-    t.click(view::Role::Button, label="OpenFav")
+    t.click(view::Role::Tab, label="OpenFav")
     store.handle_invoke_reply(last_sf_rid.v, false, "\"unknown_method\"")
     debug_assert(calls.contains("activateTab:{\"id\":10}"), "unknown_method with open tab falls back to activateTab(10): " + calls.join(","))
     debug_assert(store.status_notice.get() == "", "unknown_method activateTab fallback must not show error notice")
 
     // 3. New host real error ("favorite_not_found") -> no fallback createTab, surfaces error.
     let before_err_len = calls.length()
-    t.click(view::Role::Button, label="ClosedFav")
+    t.click(view::Role::Tab, label="ClosedFav")
     store.handle_invoke_reply(last_sf_rid.v, false, "\"favorite_not_found\"")
     debug_assert(calls.length() == before_err_len + 1, "favorite_not_found must not trigger fallback createTab: " + calls.join(","))
     debug_assert(store.status_notice.get().contains("favorite_not_found"), "real error surfaces status notice")
@@ -7881,7 +7881,7 @@ test "selectFavorite gracefully falls back on legacy host unknown_method without
     // 4. Stale cross-Profile unknown_method reply -> silently ignored, no createTab/activateTab.
     store.status_notice.set("")
     let before_stale_len = calls.length()
-    t.click(view::Role::Button, label="ClosedFav")
+    t.click(view::Role::Tab, label="ClosedFav")
     let stale_rid = last_sf_rid.v
     store.apply_snapshot(parse_snapshot_json(
       "{\"windowId\":\"win-sf\",\"activeProfileId\":\"Profile 2\",\"activeSpaceId\":\"sp-p2\",\"activeTabId\":20,\"spaces\":[{\"id\":\"sp-p2\",\"name\":\"Other\",\"profileId\":\"Profile 2\"}],\"favorites\":[],\"tabs\":[{\"id\":20,\"title\":\"Other\",\"url\":\"https://other.example.com/\",\"spaceId\":\"sp-p2\"}]}",
@@ -8242,10 +8242,10 @@ test "Desktop sidebar: mouse vertical drag reorders tabs without scrolling list,
     )
     t.run_for(200.0)
 
-    let tab1_init = t.get(view::Role::Button, label="Tab 01").rect
+    let tab1_init = t.get(view::Role::Tab, label="Tab 01").rect
     let y0 = tab1_init.1
-    let tab2_rect = t.get(view::Role::Button, label="Tab 02").rect
-    let tab5_rect = t.get(view::Role::Button, label="Tab 05").rect
+    let tab2_rect = t.get(view::Role::Tab, label="Tab 02").rect
+    let tab5_rect = t.get(view::Role::Tab, label="Tab 05").rect
 
     // 1) Mouse left-button vertical drag on Tab 02 -> Tab 05 must NOT scroll the list and must emit moveTab.
     calls.clear()
@@ -8256,14 +8256,14 @@ test "Desktop sidebar: mouse vertical drag reorders tabs without scrolling list,
     t.hold_move(sx, sy + 20.0)
     t.hold_move(sx, ey)
     t.frame(ms=16.0)
-    let tab1_mid = t.get(view::Role::Button, label="Tab 01").rect
+    let tab1_mid = t.get(view::Role::Tab, label="Tab 01").rect
     debug_assert(
       (tab1_mid.1 - y0).abs() < 0.5,
       "dragging Tab 02 vertically must not scroll sidebar list mid-drag (y0=" + y0.to_string() + ", got " + tab1_mid.1.to_string() + ")",
     )
     t.release(sx, ey)
     t.run_for(120.0)
-    let tab1_after_drag = t.get(view::Role::Button, label="Tab 01").rect
+    let tab1_after_drag = t.get(view::Role::Tab, label="Tab 01").rect
     debug_assert(
       (tab1_after_drag.1 - y0).abs() < 0.5,
       "releasing Tab 02 drag must keep sidebar list at scroll 0 (y0=" + y0.to_string() + ", got " + tab1_after_drag.1.to_string() + ")",
@@ -8283,7 +8283,7 @@ test "Desktop sidebar: mouse vertical drag reorders tabs without scrolling list,
     t.frame(ms=16.0)
     t.release(gx, gy - 80.0)
     t.run_for(120.0)
-    let tab1_after_gap = t.get(view::Role::Button, label="Tab 01").rect
+    let tab1_after_gap = t.get(view::Role::Tab, label="Tab 01").rect
     debug_assert(
       (tab1_after_gap.1 - y0).abs() < 0.5,
       "dragging list gap with mouse must not scroll sidebar list (y0=" + y0.to_string() + ", got " + tab1_after_gap.1.to_string() + ")",
@@ -8292,7 +8292,7 @@ test "Desktop sidebar: mouse vertical drag reorders tabs without scrolling list,
     // 3) Wheel scrolling still scrolls the overflowing sidebar list normally.
     t.wheel(120.0, tab2_rect.1 + 40.0, 200.0)
     t.run_for(120.0)
-    let scrolled = match t.query(view::Role::Button, label="Tab 01") {
+    let scrolled = match t.query(view::Role::Tab, label="Tab 01") {
       Some(n) => n.rect.1 < y0 - 20.0
       None => true
     }
@@ -8405,7 +8405,7 @@ test "Saved folder item opens in place as pinned tab and dedups after navigating
 
     // 1. Left-click on unloaded fitem sends createTab with pinned:true, folderId, spaceId.
     calls.clear()
-    t.click(view::Role::Button, label="Saved Guide")
+    t.click(view::Role::Tab, label="Saved Guide")
     t.draw()
     let expected = "createTab:{\"url\":\"https://docs.example.com/guide\",\"pinned\":true,\"folderId\":\"fld-1\",\"spaceId\":\"sp-a\"}"
     debug_assert(calls.contains(expected), "left-clicking fitem dispatches in-place pinned createTab: " + calls.join(","))
@@ -8420,8 +8420,8 @@ test "Saved folder item opens in place as pinned tab and dedups after navigating
     )
     store.apply_snapshot(snap_navigated)
     t.draw()
-    debug_assert(t.query(view::Role::Button, label="Deep Page") is Some(_), "live navigated folder tab is visible")
-    debug_assert(t.query(view::Role::Button, label="Saved Guide") is None, "saved fitem is deduplicated by pinnedUrl after navigating away")
+    debug_assert(t.query(view::Role::Tab, label="Deep Page") is Some(_), "live navigated folder tab is visible")
+    debug_assert(t.query(view::Role::Tab, label="Saved Guide") is None, "saved fitem is deduplicated by pinnedUrl after navigating away")
     let model = zan_store_to_shell_model(
       store,
       fn() { false },
@@ -8461,8 +8461,8 @@ test "Saved folder item opens in place as pinned tab and dedups after navigating
     t.draw()
     let ftabs_norm = (model.folder_tabs)("fld-1")
     debug_assert(ftabs_norm.length() == 3, "folder_tabs_fn dedups root https://h.test but keeps distinct /docs/ fitem: len=" + ftabs_norm.length().to_string())
-    debug_assert(t.query(view::Role::Button, label="Root Site") is None, "slash-less root fitem deduplicated against https://h.test/")
-    debug_assert(t.query(view::Role::Button, label="Docs Slash") is Some(_), "distinct /docs/ fitem is not merged with /docs")
+    debug_assert(t.query(view::Role::Tab, label="Root Site") is None, "slash-less root fitem deduplicated against https://h.test/")
+    debug_assert(t.query(view::Role::Tab, label="Docs Slash") is Some(_), "distinct /docs/ fitem is not merged with /docs")
     let all_norm = (model.tabs)()
     let mut norm_fitems = 0
     for item in all_norm {

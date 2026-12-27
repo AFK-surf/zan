@@ -36,7 +36,7 @@ let SD_DWELL_MS : Double = 170.0
 
 ///| A point `fx`, `fy` of the way across and down the button labelled `label`.
 fn sd_at(t : ui::Tester, label : String, fx : Double, fy : Double) -> (Double, Double) {
-  let (x, y, w, h) = t.get(view::Role::Button, label~).rect
+  let (x, y, w, h) = (match t.query(view::Role::Tab, label~) { Some(n) => n; None => t.get(view::Role::Button, label~) }).rect
   (x + w * fx, y + h * fy)
 }
 
@@ -101,7 +101,7 @@ test "Split drag: a half on its partner swaps the pair, elsewhere on its own row
     sd_drag(t, "Right", sd_at(t, "Left", 0.4, 0.5))
     debug_assert(calls == ["swapSplitPanes:{\"id\":2}"], "right onto left swaps: " + calls.join(","))
     calls.clear()
-    let (lx, ly, _, lh) = t.get(view::Role::Button, label="Left").rect
+    let (lx, ly, _, lh) = t.get(view::Role::Tab, label="Left").rect
     sd_drag(t, "Left", (lx + 6.0, ly + lh * 0.5 + 6.0))
     debug_assert(calls.length() == 0, "let go on its own place does nothing: " + calls.join(","))
     debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
@@ -262,12 +262,12 @@ test "Split drag: the left half held leaves its row to its partner, so drops bes
     debug_assert(calls == ["unsplitTab:{\"id\":1,\"beforeId\":2,\"pinned\":false}"], "below Beta lands before Right: " + calls.join(","))
     calls.clear()
     // (2pt above its own row is still its own row, as for any row: nothing)
-    let (_, ly, _, _) = t.get(view::Role::Button, label="Left").rect
+    let (_, ly, _, _) = t.get(view::Role::Tab, label="Left").rect
     let (lx, _) = sd_at(t, "Left", 0.4, 0.5)
     sd_drag(t, "Left", (lx, ly - 4.0))
     debug_assert(calls.length() == 0, "just above its own row does nothing: " + calls.join(","))
     // (the empty Today room below the pair: the end of Today, after Right)
-    let (_, ry, _, rh) = t.get(view::Role::Button, label="Right").rect
+    let (_, ry, _, rh) = t.get(view::Role::Tab, label="Right").rect
     sd_drag(t, "Left", (lx, ry + rh + 40.0))
     debug_assert(calls.length() == 1 && calls[0].starts_with("unsplitTab:{\"id\":1,\"toIndex\":3"), "below the pair lands at the end: " + calls.join(","))
     debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
@@ -382,8 +382,8 @@ test "Split drag: the frame a drop lets go on already shows the pair made, swapp
     let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")], host_back=false)
     let t = sd_tree(st)
     sd_drop_frame(t, "Gamma", sd_at(t, "Alpha", 0.8, 0.5))
-    let (ax, ay, aw, _) = t.get(view::Role::Button, label="Alpha").rect
-    let (gx, gy, _, _) = t.get(view::Role::Button, label="Gamma").rect
+    let (ax, ay, aw, _) = t.get(view::Role::Tab, label="Alpha").rect
+    let (gx, gy, _, _) = t.get(view::Role::Tab, label="Gamma").rect
     // Mid-flight release preserves the ghost's live position (< 1pt jump) and tightens smoothly into the row;
     // both halves are already in the paired split row (never 80pt apart as separate rows before).
     debug_assert((ay - gy).abs() < 8.0 && gx >= ax + aw - 4.0, "drop frame: Alpha | Gamma side by side (\{ax},\{ay}) (\{gx},\{gy})")
@@ -391,8 +391,8 @@ test "Split drag: the frame a drop lets go on already shows the pair made, swapp
     t.run_for(200.0)
     for _ in 0..<12 {
       t.draw()
-      let (_, ay2, _, _) = t.get(view::Role::Button, label="Alpha").rect
-      let (_, gy2, _, _) = t.get(view::Role::Button, label="Gamma").rect
+      let (_, ay2, _, _) = t.get(view::Role::Tab, label="Alpha").rect
+      let (_, gy2, _, _) = t.get(view::Role::Tab, label="Gamma").rect
       debug_assert((ay2 - gy2).abs() < 1.0, "every frame after: still one row")
     }
     t.dispose()
@@ -401,8 +401,8 @@ test "Split drag: the frame a drop lets go on already shows the pair made, swapp
     let st2 = sd_store(calls, [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma")], active=3, host_back=false)
     let t2 = sd_tree(st2)
     sd_drop_frame(t2, "Left", sd_at(t2, "Right", 0.6, 0.5))
-    let (lx, ly, _, _) = t2.get(view::Role::Button, label="Left").rect
-    let (rx, ry, _, _) = t2.get(view::Role::Button, label="Right").rect
+    let (lx, ly, _, _) = t2.get(view::Role::Tab, label="Left").rect
+    let (rx, ry, _, _) = t2.get(view::Role::Tab, label="Right").rect
     debug_assert((ly - ry).abs() < 1.0 && rx < lx, "drop frame: Right | Left")
     t2.dispose()
     // Split: Right out to Delta's top edge.
@@ -410,14 +410,14 @@ test "Split drag: the frame a drop lets go on already shows the pair made, swapp
     let st3 = sd_store(calls, [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")],
       active=3, host_back=false)
     let t3 = sd_tree(st3)
-    let (_, ly0, lw0, lh0) = t3.get(view::Role::Button, label="Left").rect
+    let (_, ly0, lw0, lh0) = t3.get(view::Role::Tab, label="Left").rect
     // (Delta's top edge where it is drawn: made way 40pt down for the drop before Gamma the half passes first)
     let (dex, dey) = sd_at(t3, "Delta", 0.5, 0.1)
     sd_drop_frame(t3, "Right", (dex, dey + 40.0))
-    let (_, ly3, lw3, lh3) = t3.get(view::Role::Button, label="Left").rect
-    let (_, ry3, _, _) = t3.get(view::Role::Button, label="Right").rect
-    let (_, gy3, _, _) = t3.get(view::Role::Button, label="Gamma").rect
-    let (_, dy3, _, _) = t3.get(view::Role::Button, label="Delta").rect
+    let (_, ly3, lw3, lh3) = t3.get(view::Role::Tab, label="Left").rect
+    let (_, ry3, _, _) = t3.get(view::Role::Tab, label="Right").rect
+    let (_, gy3, _, _) = t3.get(view::Role::Tab, label="Gamma").rect
+    let (_, dy3, _, _) = t3.get(view::Role::Tab, label="Delta").rect
     debug_assert((ly3 + lh3 / 2.0 - ly0 - lh0 / 2.0).abs() < 1.0 && lw3 > lw0 + 40.0, "drop frame: Left alone on its row: y \{ly0}->\{ly3} w \{lw0}->\{lw3}")
     debug_assert(gy3 < ry3 && ry3 < dy3, "drop frame: Right between Gamma and Delta")
     debug_assert(calls.contains("unsplitTab:{\"id\":2,\"beforeId\":4,\"pinned\":false}"), calls.join(","))
@@ -535,8 +535,8 @@ test "Split drag: a tab let go between rows lands on its place while the rows it
       let st = sd_store(calls, [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")],
         active=3, host_back=false)
       let t = sd_tree(st)
-      let (_, gy0, _, _) = t.get(view::Role::Button, label="Gamma").rect
-      let (_, dy0, _, _) = t.get(view::Role::Button, label="Delta").rect
+      let (_, gy0, _, _) = t.get(view::Role::Tab, label="Gamma").rect
+      let (_, dy0, _, _) = t.get(view::Role::Tab, label="Delta").rect
       // Right out of its pair to Delta's top edge: Right goes between Gamma and Delta; Delta eases down one row
       // during drag and finishes monotonically through release with zero jump.
       let (sx, sy) = sd_at(t, "Right", 0.4, 0.5)
@@ -552,7 +552,7 @@ test "Split drag: a tab let go between rows lands on its place while the rows it
       let ys : Array[Double] = []
       for _ in 0..<24 {
         t.run_for(1000.0 / 60.0)
-        ys.push(t.get(view::Role::Button, label="Delta").rect.1)
+        ys.push(t.get(view::Role::Tab, label="Delta").rect.1)
       }
       let dy1 = ys[ys.length() - 1]
       debug_assert((dy1 - dy0 - 40.0).abs() < 1.0, "Delta ends one row down: \{dy0} -> \{dy1}")
@@ -563,8 +563,8 @@ test "Split drag: a tab let go between rows lands on its place while the rows it
         debug_assert(ys[0] < dy1 - 1.0, "Delta is eased, not moved at once: \{ys[0]} vs \{dy1}")
       }
       debug_assert(!shell_ui::shell_tab_landing() && !shell_ui::shell_tab_drag_active(), "landed: nothing left over")
-      let (_, gy1, _, _) = t.get(view::Role::Button, label="Gamma").rect
-      let (_, ry1, _, _) = t.get(view::Role::Button, label="Right").rect
+      let (_, gy1, _, _) = t.get(view::Role::Tab, label="Gamma").rect
+      let (_, ry1, _, _) = t.get(view::Role::Tab, label="Right").rect
       debug_assert(gy1 > gy0 - 50.0 && gy1 < ry1 && ry1 < dy1, "Gamma, Right, Delta in order: \{gy1} \{ry1} \{dy1}")
       debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
       t.dispose()
@@ -605,7 +605,7 @@ test "Split drag R6: a tab paired with one below it: the card rises from where t
     let calls : Array[String] = []
     let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")], active=4, host_back=false)
     let t = sd_tree(st)
-    let (_, gy0, _, gh) = t.get(view::Role::Button, label="Gamma").rect
+    let (_, gy0, _, gh) = t.get(view::Role::Tab, label="Gamma").rect
     let (sx, sy) = sd_at(t, "Alpha", 0.4, 0.5)
     let (ex, ey) = sd_at(t, "Gamma", 0.8, 0.5)
     t.move_to(sx, sy)
@@ -617,13 +617,13 @@ test "Split drag R6: a tab paired with one below it: the card rises from where t
     let mids : Array[Double] = []
     for _ in 0..<20 {
       t.run_for(1000.0 / 60.0)
-      let (_, y, _, h) = t.get(view::Role::Button, label="Gamma").rect
+      let (_, y, _, h) = t.get(view::Role::Tab, label="Gamma").rect
       mids.push(y + h / 2.0)
     }
     t.release(ex, ey)
     for _ in 0..<20 {
       t.run_for(1000.0 / 60.0)
-      let (_, y, _, h) = t.get(view::Role::Button, label="Gamma").rect
+      let (_, y, _, h) = t.get(view::Role::Tab, label="Gamma").rect
       mids.push(y + h / 2.0)
     }
     let first = mids[0]
@@ -659,7 +659,7 @@ test "Split drag R6: while a tab lands its row shows no close button; Escape or 
     drop()
     debug_assert(shell_ui::shell_tab_landing(), "landing")
     // (the pointer over its row's trailing edge, where its X would be: nothing mounted, nothing closes)
-    let (gx, gy, gw, gh) = t.get(view::Role::Button, label="Gamma").rect
+    let (gx, gy, gw, gh) = t.get(view::Role::Tab, label="Gamma").rect
     t.move_to(gx + gw - 14.0, gy + gh / 2.0)
     t.run_for(1000.0 / 60.0)
     debug_assert(t.query(view::Role::Button, label="Close Gamma") is None, "no close button on a landing row")
@@ -713,7 +713,7 @@ test "Split drag R6: rows let go of (a pair split, a sidebar closed) leave nothi
     sd_drag(t, "Right", sd_at(t, "Delta", 0.5, 0.1))
     debug_assert(shell_ui::shell_tab_rows_easable() == 6, "after the pair is split: still 6, none stale: \{shell_ui::shell_tab_rows_easable()}")
     // A drop in the first sidebar never moves the second's rows.
-    let (_, oy0, _, _) = t.get(view::Role::Button, label="Other B").rect
+    let (_, oy0, _, _) = t.get(view::Role::Tab, label="Other B").rect
     let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
     let (ex, ey) = sd_at(t, "Left", 0.5, 0.1)
     t.move_to(sx, sy)
@@ -722,7 +722,7 @@ test "Split drag R6: rows let go of (a pair split, a sidebar closed) leave nothi
     t.run_for(120.0)
     t.release(ex, ey)
     t.run_for(50.0)
-    debug_assert(t.get(view::Role::Button, label="Other B").rect.1 == oy0, "the other sidebar's rows stay")
+    debug_assert(t.get(view::Role::Tab, label="Other B").rect.1 == oy0, "the other sidebar's rows stay")
     t.run_for(400.0)
     // A sidebar closed: its rows let go of, and a landing in it never stays.
     open2.set(false)

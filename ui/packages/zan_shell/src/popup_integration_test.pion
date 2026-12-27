@@ -25,10 +25,10 @@ test "Popup sidebar negotiates with the host from real tab and folder controls" 
         for reason in ["escape", "escapeFromPage", "page", "sidebar", "deactivate"] {
           if keyboard && reason == "escapeFromPage" { continue }
           calls.clear()
-          let (x,y,w,h) = t.get(view::Role::Button,label=label).rect
+          let (x,y,w,h) = (match t.query(view::Role::Tab,label=label) { Some(n) => n; None => t.get(view::Role::Button,label=label) }).rect
           if keyboard {
             for _ in 0..<60 {
-              if t.get(view::Role::Button,label=label).focused { break }
+              if (match t.query(view::Role::Tab,label=label) { Some(n) => n; None => t.get(view::Role::Button,label=label) }).focused { break }
               t.key(ui::key_tab)
             }
             t.key(ui::key_code_f10, mods=ui::mod_shift_key)
@@ -63,7 +63,7 @@ test "Popup sidebar negotiates with the host from real tab and folder controls" 
           }
           if reason == "escape" {
             guard ui::view_tree() is Some(tree) else { panic("missing tree") }
-            debug_assert(t.get(view::Role::Button,label=label).focused && tree.focused_now().1, "Escape restores visible opener")
+            debug_assert((match t.query(view::Role::Tab,label=label) { Some(n) => n; None => t.get(view::Role::Button,label=label) }).focused && tree.focused_now().1, "Escape restores visible opener")
           }
         }
       }
@@ -338,7 +338,7 @@ test "Create New, expanded Essentials and folder saved-link menus negotiate 196p
       let t_sb = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=120.0, h=600.0, theme=lg::ui_theme)
       t_sb.run_for(120.0)
       sb_calls.clear()
-      let (bx, by, bw, bh) = t_sb.get(view::Role::Button, label=opener_label).rect
+      let (bx, by, bw, bh) = (match t_sb.query(view::Role::Tab, label=opener_label) { Some(n) => n; None => t_sb.get(view::Role::Button, label=opener_label) }).rect
       if kind == "create" {
         t_sb.click(view::Role::Button, label=opener_label)
       } else {
@@ -451,7 +451,7 @@ test "Create New, expanded Essentials and folder saved-link menus negotiate 196p
     for spec in [("create", "Create New"), ("favorite", "Docs"), ("fitem", "Saved Guide")] {
       let (kind, label) = spec
       sb_calls.clear()
-      let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+      let (bx, by, bw, bh) = (match t.query(view::Role::Tab, label=label) { Some(n) => n; None => (match t.query(view::Role::Tab, label=label) { Some(n) => n; None => t.get(view::Role::Button, label=label) }) }).rect
       if kind == "create" { t.click(view::Role::Button, label=label) } else { t.right_click(bx + bw / 2.0, by + bh / 2.0) }
       t.run_for(100.0)
       sb_store.track_invoke(seq, "popupGeometry")
@@ -470,7 +470,7 @@ test "Create New, expanded Essentials and folder saved-link menus negotiate 196p
       sb_store.apply_snapshot(parse_snapshot_json(snap(false, caps + esc_close)))
       t.run_for(100.0)
       guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
-      debug_assert(t.get(view::Role::Button, label=label).focused && tree.focused_now().1, kind + " Escape restores visible focus to " + label)
+      debug_assert((match t.query(view::Role::Tab, label=label) { Some(n) => n; None => (match t.query(view::Role::Tab, label=label) { Some(n) => n; None => t.get(view::Role::Button, label=label) }) }).focused && tree.focused_now().1, kind + " Escape restores visible focus to " + label)
       gen += 1
     }
     t.dispose()
@@ -1014,7 +1014,7 @@ test "Site Controls popupV1 R2: 240ms timeout fallback clamps narrow sidebar & a
     for c in p_calls { debug_assert(c.0 != "popupClose", "R4: stale popupOpen reply after Profile switch is ignored") }
     // Open a tab context menu in the new Profile and reject popupGeometry -> local fallback arms setSidebarTransientOpen(true) and dismisses on sidebarDismissSeq!
     p_calls.clear()
-    let (tx, ty, tw, th) = tp.get(view::Role::Button, label="Alpha").rect
+    let (tx, ty, tw, th) = tp.get(view::Role::Tab, label="Alpha").rect
     tp.right_click(tx + tw / 2.0, ty + th / 2.0)
     tp.run_for(80.0)
     let mut tab_geo = false

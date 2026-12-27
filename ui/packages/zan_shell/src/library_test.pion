@@ -286,7 +286,7 @@ test "Library: it covers the tabs under it (no hover, no press through it), neve
     let t = lib_tester(store, 280.0)
     t.draw()
     t.run_for(300.0)
-    let (_, by, _, bh) = t.get(view::Role::Button, label="Beta").rect
+    let (_, by, _, bh) = t.get(view::Role::Tab, label="Beta").rect
     // The preview lifted by resting on the Library goes as it opens.
     dp_rest_on(t, "Library")
     t.run_for(600.0)
@@ -316,7 +316,7 @@ test "Library: it covers the tabs under it (no hover, no press through it), neve
     t.frame(ms=1000.0 / 60.0)
     debug_assert(t.find("Quarterly Report.pdf") is Some(_), "on its way out")
     t.run_for(400.0)
-    debug_assert(t.query(view::Role::Group, label="Library") is None && t.query(view::Role::Button, label="Beta") is Some(_), "gone, the tabs back")
+    debug_assert(t.query(view::Role::Group, label="Library") is None && t.query(view::Role::Tab, label="Beta") is Some(_), "gone, the tabs back")
     ifg_assert_strict_zero_hz(t, "library closed, at rest")
     // Reduced motion: it only fades.
     t.set_reduce_motion(true)
@@ -435,7 +435,7 @@ test "Library: what it covers is out of reach (no press, no Tab, nothing read ou
     let store = lib_store(5606, calls)
     let t = lib_tester(store, 280.0, keys=true)
     t.draw()
-    debug_assert(t.query(view::Role::Button, label="Alpha") is Some(_) && t.query(view::Role::Button, label="New Tab") is Some(_), "the tabs, before")
+    debug_assert(t.query(view::Role::Tab, label="Alpha") is Some(_) && t.query(view::Role::Button, label="New Tab") is Some(_), "the tabs, before")
     lib_open(t)
     for lbl in ["Alpha", "Beta", "New Tab"] {
       debug_assert(t.query(view::Role::Button, label=lbl) is None, "'\{lbl}' under the Library is read out by none")
@@ -632,7 +632,7 @@ test "Library: its button at the foot closes it, sends nothing, the focus on the
       debug_assert(on == "Library", "\{how}: the focus back on the Library, got '\{on}'")
       let ring = match ui::view_tree() { Some(tr) => tr.focused_now().1, None => false }
       debug_assert(ring == (how != "pointer"), "\{how}: the Library button's focus ring shown only after the keys (\{ring})")
-      debug_assert(t.query(view::Role::Button, label="Alpha") is Some(_) && t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "\{how}: the tabs and the top row back")
+      debug_assert(t.query(view::Role::Tab, label="Alpha") is Some(_) && t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "\{how}: the tabs and the top row back")
       // (it opens again on the section it showed)
       lib_open(t)
       debug_assert(store.library_open.get() && t.get(view::Role::Button, label="Spaces").value == "Selected", "\{how}: open again on Spaces")

@@ -277,7 +277,7 @@ def check(browser, driver, until, probe_url):
                 raise
             if hasattr(driver, "remember"):
                 for label, (node, _) in visible.items():
-                    driver.remember(node, label, "Button")
+                    driver.remember(node, label, "TabItem")
             points = [(name, point) for name, (_, point) in visible.items()]
             stable = points == previous and set(visible) == set(names)
             previous = points

@@ -145,8 +145,8 @@ test "narrow 1-column sidebar: 80pt (traffic-lights-only), 96pt and 108pt switch
           debug_assert((bky - fwy).abs() <= 0.5 && bky > tgy + 20.0 && fwx >= bkx + bkw - 0.5 && fwx + fww <= (width + 3).to_double(), "w=\{width}: Back|Forward on row 3 without overlap")
         }
 
-        let (s1x, s1y, s1w, _) = t.get(view::Role::Button, label="Site 1").rect
-        let (s2x, s2y, _, _) = t.get(view::Role::Button, label="Site 2").rect
+        let (s1x, s1y, s1w, _) = t.get(view::Role::Tab, label="Site 1").rect
+        let (s2x, s2y, _, _) = t.get(view::Role::Tab, label="Site 2").rect
         if width <= 108 {
           // 1 column: Site 2 sits directly below Site 1 at the same x.
           debug_assert((s2x - s1x).abs() <= 0.5 && s2y > s1y + 30.0, "w=\{width}: Essentials must be 1 column (s1=(\{s1x},\{s1y}) s2=(\{s2x},\{s2y}))")

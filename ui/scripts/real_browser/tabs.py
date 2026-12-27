@@ -4,6 +4,7 @@ import time
 
 _MAC_ROLES = {
     "Button": "AXButton",
+    "TabItem": "AXRadioButton",
     "Switch": "AXCheckBox",
     "Edit": "AXTextField",
     "MenuItem": "AXMenuItem",
@@ -106,11 +107,11 @@ def invoke(browser, until, action, item, seconds=15):
 
 
 def check_same_tab(browser, until, title):
-    browser.desktop.context_menu(browser.control(title, control_type="Button"))
+    browser.desktop.context_menu(browser.control(title, control_type="TabItem"))
     deadline = choose(browser, until, "Mute Tab", seconds=2)
     # No tab switch, navigation or CDP command between Mute and both observations.
     speaker = wait_for_unmute(browser.desktop, title, deadline)
-    row, = find_control(browser.desktop, title, "Button")
+    row, = find_control(browser.desktop, title, "TabItem")
     deadline = time.monotonic() + 2
     browser.desktop.context_menu(row)
     menu = wait_for_unmute(browser.desktop, "Tab", deadline)
@@ -162,7 +163,7 @@ def wait_for_unmute(desktop, subject, deadline):
 def check_audible(browser, until):
     title = "Audible mute fixture"
     target = browser.cdp("Target.createTarget", url="data:text/html,<title>Preparing%20audio</title>")["targetId"]
-    browser.control("Preparing audio", control_type="Button")
+    browser.control("Preparing audio", control_type="TabItem")
     session = browser.cdp("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
     result = browser.cdp("Runtime.evaluate", session=session, userGesture=True, awaitPromise=True, returnByValue=True,
                          expression="""(async () => {
@@ -189,21 +190,21 @@ def check_tabs(browser, until):
                 if t["type"] == "page"}
 
     control = "Profile smoke"
-    browser.control(control, control_type="Button")
+    browser.control(control, control_type="TabItem")
     baseline, = targets()
     check_audible(browser, until)
     until("only control tab after audio fixture", lambda: set(targets()) == {baseline}, browser.proc)
     title = "Tab actions fixture"
     url = "data:text/html,<title>Tab%20actions%20fixture</title>"
     target = browser.cdp("Target.createTarget", url=url)["targetId"]
-    browser.control(title, control_type="Button")
+    browser.control(title, control_type="TabItem")
     committed = targets()[target]
 
     def menu(row):
-        browser.desktop.context_menu(browser.control(row, control_type="Button"))
+        browser.desktop.context_menu(browser.control(row, control_type="TabItem"))
 
     def row_y(label):
-        return browser.desktop.row_point(browser.control(label, control_type="Button"))[1]
+        return browser.desktop.row_point(browser.control(label, control_type="TabItem"))[1]
 
     rows = settled_tab_rows(browser, until, (title, control), pinned=False)
     upper, lower = sorted((control, title), key=lambda label: browser.desktop.row_point(rows[label])[1])
@@ -228,7 +229,7 @@ def check_tabs(browser, until):
     browser.check("tab closed")
     menu(control)
     choose(browser, until, "Reopen Closed Tab")
-    browser.control(title, control_type="Button")
+    browser.control(title, control_type="TabItem")
 
     def restored():
         current = targets()
@@ -248,10 +249,28 @@ def check_tabs(browser, until):
         return result["result"].get("value")
 
     for expected in ("Unmute Tab", "Mute Tab"):
-        browser.click(control, control_type="Button")
+        browser.click(control, control_type="TabItem")
         until("fixture hidden", lambda: visible() == "hidden", browser.proc)
-        browser.click(title, control_type="Button")
+        if sys.platform == "win32":
+            until(
+                "UIA SelectionItem.IsSelected reflects active control tab",
+                lambda: (
+                    bool(browser.control(control, control_type="TabItem").iface_selection_item.CurrentIsSelected)
+                    and not bool(browser.control(title, control_type="TabItem").iface_selection_item.CurrentIsSelected)
+                ),
+                browser.proc,
+            )
+        browser.click(title, control_type="TabItem")
         until("fixture visible", lambda: visible() == "visible", browser.proc)
+        if sys.platform == "win32":
+            until(
+                "UIA SelectionItem.IsSelected reflects active fixture tab",
+                lambda: (
+                    bool(browser.control(title, control_type="TabItem").iface_selection_item.CurrentIsSelected)
+                    and not bool(browser.control(control, control_type="TabItem").iface_selection_item.CurrentIsSelected)
+                ),
+                browser.proc,
+            )
         menu(title)
         if expected == "Unmute Tab":
             choose(browser, until, expected)

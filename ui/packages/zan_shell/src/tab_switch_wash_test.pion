@@ -90,8 +90,8 @@ test "A tab switch eases both rows between their two washes with no darker or gr
           }
         }
         debug_assert(frame_bg != 0L, "the frame's ground is drawn")
-        let docs_y = t.get(view::Role::Button, label="Docs").rect.1
-        let (mx, my, mw, mh) = t.get(view::Role::Button, label="Mail").rect
+        let docs_y = t.get(view::Role::Tab, label="Docs").rect.1
+        let (mx, my, mw, mh) = t.get(view::Role::Tab, label="Mail").rect
         if pressed {
           t.move_to(mx + mw / 2.0, my + mh / 2.0)
           t.run_for(300.0)

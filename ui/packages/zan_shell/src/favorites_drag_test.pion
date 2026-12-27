@@ -208,7 +208,7 @@ test "Favorites drag: let go among the tabs it leaves the grid for that place, t
             if over != "Inside" || k == 2 { debug_assert(fd_near(now[k], drawn[k]), tag + ": commit frame \{i} moves nothing: \{k} \{now[k].1} vs \{drawn[k].1}") }
           }
         }
-        debug_assert(t.all(view::Role::Button, label="Notes").length() == 1, tag + ": one Notes, a tab's row")
+        debug_assert(t.all(view::Role::Tab, label="Notes").length() == 1, tag + ": one Notes, a tab's row")
         debug_assert(!shell_ui::shell_tab_landing() && !shell_ui::shell_tab_drag_active(), tag + ": nothing left held")
         debug_assert(t.fanout_faults().length() == 0, tag + ": fanout <= 64")
         let _ = live
@@ -260,7 +260,7 @@ test "Favorites drag: a tab let go between two Favorites goes there; a page alre
       let now = [fd_mid(t, "Mail"), fd_mid(t, "Notes"), fd_mid(t, "Maps"), fd_mid(t, "Beta")]
       for k in 0..<4 { debug_assert(fd_near(now[k], drawn[k]), "commit frame \{i} moves nothing: \{k}") }
     }
-    debug_assert(t.all(view::Role::Button, label="Alpha").length() == 1, "one Alpha, a tile")
+    debug_assert(t.all(view::Role::Tab, label="Alpha").length() == 1, "one Alpha, a tile")
     debug_assert(!shell_ui::shell_tab_landing(), "landed")
     let _ = gamma
     t.dispose()

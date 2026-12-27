@@ -31,7 +31,7 @@ fn mr_tester(store : SidebarStore) -> ui::Tester {
 
 /// Right-clicks `label` `dx` in from its left edge, half way down; the point clicked.
 fn mr_right(t : ui::Tester, label : String, dx~ : Double = 42.0) -> (Double, Double) {
-  let (x, y, _, h) = t.get(view::Role::Button, label=label).rect
+  let (x, y, _, h) = (match t.query(view::Role::Tab, label=label) { Some(n) => n; None => t.get(view::Role::Button, label=label) }).rect
   let at = (x + dx, y + h / 2.0)
   t.right_click(at.0, at.1)
   t.run_for(250.0)
@@ -68,7 +68,7 @@ test "consecutive right clicks: tab to tab, tab to folder, folder to tab, each o
     debug_assert(mr_menu(store) == "tab:1", "back to Alpha's from the folder's: " + mr_menu(store))
     mr_menu_at(t, store, a2, "Alpha again")
     // (a left click on the scrim still only closes it)
-    let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
+    let (x, y, _, h) = t.get(view::Role::Tab, label="Beta").rect
     t.tap(x + 4.0, y + h / 2.0)
     t.run_for(250.0)
     debug_assert(store.context_menu_kind.untracked() == "", "a left click on the scrim closes it: " + mr_menu(store))
@@ -127,9 +127,9 @@ test "consecutive right clicks: Favorite to Favorite, a Favorite to a tab, a tab
     store.apply_snapshot(mr_snapshot(favorites="[" + favs.join(",") + "]"))
     let t = mr_tester(store)
     let mid = fn(r : (Double, Double, Double, Double)) -> (Double, Double) { (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0) }
-    let first = t.get(view::Role::Button, label="Fav 0").rect
-    let last = t.get(view::Role::Button, label="Fav 11").rect
-    let (alx, aly, _, alh) = t.get(view::Role::Button, label="Alpha").rect
+    let first = t.get(view::Role::Tab, label="Fav 0").rect
+    let last = t.get(view::Role::Tab, label="Fav 11").rect
+    let (alx, aly, _, alh) = t.get(view::Role::Tab, label="Alpha").rect
     // (a Favorite's card spans the sidebar from its tile's top down: the last row's leaves the first row clear)
     let (lx, ly) = mid(last)
     t.right_click(lx, ly)
@@ -176,7 +176,7 @@ test "consecutive right clicks: the host's popup on a tab, right-clicked again o
   review_open(st, t, calls)
   debug_assert(st.popup.presented.untracked() && mr_menu(st) == "tab:1", "the host's popup shows Opener's menu")
   calls.clear()
-  let (x, y, _, h) = t.get(view::Role::Button, label="Opener").rect
+  let (x, y, _, h) = t.get(view::Role::Tab, label="Opener").rect
   t.right_click(x + 20.0, y + h / 2.0 + 3.0)
   t.run_for(100.0)
   debug_assert(mr_menu(st) == "tab:1", "Opener's menu kept, not toggled shut: " + mr_menu(st))
@@ -241,7 +241,7 @@ test "consecutive right clicks: Site Controls open, a right click on a tab close
     si_open(t)
     debug_assert(store.context_menu_kind.untracked() == "siteControls", "Site Controls open")
     let panel = t.get(.Dialog, label="Site Controls").rect
-    let (x, y, w, h) = t.get(view::Role::Button, label="Mail").rect
+    let (x, y, w, h) = t.get(view::Role::Tab, label="Mail").rect
     // (a point on the row the panel does not cover)
     let py = y + h / 2.0
     let px = if py > panel.1 && py < panel.1 + panel.3 && x + 20.0 >= panel.0 { panel.0 - 4.0 } else { x + 20.0 }

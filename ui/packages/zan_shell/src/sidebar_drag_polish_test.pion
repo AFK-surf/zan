@@ -11,11 +11,11 @@
 // - The dragged copy is opaque in light and dark: the selected card laid whole over the sidebar's ground.
 
 fn dw_w(t : ui::Tester, label : String) -> Double {
-  t.get(view::Role::Button, label~).rect.2
+  t.get(view::Role::Tab, label~).rect.2
 }
 
 fn dw_y(t : ui::Tester, label : String) -> Double {
-  t.get(view::Role::Button, label~).rect.1
+  t.get(view::Role::Tab, label~).rect.1
 }
 
 fn dw_four(calls : Array[String], dark~ : Bool = false) -> SidebarStore {
@@ -52,7 +52,7 @@ fn dw_ghost(t : ui::Tester) -> Option[view::Drawn] {
 
 ///| The middle (y) of the button labelled `label`: a Split View half's, inset in its card, or a row's.
 fn dw_mid(t : ui::Tester, label : String) -> Double {
-  let (_, y, _, h) = t.get(view::Role::Button, label~).rect
+  let (_, y, _, h) = t.get(view::Role::Tab, label~).rect
   y + h / 2.0
 }
 
@@ -71,7 +71,7 @@ test "Drag polish: a pair preview made from below closes the slot it opened, its
     let t = sd_tree(st)
     t.set_frame_period(1000.0 / 60.0)
     let a0 = dw_y(t, "Alpha")
-    let (_, by0, bw, bh) = t.get(view::Role::Button, label="Beta").rect
+    let (_, by0, bw, bh) = t.get(view::Role::Tab, label="Beta").rect
     let g0 = dw_y(t, "Gamma")
     let gw = dw_w(t, "Gamma")
     let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
@@ -120,10 +120,10 @@ test "Drag polish: a pair preview made from below closes the slot it opened, its
       None => ()
     }
     // (left and right trade at once on the same line)
-    let (bx_r, _, _, _) = t.get(view::Role::Button, label="Beta").rect
+    let (bx_r, _, _, _) = t.get(view::Role::Tab, label="Beta").rect
     t.hold_move(bx - bw * 0.3, py)
     t.run_for(140.0)
-    let (bx_l, _, _, _) = t.get(view::Role::Button, label="Beta").rect
+    let (bx_l, _, _, _) = t.get(view::Role::Tab, label="Beta").rect
     debug_assert(bx_l > bx_r + 5.0 && dw_w(t, "Beta") < bw * 0.65, "sides trade at once, still armed: \{bx_r} -> \{bx_l}")
     debug_assert(dw_ghost_off(t, "Beta").abs() < 0.5, "level after trading sides: \{dw_ghost_off(t, "Beta")}")
     t.hold_move(px, py)
@@ -151,7 +151,7 @@ test "Drag polish: a pair preview made from above closes the held row's place, w
     t.set_frame_period(1000.0 / 60.0)
     let a0 = dw_y(t, "Alpha")
     let by0 = dw_y(t, "Beta")
-    let (_, g0, gw, gh) = t.get(view::Role::Button, label="Gamma").rect
+    let (_, g0, gw, gh) = t.get(view::Role::Tab, label="Gamma").rect
     let d0 = dw_y(t, "Delta")
     let (sx, sy) = sd_at(t, "Alpha", 0.4, 0.5)
     let (gx, _) = sd_at(t, "Gamma", 0.7, 0.5)
@@ -198,7 +198,7 @@ test "Drag polish: an armed preview holds over the middle of where its row was a
     let calls : Array[String] = []
     let st = dw_four(calls)
     let t = sd_tree(st)
-    let (_, by0, bw, bh) = t.get(view::Role::Button, label="Beta").rect
+    let (_, by0, bw, bh) = t.get(view::Role::Tab, label="Beta").rect
     let g0 = dw_y(t, "Gamma")
     let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
     let (bx, bty) = sd_at(t, "Beta", 0.5, 0.1)
@@ -234,7 +234,7 @@ test "Drag polish: a pairing the host refuses leaves no row off its place" {
     let calls : Array[String] = []
     let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")], active=1)
     let t = sd_tree(st)
-    let (_, by0, bw, bh) = t.get(view::Role::Button, label="Beta").rect
+    let (_, by0, bw, bh) = t.get(view::Role::Tab, label="Beta").rect
     let g0 = dw_y(t, "Gamma")
     let d0 = dw_y(t, "Delta")
     let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
@@ -318,7 +318,7 @@ test "Drag polish: reduced motion closes the slot and levels the halves at once"
     let calls : Array[String] = []
     let st = dw_four(calls)
     let t = sd_tree(st)
-    let (_, by0, bw, bh) = t.get(view::Role::Button, label="Beta").rect
+    let (_, by0, bw, bh) = t.get(view::Role::Tab, label="Beta").rect
     let g0 = dw_y(t, "Gamma")
     let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
     let (bx, bty) = sd_at(t, "Beta", 0.5, 0.1)
@@ -379,7 +379,7 @@ test "Drag polish: a linger on a row's middle arms its pair preview, sides trade
     let calls : Array[String] = []
     let st = dw_four(calls)
     let t = sd_tree(st)
-    let (bx0, _, bw, _) = t.get(view::Role::Button, label="Beta").rect
+    let (bx0, _, bw, _) = t.get(view::Role::Tab, label="Beta").rect
     let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
     let (rx, ry) = sd_at(t, "Beta", 0.8, 0.5)
     let (lx, ly) = sd_at(t, "Beta", 0.2, 0.5)
@@ -390,12 +390,12 @@ test "Drag polish: a linger on a row's middle arms its pair preview, sides trade
     debug_assert((dw_w(t, "Beta") - bw).abs() < 0.5, "no preview 100ms into the linger: \{bw} -> \{dw_w(t, "Beta")}")
     t.run_for(SD_DWELL_MS + 200.0 - 100.0)
     debug_assert(dw_w(t, "Beta") < bw * 0.65, "the linger armed the pair preview: \{bw} -> \{dw_w(t, "Beta")}")
-    let (bx_r, _, _, _) = t.get(view::Role::Button, label="Beta").rect
+    let (bx_r, _, _, _) = t.get(view::Role::Tab, label="Beta").rect
     debug_assert((bx_r - bx0).abs() < 1.0, "pointer on the right: Beta keeps the left half")
     // (to the left half: the sides trade at once, no second linger)
     t.hold_move(lx, ly)
     t.run_for(40.0)
-    let (bx_l, _, _, _) = t.get(view::Role::Button, label="Beta").rect
+    let (bx_l, _, _, _) = t.get(view::Role::Tab, label="Beta").rect
     debug_assert(bx_l > bx0 + 5.0, "Beta moves to the right half without a second linger: \{bx0} -> \{bx_l}")
     debug_assert(t.words_over_faults().length() == 0, "words_over == 0 while trading sides")
     // (off the middle, onto its top edge: the preview goes within 100ms, quicker than it came)
@@ -473,7 +473,7 @@ test "Drag polish: held still the sidebar is idle, and Escape sends rows home in
     let calls : Array[String] = []
     let st = dw_four(calls)
     let t = sd_tree(st)
-    let (_, by0, _, _) = t.get(view::Role::Button, label="Beta").rect
+    let (_, by0, _, _) = t.get(view::Role::Tab, label="Beta").rect
     let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
     let (bx, bty) = sd_at(t, "Beta", 0.5, 0.1)
     t.move_to(sx, sy)
@@ -503,7 +503,7 @@ test "Drag polish: a pairing from above the host refuses sends every row that cl
     let t = sd_tree(st)
     let a0 = dw_y(t, "Alpha")
     let by0 = dw_y(t, "Beta")
-    let (_, g0, gw, gh) = t.get(view::Role::Button, label="Gamma").rect
+    let (_, g0, gw, gh) = t.get(view::Role::Tab, label="Gamma").rect
     let d0 = dw_y(t, "Delta")
     let (sx, sy) = sd_at(t, "Alpha", 0.4, 0.5)
     let (gx, _) = sd_at(t, "Gamma", 0.7, 0.5)
@@ -537,7 +537,7 @@ test "Drag polish: let go while the preview is still closing up, the rows carry 
     t.set_frame_period(1000.0 / 60.0)
     let a0 = dw_y(t, "Alpha")
     let by0 = dw_y(t, "Beta")
-    let (_, g0, _, gh) = t.get(view::Role::Button, label="Gamma").rect
+    let (_, g0, _, gh) = t.get(view::Role::Tab, label="Gamma").rect
     let d0 = dw_y(t, "Delta")
     let (sx, sy) = sd_at(t, "Alpha", 0.4, 0.5)
     let (gx, _) = sd_at(t, "Gamma", 0.7, 0.5)
@@ -599,7 +599,7 @@ test "Drag polish: scrolling the list under an armed preview or a linger never p
       // (the list scrolled under the still pointer by more than a row)
       t.wheel(px, py, 120.0)
       t.run_for(400.0)
-      let moved = match t.query(view::Role::Button, label="Row 3") {
+      let moved = match t.query(view::Role::Tab, label="Row 3") {
         Some(r) => (r.rect.1 - r3).abs()
         None => 1000.0
       }
@@ -682,7 +682,7 @@ test "Drag polish: scrolled under an armed preview, the preview goes before the 
     let calls : Array[String] = []
     let st = dw_long(calls, 40)
     let t = sd_tree(st)
-    let (_, r4y, r4w, r4h) = t.get(view::Role::Button, label="Row 4").rect
+    let (_, r4y, r4w, r4h) = t.get(view::Role::Tab, label="Row 4").rect
     let (sx, sy) = sd_at(t, "Row 10", 0.4, 0.5)
     let (px, pty) = sd_at(t, "Row 4", 0.3, 0.1)
     t.move_to(sx, sy)
@@ -705,12 +705,12 @@ test "Drag polish: scrolled under an armed preview, the preview goes before the 
     t.wheel(px, py, 80.0)
     t.run_for(120.0)
     // (before any release: Row 4's preview is gone, it is whole again, wherever it is now)
-    match t.query(view::Role::Button, label="Row 4") {
+    match t.query(view::Role::Tab, label="Row 4") {
       Some(r) => debug_assert((r.rect.2 - r4w).abs() < 0.5, "scrolled: Row 4's preview went before the release: \{r.rect.2} vs \{r4w}")
       None => ()
     }
     t.run_for(100.0)
-    let moved = match t.query(view::Role::Button, label="Row 4") {
+    let moved = match t.query(view::Role::Tab, label="Row 4") {
       Some(r) => (r.rect.1 - r4y).abs()
       None => 1000.0
     }

@@ -109,7 +109,7 @@ test "Sidebar Context Menu cursor: arrow on card padding, menu items, and outsid
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=360.0, h=840.0, theme=lg::ui_theme)
     t.run_for(200.0)
 
-    let (tx, ty, _, th) = t.get(view::Role::Button, label="Notes").rect
+    let (tx, ty, _, th) = t.get(view::Role::Tab, label="Notes").rect
     t.right_click(tx + 42.0, ty + th / 2.0)
     t.run_for(500.0)
 

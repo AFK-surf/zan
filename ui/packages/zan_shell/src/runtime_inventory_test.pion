@@ -69,8 +69,8 @@ fn inventory_mount(state : String, calls : Array[String], payloads~ : Array[Stri
       if state == "virtual-bottom" {
         store.apply_snapshot(parse_snapshot_json(prefix + "64}"))
         t.run_for(180.0)
-        debug_assert(t.query(view::Role::Button, label="Row 64") is Some(_), "far row mounted")
-        debug_assert(t.query(view::Role::Button, label="Row 1") is None, "first viewport recycled")
+        debug_assert(t.query(view::Role::Tab, label="Row 64") is Some(_), "far row mounted")
+        debug_assert(t.query(view::Role::Tab, label="Row 1") is None, "first viewport recycled")
       }
     } else if state == "site-controls" {
       store.apply_snapshot(extension_fixture(1, 0, 0))
@@ -81,7 +81,7 @@ fn inventory_mount(state : String, calls : Array[String], payloads~ : Array[Stri
       t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
       t.run_for(500.0)
     } else if state == "tab-menu" {
-      let r = t.get(view::Role::Button, label="Alpha").rect
+      let r = t.get(view::Role::Tab, label="Alpha").rect
       t.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
       t.run_for(500.0)
     }
@@ -130,18 +130,18 @@ fn inventory_actions(world : World) -> Unit {
       lines.push("ZAN_ENTRY\tsettings-create\tTextField/New Profile Name\t0\tenter\t" + calls.join(","))
     }
     if state == "virtual-top" {
-      let src = initial.get(view::Role::Button, label="Row 2").rect
-      let dst = initial.get(view::Role::Button, label="Row 1").rect
+      let src = initial.get(view::Role::Tab, label="Row 2").rect
+      let dst = initial.get(view::Role::Tab, label="Row 1").rect
       initial.drag(src.0 + src.2 * 0.4, src.1 + src.3 * 0.5, dst.0 + dst.2 * 0.4, dst.1 + 4.0, steps=12)
       initial.draw()
       debug_assert(calls.contains("moveTab"), "virtual native drag must move a tab")
-      lines.push("ZAN_ENTRY\tvirtual-top\tButton/Row 2\t0\tdrag-before:Row 1\t" + calls.join(","))
+      lines.push("ZAN_ENTRY\tvirtual-top\tTab/Row 2\t0\tdrag-before:Row 1\t" + calls.join(","))
     } else if state == "sidebar" {
-      let r = initial.get(view::Role::Button, label="Alpha").rect
+      let r = initial.get(view::Role::Tab, label="Alpha").rect
       initial.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
       initial.run_for(500.0)
       debug_assert(initial.query(view::Role::Button, label="Mute Tab") is Some(_), "right click opened tab menu")
-      lines.push("ZAN_ENTRY\tsidebar\tButton/Alpha\t0\tcontext-menu\t" + (if calls.length() == 0 { "-" } else { calls.join(",") }))
+      lines.push("ZAN_ENTRY\tsidebar\tTab/Alpha\t0\tcontext-menu\t" + (if calls.length() == 0 { "-" } else { calls.join(",") }))
     }
     if state == "page-menu" {
       for action in ["escape", "wheel-outside", "down"] {

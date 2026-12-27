@@ -4098,6 +4098,8 @@ fn build_tab_row_by(
       },
     )
 
+    let _ = tab_button.says_over(fn(s : view::Said) -> view::Said { view::Said::{ ..s, role: view::Role::Tab, selected: Some(is_active()) } })
+
     if tips is Some(st) {
       st.add(
         tab_button,
@@ -4947,6 +4949,7 @@ fn build_split_tab_half(
         })
       },
     )
+    let _ = half_btn.says_over(fn(s : view::Said) -> view::Said { view::Said::{ ..s, role: view::Role::Tab, selected: Some(is_active()) } })
     if tips is Some(st) {
       st.add(
         half_btn,
@@ -6576,6 +6579,7 @@ fn build_sidebar_contents(
             // The open one is Zen's `essentials-favicon-bg` tile: the site's own color glowing 2pt round a plate.
             let act_t = shell_tab_active_fade(tile, fn() { fav_sig.get().active })
             let _ = tile.fill().height(view::Live::Is(Some(FAV_TILE_H))).center()
+            let _ = tile.says_over(fn(s : view::Said) -> view::Said { view::Said::{ ..s, role: view::Role::Tab, selected: Some(fav_sig.get().active) } })
             dr.fav_tiles.set(key, tile)
             if sorts {
               tab_drag_gesture(tile, dr, model, emit, fn() { key }, fn(mx : Double, my : Double) -> Unit {

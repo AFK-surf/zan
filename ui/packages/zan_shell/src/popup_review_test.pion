@@ -13,7 +13,7 @@ fn review_snapshot(crowded : Bool, extra : String) -> String {
 }
 
 fn review_open(st : SidebarStore,t : ui::Tester,calls : Array[(String,String)]) -> Unit {
-  let (x,y,w,h) = t.get(view::Role::Button,label="Opener").rect
+  let (x,y,w,h) = t.get(view::Role::Tab,label="Opener").rect
   t.right_click(x+w/2.0,y+h/2.0)
   t.run_for(100.0)
   st.track_invoke(1L,"popupGeometry")
@@ -35,7 +35,7 @@ test "Review267 new local menu survives asynchronous outside receipt" {
   let t = ui::Tester::tree(fn(root){build_sidebar_view(root,st)}, w=180.0,h=600.0,theme=lg::ui_theme)
   t.run_for(140.0)
   review_open(st,t,calls)
-  let (fx,fy,fw,fh) = t.get(view::Role::Button,label="Favorite example").rect
+  let (fx,fy,fw,fh) = t.get(view::Role::Tab,label="Favorite example").rect
   t.right_click(fx+fw/2.0,fy+fh/2.0)
   t.run_for(60.0)
   debug_assert(st.context_menu_kind.untracked() == "favorite", "favorite received outside right-click; current=" + st.context_menu_kind.untracked())
@@ -105,7 +105,7 @@ test "Review267 split-view right half refocuses right half after virtual rebindi
   st.apply_snapshot(parse_snapshot_json(make_snap(false,"")))
   let t = ui::Tester::tree(fn(root){build_sidebar_view(root,st)}, w=220.0,h=600.0,theme=lg::ui_theme)
   t.run_for(140.0)
-  let (x,y,w,h) = t.get(view::Role::Button,label="Split Right").rect
+  let (x,y,w,h) = t.get(view::Role::Tab,label="Split Right").rect
   t.right_click(x+w/2.0,y+h/2.0)
   t.run_for(100.0)
   st.track_invoke(1L,"popupGeometry")
@@ -117,8 +117,8 @@ test "Review267 split-view right half refocuses right half after virtual rebindi
   // Reorder the list and deliver the Escape close receipt with restoreFocus.
   st.apply_snapshot(parse_snapshot_json(make_snap(true,review_receipt("escape"))))
   t.run_for(100.0)
-  debug_assert(t.get(view::Role::Button,label="Split Right").focused, "Escape must refocus Split Right, not Split Left")
-  debug_assert(!t.get(view::Role::Button,label="Split Left").focused, "Split Left must not steal right-half focus")
+  debug_assert(t.get(view::Role::Tab,label="Split Right").focused, "Escape must refocus Split Right, not Split Left")
+  debug_assert(!t.get(view::Role::Tab,label="Split Left").focused, "Split Left must not steal right-half focus")
   t.dispose()
 }
 
@@ -135,7 +135,7 @@ test "Review267 active tab switch in same space closes pending and presented pop
   st1.apply_snapshot(parse_snapshot_json(make_snap(1, false)))
   let t1 = ui::Tester::tree(fn(root){build_sidebar_view(root,st1)}, w=220.0,h=600.0,theme=lg::ui_theme)
   t1.run_for(120.0)
-  let (x1,y1,w1,h1) = t1.get(view::Role::Button,label="Tab One").rect
+  let (x1,y1,w1,h1) = t1.get(view::Role::Tab,label="Tab One").rect
   t1.right_click(x1+w1/2.0,y1+h1/2.0)
   t1.run_for(100.0)
   st1.track_invoke(1L,"popupGeometry")
@@ -163,7 +163,7 @@ test "Review267 active tab switch in same space closes pending and presented pop
   st2.apply_snapshot(parse_snapshot_json(make_snap(1, false)))
   let t2 = ui::Tester::tree(fn(root){build_sidebar_view(root,st2)}, w=220.0,h=600.0,theme=lg::ui_theme)
   t2.run_for(120.0)
-  let (x2,y2,w2,h2) = t2.get(view::Role::Button,label="Tab One").rect
+  let (x2,y2,w2,h2) = t2.get(view::Role::Tab,label="Tab One").rect
   t2.right_click(x2+w2/2.0,y2+h2/2.0)
   t2.run_for(100.0)
   st2.track_invoke(1L,"popupGeometry")

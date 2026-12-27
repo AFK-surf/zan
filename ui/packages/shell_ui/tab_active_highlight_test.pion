@@ -88,8 +88,12 @@ test "100-tab active highlight onset, dominance (< 33ms @ 60Hz), and O(1) tab_by
     fanout_limit=64,
   )
   t.draw()
-  let r1 = t.get(view::Role::Button, label="Tab tab-1").rect
-  let r2 = t.get(view::Role::Button, label="Tab tab-2").rect
+  let n1_init = t.get(view::Role::Tab, label="Tab tab-1")
+  let n2_init = t.get(view::Role::Tab, label="Tab tab-2")
+  debug_assert(n1_init.selected == Some(true), "initial active tab-1 must expose a11y selected=true")
+  debug_assert(n2_init.selected == Some(false), "initial inactive tab-2 must expose a11y selected=false")
+  let r1 = n1_init.rect
+  let r2 = n2_init.rect
   let a1_init = row_selected_wash_alpha(t.drawn_rects(), r1)
   let a2_init = row_selected_wash_alpha(t.drawn_rects(), r2)
   debug_assert(a1_init == 242, "initial active tab-1 wash must sit at resting 0xF2 (242), got \{a1_init}")
@@ -99,6 +103,8 @@ test "100-tab active highlight onset, dominance (< 33ms @ 60Hz), and O(1) tab_by
   tab_by_id_calls.v = 0
   active_id.set("tab-2")
   t.draw()
+  debug_assert(t.get(view::Role::Tab, label="Tab tab-1").selected == Some(false), "deactivated tab-1 must expose a11y selected=false")
+  debug_assert(t.get(view::Role::Tab, label="Tab tab-2").selected == Some(true), "activated tab-2 must expose a11y selected=true")
   let calls_after_switch = tab_by_id_calls.v
   // O(1) guard: switching between top-level Today tabs must not rebuild the 100-tab key list.
   debug_assert(calls_after_switch <= 2, "expected O(1) tab_by_id calls on 100-tab switch, got \{calls_after_switch}")
@@ -176,14 +182,89 @@ test "active_child O(1) fast path still reveals and hides collapsed-folder activ
     fanout_limit=64,
   )
   t.draw()
-  debug_assert(t.query(view::Role::Button, label="Tab ftab-1") is None, "collapsed folder tab hidden while Today tab is active")
+  debug_assert(t.query(view::Role::Tab, label="Tab ftab-1") is None, "collapsed folder tab hidden while Today tab is active")
 
   active_id.set("ftab-1")
   t.draw()
-  debug_assert(t.query(view::Role::Button, label="Tab ftab-1") is Some(_), "activating collapsed folder tab reveals its row")
+  debug_assert(t.query(view::Role::Tab, label="Tab ftab-1") is Some(_), "activating collapsed folder tab reveals its row")
 
   active_id.set("tab-1")
   t.draw()
-  debug_assert(t.query(view::Role::Button, label="Tab ftab-1") is None, "switching back to Today tab hides collapsed folder row")
+  debug_assert(t.query(view::Role::Tab, label="Tab ftab-1") is None, "switching back to Today tab hides collapsed folder row")
   t.dispose()
+}
+
+test "split tabs, essentials, and icon rail expose a11y Tab role and selected state" {
+  let field = ui::Field::new()
+  let suggest = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
+  let active_id = signals::signal("sp-1")
+  let sp1 = ShellTabItem::{ ..active_highlight_test_tab("sp-1"), split_id: "split-a" }
+  let sp2 = ShellTabItem::{ ..active_highlight_test_tab("sp-2"), split_id: "split-a" }
+  let fav_active = signals::signal(false)
+  let tab_map : Map[String, ShellTabItem] = Map::new()
+  tab_map["sp-1"] = sp1
+  tab_map["sp-2"] = sp2
+  let base = ntp_test_model(field, suggest)
+  let model = ShellModel::{
+    ..base,
+    dark: fn() { false },
+    active_tab_id: fn() { active_id.get() },
+    favorites: fn() {
+      [
+        ShellFavoriteItem::{
+          id: "fav-1",
+          title: "Fav One",
+          url: "https://fav.example/",
+          monogram: "F",
+          accent_rgba: 0x3366CCFFL,
+          active: fav_active.get(),
+          tab_id: "fav-tab-1",
+          loading: false,
+          audible: false,
+          muted: false,
+          discarded: false,
+        },
+      ]
+    },
+    today_tab_ids: fn() { ["sp-1", "sp-2"] },
+    tab_by_id: fn(id : String) { tab_map.get(id) },
+    tabs: fn() { [sp1, sp2] },
+  }
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      build_embedded_sidebar(root, model, fn(_i) { () })
+    },
+    w=240.0,
+    h=720.0,
+    scale=1.0,
+    fanout_limit=64,
+  )
+  t.draw()
+  debug_assert(t.get(view::Role::Tab, label="Tab sp-1").selected == Some(true), "active split half sp-1 selected=true")
+  debug_assert(t.get(view::Role::Tab, label="Tab sp-2").selected == Some(false), "inactive split half sp-2 selected=false")
+  debug_assert(t.get(view::Role::Tab, label="Fav One").selected == Some(false), "inactive essential tile selected=false")
+
+  active_id.set("sp-2")
+  fav_active.set(true)
+  t.draw()
+  debug_assert(t.get(view::Role::Tab, label="Tab sp-1").selected == Some(false), "deactivated split half sp-1 selected=false")
+  debug_assert(t.get(view::Role::Tab, label="Tab sp-2").selected == Some(true), "activated split half sp-2 selected=true")
+  debug_assert(t.get(view::Role::Tab, label="Fav One").selected == Some(true), "active essential tile selected=true")
+  t.dispose()
+
+  let rail_t = ui::Tester::tree(
+    fn(root : view::View) {
+      let rail = ShellRail::{ on: fn() { true }, expand: fn() { () }, app_menu: None }
+      build_icon_rail(root, model, fn(_i) { () }, None, rail, fn() { 0.0 }, fn() { false }, None)
+    },
+    w=56.0,
+    h=720.0,
+    scale=1.0,
+    fanout_limit=64,
+  )
+  rail_t.draw()
+  debug_assert(rail_t.get(view::Role::Tab, label="Tab sp-1").selected == Some(false), "rail inactive tab selected=false")
+  debug_assert(rail_t.get(view::Role::Tab, label="Tab sp-2").selected == Some(true), "rail active tab selected=true")
+  debug_assert(rail_t.get(view::Role::Tab, label="Fav One").selected == Some(true), "rail active essential selected=true")
+  rail_t.dispose()
 }

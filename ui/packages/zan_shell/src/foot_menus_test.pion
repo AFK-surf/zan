@@ -244,7 +244,7 @@ test "menus: Move to Folder's card shows its folders whole, as many as the windo
       let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=260.0, h=900.0, theme=lg::ui_theme)
       store.apply_snapshot(fm_snapshot(folders=n))
       t.draw()
-      let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
+      let (x, y, _, h) = t.get(view::Role::Tab, label="Beta").rect
       t.right_click(x + 30.0, y + h / 2.0)
       t.run_for(500.0)
       t.click(view::Role::Button, label="Move to Folder")

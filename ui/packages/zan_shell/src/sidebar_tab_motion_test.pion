@@ -71,7 +71,7 @@ test "sidebar tab motion: a closed tab fades as its room closes and the row unde
       let first = from - tm_y(t, "Charlie follows")
       debug_assert(first > 0.0 && first < row, "selected \{selected}: first frame moved part of the way: \{first} of \{row}")
       debug_assert(t.drawn_of("Bravo closing") is Some(_), "selected \{selected}: the closing row is still drawn, fading")
-      debug_assert(t.query(view::Role::Button, label="Bravo closing") is None, "selected \{selected}: a closing row takes no press")
+      debug_assert(t.query(view::Role::Tab, label="Bravo closing") is None, "selected \{selected}: a closing row takes no press")
       t.frame(ms=1000.0 / 60.0)
       let second = from - tm_y(t, "Charlie follows")
       debug_assert(second > first && second < row, "selected \{selected}: second frame further, still on its way: \{second}")
@@ -127,7 +127,7 @@ test "sidebar tab motion: real pointer click on active tab close button snaps su
       answer.v = fn() { st.apply_snapshot(tm_snapshot([b, c], active=2, dark=dark)) }
       st.apply_snapshot(tm_snapshot([a, b, c], active=1, dark=dark))
       let t = tm_tree(st)
-      let rect = t.get(view::Role::Button, label="Alpha active").rect
+      let rect = t.get(view::Role::Tab, label="Alpha active").rect
       let x = rect.0 + rect.2 - 14.0
       let y = rect.1 + rect.3 * 0.5
       let expected = tm_wash_of(t, "Alpha active")
@@ -472,7 +472,7 @@ test "sidebar motion responsiveness: drag drop lands within 9 frames (150ms at 6
     let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")], active=1, host_back=false)
     let t = sd_tree(st)
     let dt60 = 1000.0 / 60.0
-    let a_y0 = t.get(view::Role::Button, label="Alpha").rect.1
+    let a_y0 = t.get(view::Role::Tab, label="Alpha").rect.1
     let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
     let (ax, ay) = sd_at(t, "Alpha", 0.5, 0.1)
     t.move_to(sx, sy)
@@ -606,7 +606,7 @@ test "Arc pinned row: active and background child use minus, home and discarded 
     debug_assert(first.row_id() != TabItem::empty(-1).row_id(), "first handle is not an empty row")
     store.apply_snapshot(tm_snapshot([tm_pin(1), other]))
     let t = tm_tree(store)
-    let r = t.get(view::Role::Button, label="Mail").rect
+    let r = t.get(view::Role::Tab, label="Mail").rect
     let y = r.1 + r.3 * 0.5
     t.move_to(r.0 + r.2 - 14.0, y)
     debug_assert(tm_close_span(t, y) == 0.0, "active minus \{tm_close_span(t, y)}")
@@ -631,7 +631,7 @@ test "Arc pinned row: replacement keeps hover and geometry through recoil and sc
     debug_assert(!snapshot_tabs_come_or_go(true, before, after), "replacement is neither open nor close")
     store.apply_snapshot(before)
     let t = tm_tree(store)
-    let r = t.get(view::Role::Button, label="Mail").rect
+    let r = t.get(view::Role::Tab, label="Mail").rect
     let (x, y) = (r.0 + r.2 - 14.0, r.1 + r.3 * 0.5)
     t.move_to(x, y)
     let button = t.get(view::Role::Button, label="Close Mail").id
@@ -670,7 +670,7 @@ test "Arc pinned row: archive brings next pin and Today up together under statio
     let today = tm_tab(3, "Today row")
     store.apply_snapshot(tm_snapshot([tm_pin(1), next, today], active=3))
     let t = tm_tree(store)
-    let r = t.get(view::Role::Button, label="Mail").rect
+    let r = t.get(view::Role::Tab, label="Mail").rect
     let (x, y) = (r.0 + r.2 - 14.0, r.1 + r.3 * 0.5)
     t.move_to(x, y)
     let below = tm_y(t, "Next pin")
@@ -700,7 +700,7 @@ test "Arc pinned row: background child survives discard and wake under a station
     let today = tm_tab(3, "Today row")
     store.apply_snapshot(tm_snapshot([tm_pin(1, away=true), today], active=3))
     let t = tm_tree(store)
-    let r = t.get(view::Role::Button, label="Mail").rect
+    let r = t.get(view::Role::Tab, label="Mail").rect
     let (x, y) = (r.0 + r.2 - 14.0, r.1 + r.3 * 0.5)
     t.move_to(x, y)
     let button = t.get(view::Role::Button, label="Close Mail").id

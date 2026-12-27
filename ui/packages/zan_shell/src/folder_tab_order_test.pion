@@ -104,7 +104,7 @@ fn fto_assert_all_three_exits(
 fn fto_assert_y_order(t : ui::Tester, labels : Array[String], ctx : String) -> Unit {
   let mut prev_y = -1.0
   for lbl in labels {
-    let (_, y, _, _) = t.get(view::Role::Button, label=lbl).rect
+    let (_, y, _, _) = t.get(view::Role::Tab, label=lbl).rect
     debug_assert(
       y > prev_y,
       ctx + " rendered Y order broken at " + lbl + " (y=" + y.to_string() + ", prev=" + prev_y.to_string() + ")",
@@ -141,7 +141,7 @@ test "Folder tab order: activating middle, last, and first saved items keeps [1,
     fto_assert_y_order(t, titles, "all-unloaded")
 
     // 1. Click 3rd item (Gamma) -> host opens live tab 301 in folder with pinnedUrl=gamma.
-    t.click(view::Role::Button, label="Gamma")
+    t.click(view::Role::Tab, label="Gamma")
     t.draw()
     store.apply_snapshot(
       fto_snapshot(
@@ -155,7 +155,7 @@ test "Folder tab order: activating middle, last, and first saved items keeps [1,
     fto_assert_y_order(t, titles, "activate-3rd")
 
     // 2. Click 5th item (Epsilon) -> host opens live tab 302 (now live tabs are [301, 302]).
-    t.click(view::Role::Button, label="Epsilon")
+    t.click(view::Role::Tab, label="Epsilon")
     t.draw()
     store.apply_snapshot(
       fto_snapshot(
@@ -170,7 +170,7 @@ test "Folder tab order: activating middle, last, and first saved items keeps [1,
     fto_assert_y_order(t, titles, "activate-5th")
 
     // 3. Click 1st item (Alpha) -> host opens live tab 303 (live tabs are [301, 302, 303]).
-    t.click(view::Role::Button, label="Alpha")
+    t.click(view::Role::Tab, label="Alpha")
     t.draw()
     store.apply_snapshot(
       fto_snapshot(
@@ -338,11 +338,11 @@ test "Folder tab order: split view pair stays contiguous inside saved folder and
       ["Top Item", "Split Left", "Split Right", "Middle Item", "Bottom Item"],
       "split-pair-in-saved-folder",
     )
-    let (_, top_y, _, _) = t.get(view::Role::Button, label="Top Item").rect
-    let (lx, ly, lw, _) = t.get(view::Role::Button, label="Split Left").rect
-    let (rx, ry, _, _) = t.get(view::Role::Button, label="Split Right").rect
-    let (_, mid_y, _, _) = t.get(view::Role::Button, label="Middle Item").rect
-    let (_, bot_y, _, _) = t.get(view::Role::Button, label="Bottom Item").rect
+    let (_, top_y, _, _) = t.get(view::Role::Tab, label="Top Item").rect
+    let (lx, ly, lw, _) = t.get(view::Role::Tab, label="Split Left").rect
+    let (rx, ry, _, _) = t.get(view::Role::Tab, label="Split Right").rect
+    let (_, mid_y, _, _) = t.get(view::Role::Tab, label="Middle Item").rect
+    let (_, bot_y, _, _) = t.get(view::Role::Tab, label="Bottom Item").rect
     debug_assert((ly - ry).abs() < 1.0 && lx + lw <= rx + 0.5, "folder split pair renders side-by-side")
     debug_assert(top_y < ly && ly < mid_y && mid_y < bot_y, "folder rows stay in Top -> Split -> Middle -> Bottom Y order")
     t.dispose()
@@ -427,9 +427,9 @@ test "Folder tab order: split view pair stays anchored at earliest slot across s
       )
       t.run_for(200.0)
       fto_assert_all_three_exits(store, fid, ["801", "802", fb], ["Pane A", "Pane C", "Site B"], tag + "-before-swap")
-      let (_, ay1, _, _) = t.get(view::Role::Button, label="Pane A").rect
-      let (_, cy1, _, _) = t.get(view::Role::Button, label="Pane C").rect
-      let (_, by1, _, _) = t.get(view::Role::Button, label="Site B").rect
+      let (_, ay1, _, _) = t.get(view::Role::Tab, label="Pane A").rect
+      let (_, cy1, _, _) = t.get(view::Role::Tab, label="Pane C").rect
+      let (_, by1, _, _) = t.get(view::Role::Tab, label="Site B").rect
       debug_assert((ay1 - cy1).abs() < 1.0 && ay1 < by1, tag + "-before-swap: split pair sits above Site B")
 
       // After swapSplitPanes: [R(C) | L(A)] -> MUST stay anchored at slot 0: [R, L, fitem:b], never jump behind Site B.
@@ -443,9 +443,9 @@ test "Folder tab order: split view pair stays anchored at earliest slot across s
       )
       t.run_for(200.0)
       fto_assert_all_three_exits(store, fid, ["802", "801", fb], ["Pane C", "Pane A", "Site B"], tag + "-after-swap")
-      let (_, cy2, _, _) = t.get(view::Role::Button, label="Pane C").rect
-      let (_, ay2, _, _) = t.get(view::Role::Button, label="Pane A").rect
-      let (_, by2, _, _) = t.get(view::Role::Button, label="Site B").rect
+      let (_, cy2, _, _) = t.get(view::Role::Tab, label="Pane C").rect
+      let (_, ay2, _, _) = t.get(view::Role::Tab, label="Pane A").rect
+      let (_, by2, _, _) = t.get(view::Role::Tab, label="Site B").rect
       debug_assert((cy2 - ay2).abs() < 1.0 && cy2 < by2, tag + "-after-swap: swapped split pair stays anchored above Site B")
     }
     t.dispose()

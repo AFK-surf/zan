@@ -81,7 +81,7 @@ test "sidebar dismissal ignores native activation until popupOpen falls back" {
       store.apply_snapshot(snap(1))
       let t = pw_sidebar(store)
       t.run_for(120.0)
-      let (x, y, w, h) = t.get(view::Role::Button, label=label).rect
+      let (x, y, w, h) = (match t.query(view::Role::Tab, label=label) { Some(n) => n; None => t.get(view::Role::Button, label=label) }).rect
       t.right_click(x + w - 34.0, y + h / 2.0)
       t.run_for(100.0)
       debug_assert(requests == ["popupGeometry"] && edges.length() == 0, label + " waits for geometry without arming dismissal")
@@ -130,7 +130,7 @@ test "host dismissed popupOpen reply closes context menu without inline fallback
     store.apply_snapshot(snap)
     let t = pw_sidebar(store)
     t.run_for(120.0)
-    let (x, y, w, h) = t.get(view::Role::Button, label="Notes").rect
+    let (x, y, w, h) = t.get(view::Role::Tab, label="Notes").rect
     t.right_click(x + w - 34.0, y + h / 2.0)
     t.run_for(100.0)
     debug_assert(geom_params.length() == 1 && geom_params[0].contains("\"popupId\":\"sidebar-1\""),

@@ -31,12 +31,12 @@ fn r2_focus_check(step : String) -> Unit {
   store.apply_snapshot(parse_snapshot_json(r2_snapshot(review_receipt("escape"), at_receipt)))
   t.run_for(100.0)
   let expect_row = step == "moved" || step == "later"
-  let correct = if expect_row { t.get(view::Role::Button,label="Opener").focused } else {t.get(view::Role::Region,label="R2 sidebar root").focused}
+  let correct = if expect_row { t.get(view::Role::Tab,label="Opener").focused } else {t.get(view::Role::Region,label="R2 sidebar root").focused}
   debug_assert(correct,step+" initial focus="+t.focus_said())
   if step == "later" {
     store.apply_snapshot(parse_snapshot_json(review_snapshot(true,"")))
     t.run_for(100.0)
-    let safe = t.get(view::Role::Region,label="R2 sidebar root").focused || (t.query(view::Role::Button,label="Opener") is Some(node) && node.focused)
+    let safe = t.get(view::Role::Region,label="R2 sidebar root").focused || (t.query(view::Role::Tab,label="Opener") is Some(node) && node.focused)
     debug_assert(safe,"late reorder moved focus to "+t.focus_said())
   }
   t.dispose()
@@ -52,7 +52,7 @@ test "R2independent two native menus require close and geometry in separate gene
     t.run_for(150.0)
     review_open(st,t,calls)
     calls.clear()
-    let (x,y,w,h) = t.get(view::Role::Button,label="Another").rect
+    let (x,y,w,h) = t.get(view::Role::Tab,label="Another").rect
     t.right_click(x+w/2.0,y+h/2.0)
     t.run_for(100.0)
     debug_assert(calls.length()==1 && calls[0].0=="popupClose","B must wait for A to relinquish the native root")
@@ -112,7 +112,7 @@ test "R2independent a menu asked of the host's popup paints no frame of the side
   let t = ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=180.0,h=600.0,theme=lg::ui_theme)
   t.run_for(150.0)
   // The first menu: asked, placed, shown by the host.
-  let (ox,oy,ow,oh) = t.get(view::Role::Button,label="Opener").rect
+  let (ox,oy,ow,oh) = t.get(view::Role::Tab,label="Opener").rect
   t.right_click(ox+ow/2.0,oy+oh/2.0)
   debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"first menu: unpainted while the host is asked where it may lie")
   st.track_invoke(1L,"popupGeometry")
@@ -123,7 +123,7 @@ test "R2independent a menu asked of the host's popup paints no frame of the side
   st.handle_invoke_reply(2L,true,"14")
   debug_assert(r2_card_alpha(t,tree.v,120.0) == 0.0,"first menu: the host's popup alone shows it")
   // Another row's over it: the host closes the first, is asked again, opens the second (three round trips).
-  let (x,y,w,h) = t.get(view::Role::Button,label="Another").rect
+  let (x,y,w,h) = t.get(view::Role::Tab,label="Another").rect
   t.right_click(x+w/2.0,y+h/2.0)
   debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"second menu: unpainted while the host closes the first")
   st.track_invoke(3L,"popupClose")
@@ -147,7 +147,7 @@ test "R2independent a host that never answers or refuses still leaves the sideba
     let tree : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
     let t = ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=180.0,h=600.0,theme=lg::ui_theme)
     t.run_for(150.0)
-    let (x,y,w,h) = t.get(view::Role::Button,label="Opener").rect
+    let (x,y,w,h) = t.get(view::Role::Tab,label="Opener").rect
     t.right_click(x+w/2.0,y+h/2.0)
     debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"unpainted while the host may yet take it")
     if refused {
@@ -188,10 +188,10 @@ test "R2independent the sidebar's own card is not read out, focused or pressed u
       t.run_for(150.0)
       let open = fn() {
         if kind == "tab" {
-          let (x,y,w,h) = t.get(view::Role::Button,label="Opener").rect
+          let (x,y,w,h) = t.get(view::Role::Tab,label="Opener").rect
           t.right_click(x+w/2.0,y+h/2.0)
         } else if kind == "tabKeys" {
-          for _ in 0..60 { if !t.get(view::Role::Button,label="Opener").focused { t.tab() } }
+          for _ in 0..60 { if !t.get(view::Role::Tab,label="Opener").focused { t.tab() } }
           t.key(ui::key_code_f10,mods=ui::mod_shift_key)
         } else if kind == "app" {
           t.click(view::Role::Button,label="Zan Menu")
@@ -271,10 +271,10 @@ test "R2independent Escape or a press outside gives the keys back while the menu
         let t = ui::Tester::tree(fn(root){build_sidebar_view(root,st)}, w=240.0,h=600.0,theme=lg::ui_theme)
         t.run_for(150.0)
         if by_keys {
-          for _ in 0..60 { if !t.get(view::Role::Button,label="Opener").focused { t.tab() } }
+          for _ in 0..60 { if !t.get(view::Role::Tab,label="Opener").focused { t.tab() } }
           t.key(ui::key_code_f10,mods=ui::mod_shift_key)
         } else {
-          let (x,y,w,h) = t.get(view::Role::Button,label="Opener").rect
+          let (x,y,w,h) = t.get(view::Role::Tab,label="Opener").rect
           t.right_click(x+w/2.0,y+h/2.0)
         }
         t.run_for(if held { 30.0 } else { POPUP_HOLD_MS + 200.0 })
@@ -284,7 +284,7 @@ test "R2independent Escape or a press outside gives the keys back while the menu
         for _ in 0..50 {
           t.frame(ms=1000.0/120.0)
           debug_assert(!held || r2_menu_said(t,(view::Role::Region,"Sidebar Context Menu")) == (false,false),at+": read out though it never showed")
-          debug_assert(t.get(view::Role::Button,label="Opener").focused == escape,at+": the row has the keys again: "+t.focus_said())
+          debug_assert(t.get(view::Role::Tab,label="Opener").focused == escape,at+": the row has the keys again: "+t.focus_said())
           debug_assert(escape || t.focused() is None,at+": the menu on its way out took the keys: "+t.focus_said())
         }
         t.dispose()
@@ -395,12 +395,14 @@ fn r2_escape_gives_back(openers : Array[(String, String, String)]) -> Unit {
           if place == "column" { lib_cols_open(t) }
           let opener = fn() -> ui::SemNode {
             if place == "column" { t.get(view::Role::Button,label=name,within=t.get(view::Role::Group,label="Space Work Column")) }
+            else if t.all(view::Role::Tab,has=name).length() > 0 { t.all(view::Role::Tab,has=name)[0] }
             else { t.all(view::Role::Button,has=name)[0] }
           }
           let (x,y,w,h) = opener().rect
           let presses = place == "button" || place == "head"
           if by_keys {
-            if t.all(view::Role::Button,has=name).length() == 1 { t.act(view::Role::Button,view::Action::Focus,has=name) }
+            if t.all(view::Role::Tab,has=name).length() == 1 { t.act(view::Role::Tab,view::Action::Focus,has=name) }
+            else if t.all(view::Role::Button,has=name).length() == 1 { t.act(view::Role::Button,view::Action::Focus,has=name) }
             else { for _ in 0..200 { if !opener().focused { t.tab() } } }
             debug_assert(opener().focused,at+": has the keys: "+t.focus_said())
             if presses { t.key(ui::key_enter) } else { t.key(ui::key_code_f10,mods=ui::mod_shift_key) }

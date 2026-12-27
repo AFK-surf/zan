@@ -40,7 +40,7 @@ def split(b, wait, base):
         return [evaluate(b, s, "document.hidden ? 0 : innerWidth") for s in (first, second)]
 
     def toggle(action):
-        b.desktop.context_menu(b.control("Partner", control_type="Button"))
+        b.desktop.context_menu(b.control("Partner", control_type="TabItem"))
         tabs.choose(b, wait, action)
 
     toggle("Add Split View")

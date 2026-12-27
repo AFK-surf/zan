@@ -47,9 +47,9 @@ test "Live reorder: adjacent rows displace during drag before release, reverse s
       host_back=false,
     )
     let t = sd_tree(st)
-    let a0 = t.get(view::Role::Button, label="Alpha").rect.1
-    let b0 = t.get(view::Role::Button, label="Beta").rect.1
-    let d0 = t.get(view::Role::Button, label="Delta").rect.1
+    let a0 = t.get(view::Role::Tab, label="Alpha").rect.1
+    let b0 = t.get(view::Role::Tab, label="Beta").rect.1
+    let d0 = t.get(view::Role::Tab, label="Delta").rect.1
 
     let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
     let (bx, by) = sd_at(t, "Beta", 0.5, 0.1)
@@ -62,9 +62,9 @@ test "Live reorder: adjacent rows displace during drag before release, reverse s
     debug_assert(!lr_drawn_has_blue_drop_line(t), "no blue drop line over Beta top edge")
     t.run_for(250.0)
     debug_assert(!lr_drawn_has_blue_drop_line(t), "no blue drop line after Beta settles")
-    let b_mid = t.get(view::Role::Button, label="Beta").rect.1
-    let a_mid = t.get(view::Role::Button, label="Alpha").rect.1
-    let d_mid = t.get(view::Role::Button, label="Delta").rect.1
+    let b_mid = t.get(view::Role::Tab, label="Beta").rect.1
+    let a_mid = t.get(view::Role::Tab, label="Alpha").rect.1
+    let d_mid = t.get(view::Role::Tab, label="Delta").rect.1
     debug_assert(b_mid - b0 > 30.0, "Beta must slide down while Gamma is held above it: \{b0} -> \{b_mid}")
     debug_assert((a_mid - a0).abs() < 0.5, "Alpha must stay put when targeting before Beta: \{a0} -> \{a_mid}")
     debug_assert((d_mid - d0).abs() < 0.5, "Delta must stay put: \{d0} -> \{d_mid}")
@@ -74,7 +74,7 @@ test "Live reorder: adjacent rows displace during drag before release, reverse s
     t.hold_move(ax, ay)
     debug_assert(!lr_drawn_has_blue_drop_line(t), "no blue drop line over Alpha top edge")
     t.run_for(50.0)
-    let a_partial = t.get(view::Role::Button, label="Alpha").rect.1
+    let a_partial = t.get(view::Role::Tab, label="Alpha").rect.1
     debug_assert(a_partial > a0 + 2.0 && a_partial < a0 + 38.0, "Alpha is mid-flight at 50ms: \{a0} -> \{a_partial}")
 
     // Mid-flight reversal back down to Beta's top edge, where Beta is drawn now (made way 40pt down for the drop
@@ -82,11 +82,11 @@ test "Live reorder: adjacent rows displace during drag before release, reverse s
     // continuity (no jump).
     t.hold_move(bx, by + 40.0)
     let dt120 = 1000.0 / 120.0
-    let mut prev_a = t.get(view::Role::Button, label="Alpha").rect.1
+    let mut prev_a = t.get(view::Role::Tab, label="Alpha").rect.1
     let mut max_step = 0.0
     for _ in 0..<48 {
       t.run_for(dt120)
-      let cur_a = t.get(view::Role::Button, label="Alpha").rect.1
+      let cur_a = t.get(view::Role::Tab, label="Alpha").rect.1
       let step = (cur_a - prev_a).abs()
       if step > max_step {
         max_step = step
@@ -96,7 +96,7 @@ test "Live reorder: adjacent rows displace during drag before release, reverse s
     // (rows make way on `tab_drag_shift_spec`, 115ms cubic ease-out: at most 40 * 3 / 115 * 8.33 = 8.70pt a 120Hz frame)
     debug_assert(max_step < 9.5, "120Hz reversal step must stay smooth without jump, max_step=\{max_step}")
     debug_assert((prev_a - a0).abs() < 1.0, "Alpha returned smoothly to original slot: \{a0} vs \{prev_a}")
-    let b_after_rev = t.get(view::Role::Button, label="Beta").rect.1
+    let b_after_rev = t.get(view::Role::Tab, label="Beta").rect.1
     debug_assert((b_after_rev - (b0 + 40.0)).abs() < 1.0, "Beta stayed displaced +40pt: \{b0} -> \{b_after_rev}")
 
     // Release on Beta's top edge -> commits Gamma before Beta.
@@ -161,8 +161,8 @@ test "Live reorder: drop commit has zero single-frame jump (< 1pt) for both sett
         host_back=false,
       )
       let t = sd_tree(st)
-      let a0 = t.get(view::Role::Button, label="Alpha").rect.1
-      let b0 = t.get(view::Role::Button, label="Beta").rect.1
+      let a0 = t.get(view::Role::Tab, label="Alpha").rect.1
+      let b0 = t.get(view::Role::Tab, label="Beta").rect.1
       let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
       let (ax, ay) = sd_at(t, "Alpha", 0.5, 0.1)
 
@@ -171,14 +171,14 @@ test "Live reorder: drop commit has zero single-frame jump (< 1pt) for both sett
       t.hold_move(ax, ay)
       t.run_for(wait_ms)
 
-      let a_pre = t.get(view::Role::Button, label="Alpha").rect.1
-      let b_pre = t.get(view::Role::Button, label="Beta").rect.1
+      let a_pre = t.get(view::Role::Tab, label="Alpha").rect.1
+      let b_pre = t.get(view::Role::Tab, label="Beta").rect.1
 
       t.release(ax, ay)
       // Check immediately on the commit frame (before advancing time)!
       t.draw()
-      let a_commit = t.get(view::Role::Button, label="Alpha").rect.1
-      let b_commit = t.get(view::Role::Button, label="Beta").rect.1
+      let a_commit = t.get(view::Role::Tab, label="Alpha").rect.1
+      let b_commit = t.get(view::Role::Tab, label="Beta").rect.1
       debug_assert(
         (a_commit - a_pre).abs() < 1.0,
         "Alpha must not jump on commit frame (wait=\{wait_ms}): \{a_pre} -> \{a_commit}",
@@ -194,8 +194,8 @@ test "Live reorder: drop commit has zero single-frame jump (< 1pt) for both sett
       let mut pb = b_commit
       for _ in 0..<48 {
         t.run_for(dt120)
-        let ca = t.get(view::Role::Button, label="Alpha").rect.1
-        let cb = t.get(view::Role::Button, label="Beta").rect.1
+        let ca = t.get(view::Role::Tab, label="Alpha").rect.1
+        let cb = t.get(view::Role::Tab, label="Beta").rect.1
         if wait_ms > 300.0 {
           debug_assert((ca - pa).abs() < 1.0, "settled Alpha frame delta < 1pt: \{pa} -> \{ca}")
           debug_assert((cb - pb).abs() < 1.0, "settled Beta frame delta < 1pt: \{pb} -> \{cb}")
@@ -225,8 +225,8 @@ test "Live reorder: Escape and drag-outside cancel return rows smoothly; reduced
       host_back=false,
     )
     let t = sd_tree(st)
-    let a0 = t.get(view::Role::Button, label="Alpha").rect.1
-    let b0 = t.get(view::Role::Button, label="Beta").rect.1
+    let a0 = t.get(view::Role::Tab, label="Alpha").rect.1
+    let b0 = t.get(view::Role::Tab, label="Beta").rect.1
     let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
     let (ax, ay) = sd_at(t, "Alpha", 0.5, 0.1)
 
@@ -234,16 +234,16 @@ test "Live reorder: Escape and drag-outside cancel return rows smoothly; reduced
     t.press_at(sx, sy)
     t.hold_move(ax, ay)
     t.run_for(300.0)
-    debug_assert(t.get(view::Role::Button, label="Alpha").rect.1 > a0 + 35.0, "Alpha shifted before Escape")
+    debug_assert(t.get(view::Role::Tab, label="Alpha").rect.1 > a0 + 35.0, "Alpha shifted before Escape")
     let _ = shell_ui::shell_tab_drag_cancel()
     t.release(ax, ay)
     // Mid-return should be moving smoothly, not snapped
     t.run_for(32.0)
-    let a_ret = t.get(view::Role::Button, label="Alpha").rect.1
+    let a_ret = t.get(view::Role::Tab, label="Alpha").rect.1
     debug_assert(a_ret > a0 + 5.0 && a_ret < a0 + 38.0, "Alpha eases back on Escape: \{a0} vs \{a_ret}")
     t.run_for(350.0)
-    debug_assert((t.get(view::Role::Button, label="Alpha").rect.1 - a0).abs() < 0.5, "Alpha back home")
-    debug_assert((t.get(view::Role::Button, label="Beta").rect.1 - b0).abs() < 0.5, "Beta back home")
+    debug_assert((t.get(view::Role::Tab, label="Alpha").rect.1 - a0).abs() < 0.5, "Alpha back home")
+    debug_assert((t.get(view::Role::Tab, label="Beta").rect.1 - b0).abs() < 0.5, "Beta back home")
     debug_assert(calls.length() == 0, "Escape emits no calls")
 
     // 2. Reduced motion snaps immediately on move and cancel
@@ -252,11 +252,11 @@ test "Live reorder: Escape and drag-outside cancel return rows smoothly; reduced
     t.press_at(sx, sy)
     t.hold_move(ax, ay)
     t.draw()
-    debug_assert((t.get(view::Role::Button, label="Alpha").rect.1 - (a0 + 40.0)).abs() < 0.5, "reduced motion snaps shift")
+    debug_assert((t.get(view::Role::Tab, label="Alpha").rect.1 - (a0 + 40.0)).abs() < 0.5, "reduced motion snaps shift")
     let _ = shell_ui::shell_tab_drag_cancel()
     t.release(ax, ay)
     t.draw()
-    debug_assert((t.get(view::Role::Button, label="Alpha").rect.1 - a0).abs() < 0.5, "reduced motion snaps back")
+    debug_assert((t.get(view::Role::Tab, label="Alpha").rect.1 - a0).abs() < 0.5, "reduced motion snaps back")
     ui::set_reduced_motion(None)
     t.dispose()
   })
@@ -338,10 +338,10 @@ test "Live reorder: cross-container Pinned <-> Today (including empty Pinned and
       host_back=false,
     )
     let t = sd_tree(st)
-    let pb0 = t.get(view::Role::Button, label="PinB").rect.1
+    let pb0 = t.get(view::Role::Tab, label="PinB").rect.1
     let nt0 = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta0 = t.get(view::Role::Button, label="TodayA").rect.1
-    let tb0 = t.get(view::Role::Button, label="TodayB").rect.1
+    let ta0 = t.get(view::Role::Tab, label="TodayA").rect.1
+    let tb0 = t.get(view::Role::Tab, label="TodayB").rect.1
 
     let (sx, sy) = sd_at(t, "PinA", 0.4, 0.5)
     let (ex, ey) = sd_at(t, "TodayB", 0.5, 0.1)
@@ -350,10 +350,10 @@ test "Live reorder: cross-container Pinned <-> Today (including empty Pinned and
     t.hold_move(ex, ey)
     t.run_for(280.0)
     debug_assert(!lr_drawn_has_blue_drop_line(t), "Pinned->Today: no blue drop line")
-    let pb_pre = t.get(view::Role::Button, label="PinB").rect.1
+    let pb_pre = t.get(view::Role::Tab, label="PinB").rect.1
     let nt_pre = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta_pre = t.get(view::Role::Button, label="TodayA").rect.1
-    let tb_pre = t.get(view::Role::Button, label="TodayB").rect.1
+    let ta_pre = t.get(view::Role::Tab, label="TodayA").rect.1
+    let tb_pre = t.get(view::Role::Tab, label="TodayB").rect.1
     debug_assert((pb_pre - (pb0 - 40.0)).abs() < 1.0, "PinB shifts up -40pt: \{pb0} -> \{pb_pre}")
     debug_assert((nt_pre - (nt0 - 40.0)).abs() < 1.0, "New Tab shifts up -40pt: \{nt0} -> \{nt_pre}")
     debug_assert((ta_pre - (ta0 - 40.0)).abs() < 1.0, "TodayA shifts up -40pt: \{ta0} -> \{ta_pre}")
@@ -375,10 +375,10 @@ test "Live reorder: cross-container Pinned <-> Today (including empty Pinned and
       ),
     )
     t.draw()
-    let pb_c = t.get(view::Role::Button, label="PinB").rect.1
+    let pb_c = t.get(view::Role::Tab, label="PinB").rect.1
     let nt_c = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta_c = t.get(view::Role::Button, label="TodayA").rect.1
-    let tb_c = t.get(view::Role::Button, label="TodayB").rect.1
+    let ta_c = t.get(view::Role::Tab, label="TodayA").rect.1
+    let tb_c = t.get(view::Role::Tab, label="TodayB").rect.1
     debug_assert((pb_c - pb_pre).abs() < 1.0, "PinB zero commit jump: \{pb_pre} -> \{pb_c}")
     debug_assert((nt_c - nt_pre).abs() < 1.0, "New Tab zero commit jump: \{nt_pre} -> \{nt_c}")
     debug_assert((ta_c - ta_pre).abs() < 1.0, "TodayA zero commit jump: \{ta_pre} -> \{ta_c}")
@@ -391,7 +391,7 @@ test "Live reorder: cross-container Pinned <-> Today (including empty Pinned and
     let st2 = sd_store(calls2, [sd_tab(1, "TodayA"), sd_tab(2, "TodayB")], active=1, host_back=false)
     let t2 = sd_tree(st2)
     let nt2_0 = t2.get(view::Role::Button, label="New Tab").rect.1
-    let ta2_0 = t2.get(view::Role::Button, label="TodayA").rect.1
+    let ta2_0 = t2.get(view::Role::Tab, label="TodayA").rect.1
     let (s2x, s2y) = sd_at(t2, "TodayB", 0.4, 0.5)
     // Divider is 22pt tall directly above New Tab; top half targets (TAB_DROP_PINNED, "").
     let div_top_y = nt2_0 - 18.0
@@ -400,7 +400,7 @@ test "Live reorder: cross-container Pinned <-> Today (including empty Pinned and
     t2.hold_move(s2x, div_top_y)
     t2.run_for(280.0)
     let nt2_pre = t2.get(view::Role::Button, label="New Tab").rect.1
-    let ta2_pre = t2.get(view::Role::Button, label="TodayA").rect.1
+    let ta2_pre = t2.get(view::Role::Tab, label="TodayA").rect.1
     debug_assert((nt2_pre - (nt2_0 + 40.0)).abs() < 1.0, "empty Pinned: New Tab shifts +40pt: \{nt2_0} -> \{nt2_pre}")
     debug_assert((ta2_pre - (ta2_0 + 40.0)).abs() < 1.0, "empty Pinned: TodayA shifts +40pt: \{ta2_0} -> \{ta2_pre}")
     t2.release(s2x, div_top_y)
@@ -409,7 +409,7 @@ test "Live reorder: cross-container Pinned <-> Today (including empty Pinned and
     )
     t2.draw()
     let nt2_c = t2.get(view::Role::Button, label="New Tab").rect.1
-    let ta2_c = t2.get(view::Role::Button, label="TodayA").rect.1
+    let ta2_c = t2.get(view::Role::Tab, label="TodayA").rect.1
     debug_assert((nt2_c - nt2_pre).abs() < 1.0, "empty Pinned: New Tab zero commit jump: \{nt2_pre} -> \{nt2_c}")
     debug_assert((ta2_c - ta2_pre).abs() < 1.0, "empty Pinned: TodayA zero commit jump: \{ta2_pre} -> \{ta2_c}")
     t2.run_for(300.0)
@@ -435,10 +435,10 @@ test "Live reorder: folder tab dragged out to Today displaces rows and commits w
     )
     let t = sd_tree(st)
     let fh0 = t.get(view::Role::Button, label="Research").rect.1
-    let pa0 = t.get(view::Role::Button, label="PinA").rect.1
+    let pa0 = t.get(view::Role::Tab, label="PinA").rect.1
     let nt0 = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta0 = t.get(view::Role::Button, label="TodayA").rect.1
-    let tb0 = t.get(view::Role::Button, label="TodayB").rect.1
+    let ta0 = t.get(view::Role::Tab, label="TodayA").rect.1
+    let tb0 = t.get(view::Role::Tab, label="TodayB").rect.1
 
     let (sx, sy) = sd_at(t, "InFolder", 0.4, 0.5)
     let (ex, ey) = sd_at(t, "TodayB", 0.5, 0.1)
@@ -447,10 +447,10 @@ test "Live reorder: folder tab dragged out to Today displaces rows and commits w
     t.hold_move(ex, ey)
     t.run_for(280.0)
     let fh_pre = t.get(view::Role::Button, label="Research").rect.1
-    let pa_pre = t.get(view::Role::Button, label="PinA").rect.1
+    let pa_pre = t.get(view::Role::Tab, label="PinA").rect.1
     let nt_pre = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta_pre = t.get(view::Role::Button, label="TodayA").rect.1
-    let tb_pre = t.get(view::Role::Button, label="TodayB").rect.1
+    let ta_pre = t.get(view::Role::Tab, label="TodayA").rect.1
+    let tb_pre = t.get(view::Role::Tab, label="TodayB").rect.1
     debug_assert((fh_pre - fh0).abs() < 1.0, "Folder header stays put: \{fh0} -> \{fh_pre}")
     debug_assert((pa_pre - (pa0 - 40.0)).abs() < 1.0, "PinA shifts up -40pt: \{pa0} -> \{pa_pre}")
     debug_assert((nt_pre - (nt0 - 40.0)).abs() < 1.0, "New Tab shifts up -40pt: \{nt0} -> \{nt_pre}")
@@ -468,10 +468,10 @@ test "Live reorder: folder tab dragged out to Today displaces rows and commits w
       ),
     )
     t.draw()
-    let pa_c = t.get(view::Role::Button, label="PinA").rect.1
+    let pa_c = t.get(view::Role::Tab, label="PinA").rect.1
     let nt_c = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta_c = t.get(view::Role::Button, label="TodayA").rect.1
-    let tb_c = t.get(view::Role::Button, label="TodayB").rect.1
+    let ta_c = t.get(view::Role::Tab, label="TodayA").rect.1
+    let tb_c = t.get(view::Role::Tab, label="TodayB").rect.1
     debug_assert((pa_c - pa_pre).abs() < 1.0, "PinA zero commit jump: \{pa_pre} -> \{pa_c}")
     debug_assert((nt_c - nt_pre).abs() < 1.0, "New Tab zero commit jump: \{nt_pre} -> \{nt_c}")
     debug_assert((ta_c - ta_pre).abs() < 1.0, "TodayA zero commit jump: \{ta_pre} -> \{ta_c}")
@@ -498,21 +498,21 @@ test "Live reorder: Split View half dragged out to Today or Pinned displaces row
       host_back=false,
     )
     let t = sd_tree(st)
-    let g0 = t.get(view::Role::Button, label="Gamma").rect.1
-    let d0 = t.get(view::Role::Button, label="Delta").rect.1
+    let g0 = t.get(view::Role::Tab, label="Gamma").rect.1
+    let d0 = t.get(view::Role::Tab, label="Delta").rect.1
     let (sx, sy) = sd_at(t, "Right", 0.4, 0.5)
     let (dx, dy) = sd_at(t, "Delta", 0.5, 0.1)
     t.move_to(sx, sy)
     t.press_at(sx, sy)
     t.hold_move(dx, dy)
     t.run_for(280.0)
-    let g_pre = t.get(view::Role::Button, label="Gamma").rect.1
-    let d_pre = t.get(view::Role::Button, label="Delta").rect.1
+    let g_pre = t.get(view::Role::Tab, label="Gamma").rect.1
+    let d_pre = t.get(view::Role::Tab, label="Delta").rect.1
     debug_assert((g_pre - g0).abs() < 1.0, "Gamma stays put: \{g0} -> \{g_pre}")
     debug_assert((d_pre - (d0 + 40.0)).abs() < 1.0, "Delta shifts down +40pt before release: \{d0} -> \{d_pre}")
     t.release(dx, dy)
     t.draw()
-    let d_c = t.get(view::Role::Button, label="Delta").rect.1
+    let d_c = t.get(view::Role::Tab, label="Delta").rect.1
     debug_assert((d_c - d_pre).abs() < 1.0, "Delta zero commit jump: \{d_pre} -> \{d_c}")
     t.run_for(300.0)
     t.dispose()
@@ -531,26 +531,26 @@ test "Live reorder: Split View half dragged out to Today or Pinned displaces row
       host_back=false,
     )
     let t2 = sd_tree(st2)
-    let p0 = t2.get(view::Role::Button, label="PinA").rect.1
+    let p0 = t2.get(view::Role::Tab, label="PinA").rect.1
     let n0 = t2.get(view::Role::Button, label="New Tab").rect.1
-    let g2_0 = t2.get(view::Role::Button, label="Gamma").rect.1
+    let g2_0 = t2.get(view::Role::Tab, label="Gamma").rect.1
     let (s2x, s2y) = sd_at(t2, "Right", 0.4, 0.5)
     let (px, py) = sd_at(t2, "PinA", 0.5, 0.1)
     t2.move_to(s2x, s2y)
     t2.press_at(s2x, s2y)
     t2.hold_move(px, py)
     t2.run_for(280.0)
-    let p_pre = t2.get(view::Role::Button, label="PinA").rect.1
+    let p_pre = t2.get(view::Role::Tab, label="PinA").rect.1
     let n_pre = t2.get(view::Role::Button, label="New Tab").rect.1
-    let g2_pre = t2.get(view::Role::Button, label="Gamma").rect.1
+    let g2_pre = t2.get(view::Role::Tab, label="Gamma").rect.1
     debug_assert((p_pre - (p0 + 40.0)).abs() < 1.0, "PinA shifts +40pt: \{p0} -> \{p_pre}")
     debug_assert((n_pre - (n0 + 40.0)).abs() < 1.0, "New Tab shifts +40pt: \{n0} -> \{n_pre}")
     debug_assert((g2_pre - (g2_0 + 40.0)).abs() < 1.0, "Gamma shifts +40pt: \{g2_0} -> \{g2_pre}")
     t2.release(px, py)
     t2.draw()
-    let p_c = t2.get(view::Role::Button, label="PinA").rect.1
+    let p_c = t2.get(view::Role::Tab, label="PinA").rect.1
     let n_c = t2.get(view::Role::Button, label="New Tab").rect.1
-    let g2_c = t2.get(view::Role::Button, label="Gamma").rect.1
+    let g2_c = t2.get(view::Role::Tab, label="Gamma").rect.1
     debug_assert((p_c - p_pre).abs() < 1.0, "PinA zero commit jump: \{p_pre} -> \{p_c}")
     debug_assert((n_c - n_pre).abs() < 1.0, "New Tab zero commit jump: \{n_pre} -> \{n_c}")
     debug_assert((g2_c - g2_pre).abs() < 1.0, "Gamma zero commit jump: \{g2_pre} -> \{g2_c}")
@@ -688,9 +688,9 @@ test "Live reorder: async cross-container snapshot arriving at 180ms (> MO_LAND_
     )
     let t = sd_tree(st)
     let dt60 = 1000.0 / 60.0
-    let pb0 = t.get(view::Role::Button, label="PinB").rect.1
+    let pb0 = t.get(view::Role::Tab, label="PinB").rect.1
     let nt0 = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta0 = t.get(view::Role::Button, label="TodayA").rect.1
+    let ta0 = t.get(view::Role::Tab, label="TodayA").rect.1
     let (sx, sy) = sd_at(t, "PinA", 0.4, 0.5)
     let (tx, ty) = sd_at(t, "TodayB", 0.5, 0.1)
 
@@ -698,9 +698,9 @@ test "Live reorder: async cross-container snapshot arriving at 180ms (> MO_LAND_
     t.press_at(sx, sy)
     t.hold_move(tx, ty)
     t.run_for(280.0)
-    let pb_pre = t.get(view::Role::Button, label="PinB").rect.1
+    let pb_pre = t.get(view::Role::Tab, label="PinB").rect.1
     let nt_pre = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta_pre = t.get(view::Role::Button, label="TodayA").rect.1
+    let ta_pre = t.get(view::Role::Tab, label="TodayA").rect.1
     debug_assert((pb_pre - (pb0 - 40.0)).abs() < 1.0, "PinB shifted -40pt before release: \{pb0} -> \{pb_pre}")
     debug_assert((nt_pre - (nt0 - 40.0)).abs() < 1.0, "New Tab shifted -40pt before release: \{nt0} -> \{nt_pre}")
     debug_assert((ta_pre - (ta0 - 40.0)).abs() < 1.0, "TodayA shifted -40pt before release: \{ta0} -> \{ta_pre}")
@@ -713,9 +713,9 @@ test "Live reorder: async cross-container snapshot arriving at 180ms (> MO_LAND_
       debug_assert(shell_ui::shell_tab_landing(), "frame \{f}: still awaiting async cross-container commit")
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "wait frame \{f}: words_over == 0: " + wof.join("; "))
-      let pb = t.get(view::Role::Button, label="PinB").rect.1
+      let pb = t.get(view::Role::Tab, label="PinB").rect.1
       let nt = t.get(view::Role::Button, label="New Tab").rect.1
-      let ta = t.get(view::Role::Button, label="TodayA").rect.1
+      let ta = t.get(view::Role::Tab, label="TodayA").rect.1
       debug_assert((pb - pb_pre).abs() < 1.0, "wait frame \{f}: PinB held at -40pt without bounce: \{pb_pre} -> \{pb}")
       debug_assert((nt - nt_pre).abs() < 1.0, "wait frame \{f}: New Tab held at -40pt without bounce: \{nt_pre} -> \{nt}")
       debug_assert((ta - ta_pre).abs() < 1.0, "wait frame \{f}: TodayA held at -40pt without bounce: \{ta_pre} -> \{ta}")
@@ -735,9 +735,9 @@ test "Live reorder: async cross-container snapshot arriving at 180ms (> MO_LAND_
     )
     st.apply_snapshot(snap)
     t.draw()
-    let pb_c = t.get(view::Role::Button, label="PinB").rect.1
+    let pb_c = t.get(view::Role::Tab, label="PinB").rect.1
     let nt_c = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta_c = t.get(view::Role::Button, label="TodayA").rect.1
+    let ta_c = t.get(view::Role::Tab, label="TodayA").rect.1
     debug_assert((pb_c - pb_pre).abs() < 1.0, "180ms commit frame: PinB jump < 1pt: \{pb_pre} -> \{pb_c}")
     debug_assert((nt_c - nt_pre).abs() < 1.0, "180ms commit frame: New Tab jump < 1pt: \{nt_pre} -> \{nt_c}")
     debug_assert((ta_c - ta_pre).abs() < 1.0, "180ms commit frame: TodayA jump < 1pt: \{ta_pre} -> \{ta_c}")
@@ -749,8 +749,8 @@ test "Live reorder: async cross-container snapshot arriving at 180ms (> MO_LAND_
       debug_assert(wof.length() == 0, "land frame \{f}: words_over == 0: " + wof.join("; "))
     }
     debug_assert(!shell_ui::shell_tab_landing(), "landing finished after 180ms commit")
-    let pa_final = t.get(view::Role::Button, label="PinA").rect.1
-    let ta_final = t.get(view::Role::Button, label="TodayA").rect.1
+    let pa_final = t.get(view::Role::Tab, label="PinA").rect.1
+    let ta_final = t.get(view::Role::Tab, label="TodayA").rect.1
     debug_assert((pa_final - (ta_final + 40.0)).abs() < 1.5, "PinA settled in Today below TodayA: \{pa_final} vs \{ta_final + 40.0}")
     t.run_as_host(50.0, skip_unasked=true)
     let f0 = t.frames_on()
@@ -777,10 +777,10 @@ test "Live reorder: async cross-container drop with no host reply times out at 2
     )
     let t = sd_tree(st)
     let dt60 = 1000.0 / 60.0
-    let pa0 = t.get(view::Role::Button, label="PinA").rect.1
-    let pb0 = t.get(view::Role::Button, label="PinB").rect.1
+    let pa0 = t.get(view::Role::Tab, label="PinA").rect.1
+    let pb0 = t.get(view::Role::Tab, label="PinB").rect.1
     let nt0 = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta0 = t.get(view::Role::Button, label="TodayA").rect.1
+    let ta0 = t.get(view::Role::Tab, label="TodayA").rect.1
     let (sx, sy) = sd_at(t, "PinA", 0.4, 0.5)
     let (tx, ty) = sd_at(t, "TodayB", 0.5, 0.1)
 
@@ -799,9 +799,9 @@ test "Live reorder: async cross-container drop with no host reply times out at 2
       t.frame(ms=dt60)
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "timeout frame \{f}: words_over == 0: " + wof.join("; "))
-      let pb = t.get(view::Role::Button, label="PinB").rect.1
+      let pb = t.get(view::Role::Tab, label="PinB").rect.1
       let nt = t.get(view::Role::Button, label="New Tab").rect.1
-      let ta = t.get(view::Role::Button, label="TodayA").rect.1
+      let ta = t.get(view::Role::Tab, label="TodayA").rect.1
       let elapsed = f.to_double() * dt60
       if elapsed <= 245.0 {
         debug_assert((pb - (pb0 - 40.0)).abs() < 1.0, "at \{elapsed}ms (< 250ms): PinB still held at -40pt: \{pb} vs \{pb0 - 40.0}")
@@ -826,10 +826,10 @@ test "Live reorder: async cross-container drop with no host reply times out at 2
       prev_ta = ta
     }
     debug_assert(!shell_ui::shell_tab_landing(), "landing finished after 250ms timeout")
-    debug_assert((t.get(view::Role::Button, label="PinA").rect.1 - pa0).abs() < 1.0, "PinA back at original slot")
-    debug_assert((t.get(view::Role::Button, label="PinB").rect.1 - pb0).abs() < 1.0, "PinB back at original slot")
+    debug_assert((t.get(view::Role::Tab, label="PinA").rect.1 - pa0).abs() < 1.0, "PinA back at original slot")
+    debug_assert((t.get(view::Role::Tab, label="PinB").rect.1 - pb0).abs() < 1.0, "PinB back at original slot")
     debug_assert((t.get(view::Role::Button, label="New Tab").rect.1 - nt0).abs() < 1.0, "New Tab back at original slot")
-    debug_assert((t.get(view::Role::Button, label="TodayA").rect.1 - ta0).abs() < 1.0, "TodayA back at original slot")
+    debug_assert((t.get(view::Role::Tab, label="TodayA").rect.1 - ta0).abs() < 1.0, "TodayA back at original slot")
     t.run_as_host(50.0, skip_unasked=true)
     let f0 = t.frames_on()
     t.run_as_host(2000.0, skip_unasked=true)
@@ -856,7 +856,7 @@ test "Live reorder: second press at 80ms while awaiting async cross-container co
       )
       let t = sd_tree(st)
       let dt60 = 1000.0 / 60.0
-      let pb0 = t.get(view::Role::Button, label="PinB").rect.1
+      let pb0 = t.get(view::Role::Tab, label="PinB").rect.1
       let (sx, sy) = sd_at(t, "PinA", 0.4, 0.5)
       let (tx, ty) = sd_at(t, "TodayB", 0.5, 0.1)
 
@@ -878,7 +878,7 @@ test "Live reorder: second press at 80ms while awaiting async cross-container co
       t.press_at(b_x, b_y)
       t.frame(ms=dt60)
       debug_assert(!shell_ui::shell_tab_landing(), "second press must clear pending_land immediately")
-      debug_assert((t.get(view::Role::Button, label="PinB").rect.1 - pb0).abs() < 1.0, "PinB snapped home on second press")
+      debug_assert((t.get(view::Role::Tab, label="PinB").rect.1 - pb0).abs() < 1.0, "PinB snapped home on second press")
       let wof0 = t.words_over_faults()
       debug_assert(wof0.length() == 0, "second press frame: words_over == 0: " + wof0.join("; "))
 
@@ -920,8 +920,8 @@ test "Live reorder: second press at 80ms while awaiting async cross-container co
         calls == ["moveTab:{\"id\":4,\"beforeId\":3}"],
         "second drag must emit exact moveTab (inject_late=\{inject_late}): " + calls.join(","),
       )
-      let tb_end = t.get(view::Role::Button, label="TodayB").rect.1
-      let ta_end = t.get(view::Role::Button, label="TodayA").rect.1
+      let tb_end = t.get(view::Role::Tab, label="TodayB").rect.1
+      let ta_end = t.get(view::Role::Tab, label="TodayA").rect.1
       debug_assert(tb_end < ta_end - 30.0, "final order must place TodayB above TodayA (inject_late=\{inject_late}): \{tb_end} vs \{ta_end}")
       t.dispose()
     }
@@ -938,7 +938,7 @@ test "Live reorder: interrupting landing clears commit_rem so genuinely recycled
     let st = sd_store(calls, tabs, active=1, host_back=false)
     let t = sd_tree(st)
     let dt60 = 1000.0 / 60.0
-    let r1_y0 = t.get(view::Role::Button, label="Row 1").rect.1
+    let r1_y0 = t.get(view::Role::Tab, label="Row 1").rect.1
 
     // Start dragging Row 3 up toward Row 1, release mid-flight (at 40ms so commit_rem is non-zero),
     // verify landing is active, then immediately interrupt landing with a second press on Row 4.
@@ -968,9 +968,9 @@ test "Live reorder: interrupting landing clears commit_rem so genuinely recycled
     t.wheel(mx, my, -2000.0)
     t.frame(ms=dt60)
     debug_assert(t.drawn_of("Row 1") is Some(_), "Row 1 is back in viewport")
-    let r1_first = t.get(view::Role::Button, label="Row 1").rect.1
-    let r2_first = t.get(view::Role::Button, label="Row 2").rect.1
-    let r4_first = t.get(view::Role::Button, label="Row 4").rect.1
+    let r1_first = t.get(view::Role::Tab, label="Row 1").rect.1
+    let r2_first = t.get(view::Role::Tab, label="Row 2").rect.1
+    let r4_first = t.get(view::Role::Tab, label="Row 4").rect.1
     debug_assert(
       (r2_first - r1_first - 40.0).abs() < 0.5,
       "rebuilt Row 1/Row 2 spacing on first frame back must be 40.0 +/- 0.5pt (no stale commit_rem): \{r1_first} -> \{r2_first} (gap=\{r2_first - r1_first})",
@@ -1005,9 +1005,9 @@ test "Live reorder: 80ms metadata-only snapshot (title/loading) does not consume
     )
     let t = sd_tree(st)
     let dt60 = 1000.0 / 60.0
-    let pb0 = t.get(view::Role::Button, label="PinB").rect.1
+    let pb0 = t.get(view::Role::Tab, label="PinB").rect.1
     let nt0 = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta0 = t.get(view::Role::Button, label="TodayA").rect.1
+    let ta0 = t.get(view::Role::Tab, label="TodayA").rect.1
     let (sx, sy) = sd_at(t, "PinA", 0.4, 0.5)
     let (tx, ty) = sd_at(t, "TodayB", 0.5, 0.1)
 
@@ -1015,9 +1015,9 @@ test "Live reorder: 80ms metadata-only snapshot (title/loading) does not consume
     t.press_at(sx, sy)
     t.hold_move(tx, ty)
     t.run_for(280.0)
-    let pb_pre = t.get(view::Role::Button, label="PinB").rect.1
+    let pb_pre = t.get(view::Role::Tab, label="PinB").rect.1
     let nt_pre = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta_pre = t.get(view::Role::Button, label="TodayA").rect.1
+    let ta_pre = t.get(view::Role::Tab, label="TodayA").rect.1
     debug_assert((pb_pre - (pb0 - 40.0)).abs() < 1.0, "PinB at -40pt")
     debug_assert((nt_pre - (nt0 - 40.0)).abs() < 1.0, "New Tab at -40pt")
     debug_assert((ta_pre - (ta0 - 40.0)).abs() < 1.0, "TodayA at -40pt")
@@ -1044,9 +1044,9 @@ test "Live reorder: 80ms metadata-only snapshot (title/loading) does not consume
       debug_assert(shell_ui::shell_tab_landing(), "frame \{f}: metadata snapshot must not end pending_land")
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "meta wait frame \{f}: words_over == 0: " + wof.join("; "))
-      debug_assert((t.get(view::Role::Button, label="PinB").rect.1 - pb_pre).abs() < 1.0, "frame \{f}: PinB stays at -40pt")
+      debug_assert((t.get(view::Role::Tab, label="PinB").rect.1 - pb_pre).abs() < 1.0, "frame \{f}: PinB stays at -40pt")
       debug_assert((t.get(view::Role::Button, label="New Tab").rect.1 - nt_pre).abs() < 1.0, "frame \{f}: New Tab stays at -40pt")
-      debug_assert((t.get(view::Role::Button, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "frame \{f}: TodayA stays at -40pt")
+      debug_assert((t.get(view::Role::Tab, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "frame \{f}: TodayA stays at -40pt")
     }
 
     // At 183ms final reorder snapshot arrives.
@@ -1063,9 +1063,9 @@ test "Live reorder: 80ms metadata-only snapshot (title/loading) does not consume
     )
     st.apply_snapshot(final_snap)
     t.draw()
-    debug_assert((t.get(view::Role::Button, label="PinB").rect.1 - pb_pre).abs() < 1.0, "final commit: PinB jump < 1pt")
+    debug_assert((t.get(view::Role::Tab, label="PinB").rect.1 - pb_pre).abs() < 1.0, "final commit: PinB jump < 1pt")
     debug_assert((t.get(view::Role::Button, label="New Tab").rect.1 - nt_pre).abs() < 1.0, "final commit: New Tab jump < 1pt")
-    debug_assert((t.get(view::Role::Button, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "final commit: TodayA jump < 1pt")
+    debug_assert((t.get(view::Role::Tab, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "final commit: TodayA jump < 1pt")
     for f in 0..<12 {
       t.frame(ms=dt60)
       let wof = t.words_over_faults()
@@ -1099,9 +1099,9 @@ test "Live reorder: two-step cross-container commit (setTabPinned then moveTab 2
     t.press_at(sx, sy)
     t.hold_move(tx, ty)
     t.run_for(280.0)
-    let pb_pre = t.get(view::Role::Button, label="PinB").rect.1
+    let pb_pre = t.get(view::Role::Tab, label="PinB").rect.1
     let nt_pre = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta_pre = t.get(view::Role::Button, label="TodayA").rect.1
+    let ta_pre = t.get(view::Role::Tab, label="TodayA").rect.1
 
     t.release(tx, ty)
     t.frame(ms=dt60)
@@ -1121,15 +1121,15 @@ test "Live reorder: two-step cross-container commit (setTabPinned then moveTab 2
     st.apply_snapshot(mid_snap)
     t.draw()
     debug_assert(shell_ui::shell_tab_landing(), "step 1 intermediate snapshot must keep pending_land alive")
-    debug_assert((t.get(view::Role::Button, label="PinB").rect.1 - pb_pre).abs() < 1.0, "step 1: PinB jump < 1pt")
+    debug_assert((t.get(view::Role::Tab, label="PinB").rect.1 - pb_pre).abs() < 1.0, "step 1: PinB jump < 1pt")
     debug_assert((t.get(view::Role::Button, label="New Tab").rect.1 - nt_pre).abs() < 1.0, "step 1: New Tab jump < 1pt")
-    debug_assert((t.get(view::Role::Button, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "step 1: TodayA stays at -40pt without bounce")
+    debug_assert((t.get(view::Role::Tab, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "step 1: TodayA stays at -40pt without bounce")
     for f in 0..<2 {
       t.frame(ms=dt60)
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "step 1 wait frame \{f}: words_over == 0: " + wof.join("; "))
       debug_assert(shell_ui::shell_tab_landing(), "step 1 wait frame \{f}: still awaiting moveTab")
-      debug_assert((t.get(view::Role::Button, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "step 1 wait frame \{f}: TodayA stays at -40pt")
+      debug_assert((t.get(view::Role::Tab, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "step 1 wait frame \{f}: TodayA stays at -40pt")
     }
 
     // Step 2: 2 frames later host applies moveTab(1, beforeId=4) -> [PinB(pinned), TodayA, PinA, TodayB].
@@ -1146,17 +1146,17 @@ test "Live reorder: two-step cross-container commit (setTabPinned then moveTab 2
     )
     st.apply_snapshot(final_snap)
     t.draw()
-    debug_assert((t.get(view::Role::Button, label="PinB").rect.1 - pb_pre).abs() < 1.0, "step 2: PinB jump < 1pt")
+    debug_assert((t.get(view::Role::Tab, label="PinB").rect.1 - pb_pre).abs() < 1.0, "step 2: PinB jump < 1pt")
     debug_assert((t.get(view::Role::Button, label="New Tab").rect.1 - nt_pre).abs() < 1.0, "step 2: New Tab jump < 1pt")
-    debug_assert((t.get(view::Role::Button, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "step 2: TodayA jump < 1pt")
+    debug_assert((t.get(view::Role::Tab, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "step 2: TodayA jump < 1pt")
     for f in 0..<12 {
       t.frame(ms=dt60)
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "step 2 land frame \{f}: words_over == 0: " + wof.join("; "))
     }
     debug_assert(!shell_ui::shell_tab_landing(), "two-step commit landing complete")
-    let pa_end = t.get(view::Role::Button, label="PinA").rect.1
-    let ta_end = t.get(view::Role::Button, label="TodayA").rect.1
+    let pa_end = t.get(view::Role::Tab, label="PinA").rect.1
+    let ta_end = t.get(view::Role::Tab, label="TodayA").rect.1
     debug_assert((pa_end - (ta_end + 40.0)).abs() < 1.5, "PinA settled below TodayA: \{pa_end} vs \{ta_end + 40.0}")
     t.dispose()
   })
@@ -1193,8 +1193,8 @@ test "Live reorder: late final snapshot arriving at 270ms mid-timeout-return con
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "pre-late frame \{f}: words_over == 0: " + wof.join("; "))
     }
-    let pb_pre = t.get(view::Role::Button, label="PinB").rect.1
-    let ta_pre = t.get(view::Role::Button, label="TodayA").rect.1
+    let pb_pre = t.get(view::Role::Tab, label="PinB").rect.1
+    let ta_pre = t.get(view::Role::Tab, label="TodayA").rect.1
     // Inject late final snapshot at ~270ms mid-return.
     let late_final = split_test_snapshot(
       false,
@@ -1213,8 +1213,8 @@ test "Live reorder: late final snapshot arriving at 270ms mid-timeout-return con
     // At 266.7ms (16.7ms into 105ms return), pre-FLIP residual is 40 * ease_out(16.67/105) = 16.2pt (< 18pt, well below a 40pt snap).
     let wof_commit = t.words_over_faults()
     debug_assert(wof_commit.length() == 0, "post-late commit frame: words_over == 0: " + wof_commit.join("; "))
-    let pb_commit = t.get(view::Role::Button, label="PinB").rect.1
-    let ta_commit = t.get(view::Role::Button, label="TodayA").rect.1
+    let pb_commit = t.get(view::Role::Tab, label="PinB").rect.1
+    let ta_commit = t.get(view::Role::Tab, label="TodayA").rect.1
     debug_assert((pb_commit - pb_pre).abs() < 18.0, "post-late commit frame: PinB continuous: \{pb_pre} -> \{pb_commit}")
     debug_assert((ta_commit - ta_pre).abs() < 18.0, "post-late commit frame: TodayA continuous: \{ta_pre} -> \{ta_commit}")
     let mut prev_pb = pb_commit
@@ -1223,8 +1223,8 @@ test "Live reorder: late final snapshot arriving at 270ms mid-timeout-return con
       t.frame(ms=dt60)
       let wof = t.words_over_faults()
       debug_assert(wof.length() == 0, "post-late frame \{f}: words_over == 0: " + wof.join("; "))
-      let cur_pb = t.get(view::Role::Button, label="PinB").rect.1
-      let cur_ta = t.get(view::Role::Button, label="TodayA").rect.1
+      let cur_pb = t.get(view::Role::Tab, label="PinB").rect.1
+      let cur_ta = t.get(view::Role::Tab, label="TodayA").rect.1
       // Continuity guard: no frame-to-frame jump > 16pt on rows settling from mid-return visual y0 to final y1.
       debug_assert((cur_pb - prev_pb).abs() < 16.0, "post-late frame \{f}: PinB continuous: \{prev_pb} -> \{cur_pb}")
       debug_assert((cur_ta - prev_ta).abs() < 16.0, "post-late frame \{f}: TodayA continuous: \{prev_ta} -> \{cur_ta}")
@@ -1232,8 +1232,8 @@ test "Live reorder: late final snapshot arriving at 270ms mid-timeout-return con
       prev_ta = cur_ta
     }
     debug_assert(!shell_ui::shell_tab_landing(), "settled after late mid-return snapshot")
-    let pa_end = t.get(view::Role::Button, label="PinA").rect.1
-    let ta_end = t.get(view::Role::Button, label="TodayA").rect.1
+    let pa_end = t.get(view::Role::Tab, label="PinA").rect.1
+    let ta_end = t.get(view::Role::Tab, label="TodayA").rect.1
     debug_assert((pa_end - (ta_end + 40.0)).abs() < 1.5, "converged to final order PinA below TodayA: \{pa_end} vs \{ta_end + 40.0}")
     t.dispose()
   })
@@ -1283,9 +1283,9 @@ test "Live reorder: dual-window isolation keeps Window A pending cross-container
       -1.0
     }
 
-    let pb0 = t.get(view::Role::Button, label="PinB").rect.1
+    let pb0 = t.get(view::Role::Tab, label="PinB").rect.1
     let nt0 = win_a_new_tab_y()
-    let ta0 = t.get(view::Role::Button, label="TodayA").rect.1
+    let ta0 = t.get(view::Role::Tab, label="TodayA").rect.1
     debug_assert(nt0 >= 0.0, "WinA New Tab button found")
     let (sx, sy) = sd_at(t, "PinA", 0.4, 0.5)
     let (tx, ty) = sd_at(t, "TodayB", 0.5, 0.1)
@@ -1294,9 +1294,9 @@ test "Live reorder: dual-window isolation keeps Window A pending cross-container
     t.press_at(sx, sy)
     t.hold_move(tx, ty)
     t.run_for(280.0)
-    let pb_pre = t.get(view::Role::Button, label="PinB").rect.1
+    let pb_pre = t.get(view::Role::Tab, label="PinB").rect.1
     let nt_pre = win_a_new_tab_y()
-    let ta_pre = t.get(view::Role::Button, label="TodayA").rect.1
+    let ta_pre = t.get(view::Role::Tab, label="TodayA").rect.1
     debug_assert((pb_pre - (pb0 - 40.0)).abs() < 1.0, "WinA PinB at -40pt")
     debug_assert((nt_pre - (nt0 - 40.0)).abs() < 1.0, "WinA New Tab at -40pt")
     debug_assert((ta_pre - (ta0 - 40.0)).abs() < 1.0, "WinA TodayA at -40pt")
@@ -1316,9 +1316,9 @@ test "Live reorder: dual-window isolation keeps Window A pending cross-container
 
     // Window A must remain completely unaffected: shifts held at -40pt, landing still pending.
     debug_assert(shell_ui::shell_tab_landing(window_id="w-a"), "WinA pending_land must survive WinB Space switch & revert")
-    debug_assert((t.get(view::Role::Button, label="PinB").rect.1 - pb_pre).abs() < 1.0, "WinA PinB unaffected at -40pt")
+    debug_assert((t.get(view::Role::Tab, label="PinB").rect.1 - pb_pre).abs() < 1.0, "WinA PinB unaffected at -40pt")
     debug_assert((win_a_new_tab_y() - nt_pre).abs() < 1.0, "WinA New Tab unaffected at -40pt")
-    debug_assert((t.get(view::Role::Button, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "WinA TodayA unaffected at -40pt")
+    debug_assert((t.get(view::Role::Tab, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "WinA TodayA unaffected at -40pt")
 
     // Window A's final snapshot arrives -> < 1pt commit jump and clean landing.
     st_a.apply_snapshot(lr_win_snapshot("w-a", "sp-work", 1, [
@@ -1328,9 +1328,9 @@ test "Live reorder: dual-window isolation keeps Window A pending cross-container
       sd_tab(4, "TodayB"),
     ].join(",")))
     t.draw()
-    debug_assert((t.get(view::Role::Button, label="PinB").rect.1 - pb_pre).abs() < 1.0, "WinA commit: PinB jump < 1pt")
+    debug_assert((t.get(view::Role::Tab, label="PinB").rect.1 - pb_pre).abs() < 1.0, "WinA commit: PinB jump < 1pt")
     debug_assert((win_a_new_tab_y() - nt_pre).abs() < 1.0, "WinA commit: New Tab jump < 1pt")
-    debug_assert((t.get(view::Role::Button, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "WinA commit: TodayA jump < 1pt")
+    debug_assert((t.get(view::Role::Tab, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "WinA commit: TodayA jump < 1pt")
     for f in 0..<12 {
       t.frame(ms=dt60)
       let wof = t.words_over_faults()
@@ -1357,9 +1357,9 @@ test "Live reorder: deleting anchor tab while awaiting async cross-container com
     )
     let t = sd_tree(st)
     let dt60 = 1000.0 / 60.0
-    let pb0 = t.get(view::Role::Button, label="PinB").rect.1
+    let pb0 = t.get(view::Role::Tab, label="PinB").rect.1
     let nt0 = t.get(view::Role::Button, label="New Tab").rect.1
-    let ta0 = t.get(view::Role::Button, label="TodayA").rect.1
+    let ta0 = t.get(view::Role::Tab, label="TodayA").rect.1
     let (sx, sy) = sd_at(t, "PinA", 0.4, 0.5)
     let (tx, ty) = sd_at(t, "TodayB", 0.5, 0.1)
 
@@ -1386,9 +1386,9 @@ test "Live reorder: deleting anchor tab while awaiting async cross-container com
     st.apply_snapshot(anchor_gone_snap)
     // Frame 1 after anchor deletion: rows must be smoothly mid-return (-38 < dy < -2), NOT instant-snapped +40pt!
     t.frame(ms=dt60)
-    let dy_pb = t.get(view::Role::Button, label="PinB").rect.1 - pb0
+    let dy_pb = t.get(view::Role::Tab, label="PinB").rect.1 - pb0
     let dy_nt = t.get(view::Role::Button, label="New Tab").rect.1 - nt0
-    let dy_ta = t.get(view::Role::Button, label="TodayA").rect.1 - ta0
+    let dy_ta = t.get(view::Role::Tab, label="TodayA").rect.1 - ta0
     debug_assert(dy_pb > -38.0 && dy_pb < -2.0, "AnchorGone frame 1: PinB smoothly mid-return (no snap), dy=\{dy_pb}")
     debug_assert(dy_nt > -38.0 && dy_nt < -2.0, "AnchorGone frame 1: New Tab smoothly mid-return (no snap), dy=\{dy_nt}")
     debug_assert(dy_ta > -38.0 && dy_ta < -2.0, "AnchorGone frame 1: TodayA smoothly mid-return (no snap), dy=\{dy_ta}")
@@ -1401,9 +1401,9 @@ test "Live reorder: deleting anchor tab while awaiting async cross-container com
       debug_assert(wof.length() == 0, "AnchorGone frame \{f}: words_over == 0: " + wof.join("; "))
     }
     debug_assert(!shell_ui::shell_tab_landing(), "AnchorGone settled cleanly")
-    debug_assert((t.get(view::Role::Button, label="PinB").rect.1 - pb0).abs() < 1.0, "PinB returned home")
+    debug_assert((t.get(view::Role::Tab, label="PinB").rect.1 - pb0).abs() < 1.0, "PinB returned home")
     debug_assert((t.get(view::Role::Button, label="New Tab").rect.1 - nt0).abs() < 1.0, "New Tab returned home")
-    debug_assert((t.get(view::Role::Button, label="TodayA").rect.1 - ta0).abs() < 1.0, "TodayA returned home")
+    debug_assert((t.get(view::Role::Tab, label="TodayA").rect.1 - ta0).abs() < 1.0, "TodayA returned home")
     t.run_as_host(50.0, skip_unasked=true)
     let f0 = t.frames_on()
     t.run_as_host(2000.0, skip_unasked=true)
@@ -1526,9 +1526,9 @@ test "Live reorder: intermediate snapshot shrinking shift_targets to empty still
           debug_assert(wof.length() == 0, "Branch B land frame \{f}: words_over == 0: " + wof.join("; "))
         }
         debug_assert(!shell_ui::shell_tab_landing(), "Branch B: landed cleanly before 250ms timeout")
-        let ta_end = t.get(view::Role::Button, label="TodayA").rect.1
-        let pa_end = t.get(view::Role::Button, label="PinA").rect.1
-        let tb_end = t.get(view::Role::Button, label="TodayB").rect.1
+        let ta_end = t.get(view::Role::Tab, label="TodayA").rect.1
+        let pa_end = t.get(view::Role::Tab, label="PinA").rect.1
+        let tb_end = t.get(view::Role::Tab, label="TodayB").rect.1
         debug_assert(pa_end > ta_end && pa_end < tb_end, "Branch B: PinA settled between TodayA (\{ta_end}) and TodayB (\{tb_end}): \{pa_end}")
       }
       t.dispose()
@@ -1575,9 +1575,9 @@ test "Live reorder: dual-window active drag cancel in Window B (tab deletion and
         -1.0
       }
 
-      let pb0 = t.get(view::Role::Button, label="PinB").rect.1
+      let pb0 = t.get(view::Role::Tab, label="PinB").rect.1
       let nt0 = win_a_new_tab_y()
-      let ta0 = t.get(view::Role::Button, label="TodayA").rect.1
+      let ta0 = t.get(view::Role::Tab, label="TodayA").rect.1
       let (sx, sy) = sd_at(t, "PinA", 0.4, 0.5)
       let (tx, ty) = sd_at(t, "TodayB", 0.5, 0.1)
 
@@ -1586,9 +1586,9 @@ test "Live reorder: dual-window active drag cancel in Window B (tab deletion and
       t.press_at(sx, sy)
       t.hold_move(tx, ty)
       t.run_for(280.0)
-      let pb_pre = t.get(view::Role::Button, label="PinB").rect.1
+      let pb_pre = t.get(view::Role::Tab, label="PinB").rect.1
       let nt_pre = win_a_new_tab_y()
-      let ta_pre = t.get(view::Role::Button, label="TodayA").rect.1
+      let ta_pre = t.get(view::Role::Tab, label="TodayA").rect.1
       debug_assert((pb_pre - (pb0 - 40.0)).abs() < 1.0, "WinA PinB at -40pt")
       debug_assert((nt_pre - (nt0 - 40.0)).abs() < 1.0, "WinA New Tab at -40pt")
       debug_assert((ta_pre - (ta0 - 40.0)).abs() < 1.0, "WinA TodayA at -40pt")
@@ -1615,9 +1615,9 @@ test "Live reorder: dual-window active drag cancel in Window B (tab deletion and
 
       // Window A must still hold its -40pt shifts and pending_land completely intact!
       debug_assert(shell_ui::shell_tab_landing(window_id="w-a"), "WinA pending_land survived WinB cancel_active_drag (space=\{trigger_space_switch})")
-      debug_assert((t.get(view::Role::Button, label="PinB").rect.1 - pb_pre).abs() < 1.0, "WinA PinB held at -40pt")
+      debug_assert((t.get(view::Role::Tab, label="PinB").rect.1 - pb_pre).abs() < 1.0, "WinA PinB held at -40pt")
       debug_assert((win_a_new_tab_y() - nt_pre).abs() < 1.0, "WinA New Tab held at -40pt")
-      debug_assert((t.get(view::Role::Button, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "WinA TodayA held at -40pt")
+      debug_assert((t.get(view::Role::Tab, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "WinA TodayA held at -40pt")
 
       // Release pointer and deliver Window A's final snapshot -> < 1pt jump and clean landing.
       t.release(b2x, b2y)
@@ -1628,9 +1628,9 @@ test "Live reorder: dual-window active drag cancel in Window B (tab deletion and
         sd_tab(4, "TodayB"),
       ].join(",")))
       t.draw()
-      debug_assert((t.get(view::Role::Button, label="PinB").rect.1 - pb_pre).abs() < 1.0, "WinA commit: PinB jump < 1pt")
+      debug_assert((t.get(view::Role::Tab, label="PinB").rect.1 - pb_pre).abs() < 1.0, "WinA commit: PinB jump < 1pt")
       debug_assert((win_a_new_tab_y() - nt_pre).abs() < 1.0, "WinA commit: New Tab jump < 1pt")
-      debug_assert((t.get(view::Role::Button, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "WinA commit: TodayA jump < 1pt")
+      debug_assert((t.get(view::Role::Tab, label="TodayA").rect.1 - ta_pre).abs() < 1.0, "WinA commit: TodayA jump < 1pt")
       for f in 0..<12 {
         t.frame(ms=dt60)
         let wof = t.words_over_faults()
@@ -1663,7 +1663,7 @@ test "Live reorder: tab drag ghost is hidden from accessibility tree during drag
         let parts = line.split("\u{1f}")
         if parts.length() > 9 && parts[9] == "Tab actions fixture" {
           total += 1
-          if parts[3] == "Button" { buttons += 1 }
+          if parts[3] == "Tab" { buttons += 1 }
           if parts[3] == "Text" { texts += 1 }
         }
       }

@@ -310,10 +310,10 @@ def check_search(browser, until, provider):
             )
             from tabs import settled_tab_rows
             settled_tab_rows(browser, until, (title, "TabFocusTarget"), pinned=False)
-            browser.click(title, control_type="Button")
+            browser.click(title, control_type="TabItem")
             until("switched back to search result via sidebar click", page_has_focus, browser.proc)
             settled_tab_rows(browser, until, (title, "TabFocusTarget"), pinned=False)
-            browser.click("TabFocusTarget", control_type="Button")
+            browser.click("TabFocusTarget", control_type="TabItem")
             try:
                 until(
                     "input_tab focused after sidebar tab click",

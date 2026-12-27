@@ -273,6 +273,7 @@ fn rail_tile(
         }
       }))
       .shadow_outside(view::Live::Is(true))
+      let _ = tile.says_over(fn(s : view::Said) -> view::Said { view::Said::{ ..s, role: view::Role::Tab, selected: Some(active()) } })
       // (the ring follows the face's corner: the card's inside a Split View)
       shell_focus_ring(tile, fn() { btn.focus_shown() && !paired() }, SP_8)
       shell_focus_ring(tile, fn() { btn.focus_shown() && paired() }, SHELL_RAIL_SPLIT_R)
