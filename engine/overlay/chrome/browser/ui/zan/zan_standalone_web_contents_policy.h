@@ -280,6 +280,90 @@ constexpr bool ShouldAutoCloseStandaloneOnDownload(
          state.is_blocked_with_notification;
 }
 
+enum class StandaloneExtensionWindowState {
+  kNormal,
+  kMinimized,
+  kMaximized,
+  kFullscreen,
+};
+
+// Matches BrowserExtensionWindowController window-state precedence
+// (minimized > fullscreen > maximized > normal).
+constexpr StandaloneExtensionWindowState ResolveStandaloneExtensionWindowState(
+    bool widget_alive,
+    bool is_minimized,
+    bool is_fullscreen,
+    bool is_maximized) noexcept {
+  if (!widget_alive) {
+    return StandaloneExtensionWindowState::kNormal;
+  }
+  if (is_minimized) {
+    return StandaloneExtensionWindowState::kMinimized;
+  }
+  if (is_fullscreen) {
+    return StandaloneExtensionWindowState::kFullscreen;
+  }
+  if (is_maximized) {
+    return StandaloneExtensionWindowState::kMaximized;
+  }
+  return StandaloneExtensionWindowState::kNormal;
+}
+
+constexpr bool ShouldAssignStandaloneExtensionWindowIdOnAttach(
+    bool has_session_tab_helper,
+    bool existing_window_id_valid) noexcept {
+  return has_session_tab_helper && !existing_window_id_valid;
+}
+
+constexpr bool ShouldResetStandaloneExtensionWindowIdOnDetach(
+    bool owned_window_id_valid,
+    bool current_window_id_matches_owned,
+    bool web_contents_being_destroyed) noexcept {
+  return owned_window_id_valid && current_window_id_matches_owned &&
+         !web_contents_being_destroyed;
+}
+
+// Fire chrome.tabs.onRemoved once when a standalone WebContents closes without
+// promotion or same-WebContents re-attach, so extensions release per-tab state
+// without emitting a spurious removal when TabStripModel adopts the tab.
+constexpr bool ShouldDispatchStandaloneTabRemovedOnDetach(
+    bool owned_window_id_valid,
+    bool has_valid_tab_id,
+    bool for_promote,
+    bool for_reattach_same_web_contents) noexcept {
+  return owned_window_id_valid && has_valid_tab_id && !for_promote &&
+         !for_reattach_same_web_contents;
+}
+
+struct StandaloneTabsQueryFocus {
+  bool current_is_dispatcher_standalone = false;
+  bool current_is_last_focused_standalone = false;
+  bool last_focused_is_standalone = false;
+  constexpr bool operator==(const StandaloneTabsQueryFocus&) const = default;
+};
+
+// Arbitrates currentWindow / lastFocusedWindow between an explicit extension
+// dispatcher window, a live or retained-last-focused standalone surface (Little
+// Zan / Peek), and the underlying Browser fallback. Consumed directly by
+// chrome/browser/extensions/api/tabs/tabs_api.cc.
+constexpr StandaloneTabsQueryFocus ResolveStandaloneTabsQueryFocus(
+    bool has_dispatcher_window,
+    bool dispatcher_is_eligible_standalone,
+    bool has_active_browser,
+    bool has_active_standalone,
+    bool has_retained_last_focused_standalone) noexcept {
+  const bool standalone_is_last_focused =
+      has_active_standalone ||
+      (!has_active_browser && has_retained_last_focused_standalone);
+  return {
+      .current_is_dispatcher_standalone =
+          has_dispatcher_window && dispatcher_is_eligible_standalone,
+      .current_is_last_focused_standalone =
+          !has_dispatcher_window && standalone_is_last_focused,
+      .last_focused_is_standalone = standalone_is_last_focused,
+  };
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_STANDALONE_WEB_CONTENTS_POLICY_H_
